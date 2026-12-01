@@ -9,6 +9,7 @@
 #[path = "../benches/volume_saturation/core.rs"]
 mod volsat_core;
 
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -16,7 +17,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 
-use rvisor_blob::{BlobStore, LocalDirStore};
+use rvisor_blob::{BlobError, BlobStore, LocalDirStore};
 use rvisor_infra_volume::{
     BoundAddress, ListenEndpoint, LocalWalVolumeLog, ROOT_INODE, SystemClock, VolumeConfig,
     VolumeRequest, VolumeRequestEnvelope, VolumeResponse, VolumeServer, VolumeServerHandle,
@@ -25,14 +26,28 @@ use rvisor_infra_volume::{
 use rvisor_protocol::{JobId, PlacementEpoch};
 
 use volsat_core::{
-    BlockDeviceSysfs, COUNTER_RECORD_LEN, PAGE_BYTES, RecordHeader, RunParams, ScenarioKind,
-    decode_and_verify_counter_record, decode_and_verify_page_record,
-    decode_and_verify_subpage_record, derive_storage_label_with_lookup, encode_counter_record,
-    encode_page_record, encode_subpage_record, format_host_counts, host_label, median_f64,
-    min_max_f64, normalize_s3_run_prefix, now_unix_ns, open_tcp_mount, parent_block_device_name,
-    percentile_ns, plan_host_placement, run_observer, run_verifier, run_writer, summarize_tto,
-    summarize_tto_i64,
+    BlockDeviceSysfs, COUNTER_RECORD_LEN, ClockOffsetSample, DISJOINT_SMALL_PAGES_PER_FILE,
+    ExpectedWriterState, LARGE_CHUNK_BYTES, ObserverReport, PAGE_BYTES, RecordHeader, RunParams,
+    ScenarioKind, WaitTracker, compute_clock_offset_from_pings, decode_and_verify_counter_record,
+    decode_and_verify_large_chunk, decode_and_verify_page_record, decode_and_verify_subpage_record,
+    derive_storage_label_with_lookup, disjoint_large_file_name, disjoint_small_file_name,
+    encode_counter_record, encode_large_chunk, encode_page_record, encode_subpage_record,
+    format_host_counts, host_label, median_f64, min_max_f64, normalize_s3_run_prefix, now_unix_ns,
+    open_s3_store_from_env, open_tcp_mount_with_store, parent_block_device_name,
+    parse_disjoint_large_name, plan_host_placement, run_observer, run_verifier, run_writer,
+    sanitize_s3_error, split_tto_samples_by_host, summarize_tto_i64, validate_s3_deletion_prefix,
 };
+
+fn open_tcp_mount(
+    addr: SocketAddr,
+    blob_dir: &Path,
+    volume_id: u64,
+    job_id: JobId,
+) -> Result<volsat_core::TcpMount, String> {
+    let store: Arc<dyn BlobStore> =
+        Arc::new(LocalDirStore::open(blob_dir).map_err(|e| format!("open blob store: {e}"))?);
+    open_tcp_mount_with_store(addr, store, volume_id, job_id, false)
+}
 
 struct TempDir {
     path: PathBuf,
@@ -164,23 +179,29 @@ fn record_checksum_roundtrip_and_corruption_detection() {
     bad_magic[0] ^= 0xff;
     assert!(RecordHeader::decode_and_verify(&bad_magic, 4096).is_err());
 
-    // Full 4 KiB page record detects torn trailer.
+    // Full 4 KiB page record detects torn trailer and middle-body bit flips.
     let mut page = [0u8; PAGE_BYTES];
     let phdr = encode_page_record(&mut page, 3, 99, 123456, 0);
     assert_eq!(
         decode_and_verify_page_record(&page, 0).expect("valid page"),
         phdr
     );
+    let mut mid_flip = page;
+    mid_flip[PAGE_BYTES / 2] ^= 0x04;
+    assert!(decode_and_verify_page_record(&mid_flip, 0).is_err());
     page[PAGE_BYTES - 1] ^= 0x80;
     assert!(decode_and_verify_page_record(&page, 0).is_err());
 
-    // Sub-page 64-byte slot record detects torn trailer.
+    // Sub-page 64-byte slot record detects torn trailer and middle-body bit flips.
     let mut slot = [0u8; 64];
     let shdr = encode_subpage_record(&mut slot, 5, 11, 999, 320);
     assert_eq!(
         decode_and_verify_subpage_record(&slot, 320).expect("valid subpage"),
         shdr
     );
+    let mut slot_mid = slot;
+    slot_mid[40] ^= 0x02;
+    assert!(decode_and_verify_subpage_record(&slot_mid, 320).is_err());
     slot[63] ^= 0x01;
     assert!(decode_and_verify_subpage_record(&slot, 320).is_err());
 
@@ -196,20 +217,54 @@ fn record_checksum_roundtrip_and_corruption_detection() {
 }
 
 #[test]
+fn large_chunk_checksum_detects_aliasing_zeroing_and_flips() {
+    let file_len = 2 * LARGE_CHUNK_BYTES as u64;
+    let mut chunk0 = vec![0u8; LARGE_CHUNK_BYTES];
+    let mut chunk1 = vec![0u8; LARGE_CHUNK_BYTES];
+    let h0 = encode_large_chunk(&mut chunk0, 4, 17, 9_000_000, file_len, 0).expect("encode c0");
+    let h1 = encode_large_chunk(&mut chunk1, 4, 17, 9_000_000, file_len, 1).expect("encode c1");
+
+    assert_eq!(
+        decode_and_verify_large_chunk(&chunk0, file_len, 0).expect("valid chunk 0"),
+        h0
+    );
+    assert_eq!(
+        decode_and_verify_large_chunk(&chunk1, file_len, 1).expect("valid chunk 1"),
+        h1
+    );
+
+    // Chunk aliasing (swapping chunk 0 into chunk 1 position) must fail.
+    assert!(decode_and_verify_large_chunk(&chunk0, file_len, 1).is_err());
+    assert!(decode_and_verify_large_chunk(&chunk1, file_len, 0).is_err());
+
+    // Wrong file_len context must fail.
+    assert!(decode_and_verify_large_chunk(&chunk0, file_len + 4096, 0).is_err());
+
+    // Zeroed chunk must fail.
+    let zeroed = vec![0u8; LARGE_CHUNK_BYTES];
+    assert!(decode_and_verify_large_chunk(&zeroed, file_len, 0).is_err());
+
+    // Single bit flip in the interior of the 1 MiB chunk must fail whole-body checksum.
+    chunk1[LARGE_CHUNK_BYTES / 2] ^= 0x10;
+    assert!(decode_and_verify_large_chunk(&chunk1, file_len, 1).is_err());
+}
+
+#[test]
 fn percentile_and_summary_math() {
-    assert_eq!(percentile_ns(&[], 0.99), 0);
-    assert_eq!(percentile_ns(&[42], 0.50), 42);
-    assert_eq!(percentile_ns(&[42], 0.99), 42);
+    let empty = summarize_tto_i64(&[]);
+    assert_eq!(empty.count, 0);
+    assert_eq!(empty.p50_ms, 0.0);
+    assert_eq!(empty.p99_ms, 0.0);
 
-    let vals: Vec<u64> = (1..=100).rev().map(|x| x * 1_000_000).collect();
-    assert_eq!(percentile_ns(&vals, 0.0), 1_000_000);
-    assert_eq!(percentile_ns(&vals, 0.50), 51_000_000);
-    assert_eq!(percentile_ns(&vals, 0.95), 95_000_000);
-    assert_eq!(percentile_ns(&vals, 0.99), 99_000_000);
-    assert_eq!(percentile_ns(&vals, 1.0), 100_000_000);
+    let single = summarize_tto_i64(&[42_000_000]);
+    assert_eq!(single.count, 1);
+    assert!((single.p50_ms - 42.0).abs() < 1e-9);
+    assert!((single.p99_ms - 42.0).abs() < 1e-9);
 
-    let summary = summarize_tto(&vals);
+    let vals: Vec<i64> = (1..=100).rev().map(|x| x * 1_000_000).collect();
+    let summary = summarize_tto_i64(&vals);
     assert_eq!(summary.count, 100);
+    assert_eq!(summary.neg_count, 0);
     assert!((summary.p50_ms - 51.0).abs() < 1e-9);
     assert!((summary.p95_ms - 95.0).abs() < 1e-9);
     assert!((summary.p99_ms - 99.0).abs() < 1e-9);
@@ -218,6 +273,14 @@ fn percentile_and_summary_math() {
     assert!((median_f64(&[10.0, 30.0, 20.0]) - 20.0).abs() < 1e-9);
     assert!((median_f64(&[10.0, 40.0, 20.0, 30.0]) - 25.0).abs() < 1e-9);
     assert_eq!(min_max_f64(&[5.0, 1.0, 9.0, 3.0]), (1.0, 9.0));
+}
+
+fn exact_writer(writer_id: u32, total_acked_seq: u64) -> ExpectedWriterState {
+    ExpectedWriterState {
+        writer_id,
+        total_acked_seq,
+        maybe_unacked_seq: None,
+    }
 }
 
 #[test]
@@ -250,11 +313,20 @@ fn verifier_detects_hand_made_lost_write() {
         warmup_ms: 0,
         window_ms: 0,
     };
-    let ok_rep = run_verifier(&verifier, &subpage_params, &[(0, 1), (1, 0)]).expect("verify ok");
+    let ok_rep = run_verifier(
+        &verifier,
+        &subpage_params,
+        &[exact_writer(0, 1), exact_writer(1, 0)],
+    )
+    .expect("verify ok");
     assert_eq!(ok_rep.lost_count, 0, "expected clean verify: {ok_rep:?}");
 
-    let lost_rep =
-        run_verifier(&verifier, &subpage_params, &[(0, 2), (1, 1)]).expect("verify lost");
+    let lost_rep = run_verifier(
+        &verifier,
+        &subpage_params,
+        &[exact_writer(0, 2), exact_writer(1, 1)],
+    )
+    .expect("verify lost");
     assert_eq!(
         lost_rep.lost_count, 2,
         "expected 2 lost writes: {lost_rep:?}"
@@ -279,8 +351,12 @@ fn verifier_detects_hand_made_lost_write() {
         warmup_ms: 0,
         window_ms: 0,
     };
-    let lost_counter =
-        run_verifier(&verifier, &counter_params, &[(0, 5), (1, 2)]).expect("verify lost counter");
+    let lost_counter = run_verifier(
+        &verifier,
+        &counter_params,
+        &[exact_writer(0, 5), exact_writer(1, 2)],
+    )
+    .expect("verify lost counter");
     assert_eq!(
         lost_counter.lost_count, 2,
         "expected diff of 2 lost increments: {lost_counter:?}"
@@ -347,9 +423,13 @@ fn smoke_locked_counter_zero_lost_writes() {
         observer_report.corrupt_details
     );
 
-    let expected: Vec<(u32, u64)> = writer_reports
+    let expected: Vec<ExpectedWriterState> = writer_reports
         .iter()
-        .map(|w| (w.writer_id, w.total_acked_seq))
+        .map(|w| ExpectedWriterState {
+            writer_id: w.writer_id,
+            total_acked_seq: w.total_acked_seq,
+            maybe_unacked_seq: w.maybe_unacked_seq,
+        })
         .collect();
     let verifier_mount = open_tcp_mount(srv.addr, &srv.blob_dir, srv.volume_id, JobId::new(3, 1))
         .expect("open verifier mount");
@@ -419,9 +499,13 @@ fn smoke_hot_extent_subpage_zero_lost_writes() {
         observer_report.corrupt_details
     );
 
-    let expected: Vec<(u32, u64)> = writer_reports
+    let expected: Vec<ExpectedWriterState> = writer_reports
         .iter()
-        .map(|w| (w.writer_id, w.total_acked_seq))
+        .map(|w| ExpectedWriterState {
+            writer_id: w.writer_id,
+            total_acked_seq: w.total_acked_seq,
+            maybe_unacked_seq: w.maybe_unacked_seq,
+        })
         .collect();
     let verifier_mount = open_tcp_mount(srv.addr, &srv.blob_dir, srv.volume_id, JobId::new(3, 1))
         .expect("open verifier mount");
@@ -540,21 +624,63 @@ tmpfs /dev/shm tmpfs rw,nosuid,nodev 0 0
 }
 
 #[test]
-fn s3_run_prefix_normalization_and_signed_tto() {
+fn s3_run_prefix_safety_and_signed_tto() {
     assert_eq!(
-        normalize_s3_run_prefix("bench/volsat", "run-1"),
+        normalize_s3_run_prefix("bench/volsat", "run-1").expect("valid prefix"),
         "bench/volsat/run-1/"
     );
     assert_eq!(
-        normalize_s3_run_prefix("bench/volsat/", "run-1"),
+        normalize_s3_run_prefix("bench/volsat/", "run-1").expect("valid prefix"),
         "bench/volsat/run-1/"
     );
     assert_eq!(
-        normalize_s3_run_prefix("/bench/volsat///", "/run-1/"),
+        normalize_s3_run_prefix("/bench/volsat///", "/run-1/").expect("valid prefix"),
         "bench/volsat/run-1/"
     );
-    assert_eq!(normalize_s3_run_prefix("", "run-1"), "run-1/");
-    assert_eq!(normalize_s3_run_prefix("///", "run-1"), "run-1/");
+    assert_eq!(
+        normalize_s3_run_prefix("", "run-1").expect("valid prefix"),
+        "run-1/"
+    );
+    assert_eq!(
+        normalize_s3_run_prefix("///", "run-1").expect("valid prefix"),
+        "run-1/"
+    );
+
+    // Empty, slash-only, multi-segment, and parent-ref run IDs must be refused.
+    assert!(normalize_s3_run_prefix("bench/volsat", "").is_err());
+    assert!(normalize_s3_run_prefix("bench/volsat", "///").is_err());
+    assert!(normalize_s3_run_prefix("bench/volsat", "a/b").is_err());
+    assert!(normalize_s3_run_prefix("bench/volsat", "..").is_err());
+    assert!(normalize_s3_run_prefix("bench/volsat", ".").is_err());
+    assert!(open_s3_store_from_env("").is_err());
+
+    // Deletion prefix check requires exact `<prefix><run-id>/` suffix with non-empty run-id.
+    assert!(validate_s3_deletion_prefix("bench/volsat/run-1/", "run-1").is_ok());
+    assert!(validate_s3_deletion_prefix("run-1/", "run-1").is_ok());
+    assert!(validate_s3_deletion_prefix("bench/volsat/", "run-1").is_err());
+    assert!(validate_s3_deletion_prefix("bench/volsat/other-run/", "run-1").is_err());
+    assert!(validate_s3_deletion_prefix("", "run-1").is_err());
+    assert!(validate_s3_deletion_prefix("bench/volsat/run-1/", "").is_err());
+    assert!(validate_s3_deletion_prefix("bench/volsat/xrun-1/", "run-1").is_err());
+
+    // Sanitized S3 error messages must never expose endpoint, bucket, or HTTP response body.
+    let cfg_err = sanitize_s3_error(
+        "s3 config",
+        &BlobError::InvalidConfig(
+            "endpoint https://secret.example.internal bucket secret-bucket".into(),
+        ),
+    );
+    assert!(!cfg_err.contains("secret.example.internal"));
+    assert!(!cfg_err.contains("secret-bucket"));
+    let http_err = sanitize_s3_error(
+        "s3 list",
+        &BlobError::HttpStatus {
+            status: 403,
+            message: "<Error><BucketName>secret-bucket</BucketName></Error>".into(),
+        },
+    );
+    assert!(http_err.contains("403"));
+    assert!(!http_err.contains("secret-bucket"));
 
     // Signed TTO counts negative samples without clamping them to zero.
     let signed = summarize_tto_i64(&[-2_000_000, -500_000, 1_000_000, 4_000_000, 10_000_000]);
@@ -567,4 +693,255 @@ fn s3_run_prefix_normalization_and_signed_tto() {
     assert_eq!(all_neg.count, 2);
     assert_eq!(all_neg.neg_count, 2);
     assert!(all_neg.max_ms < 0.0);
+}
+
+#[test]
+fn clock_offset_from_ping_samples_picks_min_rtt() {
+    assert_eq!(compute_clock_offset_from_pings(&[]), None);
+
+    // Round 1: rtt = 200 us, mid = 1_000_100, peer = 1_000_600 -> offset = +500 ns
+    // Round 2: rtt = 100 us (min), mid = 2_000_050, peer = 2_000_300 -> offset = +250 ns
+    // Round 3: rtt = 400 us, mid = 3_000_200, peer = 3_001_000 -> offset = +800 ns
+    let samples = [
+        (1_000_000, 1_000_600, 1_000_200),
+        (2_000_000, 2_000_300, 2_000_100),
+        (3_000_000, 3_001_000, 3_000_400),
+    ];
+    assert_eq!(
+        compute_clock_offset_from_pings(&samples),
+        Some(ClockOffsetSample {
+            offset_ns: 250,
+            uncertainty_ns: 50,
+            min_rtt_ns: 100,
+        })
+    );
+
+    // Negative offset (peer behind driver).
+    let behind = [(10_000_000, 9_999_500, 10_000_200)];
+    assert_eq!(
+        compute_clock_offset_from_pings(&behind),
+        Some(ClockOffsetSample {
+            offset_ns: -600,
+            uncertainty_ns: 100,
+            min_rtt_ns: 200,
+        })
+    );
+}
+
+#[test]
+fn cross_host_tto_filtering_and_placement_coverage() {
+    // 2 hosts, W=2, R=2: writers on [0, 1], observers on [1, 0].
+    let p2 = plan_host_placement(2, 2, 2);
+    assert!(p2.all_writers_have_cross_host_observer());
+
+    // 2 hosts, W=2, R=1: writers on [0, 1], observer on [1] -> writer 1 has no cross-host observer.
+    let p2_r1 = plan_host_placement(2, 2, 1);
+    assert!(!p2_r1.all_writers_have_cross_host_observer());
+
+    // 2 hosts, W=1, R=1: writer on [0], observer on [1] -> writer 0 has cross-host observer.
+    let p2_w1_r1 = plan_host_placement(2, 1, 1);
+    assert!(p2_w1_r1.all_writers_have_cross_host_observer());
+
+    // 3 hosts, W=5, R=2: every writer has at least one observer on a different host.
+    let p3_r2 = plan_host_placement(3, 5, 2);
+    assert!(p3_r2.all_writers_have_cross_host_observer());
+
+    // 1 host: never cross-host.
+    let p1 = plan_host_placement(1, 2, 2);
+    assert!(!p1.all_writers_have_cross_host_observer());
+
+    let mut ack_map = HashMap::new();
+    ack_map.insert((0u32, 1u64), 1_000_000u64); // writer 0 on host 0
+    ack_map.insert((1u32, 1u64), 2_000_000u64); // writer 1 on host 1
+
+    let obs_reports = vec![
+        ObserverReport {
+            reader_id: 0, // on host 1
+            observations: vec![
+                (0, 1, 1_005_000), // cross-host (+5 us)
+                (1, 1, 2_001_000), // same-host (+1 us)
+            ],
+            skipped_records: 3,
+            corrupt_records: 0,
+            corrupt_details: Vec::new(),
+            cpu_per_s: 0.0,
+            errors: BTreeMap::new(),
+        },
+        ObserverReport {
+            reader_id: 1, // on host 0
+            observations: vec![
+                (0, 1, 1_002_000), // same-host (+2 us)
+                (1, 1, 2_007_000), // cross-host (+7 us)
+            ],
+            skipped_records: 1,
+            corrupt_records: 0,
+            corrupt_details: Vec::new(),
+            cpu_per_s: 0.0,
+            errors: BTreeMap::new(),
+        },
+    ];
+
+    let split_multi = split_tto_samples_by_host(&p2, &ack_map, &obs_reports);
+    assert_eq!(split_multi.primary_ns, vec![5_000, 7_000]);
+    assert_eq!(split_multi.same_host_ns, vec![1_000, 2_000]);
+
+    // On 1 host, all samples go to primary_ns and same_host_ns stays empty.
+    let split_single = split_tto_samples_by_host(&p1, &ack_map, &obs_reports);
+    assert_eq!(split_single.primary_ns, vec![5_000, 1_000, 2_000, 7_000]);
+    assert!(split_single.same_host_ns.is_empty());
+}
+
+#[test]
+fn wait_tracker_counts_retries_and_tail_wait() {
+    // Zero ops during the measured window reports the full window length.
+    let mut zero_ops = WaitTracker::new(1_000_000_000, 11_000_000_000);
+    assert_eq!(zero_ops.finish(), 10_000_000_000);
+
+    // Ops at +2s and +5s (after retries), then stalled until +10s -> tail wait of 5s wins.
+    let mut tracker = WaitTracker::new(1_000_000_000, 11_000_000_000);
+    tracker.record_ack(900_000_000); // warmup ack: ignored
+    tracker.record_ack(3_000_000_000); // wait = 2s
+    tracker.record_ack(6_000_000_000); // wait = 3s
+    assert_eq!(tracker.finish(), 5_000_000_000);
+
+    // Interior gap larger than tail wait wins.
+    let mut interior = WaitTracker::new(1_000_000_000, 11_000_000_000);
+    interior.record_ack(2_000_000_000); // wait = 1s
+    interior.record_ack(9_500_000_000); // wait = 7.5s
+    assert_eq!(interior.finish(), 7_500_000_000);
+}
+
+#[test]
+fn disjoint_large_name_parser() {
+    assert_eq!(
+        parse_disjoint_large_name(&disjoint_large_file_name(0, 1)),
+        Some((0, 1))
+    );
+    assert_eq!(
+        parse_disjoint_large_name(&disjoint_large_file_name(15, 4209)),
+        Some((15, 4209))
+    );
+    assert_eq!(parse_disjoint_large_name("w0_l0.bin"), None);
+    assert_eq!(parse_disjoint_large_name("w0_s0.bin"), None);
+    assert_eq!(parse_disjoint_large_name("hot_extents.bin"), None);
+    assert_eq!(parse_disjoint_large_name("w0_l.bin"), None);
+}
+
+#[test]
+fn verifier_accepts_maybe_unacked_and_exact_multiple_rotation() {
+    let srv = InProcessVolumeServer::start("verify-edge", 9301);
+    let writer = open_tcp_mount(srv.addr, &srv.blob_dir, srv.volume_id, JobId::new(2, 1))
+        .expect("mount writer");
+    let verifier = open_tcp_mount(srv.addr, &srv.blob_dir, srv.volume_id, JobId::new(3, 1))
+        .expect("mount verifier");
+
+    let params = RunParams {
+        scenario: ScenarioKind::DisjointSmall,
+        writer_count: 1,
+        op_size_bytes: PAGE_BYTES as u64,
+        shared_inode: 0,
+        start_unix_ns: 0,
+        warmup_ms: 0,
+        window_ms: 0,
+    };
+
+    // 1. Write 1 valid page in w0_s0.bin.
+    let a0 = writer
+        .create(ROOT_INODE, &disjoint_small_file_name(0, 0), 0o644, 0, 0)
+        .expect("create f0");
+    let h0 = writer
+        .open(a0.inode, rvisor_warden_volume::OpenFlags::SHARED_WRITE)
+        .expect("open f0");
+    let mut page = [0u8; PAGE_BYTES];
+    encode_page_record(&mut page, 0, 1, now_unix_ns(), 0);
+    writer.write(h0, 0, &page).expect("write page 1");
+    writer.fsync(h0).expect("fsync f0");
+    writer.close(h0).expect("close f0");
+
+    // maybe_unacked_seq = Some(2) when seq 2 is absent passes.
+    let absent_ok = run_verifier(
+        &verifier,
+        &params,
+        &[ExpectedWriterState {
+            writer_id: 0,
+            total_acked_seq: 1,
+            maybe_unacked_seq: Some(2),
+        }],
+    )
+    .expect("verify maybe_unacked absent");
+    assert_eq!(absent_ok.lost_count, 0, "absent maybe_unacked should pass");
+
+    // Write valid seq 2: exact(0, 1) fails (unexpected size), while maybe_unacked_seq = Some(2)
+    // accepts present-and-valid.
+    let h0_again = writer
+        .open(a0.inode, rvisor_warden_volume::OpenFlags::SHARED_WRITE)
+        .expect("reopen f0");
+    encode_page_record(&mut page, 0, 2, now_unix_ns(), PAGE_BYTES as u64);
+    writer
+        .write(h0_again, PAGE_BYTES as u64, &page)
+        .expect("write page 2");
+    writer.fsync(h0_again).expect("fsync page 2");
+    writer.close(h0_again).expect("close f0");
+
+    let exact_fail =
+        run_verifier(&verifier, &params, &[exact_writer(0, 1)]).expect("verify exact fails");
+    assert!(
+        exact_fail.lost_count > 0,
+        "unexpected extra page without maybe_unacked should fail"
+    );
+
+    let present_ok = run_verifier(
+        &verifier,
+        &params,
+        &[ExpectedWriterState {
+            writer_id: 0,
+            total_acked_seq: 1,
+            maybe_unacked_seq: Some(2),
+        }],
+    )
+    .expect("verify maybe_unacked present");
+    assert_eq!(
+        present_ok.lost_count, 0,
+        "valid present maybe_unacked should pass: {present_ok:?}"
+    );
+
+    // 2. Exact-multiple rotation: fill remaining pages of w0_s0.bin up to
+    //    DISJOINT_SMALL_PAGES_PER_FILE and create an empty w0_s1.bin.
+    let h0_fill = writer
+        .open(a0.inode, rvisor_warden_volume::OpenFlags::SHARED_WRITE)
+        .expect("reopen f0 for fill");
+    let mut bulk = vec![0u8; (DISJOINT_SMALL_PAGES_PER_FILE as usize - 2) * PAGE_BYTES];
+    for seq in 3..=DISJOINT_SMALL_PAGES_PER_FILE {
+        let idx = (seq - 3) as usize;
+        let off = (seq - 1) * PAGE_BYTES as u64;
+        encode_page_record(
+            (&mut bulk[idx * PAGE_BYTES..(idx + 1) * PAGE_BYTES])
+                .try_into()
+                .expect("page slice"),
+            0,
+            seq,
+            now_unix_ns(),
+            off,
+        );
+    }
+    writer
+        .write(h0_fill, 2 * PAGE_BYTES as u64, &bulk)
+        .expect("write bulk pages");
+    writer.fsync(h0_fill).expect("fsync bulk pages");
+    writer.close(h0_fill).expect("close f0");
+
+    writer
+        .create(ROOT_INODE, &disjoint_small_file_name(0, 1), 0o644, 0, 0)
+        .expect("create empty rotated f1");
+
+    let rot_ok = run_verifier(
+        &verifier,
+        &params,
+        &[exact_writer(0, DISJOINT_SMALL_PAGES_PER_FILE)],
+    )
+    .expect("verify exact multiple rotation");
+    assert_eq!(
+        rot_ok.lost_count, 0,
+        "exact-multiple rotation with empty next file should pass: {rot_ok:?}"
+    );
 }

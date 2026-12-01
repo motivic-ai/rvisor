@@ -7,12 +7,14 @@ use std::fs;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use rvisor_blob::{BlobStore, LocalDirStore, RustlsHttpTransport, S3Config, S3Store, format_key};
+use rvisor_blob::{
+    BlobError, BlobStore, LocalDirStore, RustlsHttpTransport, S3Config, S3Store, format_key,
+};
 use rvisor_protocol::{BlobId, JobId, PlacementEpoch};
 use rvisor_warden_volume::{
     BlobReader, BlobUploader, EXTENT_ALIGN, ExtentConflictPolicy, InodeId, LockKind, LockResult,
@@ -26,6 +28,7 @@ pub const RECORD_MAGIC: u32 = 0x5653_4154;
 pub const RECORD_HEADER_LEN: usize = 32;
 pub const COUNTER_RECORD_LEN: usize = 40;
 pub const PAGE_BYTES: usize = EXTENT_ALIGN as usize;
+pub const LARGE_CHUNK_BYTES: usize = 1024 * 1024;
 pub const DISJOINT_SMALL_PAGES_PER_FILE: u64 = 1024;
 pub const HOT_EXTENT_SLOTS_PER_WRITER: u64 = 4;
 
@@ -251,7 +254,31 @@ impl RecordHeader {
     }
 }
 
-/// Encode a 4 KiB page carrying a `RecordHeader` at offset 0 and a matching trailing checksum at `4088..4096`.
+/// Fast 64-bit whole-body checksum over `bytes` keyed by `seed` (e.g. `RecordHeader::checksum`).
+pub fn compute_body_checksum(seed: u64, bytes: &[u8]) -> u64 {
+    let mut h = seed ^ (bytes.len() as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    let (chunks, rem) = bytes.as_chunks::<8>();
+    for chunk in chunks {
+        let w = u64::from_le_bytes(*chunk);
+        h ^= w.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        h = h.rotate_left(27).wrapping_mul(0x94d0_49bb_1331_11eb);
+    }
+    if !rem.is_empty() {
+        let mut tail = 0u64;
+        for (i, &b) in rem.iter().enumerate() {
+            tail |= u64::from(b) << (i * 8);
+        }
+        h ^= tail.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        h = h.rotate_left(27).wrapping_mul(0x94d0_49bb_1331_11eb);
+    }
+    h ^= h >> 30;
+    h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    h ^= h >> 27;
+    h = h.wrapping_mul(0x94d0_49bb_1331_11eb);
+    h ^ (h >> 31)
+}
+
+/// Encode a 4 KiB page carrying a `RecordHeader` at offset 0 and a whole-page checksum at `4088..4096`.
 pub fn encode_page_record(
     buf: &mut [u8; PAGE_BYTES],
     writer_id: u32,
@@ -263,7 +290,8 @@ pub fn encode_page_record(
     let fill = ((writer_id as u8).wrapping_mul(31)) ^ ((seq & 0xff) as u8) ^ 0x5a;
     buf.fill(fill);
     buf[..RECORD_HEADER_LEN].copy_from_slice(&hdr.encode());
-    buf[PAGE_BYTES - 8..].copy_from_slice(&hdr.checksum.to_le_bytes());
+    let body_sum = compute_body_checksum(hdr.checksum, &buf[..PAGE_BYTES - 8]);
+    buf[PAGE_BYTES - 8..].copy_from_slice(&body_sum.to_le_bytes());
     hdr
 }
 
@@ -273,16 +301,82 @@ pub fn decode_and_verify_page_record(page: &[u8], context: u64) -> Result<Record
     }
     let hdr = RecordHeader::decode_and_verify(&page[..RECORD_HEADER_LEN], context)?;
     let trailer = u64::from_le_bytes(page[PAGE_BYTES - 8..].try_into().expect("8 bytes"));
-    if trailer != hdr.checksum {
+    let expected = compute_body_checksum(hdr.checksum, &page[..PAGE_BYTES - 8]);
+    if trailer != expected {
         return Err(format!(
-            "torn page trailer for writer={} seq={}: header={:#018x} trailer={:#018x}",
-            hdr.writer_id, hdr.seq, hdr.checksum, trailer
+            "page body checksum mismatch for writer={} seq={}: got={trailer:#018x} expected={expected:#018x}",
+            hdr.writer_id, hdr.seq
         ));
     }
     Ok(hdr)
 }
 
-/// Encode a sub-page slot (`32` or `64` bytes) with a `RecordHeader` and trailing checksum copy when `slot.len() >= 40`.
+/// Context value binding a `disjoint_files (large)` chunk header to both its file size and chunk index.
+pub fn large_chunk_context(file_len: u64, chunk_idx: u64) -> u64 {
+    file_len.wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(17)
+        ^ chunk_idx.wrapping_mul(0xbf58_476d_1ce4_e5b9)
+        ^ 0x4c41_5247_4543_484b
+}
+
+/// Encode one chunk of a `disjoint_files (large)` file carrying its `RecordHeader` (bound to
+/// `(file_len, chunk_idx)`) at byte 0 and a whole-chunk checksum in the last 8 bytes.
+pub fn encode_large_chunk(
+    chunk: &mut [u8],
+    writer_id: u32,
+    seq: u64,
+    ts_ns: u64,
+    file_len: u64,
+    chunk_idx: u64,
+) -> Result<RecordHeader, String> {
+    if chunk.len() < RECORD_HEADER_LEN + 8 {
+        return Err(format!(
+            "large chunk too small: {} < {}",
+            chunk.len(),
+            RECORD_HEADER_LEN + 8
+        ));
+    }
+    let ctx = large_chunk_context(file_len, chunk_idx);
+    let hdr = RecordHeader::new(writer_id, seq, ts_ns, ctx);
+    let fill = ((writer_id as u8).wrapping_mul(29))
+        ^ ((seq & 0xff) as u8)
+        ^ ((chunk_idx as u8).wrapping_mul(13))
+        ^ 0x3c;
+    chunk.fill(fill);
+    chunk[..RECORD_HEADER_LEN].copy_from_slice(&hdr.encode());
+    let body_end = chunk.len() - 8;
+    let body_sum = compute_body_checksum(hdr.checksum, &chunk[..body_end]);
+    chunk[body_end..].copy_from_slice(&body_sum.to_le_bytes());
+    Ok(hdr)
+}
+
+/// Decode and verify every byte of one `disjoint_files (large)` chunk.
+pub fn decode_and_verify_large_chunk(
+    chunk: &[u8],
+    file_len: u64,
+    chunk_idx: u64,
+) -> Result<RecordHeader, String> {
+    if chunk.len() < RECORD_HEADER_LEN + 8 {
+        return Err(format!(
+            "short large chunk {chunk_idx}: {} < {}",
+            chunk.len(),
+            RECORD_HEADER_LEN + 8
+        ));
+    }
+    let ctx = large_chunk_context(file_len, chunk_idx);
+    let hdr = RecordHeader::decode_and_verify(&chunk[..RECORD_HEADER_LEN], ctx)?;
+    let body_end = chunk.len() - 8;
+    let trailer = u64::from_le_bytes(chunk[body_end..].try_into().expect("8 bytes"));
+    let expected = compute_body_checksum(hdr.checksum, &chunk[..body_end]);
+    if trailer != expected {
+        return Err(format!(
+            "large chunk {chunk_idx} body checksum mismatch for writer={} seq={}: got={trailer:#018x} expected={expected:#018x}",
+            hdr.writer_id, hdr.seq
+        ));
+    }
+    Ok(hdr)
+}
+
+/// Encode a sub-page slot (`32` or `64` bytes) with a `RecordHeader` and whole-slot checksum when `slot.len() >= 40`.
 pub fn encode_subpage_record(
     slot: &mut [u8],
     writer_id: u32,
@@ -295,8 +389,9 @@ pub fn encode_subpage_record(
     slot.fill(fill);
     slot[..RECORD_HEADER_LEN].copy_from_slice(&hdr.encode());
     if slot.len() >= RECORD_HEADER_LEN + 8 {
-        let len = slot.len();
-        slot[len - 8..].copy_from_slice(&hdr.checksum.to_le_bytes());
+        let body_end = slot.len() - 8;
+        let body_sum = compute_body_checksum(hdr.checksum, &slot[..body_end]);
+        slot[body_end..].copy_from_slice(&body_sum.to_le_bytes());
     }
     hdr
 }
@@ -304,11 +399,13 @@ pub fn encode_subpage_record(
 pub fn decode_and_verify_subpage_record(slot: &[u8], context: u64) -> Result<RecordHeader, String> {
     let hdr = RecordHeader::decode_and_verify(slot, context)?;
     if slot.len() >= RECORD_HEADER_LEN + 8 {
-        let trailer = u64::from_le_bytes(slot[slot.len() - 8..].try_into().expect("8 bytes"));
-        if trailer != hdr.checksum {
+        let body_end = slot.len() - 8;
+        let trailer = u64::from_le_bytes(slot[body_end..].try_into().expect("8 bytes"));
+        let expected = compute_body_checksum(hdr.checksum, &slot[..body_end]);
+        if trailer != expected {
             return Err(format!(
-                "torn subpage trailer for writer={} seq={}: header={:#018x} trailer={:#018x}",
-                hdr.writer_id, hdr.seq, hdr.checksum, trailer
+                "subpage body checksum mismatch for writer={} seq={}: got={trailer:#018x} expected={expected:#018x}",
+                hdr.writer_id, hdr.seq
             ));
         }
     }
@@ -346,26 +443,6 @@ pub fn decode_and_verify_counter_record(
     Ok((counter, Some(hdr)))
 }
 
-fn percentile_sorted_ns(sorted: &[u64], pct: f64) -> u64 {
-    if sorted.is_empty() {
-        return 0;
-    }
-    let p = pct.clamp(0.0, 1.0);
-    let idx = ((sorted.len() as f64 - 1.0) * p).round() as usize;
-    sorted[idx.min(sorted.len() - 1)]
-}
-
-/// Nearest-rank percentile over an unsorted or sorted slice of nanosecond latencies.
-#[allow(dead_code)]
-pub fn percentile_ns(samples: &[u64], pct: f64) -> u64 {
-    if samples.is_empty() {
-        return 0;
-    }
-    let mut sorted = samples.to_vec();
-    sorted.sort_unstable();
-    percentile_sorted_ns(&sorted, pct)
-}
-
 fn percentile_sorted_i64(sorted: &[i64], pct: f64) -> i64 {
     if sorted.is_empty() {
         return 0;
@@ -385,23 +462,6 @@ pub struct TtoSummary {
     pub max_ms: f64,
 }
 
-#[allow(dead_code)]
-pub fn summarize_tto(samples_ns: &[u64]) -> TtoSummary {
-    if samples_ns.is_empty() {
-        return TtoSummary::default();
-    }
-    let mut sorted = samples_ns.to_vec();
-    sorted.sort_unstable();
-    TtoSummary {
-        count: sorted.len(),
-        neg_count: 0,
-        p50_ms: percentile_sorted_ns(&sorted, 0.50) as f64 / 1_000_000.0,
-        p95_ms: percentile_sorted_ns(&sorted, 0.95) as f64 / 1_000_000.0,
-        p99_ms: percentile_sorted_ns(&sorted, 0.99) as f64 / 1_000_000.0,
-        max_ms: *sorted.last().unwrap_or(&0) as f64 / 1_000_000.0,
-    }
-}
-
 /// Summarize uncorrected signed time-to-observe samples (in nanoseconds), counting negative
 /// entries instead of silently clamping them to zero.
 pub fn summarize_tto_i64(samples_ns: &[i64]) -> TtoSummary {
@@ -418,6 +478,69 @@ pub fn summarize_tto_i64(samples_ns: &[i64]) -> TtoSummary {
         p95_ms: percentile_sorted_i64(&sorted, 0.95) as f64 / 1_000_000.0,
         p99_ms: percentile_sorted_i64(&sorted, 0.99) as f64 / 1_000_000.0,
         max_ms: *sorted.last().unwrap_or(&0) as f64 / 1_000_000.0,
+    }
+}
+
+/// Cristian/NTP clock offset estimate (`peer_unix_ns - (t0 + t1) / 2`) from the minimum-RTT ping.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct ClockOffsetSample {
+    pub offset_ns: i64,
+    pub uncertainty_ns: u64,
+    pub min_rtt_ns: u64,
+}
+
+/// Compute the peer clock offset and `± min_rtt/2` uncertainty from `(t0_ns, peer_unix_ns, t1_ns)`
+/// ping rounds, selecting the round with the smallest round-trip time `t1 - t0`.
+pub fn compute_clock_offset_from_pings(rounds: &[(u64, u64, u64)]) -> Option<ClockOffsetSample> {
+    let &(t0, peer, t1) = rounds
+        .iter()
+        .min_by_key(|&&(t0, _, t1)| t1.saturating_sub(t0))?;
+    let min_rtt_ns = t1.saturating_sub(t0);
+    let midpoint = (i128::from(t0) + i128::from(t1)) / 2;
+    let offset_ns =
+        (i128::from(peer) - midpoint).clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64;
+    Some(ClockOffsetSample {
+        offset_ns,
+        uncertainty_ns: min_rtt_ns / 2,
+        min_rtt_ns,
+    })
+}
+
+/// Tracks the longest single wait between acknowledged operations for one writer inside
+/// `[measure_start_ns, measure_end_ns]`, spanning failed/retried attempts and folding any
+/// unfinished wait at `measure_end_ns` into the maximum.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct WaitTracker {
+    measure_start_ns: u64,
+    measure_end_ns: u64,
+    last_ack_ns: u64,
+    max_wait_ns: u64,
+}
+
+impl WaitTracker {
+    pub fn new(measure_start_ns: u64, measure_end_ns: u64) -> Self {
+        Self {
+            measure_start_ns,
+            measure_end_ns,
+            last_ack_ns: measure_start_ns,
+            max_wait_ns: 0,
+        }
+    }
+
+    pub fn record_ack(&mut self, ack_ns: u64) {
+        if ack_ns < self.measure_start_ns {
+            return;
+        }
+        let clamped = ack_ns.min(self.measure_end_ns);
+        let wait = clamped.saturating_sub(self.last_ack_ns);
+        self.max_wait_ns = self.max_wait_ns.max(wait);
+        self.last_ack_ns = clamped;
+    }
+
+    pub fn finish(&mut self) -> u64 {
+        let tail = self.measure_end_ns.saturating_sub(self.last_ack_ns);
+        self.max_wait_ns = self.max_wait_ns.max(tail);
+        self.max_wait_ns
     }
 }
 
@@ -478,15 +601,61 @@ impl BlobKind {
 }
 
 /// Normalize `<base_prefix><run_id>/` into a clean S3 key prefix ending in `/` (no duplicate
-/// or leading slashes).
-pub fn normalize_s3_run_prefix(base_prefix: &str, run_id: &str) -> String {
+/// or leading slashes). Refuses an empty or multi-segment `run_id` so operations can never
+/// target the parent prefix or bucket root.
+pub fn normalize_s3_run_prefix(base_prefix: &str, run_id: &str) -> Result<String, String> {
     let base = base_prefix.trim().trim_matches('/');
     let run = run_id.trim().trim_matches('/');
-    match (base.is_empty(), run.is_empty()) {
-        (true, true) => String::new(),
-        (true, false) => format!("{run}/"),
-        (false, true) => format!("{base}/"),
-        (false, false) => format!("{base}/{run}/"),
+    if run.is_empty() {
+        return Err("S3 run_id must be non-empty".to_owned());
+    }
+    if run.contains('/') || run == "." || run == ".." {
+        return Err("S3 run_id must be a single path segment".to_owned());
+    }
+    if base.is_empty() {
+        Ok(format!("{run}/"))
+    } else {
+        Ok(format!("{base}/{run}/"))
+    }
+}
+
+/// Verify that a store prefix strictly targets `<prefix><run_id>/` for a non-empty `run_id`.
+pub fn validate_s3_deletion_prefix(store_prefix: &str, run_id: &str) -> Result<(), String> {
+    let expected_suffix = normalize_s3_run_prefix("", run_id)?;
+    let trimmed = store_prefix.trim();
+    if trimmed.is_empty() {
+        return Err("refusing S3 deletion against empty store prefix".to_owned());
+    }
+    if trimmed == expected_suffix || trimmed.ends_with(&format!("/{expected_suffix}")) {
+        Ok(())
+    } else {
+        Err("refusing S3 deletion: store prefix does not match run_id/".to_owned())
+    }
+}
+
+/// Map a `BlobError` into a diagnostic string that never echoes raw endpoints, bucket names,
+/// prefixes, or credentials.
+pub fn sanitize_s3_error(context: &str, err: &BlobError) -> String {
+    match err {
+        BlobError::InvalidConfig(_) => {
+            format!("{context}: invalid S3 endpoint or bucket configuration (details redacted)")
+        }
+        BlobError::Unauthorized(_) => {
+            format!("{context}: unauthorized (details redacted)")
+        }
+        BlobError::ExternalNotFound { .. } => {
+            format!("{context}: external object not found (details redacted)")
+        }
+        BlobError::ExternalContentChanged { .. } => {
+            format!("{context}: external object changed (details redacted)")
+        }
+        BlobError::HttpStatus { status, .. } => {
+            format!("{context}: unexpected HTTP status {status}")
+        }
+        BlobError::Io(io_err) => {
+            format!("{context}: I/O error ({})", io_err.kind())
+        }
+        other => format!("{context}: {other}"),
     }
 }
 
@@ -527,8 +696,11 @@ fn parse_optional_bool_env(name: &str) -> Option<bool> {
 /// Open an `S3Store` from this process's `RVISOR_VOLUME_S3_*` environment variables scoped to
 /// `run_id`, returning `Ok(None)` when `RVISOR_VOLUME_S3_ENDPOINT` is unset/empty.
 ///
-/// Never includes credentials, bucket names, prefixes, or endpoints in error messages.
+/// Refuses an empty `run_id` and never includes credentials, bucket names, prefixes, or
+/// endpoints in error messages.
 pub fn open_s3_store_from_env(run_id: &str) -> Result<Option<S3Store>, String> {
+    let base_prefix = env::var("RVISOR_VOLUME_S3_PREFIX").unwrap_or_default();
+    let run_prefix = normalize_s3_run_prefix(&base_prefix, run_id)?;
     let Some(endpoint) = env::var("RVISOR_VOLUME_S3_ENDPOINT")
         .ok()
         .map(|s| s.trim().to_owned())
@@ -556,7 +728,6 @@ pub fn open_s3_store_from_env(run_id: &str) -> Result<Option<S3Store>, String> {
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "us-east-1".to_owned());
-    let base_prefix = env::var("RVISOR_VOLUME_S3_PREFIX").unwrap_or_default();
     let session_token = env::var("RVISOR_VOLUME_S3_SESSION_TOKEN")
         .ok()
         .map(|s| s.trim().to_owned())
@@ -564,13 +735,8 @@ pub fn open_s3_store_from_env(run_id: &str) -> Result<Option<S3Store>, String> {
     let path_style = parse_optional_bool_env("RVISOR_VOLUME_S3_PATH_STYLE")
         .unwrap_or_else(|| default_s3_path_style(&endpoint, &bucket));
 
-    let run_prefix = normalize_s3_run_prefix(&base_prefix, run_id);
     let mut cfg = S3Config::new(endpoint, region, bucket, access_key, secret_key);
-    cfg.prefix = if run_prefix.is_empty() {
-        None
-    } else {
-        Some(run_prefix)
-    };
+    cfg.prefix = Some(run_prefix);
     cfg.session_token = session_token;
     cfg.path_style = path_style;
     cfg.versioned = false;
@@ -581,23 +747,28 @@ pub fn open_s3_store_from_env(run_id: &str) -> Result<Option<S3Store>, String> {
         cfg.connect_timeout,
         cfg.io_timeout,
     ));
-    let store =
-        S3Store::with_transport(cfg, transport).map_err(|e| format!("open S3Store failed: {e}"))?;
+    let store = S3Store::with_transport(cfg, transport)
+        .map_err(|e| sanitize_s3_error("open S3Store failed", &e))?;
     Ok(Some(store))
 }
 
-/// Delete all keys stored under `store`'s run prefix.
+/// Delete all keys stored under `store`'s run prefix `<prefix><run_id>/`.
 ///
-/// Tries `S3Store::purge_prefix("")` first (handles both versioned and unversioned buckets);
-/// if `ListObjectVersions` is refused (e.g. IAM allows `ListBucket` + `DeleteObject` only),
-/// falls back to `BlobStore::list(None)` (`ListObjectsV2` scoped to the run prefix) +
+/// Validates that `run_id` is non-empty and matches `store.prefix()` before issuing any S3
+/// request. Tries `S3Store::purge_prefix("")` first (handles both versioned and unversioned
+/// buckets); if `ListObjectVersions` is refused, falls back to `BlobStore::list(None)` +
 /// `S3Store::delete_objects`.
-pub fn delete_s3_run_keys(store: &S3Store) -> Result<u64, String> {
+pub fn delete_s3_run_keys(store: &S3Store, run_id: &str) -> Result<u64, String> {
+    validate_s3_deletion_prefix(store.prefix(), run_id)?;
     match store.purge_prefix("") {
         Ok(n) => Ok(n),
         Err(purge_err) => {
             let entries = store.list(None).map_err(|list_err| {
-                format!("S3 cleanup failed (purge_prefix: {purge_err}; list: {list_err})")
+                format!(
+                    "{}; {}",
+                    sanitize_s3_error("S3 purge_prefix failed", &purge_err),
+                    sanitize_s3_error("S3 list failed", &list_err)
+                )
             })?;
             if entries.is_empty() {
                 return Ok(0);
@@ -613,7 +784,7 @@ pub fn delete_s3_run_keys(store: &S3Store) -> Result<u64, String> {
             let count = objects.len() as u64;
             store
                 .delete_objects(&objects)
-                .map_err(|e| format!("S3 delete_objects cleanup failed: {e}"))?;
+                .map_err(|e| sanitize_s3_error("S3 delete_objects cleanup failed", &e))?;
             Ok(count)
         }
     }
@@ -630,8 +801,22 @@ pub struct HostPlacement {
     pub verifier_host: usize,
 }
 
+impl HostPlacement {
+    /// True iff `num_hosts >= 2` and every writer has at least one observer on a different host.
+    pub fn all_writers_have_cross_host_observer(&self) -> bool {
+        self.num_hosts >= 2
+            && self
+                .writer_hosts
+                .iter()
+                .all(|&wh| self.reader_hosts.iter().any(|&rh| rh != wh))
+    }
+}
+
 /// Spread writers round-robin starting at host A (index 0) and readers round-robin starting
-/// at host B (index 1 when `num_hosts >= 2`). Verifier runs on a different host from writer 0.
+/// at host B (index 1 when `num_hosts >= 2`). With `num_hosts >= 2`, every writer has at least
+/// one observer on a different host whenever `readers >= 2` (or `writers <= 1`); when
+/// `readers == 1` and `writers >= 2`, writers on host B have no cross-host observer.
+/// Verifier runs on host B (different from writer 0 when `num_hosts >= 2`).
 pub fn plan_host_placement(num_hosts: usize, writers: u32, readers: u32) -> HostPlacement {
     let n = num_hosts.max(1);
     let mut writer_hosts = Vec::with_capacity(writers as usize);
@@ -660,6 +845,54 @@ pub fn plan_host_placement(num_hosts: usize, writers: u32, readers: u32) -> Host
         readers_per_host,
         verifier_host,
     }
+}
+
+/// Cross-host and same-host signed time-to-observe samples (in nanoseconds).
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct SplitTtoSamples {
+    /// Cross-host samples (`writer_host != reader_host`) when `num_hosts >= 2`, or all samples on 1 host.
+    pub primary_ns: Vec<i64>,
+    /// Same-host samples (`writer_host == reader_host`) when `num_hosts >= 2`; empty on 1 host.
+    pub same_host_ns: Vec<i64>,
+}
+
+/// Separate signed `(obs_ns - ack_ns)` time-to-observe samples into cross-host (`primary_ns`)
+/// and same-host (`same_host_ns`) buckets when `placement.num_hosts >= 2`.
+pub fn split_tto_samples_by_host(
+    placement: &HostPlacement,
+    ack_map: &HashMap<(u32, u64), u64>,
+    observer_reports: &[ObserverReport],
+) -> SplitTtoSamples {
+    let mut out = SplitTtoSamples::default();
+    for obs in observer_reports {
+        let r_host = placement
+            .reader_hosts
+            .get(obs.reader_id as usize)
+            .copied()
+            .unwrap_or(0);
+        for &(wid, seq, obs_ns) in &obs.observations {
+            if let Some(&ack_ns) = ack_map.get(&(wid, seq)) {
+                let diff = (i128::from(obs_ns) - i128::from(ack_ns))
+                    .clamp(i128::from(i64::MIN), i128::from(i64::MAX))
+                    as i64;
+                if placement.num_hosts >= 2 {
+                    let w_host = placement
+                        .writer_hosts
+                        .get(wid as usize)
+                        .copied()
+                        .unwrap_or(0);
+                    if w_host != r_host {
+                        out.primary_ns.push(diff);
+                    } else {
+                        out.same_host_ns.push(diff);
+                    }
+                } else {
+                    out.primary_ns.push(diff);
+                }
+            }
+        }
+    }
+    out
 }
 
 /// Format per-host counts as `"N"` for 1 host or `"a/b"` (generally `"a/b/..."`) for multiple hosts.
@@ -950,14 +1183,31 @@ pub fn detect_storage_label(dir: &Path) -> String {
     }
 }
 
+type LastBlobCache = Mutex<Option<(BlobId, Vec<u8>)>>;
+
 /// Content-addressed blob uploader/reader backed by any `BlobStore` (`LocalDirStore` or `S3Store`).
+///
+/// When `cache_last_blob` is enabled (verifier role only), caches the single most recently fetched
+/// immutable content-addressed blob so reading 2,048 4 KiB extents packed into one 8 MiB blob
+/// issues one full-blob GET instead of 2,048 sequential 4 KiB range GETs.
 pub struct BlobStoreBridge {
     store: Arc<dyn BlobStore>,
+    last_blob: Option<LastBlobCache>,
 }
 
 impl BlobStoreBridge {
     pub fn new(store: Arc<dyn BlobStore>) -> Self {
-        Self { store }
+        Self {
+            store,
+            last_blob: None,
+        }
+    }
+
+    pub fn new_verifier(store: Arc<dyn BlobStore>) -> Self {
+        Self {
+            store,
+            last_blob: Some(Mutex::new(None)),
+        }
     }
 }
 
@@ -966,7 +1216,7 @@ impl BlobUploader for BlobStoreBridge {
         let (blob_id, _meta) = self
             .store
             .put_data(bytes)
-            .map_err(|e| VolumeClientError::BlobIo(e.to_string()))?;
+            .map_err(|e| VolumeClientError::BlobIo(sanitize_s3_error("put_data", &e)))?;
         Ok((blob_id, 0, bytes.len() as u32))
     }
 }
@@ -978,9 +1228,43 @@ impl BlobReader for BlobStoreBridge {
         offset: u32,
         len: u32,
     ) -> Result<Vec<u8>, VolumeClientError> {
+        if let Some(ref cache_lock) = self.last_blob {
+            let start = offset as usize;
+            let end = start
+                .checked_add(len as usize)
+                .ok_or_else(|| VolumeClientError::BlobIo("extent slice overflow".into()))?;
+            {
+                let guard = cache_lock.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some((ref cached_id, ref data)) = *guard
+                    && cached_id == blob
+                {
+                    if end > data.len() {
+                        return Err(VolumeClientError::BlobIo(format!(
+                            "extent slice {start}..{end} exceeds blob length {}",
+                            data.len()
+                        )));
+                    }
+                    return Ok(data[start..end].to_vec());
+                }
+            }
+            let full = self
+                .store
+                .get(blob)
+                .map_err(|e| VolumeClientError::BlobIo(sanitize_s3_error("get", &e)))?;
+            if end > full.len() {
+                return Err(VolumeClientError::BlobIo(format!(
+                    "extent slice {start}..{end} exceeds blob length {}",
+                    full.len()
+                )));
+            }
+            let slice = full[start..end].to_vec();
+            let mut guard = cache_lock.lock().unwrap_or_else(|e| e.into_inner());
+            *guard = Some((*blob, full));
+            return Ok(slice);
+        }
         self.store
             .get_range(blob, u64::from(offset), len as usize)
-            .map_err(|e| VolumeClientError::BlobIo(e.to_string()))
+            .map_err(|e| VolumeClientError::BlobIo(sanitize_s3_error("get_range", &e)))
     }
 }
 
@@ -1104,8 +1388,13 @@ pub fn open_tcp_mount_with_store(
     store: Arc<dyn BlobStore>,
     volume_id: VolumeId,
     job_id: JobId,
+    cache_last_blob: bool,
 ) -> Result<TcpMount, String> {
-    let blobs = Arc::new(BlobStoreBridge::new(store));
+    let blobs = Arc::new(if cache_last_blob {
+        BlobStoreBridge::new_verifier(store)
+    } else {
+        BlobStoreBridge::new(store)
+    });
     let transport = Arc::new(
         TcpVolumeTransport::connect(service_addr, Duration::from_secs(30))
             .map_err(|e| format!("connect volume service: {e}"))?,
@@ -1117,17 +1406,6 @@ pub fn open_tcp_mount_with_store(
         .map_err(|e| format!("mount SharedVolumeMount: {e}"))
 }
 
-pub fn open_tcp_mount(
-    service_addr: SocketAddr,
-    blob_dir: &Path,
-    volume_id: VolumeId,
-    job_id: JobId,
-) -> Result<TcpMount, String> {
-    let store: Arc<dyn BlobStore> =
-        Arc::new(LocalDirStore::open(blob_dir).map_err(|e| format!("open blob store: {e}"))?);
-    open_tcp_mount_with_store(service_addr, store, volume_id, job_id)
-}
-
 /// Open a `TcpMount` choosing `S3Store` when `RVISOR_VOLUME_S3_ENDPOINT` is set in this process's
 /// environment, or `LocalDirStore` at `blob_dir` otherwise.
 pub fn open_peer_tcp_mount(
@@ -1136,13 +1414,18 @@ pub fn open_peer_tcp_mount(
     run_id: &str,
     volume_id: VolumeId,
     job_id: JobId,
+    cache_last_blob: bool,
 ) -> Result<(TcpMount, BlobKind), String> {
     if let Some(s3) = open_s3_store_from_env(run_id)? {
         let store: Arc<dyn BlobStore> = Arc::new(s3);
-        let mount = open_tcp_mount_with_store(service_addr, store, volume_id, job_id)?;
+        let mount =
+            open_tcp_mount_with_store(service_addr, store, volume_id, job_id, cache_last_blob)?;
         Ok((mount, BlobKind::S3))
     } else {
-        let mount = open_tcp_mount(service_addr, blob_dir, volume_id, job_id)?;
+        let store: Arc<dyn BlobStore> =
+            Arc::new(LocalDirStore::open(blob_dir).map_err(|e| format!("open blob store: {e}"))?);
+        let mount =
+            open_tcp_mount_with_store(service_addr, store, volume_id, job_id, cache_last_blob)?;
         Ok((mount, BlobKind::LocalDir))
     }
 }
@@ -1171,14 +1454,29 @@ impl RunParams {
     }
 }
 
+/// Expected post-run state for one writer passed from driver to verifier.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct ExpectedWriterState {
+    pub writer_id: u32,
+    pub total_acked_seq: u64,
+    /// Set only if this writer's last publish attempt (`total_acked_seq + 1`) returned an error
+    /// and could not be cleanly discarded (`SharedVolumeMount` has no `discard_dirty` API) or
+    /// unlinked. The verifier accepts either absent (`total_acked_seq`) or present-and-valid
+    /// (`maybe_unacked_seq`) for this exact record only.
+    pub maybe_unacked_seq: Option<u64>,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct WriterReport {
     pub writer_id: u32,
     pub total_acked_seq: u64,
+    pub maybe_unacked_seq: Option<u64>,
     pub measured_ops: u64,
     pub measured_bytes: u64,
     pub max_op_wait_ns: u64,
-    pub cpu_secs: f64,
+    pub cpu_per_s: f64,
+    pub corrupt_reads: u64,
+    pub corrupt_details: Vec<String>,
     pub errors: BTreeMap<String, u64>,
     pub acks: Vec<(u64, u64)>,
 }
@@ -1186,7 +1484,8 @@ pub struct WriterReport {
 #[derive(Clone, Debug, Default)]
 pub struct ObserverReport {
     pub reader_id: u32,
-    pub cpu_secs: f64,
+    pub cpu_per_s: f64,
+    pub skipped_records: u64,
     pub errors: BTreeMap<String, u64>,
     pub corrupt_records: u64,
     pub corrupt_details: Vec<String>,
@@ -1195,7 +1494,6 @@ pub struct ObserverReport {
 
 #[derive(Clone, Debug, Default)]
 pub struct VerifierReport {
-    pub checked_records: u64,
     pub lost_count: u64,
     pub details: Vec<String>,
 }
@@ -1238,6 +1536,62 @@ pub fn sleep_until_unix_ns(target_ns: u64) {
             thread::yield_now();
         }
     }
+}
+
+fn sleep_until_unix_ns_or_stop(target_ns: u64, stop: &AtomicBool) {
+    loop {
+        if stop.load(Ordering::Acquire) {
+            break;
+        }
+        let now = now_unix_ns();
+        if now >= target_ns {
+            break;
+        }
+        let rem_ns = target_ns - now;
+        if rem_ns > 20_000_000 {
+            thread::sleep(Duration::from_millis(15));
+        } else if rem_ns > 2_000_000 {
+            thread::sleep(Duration::from_nanos(rem_ns - 1_000_000));
+        } else if rem_ns > 100_000 {
+            thread::sleep(Duration::from_micros(50));
+        } else {
+            thread::yield_now();
+        }
+    }
+}
+
+/// Run `f` while a scoped sampler thread reads `/proc/self/stat` at `measure_start` and
+/// `measure_end` so long operations or blocked writers do not skew peer CPU accounting.
+fn with_window_cpu_sampling<F, R>(measure_start: u64, measure_end: u64, f: F) -> (R, f64)
+where
+    F: FnOnce() -> R,
+{
+    let stop = AtomicBool::new(false);
+    thread::scope(|s| {
+        let sampler = s.spawn(|| {
+            sleep_until_unix_ns_or_stop(measure_start, &stop);
+            if stop.load(Ordering::Acquire) {
+                return 0.0;
+            }
+            let start_ticks = sample_proc_cpu_ticks(0);
+            let actual_start = now_unix_ns();
+            sleep_until_unix_ns_or_stop(measure_end, &stop);
+            let end_ticks = sample_proc_cpu_ticks(0);
+            let actual_end = now_unix_ns();
+            match (start_ticks, end_ticks) {
+                (Some(st), Some(en)) if actual_end > actual_start => {
+                    let cpu_secs = en.saturating_sub(st) as f64 / clock_ticks_per_sec();
+                    let wall_secs = (actual_end - actual_start) as f64 / 1_000_000_000.0;
+                    cpu_secs / wall_secs
+                }
+                _ => 0.0,
+            }
+        });
+        let out = f();
+        stop.store(true, Ordering::Release);
+        let cpu_per_s = sampler.join().unwrap_or(0.0);
+        (out, cpu_per_s)
+    })
 }
 
 /// Query kernel `CLK_TCK` once (defaults to 100 Hz on Linux).
@@ -1303,6 +1657,18 @@ pub fn disjoint_large_file_name(writer_id: u32, seq: u64) -> String {
     format!("w{writer_id}_l{seq}.bin")
 }
 
+/// Parse `"w<writer_id>_l<seq>.bin"` into `(writer_id, seq)`.
+pub fn parse_disjoint_large_name(name: &str) -> Option<(u32, u64)> {
+    let rest = name.strip_prefix('w')?.strip_suffix(".bin")?;
+    let (w_str, s_str) = rest.split_once("_l")?;
+    let wid = w_str.parse::<u32>().ok()?;
+    let seq = s_str.parse::<u64>().ok()?;
+    if seq == 0 {
+        return None;
+    }
+    Some((wid, seq))
+}
+
 /// Execute the writer role for one data-point repetition on `mount`.
 pub fn run_writer<T: VolumeTransport, U: BlobUploader, R: BlobReader>(
     mount: &SharedVolumeMount<T, U, R>,
@@ -1312,10 +1678,26 @@ pub fn run_writer<T: VolumeTransport, U: BlobUploader, R: BlobReader>(
     let measure_start = params.measure_start_ns();
     let measure_end = params.measure_end_ns();
 
+    let (res, cpu_per_s) = with_window_cpu_sampling(measure_start, measure_end, || {
+        run_writer_inner(mount, writer_id, params, measure_start, measure_end)
+    });
+    let mut report = res?;
+    report.cpu_per_s = cpu_per_s;
+    Ok(report)
+}
+
+fn run_writer_inner<T: VolumeTransport, U: BlobUploader, R: BlobReader>(
+    mount: &SharedVolumeMount<T, U, R>,
+    writer_id: u32,
+    params: &RunParams,
+    measure_start: u64,
+    measure_end: u64,
+) -> Result<WriterReport, String> {
     let mut report = WriterReport {
         writer_id,
         ..WriterReport::default()
     };
+    let mut wait_tracker = WaitTracker::new(measure_start, measure_end);
 
     match params.scenario {
         ScenarioKind::DisjointSmall => {
@@ -1330,37 +1712,30 @@ pub fn run_writer<T: VolumeTransport, U: BlobUploader, R: BlobReader>(
                     0,
                 )
                 .map_err(|e| format!("create initial disjoint small file: {e}"))?;
+            let mut current_inode = attr.inode;
             let mut handle = mount
-                .open(attr.inode, OpenFlags::EXCLUSIVE_WRITE)
+                .open(current_inode, OpenFlags::EXCLUSIVE_WRITE)
                 .map_err(|e| format!("open initial disjoint small file: {e}"))?;
 
             sleep_until_unix_ns(params.start_unix_ns);
-            let mut cpu_start: Option<u64> = None;
             let mut page = [0u8; PAGE_BYTES];
 
             loop {
-                let now = now_unix_ns();
-                if cpu_start.is_none() && now >= measure_start {
-                    cpu_start = sample_proc_cpu_ticks(0);
-                }
-                if now >= measure_end {
+                if now_unix_ns() >= measure_end {
                     break;
                 }
 
                 if page_in_file >= DISJOINT_SMALL_PAGES_PER_FILE {
+                    if mount.dirty_bytes(current_inode) != 0 {
+                        break;
+                    }
                     if let Err(e) = mount.close(handle) {
                         record_err(&mut report.errors, &e);
                         break;
                     }
-                    file_idx += 1;
-                    page_in_file = 0;
-                    let next_attr = match mount.create(
-                        ROOT_INODE,
-                        &disjoint_small_file_name(writer_id, file_idx),
-                        0o644,
-                        0,
-                        0,
-                    ) {
+                    let next_idx = file_idx + 1;
+                    let next_name = disjoint_small_file_name(writer_id, next_idx);
+                    let next_attr = match mount.create(ROOT_INODE, &next_name, 0o644, 0, 0) {
                         Ok(a) => a,
                         Err(e) => {
                             record_err(&mut report.errors, &e);
@@ -1371,110 +1746,153 @@ pub fn run_writer<T: VolumeTransport, U: BlobUploader, R: BlobReader>(
                         Ok(h) => h,
                         Err(e) => {
                             record_err(&mut report.errors, &e);
+                            let _ = mount.unlink(ROOT_INODE, &next_name, false);
                             break;
                         }
                     };
+                    file_idx = next_idx;
+                    page_in_file = 0;
+                    current_inode = next_attr.inode;
                 }
 
                 let seq = report.total_acked_seq + 1;
                 let offset = page_in_file * PAGE_BYTES as u64;
-                let op_start = Instant::now();
                 let write_ts = now_unix_ns();
                 encode_page_record(&mut page, writer_id, seq, write_ts, offset);
-                match mount
-                    .write(handle, offset, &page)
-                    .and_then(|_| mount.fsync(handle))
-                {
+                if let Err(e) = mount.write(handle, offset, &page) {
+                    record_err(&mut report.errors, &e);
+                    continue;
+                }
+                match mount.fsync(handle) {
                     Ok(()) => {
                         let ack_ns = now_unix_ns();
-                        let wait_ns = op_start.elapsed().as_nanos() as u64;
+                        wait_tracker.record_ack(ack_ns);
                         report.total_acked_seq = seq;
+                        report.maybe_unacked_seq = None;
                         page_in_file += 1;
                         if ack_ns >= measure_start && ack_ns < measure_end {
                             report.measured_ops += 1;
                             report.measured_bytes += PAGE_BYTES as u64;
-                            report.max_op_wait_ns = report.max_op_wait_ns.max(wait_ns);
                             report.acks.push((seq, ack_ns));
                         }
                     }
                     Err(e) => {
                         record_err(&mut report.errors, &e);
+                        report.maybe_unacked_seq = Some(seq);
                     }
                 }
             }
 
-            let cpu_end = sample_proc_cpu_ticks(0);
-            if let (Some(s), Some(e)) = (cpu_start, cpu_end) {
-                report.cpu_secs = e.saturating_sub(s) as f64 / clock_ticks_per_sec();
+            // Do not publish an unacknowledged dirty page left behind by a failed final fsync.
+            if mount.dirty_bytes(current_inode) == 0 {
+                let _ = mount.close(handle);
+                if page_in_file == 0 && file_idx > 0 && report.maybe_unacked_seq.is_none() {
+                    let _ = mount.unlink(
+                        ROOT_INODE,
+                        &disjoint_small_file_name(writer_id, file_idx),
+                        false,
+                    );
+                }
             }
-            let _ = mount.close(handle);
         }
 
         ScenarioKind::DisjointLarge => {
             let file_len = params.op_size_bytes as usize;
-            if file_len < RECORD_HEADER_LEN * 2 || !file_len.is_multiple_of(PAGE_BYTES) {
+            if file_len < RECORD_HEADER_LEN + 8 || !file_len.is_multiple_of(PAGE_BYTES) {
                 return Err(format!("invalid large op_size_bytes {file_len}"));
             }
+            let chunk_size = LARGE_CHUNK_BYTES.min(file_len);
             let mut buf = vec![0x3cu8; file_len];
             sleep_until_unix_ns(params.start_unix_ns);
-            let mut cpu_start: Option<u64> = None;
 
             loop {
-                let now = now_unix_ns();
-                if cpu_start.is_none() && now >= measure_start {
-                    cpu_start = sample_proc_cpu_ticks(0);
-                }
-                if now >= measure_end {
+                if now_unix_ns() >= measure_end {
                     break;
                 }
 
                 let seq = report.total_acked_seq + 1;
-                let op_start = Instant::now();
                 let write_ts = now_unix_ns();
-                let hdr = RecordHeader::new(writer_id, seq, write_ts, file_len as u64);
-                let hdr_bytes = hdr.encode();
-                let fill = ((writer_id as u8).wrapping_mul(29)) ^ ((seq & 0xff) as u8) ^ 0x3c;
-                buf[RECORD_HEADER_LEN..PAGE_BYTES].fill(fill);
-                buf[..RECORD_HEADER_LEN].copy_from_slice(&hdr_bytes);
-                let mid = (file_len / 2) & !(PAGE_BYTES - 1);
-                buf[mid..mid + RECORD_HEADER_LEN].copy_from_slice(&hdr_bytes);
-                buf[file_len - RECORD_HEADER_LEN..].copy_from_slice(&hdr_bytes);
+                let mut off = 0usize;
+                let mut chunk_idx = 0u64;
+                while off < file_len {
+                    let end = (off + chunk_size).min(file_len);
+                    encode_large_chunk(
+                        &mut buf[off..end],
+                        writer_id,
+                        seq,
+                        write_ts,
+                        file_len as u64,
+                        chunk_idx,
+                    )?;
+                    off = end;
+                    chunk_idx += 1;
+                }
 
                 let name = disjoint_large_file_name(writer_id, seq);
-                let res = mount
-                    .create(ROOT_INODE, &name, 0o644, 0, 0)
-                    .and_then(|attr| {
-                        let h = mount.open(attr.inode, OpenFlags::EXCLUSIVE_WRITE)?;
-                        let chunk_size = 1024 * 1024;
-                        let mut off = 0usize;
-                        while off < file_len {
-                            let end = (off + chunk_size).min(file_len);
-                            mount.write(h, off as u64, &buf[off..end])?;
-                            off = end;
+                let attr = match mount.create(ROOT_INODE, &name, 0o644, 0, 0) {
+                    Ok(a) => a,
+                    Err(e) => {
+                        record_err(&mut report.errors, &e);
+                        continue;
+                    }
+                };
+                let handle = match mount.open(attr.inode, OpenFlags::EXCLUSIVE_WRITE) {
+                    Ok(h) => h,
+                    Err(e) => {
+                        record_err(&mut report.errors, &e);
+                        if mount.unlink(ROOT_INODE, &name, false).is_err() {
+                            report.maybe_unacked_seq = Some(seq);
+                            break;
                         }
-                        mount.close(h)
-                    });
-                match res {
+                        continue;
+                    }
+                };
+
+                let mut write_failed = false;
+                let mut woff = 0usize;
+                while woff < file_len {
+                    let end = (woff + chunk_size).min(file_len);
+                    if let Err(e) = mount.write(handle, woff as u64, &buf[woff..end]) {
+                        record_err(&mut report.errors, &e);
+                        write_failed = true;
+                        break;
+                    }
+                    woff = end;
+                }
+                if write_failed {
+                    // Do not call close(handle): SharedVolumeMount has no discard_dirty API and
+                    // close() would publish partial dirty chunks. Unlink removes the empty entry.
+                    if mount.unlink(ROOT_INODE, &name, false).is_err() {
+                        report.maybe_unacked_seq = Some(seq);
+                        break;
+                    }
+                    continue;
+                }
+
+                match mount.close(handle) {
                     Ok(()) => {
                         let ack_ns = now_unix_ns();
-                        let wait_ns = op_start.elapsed().as_nanos() as u64;
+                        wait_tracker.record_ack(ack_ns);
                         report.total_acked_seq = seq;
+                        report.maybe_unacked_seq = None;
                         if ack_ns >= measure_start && ack_ns < measure_end {
                             report.measured_ops += 1;
                             report.measured_bytes += file_len as u64;
-                            report.max_op_wait_ns = report.max_op_wait_ns.max(wait_ns);
                             report.acks.push((seq, ack_ns));
                         }
                     }
                     Err(e) => {
                         record_err(&mut report.errors, &e);
+                        // close() may have published before failing (e.g. ReleaseLease error) or
+                        // left an empty file. Try unlinking so the next attempt can reuse `seq`;
+                        // if unlink also fails, mark `seq` as maybe-present and stop so we do not
+                        // loop on AlreadyExists.
+                        if mount.unlink(ROOT_INODE, &name, false).is_err() {
+                            report.maybe_unacked_seq = Some(seq);
+                            break;
+                        }
                     }
                 }
-            }
-
-            let cpu_end = sample_proc_cpu_ticks(0);
-            if let (Some(s), Some(e)) = (cpu_start, cpu_end) {
-                report.cpu_secs = e.saturating_sub(s) as f64 / clock_ticks_per_sec();
             }
         }
 
@@ -1483,15 +1901,10 @@ pub fn run_writer<T: VolumeTransport, U: BlobUploader, R: BlobReader>(
                 .open(params.shared_inode, OpenFlags::SHARED_WRITE)
                 .map_err(|e| format!("open hot_extents file: {e}"))?;
             sleep_until_unix_ns(params.start_unix_ns);
-            let mut cpu_start: Option<u64> = None;
             let mut page = [0u8; PAGE_BYTES];
 
             loop {
-                let now = now_unix_ns();
-                if cpu_start.is_none() && now >= measure_start {
-                    cpu_start = sample_proc_cpu_ticks(0);
-                }
-                if now >= measure_end {
+                if now_unix_ns() >= measure_end {
                     break;
                 }
 
@@ -1499,34 +1912,33 @@ pub fn run_writer<T: VolumeTransport, U: BlobUploader, R: BlobReader>(
                 let slot = (seq - 1) % HOT_EXTENT_SLOTS_PER_WRITER;
                 let offset =
                     (u64::from(writer_id) * HOT_EXTENT_SLOTS_PER_WRITER + slot) * PAGE_BYTES as u64;
-                let op_start = Instant::now();
                 let write_ts = now_unix_ns();
                 encode_page_record(&mut page, writer_id, seq, write_ts, offset);
-                match mount
-                    .write(handle, offset, &page)
-                    .and_then(|_| mount.fsync(handle))
-                {
+                if let Err(e) = mount.write(handle, offset, &page) {
+                    record_err(&mut report.errors, &e);
+                    continue;
+                }
+                match mount.fsync(handle) {
                     Ok(()) => {
                         let ack_ns = now_unix_ns();
-                        let wait_ns = op_start.elapsed().as_nanos() as u64;
+                        wait_tracker.record_ack(ack_ns);
                         report.total_acked_seq = seq;
+                        report.maybe_unacked_seq = None;
                         if ack_ns >= measure_start && ack_ns < measure_end {
                             report.measured_ops += 1;
                             report.measured_bytes += PAGE_BYTES as u64;
-                            report.max_op_wait_ns = report.max_op_wait_ns.max(wait_ns);
                             report.acks.push((seq, ack_ns));
                         }
                     }
                     Err(e) => {
                         record_err(&mut report.errors, &e);
+                        if !matches!(e, VolumeClientError::ExtentVersionConflict { .. }) {
+                            report.maybe_unacked_seq = Some(seq);
+                        }
                     }
                 }
             }
 
-            let cpu_end = sample_proc_cpu_ticks(0);
-            if let (Some(s), Some(e)) = (cpu_start, cpu_end) {
-                report.cpu_secs = e.saturating_sub(s) as f64 / clock_ticks_per_sec();
-            }
             if mount.dirty_bytes(params.shared_inode) == 0 {
                 let _ = mount.close(handle);
             }
@@ -1539,47 +1951,41 @@ pub fn run_writer<T: VolumeTransport, U: BlobUploader, R: BlobReader>(
                 .open(params.shared_inode, OpenFlags::SHARED_WRITE)
                 .map_err(|e| format!("open hot_subpage file: {e}"))?;
             sleep_until_unix_ns(params.start_unix_ns);
-            let mut cpu_start: Option<u64> = None;
             let mut slot_buf = vec![0u8; slot_size];
 
             loop {
-                let now = now_unix_ns();
-                if cpu_start.is_none() && now >= measure_start {
-                    cpu_start = sample_proc_cpu_ticks(0);
-                }
-                if now >= measure_end {
+                if now_unix_ns() >= measure_end {
                     break;
                 }
 
                 let seq = report.total_acked_seq + 1;
-                let op_start = Instant::now();
                 let write_ts = now_unix_ns();
                 encode_subpage_record(&mut slot_buf, writer_id, seq, write_ts, offset);
-                match mount
-                    .write(handle, offset, &slot_buf)
-                    .and_then(|_| mount.fsync(handle))
-                {
+                if let Err(e) = mount.write(handle, offset, &slot_buf) {
+                    record_err(&mut report.errors, &e);
+                    continue;
+                }
+                match mount.fsync(handle) {
                     Ok(()) => {
                         let ack_ns = now_unix_ns();
-                        let wait_ns = op_start.elapsed().as_nanos() as u64;
+                        wait_tracker.record_ack(ack_ns);
                         report.total_acked_seq = seq;
+                        report.maybe_unacked_seq = None;
                         if ack_ns >= measure_start && ack_ns < measure_end {
                             report.measured_ops += 1;
                             report.measured_bytes += slot_size as u64;
-                            report.max_op_wait_ns = report.max_op_wait_ns.max(wait_ns);
                             report.acks.push((seq, ack_ns));
                         }
                     }
                     Err(e) => {
                         record_err(&mut report.errors, &e);
+                        if !matches!(e, VolumeClientError::ExtentVersionConflict { .. }) {
+                            report.maybe_unacked_seq = Some(seq);
+                        }
                     }
                 }
             }
 
-            let cpu_end = sample_proc_cpu_ticks(0);
-            if let (Some(s), Some(e)) = (cpu_start, cpu_end) {
-                report.cpu_secs = e.saturating_sub(s) as f64 / clock_ticks_per_sec();
-            }
             // Do not publish an unacknowledged dirty page left behind by a failed final fsync.
             if mount.dirty_bytes(params.shared_inode) == 0 {
                 let _ = mount.close(handle);
@@ -1593,18 +1999,12 @@ pub fn run_writer<T: VolumeTransport, U: BlobUploader, R: BlobReader>(
                 .open(inode, OpenFlags::SHARED_WRITE)
                 .map_err(|e| format!("open counter file: {e}"))?;
             sleep_until_unix_ns(params.start_unix_ns);
-            let mut cpu_start: Option<u64> = None;
 
             loop {
-                let now = now_unix_ns();
-                if cpu_start.is_none() && now >= measure_start {
-                    cpu_start = sample_proc_cpu_ticks(0);
-                }
-                if now >= measure_end {
+                if now_unix_ns() >= measure_end {
                     break;
                 }
 
-                let op_start = Instant::now();
                 let mut backoff_us = 50u64;
                 let mut acquired = false;
                 loop {
@@ -1639,15 +2039,25 @@ pub fn run_writer<T: VolumeTransport, U: BlobUploader, R: BlobReader>(
                 let cur_val = match read_res {
                     Ok(bytes) => match decode_and_verify_counter_record(&bytes) {
                         Ok((v, _)) => v,
-                        Err(_) => {
+                        Err(msg) => {
                             *report.errors.entry("CorruptRead".to_owned()).or_insert(0) += 1;
-                            let _ = mount.unlock(inode, owner, 0, 8);
+                            report.corrupt_reads += 1;
+                            if report.corrupt_details.len() < 10 {
+                                report.corrupt_details.push(format!(
+                                    "writer {writer_id} locked_counter corrupt read under lock: {msg}"
+                                ));
+                            }
+                            if mount.dirty_bytes(inode) == 0 {
+                                let _ = mount.unlock(inode, owner, 0, 8);
+                            }
                             continue;
                         }
                     },
                     Err(e) => {
                         record_err(&mut report.errors, &e);
-                        let _ = mount.unlock(inode, owner, 0, 8);
+                        if mount.dirty_bytes(inode) == 0 {
+                            let _ = mount.unlock(inode, owner, 0, 8);
+                        }
                         continue;
                     }
                 };
@@ -1655,32 +2065,41 @@ pub fn run_writer<T: VolumeTransport, U: BlobUploader, R: BlobReader>(
                 let next_val = cur_val + 1;
                 let write_ts = now_unix_ns();
                 let encoded = encode_counter_record(next_val, writer_id, seq, write_ts);
-                let publish_res = mount
-                    .write(handle, 0, &encoded)
-                    .and_then(|_| mount.unlock(inode, owner, 0, 8));
-                match publish_res {
+                if let Err(e) = mount.write(handle, 0, &encoded) {
+                    record_err(&mut report.errors, &e);
+                    if mount.dirty_bytes(inode) == 0 {
+                        let _ = mount.unlock(inode, owner, 0, 8);
+                    }
+                    continue;
+                }
+                match mount.unlock(inode, owner, 0, 8) {
                     Ok(()) => {
                         let ack_ns = now_unix_ns();
-                        let wait_ns = op_start.elapsed().as_nanos() as u64;
+                        wait_tracker.record_ack(ack_ns);
                         report.total_acked_seq = seq;
+                        report.maybe_unacked_seq = None;
                         if ack_ns >= measure_start && ack_ns < measure_end {
                             report.measured_ops += 1;
                             report.measured_bytes += 8;
-                            report.max_op_wait_ns = report.max_op_wait_ns.max(wait_ns);
                             report.acks.push((seq, ack_ns));
                         }
                     }
                     Err(e) => {
                         record_err(&mut report.errors, &e);
-                        let _ = mount.unlock(inode, owner, 0, 8);
+                        report.maybe_unacked_seq = Some(seq);
+                        // SharedVolumeMount::unlock publishes dirty extents before sending Unlock
+                        // and offers no discard_dirty API. Only retry unlock when dirty_bytes == 0
+                        // (publish already succeeded and only the Unlock RPC failed); if dirty
+                        // bytes remain, stop without calling unlock/close so cleanup cannot
+                        // publish the unacknowledged increment.
+                        if mount.dirty_bytes(inode) == 0 {
+                            let _ = mount.unlock(inode, owner, 0, 8);
+                        }
+                        break;
                     }
                 }
             }
 
-            let cpu_end = sample_proc_cpu_ticks(0);
-            if let (Some(s), Some(e)) = (cpu_start, cpu_end) {
-                report.cpu_secs = e.saturating_sub(s) as f64 / clock_ticks_per_sec();
-            }
             if mount.dirty_bytes(inode) == 0 {
                 let _ = mount.close(handle);
             }
@@ -1690,20 +2109,14 @@ pub fn run_writer<T: VolumeTransport, U: BlobUploader, R: BlobReader>(
             let inode = params.shared_inode;
             let offset = u64::from(writer_id) * PAGE_BYTES as u64;
             sleep_until_unix_ns(params.start_unix_ns);
-            let mut cpu_start: Option<u64> = None;
             let mut page = [0u8; PAGE_BYTES];
             let mut recall_poll_counter = 0u64;
 
             loop {
-                let now = now_unix_ns();
-                if cpu_start.is_none() && now >= measure_start {
-                    cpu_start = sample_proc_cpu_ticks(0);
-                }
-                if now >= measure_end {
+                if now_unix_ns() >= measure_end {
                     break;
                 }
 
-                let op_start = Instant::now();
                 let mut backoff_us = 50u64;
                 let handle = loop {
                     match mount.open(inode, OpenFlags::EXCLUSIVE_WRITE) {
@@ -1732,46 +2145,61 @@ pub fn run_writer<T: VolumeTransport, U: BlobUploader, R: BlobReader>(
                 let seq = report.total_acked_seq + 1;
                 let write_ts = now_unix_ns();
                 encode_page_record(&mut page, writer_id, seq, write_ts, offset);
-                match mount
-                    .write(handle, offset, &page)
-                    .and_then(|_| mount.close(handle))
-                {
+                if let Err(e) = mount.write(handle, offset, &page) {
+                    record_err(&mut report.errors, &e);
+                    if mount.dirty_bytes(inode) == 0 {
+                        let _ = mount.close(handle);
+                        let _ = mount.poll_and_handle_recalls(true);
+                    }
+                    continue;
+                }
+                match mount.close(handle) {
                     Ok(()) => {
                         let ack_ns = now_unix_ns();
-                        let wait_ns = op_start.elapsed().as_nanos() as u64;
+                        wait_tracker.record_ack(ack_ns);
                         report.total_acked_seq = seq;
+                        report.maybe_unacked_seq = None;
                         if ack_ns >= measure_start && ack_ns < measure_end {
                             report.measured_ops += 1;
                             report.measured_bytes += PAGE_BYTES as u64;
-                            report.max_op_wait_ns = report.max_op_wait_ns.max(wait_ns);
                             report.acks.push((seq, ack_ns));
                         }
                     }
                     Err(e) => {
                         record_err(&mut report.errors, &e);
-                        let _ = mount.poll_and_handle_recalls(true);
+                        report.maybe_unacked_seq = Some(seq);
+                        // Do not call poll_and_handle_recalls when dirty bytes remain: recall
+                        // handling would publish the unacknowledged page.
+                        if mount.dirty_bytes(inode) == 0 {
+                            let _ = mount.poll_and_handle_recalls(true);
+                        }
+                        break;
                     }
                 }
 
                 // Drain queued recall notices periodically so the service recall queue stays bounded.
                 recall_poll_counter += 1;
-                if recall_poll_counter.is_multiple_of(32) {
+                if recall_poll_counter.is_multiple_of(32) && mount.dirty_bytes(inode) == 0 {
                     let _ = mount.poll_and_handle_recalls(true);
                 }
             }
 
-            let cpu_end = sample_proc_cpu_ticks(0);
-            if let (Some(s), Some(e)) = (cpu_start, cpu_end) {
-                report.cpu_secs = e.saturating_sub(s) as f64 / clock_ticks_per_sec();
+            if mount.dirty_bytes(inode) == 0 {
+                let _ = mount.poll_and_handle_recalls(true);
             }
-            let _ = mount.poll_and_handle_recalls(true);
         }
     }
 
+    report.max_op_wait_ns = wait_tracker.finish();
     Ok(report)
 }
 
 /// Execute the observer (reader) role for one data-point repetition on `mount`.
+///
+/// Observers sample visibility at the head for each writer instead of draining every historical
+/// record in order: intermediate records missed while polling other writers are counted in
+/// `skipped_records` and are not timed, and only header-level checks run in the timed path
+/// (full-body verification runs in `run_verifier`).
 pub fn run_observer<T: VolumeTransport, U: BlobUploader, R: BlobReader>(
     mount: &SharedVolumeMount<T, U, R>,
     reader_id: u32,
@@ -1779,7 +2207,25 @@ pub fn run_observer<T: VolumeTransport, U: BlobUploader, R: BlobReader>(
 ) -> Result<ObserverReport, String> {
     let measure_start = params.measure_start_ns();
     let measure_end = params.measure_end_ns();
+
+    let (res, cpu_per_s) = with_window_cpu_sampling(measure_start, measure_end, || {
+        run_observer_inner(mount, reader_id, params, measure_start, measure_end)
+    });
+    let mut report = res?;
+    report.cpu_per_s = cpu_per_s;
+    Ok(report)
+}
+
+fn run_observer_inner<T: VolumeTransport, U: BlobUploader, R: BlobReader>(
+    mount: &SharedVolumeMount<T, U, R>,
+    reader_id: u32,
+    params: &RunParams,
+    measure_start: u64,
+    measure_end: u64,
+) -> Result<ObserverReport, String> {
     let grace_end = measure_end.saturating_add(100_000_000);
+    let poll_cap_ns =
+        (params.window_ms.saturating_mul(1_000_000) / 8).clamp(80_000_000, 400_000_000);
 
     let mut report = ObserverReport {
         reader_id,
@@ -1793,28 +2239,20 @@ pub fn run_observer<T: VolumeTransport, U: BlobUploader, R: BlobReader>(
     };
 
     sleep_until_unix_ns(params.start_unix_ns);
-    let mut cpu_start: Option<u64> = None;
-    let mut cpu_end: Option<u64> = None;
 
     let w_count = params.writer_count as usize;
     let mut rr_cursor = (reader_id as usize) % w_count.max(1);
 
     let mut small_file_idx = vec![0u64; w_count];
-    let mut small_page_idx = vec![0u64; w_count];
     let mut small_inodes: Vec<Option<InodeId>> = vec![None; w_count];
-    let mut large_next_seq = vec![1u64; w_count];
     let mut seen_writer_seq = vec![0u64; w_count];
-    let mut seen_slot_seq = vec![0u64; w_count * HOT_EXTENT_SLOTS_PER_WRITER as usize];
+    let mut seen_in_window = vec![params.warmup_ms == 0; w_count];
+    let mut large_in_window_primed = params.warmup_ms == 0;
     let mut seen_counter = 0u64;
+    let mut seen_counter_in_window = params.warmup_ms == 0;
 
     loop {
         let now = now_unix_ns();
-        if cpu_start.is_none() && now >= measure_start {
-            cpu_start = sample_proc_cpu_ticks(0);
-        }
-        if cpu_end.is_none() && now >= measure_end {
-            cpu_end = sample_proc_cpu_ticks(0);
-        }
         if now >= grace_end {
             break;
         }
@@ -1825,182 +2263,414 @@ pub fn run_observer<T: VolumeTransport, U: BlobUploader, R: BlobReader>(
             ScenarioKind::DisjointSmall => {
                 let w = rr_cursor % w_count;
                 rr_cursor = rr_cursor.wrapping_add(1);
-                let ino = match small_inodes[w] {
-                    Some(i) => Some(i),
-                    None => {
-                        let name = disjoint_small_file_name(w as u32, small_file_idx[w]);
-                        match mount.lookup(ROOT_INODE, &name) {
-                            Ok(attr) => {
-                                small_inodes[w] = Some(attr.inode);
-                                Some(attr.inode)
+
+                // Helper to locate or advance to writer `w`'s newest existing small file.
+                let advance_small_head = |small_file_idx: &mut [u64],
+                                          small_inodes: &mut [Option<InodeId>],
+                                          errors: &mut BTreeMap<String, u64>|
+                 -> Option<(InodeId, u64, u64)> {
+                    loop {
+                        let inode = match small_inodes[w] {
+                            Some(i) => i,
+                            None => {
+                                let name = disjoint_small_file_name(w as u32, small_file_idx[w]);
+                                match mount.lookup(ROOT_INODE, &name) {
+                                    Ok(attr) => {
+                                        small_inodes[w] = Some(attr.inode);
+                                        attr.inode
+                                    }
+                                    Err(VolumeClientError::NotFound(_)) => return None,
+                                    Err(e) => {
+                                        record_err(errors, &e);
+                                        return None;
+                                    }
+                                }
                             }
-                            Err(VolumeClientError::NotFound(_)) => None,
+                        };
+                        let h = match mount.open(inode, OpenFlags::READ_ONLY) {
+                            Ok(h) => h,
                             Err(e) => {
-                                record_err(&mut report.errors, &e);
-                                None
+                                record_err(errors, &e);
+                                return None;
+                            }
+                        };
+                        let size = mount.cached_attr(inode).map_or(0, |a| a.size);
+                        let avail_pages = size / PAGE_BYTES as u64;
+                        let _ = mount.close(h);
+
+                        if avail_pages >= DISJOINT_SMALL_PAGES_PER_FILE {
+                            let next_name =
+                                disjoint_small_file_name(w as u32, small_file_idx[w] + 1);
+                            match mount.lookup(ROOT_INODE, &next_name) {
+                                Ok(next_attr) if next_attr.size >= PAGE_BYTES as u64 => {
+                                    small_file_idx[w] += 1;
+                                    small_inodes[w] = Some(next_attr.inode);
+                                    continue;
+                                }
+                                Ok(_) | Err(VolumeClientError::NotFound(_)) => {}
+                                Err(e) => record_err(errors, &e),
                             }
                         }
+                        let head_seq =
+                            small_file_idx[w] * DISJOINT_SMALL_PAGES_PER_FILE + avail_pages;
+                        return Some((inode, avail_pages, head_seq));
                     }
                 };
-                if let Some(inode) = ino {
-                    match mount.open(inode, OpenFlags::READ_ONLY) {
-                        Ok(h) => {
-                            let size = mount.cached_attr(inode).map_or(0, |a| a.size);
-                            let avail_pages = size / PAGE_BYTES as u64;
-                            while small_page_idx[w] < avail_pages {
-                                let off = small_page_idx[w] * PAGE_BYTES as u64;
-                                match mount.read(h, off, PAGE_BYTES) {
-                                    Ok(bytes) if bytes.len() == PAGE_BYTES => {
-                                        let obs_ns = now_unix_ns();
-                                        match decode_and_verify_page_record(&bytes, off) {
-                                            Ok(hdr) => {
-                                                if obs_ns >= measure_start {
-                                                    report.observations.push((
-                                                        hdr.writer_id,
-                                                        hdr.seq,
-                                                        obs_ns,
-                                                    ));
-                                                }
-                                                small_page_idx[w] += 1;
-                                                progressed = true;
-                                            }
-                                            Err(msg) => {
-                                                record_corrupt(format!(
-                                                    "observer {reader_id} disjoint_small w={w} off={off}: {msg}"
-                                                ));
-                                                small_page_idx[w] += 1;
-                                            }
-                                        }
-                                    }
-                                    Ok(_) => break,
-                                    Err(e) => {
-                                        record_err(&mut report.errors, &e);
+
+                // Step A: sync to writer `w`'s current head using metadata only (zero blob reads).
+                if let Some((_, _, head_seq)) =
+                    advance_small_head(&mut small_file_idx, &mut small_inodes, &mut report.errors)
+                {
+                    if head_seq > seen_writer_seq[w] {
+                        if now >= measure_start && seen_in_window[w] {
+                            report.skipped_records += head_seq - seen_writer_seq[w];
+                        }
+                        seen_writer_seq[w] = head_seq;
+                    }
+                    if now >= measure_start {
+                        seen_in_window[w] = true;
+                    }
+                }
+
+                // Step B: poll at the head until writer `w` publishes a new page (bounded).
+                // Keep the handle open when a new page appears so we read the 32-byte header
+                // without a second open+close round-trip.
+                let poll_deadline = now_unix_ns().saturating_add(poll_cap_ns).min(grace_end);
+                loop {
+                    let inode = match small_inodes[w] {
+                        Some(ino) => ino,
+                        None => {
+                            let name = disjoint_small_file_name(w as u32, small_file_idx[w]);
+                            match mount.lookup(ROOT_INODE, &name) {
+                                Ok(a) => {
+                                    small_inodes[w] = Some(a.inode);
+                                    a.inode
+                                }
+                                Err(VolumeClientError::NotFound(_)) => {
+                                    if now_unix_ns() >= poll_deadline {
                                         break;
                                     }
+                                    thread::yield_now();
+                                    continue;
                                 }
-                            }
-                            let _ = mount.close(h);
-                            if small_page_idx[w] >= DISJOINT_SMALL_PAGES_PER_FILE {
-                                small_file_idx[w] += 1;
-                                small_page_idx[w] = 0;
-                                small_inodes[w] = None;
-                            }
-                        }
-                        Err(e) => record_err(&mut report.errors, &e),
-                    }
-                }
-            }
-
-            ScenarioKind::DisjointLarge => {
-                let w = rr_cursor % w_count;
-                rr_cursor = rr_cursor.wrapping_add(1);
-                let seq = large_next_seq[w];
-                let name = disjoint_large_file_name(w as u32, seq);
-                match mount.lookup(ROOT_INODE, &name) {
-                    Ok(attr) if attr.size >= params.op_size_bytes => {
-                        match mount.open(attr.inode, OpenFlags::READ_ONLY) {
-                            Ok(h) => {
-                                let head = mount.read(h, 0, RECORD_HEADER_LEN);
-                                let tail = mount.read(
-                                    h,
-                                    params.op_size_bytes - RECORD_HEADER_LEN as u64,
-                                    RECORD_HEADER_LEN,
-                                );
-                                let obs_ns = now_unix_ns();
-                                let _ = mount.close(h);
-                                match (head, tail) {
-                                    (Ok(hb), Ok(tb)) => {
-                                        match (
-                                            RecordHeader::decode_and_verify(
-                                                &hb,
-                                                params.op_size_bytes,
-                                            ),
-                                            RecordHeader::decode_and_verify(
-                                                &tb,
-                                                params.op_size_bytes,
-                                            ),
-                                        ) {
-                                            (Ok(h1), Ok(h2)) if h1 == h2 => {
-                                                if obs_ns >= measure_start {
-                                                    report.observations.push((
-                                                        h1.writer_id,
-                                                        h1.seq,
-                                                        obs_ns,
-                                                    ));
-                                                }
-                                                large_next_seq[w] += 1;
-                                                progressed = true;
-                                            }
-                                            (r1, r2) => {
-                                                record_corrupt(format!(
-                                                    "observer {reader_id} disjoint_large {name}: head={r1:?} tail={r2:?}"
-                                                ));
-                                                large_next_seq[w] += 1;
-                                            }
-                                        }
-                                    }
-                                    (Err(e), _) | (_, Err(e)) => {
-                                        record_err(&mut report.errors, &e);
-                                    }
-                                }
-                            }
-                            Err(e) => record_err(&mut report.errors, &e),
-                        }
-                    }
-                    Ok(_) | Err(VolumeClientError::NotFound(_)) => {}
-                    Err(e) => record_err(&mut report.errors, &e),
-                }
-            }
-
-            ScenarioKind::HotFileDisjointExtents => {
-                match mount.open(params.shared_inode, OpenFlags::READ_ONLY) {
-                    Ok(h) => {
-                        let size = mount.cached_attr(params.shared_inode).map_or(0, |a| a.size);
-                        let total_slots = w_count * HOT_EXTENT_SLOTS_PER_WRITER as usize;
-                        for (slot_idx, seen) in
-                            seen_slot_seq.iter_mut().enumerate().take(total_slots)
-                        {
-                            let off = (slot_idx * PAGE_BYTES) as u64;
-                            if off + RECORD_HEADER_LEN as u64 > size {
-                                continue;
-                            }
-                            match mount.read(h, off, RECORD_HEADER_LEN) {
-                                Ok(bytes) if bytes.len() == RECORD_HEADER_LEN => {
-                                    if bytes.iter().all(|&b| b == 0) {
-                                        continue;
-                                    }
-                                    let obs_ns = now_unix_ns();
-                                    match RecordHeader::decode_and_verify(&bytes, off) {
-                                        Ok(hdr) => {
-                                            if hdr.seq > *seen {
-                                                *seen = hdr.seq;
-                                                if obs_ns >= measure_start {
-                                                    report.observations.push((
-                                                        hdr.writer_id,
-                                                        hdr.seq,
-                                                        obs_ns,
-                                                    ));
-                                                }
-                                                progressed = true;
-                                            }
-                                        }
-                                        Err(msg) => {
-                                            record_corrupt(format!(
-                                                "observer {reader_id} hot_extents slot={slot_idx}: {msg}"
-                                            ));
-                                        }
-                                    }
-                                }
-                                Ok(_) => {}
                                 Err(e) => {
                                     record_err(&mut report.errors, &e);
                                     break;
                                 }
                             }
                         }
-                        let _ = mount.close(h);
+                    };
+                    match mount.open(inode, OpenFlags::READ_ONLY) {
+                        Ok(h) => {
+                            let size = mount.cached_attr(inode).map_or(0, |a| a.size);
+                            let avail_pages = size / PAGE_BYTES as u64;
+                            let cur_seq =
+                                small_file_idx[w] * DISJOINT_SMALL_PAGES_PER_FILE + avail_pages;
+                            if cur_seq > seen_writer_seq[w] && avail_pages > 0 {
+                                let off = (avail_pages - 1) * PAGE_BYTES as u64;
+                                let read_res = mount.read(h, off, RECORD_HEADER_LEN);
+                                let obs_ns = now_unix_ns();
+                                let _ = mount.close(h);
+                                match read_res {
+                                    Ok(bytes) if bytes.len() == RECORD_HEADER_LEN => {
+                                        match RecordHeader::decode_and_verify(&bytes, off) {
+                                            Ok(hdr) => {
+                                                if obs_ns >= measure_start {
+                                                    if seen_in_window[w]
+                                                        && hdr.seq > seen_writer_seq[w] + 1
+                                                    {
+                                                        report.skipped_records +=
+                                                            hdr.seq - seen_writer_seq[w] - 1;
+                                                    }
+                                                    report.observations.push((
+                                                        hdr.writer_id,
+                                                        hdr.seq,
+                                                        obs_ns,
+                                                    ));
+                                                    seen_in_window[w] = true;
+                                                }
+                                                seen_writer_seq[w] =
+                                                    seen_writer_seq[w].max(hdr.seq);
+                                                progressed = true;
+                                            }
+                                            Err(msg) => {
+                                                record_corrupt(format!(
+                                                    "observer {reader_id} disjoint_small w={w} off={off}: {msg}"
+                                                ));
+                                                seen_writer_seq[w] =
+                                                    seen_writer_seq[w].max(cur_seq);
+                                            }
+                                        }
+                                    }
+                                    Ok(_) => {}
+                                    Err(e) => record_err(&mut report.errors, &e),
+                                }
+                                break;
+                            }
+                            let _ = mount.close(h);
+                            if avail_pages >= DISJOINT_SMALL_PAGES_PER_FILE {
+                                let next_name =
+                                    disjoint_small_file_name(w as u32, small_file_idx[w] + 1);
+                                if let Ok(next_attr) = mount.lookup(ROOT_INODE, &next_name) {
+                                    small_file_idx[w] += 1;
+                                    small_inodes[w] = Some(next_attr.inode);
+                                    continue;
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            record_err(&mut report.errors, &e);
+                            break;
+                        }
                     }
-                    Err(e) => record_err(&mut report.errors, &e),
+                    if now_unix_ns() >= poll_deadline {
+                        break;
+                    }
+                    thread::yield_now();
+                }
+            }
+
+            ScenarioKind::DisjointLarge => {
+                // One readdir discovers the newest created/published files for every writer.
+                let entries = match mount.readdir(ROOT_INODE) {
+                    Ok(e) => e,
+                    Err(e) => {
+                        record_err(&mut report.errors, &e);
+                        thread::yield_now();
+                        continue;
+                    }
+                };
+                // Keep top 2 (seq, inode) per writer so an in-progress size==0 file at seq+1
+                // does not shadow an already-published file at seq.
+                let mut top2: Vec<[(u64, InodeId); 2]> = vec![[(0, 0); 2]; w_count];
+                for entry in &entries {
+                    if let Some((wid, seq)) = parse_disjoint_large_name(&entry.name)
+                        && (wid as usize) < w_count
+                    {
+                        let slot = &mut top2[wid as usize];
+                        if seq > slot[0].0 {
+                            slot[1] = slot[0];
+                            slot[0] = (seq, entry.inode);
+                        } else if seq > slot[1].0 {
+                            slot[1] = (seq, entry.inode);
+                        }
+                    }
+                }
+
+                let in_warmup = now < measure_start;
+                let priming_window_start = !in_warmup && !large_in_window_primed;
+                if in_warmup || priming_window_start {
+                    // Metadata-only prime (zero blob reads) so warmup files never create backlog.
+                    for (w, candidates) in top2.iter().enumerate() {
+                        for &(seq, inode) in candidates {
+                            if seq <= seen_writer_seq[w] || inode == 0 {
+                                continue;
+                            }
+                            match mount.open(inode, OpenFlags::READ_ONLY) {
+                                Ok(h) => {
+                                    let size = mount.cached_attr(inode).map_or(0, |a| a.size);
+                                    let _ = mount.close(h);
+                                    if size >= params.op_size_bytes {
+                                        seen_writer_seq[w] = seq;
+                                        break;
+                                    }
+                                }
+                                Err(VolumeClientError::NotFound(_)) => {}
+                                Err(e) => record_err(&mut report.errors, &e),
+                            }
+                        }
+                    }
+                    if priming_window_start {
+                        large_in_window_primed = true;
+                        seen_in_window.fill(true);
+                    } else {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    continue;
+                }
+
+                let start_w = rr_cursor % w_count.max(1);
+                rr_cursor = rr_cursor.wrapping_add(1);
+                let chunk0_ctx = large_chunk_context(params.op_size_bytes, 0);
+
+                for offset_w in 0..w_count {
+                    if now_unix_ns() >= grace_end {
+                        break;
+                    }
+                    let w = (start_w + offset_w) % w_count;
+                    for &(seq, inode) in &top2[w] {
+                        if seq <= seen_writer_seq[w] || inode == 0 {
+                            continue;
+                        }
+                        match mount.open(inode, OpenFlags::READ_ONLY) {
+                            Ok(h) => {
+                                let size = mount.cached_attr(inode).map_or(0, |a| a.size);
+                                if size < params.op_size_bytes {
+                                    let _ = mount.close(h);
+                                    continue;
+                                }
+                                let head = mount.read(h, 0, RECORD_HEADER_LEN);
+                                let obs_ns = now_unix_ns();
+                                let _ = mount.close(h);
+                                match head {
+                                    Ok(hb) => {
+                                        match RecordHeader::decode_and_verify(&hb, chunk0_ctx) {
+                                            Ok(hdr)
+                                                if hdr.writer_id == w as u32 && hdr.seq == seq =>
+                                            {
+                                                if seen_in_window[w] && seq > seen_writer_seq[w] + 1
+                                                {
+                                                    report.skipped_records +=
+                                                        seq - seen_writer_seq[w] - 1;
+                                                }
+                                                report.observations.push((
+                                                    hdr.writer_id,
+                                                    hdr.seq,
+                                                    obs_ns,
+                                                ));
+                                                seen_writer_seq[w] = seq;
+                                                seen_in_window[w] = true;
+                                                progressed = true;
+                                            }
+                                            Ok(hdr) => {
+                                                record_corrupt(format!(
+                                                    "observer {reader_id} disjoint_large w={w} seq={seq}: header mismatch (w={}, seq={})",
+                                                    hdr.writer_id, hdr.seq
+                                                ));
+                                                seen_writer_seq[w] = seq;
+                                            }
+                                            Err(msg) => {
+                                                record_corrupt(format!(
+                                                    "observer {reader_id} disjoint_large w={w} seq={seq}: {msg}"
+                                                ));
+                                                seen_writer_seq[w] = seq;
+                                            }
+                                        }
+                                    }
+                                    Err(e) => record_err(&mut report.errors, &e),
+                                }
+                                break;
+                            }
+                            Err(VolumeClientError::NotFound(_)) => {}
+                            Err(e) => record_err(&mut report.errors, &e),
+                        }
+                    }
+                }
+            }
+
+            ScenarioKind::HotFileDisjointExtents => {
+                // Pick one writer round-robin. First open the shared file once and scan its 4
+                // slot headers to locate its current head sequence (already-published records are
+                // skipped, not timed). Then poll the single next slot at the head until the writer
+                // publishes a new record (or the poll cap expires).
+                let w = rr_cursor % w_count;
+                rr_cursor = rr_cursor.wrapping_add(1);
+
+                // Step A: sync to writer `w`'s current head across its 4 slots in one open.
+                match mount.open(params.shared_inode, OpenFlags::READ_ONLY) {
+                    Ok(h) => {
+                        let size = mount.cached_attr(params.shared_inode).map_or(0, |a| a.size);
+                        let mut head_seq = seen_writer_seq[w];
+                        for slot in 0..HOT_EXTENT_SLOTS_PER_WRITER {
+                            let off = (u64::from(w as u32) * HOT_EXTENT_SLOTS_PER_WRITER + slot)
+                                * PAGE_BYTES as u64;
+                            if off + RECORD_HEADER_LEN as u64 > size {
+                                continue;
+                            }
+                            if let Ok(bytes) = mount.read(h, off, RECORD_HEADER_LEN)
+                                && bytes.len() == RECORD_HEADER_LEN
+                                && !bytes.iter().all(|&b| b == 0)
+                                && let Ok(hdr) = RecordHeader::decode_and_verify(&bytes, off)
+                            {
+                                head_seq = head_seq.max(hdr.seq);
+                            }
+                        }
+                        let _ = mount.close(h);
+                        if head_seq > seen_writer_seq[w] {
+                            if now >= measure_start && seen_in_window[w] {
+                                report.skipped_records += head_seq - seen_writer_seq[w];
+                            }
+                            seen_writer_seq[w] = head_seq;
+                        }
+                        if now >= measure_start {
+                            seen_in_window[w] = true;
+                        }
+                    }
+                    Err(e) => {
+                        record_err(&mut report.errors, &e);
+                        thread::yield_now();
+                        continue;
+                    }
+                }
+
+                // Step B: poll the single next slot at the head until writer `w` publishes into it.
+                let target_slot = seen_writer_seq[w] % HOT_EXTENT_SLOTS_PER_WRITER;
+                let off = (u64::from(w as u32) * HOT_EXTENT_SLOTS_PER_WRITER + target_slot)
+                    * PAGE_BYTES as u64;
+                let poll_deadline = now_unix_ns().saturating_add(poll_cap_ns).min(grace_end);
+
+                loop {
+                    match mount.open(params.shared_inode, OpenFlags::READ_ONLY) {
+                        Ok(h) => {
+                            let size = mount.cached_attr(params.shared_inode).map_or(0, |a| a.size);
+                            if off + RECORD_HEADER_LEN as u64 <= size {
+                                let read_res = mount.read(h, off, RECORD_HEADER_LEN);
+                                let obs_ns = now_unix_ns();
+                                let _ = mount.close(h);
+                                match read_res {
+                                    Ok(bytes) if bytes.len() == RECORD_HEADER_LEN => {
+                                        if !bytes.iter().all(|&b| b == 0) {
+                                            match RecordHeader::decode_and_verify(&bytes, off) {
+                                                Ok(hdr) if hdr.seq > seen_writer_seq[w] => {
+                                                    if obs_ns >= measure_start {
+                                                        if hdr.seq == seen_writer_seq[w] + 1 {
+                                                            report.observations.push((
+                                                                hdr.writer_id,
+                                                                hdr.seq,
+                                                                obs_ns,
+                                                            ));
+                                                        } else if seen_in_window[w] {
+                                                            // Writer lapped the 4-slot ring before
+                                                            // this poll returned; count as skipped,
+                                                            // do not time a possibly stale slot.
+                                                            report.skipped_records +=
+                                                                hdr.seq - seen_writer_seq[w];
+                                                        }
+                                                        seen_in_window[w] = true;
+                                                    }
+                                                    seen_writer_seq[w] = hdr.seq;
+                                                    progressed = true;
+                                                    break;
+                                                }
+                                                Ok(_) => {}
+                                                Err(msg) => {
+                                                    record_corrupt(format!(
+                                                        "observer {reader_id} hot_extents w={w} slot={target_slot}: {msg}"
+                                                    ));
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    Ok(_) => {}
+                                    Err(e) => {
+                                        record_err(&mut report.errors, &e);
+                                        break;
+                                    }
+                                }
+                            } else {
+                                let _ = mount.close(h);
+                            }
+                        }
+                        Err(e) => {
+                            record_err(&mut report.errors, &e);
+                            break;
+                        }
+                    }
+                    if now_unix_ns() >= poll_deadline {
+                        break;
+                    }
+                    thread::yield_now();
                 }
             }
 
@@ -2015,7 +2685,7 @@ pub fn run_observer<T: VolumeTransport, U: BlobUploader, R: BlobReader>(
                                     seen_writer_seq.iter_mut().enumerate().take(w_count)
                                 {
                                     let start = w * slot_size;
-                                    let end = start + slot_size;
+                                    let end = start + RECORD_HEADER_LEN;
                                     if end > bytes.len() {
                                         break;
                                     }
@@ -2023,17 +2693,22 @@ pub fn run_observer<T: VolumeTransport, U: BlobUploader, R: BlobReader>(
                                     if slice.iter().all(|&b| b == 0) {
                                         continue;
                                     }
-                                    match decode_and_verify_subpage_record(slice, start as u64) {
+                                    match RecordHeader::decode_and_verify(slice, start as u64) {
                                         Ok(hdr) => {
                                             if hdr.seq > *seen {
-                                                *seen = hdr.seq;
                                                 if obs_ns >= measure_start {
+                                                    if seen_in_window[w] && hdr.seq > *seen + 1 {
+                                                        report.skipped_records +=
+                                                            hdr.seq - *seen - 1;
+                                                    }
                                                     report.observations.push((
                                                         hdr.writer_id,
                                                         hdr.seq,
                                                         obs_ns,
                                                     ));
+                                                    seen_in_window[w] = true;
                                                 }
+                                                *seen = hdr.seq;
                                                 progressed = true;
                                             }
                                         }
@@ -2062,14 +2737,21 @@ pub fn run_observer<T: VolumeTransport, U: BlobUploader, R: BlobReader>(
                                 match decode_and_verify_counter_record(&bytes) {
                                     Ok((counter, Some(hdr))) => {
                                         if counter > seen_counter {
-                                            seen_counter = counter;
                                             if obs_ns >= measure_start {
+                                                if seen_counter_in_window
+                                                    && counter > seen_counter + 1
+                                                {
+                                                    report.skipped_records +=
+                                                        counter - seen_counter - 1;
+                                                }
                                                 report.observations.push((
                                                     hdr.writer_id,
                                                     hdr.seq,
                                                     obs_ns,
                                                 ));
+                                                seen_counter_in_window = true;
                                             }
+                                            seen_counter = counter;
                                             progressed = true;
                                         }
                                     }
@@ -2112,14 +2794,19 @@ pub fn run_observer<T: VolumeTransport, U: BlobUploader, R: BlobReader>(
                                     match RecordHeader::decode_and_verify(&bytes, off) {
                                         Ok(hdr) => {
                                             if hdr.seq > *seen {
-                                                *seen = hdr.seq;
                                                 if obs_ns >= measure_start {
+                                                    if seen_in_window[w] && hdr.seq > *seen + 1 {
+                                                        report.skipped_records +=
+                                                            hdr.seq - *seen - 1;
+                                                    }
                                                     report.observations.push((
                                                         hdr.writer_id,
                                                         hdr.seq,
                                                         obs_ns,
                                                     ));
+                                                    seen_in_window[w] = true;
                                                 }
+                                                *seen = hdr.seq;
                                                 progressed = true;
                                             }
                                         }
@@ -2149,11 +2836,6 @@ pub fn run_observer<T: VolumeTransport, U: BlobUploader, R: BlobReader>(
         }
     }
 
-    let cpu_end = cpu_end.or_else(|| sample_proc_cpu_ticks(0));
-    if let (Some(s), Some(e)) = (cpu_start, cpu_end) {
-        report.cpu_secs = e.saturating_sub(s) as f64 / clock_ticks_per_sec();
-    }
-
     Ok(report)
 }
 
@@ -2170,16 +2852,24 @@ impl VerifierReport {
 pub fn run_verifier<T: VolumeTransport, U: BlobUploader, R: BlobReader>(
     mount: &SharedVolumeMount<T, U, R>,
     params: &RunParams,
-    expected_writers: &[(u32, u64)],
+    expected_writers: &[ExpectedWriterState],
 ) -> Result<VerifierReport, String> {
     let mut report = VerifierReport::default();
 
-    let expected_map: HashMap<u32, u64> = expected_writers.iter().copied().collect();
+    let expected_map: HashMap<u32, ExpectedWriterState> =
+        expected_writers.iter().map(|s| (s.writer_id, *s)).collect();
 
     match params.scenario {
         ScenarioKind::DisjointSmall => {
-            let mut expected_files: HashMap<String, (u32, u64, u64)> = HashMap::new();
-            for &(w, total_seq) in expected_writers {
+            // Map filename -> (writer_id, start_seq, required_pages, optional_extra_seq)
+            let mut expected_files: HashMap<String, (u32, u64, u64, Option<u64>)> = HashMap::new();
+            // Empty rotated file allowed when total_acked_seq is an exact non-zero multiple of
+            // DISJOINT_SMALL_PAGES_PER_FILE (or holding one optional unacked page if maybe_unacked).
+            let mut optional_rotated_files: HashMap<String, (u32, Option<u64>)> = HashMap::new();
+
+            for st in expected_writers {
+                let w = st.writer_id;
+                let total_seq = st.total_acked_seq;
                 let num_files = if total_seq == 0 {
                     1
                 } else {
@@ -2193,21 +2883,38 @@ pub fn run_verifier<T: VolumeTransport, U: BlobUploader, R: BlobReader>(
                     } else {
                         end_seq - start_seq + 1
                     };
-                    expected_files
-                        .insert(disjoint_small_file_name(w, f_idx), (w, start_seq, pages));
+                    let extra = if f_idx + 1 == num_files && pages < DISJOINT_SMALL_PAGES_PER_FILE {
+                        st.maybe_unacked_seq.filter(|&u| u == total_seq + 1)
+                    } else {
+                        None
+                    };
+                    expected_files.insert(
+                        disjoint_small_file_name(w, f_idx),
+                        (w, start_seq, pages, extra),
+                    );
+                }
+                if total_seq > 0 && total_seq.is_multiple_of(DISJOINT_SMALL_PAGES_PER_FILE) {
+                    let next_idx = total_seq / DISJOINT_SMALL_PAGES_PER_FILE;
+                    let extra = st.maybe_unacked_seq.filter(|&u| u == total_seq + 1);
+                    optional_rotated_files
+                        .insert(disjoint_small_file_name(w, next_idx), (w, extra));
                 }
             }
 
             let entries = mount
                 .readdir(ROOT_INODE)
                 .map_err(|e| format!("verifier readdir root: {e}"))?;
+            let present_names: std::collections::HashSet<String> =
+                entries.iter().map(|e| e.name.clone()).collect();
             for entry in &entries {
-                if !expected_files.contains_key(&entry.name) {
+                if !expected_files.contains_key(&entry.name)
+                    && !optional_rotated_files.contains_key(&entry.name)
+                {
                     report.add_loss(1, format!("unexpected file in root: {}", entry.name));
                 }
             }
 
-            for (name, (w, start_seq, pages)) in &expected_files {
+            for (name, &(w, start_seq, pages, maybe_extra_seq)) in &expected_files {
                 let attr = match mount.lookup(ROOT_INODE, name) {
                     Ok(a) => a,
                     Err(e) => {
@@ -2215,14 +2922,24 @@ pub fn run_verifier<T: VolumeTransport, U: BlobUploader, R: BlobReader>(
                         continue;
                     }
                 };
-                let expected_size = pages * PAGE_BYTES as u64;
-                if attr.size != expected_size {
+                let required_size = pages * PAGE_BYTES as u64;
+                let max_allowed_size = if maybe_extra_seq.is_some() {
+                    (pages + 1) * PAGE_BYTES as u64
+                } else {
+                    required_size
+                };
+                if attr.size != required_size && attr.size != max_allowed_size {
                     report.add_loss(
                         1,
-                        format!("file {name} size {} != expected {expected_size}", attr.size),
+                        format!("file {name} size {} != expected {required_size}", attr.size),
                     );
                 }
-                if *pages == 0 {
+                let actual_pages = if attr.size == max_allowed_size && maybe_extra_seq.is_some() {
+                    pages + 1
+                } else {
+                    pages
+                };
+                if actual_pages == 0 {
                     continue;
                 }
                 let h = match mount.open(attr.inode, OpenFlags::READ_ONLY) {
@@ -2232,14 +2949,13 @@ pub fn run_verifier<T: VolumeTransport, U: BlobUploader, R: BlobReader>(
                         continue;
                     }
                 };
-                for p in 0..*pages {
+                for p in 0..actual_pages {
                     let off = p * PAGE_BYTES as u64;
                     let exp_seq = start_seq + p;
-                    report.checked_records += 1;
                     match mount.read(h, off, PAGE_BYTES) {
                         Ok(bytes) => match decode_and_verify_page_record(&bytes, off) {
                             Ok(hdr) => {
-                                if hdr.writer_id != *w || hdr.seq != exp_seq {
+                                if hdr.writer_id != w || hdr.seq != exp_seq {
                                     report.add_loss(1, format!(
                                         "{name} off={off}: got (w={}, seq={}), expected (w={w}, seq={exp_seq})",
                                         hdr.writer_id, hdr.seq
@@ -2253,29 +2969,140 @@ pub fn run_verifier<T: VolumeTransport, U: BlobUploader, R: BlobReader>(
                 }
                 let _ = mount.close(h);
             }
+
+            for (name, &(w, maybe_extra_seq)) in &optional_rotated_files {
+                if !present_names.contains(name) {
+                    continue;
+                }
+                let attr = match mount.lookup(ROOT_INODE, name) {
+                    Ok(a) => a,
+                    Err(e) => {
+                        report.add_loss(1, format!("lookup rotated file {name}: {e}"));
+                        continue;
+                    }
+                };
+                if attr.size == 0 {
+                    continue;
+                }
+                if let Some(exp_seq) = maybe_extra_seq
+                    && attr.size == PAGE_BYTES as u64
+                {
+                    match mount.open(attr.inode, OpenFlags::READ_ONLY) {
+                        Ok(h) => {
+                            match mount.read(h, 0, PAGE_BYTES) {
+                                Ok(bytes) => match decode_and_verify_page_record(&bytes, 0) {
+                                    Ok(hdr) if hdr.writer_id == w && hdr.seq == exp_seq => {}
+                                    Ok(hdr) => report.add_loss(1, format!(
+                                        "rotated {name}: got (w={}, seq={}), expected (w={w}, seq={exp_seq})",
+                                        hdr.writer_id, hdr.seq
+                                    )),
+                                    Err(msg) => report.add_loss(1, format!("rotated {name}: {msg}")),
+                                },
+                                Err(e) => report.add_loss(1, format!("read rotated {name}: {e}")),
+                            }
+                            let _ = mount.close(h);
+                        }
+                        Err(e) => report.add_loss(1, format!("open rotated {name}: {e}")),
+                    }
+                } else {
+                    report.add_loss(
+                        1,
+                        format!(
+                            "rotated file {name} has unexpected non-empty size {}",
+                            attr.size
+                        ),
+                    );
+                }
+            }
         }
 
         ScenarioKind::DisjointLarge => {
             let mut expected_files: HashMap<String, (u32, u64)> = HashMap::new();
-            for &(w, total_seq) in expected_writers {
-                for seq in 1..=total_seq {
-                    expected_files.insert(disjoint_large_file_name(w, seq), (w, seq));
+            let mut optional_files: HashMap<String, (u32, u64)> = HashMap::new();
+            for st in expected_writers {
+                for seq in 1..=st.total_acked_seq {
+                    expected_files.insert(
+                        disjoint_large_file_name(st.writer_id, seq),
+                        (st.writer_id, seq),
+                    );
+                }
+                if let Some(u) = st.maybe_unacked_seq
+                    && u == st.total_acked_seq + 1
+                {
+                    optional_files
+                        .insert(disjoint_large_file_name(st.writer_id, u), (st.writer_id, u));
                 }
             }
 
             let entries = mount
                 .readdir(ROOT_INODE)
                 .map_err(|e| format!("verifier readdir root: {e}"))?;
+            let present_names: std::collections::HashSet<String> =
+                entries.iter().map(|e| e.name.clone()).collect();
             for entry in &entries {
-                if !expected_files.contains_key(&entry.name) {
+                if !expected_files.contains_key(&entry.name)
+                    && !optional_files.contains_key(&entry.name)
+                {
                     report.add_loss(1, format!("unexpected large file in root: {}", entry.name));
                 }
             }
 
             let file_len = params.op_size_bytes;
-            let mid_off = ((file_len as usize / 2) & !(PAGE_BYTES - 1)) as u64;
-            for (name, (w, seq)) in &expected_files {
-                report.checked_records += 1;
+            let chunk_size = (LARGE_CHUNK_BYTES as u64).min(file_len);
+            let verify_all_chunks =
+                |name: &str, inode: InodeId, w: u32, seq: u64, report: &mut VerifierReport| {
+                    let h = match mount.open(inode, OpenFlags::READ_ONLY) {
+                        Ok(h) => h,
+                        Err(e) => {
+                            report.add_loss(1, format!("open large file {name}: {e}"));
+                            return;
+                        }
+                    };
+                    let mut off = 0u64;
+                    let mut chunk_idx = 0u64;
+                    while off < file_len {
+                        let len = chunk_size.min(file_len - off) as usize;
+                        match mount.read(h, off, len) {
+                            Ok(bytes) => {
+                                if bytes.len() != len {
+                                    report.add_loss(
+                                        1,
+                                        format!(
+                                            "{name} chunk {chunk_idx}: short read {} != {len}",
+                                            bytes.len()
+                                        ),
+                                    );
+                                } else {
+                                    match decode_and_verify_large_chunk(&bytes, file_len, chunk_idx)
+                                    {
+                                        Ok(hdr) => {
+                                            if hdr.writer_id != w || hdr.seq != seq {
+                                                report.add_loss(1, format!(
+                                                "{name} chunk {chunk_idx}: got (w={}, seq={}), expected (w={w}, seq={seq})",
+                                                hdr.writer_id, hdr.seq
+                                            ));
+                                            }
+                                        }
+                                        Err(msg) => {
+                                            report.add_loss(
+                                                1,
+                                                format!("{name} chunk {chunk_idx}: {msg}"),
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                report.add_loss(1, format!("read {name} chunk {chunk_idx}: {e}"));
+                            }
+                        }
+                        off += len as u64;
+                        chunk_idx += 1;
+                    }
+                    let _ = mount.close(h);
+                };
+
+            for (name, &(w, seq)) in &expected_files {
                 let attr = match mount.lookup(ROOT_INODE, name) {
                     Ok(a) => a,
                     Err(e) => {
@@ -2293,35 +3120,35 @@ pub fn run_verifier<T: VolumeTransport, U: BlobUploader, R: BlobReader>(
                     );
                     continue;
                 }
-                let h = match mount.open(attr.inode, OpenFlags::READ_ONLY) {
-                    Ok(h) => h,
+                verify_all_chunks(name, attr.inode, w, seq, &mut report);
+            }
+
+            for (name, &(w, seq)) in &optional_files {
+                if !present_names.contains(name) {
+                    continue;
+                }
+                let attr = match mount.lookup(ROOT_INODE, name) {
+                    Ok(a) => a,
                     Err(e) => {
-                        report.add_loss(1, format!("open large file {name}: {e}"));
+                        report.add_loss(1, format!("lookup optional large file {name}: {e}"));
                         continue;
                     }
                 };
-                let checks = [
-                    ("head", 0u64),
-                    ("mid", mid_off),
-                    ("tail", file_len - RECORD_HEADER_LEN as u64),
-                ];
-                for (label, off) in checks {
-                    match mount.read(h, off, RECORD_HEADER_LEN) {
-                        Ok(bytes) => match RecordHeader::decode_and_verify(&bytes, file_len) {
-                            Ok(hdr) => {
-                                if hdr.writer_id != *w || hdr.seq != *seq {
-                                    report.add_loss(1, format!(
-                                        "{name} {label}: got (w={}, seq={}), expected (w={w}, seq={seq})",
-                                        hdr.writer_id, hdr.seq
-                                    ));
-                                }
-                            }
-                            Err(msg) => report.add_loss(1, format!("{name} {label}: {msg}")),
-                        },
-                        Err(e) => report.add_loss(1, format!("read {name} {label}: {e}")),
-                    }
+                if attr.size == 0 {
+                    // Created before publish failed and unlink also failed; no data published.
+                    continue;
                 }
-                let _ = mount.close(h);
+                if attr.size != file_len {
+                    report.add_loss(
+                        1,
+                        format!(
+                            "optional large file {name} has partial size {} (expected 0 or {file_len})",
+                            attr.size
+                        ),
+                    );
+                    continue;
+                }
+                verify_all_chunks(name, attr.inode, w, seq, &mut report);
             }
         }
 
@@ -2344,7 +3171,16 @@ pub fn run_verifier<T: VolumeTransport, U: BlobUploader, R: BlobReader>(
                 .open(params.shared_inode, OpenFlags::READ_ONLY)
                 .map_err(|e| format!("verifier open hot_extents: {e}"))?;
             for w in 0..params.writer_count {
-                let total_seq = expected_map.get(&w).copied().unwrap_or(0);
+                let st = expected_map
+                    .get(&w)
+                    .copied()
+                    .unwrap_or(ExpectedWriterState {
+                        writer_id: w,
+                        total_acked_seq: 0,
+                        maybe_unacked_seq: None,
+                    });
+                let total_seq = st.total_acked_seq;
+                let maybe_u = st.maybe_unacked_seq.filter(|&u| u == total_seq + 1);
                 for s in 0..HOT_EXTENT_SLOTS_PER_WRITER {
                     let off = (u64::from(w) * HOT_EXTENT_SLOTS_PER_WRITER + s) * PAGE_BYTES as u64;
                     let expected_seq = if total_seq > s {
@@ -2356,7 +3192,7 @@ pub fn run_verifier<T: VolumeTransport, U: BlobUploader, R: BlobReader>(
                     } else {
                         None
                     };
-                    report.checked_records += 1;
+                    let alt_seq = maybe_u.filter(|&u| (u - 1) % HOT_EXTENT_SLOTS_PER_WRITER == s);
                     let bytes = match mount.read(h, off, PAGE_BYTES) {
                         Ok(b) => b,
                         Err(e) => {
@@ -2364,10 +3200,33 @@ pub fn run_verifier<T: VolumeTransport, U: BlobUploader, R: BlobReader>(
                             continue;
                         }
                     };
-                    match expected_seq {
-                        Some(exp_seq) => match decode_and_verify_page_record(&bytes, off) {
+                    match (expected_seq, alt_seq) {
+                        (None, None) => {
+                            if !bytes.iter().all(|&b| b == 0) {
+                                report.add_loss(1, format!(
+                                    "hot_extents w={w} slot={s}: unexpected non-zero bytes in unwritten slot"
+                                ));
+                            }
+                        }
+                        (None, Some(u)) => {
+                            if !bytes.iter().all(|&b| b == 0) {
+                                match decode_and_verify_page_record(&bytes, off) {
+                                    Ok(hdr) if hdr.writer_id == w && hdr.seq == u => {}
+                                    Ok(hdr) => report.add_loss(1, format!(
+                                        "hot_extents w={w} slot={s}: got (w={}, seq={}), expected zero or (w={w}, seq={u})",
+                                        hdr.writer_id, hdr.seq
+                                    )),
+                                    Err(msg) => report.add_loss(
+                                        1,
+                                        format!("hot_extents w={w} slot={s}: {msg}"),
+                                    ),
+                                }
+                            }
+                        }
+                        (Some(exp_seq), alt) => match decode_and_verify_page_record(&bytes, off) {
                             Ok(hdr) => {
-                                if hdr.writer_id != w || hdr.seq != exp_seq {
+                                let seq_ok = hdr.seq == exp_seq || alt == Some(hdr.seq);
+                                if hdr.writer_id != w || !seq_ok {
                                     report.add_loss(1, format!(
                                         "hot_extents w={w} slot={s}: got (w={}, seq={}), expected (w={w}, seq={exp_seq})",
                                         hdr.writer_id, hdr.seq
@@ -2378,13 +3237,6 @@ pub fn run_verifier<T: VolumeTransport, U: BlobUploader, R: BlobReader>(
                                 report.add_loss(1, format!("hot_extents w={w} slot={s}: {msg}"));
                             }
                         },
-                        None => {
-                            if !bytes.iter().all(|&b| b == 0) {
-                                report.add_loss(1, format!(
-                                    "hot_extents w={w} slot={s}: unexpected non-zero bytes in unwritten slot"
-                                ));
-                            }
-                        }
                     }
                 }
             }
@@ -2414,20 +3266,46 @@ pub fn run_verifier<T: VolumeTransport, U: BlobUploader, R: BlobReader>(
             let _ = mount.close(h);
 
             for w in 0..params.writer_count {
-                let total_seq = expected_map.get(&w).copied().unwrap_or(0);
+                let st = expected_map
+                    .get(&w)
+                    .copied()
+                    .unwrap_or(ExpectedWriterState {
+                        writer_id: w,
+                        total_acked_seq: 0,
+                        maybe_unacked_seq: None,
+                    });
+                let total_seq = st.total_acked_seq;
+                let maybe_u = st.maybe_unacked_seq.filter(|&u| u == total_seq + 1);
                 let start = w as usize * slot_size;
                 let end = start + slot_size;
-                report.checked_records += 1;
                 if total_seq == 0 {
                     if start < bytes.len() {
                         let check_end = end.min(bytes.len());
                         if !bytes[start..check_end].iter().all(|&b| b == 0) {
-                            report.add_loss(
-                                1,
-                                format!(
-                                    "hot_subpage w={w}: non-zero bytes for writer with 0 acked ops"
-                                ),
-                            );
+                            if let Some(u) = maybe_u
+                                && end <= bytes.len()
+                            {
+                                match decode_and_verify_subpage_record(
+                                    &bytes[start..end],
+                                    start as u64,
+                                ) {
+                                    Ok(hdr) if hdr.writer_id == w && hdr.seq == u => {}
+                                    Ok(hdr) => report.add_loss(1, format!(
+                                        "hot_subpage w={w}: got (w={}, seq={}), expected zero or (w={w}, seq={u})",
+                                        hdr.writer_id, hdr.seq
+                                    )),
+                                    Err(msg) => {
+                                        report.add_loss(1, format!("hot_subpage w={w}: {msg}"));
+                                    }
+                                }
+                            } else {
+                                report.add_loss(
+                                    1,
+                                    format!(
+                                        "hot_subpage w={w}: non-zero bytes for writer with 0 acked ops"
+                                    ),
+                                );
+                            }
                         }
                     }
                     continue;
@@ -2441,7 +3319,8 @@ pub fn run_verifier<T: VolumeTransport, U: BlobUploader, R: BlobReader>(
                 }
                 match decode_and_verify_subpage_record(&bytes[start..end], start as u64) {
                     Ok(hdr) => {
-                        if hdr.writer_id != w || hdr.seq != total_seq {
+                        let seq_ok = hdr.seq == total_seq || maybe_u == Some(hdr.seq);
+                        if hdr.writer_id != w || !seq_ok {
                             report.add_loss(1, format!(
                                 "hot_subpage w={w}: got (w={}, seq={}), expected (w={w}, seq={total_seq})",
                                 hdr.writer_id, hdr.seq
@@ -2462,7 +3341,11 @@ pub fn run_verifier<T: VolumeTransport, U: BlobUploader, R: BlobReader>(
         }
 
         ScenarioKind::LockedCounter => {
-            let expected_total: u64 = expected_writers.iter().map(|&(_, s)| s).sum();
+            let expected_total: u64 = expected_writers.iter().map(|s| s.total_acked_seq).sum();
+            let max_unacked: u64 = expected_writers
+                .iter()
+                .filter(|s| s.maybe_unacked_seq == Some(s.total_acked_seq + 1))
+                .count() as u64;
             let h = mount
                 .open(params.shared_inode, OpenFlags::READ_ONLY)
                 .map_err(|e| format!("verifier open counter: {e}"))?;
@@ -2471,33 +3354,49 @@ pub fn run_verifier<T: VolumeTransport, U: BlobUploader, R: BlobReader>(
                 .map_err(|e| format!("verifier read counter: {e}"))?;
             let _ = mount.close(h);
 
-            report.checked_records = 1;
             match decode_and_verify_counter_record(&bytes) {
                 Ok((actual, hdr_opt)) => {
-                    if actual != expected_total {
-                        let diff = expected_total.abs_diff(actual).max(1);
+                    if actual < expected_total || actual > expected_total + max_unacked {
+                        let diff = if actual < expected_total {
+                            expected_total - actual
+                        } else {
+                            actual - (expected_total + max_unacked)
+                        }
+                        .max(1);
                         report.add_loss(
                             diff,
                             format!(
-                                "locked_counter final={actual} != expected_acked={expected_total}"
+                                "locked_counter final={actual} outside expected [{expected_total}..={}]",
+                                expected_total + max_unacked
                             ),
                         );
                     }
                     if actual > 0 {
                         match hdr_opt {
-                            Some(hdr) => {
-                                let max_seq = expected_map.get(&hdr.writer_id).copied();
-                                match max_seq {
-                                    Some(limit) if hdr.seq >= 1 && hdr.seq <= limit => {}
-                                    _ => report.add_loss(
-                                        1,
-                                        format!(
-                                            "locked_counter unknown record (writer={}, seq={})",
-                                            hdr.writer_id, hdr.seq
-                                        ),
-                                    ),
+                            Some(hdr) => match expected_map.get(&hdr.writer_id) {
+                                Some(st) => {
+                                    let max_seq = st
+                                        .maybe_unacked_seq
+                                        .filter(|&u| u == st.total_acked_seq + 1)
+                                        .unwrap_or(st.total_acked_seq);
+                                    if hdr.seq < 1 || hdr.seq > max_seq {
+                                        report.add_loss(
+                                            1,
+                                            format!(
+                                                "locked_counter unknown record (writer={}, seq={})",
+                                                hdr.writer_id, hdr.seq
+                                            ),
+                                        );
+                                    }
                                 }
-                            }
+                                None => report.add_loss(
+                                    1,
+                                    format!(
+                                        "locked_counter unknown writer (writer={}, seq={})",
+                                        hdr.writer_id, hdr.seq
+                                    ),
+                                ),
+                            },
                             None => {
                                 report.add_loss(1, "locked_counter missing record header".into())
                             }
@@ -2526,9 +3425,17 @@ pub fn run_verifier<T: VolumeTransport, U: BlobUploader, R: BlobReader>(
                 .open(params.shared_inode, OpenFlags::READ_ONLY)
                 .map_err(|e| format!("verifier open lease_handoff: {e}"))?;
             for w in 0..params.writer_count {
-                let total_seq = expected_map.get(&w).copied().unwrap_or(0);
+                let st = expected_map
+                    .get(&w)
+                    .copied()
+                    .unwrap_or(ExpectedWriterState {
+                        writer_id: w,
+                        total_acked_seq: 0,
+                        maybe_unacked_seq: None,
+                    });
+                let total_seq = st.total_acked_seq;
+                let maybe_u = st.maybe_unacked_seq.filter(|&u| u == total_seq + 1);
                 let off = u64::from(w) * PAGE_BYTES as u64;
-                report.checked_records += 1;
                 let bytes = match mount.read(h, off, PAGE_BYTES) {
                     Ok(b) => b,
                     Err(e) => {
@@ -2538,18 +3445,32 @@ pub fn run_verifier<T: VolumeTransport, U: BlobUploader, R: BlobReader>(
                 };
                 if total_seq == 0 {
                     if !bytes.iter().all(|&b| b == 0) {
-                        report.add_loss(
-                            1,
-                            format!(
-                                "lease_handoff w={w}: non-zero page for writer with 0 acked ops"
-                            ),
-                        );
+                        if let Some(u) = maybe_u {
+                            match decode_and_verify_page_record(&bytes, off) {
+                                Ok(hdr) if hdr.writer_id == w && hdr.seq == u => {}
+                                Ok(hdr) => report.add_loss(1, format!(
+                                    "lease_handoff w={w}: got (w={}, seq={}), expected zero or (w={w}, seq={u})",
+                                    hdr.writer_id, hdr.seq
+                                )),
+                                Err(msg) => {
+                                    report.add_loss(1, format!("lease_handoff w={w}: {msg}"));
+                                }
+                            }
+                        } else {
+                            report.add_loss(
+                                1,
+                                format!(
+                                    "lease_handoff w={w}: non-zero page for writer with 0 acked ops"
+                                ),
+                            );
+                        }
                     }
                     continue;
                 }
                 match decode_and_verify_page_record(&bytes, off) {
                     Ok(hdr) => {
-                        if hdr.writer_id != w || hdr.seq != total_seq {
+                        let seq_ok = hdr.seq == total_seq || maybe_u == Some(hdr.seq);
+                        if hdr.writer_id != w || !seq_ok {
                             report.add_loss(1, format!(
                                 "lease_handoff w={w}: got (w={}, seq={}), expected (w={w}, seq={total_seq})",
                                 hdr.writer_id, hdr.seq

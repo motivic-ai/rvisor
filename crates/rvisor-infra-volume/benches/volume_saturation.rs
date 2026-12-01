@@ -28,14 +28,15 @@ use rvisor_infra_volume::{ROOT_INODE, VolumeClient, VolumeConfig, VolumeRequest,
 use rvisor_protocol::{JobId, PlacementEpoch};
 
 use crate::control::{
-    CtrlMessage, PeerAssignment, PeerOutcome, PeerRole, measure_clock_offset_bound_ns, recv_ctrl,
-    run_peer_connect, run_peer_listen, send_ctrl,
+    ACCEPT_PEER_TIMEOUT, CtrlMessage, PeerAssignment, PeerOutcome, PeerRole, accept_with_timeout,
+    measure_clock_offset, recv_ctrl, run_peer_connect, run_peer_listen, send_ctrl,
 };
 use crate::core::{
-    BlobKind, ObserverReport, ScenarioKind, TtoSummary, WriterReport, clock_ticks_per_sec,
-    delete_s3_run_keys, detect_storage_label, format_host_counts, host_label, median_f64,
-    min_max_f64, now_unix_ns, open_s3_store_from_env, plan_host_placement, s3_env_configured,
-    sample_proc_cpu_ticks, sample_proc_write_bytes, sleep_until_unix_ns, summarize_tto_i64,
+    BlobKind, ClockOffsetSample, ExpectedWriterState, ObserverReport, ScenarioKind, TtoSummary,
+    WriterReport, clock_ticks_per_sec, delete_s3_run_keys, detect_storage_label,
+    format_host_counts, host_label, median_f64, min_max_f64, now_unix_ns, open_s3_store_from_env,
+    plan_host_placement, s3_env_configured, sample_proc_cpu_ticks, sample_proc_write_bytes,
+    sleep_until_unix_ns, split_tto_samples_by_host, summarize_tto_i64,
 };
 
 const CTRL_IO_TIMEOUT: Duration = Duration::from_secs(600);
@@ -488,6 +489,8 @@ struct RepMetrics {
     ops_per_sec: f64,
     mib_per_sec: f64,
     tto: TtoSummary,
+    same_tto: TtoSummary,
+    skipped_records: u64,
     min_writer_ops: u64,
     max_writer_ops: u64,
     fairness_ratio: f64,
@@ -497,7 +500,7 @@ struct RepMetrics {
     writer_cpu_max_per_s: f64,
     reader_cpu_sum_per_s: f64,
     reader_cpu_max_per_s: f64,
-    svc_write_bytes: u64,
+    svc_write_mib_per_s: f64,
     wal_commits_per_s: f64,
     errors: BTreeMap<String, u64>,
     lost_count: u64,
@@ -530,10 +533,8 @@ fn spawn_local_peer(
         .stderr(Stdio::inherit())
         .spawn()
         .map_err(|e| format!("spawn local peer: {e}"))?;
-    let guard = ChildGuard(child);
-    let (stream, _) = listener
-        .accept()
-        .map_err(|e| format!("accept local peer: {e}"))?;
+    let mut guard = ChildGuard(child);
+    let stream = accept_with_timeout(listener, &mut guard.0, ACCEPT_PEER_TIMEOUT)?;
     let _ = stream.set_nodelay(true);
     let _ = stream.set_read_timeout(Some(CTRL_IO_TIMEOUT));
     let _ = stream.set_write_timeout(Some(CTRL_IO_TIMEOUT));
@@ -623,6 +624,11 @@ fn run_one_rep(
     let total_peers = (writers + readers) as usize;
     let num_hosts = cfg.remote_peers.as_ref().map_or(1, Vec::len);
     let placement = plan_host_placement(num_hosts, writers, readers);
+    if num_hosts >= 2 && readers >= 2 && !placement.all_writers_have_cross_host_observer() {
+        return Err(format!(
+            "placement invariant violated for hosts={num_hosts} W={writers} R={readers}"
+        ));
+    }
 
     let mut local_listener: Option<(TcpListener, SocketAddr)> = None;
     let mut peer_guards: Vec<ChildGuard> = Vec::new();
@@ -681,7 +687,7 @@ fn run_one_rep(
 
     for stream in &mut peer_streams {
         match recv_ctrl(stream)? {
-            CtrlMessage::Ready { blob_kind, .. } => {
+            CtrlMessage::Ready { blob_kind } => {
                 if blob_kind != cfg.blob_kind {
                     return Err(format!(
                         "peer blob backend mismatch: driver expects {}, peer reported {}",
@@ -754,9 +760,13 @@ fn run_one_rep(
     }
     writer_reports.sort_by_key(|w| w.writer_id);
 
-    let expected_writers: Vec<(u32, u64)> = writer_reports
+    let expected_writers: Vec<ExpectedWriterState> = writer_reports
         .iter()
-        .map(|w| (w.writer_id, w.total_acked_seq))
+        .map(|w| ExpectedWriterState {
+            writer_id: w.writer_id,
+            total_acked_seq: w.total_acked_seq,
+            maybe_unacked_seq: w.maybe_unacked_seq,
+        })
         .collect();
 
     // Run fresh verifier peer process on a different host from the first writer.
@@ -792,7 +802,7 @@ fn run_one_rep(
         &CtrlMessage::Assign(Box::new(verifier_assign)),
     )?;
     match recv_ctrl(&mut verifier_stream)? {
-        CtrlMessage::Ready { blob_kind, .. } => {
+        CtrlMessage::Ready { blob_kind } => {
             if blob_kind != cfg.blob_kind {
                 return Err(format!(
                     "verifier blob backend mismatch: driver expects {}, verifier reported {}",
@@ -839,6 +849,8 @@ fn run_one_rep(
     let mut w_cpu_max = 0.0f64;
     let mut errors: BTreeMap<String, u64> = BTreeMap::new();
     let mut ack_map: HashMap<(u32, u64), u64> = HashMap::new();
+    let mut lost_count = verifier_report.lost_count;
+    let mut loss_details = verifier_report.details;
 
     for w in &writer_reports {
         total_ops += w.measured_ops;
@@ -846,11 +858,19 @@ fn run_one_rep(
         min_w_ops = min_w_ops.min(w.measured_ops);
         max_w_ops = max_w_ops.max(w.measured_ops);
         max_wait_ns = max_wait_ns.max(w.max_op_wait_ns);
-        let c = w.cpu_secs / window_secs;
+        let c = w.cpu_per_s;
         w_cpu_sum += c;
         w_cpu_max = w_cpu_max.max(c);
         for (k, &v) in &w.errors {
             *errors.entry(k.clone()).or_insert(0) += v;
+        }
+        if w.corrupt_reads > 0 {
+            lost_count = lost_count.saturating_add(w.corrupt_reads);
+            for d in &w.corrupt_details {
+                if loss_details.len() < 20 {
+                    loss_details.push(d.clone());
+                }
+            }
         }
         for &(seq, ack_ns) in &w.acks {
             ack_map.insert((w.writer_id, seq), ack_ns);
@@ -862,14 +882,13 @@ fn run_one_rep(
 
     let mut r_cpu_sum = 0.0f64;
     let mut r_cpu_max = 0.0f64;
-    let mut tto_samples_ns: Vec<i64> = Vec::new();
-    let mut lost_count = verifier_report.lost_count;
-    let mut loss_details = verifier_report.details;
+    let mut skipped_records = 0u64;
 
     for obs in &observer_reports {
-        let c = obs.cpu_secs / window_secs;
+        let c = obs.cpu_per_s;
         r_cpu_sum += c;
         r_cpu_max = r_cpu_max.max(c);
+        skipped_records = skipped_records.saturating_add(obs.skipped_records);
         for (k, &v) in &obs.errors {
             *errors.entry(k.clone()).or_insert(0) += v;
         }
@@ -881,15 +900,9 @@ fn run_one_rep(
                 }
             }
         }
-        for &(wid, seq, obs_ns) in &obs.observations {
-            if let Some(&ack_ns) = ack_map.get(&(wid, seq)) {
-                let diff = (i128::from(obs_ns) - i128::from(ack_ns))
-                    .clamp(i128::from(i64::MIN), i128::from(i64::MAX))
-                    as i64;
-                tto_samples_ns.push(diff);
-            }
-        }
     }
+
+    let split_tto = split_tto_samples_by_host(&placement, &ack_map, &observer_reports);
 
     let svc_cpu_per_s = match (svc_cpu_start, svc_cpu_end) {
         (Some(s), Some(e)) => {
@@ -901,6 +914,7 @@ fn run_one_rep(
         (Some(s), Some(e)) => e.saturating_sub(s),
         _ => 0,
     };
+    let svc_write_mib_per_s = (svc_write_bytes as f64 / (1024.0 * 1024.0)) / sampled_wall_secs;
     let wal_commits_per_s = wal_end.saturating_sub(wal_start) as f64 / sampled_wall_secs;
     let fairness_ratio = if max_w_ops == 0 {
         1.0
@@ -911,7 +925,9 @@ fn run_one_rep(
     Ok(RepMetrics {
         ops_per_sec: total_ops as f64 / window_secs,
         mib_per_sec: (total_bytes as f64 / (1024.0 * 1024.0)) / window_secs,
-        tto: summarize_tto_i64(&tto_samples_ns),
+        tto: summarize_tto_i64(&split_tto.primary_ns),
+        same_tto: summarize_tto_i64(&split_tto.same_host_ns),
+        skipped_records,
         min_writer_ops: min_w_ops,
         max_writer_ops: max_w_ops,
         fairness_ratio,
@@ -921,7 +937,7 @@ fn run_one_rep(
         writer_cpu_max_per_s: w_cpu_max,
         reader_cpu_sum_per_s: r_cpu_sum,
         reader_cpu_max_per_s: r_cpu_max,
-        svc_write_bytes,
+        svc_write_mib_per_s,
         wal_commits_per_s,
         errors,
         lost_count,
@@ -944,8 +960,12 @@ struct PointSummary {
     tto_p99_min: f64,
     tto_p99_max: f64,
     tto_max: f64,
-    tto_samples_med: usize,
+    tto_samples_total: usize,
+    same_tto_p50_med: f64,
+    same_tto_p99_med: f64,
+    same_tto_samples_total: usize,
     tto_neg_total: u64,
+    skipped_total: u64,
     fair_min_ops: u64,
     fair_max_ops: u64,
     fair_ratio_med: f64,
@@ -955,7 +975,7 @@ struct PointSummary {
     w_cpu_max_med: f64,
     r_cpu_sum_med: f64,
     r_cpu_max_med: f64,
-    svc_wr_bytes_med: u64,
+    svc_wr_mib_s_med: f64,
     wal_commits_s_med: f64,
     errors: BTreeMap<String, u64>,
     lost_total: u64,
@@ -970,22 +990,44 @@ fn aggregate_point(
 ) -> PointSummary {
     let ops: Vec<f64> = reps.iter().map(|r| r.ops_per_sec).collect();
     let mibs: Vec<f64> = reps.iter().map(|r| r.mib_per_sec).collect();
-    let p50s: Vec<f64> = reps.iter().map(|r| r.tto.p50_ms).collect();
-    let p95s: Vec<f64> = reps.iter().map(|r| r.tto.p95_ms).collect();
-    let p99s: Vec<f64> = reps.iter().map(|r| r.tto.p99_ms).collect();
+    let p50s: Vec<f64> = reps
+        .iter()
+        .filter(|r| r.tto.count > 0)
+        .map(|r| r.tto.p50_ms)
+        .collect();
+    let p95s: Vec<f64> = reps
+        .iter()
+        .filter(|r| r.tto.count > 0)
+        .map(|r| r.tto.p95_ms)
+        .collect();
+    let p99s: Vec<f64> = reps
+        .iter()
+        .filter(|r| r.tto.count > 0)
+        .map(|r| r.tto.p99_ms)
+        .collect();
+    let same_p50s: Vec<f64> = reps
+        .iter()
+        .filter(|r| r.same_tto.count > 0)
+        .map(|r| r.same_tto.p50_ms)
+        .collect();
+    let same_p99s: Vec<f64> = reps
+        .iter()
+        .filter(|r| r.same_tto.count > 0)
+        .map(|r| r.same_tto.p99_ms)
+        .collect();
     let ratios: Vec<f64> = reps.iter().map(|r| r.fairness_ratio).collect();
     let svc_cpus: Vec<f64> = reps.iter().map(|r| r.svc_cpu_per_s).collect();
     let w_sums: Vec<f64> = reps.iter().map(|r| r.writer_cpu_sum_per_s).collect();
     let w_maxs: Vec<f64> = reps.iter().map(|r| r.writer_cpu_max_per_s).collect();
     let r_sums: Vec<f64> = reps.iter().map(|r| r.reader_cpu_sum_per_s).collect();
     let r_maxs: Vec<f64> = reps.iter().map(|r| r.reader_cpu_max_per_s).collect();
-    let wr_bytes: Vec<f64> = reps.iter().map(|r| r.svc_write_bytes as f64).collect();
+    let wr_mib_s: Vec<f64> = reps.iter().map(|r| r.svc_write_mib_per_s).collect();
     let wal_cs: Vec<f64> = reps.iter().map(|r| r.wal_commits_per_s).collect();
 
-    let mut samples_counts: Vec<usize> = reps.iter().map(|r| r.tto.count).collect();
-    samples_counts.sort_unstable();
-    let tto_samples_med = samples_counts[samples_counts.len() / 2];
+    let tto_samples_total: usize = reps.iter().map(|r| r.tto.count).sum();
+    let same_tto_samples_total: usize = reps.iter().map(|r| r.same_tto.count).sum();
     let tto_neg_total: u64 = reps.iter().map(|r| r.tto.neg_count).sum();
+    let skipped_total: u64 = reps.iter().map(|r| r.skipped_records).sum();
 
     let ops_med = median_f64(&ops);
     let (ops_min, ops_max) = min_max_f64(&ops);
@@ -1039,8 +1081,12 @@ fn aggregate_point(
         tto_p99_min,
         tto_p99_max,
         tto_max,
-        tto_samples_med,
+        tto_samples_total,
+        same_tto_p50_med: median_f64(&same_p50s),
+        same_tto_p99_med: median_f64(&same_p99s),
+        same_tto_samples_total,
         tto_neg_total,
+        skipped_total,
         fair_min_ops: fair_rep.min_writer_ops,
         fair_max_ops: fair_rep.max_writer_ops,
         fair_ratio_med,
@@ -1053,7 +1099,7 @@ fn aggregate_point(
         w_cpu_max_med: median_f64(&w_maxs),
         r_cpu_sum_med: median_f64(&r_sums),
         r_cpu_max_med: median_f64(&r_maxs),
-        svc_wr_bytes_med: median_f64(&wr_bytes).round() as u64,
+        svc_wr_mib_s_med: median_f64(&wr_mib_s),
         wal_commits_s_med: median_f64(&wal_cs),
         errors,
         lost_total,
@@ -1061,43 +1107,77 @@ fn aggregate_point(
     }
 }
 
-fn print_table_header(scenario: ScenarioKind) {
+fn print_table_header(scenario: ScenarioKind, multi_host: bool) {
     println!();
     println!(
         "=== Scenario: {} (publication point: {}) ===",
         scenario.name(),
         scenario.publication_point()
     );
-    println!(
-        "{:<13} {:<8} {:<6} {:>5} {:>5} | {:<27} {:>7} | {:<38} {:>7} | {:<18} {:>9} | {:>7} {:<11} {:<11} {:>8} {:>9} | {:>6} {:<10}",
-        "path",
-        "blob",
-        "size",
-        "W",
-        "R",
-        "ops/s med [min..max]",
-        "MiB/s",
-        "tto_ms p50/p95/p99[min..max]/max",
-        "neg_tto",
-        "fair min..max(rat)",
-        "starve_ms",
-        "svc_cpu",
-        "w_cpu(s/m)",
-        "r_cpu(s/m)",
-        "svc_wrM",
-        "wal_c/s",
-        "errs",
-        "status"
-    );
-    println!("{}", "-".repeat(223));
+    if multi_host {
+        println!(
+            "{:<13} {:<8} {:<6} {:>5} {:>5} | {:<27} {:>7} | {:<38} {:<15} {:>7} {:>8} | {:<18} {:>9} | {:>7} {:<11} {:<11} {:>9} {:>9} | {:>6} {:<10}",
+            "path",
+            "blob",
+            "size",
+            "W",
+            "R",
+            "ops/s med [min..max]",
+            "MiB/s",
+            "tto_ms p50/p95/p99[min..max]/max",
+            "same_p50/p99",
+            "neg_tto",
+            "skipped",
+            "fair min..max(rat)",
+            "starve_ms",
+            "svc_cpu",
+            "w_cpu(s/m)",
+            "r_cpu(s/m)",
+            "svc_wrM/s",
+            "wal_c/s",
+            "errs",
+            "status"
+        );
+        println!("{}", "-".repeat(249));
+    } else {
+        println!(
+            "{:<13} {:<8} {:<6} {:>5} {:>5} | {:<27} {:>7} | {:<38} {:>7} {:>8} | {:<18} {:>9} | {:>7} {:<11} {:<11} {:>9} {:>9} | {:>6} {:<10}",
+            "path",
+            "blob",
+            "size",
+            "W",
+            "R",
+            "ops/s med [min..max]",
+            "MiB/s",
+            "tto_ms p50/p95/p99[min..max]/max",
+            "neg_tto",
+            "skipped",
+            "fair min..max(rat)",
+            "starve_ms",
+            "svc_cpu",
+            "w_cpu(s/m)",
+            "r_cpu(s/m)",
+            "svc_wrM/s",
+            "wal_c/s",
+            "errs",
+            "status"
+        );
+        println!("{}", "-".repeat(233));
+    }
 }
 
-fn print_point_row(path_tag: &str, blob_tag: &str, p: &PointSummary, plateau: bool) {
+fn print_point_row(
+    path_tag: &str,
+    blob_tag: &str,
+    p: &PointSummary,
+    plateau: bool,
+    multi_host: bool,
+) {
     let ops_str = format!(
         "{:>8.1} [{:>7.1}..{:>7.1}]",
         p.ops_med, p.ops_min, p.ops_max
     );
-    let tto_str = if p.tto_samples_med == 0 {
+    let tto_str = if p.tto_samples_total == 0 {
         format!("{:<38}", "n/a (0 observed)")
     } else {
         format!(
@@ -1105,13 +1185,17 @@ fn print_point_row(path_tag: &str, blob_tag: &str, p: &PointSummary, plateau: bo
             p.tto_p50_med, p.tto_p95_med, p.tto_p99_med, p.tto_p99_min, p.tto_p99_max, p.tto_max
         )
     };
+    let same_tto_str = if p.same_tto_samples_total == 0 {
+        String::from("n/a")
+    } else {
+        format!("{:.2}/{:.2}", p.same_tto_p50_med, p.same_tto_p99_med)
+    };
     let fair_str = format!(
         "{}..{}({:.2})",
         p.fair_min_ops, p.fair_max_ops, p.fair_ratio_med
     );
     let w_cpu_str = format!("{:.2}/{:.2}", p.w_cpu_sum_med, p.w_cpu_max_med);
     let r_cpu_str = format!("{:.2}/{:.2}", p.r_cpu_sum_med, p.r_cpu_max_med);
-    let svc_wr_mib = p.svc_wr_bytes_med as f64 / (1024.0 * 1024.0);
     let err_total: u64 = p.errors.values().sum();
     let status = match (p.lost_total == 0, plateau) {
         (true, false) => String::from("OK"),
@@ -1120,27 +1204,54 @@ fn print_point_row(path_tag: &str, blob_tag: &str, p: &PointSummary, plateau: bo
         (false, true) => format!("LOST={},plateau", p.lost_total),
     };
 
-    println!(
-        "{:<13} {:<8} {:<6} {:>5} {:>5} | {:<27} {:>7.2} | {:<38} {:>7} | {:<18} {:>9.2} | {:>7.2} {:<11} {:<11} {:>8.2} {:>9.1} | {:>6} {:<10}",
-        path_tag,
-        blob_tag,
-        p.size_label,
-        p.w_label,
-        p.r_label,
-        ops_str,
-        p.mib_med,
-        tto_str,
-        p.tto_neg_total,
-        fair_str,
-        p.starve_max_ms,
-        p.svc_cpu_med,
-        w_cpu_str,
-        r_cpu_str,
-        svc_wr_mib,
-        p.wal_commits_s_med,
-        err_total,
-        status
-    );
+    if multi_host {
+        println!(
+            "{:<13} {:<8} {:<6} {:>5} {:>5} | {:<27} {:>7.2} | {:<38} {:<15} {:>7} {:>8} | {:<18} {:>9.2} | {:>7.2} {:<11} {:<11} {:>9.2} {:>9.1} | {:>6} {:<10}",
+            path_tag,
+            blob_tag,
+            p.size_label,
+            p.w_label,
+            p.r_label,
+            ops_str,
+            p.mib_med,
+            tto_str,
+            same_tto_str,
+            p.tto_neg_total,
+            p.skipped_total,
+            fair_str,
+            p.starve_max_ms,
+            p.svc_cpu_med,
+            w_cpu_str,
+            r_cpu_str,
+            p.svc_wr_mib_s_med,
+            p.wal_commits_s_med,
+            err_total,
+            status
+        );
+    } else {
+        println!(
+            "{:<13} {:<8} {:<6} {:>5} {:>5} | {:<27} {:>7.2} | {:<38} {:>7} {:>8} | {:<18} {:>9.2} | {:>7.2} {:<11} {:<11} {:>9.2} {:>9.1} | {:>6} {:<10}",
+            path_tag,
+            blob_tag,
+            p.size_label,
+            p.w_label,
+            p.r_label,
+            ops_str,
+            p.mib_med,
+            tto_str,
+            p.tto_neg_total,
+            p.skipped_total,
+            fair_str,
+            p.starve_max_ms,
+            p.svc_cpu_med,
+            w_cpu_str,
+            r_cpu_str,
+            p.svc_wr_mib_s_med,
+            p.wal_commits_s_med,
+            err_total,
+            status
+        );
+    }
 
     if err_total > 0 {
         let parts: Vec<String> = p.errors.iter().map(|(k, v)| format!("{k}={v}")).collect();
@@ -1174,15 +1285,76 @@ fn run_point(
     ))
 }
 
+fn format_clock_offsets(offsets: &[(String, ClockOffsetSample)]) -> String {
+    offsets
+        .iter()
+        .map(|(h, s)| {
+            format!(
+                "{h}={:+.1} ± {:.1} us",
+                s.offset_ns as f64 / 1_000.0,
+                s.uncertainty_ns as f64 / 1_000.0
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn measure_remote_clock_offsets(
+    remote_addrs: &[String],
+) -> Result<Vec<(String, ClockOffsetSample)>, String> {
+    let mut out = Vec::with_capacity(remote_addrs.len());
+    for (idx, addr) in remote_addrs.iter().enumerate() {
+        let label = host_label(idx);
+        let mut stream = connect_remote_peer_stream(addr, &label)?;
+        let sample = measure_clock_offset(&mut stream, 10)?;
+        out.push((label, sample));
+    }
+    Ok(out)
+}
+
+struct S3RunCleanupGuard {
+    run_id: String,
+    enabled: bool,
+}
+
+impl S3RunCleanupGuard {
+    fn new(run_id: String, enabled: bool) -> Self {
+        Self { run_id, enabled }
+    }
+
+    fn cleanup_now(&mut self) {
+        if !self.enabled {
+            return;
+        }
+        self.enabled = false;
+        match open_s3_store_from_env(&self.run_id) {
+            Ok(Some(store)) => match delete_s3_run_keys(&store, &self.run_id) {
+                Ok(n) => println!("S3 cleanup:        deleted {n} object(s) under run prefix"),
+                Err(e) => println!("S3 cleanup:        FAILED ({e})"),
+            },
+            Ok(None) => println!("S3 cleanup:        SKIPPED (S3 environment not configured)"),
+            Err(e) => println!("S3 cleanup:        FAILED ({e})"),
+        }
+        let _ = io::stdout().flush();
+    }
+}
+
+impl Drop for S3RunCleanupGuard {
+    fn drop(&mut self) {
+        self.cleanup_now();
+    }
+}
+
 fn run_driver_inner(
     cfg: &DriverConfig,
     vol_bin: &Path,
     discovery_method: &str,
     self_exe: &Path,
     storage_label: &str,
-    remote_clock_bounds_us: &[(String, f64)],
+    start_clock_offsets: &[(String, ClockOffsetSample)],
 ) -> Result<bool, String> {
     let num_hosts = cfg.remote_peers.as_ref().map_or(1, Vec::len);
+    let multi_host = num_hosts >= 2;
     let path_tag = format!("lib-tcp-{num_hosts}host");
     let blob_tag = cfg.blob_kind.as_str();
     let mode_label = match (cfg.remote_peers.is_some(), cfg.quick) {
@@ -1224,20 +1396,32 @@ fn run_driver_inner(
     println!(
         "Log commit stats:  VolumeRequest::GetVolumeInfo.log_index delta (wal_c/s = WAL commits/s)"
     );
-    if remote_clock_bounds_us.is_empty() {
+    if start_clock_offsets.is_empty() {
         println!(
             "Clock model:       single host (writers and observers read the same host wall clock)"
         );
     } else {
-        let bounds: Vec<String> = remote_clock_bounds_us
-            .iter()
-            .map(|(h, us)| format!("{h}={us:.1} us"))
-            .collect();
         println!(
-            "Clock model:       remote peers (uncorrected wall clocks; offset bound min_rtt/2: {})",
-            bounds.join(", ")
+            "Clock model:       remote peers (uncorrected wall clocks in tto_ms; start offset peer-driver: {}; end offset measured at finish)",
+            format_clock_offsets(start_clock_offsets)
         );
     }
+    println!(
+        "TTO sampling:      head-polling per writer (cheapest metadata/header check skips to the newest published record; only records first seen while polling at the head are timed; skipped records are counted in skipped across all reps, not timed)"
+    );
+    if multi_host {
+        println!(
+            "TTO scope:         cross-host only (writer_host != observer_host) in tto_ms and neg_tto; same-host p50/p99 in same_p50/p99. For R=1 with W>=2, writers on the observer's host (hostB) have no cross-host observer (see W and R per-host counts)"
+        );
+    } else {
+        println!("TTO scope:         single host (all writer-observer pairs share one host)");
+    }
+    println!(
+        "Negative TTO:      close and unlock publish extents before releasing the lease or lock in a second RPC, so a READ_ONLY observer can read a record before the writer's call returns; neg_tto counts negative values from that ordering or cross-host clock offset"
+    );
+    println!(
+        "Verification:      post-point verifier checks whole-body checksums on every acknowledged record (4 KiB pages: all 4096 B; large files: every 1 MiB chunk with per-chunk index and whole-chunk checksum; subpage slots and counter: all bytes); corrupt writer reads under the lock fail verification"
+    );
     println!(
         "Window / reps:     {:.2} s warmup + {:.2} s measured window, {} rep(s) per point, max-writers={}{}",
         cfg.warmup_secs,
@@ -1263,7 +1447,7 @@ fn run_driver_inner(
 
     for scenario in scenarios {
         let op_bytes = scenario.default_op_bytes(cfg.quick);
-        print_table_header(scenario);
+        print_table_header(scenario, multi_host);
 
         let w_candidates: Vec<u32> = if cfg.quick {
             [1u32, 2]
@@ -1297,7 +1481,7 @@ fn run_driver_inner(
             if mark_plateau {
                 plateau_marked = true;
             }
-            print_point_row(&path_tag, blob_tag, &summary, mark_plateau);
+            print_point_row(&path_tag, blob_tag, &summary, mark_plateau, multi_host);
             if summary.lost_total > 0 {
                 failed_points.push(format!(
                     "{} W={} R={}: LOST={}",
@@ -1334,7 +1518,7 @@ fn run_driver_inner(
                     op_bytes,
                 };
                 let summary = run_point(cfg, vol_bin, self_exe, spec)?;
-                print_point_row(&path_tag, blob_tag, &summary, false);
+                print_point_row(&path_tag, blob_tag, &summary, false, multi_host);
                 if summary.lost_total > 0 {
                     failed_points.push(format!(
                         "{} W={} R={}: LOST={}",
@@ -1377,15 +1561,14 @@ fn run_driver(cfg: DriverConfig) -> Result<bool, String> {
     };
     let storage_label = detect_storage_label(&probe_state_dir);
 
-    let mut remote_clock_bounds_us: Vec<(String, f64)> = Vec::new();
-    if let Some(ref remote_addrs) = cfg.remote_peers {
-        for (idx, addr) in remote_addrs.iter().enumerate() {
-            let label = host_label(idx);
-            let mut stream = connect_remote_peer_stream(addr, &label)?;
-            let bound_ns = measure_clock_offset_bound_ns(&mut stream, 10)?;
-            remote_clock_bounds_us.push((label, bound_ns as f64 / 1_000.0));
-        }
-    }
+    let start_clock_offsets = match cfg.remote_peers {
+        Some(ref remote_addrs) => measure_remote_clock_offsets(remote_addrs)?,
+        None => Vec::new(),
+    };
+
+    // Guard ensures per-run S3 objects under `<prefix><run-id>/` are cleaned up even if the run
+    // fails partway after peers have written objects.
+    let mut s3_cleanup = S3RunCleanupGuard::new(cfg.run_id.clone(), cfg.blob_kind == BlobKind::S3);
 
     let res = run_driver_inner(
         &cfg,
@@ -1393,21 +1576,26 @@ fn run_driver(cfg: DriverConfig) -> Result<bool, String> {
         discovery_method,
         &self_exe,
         &storage_label,
-        &remote_clock_bounds_us,
+        &start_clock_offsets,
     );
 
-    if cfg.blob_kind == BlobKind::S3 {
-        match open_s3_store_from_env(&cfg.run_id) {
-            Ok(Some(store)) => match delete_s3_run_keys(&store) {
-                Ok(n) => println!("S3 cleanup:        deleted {n} object(s) under run prefix"),
-                Err(e) => eprintln!("S3 cleanup warning: {e}"),
-            },
-            Ok(None) => {}
-            Err(e) => eprintln!("S3 cleanup warning: {e}"),
+    if let Some(ref remote_addrs) = cfg.remote_peers {
+        println!(
+            "Clock offset start: {}",
+            format_clock_offsets(&start_clock_offsets)
+        );
+        match measure_remote_clock_offsets(remote_addrs) {
+            Ok(end_offsets) => {
+                println!("Clock offset end:   {}", format_clock_offsets(&end_offsets));
+            }
+            Err(e) => {
+                println!("Clock offset end:   FAILED ({e})");
+            }
         }
         let _ = io::stdout().flush();
     }
 
+    s3_cleanup.cleanup_now();
     res
 }
 

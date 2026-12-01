@@ -7,18 +7,20 @@ use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rvisor_protocol::JobId;
 use rvisor_warden_volume::{InodeId, VolumeId};
 
 use crate::core::{
-    BlobKind, ObserverReport, RunParams, ScenarioKind, VerifierReport, WriterReport, now_unix_ns,
+    BlobKind, ClockOffsetSample, ExpectedWriterState, ObserverReport, RunParams, ScenarioKind,
+    VerifierReport, WriterReport, compute_clock_offset_from_pings, now_unix_ns,
     open_peer_tcp_mount, run_observer, run_verifier, run_writer,
 };
 
 const MAX_CTRL_FRAME_LEN: usize = 64 * 1024 * 1024;
 const CTRL_TIMEOUT: Duration = Duration::from_secs(600);
+pub const ACCEPT_PEER_TIMEOUT: Duration = Duration::from_secs(30);
 
 const TAG_PING: u8 = 1;
 const TAG_PONG: u8 = 2;
@@ -30,9 +32,15 @@ const TAG_ERROR: u8 = 7;
 
 #[derive(Clone, Debug)]
 pub enum PeerRole {
-    Writer { writer_id: u32 },
-    Observer { reader_id: u32 },
-    Verifier { expected_writers: Vec<(u32, u64)> },
+    Writer {
+        writer_id: u32,
+    },
+    Observer {
+        reader_id: u32,
+    },
+    Verifier {
+        expected_writers: Vec<ExpectedWriterState>,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -63,7 +71,7 @@ pub enum CtrlMessage {
     Ping { seq: u32 },
     Pong { seq: u32, peer_unix_ns: u64 },
     Assign(Box<PeerAssignment>),
-    Ready { pid: u32, blob_kind: BlobKind },
+    Ready { blob_kind: BlobKind },
     Go { start_unix_ns: u64 },
     Result(Box<PeerOutcome>),
     Error(String),
@@ -243,9 +251,16 @@ fn encode_ctrl(msg: &CtrlMessage) -> Vec<u8> {
                 PeerRole::Verifier { expected_writers } => {
                     w.u8(3);
                     w.u32(expected_writers.len() as u32);
-                    for &(wid, seq) in expected_writers {
-                        w.u32(wid);
-                        w.u64(seq);
+                    for st in expected_writers {
+                        w.u32(st.writer_id);
+                        w.u64(st.total_acked_seq);
+                        match st.maybe_unacked_seq {
+                            Some(u) => {
+                                w.u8(1);
+                                w.u64(u);
+                            }
+                            None => w.u8(0),
+                        }
                     }
                 }
             }
@@ -257,9 +272,8 @@ fn encode_ctrl(msg: &CtrlMessage) -> Vec<u8> {
             w.u64(a.window_ms);
             w.0
         }
-        CtrlMessage::Ready { pid, blob_kind } => {
+        CtrlMessage::Ready { blob_kind } => {
             let mut w = WriterBuf::new(TAG_READY);
-            w.u32(*pid);
             w.u8(*blob_kind as u8);
             w.0
         }
@@ -275,10 +289,22 @@ fn encode_ctrl(msg: &CtrlMessage) -> Vec<u8> {
                     w.u8(1);
                     w.u32(r.writer_id);
                     w.u64(r.total_acked_seq);
+                    match r.maybe_unacked_seq {
+                        Some(u) => {
+                            w.u8(1);
+                            w.u64(u);
+                        }
+                        None => w.u8(0),
+                    }
                     w.u64(r.measured_ops);
                     w.u64(r.measured_bytes);
                     w.u64(r.max_op_wait_ns);
-                    w.f64(r.cpu_secs);
+                    w.f64(r.cpu_per_s);
+                    w.u64(r.corrupt_reads);
+                    w.u32(r.corrupt_details.len() as u32);
+                    for d in &r.corrupt_details {
+                        w.str(d);
+                    }
                     w.err_map(&r.errors);
                     w.u32(r.acks.len() as u32);
                     for &(seq, ts) in &r.acks {
@@ -289,7 +315,8 @@ fn encode_ctrl(msg: &CtrlMessage) -> Vec<u8> {
                 PeerOutcome::Observer(r) => {
                     w.u8(2);
                     w.u32(r.reader_id);
-                    w.f64(r.cpu_secs);
+                    w.f64(r.cpu_per_s);
+                    w.u64(r.skipped_records);
                     w.err_map(&r.errors);
                     w.u64(r.corrupt_records);
                     w.u32(r.corrupt_details.len() as u32);
@@ -305,7 +332,6 @@ fn encode_ctrl(msg: &CtrlMessage) -> Vec<u8> {
                 }
                 PeerOutcome::Verifier(r) => {
                     w.u8(3);
-                    w.u64(r.checked_records);
                     w.u64(r.lost_count);
                     w.u32(r.details.len() as u32);
                     for d in &r.details {
@@ -350,7 +376,18 @@ fn decode_ctrl(payload: &[u8]) -> Result<CtrlMessage, String> {
                     let n = r.u32()? as usize;
                     let mut exp = Vec::with_capacity(n);
                     for _ in 0..n {
-                        exp.push((r.u32()?, r.u64()?));
+                        let writer_id = r.u32()?;
+                        let total_acked_seq = r.u64()?;
+                        let maybe_unacked_seq = match r.u8()? {
+                            0 => None,
+                            1 => Some(r.u64()?),
+                            v => return Err(format!("invalid maybe_unacked tag {v}")),
+                        };
+                        exp.push(ExpectedWriterState {
+                            writer_id,
+                            total_acked_seq,
+                            maybe_unacked_seq,
+                        });
                     }
                     PeerRole::Verifier {
                         expected_writers: exp,
@@ -382,11 +419,10 @@ fn decode_ctrl(payload: &[u8]) -> Result<CtrlMessage, String> {
             })))
         }
         TAG_READY => {
-            let pid = r.u32()?;
             let bk_u8 = r.u8()?;
             let blob_kind = BlobKind::from_u8(bk_u8)
                 .ok_or_else(|| format!("invalid blob_kind discriminant {bk_u8}"))?;
-            Ok(CtrlMessage::Ready { pid, blob_kind })
+            Ok(CtrlMessage::Ready { blob_kind })
         }
         TAG_GO => Ok(CtrlMessage::Go {
             start_unix_ns: r.u64()?,
@@ -396,10 +432,21 @@ fn decode_ctrl(payload: &[u8]) -> Result<CtrlMessage, String> {
                 1 => {
                     let writer_id = r.u32()?;
                     let total_acked_seq = r.u64()?;
+                    let maybe_unacked_seq = match r.u8()? {
+                        0 => None,
+                        1 => Some(r.u64()?),
+                        v => return Err(format!("invalid maybe_unacked tag {v}")),
+                    };
                     let measured_ops = r.u64()?;
                     let measured_bytes = r.u64()?;
                     let max_op_wait_ns = r.u64()?;
-                    let cpu_secs = r.f64()?;
+                    let cpu_per_s = r.f64()?;
+                    let corrupt_reads = r.u64()?;
+                    let n_cd = r.u32()? as usize;
+                    let mut corrupt_details = Vec::with_capacity(n_cd);
+                    for _ in 0..n_cd {
+                        corrupt_details.push(r.string()?);
+                    }
                     let errors = r.err_map()?;
                     let n_acks = r.u32()? as usize;
                     let mut acks = Vec::with_capacity(n_acks);
@@ -409,17 +456,21 @@ fn decode_ctrl(payload: &[u8]) -> Result<CtrlMessage, String> {
                     PeerOutcome::Writer(WriterReport {
                         writer_id,
                         total_acked_seq,
+                        maybe_unacked_seq,
                         measured_ops,
                         measured_bytes,
                         max_op_wait_ns,
-                        cpu_secs,
+                        cpu_per_s,
+                        corrupt_reads,
+                        corrupt_details,
                         errors,
                         acks,
                     })
                 }
                 2 => {
                     let reader_id = r.u32()?;
-                    let cpu_secs = r.f64()?;
+                    let cpu_per_s = r.f64()?;
+                    let skipped_records = r.u64()?;
                     let errors = r.err_map()?;
                     let corrupt_records = r.u64()?;
                     let n_cd = r.u32()? as usize;
@@ -434,7 +485,8 @@ fn decode_ctrl(payload: &[u8]) -> Result<CtrlMessage, String> {
                     }
                     PeerOutcome::Observer(ObserverReport {
                         reader_id,
-                        cpu_secs,
+                        cpu_per_s,
+                        skipped_records,
                         errors,
                         corrupt_records,
                         corrupt_details,
@@ -442,7 +494,6 @@ fn decode_ctrl(payload: &[u8]) -> Result<CtrlMessage, String> {
                     })
                 }
                 3 => {
-                    let checked_records = r.u64()?;
                     let lost_count = r.u64()?;
                     let n_det = r.u32()? as usize;
                     let mut details = Vec::with_capacity(n_det);
@@ -450,7 +501,6 @@ fn decode_ctrl(payload: &[u8]) -> Result<CtrlMessage, String> {
                         details.push(r.string()?);
                     }
                     PeerOutcome::Verifier(VerifierReport {
-                        checked_records,
                         lost_count,
                         details,
                     })
@@ -464,21 +514,65 @@ fn decode_ctrl(payload: &[u8]) -> Result<CtrlMessage, String> {
     }
 }
 
-/// Measure peer clock offset upper bound as `min_rtt / 2` over `rounds` pings.
-pub fn measure_clock_offset_bound_ns(stream: &mut TcpStream, rounds: u32) -> Result<u64, String> {
-    let mut min_rtt = u64::MAX;
+/// Measure peer clock offset (`peer_unix_ns - (t0 + t1) / 2`) and uncertainty (`min_rtt / 2`)
+/// from the minimum-RTT round over `rounds` pings.
+pub fn measure_clock_offset(
+    stream: &mut TcpStream,
+    rounds: u32,
+) -> Result<ClockOffsetSample, String> {
+    let mut samples = Vec::with_capacity(rounds as usize);
     for seq in 0..rounds {
         let t0 = now_unix_ns();
         send_ctrl(stream, &CtrlMessage::Ping { seq })?;
         match recv_ctrl(stream)? {
-            CtrlMessage::Pong { seq: got, .. } if got == seq => {
-                let rtt = now_unix_ns().saturating_sub(t0);
-                min_rtt = min_rtt.min(rtt);
+            CtrlMessage::Pong {
+                seq: got,
+                peer_unix_ns,
+            } if got == seq => {
+                let t1 = now_unix_ns();
+                samples.push((t0, peer_unix_ns, t1));
             }
             other => return Err(format!("unexpected ping reply: {other:?}")),
         }
     }
-    Ok(min_rtt / 2)
+    compute_clock_offset_from_pings(&samples)
+        .ok_or_else(|| "no ping rounds executed for clock offset measurement".to_owned())
+}
+
+/// Accept a connection from a freshly spawned peer process with a timeout, failing promptly if
+/// `child` exits before connecting.
+pub fn accept_with_timeout(
+    listener: &TcpListener,
+    child: &mut Child,
+    timeout: Duration,
+) -> Result<TcpStream, String> {
+    listener
+        .set_nonblocking(true)
+        .map_err(|e| format!("set peer listener nonblocking: {e}"))?;
+    let deadline = Instant::now() + timeout;
+    let res = loop {
+        match listener.accept() {
+            Ok((stream, _)) => {
+                let _ = stream.set_nonblocking(false);
+                break Ok(stream);
+            }
+            Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                if let Ok(Some(status)) = child.try_wait() {
+                    break Err(format!("spawned peer exited ({status}) before connecting"));
+                }
+                if Instant::now() >= deadline {
+                    break Err(format!(
+                        "timed out after {}s waiting for spawned peer to connect",
+                        timeout.as_secs()
+                    ));
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            Err(e) => break Err(format!("accept spawned peer: {e}")),
+        }
+    };
+    let _ = listener.set_nonblocking(false);
+    res
 }
 
 /// Connect to a driver control socket and execute one peer assignment.
@@ -575,11 +669,9 @@ fn handle_agent_connection(self_exe: &Path, driver_stream: &mut TcpStream) -> Re
         .stderr(Stdio::inherit())
         .spawn()
         .map_err(|e| format!("spawn peer child: {e}"))?;
-    let guard = PeerChildGuard(child);
+    let mut guard = PeerChildGuard(child);
 
-    let (mut child_stream, _) = local_listener
-        .accept()
-        .map_err(|e| format!("accept peer child: {e}"))?;
+    let mut child_stream = accept_with_timeout(&local_listener, &mut guard.0, ACCEPT_PEER_TIMEOUT)?;
     let _ = child_stream.set_nodelay(true);
     let _ = child_stream.set_read_timeout(Some(CTRL_TIMEOUT));
     let _ = child_stream.set_write_timeout(Some(CTRL_TIMEOUT));
@@ -627,12 +719,14 @@ fn serve_one_peer_stream(stream: &mut TcpStream) -> Result<(), String> {
         .next()
         .ok_or_else(|| "service addr resolved to nothing".to_owned())?;
 
+    let cache_last_blob = matches!(assign.role, PeerRole::Verifier { .. });
     let (mount, blob_kind) = match open_peer_tcp_mount(
         svc_addr,
         Path::new(&assign.blob_dir),
         &assign.run_id,
         assign.volume_id,
         assign.job_id,
+        cache_last_blob,
     ) {
         Ok(m) => m,
         Err(e) => {
@@ -641,13 +735,7 @@ fn serve_one_peer_stream(stream: &mut TcpStream) -> Result<(), String> {
         }
     };
 
-    send_ctrl(
-        stream,
-        &CtrlMessage::Ready {
-            pid: std::process::id(),
-            blob_kind,
-        },
-    )?;
+    send_ctrl(stream, &CtrlMessage::Ready { blob_kind })?;
 
     let start_unix_ns = match recv_ctrl(stream)? {
         CtrlMessage::Go { start_unix_ns } => start_unix_ns,
