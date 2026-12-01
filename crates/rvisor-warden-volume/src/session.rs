@@ -258,6 +258,31 @@ impl<T: VolumeTransport> VolumeSession<T> {
         }
     }
 
+    /// Remove any unacknowledged `ReleaseLease` RPCs matching `(inode, epoch)` once that
+    /// release has been confirmed by a subsequent retry (`Unit` or stale epoch).
+    pub(crate) fn clear_pending_file_release(&self, inode: InodeId, epoch: LeaseEpoch) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.pending_unacked.retain(|_, req| {
+            !matches!(
+                req,
+                VolumeRequest::ReleaseLease { inode: i, epoch: e } if *i == inode && *e == epoch
+            )
+        });
+    }
+
+    /// Remove any unacknowledged `ReleaseDirLease` RPCs matching `(dir_inode, epoch)` once
+    /// that release has been confirmed by a subsequent retry (`Unit` or stale epoch).
+    pub(crate) fn clear_pending_dir_release(&self, dir_inode: InodeId, epoch: DirLeaseEpoch) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.pending_unacked.retain(|_, req| {
+            !matches!(
+                req,
+                VolumeRequest::ReleaseDirLease { dir_inode: d, epoch: e }
+                    if *d == dir_inode && *e == epoch
+            )
+        });
+    }
+
     /// Snapshot all currently tracked held leases.
     pub fn held_leases(&self) -> Vec<HeldLease> {
         let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -474,12 +499,40 @@ impl<T: VolumeTransport> VolumeSession<T> {
             let replay_res = self.transport.send_request(VolumeRequestEnvelope {
                 session_id: new_session_id,
                 seq,
-                request: req,
+                request: req.clone(),
             });
             match &replay_res {
-                Ok(_) => {
+                Ok(resp) => {
                     let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
                     st.pending_unacked.remove(&seq);
+                    match (&req, resp) {
+                        (
+                            VolumeRequest::AcquireLease { inode, mode },
+                            VolumeResponse::LeaseGranted { epoch, .. },
+                        ) => {
+                            st.held_leases.insert(
+                                LeaseKey::File(*inode),
+                                HeldLease::File {
+                                    inode: *inode,
+                                    mode: *mode,
+                                    epoch: *epoch,
+                                },
+                            );
+                        }
+                        (
+                            VolumeRequest::AcquireDirLease { dir_inode, .. },
+                            VolumeResponse::DirLeaseGranted { epoch, .. },
+                        ) => {
+                            st.held_leases.insert(
+                                LeaseKey::Dir(*dir_inode),
+                                HeldLease::Dir {
+                                    dir_inode: *dir_inode,
+                                    epoch: *epoch,
+                                },
+                            );
+                        }
+                        _ => {}
+                    }
                 }
                 Err(err) if !err.is_transient_disconnect() => {
                     let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
