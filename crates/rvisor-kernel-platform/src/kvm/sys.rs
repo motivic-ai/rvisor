@@ -55,6 +55,8 @@ pub(super) const KVM_IRQFD: c_long = 0x4020_ae76;
 pub(super) const KVM_IOEVENTFD: c_long = 0x4040_ae79;
 
 pub(super) const KVM_RUN: c_long = 0xae80;
+pub(super) const KVM_GET_MP_STATE: c_long = 0x8004_ae98;
+pub(super) const KVM_SET_MP_STATE: c_long = 0x4004_ae99;
 pub(super) const KVM_SET_DEVICE_ATTR: c_long = 0x4018_aee1;
 pub(super) const KVM_ENABLE_CAP: c_long = 0x4068_aea3;
 pub(super) const KVM_RESET_DIRTY_RINGS: c_long = 0xaec7;
@@ -175,6 +177,12 @@ pub(super) struct KvmIoeventfd {
     pub(super) pad: [u8; 36],
 }
 
+#[repr(C)]
+#[derive(Copy, Clone, Default)]
+pub(super) struct KvmMpState {
+    pub(super) mp_state: u32,
+}
+
 const _: () = {
     assert!(core::mem::size_of::<KvmUserspaceMemoryRegion>() == 32);
     assert!(core::mem::size_of::<KvmDirtyLog>() == 16);
@@ -182,6 +190,7 @@ const _: () = {
     assert!(core::mem::size_of::<KvmDirtyGfn>() == 16);
     assert!(core::mem::size_of::<KvmIrqfd>() == 32);
     assert!(core::mem::size_of::<KvmIoeventfd>() == 64);
+    assert!(core::mem::size_of::<KvmMpState>() == 4);
 };
 
 // ---------------------------------------------------------------------------

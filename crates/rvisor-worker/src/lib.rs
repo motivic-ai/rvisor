@@ -71,7 +71,8 @@ pub use hooks::{
 pub use image_build::{
     CancellableStepRunner, ImageBuildConfig, ImageBuildError, ImageBuildJobRunner,
     ImageBuildOutcome, ImageBuildStats, MAX_IMAGE_BUILD_SPEC_BYTES, StepNetwork, StepSandbox,
-    StepSandboxError, StepSandboxExit, StepSandboxRequest, exit_record_for_build,
+    StepSandboxError, StepSandboxExit, StepSandboxRequest, WardenStepSandbox,
+    exit_record_for_build,
 };
 pub use imds::{
     DEFAULT_IMDS_POLL_INTERVAL_MS, ImdsClient, ImdsConfig, ImdsEndpoint, ImdsError,
@@ -91,7 +92,7 @@ pub use live_upgrade::{
     adopt_handover_gpu_state, format_job_dir_name, handover_job_ids, parse_job_dir_name,
     scan_job_run_dirs,
 };
-pub use net::{EgressUplinkMode, NetConfig, StandbyWorkerNet, WorkerNet};
+pub use net::{BoundWorkerNet, EgressUplinkMode, NetConfig, StandbyWorkerNet, WorkerNet};
 pub use pager_hook::PagerLifecycleHook;
 pub use pool::{PrestartedWarden, WardenPool, WardenPoolConfig};
 pub use probe::{

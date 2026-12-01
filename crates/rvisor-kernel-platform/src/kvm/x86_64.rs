@@ -43,6 +43,7 @@
 
 mod cpuid;
 pub mod machine;
+mod machine_state;
 mod uapi;
 
 pub use machine::{X86_64, X86_64BootState, X86_64IrqChip, X86_64VcpuConfig, X86_64VmConfig};

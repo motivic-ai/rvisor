@@ -469,6 +469,7 @@ fn encode_ring_fetch(object_id: u64, reader_id: &str, from_seq: u64, max_items: 
 fn encode_queue_put(object_id: u64, items: &[&[u8]]) -> Vec<u8> {
     let mut w = BinWriter::new();
     w.write_u64(object_id);
+    w.write_u64(0); // max_wait_ms
     w.write_u32(items.len() as u32);
     for item in items {
         w.write_bytes(item);
