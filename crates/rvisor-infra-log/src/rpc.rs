@@ -273,6 +273,7 @@ pub enum ControlMessage {
         exit: Option<ExitRecord>,
         exit_count: u64,
         last_snapshot: Option<Digest>,
+        last_snapshot_incarnation: u64,
         incarnation: u64,
         result: Option<BlobId>,
     },
@@ -583,6 +584,7 @@ impl ControlMessage {
                 exit,
                 exit_count,
                 last_snapshot,
+                last_snapshot_incarnation,
                 incarnation,
                 result,
             } => {
@@ -616,10 +618,25 @@ impl ControlMessage {
                 }
                 put_u64(&mut payload, *exit_count);
                 match last_snapshot {
-                    None => payload.push(0),
+                    None => {
+                        if *last_snapshot_incarnation != 0 {
+                            return Err(WireError::InvalidField(
+                                "query_job_reply.last_snapshot_incarnation",
+                            ));
+                        }
+                        payload.push(0);
+                    }
                     Some(digest) => {
+                        if *last_snapshot_incarnation == 0
+                            || *last_snapshot_incarnation > *incarnation
+                        {
+                            return Err(WireError::InvalidField(
+                                "query_job_reply.last_snapshot_incarnation",
+                            ));
+                        }
                         payload.push(1);
                         payload.extend_from_slice(digest);
+                        put_u64(&mut payload, *last_snapshot_incarnation);
                     }
                 }
                 put_u64(&mut payload, *incarnation);
@@ -1061,9 +1078,9 @@ impl ControlMessage {
                     }
                 };
                 let exit_count = cur.get_u64()?;
-                let last_snapshot = match cur.get_u8()? {
-                    0 => None,
-                    1 => Some(cur.get_array::<32>()?),
+                let (last_snapshot, last_snapshot_incarnation) = match cur.get_u8()? {
+                    0 => (None, 0),
+                    1 => (Some(cur.get_array::<32>()?), cur.get_u64()?),
                     v => {
                         return Err(WireError::InvalidDiscriminant {
                             field: "query_job_reply.last_snapshot_present",
@@ -1072,6 +1089,13 @@ impl ControlMessage {
                     }
                 };
                 let incarnation = cur.get_u64()?;
+                if last_snapshot.is_some()
+                    && (last_snapshot_incarnation == 0 || last_snapshot_incarnation > incarnation)
+                {
+                    return Err(WireError::InvalidField(
+                        "query_job_reply.last_snapshot_incarnation",
+                    ));
+                }
                 let result = cur.get_opt_blob_id("query_job_reply.result_present")?;
                 Self::QueryJobReply {
                     found,
@@ -1086,6 +1110,7 @@ impl ControlMessage {
                     exit,
                     exit_count,
                     last_snapshot,
+                    last_snapshot_incarnation,
                     incarnation,
                     result,
                 }
