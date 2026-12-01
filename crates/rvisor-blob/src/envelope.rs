@@ -291,9 +291,9 @@ impl ColdBootOptions {
 
 /// Cold-boot sandbox specification stored as an [`IndexKind::Spec`] index blob.
 ///
-/// The referenced `image` [`BlobId`] is placed in `refs[0]` of the enclosing [`IndexEnvelope`]
-/// so garbage collection and replication discover the image reference without parsing the
-/// payload.
+/// The referenced `image` [`BlobId`] is the only entry in `refs` of the enclosing
+/// [`IndexEnvelope`], so garbage collection and replication discover the image reference without
+/// parsing the payload; `image_ref_index` is always 0.
 ///
 /// Payload (little-endian): `version: u16` ([`COLD_BOOT_SPEC_VERSION`]), `image_ref_index: u32`,
 /// `argv` and `env` as `count: u32` then `len: u32` + UTF-8 bytes per string, `flags: u32`
@@ -384,14 +384,18 @@ impl ColdBootSpec {
             });
         }
 
-        let image_ref_index =
-            u32::from_le_bytes(payload[2..6].try_into().expect("4 bytes")) as usize;
-        let image = *env.refs.get(image_ref_index).ok_or_else(|| {
-            BlobError::InvalidFormat(format!(
-                "cold_boot_spec image_ref_index {image_ref_index} out of bounds (refs.len() == {})",
+        let image_ref_index = u32::from_le_bytes(payload[2..6].try_into().expect("4 bytes"));
+        let [image] = env.refs[..] else {
+            return Err(BlobError::InvalidFormat(format!(
+                "cold_boot_spec has {} refs, expected the image alone",
                 env.refs.len()
-            ))
-        })?;
+            )));
+        };
+        if image_ref_index != 0 {
+            return Err(BlobError::InvalidFormat(format!(
+                "cold_boot_spec image_ref_index is {image_ref_index}, expected 0"
+            )));
+        }
         validate_ref_id(&image)?;
 
         let mut cursor = 6usize;
@@ -708,7 +712,7 @@ fn decode_string_list(
     // Every encoded string consumes at least 4 bytes for its length prefix.
     if count > remaining / 4 {
         return Err(BlobError::BufferTooShort {
-            expected: *cursor + count.saturating_mul(4),
+            expected: cursor.saturating_add(count.saturating_mul(4)),
             actual: payload.len(),
         });
     }

@@ -695,6 +695,62 @@ fn every_other_version_is_refused() {
 }
 
 #[test]
+fn payloads_shaped_like_the_removed_versions_are_refused() {
+    let mut v1 = Vec::new();
+    v1.extend_from_slice(&1u16.to_le_bytes());
+    v1.extend_from_slice(&0u32.to_le_bytes());
+    string_list(&mut v1, &["/bin/sh"]);
+    string_list(&mut v1, &[]);
+    let mut v2 = v1.clone();
+    v2[0..2].copy_from_slice(&2u16.to_le_bytes());
+    v2.extend_from_slice(&1u32.to_le_bytes());
+
+    for (version, payload) in [(1u16, v1), (2, v2)] {
+        let env = IndexEnvelope::new(IndexKind::Spec, vec![hash_data(b"image")], payload);
+        assert!(matches!(
+            ColdBootSpec::from_envelope(&env),
+            Err(BlobError::UnsupportedVersion { version: got, .. }) if got == version
+        ));
+    }
+}
+
+#[test]
+fn the_image_is_the_only_ref_and_its_index_is_zero() {
+    let spec = base_spec(false);
+    let canonical = spec.to_envelope().unwrap();
+    let extra = hash_data(b"extra");
+
+    let mut trailing_ref = canonical.clone();
+    trailing_ref.refs.push(extra);
+    assert!(matches!(
+        ColdBootSpec::from_envelope(&trailing_ref),
+        Err(BlobError::InvalidFormat(_))
+    ));
+
+    let mut second_ref = canonical.clone();
+    second_ref.refs = vec![extra, spec.image];
+    second_ref.payload[2..6].copy_from_slice(&1u32.to_le_bytes());
+    assert!(matches!(
+        ColdBootSpec::from_envelope(&second_ref),
+        Err(BlobError::InvalidFormat(_))
+    ));
+
+    let mut no_refs = canonical.clone();
+    no_refs.refs.clear();
+    assert!(matches!(
+        ColdBootSpec::from_envelope(&no_refs),
+        Err(BlobError::InvalidFormat(_))
+    ));
+
+    let mut index_one = canonical;
+    index_one.payload[2..6].copy_from_slice(&1u32.to_le_bytes());
+    assert!(matches!(
+        ColdBootSpec::from_envelope(&index_one),
+        Err(BlobError::InvalidFormat(_))
+    ));
+}
+
+#[test]
 fn store_helpers_round_trip() {
     let store = MemoryStore::new();
     for tty in [false, true] {
@@ -709,6 +765,10 @@ fn store_helpers_round_trip() {
         assert_ne!(full_id, plain_id);
         assert_eq!(store.get_cold_boot_spec(&full_id).unwrap(), full);
     }
+    assert_ne!(
+        hash_index(&base_spec(false).encode().unwrap()),
+        hash_index(&base_spec(true).encode().unwrap())
+    );
 }
 
 #[test]
