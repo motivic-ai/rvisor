@@ -254,7 +254,7 @@ fn fmt_ipv6_hex_le(ip: &IpAddrBytes) -> String {
 /// Format `/proc/net/tcp` (IPv4 TCP sockets & listeners).
 pub fn format_proc_net_tcp(entries: &[TcpProcEntry]) -> String {
     let mut out = String::from(
-        "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n",
+        "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode                                                     \n",
     );
     let mut sl = 0usize;
     for e in entries {
