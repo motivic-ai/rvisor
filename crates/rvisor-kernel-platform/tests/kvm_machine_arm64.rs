@@ -579,6 +579,16 @@ fn machine_arm64_kick_before_run_and_while_spinning() {
                     std::thread::sleep(Duration::from_millis(2));
                 }
                 assert_eq!(flag[0], 1, "guest did not enter spin loop");
+                assert_eq!(
+                    Arm64::mpidr(&machine.vcpus[0]).err(),
+                    Some(PlatformError::InvalidArgument),
+                    "mpidr must refuse a vCPU inside run"
+                );
+                assert_eq!(
+                    Arm64::set_boot_state(&machine, &Arm64BootState::default()).err(),
+                    Some(PlatformError::InvalidArgument),
+                    "set_boot_state must refuse while a vCPU is inside run"
+                );
                 kicker.kick();
             });
             let res = machine.vcpus[0].run().expect("run 2");
@@ -671,6 +681,15 @@ fn machine_arm64_psci_cpu_on_starts_powered_off_secondary_vcpu() {
                 "vCPU 1 did not re-enter KVM_RUN"
             );
             let exit0 = machine.vcpus[0].run();
+            let cpu_on_ok = VmExit::Mmio {
+                addr: MMIO_B,
+                len: 8,
+                write: true,
+                data: [0; 8],
+            };
+            if exit0 != Ok(cpu_on_ok) {
+                kicker1.kick();
+            }
             let exit1 = vcpu1.join().expect("vcpu 1 thread panicked");
             (exit0, exit1)
         });
@@ -877,6 +896,12 @@ fn machine_arm64_build_rejects_invalid_config_and_excess_ipa() {
         Some(PlatformError::InvalidArgument)
     );
 
+    // More vCPUs than KVM_CAP_MAX_VCPUS.
+    assert_eq!(
+        Arm64::build(&kvm, &DEFAULT_VM_CFG, &vec![Arm64VcpuConfig; 4096]).err(),
+        Some(PlatformError::InvalidArgument)
+    );
+
     // IPA below 32 bits.
     assert_eq!(
         Arm64::build(
@@ -941,6 +966,32 @@ fn machine_arm64_build_rejects_invalid_config_and_excess_ipa() {
             &kvm,
             &Arm64VmConfig {
                 gic_dist_addr: GIC_DIST_GPA + 0x1000,
+                ..DEFAULT_VM_CFG
+            },
+            &one_vcpu,
+        )
+        .err(),
+        Some(PlatformError::InvalidArgument)
+    );
+    assert_eq!(
+        Arm64::build(
+            &kvm,
+            &Arm64VmConfig {
+                gic_redist_addr: GIC_REDIST_GPA + 0x1000,
+                ..DEFAULT_VM_CFG
+            },
+            &one_vcpu,
+        )
+        .err(),
+        Some(PlatformError::InvalidArgument)
+    );
+
+    // Distributor inside the redistributor region.
+    assert_eq!(
+        Arm64::build(
+            &kvm,
+            &Arm64VmConfig {
+                gic_dist_addr: GIC_REDIST_GPA + 0x1_0000,
                 ..DEFAULT_VM_CFG
             },
             &one_vcpu,

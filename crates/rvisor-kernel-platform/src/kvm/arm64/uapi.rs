@@ -5,6 +5,7 @@ use core::ffi::c_long;
 // Capability IDs (`include/uapi/linux/kvm.h`).
 pub(super) const KVM_CAP_IRQFD: c_long = 32;
 pub(super) const KVM_CAP_IOEVENTFD: c_long = 36;
+pub(super) const KVM_CAP_MAX_VCPUS: c_long = 66;
 pub(super) const KVM_CAP_ARM_PSCI_0_2: c_long = 102;
 pub(super) const KVM_CAP_ARM_VM_IPA_SIZE: c_long = 165;
 
