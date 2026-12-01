@@ -35,11 +35,13 @@ pub use gcp_attest::{
 };
 pub use identity::{AllowedPeers, PeerPolicy, SvidError, SvidId, SvidRole, SvidRoleKind};
 pub use pem::{
-    LoadedSvidPem, PemSvidError, PemSvidReloader, SvidPemPaths, encode_pem_block,
-    load_svid_from_pem_files, load_svid_from_pem_files_at, write_svid_pem_files,
+    LoadedSvidPem, PemReloadOutcome, PemReloadTrigger, PemSvidError, PemSvidReloader, SvidPemPaths,
+    encode_pem_block, load_svid_from_pem_files, load_svid_from_pem_files_at, write_svid_pem_files,
 };
 #[cfg(unix)]
-pub use pem::{PemSvidReloadHandle, spawn_sighup_reloader, spawn_sighup_reloader_with_hook};
+pub use pem::{
+    PemSvidReloadHandle, spawn_pem_reloader, spawn_sighup_reloader, spawn_sighup_reloader_with_hook,
+};
 pub use revocation::{
     FederatedTrustBundle, REVOCATION_LIST_DOMAIN_SEPARATOR, RevocationEntry, RevocationError,
     RevocationReason, RevocationStore, RevocationTarget, SignedRevocationList,
