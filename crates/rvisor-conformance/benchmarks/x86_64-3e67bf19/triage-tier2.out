@@ -1,0 +1,14 @@
+loadavg start: 4.58 4.25 3.86
+Conformance triage (3 binaries not passing under rvisor; native `strace -f -c` census vs 200 syscalls registered in rvisor-kernel-sys for x86_64):
+  traced: 3 (3 hit the 25s timeout, partial census; no trace from: []; harness errors: [])
+  failing although every syscall they use natively is registered: 3
+
+rvisor failure signatures (status: last diagnostic line):
+     1  failed: failed_subtests=[BasicPtyTest.NewInstance, BasicPtyTest.DefaultPtmxMode, SetModeTest.SetMode/Default, SetModeTest.SetMode/Mode, SetModeTest.SetMode/Uid]
+     1  timed_out: failed_subtests=[PpollTest.SignalMaskBlocksSignal]
+     1  timed_out: failed_subtests=[SharedPrivate/PrivateAndSharedFutexTest.WakeAll/0]
+
+| Rank | Missing syscall | Binaries using it | Binaries fully covered through this rank |
+|---:|---|---:|---:|
+exit=0
+loadavg end: 3.98 4.14 3.83

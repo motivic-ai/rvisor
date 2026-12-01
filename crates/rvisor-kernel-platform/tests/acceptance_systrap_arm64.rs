@@ -4487,6 +4487,54 @@ fn systrap_arm64_pipelined_slot0_external_kill_before_first_run_returns_esrch() 
     host.release_region(mem.id).expect("release mem");
 }
 
+// Arm permits DC CVAU to complete without translating its VA. Probe an
+// unmapped address in an isolated native child on this CPU before requiring
+// the same outcome from the guest. The parent retains its own mapping.
+fn native_unmapped_cvau_faults(mapped: usize) -> bool {
+    use std::os::unix::process::ExitStatusExt;
+
+    unsafe extern "C" {
+        fn fork() -> i32;
+        fn munmap(addr: *mut core::ffi::c_void, length: usize) -> i32;
+        fn _exit(status: i32) -> !;
+    }
+
+    // SAFETY: the child only unmaps its private copy of a live, page-aligned
+    // host mapping, executes the probe, and exits without touching Rust state.
+    let pid = unsafe { fork() };
+    assert!(pid >= 0, "fork native DC CVAU probe failed");
+    if pid == 0 {
+        unsafe {
+            if munmap(mapped as *mut core::ffi::c_void, PAGE_SIZE as usize) != 0 {
+                _exit(2);
+            }
+            core::arch::asm!("dc cvau, {addr}", "dsb ish", addr = in(reg) mapped, options(nostack));
+            _exit(0);
+        }
+    }
+    let mut raw = 0;
+    loop {
+        // SAFETY: pid identifies our child and raw is a live status slot.
+        if unsafe { waitpid(pid, &mut raw, 0) } == pid {
+            break;
+        }
+        assert_eq!(
+            std::io::Error::last_os_error().kind(),
+            std::io::ErrorKind::Interrupted
+        );
+    }
+    let status = std::process::ExitStatus::from_raw(raw);
+    if status.success() {
+        return false;
+    }
+    assert_eq!(
+        status.signal(),
+        Some(SIGSEGV),
+        "native DC CVAU probe: {status}"
+    );
+    true
+}
+
 #[test]
 fn k3_cache_maintenance_and_dczva_fault_access_classification() {
     let _fd = fd_shared();
@@ -4551,19 +4599,19 @@ fn k3_cache_maintenance_and_dczva_fault_access_classification() {
     )
     .expect("map stack");
 
-    // 1. `dc cvau, x0` on an unmapped page raises a Data Abort with `WnR = 1` AND `CM = 1`.
-    //    `decode_arm64_esr` must classify this as `Access::READ` (matching Linux `is_write_abort`),
-    //    so a demand-paging memory manager maps a read-only code/data VMA instead of delivering SIGSEGV.
+    // If DC CVAU translates the address, Linux classifies WnR=1, CM=1
+    // as a read fault. Otherwise the guest reaches the following syscall.
     let mut regs = Arm64::init_user_regs(code_va, stack_va + PAGE_SIZE);
     regs.pt.x[0] = target_va;
-    assert_eq!(
-        plat.run(vcpu, space, &mut regs),
-        Ok(Exit::Fault {
+    let expected = if native_unmapped_cvau_faults(ro_mem.base) {
+        Exit::Fault {
             addr: target_va,
             access: Access::READ,
-        }),
-        "dc cvau on unmapped page must report Access::READ despite WnR=1 in ESR_EL1"
-    );
+        }
+    } else {
+        Exit::Syscall
+    };
+    assert_eq!(plat.run(vcpu, space, &mut regs), Ok(expected));
 
     // 2. After mapping `target_va` strictly read-only (`Prot::READ`), `dc cvau` completes cleanly.
     plat.map(
@@ -4580,6 +4628,11 @@ fn k3_cache_maintenance_and_dczva_fault_access_classification() {
         Prot::READ,
     )
     .expect("map target RO");
+    if expected == Exit::Syscall {
+        assert_eq!(regs.pt.x[8], syscall::SYS_GETPID);
+        regs = Arm64::init_user_regs(code_va, stack_va + PAGE_SIZE);
+        regs.pt.x[0] = target_va;
+    }
     assert_eq!(
         plat.run(vcpu, space, &mut regs),
         Ok(Exit::Syscall),

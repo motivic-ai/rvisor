@@ -1,0 +1,36 @@
+name: CI coordinator availability
+
+on:
+  workflow_call:
+    outputs:
+      fresh:
+        description: The trusted Modal coordinator recently polled this repository.
+        value: ${{ jobs.clock.outputs.fresh }}
+
+permissions: {}
+
+jobs:
+  clock:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    outputs:
+      fresh: ${{ steps.heartbeat.outputs.fresh }}
+    steps:
+      - id: heartbeat
+        name: Check the coordinator heartbeat
+        env:
+          HEARTBEAT: ${{ vars.RVISOR_CI_HEARTBEAT }}
+        shell: python
+        run: |
+          import os
+          import time
+
+          value = os.environ["HEARTBEAT"]
+          now = int(time.time())
+          fresh = (
+              value.isascii() and value.isdecimal() and len(value) <= 12
+              and 0 <= now - int(value) < 180
+          )
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              print(f"fresh={'true' if fresh else 'false'}", file=output)
+          print("Modal coordinator is available." if fresh else "Using the hosted Linux runners.")

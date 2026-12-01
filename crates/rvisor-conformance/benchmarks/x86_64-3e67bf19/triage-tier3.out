@@ -1,0 +1,22 @@
+loadavg start: 3.98 4.14 3.83
+Conformance triage (11 binaries not passing under rvisor; native `strace -f -c` census vs 200 syscalls registered in rvisor-kernel-sys for x86_64):
+  traced: 11 (3 hit the 25s timeout, partial census; no trace from: []; harness errors: [])
+  failing although every syscall they use natively is registered: 11
+
+rvisor failure signatures (status: last diagnostic line):
+     1  failed: failed_subtests=[AllInetTests/TcpSocketTest.ClosedWriteBlockingSocket/0, AllInetTests/TcpSocketTest.ClosedWriteBlockingSocket/1, AllInetTests/TcpSocketTest.ClosedReadBlockingSocket/0, AllInetTests/TcpSocketTest.ClosedReadBlockingSocket/1]
+     1  failed: failed_subtests=[AllInetTests/UdpSocketTest.TimestampIoctl/0, AllInetTests/UdpSocketTest.TimestampIoctl/1, AllInetTests/UdpSocketTest.TimestampIoctlPersistence/0, AllInetTests/UdpSocketTest.TimestampIoctlPersistence/1]
+     1  failed: failed_subtests=[AllTCPSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/0, AllTCPSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/1, AllTCPSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/2, AllTCPSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/3, AllTCPSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/4]
+     1  failed: failed_subtests=[AllUDPSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/0, AllUDPSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/1, AllUDPSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/2, AllUDPSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/3, AllUDPSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/4]
+     1  failed: failed_subtests=[AllUnixDomainSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/0, AllUnixDomainSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/1, AllUnixDomainSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/2, AllUnixDomainSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/3, AllUnixDomainSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/4]
+     1  failed: failed_subtests=[AllUnixDomainSockets/UnixSocketPeerCredTest.PeerCredAcrossPIDNamespace/0, AllUnixDomainSockets/UnixSocketPeerCredTest.PeerCredAcrossPIDNamespace/6]
+     1  failed: failed_subtests=[NetlinkRouteTest.ListMembershipsSizeProbe, NetlinkRouteTest.ListMembershipsLargeBuffer, NetlinkRouteTest.ListMembershipsTruncated, NetlinkRouteTest.LinkedToNetns, NetlinkRouteTest.GetRouteUnreachable]
+     1  failed: failed_subtests=[SocketTest.UnixConnectNeedsWritePerm, SocketTest.SetMarkNeedsNetAdminOrRaw]
+     1  failed: failed_subtests=[SocketTest.UnixSocketStat]
+     1  timed_out: failed_subtests=[DgramUnixSockets/UnixNonStreamSocketPairTest.WriteShutdownPeerRdHupWakeup/2]
+     1  timed_out: failed_subtests=[IPv4UDPSockets/IPv4UDPUnboundSocketTest.ReuseAddrDistribution/0]
+
+| Rank | Missing syscall | Binaries using it | Binaries fully covered through this rank |
+|---:|---|---:|---:|
+exit=0
+loadavg end: 3.52 4.03 3.80
