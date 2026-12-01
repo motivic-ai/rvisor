@@ -15,7 +15,9 @@ use std::time::{Duration, Instant};
 
 use rustls::{ServerConfig, ServerConnection, StreamOwned};
 use rvisor_infra_log::raft::{RaftNode, StateMachine};
+use rvisor_infra_svid::peer_svid_from_server_conn;
 
+use crate::auth::Caller;
 use crate::error::{DataError, StatusCode};
 use crate::proto::{
     BinWriter, FLAG_CANCEL, FRAME_HEADER_LEN, FrameHeader, MAX_DATA_FRAME_LEN, Opcode,
@@ -24,8 +26,8 @@ use crate::proto::{
 use crate::raft_log::RaftDataLog;
 use crate::service::{BufferedBurstFrame, DataService};
 use crate::tls::{
-    BufferedConn, DEFAULT_TLS_HANDSHAKE_TIMEOUT, PendingWrite, complete_server_handshake,
-    shutdown_server_tls,
+    BufferedConn, DEFAULT_DATA_SVID_SHARD, DEFAULT_TLS_HANDSHAKE_TIMEOUT, PendingWrite,
+    complete_server_handshake, shutdown_server_tls,
 };
 
 /// Default upper bound on concurrent accepted client connections.
@@ -176,6 +178,21 @@ fn leadership_transfer_budget(remaining: Option<Duration>) -> Duration {
     }
 }
 
+#[derive(Clone, Debug)]
+struct TlsPeerIdentityConfig {
+    trust_domain: Option<String>,
+    expected_shard: String,
+}
+
+impl Default for TlsPeerIdentityConfig {
+    fn default() -> Self {
+        Self {
+            trust_domain: None,
+            expected_shard: DEFAULT_DATA_SVID_SHARD.to_owned(),
+        }
+    }
+}
+
 /// Pipelined binary `RVDT` v2 server exposing a [`DataService`] over TCP or Unix domain sockets.
 ///
 /// Shutdown (the `stop` flag of [`Self::serve_until`]) is a drain: new requests are refused
@@ -187,6 +204,7 @@ pub struct DataServer {
     bound: BoundAddress,
     service: Arc<DataService>,
     tls_config: Option<Arc<ServerConfig>>,
+    tls_peer_identity: TlsPeerIdentityConfig,
     max_connections: usize,
     shutdown_timeout: Option<Duration>,
     on_writes_stopped: Option<ShutdownHook>,
@@ -205,6 +223,7 @@ impl DataServer {
                     bound: BoundAddress::Tcp(local),
                     service,
                     tls_config: None,
+                    tls_peer_identity: TlsPeerIdentityConfig::default(),
                     max_connections: DEFAULT_MAX_CONNECTIONS,
                     shutdown_timeout: None,
                     on_writes_stopped: None,
@@ -227,6 +246,7 @@ impl DataServer {
                     bound: BoundAddress::Unix(path),
                     service,
                     tls_config: None,
+                    tls_peer_identity: TlsPeerIdentityConfig::default(),
                     max_connections: DEFAULT_MAX_CONNECTIONS,
                     shutdown_timeout: None,
                     on_writes_stopped: None,
@@ -255,6 +275,20 @@ impl DataServer {
         }
         self.tls_config = Some(tls_config);
         Ok(self)
+    }
+
+    /// Configure the SPIFFE trust domain and `SvidRole::Log` shard used to recognize peer
+    /// `rvisor-infra-data` nodes on accepted mTLS connections.
+    pub fn with_tls_peer_identity(
+        mut self,
+        trust_domain: impl Into<String>,
+        expected_shard: impl Into<String>,
+    ) -> Self {
+        self.tls_peer_identity = TlsPeerIdentityConfig {
+            trust_domain: Some(trust_domain.into()),
+            expected_shard: expected_shard.into(),
+        };
+        self
     }
 
     /// Configure the maximum number of concurrent accepted client connections (default: `1024`).
@@ -339,6 +373,7 @@ impl DataServer {
             self.listener,
             Arc::clone(&self.service),
             self.tls_config,
+            Arc::new(self.tls_peer_identity),
             Arc::clone(&stop),
             self.max_connections,
             self.shutdown_timeout,
@@ -533,6 +568,7 @@ fn run_accept_loop(
     listener: Listener,
     service: Arc<DataService>,
     tls_config: Option<Arc<ServerConfig>>,
+    tls_peer_identity: Arc<TlsPeerIdentityConfig>,
     stop: Arc<AtomicBool>,
     max_connections: usize,
     shutdown_timeout: Option<Duration>,
@@ -547,12 +583,13 @@ fn run_accept_loop(
         let conn_id = NEXT_CONN_ID.fetch_add(1, Ordering::Relaxed);
         let svc = Arc::clone(&service);
         let tls_cfg = tls_config.clone();
+        let peer_id_cfg = Arc::clone(&tls_peer_identity);
         let stop_conn = Arc::clone(&stop);
         thread::Builder::new()
             .name("rvisor-data-conn".into())
             .spawn(move || {
                 let _slot = slot;
-                handle_connection(conn_id, stream, tls_cfg, svc, stop_conn, flag);
+                handle_connection(conn_id, stream, tls_cfg, peer_id_cfg, svc, stop_conn, flag);
             })
             .ok()
     };
@@ -838,11 +875,12 @@ fn handle_connection(
     conn_id: u64,
     stream: ConnStream,
     tls_config: Option<Arc<ServerConfig>>,
+    tls_peer_identity: Arc<TlsPeerIdentityConfig>,
     service: Arc<DataService>,
     stop: Arc<AtomicBool>,
     in_dispatch: Option<DispatchFlag>,
 ) {
-    let stream = if let Some(tls_cfg) = tls_config {
+    let (stream, caller) = if let Some(tls_cfg) = tls_config {
         let ConnStream::Tcp(tcp) = stream else {
             return;
         };
@@ -851,9 +889,19 @@ fn handle_connection(
         else {
             return;
         };
-        ConnStream::Tls(Box::new(tls_stream))
+        let Ok(peer_svid) = peer_svid_from_server_conn(&tls_stream.conn) else {
+            return;
+        };
+        let Ok(caller) = Caller::from_verified_svid(
+            &peer_svid,
+            tls_peer_identity.trust_domain.as_deref(),
+            &tls_peer_identity.expected_shard,
+        ) else {
+            return;
+        };
+        (ConnStream::Tls(Box::new(tls_stream)), caller)
     } else {
-        stream
+        (stream, Caller::None)
     };
 
     let _ = stream.set_read_timeout(Some(IDLE_READ_TIMEOUT));
@@ -994,7 +1042,12 @@ fn handle_connection(
                     burst_frames.push(next_frame);
                 }
 
-                service.dispatch_durable_burst(conn_id, &mut burst_frames, &mut burst_results);
+                service.dispatch_durable_burst(
+                    conn_id,
+                    caller,
+                    &mut burst_frames,
+                    &mut burst_results,
+                );
 
                 let mut write_failed = false;
                 for (bhdr, bres) in burst_results.drain(..) {
@@ -1055,8 +1108,9 @@ fn handle_connection(
         let (result, recycled_buf) = if raised.is_some() && service.is_shutdown() {
             (Err(draining()), req_payload)
         } else {
-            service.dispatch_frame_for_conn(
+            service.dispatch_frame_for_caller(
                 conn_id,
+                caller,
                 hdr.opcode,
                 hdr.flags,
                 hdr.stream_id,

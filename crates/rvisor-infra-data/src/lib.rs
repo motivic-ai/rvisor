@@ -3,6 +3,7 @@
 //! Data primitives service (`rvisor-infra-data`): `Ring`, `Queue`, `Dict`, `Counter`,
 //! `Lock`, `RLock`, `RWLock`, and `Future`, speaking the binary `RVDT` v2 wire protocol.
 
+pub mod auth;
 pub mod catalog;
 pub mod client;
 pub mod counter;
@@ -28,6 +29,10 @@ pub use rvisor_blob::BlobId;
 pub use rvisor_lease::FencingToken;
 pub use rvisor_protocol::{JobId, PlacementEpoch, WireError};
 
+pub use auth::{
+    Caller, RESERVED_NAMESPACE_PREFIX, RESERVED_ROLE_RULES, ReservedAccess, authorize,
+    authorize_reserved, can_read_reserved, is_read_opcode, is_reserved_namespace, role_name,
+};
 pub use catalog::{
     BlobSpiller, DEFAULT_BLOB_SPILL_THRESHOLD, ObjectMeta, StoredValue, parse_session_holder_id,
     session_holder_id,

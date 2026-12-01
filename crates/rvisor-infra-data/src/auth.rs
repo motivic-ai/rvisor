@@ -1,0 +1,429 @@
+//! Namespace authorization rules for authenticated `RVDT` connections.
+//!
+//! One table, one pure rule: namespaces starting with [`RESERVED_NAMESPACE_PREFIX`]
+//! (`"rvisor."`) are reserved for control-plane callers (`api` full access,
+//! `autoscaler` read-only) and peer data nodes; all other namespaces remain open to
+//! every admitted role until per-job grants land. Listeners without TLS carry
+//! [`Caller::None`] and apply no namespace check.
+
+use rvisor_infra_svid::{SvidId, SvidRole, SvidRoleKind};
+
+use crate::error::DataError;
+use crate::proto::Opcode;
+
+/// Namespace prefix reserved for control-plane state (`"rvisor."`).
+pub const RESERVED_NAMESPACE_PREFIX: &str = "rvisor.";
+
+/// Authenticated peer identity carried on a client connection after the mTLS handshake.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Caller {
+    /// Listener without TLS (plaintext TCP or Unix domain socket): no identity, all ops allowed.
+    None,
+    /// Peer `rvisor-infra-data` node (`SvidRole::Log` on the expected data shard in the
+    /// verified trust domain): allowed all ops for cross-region sync and `Global` forwarding.
+    DataNode,
+    /// Any other admitted SPIFFE workload role.
+    Role(SvidRoleKind),
+}
+
+impl Caller {
+    /// Classify a verified client [`SvidId`] after the mTLS handshake.
+    ///
+    /// A peer presenting `SvidRole::Log` on `expected_shard` (and matching
+    /// `expected_trust_domain` when supplied; the TLS verifier also enforces the trust domain)
+    /// is classified as [`Caller::DataNode`]. This matches [`crate::DataPeerShardServerVerifier`]
+    /// so cross-region data peers can sync and forward `Global` operations while non-data `Log`
+    /// shards (such as `rvisor-infra-log` shard `"0"`) remain classified as `Caller::Role(Log)`.
+    pub fn from_verified_svid(
+        svid: &SvidId,
+        expected_trust_domain: Option<&str>,
+        expected_shard: &str,
+    ) -> Result<Self, DataError> {
+        if let Some(td) = expected_trust_domain
+            && svid.trust_domain != td
+        {
+            return Err(DataError::Unauthorized(format!(
+                "peer SVID trust domain '{}' does not match expected '{td}'",
+                svid.trust_domain
+            )));
+        }
+        let role = svid.role().map_err(|e| {
+            DataError::Unauthorized(format!("failed to parse verified peer SVID role: {e}"))
+        })?;
+        Ok(match role {
+            SvidRole::Log { ref shard, .. } if shard == expected_shard => Self::DataNode,
+            other => Self::Role(other.kind()),
+        })
+    }
+}
+
+/// Access level granted to a SPIFFE role on reserved (`rvisor.*`) namespaces.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReservedAccess {
+    /// Every opcode refused.
+    None,
+    /// Read opcodes only (section 6 of `WIRE_PROTOCOL.md`).
+    ReadOnly,
+    /// Every opcode allowed.
+    ReadWrite,
+}
+
+/// Per-role access table for namespaces starting with [`RESERVED_NAMESPACE_PREFIX`].
+pub const RESERVED_ROLE_RULES: &[(SvidRoleKind, ReservedAccess)] = &[
+    (SvidRoleKind::Api, ReservedAccess::ReadWrite),
+    (SvidRoleKind::Autoscaler, ReservedAccess::ReadOnly),
+    (SvidRoleKind::Worker, ReservedAccess::None),
+    (SvidRoleKind::Switch, ReservedAccess::None),
+    (SvidRoleKind::Edge, ReservedAccess::None),
+    (SvidRoleKind::Scheduler, ReservedAccess::None),
+    (SvidRoleKind::Log, ReservedAccess::None),
+    (SvidRoleKind::Membership, ReservedAccess::None),
+];
+
+/// Canonical lowercase name of a SPIFFE workload role kind.
+pub const fn role_name(role: SvidRoleKind) -> &'static str {
+    match role {
+        SvidRoleKind::Worker => "worker",
+        SvidRoleKind::Switch => "switch",
+        SvidRoleKind::Edge => "edge",
+        SvidRoleKind::Api => "api",
+        SvidRoleKind::Scheduler => "scheduler",
+        SvidRoleKind::Log => "log",
+        SvidRoleKind::Membership => "membership",
+        SvidRoleKind::Autoscaler => "autoscaler",
+    }
+}
+
+/// Look up the [`ReservedAccess`] granted to `role` in [`RESERVED_ROLE_RULES`].
+pub const fn reserved_access_for_role(role: SvidRoleKind) -> ReservedAccess {
+    let mut i = 0;
+    while i < RESERVED_ROLE_RULES.len() {
+        let (kind, access) = RESERVED_ROLE_RULES[i];
+        if kind as u8 == role as u8 {
+            return access;
+        }
+        i += 1;
+    }
+    ReservedAccess::None
+}
+
+/// Returns `true` if `namespace` starts with [`RESERVED_NAMESPACE_PREFIX`].
+#[inline]
+pub fn is_reserved_namespace(namespace: &str) -> bool {
+    namespace.starts_with(RESERVED_NAMESPACE_PREFIX)
+}
+
+/// Returns `true` if `caller` is permitted to read objects in a reserved namespace.
+#[inline]
+pub const fn can_read_reserved(caller: Caller) -> bool {
+    match caller {
+        Caller::None | Caller::DataNode => true,
+        Caller::Role(role) => !matches!(reserved_access_for_role(role), ReservedAccess::None),
+    }
+}
+
+/// Returns `true` for the read opcodes listed in section 6 of `WIRE_PROTOCOL.md` (served after
+/// a `ReadIndex` round in Raft mode).
+///
+/// Exhaustive over every [`Opcode`] variant so adding a new opcode to `proto.rs` without
+/// classifying it fails to compile.
+pub const fn is_read_opcode(opcode: Opcode) -> bool {
+    match opcode {
+        // Section 6 read opcodes
+        Opcode::ListObjects
+        | Opcode::RingFetch
+        | Opcode::RingSeek
+        | Opcode::RingStats
+        | Opcode::QueueStatsV2
+        | Opcode::DictGet
+        | Opcode::DictKeys
+        | Opcode::DictLen
+        | Opcode::CounterGet
+        | Opcode::LockCheck
+        | Opcode::FutureAwait => true,
+
+        // Non-read opcodes (mutations, sync, and connection/session control)
+        Opcode::Hello
+        | Opcode::Ping
+        | Opcode::OpenSession
+        | Opcode::HeartbeatSession
+        | Opcode::CloseSession
+        | Opcode::CreateOrOpenObject
+        | Opcode::DeleteObject
+        | Opcode::CancelStream
+        | Opcode::BlobRoots
+        | Opcode::SessionOpenFenced
+        | Opcode::RingAppend
+        | Opcode::QueuePut
+        | Opcode::QueueGet
+        | Opcode::QueueAck
+        | Opcode::QueueNack
+        | Opcode::DictPut
+        | Opcode::DictDelete
+        | Opcode::DictCas
+        | Opcode::DictTx
+        | Opcode::DictClear
+        | Opcode::CounterAdd
+        | Opcode::CounterSet
+        | Opcode::CounterCas
+        | Opcode::LockAcquire
+        | Opcode::LockRelease
+        | Opcode::LockRenew
+        | Opcode::FutureResolve
+        | Opcode::FutureSubscribe
+        | Opcode::FutureAckNotification
+        | Opcode::SyncDictDelta
+        | Opcode::SyncCounterDelta => false,
+    }
+}
+
+/// Check whether `caller` may execute `opcode` against `namespace`.
+#[inline]
+pub fn authorize(caller: Caller, namespace: &str, opcode: Opcode) -> Result<(), DataError> {
+    authorize_reserved(caller, is_reserved_namespace(namespace), opcode)
+}
+
+/// Hot-path check using a precomputed `is_reserved` flag stored on `ObjectMeta`.
+#[inline]
+pub fn authorize_reserved(
+    caller: Caller,
+    is_reserved: bool,
+    opcode: Opcode,
+) -> Result<(), DataError> {
+    if !is_reserved {
+        return Ok(());
+    }
+    authorize_reserved_slow(caller, opcode)
+}
+
+#[cold]
+fn authorize_reserved_slow(caller: Caller, opcode: Opcode) -> Result<(), DataError> {
+    let role = match caller {
+        Caller::None | Caller::DataNode => return Ok(()),
+        Caller::Role(role) => role,
+    };
+    let allowed = match reserved_access_for_role(role) {
+        ReservedAccess::ReadWrite => true,
+        ReservedAccess::ReadOnly => is_read_opcode(opcode),
+        ReservedAccess::None => false,
+    };
+    if allowed {
+        return Ok(());
+    }
+    Err(DataError::Unauthorized(format!(
+        "role '{}' is not permitted to run {:?} on a reserved namespace",
+        role_name(role),
+        opcode
+    )))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::error::StatusCode;
+    use crate::tls::{DEFAULT_DATA_CLIENT_ROLES, DEFAULT_DATA_SVID_SHARD};
+
+    #[test]
+    fn exhaustive_opcode_rule_table() {
+        // Every Opcode in proto.rs must appear here with its expected autoscaler permission on a
+        // reserved namespace (`true` = read opcode, `false` = refused for autoscaler).
+        let table: &[(Opcode, bool)] = &[
+            // Control / Session / Catalog (0x00xx)
+            (Opcode::Hello, false),
+            (Opcode::Ping, false),
+            (Opcode::OpenSession, false),
+            (Opcode::HeartbeatSession, false),
+            (Opcode::CloseSession, false),
+            (Opcode::CreateOrOpenObject, false),
+            (Opcode::DeleteObject, false),
+            (Opcode::ListObjects, true),
+            (Opcode::CancelStream, false),
+            (Opcode::BlobRoots, false),
+            (Opcode::SessionOpenFenced, false),
+            // Ring (0x01xx)
+            (Opcode::RingAppend, false),
+            (Opcode::RingFetch, true),
+            (Opcode::RingSeek, true),
+            (Opcode::RingStats, true),
+            // Queue (0x02xx)
+            (Opcode::QueuePut, false),
+            (Opcode::QueueGet, false),
+            (Opcode::QueueAck, false),
+            (Opcode::QueueNack, false),
+            (Opcode::QueueStatsV2, true),
+            // Dict (0x03xx)
+            (Opcode::DictGet, true),
+            (Opcode::DictPut, false),
+            (Opcode::DictDelete, false),
+            (Opcode::DictCas, false),
+            (Opcode::DictKeys, true),
+            (Opcode::DictTx, false),
+            (Opcode::DictLen, true),
+            (Opcode::DictClear, false),
+            // Counter (0x04xx)
+            (Opcode::CounterAdd, false),
+            (Opcode::CounterGet, true),
+            (Opcode::CounterSet, false),
+            (Opcode::CounterCas, false),
+            // Lock (0x05xx)
+            (Opcode::LockAcquire, false),
+            (Opcode::LockRelease, false),
+            (Opcode::LockRenew, false),
+            (Opcode::LockCheck, true),
+            // Future (0x06xx)
+            (Opcode::FutureResolve, false),
+            (Opcode::FutureAwait, true),
+            (Opcode::FutureSubscribe, false),
+            (Opcode::FutureAckNotification, false),
+            // Replication & Cross-Region Sync (0x07xx)
+            (Opcode::SyncDictDelta, false),
+            (Opcode::SyncCounterDelta, false),
+        ];
+
+        // Verify the table covers every valid Opcode in `proto.rs` without duplicates.
+        let mut all_opcodes = Vec::new();
+        for raw in 0..=u16::MAX {
+            if let Some(op) = Opcode::from_u16(raw) {
+                all_opcodes.push(op);
+            }
+        }
+        assert_eq!(
+            table.len(),
+            all_opcodes.len(),
+            "opcode rule table must classify every Opcode in proto.rs"
+        );
+        for op in &all_opcodes {
+            assert_eq!(
+                table.iter().filter(|(t, _)| t == op).count(),
+                1,
+                "Opcode::{op:?} must appear exactly once in rule table"
+            );
+        }
+
+        // Verify every SvidRoleKind appears in RESERVED_ROLE_RULES.
+        assert_eq!(RESERVED_ROLE_RULES.len(), DEFAULT_DATA_CLIENT_ROLES.len());
+        for role in DEFAULT_DATA_CLIENT_ROLES {
+            assert_eq!(
+                RESERVED_ROLE_RULES
+                    .iter()
+                    .filter(|(r, _)| *r == role)
+                    .count(),
+                1,
+                "role {role:?} must appear once in RESERVED_ROLE_RULES"
+            );
+        }
+
+        let reserved_ns = "rvisor.control";
+        let ordinary_namespaces = ["", "tenant-a", "rvisor", "rvisor_control", "app.rvisor.x"];
+
+        for &(opcode, expect_autoscaler_ok) in table {
+            assert_eq!(
+                is_read_opcode(opcode),
+                expect_autoscaler_ok,
+                "is_read_opcode mismatch for {opcode:?}"
+            );
+
+            // Unauthenticated (no TLS), peer DataNode, and Api are allowed everything.
+            assert!(authorize(Caller::None, reserved_ns, opcode).is_ok());
+            assert!(authorize(Caller::DataNode, reserved_ns, opcode).is_ok());
+            assert!(authorize(Caller::Role(SvidRoleKind::Api), reserved_ns, opcode).is_ok());
+
+            // Autoscaler: read opcodes only on reserved namespaces.
+            let auto_res = authorize(Caller::Role(SvidRoleKind::Autoscaler), reserved_ns, opcode);
+            if expect_autoscaler_ok {
+                assert!(
+                    auto_res.is_ok(),
+                    "autoscaler must be allowed {opcode:?} on reserved namespace"
+                );
+            } else {
+                let err = auto_res.expect_err("autoscaler must be refused non-read on reserved");
+                assert_eq!(err.status_code(), StatusCode::Unauthorized);
+                let msg = err.to_string();
+                assert!(msg.contains("autoscaler"), "msg missing role: {msg}");
+                assert!(msg.contains("reserved"), "msg missing reserved: {msg}");
+                assert!(!msg.contains("rvisor.control"), "msg leaked ns/name: {msg}");
+            }
+
+            // Every other role is refused on reserved namespaces.
+            for role in [
+                SvidRoleKind::Worker,
+                SvidRoleKind::Switch,
+                SvidRoleKind::Edge,
+                SvidRoleKind::Scheduler,
+                SvidRoleKind::Log,
+                SvidRoleKind::Membership,
+            ] {
+                let err = authorize(Caller::Role(role), reserved_ns, opcode)
+                    .expect_err("non-control role must be refused on reserved namespace");
+                assert_eq!(err.status_code(), StatusCode::Unauthorized);
+                let msg = err.to_string();
+                assert!(msg.contains(role_name(role)), "msg missing role: {msg}");
+                assert!(msg.contains("reserved"), "msg missing reserved: {msg}");
+            }
+
+            // Ordinary namespaces remain open to every admitted role.
+            for ns in ordinary_namespaces {
+                assert!(authorize(Caller::None, ns, opcode).is_ok());
+                assert!(authorize(Caller::DataNode, ns, opcode).is_ok());
+                for role in DEFAULT_DATA_CLIENT_ROLES {
+                    assert!(
+                        authorize(Caller::Role(role), ns, opcode).is_ok(),
+                        "role {role:?} must be allowed {opcode:?} on ordinary namespace '{ns}'"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn caller_from_verified_svid_classifies_data_nodes_and_roles() {
+        let td = "rvisor.test";
+        let same_region_data =
+            SvidId::from_role(td, &SvidRole::log("us-west", DEFAULT_DATA_SVID_SHARD, "n1"))
+                .unwrap();
+        let cross_region_data =
+            SvidId::from_role(td, &SvidRole::log("eu-west", DEFAULT_DATA_SVID_SHARD, "n2"))
+                .unwrap();
+        let other_log_shard =
+            SvidId::from_role(td, &SvidRole::log("us-west", "0", "log-1")).unwrap();
+        let api = SvidId::from_role(td, &SvidRole::api("us-west", "api-1")).unwrap();
+        let autoscaler = SvidId::from_role(td, &SvidRole::autoscaler("us-west", "as-1")).unwrap();
+        let worker = SvidId::from_role(td, &SvidRole::worker("us-west", "w-1")).unwrap();
+
+        assert_eq!(
+            Caller::from_verified_svid(&same_region_data, Some(td), DEFAULT_DATA_SVID_SHARD)
+                .unwrap(),
+            Caller::DataNode
+        );
+        assert_eq!(
+            Caller::from_verified_svid(&cross_region_data, Some(td), DEFAULT_DATA_SVID_SHARD)
+                .unwrap(),
+            Caller::DataNode
+        );
+        assert_eq!(
+            Caller::from_verified_svid(&other_log_shard, Some(td), DEFAULT_DATA_SVID_SHARD)
+                .unwrap(),
+            Caller::Role(SvidRoleKind::Log)
+        );
+        assert_eq!(
+            Caller::from_verified_svid(&api, Some(td), DEFAULT_DATA_SVID_SHARD).unwrap(),
+            Caller::Role(SvidRoleKind::Api)
+        );
+        assert_eq!(
+            Caller::from_verified_svid(&autoscaler, Some(td), DEFAULT_DATA_SVID_SHARD).unwrap(),
+            Caller::Role(SvidRoleKind::Autoscaler)
+        );
+        assert_eq!(
+            Caller::from_verified_svid(&worker, Some(td), DEFAULT_DATA_SVID_SHARD).unwrap(),
+            Caller::Role(SvidRoleKind::Worker)
+        );
+
+        let wrong_td = SvidId::from_role("other.td", &SvidRole::api("us-west", "api-1")).unwrap();
+        assert_eq!(
+            Caller::from_verified_svid(&wrong_td, Some(td), DEFAULT_DATA_SVID_SHARD)
+                .unwrap_err()
+                .status_code(),
+            StatusCode::Unauthorized
+        );
+    }
+}
