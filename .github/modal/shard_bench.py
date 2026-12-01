@@ -119,7 +119,33 @@ def workspace(sb, part, width):
     return set(tests)
 
 
-def lane(app, arch, template, name, width):
+def worker_groups(get):
+    # All shards inherit the fixture build. The smoke lane repeats the fixture
+    # command exactly as ci.yml does. Reject workflow edits we cannot partition.
+    segments = {
+        "worker-smoke": ("cargo xtask fixtures", "target/debug/rvisor local smoke"),
+        "worker-sandbox": ("binary(local_real_worker)",),
+        "worker-lease": ("binary(real_worker_lease)",),
+        "worker-api-raft-python": ("binary(create_inline_spec_real_worker)", "binary(bare_supervised_raft)", "python3 e2e/run_e2e.py"),
+    }
+    gate = get("Real-worker local stack")
+    structural = {"(", ")", "set -euo pipefail", 'if [ "--workspace" = "--workspace" ]; then', "fi"}
+    lines = [l.strip() for l in gate.splitlines() if l.strip() and not l.strip().startswith("#") and l.strip() not in structural]
+    groups = {}
+    for name, patterns in segments.items():
+        parts = []
+        for pattern in patterns:
+            hits = [line for line in lines if pattern in line]
+            if len(hits) != 1:
+                raise ValueError(f"expected exactly one real-worker command for {pattern}")
+            parts.append(hits[0])
+        groups[name] = parts
+    if [line for parts in groups.values() for line in parts] != lines:
+        raise ValueError("real-worker split must account for every original command in order")
+    return groups
+
+
+def lane(app, arch, template, name, width, split_commands):
     start = time.monotonic()
     snapshot = template["snapshot"]
     if snapshot.startswith("sn-"):
@@ -133,6 +159,10 @@ def lane(app, arch, template, name, width):
         if name == "serial" or name.startswith("workspace-"):
             tests = workspace(sb, 1 if name == "serial" else int(name.split("-")[1]), width)
         # Keep the serial control in ci.yml order. The parallel lanes run the same gates.
+        if name in split_commands:
+            then = time.monotonic()
+            run_guest(sb, SHELL + "source .github/scripts/ci-linker.sh\nconfigure_ci_linker\n" + "\n".join(split_commands[name]) + "\n")
+            gates[name] = time.monotonic()-then
         groups = ([GROUPS["other"][:2], GROUPS["control"], GROUPS["worker"], GROUPS["other"][2:]]
                   if name == "serial" else [GROUPS[name]] if name in GROUPS else [])
         for group in groups:
@@ -145,12 +175,14 @@ def lane(app, arch, template, name, width):
     return name, tests, gates, time.monotonic()-start
 
 
-def trial(app, arch, template, width):
-    names = ["serial"] if width == 1 else [f"workspace-{i+1}" for i in range(width)] + list(GROUPS)
+def trial(app, arch, template, width, split_worker=False):
+    split_commands = worker_groups(commands(template["revision"], arch)) if split_worker and width > 1 else {}
+    gate_lanes = ["control", *split_commands, "other"] if split_commands else list(GROUPS)
+    names = ["serial"] if width == 1 else [f"workspace-{i+1}" for i in range(width)] + gate_lanes
     start = time.monotonic()
     covered, gates, times = set(), {}, {}
     with ThreadPoolExecutor(max_workers=len(names)) as pool:
-        jobs = [pool.submit(lane, app, arch, template, name, width) for name in names]
+        jobs = [pool.submit(lane, app, arch, template, name, width, split_commands) for name in names]
         for future in as_completed(jobs):
             name, tests, gate_times, elapsed = future.result()
             if covered & tests or gates.keys() & gate_times.keys():
@@ -158,11 +190,15 @@ def trial(app, arch, template, width):
             covered.update(tests)
             gates.update(gate_times)
             times[name] = elapsed
-    if set(gates) != {g for group in GROUPS.values() for g in group}:
+    expected_gates = {g for group in GROUPS.values() for g in group}
+    if split_commands:
+        expected_gates.remove("Real-worker local stack")
+        expected_gates.update(split_commands)
+    if set(gates) != expected_gates:
         raise RuntimeError("missing CI gate")
     if template["inventory"] != {"tests": len(covered), "test_ids_sha256": digest(covered)}:
         raise RuntimeError(f"{arch}: coverage differs from the unpartitioned nextest inventory")
-    return dict(arch=arch, width=width, vms=len(names), wall_s=time.monotonic()-start, runner_s=sum(times.values()),
+    return dict(arch=arch, width=width, split_worker=bool(split_commands), vms=len(names), wall_s=time.monotonic()-start, runner_s=sum(times.values()),
                 prepare_s=template["prepare_s"], tests=len(covered),
                 test_ids_sha256=digest(covered),
                 gates_s=gates, lanes_s=times)
@@ -175,6 +211,7 @@ if __name__ == "__main__":
     p.add_argument("--warm", type=Path, help="credential-free warm.json from warm.py")
     p.add_argument("--templates", type=Path, required=True, help="short-lived experiment manifest")
     p.add_argument("--revision", help="reviewed public rvisor commit for this experiment")
+    p.add_argument("--split-worker", action="store_true", help="run independent real-worker tests in four VMs")
     p.add_argument("--widths", nargs="+", type=int, default=[1, 4, 8])
     p.add_argument("--repeats", type=int, default=1)
     args = p.parse_args()
@@ -196,7 +233,7 @@ if __name__ == "__main__":
             order = args.widths if repeat % 2 == 0 else list(reversed(args.widths))
             for width in order:
                 with ThreadPoolExecutor(max_workers=2) as pool:
-                    tasks = [pool.submit(trial, app, arch, prepared[arch], width) for arch in ARCHES]
+                    tasks = [pool.submit(trial, app, arch, prepared[arch], width, args.split_worker) for arch in ARCHES]
                     for future in as_completed(tasks):
                         result = future.result()
                         print(json.dumps(dict(repeat=repeat+1, **result)), flush=True)
