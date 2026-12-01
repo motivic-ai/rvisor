@@ -150,6 +150,7 @@ pub(crate) struct LiveSnapshotState<P: Platform + 'static> {
     pub(crate) profile_recorder: Option<Arc<BlobProfileRecorder>>,
     pub(crate) backings: Vec<Arc<SnapshotExtentBacking>>,
     pub(crate) fs_guard: FsSnapshotGuard,
+    pub(crate) exec_env: Vec<u8>,
     pub(crate) guest_cpu: Option<GuestCpuFeatures>,
 }
 
@@ -383,6 +384,15 @@ impl<P: Platform + 'static> LiveSnapshotState<P> {
                     );
                 }
 
+                // The guest's starting environment also applies to exec after a restore.
+                if !self.exec_env.is_empty() {
+                    frozen.push_fs_root_blob(
+                        "/run/rvisor/exec-env",
+                        crate::exec::EXEC_ENV_KIND,
+                        0,
+                        self.exec_env.clone(),
+                    );
+                }
                 frozen.push_raw_table_blob(RVPT_TABLE_NAME, 0, 1, 0, task_tree.encode());
 
                 if !caller_supplied_guestfs {
@@ -671,6 +681,7 @@ mod tests {
                 profile_recorder: None,
                 backings: Vec::new(),
                 fs_guard: FsSnapshotGuard::detached(),
+                exec_env: Vec::new(),
                 guest_cpu: None,
             };
 
@@ -751,6 +762,7 @@ mod tests {
                 profile_recorder: None,
                 backings: Vec::new(),
                 fs_guard: FsSnapshotGuard::detached(),
+                exec_env: Vec::new(),
                 guest_cpu: None,
             };
 

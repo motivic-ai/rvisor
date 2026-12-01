@@ -784,6 +784,21 @@ impl TaskTables {
         Ok(spawned)
     }
 
+    /// Start a fresh program requested by the sandbox supervisor. PID 1 supplies
+    /// resource limits and parentage; the caller supplies fresh files, MM and registers.
+    pub fn spawn_exec_process(
+        &self,
+        thread: &RegisteredThread,
+        handles: TaskHandleSet,
+    ) -> Result<SpawnedTask, HostError> {
+        let parent = self.init_thread_group();
+        if !parent.is_valid() || self.is_group_exiting(parent) {
+            return Err(HostError::NotFound);
+        }
+        let handlers = self.alloc_signal_handlers(SignalActionTable::default(), thread)?;
+        self.spawn_process_inner(parent, handlers, 0, thread, handles, SigSet::EMPTY)
+    }
+
     /// Spawn a new child process (`ThreadGroup`) under `parent_tg`.
     ///
     /// - When `share_sighand` is `true` (`CLONE_SIGHAND` without `CLONE_THREAD`),
