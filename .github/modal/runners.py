@@ -1,0 +1,289 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.11"
+# dependencies = ["modal==1.7.0"]
+# ///
+"""Prepare credential-free VM snapshots; provision one GitHub JIT runner per CI job."""
+
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import tempfile
+import time
+import tomllib
+from urllib.parse import urlencode
+
+import modal
+
+HERE = Path(__file__).resolve().parent
+ARCHES = {"x86_64": "amd64", "arm64": "arm64"}
+
+
+class GitHubUnavailable(RuntimeError):
+    """A transport, rate-limit or server failure that can be retried."""
+
+
+def gh(path, payload=None, method=None, *, missing_ok=False):
+    command = [os.environ.get("RVISOR_GH", "gh"), "api", path]
+    if method:
+        command.extend(["--method", method])
+    if payload is not None:
+        command.extend(["--input", "-"])
+    try:
+        result = subprocess.run(command, input=json.dumps(payload) if payload is not None else None,
+                                text=True, capture_output=True, timeout=30)
+    except subprocess.TimeoutExpired as exc:
+        raise GitHubUnavailable(f"GitHub timed out on {path}") from exc
+    if result.returncode:
+        if missing_ok and "HTTP 404" in result.stderr:
+            return None
+        error = result.stderr.strip()
+        status = re.search(r"HTTP (\d{3})", error)
+        if not status or int(status[1]) in (408, 429) or int(status[1]) >= 500 or "rate limit" in error.lower():
+            raise GitHubUnavailable(f"GitHub API {path}: {error}")
+        raise RuntimeError(f"GitHub API {path}: {error}")
+    return json.loads(result.stdout) if result.stdout.strip() else None
+
+
+def vm(app, arch, image, *args, **kwargs):
+    return modal.Sandbox.create(
+        *args, app=app, image=image, runtime="vm", cpu=(2, 12), memory=(4096, 32768),
+        timeout=2700, experimental_options={"performance_sensitive": True} if arch == "x86_64" else {},
+        **kwargs,
+    )
+
+
+def send(stdin, data):
+    stdin.write(data)
+    stdin.write_eof()
+    stdin.drain()
+
+
+def prepare(args, app):
+    toolchain = tomllib.loads((HERE.parents[1] / "rust-toolchain.toml").read_text())["toolchain"]["channel"]
+    images = {}
+    for arch, platform in ARCHES.items():
+        base = modal.Image.from_registry("ubuntu:24.04", platform=f"linux/{platform}")
+        sb = vm(app, arch, base, "sleep", "infinity")
+        try:
+            proc = sb.exec("bash", "-s", "--", toolchain, stderr=modal.stream_type.StreamType.STDOUT, timeout=1800)
+            send(proc.stdin, (HERE / "prepare.sh").read_text())
+            for chunk in proc.stdout:
+                print(chunk, end="", flush=True)
+            if proc.wait():
+                raise RuntimeError(f"runner preparation failed for {arch}")
+            images[arch] = sb.snapshot_filesystem(timeout=180, ttl=30 * 86400).object_id
+        finally:
+            sb.terminate()
+    args.images.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile("w", dir=args.images.parent, delete=False) as out:
+        json.dump(images, out)
+    Path(out.name).replace(args.images)
+
+
+def register(repo, name, label):
+    # We now own the unique VM name. Recover an offline registration left by a
+    # previous supervisor that died before delivery or just after VM teardown.
+    previous = gh(f"repos/{repo}/actions/runners?name={name}")["runners"]
+    for runner in previous:
+        if (runner["name"] == name and runner["status"] == "offline" and not runner["busy"]
+                and label in [item["name"] for item in runner["labels"]]):
+            gh(f"repos/{repo}/actions/runners/{runner['id']}", method="DELETE", missing_ok=True)
+    return gh(f"repos/{repo}/actions/runners/generate-jitconfig", {
+        "name": name, "runner_group_id": 1, "labels": [label], "work_folder": "_work",
+    })
+
+
+def provision(repo, app, images, job, arch, label):
+    # Only the single-use registration is sent to the guest.
+    name = f"rvisor-modal-{job['id']}"
+    runner_id = None
+    if job["status"] == "in_progress":
+        # Recover if the supervisor disconnected between registration and worker release.
+        sb = modal.Sandbox.from_name(app.name, name)
+        runner_id = job["runner_id"]
+    else:
+        try:
+            sb = vm(app, arch, modal.Image.from_id(images[arch]), "bash", "-c", (HERE / "start.sh").read_text(), name=name)
+        except modal.exception.AlreadyExistsError:
+            return  # Once assigned, the next poll can reattach to the existing VM.
+    vm_exited = False
+    try:
+        if runner_id is None:
+            config = register(repo, name, label)
+            runner_id = config["runner"]["id"]
+            send(sb.stdin, config["encoded_jit_config"] + "\n")
+        print(f"Job {job['id']}: {arch} VM {sb.object_id}, GitHub runner {runner_id}", flush=True)
+        started = time.monotonic()
+        assigned = False
+        while True:
+            try:
+                exit_code = sb.poll()
+                vm_exited = exit_code is not None
+                current = gh(f"repos/{repo}/actions/jobs/{job['id']}")
+            except (GitHubUnavailable, modal.exception.ConnectionError, modal.exception.TimeoutError,
+                    modal.exception.ServiceError, modal.exception.InternalError) as error:
+                print(f"Observing job {job['id']}: {error}", flush=True)
+                time.sleep(10)
+                continue
+            if current["status"] == "completed":
+                break
+            if vm_exited:
+                raise RuntimeError(f"VM {sb.object_id} exited with status {exit_code} "
+                                   f"while GitHub job {job['id']} was {current['status']}")
+            if not assigned:
+                if current["runner_id"] == runner_id and current["status"] == "in_progress":
+                    if sb.exec("touch", "/run/rvisor-ci/assigned").wait():
+                        raise RuntimeError(f"could not release job {job['id']}")
+                    assigned = True
+                elif time.monotonic() - started > 150:
+                    raise RuntimeError(f"runner did not receive job {job['id']}")
+            time.sleep(20 if assigned else 2)
+    finally:
+        # An observation or cleanup failure must retain its original diagnostic.
+        # A busy JIT registration disappears once GitHub closes the assignment.
+        if not vm_exited:
+            try:
+                sb.terminate()
+            except Exception as error:
+                print(f"VM cleanup for {name}: {error}", flush=True)
+        if runner_id is not None:
+            path = f"repos/{repo}/actions/runners/{runner_id}"
+            try:
+                runner = gh(path, missing_ok=True)
+                if runner and not runner["busy"]:
+                    gh(path, method="DELETE", missing_ok=True)
+            except RuntimeError as error:
+                print(f"Registration cleanup for {name}: {error}", flush=True)
+
+
+def authorized(repo, run, default_modal):
+    # Workflow content and jobs are supplied by the PR author. Read the opt-in
+    # from GitHub's repository/PR records independently before allocating a VM.
+    event = run["event"]
+    if event == "workflow_dispatch":
+        return True  # GitHub requires repository write access to dispatch a workflow.
+    if event == "push":
+        return default_modal and run["head_branch"] == "main"
+    if event == "merge_group":
+        return default_modal
+    if event != "pull_request":
+        return False
+    if default_modal:
+        return True
+    prs = run["pull_requests"]
+    if not prs and run.get("head_repository"):
+        head = run["head_repository"]["owner"]["login"] + ":" + run["head_branch"]
+        prs = gh(f"repos/{repo}/pulls?" + urlencode({"state": "open", "head": head}))
+    for item in prs:
+        pr = gh(f"repos/{repo}/pulls/{item['number']}")
+        if (pr["state"] == "open" and pr["head"]["sha"] == run["head_sha"]
+                and pr["base"]["repo"]["full_name"] == repo
+                and any(v["name"] == "ci:modal" for v in pr["labels"])):
+            return True
+    return False
+
+
+def queued(repo, run_id, workflow_id):
+    if run_id:
+        runs = [gh(f"repos/{repo}/actions/runs/{run_id}")]
+        if runs[0]["workflow_id"] != workflow_id:
+            raise ValueError(f"run {run_id} does not belong to ci.yml")
+    else:
+        runs = []
+        for status in ("queued", "in_progress"):
+            page = 1
+            while True:
+                batch = gh(f"repos/{repo}/actions/workflows/{workflow_id}/runs?status={status}&per_page=100&page={page}")["workflow_runs"]
+                runs.extend(batch)
+                if len(batch) < 100:
+                    break
+                page += 1
+    jobs = []
+    if runs and any(run["status"] != "completed" for run in runs):
+        setting = gh(f"repos/{repo}/actions/variables/RVISOR_CI_PROVIDER", missing_ok=True)
+        default_modal = bool(setting and setting["value"] == "modal")
+    for run in runs:
+        if run["status"] == "completed":
+            continue
+        result = gh(f"repos/{repo}/actions/runs/{run['id']}/attempts/{run['run_attempt']}/jobs?per_page=100")
+        if result["total_count"] > len(result["jobs"]):
+            continue  # The known CI matrix fits on one page; never authorize an ambiguous selector.
+        for arch in ARCHES:
+            label = f"rvisor-modal-{run['id']}-{run['run_attempt']}-{arch}"
+            matches = [j for j in result["jobs"] if label in j["labels"]]
+            if len(matches) != 1:
+                continue
+            job = matches[0]
+            ours = job["status"] == "in_progress" and job.get("runner_name") == f"rvisor-modal-{job['id']}"
+            if ((job["status"] == "queued" or ours) and job["name"] == f"Linux ({arch})"
+                    and job["labels"] == [label] and authorized(repo, run, default_modal)):
+                jobs.append((job, arch, label))
+    return jobs, runs[0]["conclusion"] if run_id and runs[0]["status"] == "completed" else None
+
+
+def serve(args, app):
+    images = json.loads(args.images.read_text())
+    if set(images) != set(ARCHES) or not all(re.fullmatch(r"im-[A-Za-z0-9]+", v) for v in images.values()):
+        raise ValueError("expected one Modal image ID per native architecture")
+    workflow_id = gh(f"repos/{args.repo}/actions/workflows/ci.yml")["id"]
+    with ThreadPoolExecutor(max_workers=args.max_runners) as pool:
+        active = {}
+        failures = {}
+        while True:
+            for job_id, future in list(active.items()):
+                if future.done():
+                    try:
+                        future.result()
+                    except Exception as error:
+                        count = failures.get(job_id, (0, 0))[0] + 1
+                        failures[job_id] = count, time.monotonic() + 15 * count
+                        print(f"Job {job_id}, provisioning attempt {count}: {error}", flush=True)
+                        if args.run and count >= 3:
+                            raise
+                    del active[job_id]
+            if len(active) >= args.max_runners:
+                time.sleep(10)
+                continue
+            try:
+                jobs, conclusion = queued(args.repo, args.run, workflow_id)
+            except GitHubUnavailable as error:
+                print(error, flush=True)
+                time.sleep(15)
+                continue
+            if conclusion and not active:
+                if conclusion != "success":
+                    raise SystemExit(f"GitHub run {args.run}: {conclusion}")
+                return
+            pending = {j["id"] for j, _, _ in jobs} | active.keys()
+            failures = {key: value for key, value in failures.items() if key in pending}
+            for job, arch, label in jobs:
+                count, next_attempt = failures.get(job["id"], (0, 0))
+                if count >= 3 or time.monotonic() < next_attempt:
+                    continue
+                if job["id"] not in active and len(active) < args.max_runners:
+                    active[job["id"]] = pool.submit(provision, args.repo, app, images, job, arch, label)
+            time.sleep(10)
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("action", choices=["prepare", "serve"])
+    p.add_argument("--images", required=True, type=Path)
+    p.add_argument("--app", default="rvisor-ci-runners")
+    p.add_argument("--repo", default="motivic-ai/rvisor")
+    p.add_argument("--run", type=int, help="serve only this CI run and exit when it finishes")
+    p.add_argument("--max-runners", type=int, default=2)
+    args = p.parse_args()
+    if args.max_runners < 1:
+        p.error("--max-runners must be positive")
+    app = modal.App.lookup(args.app, create_if_missing=True)
+    (prepare if args.action == "prepare" else serve)(args, app)
+
+
+if __name__ == "__main__":
+    main()

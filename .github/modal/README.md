@@ -1,0 +1,16 @@
+# Modal CI runners
+
+The same CI matrix can run on a pair of native Ubuntu 24.04 Modal VMs. A supervisor with a Modal profile and a GitHub session with repository runner administration, Actions read, Variables read, and Pull requests read creates a just-in-time runner for each queued matrix job. Only its single-use GitHub configuration enters the VM. The supervisor keeps the credentials that can register runners. A single supervisor per repository should run from a trusted checkout outside the build VMs.
+
+Prepare fresh filesystem snapshots from a trusted checkout before the first job. They contain the Actions runner, the checked-in Rust toolchain, both musl targets, and cargo-nextest. Each job restores a clean snapshot. Each VM requests two physical cores and 4 GiB, can burst to 12 cores and 32 GiB, and expires after 45 minutes. The x86 job requests the performance-sensitive pool. The arm64 job requests a native Arm image in the standard pool.
+
+```sh
+uv run .github/modal/runners.py prepare --images ~/.config/rvisor-ci/images.json
+uv run .github/modal/runners.py serve --images ~/.config/rvisor-ci/images.json
+```
+
+Use a repository label named `ci:modal` on a pilot pull request before pushing its next commit, or select Modal when dispatching the CI workflow. Select `main_steps` on a dispatch to exercise doc tests and release scoreboards on a branch. To serve just one run, add `--run RUN_ID`. GitHub keeps the existing required check names. A custom label selects a runner. The supervisor verifies GitHub’s assigned runner ID against the intended job before releasing the worker process. Each runner accepts one job and the supervisor removes any remaining registration.
+
+Set the GitHub repository Actions variable `RVISOR_CI_PROVIDER=modal` to route ordinary pull requests, merge-group jobs and main pushes to the supervisor. Keep it running on an always-on control machine before selecting this default. Clearing the variable routes subsequent ordinary runs to Blacksmith. Refresh the snapshots after changing the runner bootstrap or before their 30-day expiry. Use a private path for the snapshot manifest. Its contents are workspace-specific.
+
+If the supervisor restarts, it can reattach to an assigned VM and release its worker. An unreleased worker exits after two minutes. A provisioning failure is retried up to three times per job while other jobs continue. If capacity or credentials are restored after that, cancel a still-queued run and use GitHub’s re-run action to get a fresh attempt.
