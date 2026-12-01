@@ -417,7 +417,14 @@ fn real_api_scales_up_on_backlog_stops_when_idle_and_retires_draining_revision()
         t0,
     );
     let mut fleet = FleetSignals::new(base_unix_ms);
-    let r1 = actuator.run_round(&mut api_client, &mut queues, t0, base_unix_ms, &mut fleet);
+    let r1 = actuator.run_round(
+        &mut api_client,
+        &mut queues,
+        t0,
+        base_unix_ms,
+        &mut fleet,
+        || false,
+    );
     assert_eq!(r1.discovered, 1);
     assert_eq!(r1.posts_sent, 1);
     assert_eq!(r1.posts_failed, 0);
@@ -495,6 +502,7 @@ fn real_api_scales_up_on_backlog_stops_when_idle_and_retires_draining_revision()
         t1,
         base_unix_ms + 1_000,
         &mut fleet2,
+        || false,
     );
     assert_eq!(r2.posts_sent, 0);
 
@@ -527,6 +535,7 @@ fn real_api_scales_up_on_backlog_stops_when_idle_and_retires_draining_revision()
         t2,
         base_unix_ms + 2_000,
         &mut fleet3,
+        || false,
     );
     assert_eq!(r3.posts_sent, 0);
     assert!(worker.received_job_ids().is_empty());
@@ -541,6 +550,7 @@ fn real_api_scales_up_on_backlog_stops_when_idle_and_retires_draining_revision()
         t3,
         base_unix_ms + 8_000,
         &mut fleet4,
+        || false,
     );
     assert_eq!(r4.posts_sent, 1);
     assert_eq!(r4.posts_failed, 0);
@@ -614,6 +624,7 @@ fn real_api_scales_up_on_backlog_stops_when_idle_and_retires_draining_revision()
         t4,
         base_unix_ms + 9_000,
         &mut fleet5,
+        || false,
     );
     assert_eq!(r5.revisions_retired, 1);
 

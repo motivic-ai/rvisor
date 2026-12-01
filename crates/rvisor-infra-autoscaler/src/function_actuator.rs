@@ -149,10 +149,26 @@ pub trait FunctionApiClient {
 }
 
 /// Pure-`std` HTTP/1.1 [`FunctionApiClient`] reusing [`crate::function_discovery`] transport.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct HttpFunctionApiClient {
     config: FunctionDiscoveryConfig,
     api_timeout: Duration,
+}
+
+impl fmt::Debug for HttpFunctionApiClient {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HttpFunctionApiClient")
+            .field("api_addr", &self.config.api_addr)
+            .field(
+                "admin_token",
+                &self.config.admin_token.as_ref().map(|_| "<redacted>"),
+            )
+            .field("connect_timeout", &self.config.connect_timeout)
+            .field("io_timeout", &self.config.io_timeout)
+            .field("max_response_bytes", &self.config.max_response_bytes)
+            .field("api_timeout", &self.api_timeout)
+            .finish()
+    }
 }
 
 impl HttpFunctionApiClient {
@@ -473,7 +489,6 @@ struct PoolActuatorState {
     last_post_failed: bool,
     refused_at: Option<Instant>,
     last_refusal: Option<(u16, String)>,
-    last_replicas: Option<RevisionReplicaStatus>,
     last_api_status: Option<PoolApiStatus>,
     retired: bool,
     retire_refused_at: Option<Instant>,
@@ -553,23 +568,29 @@ impl FunctionPoolActuator {
         }
     }
 
-    /// Execute one full Discover -> Sample -> Decide -> Act -> Retire round.
-    pub fn run_round<A, Q>(
+    /// Execute one Discover -> Sample -> Decide -> Act -> Retire round, returning early
+    /// before any network call once `should_stop` reports `true`.
+    pub fn run_round<A, Q, F>(
         &mut self,
         api: &mut A,
         queue: &mut Q,
         now: Instant,
         now_unix_ms: u64,
         fleet: &mut FleetSignals,
+        mut should_stop: F,
     ) -> FunctionRoundReport
     where
         A: FunctionApiClient,
         Q: FunctionQueueSource,
+        F: FnMut() -> bool,
     {
         let wall_start = Instant::now();
         let mut report = FunctionRoundReport::default();
 
         // 1. Discover and reconcile managed function pools into PoolAutoscaler.
+        if should_stop() {
+            return self.finish_round(wall_start, report, BTreeMap::new());
+        }
         match api.list_functions() {
             Ok(functions) => {
                 match self
@@ -615,6 +636,9 @@ impl FunctionPoolActuator {
         let mut status_by_fn: BTreeMap<(TenantId, String), BTreeMap<u64, RevisionReplicaStatus>> =
             BTreeMap::new();
         for (tenant_id, name) in unique_fns {
+            if should_stop() {
+                return self.finish_round(wall_start, report, BTreeMap::new());
+            }
             if let Ok(revs) = api.function_status(tenant_id, &name) {
                 status_by_fn.insert((tenant_id, name), revs);
             }
@@ -622,8 +646,12 @@ impl FunctionPoolActuator {
 
         let mut signals: BTreeMap<String, PoolSignals> = BTreeMap::new();
         let mut sampled_queues: BTreeMap<String, ScaleQueueSample> = BTreeMap::new();
+        let mut round_replicas: BTreeMap<String, RevisionReplicaStatus> = BTreeMap::new();
 
         for (pool_id, func) in &managed {
+            if should_stop() {
+                return self.finish_round(wall_start, report, BTreeMap::new());
+            }
             let Some(replicas) = status_by_fn
                 .get(&(func.tenant_id, func.name.clone()))
                 .and_then(|revs| revs.get(&func.revision))
@@ -654,9 +682,7 @@ impl FunctionPoolActuator {
                 continue;
             };
 
-            if let Some(state) = self.pools.get_mut(pool_id) {
-                state.last_replicas = Some(replicas);
-            }
+            round_replicas.insert(pool_id.clone(), replicas);
 
             let sample = ScaleQueueSample {
                 queued,
@@ -678,6 +704,10 @@ impl FunctionPoolActuator {
             );
         }
 
+        if should_stop() {
+            return self.finish_round(wall_start, report, BTreeMap::new());
+        }
+
         // 3. Decide via PoolAutoscaler::tick.
         let tick_now = signals
             .values()
@@ -694,6 +724,9 @@ impl FunctionPoolActuator {
         let mut scale_errored_this_round: BTreeSet<String> = BTreeSet::new();
         if !self.shadow {
             for (pool_id, func) in &managed {
+                if should_stop() {
+                    return self.finish_round(wall_start, report, decisions);
+                }
                 let Some(decision) = decisions.get(pool_id) else {
                     continue;
                 };
@@ -743,7 +776,7 @@ impl FunctionPoolActuator {
                         state.last_post_failed = false;
                         state.refused_at = None;
                         state.last_refusal = None;
-                        state.last_replicas = Some(resp);
+                        round_replicas.insert(pool_id.clone(), resp);
                         state.last_api_status = Some(PoolApiStatus::Ok(200));
                     }
                     Err(err) if err.is_refusal() => {
@@ -781,6 +814,9 @@ impl FunctionPoolActuator {
         // 5. Retire: drained non-current revisions with empty queue and zero replicas.
         if !self.shadow {
             for (pool_id, func) in &managed {
+                if should_stop() {
+                    return self.finish_round(wall_start, report, decisions);
+                }
                 if func.current || scale_errored_this_round.contains(pool_id) {
                     continue;
                 }
@@ -799,7 +835,10 @@ impl FunctionPoolActuator {
                 if sample.queued != 0 || sample.in_flight != 0 || decision.desired_replicas != 0 {
                     continue;
                 }
-                if !state.last_replicas.is_some_and(|r| r.is_empty()) {
+                if !round_replicas
+                    .get(pool_id)
+                    .is_some_and(RevisionReplicaStatus::is_empty)
+                {
                     continue;
                 }
                 if let Some(refused_at) = state.retire_refused_at
@@ -841,6 +880,15 @@ impl FunctionPoolActuator {
             }
         }
 
+        self.finish_round(wall_start, report, decisions)
+    }
+
+    fn finish_round(
+        &mut self,
+        wall_start: Instant,
+        mut report: FunctionRoundReport,
+        decisions: BTreeMap<String, PoolDecision>,
+    ) -> FunctionRoundReport {
         let duration_ms = u64::try_from(wall_start.elapsed().as_millis()).unwrap_or(u64::MAX);
         self.last_round_duration_ms = duration_ms;
         report.decisions = decisions;
@@ -1091,7 +1139,14 @@ mod tests {
 
         let mut actuator = FunctionPoolActuator::new(false);
         let mut fleet = FleetSignals::new(1_700_000_000_000);
-        let r1 = actuator.run_round(&mut api, &mut queue, t0, 1_700_000_000_000, &mut fleet);
+        let r1 = actuator.run_round(
+            &mut api,
+            &mut queue,
+            t0,
+            1_700_000_000_000,
+            &mut fleet,
+            || false,
+        );
 
         assert_eq!(r1.discovered, 1);
         assert_eq!(r1.posts_sent, 1);
@@ -1106,7 +1161,14 @@ mod tests {
         let t1 = t0 + Duration::from_secs(1);
         queue.now = t1;
         let mut fleet2 = FleetSignals::new(1_700_000_001_000);
-        let r2 = actuator.run_round(&mut api, &mut queue, t1, 1_700_000_001_000, &mut fleet2);
+        let r2 = actuator.run_round(
+            &mut api,
+            &mut queue,
+            t1,
+            1_700_000_001_000,
+            &mut fleet2,
+            || false,
+        );
         assert_eq!(r2.posts_sent, 0);
         assert_eq!(api.scale_calls.len(), 1);
 
@@ -1114,7 +1176,14 @@ mod tests {
         let t2 = t0 + DEFAULT_FUNCTION_REFRESH_INTERVAL;
         queue.now = t2;
         let mut fleet3 = FleetSignals::new(1_700_000_010_000);
-        let r3 = actuator.run_round(&mut api, &mut queue, t2, 1_700_000_010_000, &mut fleet3);
+        let r3 = actuator.run_round(
+            &mut api,
+            &mut queue,
+            t2,
+            1_700_000_010_000,
+            &mut fleet3,
+            || false,
+        );
         assert_eq!(r3.posts_sent, 1);
         assert_eq!(api.scale_calls.len(), 2);
         assert_eq!(api.scale_calls[1].desired_replicas, 3);
@@ -1149,7 +1218,7 @@ mod tests {
         let mut fleet = FleetSignals::new(1_000);
 
         // At t0, demand > current is held by 5s scaleup_window.
-        let r0 = actuator.run_round(&mut api, &mut queue, t0, 1_000, &mut fleet);
+        let r0 = actuator.run_round(&mut api, &mut queue, t0, 1_000, &mut fleet, || false);
         assert_eq!(r0.decisions[&pool_id].desired_replicas, 1);
         assert_eq!(
             r0.decisions[&pool_id].reason,
@@ -1162,7 +1231,7 @@ mod tests {
         // At t0 + 3s (still inside 5s scaleup window), still held and no new post.
         let t1 = t0 + Duration::from_secs(3);
         queue.now = t1;
-        let r1 = actuator.run_round(&mut api, &mut queue, t1, 4_000, &mut fleet);
+        let r1 = actuator.run_round(&mut api, &mut queue, t1, 4_000, &mut fleet, || false);
         assert_eq!(r1.decisions[&pool_id].desired_replicas, 1);
         assert_eq!(
             r1.decisions[&pool_id].reason,
@@ -1173,7 +1242,7 @@ mod tests {
         // At t0 + 5s, scaleup window satisfied -> scales up to 3.
         let t2 = t0 + Duration::from_secs(5);
         queue.now = t2;
-        let r2 = actuator.run_round(&mut api, &mut queue, t2, 6_000, &mut fleet);
+        let r2 = actuator.run_round(&mut api, &mut queue, t2, 6_000, &mut fleet, || false);
         assert_eq!(r2.decisions[&pool_id].desired_replicas, 3);
         assert_eq!(r2.decisions[&pool_id].reason, PoolReason::ScaleUp);
         assert_eq!(api.scale_calls.len(), 2);
@@ -1183,7 +1252,7 @@ mod tests {
         let t3 = t0 + Duration::from_secs(6);
         queue.now = t3;
         queue.set(200, 0, 0);
-        let r3 = actuator.run_round(&mut api, &mut queue, t3, 7_000, &mut fleet);
+        let r3 = actuator.run_round(&mut api, &mut queue, t3, 7_000, &mut fleet, || false);
         assert_eq!(r3.decisions[&pool_id].desired_replicas, 3);
         assert_eq!(
             r3.decisions[&pool_id].reason,
@@ -1193,7 +1262,7 @@ mod tests {
         // At t0 + 16s (10s elapsed since idle began at t3) -> scales down to 0.
         let t4 = t0 + Duration::from_secs(16);
         queue.now = t4;
-        let r4 = actuator.run_round(&mut api, &mut queue, t4, 17_000, &mut fleet);
+        let r4 = actuator.run_round(&mut api, &mut queue, t4, 17_000, &mut fleet, || false);
         assert_eq!(r4.decisions[&pool_id].desired_replicas, 0);
         assert_eq!(r4.decisions[&pool_id].reason, PoolReason::ScaleDown);
         assert_eq!(api.scale_calls.last().unwrap().desired_replicas, 0);
@@ -1226,7 +1295,7 @@ mod tests {
 
         let mut actuator = FunctionPoolActuator::new(false);
         let mut fleet = FleetSignals::new(1_000);
-        let r = actuator.run_round(&mut api, &mut queue, t0, 1_000, &mut fleet);
+        let r = actuator.run_round(&mut api, &mut queue, t0, 1_000, &mut fleet, || false);
         assert_eq!(r.decisions[&pool_id].desired_replicas, 2);
         assert_eq!(r.decisions[&pool_id].reason, PoolReason::ScaleDown);
         assert_eq!(api.scale_calls.len(), 1);
@@ -1289,7 +1358,7 @@ mod tests {
         let mut fleet = FleetSignals::new(1_000);
 
         // Round 1: scales old rev to 0, still 2 stopping -> must NOT retire yet.
-        let r1 = actuator.run_round(&mut api, &mut queue, t0, 1_000, &mut fleet);
+        let r1 = actuator.run_round(&mut api, &mut queue, t0, 1_000, &mut fleet, || false);
         assert_eq!(r1.decisions[&old_id].desired_replicas, 0);
         assert_eq!(r1.revisions_retired, 0);
         assert!(api.retire_calls.is_empty());
@@ -1309,7 +1378,7 @@ mod tests {
         // Round 2 (t0 + 1s): retire is attempted and refused (400), logged once.
         let t1 = t0 + Duration::from_secs(1);
         queue.now = t1;
-        let r2 = actuator.run_round(&mut api, &mut queue, t1, 2_000, &mut fleet);
+        let r2 = actuator.run_round(&mut api, &mut queue, t1, 2_000, &mut fleet, || false);
         assert_eq!(r2.revisions_retired, 0);
         assert_eq!(api.retire_calls.len(), 1);
         assert_eq!(actuator.refusal_logs_emitted(), 1);
@@ -1317,14 +1386,14 @@ mod tests {
         // Round 3 (t0 + 2s, before refresh interval): retire is NOT retried yet.
         let t2 = t0 + Duration::from_secs(2);
         queue.now = t2;
-        let r3 = actuator.run_round(&mut api, &mut queue, t2, 3_000, &mut fleet);
+        let r3 = actuator.run_round(&mut api, &mut queue, t2, 3_000, &mut fleet, || false);
         assert_eq!(r3.revisions_retired, 0);
         assert_eq!(api.retire_calls.len(), 1);
 
         // Round 4 (t1 + 10s, refresh interval elapsed): retire succeeds once.
         let t3 = t1 + DEFAULT_FUNCTION_REFRESH_INTERVAL;
         queue.now = t3;
-        let r4 = actuator.run_round(&mut api, &mut queue, t3, 12_000, &mut fleet);
+        let r4 = actuator.run_round(&mut api, &mut queue, t3, 12_000, &mut fleet, || false);
         assert_eq!(r4.revisions_retired, 1);
         assert_eq!(api.retire_calls.len(), 2);
         assert_eq!(api.retire_calls[1], (3, "infer".to_owned(), 1));
@@ -1332,7 +1401,7 @@ mod tests {
         // Round 5: revision is gone from discovery and never retired again.
         let t4 = t3 + Duration::from_secs(1);
         queue.now = t4;
-        let r5 = actuator.run_round(&mut api, &mut queue, t4, 13_000, &mut fleet);
+        let r5 = actuator.run_round(&mut api, &mut queue, t4, 13_000, &mut fleet, || false);
         assert_eq!(r5.revisions_retired, 0);
         assert_eq!(api.retire_calls.len(), 2);
         assert_eq!(actuator.status_snapshot().revisions_retired, 1);
@@ -1383,7 +1452,7 @@ mod tests {
         let mut fleet = FleetSignals::new(1_000);
 
         // Round 1 (t0): 409 refused, logged once.
-        let r1 = actuator.run_round(&mut api, &mut queue, t0, 1_000, &mut fleet);
+        let r1 = actuator.run_round(&mut api, &mut queue, t0, 1_000, &mut fleet, || false);
         assert_eq!(r1.posts_sent, 1);
         assert_eq!(r1.posts_refused, 1);
         assert_eq!(r1.posts_failed, 0);
@@ -1397,7 +1466,14 @@ mod tests {
         for secs in [1, 5] {
             let t = t0 + Duration::from_secs(secs);
             queue.now = t;
-            let r = actuator.run_round(&mut api, &mut queue, t, 1_000 + secs * 1_000, &mut fleet);
+            let r = actuator.run_round(
+                &mut api,
+                &mut queue,
+                t,
+                1_000 + secs * 1_000,
+                &mut fleet,
+                || false,
+            );
             assert_eq!(r.posts_sent, 0);
             assert_eq!(api.scale_calls.len(), 1);
         }
@@ -1405,7 +1481,7 @@ mod tests {
         // At t0 + 10s: retried, gets identical 409 -> NOT logged a second time.
         let t_ref1 = t0 + DEFAULT_FUNCTION_REFRESH_INTERVAL;
         queue.now = t_ref1;
-        let r_ref1 = actuator.run_round(&mut api, &mut queue, t_ref1, 11_000, &mut fleet);
+        let r_ref1 = actuator.run_round(&mut api, &mut queue, t_ref1, 11_000, &mut fleet, || false);
         assert_eq!(r_ref1.posts_sent, 1);
         assert_eq!(r_ref1.posts_refused, 1);
         assert_eq!(actuator.refusal_logs_emitted(), 1);
@@ -1413,7 +1489,7 @@ mod tests {
         // At t0 + 20s: retried, gets distinct 403 -> logged once more (total 2).
         let t_ref2 = t_ref1 + DEFAULT_FUNCTION_REFRESH_INTERVAL;
         queue.now = t_ref2;
-        let r_ref2 = actuator.run_round(&mut api, &mut queue, t_ref2, 21_000, &mut fleet);
+        let r_ref2 = actuator.run_round(&mut api, &mut queue, t_ref2, 21_000, &mut fleet, || false);
         assert_eq!(r_ref2.posts_sent, 1);
         assert_eq!(r_ref2.posts_refused, 1);
         assert_eq!(actuator.refusal_logs_emitted(), 2);
@@ -1425,7 +1501,7 @@ mod tests {
         // At t0 + 30s: retried, succeeds (200).
         let t_ref3 = t_ref2 + DEFAULT_FUNCTION_REFRESH_INTERVAL;
         queue.now = t_ref3;
-        let r_ref3 = actuator.run_round(&mut api, &mut queue, t_ref3, 31_000, &mut fleet);
+        let r_ref3 = actuator.run_round(&mut api, &mut queue, t_ref3, 31_000, &mut fleet, || false);
         assert_eq!(r_ref3.posts_sent, 1);
         assert_eq!(r_ref3.posts_refused, 0);
         assert_eq!(
@@ -1490,7 +1566,7 @@ mod tests {
         let mut fleet = FleetSignals::new(1_000);
 
         // Round 1: alpha fails 503, beta still succeeds on the same round!
-        let r1 = actuator.run_round(&mut api, &mut queue, t0, 1_000, &mut fleet);
+        let r1 = actuator.run_round(&mut api, &mut queue, t0, 1_000, &mut fleet, || false);
         assert_eq!(r1.posts_sent, 2);
         assert_eq!(r1.posts_failed, 1);
         assert_eq!(r1.posts_refused, 0);
@@ -1517,7 +1593,7 @@ mod tests {
         // Round 2 (next round, 1s later): alpha retries immediately -> 429, beta does not re-post.
         let t1 = t0 + Duration::from_secs(1);
         queue.now = t1;
-        let r2 = actuator.run_round(&mut api, &mut queue, t1, 2_000, &mut fleet);
+        let r2 = actuator.run_round(&mut api, &mut queue, t1, 2_000, &mut fleet, || false);
         assert_eq!(r2.posts_sent, 1);
         assert_eq!(r2.posts_failed, 1);
         assert_eq!(
@@ -1534,7 +1610,7 @@ mod tests {
         // Round 3 (1s later): alpha retries -> transport error.
         let t2 = t1 + Duration::from_secs(1);
         queue.now = t2;
-        let r3 = actuator.run_round(&mut api, &mut queue, t2, 3_000, &mut fleet);
+        let r3 = actuator.run_round(&mut api, &mut queue, t2, 3_000, &mut fleet, || false);
         assert_eq!(r3.posts_sent, 1);
         assert_eq!(r3.posts_failed, 1);
         assert_eq!(
@@ -1551,7 +1627,7 @@ mod tests {
         // Round 4 (1s later): alpha retries -> 200 OK.
         let t3 = t2 + Duration::from_secs(1);
         queue.now = t3;
-        let r4 = actuator.run_round(&mut api, &mut queue, t3, 4_000, &mut fleet);
+        let r4 = actuator.run_round(&mut api, &mut queue, t3, 4_000, &mut fleet, || false);
         assert_eq!(r4.posts_sent, 1);
         assert_eq!(r4.posts_failed, 0);
         assert_eq!(
@@ -1601,7 +1677,7 @@ mod tests {
 
         let mut actuator = FunctionPoolActuator::new(true);
         let mut fleet = FleetSignals::new(1_000);
-        let r = actuator.run_round(&mut api, &mut queue, t0, 1_000, &mut fleet);
+        let r = actuator.run_round(&mut api, &mut queue, t0, 1_000, &mut fleet, || false);
 
         assert_eq!(r.decisions[&cur_id].desired_replicas, 2);
         assert_eq!(r.decisions[&old_id].desired_replicas, 0);
@@ -1678,7 +1754,7 @@ mod tests {
 
         let mut actuator = FunctionPoolActuator::new(false);
         let mut fleet = FleetSignals::new(1_000);
-        let r = actuator.run_round(&mut api, &mut queue, t0, 1_000, &mut fleet);
+        let r = actuator.run_round(&mut api, &mut queue, t0, 1_000, &mut fleet, || false);
 
         assert_eq!(r.samples_skipped, 2);
         assert_eq!(r.decisions.len(), 1);
@@ -1687,5 +1763,374 @@ mod tests {
         assert_eq!(api.scale_calls.len(), 1);
         assert_eq!(api.scale_calls[0].name, "good");
         assert_eq!(actuator.status_snapshot().samples_skipped, 2);
+    }
+
+    #[test]
+    fn http_client_debug_redacts_admin_token() {
+        let addr: std::net::SocketAddr = "127.0.0.1:8080".parse().unwrap();
+        let mut cfg = FunctionDiscoveryConfig::new(addr);
+        cfg.admin_token = Some("super-secret-admin-key-xyz".to_owned());
+        let client = HttpFunctionApiClient::new(cfg).expect("valid client");
+        let rendered = format!("{client:?}");
+        assert!(
+            !rendered.contains("super-secret-admin-key-xyz"),
+            "Debug output leaked admin_token: {rendered}"
+        );
+        assert!(
+            rendered.contains("<redacted>"),
+            "Debug output should redact admin_token: {rendered}"
+        );
+
+        let client_none = HttpFunctionApiClient::new(FunctionDiscoveryConfig::new(addr))
+            .expect("valid unauthenticated client");
+        let rendered_none = format!("{client_none:?}");
+        assert!(!rendered_none.contains("<redacted>"));
+    }
+
+    #[test]
+    fn non_current_revision_not_retired_while_queue_non_empty() {
+        let t0 = Instant::now();
+        let mut api = FakeApi::default();
+        let mut old_rev = make_fn(8, "drain", 1, false, 901);
+        old_rev.min_replicas = 0;
+        old_rev.max_replicas = 0;
+        let old_id = old_rev.pool_id();
+        api.add_fn(
+            old_rev,
+            RevisionReplicaStatus {
+                revision: 1,
+                desired: 0,
+                starting: 0,
+                ready: 0,
+                stopping: 0,
+            },
+        );
+
+        let mut queue = FakeQueue::new(t0);
+        let mut actuator = FunctionPoolActuator::new(false);
+        let mut fleet = FleetSignals::new(1_000);
+
+        // queued > 0 with 0 replicas and desired == 0 -> must NOT retire.
+        queue.set(901, 3, 0);
+        let r1 = actuator.run_round(&mut api, &mut queue, t0, 1_000, &mut fleet, || false);
+        assert_eq!(r1.decisions[&old_id].desired_replicas, 0);
+        assert_eq!(r1.revisions_retired, 0);
+        assert!(api.retire_calls.is_empty());
+
+        // in_flight > 0 with 0 replicas and desired == 0 -> must NOT retire.
+        let t1 = t0 + Duration::from_secs(1);
+        queue.now = t1;
+        queue.set(901, 0, 2);
+        let r2 = actuator.run_round(&mut api, &mut queue, t1, 2_000, &mut fleet, || false);
+        assert_eq!(r2.decisions[&old_id].desired_replicas, 0);
+        assert_eq!(r2.revisions_retired, 0);
+        assert!(api.retire_calls.is_empty());
+
+        // Both queued == 0 and in_flight == 0 -> retires exactly once.
+        let t2 = t0 + Duration::from_secs(2);
+        queue.now = t2;
+        queue.set(901, 0, 0);
+        let r3 = actuator.run_round(&mut api, &mut queue, t2, 3_000, &mut fleet, || false);
+        assert_eq!(r3.decisions[&old_id].desired_replicas, 0);
+        assert_eq!(r3.revisions_retired, 1);
+        assert_eq!(api.retire_calls, vec![(8, "drain".to_owned(), 1)]);
+    }
+
+    #[derive(Copy, Clone, Eq, PartialEq)]
+    enum BlockOn {
+        None,
+        Discovery,
+        Status,
+        Queue,
+        Scale,
+        Retire,
+    }
+
+    struct BlockingGate {
+        started_tx: std::sync::mpsc::Sender<&'static str>,
+        release: std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+    }
+
+    impl BlockingGate {
+        fn block(&self, label: &'static str) {
+            let _ = self.started_tx.send(label);
+            let (lock, cvar) = &*self.release;
+            let mut released = lock.lock().unwrap();
+            while !*released {
+                released = cvar.wait(released).unwrap();
+            }
+        }
+    }
+
+    struct BlockingApi {
+        inner: FakeApi,
+        block_on: BlockOn,
+        gate: BlockingGate,
+        list_calls: usize,
+        status_calls: usize,
+    }
+
+    impl FunctionApiClient for BlockingApi {
+        fn list_functions(&mut self) -> Result<Vec<DiscoveredFunction>, FunctionApiError> {
+            self.list_calls += 1;
+            if self.block_on == BlockOn::Discovery {
+                self.gate.block("discovery");
+            }
+            self.inner.list_functions()
+        }
+
+        fn function_status(
+            &mut self,
+            tenant_id: TenantId,
+            name: &str,
+        ) -> Result<BTreeMap<u64, RevisionReplicaStatus>, FunctionApiError> {
+            self.status_calls += 1;
+            if self.block_on == BlockOn::Status {
+                self.gate.block("status");
+            }
+            self.inner.function_status(tenant_id, name)
+        }
+
+        fn scale_function(
+            &mut self,
+            req: &ScaleFunctionRequest,
+        ) -> Result<RevisionReplicaStatus, FunctionApiError> {
+            if self.block_on == BlockOn::Scale {
+                self.gate.block("scale");
+            }
+            self.inner.scale_function(req)
+        }
+
+        fn retire_revision(
+            &mut self,
+            tenant_id: TenantId,
+            name: &str,
+            revision: u64,
+        ) -> Result<(), FunctionApiError> {
+            if self.block_on == BlockOn::Retire {
+                self.gate.block("retire");
+            }
+            self.inner.retire_revision(tenant_id, name, revision)
+        }
+    }
+
+    struct BlockingQueue {
+        inner: FakeQueue,
+        block_on_queue: bool,
+        gate: BlockingGate,
+        poll_calls: usize,
+    }
+
+    impl FunctionQueueSource for BlockingQueue {
+        fn poll_queue(&mut self, queue_object_id: u64) -> Result<(PoolLoad, Instant), DataError> {
+            self.poll_calls += 1;
+            if self.block_on_queue {
+                self.gate.block("queue");
+            }
+            self.inner.poll_queue(queue_object_id)
+        }
+    }
+
+    fn make_three_pool_fixtures(now: Instant, current: bool, queued: u64) -> (FakeApi, FakeQueue) {
+        let mut api = FakeApi::default();
+        let mut queue = FakeQueue::new(now);
+        for (idx, name) in ["alpha", "beta", "gamma"].into_iter().enumerate() {
+            let qid = 1_000 + idx as u64;
+            let mut func = make_fn(9, name, 1, current, qid);
+            if !current {
+                func.min_replicas = 0;
+                func.max_replicas = 0;
+            }
+            api.add_fn(
+                func,
+                RevisionReplicaStatus {
+                    revision: 1,
+                    desired: 0,
+                    starting: 0,
+                    ready: 0,
+                    stopping: 0,
+                },
+            );
+            queue.set(qid, queued, 0);
+        }
+        (api, queue)
+    }
+
+    fn run_blocked_round(
+        mut actuator: FunctionPoolActuator,
+        api_inner: FakeApi,
+        queue_inner: FakeQueue,
+        block_on: BlockOn,
+        now: Instant,
+    ) -> (
+        FunctionPoolActuator,
+        BlockingApi,
+        BlockingQueue,
+        FunctionRoundReport,
+    ) {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Condvar, Mutex, mpsc};
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+        let (tx, rx) = mpsc::channel();
+
+        let mut api = BlockingApi {
+            inner: api_inner,
+            block_on,
+            gate: BlockingGate {
+                started_tx: tx.clone(),
+                release: Arc::clone(&release),
+            },
+            list_calls: 0,
+            status_calls: 0,
+        };
+        let mut queue = BlockingQueue {
+            inner: queue_inner,
+            block_on_queue: block_on == BlockOn::Queue,
+            gate: BlockingGate {
+                started_tx: tx,
+                release: Arc::clone(&release),
+            },
+            poll_calls: 0,
+        };
+
+        let stop_worker = Arc::clone(&stop);
+        let worker = std::thread::spawn(move || {
+            let mut fleet = FleetSignals::new(1_000);
+            let report = actuator.run_round(&mut api, &mut queue, now, 1_000, &mut fleet, || {
+                stop_worker.load(Ordering::Acquire)
+            });
+            (actuator, api, queue, report)
+        });
+
+        let _stage = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("round did not reach blocked call");
+        stop.store(true, Ordering::Release);
+        {
+            let (lock, cvar) = &*release;
+            *lock.lock().unwrap() = true;
+            cvar.notify_all();
+        }
+
+        worker.join().expect("round worker panicked")
+    }
+
+    #[test]
+    fn shutdown_stop_aborts_round_after_in_flight_call() {
+        let t0 = Instant::now();
+
+        // Already stopped before discovery: zero network calls.
+        {
+            let (mut api, mut queue) = make_three_pool_fixtures(t0, true, 4);
+            let mut actuator = FunctionPoolActuator::new(false);
+            let mut fleet = FleetSignals::new(1_000);
+            let r = actuator.run_round(&mut api, &mut queue, t0, 1_000, &mut fleet, || true);
+            assert_eq!(r.discovered, 0);
+            assert_eq!(r.samples_skipped, 0);
+            assert_eq!(r.posts_sent, 0);
+            assert!(api.scale_calls.is_empty());
+            assert!(api.retire_calls.is_empty());
+        }
+
+        // Stop set during discovery: returns after that one call, no status/queue/scale/retire.
+        {
+            let (api_inner, queue_inner) = make_three_pool_fixtures(t0, true, 4);
+            let (_, api, queue, report) = run_blocked_round(
+                FunctionPoolActuator::new(false),
+                api_inner,
+                queue_inner,
+                BlockOn::Discovery,
+                t0,
+            );
+            assert_eq!(api.list_calls, 1);
+            assert_eq!(api.status_calls, 0);
+            assert_eq!(queue.poll_calls, 0);
+            assert!(api.inner.scale_calls.is_empty());
+            assert!(api.inner.retire_calls.is_empty());
+            assert_eq!(report.samples_skipped, 0);
+        }
+
+        // Stop set during first status fetch across 3 pools: no further status/queue/scale/retire.
+        {
+            let (api_inner, queue_inner) = make_three_pool_fixtures(t0, true, 4);
+            let (_, api, queue, report) = run_blocked_round(
+                FunctionPoolActuator::new(false),
+                api_inner,
+                queue_inner,
+                BlockOn::Status,
+                t0,
+            );
+            assert_eq!(api.list_calls, 1);
+            assert_eq!(api.status_calls, 1);
+            assert_eq!(queue.poll_calls, 0);
+            assert!(api.inner.scale_calls.is_empty());
+            assert!(api.inner.retire_calls.is_empty());
+            assert_eq!(report.samples_skipped, 0);
+        }
+
+        // Stop set during first queue poll across 3 pools: no further polls or posts.
+        {
+            let (api_inner, queue_inner) = make_three_pool_fixtures(t0, true, 4);
+            let (_, api, queue, report) = run_blocked_round(
+                FunctionPoolActuator::new(false),
+                api_inner,
+                queue_inner,
+                BlockOn::Queue,
+                t0,
+            );
+            assert_eq!(api.list_calls, 1);
+            assert_eq!(api.status_calls, 3);
+            assert_eq!(queue.poll_calls, 1);
+            assert!(api.inner.scale_calls.is_empty());
+            assert!(api.inner.retire_calls.is_empty());
+            assert_eq!(report.samples_skipped, 0);
+        }
+
+        // Stop set during first scale POST across 3 pools: only 1 POST sent, and state stays
+        // consistent so a follow-up round posts only the remaining 2 pools.
+        {
+            let (api_inner, queue_inner) = make_three_pool_fixtures(t0, true, 4);
+            let (mut actuator, mut api, mut queue, report) = run_blocked_round(
+                FunctionPoolActuator::new(false),
+                api_inner,
+                queue_inner,
+                BlockOn::Scale,
+                t0,
+            );
+            assert_eq!(report.posts_sent, 1);
+            assert_eq!(api.inner.scale_calls.len(), 1);
+            assert!(api.inner.retire_calls.is_empty());
+
+            api.block_on = BlockOn::None;
+            let t1 = t0 + Duration::from_secs(1);
+            queue.inner.now = t1;
+            let mut fleet = FleetSignals::new(2_000);
+            let r2 = actuator.run_round(
+                &mut api.inner,
+                &mut queue.inner,
+                t1,
+                2_000,
+                &mut fleet,
+                || false,
+            );
+            assert_eq!(r2.posts_sent, 2);
+            assert_eq!(api.inner.scale_calls.len(), 3);
+        }
+
+        // Stop set during first retire DELETE across 3 drained non-current pools: only 1 retire.
+        {
+            let (api_inner, queue_inner) = make_three_pool_fixtures(t0, false, 0);
+            let (_, api, _, report) = run_blocked_round(
+                FunctionPoolActuator::new(false),
+                api_inner,
+                queue_inner,
+                BlockOn::Retire,
+                t0,
+            );
+            assert_eq!(report.revisions_retired, 1);
+            assert_eq!(api.inner.retire_calls.len(), 1);
+        }
     }
 }
