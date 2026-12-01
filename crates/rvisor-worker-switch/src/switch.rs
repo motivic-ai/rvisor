@@ -895,6 +895,11 @@ impl Switch {
     }
 
     /// Atomically replace a registered sandbox's environment scope and private mesh memberships.
+    ///
+    /// Membership changes are enforced on the next frame this switch processes; frames already
+    /// accepted are delivered. This switch's destination check and its own DNS answers change at
+    /// once. Another switch's source check and DNS answers follow within its location TTL, and
+    /// until then its frames are dropped here.
     pub fn set_mesh_memberships(
         &self,
         job_id: JobId,
