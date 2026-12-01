@@ -1119,8 +1119,9 @@ fn cidr_rule_matches(rule: &CidrRule, parsed: &ParsedIpPacket) -> bool {
     if !rule.cidr.contains(parsed.dst_ip) {
         return false;
     }
-    // IPv6 extension headers are not walked, so behind one the upper-layer protocol is
-    // unknown: a deny rule takes the packet, an allow rule does not.
+    // IPv6 extension headers are not walked: any next header other than TCP, UDP or ICMP
+    // counts as an unknown protocol, which a protocol- or port-scoped deny rule takes and
+    // a protocol- or port-scoped allow rule does not.
     let deny = rule.action == RuleAction::Deny;
     let proto_unknown = parsed.is_v6
         && !matches!(
