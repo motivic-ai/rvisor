@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use rvisor_blob::{
     BlobClass, BlobError, BlobId, BlobMeta, BlobStore, ColdBootSpec, IndexEnvelope, IndexKind,
-    LocalDirStore, hash_index,
+    LocalDirStore, hash_index, hex_encode,
 };
 use rvisor_image::{
     BuildIndex, IMAGE_BUILD_SPEC_MAGIC, ImageBuildExecutor, ImageBuildReceipt, ImageBuildSpec,
@@ -24,7 +24,7 @@ use rvisor_protocol::{Attempt, ExitReason, JobId, PlacementEpoch, RECORD_VERSION
 use rvisor_worker::{
     CancellableStepRunner, ImageBuildConfig, ImageBuildError, ImageBuildJobRunner, ImageBuildStats,
     MAX_IMAGE_BUILD_SPEC_BYTES, StepNetwork, StepSandbox, StepSandboxError, StepSandboxExit,
-    StepSandboxRequest, exit_record_for_build,
+    StepSandboxRequest, WardenStepSandbox, exit_record_for_build,
 };
 
 struct TempDir {
@@ -2333,4 +2333,534 @@ fn receipt_write_failure_fails_build_and_counts_failed() {
     ));
     assert_eq!(runner.stats().failed, 1);
     assert_eq!(runner.stats().succeeded, 0);
+}
+
+#[cfg(unix)]
+mod warden_step_sandbox_script_tests {
+    use super::*;
+
+    /// Write an executable script via a short-lived `/bin/sh` child so the
+    /// multi-threaded test process never holds a writable fd to the script
+    /// (avoiding the Linux `fork`+`exec` `ETXTBSY` race across parallel tests).
+    fn write_script(dir: &Path, name: &str, body: &str) -> PathBuf {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+
+        let path = dir.join(name);
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", "cat > \"$1\" && chmod 755 \"$1\"", "write-script"])
+            .arg(&path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn /bin/sh to write script");
+        child
+            .stdin
+            .take()
+            .expect("piped stdin")
+            .write_all(body.as_bytes())
+            .expect("write script body");
+        let out = child.wait_with_output().expect("wait write-script");
+        assert!(
+            out.status.success(),
+            "write_script {} failed: {}",
+            path.display(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        path
+    }
+
+    fn wait_for_file(path: &Path, timeout: Duration) -> String {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Ok(text) = fs::read_to_string(path) {
+                return text;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for {}",
+                path.display()
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn pid_exists(pid: u32) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            Path::new(&format!("/proc/{pid}")).exists()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            std::process::Command::new("kill")
+                .args(["-0", &pid.to_string()])
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false)
+        }
+    }
+
+    #[test]
+    fn warden_step_sandbox_argv_with_and_without_export_blob_dir_and_export_ok() {
+        let tmp = TempDir::new("wsb-argv");
+        let blob_dir = tmp.path().join("shared-blobs");
+        let step_dir = tmp.path().join("step-blobs");
+        let scratch_dir = tmp.path().join("scratch");
+        fs::create_dir_all(&blob_dir).expect("mkdir blob_dir");
+        fs::create_dir_all(&step_dir).expect("mkdir step_dir");
+        fs::create_dir_all(&scratch_dir).expect("mkdir scratch_dir");
+
+        let base_id = hash_index(b"base-image-for-argv-test");
+        let exported_id = hash_index(b"exported-image-for-argv-test");
+        let base_hex = hex_encode(&base_id.to_bytes());
+        let exported_hex = hex_encode(&exported_id.to_bytes());
+
+        let args_file = tmp.path().join("recorded-args.txt");
+        let script = write_script(
+            tmp.path(),
+            "fake-warden.sh",
+            &format!(
+                r#"#!/bin/sh
+set -eu
+: > "{args}"
+export_file=""
+prev=""
+for a in "$@"; do
+    printf '%s\n' "$a" >> "{args}"
+    if [ "$prev" = "--export-root" ]; then
+        export_file="$a"
+    fi
+    prev="$a"
+done
+printf '%s\n' "{exported_hex}" > "$export_file"
+"#,
+                args = args_file.display(),
+            ),
+        );
+
+        let sandbox = WardenStepSandbox::new(&script, &blob_dir, &scratch_dir);
+        let cancel = AtomicBool::new(false);
+
+        // 1. Without export_blob_dir.
+        let req_no_step = StepSandboxRequest {
+            image: base_id,
+            export_blob_dir: None,
+            argv: vec!["/bin/prog".into(), "--flag".into(), "arg1".into()],
+            env: vec!["A=1".into(), "B=two=three".into()],
+            cwd: "/work/sub",
+            network: StepNetwork::Default,
+            cancel: &cancel,
+            deadline: None,
+        };
+        let exit1 = sandbox
+            .run(&req_no_step)
+            .expect("run without export_blob_dir");
+        assert_eq!(exit1.status, 0);
+        assert_eq!(exit1.image, Some(exported_id));
+        assert!(exit1.output_tail.is_empty());
+        assert!(
+            dir_entries(&scratch_dir).is_empty(),
+            "per-call scratch dir must be removed after success"
+        );
+
+        let recorded1: Vec<String> = fs::read_to_string(&args_file)
+            .expect("read args1")
+            .lines()
+            .map(ToOwned::to_owned)
+            .collect();
+        assert_eq!(recorded1.len(), 16, "recorded1={recorded1:?}");
+        let export_path_1 = PathBuf::from(&recorded1[5]);
+        assert!(
+            export_path_1.starts_with(&scratch_dir),
+            "export file {} must live under scratch dir {}",
+            export_path_1.display(),
+            scratch_dir.display()
+        );
+        assert_eq!(
+            recorded1,
+            vec![
+                "--image",
+                &base_hex,
+                "--blob-dir",
+                blob_dir.to_str().unwrap(),
+                "--export-root",
+                export_path_1.to_str().unwrap(),
+                "--cwd",
+                "/work/sub",
+                "--env",
+                "A=1",
+                "--env",
+                "B=two=three",
+                "--",
+                "/bin/prog",
+                "--flag",
+                "arg1",
+            ]
+        );
+
+        // 2. With export_blob_dir.
+        let req_with_step = StepSandboxRequest {
+            image: base_id,
+            export_blob_dir: Some(&step_dir),
+            argv: vec!["/bin/prog".into()],
+            env: vec!["K=V".into()],
+            cwd: "/app",
+            network: StepNetwork::None,
+            cancel: &cancel,
+            deadline: None,
+        };
+        let exit2 = sandbox
+            .run(&req_with_step)
+            .expect("run with export_blob_dir");
+        assert_eq!(exit2.status, 0);
+        assert_eq!(exit2.image, Some(exported_id));
+        assert!(dir_entries(&scratch_dir).is_empty());
+
+        let recorded2: Vec<String> = fs::read_to_string(&args_file)
+            .expect("read args2")
+            .lines()
+            .map(ToOwned::to_owned)
+            .collect();
+        assert_eq!(recorded2.len(), 14, "recorded2={recorded2:?}");
+        let export_path_2 = PathBuf::from(&recorded2[7]);
+        assert!(export_path_2.starts_with(&scratch_dir));
+        assert_eq!(
+            recorded2,
+            vec![
+                "--image",
+                &base_hex,
+                "--blob-dir",
+                blob_dir.to_str().unwrap(),
+                "--export-blob-dir",
+                step_dir.to_str().unwrap(),
+                "--export-root",
+                export_path_2.to_str().unwrap(),
+                "--cwd",
+                "/app",
+                "--env",
+                "K=V",
+                "--",
+                "/bin/prog",
+            ]
+        );
+    }
+
+    #[test]
+    fn warden_step_sandbox_exit_0_missing_or_garbage_export_file_fails() {
+        let tmp = TempDir::new("wsb-bad-export");
+        let blob_dir = tmp.path().join("blobs");
+        let scratch_dir = tmp.path().join("scratch");
+        fs::create_dir_all(&blob_dir).expect("mkdir blob_dir");
+        fs::create_dir_all(&scratch_dir).expect("mkdir scratch_dir");
+
+        let base_id = hash_index(b"base-image-bad-export");
+        let cancel = AtomicBool::new(false);
+        let req = StepSandboxRequest {
+            image: base_id,
+            export_blob_dir: None,
+            argv: vec!["/bin/true".into()],
+            env: vec![],
+            cwd: "/",
+            network: StepNetwork::None,
+            cancel: &cancel,
+            deadline: None,
+        };
+
+        // 1. Exits 0 without writing the export file.
+        let no_file_script = write_script(
+            tmp.path(),
+            "no-export.sh",
+            "#!/bin/sh\necho 'missing-export-diag' >&2\nexit 0\n",
+        );
+        let sb_no_file = WardenStepSandbox::new(&no_file_script, &blob_dir, &scratch_dir);
+        let err = sb_no_file
+            .run(&req)
+            .expect_err("exit 0 without export file must fail");
+        match err {
+            StepSandboxError::Failed(msg) => {
+                assert!(
+                    msg.contains("without writing export file"),
+                    "expected missing export file error, got {msg:?}"
+                );
+                assert!(
+                    msg.contains("missing-export-diag"),
+                    "expected output tail in error, got {msg:?}"
+                );
+            }
+            other => panic!("expected Failed, got {other:?}"),
+        }
+        assert!(dir_entries(&scratch_dir).is_empty());
+
+        // 2. Exits 0 after writing garbage to the export file.
+        let garbage_script = write_script(
+            tmp.path(),
+            "garbage-export.sh",
+            r#"#!/bin/sh
+prev=""
+for a in "$@"; do
+    if [ "$prev" = "--export-root" ]; then
+        printf 'not-a-valid-blob-id\n' > "$a"
+    fi
+    prev="$a"
+done
+echo 'garbage-export-diag'
+exit 0
+"#,
+        );
+        let sb_garbage = WardenStepSandbox::new(&garbage_script, &blob_dir, &scratch_dir);
+        let err = sb_garbage
+            .run(&req)
+            .expect_err("exit 0 with garbage export file must fail");
+        match err {
+            StepSandboxError::Failed(msg) => {
+                assert!(
+                    msg.contains("unparsable export file"),
+                    "expected unparsable export file error, got {msg:?}"
+                );
+                assert!(
+                    msg.contains("garbage-export-diag"),
+                    "expected output tail in error, got {msg:?}"
+                );
+            }
+            other => panic!("expected Failed, got {other:?}"),
+        }
+        assert!(dir_entries(&scratch_dir).is_empty());
+    }
+
+    #[test]
+    fn warden_step_sandbox_nonzero_exit_captures_both_streams_and_bounds_tail() {
+        let tmp = TempDir::new("wsb-exit3");
+        let blob_dir = tmp.path().join("blobs");
+        let scratch_dir = tmp.path().join("scratch");
+        fs::create_dir_all(&blob_dir).expect("mkdir blob_dir");
+        fs::create_dir_all(&scratch_dir).expect("mkdir scratch_dir");
+
+        let base_id = hash_index(b"base-image-exit3");
+        let cancel = AtomicBool::new(false);
+        let req = StepSandboxRequest {
+            image: base_id,
+            export_blob_dir: None,
+            argv: vec!["/bin/false".into()],
+            env: vec![],
+            cwd: "/",
+            network: StepNetwork::Default,
+            cancel: &cancel,
+            deadline: None,
+        };
+
+        // 1. Short output on both stdout and stderr, exit 3.
+        let short_script = write_script(
+            tmp.path(),
+            "exit3-short.sh",
+            "#!/bin/sh\necho 'from-stdout'\necho 'from-stderr' >&2\nexit 3\n",
+        );
+        let sb_short = WardenStepSandbox::new(&short_script, &blob_dir, &scratch_dir);
+        let exit_short = sb_short.run(&req).expect("non-zero exit returns Ok");
+        assert_eq!(exit_short.status, 3);
+        assert_eq!(exit_short.image, None);
+        assert!(
+            exit_short.output_tail.contains("from-stdout"),
+            "missing stdout: {:?}",
+            exit_short.output_tail
+        );
+        assert!(
+            exit_short.output_tail.contains("from-stderr"),
+            "missing stderr: {:?}",
+            exit_short.output_tail
+        );
+        assert!(dir_entries(&scratch_dir).is_empty());
+
+        // 2. Output exceeding 8 KiB across both streams with multi-byte UTF-8: tail bounded <= 8 KiB.
+        let big_script = write_script(
+            tmp.path(),
+            "exit3-big.sh",
+            r#"#!/bin/sh
+chunk="€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€"
+i=0
+while [ "$i" -lt 200 ]; do
+    printf '%s\n' "$chunk"
+    printf 'err-%03d\n' "$i" >&2
+    i=$((i + 1))
+done
+printf 'TAIL_END_MARKER\n'
+exit 3
+"#,
+        );
+        let sb_big = WardenStepSandbox::new(&big_script, &blob_dir, &scratch_dir);
+        let exit_big = sb_big.run(&req).expect("large non-zero exit returns Ok");
+        assert_eq!(exit_big.status, 3);
+        assert_eq!(exit_big.image, None);
+        assert!(
+            exit_big.output_tail.len() <= 8 * 1024,
+            "tail exceeded 8 KiB: {} bytes",
+            exit_big.output_tail.len()
+        );
+        assert!(
+            exit_big.output_tail.len() > 4 * 1024,
+            "tail unexpectedly small: {} bytes",
+            exit_big.output_tail.len()
+        );
+        assert!(
+            exit_big.output_tail.ends_with("TAIL_END_MARKER\n"),
+            "tail did not keep end of output"
+        );
+        assert!(
+            !exit_big.output_tail.contains('\u{FFFD}'),
+            "tail must cut cleanly at a UTF-8 char boundary"
+        );
+        assert!(dir_entries(&scratch_dir).is_empty());
+    }
+
+    #[test]
+    fn warden_step_sandbox_signal_and_spawn_failure() {
+        let tmp = TempDir::new("wsb-signal");
+        let blob_dir = tmp.path().join("blobs");
+        let scratch_dir = tmp.path().join("scratch");
+        fs::create_dir_all(&blob_dir).expect("mkdir blob_dir");
+        fs::create_dir_all(&scratch_dir).expect("mkdir scratch_dir");
+
+        let base_id = hash_index(b"base-image-signal");
+        let cancel = AtomicBool::new(false);
+        let req = StepSandboxRequest {
+            image: base_id,
+            export_blob_dir: None,
+            argv: vec!["/bin/true".into()],
+            env: vec![],
+            cwd: "/",
+            network: StepNetwork::Default,
+            cancel: &cancel,
+            deadline: None,
+        };
+
+        // 1. Script kills itself with SIGKILL (9).
+        let sig_script = write_script(
+            tmp.path(),
+            "kill-self.sh",
+            "#!/bin/sh\necho 'before-sigkill' >&2\nkill -9 $$\n",
+        );
+        let sb_sig = WardenStepSandbox::new(&sig_script, &blob_dir, &scratch_dir);
+        let err = sb_sig.run(&req).expect_err("signal termination must fail");
+        match err {
+            StepSandboxError::Failed(msg) => {
+                assert!(
+                    msg.contains("signal 9"),
+                    "expected signal 9 in error, got {msg:?}"
+                );
+                assert!(
+                    msg.contains("before-sigkill"),
+                    "expected output tail in error, got {msg:?}"
+                );
+            }
+            other => panic!("expected Failed, got {other:?}"),
+        }
+        assert!(dir_entries(&scratch_dir).is_empty());
+
+        // 2. Spawn failure when warden binary does not exist.
+        let missing_bin = tmp.path().join("no-such-warden");
+        let sb_missing = WardenStepSandbox::new(&missing_bin, &blob_dir, &scratch_dir);
+        let err = sb_missing.run(&req).expect_err("missing binary must fail");
+        assert!(matches!(err, StepSandboxError::Failed(_)), "got {err:?}");
+        assert!(dir_entries(&scratch_dir).is_empty());
+    }
+
+    #[test]
+    fn warden_step_sandbox_cancel_and_deadline_kill_sleeping_process() {
+        let tmp = TempDir::new("wsb-cancel-deadline");
+        let blob_dir = tmp.path().join("blobs");
+        let scratch_dir = tmp.path().join("scratch");
+        fs::create_dir_all(&blob_dir).expect("mkdir blob_dir");
+        fs::create_dir_all(&scratch_dir).expect("mkdir scratch_dir");
+
+        let base_id = hash_index(b"base-image-sleep");
+
+        // 1. Cancel during sleep: wait on PID file, cancel, verify prompt Cancelled + process gone.
+        let cancel_pid_file = tmp.path().join("cancel.pid");
+        let cancel_script = write_script(
+            tmp.path(),
+            "sleep-cancel.sh",
+            &format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$$\" > \"{p}.tmp\"\nmv \"{p}.tmp\" \"{p}\"\nexec sleep 60\n",
+                p = cancel_pid_file.display()
+            ),
+        );
+        let sb_cancel = Arc::new(WardenStepSandbox::new(
+            &cancel_script,
+            &blob_dir,
+            &scratch_dir,
+        ));
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let sb_bg = Arc::clone(&sb_cancel);
+        let cancel_bg = Arc::clone(&cancel_flag);
+        let handle = std::thread::spawn(move || {
+            let req = StepSandboxRequest {
+                image: base_id,
+                export_blob_dir: None,
+                argv: vec!["/bin/sleep".into(), "60".into()],
+                env: vec![],
+                cwd: "/",
+                network: StepNetwork::None,
+                cancel: cancel_bg.as_ref(),
+                deadline: None,
+            };
+            sb_bg.run(&req)
+        });
+
+        let pid: u32 = wait_for_file(&cancel_pid_file, Duration::from_secs(5))
+            .trim()
+            .parse()
+            .expect("parse script pid");
+        assert!(
+            pid_exists(pid),
+            "script process {pid} must be alive before cancel"
+        );
+
+        let cancel_started = Instant::now();
+        cancel_flag.store(true, Ordering::Release);
+        let res = handle.join().expect("join sandbox thread");
+        assert_eq!(res, Err(StepSandboxError::Cancelled));
+        assert!(
+            cancel_started.elapsed() < Duration::from_secs(2),
+            "cancel took too long: {:?}",
+            cancel_started.elapsed()
+        );
+        assert!(
+            !pid_exists(pid),
+            "cancelled script process {pid} must be killed and reaped"
+        );
+        assert!(dir_entries(&scratch_dir).is_empty());
+
+        // 2. Deadline during sleep: returns TimedOut, process gone, scratch dir removed.
+        let deadline_pid_file = tmp.path().join("deadline.pid");
+        let deadline_script = write_script(
+            tmp.path(),
+            "sleep-deadline.sh",
+            &format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$$\" > \"{p}.tmp\"\nmv \"{p}.tmp\" \"{p}\"\nexec sleep 60\n",
+                p = deadline_pid_file.display()
+            ),
+        );
+        let sb_deadline = WardenStepSandbox::new(&deadline_script, &blob_dir, &scratch_dir);
+        let no_cancel = AtomicBool::new(false);
+        let req_deadline = StepSandboxRequest {
+            image: base_id,
+            export_blob_dir: None,
+            argv: vec!["/bin/sleep".into(), "60".into()],
+            env: vec![],
+            cwd: "/",
+            network: StepNetwork::None,
+            cancel: &no_cancel,
+            deadline: Some(Instant::now() + Duration::from_millis(200)),
+        };
+        let res_deadline = sb_deadline.run(&req_deadline);
+        assert_eq!(res_deadline, Err(StepSandboxError::TimedOut));
+        if let Ok(pid_text) = fs::read_to_string(&deadline_pid_file) {
+            let pid: u32 = pid_text.trim().parse().expect("parse deadline script pid");
+            assert!(
+                !pid_exists(pid),
+                "timed-out script process {pid} must be killed and reaped"
+            );
+        }
+        assert!(dir_entries(&scratch_dir).is_empty());
+    }
 }
