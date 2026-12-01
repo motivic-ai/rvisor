@@ -671,6 +671,7 @@ impl ApiRpcHandler {
                 RpcError::new(code, msg)
             }
             SnapshotOpError::StopNotRecorded(msg) => RpcError::new(StatusCode::Aborted, msg),
+            SnapshotOpError::StopUnconfirmed(msg) => RpcError::new(StatusCode::Unavailable, msg),
             SnapshotOpError::WorkerNotFound(msg) | SnapshotOpError::WorkerUnreachable(msg) => {
                 RpcError::new(StatusCode::Unavailable, msg)
             }
