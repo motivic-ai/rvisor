@@ -888,6 +888,7 @@ mod tests {
                 profile_recorder: None,
                 backings: Vec::new(),
                 fs_guard: FsSnapshotGuard::detached_with_volumes(),
+                exec_env: Vec::new(),
                 guest_cpu: None,
             };
 
