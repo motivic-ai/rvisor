@@ -1,4 +1,4 @@
-//! Host CPU feature probing on Linux (`aarch64` and `x86_64`).
+//! Host CPU feature probing on Linux (`aarch64` and `x86_64`) and portable feature decoders.
 
 use rvisor_kernel_arch::arm64::{CpuFeatures as Arm64CpuFeatures, hwcap, hwcap2};
 use rvisor_kernel_arch::x86_64::{
@@ -6,7 +6,7 @@ use rvisor_kernel_arch::x86_64::{
     cpuid_guest,
 };
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 mod imp {
     //! Host CPU description on Linux arm64: what the host kernel tells this process in `AT_HWCAP` /
     //! `AT_HWCAP2`, and the ID and cache registers a guest on this host reads directly.
@@ -99,7 +99,7 @@ mod imp {
     }
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod imp {
     //! Host CPU description on Linux x86-64: raw CPUID feature leaves, `XCR0`
     //! (via `xgetbv(0)` when `OSXSAVE` is set), cache-line flush size, and
@@ -327,6 +327,10 @@ mod imp {
     }
 }
 
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "aarch64", target_arch = "x86_64")
+))]
 pub use imp::*;
 
 // Arch-independent host-fact decoders: pure functions of a recorded
