@@ -51,6 +51,17 @@ pub trait VirtioDevice {
         irq: &dyn Interrupt,
     ) -> Result<(), Error>;
 
+    /// Called when host-side activity may allow an active device to make progress without a
+    /// guest queue notification.
+    fn host_event(
+        &mut self,
+        _queues: &mut [Queue],
+        _mem: &GuestMemory,
+        _irq: &dyn Interrupt,
+    ) -> Result<(), Error> {
+        Ok(())
+    }
+
     /// Resets device-internal state after the driver writes `0` to `Status`.
     fn reset(&mut self);
 }
