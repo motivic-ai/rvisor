@@ -1043,10 +1043,55 @@ impl TcpEngine {
         let s = ctrl.sockets.get_mut(&id).ok_or(Errno::EBADF)?;
         if s.listening && shut_rd {
             s.shutdown_rd = true;
+            let syn_children = std::mem::take(&mut s.syn_children);
+            drop(ctrl);
+            for child in syn_children {
+                self.lock_shard(child.shard as usize).abort_with_rst(
+                    child,
+                    now_us,
+                    sink,
+                    &mut actions,
+                );
+            }
             actions.push_wake(sock.wait_token(), Readiness::IN | Readiness::HUP);
             return Ok(actions);
         }
         Err(net_errno::ENOTCONN)
+    }
+
+    /// Clean up a failed `connect()` on a control socket: free the promoted shard slot,
+    /// release any bound local port, and reset the control socket back to unconnected so
+    /// subsequent `bind()` / `connect()` calls succeed.
+    pub fn disconnect_failed_connect(&self, sock: TcpSocketId) -> Option<ConnHandle> {
+        let TcpSocketId::Control(id) = sock else {
+            return None;
+        };
+        let promoted = {
+            let mut ctrl = self.control.write().unwrap();
+            let (h, bound_ip, bound_port) = {
+                let s = ctrl.sockets.get_mut(&id)?;
+                let h = s.promoted.take()?;
+                let bip = s.bound_ip.take();
+                let bp = s.bound_port;
+                s.bound_port = 0;
+                (h, bip, bp)
+            };
+            ctrl.conn_extra_opts.remove(&h);
+            if bound_port != 0
+                && let Some(ip) = bound_ip
+                && let Some(vec) = ctrl
+                    .bound_ports
+                    .get_mut(&(ip.version, ip.bytes, bound_port))
+            {
+                vec.retain(|&x| x != id);
+                if vec.is_empty() {
+                    ctrl.bound_ports.remove(&(ip.version, ip.bytes, bound_port));
+                }
+            }
+            h
+        };
+        self.lock_shard(promoted.shard as usize).free_slot(promoted);
+        Some(promoted)
     }
 
     pub fn close(
@@ -1310,7 +1355,7 @@ impl TcpEngine {
             }
             return r;
         }
-        Readiness::OUT
+        Readiness::OUT | Readiness::HUP
     }
 
     pub fn tcp_info(&self, sock: TcpSocketId, now_us: u64) -> Option<TcpInfo> {
@@ -1678,6 +1723,13 @@ impl TcpEngine {
             /* SO_ERROR */
             {
                 adapter.opts.last_error = shard.take_last_error(h);
+            }
+            if level == IPPROTO_TCP && optname == 2
+            /* TCP_MAXSEG */
+            && let Some(ti) = info
+                && ti.tcpi_snd_mss > 0
+            {
+                adapter.opts.tcp_maxseg = ti.tcpi_snd_mss as i32;
             }
             if level == IPPROTO_TCP && is_tcp_int_sockopt(optname) && out.len() < 4 {
                 let mut tmp = [0u8; 4];

@@ -32,8 +32,13 @@ use crate::tcp::{
     CacheAligned, ConnHandle, DEFAULT_TCP_SHARDS, NetSchemaVersion, SocketAddr, TcpConfig,
     TcpEngine, TcpSocketId, TcpState,
 };
-use crate::udp::{UdpDeliverOutcome, UdpRecvMeta, UdpSendOverrides, UdpSocketId, UdpTable};
-use crate::wire::icmp::{IcmpErrorKind, build_icmp_port_unreach_vec, parse_icmp_from_ip};
+use crate::udp::{
+    UdpDeliverOutcome, UdpQueuedError, UdpRecvMeta, UdpSendOverrides, UdpSocketId, UdpTable,
+};
+use crate::wire::icmp::{
+    ICMPV4_CODE_PORT_UNREACH, ICMPV4_DEST_UNREACH, ICMPV6_CODE_PORT_UNREACH, ICMPV6_DEST_UNREACH,
+    IcmpErrorKind, ParsedIcmpPacket, icmp_packet_len, parse_icmp_from_ip, write_ip_icmp_into,
+};
 use crate::wire::ip::{
     IP_PROTO_ICMP, IP_PROTO_ICMPV6, IP_PROTO_TCP, IP_PROTO_UDP, IpAddrBytes, Ipv4Reassembler,
     flow_hash_from_tuple, parse_ip_packet,
@@ -308,6 +313,10 @@ impl NetStack {
         Ok((h?, actions))
     }
 
+    pub fn tcp_disconnect_failed_connect(&self, sock: TcpSocketId) -> Option<ConnHandle> {
+        self.tcp.disconnect_failed_connect(sock)
+    }
+
     pub fn tcp_send(
         &self,
         sock: TcpSocketId,
@@ -502,6 +511,15 @@ impl NetStack {
         flags: MsgFlags,
     ) -> Result<(usize, SocketAddr, MsgFlags, UdpRecvMeta), Errno> {
         self.udp.lock().unwrap().recvfrom_with_meta(id, dst, flags)
+    }
+
+    pub fn udp_recv_errqueue(
+        &self,
+        id: UdpSocketId,
+        dst: &mut [u8],
+        flags: MsgFlags,
+    ) -> Result<(usize, UdpQueuedError, MsgFlags), Errno> {
+        self.udp.lock().unwrap().recv_errqueue(id, dst, flags)
     }
 
     pub fn udp_last_rx_timestamp_us(&self, id: UdpSocketId) -> Result<Option<u64>, Errno> {
@@ -1131,12 +1149,23 @@ impl NetStack {
                     && !dgram.dst_ip.is_non_unicast()
                     && !dgram.src_ip.is_non_unicast()
                 {
-                    let err_pkt = build_icmp_port_unreach_vec(
-                        &dgram.dst_ip,
-                        &dgram.src_ip,
-                        full_frame,
-                        self.config.checksum,
-                    );
+                    // Quote up to 548 bytes for ICMPv4 (RFC 1812) and 1232 bytes for ICMPv6
+                    // (RFC 4443) so `IP_RECVERR` / `IPV6_RECVERR` delivers the original payload.
+                    let (icmp_type, icmp_code, max_quote) = if dgram.dst_ip.version == 4 {
+                        (
+                            ICMPV4_DEST_UNREACH,
+                            ICMPV4_CODE_PORT_UNREACH,
+                            548usize.min(full_frame.len()),
+                        )
+                    } else {
+                        (
+                            ICMPV6_DEST_UNREACH,
+                            ICMPV6_CODE_PORT_UNREACH,
+                            1232usize.min(full_frame.len()),
+                        )
+                    };
+                    let quote = &full_frame[..max_quote];
+                    let total = icmp_packet_len(dgram.dst_ip.version, quote.len());
                     let mut nic_flags = 0u16;
                     if self.config.checksum == ChecksumMode::Offloaded {
                         nic_flags |= NIC_FLAG_TX_CSUM;
@@ -1144,8 +1173,22 @@ impl NetStack {
                     if !from_loopback {
                         nic_flags |= NIC_FLAG_EGRESS;
                     }
-                    let fm = NicFrameMeta::new(nic_flags, 0, err_pkt.len() as u32);
-                    tx_sink.emit_in_place(fm, err_pkt.len(), |b| b.copy_from_slice(&err_pkt));
+                    let fm = NicFrameMeta::new(nic_flags, 0, total as u32);
+                    let csum = self.config.checksum;
+                    tx_sink.emit_in_place(fm, total, |b| {
+                        write_ip_icmp_into(
+                            b,
+                            &dgram.dst_ip,
+                            &dgram.src_ip,
+                            icmp_type,
+                            icmp_code,
+                            [0; 4],
+                            0,
+                            64,
+                            quote,
+                            csum,
+                        );
+                    });
                 }
             }
             IP_PROTO_ICMP | IP_PROTO_ICMPV6 => {
@@ -1158,7 +1201,7 @@ impl NetStack {
                     .unwrap()
                     .on_icmp_packet(&pkt, tx_sink, actions);
                 if let IcmpIngressAction::PropagateError { kind, quoted } = action {
-                    self.propagate_icmp_error(kind, quoted, now_us, tx_sink, actions);
+                    self.propagate_icmp_error(&pkt, kind, quoted, now_us, tx_sink, actions);
                 }
             }
             _ => {}
@@ -1167,6 +1210,7 @@ impl NetStack {
 
     fn propagate_icmp_error(
         &self,
+        pkt: &ParsedIcmpPacket<'_>,
         kind: IcmpErrorKind,
         quoted: crate::wire::icmp::QuotedFlow,
         now_us: u64,
@@ -1209,6 +1253,13 @@ impl NetStack {
                     IcmpErrorKind::PacketTooBig { mtu } => Some(mtu),
                     _ => None,
                 };
+                // Extract the quoted original UDP payload (after quoted IP header + 8-byte UDP hdr).
+                let udp_payload_off = quoted.inner_ip_hdr_len + 8;
+                let quoted_payload = if pkt.payload.len() > udp_payload_off {
+                    &pkt.payload[udp_payload_off..]
+                } else {
+                    &[]
+                };
                 self.udp.lock().unwrap().on_icmp_error(
                     &quoted.inner_src_ip,
                     quoted.inner_src_port,
@@ -1216,6 +1267,10 @@ impl NetStack {
                     quoted.inner_dst_port,
                     errno,
                     new_pmtu,
+                    &pkt.src_ip,
+                    pkt.icmp_type,
+                    pkt.code,
+                    quoted_payload,
                     actions,
                 );
             }

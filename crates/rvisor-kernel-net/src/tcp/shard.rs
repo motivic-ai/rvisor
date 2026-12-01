@@ -2676,6 +2676,29 @@ impl TcpShard {
         }
 
         let mut wake = Readiness::EMPTY;
+        if state == TcpState::SynSent && (shut_rd || shut_wr) {
+            if shut_rd {
+                hot.flags |= HOT_FLAG_SHUT_RD;
+            }
+            if shut_wr {
+                hot.flags |= HOT_FLAG_SHUT_WR | HOT_FLAG_FIN_QUEUED;
+            }
+            hot.state = TcpState::Closed as u8;
+            if meta.last_error == 0 {
+                meta.last_error = net_errno::ECONNRESET.0;
+            }
+            timers = TimersRow::default();
+            self.remove_from_flow_map(&tuple, h);
+            wake |=
+                Readiness::HUP | Readiness::ERR | Readiness::IN | Readiness::OUT | Readiness::RDHUP;
+            hot.encode(self.hot.row_bytes_mut(idx));
+            warm.encode(self.sack_cubic_rack.row_bytes_mut(idx));
+            meta.encode(self.buf_meta.row_bytes_mut(idx));
+            timers.encode(self.timers.row_bytes_mut(idx));
+            opts.encode(self.opts.row_bytes_mut(idx));
+            actions.push_wake(h.wait_token(), wake);
+            return Ok(());
+        }
         if shut_rd {
             hot.flags |= HOT_FLAG_SHUT_RD;
             wake |= Readiness::IN | Readiness::RDHUP;
@@ -2684,12 +2707,6 @@ impl TcpShard {
             hot.flags |= HOT_FLAG_SHUT_WR | HOT_FLAG_FIN_QUEUED;
             wake |= Readiness::OUT;
             match state {
-                TcpState::SynSent => {
-                    hot.state = TcpState::Closed as u8;
-                    timers = TimersRow::default();
-                    self.remove_from_flow_map(&tuple, h);
-                    wake |= Readiness::HUP;
-                }
                 TcpState::Established | TcpState::SynReceived => {
                     // Emit pending TX data + FIN as cwnd/snd_wnd permit!
                     self.emit_pending_for_conn(
@@ -2791,6 +2808,45 @@ impl TcpShard {
         self.shutdown(h, true, true, now_us, sink, actions)
     }
 
+    /// Immediately abort a connection (e.g. a `SYN_RCVD` child on listener shutdown) by sending
+    /// RST and freeing the slot.
+    pub fn abort_with_rst(
+        &mut self,
+        h: ConnHandle,
+        now_us: u64,
+        sink: &mut impl TxFrameSink,
+        actions: &mut DeferredActions,
+    ) {
+        self.observe_clock(now_us);
+        if !self.is_handle_live(h) {
+            return;
+        }
+        let idx = h.index as usize;
+        let tuple = ConnTupleRow::decode(self.tuples.row_bytes(idx));
+        let hot = TcpHotRow::decode(self.hot.row_bytes(idx));
+        if matches!(
+            hot.tcp_state(),
+            TcpState::SynReceived
+                | TcpState::Established
+                | TcpState::FinWait1
+                | TcpState::FinWait2
+                | TcpState::CloseWait
+        ) {
+            self.emit_stateless_rst(
+                &tuple.local_addr(),
+                &tuple.remote_addr(),
+                tuple.local_port,
+                tuple.remote_port,
+                hot.snd_nxt,
+                hot.rcv_nxt,
+                true,
+                sink,
+            );
+        }
+        self.free_slot(h);
+        actions.push_wake(h.wait_token(), Readiness::HUP);
+    }
+
     /// Compute Linux `POLL*` readiness bitmask for `poll` / `epoll` without side effects.
     pub fn poll_readiness(&self, h: ConnHandle) -> Readiness {
         if !self.is_handle_live(h) {
@@ -2807,10 +2863,7 @@ impl TcpShard {
 
         match hot.tcp_state() {
             TcpState::Closed => {
-                mask |= Readiness::HUP;
-                if !self.rx_bufs[idx].is_empty() {
-                    mask |= Readiness::IN;
-                }
+                mask |= Readiness::IN | Readiness::OUT | Readiness::RDHUP | Readiness::HUP;
             }
             TcpState::SynSent | TcpState::SynReceived => {}
             TcpState::Established => {
