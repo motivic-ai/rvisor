@@ -60,8 +60,10 @@ pub enum GpuMigrationBridgeError {
     ManifestMismatch(String),
     /// Migration lease fence expired or was revoked; source GPU proxy has been fenced.
     LeaseFenced,
-    /// Post-freeze manifest/encoding failed AND automatic `abort_and_resume_source`
-    /// rollback also failed; caller must fence/terminate the source sandbox.
+    /// Post-freeze manifest/encoding failed and automatic `abort_and_resume_source`
+    /// rollback also failed, leaving the world stopped with the proxy gate closed;
+    /// the caller fences the proxy gate, which wakes any guest call waiting on it,
+    /// and then terminates the source sandbox.
     RollbackFailed {
         cause: String,
         resume_err: Box<GpuMigrationError>,
@@ -404,8 +406,11 @@ pub struct WardenGpuMigrationBundle {
 ///   acquiring any CUDA lock or pausing the sandbox.
 /// - If finalizing residue or encoding the manifest/payload fails **after**
 ///   `checkpoint_and_freeze` succeeds, this immediately calls
-///   [`GpuMigrationSource::abort_and_resume_source`] so the live source sandbox
-///   is never left stranded frozen.
+///   [`GpuMigrationSource::abort_and_resume_source`]. If that rollback also
+///   fails, this returns [`GpuMigrationBridgeError::RollbackFailed`] with the
+///   world still stopped and the proxy gate closed; the caller fences the proxy
+///   gate, which wakes any guest call waiting on it, and then terminates the
+///   source sandbox.
 #[allow(clippy::too_many_arguments)]
 pub fn capture_gpu_migration_bundle<B: BrokerTransport, D: DirtySource + ?Sized>(
     source: &mut GpuMigrationSource,

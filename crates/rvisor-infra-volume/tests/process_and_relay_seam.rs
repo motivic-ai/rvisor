@@ -23,8 +23,8 @@ use rvisor_infra_volume::{
 use rvisor_protocol::{JobId, LeaderTerm, PlacementEpoch};
 use rvisor_ring::MemfdRegion;
 use rvisor_warden_volume::{
-    BlobReader, BlobUploader, LockKind, LockResult, MountConfig, OpenFlags, RelayVolumeTransport,
-    SharedVolumeMount, VolumeClientError, wire_code,
+    BlobReader, BlobUploader, FileKind, LockKind, LockResult, MountConfig, OpenFlags,
+    RelayVolumeTransport, SharedVolumeMount, VolumeClientError, wire_code,
 };
 use rvisor_worker_pager::{
     PagerClient, PagerConfig, PagerDaemon, SandboxRegistration, SocketVolumeRelayBackend,
@@ -287,6 +287,229 @@ fn warden_volume_mount_through_pager_relay_to_real_volume_process() {
         Err(rvisor_worker_pager::PagerError::Unauthorized(_))
     ));
     drop(c2);
+
+    pager.shutdown();
+}
+
+#[test]
+fn warden_volume_rename_through_pager_relay_to_real_volume_process() {
+    let tmp = TempDir::new("e2e-rename");
+    let blob_dir = tmp.path().join("blobs");
+    let state_dir = tmp.path().join("vol-state");
+    let cache_dir = tmp.path().join("pager-cache");
+    let addr_file = tmp.path().join("volume.addr");
+    let pager_sock = tmp.path().join("pager.sock");
+    fs::create_dir_all(&blob_dir).unwrap();
+
+    // 1. Spawn the REAL `rvisor-infra-volume` binary.
+    let bin = env!("CARGO_BIN_EXE_rvisor-infra-volume");
+    let mut child = Command::new(bin)
+        .args([
+            "--blob-dir",
+            blob_dir.to_str().unwrap(),
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "--addr-file",
+            addr_file.to_str().unwrap(),
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .expect("spawn rvisor-infra-volume");
+
+    let stdout = child.stdout.take().expect("piped stdout");
+    let _guard = ChildGuard(child);
+
+    let mut reader = BufReader::new(stdout);
+    let mut line = String::new();
+    reader.read_line(&mut line).expect("read listening line");
+    let announced = line
+        .trim()
+        .strip_prefix("listening=")
+        .expect("stdout must start with listening=");
+    let vol_addr: SocketAddr = announced.parse().expect("valid SocketAddr");
+
+    let volume_id = 43u64;
+    let mut admin_vol = VolumeClient::connect_tcp(vol_addr).unwrap();
+    let create_resp = admin_vol
+        .call(
+            0,
+            1,
+            VolumeRequest::CreateVolume {
+                volume_id,
+                config: VolumeConfig::default(),
+            },
+        )
+        .unwrap();
+    assert!(matches!(create_resp, VolumeResponse::VolumeCreated { .. }));
+
+    // 2. Start PagerDaemon wired with SocketVolumeRelayBackend -> real volume process.
+    let store = Arc::new(LocalDirStore::open(&blob_dir).unwrap());
+    let pager = PagerDaemon::new(PagerConfig::new(&cache_dir), store)
+        .unwrap()
+        .with_volume_relay(Arc::new(
+            SocketVolumeRelayBackend::parse(&vol_addr.to_string()).unwrap(),
+        ));
+    let job1 = JobId::new(1, 201);
+    let job2 = JobId::new(1, 202);
+    for job in [job1, job2] {
+        pager
+            .register_sandbox(
+                SandboxRegistration::new(job, 5, PlacementEpoch(1))
+                    .with_volume_allowlist(vec![volume_id]),
+            )
+            .unwrap();
+    }
+    pager.bind_unix(&pager_sock).unwrap();
+
+    let make_mount = |job: JobId| {
+        let client = Arc::new(Mutex::new(
+            PagerClient::connect_unix(job, &pager_sock).unwrap(),
+        ));
+        let c_tx = Arc::clone(&client);
+        let transport = RelayVolumeTransport::new(volume_id, move |vid, seq, frame| {
+            let mut c = c_tx.lock().unwrap_or_else(|e| e.into_inner());
+            c.volume_relay_call(vid, seq, frame)
+                .map_err(|e| VolumeClientError::Disconnected(e.to_string()))
+        });
+        assert_eq!(transport.handshake().unwrap(), 1);
+        let blobs = Arc::new(PagerBlobBridge { client });
+        SharedVolumeMount::mount(
+            MountConfig::new(volume_id, job, PlacementEpoch(1)),
+            transport,
+            Arc::clone(&blobs),
+            blobs,
+        )
+        .unwrap()
+    };
+
+    let mount1 = make_mount(job1);
+    let mount2 = make_mount(job2);
+
+    // Case 1: Rename a file within the same directory.
+    let f1 = mount1.create(ROOT_INODE, "a.txt", 0o644, 0, 0).unwrap();
+    let h = mount1.open(f1.inode, OpenFlags::READ_WRITE).unwrap();
+    mount1.write(h, 0, b"hello-same-dir").unwrap();
+    mount1.close(h).unwrap();
+
+    let moved1 = mount1
+        .rename(ROOT_INODE, "a.txt", ROOT_INODE, "b.txt")
+        .unwrap();
+    assert_eq!(moved1.inode, f1.inode);
+    assert_eq!(moved1.parent, ROOT_INODE);
+    assert_eq!(moved1.kind, FileKind::Regular);
+    assert_eq!(moved1.size, b"hello-same-dir".len() as u64);
+
+    let m2_b = mount2.lookup(ROOT_INODE, "b.txt").unwrap();
+    assert_eq!(m2_b.inode, f1.inode);
+    assert_eq!(m2_b.parent, ROOT_INODE);
+    assert!(matches!(
+        mount2.lookup(ROOT_INODE, "a.txt"),
+        Err(VolumeClientError::NotFound(_))
+    ));
+
+    // Case 2: Rename a file across directories.
+    let dir_a = mount1.mkdir(ROOT_INODE, "dir_a", 0o755, 0, 0).unwrap();
+    let dir_b = mount1.mkdir(ROOT_INODE, "dir_b", 0o755, 0, 0).unwrap();
+    let cross = mount1
+        .create(dir_a.inode, "cross.txt", 0o644, 0, 0)
+        .unwrap();
+    let moved2 = mount1
+        .rename(dir_a.inode, "cross.txt", dir_b.inode, "cross_moved.txt")
+        .unwrap();
+    assert_eq!(moved2.inode, cross.inode);
+    assert_eq!(moved2.parent, dir_b.inode);
+    assert_eq!(moved2.kind, FileKind::Regular);
+
+    let m2_cross = mount2.lookup(dir_b.inode, "cross_moved.txt").unwrap();
+    assert_eq!(m2_cross.inode, cross.inode);
+    assert_eq!(m2_cross.parent, dir_b.inode);
+    assert!(matches!(
+        mount2.lookup(dir_a.inode, "cross.txt"),
+        Err(VolumeClientError::NotFound(_))
+    ));
+
+    // Case 3: Rename a file onto an existing file (destination replaced).
+    let src_rep = mount1
+        .create(ROOT_INODE, "src_rep.txt", 0o644, 0, 0)
+        .unwrap();
+    let hs = mount1.open(src_rep.inode, OpenFlags::READ_WRITE).unwrap();
+    mount1.write(hs, 0, b"replacement-bytes").unwrap();
+    mount1.close(hs).unwrap();
+
+    let dst_rep = mount1
+        .create(ROOT_INODE, "dst_rep.txt", 0o644, 0, 0)
+        .unwrap();
+    let hd = mount1.open(dst_rep.inode, OpenFlags::READ_WRITE).unwrap();
+    mount1.write(hd, 0, b"old").unwrap();
+    mount1.close(hd).unwrap();
+
+    let moved3 = mount1
+        .rename(ROOT_INODE, "src_rep.txt", ROOT_INODE, "dst_rep.txt")
+        .unwrap();
+    assert_eq!(moved3.inode, src_rep.inode);
+    assert_eq!(moved3.parent, ROOT_INODE);
+    assert_eq!(moved3.size, b"replacement-bytes".len() as u64);
+
+    let m2_rep = mount2.lookup(ROOT_INODE, "dst_rep.txt").unwrap();
+    assert_eq!(m2_rep.inode, src_rep.inode);
+    assert_eq!(m2_rep.parent, ROOT_INODE);
+    let hr = mount2.open(m2_rep.inode, OpenFlags::READ_ONLY).unwrap();
+    assert_eq!(
+        mount2.read(hr, 0, b"replacement-bytes".len()).unwrap(),
+        b"replacement-bytes"
+    );
+    mount2.close(hr).unwrap();
+    assert!(matches!(
+        mount2.lookup(ROOT_INODE, "src_rep.txt"),
+        Err(VolumeClientError::NotFound(_))
+    ));
+
+    // Case 4: Rename a directory across directories.
+    let sub_dir = mount1.mkdir(dir_a.inode, "sub_dir", 0o755, 0, 0).unwrap();
+    let inside = mount1
+        .create(sub_dir.inode, "inside.txt", 0o644, 0, 0)
+        .unwrap();
+    let moved4 = mount1
+        .rename(dir_a.inode, "sub_dir", dir_b.inode, "sub_moved")
+        .unwrap();
+    assert_eq!(moved4.inode, sub_dir.inode);
+    assert_eq!(moved4.parent, dir_b.inode);
+    assert_eq!(moved4.kind, FileKind::Directory);
+
+    let m2_sub = mount2.lookup(dir_b.inode, "sub_moved").unwrap();
+    assert_eq!(m2_sub.inode, sub_dir.inode);
+    assert_eq!(m2_sub.parent, dir_b.inode);
+    let m2_inside = mount2.lookup(sub_dir.inode, "inside.txt").unwrap();
+    assert_eq!(m2_inside.inode, inside.inode);
+    assert!(matches!(
+        mount2.lookup(dir_a.inode, "sub_dir"),
+        Err(VolumeClientError::NotFound(_))
+    ));
+
+    // Case 5: Rename onto itself (no-op path).
+    let moved5 = mount1
+        .rename(
+            dir_b.inode,
+            "cross_moved.txt",
+            dir_b.inode,
+            "cross_moved.txt",
+        )
+        .unwrap();
+    assert_eq!(moved5.inode, cross.inode);
+    assert_eq!(moved5.parent, dir_b.inode);
+    let m2_self = mount2.lookup(dir_b.inode, "cross_moved.txt").unwrap();
+    assert_eq!(m2_self.inode, cross.inode);
+    assert_eq!(m2_self.parent, dir_b.inode);
+
+    // Case 6: Rename of a missing name returns NotFound without panicking.
+    let missing_err = mount1.rename(ROOT_INODE, "no_such_file.txt", ROOT_INODE, "never.txt");
+    assert!(matches!(missing_err, Err(VolumeClientError::NotFound(_))));
+    assert!(matches!(
+        mount2.lookup(ROOT_INODE, "never.txt"),
+        Err(VolumeClientError::NotFound(_))
+    ));
 
     pager.shutdown();
 }
