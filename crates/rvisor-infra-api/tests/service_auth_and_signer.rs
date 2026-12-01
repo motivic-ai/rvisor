@@ -201,6 +201,8 @@ fn pool(service_id: &str, tid: TenantId, auth_mode: ServiceAuthMode) -> IngressT
         balancing_policy: BalancingPolicy::RoundRobin,
         scale_from_zero: true,
         drain_timeout_ms: 1_000,
+        hold_timeout_ms: None,
+        max_held: None,
         replicas: vec![],
         auth_mode,
     }

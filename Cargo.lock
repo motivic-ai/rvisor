@@ -1041,6 +1041,8 @@ dependencies = [
  "rvisor-blob",
  "rvisor-protocol",
  "rvisor-ring",
+ "rvisor-warden-gpu",
+ "signal-hook",
 ]
 
 [[package]]
@@ -1518,6 +1520,7 @@ dependencies = [
  "rvisor-kernel-core",
  "rvisor-protocol",
  "rvisor-warden-gpu",
+ "signal-hook",
 ]
 
 [[package]]

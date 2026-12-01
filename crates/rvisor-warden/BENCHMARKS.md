@@ -2469,3 +2469,105 @@ trial 3: native=34346.5 ms | runsc=31197.9 ms | rvisor=16244.2 ms
    - `sendmmsg(2)` in `rvisor-kernel-sys/src/sys/sendmmsg.rs` (x86_64 `307`, arm64 `269`, landed on `main` via `#1090`; glibc 2.39 uses `sendmmsg` for parallel `A` + `AAAA` DNS queries without falling back to `sendto`, with regression coverage added in `socket_syscalls.rs`).
    - Added `ExtentFsBacking::usage()` in `rvisor-kernel-fs/src/extentfs.rs` (reporting 256 MiB / 65,536 inodes free, matching unlimited `TmpFs`, so `statfs` does not report 0 free blocks to `apt-get`).
 4. **Not measured on this host:** `runsc --network=sandbox` (requires privileged/netns setup; only `--network=host` was measured), `runsc --platform=kvm`, `rvisor --platform=kvm`, bare-metal Linux, `arm64`, and an idle host.
+
+---
+
+## Process creation: fork + execve + exit + wait4 by backend (`process_churn`, issues 1416 and 1483)
+
+Measures guest process creation (`fork` + `execve` + `exit` + `wait4`) by running the static musl BusyBox loop `i=0; while [ $i -lt N ]; do /bin/true; i=$((i+1)); done` for `N ∈ {0, 200, 800}` in a minimal BusyBox root across four columns in the same invocation: native Linux (`unshare -Ur --root=<root>`) and `rvisor-warden --rootfs <root> --run /bin/sh` on `systrap`, `ptrace`, and `kvm`. Each `(column, N)` runs 1 warm-up followed by 5 timed runs (interleaved across columns per run, fresh process per run). The per-iteration slope is `(median(800) - median(0)) / 800` in microseconds; `N = 0` is also reported separately as start-up time.
+
+- **Command:** `cargo xtask fixtures --arch x86_64`, then `cargo bench -p rvisor-warden --bench process_churn` run three times back to back
+- **Commit:** base commit `0ddf0b1fba16fcb4b2f4ed5c43843d7a56f674ce` (the `process_churn` bench target itself was not yet committed at `0ddf0b1fba16fcb4b2f4ed5c43843d7a56f674ce`; no product code under `src/` differed from that commit)
+- **Toolchain & build profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `cargo 1.100.0 (3acc79c0c 2026-11-05)`, `bench` profile (`optimized`, `rvisor-warden v1` built alongside the bench target)
+- **Machine:** Intel(R) Xeon(R) 6975P-C (192 logical CPUs, `x86_64`, 64-byte cache lines, 4 KiB pages), 371 GiB RAM, Amazon EC2 `c8i.48xlarge` virtual machine (`hypervisor` CPU flag, nested `/dev/kvm` enabled), Linux `7.0.0-1017-aws`
+- **Host load:** shared machine; 1-minute load average `7.77` before run 1 and `3.41` after run 3
+- **Exit status:** `0` for all three runs
+- **Not verified here:** `arm64`, bare-metal Linux (non-nested KVM), and an unshared/idle host.
+
+### Three-Run Slope Summary (`(median(800) - median(0)) / 800`, us/iter)
+
+| Column | Run 1 (us/iter) | Run 2 (us/iter) | Run 3 (us/iter) | Median (us/iter) | Min..Max (us/iter) | Spread (max - min) |
+|---|---:|---:|---:|---:|---:|---:|
+| `native` | `300.8` | `276.9` | `272.7` | `276.9` | `272.7..300.8` | `28.1` |
+| `systrap` | `3473.7` | `3724.7` | `3310.1` | `3473.7` | `3310.1..3724.7` | `414.6` |
+| `ptrace` | `3462.6` | `3500.1` | `3470.4` | `3470.4` | `3462.6..3500.1` | `37.5` |
+| `kvm` | `4373.6` | `4511.7` | `4355.2` | `4373.6` | `4355.2..4511.7` | `156.5` |
+
+### Raw Output (Run 1 of 3)
+
+```text
+=== process_churn: BusyBox fork + execve + exit + wait4 ===
+workload:       /bin/sh -c 'i=0; while [ $i -lt N ]; do /bin/true; i=$((i+1)); done'
+iters:          0, 200, 800  (warmup=1, runs=5)
+warden_version: rvisor-warden v1
+build_profile:  bench/release (optimised)
+arch:           x86_64
+kernel:         7.0.0-1017-aws
+cpu:            Intel(R) Xeon(R) 6975P-C
+logical_cpus:   192
+virtualization: yes (hypervisor flag; Amazon EC2 c8i.48xlarge)
+loadavg_1m:     before=7.77 after=6.53
+backends:       native, systrap, ptrace, kvm
+
+| Metric | native | systrap | ptrace | kvm |
+|---|---:|---:|---:|---:|
+| Start-up (N=0), ms | 1.41 (1.30..1.44) | 8.70 (7.92..9.05) | 7.49 (7.21..7.62) | 36.14 (34.05..39.93) |
+| Wall time (N=200), ms | 62.76 (57.87..67.96) | 682.56 (634.73..702.69) | 711.58 (684.82..1121.90) | 904.89 (889.81..919.27) |
+| Wall time (N=800), ms | 242.01 (219.19..243.43) | 2787.63 (2544.22..3059.26) | 2777.61 (2710.54..3051.26) | 3535.00 (3468.17..3661.95) |
+| Slope (0..800), us/iter | 300.8 | 3473.7 | 3462.6 | 4373.6 |
+| Slope ratio vs native | 1.00x | 11.55x | 11.51x | 14.54x |
+```
+
+### Raw Output (Run 2 of 3)
+
+```text
+=== process_churn: BusyBox fork + execve + exit + wait4 ===
+workload:       /bin/sh -c 'i=0; while [ $i -lt N ]; do /bin/true; i=$((i+1)); done'
+iters:          0, 200, 800  (warmup=1, runs=5)
+warden_version: rvisor-warden v1
+build_profile:  bench/release (optimised)
+arch:           x86_64
+kernel:         7.0.0-1017-aws
+cpu:            Intel(R) Xeon(R) 6975P-C
+logical_cpus:   192
+virtualization: yes (hypervisor flag; Amazon EC2 c8i.48xlarge)
+loadavg_1m:     before=6.53 after=4.20
+backends:       native, systrap, ptrace, kvm
+
+| Metric | native | systrap | ptrace | kvm |
+|---|---:|---:|---:|---:|
+| Start-up (N=0), ms | 1.37 (1.22..1.52) | 8.67 (8.19..10.04) | 7.54 (6.79..8.11) | 32.72 (26.13..35.23) |
+| Wall time (N=200), ms | 59.34 (58.71..63.92) | 743.84 (690.77..755.58) | 693.28 (685.98..703.96) | 900.17 (889.63..936.86) |
+| Wall time (N=800), ms | 222.86 (214.83..228.88) | 2988.44 (2809.32..3195.78) | 2807.60 (2697.62..2840.48) | 3642.09 (3366.70..3675.05) |
+| Slope (0..800), us/iter | 276.9 | 3724.7 | 3500.1 | 4511.7 |
+| Slope ratio vs native | 1.00x | 13.45x | 12.64x | 16.30x |
+```
+
+### Raw Output (Run 3 of 3)
+
+```text
+=== process_churn: BusyBox fork + execve + exit + wait4 ===
+workload:       /bin/sh -c 'i=0; while [ $i -lt N ]; do /bin/true; i=$((i+1)); done'
+iters:          0, 200, 800  (warmup=1, runs=5)
+warden_version: rvisor-warden v1
+build_profile:  bench/release (optimised)
+arch:           x86_64
+kernel:         7.0.0-1017-aws
+cpu:            Intel(R) Xeon(R) 6975P-C
+logical_cpus:   192
+virtualization: yes (hypervisor flag; Amazon EC2 c8i.48xlarge)
+loadavg_1m:     before=4.20 after=3.41
+backends:       native, systrap, ptrace, kvm
+
+| Metric | native | systrap | ptrace | kvm |
+|---|---:|---:|---:|---:|
+| Start-up (N=0), ms | 1.32 (1.11..1.48) | 8.23 (7.16..10.16) | 7.90 (7.45..8.08) | 32.39 (27.93..35.57) |
+| Wall time (N=200), ms | 57.45 (56.39..67.56) | 658.50 (632.65..947.12) | 686.69 (679.07..712.27) | 925.06 (873.54..935.70) |
+| Wall time (N=800), ms | 219.49 (211.04..242.03) | 2656.33 (2456.91..2846.45) | 2784.22 (2765.55..3112.21) | 3516.55 (3482.67..3682.88) |
+| Slope (0..800), us/iter | 272.7 | 3310.1 | 3470.4 | 4355.2 |
+| Slope ratio vs native | 1.00x | 12.14x | 12.73x | 15.97x |
+```
+
+### What was decided
+
+Nothing. This section records the committed baseline against which subsequent changes for issues #1416 and #1483 will be measured. The measurement host is a shared Amazon EC2 virtual machine (`c8i.48xlarge`) with nested virtualisation, so the `kvm` column is not a bare-metal number and run-to-run spread on all columns is as measured above.

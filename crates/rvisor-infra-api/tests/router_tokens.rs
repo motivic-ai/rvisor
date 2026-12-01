@@ -115,6 +115,8 @@ fn pool(service_id: &str, tid: TenantId) -> IngressTarget {
         balancing_policy: BalancingPolicy::RoundRobin,
         scale_from_zero: false,
         drain_timeout_ms: 1_000,
+        hold_timeout_ms: None,
+        max_held: None,
         replicas: Vec::new(),
         auth_mode: ServiceAuthMode::BearerToken,
     }

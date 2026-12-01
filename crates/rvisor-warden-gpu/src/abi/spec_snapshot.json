@@ -105,6 +105,14 @@
     "615.78.08": 16646402,
     "620.70.10": 16646402
    },
+   "NV2080_CTRL_CMD_BUS_GET_PCIE_CPL_ATOMICS_CAPS": {
+    "550.54.15": null,
+    "570.133.07": 545265712,
+    "580.196.11": 545265712,
+    "595.112.13": 545265712,
+    "615.78.08": 545265712,
+    "620.70.10": 545265712
+   },
    "NV2080_CTRL_CMD_BUS_GET_PCI_INFO_V2": {
     "550.54.15": null,
     "570.133.07": null,
@@ -128,6 +136,14 @@
     "595.112.13": null,
     "615.78.08": null,
     "620.70.10": null
+   },
+   "NV2080_CTRL_CMD_ECC_GET_REPAIR_STATUS": {
+    "550.54.15": null,
+    "570.133.07": null,
+    "580.196.11": 545272836,
+    "595.112.13": 545272836,
+    "615.78.08": 545272836,
+    "620.70.10": 545272836
    },
    "NV2080_CTRL_CMD_ECC_GET_UNREPAIRABLE_MEMORY_FLAG": {
     "550.54.15": null,
@@ -233,6 +249,14 @@
     "615.78.08": 545271951,
     "620.70.10": 545271951
    },
+   "NV2080_CTRL_CMD_NVLINK_GET_PLATFORM_INFO": {
+    "550.54.15": null,
+    "570.133.07": 545271939,
+    "580.196.11": 545271939,
+    "595.112.13": 545271939,
+    "615.78.08": 545271939,
+    "620.70.10": 545271939
+   },
    "NV2080_CTRL_CMD_NVLINK_GET_REMAP_TABLE_INFO_V2": {
     "550.54.15": null,
     "570.133.07": null,
@@ -264,6 +288,14 @@
     "595.112.13": 545271953,
     "615.78.08": 545271953,
     "620.70.10": 545271953
+   },
+   "NV90E7_CTRL_CMD_BBX_GET_TIME_DATA": {
+    "550.54.15": null,
+    "570.133.07": null,
+    "580.196.11": null,
+    "595.112.13": 2431058178,
+    "615.78.08": 2431058178,
+    "620.70.10": 2431058178
    },
    "NV_CONF_COMPUTE_CTRL_CMD_GPU_GET_KEY_ROTATION_STATE": {
     "550.54.15": null,
@@ -722,6 +754,61 @@
     },
     "variant_count": 2
    },
+   "NV2080_CTRL_CMD_BUS_GET_PCIE_CPL_ATOMICS_CAPS_PARAMS": {
+    "by_tag": {
+     "550.54.15": null,
+     "570.133.07": {
+      "align": 4,
+      "size": 4
+     },
+     "580.196.11": {
+      "align": 4,
+      "size": 4
+     },
+     "595.112.13": {
+      "align": 4,
+      "size": 4
+     },
+     "615.78.08": {
+      "align": 4,
+      "size": 4
+     },
+     "620.70.10": {
+      "align": 4,
+      "size": 4
+     }
+    },
+    "variant_count": 2
+   },
+   "NV2080_CTRL_CMD_BUS_GET_PCIE_REQ_ATOMICS_CAPS_PARAMS": {
+    "by_tag": {
+     "550.54.15": {
+      "align": 4,
+      "size": 4
+     },
+     "570.133.07": {
+      "align": 4,
+      "size": 12
+     },
+     "580.196.11": {
+      "align": 4,
+      "size": 12
+     },
+     "595.112.13": {
+      "align": 4,
+      "size": 12
+     },
+     "615.78.08": {
+      "align": 4,
+      "size": 12
+     },
+     "620.70.10": {
+      "align": 4,
+      "size": 12
+     }
+    },
+    "variant_count": 2
+   },
    "NV2080_CTRL_CMD_BUS_GET_PCIE_SUPPORTED_GPU_ATOMICS_PARAMS": {
     "by_tag": {
      "550.54.15": {
@@ -907,6 +994,29 @@
      "595.112.13": null,
      "615.78.08": null,
      "620.70.10": null
+    },
+    "variant_count": 2
+   },
+   "NV2080_CTRL_ECC_GET_REPAIR_STATUS_PARAMS": {
+    "by_tag": {
+     "550.54.15": null,
+     "570.133.07": null,
+     "580.196.11": {
+      "align": 1,
+      "size": 2
+     },
+     "595.112.13": {
+      "align": 1,
+      "size": 2
+     },
+     "615.78.08": {
+      "align": 1,
+      "size": 2
+     },
+     "620.70.10": {
+      "align": 1,
+      "size": 2
+     }
     },
     "variant_count": 2
    },
@@ -1560,6 +1670,32 @@
     },
     "variant_count": 4
    },
+   "NV2080_CTRL_NVLINK_GET_PLATFORM_INFO_PARAMS": {
+    "by_tag": {
+     "550.54.15": null,
+     "570.133.07": {
+      "align": 1,
+      "size": 37
+     },
+     "580.196.11": {
+      "align": 1,
+      "size": 39
+     },
+     "595.112.13": {
+      "align": 1,
+      "size": 39
+     },
+     "615.78.08": {
+      "align": 1,
+      "size": 39
+     },
+     "620.70.10": {
+      "align": 1,
+      "size": 40
+     }
+    },
+    "variant_count": 4
+   },
    "NV2080_CTRL_NVLINK_GET_REMAP_TABLE_INFO_V2_PARAMS": {
     "by_tag": {
      "550.54.15": null,
@@ -1752,6 +1888,26 @@
      "620.70.10": {
       "align": 8,
       "size": 8
+     }
+    },
+    "variant_count": 2
+   },
+   "NV90E7_CTRL_BBX_GET_TIME_DATA_PARAMS": {
+    "by_tag": {
+     "550.54.15": null,
+     "570.133.07": null,
+     "580.196.11": null,
+     "595.112.13": {
+      "align": 4,
+      "size": 20
+     },
+     "615.78.08": {
+      "align": 4,
+      "size": 20
+     },
+     "620.70.10": {
+      "align": 4,
+      "size": 20
      }
     },
     "variant_count": 2
@@ -2355,6 +2511,7 @@
     "AMPERE_DMA_COPY_A": 50869,
     "AMPERE_DMA_COPY_B": 51125,
     "AMPERE_SMC_EXEC_PARTITION_REF": 50744,
+    "AMPERE_SMC_MONITOR_SESSION": 50752,
     "AMPERE_SMC_PARTITION_REF": 50743,
     "FERMI_CONTEXT_SHARE_A": 36967,
     "FERMI_TWOD_A": 36909,
@@ -2375,6 +2532,7 @@
     "NV0000_CTRL_CMD_CLIENT_GET_ADDR_SPACE_TYPE": 3329,
     "NV0000_CTRL_CMD_CLIENT_SET_INHERITED_SHARE_POLICY": 3332,
     "NV0000_CTRL_CMD_EVENT_SET_NOTIFICATION": 1281,
+    "NV0000_CTRL_CMD_GPUACCT_GET_ACCOUNTING_STATE": 2818,
     "NV0000_CTRL_CMD_GPU_ASYNC_ATTACH_ID": 649,
     "NV0000_CTRL_CMD_GPU_ATTACH_IDS": 533,
     "NV0000_CTRL_CMD_GPU_DETACH_IDS": 534,
@@ -2453,6 +2611,7 @@
     "NV01_ROOT": 0,
     "NV01_ROOT_CLIENT": 65,
     "NV01_ROOT_NON_PRIV": 1,
+    "NV04_DISPLAY_COMMON": 115,
     "NV2080_CTRL_BUS_INFO_INDEX_BUS_NUMBER": 15,
     "NV2080_CTRL_BUS_INFO_INDEX_DEVICE_NUMBER": 16,
     "NV2080_CTRL_BUS_INFO_INDEX_DOMAIN_NUMBER": 44,
@@ -2461,10 +2620,13 @@
     "NV2080_CTRL_CMD_BUS_GET_C2C_INFO": 545265707,
     "NV2080_CTRL_CMD_BUS_GET_INFO": 545265666,
     "NV2080_CTRL_CMD_BUS_GET_INFO_V2": 545265699,
+    "NV2080_CTRL_CMD_BUS_GET_PCIE_REQ_ATOMICS_CAPS": 545265705,
     "NV2080_CTRL_CMD_BUS_GET_PCIE_SUPPORTED_GPU_ATOMICS": 545265706,
     "NV2080_CTRL_CMD_BUS_GET_PCI_BAR_INFO": 545265667,
     "NV2080_CTRL_CMD_BUS_GET_PCI_INFO": 545265665,
+    "NV2080_CTRL_CMD_BUS_GET_PEX_COUNTERS": 545265683,
     "NV2080_CTRL_CMD_BUS_GET_PEX_LANE_COUNTERS": 545265686,
+    "NV2080_CTRL_CMD_BUS_GET_PEX_UTIL_COUNTERS": 545265689,
     "NV2080_CTRL_CMD_CE_GET_ALL_CAPS": 545270282,
     "NV2080_CTRL_CMD_CE_GET_CAPS_V2": 545270275,
     "NV2080_CTRL_CMD_CE_GET_CE_PCE_MASK": 545270274,
@@ -2477,6 +2639,7 @@
     "NV2080_CTRL_CMD_FB_GET_FS_INFO": 545264454,
     "NV2080_CTRL_CMD_FB_GET_GPU_CACHE_INFO": 545264405,
     "NV2080_CTRL_CMD_FB_GET_INFO_V2": 545264387,
+    "NV2080_CTRL_CMD_FB_GET_OFFLINED_PAGES": 545264418,
     "NV2080_CTRL_CMD_FB_GET_REMAPPED_ROWS": 545264452,
     "NV2080_CTRL_CMD_FB_GET_ROW_REMAPPER_HISTOGRAM": 545264455,
     "NV2080_CTRL_CMD_FB_GET_SEMAPHORE_SURFACE_LAYOUT": 545264466,
@@ -2488,6 +2651,7 @@
     "NV2080_CTRL_CMD_GPU_DESCRIBE_PARTITIONS": 545259909,
     "NV2080_CTRL_CMD_GPU_EXEC_REG_OPS": 545259810,
     "NV2080_CTRL_CMD_GPU_GET_ACTIVE_PARTITION_IDS": 545259915,
+    "NV2080_CTRL_CMD_GPU_GET_CHIP_DETAILS": 545259940,
     "NV2080_CTRL_CMD_GPU_GET_COMPUTE_POLICY_CONFIG": 545259925,
     "NV2080_CTRL_CMD_GPU_GET_DRAIN_AND_RESET_STATUS": 545259950,
     "NV2080_CTRL_CMD_GPU_GET_ENCODER_CAPACITY": 545259884,
@@ -2542,6 +2706,8 @@
     "NV2080_CTRL_CMD_TIMER_GET_GPU_CPU_TIME_CORRELATION_INFO": 545260550,
     "NV2080_CTRL_CMD_TIMER_GET_TIME": 545260547,
     "NV2080_CTRL_CMD_TIMER_SET_GR_TICK_FREQ": 545260551,
+    "NV2080_CTRL_GPU_GET_NVENC_SW_SESSION_STATS": 545259885,
+    "NV2080_CTRL_GPU_GET_NVFBC_SW_SESSION_STATS": 545259899,
     "NV2081_BINAPI": 8321,
     "NV208F_CTRL_CMD_GPU_VERIFY_INFOROM": 546246917,
     "NV20_SUBDEVICE_0": 8320,
@@ -2566,6 +2732,7 @@
     "NV906F_CTRL_CMD_RESET_CHANNEL": 2423193858,
     "NV906F_CTRL_GET_CLASS_ENGINEID": 2423193857,
     "NV90E6_CTRL_CMD_MASTER_GET_VIRTUAL_FUNCTION_ERROR_CONT_INTR_MASK": 2430992642,
+    "NV90E7_CTRL_CMD_BBX_GET_LAST_FLUSH_TIME": 2431058195,
     "NVA06C_CTRL_CMD_GET_TIMESLICE": 2691432708,
     "NVA06C_CTRL_CMD_GPFIFO_SCHEDULE": 2691432705,
     "NVA06C_CTRL_CMD_PREEMPT": 2691432709,
@@ -2772,6 +2939,26 @@
      "domain": "non_uvm",
      "is_union": false,
      "size": 8
+    },
+    "NV0000_CTRL_GPUACCT_GET_ACCOUNTING_STATE_PARAMS": {
+     "align": 4,
+     "audit": {
+      "flagged_fields": [],
+      "has_fd_field": false,
+      "has_flexible_array": false,
+      "has_gpu_uuid": false,
+      "has_nvp64": false,
+      "has_pointer": false,
+      "has_unresolved_record": false,
+      "identity_fields": [
+       "gpuId"
+      ],
+      "is_simple_safe": true
+     },
+     "codegen": false,
+     "domain": "non_uvm",
+     "is_union": false,
+     "size": 12
     },
     "NV0000_CTRL_GPU_ACTIVE_DEVICE": {
      "align": 4,
@@ -6402,6 +6589,42 @@
      "is_union": false,
      "size": 16
     },
+    "NV2080_CTRL_BUS_GET_PEX_COUNTERS_PARAMS": {
+     "align": 4,
+     "audit": {
+      "flagged_fields": [],
+      "has_fd_field": false,
+      "has_flexible_array": false,
+      "has_gpu_uuid": false,
+      "has_nvp64": false,
+      "has_pointer": false,
+      "has_unresolved_record": false,
+      "identity_fields": [],
+      "is_simple_safe": true
+     },
+     "codegen": false,
+     "domain": "non_uvm",
+     "is_union": false,
+     "size": 76
+    },
+    "NV2080_CTRL_BUS_GET_PEX_UTIL_COUNTERS_PARAMS": {
+     "align": 4,
+     "audit": {
+      "flagged_fields": [],
+      "has_fd_field": false,
+      "has_flexible_array": false,
+      "has_gpu_uuid": false,
+      "has_nvp64": false,
+      "has_pointer": false,
+      "has_unresolved_record": false,
+      "identity_fields": [],
+      "is_simple_safe": true
+     },
+     "codegen": false,
+     "domain": "non_uvm",
+     "is_union": false,
+     "size": 32
+    },
     "NV2080_CTRL_CE_GET_ALL_CAPS_PARAMS": {
      "align": 8,
      "audit": {
@@ -6473,6 +6696,24 @@
      "domain": "non_uvm",
      "is_union": false,
      "size": 28
+    },
+    "NV2080_CTRL_CMD_BUS_GET_PCIE_REQ_ATOMICS_CAPS_PARAMS": {
+     "align": 4,
+     "audit": {
+      "flagged_fields": [],
+      "has_fd_field": false,
+      "has_flexible_array": false,
+      "has_gpu_uuid": false,
+      "has_nvp64": false,
+      "has_pointer": false,
+      "has_unresolved_record": false,
+      "identity_fields": [],
+      "is_simple_safe": true
+     },
+     "codegen": false,
+     "domain": "non_uvm",
+     "is_union": false,
+     "size": 4
     },
     "NV2080_CTRL_CMD_BUS_GET_PCIE_SUPPORTED_GPU_ATOMICS_PARAMS": {
      "align": 4,
@@ -6897,6 +7138,24 @@
      "is_union": false,
      "size": 444
     },
+    "NV2080_CTRL_FB_GET_OFFLINED_PAGES_PARAMS": {
+     "align": 8,
+     "audit": {
+      "flagged_fields": [],
+      "has_fd_field": false,
+      "has_flexible_array": false,
+      "has_gpu_uuid": false,
+      "has_nvp64": false,
+      "has_pointer": false,
+      "has_unresolved_record": false,
+      "identity_fields": [],
+      "is_simple_safe": true
+     },
+     "codegen": false,
+     "domain": "non_uvm",
+     "is_union": false,
+     "size": 2056
+    },
     "NV2080_CTRL_FB_GET_REMAPPED_ROWS_PARAMS": {
      "align": 4,
      "audit": {
@@ -7251,6 +7510,24 @@
      "is_union": false,
      "size": 40
     },
+    "NV2080_CTRL_GPU_GET_CHIP_DETAILS_PARAMS": {
+     "align": 4,
+     "audit": {
+      "flagged_fields": [],
+      "has_fd_field": false,
+      "has_flexible_array": false,
+      "has_gpu_uuid": false,
+      "has_nvp64": false,
+      "has_pointer": false,
+      "has_unresolved_record": false,
+      "identity_fields": [],
+      "is_simple_safe": true
+     },
+     "codegen": false,
+     "domain": "non_uvm",
+     "is_union": false,
+     "size": 16
+    },
     "NV2080_CTRL_GPU_GET_COMPUTE_POLICY_CONFIG_PARAMS": {
      "align": 4,
      "audit": {
@@ -7573,6 +7850,42 @@
      ],
      "is_union": false,
      "size": 132
+    },
+    "NV2080_CTRL_GPU_GET_NVENC_SW_SESSION_STATS_PARAMS": {
+     "align": 4,
+     "audit": {
+      "flagged_fields": [],
+      "has_fd_field": false,
+      "has_flexible_array": false,
+      "has_gpu_uuid": false,
+      "has_nvp64": false,
+      "has_pointer": false,
+      "has_unresolved_record": false,
+      "identity_fields": [],
+      "is_simple_safe": true
+     },
+     "codegen": false,
+     "domain": "non_uvm",
+     "is_union": false,
+     "size": 12
+    },
+    "NV2080_CTRL_GPU_GET_NVFBC_SW_SESSION_STATS_PARAMS": {
+     "align": 4,
+     "audit": {
+      "flagged_fields": [],
+      "has_fd_field": false,
+      "has_flexible_array": false,
+      "has_gpu_uuid": false,
+      "has_nvp64": false,
+      "has_pointer": false,
+      "has_unresolved_record": false,
+      "identity_fields": [],
+      "is_simple_safe": true
+     },
+     "codegen": false,
+     "domain": "non_uvm",
+     "is_union": false,
+     "size": 12
     },
     "NV2080_CTRL_GPU_GET_OEM_BOARD_INFO_PARAMS": {
      "align": 4,
@@ -9521,6 +9834,24 @@
      "domain": "non_uvm",
      "is_union": false,
      "size": 8
+    },
+    "NV90E7_CTRL_BBX_GET_LAST_FLUSH_TIME_PARAMS": {
+     "align": 8,
+     "audit": {
+      "flagged_fields": [],
+      "has_fd_field": false,
+      "has_flexible_array": false,
+      "has_gpu_uuid": false,
+      "has_nvp64": false,
+      "has_pointer": false,
+      "has_unresolved_record": false,
+      "identity_fields": [],
+      "is_simple_safe": true
+     },
+     "codegen": false,
+     "domain": "non_uvm",
+     "is_union": false,
+     "size": 16
     },
     "NVA06C_CTRL_GET_TIMESLICE_PARAMS": {
      "align": 8,
@@ -17026,6 +17357,16 @@
       "struct_name": "NV_MEMORY_VIRTUAL_ALLOCATION_PARAMS"
      },
      {
+      "caps": "GRAPHICS",
+      "handler": null,
+      "kind": "Simple",
+      "max_payload": 0,
+      "name": "NV04_DISPLAY_COMMON",
+      "number": 115,
+      "size": 0,
+      "struct_name": null
+     },
+     {
       "caps": "COMPUTE | UTILITY",
       "handler": "RmAllocEventOsEvent",
       "kind": "Custom",
@@ -17898,6 +18239,16 @@
       "struct_name": "NV0000_SYNC_GPU_BOOST_GROUP_INFO_PARAMS"
      },
      {
+      "caps": "GRAPHICS",
+      "handler": null,
+      "kind": "Simple",
+      "max_payload": 12,
+      "name": "NV0000_CTRL_CMD_GPUACCT_GET_ACCOUNTING_STATE",
+      "number": 2818,
+      "size": 12,
+      "struct_name": "NV0000_CTRL_GPUACCT_GET_ACCOUNTING_STATE_PARAMS"
+     },
+     {
       "caps": "COMPUTE | UTILITY",
       "handler": null,
       "kind": "Simple",
@@ -18448,6 +18799,16 @@
       "struct_name": "NV2080_CTRL_GPU_GET_ENCODER_CAPACITY_PARAMS"
      },
      {
+      "caps": "GRAPHICS",
+      "handler": null,
+      "kind": "Simple",
+      "max_payload": 12,
+      "name": "NV2080_CTRL_GPU_GET_NVENC_SW_SESSION_STATS",
+      "number": 545259885,
+      "size": 12,
+      "struct_name": "NV2080_CTRL_GPU_GET_NVENC_SW_SESSION_STATS_PARAMS"
+     },
+     {
       "caps": "COMPUTE | UTILITY",
       "handler": null,
       "kind": "Simple",
@@ -18466,6 +18827,16 @@
       "number": 545259893,
       "size": 1864,
       "struct_name": "NV2080_CTRL_GPU_GET_PARTITIONS_PARAMS"
+     },
+     {
+      "caps": "GRAPHICS",
+      "handler": null,
+      "kind": "Simple",
+      "max_payload": 12,
+      "name": "NV2080_CTRL_GPU_GET_NVFBC_SW_SESSION_STATS",
+      "number": 545259899,
+      "size": 12,
+      "struct_name": "NV2080_CTRL_GPU_GET_NVFBC_SW_SESSION_STATS_PARAMS"
      },
      {
       "caps": "COMPUTE | UTILITY",
@@ -18536,6 +18907,16 @@
       "number": 545259939,
       "size": 48,
       "struct_name": "NV2080_CTRL_CMD_GET_GPU_FABRIC_PROBE_INFO_PARAMS"
+     },
+     {
+      "caps": "GRAPHICS",
+      "handler": null,
+      "kind": "Simple",
+      "max_payload": 16,
+      "name": "NV2080_CTRL_CMD_GPU_GET_CHIP_DETAILS",
+      "number": 545259940,
+      "size": 16,
+      "struct_name": "NV2080_CTRL_GPU_GET_CHIP_DETAILS_PARAMS"
      },
      {
       "caps": "COMPUTE | UTILITY",
@@ -18758,6 +19139,16 @@
       "struct_name": "NV2080_CTRL_CMD_FB_GET_FB_REGION_INFO_PARAMS"
      },
      {
+      "caps": "GRAPHICS",
+      "handler": null,
+      "kind": "Simple",
+      "max_payload": 2056,
+      "name": "NV2080_CTRL_CMD_FB_GET_OFFLINED_PAGES",
+      "number": 545264418,
+      "size": 2056,
+      "struct_name": "NV2080_CTRL_FB_GET_OFFLINED_PAGES_PARAMS"
+     },
+     {
       "caps": "COMPUTE | UTILITY",
       "handler": null,
       "kind": "Simple",
@@ -18848,6 +19239,16 @@
       "struct_name": "NV2080_CTRL_BUS_GET_PCI_BAR_INFO_PARAMS"
      },
      {
+      "caps": "GRAPHICS",
+      "handler": null,
+      "kind": "Simple",
+      "max_payload": 76,
+      "name": "NV2080_CTRL_CMD_BUS_GET_PEX_COUNTERS",
+      "number": 545265683,
+      "size": 76,
+      "struct_name": "NV2080_CTRL_BUS_GET_PEX_COUNTERS_PARAMS"
+     },
+     {
       "caps": "COMPUTE | UTILITY",
       "handler": null,
       "kind": "Simple",
@@ -18858,6 +19259,16 @@
       "struct_name": "NV2080_CTRL_CMD_BUS_GET_PEX_LANE_COUNTERS_PARAMS"
      },
      {
+      "caps": "GRAPHICS",
+      "handler": null,
+      "kind": "Simple",
+      "max_payload": 32,
+      "name": "NV2080_CTRL_CMD_BUS_GET_PEX_UTIL_COUNTERS",
+      "number": 545265689,
+      "size": 32,
+      "struct_name": "NV2080_CTRL_BUS_GET_PEX_UTIL_COUNTERS_PARAMS"
+     },
+     {
       "caps": "COMPUTE | UTILITY",
       "handler": null,
       "kind": "Simple",
@@ -18866,6 +19277,16 @@
       "number": 545265699,
       "size": 420,
       "struct_name": "NV2080_CTRL_BUS_GET_INFO_V2_PARAMS"
+     },
+     {
+      "caps": "GRAPHICS",
+      "handler": null,
+      "kind": "Simple",
+      "max_payload": 4,
+      "name": "NV2080_CTRL_CMD_BUS_GET_PCIE_REQ_ATOMICS_CAPS",
+      "number": 545265705,
+      "size": 4,
+      "struct_name": "NV2080_CTRL_CMD_BUS_GET_PCIE_REQ_ATOMICS_CAPS_PARAMS"
      },
      {
       "caps": "COMPUTE | UTILITY",
@@ -19256,6 +19677,16 @@
       "number": 2430992642,
       "size": 8,
       "struct_name": "NV90E6_CTRL_MASTER_GET_VIRTUAL_FUNCTION_ERROR_CONT_INTR_MASK_PARAMS"
+     },
+     {
+      "caps": "GRAPHICS",
+      "handler": null,
+      "kind": "Simple",
+      "max_payload": 16,
+      "name": "NV90E7_CTRL_CMD_BBX_GET_LAST_FLUSH_TIME",
+      "number": 2431058195,
+      "size": 16,
+      "struct_name": "NV90E7_CTRL_BBX_GET_LAST_FLUSH_TIME_PARAMS"
      },
      {
       "caps": "COMPUTE | UTILITY",
@@ -19792,6 +20223,7 @@
     "AMPERE_DMA_COPY_A": 50869,
     "AMPERE_DMA_COPY_B": 51125,
     "AMPERE_SMC_EXEC_PARTITION_REF": 50744,
+    "AMPERE_SMC_MONITOR_SESSION": 50752,
     "AMPERE_SMC_PARTITION_REF": 50743,
     "BLACKWELL_A": 52631,
     "BLACKWELL_B": 52887,
@@ -19821,6 +20253,7 @@
     "NV0000_CTRL_CMD_CLIENT_GET_ADDR_SPACE_TYPE": 3329,
     "NV0000_CTRL_CMD_CLIENT_SET_INHERITED_SHARE_POLICY": 3332,
     "NV0000_CTRL_CMD_EVENT_SET_NOTIFICATION": 1281,
+    "NV0000_CTRL_CMD_GPUACCT_GET_ACCOUNTING_STATE": 2818,
     "NV0000_CTRL_CMD_GPU_ASYNC_ATTACH_ID": 649,
     "NV0000_CTRL_CMD_GPU_ATTACH_IDS": 533,
     "NV0000_CTRL_CMD_GPU_DETACH_IDS": 534,
@@ -19901,6 +20334,7 @@
     "NV01_ROOT": 0,
     "NV01_ROOT_CLIENT": 65,
     "NV01_ROOT_NON_PRIV": 1,
+    "NV04_DISPLAY_COMMON": 115,
     "NV2080_CTRL_BUS_INFO_INDEX_BUS_NUMBER": 15,
     "NV2080_CTRL_BUS_INFO_INDEX_DEVICE_NUMBER": 16,
     "NV2080_CTRL_BUS_INFO_INDEX_DOMAIN_NUMBER": 44,
@@ -19909,10 +20343,14 @@
     "NV2080_CTRL_CMD_BUS_GET_C2C_INFO": 545265707,
     "NV2080_CTRL_CMD_BUS_GET_INFO": 545265666,
     "NV2080_CTRL_CMD_BUS_GET_INFO_V2": 545265699,
+    "NV2080_CTRL_CMD_BUS_GET_PCIE_CPL_ATOMICS_CAPS": 545265712,
+    "NV2080_CTRL_CMD_BUS_GET_PCIE_REQ_ATOMICS_CAPS": 545265705,
     "NV2080_CTRL_CMD_BUS_GET_PCIE_SUPPORTED_GPU_ATOMICS": 545265706,
     "NV2080_CTRL_CMD_BUS_GET_PCI_BAR_INFO": 545265667,
     "NV2080_CTRL_CMD_BUS_GET_PCI_INFO": 545265665,
+    "NV2080_CTRL_CMD_BUS_GET_PEX_COUNTERS": 545265683,
     "NV2080_CTRL_CMD_BUS_GET_PEX_LANE_COUNTERS": 545265686,
+    "NV2080_CTRL_CMD_BUS_GET_PEX_UTIL_COUNTERS": 545265689,
     "NV2080_CTRL_CMD_CE_GET_ALL_CAPS": 545270282,
     "NV2080_CTRL_CMD_CE_GET_CAPS_V2": 545270275,
     "NV2080_CTRL_CMD_CE_GET_CE_PCE_MASK": 545270274,
@@ -19925,6 +20363,7 @@
     "NV2080_CTRL_CMD_FB_GET_FS_INFO": 545264454,
     "NV2080_CTRL_CMD_FB_GET_GPU_CACHE_INFO": 545264405,
     "NV2080_CTRL_CMD_FB_GET_INFO_V2": 545264387,
+    "NV2080_CTRL_CMD_FB_GET_OFFLINED_PAGES": 545264418,
     "NV2080_CTRL_CMD_FB_GET_REMAPPED_ROWS": 545264452,
     "NV2080_CTRL_CMD_FB_GET_ROW_REMAPPER_HISTOGRAM": 545264455,
     "NV2080_CTRL_CMD_FB_GET_SEMAPHORE_SURFACE_LAYOUT": 545264466,
@@ -19938,6 +20377,7 @@
     "NV2080_CTRL_CMD_GPU_DESCRIBE_PARTITIONS": 545259909,
     "NV2080_CTRL_CMD_GPU_EXEC_REG_OPS": 545259810,
     "NV2080_CTRL_CMD_GPU_GET_ACTIVE_PARTITION_IDS": 545259915,
+    "NV2080_CTRL_CMD_GPU_GET_CHIP_DETAILS": 545259940,
     "NV2080_CTRL_CMD_GPU_GET_COMPUTE_POLICY_CONFIG": 545259925,
     "NV2080_CTRL_CMD_GPU_GET_COMPUTE_PROFILE_CAPACITY": 545260005,
     "NV2080_CTRL_CMD_GPU_GET_DRAIN_AND_RESET_STATUS": 545259950,
@@ -19985,6 +20425,7 @@
     "NV2080_CTRL_CMD_NVLINK_GET_L1_TOGGLE": 545271951,
     "NV2080_CTRL_CMD_NVLINK_GET_NVLINK_CAPS": 545271809,
     "NV2080_CTRL_CMD_NVLINK_GET_NVLINK_STATUS": 545271810,
+    "NV2080_CTRL_CMD_NVLINK_GET_PLATFORM_INFO": 545271939,
     "NV2080_CTRL_CMD_NVLINK_GET_POWER_STATE": 545271822,
     "NV2080_CTRL_CMD_NVLINK_GET_SUPPORTED_COUNTERS": 545271924,
     "NV2080_CTRL_CMD_OS_UNIX_VIDMEM_PERSISTENCE_STATUS": 545275143,
@@ -19998,6 +20439,8 @@
     "NV2080_CTRL_CMD_TIMER_GET_GPU_CPU_TIME_CORRELATION_INFO": 545260550,
     "NV2080_CTRL_CMD_TIMER_GET_TIME": 545260547,
     "NV2080_CTRL_CMD_TIMER_SET_GR_TICK_FREQ": 545260551,
+    "NV2080_CTRL_GPU_GET_NVENC_SW_SESSION_STATS": 545259885,
+    "NV2080_CTRL_GPU_GET_NVFBC_SW_SESSION_STATS": 545259899,
     "NV2081_BINAPI": 8321,
     "NV208F_CTRL_CMD_GPU_VERIFY_INFOROM": 546246917,
     "NV20_SUBDEVICE_0": 8320,
@@ -20022,6 +20465,7 @@
     "NV906F_CTRL_CMD_RESET_CHANNEL": 2423193858,
     "NV906F_CTRL_GET_CLASS_ENGINEID": 2423193857,
     "NV90E6_CTRL_CMD_MASTER_GET_VIRTUAL_FUNCTION_ERROR_CONT_INTR_MASK": 2430992642,
+    "NV90E7_CTRL_CMD_BBX_GET_LAST_FLUSH_TIME": 2431058195,
     "NVA06C_CTRL_CMD_GET_TIMESLICE": 2691432708,
     "NVA06C_CTRL_CMD_GPFIFO_SCHEDULE": 2691432705,
     "NVA06C_CTRL_CMD_PREEMPT": 2691432709,
@@ -20229,6 +20673,26 @@
      "domain": "non_uvm",
      "is_union": false,
      "size": 8
+    },
+    "NV0000_CTRL_GPUACCT_GET_ACCOUNTING_STATE_PARAMS": {
+     "align": 4,
+     "audit": {
+      "flagged_fields": [],
+      "has_fd_field": false,
+      "has_flexible_array": false,
+      "has_gpu_uuid": false,
+      "has_nvp64": false,
+      "has_pointer": false,
+      "has_unresolved_record": false,
+      "identity_fields": [
+       "gpuId"
+      ],
+      "is_simple_safe": true
+     },
+     "codegen": false,
+     "domain": "non_uvm",
+     "is_union": false,
+     "size": 12
     },
     "NV0000_CTRL_GPU_ACTIVE_DEVICE": {
      "align": 4,
@@ -23908,6 +24372,42 @@
      "is_union": false,
      "size": 16
     },
+    "NV2080_CTRL_BUS_GET_PEX_COUNTERS_PARAMS": {
+     "align": 4,
+     "audit": {
+      "flagged_fields": [],
+      "has_fd_field": false,
+      "has_flexible_array": false,
+      "has_gpu_uuid": false,
+      "has_nvp64": false,
+      "has_pointer": false,
+      "has_unresolved_record": false,
+      "identity_fields": [],
+      "is_simple_safe": true
+     },
+     "codegen": false,
+     "domain": "non_uvm",
+     "is_union": false,
+     "size": 76
+    },
+    "NV2080_CTRL_BUS_GET_PEX_UTIL_COUNTERS_PARAMS": {
+     "align": 4,
+     "audit": {
+      "flagged_fields": [],
+      "has_fd_field": false,
+      "has_flexible_array": false,
+      "has_gpu_uuid": false,
+      "has_nvp64": false,
+      "has_pointer": false,
+      "has_unresolved_record": false,
+      "identity_fields": [],
+      "is_simple_safe": true
+     },
+     "codegen": false,
+     "domain": "non_uvm",
+     "is_union": false,
+     "size": 32
+    },
     "NV2080_CTRL_CE_GET_ALL_CAPS_PARAMS": {
      "align": 8,
      "audit": {
@@ -23997,6 +24497,42 @@
      "domain": "non_uvm",
      "is_union": false,
      "size": 28
+    },
+    "NV2080_CTRL_CMD_BUS_GET_PCIE_CPL_ATOMICS_CAPS_PARAMS": {
+     "align": 4,
+     "audit": {
+      "flagged_fields": [],
+      "has_fd_field": false,
+      "has_flexible_array": false,
+      "has_gpu_uuid": false,
+      "has_nvp64": false,
+      "has_pointer": false,
+      "has_unresolved_record": false,
+      "identity_fields": [],
+      "is_simple_safe": true
+     },
+     "codegen": false,
+     "domain": "non_uvm",
+     "is_union": false,
+     "size": 4
+    },
+    "NV2080_CTRL_CMD_BUS_GET_PCIE_REQ_ATOMICS_CAPS_PARAMS": {
+     "align": 4,
+     "audit": {
+      "flagged_fields": [],
+      "has_fd_field": false,
+      "has_flexible_array": false,
+      "has_gpu_uuid": false,
+      "has_nvp64": false,
+      "has_pointer": false,
+      "has_unresolved_record": false,
+      "identity_fields": [],
+      "is_simple_safe": true
+     },
+     "codegen": false,
+     "domain": "non_uvm",
+     "is_union": false,
+     "size": 12
     },
     "NV2080_CTRL_CMD_BUS_GET_PCIE_SUPPORTED_GPU_ATOMICS_PARAMS": {
      "align": 4,
@@ -24421,6 +24957,24 @@
      "is_union": false,
      "size": 460
     },
+    "NV2080_CTRL_FB_GET_OFFLINED_PAGES_PARAMS": {
+     "align": 8,
+     "audit": {
+      "flagged_fields": [],
+      "has_fd_field": false,
+      "has_flexible_array": false,
+      "has_gpu_uuid": false,
+      "has_nvp64": false,
+      "has_pointer": false,
+      "has_unresolved_record": false,
+      "identity_fields": [],
+      "is_simple_safe": true
+     },
+     "codegen": false,
+     "domain": "non_uvm",
+     "is_union": false,
+     "size": 2056
+    },
     "NV2080_CTRL_FB_GET_REMAPPED_ROWS_PARAMS": {
      "align": 4,
      "audit": {
@@ -24793,6 +25347,24 @@
      "is_union": false,
      "size": 40
     },
+    "NV2080_CTRL_GPU_GET_CHIP_DETAILS_PARAMS": {
+     "align": 4,
+     "audit": {
+      "flagged_fields": [],
+      "has_fd_field": false,
+      "has_flexible_array": false,
+      "has_gpu_uuid": false,
+      "has_nvp64": false,
+      "has_pointer": false,
+      "has_unresolved_record": false,
+      "identity_fields": [],
+      "is_simple_safe": true
+     },
+     "codegen": false,
+     "domain": "non_uvm",
+     "is_union": false,
+     "size": 16
+    },
     "NV2080_CTRL_GPU_GET_COMPUTE_POLICY_CONFIG_PARAMS": {
      "align": 4,
      "audit": {
@@ -25133,6 +25705,42 @@
      ],
      "is_union": false,
      "size": 132
+    },
+    "NV2080_CTRL_GPU_GET_NVENC_SW_SESSION_STATS_PARAMS": {
+     "align": 4,
+     "audit": {
+      "flagged_fields": [],
+      "has_fd_field": false,
+      "has_flexible_array": false,
+      "has_gpu_uuid": false,
+      "has_nvp64": false,
+      "has_pointer": false,
+      "has_unresolved_record": false,
+      "identity_fields": [],
+      "is_simple_safe": true
+     },
+     "codegen": false,
+     "domain": "non_uvm",
+     "is_union": false,
+     "size": 12
+    },
+    "NV2080_CTRL_GPU_GET_NVFBC_SW_SESSION_STATS_PARAMS": {
+     "align": 4,
+     "audit": {
+      "flagged_fields": [],
+      "has_fd_field": false,
+      "has_flexible_array": false,
+      "has_gpu_uuid": false,
+      "has_nvp64": false,
+      "has_pointer": false,
+      "has_unresolved_record": false,
+      "identity_fields": [],
+      "is_simple_safe": true
+     },
+     "codegen": false,
+     "domain": "non_uvm",
+     "is_union": false,
+     "size": 12
     },
     "NV2080_CTRL_GPU_GET_OEM_BOARD_INFO_PARAMS": {
      "align": 4,
@@ -26023,6 +26631,24 @@
      "domain": "non_uvm",
      "is_union": false,
      "size": 260
+    },
+    "NV2080_CTRL_NVLINK_GET_PLATFORM_INFO_PARAMS": {
+     "align": 1,
+     "audit": {
+      "flagged_fields": [],
+      "has_fd_field": false,
+      "has_flexible_array": false,
+      "has_gpu_uuid": false,
+      "has_nvp64": false,
+      "has_pointer": false,
+      "has_unresolved_record": false,
+      "identity_fields": [],
+      "is_simple_safe": true
+     },
+     "codegen": false,
+     "domain": "non_uvm",
+     "is_union": false,
+     "size": 37
     },
     "NV2080_CTRL_NVLINK_GET_POWER_STATE_PARAMS": {
      "align": 4,
@@ -27215,6 +27841,24 @@
      "domain": "non_uvm",
      "is_union": false,
      "size": 8
+    },
+    "NV90E7_CTRL_BBX_GET_LAST_FLUSH_TIME_PARAMS": {
+     "align": 8,
+     "audit": {
+      "flagged_fields": [],
+      "has_fd_field": false,
+      "has_flexible_array": false,
+      "has_gpu_uuid": false,
+      "has_nvp64": false,
+      "has_pointer": false,
+      "has_unresolved_record": false,
+      "identity_fields": [],
+      "is_simple_safe": true
+     },
+     "codegen": false,
+     "domain": "non_uvm",
+     "is_union": false,
+     "size": 16
     },
     "NVA06C_CTRL_GET_TIMESLICE_PARAMS": {
      "align": 8,
@@ -34782,6 +35426,16 @@
       "struct_name": "NV_MEMORY_VIRTUAL_ALLOCATION_PARAMS"
      },
      {
+      "caps": "GRAPHICS",
+      "handler": null,
+      "kind": "Simple",
+      "max_payload": 0,
+      "name": "NV04_DISPLAY_COMMON",
+      "number": 115,
+      "size": 0,
+      "struct_name": null
+     },
+     {
       "caps": "COMPUTE | UTILITY",
       "handler": "RmAllocEventOsEvent",
       "kind": "Custom",
@@ -35744,6 +36398,16 @@
       "struct_name": "NV0000_SYNC_GPU_BOOST_GROUP_INFO_PARAMS"
      },
      {
+      "caps": "GRAPHICS",
+      "handler": null,
+      "kind": "Simple",
+      "max_payload": 12,
+      "name": "NV0000_CTRL_CMD_GPUACCT_GET_ACCOUNTING_STATE",
+      "number": 2818,
+      "size": 12,
+      "struct_name": "NV0000_CTRL_GPUACCT_GET_ACCOUNTING_STATE_PARAMS"
+     },
+     {
       "caps": "COMPUTE | UTILITY",
       "handler": null,
       "kind": "Simple",
@@ -36314,6 +36978,16 @@
       "struct_name": "NV2080_CTRL_GPU_GET_ENCODER_CAPACITY_PARAMS"
      },
      {
+      "caps": "GRAPHICS",
+      "handler": null,
+      "kind": "Simple",
+      "max_payload": 12,
+      "name": "NV2080_CTRL_GPU_GET_NVENC_SW_SESSION_STATS",
+      "number": 545259885,
+      "size": 12,
+      "struct_name": "NV2080_CTRL_GPU_GET_NVENC_SW_SESSION_STATS_PARAMS"
+     },
+     {
       "caps": "COMPUTE | UTILITY",
       "handler": null,
       "kind": "Simple",
@@ -36332,6 +37006,16 @@
       "number": 545259893,
       "size": 1864,
       "struct_name": "NV2080_CTRL_GPU_GET_PARTITIONS_PARAMS"
+     },
+     {
+      "caps": "GRAPHICS",
+      "handler": null,
+      "kind": "Simple",
+      "max_payload": 12,
+      "name": "NV2080_CTRL_GPU_GET_NVFBC_SW_SESSION_STATS",
+      "number": 545259899,
+      "size": 12,
+      "struct_name": "NV2080_CTRL_GPU_GET_NVFBC_SW_SESSION_STATS_PARAMS"
      },
      {
       "caps": "COMPUTE | UTILITY",
@@ -36402,6 +37086,16 @@
       "number": 545259939,
       "size": 48,
       "struct_name": "NV2080_CTRL_CMD_GET_GPU_FABRIC_PROBE_INFO_PARAMS"
+     },
+     {
+      "caps": "GRAPHICS",
+      "handler": null,
+      "kind": "Simple",
+      "max_payload": 16,
+      "name": "NV2080_CTRL_CMD_GPU_GET_CHIP_DETAILS",
+      "number": 545259940,
+      "size": 16,
+      "struct_name": "NV2080_CTRL_GPU_GET_CHIP_DETAILS_PARAMS"
      },
      {
       "caps": "COMPUTE | UTILITY",
@@ -36654,6 +37348,16 @@
       "struct_name": "NV2080_CTRL_CMD_FB_GET_FB_REGION_INFO_PARAMS"
      },
      {
+      "caps": "GRAPHICS",
+      "handler": null,
+      "kind": "Simple",
+      "max_payload": 2056,
+      "name": "NV2080_CTRL_CMD_FB_GET_OFFLINED_PAGES",
+      "number": 545264418,
+      "size": 2056,
+      "struct_name": "NV2080_CTRL_FB_GET_OFFLINED_PAGES_PARAMS"
+     },
+     {
       "caps": "COMPUTE | UTILITY",
       "handler": null,
       "kind": "Simple",
@@ -36764,6 +37468,16 @@
       "struct_name": "NV2080_CTRL_BUS_GET_PCI_BAR_INFO_PARAMS"
      },
      {
+      "caps": "GRAPHICS",
+      "handler": null,
+      "kind": "Simple",
+      "max_payload": 76,
+      "name": "NV2080_CTRL_CMD_BUS_GET_PEX_COUNTERS",
+      "number": 545265683,
+      "size": 76,
+      "struct_name": "NV2080_CTRL_BUS_GET_PEX_COUNTERS_PARAMS"
+     },
+     {
       "caps": "COMPUTE | UTILITY",
       "handler": null,
       "kind": "Simple",
@@ -36774,6 +37488,16 @@
       "struct_name": "NV2080_CTRL_CMD_BUS_GET_PEX_LANE_COUNTERS_PARAMS"
      },
      {
+      "caps": "GRAPHICS",
+      "handler": null,
+      "kind": "Simple",
+      "max_payload": 32,
+      "name": "NV2080_CTRL_CMD_BUS_GET_PEX_UTIL_COUNTERS",
+      "number": 545265689,
+      "size": 32,
+      "struct_name": "NV2080_CTRL_BUS_GET_PEX_UTIL_COUNTERS_PARAMS"
+     },
+     {
       "caps": "COMPUTE | UTILITY",
       "handler": null,
       "kind": "Simple",
@@ -36782,6 +37506,16 @@
       "number": 545265699,
       "size": 420,
       "struct_name": "NV2080_CTRL_BUS_GET_INFO_V2_PARAMS"
+     },
+     {
+      "caps": "GRAPHICS",
+      "handler": null,
+      "kind": "Simple",
+      "max_payload": 12,
+      "name": "NV2080_CTRL_CMD_BUS_GET_PCIE_REQ_ATOMICS_CAPS",
+      "number": 545265705,
+      "size": 12,
+      "struct_name": "NV2080_CTRL_CMD_BUS_GET_PCIE_REQ_ATOMICS_CAPS_PARAMS"
      },
      {
       "caps": "COMPUTE | UTILITY",
@@ -36802,6 +37536,16 @@
       "number": 545265707,
       "size": 28,
       "struct_name": "NV2080_CTRL_CMD_BUS_GET_C2C_INFO_PARAMS"
+     },
+     {
+      "caps": "GRAPHICS",
+      "handler": null,
+      "kind": "Simple",
+      "max_payload": 4,
+      "name": "NV2080_CTRL_CMD_BUS_GET_PCIE_CPL_ATOMICS_CAPS",
+      "number": 545265712,
+      "size": 4,
+      "struct_name": "NV2080_CTRL_CMD_BUS_GET_PCIE_CPL_ATOMICS_CAPS_PARAMS"
      },
      {
       "caps": "COMPUTE | UTILITY",
@@ -36972,6 +37716,16 @@
       "number": 545271924,
       "size": 16,
       "struct_name": "NV2080_CTRL_NVLINK_GET_SUPPORTED_COUNTERS_PARAMS"
+     },
+     {
+      "caps": "FABRIC_IMEX | GRAPHICS",
+      "handler": null,
+      "kind": "Simple",
+      "max_payload": 37,
+      "name": "NV2080_CTRL_CMD_NVLINK_GET_PLATFORM_INFO",
+      "number": 545271939,
+      "size": 37,
+      "struct_name": "NV2080_CTRL_NVLINK_GET_PLATFORM_INFO_PARAMS"
      },
      {
       "caps": "COMPUTE | UTILITY",
@@ -37222,6 +37976,16 @@
       "number": 2430992642,
       "size": 8,
       "struct_name": "NV90E6_CTRL_MASTER_GET_VIRTUAL_FUNCTION_ERROR_CONT_INTR_MASK_PARAMS"
+     },
+     {
+      "caps": "GRAPHICS",
+      "handler": null,
+      "kind": "Simple",
+      "max_payload": 16,
+      "name": "NV90E7_CTRL_CMD_BBX_GET_LAST_FLUSH_TIME",
+      "number": 2431058195,
+      "size": 16,
+      "struct_name": "NV90E7_CTRL_BBX_GET_LAST_FLUSH_TIME_PARAMS"
      },
      {
       "caps": "COMPUTE | UTILITY",
@@ -37768,6 +38532,7 @@
     "AMPERE_DMA_COPY_A": 50869,
     "AMPERE_DMA_COPY_B": 51125,
     "AMPERE_SMC_EXEC_PARTITION_REF": 50744,
+    "AMPERE_SMC_MONITOR_SESSION": 50752,
     "AMPERE_SMC_PARTITION_REF": 50743,
     "BLACKWELL_A": 52631,
     "BLACKWELL_B": 52887,
@@ -37797,6 +38562,7 @@
     "NV0000_CTRL_CMD_CLIENT_GET_ADDR_SPACE_TYPE": 3329,
     "NV0000_CTRL_CMD_CLIENT_SET_INHERITED_SHARE_POLICY": 3332,
     "NV0000_CTRL_CMD_EVENT_SET_NOTIFICATION": 1281,
+    "NV0000_CTRL_CMD_GPUACCT_GET_ACCOUNTING_STATE": 2818,
     "NV0000_CTRL_CMD_GPU_ASYNC_ATTACH_ID": 649,
     "NV0000_CTRL_CMD_GPU_ATTACH_IDS": 533,
     "NV0000_CTRL_CMD_GPU_DETACH_IDS": 534,
@@ -37877,6 +38643,7 @@
     "NV01_ROOT": 0,
     "NV01_ROOT_CLIENT": 65,
     "NV01_ROOT_NON_PRIV": 1,
+    "NV04_DISPLAY_COMMON": 115,
     "NV2080_CTRL_BUS_INFO_INDEX_BUS_NUMBER": 15,
     "NV2080_CTRL_BUS_INFO_INDEX_DEVICE_NUMBER": 16,
     "NV2080_CTRL_BUS_INFO_INDEX_DOMAIN_NUMBER": 44,
@@ -37885,16 +38652,21 @@
     "NV2080_CTRL_CMD_BUS_GET_C2C_INFO": 545265707,
     "NV2080_CTRL_CMD_BUS_GET_INFO": 545265666,
     "NV2080_CTRL_CMD_BUS_GET_INFO_V2": 545265699,
+    "NV2080_CTRL_CMD_BUS_GET_PCIE_CPL_ATOMICS_CAPS": 545265712,
+    "NV2080_CTRL_CMD_BUS_GET_PCIE_REQ_ATOMICS_CAPS": 545265705,
     "NV2080_CTRL_CMD_BUS_GET_PCIE_SUPPORTED_GPU_ATOMICS": 545265706,
     "NV2080_CTRL_CMD_BUS_GET_PCI_BAR_INFO": 545265667,
     "NV2080_CTRL_CMD_BUS_GET_PCI_INFO": 545265665,
     "NV2080_CTRL_CMD_BUS_GET_PCI_INFO_V2": 545265724,
+    "NV2080_CTRL_CMD_BUS_GET_PEX_COUNTERS": 545265683,
     "NV2080_CTRL_CMD_BUS_GET_PEX_LANE_COUNTERS": 545265686,
+    "NV2080_CTRL_CMD_BUS_GET_PEX_UTIL_COUNTERS": 545265689,
     "NV2080_CTRL_CMD_CE_GET_ALL_CAPS": 545270282,
     "NV2080_CTRL_CMD_CE_GET_CAPS_V2": 545270275,
     "NV2080_CTRL_CMD_CE_GET_CE_PCE_MASK": 545270274,
     "NV2080_CTRL_CMD_CE_GET_LCE_SHIM_INFO": 545270284,
     "NV2080_CTRL_CMD_ECC_GET_CLIENT_EXPOSED_COUNTERS": 545272832,
+    "NV2080_CTRL_CMD_ECC_GET_REPAIR_STATUS": 545272836,
     "NV2080_CTRL_CMD_ECC_GET_UNREPAIRABLE_MEMORY_FLAG": 545272838,
     "NV2080_CTRL_CMD_ECC_GET_VOLATILE_COUNTS": 545272833,
     "NV2080_CTRL_CMD_EVENT_SET_NOTIFICATION": 545260289,
@@ -37903,6 +38675,7 @@
     "NV2080_CTRL_CMD_FB_GET_FS_INFO": 545264454,
     "NV2080_CTRL_CMD_FB_GET_GPU_CACHE_INFO": 545264405,
     "NV2080_CTRL_CMD_FB_GET_INFO_V2": 545264387,
+    "NV2080_CTRL_CMD_FB_GET_OFFLINED_PAGES": 545264418,
     "NV2080_CTRL_CMD_FB_GET_REMAPPED_ROWS": 545264452,
     "NV2080_CTRL_CMD_FB_GET_ROW_REMAPPER_HISTOGRAM": 545264455,
     "NV2080_CTRL_CMD_FB_GET_SEMAPHORE_SURFACE_LAYOUT": 545264466,
@@ -37916,6 +38689,7 @@
     "NV2080_CTRL_CMD_GPU_DESCRIBE_PARTITIONS": 545259909,
     "NV2080_CTRL_CMD_GPU_EXEC_REG_OPS": 545259810,
     "NV2080_CTRL_CMD_GPU_GET_ACTIVE_PARTITION_IDS": 545259915,
+    "NV2080_CTRL_CMD_GPU_GET_CHIP_DETAILS": 545259940,
     "NV2080_CTRL_CMD_GPU_GET_COMPUTE_POLICY_CONFIG": 545259925,
     "NV2080_CTRL_CMD_GPU_GET_COMPUTE_PROFILE_CAPACITY": 545260005,
     "NV2080_CTRL_CMD_GPU_GET_DRAIN_AND_RESET_STATUS": 545259950,
@@ -37965,6 +38739,7 @@
     "NV2080_CTRL_CMD_NVLINK_GET_L1_TOGGLE": 545271951,
     "NV2080_CTRL_CMD_NVLINK_GET_NVLINK_CAPS": 545271809,
     "NV2080_CTRL_CMD_NVLINK_GET_NVLINK_STATUS": 545271810,
+    "NV2080_CTRL_CMD_NVLINK_GET_PLATFORM_INFO": 545271939,
     "NV2080_CTRL_CMD_NVLINK_GET_POWER_STATE": 545271822,
     "NV2080_CTRL_CMD_NVLINK_GET_SUPPORTED_COUNTERS": 545271924,
     "NV2080_CTRL_CMD_OS_UNIX_VIDMEM_PERSISTENCE_STATUS": 545275143,
@@ -37979,6 +38754,8 @@
     "NV2080_CTRL_CMD_TIMER_GET_GPU_CPU_TIME_CORRELATION_INFO": 545260550,
     "NV2080_CTRL_CMD_TIMER_GET_TIME": 545260547,
     "NV2080_CTRL_CMD_TIMER_SET_GR_TICK_FREQ": 545260551,
+    "NV2080_CTRL_GPU_GET_NVENC_SW_SESSION_STATS": 545259885,
+    "NV2080_CTRL_GPU_GET_NVFBC_SW_SESSION_STATS": 545259899,
     "NV2080_CTRL_NVLINK_GET_FIRMWARE_VERSION_INFO": 545271953,
     "NV2081_BINAPI": 8321,
     "NV208F_CTRL_CMD_GPU_VERIFY_INFOROM": 546246917,
@@ -38004,6 +38781,7 @@
     "NV906F_CTRL_CMD_RESET_CHANNEL": 2423193858,
     "NV906F_CTRL_GET_CLASS_ENGINEID": 2423193857,
     "NV90E6_CTRL_CMD_MASTER_GET_VIRTUAL_FUNCTION_ERROR_CONT_INTR_MASK": 2430992642,
+    "NV90E7_CTRL_CMD_BBX_GET_LAST_FLUSH_TIME": 2431058195,
     "NVA06C_CTRL_CMD_GET_TIMESLICE": 2691432708,
     "NVA06C_CTRL_CMD_GPFIFO_SCHEDULE": 2691432705,
     "NVA06C_CTRL_CMD_PREEMPT": 2691432709,
@@ -38211,6 +38989,26 @@
      "domain": "non_uvm",
      "is_union": false,
      "size": 8
+    },
+    "NV0000_CTRL_GPUACCT_GET_ACCOUNTING_STATE_PARAMS": {
+     "align": 4,
+     "audit": {
+      "flagged_fields": [],
+      "has_fd_field": false,
+      "has_flexible_array": false,
+      "has_gpu_uuid": false,
+      "has_nvp64": false,
+      "has_pointer": false,
+      "has_unresolved_record": false,
+      "identity_fields": [
+       "gpuId"
+      ],
+      "is_simple_safe": true
+     },
+     "codegen": false,
+     "domain": "non_uvm",
+     "is_union": false,
+     "size": 12
     },
     "NV0000_CTRL_GPU_ACTIVE_DEVICE": {
      "align": 4,
@@ -41921,6 +42719,42 @@
      "is_union": false,
      "size": 28
     },
+    "NV2080_CTRL_BUS_GET_PEX_COUNTERS_PARAMS": {
+     "align": 4,
+     "audit": {
+      "flagged_fields": [],
+      "has_fd_field": false,
+      "has_flexible_array": false,
+      "has_gpu_uuid": false,
+      "has_nvp64": false,
+      "has_pointer": false,
+      "has_unresolved_record": false,
+      "identity_fields": [],
+      "is_simple_safe": true
+     },
+     "codegen": false,
+     "domain": "non_uvm",
+     "is_union": false,
+     "size": 76
+    },
+    "NV2080_CTRL_BUS_GET_PEX_UTIL_COUNTERS_PARAMS": {
+     "align": 4,
+     "audit": {
+      "flagged_fields": [],
+      "has_fd_field": false,
+      "has_flexible_array": false,
+      "has_gpu_uuid": false,
+      "has_nvp64": false,
+      "has_pointer": false,
+      "has_unresolved_record": false,
+      "identity_fields": [],
+      "is_simple_safe": true
+     },
+     "codegen": false,
+     "domain": "non_uvm",
+     "is_union": false,
+     "size": 32
+    },
     "NV2080_CTRL_CE_GET_ALL_CAPS_PARAMS": {
      "align": 8,
      "audit": {
@@ -42010,6 +42844,42 @@
      "domain": "non_uvm",
      "is_union": false,
      "size": 28
+    },
+    "NV2080_CTRL_CMD_BUS_GET_PCIE_CPL_ATOMICS_CAPS_PARAMS": {
+     "align": 4,
+     "audit": {
+      "flagged_fields": [],
+      "has_fd_field": false,
+      "has_flexible_array": false,
+      "has_gpu_uuid": false,
+      "has_nvp64": false,
+      "has_pointer": false,
+      "has_unresolved_record": false,
+      "identity_fields": [],
+      "is_simple_safe": true
+     },
+     "codegen": false,
+     "domain": "non_uvm",
+     "is_union": false,
+     "size": 4
+    },
+    "NV2080_CTRL_CMD_BUS_GET_PCIE_REQ_ATOMICS_CAPS_PARAMS": {
+     "align": 4,
+     "audit": {
+      "flagged_fields": [],
+      "has_fd_field": false,
+      "has_flexible_array": false,
+      "has_gpu_uuid": false,
+      "has_nvp64": false,
+      "has_pointer": false,
+      "has_unresolved_record": false,
+      "identity_fields": [],
+      "is_simple_safe": true
+     },
+     "codegen": false,
+     "domain": "non_uvm",
+     "is_union": false,
+     "size": 12
     },
     "NV2080_CTRL_CMD_BUS_GET_PCIE_SUPPORTED_GPU_ATOMICS_PARAMS": {
      "align": 4,
@@ -42315,6 +43185,24 @@
      "is_union": false,
      "size": 96
     },
+    "NV2080_CTRL_ECC_GET_REPAIR_STATUS_PARAMS": {
+     "align": 1,
+     "audit": {
+      "flagged_fields": [],
+      "has_fd_field": false,
+      "has_flexible_array": false,
+      "has_gpu_uuid": false,
+      "has_nvp64": false,
+      "has_pointer": false,
+      "has_unresolved_record": false,
+      "identity_fields": [],
+      "is_simple_safe": true
+     },
+     "codegen": false,
+     "domain": "non_uvm",
+     "is_union": false,
+     "size": 2
+    },
     "NV2080_CTRL_ECC_GET_UNREPAIRABLE_MEMORY_FLAG_PARAMS": {
      "align": 1,
      "audit": {
@@ -42486,6 +43374,24 @@
      ],
      "is_union": false,
      "size": 1028
+    },
+    "NV2080_CTRL_FB_GET_OFFLINED_PAGES_PARAMS": {
+     "align": 8,
+     "audit": {
+      "flagged_fields": [],
+      "has_fd_field": false,
+      "has_flexible_array": false,
+      "has_gpu_uuid": false,
+      "has_nvp64": false,
+      "has_pointer": false,
+      "has_unresolved_record": false,
+      "identity_fields": [],
+      "is_simple_safe": true
+     },
+     "codegen": false,
+     "domain": "non_uvm",
+     "is_union": false,
+     "size": 2056
     },
     "NV2080_CTRL_FB_GET_REMAPPED_ROWS_PARAMS": {
      "align": 4,
@@ -42859,6 +43765,24 @@
      "is_union": false,
      "size": 40
     },
+    "NV2080_CTRL_GPU_GET_CHIP_DETAILS_PARAMS": {
+     "align": 4,
+     "audit": {
+      "flagged_fields": [],
+      "has_fd_field": false,
+      "has_flexible_array": false,
+      "has_gpu_uuid": false,
+      "has_nvp64": false,
+      "has_pointer": false,
+      "has_unresolved_record": false,
+      "identity_fields": [],
+      "is_simple_safe": true
+     },
+     "codegen": false,
+     "domain": "non_uvm",
+     "is_union": false,
+     "size": 16
+    },
     "NV2080_CTRL_GPU_GET_COMPUTE_POLICY_CONFIG_PARAMS": {
      "align": 4,
      "audit": {
@@ -43199,6 +44123,42 @@
      ],
      "is_union": false,
      "size": 132
+    },
+    "NV2080_CTRL_GPU_GET_NVENC_SW_SESSION_STATS_PARAMS": {
+     "align": 4,
+     "audit": {
+      "flagged_fields": [],
+      "has_fd_field": false,
+      "has_flexible_array": false,
+      "has_gpu_uuid": false,
+      "has_nvp64": false,
+      "has_pointer": false,
+      "has_unresolved_record": false,
+      "identity_fields": [],
+      "is_simple_safe": true
+     },
+     "codegen": false,
+     "domain": "non_uvm",
+     "is_union": false,
+     "size": 12
+    },
+    "NV2080_CTRL_GPU_GET_NVFBC_SW_SESSION_STATS_PARAMS": {
+     "align": 4,
+     "audit": {
+      "flagged_fields": [],
+      "has_fd_field": false,
+      "has_flexible_array": false,
+      "has_gpu_uuid": false,
+      "has_nvp64": false,
+      "has_pointer": false,
+      "has_unresolved_record": false,
+      "identity_fields": [],
+      "is_simple_safe": true
+     },
+     "codegen": false,
+     "domain": "non_uvm",
+     "is_union": false,
+     "size": 12
     },
     "NV2080_CTRL_GPU_GET_OEM_BOARD_INFO_PARAMS": {
      "align": 4,
@@ -44145,6 +45105,24 @@
      "domain": "non_uvm",
      "is_union": false,
      "size": 536
+    },
+    "NV2080_CTRL_NVLINK_GET_PLATFORM_INFO_PARAMS": {
+     "align": 1,
+     "audit": {
+      "flagged_fields": [],
+      "has_fd_field": false,
+      "has_flexible_array": false,
+      "has_gpu_uuid": false,
+      "has_nvp64": false,
+      "has_pointer": false,
+      "has_unresolved_record": false,
+      "identity_fields": [],
+      "is_simple_safe": true
+     },
+     "codegen": false,
+     "domain": "non_uvm",
+     "is_union": false,
+     "size": 39
     },
     "NV2080_CTRL_NVLINK_GET_POWER_STATE_PARAMS": {
      "align": 4,
@@ -45399,6 +46377,24 @@
      "domain": "non_uvm",
      "is_union": false,
      "size": 8
+    },
+    "NV90E7_CTRL_BBX_GET_LAST_FLUSH_TIME_PARAMS": {
+     "align": 8,
+     "audit": {
+      "flagged_fields": [],
+      "has_fd_field": false,
+      "has_flexible_array": false,
+      "has_gpu_uuid": false,
+      "has_nvp64": false,
+      "has_pointer": false,
+      "has_unresolved_record": false,
+      "identity_fields": [],
+      "is_simple_safe": true
+     },
+     "codegen": false,
+     "domain": "non_uvm",
+     "is_union": false,
+     "size": 16
     },
     "NVA06C_CTRL_GET_TIMESLICE_PARAMS": {
      "align": 8,
@@ -53022,6 +54018,16 @@
       "struct_name": "NV_MEMORY_VIRTUAL_ALLOCATION_PARAMS"
      },
      {
+      "caps": "GRAPHICS",
+      "handler": null,
+      "kind": "Simple",
+      "max_payload": 0,
+      "name": "NV04_DISPLAY_COMMON",
+      "number": 115,
+      "size": 0,
+      "struct_name": null
+     },
+     {
       "caps": "COMPUTE | UTILITY",
       "handler": "RmAllocEventOsEvent",
       "kind": "Custom",
@@ -53984,6 +54990,16 @@
       "struct_name": "NV0000_SYNC_GPU_BOOST_GROUP_INFO_PARAMS"
      },
      {
+      "caps": "GRAPHICS",
+      "handler": null,
+      "kind": "Simple",
+      "max_payload": 12,
+      "name": "NV0000_CTRL_CMD_GPUACCT_GET_ACCOUNTING_STATE",
+      "number": 2818,
+      "size": 12,
+      "struct_name": "NV0000_CTRL_GPUACCT_GET_ACCOUNTING_STATE_PARAMS"
+     },
+     {
       "caps": "COMPUTE | UTILITY",
       "handler": null,
       "kind": "Simple",
@@ -54554,6 +55570,16 @@
       "struct_name": "NV2080_CTRL_GPU_GET_ENCODER_CAPACITY_PARAMS"
      },
      {
+      "caps": "GRAPHICS",
+      "handler": null,
+      "kind": "Simple",
+      "max_payload": 12,
+      "name": "NV2080_CTRL_GPU_GET_NVENC_SW_SESSION_STATS",
+      "number": 545259885,
+      "size": 12,
+      "struct_name": "NV2080_CTRL_GPU_GET_NVENC_SW_SESSION_STATS_PARAMS"
+     },
+     {
       "caps": "COMPUTE | UTILITY",
       "handler": null,
       "kind": "Simple",
@@ -54572,6 +55598,16 @@
       "number": 545259893,
       "size": 1864,
       "struct_name": "NV2080_CTRL_GPU_GET_PARTITIONS_PARAMS"
+     },
+     {
+      "caps": "GRAPHICS",
+      "handler": null,
+      "kind": "Simple",
+      "max_payload": 12,
+      "name": "NV2080_CTRL_GPU_GET_NVFBC_SW_SESSION_STATS",
+      "number": 545259899,
+      "size": 12,
+      "struct_name": "NV2080_CTRL_GPU_GET_NVFBC_SW_SESSION_STATS_PARAMS"
      },
      {
       "caps": "COMPUTE | UTILITY",
@@ -54652,6 +55688,16 @@
       "number": 545259939,
       "size": 56,
       "struct_name": "NV2080_CTRL_CMD_GET_GPU_FABRIC_PROBE_INFO_PARAMS"
+     },
+     {
+      "caps": "GRAPHICS",
+      "handler": null,
+      "kind": "Simple",
+      "max_payload": 16,
+      "name": "NV2080_CTRL_CMD_GPU_GET_CHIP_DETAILS",
+      "number": 545259940,
+      "size": 16,
+      "struct_name": "NV2080_CTRL_GPU_GET_CHIP_DETAILS_PARAMS"
      },
      {
       "caps": "COMPUTE | UTILITY",
@@ -54924,6 +55970,16 @@
       "struct_name": "NV2080_CTRL_CMD_FB_GET_FB_REGION_INFO_PARAMS"
      },
      {
+      "caps": "GRAPHICS",
+      "handler": null,
+      "kind": "Simple",
+      "max_payload": 2056,
+      "name": "NV2080_CTRL_CMD_FB_GET_OFFLINED_PAGES",
+      "number": 545264418,
+      "size": 2056,
+      "struct_name": "NV2080_CTRL_FB_GET_OFFLINED_PAGES_PARAMS"
+     },
+     {
       "caps": "COMPUTE | UTILITY",
       "handler": null,
       "kind": "Simple",
@@ -55034,6 +56090,16 @@
       "struct_name": "NV2080_CTRL_BUS_GET_PCI_BAR_INFO_PARAMS"
      },
      {
+      "caps": "GRAPHICS",
+      "handler": null,
+      "kind": "Simple",
+      "max_payload": 76,
+      "name": "NV2080_CTRL_CMD_BUS_GET_PEX_COUNTERS",
+      "number": 545265683,
+      "size": 76,
+      "struct_name": "NV2080_CTRL_BUS_GET_PEX_COUNTERS_PARAMS"
+     },
+     {
       "caps": "COMPUTE | UTILITY",
       "handler": null,
       "kind": "Simple",
@@ -55044,6 +56110,16 @@
       "struct_name": "NV2080_CTRL_CMD_BUS_GET_PEX_LANE_COUNTERS_PARAMS"
      },
      {
+      "caps": "GRAPHICS",
+      "handler": null,
+      "kind": "Simple",
+      "max_payload": 32,
+      "name": "NV2080_CTRL_CMD_BUS_GET_PEX_UTIL_COUNTERS",
+      "number": 545265689,
+      "size": 32,
+      "struct_name": "NV2080_CTRL_BUS_GET_PEX_UTIL_COUNTERS_PARAMS"
+     },
+     {
       "caps": "COMPUTE | UTILITY",
       "handler": null,
       "kind": "Simple",
@@ -55052,6 +56128,16 @@
       "number": 545265699,
       "size": 420,
       "struct_name": "NV2080_CTRL_BUS_GET_INFO_V2_PARAMS"
+     },
+     {
+      "caps": "GRAPHICS",
+      "handler": null,
+      "kind": "Simple",
+      "max_payload": 12,
+      "name": "NV2080_CTRL_CMD_BUS_GET_PCIE_REQ_ATOMICS_CAPS",
+      "number": 545265705,
+      "size": 12,
+      "struct_name": "NV2080_CTRL_CMD_BUS_GET_PCIE_REQ_ATOMICS_CAPS_PARAMS"
      },
      {
       "caps": "COMPUTE | UTILITY",
@@ -55072,6 +56158,16 @@
       "number": 545265707,
       "size": 28,
       "struct_name": "NV2080_CTRL_CMD_BUS_GET_C2C_INFO_PARAMS"
+     },
+     {
+      "caps": "GRAPHICS",
+      "handler": null,
+      "kind": "Simple",
+      "max_payload": 4,
+      "name": "NV2080_CTRL_CMD_BUS_GET_PCIE_CPL_ATOMICS_CAPS",
+      "number": 545265712,
+      "size": 4,
+      "struct_name": "NV2080_CTRL_CMD_BUS_GET_PCIE_CPL_ATOMICS_CAPS_PARAMS"
      },
      {
       "caps": "COMPUTE | UTILITY",
@@ -55254,6 +56350,16 @@
       "struct_name": "NV2080_CTRL_NVLINK_GET_SUPPORTED_COUNTERS_PARAMS"
      },
      {
+      "caps": "FABRIC_IMEX | GRAPHICS",
+      "handler": null,
+      "kind": "Simple",
+      "max_payload": 39,
+      "name": "NV2080_CTRL_CMD_NVLINK_GET_PLATFORM_INFO",
+      "number": 545271939,
+      "size": 39,
+      "struct_name": "NV2080_CTRL_NVLINK_GET_PLATFORM_INFO_PARAMS"
+     },
+     {
       "caps": "COMPUTE | UTILITY",
       "handler": null,
       "kind": "Simple",
@@ -55312,6 +56418,16 @@
       "number": 545272833,
       "size": 40,
       "struct_name": "NV2080_CTRL_ECC_GET_VOLATILE_COUNTS_PARAMS"
+     },
+     {
+      "caps": "GRAPHICS",
+      "handler": null,
+      "kind": "Simple",
+      "max_payload": 2,
+      "name": "NV2080_CTRL_CMD_ECC_GET_REPAIR_STATUS",
+      "number": 545272836,
+      "size": 2,
+      "struct_name": "NV2080_CTRL_ECC_GET_REPAIR_STATUS_PARAMS"
      },
      {
       "caps": "COMPUTE | UTILITY",
@@ -55522,6 +56638,16 @@
       "number": 2430992642,
       "size": 8,
       "struct_name": "NV90E6_CTRL_MASTER_GET_VIRTUAL_FUNCTION_ERROR_CONT_INTR_MASK_PARAMS"
+     },
+     {
+      "caps": "GRAPHICS",
+      "handler": null,
+      "kind": "Simple",
+      "max_payload": 16,
+      "name": "NV90E7_CTRL_CMD_BBX_GET_LAST_FLUSH_TIME",
+      "number": 2431058195,
+      "size": 16,
+      "struct_name": "NV90E7_CTRL_BBX_GET_LAST_FLUSH_TIME_PARAMS"
      },
      {
       "caps": "COMPUTE | UTILITY",
@@ -56068,6 +57194,7 @@
     "AMPERE_DMA_COPY_A": 50869,
     "AMPERE_DMA_COPY_B": 51125,
     "AMPERE_SMC_EXEC_PARTITION_REF": 50744,
+    "AMPERE_SMC_MONITOR_SESSION": 50752,
     "AMPERE_SMC_PARTITION_REF": 50743,
     "BLACKWELL_A": 52631,
     "BLACKWELL_B": 52887,
@@ -56097,6 +57224,7 @@
     "NV0000_CTRL_CMD_CLIENT_GET_ADDR_SPACE_TYPE": 3329,
     "NV0000_CTRL_CMD_CLIENT_SET_INHERITED_SHARE_POLICY": 3332,
     "NV0000_CTRL_CMD_EVENT_SET_NOTIFICATION": 1281,
+    "NV0000_CTRL_CMD_GPUACCT_GET_ACCOUNTING_STATE": 2818,
     "NV0000_CTRL_CMD_GPU_ASYNC_ATTACH_ID": 649,
     "NV0000_CTRL_CMD_GPU_ATTACH_IDS": 533,
     "NV0000_CTRL_CMD_GPU_DETACH_IDS": 534,
@@ -56177,6 +57305,7 @@
     "NV01_ROOT": 0,
     "NV01_ROOT_CLIENT": 65,
     "NV01_ROOT_NON_PRIV": 1,
+    "NV04_DISPLAY_COMMON": 115,
     "NV2080_CTRL_BUS_INFO_INDEX_BUS_NUMBER": 15,
     "NV2080_CTRL_BUS_INFO_INDEX_DEVICE_NUMBER": 16,
     "NV2080_CTRL_BUS_INFO_INDEX_DOMAIN_NUMBER": 44,
@@ -56185,16 +57314,21 @@
     "NV2080_CTRL_CMD_BUS_GET_C2C_INFO": 545265707,
     "NV2080_CTRL_CMD_BUS_GET_INFO": 545265666,
     "NV2080_CTRL_CMD_BUS_GET_INFO_V2": 545265699,
+    "NV2080_CTRL_CMD_BUS_GET_PCIE_CPL_ATOMICS_CAPS": 545265712,
+    "NV2080_CTRL_CMD_BUS_GET_PCIE_REQ_ATOMICS_CAPS": 545265705,
     "NV2080_CTRL_CMD_BUS_GET_PCIE_SUPPORTED_GPU_ATOMICS": 545265706,
     "NV2080_CTRL_CMD_BUS_GET_PCI_BAR_INFO": 545265667,
     "NV2080_CTRL_CMD_BUS_GET_PCI_INFO": 545265665,
     "NV2080_CTRL_CMD_BUS_GET_PCI_INFO_V2": 545265724,
+    "NV2080_CTRL_CMD_BUS_GET_PEX_COUNTERS": 545265683,
     "NV2080_CTRL_CMD_BUS_GET_PEX_LANE_COUNTERS": 545265686,
+    "NV2080_CTRL_CMD_BUS_GET_PEX_UTIL_COUNTERS": 545265689,
     "NV2080_CTRL_CMD_CE_GET_ALL_CAPS": 545270282,
     "NV2080_CTRL_CMD_CE_GET_CAPS_V2": 545270275,
     "NV2080_CTRL_CMD_CE_GET_CE_PCE_MASK": 545270274,
     "NV2080_CTRL_CMD_CE_GET_LCE_SHIM_INFO": 545270284,
     "NV2080_CTRL_CMD_ECC_GET_CLIENT_EXPOSED_COUNTERS": 545272832,
+    "NV2080_CTRL_CMD_ECC_GET_REPAIR_STATUS": 545272836,
     "NV2080_CTRL_CMD_ECC_GET_UNREPAIRABLE_MEMORY_FLAG": 545272838,
     "NV2080_CTRL_CMD_ECC_GET_VOLATILE_COUNTS": 545272833,
     "NV2080_CTRL_CMD_EVENT_SET_NOTIFICATION": 545260289,
@@ -56203,6 +57337,7 @@
     "NV2080_CTRL_CMD_FB_GET_FS_INFO": 545264454,
     "NV2080_CTRL_CMD_FB_GET_GPU_CACHE_INFO": 545264405,
     "NV2080_CTRL_CMD_FB_GET_INFO_V2": 545264387,
+    "NV2080_CTRL_CMD_FB_GET_OFFLINED_PAGES": 545264418,
     "NV2080_CTRL_CMD_FB_GET_REMAPPED_BANKS": 545264481,
     "NV2080_CTRL_CMD_FB_GET_REMAPPED_ROWS": 545264452,
     "NV2080_CTRL_CMD_FB_GET_ROW_REMAPPER_HISTOGRAM": 545264455,
@@ -56218,6 +57353,7 @@
     "NV2080_CTRL_CMD_GPU_DESCRIBE_PARTITIONS": 545259909,
     "NV2080_CTRL_CMD_GPU_EXEC_REG_OPS": 545259810,
     "NV2080_CTRL_CMD_GPU_GET_ACTIVE_PARTITION_IDS": 545259915,
+    "NV2080_CTRL_CMD_GPU_GET_CHIP_DETAILS": 545259940,
     "NV2080_CTRL_CMD_GPU_GET_COMPUTE_POLICY_CONFIG": 545259925,
     "NV2080_CTRL_CMD_GPU_GET_COMPUTE_PROFILE_CAPACITY": 545260005,
     "NV2080_CTRL_CMD_GPU_GET_DRAIN_AND_RESET_STATUS": 545259950,
@@ -56267,6 +57403,7 @@
     "NV2080_CTRL_CMD_NVLINK_GET_L1_TOGGLE": 545271951,
     "NV2080_CTRL_CMD_NVLINK_GET_NVLINK_CAPS": 545271809,
     "NV2080_CTRL_CMD_NVLINK_GET_NVLINK_STATUS": 545271810,
+    "NV2080_CTRL_CMD_NVLINK_GET_PLATFORM_INFO": 545271939,
     "NV2080_CTRL_CMD_NVLINK_GET_POWER_STATE": 545271822,
     "NV2080_CTRL_CMD_NVLINK_GET_SUPPORTED_COUNTERS": 545271924,
     "NV2080_CTRL_CMD_OS_UNIX_VIDMEM_PERSISTENCE_STATUS": 545275143,
@@ -56281,6 +57418,8 @@
     "NV2080_CTRL_CMD_TIMER_GET_GPU_CPU_TIME_CORRELATION_INFO": 545260550,
     "NV2080_CTRL_CMD_TIMER_GET_TIME": 545260547,
     "NV2080_CTRL_CMD_TIMER_SET_GR_TICK_FREQ": 545260551,
+    "NV2080_CTRL_GPU_GET_NVENC_SW_SESSION_STATS": 545259885,
+    "NV2080_CTRL_GPU_GET_NVFBC_SW_SESSION_STATS": 545259899,
     "NV2080_CTRL_NVLINK_GET_FIRMWARE_VERSION_INFO": 545271953,
     "NV2081_BINAPI": 8321,
     "NV208F_CTRL_CMD_GPU_VERIFY_INFOROM": 546246917,
@@ -56306,6 +57445,8 @@
     "NV906F_CTRL_CMD_RESET_CHANNEL": 2423193858,
     "NV906F_CTRL_GET_CLASS_ENGINEID": 2423193857,
     "NV90E6_CTRL_CMD_MASTER_GET_VIRTUAL_FUNCTION_ERROR_CONT_INTR_MASK": 2430992642,
+    "NV90E7_CTRL_CMD_BBX_GET_LAST_FLUSH_TIME": 2431058195,
+    "NV90E7_CTRL_CMD_BBX_GET_TIME_DATA": 2431058178,
     "NVA06C_CTRL_CMD_GET_TIMESLICE": 2691432708,
     "NVA06C_CTRL_CMD_GPFIFO_SCHEDULE": 2691432705,
     "NVA06C_CTRL_CMD_PREEMPT": 2691432709,
@@ -56513,6 +57654,26 @@
      "domain": "non_uvm",
      "is_union": false,
      "size": 8
+    },
+    "NV0000_CTRL_GPUACCT_GET_ACCOUNTING_STATE_PARAMS": {
+     "align": 4,
+     "audit": {
+      "flagged_fields": [],
+      "has_fd_field": false,
+      "has_flexible_array": false,
+      "has_gpu_uuid": false,
+      "has_nvp64": false,
+      "has_pointer": false,
+      "has_unresolved_record": false,
+      "identity_fields": [
+       "gpuId"
+      ],
+      "is_simple_safe": true
+     },
+     "codegen": false,
+     "domain": "non_uvm",
+     "is_union": false,
+     "size": 12
     },
     "NV0000_CTRL_GPU_ACTIVE_DEVICE": {
      "align": 4,
@@ -60223,6 +61384,42 @@
      "is_union": false,
      "size": 28
     },
+    "NV2080_CTRL_BUS_GET_PEX_COUNTERS_PARAMS": {
+     "align": 4,
+     "audit": {
+      "flagged_fields": [],
+      "has_fd_field": false,
+      "has_flexible_array": false,
+      "has_gpu_uuid": false,
+      "has_nvp64": false,
+      "has_pointer": false,
+      "has_unresolved_record": false,
+      "identity_fields": [],
+      "is_simple_safe": true
+     },
+     "codegen": false,
+     "domain": "non_uvm",
+     "is_union": false,
+     "size": 76
+    },
+    "NV2080_CTRL_BUS_GET_PEX_UTIL_COUNTERS_PARAMS": {
+     "align": 4,
+     "audit": {
+      "flagged_fields": [],
+      "has_fd_field": false,
+      "has_flexible_array": false,
+      "has_gpu_uuid": false,
+      "has_nvp64": false,
+      "has_pointer": false,
+      "has_unresolved_record": false,
+      "identity_fields": [],
+      "is_simple_safe": true
+     },
+     "codegen": false,
+     "domain": "non_uvm",
+     "is_union": false,
+     "size": 32
+    },
     "NV2080_CTRL_CE_GET_ALL_CAPS_PARAMS": {
      "align": 8,
      "audit": {
@@ -60312,6 +61509,42 @@
      "domain": "non_uvm",
      "is_union": false,
      "size": 28
+    },
+    "NV2080_CTRL_CMD_BUS_GET_PCIE_CPL_ATOMICS_CAPS_PARAMS": {
+     "align": 4,
+     "audit": {
+      "flagged_fields": [],
+      "has_fd_field": false,
+      "has_flexible_array": false,
+      "has_gpu_uuid": false,
+      "has_nvp64": false,
+      "has_pointer": false,
+      "has_unresolved_record": false,
+      "identity_fields": [],
+      "is_simple_safe": true
+     },
+     "codegen": false,
+     "domain": "non_uvm",
+     "is_union": false,
+     "size": 4
+    },
+    "NV2080_CTRL_CMD_BUS_GET_PCIE_REQ_ATOMICS_CAPS_PARAMS": {
+     "align": 4,
+     "audit": {
+      "flagged_fields": [],
+      "has_fd_field": false,
+      "has_flexible_array": false,
+      "has_gpu_uuid": false,
+      "has_nvp64": false,
+      "has_pointer": false,
+      "has_unresolved_record": false,
+      "identity_fields": [],
+      "is_simple_safe": true
+     },
+     "codegen": false,
+     "domain": "non_uvm",
+     "is_union": false,
+     "size": 12
     },
     "NV2080_CTRL_CMD_BUS_GET_PCIE_SUPPORTED_GPU_ATOMICS_PARAMS": {
      "align": 4,
@@ -60628,6 +61861,24 @@
      "is_union": false,
      "size": 96
     },
+    "NV2080_CTRL_ECC_GET_REPAIR_STATUS_PARAMS": {
+     "align": 1,
+     "audit": {
+      "flagged_fields": [],
+      "has_fd_field": false,
+      "has_flexible_array": false,
+      "has_gpu_uuid": false,
+      "has_nvp64": false,
+      "has_pointer": false,
+      "has_unresolved_record": false,
+      "identity_fields": [],
+      "is_simple_safe": true
+     },
+     "codegen": false,
+     "domain": "non_uvm",
+     "is_union": false,
+     "size": 2
+    },
     "NV2080_CTRL_ECC_GET_UNREPAIRABLE_MEMORY_FLAG_PARAMS": {
      "align": 1,
      "audit": {
@@ -60799,6 +62050,24 @@
      ],
      "is_union": false,
      "size": 1028
+    },
+    "NV2080_CTRL_FB_GET_OFFLINED_PAGES_PARAMS": {
+     "align": 8,
+     "audit": {
+      "flagged_fields": [],
+      "has_fd_field": false,
+      "has_flexible_array": false,
+      "has_gpu_uuid": false,
+      "has_nvp64": false,
+      "has_pointer": false,
+      "has_unresolved_record": false,
+      "identity_fields": [],
+      "is_simple_safe": true
+     },
+     "codegen": false,
+     "domain": "non_uvm",
+     "is_union": false,
+     "size": 2056
     },
     "NV2080_CTRL_FB_GET_REMAPPED_BANKS_PARAMS": {
      "align": 4,
@@ -61208,6 +62477,24 @@
      "is_union": false,
      "size": 40
     },
+    "NV2080_CTRL_GPU_GET_CHIP_DETAILS_PARAMS": {
+     "align": 4,
+     "audit": {
+      "flagged_fields": [],
+      "has_fd_field": false,
+      "has_flexible_array": false,
+      "has_gpu_uuid": false,
+      "has_nvp64": false,
+      "has_pointer": false,
+      "has_unresolved_record": false,
+      "identity_fields": [],
+      "is_simple_safe": true
+     },
+     "codegen": false,
+     "domain": "non_uvm",
+     "is_union": false,
+     "size": 16
+    },
     "NV2080_CTRL_GPU_GET_COMPUTE_POLICY_CONFIG_PARAMS": {
      "align": 4,
      "audit": {
@@ -61563,6 +62850,42 @@
      ],
      "is_union": false,
      "size": 68
+    },
+    "NV2080_CTRL_GPU_GET_NVENC_SW_SESSION_STATS_PARAMS": {
+     "align": 4,
+     "audit": {
+      "flagged_fields": [],
+      "has_fd_field": false,
+      "has_flexible_array": false,
+      "has_gpu_uuid": false,
+      "has_nvp64": false,
+      "has_pointer": false,
+      "has_unresolved_record": false,
+      "identity_fields": [],
+      "is_simple_safe": true
+     },
+     "codegen": false,
+     "domain": "non_uvm",
+     "is_union": false,
+     "size": 12
+    },
+    "NV2080_CTRL_GPU_GET_NVFBC_SW_SESSION_STATS_PARAMS": {
+     "align": 4,
+     "audit": {
+      "flagged_fields": [],
+      "has_fd_field": false,
+      "has_flexible_array": false,
+      "has_gpu_uuid": false,
+      "has_nvp64": false,
+      "has_pointer": false,
+      "has_unresolved_record": false,
+      "identity_fields": [],
+      "is_simple_safe": true
+     },
+     "codegen": false,
+     "domain": "non_uvm",
+     "is_union": false,
+     "size": 12
     },
     "NV2080_CTRL_GPU_GET_OEM_BOARD_INFO_PARAMS": {
      "align": 4,
@@ -62509,6 +63832,24 @@
      "domain": "non_uvm",
      "is_union": false,
      "size": 536
+    },
+    "NV2080_CTRL_NVLINK_GET_PLATFORM_INFO_PARAMS": {
+     "align": 1,
+     "audit": {
+      "flagged_fields": [],
+      "has_fd_field": false,
+      "has_flexible_array": false,
+      "has_gpu_uuid": false,
+      "has_nvp64": false,
+      "has_pointer": false,
+      "has_unresolved_record": false,
+      "identity_fields": [],
+      "is_simple_safe": true
+     },
+     "codegen": false,
+     "domain": "non_uvm",
+     "is_union": false,
+     "size": 39
     },
     "NV2080_CTRL_NVLINK_GET_POWER_STATE_PARAMS": {
      "align": 4,
@@ -63832,6 +65173,42 @@
      "is_union": false,
      "size": 8
     },
+    "NV90E7_CTRL_BBX_GET_LAST_FLUSH_TIME_PARAMS": {
+     "align": 8,
+     "audit": {
+      "flagged_fields": [],
+      "has_fd_field": false,
+      "has_flexible_array": false,
+      "has_gpu_uuid": false,
+      "has_nvp64": false,
+      "has_pointer": false,
+      "has_unresolved_record": false,
+      "identity_fields": [],
+      "is_simple_safe": true
+     },
+     "codegen": false,
+     "domain": "non_uvm",
+     "is_union": false,
+     "size": 16
+    },
+    "NV90E7_CTRL_BBX_GET_TIME_DATA_PARAMS": {
+     "align": 4,
+     "audit": {
+      "flagged_fields": [],
+      "has_fd_field": false,
+      "has_flexible_array": false,
+      "has_gpu_uuid": false,
+      "has_nvp64": false,
+      "has_pointer": false,
+      "has_unresolved_record": false,
+      "identity_fields": [],
+      "is_simple_safe": true
+     },
+     "codegen": false,
+     "domain": "non_uvm",
+     "is_union": false,
+     "size": 20
+    },
     "NVA06C_CTRL_GET_TIMESLICE_PARAMS": {
      "align": 8,
      "audit": {
@@ -71431,6 +72808,16 @@
       "struct_name": "NV_MEMORY_VIRTUAL_ALLOCATION_PARAMS"
      },
      {
+      "caps": "GRAPHICS",
+      "handler": null,
+      "kind": "Simple",
+      "max_payload": 0,
+      "name": "NV04_DISPLAY_COMMON",
+      "number": 115,
+      "size": 0,
+      "struct_name": null
+     },
+     {
       "caps": "COMPUTE | UTILITY",
       "handler": "RmAllocEventOsEvent",
       "kind": "Custom",
@@ -72393,6 +73780,16 @@
       "struct_name": "NV0000_SYNC_GPU_BOOST_GROUP_INFO_PARAMS"
      },
      {
+      "caps": "GRAPHICS",
+      "handler": null,
+      "kind": "Simple",
+      "max_payload": 12,
+      "name": "NV0000_CTRL_CMD_GPUACCT_GET_ACCOUNTING_STATE",
+      "number": 2818,
+      "size": 12,
+      "struct_name": "NV0000_CTRL_GPUACCT_GET_ACCOUNTING_STATE_PARAMS"
+     },
+     {
       "caps": "COMPUTE | UTILITY",
       "handler": null,
       "kind": "Simple",
@@ -72963,6 +74360,16 @@
       "struct_name": "NV2080_CTRL_GPU_GET_ENCODER_CAPACITY_PARAMS"
      },
      {
+      "caps": "GRAPHICS",
+      "handler": null,
+      "kind": "Simple",
+      "max_payload": 12,
+      "name": "NV2080_CTRL_GPU_GET_NVENC_SW_SESSION_STATS",
+      "number": 545259885,
+      "size": 12,
+      "struct_name": "NV2080_CTRL_GPU_GET_NVENC_SW_SESSION_STATS_PARAMS"
+     },
+     {
       "caps": "COMPUTE | UTILITY",
       "handler": null,
       "kind": "Simple",
@@ -72981,6 +74388,16 @@
       "number": 545259893,
       "size": 1864,
       "struct_name": "NV2080_CTRL_GPU_GET_PARTITIONS_PARAMS"
+     },
+     {
+      "caps": "GRAPHICS",
+      "handler": null,
+      "kind": "Simple",
+      "max_payload": 12,
+      "name": "NV2080_CTRL_GPU_GET_NVFBC_SW_SESSION_STATS",
+      "number": 545259899,
+      "size": 12,
+      "struct_name": "NV2080_CTRL_GPU_GET_NVFBC_SW_SESSION_STATS_PARAMS"
      },
      {
       "caps": "COMPUTE | UTILITY",
@@ -73061,6 +74478,16 @@
       "number": 545259939,
       "size": 56,
       "struct_name": "NV2080_CTRL_CMD_GET_GPU_FABRIC_PROBE_INFO_PARAMS"
+     },
+     {
+      "caps": "GRAPHICS",
+      "handler": null,
+      "kind": "Simple",
+      "max_payload": 16,
+      "name": "NV2080_CTRL_CMD_GPU_GET_CHIP_DETAILS",
+      "number": 545259940,
+      "size": 16,
+      "struct_name": "NV2080_CTRL_GPU_GET_CHIP_DETAILS_PARAMS"
      },
      {
       "caps": "COMPUTE | UTILITY",
@@ -73333,6 +74760,16 @@
       "struct_name": "NV2080_CTRL_CMD_FB_GET_FB_REGION_INFO_PARAMS"
      },
      {
+      "caps": "GRAPHICS",
+      "handler": null,
+      "kind": "Simple",
+      "max_payload": 2056,
+      "name": "NV2080_CTRL_CMD_FB_GET_OFFLINED_PAGES",
+      "number": 545264418,
+      "size": 2056,
+      "struct_name": "NV2080_CTRL_FB_GET_OFFLINED_PAGES_PARAMS"
+     },
+     {
       "caps": "COMPUTE | UTILITY",
       "handler": null,
       "kind": "Simple",
@@ -73463,6 +74900,16 @@
       "struct_name": "NV2080_CTRL_BUS_GET_PCI_BAR_INFO_PARAMS"
      },
      {
+      "caps": "GRAPHICS",
+      "handler": null,
+      "kind": "Simple",
+      "max_payload": 76,
+      "name": "NV2080_CTRL_CMD_BUS_GET_PEX_COUNTERS",
+      "number": 545265683,
+      "size": 76,
+      "struct_name": "NV2080_CTRL_BUS_GET_PEX_COUNTERS_PARAMS"
+     },
+     {
       "caps": "COMPUTE | UTILITY",
       "handler": null,
       "kind": "Simple",
@@ -73473,6 +74920,16 @@
       "struct_name": "NV2080_CTRL_CMD_BUS_GET_PEX_LANE_COUNTERS_PARAMS"
      },
      {
+      "caps": "GRAPHICS",
+      "handler": null,
+      "kind": "Simple",
+      "max_payload": 32,
+      "name": "NV2080_CTRL_CMD_BUS_GET_PEX_UTIL_COUNTERS",
+      "number": 545265689,
+      "size": 32,
+      "struct_name": "NV2080_CTRL_BUS_GET_PEX_UTIL_COUNTERS_PARAMS"
+     },
+     {
       "caps": "COMPUTE | UTILITY",
       "handler": null,
       "kind": "Simple",
@@ -73481,6 +74938,16 @@
       "number": 545265699,
       "size": 420,
       "struct_name": "NV2080_CTRL_BUS_GET_INFO_V2_PARAMS"
+     },
+     {
+      "caps": "GRAPHICS",
+      "handler": null,
+      "kind": "Simple",
+      "max_payload": 12,
+      "name": "NV2080_CTRL_CMD_BUS_GET_PCIE_REQ_ATOMICS_CAPS",
+      "number": 545265705,
+      "size": 12,
+      "struct_name": "NV2080_CTRL_CMD_BUS_GET_PCIE_REQ_ATOMICS_CAPS_PARAMS"
      },
      {
       "caps": "COMPUTE | UTILITY",
@@ -73501,6 +74968,16 @@
       "number": 545265707,
       "size": 28,
       "struct_name": "NV2080_CTRL_CMD_BUS_GET_C2C_INFO_PARAMS"
+     },
+     {
+      "caps": "GRAPHICS",
+      "handler": null,
+      "kind": "Simple",
+      "max_payload": 4,
+      "name": "NV2080_CTRL_CMD_BUS_GET_PCIE_CPL_ATOMICS_CAPS",
+      "number": 545265712,
+      "size": 4,
+      "struct_name": "NV2080_CTRL_CMD_BUS_GET_PCIE_CPL_ATOMICS_CAPS_PARAMS"
      },
      {
       "caps": "COMPUTE | UTILITY",
@@ -73683,6 +75160,16 @@
       "struct_name": "NV2080_CTRL_NVLINK_GET_SUPPORTED_COUNTERS_PARAMS"
      },
      {
+      "caps": "FABRIC_IMEX | GRAPHICS",
+      "handler": null,
+      "kind": "Simple",
+      "max_payload": 39,
+      "name": "NV2080_CTRL_CMD_NVLINK_GET_PLATFORM_INFO",
+      "number": 545271939,
+      "size": 39,
+      "struct_name": "NV2080_CTRL_NVLINK_GET_PLATFORM_INFO_PARAMS"
+     },
+     {
       "caps": "COMPUTE | UTILITY",
       "handler": null,
       "kind": "Simple",
@@ -73741,6 +75228,16 @@
       "number": 545272833,
       "size": 40,
       "struct_name": "NV2080_CTRL_ECC_GET_VOLATILE_COUNTS_PARAMS"
+     },
+     {
+      "caps": "GRAPHICS",
+      "handler": null,
+      "kind": "Simple",
+      "max_payload": 2,
+      "name": "NV2080_CTRL_CMD_ECC_GET_REPAIR_STATUS",
+      "number": 545272836,
+      "size": 2,
+      "struct_name": "NV2080_CTRL_ECC_GET_REPAIR_STATUS_PARAMS"
      },
      {
       "caps": "COMPUTE | UTILITY",
@@ -73951,6 +75448,26 @@
       "number": 2430992642,
       "size": 8,
       "struct_name": "NV90E6_CTRL_MASTER_GET_VIRTUAL_FUNCTION_ERROR_CONT_INTR_MASK_PARAMS"
+     },
+     {
+      "caps": "GRAPHICS",
+      "handler": null,
+      "kind": "Simple",
+      "max_payload": 20,
+      "name": "NV90E7_CTRL_CMD_BBX_GET_TIME_DATA",
+      "number": 2431058178,
+      "size": 20,
+      "struct_name": "NV90E7_CTRL_BBX_GET_TIME_DATA_PARAMS"
+     },
+     {
+      "caps": "GRAPHICS",
+      "handler": null,
+      "kind": "Simple",
+      "max_payload": 16,
+      "name": "NV90E7_CTRL_CMD_BBX_GET_LAST_FLUSH_TIME",
+      "number": 2431058195,
+      "size": 16,
+      "struct_name": "NV90E7_CTRL_BBX_GET_LAST_FLUSH_TIME_PARAMS"
      },
      {
       "caps": "COMPUTE | UTILITY",
@@ -74497,6 +76014,7 @@
     "AMPERE_DMA_COPY_A": 50869,
     "AMPERE_DMA_COPY_B": 51125,
     "AMPERE_SMC_EXEC_PARTITION_REF": 50744,
+    "AMPERE_SMC_MONITOR_SESSION": 50752,
     "AMPERE_SMC_PARTITION_REF": 50743,
     "BLACKWELL_A": 52631,
     "BLACKWELL_B": 52887,
@@ -74526,6 +76044,7 @@
     "NV0000_CTRL_CMD_CLIENT_GET_ADDR_SPACE_TYPE": 3329,
     "NV0000_CTRL_CMD_CLIENT_SET_INHERITED_SHARE_POLICY": 3332,
     "NV0000_CTRL_CMD_EVENT_SET_NOTIFICATION": 1281,
+    "NV0000_CTRL_CMD_GPUACCT_GET_ACCOUNTING_STATE": 2818,
     "NV0000_CTRL_CMD_GPU_ASYNC_ATTACH_ID": 649,
     "NV0000_CTRL_CMD_GPU_ATTACH_IDS": 533,
     "NV0000_CTRL_CMD_GPU_DETACH_IDS": 534,
@@ -74608,6 +76127,7 @@
     "NV01_ROOT": 0,
     "NV01_ROOT_CLIENT": 65,
     "NV01_ROOT_NON_PRIV": 1,
+    "NV04_DISPLAY_COMMON": 115,
     "NV2080_CTRL_BUS_INFO_INDEX_BUS_NUMBER": 15,
     "NV2080_CTRL_BUS_INFO_INDEX_DEVICE_NUMBER": 16,
     "NV2080_CTRL_BUS_INFO_INDEX_DOMAIN_NUMBER": 44,
@@ -74616,16 +76136,21 @@
     "NV2080_CTRL_CMD_BUS_GET_C2C_INFO": 545265707,
     "NV2080_CTRL_CMD_BUS_GET_INFO": 545265666,
     "NV2080_CTRL_CMD_BUS_GET_INFO_V2": 545265699,
+    "NV2080_CTRL_CMD_BUS_GET_PCIE_CPL_ATOMICS_CAPS": 545265712,
+    "NV2080_CTRL_CMD_BUS_GET_PCIE_REQ_ATOMICS_CAPS": 545265705,
     "NV2080_CTRL_CMD_BUS_GET_PCIE_SUPPORTED_GPU_ATOMICS": 545265706,
     "NV2080_CTRL_CMD_BUS_GET_PCI_BAR_INFO": 545265667,
     "NV2080_CTRL_CMD_BUS_GET_PCI_INFO": 545265665,
     "NV2080_CTRL_CMD_BUS_GET_PCI_INFO_V2": 545265724,
+    "NV2080_CTRL_CMD_BUS_GET_PEX_COUNTERS": 545265683,
     "NV2080_CTRL_CMD_BUS_GET_PEX_LANE_COUNTERS": 545265686,
+    "NV2080_CTRL_CMD_BUS_GET_PEX_UTIL_COUNTERS": 545265689,
     "NV2080_CTRL_CMD_CE_GET_ALL_CAPS": 545270282,
     "NV2080_CTRL_CMD_CE_GET_CAPS_V2": 545270275,
     "NV2080_CTRL_CMD_CE_GET_CE_PCE_MASK": 545270274,
     "NV2080_CTRL_CMD_CE_GET_LCE_SHIM_INFO": 545270284,
     "NV2080_CTRL_CMD_ECC_GET_CLIENT_EXPOSED_COUNTERS": 545272832,
+    "NV2080_CTRL_CMD_ECC_GET_REPAIR_STATUS": 545272836,
     "NV2080_CTRL_CMD_ECC_GET_UNREPAIRABLE_MEMORY_FLAG": 545272838,
     "NV2080_CTRL_CMD_ECC_GET_VOLATILE_COUNTS": 545272833,
     "NV2080_CTRL_CMD_EVENT_SET_NOTIFICATION": 545260289,
@@ -74634,6 +76159,7 @@
     "NV2080_CTRL_CMD_FB_GET_FS_INFO": 545264454,
     "NV2080_CTRL_CMD_FB_GET_GPU_CACHE_INFO": 545264405,
     "NV2080_CTRL_CMD_FB_GET_INFO_V2": 545264387,
+    "NV2080_CTRL_CMD_FB_GET_OFFLINED_PAGES": 545264418,
     "NV2080_CTRL_CMD_FB_GET_REMAPPED_BANKS": 545264481,
     "NV2080_CTRL_CMD_FB_GET_REMAPPED_ROWS": 545264452,
     "NV2080_CTRL_CMD_FB_GET_ROW_REMAPPER_HISTOGRAM": 545264455,
@@ -74649,6 +76175,7 @@
     "NV2080_CTRL_CMD_GPU_DESCRIBE_PARTITIONS": 545259909,
     "NV2080_CTRL_CMD_GPU_EXEC_REG_OPS": 545259810,
     "NV2080_CTRL_CMD_GPU_GET_ACTIVE_PARTITION_IDS": 545259915,
+    "NV2080_CTRL_CMD_GPU_GET_CHIP_DETAILS": 545259940,
     "NV2080_CTRL_CMD_GPU_GET_COMPUTE_POLICY_CONFIG": 545259925,
     "NV2080_CTRL_CMD_GPU_GET_COMPUTE_PROFILE_CAPACITY": 545260005,
     "NV2080_CTRL_CMD_GPU_GET_DRAIN_AND_RESET_STATUS": 545259950,
@@ -74698,6 +76225,7 @@
     "NV2080_CTRL_CMD_NVLINK_GET_L1_TOGGLE": 545271951,
     "NV2080_CTRL_CMD_NVLINK_GET_NVLINK_CAPS": 545271809,
     "NV2080_CTRL_CMD_NVLINK_GET_NVLINK_STATUS": 545271810,
+    "NV2080_CTRL_CMD_NVLINK_GET_PLATFORM_INFO": 545271939,
     "NV2080_CTRL_CMD_NVLINK_GET_POWER_STATE": 545271822,
     "NV2080_CTRL_CMD_NVLINK_GET_REMAP_TABLE_INFO_V2": 545271970,
     "NV2080_CTRL_CMD_NVLINK_GET_SUPPORTED_COUNTERS": 545271924,
@@ -74713,6 +76241,8 @@
     "NV2080_CTRL_CMD_TIMER_GET_GPU_CPU_TIME_CORRELATION_INFO": 545260550,
     "NV2080_CTRL_CMD_TIMER_GET_TIME": 545260547,
     "NV2080_CTRL_CMD_TIMER_SET_GR_TICK_FREQ": 545260551,
+    "NV2080_CTRL_GPU_GET_NVENC_SW_SESSION_STATS": 545259885,
+    "NV2080_CTRL_GPU_GET_NVFBC_SW_SESSION_STATS": 545259899,
     "NV2080_CTRL_NVLINK_GET_FIRMWARE_VERSION_INFO": 545271953,
     "NV2081_BINAPI": 8321,
     "NV208F_CTRL_CMD_GPU_VERIFY_INFOROM": 546246917,
@@ -74738,6 +76268,8 @@
     "NV906F_CTRL_CMD_RESET_CHANNEL": 2423193858,
     "NV906F_CTRL_GET_CLASS_ENGINEID": 2423193857,
     "NV90E6_CTRL_CMD_MASTER_GET_VIRTUAL_FUNCTION_ERROR_CONT_INTR_MASK": 2430992642,
+    "NV90E7_CTRL_CMD_BBX_GET_LAST_FLUSH_TIME": 2431058195,
+    "NV90E7_CTRL_CMD_BBX_GET_TIME_DATA": 2431058178,
     "NVA06C_CTRL_CMD_GET_TIMESLICE": 2691432708,
     "NVA06C_CTRL_CMD_GPFIFO_SCHEDULE": 2691432705,
     "NVA06C_CTRL_CMD_PREEMPT": 2691432709,
@@ -74941,6 +76473,26 @@
      "domain": "non_uvm",
      "is_union": false,
      "size": 8
+    },
+    "NV0000_CTRL_GPUACCT_GET_ACCOUNTING_STATE_PARAMS": {
+     "align": 4,
+     "audit": {
+      "flagged_fields": [],
+      "has_fd_field": false,
+      "has_flexible_array": false,
+      "has_gpu_uuid": false,
+      "has_nvp64": false,
+      "has_pointer": false,
+      "has_unresolved_record": false,
+      "identity_fields": [
+       "gpuId"
+      ],
+      "is_simple_safe": true
+     },
+     "codegen": false,
+     "domain": "non_uvm",
+     "is_union": false,
+     "size": 12
     },
     "NV0000_CTRL_GPU_ACTIVE_DEVICE": {
      "align": 4,
@@ -78695,6 +80247,42 @@
      "is_union": false,
      "size": 28
     },
+    "NV2080_CTRL_BUS_GET_PEX_COUNTERS_PARAMS": {
+     "align": 4,
+     "audit": {
+      "flagged_fields": [],
+      "has_fd_field": false,
+      "has_flexible_array": false,
+      "has_gpu_uuid": false,
+      "has_nvp64": false,
+      "has_pointer": false,
+      "has_unresolved_record": false,
+      "identity_fields": [],
+      "is_simple_safe": true
+     },
+     "codegen": false,
+     "domain": "non_uvm",
+     "is_union": false,
+     "size": 76
+    },
+    "NV2080_CTRL_BUS_GET_PEX_UTIL_COUNTERS_PARAMS": {
+     "align": 4,
+     "audit": {
+      "flagged_fields": [],
+      "has_fd_field": false,
+      "has_flexible_array": false,
+      "has_gpu_uuid": false,
+      "has_nvp64": false,
+      "has_pointer": false,
+      "has_unresolved_record": false,
+      "identity_fields": [],
+      "is_simple_safe": true
+     },
+     "codegen": false,
+     "domain": "non_uvm",
+     "is_union": false,
+     "size": 32
+    },
     "NV2080_CTRL_CE_GET_ALL_CAPS_PARAMS": {
      "align": 8,
      "audit": {
@@ -78784,6 +80372,42 @@
      "domain": "non_uvm",
      "is_union": false,
      "size": 28
+    },
+    "NV2080_CTRL_CMD_BUS_GET_PCIE_CPL_ATOMICS_CAPS_PARAMS": {
+     "align": 4,
+     "audit": {
+      "flagged_fields": [],
+      "has_fd_field": false,
+      "has_flexible_array": false,
+      "has_gpu_uuid": false,
+      "has_nvp64": false,
+      "has_pointer": false,
+      "has_unresolved_record": false,
+      "identity_fields": [],
+      "is_simple_safe": true
+     },
+     "codegen": false,
+     "domain": "non_uvm",
+     "is_union": false,
+     "size": 4
+    },
+    "NV2080_CTRL_CMD_BUS_GET_PCIE_REQ_ATOMICS_CAPS_PARAMS": {
+     "align": 4,
+     "audit": {
+      "flagged_fields": [],
+      "has_fd_field": false,
+      "has_flexible_array": false,
+      "has_gpu_uuid": false,
+      "has_nvp64": false,
+      "has_pointer": false,
+      "has_unresolved_record": false,
+      "identity_fields": [],
+      "is_simple_safe": true
+     },
+     "codegen": false,
+     "domain": "non_uvm",
+     "is_union": false,
+     "size": 12
     },
     "NV2080_CTRL_CMD_BUS_GET_PCIE_SUPPORTED_GPU_ATOMICS_PARAMS": {
      "align": 4,
@@ -79137,6 +80761,24 @@
      "is_union": false,
      "size": 96
     },
+    "NV2080_CTRL_ECC_GET_REPAIR_STATUS_PARAMS": {
+     "align": 1,
+     "audit": {
+      "flagged_fields": [],
+      "has_fd_field": false,
+      "has_flexible_array": false,
+      "has_gpu_uuid": false,
+      "has_nvp64": false,
+      "has_pointer": false,
+      "has_unresolved_record": false,
+      "identity_fields": [],
+      "is_simple_safe": true
+     },
+     "codegen": false,
+     "domain": "non_uvm",
+     "is_union": false,
+     "size": 2
+    },
     "NV2080_CTRL_ECC_GET_UNREPAIRABLE_MEMORY_FLAG_PARAMS": {
      "align": 1,
      "audit": {
@@ -79308,6 +80950,24 @@
      ],
      "is_union": false,
      "size": 1028
+    },
+    "NV2080_CTRL_FB_GET_OFFLINED_PAGES_PARAMS": {
+     "align": 8,
+     "audit": {
+      "flagged_fields": [],
+      "has_fd_field": false,
+      "has_flexible_array": false,
+      "has_gpu_uuid": false,
+      "has_nvp64": false,
+      "has_pointer": false,
+      "has_unresolved_record": false,
+      "identity_fields": [],
+      "is_simple_safe": true
+     },
+     "codegen": false,
+     "domain": "non_uvm",
+     "is_union": false,
+     "size": 2056
     },
     "NV2080_CTRL_FB_GET_REMAPPED_BANKS_PARAMS": {
      "align": 4,
@@ -79759,6 +81419,24 @@
      "is_union": false,
      "size": 40
     },
+    "NV2080_CTRL_GPU_GET_CHIP_DETAILS_PARAMS": {
+     "align": 4,
+     "audit": {
+      "flagged_fields": [],
+      "has_fd_field": false,
+      "has_flexible_array": false,
+      "has_gpu_uuid": false,
+      "has_nvp64": false,
+      "has_pointer": false,
+      "has_unresolved_record": false,
+      "identity_fields": [],
+      "is_simple_safe": true
+     },
+     "codegen": false,
+     "domain": "non_uvm",
+     "is_union": false,
+     "size": 16
+    },
     "NV2080_CTRL_GPU_GET_COMPUTE_POLICY_CONFIG_PARAMS": {
      "align": 4,
      "audit": {
@@ -80114,6 +81792,42 @@
      ],
      "is_union": false,
      "size": 68
+    },
+    "NV2080_CTRL_GPU_GET_NVENC_SW_SESSION_STATS_PARAMS": {
+     "align": 4,
+     "audit": {
+      "flagged_fields": [],
+      "has_fd_field": false,
+      "has_flexible_array": false,
+      "has_gpu_uuid": false,
+      "has_nvp64": false,
+      "has_pointer": false,
+      "has_unresolved_record": false,
+      "identity_fields": [],
+      "is_simple_safe": true
+     },
+     "codegen": false,
+     "domain": "non_uvm",
+     "is_union": false,
+     "size": 12
+    },
+    "NV2080_CTRL_GPU_GET_NVFBC_SW_SESSION_STATS_PARAMS": {
+     "align": 4,
+     "audit": {
+      "flagged_fields": [],
+      "has_fd_field": false,
+      "has_flexible_array": false,
+      "has_gpu_uuid": false,
+      "has_nvp64": false,
+      "has_pointer": false,
+      "has_unresolved_record": false,
+      "identity_fields": [],
+      "is_simple_safe": true
+     },
+     "codegen": false,
+     "domain": "non_uvm",
+     "is_union": false,
+     "size": 12
     },
     "NV2080_CTRL_GPU_GET_OEM_BOARD_INFO_PARAMS": {
      "align": 4,
@@ -81060,6 +82774,24 @@
      "domain": "non_uvm",
      "is_union": false,
      "size": 536
+    },
+    "NV2080_CTRL_NVLINK_GET_PLATFORM_INFO_PARAMS": {
+     "align": 1,
+     "audit": {
+      "flagged_fields": [],
+      "has_fd_field": false,
+      "has_flexible_array": false,
+      "has_gpu_uuid": false,
+      "has_nvp64": false,
+      "has_pointer": false,
+      "has_unresolved_record": false,
+      "identity_fields": [],
+      "is_simple_safe": true
+     },
+     "codegen": false,
+     "domain": "non_uvm",
+     "is_union": false,
+     "size": 39
     },
     "NV2080_CTRL_NVLINK_GET_POWER_STATE_PARAMS": {
      "align": 4,
@@ -82400,6 +84132,42 @@
      "domain": "non_uvm",
      "is_union": false,
      "size": 8
+    },
+    "NV90E7_CTRL_BBX_GET_LAST_FLUSH_TIME_PARAMS": {
+     "align": 8,
+     "audit": {
+      "flagged_fields": [],
+      "has_fd_field": false,
+      "has_flexible_array": false,
+      "has_gpu_uuid": false,
+      "has_nvp64": false,
+      "has_pointer": false,
+      "has_unresolved_record": false,
+      "identity_fields": [],
+      "is_simple_safe": true
+     },
+     "codegen": false,
+     "domain": "non_uvm",
+     "is_union": false,
+     "size": 16
+    },
+    "NV90E7_CTRL_BBX_GET_TIME_DATA_PARAMS": {
+     "align": 4,
+     "audit": {
+      "flagged_fields": [],
+      "has_fd_field": false,
+      "has_flexible_array": false,
+      "has_gpu_uuid": false,
+      "has_nvp64": false,
+      "has_pointer": false,
+      "has_unresolved_record": false,
+      "identity_fields": [],
+      "is_simple_safe": true
+     },
+     "codegen": false,
+     "domain": "non_uvm",
+     "is_union": false,
+     "size": 20
     },
     "NVA06C_CTRL_GET_TIMESLICE_PARAMS": {
      "align": 8,
@@ -89830,6 +91598,16 @@
       "struct_name": "NV_MEMORY_VIRTUAL_ALLOCATION_PARAMS"
      },
      {
+      "caps": "GRAPHICS",
+      "handler": null,
+      "kind": "Simple",
+      "max_payload": 0,
+      "name": "NV04_DISPLAY_COMMON",
+      "number": 115,
+      "size": 0,
+      "struct_name": null
+     },
+     {
       "caps": "COMPUTE | UTILITY",
       "handler": "RmAllocEventOsEvent",
       "kind": "Custom",
@@ -90792,6 +92570,16 @@
       "struct_name": "NV0000_SYNC_GPU_BOOST_GROUP_INFO_PARAMS"
      },
      {
+      "caps": "GRAPHICS",
+      "handler": null,
+      "kind": "Simple",
+      "max_payload": 12,
+      "name": "NV0000_CTRL_CMD_GPUACCT_GET_ACCOUNTING_STATE",
+      "number": 2818,
+      "size": 12,
+      "struct_name": "NV0000_CTRL_GPUACCT_GET_ACCOUNTING_STATE_PARAMS"
+     },
+     {
       "caps": "COMPUTE | UTILITY",
       "handler": null,
       "kind": "Simple",
@@ -91382,6 +93170,16 @@
       "struct_name": "NV2080_CTRL_GPU_GET_ENCODER_CAPACITY_PARAMS"
      },
      {
+      "caps": "GRAPHICS",
+      "handler": null,
+      "kind": "Simple",
+      "max_payload": 12,
+      "name": "NV2080_CTRL_GPU_GET_NVENC_SW_SESSION_STATS",
+      "number": 545259885,
+      "size": 12,
+      "struct_name": "NV2080_CTRL_GPU_GET_NVENC_SW_SESSION_STATS_PARAMS"
+     },
+     {
       "caps": "COMPUTE | UTILITY",
       "handler": null,
       "kind": "Simple",
@@ -91400,6 +93198,16 @@
       "number": 545259893,
       "size": 1864,
       "struct_name": "NV2080_CTRL_GPU_GET_PARTITIONS_PARAMS"
+     },
+     {
+      "caps": "GRAPHICS",
+      "handler": null,
+      "kind": "Simple",
+      "max_payload": 12,
+      "name": "NV2080_CTRL_GPU_GET_NVFBC_SW_SESSION_STATS",
+      "number": 545259899,
+      "size": 12,
+      "struct_name": "NV2080_CTRL_GPU_GET_NVFBC_SW_SESSION_STATS_PARAMS"
      },
      {
       "caps": "COMPUTE | UTILITY",
@@ -91480,6 +93288,16 @@
       "number": 545259939,
       "size": 320,
       "struct_name": "NV2080_CTRL_CMD_GET_GPU_FABRIC_PROBE_INFO_PARAMS"
+     },
+     {
+      "caps": "GRAPHICS",
+      "handler": null,
+      "kind": "Simple",
+      "max_payload": 16,
+      "name": "NV2080_CTRL_CMD_GPU_GET_CHIP_DETAILS",
+      "number": 545259940,
+      "size": 16,
+      "struct_name": "NV2080_CTRL_GPU_GET_CHIP_DETAILS_PARAMS"
      },
      {
       "caps": "COMPUTE | UTILITY",
@@ -91752,6 +93570,16 @@
       "struct_name": "NV2080_CTRL_CMD_FB_GET_FB_REGION_INFO_PARAMS"
      },
      {
+      "caps": "GRAPHICS",
+      "handler": null,
+      "kind": "Simple",
+      "max_payload": 2056,
+      "name": "NV2080_CTRL_CMD_FB_GET_OFFLINED_PAGES",
+      "number": 545264418,
+      "size": 2056,
+      "struct_name": "NV2080_CTRL_FB_GET_OFFLINED_PAGES_PARAMS"
+     },
+     {
       "caps": "COMPUTE | UTILITY",
       "handler": null,
       "kind": "Simple",
@@ -91882,6 +93710,16 @@
       "struct_name": "NV2080_CTRL_BUS_GET_PCI_BAR_INFO_PARAMS"
      },
      {
+      "caps": "GRAPHICS",
+      "handler": null,
+      "kind": "Simple",
+      "max_payload": 76,
+      "name": "NV2080_CTRL_CMD_BUS_GET_PEX_COUNTERS",
+      "number": 545265683,
+      "size": 76,
+      "struct_name": "NV2080_CTRL_BUS_GET_PEX_COUNTERS_PARAMS"
+     },
+     {
       "caps": "COMPUTE | UTILITY",
       "handler": null,
       "kind": "Simple",
@@ -91892,6 +93730,16 @@
       "struct_name": "NV2080_CTRL_CMD_BUS_GET_PEX_LANE_COUNTERS_PARAMS"
      },
      {
+      "caps": "GRAPHICS",
+      "handler": null,
+      "kind": "Simple",
+      "max_payload": 32,
+      "name": "NV2080_CTRL_CMD_BUS_GET_PEX_UTIL_COUNTERS",
+      "number": 545265689,
+      "size": 32,
+      "struct_name": "NV2080_CTRL_BUS_GET_PEX_UTIL_COUNTERS_PARAMS"
+     },
+     {
       "caps": "COMPUTE | UTILITY",
       "handler": null,
       "kind": "Simple",
@@ -91900,6 +93748,16 @@
       "number": 545265699,
       "size": 420,
       "struct_name": "NV2080_CTRL_BUS_GET_INFO_V2_PARAMS"
+     },
+     {
+      "caps": "GRAPHICS",
+      "handler": null,
+      "kind": "Simple",
+      "max_payload": 12,
+      "name": "NV2080_CTRL_CMD_BUS_GET_PCIE_REQ_ATOMICS_CAPS",
+      "number": 545265705,
+      "size": 12,
+      "struct_name": "NV2080_CTRL_CMD_BUS_GET_PCIE_REQ_ATOMICS_CAPS_PARAMS"
      },
      {
       "caps": "COMPUTE | UTILITY",
@@ -91920,6 +93778,16 @@
       "number": 545265707,
       "size": 28,
       "struct_name": "NV2080_CTRL_CMD_BUS_GET_C2C_INFO_PARAMS"
+     },
+     {
+      "caps": "GRAPHICS",
+      "handler": null,
+      "kind": "Simple",
+      "max_payload": 4,
+      "name": "NV2080_CTRL_CMD_BUS_GET_PCIE_CPL_ATOMICS_CAPS",
+      "number": 545265712,
+      "size": 4,
+      "struct_name": "NV2080_CTRL_CMD_BUS_GET_PCIE_CPL_ATOMICS_CAPS_PARAMS"
      },
      {
       "caps": "COMPUTE | UTILITY",
@@ -92102,6 +93970,16 @@
       "struct_name": "NV2080_CTRL_NVLINK_GET_SUPPORTED_COUNTERS_PARAMS"
      },
      {
+      "caps": "FABRIC_IMEX | GRAPHICS",
+      "handler": null,
+      "kind": "Simple",
+      "max_payload": 39,
+      "name": "NV2080_CTRL_CMD_NVLINK_GET_PLATFORM_INFO",
+      "number": 545271939,
+      "size": 39,
+      "struct_name": "NV2080_CTRL_NVLINK_GET_PLATFORM_INFO_PARAMS"
+     },
+     {
       "caps": "COMPUTE | UTILITY",
       "handler": null,
       "kind": "Simple",
@@ -92170,6 +94048,16 @@
       "number": 545272833,
       "size": 40,
       "struct_name": "NV2080_CTRL_ECC_GET_VOLATILE_COUNTS_PARAMS"
+     },
+     {
+      "caps": "GRAPHICS",
+      "handler": null,
+      "kind": "Simple",
+      "max_payload": 2,
+      "name": "NV2080_CTRL_CMD_ECC_GET_REPAIR_STATUS",
+      "number": 545272836,
+      "size": 2,
+      "struct_name": "NV2080_CTRL_ECC_GET_REPAIR_STATUS_PARAMS"
      },
      {
       "caps": "COMPUTE | UTILITY",
@@ -92380,6 +94268,26 @@
       "number": 2430992642,
       "size": 8,
       "struct_name": "NV90E6_CTRL_MASTER_GET_VIRTUAL_FUNCTION_ERROR_CONT_INTR_MASK_PARAMS"
+     },
+     {
+      "caps": "GRAPHICS",
+      "handler": null,
+      "kind": "Simple",
+      "max_payload": 20,
+      "name": "NV90E7_CTRL_CMD_BBX_GET_TIME_DATA",
+      "number": 2431058178,
+      "size": 20,
+      "struct_name": "NV90E7_CTRL_BBX_GET_TIME_DATA_PARAMS"
+     },
+     {
+      "caps": "GRAPHICS",
+      "handler": null,
+      "kind": "Simple",
+      "max_payload": 16,
+      "name": "NV90E7_CTRL_CMD_BBX_GET_LAST_FLUSH_TIME",
+      "number": 2431058195,
+      "size": 16,
+      "struct_name": "NV90E7_CTRL_BBX_GET_LAST_FLUSH_TIME_PARAMS"
      },
      {
       "caps": "COMPUTE | UTILITY",
@@ -92886,6 +94794,7 @@
     "AMPERE_DMA_COPY_A": 50869,
     "AMPERE_DMA_COPY_B": 51125,
     "AMPERE_SMC_EXEC_PARTITION_REF": 50744,
+    "AMPERE_SMC_MONITOR_SESSION": 50752,
     "AMPERE_SMC_PARTITION_REF": 50743,
     "BLACKWELL_A": 52631,
     "BLACKWELL_B": 52887,
@@ -92915,6 +94824,7 @@
     "NV0000_CTRL_CMD_CLIENT_GET_ADDR_SPACE_TYPE": 3329,
     "NV0000_CTRL_CMD_CLIENT_SET_INHERITED_SHARE_POLICY": 3332,
     "NV0000_CTRL_CMD_EVENT_SET_NOTIFICATION": 1281,
+    "NV0000_CTRL_CMD_GPUACCT_GET_ACCOUNTING_STATE": 2818,
     "NV0000_CTRL_CMD_GPU_ASYNC_ATTACH_ID": 649,
     "NV0000_CTRL_CMD_GPU_ATTACH_IDS": 533,
     "NV0000_CTRL_CMD_GPU_DETACH_IDS": 534,
@@ -92997,6 +94907,7 @@
     "NV01_ROOT": 0,
     "NV01_ROOT_CLIENT": 65,
     "NV01_ROOT_NON_PRIV": 1,
+    "NV04_DISPLAY_COMMON": 115,
     "NV2080_CTRL_BUS_INFO_INDEX_BUS_NUMBER": 15,
     "NV2080_CTRL_BUS_INFO_INDEX_DEVICE_NUMBER": 16,
     "NV2080_CTRL_BUS_INFO_INDEX_DOMAIN_NUMBER": 44,
@@ -93005,16 +94916,21 @@
     "NV2080_CTRL_CMD_BUS_GET_C2C_INFO": 545265707,
     "NV2080_CTRL_CMD_BUS_GET_INFO": 545265666,
     "NV2080_CTRL_CMD_BUS_GET_INFO_V2": 545265699,
+    "NV2080_CTRL_CMD_BUS_GET_PCIE_CPL_ATOMICS_CAPS": 545265712,
+    "NV2080_CTRL_CMD_BUS_GET_PCIE_REQ_ATOMICS_CAPS": 545265705,
     "NV2080_CTRL_CMD_BUS_GET_PCIE_SUPPORTED_GPU_ATOMICS": 545265706,
     "NV2080_CTRL_CMD_BUS_GET_PCI_BAR_INFO": 545265667,
     "NV2080_CTRL_CMD_BUS_GET_PCI_INFO": 545265665,
     "NV2080_CTRL_CMD_BUS_GET_PCI_INFO_V2": 545265724,
+    "NV2080_CTRL_CMD_BUS_GET_PEX_COUNTERS": 545265683,
     "NV2080_CTRL_CMD_BUS_GET_PEX_LANE_COUNTERS": 545265686,
+    "NV2080_CTRL_CMD_BUS_GET_PEX_UTIL_COUNTERS": 545265689,
     "NV2080_CTRL_CMD_CE_GET_ALL_CAPS": 545270282,
     "NV2080_CTRL_CMD_CE_GET_CAPS_V2": 545270275,
     "NV2080_CTRL_CMD_CE_GET_CE_PCE_MASK": 545270274,
     "NV2080_CTRL_CMD_CE_GET_LCE_SHIM_INFO": 545270284,
     "NV2080_CTRL_CMD_ECC_GET_CLIENT_EXPOSED_COUNTERS": 545272832,
+    "NV2080_CTRL_CMD_ECC_GET_REPAIR_STATUS": 545272836,
     "NV2080_CTRL_CMD_ECC_GET_UNREPAIRABLE_MEMORY_FLAG": 545272838,
     "NV2080_CTRL_CMD_ECC_GET_VOLATILE_COUNTS": 545272833,
     "NV2080_CTRL_CMD_EVENT_SET_NOTIFICATION": 545260289,
@@ -93023,6 +94939,7 @@
     "NV2080_CTRL_CMD_FB_GET_FS_INFO": 545264454,
     "NV2080_CTRL_CMD_FB_GET_GPU_CACHE_INFO": 545264405,
     "NV2080_CTRL_CMD_FB_GET_INFO_V2": 545264387,
+    "NV2080_CTRL_CMD_FB_GET_OFFLINED_PAGES": 545264418,
     "NV2080_CTRL_CMD_FB_GET_REMAPPED_BANKS": 545264481,
     "NV2080_CTRL_CMD_FB_GET_REMAPPED_ROWS": 545264452,
     "NV2080_CTRL_CMD_FB_GET_ROW_REMAPPER_HISTOGRAM": 545264455,
@@ -93038,6 +94955,7 @@
     "NV2080_CTRL_CMD_GPU_DESCRIBE_PARTITIONS": 545259909,
     "NV2080_CTRL_CMD_GPU_EXEC_REG_OPS": 545259810,
     "NV2080_CTRL_CMD_GPU_GET_ACTIVE_PARTITION_IDS": 545259915,
+    "NV2080_CTRL_CMD_GPU_GET_CHIP_DETAILS": 545259940,
     "NV2080_CTRL_CMD_GPU_GET_COMPUTE_POLICY_CONFIG": 545259925,
     "NV2080_CTRL_CMD_GPU_GET_COMPUTE_PROFILE_CAPACITY": 545260005,
     "NV2080_CTRL_CMD_GPU_GET_DRAIN_AND_RESET_STATUS": 545259950,
@@ -93087,6 +95005,7 @@
     "NV2080_CTRL_CMD_NVLINK_GET_L1_TOGGLE": 545271951,
     "NV2080_CTRL_CMD_NVLINK_GET_NVLINK_CAPS": 545271809,
     "NV2080_CTRL_CMD_NVLINK_GET_NVLINK_STATUS": 545271810,
+    "NV2080_CTRL_CMD_NVLINK_GET_PLATFORM_INFO": 545271939,
     "NV2080_CTRL_CMD_NVLINK_GET_POWER_STATE": 545271822,
     "NV2080_CTRL_CMD_NVLINK_GET_REMAP_TABLE_INFO_V2": 545271970,
     "NV2080_CTRL_CMD_NVLINK_GET_SUPPORTED_COUNTERS": 545271924,
@@ -93102,6 +95021,8 @@
     "NV2080_CTRL_CMD_TIMER_GET_GPU_CPU_TIME_CORRELATION_INFO": 545260550,
     "NV2080_CTRL_CMD_TIMER_GET_TIME": 545260547,
     "NV2080_CTRL_CMD_TIMER_SET_GR_TICK_FREQ": 545260551,
+    "NV2080_CTRL_GPU_GET_NVENC_SW_SESSION_STATS": 545259885,
+    "NV2080_CTRL_GPU_GET_NVFBC_SW_SESSION_STATS": 545259899,
     "NV2080_CTRL_NVLINK_GET_FIRMWARE_VERSION_INFO": 545271953,
     "NV2081_BINAPI": 8321,
     "NV208F_CTRL_CMD_GPU_VERIFY_INFOROM": 546246917,
@@ -93127,6 +95048,8 @@
     "NV906F_CTRL_CMD_RESET_CHANNEL": 2423193858,
     "NV906F_CTRL_GET_CLASS_ENGINEID": 2423193857,
     "NV90E6_CTRL_CMD_MASTER_GET_VIRTUAL_FUNCTION_ERROR_CONT_INTR_MASK": 2430992642,
+    "NV90E7_CTRL_CMD_BBX_GET_LAST_FLUSH_TIME": 2431058195,
+    "NV90E7_CTRL_CMD_BBX_GET_TIME_DATA": 2431058178,
     "NVA06C_CTRL_CMD_GET_TIMESLICE": 2691432708,
     "NVA06C_CTRL_CMD_GPFIFO_SCHEDULE": 2691432705,
     "NVA06C_CTRL_CMD_PREEMPT": 2691432709,
@@ -93330,6 +95253,26 @@
      "domain": "non_uvm",
      "is_union": false,
      "size": 8
+    },
+    "NV0000_CTRL_GPUACCT_GET_ACCOUNTING_STATE_PARAMS": {
+     "align": 4,
+     "audit": {
+      "flagged_fields": [],
+      "has_fd_field": false,
+      "has_flexible_array": false,
+      "has_gpu_uuid": false,
+      "has_nvp64": false,
+      "has_pointer": false,
+      "has_unresolved_record": false,
+      "identity_fields": [
+       "gpuId"
+      ],
+      "is_simple_safe": true
+     },
+     "codegen": false,
+     "domain": "non_uvm",
+     "is_union": false,
+     "size": 12
     },
     "NV0000_CTRL_GPU_ACTIVE_DEVICE": {
      "align": 4,
@@ -97084,6 +99027,42 @@
      "is_union": false,
      "size": 28
     },
+    "NV2080_CTRL_BUS_GET_PEX_COUNTERS_PARAMS": {
+     "align": 4,
+     "audit": {
+      "flagged_fields": [],
+      "has_fd_field": false,
+      "has_flexible_array": false,
+      "has_gpu_uuid": false,
+      "has_nvp64": false,
+      "has_pointer": false,
+      "has_unresolved_record": false,
+      "identity_fields": [],
+      "is_simple_safe": true
+     },
+     "codegen": false,
+     "domain": "non_uvm",
+     "is_union": false,
+     "size": 76
+    },
+    "NV2080_CTRL_BUS_GET_PEX_UTIL_COUNTERS_PARAMS": {
+     "align": 4,
+     "audit": {
+      "flagged_fields": [],
+      "has_fd_field": false,
+      "has_flexible_array": false,
+      "has_gpu_uuid": false,
+      "has_nvp64": false,
+      "has_pointer": false,
+      "has_unresolved_record": false,
+      "identity_fields": [],
+      "is_simple_safe": true
+     },
+     "codegen": false,
+     "domain": "non_uvm",
+     "is_union": false,
+     "size": 32
+    },
     "NV2080_CTRL_CE_GET_ALL_CAPS_PARAMS": {
      "align": 8,
      "audit": {
@@ -97173,6 +99152,42 @@
      "domain": "non_uvm",
      "is_union": false,
      "size": 28
+    },
+    "NV2080_CTRL_CMD_BUS_GET_PCIE_CPL_ATOMICS_CAPS_PARAMS": {
+     "align": 4,
+     "audit": {
+      "flagged_fields": [],
+      "has_fd_field": false,
+      "has_flexible_array": false,
+      "has_gpu_uuid": false,
+      "has_nvp64": false,
+      "has_pointer": false,
+      "has_unresolved_record": false,
+      "identity_fields": [],
+      "is_simple_safe": true
+     },
+     "codegen": false,
+     "domain": "non_uvm",
+     "is_union": false,
+     "size": 4
+    },
+    "NV2080_CTRL_CMD_BUS_GET_PCIE_REQ_ATOMICS_CAPS_PARAMS": {
+     "align": 4,
+     "audit": {
+      "flagged_fields": [],
+      "has_fd_field": false,
+      "has_flexible_array": false,
+      "has_gpu_uuid": false,
+      "has_nvp64": false,
+      "has_pointer": false,
+      "has_unresolved_record": false,
+      "identity_fields": [],
+      "is_simple_safe": true
+     },
+     "codegen": false,
+     "domain": "non_uvm",
+     "is_union": false,
+     "size": 12
     },
     "NV2080_CTRL_CMD_BUS_GET_PCIE_SUPPORTED_GPU_ATOMICS_PARAMS": {
      "align": 4,
@@ -97548,6 +99563,24 @@
      "is_union": false,
      "size": 96
     },
+    "NV2080_CTRL_ECC_GET_REPAIR_STATUS_PARAMS": {
+     "align": 1,
+     "audit": {
+      "flagged_fields": [],
+      "has_fd_field": false,
+      "has_flexible_array": false,
+      "has_gpu_uuid": false,
+      "has_nvp64": false,
+      "has_pointer": false,
+      "has_unresolved_record": false,
+      "identity_fields": [],
+      "is_simple_safe": true
+     },
+     "codegen": false,
+     "domain": "non_uvm",
+     "is_union": false,
+     "size": 2
+    },
     "NV2080_CTRL_ECC_GET_UNREPAIRABLE_MEMORY_FLAG_PARAMS": {
      "align": 1,
      "audit": {
@@ -97719,6 +99752,24 @@
      ],
      "is_union": false,
      "size": 1028
+    },
+    "NV2080_CTRL_FB_GET_OFFLINED_PAGES_PARAMS": {
+     "align": 8,
+     "audit": {
+      "flagged_fields": [],
+      "has_fd_field": false,
+      "has_flexible_array": false,
+      "has_gpu_uuid": false,
+      "has_nvp64": false,
+      "has_pointer": false,
+      "has_unresolved_record": false,
+      "identity_fields": [],
+      "is_simple_safe": true
+     },
+     "codegen": false,
+     "domain": "non_uvm",
+     "is_union": false,
+     "size": 2056
     },
     "NV2080_CTRL_FB_GET_REMAPPED_BANKS_PARAMS": {
      "align": 4,
@@ -98170,6 +100221,24 @@
      "is_union": false,
      "size": 40
     },
+    "NV2080_CTRL_GPU_GET_CHIP_DETAILS_PARAMS": {
+     "align": 4,
+     "audit": {
+      "flagged_fields": [],
+      "has_fd_field": false,
+      "has_flexible_array": false,
+      "has_gpu_uuid": false,
+      "has_nvp64": false,
+      "has_pointer": false,
+      "has_unresolved_record": false,
+      "identity_fields": [],
+      "is_simple_safe": true
+     },
+     "codegen": false,
+     "domain": "non_uvm",
+     "is_union": false,
+     "size": 16
+    },
     "NV2080_CTRL_GPU_GET_COMPUTE_POLICY_CONFIG_PARAMS": {
      "align": 4,
      "audit": {
@@ -98525,6 +100594,42 @@
      ],
      "is_union": false,
      "size": 68
+    },
+    "NV2080_CTRL_GPU_GET_NVENC_SW_SESSION_STATS_PARAMS": {
+     "align": 4,
+     "audit": {
+      "flagged_fields": [],
+      "has_fd_field": false,
+      "has_flexible_array": false,
+      "has_gpu_uuid": false,
+      "has_nvp64": false,
+      "has_pointer": false,
+      "has_unresolved_record": false,
+      "identity_fields": [],
+      "is_simple_safe": true
+     },
+     "codegen": false,
+     "domain": "non_uvm",
+     "is_union": false,
+     "size": 12
+    },
+    "NV2080_CTRL_GPU_GET_NVFBC_SW_SESSION_STATS_PARAMS": {
+     "align": 4,
+     "audit": {
+      "flagged_fields": [],
+      "has_fd_field": false,
+      "has_flexible_array": false,
+      "has_gpu_uuid": false,
+      "has_nvp64": false,
+      "has_pointer": false,
+      "has_unresolved_record": false,
+      "identity_fields": [],
+      "is_simple_safe": true
+     },
+     "codegen": false,
+     "domain": "non_uvm",
+     "is_union": false,
+     "size": 12
     },
     "NV2080_CTRL_GPU_GET_OEM_BOARD_INFO_PARAMS": {
      "align": 4,
@@ -99471,6 +101576,24 @@
      "domain": "non_uvm",
      "is_union": false,
      "size": 1056
+    },
+    "NV2080_CTRL_NVLINK_GET_PLATFORM_INFO_PARAMS": {
+     "align": 1,
+     "audit": {
+      "flagged_fields": [],
+      "has_fd_field": false,
+      "has_flexible_array": false,
+      "has_gpu_uuid": false,
+      "has_nvp64": false,
+      "has_pointer": false,
+      "has_unresolved_record": false,
+      "identity_fields": [],
+      "is_simple_safe": true
+     },
+     "codegen": false,
+     "domain": "non_uvm",
+     "is_union": false,
+     "size": 40
     },
     "NV2080_CTRL_NVLINK_GET_POWER_STATE_PARAMS": {
      "align": 4,
@@ -100811,6 +102934,42 @@
      "domain": "non_uvm",
      "is_union": false,
      "size": 8
+    },
+    "NV90E7_CTRL_BBX_GET_LAST_FLUSH_TIME_PARAMS": {
+     "align": 8,
+     "audit": {
+      "flagged_fields": [],
+      "has_fd_field": false,
+      "has_flexible_array": false,
+      "has_gpu_uuid": false,
+      "has_nvp64": false,
+      "has_pointer": false,
+      "has_unresolved_record": false,
+      "identity_fields": [],
+      "is_simple_safe": true
+     },
+     "codegen": false,
+     "domain": "non_uvm",
+     "is_union": false,
+     "size": 16
+    },
+    "NV90E7_CTRL_BBX_GET_TIME_DATA_PARAMS": {
+     "align": 4,
+     "audit": {
+      "flagged_fields": [],
+      "has_fd_field": false,
+      "has_flexible_array": false,
+      "has_gpu_uuid": false,
+      "has_nvp64": false,
+      "has_pointer": false,
+      "has_unresolved_record": false,
+      "identity_fields": [],
+      "is_simple_safe": true
+     },
+     "codegen": false,
+     "domain": "non_uvm",
+     "is_union": false,
+     "size": 20
     },
     "NVA06C_CTRL_GET_TIMESLICE_PARAMS": {
      "align": 8,
@@ -108263,6 +110422,16 @@
       "struct_name": "NV_MEMORY_VIRTUAL_ALLOCATION_PARAMS"
      },
      {
+      "caps": "GRAPHICS",
+      "handler": null,
+      "kind": "Simple",
+      "max_payload": 0,
+      "name": "NV04_DISPLAY_COMMON",
+      "number": 115,
+      "size": 0,
+      "struct_name": null
+     },
+     {
       "caps": "COMPUTE | UTILITY",
       "handler": "RmAllocEventOsEvent",
       "kind": "Custom",
@@ -109225,6 +111394,16 @@
       "struct_name": "NV0000_SYNC_GPU_BOOST_GROUP_INFO_PARAMS"
      },
      {
+      "caps": "GRAPHICS",
+      "handler": null,
+      "kind": "Simple",
+      "max_payload": 12,
+      "name": "NV0000_CTRL_CMD_GPUACCT_GET_ACCOUNTING_STATE",
+      "number": 2818,
+      "size": 12,
+      "struct_name": "NV0000_CTRL_GPUACCT_GET_ACCOUNTING_STATE_PARAMS"
+     },
+     {
       "caps": "COMPUTE | UTILITY",
       "handler": null,
       "kind": "Simple",
@@ -109815,6 +111994,16 @@
       "struct_name": "NV2080_CTRL_GPU_GET_ENCODER_CAPACITY_PARAMS"
      },
      {
+      "caps": "GRAPHICS",
+      "handler": null,
+      "kind": "Simple",
+      "max_payload": 12,
+      "name": "NV2080_CTRL_GPU_GET_NVENC_SW_SESSION_STATS",
+      "number": 545259885,
+      "size": 12,
+      "struct_name": "NV2080_CTRL_GPU_GET_NVENC_SW_SESSION_STATS_PARAMS"
+     },
+     {
       "caps": "COMPUTE | UTILITY",
       "handler": null,
       "kind": "Simple",
@@ -109833,6 +112022,16 @@
       "number": 545259893,
       "size": 1864,
       "struct_name": "NV2080_CTRL_GPU_GET_PARTITIONS_PARAMS"
+     },
+     {
+      "caps": "GRAPHICS",
+      "handler": null,
+      "kind": "Simple",
+      "max_payload": 12,
+      "name": "NV2080_CTRL_GPU_GET_NVFBC_SW_SESSION_STATS",
+      "number": 545259899,
+      "size": 12,
+      "struct_name": "NV2080_CTRL_GPU_GET_NVFBC_SW_SESSION_STATS_PARAMS"
      },
      {
       "caps": "COMPUTE | UTILITY",
@@ -109913,6 +112112,16 @@
       "number": 545259939,
       "size": 320,
       "struct_name": "NV2080_CTRL_CMD_GET_GPU_FABRIC_PROBE_INFO_PARAMS"
+     },
+     {
+      "caps": "GRAPHICS",
+      "handler": null,
+      "kind": "Simple",
+      "max_payload": 16,
+      "name": "NV2080_CTRL_CMD_GPU_GET_CHIP_DETAILS",
+      "number": 545259940,
+      "size": 16,
+      "struct_name": "NV2080_CTRL_GPU_GET_CHIP_DETAILS_PARAMS"
      },
      {
       "caps": "COMPUTE | UTILITY",
@@ -110185,6 +112394,16 @@
       "struct_name": "NV2080_CTRL_CMD_FB_GET_FB_REGION_INFO_PARAMS"
      },
      {
+      "caps": "GRAPHICS",
+      "handler": null,
+      "kind": "Simple",
+      "max_payload": 2056,
+      "name": "NV2080_CTRL_CMD_FB_GET_OFFLINED_PAGES",
+      "number": 545264418,
+      "size": 2056,
+      "struct_name": "NV2080_CTRL_FB_GET_OFFLINED_PAGES_PARAMS"
+     },
+     {
       "caps": "COMPUTE | UTILITY",
       "handler": null,
       "kind": "Simple",
@@ -110315,6 +112534,16 @@
       "struct_name": "NV2080_CTRL_BUS_GET_PCI_BAR_INFO_PARAMS"
      },
      {
+      "caps": "GRAPHICS",
+      "handler": null,
+      "kind": "Simple",
+      "max_payload": 76,
+      "name": "NV2080_CTRL_CMD_BUS_GET_PEX_COUNTERS",
+      "number": 545265683,
+      "size": 76,
+      "struct_name": "NV2080_CTRL_BUS_GET_PEX_COUNTERS_PARAMS"
+     },
+     {
       "caps": "COMPUTE | UTILITY",
       "handler": null,
       "kind": "Simple",
@@ -110325,6 +112554,16 @@
       "struct_name": "NV2080_CTRL_CMD_BUS_GET_PEX_LANE_COUNTERS_PARAMS"
      },
      {
+      "caps": "GRAPHICS",
+      "handler": null,
+      "kind": "Simple",
+      "max_payload": 32,
+      "name": "NV2080_CTRL_CMD_BUS_GET_PEX_UTIL_COUNTERS",
+      "number": 545265689,
+      "size": 32,
+      "struct_name": "NV2080_CTRL_BUS_GET_PEX_UTIL_COUNTERS_PARAMS"
+     },
+     {
       "caps": "COMPUTE | UTILITY",
       "handler": null,
       "kind": "Simple",
@@ -110333,6 +112572,16 @@
       "number": 545265699,
       "size": 420,
       "struct_name": "NV2080_CTRL_BUS_GET_INFO_V2_PARAMS"
+     },
+     {
+      "caps": "GRAPHICS",
+      "handler": null,
+      "kind": "Simple",
+      "max_payload": 12,
+      "name": "NV2080_CTRL_CMD_BUS_GET_PCIE_REQ_ATOMICS_CAPS",
+      "number": 545265705,
+      "size": 12,
+      "struct_name": "NV2080_CTRL_CMD_BUS_GET_PCIE_REQ_ATOMICS_CAPS_PARAMS"
      },
      {
       "caps": "COMPUTE | UTILITY",
@@ -110353,6 +112602,16 @@
       "number": 545265707,
       "size": 28,
       "struct_name": "NV2080_CTRL_CMD_BUS_GET_C2C_INFO_PARAMS"
+     },
+     {
+      "caps": "GRAPHICS",
+      "handler": null,
+      "kind": "Simple",
+      "max_payload": 4,
+      "name": "NV2080_CTRL_CMD_BUS_GET_PCIE_CPL_ATOMICS_CAPS",
+      "number": 545265712,
+      "size": 4,
+      "struct_name": "NV2080_CTRL_CMD_BUS_GET_PCIE_CPL_ATOMICS_CAPS_PARAMS"
      },
      {
       "caps": "COMPUTE | UTILITY",
@@ -110535,6 +112794,16 @@
       "struct_name": "NV2080_CTRL_NVLINK_GET_SUPPORTED_COUNTERS_PARAMS"
      },
      {
+      "caps": "FABRIC_IMEX | GRAPHICS",
+      "handler": null,
+      "kind": "Simple",
+      "max_payload": 40,
+      "name": "NV2080_CTRL_CMD_NVLINK_GET_PLATFORM_INFO",
+      "number": 545271939,
+      "size": 40,
+      "struct_name": "NV2080_CTRL_NVLINK_GET_PLATFORM_INFO_PARAMS"
+     },
+     {
       "caps": "COMPUTE | UTILITY",
       "handler": null,
       "kind": "Simple",
@@ -110603,6 +112872,16 @@
       "number": 545272833,
       "size": 40,
       "struct_name": "NV2080_CTRL_ECC_GET_VOLATILE_COUNTS_PARAMS"
+     },
+     {
+      "caps": "GRAPHICS",
+      "handler": null,
+      "kind": "Simple",
+      "max_payload": 2,
+      "name": "NV2080_CTRL_CMD_ECC_GET_REPAIR_STATUS",
+      "number": 545272836,
+      "size": 2,
+      "struct_name": "NV2080_CTRL_ECC_GET_REPAIR_STATUS_PARAMS"
      },
      {
       "caps": "COMPUTE | UTILITY",
@@ -110813,6 +113092,26 @@
       "number": 2430992642,
       "size": 8,
       "struct_name": "NV90E6_CTRL_MASTER_GET_VIRTUAL_FUNCTION_ERROR_CONT_INTR_MASK_PARAMS"
+     },
+     {
+      "caps": "GRAPHICS",
+      "handler": null,
+      "kind": "Simple",
+      "max_payload": 20,
+      "name": "NV90E7_CTRL_CMD_BBX_GET_TIME_DATA",
+      "number": 2431058178,
+      "size": 20,
+      "struct_name": "NV90E7_CTRL_BBX_GET_TIME_DATA_PARAMS"
+     },
+     {
+      "caps": "GRAPHICS",
+      "handler": null,
+      "kind": "Simple",
+      "max_payload": 16,
+      "name": "NV90E7_CTRL_CMD_BBX_GET_LAST_FLUSH_TIME",
+      "number": 2431058195,
+      "size": 16,
+      "struct_name": "NV90E7_CTRL_BBX_GET_LAST_FLUSH_TIME_PARAMS"
      },
      {
       "caps": "COMPUTE | UTILITY",
