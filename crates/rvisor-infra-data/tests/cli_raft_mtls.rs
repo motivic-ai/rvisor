@@ -817,6 +817,9 @@ fn cli_sighup_zero_downtime_svid_rotation_on_live_raft_cluster() {
         let raft_der = probe_leaf_der(&probe, leader_raft_addr).ok();
         if rvdt_der.as_deref() == Some(expected_new_der.as_slice())
             && raft_der.as_deref() == Some(expected_new_der.as_slice())
+            && cluster.procs[leader_idx]
+                .stderr_contents()
+                .contains("on SIGHUP")
         {
             rotated_both = true;
             break;
@@ -831,13 +834,6 @@ fn cli_sighup_zero_downtime_svid_rotation_on_live_raft_cluster() {
     assert!(
         writes_during_rotation >= 1,
         "expected at least one successful write during SIGHUP rotation"
-    );
-    assert!(
-        cluster.procs[leader_idx]
-            .stderr_contents()
-            .contains("on SIGHUP"),
-        "the rotation must have been reloaded by SIGHUP;\nstderr:\n{}",
-        cluster.procs[leader_idx].stderr_contents()
     );
 
     // Post-rotation write on a brand new TLS connection
