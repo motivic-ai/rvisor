@@ -578,18 +578,20 @@ fn machine_arm64_kick_before_run_and_while_spinning() {
                     }
                     std::thread::sleep(Duration::from_millis(2));
                 }
+                let mpidr = Arm64::mpidr(&machine.vcpus[0]);
+                let boot = Arm64::set_boot_state(&machine, &Arm64BootState::default());
+                kicker.kick();
                 assert_eq!(flag[0], 1, "guest did not enter spin loop");
                 assert_eq!(
-                    Arm64::mpidr(&machine.vcpus[0]).err(),
+                    mpidr.err(),
                     Some(PlatformError::InvalidArgument),
                     "mpidr must refuse a vCPU inside run"
                 );
                 assert_eq!(
-                    Arm64::set_boot_state(&machine, &Arm64BootState::default()).err(),
+                    boot.err(),
                     Some(PlatformError::InvalidArgument),
                     "set_boot_state must refuse while a vCPU is inside run"
                 );
-                kicker.kick();
             });
             let res = machine.vcpus[0].run().expect("run 2");
             kicker_thread.join().expect("kicker thread panicked");
@@ -898,7 +900,7 @@ fn machine_arm64_build_rejects_invalid_config_and_excess_ipa() {
 
     // More vCPUs than KVM_CAP_MAX_VCPUS.
     assert_eq!(
-        Arm64::build(&kvm, &DEFAULT_VM_CFG, &vec![Arm64VcpuConfig; 4096]).err(),
+        Arm64::build(&kvm, &DEFAULT_VM_CFG, &vec![Arm64VcpuConfig; 1 << 20]).err(),
         Some(PlatformError::InvalidArgument)
     );
 
