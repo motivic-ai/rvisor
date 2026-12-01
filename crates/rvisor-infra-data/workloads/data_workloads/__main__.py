@@ -151,6 +151,14 @@ def _cmd_run(args: argparse.Namespace) -> int:
     if not _positive(args.drain_timeout):
         print("error: --drain-timeout must be > 0", file=sys.stderr)
         return 2
+    for flag in ("timeout", "open_timeout", "lock_ttl", "lock_acquire_timeout"):
+        value = getattr(args, flag)
+        if not (math.isfinite(value) and value >= 0.0):
+            print(f"error: --{flag.replace('_', '-')} must be >= 0", file=sys.stderr)
+            return 2
+    if not 0.0 <= args.stall_prob <= 1.0:
+        print("error: --stall-prob must be between 0 and 1", file=sys.stderr)
+        return 2
 
     temp_dir: tempfile.TemporaryDirectory[str] | None = None
     if args.out_dir:

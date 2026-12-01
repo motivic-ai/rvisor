@@ -2707,6 +2707,9 @@ class _FakeTime:
     def monotonic(self) -> float:
         return self.now
 
+    def monotonic_ns(self) -> int:
+        return int(self.now * 1e9)
+
     def sleep(self, seconds: float) -> None:
         self.now += seconds
 
@@ -2765,6 +2768,43 @@ class DrainTimeoutTests(unittest.TestCase):
                 _stub_recorder(WORKLOAD_RING_FANOUT)
             )
         self.assertLess(time.monotonic() - t0, 2.0)
+
+    def _drain_scripted_ring(self, batches: list[list[int]], mode: str, fake: _FakeTime, repeat: bool) -> None:
+        # Each read takes 5 s on the fake clock, a quarter of the drain timeout.
+        script = iter(batches)
+
+        class _Ring:
+            def read(self, reader: str, max_items: int, timeout: float = 0.0, *, server_cursor: bool = False):
+                nonlocal script
+                fake.now += 5.0
+                batch = next(script, None)
+                if batch is None and repeat:
+                    script = iter(batches)
+                    batch = next(script)
+                return [(seq, encode_item_payload(f"a0:{seq}", 24)) for seq in batch or []]
+
+        cfg = WorkloadConfig(name_prefix="scripted", drain_idle_rounds=2, drain_timeout_s=20.0)
+        rdr = RingReaderClient(_StubAdapter(_Ring()), cfg, "r0", 0, cursor_mode=mode)  # type: ignore[arg-type]
+        with mock.patch("data_workloads.workloads.time", fake):
+            rdr.drain(_stub_recorder(WORKLOAD_RING_FANOUT))
+
+    def test_ring_drain_follows_a_server_cursor_reset_to_the_end(self) -> None:
+        # The drain has read up to 47 when a leader change resets the stored cursor to 0: twelve
+        # reads of entries it has already seen, a minute on the fake clock, before a new one.
+        replay = [[40, 41, 42, 43, 44, 45, 46, 47]] + [list(range(i, i + 4)) for i in range(0, 52, 4)]
+        fake = _FakeTime()
+        self._drain_scripted_ring(replay, "server", fake, repeat=False)
+        self.assertGreater(fake.now, 60.0)
+        with self.assertRaises(WorkloadIncomplete):
+            self._drain_scripted_ring(replay, "client", _FakeTime(), repeat=False)
+
+    def test_ring_drain_gives_up_on_a_ring_that_cycles_forever(self) -> None:
+        cycle = [list(range(0, 16)), list(range(16, 32))]
+        for mode in ("server", "client"):
+            fake = _FakeTime()
+            with self.assertRaises(WorkloadIncomplete, msg=mode):
+                self._drain_scripted_ring(cycle, mode, fake, repeat=True)
+            self.assertLess(fake.now, 200.0, msg=mode)
 
     def test_drain_gives_up_when_every_claim_stays_ambiguous(self) -> None:
         fake = _FakeTime()
@@ -2912,12 +2952,16 @@ class DrainTimeoutTests(unittest.TestCase):
                 )
             self.assertEqual(rc, want, msg=violated)
 
-    def test_cli_refuses_a_drain_timeout_that_is_not_a_positive_number(self) -> None:
-        for bad in ("0", "-1", "nan", "inf"):
+    def test_cli_refuses_durations_that_are_not_finite_numbers_in_range(self) -> None:
+        cases = [("--drain-timeout", bad) for bad in ("0", "-1", "nan", "inf")]
+        for flag in ("--timeout", "--open-timeout", "--lock-ttl", "--lock-acquire-timeout"):
+            cases += [(flag, "nan"), (flag, "inf"), (flag, "-1")]
+        cases += [("--stall-prob", "nan"), ("--stall-prob", "1.5")]
+        for flag, bad in cases:
             with contextlib.redirect_stderr(io.StringIO()) as err_buf:
-                rc = cli_main(["run", "--adapter", "memory", "--drain-timeout", bad])
-            self.assertEqual(rc, 2, msg=bad)
-            self.assertIn("--drain-timeout", err_buf.getvalue(), msg=bad)
+                rc = cli_main(["run", "--adapter", "memory", "--workloads", "dict_rw", "--ops", "1", flag, bad])
+            self.assertEqual(rc, 2, msg=f"{flag} {bad}")
+            self.assertIn(flag, err_buf.getvalue(), msg=f"{flag} {bad}")
 
 
 if __name__ == "__main__":

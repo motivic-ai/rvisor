@@ -157,8 +157,8 @@ no step ever waits on another client.
     number below the reader's highest `seek_earliest` position. In `server`
     cursor mode, ambiguous reads (including unmatched `start` records) excuse
     `ring_dropped_append` by at most the sum of their `meta.max_items`
-    (counting from the highest of `high_seq + 1`, the reader's last
-    `seek_earliest` position and the `earliest_seq` of its last lag report, or
+    (counting from the highest of `high_seq + 1`, the reader's highest
+    `seek_earliest` position and the highest `earliest_seq` of its lag reports, or
     the lowest acknowledged sequence when none exists, through the highest
     acknowledged sequence,
     never cleared by later acknowledged reads because a timed-out fetch can
@@ -234,7 +234,11 @@ the empty reads that end a drain also take time) pass without progress, however
 long the whole drain takes. Progress is a queue item this drain has not been
 handed before, or a ring read that goes past the highest sequence number this
 drain has seen, so a service that hands out the same thing forever does not
-keep a drain alive. After an ambiguous queue claim the drain waits out the
+keep a drain alive. A server-cursor ring reader whose stored cursor a leader
+change has reset reads the retained entries again; those reads count as
+progress while they keep moving forward, for up to three such resets in one
+drain. Anything else is retried after a short pause. After an ambiguous queue
+claim the drain waits out the
 visibility timeout once more, and no longer than that however many claims stay
 ambiguous. A drain also stops after `drain_cap_s` (30 minutes) in any case, and
 a final read gives up after `final_read_timeout_s`. Each of these raises

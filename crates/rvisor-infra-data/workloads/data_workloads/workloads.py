@@ -75,6 +75,7 @@ class WorkloadIncomplete(TimeoutError):
 
 
 _DRAIN_STALE = "stale"
+_RING_REPLAYS_PER_DRAIN = 3
 
 
 @dataclass(frozen=True)
@@ -289,9 +290,9 @@ def _drain_until_idle(
 ) -> None:
     """Step until `drain_idle_rounds` empty steps in a row.
 
-    `step_fn` returns `(OUTCOME_OK, n)` for `n` new items, `(_DRAIN_STALE, 0)` for a step that
-    was neither empty nor new, and any other outcome for a step to retry after a backoff. Only
-    new items are progress. Gives up after `drain_timeout_s` without progress (plus at most
+    `step_fn` returns `(OUTCOME_OK, n)` for `n` new items; any other outcome, `_DRAIN_STALE`
+    for a step that was neither empty nor new included, is retried after a backoff. Only new
+    items are progress. Gives up after `drain_timeout_s` without progress (plus at most
     `max_extension_s` and a margin while `min_wait_until_fn` asks to wait), and after
     `drain_cap_s` in any case.
     """
@@ -327,8 +328,6 @@ def _drain_until_idle(
             else:
                 idle = 0
                 stalled_at = time.monotonic() + config.drain_timeout_s
-        elif outcome == _DRAIN_STALE:
-            idle = 0
         else:
             idle = 0
             backoff = _backoff_sleep(backoff, config, deadline)
@@ -963,26 +962,27 @@ class RingReaderClient:
         return outcome, count
 
     def drain(self, recorder: Any) -> None:
-        idle_sleep_s = 0.01
-        high = -1
+        high = prev = -1
+        replays = 0
 
         def drain_step() -> tuple[str, int]:
-            # Progress is a read that goes past the highest sequence number this drain has seen.
-            # A lag report followed by a seek, or a read of entries already seen, is neither that
-            # nor an empty read.
-            nonlocal high
+            # Progress is a read past the highest sequence number this drain has seen. A leader
+            # change resets a server-stored cursor to the earliest retained entry, so there a
+            # read that only moves on from the previous one is progress too, for a few such
+            # resets. A lag report, or anything else already seen, is not.
+            nonlocal high, prev, replays
             outcome, count, sought, top = self._step(recorder, drain=True)
-            if outcome != OUTCOME_OK:
-                return outcome, 0
-            if sought:
-                time.sleep(idle_sleep_s)
-                return _DRAIN_STALE, 0
-            if count and top <= high:
-                return _DRAIN_STALE, 0
-            high = max(high, top)
-            return outcome, count
+            if outcome != OUTCOME_OK or count == 0:
+                return (_DRAIN_STALE if outcome == OUTCOME_OK and sought else outcome), 0
+            went_back, prev = top <= prev, top
+            replays += went_back
+            replaying = self._cursor_mode == "server" and replays <= _RING_REPLAYS_PER_DRAIN
+            if top > high or (replaying and not went_back):
+                high = max(high, top)
+                return outcome, count
+            return _DRAIN_STALE, 0
 
-        _drain_until_idle(drain_step, self._config, "ring_fanout", idle_sleep_s=idle_sleep_s)
+        _drain_until_idle(drain_step, self._config, "ring_fanout", idle_sleep_s=0.01)
 
 
 # ---------------------------------------------------------------------------
