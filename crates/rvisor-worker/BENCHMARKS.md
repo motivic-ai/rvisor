@@ -252,3 +252,92 @@ state_file_plus_rebind   fds=64 (N=200): p50=  522.9 us  p95=  580.3 us  p99= 16
 
 - Bare-metal Linux and `arm64` Linux `SCM_RIGHTS` scaling (measurements ran on `x86_64` Linux `6.18.58.1` under WSL2).
 - Multi-batch (> 64 FDs) cutover latency under active high-QPS TCP accept load.
+
+---
+
+# Per-Job Cgroup Sampling and Bounded Job Series (`job_series`)
+
+Committed, reproducible optimized benchmark measuring per-round cgroup telemetry sampling (including `cpu.stat` `usage_usec` and `memory.peak` reset), steady-state `JobSeriesStore::record_samples_batch` append, halving at `SERIES_MAX_POINTS` (720 → 360), computed resident memory per full attempt, and full-range 720-point `JobSeriesStore::read` at **100, 1,000, and 5,000 live attempts**.
+
+## Command
+
+```sh
+cargo bench -p rvisor-worker --bench job_series
+```
+
+Benchmark source: [`benches/job_series.rs`](benches/job_series.rs) (`harness = false`, `#![forbid(unsafe_code)]`).
+
+## Run — Linux 7.0.0 (3 consecutive runs)
+
+- **Commit:** recorded in the commit introducing `benches/job_series.rs` on branch `control/worker-job-series` (parent `32cd6a6dbe3044cdf0dee9fb0c0e5bb2ee0ddea2`)
+- **Toolchain:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `cargo 1.100.0 (3acc79c0c 2026-11-05)`
+- **Build profile:** `bench` (`--release` optimized)
+- **Machine:** `x86_64`, `Intel(R) Xeon(R) 6975P-C` (96 on-line cores, 1 thread per core), 743 GiB RAM, KVM full virtualization
+- **OS / Kernel:** Linux `7.0.0-1017-aws` (`x86_64`); temporary directory on `ext4`
+
+> **Caveats:** Fake cgroup directories live as regular files on `ext4` in a fresh temporary directory, not real Linux cgroupfs, so `sample_p50` is a lower bound (real cgroupfs `cpu.stat` reads trigger kernel rstat flushes and cgroup locks). Resident memory per attempt (`mem_per_att`) is computed from container capacities and struct sizes (excluding allocator metadata).
+
+### Summary & Spread Across 3 Runs
+
+| Metric | Run 1 | Run 2 | Run 3 | Min–Max Spread |
+|---|---:|---:|---:|---:|
+| Single halving (720 → 360, p50 / p99) | 0.40 / 0.42 µs | 0.40 / 0.42 µs | 0.40 / 0.42 µs | **0.40–0.40 / 0.42–0.42 µs** |
+| 100 attempts: sample round p50 (fake `ext4` files) | 2.32 ms | 2.28 ms | 2.54 ms | **2.28–2.54 ms** |
+| 100 attempts: append round p50 | 2.24 µs | 2.33 µs | 2.41 µs | **2.24–2.41 µs** |
+| 100 attempts: halve all 100 in one round | 67.85 µs | 61.34 µs | 60.68 µs | **60.68–67.85 µs** |
+| 100 attempts: full 720-pt `read` p50 / p99 | 0.82 / 1.05 µs | 0.81 / 1.01 µs | 0.78 / 1.00 µs | **0.78–0.82 / 1.00–1.05 µs** |
+| 100 attempts: computed memory / full attempt | 23,229 B | 23,229 B | 23,229 B | **23,229 B** (22.68 KiB) |
+| 1,000 attempts: sample round p50 (fake `ext4` files) | 22.60 ms | 22.37 ms | 25.87 ms | **22.37–25.87 ms** |
+| 1,000 attempts: append round p50 | 30.20 µs | 29.56 µs | 30.95 µs | **29.56–30.95 µs** |
+| 1,000 attempts: halve all 1,000 in one round | 799.46 µs | 825.86 µs | 813.70 µs | **799.46–825.86 µs** |
+| 1,000 attempts: full 720-pt `read` p50 / p99 | 1.15 / 1.52 µs | 1.12 / 1.44 µs | 1.25 / 1.65 µs | **1.12–1.25 / 1.44–1.65 µs** |
+| 1,000 attempts: computed memory / full attempt | 23,342 B | 23,342 B | 23,342 B | **23,342 B** (22.80 KiB) |
+| 5,000 attempts: sample round p50 (fake `ext4` files) | 314.71 ms | 350.81 ms | 314.65 ms | **314.65–350.81 ms** |
+| 5,000 attempts: append round p50 | 337.18 µs | 419.31 µs | 435.22 µs | **337.18–435.22 µs** |
+| 5,000 attempts: halve all 5,000 in one round | 6,334.88 µs | 6,244.51 µs | 6,822.31 µs | **6.24–6.82 ms** |
+| 5,000 attempts: full 720-pt `read` p50 / p99 | 1.41 / 1.98 µs | 1.47 / 3.36 µs | 1.68 / 2.26 µs | **1.41–1.68 / 1.98–3.36 µs** |
+| 5,000 attempts: computed memory / full attempt | 23,282 B | 23,282 B | 23,282 B | **23,282 B** (22.74 KiB) |
+
+### Raw Output (Verbatim)
+
+```text
+--- Run 1 ---
+=== rvisor-worker JobSeriesStore & cgroup sampling benchmark ===
+note: fake cgroup files live in a fresh temp dir (tmpfs or disk, not real cgroupfs); sample-round read times are a lower bound.
+note: resident memory per attempt is computed from container capacities and struct sizes (excluding allocator metadata).
+single_halve (720 -> 360 points, N=1000): p50=0.40 us  p99=0.42 us  mean=0.41 us
+attempts   sample_p50(ms)   append_p50(us)    halve_all(us)  read720_p50(us)    read720_p99(us)     mem_per_att(B)
+100                  2.32             2.24            67.85             0.82               1.05              23229
+1000                22.60            30.20           799.46             1.15               1.52              23342
+5000               314.71           337.18          6334.88             1.41               1.98              23282
+--- Run 2 ---
+=== rvisor-worker JobSeriesStore & cgroup sampling benchmark ===
+note: fake cgroup files live in a fresh temp dir (tmpfs or disk, not real cgroupfs); sample-round read times are a lower bound.
+note: resident memory per attempt is computed from container capacities and struct sizes (excluding allocator metadata).
+single_halve (720 -> 360 points, N=1000): p50=0.40 us  p99=0.42 us  mean=0.40 us
+attempts   sample_p50(ms)   append_p50(us)    halve_all(us)  read720_p50(us)    read720_p99(us)     mem_per_att(B)
+100                  2.28             2.33            61.34             0.81               1.01              23229
+1000                22.37            29.56           825.86             1.12               1.44              23342
+5000               350.81           419.31          6244.51             1.47               3.36              23282
+--- Run 3 ---
+=== rvisor-worker JobSeriesStore & cgroup sampling benchmark ===
+note: fake cgroup files live in a fresh temp dir (tmpfs or disk, not real cgroupfs); sample-round read times are a lower bound.
+note: resident memory per attempt is computed from container capacities and struct sizes (excluding allocator metadata).
+single_halve (720 -> 360 points, N=1000): p50=0.40 us  p99=0.42 us  mean=0.41 us
+attempts   sample_p50(ms)   append_p50(us)    halve_all(us)  read720_p50(us)    read720_p99(us)     mem_per_att(B)
+100                  2.54             2.41            60.68             0.78               1.00              23229
+1000                25.87            30.95           813.70             1.25               1.65              23342
+5000               314.65           435.22          6822.31             1.68               2.26              23282
+```
+
+### Decision Settled
+
+1. **In-memory `JobSeriesStore` cost is negligible at 5,000 live attempts:** A steady-state append round across 5,000 attempts takes **337.18–435.22 µs** (< 0.05% of a 1 s sampling period) with zero per-sample allocations; a single 720 → 360 halving takes **0.40 µs** (and even a worst-case simultaneous halving of all 5,000 attempts takes **6.24–6.82 ms**); a full-range 720-point `read` completes in **1.41–1.68 µs** p50 (**1.98–3.36 µs** p99). No redesign of the series store or lock strategy is needed.
+2. **Memory footprint is bounded and small:** A full 720-point series occupies **23,229–23,342 B** (~22.7 KiB) per live attempt (`23,040 B` across the four `Vec<u64>` columns plus `HashMap` bucket overhead), i.e., ~111 MiB for 5,000 full live attempts and at most ~91 MiB for `SERIES_MAX_EXITED = 4096` full exited attempts.
+3. **Per-round cgroup sampling at 5,000 attempts:** Reading all 5 fake cgroup files (`memory.current`, `memory.peak` + reset write, `cpu.stat`, `memory.pressure`, `cpu.pressure`) on `ext4` takes **2.28–2.54 ms** at 100 attempts, **22.37–25.87 ms** at 1,000 attempts, and **314.65–350.81 ms** at 5,000 attempts — acceptable within a 1 s sampling period on regular files, keeping the single-pass `read_cgroup_telemetry` implementation unchanged. Because regular `ext4` files are a lower bound relative to real Linux cgroupfs, live-cgroupfs sampling at 5,000 concurrent cgroups should be verified on a real delegated cgroup v2 host; if needed, skipping unused PSI reads in the worker loop or holding directory FDs would cut per-job syscalls without changing `JobSeriesStore`.
+
+### Not Measured on This Host
+
+- Real Linux cgroupfs (`/sys/fs/cgroup`) virtual file read and `cpu.stat` rstat flush latency at 5,000 concurrent cgroups.
+- Concurrent multi-reader contention against the sampler thread under live dashboard traffic.
+
