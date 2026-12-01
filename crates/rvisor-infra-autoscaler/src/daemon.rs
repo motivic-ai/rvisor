@@ -1969,6 +1969,7 @@ mod tests {
     struct StallingStatusApi {
         addr: SocketAddr,
         status_calls: Arc<AtomicUsize>,
+        release_first: Arc<AtomicBool>,
         stop: Arc<AtomicBool>,
         handle: Option<JoinHandle<()>>,
     }
@@ -1978,6 +1979,7 @@ mod tests {
             let listener = TcpListener::bind("127.0.0.1:0").expect("bind stalling api");
             let addr = listener.local_addr().unwrap();
             let status_calls = Arc::new(AtomicUsize::new(0));
+            let release_first = Arc::new(AtomicBool::new(false));
             let stop = Arc::new(AtomicBool::new(false));
             let (first_status_tx, first_status_rx) = mpsc::channel();
 
@@ -1991,6 +1993,7 @@ mod tests {
             let list_body = format!("{{\"functions\":[{}]}}", entries.join(","));
 
             let calls_c = Arc::clone(&status_calls);
+            let release_c = Arc::clone(&release_first);
             let stop_c = Arc::clone(&stop);
 
             let handle = thread::spawn(move || {
@@ -2010,11 +2013,13 @@ mod tests {
                         if prev == 0 {
                             let _ = first_status_tx.send(());
                         }
-                        // Hold the connection open without writing so the client hits its
-                        // short timeout, exiting promptly once the client closes or test stops.
+                        // Hold the connection open without writing. The first call ends when the
+                        // test releases it; any later call ends only at the client's timeout.
                         let _ = stream.set_read_timeout(Some(Duration::from_millis(25)));
                         let mut scratch = [0u8; 64];
-                        while !stop_c.load(Ordering::Acquire) {
+                        while !stop_c.load(Ordering::Acquire)
+                            && !(prev == 0 && release_c.load(Ordering::Acquire))
+                        {
                             match stream.read(&mut scratch) {
                                 Ok(0) => break,
                                 Ok(_) => {}
@@ -2041,6 +2046,7 @@ mod tests {
                 Self {
                     addr,
                     status_calls,
+                    release_first,
                     stop,
                     handle: Some(handle),
                 },
@@ -2050,6 +2056,10 @@ mod tests {
 
         fn status_calls(&self) -> usize {
             self.status_calls.load(Ordering::Acquire)
+        }
+
+        fn release_first_status(&self) {
+            self.release_first.store(true, Ordering::Release);
         }
     }
 
@@ -2066,11 +2076,11 @@ mod tests {
     #[test]
     fn daemon_shutdown_aborts_function_round_before_remaining_pools() {
         let pool_count = 10;
-        let per_call_timeout = Duration::from_millis(250);
-        // Without stop checks between pools, one round stalls for at least
-        // `pool_count * per_call_timeout` (2500 ms). With early stop, shutdown finishes
-        // right after the single in-flight status call times out (~250 ms).
-        let shutdown_bound = Duration::from_millis(1_250);
+        let per_call_timeout = Duration::from_secs(2);
+        // The first status call is held until the stop flag is set and then released, so no
+        // timeout is involved when the round stops between pools. Without that check every
+        // remaining pool's call would run to `per_call_timeout`.
+        let shutdown_bound = per_call_timeout;
 
         let (api, first_status_rx) = StallingStatusApi::start(pool_count);
         let cfg = AutoscalerCliConfig {
@@ -2093,13 +2103,13 @@ mod tests {
 
         let shutdown_started = Instant::now();
         handle.shutdown();
+        api.release_first_status();
         let _ = handle.join().expect("daemon join");
         let elapsed = shutdown_started.elapsed();
 
         assert!(
             elapsed < shutdown_bound,
-            "shutdown took {elapsed:?}, expected < {shutdown_bound:?} (pools*timeout = {:?})",
-            per_call_timeout * pool_count as u32
+            "shutdown took {elapsed:?}, expected < {shutdown_bound:?}"
         );
         assert_eq!(
             api.status_calls(),
