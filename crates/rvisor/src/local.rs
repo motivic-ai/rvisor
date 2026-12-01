@@ -571,6 +571,7 @@ pub struct LocalStack {
     rpc_url: Option<String>,
     data_addr: Option<SocketAddr>,
     data_url: Option<String>,
+    data_socket: Option<PathBuf>,
     guest: Option<LocalGuest>,
     shell_guest: Option<LocalShellGuest>,
     api_key_file: Option<PathBuf>,
@@ -579,8 +580,10 @@ pub struct LocalStack {
     backend: EffectiveBackend,
     strict_g1: bool,
     state_dir: PathBuf,
-    // Drop order is declaration order: stop worker/api/scheduler/data children before removing temp dir.
+    // Drop order is declaration order: stop worker/api/scheduler/data children before closing
+    // the data Unix socket bridge and removing temp dirs.
     children: Vec<ChildGuard>,
+    _data_bridge: Option<DataUnixBridge>,
     _docker_cid: Option<DockerCidGuard>,
     sim: Option<SimServer>,
     _owned_temp_dir: Option<TempDirGuard>,
@@ -640,25 +643,31 @@ impl LocalStack {
             LocalMode::Sim => Self::start_sim(opts, state_dir, owned_temp_dir)?,
             LocalMode::Real => Self::start_real(opts, state_dir, owned_temp_dir, shutdown)?,
             LocalMode::Auto => match Self::try_start_real_for_auto(opts, &state_dir, shutdown) {
-                Ok(real_parts) => Self {
-                    api_addr: real_parts.api_addr,
-                    api_url: format!("http://{}", real_parts.api_addr),
-                    rpc_addr: real_parts.rpc_addr,
-                    rpc_url: real_parts.rpc_url(),
-                    data_addr: None,
-                    data_url: None,
-                    guest: real_parts.guest,
-                    shell_guest: real_parts.shell_guest,
-                    api_key_file: None,
-                    exposed_without_auth: None,
-                    backend: real_parts.backend,
-                    strict_g1: opts.strict_g1,
-                    state_dir,
-                    children: real_parts.children,
-                    _docker_cid: real_parts.docker_cid,
-                    sim: None,
-                    _owned_temp_dir: owned_temp_dir,
-                },
+                Ok(real_parts) => {
+                    let rpc_url = real_parts.rpc_url();
+                    let data_url = real_parts.data_addr.map(|a| a.to_string());
+                    Self {
+                        api_addr: real_parts.api_addr,
+                        api_url: format!("http://{}", real_parts.api_addr),
+                        rpc_addr: real_parts.rpc_addr,
+                        rpc_url,
+                        data_addr: real_parts.data_addr,
+                        data_url,
+                        data_socket: real_parts.data_socket,
+                        guest: real_parts.guest,
+                        shell_guest: real_parts.shell_guest,
+                        api_key_file: None,
+                        exposed_without_auth: None,
+                        backend: real_parts.backend,
+                        strict_g1: opts.strict_g1,
+                        state_dir,
+                        children: real_parts.children,
+                        _data_bridge: real_parts.data_bridge,
+                        _docker_cid: real_parts.docker_cid,
+                        sim: None,
+                        _owned_temp_dir: owned_temp_dir,
+                    }
+                }
                 Err(reason) => {
                     if shutdown.is_some_and(|s| s.load(Ordering::Acquire)) {
                         return Err(reason);
@@ -671,10 +680,13 @@ impl LocalStack {
             },
         };
 
-        // Start `rvisor-infra-data` natively in real, sim, and auto modes when available.
-        if stack.backend != EffectiveBackend::RealMacosDocker
-            && let Some((data_addr, data_child)) =
-                try_start_data_service(opts, &stack.state_dir, shutdown)?
+        // Start `rvisor-infra-data` natively for simulator and `rvisor-local-stack` modes
+        // (`RealDirect` already starts it before spawning workers so it can wire `--data-socket`).
+        if matches!(
+            stack.backend,
+            EffectiveBackend::Sim | EffectiveBackend::RealLocalStack
+        ) && let Some((data_addr, data_child)) =
+            try_start_data_service(opts, &stack.state_dir, shutdown)?
         {
             stack.data_addr = Some(data_addr);
             stack.data_url = Some(data_addr.to_string());
@@ -769,6 +781,12 @@ impl LocalStack {
         self.data_url.as_deref()
     }
 
+    /// Host Unix domain socket bridged to `rvisor-infra-data` and passed to real `rvisor-worker`
+    /// processes via `--data-socket` so sandboxes receive `/run/rvisor/data` out of the box.
+    pub fn data_socket(&self) -> Option<&Path> {
+        self.data_socket.as_deref()
+    }
+
     pub fn backend(&self) -> EffectiveBackend {
         self.backend
     }
@@ -817,6 +835,12 @@ impl LocalStack {
         }
         if let Some(ref data_url) = self.data_url {
             eprintln!("[rvisor local] data service (RVDT v1) at {data_url}");
+        }
+        if let Some(ref data_socket) = self.data_socket {
+            eprintln!(
+                "[rvisor local] in-sandbox /run/rvisor/data socket at {}",
+                data_socket.display()
+            );
         }
         if let Some(ref url) = self.exposed_without_auth {
             eprintln!(
@@ -910,6 +934,7 @@ impl LocalStack {
     /// Explicitly shut down simulator/children early (also called automatically on Drop).
     pub fn stop(&mut self) {
         self.children.clear();
+        self._data_bridge = None;
         self._docker_cid = None;
         if let Some(mut sim) = self.sim.take() {
             sim.shutdown();
@@ -944,6 +969,7 @@ impl LocalStack {
             rpc_url: None,
             data_addr: None,
             data_url: None,
+            data_socket: None,
             guest: None,
             shell_guest: None,
             api_key_file: None,
@@ -952,6 +978,7 @@ impl LocalStack {
             strict_g1: opts.strict_g1,
             state_dir,
             children: Vec::new(),
+            _data_bridge: None,
             _docker_cid: None,
             sim: Some(sim),
             _owned_temp_dir: owned_temp_dir,
@@ -965,13 +992,16 @@ impl LocalStack {
         shutdown: Option<&AtomicBool>,
     ) -> Result<Self, String> {
         let parts = start_real_components(opts, &state_dir, shutdown)?;
+        let rpc_url = parts.rpc_url();
+        let data_url = parts.data_addr.map(|a| a.to_string());
         Ok(Self {
             api_addr: parts.api_addr,
             api_url: format!("http://{}", parts.api_addr),
             rpc_addr: parts.rpc_addr,
-            rpc_url: parts.rpc_url(),
-            data_addr: None,
-            data_url: None,
+            rpc_url,
+            data_addr: parts.data_addr,
+            data_url,
+            data_socket: parts.data_socket,
             guest: parts.guest,
             shell_guest: parts.shell_guest,
             api_key_file: None,
@@ -980,6 +1010,7 @@ impl LocalStack {
             strict_g1: opts.strict_g1,
             state_dir,
             children: parts.children,
+            _data_bridge: parts.data_bridge,
             _docker_cid: parts.docker_cid,
             sim: None,
             _owned_temp_dir: owned_temp_dir,
@@ -1003,11 +1034,220 @@ impl LocalStack {
 struct RealParts {
     api_addr: SocketAddr,
     rpc_addr: Option<SocketAddr>,
+    data_addr: Option<SocketAddr>,
+    data_socket: Option<PathBuf>,
+    data_bridge: Option<DataUnixBridge>,
     backend: EffectiveBackend,
     children: Vec<ChildGuard>,
     docker_cid: Option<DockerCidGuard>,
     guest: Option<LocalGuest>,
     shell_guest: Option<LocalShellGuest>,
+}
+
+/// Safe upper bound for `sockaddr_un.sun_path` across macOS (104) and Linux (108).
+#[cfg(unix)]
+const MAX_UNIX_SOCKET_PATH_BYTES: usize = 100;
+
+/// In-process Unix domain socket -> loopback TCP bridge exposing the local `rvisor-infra-data`
+/// TCP listener at a host Unix socket path for `rvisor-worker --data-socket <path>`.
+///
+/// Both host clients (`RVISOR_DATA_URL`, TCP) and sandboxes (`/run/rvisor/data` -> warden
+/// `--data-socket`, Unix stream) speak plain byte-stream RVDT v1 to the exact same
+/// `rvisor-infra-data` instance.
+#[cfg(unix)]
+struct DataUnixBridge {
+    socket_path: PathBuf,
+    stop: Arc<AtomicBool>,
+    active_peers: Arc<
+        Mutex<
+            std::collections::HashMap<u64, (std::os::unix::net::UnixStream, std::net::TcpStream)>,
+        >,
+    >,
+    accept_thread: Option<thread::JoinHandle<()>>,
+    _owned_sock_dir: Option<TempDirGuard>,
+}
+
+#[cfg(unix)]
+impl DataUnixBridge {
+    fn start(state_dir: &Path, upstream_addr: SocketAddr) -> Result<Self, String> {
+        use std::collections::HashMap;
+        use std::net::{Shutdown, TcpStream};
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::net::{UnixListener, UnixStream};
+
+        let candidate = state_dir.join("data.sock");
+        let (socket_path, owned_sock_dir) =
+            if candidate.as_os_str().len() <= MAX_UNIX_SOCKET_PATH_BYTES {
+                (candidate, None)
+            } else {
+                let guard = TempDirGuard::new("rv-ds").map_err(|e| {
+                    format!("failed to create short temp dir for data Unix socket: {e}")
+                })?;
+                let path = guard.path().join("d.sock");
+                (path, Some(guard))
+            };
+
+        if socket_path.exists() {
+            let _ = fs::remove_file(&socket_path);
+        }
+        let listener = UnixListener::bind(&socket_path).map_err(|e| {
+            format!(
+                "failed to bind data Unix socket `{}`: {e}",
+                socket_path.display()
+            )
+        })?;
+        fs::set_permissions(&socket_path, fs::Permissions::from_mode(0o600)).map_err(|e| {
+            let _ = fs::remove_file(&socket_path);
+            format!(
+                "failed to chmod 0600 data Unix socket `{}`: {e}",
+                socket_path.display()
+            )
+        })?;
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let active_peers: Arc<Mutex<HashMap<u64, (UnixStream, TcpStream)>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let next_conn_id = Arc::new(AtomicU64::new(1));
+
+        let stop_bg = Arc::clone(&stop);
+        let peers_bg = Arc::clone(&active_peers);
+        let accept_thread = thread::Builder::new()
+            .name("rvisor-local-data-bridge".to_owned())
+            .spawn(move || {
+                for incoming in listener.incoming() {
+                    if stop_bg.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let Ok(unix_stream) = incoming else {
+                        if stop_bg.load(Ordering::Acquire) {
+                            break;
+                        }
+                        continue;
+                    };
+                    if stop_bg.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let conn_id = next_conn_id.fetch_add(1, Ordering::Relaxed);
+                    let peers = Arc::clone(&peers_bg);
+                    let stop_conn = Arc::clone(&stop_bg);
+                    let _ = thread::Builder::new()
+                        .name(format!("rvisor-data-conn-{conn_id}"))
+                        .spawn(move || {
+                            if stop_conn.load(Ordering::Acquire) {
+                                return;
+                            }
+                            let Ok(tcp_stream) =
+                                TcpStream::connect_timeout(&upstream_addr, Duration::from_secs(5))
+                            else {
+                                return;
+                            };
+                            let _ = tcp_stream.set_nodelay(true);
+
+                            let (Ok(mut unix_r), Ok(mut unix_w), Ok(unix_guard)) = (
+                                unix_stream.try_clone(),
+                                unix_stream.try_clone(),
+                                unix_stream.try_clone(),
+                            ) else {
+                                return;
+                            };
+                            let (Ok(mut tcp_r), Ok(mut tcp_w), Ok(tcp_guard)) = (
+                                tcp_stream.try_clone(),
+                                tcp_stream.try_clone(),
+                                tcp_stream.try_clone(),
+                            ) else {
+                                return;
+                            };
+
+                            if let Ok(mut map) = peers.lock() {
+                                if stop_conn.load(Ordering::Acquire) {
+                                    return;
+                                }
+                                map.insert(conn_id, (unix_guard, tcp_guard));
+                            }
+
+                            struct PeerRemoveGuard<'a> {
+                                id: u64,
+                                peers: &'a Mutex<HashMap<u64, (UnixStream, TcpStream)>>,
+                            }
+                            impl Drop for PeerRemoveGuard<'_> {
+                                fn drop(&mut self) {
+                                    if let Ok(mut map) = self.peers.lock() {
+                                        map.remove(&self.id);
+                                    }
+                                }
+                            }
+                            let _remove_guard = PeerRemoveGuard {
+                                id: conn_id,
+                                peers: &peers,
+                            };
+
+                            thread::scope(|s| {
+                                let u2t = s.spawn(move || {
+                                    let _ = io::copy(&mut unix_r, &mut tcp_w);
+                                    let _ = tcp_w.shutdown(Shutdown::Write);
+                                });
+                                let _ = io::copy(&mut tcp_r, &mut unix_w);
+                                let _ = unix_w.shutdown(Shutdown::Write);
+                                let _ = u2t.join();
+                            });
+                            let _ = unix_stream.shutdown(Shutdown::Both);
+                            let _ = tcp_stream.shutdown(Shutdown::Both);
+                        });
+                }
+            })
+            .map_err(|e| {
+                let _ = fs::remove_file(&socket_path);
+                format!("failed to spawn data Unix bridge thread: {e}")
+            })?;
+
+        Ok(Self {
+            socket_path,
+            stop,
+            active_peers,
+            accept_thread: Some(accept_thread),
+            _owned_sock_dir: owned_sock_dir,
+        })
+    }
+
+    fn socket_path(&self) -> &Path {
+        &self.socket_path
+    }
+}
+
+#[cfg(unix)]
+impl Drop for DataUnixBridge {
+    fn drop(&mut self) {
+        use std::net::Shutdown;
+        use std::os::unix::net::UnixStream;
+
+        self.stop.store(true, Ordering::Release);
+        // Wake blocking UnixListener::accept() immediately with a dummy connect.
+        let _ = UnixStream::connect(&self.socket_path);
+        if let Ok(mut map) = self.active_peers.lock() {
+            for (_, (u, t)) in map.drain() {
+                let _ = u.shutdown(Shutdown::Both);
+                let _ = t.shutdown(Shutdown::Both);
+            }
+        }
+        if let Some(handle) = self.accept_thread.take() {
+            let _ = handle.join();
+        }
+        let _ = fs::remove_file(&self.socket_path);
+    }
+}
+
+#[cfg(not(unix))]
+struct DataUnixBridge;
+
+#[cfg(not(unix))]
+impl DataUnixBridge {
+    fn start(_state_dir: &Path, _upstream_addr: SocketAddr) -> Result<Self, String> {
+        Err("Unix domain sockets are unsupported on this platform".to_owned())
+    }
+
+    fn socket_path(&self) -> &Path {
+        Path::new("")
+    }
 }
 
 /// Guest fixture seeded as a cold-boot spec into the local worker's blob dir.
@@ -1360,7 +1600,8 @@ fn build_api_command(
 ///
 /// By default (`opts.net == true`), passes `--net` and `--egress-uplink host` (or `none` if
 /// overridden), plus any `--net-tenant`, `--net-egress-block`, `--egress-uplink-allow`, and
-/// `--egress-uplink-deny` flags.
+/// `--egress-uplink-deny` flags. When `data_socket` is `Some`, also passes `--data-socket <path>`
+/// so spawned sandboxes receive `/run/rvisor/data` wired to the local `rvisor-infra-data` service.
 #[allow(clippy::too_many_arguments)]
 pub fn build_worker_command(
     worker_bin: &Path,
@@ -1369,6 +1610,7 @@ pub fn build_worker_command(
     blob_dir: &Path,
     journal_dir: &Path,
     peer_key_file: Option<&Path>,
+    data_socket: Option<&Path>,
     identity: Option<&str>,
     opts: &LocalUpOptions,
 ) -> Command {
@@ -1388,6 +1630,9 @@ pub fn build_worker_command(
     }
     if let Some(peer_key) = peer_key_file {
         cmd.arg("--peer-key-file").arg(peer_key);
+    }
+    if let Some(sock) = data_socket {
+        cmd.arg("--data-socket").arg(sock);
     }
     if let Some(uplink) = opts.effective_egress_uplink() {
         cmd.arg("--net").arg("--egress-uplink").arg(uplink.as_str());
@@ -1487,6 +1732,9 @@ fn start_real_components(
         return Ok(RealParts {
             api_addr: spec.api_addr,
             rpc_addr: None,
+            data_addr: None,
+            data_socket: None,
+            data_bridge: None,
             backend: EffectiveBackend::RealMacosDocker,
             children,
             docker_cid: Some(docker_cid),
@@ -1532,6 +1780,9 @@ fn start_real_components(
         return Ok(RealParts {
             api_addr,
             rpc_addr: None,
+            data_addr: None,
+            data_socket: None,
+            data_bridge: None,
             backend: EffectiveBackend::RealLocalStack,
             children,
             docker_cid: None,
@@ -1635,9 +1886,33 @@ fn start_real_components(
     let rpc_addr = wait_for_rpc_listen(&mut api_child, opts.startup_timeout, shutdown)?
         .map(client_addr_for_bind);
 
-    let mut children = Vec::with_capacity(2 + opts.workers);
+    let mut children = Vec::with_capacity(3 + opts.workers);
     children.push(sched_child);
     children.push(api_child);
+
+    // Start `rvisor-infra-data` before spawning workers so `--worker real` can pass a bridged
+    // Unix domain socket via `--data-socket` (and shutdown reverses children to stop workers
+    // before `rvisor-infra-data`).
+    let mut data_addr = None;
+    let mut data_socket = None;
+    let mut data_bridge = None;
+    if let Some((addr, data_child)) = try_start_data_service(opts, state_dir, shutdown)? {
+        data_addr = Some(addr);
+        children.push(data_child);
+        if matches!(worker_bins, WorkerBins::Warden { .. }) {
+            match DataUnixBridge::start(state_dir, addr) {
+                Ok(bridge) => {
+                    data_socket = Some(bridge.socket_path().to_path_buf());
+                    data_bridge = Some(bridge);
+                }
+                Err(reason) => {
+                    eprintln!(
+                        "[rvisor local] failed to start data Unix socket bridge ({reason}); continuing without in-sandbox /run/rvisor/data."
+                    );
+                }
+            }
+        }
+    }
 
     for idx in 0..opts.workers {
         let worker_child = match &worker_bins {
@@ -1660,6 +1935,7 @@ fn start_real_components(
                     &blob_dir,
                     &journal_dir,
                     peer_key_file.as_deref(),
+                    data_socket.as_deref(),
                     identity.as_deref(),
                     opts,
                 );
@@ -1714,6 +1990,9 @@ fn start_real_components(
     Ok(RealParts {
         api_addr,
         rpc_addr,
+        data_addr,
+        data_socket,
+        data_bridge,
         backend: EffectiveBackend::RealDirect,
         children,
         docker_cid: None,
@@ -2713,6 +2992,7 @@ mod tests {
             Path::new("/tmp/journal"),
             Some(Path::new("/tmp/peer.key")),
             None,
+            None,
             &opts,
         );
         let args = cmd_args(&cmd);
@@ -2721,10 +3001,136 @@ mod tests {
                 .any(|w| w == ["--net", "--egress-uplink", "host"]),
             "expected default worker argv to include --net --egress-uplink host, got {args:?}"
         );
+        assert!(!args.iter().any(|a| a == "--data-socket"));
         assert!(!args.iter().any(|a| a == "--net-tenant"));
         assert!(!args.iter().any(|a| a == "--net-egress-block"));
         assert!(!args.iter().any(|a| a == "--egress-uplink-allow"));
         assert!(!args.iter().any(|a| a == "--egress-uplink-deny"));
+    }
+
+    #[test]
+    fn worker_command_forwards_data_socket_when_present() {
+        let opts = LocalUpOptions::default();
+        let cmd = build_worker_command(
+            Path::new("/bin/rvisor-worker"),
+            Path::new("/bin/rvisor-warden"),
+            SocketAddr::from(([127, 0, 0, 1], 7000)),
+            Path::new("/tmp/blobs"),
+            Path::new("/tmp/journal"),
+            Some(Path::new("/tmp/peer.key")),
+            Some(Path::new("/tmp/state/data.sock")),
+            None,
+            &opts,
+        );
+        let args = cmd_args(&cmd);
+        assert!(
+            args.windows(2)
+                .any(|w| w == ["--data-socket", "/tmp/state/data.sock"]),
+            "expected --data-socket /tmp/state/data.sock, got {args:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn data_unix_bridge_forwards_bidirectional_bytes_and_cleans_up_on_drop() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::net::UnixStream;
+
+        // Spin up an ephemeral loopback TCP echo server.
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind echo server");
+        let upstream_addr = listener.local_addr().expect("echo addr");
+        let echo_stop = Arc::new(AtomicBool::new(false));
+        let echo_stop_bg = Arc::clone(&echo_stop);
+        let echo_thread = thread::spawn(move || {
+            for conn in listener.incoming() {
+                if echo_stop_bg.load(Ordering::Acquire) {
+                    break;
+                }
+                if let Ok(mut stream) = conn {
+                    thread::spawn(move || {
+                        let mut buf = [0u8; 256];
+                        while let Ok(n) = stream.read(&mut buf) {
+                            if n == 0 {
+                                break;
+                            }
+                            if stream.write_all(&buf[..n]).is_err() {
+                                break;
+                            }
+                        }
+                    });
+                }
+            }
+        });
+
+        // 1. Standard short state_dir binds `<state_dir>/data.sock` with mode 0600.
+        let tmp = TempDirGuard::new("rvisor-data-bridge-test").expect("temp dir");
+        let bridge = DataUnixBridge::start(tmp.path(), upstream_addr).expect("start bridge");
+        let sock_path = bridge.socket_path().to_path_buf();
+        assert_eq!(sock_path, tmp.path().join("data.sock"));
+        let mode = fs::metadata(&sock_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+
+        let mut client = UnixStream::connect(&sock_path).expect("connect unix bridge");
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("set read timeout");
+        client.write_all(b"RVDT-ping-1").expect("write 1");
+        let mut resp = [0u8; 11];
+        client.read_exact(&mut resp).expect("read 1");
+        assert_eq!(&resp, b"RVDT-ping-1");
+
+        // Second concurrent connection also works cleanly.
+        let mut client2 = UnixStream::connect(&sock_path).expect("connect unix bridge 2");
+        client2
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("set read timeout 2");
+        client2.write_all(b"RVDT-ping-2").expect("write 2");
+        let mut resp2 = [0u8; 11];
+        client2.read_exact(&mut resp2).expect("read 2");
+        assert_eq!(&resp2, b"RVDT-ping-2");
+
+        // Dropping the bridge unlinks the socket even if a client is still open.
+        drop(bridge);
+        assert!(
+            !sock_path.exists(),
+            "expected bridge socket {} to be unlinked on drop",
+            sock_path.display()
+        );
+        drop(client);
+        drop(client2);
+
+        // 2. Long state_dir (> 100 bytes) falls back to a short RAII temp dir cleanly.
+        let deep_dir = tmp
+            .path()
+            .join("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+            .join("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+            .join("cccccccccccccccccccccccccccccccccccccccc");
+        fs::create_dir_all(&deep_dir).expect("create deep dir");
+        let long_bridge =
+            DataUnixBridge::start(&deep_dir, upstream_addr).expect("start long-path bridge");
+        let long_sock = long_bridge.socket_path().to_path_buf();
+        assert!(
+            long_sock.as_os_str().len() <= MAX_UNIX_SOCKET_PATH_BYTES,
+            "expected fallback socket path <= {MAX_UNIX_SOCKET_PATH_BYTES} bytes, got {}",
+            long_sock.display()
+        );
+        let mut client3 = UnixStream::connect(&long_sock).expect("connect fallback unix bridge");
+        client3
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("set read timeout 3");
+        client3.write_all(b"ok").expect("write 3");
+        let mut resp3 = [0u8; 2];
+        client3.read_exact(&mut resp3).expect("read 3");
+        assert_eq!(&resp3, b"ok");
+        drop(client3);
+        let fallback_parent = long_sock.parent().unwrap().to_path_buf();
+        drop(long_bridge);
+        assert!(!long_sock.exists());
+        assert!(!fallback_parent.exists());
+
+        echo_stop.store(true, Ordering::Release);
+        let _ = std::net::TcpStream::connect(upstream_addr);
+        let _ = echo_thread.join();
     }
 
     #[test]
@@ -2740,6 +3146,7 @@ mod tests {
             SocketAddr::from(([127, 0, 0, 1], 7000)),
             Path::new("/tmp/blobs"),
             Path::new("/tmp/journal"),
+            None,
             None,
             Some("local-worker-0"),
             &opts,
@@ -2769,6 +3176,7 @@ mod tests {
             SocketAddr::from(([127, 0, 0, 1], 7000)),
             Path::new("/tmp/blobs"),
             Path::new("/tmp/journal"),
+            None,
             None,
             None,
             &opts,
@@ -2802,6 +3210,7 @@ mod tests {
             SocketAddr::from(([127, 0, 0, 1], 7000)),
             Path::new("/tmp/blobs"),
             Path::new("/tmp/journal"),
+            None,
             None,
             None,
             &opts,

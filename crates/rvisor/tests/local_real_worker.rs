@@ -9,7 +9,8 @@
 
 use std::collections::BTreeSet;
 use std::fs;
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -461,4 +462,133 @@ fn local_up_real_worker_enables_net_and_host_uplink_by_default_and_respects_no_n
             "expected rvisor-warden to omit `--nic-socket` with `--no-net`, got {wardens:?}"
         );
     }
+}
+
+fn flag_value<'a>(cmdline: &'a [String], flag: &str) -> Option<&'a str> {
+    cmdline
+        .windows(2)
+        .find(|w| w[0] == flag)
+        .map(|w| w[1].as_str())
+}
+
+#[test]
+fn local_up_real_worker_wires_data_socket_to_worker_and_warden() {
+    let Some(bin_dir) = real_bin_dir() else {
+        return;
+    };
+    if !bin_dir.join("rvisor-infra-data").is_file() {
+        let msg = format!(
+            "rvisor-infra-data binary missing in {}; build with `cargo build --bin rvisor-infra-data`",
+            bin_dir.display()
+        );
+        assert!(
+            std::env::var_os("RVISOR_REQUIRE_REAL_WORKER").is_none(),
+            "{msg}"
+        );
+        eprintln!("skipping: {msg}");
+        return;
+    }
+
+    let tmp = TempDir::new("data-socket");
+    let sock_path: PathBuf;
+    {
+        let (guard, env) = local_up_real(&bin_dir, &tmp);
+        let rvisor_pid = guard.0.as_ref().unwrap().id();
+        assert!(
+            env.contains_key("RVISOR_DATA_URL"),
+            "expected RVISOR_DATA_URL in local up env, got {env:?}"
+        );
+
+        create_running_guest(&env);
+
+        let workers = find_descendant_cmdlines(rvisor_pid, "rvisor-worker");
+        assert!(
+            !workers.is_empty(),
+            "expected a live rvisor-worker descendant"
+        );
+        let worker_sock = flag_value(&workers[0], "--data-socket").unwrap_or_else(|| {
+            panic!(
+                "expected rvisor-worker to receive `--data-socket <path>`, got {:?}",
+                workers[0]
+            )
+        });
+        sock_path = PathBuf::from(worker_sock);
+        assert!(
+            sock_path.exists(),
+            "expected bridged data Unix socket {} to exist",
+            sock_path.display()
+        );
+
+        let wardens = find_descendant_cmdlines(rvisor_pid, "rvisor-warden");
+        assert!(
+            !wardens.is_empty(),
+            "expected a live rvisor-warden descendant"
+        );
+        for cmdline in &wardens {
+            assert_eq!(
+                flag_value(cmdline, "--data-socket"),
+                Some(worker_sock),
+                "expected rvisor-warden to receive `--data-socket {worker_sock}`, got {cmdline:?}"
+            );
+            assert_eq!(
+                flag_value(cmdline, "--data-namespace"),
+                Some("tenant-1"),
+                "expected rvisor-warden to receive `--data-namespace tenant-1`, got {cmdline:?}"
+            );
+        }
+
+        // Prove the bridged Unix socket speaks live RVDT v1 to the spawned `rvisor-infra-data`.
+        let mut stream = UnixStream::connect(&sock_path).expect("connect bridged data Unix socket");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("set read timeout");
+        stream
+            .set_write_timeout(Some(Duration::from_secs(5)))
+            .expect("set write timeout");
+
+        // RVDT v1 PING frame: <4sHHHHQI header + 8-byte u64 nonce payload.
+        let nonce: u64 = 0xCAFE_BABE_1234_5678;
+        let mut ping = [0u8; 32];
+        ping[0..4].copy_from_slice(b"RVDT");
+        ping[4..6].copy_from_slice(&1u16.to_le_bytes());
+        ping[6..8].copy_from_slice(&0u16.to_le_bytes());
+        ping[8..10].copy_from_slice(&0x0002u16.to_le_bytes());
+        ping[10..12].copy_from_slice(&0u16.to_le_bytes());
+        ping[12..20].copy_from_slice(&7u64.to_le_bytes());
+        ping[20..24].copy_from_slice(&8u32.to_le_bytes());
+        ping[24..32].copy_from_slice(&nonce.to_le_bytes());
+        stream.write_all(&ping).expect("write RVDT PING");
+
+        let mut hdr = [0u8; 24];
+        stream.read_exact(&mut hdr).expect("read RVDT PING reply");
+        assert_eq!(&hdr[0..4], b"RVDT", "unexpected RVDT magic in reply");
+        let version = u16::from_le_bytes([hdr[4], hdr[5]]);
+        let flags = u16::from_le_bytes([hdr[6], hdr[7]]);
+        let opcode = u16::from_le_bytes([hdr[8], hdr[9]]);
+        let status = u16::from_le_bytes([hdr[10], hdr[11]]);
+        let stream_id = u64::from_le_bytes(hdr[12..20].try_into().unwrap());
+        let payload_len = u32::from_le_bytes(hdr[20..24].try_into().unwrap());
+        assert_eq!(version, 1);
+        assert_ne!(
+            flags & 0x0001,
+            0,
+            "expected FLAG_RESPONSE in RVDT PING reply (flags={flags:#x})"
+        );
+        assert_eq!(opcode, 0x0002);
+        assert_eq!(status, 0, "expected STATUS_OK in RVDT PING reply");
+        assert_eq!(stream_id, 7);
+        assert_eq!(payload_len, 16, "expected 16-byte PING reply payload");
+        let mut payload = [0u8; 16];
+        stream.read_exact(&mut payload).expect("read PING payload");
+        let echoed_nonce = u64::from_le_bytes(payload[0..8].try_into().unwrap());
+        let server_time_ms = u64::from_le_bytes(payload[8..16].try_into().unwrap());
+        assert_eq!(echoed_nonce, nonce);
+        assert!(server_time_ms > 0, "expected positive server_time_ms");
+    }
+
+    assert!(
+        !sock_path.exists(),
+        "expected bridged data Unix socket {} to be removed after local up shutdown",
+        sock_path.display()
+    );
 }
