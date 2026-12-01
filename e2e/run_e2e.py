@@ -1243,11 +1243,19 @@ def run_m2_tier(*, strict: bool, ubuntu: bool = False) -> list[CaseResult]:
 
     def case_exec_with_snapshot() -> str:
         with start() as sb:
-            res = sb.exec("echo", "snap-step", snapshot=True)
+            if ubuntu:
+                res = sb.exec("/bin/sh", "-c", "echo saved > /tmp/checkpoint", snapshot=True)
+            else:
+                res = sb.exec("echo", "snap-step", snapshot=True)
             if res.exit_code != 0:
                 raise AssertionError(f"exec snapshot failed: {res}")
             if not res.snapshot_id:
                 raise AssertionError("exec(..., snapshot=True) returned empty snapshot_id")
+            if ubuntu:
+                with rvisor.Sandbox(image=rvisor.Image.from_snapshot(res.snapshot_id), wait_ready=True) as clone:
+                    restored = clone.exec("/bin/sh", "-c", 'printf "%s:" "$BASE"; cat /tmp/checkpoint', timeout=10)
+                    if (restored.exit_code, restored.stdout) != (0, "inherited:saved\n"):
+                        raise AssertionError(f"restored exec lost environment or checkpointed file: {restored}")
             return f"snapshot_id={res.snapshot_id}"
 
     def case_guest_exec() -> str:
