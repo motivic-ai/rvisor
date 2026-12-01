@@ -1691,3 +1691,287 @@ fn refuses_invalid_fields_aliases_oci_refs_quotas_and_store_caps() {
     assert_eq!(name_cap.status, 429, "{}", name_cap.body);
     assert_eq!(name_cap.error(), Some("too_many_build_names"));
 }
+
+// ---------------------------------------------------------------------------
+// 8. End-to-end test with real rvisor-infra-scheduler and rvisor-worker (Linux)
+// ---------------------------------------------------------------------------
+
+#[cfg(target_os = "linux")]
+mod real_e2e {
+    use std::path::Path;
+    use std::process::{Child, Command, Stdio};
+    use std::sync::OnceLock;
+
+    use rvisor_image::ImageReader;
+
+    use super::*;
+
+    /// Terminates and reaps the exact spawned child PID on drop.
+    struct ChildGuard(Child);
+
+    impl ChildGuard {
+        fn spawn(cmd: &mut Command) -> Self {
+            Self(
+                cmd.stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::inherit())
+                    .spawn()
+                    .expect("spawn stack process"),
+            )
+        }
+    }
+
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            let _ = Command::new("kill")
+                .args(["-TERM", &self.0.id().to_string()])
+                .stderr(Stdio::null())
+                .status();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < deadline && matches!(self.0.try_wait(), Ok(None)) {
+                thread::sleep(Duration::from_millis(20));
+            }
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    fn ensure_sibling_bins() -> (PathBuf, PathBuf) {
+        static BINS: OnceLock<(PathBuf, PathBuf)> = OnceLock::new();
+        BINS.get_or_init(|| {
+            let api_bin = PathBuf::from(env!("CARGO_BIN_EXE_rvisor-infra-api"));
+            let bin_dir = api_bin.parent().expect("profile dir").to_path_buf();
+            let sched = bin_dir.join("rvisor-infra-scheduler");
+            let worker = bin_dir.join("rvisor-worker");
+            if !sched.is_file() || !worker.is_file() {
+                let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+                let mut cmd = Command::new(env!("CARGO"));
+                cmd.current_dir(root).args([
+                    "build",
+                    "-p",
+                    "rvisor-infra-scheduler",
+                    "-p",
+                    "rvisor-worker",
+                ]);
+                if bin_dir.file_name().is_some_and(|n| n == "release") {
+                    cmd.arg("--release");
+                }
+                let status = cmd
+                    .status()
+                    .expect("build rvisor-infra-scheduler and rvisor-worker");
+                assert!(
+                    status.success(),
+                    "failed to build scheduler/worker binaries: {status}"
+                );
+            }
+            assert!(sched.is_file(), "missing {}", sched.display());
+            assert!(worker.is_file(), "missing {}", worker.display());
+            (sched, worker)
+        })
+        .clone()
+    }
+
+    fn wait_for_addr_file(path: &Path) -> SocketAddr {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while Instant::now() < deadline {
+            if let Ok(s) = fs::read_to_string(path)
+                && let Ok(addr) = s.trim().parse()
+            {
+                return addr;
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+        panic!("{} was not written in time", path.display());
+    }
+
+    fn poll_until_exited(addr: SocketAddr, key: &str, job_id: &str) -> Resp {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let resp = send_request(
+                addr,
+                "GET",
+                &format!("/v1/image-builds/{job_id}"),
+                Some(key),
+                &[],
+                b"",
+            );
+            assert_eq!(resp.status, 200, "poll {job_id}: {}", resp.body);
+            if resp.field("state") == Some("exited") {
+                return resp;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "image build {job_id} did not exit within 30s; last response: {}",
+                resp.body
+            );
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    #[test]
+    fn end_to_end_real_scheduler_and_worker_builds_and_caches() {
+        let (sched_bin, worker_bin) = ensure_sibling_bins();
+
+        let tmp = TempDir::new("e2e-real");
+        let sched_dir = tmp.0.join("sched");
+        let blob_dir = tmp.0.join("blobs");
+        let journal_dir = tmp.0.join("journal");
+        fs::create_dir_all(&sched_dir).expect("mkdir sched");
+        fs::create_dir_all(&blob_dir).expect("mkdir blobs");
+        fs::create_dir_all(&journal_dir).expect("mkdir journal");
+
+        let sched_addr_file = tmp.0.join("sched.addr");
+        let _scheduler = ChildGuard::spawn(
+            Command::new(&sched_bin)
+                .args(["--listen", "127.0.0.1:0", "--lease-duration-ms", "60000"])
+                .arg("--state-dir")
+                .arg(&sched_dir)
+                .arg("--addr-file")
+                .arg(&sched_addr_file),
+        );
+        let sched_addr = wait_for_addr_file(&sched_addr_file);
+
+        let _worker = ChildGuard::spawn(
+            Command::new(&worker_bin)
+                .args(["--control-plane", &sched_addr.to_string()])
+                .args(["--listen", "127.0.0.1:0"])
+                .arg("--blob-dir")
+                .arg(&blob_dir)
+                .arg("--journal-dir")
+                .arg(&journal_dir)
+                .arg("--warden-bin")
+                .arg(tmp.0.join("no-warden")),
+        );
+
+        let store = Arc::new(LocalDirStore::open(&blob_dir).expect("open blob store"));
+        let tenants = TenantRegistry::new();
+        let tenant_key = add_tenant(&tenants, 42, "builder");
+        let admin_key = "e2e-admin-key";
+
+        let api = ApiServer::start(
+            ApiConfig::new(
+                "127.0.0.1:0".parse().unwrap(),
+                ApiBackend::RemoteLog(sched_addr),
+            )
+            .with_api_key(Some(admin_key.to_owned()))
+            .with_tenants(tenants)
+            .with_spec_store(SpecStore::new(Arc::clone(&store) as Arc<dyn BlobStore>)),
+        )
+        .expect("start ApiServer");
+
+        // Wait for the real worker to join the real scheduler.
+        let join_deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let w = send_request(
+                api.local_addr(),
+                "GET",
+                "/v1/workers",
+                Some(admin_key),
+                &[],
+                b"",
+            );
+            if w.status == 200 && w.body.contains("worker_id") {
+                break;
+            }
+            assert!(
+                Instant::now() < join_deadline,
+                "worker did not join scheduler within 20s; last /v1/workers: {}",
+                w.body
+            );
+            thread::sleep(Duration::from_millis(50));
+        }
+
+        // Upload a RUN-free build context tar.
+        let ctx_tar = build_tar(&[
+            (
+                "Dockerfile",
+                b"FROM scratch\nCOPY hello.txt /app/hello.txt\n",
+            ),
+            ("hello.txt", b"hello-from-api-e2e"),
+        ]);
+        let up = send_request(
+            api.local_addr(),
+            "POST",
+            "/v1/image-builds/contexts",
+            Some(&tenant_key),
+            &[("Content-Type", "application/x-tar")],
+            &ctx_tar,
+        );
+        assert_eq!(up.status, 201, "upload context: {}", up.body);
+        let ctx_hex = up.field("context").expect("context id").to_owned();
+
+        // First named build: executes on the real worker and produces the built image + cache.
+        let submit_body = format!(r#"{{"context":"{ctx_hex}","name":"e2e-app"}}"#);
+        let sub1 = send_request(
+            api.local_addr(),
+            "POST",
+            "/v1/image-builds",
+            Some(&tenant_key),
+            &[("Content-Type", "application/json")],
+            submit_body.as_bytes(),
+        );
+        assert_eq!(sub1.status, 202, "submit 1: {}", sub1.body);
+        let job1 = sub1.field("job_id").expect("job_id 1").to_owned();
+
+        let done1 = poll_until_exited(api.local_addr(), &tenant_key, &job1);
+        assert_eq!(done1.field("reason"), Some("exited"), "{}", done1.body);
+        assert_eq!(done1.u64_field("exit_code"), Some(0), "{}", done1.body);
+        let image1_hex = done1.field("image").expect("built image id").to_owned();
+        let receipt1_hex = done1.field("result").expect("receipt id").to_owned();
+        assert!(
+            done1.u64_field("cache_misses").unwrap_or(0) > 0,
+            "cold build should have cache misses: {}",
+            done1.body
+        );
+
+        let image1_id = parse_blob_id_hex(&image1_hex).expect("parse image id");
+        let receipt1_id = parse_blob_id_hex(&receipt1_hex).expect("parse receipt id");
+        let receipt1 =
+            ImageBuildReceipt::load(store.as_ref(), &receipt1_id).expect("load receipt 1");
+        assert_eq!(receipt1.image, image1_id);
+        let reader = ImageReader::load(store.as_ref(), &image1_id).expect("load built image");
+        let ino = reader
+            .resolve_path("/app/hello.txt")
+            .expect("resolve /app/hello.txt")
+            .expect("/app/hello.txt exists in built image");
+        assert_eq!(
+            reader
+                .read_file(store.as_ref(), ino)
+                .expect("read /app/hello.txt"),
+            b"hello-from-api-e2e"
+        );
+
+        // Second unchanged submit with the same name: must hit cache on every step.
+        let sub2 = send_request(
+            api.local_addr(),
+            "POST",
+            "/v1/image-builds",
+            Some(&tenant_key),
+            &[("Content-Type", "application/json")],
+            submit_body.as_bytes(),
+        );
+        assert_eq!(sub2.status, 202, "submit 2: {}", sub2.body);
+        let job2 = sub2.field("job_id").expect("job_id 2").to_owned();
+
+        let done2 = poll_until_exited(api.local_addr(), &tenant_key, &job2);
+        assert_eq!(done2.field("reason"), Some("exited"), "{}", done2.body);
+        assert_eq!(done2.u64_field("exit_code"), Some(0), "{}", done2.body);
+        assert_eq!(
+            done2.field("image"),
+            Some(image1_hex.as_str()),
+            "cached build should produce the same image id: {}",
+            done2.body
+        );
+        assert!(
+            done2.u64_field("cache_hits").unwrap_or(0) > 0,
+            "second build should report cache hits: {}",
+            done2.body
+        );
+        assert_eq!(
+            done2.u64_field("cache_misses"),
+            Some(0),
+            "unchanged second build should report zero cache misses: {}",
+            done2.body
+        );
+    }
+}
