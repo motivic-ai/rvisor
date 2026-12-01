@@ -1139,7 +1139,7 @@ fn attach_cli_style_watcher_callback(
     dir: Arc<ApiIngressDirectory>,
     pool: Arc<ServicePool>,
     coord: &Arc<ScaleFromZeroCoordinator>,
-    refreshes: Arc<AtomicUsize>,
+    refreshes: Option<Arc<AtomicUsize>>,
 ) {
     let coord_weak = Arc::downgrade(coord);
     watcher.set_on_refresh(Arc::new(move |svc_id| {
@@ -1152,7 +1152,9 @@ fn attach_cli_style_watcher_callback(
                 pool.upsert_replica_state(job_id, endpoint, true, None);
             }
         }
-        refreshes.fetch_add(1, Ordering::AcqRel);
+        if let Some(counter) = &refreshes {
+            counter.fetch_add(1, Ordering::AcqRel);
+        }
         if pool.eligible_replica_count() > 0
             && let Some(coord) = coord_weak.upgrade()
         {
@@ -1449,7 +1451,7 @@ fn service_router_enforces_api_directory_hold_settings_on_first_cold_requests() 
             Arc::clone(&dir_a),
             Arc::clone(&pool_a),
             &coord_a,
-            Arc::clone(&refreshes_a),
+            Some(Arc::clone(&refreshes_a)),
         );
 
         let mut router_a = ServiceRouter::start(
@@ -1491,6 +1493,15 @@ fn service_router_enforces_api_directory_hold_settings_on_first_cold_requests() 
         assert_eq!(second_status, StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(coord_a.hold_stats().global_held_conns, 1);
 
+        // Wait for the initial inline refresh to complete before releasing wake so the
+        // post-release count proves a watcher refresh ran after `release_wake()`.
+        wait_until(
+            || refreshes_a.load(Ordering::Acquire) >= 1,
+            "initial inline refresh A to finish",
+        )
+        .await;
+        let refreshes_before_release = refreshes_a.load(Ordering::Acquire);
+
         // Release wake (version 1 -> 2, replica becomes ready); watcher refreshes directory,
         // copies post-wake hold settings and replica onto pool_a, and notifies coordinator.
         api_a.release_wake();
@@ -1498,8 +1509,8 @@ fn service_router_enforces_api_directory_hold_settings_on_first_cold_requests() 
         assert_eq!(first_status, StatusCode::OK);
         assert_eq!(first_body.as_ref(), b"ok");
         wait_until(
-            || refreshes_a.load(Ordering::Acquire) >= 1,
-            "watcher refresh A to finish",
+            || refreshes_a.load(Ordering::Acquire) > refreshes_before_release,
+            "post-release watcher refresh A to finish",
         )
         .await;
         assert_eq!(pool_a.hold_timeout(), Some(Duration::from_millis(4_000)));
@@ -1566,13 +1577,12 @@ fn service_router_enforces_api_directory_hold_settings_on_first_cold_requests() 
             },
             Arc::clone(&wakeup_b),
         ));
-        let refreshes_b = Arc::new(AtomicUsize::new(0));
         attach_cli_style_watcher_callback(
             &watcher_b,
             Arc::clone(&dir_b),
             Arc::clone(&pool_b),
             &coord_b,
-            Arc::clone(&refreshes_b),
+            None,
         );
 
         let mut router_b = ServiceRouter::start(

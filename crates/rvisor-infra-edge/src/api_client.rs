@@ -351,6 +351,17 @@ impl CachedLookupEntry {
             Self::Positive { expires_at, .. } | Self::Negative { expires_at, .. } => *expires_at,
         }
     }
+
+    fn directory_version(&self) -> Option<u64> {
+        match self {
+            Self::Positive {
+                directory_version, ..
+            } => Some(*directory_version),
+            Self::Negative {
+                directory_version, ..
+            } => *directory_version,
+        }
+    }
 }
 
 /// Make room for `key`: sweep expired entries once the map is at [`MAX_CACHED_HOSTS`].
@@ -368,6 +379,10 @@ struct DirectoryCacheState {
     /// Persistent live pools keyed by `service_id` so refreshes reconcile in-place
     /// without resetting active `InFlightLease` counters.
     pools_by_service: HashMap<String, Arc<ServicePool>>,
+    /// Highest `directory_version` of a `ReplicaPool` lookup applied to each service's live pool.
+    /// Bounded identically to `pools_by_service` so a strictly older lookup can never downgrade
+    /// the pool or its settings.
+    applied_version_by_service: HashMap<String, u64>,
     /// Reverse index `service_id -> known normalized hostnames` for targeted invalidation.
     hostnames_by_service: HashMap<String, HashSet<String>>,
     /// Highest observed `directory_version` across lookup, error, ACME, and wakeup calls.
@@ -390,6 +405,7 @@ impl ApiIngressDirectory {
             state: RwLock::new(DirectoryCacheState {
                 by_host: HashMap::new(),
                 pools_by_service: HashMap::new(),
+                applied_version_by_service: HashMap::new(),
                 hostnames_by_service: HashMap::new(),
                 directory_version: 0,
             }),
@@ -644,6 +660,31 @@ impl ApiIngressDirectory {
         Ok(Some((owner_tenant_id, job_id)))
     }
 
+    /// Return a snapshot of all known normalized hostnames registered for `service_id`.
+    fn hostnames_for_service(&self, service_id: &str) -> Vec<String> {
+        self.state
+            .read()
+            .unwrap()
+            .hostnames_by_service
+            .get(service_id)
+            .map(|set| set.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    /// Query `GET /v1/ingress/lookup` for `hostname` without consulting the cache, applying the
+    /// result to the cache and live pool under the monotonic version rule.
+    ///
+    /// Returns `Ok(resolved)` or a definitive negative error (`NotFound`,
+    /// `ReservedPlatformDomain`, `CustomDomainUnverified`, `CustomDomainRevoked`) when the API
+    /// returned a definitive answer, or `Err(IngressResolveError::Unavailable)` on a transient
+    /// failure (5xx, transport error, or non-scoped auth failure that is not cached).
+    pub fn refresh_hostname(&self, hostname: &str) -> Result<ResolvedService, IngressResolveError> {
+        let Some(key) = normalize_cache_key(hostname) else {
+            return Err(IngressResolveError::NotFound);
+        };
+        self.fetch_and_apply_hostname(&key)
+    }
+
     /// Reconcile a fresh [`ApiIngressLookup`] into the cache and live [`ServicePool`] map.
     fn apply_lookup_to_cache(
         &self,
@@ -679,101 +720,179 @@ impl ApiIngressDirectory {
             st.directory_version = lookup.directory_version;
         }
 
-        let resolved = match &lookup.target {
+        let host_has_newer = st
+            .by_host
+            .get(cache_key)
+            .and_then(CachedLookupEntry::directory_version)
+            .is_some_and(|v| v > lookup.directory_version);
+
+        let (resolved, should_cache) = match &lookup.target {
             ApiIngressTarget::ReplicaPool(target) => {
-                let pool = match st.pools_by_service.get(&target.service_id) {
-                    Some(existing) => {
-                        let pool = Arc::clone(existing);
-                        pool.set_policy(target.balancing_policy.clone());
-                        pool.set_scale_from_zero(target.scale_from_zero);
-                        pool
-                    }
-                    None => {
-                        let pool = Arc::new(ServicePool::new(
-                            target.service_id.clone(),
-                            target.tenant_id,
-                            target.network_id,
-                            target.balancing_policy.clone(),
-                            target.scale_from_zero,
-                        ));
-                        st.pools_by_service
-                            .insert(target.service_id.clone(), Arc::clone(&pool));
-                        pool
-                    }
-                };
-                pool.set_hold_settings(
-                    target.hold_timeout_ms.map(Duration::from_millis),
-                    target.max_held.map(|n| n as usize),
-                );
-
-                reconcile_replica_pool(&pool, target, now_ms);
-
                 st.hostnames_by_service
                     .entry(target.service_id.clone())
                     .or_default()
                     .insert(cache_key.to_owned());
 
-                ResolvedService {
-                    service_id: target.service_id.clone(),
-                    tenant_id: target.tenant_id,
-                    network_id: target.network_id,
-                    exposure: lookup.exposure_mode,
-                    matched_hostname: lookup.hostname.clone(),
-                    is_custom_domain: lookup.domain_kind == ApiDomainKind::Custom,
-                    cert_id: lookup.cert_id,
-                    pool,
+                let service_has_newer = st
+                    .applied_version_by_service
+                    .get(&target.service_id)
+                    .is_some_and(|&v| lookup.directory_version < v);
+
+                if service_has_newer {
+                    let resolved = if host_has_newer
+                        && let Some(CachedLookupEntry::Positive { resolved, .. }) =
+                            st.by_host.get(cache_key)
+                    {
+                        resolved.clone()
+                    } else {
+                        let pool = match st.pools_by_service.get(&target.service_id) {
+                            Some(existing) => Arc::clone(existing),
+                            None => Arc::new(ServicePool::new(
+                                target.service_id.clone(),
+                                target.tenant_id,
+                                target.network_id,
+                                target.balancing_policy.clone(),
+                                target.scale_from_zero,
+                            )),
+                        };
+                        ResolvedService {
+                            service_id: target.service_id.clone(),
+                            tenant_id: target.tenant_id,
+                            network_id: target.network_id,
+                            exposure: lookup.exposure_mode,
+                            matched_hostname: lookup.hostname.clone(),
+                            is_custom_domain: lookup.domain_kind == ApiDomainKind::Custom,
+                            cert_id: lookup.cert_id,
+                            pool,
+                        }
+                    };
+                    (resolved, false)
+                } else {
+                    let pool = match st.pools_by_service.get(&target.service_id) {
+                        Some(existing) => {
+                            let pool = Arc::clone(existing);
+                            pool.set_policy(target.balancing_policy.clone());
+                            pool.set_scale_from_zero(target.scale_from_zero);
+                            pool
+                        }
+                        None => {
+                            let pool = Arc::new(ServicePool::new(
+                                target.service_id.clone(),
+                                target.tenant_id,
+                                target.network_id,
+                                target.balancing_policy.clone(),
+                                target.scale_from_zero,
+                            ));
+                            st.pools_by_service
+                                .insert(target.service_id.clone(), Arc::clone(&pool));
+                            pool
+                        }
+                    };
+                    pool.set_hold_settings(
+                        target.hold_timeout_ms.map(Duration::from_millis),
+                        target.max_held.map(|n| n as usize),
+                    );
+
+                    reconcile_replica_pool(&pool, target, now_ms);
+                    st.applied_version_by_service
+                        .insert(target.service_id.clone(), lookup.directory_version);
+
+                    let resolved = ResolvedService {
+                        service_id: target.service_id.clone(),
+                        tenant_id: target.tenant_id,
+                        network_id: target.network_id,
+                        exposure: lookup.exposure_mode,
+                        matched_hostname: lookup.hostname.clone(),
+                        is_custom_domain: lookup.domain_kind == ApiDomainKind::Custom,
+                        cert_id: lookup.cert_id,
+                        pool,
+                    };
+                    (resolved, !host_has_newer)
                 }
             }
             ApiIngressTarget::SingleJob(target) => {
                 let service_id = format!("job:{}:{}", target.job_id.shard, target.job_id.sequence);
-                let pool = match st.pools_by_service.get(&service_id) {
-                    Some(existing) => Arc::clone(existing),
-                    None => {
-                        let pool = Arc::new(ServicePool::new(
-                            service_id.clone(),
-                            lookup.tenant_id,
-                            target.network_id,
-                            BalancingPolicy::RoundRobin,
-                            false,
-                        ));
-                        st.pools_by_service
-                            .insert(service_id.clone(), Arc::clone(&pool));
-                        pool
-                    }
-                };
-
-                reconcile_single_job_pool(&pool, target);
-
                 st.hostnames_by_service
                     .entry(service_id.clone())
                     .or_default()
                     .insert(cache_key.to_owned());
 
-                ResolvedService {
-                    service_id,
-                    tenant_id: lookup.tenant_id,
-                    network_id: target.network_id,
-                    exposure: lookup.exposure_mode,
-                    matched_hostname: lookup.hostname.clone(),
-                    is_custom_domain: lookup.domain_kind == ApiDomainKind::Custom,
-                    cert_id: lookup.cert_id,
-                    pool,
+                if host_has_newer {
+                    let resolved = if let Some(CachedLookupEntry::Positive { resolved, .. }) =
+                        st.by_host.get(cache_key)
+                    {
+                        resolved.clone()
+                    } else {
+                        let pool = match st.pools_by_service.get(&service_id) {
+                            Some(existing) => Arc::clone(existing),
+                            None => Arc::new(ServicePool::new(
+                                service_id.clone(),
+                                lookup.tenant_id,
+                                target.network_id,
+                                BalancingPolicy::RoundRobin,
+                                false,
+                            )),
+                        };
+                        ResolvedService {
+                            service_id,
+                            tenant_id: lookup.tenant_id,
+                            network_id: target.network_id,
+                            exposure: lookup.exposure_mode,
+                            matched_hostname: lookup.hostname.clone(),
+                            is_custom_domain: lookup.domain_kind == ApiDomainKind::Custom,
+                            cert_id: lookup.cert_id,
+                            pool,
+                        }
+                    };
+                    (resolved, false)
+                } else {
+                    let pool = match st.pools_by_service.get(&service_id) {
+                        Some(existing) => Arc::clone(existing),
+                        None => {
+                            let pool = Arc::new(ServicePool::new(
+                                service_id.clone(),
+                                lookup.tenant_id,
+                                target.network_id,
+                                BalancingPolicy::RoundRobin,
+                                false,
+                            ));
+                            st.pools_by_service
+                                .insert(service_id.clone(), Arc::clone(&pool));
+                            pool
+                        }
+                    };
+
+                    reconcile_single_job_pool(&pool, target);
+
+                    let resolved = ResolvedService {
+                        service_id,
+                        tenant_id: lookup.tenant_id,
+                        network_id: target.network_id,
+                        exposure: lookup.exposure_mode,
+                        matched_hostname: lookup.hostname.clone(),
+                        is_custom_domain: lookup.domain_kind == ApiDomainKind::Custom,
+                        cert_id: lookup.cert_id,
+                        pool,
+                    };
+                    (resolved, true)
                 }
             }
         };
 
-        let expires_at = now + self.config.positive_ttl;
-        // A positive entry is a real route, so it is stored even when the sweep frees nothing.
-        make_room(&mut st.by_host, cache_key, now);
-        st.by_host.insert(
-            cache_key.to_owned(),
-            CachedLookupEntry::Positive {
-                resolved: resolved.clone(),
-                directory_version: lookup.directory_version,
-                raw: Box::new(lookup),
-                expires_at,
-            },
-        );
+        if should_cache {
+            let expires_at = now + self.config.positive_ttl;
+            // A positive entry is a real route, so it is stored even when the sweep frees nothing.
+            make_room(&mut st.by_host, cache_key, now);
+            st.by_host.insert(
+                cache_key.to_owned(),
+                CachedLookupEntry::Positive {
+                    resolved: resolved.clone(),
+                    directory_version: lookup.directory_version,
+                    raw: Box::new(lookup),
+                    expires_at,
+                },
+            );
+        }
         Ok(resolved)
     }
 
@@ -807,6 +926,15 @@ impl ApiIngressDirectory {
         {
             st.directory_version = ver;
         }
+        if let Some(ver) = directory_version
+            && st
+                .by_host
+                .get(cache_key)
+                .and_then(CachedLookupEntry::directory_version)
+                .is_some_and(|existing_ver| existing_ver > ver)
+        {
+            return;
+        }
         if !make_room(&mut st.by_host, cache_key, now) {
             return;
         }
@@ -819,21 +947,11 @@ impl ApiIngressDirectory {
             },
         );
     }
-}
 
-impl IngressDirectory for ApiIngressDirectory {
-    fn resolve_hostname(&self, hostname: &str) -> Result<ResolvedService, IngressResolveError> {
-        let Some(key) = normalize_cache_key(hostname) else {
-            return Err(IngressResolveError::NotFound);
-        };
-
-        if let Some(hit) = self.cached_resolution(&key) {
-            return hit;
-        }
-
-        // 2. Cache miss / expired: query API outside any cache lock.
-        match self.lookup_raw(&key) {
-            Ok(lookup) => self.apply_lookup_to_cache(&key, lookup),
+    /// Query the API directly for normalized `key` outside any cache lock and apply the result.
+    fn fetch_and_apply_hostname(&self, key: &str) -> Result<ResolvedService, IngressResolveError> {
+        match self.lookup_raw(key) {
+            Ok(lookup) => self.apply_lookup_to_cache(key, lookup),
             Err(ApiClientError::ApiError {
                 status: 403,
                 ref code,
@@ -850,7 +968,7 @@ impl IngressDirectory for ApiIngressDirectory {
                     // outside its `(tenant_id, service_id)` scope (unknown, unverified, revoked,
                     // or another service), while a revoked/invalid token receives `401`.
                     self.store_negative_cache(
-                        &key,
+                        key,
                         IngressResolveError::NotFound,
                         directory_version,
                         Instant::now(),
@@ -868,7 +986,7 @@ impl IngressDirectory for ApiIngressDirectory {
                 directory_version,
             }) if matches!(status, 400 | 403 | 404) => {
                 let mapped = map_lookup_error(status, &code);
-                self.store_negative_cache(&key, mapped.clone(), directory_version, Instant::now());
+                self.store_negative_cache(key, mapped.clone(), directory_version, Instant::now());
                 Err(mapped)
             }
             Err(_) => {
@@ -876,6 +994,21 @@ impl IngressDirectory for ApiIngressDirectory {
                 Err(IngressResolveError::Unavailable)
             }
         }
+    }
+}
+
+impl IngressDirectory for ApiIngressDirectory {
+    fn resolve_hostname(&self, hostname: &str) -> Result<ResolvedService, IngressResolveError> {
+        let Some(key) = normalize_cache_key(hostname) else {
+            return Err(IngressResolveError::NotFound);
+        };
+
+        if let Some(hit) = self.cached_resolution(&key) {
+            return hit;
+        }
+
+        // Cache miss / expired: query API outside any cache lock.
+        self.fetch_and_apply_hostname(&key)
     }
 
     fn get_service_pool(&self, service_id: &str) -> Option<Arc<ServicePool>> {
@@ -1010,13 +1143,23 @@ pub type DirectoryRefreshCallback = Arc<dyn Fn(&str) + Send + Sync>;
 struct WatchedService {
     deadline: Instant,
     refreshed_at: Option<u64>,
+    needs_retry: bool,
 }
 
 struct WatcherState {
     watched: HashMap<String, WatchedService>,
     stopped: bool,
     active_stream: Option<TcpStream>,
+    active_poll_after: Option<u64>,
+    restart_poll: bool,
     on_refresh: Option<DirectoryRefreshCallback>,
+}
+
+impl WatcherState {
+    fn request_poll_restart(&mut self) -> Option<TcpStream> {
+        self.restart_poll = true;
+        self.active_stream.take()
+    }
 }
 
 struct WatcherShared {
@@ -1049,6 +1192,8 @@ impl DirectoryVersionWatcher {
                     watched: HashMap::new(),
                     stopped: false,
                     active_stream: None,
+                    active_poll_after: None,
+                    restart_poll: false,
                     on_refresh: None,
                 }),
                 cv: Condvar::new(),
@@ -1068,19 +1213,27 @@ impl DirectoryVersionWatcher {
 
     /// Register interest in `service_id` until `deadline`. If `service_id` is already actively
     /// watched, extends its deadline while preserving its recorded `refreshed_at`.
+    ///
+    /// A newly watched service is polled for only after its first [`Self::refresh_service`]
+    /// records a baseline `refreshed_at` (or marks it for retry on transient lookup failure);
+    /// [`ApiReplicaWakeup::ensure_replica`] is the caller that pairs `watch` with
+    /// `refresh_service`.
     pub fn watch(&self, service_id: &str, deadline: Instant) {
-        {
+        let stream_to_abort = {
             let mut st = self.shared.state.lock().unwrap();
             if st.stopped {
                 return;
             }
             let now = Instant::now();
+            let mut reset_entry = false;
             st.watched
                 .entry(service_id.to_owned())
                 .and_modify(|entry| {
                     if entry.deadline <= now {
                         entry.deadline = deadline;
                         entry.refreshed_at = None;
+                        entry.needs_retry = false;
+                        reset_entry = true;
                     } else if deadline > entry.deadline {
                         entry.deadline = deadline;
                     }
@@ -1088,8 +1241,17 @@ impl DirectoryVersionWatcher {
                 .or_insert(WatchedService {
                     deadline,
                     refreshed_at: None,
+                    needs_retry: false,
                 });
             self.shared.cv.notify_all();
+            if reset_entry && st.active_poll_after.is_some() {
+                st.request_poll_restart()
+            } else {
+                None
+            }
+        };
+        if let Some(stream) = stream_to_abort {
+            let _ = stream.shutdown(Shutdown::Both);
         }
         self.ensure_thread_started();
     }
@@ -1108,9 +1270,10 @@ impl DirectoryVersionWatcher {
         st.watched.get(service_id).is_some_and(|e| e.deadline > now)
     }
 
-    /// Invalidate and re-resolve cached hostnames for `service_id`, updating its per-service
-    /// `refreshed_at` (or removing it from the watch set if a ready replica is now present),
-    /// then invoke the refresh callback outside every lock.
+    /// Re-resolve known hostnames for `service_id` bypassing the lookup cache, updating its
+    /// per-service `refreshed_at` (or removing it from the watch set if a ready replica is now
+    /// present, or marking it for retry on transient lookup failure), then invoke the refresh
+    /// callback outside every lock.
     pub fn refresh_service(&self, service_id: &str) {
         refresh_one_service(&self.shared, service_id);
     }
@@ -1155,6 +1318,7 @@ impl Drop for DirectoryVersionWatcher {
 
 enum VersionPollOutcome {
     Version(u64),
+    Restart,
     Stopped,
     Error { retry_after: Option<u64> },
 }
@@ -1165,17 +1329,36 @@ enum BackoffResult {
     Stopped,
 }
 
+enum WatcherStep {
+    Stopped,
+    RetryNeedingRefresh,
+    Poll { after: u64, poll_timeout: Duration },
+}
+
+struct ActivePollGuard<'a>(&'a WatcherShared);
+
+impl Drop for ActivePollGuard<'_> {
+    fn drop(&mut self) {
+        let mut st = self.0.state.lock().unwrap();
+        st.active_stream = None;
+        st.active_poll_after = None;
+    }
+}
+
 fn watcher_loop(shared: Arc<WatcherShared>) {
     let client = HttpApiClient::new(shared.config.clone());
     loop {
-        let (after, poll_timeout) = {
+        let step = {
             let mut st = shared.state.lock().unwrap();
             loop {
                 if st.stopped {
-                    return;
+                    break WatcherStep::Stopped;
                 }
                 let now = Instant::now();
                 st.watched.retain(|_, entry| entry.deadline > now);
+                if st.watched.values().any(|entry| entry.needs_retry) {
+                    break WatcherStep::RetryNeedingRefresh;
+                }
                 let mut min_after: Option<u64> = None;
                 let mut max_deadline: Option<Instant> = None;
                 for entry in st.watched.values() {
@@ -1187,7 +1370,12 @@ fn watcher_loop(shared: Arc<WatcherShared>) {
                 }
                 if let (Some(after), Some(latest_deadline)) = (min_after, max_deadline) {
                     let remaining = latest_deadline.saturating_duration_since(now);
-                    break (after, remaining.min(MAX_VERSION_POLL_TIMEOUT));
+                    st.active_poll_after = Some(after);
+                    st.restart_poll = false;
+                    break WatcherStep::Poll {
+                        after,
+                        poll_timeout: remaining.min(MAX_VERSION_POLL_TIMEOUT),
+                    };
                 }
                 if let Some(earliest_deadline) = st.watched.values().map(|e| e.deadline).min() {
                     let wait_for = earliest_deadline.saturating_duration_since(now);
@@ -1199,22 +1387,71 @@ fn watcher_loop(shared: Arc<WatcherShared>) {
             }
         };
 
-        let timeout_ms = duration_to_poll_timeout_ms(poll_timeout);
-
-        match poll_directory_version(&client, &shared, after, timeout_ms) {
-            VersionPollOutcome::Version(v) => {
-                if v > after {
-                    shared.directory.observe_directory_version(v);
-                    refresh_watched_older_than(&shared, v);
-                }
-            }
-            VersionPollOutcome::Stopped => return,
-            VersionPollOutcome::Error { retry_after } => {
-                let backoff = clamp_retry_after(retry_after);
-                match wait_backoff(&shared, backoff) {
+        match step {
+            WatcherStep::Stopped => return,
+            WatcherStep::RetryNeedingRefresh => {
+                match wait_backoff(&shared, DEFAULT_VERSION_RETRY_AFTER) {
                     BackoffResult::Stopped => return,
                     BackoffResult::NoWatchesLeft => continue,
-                    BackoffResult::Ready => refresh_all_watched(&shared),
+                    BackoffResult::Ready => {
+                        let to_retry: Vec<String> = {
+                            let mut st = shared.state.lock().unwrap();
+                            if st.stopped {
+                                return;
+                            }
+                            let now = Instant::now();
+                            st.watched.retain(|_, entry| entry.deadline > now);
+                            st.watched
+                                .iter()
+                                .filter(|(_, entry)| entry.needs_retry)
+                                .map(|(service_id, _)| service_id.clone())
+                                .collect()
+                        };
+                        for service_id in to_retry {
+                            if shared.state.lock().unwrap().stopped {
+                                return;
+                            }
+                            refresh_one_service(&shared, &service_id);
+                        }
+                    }
+                }
+            }
+            WatcherStep::Poll {
+                after,
+                poll_timeout,
+            } => {
+                let timeout_ms = duration_to_poll_timeout_ms(poll_timeout);
+                let poll_started = Instant::now();
+                let outcome = {
+                    let _poll_guard = ActivePollGuard(&shared);
+                    poll_directory_version(&client, &shared, after, timeout_ms)
+                };
+
+                match outcome {
+                    VersionPollOutcome::Version(v) => {
+                        if v > after {
+                            shared.directory.observe_directory_version(v);
+                            refresh_watched(&shared, Some(v));
+                        } else if poll_timeout >= MIN_VERSION_RETRY_AFTER
+                            && poll_started.elapsed() < MIN_VERSION_RETRY_AFTER
+                            && matches!(
+                                wait_backoff(&shared, MIN_VERSION_RETRY_AFTER),
+                                BackoffResult::Stopped
+                            )
+                        {
+                            return;
+                        }
+                    }
+                    VersionPollOutcome::Restart => continue,
+                    VersionPollOutcome::Stopped => return,
+                    VersionPollOutcome::Error { retry_after } => {
+                        let backoff = clamp_retry_after(retry_after);
+                        match wait_backoff(&shared, backoff) {
+                            BackoffResult::Stopped => return,
+                            BackoffResult::NoWatchesLeft => continue,
+                            BackoffResult::Ready => refresh_watched(&shared, None),
+                        }
+                    }
                 }
             }
         }
@@ -1277,22 +1514,51 @@ fn poll_directory_version(
 
     match client.request_cancellable("GET", &path, None, token, io_timeout, shared) {
         Ok(resp) if resp.status == 200 => match parse_directory_version_response(&resp.body) {
-            Ok(v) => VersionPollOutcome::Version(v),
-            Err(_) => VersionPollOutcome::Error { retry_after: None },
+            Ok(v) if v > after => VersionPollOutcome::Version(v),
+            Ok(v) => {
+                let st = shared.state.lock().unwrap();
+                if st.stopped {
+                    VersionPollOutcome::Stopped
+                } else if st.restart_poll {
+                    VersionPollOutcome::Restart
+                } else {
+                    VersionPollOutcome::Version(v)
+                }
+            }
+            Err(_) => {
+                let st = shared.state.lock().unwrap();
+                if st.stopped {
+                    VersionPollOutcome::Stopped
+                } else if st.restart_poll {
+                    VersionPollOutcome::Restart
+                } else {
+                    VersionPollOutcome::Error { retry_after: None }
+                }
+            }
         },
         Ok(resp) => {
-            if shared.state.lock().unwrap().stopped {
-                return VersionPollOutcome::Stopped;
-            }
-            VersionPollOutcome::Error {
-                retry_after: resp.retry_after_secs,
+            let st = shared.state.lock().unwrap();
+            if st.stopped {
+                VersionPollOutcome::Stopped
+            } else if st.restart_poll {
+                VersionPollOutcome::Restart
+            } else {
+                VersionPollOutcome::Error {
+                    retry_after: resp.retry_after_secs,
+                }
             }
         }
-        Err(_) => {
-            if shared.state.lock().unwrap().stopped {
-                return VersionPollOutcome::Stopped;
+        Err(CancellableRequestError::Stopped) => VersionPollOutcome::Stopped,
+        Err(CancellableRequestError::Restart) => VersionPollOutcome::Restart,
+        Err(CancellableRequestError::Client) => {
+            let st = shared.state.lock().unwrap();
+            if st.stopped {
+                VersionPollOutcome::Stopped
+            } else if st.restart_poll {
+                VersionPollOutcome::Restart
+            } else {
+                VersionPollOutcome::Error { retry_after: None }
             }
-            VersionPollOutcome::Error { retry_after: None }
         }
     }
 }
@@ -1303,14 +1569,6 @@ fn parse_directory_version_response(body: &[u8]) -> Result<u64, ApiClientError> 
         ApiClientError::InvalidResponse("version response is not a JSON object".into())
     })?;
     required_u64(map, "directory_version")
-}
-
-fn refresh_all_watched(shared: &WatcherShared) {
-    refresh_watched(shared, None);
-}
-
-fn refresh_watched_older_than(shared: &WatcherShared, version: u64) {
-    refresh_watched(shared, Some(version));
 }
 
 fn refresh_watched(shared: &WatcherShared, older_than: Option<u64>) {
@@ -1340,23 +1598,56 @@ fn refresh_watched(shared: &WatcherShared, older_than: Option<u64>) {
 }
 
 fn refresh_one_service(shared: &WatcherShared, service_id: &str) {
+    if shared.state.lock().unwrap().stopped {
+        return;
+    }
     let ver_before = shared.directory.directory_version();
-    let hosts = shared.directory.invalidate_service(service_id);
+    let hosts = shared.directory.hostnames_for_service(service_id);
+    let mut all_definitive = true;
     for host in &hosts {
-        let _ = shared.directory.resolve_hostname(host);
+        if shared.state.lock().unwrap().stopped {
+            return;
+        }
+        if matches!(
+            shared.directory.refresh_hostname(host),
+            Err(IngressResolveError::Unavailable)
+        ) {
+            all_definitive = false;
+        }
     }
     let ready = service_has_ready_replica(&shared.directory, service_id);
-    let cb = {
+    let (cb, stream_to_abort) = {
         let mut st = shared.state.lock().unwrap();
+        if st.stopped {
+            return;
+        }
+        let mut stream_to_abort = None;
         if ready {
             st.watched.remove(service_id);
             shared.cv.notify_all();
         } else if let Some(entry) = st.watched.get_mut(service_id) {
-            entry.refreshed_at = Some(ver_before);
+            if all_definitive {
+                entry.needs_retry = false;
+                let new_ver = entry
+                    .refreshed_at
+                    .map_or(ver_before, |prev| prev.max(ver_before));
+                entry.refreshed_at = Some(new_ver);
+                if st.active_poll_after.is_some_and(|active| new_ver < active) {
+                    stream_to_abort = st.request_poll_restart();
+                }
+            } else {
+                entry.needs_retry = true;
+                if st.active_poll_after.is_some() {
+                    stream_to_abort = st.request_poll_restart();
+                }
+            }
             shared.cv.notify_all();
         }
-        st.on_refresh.clone()
+        (st.on_refresh.clone(), stream_to_abort)
     };
+    if let Some(stream) = stream_to_abort {
+        let _ = stream.shutdown(Shutdown::Both);
+    }
     if let Some(cb) = cb {
         cb(service_id);
     }
@@ -1462,7 +1753,11 @@ impl ApiReplicaWakeup {
             return Err(ApiClientError::InvalidInput("empty service_id".into()));
         }
         let wait = demand.wait.min(MAX_WAKE_DEMAND_TTL);
-        let timeout_ms = wait.as_millis() as u64;
+        let timeout_ms = if wait.is_zero() {
+            0
+        } else {
+            wait.as_nanos().div_ceil(1_000_000) as u64
+        };
         let mut obj = BTreeMap::new();
         obj.insert(
             "service_id".to_owned(),
@@ -2847,12 +3142,10 @@ struct HttpResponse {
     retry_after_secs: Option<u64>,
 }
 
-struct ActiveStreamGuard<'a>(&'a WatcherShared);
-
-impl Drop for ActiveStreamGuard<'_> {
-    fn drop(&mut self) {
-        self.0.state.lock().unwrap().active_stream = None;
-    }
+enum CancellableRequestError {
+    Stopped,
+    Restart,
+    Client,
 }
 
 struct HttpApiClient {
@@ -2955,44 +3248,55 @@ impl HttpApiClient {
         auth_token: Option<&str>,
         io_timeout: Duration,
         shared: &WatcherShared,
-    ) -> Result<HttpResponse, ApiClientError> {
-        let req_head = self.build_request_head(method, path_and_query, body, auth_token)?;
-        if shared.state.lock().unwrap().stopped {
-            return Err(ApiClientError::Io("watcher stopped".into()));
+    ) -> Result<HttpResponse, CancellableRequestError> {
+        let req_head = self
+            .build_request_head(method, path_and_query, body, auth_token)
+            .map_err(|_| CancellableRequestError::Client)?;
+        {
+            let st = shared.state.lock().unwrap();
+            if st.stopped {
+                return Err(CancellableRequestError::Stopped);
+            }
+            if st.restart_poll {
+                return Err(CancellableRequestError::Restart);
+            }
         }
 
         let mut stream =
             TcpStream::connect_timeout(&self.config.base_addr, self.config.connect_timeout)
-                .map_err(|e| {
-                    ApiClientError::Io(format!("connect {}: {e}", self.config.base_addr))
-                })?;
+                .map_err(|_| CancellableRequestError::Client)?;
         let _ = stream.set_nodelay(true);
         stream
             .set_read_timeout(Some(io_timeout))
-            .map_err(|e| ApiClientError::Io(format!("set_read_timeout: {e}")))?;
+            .map_err(|_| CancellableRequestError::Client)?;
         stream
             .set_write_timeout(Some(io_timeout))
-            .map_err(|e| ApiClientError::Io(format!("set_write_timeout: {e}")))?;
+            .map_err(|_| CancellableRequestError::Client)?;
 
         {
             let mut st = shared.state.lock().unwrap();
             if st.stopped {
                 let _ = stream.shutdown(Shutdown::Both);
-                return Err(ApiClientError::Io("watcher stopped".into()));
+                return Err(CancellableRequestError::Stopped);
+            }
+            if st.restart_poll {
+                let _ = stream.shutdown(Shutdown::Both);
+                return Err(CancellableRequestError::Restart);
             }
             st.active_stream = stream.try_clone().ok();
         }
-        let _active_guard = ActiveStreamGuard(shared);
 
         if let Some(mtls) = &self.config.svid_mtls {
-            let (mut tls_stream, _peer_svid) = mtls.wrap_stream(stream).map_err(|e| {
-                ApiClientError::Io(format!("mTLS handshake {}: {e}", self.config.base_addr))
-            })?;
-            write_http_request(&mut tls_stream, &req_head, body)?;
-            read_http_response(&mut tls_stream)
+            let (mut tls_stream, _peer_svid) = mtls
+                .wrap_stream(stream)
+                .map_err(|_| CancellableRequestError::Client)?;
+            write_http_request(&mut tls_stream, &req_head, body)
+                .map_err(|_| CancellableRequestError::Client)?;
+            read_http_response(&mut tls_stream).map_err(|_| CancellableRequestError::Client)
         } else {
-            write_http_request(&mut stream, &req_head, body)?;
-            read_http_response(&mut stream)
+            write_http_request(&mut stream, &req_head, body)
+                .map_err(|_| CancellableRequestError::Client)?;
+            read_http_response(&mut stream).map_err(|_| CancellableRequestError::Client)
         }
     }
 }
