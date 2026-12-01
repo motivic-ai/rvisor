@@ -592,3 +592,125 @@ fn local_up_real_worker_wires_data_socket_to_worker_and_warden() {
         sock_path.display()
     );
 }
+
+#[test]
+fn local_up_real_worker_data_relay_wires_worker_data_socket() {
+    let Some(bin_dir) = real_bin_dir() else {
+        return;
+    };
+    if !bin_dir.join("rvisor-infra-data").is_file() {
+        let msg = format!(
+            "rvisor-infra-data binary missing in {}; build with `cargo build --bin rvisor-infra-data`",
+            bin_dir.display()
+        );
+        assert!(
+            std::env::var_os("RVISOR_REQUIRE_REAL_WORKER").is_none(),
+            "{msg}"
+        );
+        eprintln!("skipping: {msg}");
+        return;
+    }
+
+    let tmp = TempDir::new("data-relay");
+    let env_file = tmp.0.join("stack.env");
+    let opts = rvisor::local::LocalUpOptions {
+        mode: rvisor::local::LocalMode::Real,
+        worker: rvisor::local::WorkerKind::Warden,
+        bin_dir: Some(bin_dir),
+        state_dir: Some(tmp.0.join("state")),
+        env_file: Some(env_file.clone()),
+        startup_timeout: Duration::from_secs(20),
+        data_relay: true,
+        ..rvisor::local::LocalUpOptions::default()
+    };
+
+    let relay_sock_path: PathBuf;
+    {
+        let mut stack =
+            rvisor::local::LocalStack::start(&opts).expect("start local stack with --data-relay");
+        assert!(
+            stack.data_url().is_some(),
+            "expected data_url() to be set in --data-relay mode"
+        );
+        assert!(
+            stack.data_socket().is_none(),
+            "expected data_socket() to be None in --data-relay mode, got {:?}",
+            stack.data_socket()
+        );
+        relay_sock_path = stack
+            .data_worker_socket()
+            .expect("expected data_worker_socket() to be set in --data-relay mode")
+            .to_path_buf();
+        assert!(
+            relay_sock_path.exists(),
+            "expected data relay Unix socket {} to exist on disk",
+            relay_sock_path.display()
+        );
+
+        let env_text = fs::read_to_string(&env_file).expect("read env file");
+        assert!(
+            env_text.contains(&format!("RVISOR_DATA_URL={}", stack.data_url().unwrap())),
+            "RVISOR_DATA_URL missing from env file: {env_text}"
+        );
+        assert!(
+            env_text.contains(&format!(
+                "RVISOR_DATA_WORKER_SOCKET={}",
+                relay_sock_path.display()
+            )),
+            "RVISOR_DATA_WORKER_SOCKET missing from env file: {env_text}"
+        );
+
+        // Verify the live `rvisor-worker --personality data` relay socket accepts connections.
+        let probe = UnixStream::connect(&relay_sock_path)
+            .expect("connect to live data_worker_socket() relay");
+        drop(probe);
+
+        let guest = stack.guest().expect("seeded real guest");
+        let mut env = StackEnv::new();
+        env.insert("RVISOR_API_URL".to_owned(), stack.api_url().to_owned());
+        env.insert(
+            "RVISOR_SPEC_DIGEST".to_owned(),
+            rvisor_blob::hex_encode(&guest.spec_digest),
+        );
+        env.insert(
+            "RVISOR_IMAGE_DIGEST".to_owned(),
+            rvisor_blob::hex_encode(&guest.image_digest),
+        );
+        create_running_guest(&env);
+
+        let expected_sock = relay_sock_path.to_str().expect("utf-8 socket path");
+        let self_pid = std::process::id();
+        let wardens = find_descendant_cmdlines(self_pid, "rvisor-warden");
+        assert!(
+            !wardens.is_empty(),
+            "expected a live rvisor-warden descendant"
+        );
+        let mut matched_warden = false;
+        for cmdline in &wardens {
+            if flag_value(cmdline, "--data-worker-socket") == Some(expected_sock) {
+                assert_eq!(
+                    flag_value(cmdline, "--data-namespace"),
+                    Some("tenant-1"),
+                    "expected rvisor-warden to receive `--data-namespace tenant-1`, got {cmdline:?}"
+                );
+                assert!(
+                    flag_value(cmdline, "--data-socket").is_none(),
+                    "rvisor-warden must NOT receive `--data-socket` in --data-relay mode, got {cmdline:?}"
+                );
+                matched_warden = true;
+            }
+        }
+        assert!(
+            matched_warden,
+            "expected a rvisor-warden with `--data-worker-socket {expected_sock}`, got {wardens:?}"
+        );
+
+        stack.stop();
+    }
+
+    assert!(
+        !relay_sock_path.exists(),
+        "expected data relay Unix socket {} to be removed after local stack shutdown",
+        relay_sock_path.display()
+    );
+}
