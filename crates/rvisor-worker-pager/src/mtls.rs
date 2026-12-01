@@ -12,7 +12,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
@@ -38,6 +38,12 @@ pub const DEFAULT_SVID_RELOAD_INTERVAL_MS: u64 = 5_000;
 pub const DEFAULT_SVID_RELOAD_INTERVAL: Duration =
     Duration::from_millis(DEFAULT_SVID_RELOAD_INTERVAL_MS);
 
+#[derive(Debug, Default)]
+struct PemReloadState {
+    last_fp: Option<[BlobId; 3]>,
+    last_err: Option<String>,
+}
+
 /// Loaded, verified X.509-SVID identity material ready to wire into `rvisor-worker-pager`
 /// mTLS 1.3 clients and servers.
 #[derive(Clone)]
@@ -48,6 +54,48 @@ pub struct PagerSvidPemMaterial {
     pub resolver: Arc<RotatingSvidStore>,
     /// Verified trust-anchor bundle store for peer certificate verification.
     pub trust_bundle: TrustBundleStore,
+    reload_state: Arc<Mutex<PemReloadState>>,
+}
+
+/// Background Unix `SIGHUP` handler that immediately reloads on-disk X.509-SVID PEM
+/// credentials without restarting listeners or connectors.
+///
+/// Dropping this handle closes the signal iterator and joins the background thread cleanly.
+#[cfg(unix)]
+pub struct SvidSighupReloader {
+    signal_handle: signal_hook::iterator::Handle,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+#[cfg(unix)]
+impl std::fmt::Debug for SvidSighupReloader {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SvidSighupReloader")
+            .field("running", &self.thread.is_some())
+            .finish()
+    }
+}
+
+#[cfg(unix)]
+impl SvidSighupReloader {
+    /// Stop the background `SIGHUP` listener and join its thread.
+    pub fn stop(mut self) {
+        self.shutdown();
+    }
+
+    fn shutdown(&mut self) {
+        self.signal_handle.close();
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for SvidSighupReloader {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
 }
 
 impl std::fmt::Debug for PagerSvidPemMaterial {
@@ -201,9 +249,15 @@ impl PagerSvidPemMaterial {
         private_key_path: &Path,
         trust_bundle_path: &Path,
     ) -> Result<(), PagerError> {
+        let mut state = self.reload_state.lock().unwrap_or_else(|p| p.into_inner());
         let cert_pem = read_pem_file_bytes(cert_chain_path, "SVID cert chain")?;
         let key_pem = read_pem_file_bytes(private_key_path, "SVID private key")?;
         let bundle_pem = read_pem_file_bytes(trust_bundle_path, "SVID trust bundle")?;
+        let fp = [
+            hash_data(&cert_pem),
+            hash_data(&key_pem),
+            hash_data(&bundle_pem),
+        ];
         let (leaf, bundle) = parse_svid_pem_bytes(
             &cert_pem,
             cert_chain_path,
@@ -223,6 +277,8 @@ impl PagerSvidPemMaterial {
         self.resolver.update(&leaf).map_err(|e| {
             PagerError::InvalidConfig(format!("failed to update SVID resolver: {e}"))
         })?;
+        state.last_fp = Some(fp);
+        state.last_err = None;
         Ok(())
     }
 
@@ -244,13 +300,13 @@ impl PagerSvidPemMaterial {
         let expected_svid_id = self.svid_id.clone();
         let resolver = Arc::clone(&self.resolver);
         let trust_bundle = self.trust_bundle.clone();
-        // Start with `None` rather than re-reading disk here so a rotation that lands between
-        // `load_svid_from_pem_files` and `spawn_pem_reloader` is never masked by a premature
-        // fingerprint; the first poll caches the verified `[BlobId; 3]` for all subsequent ticks.
-        let mut last_fp: Option<[BlobId; 3]> = None;
-        let mut last_err: Option<String> = None;
+        // Share `reload_state` so periodic ticks, SIGHUP reloads, and manual reloads are strictly
+        // serialized; `last_fp` starts as `None` so a rotation landing before the first tick is
+        // never masked by a premature fingerprint.
+        let reload_state = Arc::clone(&self.reload_state);
 
         SvidRotationWorker::spawn(interval, move || {
+            let mut state = reload_state.lock().unwrap_or_else(|p| p.into_inner());
             let attempt = || -> Result<Option<[BlobId; 3]>, PagerError> {
                 let cert_pem = read_pem_file_bytes(&cert_chain_path, "SVID cert chain")?;
                 let key_pem = read_pem_file_bytes(&private_key_path, "SVID private key")?;
@@ -260,7 +316,7 @@ impl PagerSvidPemMaterial {
                     hash_data(&key_pem),
                     hash_data(&bundle_pem),
                 ];
-                if last_fp == Some(fp) {
+                if state.last_fp == Some(fp) {
                     return Ok(None);
                 }
                 let (leaf, bundle) = parse_svid_pem_bytes(
@@ -278,8 +334,10 @@ impl PagerSvidPemMaterial {
                         leaf.svid_id, expected_svid_id
                     )));
                 }
-                let bundle_changed = last_fp.is_none_or(|prev| prev[2] != fp[2]);
-                let leaf_changed = last_fp.is_none_or(|prev| prev[0] != fp[0] || prev[1] != fp[1]);
+                let bundle_changed = state.last_fp.is_none_or(|prev| prev[2] != fp[2]);
+                let leaf_changed = state
+                    .last_fp
+                    .is_none_or(|prev| prev[0] != fp[0] || prev[1] != fp[1]);
                 if bundle_changed {
                     trust_bundle.update(bundle);
                 }
@@ -293,25 +351,116 @@ impl PagerSvidPemMaterial {
 
             match attempt() {
                 Ok(Some(fp)) => {
-                    last_fp = Some(fp);
-                    last_err = None;
+                    state.last_fp = Some(fp);
+                    state.last_err = None;
                 }
                 Ok(None) => {
-                    last_err = None;
+                    state.last_err = None;
                 }
                 Err(err) => {
                     let msg = err.to_string();
-                    if last_err.as_deref() != Some(msg.as_str()) {
+                    if state.last_err.as_deref() != Some(msg.as_str()) {
                         eprintln!(
                             "rvisor-worker-pager: SVID PEM hot-reload skipped (keeping active credentials): {msg}"
                         );
-                        last_err = Some(msg);
+                        state.last_err = Some(msg);
                     }
                 }
             }
         })
         .map_err(|e| {
             PagerError::InvalidConfig(format!("failed to spawn SVID PEM reloader: {e}"))
+        })
+    }
+
+    /// Spawn a background Unix `SIGHUP` handler that immediately re-reads, validates, and swaps
+    /// `cert_chain_path`, `private_key_path`, and `trust_bundle_path` on every `SIGHUP`.
+    ///
+    /// Serialized with [`Self::reload_from_pem_files`] and [`Self::spawn_pem_reloader`].
+    /// Dropping the returned [`SvidSighupReloader`] closes the signal handler and joins its thread.
+    #[cfg(unix)]
+    pub fn spawn_sighup_reloader(
+        &self,
+        cert_chain_path: PathBuf,
+        private_key_path: PathBuf,
+        trust_bundle_path: PathBuf,
+    ) -> Result<SvidSighupReloader, PagerError> {
+        let mut signals = signal_hook::iterator::Signals::new([signal_hook::consts::SIGHUP])
+            .map_err(|e| {
+                PagerError::InvalidConfig(format!("failed to register SIGHUP handler: {e}"))
+            })?;
+        let signal_handle = signals.handle();
+        let expected_svid_id = self.svid_id.clone();
+        let resolver = Arc::clone(&self.resolver);
+        let trust_bundle = self.trust_bundle.clone();
+        let reload_state = Arc::clone(&self.reload_state);
+
+        let thread = std::thread::Builder::new()
+            .name("pager-svid-sighup".into())
+            .spawn(move || {
+                for _sig in signals.forever() {
+                    let mut state = reload_state.lock().unwrap_or_else(|p| p.into_inner());
+                    let attempt = || -> Result<[BlobId; 3], PagerError> {
+                        let cert_pem = read_pem_file_bytes(&cert_chain_path, "SVID cert chain")?;
+                        let key_pem = read_pem_file_bytes(&private_key_path, "SVID private key")?;
+                        let bundle_pem =
+                            read_pem_file_bytes(&trust_bundle_path, "SVID trust bundle")?;
+                        let fp = [
+                            hash_data(&cert_pem),
+                            hash_data(&key_pem),
+                            hash_data(&bundle_pem),
+                        ];
+                        let (leaf, bundle) = parse_svid_pem_bytes(
+                            &cert_pem,
+                            &cert_chain_path,
+                            &key_pem,
+                            &private_key_path,
+                            &bundle_pem,
+                            &trust_bundle_path,
+                            &expected_svid_id.trust_domain,
+                        )?;
+                        if leaf.svid_id != expected_svid_id {
+                            return Err(PagerError::InvalidConfig(format!(
+                                "reloaded leaf SPIFFE ID `{}` does not match startup identity `{}`",
+                                leaf.svid_id, expected_svid_id
+                            )));
+                        }
+                        trust_bundle.update(bundle);
+                        resolver.update(&leaf).map_err(|e| {
+                            PagerError::InvalidConfig(format!(
+                                "failed to update SVID resolver: {e}"
+                            ))
+                        })?;
+                        Ok(fp)
+                    };
+
+                    match attempt() {
+                        Ok(fp) => {
+                            state.last_fp = Some(fp);
+                            state.last_err = None;
+                            eprintln!(
+                                "rvisor-worker-pager: reloaded SVID PEM on SIGHUP (identity={})",
+                                expected_svid_id
+                            );
+                        }
+                        Err(err) => {
+                            eprintln!(
+                                "rvisor-worker-pager: SIGHUP SVID PEM reload failed (keeping active credentials): {err}"
+                            );
+                        }
+                    }
+                }
+            })
+            .map_err(|e| {
+                signal_handle.close();
+                PagerError::InvalidConfig(format!(
+                    "failed to spawn SIGHUP SVID PEM reloader thread: {e}"
+                ))
+            })?;
+
+        Ok(SvidSighupReloader {
+            signal_handle,
+            thread: Some(thread),
         })
     }
 }
@@ -352,6 +501,7 @@ pub fn load_svid_from_pem_files(
         svid_id,
         resolver,
         trust_bundle,
+        reload_state: Arc::new(Mutex::new(PemReloadState::default())),
     })
 }
 

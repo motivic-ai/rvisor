@@ -1,0 +1,470 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.11"
+# dependencies = ["modal==1.7.0", "PyYAML==6.0.3"]
+# ///
+"""Prepare credential-free VM snapshots; provision one GitHub JIT runner per CI job."""
+
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+import json
+import math
+import os
+from pathlib import Path
+import re
+import subprocess
+import tempfile
+import threading
+import time
+import tomllib
+from urllib.parse import urlencode
+
+import modal
+
+HERE = Path(__file__).resolve().parent
+ARCHES = {"x86_64": "amd64", "arm64": "arm64"}
+
+
+class GitHubUnavailable(RuntimeError):
+    """A transport, rate-limit or server failure that can be retried."""
+
+
+pause = threading.Lock()
+resume_at = 0.0
+
+
+def quota_wait():
+    # A refused call is free but must not be repeated until the window reopens.
+    wait = 60.0
+    try:
+        result = subprocess.run([os.environ.get("RVISOR_GH", "gh"), "api", "rate_limit"],
+                                text=True, capture_output=True, timeout=30)
+        core = json.loads(result.stdout)["resources"]["core"]
+        if core["remaining"] == 0:
+            wait = float(core["reset"]) - time.time()
+    except (OSError, subprocess.TimeoutExpired, ArithmeticError, ValueError, KeyError, TypeError):
+        pass
+    return min(max(wait, 5.0), 3700.0) if math.isfinite(wait) else 60.0
+
+
+def gh(path, payload=None, method=None, *, missing_ok=False):
+    global resume_at
+    left = resume_at - time.monotonic()
+    if left > 0:
+        raise GitHubUnavailable(f"GitHub API {path}: rate limited for another {left:.0f} s")
+    command = [os.environ.get("RVISOR_GH", "gh"), "api", path]
+    if method:
+        command.extend(["--method", method])
+    if payload is not None:
+        command.extend(["--input", "-"])
+    try:
+        result = subprocess.run(command, input=json.dumps(payload) if payload is not None else None,
+                                text=True, capture_output=True, timeout=30)
+    except subprocess.TimeoutExpired as exc:
+        raise GitHubUnavailable(f"GitHub timed out on {path}") from exc
+    if result.returncode:
+        if missing_ok and "HTTP 404" in result.stderr:
+            return None
+        error = result.stderr.strip()
+        status = re.search(r"HTTP (\d{3})", error)
+        if "rate limit" in error.lower() or (status and int(status[1]) == 429):
+            with pause:
+                if time.monotonic() >= resume_at:
+                    wait = quota_wait()
+                    resume_at = time.monotonic() + wait
+            raise GitHubUnavailable(f"GitHub API {path}: {error}")
+        if not status or int(status[1]) == 408 or int(status[1]) >= 500:
+            raise GitHubUnavailable(f"GitHub API {path}: {error}")
+        raise RuntimeError(f"GitHub API {path}: {error}")
+    return json.loads(result.stdout) if result.stdout.strip() else None
+
+
+def vm(app, arch, image, *args, **kwargs):
+    return modal.Sandbox.create(
+        *args, app=app, image=image, runtime="vm", cpu=(2, 12), memory=(4096, 32768),
+        timeout=2700, experimental_options={"performance_sensitive": True} if arch == "x86_64" else {},
+        **kwargs,
+    )
+
+
+def send(stdin, data):
+    stdin.write(data)
+    stdin.write_eof()
+    stdin.drain()
+
+
+def prepare(args, app):
+    toolchain = tomllib.loads((HERE.parents[1] / "rust-toolchain.toml").read_text())["toolchain"]["channel"]
+    images = {}
+    for arch, platform in ARCHES.items():
+        base = modal.Image.from_registry("ubuntu:24.04", platform=f"linux/{platform}")
+        sb = vm(app, arch, base, "sleep", "infinity")
+        try:
+            proc = sb.exec("bash", "-s", "--", toolchain, stderr=modal.stream_type.StreamType.STDOUT, timeout=1800)
+            send(proc.stdin, (HERE / "prepare.sh").read_text())
+            for chunk in proc.stdout:
+                print(chunk, end="", flush=True)
+            if proc.wait():
+                raise RuntimeError(f"runner preparation failed for {arch}")
+            images[arch] = sb.snapshot_filesystem(timeout=180, ttl=30 * 86400).object_id
+        finally:
+            sb.terminate()
+    write_manifest(args.images, images)
+
+
+def write_manifest(path, images):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile("w", dir=path.parent, delete=False) as out:
+        json.dump(images, out)
+    Path(out.name).replace(path)
+
+
+def register(repo, name, label):
+    # We now own the unique VM name. Recover an offline registration left by a
+    # previous supervisor that died before delivery or just after VM teardown.
+    previous = gh(f"repos/{repo}/actions/runners?name={name}")["runners"]
+    for runner in previous:
+        if (runner["name"] == name and runner["status"] == "offline" and not runner["busy"]
+                and label in [item["name"] for item in runner["labels"]]):
+            gh(f"repos/{repo}/actions/runners/{runner['id']}", method="DELETE", missing_ok=True)
+    return gh(f"repos/{repo}/actions/runners/generate-jitconfig", {
+        "name": name, "runner_group_id": 1, "labels": [label], "work_folder": "_work",
+    })
+
+
+def provision(repo, app, images, job, arch, label, use_memory=False, shards=False):
+    # Only the single-use registration is sent to the guest.
+    name = f"rvisor-modal-{job['id']}"
+    runner_id = None
+    restored_memory = False
+    if job["status"] == "in_progress":
+        # Recover if the supervisor disconnected between registration and worker release.
+        sb = modal.Sandbox.from_name(app.name, name)
+        runner_id = job["runner_id"]
+    else:
+        try:
+            template = images[arch]
+            if use_memory and isinstance(template, dict):
+                try:
+                    snapshot = modal.SandboxSnapshot.from_id(template["memory"])
+                    sb = modal.Sandbox._experimental_from_snapshot(snapshot, name=name)
+                    restored_memory = True
+                except modal.exception.NotFoundError:
+                    print(f"Memory snapshot for {arch} expired, using its filesystem snapshot", flush=True)
+            if not restored_memory:
+                image = template["filesystem"] if isinstance(template, dict) else template
+                sb = vm(app, arch, modal.Image.from_id(image), "bash", "-c", (HERE / "start.sh").read_text(), name=name)
+        except modal.exception.AlreadyExistsError:
+            return  # Once assigned, the next poll can reattach to the existing VM.
+    vm_exited = False
+    transient = (GitHubUnavailable, modal.exception.ConnectionError, modal.exception.TimeoutError,
+                 modal.exception.ServiceError, modal.exception.InternalError)
+    candidate = workflow = worker = future = owned = response = None
+    try:
+        if runner_id is None:
+            config = register(repo, name, label)
+            runner_id = config["runner"]["id"]
+            if restored_memory:
+                # Publish the one-use configuration atomically in this fork.
+                handoff = sb.exec("sh", "-ec", 'umask 077; printf "%s" "$1" > /run/rvisor-ci-boot/start; '
+                                  'cat > /run/rvisor-ci-boot/pending; mv /run/rvisor-ci-boot/pending /run/rvisor-ci-boot/ready',
+                                  "sh", (HERE / "start.sh").read_text(), timeout=30)
+                send(handoff.stdin, config["encoded_jit_config"] + "\n")
+                if handoff.wait():
+                    raise RuntimeError(f"could not deliver the JIT registration to job {job['id']}")
+            else:
+                send(sb.stdin, config["encoded_jit_config"] + "\n")
+        print(f"Job {job['id']}: {arch} VM {sb.object_id}, GitHub runner {runner_id}", flush=True)
+        started = time.monotonic()
+        assigned = False
+        recheck = 0
+        while True:
+            try:
+                exit_code = sb.poll()
+                vm_exited = exit_code is not None
+                # The shard handoff below needs a short loop; GitHub's view of an assigned job does not.
+                if not assigned or vm_exited or time.monotonic() >= recheck:
+                    current = gh(f"repos/{repo}/actions/jobs/{job['id']}")
+                    recheck = time.monotonic() + 20
+            except transient as error:
+                print(f"Observing job {job['id']}: {error}", flush=True)
+                time.sleep(10)
+                continue
+            if current["status"] == "completed":
+                break
+            if vm_exited:
+                raise RuntimeError(f"VM {sb.object_id} exited with status {exit_code} "
+                                   f"while GitHub job {job['id']} was {current['status']}")
+            if not assigned:
+                if current["runner_id"] == runner_id and current["status"] == "in_progress":
+                    if shards and isinstance(images.get(arch), dict):
+                        import live_shards
+                        from shard_bench import OwnedGuests
+                        try:
+                            interrupted = (job["status"] == "in_progress" and sb.exec(
+                                "sh", "-c", 'test "$(readlink "$1/gate/owner")" = restored && ! test -f "$1/result"',
+                                "sh", live_shards.STATE).wait() == 0)
+                            if interrupted:
+                                response = ("native", "Shard supervisor restarted during this job")
+                            elif proposal := live_shards.offer(repo, job, gh):
+                                candidate, workflow = proposal
+                                if not live_shards.publish_offer(sb, candidate):
+                                    candidate = None
+                        except transient as error:
+                            print(f"Job {job['id']}: retrying shard preflight: {error}", flush=True)
+                            time.sleep(2)
+                            continue
+                        except Exception as error:
+                            candidate = None
+                            print(f"Job {job['id']}: native workflow after shard preflight: {error}", flush=True)
+                        if candidate:
+                            owned = OwnedGuests()
+                            worker = ThreadPoolExecutor(max_workers=1)
+                    if sb.exec("touch", "/run/rvisor-ci/assigned").wait():
+                        raise RuntimeError(f"could not release job {job['id']}")
+                    assigned = True
+                elif time.monotonic() - started > 150:
+                    raise RuntimeError(f"runner did not receive job {job['id']}")
+            try:
+                if candidate and future is None and live_shards.claim(sb):
+                    print(f"Job {job['id']}: sharding public {candidate} on {arch}", flush=True)
+                    future = worker.submit(live_shards.execute, repo, app, images, arch, candidate, workflow, owned)
+                if response is None and future is not None and future.done():
+                    try:
+                        status, message = "passed", future.result()
+                    except modal.exception.NotFoundError as error:
+                        status, message = "native", f"Snapshot unavailable: {error}"
+                    except Exception as error:
+                        status, message = "failed", str(error)
+                    response = status, message
+                if response is not None:
+                    status, message = response
+                    live_shards.deliver(sb, status, message, send)
+                    print(f"Job {job['id']}: shards {status}: {message[-3000:]}", flush=True)
+                    candidate = future = response = None
+            except transient as error:
+                # Both the claim and result write are idempotent when a remote
+                # command completed but the reply was lost. Keep the JIT VM alive.
+                print(f"Job {job['id']}: retrying shard handoff: {error}", flush=True)
+            time.sleep(3 if candidate or response else 20 if assigned else 2)
+    finally:
+        if worker is not None:
+            owned.cancel()
+            worker.shutdown(wait=True, cancel_futures=True)
+        # An observation or cleanup failure must retain its original diagnostic.
+        # A busy JIT registration disappears once GitHub closes the assignment.
+        if not vm_exited:
+            try:
+                sb.terminate()
+            except Exception as error:
+                print(f"VM cleanup for {name}: {error}", flush=True)
+        if runner_id is not None:
+            path = f"repos/{repo}/actions/runners/{runner_id}"
+            try:
+                runner = gh(path, missing_ok=True)
+                if runner and not runner["busy"]:
+                    gh(path, method="DELETE", missing_ok=True)
+            except RuntimeError as error:
+                print(f"Registration cleanup for {name}: {error}", flush=True)
+
+
+def authorized(repo, run, default_modal):
+    # Workflow content and jobs are supplied by the PR author. Read the opt-in
+    # from GitHub's repository/PR records independently before allocating a VM.
+    event = run["event"]
+    if event == "workflow_dispatch":
+        return True  # GitHub requires repository write access to dispatch a workflow.
+    if event == "push":
+        return default_modal and run["head_branch"] == "main"
+    if event == "merge_group":
+        return default_modal
+    if event != "pull_request":
+        return False
+    if default_modal:
+        return True
+    prs = run["pull_requests"]
+    if not prs and run.get("head_repository"):
+        head = run["head_repository"]["owner"]["login"] + ":" + run["head_branch"]
+        prs = gh(f"repos/{repo}/pulls?" + urlencode({"state": "open", "head": head}))
+    for item in prs:
+        pr = gh(f"repos/{repo}/pulls/{item['number']}")
+        if (pr["state"] == "open" and pr["head"]["sha"] == run["head_sha"]
+                and pr["base"]["repo"]["full_name"] == repo
+                and any(v["name"] == "ci:modal" for v in pr["labels"])):
+            return True
+    return False
+
+
+def settled(result):
+    # Once both Linux jobs have left the gate, one queued for this coordinator stays queued
+    # until a runner from here takes it or the run ends. A running job names its runner.
+    return (result["total_count"] == len(result["jobs"])
+            and all(j["status"] != "in_progress" or j.get("runner_name") for j in result["jobs"])
+            and all(sum(j["name"] == f"Linux ({arch})" and j["status"] in ("queued", "in_progress", "completed")
+                        for j in result["jobs"]) == 1 for arch in ARCHES))
+
+
+def queued(repo, run_id, workflow_id, seen=None):
+    seen = {} if seen is None else seen
+    if run_id:
+        runs = [gh(f"repos/{repo}/actions/runs/{run_id}")]
+        if runs[0]["workflow_id"] != workflow_id:
+            raise ValueError(f"run {run_id} does not belong to ci.yml")
+    else:
+        # A concurrency-pending workflow may already have real queued jobs.
+        # During pagination or a transition the same run can appear more than once.
+        by_id = {}
+        for status in ("pending", "queued", "in_progress"):
+            page = 1
+            while True:
+                batch = gh(f"repos/{repo}/actions/workflows/{workflow_id}/runs?status={status}&per_page=100&page={page}")["workflow_runs"]
+                for run in batch:
+                    previous = by_id.get(run["id"])
+                    if previous is None or run["run_attempt"] >= previous["run_attempt"]:
+                        by_id[run["id"]] = run
+                if len(batch) < 100:
+                    break
+                page += 1
+        runs = list(by_id.values())
+    jobs = []
+    if runs and any(run["status"] != "completed" for run in runs):
+        setting = gh(f"repos/{repo}/actions/variables/RVISOR_CI_PROVIDER", missing_ok=True)
+        default_modal = bool(setting and setting["value"] == "modal")
+    for stem in seen.keys() - {f"rvisor-modal-{run['id']}-{run['run_attempt']}" for run in runs}:
+        del seen[stem]
+    for run in runs:
+        if run["status"] == "completed":
+            continue
+        stem = f"rvisor-modal-{run['id']}-{run['run_attempt']}"
+        result = seen.get(stem)
+        if result is None:
+            result = gh(f"repos/{repo}/actions/runs/{run['id']}/attempts/{run['run_attempt']}/jobs?per_page=100")
+            if settled(result):
+                seen[stem] = result
+        if result["total_count"] > len(result["jobs"]):
+            continue  # The known CI matrix fits on one page; never authorize an ambiguous selector.
+        for arch in ARCHES:
+            label = f"{stem}-{arch}"
+            matches = [j for j in result["jobs"] if label in j["labels"]]
+            if len(matches) != 1:
+                continue
+            job = matches[0]
+            ours = job["status"] == "in_progress" and job.get("runner_name") == f"rvisor-modal-{job['id']}"
+            if ((job["status"] == "queued" or ours) and job["name"] == f"Linux ({arch})"
+                    and job["labels"] == [label] and authorized(repo, run, default_modal)):
+                jobs.append((job, arch, label))
+    return jobs, runs[0]["conclusion"] if run_id and runs[0]["status"] == "completed" else None
+
+
+def load_images(path):
+    with path.open() as manifest:
+        images = json.load(manifest)
+        version = os.fstat(manifest.fileno()).st_mtime_ns
+    if not isinstance(images, dict) or set(images) != set(ARCHES):
+        raise ValueError("expected one runner template per native architecture")
+    for template in images.values():
+        if isinstance(template, str) and re.fullmatch(r"im-[A-Za-z0-9]+", template):
+            continue
+        if not (isinstance(template, dict) and re.fullmatch(r"im-[A-Za-z0-9]+", template.get("filesystem", ""))
+                and re.fullmatch(r"sn-[A-Za-z0-9]+", template.get("memory", ""))
+                and re.fullmatch("[0-9a-f]{40}", template.get("base", ""))):
+            raise ValueError("invalid runner snapshot manifest")
+    return version, images
+
+
+def refresh_images(path, version, images):
+    try:
+        if path.stat().st_mtime_ns != version:
+            return load_images(path)
+    except (OSError, TypeError, ValueError) as error:
+        print(f"Keeping the last valid runner manifest: {error}", flush=True)
+    return version, images
+
+
+def serve(args, app):
+    version, images = load_images(args.images)
+    heartbeat = None
+    if args.heartbeat:
+        from heartbeat import CoordinatorHeartbeat
+        heartbeat = CoordinatorHeartbeat(args.repo)
+    workflow_id = gh(f"repos/{args.repo}/actions/workflows/ci.yml")["id"]
+    memory_arches = {"auto": {"x86_64"}, "memory": set(ARCHES), "filesystem": set()}[args.restore]
+    with ThreadPoolExecutor(max_workers=args.max_runners) as pool:
+        active = {}
+        failures = {}
+        seen = {}
+        while True:
+            for job_id, future in list(active.items()):
+                if future.done():
+                    try:
+                        future.result()
+                    except Exception as error:
+                        count = failures.get(job_id, (0, 0))[0] + 1
+                        failures[job_id] = count, time.monotonic() + 15 * count
+                        print(f"Job {job_id}, provisioning attempt {count}: {error}", flush=True)
+                        if args.run and count >= 3:
+                            raise
+                    del active[job_id]
+                    for stem, result in list(seen.items()):
+                        if any(j["id"] == job_id for j in result["jobs"]):
+                            del seen[stem]
+            if len(active) >= args.max_runners and not heartbeat:
+                time.sleep(10)
+                continue
+            try:
+                jobs, conclusion = queued(args.repo, args.run, workflow_id, seen)
+            except GitHubUnavailable as error:
+                print(error, flush=True)
+                time.sleep(15)
+                continue
+            if conclusion and not active:
+                if conclusion != "success":
+                    raise SystemExit(f"GitHub run {args.run}: {conclusion}")
+                return
+            pending = {j["id"] for j, _, _ in jobs} | active.keys()
+            failures = {key: value for key, value in failures.items() if key in pending}
+            if jobs or heartbeat:
+                version, images = refresh_images(args.images, version, images)
+            if heartbeat:
+                try:
+                    if args.images.stat().st_mtime_ns == version:
+                        heartbeat.poll_succeeded(args.images)
+                except OSError as error:
+                    print(f"Waiting for the runner manifest to publish a heartbeat: {error}", flush=True)
+            for job, arch, label in jobs:
+                count, next_attempt = failures.get(job["id"], (0, 0))
+                if count >= 3 or time.monotonic() < next_attempt:
+                    continue
+                if job["id"] not in active and len(active) < args.max_runners:
+                    active[job["id"]] = pool.submit(provision, args.repo, app, images, job, arch, label, arch in memory_arches, args.shards)
+            time.sleep(10)
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("action", choices=["prepare", "serve"])
+    p.add_argument("--images", required=True, type=Path)
+    restore = p.add_mutually_exclusive_group()
+    restore.add_argument("--restore", choices=("auto", "memory", "filesystem"), default="auto",
+                         help="auto uses memory for warm x86 and filesystem for Arm")
+    restore.add_argument("--memory", dest="restore", action="store_const", const="memory",
+                         help="use memory on both architectures (alias for --restore memory)")
+    p.add_argument("--app", default="rvisor-ci-runners")
+    p.add_argument("--repo", default="motivic-ai/rvisor")
+    p.add_argument("--run", type=int, help="serve only this CI run and exit when it finishes")
+    p.add_argument("--heartbeat", action="store_true",
+                   help="publish availability for default routing after successful global queue scans")
+    p.add_argument("--shards", action="store_true",
+                   help="offer eight restored workspace partitions and six gate VMs per eligible architecture")
+    p.add_argument("--max-runners", type=int, default=2)
+    args = p.parse_args()
+    if args.heartbeat and (args.action != "serve" or args.run is not None):
+        p.error("--heartbeat requires a repository-wide serve")
+    if args.max_runners < 1:
+        p.error("--max-runners must be positive")
+    app = modal.App.lookup(args.app, create_if_missing=True)
+    (prepare if args.action == "prepare" else serve)(args, app)
+
+
+if __name__ == "__main__":
+    main()

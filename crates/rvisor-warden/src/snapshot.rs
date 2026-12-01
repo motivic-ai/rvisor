@@ -230,7 +230,8 @@ impl<P: Platform + 'static> LiveSnapshotState<P> {
             let mut stw_err: Option<WardenError> = None;
             let mut as_handle_to_raw_id: HashMap<Handle<AddressSpace>, u32> = HashMap::new();
             let capture_parts = options.parts;
-            let res = SnapshotEngine::prepare_snapshot_stopped_with(
+            let mut image_root = None;
+            let res = SnapshotEngine::prepare_snapshot_with_image_files(
                 &input,
                 options,
                 &lineage_guard,
@@ -298,7 +299,15 @@ impl<P: Platform + 'static> LiveSnapshotState<P> {
                             "sandbox address space released before STW".into(),
                         ));
                     }
-                    Ok(spaces)
+                    let image_files = if capture_parts.contains(SnapshotParts::FILESYSTEM)
+                        && let Some((id, files)) = self.fs_guard.export_image(&thread, store)?
+                    {
+                        image_root = Some(id);
+                        files
+                    } else {
+                        Default::default()
+                    };
+                    Ok((spaces, image_files))
                 },
             );
             let (mut frozen, stopped) = match res {
@@ -309,6 +318,7 @@ impl<P: Platform + 'static> LiveSnapshotState<P> {
             // Capture `RVPT0001` (multi-thread/multi-process task tree) and `RVFS0001`
             // (mutable TmpFs + FsContexts + FdTables + pipes/eventfd/epoll + console FDs +
             // `/proc/<tgid>` metadata) while the world is still stopped under STW.
+            let companion_start = rvisor_kernel_core::host().monotonic_nanos();
             let stw_capture_res: Result<(), SnapshotError> = (|| {
                 let thread = self.quiescence.register();
                 let kernel_opt = self.kernel.upgrade();
@@ -382,6 +392,14 @@ impl<P: Platform + 'static> LiveSnapshotState<P> {
                         capture_parts.contains(rvisor_warden_snapshot::SnapshotParts::GPU),
                     )?
                 {
+                    if let Some(root_blob) = image_root {
+                        frozen.push_fs_root(rvisor_warden_snapshot::FsRootRef {
+                            mount_path: "/".into(),
+                            fs_kind: crate::fs_mount::RVIM_FS_KIND.into(),
+                            root_blob,
+                            lease_epoch: 0,
+                        });
+                    }
                     frozen.push_fs_root_blob(
                         RVFS_MOUNT_PATH,
                         RVFS_FS_KIND,
@@ -425,13 +443,24 @@ impl<P: Platform + 'static> LiveSnapshotState<P> {
                 return Err(WardenError::Snapshot(err));
             }
 
+            frozen.add_stopped_time(
+                rvisor_kernel_core::host()
+                    .monotonic_nanos()
+                    .saturating_sub(companion_start),
+            );
             let Some(end) = end else {
                 let _ = stopped.resume();
                 break 'phase1 (frozen, commit);
             };
             // Ending modes: the world stays stopped through the commit, and the guest is
             // killed before it resumes, so it never runs past the captured point.
-            let committed = frozen.commit_to_store(store)?;
+            let commit_start = rvisor_kernel_core::host().monotonic_nanos();
+            let mut committed = frozen.commit_to_store(store)?;
+            committed.stats.stw_pause_ns = committed.stats.stw_pause_ns.saturating_add(
+                rvisor_kernel_core::host()
+                    .monotonic_nanos()
+                    .saturating_sub(commit_start),
+            );
             *lineage_guard = committed.lineage.clone();
             if end(&committed) {
                 let thread = self.quiescence.register();

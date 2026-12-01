@@ -2633,13 +2633,36 @@ def _ms_stats(vals: list[float]) -> dict[str, float]:
     return {"n": len(s), "min": round(s[0], 3), "p50": round(_percentile(s, 50), 3), "max": round(s[-1], 3)}
 
 
-_CLIENT_ENV_KEYS = ("RVISOR_API_URL", "RVISOR_API_KEY", "RVISOR_RPC_URL", "RVISOR_SPEC_DIGEST", "RVISOR_UBUNTU_IMAGE_ID")
+_CLIENT_ENV_KEYS = (
+    "RVISOR_API_URL",
+    "RVISOR_API_KEY",
+    "RVISOR_RPC_URL",
+    "RVISOR_SPEC_DIGEST",
+    "RVISOR_SHELL_SPEC_DIGEST",
+    "RVISOR_UBUNTU_IMAGE_ID",
+)
 
 
 def _read_client_env(path: str) -> dict[str, str]:
     with open(path, "r", encoding="utf-8") as fh:
         pairs = [line.strip().partition("=") for line in fh]
     return {k: v for k, sep, v in pairs if sep and k in _CLIENT_ENV_KEYS and v}
+
+
+def _shell_spec_digest(
+    explicit: str | None,
+    local_stack: str | None,
+    client_env: Mapping[str, str],
+    environ: Mapping[str, str],
+) -> str | None:
+    return (
+        explicit
+        or local_stack
+        or client_env.get("RVISOR_SHELL_SPEC_DIGEST")
+        or client_env.get("RVISOR_SPEC_DIGEST")
+        or environ.get("RVISOR_SHELL_SPEC_DIGEST")
+        or environ.get("RVISOR_SPEC_DIGEST")
+    )
 
 
 def _unauthenticated_status(url: str) -> int:
@@ -3790,13 +3813,11 @@ def main(argv: list[str] | None = None) -> int:
             remote_res, remote_summary = run_remote_tier(guest=guest, iterations=args.remote_iters)
             all_results.extend(remote_res)
         if "shell" in tiers:
-            shell_spec_digest = (
-                args.spec_digest
-                or (local_stack.shell_spec_digest if local_stack is not None else None)
-                or client_env.get("RVISOR_SHELL_SPEC_DIGEST")
-                or client_env.get("RVISOR_SPEC_DIGEST")
-                or os.environ.get("RVISOR_SHELL_SPEC_DIGEST")
-                or os.environ.get("RVISOR_SPEC_DIGEST")
+            shell_spec_digest = _shell_spec_digest(
+                args.spec_digest,
+                local_stack.shell_spec_digest if local_stack is not None else None,
+                client_env,
+                os.environ,
             )
             shell_is_sim = bool(args.local_stack and args.local_mode == "sim")
             shell_res, shell_summary = run_shell_tier(

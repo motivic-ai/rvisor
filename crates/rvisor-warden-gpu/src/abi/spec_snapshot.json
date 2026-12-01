@@ -111314,6 +111314,18 @@
   "x86_64-unknown-linux-gnu",
   "aarch64-unknown-linux-gnu"
  ],
+ "verified_aliases": {
+  "615.71.09": {
+   "drifted_constants": 0,
+   "drifted_structs": 0,
+   "exact_release_match": true,
+   "profile_tag": "615.78.08",
+   "targets_verified": [
+    "x86_64-unknown-linux-gnu",
+    "aarch64-unknown-linux-gnu"
+   ]
+  }
+ },
  "version_tree": [
   {
    "parent": null,
@@ -111350,6 +111362,12 @@
    "profile_tag": "615.78.08",
    "status": "Supported",
    "version": "615.78.08"
+  },
+  {
+   "parent": "615.78.08",
+   "profile_tag": "615.78.08",
+   "status": "Supported",
+   "version": "615.71.09"
   },
   {
    "parent": "615.78.08",

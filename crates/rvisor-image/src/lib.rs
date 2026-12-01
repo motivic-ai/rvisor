@@ -27,7 +27,10 @@ pub use build::{
     CopyFrom, CopySourceFs, MIN_BUILD_INDEX_VERSION, STEP_CACHE_KEY_DOMAIN, StepCacheKey,
     StepParent, compute_step_cache_key, ingest_build_context, ingest_build_context_with_ignore,
 };
-pub use delta::{DeltaContent, DeltaInode, DeltaNode, ImageDelta, commit_image_delta};
+pub use delta::{
+    DeltaContent, DeltaInode, DeltaInodeMap, DeltaNode, ImageDelta, commit_delta_with_inode_map,
+    commit_image_delta,
+};
 pub use dockerfile::{
     AddInstruction, ArgDecl, CommandForm, CopyInstruction, CopySource, DockerIgnore, Dockerfile,
     Healthcheck, Heredoc, Instruction, InstructionKind, KeyValue, ParserDirectives, RunInstruction,

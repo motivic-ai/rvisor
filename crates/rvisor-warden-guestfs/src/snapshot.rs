@@ -27,8 +27,8 @@ use crate::transaction::{ForkTxRequest, SnapshotTxRequest, TxKind, TxRequest};
 /// Binary magic header for [`GuestFsSnapshotState`] (`"RVGF"`).
 pub const GUESTFS_SNAPSHOT_MAGIC: [u8; 4] = *b"RVGF";
 
-/// Current wire version for [`GuestFsSnapshotState`].
-pub const GUESTFS_SNAPSHOT_VERSION: u16 = 1;
+/// Wire version for [`GuestFsSnapshotState`].
+pub const GUESTFS_SNAPSHOT_VERSION: u16 = 2;
 
 const MAX_COLLECTION_LEN: usize = 65_536;
 const MAX_BYTE_BLOB_LEN: usize = 4 * 1024 * 1024;
@@ -116,6 +116,8 @@ pub struct GuestFsSnapshotState {
     /// Per-open `seen_generation` for `/run/rvisor/events` FDs: `(open_id, seen_generation)`.
     pub events_open_seen: Vec<(u64, u64)>,
     pub transactions: Vec<SavedTxEntry>,
+    /// Whether the guest has declared readiness via `/run/rvisor/ready`.
+    pub ready: bool,
 }
 
 impl GuestFsSnapshotState {
@@ -123,6 +125,7 @@ impl GuestFsSnapshotState {
     pub fn is_empty(&self) -> bool {
         self.events == EventCounters::default()
             && self.lifetime == Lifetime::Max
+            && !self.ready
             && self.signals.is_empty()
             && self.holds.is_empty()
             && self.open_fds.is_empty()
@@ -244,6 +247,8 @@ impl GuestFsSnapshotState {
                 }
             }
         }
+
+        out.push(u8::from(self.ready));
 
         out
     }
@@ -434,6 +439,8 @@ impl GuestFsSnapshotState {
             });
         }
 
+        let ready = r.read_bool("ready")?;
+
         if r.remaining() != 0 {
             return Err(GuestFsSnapshotDecodeError(format!(
                 "GuestFsSnapshotState has {} trailing bytes",
@@ -450,6 +457,7 @@ impl GuestFsSnapshotState {
             open_fds,
             events_open_seen,
             transactions,
+            ready,
         };
         state.validate()?;
         Ok(state)
@@ -904,6 +912,7 @@ mod tests {
                     status: SavedTxStatus::Ready(b"role parent\n".to_vec()),
                 },
             ],
+            ready: true,
         }
     }
 
@@ -933,8 +942,14 @@ mod tests {
 
         // Unsupported version rejected
         let mut bad_ver = encoded.clone();
-        bad_ver[4] = 99;
-        assert!(GuestFsSnapshotState::decode_bytes(&bad_ver).is_err());
+        for version in [1u16, 99] {
+            bad_ver[4..6].copy_from_slice(&version.to_le_bytes());
+            assert!(GuestFsSnapshotState::decode_bytes(&bad_ver).is_err());
+        }
+
+        let mut bad_ready = encoded.clone();
+        *bad_ready.last_mut().unwrap() = 2;
+        assert!(GuestFsSnapshotState::decode_bytes(&bad_ready).is_err());
 
         // Truncated payload rejected
         assert!(GuestFsSnapshotState::decode_bytes(&encoded[..encoded.len() - 1]).is_err());
@@ -1079,5 +1094,20 @@ mod tests {
         let mut dangling_hold = base;
         dangling_hold.holds[0].open_id = 9999;
         assert!(GuestFsSnapshotState::decode_bytes(&dangling_hold.encode_bytes()).is_err());
+    }
+
+    #[test]
+    fn readiness_uses_one_wire_layout() {
+        for ready in [false, true] {
+            let state = GuestFsSnapshotState {
+                ready,
+                ..GuestFsSnapshotState::default()
+            };
+            let bytes = state.encode_bytes();
+            assert_eq!(&bytes[4..6], &GUESTFS_SNAPSHOT_VERSION.to_le_bytes());
+            assert_eq!(bytes.last(), Some(&u8::from(ready)));
+            assert_eq!(state.is_empty(), !ready);
+            assert_eq!(GuestFsSnapshotState::decode_bytes(&bytes).unwrap(), state);
+        }
     }
 }

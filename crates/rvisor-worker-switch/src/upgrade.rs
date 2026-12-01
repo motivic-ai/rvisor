@@ -26,7 +26,7 @@ use crate::dns::{AliasDirectory, UpstreamResolver};
 use crate::location::{LocationEntry, LocationLookup};
 use crate::policy::{
     CidrProto, CidrRule, DedicatedIngressIp, DomainPattern, DomainRule, EgressBlock, EgressPolicy,
-    IpCidr, RuleAction, unseal_sandbox_state,
+    IpCidr, PortRange, RuleAction, unseal_sandbox_state,
 };
 use crate::ratelimit::RateLimits;
 use crate::shm_nic::{SharedMemNicPort, ShmNicError, StandbySwitchShmNicPort};
@@ -40,7 +40,7 @@ use crate::tunnel::TunnelTransport;
 pub const SWITCH_UPGRADE_MAGIC: [u8; 4] = *b"RVSU";
 
 /// Wire protocol version for switch live-upgrade control messages.
-pub const SWITCH_UPGRADE_VERSION: u16 = 1;
+pub const SWITCH_UPGRADE_VERSION: u16 = 2;
 
 const MSG_PHASE1_PREPARE: u8 = 1;
 const MSG_PHASE2_COMMIT: u8 = 2;
@@ -195,7 +195,7 @@ fn verify_peer_cred(
 }
 
 // ============================================================================
-// Wire Codec (HMAC-SHA256 Authenticated `"RVSU"` v1)
+// Wire Codec (HMAC-SHA256 Authenticated `"RVSU"` v2)
 // ============================================================================
 
 struct WireReader<'a> {
@@ -406,6 +406,11 @@ fn write_egress_policy(out: &mut Vec<u8>, policy: &EgressPolicy) -> Result<(), S
         }
         out.push(encode_cidr_proto(rule.proto));
         out.push(encode_rule_action(rule.action));
+        if rule.ports.lo > rule.ports.hi {
+            return Err(SwitchUpgradeError::InvalidWire("CIDR port range lo > hi"));
+        }
+        out.extend_from_slice(&rule.ports.lo.to_le_bytes());
+        out.extend_from_slice(&rule.ports.hi.to_le_bytes());
     }
 
     out.extend_from_slice(&(policy.domain_rules.len() as u32).to_le_bytes());
@@ -475,10 +480,16 @@ fn read_egress_policy(r: &mut WireReader<'_>) -> Result<EgressPolicy, SwitchUpgr
         };
         let proto = decode_cidr_proto(r.read_u8()?)?;
         let action = decode_rule_action(r.read_u8()?)?;
+        let lo = r.read_u16()?;
+        let hi = r.read_u16()?;
+        if lo > hi {
+            return Err(SwitchUpgradeError::InvalidWire("CIDR port range lo > hi"));
+        }
         cidr_rules.push(CidrRule {
             cidr,
             proto,
             action,
+            ports: PortRange { lo, hi },
         });
     }
 

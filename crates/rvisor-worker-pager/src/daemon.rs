@@ -1088,7 +1088,8 @@ pub fn run_pager_main(args: &[String]) -> Result<(), PagerError> {
                                              and a resolve past the bound fails.\n\
                      --max-tenant-bytes <N>  per-tenant byte budget across active jobs of a tenant (default: unlimited).\n\
                                              Shared (BlobId, generation) files across jobs of the same tenant are charged once.\n\
-                     --sparse-accounting     charge per-job and per-tenant budgets by materialized fetch units instead of full blob size.",
+                     --sparse-accounting     charge per-job and per-tenant budgets by materialized fetch units instead of full blob size.\n\
+                     --tls-reload-interval-ms <MS>\n                                             on-disk SVID PEM hot-reload poll interval in ms (default: 5000, 0 disables;\n                                             on Unix, SIGHUP always triggers an immediate SVID PEM hot-reload when --tls-* is set).",
                 );
                 return Ok(());
             }
@@ -1277,6 +1278,8 @@ pub fn run_pager_main(args: &[String]) -> Result<(), PagerError> {
         || tls_volume_cluster.is_some()
         || tls_volume_server_name.is_some()
         || tls_reload_interval_ms.is_some();
+    #[cfg(unix)]
+    let mut _svid_sighup_reloader = None;
     let (volume_tls, peer_server_tls, _svid_reloader) = if any_tls_flag {
         let cert_path = tls_cert.ok_or_else(|| {
             PagerError::InvalidConfig(
@@ -1313,14 +1316,19 @@ pub fn run_pager_main(args: &[String]) -> Result<(), PagerError> {
         let reload_ms = tls_reload_interval_ms.unwrap_or(DEFAULT_SVID_RELOAD_INTERVAL_MS);
         let reloader = if reload_ms > 0 {
             Some(material.spawn_pem_reloader(
-                cert_path,
-                key_path,
-                trust_bundle_path,
+                cert_path.clone(),
+                key_path.clone(),
+                trust_bundle_path.clone(),
                 Duration::from_millis(reload_ms),
             )?)
         } else {
             None
         };
+        #[cfg(unix)]
+        {
+            _svid_sighup_reloader =
+                Some(material.spawn_sighup_reloader(cert_path, key_path, trust_bundle_path)?);
+        }
         let client_cfg = build_volume_relay_client_tls(
             Arc::clone(&material.resolver),
             material.trust_bundle.clone(),
@@ -1432,6 +1440,7 @@ pub fn run_pager_main(args: &[String]) -> Result<(), PagerError> {
         let stdin = std::io::stdin();
         loop {
             match stdin.lock().read(&mut buf) {
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
                 Ok(0) | Err(_) => break,
                 Ok(_) => {}
             }

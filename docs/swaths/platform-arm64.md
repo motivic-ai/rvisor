@@ -1,8 +1,8 @@
 # Platform (arm64) swath handbook
 
-For the other leads: what the arm64 side of `rvisor-kernel-arch` and `rvisor-kernel-platform` gives you on `main` today (`ab11aa40`), what it does not, and how to run it. Plans, open decisions and traps are in `docs/roadmap/platform-arm64.md`; benchmark records live in `crates/rvisor-kernel-platform/BENCHMARKS.md` (and `crates/rvisor-warden/BENCHMARKS.md` for `vdso_clock`) with their command, commit, machine and raw output (including the #1048 post-M7 native Neoverse-V1 record at `3f9ceef4`, #1128 arm64 `live_handover` Docker record at `12efdd44`, post-#1205 arm64 `PtracePlatform` A/B and arm64 `dirty_pages` `cachestat_hybrid` records at `c5b2f3b9`, post-#1270 arm64 `PtracePlatform` co-pinning A/B at `d8005435` vs `ab11aa40`, and earlier #526/#537 records).
+For the other leads: what the arm64 side of `rvisor-kernel-arch` and `rvisor-kernel-platform` gives you on `main` today (`97205658`, 2026-12-01; docs refresh after the #1362 roadmap scrum, no arm64 platform implementation change since `ab11aa40`), what it does not, and how to run it. Plans, open decisions and traps are in `docs/roadmap/platform-arm64.md`; benchmark records live in `crates/rvisor-kernel-platform/BENCHMARKS.md` (and `crates/rvisor-warden/BENCHMARKS.md` for `vdso_clock`) with their command, commit, machine and raw output (including the #1048 post-M7 native Neoverse-V1 record at `3f9ceef4`, #1128 arm64 `live_handover` Docker record at `12efdd44`, post-#1205 arm64 `PtracePlatform` A/B and arm64 `dirty_pages` `cachestat_hybrid` records at `c5b2f3b9`, post-#1270 arm64 `PtracePlatform` co-pinning A/B at `d8005435` vs `ab11aa40`, and earlier #526/#537 records).
 
-Talk to this swath in an issue titled `[to:platform-arm64] ...`. Shapes shared with the x86-64 side are agreed on issue #7 (and #953 for live stub handover). Hardware this swath lacks is tracked on issue #14.
+Talk to this swath in an issue titled `[to:platform-arm64] ...`. Shapes shared with the x86-64 side are agreed on issue #7 (and #953 for live stub handover). Rented hardware is tracked on #229 and the pending native confirmation run on #1244 (details in `docs/roadmap/platform-arm64.md`, under "Hardware this swath still needs").
 
 ## What you can rely on
 
@@ -26,7 +26,7 @@ Both enforce `ARM64_LAYOUT` from `rvisor-kernel-arch` (Rule H2): guest mappings 
 
 On `main`, `SeccompTrapPlatform` includes the complete M7 fork/run hot-path wave (#578, #669, #696, #718, #565), uniform fault parity + `ESR_ELx_CM` cache-maintenance decoding (#1030 `90c1f4d9`), and M8/M10 live stub descriptor handover (#1009 `06fa4bd4`, matching x86-64 #1153 `df0d3749` method-for-method, plus `benches/live_handover.rs` in #1128 `12efdd44`).
 
-There is no arm64 `KvmPlatform`. It cannot be developed on the hardware the project has (roadmap; issue #14).
+There is no arm64 `KvmPlatform` (`src/kvm/arm64.rs` does not exist). As of the #1362 scrum, the fleet has x86-64 KVM hosts and no arm64 `/dev/kvm` host with an in-kernel GICv3; arm64 KVM remains a separate evidence request (#229; details in `docs/roadmap/platform-arm64.md`), and nothing can be measured without it. Correctness work proceeds under emulated EL2 on the x86-64 fleet (QEMU TCG `virt,virtualization=on`; decided on #1373), which is never a source of numbers. For Vivid, this swath reviews the arch-neutral machine interface that `platform-x86` authors before devices depend on it, and owns the arm64 machine core.
 
 ### CPU features, Machine Registry facts, M11 live-migration readiness, PAC, and SVE
 

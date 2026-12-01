@@ -10,6 +10,8 @@ A **job** is the unit the control plane deals in: the API creates one, the log a
 
 Implementation choices are decided by **benchmark performance and simplicity**, not rigid specification. Fewer clock cycles and simpler code win unless a concrete correctness edge case demands more complexity. Where a package brief notes alternative mechanisms, measure and pick.
 
+Before the first release, breaking changes to rvisor-owned protocols and stored formats are expected. Update producers, consumers, fixtures, and tests together. Keep one current encoding and reject unsupported versions. Retain an older format only for a concrete consumer or rollout the owner has asked to support. Apply this rule when reviewing changes to existing formats as well as new ones.
+
 ## Build, Check, and Test Commands
 
 Use `cargo xtask` for every repository check:
