@@ -60,6 +60,7 @@ pub(super) struct RamSlotEntry {
 pub(super) struct RamSlotsState {
     pub(super) slots: HashMap<u32, RamSlotEntry>,
     pub(super) tracking: DirtyTrackingState,
+    pub(super) pending_reset: usize,
 }
 
 struct SignalBlockGuard {
@@ -80,14 +81,6 @@ impl Drop for SignalBlockGuard {
     fn drop(&mut self) {
         let _ = crate::sys::rt_sigprocmask(SIG_SETMASK, Some(&self.old_mask), None);
     }
-}
-
-fn check_reset_dirty_rings_count(cleared: c_long, harvested: usize) -> Result<(), PlatformError> {
-    let cleared = usize::try_from(cleared).map_err(|_| PlatformError::Backend(EIO))?;
-    if cleared < harvested {
-        return Err(PlatformError::Backend(EIO));
-    }
-    Ok(())
 }
 
 pub(super) type RamSlots = Arc<Mutex<RamSlotsState>>;
@@ -305,13 +298,13 @@ impl Vm {
     // on a pending signal, returns the partial count as success, and can leave
     // entries reset without re-write-protecting their pages, so retrying
     // cannot recover them. A signal mask does not stop signal-mode task work
-    // (an io_uring owned by the calling thread, for one); the count check
-    // catches most such stops, not one after the last entry was counted.
-    pub(super) fn reset_dirty_rings(&self, harvested: usize) -> Result<(), PlatformError> {
+    // (an io_uring owned by the calling thread, for one); the caller's count
+    // check catches most such stops, not one after the last entry was counted.
+    pub(super) fn reset_dirty_rings(&self) -> Result<usize, PlatformError> {
         let _sig_guard = SignalBlockGuard::block_all()?;
         let cleared = kvm_ioctl(self.fd.as_raw_fd(), KVM_RESET_DIRTY_RINGS, 0)
             .map_err(errno_to_platform_error)?;
-        check_reset_dirty_rings_count(cleared, harvested)
+        usize::try_from(cleared).map_err(|_| PlatformError::Backend(EIO))
     }
 
     /// Enable the per-vCPU dirty ring; prefers `KVM_CAP_DIRTY_LOG_RING_ACQ_REL`
@@ -453,25 +446,6 @@ mod tests {
         assert_eq!(
             DirtyTrackingState::Failed.slot_flags(true),
             KVM_MEM_READONLY
-        );
-    }
-
-    #[test]
-    fn reset_dirty_rings_count_requires_at_least_harvested() {
-        assert_eq!(check_reset_dirty_rings_count(0, 0), Ok(()));
-        assert_eq!(check_reset_dirty_rings_count(10, 10), Ok(()));
-        assert_eq!(check_reset_dirty_rings_count(12, 10), Ok(()));
-        assert_eq!(
-            check_reset_dirty_rings_count(9, 10),
-            Err(PlatformError::Backend(EIO))
-        );
-        assert_eq!(
-            check_reset_dirty_rings_count(0, 1),
-            Err(PlatformError::Backend(EIO))
-        );
-        assert_eq!(
-            check_reset_dirty_rings_count(-1, 0),
-            Err(PlatformError::Backend(EIO))
         );
     }
 }

@@ -9,7 +9,6 @@ use rvisor_kernel_abi::signal::SIGUSR1;
 use rvisor_kernel_core::PlatformError;
 
 use super::dirty_ring::VcpuDirtyRing;
-use super::guest_ram::RamMapping;
 use super::sys::{
     EAGAIN, EINTR, EIO, KVM_EXIT_DIRTY_RING_FULL, KVM_EXIT_FAIL_ENTRY, KVM_EXIT_HLT,
     KVM_EXIT_INTERNAL_ERROR, KVM_EXIT_INTR, KVM_EXIT_MMIO, KVM_EXIT_SHUTDOWN,
@@ -61,59 +60,26 @@ pub struct Machine<A: MachineArch + ?Sized> {
     pub vm: Vm,
 }
 
-fn start_dirty_tracking_with(
+fn reset_dirty_rings_with(
     state: &mut RamSlotsState,
-    mut set_slot_logging: impl FnMut(u32, &RamSlotEntry, bool) -> Result<(), PlatformError>,
-    mut harvest_rings: impl FnMut() -> usize,
-    mut reset_rings: impl FnMut(usize) -> Result<(), PlatformError>,
+    harvested: usize,
+    mut reset_rings: impl FnMut() -> Result<usize, PlatformError>,
 ) -> Result<(), PlatformError> {
-    if state.tracking != DirtyTrackingState::Off {
-        return Err(PlatformError::InvalidArgument);
+    state.pending_reset = state.pending_reset.saturating_add(harvested);
+    let cleared = reset_rings()?;
+    state.pending_reset = state.pending_reset.saturating_sub(cleared);
+    if state.pending_reset != 0 {
+        return Err(PlatformError::Backend(EIO));
     }
-
-    let mut updated_slots = Vec::new();
-    for (&slot, entry) in &state.slots {
-        if entry.read_only {
-            continue;
-        }
-        if let Err(err) = set_slot_logging(slot, entry, true) {
-            for prev_slot in updated_slots {
-                if let Some(prev_entry) = state.slots.get(&prev_slot) {
-                    let _ = set_slot_logging(prev_slot, prev_entry, false);
-                }
-            }
-            return Err(err);
-        }
-        updated_slots.push(slot);
-    }
-
-    for entry in state.slots.values() {
-        entry.mapping.take_written(|_| {});
-    }
-    let harvested = harvest_rings();
-    if let Err(err) = reset_rings(harvested) {
-        for prev_slot in updated_slots {
-            if let Some(prev_entry) = state.slots.get(&prev_slot) {
-                let _ = set_slot_logging(prev_slot, prev_entry, false);
-            }
-        }
-        return Err(err);
-    }
-
-    state.tracking = DirtyTrackingState::On;
     Ok(())
 }
 
-fn stop_dirty_tracking_with(
+fn cleanup_dirty_tracking_with(
     state: &mut RamSlotsState,
     mut set_slot_logging: impl FnMut(u32, &RamSlotEntry, bool) -> Result<(), PlatformError>,
     mut harvest_rings: impl FnMut() -> usize,
-    mut reset_rings: impl FnMut(usize) -> Result<(), PlatformError>,
+    mut reset_rings: impl FnMut() -> Result<usize, PlatformError>,
 ) -> Result<(), PlatformError> {
-    if state.tracking == DirtyTrackingState::Off {
-        return Err(PlatformError::InvalidArgument);
-    }
-
     let mut first_err: Option<PlatformError> = None;
 
     for (&slot, entry) in &state.slots {
@@ -126,7 +92,7 @@ fn stop_dirty_tracking_with(
     }
 
     let harvested = harvest_rings();
-    if let Err(err) = reset_rings(harvested) {
+    if let Err(err) = reset_dirty_rings_with(state, harvested, &mut reset_rings) {
         first_err.get_or_insert(err);
     }
 
@@ -135,14 +101,112 @@ fn stop_dirty_tracking_with(
     }
 
     match first_err {
-        None => {
+        None => Ok(()),
+        Some(err) => Err(err),
+    }
+}
+
+fn start_dirty_tracking_with(
+    state: &mut RamSlotsState,
+    mut set_slot_logging: impl FnMut(u32, &RamSlotEntry, bool) -> Result<(), PlatformError>,
+    mut harvest_rings: impl FnMut() -> usize,
+    mut reset_rings: impl FnMut() -> Result<usize, PlatformError>,
+) -> Result<(), PlatformError> {
+    if state.tracking != DirtyTrackingState::Off {
+        return Err(PlatformError::InvalidArgument);
+    }
+
+    let mut enabled_any = false;
+    for (&slot, entry) in &state.slots {
+        if entry.read_only {
+            continue;
+        }
+        if let Err(err) = set_slot_logging(slot, entry, true) {
+            if enabled_any {
+                state.tracking = match cleanup_dirty_tracking_with(
+                    state,
+                    &mut set_slot_logging,
+                    &mut harvest_rings,
+                    &mut reset_rings,
+                ) {
+                    Ok(()) => DirtyTrackingState::Off,
+                    Err(_) => DirtyTrackingState::Failed,
+                };
+            }
+            return Err(err);
+        }
+        enabled_any = true;
+    }
+
+    for entry in state.slots.values() {
+        entry.mapping.take_written(|_| {});
+    }
+    let harvested = harvest_rings();
+    if let Err(err) = reset_dirty_rings_with(state, harvested, &mut reset_rings) {
+        if enabled_any || state.pending_reset != 0 {
+            state.tracking = match cleanup_dirty_tracking_with(
+                state,
+                &mut set_slot_logging,
+                &mut harvest_rings,
+                &mut reset_rings,
+            ) {
+                Ok(()) => DirtyTrackingState::Off,
+                Err(_) => DirtyTrackingState::Failed,
+            };
+        }
+        return Err(err);
+    }
+
+    state.tracking = DirtyTrackingState::On;
+    Ok(())
+}
+
+fn stop_dirty_tracking_with(
+    state: &mut RamSlotsState,
+    mut set_slot_logging: impl FnMut(u32, &RamSlotEntry, bool) -> Result<(), PlatformError>,
+    mut harvest_rings: impl FnMut() -> usize,
+    mut reset_rings: impl FnMut() -> Result<usize, PlatformError>,
+) -> Result<(), PlatformError> {
+    if state.tracking == DirtyTrackingState::Off {
+        return Err(PlatformError::InvalidArgument);
+    }
+
+    match cleanup_dirty_tracking_with(
+        state,
+        &mut set_slot_logging,
+        &mut harvest_rings,
+        &mut reset_rings,
+    ) {
+        Ok(()) => {
             state.tracking = DirtyTrackingState::Off;
             Ok(())
         }
-        Some(err) => {
+        Err(err) => {
             state.tracking = DirtyTrackingState::Failed;
             Err(err)
         }
+    }
+}
+
+fn sort_and_dedup_tail(out: &mut Vec<DirtyPage>, start_len: usize) {
+    if let Some(tail) = out.get_mut(start_len..) {
+        tail.sort_unstable();
+        let mut unique = 0usize;
+        let mut prev: Option<DirtyPage> = None;
+        for read in 0..tail.len() {
+            if let Some(&page) = tail.get(read)
+                && prev != Some(page)
+            {
+                if unique != read
+                    && let Some(dst) = tail.get_mut(unique)
+                {
+                    *dst = page;
+                }
+                prev = Some(page);
+                unique += 1;
+            }
+        }
+        out.truncate(start_len + unique);
     }
 }
 
@@ -150,33 +214,33 @@ fn take_dirty_with(
     state: &mut RamSlotsState,
     out: &mut Vec<DirtyPage>,
     mut harvest_rings: impl FnMut(&mut dyn FnMut(u32, u64)) -> usize,
-    mut reset_rings: impl FnMut(usize) -> Result<(), PlatformError>,
+    mut reset_rings: impl FnMut() -> Result<usize, PlatformError>,
 ) -> Result<(), PlatformError> {
     if state.tracking != DirtyTrackingState::On {
         return Err(PlatformError::InvalidArgument);
     }
 
     let start_len = out.len();
-    let RamSlotsState { slots, tracking } = state;
-
-    let mut groups: Vec<(&Arc<RamMapping>, Vec<u32>)> = Vec::with_capacity(slots.len());
-    for (&slot, entry) in slots.iter() {
-        if let Some((_, group_slots)) = groups
-            .iter_mut()
-            .find(|(mapping, _)| Arc::ptr_eq(mapping, &entry.mapping))
-        {
+    let mut groups: Vec<Vec<u32>> = Vec::with_capacity(state.slots.len());
+    for (&slot, entry) in &state.slots {
+        if let Some(group_slots) = groups.iter_mut().find(|group_slots| {
+            group_slots
+                .first()
+                .and_then(|first| state.slots.get(first))
+                .is_some_and(|first_entry| Arc::ptr_eq(&first_entry.mapping, &entry.mapping))
+        }) {
             group_slots.push(slot);
         } else {
-            groups.push((&entry.mapping, vec![slot]));
+            groups.push(vec![slot]);
         }
     }
-    let has_aliases = groups.len() < slots.len();
+    let has_aliases = groups.len() < state.slots.len();
 
     let harvested = harvest_rings(&mut |slot, page| {
         if has_aliases {
-            if let Some((_, group_slots)) = groups
+            if let Some(group_slots) = groups
                 .iter()
-                .find(|(_, group_slots)| group_slots.contains(&slot))
+                .find(|group_slots| group_slots.contains(&slot))
             {
                 for &alias_slot in group_slots {
                     out.push(DirtyPage {
@@ -185,31 +249,30 @@ fn take_dirty_with(
                     });
                 }
             }
-        } else if slots.contains_key(&slot) {
+        } else if state.slots.contains_key(&slot) {
             out.push(DirtyPage { slot, page });
         }
     });
 
     // Reset KVM dirty rings before returning any pages so harvested pages
     // are write-protected again before the caller can read or copy them.
-    if let Err(err) = reset_rings(harvested) {
-        *tracking = DirtyTrackingState::Failed;
+    if let Err(err) = reset_dirty_rings_with(state, harvested, &mut reset_rings) {
+        state.tracking = DirtyTrackingState::Failed;
         out.truncate(start_len);
         return Err(err);
     }
 
-    for (mapping, group_slots) in groups {
-        mapping.take_written(|page| {
-            for &slot in &group_slots {
-                out.push(DirtyPage { slot, page });
-            }
-        });
+    for group_slots in &groups {
+        if let Some(entry) = group_slots.first().and_then(|s| state.slots.get(s)) {
+            entry.mapping.take_written(|page| {
+                for &slot in group_slots {
+                    out.push(DirtyPage { slot, page });
+                }
+            });
+        }
     }
 
-    let mut appended = out.split_off(start_len);
-    appended.sort_unstable();
-    appended.dedup();
-    out.append(&mut appended);
+    sort_and_dedup_tail(out, start_len);
     Ok(())
 }
 
@@ -219,11 +282,14 @@ impl<A: MachineArch + ?Sized> Machine<A> {
     ///
     /// Allowed only when tracking is off; returns
     /// [`PlatformError::InvalidArgument`] if tracking is already active or in
-    /// the failed state. If an error occurs while starting, any slots already
-    /// enabled are rolled back and tracking stays off.
+    /// the failed state. If an error occurs after enabling any slot, tracking
+    /// is cleaned up like [`Self::stop_dirty_tracking`]; if that cleanup
+    /// fails, tracking enters the failed state while the original error is
+    /// returned.
     ///
-    /// To recover after any error from [`Self::take_dirty`] or
-    /// [`Self::stop_dirty_tracking`], call [`Self::stop_dirty_tracking`] until
+    /// To recover from the failed state (after an error from
+    /// `start_dirty_tracking`, [`Self::take_dirty`], or
+    /// [`Self::stop_dirty_tracking`]), call [`Self::stop_dirty_tracking`] until
     /// it succeeds, then call `start_dirty_tracking`, and copy all RAM again.
     pub fn start_dirty_tracking(&self) -> Result<(), PlatformError> {
         let mut state = self.vm.lock_ram_slots();
@@ -236,7 +302,7 @@ impl<A: MachineArch + ?Sized> Machine<A> {
                     .map(|vcpu| vcpu.harvest_dirty_ring(|_, _| {}))
                     .sum()
             },
-            |harvested| self.vm.reset_dirty_rings(harvested),
+            || self.vm.reset_dirty_rings(),
         )
     }
 
@@ -267,7 +333,7 @@ impl<A: MachineArch + ?Sized> Machine<A> {
                     .map(|vcpu| vcpu.harvest_dirty_ring(|_, _| {}))
                     .sum()
             },
-            |harvested| self.vm.reset_dirty_rings(harvested),
+            || self.vm.reset_dirty_rings(),
         )
     }
 
@@ -300,7 +366,7 @@ impl<A: MachineArch + ?Sized> Machine<A> {
                     .map(|vcpu| vcpu.harvest_dirty_ring(&mut *on_entry))
                     .sum()
             },
-            |harvested| self.vm.reset_dirty_rings(harvested),
+            || self.vm.reset_dirty_rings(),
         )
     }
 }
@@ -1055,6 +1121,48 @@ mod tests {
     }
 
     #[test]
+    fn reset_dirty_rings_with_tracks_pending_reset() {
+        let mut state = RamSlotsState::default();
+
+        assert_eq!(reset_dirty_rings_with(&mut state, 0, || Ok(0)), Ok(()));
+        assert_eq!(state.pending_reset, 0);
+
+        assert_eq!(reset_dirty_rings_with(&mut state, 10, || Ok(10)), Ok(()));
+        assert_eq!(state.pending_reset, 0);
+
+        assert_eq!(reset_dirty_rings_with(&mut state, 10, || Ok(12)), Ok(()));
+        assert_eq!(state.pending_reset, 0);
+
+        assert_eq!(
+            reset_dirty_rings_with(&mut state, 10, || Ok(6)),
+            Err(PlatformError::Backend(EIO))
+        );
+        assert_eq!(state.pending_reset, 4);
+
+        assert_eq!(
+            reset_dirty_rings_with(&mut state, 0, || Ok(1)),
+            Err(PlatformError::Backend(EIO))
+        );
+        assert_eq!(state.pending_reset, 3);
+
+        assert_eq!(
+            reset_dirty_rings_with(&mut state, 2, || Err(PlatformError::OutOfMemory)),
+            Err(PlatformError::OutOfMemory)
+        );
+        assert_eq!(state.pending_reset, 5);
+
+        assert_eq!(reset_dirty_rings_with(&mut state, 0, || Ok(5)), Ok(()));
+        assert_eq!(state.pending_reset, 0);
+
+        state.pending_reset = usize::MAX - 1;
+        assert_eq!(
+            reset_dirty_rings_with(&mut state, 5, || Err(PlatformError::Backend(EIO))),
+            Err(PlatformError::Backend(EIO))
+        );
+        assert_eq!(state.pending_reset, usize::MAX);
+    }
+
+    #[test]
     fn dirty_tracking_start_rollback_leaves_state_off() {
         let (host0, region0, ram0) = alloc_ram(2);
         let (host1, region1, ram1) = alloc_ram(2);
@@ -1064,7 +1172,31 @@ mod tests {
         insert_slot(&mut state, 1, 0x10000, &ram1, false);
         insert_slot(&mut state, 2, 0x20000, &ram2, true);
 
-        // Slot failure rolls back any earlier enabled slot and leaves state Off.
+        let mut first_slot_calls = Vec::new();
+        let mut harvest_called = false;
+        let mut reset_called = false;
+        let err = start_dirty_tracking_with(
+            &mut state,
+            |slot, _entry, enable| {
+                first_slot_calls.push((slot, enable));
+                Err(PlatformError::OutOfMemory)
+            },
+            || {
+                harvest_called = true;
+                0
+            },
+            || {
+                reset_called = true;
+                Ok(0)
+            },
+        );
+        assert_eq!(err, Err(PlatformError::OutOfMemory));
+        assert_eq!(state.tracking, DirtyTrackingState::Off);
+        assert_eq!(state.pending_reset, 0);
+        assert_eq!(first_slot_calls.len(), 1);
+        assert!(first_slot_calls[0].1);
+        assert!(!harvest_called && !reset_called);
+
         let mut calls = Vec::new();
         let mut fail_once = true;
         let err = start_dirty_tracking_with(
@@ -1077,57 +1209,29 @@ mod tests {
                 }
                 Ok(())
             },
-            || 0,
-            |_| Ok(()),
+            || 3,
+            || Ok(3),
         );
         assert_eq!(err, Err(PlatformError::OutOfMemory));
         assert_eq!(state.tracking, DirtyTrackingState::Off);
-        assert_eq!(calls.len(), 3);
+        assert_eq!(state.pending_reset, 0);
+        assert_eq!(calls.len(), 4);
         assert!(calls[0].1);
         assert!(calls[1].1);
-        assert_eq!(calls[2], (calls[0].0, false));
+        let disabled: BTreeSet<u32> = calls.iter().filter(|(_, e)| !*e).map(|(s, _)| *s).collect();
+        assert_eq!(disabled, [0, 1].into_iter().collect());
 
-        // Reset failure rolls back all enabled writable slots and leaves state Off.
-        let mut reset_calls = Vec::new();
-        let mut reset_harvested = None;
-        let err = start_dirty_tracking_with(
-            &mut state,
-            |slot, _entry, enable| {
-                reset_calls.push((slot, enable));
-                Ok(())
-            },
-            || 7,
-            |harvested| {
-                reset_harvested = Some(harvested);
-                Err(PlatformError::Backend(EIO))
-            },
-        );
-        assert_eq!(err, Err(PlatformError::Backend(EIO)));
-        assert_eq!(reset_harvested, Some(7));
-        assert_eq!(state.tracking, DirtyTrackingState::Off);
-        let enabled: BTreeSet<u32> = reset_calls
-            .iter()
-            .filter(|(_, e)| *e)
-            .map(|(s, _)| *s)
-            .collect();
-        let disabled: BTreeSet<u32> = reset_calls
-            .iter()
-            .filter(|(_, e)| !*e)
-            .map(|(s, _)| *s)
-            .collect();
-        assert_eq!(enabled, [0, 1].into_iter().collect());
-        assert_eq!(disabled, enabled);
-
-        // Subsequent start succeeds.
         assert_eq!(
-            start_dirty_tracking_with(&mut state, |_, _, _| Ok(()), || 0, |_| Ok(())),
+            start_dirty_tracking_with(&mut state, |_, _, _| Ok(()), || 2, || Ok(2)),
             Ok(())
         );
         assert_eq!(state.tracking, DirtyTrackingState::On);
+        assert_eq!(state.pending_reset, 0);
         assert_eq!(
-            start_dirty_tracking_with(&mut state, |_, _, _| Ok(()), || 0, |_| Ok(())),
+            start_dirty_tracking_with(&mut state, |_, _, _| Ok(()), || 0, || Ok(0)),
             Err(PlatformError::InvalidArgument)
         );
+        assert_eq!(state.pending_reset, 0);
 
         drop(state);
         drop(ram0);
@@ -1139,31 +1243,231 @@ mod tests {
     }
 
     #[test]
+    fn dirty_tracking_start_second_slot_and_rollback_disable_fail() {
+        let (host0, region0, ram0) = alloc_ram(2);
+        let (host1, region1, ram1) = alloc_ram(2);
+        let (host2, region2, ram2) = alloc_ram(1);
+        let mut state = RamSlotsState::default();
+        insert_slot(&mut state, 0, 0x0, &ram0, false);
+        insert_slot(&mut state, 1, 0x10000, &ram1, false);
+        insert_slot(&mut state, 2, 0x20000, &ram2, true);
+
+        let mut enable_count = 0usize;
+        let mut disabled_slots = BTreeSet::new();
+        let mut cleanup_reset_called = false;
+        let err = start_dirty_tracking_with(
+            &mut state,
+            |slot, _entry, enable| {
+                if enable {
+                    enable_count += 1;
+                    if enable_count == 2 {
+                        return Err(PlatformError::OutOfMemory);
+                    }
+                    Ok(())
+                } else {
+                    disabled_slots.insert(slot);
+                    if slot == 0 {
+                        Err(PlatformError::Backend(EIO))
+                    } else {
+                        Ok(())
+                    }
+                }
+            },
+            || 2,
+            || {
+                cleanup_reset_called = true;
+                Ok(2)
+            },
+        );
+        assert_eq!(err, Err(PlatformError::OutOfMemory));
+        assert_eq!(state.tracking, DirtyTrackingState::Failed);
+        assert_eq!(state.pending_reset, 0);
+        assert_eq!(disabled_slots, [0, 1].into_iter().collect());
+        assert!(cleanup_reset_called);
+
+        assert_eq!(
+            stop_dirty_tracking_with(&mut state, |_, _, _| Ok(()), || 0, || Ok(0)),
+            Ok(())
+        );
+        assert_eq!(state.tracking, DirtyTrackingState::Off);
+        assert_eq!(state.pending_reset, 0);
+
+        drop(state);
+        drop(ram0);
+        drop(ram1);
+        drop(ram2);
+        host0.release_region(region0.id).expect("release region0");
+        host1.release_region(region1.id).expect("release region1");
+        host2.release_region(region2.id).expect("release region2");
+    }
+
+    #[test]
+    fn dirty_tracking_start_reset_failure_clean_cleanup_ends_off() {
+        let (host0, region0, ram0) = alloc_ram(2);
+        let (host1, region1, ram1) = alloc_ram(2);
+        let mut state = RamSlotsState::default();
+        insert_slot(&mut state, 0, 0x0, &ram0, false);
+        insert_slot(&mut state, 1, 0x10000, &ram1, false);
+
+        let mut slot_calls = Vec::new();
+        let mut harvest_calls = 0usize;
+        let mut reset_calls = 0usize;
+        let err = start_dirty_tracking_with(
+            &mut state,
+            |slot, _entry, enable| {
+                slot_calls.push((slot, enable));
+                Ok(())
+            },
+            || {
+                harvest_calls += 1;
+                if harvest_calls == 1 { 7 } else { 2 }
+            },
+            || {
+                reset_calls += 1;
+                if reset_calls == 1 {
+                    Err(PlatformError::OutOfMemory)
+                } else {
+                    Ok(9)
+                }
+            },
+        );
+        assert_eq!(err, Err(PlatformError::OutOfMemory));
+        assert_eq!(state.tracking, DirtyTrackingState::Off);
+        assert_eq!(state.pending_reset, 0);
+        assert_eq!(harvest_calls, 2);
+        assert_eq!(reset_calls, 2);
+        let enabled: BTreeSet<u32> = slot_calls
+            .iter()
+            .filter(|(_, e)| *e)
+            .map(|(s, _)| *s)
+            .collect();
+        let disabled: BTreeSet<u32> = slot_calls
+            .iter()
+            .filter(|(_, e)| !*e)
+            .map(|(s, _)| *s)
+            .collect();
+        assert_eq!(enabled, [0, 1].into_iter().collect());
+        assert_eq!(disabled, enabled);
+
+        drop(state);
+        drop(ram0);
+        drop(ram1);
+        host0.release_region(region0.id).expect("release region0");
+        host1.release_region(region1.id).expect("release region1");
+    }
+
+    #[test]
+    fn dirty_tracking_start_reset_failure_short_cleanup_ends_failed() {
+        let (host0, region0, ram0) = alloc_ram(2);
+        let (host1, region1, ram1) = alloc_ram(2);
+        let mut state = RamSlotsState::default();
+        insert_slot(&mut state, 0, 0x0, &ram0, false);
+        insert_slot(&mut state, 1, 0x10000, &ram1, false);
+
+        let mut harvest_calls = 0usize;
+        let mut reset_calls = 0usize;
+        let err = start_dirty_tracking_with(
+            &mut state,
+            |_, _, _| Ok(()),
+            || {
+                harvest_calls += 1;
+                if harvest_calls == 1 { 7 } else { 1 }
+            },
+            || {
+                reset_calls += 1;
+                if reset_calls == 1 { Ok(3) } else { Ok(2) }
+            },
+        );
+        assert_eq!(err, Err(PlatformError::Backend(EIO)));
+        assert_eq!(state.tracking, DirtyTrackingState::Failed);
+        assert_eq!(state.pending_reset, 3);
+        assert_eq!(harvest_calls, 2);
+        assert_eq!(reset_calls, 2);
+
+        assert_eq!(
+            stop_dirty_tracking_with(&mut state, |_, _, _| Ok(()), || 0, || Ok(3)),
+            Ok(())
+        );
+        assert_eq!(state.tracking, DirtyTrackingState::Off);
+        assert_eq!(state.pending_reset, 0);
+
+        drop(state);
+        drop(ram0);
+        drop(ram1);
+        host0.release_region(region0.id).expect("release region0");
+        host1.release_region(region1.id).expect("release region1");
+    }
+
+    #[test]
+    fn dirty_tracking_pending_reset_survives_failed_take_until_cleared() {
+        let (host, region, ram) = alloc_ram(4);
+        let mut state = RamSlotsState::default();
+        insert_slot(&mut state, 0, 0x0, &ram, false);
+
+        assert_eq!(
+            start_dirty_tracking_with(&mut state, |_, _, _| Ok(()), || 0, || Ok(0)),
+            Ok(())
+        );
+        assert_eq!(state.pending_reset, 0);
+
+        let mut out = Vec::new();
+        let err = take_dirty_with(
+            &mut state,
+            &mut out,
+            |on_entry| {
+                for p in 0..5 {
+                    on_entry(0, p);
+                }
+                5
+            },
+            || Ok(2),
+        );
+        assert_eq!(err, Err(PlatformError::Backend(EIO)));
+        assert_eq!(state.tracking, DirtyTrackingState::Failed);
+        assert_eq!(state.pending_reset, 3);
+        assert!(out.is_empty());
+
+        let err = stop_dirty_tracking_with(&mut state, |_, _, _| Ok(()), || 0, || Ok(2));
+        assert_eq!(err, Err(PlatformError::Backend(EIO)));
+        assert_eq!(state.tracking, DirtyTrackingState::Failed);
+        assert_eq!(state.pending_reset, 1);
+
+        assert_eq!(
+            stop_dirty_tracking_with(&mut state, |_, _, _| Ok(()), || 0, || Ok(1)),
+            Ok(())
+        );
+        assert_eq!(state.tracking, DirtyTrackingState::Off);
+        assert_eq!(state.pending_reset, 0);
+
+        drop(state);
+        drop(ram);
+        host.release_region(region.id).expect("release region");
+    }
+
+    #[test]
     fn dirty_tracking_take_failure_enters_failed_and_truncates_out() {
         let (host, region, ram) = alloc_ram(4);
         let mut state = RamSlotsState::default();
         insert_slot(&mut state, 0, 0x0, &ram, false);
 
-        // Off state rejects take_dirty and stop_dirty_tracking without altering `out`.
         let sentinel = DirtyPage { slot: 9, page: 9 };
         let mut out = vec![sentinel];
         assert_eq!(
-            take_dirty_with(&mut state, &mut out, |_| 0, |_| Ok(())),
+            take_dirty_with(&mut state, &mut out, |_| 0, || Ok(0)),
             Err(PlatformError::InvalidArgument)
         );
         assert_eq!(out, vec![sentinel]);
         assert_eq!(
-            stop_dirty_tracking_with(&mut state, |_, _, _| Ok(()), || 0, |_| Ok(())),
+            stop_dirty_tracking_with(&mut state, |_, _, _| Ok(()), || 0, || Ok(0)),
             Err(PlatformError::InvalidArgument)
         );
 
         assert_eq!(
-            start_dirty_tracking_with(&mut state, |_, _, _| Ok(()), || 0, |_| Ok(())),
+            start_dirty_tracking_with(&mut state, |_, _, _| Ok(()), || 0, || Ok(0)),
             Ok(())
         );
+        assert_eq!(state.pending_reset, 0);
 
-        // Reset failure transitions to Failed, truncates `out`, and passes harvested count.
-        let mut observed_harvested = None;
         let err = take_dirty_with(
             &mut state,
             &mut out,
@@ -1172,18 +1476,13 @@ mod tests {
                 on_entry(0, 2);
                 2
             },
-            |harvested| {
-                observed_harvested = Some(harvested);
-                Err(PlatformError::Backend(EIO))
-            },
+            || Err(PlatformError::Backend(EIO)),
         );
         assert_eq!(err, Err(PlatformError::Backend(EIO)));
-        assert_eq!(observed_harvested, Some(2));
         assert_eq!(state.tracking, DirtyTrackingState::Failed);
+        assert_eq!(state.pending_reset, 2);
         assert_eq!(out, vec![sentinel]);
 
-        // In Failed state, take_dirty and start_dirty_tracking return InvalidArgument without
-        // invoking harvest/reset callbacks.
         let mut harvest_called = false;
         let mut reset_called = false;
         assert_eq!(
@@ -1194,9 +1493,9 @@ mod tests {
                     harvest_called = true;
                     0
                 },
-                |_| {
+                || {
                     reset_called = true;
-                    Ok(())
+                    Ok(0)
                 },
             ),
             Err(PlatformError::InvalidArgument)
@@ -1215,38 +1514,28 @@ mod tests {
                     harvest_called = true;
                     0
                 },
-                |_| {
+                || {
                     reset_called = true;
-                    Ok(())
+                    Ok(0)
                 },
             ),
             Err(PlatformError::InvalidArgument)
         );
         assert!(!slot_called && !harvest_called && !reset_called);
 
-        // stop_dirty_tracking from Failed succeeds and returns to Off.
-        let mut stop_harvested = None;
         assert_eq!(
-            stop_dirty_tracking_with(
-                &mut state,
-                |_, _, _| Ok(()),
-                || 3,
-                |h| {
-                    stop_harvested = Some(h);
-                    Ok(())
-                },
-            ),
+            stop_dirty_tracking_with(&mut state, |_, _, _| Ok(()), || 3, || Ok(5)),
             Ok(())
         );
-        assert_eq!(stop_harvested, Some(3));
         assert_eq!(state.tracking, DirtyTrackingState::Off);
+        assert_eq!(state.pending_reset, 0);
 
-        // Can start again after stop succeeds.
         assert_eq!(
-            start_dirty_tracking_with(&mut state, |_, _, _| Ok(()), || 0, |_| Ok(())),
+            start_dirty_tracking_with(&mut state, |_, _, _| Ok(()), || 0, || Ok(0)),
             Ok(())
         );
         assert_eq!(state.tracking, DirtyTrackingState::On);
+        assert_eq!(state.pending_reset, 0);
 
         drop(state);
         drop(ram);
@@ -1264,15 +1553,13 @@ mod tests {
         insert_slot(&mut state, 2, 0x20000, &ram2, true);
 
         assert_eq!(
-            start_dirty_tracking_with(&mut state, |_, _, _| Ok(()), || 0, |_| Ok(())),
+            start_dirty_tracking_with(&mut state, |_, _, _| Ok(()), || 0, || Ok(0)),
             Ok(())
         );
+        assert_eq!(state.pending_reset, 0);
 
-        // Device write before a failing stop must still be discarded.
         ram0.write(0, &[0xaa]).expect("ram0.write");
 
-        // Slot 0 fails with OutOfMemory, slot 1 succeeds (must still be attempted),
-        // reset fails with Backend(EIO): first error (OutOfMemory) is returned and state is Failed.
         let mut attempted_slots = BTreeSet::new();
         let mut reset_called = false;
         let err = stop_dirty_tracking_with(
@@ -1287,8 +1574,7 @@ mod tests {
                 }
             },
             || 5,
-            |harvested| {
-                assert_eq!(harvested, 5);
+            || {
                 reset_called = true;
                 Err(PlatformError::Backend(EIO))
             },
@@ -1297,6 +1583,7 @@ mod tests {
         assert_eq!(attempted_slots, [0, 1].into_iter().collect());
         assert!(reset_called);
         assert_eq!(state.tracking, DirtyTrackingState::Failed);
+        assert_eq!(state.pending_reset, 5);
 
         let mut remaining_device = Vec::new();
         state
@@ -1307,7 +1594,6 @@ mod tests {
             .take_written(|p| remaining_device.push(p));
         assert!(remaining_device.is_empty());
 
-        // Retry stop while Failed: slots succeed, reset still fails -> stays Failed.
         let mut retry_slots = BTreeSet::new();
         let err = stop_dirty_tracking_with(
             &mut state,
@@ -1316,25 +1602,22 @@ mod tests {
                 Ok(())
             },
             || 2,
-            |h| {
-                assert_eq!(h, 2);
-                Err(PlatformError::Backend(EIO))
-            },
+            || Err(PlatformError::Backend(EIO)),
         );
         assert_eq!(err, Err(PlatformError::Backend(EIO)));
         assert_eq!(retry_slots, [0, 1].into_iter().collect());
         assert_eq!(state.tracking, DirtyTrackingState::Failed);
+        assert_eq!(state.pending_reset, 7);
 
-        // Second retry succeeds -> transitions to Off.
         assert_eq!(
-            stop_dirty_tracking_with(&mut state, |_, _, _| Ok(()), || 0, |_| Ok(())),
+            stop_dirty_tracking_with(&mut state, |_, _, _| Ok(()), || 0, || Ok(7)),
             Ok(())
         );
         assert_eq!(state.tracking, DirtyTrackingState::Off);
+        assert_eq!(state.pending_reset, 0);
 
-        // Stopping again from Off returns InvalidArgument.
         assert_eq!(
-            stop_dirty_tracking_with(&mut state, |_, _, _| Ok(()), || 0, |_| Ok(())),
+            stop_dirty_tracking_with(&mut state, |_, _, _| Ok(()), || 0, || Ok(0)),
             Err(PlatformError::InvalidArgument)
         );
 
@@ -1355,9 +1638,10 @@ mod tests {
         insert_slot(&mut state, 1, 0x10000, &ram, false);
 
         assert_eq!(
-            start_dirty_tracking_with(&mut state, |_, _, _| Ok(()), || 0, |_| Ok(())),
+            start_dirty_tracking_with(&mut state, |_, _, _| Ok(()), || 0, || Ok(0)),
             Ok(())
         );
+        assert_eq!(state.pending_reset, 0);
         ram.write(crate::sys::host_page_size() as u64, &[0x42])
             .expect("ram.write page 1");
 
@@ -1371,13 +1655,11 @@ mod tests {
                     on_entry(1, 3);
                     2
                 },
-                |h| {
-                    assert_eq!(h, 2);
-                    Ok(())
-                },
+                || Ok(2),
             ),
             Ok(())
         );
+        assert_eq!(state.pending_reset, 0);
         assert_eq!(
             out,
             vec![
@@ -1393,5 +1675,82 @@ mod tests {
         drop(state);
         drop(ram);
         host.release_region(region.id).expect("release region");
+    }
+
+    #[test]
+    fn dirty_tracking_take_sorts_and_dedups_tail_in_place() {
+        let (host0, region0, ram0) = alloc_ram(4);
+        let (host1, region1, ram1) = alloc_ram(4);
+        let mut state = RamSlotsState::default();
+        insert_slot(&mut state, 0, 0x0, &ram0, false);
+        insert_slot(&mut state, 1, 0x10000, &ram1, false);
+
+        assert_eq!(
+            start_dirty_tracking_with(&mut state, |_, _, _| Ok(()), || 0, || Ok(0)),
+            Ok(())
+        );
+        assert_eq!(state.pending_reset, 0);
+
+        let prefix = vec![
+            DirtyPage { slot: 5, page: 9 },
+            DirtyPage { slot: 1, page: 2 },
+            DirtyPage { slot: 5, page: 9 },
+            DirtyPage { slot: 0, page: 1 },
+        ];
+        let mut out = prefix.clone();
+
+        assert_eq!(
+            take_dirty_with(&mut state, &mut out, |_| 0, || Ok(0)),
+            Ok(())
+        );
+        assert_eq!(state.pending_reset, 0);
+        assert_eq!(out, prefix);
+
+        let page_size = crate::sys::host_page_size() as u64;
+        ram0.write(page_size, &[0x11]).expect("ram0.write page 1");
+        ram0.write(2 * page_size, &[0x22])
+            .expect("ram0.write page 2");
+
+        assert_eq!(
+            take_dirty_with(
+                &mut state,
+                &mut out,
+                |on_entry| {
+                    on_entry(0, 3);
+                    on_entry(0, 1);
+                    on_entry(1, 0);
+                    on_entry(0, 3);
+                    on_entry(0, 2);
+                    5
+                },
+                || Ok(5),
+            ),
+            Ok(())
+        );
+        assert_eq!(state.pending_reset, 0);
+        assert_eq!(&out[..prefix.len()], prefix.as_slice());
+        assert_eq!(
+            &out[prefix.len()..],
+            &[
+                DirtyPage { slot: 0, page: 1 },
+                DirtyPage { slot: 0, page: 2 },
+                DirtyPage { slot: 0, page: 3 },
+                DirtyPage { slot: 1, page: 0 },
+            ]
+        );
+
+        let after_second = out.clone();
+        assert_eq!(
+            take_dirty_with(&mut state, &mut out, |_| 0, || Ok(0)),
+            Ok(())
+        );
+        assert_eq!(state.pending_reset, 0);
+        assert_eq!(out, after_second);
+
+        drop(state);
+        drop(ram0);
+        drop(ram1);
+        host0.release_region(region0.id).expect("release region0");
+        host1.release_region(region1.id).expect("release region1");
     }
 }
