@@ -389,6 +389,20 @@ impl LiveRootSource for LogClientLiveRootSource {
     }
 }
 
+#[derive(Clone)]
+struct DataTlsClientConfig {
+    server_name: ServerName<'static>,
+    client_config: Arc<ClientConfig>,
+}
+
+impl std::fmt::Debug for DataTlsClientConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DataTlsClientConfig")
+            .field("server_name", &self.server_name)
+            .finish_non_exhaustive()
+    }
+}
+
 /// [`LiveRootSource`] backed by live `rvisor-infra-data` members over the `RVDT` `BlobRoots`
 /// (`0x000A`) RPC.
 ///
@@ -396,11 +410,15 @@ impl LiveRootSource for LogClientLiveRootSource {
 /// referenced only by a lagging replica survive GC), unions and deduplicates the returned
 /// [`BlobId`]s, and fails closed ([`RegistryError::RootSource`]) if any member is unreachable,
 /// times out, returns an error, or exceeds `max_total` spilled roots.
+///
+/// When [`Self::with_tls_config`] is configured, all member connections use TLS 1.3 mTLS
+/// (`rvisor-infra-svid`) and `unix://` member addresses fail closed.
 #[derive(Clone, Debug)]
 pub struct DataServiceLiveRootSource {
     addrs: Vec<String>,
     timeout: Duration,
     max_total: usize,
+    tls: Option<DataTlsClientConfig>,
 }
 
 impl DataServiceLiveRootSource {
@@ -428,7 +446,29 @@ impl DataServiceLiveRootSource {
             addrs,
             timeout,
             max_total,
+            tls: None,
         }
+    }
+
+    /// Enable TLS 1.3 mTLS (`rvisor-infra-svid`) for outbound `rvisor-infra-data` `BlobRoots`
+    /// connections.
+    ///
+    /// When set, `unix://` / `unix:` member addresses fail closed during root collection.
+    pub fn with_tls_config(
+        mut self,
+        server_name: ServerName<'static>,
+        client_config: Arc<ClientConfig>,
+    ) -> Self {
+        self.tls = Some(DataTlsClientConfig {
+            server_name,
+            client_config,
+        });
+        self
+    }
+
+    /// Returns `true` if TLS 1.3 mTLS is enabled for outbound data-service connections.
+    pub fn is_tls(&self) -> bool {
+        self.tls.is_some()
     }
 
     /// Return the configured data-service member addresses.
@@ -439,6 +479,34 @@ impl DataServiceLiveRootSource {
     /// Return the per-member spilled-root cap.
     pub fn max_total(&self) -> usize {
         self.max_total
+    }
+
+    fn connect_member(&self, addr: &str) -> Result<DataClient, RegistryError> {
+        let map_err = |msg: String| RegistryError::RootSource {
+            source: "data_blobs",
+            message: format!("BlobRoots from data service {addr}: {msg}"),
+        };
+        match &self.tls {
+            None => DataClient::connect_str(addr).map_err(|e| map_err(e.to_string())),
+            Some(tls) => {
+                if addr.starts_with("unix://") || addr.starts_with("unix:") {
+                    return Err(map_err(
+                        "unix:// data endpoint is incompatible with TLS 1.3 mTLS".into(),
+                    ));
+                }
+                let sa = addr
+                    .to_socket_addrs()
+                    .map_err(|e| map_err(format!("resolve failed: {e}")))?
+                    .next()
+                    .ok_or_else(|| map_err("resolved to zero socket addresses".into()))?;
+                DataClient::connect_tcp_tls(
+                    sa,
+                    Arc::clone(&tls.client_config),
+                    tls.server_name.clone(),
+                )
+                .map_err(|e| map_err(e.to_string()))
+            }
+        }
     }
 }
 
@@ -453,12 +521,11 @@ impl LiveRootSource for DataServiceLiveRootSource {
         }
         let mut out = Vec::new();
         for addr in &self.addrs {
-            let roots = DataClient::connect_str(addr)
-                .and_then(|mut client| {
-                    let t = Some(self.timeout);
-                    client.set_timeouts(t, t)?;
-                    client.blob_roots(self.max_total)
-                })
+            let mut client = self.connect_member(addr)?;
+            let t = Some(self.timeout);
+            let roots = client
+                .set_timeouts(t, t)
+                .and_then(|()| client.blob_roots(self.max_total))
                 .map_err(|err| RegistryError::RootSource {
                     source: "data_blobs",
                     message: format!("BlobRoots from data service {addr}: {err}"),

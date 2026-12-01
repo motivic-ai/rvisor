@@ -14,12 +14,14 @@ use rvisor_blob::{
     ReplicationTopology,
 };
 use rvisor_infra_registry::{
-    CompositeLiveRootSource, DEFAULT_REGISTRY_CLIENT_ROLES, DEFAULT_VOLUME_TLS_SERVER_NAME,
-    DataServiceLiveRootSource, FamilyCollector, FamilyRegistry, GarbageCollector, GcConfig,
-    InMemoryLiveRootSource, InMemoryVolumeRootSource, LiveRootSource, LogClientLiveRootSource,
-    ManifestRegistry, RegionReplicationController, RegistryHttpServer, SweepGate, SystemClock,
-    VolumeRootSource, VolumeServiceRootSource, build_registry_server_tls, build_volume_client_tls,
-    load_svid_from_pem_files, parse_client_roles, parse_server_name, parse_volume_shard_endpoints,
+    CompositeLiveRootSource, DEFAULT_DATA_SVID_SHARD, DEFAULT_DATA_TLS_SERVER_NAME,
+    DEFAULT_REGISTRY_CLIENT_ROLES, DEFAULT_VOLUME_TLS_SERVER_NAME, DataServiceLiveRootSource,
+    FamilyCollector, FamilyRegistry, GarbageCollector, GcConfig, InMemoryLiveRootSource,
+    InMemoryVolumeRootSource, LiveRootSource, LogClientLiveRootSource, ManifestRegistry,
+    RegionReplicationController, RegistryHttpServer, SweepGate, SystemClock, VolumeRootSource,
+    VolumeServiceRootSource, build_data_client_tls, build_registry_server_tls,
+    build_volume_client_tls, load_svid_from_pem_files, parse_client_roles, parse_server_name,
+    parse_volume_shard_endpoints,
 };
 use rvisor_infra_svid::SvidRoleKind;
 use rvisor_protocol::BINARY_VERSION_TAG;
@@ -33,6 +35,8 @@ struct TlsCliArgs {
     client_roles: Vec<SvidRoleKind>,
     volume_cluster: Option<String>,
     volume_server_name: ServerName<'static>,
+    data_shard: String,
+    data_server_name: ServerName<'static>,
 }
 
 struct CliArgs {
@@ -90,26 +94,7 @@ fn run(args: CliArgs) -> Result<(), String> {
             .map_err(|e| e.to_string())?
             .with_root_stores(Arc::clone(&store) as Arc<dyn BlobStore>, Arc::clone(&arena)),
     );
-    let mut sources: Vec<Arc<dyn LiveRootSource>> = Vec::new();
-    if !args.log_addrs.is_empty() {
-        sources.push(Arc::new(LogClientLiveRootSource::new(
-            args.log_addrs,
-            LogClientLiveRootSource::DEFAULT_TIMEOUT,
-        )));
-    }
-    if !args.data_addrs.is_empty() {
-        sources.push(Arc::new(DataServiceLiveRootSource::with_max_total(
-            args.data_addrs,
-            DataServiceLiveRootSource::DEFAULT_TIMEOUT,
-            args.max_data_roots,
-        )));
-    }
-    let live_roots: Arc<dyn LiveRootSource> = match sources.len() {
-        0 => Arc::new(InMemoryLiveRootSource::new()),
-        1 => sources.pop().expect("len == 1"),
-        _ => Arc::new(CompositeLiveRootSource::new(sources)),
-    };
-    let (server_tls, volume_tls) = if let Some(tls) = &args.tls {
+    let (server_tls, volume_tls, data_tls) = if let Some(tls) = &args.tls {
         let mat =
             load_svid_from_pem_files(&tls.cert, &tls.key, &tls.trust_bundle, &tls.trust_domain)
                 .map_err(|e| e.to_string())?;
@@ -124,7 +109,7 @@ fn run(args: CliArgs) -> Result<(), String> {
         let vol_tls = if !args.volume_addrs.is_empty() {
             let cfg = build_volume_client_tls(
                 Arc::clone(&mat.resolver),
-                mat.trust_bundle,
+                mat.trust_bundle.clone(),
                 tls.trust_domain.clone(),
                 tls.region.clone(),
                 tls.volume_cluster.clone(),
@@ -134,9 +119,46 @@ fn run(args: CliArgs) -> Result<(), String> {
         } else {
             None
         };
-        (Some(srv_tls), vol_tls)
+        let dat_tls = if !args.data_addrs.is_empty() {
+            let cfg = build_data_client_tls(
+                Arc::clone(&mat.resolver),
+                mat.trust_bundle,
+                tls.trust_domain.clone(),
+                tls.region.clone(),
+                tls.data_shard.clone(),
+            )
+            .map_err(|e| e.to_string())?;
+            Some((tls.data_server_name.clone(), cfg))
+        } else {
+            None
+        };
+        (Some(srv_tls), vol_tls, dat_tls)
     } else {
-        (None, None)
+        (None, None, None)
+    };
+
+    let mut sources: Vec<Arc<dyn LiveRootSource>> = Vec::new();
+    if !args.log_addrs.is_empty() {
+        sources.push(Arc::new(LogClientLiveRootSource::new(
+            args.log_addrs,
+            LogClientLiveRootSource::DEFAULT_TIMEOUT,
+        )));
+    }
+    if !args.data_addrs.is_empty() {
+        let mut data_src = DataServiceLiveRootSource::with_max_total(
+            args.data_addrs,
+            DataServiceLiveRootSource::DEFAULT_TIMEOUT,
+            args.max_data_roots,
+        );
+        if let Some((sni, cfg)) = data_tls {
+            data_src = data_src.with_tls_config(sni, cfg);
+        }
+        sources.push(Arc::new(data_src));
+    }
+    let live_roots: Arc<dyn LiveRootSource> = match sources.len() {
+        0 => Arc::new(InMemoryLiveRootSource::new()),
+        1 => sources.pop().expect("len == 1"),
+        _ => Arc::new(CompositeLiveRootSource::new(sources)),
     };
 
     let volume_roots: Arc<dyn VolumeRootSource> = if args.volume_addrs.is_empty() {
@@ -266,6 +288,8 @@ fn parse_args(mut iter: impl Iterator<Item = String>) -> Result<CliArgs, String>
     let mut tls_client_roles: Option<Vec<SvidRoleKind>> = None;
     let mut tls_volume_cluster: Option<String> = None;
     let mut tls_volume_server_name: Option<ServerName<'static>> = None;
+    let mut tls_data_shard: Option<String> = None;
+    let mut tls_data_server_name: Option<ServerName<'static>> = None;
 
     while let Some(arg) = iter.next() {
         match arg.as_str() {
@@ -423,6 +447,20 @@ fn parse_args(mut iter: impl Iterator<Item = String>) -> Result<CliArgs, String>
                         .map_err(|e| format!("invalid --tls-volume-server-name: {e}"))?,
                 );
             }
+            "--tls-data-shard" => {
+                let raw = next_value(&mut iter, "--tls-data-shard")?;
+                if raw.is_empty() {
+                    return Err("--tls-data-shard must not be empty".to_owned());
+                }
+                tls_data_shard = Some(raw);
+            }
+            "--tls-data-server-name" => {
+                let raw = next_value(&mut iter, "--tls-data-server-name")?;
+                tls_data_server_name = Some(
+                    parse_server_name(&raw)
+                        .map_err(|e| format!("invalid --tls-data-server-name: {e}"))?,
+                );
+            }
             "-V" | "--version" => {
                 println!("rvisor-infra-registry {BINARY_VERSION_TAG}");
                 std::process::exit(0);
@@ -449,7 +487,9 @@ fn parse_args(mut iter: impl Iterator<Item = String>) -> Result<CliArgs, String>
         || tls_region.is_some()
         || tls_client_roles.is_some()
         || tls_volume_cluster.is_some()
-        || tls_volume_server_name.is_some();
+        || tls_volume_server_name.is_some()
+        || tls_data_shard.is_some()
+        || tls_data_server_name.is_some();
 
     let tls = if any_tls {
         let cert = tls_cert
@@ -473,6 +513,12 @@ fn parse_args(mut iter: impl Iterator<Item = String>) -> Result<CliArgs, String>
                     .to_owned(),
             );
         }
+        if (tls_data_shard.is_some() || tls_data_server_name.is_some()) && data_addrs.is_empty() {
+            return Err(
+                "--tls-data-shard / --tls-data-server-name requires at least one --data-addr"
+                    .to_owned(),
+            );
+        }
         for shard in &volume_addrs {
             for ep in parse_volume_shard_endpoints(shard).map_err(|e| e.to_string())? {
                 if ep.starts_with("unix://") || ep.starts_with("unix:") {
@@ -482,11 +528,23 @@ fn parse_args(mut iter: impl Iterator<Item = String>) -> Result<CliArgs, String>
                 }
             }
         }
+        for ep in &data_addrs {
+            if ep.starts_with("unix://") || ep.starts_with("unix:") {
+                return Err(format!(
+                    "--tls-* mTLS is supported for TCP --data-addr endpoints only; unix endpoint {ep:?} is not supported"
+                ));
+            }
+        }
         let client_roles =
             tls_client_roles.unwrap_or_else(|| DEFAULT_REGISTRY_CLIENT_ROLES.to_vec());
         let volume_server_name = match tls_volume_server_name {
             Some(sni) => sni,
             None => parse_server_name(DEFAULT_VOLUME_TLS_SERVER_NAME).map_err(|e| e.to_string())?,
+        };
+        let data_shard = tls_data_shard.unwrap_or_else(|| DEFAULT_DATA_SVID_SHARD.to_owned());
+        let data_server_name = match tls_data_server_name {
+            Some(sni) => sni,
+            None => parse_server_name(DEFAULT_DATA_TLS_SERVER_NAME).map_err(|e| e.to_string())?,
         };
         Some(TlsCliArgs {
             cert,
@@ -497,6 +555,8 @@ fn parse_args(mut iter: impl Iterator<Item = String>) -> Result<CliArgs, String>
             client_roles,
             volume_cluster: tls_volume_cluster,
             volume_server_name,
+            data_shard,
+            data_server_name,
         })
     } else {
         None
@@ -584,6 +644,8 @@ fn print_usage() {
          \x20 --tls-client-roles <r1,r2,...>       Allowed inbound HTTP client SVID roles (default: worker,api,scheduler,autoscaler)\n\
          \x20 --tls-volume-cluster <name>          Exact SvidRole::Log shard enforced on outbound --volume-addr mTLS connections\n\
          \x20 --tls-volume-server-name <name>      TLS SNI server name for outbound --volume-addr mTLS connections (default: {DEFAULT_VOLUME_TLS_SERVER_NAME})\n\
+         \x20 --tls-data-shard <name>              Exact SvidRole::Log shard enforced on outbound --data-addr mTLS connections (default: {DEFAULT_DATA_SVID_SHARD})\n\
+         \x20 --tls-data-server-name <name>        TLS SNI server name for outbound --data-addr mTLS connections (default: {DEFAULT_DATA_TLS_SERVER_NAME})\n\
          \x20 -V, --version                        Print monotonic binary version ({BINARY_VERSION_TAG}) and exit\n\
          \x20 -h, --help                           Print usage and exit",
         DataServiceLiveRootSource::DEFAULT_MAX_TOTAL,
@@ -1073,5 +1135,105 @@ mod tests {
         .err()
         .expect("unknown client role must fail");
         assert!(err.contains("--tls-client-roles"), "err={err}");
+
+        // Valid --tls-data-shard and --tls-data-server-name with --data-addr.
+        let data_tls = parse(&[
+            "--blob-dir",
+            "/tmp/b",
+            "--state-dir",
+            "/tmp/s",
+            "--data-addr",
+            "127.0.0.1:7100",
+            "--tls-cert",
+            "/tmp/cert.pem",
+            "--tls-key",
+            "/tmp/key.pem",
+            "--tls-trust-bundle",
+            "/tmp/bundle.pem",
+            "--tls-trust-domain",
+            "rvisor.test",
+            "--tls-region",
+            "us-east-1",
+            "--tls-data-shard",
+            "data-custom",
+            "--tls-data-server-name",
+            "data.rvisor.internal",
+        ])
+        .unwrap()
+        .tls
+        .expect("data tls configured");
+        assert_eq!(data_tls.data_shard, "data-custom");
+        assert_eq!(
+            data_tls.data_server_name,
+            ServerName::try_from("data.rvisor.internal").unwrap()
+        );
+
+        // Minimal mTLS defaults data shard and server name.
+        assert_eq!(minimal_tls.data_shard, DEFAULT_DATA_SVID_SHARD);
+        assert_eq!(
+            minimal_tls.data_server_name,
+            ServerName::try_from(DEFAULT_DATA_TLS_SERVER_NAME).unwrap()
+        );
+
+        // --tls-data-shard without --data-addr fails closed.
+        let err = parse(&[
+            "--blob-dir",
+            "/tmp/b",
+            "--state-dir",
+            "/tmp/s",
+            "--tls-cert",
+            "/tmp/cert.pem",
+            "--tls-key",
+            "/tmp/key.pem",
+            "--tls-trust-bundle",
+            "/tmp/bundle.pem",
+            "--tls-trust-domain",
+            "rvisor.test",
+            "--tls-region",
+            "us-east-1",
+            "--tls-data-shard",
+            "data",
+        ])
+        .err()
+        .expect("--tls-data-shard without --data-addr must fail");
+        assert!(err.contains("--data-addr"), "err={err}");
+
+        // --tls-* combined with unix:// --data-addr fails closed.
+        let err = parse(&[
+            "--blob-dir",
+            "/tmp/b",
+            "--state-dir",
+            "/tmp/s",
+            "--data-addr",
+            "unix:///tmp/data.sock",
+            "--tls-cert",
+            "/tmp/cert.pem",
+            "--tls-key",
+            "/tmp/key.pem",
+            "--tls-trust-bundle",
+            "/tmp/bundle.pem",
+            "--tls-trust-domain",
+            "rvisor.test",
+            "--tls-region",
+            "us-east-1",
+        ])
+        .err()
+        .expect("tls with unix data-addr must fail");
+        assert!(err.contains("unix"), "err={err}");
+
+        // --tls-data-shard alone triggers all-or-nothing TLS validation.
+        let err = parse(&[
+            "--blob-dir",
+            "/tmp/b",
+            "--state-dir",
+            "/tmp/s",
+            "--data-addr",
+            "127.0.0.1:7100",
+            "--tls-data-shard",
+            "data",
+        ])
+        .err()
+        .expect("partial tls with --tls-data-shard must fail");
+        assert!(err.contains("all-or-nothing"), "err={err}");
     }
 }
