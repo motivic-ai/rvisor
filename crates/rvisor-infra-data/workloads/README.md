@@ -278,3 +278,44 @@ is a correctness run: a handful of closed-loop Python clients does not load the
 service, so its operation counts are not throughput figures. Open-loop load,
 many client processes and the comparison with another runtime belong to the
 driver in `crates/rvisor-bench` (#1368).
+
+#### Recorded run (evidence that the run is clean across hosts; nothing was decided from it)
+
+- **Command**, with the four destinations and three addresses filled in and the defaults otherwise
+  (four clients per workload, 120 s of load, the leader killed, 180 s more, `fdatasync`,
+  `--drain-timeout 60`):
+  ```sh
+  python3 crates/rvisor-infra-data/workloads/cross_host_run.py \
+      --node USER@NODE1=ADDR1 --node USER@NODE2=ADDR2 --node USER@NODE3=ADDR3 \
+      --client USER@CLIENT --node-bin PATH/rvisor-infra-data --src PATH/CHECKOUT --work-dir DIR
+  ```
+- **Commit:** `61f5f3e9` (this script and package on `58867ebd` of `main`) for the workload
+  package on the client host, and for the node binary, a `--release` build with
+  `rustc 1.100.0 (0ef1bc386 2026-11-09)` copied to the three node hosts (one checksum on all three).
+- **Machines:** four x86-64 virtual machines in one cloud region, Ubuntu 24.04.5, Python 3.12.3,
+  reaching each other over an overlay network. Nodes: 96 vCPU `Intel(R) Xeon(R) 6975P-C` with
+  743 GiB, and two with 64 vCPU `Intel(R) Xeon(R) Platinum 8488C` and about 248 GiB. Client:
+  192 vCPU `Intel(R) Xeon(R) 6975P-C` with 371 GiB. All four are shared with other builds and
+  tests (1-minute load averages of 2 to 9 on the node hosts when the run started).
+- **Result:** exit status 0. All six workloads ran for 300 s with no violation and none
+  incomplete; the leader was killed 120 s in and another node led afterwards. The 16 rejected
+  and 3 or 4 ambiguous operations per workload are the ones in flight around the kill.
+  `ring_redelivered` is the server-cursor reader being handed retained entries again after the
+  leader change (#1440). Three earlier runs of the same shape, one with an earlier form of the
+  script, were also clean; they are not recorded here.
+- **Not shown by it:** throughput (see above), behaviour under a partition or a slow disk, more
+  than one fault, arm64.
+
+```text
+14:03:19 3 nodes started; leader is node 2
+14:03:20 workloads started on the client host; 120s until the leader is killed
+14:05:25 killed the leader, node 2, and wrote the mark
+14:08:31 workloads finished with exit status 0; leader is now node 1
+RESULT workload=dict_rw consistency=linearizable durability=raft runtime=rvisor rvisor_consistency=regional ok=76901 rejected=16 ambiguous=4 violations=0 incomplete=0 ok_before_mark=35564 ok_after_mark=41337 duration_s=300.0987
+RESULT workload=queue_mpmc consistency=linearizable durability=raft runtime=rvisor rvisor_consistency=regional ok=38551 rejected=16 ambiguous=4 violations=0 incomplete=0 ok_before_mark=17580 ok_after_mark=20971 duration_s=301.6168 order_inversions=0
+RESULT workload=queue_revisions consistency=linearizable durability=raft runtime=rvisor rvisor_consistency=regional ok=38598 rejected=16 ambiguous=4 violations=0 incomplete=0 ok_before_mark=17585 ok_after_mark=21013 duration_s=301.8035 order_inversions=0
+RESULT workload=counter_contend consistency=linearizable durability=raft runtime=rvisor rvisor_consistency=regional ok=38556 rejected=16 ambiguous=4 violations=0 incomplete=0 ok_before_mark=17605 ok_after_mark=20951 duration_s=300.1004
+RESULT workload=lock_fencing consistency=linearizable durability=raft runtime=rvisor rvisor_consistency=regional ok=18981 rejected=13 ambiguous=3 violations=0 incomplete=0 ok_before_mark=7986 ok_after_mark=10995 duration_s=300.7256 stale_writes_refused=748 lock_takeovers=1191
+RESULT workload=ring_fanout consistency=linearizable durability=raft runtime=rvisor rvisor_consistency=regional ok=192495 rejected=16 ambiguous=4 violations=0 incomplete=0 ok_before_mark=84524 ok_after_mark=107971 duration_s=300.0894 ring_redelivered=17563 lag_events=0
+histories and summary.json: <work-dir>/data-workloads-run-1ff5850c/client/hist on the client host
+```
