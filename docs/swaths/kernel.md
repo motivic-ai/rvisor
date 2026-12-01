@@ -8,19 +8,20 @@ The swath owns `rvisor-kernel-table`, `-frames`, `-task`, `-mm`, `-fs`, `-sys`, 
 
 Build once: `cargo build --release --bin rvisor-warden`. Test guests: `cargo xtask fixtures` builds the musl-static fixtures and a pinned static busybox into `target/fixtures/<arch>-linux-musl/` (`x86_64` or `aarch64`); `cargo xtask fixtures --ubuntu` also unpacks Ubuntu 24.04 base into `target/fixtures/<arch>-linux-gnu/ubuntu-rootfs/`.
 
-### Direct mode (`--run`), for people, conformance and benchmarks
+### Direct modes (`--run` and `--image`), for people, conformance and benchmarks
 
 ```sh
-rvisor-warden [--platform <p>] [--rootfs <dir> | --image <id> --blob-dir <dir>] [--tty [--tty-size RxC]] [--nic-socket <sock>] [--guest-cgroup <dir>] --run <elf> [-- <guest-args...>]
+rvisor-warden [--platform <p>] [--rootfs <dir>] [--tty [--tty-size RxC]] [--nic-socket <sock> --job-id <shard>:<seq>] [--guest-cgroup <dir>] --run <elf> [-- <guest-args...>]
+rvisor-warden [--platform <p>] --image <id> (--blob-dir <dir> | --pager-socket <path> --job-id <shard>:<seq>) [--guest-cgroup <dir>] [-- <guest-args...>]
 target/release/rvisor-warden --run target/fixtures/x86_64-linux-musl/busybox -- sh -c 'echo hi'
 ```
 
-| | without `--rootfs` / `--image` | with `--rootfs <dir>` | with `--image <id>` |
+| | `--run <elf>` without `--rootfs` | `--run <elf>` with `--rootfs <dir>` | `--image <id>` (standalone mode; rejects `--run`/`--rootfs`/`--tty`/`--nic-socket`) |
 |---|---|---|---|
-| `<elf>` is | a host path; the file is read and copied into an empty in-memory root at that same path | a path inside the root | a path inside the `RVIM` image |
+| boot binary | a host path; the file is read and copied into an empty in-memory root at that same path | a path inside the root | `entrypoint` + `cmd` from the `RVIM` image (overridable via `-- <guest-args...>`) |
 | root | empty TmpFs (`RootSource::Empty`) | TmpFs filled from `<dir>` at boot (`RootSource::HostDir`) | `ExtentFs` over the `RVIM` image (`RootSource::Image`, direct unmodified reads, copy-up on write) |
-| guest `argv` | `<elf>`, then the guest args | the same | the same |
-| guest `envp` | the warden's whole environment | the same | the same |
+| guest `argv` | `<elf>`, then the guest args | the same | image `entrypoint` + `cmd`, or the trailing `-- <guest-args...>` |
+| guest `envp` | the warden's whole environment | the same | image `env` |
 
 - **Exit status:** the guest's exit code (`& 0xff`), or `128 + signo` when a signal killed it; `2` for a command-line error; `1` when the warden itself failed (the reason on stderr). Code: `crates/rvisor-warden/src/{lib,cli,direct}.rs`.
 - **Signals:** the first `SIGTERM` or `SIGINT` to the warden is forwarded to the guest; a second one of the same kind sends `SIGKILL`.
@@ -96,10 +97,10 @@ Both lists include `placeholder.rs` (test entry). Covered groups:
 - **Live warden snapshot (`crates/rvisor-warden/src/{snapshot,runtime,fs_mount,gpu_snapshot}.rs`):** `snapshot_live` and `snapshot_and_end` (`#467`, `#612`, `#682`, `#1083`, `#1122`, `#1144`, `#1169`, `#1222`, `#1250`) stop the world, validate `guest_cpu` compatibility (x86-64 `host_cpu_features()` + arm64 PAC guard), and capture:
   - **Multi-process & multi-thread task state (`RVPT0001`, `#697`, `#1250`):** all live processes/threads, registers, FP/XSAVE state, `RestartRecord`, signal queues/masks/handlers, process groups, sessions, and job-control state.
   - **Memory (`#467`, `#1122`):** frozen mapped memory and private file pages point-in-time, plus anonymous `MAP_SHARED` sharing across address spaces (`#1122`).
-  - **VFS & `/proc` metadata (`RVFS0001` + `console_fds_v1` + `proc_meta_v1`, `#680`, `#1250`):** multi-mount TmpFs/paged files, `FsContext`, shared `FdTable`s, console FDs, pipes, FIFOs, `eventfd`, `epoll`, and `/proc/self/{comm,cmdline,exe,limits}` restored truthfully.
+  - **VFS & `/proc` metadata (`RVFS0001` + `console_fds_v1` + `proc_meta_v1`, `#680`, `#1250`):** multi-mount unpromoted TmpFs trees, `FsContext`, shared `FdTable`s, console FDs, pipes, FIFOs, `eventfd`, `epoll`, and `/proc/self/{comm,cmdline,exe,limits}` restored truthfully.
   - **`/run/rvisor` guestfs state (`#1144`):** open `/run/rvisor/*` FDs, signal registrations, holds, and pending `snapshot`/`fork` transactions.
   - **GPU snapshot state (`#1169`, `#1222`):** manifest bridge and `FsSnapshotGuard::check_for_parts(SnapshotParts::GPU)` rules for registered GPU `/dev` FDs.
-- **Fail-closed refusals still enforced by `FsSnapshotGuard::check_for_parts`:** `--tty` PTY sessions, non-TmpFs root (`ExtentFs` copy-up capture not yet wired into live `RVFS0001`), `ever_paged()` memory-only mode mismatches, held POSIX/OFD/`flock` file locks, and unsupported open FD kinds (sockets, non-exempted custom device FDs).
+- **Fail-closed refusals still enforced by `FsSnapshotGuard::check_for_parts`:** `--tty` PTY sessions, non-TmpFs root (`ExtentFs` copy-up capture not yet wired into live `RVFS0001`), `TmpFs` files `mmap`-promoted to `FileContent` (`vfs.mem_store().ever_paged()`, enforced unconditionally even when `SnapshotParts::FILESYSTEM` is requested), held POSIX/OFD/`flock` file locks, and unsupported open FD kinds (sockets, non-exempted custom device FDs).
 - **Known losses:**
 
 | issue | what is lost or wrong |
