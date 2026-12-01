@@ -887,8 +887,18 @@ fn run_fresh_supervisor(shared: Arc<WorkerShared>, mut spec: FreshLaunchSpec) {
     // The create deadline, read once and kept on the monotonic clock: it bounds start-up.
     let start_deadline = Instant::now()
         + Duration::from_millis(spec.item.deadline_unix_ms.saturating_sub(now_unix_ms()));
-    // GPU jobs must never use a pre-started non-GPU warden from the idle pool.
-    if spec.gpu_count > 0 {
+    let runtime = if spec.bare_job_dir.is_some() {
+        JobRuntime::Bare
+    } else {
+        JobRuntime::Rvisor
+    };
+    let data_warden_args: Vec<String> = if runtime == JobRuntime::Rvisor {
+        shared.warden_data_args(spec.item.tenant_id)
+    } else {
+        Vec::new()
+    };
+    // GPU jobs and data-scoped jobs must never use a pre-started warden from the idle pool.
+    if spec.gpu_count > 0 || !data_warden_args.is_empty() {
         drop(spec.prestarted.take());
     }
     // Fence check #1: abort immediately before launching or handing off a pre-started warden
@@ -917,12 +927,6 @@ fn run_fresh_supervisor(shared: Arc<WorkerShared>, mut spec: FreshLaunchSpec) {
         );
         return;
     }
-
-    let runtime = if spec.bare_job_dir.is_some() {
-        JobRuntime::Bare
-    } else {
-        JobRuntime::Rvisor
-    };
 
     // For GPU sandboxes with a configured `GpuBrokerManager`, acquire clean GPU slot(s),
     // spawn the confined `gpuio` broker, propagate checkpointability and initial GPU
@@ -980,6 +984,7 @@ fn run_fresh_supervisor(shared: Arc<WorkerShared>, mut spec: FreshLaunchSpec) {
             &mut spec,
             runtime,
             &gpu_warden_args,
+            &data_warden_args,
             start_deadline,
             gpu_retries_left > 0,
         ) {
@@ -1119,6 +1124,7 @@ fn try_launch_warden_until_ready(
     spec: &mut FreshLaunchSpec,
     runtime: JobRuntime,
     gpu_warden_args: &[String],
+    data_warden_args: &[String],
     start_deadline: Instant,
     can_retry_gpu: bool,
 ) -> LaunchAttemptOutcome {
@@ -1141,6 +1147,7 @@ fn try_launch_warden_until_ready(
                     &spec.socket_path,
                 ))
                 .args(gpu_warden_args)
+                .args(data_warden_args)
                 .arg("--control-socket")
                 .arg(&spec.socket_path)
                 .arg("--blob-dir")
