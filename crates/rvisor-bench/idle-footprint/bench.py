@@ -104,6 +104,8 @@ def cohort(root, kind, args, levels):
         for count in range(1, max(levels) + 1):
             cmd = command(kind, count, root, state, args)
             start = time.monotonic_ns()
+            if count == 1:
+                cohort_start = start
             proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                     stdin=subprocess.DEVNULL,
                                     preexec_fn=lambda: (group / "cgroup.procs").write_text("0"))
@@ -118,7 +120,11 @@ def cohort(root, kind, args, levels):
                     raise RuntimeError(f"{kind} exited before readiness: {tail!r}")
                 tail = tail[-3000:] + data
             if args.serial_ready:
-                yield {"count": count, "exec_to_marker_ms": (time.monotonic_ns() - start) / 1e6}
+                ready = time.monotonic_ns()
+                if count == max(levels) and any(p.poll() is not None for p in children):
+                    raise RuntimeError(f"{kind} exited before the cohort was full")
+                yield {"count": count, "exec_to_marker_ms": (ready - start) / 1e6,
+                       "cohort_elapsed_ms": (ready - cohort_start) / 1e6}
             elif count in levels:
                 # Let the launcher finish and the live processes settle.
                 time.sleep(.5)
