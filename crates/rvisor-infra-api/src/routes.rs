@@ -1958,6 +1958,14 @@ fn snapshot_error_response(job_id: JobId, err: SnapshotOpError, wants_json: bool
         SnapshotOpError::StopNotRecorded(msg) => {
             HttpResponse::error(wants_json, 409, "Conflict", "stop_not_recorded", &msg)
         }
+        SnapshotOpError::StopUnconfirmed(msg) => HttpResponse::error(
+            wants_json,
+            503,
+            "Service Unavailable",
+            "stop_unconfirmed",
+            &msg,
+        )
+        .with_header("Retry-After", "1"),
         SnapshotOpError::WorkerNotFound(msg) => HttpResponse::error(
             wants_json,
             503,
@@ -1986,9 +1994,17 @@ pub(crate) enum SnapshotOpError {
     NotRunning(&'static str),
     Refused(SnapshotStatus, String),
     StopNotRecorded(String),
+    StopUnconfirmed(String),
     WorkerNotFound(String),
     WorkerUnreachable(String),
     BackendUnavailable(BackendError),
+}
+
+fn is_stop_exit_for_placement(record: ExitRecord, placement: PlacementRecord) -> bool {
+    record.reason == ExitReason::Moved
+        && record.worker_id == placement.worker_id
+        && record.epoch == placement.epoch
+        && record.attempt == placement.attempt
 }
 
 /// Shared snapshot workflow for HTTP `POST /v1/sandboxes/<id>/snapshot` and `RVRP`
@@ -2084,6 +2100,67 @@ pub(crate) fn execute_snapshot(
     )
     .map_err(|e| SnapshotOpError::WorkerUnreachable(e.to_string()))?;
     if resp.status != SnapshotStatus::Committed {
+        if mode == SnapshotMode::Stop
+            && matches!(
+                resp.status,
+                SnapshotStatus::AlreadyExited | SnapshotStatus::NotFound
+            )
+        {
+            match state.backend.query_job(job_id) {
+                Ok(after) if after.found && after.state == JobState::Exited => {
+                    if after
+                        .exit
+                        .is_some_and(|e| is_stop_exit_for_placement(e, placement))
+                        && let Some(digest) = after.last_snapshot
+                    {
+                        let tenant_id = after
+                            .create_request
+                            .map_or(DEFAULT_TENANT_ID, |r| r.tenant_id);
+                        match state.backend.manifest_owned(tenant_id, digest) {
+                            Ok(true) => {
+                                return Ok(SnapshotOk {
+                                    manifest: BlobId::new(
+                                        BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
+                                        digest,
+                                    ),
+                                    captured_parts: SnapshotParts::FS_AND_MEMORY,
+                                });
+                            }
+                            Ok(false) => {}
+                            Err(_) => {
+                                return Err(SnapshotOpError::StopUnconfirmed(format!(
+                                    "sandbox {} stop is not yet confirmed in the log (last manifest {})",
+                                    format_job_id(job_id),
+                                    hex_string(&digest)
+                                )));
+                            }
+                        }
+                    }
+                }
+                Ok(after) if after.found => {
+                    // The log does not distinguish a stop's `last_snapshot` from a fork's, so
+                    // keep a repeat retriable until the worker's own exit report lands.
+                    if let Some(digest) = after.last_snapshot.or(q.last_snapshot) {
+                        return Err(SnapshotOpError::StopUnconfirmed(format!(
+                            "sandbox {} stop is not yet confirmed in the log (last manifest {})",
+                            format_job_id(job_id),
+                            hex_string(&digest)
+                        )));
+                    }
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    return Err(match q.last_snapshot {
+                        Some(digest) => SnapshotOpError::StopUnconfirmed(format!(
+                            "sandbox {} stop is not yet confirmed in the log (last manifest {})",
+                            format_job_id(job_id),
+                            hex_string(&digest)
+                        )),
+                        None => SnapshotOpError::BackendUnavailable(err),
+                    });
+                }
+            }
+        }
         return Err(SnapshotOpError::Refused(resp.status, resp.message));
     }
     if resp.manifest.tag != BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index) {
@@ -2101,8 +2178,8 @@ pub(crate) fn execute_snapshot(
         .and_then(|recorded| recorded.map_err(BackendError::new))
         .map_err(SnapshotOpError::BackendUnavailable)?;
     if mode == SnapshotMode::Stop {
-        // The worker reports the same exit on its own, so an error here only delays when
-        // a resume is accepted. A log that answers but did not stop the job is a failure.
+        // Confirm the stop in the log before answering; on an unconfirmed outcome read the
+        // job back in case the append or the worker's exit report already landed.
         let stop = state.backend.append_exit(ExitRecord {
             record_version: RECORD_VERSION,
             job_id,
@@ -2113,13 +2190,37 @@ pub(crate) fn execute_snapshot(
             exit_code: 0,
             exited_at_unix_ms: now_unix_ms(),
         });
-        if let Ok(Ok(ExitOutcome::NonTerminalMoved { .. })) = stop {
-            return Err(SnapshotOpError::StopNotRecorded(format!(
-                "sandbox {} stopped at manifest {} but the log did not record the stop \
-                 (a move is open, or the log predates stops)",
-                format_job_id(job_id),
-                hex_string(&resp.manifest.digest)
-            )));
+        let confirmed = match stop {
+            Ok(Ok(ExitOutcome::Recorded { .. })) => true,
+            Ok(Ok(ExitOutcome::Deduplicated { record, .. })) => {
+                is_stop_exit_for_placement(record, placement)
+            }
+            Ok(Ok(ExitOutcome::NonTerminalMoved { .. })) => {
+                return Err(SnapshotOpError::StopNotRecorded(format!(
+                    "sandbox {} stopped at manifest {} but the log did not record the stop \
+                     (a move is open, or the log predates stops)",
+                    format_job_id(job_id),
+                    hex_string(&resp.manifest.digest)
+                )));
+            }
+            Ok(Err(_)) | Err(_) => false,
+        };
+        if !confirmed {
+            let confirmed_on_read = state.backend.query_job(job_id).is_ok_and(|after| {
+                after.found
+                    && after.state == JobState::Exited
+                    && after
+                        .exit
+                        .is_some_and(|e| is_stop_exit_for_placement(e, placement))
+                    && after.last_snapshot == Some(resp.manifest.digest)
+            });
+            if !confirmed_on_read {
+                return Err(SnapshotOpError::StopUnconfirmed(format!(
+                    "sandbox {} stopped at manifest {} but the log has not confirmed the stop",
+                    format_job_id(job_id),
+                    hex_string(&resp.manifest.digest)
+                )));
+            }
         }
     }
     Ok(SnapshotOk {
