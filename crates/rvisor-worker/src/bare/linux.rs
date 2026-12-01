@@ -173,10 +173,13 @@ fn launch(args: &SupervisorArgs, start: &WardenStartColdBoot) -> Result<Child, S
     let spec = store
         .get_cold_boot_spec(&start.spec_blob)
         .map_err(|e| format!("spec blob: {e}"))?;
-    let unapplied = spec.options.set_names();
+    let mut unapplied = spec.options.set_names();
+    if spec.tty {
+        unapplied.insert(0, "tty");
+    }
     if !unapplied.is_empty() {
         return Err(format!(
-            "a bare job cannot apply these spec options: {}",
+            "a bare job cannot apply these spec settings: {}",
             unapplied.join(", ")
         ));
     }
