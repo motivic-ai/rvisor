@@ -1,6 +1,6 @@
 //! x86-64 Vivid machine construction and vCPU execution loop.
 
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::collections::VecDeque;
 use std::io::{Read, Seek};
 use std::os::fd::AsFd;
@@ -396,11 +396,12 @@ impl Serial8250 {
     }
 }
 
+#[repr(u8)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Lifecycle {
-    Running,
-    Paused,
-    Ended,
+    Running = 0,
+    Paused = 1,
+    Ended = 2,
 }
 
 enum BeginPause {
@@ -417,8 +418,7 @@ struct RunState {
 }
 
 struct RunControl {
-    stop_flag: AtomicBool,
-    pause_flag: AtomicBool,
+    state: AtomicU8,
     lock: Mutex<RunState>,
     cv: Condvar,
 }
@@ -426,8 +426,7 @@ struct RunControl {
 impl RunControl {
     fn new(total_threads: usize) -> Self {
         Self {
-            stop_flag: AtomicBool::new(false),
-            pause_flag: AtomicBool::new(false),
+            state: AtomicU8::new(Lifecycle::Running as u8),
             lock: Mutex::new(RunState {
                 lifecycle: Lifecycle::Running,
                 parked: 0,
@@ -439,13 +438,12 @@ impl RunControl {
     }
 
     #[inline]
-    fn is_stopped(&self) -> bool {
-        self.stop_flag.load(Ordering::SeqCst)
-    }
-
-    #[inline]
-    fn is_pause_requested(&self) -> bool {
-        self.pause_flag.load(Ordering::SeqCst)
+    fn lifecycle(&self) -> Lifecycle {
+        match self.state.load(Ordering::SeqCst) {
+            0 => Lifecycle::Running,
+            1 => Lifecycle::Paused,
+            _ => Lifecycle::Ended,
+        }
     }
 
     fn is_paused(&self) -> bool {
@@ -457,7 +455,7 @@ impl RunControl {
         match st.lifecycle {
             Lifecycle::Running => {
                 st.lifecycle = Lifecycle::Paused;
-                self.pause_flag.store(true, Ordering::SeqCst);
+                self.state.store(Lifecycle::Paused as u8, Ordering::SeqCst);
                 BeginPause::Started
             }
             Lifecycle::Paused => BeginPause::AlreadyPaused,
@@ -482,7 +480,7 @@ impl RunControl {
             return;
         }
         st.lifecycle = Lifecycle::Running;
-        self.pause_flag.store(false, Ordering::SeqCst);
+        self.state.store(Lifecycle::Running as u8, Ordering::SeqCst);
         drop(st);
         self.cv.notify_all();
     }
@@ -515,8 +513,7 @@ impl RunControl {
         }
         st.lifecycle = Lifecycle::Ended;
         st.result = Some(outcome);
-        self.pause_flag.store(false, Ordering::SeqCst);
-        self.stop_flag.store(true, Ordering::SeqCst);
+        self.state.store(Lifecycle::Ended as u8, Ordering::SeqCst);
         drop(st);
         self.cv.notify_all();
         true
@@ -546,6 +543,12 @@ impl RunControl {
 
     fn recorded_exit(&self) -> Option<MachineExit> {
         lock_unpoison(&self.lock).result.clone()
+    }
+
+    #[cfg(test)]
+    fn all_parked(&self) -> bool {
+        let st = lock_unpoison(&self.lock);
+        st.parked == st.total_threads
     }
 }
 
@@ -605,12 +608,25 @@ fn compose_cmdline(
     parts.join(" ")
 }
 
+fn drain_ring_to_output(handle: &ConsoleHandle, output: &ConsoleOutput, buf: &mut [u8]) {
+    loop {
+        let n = handle.read_output(buf);
+        if n == 0 {
+            break;
+        }
+        if let Some(bytes) = buf.get(..n) {
+            output.push(bytes);
+        }
+    }
+}
+
 fn drain_console(
     transport: &mut MmioTransport,
     handle: &ConsoleHandle,
     output: &ConsoleOutput,
     mem: &GuestMemory,
     irq: &dyn Interrupt,
+    control: &RunControl,
 ) -> bool {
     let mut buf = [0u8; CONSOLE_DRAIN_CHUNK];
     let mut more = false;
@@ -622,34 +638,51 @@ fn drain_console(
         if let Some(bytes) = buf.get(..n) {
             output.push(bytes);
         }
+        if control.lifecycle() != Lifecycle::Running {
+            break;
+        }
         more = transport.is_active() && transport.host_event(mem, irq);
     }
-    more || handle.output_len() > 0
+    // Finish any in-flight TX chain and flush the ring without popping new chains.
+    loop {
+        drain_ring_to_output(handle, output, &mut buf);
+        if !transport.is_active() || !transport.finish_pending(mem, irq) {
+            break;
+        }
+    }
+    drain_ring_to_output(handle, output, &mut buf);
+    transport.is_active()
 }
 
-fn device_loop(shared: Arc<SharedState>, slot_idx: usize) {
-    let Some(dev) = shared.devices.get(slot_idx) else {
-        return;
-    };
-
-    while !shared.control.is_stopped() {
-        if shared.control.is_pause_requested() {
-            if !shared.control.park_until_resumed_or_ended() {
-                break;
+fn run_device_loop(
+    dev: &MmioDeviceSlot,
+    control: &RunControl,
+    mem: &GuestMemory,
+    console_output: &ConsoleOutput,
+) {
+    loop {
+        match control.lifecycle() {
+            Lifecycle::Ended => break,
+            Lifecycle::Paused => {
+                if !control.park_until_resumed_or_ended() {
+                    break;
+                }
+                continue;
             }
-            continue;
+            Lifecycle::Running => {}
         }
 
         if dev.notify.wait().is_err() {
             break;
         }
-        if shared.control.is_stopped() {
-            break;
-        }
-        if shared.control.is_pause_requested() {
-            // Preserve any guest notification that coalesced into `wait()`.
-            let _ = dev.notify.signal();
-            continue;
+        match control.lifecycle() {
+            Lifecycle::Ended => break,
+            Lifecycle::Paused => {
+                // Preserve any guest notification that coalesced into `wait()`.
+                let _ = dev.notify.signal();
+                continue;
+            }
+            Lifecycle::Running => {}
         }
 
         let more = {
@@ -657,7 +690,7 @@ fn device_loop(shared: Arc<SharedState>, slot_idx: usize) {
             let queue_count = transport.queues().len();
             let mut more = false;
             for q_idx in 0..queue_count {
-                if transport.notify_queue(q_idx, &shared.mem, &dev.irq) {
+                if transport.notify_queue(q_idx, mem, &dev.irq) {
                     more = true;
                 }
             }
@@ -665,9 +698,10 @@ fn device_loop(shared: Arc<SharedState>, slot_idx: usize) {
                 && drain_console(
                     &mut transport,
                     handle,
-                    &shared.console_output,
-                    &shared.mem,
+                    console_output,
+                    mem,
                     &dev.irq,
+                    control,
                 )
             {
                 more = true;
@@ -675,10 +709,17 @@ fn device_loop(shared: Arc<SharedState>, slot_idx: usize) {
             more
         };
 
-        if more && !shared.control.is_stopped() {
+        if more && control.lifecycle() != Lifecycle::Ended {
             let _ = dev.notify.signal();
         }
     }
+}
+
+fn device_loop(shared: Arc<SharedState>, slot_idx: usize) {
+    let Some(dev) = shared.devices.get(slot_idx) else {
+        return;
+    };
+    run_device_loop(dev, &shared.control, &shared.mem, &shared.console_output);
 }
 
 fn handle_mmio(
@@ -872,7 +913,7 @@ fn handle_vcpu_exit(shared: &SharedState, vcpu_idx: usize, exit: VmExit) -> bool
 fn settle_vcpu(shared: &SharedState, vcpu_idx: usize, vcpu: &VcpuFd) -> bool {
     let vcpu_id = vcpu_idx as u32;
     for _ in 0..MAX_SETTLE_EXITS {
-        if shared.control.is_stopped() {
+        if shared.control.lifecycle() == Lifecycle::Ended {
             return false;
         }
         match vcpu.settle() {
@@ -908,15 +949,18 @@ fn vcpu_loop(shared: Arc<SharedState>, vcpu_idx: usize) {
         return;
     };
 
-    while !shared.control.is_stopped() {
-        if shared.control.is_pause_requested() {
-            if !settle_vcpu(&shared, vcpu_idx, vcpu) {
-                break;
+    loop {
+        match shared.control.lifecycle() {
+            Lifecycle::Ended => break,
+            Lifecycle::Paused => {
+                if !settle_vcpu(&shared, vcpu_idx, vcpu)
+                    || !shared.control.park_until_resumed_or_ended()
+                {
+                    break;
+                }
+                continue;
             }
-            if !shared.control.park_until_resumed_or_ended() {
-                break;
-            }
-            continue;
+            Lifecycle::Running => {}
         }
 
         let exit = match vcpu.run() {
@@ -1288,6 +1332,7 @@ impl Drop for X86_64Machine {
 
 #[cfg(test)]
 mod tests {
+    use core::sync::atomic::AtomicBool;
     use std::time::Duration;
 
     use super::*;
@@ -1425,12 +1470,12 @@ mod tests {
         let c0 = Arc::clone(&control);
         let t0 = Arc::clone(&ticks);
         let h0 = thread::spawn(move || {
-            while !c0.is_stopped() {
-                if c0.is_pause_requested() {
-                    if !c0.park_until_resumed_or_ended() {
-                        break;
-                    }
-                    continue;
+            loop {
+                match c0.lifecycle() {
+                    Lifecycle::Ended => break,
+                    Lifecycle::Paused if !c0.park_until_resumed_or_ended() => break,
+                    Lifecycle::Paused => continue,
+                    Lifecycle::Running => {}
                 }
                 t0.fetch_add(1, Ordering::Relaxed);
                 thread::yield_now();
@@ -1441,22 +1486,23 @@ mod tests {
         let n1 = Arc::clone(&notify);
         let p1 = Arc::clone(&dev_passes);
         let h1 = thread::spawn(move || {
-            while !c1.is_stopped() {
-                if c1.is_pause_requested() {
-                    if !c1.park_until_resumed_or_ended() {
-                        break;
-                    }
-                    continue;
+            loop {
+                match c1.lifecycle() {
+                    Lifecycle::Ended => break,
+                    Lifecycle::Paused if !c1.park_until_resumed_or_ended() => break,
+                    Lifecycle::Paused => continue,
+                    Lifecycle::Running => {}
                 }
                 if n1.wait().is_err() {
                     break;
                 }
-                if c1.is_stopped() {
-                    break;
-                }
-                if c1.is_pause_requested() {
-                    let _ = n1.signal();
-                    continue;
+                match c1.lifecycle() {
+                    Lifecycle::Ended => break,
+                    Lifecycle::Paused => {
+                        let _ = n1.signal();
+                        continue;
+                    }
+                    Lifecycle::Running => {}
                 }
                 p1.fetch_add(1, Ordering::AcqRel);
             }
@@ -1519,22 +1565,23 @@ mod tests {
         let w = Arc::clone(&work_queued);
         let s = Arc::clone(&serviced);
         let h = thread::spawn(move || {
-            while !c.is_stopped() {
-                if c.is_pause_requested() {
-                    if !c.park_until_resumed_or_ended() {
-                        break;
-                    }
-                    continue;
+            loop {
+                match c.lifecycle() {
+                    Lifecycle::Ended => break,
+                    Lifecycle::Paused if !c.park_until_resumed_or_ended() => break,
+                    Lifecycle::Paused => continue,
+                    Lifecycle::Running => {}
                 }
                 if n.wait().is_err() {
                     break;
                 }
-                if c.is_stopped() {
-                    break;
-                }
-                if c.is_pause_requested() {
-                    let _ = n.signal();
-                    continue;
+                match c.lifecycle() {
+                    Lifecycle::Ended => break,
+                    Lifecycle::Paused => {
+                        let _ = n.signal();
+                        continue;
+                    }
+                    Lifecycle::Running => {}
                 }
                 if w.swap(false, Ordering::AcqRel) {
                     s.fetch_add(1, Ordering::AcqRel);
@@ -1589,13 +1636,17 @@ mod tests {
         // Worker 0 parks normally on pause.
         let c0 = Arc::clone(&control);
         let h0 = thread::spawn(move || {
-            while !c0.is_stopped() {
-                if c0.is_pause_requested() {
-                    let _ = parked_tx.send(());
-                    if !c0.park_until_resumed_or_ended() {
-                        break;
+            loop {
+                match c0.lifecycle() {
+                    Lifecycle::Ended => break,
+                    Lifecycle::Paused => {
+                        let _ = parked_tx.send(());
+                        if !c0.park_until_resumed_or_ended() {
+                            break;
+                        }
+                        continue;
                     }
-                    continue;
+                    Lifecycle::Running => {}
                 }
                 thread::yield_now();
             }
@@ -1647,12 +1698,12 @@ mod tests {
         let control = Arc::new(RunControl::new(1));
         let c0 = Arc::clone(&control);
         let h0 = thread::spawn(move || {
-            while !c0.is_stopped() {
-                if c0.is_pause_requested() {
-                    if !c0.park_until_resumed_or_ended() {
-                        break;
-                    }
-                    continue;
+            loop {
+                match c0.lifecycle() {
+                    Lifecycle::Ended => break,
+                    Lifecycle::Paused if !c0.park_until_resumed_or_ended() => break,
+                    Lifecycle::Paused => continue,
+                    Lifecycle::Running => {}
                 }
                 thread::yield_now();
             }
@@ -1711,5 +1762,593 @@ mod tests {
         let boxed: Box<dyn BlockBackend> = Box::new(DummyBackend);
         let blk = Block::new(boxed, true, 16).expect("Block::new with Box<dyn BlockBackend>");
         assert_ne!(blk.features() & VIRTIO_BLK_F_RO, 0);
+    }
+
+    struct ConsoleLoopFixture {
+        mem: Arc<GuestMemory>,
+        dev: Arc<MmioDeviceSlot>,
+        handle: ConsoleHandle,
+        output: ConsoleOutput,
+        control: Arc<RunControl>,
+    }
+
+    const TEST_RAM_BASE: u64 = 0x1000_0000;
+    const TEST_RX_DESC: u64 = TEST_RAM_BASE + 0x1000;
+    const TEST_RX_AVAIL: u64 = TEST_RAM_BASE + 0x2000;
+    const TEST_RX_USED: u64 = TEST_RAM_BASE + 0x3000;
+    const TEST_TX_DESC: u64 = TEST_RAM_BASE + 0x4000;
+    const TEST_TX_AVAIL: u64 = TEST_RAM_BASE + 0x5000;
+    const TEST_TX_USED: u64 = TEST_RAM_BASE + 0x6000;
+    const TEST_BUF_BASE: u64 = TEST_RAM_BASE + 0x1_0000;
+
+    fn make_console_loop_fixture(
+        ram_bytes: usize,
+        q_size: u16,
+        ring_cap: usize,
+        capture_cap: usize,
+    ) -> ConsoleLoopFixture {
+        use crate::mmio::{
+            REG_DRIVER_FEATURES, REG_DRIVER_FEATURES_SEL, REG_QUEUE_DESC_HIGH, REG_QUEUE_DESC_LOW,
+            REG_QUEUE_DEVICE_HIGH, REG_QUEUE_DEVICE_LOW, REG_QUEUE_DRIVER_HIGH,
+            REG_QUEUE_DRIVER_LOW, REG_QUEUE_NUM, REG_QUEUE_READY, REG_QUEUE_SEL, REG_STATUS,
+            STATUS_ACKNOWLEDGE, STATUS_DRIVER, STATUS_DRIVER_OK, STATUS_FEATURES_OK,
+        };
+
+        let registry = Arc::new(BackingRegistry::new());
+        let host = LinuxHost::with_registry(Arc::clone(&registry));
+        let region = host.alloc_backing(ram_bytes).expect("alloc_backing");
+        let ram = GuestRam::map(&registry, region.id).expect("GuestRam::map");
+        host.release_region(region.id).expect("release_region");
+        let mem = Arc::new(
+            GuestMemory::new([(GuestAddress(TEST_RAM_BASE), Arc::new(ram))]).expect("GuestMemory"),
+        );
+
+        let (console, handle) = Console::new(ring_cap, 64).expect("Console::new");
+        let mut transport = MmioTransport::new(Box::new(console)).expect("MmioTransport::new");
+        let irq = IrqFdInterrupt {
+            fd: EventFd::new().expect("irq EventFd"),
+        };
+        let write_u32 = |t: &mut MmioTransport, off: u64, v: u32| {
+            t.write(off, &v.to_le_bytes(), &mem, &irq);
+        };
+        write_u32(&mut transport, REG_STATUS, STATUS_ACKNOWLEDGE);
+        write_u32(
+            &mut transport,
+            REG_STATUS,
+            STATUS_ACKNOWLEDGE | STATUS_DRIVER,
+        );
+        write_u32(&mut transport, REG_DRIVER_FEATURES_SEL, 1);
+        write_u32(&mut transport, REG_DRIVER_FEATURES, 1);
+        write_u32(
+            &mut transport,
+            REG_STATUS,
+            STATUS_ACKNOWLEDGE | STATUS_DRIVER | STATUS_FEATURES_OK,
+        );
+        for (q_idx, desc, avail, used) in [
+            (0u32, TEST_RX_DESC, TEST_RX_AVAIL, TEST_RX_USED),
+            (1u32, TEST_TX_DESC, TEST_TX_AVAIL, TEST_TX_USED),
+        ] {
+            write_u32(&mut transport, REG_QUEUE_SEL, q_idx);
+            write_u32(&mut transport, REG_QUEUE_NUM, u32::from(q_size));
+            write_u32(&mut transport, REG_QUEUE_DESC_LOW, desc as u32);
+            write_u32(&mut transport, REG_QUEUE_DESC_HIGH, (desc >> 32) as u32);
+            write_u32(&mut transport, REG_QUEUE_DRIVER_LOW, avail as u32);
+            write_u32(&mut transport, REG_QUEUE_DRIVER_HIGH, (avail >> 32) as u32);
+            write_u32(&mut transport, REG_QUEUE_DEVICE_LOW, used as u32);
+            write_u32(&mut transport, REG_QUEUE_DEVICE_HIGH, (used >> 32) as u32);
+            write_u32(&mut transport, REG_QUEUE_READY, 1);
+        }
+        write_u32(
+            &mut transport,
+            REG_STATUS,
+            STATUS_ACKNOWLEDGE | STATUS_DRIVER | STATUS_FEATURES_OK | STATUS_DRIVER_OK,
+        );
+        assert!(transport.is_active());
+
+        let dev = Arc::new(MmioDeviceSlot {
+            base: 0,
+            end: VIRTIO_MMIO_SIZE,
+            transport: Mutex::new(transport),
+            irq,
+            notify: EventFd::new().expect("notify EventFd"),
+            console_handle: Some(handle.clone()),
+        });
+        ConsoleLoopFixture {
+            mem,
+            dev,
+            handle,
+            output: ConsoleOutput::new(capture_cap),
+            control: Arc::new(RunControl::new(1)),
+        }
+    }
+
+    fn write_tx_desc(mem: &GuestMemory, idx: u16, addr: u64, len: u32) {
+        let mut raw = [0u8; 16];
+        raw[0..8].copy_from_slice(&addr.to_le_bytes());
+        raw[8..12].copy_from_slice(&len.to_le_bytes());
+        mem.write(GuestAddress(TEST_TX_DESC + u64::from(idx) * 16), &raw)
+            .expect("write tx desc");
+    }
+
+    struct DeviceLoopGuard {
+        control: Arc<RunControl>,
+        dev: Arc<MmioDeviceSlot>,
+        handle: Option<JoinHandle<()>>,
+    }
+
+    impl Drop for DeviceLoopGuard {
+        fn drop(&mut self) {
+            self.control.request_end(MachineExit::Stopped);
+            let _ = self.dev.notify.signal();
+            if let Some(h) = self.handle.take() {
+                let _ = h.join();
+            }
+        }
+    }
+
+    #[test]
+    fn console_pause_parks_at_request_boundary_past_drain_budget() {
+        use crate::console::TX_QUEUE;
+
+        const Q_SIZE: u16 = 256;
+        const RING_CAP: usize = 16;
+        const CHAIN_LEN: usize = 2400;
+        const TOTAL_CHAINS: usize = 256;
+        const TOTAL_BYTES: usize = TOTAL_CHAINS * CHAIN_LEN;
+        const PREFIX: &[u8; 16] = b"VIVID-CON-PAUSE!";
+
+        let f = make_console_loop_fixture(1024 * 1024, Q_SIZE, RING_CAP, TOTAL_BYTES);
+        let mut expected = vec![0u8; TOTAL_BYTES];
+        expected[..PREFIX.len()].copy_from_slice(PREFIX);
+        for (i, b) in expected[PREFIX.len()..].iter_mut().enumerate() {
+            *b = ((i % 127) as u8) | 0x80;
+        }
+        f.mem
+            .write(GuestAddress(TEST_BUF_BASE), &expected)
+            .expect("write tx payload");
+        for i in 0..TOTAL_CHAINS {
+            let addr = TEST_BUF_BASE + (i * CHAIN_LEN) as u64;
+            write_tx_desc(&f.mem, i as u16, addr, CHAIN_LEN as u32);
+            f.mem
+                .store_u16(
+                    GuestAddress(TEST_TX_AVAIL + 4 + (i as u64) * 2),
+                    i as u16,
+                    Ordering::Relaxed,
+                )
+                .expect("avail ring");
+        }
+        f.mem
+            .store_u16(
+                GuestAddress(TEST_TX_AVAIL + 2),
+                TOTAL_CHAINS as u16,
+                Ordering::Release,
+            )
+            .expect("avail idx");
+
+        let dev_t = Arc::clone(&f.dev);
+        let ctrl_t = Arc::clone(&f.control);
+        let mem_t = Arc::clone(&f.mem);
+        let out_t = f.output.clone();
+        let worker = thread::spawn(move || run_device_loop(&dev_t, &ctrl_t, &mem_t, &out_t));
+        let _guard = DeviceLoopGuard {
+            control: Arc::clone(&f.control),
+            dev: Arc::clone(&f.dev),
+            handle: Some(worker),
+        };
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        f.dev.notify.signal().expect("initial tx notify");
+        assert!(
+            f.output.wait_for(PREFIX, deadline),
+            "console did not emit initial bytes before deadline"
+        );
+
+        assert!(matches!(f.control.begin_pause(), BeginPause::Started));
+        f.dev.notify.signal().expect("wake device for pause");
+        assert_eq!(f.control.wait_all_parked(), Ok(()));
+
+        let used_at_pause = f
+            .mem
+            .load_u16(GuestAddress(TEST_TX_USED + 2), Ordering::Acquire)
+            .expect("used at pause");
+        assert!(
+            used_at_pause >= 1 && usize::from(used_at_pause) < TOTAL_CHAINS,
+            "expected pause mid-drain, got used_at_pause={used_at_pause}"
+        );
+        let in_flight = lock_unpoison(&f.dev.transport).queues()[TX_QUEUE].in_flight();
+        assert_eq!(
+            in_flight, 0,
+            "console parked with in-flight TX chain (used={used_at_pause})"
+        );
+        assert_eq!(
+            f.handle.output_len(),
+            0,
+            "console output ring still had unread bytes when parked"
+        );
+        let expected_bytes_at_pause = usize::from(used_at_pause) * CHAIN_LEN;
+        assert_eq!(
+            f.output.total_written(),
+            expected_bytes_at_pause as u64,
+            "captured byte count did not match completed chains at pause"
+        );
+        assert_eq!(
+            f.output.snapshot().as_slice(),
+            &expected[..expected_bytes_at_pause],
+            "captured bytes at pause did not match completed chains in order"
+        );
+
+        for sample in 0..3 {
+            thread::sleep(Duration::from_millis(15));
+            assert_eq!(
+                f.mem
+                    .load_u16(GuestAddress(TEST_TX_USED + 2), Ordering::Acquire)
+                    .expect("used sample"),
+                used_at_pause,
+                "used.idx moved while paused (sample {sample})"
+            );
+            assert_eq!(
+                f.output.total_written(),
+                expected_bytes_at_pause as u64,
+                "captured output moved while paused (sample {sample})"
+            );
+            assert_eq!(
+                f.handle.output_len(),
+                0,
+                "output ring changed while paused (sample {sample})"
+            );
+        }
+
+        // Resume with no further guest notification: the remaining chains must complete in order.
+        f.control.resume();
+        let resume_deadline = Instant::now() + Duration::from_secs(5);
+        while f
+            .mem
+            .load_u16(GuestAddress(TEST_TX_USED + 2), Ordering::Acquire)
+            .expect("used resume")
+            < TOTAL_CHAINS as u16
+            || f.output.total_written() < TOTAL_BYTES as u64
+        {
+            assert!(
+                Instant::now() < resume_deadline,
+                "remaining TX chains did not finish after resume"
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(
+            lock_unpoison(&f.dev.transport).queues()[TX_QUEUE].in_flight(),
+            0
+        );
+        assert_eq!(f.handle.output_len(), 0);
+        assert_eq!(f.output.snapshot(), expected);
+    }
+
+    #[test]
+    fn console_pause_bound_stops_after_at_most_one_pending_chain() {
+        use crate::console::TX_QUEUE;
+
+        struct PublisherGuard {
+            stop: Arc<AtomicBool>,
+            handle: Option<JoinHandle<()>>,
+        }
+
+        impl Drop for PublisherGuard {
+            fn drop(&mut self) {
+                self.stop.store(true, Ordering::Release);
+                if let Some(h) = self.handle.take() {
+                    let _ = h.join();
+                }
+            }
+        }
+
+        const Q_SIZE: u16 = 128;
+        const RING_CAP: usize = 64;
+        const CHAIN_LEN: usize = 512;
+
+        let spawn_publisher = |mem: Arc<GuestMemory>, dev: Option<Arc<MmioDeviceSlot>>| {
+            let payload = vec![0x5au8; CHAIN_LEN];
+            for i in 0..Q_SIZE {
+                let addr = TEST_BUF_BASE + u64::from(i) * (CHAIN_LEN as u64);
+                mem.write(GuestAddress(addr), &payload)
+                    .expect("write chain");
+                write_tx_desc(&mem, i, addr, CHAIN_LEN as u32);
+            }
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_t = Arc::clone(&stop);
+            let h = thread::spawn(move || {
+                let mut next_avail: u16 = 0;
+                while !stop_t.load(Ordering::Acquire) {
+                    let used = mem
+                        .load_u16(GuestAddress(TEST_TX_USED + 2), Ordering::Acquire)
+                        .expect("pub used");
+                    if next_avail.wrapping_sub(used) < Q_SIZE {
+                        let slot = next_avail & (Q_SIZE - 1);
+                        mem.store_u16(
+                            GuestAddress(TEST_TX_AVAIL + 4 + u64::from(slot) * 2),
+                            slot,
+                            Ordering::Relaxed,
+                        )
+                        .expect("pub avail ring");
+                        next_avail = next_avail.wrapping_add(1);
+                        mem.store_u16(
+                            GuestAddress(TEST_TX_AVAIL + 2),
+                            next_avail,
+                            Ordering::Release,
+                        )
+                        .expect("pub avail idx");
+                        if let Some(d) = &dev {
+                            let _ = d.notify.signal();
+                        }
+                    } else {
+                        thread::yield_now();
+                    }
+                }
+            });
+            PublisherGuard {
+                stop,
+                handle: Some(h),
+            }
+        };
+
+        // 1. Pause requested with one pending TX chain: drain finishes only that 1 chain even
+        // while a guest thread continuously refills the transmit queue.
+        {
+            let f = make_console_loop_fixture(256 * 1024, Q_SIZE, RING_CAP, 64 * 1024);
+            let _pub_guard = spawn_publisher(Arc::clone(&f.mem), None);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while f
+                .mem
+                .load_u16(GuestAddress(TEST_TX_AVAIL + 2), Ordering::Acquire)
+                .expect("avail fill")
+                < Q_SIZE
+            {
+                assert!(Instant::now() < deadline, "publisher did not fill ring");
+                thread::yield_now();
+            }
+
+            let mut transport = lock_unpoison(&f.dev.transport);
+            let _ = transport.notify_queue(TX_QUEUE, &f.mem, &f.dev.irq);
+            assert_eq!(transport.queues()[TX_QUEUE].in_flight(), 1);
+            assert_eq!(
+                f.mem
+                    .load_u16(GuestAddress(TEST_TX_USED + 2), Ordering::Acquire)
+                    .expect("used before"),
+                0
+            );
+
+            assert!(matches!(f.control.begin_pause(), BeginPause::Started));
+            assert!(drain_console(
+                &mut transport,
+                &f.handle,
+                &f.output,
+                &f.mem,
+                &f.dev.irq,
+                &f.control,
+            ));
+
+            assert_eq!(
+                f.mem
+                    .load_u16(GuestAddress(TEST_TX_USED + 2), Ordering::Acquire)
+                    .expect("used after pause drain"),
+                1,
+                "pause drain popped more than the single pending chain"
+            );
+            assert_eq!(transport.queues()[TX_QUEUE].in_flight(), 0);
+            assert_eq!(f.handle.output_len(), 0);
+            assert_eq!(f.output.total_written(), CHAIN_LEN as u64);
+            assert!(
+                f.mem
+                    .load_u16(GuestAddress(TEST_TX_AVAIL + 2), Ordering::Acquire)
+                    .expect("avail after")
+                    > 1
+            );
+        }
+
+        // 2. Pass budget spent without pause: finishes the budget plus at most the 1 pending
+        // chain despite continuous guest publishing.
+        {
+            let f = make_console_loop_fixture(256 * 1024, Q_SIZE, RING_CAP, 64 * 1024);
+            let _pub_guard = spawn_publisher(Arc::clone(&f.mem), None);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while f
+                .mem
+                .load_u16(GuestAddress(TEST_TX_AVAIL + 2), Ordering::Acquire)
+                .expect("avail fill 2")
+                < Q_SIZE
+            {
+                assert!(Instant::now() < deadline, "publisher did not fill ring");
+                thread::yield_now();
+            }
+
+            let mut transport = lock_unpoison(&f.dev.transport);
+            let _ = transport.notify_queue(TX_QUEUE, &f.mem, &f.dev.irq);
+            assert!(drain_console(
+                &mut transport,
+                &f.handle,
+                &f.output,
+                &f.mem,
+                &f.dev.irq,
+                &f.control,
+            ));
+
+            let budget_chains = (CONSOLE_DRAIN_MAX_PASSES * RING_CAP / CHAIN_LEN) as u16;
+            let expected_used = budget_chains + 1;
+            let used = f
+                .mem
+                .load_u16(GuestAddress(TEST_TX_USED + 2), Ordering::Acquire)
+                .expect("used budget");
+            assert_eq!(
+                used, expected_used,
+                "budget drain completed {used} chains, expected {budget_chains} + 1 pending"
+            );
+            assert_eq!(transport.queues()[TX_QUEUE].in_flight(), 0);
+            assert_eq!(f.handle.output_len(), 0);
+            assert_eq!(
+                f.output.total_written(),
+                u64::from(expected_used) * CHAIN_LEN as u64
+            );
+            assert_ne!(
+                f.mem
+                    .load_u16(GuestAddress(TEST_TX_AVAIL + 2), Ordering::Acquire)
+                    .expect("avail after budget"),
+                used
+            );
+        }
+
+        // 3. Live device loop pauses cleanly at a request boundary under continuous guest
+        // publishing and notifications, and nothing moves while parked.
+        {
+            let f = make_console_loop_fixture(256 * 1024, Q_SIZE, RING_CAP, 64 * 1024);
+            let dev_t = Arc::clone(&f.dev);
+            let ctrl_t = Arc::clone(&f.control);
+            let mem_t = Arc::clone(&f.mem);
+            let out_t = f.output.clone();
+            let worker = thread::spawn(move || run_device_loop(&dev_t, &ctrl_t, &mem_t, &out_t));
+            let _dev_guard = DeviceLoopGuard {
+                control: Arc::clone(&f.control),
+                dev: Arc::clone(&f.dev),
+                handle: Some(worker),
+            };
+            let _pub_guard = spawn_publisher(Arc::clone(&f.mem), Some(Arc::clone(&f.dev)));
+
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while f.output.total_written() == 0 {
+                assert!(Instant::now() < deadline, "device did not start draining");
+                thread::sleep(Duration::from_millis(1));
+            }
+
+            assert!(matches!(f.control.begin_pause(), BeginPause::Started));
+            f.dev.notify.signal().expect("wake device for pause");
+            assert_eq!(f.control.wait_all_parked(), Ok(()));
+
+            let used_at_pause = f
+                .mem
+                .load_u16(GuestAddress(TEST_TX_USED + 2), Ordering::Acquire)
+                .expect("used live pause");
+            let total_at_pause = f.output.total_written();
+            assert_eq!(
+                lock_unpoison(&f.dev.transport).queues()[TX_QUEUE].in_flight(),
+                0
+            );
+            assert_eq!(f.handle.output_len(), 0);
+            assert_eq!(total_at_pause % (CHAIN_LEN as u64), 0);
+
+            for sample in 0..3 {
+                thread::sleep(Duration::from_millis(15));
+                assert_eq!(
+                    f.mem
+                        .load_u16(GuestAddress(TEST_TX_USED + 2), Ordering::Acquire)
+                        .expect("used live sample"),
+                    used_at_pause,
+                    "used.idx moved while paused (sample {sample})"
+                );
+                assert_eq!(
+                    f.output.total_written(),
+                    total_at_pause,
+                    "captured output moved while paused (sample {sample})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn device_loop_preserves_coalesced_guest_notification_across_pause() {
+        const Q_SIZE: u16 = 8;
+        const WARMUP: &[u8] = b"warmup";
+        const COALESCED: &[u8] = b"coalesced-tx";
+
+        let f = make_console_loop_fixture(128 * 1024, Q_SIZE, 64, 4096);
+        f.mem
+            .write(GuestAddress(TEST_BUF_BASE), WARMUP)
+            .expect("write warmup");
+        write_tx_desc(&f.mem, 0, TEST_BUF_BASE, WARMUP.len() as u32);
+        f.mem
+            .store_u16(GuestAddress(TEST_TX_AVAIL + 4), 0, Ordering::Relaxed)
+            .expect("avail 0");
+        f.mem
+            .store_u16(GuestAddress(TEST_TX_AVAIL + 2), 1, Ordering::Release)
+            .expect("avail idx 1");
+
+        let dev_t = Arc::clone(&f.dev);
+        let ctrl_t = Arc::clone(&f.control);
+        let mem_t = Arc::clone(&f.mem);
+        let out_t = f.output.clone();
+        let worker = thread::spawn(move || run_device_loop(&dev_t, &ctrl_t, &mem_t, &out_t));
+        let _guard = DeviceLoopGuard {
+            control: Arc::clone(&f.control),
+            dev: Arc::clone(&f.dev),
+            handle: Some(worker),
+        };
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        f.dev.notify.signal().expect("warmup notify");
+        assert!(f.output.wait_for(WARMUP, deadline));
+        while f
+            .mem
+            .load_u16(GuestAddress(TEST_TX_USED + 2), Ordering::Acquire)
+            .expect("used warmup")
+            < 1
+        {
+            assert!(Instant::now() < deadline, "warmup chain did not complete");
+            thread::sleep(Duration::from_millis(1));
+        }
+
+        // Catch the device thread while it is blocked inside `dev.notify.wait()`.
+        let mut caught_in_wait = false;
+        while Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+            assert!(matches!(f.control.begin_pause(), BeginPause::Started));
+            thread::sleep(Duration::from_millis(10));
+            if !f.control.all_parked() {
+                caught_in_wait = true;
+                break;
+            }
+            f.control.resume();
+        }
+        assert!(
+            caught_in_wait,
+            "device thread did not settle inside notify.wait()"
+        );
+
+        // Publish a guest TX chain and deliver one wake-up so the guest notification and the
+        // pause wake-up coalesce into a single `wait()` return that zeroes the eventfd counter.
+        let addr1 = TEST_BUF_BASE + 0x100;
+        f.mem
+            .write(GuestAddress(addr1), COALESCED)
+            .expect("write coalesced");
+        write_tx_desc(&f.mem, 1, addr1, COALESCED.len() as u32);
+        f.mem
+            .store_u16(GuestAddress(TEST_TX_AVAIL + 6), 1, Ordering::Relaxed)
+            .expect("avail 1");
+        f.mem
+            .store_u16(GuestAddress(TEST_TX_AVAIL + 2), 2, Ordering::Release)
+            .expect("avail idx 2");
+        f.dev.notify.signal().expect("coalesced wake");
+
+        assert_eq!(f.control.wait_all_parked(), Ok(()));
+
+        for sample in 0..3 {
+            thread::sleep(Duration::from_millis(15));
+            assert_eq!(
+                f.mem
+                    .load_u16(GuestAddress(TEST_TX_USED + 2), Ordering::Acquire)
+                    .expect("used parked"),
+                1,
+                "coalesced chain serviced while parked (sample {sample})"
+            );
+        }
+
+        // Resume with no further guest notification: the put-back signal must wake the device.
+        f.control.resume();
+        let resume_deadline = Instant::now() + Duration::from_secs(2);
+        assert!(
+            f.output.wait_for(COALESCED, resume_deadline),
+            "coalesced guest notification was lost across pause/resume"
+        );
+        assert_eq!(
+            f.mem
+                .load_u16(GuestAddress(TEST_TX_USED + 2), Ordering::Acquire)
+                .expect("used after resume"),
+            2
+        );
     }
 }

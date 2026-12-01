@@ -490,6 +490,34 @@ impl VirtioDevice for Console {
         Ok(more)
     }
 
+    fn finish_pending(
+        &mut self,
+        queues: &mut [Queue],
+        mem: &GuestMemory,
+        irq: &dyn Interrupt,
+    ) -> Result<bool, Error> {
+        let Some(tx) = queues.get_mut(TX_QUEUE) else {
+            return Ok(false);
+        };
+        if !tx.is_ready() {
+            return Ok(false);
+        }
+        let Some(pending) = self.pending_tx.as_mut() else {
+            return Ok(false);
+        };
+        if drain_pending_tx(pending, &self.rings, mem, &mut self.scratch)? {
+            if let Some(pending) = self.pending_tx.take() {
+                tx.push_used(mem, pending.chain.head, 0)?;
+                if tx.needs_notification(mem)? {
+                    irq.signal_used_queue();
+                }
+            }
+            Ok(false)
+        } else {
+            Ok(true)
+        }
+    }
+
     fn reset(&mut self) {
         // Drop any stalled chain progress; keep bytes already buffered in both rings.
         self.pending_tx = None;
