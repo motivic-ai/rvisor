@@ -27,13 +27,8 @@ use crate::transaction::{ForkTxRequest, SnapshotTxRequest, TxKind, TxRequest};
 /// Binary magic header for [`GuestFsSnapshotState`] (`"RVGF"`).
 pub const GUESTFS_SNAPSHOT_MAGIC: [u8; 4] = *b"RVGF";
 
-/// Newest wire version for [`GuestFsSnapshotState`]. Version 2 appends the
-/// `/run/rvisor/ready` flag and is written only when it is set, so a state without it
-/// keeps its version 1 bytes.
+/// Wire version for [`GuestFsSnapshotState`].
 pub const GUESTFS_SNAPSHOT_VERSION: u16 = 2;
-
-/// Oldest wire version still decoded.
-pub const MIN_GUESTFS_SNAPSHOT_VERSION: u16 = 1;
 
 const MAX_COLLECTION_LEN: usize = 65_536;
 const MAX_BYTE_BLOB_LEN: usize = 4 * 1024 * 1024;
@@ -142,12 +137,7 @@ impl GuestFsSnapshotState {
     pub fn encode_bytes(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(128);
         out.extend_from_slice(&GUESTFS_SNAPSHOT_MAGIC);
-        let version = if self.ready {
-            GUESTFS_SNAPSHOT_VERSION
-        } else {
-            MIN_GUESTFS_SNAPSHOT_VERSION
-        };
-        out.extend_from_slice(&version.to_le_bytes());
+        out.extend_from_slice(&GUESTFS_SNAPSHOT_VERSION.to_le_bytes());
 
         // Event counters
         out.extend_from_slice(&self.events.cloned.to_le_bytes());
@@ -258,9 +248,7 @@ impl GuestFsSnapshotState {
             }
         }
 
-        if self.ready {
-            out.push(1);
-        }
+        out.push(u8::from(self.ready));
 
         out
     }
@@ -275,7 +263,7 @@ impl GuestFsSnapshotState {
             ));
         }
         let version = r.read_u16()?;
-        if !(MIN_GUESTFS_SNAPSHOT_VERSION..=GUESTFS_SNAPSHOT_VERSION).contains(&version) {
+        if version != GUESTFS_SNAPSHOT_VERSION {
             return Err(GuestFsSnapshotDecodeError(format!(
                 "unsupported GuestFsSnapshotState version {version}"
             )));
@@ -451,11 +439,7 @@ impl GuestFsSnapshotState {
             });
         }
 
-        let ready = if version >= 2 {
-            r.read_bool("ready")?
-        } else {
-            false
-        };
+        let ready = r.read_bool("ready")?;
 
         if r.remaining() != 0 {
             return Err(GuestFsSnapshotDecodeError(format!(
@@ -958,8 +942,14 @@ mod tests {
 
         // Unsupported version rejected
         let mut bad_ver = encoded.clone();
-        bad_ver[4] = 99;
-        assert!(GuestFsSnapshotState::decode_bytes(&bad_ver).is_err());
+        for version in [1u16, 99] {
+            bad_ver[4..6].copy_from_slice(&version.to_le_bytes());
+            assert!(GuestFsSnapshotState::decode_bytes(&bad_ver).is_err());
+        }
+
+        let mut bad_ready = encoded.clone();
+        *bad_ready.last_mut().unwrap() = 2;
+        assert!(GuestFsSnapshotState::decode_bytes(&bad_ready).is_err());
 
         // Truncated payload rejected
         assert!(GuestFsSnapshotState::decode_bytes(&encoded[..encoded.len() - 1]).is_err());
@@ -1107,50 +1097,17 @@ mod tests {
     }
 
     #[test]
-    fn decode_v1_blob_defaults_ready_false_and_v2_round_trips_ready() {
-        let mut state = sample_state();
-        state.ready = true;
-        let v2_bytes = state.encode_bytes();
-        assert_eq!(u16::from_le_bytes([v2_bytes[4], v2_bytes[5]]), 2);
-
-        // Strip trailing v2 ready byte and rewrite version header to 1 to form a v1 blob.
-        let mut v1_bytes = v2_bytes[..v2_bytes.len() - 1].to_vec();
-        v1_bytes[4..6].copy_from_slice(&1u16.to_le_bytes());
-        let v1_bytes_for_not_ready = v1_bytes.clone();
-
-        let decoded_v1 = GuestFsSnapshotState::decode_bytes(&v1_bytes).expect("decode v1 blob");
-        let mut expected_v1 = state.clone();
-        expected_v1.ready = false;
-        assert_eq!(decoded_v1, expected_v1);
-
-        // Version 1 blob with an extra trailing byte must still be rejected.
-        let mut v1_trailing = v1_bytes.clone();
-        v1_trailing.push(1);
-        assert!(GuestFsSnapshotState::decode_bytes(&v1_trailing).is_err());
-
-        // Version 0 rejected.
-        let mut v0_bytes = v1_bytes;
-        v0_bytes[4..6].copy_from_slice(&0u16.to_le_bytes());
-        assert!(GuestFsSnapshotState::decode_bytes(&v0_bytes).is_err());
-
-        // Invalid boolean tag for v2 ready byte rejected.
-        let mut bad_ready = v2_bytes;
-        *bad_ready.last_mut().unwrap() = 2;
-        assert!(GuestFsSnapshotState::decode_bytes(&bad_ready).is_err());
-
-        // Ready-only state is non-empty and round-trips.
-        let mut not_ready = state.clone();
-        not_ready.ready = false;
-        assert_eq!(not_ready.encode_bytes(), v1_bytes_for_not_ready);
-
-        let ready_only = GuestFsSnapshotState {
-            ready: true,
-            ..GuestFsSnapshotState::default()
-        };
-        assert!(!ready_only.is_empty());
-        assert_eq!(
-            GuestFsSnapshotState::decode_bytes(&ready_only.encode_bytes()).unwrap(),
-            ready_only
-        );
+    fn readiness_uses_one_wire_layout() {
+        for ready in [false, true] {
+            let state = GuestFsSnapshotState {
+                ready,
+                ..GuestFsSnapshotState::default()
+            };
+            let bytes = state.encode_bytes();
+            assert_eq!(&bytes[4..6], &GUESTFS_SNAPSHOT_VERSION.to_le_bytes());
+            assert_eq!(bytes.last(), Some(&u8::from(ready)));
+            assert_eq!(state.is_empty(), !ready);
+            assert_eq!(GuestFsSnapshotState::decode_bytes(&bytes).unwrap(), state);
+        }
     }
 }

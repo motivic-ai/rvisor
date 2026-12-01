@@ -58,8 +58,7 @@ pub use ready::GuestReadySink;
 pub use signal::{GuestSignalSink, parse_signal_spec};
 pub use snapshot::{
     GUESTFS_SNAPSHOT_MAGIC, GUESTFS_SNAPSHOT_VERSION, GuestFsOpenFd, GuestFsSnapshotDecodeError,
-    GuestFsSnapshotState, MIN_GUESTFS_SNAPSHOT_VERSION, SavedHold, SavedSignalRegistration,
-    SavedTxEntry, SavedTxStatus,
+    GuestFsSnapshotState, SavedHold, SavedSignalRegistration, SavedTxEntry, SavedTxStatus,
 };
 pub use transaction::{
     FnTxBackend, ForkTxRequest, GuestTxBackend, PendingTransaction, PendingTxBackend,
