@@ -322,12 +322,37 @@ pub fn is_ipv4_translation(ip: Ipv6Addr) -> bool {
         || s[0] == 0x2002
 }
 
+/// Inclusive destination port range for a [`CidrRule`].
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
+pub struct PortRange {
+    pub lo: u16,
+    pub hi: u16,
+}
+
+impl PortRange {
+    pub const ALL: Self = Self {
+        lo: 0,
+        hi: u16::MAX,
+    };
+
+    #[inline]
+    pub const fn is_all(self) -> bool {
+        self.lo == 0 && self.hi == u16::MAX
+    }
+
+    #[inline]
+    pub const fn contains(self, port: u16) -> bool {
+        port >= self.lo && port <= self.hi
+    }
+}
+
 /// Ordered CIDR rule evaluated first-match-wins.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
 pub struct CidrRule {
     pub cidr: IpCidr,
     pub proto: CidrProto,
     pub action: RuleAction,
+    pub ports: PortRange,
 }
 
 impl CidrRule {
@@ -336,6 +361,7 @@ impl CidrRule {
             cidr,
             proto: CidrProto::Any,
             action: RuleAction::Allow,
+            ports: PortRange::ALL,
         }
     }
 
@@ -344,11 +370,17 @@ impl CidrRule {
             cidr,
             proto: CidrProto::Any,
             action: RuleAction::Deny,
+            ports: PortRange::ALL,
         }
     }
 
     pub const fn with_proto(mut self, proto: CidrProto) -> Self {
         self.proto = proto;
+        self
+    }
+
+    pub const fn with_ports(mut self, ports: PortRange) -> Self {
+        self.ports = ports;
         self
     }
 }
@@ -493,8 +525,15 @@ impl EgressPolicy {
     /// Compute a canonical SHA-256 digest of this policy (used to bind sealed
     /// policy state tokens so a warden cannot replay tokens from a wider policy).
     pub fn digest(&self) -> [u8; SHA256_LEN] {
+        // Keep the v1 domain tag and byte stream when every CIDR rule covers all ports, so
+        // digests of pre-port policies remain unchanged across live upgrades.
+        let has_ports = self.cidr_rules.iter().any(|r| !r.ports.is_all());
         let mut h = Sha256::new();
-        h.update(b"rvisor-egress-policy-v1");
+        h.update(if has_ports {
+            b"rvisor-egress-policy-v2"
+        } else {
+            b"rvisor-egress-policy-v1"
+        });
         h.update(&[
             match self.default_action {
                 RuleAction::Allow => 1,
@@ -524,6 +563,10 @@ impl EgressPolicy {
                     h.update(&[6, prefix_len]);
                     h.update(&addr.octets());
                 }
+            }
+            if has_ports {
+                h.update(&rule.ports.lo.to_le_bytes());
+                h.update(&rule.ports.hi.to_le_bytes());
             }
         }
         h.update(&(self.domain_rules.len() as u32).to_le_bytes());
@@ -839,7 +882,14 @@ impl SandboxPolicyEngine {
 
         // 1. Ordered CIDR rules (first match wins).
         for rule in &self.policy.cidr_rules {
-            if rule.cidr.contains(dst_ip) && rule.proto.matches(parsed.proto) {
+            let ports_match = rule.ports.is_all()
+                || match parsed.transport {
+                    TransportMeta::Tcp { dst_port, .. } | TransportMeta::Udp { dst_port, .. } => {
+                        rule.ports.contains(dst_port)
+                    }
+                    TransportMeta::Icmp { .. } | TransportMeta::Other => false,
+                };
+            if rule.cidr.contains(dst_ip) && rule.proto.matches(parsed.proto) && ports_match {
                 return match rule.action {
                     RuleAction::Deny => EgressDecision::Deny(PolicyDropReason::CidrDenied),
                     RuleAction::Allow => {
@@ -1807,5 +1857,82 @@ mod tests {
             unseal_sandbox_state(&token, JobId::new(1, 100), 42, &policy.digest(), &secret),
             Err(StateTokenError::IdentityMismatch)
         );
+    }
+
+    #[test]
+    fn port_range_matching_and_non_all_never_matches_icmp() {
+        assert!(PortRange::ALL.is_all());
+        assert!(PortRange::ALL.contains(0));
+        assert!(PortRange::ALL.contains(u16::MAX));
+        let https = PortRange { lo: 443, hi: 443 };
+        assert!(!https.is_all());
+        assert!(https.contains(443));
+        assert!(!https.contains(80));
+
+        let mut policy = EgressPolicy::deny_all();
+        policy.cidr_rules.push(
+            CidrRule::allow(IpCidr::v4(Ipv4Addr::new(203, 0, 113, 0), 24))
+                .with_proto(CidrProto::Any)
+                .with_ports(PortRange { lo: 443, hi: 444 }),
+        );
+        let mut engine = SandboxPolicyEngine::new(policy);
+
+        let src = Ipv4Addr::new(198, 51, 100, 1);
+        let dst = Ipv4Addr::new(203, 0, 113, 9);
+
+        let tcp_443 = build_ipv4_tcp_packet(src, dst, 40000, 443, 1, 0, tcp_flags::SYN, 65535, &[]);
+        assert!(matches!(
+            engine.evaluate_egress(&parse_ip_packet(&tcp_443).unwrap(), tcp_443, 0),
+            EgressDecision::Allow(_)
+        ));
+
+        let udp_444 = crate::address::build_ipv4_udp_packet(src, dst, 40001, 444, b"hi");
+        assert!(matches!(
+            engine.evaluate_egress(&parse_ip_packet(&udp_444).unwrap(), udp_444, 0),
+            EgressDecision::Allow(_)
+        ));
+
+        let tcp_80 = build_ipv4_tcp_packet(src, dst, 40002, 80, 1, 0, tcp_flags::SYN, 65535, &[]);
+        assert_eq!(
+            engine.evaluate_egress(&parse_ip_packet(&tcp_80).unwrap(), tcp_80, 0),
+            EgressDecision::Deny(PolicyDropReason::CidrDenied)
+        );
+
+        let mut icmp = vec![0x45, 0, 0, 28, 0, 0, 0, 0, 64, IPPROTO_ICMP, 0, 0];
+        icmp.extend_from_slice(&src.octets());
+        icmp.extend_from_slice(&dst.octets());
+        icmp.extend_from_slice(&[8, 0, 0xf7, 0xfe, 0, 1, 0, 0]);
+        let sum = crate::address::ipv4_header_checksum(&icmp[..20]);
+        icmp[10..12].copy_from_slice(&sum.to_be_bytes());
+        assert_eq!(
+            engine.evaluate_egress(&parse_ip_packet(&icmp).unwrap(), icmp, 0),
+            EgressDecision::Deny(PolicyDropReason::CidrDenied)
+        );
+    }
+
+    #[test]
+    fn digest_changes_with_ports_and_preserves_v1_for_all_ports() {
+        let cidr = IpCidr::v4(Ipv4Addr::new(203, 0, 113, 0), 24);
+        let all_ports = EgressPolicy::allow_cidrs([cidr]);
+
+        // Recompute the exact pre-port v1 digest to assert backward compatibility.
+        let mut h = Sha256::new();
+        h.update(b"rvisor-egress-policy-v1");
+        h.update(&[0, 1, 1]);
+        h.update(&1u32.to_le_bytes());
+        h.update(&[1, 0, 4, 24]);
+        h.update(&Ipv4Addr::new(203, 0, 113, 0).octets());
+        h.update(&0u32.to_le_bytes());
+        assert_eq!(all_ports.digest(), h.finalize());
+
+        let mut p443 = EgressPolicy::deny_all();
+        p443.cidr_rules
+            .push(CidrRule::allow(cidr).with_ports(PortRange { lo: 443, hi: 443 }));
+        let mut p80 = EgressPolicy::deny_all();
+        p80.cidr_rules
+            .push(CidrRule::allow(cidr).with_ports(PortRange { lo: 80, hi: 80 }));
+
+        assert_ne!(all_ports.digest(), p443.digest());
+        assert_ne!(p443.digest(), p80.digest());
     }
 }
