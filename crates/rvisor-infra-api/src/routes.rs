@@ -2137,22 +2137,29 @@ pub(crate) fn execute_snapshot(
     if mode == SnapshotMode::Stop
         && q.state == JobState::Exited
         && q.exit.is_some_and(|e| e.reason == ExitReason::Moved)
-        && let Some(digest) = q.last_snapshot
     {
-        let tenant_id = q.create_request.map_or(DEFAULT_TENANT_ID, |r| r.tenant_id);
-        let manifest_ok = state
-            .backend
-            .manifest_owned(tenant_id, digest)
-            .map_err(SnapshotOpError::BackendUnavailable)?;
-        if manifest_ok {
-            return Ok(SnapshotOk {
-                manifest: BlobId::new(
-                    BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
-                    digest,
-                ),
-                captured_parts: SnapshotParts::FS_AND_MEMORY,
-            });
+        if let Some(digest) = q.last_snapshot
+            && q.last_snapshot_incarnation == q.incarnation
+        {
+            let tenant_id = q.create_request.map_or(DEFAULT_TENANT_ID, |r| r.tenant_id);
+            let manifest_ok = state
+                .backend
+                .manifest_owned(tenant_id, digest)
+                .map_err(SnapshotOpError::BackendUnavailable)?;
+            if manifest_ok {
+                return Ok(SnapshotOk {
+                    manifest: BlobId::new(
+                        BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
+                        digest,
+                    ),
+                    captured_parts: SnapshotParts::FS_AND_MEMORY,
+                });
+            }
         }
+        return Err(SnapshotOpError::StopNotRecorded(format!(
+            "sandbox {} is stopped, but the stop of this incarnation recorded no manifest",
+            format_job_id(job_id),
+        )));
     }
     let Some(placement) = q.placement else {
         return Err(SnapshotOpError::NotRunning(sandbox_state_str(
@@ -2204,6 +2211,28 @@ pub(crate) fn execute_snapshot(
     )
     .map_err(|e| SnapshotOpError::WorkerUnreachable(e.to_string()))?;
     if resp.status != SnapshotStatus::Committed {
+        if mode == SnapshotMode::Stop
+            && resp.status == SnapshotStatus::AlreadyExited
+            && resp.epoch == placement.epoch
+        {
+            let after = state
+                .backend
+                .query_job(job_id)
+                .map_err(SnapshotOpError::BackendUnavailable)?;
+            if after.found
+                && after.state.is_live()
+                && after.placement == Some(placement)
+                && let Some(digest) = after.last_snapshot
+                && after.last_snapshot_incarnation == after.incarnation
+            {
+                // A plain snapshot of this incarnation followed by the sandbox's own exit also matches; the next call after the exit is recorded answers 409 not_running.
+                return Err(SnapshotOpError::StopUnconfirmed(format!(
+                    "sandbox {} stopped at manifest {} but the log has not confirmed the stop",
+                    format_job_id(job_id),
+                    hex_string(&digest)
+                )));
+            }
+        }
         return Err(SnapshotOpError::Refused(resp.status, resp.message));
     }
     if resp.manifest.tag != BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index) {
@@ -2264,6 +2293,7 @@ pub(crate) fn execute_snapshot(
                         .exit
                         .is_some_and(|e| is_stop_exit_for_placement(e, placement))
                     && after.last_snapshot == Some(resp.manifest.digest)
+                    && after.last_snapshot_incarnation == after.incarnation
             });
             if !confirmed_on_read {
                 return Err(SnapshotOpError::StopUnconfirmed(format!(
