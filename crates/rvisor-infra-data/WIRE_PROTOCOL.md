@@ -1,4 +1,4 @@
-# `RVDT` v1 Binary Wire Protocol Specification
+# `RVDT` v2 Binary Wire Protocol Specification
 
 Shared contract between `rvisor-infra-data` (Rust server/client), `rvisor-worker-data` / `rvisor-warden-data`, and `python/src/rvisor/` (pure-Python stdlib binary client). Zero JSON.
 
@@ -7,7 +7,7 @@ Shared contract between `rvisor-infra-data` (Rust server/client), `rvisor-worker
 | Offset | Size | Type | Field | Description |
 |---:|---:|---|---|---|
 | 0 | 4 | `[u8; 4]` | `magic` | `*b"RVDT"` |
-| 4 | 2 | `u16` | `version` | `1` (`MIN_DATA_PROTO_VERSION = 1`, `DATA_PROTO_VERSION = 1`) |
+| 4 | 2 | `u16` | `version` | `2` (`MIN_DATA_PROTO_VERSION = 2`, `DATA_PROTO_VERSION = 2`) |
 | 6 | 2 | `u16` | `flags` | Bitflags (unknown bits rejected with `InvalidFrame`) |
 | 8 | 2 | `u16` | `opcode` | Operation code |
 | 10 | 2 | `u16` | `status` | `0` on requests; `StatusCode` on responses (`0 = Ok`) |
@@ -127,7 +127,7 @@ Requests refused after the WAL has failed (anything written once the server has 
 
 ### Queue (`0x02xx`)
 - `0x0201` `QueuePut`:
-  - Req: `object_id: u64, count: u32` + `count * bytes`
+  - Req: `object_id: u64, max_wait_ms: u64, count: u32` + `count * bytes` (`max_wait_ms == 0` means no limit; applies to every message in the batch)
   - Resp: `first_seq: u64, last_seq: u64, backlog: u64`
 - `0x0202` `QueueGet`:
   - Req: `object_id: u64, consumer_id: str, max_items: u32, wait_ms: u32, visibility_timeout_ms: u64` (`0` = queue default), `auto_ack: u8`
@@ -138,14 +138,17 @@ Requests refused after the WAL has failed (anything written once the server has 
 - `0x0204` `QueueNack`:
   - Req: `object_id: u64, count: u32` + `count * delivery_id: u64`
   - Resp: `requeued: u32`
-- `0x0205` `QueueStats`:
-  - Req: `object_id: u64`
-  - Resp: `queued: u64, in_flight: u64, total_enqueued: u64, total_acked: u64, total_redelivered: u64, single_reader: u8`
-  - Kept, with this layout, for clients built before `QueueStatsV2`. Clients parse responses to the last byte, so a field is never appended to an existing response; a response that grows gets a new opcode.
 - `0x0206` `QueueStatsV2`:
   - Req: `object_id: u64`
-  - Resp: the `QueueStats` response, then `oldest_queued_age_ms: opt_u64`
-  - `oldest_queued_age_ms` is how long the oldest queued message has been waiting. It is the signal the autoscaler sizes a function's pool from.
+  - Resp: `queued: u64, in_flight: u64, total_enqueued: u64, total_acked: u64, total_redelivered: u64, single_reader: u8, oldest_queued_age_ms: opt_u64, total_expired: u64`
+  - (`0x0205` `QueueStats` was removed in `RVDT` v2.)
+  - **Maximum wait (`max_wait_ms`):**
+    - When `QueuePut` commits with `max_wait_ms > 0`, the answering node converts it into an absolute expiry time on its own millisecond clock (`expire_at_ms = clock.now_ms() + max_wait_ms`, saturating; `0` = no limit). The absolute expiry time (not the relative wait) is written to the WAL record and to queue snapshots, so a restart or leader change does not restart a message's wait.
+    - **Waiting expiry:** an expired message (`expire_at_ms <= T` for the serving node's clock `T`, guarded monotonically against backwards clock steps) is never delivered by `QueueGet` on any path (single-reader fast path, auto-ack, or visibility leases), does not count in `queued`, the put response's `backlog`, or `oldest_queued_age_ms`, and is counted once in `total_expired`. Expiry is evaluated on demand on `QueueGet`, `QueueStatsV2`, `QueuePut`, and the periodic tick rather than relying on the tick alone.
+    - **In-flight messages:** a message already in flight when its wait runs out is not recalled — `QueueAck` still acks it. If it would be redelivered (via `QueueNack` or a visibility timeout) at or after `expire_at_ms`, it is dropped instead and counted in `total_expired`, not `total_redelivered`.
+    - **Clock:** expiry is judged by the current serving leader's millisecond clock, so a leader change can shift an expiry deadline by the clock skew between data nodes (the same model as Dict TTLs and session/lock leases).
+    - **Replication:** for WAL-tracked/replicated queues, the leader replicates drops in batched `WAL_CMD_QUEUE_EXPIRE_SEQS` records (from the periodic tick or piggybacked on a durable `QueuePut`, durable fast-path `QueueGet`, or durable `QueueAck`, without adding a WAL commit to non-durable or visibility-lease `QueueGet`). Correctness does not depend on when the drop record commits: if a leader dies before committing it, the new leader restores the message with its original `expire_at_ms`, finds it expired, and drops and counts it once. Each node maintains a single monotonic `total_expired` counter incremented once when a message expires locally (plus a pending set for WAL-tracked queues awaiting `WAL_CMD_QUEUE_EXPIRE_SEQS` commit); replaying `WAL_CMD_QUEUE_EXPIRE_SEQS` removes and counts each live message, deduplicates sequences already expired locally in the pending set, and ignores unknown sequences (so on a queue that mixes durable and non-durable puts, a `WAL_CMD_QUEUE_EXPIRE_SEQS` record naming a sequence whose put was never written to the WAL is harmless on replay). Followers answering `QueueStatsV2` under `FLAG_STALE_OK` reap locally against their own clock without proposing to Raft (so their `queued` and `total_expired` reflect their applied log state and local clock, subject to replication lag, follower clock skew, and leader-only `in_flight` state).
+  - `oldest_queued_age_ms` is how long the oldest live queued message has been waiting. It is the signal the autoscaler sizes a function's pool from.
     - **Absent** when `queued == 0`: the queue is empty, or every message is in flight.
     - **A message's wait** starts when its `QueuePut` is applied on the answering node (the node reads its clock under the queue's lock, so put times follow queue order) and does not start again on redelivery: a message returned by `QueueNack` or by its visibility timeout has waited since it was first put, its time in flight included.
     - **Never-delivered messages** are delivered in put order, so the oldest of them is the first. With `single_reader` or `auto_ack` a message leaves the queue when it is delivered, so these are the only kind.
@@ -237,11 +240,11 @@ Replication within a region runs on `rvisor_infra_log::raft` over its own `RVRF`
 
 - Mutating opcodes (`OpenSession`, `SessionOpenFenced`, `HeartbeatSession`, `CloseSession`, `CreateOrOpenObject`, `DeleteObject`, `RingAppend`, `QueuePut`, `QueueGet`, `QueueAck`, `QueueNack`, `DictPut`, `DictDelete`, `DictCas`, `DictTx`, `DictClear`, `CounterAdd`, `CounterSet`, `CounterCas`, `LockAcquire`, `LockRelease`, `LockRenew`, `FutureResolve`, `FutureSubscribe`, `FutureAckNotification`) succeed only on the leader and are acknowledged after the entry is committed by a majority, with or without `FLAG_DURABLE`. The exception is queue delivery state: an un-acked `QueueGet` delivery and `QueueNack` stay on the leader, so after a failover un-acked messages are ready again (at-least-once).
 - Sessions are replicated. Each `HeartbeatSession` costs one quorum commit, and a heartbeat never shortens the current expiry. An ephemeral object is committed when it is created. It stays attached to its session across a failover, and the current leader reaps it when the session closes or lapses. Only a leader that has synced its term runs the reaper.
-- Session expiry, standalone ephemeral TTLs and lock TTLs are absolute times on the wall clock of the leader that wrote them, and are compared against the current leader's wall clock. Clock skew between members shifts every deadline by that skew after a failover.
+- Session expiry, standalone ephemeral TTLs, lock TTLs, and queue message `expire_at_ms` deadlines are absolute times on the wall clock of the leader that wrote them, and are compared against the current leader's wall clock. Clock skew between members shifts every deadline by that skew after a failover.
 - A `QueueGet` that hands out a delivery confirms leadership with a `ReadIndex` round before replying. If the round fails, the delivery is released straight away rather than at its visibility timeout.
 - A message's put time, which `QueueStatsV2` measures `oldest_queued_age_ms` from, is like delivery state: it stays on the node. A leader stamps a message when the put commits. A member that takes over builds its queues from the committed log and stamps every message with its own clock at that moment, so after a failover the age starts again from zero and under-reports until the messages queued before it are gone. A follower serving `QueueStatsV2` under `FLAG_STALE_OK` restamps every message whenever it resyncs, so its age is about zero under a steady put stream: read the age from the leader without `FLAG_STALE_OK`.
-- Versions: every member of a Raft group must run the same build. An older member cannot apply entries it does not know and diverges silently, so upgrade the whole group together. Snapshots (`RVDS` v2) and local WAL files (`RVDW` v2) are read by this build at v1 or v2. A v1 WAL is upgraded in place when opened, and older builds then reject it with "unsupported WAL version".
-- Reads (`ListObjects`, `RingFetch`, `RingSeek`, `RingStats`, `QueueStats`, `QueueStatsV2`, `DictGet`, `DictKeys`, `DictLen`, `CounterGet`, `LockCheck`, `FutureAwait`) are served by the leader after a `ReadIndex` round confirms it still leads, so a deposed leader cannot answer them. Each read runs its own round (sharing one was measured slower, `BENCHMARKS.md`). The first request after a leader takes over a term also resyncs from the committed state. With `FLAG_STALE_OK` the leader skips the `ReadIndex` round, and a follower serves the read from its local applied state; either may then be stale.
+- Versions: every member of a Raft group must run the same build. An older member cannot apply entries it does not know and diverges silently, so upgrade the whole group together. Wire protocol (`RVDT` v2), snapshots (`RVDS` v3), and local WAL files (`RVDW` v3) accept only their current versions and reject older versions (`RVDT` v1 is refused at `Hello`, `RVDS` v1/v2 snapshots and `RVDW` v1/v2 WAL files are rejected on open/restore, and retired WAL command `4` is refused as an unknown command).
+- Reads (`ListObjects`, `RingFetch`, `RingSeek`, `RingStats`, `QueueStatsV2`, `DictGet`, `DictKeys`, `DictLen`, `CounterGet`, `LockCheck`, `FutureAwait`) are served by the leader after a `ReadIndex` round confirms it still leads, so a deposed leader cannot answer them. Each read runs its own round (sharing one was measured slower, `BENCHMARKS.md`). The first request after a leader takes over a term also resyncs from the committed state. With `FLAG_STALE_OK` the leader skips the `ReadIndex` round, and a follower serves the read from its local applied state; either may then be stale.
 - Some mutating requests are answered without proposing anything, because the answer comes from local state. Examples: a `DictCas` or `CounterCas` mismatch, `LockContended`, a counter bound rejection, opening an existing object, an unknown session. Such an answer is sent only after a `ReadIndex` round confirms leadership. If that round fails, the client gets `NotLeader` or `Timeout` instead.
 - A follower answers those mutating opcodes, and those reads without `FLAG_STALE_OK`, with `NotLeader`; other opcodes are not leader-checked. `leader_addr` is the leader's client address as configured through `--raft-peer <id>=<raft>,<client>`, empty while no leader is known, or `node-<id>` when the leader's client address was not configured. The request was not applied, so a client may resend it to `leader_addr`.
 - A `NotLeader` is a clean rejection. Any failure of a proposal after it reached Raft is reported as `Timeout`, because it may still commit. A dropped connection or `Timeout` after a non-idempotent request (`CounterAdd`, `RingAppend`, `QueuePut`, `LockAcquire`, ...) was sent is ambiguous: the write may have committed. Clients must not resend such a request blindly (section 3).
@@ -252,7 +255,7 @@ Replication within a region runs on `rvisor_infra_log::raft` over its own `RVRF`
 
 ## 7. `RVRP` v2 mapping (`src/rpc.rs`, not served by the binary yet)
 
-`DataRpcServer` serves the same payloads over `rvisor_rpc::RvrpServer`; the binary still speaks `RVDT` v1 (see `BENCHMARKS.md`, decision 4 of `docs/roadmap/data.md`).
+`DataRpcServer` serves the same payloads over `rvisor_rpc::RvrpServer`; the binary still speaks `RVDT` v2 (see `BENCHMARKS.md`, decision 4 of `docs/roadmap/data.md`).
 
 - Transport: `RVRP` v2 `HELLO` handshake, then one unary call per stream: `OPEN | FLAG_HALF_CLOSE | FLAG_NO_META` carrying the request payload of section 5, answered by `DATA | FLAG_END_STREAM` (status `0`) carrying the response payload, or `END_STREAM` with an error.
 - Method id: `0x1000 | opcode` (`rvisor_rpc::data_method_id`).

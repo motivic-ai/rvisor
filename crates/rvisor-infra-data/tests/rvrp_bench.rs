@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! Same-run comparison of the data service over its own `RVDT` v1 server and over
+//! Same-run comparison of the data service over its own `RVDT` v2 server and over
 //! `rvisor_rpc::RvrpServer` (`RVRP` v2) for the hot operations.
 //!
 //! Both servers run in this process over identical fresh `DataService`s; both clients are the
@@ -626,7 +626,7 @@ fn rvdt_vs_rvrp_same_run() {
         .filter(|c| c.0.contains(only.as_str()))
         .collect();
     let mut rates = vec![Vec::<[f64; PROTOS]>::new(); selected.len()];
-    println!("=== rvisor-infra-data: RVDT v1 DataServer vs RVRP v2 RvrpServer (same run) ===");
+    println!("=== rvisor-infra-data: RVDT v2 DataServer vs RVRP v2 RvrpServer (same run) ===");
     println!("commit: {}", checkout_commit());
     for trial in 0..trials {
         println!("--- trial {}/{trials} ---", trial + 1);
