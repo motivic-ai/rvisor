@@ -2,7 +2,7 @@
 
 The Linux CI matrix uses native Ubuntu 24.04 Modal VMs by default while the repository coordinator is available. A supervisor with a Modal profile and a GitHub session with repository runner administration, Actions read, Variables read, and Pull requests read creates a just-in-time runner for each queued matrix job. Only its single-use GitHub configuration enters the VM. The supervisor keeps the credentials that can register runners. Run one supervisor per repository from a trusted checkout outside the build VMs. Publishing its heartbeat requires repository Actions-variable write access.
 
-Prepare fresh filesystem snapshots from a trusted checkout before the first job. They contain the Actions runner, the checked-in Rust toolchain, both musl targets, and cargo-nextest. Each job restores a clean snapshot. Each VM requests two physical cores and 4 GiB, can burst to 12 cores and 32 GiB, and expires after 45 minutes. The x86 job requests the performance-sensitive pool. The arm64 job requests a native Arm image in the standard pool.
+Prepare fresh filesystem snapshots from a trusted checkout before the first job. They contain the Actions runner, the checked-in Rust toolchain, both musl targets, and cargo-nextest. Each job restores a clean snapshot. Each VM requests two physical cores and 16 GiB, can burst to 12 cores and 32 GiB, and expires after 45 minutes. The x86 job requests the performance-sensitive pool. The arm64 job requests a native Arm image in the standard pool.
 
 ```sh
 uv run .github/modal/runners.py prepare --images ~/.config/rvisor-ci/images.json
