@@ -893,7 +893,11 @@ impl DataService {
             let stale_ok = (flags & FLAG_STALE_OK) != 0;
             let is_cacheable_read = matches!(
                 opcode,
-                Opcode::DictGet | Opcode::DictKeys | Opcode::DictLen | Opcode::CounterGet
+                Opcode::DictGet
+                    | Opcode::DictKeys
+                    | Opcode::DictScan
+                    | Opcode::DictLen
+                    | Opcode::CounterGet
             );
             if !(stale_ok && is_cacheable_read) {
                 return true;
@@ -1988,6 +1992,7 @@ impl DataService {
             }
             Opcode::DictCas => self.handle_dict_cas(caller, flags, durable_flag, &req_payload, out),
             Opcode::DictKeys => self.handle_dict_keys(caller, flags, stale_ok, &req_payload, out),
+            Opcode::DictScan => self.handle_dict_scan(caller, flags, stale_ok, &req_payload, out),
             Opcode::DictTx => self.handle_dict_tx(caller, flags, durable_flag, &req_payload, out),
             Opcode::DictLen => self.handle_dict_len(caller, flags, stale_ok, &req_payload, out),
             Opcode::DictClear => {
@@ -4529,6 +4534,35 @@ impl DataService {
         Ok(())
     }
 
+    fn handle_dict_scan(
+        &self,
+        caller: Caller,
+        flags: u16,
+        stale_ok: bool,
+        payload: &[u8],
+        out: &mut BinWriter,
+    ) -> Result<(), DataError> {
+        let mut r = BinReader::new(payload);
+        let object_id = r.read_u64()?;
+        let prefix = r.read_bytes_slice()?;
+        let after_key = r.read_opt_bytes_slice()?;
+        let limit = r.read_u32()?;
+        let preview_bytes = r.read_u32()?;
+        r.finish()?;
+
+        let entry =
+            self.lookup_object_kind(caller, object_id, ObjectKind::Dict, Opcode::DictScan)?;
+        if entry.is_remote_global(&self.cfg.region_name) && !stale_ok {
+            let resp = self.forward_object_op(&entry, Opcode::DictScan, flags, payload)?;
+            out.write_raw(&resp);
+            return Ok(());
+        }
+        let PrimitiveBody::Dict(ref dict) = entry.body else {
+            unreachable!();
+        };
+        dict.scan_into_writer(prefix, after_key, limit, preview_bytes, &self.spiller, out)
+    }
+
     fn handle_dict_tx(
         &self,
         caller: Caller,
@@ -6580,6 +6614,7 @@ const fn is_replicated_read_opcode(opcode: Opcode) -> bool {
             | Opcode::QueueStatsV2
             | Opcode::DictGet
             | Opcode::DictKeys
+            | Opcode::DictScan
             | Opcode::DictLen
             | Opcode::CounterGet
             | Opcode::LockCheck

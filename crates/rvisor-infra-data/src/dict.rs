@@ -1,7 +1,8 @@
 //! High-throughput `Dict` primitive with per-object `RwLock`, zero-dependency fast keyed hashing,
 //! optimistic concurrency transactions (`DictTx`), CAS, and LWW-Element-Map CRDT cross-region merge.
 
-use std::collections::{HashMap, HashSet};
+use std::cmp::Ordering;
+use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::sync::RwLock;
 
 use rvisor_blob::BlobId;
@@ -10,7 +11,7 @@ use crate::catalog::{BlobSpiller, StoredValue};
 use crate::error::DataError;
 use crate::proto::{
     BinReader, BinWriter, Consistency, DictCasResp, DictDeltaEntry, DictKeysResp, DictTxWrite,
-    MAX_DATA_FRAME_LEN,
+    MAX_DATA_FRAME_LEN, MAX_DICT_SCAN_LIMIT, MAX_DICT_SCAN_PREVIEW_BYTES,
 };
 use crate::util::FastBuildHasher;
 
@@ -39,6 +40,34 @@ struct DictEntry {
     hlc_ms: u64,
     logical: u32,
     region_id: u32,
+}
+
+struct ScanCandidate<'a> {
+    key: &'a [u8],
+    entry: &'a DictEntry,
+}
+
+impl Eq for ScanCandidate<'_> {}
+
+impl PartialEq for ScanCandidate<'_> {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.key == other.key
+    }
+}
+
+impl Ord for ScanCandidate<'_> {
+    #[inline]
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.key.cmp(other.key)
+    }
+}
+
+impl PartialOrd for ScanCandidate<'_> {
+    #[inline]
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
 }
 
 impl DictEntry {
@@ -554,6 +583,163 @@ impl DictObject {
             total_len,
             keys,
         }
+    }
+
+    /// Key-cursor paginated scan over live entries matching `prefix` strictly above `after_key`,
+    /// ascending in byte order. Performs one pass over the hash map under the read lock using a
+    /// bounded max-heap of size `limit`, copies the selected page under the lock, and resolves any
+    /// spilled preview ranges after releasing the read lock.
+    pub fn scan_into_writer(
+        &self,
+        prefix: &[u8],
+        after_key: Option<&[u8]>,
+        limit: u32,
+        preview_bytes: u32,
+        spiller: &BlobSpiller,
+        out: &mut BinWriter,
+    ) -> Result<(), DataError> {
+        let lim = if limit == 0 {
+            MAX_DICT_SCAN_LIMIT
+        } else {
+            limit.min(MAX_DICT_SCAN_LIMIT)
+        } as usize;
+        let preview_cap = preview_bytes.min(MAX_DICT_SCAN_PREVIEW_BYTES) as usize;
+        let max_frame = MAX_DATA_FRAME_LEN as usize;
+
+        struct DeferredScanPage {
+            done: bool,
+            dict_version: u64,
+            live_len: u64,
+            entries: Vec<(Vec<u8>, u64, StoredValue)>,
+        }
+
+        let deferred: Option<DeferredScanPage>;
+        {
+            let g = self.inner.read().unwrap_or_else(|e| e.into_inner());
+            let dict_version = g.version;
+            let live_len = g.live_len;
+
+            let mut heap: BinaryHeap<ScanCandidate<'_>> = BinaryHeap::with_capacity(lim);
+            let mut has_more = false;
+            for (k, entry) in &g.entries {
+                if entry.value.is_none() {
+                    continue;
+                }
+                let k_slice = k.as_slice();
+                if !k_slice.starts_with(prefix) {
+                    continue;
+                }
+                if let Some(after) = after_key
+                    && k_slice <= after
+                {
+                    continue;
+                }
+                if heap.len() < lim {
+                    heap.push(ScanCandidate {
+                        key: k_slice,
+                        entry,
+                    });
+                } else {
+                    has_more = true;
+                    if let Some(top) = heap.peek()
+                        && k_slice < top.key
+                    {
+                        *heap.peek_mut().expect("heap is non-empty") = ScanCandidate {
+                            key: k_slice,
+                            entry,
+                        };
+                    }
+                }
+            }
+
+            let selected = heap.into_sorted_vec();
+            // Response header: done(1) + dict_version(8) + live_len(8) + count(4) = 21 bytes.
+            let mut wire_bytes = 21usize;
+            let mut take_count = 0usize;
+            let mut any_spilled_preview = false;
+            for cand in &selected {
+                let val = cand
+                    .entry
+                    .value
+                    .as_ref()
+                    .expect("scan filtered to live entries");
+                let preview_len = preview_cap.min(val.byte_len());
+                // Entry: key_len(4) + key + version(8) + value_len(8) + preview_len(4) + preview.
+                let entry_wire = 24usize
+                    .saturating_add(cand.key.len())
+                    .saturating_add(preview_len);
+                if wire_bytes.saturating_add(entry_wire) > max_frame {
+                    if take_count == 0 {
+                        return Err(DataError::InvalidFrame(format!(
+                            "DictScan entry exceeds max frame size {MAX_DATA_FRAME_LEN}"
+                        )));
+                    }
+                    has_more = true;
+                    break;
+                }
+                wire_bytes += entry_wire;
+                take_count += 1;
+                if preview_len > 0 && val.is_spilled() {
+                    any_spilled_preview = true;
+                }
+            }
+
+            let done = !has_more;
+            if !any_spilled_preview {
+                out.reserve(wire_bytes);
+                out.write_u8(u8::from(done));
+                out.write_u64(dict_version);
+                out.write_u64(live_len);
+                out.write_u32(take_count as u32);
+                for cand in &selected[..take_count] {
+                    let val = cand
+                        .entry
+                        .value
+                        .as_ref()
+                        .expect("scan filtered to live entries");
+                    out.write_bytes(cand.key);
+                    out.write_u64(cand.entry.version);
+                    out.write_u64(val.byte_len() as u64);
+                    let take = preview_cap.min(val.byte_len());
+                    if take == 0 {
+                        out.write_bytes(&[]);
+                    } else if let Some(slice) = val.as_inline_slice() {
+                        out.write_bytes(&slice[..take]);
+                    }
+                }
+                return Ok(());
+            }
+
+            let mut snap = Vec::with_capacity(take_count);
+            for cand in &selected[..take_count] {
+                let val = cand
+                    .entry
+                    .value
+                    .as_ref()
+                    .expect("scan filtered to live entries");
+                snap.push((cand.key.to_vec(), cand.entry.version, val.clone()));
+            }
+            deferred = Some(DeferredScanPage {
+                done,
+                dict_version,
+                live_len,
+                entries: snap,
+            });
+        }
+
+        if let Some(page) = deferred {
+            out.write_u8(u8::from(page.done));
+            out.write_u64(page.dict_version);
+            out.write_u64(page.live_len);
+            out.write_u32(page.entries.len() as u32);
+            for (key, version, val) in page.entries {
+                out.write_bytes(&key);
+                out.write_u64(version);
+                out.write_u64(val.byte_len() as u64);
+                spiller.write_preview_bytes(&val, preview_cap, out)?;
+            }
+        }
+        Ok(())
     }
 
     pub fn len(&self) -> u64 {
