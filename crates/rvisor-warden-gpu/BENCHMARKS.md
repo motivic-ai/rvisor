@@ -10064,7 +10064,9 @@ Distinct calls per recording: `nvidia-smi` 58, `nvidia-smi-q` 98, `nvidia-smi-cs
 
 The two the proxy denies where gVisor allows are deliberate and were already named: `NV_ESC_NUMA_INFO` (host NUMA
 topology) and `NV2080_CTRL_CMD_GPU_GET_PIDS` (other processes on the card). `UVM_PAGEABLE_MEM_ACCESS_ON_GPU` was
-already denied by capability. The other 15 are the ones that had no name:
+already denied by capability. The `issued by` column lists the native recordings; 14 of the 18 were also issued by
+the same programs under `runsc` (all but `AMPERE_SMC_MONITOR_SESSION`, the two `NV90E7` controls and
+`UVM_PAGEABLE_MEM_ACCESS_ON_GPU`). The other 15 are the ones that had no name:
 
 - **All 15 stay denied for a compute sandbox, and gVisor denies all 15 too.** 14 are in gVisor's table only under
   `graphics` (one under `fabric-imex|graphics`), and the class `AMPERE_SMC_MONITOR_SESSION` is in neither table. The
@@ -10101,16 +10103,21 @@ run four times against it (`lock`, `checkpoint`, `restore`, `unlock`).
   The proxy handles all 7, gVisor allows all 7, and none carries a process id.
 - **How the caller reaches the target** was read from `strace -f` by the implementer and again by the independent
   reviewer, outside this script: it lists `/proc/<pid>/task`, reads each thread's `comm` to find CUDA's control thread,
-  opens two of the target's anonymous pipes through `/proc/<pid>/fd/<n>`, and exchanges messages over them.
+  opens two of the target's anonymous pipes through `/proc/<pid>/fd/<n>`, and exchanges messages over them. While
+  initialising CUDA it also binds an abstract Unix socket named after its own process id and probes
+  `/run/nvidia-mps/control` and `/tmp/nvidia-mps/control`.
 
 ### What Is Decided vs Open
 
 - **Decided: the 15 calls stay denied, each by name and with its reason in the code.** The gVisor split, which the
   record above could not print, shows no call that gVisor allows a compute sandbox and the proxy refuses, other than
   the two refused on purpose.
-- **Decided: a checkpoint needs no new rule in the proxy.** Every call either side makes is already handled or already
-  denied for a stated reason, and no call names another process. A caller inside a sandbox is confined by that
-  sandbox's process table and procfs, which is the kernel's to enforce.
+- **Decided: the standard `cuda-checkpoint` cycle (no Custom Storage) needs no new rule in the proxy.** Every call
+  either side makes that the audit could judge is already handled or already denied for a stated reason, and no call
+  names another process. 4 distinct calls in the two recordings are among those the audit cannot judge; `cuda_plain`
+  issues the same 4. A caller inside a sandbox reaches its target through that sandbox's process table and procfs; it
+  also binds an abstract Unix socket and probes the MPS control socket paths, so its confinement rests on the
+  sandbox's network and mount namespaces as well. All of that is the kernel's to enforce, not the proxy's.
 - **Open: the same recording inside `rvisor-warden`.** This cycle ran natively. Whether the rvisor kernel's procfs
   serves what the caller needs (`task/<tid>/comm`, opening another process's pipe through `/proc/<pid>/fd/<n>`) has
   been read in the code but not run.
@@ -10126,8 +10133,8 @@ run four times against it (`lock`, `checkpoint`, `restore`, `unlock`).
 <details>
 <summary>Raw output of the run (click to expand)</summary>
 
-Verbatim, except that absolute paths under the invoking user's private toolchain directory are replaced by `$CUDA_HOME`,
-`$RUNSC` and `$TOOLS`. `nvidia-smi -q` identity fields are redacted by the script.
+Verbatim, except that absolute paths under the invoking user's private toolchain directory are replaced by `$CUDA_HOME`
+and `$RUNSC`.
 
 ```text
 
