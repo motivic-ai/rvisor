@@ -70,6 +70,21 @@ pub trait GuestMm: Send + Sync {
         Err(MmError::Unsupported)
     }
 
+    /// Total mapped virtual bytes across all user VMAs (Linux `mm->total_vm`).
+    fn total_vm(&self, _as_handle: Handle<AddressSpace>) -> Result<u64, MmError> {
+        Err(MmError::Unsupported)
+    }
+
+    /// Bytes currently mapped in `[start, end)` (for `MAP_FIXED` replacement accounting).
+    fn mapped_bytes_in_range(
+        &self,
+        _as_handle: Handle<AddressSpace>,
+        _start: u64,
+        _end: u64,
+    ) -> Result<u64, MmError> {
+        Err(MmError::Unsupported)
+    }
+
     /// Linux anonymous `mmap(2)` accepting raw `PROT_*` and `MAP_*` bits.
     fn mmap_anonymous_abi(
         &self,
@@ -349,6 +364,21 @@ impl<P: Platform> GuestMm for MmManager<P> {
     #[inline]
     fn data_vm(&self, as_handle: Handle<AddressSpace>) -> Result<u64, MmError> {
         MmManager::data_vm(self, as_handle)
+    }
+
+    #[inline]
+    fn total_vm(&self, as_handle: Handle<AddressSpace>) -> Result<u64, MmError> {
+        MmManager::total_vm(self, as_handle)
+    }
+
+    #[inline]
+    fn mapped_bytes_in_range(
+        &self,
+        as_handle: Handle<AddressSpace>,
+        start: u64,
+        end: u64,
+    ) -> Result<u64, MmError> {
+        MmManager::mapped_bytes_in_range(self, as_handle, start, end)
     }
 
     #[inline]
