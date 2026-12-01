@@ -13,7 +13,7 @@ use std::fs;
 use std::path::Path;
 use std::sync::Arc;
 
-use rvisor_blob::{BlobClass, BlobId, BlobStore};
+use rvisor_blob::{BlobClass, BlobId, BlobStore, ColdBootOptions};
 use rvisor_image::{ImageError, ImageInodeId, ImageReader, InodeKind};
 
 use crate::error::WardenError;
@@ -39,16 +39,46 @@ pub struct ResolvedColdBoot {
     pub tty: bool,
 }
 
+/// The [`ColdBootOptions`] this warden applies; every other option that is set is refused.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct SpecOptions {
+    /// Working directory of the entry program, replacing the image's.
+    pub cwd: Option<String>,
+    /// Export the root as a new image when the guest exits with status 0.
+    pub export_root: bool,
+}
+
 /// Load and hash-verify `spec_blob` from `store`, resolve `spec.image` (supporting both
 /// raw ELF `BlobClass::Data` and `IndexKind::ImageIndex` `RVIM` images), and return the
-/// executable ELF bytes, `argv`, `envp`, and `execfn`.
+/// executable ELF bytes, `argv`, `envp`, and `execfn`, with the options the launch applies.
 pub fn resolve_cold_boot_from_store(
     store: &Arc<dyn BlobStore>,
     spec_blob: &BlobId,
-) -> Result<ResolvedColdBoot, WardenError> {
+) -> Result<(ResolvedColdBoot, SpecOptions), WardenError> {
     let spec = store.get_cold_boot_spec(spec_blob)?;
+    let ColdBootOptions {
+        cwd,
+        user,
+        export_root,
+        net_policy,
+        volume_mounts,
+    } = spec.options;
+    let refused: Vec<&str> = [
+        (user.is_some(), "user"),
+        (net_policy.is_some(), "net_policy"),
+        (!volume_mounts.is_empty(), "volume_mounts"),
+    ]
+    .into_iter()
+    .filter_map(|(set, name)| set.then_some(name))
+    .collect();
+    if !refused.is_empty() {
+        return Err(WardenError::ImageResolve(format!(
+            "cold-boot spec sets options this warden cannot apply: {}",
+            refused.join(", ")
+        )));
+    }
 
-    match spec.image.tag.class() {
+    let boot = match spec.image.tag.class() {
         BlobClass::Data => {
             let elf_bytes = store.get_verified(&spec.image)?;
             if elf_bytes.is_empty() {
@@ -63,21 +93,28 @@ pub fn resolve_cold_boot_from_store(
             };
             let envp: Vec<Vec<u8>> = spec.env.iter().map(|s| s.as_bytes().to_vec()).collect();
             let execfn = argv[0].clone();
-            Ok(ResolvedColdBoot {
+            ResolvedColdBoot {
                 elf_bytes,
                 argv,
                 envp,
                 execfn,
                 rootfs: None,
                 tty: spec.tty,
-            })
+            }
         }
         BlobClass::Index => {
-            let mut resolved = resolve_image_boot(store, &spec.image, spec.argv, &spec.env)?;
+            let mut resolved = resolve_image_boot_with_cwd(
+                store,
+                &spec.image,
+                spec.argv,
+                &spec.env,
+                cwd.as_deref(),
+            )?;
             resolved.tty = spec.tty;
-            Ok(resolved)
+            resolved
         }
-    }
+    };
+    Ok((boot, SpecOptions { cwd, export_root }))
 }
 
 /// Resolve the entry program of `RVIM` image `image_id` (`argv`, or the image `entrypoint` +
@@ -323,7 +360,7 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    use rvisor_blob::{ColdBootSpec, LocalDirStore};
+    use rvisor_blob::{ColdBootOptions, ColdBootSpec, LocalDirStore, VolumeMountSpec};
     use rvisor_image::{ImageConfig, IngestOptions, ingest_single_binary};
 
     use super::*;
@@ -361,10 +398,11 @@ mod tests {
             argv: vec!["/bin/spinloop".into(), "--flag".into()],
             env: vec!["A=1".into()],
             tty: true,
+            options: Default::default(),
         };
         let (spec_id, _) = store.put_cold_boot_spec(&spec).unwrap();
 
-        let resolved = resolve_cold_boot_from_store(&store, &spec_id).unwrap();
+        let (resolved, _) = resolve_cold_boot_from_store(&store, &spec_id).unwrap();
         assert_eq!(resolved.elf_bytes, elf_payload);
         assert_eq!(
             resolved.argv,
@@ -373,6 +411,42 @@ mod tests {
         assert_eq!(resolved.envp, vec![b"A=1".to_vec()]);
         assert_eq!(resolved.execfn, b"/bin/spinloop".to_vec());
         assert!(resolved.tty);
+    }
+
+    #[test]
+    fn refuses_a_spec_that_sets_options() {
+        let tmp = TempDir::new("options");
+        let store: Arc<dyn BlobStore> = Arc::new(LocalDirStore::open(&tmp.0).unwrap());
+
+        let (elf_id, _) = store.put_data(b"\x7fELF-raw-payload").unwrap();
+        let spec = ColdBootSpec {
+            image: elf_id,
+            argv: vec!["/bin/spinloop".into()],
+            env: Vec::new(),
+            tty: false,
+            options: ColdBootOptions {
+                cwd: Some("/work".into()),
+                user: Some("1000".into()),
+                net_policy: Some(vec![1]),
+                volume_mounts: vec![VolumeMountSpec {
+                    volume_id: 7,
+                    path: "/data".into(),
+                    read_only: false,
+                }],
+                ..Default::default()
+            },
+        };
+        let (spec_id, _) = store.put_cold_boot_spec(&spec).unwrap();
+
+        let Err(WardenError::ImageResolve(message)) =
+            resolve_cold_boot_from_store(&store, &spec_id)
+        else {
+            panic!("a spec with options must be refused");
+        };
+        assert!(
+            message.ends_with("cannot apply: user, net_policy, volume_mounts"),
+            "{message}"
+        );
     }
 
     #[test]
@@ -403,9 +477,10 @@ mod tests {
             argv: vec![],
             env: vec!["FOO=from_spec".into(), "BAR=2".into()],
             tty: true,
+            options: Default::default(),
         };
         let (spec_default_id, _) = store.put_cold_boot_spec(&spec_default).unwrap();
-        let resolved_default = resolve_cold_boot_from_store(&store, &spec_default_id).unwrap();
+        let (resolved_default, _) = resolve_cold_boot_from_store(&store, &spec_default_id).unwrap();
         assert!(resolved_default.elf_bytes.is_empty());
         assert!(resolved_default.rootfs.is_some());
         assert!(resolved_default.tty);
@@ -429,12 +504,40 @@ mod tests {
             argv: vec!["app".into(), "arg1".into()],
             env: vec![],
             tty: false,
+            options: Default::default(),
         };
         let (spec_bare_id, _) = store.put_cold_boot_spec(&spec_bare).unwrap();
-        let resolved_bare = resolve_cold_boot_from_store(&store, &spec_bare_id).unwrap();
+        let (resolved_bare, _) = resolve_cold_boot_from_store(&store, &spec_bare_id).unwrap();
         assert!(resolved_bare.rootfs.is_some());
         assert_eq!(resolved_bare.argv, vec![b"app".to_vec(), b"arg1".to_vec()]);
         assert_eq!(resolved_bare.execfn, b"/usr/bin/app".to_vec());
+
+        // 2b. `cwd` and `export_root` are applied: a relative argv[0] resolves against `cwd`.
+        let spec_cwd = |cwd: Option<&str>| ColdBootSpec {
+            image: ingested.image_id,
+            argv: vec!["./app".into()],
+            env: vec![],
+            tty: false,
+            options: ColdBootOptions {
+                cwd: cwd.map(str::to_owned),
+                export_root: true,
+                ..Default::default()
+            },
+        };
+        let (spec_cwd_id, _) = store
+            .put_cold_boot_spec(&spec_cwd(Some("/usr/bin")))
+            .unwrap();
+        let (resolved_cwd, options) = resolve_cold_boot_from_store(&store, &spec_cwd_id).unwrap();
+        assert!(resolved_cwd.execfn.ends_with(b"app"));
+        assert_eq!(
+            options,
+            SpecOptions {
+                cwd: Some("/usr/bin".into()),
+                export_root: true,
+            }
+        );
+        let (spec_no_cwd_id, _) = store.put_cold_boot_spec(&spec_cwd(None)).unwrap();
+        assert!(resolve_cold_boot_from_store(&store, &spec_no_cwd_id).is_err());
 
         // 3. Nonexistent path inside image returns ImageResolve error.
         let spec_missing = ColdBootSpec {
@@ -442,6 +545,7 @@ mod tests {
             argv: vec!["/bin/does-not-exist".into()],
             env: vec![],
             tty: false,
+            options: Default::default(),
         };
         let (spec_missing_id, _) = store.put_cold_boot_spec(&spec_missing).unwrap();
         let err = resolve_cold_boot_from_store(&store, &spec_missing_id).unwrap_err();
@@ -474,9 +578,10 @@ mod tests {
             argv: vec!["app".into()],
             env: vec!["PATH=/usr/bin/app:bin".into(), "DUP=override".into()],
             tty: false,
+            options: Default::default(),
         };
         let (spec_rel_id, _) = store.put_cold_boot_spec(&spec_rel).unwrap();
-        let resolved_rel = resolve_cold_boot_from_store(&store, &spec_rel_id).unwrap();
+        let (resolved_rel, _) = resolve_cold_boot_from_store(&store, &spec_rel_id).unwrap();
         assert_eq!(resolved_rel.execfn, b"/usr/bin/app".to_vec());
         assert_eq!(
             resolved_rel.envp,

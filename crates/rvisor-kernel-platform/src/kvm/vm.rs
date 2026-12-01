@@ -246,6 +246,22 @@ impl Vm {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    pub(super) fn contains_ram_range(&self, guest_addr: u64, len: u64) -> bool {
+        if len == 0 {
+            return false;
+        }
+        let Some(end) = guest_addr.checked_add(len) else {
+            return false;
+        };
+        let state = self.lock_ram_slots();
+        state.slots.values().any(|entry| {
+            let Some(slot_end) = entry.guest_addr.checked_add(entry.mapping.len()) else {
+                return false;
+            };
+            guest_addr >= entry.guest_addr && end <= slot_end
+        })
+    }
+
     pub(super) fn set_slot_dirty_logging(
         &self,
         slot: u32,
@@ -278,6 +294,24 @@ impl Vm {
     // was counted.
     pub(super) fn reset_dirty_rings(&self) -> Result<usize, PlatformError> {
         reset_dirty_rings(self.fd.as_raw_fd()).map_err(errno_to_platform_error)
+    }
+
+    /// Enables VM capability `cap` via `KVM_ENABLE_CAP`.
+    #[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
+    pub(super) fn enable_cap(&self, cap: u32, args: [u64; 4]) -> Result<(), PlatformError> {
+        let req = KvmEnableCap {
+            cap,
+            flags: 0,
+            args,
+            pad: [0; 64],
+        };
+        kvm_ioctl(
+            self.fd.as_raw_fd(),
+            KVM_ENABLE_CAP,
+            (&raw const req) as c_long,
+        )
+        .map_err(errno_to_platform_error)?;
+        Ok(())
     }
 
     /// Enable the per-vCPU dirty ring; prefers `KVM_CAP_DIRTY_LOG_RING_ACQ_REL`

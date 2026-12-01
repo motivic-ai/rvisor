@@ -149,9 +149,6 @@ pub fn run_control_socket_with_fs_launcher<F>(
 where
     F: FnMut(ResolvedColdBoot, SandboxFsConfig) -> Result<RunningSandbox, WardenError>,
 {
-    if let Some(ref path) = args.export_root {
-        crate::rootfs::remove_stale_export_file(path)?;
-    }
     // Bound before the control socket, so a worker that reached the control socket can
     // already connect here to hand over the NIC.
     let nic = args
@@ -170,6 +167,14 @@ where
         && !parent.as_os_str().is_empty()
     {
         std::fs::create_dir_all(parent).map_err(ControlError::Io)?;
+    }
+    if let Some(ref path) = args.export_root {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent).map_err(ControlError::Io)?;
+        }
+        crate::rootfs::remove_stale_export_file(path)?;
     }
     let server = Arc::new(WardenControlServer::bind(&args.control_socket)?);
     let mut cleanup = ControlCleanupGuard::new(Arc::clone(&server));
@@ -538,7 +543,6 @@ fn start_sandbox_from_manifest(
         data_worker_socket: args.data_worker_socket.clone(),
         data_namespace: args.data_namespace.clone(),
         guest_cgroup_dir: HostCgroupBridge::discover_guest_dir(args.guest_cgroup.as_deref()),
-        export_root_at_exit: args.export_root.is_some(),
         ..SandboxFsConfig::default()
     };
     let (sandbox, _info) = RunningSandbox::restore_on_backend_with_fs(
@@ -570,14 +574,27 @@ where
         (None, None) => Arc::new(LocalDirStore::open(&args.blob_dir)?),
     };
     let store = crate::rootfs::layer_export_store(base_store, args.export_blob_dir.as_deref())?;
-    let boot = resolve_cold_boot_from_store(&store, &req.spec_blob)?;
+    let (boot, options) = resolve_cold_boot_from_store(&store, &req.spec_blob)?;
+    if options.export_root && !args.volumes.is_empty() {
+        return Err(WardenError::Cli(
+            "the cold-boot spec asks for a root export, which cannot be combined with `--volume`"
+                .into(),
+        ));
+    }
+    if options.export_root && args.export_root.is_none() {
+        return Err(WardenError::Cli(
+            "the cold-boot spec asks for a root export; start the warden with `--job-dir` or `--export-root <file>`"
+                .into(),
+        ));
+    }
     let fs = SandboxFsConfig {
         nic: nic.clone(),
         data_socket: args.data_socket.clone(),
         data_worker_socket: args.data_worker_socket.clone(),
         data_namespace: args.data_namespace.clone(),
         guest_cgroup_dir: HostCgroupBridge::discover_guest_dir(args.guest_cgroup.as_deref()),
-        export_root_at_exit: args.export_root.is_some(),
+        export_root_at_exit: options.export_root,
+        cwd: options.cwd,
         volume_mounts: args.volumes.clone(),
         volume_pager,
         volume_placement_epoch: req.epoch,
@@ -954,7 +971,13 @@ fn build_exit_record(
 ) -> ExitRecord {
     let (reason, exit_code) = match completion.result {
         _ if moved => (ExitReason::Moved, 0),
-        Ok(TaskExit::Exited(code) | TaskExit::GroupExited(code)) => (ExitReason::Exited, code),
+        Ok(TaskExit::Exited(code) | TaskExit::GroupExited(code)) => {
+            if completion.volume_sync_error.is_some() {
+                (ExitReason::Failed, -1)
+            } else {
+                (ExitReason::Exited, code)
+            }
+        }
         Ok(TaskExit::Signaled { signo, .. }) => {
             if lease_expired && signo == SIGKILL {
                 (ExitReason::Failed, -1)
@@ -1021,6 +1044,91 @@ impl Drop for HostStopSignals {
         #[cfg(unix)]
         for id in self.ids.drain(..) {
             signal_hook::low_level::unregister(id);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rvisor_kernel_abi::signal::SIGTERM;
+    use rvisor_kernel_core::PlatformError;
+    use rvisor_kernel_sys::RunLoopError;
+
+    #[test]
+    fn a_failed_volume_publish_turns_a_normal_exit_into_failed_and_changes_nothing_else() {
+        use ExitReason::{Exited, Failed, Killed, Moved, Signaled};
+        type Outcome = fn() -> Result<TaskExit, RunLoopError>;
+        type Want = (ExitReason, i32);
+        // Outcome, [forced_kill, lease_expired, moved], clean, with a failed publish.
+        struct Case(Outcome, [bool; 3], Want, Want);
+        fn signaled(signo: i32) -> TaskExit {
+            TaskExit::Signaled {
+                signo,
+                core_dump: false,
+            }
+        }
+        let exit0: Outcome = || Ok(TaskExit::Exited(0));
+        let term: Outcome = || Ok(signaled(SIGTERM));
+        let kill: Outcome = || Ok(signaled(SIGKILL));
+        let error: Outcome = || Err(RunLoopError::Platform(PlatformError::Backend(-1)));
+        let no = [false, false, false];
+        let cases = [
+            Case(exit0, no, (Exited, 0), (Failed, -1)),
+            Case(|| Ok(TaskExit::Exited(7)), no, (Exited, 7), (Failed, -1)),
+            Case(
+                || Ok(TaskExit::GroupExited(0)),
+                no,
+                (Exited, 0),
+                (Failed, -1),
+            ),
+            Case(
+                || Ok(TaskExit::GroupExited(9)),
+                no,
+                (Exited, 9),
+                (Failed, -1),
+            ),
+            Case(term, no, (Signaled, SIGTERM), (Signaled, SIGTERM)),
+            Case(kill, no, (Signaled, SIGKILL), (Signaled, SIGKILL)),
+            Case(
+                kill,
+                [true, false, false],
+                (Killed, SIGKILL),
+                (Killed, SIGKILL),
+            ),
+            Case(kill, [false, true, false], (Failed, -1), (Failed, -1)),
+            Case(error, no, (Failed, -1), (Failed, -1)),
+            Case(exit0, [false, false, true], (Moved, 0), (Moved, 0)),
+            Case(kill, [true, false, true], (Moved, 0), (Moved, 0)),
+        ];
+        let id = StartIdentity {
+            job_id: JobId::new(3, 42),
+            worker_id: 7,
+            attempt: Attempt(2),
+            epoch: PlacementEpoch(5),
+        };
+        for (n, Case(outcome, [forced_kill, lease_expired, moved], clean, failed_publish)) in
+            cases.into_iter().enumerate()
+        {
+            for (volume_sync_error, want) in [
+                (None, clean),
+                (Some("sync_mount failed".to_owned()), failed_publish),
+            ] {
+                let completion = SandboxCompletion {
+                    result: outcome(),
+                    stats: None,
+                    live_frames_after_teardown: 0,
+                    root_export: None,
+                    volume_sync_error,
+                };
+                let rec = build_exit_record(&id, &completion, forced_kill, lease_expired, moved);
+                assert_eq!((rec.reason, rec.exit_code), want, "case {n}");
+                assert_eq!(
+                    (rec.job_id, rec.worker_id, rec.attempt, rec.epoch),
+                    (id.job_id, id.worker_id, id.attempt, id.epoch),
+                    "case {n}"
+                );
+            }
         }
     }
 }

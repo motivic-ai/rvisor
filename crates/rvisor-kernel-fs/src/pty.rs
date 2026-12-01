@@ -11,6 +11,7 @@
 //!   `LockLevel::ThreadGroupSignal` (80) without lock-order inversion.
 
 use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, RwLock, Weak};
 
 use rvisor_kernel_abi::errno::Errno;
@@ -26,7 +27,7 @@ use rvisor_kernel_table::{
 };
 use rvisor_kernel_task::{ClockId, Deadline, TaskTables, WaitKind, WaitResult, WakeKind};
 
-use crate::abi::{OpenFlags, PollEvents, S_IFCHR, Stat, makedev};
+use crate::abi::{OpenFlags, PollEvents, S_ALLPERMS, S_IFCHR, Stat, makedev};
 use crate::epoll::EpollRegistry;
 use crate::fs::{CreateInodeSpec, Filesystem, FilesystemConfig};
 use crate::name::host_to_errno;
@@ -43,7 +44,7 @@ pub const PTY_BUF_CAPACITY: usize = 64 * 1024;
 pub const PTY_CANON_LINE_MAX: usize = 4096;
 
 /// Maximum pending signal events retained in a PTY's fallback queue.
-const MAX_PENDING_SIGNAL_EVENTS: usize = 256;
+pub(crate) const MAX_PENDING_SIGNAL_EVENTS: usize = 256;
 
 // ---------------------------------------------------------------------------
 // Standard Linux `asm-generic` Termios & PTY ioctl constants
@@ -979,6 +980,56 @@ impl LineDiscipline {
             Err(Errno::EAGAIN)
         }
     }
+
+    fn capture_slave_ready(&self) -> Vec<CapturedSlaveRecord> {
+        self.slave_ready
+            .iter()
+            .map(|rec| match rec {
+                SlaveRecord::Line(dq) => CapturedSlaveRecord::Line(dq.iter().copied().collect()),
+                SlaveRecord::Raw(dq) => CapturedSlaveRecord::Raw(dq.iter().copied().collect()),
+                SlaveRecord::Eof => CapturedSlaveRecord::Eof,
+            })
+            .collect()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn from_snapshot(
+        termios: Termios,
+        winsize: Winsize,
+        fg_pgrp: i32,
+        out_col: usize,
+        canon_line: Vec<u8>,
+        slave_ready: Vec<CapturedSlaveRecord>,
+        master_read_buf: Vec<u8>,
+    ) -> Self {
+        let mut ready = VecDeque::with_capacity(slave_ready.len());
+        let mut ready_bytes = 0usize;
+        for rec in slave_ready {
+            match rec {
+                CapturedSlaveRecord::Line(bytes) => {
+                    ready_bytes = ready_bytes.saturating_add(bytes.len());
+                    ready.push_back(SlaveRecord::Line(VecDeque::from(bytes)));
+                }
+                CapturedSlaveRecord::Raw(bytes) => {
+                    ready_bytes = ready_bytes.saturating_add(bytes.len());
+                    ready.push_back(SlaveRecord::Raw(VecDeque::from(bytes)));
+                }
+                CapturedSlaveRecord::Eof => {
+                    ready.push_back(SlaveRecord::Eof);
+                }
+            }
+        }
+        Self {
+            termios,
+            winsize,
+            fg_pgrp,
+            canon_line,
+            slave_ready: ready,
+            slave_ready_bytes: ready_bytes,
+            master_read_buf: VecDeque::from(master_read_buf),
+            out_col,
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1000,6 +1051,45 @@ struct PtyInner {
     /// Pending packet-mode control status bits (`TIOCPKT_FLUSHREAD | TIOCPKT_FLUSHWRITE`).
     pkt_status: u8,
     pending_signals: VecDeque<PtySignalEvent>,
+    /// Preserved `/dev/pts/<n>` inode permissions and ownership.
+    pts_mode: u32,
+    pts_uid: u32,
+    pts_gid: u32,
+}
+
+/// Snapshot representation of one queued record in [`LineDiscipline`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum CapturedSlaveRecord {
+    Line(Vec<u8>),
+    Raw(Vec<u8>),
+    Eof,
+}
+
+/// Captured/restored kernel state of a single live PTY.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct CapturedPtyState {
+    pub id: u64,
+    pub index: u32,
+    pub locked: bool,
+    pub master_open: bool,
+    pub hung_up: bool,
+    pub pts_unpublished: bool,
+    pub slave_open_count: u32,
+    pub slave_ever_opened: bool,
+    pub session: u32,
+    pub fg_pgrp: i32,
+    pub packet_mode: bool,
+    pub pkt_status: u8,
+    pub pts_mode: u32,
+    pub pts_uid: u32,
+    pub pts_gid: u32,
+    pub termios: Termios,
+    pub winsize: Winsize,
+    pub out_col: usize,
+    pub canon_line: Vec<u8>,
+    pub slave_ready: Vec<CapturedSlaveRecord>,
+    pub master_read_buf: Vec<u8>,
+    pub pending_signals: Vec<PtySignalEvent>,
 }
 
 /// A single Unix98 master/slave PTY pair protected at `LockLevel::PipeOrSocket` (120).
@@ -1037,6 +1127,49 @@ impl Pty {
                 packet_mode: false,
                 pkt_status: 0,
                 pending_signals: VecDeque::new(),
+                pts_mode: 0o620,
+                pts_uid: 0,
+                pts_gid: 0,
+            }),
+            master_wq,
+            slave_wq,
+            master_listener: RwLock::new(None),
+        }
+    }
+
+    fn from_snapshot(
+        state: CapturedPtyState,
+        master_wq: Handle<WaitQueue>,
+        slave_wq: Handle<WaitQueue>,
+    ) -> Self {
+        let ldisc = LineDiscipline::from_snapshot(
+            state.termios,
+            state.winsize,
+            state.fg_pgrp,
+            state.out_col,
+            state.canon_line,
+            state.slave_ready,
+            state.master_read_buf,
+        );
+        Self {
+            id: state.id,
+            index: state.index,
+            lock: GlobalLock::new(LockLevel::PipeOrSocket),
+            inner: Mutex::new(PtyInner {
+                ldisc,
+                locked: state.locked,
+                master_open: state.master_open,
+                hung_up: state.hung_up,
+                pts_unpublished: state.pts_unpublished,
+                slave_open_count: 0,
+                slave_ever_opened: state.slave_ever_opened,
+                session: state.session,
+                packet_mode: state.packet_mode,
+                pkt_status: state.pkt_status,
+                pending_signals: VecDeque::from(state.pending_signals),
+                pts_mode: state.pts_mode & S_ALLPERMS,
+                pts_uid: state.pts_uid,
+                pts_gid: state.pts_gid,
             }),
             master_wq,
             slave_wq,
@@ -1427,13 +1560,14 @@ impl PtyRegistry {
         thread: &RegisteredThread,
         fs: &Arc<Filesystem>,
     ) -> Result<(), Errno> {
-        let existing: Vec<(u32, u64)> = {
+        let existing: Vec<(u32, u64, u32, u32, u32)> = {
             let ptys = self.ptys.read().unwrap();
             ptys.values()
                 .filter_map(|p| {
                     let _g = p.lock.read();
-                    if p.inner.lock().unwrap().master_open {
-                        Some((p.index, p.id))
+                    let inner = p.inner.lock().unwrap();
+                    if inner.master_open && !inner.pts_unpublished {
+                        Some((p.index, p.id, inner.pts_mode, inner.pts_uid, inner.pts_gid))
                     } else {
                         None
                     }
@@ -1447,10 +1581,195 @@ impl PtyRegistry {
             mounts.push(Arc::downgrade(fs));
         }
 
-        for (idx, pty_id) in existing {
-            let _ = publish_pts_node(thread, fs, idx, pty_id);
+        for (idx, pty_id, mode, uid, gid) in existing {
+            let _ = publish_pts_node(thread, fs, idx, pty_id, mode, uid, gid);
         }
         Ok(())
+    }
+
+    /// Update cached `/dev/pts/<n>` mode and owner on `PtyInner` so `fstat` and
+    /// snapshot capture stay current even after `/dev/pts/<n>` is unpublished.
+    pub(crate) fn set_pts_metadata(&self, pty_id: u64, mode_perms: u32, uid: u32, gid: u32) {
+        if let Some(pty) = self.get(pty_id) {
+            let _g = pty.lock.write();
+            let mut inner = pty.inner.lock().unwrap();
+            inner.pts_mode = mode_perms & S_ALLPERMS;
+            inner.pts_uid = uid;
+            inner.pts_gid = gid;
+        }
+    }
+
+    /// Return `(pty_index, master_open)` for `pty_id` if it is currently live.
+    pub fn pty_console_state(&self, pty_id: u64) -> Option<(u32, bool)> {
+        let pty = self.get(pty_id)?;
+        let _g = pty.lock.read();
+        let inner = pty.inner.lock().unwrap();
+        Some((pty.index, inner.master_open))
+    }
+
+    /// Snapshot `next_id` and every live PTY in deterministic `id` order.
+    pub(crate) fn snapshot_all(&self, thread: &RegisteredThread) -> (u64, Vec<CapturedPtyState>) {
+        let next_id = self.alloc.lock().unwrap().next_id;
+        let mut live: Vec<Arc<Pty>> = self.ptys.read().unwrap().values().cloned().collect();
+        live.sort_by_key(|p| p.id);
+        let devpts_mounts = self.live_devpts_mounts();
+
+        let mut out = Vec::with_capacity(live.len());
+        for pty in live {
+            let mut state = {
+                let _g = pty.lock.read();
+                let inner = pty.inner.lock().unwrap();
+                CapturedPtyState {
+                    id: pty.id,
+                    index: pty.index,
+                    locked: inner.locked,
+                    master_open: inner.master_open,
+                    hung_up: inner.hung_up,
+                    pts_unpublished: inner.pts_unpublished,
+                    slave_open_count: inner.slave_open_count,
+                    slave_ever_opened: inner.slave_ever_opened,
+                    session: inner.session,
+                    fg_pgrp: inner.ldisc.fg_pgrp(),
+                    packet_mode: inner.packet_mode,
+                    pkt_status: inner.pkt_status,
+                    pts_mode: inner.pts_mode,
+                    pts_uid: inner.pts_uid,
+                    pts_gid: inner.pts_gid,
+                    termios: inner.ldisc.termios(),
+                    winsize: inner.ldisc.winsize(),
+                    out_col: inner.ldisc.out_col,
+                    canon_line: inner.ldisc.canon_line.clone(),
+                    slave_ready: inner.ldisc.capture_slave_ready(),
+                    master_read_buf: inner.ldisc.master_read_buf.iter().copied().collect(),
+                    pending_signals: inner.pending_signals.iter().copied().collect(),
+                }
+            };
+            // Read live chmod/chown metadata from `/dev/pts/<index>` outside `pty.lock`.
+            let name = state.index.to_string();
+            for fs in &devpts_mounts {
+                if let Ok(dentry) =
+                    fs.lookup_child_pinned(thread, fs.root_dentry(), name.as_bytes())
+                {
+                    let inode = {
+                        let pin = thread.pin();
+                        fs.dentry_cold
+                            .get(&pin, &fs.dentries, dentry)
+                            .map(|c| c.inode.load(Ordering::Acquire))
+                    };
+                    if let Some(inode) = inode
+                        && let Ok(st) = fs.stat_inode(inode)
+                    {
+                        state.pts_mode = st.mode & S_ALLPERMS;
+                        state.pts_uid = st.uid;
+                        state.pts_gid = st.gid;
+                    }
+                    fs.unpin_dentry(thread, dentry);
+                    break;
+                }
+            }
+            out.push(state);
+        }
+        (next_id, out)
+    }
+
+    /// Ensure future PTY allocations pick an id `>= min_next_id`.
+    pub(crate) fn advance_next_id(&self, min_next_id: u64) {
+        let mut alloc = self.alloc.lock().unwrap();
+        if alloc.next_id < min_next_id {
+            alloc.next_id = min_next_id;
+        }
+    }
+
+    /// Restore a live PTY with its exact `id` and `/dev/pts/<index>` number (`slave_open_count`
+    /// starts at `0` and is incremented by [`Self::attach_restored_slave`] for each slave OFD).
+    pub(crate) fn restore_pty(
+        &self,
+        thread: &RegisteredThread,
+        state: CapturedPtyState,
+    ) -> Result<(), Errno> {
+        let master_wq = self
+            .tasks
+            .wait_table()
+            .create_queue(thread)
+            .map_err(host_to_errno)?;
+        let slave_wq = match self.tasks.wait_table().create_queue(thread) {
+            Ok(q) => q,
+            Err(e) => {
+                self.tasks.wait_table().destroy_queue(master_wq, thread);
+                return Err(host_to_errno(e));
+            }
+        };
+
+        let id = state.id;
+        let index = state.index;
+        let publish = state.master_open && !state.pts_unpublished;
+        let pts_mode = state.pts_mode & S_ALLPERMS;
+        let pts_uid = state.pts_uid;
+        let pts_gid = state.pts_gid;
+
+        {
+            let mut alloc = self.alloc.lock().unwrap();
+            let mut ptys = self.ptys.write().unwrap();
+            let Some(next_id) = (id != 0).then(|| id.checked_add(1)).flatten() else {
+                drop(ptys);
+                drop(alloc);
+                self.tasks.wait_table().destroy_queue(master_wq, thread);
+                self.tasks.wait_table().destroy_queue(slave_wq, thread);
+                return Err(Errno::ENOSPC);
+            };
+            if ptys.contains_key(&id) || alloc.used_indices.contains(&index) {
+                drop(ptys);
+                drop(alloc);
+                self.tasks.wait_table().destroy_queue(master_wq, thread);
+                self.tasks.wait_table().destroy_queue(slave_wq, thread);
+                return Err(Errno::EEXIST);
+            }
+            alloc.used_indices.insert(index);
+            if alloc.next_id < next_id {
+                alloc.next_id = next_id;
+            }
+            ptys.insert(id, Arc::new(Pty::from_snapshot(state, master_wq, slave_wq)));
+        }
+
+        if publish {
+            let mounts = self.live_devpts_mounts();
+            for fs in mounts {
+                let _ = publish_pts_node(thread, &fs, index, id, pts_mode, pts_uid, pts_gid);
+            }
+        }
+        Ok(())
+    }
+
+    /// Increment `slave_open_count` for a restored slave OFD without checking `locked`/`master_open`.
+    pub(crate) fn attach_restored_slave(&self, pty_id: u64) -> Result<(), Errno> {
+        let pty = self.get(pty_id).ok_or(Errno::EIO)?;
+        let _g = pty.lock.write();
+        let mut inner = pty.inner.lock().unwrap();
+        inner.slave_open_count = inner.slave_open_count.checked_add(1).ok_or(Errno::EMFILE)?;
+        Ok(())
+    }
+
+    /// Undo [`Self::attach_restored_slave`] if allocating the `FileDescription` failed.
+    pub(crate) fn detach_restored_slave(&self, pty_id: u64) {
+        if let Some(pty) = self.get(pty_id) {
+            let _g = pty.lock.write();
+            let mut inner = pty.inner.lock().unwrap();
+            inner.slave_open_count = inner.slave_open_count.saturating_sub(1);
+        }
+    }
+
+    /// Roll back a restored PTY on mid-restore failure, releasing its index, devpts node, and queues.
+    pub(crate) fn rollback_pty(&self, pty_id: u64, thread: &RegisteredThread) {
+        let removed = self.ptys.write().unwrap().remove(&pty_id);
+        if let Some(pty) = removed {
+            let mounts = self.live_devpts_mounts();
+            for fs in mounts {
+                unpublish_pts_node(thread, &fs, pty.index);
+            }
+            self.alloc.lock().unwrap().used_indices.remove(&pty.index);
+            self.tasks.wait_table().destroy_queue(pty.master_wq, thread);
+            self.tasks.wait_table().destroy_queue(pty.slave_wq, thread);
+        }
     }
 
     /// Allocate a new PTY master (invoked when opening `/dev/ptmx`), publishing `/dev/pts/<n>`
@@ -1472,13 +1791,25 @@ impl PtyRegistry {
         let locked = *self.default_locked.lock().unwrap();
         let (id, index) = {
             let mut alloc = self.alloc.lock().unwrap();
+            let Some(next_id) = alloc.next_id.checked_add(1) else {
+                drop(alloc);
+                self.tasks.wait_table().destroy_queue(master_wq, thread);
+                self.tasks.wait_table().destroy_queue(slave_wq, thread);
+                return Err(Errno::ENOSPC);
+            };
             let mut idx = 0u32;
             while alloc.used_indices.contains(&idx) {
-                idx = idx.checked_add(1).ok_or(Errno::ENOSPC)?;
+                let Some(next_idx) = idx.checked_add(1) else {
+                    drop(alloc);
+                    self.tasks.wait_table().destroy_queue(master_wq, thread);
+                    self.tasks.wait_table().destroy_queue(slave_wq, thread);
+                    return Err(Errno::ENOSPC);
+                };
+                idx = next_idx;
             }
-            alloc.used_indices.insert(idx);
             let id = alloc.next_id;
-            alloc.next_id += 1;
+            alloc.next_id = next_id;
+            alloc.used_indices.insert(idx);
             (id, idx)
         };
 
@@ -1487,7 +1818,7 @@ impl PtyRegistry {
 
         let mounts = self.live_devpts_mounts();
         for fs in mounts {
-            let _ = publish_pts_node(thread, &fs, index, id);
+            let _ = publish_pts_node(thread, &fs, index, id, 0o620, 0, 0);
         }
 
         Ok((id, index))
@@ -2284,14 +2615,19 @@ fn publish_pts_node(
     fs: &Filesystem,
     index: u32,
     pty_id: u64,
+    mode_perms: u32,
+    uid: u32,
+    gid: u32,
 ) -> Result<(), Errno> {
     let name = index.to_string();
-    let spec = CreateInodeSpec::char_dev(
-        0o620,
+    let mut spec = CreateInodeSpec::char_dev(
+        mode_perms,
         makedev(UNIX98_PTY_SLAVE_MAJOR, index),
         FileKind::PTY_SLAVE,
         pty_id,
     );
+    spec.uid = uid;
+    spec.gid = gid;
     let _ = fs.create_entry(thread, fs.root_dentry(), name.as_bytes(), &spec, false)?;
     Ok(())
 }
@@ -2433,23 +2769,29 @@ impl FileOps for PtySlaveFileOps {
     }
 
     fn stat(&self, ctx: &FileOpContext<'_>) -> Result<Stat, Errno> {
-        let index = self
-            .registry
-            .get(ctx.backend_id)
-            .map_or(ctx.backend_aux as u32, |p| p.index);
+        let pty = self.registry.get(ctx.backend_id);
+        let index = pty.as_ref().map_or(ctx.backend_aux as u32, |p| p.index);
         if let Some(fs) = ctx.fs
             && ctx.inode.is_valid()
             && let Ok(st) = fs.stat_inode(ctx.inode)
         {
             return Ok(st);
         }
+        let (mode_perms, uid, gid) = match pty {
+            Some(ref p) => {
+                let _g = p.lock.read();
+                let inner = p.inner.lock().unwrap();
+                (inner.pts_mode & S_ALLPERMS, inner.pts_uid, inner.pts_gid)
+            }
+            None => (0o620, 0, 0),
+        };
         Ok(Stat {
             dev: 0,
             ino: ctx.backend_id,
-            mode: S_IFCHR | 0o620,
+            mode: S_IFCHR | mode_perms,
             nlink: 1,
-            uid: 0,
-            gid: 0,
+            uid,
+            gid,
             rdev: makedev(UNIX98_PTY_SLAVE_MAJOR, index),
             size: 0,
             blksize: 4096,
