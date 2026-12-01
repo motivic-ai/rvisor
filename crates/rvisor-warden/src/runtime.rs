@@ -133,8 +133,7 @@ pub struct SandboxCompletion {
     /// Residual live frames reported by `ExtentPool::live_frames()` after full teardown
     /// (expected to be `0`).
     pub live_frames_after_teardown: usize,
-    /// Exported `RVIM` root image id when `SandboxFsConfig::export_root_at_exit` was set
-    /// and the guest exited with status 0; `None` otherwise.
+    /// Exported `RVIM` root image id on guest exit 0 when `export_root_at_exit` was set.
     pub root_export: Option<Result<BlobId, String>>,
 }
 
@@ -659,10 +658,13 @@ impl RunningSandbox {
         if let Some(image) = &image {
             fs_config.root = RootSource::Rvim(Arc::clone(image));
         }
-        if fs_config.export_root_at_exit && !matches!(fs_config.root, RootSource::Rvim(_)) {
-            return Err(WardenError::Cli(
-                "`export_root_at_exit` requires an RVIM image root".into(),
-            ));
+        let fs_cwd = fs_config.cwd.take();
+        if let Some(ref dir) = fs_cwd
+            && !dir.starts_with('/')
+        {
+            return Err(WardenError::Cli(format!(
+                "`--cwd` must be an absolute path: `{dir}`"
+            )));
         }
 
         let quiescence = QuiescenceDomain::new();
@@ -683,11 +685,15 @@ impl RunningSandbox {
             Arc::new(WeakMmHost(Arc::downgrade(&mm))),
             fs_config,
         )?;
-        if let Some(image) = &image {
-            let working_dir = &image.reader().config().working_dir;
-            if !working_dir.is_empty() {
-                fs.chdir(&setup_thread, working_dir.as_bytes())?;
-            }
+        let working_dir = fs_cwd.as_deref().or_else(|| {
+            image
+                .as_ref()
+                .map(|i| i.reader().config().working_dir.as_str())
+        });
+        if let Some(dir) = working_dir
+            && !dir.is_empty()
+        {
+            fs.chdir(&setup_thread, dir.as_bytes())?;
         }
         fs.prepare_boot(&setup_thread, &mut boot)?;
         let as_handle = mm.create_address_space(&setup_thread)?;
@@ -909,7 +915,7 @@ impl RunningSandbox {
         };
         if fs_override.export_root_at_exit && !matches!(root, RootSource::Rvim(_)) {
             return Err(WardenError::Cli(
-                "`export_root_at_exit` requires an RVIM image root".into(),
+                crate::fs_mount::EXPORT_REQUIRES_RVIM_MSG.into(),
             ));
         }
         let content_host: Arc<dyn rvisor_kernel_fs::FileContentHost> =
@@ -2314,7 +2320,7 @@ fn export_sandbox_root(
 ) -> Result<BlobId, WardenError> {
     let (Some(efs), Some(rvim)) = (fs.extent_root(), fs.rvim()) else {
         return Err(WardenError::Internal(
-            "export_root_at_exit requires an RVIM image root".into(),
+            crate::fs_mount::EXPORT_REQUIRES_RVIM_MSG.into(),
         ));
     };
     let delta =

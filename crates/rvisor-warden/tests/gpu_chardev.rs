@@ -325,7 +325,7 @@ fn nvidia_flags<'a>(socket: &'a str, gpu: &'a str, dev: &'a str) -> [&'a str; 8]
 }
 
 fn assert_start_refused(status: ExitStatus, out: &str, err: &str, want: &str) {
-    assert_eq!(status.code(), Some(1), "stdout:\n{out}\nstderr:\n{err}");
+    assert_eq!(status.code(), Some(125), "stdout:\n{out}\nstderr:\n{err}");
     assert!(
         err.contains("GPU setup failed") && err.contains(want),
         "want {want:?} in:\n{err}"

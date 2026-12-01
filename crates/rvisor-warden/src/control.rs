@@ -498,7 +498,8 @@ fn start_sandbox_from_manifest(
             "lease fence expired before restore".into(),
         ));
     }
-    let store: Arc<dyn BlobStore> = Arc::new(LocalDirStore::open(&args.blob_dir)?);
+    let base_store: Arc<dyn BlobStore> = Arc::new(LocalDirStore::open(&args.blob_dir)?);
+    let store = crate::rootfs::layer_export_store(base_store, args.export_blob_dir.as_deref())?;
     let manifest = SnapshotManifest::load(store.as_ref(), &req.manifest)?;
     check_minimum_warden_build(u64::from(manifest.min_build), WARDEN_BINARY_VERSION)?;
     let gpu_manifest_validated = crate::gpu_snapshot::validate_gpu_manifest_for_restore(
@@ -551,10 +552,11 @@ fn start_sandbox_from_blob_dir<F>(
 where
     F: FnMut(ResolvedColdBoot, SandboxFsConfig) -> Result<RunningSandbox, WardenError>,
 {
-    let store: Arc<dyn BlobStore> = match &args.pager_socket {
+    let base_store: Arc<dyn BlobStore> = match &args.pager_socket {
         Some(socket) => connect_pager_blob_store(req.job_id, socket)?,
         None => Arc::new(LocalDirStore::open(&args.blob_dir)?),
     };
+    let store = crate::rootfs::layer_export_store(base_store, args.export_blob_dir.as_deref())?;
     let boot = resolve_cold_boot_from_store(&store, &req.spec_blob)?;
     let fs = SandboxFsConfig {
         nic: nic.clone(),

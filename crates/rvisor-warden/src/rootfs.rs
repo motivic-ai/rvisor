@@ -5,15 +5,14 @@
 //! [`export_image_root`] turns what the guest wrote there back into an image.
 
 use std::collections::BTreeMap;
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsString;
 use std::fmt;
 use std::fs;
 use std::io::{self, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 
-use rvisor_blob::{BlobId, BlobStore};
+use rvisor_blob::{BlobClass, BlobError, BlobId, BlobMeta, BlobStore, LocalDirStore};
 use rvisor_image::{
     DeltaContent, DeltaInode, DeltaNode, ImageDelta, ImageError, ImageInodeId, ImageReader,
     IngestOptions, InodeKind, OverlayCommitResult, OverlayExtentPatch, OverlayNodeMeta,
@@ -488,6 +487,89 @@ fn overlay_patches(
     Ok(patches)
 }
 
+/// Layered `BlobStore`: reads try `upper` then `lower` without promotion; writes go only to `upper`.
+pub struct LayeredBlobStore {
+    upper: Arc<dyn BlobStore>,
+    lower: Arc<dyn BlobStore>,
+}
+
+impl LayeredBlobStore {
+    /// Wrap `upper` (writes and first read lookup) over `lower` (read-only fallback).
+    pub fn new(upper: Arc<dyn BlobStore>, lower: Arc<dyn BlobStore>) -> Self {
+        Self { upper, lower }
+    }
+}
+
+impl BlobStore for LayeredBlobStore {
+    fn put(&self, id: &BlobId, data: &[u8]) -> Result<BlobMeta, BlobError> {
+        self.upper.put(id, data)
+    }
+
+    fn get(&self, id: &BlobId) -> Result<Vec<u8>, BlobError> {
+        match self.upper.get(id) {
+            Ok(bytes) => Ok(bytes),
+            Err(BlobError::NotFound(_)) => self.lower.get(id),
+            Err(err) => Err(err),
+        }
+    }
+
+    fn get_range(&self, id: &BlobId, offset: u64, len: usize) -> Result<Vec<u8>, BlobError> {
+        match self.upper.get_range(id, offset, len) {
+            Ok(bytes) => Ok(bytes),
+            Err(BlobError::NotFound(_)) => self.lower.get_range(id, offset, len),
+            Err(err) => Err(err),
+        }
+    }
+
+    fn get_range_into(&self, id: &BlobId, offset: u64, dst: &mut [u8]) -> Result<(), BlobError> {
+        match self.upper.get_range_into(id, offset, dst) {
+            Ok(()) => Ok(()),
+            Err(BlobError::NotFound(_)) => self.lower.get_range_into(id, offset, dst),
+            Err(err) => Err(err),
+        }
+    }
+
+    fn ranges_are_local(&self) -> bool {
+        self.upper.ranges_are_local() && self.lower.ranges_are_local()
+    }
+
+    fn head(&self, id: &BlobId) -> Result<Option<BlobMeta>, BlobError> {
+        if let Some(meta) = self.upper.head(id)? {
+            return Ok(Some(meta));
+        }
+        self.lower.head(id)
+    }
+
+    fn delete(&self, id: &BlobId, expected_version: Option<&str>) -> Result<bool, BlobError> {
+        self.upper.delete(id, expected_version)
+    }
+
+    fn list(&self, class: Option<BlobClass>) -> Result<Vec<(BlobId, BlobMeta)>, BlobError> {
+        let mut merged: BTreeMap<BlobId, BlobMeta> = BTreeMap::new();
+        for (id, meta) in self.lower.list(class)? {
+            merged.insert(id, meta);
+        }
+        for (id, meta) in self.upper.list(class)? {
+            merged.insert(id, meta);
+        }
+        Ok(merged.into_iter().collect())
+    }
+}
+
+/// Layer `export_dir` over `base` when set, otherwise return `base` unchanged.
+pub(crate) fn layer_export_store(
+    base: Arc<dyn BlobStore>,
+    export_dir: Option<&Path>,
+) -> Result<Arc<dyn BlobStore>, WardenError> {
+    match export_dir {
+        Some(dir) => {
+            let upper: Arc<dyn BlobStore> = Arc::new(LocalDirStore::open(dir)?);
+            Ok(Arc::new(LayeredBlobStore::new(upper, base)))
+        }
+        None => Ok(base),
+    }
+}
+
 /// Remove a stale `--export-root <file>` before launching a sandbox, ignoring `NotFound`.
 pub(crate) fn remove_stale_export_file(path: &Path) -> Result<(), WardenError> {
     match fs::remove_file(path) {
@@ -500,30 +582,27 @@ pub(crate) fn remove_stale_export_file(path: &Path) -> Result<(), WardenError> {
     }
 }
 
-/// Atomically write `id` as a single 66-hex-digit line (`<hex>\n`) to `path` via a
-/// same-directory temp file and rename.
+/// Atomically write `id` as `<66-hex>\n` to `path` via a same-directory temp file and rename.
 pub(crate) fn write_export_id_atomic(path: &Path, id: &BlobId) -> Result<(), WardenError> {
     let file_name = path.file_name().ok_or_else(|| WardenError::Io {
         context: "write root export file",
         source: io::Error::new(io::ErrorKind::InvalidInput, "export path has no file name"),
     })?;
     let parent = match path.parent() {
-        Some(p) if !p.as_os_str().is_empty() => {
-            fs::create_dir_all(p).map_err(|source| WardenError::Io {
-                context: "create root export parent directory",
-                source,
-            })?;
-            p
-        }
+        Some(p) if !p.as_os_str().is_empty() => p,
         _ => Path::new("."),
     };
+    let mut tmp_name = OsString::from(".");
+    tmp_name.push(file_name);
+    tmp_name.push(format!(".{}.tmp", std::process::id()));
+    let tmp_path = parent.join(tmp_name);
     let line = format!("{}\n", crate::guestfs_bridge::format_blob_id_hex(id));
-    let (mut tmp, tmp_path) =
-        create_unique_temp_file(parent, file_name).map_err(|source| WardenError::Io {
-            context: "create root export temp file",
-            source,
-        })?;
     let res = (|| -> io::Result<()> {
+        let mut tmp = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&tmp_path)?;
         tmp.write_all(line.as_bytes())?;
         tmp.sync_all()?;
         drop(tmp);
@@ -541,29 +620,4 @@ pub(crate) fn write_export_id_atomic(path: &Path, id: &BlobId) -> Result<(), War
         });
     }
     Ok(())
-}
-
-fn create_unique_temp_file(parent: &Path, target_name: &OsStr) -> io::Result<(fs::File, PathBuf)> {
-    static SEQ: AtomicU64 = AtomicU64::new(0);
-    let pid = std::process::id();
-    for _ in 0..32 {
-        let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let mut name = OsString::from(".");
-        name.push(target_name);
-        name.push(format!(".{pid}.{n}.tmp"));
-        let path = parent.join(name);
-        match fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&path)
-        {
-            Ok(file) => return Ok((file, path)),
-            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(err) => return Err(err),
-        }
-    }
-    Err(io::Error::new(
-        io::ErrorKind::AlreadyExists,
-        "failed to create unique temporary file",
-    ))
 }

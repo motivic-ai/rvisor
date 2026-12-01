@@ -22,7 +22,9 @@ use crate::cgroup::HostCgroupBridge;
 use crate::cli::{BlobSource, DirectImageArgs, DirectRunArgs};
 use crate::error::WardenError;
 use crate::fs_mount::{RootSource, SandboxFsConfig};
-use crate::image::{ResolvedColdBoot, resolve_direct_elf, resolve_image_boot, resolve_rootfs_elf};
+use crate::image::{
+    ResolvedColdBoot, resolve_direct_elf, resolve_image_boot_with_cwd, resolve_rootfs_elf,
+};
 use crate::runtime::{RunningSandbox, SandboxCompletion, set_console_sink};
 use crate::services::NicSource;
 use crate::snapshot::connect_pager_blob_store;
@@ -313,17 +315,19 @@ pub fn run_direct_image(args: &DirectImageArgs) -> Result<i32, WardenError> {
     if let Some(ref path) = args.export_root {
         crate::rootfs::remove_stale_export_file(path)?;
     }
-    let store: Arc<dyn BlobStore> = match &args.blobs {
+    let base_store: Arc<dyn BlobStore> = match &args.blobs {
         BlobSource::Dir(dir) => Arc::new(LocalDirStore::open(dir)?),
         BlobSource::Pager { socket, job_id } => connect_pager_blob_store(*job_id, socket)?,
     };
+    let store = crate::rootfs::layer_export_store(base_store, args.export_blob_dir.as_deref())?;
     let argv = args
         .guest_args
         .iter()
         .map(|a| a.clone().into_string())
         .collect::<Result<Vec<_>, _>>()
         .map_err(|_| WardenError::Cli("`--image` guest argv must be valid UTF-8".into()))?;
-    let boot = resolve_image_boot(&store, &args.image, argv, &[])?;
+    let boot =
+        resolve_image_boot_with_cwd(&store, &args.image, argv, &args.env, args.cwd.as_deref())?;
     run_boot_with_launcher(boot, None, args.export_root.as_deref(), |boot| {
         let fs = SandboxFsConfig {
             data_socket: args.data_socket.clone(),
@@ -332,6 +336,7 @@ pub fn run_direct_image(args: &DirectImageArgs) -> Result<i32, WardenError> {
             gpus: args.gpus.clone(),
             guest_cgroup_dir: HostCgroupBridge::discover_guest_dir(args.guest_cgroup.as_deref()),
             export_root_at_exit: args.export_root.is_some(),
+            cwd: args.cwd.clone(),
             ..SandboxFsConfig::default()
         };
         RunningSandbox::launch_with_fs(args.platform, boot, fs)

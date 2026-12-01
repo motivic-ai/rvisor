@@ -4,18 +4,28 @@
 //! - `mutate`: creates a file in a new directory, partially overwrites a base file,
 //!   removes a base file, creates a symlink, writes through `MAP_SHARED` without `msync`,
 //!   and exits 0.
+//! - `mutate2`: checks `/out/sub/created.txt` from step 1, writes `/out/step2.txt`, exits 0.
 //! - `verify <path> <expected>`: exits 0 iff `<path>` has bytes equal to `<expected>`.
 //! - `noop`: reads `/etc/patchme` without mutating `/` and exits 0.
 //! - `fail`: creates `/out_should_not_export` and exits 1.
+//! - `check-env <KEY=VALUE>...`: verifies every `KEY=VALUE` matches the guest environment.
+//! - `check-cwd <expected>`: verifies `getcwd` equals `<expected>` and prints it.
+//! - `exit <code>`: exits with `<code>`.
+//! - `signal <signo>`: kills itself with `<signo>`.
+//! - `wait`: creates `/out/mid_run.txt`, prints `ready\n`, and sleeps until killed.
 
 use std::fs::{self, OpenOptions};
 use std::io::{Seek, SeekFrom, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::symlink;
 use std::process;
+use std::thread;
+use std::time::Duration;
 
 unsafe extern "C" {
     fn mmap(addr: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, offset: i64) -> *mut u8;
+    fn getpid() -> i32;
+    fn kill(pid: i32, sig: i32) -> i32;
 }
 
 const PROT_READ: i32 = 1;
@@ -63,6 +73,13 @@ fn main() {
             }
             // Deliberately skip `msync` and exit while mapped.
         }
+        Some("mutate2") => {
+            let prev = fs::read("/out/sub/created.txt").expect("step 1 file must exist");
+            assert_eq!(prev, b"created by guest\n");
+            let base = fs::read("/etc/patchme").expect("patched base file must exist");
+            assert_eq!(base, b"hello PATCHEDl tail\n");
+            fs::write("/out/step2.txt", b"step2 on top of step1\n").unwrap();
+        }
         Some("verify") => {
             let path = args.get(2).expect("verify requires <path>");
             let expected = args.get(3).expect("verify requires <expected>");
@@ -85,6 +102,59 @@ fn main() {
         Some("fail") => {
             fs::write("/out_should_not_export", b"nope").unwrap();
             process::exit(1);
+        }
+        Some("check-env") => {
+            for pair in &args[2..] {
+                let (key, expected) = pair.split_once('=').expect("check-env expects KEY=VALUE");
+                let got = std::env::var(key).unwrap_or_else(|_| {
+                    eprintln!("missing env var {key}");
+                    process::exit(4);
+                });
+                if got != expected {
+                    eprintln!("env {key}: got {got:?}, expected {expected:?}");
+                    process::exit(5);
+                }
+            }
+        }
+        Some("check-cwd") => {
+            let expected = args.get(2).expect("check-cwd requires <expected>");
+            let got = std::env::current_dir().expect("getcwd");
+            let got_str = got.to_string_lossy();
+            println!("{got_str}");
+            let _ = std::io::stdout().flush();
+            if got_str != *expected {
+                eprintln!("cwd mismatch: got {got_str:?}, expected {expected:?}");
+                process::exit(6);
+            }
+        }
+        Some("exit") => {
+            let code: i32 = args
+                .get(2)
+                .expect("exit requires <code>")
+                .parse()
+                .expect("parse exit code");
+            process::exit(code);
+        }
+        Some("signal") => {
+            let signo: i32 = args
+                .get(2)
+                .expect("signal requires <signo>")
+                .parse()
+                .expect("parse signo");
+            let rc = unsafe { kill(getpid(), signo) };
+            assert_eq!(rc, 0, "kill self failed");
+            loop {
+                thread::sleep(Duration::from_secs(1));
+            }
+        }
+        Some("wait") => {
+            fs::create_dir_all("/out").unwrap();
+            fs::write("/out/mid_run.txt", b"in flight\n").unwrap();
+            println!("ready");
+            let _ = std::io::stdout().flush();
+            loop {
+                thread::sleep(Duration::from_secs(60));
+            }
         }
         other => {
             eprintln!("unexpected subcommand: {other:?}");
