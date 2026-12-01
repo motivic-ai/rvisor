@@ -46,7 +46,9 @@ pub mod machine;
 mod machine_state;
 mod uapi;
 
-pub use machine::{X86_64, X86_64BootState, X86_64IrqChip, X86_64VcpuConfig, X86_64VmConfig};
+pub use machine::{
+    X86_64, X86_64BootState, X86_64IrqChip, X86_64LongMode, X86_64VcpuConfig, X86_64VmConfig,
+};
 
 use core::arch::naked_asm;
 use core::ffi::{c_int, c_long};
@@ -74,14 +76,13 @@ use crate::xsave::HostXsave;
 
 use super::dirty_ring::VcpuDirtyRing;
 use super::sys::{
-    EAGAIN, EFAULT, EINTR, EIO, KVM_CAP_DIRTY_LOG_RING, KVM_CAP_IMMEDIATE_EXIT,
-    KVM_CAP_NR_MEMSLOTS, KVM_CAP_READONLY_MEM, KVM_CAP_VCPU_ATTRIBUTES, KVM_EXIT_DIRTY_RING_FULL,
-    KVM_EXIT_FAIL_ENTRY, KVM_EXIT_HLT, KVM_EXIT_INTERNAL_ERROR, KVM_EXIT_INTR, KVM_EXIT_IO,
-    KVM_EXIT_MMIO, KVM_EXIT_SHUTDOWN, KVM_GET_DIRTY_LOG, KVM_MEM_LOG_DIRTY_PAGES, KVM_MEM_READONLY,
-    KVM_RUN, KVM_SET_DEVICE_ATTR, KVM_SET_USER_MEMORY_REGION, KvmDeviceAttr, KvmDirtyLog,
-    KvmUserspaceMemoryRegion, MAP_FAILED, MAP_PRIVATE, MAP_SHARED, PROT_READ, PROT_WRITE,
-    alloc_anon_ram, errno_to_platform_error, kvm_ioctl, last_errno, mmap, reset_dirty_rings,
-    syscall, unmap_ram,
+    EAGAIN, EFAULT, EINTR, EIO, KVM_CAP_IMMEDIATE_EXIT, KVM_CAP_NR_MEMSLOTS, KVM_CAP_READONLY_MEM,
+    KVM_CAP_VCPU_ATTRIBUTES, KVM_EXIT_DIRTY_RING_FULL, KVM_EXIT_FAIL_ENTRY, KVM_EXIT_HLT,
+    KVM_EXIT_INTERNAL_ERROR, KVM_EXIT_INTR, KVM_EXIT_IO, KVM_EXIT_MMIO, KVM_EXIT_SHUTDOWN,
+    KVM_GET_DIRTY_LOG, KVM_MEM_LOG_DIRTY_PAGES, KVM_MEM_READONLY, KVM_RUN, KVM_SET_DEVICE_ATTR,
+    KVM_SET_USER_MEMORY_REGION, KvmDeviceAttr, KvmDirtyLog, KvmUserspaceMemoryRegion, MAP_FAILED,
+    MAP_PRIVATE, MAP_SHARED, PROT_READ, PROT_WRITE, alloc_anon_ram, errno_to_platform_error,
+    kvm_ioctl, last_errno, mmap, reset_dirty_rings, syscall, unmap_ram,
 };
 use super::vm::{Kvm, RunPage, Vm};
 use cpuid::{
@@ -2250,7 +2251,6 @@ impl KvmPlatform {
         let has_tsc_offset_ctrl = kvm.check_extension(KVM_CAP_VCPU_ATTRIBUTES) > 0;
         let has_readonly_mem = kvm.check_extension(KVM_CAP_READONLY_MEM) > 0;
         let sync_regs_cap = kvm.check_extension(KVM_CAP_SYNC_REGS);
-        let dirty_ring_max = kvm.check_extension(KVM_CAP_DIRTY_LOG_RING);
 
         let vcpu_mmap_size = kvm.vcpu_mmap_size()?;
 
@@ -2268,7 +2268,7 @@ impl KvmPlatform {
         let (dirty_mode, dirty_ring_size) = match requested_dirty_mode {
             KvmDirtyMode::LegacyBitmap => (KvmDirtyMode::LegacyBitmap, 0),
             KvmDirtyMode::Auto | KvmDirtyMode::DirtyRing => {
-                let enabled = vm.enable_dirty_ring(dirty_ring_max);
+                let enabled = vm.enable_dirty_ring();
                 match (enabled, requested_dirty_mode) {
                     (Some(ring_bytes), _) => (KvmDirtyMode::DirtyRing, ring_bytes),
                     (None, KvmDirtyMode::DirtyRing) => return Err(PlatformError::Unsupported),

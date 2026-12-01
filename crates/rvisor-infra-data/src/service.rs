@@ -4821,7 +4821,9 @@ impl DataService {
                     }
                     break granted;
                 }
-                Err(DataError::LockContended { .. }) if deadline.is_some() => {
+                Err(contended @ DataError::LockContended { .. })
+                    if deadline.is_some_and(|dl| Instant::now() < dl) =>
+                {
                     drop(_commit_guard);
                     drop(_gate);
                     drop(_fenced_gate);
@@ -4829,7 +4831,7 @@ impl DataService {
                         holder_id,
                         mode,
                         deadline.unwrap(),
-                        clamped_wait,
+                        contended,
                         self.clock.as_ref(),
                         &self.shutdown,
                         cancel_ref,
