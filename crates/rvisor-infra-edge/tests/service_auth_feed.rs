@@ -20,7 +20,8 @@ use rvisor_infra_edge::api_client::{
 };
 use rvisor_infra_edge::proxy_tier::{
     BalancingPolicy, ExposureMode, IngressDirectory, IngressResolveError, ReplicaWakeup,
-    ResolvedService, ScaleFromZeroConfig, ScaleFromZeroCoordinator, ServicePool, WakeupError,
+    ResolvedService, ScaleFromZeroConfig, ScaleFromZeroCoordinator, ServicePool, WakeDemand,
+    WakeupError,
 };
 use rvisor_infra_edge::service_router::{
     ServiceAuthConfig, ServiceRouter, ServiceRouterConfig, service_token_hash,
@@ -153,7 +154,7 @@ fn read_head(conn: &mut TcpStream) -> String {
 struct CountingWakeup(Arc<AtomicUsize>);
 
 impl ReplicaWakeup for CountingWakeup {
-    fn ensure_replica(&self, _service_id: &str) -> Result<(), WakeupError> {
+    fn ensure_replica(&self, _service_id: &str, _demand: WakeDemand) -> Result<(), WakeupError> {
         self.0.fetch_add(1, Ordering::AcqRel);
         Err(WakeupError("no replica in this test".into()))
     }

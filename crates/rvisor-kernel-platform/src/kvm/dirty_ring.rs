@@ -7,23 +7,25 @@
 #![cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
 
 use core::sync::atomic::{AtomicU32, Ordering};
+use std::os::fd::RawFd;
 use std::sync::Mutex;
 
 use super::sys::{
-    KVM_DIRTY_GFN_F_DIRTY, KVM_DIRTY_GFN_F_MASK, KVM_DIRTY_GFN_F_RESET, KvmDirtyGfn, unmap_ram,
+    KVM_DIRTY_GFN_F_DIRTY, KVM_DIRTY_GFN_F_MASK, KVM_DIRTY_GFN_F_RESET, KVM_DIRTY_LOG_PAGE_OFFSET,
+    KvmDirtyGfn, MAP_FAILED, MAP_SHARED, PROT_READ, PROT_WRITE, last_errno, mmap, unmap_ram,
 };
 
 /// Preferred per-vCPU dirty ring size: 64 KiB (4096 `KvmDirtyGfn` entries).
 pub(super) const DIRTY_RING_PREFERRED_BYTES: usize = 64 * 1024;
 
 pub(super) struct VcpuDirtyRing {
-    pub(super) base: usize,
-    pub(super) size: usize,
-    pub(super) entries: usize,
+    base: usize,
+    size: usize,
+    entries: usize,
     /// Serializes harvesting this vCPU's dirty ring (`fetch_index` + `DIRTY -> RESET`
     /// transitions) across `run()`'s `KVM_EXIT_DIRTY_RING_FULL`, `destroy_vcpu()`,
     /// `set_dirty_tracking(false)`, and `take_dirty()`.
-    pub(super) fetch_index: Mutex<usize>,
+    fetch_index: Mutex<usize>,
 }
 
 impl Drop for VcpuDirtyRing {
@@ -33,6 +35,31 @@ impl Drop for VcpuDirtyRing {
 }
 
 impl VcpuDirtyRing {
+    pub(super) fn map(vcpu_fd: RawFd, bytes: usize) -> Result<Self, i32> {
+        let ring_offset = (KVM_DIRTY_LOG_PAGE_OFFSET * crate::sys::host_page_size()) as i64;
+        // SAFETY: `vcpu_fd` is a valid KVM vCPU fd on a VM with `KVM_CAP_DIRTY_LOG_RING`
+        // enabled at `bytes` bytes; `ring_offset` is `KVM_DIRTY_LOG_PAGE_OFFSET * host_page_size`.
+        let ring_ptr = unsafe {
+            mmap(
+                core::ptr::null_mut(),
+                bytes,
+                PROT_READ | PROT_WRITE,
+                MAP_SHARED,
+                vcpu_fd,
+                ring_offset,
+            )
+        };
+        if ring_ptr == MAP_FAILED {
+            return Err(last_errno());
+        }
+        Ok(Self {
+            base: ring_ptr as usize,
+            size: bytes,
+            entries: bytes / core::mem::size_of::<KvmDirtyGfn>(),
+            fetch_index: Mutex::new(0),
+        })
+    }
+
     /// Return `true` if the next entry at `fetch_index` is currently marked `DIRTY`.
     pub(super) fn has_dirty(&self) -> bool {
         let idx = *self

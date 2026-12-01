@@ -61,9 +61,9 @@ pub use service::{
     DEFAULT_RAFT_COMPACT_TRAILING_ENTRIES, DataService, DataServiceConfig, FrozenDataSnapshot,
 };
 pub use tls::{
-    DEFAULT_DATA_CLIENT_ROLES, DEFAULT_DATA_SVID_SHARD, DEFAULT_TLS_HANDSHAKE_TIMEOUT,
-    DEFAULT_TLS_SERVER_NAME, DataNodeMtlsConfig, DataPeerShardServerVerifier,
-    DataRaftPeerMtlsConfig, default_tls_server_name, load_svid_from_pem_files,
+    DEFAULT_DATA_CLIENT_ROLES, DEFAULT_DATA_SVID_SHARD, DEFAULT_SVID_RELOAD_INTERVAL_MS,
+    DEFAULT_TLS_HANDSHAKE_TIMEOUT, DEFAULT_TLS_SERVER_NAME, DataNodeMtlsConfig,
+    DataPeerShardServerVerifier, DataRaftPeerMtlsConfig, default_tls_server_name,
     parse_svid_role_list, parse_tls_server_name,
 };
 pub use util::{Clock, FastBuildHasher, ManualClock, SystemClock};

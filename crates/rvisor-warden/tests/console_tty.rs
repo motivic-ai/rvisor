@@ -442,7 +442,7 @@ fn tty_host_terminal_is_raw_while_running_and_restored_on_exit() {
     let dir = TempDir::with_busybox(&elf);
     let cases: [(&[&str], Option<i32>); 3] = [
         (&["--tty", "--run", "/bin/sh"], Some(128 + 9)),
-        (&["--tty", "--run", "/bin/missing"], Some(1)),
+        (&["--tty", "--run", "/bin/missing"], Some(125)),
         (&["--tty", "--run", "/bin/sh"], None),
     ];
     for (args, code) in cases {

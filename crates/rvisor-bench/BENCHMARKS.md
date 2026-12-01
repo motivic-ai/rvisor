@@ -3015,3 +3015,49 @@ Quiesce blackout ratio (execve p50 / SCM_RIGHTS p50):
 ```
 
 </details>
+
+## Idle footprint including a Firecracker guest kernel
+
+Five rotated-order trials of one, four, and eight live guests on an Intel Xeon 6975P-C, 192 logical CPUs, Ubuntu 24.04.5 LTS x86-64, Linux 7.0.0-1017-aws, virtualized with KVM. Each runtime runs the same statically linked GCC 13.3.0 `-O2` C binary. It prints a ready marker and sleeps. Native Linux uses a process. Runsc release-20261123.2 and the release rvisor warden use systrap. Firecracker 1.18.0 boots one vCPU from a read-only ext4 disk using its CI Linux 6.1.188 x86-64 kernel and the probe as PID 1, with 128 or 512 MiB configured guest RAM. The runtime-only command bypasses scheduling and control services.
+
+One unrecorded guest warms each runtime. Each cohort owns a fresh cgroup v2 leaf. At each size every guest has reported ready and stays alive for a further 500 ms. Host PSS sums all processes in the leaf. The charge is `memory.current`, including resident anonymous and file pages and kernel charges. Shared pages can be charged to the earlier group which populated them. The added charge uses (eight minus one) / seven within each trial, then reports its median and full range. This average over seven additions does not predict exhaustion, memory under load, or boot latency.
+
+Source of the benchmark: `c84fa316`. Measured warden: integrated tree `8e7ccc37fbec044044d789300bb130bd1803e417` (base `70d1e597`, shell `16adff54`, guest exec `b12c8e57`, image restore `730803d6`), rustc 1.100.0 optimized. The public commits listed above reconstruct this tree. The output includes all five trials and the proportional size of the single guest-RAM mapping when it can be uniquely identified. [Raw JSONL](idle-footprint/idle-x86_64.jsonl)
+
+After building the warden with `cargo build --release -p rvisor-warden`, run from the checkout on a Linux KVM host with a writable cgroup v2 subtree, GCC with static libc, util-linux and e2fsprogs:
+
+```sh
+sudo python3 crates/rvisor-bench/idle-footprint/bench.py \
+  --warden target/release/rvisor-warden --runsc "$RUNSC" \
+  --firecracker "$FIRECRACKER" --kernel "$VMLINUX"
+```
+
+The reference binaries were [Firecracker v1.18.0](https://github.com/firecracker-microvm/firecracker/releases/tag/v1.18.0), [Firecracker CI vmlinux 6.1.188](https://s3.amazonaws.com/spec.ccfc.min/firecracker-ci/20261125-454a9e84e707-0/x86_64/vmlinux-6.1.188) (SHA-256 `c4a387bc61810cc7d3b8fab6136964cbcdb4007a7b6586c08361b83595791648`) and [gVisor release-20261123.2](https://github.com/google/gvisor/releases/tag/release-20261123.2). The image and per-guest cgroups are built and removed by the runner.
+
+| Runtime | One guest PSS, MiB | One guest charge, MiB | Four guests, MiB charged | Eight guests, MiB charged | Added charge per guest, 1→8 (range), MiB |
+|---|---:|---:|---:|---:|---:|
+| native | 0.64 | 0.28 | 1.03 | 1.36 | 0.18 (0.14–0.18) |
+| runsc | 56.75 | 38.77 | 124.79 | 230.14 | 27.13 (26.88–28.07) |
+| rvisor | 11.90 | 6.62 | 24.75 | 46.00 | 5.65 (5.62–5.68) |
+| firecracker-128 | 46.13 | 44.29 | 177.14 | 354.63 | 44.32 (44.23–44.36) |
+| firecracker-512 | 51.50 | 49.99 | 199.20 | 398.02 | 49.72 (49.70–49.93) |
+
+### Cold launch to a guest userspace marker
+
+Separately, on the same host, with five rotated cohorts of eight retained guests per runtime (200 markers), the release benchmark at `bde65652` ran:
+
+```sh
+sudo timeout 160 python3 crates/rvisor-bench/idle-footprint/bench.py \
+  --warden "$WARDEN" --runsc "$RUNSC" --firecracker "$FIRECRACKER" \
+  --kernel "$VMLINUX" --serial-ready --counts 8 --runs 5
+```
+
+All eight guests in each cohort remained live through the last marker. Each process-launch interval starts before launching the runtime, and ends when the host reads the guest's readiness marker. The cohort rate divides eight by elapsed time from the first launch to the eighth marker, including work between launches. Test artifacts were prepared once, and the scored run followed a one-guest warm-up per runtime. Direct rvisor used the optimized combined warden at `775bfc2a` (the earlier tree with full-capture streaming `32a942a8` and KVM clock frequency lookup `0f34a5d4`). Runsc used systrap. Firecracker booted a fresh operating system with a serial console on nested KVM. There was no restored VM template in this test. These rates are at runtime boundaries and exclude API/scheduling work. [Raw launch samples](idle-footprint/boot-x86_64.jsonl)
+
+| Runtime | Process launch → guest marker, median (range) ms | Eight serial live guests, median (range) /s |
+|---|---:|---:|
+| native | 2.26 (1.77–14.55) | 295.53 (236.65–333.64) |
+| runsc | 69.56 (56.96–78.85) | 14.21 (13.95–14.48) |
+| rvisor | 6.84 (6.09–27.48) | 118.53 (105.70–127.50) |
+| firecracker-128 | 707.16 (677.70–718.73) | 1.43 (1.41–1.44) |
+| firecracker-512 | 720.33 (711.64–731.44) | 1.39 (1.38–1.39) |

@@ -675,6 +675,13 @@ pub struct ServiceAutoscalerSignals {
     pub service_id: String,
     pub in_flight_requests: u64,
     pub held_requests: u64,
+    pub held_total: u64,
+    pub held_served: u64,
+    pub held_timed_out: u64,
+    pub held_rejected: u64,
+    pub held_wake_failed: u64,
+    /// Dropped while held, before any of the outcomes above (client went away).
+    pub held_abandoned: u64,
     pub active_connections: u64,
     pub ready_replicas: usize,
     pub draining_replicas: usize,
@@ -1691,6 +1698,12 @@ impl Body for RouterBody {
 struct RouterCounters {
     active_connections: AtomicU64,
     held_requests: AtomicU64,
+    held_total: AtomicU64,
+    held_served: AtomicU64,
+    held_timed_out: AtomicU64,
+    held_rejected: AtomicU64,
+    held_wake_failed: AtomicU64,
+    held_abandoned: AtomicU64,
     total_requests: AtomicU64,
     rejected_auth: AtomicU64,
     rejected_503: AtomicU64,
@@ -1702,6 +1715,12 @@ impl RouterCounters {
         Self {
             active_connections: AtomicU64::new(0),
             held_requests: AtomicU64::new(0),
+            held_total: AtomicU64::new(0),
+            held_served: AtomicU64::new(0),
+            held_timed_out: AtomicU64::new(0),
+            held_rejected: AtomicU64::new(0),
+            held_wake_failed: AtomicU64::new(0),
+            held_abandoned: AtomicU64::new(0),
             total_requests: AtomicU64::new(0),
             rejected_auth: AtomicU64::new(0),
             rejected_503: AtomicU64::new(0),
@@ -1741,10 +1760,12 @@ impl Drop for ActiveConnGuard {
 
 struct HeldRequestGuard<'a> {
     counter: &'a AtomicU64,
+    outcome: &'a AtomicU64,
 }
 
 impl Drop for HeldRequestGuard<'_> {
     fn drop(&mut self) {
+        self.outcome.fetch_add(1, Ordering::AcqRel);
         self.counter.fetch_sub(1, Ordering::AcqRel);
     }
 }
@@ -1883,8 +1904,10 @@ impl RouterCore {
         }
 
         self.counters.held_requests.fetch_add(1, Ordering::AcqRel);
-        let _held_guard = HeldRequestGuard {
+        self.counters.held_total.fetch_add(1, Ordering::Relaxed);
+        let mut held = HeldRequestGuard {
             counter: &self.counters.held_requests,
+            outcome: &self.counters.held_abandoned,
         };
         let head_bytes = estimate_request_head_bytes(req);
 
@@ -1892,27 +1915,42 @@ impl RouterCore {
             .acquire_or_hold_async(&self.pool, head_bytes, ctx, load_ttl, Some(wakeup))
             .await
         {
-            Ok(lease) => Ok(lease),
-            Err(ScaleFromZeroError::ColdStartTimeout) => Err((
-                StatusCode::SERVICE_UNAVAILABLE,
-                Some(1),
-                "scale-from-zero cold start timed out",
-            )),
-            Err(ScaleFromZeroError::HoldLimitExceeded) => Err((
-                StatusCode::SERVICE_UNAVAILABLE,
-                Some(2),
-                "scale-from-zero hold limit exceeded",
-            )),
-            Err(ScaleFromZeroError::NoReadyReplicas) => Err((
-                StatusCode::SERVICE_UNAVAILABLE,
-                Some(1),
-                "no ready replicas",
-            )),
-            Err(ScaleFromZeroError::WakeupFailed(_)) => Err((
-                StatusCode::SERVICE_UNAVAILABLE,
-                Some(2),
-                "scale-from-zero replica wakeup failed",
-            )),
+            Ok(lease) => {
+                held.outcome = &self.counters.held_served;
+                Ok(lease)
+            }
+            Err(ScaleFromZeroError::ColdStartTimeout) => {
+                held.outcome = &self.counters.held_timed_out;
+                Err((
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Some(1),
+                    "scale-from-zero cold start timed out",
+                ))
+            }
+            Err(ScaleFromZeroError::HoldLimitExceeded) => {
+                held.outcome = &self.counters.held_rejected;
+                Err((
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Some(2),
+                    "scale-from-zero hold limit exceeded",
+                ))
+            }
+            Err(ScaleFromZeroError::NoReadyReplicas) => {
+                held.outcome = &self.counters.held_rejected;
+                Err((
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Some(1),
+                    "no ready replicas",
+                ))
+            }
+            Err(ScaleFromZeroError::WakeupFailed(_)) => {
+                held.outcome = &self.counters.held_wake_failed;
+                Err((
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Some(2),
+                    "scale-from-zero replica wakeup failed",
+                ))
+            }
         }
     }
 
@@ -3097,6 +3135,12 @@ impl ServiceRouter {
             service_id: self.core.config.service_id.clone(),
             in_flight_requests: self.core.pool.total_in_flight(),
             held_requests: self.core.counters.held_requests.load(Ordering::Acquire),
+            held_total: self.core.counters.held_total.load(Ordering::Acquire),
+            held_served: self.core.counters.held_served.load(Ordering::Acquire),
+            held_timed_out: self.core.counters.held_timed_out.load(Ordering::Acquire),
+            held_rejected: self.core.counters.held_rejected.load(Ordering::Acquire),
+            held_wake_failed: self.core.counters.held_wake_failed.load(Ordering::Acquire),
+            held_abandoned: self.core.counters.held_abandoned.load(Ordering::Acquire),
             active_connections: self
                 .core
                 .counters

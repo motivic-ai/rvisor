@@ -16945,3 +16945,857 @@ candidate 8.436421, 7.774189, 6.983398, 8.980499, 7.224222, 7.554592, 7.780619, 
 ```
 
 In a separate release stack, 21 alternating pairs of Mac CLI exec to the first default Bash prompt (direct TCP to the same Linux host and a fresh shell each time) had medians 99.07 ms baseline and 84.17 ms candidate. Median paired saving 11.86 ms; candidate faster in 17/21. All 42 commands returned guest exit code 7. The local process benchmark above isolates the change from network variability.
+
+## Native arm64 (Neoverse-V2 CI-class VM): the #1244 batch in one command (`arm64_native_batch.sh`, issue #1371)
+
+Run by the devex lead on request (issue #1371) on 2026-12-01, at `3dc28e10404e801d9b8bf82b951480ff14c4d23d`: the head of pull request #1387 at the time, which is `main` `97205658` plus the batch script and swath docs. No Rust source differs from `97205658`. The raw output was posted on issue #1244 and is reproduced at the end of this section.
+
+### Environment
+
+- **Machine:** one native arm64 virtual machine of the class the `Linux (arm64)` CI leg uses (#1357), launched outside GitHub Actions. Arm Neoverse-V2 r0p1, 12 CPUs online (four reserved and burst to twelve, as stated by the devex lead), 8,962 MiB of RAM visible, `cntfrq_hz = 1000000000`. A VM, not bare metal. No `/dev/kvm`.
+- **OS / kernel:** `Linux 7.3.4 aarch64`. THP `always [madvise] never`, shmem `always within_size advise [never] deny force`. `Seccomp: 0`, `NoNewPrivs: 0`.
+- **CPU features:** SVE and SVE2 present with a vector length of 16 bytes (128 bits); no pointer authentication in `Features`; `ami_cpu_caps_mask = 0x7f00000000`.
+- **`runsc`:** `runsc version release-20261123.2` was on `PATH`, but every `runsc` invocation failed with `sidecar "gvisor_sentry" not usable: stat /usr/local/bin/gvisor-bin/gvisor_sentry: no such file or directory`. **Every `runsc` cell in this record is empty for that reason.**
+- **Toolchain & build profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `bench` / `release` profile (optimised).
+- **This is a new machine.** Nothing here may be set beside the Neoverse-V1 records (#526, #537, #1048) or the Docker records.
+- **Not verified here:** that a second launch gets the same CPU model (the devex lead saw Neoverse-V2 on two launches), anything with a working `runsc`, 256-bit SVE, bare-metal arm64, arm64 `/dev/kvm`.
+
+### Command
+
+```sh
+RVISOR_REQUIRE_SVE=1 RUNS=3 bash crates/rvisor-kernel-platform/benches/arm64_native_batch.sh
+```
+
+Every step printed `exit=0` except `kvm_probe` (`exit=1`, `/dev/kvm: No such file or directory`).
+
+### Three runs, each cell lists runs 1 / 2 / 3
+
+`trap_cost` (p50 unless marked):
+
+| Row | `PtracePlatform` | `SeccompTrapPlatform` (`spin_ns=0`) | `SeccompTrapPlatform` (default, adaptive 50 µs) |
+|---|---:|---:|---:|
+| `SYS_getpid` (µs) | 5.65 / 5.68 / 5.68 | 7.07 / 7.10 / 6.94 | **1.53 / 1.54 / 1.56** |
+| Page-fault round trip (µs) | 10.21 / 10.19 / 10.15 | 14.54 / 14.65 / 14.52 | **3.73 / 3.74 / 3.69** |
+| 4 KiB `map` (µs) | 5.05 / 5.04 / 5.02 | — | **1.31 / 1.30 / 1.33** |
+| 4 KiB `protect` (µs) | 4.63 / 4.61 / 4.58 | — | **0.98 / 1.03 / 1.02** |
+| 4 KiB `unmap` (µs) | 4.90 / 4.88 / 4.89 | — | **1.31 / 1.29 / 1.30** |
+
+Native `SYS_getpid` was 84.7 / 83.9 / 85.3 ns. `LinuxHost::monotonic_nanos` through the vDSO was 33.7 / 34.7 / 33.7 ns against 115.6 / 115.1 / 115.5 ns for the raw syscall.
+
+`runsc_scoreboard` (6-syscall runner; all three `runsc` rows `unavailable`):
+
+| Row | native | rvisor `SeccompTrap` (50 µs) | rvisor `PtracePlatform` |
+|---|---:|---:|---:|
+| `getpid` (ns) | 83.50 / 76.55 / 74.39 | 1,549.62 / 2,864.30 / 2,828.80 | 7,234.72 / 5,602.89 / 5,727.13 |
+| 16-byte `write` (ns) | 92.38 / 92.46 / 90.08 | 1,751.33 / 2,936.54 / 1,717.78 | 7,285.85 / 5,744.00 / 5,778.31 |
+| 4 KiB lazy page fault (µs) | 0.867 / 1.103 / 0.865 | 4.735 / 9.212 / 8.465 | 17.642 / 11.413 / 11.327 |
+
+`live_handover` (`SeccompTrapPlatform`, p50):
+
+| Row | Runs 1 / 2 / 3 |
+|---|---:|
+| `new_address_space`, `lifeline=0` (µs) | 300.9 / 373.6 / 335.7 |
+| `new_address_space`, `lifeline=100ms` (µs) | 316.2 / 379.7 / 345.4 |
+| Idle CPU, `lifeline=1000ms`, per 100 sandboxes (% of one core) | 0.220 / 0.171 / 0.124 |
+| Idle CPU, `lifeline=0` (% of one core) | 0.000 / 0.000 / 0.000 |
+| Stub PSS (KiB, both lifelines) | 20 / 20 / 20 |
+| Total cutover, 1 vCPU slot (µs) | 72.5 / 70.5 / 60.8 |
+| Total cutover, 4 vCPU slots (µs) | 129.1 / 112.5 / 119.9 |
+| Pre-commit abort + Blue resume (µs) | 41.4 / 40.5 / 37.1 |
+
+`dirty_pages` (µs):
+
+| Row | `seek_data` | `cachestat_hybrid` |
+|---|---:|---:|
+| `SharedMemfd` 64 MiB `25%_strided` | 1,375.7 / 1,368.9 / 1,387.5 | **173.2 / 177.7 / 173.9** |
+| `SharedMemfd` 64 MiB `1%_sparse` | 113.5 / 113.5 / 113.2 | **87.5 / 87.5 / 87.6** |
+| cross-mapping, 16 MiB `25%_strided` (1,024 pages expected) | 335.0 / 334.3 / 338.6 | 385.7 / 345.7 / 348.5 |
+| `MADV_PAGEOUT`, 16 MiB `25%_strided` (1,024 pages expected) | 336.6 / 332.6 / 337.1 | 361.8 / 359.0 / 362.0 |
+
+`UFFD_FEATURE_WP_ASYNC` + `PAGEMAP_SCAN`:
+
+| Row | `scan+rearm` (µs), runs 1 / 2 / 3 | `wp_fault` (ns/page) |
+|---|---:|---:|
+| 16 MiB `PrivateAnon`, 41 dirty pages | 15.6 / 14.8 / 15.6 | 768.2 / 747.7 / 768.6 |
+| 64 MiB `PrivateAnon`, 164 dirty pages | 58.2 / 57.3 / 57.9 | 741.6 / 736.2 / 737.2 |
+| 16 MiB `SharedMemfd`, 41 dirty pages | 15.8 / 16.1 / 15.9 | 771.5 / 768.8 / 783.3 |
+| 64 MiB `SharedMemfd`, 164 dirty pages | 64.7 / 60.0 / 60.1 | 801.6 / 795.3 / 809.4 |
+
+`workloads` (`--iters 5`, p50 per run):
+
+| Workload | native p50, runs 1 / 2 / 3 (ms) | `runsc` | rvisor p50, runs 1 / 2 / 3 (ms) |
+|---|---:|---|---:|
+| bash -lc true (Ubuntu root) | 2.13 / 2.38 / 17.91 | empty (sidecar missing) | 186.34 / 168.18 / 199.21 |
+| busybox sh -c true | 0.79 / 0.56 / 0.79 | empty (sidecar missing) | 7.68 / 7.92 / 8.33 |
+| busybox sh -c true (Ubuntu root) | 0.63 / 0.75 / 0.72 | empty (sidecar missing) | 125.54 / 135.93 / 124.74 |
+| process churn (200 x /bin/true) | 35.50 / 37.88 / 33.59 | empty (sidecar missing) | 652.39 / 672.18 / 732.16 |
+| file tree (3000 files: create, tar, rm) | 80.18 / 81.57 / 88.42 | empty (sidecar missing) | 235.55 / 237.62 / 269.01 |
+| glibc /usr/bin/true (dynamic) | 0.94 / 0.91 / 0.79 | empty (sidecar missing) | 119.34 / 120.65 / 138.62 |
+| bash to first prompt (pty) | 3.88 / 4.36 / 4.53 | empty (sidecar missing) | 161.59 / 208.10 / 192.55 |
+
+`arm64_cpu_state` (`RVISOR_REQUIRE_SVE=1`): 4 passed. Both backends report `VL 16 bytes; after a fault z0 16/16 p1 16/16; after an FP reload z0 16/16 p1 0/16`.
+
+### What was decided from it
+
+1. **Live stub handover (roadmap Decision 8) holds on a native host.** The lifeline costs 1.6–5.1% of `new_address_space` within a run while the same row moves 24% between runs, so no spawn penalty is measurable; stub PSS is 20 KiB either way; an idle sandbox with `lifeline=1000ms` costs 0.12–0.22% of one core per 100 sandboxes; cutover is 60.8–72.5 µs for one vCPU slot and 112.5–129.1 µs for four.
+2. **`cachestat_hybrid` (roadmap Decision 10) holds on arm64 Linux 7.3.** It is 7.7–8.0× faster than `seek_data` on 64 MiB `25%_strided` and 1.3× faster on `1%_sparse`. On the cross-mapping and `MADV_PAGEOUT` cases it is slower than `seek_data`: by 3–15% on the `25%_strided` rows in the table, and by 28–57% (7.7–13.4 µs) on the small `1%_sparse` and `25%_contig` rows that are only in the raw output. It still finds what `PAGEMAP_SCAN` misses.
+3. **Roadmap Decision 11 (no `UFFD_FEATURE_WP_ASYNC` re-arm on arm64) is reopened.** It rests on 661.6 µs to scan and re-arm 41 dirty pages on the Neoverse-V1 VM (about 16 µs per page, earlier in this file). Here the same row (16 MiB `PrivateAnon`) is 14.8–15.6 µs (0.36–0.38 µs per page), 42–45× lower and close to the x86-64 record; across all four rows the cost is 0.35–0.39 µs per page. The two records differ in CPU, kernel (7.0 against 7.3.4) and hypervisor, so this run cannot say which of them explains it.
+4. **Roadmap Open decision 1 (`PtracePlatform` against `runsc --platform=ptrace`) is not settled.** `PtracePlatform` `SYS_getpid` is 5.65–5.68 µs p50 in `trap_cost` here, but there is no `runsc` number from this machine to set it against.
+5. **`workloads` row 7 is filled for native and rvisor only:** `bash to first prompt (pty)` is 161.59 / 208.10 / 192.55 ms under rvisor against 3.88 / 4.36 / 4.53 ms native. The Ubuntu-root rows and `process churn` remain far from native; that cost is in the kernel swath's root file system set-up and fork/exec path, not in the platform layer (`busybox sh -c true` is 7.68–8.33 ms).
+6. **The `runsc_scoreboard` rvisor rows are not stable on this VM.** `SeccompTrap` `getpid` is 1,550 ns in run 1 and 2,829–2,864 ns in runs 2 and 3, while `trap_cost` measured 1.53–1.56 µs in all three of its runs. With a spread that wide nothing is decided from the scoreboard rows of this record.
+7. **SVE:** the lazy-FPSIMD check passes natively at a 128-bit vector length on both backends. The 256-bit check that #1244 asked for was not possible on this CPU.
+
+### Raw output (verbatim, both parts as posted on issue #1244)
+
+<details>
+<summary>Raw output</summary>
+
+```text
+=== vm ===
+12
+Mem:            8962         252        8827           0          15        8710
+ls: cannot access '/dev/kvm': No such file or directory
+gvisor-aarch64.tar.zstd: OK
+runsc version release-20261123.2
+spec: 1.2.1
+3dc28e10 [platform] Refresh arm64 swath docs after the #1362 scrum
+RVISOR_REQUIRE_SVE=1
+
+=== host ===
+3dc28e10404e801d9b8bf82b951480ff14c4d23d
+rustc 1.100.0 (0ef1bc386 2026-11-09)
+Linux 7.3.4 aarch64
+Architecture:                            aarch64
+CPU op-mode(s):                          64-bit
+Byte Order:                              Little Endian
+CPU(s):                                  12
+On-line CPU(s) list:                     0-11
+Vendor ID:                               ARM
+Model name:                              Neoverse-V2
+Model:                                   1
+Thread(s) per core:                      1
+Core(s) per cluster:                     12
+Socket(s):                               -
+Cluster(s):                              1
+Stepping:                                r0p1
+BogoMIPS:                                2000.00
+Flags:                                   fp asimd evtstrm aes pmull sha1 sha2 crc32 atomics fphp asimdhp cpuid asimdrdm jscvt fcma lrcpc dcpop sha3 asimddp sha512 sve asimdfhm dit uscat ilrcpc flagm sb dcpodp sve2 sveaes svepmull svebitperm svesha3 flagm2 frint svei8mm svebf16 i8mm bf16 dgh rng bti
+NUMA node(s):                            1
+NUMA node0 CPU(s):                       0-11
+Vulnerability Gather data sampling:      Not affected
+Vulnerability Ghostwrite:                Not affected
+Vulnerability Indirect target selection: Not affected
+Vulnerability Itlb multihit:             Not affected
+Vulnerability L1tf:                      Not affected
+Vulnerability Mds:                       Not affected
+Vulnerability Meltdown:                  Not affected
+Vulnerability Mmio stale data:           Not affected
+Vulnerability Old microcode:             Not affected
+Vulnerability Reg file data sampling:    Not affected
+Vulnerability Retbleed:                  Not affected
+Vulnerability Spec rstack overflow:      Not affected
+Vulnerability Spec store bypass:         Mitigation; Speculative Store Bypass disabled via prctl
+Vulnerability Spectre v1:                Mitigation; __user pointer sanitization
+Vulnerability Spectre v2:                Vulnerable: Unprivileged eBPF enabled
+Vulnerability Srbds:                     Not affected
+Vulnerability Tsa:                       Not affected
+Vulnerability Tsx async abort:           Not affected
+Vulnerability Vmscape:                   Not affected
+Features	: fp asimd evtstrm aes pmull sha1 sha2 crc32 atomics fphp asimdhp cpuid asimdrdm jscvt fcma lrcpc dcpop sha3 asimddp sha512 sve asimdfhm dit uscat ilrcpc flagm sb dcpodp sve2 sveaes svepmull svebitperm svesha3 flagm2 frint svei8mm svebf16 i8mm bf16 dgh rng bti
+/sys/kernel/mm/transparent_hugepage/enabled:always [madvise] never
+/sys/kernel/mm/transparent_hugepage/shmem_enabled:always within_size advise [never] deny force
+NoNewPrivs:	0
+Seccomp:	0
+Seccomp_filters:	0
+runsc version release-20261123.2
+spec: 1.2.1
+step=host exit=0
+
+=== kvm_probe ===
+/dev/kvm: No such file or directory
+step=kvm_probe exit=1
+
+=== arm64_cpu_state ===
+   Compiling rvisor-kernel-abi v0.1.0 (/home/runner/oneoff/crates/rvisor-kernel-abi)
+   Compiling rvisor-kernel-arch v0.1.0 (/home/runner/oneoff/crates/rvisor-kernel-arch)
+   Compiling rvisor-kernel-core v0.1.0 (/home/runner/oneoff/crates/rvisor-kernel-core)
+   Compiling rvisor-kernel-table v0.1.0 (/home/runner/oneoff/crates/rvisor-kernel-table)
+   Compiling rvisor-kernel-frames v0.1.0 (/home/runner/oneoff/crates/rvisor-kernel-frames)
+   Compiling rvisor-kernel-platform v0.1.0 (/home/runner/oneoff/crates/rvisor-kernel-platform)
+    Finished `release` profile [optimized] target(s) in 4.69s
+     Running tests/arm64_cpu_state.rs (target/release/build/rvisor-kernel-platform/4b994b290f616715/out/arm64_cpu_state-4b994b290f616715)
+
+running 4 tests
+test arm64_guest_pointer_authentication_does_not_depend_on_the_host_process ... NOT EXERCISED: this host has no pointer authentication (pacia1716 is a NOP)
+ok
+test arm64_host_cpu_features_describe_this_host ... host: CpuFeatures {
+    hwcap: 0x2ff3ffff,
+    hwcap2: 0x3f3bf,
+    id_aa64isar0: 0x1021100110212120,
+    id_aa64isar1: 0x11101100211002,
+    id_aa64pfr0: 0x1000100110011,
+    id_aa64pfr1: 0x1,
+    id_aa64mmfr0: 0x111ff000000,
+    id_aa64mmfr1: 0x0,
+    dczid_el0: 0x4,
+    ctr_el0: 0xb444c004,
+}
+ok
+test arm64_host_info_reports_geometry_counter_and_ami_caps ... host info: Arm64HostInfo {
+    features: CpuFeatures {
+        hwcap: 0x2ff3ffff,
+        hwcap2: 0x3f3bf,
+        id_aa64isar0: 0x1021100110212120,
+        id_aa64isar1: 0x11101100211002,
+        id_aa64pfr0: 0x1000100110011,
+        id_aa64pfr1: 0x1,
+        id_aa64mmfr0: 0x111ff000000,
+        id_aa64mmfr1: 0x0,
+        dczid_el0: 0x4,
+        ctr_el0: 0xb444c004,
+    },
+    guest_view: CpuFeatures {
+        hwcap: 0xfb3f7ff,
+        hwcap2: 0xe181,
+        id_aa64isar0: 0x0,
+        id_aa64isar1: 0x0,
+        id_aa64pfr0: 0x0,
+        id_aa64pfr1: 0x0,
+        id_aa64mmfr0: 0x0,
+        id_aa64mmfr1: 0x0,
+        dczid_el0: 0x4,
+        ctr_el0: 0xb444c004,
+    },
+    pac_keys_disabled: true,
+    cntfrq_hz: 0x3b9aca00,
+    page_size_bytes: 0x1000,
+    dczid_block_bytes: Some(
+        0x40,
+    ),
+    ctr_dminline_bytes: 0x40,
+    ctr_iminline_bytes: 0x40,
+    ami_cpu_caps_mask: 0x7f00000000,
+}
+ok
+test arm64_sve_state_survives_a_fault_and_is_dropped_by_an_fp_reload ... systrap: VL 16 bytes; after a fault z0 16/16 p1 16/16; after an FP reload z0 16/16 p1 0/16
+ptrace: VL 16 bytes; after a fault z0 16/16 p1 16/16; after an FP reload z0 16/16 p1 0/16
+ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+step=arm64_cpu_state exit=0
+
+=== trap_cost.1 ===
+   Compiling rvisor-kernel-platform v0.1.0 (/home/runner/oneoff/crates/rvisor-kernel-platform)
+    Finished `bench` profile [optimized] target(s) in 0.37s
+     Running benches/trap_cost.rs (target/release/build/rvisor-kernel-platform/ef363e32d9e1fdb0/out/trap_cost-ef363e32d9e1fdb0)
+=== arm64 Syscall Trap Cost (SYS_getpid, warmup=500, n=10000) ===
+native Linux SYS_getpid              | mean=   0.085 us (84.7 ns/call, n=100000)
+PtracePlatform (PTRACE_SYSEMU)       | mean=    5.69 us | p50=    5.65 us | p95=    5.72 us | p99=    5.97 us
+SeccompTrapPlatform (spin_ns=0)      | mean=    7.11 us | p50=    7.07 us | p95=    7.18 us | p99=    9.23 us
+SeccompTrapPlatform (default, adaptive 50us) | mean=    1.54 us | p50=    1.53 us | p95=    1.56 us | p99=    1.58 us
+
+=== arm64 Page-Fault Round Trip (#PF -> Platform::map 4 KiB -> resume, warmup=1x512, n=2560 faults) ===
+PtracePlatform (fault+map+resume)    | mean=   10.28 us | p50=   10.21 us | p95=   10.44 us | p99=   13.45 us
+SeccompTrapPlatform (spin_ns=0)      | mean=   14.64 us | p50=   14.54 us | p95=   14.77 us | p99=   18.05 us
+SeccompTrapPlatform (default, adaptive 50us) | mean=    3.77 us | p50=    3.73 us | p95=    3.80 us | p99=    4.47 us
+
+=== arm64 Platform MM Operations (4 KiB, warmup=50, n=500) ===
+PtracePlatform                       | map p50=   5.05 us (mean    5.16) | protect p50=   4.63 us (mean    4.66) | unmap p50=   4.90 us (mean    4.92)
+SeccompTrapPlatform (spin_ns=0)      | map p50=   6.84 us (mean    6.88) | protect p50=   6.41 us (mean    6.48) | unmap p50=   6.75 us (mean    6.85)
+SeccompTrapPlatform (default, adaptive 50us) | map p50=   1.31 us (mean    1.37) | protect p50=   0.98 us (mean    1.02) | unmap p50=   1.31 us (mean    1.33)
+
+=== Host Clock Reads (LinuxHost vDSO vs raw SYS_clock_gettime, warmup=10000, n=500000) ===
+LinuxHost::monotonic_nanos (vDSO)    | mean=    33.7 ns/call
+raw SYS_clock_gettime(MONOTONIC)     | mean=   115.6 ns/call
+LinuxHost::boottime_nanos (vDSO)     | mean=    33.7 ns/call
+raw SYS_clock_gettime(BOOTTIME)      | mean=   115.8 ns/call
+LinuxHost::realtime_nanos (vDSO)     | mean=    33.9 ns/call
+raw SYS_clock_gettime(REALTIME)      | mean=   110.7 ns/call
+std::time::Instant::now() (ref)      | mean=    33.1 ns/call
+step=trap_cost.1 exit=0
+
+=== trap_cost.2 ===
+    Finished `bench` profile [optimized] target(s) in 0.03s
+     Running benches/trap_cost.rs (target/release/build/rvisor-kernel-platform/ef363e32d9e1fdb0/out/trap_cost-ef363e32d9e1fdb0)
+=== arm64 Syscall Trap Cost (SYS_getpid, warmup=500, n=10000) ===
+native Linux SYS_getpid              | mean=   0.084 us (83.9 ns/call, n=100000)
+PtracePlatform (PTRACE_SYSEMU)       | mean=    5.73 us | p50=    5.68 us | p95=    5.75 us | p99=    6.23 us
+SeccompTrapPlatform (spin_ns=0)      | mean=    7.15 us | p50=    7.10 us | p95=    7.23 us | p99=    9.33 us
+SeccompTrapPlatform (default, adaptive 50us) | mean=    1.56 us | p50=    1.54 us | p95=    1.57 us | p99=    1.60 us
+
+=== arm64 Page-Fault Round Trip (#PF -> Platform::map 4 KiB -> resume, warmup=1x512, n=2560 faults) ===
+PtracePlatform (fault+map+resume)    | mean=   10.29 us | p50=   10.19 us | p95=   10.40 us | p99=   13.49 us
+SeccompTrapPlatform (spin_ns=0)      | mean=   14.77 us | p50=   14.65 us | p95=   14.91 us | p99=   18.73 us
+SeccompTrapPlatform (default, adaptive 50us) | mean=    3.79 us | p50=    3.74 us | p95=    3.83 us | p99=    4.40 us
+
+=== arm64 Platform MM Operations (4 KiB, warmup=50, n=500) ===
+PtracePlatform                       | map p50=   5.04 us (mean    5.13) | protect p50=   4.61 us (mean    4.66) | unmap p50=   4.88 us (mean    4.92)
+SeccompTrapPlatform (spin_ns=0)      | map p50=   6.79 us (mean    6.87) | protect p50=   6.35 us (mean    6.39) | unmap p50=   6.67 us (mean    6.77)
+SeccompTrapPlatform (default, adaptive 50us) | map p50=   1.30 us (mean    1.37) | protect p50=   1.03 us (mean    1.01) | unmap p50=   1.29 us (mean    1.28)
+
+=== Host Clock Reads (LinuxHost vDSO vs raw SYS_clock_gettime, warmup=10000, n=500000) ===
+LinuxHost::monotonic_nanos (vDSO)    | mean=    34.7 ns/call
+raw SYS_clock_gettime(MONOTONIC)     | mean=   115.1 ns/call
+LinuxHost::boottime_nanos (vDSO)     | mean=    34.8 ns/call
+raw SYS_clock_gettime(BOOTTIME)      | mean=   116.0 ns/call
+LinuxHost::realtime_nanos (vDSO)     | mean=    34.8 ns/call
+raw SYS_clock_gettime(REALTIME)      | mean=   110.5 ns/call
+std::time::Instant::now() (ref)      | mean=    33.2 ns/call
+step=trap_cost.2 exit=0
+
+=== trap_cost.3 ===
+    Finished `bench` profile [optimized] target(s) in 0.03s
+     Running benches/trap_cost.rs (target/release/build/rvisor-kernel-platform/ef363e32d9e1fdb0/out/trap_cost-ef363e32d9e1fdb0)
+=== arm64 Syscall Trap Cost (SYS_getpid, warmup=500, n=10000) ===
+native Linux SYS_getpid              | mean=   0.085 us (85.3 ns/call, n=100000)
+PtracePlatform (PTRACE_SYSEMU)       | mean=    5.73 us | p50=    5.68 us | p95=    5.75 us | p99=    6.72 us
+SeccompTrapPlatform (spin_ns=0)      | mean=    6.99 us | p50=    6.94 us | p95=    7.04 us | p99=    8.73 us
+SeccompTrapPlatform (default, adaptive 50us) | mean=    1.57 us | p50=    1.56 us | p95=    1.59 us | p99=    1.61 us
+
+=== arm64 Page-Fault Round Trip (#PF -> Platform::map 4 KiB -> resume, warmup=1x512, n=2560 faults) ===
+PtracePlatform (fault+map+resume)    | mean=   10.27 us | p50=   10.15 us | p95=   10.37 us | p99=   13.48 us
+SeccompTrapPlatform (spin_ns=0)      | mean=   14.62 us | p50=   14.52 us | p95=   14.83 us | p99=   17.80 us
+SeccompTrapPlatform (default, adaptive 50us) | mean=    3.73 us | p50=    3.69 us | p95=    3.78 us | p99=    4.78 us
+
+=== arm64 Platform MM Operations (4 KiB, warmup=50, n=500) ===
+PtracePlatform                       | map p50=   5.02 us (mean    5.11) | protect p50=   4.58 us (mean    4.60) | unmap p50=   4.89 us (mean    4.95)
+SeccompTrapPlatform (spin_ns=0)      | map p50=   6.81 us (mean    6.89) | protect p50=   6.36 us (mean    6.41) | unmap p50=   6.64 us (mean    6.72)
+SeccompTrapPlatform (default, adaptive 50us) | map p50=   1.33 us (mean    1.41) | protect p50=   1.02 us (mean    1.03) | unmap p50=   1.30 us (mean    1.30)
+
+=== Host Clock Reads (LinuxHost vDSO vs raw SYS_clock_gettime, warmup=10000, n=500000) ===
+LinuxHost::monotonic_nanos (vDSO)    | mean=    33.7 ns/call
+raw SYS_clock_gettime(MONOTONIC)     | mean=   115.5 ns/call
+LinuxHost::boottime_nanos (vDSO)     | mean=    33.7 ns/call
+raw SYS_clock_gettime(BOOTTIME)      | mean=   115.7 ns/call
+LinuxHost::realtime_nanos (vDSO)     | mean=    33.9 ns/call
+raw SYS_clock_gettime(REALTIME)      | mean=   110.2 ns/call
+std::time::Instant::now() (ref)      | mean=    33.2 ns/call
+step=trap_cost.3 exit=0
+
+=== runsc_scoreboard.1 ===
+   Compiling rvisor-kernel-platform v0.1.0 (/home/runner/oneoff/crates/rvisor-kernel-platform)
+    Finished `bench` profile [optimized] target(s) in 0.72s
+     Running benches/runsc_scoreboard.rs (target/release/build/rvisor-kernel-platform/bb983a508f4dd161/out/runsc_scoreboard-bb983a508f4dd161)
+=== 3-Column arm64 Guest Scoreboard (native Linux | runsc | rvisor) ===
+host: Linux 7.3.4 | 12 CPUs | page 4096 B | THP enabled always [madvise] never | shmem_enabled always within_size advise [never] deny force
+guest binary: scoreboard_guest.c (-O2 -static -nostdlib -no-pie, 3992 bytes)
+runsc comparator: /usr/local/bin/runsc (runsc version release-20261123.2; spec: 1.2.1)
+workload args: syscall 20000 getpid (500 warmup) | writeio 20000 x 16 B write(2) to /dev/null (500 warmup) | pagefault 1024 pages (4 MiB anonymous mmap)
+noop (start-up): not timed here; the shim skips process set-up, see `cargo xtask bench runtime`
+
+--- Column 1: Native Linux ---
+native Linux                         | syscall=    83.50 ns ( 0.084 us) | writeio=    92.38 ns | page_fault=  0.867 us (mmap+fault=  0.868 us)
+
+--- Column 2: gVisor runsc ---
+runsc --platform=systrap             | unavailable (syscall=Err("exit status 128: creating container: cannot create sandbox: cannot create sandbox process: sidecar \"gvisor_sentry\" not usable: stat /usr/local/bin/gvisor-bin/gvisor_sentry: no such file or directory"), writeio=Err("exit status 128"), pagefault=Err("exit status 128: creating container: cannot create sandbox: cannot create sandbox process: sidecar \"gvisor_sentry\" not usable: stat /usr/local/bin/gvisor-bin/gvisor_sentry: no such file or directory"))
+runsc --platform=kvm (nesting unknown (no arm64 check)) | unavailable (syscall=Err("exit status 128: creating container: cannot create sandbox: cannot create sandbox process: sidecar \"gvisor_sentry\" not usable: stat /usr/local/bin/gvisor-bin/gvisor_sentry: no such file or directory"), writeio=Err("exit status 128"), pagefault=Err("exit status 128: creating container: cannot create sandbox: cannot create sandbox process: sidecar \"gvisor_sentry\" not usable: stat /usr/local/bin/gvisor-bin/gvisor_sentry: no such file or directory"))
+runsc --platform=ptrace              | unavailable (syscall=Err("exit status 128: creating container: cannot create sandbox: cannot create sandbox process: sidecar \"gvisor_sentry\" not usable: stat /usr/local/bin/gvisor-bin/gvisor_sentry: no such file or directory"), writeio=Err("exit status 128"), pagefault=Err("exit status 128: creating container: cannot create sandbox: cannot create sandbox process: sidecar \"gvisor_sentry\" not usable: stat /usr/local/bin/gvisor-bin/gvisor_sentry: no such file or directory"))
+
+--- Column 3: rvisor (Platform + minimal 6-syscall ELF64 runner) ---
+rvisor SeccompTrap (spin_ns=50us)    | syscall=  1549.62 ns ( 1.550 us) | writeio=  1751.33 ns | lazy_pf=  4.735 us (mmap+pf=  4.745 us, faults=1024) | eager_mmap= 1.316 us (mmap+pf= 1.331 us, faults=0)
+rvisor SeccompTrap (spin_ns=0)       | syscall=  7195.57 ns ( 7.196 us) | writeio= 12251.47 ns | lazy_pf= 34.516 us (mmap+pf= 34.561 us, faults=1024) | eager_mmap= 1.318 us (mmap+pf= 1.393 us, faults=0)
+rvisor KvmPlatform                   | skipped (no arm64 KvmPlatform yet)
+rvisor PtracePlatform                | syscall=  7234.72 ns ( 7.235 us) | writeio=  7285.85 ns | lazy_pf= 17.642 us (mmap+pf= 17.694 us, faults=1024) | eager_mmap= 1.248 us (mmap+pf= 1.307 us, faults=0)
+step=runsc_scoreboard.1 exit=0
+
+=== runsc_scoreboard.2 ===
+    Finished `bench` profile [optimized] target(s) in 0.03s
+     Running benches/runsc_scoreboard.rs (target/release/build/rvisor-kernel-platform/bb983a508f4dd161/out/runsc_scoreboard-bb983a508f4dd161)
+=== 3-Column arm64 Guest Scoreboard (native Linux | runsc | rvisor) ===
+host: Linux 7.3.4 | 12 CPUs | page 4096 B | THP enabled always [madvise] never | shmem_enabled always within_size advise [never] deny force
+guest binary: scoreboard_guest.c (-O2 -static -nostdlib -no-pie, 3992 bytes)
+runsc comparator: /usr/local/bin/runsc (runsc version release-20261123.2; spec: 1.2.1)
+workload args: syscall 20000 getpid (500 warmup) | writeio 20000 x 16 B write(2) to /dev/null (500 warmup) | pagefault 1024 pages (4 MiB anonymous mmap)
+noop (start-up): not timed here; the shim skips process set-up, see `cargo xtask bench runtime`
+
+--- Column 1: Native Linux ---
+native Linux                         | syscall=    76.55 ns ( 0.077 us) | writeio=    92.46 ns | page_fault=  1.103 us (mmap+fault=  1.104 us)
+
+--- Column 2: gVisor runsc ---
+runsc --platform=systrap             | unavailable (syscall=Err("exit status 128: creating container: cannot create sandbox: cannot create sandbox process: sidecar \"gvisor_sentry\" not usable: stat /usr/local/bin/gvisor-bin/gvisor_sentry: no such file or directory"), writeio=Err("exit status 128"), pagefault=Err("exit status 128: creating container: cannot create sandbox: cannot create sandbox process: sidecar \"gvisor_sentry\" not usable: stat /usr/local/bin/gvisor-bin/gvisor_sentry: no such file or directory"))
+runsc --platform=kvm (nesting unknown (no arm64 check)) | unavailable (syscall=Err("exit status 128: creating container: cannot create sandbox: cannot create sandbox process: sidecar \"gvisor_sentry\" not usable: stat /usr/local/bin/gvisor-bin/gvisor_sentry: no such file or directory"), writeio=Err("exit status 128"), pagefault=Err("exit status 128: creating container: cannot create sandbox: cannot create sandbox process: sidecar \"gvisor_sentry\" not usable: stat /usr/local/bin/gvisor-bin/gvisor_sentry: no such file or directory"))
+runsc --platform=ptrace              | unavailable (syscall=Err("exit status 128: creating container: cannot create sandbox: cannot create sandbox process: sidecar \"gvisor_sentry\" not usable: stat /usr/local/bin/gvisor-bin/gvisor_sentry: no such file or directory"), writeio=Err("exit status 128"), pagefault=Err("exit status 128: creating container: cannot create sandbox: cannot create sandbox process: sidecar \"gvisor_sentry\" not usable: stat /usr/local/bin/gvisor-bin/gvisor_sentry: no such file or directory"))
+
+--- Column 3: rvisor (Platform + minimal 6-syscall ELF64 runner) ---
+rvisor SeccompTrap (spin_ns=50us)    | syscall=  2864.30 ns ( 2.864 us) | writeio=  2936.54 ns | lazy_pf=  9.212 us (mmap+pf=  9.227 us, faults=1024) | eager_mmap= 1.907 us (mmap+pf= 1.926 us, faults=0)
+rvisor SeccompTrap (spin_ns=0)       | syscall= 17118.40 ns (17.118 us) | writeio= 17135.84 ns | lazy_pf= 15.854 us (mmap+pf= 15.878 us, faults=1024) | eager_mmap= 1.277 us (mmap+pf= 1.316 us, faults=0)
+rvisor KvmPlatform                   | skipped (no arm64 KvmPlatform yet)
+rvisor PtracePlatform                | syscall=  5602.89 ns ( 5.603 us) | writeio=  5744.00 ns | lazy_pf= 11.413 us (mmap+pf= 11.432 us, faults=1024) | eager_mmap= 1.097 us (mmap+pf= 1.160 us, faults=0)
+step=runsc_scoreboard.2 exit=0
+
+=== runsc_scoreboard.3 ===
+    Finished `bench` profile [optimized] target(s) in 0.03s
+     Running benches/runsc_scoreboard.rs (target/release/build/rvisor-kernel-platform/bb983a508f4dd161/out/runsc_scoreboard-bb983a508f4dd161)
+=== 3-Column arm64 Guest Scoreboard (native Linux | runsc | rvisor) ===
+host: Linux 7.3.4 | 12 CPUs | page 4096 B | THP enabled always [madvise] never | shmem_enabled always within_size advise [never] deny force
+guest binary: scoreboard_guest.c (-O2 -static -nostdlib -no-pie, 3992 bytes)
+runsc comparator: /usr/local/bin/runsc (runsc version release-20261123.2; spec: 1.2.1)
+workload args: syscall 20000 getpid (500 warmup) | writeio 20000 x 16 B write(2) to /dev/null (500 warmup) | pagefault 1024 pages (4 MiB anonymous mmap)
+noop (start-up): not timed here; the shim skips process set-up, see `cargo xtask bench runtime`
+
+--- Column 1: Native Linux ---
+native Linux                         | syscall=    74.39 ns ( 0.074 us) | writeio=    90.08 ns | page_fault=  0.865 us (mmap+fault=  0.866 us)
+
+--- Column 2: gVisor runsc ---
+runsc --platform=systrap             | unavailable (syscall=Err("exit status 128: creating container: cannot create sandbox: cannot create sandbox process: sidecar \"gvisor_sentry\" not usable: stat /usr/local/bin/gvisor-bin/gvisor_sentry: no such file or directory"), writeio=Err("exit status 128"), pagefault=Err("exit status 128: creating container: cannot create sandbox: cannot create sandbox process: sidecar \"gvisor_sentry\" not usable: stat /usr/local/bin/gvisor-bin/gvisor_sentry: no such file or directory"))
+runsc --platform=kvm (nesting unknown (no arm64 check)) | unavailable (syscall=Err("exit status 128: creating container: cannot create sandbox: cannot create sandbox process: sidecar \"gvisor_sentry\" not usable: stat /usr/local/bin/gvisor-bin/gvisor_sentry: no such file or directory"), writeio=Err("exit status 128"), pagefault=Err("exit status 128: creating container: cannot create sandbox: cannot create sandbox process: sidecar \"gvisor_sentry\" not usable: stat /usr/local/bin/gvisor-bin/gvisor_sentry: no such file or directory"))
+runsc --platform=ptrace              | unavailable (syscall=Err("exit status 128: creating container: cannot create sandbox: cannot create sandbox process: sidecar \"gvisor_sentry\" not usable: stat /usr/local/bin/gvisor-bin/gvisor_sentry: no such file or directory"), writeio=Err("exit status 128"), pagefault=Err("exit status 128: creating container: cannot create sandbox: cannot create sandbox process: sidecar \"gvisor_sentry\" not usable: stat /usr/local/bin/gvisor-bin/gvisor_sentry: no such file or directory"))
+
+--- Column 3: rvisor (Platform + minimal 6-syscall ELF64 runner) ---
+rvisor SeccompTrap (spin_ns=50us)    | syscall=  2828.80 ns ( 2.829 us) | writeio=  1717.78 ns | lazy_pf=  8.465 us (mmap+pf=  8.473 us, faults=1024) | eager_mmap= 1.247 us (mmap+pf= 1.270 us, faults=0)
+rvisor SeccompTrap (spin_ns=0)       | syscall=  6982.30 ns ( 6.982 us) | writeio= 10735.71 ns | lazy_pf= 28.152 us (mmap+pf= 28.175 us, faults=1024) | eager_mmap= 1.278 us (mmap+pf= 1.318 us, faults=0)
+rvisor KvmPlatform                   | skipped (no arm64 KvmPlatform yet)
+rvisor PtracePlatform                | syscall=  5727.13 ns ( 5.727 us) | writeio=  5778.31 ns | lazy_pf= 11.327 us (mmap+pf= 11.352 us, faults=1024) | eager_mmap= 1.281 us (mmap+pf= 1.330 us, faults=0)
+step=runsc_scoreboard.3 exit=0
+
+=== live_handover.1 ===
+   Compiling rvisor-kernel-platform v0.1.0 (/home/runner/oneoff/crates/rvisor-kernel-platform)
+    Finished `bench` profile [optimized] target(s) in 0.62s
+     Running benches/live_handover.rs (target/release/build/rvisor-kernel-platform/1bb51413f71ef72c/out/live_handover-1bb51413f71ef72c)
+live_handover (arm64 SeccompTrapPlatform) | pac_disabled=true | dczid=0x4 | ctr=0xb444c004
+
+=== Part 1: Transferable lifeline spawn/teardown (interleaved, N=50) ===
+  new_address_space (lifeline=0)   p50=  300.9 us  p95=  423.4 us  min=  226.8  max=  448.1
+  new_address_space (lifeline=100ms) p50=  316.2 us  p95=  438.4 us  min=  242.0  max=  450.7
+  spawn+destroy (lifeline=0)       p50=  326.5 us  p95=  478.6 us  min=  272.0  max=  539.9
+  spawn+destroy (lifeline=100ms)   p50=  384.0 us  p95=  484.6 us  min=  264.9  max=  513.1
+
+=== Part 2: Idle CPU & wakeups (32 simultaneous idle spaces, window=2000 ms) ===
+  lifeline=0 (PDEATHSIG)   cpu= 0.000 ms (schedstat)  per100=0.000% core  vol_ctxt=    0 (  0.0/sp/s)  nonvol=  0  med_pss=20 KiB
+  lifeline=50ms            cpu= 7.522 ms (schedstat)  per100=1.175% core  vol_ctxt= 1280 ( 20.0/sp/s)  nonvol=  0  med_pss=20 KiB
+  lifeline=100ms           cpu= 5.690 ms (schedstat)  per100=0.889% core  vol_ctxt=  640 ( 10.0/sp/s)  nonvol=  0  med_pss=20 KiB
+  lifeline=250ms           cpu=11.583 ms (schedstat)  per100=1.810% core  vol_ctxt=  256 (  4.0/sp/s)  nonvol=  0  med_pss=20 KiB
+  lifeline=1000ms          cpu= 1.410 ms (schedstat)  per100=0.220% core  vol_ctxt=   64 (  1.0/sp/s)  nonvol=  0  med_pss=20 KiB
+
+=== Part 3: Live stub handover cutover (1 vCPU slot(s), N=50) ===
+  1. export_space_live             p50=    2.7 us  p95=    2.9 us  min=    2.6  max=    8.9
+  2. encode + SCM_RIGHTS + decode  p50=    3.3 us  p95=    3.7 us  min=    3.3  max=    4.0
+  3. import_space_live (passive)   p50=   28.0 us  p95=   31.4 us  min=   26.6  max=   33.5
+  4. commit_space_handoff          p50=   16.1 us  p95=   23.0 us  min=   10.7  max=   34.0
+  5. activate + first SYS_getpid   p50=   21.4 us  p95=   36.7 us  min=   18.1  max=   71.3
+  TOTAL live handover cutover      p50=   72.5 us  p95=   90.4 us  min=   63.8  max=  121.4
+  pre-commit abort + Blue resume   p50=   41.4 us  p95=   47.7 us  min=   39.2  max=   60.0
+
+=== Part 3: Live stub handover cutover (4 vCPU slot(s), N=50) ===
+  1. export_space_live             p50=    3.8 us  p95=    4.0 us  min=    3.7  max=    4.1
+  2. encode + SCM_RIGHTS + decode  p50=    3.5 us  p95=    3.8 us  min=    3.3  max=    9.1
+  3. import_space_live (passive)   p50=   51.6 us  p95=   60.7 us  min=   50.3  max=  114.0
+  4. commit_space_handoff          p50=   18.2 us  p95=   27.8 us  min=   13.0  max=   37.4
+  5. activate + first SYS_getpid   p50=   51.1 us  p95=   54.5 us  min=   48.8  max=   60.1
+  TOTAL live handover cutover      p50=  129.1 us  p95=  144.9 us  min=  121.5  max=  184.8
+step=live_handover.1 exit=0
+
+=== live_handover.2 ===
+    Finished `bench` profile [optimized] target(s) in 0.04s
+     Running benches/live_handover.rs (target/release/build/rvisor-kernel-platform/1bb51413f71ef72c/out/live_handover-1bb51413f71ef72c)
+live_handover (arm64 SeccompTrapPlatform) | pac_disabled=true | dczid=0x4 | ctr=0xb444c004
+
+=== Part 1: Transferable lifeline spawn/teardown (interleaved, N=50) ===
+  new_address_space (lifeline=0)   p50=  373.6 us  p95=  519.9 us  min=  279.5  max=  553.5
+  new_address_space (lifeline=100ms) p50=  379.7 us  p95=  522.7 us  min=  293.4  max=  544.2
+  spawn+destroy (lifeline=0)       p50=  445.1 us  p95=  614.0 us  min=  318.6  max=  681.6
+  spawn+destroy (lifeline=100ms)   p50=  457.3 us  p95=  605.1 us  min=  332.1  max=  646.3
+
+=== Part 2: Idle CPU & wakeups (32 simultaneous idle spaces, window=2000 ms) ===
+  lifeline=0 (PDEATHSIG)   cpu= 0.000 ms (schedstat)  per100=0.000% core  vol_ctxt=    0 (  0.0/sp/s)  nonvol=  0  med_pss=20 KiB
+  lifeline=50ms            cpu=16.943 ms (schedstat)  per100=2.647% core  vol_ctxt= 1280 ( 20.0/sp/s)  nonvol=  0  med_pss=20 KiB
+  lifeline=100ms           cpu=10.430 ms (schedstat)  per100=1.629% core  vol_ctxt=  640 ( 10.0/sp/s)  nonvol=  0  med_pss=20 KiB
+  lifeline=250ms           cpu= 3.799 ms (schedstat)  per100=0.594% core  vol_ctxt=  256 (  4.0/sp/s)  nonvol=  0  med_pss=20 KiB
+  lifeline=1000ms          cpu= 1.092 ms (schedstat)  per100=0.171% core  vol_ctxt=   64 (  1.0/sp/s)  nonvol=  0  med_pss=20 KiB
+
+=== Part 3: Live stub handover cutover (1 vCPU slot(s), N=50) ===
+  1. export_space_live             p50=    2.7 us  p95=    3.0 us  min=    2.6  max=    3.2
+  2. encode + SCM_RIGHTS + decode  p50=    3.3 us  p95=    3.7 us  min=    3.2  max=    5.6
+  3. import_space_live (passive)   p50=   29.6 us  p95=   31.6 us  min=   28.0  max=   42.1
+  4. commit_space_handoff          p50=    9.0 us  p95=   11.2 us  min=    7.3  max=   17.0
+  5. activate + first SYS_getpid   p50=   26.0 us  p95=   27.4 us  min=   25.1  max=   34.2
+  TOTAL live handover cutover      p50=   70.5 us  p95=   73.8 us  min=   68.5  max=   94.4
+  pre-commit abort + Blue resume   p50=   40.5 us  p95=   44.3 us  min=   39.8  max=   51.9
+
+=== Part 3: Live stub handover cutover (4 vCPU slot(s), N=50) ===
+  1. export_space_live             p50=    3.5 us  p95=    3.7 us  min=    3.1  max=    4.0
+  2. encode + SCM_RIGHTS + decode  p50=    3.4 us  p95=    3.8 us  min=    3.3  max=    5.2
+  3. import_space_live (passive)   p50=   50.7 us  p95=   54.3 us  min=   49.5  max=  117.4
+  4. commit_space_handoff          p50=   10.2 us  p95=   15.0 us  min=    8.4  max=   18.7
+  5. activate + first SYS_getpid   p50=   44.7 us  p95=   46.5 us  min=   43.7  max=   59.6
+  TOTAL live handover cutover      p50=  112.5 us  p95=  120.7 us  min=  110.1  max=  180.3
+step=live_handover.2 exit=0
+
+=== live_handover.3 ===
+    Finished `bench` profile [optimized] target(s) in 0.03s
+     Running benches/live_handover.rs (target/release/build/rvisor-kernel-platform/1bb51413f71ef72c/out/live_handover-1bb51413f71ef72c)
+live_handover (arm64 SeccompTrapPlatform) | pac_disabled=true | dczid=0x4 | ctr=0xb444c004
+
+=== Part 1: Transferable lifeline spawn/teardown (interleaved, N=50) ===
+  new_address_space (lifeline=0)   p50=  335.7 us  p95=  447.2 us  min=  287.9  max=  475.3
+  new_address_space (lifeline=100ms) p50=  345.4 us  p95=  451.9 us  min=  285.3  max=  473.3
+  spawn+destroy (lifeline=0)       p50=  425.0 us  p95=  514.5 us  min=  305.4  max=  556.5
+  spawn+destroy (lifeline=100ms)   p50=  424.0 us  p95=  516.8 us  min=  342.2  max=  573.2
+
+=== Part 2: Idle CPU & wakeups (32 simultaneous idle spaces, window=2000 ms) ===
+  lifeline=0 (PDEATHSIG)   cpu= 0.000 ms (schedstat)  per100=0.000% core  vol_ctxt=    0 (  0.0/sp/s)  nonvol=  0  med_pss=20 KiB
+  lifeline=50ms            cpu= 8.338 ms (schedstat)  per100=1.303% core  vol_ctxt= 1280 ( 20.0/sp/s)  nonvol=  0  med_pss=20 KiB
+  lifeline=100ms           cpu= 4.966 ms (schedstat)  per100=0.776% core  vol_ctxt=  640 ( 10.0/sp/s)  nonvol=  0  med_pss=20 KiB
+  lifeline=250ms           cpu= 2.128 ms (schedstat)  per100=0.332% core  vol_ctxt=  256 (  4.0/sp/s)  nonvol=  1  med_pss=20 KiB
+  lifeline=1000ms          cpu= 0.794 ms (schedstat)  per100=0.124% core  vol_ctxt=   64 (  1.0/sp/s)  nonvol=  0  med_pss=20 KiB
+
+=== Part 3: Live stub handover cutover (1 vCPU slot(s), N=50) ===
+  1. export_space_live             p50=    2.7 us  p95=    2.9 us  min=    2.7  max=    8.3
+  2. encode + SCM_RIGHTS + decode  p50=    3.3 us  p95=    3.4 us  min=    3.2  max=    3.6
+  3. import_space_live (passive)   p50=   27.9 us  p95=   29.7 us  min=   26.7  max=   30.9
+  4. commit_space_handoff          p50=    8.1 us  p95=   10.3 us  min=    7.3  max=   17.1
+  5. activate + first SYS_getpid   p50=   18.1 us  p95=   19.6 us  min=   17.3  max=   21.1
+  TOTAL live handover cutover      p50=   60.8 us  p95=   64.1 us  min=   58.0  max=   70.7
+  pre-commit abort + Blue resume   p50=   37.1 us  p95=   41.1 us  min=   36.5  max=   45.7
+
+=== Part 3: Live stub handover cutover (4 vCPU slot(s), N=50) ===
+  1. export_space_live             p50=    3.8 us  p95=    4.0 us  min=    3.5  max=    4.1
+  2. encode + SCM_RIGHTS + decode  p50=    3.4 us  p95=    3.4 us  min=    3.3  max=    3.5
+  3. import_space_live (passive)   p50=   51.8 us  p95=   53.1 us  min=   51.0  max=   54.6
+  4. commit_space_handoff          p50=   11.0 us  p95=   15.3 us  min=    8.9  max=   28.1
+  5. activate + first SYS_getpid   p50=   50.1 us  p95=   51.9 us  min=   48.5  max=   53.8
+  TOTAL live handover cutover      p50=  119.9 us  p95=  125.8 us  min=  117.3  max=  139.0
+step=live_handover.3 exit=0
+
+=== dirty_pages.1 ===
+   Compiling rvisor-kernel-platform v0.1.0 (/home/runner/oneoff/crates/rvisor-kernel-platform)
+    Finished `bench` profile [optimized] target(s) in 0.67s
+     Running benches/dirty_pages.rs (target/release/build/rvisor-kernel-platform/e6c881fd3b10e7fa/out/dirty_pages-e6c881fd3b10e7fa)
+=== Non-destructive dirty scan: /proc/self/pagemap pread(2048) vs PAGEMAP_SCAN ioctl ===
+16 MiB | PrivateFile | 0%_clean    | dirty=    0 | pread:     31.6 us ( 129.7 Mp/s) | scan:     25.4 us ( 161.3 Mp/s) |  1.24x
+16 MiB | PrivateFile | 1%_sparse   | dirty=   41 | pread:     30.5 us ( 134.3 Mp/s) | scan:     25.8 us ( 158.9 Mp/s) |  1.18x
+16 MiB | PrivateFile | 25%_strided | dirty= 1024 | pread:     31.1 us ( 131.6 Mp/s) | scan:     31.7 us ( 129.3 Mp/s) |  0.98x
+16 MiB | PrivateFile | 25%_contig  | dirty= 1024 | pread:     30.0 us ( 136.6 Mp/s) | scan:     28.6 us ( 143.3 Mp/s) |  1.05x
+16 MiB | PrivateFile | 100%_dense  | dirty= 4096 | pread:     29.8 us ( 137.7 Mp/s) | scan:     38.0 us ( 107.8 Mp/s) |  0.78x
+16 MiB | PrivateAnon | 0%_clean    | dirty=    0 | pread:     14.9 us ( 274.0 Mp/s) | scan:      0.3 us (11915.5 Mp/s) | 43.49x
+16 MiB | PrivateAnon | 1%_sparse   | dirty=   41 | pread:     26.5 us ( 154.4 Mp/s) | scan:     16.9 us ( 242.3 Mp/s) |  1.57x
+16 MiB | PrivateAnon | 25%_strided | dirty= 1024 | pread:     26.0 us ( 157.8 Mp/s) | scan:     33.9 us ( 120.7 Mp/s) |  0.77x
+16 MiB | PrivateAnon | 25%_contig  | dirty= 1024 | pread:     19.2 us ( 213.4 Mp/s) | scan:      8.9 us ( 460.6 Mp/s) |  2.16x
+16 MiB | PrivateAnon | 100%_dense  | dirty= 4096 | pread:     29.8 us ( 137.4 Mp/s) | scan:     34.7 us ( 118.1 Mp/s) |  0.86x
+16 MiB | SharedMemfd | 0%_clean    | dirty=    0 | pread:     15.1 us ( 272.2 Mp/s) | scan:      1.6 us (2598.6 Mp/s) |  9.55x
+16 MiB | SharedMemfd | 1%_sparse   | dirty=   41 | pread:     25.7 us ( 159.2 Mp/s) | scan:     16.9 us ( 242.0 Mp/s) |  1.52x
+16 MiB | SharedMemfd | 25%_strided | dirty= 1024 | pread:     25.3 us ( 161.8 Mp/s) | scan:     34.0 us ( 120.6 Mp/s) |  0.75x
+16 MiB | SharedMemfd | 25%_contig  | dirty= 1024 | pread:     19.8 us ( 207.4 Mp/s) | scan:     10.9 us ( 377.0 Mp/s) |  1.82x
+16 MiB | SharedMemfd | 100%_dense  | dirty= 4096 | pread:     29.0 us ( 141.3 Mp/s) | scan:     34.9 us ( 117.4 Mp/s) |  0.83x
+64 MiB | PrivateFile | 0%_clean    | dirty=    0 | pread:    228.9 us (  71.6 Mp/s) | scan:    193.7 us (  84.6 Mp/s) |  1.18x
+64 MiB | PrivateFile | 1%_sparse   | dirty=  164 | pread:    215.2 us (  76.1 Mp/s) | scan:    181.6 us (  90.2 Mp/s) |  1.19x
+64 MiB | PrivateFile | 25%_strided | dirty= 4096 | pread:    124.4 us ( 131.7 Mp/s) | scan:    127.5 us ( 128.5 Mp/s) |  0.98x
+64 MiB | PrivateFile | 25%_contig  | dirty= 4096 | pread:    228.9 us (  71.6 Mp/s) | scan:    206.5 us (  79.4 Mp/s) |  1.11x
+64 MiB | PrivateFile | 100%_dense  | dirty=16384 | pread:    118.6 us ( 138.1 Mp/s) | scan:    152.9 us ( 107.1 Mp/s) |  0.78x
+64 MiB | PrivateAnon | 0%_clean    | dirty=    0 | pread:     59.4 us ( 275.9 Mp/s) | scan:      0.4 us (36749.4 Mp/s) | 133.21x
+64 MiB | PrivateAnon | 1%_sparse   | dirty=  164 | pread:    106.6 us ( 153.7 Mp/s) | scan:     66.5 us ( 246.4 Mp/s) |  1.60x
+64 MiB | PrivateAnon | 25%_strided | dirty= 4096 | pread:    103.7 us ( 158.0 Mp/s) | scan:    135.5 us ( 120.9 Mp/s) |  0.77x
+64 MiB | PrivateAnon | 25%_contig  | dirty= 4096 | pread:     75.4 us ( 217.2 Mp/s) | scan:     36.8 us ( 445.1 Mp/s) |  2.05x
+64 MiB | PrivateAnon | 100%_dense  | dirty=16384 | pread:    118.7 us ( 138.0 Mp/s) | scan:    138.0 us ( 118.7 Mp/s) |  0.86x
+64 MiB | SharedMemfd | 0%_clean    | dirty=    0 | pread:     57.2 us ( 286.5 Mp/s) | scan:      1.7 us (9839.2 Mp/s) | 34.34x
+64 MiB | SharedMemfd | 1%_sparse   | dirty=  164 | pread:    102.6 us ( 159.6 Mp/s) | scan:     66.4 us ( 246.8 Mp/s) |  1.55x
+64 MiB | SharedMemfd | 25%_strided | dirty= 4096 | pread:    101.0 us ( 162.3 Mp/s) | scan:    135.5 us ( 120.9 Mp/s) |  0.74x
+64 MiB | SharedMemfd | 25%_contig  | dirty= 4096 | pread:     73.5 us ( 222.9 Mp/s) | scan:     36.9 us ( 443.5 Mp/s) |  1.99x
+64 MiB | SharedMemfd | 100%_dense  | dirty=16384 | pread:    116.0 us ( 141.2 Mp/s) | scan:    137.5 us ( 119.1 Mp/s) |  0.84x
+
+=== SharedMemfd dirty scan: pread vs PAGEMAP_SCAN (warden-VMA only!) vs seek_data vs cachestat_hybrid ===
+16 MiB | 0%_clean    | dirty=    0 | pread:     15.0 us | pm_scan*:      1.6 us | seek_data:      0.1 us | cachestat_hybrid:      0.1 us
+16 MiB | 1%_sparse   | dirty=   41 | pread:     25.7 us | pm_scan*:     16.9 us | seek_data:     28.0 us | cachestat_hybrid:     22.2 us
+16 MiB | 25%_strided | dirty= 1024 | pread:     25.3 us | pm_scan*:     34.1 us | seek_data:    332.8 us | cachestat_hybrid:     43.5 us
+16 MiB | 25%_contig  | dirty= 1024 | pread:     19.9 us | pm_scan*:     10.9 us | seek_data:     23.7 us | cachestat_hybrid:     18.0 us
+16 MiB | 100%_dense  | dirty= 4096 | pread:     28.9 us | pm_scan*:     34.8 us | seek_data:     92.7 us | cachestat_hybrid:     62.1 us
+64 MiB | 0%_clean    | dirty=    0 | pread:     57.3 us | pm_scan*:      1.7 us | seek_data:      0.1 us | cachestat_hybrid:      0.1 us
+64 MiB | 1%_sparse   | dirty=  164 | pread:    102.8 us | pm_scan*:     66.4 us | seek_data:    113.5 us | cachestat_hybrid:     87.5 us
+64 MiB | 25%_strided | dirty= 4096 | pread:    109.7 us | pm_scan*:    136.0 us | seek_data:   1375.7 us | cachestat_hybrid:    173.2 us
+64 MiB | 25%_contig  | dirty= 4096 | pread:     73.5 us | pm_scan*:     37.1 us | seek_data:     93.0 us | cachestat_hybrid:     63.9 us
+64 MiB | 100%_dense  | dirty=16384 | pread:    115.8 us | pm_scan*:    138.2 us | seek_data:    370.5 us | cachestat_hybrid:    247.3 us
+(* pm_scan/pread only see warden-resident PTEs; they miss cross-mapping & swapped pages)
+
+=== SharedMemfd correctness + latency: cross-mapping (stub) & MADV_PAGEOUT (swap) ===
+cross-map | 16 MiB | 1%_sparse   | expected=   41 | pm_scan=    0 (MISSED!) | seek_data:     27.9 us (41) | cachestat_hybrid:     35.6 us
+cross-map | 16 MiB | 25%_contig  | expected= 1024 | pm_scan=    0 (MISSED!) | seek_data:     23.7 us (1024) | cachestat_hybrid:     32.3 us
+cross-map | 16 MiB | 25%_strided | expected= 1024 | pm_scan=    0 (MISSED!) | seek_data:    335.0 us (1024) | cachestat_hybrid:    385.7 us
+pageout   | 16 MiB | 25%_contig  | madv_err=0 | expected= 1024 | pm_scan=    0 | seek_data:     23.8 us (1024) | cachestat_hybrid:     37.1 us
+pageout   | 16 MiB | 25%_strided | madv_err=0 | expected= 1024 | pm_scan=    0 | seek_data:    336.6 us (1024) | cachestat_hybrid:    361.8 us
+
+=== Linux 6.7+ UFFD_FEATURE_WP_ASYNC + PAGEMAP_SCAN incremental scan ===
+16 MiB | PrivateAnon | clean_scan:     5.1 us | 1%_dirty( 41p) scan+rearm:    15.6 us | wp_fault:   768.2 ns/page
+64 MiB | PrivateAnon | clean_scan:    19.3 us | 1%_dirty(164p) scan+rearm:    58.2 us | wp_fault:   741.6 ns/page
+16 MiB | SharedMemfd | clean_scan:     5.1 us | 1%_dirty( 41p) scan+rearm:    15.8 us | wp_fault:   771.5 ns/page
+64 MiB | SharedMemfd | clean_scan:    19.2 us | 1%_dirty(164p) scan+rearm:    64.7 us | wp_fault:   801.6 ns/page
+step=dirty_pages.1 exit=0
+
+=== dirty_pages.2 ===
+    Finished `bench` profile [optimized] target(s) in 0.03s
+     Running benches/dirty_pages.rs (target/release/build/rvisor-kernel-platform/e6c881fd3b10e7fa/out/dirty_pages-e6c881fd3b10e7fa)
+=== Non-destructive dirty scan: /proc/self/pagemap pread(2048) vs PAGEMAP_SCAN ioctl ===
+16 MiB | PrivateFile | 0%_clean    | dirty=    0 | pread:     31.2 us ( 131.1 Mp/s) | scan:     25.5 us ( 160.6 Mp/s) |  1.23x
+16 MiB | PrivateFile | 1%_sparse   | dirty=   41 | pread:     30.9 us ( 132.7 Mp/s) | scan:     26.5 us ( 154.3 Mp/s) |  1.16x
+16 MiB | PrivateFile | 25%_strided | dirty= 1024 | pread:     30.8 us ( 132.9 Mp/s) | scan:     32.8 us ( 124.8 Mp/s) |  0.94x
+16 MiB | PrivateFile | 25%_contig  | dirty= 1024 | pread:     30.1 us ( 136.1 Mp/s) | scan:     28.1 us ( 145.7 Mp/s) |  1.07x
+16 MiB | PrivateFile | 100%_dense  | dirty= 4096 | pread:     29.9 us ( 137.0 Mp/s) | scan:     37.7 us ( 108.7 Mp/s) |  0.79x
+16 MiB | PrivateAnon | 0%_clean    | dirty=    0 | pread:     14.6 us ( 280.4 Mp/s) | scan:      0.3 us (11817.7 Mp/s) | 42.15x
+16 MiB | PrivateAnon | 1%_sparse   | dirty=   41 | pread:     26.6 us ( 154.2 Mp/s) | scan:     17.0 us ( 241.0 Mp/s) |  1.56x
+16 MiB | PrivateAnon | 25%_strided | dirty= 1024 | pread:     25.9 us ( 157.9 Mp/s) | scan:     35.3 us ( 116.1 Mp/s) |  0.74x
+16 MiB | PrivateAnon | 25%_contig  | dirty= 1024 | pread:     18.9 us ( 216.7 Mp/s) | scan:      9.1 us ( 449.7 Mp/s) |  2.08x
+16 MiB | PrivateAnon | 100%_dense  | dirty= 4096 | pread:     29.8 us ( 137.3 Mp/s) | scan:     35.5 us ( 115.4 Mp/s) |  0.84x
+16 MiB | SharedMemfd | 0%_clean    | dirty=    0 | pread:     14.3 us ( 287.0 Mp/s) | scan:      0.9 us (4574.3 Mp/s) | 15.94x
+16 MiB | SharedMemfd | 1%_sparse   | dirty=   41 | pread:     25.8 us ( 158.9 Mp/s) | scan:     17.0 us ( 241.1 Mp/s) |  1.52x
+16 MiB | SharedMemfd | 25%_strided | dirty= 1024 | pread:     25.5 us ( 160.7 Mp/s) | scan:     35.1 us ( 116.8 Mp/s) |  0.73x
+16 MiB | SharedMemfd | 25%_contig  | dirty= 1024 | pread:     19.5 us ( 209.6 Mp/s) | scan:     11.3 us ( 362.3 Mp/s) |  1.73x
+16 MiB | SharedMemfd | 100%_dense  | dirty= 4096 | pread:     29.0 us ( 141.4 Mp/s) | scan:     35.4 us ( 115.8 Mp/s) |  0.82x
+64 MiB | PrivateFile | 0%_clean    | dirty=    0 | pread:    229.8 us (  71.3 Mp/s) | scan:    193.9 us (  84.5 Mp/s) |  1.19x
+64 MiB | PrivateFile | 1%_sparse   | dirty=  164 | pread:    216.3 us (  75.8 Mp/s) | scan:    182.2 us (  89.9 Mp/s) |  1.19x
+64 MiB | PrivateFile | 25%_strided | dirty= 4096 | pread:    125.1 us ( 131.0 Mp/s) | scan:    128.6 us ( 127.4 Mp/s) |  0.97x
+64 MiB | PrivateFile | 25%_contig  | dirty= 4096 | pread:    229.1 us (  71.5 Mp/s) | scan:    220.6 us (  74.3 Mp/s) |  1.04x
+64 MiB | PrivateFile | 100%_dense  | dirty=16384 | pread:    119.4 us ( 137.3 Mp/s) | scan:    153.0 us ( 107.1 Mp/s) |  0.78x
+64 MiB | PrivateAnon | 0%_clean    | dirty=    0 | pread:     58.0 us ( 282.4 Mp/s) | scan:      0.5 us (35526.3 Mp/s) | 125.82x
+64 MiB | PrivateAnon | 1%_sparse   | dirty=  164 | pread:    105.6 us ( 155.2 Mp/s) | scan:     66.9 us ( 245.0 Mp/s) |  1.58x
+64 MiB | PrivateAnon | 25%_strided | dirty= 4096 | pread:    104.1 us ( 157.4 Mp/s) | scan:    139.9 us ( 117.1 Mp/s) |  0.74x
+64 MiB | PrivateAnon | 25%_contig  | dirty= 4096 | pread:     74.1 us ( 221.3 Mp/s) | scan:     35.5 us ( 461.0 Mp/s) |  2.08x
+64 MiB | PrivateAnon | 100%_dense  | dirty=16384 | pread:    119.4 us ( 137.2 Mp/s) | scan:    140.5 us ( 116.6 Mp/s) |  0.85x
+64 MiB | SharedMemfd | 0%_clean    | dirty=    0 | pread:     55.7 us ( 294.2 Mp/s) | scan:      1.1 us (15516.9 Mp/s) | 52.74x
+64 MiB | SharedMemfd | 1%_sparse   | dirty=  164 | pread:    102.6 us ( 159.7 Mp/s) | scan:     67.0 us ( 244.5 Mp/s) |  1.53x
+64 MiB | SharedMemfd | 25%_strided | dirty= 4096 | pread:    101.3 us ( 161.7 Mp/s) | scan:    139.6 us ( 117.4 Mp/s) |  0.73x
+64 MiB | SharedMemfd | 25%_contig  | dirty= 4096 | pread:     72.9 us ( 224.7 Mp/s) | scan:     37.8 us ( 433.3 Mp/s) |  1.93x
+64 MiB | SharedMemfd | 100%_dense  | dirty=16384 | pread:    116.2 us ( 140.9 Mp/s) | scan:    140.8 us ( 116.4 Mp/s) |  0.83x
+
+=== SharedMemfd dirty scan: pread vs PAGEMAP_SCAN (warden-VMA only!) vs seek_data vs cachestat_hybrid ===
+16 MiB | 0%_clean    | dirty=    0 | pread:     14.2 us | pm_scan*:      0.9 us | seek_data:      0.1 us | cachestat_hybrid:      0.1 us
+16 MiB | 1%_sparse   | dirty=   41 | pread:     25.7 us | pm_scan*:     17.1 us | seek_data:     27.9 us | cachestat_hybrid:     22.4 us
+16 MiB | 25%_strided | dirty= 1024 | pread:     25.3 us | pm_scan*:     35.1 us | seek_data:    332.1 us | cachestat_hybrid:     44.6 us
+16 MiB | 25%_contig  | dirty= 1024 | pread:     19.7 us | pm_scan*:     11.0 us | seek_data:     23.8 us | cachestat_hybrid:     18.1 us
+16 MiB | 100%_dense  | dirty= 4096 | pread:     29.0 us | pm_scan*:     35.4 us | seek_data:     92.7 us | cachestat_hybrid:     62.7 us
+64 MiB | 0%_clean    | dirty=    0 | pread:     55.4 us | pm_scan*:      1.2 us | seek_data:      0.1 us | cachestat_hybrid:      0.1 us
+64 MiB | 1%_sparse   | dirty=  164 | pread:    102.5 us | pm_scan*:     66.7 us | seek_data:    113.5 us | cachestat_hybrid:     87.5 us
+64 MiB | 25%_strided | dirty= 4096 | pread:    101.1 us | pm_scan*:    140.1 us | seek_data:   1368.9 us | cachestat_hybrid:    177.7 us
+64 MiB | 25%_contig  | dirty= 4096 | pread:     72.3 us | pm_scan*:     37.7 us | seek_data:     93.1 us | cachestat_hybrid:     64.9 us
+64 MiB | 100%_dense  | dirty=16384 | pread:    116.0 us | pm_scan*:    140.5 us | seek_data:    375.0 us | cachestat_hybrid:    250.3 us
+(* pm_scan/pread only see warden-resident PTEs; they miss cross-mapping & swapped pages)
+
+=== SharedMemfd correctness + latency: cross-mapping (stub) & MADV_PAGEOUT (swap) ===
+cross-map | 16 MiB | 1%_sparse   | expected=   41 | pm_scan=    0 (MISSED!) | seek_data:     27.8 us (41) | cachestat_hybrid:     35.5 us
+cross-map | 16 MiB | 25%_contig  | expected= 1024 | pm_scan=    0 (MISSED!) | seek_data:     23.9 us (1024) | cachestat_hybrid:     31.6 us
+cross-map | 16 MiB | 25%_strided | expected= 1024 | pm_scan=    0 (MISSED!) | seek_data:    334.3 us (1024) | cachestat_hybrid:    345.7 us
+pageout   | 16 MiB | 25%_contig  | madv_err=0 | expected= 1024 | pm_scan=    0 | seek_data:     23.7 us (1024) | cachestat_hybrid:     37.1 us
+pageout   | 16 MiB | 25%_strided | madv_err=0 | expected= 1024 | pm_scan=    0 | seek_data:    332.6 us (1024) | cachestat_hybrid:    359.0 us
+
+=== Linux 6.7+ UFFD_FEATURE_WP_ASYNC + PAGEMAP_SCAN incremental scan ===
+16 MiB | PrivateAnon | clean_scan:     5.1 us | 1%_dirty( 41p) scan+rearm:    14.8 us | wp_fault:   747.7 ns/page
+64 MiB | PrivateAnon | clean_scan:    19.2 us | 1%_dirty(164p) scan+rearm:    57.3 us | wp_fault:   736.2 ns/page
+16 MiB | SharedMemfd | clean_scan:     5.1 us | 1%_dirty( 41p) scan+rearm:    16.1 us | wp_fault:   768.8 ns/page
+64 MiB | SharedMemfd | clean_scan:    19.2 us | 1%_dirty(164p) scan+rearm:    60.0 us | wp_fault:   795.3 ns/page
+step=dirty_pages.2 exit=0
+
+=== dirty_pages.3 ===
+    Finished `bench` profile [optimized] target(s) in 0.03s
+     Running benches/dirty_pages.rs (target/release/build/rvisor-kernel-platform/e6c881fd3b10e7fa/out/dirty_pages-e6c881fd3b10e7fa)
+=== Non-destructive dirty scan: /proc/self/pagemap pread(2048) vs PAGEMAP_SCAN ioctl ===
+16 MiB | PrivateFile | 0%_clean    | dirty=    0 | pread:     30.8 us ( 132.9 Mp/s) | scan:     26.0 us ( 157.8 Mp/s) |  1.19x
+16 MiB | PrivateFile | 1%_sparse   | dirty=   41 | pread:     30.5 us ( 134.1 Mp/s) | scan:     25.0 us ( 163.8 Mp/s) |  1.22x
+16 MiB | PrivateFile | 25%_strided | dirty= 1024 | pread:     30.8 us ( 133.1 Mp/s) | scan:     31.7 us ( 129.0 Mp/s) |  0.97x
+16 MiB | PrivateFile | 25%_contig  | dirty= 1024 | pread:     30.1 us ( 136.2 Mp/s) | scan:     27.2 us ( 150.8 Mp/s) |  1.11x
+16 MiB | PrivateFile | 100%_dense  | dirty= 4096 | pread:     29.9 us ( 137.2 Mp/s) | scan:     37.6 us ( 109.0 Mp/s) |  0.79x
+16 MiB | PrivateAnon | 0%_clean    | dirty=    0 | pread:     15.0 us ( 273.9 Mp/s) | scan:      0.3 us (11863.9 Mp/s) | 43.32x
+16 MiB | PrivateAnon | 1%_sparse   | dirty=   41 | pread:     26.5 us ( 154.6 Mp/s) | scan:     16.9 us ( 242.5 Mp/s) |  1.57x
+16 MiB | PrivateAnon | 25%_strided | dirty= 1024 | pread:     26.0 us ( 157.4 Mp/s) | scan:     33.9 us ( 120.7 Mp/s) |  0.77x
+16 MiB | PrivateAnon | 25%_contig  | dirty= 1024 | pread:     19.2 us ( 213.0 Mp/s) | scan:      8.9 us ( 462.1 Mp/s) |  2.17x
+16 MiB | PrivateAnon | 100%_dense  | dirty= 4096 | pread:     29.9 us ( 136.8 Mp/s) | scan:     34.6 us ( 118.5 Mp/s) |  0.87x
+16 MiB | SharedMemfd | 0%_clean    | dirty=    0 | pread:     15.3 us ( 266.9 Mp/s) | scan:      2.0 us (2049.4 Mp/s) |  7.68x
+16 MiB | SharedMemfd | 1%_sparse   | dirty=   41 | pread:     25.7 us ( 159.6 Mp/s) | scan:     16.9 us ( 243.0 Mp/s) |  1.52x
+16 MiB | SharedMemfd | 25%_strided | dirty= 1024 | pread:     25.4 us ( 161.3 Mp/s) | scan:     34.0 us ( 120.3 Mp/s) |  0.75x
+16 MiB | SharedMemfd | 25%_contig  | dirty= 1024 | pread:     19.7 us ( 207.9 Mp/s) | scan:     10.9 us ( 375.7 Mp/s) |  1.81x
+16 MiB | SharedMemfd | 100%_dense  | dirty= 4096 | pread:     29.0 us ( 141.3 Mp/s) | scan:     34.7 us ( 118.1 Mp/s) |  0.84x
+64 MiB | PrivateFile | 0%_clean    | dirty=    0 | pread:    229.6 us (  71.4 Mp/s) | scan:    194.3 us (  84.3 Mp/s) |  1.18x
+64 MiB | PrivateFile | 1%_sparse   | dirty=  164 | pread:    216.7 us (  75.6 Mp/s) | scan:    183.2 us (  89.4 Mp/s) |  1.18x
+64 MiB | PrivateFile | 25%_strided | dirty= 4096 | pread:    124.9 us ( 131.2 Mp/s) | scan:    127.8 us ( 128.2 Mp/s) |  0.98x
+64 MiB | PrivateFile | 25%_contig  | dirty= 4096 | pread:    228.9 us (  71.6 Mp/s) | scan:    208.3 us (  78.7 Mp/s) |  1.10x
+64 MiB | PrivateFile | 100%_dense  | dirty=16384 | pread:    118.3 us ( 138.4 Mp/s) | scan:    144.4 us ( 113.5 Mp/s) |  0.82x
+64 MiB | PrivateAnon | 0%_clean    | dirty=    0 | pread:     59.4 us ( 275.8 Mp/s) | scan:      0.4 us (37160.4 Mp/s) | 134.73x
+64 MiB | PrivateAnon | 1%_sparse   | dirty=  164 | pread:    105.4 us ( 155.4 Mp/s) | scan:     66.4 us ( 246.9 Mp/s) |  1.59x
+64 MiB | PrivateAnon | 25%_strided | dirty= 4096 | pread:    103.8 us ( 157.8 Mp/s) | scan:    135.8 us ( 120.7 Mp/s) |  0.76x
+64 MiB | PrivateAnon | 25%_contig  | dirty= 4096 | pread:     74.8 us ( 219.0 Mp/s) | scan:     34.6 us ( 473.1 Mp/s) |  2.16x
+64 MiB | PrivateAnon | 100%_dense  | dirty=16384 | pread:    118.8 us ( 137.9 Mp/s) | scan:    137.1 us ( 119.5 Mp/s) |  0.87x
+64 MiB | SharedMemfd | 0%_clean    | dirty=    0 | pread:     57.9 us ( 283.2 Mp/s) | scan:      2.1 us (7828.1 Mp/s) | 27.65x
+64 MiB | SharedMemfd | 1%_sparse   | dirty=  164 | pread:    103.0 us ( 159.1 Mp/s) | scan:     66.8 us ( 245.4 Mp/s) |  1.54x
+64 MiB | SharedMemfd | 25%_strided | dirty= 4096 | pread:    101.3 us ( 161.8 Mp/s) | scan:    136.0 us ( 120.5 Mp/s) |  0.74x
+64 MiB | SharedMemfd | 25%_contig  | dirty= 4096 | pread:     73.5 us ( 222.8 Mp/s) | scan:     39.4 us ( 415.3 Mp/s) |  1.86x
+64 MiB | SharedMemfd | 100%_dense  | dirty=16384 | pread:    116.3 us ( 140.9 Mp/s) | scan:    137.6 us ( 119.1 Mp/s) |  0.85x
+
+=== SharedMemfd dirty scan: pread vs PAGEMAP_SCAN (warden-VMA only!) vs seek_data vs cachestat_hybrid ===
+16 MiB | 0%_clean    | dirty=    0 | pread:     15.3 us | pm_scan*:      2.0 us | seek_data:      0.1 us | cachestat_hybrid:      0.1 us
+16 MiB | 1%_sparse   | dirty=   41 | pread:     25.6 us | pm_scan*:     16.9 us | seek_data:     27.9 us | cachestat_hybrid:     22.2 us
+16 MiB | 25%_strided | dirty= 1024 | pread:     25.5 us | pm_scan*:     34.2 us | seek_data:    333.2 us | cachestat_hybrid:     43.6 us
+16 MiB | 25%_contig  | dirty= 1024 | pread:     19.9 us | pm_scan*:     10.9 us | seek_data:     23.7 us | cachestat_hybrid:     17.9 us
+16 MiB | 100%_dense  | dirty= 4096 | pread:     29.0 us | pm_scan*:     34.6 us | seek_data:     92.3 us | cachestat_hybrid:     62.0 us
+64 MiB | 0%_clean    | dirty=    0 | pread:     57.5 us | pm_scan*:      2.1 us | seek_data:      0.1 us | cachestat_hybrid:      0.1 us
+64 MiB | 1%_sparse   | dirty=  164 | pread:    102.5 us | pm_scan*:     66.5 us | seek_data:    113.2 us | cachestat_hybrid:     87.6 us
+64 MiB | 25%_strided | dirty= 4096 | pread:    101.2 us | pm_scan*:    135.9 us | seek_data:   1387.5 us | cachestat_hybrid:    173.9 us
+64 MiB | 25%_contig  | dirty= 4096 | pread:     73.4 us | pm_scan*:     37.1 us | seek_data:     92.4 us | cachestat_hybrid:     63.9 us
+64 MiB | 100%_dense  | dirty=16384 | pread:    116.6 us | pm_scan*:    137.3 us | seek_data:    375.0 us | cachestat_hybrid:    248.4 us
+(* pm_scan/pread only see warden-resident PTEs; they miss cross-mapping & swapped pages)
+
+=== SharedMemfd correctness + latency: cross-mapping (stub) & MADV_PAGEOUT (swap) ===
+cross-map | 16 MiB | 1%_sparse   | expected=   41 | pm_scan=    0 (MISSED!) | seek_data:     27.9 us (41) | cachestat_hybrid:     35.7 us
+cross-map | 16 MiB | 25%_contig  | expected= 1024 | pm_scan=    0 (MISSED!) | seek_data:     23.7 us (1024) | cachestat_hybrid:     33.1 us
+cross-map | 16 MiB | 25%_strided | expected= 1024 | pm_scan=    0 (MISSED!) | seek_data:    338.6 us (1024) | cachestat_hybrid:    348.5 us
+pageout   | 16 MiB | 25%_contig  | madv_err=0 | expected= 1024 | pm_scan=    0 | seek_data:     24.1 us (1024) | cachestat_hybrid:     37.4 us
+pageout   | 16 MiB | 25%_strided | madv_err=0 | expected= 1024 | pm_scan=    0 | seek_data:    337.1 us (1024) | cachestat_hybrid:    362.0 us
+
+=== Linux 6.7+ UFFD_FEATURE_WP_ASYNC + PAGEMAP_SCAN incremental scan ===
+16 MiB | PrivateAnon | clean_scan:     5.1 us | 1%_dirty( 41p) scan+rearm:    15.6 us | wp_fault:   768.6 ns/page
+64 MiB | PrivateAnon | clean_scan:    19.4 us | 1%_dirty(164p) scan+rearm:    57.9 us | wp_fault:   737.2 ns/page
+16 MiB | SharedMemfd | clean_scan:     5.1 us | 1%_dirty( 41p) scan+rearm:    15.9 us | wp_fault:   783.3 ns/page
+64 MiB | SharedMemfd | clean_scan:    19.3 us | 1%_dirty(164p) scan+rearm:    60.1 us | wp_fault:   809.4 ns/page
+step=dirty_pages.3 exit=0
+
+=== build_warden ===
+   Compiling libc v0.2.191
+   Compiling cfg-if v1.0.5
+   Compiling typenum v1.20.1
+   Compiling const-oid v0.10.3
+   Compiling find-msvc-tools v0.1.16
+   Compiling shlex v2.0.1
+   Compiling untrusted v0.9.0
+   Compiling zeroize v1.9.2
+   Compiling rustls v0.23.46
+   Compiling bitflags v2.13.2
+   Compiling rustix v1.1.6
+   Compiling rvisor-kernel-task v0.1.0 (/home/runner/oneoff/crates/rvisor-kernel-task)
+   Compiling subtle v2.6.1
+   Compiling once_cell v1.21.4
+   Compiling cc v1.12.0
+   Compiling autocfg v1.5.1
+   Compiling rustls-pki-types v1.16.0
+   Compiling linux-raw-sys v0.12.1
+   Compiling rvisor-kernel-net v0.1.0 (/home/runner/oneoff/crates/rvisor-kernel-net)
+   Compiling lz4_flex v0.11.7
+   Compiling signal-hook v0.3.18
+   Compiling crc32fast v1.5.6
+   Compiling cfg_aliases v0.2.2
+   Compiling filetime v0.2.30
+   Compiling nix v0.32.0
+   Compiling adler2 v2.0.1
+   Compiling memoffset v0.9.1
+   Compiling log v0.4.35
+   Compiling simd-adler32 v0.3.10
+   Compiling webpki-roots v1.0.12
+   Compiling miniz_oxide v0.9.1
+   Compiling rvisor-kernel-sys v0.1.0 (/home/runner/oneoff/crates/rvisor-kernel-sys)
+   Compiling rvisor-kernel-platform v0.1.0 (/home/runner/oneoff/crates/rvisor-kernel-platform)
+   Compiling hybrid-array v0.4.15
+   Compiling crypto-common v0.2.2
+   Compiling block-buffer v0.12.1
+   Compiling flate2 v1.1.11
+   Compiling ring v0.17.14
+   Compiling cpufeatures v0.3.1
+   Compiling getrandom v0.2.17
+   Compiling errno v0.3.15
+   Compiling rvisor-ring v0.1.0 (/home/runner/oneoff/crates/rvisor-ring)
+   Compiling mio v1.2.5
+   Compiling socket2 v0.6.5
+   Compiling digest v0.11.3
+   Compiling signal-hook-registry v1.4.8
+   Compiling sha2 v0.11.2
+   Compiling rvisor-protocol v0.1.0 (/home/runner/oneoff/crates/rvisor-protocol)
+   Compiling rvisor-kernel-mm v0.1.0 (/home/runner/oneoff/crates/rvisor-kernel-mm)
+   Compiling rotary-sha256 v0.1.0
+   Compiling rvisor-warden-gpuio v0.1.0 (/home/runner/oneoff/crates/rvisor-warden-gpuio)
+   Compiling rvisor-lease v0.1.0 (/home/runner/oneoff/crates/rvisor-lease)
+   Compiling rvisor-kernel-fs v0.1.0 (/home/runner/oneoff/crates/rvisor-kernel-fs)
+   Compiling xattr v1.7.0
+   Compiling tar v0.4.46
+   Compiling rvisor-warden-control v0.1.0 (/home/runner/oneoff/crates/rvisor-warden-control)
+   Compiling rvisor-warden-guestfs v0.1.0 (/home/runner/oneoff/crates/rvisor-warden-guestfs)
+   Compiling rvisor-warden-gpu v0.1.0 (/home/runner/oneoff/crates/rvisor-warden-gpu)
+   Compiling rvisor-warden-data v0.1.0 (/home/runner/oneoff/crates/rvisor-warden-data)
+   Compiling rustls-webpki v0.103.17
+   Compiling rvisor-blob v0.1.0 (/home/runner/oneoff/crates/rvisor-blob)
+   Compiling rvisor-infra-svid v0.1.0 (/home/runner/oneoff/crates/rvisor-infra-svid)
+   Compiling rvisor-worker-pager v0.1.0 (/home/runner/oneoff/crates/rvisor-worker-pager)
+   Compiling rvisor-warden-snapshot v0.1.0 (/home/runner/oneoff/crates/rvisor-warden-snapshot)
+   Compiling rvisor-image v0.1.0 (/home/runner/oneoff/crates/rvisor-image)
+   Compiling rvisor-worker-switch v0.1.0 (/home/runner/oneoff/crates/rvisor-worker-switch)
+   Compiling rvisor-warden v0.1.0 (/home/runner/oneoff/crates/rvisor-warden)
+    Finished `release` profile [optimized] target(s) in 26.28s
+step=build_warden exit=0
+
+=== fixtures ===
+   Compiling xtask v0.1.0 (/home/runner/oneoff/crates/xtask)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.91s
+     Running `target/debug/xtask fixtures --arch arm64 --ubuntu`
+==> Built musl-static arm64 fixtures in /home/runner/oneoff/target/fixtures/aarch64-linux-musl
+==> Ubuntu 24.04 aarch64 `ubuntu-base.tar.gz` and `ubuntu-rootfs/` in /home/runner/oneoff/target/fixtures/aarch64-linux-gnu
+step=fixtures exit=0
+
+=== workloads.1 ===
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.04s
+     Running `target/debug/xtask bench workloads --warden-bin target/release/rvisor-warden --iters 5`
+   Compiling libc v0.2.191
+   Compiling ring v0.17.14
+   Compiling cpufeatures v0.3.1
+   Compiling getrandom v0.2.17
+   Compiling rvisor-ring v0.1.0 (/home/runner/oneoff/crates/rvisor-ring)
+   Compiling sha2 v0.11.2
+   Compiling rotary-sha256 v0.1.0
+   Compiling rvisor-protocol v0.1.0 (/home/runner/oneoff/crates/rvisor-protocol)
+   Compiling rustls v0.23.46
+   Compiling rustls-webpki v0.103.17
+   Compiling rvisor-blob v0.1.0 (/home/runner/oneoff/crates/rvisor-blob)
+   Compiling rvisor-bench v0.1.0 (/home/runner/oneoff/crates/rvisor-bench)
+    Finished `release` profile [optimized] target(s) in 18.42s
+     Running `target/release/rvisor-bench workloads --warden-bin target/release/rvisor-warden --iters 5`
+=== rvisor real-workload rows (native | runsc | rvisor) ===
+host: linux/aarch64 (12 CPUs) | binary_version: v1 | loadavg start 3.94 1.21 0.42 end 3.57 1.22 0.43 | 5 runs per cell, p50 (min-max) ms
+runsc: runsc version release-20261123.2, --platform=systrap --rootless --ignore-cgroups --network=none --overlay2=root:memory
+
+| Workload | native | runsc | rvisor |
+|---|---|---|---|
+| bash -lc true (Ubuntu root) | 2.13 ms (1.90-2.84) | (exited with exit status: 128: running container: creating container: cannot create sandbox: cannot create sandbox process: sidecar "gvisor_sentry" not usable: stat /usr/local/bin/gvisor-bin/gvisor_sentry: no such file or directory) | 186.34 ms (154.73-214.53) |
+| busybox sh -c true | 0.79 ms (0.71-1.02) | (exited with exit status: 128: running container: creating container: cannot create sandbox: cannot create sandbox process: sidecar "gvisor_sentry" not usable: stat /usr/local/bin/gvisor-bin/gvisor_sentry: no such file or directory) | 7.68 ms (7.16-8.17) |
+| busybox sh -c true (Ubuntu root) | 0.63 ms (0.53-0.99) | (exited with exit status: 128: running container: creating container: cannot create sandbox: cannot create sandbox process: sidecar "gvisor_sentry" not usable: stat /usr/local/bin/gvisor-bin/gvisor_sentry: no such file or directory) | 125.54 ms (117.53-135.70) |
+| process churn (200 x /bin/true) | 35.50 ms (31.30-40.35) | (exited with exit status: 128: running container: creating container: cannot create sandbox: cannot create sandbox process: sidecar "gvisor_sentry" not usable: stat /usr/local/bin/gvisor-bin/gvisor_sentry: no such file or directory) | 652.39 ms (602.85-733.18) |
+| file tree (3000 files: create, tar, rm) | 80.18 ms (79.17-89.43) | (exited with exit status: 128: running container: creating container: cannot create sandbox: cannot create sandbox process: sidecar "gvisor_sentry" not usable: stat /usr/local/bin/gvisor-bin/gvisor_sentry: no such file or directory) | 235.55 ms (206.35-247.83) |
+| glibc /usr/bin/true (dynamic) | 0.94 ms (0.74-1.17) | (exited with exit status: 128: running container: creating container: cannot create sandbox: cannot create sandbox process: sidecar "gvisor_sentry" not usable: stat /usr/local/bin/gvisor-bin/gvisor_sentry: no such file or directory) | 119.34 ms (117.25-137.51) |
+| bash to first prompt (pty) | 3.88 ms (3.74-4.40) | (exited (exit status: 128) before a prompt:  running container: creating container: cannot create sandbox: cannot create sandbox process: sidecar \"gvisor_sentry\" not usable: stat /usr/local/bin/gvisor-bin/gvisor_sentry: no such file or directory) | 161.59 ms (156.26-176.25) |
+step=workloads.1 exit=0
+
+=== workloads.2 ===
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.03s
+     Running `target/debug/xtask bench workloads --warden-bin target/release/rvisor-warden --iters 5`
+    Finished `release` profile [optimized] target(s) in 0.04s
+     Running `target/release/rvisor-bench workloads --warden-bin target/release/rvisor-warden --iters 5`
+=== rvisor real-workload rows (native | runsc | rvisor) ===
+host: linux/aarch64 (12 CPUs) | binary_version: v1 | loadavg start 3.57 1.22 0.43 end 3.18 1.21 0.44 | 5 runs per cell, p50 (min-max) ms
+runsc: runsc version release-20261123.2, --platform=systrap --rootless --ignore-cgroups --network=none --overlay2=root:memory
+
+| Workload | native | runsc | rvisor |
+|---|---|---|---|
+| bash -lc true (Ubuntu root) | 2.38 ms (2.18-2.89) | (exited with exit status: 128: running container: creating container: cannot create sandbox: cannot create sandbox process: sidecar "gvisor_sentry" not usable: stat /usr/local/bin/gvisor-bin/gvisor_sentry: no such file or directory) | 168.18 ms (167.94-180.96) |
+| busybox sh -c true | 0.56 ms (0.53-0.70) | (exited with exit status: 128: running container: creating container: cannot create sandbox: cannot create sandbox process: sidecar "gvisor_sentry" not usable: stat /usr/local/bin/gvisor-bin/gvisor_sentry: no such file or directory) | 7.92 ms (7.39-8.45) |
+| busybox sh -c true (Ubuntu root) | 0.75 ms (0.67-0.80) | (exited with exit status: 128: running container: creating container: cannot create sandbox: cannot create sandbox process: sidecar "gvisor_sentry" not usable: stat /usr/local/bin/gvisor-bin/gvisor_sentry: no such file or directory) | 135.93 ms (126.65-137.15) |
+| process churn (200 x /bin/true) | 37.88 ms (32.68-45.83) | (exited with exit status: 128: running container: creating container: cannot create sandbox: cannot create sandbox process: sidecar "gvisor_sentry" not usable: stat /usr/local/bin/gvisor-bin/gvisor_sentry: no such file or directory) | 672.18 ms (650.92-874.91) |
+| file tree (3000 files: create, tar, rm) | 81.57 ms (80.32-84.68) | (exited with exit status: 128: running container: creating container: cannot create sandbox: cannot create sandbox process: sidecar "gvisor_sentry" not usable: stat /usr/local/bin/gvisor-bin/gvisor_sentry: no such file or directory) | 237.62 ms (192.98-260.49) |
+| glibc /usr/bin/true (dynamic) | 0.91 ms (0.67-1.09) | (exited with exit status: 128: running container: creating container: cannot create sandbox: cannot create sandbox process: sidecar "gvisor_sentry" not usable: stat /usr/local/bin/gvisor-bin/gvisor_sentry: no such file or directory) | 120.65 ms (119.36-133.67) |
+| bash to first prompt (pty) | 4.36 ms (4.21-4.63) | (exited (exit status: 128) before a prompt:  running container: creating container: cannot create sandbox: cannot create sandbox process: sidecar \"gvisor_sentry\" not usable: stat /usr/local/bin/gvisor-bin/gvisor_sentry: no such file or directory) | 208.10 ms (191.47-266.67) |
+step=workloads.2 exit=0
+
+=== workloads.3 ===
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.05s
+     Running `target/debug/xtask bench workloads --warden-bin target/release/rvisor-warden --iters 5`
+    Finished `release` profile [optimized] target(s) in 0.05s
+     Running `target/release/rvisor-bench workloads --warden-bin target/release/rvisor-warden --iters 5`
+=== rvisor real-workload rows (native | runsc | rvisor) ===
+host: linux/aarch64 (12 CPUs) | binary_version: v1 | loadavg start 3.18 1.21 0.44 end 2.92 1.25 0.46 | 5 runs per cell, p50 (min-max) ms
+runsc: runsc version release-20261123.2, --platform=systrap --rootless --ignore-cgroups --network=none --overlay2=root:memory
+
+| Workload | native | runsc | rvisor |
+|---|---|---|---|
+| bash -lc true (Ubuntu root) | 17.91 ms (10.69-20.45) | (exited with exit status: 128: running container: creating container: cannot create sandbox: cannot create sandbox process: sidecar "gvisor_sentry" not usable: stat /usr/local/bin/gvisor-bin/gvisor_sentry: no such file or directory) | 199.21 ms (193.42-268.93) |
+| busybox sh -c true | 0.79 ms (0.70-0.87) | (exited with exit status: 128: running container: creating container: cannot create sandbox: cannot create sandbox process: sidecar "gvisor_sentry" not usable: stat /usr/local/bin/gvisor-bin/gvisor_sentry: no such file or directory) | 8.33 ms (7.19-9.75) |
+| busybox sh -c true (Ubuntu root) | 0.72 ms (0.60-0.93) | (exited with exit status: 128: running container: creating container: cannot create sandbox: cannot create sandbox process: sidecar "gvisor_sentry" not usable: stat /usr/local/bin/gvisor-bin/gvisor_sentry: no such file or directory) | 124.74 ms (118.79-134.64) |
+| process churn (200 x /bin/true) | 33.59 ms (33.22-43.97) | (exited with exit status: 128: running container: creating container: cannot create sandbox: cannot create sandbox process: sidecar "gvisor_sentry" not usable: stat /usr/local/bin/gvisor-bin/gvisor_sentry: no such file or directory) | 732.16 ms (716.06-742.41) |
+| file tree (3000 files: create, tar, rm) | 88.42 ms (87.80-89.53) | (exited with exit status: 128: running container: creating container: cannot create sandbox: cannot create sandbox process: sidecar "gvisor_sentry" not usable: stat /usr/local/bin/gvisor-bin/gvisor_sentry: no such file or directory) | 269.01 ms (230.59-275.80) |
+| glibc /usr/bin/true (dynamic) | 0.79 ms (0.67-1.28) | (exited with exit status: 128: running container: creating container: cannot create sandbox: cannot create sandbox process: sidecar "gvisor_sentry" not usable: stat /usr/local/bin/gvisor-bin/gvisor_sentry: no such file or directory) | 138.62 ms (126.83-144.72) |
+| bash to first prompt (pty) | 4.53 ms (4.15-4.65) | (exited (exit status: 128) before a prompt:  running container: creating container: cannot create sandbox: cannot create sandbox process: sidecar \"gvisor_sentry\" not usable: stat /usr/local/bin/gvisor-bin/gvisor_sentry: no such file or directory) | 192.55 ms (173.66-201.59) |
+step=workloads.3 exit=0
+=== batch finished rc=0 ===
+```
+
+</details>
