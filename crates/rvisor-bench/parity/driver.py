@@ -23,6 +23,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from typing import Any, Callable, Mapping, Sequence, TextIO
 
@@ -37,6 +38,13 @@ _DEFAULT_RVISOR_SDK_DIR = Path(__file__).resolve().parents[3] / "python" / "src"
 
 _STARTUP_TIMEOUT_S = 30.0
 _START_LEAD_NS = 100_000_000  # 100 ms common start lead time after all clients are READY
+_DEFAULT_HARD_TIMEOUT_MARGIN_S = 5.0
+_MAX_UNIX_SOCK_BYTES = 100  # safely below macOS (104) and Linux (108) AF_UNIX sun_path limits
+
+
+def _one_line_error(exc: BaseException) -> str:
+    text = " ".join(str(exc).splitlines()).strip()
+    return text or type(exc).__name__
 
 
 def _configure_sys_path(workloads_dir: Path, rvisor_sdk_dir: Path | None = None) -> None:
@@ -97,6 +105,7 @@ class _LinePipeReader:
         if self.eof:
             return ""
         deadline = None if timeout is None else (time.monotonic() + max(0.0, timeout))
+        polled = False
         while True:
             if self._lines:
                 return self._lines.popleft()
@@ -107,7 +116,10 @@ class _LinePipeReader:
             else:
                 rem = deadline - time.monotonic()
                 if rem <= 0.0:
-                    return None
+                    if polled:
+                        return None
+                    rem = 0.0
+            polled = True
             ready, _, _ = select.select([self.fd], [], [], rem)
             if not ready:
                 return None
@@ -289,6 +301,30 @@ def _emit_ctrl(line: str) -> None:
     sys.stdout.flush()
 
 
+def _start_worker_watchdog(
+    parent_pid: int | None,
+    hard_deadline_mono: float | None,
+    done_event: threading.Event,
+) -> None:
+    """Exit the worker process if its parent dies or it outlives the run budget."""
+    if parent_pid is None and hard_deadline_mono is None:
+        return
+
+    def _watch() -> None:
+        while not done_event.wait(0.2):
+            if parent_pid is not None and os.getppid() != parent_pid:
+                # Allow a brief window for the main thread to notice stdin EOF and flush
+                # its recorder cleanly before forcing exit.
+                if done_event.wait(0.5):
+                    return
+                os._exit(EXIT_INCOMPLETE)
+            if hard_deadline_mono is not None and time.monotonic() >= hard_deadline_mono:
+                os._exit(EXIT_INCOMPLETE)
+
+    t = threading.Thread(target=_watch, name="rvp-worker-watchdog", daemon=True)
+    t.start()
+
+
 def _run_worker(config_path: str) -> int:
     cfg = json.loads(Path(config_path).read_text(encoding="utf-8"))
     workloads_dir = Path(cfg["workloads_dir"])
@@ -316,6 +352,17 @@ def _run_worker(config_path: str) -> int:
     num_clients = int(cfg["num_clients"])
     rate = float(cfg["rate"])
     duration_s = float(cfg["duration"])
+    drain_timeout_s = float(cfg["drain_timeout"])
+    parent_pid_raw = cfg.get("parent_pid")
+    parent_pid = int(parent_pid_raw) if parent_pid_raw is not None else None
+    hard_limit_raw = cfg.get("hard_limit_s")
+    worker_hard_deadline: float | None = (
+        None
+        if hard_limit_raw is None
+        else (time.monotonic() + _STARTUP_TIMEOUT_S + float(hard_limit_raw) + 2.0)
+    )
+    worker_done = threading.Event()
+    _start_worker_watchdog(parent_pid, worker_hard_deadline, worker_done)
 
     wl_config = WorkloadConfig(
         name_prefix=str(cfg["name_prefix"]),
@@ -324,7 +371,8 @@ def _run_worker(config_path: str) -> int:
         duration_s=duration_s,
         payload_bytes=int(cfg["payload_bytes"]),
         seed=int(cfg["seed"]),
-        drain_timeout_s=float(cfg["drain_timeout"]),
+        drain_timeout_s=drain_timeout_s,
+        final_read_timeout_s=drain_timeout_s,
         queue_visibility_timeout_s=float(cfg.get("queue_visibility_timeout", 0.0)),
     )
 
@@ -361,17 +409,58 @@ def _run_worker(config_path: str) -> int:
 
         _emit_ctrl("READY")
 
-        start_line = stdin_reader.wait_line()
+        start_line = stdin_reader.wait_line(timeout=_STARTUP_TIMEOUT_S + 5.0)
         if not start_line or not start_line.startswith("START "):
             return EXIT_INCOMPLETE
         t0_ns = int(start_line.split(" ", 1)[1].strip())
         phase = _phase_ns(client_index, num_clients, rate)
+        ctrl_wait_deadline = (
+            time.monotonic() + float(hard_limit_raw)
+            if hard_limit_raw is not None
+            else (time.monotonic() + duration_s + drain_timeout_s + _DEFAULT_HARD_TIMEOUT_MARGIN_S)
+        )
+
+        pending_cmds: deque[str] = deque()
+        parent_eof = False
+
+        def _poll_ctrl(timeout: float) -> bool:
+            nonlocal parent_eof
+            if parent_eof or pending_cmds:
+                return True
+            line = stdin_reader.wait_line(timeout=timeout)
+            if line is None:
+                return False
+            if line == "":
+                parent_eof = True
+                return True
+            pending_cmds.append(line)
+            return True
+
+        def _check_ctrl() -> bool:
+            return _poll_ctrl(0.0)
+
+        def _ctrl_sleep(secs: float) -> None:
+            _poll_ctrl(secs)
+
+        def _next_ctrl_cmd() -> str | None:
+            if pending_cmds:
+                return pending_cmds.popleft()
+            if parent_eof:
+                return ""
+            rem = max(0.0, ctrl_wait_deadline - time.monotonic())
+            return stdin_reader.wait_line(timeout=rem)
 
         if workload == WORKLOAD_DICT_RW:
             sched = OpenLoopSchedule(t0_ns, rate, phase_ns=phase, duration_s=duration_s)
-            sched.run(lambda intended: client.step(recorder, intended_ns=intended))
+            sched.run(
+                lambda intended: client.step(recorder, intended_ns=intended),
+                sleep_fn=_ctrl_sleep,
+                should_stop=_check_ctrl,
+            )
+            if parent_eof:
+                return EXIT_INCOMPLETE
             _emit_ctrl("PHASE1_DONE")
-            cmd = stdin_reader.wait_line()
+            cmd = _next_ctrl_cmd()
             if cmd != "PHASE2":
                 return EXIT_INCOMPLETE
             try:
@@ -396,37 +485,23 @@ def _run_worker(config_path: str) -> int:
                     switched = True
                 client.step(recorder, intended_ns=intended)
 
-            sched.run(_prod_step)
+            sched.run(_prod_step, sleep_fn=_ctrl_sleep, should_stop=_check_ctrl)
+            if parent_eof:
+                return EXIT_INCOMPLETE
             _emit_ctrl("PHASE1_DONE")
             _emit_ctrl("DONE")
             return EXIT_CLEAN
 
         # Consumer: open-loop step until parent signals DRAIN over stdin pipe.
-        drain_cmd: list[str] = []
-
-        def _check_ctrl() -> bool:
-            if drain_cmd:
-                return True
-            line = stdin_reader.wait_line(timeout=0.0)
-            if line is not None:
-                drain_cmd.append(line)
-                return True
-            return False
-
-        def _ctrl_sleep(secs: float) -> None:
-            if drain_cmd:
-                return
-            line = stdin_reader.wait_line(timeout=secs)
-            if line is not None:
-                drain_cmd.append(line)
-
         sched = OpenLoopSchedule(t0_ns, rate, phase_ns=phase, duration_s=None)
         sched.run(
             lambda intended: client.step(recorder, timeout=0.0, intended_ns=intended),
             sleep_fn=_ctrl_sleep,
             should_stop=_check_ctrl,
         )
-        cmd = drain_cmd[0] if drain_cmd else (stdin_reader.wait_line() or "")
+        if parent_eof:
+            return EXIT_INCOMPLETE
+        cmd = _next_ctrl_cmd() or ""
         if cmd != "DRAIN":
             return EXIT_INCOMPLETE
         try:
@@ -436,7 +511,11 @@ def _run_worker(config_path: str) -> int:
             return EXIT_INCOMPLETE
         _emit_ctrl("DONE")
         return EXIT_CLEAN
+    except Exception as exc:
+        print(f"error: {client_id}: {_one_line_error(exc)}", file=sys.stderr)
+        return EXIT_INCOMPLETE
     finally:
+        worker_done.set()
         if recorder is not None:
             try:
                 recorder.close()
@@ -461,6 +540,15 @@ def _parse_urls(raw_urls: Sequence[str]) -> list[str]:
 
 
 def _validate_args(args: argparse.Namespace) -> str | None:
+    workloads_dir = Path(args.workloads_dir)
+    if not (workloads_dir / "data_workloads").is_dir():
+        return f"--workloads-dir does not contain data_workloads/: {workloads_dir}"
+    if args.cleanup_namespace is not None:
+        if not str(args.cleanup_namespace).strip():
+            return "--cleanup-namespace must be non-empty"
+        if args.adapter != "modal":
+            return "--cleanup-namespace is only supported with --adapter modal"
+        return None
     if args.clients < 1:
         return "--clients must be >= 1"
     if args.workload in ("queue_mpmc", "queue_revisions") and args.clients < 2:
@@ -471,11 +559,21 @@ def _validate_args(args: argparse.Namespace) -> str | None:
         return "--duration must be finite and > 0"
     if not math.isfinite(args.drain_timeout) or args.drain_timeout <= 0.0:
         return "--drain-timeout must be finite and > 0"
+    if not math.isfinite(args.hard_timeout_margin) or args.hard_timeout_margin < 0.0:
+        return "--hard-timeout-margin must be finite and >= 0"
     if args.payload_bytes < 8:
         return "--payload-bytes must be >= 8"
     if args.kill_client is not None:
         if args.kill_client < 0 or args.kill_client >= args.clients:
             return f"--kill-client must be in 0..{args.clients - 1}, got {args.kill_client}"
+        if args.workload in ("queue_mpmc", "queue_revisions"):
+            roles = _client_roles(args.workload, args.clients)
+            consumers = [i for i, (role, _) in enumerate(roles) if role == "consumer"]
+            if args.kill_client in consumers and len(consumers) <= 1:
+                return (
+                    f"--kill-client {args.kill_client} would kill the only consumer for "
+                    f"{args.workload} (use --clients >= 3 to keep a surviving consumer)"
+                )
         if args.kill_after is not None and (not math.isfinite(args.kill_after) or args.kill_after < 0.0):
             return "--kill-after must be finite and >= 0"
     elif args.kill_after is not None:
@@ -489,36 +587,73 @@ def _validate_args(args: argparse.Namespace) -> str | None:
                 return f"--out directory must be empty: {out_path}"
     if args.adapter == "rvisor" and not _parse_urls(args.urls):
         return "--adapter rvisor requires --urls or RVISOR_DATA_URL"
-    workloads_dir = Path(args.workloads_dir)
-    if not (workloads_dir / "data_workloads").is_dir():
-        return f"--workloads-dir does not contain data_workloads/: {workloads_dir}"
     return None
 
 
-def _preopen_modal_owner(
-    namespace: str,
+def _allocate_socket_path(scratch_dir: Path) -> tuple[Path, Path | None]:
+    """Return `(socket_path, extra_sock_dir_to_remove)` bounded below AF_UNIX limits."""
+    candidate = scratch_dir / "s.sock"
+    if len(os.fsencode(str(candidate))) <= _MAX_UNIX_SOCK_BYTES:
+        return candidate, None
+    # TMPDIR produces a socket path exceeding the platform AF_UNIX sun_path limit
+    # (104 bytes on macOS, 108 on Linux). tempfile.mkdtemp under /tmp is safe here
+    # because the directory name is unique, mode 0700, and removed in finally:.
+    sock_dir = Path(tempfile.mkdtemp(prefix="rvp-", dir="/tmp"))
+    return sock_dir / "s.sock", sock_dir
+
+
+def _preopen_modal_objects(
+    owner: Any,
     workload: str,
     name_prefix: str,
-    environment_name: str | None,
-) -> Any:
-    from modal_adapter import ModalAdapter
+) -> None:
+    from modal_adapter import workload_objects
 
-    owner = ModalAdapter(namespace, owner=True, environment_name=environment_name)
+    for kind, raw_name in workload_objects(workload, name_prefix=name_prefix):
+        before = set(owner.created_objects())
+        if kind == "dict":
+            owner.open_dict(raw_name)
+        else:
+            owner.open_queue(raw_name)
+        for _k, mapped in sorted(set(owner.created_objects()) - before):
+            print(f"CREATED {mapped}", flush=True)
+
+
+def _run_cleanup_namespace(args: argparse.Namespace) -> int:
+    workloads_dir = Path(args.workloads_dir).resolve()
+    _configure_sys_path(workloads_dir, None)
+    namespace = str(args.cleanup_namespace).strip()
+    name_prefix = "parity"
     try:
-        if workload == "dict_rw":
-            owner.open_dict(f"{name_prefix}:dict_rw")
-        elif workload == "queue_mpmc":
-            owner.open_queue(f"{name_prefix}:queue_mpmc")
-        elif workload == "queue_revisions":
-            owner.open_queue(f"fnq:{name_prefix}@1")
-            owner.open_queue(f"fnq:{name_prefix}@2")
-    except Exception:
-        try:
-            owner.close()
-        except Exception:
-            pass
-        raise
-    return owner
+        from modal_adapter import cleanup_namespace_objects
+
+        print(f"NAMESPACE {namespace}", flush=True)
+        results = cleanup_namespace_objects(
+            namespace,
+            args.workload,
+            name_prefix=name_prefix,
+            environment_name=args.modal_environment,
+        )
+    except ImportError as exc:
+        print(f"error: missing dependency for adapter 'modal': {_one_line_error(exc)}", file=sys.stderr)
+        return EXIT_BAD_HISTORY
+    except Exception as exc:
+        print(f"error: cleanup failed: {_one_line_error(exc)}", file=sys.stderr)
+        return EXIT_INCOMPLETE
+
+    had_error = False
+    for _kind, mapped, status, err in results:
+        if status == "deleted":
+            print(f"DELETED {mapped}", flush=True)
+        elif status == "not_found":
+            print(f"NOT_FOUND {mapped}", flush=True)
+        else:
+            had_error = True
+            print(f"LEFT {mapped}: {err}", flush=True)
+    if had_error:
+        print("error: one or more objects could not be deleted", file=sys.stderr)
+        return EXIT_INCOMPLETE
+    return EXIT_CLEAN
 
 
 def _send_line(proc: subprocess.Popen[bytes], line: str) -> None:
@@ -612,12 +747,19 @@ def run_driver(args: argparse.Namespace) -> int:
         print(f"error: {err}", file=sys.stderr)
         return EXIT_BAD_HISTORY
 
+    if args.cleanup_namespace is not None:
+        return _run_cleanup_namespace(args)
+
     workloads_dir = Path(args.workloads_dir).resolve()
     rvisor_sdk_dir = Path(args.rvisor_sdk_dir).resolve() if args.rvisor_sdk_dir else _DEFAULT_RVISOR_SDK_DIR
     _configure_sys_path(workloads_dir, rvisor_sdk_dir if args.adapter == "rvisor" else None)
 
-    from data_workloads.checker import check_history_files
-    from data_workloads.history import BadHistoryError
+    try:
+        from data_workloads.checker import check_history_files
+        from data_workloads.history import BadHistoryError
+    except ImportError as exc:
+        print(f"error: missing dependency: {_one_line_error(exc)}", file=sys.stderr)
+        return EXIT_BAD_HISTORY
 
     namespace = args.namespace or f"rvp-{secrets.token_hex(4)}"
     name_prefix = "parity"
@@ -628,15 +770,9 @@ def run_driver(args: argparse.Namespace) -> int:
         else (float(args.kill_after) if args.kill_after is not None else float(args.duration) * 0.5)
     )
 
-    scratch_dir = Path(tempfile.mkdtemp(prefix="rvp-"))
+    scratch_dir: Path | None = None
+    sock_dir: Path | None = None
     auto_out_dir: Path | None = None
-    if args.out is not None:
-        out_dir = Path(args.out)
-        out_dir.mkdir(parents=True, exist_ok=True)
-    else:
-        auto_out_dir = Path(tempfile.mkdtemp(prefix="rvp-out-"))
-        out_dir = auto_out_dir
-
     server = None
     owner_adapter = None
     procs: list[subprocess.Popen[bytes]] = []
@@ -661,18 +797,57 @@ def run_driver(args: argparse.Namespace) -> int:
         signal.signal(signal.SIGINT, _on_signal)
         signal.signal(signal.SIGTERM, _on_signal)
 
-        socket_path: str | None = None
-        if args.adapter == "memory-shared":
-            from shared_memory_adapter import SharedMemoryServer
+        try:
+            scratch_dir = Path(tempfile.mkdtemp(prefix="rvp-"))
+            if args.out is not None:
+                out_dir = Path(args.out)
+                out_dir.mkdir(parents=True, exist_ok=True)
+            else:
+                auto_out_dir = Path(tempfile.mkdtemp(prefix="rvp-out-"))
+                out_dir = auto_out_dir
 
-            sock_p = scratch_dir / "s.sock"
-            server = SharedMemoryServer(sock_p, fault=args.shared_fault)
-            server.start()
-            socket_path = str(sock_p)
-        elif args.adapter == "modal":
-            owner_adapter = _preopen_modal_owner(
-                namespace, args.workload, name_prefix, args.modal_environment
+            socket_path: str | None = None
+            if args.adapter == "memory-shared":
+                from shared_memory_adapter import SharedMemoryServer
+
+                sock_p, sock_dir = _allocate_socket_path(scratch_dir)
+                server = SharedMemoryServer(sock_p, fault=args.shared_fault)
+                server.start()
+                socket_path = str(sock_p)
+            elif args.adapter == "modal":
+                from modal_adapter import ModalAdapter
+
+                print(f"NAMESPACE {namespace}", flush=True)
+                owner_adapter = ModalAdapter(
+                    namespace,
+                    owner=True,
+                    environment_name=args.modal_environment,
+                )
+                _preopen_modal_objects(owner_adapter, args.workload, name_prefix)
+        except ImportError as exc:
+            print(
+                f"error: missing dependency for adapter {args.adapter!r}: {_one_line_error(exc)}",
+                file=sys.stderr,
             )
+            return EXIT_BAD_HISTORY
+        except Exception as exc:
+            print(f"error: setup failed: {_one_line_error(exc)}", file=sys.stderr)
+            return EXIT_INCOMPLETE
+
+        if interrupted:
+            return EXIT_INCOMPLETE
+
+        phase2_budget_s = float(args.drain_timeout) * (
+            2.0 if args.workload == "queue_revisions" else 1.0
+        )
+        if args.adapter == "rvisor" and args.workload in ("queue_mpmc", "queue_revisions"):
+            phase2_budget_s += float(args.queue_visibility_timeout)
+        hard_limit_s = (
+            (_START_LEAD_NS / 1_000_000_000.0)
+            + float(args.duration)
+            + phase2_budget_s
+            + float(args.hard_timeout_margin)
+        )
 
         roles = _client_roles(args.workload, args.clients)
         mark_file = scratch_dir / "kill.mark"
@@ -681,51 +856,58 @@ def run_driver(args: argparse.Namespace) -> int:
         driver_script = str(Path(__file__).resolve())
         env = dict(os.environ)
         env["PYTHONDONTWRITEBYTECODE"] = "1"
+        parent_pid = os.getpid()
 
-        for idx, (role, client_id) in enumerate(roles):
-            hist_path = out_dir / f"client-{idx}.jsonl"
-            history_paths.append(hist_path)
-            cfg_path = scratch_dir / f"worker-{idx}.json"
-            worker_cfg: dict[str, Any] = {
-                "workloads_dir": str(workloads_dir),
-                "rvisor_sdk_dir": str(rvisor_sdk_dir),
-                "adapter": args.adapter,
-                "workload": args.workload,
-                "role": role,
-                "client_id": client_id,
-                "client_index": idx,
-                "num_clients": args.clients,
-                "rate": float(args.rate),
-                "duration": float(args.duration),
-                "seed": int(args.seed),
-                "drain_timeout": float(args.drain_timeout),
-                "payload_bytes": int(args.payload_bytes),
-                "namespace": namespace,
-                "name_prefix": name_prefix,
-                "history_path": str(hist_path),
-                "mark_file": str(mark_file),
-                "socket_path": socket_path,
-                "modal_environment": args.modal_environment,
-                "urls": urls,
-                "durable": bool(args.durable),
-                "stale_ok": bool(args.stale_ok),
-                "timeout": float(args.timeout),
-                "open_timeout": float(args.open_timeout),
-                "queue_visibility_timeout": float(args.queue_visibility_timeout),
-            }
-            cfg_path.write_text(json.dumps(worker_cfg), encoding="utf-8")
-            err_path = scratch_dir / f"client-{idx}.stderr"
-            stderr_paths.append(err_path)
-            err_fh = err_path.open("w", encoding="utf-8")
-            stderr_files.append(err_fh)
-            proc = subprocess.Popen(
-                [sys.executable, driver_script, "--_worker-config", str(cfg_path)],
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=err_fh,
-                env=env,
-            )
-            procs.append(proc)
+        try:
+            for idx, (role, client_id) in enumerate(roles):
+                hist_path = out_dir / f"client-{idx}.jsonl"
+                history_paths.append(hist_path)
+                cfg_path = scratch_dir / f"worker-{idx}.json"
+                worker_cfg: dict[str, Any] = {
+                    "workloads_dir": str(workloads_dir),
+                    "rvisor_sdk_dir": str(rvisor_sdk_dir),
+                    "adapter": args.adapter,
+                    "workload": args.workload,
+                    "role": role,
+                    "client_id": client_id,
+                    "client_index": idx,
+                    "num_clients": args.clients,
+                    "rate": float(args.rate),
+                    "duration": float(args.duration),
+                    "seed": int(args.seed),
+                    "drain_timeout": float(args.drain_timeout),
+                    "payload_bytes": int(args.payload_bytes),
+                    "namespace": namespace,
+                    "name_prefix": name_prefix,
+                    "history_path": str(hist_path),
+                    "mark_file": str(mark_file),
+                    "socket_path": socket_path,
+                    "modal_environment": args.modal_environment,
+                    "urls": urls,
+                    "durable": bool(args.durable),
+                    "stale_ok": bool(args.stale_ok),
+                    "timeout": float(args.timeout),
+                    "open_timeout": float(args.open_timeout),
+                    "queue_visibility_timeout": float(args.queue_visibility_timeout),
+                    "parent_pid": parent_pid,
+                    "hard_limit_s": hard_limit_s,
+                }
+                cfg_path.write_text(json.dumps(worker_cfg), encoding="utf-8")
+                err_path = scratch_dir / f"client-{idx}.stderr"
+                stderr_paths.append(err_path)
+                err_fh = err_path.open("w", encoding="utf-8")
+                stderr_files.append(err_fh)
+                proc = subprocess.Popen(
+                    [sys.executable, driver_script, "--_worker-config", str(cfg_path)],
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=err_fh,
+                    env=env,
+                )
+                procs.append(proc)
+        except Exception as exc:
+            print(f"error: failed to spawn client processes: {_one_line_error(exc)}", file=sys.stderr)
+            return EXIT_INCOMPLETE
 
         sel = selectors.DefaultSelector()
         readers: dict[int, _LinePipeReader] = {}
@@ -760,6 +942,7 @@ def run_driver(args: argparse.Namespace) -> int:
                         return EXIT_INCOMPLETE
 
             t0_ns = time.monotonic_ns() + _START_LEAD_NS
+            hard_deadline = time.monotonic() + hard_limit_s
             kill_at_ns: int | None = (
                 None if kill_after_s is None else (t0_ns + round(kill_after_s * 1_000_000_000.0))
             )
@@ -778,6 +961,20 @@ def run_driver(args: argparse.Namespace) -> int:
                 if interrupted:
                     return EXIT_INCOMPLETE
 
+                surviving_all = set(range(args.clients)) - killed_set
+                if time.monotonic() >= hard_deadline:
+                    hung = [i for i in sorted(surviving_all) if procs[i].poll() is None]
+                    for i in hung:
+                        try:
+                            procs[i].kill()
+                        except OSError:
+                            pass
+                    print(
+                        f"error: client(s) {hung} exceeded hard wall-clock limit ({hard_limit_s:.2f}s)",
+                        file=sys.stderr,
+                    )
+                    return EXIT_INCOMPLETE
+
                 now_ns = time.monotonic_ns()
                 if (
                     kill_client is not None
@@ -791,7 +988,10 @@ def run_driver(args: argparse.Namespace) -> int:
                             os.kill(procs[kill_client].pid, signal.SIGKILL)
                         except ProcessLookupError:
                             pass
-                        procs[kill_client].wait(timeout=2.0)
+                        try:
+                            procs[kill_client].wait(timeout=2.0)
+                        except subprocess.TimeoutExpired:
+                            pass
                         killed_set.add(kill_client)
                         if readers[kill_client].fd in sel.get_map():
                             sel.unregister(readers[kill_client].fd)
@@ -818,7 +1018,7 @@ def run_driver(args: argparse.Namespace) -> int:
                 ):
                     break
 
-                timeout_s = 0.05
+                timeout_s = min(0.05, max(0.0, hard_deadline - time.monotonic()))
                 if (
                     kill_client is not None
                     and kill_at_ns is not None
@@ -854,16 +1054,18 @@ def run_driver(args: argparse.Namespace) -> int:
                         _report_client_failure(idx, rc, stderr_paths[idx])
                         return EXIT_INCOMPLETE
                     if idx not in done_set:
-                        # Process exited 0 without DONE yet; drain remaining pipe lines until EOF.
-                        while not readers[idx].eof:
-                            for line in readers[idx].read_ready():
-                                if line == "PHASE1_DONE":
-                                    phase1_done.add(idx)
-                                elif line == "DONE":
-                                    done_set.add(idx)
-                                elif line.startswith("DRAIN_TIMEOUT"):
-                                    print(f"error: client {idx}: {line}", file=sys.stderr)
-                                    return EXIT_INCOMPLETE
+                        # Process exited 0 without DONE yet; drain remaining pipe lines with bounded wait.
+                        while True:
+                            line = readers[idx].wait_line(timeout=0.5)
+                            if line is None or line == "":
+                                break
+                            if line == "PHASE1_DONE":
+                                phase1_done.add(idx)
+                            elif line == "DONE":
+                                done_set.add(idx)
+                            elif line.startswith("DRAIN_TIMEOUT"):
+                                print(f"error: client {idx}: {line}", file=sys.stderr)
+                                return EXIT_INCOMPLETE
                         if idx not in done_set:
                             print(f"error: client {idx} exited unexpectedly before DONE", file=sys.stderr)
                             return EXIT_INCOMPLETE
@@ -872,7 +1074,11 @@ def run_driver(args: argparse.Namespace) -> int:
 
         # Verify final exit codes for all clients before running checker.
         for idx, proc in enumerate(procs):
-            rc = proc.wait(timeout=2.0)
+            try:
+                rc = proc.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                print(f"error: client {idx} did not exit within reap window", file=sys.stderr)
+                return EXIT_INCOMPLETE
             if idx in killed_set:
                 if rc not in (-signal.SIGKILL, 0):
                     _report_client_failure(idx, rc, stderr_paths[idx])
@@ -947,10 +1153,26 @@ def run_driver(args: argparse.Namespace) -> int:
                 print(f"warning: shared memory server stop failed: {exc}", file=sys.stderr)
         if owner_adapter is not None:
             try:
-                owner_adapter.close()
+                results, close_err = owner_adapter.close_with_report()
+                for _kind, mapped, reason in results:
+                    if reason is None:
+                        print(f"DELETED {mapped}", flush=True)
+                    else:
+                        print(f"LEFT {mapped}: {reason}", flush=True)
+                if close_err is not None:
+                    print(
+                        f"warning: owner adapter cleanup failed: {_one_line_error(close_err)}",
+                        file=sys.stderr,
+                    )
             except Exception as exc:
-                print(f"warning: owner adapter cleanup failed: {exc}", file=sys.stderr)
-        shutil.rmtree(scratch_dir, ignore_errors=True)
+                print(
+                    f"warning: owner adapter cleanup failed: {_one_line_error(exc)}",
+                    file=sys.stderr,
+                )
+        if sock_dir is not None:
+            shutil.rmtree(sock_dir, ignore_errors=True)
+        if scratch_dir is not None:
+            shutil.rmtree(scratch_dir, ignore_errors=True)
         if auto_out_dir is not None:
             shutil.rmtree(auto_out_dir, ignore_errors=True)
 
@@ -1002,6 +1224,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--namespace",
         default=None,
         help="Run namespace/id for provider object naming (default: random).",
+    )
+    parser.add_argument(
+        "--cleanup-namespace",
+        default=None,
+        help="Delete provider objects for the given namespace and --workload (--adapter modal only) without running a workload.",
     )
     parser.add_argument(
         "--kill-client",
@@ -1058,6 +1285,12 @@ def build_parser() -> argparse.ArgumentParser:
         type=float,
         default=15.0,
         help="Queue visibility timeout in seconds for --adapter rvisor.",
+    )
+    parser.add_argument(
+        "--hard-timeout-margin",
+        type=float,
+        default=_DEFAULT_HARD_TIMEOUT_MARGIN_S,
+        help=argparse.SUPPRESS,
     )
     parser.add_argument(
         "--shared-fault",

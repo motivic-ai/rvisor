@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from collections import deque
+import contextlib
+import io
 import json
 import os
 from pathlib import Path
@@ -13,9 +15,12 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import types
 from typing import Any
 import unittest
+from unittest import mock
 
 _PARITY_DIR = Path(__file__).resolve().parent
 _WORKLOADS_DIR = Path(__file__).resolve().parents[2] / "rvisor-infra-data" / "workloads"
@@ -27,21 +32,34 @@ for _p in (_PARITY_DIR, _WORKLOADS_DIR):
 from data_workloads.checker import is_linearizable_reads
 from data_workloads.ports import Adapter, Ambiguous, CAP_DICT, CAP_QUEUE, DictPort, QueuePort, Rejected
 from data_workloads.workloads import (
+    DictRwClient,
+    QueueConsumerClient,
+    QueueProducerClient,
+    QueueRevisionsConsumerClient,
+    QueueRevisionsProducerClient,
     WORKLOAD_COUNTER_CONTEND,
     WORKLOAD_DICT_RW,
     WORKLOAD_LOCK_FENCING,
     WORKLOAD_QUEUE_MPMC,
     WORKLOAD_QUEUE_REVISIONS,
     WORKLOAD_RING_FANOUT,
+    WorkloadConfig,
     validate_capabilities,
 )
 import driver
-from modal_adapter import MAX_OBJECT_NAME_LEN, ModalAdapter, map_object_name
+from modal_adapter import (
+    MAX_OBJECT_NAME_LEN,
+    ModalAdapter,
+    ModalObjectNotFoundError,
+    map_object_name,
+    workload_objects,
+)
 from shared_memory_adapter import (
     FAULT_CLIENT_FATAL,
     FAULT_DROP_ACKED_QUEUE_ITEM,
     FAULT_REJECT_GET,
     FAULT_STALE_DICT_VALUE,
+    FAULT_STUCK_CALL,
 )
 
 _APP_ID_RE = re.compile(r"^ap-[a-zA-Z0-9]{22}$")
@@ -53,17 +71,48 @@ def _assert_valid_modal_name(name: str) -> None:
         raise ValueError(f"invalid modal object name: {name!r}")
 
 
+def _pop_fault(slot: Any) -> BaseException | None:
+    if slot is None:
+        return None
+    if isinstance(slot, deque):
+        return slot.popleft() if slot else None
+    if isinstance(slot, list):
+        return slot.pop(0) if slot else None
+    if isinstance(slot, BaseException):
+        return slot
+    return None
+
+
 def _build_fake_modal() -> tuple[types.ModuleType, dict[str, Any]]:
-    """Build an in-memory fake `modal` module matching Modal 1.7.0 signatures."""
+    """Build an in-memory fake `modal` module faithful to Modal 1.7.0 semantics.
+
+    - `from_name` hydrates lazily on first RPC (or explicit `.hydrate()`), raising
+      `NotFoundError` there when `create_if_missing=False` and the object is absent.
+    - Stores dicts and queues scoped by `environment_name` and records `environment_name`
+      and `client` kwargs on every manager/handle call.
+    - Honours `block` and `timeout` on queue puts (with optional `queue_maxsize`) and gets.
+    """
+    lock = threading.RLock()
     state: dict[str, Any] = {
-        "dicts": {},
-        "queues": {},
+        "dicts": {},  # (env_key, name) -> dict[Any, Any]
+        "queues": {},  # (env_key, name) -> (deque[Any], threading.Condition)
         "created_dicts": [],
         "created_queues": [],
         "deleted_dicts": [],
         "deleted_queues": [],
+        "create_calls": [],
+        "delete_calls": [],
+        "from_name_calls": [],
+        "put_calls": [],
+        "get_calls": [],
+        "list_calls": 0,
         "dict_calls": 0,
         "queue_calls": 0,
+        "queue_maxsize": None,
+        "fail_dict_create": None,
+        "fail_queue_create": None,
+        "fail_dict_delete": None,
+        "fail_queue_delete": None,
         "fail_dict_put": None,
         "fail_dict_get": None,
         "fail_queue_put": None,
@@ -81,6 +130,9 @@ def _build_fake_modal() -> tuple[types.ModuleType, dict[str, Any]]:
         pass
 
     class AlreadyExistsError(Error):
+        pass
+
+    class AuthError(Error):
         pass
 
     class NotFoundError(Error):
@@ -103,12 +155,16 @@ def _build_fake_modal() -> tuple[types.ModuleType, dict[str, Any]]:
 
     exc_mod.Error = Error  # type: ignore[attr-defined]
     exc_mod.AlreadyExistsError = AlreadyExistsError  # type: ignore[attr-defined]
+    exc_mod.AuthError = AuthError  # type: ignore[attr-defined]
     exc_mod.NotFoundError = NotFoundError  # type: ignore[attr-defined]
     exc_mod.InvalidError = InvalidError  # type: ignore[attr-defined]
     exc_mod.ServiceError = ServiceError  # type: ignore[attr-defined]
     exc_mod.TimeoutError = TimeoutError  # type: ignore[attr-defined]
     exc_mod.ConnectionError = ConnectionError  # type: ignore[attr-defined]
     exc_mod.RequestSizeError = RequestSizeError  # type: ignore[attr-defined]
+
+    def _env_key(environment_name: str | None) -> str:
+        return environment_name or ""
 
     class _FakeDictManager:
         def create(
@@ -119,14 +175,32 @@ def _build_fake_modal() -> tuple[types.ModuleType, dict[str, Any]]:
             environment_name: str | None = None,
             client: Any = None,
         ) -> None:
-            del environment_name, client
             _assert_valid_modal_name(name)
-            if name in state["dicts"]:
-                if not allow_existing:
-                    raise AlreadyExistsError(f"dict {name!r} exists")
-                return
-            state["dicts"][name] = {}
-            state["created_dicts"].append(name)
+            with lock:
+                state["create_calls"].append(
+                    {
+                        "kind": "dict",
+                        "name": name,
+                        "allow_existing": allow_existing,
+                        "environment_name": environment_name,
+                        "client": client,
+                    }
+                )
+                fault = _pop_fault(state["fail_dict_create"])
+                if fault is not None:
+                    raise fault
+                key = (_env_key(environment_name), name)
+                if key in state["dicts"]:
+                    if not allow_existing:
+                        raise AlreadyExistsError(f"dict {name!r} exists")
+                    return
+                state["dicts"][key] = {}
+                state["created_dicts"].append(name)
+
+        def list(self, **_kwargs: Any) -> list[Any]:
+            with lock:
+                state["list_calls"] += 1
+            return []
 
         def delete(
             self,
@@ -136,20 +210,43 @@ def _build_fake_modal() -> tuple[types.ModuleType, dict[str, Any]]:
             environment_name: str | None = None,
             client: Any = None,
         ) -> None:
-            del environment_name, client
-            if name not in state["dicts"]:
-                if not allow_missing:
-                    raise NotFoundError(f"dict {name!r} missing")
-                return
-            del state["dicts"][name]
-            state["deleted_dicts"].append(name)
+            with lock:
+                state["delete_calls"].append(
+                    {
+                        "kind": "dict",
+                        "name": name,
+                        "allow_missing": allow_missing,
+                        "environment_name": environment_name,
+                        "client": client,
+                    }
+                )
+                fault = _pop_fault(state["fail_dict_delete"])
+                if fault is not None:
+                    raise fault
+                key = (_env_key(environment_name), name)
+                if key not in state["dicts"]:
+                    if not allow_missing:
+                        raise NotFoundError(f"dict {name!r} missing")
+                    return
+                del state["dicts"][key]
+                state["deleted_dicts"].append(name)
 
     class _FakeDict:
         objects = _FakeDictManager()
 
-        def __init__(self, name: str, *, create_if_missing: bool = False) -> None:
+        def __init__(
+            self,
+            name: str,
+            *,
+            environment_name: str | None = None,
+            create_if_missing: bool = False,
+            client: Any = None,
+        ) -> None:
             self._name = name
+            self._environment_name = environment_name
             self._create_if_missing = create_if_missing
+            self._client = client
+            self._is_hydrated = False
 
         @staticmethod
         def from_name(
@@ -159,35 +256,67 @@ def _build_fake_modal() -> tuple[types.ModuleType, dict[str, Any]]:
             create_if_missing: bool = False,
             client: Any = None,
         ) -> _FakeDict:
-            del environment_name, client
             _assert_valid_modal_name(name)
-            return _FakeDict(name, create_if_missing=create_if_missing)
+            with lock:
+                state["from_name_calls"].append(
+                    {
+                        "kind": "dict",
+                        "name": name,
+                        "environment_name": environment_name,
+                        "create_if_missing": create_if_missing,
+                        "client": client,
+                    }
+                )
+            # Faithful to Modal 1.7.0: lazy handle, no existence check until first RPC / hydrate().
+            return _FakeDict(
+                name,
+                environment_name=environment_name,
+                create_if_missing=create_if_missing,
+                client=client,
+            )
+
+        def hydrate(self, client: Any = None) -> _FakeDict:
+            if client is not None:
+                self._client = client
+            with lock:
+                key = (_env_key(self._environment_name), self._name)
+                if key not in state["dicts"]:
+                    if self._create_if_missing:
+                        state["dicts"][key] = {}
+                    else:
+                        raise NotFoundError(f"dict {self._name!r} not found")
+                self._is_hydrated = True
+            return self
 
         def _store(self) -> dict[Any, Any]:
-            if self._name not in state["dicts"]:
-                if self._create_if_missing:
-                    state["dicts"][self._name] = {}
-                else:
-                    raise NotFoundError(f"dict {self._name!r} not found")
-            return state["dicts"][self._name]
+            if not self._is_hydrated:
+                self.hydrate()
+            key = (_env_key(self._environment_name), self._name)
+            if key not in state["dicts"]:
+                raise NotFoundError(f"dict {self._name!r} not found")
+            return state["dicts"][key]
 
         def put(self, key: Any, value: Any, *, skip_if_exists: bool = False) -> bool:
-            state["dict_calls"] += 1
-            if state["fail_dict_put"] is not None:
-                raise state["fail_dict_put"]
-            store = self._store()
-            if skip_if_exists and key in store:
-                return False
-            store[key] = value
-            return True
+            with lock:
+                state["dict_calls"] += 1
+                fault = _pop_fault(state["fail_dict_put"])
+                if fault is not None:
+                    raise fault
+                store = self._store()
+                if skip_if_exists and key in store:
+                    return False
+                store[key] = value
+                return True
 
         def get(self, key: Any, default: Any = None) -> Any:
-            state["dict_calls"] += 1
-            if state["fail_dict_get"] is not None:
-                raise state["fail_dict_get"]
-            if state["return_dict_get"] is not None:
-                return state["return_dict_get"]
-            return self._store().get(key, default)
+            with lock:
+                state["dict_calls"] += 1
+                fault = _pop_fault(state["fail_dict_get"])
+                if fault is not None:
+                    raise fault
+                if state["return_dict_get"] is not None:
+                    return state["return_dict_get"]
+                return self._store().get(key, default)
 
     class _FakeQueueManager:
         def create(
@@ -198,14 +327,32 @@ def _build_fake_modal() -> tuple[types.ModuleType, dict[str, Any]]:
             environment_name: str | None = None,
             client: Any = None,
         ) -> None:
-            del environment_name, client
             _assert_valid_modal_name(name)
-            if name in state["queues"]:
-                if not allow_existing:
-                    raise AlreadyExistsError(f"queue {name!r} exists")
-                return
-            state["queues"][name] = deque()
-            state["created_queues"].append(name)
+            with lock:
+                state["create_calls"].append(
+                    {
+                        "kind": "queue",
+                        "name": name,
+                        "allow_existing": allow_existing,
+                        "environment_name": environment_name,
+                        "client": client,
+                    }
+                )
+                fault = _pop_fault(state["fail_queue_create"])
+                if fault is not None:
+                    raise fault
+                key = (_env_key(environment_name), name)
+                if key in state["queues"]:
+                    if not allow_existing:
+                        raise AlreadyExistsError(f"queue {name!r} exists")
+                    return
+                state["queues"][key] = (deque(), threading.Condition(lock))
+                state["created_queues"].append(name)
+
+        def list(self, **_kwargs: Any) -> list[Any]:
+            with lock:
+                state["list_calls"] += 1
+            return []
 
         def delete(
             self,
@@ -215,20 +362,44 @@ def _build_fake_modal() -> tuple[types.ModuleType, dict[str, Any]]:
             environment_name: str | None = None,
             client: Any = None,
         ) -> None:
-            del environment_name, client
-            if name not in state["queues"]:
-                if not allow_missing:
-                    raise NotFoundError(f"queue {name!r} missing")
-                return
-            del state["queues"][name]
-            state["deleted_queues"].append(name)
+            with lock:
+                state["delete_calls"].append(
+                    {
+                        "kind": "queue",
+                        "name": name,
+                        "allow_missing": allow_missing,
+                        "environment_name": environment_name,
+                        "client": client,
+                    }
+                )
+                fault = _pop_fault(state["fail_queue_delete"])
+                if fault is not None:
+                    raise fault
+                key = (_env_key(environment_name), name)
+                if key not in state["queues"]:
+                    if not allow_missing:
+                        raise NotFoundError(f"queue {name!r} missing")
+                    return
+                _q, cond = state["queues"].pop(key)
+                cond.notify_all()
+                state["deleted_queues"].append(name)
 
     class _FakeQueue:
         objects = _FakeQueueManager()
 
-        def __init__(self, name: str, *, create_if_missing: bool = False) -> None:
+        def __init__(
+            self,
+            name: str,
+            *,
+            environment_name: str | None = None,
+            create_if_missing: bool = False,
+            client: Any = None,
+        ) -> None:
             self._name = name
+            self._environment_name = environment_name
             self._create_if_missing = create_if_missing
+            self._client = client
+            self._is_hydrated = False
 
         @staticmethod
         def from_name(
@@ -238,17 +409,67 @@ def _build_fake_modal() -> tuple[types.ModuleType, dict[str, Any]]:
             create_if_missing: bool = False,
             client: Any = None,
         ) -> _FakeQueue:
-            del environment_name, client
             _assert_valid_modal_name(name)
-            return _FakeQueue(name, create_if_missing=create_if_missing)
+            with lock:
+                state["from_name_calls"].append(
+                    {
+                        "kind": "queue",
+                        "name": name,
+                        "environment_name": environment_name,
+                        "create_if_missing": create_if_missing,
+                        "client": client,
+                    }
+                )
+            return _FakeQueue(
+                name,
+                environment_name=environment_name,
+                create_if_missing=create_if_missing,
+                client=client,
+            )
 
-        def _store(self) -> deque[Any]:
-            if self._name not in state["queues"]:
-                if self._create_if_missing:
-                    state["queues"][self._name] = deque()
+        def hydrate(self, client: Any = None) -> _FakeQueue:
+            if client is not None:
+                self._client = client
+            with lock:
+                key = (_env_key(self._environment_name), self._name)
+                if key not in state["queues"]:
+                    if self._create_if_missing:
+                        state["queues"][key] = (deque(), threading.Condition(lock))
+                    else:
+                        raise NotFoundError(f"queue {self._name!r} not found")
+                self._is_hydrated = True
+            return self
+
+        def _entry(self) -> tuple[deque[Any], threading.Condition]:
+            if not self._is_hydrated:
+                self.hydrate()
+            key = (_env_key(self._environment_name), self._name)
+            if key not in state["queues"]:
+                raise NotFoundError(f"queue {self._name!r} not found")
+            return state["queues"][key]
+
+        def _put_impl(self, items: list[Any], block: bool, timeout: float | None) -> None:
+            q, cond = self._entry()
+            maxsize = state["queue_maxsize"]
+            if maxsize is not None and len(items) > maxsize:
+                raise std_queue.Full("batch exceeds fake queue capacity")
+            deadline = None if (not block or timeout is None) else (time.monotonic() + max(0.0, timeout))
+            while maxsize is not None and len(q) + len(items) > maxsize:
+                if not block:
+                    raise std_queue.Full("fake queue is full")
+                if deadline is not None:
+                    rem = deadline - time.monotonic()
+                    if rem <= 0.0:
+                        raise std_queue.Full("fake queue put timed out")
+                    cond.wait(timeout=rem)
                 else:
+                    cond.wait(timeout=0.05)
+                key = (_env_key(self._environment_name), self._name)
+                if key not in state["queues"]:
                     raise NotFoundError(f"queue {self._name!r} not found")
-            return state["queues"][self._name]
+            for item in items:
+                q.append(item)
+            cond.notify_all()
 
         def put(
             self,
@@ -259,11 +480,14 @@ def _build_fake_modal() -> tuple[types.ModuleType, dict[str, Any]]:
             partition: str | None = None,
             partition_ttl: int = 24 * 3600,
         ) -> None:
-            del block, timeout, partition, partition_ttl
-            state["queue_calls"] += 1
-            if state["fail_queue_put"] is not None:
-                raise state["fail_queue_put"]
-            self._store().append(v)
+            del partition, partition_ttl
+            with lock:
+                state["queue_calls"] += 1
+                state["put_calls"].append({"method": "put", "block": block, "timeout": timeout})
+                fault = _pop_fault(state["fail_queue_put"])
+                if fault is not None:
+                    raise fault
+                self._put_impl([v], block, timeout)
 
         def put_many(
             self,
@@ -274,13 +498,36 @@ def _build_fake_modal() -> tuple[types.ModuleType, dict[str, Any]]:
             partition: str | None = None,
             partition_ttl: int = 24 * 3600,
         ) -> None:
-            del block, timeout, partition, partition_ttl
-            state["queue_calls"] += 1
-            if state["fail_queue_put_many"] is not None:
-                raise state["fail_queue_put_many"]
-            q = self._store()
-            for item in vs:
-                q.append(item)
+            del partition, partition_ttl
+            with lock:
+                state["queue_calls"] += 1
+                state["put_calls"].append({"method": "put_many", "block": block, "timeout": timeout})
+                fault = _pop_fault(state["fail_queue_put_many"])
+                if fault is not None:
+                    raise fault
+                self._put_impl(list(vs), block, timeout)
+
+        def _get_impl(self, n_values: int, block: bool, timeout: float | None) -> list[Any]:
+            q, cond = self._entry()
+            deadline = None if (not block or timeout is None) else (time.monotonic() + max(0.0, timeout))
+            while not q:
+                if not block:
+                    return []
+                if deadline is not None:
+                    rem = deadline - time.monotonic()
+                    if rem <= 0.0:
+                        raise std_queue.Empty()
+                    cond.wait(timeout=rem)
+                else:
+                    cond.wait(timeout=0.05)
+                key = (_env_key(self._environment_name), self._name)
+                if key not in state["queues"]:
+                    raise NotFoundError(f"queue {self._name!r} not found")
+            out: list[Any] = []
+            while q and len(out) < n_values:
+                out.append(q.popleft())
+            cond.notify_all()
+            return out
 
         def get(
             self,
@@ -289,18 +536,17 @@ def _build_fake_modal() -> tuple[types.ModuleType, dict[str, Any]]:
             *,
             partition: str | None = None,
         ) -> Any | None:
-            del timeout, partition
-            state["queue_calls"] += 1
-            if state["fail_queue_get"] is not None:
-                raise state["fail_queue_get"]
-            if state["return_queue_get"] is not None:
-                return state["return_queue_get"]
-            q = self._store()
-            if not q:
-                if block:
-                    raise std_queue.Empty()
-                return None
-            return q.popleft()
+            del partition
+            with lock:
+                state["queue_calls"] += 1
+                state["get_calls"].append({"method": "get", "block": block, "timeout": timeout})
+                fault = _pop_fault(state["fail_queue_get"])
+                if fault is not None:
+                    raise fault
+                if state["return_queue_get"] is not None:
+                    return state["return_queue_get"]
+                vals = self._get_impl(1, block, timeout)
+                return vals[0] if vals else None
 
         def get_many(
             self,
@@ -310,21 +556,18 @@ def _build_fake_modal() -> tuple[types.ModuleType, dict[str, Any]]:
             *,
             partition: str | None = None,
         ) -> list[Any]:
-            del timeout, partition
-            state["queue_calls"] += 1
-            if state["fail_queue_get_many"] is not None:
-                raise state["fail_queue_get_many"]
-            if state["return_queue_get_many"] is not None:
-                return state["return_queue_get_many"]
-            q = self._store()
-            if not q:
-                if block:
-                    raise std_queue.Empty()
-                return []
-            out: list[Any] = []
-            while q and len(out) < n_values:
-                out.append(q.popleft())
-            return out
+            del partition
+            with lock:
+                state["queue_calls"] += 1
+                state["get_calls"].append(
+                    {"method": "get_many", "n": n_values, "block": block, "timeout": timeout}
+                )
+                fault = _pop_fault(state["fail_queue_get_many"])
+                if fault is not None:
+                    raise fault
+                if state["return_queue_get_many"] is not None:
+                    return state["return_queue_get_many"]
+                return self._get_impl(n_values, block, timeout)
 
     modal_mod = types.ModuleType("modal")
     modal_mod.Dict = _FakeDict  # type: ignore[attr-defined]
@@ -391,9 +634,9 @@ class ModalAdapterTests(unittest.TestCase):
             q = adapter.open_queue("fnq:parity@1")
             # Empty queue: both non-blocking and blocking (catching queue.Empty) return None / [].
             self.assertIsNone(q.get(timeout=0.0))
-            self.assertIsNone(q.get(timeout=0.05))
+            self.assertIsNone(q.get(timeout=0.02))
             self.assertEqual(q.get_many(3, timeout=0.0), [])
-            self.assertEqual(q.get_many(3, timeout=0.05), [])
+            self.assertEqual(q.get_many(3, timeout=0.02), [])
             self.assertEqual(q.get_many(0, timeout=0.0), [])
 
             q.put(b"a")
@@ -401,7 +644,7 @@ class ModalAdapterTests(unittest.TestCase):
             q.put_many([])
             self.assertEqual(q.get(timeout=0.0), b"a")
             # Request 5 when only 2 remain -> returns fewer (2).
-            self.assertEqual(q.get_many(5, timeout=0.05), [b"b", b"c"])
+            self.assertEqual(q.get_many(5, timeout=0.02), [b"b", b"c"])
             self.assertIsNone(q.get(timeout=0.0))
         finally:
             adapter.close()
@@ -562,14 +805,14 @@ class ModalAdapterTests(unittest.TestCase):
 
             # Non-owner close deletes nothing.
             peer.close()
-            self.assertIn(map_object_name("ns-shared", "parity:dict_rw"), self.state["dicts"])
-            self.assertIn(map_object_name("ns-shared", "fnq:parity@1"), self.state["queues"])
+            self.assertIn(("", map_object_name("ns-shared", "parity:dict_rw")), self.state["dicts"])
+            self.assertIn(("", map_object_name("ns-shared", "fnq:parity@1")), self.state["queues"])
 
             # Owner close deletes only what it created, never pre-existing objects.
             owner.close()
-            self.assertNotIn(map_object_name("ns-shared", "parity:dict_rw"), self.state["dicts"])
-            self.assertNotIn(map_object_name("ns-shared", "fnq:parity@1"), self.state["queues"])
-            self.assertIn(pre_dict_name, self.state["dicts"])
+            self.assertNotIn(("", map_object_name("ns-shared", "parity:dict_rw")), self.state["dicts"])
+            self.assertNotIn(("", map_object_name("ns-shared", "fnq:parity@1")), self.state["queues"])
+            self.assertIn(("", pre_dict_name), self.state["dicts"])
 
             deleted_dicts_after_first = list(self.state["deleted_dicts"])
             deleted_queues_after_first = list(self.state["deleted_queues"])
@@ -580,6 +823,231 @@ class ModalAdapterTests(unittest.TestCase):
         finally:
             peer.close()
             owner.close()
+
+    def test_non_owner_cannot_create_and_not_found_is_not_ambiguous(self) -> None:
+        # Finding 2: non-owner opens with create_if_missing=False (lazy hydration in Modal 1.7.0);
+        # missing objects surface NotFoundError at the first RPC and map to ModalObjectNotFoundError
+        # (NOT Ambiguous, NOT Rejected) without silently creating anything.
+        peer = ModalAdapter("ns-missing", owner=False)
+        try:
+            d = peer.open_dict("parity:dict_rw")
+            q = peer.open_queue("parity:queue_mpmc")
+
+            # Lazy from_name passes create_if_missing=False and creates nothing.
+            self.assertEqual(len(self.state["from_name_calls"]), 2)
+            for call in self.state["from_name_calls"]:
+                self.assertFalse(call["create_if_missing"])
+            self.assertEqual(self.state["dicts"], {})
+            self.assertEqual(self.state["queues"], {})
+
+            for fn in (
+                lambda: d.put("k", b"v"),
+                lambda: d.get("k"),
+                lambda: q.put(b"item"),
+                lambda: q.put_many([b"item"]),
+                lambda: q.get(timeout=0.0),
+                lambda: q.get_many(2, timeout=0.0),
+            ):
+                with self.assertRaises(ModalObjectNotFoundError) as cm:
+                    fn()
+                self.assertNotIsInstance(cm.exception, Ambiguous)
+                self.assertNotIsInstance(cm.exception, Rejected)
+
+            # Still nothing silently created on the provider.
+            self.assertEqual(self.state["dicts"], {})
+            self.assertEqual(self.state["queues"], {})
+        finally:
+            peer.close()
+
+    def test_workload_objects_matches_real_workload_clients(self) -> None:
+        # Finding 2: verify pre-open list matches every object opened by each comparable workload.
+        class _RecordingAdapter:
+            name = "rec"
+
+            def __init__(self) -> None:
+                self.opened: set[tuple[str, str]] = set()
+
+            def capabilities(self) -> frozenset[str]:
+                return frozenset({CAP_DICT, CAP_QUEUE})
+
+            def labels(self) -> dict[str, str]:
+                return {"runtime": "rec", "consistency": "linearizable", "durability": "memory"}
+
+            def open_dict(self, name: str) -> Any:
+                self.opened.add(("dict", name))
+                return object()
+
+            def open_queue(self, name: str) -> Any:
+                self.opened.add(("queue", name))
+                return object()
+
+            def close(self) -> None:
+                pass
+
+        cfg = WorkloadConfig(name_prefix="parity", num_clients=4)
+
+        rec_dict = _RecordingAdapter()
+        DictRwClient(rec_dict, cfg, "dict-c0", 0)
+        self.assertEqual(rec_dict.opened, set(workload_objects(WORKLOAD_DICT_RW, "parity")))
+
+        rec_qmpmc = _RecordingAdapter()
+        QueueProducerClient(rec_qmpmc, cfg, "q-p0", 0)
+        QueueConsumerClient(rec_qmpmc, cfg, "q-c1", 1)
+        self.assertEqual(rec_qmpmc.opened, set(workload_objects(WORKLOAD_QUEUE_MPMC, "parity")))
+
+        rec_qrev = _RecordingAdapter()
+        QueueRevisionsProducerClient(rec_qrev, cfg, "qrev-p0", 0)
+        QueueRevisionsConsumerClient(rec_qrev, cfg, "qrev-c1", 1)
+        self.assertEqual(
+            rec_qrev.opened, set(workload_objects(WORKLOAD_QUEUE_REVISIONS, "parity"))
+        )
+        self.assertEqual(len(workload_objects(WORKLOAD_QUEUE_REVISIONS, "parity")), 2)
+
+    def test_owner_close_retries_transient_delete_failure(self) -> None:
+        # Finding 5: close() removes a name only after its delete succeeds so a second close()
+        # retries only what failed.
+        owner = ModalAdapter("ns-retry-close", owner=True)
+        owner.open_dict("parity:dict_rw")
+        owner.open_queue("parity:queue_mpmc")
+
+        mapped_dict = map_object_name("ns-retry-close", "parity:dict_rw")
+        mapped_queue = map_object_name("ns-retry-close", "parity:queue_mpmc")
+
+        self.state["fail_dict_delete"] = deque([self.fake_modal.exception.ServiceError("transient")])
+
+        with self.assertRaises(self.fake_modal.exception.ServiceError):
+            owner.close()
+
+        # Queue succeeded and was forgotten; dict failed and remains retained.
+        self.assertNotIn(("", mapped_queue), self.state["queues"])
+        self.assertIn(("", mapped_dict), self.state["dicts"])
+        self.assertEqual(owner.created_objects(), [("dict", mapped_dict)])
+
+        # Second close retries ONLY the dict and succeeds.
+        delete_calls_before = len(self.state["delete_calls"])
+        owner.close()
+        self.assertNotIn(("", mapped_dict), self.state["dicts"])
+        self.assertEqual(owner.created_objects(), [])
+        new_deletes = self.state["delete_calls"][delete_calls_before:]
+        self.assertEqual([(c["kind"], c["name"]) for c in new_deletes], [("dict", mapped_dict)])
+
+        # Third close is a no-op.
+        delete_calls_after = len(self.state["delete_calls"])
+        owner.close()
+        self.assertEqual(len(self.state["delete_calls"]), delete_calls_after)
+
+    def test_fake_modal_honours_block_timeout_and_env_client_kwargs(self) -> None:
+        # Finding 7: fake honours environment_name, client, block on bounded puts, and timeout on gets.
+        sentinel_client = object()
+        owner = ModalAdapter(
+            "ns-opts",
+            owner=True,
+            environment_name="staging",
+            client=sentinel_client,
+        )
+        peer_other_env = ModalAdapter("ns-opts", owner=False, environment_name="prod")
+        peer_same_env = ModalAdapter(
+            "ns-opts",
+            owner=False,
+            environment_name="staging",
+            client=sentinel_client,
+        )
+        try:
+            d_owner = owner.open_dict("parity:dict_rw")
+            q_owner = owner.open_queue("parity:queue_mpmc")
+            d_owner.put("k", b"v1")
+
+            # Same environment sees the object; different environment gets NotFoundError.
+            self.assertEqual(peer_same_env.open_dict("parity:dict_rw").get("k"), b"v1")
+            with self.assertRaises(ModalObjectNotFoundError):
+                peer_other_env.open_dict("parity:dict_rw").get("k")
+
+            # Verify create and from_name forwarded environment_name and client.
+            for call in self.state["create_calls"]:
+                self.assertEqual(call["environment_name"], "staging")
+                self.assertIs(call["client"], sentinel_client)
+            owner_from_names = [
+                c for c in self.state["from_name_calls"] if c["environment_name"] == "staging"
+            ]
+            self.assertGreaterEqual(len(owner_from_names), 3)
+            for call in owner_from_names:
+                self.assertIs(call["client"], sentinel_client)
+
+            # Bounded queue honours block=False -> raises queue.Full immediately -> Ambiguous.
+            self.state["queue_maxsize"] = 2
+            q_owner.put(b"one")
+            q_owner.put(b"two")
+            t0 = time.monotonic()
+            with self.assertRaises(Ambiguous):
+                q_owner.put(b"three")
+            self.assertLess(time.monotonic() - t0, 0.2)
+            self.assertEqual(self.state["put_calls"][-1]["block"], False)
+
+            # put_many exceeding remaining capacity also raises queue.Full -> Ambiguous.
+            self.assertEqual(q_owner.get(timeout=0.0), b"one")
+            with self.assertRaises(Ambiguous):
+                q_owner.put_many([b"a", b"b"])
+            self.assertEqual(self.state["put_calls"][-1]["block"], False)
+
+            # Drain remaining item; verify timeout on get actually waits then returns None.
+            self.assertEqual(q_owner.get(timeout=0.0), b"two")
+            t_wait = time.monotonic()
+            self.assertIsNone(q_owner.get(timeout=0.06))
+            elapsed = time.monotonic() - t_wait
+            self.assertGreaterEqual(elapsed, 0.04)
+            self.assertEqual(self.state["get_calls"][-1]["block"], True)
+            self.assertAlmostEqual(self.state["get_calls"][-1]["timeout"], 0.06, places=3)
+
+            # Blocking get wakes early when another thread puts an item.
+            def _delayed_put() -> None:
+                time.sleep(0.02)
+                q_owner.put(b"late-arrival")
+
+            bg = threading.Thread(target=_delayed_put)
+            bg.start()
+            try:
+                t_wake = time.monotonic()
+                got = q_owner.get(timeout=1.0)
+                wake_elapsed = time.monotonic() - t_wake
+            finally:
+                bg.join(timeout=2.0)
+            self.assertEqual(got, b"late-arrival")
+            self.assertLess(wake_elapsed, 0.5)
+        finally:
+            peer_other_env.close()
+            peer_same_env.close()
+            owner.close()
+
+        # Verify delete forwarded environment_name and client.
+        self.assertEqual(len(self.state["delete_calls"]), 2)
+        for call in self.state["delete_calls"]:
+            self.assertEqual(call["environment_name"], "staging")
+            self.assertIs(call["client"], sentinel_client)
+
+
+class LinePipeReaderTests(unittest.TestCase):
+    def test_wait_line_zero_timeout_polls_data_and_eof(self) -> None:
+        # Finding 1: wait_line(timeout=0.0) must perform a non-blocking poll and observe
+        # both ready lines (e.g. DRAIN) and parent EOF.
+        r_fd, w_fd = os.pipe()
+        try:
+            reader = driver._LinePipeReader(r_fd)
+            # Empty open pipe -> None immediately.
+            self.assertIsNone(reader.wait_line(timeout=0.0))
+
+            # Ready line -> returned immediately on timeout=0.0.
+            os.write(w_fd, b"DRAIN\n")
+            self.assertEqual(reader.wait_line(timeout=0.0), "DRAIN")
+            self.assertIsNone(reader.wait_line(timeout=0.0))
+
+            # Closed write end -> EOF ('') observed immediately on timeout=0.0.
+            os.close(w_fd)
+            w_fd = -1
+            self.assertEqual(reader.wait_line(timeout=0.0), "")
+        finally:
+            if w_fd >= 0:
+                os.close(w_fd)
+            os.close(r_fd)
 
 
 class OpenLoopScheduleTests(unittest.TestCase):
@@ -609,9 +1077,7 @@ class OpenLoopScheduleTests(unittest.TestCase):
         sched = driver.OpenLoopSchedule(t0_ns, rate, phase_ns=phase_ns, duration_s=0.5)
         lateness = sched.run(step_fn, clock_ns=clock_ns, sleep_fn=sleep_fn)
 
-        expected_intended = [
-            t0_ns + phase_ns + k * 100_000_000 for k in range(5)
-        ]
+        expected_intended = [t0_ns + phase_ns + k * 100_000_000 for k in range(5)]
         self.assertEqual(seen_intended, expected_intended)
         self.assertEqual(
             seen_actual,
@@ -626,12 +1092,160 @@ class OpenLoopScheduleTests(unittest.TestCase):
         self.assertEqual(lateness, [0, 150_000_000, 50_000_000, 0, 0])
 
 
+class DriverModalLifecycleTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._prev_modal = sys.modules.get("modal")
+        self._prev_modal_exc = sys.modules.get("modal.exception")
+        self.fake_modal, self.state = _build_fake_modal()
+        sys.modules["modal"] = self.fake_modal
+        sys.modules["modal.exception"] = self.fake_modal.exception
+
+    def tearDown(self) -> None:
+        if self._prev_modal is None:
+            sys.modules.pop("modal", None)
+        else:
+            sys.modules["modal"] = self._prev_modal
+        if self._prev_modal_exc is None:
+            sys.modules.pop("modal.exception", None)
+        else:
+            sys.modules["modal.exception"] = self._prev_modal_exc
+
+    def test_modal_driver_logs_created_deleted_left_and_cleanup_namespace(self) -> None:
+        # Finding 3: driver logs NAMESPACE + CREATED before spawning clients, logs DELETED / LEFT
+        # at teardown, and --cleanup-namespace deletes by recomputed names without listing.
+        ns = "ns-lifecycle-1"
+        q1 = map_object_name(ns, "fnq:parity@1")
+        q2 = map_object_name(ns, "fnq:parity@2")
+
+        # 1) Simulate a run where Popen fails after pre-open so we verify CREATED was printed
+        #    before Popen, and DELETED + LEFT are printed in teardown when one delete fails.
+        self.state["fail_queue_delete"] = deque(
+            [self.fake_modal.exception.ServiceError("delete failed")]
+        )
+        seen_stdout_before_popen: list[str] = []
+        buf_out = io.StringIO()
+        buf_err = io.StringIO()
+
+        def _failing_popen(*_args: Any, **_kwargs: Any) -> Any:
+            seen_stdout_before_popen.append(buf_out.getvalue())
+            raise OSError("synthetic spawn failure")
+
+        with (
+            contextlib.redirect_stdout(buf_out),
+            contextlib.redirect_stderr(buf_err),
+            mock.patch.object(driver.subprocess, "Popen", side_effect=_failing_popen),
+        ):
+            rc = driver.main(
+                [
+                    "--adapter", "modal",
+                    "--workload", "queue_revisions",
+                    "--namespace", ns,
+                    "--clients", "2",
+                    "--duration", "0.2",
+                ]
+            )
+        self.assertEqual(rc, 3)
+        self.assertEqual(len(seen_stdout_before_popen), 1)
+        pre_lines = seen_stdout_before_popen[0].splitlines()
+        self.assertIn(f"NAMESPACE {ns}", pre_lines)
+        self.assertIn(f"CREATED {q1}", pre_lines)
+        self.assertIn(f"CREATED {q2}", pre_lines)
+
+        all_lines = buf_out.getvalue().splitlines()
+        first_sorted, second_sorted = sorted([q1, q2])
+        self.assertIn(f"LEFT {first_sorted}: delete failed", all_lines)
+        self.assertIn(f"DELETED {second_sorted}", all_lines)
+        self.assertIn(("", first_sorted), self.state["queues"])
+        self.assertNotIn(("", second_sorted), self.state["queues"])
+
+        # 2) Run --cleanup-namespace: deletes leftover first_sorted, reports NOT_FOUND for
+        #    second_sorted, makes zero list() calls, and exits 0.
+        buf_clean_out = io.StringIO()
+        buf_clean_err = io.StringIO()
+        with contextlib.redirect_stdout(buf_clean_out), contextlib.redirect_stderr(buf_clean_err):
+            rc_clean = driver.main(
+                [
+                    "--cleanup-namespace", ns,
+                    "--adapter", "modal",
+                    "--workload", "queue_revisions",
+                ]
+            )
+        self.assertEqual(rc_clean, 0, f"stderr: {buf_clean_err.getvalue()}")
+        clean_lines = buf_clean_out.getvalue().splitlines()
+        self.assertIn(f"NAMESPACE {ns}", clean_lines)
+        self.assertIn(f"DELETED {first_sorted}", clean_lines)
+        self.assertIn(f"NOT_FOUND {second_sorted}", clean_lines)
+        self.assertEqual(self.state["list_calls"], 0)
+        self.assertEqual(self.state["queues"], {})
+
+    def test_setup_failures_exit_2_or_3_never_1(self) -> None:
+        # Finding 4: pre-run failures (missing dependency, auth, object creation, socket error)
+        # must exit 2 or 3 (never 1) with one clear line on stderr.
+
+        # 1) Missing modal dependency -> exit 2, one clear stderr line.
+        buf_out = io.StringIO()
+        buf_err = io.StringIO()
+        with (
+            mock.patch.dict(sys.modules, {"modal": None, "modal.exception": None}),
+            contextlib.redirect_stdout(buf_out),
+            contextlib.redirect_stderr(buf_err),
+        ):
+            rc_imp = driver.main(["--adapter", "modal", "--workload", "dict_rw", "--duration", "0.2"])
+        self.assertEqual(rc_imp, 2)
+        err_lines = [ln for ln in buf_err.getvalue().splitlines() if ln.strip()]
+        self.assertEqual(len(err_lines), 1, f"expected 1 stderr line, got {err_lines!r}")
+        self.assertIn("missing dependency", err_lines[0].lower())
+
+        # 2) Provider authentication failure on object create -> exit 3, one clear stderr line.
+        self.state["fail_dict_create"] = self.fake_modal.exception.AuthError("missing token")
+        buf_out = io.StringIO()
+        buf_err = io.StringIO()
+        with contextlib.redirect_stdout(buf_out), contextlib.redirect_stderr(buf_err):
+            rc_auth = driver.main(["--adapter", "modal", "--workload", "dict_rw", "--duration", "0.2"])
+        self.state["fail_dict_create"] = None
+        self.assertEqual(rc_auth, 3)
+        err_lines = [ln for ln in buf_err.getvalue().splitlines() if ln.strip()]
+        self.assertEqual(len(err_lines), 1, f"expected 1 stderr line, got {err_lines!r}")
+        self.assertIn("missing token", err_lines[0])
+
+        # 3) Socket bind failure -> exit 3, one clear stderr line.
+        import shared_memory_adapter
+
+        buf_out = io.StringIO()
+        buf_err = io.StringIO()
+        with (
+            mock.patch.object(
+                shared_memory_adapter.SharedMemoryServer,
+                "start",
+                side_effect=OSError("bind denied"),
+            ),
+            contextlib.redirect_stdout(buf_out),
+            contextlib.redirect_stderr(buf_err),
+        ):
+            rc_sock = driver.main(
+                ["--adapter", "memory-shared", "--workload", "dict_rw", "--duration", "0.2"]
+            )
+        self.assertEqual(rc_sock, 3)
+        err_lines = [ln for ln in buf_err.getvalue().splitlines() if ln.strip()]
+        self.assertEqual(len(err_lines), 1, f"expected 1 stderr line, got {err_lines!r}")
+        self.assertIn("bind denied", err_lines[0])
+
+
 class DriverEndToEndTests(unittest.TestCase):
     def _run_driver_cli(
-        self, extra_args: list[str], *, timeout_s: float = 30.0
+        self,
+        extra_args: list[str],
+        *,
+        timeout_s: float = 30.0,
+        tmpdir_override: Path | None = None,
     ) -> tuple[int, str, str]:
         """Run `driver.py` in its own session and assert zero leaked children and temp dirs."""
-        test_tmpdir = Path(tempfile.mkdtemp(prefix="rvp-test-tmp-"))
+        owned_tmpdir = tmpdir_override is None
+        test_tmpdir = (
+            Path(tempfile.mkdtemp(prefix="rvp-test-tmp-"))
+            if tmpdir_override is None
+            else tmpdir_override
+        )
         env = dict(os.environ)
         env["PYTHONDONTWRITEBYTECODE"] = "1"
         env["TMPDIR"] = str(test_tmpdir)
@@ -666,7 +1280,8 @@ class DriverEndToEndTests(unittest.TestCase):
             except PermissionError:
                 leaked_children = True
             leftovers = [p.name for p in test_tmpdir.iterdir()]
-            shutil.rmtree(test_tmpdir, ignore_errors=True)
+            if owned_tmpdir:
+                shutil.rmtree(test_tmpdir, ignore_errors=True)
         self.assertFalse(leaked_children, f"driver leaked child process(es) in pgid {pgid}")
         self.assertEqual(leftovers, [], f"driver left temp files/dirs behind: {leftovers}")
         return rc, stdout, stderr
@@ -776,6 +1391,98 @@ class DriverEndToEndTests(unittest.TestCase):
         self.assertEqual(rc_c, 0, f"stderr:\n{stderr_c}")
         self.assertEqual(self._parse_result_line(stdout_c)["violations"], "0")
 
+    def test_late_consumer_queue_mpmc_completes_cleanly(self) -> None:
+        # Finding 1: consumers permanently behind schedule (rate 50000) still observe DRAIN,
+        # complete cleanly, and pass the checker.
+        rc, stdout, stderr = self._run_driver_cli(
+            [
+                "--adapter", "memory-shared",
+                "--workload", "queue_mpmc",
+                "--clients", "4",
+                "--rate", "50000",
+                "--duration", "0.3",
+                "--seed", "31",
+            ],
+            timeout_s=15.0,
+        )
+        self.assertEqual(rc, 0, f"stderr:\n{stderr}")
+        row = self._parse_result_line(stdout)
+        self.assertEqual(row["workload"], "queue_mpmc")
+        self.assertEqual(row["violations"], "0")
+        self.assertGreater(int(row["ok"]), 0)
+
+    def test_worker_exits_when_parent_dies_no_orphan(self) -> None:
+        # Finding 1: if the driver parent dies with SIGKILL mid-run (even when clients are
+        # permanently behind schedule with a long duration), every worker exits by itself.
+        test_tmpdir = Path(tempfile.mkdtemp(prefix="rvp-orphan-tmp-"))
+        out_dir = Path(tempfile.mkdtemp(prefix="rvp-orphan-out-"))
+        env = dict(os.environ)
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
+        env["TMPDIR"] = str(test_tmpdir)
+        cmd = [
+            sys.executable,
+            str(_PARITY_DIR / "driver.py"),
+            "--adapter", "memory-shared",
+            "--workload", "queue_mpmc",
+            "--clients", "4",
+            "--rate", "50000",
+            "--duration", "30.0",
+            "--out", str(out_dir),
+        ]
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=env,
+            start_new_session=True,
+        )
+        pgid = proc.pid
+        try:
+            # Wait until all 4 clients have started writing histories.
+            ready_deadline = time.monotonic() + 10.0
+            while time.monotonic() < ready_deadline:
+                if proc.poll() is not None:
+                    self.fail(f"driver exited unexpectedly early with {proc.returncode}")
+                if all(
+                    (out_dir / f"client-{i}.jsonl").exists()
+                    and (out_dir / f"client-{i}.jsonl").stat().st_size > 0
+                    for i in range(4)
+                ):
+                    break
+                time.sleep(0.05)
+            else:
+                self.fail("timed out waiting for clients to start recording")
+
+            # SIGKILL only the driver parent (not the process group).
+            os.kill(proc.pid, signal.SIGKILL)
+            proc.wait(timeout=5.0)
+
+            # All workers in the process group must exit on their own promptly.
+            orphan_deadline = time.monotonic() + 6.0
+            still_alive = True
+            while time.monotonic() < orphan_deadline:
+                try:
+                    os.killpg(pgid, 0)
+                except ProcessLookupError:
+                    still_alive = False
+                    break
+                time.sleep(0.05)
+            self.assertFalse(still_alive, "worker process(es) outlived SIGKILLed parent")
+        finally:
+            try:
+                os.killpg(pgid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            if proc.poll() is None:
+                proc.wait(timeout=5.0)
+            if proc.stdout is not None:
+                proc.stdout.close()
+            if proc.stderr is not None:
+                proc.stderr.close()
+            shutil.rmtree(test_tmpdir, ignore_errors=True)
+            shutil.rmtree(out_dir, ignore_errors=True)
+
     def test_queue_revisions_clean(self) -> None:
         rc, stdout, stderr = self._run_driver_cli(
             [
@@ -791,6 +1498,40 @@ class DriverEndToEndTests(unittest.TestCase):
         row = self._parse_result_line(stdout)
         self.assertEqual(row["workload"], "queue_revisions")
         self.assertEqual(row["violations"], "0")
+
+    def test_long_tmpdir_uses_short_socket_dir(self) -> None:
+        # Finding 4: a >=150-byte TMPDIR must not break AF_UNIX bind and must clean up.
+        base = Path(tempfile.mkdtemp(prefix="rvp-long-"))
+        try:
+            long_dir = base
+            while len(str(long_dir)) < 158:
+                seg_len = min(30, 158 - len(str(long_dir)) - 1)
+                long_dir = long_dir / ("a" * max(1, seg_len))
+            long_dir.mkdir(parents=True, exist_ok=True)
+            self.assertGreaterEqual(len(str(long_dir)), 150)
+
+            sock_p, extra_dir = driver._allocate_socket_path(long_dir)
+            try:
+                self.assertIsNotNone(extra_dir)
+                self.assertLessEqual(len(os.fsencode(str(sock_p))), driver._MAX_UNIX_SOCK_BYTES)
+            finally:
+                if extra_dir is not None:
+                    shutil.rmtree(extra_dir, ignore_errors=True)
+
+            rc, stdout, stderr = self._run_driver_cli(
+                [
+                    "--adapter", "memory-shared",
+                    "--workload", "dict_rw",
+                    "--clients", "2",
+                    "--rate", "30",
+                    "--duration", "0.4",
+                ],
+                tmpdir_override=long_dir,
+            )
+            self.assertEqual(rc, 0, f"stderr:\n{stderr}")
+            self.assertEqual(self._parse_result_line(stdout)["violations"], "0")
+        finally:
+            shutil.rmtree(base, ignore_errors=True)
 
     def test_lossy_queue_and_stale_dict_exit_1(self) -> None:
         rc_q, stdout_q, stderr_q = self._run_driver_cli(
@@ -847,6 +1588,119 @@ class DriverEndToEndTests(unittest.TestCase):
         )
         self.assertEqual(rc_to, 3)
 
+    def test_stuck_provider_call_hits_hard_wall_clock_limit_exit_3(self) -> None:
+        # Hard wall-clock limit kills stuck clients and exits 3 with zero leaked children.
+        rc, _out, err = self._run_driver_cli(
+            [
+                "--adapter", "memory-shared",
+                "--workload", "dict_rw",
+                "--clients", "2",
+                "--rate", "20",
+                "--duration", "0.2",
+                "--drain-timeout", "0.2",
+                "--hard-timeout-margin", "0.4",
+                "--shared-fault", FAULT_STUCK_CALL,
+            ],
+            timeout_s=10.0,
+        )
+        self.assertEqual(rc, 3, f"stderr:\n{err}")
+        self.assertIn("hard wall-clock limit", err)
+
+    def test_kill_sole_consumer_rejected_exit_2(self) -> None:
+        # Finding 6: killing the only consumer of a queue workload is rejected with exit 2.
+        for wl in ("queue_mpmc", "queue_revisions"):
+            rc, _out, err = self._run_driver_cli(
+                [
+                    "--adapter", "memory-shared",
+                    "--workload", wl,
+                    "--clients", "2",
+                    "--kill-client", "1",
+                    "--duration", "0.3",
+                ]
+            )
+            self.assertEqual(rc, 2, f"workload={wl} stderr={err!r}")
+            self.assertIn("only consumer", err)
+
+        # With 3 clients (1 producer, 2 consumers), killing consumer 1 is allowed.
+        rc_ok, out_ok, err_ok = self._run_driver_cli(
+            [
+                "--adapter", "memory-shared",
+                "--workload", "queue_mpmc",
+                "--clients", "3",
+                "--rate", "30",
+                "--duration", "0.5",
+                "--kill-client", "1",
+                "--kill-after", "0.2",
+            ]
+        )
+        self.assertEqual(rc_ok, 0, f"stderr:\n{err_ok}")
+        self.assertEqual(self._parse_result_line(out_ok)["violations"], "0")
+
+    def test_driver_sigint_and_sigterm_exit_3_cleanly(self) -> None:
+        # Finding 7: SIGINT and SIGTERM during a run exit 3 with zero leaked children and temp dirs.
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            test_tmpdir = Path(tempfile.mkdtemp(prefix=f"rvp-sig-{sig.name}-"))
+            out_dir = Path(tempfile.mkdtemp(prefix=f"rvp-sigout-{sig.name}-"))
+            env = dict(os.environ)
+            env["PYTHONDONTWRITEBYTECODE"] = "1"
+            env["TMPDIR"] = str(test_tmpdir)
+            cmd = [
+                sys.executable,
+                str(_PARITY_DIR / "driver.py"),
+                "--adapter", "memory-shared",
+                "--workload", "queue_mpmc",
+                "--clients", "4",
+                "--rate", "30",
+                "--duration", "15.0",
+                "--out", str(out_dir),
+            ]
+            proc = subprocess.Popen(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                env=env,
+                start_new_session=True,
+            )
+            pgid = proc.pid
+            try:
+                deadline = time.monotonic() + 10.0
+                while time.monotonic() < deadline:
+                    if proc.poll() is not None:
+                        self.fail(f"driver exited early before {sig.name}: rc={proc.returncode}")
+                    if (out_dir / "client-0.jsonl").exists() and (
+                        out_dir / "client-0.jsonl"
+                    ).stat().st_size > 0:
+                        break
+                    time.sleep(0.05)
+                else:
+                    self.fail(f"timed out waiting for run to start before {sig.name}")
+
+                os.kill(proc.pid, sig)
+                _out, _err = proc.communicate(timeout=10.0)
+                rc = proc.returncode
+            finally:
+                if proc.poll() is None:
+                    try:
+                        os.killpg(pgid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    proc.wait(timeout=5.0)
+                leaked = False
+                try:
+                    os.killpg(pgid, 0)
+                    leaked = True
+                    os.killpg(pgid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                leftovers = [p.name for p in test_tmpdir.iterdir()]
+                shutil.rmtree(test_tmpdir, ignore_errors=True)
+                shutil.rmtree(out_dir, ignore_errors=True)
+
+            self.assertEqual(rc, 3, f"expected exit 3 on {sig.name}, got {rc}")
+            self.assertFalse(leaked, f"leaked child process(es) after {sig.name}")
+            self.assertEqual(leftovers, [], f"left temp files after {sig.name}: {leftovers}")
+
     def test_bad_args_and_non_empty_out_dir_exit_2(self) -> None:
         out_dir = Path(tempfile.mkdtemp(prefix="rvp-nonempty-"))
         try:
@@ -862,6 +1716,11 @@ class DriverEndToEndTests(unittest.TestCase):
             ["--adapter", "rvisor", "--workload", "dict_rw"]
         )
         self.assertEqual(rc_rv, 2)
+
+        rc_cln, _out3, _err3 = self._run_driver_cli(
+            ["--cleanup-namespace", "ns-x", "--adapter", "memory-shared"]
+        )
+        self.assertEqual(rc_cln, 2)
 
 
 if __name__ == "__main__":

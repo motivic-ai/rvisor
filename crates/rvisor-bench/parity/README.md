@@ -79,14 +79,52 @@ set (`linearizable`, `strong`, `serializable`). In `data_workloads.checker`:
   claim/visibility-timeout phase, `visibility_timeout_s` is reported as `0.0`
   and any post-send failure maps to `Ambiguous(..., items=None)`.
 
+## Modal Provider Objects, Teardown, and `SIGKILL` Recovery
+
+When `--adapter modal` runs, the driver picks a namespace (`--namespace NS` or a
+random `rvp-<8hex>`), prints `NAMESPACE <ns>` before creating anything, and the
+owner process creates every provider object required by `--workload` before
+starting client processes (workers open with `create_if_missing=False` and never
+create objects). Each workload object name is mapped by
+`map_object_name(namespace, raw_name)` (`<ns>-<prefix>-<12hex>`, capped at 63
+characters):
+
+| `--workload` | Provider objects created |
+|---|---|
+| `dict_rw` | 1 `modal.Dict` for `parity:dict_rw` |
+| `queue_mpmc` | 1 `modal.Queue` for `parity:queue_mpmc` |
+| `queue_revisions` | 2 `modal.Queue` objects for `fnq:parity@1` and `fnq:parity@2` |
+
+The driver prints one `CREATED <name>` line to stdout for each object it creates
+before spawning clients, and prints `DELETED <name>` or `LEFT <name>: <reason>`
+for each during teardown.
+
+- **Normal exit, client failure, `SIGINT`, and `SIGTERM`**: the driver runs
+  teardown, reaps all client processes, and deletes every object it created.
+- **`SIGKILL` of the driver**: `SIGKILL` skips the driver's teardown handler, so
+  the provider objects listed under `CREATED ` remain in the workspace (client
+  processes observe parent EOF / reparenting and exit on their own).
+- **Cleanup command**: delete leftovers for a namespace without listing by
+  recomputing the object names for the chosen `--workload`:
+
+```sh
+PYTHONDONTWRITEBYTECODE=1 python3 crates/rvisor-bench/parity/driver.py \
+  --cleanup-namespace <NAMESPACE> --adapter modal --workload <WORKLOAD> \
+  [--modal-environment <ENV>]
+```
+
+This prints `NAMESPACE <ns>` followed by `DELETED <name>` or `NOT_FOUND <name>`
+for each object and exits `0` (or `LEFT <name>: <reason>` and exits `3` on a
+provider delete error).
+
 ## Exit Statuses
 
 | Status | Meaning |
 |---|---|
-| `0` | Clean run; all surviving clients finished and the checker reported zero violations. |
+| `0` | Clean run (all surviving clients finished and the checker reported zero violations), or successful `--cleanup-namespace`. |
 | `1` | Completed run with one or more correctness violations reported by the checker. |
-| `2` | Bad CLI arguments, non-empty `--out` directory, or malformed history (`BadHistoryError`). |
-| `3` | Incomplete run: a non-killed client crashed, a `drain()` or `final_read()` timed out (`TimeoutError` is treated as incomplete, never as loss), or the driver received `SIGINT`/`SIGTERM`. |
+| `2` | Bad CLI arguments (including killing the sole consumer of a queue workload), missing adapter dependency, non-empty `--out` directory, or malformed history (`BadHistoryError`). |
+| `3` | Incomplete run: pre-run setup failure (socket bind, provider auth, object creation), a non-killed client crashed or exceeded its hard wall-clock limit, a `drain()` or `final_read()` timed out (`TimeoutError` is treated as incomplete, never as loss), or the driver received `SIGINT`/`SIGTERM`. |
 
 ## Not Measured Yet
 

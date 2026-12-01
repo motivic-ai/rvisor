@@ -22,6 +22,24 @@ HASH_HEX_LEN = 12
 MAX_NAMESPACE_LEN = 24
 
 
+class ModalObjectNotFoundError(RuntimeError):
+    """Raised when a required provider object does not exist (never treated as Ambiguous)."""
+
+
+def workload_objects(workload: str, name_prefix: str = "parity") -> list[tuple[str, str]]:
+    """Return the exact `(kind, raw_name)` pairs opened by a comparable workload."""
+    if workload == "dict_rw":
+        return [("dict", f"{name_prefix}:dict_rw")]
+    if workload == "queue_mpmc":
+        return [("queue", f"{name_prefix}:queue_mpmc")]
+    if workload == "queue_revisions":
+        return [
+            ("queue", f"fnq:{name_prefix}@1"),
+            ("queue", f"fnq:{name_prefix}@2"),
+        ]
+    raise ValueError(f"unsupported comparable workload {workload!r}")
+
+
 def _sanitize_segment(raw: str, max_len: int, fallback: str) -> str:
     cleaned = re.sub(r"[^a-zA-Z0-9]+", "-", raw).strip("-")
     if max_len > 0 and len(cleaned) > max_len:
@@ -71,17 +89,87 @@ def _check_count(n: Any) -> int:
     return n
 
 
+def _import_modal() -> tuple[Any, tuple[type[BaseException], ...], tuple[type[BaseException], ...]]:
+    import modal  # Lazy import so module stays stdlib-only until instantiated.
+
+    exc_mod = getattr(modal, "exception", None)
+    if exc_mod is None:
+        try:
+            import modal.exception as exc_mod  # type: ignore[no-redef]
+        except ImportError:
+            exc_mod = None
+    already_exists = getattr(exc_mod, "AlreadyExistsError", None)
+    not_found = getattr(exc_mod, "NotFoundError", None)
+    already_exists_exc: tuple[type[BaseException], ...] = (
+        (already_exists,) if isinstance(already_exists, type) else ()
+    )
+    not_found_exc: tuple[type[BaseException], ...] = (
+        (not_found,) if isinstance(not_found, type) else ()
+    )
+    return modal, already_exists_exc, not_found_exc
+
+
+def cleanup_namespace_objects(
+    namespace: str,
+    workload: str,
+    *,
+    name_prefix: str = "parity",
+    environment_name: str | None = None,
+    client: Any = None,
+) -> list[tuple[str, str, str, str | None]]:
+    """Delete provider objects for `(namespace, workload)` by recomputing their names.
+
+    Makes no listing RPC. Returns `(kind, mapped_name, status, error_or_none)` where
+    `status` is `"deleted"`, `"not_found"`, or `"error"`.
+    """
+    if not isinstance(namespace, str) or not namespace.strip():
+        raise ValueError("namespace must be a non-empty str")
+    objs = workload_objects(workload, name_prefix=name_prefix)
+    modal, _, not_found_exc = _import_modal()
+    opts: dict[str, Any] = {}
+    if environment_name is not None:
+        opts["environment_name"] = environment_name
+    if client is not None:
+        opts["client"] = client
+
+    results: list[tuple[str, str, str, str | None]] = []
+    for kind, raw_name in objs:
+        mapped = map_object_name(namespace, raw_name)
+        modal_cls = modal.Dict if kind == "dict" else modal.Queue
+        try:
+            modal_cls.objects.delete(mapped, allow_missing=False, **opts)
+        except not_found_exc:
+            results.append((kind, mapped, "not_found", None))
+        except Exception as exc:
+            results.append((kind, mapped, "error", str(exc)))
+        else:
+            results.append((kind, mapped, "deleted", None))
+    return results
+
+
 class _ModalDict:
     """`DictPort` backed by a `modal.Dict` handle."""
 
-    def __init__(self, handle: Any) -> None:
+    def __init__(
+        self,
+        handle: Any,
+        *,
+        mapped_name: str = "",
+        not_found_exc: tuple[type[BaseException], ...] = (),
+    ) -> None:
         self._handle = handle
+        self._mapped_name = mapped_name
+        self._not_found_exc = not_found_exc
 
     def put(self, key: str, value: bytes) -> None:
         k = _check_str(key, "dict key")
         raw = _check_bytes(value, "dict value")
         try:
             self._handle.put(k, raw)
+        except self._not_found_exc as exc:
+            raise ModalObjectNotFoundError(
+                f"modal dict {self._mapped_name!r} does not exist: {exc}"
+            ) from exc
         except Exception as exc:
             raise Ambiguous(f"modal dict put failed: {exc}") from exc
 
@@ -89,6 +177,10 @@ class _ModalDict:
         k = _check_str(key, "dict key")
         try:
             val = self._handle.get(k, None)
+        except self._not_found_exc as exc:
+            raise ModalObjectNotFoundError(
+                f"modal dict {self._mapped_name!r} does not exist: {exc}"
+            ) from exc
         except Exception as exc:
             raise Ambiguous(f"modal dict get failed: {exc}") from exc
         if val is None:
@@ -106,8 +198,16 @@ class _ModalQueue:
     post-send failure on `get`/`get_many` raises `Ambiguous(..., items=None)`.
     """
 
-    def __init__(self, handle: Any) -> None:
+    def __init__(
+        self,
+        handle: Any,
+        *,
+        mapped_name: str = "",
+        not_found_exc: tuple[type[BaseException], ...] = (),
+    ) -> None:
         self._handle = handle
+        self._mapped_name = mapped_name
+        self._not_found_exc = not_found_exc
 
     @property
     def visibility_timeout_s(self) -> float:
@@ -117,6 +217,10 @@ class _ModalQueue:
         raw = _check_bytes(item, "queue item")
         try:
             self._handle.put(raw, block=False)
+        except self._not_found_exc as exc:
+            raise ModalObjectNotFoundError(
+                f"modal queue {self._mapped_name!r} does not exist: {exc}"
+            ) from exc
         except Exception as exc:
             raise Ambiguous(f"modal queue put failed: {exc}") from exc
 
@@ -133,6 +237,10 @@ class _ModalQueue:
             return
         try:
             self._handle.put_many(raw_items, block=False)
+        except self._not_found_exc as exc:
+            raise ModalObjectNotFoundError(
+                f"modal queue {self._mapped_name!r} does not exist: {exc}"
+            ) from exc
         except Exception as exc:
             raise Ambiguous(f"modal queue put_many failed: {exc}") from exc
 
@@ -145,6 +253,10 @@ class _ModalQueue:
                 val = self._handle.get(block=True, timeout=t)
         except std_queue.Empty:
             return None
+        except self._not_found_exc as exc:
+            raise ModalObjectNotFoundError(
+                f"modal queue {self._mapped_name!r} does not exist: {exc}"
+            ) from exc
         except Exception as exc:
             raise Ambiguous(f"modal queue get failed: {exc}", items=None) from exc
         if val is None:
@@ -165,6 +277,10 @@ class _ModalQueue:
                 vals = self._handle.get_many(count, block=True, timeout=t)
         except std_queue.Empty:
             return []
+        except self._not_found_exc as exc:
+            raise ModalObjectNotFoundError(
+                f"modal queue {self._mapped_name!r} does not exist: {exc}"
+            ) from exc
         except Exception as exc:
             raise Ambiguous(f"modal queue get_many failed: {exc}", items=None) from exc
         if not isinstance(vals, list):
@@ -194,21 +310,12 @@ class ModalAdapter:
     ) -> None:
         if not isinstance(namespace, str) or not namespace.strip():
             raise ValueError("ModalAdapter requires a non-empty namespace")
-        import modal  # Lazy import so module stays stdlib-only until instantiated.
-
-        exc_mod = getattr(modal, "exception", None)
-        if exc_mod is None:
-            try:
-                import modal.exception as exc_mod  # type: ignore[no-redef]
-            except ImportError:
-                exc_mod = None
-        already_exists = getattr(exc_mod, "AlreadyExistsError", None)
+        modal, already_exists_exc, not_found_exc = _import_modal()
 
         self.name = name
         self._modal = modal
-        self._already_exists_exc: tuple[type[BaseException], ...] = (
-            (already_exists,) if isinstance(already_exists, type) else ()
-        )
+        self._already_exists_exc = already_exists_exc
+        self._not_found_exc = not_found_exc
         self._namespace = namespace
         self._owner = bool(owner)
         self._environment_name = environment_name
@@ -228,6 +335,13 @@ class ModalAdapter:
             "consistency": "eventual",
             "durability": "provider",
         }
+
+    def created_objects(self) -> list[tuple[str, str]]:
+        """Return `(kind, mapped_name)` pairs currently owned for deletion on close."""
+        with self._lock:
+            return [("dict", m) for m in sorted(self._created_dicts)] + [
+                ("queue", m) for m in sorted(self._created_queues)
+            ]
 
     def _call_opts(self) -> dict[str, Any]:
         opts: dict[str, Any] = {}
@@ -267,18 +381,32 @@ class ModalAdapter:
                 raise Ambiguous(f"modal {kind} create failed for {mapped!r}: {exc}") from exc
             try:
                 handle = modal_cls.from_name(mapped, create_if_missing=False, **opts)
+            except self._not_found_exc as exc:
+                if created_here:
+                    with self._lock:
+                        created.add(mapped)
+                raise ModalObjectNotFoundError(
+                    f"modal {kind} {mapped!r} does not exist: {exc}"
+                ) from exc
             except Exception as exc:
                 if created_here:
                     with self._lock:
                         created.add(mapped)
                 raise Ambiguous(f"modal {kind} open failed for {mapped!r}: {exc}") from exc
         else:
+            # Non-owners never create provider objects. Modal's `from_name` hydrates lazily
+            # on the first RPC and raises `NotFoundError` there (mapped to
+            # `ModalObjectNotFoundError` by the port wrappers rather than `Ambiguous`).
             try:
-                handle = modal_cls.from_name(mapped, create_if_missing=True, **opts)
+                handle = modal_cls.from_name(mapped, create_if_missing=False, **opts)
+            except self._not_found_exc as exc:
+                raise ModalObjectNotFoundError(
+                    f"modal {kind} {mapped!r} does not exist: {exc}"
+                ) from exc
             except Exception as exc:
                 raise Ambiguous(f"modal {kind} open failed for {mapped!r}: {exc}") from exc
 
-        port = port_cls(handle)
+        port = port_cls(handle, mapped_name=mapped, not_found_exc=self._not_found_exc)
         with self._lock:
             if created_here:
                 created.add(mapped)
@@ -304,31 +432,48 @@ class ModalAdapter:
             port_cls=_ModalQueue,
         )
 
-    def close(self) -> None:
+    def close_with_report(self) -> tuple[list[tuple[str, str, str | None]], Exception | None]:
+        """Delete objects created by this owner, retaining failed names for retry.
+
+        Returns `(results, first_error)` where each entry is `(kind, mapped_name, error_or_none)`.
+        """
         with self._lock:
             dicts_to_delete = sorted(self._created_dicts)
             queues_to_delete = sorted(self._created_queues)
-            self._created_dicts.clear()
-            self._created_queues.clear()
             self._dicts.clear()
             self._queues.clear()
 
         if not self._owner:
-            return
+            return [], None
 
         opts = self._call_opts()
+        results: list[tuple[str, str, str | None]] = []
         first_err: Exception | None = None
         for mapped in dicts_to_delete:
             try:
                 self._modal.Dict.objects.delete(mapped, allow_missing=True, **opts)
             except Exception as exc:
+                results.append(("dict", mapped, str(exc)))
                 if first_err is None:
                     first_err = exc
+            else:
+                with self._lock:
+                    self._created_dicts.discard(mapped)
+                results.append(("dict", mapped, None))
         for mapped in queues_to_delete:
             try:
                 self._modal.Queue.objects.delete(mapped, allow_missing=True, **opts)
             except Exception as exc:
+                results.append(("queue", mapped, str(exc)))
                 if first_err is None:
                     first_err = exc
+            else:
+                with self._lock:
+                    self._created_queues.discard(mapped)
+                results.append(("queue", mapped, None))
+        return results, first_err
+
+    def close(self) -> None:
+        _, first_err = self.close_with_report()
         if first_err is not None:
             raise first_err
