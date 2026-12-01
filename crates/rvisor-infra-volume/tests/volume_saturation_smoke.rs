@@ -25,11 +25,13 @@ use rvisor_infra_volume::{
 use rvisor_protocol::{JobId, PlacementEpoch};
 
 use volsat_core::{
-    COUNTER_RECORD_LEN, PAGE_BYTES, RecordHeader, RunParams, ScenarioKind,
+    BlockDeviceSysfs, COUNTER_RECORD_LEN, PAGE_BYTES, RecordHeader, RunParams, ScenarioKind,
     decode_and_verify_counter_record, decode_and_verify_page_record,
-    decode_and_verify_subpage_record, encode_counter_record, encode_page_record,
-    encode_subpage_record, median_f64, min_max_f64, now_unix_ns, open_tcp_mount, percentile_ns,
-    run_observer, run_verifier, run_writer, summarize_tto,
+    decode_and_verify_subpage_record, derive_storage_label_with_lookup, encode_counter_record,
+    encode_page_record, encode_subpage_record, format_host_counts, host_label, median_f64,
+    min_max_f64, normalize_s3_run_prefix, now_unix_ns, open_tcp_mount, parent_block_device_name,
+    percentile_ns, plan_host_placement, run_observer, run_verifier, run_writer, summarize_tto,
+    summarize_tto_i64,
 };
 
 struct TempDir {
@@ -428,4 +430,141 @@ fn smoke_hot_extent_subpage_zero_lost_writes() {
         vrep.lost_count, 0,
         "hot_extent_subpage smoke reported lost writes: {vrep:?}"
     );
+}
+
+#[test]
+fn host_placement_round_robin_and_verifier_separation() {
+    // 1 host: everything lands on host 0.
+    let p1 = plan_host_placement(1, 4, 2);
+    assert_eq!(p1.writer_hosts, vec![0, 0, 0, 0]);
+    assert_eq!(p1.reader_hosts, vec![0, 0]);
+    assert_eq!(p1.writers_per_host, vec![4]);
+    assert_eq!(p1.readers_per_host, vec![2]);
+    assert_eq!(p1.verifier_host, 0);
+    assert_eq!(format_host_counts(&p1.writers_per_host), "4");
+    assert_eq!(format_host_counts(&p1.readers_per_host), "2");
+
+    // 2 hosts: writers start at host A (0), readers start at host B (1), verifier on host B (1).
+    let p2_single = plan_host_placement(2, 1, 1);
+    assert_eq!(p2_single.writer_hosts, vec![0]);
+    assert_eq!(p2_single.reader_hosts, vec![1]);
+    assert_eq!(format_host_counts(&p2_single.writers_per_host), "1/0");
+    assert_eq!(format_host_counts(&p2_single.readers_per_host), "0/1");
+    assert_ne!(p2_single.verifier_host, p2_single.writer_hosts[0]);
+
+    let p2 = plan_host_placement(2, 5, 4);
+    assert_eq!(p2.writer_hosts, vec![0, 1, 0, 1, 0]);
+    assert_eq!(p2.reader_hosts, vec![1, 0, 1, 0]);
+    assert_eq!(format_host_counts(&p2.writers_per_host), "3/2");
+    assert_eq!(format_host_counts(&p2.readers_per_host), "2/2");
+    assert_eq!(p2.verifier_host, 1);
+    // Every writer has at least one reader on a different host.
+    for &wh in &p2.writer_hosts {
+        assert!(p2.reader_hosts.iter().any(|&rh| rh != wh));
+    }
+
+    // 3 hosts.
+    let p3 = plan_host_placement(3, 4, 3);
+    assert_eq!(p3.writer_hosts, vec![0, 1, 2, 0]);
+    assert_eq!(p3.reader_hosts, vec![1, 2, 0]);
+    assert_eq!(format_host_counts(&p3.writers_per_host), "2/1/1");
+    assert_eq!(format_host_counts(&p3.readers_per_host), "1/1/1");
+    assert_eq!(p3.verifier_host, 1);
+    assert_eq!(host_label(0), "hostA");
+    assert_eq!(host_label(1), "hostB");
+}
+
+#[test]
+fn storage_label_derivation_from_proc_mounts() {
+    let sample_mounts = "\
+/dev/root / ext4 rw,relatime,discard,errors=remount-ro,commit=30 0 0
+tmpfs /dev/shm tmpfs rw,nosuid,nodev 0 0
+/dev/md0 /mnt/ssd xfs rw,noatime,inode64 0 0
+/dev/nvme0n1p1 /data ext4 rw,noatime 0 0
+";
+
+    let lookup = |dev: &str| -> BlockDeviceSysfs {
+        match dev {
+            "md0" => BlockDeviceSysfs {
+                model: None,
+                md_level: Some("raid0".to_owned()),
+                slaves: vec![
+                    "nvme1n1".to_owned(),
+                    "nvme2n1".to_owned(),
+                    "nvme3n1".to_owned(),
+                ],
+            },
+            "nvme1n1" | "nvme2n1" | "nvme3n1" => BlockDeviceSysfs {
+                model: Some("Amazon EC2 NVMe Instance Storage".to_owned()),
+                md_level: None,
+                slaves: Vec::new(),
+            },
+            "nvme0n1" => BlockDeviceSysfs {
+                model: Some("Amazon Elastic Block Store".to_owned()),
+                md_level: None,
+                slaves: Vec::new(),
+            },
+            _ => BlockDeviceSysfs::default(),
+        }
+    };
+
+    assert_eq!(parent_block_device_name("nvme0n1p1"), "nvme0n1");
+    assert_eq!(parent_block_device_name("sda1"), "sda");
+    assert_eq!(parent_block_device_name("md0"), "md0");
+
+    let md_label = derive_storage_label_with_lookup(
+        sample_mounts,
+        Path::new("/mnt/ssd/volsat/run1"),
+        None,
+        lookup,
+    );
+    assert_eq!(md_label, "xfs on md raid0 of NVMe instance storage");
+    assert!(!md_label.contains('/'));
+
+    let root_label = derive_storage_label_with_lookup(
+        sample_mounts,
+        Path::new("/tmp/volsat"),
+        Some("nvme0n1"),
+        lookup,
+    );
+    assert_eq!(root_label, "ext4 on network block storage");
+    assert!(!root_label.contains('/'));
+
+    let part_label =
+        derive_storage_label_with_lookup(sample_mounts, Path::new("/data/state"), None, lookup);
+    assert_eq!(part_label, "ext4 on network block storage");
+
+    let tmpfs_label =
+        derive_storage_label_with_lookup(sample_mounts, Path::new("/dev/shm/sub"), None, lookup);
+    assert_eq!(tmpfs_label, "tmpfs (memory)");
+}
+
+#[test]
+fn s3_run_prefix_normalization_and_signed_tto() {
+    assert_eq!(
+        normalize_s3_run_prefix("bench/volsat", "run-1"),
+        "bench/volsat/run-1/"
+    );
+    assert_eq!(
+        normalize_s3_run_prefix("bench/volsat/", "run-1"),
+        "bench/volsat/run-1/"
+    );
+    assert_eq!(
+        normalize_s3_run_prefix("/bench/volsat///", "/run-1/"),
+        "bench/volsat/run-1/"
+    );
+    assert_eq!(normalize_s3_run_prefix("", "run-1"), "run-1/");
+    assert_eq!(normalize_s3_run_prefix("///", "run-1"), "run-1/");
+
+    // Signed TTO counts negative samples without clamping them to zero.
+    let signed = summarize_tto_i64(&[-2_000_000, -500_000, 1_000_000, 4_000_000, 10_000_000]);
+    assert_eq!(signed.count, 5);
+    assert_eq!(signed.neg_count, 2);
+    assert!((signed.p50_ms - 1.0).abs() < 1e-9);
+    assert!((signed.max_ms - 10.0).abs() < 1e-9);
+
+    let all_neg = summarize_tto_i64(&[-3_000_000, -1_000_000]);
+    assert_eq!(all_neg.count, 2);
+    assert_eq!(all_neg.neg_count, 2);
+    assert!(all_neg.max_ms < 0.0);
 }

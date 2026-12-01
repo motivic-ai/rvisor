@@ -32,12 +32,13 @@ use crate::control::{
     run_peer_connect, run_peer_listen, send_ctrl,
 };
 use crate::core::{
-    ObserverReport, ScenarioKind, TtoSummary, WriterReport, clock_ticks_per_sec, median_f64,
-    min_max_f64, now_unix_ns, sample_proc_cpu_ticks, sample_proc_write_bytes, sleep_until_unix_ns,
-    summarize_tto,
+    BlobKind, ObserverReport, ScenarioKind, TtoSummary, WriterReport, clock_ticks_per_sec,
+    delete_s3_run_keys, detect_storage_label, format_host_counts, host_label, median_f64,
+    min_max_f64, now_unix_ns, open_s3_store_from_env, plan_host_placement, s3_env_configured,
+    sample_proc_cpu_ticks, sample_proc_write_bytes, sleep_until_unix_ns, summarize_tto_i64,
 };
 
-const CTRL_IO_TIMEOUT: Duration = Duration::from_secs(300);
+const CTRL_IO_TIMEOUT: Duration = Duration::from_secs(600);
 const FULL_WRITER_SWEEP: [u32; 7] = [1, 2, 4, 8, 16, 32, 64];
 const FULL_READER_SWEEP: [u32; 3] = [1, 4, 16];
 
@@ -51,6 +52,14 @@ impl TempDirGuard {
             env::temp_dir().join(format!("rvisor-volsat-{label}-{}-{n}", std::process::id()));
         fs::create_dir_all(&path)
             .map_err(|e| format!("create temp dir {}: {e}", path.display()))?;
+        Ok(Self(path))
+    }
+
+    fn new_in(parent: &Path, label: &str) -> Result<Self, String> {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = parent.join(format!("rvisor-volsat-{label}-{}-{n}", std::process::id()));
+        fs::create_dir_all(&path).map_err(|e| format!("create state subdir: {e}"))?;
         Ok(Self(path))
     }
 
@@ -87,9 +96,13 @@ struct DriverConfig {
     reps: usize,
     max_writers: u32,
     quick: bool,
+    sweep_all: bool,
     scenario_filter: Option<ScenarioKind>,
+    state_dir: Option<PathBuf>,
     remote_peers: Option<Vec<String>>,
     remote_blob_dir: Option<PathBuf>,
+    blob_kind: BlobKind,
+    run_id: String,
     service_listen: String,
     service_advertise: Option<String>,
 }
@@ -141,13 +154,16 @@ fn parse_cli() -> Result<CliMode, String> {
     let mut max_writers = 64u32;
     let mut max_writers_set = false;
     let mut quick = false;
+    let mut sweep_all = false;
     let mut scenario_filter: Option<ScenarioKind> = None;
+    let mut state_dir: Option<PathBuf> = None;
 
     let mut i = 0usize;
     while i < args.len() {
         match args[i].as_str() {
             "--bench" => {}
             "--quick" => quick = true,
+            "--sweep-all" => sweep_all = true,
             "--seconds" => {
                 i += 1;
                 let v = args.get(i).ok_or("--seconds requires a value")?;
@@ -189,6 +205,14 @@ fn parse_cli() -> Result<CliMode, String> {
                         .ok_or_else(|| format!("unknown --scenario `{v}`"))?,
                 );
             }
+            "--state-dir" => {
+                i += 1;
+                let v = args.get(i).ok_or("--state-dir requires a directory")?;
+                if v.trim().is_empty() {
+                    return Err("--state-dir must be non-empty".into());
+                }
+                state_dir = Some(PathBuf::from(v));
+            }
             other => return Err(format!("unknown argument: {other}")),
         }
         i += 1;
@@ -209,6 +233,12 @@ fn parse_cli() -> Result<CliMode, String> {
         1.0f64.min(seconds * 0.5)
     };
 
+    if state_dir.is_none() {
+        state_dir = env::var_os("RVISOR_VOLSAT_STATE_DIR")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from);
+    }
+
     let remote_peers = env::var("RVISOR_VOLSAT_PEERS")
         .ok()
         .filter(|s| !s.trim().is_empty())
@@ -219,10 +249,17 @@ fn parse_cli() -> Result<CliMode, String> {
                 .map(str::to_owned)
                 .collect::<Vec<_>>()
         });
-    let remote_blob_dir = env::var_os("RVISOR_VOLSAT_BLOB_DIR").map(PathBuf::from);
-    if remote_peers.is_some() && remote_blob_dir.is_none() {
+    let blob_kind = if s3_env_configured() {
+        BlobKind::S3
+    } else {
+        BlobKind::LocalDir
+    };
+    let remote_blob_dir = env::var_os("RVISOR_VOLSAT_BLOB_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    if remote_peers.is_some() && blob_kind == BlobKind::LocalDir && remote_blob_dir.is_none() {
         return Err(
-            "RVISOR_VOLSAT_BLOB_DIR must be set to a shared blob store path when RVISOR_VOLSAT_PEERS is set"
+            "RVISOR_VOLSAT_BLOB_DIR or RVISOR_VOLUME_S3_ENDPOINT must be set when RVISOR_VOLSAT_PEERS is set"
                 .into(),
         );
     }
@@ -240,15 +277,21 @@ fn parse_cli() -> Result<CliMode, String> {
         .ok()
         .filter(|s| !s.trim().is_empty());
 
+    let run_id = format!("volsat-{:016x}-{}", now_unix_ns(), std::process::id());
+
     Ok(CliMode::Driver(DriverConfig {
         seconds,
         warmup_secs,
         reps,
         max_writers,
         quick,
+        sweep_all,
         scenario_filter,
+        state_dir,
         remote_peers,
         remote_blob_dir,
+        blob_kind,
+        run_id,
         service_listen,
         service_advertise,
     }))
@@ -459,22 +502,20 @@ struct RepMetrics {
     errors: BTreeMap<String, u64>,
     lost_count: u64,
     loss_details: Vec<String>,
-    max_clock_offset_bound_us: Option<f64>,
 }
 
-fn connect_remote_peer(addr: &str) -> Result<(TcpStream, u64), String> {
+fn connect_remote_peer_stream(addr: &str, host_name: &str) -> Result<TcpStream, String> {
     let sa = addr
         .to_socket_addrs()
-        .map_err(|e| format!("resolve remote peer {addr}: {e}"))?
+        .map_err(|e| format!("resolve remote peer {host_name}: {e}"))?
         .next()
-        .ok_or_else(|| format!("remote peer {addr} resolved to nothing"))?;
-    let mut stream = TcpStream::connect_timeout(&sa, Duration::from_secs(30))
-        .map_err(|e| format!("connect remote peer {addr}: {e}"))?;
+        .ok_or_else(|| format!("remote peer {host_name} resolved to nothing"))?;
+    let stream = TcpStream::connect_timeout(&sa, Duration::from_secs(30))
+        .map_err(|e| format!("connect remote peer {host_name}: {e}"))?;
     let _ = stream.set_nodelay(true);
     let _ = stream.set_read_timeout(Some(CTRL_IO_TIMEOUT));
     let _ = stream.set_write_timeout(Some(CTRL_IO_TIMEOUT));
-    let offset_bound_ns = measure_clock_offset_bound_ns(&mut stream, 5)?;
-    Ok((stream, offset_bound_ns))
+    Ok(stream)
 }
 
 fn spawn_local_peer(
@@ -520,41 +561,54 @@ fn run_one_rep(
         readers,
         op_bytes,
     } = spec;
-    let tmp = TempDirGuard::new(&format!(
-        "sc{}-w{writers}-r{readers}-t{rep_idx}",
-        scenario as u8
-    ))?;
-    let blob_dir = match &cfg.remote_blob_dir {
-        Some(dir) => {
-            let sub = dir.join(format!(
-                "volsat-{}-sc{}-w{writers}-r{readers}-t{rep_idx}",
-                std::process::id(),
-                scenario as u8
-            ));
-            fs::create_dir_all(&sub)
-                .map_err(|e| format!("create remote blob subdir {}: {e}", sub.display()))?;
-            sub
+    let rep_tag = format!("sc{}-w{writers}-r{readers}-t{rep_idx}", scenario as u8);
+    let tmp = TempDirGuard::new(&rep_tag)?;
+    let (svc_blob_dir, peer_blob_dir, cleanup_remote_blob_dir) = match cfg.blob_kind {
+        BlobKind::S3 => {
+            // The volume service never reads extent data blobs in these scenarios (it only
+            // writes CoW tree index blobs), so give it an empty local directory.
+            let empty_svc = tmp.path().join("svc-blobs");
+            fs::create_dir_all(&empty_svc)
+                .map_err(|e| format!("create empty service blob dir: {e}"))?;
+            (empty_svc, String::new(), None)
         }
-        None => {
-            let b = tmp.path().join("blobs");
-            fs::create_dir_all(&b).map_err(|e| format!("create blob dir: {e}"))?;
-            b
-        }
+        BlobKind::LocalDir => match &cfg.remote_blob_dir {
+            Some(dir) => {
+                let sub = dir.join(format!("volsat-{}-{rep_tag}", std::process::id()));
+                fs::create_dir_all(&sub).map_err(|e| format!("create shared blob subdir: {e}"))?;
+                let peer_str = sub.to_str().ok_or("non-utf8 blob_dir")?.to_owned();
+                (sub.clone(), peer_str, Some(sub))
+            }
+            None => {
+                let b = tmp.path().join("blobs");
+                fs::create_dir_all(&b).map_err(|e| format!("create blob dir: {e}"))?;
+                let peer_str = b.to_str().ok_or("non-utf8 blob_dir")?.to_owned();
+                (b, peer_str, None)
+            }
+        },
     };
-    let state_dir = tmp.path().join("state");
+    let _state_guard = match &cfg.state_dir {
+        Some(base) => Some(TempDirGuard::new_in(base, &format!("state-{rep_tag}"))?),
+        None => None,
+    };
+    let state_dir = match &_state_guard {
+        Some(g) => g.path().to_path_buf(),
+        None => tmp.path().join("state"),
+    };
     let addr_file = tmp.path().join("volume.addr");
 
     let service = spawn_volume_service(
         vol_bin,
-        &blob_dir,
+        &svc_blob_dir,
         &state_dir,
         &addr_file,
         &cfg.service_listen,
     )?;
-    let advertised_svc_addr = cfg
-        .service_advertise
-        .clone()
-        .unwrap_or_else(|| service.bound_addr.to_string());
+    let advertised_svc_addr = match &cfg.service_advertise {
+        Some(adv) if adv.contains(':') => adv.clone(),
+        Some(adv) => format!("{adv}:{}", service.bound_addr.port()),
+        None => service.bound_addr.to_string(),
+    };
 
     let volume_id = 1000u64 + (scenario as u64) * 100 + rep_idx as u64;
     let mut admin =
@@ -567,25 +621,21 @@ fn run_one_rep(
     let warmup_ms = (cfg.warmup_secs * 1000.0).round() as u64;
     let window_ms = (cfg.seconds * 1000.0).round() as u64;
     let total_peers = (writers + readers) as usize;
-    let blob_dir_str = blob_dir.to_str().ok_or("non-utf8 blob_dir")?.to_owned();
+    let num_hosts = cfg.remote_peers.as_ref().map_or(1, Vec::len);
+    let placement = plan_host_placement(num_hosts, writers, readers);
 
     let mut local_listener: Option<(TcpListener, SocketAddr)> = None;
     let mut peer_guards: Vec<ChildGuard> = Vec::new();
     let mut peer_streams: Vec<TcpStream> = Vec::with_capacity(total_peers);
-    let mut max_clock_offset_bound_ns: Option<u64> = None;
 
     if let Some(ref remote_addrs) = cfg.remote_peers {
-        if remote_addrs.len() < total_peers {
-            return Err(format!(
-                "RVISOR_VOLSAT_PEERS has {} endpoints, need at least {} (W={writers} + R={readers})",
-                remote_addrs.len(),
-                total_peers
-            ));
-        }
-        for addr in &remote_addrs[..total_peers] {
-            let (stream, bound_ns) = connect_remote_peer(addr)?;
-            max_clock_offset_bound_ns =
-                Some(max_clock_offset_bound_ns.map_or(bound_ns, |prev| prev.max(bound_ns)));
+        for &host_idx in placement
+            .writer_hosts
+            .iter()
+            .chain(placement.reader_hosts.iter())
+        {
+            let label = host_label(host_idx);
+            let stream = connect_remote_peer_stream(&remote_addrs[host_idx], &label)?;
             peer_streams.push(stream);
         }
     } else {
@@ -614,7 +664,8 @@ fn run_one_rep(
         };
         let assign = PeerAssignment {
             service_addr: advertised_svc_addr.clone(),
-            blob_dir: blob_dir_str.clone(),
+            blob_dir: peer_blob_dir.clone(),
+            run_id: cfg.run_id.clone(),
             volume_id,
             job_id: JobId::new(2, 100 + idx as u64),
             role,
@@ -630,13 +681,26 @@ fn run_one_rep(
 
     for stream in &mut peer_streams {
         match recv_ctrl(stream)? {
-            CtrlMessage::Ready { .. } => {}
+            CtrlMessage::Ready { blob_kind, .. } => {
+                if blob_kind != cfg.blob_kind {
+                    return Err(format!(
+                        "peer blob backend mismatch: driver expects {}, peer reported {}",
+                        cfg.blob_kind.as_str(),
+                        blob_kind.as_str()
+                    ));
+                }
+            }
             CtrlMessage::Error(e) => return Err(format!("peer setup error: {e}")),
             other => return Err(format!("expected Ready from peer, got {other:?}")),
         }
     }
 
-    let start_unix_ns = now_unix_ns().saturating_add(50_000_000);
+    let lead_ns = if cfg.remote_peers.is_some() {
+        150_000_000
+    } else {
+        50_000_000
+    };
+    let start_unix_ns = now_unix_ns().saturating_add(lead_ns);
     for stream in &mut peer_streams {
         send_ctrl(stream, &CtrlMessage::Go { start_unix_ns })?;
     }
@@ -695,9 +759,11 @@ fn run_one_rep(
         .map(|w| (w.writer_id, w.total_acked_seq))
         .collect();
 
-    // Run fresh verifier peer process.
+    // Run fresh verifier peer process on a different host from the first writer.
     let (mut verifier_stream, _verifier_guard) = if let Some(ref remote_addrs) = cfg.remote_peers {
-        let (stream, _) = connect_remote_peer(&remote_addrs[0])?;
+        let v_host = placement.verifier_host;
+        let label = host_label(v_host);
+        let stream = connect_remote_peer_stream(&remote_addrs[v_host], &label)?;
         (stream, None)
     } else {
         let (listener, driver_addr) = local_listener
@@ -709,7 +775,8 @@ fn run_one_rep(
 
     let verifier_assign = PeerAssignment {
         service_addr: advertised_svc_addr,
-        blob_dir: blob_dir_str,
+        blob_dir: peer_blob_dir,
+        run_id: cfg.run_id.clone(),
         volume_id,
         job_id: JobId::new(3, 1),
         role: PeerRole::Verifier { expected_writers },
@@ -725,7 +792,15 @@ fn run_one_rep(
         &CtrlMessage::Assign(Box::new(verifier_assign)),
     )?;
     match recv_ctrl(&mut verifier_stream)? {
-        CtrlMessage::Ready { .. } => {}
+        CtrlMessage::Ready { blob_kind, .. } => {
+            if blob_kind != cfg.blob_kind {
+                return Err(format!(
+                    "verifier blob backend mismatch: driver expects {}, verifier reported {}",
+                    cfg.blob_kind.as_str(),
+                    blob_kind.as_str()
+                ));
+            }
+        }
         CtrlMessage::Error(e) => return Err(format!("verifier setup error: {e}")),
         other => return Err(format!("expected Ready from verifier, got {other:?}")),
     }
@@ -747,8 +822,8 @@ fn run_one_rep(
     drop(_verifier_guard);
     drop(admin);
     drop(service);
-    if cfg.remote_blob_dir.is_some() {
-        let _ = fs::remove_dir_all(&blob_dir);
+    if let Some(dir) = cleanup_remote_blob_dir {
+        let _ = fs::remove_dir_all(&dir);
     }
 
     let window_secs = (window_ms as f64 / 1000.0).max(1e-6);
@@ -787,7 +862,7 @@ fn run_one_rep(
 
     let mut r_cpu_sum = 0.0f64;
     let mut r_cpu_max = 0.0f64;
-    let mut tto_samples_ns: Vec<u64> = Vec::new();
+    let mut tto_samples_ns: Vec<i64> = Vec::new();
     let mut lost_count = verifier_report.lost_count;
     let mut loss_details = verifier_report.details;
 
@@ -808,7 +883,10 @@ fn run_one_rep(
         }
         for &(wid, seq, obs_ns) in &obs.observations {
             if let Some(&ack_ns) = ack_map.get(&(wid, seq)) {
-                tto_samples_ns.push(obs_ns.saturating_sub(ack_ns));
+                let diff = (i128::from(obs_ns) - i128::from(ack_ns))
+                    .clamp(i128::from(i64::MIN), i128::from(i64::MAX))
+                    as i64;
+                tto_samples_ns.push(diff);
             }
         }
     }
@@ -833,7 +911,7 @@ fn run_one_rep(
     Ok(RepMetrics {
         ops_per_sec: total_ops as f64 / window_secs,
         mib_per_sec: (total_bytes as f64 / (1024.0 * 1024.0)) / window_secs,
-        tto: summarize_tto(&tto_samples_ns),
+        tto: summarize_tto_i64(&tto_samples_ns),
         min_writer_ops: min_w_ops,
         max_writer_ops: max_w_ops,
         fairness_ratio,
@@ -848,14 +926,13 @@ fn run_one_rep(
         errors,
         lost_count,
         loss_details,
-        max_clock_offset_bound_us: max_clock_offset_bound_ns.map(|ns| ns as f64 / 1_000.0),
     })
 }
 
 #[derive(Clone, Debug)]
 struct PointSummary {
-    writers: u32,
-    readers: u32,
+    w_label: String,
+    r_label: String,
     size_label: String,
     ops_med: f64,
     ops_min: f64,
@@ -868,6 +945,7 @@ struct PointSummary {
     tto_p99_max: f64,
     tto_max: f64,
     tto_samples_med: usize,
+    tto_neg_total: u64,
     fair_min_ops: u64,
     fair_max_ops: u64,
     fair_ratio_med: f64,
@@ -882,12 +960,11 @@ struct PointSummary {
     errors: BTreeMap<String, u64>,
     lost_total: u64,
     loss_details: Vec<String>,
-    max_clock_offset_bound_us: Option<f64>,
 }
 
 fn aggregate_point(
-    writers: u32,
-    readers: u32,
+    w_label: String,
+    r_label: String,
     size_label: String,
     reps: &[RepMetrics],
 ) -> PointSummary {
@@ -908,11 +985,18 @@ fn aggregate_point(
     let mut samples_counts: Vec<usize> = reps.iter().map(|r| r.tto.count).collect();
     samples_counts.sort_unstable();
     let tto_samples_med = samples_counts[samples_counts.len() / 2];
+    let tto_neg_total: u64 = reps.iter().map(|r| r.tto.neg_count).sum();
 
     let ops_med = median_f64(&ops);
     let (ops_min, ops_max) = min_max_f64(&ops);
     let tto_p99_med = median_f64(&p99s);
     let (tto_p99_min, tto_p99_max) = min_max_f64(&p99s);
+    let tto_max = reps
+        .iter()
+        .filter(|r| r.tto.count > 0)
+        .map(|r| r.tto.max_ms)
+        .reduce(f64::max)
+        .unwrap_or(0.0);
 
     // Pick min/max writer ops from the repetition closest to median fairness ratio.
     let fair_ratio_med = median_f64(&ratios);
@@ -928,7 +1012,6 @@ fn aggregate_point(
     let mut errors: BTreeMap<String, u64> = BTreeMap::new();
     let mut lost_total = 0u64;
     let mut loss_details = Vec::new();
-    let mut max_clock_offset_bound_us: Option<f64> = None;
 
     for r in reps {
         for (k, &v) in &r.errors {
@@ -940,14 +1023,11 @@ fn aggregate_point(
                 loss_details.push(d.clone());
             }
         }
-        if let Some(b) = r.max_clock_offset_bound_us {
-            max_clock_offset_bound_us = Some(max_clock_offset_bound_us.map_or(b, |p| p.max(b)));
-        }
     }
 
     PointSummary {
-        writers,
-        readers,
+        w_label,
+        r_label,
         size_label,
         ops_med,
         ops_min,
@@ -958,8 +1038,9 @@ fn aggregate_point(
         tto_p99_med,
         tto_p99_min,
         tto_p99_max,
-        tto_max: reps.iter().map(|r| r.tto.max_ms).fold(0.0f64, f64::max),
+        tto_max,
         tto_samples_med,
+        tto_neg_total,
         fair_min_ops: fair_rep.min_writer_ops,
         fair_max_ops: fair_rep.max_writer_ops,
         fair_ratio_med,
@@ -977,7 +1058,6 @@ fn aggregate_point(
         errors,
         lost_total,
         loss_details,
-        max_clock_offset_bound_us,
     }
 }
 
@@ -989,14 +1069,16 @@ fn print_table_header(scenario: ScenarioKind) {
         scenario.publication_point()
     );
     println!(
-        "{:<13} {:<6} {:>3} {:>3} | {:<27} {:>7} | {:<36} | {:<18} {:>9} | {:>7} {:<11} {:<11} {:>8} {:>9} | {:>6} {:<8}",
+        "{:<13} {:<8} {:<6} {:>5} {:>5} | {:<27} {:>7} | {:<38} {:>7} | {:<18} {:>9} | {:>7} {:<11} {:<11} {:>8} {:>9} | {:>6} {:<10}",
         "path",
+        "blob",
         "size",
         "W",
         "R",
         "ops/s med [min..max]",
         "MiB/s",
         "tto_ms p50/p95/p99[min..max]/max",
+        "neg_tto",
         "fair min..max(rat)",
         "starve_ms",
         "svc_cpu",
@@ -1007,16 +1089,16 @@ fn print_table_header(scenario: ScenarioKind) {
         "errs",
         "status"
     );
-    println!("{}", "-".repeat(198));
+    println!("{}", "-".repeat(223));
 }
 
-fn print_point_row(path_tag: &str, p: &PointSummary) {
+fn print_point_row(path_tag: &str, blob_tag: &str, p: &PointSummary, plateau: bool) {
     let ops_str = format!(
         "{:>8.1} [{:>7.1}..{:>7.1}]",
         p.ops_med, p.ops_min, p.ops_max
     );
     let tto_str = if p.tto_samples_med == 0 {
-        format!("{:<36}", "n/a (0 observed)")
+        format!("{:<38}", "n/a (0 observed)")
     } else {
         format!(
             "{:.2}/{:.2}/{:.2}[{:.2}..{:.2}]/{:.2}",
@@ -1031,21 +1113,24 @@ fn print_point_row(path_tag: &str, p: &PointSummary) {
     let r_cpu_str = format!("{:.2}/{:.2}", p.r_cpu_sum_med, p.r_cpu_max_med);
     let svc_wr_mib = p.svc_wr_bytes_med as f64 / (1024.0 * 1024.0);
     let err_total: u64 = p.errors.values().sum();
-    let status = if p.lost_total == 0 {
-        String::from("OK")
-    } else {
-        format!("LOST={}", p.lost_total)
+    let status = match (p.lost_total == 0, plateau) {
+        (true, false) => String::from("OK"),
+        (true, true) => String::from("plateau"),
+        (false, false) => format!("LOST={}", p.lost_total),
+        (false, true) => format!("LOST={},plateau", p.lost_total),
     };
 
     println!(
-        "{:<13} {:<6} {:>3} {:>3} | {:<27} {:>7.2} | {:<36} | {:<18} {:>9.2} | {:>7.2} {:<11} {:<11} {:>8.2} {:>9.1} | {:>6} {:<8}",
+        "{:<13} {:<8} {:<6} {:>5} {:>5} | {:<27} {:>7.2} | {:<38} {:>7} | {:<18} {:>9.2} | {:>7.2} {:<11} {:<11} {:>8.2} {:>9.1} | {:>6} {:<10}",
         path_tag,
+        blob_tag,
         p.size_label,
-        p.writers,
-        p.readers,
+        p.w_label,
+        p.r_label,
         ops_str,
         p.mib_med,
         tto_str,
+        p.tto_neg_total,
         fair_str,
         p.starve_max_ms,
         p.svc_cpu_med,
@@ -1057,12 +1142,6 @@ fn print_point_row(path_tag: &str, p: &PointSummary) {
         status
     );
 
-    if let Some(bound_us) = p.max_clock_offset_bound_us {
-        println!(
-            "  [remote clock offset bound (max min_rtt/2 across peers): {:.1} us]",
-            bound_us
-        );
-    }
     if err_total > 0 {
         let parts: Vec<String> = p.errors.iter().map(|(k, v)| format!("{k}={v}")).collect();
         println!("  [errors: {}]", parts.join(", "));
@@ -1085,28 +1164,32 @@ fn run_point(
     for rep_idx in 0..cfg.reps {
         reps.push(run_one_rep(cfg, vol_bin, self_exe, spec, rep_idx)?);
     }
+    let num_hosts = cfg.remote_peers.as_ref().map_or(1, Vec::len);
+    let placement = plan_host_placement(num_hosts, spec.writers, spec.readers);
     Ok(aggregate_point(
-        spec.writers,
-        spec.readers,
+        format_host_counts(&placement.writers_per_host),
+        format_host_counts(&placement.readers_per_host),
         spec.scenario.size_label(spec.op_bytes),
         &reps,
     ))
 }
 
-fn run_driver(cfg: DriverConfig) -> Result<bool, String> {
-    let (vol_bin, discovery_method) = discover_volume_binary()?;
-    let self_exe = env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
-    let path_tag = if cfg.remote_peers.is_some() {
-        "lib-tcp-remote"
-    } else {
-        "lib-tcp-1host"
-    };
-    let mode_label = if cfg.remote_peers.is_some() {
-        "remote-peers"
-    } else if cfg.quick {
-        "quick (local loopback)"
-    } else {
-        "default (local loopback)"
+fn run_driver_inner(
+    cfg: &DriverConfig,
+    vol_bin: &Path,
+    discovery_method: &str,
+    self_exe: &Path,
+    storage_label: &str,
+    remote_clock_bounds_us: &[(String, f64)],
+) -> Result<bool, String> {
+    let num_hosts = cfg.remote_peers.as_ref().map_or(1, Vec::len);
+    let path_tag = format!("lib-tcp-{num_hosts}host");
+    let blob_tag = cfg.blob_kind.as_str();
+    let mode_label = match (cfg.remote_peers.is_some(), cfg.quick) {
+        (true, true) => "quick (remote-peers)",
+        (true, false) => "remote-peers",
+        (false, true) => "quick (local loopback)",
+        (false, false) => "default (local loopback)",
     };
 
     println!(
@@ -1125,25 +1208,43 @@ fn run_driver(cfg: DriverConfig) -> Result<bool, String> {
         vol_bin
             .file_name()
             .and_then(|s| s.to_str())
-            .unwrap_or("rvisor-infra-volume")
+            .unwrap_or("rvisor-infra-volume"),
     );
     println!(
-        "Durability mode:   rvisor-infra-volume default (LocalWalVolumeLog fdatasync; LocalDirStore extent blobs)"
+        "Blob store:        {}",
+        match cfg.blob_kind {
+            BlobKind::S3 => {
+                "s3 (peers read/write extent blobs via S3Store under per-run prefix; volume service uses an empty local --blob-dir and never reads extent blobs in these scenarios)"
+            }
+            BlobKind::LocalDir => "localdir (LocalDirStore extent blobs)",
+        }
     );
+    println!("Service log:       {storage_label}");
+    println!("Durability mode:   rvisor-infra-volume default (LocalWalVolumeLog fdatasync)");
     println!(
         "Log commit stats:  VolumeRequest::GetVolumeInfo.log_index delta (wal_c/s = WAL commits/s)"
     );
+    if remote_clock_bounds_us.is_empty() {
+        println!(
+            "Clock model:       single host (writers and observers read the same host wall clock)"
+        );
+    } else {
+        let bounds: Vec<String> = remote_clock_bounds_us
+            .iter()
+            .map(|(h, us)| format!("{h}={us:.1} us"))
+            .collect();
+        println!(
+            "Clock model:       remote peers (uncorrected wall clocks; offset bound min_rtt/2: {})",
+            bounds.join(", ")
+        );
+    }
     println!(
-        "Clock model:       {}",
-        if cfg.remote_peers.is_some() {
-            "remote peers (unadjusted wall clocks; per-point max min_rtt/2 clock offset bound reported)"
-        } else {
-            "single host (writers and observers read the same host wall clock)"
-        }
-    );
-    println!(
-        "Window / reps:     {:.2} s warmup + {:.2} s measured window, {} rep(s) per point, max-writers={}",
-        cfg.warmup_secs, cfg.seconds, cfg.reps, cfg.max_writers
+        "Window / reps:     {:.2} s warmup + {:.2} s measured window, {} rep(s) per point, max-writers={}{}",
+        cfg.warmup_secs,
+        cfg.seconds,
+        cfg.reps,
+        cfg.max_writers,
+        if cfg.sweep_all { ", sweep=all" } else { "" }
     );
     println!(
         "Publication pts:   disjoint_files(small)=fsync, disjoint_files(large)=close, hot_file_disjoint_extents=fsync, hot_extent_subpage=fsync, locked_counter=unlock, lease_handoff=close"
@@ -1179,6 +1280,7 @@ fn run_driver(cfg: DriverConfig) -> Result<bool, String> {
 
         let mut prev_w: Option<(u32, f64)> = None;
         let mut best_w: (u32, f64) = (1, -1.0);
+        let mut plateau_marked = false;
 
         for w in w_candidates {
             let spec = PointSpec {
@@ -1187,8 +1289,15 @@ fn run_driver(cfg: DriverConfig) -> Result<bool, String> {
                 readers: base_r,
                 op_bytes,
             };
-            let summary = run_point(&cfg, &vol_bin, &self_exe, spec)?;
-            print_point_row(path_tag, &summary);
+            let summary = run_point(cfg, vol_bin, self_exe, spec)?;
+            let hits_stopping_rule = !cfg.quick
+                && !plateau_marked
+                && prev_w.is_some_and(|(_, prev_ops)| summary.ops_med < prev_ops * 1.05);
+            let mark_plateau = cfg.sweep_all && hits_stopping_rule;
+            if mark_plateau {
+                plateau_marked = true;
+            }
+            print_point_row(&path_tag, blob_tag, &summary, mark_plateau);
             if summary.lost_total > 0 {
                 failed_points.push(format!(
                     "{} W={} R={}: LOST={}",
@@ -1201,9 +1310,9 @@ fn run_driver(cfg: DriverConfig) -> Result<bool, String> {
             if summary.ops_med > best_w.1 {
                 best_w = (w, summary.ops_med);
             }
-            if !cfg.quick
+            if !cfg.sweep_all
+                && hits_stopping_rule
                 && let Some((pw, prev_ops)) = prev_w
-                && summary.ops_med < prev_ops * 1.05
             {
                 println!(
                     "  [sweep stopped: W={w} median {:.1} ops/s is not >= 5% above W={pw} ({:.1} ops/s); best W={}]",
@@ -1224,8 +1333,8 @@ fn run_driver(cfg: DriverConfig) -> Result<bool, String> {
                     readers: r,
                     op_bytes,
                 };
-                let summary = run_point(&cfg, &vol_bin, &self_exe, spec)?;
-                print_point_row(path_tag, &summary);
+                let summary = run_point(cfg, vol_bin, self_exe, spec)?;
+                print_point_row(&path_tag, blob_tag, &summary, false);
                 if summary.lost_total > 0 {
                     failed_points.push(format!(
                         "{} W={} R={}: LOST={}",
@@ -1253,6 +1362,53 @@ fn run_driver(cfg: DriverConfig) -> Result<bool, String> {
         }
         Ok(false)
     }
+}
+
+fn run_driver(cfg: DriverConfig) -> Result<bool, String> {
+    let (vol_bin, discovery_method) = discover_volume_binary()?;
+    let self_exe = env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
+
+    let probe_state_dir = match &cfg.state_dir {
+        Some(dir) => {
+            fs::create_dir_all(dir).map_err(|e| format!("create --state-dir: {e}"))?;
+            dir.clone()
+        }
+        None => env::temp_dir(),
+    };
+    let storage_label = detect_storage_label(&probe_state_dir);
+
+    let mut remote_clock_bounds_us: Vec<(String, f64)> = Vec::new();
+    if let Some(ref remote_addrs) = cfg.remote_peers {
+        for (idx, addr) in remote_addrs.iter().enumerate() {
+            let label = host_label(idx);
+            let mut stream = connect_remote_peer_stream(addr, &label)?;
+            let bound_ns = measure_clock_offset_bound_ns(&mut stream, 10)?;
+            remote_clock_bounds_us.push((label, bound_ns as f64 / 1_000.0));
+        }
+    }
+
+    let res = run_driver_inner(
+        &cfg,
+        &vol_bin,
+        discovery_method,
+        &self_exe,
+        &storage_label,
+        &remote_clock_bounds_us,
+    );
+
+    if cfg.blob_kind == BlobKind::S3 {
+        match open_s3_store_from_env(&cfg.run_id) {
+            Ok(Some(store)) => match delete_s3_run_keys(&store) {
+                Ok(n) => println!("S3 cleanup:        deleted {n} object(s) under run prefix"),
+                Err(e) => eprintln!("S3 cleanup warning: {e}"),
+            },
+            Ok(None) => {}
+            Err(e) => eprintln!("S3 cleanup warning: {e}"),
+        }
+        let _ = io::stdout().flush();
+    }
+
+    res
 }
 
 fn main() {

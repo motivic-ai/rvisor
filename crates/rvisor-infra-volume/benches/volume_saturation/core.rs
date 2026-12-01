@@ -2,15 +2,17 @@
 //! for the `volume_saturation` benchmark and `volume_saturation_smoke` test.
 
 use std::collections::{BTreeMap, HashMap};
+use std::env;
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
+use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use rvisor_blob::{BlobStore, LocalDirStore};
+use rvisor_blob::{BlobStore, LocalDirStore, RustlsHttpTransport, S3Config, S3Store, format_key};
 use rvisor_protocol::{BlobId, JobId, PlacementEpoch};
 use rvisor_warden_volume::{
     BlobReader, BlobUploader, EXTENT_ALIGN, ExtentConflictPolicy, InodeId, LockKind, LockResult,
@@ -364,15 +366,26 @@ pub fn percentile_ns(samples: &[u64], pct: f64) -> u64 {
     percentile_sorted_ns(&sorted, pct)
 }
 
+fn percentile_sorted_i64(sorted: &[i64], pct: f64) -> i64 {
+    if sorted.is_empty() {
+        return 0;
+    }
+    let p = pct.clamp(0.0, 1.0);
+    let idx = ((sorted.len() as f64 - 1.0) * p).round() as usize;
+    sorted[idx.min(sorted.len() - 1)]
+}
+
 #[derive(Copy, Clone, Debug, Default)]
 pub struct TtoSummary {
     pub count: usize,
+    pub neg_count: u64,
     pub p50_ms: f64,
     pub p95_ms: f64,
     pub p99_ms: f64,
     pub max_ms: f64,
 }
 
+#[allow(dead_code)]
 pub fn summarize_tto(samples_ns: &[u64]) -> TtoSummary {
     if samples_ns.is_empty() {
         return TtoSummary::default();
@@ -381,9 +394,29 @@ pub fn summarize_tto(samples_ns: &[u64]) -> TtoSummary {
     sorted.sort_unstable();
     TtoSummary {
         count: sorted.len(),
+        neg_count: 0,
         p50_ms: percentile_sorted_ns(&sorted, 0.50) as f64 / 1_000_000.0,
         p95_ms: percentile_sorted_ns(&sorted, 0.95) as f64 / 1_000_000.0,
         p99_ms: percentile_sorted_ns(&sorted, 0.99) as f64 / 1_000_000.0,
+        max_ms: *sorted.last().unwrap_or(&0) as f64 / 1_000_000.0,
+    }
+}
+
+/// Summarize uncorrected signed time-to-observe samples (in nanoseconds), counting negative
+/// entries instead of silently clamping them to zero.
+pub fn summarize_tto_i64(samples_ns: &[i64]) -> TtoSummary {
+    if samples_ns.is_empty() {
+        return TtoSummary::default();
+    }
+    let neg_count = samples_ns.iter().filter(|&&v| v < 0).count() as u64;
+    let mut sorted = samples_ns.to_vec();
+    sorted.sort_unstable();
+    TtoSummary {
+        count: sorted.len(),
+        neg_count,
+        p50_ms: percentile_sorted_i64(&sorted, 0.50) as f64 / 1_000_000.0,
+        p95_ms: percentile_sorted_i64(&sorted, 0.95) as f64 / 1_000_000.0,
+        p99_ms: percentile_sorted_i64(&sorted, 0.99) as f64 / 1_000_000.0,
         max_ms: *sorted.last().unwrap_or(&0) as f64 / 1_000_000.0,
     }
 }
@@ -419,18 +452,516 @@ pub fn min_max_f64(vals: &[f64]) -> (f64, f64) {
     (lo, hi)
 }
 
-/// Content-addressed blob uploader/reader backed by a shared `LocalDirStore`.
-pub struct LocalDirBlobBridge {
-    store: Arc<LocalDirStore>,
+/// Extent blob backend kind reported in rows and handshake messages.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+#[repr(u8)]
+pub enum BlobKind {
+    LocalDir = 1,
+    S3 = 2,
 }
 
-impl LocalDirBlobBridge {
-    pub fn new(store: Arc<LocalDirStore>) -> Self {
+impl BlobKind {
+    pub fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            1 => Some(Self::LocalDir),
+            2 => Some(Self::S3),
+            _ => None,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::LocalDir => "localdir",
+            Self::S3 => "s3",
+        }
+    }
+}
+
+/// Normalize `<base_prefix><run_id>/` into a clean S3 key prefix ending in `/` (no duplicate
+/// or leading slashes).
+pub fn normalize_s3_run_prefix(base_prefix: &str, run_id: &str) -> String {
+    let base = base_prefix.trim().trim_matches('/');
+    let run = run_id.trim().trim_matches('/');
+    match (base.is_empty(), run.is_empty()) {
+        (true, true) => String::new(),
+        (true, false) => format!("{run}/"),
+        (false, true) => format!("{base}/"),
+        (false, false) => format!("{base}/{run}/"),
+    }
+}
+
+/// Whether S3 extent blob mode is enabled in this process's environment.
+pub fn s3_env_configured() -> bool {
+    env::var("RVISOR_VOLUME_S3_ENDPOINT")
+        .ok()
+        .is_some_and(|v| !v.trim().is_empty())
+}
+
+fn default_s3_path_style(endpoint: &str, bucket: &str) -> bool {
+    let without_scheme = endpoint
+        .trim()
+        .strip_prefix("https://")
+        .or_else(|| endpoint.trim().strip_prefix("http://"))
+        .unwrap_or(endpoint.trim());
+    let host_port = without_scheme.split('/').next().unwrap_or("");
+    let host = host_port.split(':').next().unwrap_or("");
+    if host.eq_ignore_ascii_case("amazonaws.com")
+        || host.to_ascii_lowercase().ends_with(".amazonaws.com")
+    {
+        bucket.contains('.')
+    } else {
+        true
+    }
+}
+
+fn parse_optional_bool_env(name: &str) -> Option<bool> {
+    env::var(name)
+        .ok()
+        .and_then(|v| match v.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" | "on" => Some(true),
+            "0" | "false" | "no" | "off" => Some(false),
+            _ => None,
+        })
+}
+
+/// Open an `S3Store` from this process's `RVISOR_VOLUME_S3_*` environment variables scoped to
+/// `run_id`, returning `Ok(None)` when `RVISOR_VOLUME_S3_ENDPOINT` is unset/empty.
+///
+/// Never includes credentials, bucket names, prefixes, or endpoints in error messages.
+pub fn open_s3_store_from_env(run_id: &str) -> Result<Option<S3Store>, String> {
+    let Some(endpoint) = env::var("RVISOR_VOLUME_S3_ENDPOINT")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok(None);
+    };
+    let bucket = env::var("RVISOR_VOLUME_S3_BUCKET")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .ok_or("RVISOR_VOLUME_S3_BUCKET must be set when RVISOR_VOLUME_S3_ENDPOINT is set")?;
+    let access_key = env::var("RVISOR_VOLUME_S3_ACCESS_KEY")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .ok_or("RVISOR_VOLUME_S3_ACCESS_KEY must be set when RVISOR_VOLUME_S3_ENDPOINT is set")?;
+    let secret_key = env::var("RVISOR_VOLUME_S3_SECRET_KEY")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .ok_or("RVISOR_VOLUME_S3_SECRET_KEY must be set when RVISOR_VOLUME_S3_ENDPOINT is set")?;
+    let region = env::var("RVISOR_VOLUME_S3_REGION")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "us-east-1".to_owned());
+    let base_prefix = env::var("RVISOR_VOLUME_S3_PREFIX").unwrap_or_default();
+    let session_token = env::var("RVISOR_VOLUME_S3_SESSION_TOKEN")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    let path_style = parse_optional_bool_env("RVISOR_VOLUME_S3_PATH_STYLE")
+        .unwrap_or_else(|| default_s3_path_style(&endpoint, &bucket));
+
+    let run_prefix = normalize_s3_run_prefix(&base_prefix, run_id);
+    let mut cfg = S3Config::new(endpoint, region, bucket, access_key, secret_key);
+    cfg.prefix = if run_prefix.is_empty() {
+        None
+    } else {
+        Some(run_prefix)
+    };
+    cfg.session_token = session_token;
+    cfg.path_style = path_style;
+    cfg.versioned = false;
+    cfg.connect_timeout = Duration::from_secs(10);
+    cfg.io_timeout = Duration::from_secs(60);
+
+    let transport = Arc::new(RustlsHttpTransport::new(
+        cfg.connect_timeout,
+        cfg.io_timeout,
+    ));
+    let store =
+        S3Store::with_transport(cfg, transport).map_err(|e| format!("open S3Store failed: {e}"))?;
+    Ok(Some(store))
+}
+
+/// Delete all keys stored under `store`'s run prefix.
+///
+/// Tries `S3Store::purge_prefix("")` first (handles both versioned and unversioned buckets);
+/// if `ListObjectVersions` is refused (e.g. IAM allows `ListBucket` + `DeleteObject` only),
+/// falls back to `BlobStore::list(None)` (`ListObjectsV2` scoped to the run prefix) +
+/// `S3Store::delete_objects`.
+pub fn delete_s3_run_keys(store: &S3Store) -> Result<u64, String> {
+    match store.purge_prefix("") {
+        Ok(n) => Ok(n),
+        Err(purge_err) => {
+            let entries = store.list(None).map_err(|list_err| {
+                format!("S3 cleanup failed (purge_prefix: {purge_err}; list: {list_err})")
+            })?;
+            if entries.is_empty() {
+                return Ok(0);
+            }
+            let objects: Vec<(String, Option<String>)> = entries
+                .iter()
+                .map(|(id, _)| {
+                    format_key(id)
+                        .map(|k| (k, None))
+                        .map_err(|e| format!("format blob key for cleanup: {e}"))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let count = objects.len() as u64;
+            store
+                .delete_objects(&objects)
+                .map_err(|e| format!("S3 delete_objects cleanup failed: {e}"))?;
+            Ok(count)
+        }
+    }
+}
+
+/// Multi-host placement plan for writers, readers, and verifier.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct HostPlacement {
+    pub num_hosts: usize,
+    pub writer_hosts: Vec<usize>,
+    pub reader_hosts: Vec<usize>,
+    pub writers_per_host: Vec<u32>,
+    pub readers_per_host: Vec<u32>,
+    pub verifier_host: usize,
+}
+
+/// Spread writers round-robin starting at host A (index 0) and readers round-robin starting
+/// at host B (index 1 when `num_hosts >= 2`). Verifier runs on a different host from writer 0.
+pub fn plan_host_placement(num_hosts: usize, writers: u32, readers: u32) -> HostPlacement {
+    let n = num_hosts.max(1);
+    let mut writer_hosts = Vec::with_capacity(writers as usize);
+    let mut writers_per_host = vec![0u32; n];
+    for w in 0..writers as usize {
+        let h = w % n;
+        writer_hosts.push(h);
+        writers_per_host[h] += 1;
+    }
+
+    let reader_start = usize::from(n >= 2);
+    let mut reader_hosts = Vec::with_capacity(readers as usize);
+    let mut readers_per_host = vec![0u32; n];
+    for r in 0..readers as usize {
+        let h = (reader_start + r) % n;
+        reader_hosts.push(h);
+        readers_per_host[h] += 1;
+    }
+
+    let verifier_host = usize::from(n >= 2);
+    HostPlacement {
+        num_hosts: n,
+        writer_hosts,
+        reader_hosts,
+        writers_per_host,
+        readers_per_host,
+        verifier_host,
+    }
+}
+
+/// Format per-host counts as `"N"` for 1 host or `"a/b"` (generally `"a/b/..."`) for multiple hosts.
+pub fn format_host_counts(counts: &[u32]) -> String {
+    if counts.len() <= 1 {
+        counts.first().copied().unwrap_or(0).to_string()
+    } else {
+        counts
+            .iter()
+            .map(u32::to_string)
+            .collect::<Vec<_>>()
+            .join("/")
+    }
+}
+
+/// Neutral public host identifier (`hostA`, `hostB`, ...).
+pub fn host_label(index: usize) -> String {
+    if index < 26 {
+        format!("host{}", (b'A' + index as u8) as char)
+    } else {
+        format!("host{}", index + 1)
+    }
+}
+
+/// Sysfs metadata for one Linux block device used to derive a path-free storage label.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct BlockDeviceSysfs {
+    pub model: Option<String>,
+    pub md_level: Option<String>,
+    pub slaves: Vec<String>,
+}
+
+fn unescape_mount_field(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\\'
+            && i + 3 < bytes.len()
+            && bytes[i + 1..i + 4]
+                .iter()
+                .all(|&b| (b'0'..=b'7').contains(&b))
+        {
+            let v =
+                ((bytes[i + 1] - b'0') << 6) | ((bytes[i + 2] - b'0') << 3) | (bytes[i + 3] - b'0');
+            out.push(v as char);
+            i += 4;
+        } else {
+            out.push(bytes[i] as char);
+            i += 1;
+        }
+    }
+    out
+}
+
+/// Find the longest-prefix mount entry `(source, fstype)` matching `path` in `/proc/mounts` text.
+pub fn parse_proc_mounts_for_path(mounts_text: &str, path: &Path) -> Option<(String, String)> {
+    let target = path.to_string_lossy();
+    let mut best: Option<(usize, String, String)> = None;
+    for line in mounts_text.lines() {
+        let mut fields = line.split_whitespace();
+        let (Some(src), Some(mp_raw), Some(fstype)) = (fields.next(), fields.next(), fields.next())
+        else {
+            continue;
+        };
+        let mp = unescape_mount_field(mp_raw);
+        let matches = if mp == "/" {
+            target.starts_with('/')
+        } else if target == mp {
+            true
+        } else {
+            target
+                .strip_prefix(&mp)
+                .is_some_and(|rest| rest.starts_with('/'))
+        };
+        if matches {
+            let len = mp.len();
+            if best
+                .as_ref()
+                .is_none_or(|(best_len, _, _)| len >= *best_len)
+            {
+                best = Some((len, src.to_owned(), fstype.to_owned()));
+            }
+        }
+    }
+    best.map(|(_, src, fs)| (src, fs))
+}
+
+/// Strip a partition suffix from a Linux block device name (`nvme0n1p1` -> `nvme0n1`, `sda1` -> `sda`).
+pub fn parent_block_device_name(dev_name: &str) -> String {
+    let name = dev_name.trim().rsplit('/').next().unwrap_or("");
+    // nvme0n1p1, mmcblk0p1, loop0p1, md0p1
+    if let Some(p_idx) = name.rfind('p')
+        && p_idx > 0
+        && name.as_bytes()[p_idx - 1].is_ascii_digit()
+        && !name[p_idx + 1..].is_empty()
+        && name[p_idx + 1..].bytes().all(|b| b.is_ascii_digit())
+    {
+        return name[..p_idx].to_owned();
+    }
+    // sda1, xvda1, vda1
+    if (name.starts_with("sd") || name.starts_with("xvd") || name.starts_with("vd"))
+        && let Some(first_digit) = name.find(|c: char| c.is_ascii_digit())
+        && name[first_digit..].bytes().all(|b| b.is_ascii_digit())
+    {
+        return name[..first_digit].to_owned();
+    }
+    name.to_owned()
+}
+
+/// Convert a raw `/sys/block/<dev>/device/model` string into a short path-free storage kind.
+pub fn classify_block_model(model: &str) -> String {
+    let trimmed = model.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.contains("elastic block store")
+        || lower.contains("ebs")
+        || lower.contains("persistent disk")
+        || lower.contains("persistentdisk")
+        || lower.contains("network")
+    {
+        "network block storage".to_owned()
+    } else if lower.contains("nvme") && lower.contains("instance storage") {
+        "NVMe instance storage".to_owned()
+    } else if lower.contains("instance storage") {
+        "instance storage".to_owned()
+    } else if lower.contains("nvme") {
+        "NVMe storage".to_owned()
+    } else if trimmed.is_empty() {
+        "block device".to_owned()
+    } else {
+        trimmed.split_whitespace().collect::<Vec<_>>().join(" ")
+    }
+}
+
+/// Derive a short path-free label such as `xfs on md raid0 of NVMe instance storage` or
+/// `ext4 on network block storage` from `/proc/mounts` text and a sysfs lookup callback.
+pub fn derive_storage_label_with_lookup<F>(
+    mounts_text: &str,
+    path: &Path,
+    resolved_dev_name: Option<&str>,
+    lookup_sysfs: F,
+) -> String
+where
+    F: Fn(&str) -> BlockDeviceSysfs,
+{
+    let Some((source, fstype)) = parse_proc_mounts_for_path(mounts_text, path) else {
+        return "unknown storage".to_owned();
+    };
+    if matches!(fstype.as_str(), "tmpfs" | "ramfs") {
+        return format!("{fstype} (memory)");
+    }
+
+    let raw_dev = resolved_dev_name
+        .filter(|s| !s.is_empty())
+        .or_else(|| source.strip_prefix("/dev/"))
+        .unwrap_or(&source);
+    let dev = parent_block_device_name(raw_dev);
+    if dev.is_empty() || dev == "root" {
+        return format!("{fstype} on block storage");
+    }
+    if dev.starts_with("loop") {
+        return format!("{fstype} on loop device");
+    }
+
+    let info = lookup_sysfs(&dev);
+    if let Some(level) = info
+        .md_level
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let mut member_kinds: Vec<String> = Vec::new();
+        for slave in &info.slaves {
+            let slave_dev = parent_block_device_name(slave);
+            let slave_info = lookup_sysfs(&slave_dev);
+            let kind = slave_info
+                .model
+                .as_deref()
+                .map(classify_block_model)
+                .filter(|k| !k.is_empty())
+                .unwrap_or_else(|| {
+                    if slave_dev.starts_with("nvme") {
+                        "NVMe storage".to_owned()
+                    } else {
+                        "block storage".to_owned()
+                    }
+                });
+            if !member_kinds.contains(&kind) {
+                member_kinds.push(kind);
+            }
+        }
+        let members = if member_kinds.is_empty() {
+            "block storage".to_owned()
+        } else {
+            member_kinds.join(" + ")
+        };
+        return format!("{fstype} on md {level} of {members}");
+    }
+
+    if let Some(model) = info
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return format!("{fstype} on {}", classify_block_model(model));
+    }
+
+    if dev.starts_with("nvme") {
+        format!("{fstype} on NVMe block storage")
+    } else {
+        format!("{fstype} on block storage")
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn read_sysfs_block_info(dev: &str) -> BlockDeviceSysfs {
+    let base = Path::new("/sys/block").join(dev);
+    let model = fs::read_to_string(base.join("device/model"))
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    let md_level = fs::read_to_string(base.join("md/level"))
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    let mut slaves: Vec<String> = fs::read_dir(base.join("slaves"))
+        .ok()
+        .map(|rd| {
+            rd.filter_map(Result::ok)
+                .filter_map(|e| e.file_name().into_string().ok())
+                .collect()
+        })
+        .unwrap_or_default();
+    slaves.sort();
+    BlockDeviceSysfs {
+        model,
+        md_level,
+        slaves,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn resolve_linux_block_device(path: &Path) -> Option<String> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = fs::metadata(path).ok()?;
+    let dev = meta.dev();
+    let major = (((dev >> 8) & 0xfff) | ((dev >> 32) & !0xfff)) as u32;
+    let minor = ((dev & 0xff) | ((dev >> 12) & !0xff)) as u32;
+    let sys_link = Path::new("/sys/dev/block").join(format!("{major}:{minor}"));
+    let target = fs::canonicalize(sys_link).ok()?;
+    let leaf = target.file_name()?.to_str()?;
+    if Path::new("/sys/block").join(leaf).exists() {
+        return Some(leaf.to_owned());
+    }
+    if let Some(parent_name) = target
+        .parent()
+        .and_then(|p| p.file_name())
+        .and_then(|s| s.to_str())
+        && Path::new("/sys/block").join(parent_name).exists()
+    {
+        return Some(parent_name.to_owned());
+    }
+    Some(parent_block_device_name(leaf))
+}
+
+/// Inspect the live host's `/proc/mounts` and `/sys/block` to describe `dir`'s backing storage
+/// without exposing any path or device name.
+pub fn detect_storage_label(dir: &Path) -> String {
+    #[cfg(target_os = "linux")]
+    {
+        let canonical = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+        let Ok(mounts_text) = fs::read_to_string("/proc/mounts") else {
+            return "unknown storage".to_owned();
+        };
+        let resolved_dev = resolve_linux_block_device(&canonical);
+        derive_storage_label_with_lookup(
+            &mounts_text,
+            &canonical,
+            resolved_dev.as_deref(),
+            read_sysfs_block_info,
+        )
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = dir;
+        "non-Linux host storage".to_owned()
+    }
+}
+
+/// Content-addressed blob uploader/reader backed by any `BlobStore` (`LocalDirStore` or `S3Store`).
+pub struct BlobStoreBridge {
+    store: Arc<dyn BlobStore>,
+}
+
+impl BlobStoreBridge {
+    pub fn new(store: Arc<dyn BlobStore>) -> Self {
         Self { store }
     }
 }
 
-impl BlobUploader for LocalDirBlobBridge {
+impl BlobUploader for BlobStoreBridge {
     fn upload_extent_data(&self, bytes: &[u8]) -> Result<(BlobId, u32, u32), VolumeClientError> {
         let (blob_id, _meta) = self
             .store
@@ -440,7 +971,7 @@ impl BlobUploader for LocalDirBlobBridge {
     }
 }
 
-impl BlobReader for LocalDirBlobBridge {
+impl BlobReader for BlobStoreBridge {
     fn read_extent(
         &self,
         blob: &BlobId,
@@ -463,7 +994,7 @@ pub struct TcpVolumeTransport {
 impl TcpVolumeTransport {
     pub fn connect(addr: SocketAddr, timeout: Duration) -> Result<Self, VolumeClientError> {
         let mut stream = TcpStream::connect_timeout(&addr, timeout)
-            .map_err(|e| VolumeClientError::Disconnected(format!("tcp connect {addr}: {e}")))?;
+            .map_err(|e| VolumeClientError::Disconnected(format!("tcp connect failed: {e}")))?;
         let _ = stream.set_nodelay(true);
         let _ = stream.set_read_timeout(Some(timeout));
         let _ = stream.set_write_timeout(Some(timeout));
@@ -566,26 +1097,54 @@ impl VolumeTransport for TcpVolumeTransport {
 }
 
 pub type TcpMount =
-    SharedVolumeMount<Arc<TcpVolumeTransport>, Arc<LocalDirBlobBridge>, Arc<LocalDirBlobBridge>>;
+    SharedVolumeMount<Arc<TcpVolumeTransport>, Arc<BlobStoreBridge>, Arc<BlobStoreBridge>>;
 
-pub fn open_tcp_mount(
+pub fn open_tcp_mount_with_store(
     service_addr: SocketAddr,
-    blob_dir: &std::path::Path,
+    store: Arc<dyn BlobStore>,
     volume_id: VolumeId,
     job_id: JobId,
 ) -> Result<TcpMount, String> {
-    let store =
-        Arc::new(LocalDirStore::open(blob_dir).map_err(|e| format!("open blob store: {e}"))?);
-    let blobs = Arc::new(LocalDirBlobBridge::new(store));
+    let blobs = Arc::new(BlobStoreBridge::new(store));
     let transport = Arc::new(
         TcpVolumeTransport::connect(service_addr, Duration::from_secs(30))
-            .map_err(|e| format!("connect volume service {service_addr}: {e}"))?,
+            .map_err(|e| format!("connect volume service: {e}"))?,
     );
     let cfg = MountConfig::new(volume_id, job_id, PlacementEpoch(1))
         .with_fsync_mode(VolumeFsyncMode::RemoteDurable)
         .with_extent_conflict_policy(ExtentConflictPolicy::RebaseSubPage);
     SharedVolumeMount::mount(cfg, transport, Arc::clone(&blobs), blobs)
         .map_err(|e| format!("mount SharedVolumeMount: {e}"))
+}
+
+pub fn open_tcp_mount(
+    service_addr: SocketAddr,
+    blob_dir: &Path,
+    volume_id: VolumeId,
+    job_id: JobId,
+) -> Result<TcpMount, String> {
+    let store: Arc<dyn BlobStore> =
+        Arc::new(LocalDirStore::open(blob_dir).map_err(|e| format!("open blob store: {e}"))?);
+    open_tcp_mount_with_store(service_addr, store, volume_id, job_id)
+}
+
+/// Open a `TcpMount` choosing `S3Store` when `RVISOR_VOLUME_S3_ENDPOINT` is set in this process's
+/// environment, or `LocalDirStore` at `blob_dir` otherwise.
+pub fn open_peer_tcp_mount(
+    service_addr: SocketAddr,
+    blob_dir: &Path,
+    run_id: &str,
+    volume_id: VolumeId,
+    job_id: JobId,
+) -> Result<(TcpMount, BlobKind), String> {
+    if let Some(s3) = open_s3_store_from_env(run_id)? {
+        let store: Arc<dyn BlobStore> = Arc::new(s3);
+        let mount = open_tcp_mount_with_store(service_addr, store, volume_id, job_id)?;
+        Ok((mount, BlobKind::S3))
+    } else {
+        let mount = open_tcp_mount(service_addr, blob_dir, volume_id, job_id)?;
+        Ok((mount, BlobKind::LocalDir))
+    }
 }
 
 /// Parameters controlling a single peer run.

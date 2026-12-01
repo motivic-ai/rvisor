@@ -1,21 +1,24 @@
 //! Length-prefixed binary control protocol between the `volume_saturation` driver and peer processes.
 
 use std::collections::BTreeMap;
-use std::io::{self, Read, Write};
+use std::env;
+use std::io::{self, ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::path::Path;
+use std::process::{Child, Command, Stdio};
+use std::thread;
 use std::time::Duration;
 
 use rvisor_protocol::JobId;
 use rvisor_warden_volume::{InodeId, VolumeId};
 
 use crate::core::{
-    ObserverReport, RunParams, ScenarioKind, VerifierReport, WriterReport, now_unix_ns,
-    open_tcp_mount, run_observer, run_verifier, run_writer,
+    BlobKind, ObserverReport, RunParams, ScenarioKind, VerifierReport, WriterReport, now_unix_ns,
+    open_peer_tcp_mount, run_observer, run_verifier, run_writer,
 };
 
 const MAX_CTRL_FRAME_LEN: usize = 64 * 1024 * 1024;
-const CTRL_TIMEOUT: Duration = Duration::from_secs(300);
+const CTRL_TIMEOUT: Duration = Duration::from_secs(600);
 
 const TAG_PING: u8 = 1;
 const TAG_PONG: u8 = 2;
@@ -36,6 +39,7 @@ pub enum PeerRole {
 pub struct PeerAssignment {
     pub service_addr: String,
     pub blob_dir: String,
+    pub run_id: String,
     pub volume_id: VolumeId,
     pub job_id: JobId,
     pub role: PeerRole,
@@ -59,7 +63,7 @@ pub enum CtrlMessage {
     Ping { seq: u32 },
     Pong { seq: u32, peer_unix_ns: u64 },
     Assign(Box<PeerAssignment>),
-    Ready { pid: u32 },
+    Ready { pid: u32, blob_kind: BlobKind },
     Go { start_unix_ns: u64 },
     Result(Box<PeerOutcome>),
     Error(String),
@@ -184,11 +188,13 @@ pub fn send_ctrl(stream: &mut TcpStream, msg: &CtrlMessage) -> Result<(), String
         .map_err(|e| format!("send control message: {e}"))
 }
 
-pub fn recv_ctrl(stream: &mut TcpStream) -> Result<CtrlMessage, String> {
+pub fn recv_ctrl_opt(stream: &mut TcpStream) -> Result<Option<CtrlMessage>, String> {
     let mut len_buf = [0u8; 4];
-    stream
-        .read_exact(&mut len_buf)
-        .map_err(|e| format!("recv control length: {e}"))?;
+    match stream.read_exact(&mut len_buf) {
+        Ok(()) => {}
+        Err(e) if e.kind() == ErrorKind::UnexpectedEof => return Ok(None),
+        Err(e) => return Err(format!("recv control length: {e}")),
+    }
     let len = u32::from_le_bytes(len_buf) as usize;
     if len == 0 || len > MAX_CTRL_FRAME_LEN {
         return Err(format!("invalid control frame length {len}"));
@@ -197,7 +203,11 @@ pub fn recv_ctrl(stream: &mut TcpStream) -> Result<CtrlMessage, String> {
     stream
         .read_exact(&mut payload)
         .map_err(|e| format!("recv control payload: {e}"))?;
-    decode_ctrl(&payload)
+    decode_ctrl(&payload).map(Some)
+}
+
+pub fn recv_ctrl(stream: &mut TcpStream) -> Result<CtrlMessage, String> {
+    recv_ctrl_opt(stream)?.ok_or_else(|| "control connection closed unexpectedly".to_owned())
 }
 
 fn encode_ctrl(msg: &CtrlMessage) -> Vec<u8> {
@@ -217,6 +227,7 @@ fn encode_ctrl(msg: &CtrlMessage) -> Vec<u8> {
             let mut w = WriterBuf::new(TAG_ASSIGN);
             w.str(&a.service_addr);
             w.str(&a.blob_dir);
+            w.str(&a.run_id);
             w.u64(a.volume_id);
             w.u16(a.job_id.shard);
             w.u64(a.job_id.sequence);
@@ -246,9 +257,10 @@ fn encode_ctrl(msg: &CtrlMessage) -> Vec<u8> {
             w.u64(a.window_ms);
             w.0
         }
-        CtrlMessage::Ready { pid } => {
+        CtrlMessage::Ready { pid, blob_kind } => {
             let mut w = WriterBuf::new(TAG_READY);
             w.u32(*pid);
+            w.u8(*blob_kind as u8);
             w.0
         }
         CtrlMessage::Go { start_unix_ns } => {
@@ -323,6 +335,7 @@ fn decode_ctrl(payload: &[u8]) -> Result<CtrlMessage, String> {
         TAG_ASSIGN => {
             let service_addr = r.string()?;
             let blob_dir = r.string()?;
+            let run_id = r.string()?;
             let volume_id = r.u64()?;
             let shard = r.u16()?;
             let sequence = r.u64()?;
@@ -356,6 +369,7 @@ fn decode_ctrl(payload: &[u8]) -> Result<CtrlMessage, String> {
             Ok(CtrlMessage::Assign(Box::new(PeerAssignment {
                 service_addr,
                 blob_dir,
+                run_id,
                 volume_id,
                 job_id: JobId::new(shard, sequence),
                 role,
@@ -367,7 +381,13 @@ fn decode_ctrl(payload: &[u8]) -> Result<CtrlMessage, String> {
                 window_ms,
             })))
         }
-        TAG_READY => Ok(CtrlMessage::Ready { pid: r.u32()? }),
+        TAG_READY => {
+            let pid = r.u32()?;
+            let bk_u8 = r.u8()?;
+            let blob_kind = BlobKind::from_u8(bk_u8)
+                .ok_or_else(|| format!("invalid blob_kind discriminant {bk_u8}"))?;
+            Ok(CtrlMessage::Ready { pid, blob_kind })
+        }
         TAG_GO => Ok(CtrlMessage::Go {
             start_unix_ns: r.u64()?,
         }),
@@ -471,10 +491,32 @@ pub fn run_peer_connect(driver_addr: &str) -> Result<(), String> {
     serve_one_peer_stream(&mut stream)
 }
 
-/// Listen as a reusable remote peer agent accepting assignments from a remote driver.
+struct PeerChildGuard(Child);
+
+impl PeerChildGuard {
+    fn wait_clean(mut self) {
+        let _ = self.0.wait();
+        std::mem::forget(self);
+    }
+}
+
+impl Drop for PeerChildGuard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// Listen as a reusable remote peer agent accepting concurrent assignments from a remote driver.
+///
+/// Each accepted connection runs in its own thread: `Ping` probes are answered inline (for tight
+/// RTT/clock-offset bounds), and each `Assign` spawns an isolated child process inheriting this
+/// agent's environment (including any S3 credentials) so every peer has its own process and
+/// `/proc/self/stat` CPU accounting.
 pub fn run_peer_listen(listen_addr: &str) -> Result<(), String> {
+    let self_exe = env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
     let listener =
-        TcpListener::bind(listen_addr).map_err(|e| format!("peer listen {listen_addr}: {e}"))?;
+        TcpListener::bind(listen_addr).map_err(|e| format!("peer listen failed: {e}"))?;
     let local = listener
         .local_addr()
         .map_err(|e| format!("peer local_addr: {e}"))?;
@@ -489,20 +531,82 @@ pub fn run_peer_listen(listen_addr: &str) -> Result<(), String> {
                 continue;
             }
         };
-        let _ = stream.set_nodelay(true);
-        let _ = stream.set_read_timeout(Some(CTRL_TIMEOUT));
-        let _ = stream.set_write_timeout(Some(CTRL_TIMEOUT));
-        if let Err(e) = serve_one_peer_stream(&mut stream) {
-            eprintln!("peer assignment error: {e}");
-        }
+        let exe = self_exe.clone();
+        thread::spawn(move || {
+            let _ = stream.set_nodelay(true);
+            let _ = stream.set_read_timeout(Some(CTRL_TIMEOUT));
+            let _ = stream.set_write_timeout(Some(CTRL_TIMEOUT));
+            if let Err(e) = handle_agent_connection(&exe, &mut stream) {
+                eprintln!("peer assignment error: {e}");
+            }
+        });
     }
+    Ok(())
+}
+
+fn handle_agent_connection(self_exe: &Path, driver_stream: &mut TcpStream) -> Result<(), String> {
+    let assign = loop {
+        match recv_ctrl_opt(driver_stream)? {
+            None => return Ok(()),
+            Some(CtrlMessage::Ping { seq }) => {
+                send_ctrl(
+                    driver_stream,
+                    &CtrlMessage::Pong {
+                        seq,
+                        peer_unix_ns: now_unix_ns(),
+                    },
+                )?;
+            }
+            Some(CtrlMessage::Assign(a)) => break a,
+            Some(other) => return Err(format!("expected Ping or Assign, got {other:?}")),
+        }
+    };
+
+    let local_listener =
+        TcpListener::bind("127.0.0.1:0").map_err(|e| format!("bind agent child listener: {e}"))?;
+    let local_addr = local_listener
+        .local_addr()
+        .map_err(|e| format!("agent child local_addr: {e}"))?;
+
+    let child = Command::new(self_exe)
+        .args(["peer", "--connect", &local_addr.to_string()])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .map_err(|e| format!("spawn peer child: {e}"))?;
+    let guard = PeerChildGuard(child);
+
+    let (mut child_stream, _) = local_listener
+        .accept()
+        .map_err(|e| format!("accept peer child: {e}"))?;
+    let _ = child_stream.set_nodelay(true);
+    let _ = child_stream.set_read_timeout(Some(CTRL_TIMEOUT));
+    let _ = child_stream.set_write_timeout(Some(CTRL_TIMEOUT));
+
+    send_ctrl(&mut child_stream, &CtrlMessage::Assign(assign))?;
+    let ready_msg = recv_ctrl(&mut child_stream)?;
+    let is_ready = matches!(ready_msg, CtrlMessage::Ready { .. });
+    send_ctrl(driver_stream, &ready_msg)?;
+    if !is_ready {
+        return Ok(());
+    }
+
+    let go_msg = recv_ctrl(driver_stream)?;
+    send_ctrl(&mut child_stream, &go_msg)?;
+
+    let outcome_msg = recv_ctrl(&mut child_stream)?;
+    send_ctrl(driver_stream, &outcome_msg)?;
+    drop(child_stream);
+    guard.wait_clean();
     Ok(())
 }
 
 fn serve_one_peer_stream(stream: &mut TcpStream) -> Result<(), String> {
     let assign = loop {
-        match recv_ctrl(stream)? {
-            CtrlMessage::Ping { seq } => {
+        match recv_ctrl_opt(stream)? {
+            None => return Ok(()),
+            Some(CtrlMessage::Ping { seq }) => {
                 send_ctrl(
                     stream,
                     &CtrlMessage::Pong {
@@ -511,21 +615,22 @@ fn serve_one_peer_stream(stream: &mut TcpStream) -> Result<(), String> {
                     },
                 )?;
             }
-            CtrlMessage::Assign(a) => break a,
-            other => return Err(format!("expected Ping or Assign, got {other:?}")),
+            Some(CtrlMessage::Assign(a)) => break a,
+            Some(other) => return Err(format!("expected Ping or Assign, got {other:?}")),
         }
     };
 
     let svc_addr: SocketAddr = assign
         .service_addr
         .to_socket_addrs()
-        .map_err(|e| format!("resolve service addr {}: {e}", assign.service_addr))?
+        .map_err(|e| format!("resolve service addr: {e}"))?
         .next()
-        .ok_or_else(|| format!("service addr {} resolved to nothing", assign.service_addr))?;
+        .ok_or_else(|| "service addr resolved to nothing".to_owned())?;
 
-    let mount = match open_tcp_mount(
+    let (mount, blob_kind) = match open_peer_tcp_mount(
         svc_addr,
         Path::new(&assign.blob_dir),
+        &assign.run_id,
         assign.volume_id,
         assign.job_id,
     ) {
@@ -540,6 +645,7 @@ fn serve_one_peer_stream(stream: &mut TcpStream) -> Result<(), String> {
         stream,
         &CtrlMessage::Ready {
             pid: std::process::id(),
+            blob_kind,
         },
     )?;
 
