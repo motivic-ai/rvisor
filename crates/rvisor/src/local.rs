@@ -674,6 +674,15 @@ impl LocalStack {
         opts: &LocalUpOptions,
         shutdown: Option<&AtomicBool>,
     ) -> Result<Self, String> {
+        if let Some(ref pid_file) = opts.pid_file
+            && let Err(e) = fs::remove_file(pid_file)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err(format!(
+                "failed to remove stale pid file `{}`: {e}",
+                pid_file.display()
+            ));
+        }
         if shutdown.is_some_and(|s| s.load(Ordering::Acquire)) {
             return Err("interrupted by shutdown signal before startup".to_owned());
         }
@@ -776,6 +785,18 @@ impl LocalStack {
         stack.exposed_without_auth = (!opts.bind_host.is_loopback() && opts.api_key.is_none())
             .then(|| client_api_url(opts.bind_host, stack.api_addr));
 
+        // Write --pid-file before --addr-file/--env-file because harnesses poll --env-file for readiness.
+        if let Some(ref pid_file) = opts.pid_file {
+            let content = format_pid_file_lines(
+                stack
+                    .children
+                    .iter()
+                    .filter_map(|c| c.pid().map(|pid| (c.label(), pid))),
+            );
+            write_file_atomic(pid_file, &content)?;
+            stack._pid_file_guard = Some(PidFileGuard(pid_file.clone()));
+        }
+
         // Atomically write requested --addr-file and --env-file.
         if let Some(ref addr_file) = opts.addr_file {
             write_file_atomic(addr_file, &format!("{}\n", stack.api_addr))?;
@@ -835,17 +856,6 @@ impl LocalStack {
                 "[rvisor local] wrote the client's URL, key and spec digest to {}",
                 client_env.display()
             );
-        }
-
-        if let Some(ref pid_file) = opts.pid_file {
-            let content = format_pid_file_lines(
-                stack
-                    .children
-                    .iter()
-                    .filter_map(|c| c.pid().map(|pid| (c.label(), pid))),
-            );
-            write_file_atomic(pid_file, &content)?;
-            stack._pid_file_guard = Some(PidFileGuard(pid_file.clone()));
         }
 
         // Reverse child order so drop terminates worker -> api -> scheduler cleanly.
@@ -3267,6 +3277,66 @@ mod tests {
         assert!(
             !pid_file.exists(),
             "expected pid file to be removed after stop"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn local_stack_removes_stale_pid_file_and_writes_pid_before_env() {
+        let tmp = TempDirGuard::new("rvisor-pid-file-order").expect("temp dir");
+        let stale_pid = tmp.path().join("stale.pids");
+        fs::write(&stale_pid, "{\"name\": \"old\", \"pid\": 99999}\n").expect("write stale pid");
+
+        // Failed start must still clear a stale pid file.
+        let fail_opts = LocalUpOptions {
+            mode: LocalMode::Real,
+            bin_dir: Some(tmp.path().join("empty-bin")),
+            pid_file: Some(stale_pid.clone()),
+            startup_timeout: Duration::from_secs(1),
+            ..LocalUpOptions::default()
+        };
+        assert!(LocalStack::start(&fail_opts).is_err());
+        assert!(
+            !stale_pid.exists(),
+            "expected stale pid file to be removed on failed start"
+        );
+
+        // If --pid-file write fails, --env-file must not have been written yet.
+        // A 248-byte filename is valid for remove_file (NotFound), while write_file_atomic's
+        // `.name.tmp.<pid>.<seq>` exceeds NAME_MAX (255) and fails deterministically.
+        let env_file = tmp.path().join("stack.env");
+        let long_pid = tmp.path().join("p".repeat(248));
+        let order_opts = LocalUpOptions {
+            mode: LocalMode::Sim,
+            bin_dir: Some(tmp.path().join("empty-bin")),
+            pid_file: Some(long_pid),
+            env_file: Some(env_file.clone()),
+            startup_timeout: Duration::from_secs(2),
+            ..LocalUpOptions::default()
+        };
+        assert!(LocalStack::start(&order_opts).is_err());
+        assert!(
+            !env_file.exists(),
+            "expected --pid-file to be written before --env-file"
+        );
+
+        // If --env-file write fails after --pid-file succeeds, PidFileGuard cleans up --pid-file.
+        let blocker = tmp.path().join("not-a-dir");
+        fs::write(&blocker, "x").expect("write blocker file");
+        let cleanup_pid = tmp.path().join("cleanup.pids");
+        let bad_env = blocker.join("stack.env");
+        let cleanup_opts = LocalUpOptions {
+            mode: LocalMode::Sim,
+            bin_dir: Some(tmp.path().join("empty-bin")),
+            pid_file: Some(cleanup_pid.clone()),
+            env_file: Some(bad_env),
+            startup_timeout: Duration::from_secs(2),
+            ..LocalUpOptions::default()
+        };
+        assert!(LocalStack::start(&cleanup_opts).is_err());
+        assert!(
+            !cleanup_pid.exists(),
+            "expected PidFileGuard to remove pid file when env_file write fails"
         );
     }
 

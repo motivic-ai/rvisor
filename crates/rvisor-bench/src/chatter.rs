@@ -1,3 +1,10 @@
+//! Paced, self-describing log stream generator (`rvisor-bench chatter`).
+//!
+//! Each line has the form `<seq> <offset> <mono_ns> <unix_ms> <body> <crc>\n`,
+//! where `<crc>` is eight lowercase hex digits of the IEEE CRC-32 over the bytes
+//! preceding the space before `<crc>`. Signal handling uses `SA_RESTART`, so
+//! when stdout is blocked, the summary is written once the pipe drains or closes.
+
 use std::fmt::Write as _;
 use std::io::{self, ErrorKind, Write};
 use std::sync::Arc;
@@ -61,15 +68,20 @@ impl Default for ChatterConfig {
     }
 }
 
+fn parse_seconds_duration(secs: f64) -> Result<Duration, String> {
+    if !secs.is_finite() || secs <= 0.0 {
+        return Err(format!("--seconds must be finite and > 0, got {secs}"));
+    }
+    Duration::try_from_secs_f64(secs).map_err(|e| format!("--seconds out of range `{secs}`: {e}"))
+}
+
 impl ChatterConfig {
     pub fn validate(&self) -> Result<(), String> {
         if self.bytes_per_sec == 0 {
             return Err("--bytes-per-sec must be greater than 0".to_owned());
         }
-        if let Some(secs) = self.seconds
-            && (!secs.is_finite() || secs <= 0.0)
-        {
-            return Err(format!("--seconds must be finite and > 0, got {secs}"));
+        if let Some(secs) = self.seconds {
+            parse_seconds_duration(secs)?;
         }
         if let Some(bytes) = self.bytes
             && bytes == 0
@@ -403,6 +415,34 @@ pub fn generate_body(seed: u64, seq: u64, kind: ChatterBody) -> String {
     out
 }
 
+const CRC32_TABLE: [u32; 256] = {
+    let mut table = [0u32; 256];
+    let mut i = 0;
+    while i < 256 {
+        let mut c = i as u32;
+        let mut j = 0;
+        while j < 8 {
+            c = if c & 1 != 0 {
+                0xedb8_8320 ^ (c >> 1)
+            } else {
+                c >> 1
+            };
+            j += 1;
+        }
+        table[i] = c;
+        i += 1;
+    }
+    table
+};
+
+pub fn crc32_ieee(bytes: &[u8]) -> u32 {
+    let mut crc = 0xffff_ffffu32;
+    for &b in bytes {
+        crc = CRC32_TABLE[((crc ^ u32::from(b)) & 0xff) as usize] ^ (crc >> 8);
+    }
+    !crc
+}
+
 pub fn format_line(
     out: &mut String,
     seq: u64,
@@ -415,7 +455,8 @@ pub fn format_line(
     out.clear();
     let _ = write!(out, "{seq} {offset} {mono_ns} {unix_ms} ");
     write_body(out, seed, seq, kind);
-    out.push('\n');
+    let crc = crc32_ieee(out.as_bytes());
+    let _ = writeln!(out, " {crc:08x}");
 }
 
 #[cfg(unix)]
@@ -491,7 +532,11 @@ pub fn run_chatter_to_writer<W: Write>(
         .map_err(|msg| io::Error::new(ErrorKind::InvalidInput, msg))?;
 
     let start = Instant::now();
-    let max_duration = cfg.seconds.map(Duration::from_secs_f64);
+    let max_duration = cfg
+        .seconds
+        .map(parse_seconds_duration)
+        .transpose()
+        .map_err(|msg| io::Error::new(ErrorKind::InvalidInput, msg))?;
     let late_threshold = Duration::from_millis(10);
 
     let mut seq: u64 = 0;
@@ -638,7 +683,16 @@ mod tests {
                 assert_eq!(line.bytes().filter(|&b| b == b'\n').count(), 1);
 
                 let stripped = &line[..line.len() - 1];
-                let mut parts = stripped.splitn(5, ' ');
+                let (payload, crc_hex) = stripped.rsplit_once(' ').expect("trailing crc");
+                assert_eq!(crc_hex.len(), 8);
+                assert!(
+                    crc_hex
+                        .bytes()
+                        .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+                );
+                assert_eq!(crc_hex, format!("{:08x}", crc32_ieee(payload.as_bytes())));
+
+                let mut parts = payload.splitn(5, ' ');
                 let parsed_seq: u64 = parts.next().unwrap().parse().unwrap();
                 let parsed_off: u64 = parts.next().unwrap().parse().unwrap();
                 let _mono: u128 = parts.next().unwrap().parse().unwrap();
@@ -656,6 +710,24 @@ mod tests {
                 min_body >= 20 && max_body <= 300,
                 "unexpected body length range for {kind:?}: {min_body}..={max_body}"
             );
+        }
+    }
+
+    #[test]
+    fn crc32_ieee_matches_standard_vector() {
+        assert_eq!(crc32_ieee(b"123456789"), 0xcbf4_3926);
+        assert_eq!(crc32_ieee(b""), 0x0000_0000);
+    }
+
+    #[test]
+    fn chatter_config_rejects_out_of_range_seconds() {
+        for bad in [0.0, -1.0, f64::NAN, f64::INFINITY, 1e20, f64::MAX] {
+            let cfg = ChatterConfig {
+                bytes_per_sec: 1000,
+                seconds: Some(bad),
+                ..ChatterConfig::default()
+            };
+            assert!(cfg.validate().is_err(), "expected error for seconds={bad}");
         }
     }
 

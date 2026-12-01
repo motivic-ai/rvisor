@@ -5002,7 +5002,11 @@ fn parse_local_opts(
                 opts.addr_file = Some(PathBuf::from(next_value(args, &mut i, "--addr-file")?));
             }
             "--pid-file" => {
-                opts.pid_file = Some(PathBuf::from(next_value(args, &mut i, "--pid-file")?));
+                let raw = next_value(args, &mut i, "--pid-file")?;
+                if raw.is_empty() {
+                    return Err(CliExit::usage("--pid-file requires a non-empty path"));
+                }
+                opts.pid_file = Some(PathBuf::from(raw));
             }
             arg if arg.starts_with("--pid-file=") => {
                 let raw = &arg["--pid-file=".len()..];
@@ -5676,7 +5680,11 @@ mod tests {
             .unwrap();
         assert_eq!(opts_eq.pid_file, Some(PathBuf::from("other.pids")));
 
-        for bad in [&["--pid-file"][..], &["--pid-file="][..]] {
+        for bad in [
+            &["--pid-file"][..],
+            &["--pid-file", ""][..],
+            &["--pid-file="][..],
+        ] {
             let err = parse_local_opts(&mut global, &s(bad), "local up")
                 .expect_err("expected usage error");
             assert_eq!(err.code, EXIT_USAGE, "bad args: {bad:?}");

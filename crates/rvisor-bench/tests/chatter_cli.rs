@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use rvisor_bench::chatter::{ChatterBody, generate_body};
+use rvisor_bench::chatter::{ChatterBody, crc32_ieee, generate_body};
 
 const BIN: &str = env!("CARGO_BIN_EXE_rvisor-bench");
 
@@ -120,7 +120,15 @@ fn chatter_binary_short_bytes_budget_and_python_checker() {
     for raw_line in stdout.split_inclusive(|&b| b == b'\n') {
         assert!(raw_line.ends_with(b"\n"));
         let text = std::str::from_utf8(&raw_line[..raw_line.len() - 1]).expect("ascii line");
-        let mut parts = text.splitn(5, ' ');
+        let (payload, crc_hex) = text.rsplit_once(' ').expect("trailing crc");
+        assert_eq!(crc_hex.len(), 8);
+        assert!(
+            crc_hex
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        );
+        assert_eq!(crc_hex, format!("{:08x}", crc32_ieee(payload.as_bytes())));
+        let mut parts = payload.splitn(5, ' ');
         let seq: u64 = parts.next().unwrap().parse().unwrap();
         let off: u64 = parts.next().unwrap().parse().unwrap();
         let mono_ns: u128 = parts.next().unwrap().parse().unwrap();
@@ -245,4 +253,18 @@ fn chatter_binary_sigterm_exits_cleanly() {
         output.status
     );
     assert_valid_stderr_summary(&stderr);
+}
+
+#[test]
+fn chatter_binary_rejects_huge_seconds_with_usage_exit() {
+    let output = Command::new(BIN)
+        .args(["chatter", "--bytes-per-sec", "1000", "--seconds", "1e20"])
+        .output()
+        .expect("run rvisor-bench chatter with huge --seconds");
+    assert_eq!(output.status.code(), Some(2));
+    let stderr = String::from_utf8(output.stderr).expect("utf-8 stderr");
+    assert!(
+        !stderr.contains("panicked"),
+        "expected usage error, not panic: {stderr}"
+    );
 }

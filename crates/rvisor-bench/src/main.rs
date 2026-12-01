@@ -193,7 +193,8 @@ fn print_chatter_usage() {
          \x20 --bytes <N>                          Stop after writing at least N bytes (optional)\n\
          \x20 --body <build|traceback|json|progress|mixed>\n\
          \x20                                      Body generator kind (default: mixed)\n\
-         \x20 --seed <S>                           Deterministic generator seed (default: 1)"
+         \x20 --seed <S>                           Deterministic generator seed (default: 1)\n\n\
+         When stdout is blocked, the summary is written once the pipe drains or closes."
     );
 }
 
@@ -1905,6 +1906,36 @@ mod tests {
         assert!(
             parse_chatter_args(&s(&["chatter", "--bytes-per-sec", "100", "--seconds", "0"]))
                 .is_err()
+        );
+        assert!(
+            parse_chatter_args(&s(&[
+                "chatter",
+                "--bytes-per-sec",
+                "100",
+                "--seconds",
+                "1e20"
+            ]))
+            .is_err()
+        );
+        assert!(
+            parse_chatter_args(&s(&[
+                "chatter",
+                "--bytes-per-sec",
+                "100",
+                "--seconds",
+                "inf"
+            ]))
+            .is_err()
+        );
+        assert!(
+            parse_chatter_args(&s(&[
+                "chatter",
+                "--bytes-per-sec",
+                "100",
+                "--seconds",
+                "NaN"
+            ]))
+            .is_err()
         );
         assert!(
             parse_chatter_args(&s(&["chatter", "--bytes-per-sec", "100", "--bytes", "0"])).is_err()
