@@ -389,6 +389,11 @@ impl SocketDataUpstreamRelay {
         pool.clear();
     }
 
+    #[cfg(test)]
+    pub(crate) fn pool_epoch(&self) -> u64 {
+        self.pool_epoch.load(Ordering::Acquire)
+    }
+
     fn take_pooled_conn(&self, endpoint_idx: usize) -> Option<(u64, UpstreamConn)> {
         let mut pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
         let epoch = self.pool_epoch.load(Ordering::Acquire);
