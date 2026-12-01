@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 #[cfg(not(unix))]
 use std::io::{Seek, SeekFrom, Write};
@@ -3042,21 +3042,37 @@ fn open_shared(path: &Path) -> std::io::Result<(File, bool)> {
     Ok((file, locked))
 }
 
+/// How long [`lock_cache_dir`] waits for a held lock before it reports the directory in use.
+const CACHE_DIR_LOCK_WAIT: Duration = Duration::from_secs(2);
+
 /// Take an exclusive `flock` on `<cache_dir>/.lock` for the cache's lifetime, so a second pager
 /// on the same directory fails instead of deleting the first one's in-flight files in recovery.
+///
+/// The lock belongs to the open file description, so it can outlive the pager that took it for
+/// a moment: a child forked by another thread holds a copy of the descriptor until it execs. A
+/// pager restarted on the same directory would otherwise be refused now and then, so a held lock
+/// is retried for [`CACHE_DIR_LOCK_WAIT`].
 fn lock_cache_dir(cache_dir: &Path) -> Result<File, PagerError> {
     let file = OpenOptions::new()
         .create(true)
         .truncate(false)
         .write(true)
         .open(cache_dir.join(".lock"))?;
-    match file.try_lock() {
-        Ok(()) => Ok(file),
-        Err(std::fs::TryLockError::WouldBlock) => Err(PagerError::InvalidConfig(format!(
-            "cache dir {} is in use by another pager",
-            cache_dir.display()
-        ))),
-        Err(std::fs::TryLockError::Error(e)) => Err(PagerError::Io(e)),
+    let deadline = Instant::now() + CACHE_DIR_LOCK_WAIT;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(std::fs::TryLockError::WouldBlock) if Instant::now() < deadline => {
+                thread::sleep(Duration::from_millis(5));
+            }
+            Err(std::fs::TryLockError::WouldBlock) => {
+                return Err(PagerError::InvalidConfig(format!(
+                    "cache dir {} is in use by another pager",
+                    cache_dir.display()
+                )));
+            }
+            Err(std::fs::TryLockError::Error(e)) => return Err(PagerError::Io(e)),
+        }
     }
 }
 
