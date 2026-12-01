@@ -2881,6 +2881,12 @@ def run_shell_tier(
                 )
                 _pty_read_until(master_fd, proc, (state["marker"].encode("utf-8"),), buf, deadline)
                 _pty_read_until(master_fd, proc, (b"Ubuntu",), buf, deadline)
+                if _safe_data_url():
+                    os.write(
+                        master_fd,
+                        b"test -c /run/rvisor/data && printf '%s-%s\\n' rvisor data-dev-ok\r",
+                    )
+                    _pty_read_until(master_fd, proc, (b"rvisor-data-dev-ok",), buf, deadline)
                 os.write(master_fd, b"exit 7\r")
 
             # Drain pty while waiting for exit.

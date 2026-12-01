@@ -253,6 +253,7 @@ impl UnixTable {
             abstract_ns: Mutex::new(abstract_ns),
             path_ns: Mutex::new(path_ns),
             path_hook: None,
+            autobind_next: core::sync::atomic::AtomicU32::new(1),
         }
     }
 }
