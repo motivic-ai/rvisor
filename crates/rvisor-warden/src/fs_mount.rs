@@ -317,6 +317,10 @@ pub struct SandboxFsConfig {
     /// auto-discovered from `/proc/self/cgroup`). When set, `/sys/fs/cgroup` is seeded
     /// from its limits, PSI, and `memory.events` and exposes a live [`HostCgroupBridge`].
     pub guest_cgroup_dir: Option<PathBuf>,
+    /// Export the `RVIM` root overlay on guest exit status 0 (requires [`RootSource::Rvim`]).
+    pub export_root_at_exit: bool,
+    /// Initial working directory, overriding the image config's `working_dir`.
+    pub cwd: Option<String>,
 }
 
 impl Default for SandboxFsConfig {
@@ -336,11 +340,23 @@ impl Default for SandboxFsConfig {
             data_lease_guardian: None,
             data_lease_safety_margin: None,
             guest_cgroup_dir: None,
+            export_root_at_exit: false,
+            cwd: None,
         }
     }
 }
 
+pub(crate) const EXPORT_REQUIRES_RVIM_MSG: &str =
+    "`export_root_at_exit` requires an RVIM image root";
+
 impl SandboxFsConfig {
+    pub(crate) fn validate_export_root(&self) -> Result<(), WardenError> {
+        if self.export_root_at_exit && !matches!(self.root, RootSource::Rvim(_)) {
+            return Err(WardenError::Cli(EXPORT_REQUIRES_RVIM_MSG.into()));
+        }
+        Ok(())
+    }
+
     pub fn with_root(root: RootSource) -> Self {
         Self {
             root,
@@ -385,6 +401,7 @@ pub struct SandboxFs {
     stdin_queue: Handle<WaitQueue>,
     extent_root: Option<Arc<ExtentFs>>,
     rvim: Option<Arc<RvimExtentImageSource>>,
+    export_root_at_exit: bool,
     tmpfs: Vec<Arc<TmpFs>>,
     processes: Arc<ProcProcessRegistry>,
     guestfs: Arc<GuestFs>,
@@ -408,6 +425,7 @@ impl SandboxFs {
         content_host: Arc<dyn FileContentHost>,
         config: SandboxFsConfig,
     ) -> Result<Self, WardenError> {
+        config.validate_export_root()?;
         let image = PreparedImageRoot::new(
             tasks.quiescence(),
             thread,
@@ -454,6 +472,7 @@ impl SandboxFs {
             stdin_queue,
             extent_root,
             rvim: config.root.rvim(),
+            export_root_at_exit: config.export_root_at_exit,
             tmpfs: tmpfs_root.into_iter().collect(),
             processes,
             guestfs,
@@ -607,6 +626,7 @@ impl SandboxFs {
         init_fd_table_id: u32,
         console_fds: Option<&ConsoleFdSnapshot>,
     ) -> Result<(Self, RestoredVfsState), WardenError> {
+        config.validate_export_root()?;
         if config.data_socket.is_some() && config.data_worker_socket.is_some() {
             return Err(WardenError::Cli(
                 "`--data-socket` and `--data-worker-socket` are mutually exclusive".into(),
@@ -895,6 +915,7 @@ impl SandboxFs {
             stdin_queue,
             extent_root,
             rvim: config.root.rvim(),
+            export_root_at_exit: config.export_root_at_exit,
             tmpfs: Vec::new(),
             processes,
             guestfs,
@@ -1494,6 +1515,14 @@ impl SandboxFs {
     /// The `ExtentFs` root for [`RootSource::Image`]; its overlay holds the guest's copy-ups.
     pub fn extent_root(&self) -> Option<&ExtentFs> {
         self.extent_root.as_deref()
+    }
+
+    pub(crate) fn rvim(&self) -> Option<&RvimExtentImageSource> {
+        self.rvim.as_deref()
+    }
+
+    pub(crate) fn export_root_at_exit(&self) -> bool {
+        self.export_root_at_exit
     }
 
     /// Snapshot guard + live VFS/guestfs/proc capture handle for this sandbox.
