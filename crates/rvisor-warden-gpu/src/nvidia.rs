@@ -1119,9 +1119,9 @@ const fn is_untranslated_topology_or_isolation_rm_control(cmd: u32) -> bool {
             | c::NV2080_CTRL_CMD_BUS_GET_PEX_COUNTERS
             | c::NV2080_CTRL_CMD_BUS_GET_PEX_UTIL_COUNTERS
             | c::NV2080_CTRL_CMD_BUS_GET_PCIE_REQ_ATOMICS_CAPS
-            // Physical framebuffer page addresses; also refused natively on L40S (gVisor graphics only)
+            // Physical framebuffer page addresses (gVisor graphics only; also refused by the driver when unsupported)
             | c::NV2080_CTRL_CMD_FB_GET_OFFLINED_PAGES
-            // Host/card-lifetime InfoROM BBX timestamps; LAST_FLUSH_TIME also refused natively on L40S (gVisor graphics only)
+            // Host/card-lifetime InfoROM BBX timestamps (gVisor graphics only; also refused by the driver when unsupported)
             | c::NV90E7_CTRL_CMD_BBX_GET_LAST_FLUSH_TIME
             | c::NV90E7_CTRL_CMD_BBX_GET_TIME_DATA
             // Host GPU / compute instance UUIDs (UVM expects the guest-visible ones)

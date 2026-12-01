@@ -1431,7 +1431,11 @@ pub fn combined(traces: &[(String, Vec<Row>)], gvisor: Option<&Gvisor>) -> Strin
                     Verdict::Allows(symbol) => (true, format!("allows {symbol}")),
                     Verdict::Denies(Some((symbol, caps))) => (
                         false,
-                        format!("denies {symbol} ({caps} only): {}", refusal(table)),
+                        format!(
+                            "denies {symbol} ({} only): {}",
+                            caps.replace('|', ", "),
+                            refusal(table)
+                        ),
                     ),
                     Verdict::Denies(None) => {
                         (false, format!("denies (not in table): {}", refusal(table)))
