@@ -45,10 +45,10 @@ mod cpuid;
 mod uapi;
 
 use core::arch::naked_asm;
-use core::ffi::{c_char, c_int, c_long};
+use core::ffi::{c_int, c_long};
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::collections::HashMap;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use rvisor_kernel_abi::signal::{
@@ -68,20 +68,18 @@ use rvisor_kernel_core::{
 use crate::host::{BackingEntry, BackingRegistry, OwnedFd as HostOwnedFd, RegionKind};
 use crate::xsave::HostXsave;
 
-use super::dirty_ring::{DIRTY_RING_PREFERRED_BYTES, VcpuDirtyRing};
+use super::dirty_ring::VcpuDirtyRing;
 use super::sys::{
-    EACCES, EAGAIN, EFAULT, EINTR, EIO, ENODEV, ENOENT, ENOSYS, ENXIO, EPERM, KVM_API_VERSION,
-    KVM_CAP_DIRTY_LOG_RING, KVM_CAP_IMMEDIATE_EXIT, KVM_CAP_NR_MEMSLOTS, KVM_CAP_READONLY_MEM,
-    KVM_CAP_VCPU_ATTRIBUTES, KVM_CHECK_EXTENSION, KVM_CREATE_VCPU, KVM_CREATE_VM,
-    KVM_DIRTY_LOG_PAGE_OFFSET, KVM_ENABLE_CAP, KVM_EXIT_DIRTY_RING_FULL, KVM_EXIT_FAIL_ENTRY,
-    KVM_EXIT_HLT, KVM_EXIT_INTERNAL_ERROR, KVM_EXIT_INTR, KVM_EXIT_IO, KVM_EXIT_MMIO,
-    KVM_EXIT_SHUTDOWN, KVM_GET_API_VERSION, KVM_GET_DIRTY_LOG, KVM_GET_VCPU_MMAP_SIZE,
-    KVM_MEM_LOG_DIRTY_PAGES, KVM_MEM_READONLY, KVM_RESET_DIRTY_RINGS, KVM_RUN,
-    KVM_RUN_OFF_EXIT_REASON, KVM_RUN_OFF_IMMEDIATE_EXIT, KVM_SET_DEVICE_ATTR,
-    KVM_SET_USER_MEMORY_REGION, KvmDeviceAttr, KvmDirtyGfn, KvmDirtyLog, KvmEnableCap,
-    KvmUserspaceMemoryRegion, MAP_FAILED, MAP_PRIVATE, MAP_SHARED, PROT_READ, PROT_WRITE,
-    alloc_anon_ram, errno_to_platform_error, kvm_ioctl, last_errno, mmap, syscall, unmap_ram,
+    EAGAIN, EFAULT, EINTR, EIO, KVM_CAP_DIRTY_LOG_RING, KVM_CAP_IMMEDIATE_EXIT,
+    KVM_CAP_NR_MEMSLOTS, KVM_CAP_READONLY_MEM, KVM_CAP_VCPU_ATTRIBUTES, KVM_EXIT_DIRTY_RING_FULL,
+    KVM_EXIT_FAIL_ENTRY, KVM_EXIT_HLT, KVM_EXIT_INTERNAL_ERROR, KVM_EXIT_INTR, KVM_EXIT_IO,
+    KVM_EXIT_MMIO, KVM_EXIT_SHUTDOWN, KVM_GET_DIRTY_LOG, KVM_MEM_LOG_DIRTY_PAGES, KVM_MEM_READONLY,
+    KVM_RESET_DIRTY_RINGS, KVM_RUN, KVM_SET_DEVICE_ATTR, KVM_SET_USER_MEMORY_REGION, KvmDeviceAttr,
+    KvmDirtyLog, KvmUserspaceMemoryRegion, MAP_FAILED, MAP_PRIVATE, MAP_SHARED, PROT_READ,
+    PROT_WRITE, alloc_anon_ram, errno_to_platform_error, kvm_ioctl, last_errno, mmap, syscall,
+    unmap_ram,
 };
+use super::vm::{Kvm, RunPage, Vm};
 use cpuid::{
     build_vcpu_cpuid, detect_kvm_xsave, extract_cpu_features, query_supported_cpuid, set_vcpu_cpuid,
 };
@@ -105,9 +103,6 @@ const SYS_IOCTL: c_long = 16;
 const SYS_GETPID: c_long = 39;
 const SYS_GETTID: c_long = 186;
 const SYS_TGKILL: c_long = 234;
-
-const O_RDWR: c_int = 2;
-const O_CLOEXEC: c_int = 0x80000;
 
 // Signal `si_code` values (`uapi/asm-generic/siginfo.h`).
 const ILL_ILLOPC: i32 = 1;
@@ -263,10 +258,6 @@ const LEAF_PRESERVE_MASK: u64 = PTE_PRESENT
 // ---------------------------------------------------------------------------
 // Direct libc / Linux FFI
 // ---------------------------------------------------------------------------
-
-unsafe extern "C" {
-    fn open(pathname: *const c_char, flags: c_int, ...) -> c_int;
-}
 
 #[inline]
 fn current_pid() -> i32 {
@@ -1321,22 +1312,13 @@ struct VcpuNotify {
     destroyed: AtomicBool,
     /// Owned `mmap` of `struct kvm_run`, kept mapped for `Arc<VcpuNotify>`'s full
     /// lifetime so `kick()` / `shootdown_space()` can never use-after-`munmap`.
-    kvm_run_base: usize,
-    kvm_run_size: usize,
-}
-
-impl Drop for VcpuNotify {
-    fn drop(&mut self) {
-        unmap_ram(self.kvm_run_base, self.kvm_run_size);
-    }
+    run: RunPage,
 }
 
 impl VcpuNotify {
     #[inline]
     fn immediate_exit_atomic(&self) -> &AtomicU8 {
-        // SAFETY: `self` owns the mapped `struct kvm_run` for `&self`'s lifetime;
-        // byte offset 1 is `kvm_run.immediate_exit` (`u8`).
-        unsafe { &*((self.kvm_run_base + KVM_RUN_OFF_IMMEDIATE_EXIT) as *const AtomicU8) }
+        self.run.immediate_exit()
     }
 }
 
@@ -1376,15 +1358,12 @@ unsafe impl Sync for Vcpu {}
 impl Vcpu {
     #[inline]
     fn kvm_run_base(&self) -> usize {
-        self.notify.kvm_run_base
+        self.notify.run.base()
     }
 
     #[inline]
     fn exit_reason(&self) -> u32 {
-        // SAFETY: `kvm_run_base` holds a valid `struct kvm_run` and `exec` mutex is held.
-        unsafe {
-            core::ptr::read_volatile((self.kvm_run_base() + KVM_RUN_OFF_EXIT_REASON) as *const u32)
-        }
+        self.notify.run.exit_reason()
     }
 
     #[inline]
@@ -1561,9 +1540,9 @@ pub struct KvmPlatform {
     /// Cached process PID for `tgkill` kick / shootdown delivery.
     pid: i32,
     /// Open `/dev/kvm` file descriptor (kept open for the VM's lifetime).
-    _kvm_fd: OwnedFd,
+    _kvm: Kvm,
     /// Open VM file descriptor (`KVM_CREATE_VM`).
-    vm_fd: OwnedFd,
+    vm: Vm,
     /// Size of each vCPU's `kvm_run` mmap region (`KVM_GET_VCPU_MMAP_SIZE`).
     vcpu_mmap_size: usize,
     /// Active dirty-page tracking mode (resolved to `DirtyRing` or `LegacyBitmap`).
@@ -1623,7 +1602,7 @@ impl Drop for KvmPlatform {
         // 2. Unregister every KVM memslot (`memory_size = 0`) BEFORE unmapping
         //    backing VMAs and internal RAM slabs so KVM releases all MMU
         //    references cleanly before `munmap` and `vm_fd`/`kvm_fd` close.
-        let vm_raw = self.vm_fd.as_raw_fd();
+        let vm_raw = self.vm.as_raw_fd();
         {
             let mut ms = self
                 .memslots
@@ -2244,120 +2223,45 @@ impl KvmPlatform {
             return Err(PlatformError::Unsupported);
         }
 
-        // SAFETY: `c"/dev/kvm"` is a static NUL-terminated path.
-        let raw_kvm = unsafe { open(c"/dev/kvm".as_ptr(), O_RDWR | O_CLOEXEC) };
-        if raw_kvm < 0 {
-            let err = last_errno();
-            return Err(match err {
-                ENOENT | EACCES | EPERM | ENODEV | ENXIO | ENOSYS => PlatformError::Unsupported,
-                other => errno_to_platform_error(other),
-            });
-        }
-        // SAFETY: `open` succeeded and returned a fresh owned fd.
-        let kvm_fd = unsafe { OwnedFd::from_raw_fd(raw_kvm) };
+        let kvm = Kvm::open()?;
 
-        let api_ver = kvm_ioctl(kvm_fd.as_raw_fd(), KVM_GET_API_VERSION, 0)
-            .map_err(|_| PlatformError::Unsupported)?;
-        if api_ver != KVM_API_VERSION {
-            return Err(PlatformError::Unsupported);
-        }
-
-        let ext_cpuid =
-            kvm_ioctl(kvm_fd.as_raw_fd(), KVM_CHECK_EXTENSION, KVM_CAP_EXT_CPUID).unwrap_or(0);
+        let ext_cpuid = kvm.check_extension(KVM_CAP_EXT_CPUID);
         if ext_cpuid <= 0 {
             return Err(PlatformError::Unsupported);
         }
 
-        let has_immediate_exit = kvm_ioctl(
-            kvm_fd.as_raw_fd(),
-            KVM_CHECK_EXTENSION,
-            KVM_CAP_IMMEDIATE_EXIT,
-        )
-        .unwrap_or(0)
-            > 0;
+        let has_immediate_exit = kvm.check_extension(KVM_CAP_IMMEDIATE_EXIT) > 0;
         if !has_immediate_exit {
             return Err(PlatformError::Unsupported);
         }
 
-        let nr_memslots =
-            kvm_ioctl(kvm_fd.as_raw_fd(), KVM_CHECK_EXTENSION, KVM_CAP_NR_MEMSLOTS).unwrap_or(32);
+        let nr_memslots = kvm.check_extension(KVM_CAP_NR_MEMSLOTS);
         let max_memslots = u32::try_from(nr_memslots.max(32)).unwrap_or(u32::MAX);
 
-        let has_xsave =
-            kvm_ioctl(kvm_fd.as_raw_fd(), KVM_CHECK_EXTENSION, KVM_CAP_XSAVE).unwrap_or(0) > 0;
-        let has_xcrs =
-            kvm_ioctl(kvm_fd.as_raw_fd(), KVM_CHECK_EXTENSION, KVM_CAP_XCRS).unwrap_or(0) > 0;
-        let has_tsc_offset_ctrl = kvm_ioctl(
-            kvm_fd.as_raw_fd(),
-            KVM_CHECK_EXTENSION,
-            KVM_CAP_VCPU_ATTRIBUTES,
-        )
-        .unwrap_or(0)
-            > 0;
-        let has_readonly_mem = kvm_ioctl(
-            kvm_fd.as_raw_fd(),
-            KVM_CHECK_EXTENSION,
-            KVM_CAP_READONLY_MEM,
-        )
-        .unwrap_or(0)
-            > 0;
-        let sync_regs_cap =
-            kvm_ioctl(kvm_fd.as_raw_fd(), KVM_CHECK_EXTENSION, KVM_CAP_SYNC_REGS).unwrap_or(0);
-        let dirty_ring_max = kvm_ioctl(
-            kvm_fd.as_raw_fd(),
-            KVM_CHECK_EXTENSION,
-            KVM_CAP_DIRTY_LOG_RING,
-        )
-        .unwrap_or(0);
+        let has_xsave = kvm.check_extension(KVM_CAP_XSAVE) > 0;
+        let has_xcrs = kvm.check_extension(KVM_CAP_XCRS) > 0;
+        let has_tsc_offset_ctrl = kvm.check_extension(KVM_CAP_VCPU_ATTRIBUTES) > 0;
+        let has_readonly_mem = kvm.check_extension(KVM_CAP_READONLY_MEM) > 0;
+        let sync_regs_cap = kvm.check_extension(KVM_CAP_SYNC_REGS);
+        let dirty_ring_max = kvm.check_extension(KVM_CAP_DIRTY_LOG_RING);
 
-        let vcpu_mmap_size = kvm_ioctl(kvm_fd.as_raw_fd(), KVM_GET_VCPU_MMAP_SIZE, 0)
-            .map_err(errno_to_platform_error)?;
-        let vcpu_mmap_size = usize::try_from(vcpu_mmap_size)
-            .ok()
-            .filter(|&n| n >= PAGE_SIZE_USIZE)
-            .ok_or(PlatformError::Unsupported)?;
+        let vcpu_mmap_size = kvm.vcpu_mmap_size()?;
 
         let has_sync_regs = allow_sync_regs
             && ((sync_regs_cap as u64) & (KVM_SYNC_X86_REGS | KVM_SYNC_X86_SREGS))
                 == (KVM_SYNC_X86_REGS | KVM_SYNC_X86_SREGS)
             && vcpu_mmap_size >= KVM_RUN_MIN_SYNC_MMAP_SIZE;
 
-        let supported_cpuid = query_supported_cpuid(kvm_fd.as_raw_fd())?;
+        let supported_cpuid = query_supported_cpuid(kvm.as_raw_fd())?;
         let xsave = detect_kvm_xsave(has_xsave, has_xcrs, &supported_cpuid);
 
-        let raw_vm = kvm_ioctl(kvm_fd.as_raw_fd(), KVM_CREATE_VM, 0).map_err(|err| match err {
-            ENOSYS | EPERM | EACCES | ENODEV => PlatformError::Unsupported,
-            other => errno_to_platform_error(other),
-        })?;
-        // SAFETY: `KVM_CREATE_VM` succeeded and returned a fresh owned VM fd.
-        let vm_fd = unsafe { OwnedFd::from_raw_fd(raw_vm as RawFd) };
+        let vm = kvm.create_vm(0)?;
 
-        // Configure dirty-page tracking mode on `vm_fd` BEFORE creating any vCPUs.
+        // Configure dirty-page tracking mode on `vm` BEFORE creating any vCPUs.
         let (dirty_mode, dirty_ring_size) = match requested_dirty_mode {
             KvmDirtyMode::LegacyBitmap => (KvmDirtyMode::LegacyBitmap, 0),
             KvmDirtyMode::Auto | KvmDirtyMode::DirtyRing => {
-                let candidate_bytes = usize::try_from(dirty_ring_max)
-                    .ok()
-                    .filter(|&n| n >= PAGE_SIZE_USIZE)
-                    .map(|n| {
-                        let capped = n.min(DIRTY_RING_PREFERRED_BYTES);
-                        (1usize << capped.ilog2()).max(PAGE_SIZE_USIZE)
-                    });
-                let enabled = candidate_bytes.and_then(|ring_bytes| {
-                    let cap = KvmEnableCap {
-                        cap: KVM_CAP_DIRTY_LOG_RING as u32,
-                        flags: 0,
-                        args: [ring_bytes as u64, 0, 0, 0],
-                        pad: [0; 64],
-                    };
-                    kvm_ioctl(
-                        vm_fd.as_raw_fd(),
-                        KVM_ENABLE_CAP,
-                        (&raw const cap) as c_long,
-                    )
-                    .ok()
-                    .map(|_| ring_bytes)
-                });
+                let enabled = vm.enable_dirty_ring(dirty_ring_max);
                 match (enabled, requested_dirty_mode) {
                     (Some(ring_bytes), _) => (KvmDirtyMode::DirtyRing, ring_bytes),
                     (None, KvmDirtyMode::DirtyRing) => return Err(PlatformError::Unsupported),
@@ -2374,10 +2278,10 @@ impl KvmPlatform {
 
         // Configure legacy VMX TSS and identity-map addresses inside the reserved
         // x86 MMIO hole below 4 GiB (required on Intel VMX; benign on AMD SVM).
-        let _ = kvm_ioctl(vm_fd.as_raw_fd(), KVM_SET_TSS_ADDR, KVM_TSS_GPA as c_long);
+        let _ = kvm_ioctl(vm.as_raw_fd(), KVM_SET_TSS_ADDR, KVM_TSS_GPA as c_long);
         let id_map_gpa = KVM_IDENTITY_MAP_GPA;
         let _ = kvm_ioctl(
-            vm_fd.as_raw_fd(),
+            vm.as_raw_fd(),
             KVM_SET_IDENTITY_MAP_ADDR,
             (&raw const id_map_gpa) as c_long,
         );
@@ -2393,7 +2297,7 @@ impl KvmPlatform {
             userspace_addr: sys_ram_base as u64,
         };
         if let Err(err) = kvm_ioctl(
-            vm_fd.as_raw_fd(),
+            vm.as_raw_fd(),
             KVM_SET_USER_MEMORY_REGION,
             (&raw const sys_mem) as c_long,
         ) {
@@ -2402,19 +2306,19 @@ impl KvmPlatform {
         }
 
         // Slot 1: initial 16 MiB page-table arena slab + shared supervisor kernel subtree.
-        let mut arena = match PageTableArena::new(vm_fd.as_raw_fd(), 1) {
+        let mut arena = match PageTableArena::new(vm.as_raw_fd(), 1) {
             Ok(a) => a,
             Err(e) => {
-                unregister_sys_ram_slot(vm_fd.as_raw_fd());
+                unregister_sys_ram_slot(vm.as_raw_fd());
                 unmap_ram(sys_ram_base, SYS_RAM_SIZE);
                 return Err(e);
             }
         };
-        let kernel_pdpt_gpa = match build_kernel_pt_subtree(&mut arena, vm_fd.as_raw_fd()) {
+        let kernel_pdpt_gpa = match build_kernel_pt_subtree(&mut arena, vm.as_raw_fd()) {
             Ok(gpa) => gpa,
             Err(e) => {
-                arena.unmap_all_with_vm(vm_fd.as_raw_fd());
-                unregister_sys_ram_slot(vm_fd.as_raw_fd());
+                arena.unmap_all_with_vm(vm.as_raw_fd());
+                unregister_sys_ram_slot(vm.as_raw_fd());
                 unmap_ram(sys_ram_base, SYS_RAM_SIZE);
                 return Err(e);
             }
@@ -2424,8 +2328,8 @@ impl KvmPlatform {
         Ok(Self {
             registry,
             pid: current_pid(),
-            _kvm_fd: kvm_fd,
-            vm_fd,
+            _kvm: kvm,
+            vm,
             vcpu_mmap_size,
             dirty_mode,
             dirty_ring_size,
@@ -2543,7 +2447,7 @@ impl KvmPlatform {
             }
         }
         if harvested > 0 || force_reset {
-            kvm_ioctl(self.vm_fd.as_raw_fd(), KVM_RESET_DIRTY_RINGS, 0)
+            kvm_ioctl(self.vm.as_raw_fd(), KVM_RESET_DIRTY_RINGS, 0)
                 .map_err(errno_to_platform_error)?;
         }
         Ok(())
@@ -2568,7 +2472,7 @@ impl KvmPlatform {
             }
         }
         if harvested > 0 {
-            let _ = kvm_ioctl(self.vm_fd.as_raw_fd(), KVM_RESET_DIRTY_RINGS, 0);
+            let _ = kvm_ioctl(self.vm.as_raw_fd(), KVM_RESET_DIRTY_RINGS, 0);
         }
         let mut pending = self
             .pending_dirty
@@ -2935,7 +2839,7 @@ impl Platform for KvmPlatform {
             .space_table
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let vm_raw = self.vm_fd.as_raw_fd();
+        let vm_raw = self.vm.as_raw_fd();
         let pml4 = st.arena.alloc_page(vm_raw, || {
             self.memslots
                 .write()
@@ -3001,7 +2905,7 @@ impl Platform for KvmPlatform {
                 .memslots
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            ms.release_page_counts(self.vm_fd.as_raw_fd(), &self.registry, &counts);
+            ms.release_page_counts(self.vm.as_raw_fd(), &self.registry, &counts);
         }
         Ok(())
     }
@@ -3038,39 +2942,24 @@ impl Platform for KvmPlatform {
             vt.free_sys_pages.push(sys_page_idx);
         };
 
-        let raw_vcpu = match kvm_ioctl(
-            self.vm_fd.as_raw_fd(),
-            KVM_CREATE_VCPU,
-            kvm_vcpu_idx as c_long,
-        ) {
-            Ok(fd) => fd as RawFd,
+        let vcpu_fd = match self.vm.create_vcpu(kvm_vcpu_idx) {
+            Ok(fd) => fd,
             Err(err) => {
                 release_page();
                 return Err(errno_to_platform_error(err));
             }
         };
-        // SAFETY: `KVM_CREATE_VCPU` succeeded and returned a fresh owned vCPU fd.
-        let vcpu_fd = unsafe { OwnedFd::from_raw_fd(raw_vcpu) };
 
         // Map `struct kvm_run` shared page(s) and immediately hand ownership to
         // `VcpuNotify` so every error path and concurrent `kick`/`shootdown`
         // keeps the mapping live and unmaps it deterministically on `Drop`.
-        // SAFETY: `vcpu_fd` is a valid KVM vCPU fd and `vcpu_mmap_size` came from `KVM_GET_VCPU_MMAP_SIZE`.
-        let run_ptr = unsafe {
-            mmap(
-                core::ptr::null_mut(),
-                self.vcpu_mmap_size,
-                PROT_READ | PROT_WRITE,
-                MAP_SHARED,
-                vcpu_fd.as_raw_fd(),
-                0,
-            )
+        let run = match RunPage::map(vcpu_fd.as_raw_fd(), self.vcpu_mmap_size) {
+            Ok(run) => run,
+            Err(err) => {
+                release_page();
+                return Err(errno_to_platform_error(err));
+            }
         };
-        if run_ptr == MAP_FAILED {
-            let err = last_errno();
-            release_page();
-            return Err(errno_to_platform_error(err));
-        }
         let notify = Arc::new(VcpuNotify {
             active_space: AtomicU64::new(0),
             running_tlb_gen: AtomicU64::new(0),
@@ -3078,35 +2967,17 @@ impl Platform for KvmPlatform {
             kick_pending: AtomicBool::new(false),
             shootdown_pending: AtomicBool::new(false),
             destroyed: AtomicBool::new(false),
-            kvm_run_base: run_ptr as usize,
-            kvm_run_size: self.vcpu_mmap_size,
+            run,
         });
 
         let dirty_ring = if self.dirty_mode == KvmDirtyMode::DirtyRing {
-            let ring_offset = (KVM_DIRTY_LOG_PAGE_OFFSET * PAGE_SIZE_USIZE) as i64;
-            // SAFETY: `vcpu_fd` is a valid KVM vCPU fd on a VM with `KVM_CAP_DIRTY_LOG_RING`
-            // enabled at `self.dirty_ring_size` bytes; `ring_offset` is `KVM_DIRTY_LOG_PAGE_OFFSET * PAGE_SIZE`.
-            let ring_ptr = unsafe {
-                mmap(
-                    core::ptr::null_mut(),
-                    self.dirty_ring_size,
-                    PROT_READ | PROT_WRITE,
-                    MAP_SHARED,
-                    vcpu_fd.as_raw_fd(),
-                    ring_offset,
-                )
-            };
-            if ring_ptr == MAP_FAILED {
-                let err = last_errno();
-                release_page();
-                return Err(errno_to_platform_error(err));
+            match VcpuDirtyRing::map(vcpu_fd.as_raw_fd(), self.dirty_ring_size) {
+                Ok(ring) => Some(ring),
+                Err(err) => {
+                    release_page();
+                    return Err(errno_to_platform_error(err));
+                }
             }
-            Some(VcpuDirtyRing {
-                base: ring_ptr as usize,
-                size: self.dirty_ring_size,
-                entries: self.dirty_ring_size / core::mem::size_of::<KvmDirtyGfn>(),
-                fetch_index: Mutex::new(0),
-            })
         } else {
             None
         };
@@ -3431,7 +3302,7 @@ impl Platform for KvmPlatform {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let dirty_on = self.dirty_tracking.load(Ordering::Acquire);
             ms.ensure_backing_and_pin(
-                self.vm_fd.as_raw_fd(),
+                self.vm.as_raw_fd(),
                 &self.registry,
                 run.region,
                 entry,
@@ -3443,7 +3314,7 @@ impl Platform for KvmPlatform {
             )?
         };
 
-        let vm_raw = self.vm_fd.as_raw_fd();
+        let vm_raw = self.vm.as_raw_fd();
         let (map_res, installed_pages, shootdown_gen, mut release_counts, retired_pts) = {
             let mut st = self
                 .space_table
@@ -3649,7 +3520,7 @@ impl Platform for KvmPlatform {
                 .memslots
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            ms.release_page_counts(self.vm_fd.as_raw_fd(), &self.registry, &release_counts);
+            ms.release_page_counts(self.vm.as_raw_fd(), &self.registry, &release_counts);
         }
 
         map_res
@@ -3658,7 +3529,7 @@ impl Platform for KvmPlatform {
     fn protect(&self, space: SpaceId, at: GuestRange, prot: Prot) -> Result<(), PlatformError> {
         validate_guest_range(at)?;
 
-        let vm_raw = self.vm_fd.as_raw_fd();
+        let vm_raw = self.vm.as_raw_fd();
         let (res, new_gen) = {
             let mut st = self
                 .space_table
@@ -3833,7 +3704,7 @@ impl Platform for KvmPlatform {
     fn unmap(&self, space: SpaceId, at: GuestRange) -> Result<(), PlatformError> {
         validate_guest_range(at)?;
 
-        let vm_raw = self.vm_fd.as_raw_fd();
+        let vm_raw = self.vm.as_raw_fd();
         let (res, new_gen, counts, retired_pts) = {
             let mut st = self
                 .space_table
@@ -3978,7 +3849,7 @@ impl Platform for KvmPlatform {
                 .memslots
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            ms.release_page_counts(self.vm_fd.as_raw_fd(), &self.registry, &counts);
+            ms.release_page_counts(self.vm.as_raw_fd(), &self.registry, &counts);
         }
         res
     }
@@ -4466,7 +4337,7 @@ impl Platform for KvmPlatform {
             return Ok(());
         }
 
-        let vm_raw = self.vm_fd.as_raw_fd();
+        let vm_raw = self.vm.as_raw_fd();
         let mut flipped_indices: Vec<usize> = Vec::new();
         for idx in 0..ms.slots.len() {
             if !ms.slots[idx].writable || ms.slots[idx].dirty_logged == enabled {
@@ -4548,7 +4419,7 @@ impl Platform for KvmPlatform {
             return None;
         }
 
-        let vm_raw = self.vm_fd.as_raw_fd();
+        let vm_raw = self.vm.as_raw_fd();
         let mut ranges = Vec::new();
         for slot in &ms.slots {
             if !slot.dirty_logged {
@@ -4699,7 +4570,7 @@ impl KvmPlatform {
         }
 
         let reset_ok = if total_harvested > 0 {
-            kvm_ioctl(self.vm_fd.as_raw_fd(), KVM_RESET_DIRTY_RINGS, 0).is_ok()
+            kvm_ioctl(self.vm.as_raw_fd(), KVM_RESET_DIRTY_RINGS, 0).is_ok()
         } else {
             true
         };
