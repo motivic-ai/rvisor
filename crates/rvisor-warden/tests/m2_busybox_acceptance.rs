@@ -159,3 +159,65 @@ fn busybox_script_as_init_runs_under_its_interpreter() {
         (TaskExit::GroupExited(4), "/init.sh a b\n", 0)
     );
 }
+
+/// The supervisor must launch independent guest PIDs sharing the same filesystem.
+#[test]
+fn live_exec_preserves_guest_state_and_collects_separate_streams() {
+    use rvisor_protocol::{WardenExec, WardenExecResult};
+    let Some(elf) = busybox() else { return };
+    let root = RootDir::with_busybox(&elf, &["sh", "sleep", "cat", "yes"]);
+    let boot = ResolvedColdBoot {
+        rootfs: None,
+        elf_bytes: Vec::new(),
+        argv: vec![b"/bin/sleep".to_vec(), b"120".to_vec()],
+        envp: vec![b"PATH=/bin".to_vec(), b"BASE=inherited".to_vec()],
+        execfn: b"/bin/sleep".to_vec(),
+        tty: false,
+    };
+    let mut sandbox = RunningSandbox::launch_with_fs(
+        PlatformBackend::Auto,
+        boot,
+        SandboxFsConfig::with_root(RootSource::HostDir(root.0.clone())),
+    )
+    .unwrap();
+    let request = |cmd: &str, timeout_ms| WardenExec {
+        argv: vec!["sh".into(), "-c".into(), cmd.into()],
+        env: vec![("KEY".into(), "space $ and ;".into())],
+        workdir: Some("/bin".into()),
+        timeout_ms: Some(timeout_ms),
+    };
+    let first = sandbox.exec(request(
+        r#"echo "$BASE:$KEY:$PWD" > /marker; echo out; echo err >&2; exit 23"#,
+        5000,
+    ));
+    assert_eq!(
+        first,
+        WardenExecResult::Exited {
+            exit_code: 23,
+            stdout: b"out\n".to_vec(),
+            stderr: b"err\n".to_vec()
+        }
+    );
+    assert!(matches!(
+        sandbox.exec(request("sleep 20", 20)),
+        WardenExecResult::Failed { code: -110, .. }
+    ));
+    assert!(matches!(
+        sandbox.exec(request("yes Y", 5000)),
+        WardenExecResult::Failed { code: -7, .. }
+    ));
+    let second = sandbox.exec(request("cat /marker", 5000));
+    assert_eq!(
+        second,
+        WardenExecResult::Exited {
+            exit_code: 0,
+            stdout: b"inherited:space $ and ;:/bin\n".to_vec(),
+            stderr: vec![]
+        }
+    );
+    sandbox.send_sigkill().unwrap();
+    let end = sandbox
+        .recv_completion_timeout(Duration::from_secs(10))
+        .unwrap();
+    assert_eq!(end.live_frames_after_teardown, 0);
+}

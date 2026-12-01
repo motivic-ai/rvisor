@@ -234,6 +234,7 @@ pub struct Kernel {
     shared_files_tasks: Mutex<HashSet<Handle<Task>>>,
     exec_count: AtomicUsize,
     init_exit: Mutex<Option<TaskExit>>,
+    supervised_exits: Mutex<HashMap<Handle<ThreadGroup>, std::sync::mpsc::Sender<TaskExit>>>,
     stats: Mutex<RunLoopStats>,
     syscall_trace: OnceLock<SyscallTrace>,
 }
@@ -301,6 +302,7 @@ impl Kernel {
             shared_files_tasks: Mutex::new(HashSet::new()),
             exec_count: AtomicUsize::new(0),
             init_exit: Mutex::new(None),
+            supervised_exits: Mutex::new(HashMap::new()),
             stats: Mutex::new(RunLoopStats::default()),
             syscall_trace: OnceLock::new(),
         })
@@ -360,6 +362,20 @@ impl Kernel {
     /// Exit of the init process's last thread, once it has exited.
     pub fn init_exit(&self) -> Option<TaskExit> {
         *self.init_exit.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Observe the final exit of a supervisor-launched thread group. Its parent
+    /// can call wait4 concurrently, so capture the status at its point of publication.
+    pub fn watch_supervised_exit(
+        &self,
+        tg: Handle<ThreadGroup>,
+    ) -> std::sync::mpsc::Receiver<TaskExit> {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        self.supervised_exits
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(tg, sender);
+        receiver
     }
 
     /// Run-loop counters summed over every task that has finished.
@@ -647,6 +663,17 @@ impl Kernel {
             {
                 vfs.pty_registry().disassociate(pty, true, thread);
                 vfs.session_clear_tty(sid, Some(pty), thread);
+            }
+            let observer = self
+                .supervised_exits
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&thread_group);
+            if let Some(observer) = observer {
+                let mut deferred = rvisor_kernel_table::DeferredList::new();
+                let _ = tasks.reap_thread_group(thread_group, thread, &mut deferred);
+                tasks.drain_deferred_list(&mut deferred, thread, |_| {});
+                let _ = observer.send(exit);
             }
             if is_init {
                 *self.init_exit.lock().unwrap_or_else(|e| e.into_inner()) = Some(exit);

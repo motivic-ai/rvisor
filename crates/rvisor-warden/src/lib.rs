@@ -9,6 +9,7 @@ pub mod control;
 pub mod cpu_snapshot;
 pub mod direct;
 pub mod error;
+mod exec;
 pub mod fs_mount;
 pub mod gpu_handover;
 pub mod gpu_snapshot;

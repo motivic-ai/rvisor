@@ -457,6 +457,10 @@ impl SandboxControl {
         guard.exit_reason
     }
 
+    pub(crate) fn can_exec(&self) -> bool {
+        self.ready.load(Ordering::Acquire) && self.is_alive()
+    }
+
     /// Record that the warden reported (or was re-attached in) `Running`.
     pub fn mark_ready(&self) {
         self.ready.store(true, Ordering::Release);

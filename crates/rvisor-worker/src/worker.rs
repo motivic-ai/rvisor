@@ -4,6 +4,8 @@
 //! with independent per-item replies, fencing, cancellation tombstones,
 //! termination routing, drain handling, and exit outbox delivery.
 
+mod exec;
+
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::env;
@@ -816,6 +818,7 @@ pub struct WorkerShared {
     shutdown_cv: Condvar,
     shutdown: AtomicBool,
     in_flight_snapshots: AtomicUsize,
+    in_flight_execs: AtomicUsize,
     next_corr_id: AtomicU64,
     next_snapshot_id: AtomicU64,
 }
@@ -1049,6 +1052,7 @@ impl WorkerShared {
             shutdown_cv: Condvar::new(),
             shutdown: AtomicBool::new(false),
             in_flight_snapshots: AtomicUsize::new(0),
+            in_flight_execs: AtomicUsize::new(0),
             next_corr_id: AtomicU64::new(1),
             next_snapshot_id: AtomicU64::new(1),
         }))
@@ -2313,6 +2317,7 @@ pub fn run(mut config: WorkerConfig) -> io::Result<()> {
         shutdown_cv: Condvar::new(),
         shutdown: AtomicBool::new(false),
         in_flight_snapshots: AtomicUsize::new(0),
+        in_flight_execs: AtomicUsize::new(0),
         next_corr_id: AtomicU64::new(1_000_000),
         next_snapshot_id: AtomicU64::new(1),
     });
@@ -2665,7 +2670,7 @@ fn run_connection_loop(
 
         let (hdr, msg) = frame;
         // An inbound `--listen` peer may deliver only what the API sends there: direct
-        // terminate, snapshot, and console requests (all gated by `peer_auth`: HMAC-SHA256 when
+        // terminate, snapshot, exec, and console requests (all gated by `peer_auth`: HMAC-SHA256 when
         // `--peer-key-file` is set, loopback-only otherwise; issue #419). Everything else arrives
         // on the outbound control-plane session the worker opened itself.
         if is_inbound_peer
@@ -2677,11 +2682,28 @@ fn run_connection_loop(
                     | WorkerMessage::AuthenticatedSnapshotRequest(_)
                     | WorkerMessage::ConsoleAttachRequest(_)
                     | WorkerMessage::ConsoleReadRequest(_)
+                    | WorkerMessage::ExecRequest(_)
             )
         {
             continue;
         }
+        let exec_authorized = is_inbound_peer
+            && matches!(msg, WorkerMessage::ExecRequest(_))
+            && shared.inbound_peer_authorized(&stream, &msg);
         match msg {
+            WorkerMessage::ExecRequest(req) if is_inbound_peer => {
+                let job_id = req.job_id;
+                let response = rvisor_protocol::WorkerExecResponse {
+                    job_id,
+                    result: exec::run(&shared, req, exec_authorized),
+                };
+                return crate::wire::write_worker_frame_with_version(
+                    &mut stream,
+                    rvisor_protocol::EXEC_PROTOCOL_VERSION,
+                    &WorkerMessage::ExecResponse(response),
+                    hdr.correlation_id,
+                );
+            }
             WorkerMessage::SpawnBatch(batch) => {
                 if let Err(err) = handle_spawn_batch(&shared, &writer, hdr.correlation_id, batch) {
                     eprintln!("rvisor-worker: journal persistence error during SpawnBatch: {err}");
@@ -5045,6 +5067,7 @@ mod tests {
             shutdown_cv: Condvar::new(),
             shutdown: AtomicBool::new(false),
             in_flight_snapshots: AtomicUsize::new(0),
+            in_flight_execs: AtomicUsize::new(0),
             next_corr_id: AtomicU64::new(1),
             next_snapshot_id: AtomicU64::new(1),
         })

@@ -18,8 +18,9 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use rvisor_protocol::{
-    ExitRecord, FrameHeader, WardenControlMessage, WardenSnapshot, WardenSnapshotCommitted,
-    WardenStartColdBoot, WardenStartFromManifest, WardenStatus, WardenTerminate,
+    ExitRecord, FrameHeader, WardenControlMessage, WardenExec, WardenExecResult, WardenSnapshot,
+    WardenSnapshotCommitted, WardenStartColdBoot, WardenStartFromManifest, WardenStatus,
+    WardenTerminate,
 };
 
 use crate::error::{ControlError, FrameError, error_codes};
@@ -67,6 +68,12 @@ pub enum ControlCommand {
     Terminate(WardenTerminate),
     /// Restore or clone the sandbox from a snapshot manifest and lease fence.
     StartFromManifest(WardenStartFromManifest),
+    /// Run a new program in the active guest and reply on the requesting connection.
+    Exec {
+        request: WardenExec,
+        client_id: u64,
+        correlation_id: u64,
+    },
     /// Take a live snapshot; answer with [`ControlHandle::notify_snapshot_result`].
     Snapshot {
         request: WardenSnapshot,
@@ -196,6 +203,31 @@ impl ControlHandle {
             state.clients.get(&client_id).map(|e| Arc::clone(&e.conn))
         };
         if let Some(conn) = conn {
+            let _ = conn.send_frame(&frame);
+        }
+        Ok(())
+    }
+
+    /// Deliver the guest command's result exclusively to its originating connection.
+    pub fn notify_exec_result(
+        &self,
+        client_id: u64,
+        correlation_id: u64,
+        result: WardenExecResult,
+    ) -> Result<(), ControlError> {
+        let conn = self
+            .shared
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clients
+            .get(&client_id)
+            .map(|e| Arc::clone(&e.conn));
+        if let Some(conn) = conn {
+            let frame = WardenControlMessage::ExecResult(result).encode_frame_with_version(
+                rvisor_protocol::EXEC_PROTOCOL_VERSION,
+                correlation_id,
+            )?;
             let _ = conn.send_frame(&frame);
         }
         Ok(())
@@ -829,6 +861,29 @@ fn handle_client_message(
             conn,
             shared,
         ),
+        WardenControlMessage::Exec(request) => {
+            let state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            if matches!(state.lifecycle, LifecycleState::Running)
+                && let Some(tx) = &state.cmd_tx
+                && tx
+                    .send(ControlCommand::Exec {
+                        request,
+                        client_id,
+                        correlation_id: corr_id,
+                    })
+                    .is_ok()
+            {
+                true
+            } else {
+                drop(state);
+                conn.send_error(
+                    corr_id,
+                    error_codes::INVALID_STATE,
+                    "exec requires a running sandbox",
+                )
+                .is_ok()
+            }
+        }
         WardenControlMessage::Snapshot(request) => {
             let err_msg: Option<&'static str> = {
                 let state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -946,7 +1001,8 @@ fn handle_client_message(
             }
             true
         }
-        WardenControlMessage::HelloAck { .. }
+        WardenControlMessage::ExecResult(_)
+        | WardenControlMessage::HelloAck { .. }
         | WardenControlMessage::RenewLeaseAck
         | WardenControlMessage::SnapshotCommitted(_)
         | WardenControlMessage::Ready

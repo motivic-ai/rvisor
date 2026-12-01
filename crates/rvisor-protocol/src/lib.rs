@@ -9,6 +9,7 @@
 
 pub mod console;
 pub mod constraints;
+pub mod exec;
 pub mod ids;
 pub mod peer_auth;
 pub mod records;
@@ -23,6 +24,9 @@ pub use constraints::{
     X_RVISOR_BINARY_VERSION_HEADER, from_f32_score, validate_region_name, vcpus_f32_to_millis,
 };
 
+pub use exec::{
+    MAX_EXEC_OUTPUT_BYTES, WardenExec, WardenExecResult, WorkerExecRequest, WorkerExecResponse,
+};
 pub use ids::{
     Attempt, BlobClass, BlobId, BlobTag, CRON_FIRING_ID_DOMAIN, Digest, HashAlgorithm,
     JOB_ID_LOCAL_SHARD_BITS, JOB_ID_LOCAL_SHARD_MASK, JOB_ID_REGION_BITS, JobId, LeaderTerm,
@@ -109,6 +113,9 @@ pub const SPAWN_TENANT_PROTOCOL_VERSION: u16 = 3;
 /// First version that carries the console messages ([`ConsoleAttachRequest`],
 /// [`WardenControlMessage::ConsoleResize`], and the rest).
 pub const CONSOLE_PROTOCOL_VERSION: u16 = 3;
+
+/// Feature-specific messages on dedicated exec connections. Older peers close the connection.
+pub const EXEC_PROTOCOL_VERSION: u16 = 3;
 
 /// Oldest wire protocol version accepted by this build (supports `N` and `N - 1`).
 pub const MIN_SUPPORTED_PROTOCOL_VERSION: u16 = 1;

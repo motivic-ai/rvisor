@@ -11,7 +11,7 @@ use crate::error::{ControlError, FrameError};
 ///
 /// Covers all control messages and bounds per-frame allocations against oversized
 /// or malformed headers.
-pub const DEFAULT_MAX_FRAME_PAYLOAD_LEN: usize = 64 * 1024;
+pub const DEFAULT_MAX_FRAME_PAYLOAD_LEN: usize = 2 * rvisor_protocol::MAX_EXEC_OUTPUT_BYTES + 64;
 
 /// Encode and write one framed [`WardenControlMessage`] to `writer`, preserving `correlation_id`.
 pub fn write_frame<W: Write>(

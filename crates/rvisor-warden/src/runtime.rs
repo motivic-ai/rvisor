@@ -274,6 +274,7 @@ const DEFAULT_LEASE_WATCHDOG_POLL: Duration = Duration::from_millis(50);
 /// and guaranteed leak-free kernel + platform stub teardown on normal exit, signal
 /// exit, termination, lease fence expiry, or unexpected drop.
 pub struct RunningSandbox {
+    pub(crate) executor: crate::exec::GuestExecutor,
     quiescence: Arc<QuiescenceDomain>,
     guestfs: Arc<GuestFs>,
     cgroup_controller: Option<Arc<CgroupController>>,
@@ -783,6 +784,7 @@ impl RunningSandbox {
             fs,
             guest_cpu,
             recorded_guest_cpu,
+            boot.envp,
             setup_thread,
             as_handle,
             1,
@@ -1227,6 +1229,19 @@ impl RunningSandbox {
             )
         };
 
+        let exec_env = if let Some(root) = restored
+            .manifest
+            .fs_roots
+            .iter()
+            .find(|r| r.fs_kind == crate::exec::EXEC_ENV_KIND)
+        {
+            let bytes = store
+                .get_verified(&root.root_blob)
+                .map_err(SnapshotError::from)?;
+            bytes.split(|c| *c == 0).map(<[u8]>::to_vec).collect()
+        } else {
+            Vec::new()
+        };
         // 2. Load optional `/proc` metadata and `console_fds_v1` blobs from `manifest.fs_roots`.
         let proc_meta = match restored
             .manifest
@@ -1413,6 +1428,7 @@ impl RunningSandbox {
             fs,
             guest_cpu,
             sandbox_guest_cpu,
+            exec_env,
             setup_thread,
             as_handle,
             as_raw_id,
@@ -1443,6 +1459,7 @@ impl RunningSandbox {
         fs: SandboxFs,
         guest_cpu: rvisor_kernel_arch::CpuFeatures,
         recorded_guest_cpu: Option<GuestCpuFeatures>,
+        exec_env: Vec<Vec<u8>>,
         mut setup_thread: RegisteredThread,
         as_handle: Handle<AddressSpace>,
         as_raw_id: u64,
@@ -1768,6 +1785,13 @@ impl RunningSandbox {
         };
 
         drop(platform);
+        let saved_exec_env = exec_env.join(&0u8);
+        let executor = crate::exec::GuestExecutor::new(
+            runner_kernel_weak.clone(),
+            Arc::clone(&quiescence),
+            Arc::clone(&teardown_gate),
+            exec_env,
+        );
         let live_snapshot: Arc<dyn LiveSnapshotOps> = Arc::new(LiveSnapshotState {
             tasks: Arc::clone(&tasks),
             quiescence: Arc::clone(&quiescence),
@@ -1784,9 +1808,11 @@ impl RunningSandbox {
             profile_recorder,
             backings,
             fs_guard,
+            exec_env: saved_exec_env,
             guest_cpu: recorded_guest_cpu,
         });
         let mut sandbox = Self {
+            executor,
             quiescence,
             guestfs,
             cgroup_controller,
@@ -1810,6 +1836,11 @@ impl RunningSandbox {
             sandbox.attach_lease_guardian(guardian)?;
         }
         Ok(sandbox)
+    }
+
+    /// Execute a separate guest process in this sandbox and collect both output streams.
+    pub fn exec(&self, request: rvisor_protocol::WardenExec) -> rvisor_protocol::WardenExecResult {
+        self.executor.exec(request)
     }
 
     /// Set the window size of the sandbox's terminal (`SandboxFsConfig::tty`); its
