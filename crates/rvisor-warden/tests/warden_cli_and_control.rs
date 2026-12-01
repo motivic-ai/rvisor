@@ -804,7 +804,7 @@ fn blob_and_rvim_resolution_supports_data_and_image_index_specs() {
         options: Default::default(),
     };
     let (raw_spec_id, _) = store.put_cold_boot_spec(&raw_spec).unwrap();
-    let resolved_raw = resolve_cold_boot_from_store(&store, &raw_spec_id).unwrap();
+    let (resolved_raw, _) = resolve_cold_boot_from_store(&store, &raw_spec_id).unwrap();
     assert_eq!(resolved_raw.elf_bytes, elf);
     assert_eq!(
         resolved_raw.argv,
@@ -836,7 +836,7 @@ fn blob_and_rvim_resolution_supports_data_and_image_index_specs() {
         options: Default::default(),
     };
     let (img_spec_id, _) = store.put_cold_boot_spec(&img_spec).unwrap();
-    let resolved_img = resolve_cold_boot_from_store(&store, &img_spec_id).unwrap();
+    let (resolved_img, _) = resolve_cold_boot_from_store(&store, &img_spec_id).unwrap();
     assert!(resolved_img.elf_bytes.is_empty());
     assert!(resolved_img.rootfs.is_some());
     assert_eq!(
