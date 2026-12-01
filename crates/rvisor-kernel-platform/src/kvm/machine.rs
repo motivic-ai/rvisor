@@ -1,7 +1,5 @@
 //! Instruction-set-neutral KVM machine, vCPU runner, and exit types.
 
-#![cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
-
 use core::ffi::c_long;
 use core::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
