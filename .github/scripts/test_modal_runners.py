@@ -92,6 +92,61 @@ class ModalPilot(unittest.TestCase):
         self.assertEqual(live.deliver.call_args.args[1:3],("passed","checked coverage"))
         self.assertEqual(api.call_count,4)  # the job at 0, 21 and 50 simulated seconds, then the runner
 
+    def decide(self, offers, assigned_at="2026-12-01T20:00:00Z", published=None):
+        # One job whose shard decision meets `offers`; the coordinator first sees it five seconds after its assignment.
+        sb, live, pool, now = Mock(), Mock(), Mock(), [5.0]
+        sb.poll.return_value = None
+        sb.exec.return_value.wait.return_value = 0
+        live.offer.side_effect = offers
+        live.publish_offer.side_effect = published
+        live.claim.return_value = False
+        running = {"status": "in_progress", "runner_id": 22, "started_at": assigned_at}
+
+        def api(path, *args, **kwargs):
+            released = any(call.args[:2] == ("touch", "/run/rvisor-ci/assigned") for call in sb.exec.call_args_list)
+            return None if "/runners/" in path else {"status": "completed"} if released else running
+
+        with patch.dict(sys.modules, {"live_shards": live, "shard_bench": Mock()}), \
+             patch.object(runners, "ThreadPoolExecutor", return_value=pool), \
+             patch.object(runners, "register", return_value={"runner": {"id": 22}, "encoded_jit_config": "single"}), \
+             patch.object(runners, "gh", api), patch.object(runners, "vm", return_value=sb), \
+             patch.object(runners.modal.Image, "from_id"), patch("builtins.print") as said, \
+             patch.multiple("time", sleep=lambda seconds: now.__setitem__(0, now[0] + seconds), monotonic=lambda: now[0],
+                            time=lambda: 1_796_155_200 + now[0]):
+            runners.provision("org/repo", None, {"arm64": {"filesystem": "im-fs"}}, self.jobs[0],
+                              "arm64", self.jobs[0]["labels"][0], shards=True)
+        return live, [call.args[0] for call in said.call_args_list]
+
+    def test_a_shard_decision_not_made_a_minute_after_the_assignment_gives_way_to_the_native_path(self):
+        slow = runners.GitHubUnavailable("GitHub timed out")
+        live, said = self.decide([slow] * 100 + [("1" * 40, b"workflow")])
+        # Tried at 5, 7, ... 59 and 61 seconds after the assignment; the gate in the VM holds the worker for 120.
+        self.assertEqual(live.offer.call_count, 29)
+        self.assertEqual(sum("retrying shard preflight" in line for line in said), 28)
+        self.assertIn("Job 81: native workflow, no shard decision in time: GitHub timed out", said)
+        self.assertIn("Job 81: released 61 s after assignment", said)
+        live.publish_offer.assert_not_called()
+        live.claim.assert_not_called()
+
+    def test_an_offer_that_could_not_be_published_in_time_is_not_acted_on(self):
+        live, said = self.decide([("1" * 40, b"workflow")] * 100, published=modal.exception.TimeoutError("no reply"))
+        self.assertIn("Job 81: native workflow, no shard decision in time: no reply", said)
+        self.assertIn("Job 81: released 61 s after assignment", said)
+        live.claim.assert_not_called()
+
+    def test_a_shard_decision_that_is_only_briefly_late_is_still_taken(self):
+        live, said = self.decide([runners.GitHubUnavailable("GitHub timed out"), ("1" * 40, b"workflow")])
+        self.assertEqual(live.offer.call_count, 2)
+        live.publish_offer.assert_called_once()
+        self.assertIn("Job 81: released 7 s after assignment", said)
+        self.assertFalse(any("native workflow" in line for line in said))
+        self.assertTrue(live.claim.called)
+
+    def test_an_assignment_of_unknown_age_is_not_held_for_a_late_shard_decision(self):
+        live, said = self.decide([runners.GitHubUnavailable("GitHub timed out"), ("1" * 40, b"workflow")], assigned_at=None)
+        self.assertEqual(live.offer.call_count, 1)
+        self.assertIn("Job 81: native workflow, no shard decision in time: GitHub timed out", said)
+
     def test_a_vm_that_exits_is_looked_up_at_once_inside_the_twenty_seconds(self):
         sandbox = Mock()
         sandbox.poll.side_effect = [None, 137]

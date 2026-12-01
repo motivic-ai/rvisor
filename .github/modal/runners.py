@@ -145,6 +145,9 @@ ps -eo rss=,etimes=,comm= --sort=-rss | head -n 8
 
 
 LAST_WORDS_LIMIT = 25
+# The gate in the VM holds the worker for 120 s. A shard decision not made this long after the
+# assignment is given up, so that one more GitHub call (30 s) and the release still fit.
+RELEASE_LIMIT = 60
 
 
 def last_words(sb):
@@ -239,29 +242,37 @@ def provision(repo, app, images, job, arch, label, use_memory=False, shards=Fals
                     if shards and isinstance(images.get(arch), dict):
                         import live_shards
                         from shard_bench import OwnedGuests
-                        try:
-                            interrupted = (job["status"] == "in_progress" and sb.exec(
-                                "sh", "-c", 'test "$(readlink "$1/gate/owner")" = restored && ! test -f "$1/result"',
-                                "sh", live_shards.STATE).wait() == 0)
-                            if interrupted:
-                                response = ("native", "Shard supervisor restarted during this job")
-                            elif proposal := live_shards.offer(repo, job, gh):
-                                candidate, workflow = proposal
-                                if not live_shards.publish_offer(sb, candidate):
-                                    candidate = None
-                        except transient as error:
-                            print(f"Job {job['id']}: retrying shard preflight: {error}", flush=True)
-                            time.sleep(2)
-                            continue
-                        except Exception as error:
-                            candidate = None
-                            print(f"Job {job['id']}: native workflow after shard preflight: {error}", flush=True)
+                        give_up = time.monotonic() + RELEASE_LIMIT - waited(current, time.time(), "started_at")
+                        while True:
+                            try:
+                                interrupted = (job["status"] == "in_progress" and sb.exec(
+                                    "sh", "-c", 'test "$(readlink "$1/gate/owner")" = restored && ! test -f "$1/result"',
+                                    "sh", live_shards.STATE).wait() == 0)
+                                if interrupted:
+                                    response = ("native", "Shard supervisor restarted during this job")
+                                elif proposal := live_shards.offer(repo, job, gh):
+                                    candidate, workflow = proposal
+                                    if not live_shards.publish_offer(sb, candidate):
+                                        candidate = None
+                            except transient as error:
+                                if time.monotonic() < give_up:
+                                    print(f"Job {job['id']}: retrying shard preflight: {error}", flush=True)
+                                    time.sleep(2)
+                                    continue
+                                candidate = None
+                                print(f"Job {job['id']}: native workflow, no shard decision in time: {error}", flush=True)
+                            except Exception as error:
+                                candidate = None
+                                print(f"Job {job['id']}: native workflow after shard preflight: {error}", flush=True)
+                            break
                         if candidate:
                             owned = OwnedGuests()
                             worker = ThreadPoolExecutor(max_workers=1)
                     if sb.exec("touch", "/run/rvisor-ci/assigned").wait():
                         raise RuntimeError(f"could not release job {job['id']}")
                     assigned = True
+                    print(f"Job {job['id']}: released {max(0.0, waited(current, time.time(), 'started_at')):.0f} s "
+                          "after assignment", flush=True)
                 elif time.monotonic() - started > 150:
                     raise RuntimeError(f"runner did not receive job {job['id']}")
             try:
@@ -399,10 +410,10 @@ def queued(repo, run_id, workflow_id, seen=None):
     return jobs, runs[0]["conclusion"] if run_id and runs[0]["status"] == "completed" else None
 
 
-def waited(job, now):
-    # Seconds since GitHub created the job. A job without a time has waited longest.
+def waited(job, now, since="created_at"):
+    # Seconds since GitHub created the job, or gave it to its runner. A job without the time has waited longest.
     try:
-        return now - calendar.timegm(time.strptime(job["created_at"], "%Y-%m-%dT%H:%M:%SZ"))
+        return now - calendar.timegm(time.strptime(job[since], "%Y-%m-%dT%H:%M:%SZ"))
     except (KeyError, TypeError, ValueError):
         return math.inf
 
