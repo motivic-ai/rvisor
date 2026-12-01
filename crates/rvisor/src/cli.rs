@@ -4806,6 +4806,9 @@ fn parse_local_opts(
             "--exit-on-stdin-eof" => {
                 opts.exit_on_stdin_eof = true;
             }
+            "--data-relay" => {
+                opts.data_relay = true;
+            }
             "--net" => {
                 explicit_net = true;
                 opts.net = true;
@@ -4884,7 +4887,7 @@ fn parse_local_opts(
             "worker networking flags (`--net`, `--egress-uplink*`, `--net-tenant`, `--net-egress-block`) require `--worker real` and are not supported with `--worker null` or `--mode sim`",
         ));
     }
-    opts.validate_net_options().map_err(CliExit::usage)?;
+    opts.validate().map_err(CliExit::usage)?;
 
     if let Some(ref path) = opts.api_key_file {
         if opts.api_key.is_some() {
@@ -5342,7 +5345,7 @@ fn print_subcommand_help(cmd: &str) {
              \x20 --listen <IP|IP:PORT>        API client-facing address (default: 127.0.0.1:0); everything else stays on loopback\n\
              \x20 --bind-host <IP>             API bind address (default: 127.0.0.1)\n\
              \x20 --port <0|PORT>              API listen port (default: 0 ephemeral)\n\
-             \x20 --env-file <PATH>            Write RVISOR_API_URL=... (and RVISOR_RPC_URL / RVISOR_DATA_URL) atomically to PATH\n\
+             \x20 --env-file <PATH>            Write RVISOR_API_URL=... (and RVISOR_RPC_URL / RVISOR_DATA_URL / RVISOR_DATA_WORKER_SOCKET) atomically to PATH\n\
              \x20 --addr-file <PATH>           Write <host:port> atomically to PATH\n\
              \x20 --state-dir <DIR>            Persistent state directory (default: fresh temp dir)\n\
              \x20 --bin-dir <DIR>              Directory containing real rvisor binaries\n\
@@ -5365,6 +5368,7 @@ fn print_subcommand_help(cmd: &str) {
              \x20 --egress-uplink-deny <CIDR>  CIDR denied by host egress uplink (repeatable; requires --egress-uplink host)\n\
              \x20 --net-tenant <U64>           Default network tenant ID forwarded to rvisor-worker --net-tenant\n\
              \x20 --net-egress-block <IP:P:N>  Egress port block forwarded to rvisor-worker --net-egress-block (repeatable)\n\
+             \x20 --data-relay                 Run local `rvisor-worker --personality data` relay and wire workers with --data-worker-socket (requires --worker real)\n\
              \x20 --exit-on-stdin-eof          Exit cleanly when stdin reaches EOF\n\
              \x20 --json                       Emit JSON output (for `local smoke`)"
         ),
@@ -5526,12 +5530,40 @@ mod tests {
             &["--mode", "sim", "--net"],
             &["--mode", "sim", "--egress-uplink", "host"],
             &["--mode", "sim", "--egress-uplink-allow", "1.2.3.4/32"],
+            &["--mode", "sim", "--data-relay"],
+            &["--worker", "null", "--data-relay"],
+            &["--mode", "real", "--worker", "null", "--data-relay"],
         ];
         for bad in cases {
             let err = parse_local_opts(&mut global, &s(bad), "local up")
                 .expect_err(&format!("expected usage error for {bad:?}"));
             assert_eq!(err.code, EXIT_USAGE, "bad args: {bad:?}");
         }
+    }
+
+    #[test]
+    fn parse_local_data_relay_flag_defaults_false_and_enables_on_real() {
+        let mut global = GlobalOpts::default();
+        let default_opts = parse_local_opts(&mut global, &s(&[]), "local up")
+            .unwrap()
+            .unwrap();
+        assert!(!default_opts.data_relay);
+
+        let auto_relay = parse_local_opts(&mut global, &s(&["--data-relay"]), "local up")
+            .unwrap()
+            .unwrap();
+        assert!(auto_relay.data_relay);
+
+        let real_relay = parse_local_opts(
+            &mut global,
+            &s(&["--mode", "real", "--worker", "real", "--data-relay"]),
+            "local up",
+        )
+        .unwrap()
+        .unwrap();
+        assert!(real_relay.data_relay);
+        assert_eq!(real_relay.mode, LocalMode::Real);
+        assert_eq!(real_relay.worker, WorkerKind::Warden);
     }
 
     #[test]
