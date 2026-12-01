@@ -25,6 +25,7 @@ use rvisor_infra_edge::api_client::{
 use rvisor_infra_edge::blackout::{DEFAULT_DATA_PREFIX_48, derive_sandbox_ipv6};
 use rvisor_infra_edge::proxy_tier::{IngressDirectory, IngressResolveError, RequestContext};
 use rvisor_protocol::JobId;
+use rvisor_worker_switch::AddressConfig;
 
 // ===========================================================================
 // Shared Mock HTTP API Server (port 0, wake-on-drop RAII guard)
@@ -184,8 +185,40 @@ fn replica_pool_lookup_json(
 }
 
 // ===========================================================================
-// Parser & Cache-Isolation Tests (cross-platform)
+// Parser, Derivation & Cache-Isolation Tests (cross-platform)
 // ===========================================================================
+
+#[test]
+fn switch_and_edge_sandbox_ipv6_derivation_match() {
+    let default_cfg = AddressConfig::default();
+    assert_eq!(default_cfg.private_prefix, DEFAULT_DATA_PREFIX_48);
+
+    let custom_prefix: [u8; 6] = [0xfd, 0x00, 0x72, 0x76, 0x00, 0x99];
+    let custom_cfg = AddressConfig {
+        private_prefix: custom_prefix,
+        ..AddressConfig::default()
+    };
+
+    let job_ids = [
+        JobId::new(0, 0),
+        JobId::new(u16::MAX, u64::MAX),
+        JobId::new(1, 888),
+        JobId::new(42, 0x0123_4567_89ab_cdef),
+    ];
+
+    for id in job_ids {
+        assert_eq!(
+            default_cfg.sandbox_ipv6(id),
+            derive_sandbox_ipv6(DEFAULT_DATA_PREFIX_48, id),
+            "default prefix derivation mismatch for {id:?}"
+        );
+        assert_eq!(
+            custom_cfg.sandbox_ipv6(id),
+            derive_sandbox_ipv6(custom_prefix, id),
+            "custom prefix derivation mismatch for {id:?}"
+        );
+    }
+}
 
 #[test]
 fn port_member_accepted_and_address_derived_from_default_and_custom_prefix() {
@@ -364,6 +397,10 @@ fn invalid_replica_members_rejected_and_not_cached_as_routable() {
             r#"{"job_id": "1:10", "port": 65536, "state": "ready"}"#,
         ),
         (
+            "port-u64-overflow.apps.rvisor.test",
+            r#"{"job_id": "1:10", "port": 18446744073709551616, "state": "ready"}"#,
+        ),
+        (
             "port-string.apps.rvisor.test",
             r#"{"job_id": "1:10", "port": "8080", "state": "ready"}"#,
         ),
@@ -372,12 +409,28 @@ fn invalid_replica_members_rejected_and_not_cached_as_routable() {
             r#"{"job_id": "1:10", "port": -1, "state": "ready"}"#,
         ),
         (
+            "port-neg-zero.apps.rvisor.test",
+            r#"{"job_id": "1:10", "port": -0, "state": "ready"}"#,
+        ),
+        (
             "port-float.apps.rvisor.test",
             r#"{"job_id": "1:10", "port": 80.5, "state": "ready"}"#,
         ),
         (
+            "port-float-integral.apps.rvisor.test",
+            r#"{"job_id": "1:10", "port": 80.0, "state": "ready"}"#,
+        ),
+        (
+            "port-sci-integral.apps.rvisor.test",
+            r#"{"job_id": "1:10", "port": 8e1, "state": "ready"}"#,
+        ),
+        (
             "port-bool.apps.rvisor.test",
             r#"{"job_id": "1:10", "port": true, "state": "ready"}"#,
+        ),
+        (
+            "endpoint-non-string.apps.rvisor.test",
+            r#"{"job_id": "1:10", "endpoint": 12345, "state": "ready"}"#,
         ),
         (
             "both-null.apps.rvisor.test",
@@ -437,6 +490,80 @@ fn invalid_replica_members_rejected_and_not_cached_as_routable() {
         dir.get_service_pool("svc-bad").is_none(),
         "no ServicePool may be created for malformed member lookups"
     );
+}
+
+#[test]
+fn explicit_null_absent_member_fields_accepted() {
+    let port_job = JobId::new(1, 77);
+    let endpoint_job = JobId::new(1, 78);
+    let expected_derived =
+        SocketAddr::from((derive_sandbox_ipv6(DEFAULT_DATA_PREFIX_48, port_job), 8080));
+    let expected_literal: SocketAddr = "127.0.0.1:18080".parse().unwrap();
+
+    let server = MockApiServer::start(Arc::new(move |req| {
+        let host = req.query_param("host").expect("host query param");
+        let (service_id, replicas) = match host.as_str() {
+            "null-endpoint-port.apps.rvisor.test" => (
+                "svc-null-endpoint",
+                r#"{"job_id": "1:77", "endpoint": null, "port": 8080, "state": "ready"}"#,
+            ),
+            "endpoint-null-port.apps.rvisor.test" => (
+                "svc-null-port",
+                r#"{"job_id": "1:78", "endpoint": "127.0.0.1:18080", "port": null, "state": "ready"}"#,
+            ),
+            _ => return MockHttpResponse::json(404, "Not Found", r#"{"error":"not_found"}"#),
+        };
+        MockHttpResponse::json(
+            200,
+            "OK",
+            replica_pool_lookup_json(&host, service_id, 42, 700, 13, replicas),
+        )
+    }));
+
+    let dir = ApiIngressDirectory::new(ApiIngressDirectoryConfig::new(ApiClientConfig::new(
+        server.addr(),
+    )));
+    let ctx = RequestContext::from_client_addr("127.0.0.1:40000".parse().unwrap());
+
+    let port_resolved = dir
+        .resolve_hostname("null-endpoint-port.apps.rvisor.test")
+        .expect("explicit null endpoint with valid port must be accepted");
+    assert_eq!(
+        port_resolved.pool.acquire_replica(&ctx).unwrap().addr(),
+        expected_derived
+    );
+    match dir
+        .cached_lookup("null-endpoint-port.apps.rvisor.test")
+        .expect("cached null-endpoint lookup")
+        .target
+    {
+        ApiIngressTarget::ReplicaPool(pool) => {
+            assert_eq!(pool.replicas.len(), 1);
+            assert_eq!(pool.replicas[0].job_id, port_job);
+            assert_eq!(pool.replicas[0].endpoint, expected_derived);
+        }
+        other => panic!("expected replica_pool, got {other:?}"),
+    }
+
+    let ep_resolved = dir
+        .resolve_hostname("endpoint-null-port.apps.rvisor.test")
+        .expect("valid endpoint with explicit null port must be accepted");
+    assert_eq!(
+        ep_resolved.pool.acquire_replica(&ctx).unwrap().addr(),
+        expected_literal
+    );
+    match dir
+        .cached_lookup("endpoint-null-port.apps.rvisor.test")
+        .expect("cached null-port lookup")
+        .target
+    {
+        ApiIngressTarget::ReplicaPool(pool) => {
+            assert_eq!(pool.replicas.len(), 1);
+            assert_eq!(pool.replicas[0].job_id, endpoint_job);
+            assert_eq!(pool.replicas[0].endpoint, expected_literal);
+        }
+        other => panic!("expected replica_pool, got {other:?}"),
+    }
 }
 
 // ===========================================================================
@@ -1156,7 +1283,7 @@ mod linux_e2e {
                     other => panic!("expected replica_pool, got {other:?}"),
                 }
 
-                // 7. Second request: reuses the keep-alive upstream connection (or reopens cleanly).
+                // 7. Second request: reuses the keep-alive upstream connection.
                 let (status_2, body_2) = send_http1_get(router_addr, SERVICE_HOST, "/second");
                 assert_eq!(status_2, 200, "second request failed: body={body_2:?}");
                 assert_eq!(body_2, "sandbox-ok:/second");
@@ -1164,9 +1291,9 @@ mod linux_e2e {
                 let _ = router.drain_and_shutdown(Duration::from_secs(5));
                 let (requests_served, conns_accepted) = sandbox_thread.join();
                 assert_eq!(requests_served, 2, "sandbox must have served both requests");
-                assert!(
-                    conns_accepted >= 1,
-                    "sandbox must have accepted at least one TCP connection"
+                assert_eq!(
+                    conns_accepted, 1,
+                    "sandbox must have reused the single keep-alive upstream TCP connection"
                 );
 
                 // 8. Verify edge, TUN, switch, and egress-sink counters.
