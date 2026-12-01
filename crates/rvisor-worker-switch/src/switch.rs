@@ -6,6 +6,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
+use std::os::fd::BorrowedFd;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -497,6 +498,7 @@ struct LocalSandbox {
 }
 
 struct MovingOutEntry {
+    tenant_id: TenantId,
     network_id: u64,
     mesh_ids: MeshSet,
     target_worker_id: WorkerId,
@@ -1104,12 +1106,14 @@ impl Switch {
             let exported =
                 sb.policy_engine
                     .export_state(sb.job_id, sb.tenant_id, sb.network_id, now);
+            let tenant_id = sb.tenant_id;
             let net_id = sb.network_id;
             let mesh_ids = sb.mesh_ids;
 
             st.moving_out.insert(
                 job_id,
                 MovingOutEntry {
+                    tenant_id,
                     network_id: net_id,
                     mesh_ids,
                     target_worker_id,
@@ -1126,6 +1130,7 @@ impl Switch {
                     worker_addr: target_addr,
                     region_id: target_region_id,
                     epoch: new_epoch,
+                    tenant_id,
                     network_id: net_id,
                     mesh_ids,
                 },
@@ -1710,22 +1715,22 @@ impl Switch {
         }
     }
 
-    fn resolve_sandbox_network(&self, id: JobId, now: u64) -> Option<(u64, MeshSet)> {
+    fn resolve_sandbox_network(&self, id: JobId, now: u64) -> Option<(TenantId, u64, MeshSet)> {
         {
             let st = self.state.lock().unwrap();
             if let Some(sb) = st.sandboxes.get(&id) {
-                return Some((sb.network_id, sb.mesh_ids));
+                return Some((sb.tenant_id, sb.network_id, sb.mesh_ids));
             }
             if let Some(m) = st.moving_out.get(&id) {
-                return Some((m.network_id, m.mesh_ids));
+                return Some((m.tenant_id, m.network_id, m.mesh_ids));
             }
             if let Some(cached) = st.location_cache.get(id, now) {
-                return Some((cached.network_id, cached.mesh_ids));
+                return Some((cached.tenant_id, cached.network_id, cached.mesh_ids));
             }
         }
         if let Some(loc) = self.locations.lookup(id) {
             self.state.lock().unwrap().location_cache.upsert(loc, now);
-            return Some((loc.network_id, loc.mesh_ids));
+            return Some((loc.tenant_id, loc.network_id, loc.mesh_ids));
         }
         None
     }
@@ -1757,22 +1762,28 @@ impl Switch {
 
         let decision = {
             let mut st = self.state.lock().unwrap();
-            let check_peer =
-                |peer_net: u64, peer_meshes: &MeshSet, st: &SwitchState| -> PeerAccess {
-                    if src_network == peer_net {
-                        return PeerAccess::Direct;
-                    }
-                    let Some(src) = st.sandboxes.get(&src_id) else {
-                        return PeerAccess::Denied;
-                    };
-                    if src.policy_engine.policy.allows_cross_network(peer_net) {
-                        return PeerAccess::Direct;
-                    }
-                    match src.mesh_ids.first_shared(peer_meshes) {
-                        Some(mesh_id) => PeerAccess::Mesh(mesh_id),
-                        None => PeerAccess::Denied,
-                    }
+            let check_peer = |peer_tenant: TenantId,
+                              peer_net: u64,
+                              peer_meshes: &MeshSet,
+                              st: &SwitchState|
+             -> PeerAccess {
+                if src_network == peer_net {
+                    return PeerAccess::Direct;
+                }
+                let Some(src) = st.sandboxes.get(&src_id) else {
+                    return PeerAccess::Denied;
                 };
+                if src.policy_engine.policy.allows_cross_network(peer_net) {
+                    return PeerAccess::Direct;
+                }
+                if src.tenant_id != peer_tenant {
+                    return PeerAccess::Denied;
+                }
+                match src.mesh_ids.first_shared(peer_meshes) {
+                    Some(mesh_id) => PeerAccess::Mesh(mesh_id),
+                    None => PeerAccess::Denied,
+                }
+            };
 
             // Fast path: destination is a local sandbox on this worker!
             if let Some(dst) = st.sandboxes.get(&dst_id) {
@@ -1780,7 +1791,7 @@ impl Switch {
                 let access = if src_network == dst.network_id {
                     PeerAccess::Direct
                 } else {
-                    check_peer(dst.network_id, &dst.mesh_ids, &st)
+                    check_peer(dst.tenant_id, dst.network_id, &dst.mesh_ids, &st)
                 };
                 if matches!(access, PeerAccess::Denied) {
                     st.stats.cross_tenant_drops += 1;
@@ -1813,7 +1824,7 @@ impl Switch {
                 let access = if src_network == moving.network_id {
                     PeerAccess::Direct
                 } else {
-                    check_peer(moving.network_id, &moving.mesh_ids, &st)
+                    check_peer(moving.tenant_id, moving.network_id, &moving.mesh_ids, &st)
                 };
                 match access {
                     PeerAccess::Denied => {
@@ -1845,7 +1856,7 @@ impl Switch {
                 let access = if src_network == cached.network_id {
                     PeerAccess::Direct
                 } else {
-                    check_peer(cached.network_id, &cached.mesh_ids, &st)
+                    check_peer(cached.tenant_id, cached.network_id, &cached.mesh_ids, &st)
                 };
                 match access {
                     PeerAccess::Denied => {
@@ -1879,7 +1890,7 @@ impl Switch {
                 let access = if src_network == loc.network_id {
                     PeerAccess::Direct
                 } else {
-                    check_peer(loc.network_id, &loc.mesh_ids, &st)
+                    check_peer(loc.tenant_id, loc.network_id, &loc.mesh_ids, &st)
                 };
                 match access {
                     PeerAccess::Denied => {
@@ -2071,6 +2082,9 @@ impl Switch {
     /// Poll the inbound UDP tunnel socket, authenticate/decrypt packets, enforce
     /// destination cross-tenant & epoch & lease checks, handle `Moved` control
     /// frames, buffer move-in traffic, forward stragglers, and coalesce TCP RX via GRO.
+    ///
+    /// For mesh traffic, tenant equality is checked at the source and the destination
+    /// re-validates membership only.
     pub fn poll_tunnel_rx(&self) -> usize {
         self.drain_tunnel_rx().0
     }
@@ -2129,6 +2143,10 @@ impl Switch {
         (received, drained)
     }
 
+    /// Decode and deliver one inbound tunnel datagram.
+    ///
+    /// For mesh traffic, tenant equality is checked at the source and the destination
+    /// re-validates membership only.
     fn process_tunnel_datagram(
         &self,
         datagram: &[u8],
@@ -2445,6 +2463,10 @@ impl Switch {
 
     pub(crate) fn policy_token_key(&self) -> &[u8; 32] {
         &self.config.policy_token_key
+    }
+
+    pub(crate) fn tunnel_handover_socket(&self) -> Option<BorrowedFd<'_>> {
+        self.transport.handover_socket()
     }
 
     pub(crate) fn clock_now_ms(&self) -> u64 {

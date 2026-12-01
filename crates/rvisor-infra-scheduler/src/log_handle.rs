@@ -16,8 +16,8 @@ use rvisor_infra_log::{
     SharedShardLog,
 };
 use rvisor_protocol::{
-    ExitRecord, JobCreateRequest, JobId, LeaderTerm, PlacementEpoch, PlacementRecord, ShardId,
-    WorkerId,
+    BlobId, ExitRecord, JobCreateRequest, JobId, LeaderTerm, PlacementEpoch, PlacementRecord,
+    ShardId, WorkerId,
 };
 
 const REMOTE_RPC_TIMEOUT: Duration = Duration::from_secs(2);
@@ -268,8 +268,19 @@ impl LogHandle {
 
     /// Commit an [`ExitRecord`] under strict `leader_term` fencing.
     pub fn append_exit(&self, leader_term: LeaderTerm, record: ExitRecord) -> ExitAppendResult {
+        self.append_exit_with_result(leader_term, record, None)
+    }
+
+    /// Commit an [`ExitRecord`] together with an optional result blob under strict `leader_term`
+    /// fencing.
+    pub fn append_exit_with_result(
+        &self,
+        leader_term: LeaderTerm,
+        record: ExitRecord,
+        result: Option<BlobId>,
+    ) -> ExitAppendResult {
         match self {
-            Self::Embedded(log) => match log.append_exit(leader_term, record) {
+            Self::Embedded(log) => match log.append_exit_with_result(leader_term, record, result) {
                 Ok(ExitOutcome::Recorded {
                     record,
                     exit_count,
@@ -292,8 +303,9 @@ impl LogHandle {
                 Err(err) => ExitAppendResult::Error(err.to_string()),
             },
             Self::Remote(remote) => {
-                match remote.with_client(&remote.ops_client, |c| c.append_exit(leader_term, record))
-                {
+                match remote.with_client(&remote.ops_client, |c| {
+                    c.append_exit_with_result(leader_term, record, result)
+                }) {
                     Ok(Ok(ExitOutcome::Recorded {
                         record,
                         exit_count,

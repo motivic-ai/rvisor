@@ -13,7 +13,7 @@
 
 use std::collections::HashMap;
 use std::fmt;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::os::fd::{AsFd, BorrowedFd};
 use std::os::unix::net::UnixStream;
 use std::sync::Arc;
@@ -36,13 +36,13 @@ use crate::switch::{
     EgressSink, ImportedSandboxState, MonotonicClock, SandboxRegistration, Switch, SwitchConfig,
     SwitchError,
 };
-use crate::tunnel::TunnelTransport;
+use crate::tunnel::{TunnelTransport, UdpTunnelTransport};
 
 /// Wire magic bytes for switch live-upgrade control messages (`"RVSU"`).
 pub const SWITCH_UPGRADE_MAGIC: [u8; 4] = *b"RVSU";
 
 /// Wire protocol version for switch live-upgrade control messages.
-pub const SWITCH_UPGRADE_VERSION: u16 = 3;
+pub const SWITCH_UPGRADE_VERSION: u16 = 5;
 
 const MSG_PHASE1_PREPARE: u8 = 1;
 const MSG_PHASE2_COMMIT: u8 = 2;
@@ -197,7 +197,7 @@ fn verify_peer_cred(
 }
 
 // ============================================================================
-// Wire Codec (HMAC-SHA256 Authenticated `"RVSU"` v3)
+// Wire Codec (HMAC-SHA256 Authenticated `"RVSU"` v4)
 // ============================================================================
 
 struct WireReader<'a> {
@@ -611,6 +611,7 @@ fn write_location_entries(
         write_socket_addr(out, entry.worker_addr);
         out.extend_from_slice(&entry.region_id.to_le_bytes());
         out.extend_from_slice(&entry.epoch.0.to_le_bytes());
+        out.extend_from_slice(&entry.tenant_id.to_le_bytes());
         out.extend_from_slice(&entry.network_id.to_le_bytes());
         write_mesh_set(out, entry.mesh_ids);
         out.extend_from_slice(&remaining_ttl_ms.to_le_bytes());
@@ -634,6 +635,7 @@ fn read_location_entries(
         let worker_addr = r.read_socket_addr()?;
         let region_id = r.read_u16()?;
         let epoch = PlacementEpoch(r.read_u64()?);
+        let tenant_id: TenantId = r.read_u64()?;
         let network_id = r.read_u64()?;
         if (network_id & MESH_ID_BIT) != 0 {
             return Err(SwitchUpgradeError::InvalidWire(
@@ -649,6 +651,7 @@ fn read_location_entries(
                 worker_addr,
                 region_id,
                 epoch,
+                tenant_id,
                 network_id,
                 mesh_ids,
             },
@@ -733,6 +736,7 @@ struct PreparedSandboxMeta {
 }
 
 struct DecodedPrepare {
+    has_tunnel_socket: bool,
     sandboxes: Vec<PreparedSandboxMeta>,
     location_entries: Vec<(LocationEntry, u64)>,
 }
@@ -779,7 +783,9 @@ impl Switch {
             ));
         }
 
+        let tunnel_fd = self.tunnel_handover_socket();
         let mut body = Vec::new();
+        body.push(u8::from(tunnel_fd.is_some()));
         body.extend_from_slice(&(snap.sandboxes.len() as u32).to_le_bytes());
 
         let mut shm_port_count = 0usize;
@@ -835,7 +841,7 @@ impl Switch {
         write_location_entries(&mut body, &snap.location_entries)?;
 
         let envelope = seal_envelope(MSG_PHASE1_PREPARE, &body, self.policy_token_key())?;
-        send_all_fds(sock, &envelope, &[])?;
+        send_all_fds(sock, &envelope, tunnel_fd.as_slice())?;
 
         for sb in &snap.sandboxes {
             if let Some(port) = sb.shm_nic.as_deref()
@@ -973,11 +979,73 @@ impl StandbySwitch {
         sock: impl AsFd,
         spin_iters: u32,
     ) -> Result<Self, SwitchUpgradeError> {
+        Self::recv_upgrade_prepare_inner(
+            config,
+            Some(transport),
+            locations,
+            aliases,
+            upstream_dns,
+            clock,
+            egress_sink,
+            peer_policy,
+            sock,
+            spin_iters,
+        )
+    }
+
+    /// **Phase 1 (standby receiver, inheriting the active switch's tunnel socket):** Same as
+    /// [`Self::recv_upgrade_prepare`], except the standby builds its [`UdpTunnelTransport`] from
+    /// the UDP socket descriptor carried with the prepare message rather than taking a
+    /// caller-supplied transport.
+    ///
+    /// Between prepare and commit only the active switch reads the shared tunnel socket; the
+    /// standby holds the descriptor without polling or reading it until [`Self::commit_from_peer`]
+    /// constructs the live [`Switch`] after the active switch has stopped reading.
+    #[allow(clippy::too_many_arguments)]
+    pub fn recv_upgrade_prepare_inheriting_tunnel(
+        config: SwitchConfig,
+        locations: Arc<dyn LocationLookup>,
+        aliases: Arc<dyn AliasDirectory>,
+        upstream_dns: Arc<dyn UpstreamResolver>,
+        clock: Arc<dyn MonotonicClock>,
+        egress_sink: Option<Arc<dyn EgressSink>>,
+        sock: impl AsFd,
+        spin_iters: u32,
+    ) -> Result<Self, SwitchUpgradeError> {
+        Self::recv_upgrade_prepare_inner(
+            config,
+            None,
+            locations,
+            aliases,
+            upstream_dns,
+            clock,
+            egress_sink,
+            UpgradePeerPolicy::SameUid,
+            sock,
+            spin_iters,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn recv_upgrade_prepare_inner(
+        config: SwitchConfig,
+        supplied_transport: Option<Arc<dyn TunnelTransport>>,
+        locations: Arc<dyn LocationLookup>,
+        aliases: Arc<dyn AliasDirectory>,
+        upstream_dns: Arc<dyn UpstreamResolver>,
+        clock: Arc<dyn MonotonicClock>,
+        egress_sink: Option<Arc<dyn EgressSink>>,
+        peer_policy: UpgradePeerPolicy,
+        sock: impl AsFd,
+        spin_iters: u32,
+    ) -> Result<Self, SwitchUpgradeError> {
         let sock = sock.as_fd();
         let cred = verify_peer_cred(sock, peer_policy)?;
 
-        let (wire, extra_fds) = recv_all_fds(sock, MAX_UPGRADE_PAYLOAD_BYTES, 0)?;
-        if !extra_fds.is_empty() {
+        let (wire, fds) = recv_all_fds(sock, MAX_UPGRADE_PAYLOAD_BYTES, 1)?;
+        let mut fds = fds.into_iter();
+        let tunnel_fd = fds.next();
+        if fds.next().is_some() {
             return Err(SwitchUpgradeError::InvalidWire(
                 "unexpected file descriptors on Phase 1 prepare manifest",
             ));
@@ -985,6 +1053,37 @@ impl StandbySwitch {
 
         let body = open_envelope(&wire, MSG_PHASE1_PREPARE, &config.policy_token_key)?;
         let decoded = decode_prepare_body(body, &config.policy_token_key)?;
+
+        match (decoded.has_tunnel_socket, tunnel_fd.is_some()) {
+            (true, false) => {
+                return Err(SwitchUpgradeError::InvalidWire(
+                    "prepare manifest sets tunnel socket flag without a file descriptor",
+                ));
+            }
+            (false, true) => {
+                return Err(SwitchUpgradeError::InvalidWire(
+                    "unexpected file descriptor on prepare manifest without tunnel socket flag",
+                ));
+            }
+            _ => {}
+        }
+
+        let transport: Arc<dyn TunnelTransport> = match (supplied_transport, tunnel_fd) {
+            (Some(transport), fd) => {
+                drop(fd);
+                transport
+            }
+            (None, Some(fd)) => {
+                let inherited = UdpTunnelTransport::from_socket(UdpSocket::from(fd))
+                    .map_err(|e| SwitchUpgradeError::Switch(SwitchError::Tunnel(e)))?;
+                Arc::new(inherited)
+            }
+            (None, None) => {
+                return Err(SwitchUpgradeError::InvalidWire(
+                    "prepare manifest did not carry a tunnel socket to inherit",
+                ));
+            }
+        };
 
         let mut sandboxes = Vec::with_capacity(decoded.sandboxes.len());
         for meta in decoded.sandboxes {
@@ -1138,6 +1237,15 @@ fn decode_prepare_body(
     policy_token_key: &[u8; 32],
 ) -> Result<DecodedPrepare, SwitchUpgradeError> {
     let mut r = WireReader::new(body);
+    let has_tunnel_socket = match r.read_u8()? {
+        0 => false,
+        1 => true,
+        _ => {
+            return Err(SwitchUpgradeError::InvalidWire(
+                "invalid has_tunnel_socket boolean byte",
+            ));
+        }
+    };
     let count = r.read_u32()? as usize;
     if count > MAX_UPGRADE_SANDBOXES {
         return Err(SwitchUpgradeError::InvalidWire(
@@ -1238,6 +1346,7 @@ fn decode_prepare_body(
     let location_entries = read_location_entries(&mut r)?;
     r.finish()?;
     Ok(DecodedPrepare {
+        has_tunnel_socket,
         sandboxes,
         location_entries,
     })
@@ -1314,9 +1423,9 @@ mod tests {
         assert_eq!(read_mesh_set(&mut r_empty).unwrap(), MeshSet::EMPTY);
         r_empty.finish().unwrap();
 
-        // Count above bound (9) rejected.
-        let mut too_many = vec![9u8];
-        for i in 0..9u64 {
+        // Count above bound (5) rejected.
+        let mut too_many = vec![5u8];
+        for i in 0..5u64 {
             too_many.extend_from_slice(&(MESH_ID_BIT | i).to_le_bytes());
         }
         let mut r_many = WireReader::new(&too_many);
@@ -1369,6 +1478,65 @@ mod tests {
     }
 
     #[test]
+    fn open_envelope_rejects_version_3() {
+        let key = [0x44; 32];
+        let mut wire = Vec::with_capacity(ENVELOPE_HEADER_LEN + HMAC_TAG_LEN);
+        wire.extend_from_slice(&SWITCH_UPGRADE_MAGIC);
+        wire.extend_from_slice(&3u16.to_le_bytes());
+        wire.push(MSG_PHASE1_PREPARE);
+        wire.push(0);
+        let hmac_key = hmac::Key::new(hmac::HMAC_SHA256, &key);
+        let tag = hmac::sign(&hmac_key, &wire);
+        wire.extend_from_slice(tag.as_ref());
+
+        let err = open_envelope(&wire, MSG_PHASE1_PREPARE, &key).unwrap_err();
+        assert!(matches!(err, SwitchUpgradeError::UnsupportedVersion(3)));
+    }
+
+    #[test]
+    fn open_envelope_rejects_version_4() {
+        let key = [0x44; 32];
+        let mut wire = Vec::with_capacity(ENVELOPE_HEADER_LEN + HMAC_TAG_LEN);
+        wire.extend_from_slice(&SWITCH_UPGRADE_MAGIC);
+        wire.extend_from_slice(&4u16.to_le_bytes());
+        wire.push(MSG_PHASE1_PREPARE);
+        wire.push(0);
+        let hmac_key = hmac::Key::new(hmac::HMAC_SHA256, &key);
+        let tag = hmac::sign(&hmac_key, &wire);
+        wire.extend_from_slice(tag.as_ref());
+
+        let err = open_envelope(&wire, MSG_PHASE1_PREPARE, &key).unwrap_err();
+        assert!(matches!(err, SwitchUpgradeError::UnsupportedVersion(4)));
+    }
+
+    #[test]
+    fn decode_prepare_body_validates_tunnel_socket_flag() {
+        let key = [0x44; 32];
+        for (flag, expected) in [(0u8, false), (1u8, true)] {
+            let mut body = vec![flag];
+            body.extend_from_slice(&0u32.to_le_bytes()); // sandbox_count
+            body.extend_from_slice(&0u32.to_le_bytes()); // location_count
+            let decoded = decode_prepare_body(&body, &key).unwrap();
+            assert_eq!(decoded.has_tunnel_socket, expected);
+            assert!(decoded.sandboxes.is_empty());
+            assert!(decoded.location_entries.is_empty());
+        }
+
+        for bad_flag in [2u8, 0x7f, 0xff] {
+            let mut body = vec![bad_flag];
+            body.extend_from_slice(&0u32.to_le_bytes());
+            body.extend_from_slice(&0u32.to_le_bytes());
+            let err = decode_prepare_body(&body, &key)
+                .err()
+                .expect("invalid tunnel socket flag must fail");
+            assert!(
+                matches!(err, SwitchUpgradeError::InvalidWire(msg) if msg.contains("has_tunnel_socket")),
+                "expected InvalidWire for flag={bad_flag}, got {err:?}"
+            );
+        }
+    }
+
+    #[test]
     fn location_entries_wire_roundtrip_preserves_mesh_ids() {
         let meshes = MeshSet::new(&[MESH_ID_BIT | 5, MESH_ID_BIT | 9]).unwrap();
         let entry = LocationEntry {
@@ -1377,6 +1545,7 @@ mod tests {
             worker_addr: "127.0.0.1:45000".parse().unwrap(),
             region_id: 2,
             epoch: PlacementEpoch(4),
+            tenant_id: 42,
             network_id: 55,
             mesh_ids: meshes,
         };

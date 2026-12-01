@@ -1,11 +1,15 @@
 //! Real Linux `cuda-checkpoint` drivers for [`crate::snapshot::GpuSnapshotOrchestrator`].
 //!
-//! Provides two [`CudaCheckpointDriver`] implementations:
+//! Provides three [`CudaCheckpointDriver`] implementations:
 //!
 //! 1. `LibcudaCheckpointDriver` (`#[cfg(target_os = "linux")]`): calls
 //!    `libcuda.so.1` `cuCheckpointProcess*` directly via `rvisor-warden-gpuio`
 //!    with zero subprocess overhead.
-//! 2. [`CudaCheckpointCliDriver`] (100% safe `std::process::Command`): invokes
+//! 2. `RemoteCudaCheckpointDriver` (`#[cfg(target_os = "linux")]`): forwards
+//!    checkpoint operations over an abstract byte channel (`RVGC` v1) to a
+//!    callee running beside the target CUDA process (e.g., inside a sandbox or
+//!    microVM).
+//! 3. [`CudaCheckpointCliDriver`] (100% safe `std::process::Command`): invokes
 //!    the `cuda-checkpoint` CLI binary (default `/usr/local/bin/cuda-checkpoint`)
 //!    as a comparator and fallback.
 //!
@@ -16,15 +20,16 @@
 //! worker or a privileged checkpoint helper process—**never** inside the confined
 //! sandbox warden (preserving the broker split and device-cgroup isolation).
 //!
-//! Both drivers invoke host CUDA APIs and therefore expect `tgid` to be the **host
-//! Linux PID** of the stub process running `libcuda.so.1`, and return a **host TID**
-//! from `get_restore_thread_id`. The warden/worker integration layer translates
-//! guest/host PIDs and TIDs at the sandbox boundary.
+//! The direct drivers invoke host CUDA APIs and therefore expect `tgid` to be the
+//! **host Linux PID** of the stub process running `libcuda.so.1`, and return a
+//! **host TID** from `get_restore_thread_id`. `RemoteCudaCheckpointDriver` passes
+//! `tgid` in the **callee's** PID namespace.
 //!
-//! Note: `checkpoint_process` and `restore_process` are synchronous blocking calls
-//! without an independent driver timeout; `checkpoint_process` returns
-//! `guest_ram_bytes: 0` because `libcuda`'s default copy lands in the target process's
-//! own guest RAM, which the warden's memory manager accounts for directly.
+//! Note: `checkpoint_process` and `restore_process` in the direct drivers are
+//! synchronous blocking calls without an independent driver timeout;
+//! `checkpoint_process` returns `guest_ram_bytes: 0` because `libcuda`'s default
+//! copy lands in the target process's own guest RAM, which the warden's memory
+//! manager accounts for directly.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -582,3 +587,532 @@ impl CudaCheckpointDriver for CudaCheckpointCliDriver {
             .map_err(|err| err.into_op_error(tgid, &self.binary_path, &args))
     }
 }
+
+// ---------------------------------------------------------------------------
+// Remote Callee Driver over an Abstract Byte Channel (Linux)
+// ---------------------------------------------------------------------------
+
+#[cfg(target_os = "linux")]
+mod remote {
+    use std::io::{self, Read, Write};
+    use std::os::unix::net::UnixStream;
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+
+    use rvisor_warden_gpuio::checkpoint_caller::{
+        FRAME_HEADER_LEN, FrameHeader, MAX_FRAME_LEN, MessageKind, Request, RequestKind, Response,
+        ResponseBody,
+    };
+    use rvisor_warden_gpuio::cuda_checkpoint::{
+        CUDA_ERROR_ILLEGAL_STATE, CUDA_ERROR_NOT_READY, CUDA_ERROR_OUT_OF_MEMORY,
+        CUDA_ERROR_TIMEOUT, CuCheckpointState,
+    };
+
+    use super::{duration_to_timeout_ms, remapping_to_uuid_pairs, tgid_to_pid};
+    use crate::snapshot::{
+        CheckpointArtifact, CheckpointStorageMode, CudaCheckpointDriver, CudaDriverError,
+        CustomStorageSink, DeviceRemapping, SandboxProcessControl,
+    };
+
+    /// Abstract byte channel between [`RemoteCudaCheckpointDriver`] and a remote callee.
+    pub trait CheckpointChannel {
+        /// Send one encoded `RVGC` request frame and return the response frame bytes
+        /// before `deadline`, or an I/O error (including timeout).
+        fn round_trip(&mut self, request: &[u8], deadline: Instant) -> io::Result<Vec<u8>>;
+    }
+
+    fn remaining_or_timeout(deadline: Instant) -> io::Result<Duration> {
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "checkpoint channel deadline exceeded",
+            ));
+        }
+        // Clamp to 1 us so SO_RCVTIMEO/SO_SNDTIMEO never rounds down to 0 (infinite).
+        Ok(deadline.duration_since(now).max(Duration::from_micros(1)))
+    }
+
+    fn write_all_with_deadline(
+        stream: &mut UnixStream,
+        mut buf: &[u8],
+        deadline: Instant,
+    ) -> io::Result<()> {
+        while !buf.is_empty() {
+            let rem = remaining_or_timeout(deadline)?;
+            stream.set_write_timeout(Some(rem))?;
+            match stream.write(buf) {
+                Ok(0) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "checkpoint channel closed during write",
+                    ));
+                }
+                Ok(n) => buf = &buf[n..],
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e)
+                    if e.kind() == io::ErrorKind::WouldBlock
+                        || e.kind() == io::ErrorKind::TimedOut =>
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "checkpoint channel write timed out",
+                    ));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+
+    fn read_exact_with_deadline(
+        stream: &mut UnixStream,
+        buf: &mut [u8],
+        deadline: Instant,
+    ) -> io::Result<()> {
+        let mut read = 0usize;
+        while read < buf.len() {
+            let rem = remaining_or_timeout(deadline)?;
+            stream.set_read_timeout(Some(rem))?;
+            match stream.read(&mut buf[read..]) {
+                Ok(0) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "checkpoint callee closed connection",
+                    ));
+                }
+                Ok(n) => read += n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e)
+                    if e.kind() == io::ErrorKind::WouldBlock
+                        || e.kind() == io::ErrorKind::TimedOut =>
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "checkpoint channel read timed out",
+                    ));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+
+    impl CheckpointChannel for UnixStream {
+        fn round_trip(&mut self, request: &[u8], deadline: Instant) -> io::Result<Vec<u8>> {
+            self.set_nonblocking(false)?;
+            write_all_with_deadline(self, request, deadline)?;
+
+            let mut hdr_buf = [0u8; FRAME_HEADER_LEN];
+            read_exact_with_deadline(self, &mut hdr_buf, deadline)?;
+            let header = FrameHeader::decode(&hdr_buf).map_err(|e| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("invalid response frame header: {e}"),
+                )
+            })?;
+            if header.msg_kind != MessageKind::Response {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "expected RVGC response frame",
+                ));
+            }
+
+            let total_len = FRAME_HEADER_LEN + header.payload_len as usize;
+            let mut frame = vec![0u8; total_len];
+            frame[..FRAME_HEADER_LEN].copy_from_slice(&hdr_buf);
+            if header.payload_len > 0 {
+                read_exact_with_deadline(self, &mut frame[FRAME_HEADER_LEN..], deadline)?;
+            }
+            Ok(frame)
+        }
+    }
+
+    /// Per-operation RPC deadline configuration for [`RemoteCudaCheckpointDriver`].
+    #[derive(Copy, Clone, Debug, Eq, PartialEq)]
+    pub struct RemoteCheckpointTimeouts {
+        /// Deadline for `get_state`.
+        pub get_state: Duration,
+        /// Deadline for `get_restore_thread_id`.
+        pub get_restore_thread_id: Duration,
+        /// Extra margin added to the caller's `lock_process` timeout.
+        pub lock_margin: Duration,
+        /// Deadline for `lock_process` when the caller supplies `Duration::ZERO`.
+        pub lock_no_timeout: Duration,
+        /// Deadline for `checkpoint_process`.
+        pub checkpoint: Duration,
+        /// Deadline for `restore_process`.
+        pub restore: Duration,
+        /// Deadline for `unlock_process`.
+        pub unlock: Duration,
+    }
+
+    impl Default for RemoteCheckpointTimeouts {
+        fn default() -> Self {
+            Self {
+                get_state: Duration::from_secs(5),
+                get_restore_thread_id: Duration::from_secs(5),
+                lock_margin: Duration::from_secs(5),
+                lock_no_timeout: Duration::from_secs(30),
+                checkpoint: Duration::from_secs(120),
+                restore: Duration::from_secs(120),
+                unlock: Duration::from_secs(10),
+            }
+        }
+    }
+
+    struct RemoteDriverState<C> {
+        channel: C,
+        next_seq: u64,
+        poisoned: Option<String>,
+    }
+
+    /// [`CudaCheckpointDriver`] forwarding operations over an abstract byte channel
+    /// (`RVGC` v1) to an untrusted remote callee running beside the CUDA process.
+    ///
+    /// Any I/O error, deadline expiration, or protocol violation poisons the driver so
+    /// every subsequent call fails fast without touching the desynchronized channel.
+    pub struct RemoteCudaCheckpointDriver<C> {
+        state: Mutex<RemoteDriverState<C>>,
+        timeouts: RemoteCheckpointTimeouts,
+    }
+
+    impl<C> std::fmt::Debug for RemoteCudaCheckpointDriver<C> {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("RemoteCudaCheckpointDriver")
+                .field("timeouts", &self.timeouts)
+                .field("poisoned", &self.is_poisoned())
+                .finish_non_exhaustive()
+        }
+    }
+
+    impl<C> RemoteCudaCheckpointDriver<C> {
+        /// Wrap `channel` with [`RemoteCheckpointTimeouts::default`].
+        pub fn new(channel: C) -> Self {
+            Self::with_timeouts(channel, RemoteCheckpointTimeouts::default())
+        }
+
+        /// Wrap `channel` with explicit per-operation deadlines.
+        pub fn with_timeouts(channel: C, timeouts: RemoteCheckpointTimeouts) -> Self {
+            Self {
+                state: Mutex::new(RemoteDriverState {
+                    channel,
+                    next_seq: 1,
+                    poisoned: None,
+                }),
+                timeouts,
+            }
+        }
+
+        /// Return the configured per-operation deadlines.
+        pub const fn timeouts(&self) -> RemoteCheckpointTimeouts {
+            self.timeouts
+        }
+
+        /// Returns `true` if a protocol violation, I/O error, or timeout poisoned this driver.
+        pub fn is_poisoned(&self) -> bool {
+            match self.state.lock() {
+                Ok(guard) => guard.poisoned.is_some(),
+                Err(_) => true,
+            }
+        }
+    }
+
+    fn make_error(tgid: u32, is_lock: bool, reason: String) -> CudaDriverError {
+        if is_lock {
+            CudaDriverError::LockFailed { tgid, reason }
+        } else {
+            CudaDriverError::OperationFailed { tgid, reason }
+        }
+    }
+
+    fn format_detail(prefix: &str, detail: &str) -> String {
+        if detail.is_empty() {
+            prefix.into()
+        } else {
+            format!("{prefix}: {detail}")
+        }
+    }
+
+    fn deadline_from(budget: Duration) -> Instant {
+        let now = Instant::now();
+        now.checked_add(budget)
+            .unwrap_or_else(|| now + Duration::from_secs(3600))
+    }
+
+    impl<C: CheckpointChannel> RemoteCudaCheckpointDriver<C> {
+        /// Query the current [`CuCheckpointState`] of CUDA process `tgid` on the callee.
+        pub fn get_state(&self, tgid: u32) -> Result<CuCheckpointState, CudaDriverError> {
+            match self.call(
+                tgid,
+                RequestKind::GetState,
+                self.timeouts.get_state,
+                "running",
+                false,
+            )? {
+                ResponseBody::State(state) => Ok(state),
+                _ => Err(make_error(tgid, false, "unexpected response body".into())),
+            }
+        }
+
+        fn lock_live(
+            &self,
+            tgid: u32,
+            is_lock: bool,
+        ) -> Result<std::sync::MutexGuard<'_, RemoteDriverState<C>>, CudaDriverError> {
+            let guard = self.state.lock().map_err(|_| {
+                make_error(
+                    tgid,
+                    is_lock,
+                    "remote checkpoint driver mutex poisoned".into(),
+                )
+            })?;
+            if let Some(reason) = &guard.poisoned {
+                return Err(make_error(
+                    tgid,
+                    is_lock,
+                    format!("remote checkpoint channel poisoned: {reason}"),
+                ));
+            }
+            Ok(guard)
+        }
+
+        fn call_ack(
+            &self,
+            tgid: u32,
+            kind: RequestKind,
+            budget: Duration,
+            expected_state: &'static str,
+            is_lock: bool,
+        ) -> Result<(), CudaDriverError> {
+            match self.call(tgid, kind, budget, expected_state, is_lock)? {
+                ResponseBody::Ack => Ok(()),
+                _ => Err(make_error(tgid, is_lock, "unexpected response body".into())),
+            }
+        }
+
+        fn call(
+            &self,
+            tgid: u32,
+            kind: RequestKind,
+            budget: Duration,
+            expected_state: &'static str,
+            is_lock: bool,
+        ) -> Result<ResponseBody, CudaDriverError> {
+            let mut guard = self.lock_live(tgid, is_lock)?;
+            let poison = |state: &mut RemoteDriverState<C>, msg: String| {
+                state.poisoned = Some(msg.clone());
+                make_error(tgid, is_lock, msg)
+            };
+
+            let pid =
+                tgid_to_pid(tgid).map_err(|err| make_error(tgid, is_lock, err.to_string()))?;
+            let expected_op = kind.op();
+            let seq = guard.next_seq;
+            let req_bytes = Request { seq, pid, kind }
+                .encode()
+                .map_err(|err| make_error(tgid, is_lock, err.to_string()))?;
+            guard.next_seq = seq.wrapping_add(1);
+
+            let deadline = deadline_from(budget);
+            let resp_bytes = guard
+                .channel
+                .round_trip(&req_bytes, deadline)
+                .map_err(|err| {
+                    poison(&mut guard, format!("checkpoint channel I/O error: {err}"))
+                })?;
+
+            if Instant::now() > deadline {
+                return Err(poison(
+                    &mut guard,
+                    "checkpoint response arrived past deadline".into(),
+                ));
+            }
+            if resp_bytes.len() > MAX_FRAME_LEN {
+                return Err(poison(
+                    &mut guard,
+                    format!(
+                        "checkpoint response length {} exceeds max {MAX_FRAME_LEN}",
+                        resp_bytes.len()
+                    ),
+                ));
+            }
+            let resp = Response::decode(&resp_bytes).map_err(|err| {
+                poison(&mut guard, format!("malformed checkpoint response: {err}"))
+            })?;
+            if resp.seq != seq {
+                return Err(poison(
+                    &mut guard,
+                    format!(
+                        "checkpoint response sequence mismatch: expected {seq}, got {}",
+                        resp.seq
+                    ),
+                ));
+            }
+            if resp.op.is_some_and(|op| op != expected_op) {
+                return Err(poison(
+                    &mut guard,
+                    format!(
+                        "checkpoint response op mismatch: expected {expected_op:?}, got {:?}",
+                        resp.op
+                    ),
+                ));
+            }
+
+            match resp.body {
+                ResponseBody::UnsupportedOp { detail } => Err(make_error(
+                    tgid,
+                    is_lock,
+                    format_detail("remote unsupported op", &detail),
+                )),
+                ResponseBody::MalformedRequest { detail } => Err(poison(
+                    &mut guard,
+                    format_detail("remote malformed request", &detail),
+                )),
+                ResponseBody::UnsupportedVersion { detail } => Err(poison(
+                    &mut guard,
+                    format_detail("remote unsupported version", &detail),
+                )),
+                ResponseBody::LockTimeout { .. } => Err(CudaDriverError::LockTimeout { tgid }),
+                ResponseBody::NotSupported { detail } => Err(make_error(
+                    tgid,
+                    is_lock,
+                    format_detail("remote CUDA checkpoint API not supported", &detail),
+                )),
+                ResponseBody::CudaError { code, .. }
+                    if is_lock && (code == CUDA_ERROR_NOT_READY || code == CUDA_ERROR_TIMEOUT) =>
+                {
+                    Err(CudaDriverError::LockTimeout { tgid })
+                }
+                ResponseBody::CudaError {
+                    code: CUDA_ERROR_ILLEGAL_STATE,
+                    ..
+                } => Err(CudaDriverError::InvalidState {
+                    tgid,
+                    expected: expected_state,
+                }),
+                ResponseBody::CudaError {
+                    code: CUDA_ERROR_OUT_OF_MEMORY,
+                    ..
+                } => Err(make_error(
+                    tgid,
+                    is_lock,
+                    "CUDA checkpoint out of memory (driver did not report byte counts)".into(),
+                )),
+                ResponseBody::CudaError { code, detail } => Err(make_error(
+                    tgid,
+                    is_lock,
+                    format_detail(&format!("remote CUDA error {code}"), &detail),
+                )),
+                body @ (ResponseBody::Ack
+                | ResponseBody::State(_)
+                | ResponseBody::RestoreThreadId(_)) => Ok(body),
+            }
+        }
+    }
+
+    impl<C: CheckpointChannel> CudaCheckpointDriver for RemoteCudaCheckpointDriver<C> {
+        fn uses_job_file_ipc(&self) -> bool {
+            false
+        }
+
+        fn lock_process(&mut self, tgid: u32, timeout: Duration) -> Result<(), CudaDriverError> {
+            let timeout_ms = duration_to_timeout_ms(timeout);
+            let budget = if timeout.is_zero() {
+                self.timeouts.lock_no_timeout
+            } else {
+                Duration::from_millis(u64::from(timeout_ms))
+                    .saturating_add(self.timeouts.lock_margin)
+            };
+            self.call_ack(
+                tgid,
+                RequestKind::Lock { timeout_ms },
+                budget,
+                "running",
+                true,
+            )
+        }
+
+        fn unlock_process(&mut self, tgid: u32) -> Result<(), CudaDriverError> {
+            self.call_ack(
+                tgid,
+                RequestKind::Unlock,
+                self.timeouts.unlock,
+                "locked",
+                false,
+            )
+        }
+
+        fn get_restore_thread_id(&self, tgid: u32) -> Result<Option<u32>, CudaDriverError> {
+            match self.call(
+                tgid,
+                RequestKind::GetRestoreThreadId,
+                self.timeouts.get_restore_thread_id,
+                "running",
+                false,
+            )? {
+                ResponseBody::RestoreThreadId(tid) => Ok(tid),
+                _ => Err(make_error(tgid, false, "unexpected response body".into())),
+            }
+        }
+
+        fn checkpoint_process<'s>(
+            &mut self,
+            tgid: u32,
+            mode: CheckpointStorageMode,
+            _process_ctrl: &mut dyn SandboxProcessControl,
+            _custom_sink: Option<&mut (dyn CustomStorageSink + 's)>,
+        ) -> Result<CheckpointArtifact, CudaDriverError> {
+            drop(self.lock_live(tgid, false)?);
+            if mode == CheckpointStorageMode::CustomStorage {
+                return Err(CudaDriverError::StorageError(
+                    "R615+ custom storage API not supported by RemoteCudaCheckpointDriver".into(),
+                ));
+            }
+            self.call_ack(
+                tgid,
+                RequestKind::Checkpoint,
+                self.timeouts.checkpoint,
+                "locked",
+                false,
+            )?;
+            Ok(CheckpointArtifact {
+                tgid,
+                opaque_driver_bytes: Vec::new(),
+                guest_ram_bytes: 0,
+                custom_extents: Vec::new(),
+            })
+        }
+
+        fn restore_process<'s>(
+            &mut self,
+            tgid: u32,
+            artifact: &CheckpointArtifact,
+            remapping: &DeviceRemapping,
+            _process_ctrl: &mut dyn SandboxProcessControl,
+            _custom_sink: Option<&(dyn CustomStorageSink + 's)>,
+        ) -> Result<(), CudaDriverError> {
+            drop(self.lock_live(tgid, false)?);
+            if artifact.tgid != tgid {
+                return Err(CudaDriverError::OperationFailed {
+                    tgid,
+                    reason: format!(
+                        "checkpoint artifact tgid {} does not match restore target {tgid}",
+                        artifact.tgid
+                    ),
+                });
+            }
+            let pairs = remapping_to_uuid_pairs(remapping);
+            self.call_ack(
+                tgid,
+                RequestKind::Restore { uuid_pairs: pairs },
+                self.timeouts.restore,
+                "checkpointed",
+                false,
+            )
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub use remote::{CheckpointChannel, RemoteCheckpointTimeouts, RemoteCudaCheckpointDriver};

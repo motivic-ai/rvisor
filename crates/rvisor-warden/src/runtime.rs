@@ -2336,8 +2336,12 @@ fn export_sandbox_root(
             crate::fs_mount::EXPORT_REQUIRES_RVIM_MSG.into(),
         ));
     };
-    let delta =
-        crate::rootfs::image_delta(efs, thread, rvim.reader(), &crate::fs_mount::MOUNTPOINTS)?;
+    let delta = crate::rootfs::image_delta(
+        efs,
+        thread,
+        rvim.reader(),
+        &crate::fs_mount::EXPORT_MOUNTPOINTS,
+    )?;
     // `ImageDelta` owns its bytes, so blocking blob-store I/O runs offline.
     let committed = thread.while_offline(|| {
         rvisor_image::commit_image_delta(

@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 
 use rvisor_infra_svid::{MtlsClientStream, MtlsServerStream, MtlsTransportError};
 use rvisor_protocol::{
-    Attempt, Digest, ExitRecord, JobCreateRequest, JobId, LeaderTerm, PlacementEpoch,
+    Attempt, BlobId, Digest, ExitRecord, JobCreateRequest, JobId, LeaderTerm, PlacementEpoch,
     PlacementKind, PlacementRecord, ShardId, TenantId, WireError, WorkerId,
 };
 
@@ -110,6 +110,7 @@ pub struct JobQueryStatus {
     pub exit_count: u64,
     pub last_snapshot: Option<Digest>,
     pub incarnation: u64,
+    pub result: Option<BlobId>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -273,8 +274,21 @@ impl SharedShardLog {
         leader_term: LeaderTerm,
         record: ExitRecord,
     ) -> Result<ExitOutcome, LogError> {
+        self.append_exit_with_result(leader_term, record, None)
+    }
+
+    /// Commit an [`ExitRecord`] together with an optional result blob under strict `leader_term`
+    /// fencing.
+    pub fn append_exit_with_result(
+        &self,
+        leader_term: LeaderTerm,
+        record: ExitRecord,
+        result: Option<BlobId>,
+    ) -> Result<ExitOutcome, LogError> {
         let mut guard = self.lock_state();
-        let outcome = guard.log.append_exit(leader_term, record)?;
+        let outcome = guard
+            .log
+            .append_exit_with_result(leader_term, record, result)?;
         if matches!(outcome, ExitOutcome::Recorded { .. }) {
             self.inner.ready_cv.notify_all();
         }
@@ -404,9 +418,14 @@ impl SharedShardLog {
     pub fn query_job(&self, job_id: JobId) -> JobQueryStatus {
         let guard = self.lock_state();
         let (status, _) = snapshot_ready_status(&guard, job_id);
-        let (create_request, last_snapshot, incarnation) = match guard.log.job(job_id) {
-            Some(e) => (Some(e.create_request), e.last_snapshot, e.incarnation),
-            None => (None, None, 0),
+        let (create_request, last_snapshot, incarnation, result) = match guard.log.job(job_id) {
+            Some(e) => (
+                Some(e.create_request),
+                e.last_snapshot,
+                e.incarnation,
+                e.result,
+            ),
+            None => (None, None, 0, None),
         };
         JobQueryStatus {
             found: status.found,
@@ -422,6 +441,7 @@ impl SharedShardLog {
             exit_count: status.exit_count,
             last_snapshot,
             incarnation,
+            result,
         }
     }
 
@@ -473,12 +493,12 @@ impl SharedShardLog {
         workers
     }
 
-    /// Return manifest/spec blob roots for every live job, stopped job with a snapshot,
-    /// and owner-recorded snapshot manifest, sorted deterministically.
+    /// Return manifest/spec/result blob roots for every live job, stopped job with a snapshot,
+    /// job with a recorded result, and owner-recorded snapshot manifest, sorted deterministically.
     pub fn live_job_roots(&self) -> Vec<LiveJobRoot> {
         let guard = self.lock_state();
         let mut roots = guard.log.live_job_roots();
-        roots.sort_unstable_by_key(|r| (r.job_id, r.manifest_blob, r.spec_blob));
+        roots.sort_unstable_by_key(|r| (r.job_id, r.manifest_blob, r.spec_blob, r.result_blob));
         roots
     }
 
@@ -561,7 +581,8 @@ impl SharedShardLog {
             ControlMessage::AppendExit {
                 leader_term,
                 record,
-            } => match self.append_exit(leader_term, record) {
+                result,
+            } => match self.append_exit_with_result(leader_term, record, result) {
                 Ok(outcome) => ControlMessage::AppendExitReply {
                     outcome: Some(outcome),
                     error: None,
@@ -633,6 +654,7 @@ impl SharedShardLog {
                     exit_count: st.exit_count,
                     last_snapshot: st.last_snapshot,
                     incarnation: st.incarnation,
+                    result: st.result,
                 }
             }
             ControlMessage::ListJobs => ControlMessage::ListJobsReply {
@@ -1409,9 +1431,21 @@ impl LogClient {
         leader_term: LeaderTerm,
         record: ExitRecord,
     ) -> Result<Result<ExitOutcome, String>, RpcError> {
+        self.append_exit_with_result(leader_term, record, None)
+    }
+
+    /// Append an [`ExitRecord`] together with an optional result blob under strict `leader_term`
+    /// fencing.
+    pub fn append_exit_with_result(
+        &mut self,
+        leader_term: LeaderTerm,
+        record: ExitRecord,
+        result: Option<BlobId>,
+    ) -> Result<Result<ExitOutcome, String>, RpcError> {
         match self.round_trip(&ControlMessage::AppendExit {
             leader_term,
             record,
+            result,
         })? {
             ControlMessage::AppendExitReply {
                 outcome: Some(out),
@@ -1520,6 +1554,7 @@ impl LogClient {
                 exit_count,
                 last_snapshot,
                 incarnation,
+                result,
             } => Ok(JobQueryStatus {
                 found,
                 job_id,
@@ -1534,6 +1569,7 @@ impl LogClient {
                 exit_count,
                 last_snapshot,
                 incarnation,
+                result,
             }),
             _ => Err(RpcError::Wire(WireError::InvalidField("query_job_reply"))),
         }

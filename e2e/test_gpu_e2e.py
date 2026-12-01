@@ -121,7 +121,7 @@ class ScriptedBrokerTests(unittest.TestCase):
                     gpu_e2e._send_rvgi_frame(
                         cli,
                         gpu_e2e.MSG_ATTACH,
-                        struct.pack("<BBHH", 1, 0, gpu_e2e.MIN_SUPPORTED_PROTOCOL_VERSION, gpu_e2e.PROTOCOL_VERSION),
+                        struct.pack("<BB", 1, 0),
                         1,
                     )
                     _ver, mtype, corr, payload, rfds = gpu_e2e._recv_rvgi_frame(cli)

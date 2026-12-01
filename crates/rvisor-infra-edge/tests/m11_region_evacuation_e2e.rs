@@ -782,6 +782,7 @@ fn m11_cross_region_evacuation_continues_open_tcp_and_drains_origin_ip_pool() {
         worker_addr: sw1.local_tunnel_addr(),
         region_id: region1_id,
         epoch: PlacementEpoch(1),
+        tenant_id,
         network_id,
         mesh_ids: MeshSet::EMPTY,
     });
@@ -1015,6 +1016,7 @@ fn m11_cross_region_evacuation_continues_open_tcp_and_drains_origin_ip_pool() {
         worker_addr: sw2.local_tunnel_addr(),
         region_id: region2_id,
         epoch: PlacementEpoch(2),
+        tenant_id,
         network_id,
         mesh_ids: MeshSet::EMPTY,
     });

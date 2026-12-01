@@ -8,9 +8,15 @@
 //   ckpt symbols                 driver version and checkpoint symbol presence
 //   ckpt hold [MiB]              allocate, print "READY pid=N", verify on a stdin line
 //   ckpt api [MiB]               lock / checkpoint / restore / unlock on a forked child
-//   ckpt uvm                     the same with cuMemAllocManaged memory in the child
+//   ckpt uvm [lock]              the same with cuMemAllocManaged memory in the child;
+//                                with "lock", lock and unlock only (no checkpoint attempt)
+//   ckpt maps                    /dev/nvidia* mappings of a child without and with managed
+//                                memory, as /proc/<pid>/maps shows them
 //   ckpt custom [MiB] [freeze]   Custom Storage checkpoint+restore (CUDA 13.4+ headers);
 //                                with "freeze", SIGSTOP the child during each copy
+//
+// With CKPT_PTX=<file> (ckpt_kernel.cu built with nvcc -ptx) the child launches a kernel over
+// its device memory before the sequence and again after it, and verifies the result.
 //
 // -DNO_CUSTOM_STORAGE builds without the Custom Storage test (fallback if it fails to
 // compile against the installed headers).
@@ -19,6 +25,7 @@
 #define _GNU_SOURCE
 #include <cuda.h>
 #include <dlfcn.h>
+#include <errno.h>
 #include <poll.h>
 #include <pthread.h>
 #include <signal.h>
@@ -118,7 +125,19 @@ struct hold {
     size_t size;
     int *managed;
     size_t managed_n;
+    CUfunction add_one;
+    unsigned char launches;
 };
+
+// One launch of add_one over the device memory; 0 with no kernel loaded.
+static CUresult hold_launch(struct hold *h) {
+    if (!h->add_one) return CUDA_SUCCESS;
+    void *args[] = {&h->dev, &h->size};
+    CUresult r = cuLaunchKernel(h->add_one, (unsigned)((h->size + 255) / 256), 1, 1, 256, 1, 1, 0, 0, args, 0);
+    if (!r) r = cuCtxSynchronize();
+    if (!r) h->launches++;
+    return r;
+}
 
 static int hold_alloc(struct hold *h, size_t mib, int managed) {
     CUdevice d;
@@ -129,6 +148,13 @@ static int hold_alloc(struct hold *h, size_t mib, int managed) {
         (r = cuCtxSetCurrent(ctx)) || (r = cuMemAlloc(&h->dev, h->size)) ||
         (r = cuMemsetD8(h->dev, PATTERN, h->size))) {
         printf("  child alloc: %s (%d)\n", errname(r), (int)r);
+        return 0;
+    }
+    const char *ptx = getenv("CKPT_PTX");
+    CUmodule mod;
+    if (ptx && *ptx && ((r = cuModuleLoad(&mod, ptx)) || (r = cuModuleGetFunction(&h->add_one, mod, "add_one")) ||
+                        (r = hold_launch(h)))) {
+        printf("  child kernel before the sequence: %s (%d)\n", errname(r), (int)r);
         return 0;
     }
     if (managed) {
@@ -148,6 +174,12 @@ static int hold_verify(struct hold *h) {
     size_t chunk = 64 << 20;
     unsigned char *buf = malloc(chunk);
     int ok = buf != NULL;
+    CUresult k = hold_launch(h);
+    if (k) {
+        printf("  child kernel after the sequence: %s (%d)\n", errname(k), (int)k);
+        ok = 0;
+    }
+    unsigned char want = (unsigned char)(PATTERN + h->launches);
     for (size_t off = 0; ok && off < h->size; off += chunk) {
         size_t n = h->size - off < chunk ? h->size - off : chunk;
         CUresult r = cuMemcpyDtoH(buf, h->dev + off, n);
@@ -155,7 +187,7 @@ static int hold_verify(struct hold *h) {
             printf("  child verify cuMemcpyDtoH: %s (%d)\n", errname(r), (int)r);
             ok = 0;
         }
-        for (size_t i = 0; ok && i < n; i++) ok = buf[i] == PATTERN;
+        for (size_t i = 0; ok && i < n; i++) ok = buf[i] == want;
     }
     for (size_t i = 0; ok && i < h->managed_n; i++) ok = h->managed[i] == (int)i;
     free(buf);
@@ -205,8 +237,10 @@ static int spawn(struct child *c, size_t mib, int managed) {
         printf("  child pid=%d failed to allocate (%c)\n", c->pid, b ? b : '-');
         return 0;
     }
-    printf("  child pid=%d holds %zu MiB device memory%s\n", c->pid, mib,
-           managed ? " + 64 MiB managed (UVM)" : "");
+    const char *ptx = getenv("CKPT_PTX");
+    printf("  child pid=%d holds %zu MiB device memory%s%s\n", c->pid, mib,
+           managed ? " + 64 MiB managed (UVM)" : "",
+           ptx && *ptx ? "; kernel launched before, and again before verify" : "");
     return 1;
 }
 
@@ -224,7 +258,7 @@ static void finish(struct child *c) {
     close(c->sock);
 }
 
-static int api(size_t mib, int managed) {
+static int api(size_t mib, int managed, int lock_only) {
     struct child c;
     if (!spawn(&c, mib, managed)) return 1;
     if (!load()) {
@@ -250,10 +284,12 @@ static int api(size_t mib, int managed) {
     }
     CUcheckpointCheckpointArgs ca;
     memset(&ca, 0, sizeof ca);
-    t0 = now_ms();
-    CUresult ckpt = report("cuCheckpointProcessCheckpoint",
-                           p_cuCheckpointProcessCheckpoint(c.pid, &ca), t0);
-    printf("  state: %s\n", state(c.pid));
+    CUresult ckpt = CUDA_ERROR_UNKNOWN;
+    if (!lock_only) {
+        t0 = now_ms();
+        ckpt = report("cuCheckpointProcessCheckpoint", p_cuCheckpointProcessCheckpoint(c.pid, &ca), t0);
+        printf("  state: %s\n", state(c.pid));
+    }
     if (ckpt == CUDA_SUCCESS) {
         t0 = now_ms();
         report("cuCheckpointProcessRestore", p_cuCheckpointProcessRestore(c.pid, NULL), t0);
@@ -266,6 +302,40 @@ static int api(size_t mib, int managed) {
         printf("  lock->unlock pause: %.2f ms\n", now_ms() - pause0);
     }
     finish(&c);
+    return 0;
+}
+
+// Counts and sizes only: addresses are not printed.
+static int maps_of(struct child *c, const char *label) {
+    char path[64], line[512];
+    snprintf(path, sizeof path, "/proc/%d/maps", c->pid);
+    FILE *f = fopen(path, "r");
+    if (!f) {
+        printf("  %s: cannot read %s: %s\n", label, path, strerror(errno));
+        return 1;
+    }
+    unsigned long uvm_n = 0, uvm_kib = 0, other_n = 0, other_kib = 0;
+    while (fgets(line, sizeof line, f)) {
+        unsigned long lo, hi;
+        if (!strstr(line, "/dev/nvidia") || sscanf(line, "%lx-%lx", &lo, &hi) != 2) continue;
+        const char *uvm = strstr(line, "/dev/nvidia-uvm");
+        if (uvm && (uvm[15] == '\n' || uvm[15] == ' ' || !uvm[15])) uvm_n++, uvm_kib += (hi - lo) >> 10;
+        else other_n++, other_kib += (hi - lo) >> 10;
+    }
+    fclose(f);
+    printf("  %s: /dev/nvidia-uvm mappings=%lu (%lu KiB), other /dev/nvidia* mappings=%lu (%lu KiB)\n",
+           label, uvm_n, uvm_kib, other_n, other_kib);
+    return 0;
+}
+
+static int maps(void) {
+    for (int managed = 0; managed < 2; managed++) {
+        struct child c;
+        if (!spawn(&c, 64, managed)) return 1;
+        int rc = maps_of(&c, managed ? "device + managed memory" : "device memory only");
+        finish(&c);
+        if (rc) return rc;
+    }
     return 0;
 }
 
@@ -393,7 +463,9 @@ static int custom(size_t mib, int frz) {
         finish(&c);
         return 1;
     }
-    for (unsigned i = 0; i < info->deviceCount; i++)
+    // The driver owns info and may free it in cuCheckpointOperationComplete.
+    unsigned ndev = info->deviceCount;
+    for (unsigned i = 0; i < ndev; i++)
         printf("  device %u: %zu bytes to copy\n", i, (size_t)info->perDeviceData[i].size);
     if (frz) freeze(c.pid);
     struct job ck = {.info = info, .host = host, .restore = 0, .where = "start"};
@@ -409,7 +481,7 @@ static int custom(size_t mib, int frz) {
     t0 = now_ms();
     r = report("cuCheckpointProcessRestore(custom)", p_cuCheckpointProcessRestore(c.pid, &ra), t0);
     printf("  state: %s\n", state(c.pid));
-    if (r || !rinfo || rinfo->deviceCount != info->deviceCount) {
+    if (r || !rinfo || rinfo->deviceCount != ndev) {
         finish(&c);
         _exit(1);
     }
@@ -423,7 +495,7 @@ static int custom(size_t mib, int frz) {
     report("cuCheckpointProcessUnlock", p_cuCheckpointProcessUnlock(c.pid, NULL), t0);
     printf("  state: %s\n", state(c.pid));
     printf("  lock->unlock pause: %.2f ms\n", now_ms() - pause0);
-    for (unsigned i = 0; i < info->deviceCount; i++) cuMemFreeHost(host[i]);
+    for (unsigned i = 0; i < ndev; i++) cuMemFreeHost(host[i]);
     finish(&c);
     return 0;
 }
@@ -445,9 +517,10 @@ int main(int argc, char **argv) {
     size_t mib = argc > 2 ? strtoul(argv[2], NULL, 10) : 256;
     if (!strcmp(mode, "symbols")) return symbols();
     if (!strcmp(mode, "hold")) return hold_main(mib);
-    if (!strcmp(mode, "api")) return api(mib, 0);
-    if (!strcmp(mode, "uvm")) return api(64, 1);
+    if (!strcmp(mode, "api")) return api(mib, 0, 0);
+    if (!strcmp(mode, "uvm")) return api(64, 1, argc > 2 && !strcmp(argv[2], "lock"));
+    if (!strcmp(mode, "maps")) return maps();
     if (!strcmp(mode, "custom")) return custom(mib, argc > 3 && !strcmp(argv[3], "freeze"));
-    fprintf(stderr, "usage: ckpt symbols|hold [MiB]|api [MiB]|uvm|custom [MiB] [freeze]\n");
+    fprintf(stderr, "usage: ckpt symbols|hold [MiB]|api [MiB]|uvm [lock]|maps|custom [MiB] [freeze]\n");
     return 2;
 }
