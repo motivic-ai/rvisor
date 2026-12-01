@@ -2931,6 +2931,7 @@ impl FsSnapshotGuard {
             tty_pty_id: Some(tty_pty_id),
             tty_quiesce: Some(tty_quiesce),
             has_volumes: false,
+            volumes: None,
             root_is_tmpfs: true,
             image: None,
             vfs: Arc::downgrade(vfs),
