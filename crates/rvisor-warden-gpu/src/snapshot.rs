@@ -981,7 +981,9 @@ impl GpuSnapshotOrchestrator {
     ///
     /// Restores GPU state onto the same GPUs (identity UUID mapping), unlocks
     /// CUDA processes (freeing checkpoint host RAM), drops headroom to 0,
-    /// unparks faulted threads, opens the proxy gate, and resumes all tasks.
+    /// unparks faulted threads, resumes all tasks, and opens the proxy gate.
+    /// On failure, the world stays stopped and the proxy gate stays closed;
+    /// the caller must terminate or fence the sandbox.
     pub fn resume_source<'s, B: BrokerTransport>(
         &self,
         image: &GpuSnapshotImage,
@@ -999,7 +1001,9 @@ impl GpuSnapshotOrchestrator {
     /// Enforces exact hardware + PCI ID + driver version match, computes
     /// `old_uuid -> new_uuid` remapping, inherits table-persisted memory
     /// headroom & parked tasks BEFORE restoring, restores CUDA state, unlocks,
-    /// drops headroom, unparks faulted threads, opens the gate, and resumes!
+    /// drops headroom, unparks faulted threads, resumes all tasks, and opens
+    /// the gate. On failure after arming the gate, the world stays stopped and
+    /// the proxy gate stays closed; the caller must terminate or fence the sandbox.
     pub fn restore_from_snapshot<'s, B: BrokerTransport>(
         &self,
         image: &GpuSnapshotImage,
@@ -1033,7 +1037,7 @@ impl GpuSnapshotOrchestrator {
             && let Err(err) = target_process_ctrl
                 .allocate_guest_anonymous_ram(image.state.guest_ram_checkpoint_bytes)
         {
-            cleanup_restore_failure(target_proxy, target_process_ctrl, 0);
+            cleanup_restore_failure(target_process_ctrl, 0);
             return Err(err);
         }
 
@@ -1077,6 +1081,9 @@ impl GpuSnapshotOrchestrator {
         Ok((image, report))
     }
 
+    /// Restore and unlock every checkpointed CUDA process, then resume tasks and
+    /// open the proxy gate. On any error, the world stays stopped and the proxy
+    /// gate stays closed; the caller must terminate or fence the sandbox.
     #[allow(clippy::too_many_arguments)]
     fn finish_restore<'s, B: BrokerTransport>(
         &self,
@@ -1093,7 +1100,7 @@ impl GpuSnapshotOrchestrator {
 
         if image.state.storage_mode == CheckpointStorageMode::CustomStorage && custom_sink.is_none()
         {
-            cleanup_restore_failure(proxy, process_ctrl, remaining_guest_ram);
+            cleanup_restore_failure(process_ctrl, remaining_guest_ram);
             return Err(SnapshotError::MissingCustomStorageSink);
         }
 
@@ -1103,7 +1110,7 @@ impl GpuSnapshotOrchestrator {
             let tid = match driver.get_restore_thread_id(proc_rec.tgid) {
                 Ok(t) => t.or(proc_rec.restore_thread_tid),
                 Err(err) => {
-                    cleanup_restore_failure(proxy, process_ctrl, remaining_guest_ram);
+                    cleanup_restore_failure(process_ctrl, remaining_guest_ram);
                     return Err(SnapshotError::Driver(err));
                 }
             };
@@ -1113,13 +1120,13 @@ impl GpuSnapshotOrchestrator {
         let mut restored_tgids = Vec::with_capacity(image.cuda_processes.len());
         for proc_rec in &image.cuda_processes {
             if proxy.passthrough().in_flight_tracker().is_fenced() {
-                cleanup_restore_failure(proxy, process_ctrl, remaining_guest_ram);
+                cleanup_restore_failure(process_ctrl, remaining_guest_ram);
                 return Err(SnapshotError::Fenced);
             }
 
             // Watchdog before restore (gVisor #17899).
             if let Err(err) = handle_device_faults_with_watchdog(process_ctrl, &restore_tids) {
-                cleanup_restore_failure(proxy, process_ctrl, remaining_guest_ram);
+                cleanup_restore_failure(process_ctrl, remaining_guest_ram);
                 return Err(err);
             }
 
@@ -1130,19 +1137,19 @@ impl GpuSnapshotOrchestrator {
                 process_ctrl,
                 custom_sink,
             ) {
-                cleanup_restore_failure(proxy, process_ctrl, remaining_guest_ram);
+                cleanup_restore_failure(process_ctrl, remaining_guest_ram);
                 return Err(SnapshotError::Driver(err));
             }
 
             // Watchdog after restore call.
             if let Err(err) = handle_device_faults_with_watchdog(process_ctrl, &restore_tids) {
                 let _ = driver.unlock_process(proc_rec.tgid);
-                cleanup_restore_failure(proxy, process_ctrl, remaining_guest_ram);
+                cleanup_restore_failure(process_ctrl, remaining_guest_ram);
                 return Err(err);
             }
 
             if let Err(err) = driver.unlock_process(proc_rec.tgid) {
-                cleanup_restore_failure(proxy, process_ctrl, remaining_guest_ram);
+                cleanup_restore_failure(process_ctrl, remaining_guest_ram);
                 return Err(SnapshotError::Driver(err));
             }
 
@@ -1154,17 +1161,17 @@ impl GpuSnapshotOrchestrator {
             restored_tgids.push(proc_rec.tgid);
         }
 
-        // Drop headroom back to 0 at unlock, unpark faulted tasks, open gate, resume all!
+        // Drop headroom back to 0 at unlock, unpark faulted tasks, resume all, then open gate.
         let dropped_headroom_bytes = process_ctrl.memory_headroom_bytes();
         process_ctrl.set_memory_headroom(0);
         let unparked_tasks = process_ctrl.unpark_all_tasks();
-        proxy.open_gate();
         if let Err(err) = process_ctrl.resume_all() {
             if remaining_guest_ram > 0 {
                 process_ctrl.free_guest_anonymous_ram(remaining_guest_ram);
             }
             return Err(err);
         }
+        proxy.open_gate();
 
         Ok(RestoreReport {
             remapping,
@@ -1177,17 +1184,12 @@ impl GpuSnapshotOrchestrator {
     }
 }
 
-fn cleanup_restore_failure<B: BrokerTransport>(
-    proxy: &NvidiaProxy<B>,
-    process_ctrl: &mut dyn SandboxProcessControl,
-    remaining_guest_ram: u64,
-) {
+fn cleanup_restore_failure(process_ctrl: &mut dyn SandboxProcessControl, remaining_guest_ram: u64) {
     if remaining_guest_ram > 0 {
         process_ctrl.free_guest_anonymous_ram(remaining_guest_ram);
     }
     process_ctrl.set_memory_headroom(0);
     let _ = process_ctrl.unpark_all_tasks();
-    proxy.open_gate();
 }
 
 fn unlock_all_reverse(driver: &mut dyn CudaCheckpointDriver, locked_tgids: &[u32]) {

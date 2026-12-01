@@ -782,7 +782,8 @@ fn gvisor_17899_restore_thread_sigsegvlock_watchdog_aborts_checkpoint_and_restor
                 fault_addr: 0x7F00_BEEF,
             }
         );
-        assert_eq!(target_proxy.gate().state(), GateState::Open);
+        assert_eq!(target_proxy.gate().state(), GateState::Armed);
+        assert_eq!(target_ctrl.resume_all_count, 0);
         assert_eq!(target_ctrl.memory_headroom_bytes(), 0);
         assert_eq!(target_ctrl.memory_usage_bytes(), 0);
     }
@@ -1467,7 +1468,8 @@ fn partial_checkpoint_rollback_multi_process_restore_abort_and_spilled_clone() {
         assert_eq!(abort_ctrl.memory_usage_bytes(), 3 * MIB);
         assert_eq!(abort_ctrl.spilled_bytes(), 0);
         assert_eq!(abort_ctrl.memory_headroom_bytes(), 0);
-        assert_eq!(target_proxy.gate().state(), GateState::Open);
+        assert_eq!(abort_ctrl.resume_all_count, 0);
+        assert_eq!(target_proxy.gate().state(), GateState::Armed);
     }
 }
 
@@ -1654,4 +1656,201 @@ fn scrub_health_report_quarantines_failed_canary_ecc_u64_max_gen_and_store_io_er
         mgr_rel_eio.state(&slot).unwrap().is_dirty(),
         "slot MUST transition to Dirty even when store remove fails"
     );
+}
+
+struct FailingResumeAllCtrl {
+    inner: MockSandboxProcessControl,
+}
+
+impl SandboxProcessControl for FailingResumeAllCtrl {
+    fn all_tasks(&self) -> Vec<TaskInfo> {
+        self.inner.all_tasks()
+    }
+    fn pause_process(&mut self, tgid: u32) -> Result<(), SnapshotError> {
+        self.inner.pause_process(tgid)
+    }
+    fn resume_process(&mut self, tgid: u32) -> Result<(), SnapshotError> {
+        self.inner.resume_process(tgid)
+    }
+    fn stop_the_world(&mut self) -> Result<(), SnapshotError> {
+        self.inner.stop_the_world()
+    }
+    fn resume_all(&mut self) -> Result<(), SnapshotError> {
+        Err(SnapshotError::ProcessControl(
+            "injected resume_all failure".into(),
+        ))
+    }
+    fn base_memory_limit_bytes(&self) -> u64 {
+        self.inner.base_memory_limit_bytes()
+    }
+    fn memory_headroom_bytes(&self) -> u64 {
+        self.inner.memory_headroom_bytes()
+    }
+    fn memory_usage_bytes(&self) -> u64 {
+        self.inner.memory_usage_bytes()
+    }
+    fn spill_window_bytes(&self) -> Option<u64> {
+        self.inner.spill_window_bytes()
+    }
+    fn set_spill_window(&mut self, window_bytes: Option<u64>) {
+        self.inner.set_spill_window(window_bytes)
+    }
+    fn spilled_bytes(&self) -> u64 {
+        self.inner.spilled_bytes()
+    }
+    fn set_memory_headroom(&mut self, headroom_bytes: u64) {
+        self.inner.set_memory_headroom(headroom_bytes)
+    }
+    fn allocate_guest_anonymous_ram(&mut self, bytes: u64) -> Result<(), SnapshotError> {
+        self.inner.allocate_guest_anonymous_ram(bytes)
+    }
+    fn free_guest_anonymous_ram(&mut self, bytes: u64) {
+        self.inner.free_guest_anonymous_ram(bytes)
+    }
+    fn park_faulted_task(&mut self, tid: u32, fault_addr: u64) {
+        self.inner.park_faulted_task(tid, fault_addr)
+    }
+    fn unpark_all_tasks(&mut self) -> Vec<u32> {
+        self.inner.unpark_all_tasks()
+    }
+    fn parked_tasks(&self) -> Vec<u32> {
+        self.inner.parked_tasks()
+    }
+    fn drain_device_mapping_faults(&mut self) -> Vec<DeviceMappingFault> {
+        self.inner.drain_device_mapping_faults()
+    }
+    fn report_device_mapping_fault(&mut self, fault: DeviceMappingFault) {
+        self.inner.report_device_mapping_fault(fault)
+    }
+}
+
+#[test]
+fn failed_resume_source_and_restore_oom_keep_proxy_gate_closed() {
+    const MIB: u64 = 1024 * 1024;
+    let orch = GpuSnapshotOrchestrator::new(SnapshotConfig::default());
+
+    // Part A: Source resume failure keeps gate Armed and world stopped while teardown close_fd works.
+    let image = {
+        let src_gpu = h100_gpu(0, 0x100, 0x31);
+        let src_proxy = NvidiaProxy::new(
+            MockNvidiaBroker::new(vec![src_gpu.clone()]),
+            vec![src_gpu.clone()],
+            CapabilityMask::DEFAULT_COMPUTE,
+        );
+        let ctl = src_proxy.open_ctl(0).unwrap();
+        seed_checkpointable_vram(&src_proxy, 0x31, 2 * MIB);
+
+        let mut src_ctrl = MockSandboxProcessControl::new(8 * MIB, 2 * MIB);
+        src_ctrl.add_task(TaskInfo {
+            tid: 100,
+            tgid: 100,
+            is_leader: true,
+            open_device_fds: vec![ctl.guest_fd],
+        });
+        let mut src_driver = MockCudaCheckpointDriver::new(true);
+        src_driver.register_process(100, src_gpu.uuid, vec![0xAA; (2 * MIB) as usize], Some(102));
+
+        let image = orch
+            .take_snapshot(
+                &src_proxy,
+                &PinnedExtentTracker::new(),
+                &InMemoryExtentBacking::new(),
+                &mut src_ctrl,
+                &mut src_driver,
+                None,
+            )
+            .unwrap();
+        assert_eq!(src_proxy.gate().state(), GateState::Armed);
+
+        src_driver.inject_fault_during_restore = Some(DeviceMappingFault {
+            tgid: 100,
+            tid: 102,
+            fault_addr: 0x2000,
+        });
+        let err = orch
+            .resume_source(&image, &src_proxy, &mut src_ctrl, &mut src_driver, None)
+            .unwrap_err();
+        assert_eq!(
+            err,
+            SnapshotError::RestoreThreadFaulted {
+                tgid: 100,
+                tid: 102,
+                fault_addr: 0x2000,
+            }
+        );
+        assert_eq!(src_proxy.gate().state(), GateState::Armed);
+        assert!(src_ctrl.is_world_stopped());
+        assert_eq!(src_ctrl.memory_headroom_bytes(), 0);
+        assert_eq!(src_ctrl.memory_usage_bytes(), 2 * MIB);
+        assert!(src_proxy.export_upgrade_state().is_err());
+        src_proxy.close_fd(ctl.guest_fd).unwrap();
+        image
+    };
+
+    // Part B: restore_from_snapshot OOM in allocate_guest_anonymous_ram keeps gate Armed.
+    {
+        let target_gpu = h100_gpu(1, 0x200, 0x32);
+        let target_proxy = NvidiaProxy::new(
+            MockNvidiaBroker::new(vec![target_gpu.clone()]),
+            vec![target_gpu],
+            CapabilityMask::DEFAULT_COMPUTE,
+        );
+        let mut target_ctrl = MockSandboxProcessControl::new(4 * MIB, 5 * MIB);
+        let mut target_driver = MockCudaCheckpointDriver::new(true);
+
+        let err = orch
+            .restore_from_snapshot(
+                &image,
+                &target_proxy,
+                &mut target_ctrl,
+                &mut target_driver,
+                None,
+            )
+            .unwrap_err();
+        assert!(matches!(err, SnapshotError::OutOfMemory { .. }));
+        assert_eq!(target_proxy.gate().state(), GateState::Armed);
+        assert_eq!(target_ctrl.memory_headroom_bytes(), 0);
+        assert_eq!(target_ctrl.resume_all_count, 0);
+    }
+
+    // Part C: resume_all() failure at end of finish_restore keeps gate Armed.
+    {
+        let src_gpu = h100_gpu(0, 0x100, 0x33);
+        let src_proxy = NvidiaProxy::new(
+            MockNvidiaBroker::new(vec![src_gpu.clone()]),
+            vec![src_gpu.clone()],
+            CapabilityMask::DEFAULT_COMPUTE,
+        );
+        let ctl = src_proxy.open_ctl(0).unwrap();
+        seed_checkpointable_vram(&src_proxy, 0x33, MIB);
+
+        let mut inner = MockSandboxProcessControl::new(8 * MIB, MIB);
+        inner.add_task(TaskInfo {
+            tid: 100,
+            tgid: 100,
+            is_leader: true,
+            open_device_fds: vec![ctl.guest_fd],
+        });
+        let mut ctrl = FailingResumeAllCtrl { inner };
+        let mut driver = MockCudaCheckpointDriver::new(true);
+        driver.register_process(100, src_gpu.uuid, vec![0xBB; MIB as usize], Some(102));
+
+        let snap = orch
+            .take_snapshot(
+                &src_proxy,
+                &PinnedExtentTracker::new(),
+                &InMemoryExtentBacking::new(),
+                &mut ctrl,
+                &mut driver,
+                None,
+            )
+            .unwrap();
+        let err = orch
+            .resume_source(&snap, &src_proxy, &mut ctrl, &mut driver, None)
+            .unwrap_err();
+        assert!(matches!(err, SnapshotError::ProcessControl(_)));
+        assert_eq!(src_proxy.gate().state(), GateState::Armed);
+        assert!(ctrl.inner.is_world_stopped());
+        assert_eq!(ctrl.inner.memory_headroom_bytes(), 0);
+    }
 }
