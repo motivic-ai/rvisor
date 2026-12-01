@@ -6,6 +6,7 @@ use std::fmt;
 
 use rvisor_infra_log::JobState;
 use rvisor_infra_log::rpc::JobSummary;
+use rvisor_infra_svid::base64url::{self, Base64UrlError};
 use rvisor_protocol::{JobId, ShardId, TenantId};
 
 use crate::tenancy::AuthIdentity;
@@ -38,9 +39,6 @@ const MAX_DECODED_BYTES: usize = FIXED_PREFIX_LEN
     + POSITION_LEN
     + SHARD_COUNT_LEN
     + MAX_SHARD_ENTRIES * SHARD_ENTRY_LEN;
-
-const B64URL_ALPHABET: &[u8; 64] =
-    b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
 
 /// Caller visibility scope bound into a pagination token.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -124,13 +122,13 @@ impl CursorToken {
             buf.extend_from_slice(&shard.to_le_bytes());
             buf.extend_from_slice(&seq.to_le_bytes());
         }
-        base64url_encode(&buf)
+        base64url::encode(&buf)
     }
 
     /// Strictly decode a token, rejecting invalid base64, unsupported versions,
     /// truncation, trailing bytes, oversized shard counts, or unsorted shard entries.
     pub(crate) fn decode(raw: &str) -> Result<Self, CursorError> {
-        let bytes = base64url_decode_bounded(raw, MAX_DECODED_BYTES)?;
+        let bytes = base64url::decode_bounded(raw, MAX_DECODED_BYTES).map_err(map_base64_err)?;
         if bytes.len() < FIXED_PREFIX_LEN {
             return Err(CursorError("cursor is truncated".into()));
         }
@@ -509,74 +507,16 @@ fn read_u64_le(bytes: &[u8], off: &mut usize) -> Result<u64, CursorError> {
     Ok(val)
 }
 
-fn base64url_encode(input: &[u8]) -> String {
-    let mut out = String::with_capacity((input.len() / 3) * 4 + 4);
-    for chunk in input.chunks(3) {
-        let b0 = chunk[0];
-        let b1 = if chunk.len() > 1 { chunk[1] } else { 0 };
-        let b2 = if chunk.len() > 2 { chunk[2] } else { 0 };
-
-        out.push(B64URL_ALPHABET[(b0 >> 2) as usize] as char);
-        out.push(B64URL_ALPHABET[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
-        if chunk.len() > 1 {
-            out.push(B64URL_ALPHABET[(((b1 & 0x0f) << 2) | (b2 >> 6)) as usize] as char);
+fn map_base64_err(err: Base64UrlError) -> CursorError {
+    CursorError(
+        match err {
+            Base64UrlError::InvalidLength => "invalid base64url length",
+            Base64UrlError::TooLarge => "cursor exceeds maximum allowed size",
+            Base64UrlError::InvalidByte(_) => "invalid base64url character",
+            Base64UrlError::NonCanonicalTrailingBits => "non-canonical base64url trailing bits",
         }
-        if chunk.len() > 2 {
-            out.push(B64URL_ALPHABET[(b2 & 0x3f) as usize] as char);
-        }
-    }
-    out
-}
-
-fn base64url_decode_bounded(input: &str, max_decoded: usize) -> Result<Vec<u8>, CursorError> {
-    let bytes = input.as_bytes();
-    let rem = bytes.len() % 4;
-    if rem == 1 {
-        return Err(CursorError("invalid base64url length".into()));
-    }
-    let decoded_len = (bytes.len() / 4) * 3
-        + match rem {
-            0 => 0,
-            2 => 1,
-            3 => 2,
-            _ => unreachable!(),
-        };
-    if decoded_len > max_decoded {
-        return Err(CursorError("cursor exceeds maximum allowed size".into()));
-    }
-    let mut out = Vec::with_capacity(decoded_len);
-    for chunk in bytes.chunks(4) {
-        let mut vals = [0u8; 4];
-        for (i, &b) in chunk.iter().enumerate() {
-            vals[i] = decode_b64url_byte(b)?;
-        }
-        out.push((vals[0] << 2) | (vals[1] >> 4));
-        if chunk.len() == 2 {
-            if vals[1] & 0x0f != 0 {
-                return Err(CursorError("non-canonical base64url trailing bits".into()));
-            }
-        } else if chunk.len() == 3 {
-            if vals[2] & 0x03 != 0 {
-                return Err(CursorError("non-canonical base64url trailing bits".into()));
-            }
-            out.push((vals[1] << 4) | (vals[2] >> 2));
-        } else {
-            out.push((vals[1] << 4) | (vals[2] >> 2));
-            out.push((vals[2] << 6) | vals[3]);
-        }
-    }
-    Ok(out)
-}
-
-fn decode_b64url_byte(b: u8) -> Result<u8, CursorError> {
-    match b {
-        b'A'..=b'Z' => Ok(b - b'A'),
-        b'a'..=b'z' => Ok(b - b'a' + 26),
-        b'0'..=b'9' => Ok(b - b'0' + 52),
-        b'-' => Ok(62),
-        b'_' => Ok(63),
-        _ => Err(CursorError("invalid base64url character".into())),
-    }
+        .into(),
+    )
 }
 
 #[cfg(test)]
@@ -682,27 +622,27 @@ mod tests {
             0,
             0,
         ];
-        let valid_enc = base64url_encode(&valid_raw);
+        let valid_enc = base64url::encode(&valid_raw);
         assert!(CursorToken::decode(&valid_enc).is_ok());
 
         // Wrong version
         for bad_ver in [0u8, 2, 255] {
             let mut raw = valid_raw.clone();
             raw[0] = bad_ver;
-            assert!(CursorToken::decode(&base64url_encode(&raw)).is_err());
+            assert!(CursorToken::decode(&base64url::encode(&raw)).is_err());
         }
 
         // Invalid kind, state_filter, scope_kind
         for (idx, bad) in [(1, 2u8), (2, 5u8), (3, 2u8)] {
             let mut raw = valid_raw.clone();
             raw[idx] = bad;
-            assert!(CursorToken::decode(&base64url_encode(&raw)).is_err());
+            assert!(CursorToken::decode(&base64url::encode(&raw)).is_err());
         }
 
         // Truncation at every byte length shorter than valid_raw
         for len in 0..valid_raw.len() {
             assert!(
-                CursorToken::decode(&base64url_encode(&valid_raw[..len])).is_err(),
+                CursorToken::decode(&base64url::encode(&valid_raw[..len])).is_err(),
                 "expected truncation failure at len={len}"
             );
         }
@@ -710,26 +650,26 @@ mod tests {
         // Truncated tenant_id / position / shard entries
         let mut trunc_tenant = vec![TOKEN_VERSION, KIND_WATERMARK, STATE_NONE, SCOPE_TENANT];
         trunc_tenant.extend_from_slice(&[1, 2, 3, 4]);
-        assert!(CursorToken::decode(&base64url_encode(&trunc_tenant)).is_err());
+        assert!(CursorToken::decode(&base64url::encode(&trunc_tenant)).is_err());
 
         let mut trunc_pos = vec![TOKEN_VERSION, KIND_BACKWARD, STATE_NONE, SCOPE_ALL];
         trunc_pos.extend_from_slice(&[0; 9]);
-        assert!(CursorToken::decode(&base64url_encode(&trunc_pos)).is_err());
+        assert!(CursorToken::decode(&base64url::encode(&trunc_pos)).is_err());
 
         let mut trunc_entries = vec![TOKEN_VERSION, KIND_WATERMARK, STATE_NONE, SCOPE_ALL];
         trunc_entries.extend_from_slice(&2u32.to_le_bytes());
         trunc_entries.extend_from_slice(&[0; 10]); // only 1 entry instead of 2
-        assert!(CursorToken::decode(&base64url_encode(&trunc_entries)).is_err());
+        assert!(CursorToken::decode(&base64url::encode(&trunc_entries)).is_err());
 
         // Trailing bytes
         let mut trailing = valid_raw.clone();
         trailing.push(0);
-        assert!(CursorToken::decode(&base64url_encode(&trailing)).is_err());
+        assert!(CursorToken::decode(&base64url::encode(&trailing)).is_err());
 
         // More shard entries than u16::MAX (65536)
         let mut too_many_shards = vec![TOKEN_VERSION, KIND_WATERMARK, STATE_NONE, SCOPE_ALL];
         too_many_shards.extend_from_slice(&(u32::from(u16::MAX) + 1).to_le_bytes());
-        assert!(CursorToken::decode(&base64url_encode(&too_many_shards)).is_err());
+        assert!(CursorToken::decode(&base64url::encode(&too_many_shards)).is_err());
 
         // Unsorted / duplicate shard entries
         let mut dup_shards = vec![TOKEN_VERSION, KIND_WATERMARK, STATE_NONE, SCOPE_ALL];
@@ -738,7 +678,7 @@ mod tests {
         dup_shards.extend_from_slice(&10u64.to_le_bytes());
         dup_shards.extend_from_slice(&1u16.to_le_bytes());
         dup_shards.extend_from_slice(&20u64.to_le_bytes());
-        assert!(CursorToken::decode(&base64url_encode(&dup_shards)).is_err());
+        assert!(CursorToken::decode(&base64url::encode(&dup_shards)).is_err());
 
         let mut unsorted_shards = vec![TOKEN_VERSION, KIND_WATERMARK, STATE_NONE, SCOPE_ALL];
         unsorted_shards.extend_from_slice(&2u32.to_le_bytes());
@@ -746,46 +686,10 @@ mod tests {
         unsorted_shards.extend_from_slice(&10u64.to_le_bytes());
         unsorted_shards.extend_from_slice(&1u16.to_le_bytes());
         unsorted_shards.extend_from_slice(&20u64.to_le_bytes());
-        assert!(CursorToken::decode(&base64url_encode(&unsorted_shards)).is_err());
+        assert!(CursorToken::decode(&base64url::encode(&unsorted_shards)).is_err());
 
-        // Non-canonical base64url: padding `=`, standard `+`/`/`, whitespace, non-zero trailing bits
+        // Non-canonical base64url rejected via shared codec
         assert!(CursorToken::decode(&format!("{valid_enc}=")).is_err());
-        assert!(CursorToken::decode("AAAA+AAA").is_err());
-        assert!(CursorToken::decode("AAAA/AAA").is_err());
-        assert!(CursorToken::decode("AAAA AAA").is_err());
-
-        // valid_raw is 8 bytes -> 11 base64url chars (rem == 3, 2 trailing bits in last char).
-        // Flip the lowest bit of the last base64url char to make trailing bits non-canonical.
-        let mut non_canon_rem3 = valid_enc.into_bytes();
-        let last_idx = non_canon_rem3.len() - 1;
-        let last_val = decode_b64url_byte(non_canon_rem3[last_idx]).unwrap();
-        non_canon_rem3[last_idx] = B64URL_ALPHABET[(last_val | 0x01) as usize];
-        assert!(CursorToken::decode(std::str::from_utf8(&non_canon_rem3).unwrap()).is_err());
-
-        // 10-byte payload (rem == 2 -> 4 trailing bits in last char): flip lowest bit.
-        let raw_10 = [
-            TOKEN_VERSION,
-            KIND_WATERMARK,
-            STATE_NONE,
-            SCOPE_ALL,
-            0,
-            0,
-            0,
-            0,
-            0,
-            0,
-        ];
-        let mut non_canon_rem2 = base64url_encode(&raw_10).into_bytes();
-        let last_idx = non_canon_rem2.len() - 1;
-        let last_val = decode_b64url_byte(non_canon_rem2[last_idx]).unwrap();
-        non_canon_rem2[last_idx] = B64URL_ALPHABET[(last_val | 0x01) as usize];
-        assert!(
-            base64url_decode_bounded(
-                std::str::from_utf8(&non_canon_rem2).unwrap(),
-                MAX_DECODED_BYTES
-            )
-            .is_err()
-        );
 
         // Oversized input rejected before allocation
         let oversized = "A".repeat((MAX_DECODED_BYTES / 3 + 2) * 4);
