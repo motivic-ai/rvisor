@@ -225,7 +225,7 @@ pub enum Error {
         /// Exclusive upper limit of the boot identity map in bytes.
         limit: u64,
     },
-    /// Failed to spawn a vCPU worker thread.
+    /// Failed to spawn a vCPU or device worker thread.
     ThreadSpawn(io::ErrorKind),
 }
 
@@ -373,7 +373,7 @@ impl fmt::Display for Error {
                 f,
                 "kernel end {end:#x} exceeds boot identity-map limit {limit:#x}"
             ),
-            Self::ThreadSpawn(kind) => write!(f, "failed to spawn vCPU thread: {kind:?}"),
+            Self::ThreadSpawn(kind) => write!(f, "failed to spawn worker thread: {kind:?}"),
         }
     }
 }

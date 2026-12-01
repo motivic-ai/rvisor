@@ -594,6 +594,28 @@ impl Queue {
         Ok(())
     }
 
+    /// Returns `true` if `avail.idx` differs from the device's `next_avail` index.
+    ///
+    /// Performs a single `Acquire` load of `avail.idx` without faulting the queue or advancing
+    /// queue indices. Callers must still validate any subsequent [`Self::pop`].
+    pub fn has_available(&self, mem: &GuestMemory) -> Result<bool, Error> {
+        if self.faulted {
+            return Err(Error::QueueFaulted);
+        }
+        if !self.ready {
+            return Err(Error::QueueNotReady);
+        }
+        let avail_idx_addr =
+            self.avail_ring
+                .checked_add(AVAIL_IDX_OFFSET)
+                .ok_or(Error::AddressOverflow {
+                    addr: self.avail_ring.0,
+                    len: AVAIL_IDX_OFFSET,
+                })?;
+        let avail_idx = mem.load_u16(avail_idx_addr, Ordering::Acquire)?;
+        Ok(avail_idx != self.next_avail)
+    }
+
     /// Returns `true` if the driver wants a used-buffer interrupt (`VIRTQ_AVAIL_F_NO_INTERRUPT`
     /// clear in `avail.flags`).
     pub fn needs_notification(&self, mem: &GuestMemory) -> Result<bool, Error> {
@@ -967,5 +989,36 @@ mod tests {
             mem.load_u16(GuestAddress(USED_ADDR + 2), Ordering::Acquire),
             Ok(2)
         );
+    }
+
+    #[test]
+    fn has_available_tracks_avail_idx_and_queue_state() {
+        let mem = make_mem();
+        let mut q = Queue::new(4).expect("Queue::new");
+        assert_eq!(q.has_available(&mem), Err(Error::QueueNotReady));
+
+        q.set_size(4);
+        q.set_desc_table(GuestAddress(DESC_ADDR));
+        q.set_avail_ring(GuestAddress(AVAIL_ADDR));
+        q.set_used_ring(GuestAddress(USED_ADDR));
+        q.try_set_ready(&mem).expect("ready");
+        assert_eq!(q.has_available(&mem), Ok(false));
+
+        write_desc(&mem, 0, DATA_ADDR, 64, 0, 0);
+        mem.store_u16(GuestAddress(AVAIL_ADDR + 4), 0, Ordering::Relaxed)
+            .expect("avail ring");
+        mem.store_u16(GuestAddress(AVAIL_ADDR + 2), 1, Ordering::Release)
+            .expect("avail.idx = 1");
+        assert_eq!(q.has_available(&mem), Ok(true));
+
+        let chain = q.pop(&mem, 1024, 1024).expect("pop").expect("chain");
+        q.push_used(&mem, chain.head, 0).expect("push_used");
+        assert_eq!(q.has_available(&mem), Ok(false));
+
+        // Faulting the queue makes has_available report QueueFaulted.
+        mem.store_u16(GuestAddress(AVAIL_ADDR + 2), 10, Ordering::Release)
+            .expect("avail.idx = 10");
+        assert!(q.pop(&mem, 1024, 1024).is_err());
+        assert_eq!(q.has_available(&mem), Err(Error::QueueFaulted));
     }
 }
