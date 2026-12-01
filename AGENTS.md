@@ -10,6 +10,8 @@ A **job** is the unit the control plane deals in: the API creates one, the log a
 
 Implementation choices are decided by **benchmark performance and simplicity**, not rigid specification. Fewer clock cycles and simpler code win unless a concrete correctness edge case demands more complexity. Where a package brief notes alternative mechanisms, measure and pick.
 
+Before the first release, breaking changes to rvisor-owned protocols and stored formats are expected. Update producers, consumers, fixtures, and tests together. Keep one current encoding and reject unsupported versions. Retain an older format only for a concrete consumer or rollout the owner has asked to support. Apply this rule when reviewing changes to existing formats as well as new ones.
+
 ## Build, Check, and Test Commands
 
 Use `cargo xtask` for every repository check:
@@ -101,7 +103,7 @@ it, carves it into pieces as it sees fit, and may start further agents for those
 | swath | crates and directories |
 |---|---|
 | kernel | `rvisor-kernel-table`, `-frames`, `-task`, `-mm`, `-fs`, `-sys`, `rvisor-warden`, `rvisor-warden-control`, `-guestfs`, `-snapshot` |
-| platform | `rvisor-kernel-arch`, `rvisor-kernel-platform` (one lead per architecture) |
+| platform | `rvisor-kernel-arch`, `rvisor-kernel-platform`, `rvisor-vivid` (one lead per architecture) |
 | storage | `rvisor-blob`, `rvisor-ring`, `rvisor-worker-pager`, `rvisor-infra-registry`, `rvisor-image`, `rvisor-warden-volume`, `rvisor-infra-volume` |
 | control | `rvisor-protocol`, `rvisor-infra-log`, `-api`, `-membership`, `-scheduler`, `-autoscaler`, `-svid`, `-ami`, `rvisor-worker` |
 | network | `rvisor-kernel-net`, `rvisor-worker-switch`, `rvisor-infra-edge` |

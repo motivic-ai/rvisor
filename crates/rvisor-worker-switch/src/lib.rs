@@ -14,6 +14,7 @@ pub mod gso;
 pub mod location;
 pub mod nic;
 pub mod policy;
+pub mod policy_spec;
 pub mod ratelimit;
 pub mod shm_nic;
 pub mod switch;
@@ -49,7 +50,10 @@ pub use gso::{
     DEFAULT_IPV4_MSS, DEFAULT_IPV6_MSS, GroTable, MAX_GRO_IPV4_TOTAL, MAX_GRO_IPV6_PAYLOAD,
     segment_tcp_gso, segment_tcp_packet,
 };
-pub use location::{InMemoryLocationDirectory, LocationCache, LocationEntry, LocationLookup};
+pub use location::{
+    InMemoryLocationDirectory, LocationCache, LocationEntry, LocationLookup, MAX_MESH_MEMBERSHIPS,
+    MESH_ID_BIT, MeshSet, MeshSetError,
+};
 pub use nic::{
     DEFAULT_RING_CAPACITY, InMemoryNicPort, MAX_NIC_PAYLOAD_LEN, MIN_NIC_PROTOCOL_VERSION,
     NIC_FRAME_MAGIC, NIC_HELLO_MAGIC, NIC_PROTOCOL_VERSION, NicError, NicFrame, NicFrameFlags,
@@ -60,10 +64,15 @@ pub use policy::{
     CidrProto, CidrRule, DedicatedIngressIp, DeniedDestination, DomainPattern, DomainRule,
     EgressBlock, EgressDecision, EgressPolicy, ExportedFlowVerdict, ExportedSandboxState,
     ExportedVerdict, FlowKey, IpCidr, LearnedAllowance, MAX_FIRST_FLIGHT_BYTES,
-    MAX_FIRST_FLIGHT_PACKETS, ParseOutcome, PolicyDropReason, RuleAction, STATE_TOKEN_MAGIC,
-    STATE_TOKEN_VERSION, SandboxPolicyEngine, StateTokenError, build_tls_client_hello,
-    extract_http_host, extract_tls_sni, is_special_protected_ip, normalize_domain,
-    seal_sandbox_state, unseal_sandbox_state, validate_egress_source,
+    MAX_FIRST_FLIGHT_PACKETS, ParseOutcome, PolicyDropReason, PortRange, RuleAction,
+    STATE_TOKEN_MAGIC, STATE_TOKEN_VERSION, SandboxPolicyEngine, StateTokenError,
+    build_tls_client_hello, extract_http_host, extract_tls_sni, is_special_protected_ip,
+    normalize_domain, seal_sandbox_state, unseal_sandbox_state, validate_egress_source,
+};
+pub use policy_spec::{
+    MAX_NET_POLICY_CIDR_RULES, MAX_NET_POLICY_DOMAIN_LEN, MAX_NET_POLICY_DOMAIN_RULES,
+    MAX_NET_POLICY_SPEC_BYTES, NET_POLICY_SPEC_MAGIC, NET_POLICY_SPEC_VERSION, NetPolicySpec,
+    NetPolicySpecError, decode_and_compile,
 };
 pub use ratelimit::{RateLimits, SandboxRateLimiter};
 pub use shm_nic::{

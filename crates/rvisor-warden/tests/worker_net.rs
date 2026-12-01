@@ -10,6 +10,7 @@
 use std::fs;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, TcpListener, TcpStream, UdpSocket};
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -466,8 +467,23 @@ fn guest_elf() -> &'static [u8] {
 fn put_spec(blob_dir: &Path, argv: &[&str]) -> BlobId {
     let store = LocalDirStore::open(blob_dir).expect("open blob dir");
     let (image, _) = store.put_data(guest_elf()).expect("store guest");
+    put_guest_spec(&store, image, "net-guest", argv)
+}
+
+fn put_image_spec(blob_dir: &Path, argv: &[&str]) -> BlobId {
+    let root = TempDir::new("rvisor-worker-net-image");
+    let exe = root.0.join("net-guest");
+    fs::write(&exe, guest_elf()).unwrap();
+    fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
+    let store = LocalDirStore::open(blob_dir).unwrap();
+    let image =
+        rvisor_image::ingest_dir(&store, &root.0, Default::default(), &Default::default()).unwrap();
+    put_guest_spec(&store, image.image_id, "/net-guest", argv)
+}
+
+fn put_guest_spec(store: &LocalDirStore, image: BlobId, program: &str, argv: &[&str]) -> BlobId {
     let mut argv: Vec<String> = argv.iter().map(|a| (*a).to_owned()).collect();
-    argv.insert(0, "net-guest".into());
+    argv.insert(0, program.into());
     let (spec, _) = store
         .put_cold_boot_spec(&ColdBootSpec {
             image,
@@ -954,10 +970,19 @@ fn sandboxes_of_two_tenants_neither_resolve_nor_reach_each_other() {
 
 #[test]
 fn a_clone_from_a_manifest_gets_its_own_nic() {
+    clone_gets_its_own_nic(put_spec);
+}
+
+#[test]
+fn an_image_rooted_clone_gets_its_own_nic() {
+    clone_gets_its_own_nic(put_image_spec);
+}
+
+fn clone_gets_its_own_nic(origin_image: fn(&Path, &[&str]) -> BlobId) {
     let _serial = serial();
     let mut w = Worker::start("rvisor-worker-net-clone", Some(net_config()));
     let (origin, clone, client) = (JobId::new(6, 1), JobId::new(6, 2), JobId::new(6, 3));
-    let origin_spec = put_spec(&w.blob_dir(), &["sleep-serve", "1500", PORT]);
+    let origin_spec = origin_image(&w.blob_dir(), &["sleep-serve", "1500", PORT]);
     let name = format_sandbox_internal_name(clone);
     let client_spec = put_spec(&w.blob_dir(), &["dial", &name, PORT]);
 

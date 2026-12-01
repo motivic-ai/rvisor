@@ -41,11 +41,14 @@
 //!   `SIGUSR1` unblocked so cross-thread `kick` and TLB shootdowns interrupt
 //!   `KVM_RUN` promptly (together with mandatory `KVM_CAP_IMMEDIATE_EXIT`).
 
+mod cpuid;
+mod uapi;
+
 use core::arch::naked_asm;
-use core::ffi::{c_char, c_int, c_long, c_void};
+use core::ffi::{c_int, c_long};
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::collections::HashMap;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use rvisor_kernel_abi::signal::{
@@ -54,8 +57,7 @@ use rvisor_kernel_abi::signal::{
 };
 use rvisor_kernel_arch::x86_64::{
     CANONICAL_USER_MAX, CpuFeatures, FpState, PAGE_SIZE, USER_CS, USER_DS, USER32_CS,
-    X86_64_LAYOUT, XFEATURE_MASK_FPSSE, XFEATURE_MASK_HI16_ZMM, XFEATURE_MASK_OPMASK,
-    XFEATURE_MASK_YMM, XFEATURE_MASK_ZMM_HI256, XSTATE_MIN_SIZE, eflags,
+    X86_64_LAYOUT, XFEATURE_MASK_FPSSE, eflags,
 };
 use rvisor_kernel_arch::{AddressSpaceLayout, ArchKind, Regs};
 use rvisor_kernel_core::{
@@ -65,6 +67,32 @@ use rvisor_kernel_core::{
 
 use crate::host::{BackingEntry, BackingRegistry, OwnedFd as HostOwnedFd, RegionKind};
 use crate::xsave::HostXsave;
+
+use super::dirty_ring::VcpuDirtyRing;
+use super::sys::{
+    EAGAIN, EFAULT, EINTR, EIO, KVM_CAP_DIRTY_LOG_RING, KVM_CAP_IMMEDIATE_EXIT,
+    KVM_CAP_NR_MEMSLOTS, KVM_CAP_READONLY_MEM, KVM_CAP_VCPU_ATTRIBUTES, KVM_EXIT_DIRTY_RING_FULL,
+    KVM_EXIT_FAIL_ENTRY, KVM_EXIT_HLT, KVM_EXIT_INTERNAL_ERROR, KVM_EXIT_INTR, KVM_EXIT_IO,
+    KVM_EXIT_MMIO, KVM_EXIT_SHUTDOWN, KVM_GET_DIRTY_LOG, KVM_MEM_LOG_DIRTY_PAGES, KVM_MEM_READONLY,
+    KVM_RESET_DIRTY_RINGS, KVM_RUN, KVM_SET_DEVICE_ATTR, KVM_SET_USER_MEMORY_REGION, KvmDeviceAttr,
+    KvmDirtyLog, KvmUserspaceMemoryRegion, MAP_FAILED, MAP_PRIVATE, MAP_SHARED, PROT_READ,
+    PROT_WRITE, alloc_anon_ram, errno_to_platform_error, kvm_ioctl, last_errno, mmap, syscall,
+    unmap_ram,
+};
+use super::vm::{Kvm, RunPage, Vm};
+use cpuid::{
+    build_vcpu_cpuid, detect_kvm_xsave, extract_cpu_features, query_supported_cpuid, set_vcpu_cpuid,
+};
+use uapi::{
+    KVM_CAP_EXT_CPUID, KVM_CAP_SYNC_REGS, KVM_CAP_XCRS, KVM_CAP_XSAVE, KVM_GET_FPU, KVM_GET_REGS,
+    KVM_GET_SREGS, KVM_GET_VCPU_EVENTS, KVM_GET_XSAVE, KVM_RUN_MIN_SYNC_MMAP_SIZE,
+    KVM_RUN_OFF_DIRTY_REGS, KVM_RUN_OFF_IO_PORT, KVM_RUN_OFF_SYNC_REGS, KVM_RUN_OFF_SYNC_SREGS,
+    KVM_RUN_OFF_VALID_REGS, KVM_SET_FPU, KVM_SET_IDENTITY_MAP_ADDR, KVM_SET_MSRS, KVM_SET_REGS,
+    KVM_SET_SREGS, KVM_SET_TSS_ADDR, KVM_SET_VCPU_EVENTS, KVM_SET_XCRS, KVM_SET_XSAVE,
+    KVM_SYNC_X86_REGS, KVM_SYNC_X86_SREGS, KVM_VCPU_TSC_CTRL, KVM_VCPU_TSC_OFFSET,
+    KVM_XSAVE_MAX_SIZE, KvmCpuidEntry2, KvmDtable, KvmFpu, KvmMsrEntry, KvmMsrs, KvmRegs,
+    KvmSegment, KvmSregs, KvmVcpuEvents, KvmXcr, KvmXcrs, KvmXsave,
+};
 
 // ---------------------------------------------------------------------------
 // Linux x86-64 syscall & errno constants
@@ -76,115 +104,11 @@ const SYS_GETPID: c_long = 39;
 const SYS_GETTID: c_long = 186;
 const SYS_TGKILL: c_long = 234;
 
-const EPERM: i32 = 1;
-const ENOENT: i32 = 2;
-const EINTR: i32 = 4;
-const EIO: i32 = 5;
-const ENXIO: i32 = 6;
-const E2BIG: i32 = 7;
-const EAGAIN: i32 = 11;
-const ENOMEM: i32 = 12;
-const EACCES: i32 = 13;
-const EFAULT: i32 = 14;
-const ENODEV: i32 = 19;
-const EINVAL: i32 = 22;
-const ENOSYS: i32 = 38;
-
-const O_RDWR: c_int = 2;
-const O_CLOEXEC: c_int = 0x80000;
-const PROT_READ: c_int = 0x1;
-const PROT_WRITE: c_int = 0x2;
-const MAP_SHARED: c_int = 0x01;
-const MAP_PRIVATE: c_int = 0x02;
-const MAP_ANONYMOUS: c_int = 0x20;
-const MAP_FAILED: *mut c_void = usize::MAX as *mut c_void;
-
 // Signal `si_code` values (`uapi/asm-generic/siginfo.h`).
 const ILL_ILLOPC: i32 = 1;
 const FPE_INTDIV: i32 = 1;
 const FPE_FLTINV: i32 = 7;
 const TRAP_TRACE: i32 = 2;
-
-// ---------------------------------------------------------------------------
-// KVM UAPI constants (verified against `/usr/include/linux/kvm.h` & `asm/kvm.h`)
-// ---------------------------------------------------------------------------
-
-const KVM_API_VERSION: c_long = 12;
-
-const KVM_GET_API_VERSION: c_long = 0xae00;
-const KVM_CREATE_VM: c_long = 0xae01;
-const KVM_CHECK_EXTENSION: c_long = 0xae03;
-const KVM_GET_VCPU_MMAP_SIZE: c_long = 0xae04;
-const KVM_GET_SUPPORTED_CPUID: c_long = 0xc008_ae05;
-
-const KVM_CREATE_VCPU: c_long = 0xae41;
-const KVM_GET_DIRTY_LOG: c_long = 0x4010_ae42;
-const KVM_SET_USER_MEMORY_REGION: c_long = 0x4020_ae46;
-const KVM_SET_TSS_ADDR: c_long = 0xae47;
-const KVM_SET_IDENTITY_MAP_ADDR: c_long = 0x4008_ae48;
-
-const KVM_RUN: c_long = 0xae80;
-const KVM_GET_REGS: c_long = 0x8090_ae81;
-const KVM_SET_REGS: c_long = 0x4090_ae82;
-const KVM_GET_SREGS: c_long = 0x8138_ae83;
-const KVM_SET_SREGS: c_long = 0x4138_ae84;
-const KVM_SET_MSRS: c_long = 0x4008_ae89;
-const KVM_GET_FPU: c_long = 0x81a0_ae8c;
-const KVM_SET_FPU: c_long = 0x41a0_ae8d;
-const KVM_SET_CPUID2: c_long = 0x4008_ae90;
-const KVM_GET_XSAVE: c_long = 0x9000_aea4;
-const KVM_SET_XSAVE: c_long = 0x5000_aea5;
-const KVM_SET_XCRS: c_long = 0x4188_aea7;
-const KVM_SET_DEVICE_ATTR: c_long = 0x4018_aee1;
-const KVM_GET_VCPU_EVENTS: c_long = 0x8040_ae9f;
-const KVM_SET_VCPU_EVENTS: c_long = 0x4040_aea0;
-const KVM_ENABLE_CAP: c_long = 0x4068_aea3;
-const KVM_RESET_DIRTY_RINGS: c_long = 0xaec7;
-
-const KVM_CAP_EXT_CPUID: c_long = 7;
-const KVM_CAP_NR_MEMSLOTS: c_long = 10;
-const KVM_CAP_XSAVE: c_long = 55;
-const KVM_CAP_XCRS: c_long = 56;
-const KVM_CAP_SYNC_REGS: c_long = 74;
-const KVM_CAP_READONLY_MEM: c_long = 81;
-const KVM_CAP_IMMEDIATE_EXIT: c_long = 136;
-const KVM_CAP_VCPU_ATTRIBUTES: c_long = 127;
-const KVM_CAP_DIRTY_LOG_RING: c_long = 192;
-
-const KVM_VCPU_TSC_CTRL: u32 = 0;
-const KVM_VCPU_TSC_OFFSET: u64 = 0;
-
-const KVM_MEM_LOG_DIRTY_PAGES: u32 = 1 << 0;
-const KVM_MEM_READONLY: u32 = 1 << 1;
-
-const KVM_DIRTY_LOG_PAGE_OFFSET: usize = 64;
-const KVM_DIRTY_GFN_F_DIRTY: u32 = 1 << 0;
-const KVM_DIRTY_GFN_F_RESET: u32 = 1 << 1;
-const KVM_DIRTY_GFN_F_MASK: u32 = 0x3;
-/// Preferred per-vCPU dirty ring size: 64 KiB (4096 `KvmDirtyGfn` entries).
-const DIRTY_RING_PREFERRED_BYTES: usize = 64 * 1024;
-
-const KVM_EXIT_IO: u32 = 2;
-const KVM_EXIT_HLT: u32 = 5;
-const KVM_EXIT_MMIO: u32 = 6;
-const KVM_EXIT_SHUTDOWN: u32 = 8;
-const KVM_EXIT_FAIL_ENTRY: u32 = 9;
-const KVM_EXIT_INTR: u32 = 10;
-const KVM_EXIT_INTERNAL_ERROR: u32 = 17;
-const KVM_EXIT_DIRTY_RING_FULL: u32 = 31;
-
-const KVM_SYNC_X86_REGS: u64 = 1 << 0;
-const KVM_SYNC_X86_SREGS: u64 = 1 << 1;
-
-// Exact byte offsets inside `struct kvm_run` on Linux x86-64.
-const KVM_RUN_OFF_IMMEDIATE_EXIT: usize = 1;
-const KVM_RUN_OFF_EXIT_REASON: usize = 8;
-const KVM_RUN_OFF_IO_PORT: usize = 34;
-const KVM_RUN_OFF_VALID_REGS: usize = 288;
-const KVM_RUN_OFF_DIRTY_REGS: usize = 296;
-const KVM_RUN_OFF_SYNC_REGS: usize = 304;
-const KVM_RUN_OFF_SYNC_SREGS: usize = 448;
-const KVM_RUN_MIN_SYNC_MMAP_SIZE: usize = KVM_RUN_OFF_SYNC_SREGS + core::mem::size_of::<KvmSregs>();
 
 // ---------------------------------------------------------------------------
 // x86-64 architectural constants
@@ -331,355 +255,9 @@ const LEAF_PRESERVE_MASK: u64 = PTE_PRESENT
     | PTE_SW_BACKING_WRITABLE
     | PTE_NX;
 
-// CPUID feature bits.
-const CPUID_LEAF1_ECX_FMA: u32 = 1 << 12;
-const CPUID_LEAF1_ECX_XSAVE: u32 = 1 << 26;
-const CPUID_LEAF1_ECX_OSXSAVE: u32 = 1 << 27;
-const CPUID_LEAF1_ECX_AVX: u32 = 1 << 28;
-const CPUID_LEAF1_ECX_F16C: u32 = 1 << 29;
-/// Leaf 1 ECX bits dependent on AVX (`XFEATURE_MASK_YMM`).
-const CPUID_LEAF1_ECX_AVX_DEPS: u32 =
-    CPUID_LEAF1_ECX_FMA | CPUID_LEAF1_ECX_AVX | CPUID_LEAF1_ECX_F16C;
-
-const CPUID_LEAF7_EBX_FSGSBASE: u32 = 1 << 0;
-const CPUID_LEAF7_EBX_AVX2: u32 = 1 << 5;
-const CPUID_LEAF7_EBX_MPX: u32 = 1 << 14;
-const CPUID_LEAF7_EBX_AVX512F: u32 = 1 << 16;
-/// Leaf 7 subleaf 0 EBX bits always hidden from KVM guests (FSGSBASE, MPX).
-const CPUID_LEAF7_EBX_ALWAYS_STRIP: u32 = CPUID_LEAF7_EBX_FSGSBASE | CPUID_LEAF7_EBX_MPX;
-/// Leaf 7 subleaf 0 EBX bits requiring AVX (`XFEATURE_MASK_YMM`).
-const CPUID_LEAF7_EBX_AVX_DEPS: u32 = CPUID_LEAF7_EBX_AVX2;
-/// Leaf 7 subleaf 0 EBX bits requiring AVX-512 (`XFEATURE_MASK_AVX512`):
-/// AVX512F/DQ/IFMA/PF/ER/CD/BW/VL.
-const CPUID_LEAF7_EBX_AVX512_DEPS: u32 =
-    (1 << 16) | (1 << 17) | (1 << 21) | (1 << 26) | (1 << 27) | (1 << 28) | (1 << 30) | (1 << 31);
-
-/// Leaf 7 subleaf 0 ECX bits always hidden from KVM guests (PKU, OSPKE).
-const CPUID_LEAF7_ECX_ALWAYS_STRIP: u32 = (1 << 3) | (1 << 4);
-/// Leaf 7 subleaf 0 ECX bits requiring AVX (VAES, VPCLMULQDQ).
-const CPUID_LEAF7_ECX_AVX_DEPS: u32 = (1 << 9) | (1 << 10);
-/// Leaf 7 subleaf 0 ECX bits requiring AVX-512 (AVX512_VBMI/VBMI2/VNNI/BITALG/VPOPCNTDQ).
-const CPUID_LEAF7_ECX_AVX512_DEPS: u32 = (1 << 1) | (1 << 6) | (1 << 11) | (1 << 12) | (1 << 14);
-
-/// Leaf 7 subleaf 0 EDX bits always hidden from KVM guests (AMX_BF16/TILE/INT8).
-const CPUID_LEAF7_EDX_ALWAYS_STRIP: u32 = (1 << 22) | (1 << 24) | (1 << 25);
-/// Leaf 7 subleaf 0 EDX bits requiring AVX-512 (AVX512_4VNNIW/4FMAPS/VP2INTERSECT/FP16).
-const CPUID_LEAF7_EDX_AVX512_DEPS: u32 = (1 << 2) | (1 << 3) | (1 << 8) | (1 << 23);
-
-/// Leaf 7 subleaf 1 EAX bits always hidden from KVM guests (AMX_FP16).
-const CPUID_LEAF7_1_EAX_ALWAYS_STRIP: u32 = 1 << 21;
-/// Leaf 7 subleaf 1 EAX bits requiring AVX (AVX_VNNI, AVX_IFMA).
-const CPUID_LEAF7_1_EAX_AVX_DEPS: u32 = (1 << 4) | (1 << 23);
-/// Leaf 7 subleaf 1 EAX bits requiring AVX-512 (AVX512_BF16).
-const CPUID_LEAF7_1_EAX_AVX512_DEPS: u32 = 1 << 5;
-
-/// Leaf 7 subleaf 1 EDX bits always hidden from KVM guests (AMX_COMPLEX, AVX10, APX_F).
-const CPUID_LEAF7_1_EDX_ALWAYS_STRIP: u32 = (1 << 8) | (1 << 19) | (1 << 21);
-/// Leaf 7 subleaf 1 EDX bits requiring AVX (AVX_VNNI_INT8, AVX_NE_CONVERT, AVX_VNNI_INT16).
-const CPUID_LEAF7_1_EDX_AVX_DEPS: u32 = (1 << 4) | (1 << 5) | (1 << 10);
-
-/// Extended leaf `0x8000_0001` ECX bits requiring AVX (AMD XOP, FMA4).
-const CPUID_EXT1_ECX_AVX_DEPS: u32 = (1 << 11) | (1 << 16);
-
-/// Architectural AVX-512 XCR0 component triplet (`opmask | ZMM_Hi256 | Hi16_ZMM`).
-const XFEATURE_MASK_AVX512: u64 =
-    XFEATURE_MASK_OPMASK | XFEATURE_MASK_ZMM_HI256 | XFEATURE_MASK_HI16_ZMM;
-/// XCR0 vector components exposed to KVM guests (x87, SSE, AVX, AVX-512).
-const KVM_VECTOR_XCR0: u64 = XFEATURE_MASK_FPSSE | XFEATURE_MASK_YMM | XFEATURE_MASK_AVX512;
-/// Maximum standard-format XSAVE image size carried by `KVM_GET_XSAVE`/`KVM_SET_XSAVE` (`struct kvm_xsave`).
-const KVM_XSAVE_MAX_SIZE: usize = core::mem::size_of::<KvmXsave>();
-
-/// Mandatory architectural leaf 1 EDX bits required for 64-bit Long Mode + SSE2.
-const REQUIRED_LEAF1_EDX: u32 = (1 << 0)  // FPU
-    | (1 << 4)  // TSC
-    | (1 << 5)  // MSR
-    | (1 << 6)  // PAE
-    | (1 << 8)  // CX8
-    | (1 << 15) // CMOV
-    | (1 << 23) // MMX
-    | (1 << 24) // FXSR
-    | (1 << 25) // SSE
-    | (1 << 26); // SSE2
-
-/// Mandatory architectural extended leaf `0x8000_0001` EDX bits required for
-/// 64-bit Long Mode + `SYSCALL` + `NX`.
-const REQUIRED_EXT1_EDX: u32 = (1 << 11) // SYSCALL
-    | (1 << 20) // NX
-    | (1 << 29); // LM
-
-// ---------------------------------------------------------------------------
-// KVM UAPI structures
-// ---------------------------------------------------------------------------
-
-#[repr(C)]
-#[derive(Copy, Clone, Default)]
-struct KvmUserspaceMemoryRegion {
-    slot: u32,
-    flags: u32,
-    guest_phys_addr: u64,
-    memory_size: u64,
-    userspace_addr: u64,
-}
-
-#[repr(C)]
-#[derive(Copy, Clone, Default)]
-struct KvmDeviceAttr {
-    flags: u32,
-    group: u32,
-    attr: u64,
-    addr: u64,
-}
-
-#[repr(C)]
-#[derive(Copy, Clone)]
-struct KvmDirtyLog {
-    slot: u32,
-    padding1: u32,
-    dirty_bitmap: *mut u8,
-}
-
-#[repr(C)]
-#[derive(Copy, Clone)]
-struct KvmEnableCap {
-    cap: u32,
-    flags: u32,
-    args: [u64; 4],
-    pad: [u8; 64],
-}
-
-#[repr(C)]
-struct KvmDirtyGfn {
-    flags: u32,
-    slot: u32,
-    offset: u64,
-}
-
-#[repr(C)]
-#[derive(Copy, Clone, Default, Debug)]
-struct KvmRegs {
-    rax: u64,
-    rbx: u64,
-    rcx: u64,
-    rdx: u64,
-    rsi: u64,
-    rdi: u64,
-    rsp: u64,
-    rbp: u64,
-    r8: u64,
-    r9: u64,
-    r10: u64,
-    r11: u64,
-    r12: u64,
-    r13: u64,
-    r14: u64,
-    r15: u64,
-    rip: u64,
-    rflags: u64,
-}
-
-#[repr(C)]
-#[derive(Copy, Clone, Default, Debug)]
-struct KvmSegment {
-    base: u64,
-    limit: u32,
-    selector: u16,
-    typ: u8,
-    present: u8,
-    dpl: u8,
-    db: u8,
-    s: u8,
-    l: u8,
-    g: u8,
-    avl: u8,
-    unusable: u8,
-    padding: u8,
-}
-
-#[repr(C)]
-#[derive(Copy, Clone, Default, Debug)]
-struct KvmDtable {
-    base: u64,
-    limit: u16,
-    padding: [u16; 3],
-}
-
-#[repr(C)]
-#[derive(Copy, Clone, Default, Debug)]
-struct KvmSregs {
-    cs: KvmSegment,
-    ds: KvmSegment,
-    es: KvmSegment,
-    fs: KvmSegment,
-    gs: KvmSegment,
-    ss: KvmSegment,
-    tr: KvmSegment,
-    ldt: KvmSegment,
-    gdt: KvmDtable,
-    idt: KvmDtable,
-    cr0: u64,
-    cr2: u64,
-    cr3: u64,
-    cr4: u64,
-    cr8: u64,
-    efer: u64,
-    apic_base: u64,
-    interrupt_bitmap: [u64; 4],
-}
-
-#[repr(C)]
-#[derive(Copy, Clone)]
-struct KvmFpu {
-    fpr: [[u8; 16]; 8],
-    fcw: u16,
-    fsw: u16,
-    ftwx: u8,
-    pad1: u8,
-    last_opcode: u16,
-    last_ip: u64,
-    last_dp: u64,
-    xmm: [[u8; 16]; 16],
-    mxcsr: u32,
-    pad2: u32,
-}
-
-impl Default for KvmFpu {
-    fn default() -> Self {
-        Self {
-            fpr: [[0; 16]; 8],
-            fcw: FpState::DEFAULT_FCW,
-            fsw: 0,
-            ftwx: 0,
-            pad1: 0,
-            last_opcode: 0,
-            last_ip: 0,
-            last_dp: 0,
-            xmm: [[0; 16]; 16],
-            mxcsr: FpState::DEFAULT_MXCSR,
-            pad2: 0,
-        }
-    }
-}
-
-#[repr(C, align(64))]
-#[derive(Copy, Clone)]
-struct KvmXsave {
-    region: [u32; 1024],
-}
-
-impl Default for KvmXsave {
-    fn default() -> Self {
-        Self { region: [0; 1024] }
-    }
-}
-
-#[repr(C)]
-#[derive(Copy, Clone, Default)]
-struct KvmXcr {
-    xcr: u32,
-    reserved: u32,
-    value: u64,
-}
-
-#[repr(C)]
-#[derive(Copy, Clone, Default)]
-struct KvmXcrs {
-    nr_xcrs: u32,
-    flags: u32,
-    xcrs: [KvmXcr; 16],
-    padding: [u64; 16],
-}
-
-/// `struct kvm_vcpu_events`; only the exception fields are interpreted.
-#[repr(C)]
-#[derive(Copy, Clone, Default)]
-struct KvmVcpuEvents {
-    exception_injected: u8,
-    exception_nr: u8,
-    exception_has_error_code: u8,
-    exception_pending: u8,
-    exception_error_code: u32,
-    rest: [u64; 7],
-}
-
-const _: () = assert!(core::mem::size_of::<KvmVcpuEvents>() == 64);
-
-#[repr(C)]
-#[derive(Copy, Clone, Default)]
-struct KvmMsrEntry {
-    index: u32,
-    reserved: u32,
-    data: u64,
-}
-
-#[repr(C)]
-#[derive(Copy, Clone)]
-struct KvmMsrs<const N: usize> {
-    nmsrs: u32,
-    pad: u32,
-    entries: [KvmMsrEntry; N],
-}
-
-#[repr(C)]
-#[derive(Copy, Clone, Default, Debug)]
-struct KvmCpuidEntry2 {
-    function: u32,
-    index: u32,
-    flags: u32,
-    eax: u32,
-    ebx: u32,
-    ecx: u32,
-    edx: u32,
-    padding: [u32; 3],
-}
-
-const _: () = {
-    assert!(core::mem::size_of::<KvmUserspaceMemoryRegion>() == 32);
-    assert!(core::mem::size_of::<KvmDirtyLog>() == 16);
-    assert!(core::mem::size_of::<KvmEnableCap>() == 104);
-    assert!(core::mem::size_of::<KvmDirtyGfn>() == 16);
-    assert!(core::mem::size_of::<KvmRegs>() == 144);
-    assert!(core::mem::size_of::<KvmSegment>() == 24);
-    assert!(core::mem::size_of::<KvmDtable>() == 16);
-    assert!(core::mem::size_of::<KvmSregs>() == 312);
-    assert!(core::mem::size_of::<KvmFpu>() == 416);
-    assert!(core::mem::size_of::<KvmXsave>() == 4096);
-    assert!(core::mem::size_of::<KvmXcrs>() == 392);
-    assert!(core::mem::size_of::<KvmMsrEntry>() == 16);
-    assert!(core::mem::size_of::<KvmCpuidEntry2>() == 40);
-};
-
 // ---------------------------------------------------------------------------
 // Direct libc / Linux FFI
 // ---------------------------------------------------------------------------
-
-unsafe extern "C" {
-    fn syscall(num: c_long, ...) -> c_long;
-    fn open(pathname: *const c_char, flags: c_int, ...) -> c_int;
-    fn mmap(
-        addr: *mut c_void,
-        length: usize,
-        prot: c_int,
-        flags: c_int,
-        fd: c_int,
-        offset: i64,
-    ) -> *mut c_void;
-    fn munmap(addr: *mut c_void, length: usize) -> c_int;
-}
-
-#[inline]
-fn last_errno() -> i32 {
-    std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
-}
-
-#[inline]
-fn errno_to_platform_error(errno: i32) -> PlatformError {
-    match errno {
-        ENOMEM => PlatformError::OutOfMemory,
-        EINVAL => PlatformError::InvalidArgument,
-        ENOSYS => PlatformError::Unsupported,
-        other => PlatformError::Backend(other),
-    }
-}
 
 #[inline]
 fn current_pid() -> i32 {
@@ -740,440 +318,6 @@ fn ensure_kick_signal_handler() -> Result<(), PlatformError> {
         if rc < 0 { Err(last_errno()) } else { Ok(()) }
     });
     (*res).map_err(errno_to_platform_error)
-}
-
-#[inline]
-fn kvm_ioctl(fd: RawFd, req: c_long, arg: c_long) -> Result<c_long, i32> {
-    loop {
-        // SAFETY: Caller supplies a valid KVM fd, ioctl request, and argument.
-        let rc = unsafe { syscall(SYS_IOCTL, fd as c_long, req, arg) };
-        if rc >= 0 {
-            return Ok(rc);
-        }
-        let err = last_errno();
-        if err == EINTR {
-            continue;
-        }
-        return Err(err);
-    }
-}
-
-fn alloc_anon_ram(len: usize) -> Result<usize, PlatformError> {
-    // SAFETY: `len` is non-zero and page-aligned; allocates swappable private anonymous memory.
-    let ptr = unsafe {
-        mmap(
-            core::ptr::null_mut(),
-            len,
-            PROT_READ | PROT_WRITE,
-            MAP_PRIVATE | MAP_ANONYMOUS,
-            -1,
-            0,
-        )
-    };
-    if ptr == MAP_FAILED {
-        return Err(errno_to_platform_error(last_errno()));
-    }
-    Ok(ptr as usize)
-}
-
-fn unmap_ram(base: usize, len: usize) {
-    if base != 0 && len != 0 {
-        // SAFETY: `(base, len)` was obtained from a successful `mmap` owned by us.
-        unsafe {
-            let _ = munmap(base as *mut c_void, len);
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// KVM CPUID helpers
-// ---------------------------------------------------------------------------
-
-fn query_supported_cpuid(kvm_fd: RawFd) -> Result<Vec<KvmCpuidEntry2>, PlatformError> {
-    let mut cap = 256usize;
-    loop {
-        // Header is 8 bytes (`u32 nent`, `u32 padding`), followed by `cap` entries of 40 bytes (5 u64s).
-        let mut buf = vec![0u64; 1 + cap * 5];
-        buf[0] = cap as u64; // low 32 bits = nent, high 32 bits = padding (0)
-        match kvm_ioctl(kvm_fd, KVM_GET_SUPPORTED_CPUID, buf.as_mut_ptr() as c_long) {
-            Ok(_) => {
-                let nent = ((buf[0] as u32) as usize).min(cap);
-                let mut entries = Vec::with_capacity(nent);
-                let entries_ptr =
-                    // SAFETY: `buf` has 1 header u64 followed by `cap >= nent` 40-byte entries.
-                    unsafe { buf.as_ptr().add(1).cast::<KvmCpuidEntry2>() };
-                for i in 0..nent {
-                    // SAFETY: `i < nent <= cap`.
-                    entries.push(unsafe { core::ptr::read(entries_ptr.add(i)) });
-                }
-                return Ok(entries);
-            }
-            Err(E2BIG) if cap < 4096 => {
-                cap *= 2;
-            }
-            Err(err) => return Err(errno_to_platform_error(err)),
-        }
-    }
-}
-
-fn set_vcpu_cpuid(vcpu_fd: RawFd, entries: &[KvmCpuidEntry2]) -> Result<(), PlatformError> {
-    let nent = entries.len();
-    let mut buf = vec![0u64; 1 + nent * 5];
-    buf[0] = nent as u64;
-    if nent > 0 {
-        // SAFETY: `buf` has space for `nent` `KvmCpuidEntry2` entries immediately after header u64.
-        unsafe {
-            let dst = buf.as_mut_ptr().add(1).cast::<KvmCpuidEntry2>();
-            core::ptr::copy_nonoverlapping(entries.as_ptr(), dst, nent);
-        }
-    }
-    kvm_ioctl(vcpu_fd, KVM_SET_CPUID2, buf.as_ptr() as c_long).map_err(errno_to_platform_error)?;
-    Ok(())
-}
-
-/// Compute the platform-wide KVM XSAVE layout from host CPUID, `KVM_CAP_XSAVE` /
-/// `KVM_CAP_XCRS`, and `KVM_GET_SUPPORTED_CPUID`.
-///
-/// Intersects host `XCR0`, KVM leaf `0xD.0`, and [`KVM_VECTOR_XCR0`] (x87, SSE, AVX,
-/// AVX-512), verifies every retained component's `(offset, len)` matches KVM leaf
-/// `0xD` subleaves and fits within [`KVM_XSAVE_MAX_SIZE`], and enforces the
-/// architectural AVX-512 all-or-nothing rule.
-fn detect_kvm_xsave(has_xsave: bool, has_xcrs: bool, supported: &[KvmCpuidEntry2]) -> HostXsave {
-    if !has_xsave || !has_xcrs {
-        return HostXsave::fxsave_only();
-    }
-    let has_cpuid_xsave = supported
-        .iter()
-        .any(|e| e.function == 0x0000_0001 && (e.ecx & CPUID_LEAF1_ECX_XSAVE) != 0);
-    if !has_cpuid_xsave {
-        return HostXsave::fxsave_only();
-    }
-    let has_cpuid_avx = supported
-        .iter()
-        .any(|e| e.function == 0x0000_0001 && (e.ecx & CPUID_LEAF1_ECX_AVX) != 0);
-    let has_cpuid_avx512f = supported.iter().any(|e| {
-        e.function == 0x0000_0007 && e.index == 0 && (e.ebx & CPUID_LEAF7_EBX_AVX512F) != 0
-    });
-    let supported_xcr0 = supported
-        .iter()
-        .find(|e| e.function == 0x0000_000d && e.index == 0)
-        .map(|e| (e.eax as u64) | ((e.edx as u64) << 32))
-        .unwrap_or(0);
-    let host = HostXsave::detect(KVM_XSAVE_MAX_SIZE);
-    if !host.has_header() {
-        return HostXsave::fxsave_only();
-    }
-    let mut allowed = (supported_xcr0 & KVM_VECTOR_XCR0) | XFEATURE_MASK_FPSSE;
-    if !has_cpuid_avx {
-        allowed &= !(XFEATURE_MASK_YMM | XFEATURE_MASK_AVX512);
-    }
-    if !has_cpuid_avx512f {
-        allowed &= !XFEATURE_MASK_AVX512;
-    }
-    for i in 2..63u32 {
-        let bit = 1u64 << i;
-        if (allowed & bit) == 0 {
-            continue;
-        }
-        let kvm_range = supported
-            .iter()
-            .find(|e| e.function == 0x0000_000d && e.index == i)
-            .and_then(|e| {
-                let off = e.ebx as usize;
-                let len = e.eax as usize;
-                (len > 0
-                    && off
-                        .checked_add(len)
-                        .is_some_and(|end| end <= KVM_XSAVE_MAX_SIZE))
-                .then_some((off, len))
-            });
-        if kvm_range.is_none() || kvm_range != host.component_range(bit) {
-            allowed &= !bit;
-        }
-    }
-    HostXsave::with_mask(allowed, KVM_XSAVE_MAX_SIZE)
-}
-
-/// Standard-format XSAVE area byte size required for `mask` using KVM leaf `0xD` subleaves.
-fn xsave_size_for_mask(supported: &[KvmCpuidEntry2], mask: u64) -> u32 {
-    let mut size = XSTATE_MIN_SIZE as u32;
-    for i in 2..63u32 {
-        if (mask & (1u64 << i)) != 0
-            && let Some(e) = supported
-                .iter()
-                .find(|e| e.function == 0x0000_000d && e.index == i)
-        {
-            size = size.max(e.ebx.saturating_add(e.eax));
-        }
-    }
-    size
-}
-
-/// Compacted-format XSAVE area byte size required for `mask` (`CPUID.(0xD, 1).EBX`).
-fn xsave_compacted_size_for_mask(supported: &[KvmCpuidEntry2], mask: u64) -> u32 {
-    let mut size = XSTATE_MIN_SIZE as u32;
-    for i in 2..63u32 {
-        if (mask & (1u64 << i)) != 0
-            && let Some(e) = supported
-                .iter()
-                .find(|e| e.function == 0x0000_000d && e.index == i)
-        {
-            if (e.ecx & (1 << 1)) != 0 {
-                size = (size + 63) & !63;
-            }
-            size = size.saturating_add(e.eax);
-        }
-    }
-    size
-}
-
-fn extract_cpu_features(supported: &[KvmCpuidEntry2], xsave: &HostXsave) -> CpuFeatures {
-    let (entries, _, _) = build_vcpu_cpuid(supported, xsave, &CpuFeatures::default(), 0);
-    let mut f = CpuFeatures::default();
-    for e in &entries {
-        match (e.function, e.index) {
-            (0x0000_0000, _) => {
-                f.vendor_id[0..4].copy_from_slice(&e.ebx.to_le_bytes());
-                f.vendor_id[4..8].copy_from_slice(&e.edx.to_le_bytes());
-                f.vendor_id[8..12].copy_from_slice(&e.ecx.to_le_bytes());
-            }
-            (0x0000_0001, _) => {
-                f.leaf1_ecx = e.ecx;
-                f.leaf1_edx = e.edx;
-                f.clflush_size = ((e.ebx >> 8) & 0xff) as u8;
-            }
-            (0x0000_0007, 0) => {
-                f.leaf7_ebx = e.ebx;
-                f.leaf7_ecx = e.ecx;
-                f.leaf7_edx = e.edx;
-            }
-            (0x0000_0007, 1) => {
-                f.leaf7_1_eax = e.eax;
-            }
-            (0x0000_000d, 0) => {
-                f.xcr0 = (e.eax as u64) | ((e.edx as u64) << 32);
-            }
-            (0x8000_0001, _) => {
-                f.ext_leaf1_ecx = e.ecx;
-                f.ext_leaf1_edx = e.edx;
-            }
-            (0x8000_0008, _) => {
-                f.phys_addr_bits = (e.eax & 0xff) as u8;
-                f.virt_addr_bits = ((e.eax >> 8) & 0xff) as u8;
-            }
-            _ => {}
-        }
-    }
-    f
-}
-
-/// Build masked CPUID entries for a vCPU and return `(entries, enable_osxsave, guest_xcr0)`.
-///
-/// Passes through vector features (AVX, AVX2, AVX-512) backed by `xsave` and permitted
-/// by `mask`, while always hiding `FSGSBASE`, `MPX`, `PKU`/`OSPKE`, `AMX`, `AVX10`, and
-/// `APX`. Any caller mask that clears `XSAVE`, `AVX`, `AVX512F`, or the corresponding
-/// `xcr0` bits sweeps all dependent CPUID bits and caps leaf `0xD` / `guest_xcr0`
-/// consistently so `KVM_GET_XSAVE`/`KVM_SET_XSAVE` and signal frames stay coherent.
-fn build_vcpu_cpuid(
-    supported: &[KvmCpuidEntry2],
-    xsave: &HostXsave,
-    mask: &CpuFeatures,
-    kvm_vcpu_idx: u32,
-) -> (Vec<KvmCpuidEntry2>, bool, u64) {
-    let mut entries = supported.to_vec();
-    let has_mask = *mask != CpuFeatures::default();
-    let platform_has_xsave = xsave.has_header();
-    let platform_xcr0 = xsave.user_mask;
-
-    let mut supported_leaf1_edx = 0u32;
-    let mut supported_ext1_edx = 0u32;
-    for e in supported {
-        match (e.function, e.index) {
-            (0x0000_0001, _) => supported_leaf1_edx = e.edx,
-            (0x8000_0001, _) => supported_ext1_edx = e.edx,
-            _ => {}
-        }
-    }
-
-    let mut guest_leaf1_ecx = 0u32;
-    let mut guest_leaf7_ebx = 0u32;
-    for e in &mut entries {
-        match (e.function, e.index) {
-            (0x0000_0000, _) if has_mask && mask.vendor_id != [0u8; 12] => {
-                e.ebx = u32::from_le_bytes([
-                    mask.vendor_id[0],
-                    mask.vendor_id[1],
-                    mask.vendor_id[2],
-                    mask.vendor_id[3],
-                ]);
-                e.edx = u32::from_le_bytes([
-                    mask.vendor_id[4],
-                    mask.vendor_id[5],
-                    mask.vendor_id[6],
-                    mask.vendor_id[7],
-                ]);
-                e.ecx = u32::from_le_bytes([
-                    mask.vendor_id[8],
-                    mask.vendor_id[9],
-                    mask.vendor_id[10],
-                    mask.vendor_id[11],
-                ]);
-            }
-            (0x0000_0001, _) => {
-                // Set per-vCPU initial APIC ID in EBX[31:24].
-                e.ebx = (e.ebx & 0x00ff_ffff) | ((kvm_vcpu_idx & 0xff) << 24);
-                if has_mask {
-                    e.ecx &= mask.leaf1_ecx;
-                    e.edx = (e.edx & mask.leaf1_edx) | (supported_leaf1_edx & REQUIRED_LEAF1_EDX);
-                    if mask.clflush_size != 0 {
-                        e.ebx = (e.ebx & !0x0000_ff00) | ((mask.clflush_size as u32) << 8);
-                    }
-                }
-                if !platform_has_xsave {
-                    e.ecx &= !(CPUID_LEAF1_ECX_XSAVE | CPUID_LEAF1_ECX_OSXSAVE);
-                }
-                if (e.ecx & CPUID_LEAF1_ECX_XSAVE) == 0 {
-                    e.ecx &= !CPUID_LEAF1_ECX_OSXSAVE;
-                }
-                guest_leaf1_ecx = e.ecx;
-            }
-            (0x0000_0007, 0) => {
-                if has_mask {
-                    e.ebx &= mask.leaf7_ebx;
-                    e.ecx &= mask.leaf7_ecx;
-                    e.edx &= mask.leaf7_edx;
-                }
-                // Always hide FSGSBASE (Ring 3 must not mutate FS.base/GS.base behind `Regs`),
-                // MPX, PKU/OSPKE, and AMX.
-                e.ebx &= !CPUID_LEAF7_EBX_ALWAYS_STRIP;
-                e.ecx &= !CPUID_LEAF7_ECX_ALWAYS_STRIP;
-                e.edx &= !CPUID_LEAF7_EDX_ALWAYS_STRIP;
-                guest_leaf7_ebx = e.ebx;
-            }
-            (0x0000_0007, 1) => {
-                if has_mask {
-                    e.eax &= mask.leaf7_1_eax;
-                }
-                e.eax &= !CPUID_LEAF7_1_EAX_ALWAYS_STRIP;
-                e.edx &= !CPUID_LEAF7_1_EDX_ALWAYS_STRIP;
-            }
-            (0x8000_0001, _) => {
-                if has_mask {
-                    e.ecx &= mask.ext_leaf1_ecx;
-                    e.edx = (e.edx & mask.ext_leaf1_edx) | (supported_ext1_edx & REQUIRED_EXT1_EDX);
-                }
-            }
-            (0x8000_0008, _) if has_mask => {
-                let cur_phys = (e.eax & 0xff) as u8;
-                let cur_virt = ((e.eax >> 8) & 0xff) as u8;
-                let new_phys = if mask.phys_addr_bits != 0 {
-                    cur_phys.min(mask.phys_addr_bits)
-                } else {
-                    cur_phys
-                };
-                let new_virt = if mask.virt_addr_bits != 0 {
-                    cur_virt.min(mask.virt_addr_bits)
-                } else {
-                    cur_virt
-                };
-                e.eax = (e.eax & !0xffff) | (new_phys as u32) | ((new_virt as u32) << 8);
-            }
-            _ => {}
-        }
-    }
-
-    // Determine effective `guest_xcr0` and vector tiers by intersecting platform XSAVE
-    // capabilities, guest CPUID feature bits, and any caller `mask.xcr0`.
-    let guest_has_xsave = platform_has_xsave && (guest_leaf1_ecx & CPUID_LEAF1_ECX_XSAVE) != 0;
-    let mut guest_xcr0 = if guest_has_xsave {
-        let mut x = platform_xcr0;
-        if has_mask && mask.xcr0 != 0 {
-            x &= mask.xcr0;
-        }
-        x | XFEATURE_MASK_FPSSE
-    } else {
-        XFEATURE_MASK_FPSSE
-    };
-
-    let guest_has_avx = guest_has_xsave
-        && (guest_leaf1_ecx & CPUID_LEAF1_ECX_AVX) != 0
-        && (guest_xcr0 & XFEATURE_MASK_YMM) != 0;
-    if !guest_has_avx {
-        guest_xcr0 &= !(XFEATURE_MASK_YMM | XFEATURE_MASK_AVX512);
-    }
-
-    let guest_has_avx512 = guest_has_avx
-        && (guest_leaf7_ebx & CPUID_LEAF7_EBX_AVX512F) != 0
-        && (guest_xcr0 & XFEATURE_MASK_AVX512) == XFEATURE_MASK_AVX512;
-    if !guest_has_avx512 {
-        guest_xcr0 &= !XFEATURE_MASK_AVX512;
-    }
-
-    // Dependent-feature sweep: clear any CPUID bit whose required XCR0 tier is absent.
-    if !guest_has_avx || !guest_has_avx512 {
-        for e in &mut entries {
-            match (e.function, e.index) {
-                (0x0000_0001, _) if !guest_has_avx => {
-                    e.ecx &= !CPUID_LEAF1_ECX_AVX_DEPS;
-                }
-                (0x0000_0007, 0) => {
-                    if !guest_has_avx {
-                        e.ebx &= !CPUID_LEAF7_EBX_AVX_DEPS;
-                        e.ecx &= !CPUID_LEAF7_ECX_AVX_DEPS;
-                    }
-                    if !guest_has_avx512 {
-                        e.ebx &= !CPUID_LEAF7_EBX_AVX512_DEPS;
-                        e.ecx &= !CPUID_LEAF7_ECX_AVX512_DEPS;
-                        e.edx &= !CPUID_LEAF7_EDX_AVX512_DEPS;
-                    }
-                }
-                (0x0000_0007, 1) => {
-                    if !guest_has_avx {
-                        e.eax &= !CPUID_LEAF7_1_EAX_AVX_DEPS;
-                        e.edx &= !CPUID_LEAF7_1_EDX_AVX_DEPS;
-                    }
-                    if !guest_has_avx512 {
-                        e.eax &= !CPUID_LEAF7_1_EAX_AVX512_DEPS;
-                    }
-                }
-                (0x8000_0001, _) if !guest_has_avx => {
-                    e.ecx &= !CPUID_EXT1_ECX_AVX_DEPS;
-                }
-                _ => {}
-            }
-        }
-    }
-
-    if guest_has_xsave {
-        let std_sz = xsave_size_for_mask(supported, guest_xcr0);
-        let compact_sz = xsave_compacted_size_for_mask(supported, guest_xcr0);
-        for e in &mut entries {
-            if e.function == 0x0000_000d {
-                if e.index == 0 {
-                    e.eax = guest_xcr0 as u32;
-                    e.edx = (guest_xcr0 >> 32) as u32;
-                    e.ebx = std_sz;
-                    e.ecx = std_sz;
-                } else if e.index == 1 {
-                    e.ecx = 0;
-                    e.edx = 0;
-                    if e.ebx != 0 {
-                        e.ebx = compact_sz;
-                    }
-                }
-            }
-        }
-        // Retain only leaf `0xD` component subleaves (`index >= 2`) enabled in `guest_xcr0`.
-        entries.retain(|e| {
-            !(e.function == 0x0000_000d
-                && e.index >= 2
-                && (e.index >= 63 || (guest_xcr0 & (1u64 << e.index)) == 0))
-        });
-    } else {
-        entries.retain(|e| e.function != 0x0000_000d);
-    }
-
-    (entries, guest_has_xsave, guest_xcr0)
 }
 
 // ---------------------------------------------------------------------------
@@ -2168,22 +1312,13 @@ struct VcpuNotify {
     destroyed: AtomicBool,
     /// Owned `mmap` of `struct kvm_run`, kept mapped for `Arc<VcpuNotify>`'s full
     /// lifetime so `kick()` / `shootdown_space()` can never use-after-`munmap`.
-    kvm_run_base: usize,
-    kvm_run_size: usize,
-}
-
-impl Drop for VcpuNotify {
-    fn drop(&mut self) {
-        unmap_ram(self.kvm_run_base, self.kvm_run_size);
-    }
+    run: RunPage,
 }
 
 impl VcpuNotify {
     #[inline]
     fn immediate_exit_atomic(&self) -> &AtomicU8 {
-        // SAFETY: `self` owns the mapped `struct kvm_run` for `&self`'s lifetime;
-        // byte offset 1 is `kvm_run.immediate_exit` (`u8`).
-        unsafe { &*((self.kvm_run_base + KVM_RUN_OFF_IMMEDIATE_EXIT) as *const AtomicU8) }
+        self.run.immediate_exit()
     }
 }
 
@@ -2205,78 +1340,6 @@ struct VcpuExecState {
     base_sregs: KvmSregs,
 }
 
-struct VcpuDirtyRing {
-    base: usize,
-    size: usize,
-    entries: usize,
-    /// Serializes harvesting this vCPU's dirty ring (`fetch_index` + `DIRTY -> RESET`
-    /// transitions) across `run()`'s `KVM_EXIT_DIRTY_RING_FULL`, `destroy_vcpu()`,
-    /// `set_dirty_tracking(false)`, and `take_dirty()`.
-    fetch_index: Mutex<usize>,
-}
-
-impl Drop for VcpuDirtyRing {
-    fn drop(&mut self) {
-        unmap_ram(self.base, self.size);
-    }
-}
-
-impl VcpuDirtyRing {
-    /// Return `true` if the next entry at `fetch_index` is currently marked `DIRTY`.
-    fn has_dirty(&self) -> bool {
-        let idx = *self
-            .fetch_index
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        // SAFETY: `self.base` points to `self.entries` contiguous `KvmDirtyGfn` structs
-        // mapped for `&self`'s lifetime, and `idx < self.entries`. Access `flags` via
-        // `AtomicU32::from_ptr` without forming `&KvmDirtyGfn` or `&mut KvmDirtyGfn`
-        // into kernel-mutated mmap memory.
-        let flags = unsafe {
-            let entry = (self.base as *mut KvmDirtyGfn).add(idx);
-            AtomicU32::from_ptr(core::ptr::addr_of_mut!((*entry).flags)).load(Ordering::Acquire)
-        };
-        (flags & KVM_DIRTY_GFN_F_MASK) == KVM_DIRTY_GFN_F_DIRTY
-    }
-
-    /// Harvest all `DIRTY` entries from this vCPU's ring in sequential order, marking
-    /// each `KVM_DIRTY_GFN_F_RESET` and invoking `on_entry(slot_id, page_offset)`.
-    /// Returns the number of harvested entries.
-    fn harvest<F: FnMut(u32, u64)>(&self, mut on_entry: F) -> usize {
-        let mut idx = self
-            .fetch_index
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mask = self.entries - 1;
-        let ring_ptr = self.base as *mut KvmDirtyGfn;
-        let mut harvested = 0usize;
-        loop {
-            // SAFETY: `self.base` points to `self.entries` (a power of 2) `KvmDirtyGfn`
-            // entries mapped for `&self`'s lifetime, and `*idx < self.entries`. Access
-            // `flags` atomically via `AtomicU32::from_ptr`, and read `slot`/`offset`
-            // via `read_volatile` only after the `Acquire` load observes `DIRTY`,
-            // without ever creating `&KvmDirtyGfn` or `&mut KvmDirtyGfn`.
-            let (slot_id, offset) = unsafe {
-                let entry = ring_ptr.add(*idx);
-                let flags_atom = AtomicU32::from_ptr(core::ptr::addr_of_mut!((*entry).flags));
-                let flags = flags_atom.load(Ordering::Acquire);
-                if (flags & KVM_DIRTY_GFN_F_MASK) != KVM_DIRTY_GFN_F_DIRTY {
-                    break;
-                }
-                // Low 16 bits of `entry.slot` are the KVM memslot ID (high 16 bits = address space ID).
-                let slot_id = core::ptr::read_volatile(core::ptr::addr_of!((*entry).slot)) & 0xffff;
-                let offset = core::ptr::read_volatile(core::ptr::addr_of!((*entry).offset));
-                flags_atom.store(KVM_DIRTY_GFN_F_RESET, Ordering::Release);
-                (slot_id, offset)
-            };
-            *idx = (*idx + 1) & mask;
-            harvested += 1;
-            on_entry(slot_id, offset);
-        }
-        harvested
-    }
-}
-
 struct Vcpu {
     fd: OwnedFd,
     sys_page_idx: usize,
@@ -2295,15 +1358,12 @@ unsafe impl Sync for Vcpu {}
 impl Vcpu {
     #[inline]
     fn kvm_run_base(&self) -> usize {
-        self.notify.kvm_run_base
+        self.notify.run.base()
     }
 
     #[inline]
     fn exit_reason(&self) -> u32 {
-        // SAFETY: `kvm_run_base` holds a valid `struct kvm_run` and `exec` mutex is held.
-        unsafe {
-            core::ptr::read_volatile((self.kvm_run_base() + KVM_RUN_OFF_EXIT_REASON) as *const u32)
-        }
+        self.notify.run.exit_reason()
     }
 
     #[inline]
@@ -2480,9 +1540,9 @@ pub struct KvmPlatform {
     /// Cached process PID for `tgkill` kick / shootdown delivery.
     pid: i32,
     /// Open `/dev/kvm` file descriptor (kept open for the VM's lifetime).
-    _kvm_fd: OwnedFd,
+    _kvm: Kvm,
     /// Open VM file descriptor (`KVM_CREATE_VM`).
-    vm_fd: OwnedFd,
+    vm: Vm,
     /// Size of each vCPU's `kvm_run` mmap region (`KVM_GET_VCPU_MMAP_SIZE`).
     vcpu_mmap_size: usize,
     /// Active dirty-page tracking mode (resolved to `DirtyRing` or `LegacyBitmap`).
@@ -2542,7 +1602,7 @@ impl Drop for KvmPlatform {
         // 2. Unregister every KVM memslot (`memory_size = 0`) BEFORE unmapping
         //    backing VMAs and internal RAM slabs so KVM releases all MMU
         //    references cleanly before `munmap` and `vm_fd`/`kvm_fd` close.
-        let vm_raw = self.vm_fd.as_raw_fd();
+        let vm_raw = self.vm.as_raw_fd();
         {
             let mut ms = self
                 .memslots
@@ -3163,120 +2223,45 @@ impl KvmPlatform {
             return Err(PlatformError::Unsupported);
         }
 
-        // SAFETY: `c"/dev/kvm"` is a static NUL-terminated path.
-        let raw_kvm = unsafe { open(c"/dev/kvm".as_ptr(), O_RDWR | O_CLOEXEC) };
-        if raw_kvm < 0 {
-            let err = last_errno();
-            return Err(match err {
-                ENOENT | EACCES | EPERM | ENODEV | ENXIO | ENOSYS => PlatformError::Unsupported,
-                other => errno_to_platform_error(other),
-            });
-        }
-        // SAFETY: `open` succeeded and returned a fresh owned fd.
-        let kvm_fd = unsafe { OwnedFd::from_raw_fd(raw_kvm) };
+        let kvm = Kvm::open()?;
 
-        let api_ver = kvm_ioctl(kvm_fd.as_raw_fd(), KVM_GET_API_VERSION, 0)
-            .map_err(|_| PlatformError::Unsupported)?;
-        if api_ver != KVM_API_VERSION {
-            return Err(PlatformError::Unsupported);
-        }
-
-        let ext_cpuid =
-            kvm_ioctl(kvm_fd.as_raw_fd(), KVM_CHECK_EXTENSION, KVM_CAP_EXT_CPUID).unwrap_or(0);
+        let ext_cpuid = kvm.check_extension(KVM_CAP_EXT_CPUID);
         if ext_cpuid <= 0 {
             return Err(PlatformError::Unsupported);
         }
 
-        let has_immediate_exit = kvm_ioctl(
-            kvm_fd.as_raw_fd(),
-            KVM_CHECK_EXTENSION,
-            KVM_CAP_IMMEDIATE_EXIT,
-        )
-        .unwrap_or(0)
-            > 0;
+        let has_immediate_exit = kvm.check_extension(KVM_CAP_IMMEDIATE_EXIT) > 0;
         if !has_immediate_exit {
             return Err(PlatformError::Unsupported);
         }
 
-        let nr_memslots =
-            kvm_ioctl(kvm_fd.as_raw_fd(), KVM_CHECK_EXTENSION, KVM_CAP_NR_MEMSLOTS).unwrap_or(32);
+        let nr_memslots = kvm.check_extension(KVM_CAP_NR_MEMSLOTS);
         let max_memslots = u32::try_from(nr_memslots.max(32)).unwrap_or(u32::MAX);
 
-        let has_xsave =
-            kvm_ioctl(kvm_fd.as_raw_fd(), KVM_CHECK_EXTENSION, KVM_CAP_XSAVE).unwrap_or(0) > 0;
-        let has_xcrs =
-            kvm_ioctl(kvm_fd.as_raw_fd(), KVM_CHECK_EXTENSION, KVM_CAP_XCRS).unwrap_or(0) > 0;
-        let has_tsc_offset_ctrl = kvm_ioctl(
-            kvm_fd.as_raw_fd(),
-            KVM_CHECK_EXTENSION,
-            KVM_CAP_VCPU_ATTRIBUTES,
-        )
-        .unwrap_or(0)
-            > 0;
-        let has_readonly_mem = kvm_ioctl(
-            kvm_fd.as_raw_fd(),
-            KVM_CHECK_EXTENSION,
-            KVM_CAP_READONLY_MEM,
-        )
-        .unwrap_or(0)
-            > 0;
-        let sync_regs_cap =
-            kvm_ioctl(kvm_fd.as_raw_fd(), KVM_CHECK_EXTENSION, KVM_CAP_SYNC_REGS).unwrap_or(0);
-        let dirty_ring_max = kvm_ioctl(
-            kvm_fd.as_raw_fd(),
-            KVM_CHECK_EXTENSION,
-            KVM_CAP_DIRTY_LOG_RING,
-        )
-        .unwrap_or(0);
+        let has_xsave = kvm.check_extension(KVM_CAP_XSAVE) > 0;
+        let has_xcrs = kvm.check_extension(KVM_CAP_XCRS) > 0;
+        let has_tsc_offset_ctrl = kvm.check_extension(KVM_CAP_VCPU_ATTRIBUTES) > 0;
+        let has_readonly_mem = kvm.check_extension(KVM_CAP_READONLY_MEM) > 0;
+        let sync_regs_cap = kvm.check_extension(KVM_CAP_SYNC_REGS);
+        let dirty_ring_max = kvm.check_extension(KVM_CAP_DIRTY_LOG_RING);
 
-        let vcpu_mmap_size = kvm_ioctl(kvm_fd.as_raw_fd(), KVM_GET_VCPU_MMAP_SIZE, 0)
-            .map_err(errno_to_platform_error)?;
-        let vcpu_mmap_size = usize::try_from(vcpu_mmap_size)
-            .ok()
-            .filter(|&n| n >= PAGE_SIZE_USIZE)
-            .ok_or(PlatformError::Unsupported)?;
+        let vcpu_mmap_size = kvm.vcpu_mmap_size()?;
 
         let has_sync_regs = allow_sync_regs
             && ((sync_regs_cap as u64) & (KVM_SYNC_X86_REGS | KVM_SYNC_X86_SREGS))
                 == (KVM_SYNC_X86_REGS | KVM_SYNC_X86_SREGS)
             && vcpu_mmap_size >= KVM_RUN_MIN_SYNC_MMAP_SIZE;
 
-        let supported_cpuid = query_supported_cpuid(kvm_fd.as_raw_fd())?;
+        let supported_cpuid = query_supported_cpuid(kvm.as_raw_fd())?;
         let xsave = detect_kvm_xsave(has_xsave, has_xcrs, &supported_cpuid);
 
-        let raw_vm = kvm_ioctl(kvm_fd.as_raw_fd(), KVM_CREATE_VM, 0).map_err(|err| match err {
-            ENOSYS | EPERM | EACCES | ENODEV => PlatformError::Unsupported,
-            other => errno_to_platform_error(other),
-        })?;
-        // SAFETY: `KVM_CREATE_VM` succeeded and returned a fresh owned VM fd.
-        let vm_fd = unsafe { OwnedFd::from_raw_fd(raw_vm as RawFd) };
+        let vm = kvm.create_vm(0)?;
 
-        // Configure dirty-page tracking mode on `vm_fd` BEFORE creating any vCPUs.
+        // Configure dirty-page tracking mode on `vm` BEFORE creating any vCPUs.
         let (dirty_mode, dirty_ring_size) = match requested_dirty_mode {
             KvmDirtyMode::LegacyBitmap => (KvmDirtyMode::LegacyBitmap, 0),
             KvmDirtyMode::Auto | KvmDirtyMode::DirtyRing => {
-                let candidate_bytes = usize::try_from(dirty_ring_max)
-                    .ok()
-                    .filter(|&n| n >= PAGE_SIZE_USIZE)
-                    .map(|n| {
-                        let capped = n.min(DIRTY_RING_PREFERRED_BYTES);
-                        (1usize << capped.ilog2()).max(PAGE_SIZE_USIZE)
-                    });
-                let enabled = candidate_bytes.and_then(|ring_bytes| {
-                    let cap = KvmEnableCap {
-                        cap: KVM_CAP_DIRTY_LOG_RING as u32,
-                        flags: 0,
-                        args: [ring_bytes as u64, 0, 0, 0],
-                        pad: [0; 64],
-                    };
-                    kvm_ioctl(
-                        vm_fd.as_raw_fd(),
-                        KVM_ENABLE_CAP,
-                        (&raw const cap) as c_long,
-                    )
-                    .ok()
-                    .map(|_| ring_bytes)
-                });
+                let enabled = vm.enable_dirty_ring(dirty_ring_max);
                 match (enabled, requested_dirty_mode) {
                     (Some(ring_bytes), _) => (KvmDirtyMode::DirtyRing, ring_bytes),
                     (None, KvmDirtyMode::DirtyRing) => return Err(PlatformError::Unsupported),
@@ -3293,10 +2278,10 @@ impl KvmPlatform {
 
         // Configure legacy VMX TSS and identity-map addresses inside the reserved
         // x86 MMIO hole below 4 GiB (required on Intel VMX; benign on AMD SVM).
-        let _ = kvm_ioctl(vm_fd.as_raw_fd(), KVM_SET_TSS_ADDR, KVM_TSS_GPA as c_long);
+        let _ = kvm_ioctl(vm.as_raw_fd(), KVM_SET_TSS_ADDR, KVM_TSS_GPA as c_long);
         let id_map_gpa = KVM_IDENTITY_MAP_GPA;
         let _ = kvm_ioctl(
-            vm_fd.as_raw_fd(),
+            vm.as_raw_fd(),
             KVM_SET_IDENTITY_MAP_ADDR,
             (&raw const id_map_gpa) as c_long,
         );
@@ -3312,7 +2297,7 @@ impl KvmPlatform {
             userspace_addr: sys_ram_base as u64,
         };
         if let Err(err) = kvm_ioctl(
-            vm_fd.as_raw_fd(),
+            vm.as_raw_fd(),
             KVM_SET_USER_MEMORY_REGION,
             (&raw const sys_mem) as c_long,
         ) {
@@ -3321,19 +2306,19 @@ impl KvmPlatform {
         }
 
         // Slot 1: initial 16 MiB page-table arena slab + shared supervisor kernel subtree.
-        let mut arena = match PageTableArena::new(vm_fd.as_raw_fd(), 1) {
+        let mut arena = match PageTableArena::new(vm.as_raw_fd(), 1) {
             Ok(a) => a,
             Err(e) => {
-                unregister_sys_ram_slot(vm_fd.as_raw_fd());
+                unregister_sys_ram_slot(vm.as_raw_fd());
                 unmap_ram(sys_ram_base, SYS_RAM_SIZE);
                 return Err(e);
             }
         };
-        let kernel_pdpt_gpa = match build_kernel_pt_subtree(&mut arena, vm_fd.as_raw_fd()) {
+        let kernel_pdpt_gpa = match build_kernel_pt_subtree(&mut arena, vm.as_raw_fd()) {
             Ok(gpa) => gpa,
             Err(e) => {
-                arena.unmap_all_with_vm(vm_fd.as_raw_fd());
-                unregister_sys_ram_slot(vm_fd.as_raw_fd());
+                arena.unmap_all_with_vm(vm.as_raw_fd());
+                unregister_sys_ram_slot(vm.as_raw_fd());
                 unmap_ram(sys_ram_base, SYS_RAM_SIZE);
                 return Err(e);
             }
@@ -3343,8 +2328,8 @@ impl KvmPlatform {
         Ok(Self {
             registry,
             pid: current_pid(),
-            _kvm_fd: kvm_fd,
-            vm_fd,
+            _kvm: kvm,
+            vm,
             vcpu_mmap_size,
             dirty_mode,
             dirty_ring_size,
@@ -3462,7 +2447,7 @@ impl KvmPlatform {
             }
         }
         if harvested > 0 || force_reset {
-            kvm_ioctl(self.vm_fd.as_raw_fd(), KVM_RESET_DIRTY_RINGS, 0)
+            kvm_ioctl(self.vm.as_raw_fd(), KVM_RESET_DIRTY_RINGS, 0)
                 .map_err(errno_to_platform_error)?;
         }
         Ok(())
@@ -3487,7 +2472,7 @@ impl KvmPlatform {
             }
         }
         if harvested > 0 {
-            let _ = kvm_ioctl(self.vm_fd.as_raw_fd(), KVM_RESET_DIRTY_RINGS, 0);
+            let _ = kvm_ioctl(self.vm.as_raw_fd(), KVM_RESET_DIRTY_RINGS, 0);
         }
         let mut pending = self
             .pending_dirty
@@ -3854,7 +2839,7 @@ impl Platform for KvmPlatform {
             .space_table
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let vm_raw = self.vm_fd.as_raw_fd();
+        let vm_raw = self.vm.as_raw_fd();
         let pml4 = st.arena.alloc_page(vm_raw, || {
             self.memslots
                 .write()
@@ -3920,7 +2905,7 @@ impl Platform for KvmPlatform {
                 .memslots
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            ms.release_page_counts(self.vm_fd.as_raw_fd(), &self.registry, &counts);
+            ms.release_page_counts(self.vm.as_raw_fd(), &self.registry, &counts);
         }
         Ok(())
     }
@@ -3957,39 +2942,24 @@ impl Platform for KvmPlatform {
             vt.free_sys_pages.push(sys_page_idx);
         };
 
-        let raw_vcpu = match kvm_ioctl(
-            self.vm_fd.as_raw_fd(),
-            KVM_CREATE_VCPU,
-            kvm_vcpu_idx as c_long,
-        ) {
-            Ok(fd) => fd as RawFd,
+        let vcpu_fd = match self.vm.create_vcpu(kvm_vcpu_idx) {
+            Ok(fd) => fd,
             Err(err) => {
                 release_page();
                 return Err(errno_to_platform_error(err));
             }
         };
-        // SAFETY: `KVM_CREATE_VCPU` succeeded and returned a fresh owned vCPU fd.
-        let vcpu_fd = unsafe { OwnedFd::from_raw_fd(raw_vcpu) };
 
         // Map `struct kvm_run` shared page(s) and immediately hand ownership to
         // `VcpuNotify` so every error path and concurrent `kick`/`shootdown`
         // keeps the mapping live and unmaps it deterministically on `Drop`.
-        // SAFETY: `vcpu_fd` is a valid KVM vCPU fd and `vcpu_mmap_size` came from `KVM_GET_VCPU_MMAP_SIZE`.
-        let run_ptr = unsafe {
-            mmap(
-                core::ptr::null_mut(),
-                self.vcpu_mmap_size,
-                PROT_READ | PROT_WRITE,
-                MAP_SHARED,
-                vcpu_fd.as_raw_fd(),
-                0,
-            )
+        let run = match RunPage::map(vcpu_fd.as_raw_fd(), self.vcpu_mmap_size) {
+            Ok(run) => run,
+            Err(err) => {
+                release_page();
+                return Err(errno_to_platform_error(err));
+            }
         };
-        if run_ptr == MAP_FAILED {
-            let err = last_errno();
-            release_page();
-            return Err(errno_to_platform_error(err));
-        }
         let notify = Arc::new(VcpuNotify {
             active_space: AtomicU64::new(0),
             running_tlb_gen: AtomicU64::new(0),
@@ -3997,35 +2967,17 @@ impl Platform for KvmPlatform {
             kick_pending: AtomicBool::new(false),
             shootdown_pending: AtomicBool::new(false),
             destroyed: AtomicBool::new(false),
-            kvm_run_base: run_ptr as usize,
-            kvm_run_size: self.vcpu_mmap_size,
+            run,
         });
 
         let dirty_ring = if self.dirty_mode == KvmDirtyMode::DirtyRing {
-            let ring_offset = (KVM_DIRTY_LOG_PAGE_OFFSET * PAGE_SIZE_USIZE) as i64;
-            // SAFETY: `vcpu_fd` is a valid KVM vCPU fd on a VM with `KVM_CAP_DIRTY_LOG_RING`
-            // enabled at `self.dirty_ring_size` bytes; `ring_offset` is `KVM_DIRTY_LOG_PAGE_OFFSET * PAGE_SIZE`.
-            let ring_ptr = unsafe {
-                mmap(
-                    core::ptr::null_mut(),
-                    self.dirty_ring_size,
-                    PROT_READ | PROT_WRITE,
-                    MAP_SHARED,
-                    vcpu_fd.as_raw_fd(),
-                    ring_offset,
-                )
-            };
-            if ring_ptr == MAP_FAILED {
-                let err = last_errno();
-                release_page();
-                return Err(errno_to_platform_error(err));
+            match VcpuDirtyRing::map(vcpu_fd.as_raw_fd(), self.dirty_ring_size) {
+                Ok(ring) => Some(ring),
+                Err(err) => {
+                    release_page();
+                    return Err(errno_to_platform_error(err));
+                }
             }
-            Some(VcpuDirtyRing {
-                base: ring_ptr as usize,
-                size: self.dirty_ring_size,
-                entries: self.dirty_ring_size / core::mem::size_of::<KvmDirtyGfn>(),
-                fetch_index: Mutex::new(0),
-            })
         } else {
             None
         };
@@ -4350,7 +3302,7 @@ impl Platform for KvmPlatform {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let dirty_on = self.dirty_tracking.load(Ordering::Acquire);
             ms.ensure_backing_and_pin(
-                self.vm_fd.as_raw_fd(),
+                self.vm.as_raw_fd(),
                 &self.registry,
                 run.region,
                 entry,
@@ -4362,7 +3314,7 @@ impl Platform for KvmPlatform {
             )?
         };
 
-        let vm_raw = self.vm_fd.as_raw_fd();
+        let vm_raw = self.vm.as_raw_fd();
         let (map_res, installed_pages, shootdown_gen, mut release_counts, retired_pts) = {
             let mut st = self
                 .space_table
@@ -4568,7 +3520,7 @@ impl Platform for KvmPlatform {
                 .memslots
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            ms.release_page_counts(self.vm_fd.as_raw_fd(), &self.registry, &release_counts);
+            ms.release_page_counts(self.vm.as_raw_fd(), &self.registry, &release_counts);
         }
 
         map_res
@@ -4577,7 +3529,7 @@ impl Platform for KvmPlatform {
     fn protect(&self, space: SpaceId, at: GuestRange, prot: Prot) -> Result<(), PlatformError> {
         validate_guest_range(at)?;
 
-        let vm_raw = self.vm_fd.as_raw_fd();
+        let vm_raw = self.vm.as_raw_fd();
         let (res, new_gen) = {
             let mut st = self
                 .space_table
@@ -4752,7 +3704,7 @@ impl Platform for KvmPlatform {
     fn unmap(&self, space: SpaceId, at: GuestRange) -> Result<(), PlatformError> {
         validate_guest_range(at)?;
 
-        let vm_raw = self.vm_fd.as_raw_fd();
+        let vm_raw = self.vm.as_raw_fd();
         let (res, new_gen, counts, retired_pts) = {
             let mut st = self
                 .space_table
@@ -4897,7 +3849,7 @@ impl Platform for KvmPlatform {
                 .memslots
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            ms.release_page_counts(self.vm_fd.as_raw_fd(), &self.registry, &counts);
+            ms.release_page_counts(self.vm.as_raw_fd(), &self.registry, &counts);
         }
         res
     }
@@ -5385,7 +4337,7 @@ impl Platform for KvmPlatform {
             return Ok(());
         }
 
-        let vm_raw = self.vm_fd.as_raw_fd();
+        let vm_raw = self.vm.as_raw_fd();
         let mut flipped_indices: Vec<usize> = Vec::new();
         for idx in 0..ms.slots.len() {
             if !ms.slots[idx].writable || ms.slots[idx].dirty_logged == enabled {
@@ -5467,7 +4419,7 @@ impl Platform for KvmPlatform {
             return None;
         }
 
-        let vm_raw = self.vm_fd.as_raw_fd();
+        let vm_raw = self.vm.as_raw_fd();
         let mut ranges = Vec::new();
         for slot in &ms.slots {
             if !slot.dirty_logged {
@@ -5618,7 +4570,7 @@ impl KvmPlatform {
         }
 
         let reset_ok = if total_harvested > 0 {
-            kvm_ioctl(self.vm_fd.as_raw_fd(), KVM_RESET_DIRTY_RINGS, 0).is_ok()
+            kvm_ioctl(self.vm.as_raw_fd(), KVM_RESET_DIRTY_RINGS, 0).is_ok()
         } else {
             true
         };

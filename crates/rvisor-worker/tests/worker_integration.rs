@@ -2648,3 +2648,72 @@ fn expired_deadline_spawn_is_refused_after_cancel_and_after_completion() {
     drop(conn);
     worker.kill_and_reap();
 }
+
+#[test]
+fn image_build_spawn_is_refused_with_unsupported_build_and_starts_nothing() {
+    let tmp = TempDir::new("rvisor-worker-img-build");
+    let blob_dir = tmp.0.join("blobs");
+    let journal_dir = tmp.0.join("journal");
+    fs::create_dir_all(&blob_dir).unwrap();
+    let fake_warden = write_fake_warden_launcher(&tmp.0, "normal");
+
+    let cp = TcpListener::bind("127.0.0.1:0").expect("bind mock cp");
+    let cp_addr = cp.local_addr().unwrap();
+    let mut worker = spawn_worker(cp_addr, &blob_dir, &journal_dir, &fake_warden, None);
+    let (mut conn, _) = accept_and_join(&cp, 52, 1);
+
+    let mut item = make_spawn_item([0xE1; 16], 1, 1, 200, 64);
+    item.source = SpawnSource::ImageBuild {
+        spec: BlobId::new(
+            BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
+            [0xBB; 32],
+        ),
+    };
+    let batch = WorkerMessage::SpawnBatch(SpawnBatch {
+        leader_term: LeaderTerm(1),
+        lease_term: LeaseTerm(1),
+        items: vec![item],
+    });
+    conn.write_all(
+        &batch
+            .encode_frame_with_version(PROTOCOL_VERSION, 970)
+            .unwrap(),
+    )
+    .expect("write SpawnBatch");
+
+    let (_, reply) = read_worker_frame(&mut conn);
+    assert!(
+        matches!(
+            reply,
+            WorkerMessage::SpawnAdmitReply(r)
+                if r.request_id == item.request_id
+                    && r.job_id == item.job_id
+                    && r.attempt == item.attempt
+                    && r.decision == AdmitDecision::Refused(RefusalReason::UnsupportedBuild)
+        ),
+        "expected Refused(UnsupportedBuild), got: {reply:?}"
+    );
+
+    // Drain acts as a barrier and confirms no job was tracked or started.
+    write_worker_msg(
+        &mut conn,
+        &WorkerMessage::DrainRequest(DrainRequest {
+            lease_term: LeaseTerm(1),
+            deadline_ms: 5_000,
+        }),
+        971,
+    );
+    let (_, drain) = read_worker_frame(&mut conn);
+    assert!(
+        matches!(
+            drain,
+            WorkerMessage::DrainResponse(r)
+                if r.accepted && r.active_jobs == 0 && r.pending_exits == 0
+        ),
+        "expected empty DrainResponse, got: {drain:?}"
+    );
+    assert_eq!(launch_count(&blob_dir, 1), 0);
+
+    drop(conn);
+    worker.kill_and_reap();
+}

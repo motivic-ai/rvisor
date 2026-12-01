@@ -18,6 +18,7 @@ pub mod ingest;
 pub mod json;
 pub mod overlay;
 pub mod reader;
+pub mod receipt;
 pub mod registry;
 pub mod spec;
 
@@ -27,7 +28,10 @@ pub use build::{
     CopyFrom, CopySourceFs, MIN_BUILD_INDEX_VERSION, STEP_CACHE_KEY_DOMAIN, StepCacheKey,
     StepParent, compute_step_cache_key, ingest_build_context, ingest_build_context_with_ignore,
 };
-pub use delta::{DeltaContent, DeltaInode, DeltaNode, ImageDelta, commit_image_delta};
+pub use delta::{
+    DeltaContent, DeltaInode, DeltaInodeMap, DeltaNode, ImageDelta, commit_delta_with_inode_map,
+    commit_image_delta,
+};
 pub use dockerfile::{
     AddInstruction, ArgDecl, CommandForm, CopyInstruction, CopySource, DockerIgnore, Dockerfile,
     Healthcheck, Heredoc, Instruction, InstructionKind, KeyValue, ParserDirectives, RunInstruction,
@@ -60,6 +64,10 @@ pub use overlay::{
     OverlayPatchData, apply_overlay_to_image,
 };
 pub use reader::{DirEntryRef, ImageReader, MAX_SYMLINK_DEPTH, ResolvedExtent};
+pub use receipt::{
+    IMAGE_BUILD_RECEIPT_MAGIC, IMAGE_BUILD_RECEIPT_PAYLOAD_LEN, IMAGE_BUILD_RECEIPT_VERSION,
+    ImageBuildReceipt, MIN_IMAGE_BUILD_RECEIPT_VERSION, is_image_build_receipt,
+};
 pub use registry::{
     HttpRegistryTransport, ImageRef, ImageReference, OciRegistryClient, PullOptions, PullResult,
     PullStats, RegistryAuth, RegistryHttpTransport, RegistryRequest, RegistryResponse,

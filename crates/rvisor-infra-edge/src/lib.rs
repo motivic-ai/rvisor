@@ -43,7 +43,7 @@ use crate::port_blocks::{
 };
 use crate::proxy_tier::{
     BalancingPolicy, HashKeySource, IngressDirectory, ReplicaWakeup, ScaleFromZeroConfig,
-    ScaleFromZeroCoordinator, ServicePool, WakeupError,
+    ScaleFromZeroCoordinator, ServicePool, WakeDemand, WakeupError,
 };
 use crate::router::{
     EdgeRouter, EdgeRouterConfig, EdgeUdpNode, FastRouteOutcome, InMemoryDirectory, LookupResult,
@@ -528,17 +528,22 @@ struct PoolReconcilingWakeup {
 }
 
 impl ReplicaWakeup for PoolReconcilingWakeup {
-    fn ensure_replica(&self, service_id: &str) -> Result<(), WakeupError> {
+    fn ensure_replica(&self, service_id: &str, demand: WakeDemand) -> Result<(), WakeupError> {
         let resp = self
             .inner
-            .wakeup_service(service_id)
+            .wakeup_service(service_id, demand)
             .map_err(|e| WakeupError(e.to_string()))?;
 
         self.directory
             .observe_directory_version(resp.directory_version);
         let invalidated_hosts = self.directory.invalidate_service(service_id);
         for host in &invalidated_hosts {
-            let _ = self.directory.resolve_hostname(host);
+            if let Ok(resolved) = self.directory.resolve_hostname(host)
+                && resolved.service_id == service_id
+            {
+                self.pool
+                    .set_hold_settings(resolved.pool.hold_timeout(), resolved.pool.max_held());
+            }
             if let Some(lookup) = self.directory.cached_lookup(host)
                 && let ApiIngressTarget::ReplicaPool(target) = lookup.target
             {
@@ -592,7 +597,28 @@ fn run_service_router_cli(args: &[String]) -> Result<(), String> {
     let tls_remote_signer = args.iter().any(|a| a == "--tls-remote-signer");
     let auth_poll_ms = parse_u64_flag(args, "--auth-poll-ms").unwrap_or(1_000);
     let host_cache_ttl_ms = parse_u64_flag(args, "--host-cache-ttl-ms");
-    let cold_start_timeout_ms = parse_u64_flag(args, "--cold-start-timeout-ms").unwrap_or(10_000);
+    let max_cold_start_timeout_ms = u64::try_from(
+        ScaleFromZeroConfig::default()
+            .max_cold_start_timeout
+            .as_millis(),
+    )
+    .unwrap_or(u64::MAX);
+    let cold_start_timeout_ms = match parse_str_flag(args, "--cold-start-timeout-ms") {
+        Some(raw) => {
+            let ms: u64 = raw.parse().map_err(|e| {
+                format!(
+                    "invalid --cold-start-timeout-ms `{raw}` (expected 1..={max_cold_start_timeout_ms} ms): {e}"
+                )
+            })?;
+            if ms == 0 || ms > max_cold_start_timeout_ms {
+                return Err(format!(
+                    "--cold-start-timeout-ms {ms} is out of range (1..={max_cold_start_timeout_ms} ms)"
+                ));
+            }
+            ms
+        }
+        None => 10_000,
+    };
     let run_ms = parse_u64_flag(args, "--run-ms");
 
     let policy = match policy_str {
@@ -776,8 +802,7 @@ fn run_service_router_cli(args: &[String]) -> Result<(), String> {
                 .expect("api_client_cfg present with --api")
         };
         let cold_start_timeout = Duration::from_millis(cold_start_timeout_ms);
-        let inner_wakeup =
-            ApiReplicaWakeup::new(wakeup_client, Arc::clone(&dir), cold_start_timeout);
+        let inner_wakeup = ApiReplicaWakeup::new(wakeup_client, Arc::clone(&dir));
         let wakeup: Arc<dyn ReplicaWakeup> = Arc::new(PoolReconcilingWakeup {
             inner: inner_wakeup,
             directory: dir,

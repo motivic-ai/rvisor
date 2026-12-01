@@ -1224,6 +1224,7 @@ fn try_launch_warden_until_ready(
             lease,
             &nic_socket,
             child.id(),
+            None,
         ) {
             return LaunchAttemptOutcome::TerminalFailure {
                 child: Some(child),
@@ -1282,6 +1283,13 @@ fn try_launch_warden_until_ready(
             mode: spec.item.mode,
             lease_deadline_ms: effective_lease_ms,
         }),
+        SpawnSource::ImageBuild { .. } => {
+            return LaunchAttemptOutcome::TerminalFailure {
+                child: Some(child),
+                code: -1,
+                message: "image build spawn is not supported".into(),
+            };
+        }
     };
     if let Err(err) =
         write_warden_frame_with_version(&mut stream, spec.warden_protocol_version, &start_msg, 1)

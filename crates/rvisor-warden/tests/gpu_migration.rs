@@ -3,6 +3,8 @@
 //! End-to-end integration tests for the `rvisor-warden` M11 L8 GPU live
 //! migration bridge (`rvisor_warden::gpu_migration`, GPU Roadmap Step 14).
 
+use std::error::Error as _;
+
 use rvisor_blob::MemoryStore;
 use rvisor_kernel_core::GuestRange;
 use rvisor_protocol::{JobId, LeaderTerm, LeaseTerm, PlacementEpoch};
@@ -10,11 +12,11 @@ use rvisor_warden::gpu_migration::{
     GpuMigrationBridgeError, GpuPinnedDirtySource, WardenGpuCaptureParams, WardenGpuRestoreParams,
     capture_gpu_migration_bundle, enforce_authority_lease_fence, enforce_migration_lease_fence,
     export_pinned_guest_ranges, guest_page_range_to_pinned_range, pinned_range_to_guest_page_range,
-    verify_and_restore_gpu_migration,
+    validate_gpu_migration_bundle_consistency, verify_and_restore_gpu_migration,
 };
 use rvisor_warden_gpu::migration::{
-    GpuMigrationPhase, GpuMigrationSource, GpuMigrationTarget, GpuTargetCapabilities,
-    GpuTargetPhase, gpu_class_for_assigned,
+    GpuMigrationError, GpuMigrationPhase, GpuMigrationSource, GpuMigrationTarget,
+    GpuTargetCapabilities, GpuTargetPhase, gpu_class_for_assigned,
 };
 use rvisor_warden_gpu::nvidia::{
     AssignedGpu, GateState, GpuUuid, HostGpuConfig, MockNvidiaBroker, NvidiaProxy,
@@ -26,8 +28,9 @@ use rvisor_warden_gpu::scrub::{
     GpuScrubManager, GpuSlotKey, MemoryCleanMarkStore, MockGpuHealthChecker, MockGpuScrubber,
 };
 use rvisor_warden_gpu::snapshot::{
-    CheckpointStorageMode, GpuSnapshotOrchestrator, MockCudaCheckpointDriver, MockCudaProcessState,
-    MockSandboxProcessControl, SandboxProcessControl, SnapshotConfig, TaskInfo,
+    CheckpointStorageMode, DeviceMappingFault, GpuSnapshotOrchestrator, MockCudaCheckpointDriver,
+    MockCudaProcessState, MockSandboxProcessControl, SandboxProcessControl, SnapshotConfig,
+    TaskInfo,
 };
 use rvisor_warden_snapshot::SnapshotError;
 use rvisor_warden_snapshot::migration::{
@@ -966,4 +969,547 @@ fn target_anti_tamper_rejects_stripped_pins_identity_mismatch_and_overlapping_re
     assert!(matches!(err, GpuMigrationBridgeError::Snapshot(_)));
     assert_eq!(target_overlap.phase(), GpuTargetPhase::Idle);
     assert_eq!(dst_driver.process_state(100), None);
+}
+
+// ---------------------------------------------------------------------------
+// 7. Post-Freeze Rollback Failure Surfaces Both Original and Resume Errors
+// ---------------------------------------------------------------------------
+
+#[test]
+fn post_freeze_dirty_source_and_resume_failure_returns_rollback_failed() {
+    let vram_size = MIB;
+    let src_gpu = h100_gpu(0, 0x100, 0x11);
+    let src_uuid = src_gpu.uuid;
+    let src_proxy = NvidiaProxy::new(
+        MockNvidiaBroker::new(vec![src_gpu.clone()]),
+        vec![src_gpu],
+        CapabilityMask::DEFAULT_COMPUTE,
+    );
+    let ctl = src_proxy.open_ctl(0).unwrap();
+    let gpu0 = src_proxy.open_gpu(0, 0).unwrap();
+    seed_checkpointable_vram(&src_proxy, 0xC100, 0, vram_size);
+
+    let backing = InMemoryExtentBacking::new();
+    let pinned = PinnedExtentTracker::new();
+    let mut src_ctrl = MockSandboxProcessControl::new(8 * MIB, 2 * MIB);
+    src_ctrl.add_task(TaskInfo {
+        tid: 100,
+        tgid: 100,
+        is_leader: true,
+        open_device_fds: vec![ctl.guest_fd, gpu0.guest_fd],
+    });
+    let weights = deterministic_weights(vram_size as usize, 0x66);
+    let mut src_driver = MockCudaCheckpointDriver::new(true);
+    src_driver.register_process(100, src_uuid, weights, Some(102));
+    // Fault the CUDA restore thread (tid 102) so automatic abort_and_resume_source fails.
+    src_driver.inject_fault_during_restore = Some(DeviceMappingFault {
+        tgid: 100,
+        tid: 102,
+        fault_addr: 0x1000,
+    });
+
+    let dst_gpu = h100_gpu(2, 0x300, 0x88);
+    let dst_proxy = NvidiaProxy::new(
+        MockNvidiaBroker::new(vec![dst_gpu.clone()]),
+        vec![dst_gpu],
+        CapabilityMask::DEFAULT_COMPUTE,
+    );
+    let target_caps = make_target_caps(dst_proxy.assigned_gpus());
+
+    let mut source = GpuMigrationSource::new(
+        202,
+        1,
+        10,
+        GpuSnapshotOrchestrator::new(SnapshotConfig::default()),
+    )
+    .unwrap();
+    source.prepare(&src_proxy, &pinned, &target_caps).unwrap();
+
+    let precopy = PreCopySession::new(PreCopyPolicy::default_voluntary());
+    let mut failing_dirty = MockDirtySource {
+        dirty_ranges: vec![],
+        cpu_pinned: vec![],
+        fail_take: true,
+    };
+
+    let err = capture_gpu_migration_bundle(
+        &mut source,
+        &WardenGpuCaptureParams {
+            job_id: JobId::new(1, 202),
+            base_manifest_id: None,
+            move_token: [0x24; 32],
+            source_generation: 1,
+            fence: MigrationLeaseFence::new(LeaseTerm(1), LeaderTerm(1), 50_000),
+            now_ns: 1_000,
+            custom_store: None,
+            custom_sink_helper_overhead_bytes: 0,
+        },
+        &precopy,
+        &mut failing_dirty,
+        &src_proxy,
+        &pinned,
+        &backing,
+        &mut src_ctrl,
+        &mut src_driver,
+    )
+    .unwrap_err();
+
+    let GpuMigrationBridgeError::RollbackFailed {
+        ref cause,
+        ref resume_err,
+    } = err
+    else {
+        panic!("expected RollbackFailed, got {err:?}");
+    };
+    assert!(
+        cause.contains("injected dirty-log read failure"),
+        "expected original dirty-source cause, got: {cause}"
+    );
+    assert!(
+        matches!(
+            resume_err.as_ref(),
+            GpuMigrationError::Snapshot(msg) if msg.contains("tid 102") && msg.contains("0x1000")
+        ),
+        "unexpected resume_err: {resume_err:?}"
+    );
+
+    let err_source = err
+        .source()
+        .expect("RollbackFailed::source() must return resume_err");
+    assert_eq!(
+        err_source.downcast_ref::<GpuMigrationError>(),
+        Some(resume_err.as_ref())
+    );
+    assert_eq!(err_source.to_string(), resume_err.to_string());
+
+    let display = err.to_string();
+    assert!(
+        display.contains(cause),
+        "Display must mention original cause: {display}"
+    );
+    assert!(
+        display.contains(&resume_err.to_string()),
+        "Display must mention resume error: {display}"
+    );
+
+    assert_eq!(src_driver.lock_call_count, 1);
+    assert_eq!(src_driver.restore_call_count, 1);
+    assert_eq!(source.phase(), GpuMigrationPhase::Aborted);
+    assert!(src_ctrl.is_world_stopped());
+}
+
+// ---------------------------------------------------------------------------
+// 8. Chained-Move Bundle Consistency (Carried-Over vs Current-Move Descriptors)
+// ---------------------------------------------------------------------------
+
+struct ChainedMoveFixture {
+    job_id: JobId,
+    earlier_move_id: u64,
+    earlier_worker_id: u64,
+    earlier_epoch: PlacementEpoch,
+    move_id: u64,
+    placement_epoch: u64,
+    source_worker_id: u64,
+    src_uuid: GpuUuid,
+    dst_uuid: GpuUuid,
+    weights: Vec<u8>,
+    dst_proxy: NvidiaProxy<MockNvidiaBroker>,
+    target_caps: GpuTargetCapabilities,
+    chained_manifest: TransientMigrationManifest,
+    gpu_payload: rvisor_warden_gpu::migration::GpuMigrationPayload,
+    gpu_payload_bytes: Vec<u8>,
+}
+
+fn build_chained_move_fixture() -> ChainedMoveFixture {
+    let vram_size = MIB;
+    let job_id = JobId::new(4, 400);
+    let earlier_move_id = 10;
+    let earlier_worker_id = 1001;
+    let earlier_epoch = PlacementEpoch(2);
+    let move_id = 20;
+    let placement_epoch = 5;
+    let source_worker_id = 2002;
+
+    let src_gpu = h100_gpu(0, 0x100, 0x21);
+    let src_uuid = src_gpu.uuid;
+    let src_proxy = NvidiaProxy::new(
+        MockNvidiaBroker::new(vec![src_gpu.clone()]),
+        vec![src_gpu],
+        CapabilityMask::DEFAULT_COMPUTE,
+    );
+    let ctl = src_proxy.open_ctl(0).unwrap();
+    let gpu0 = src_proxy.open_gpu(0, 0).unwrap();
+    seed_checkpointable_vram(&src_proxy, 0xC100, 0, vram_size);
+
+    let mut backing = InMemoryExtentBacking::new();
+    let mut pinned = PinnedExtentTracker::new();
+    let dma = GuestRange::new(0x1000_0000, 8192);
+    let ext = backing.alloc_extent(AddressSpaceId(1), dma, vec![0x77; 8192], false);
+    pinned
+        .pin_range(
+            gpu0.broker_fd,
+            AddressSpaceId(1),
+            dma,
+            ext,
+            None,
+            &mut backing,
+        )
+        .unwrap();
+
+    let mut src_ctrl = MockSandboxProcessControl::new(8 * MIB, 2 * MIB);
+    src_ctrl.add_task(TaskInfo {
+        tid: 100,
+        tgid: 100,
+        is_leader: true,
+        open_device_fds: vec![ctl.guest_fd, gpu0.guest_fd],
+    });
+    let weights = deterministic_weights(vram_size as usize, 0x71);
+    let mut src_driver = MockCudaCheckpointDriver::new(true);
+    src_driver.register_process(100, src_uuid, weights.clone(), Some(102));
+
+    let dst_gpu = h100_gpu(2, 0x300, 0x91);
+    let dst_uuid = dst_gpu.uuid;
+    let dst_proxy = NvidiaProxy::new(
+        MockNvidiaBroker::new(vec![dst_gpu.clone()]),
+        vec![dst_gpu],
+        CapabilityMask::DEFAULT_COMPUTE,
+    );
+    let target_caps = make_target_caps(dst_proxy.assigned_gpus());
+
+    let mut source = GpuMigrationSource::new(
+        move_id,
+        placement_epoch,
+        source_worker_id,
+        GpuSnapshotOrchestrator::new(SnapshotConfig::default()),
+    )
+    .unwrap();
+    source.prepare(&src_proxy, &pinned, &target_caps).unwrap();
+
+    let precopy = PreCopySession::new(PreCopyPolicy::default_voluntary());
+    let mut dirty = MockDirtySource {
+        dirty_ranges: vec![],
+        cpu_pinned: vec![],
+        fail_take: false,
+    };
+    let bundle = capture_gpu_migration_bundle(
+        &mut source,
+        &WardenGpuCaptureParams {
+            job_id,
+            base_manifest_id: None,
+            move_token: [0xBB; 32],
+            source_generation: 2,
+            fence: MigrationLeaseFence::new(LeaseTerm(1), LeaderTerm(1), 50_000),
+            now_ns: 1_000,
+            custom_store: None,
+            custom_sink_helper_overhead_bytes: 0,
+        },
+        &precopy,
+        &mut dirty,
+        &src_proxy,
+        &pinned,
+        &backing,
+        &mut src_ctrl,
+        &mut src_driver,
+    )
+    .unwrap();
+
+    // Worker B still holds unpulled residue from move 10 (Worker A, epoch 2) when moving to C.
+    let worker_b_tracker = PeerResidueTracker::new();
+    worker_b_tracker
+        .register_ranges(&[PeerRangeDescriptor {
+            space_id: 1,
+            guest_start: 0x2000_0000,
+            len_bytes: 4096,
+            source_worker_id: earlier_worker_id,
+            move_token: [0xAA; 32],
+            placement_epoch: earlier_epoch,
+            source_generation: 1,
+            origin_move_id: earlier_move_id,
+        }])
+        .unwrap();
+    let chained_peer_ranges = worker_b_tracker
+        .export_chained_residue(
+            &bundle.manifest.pinned_ranges,
+            source_worker_id,
+            move_id,
+            [0xBB; 32],
+            PlacementEpoch(placement_epoch),
+            2,
+        )
+        .unwrap();
+    assert_eq!(chained_peer_ranges.len(), 2);
+
+    let mut chained_manifest = bundle.manifest;
+    chained_manifest.peer_ranges = chained_peer_ranges;
+
+    ChainedMoveFixture {
+        job_id,
+        earlier_move_id,
+        earlier_worker_id,
+        earlier_epoch,
+        move_id,
+        placement_epoch,
+        source_worker_id,
+        src_uuid,
+        dst_uuid,
+        weights,
+        dst_proxy,
+        target_caps,
+        chained_manifest,
+        gpu_payload: bundle.gpu_payload,
+        gpu_payload_bytes: bundle.gpu_payload_bytes,
+    }
+}
+
+#[test]
+fn chained_move_bundle_accepts_carried_over_peer_descriptors_and_drains_both_origins() {
+    let f = build_chained_move_fixture();
+
+    validate_gpu_migration_bundle_consistency(
+        &f.chained_manifest,
+        f.job_id,
+        f.move_id,
+        f.placement_epoch,
+        &f.gpu_payload,
+    )
+    .unwrap();
+
+    let chained_manifest_bytes = f.chained_manifest.encode().unwrap();
+    let mut target = GpuMigrationTarget::new(
+        f.move_id,
+        f.placement_epoch,
+        GpuSnapshotOrchestrator::new(SnapshotConfig::default()),
+    )
+    .unwrap();
+    let tracker = PeerResidueTracker::new();
+    let mut dst_ctrl = MockSandboxProcessControl::new(8 * MIB, 2 * MIB);
+    let mut dst_driver = MockCudaCheckpointDriver::new(true);
+
+    let outcome = verify_and_restore_gpu_migration(
+        &mut target,
+        &WardenGpuRestoreParams {
+            expected_job_id: f.job_id,
+            target_caps: &f.target_caps,
+            custom_store: None,
+            custom_sink_helper_overhead_bytes: 0,
+        },
+        &chained_manifest_bytes,
+        &f.gpu_payload_bytes,
+        &tracker,
+        &f.dst_proxy,
+        &mut dst_ctrl,
+        &mut dst_driver,
+    )
+    .unwrap();
+
+    assert_eq!(target.phase(), GpuTargetPhase::Restored);
+    assert_eq!(outcome.remapping.map_uuid(f.src_uuid), Some(f.dst_uuid));
+    assert_eq!(dst_driver.process_vram(100), Some(f.weights.as_slice()));
+    assert_eq!(tracker.pending_residue_bytes(), 8192 + 4096);
+
+    let released_earlier = tracker.mark_pulled(1, 0x2000_0000, 4096).unwrap();
+    assert_eq!(
+        released_earlier,
+        vec![ReleasedPeer {
+            move_id: f.earlier_move_id,
+            source_worker_id: f.earlier_worker_id,
+        }]
+    );
+    let released_current = tracker.mark_pulled(1, 0x1000_0000, 8192).unwrap();
+    assert_eq!(
+        released_current,
+        vec![ReleasedPeer {
+            move_id: f.move_id,
+            source_worker_id: f.source_worker_id,
+        }]
+    );
+    assert_eq!(tracker.pending_residue_bytes(), 0);
+}
+
+#[test]
+fn chained_move_bundle_rejects_documented_consistency_violations() {
+    let f = build_chained_move_fixture();
+    let current_idx = f
+        .chained_manifest
+        .peer_ranges
+        .iter()
+        .position(|d| d.origin_move_id == f.move_id)
+        .unwrap();
+    let carried_idx = f
+        .chained_manifest
+        .peer_ranges
+        .iter()
+        .position(|d| d.origin_move_id == f.earlier_move_id)
+        .unwrap();
+
+    // 1. manifest.validate() failures surface as Snapshot(InvalidManifest(_)).
+    let mut zero_origin = f.chained_manifest.clone();
+    zero_origin.peer_ranges[carried_idx].origin_move_id = 0;
+    assert!(matches!(
+        validate_gpu_migration_bundle_consistency(
+            &zero_origin,
+            f.job_id,
+            f.move_id,
+            f.placement_epoch,
+            &f.gpu_payload,
+        ),
+        Err(GpuMigrationBridgeError::Snapshot(SnapshotError::InvalidManifest(msg)))
+            if msg.contains("origin_move_id")
+    ));
+
+    let mut zero_worker = f.chained_manifest.clone();
+    zero_worker.peer_ranges[carried_idx].source_worker_id = 0;
+    assert!(matches!(
+        validate_gpu_migration_bundle_consistency(
+            &zero_worker,
+            f.job_id,
+            f.move_id,
+            f.placement_epoch,
+            &f.gpu_payload,
+        ),
+        Err(GpuMigrationBridgeError::Snapshot(SnapshotError::InvalidManifest(msg)))
+            if msg.contains("source_worker_id")
+    ));
+
+    let mut overlapping_peers = f.chained_manifest.clone();
+    overlapping_peers.peer_ranges[carried_idx].guest_start = 0x1000_1000;
+    assert!(matches!(
+        validate_gpu_migration_bundle_consistency(
+            &overlapping_peers,
+            f.job_id,
+            f.move_id,
+            f.placement_epoch,
+            &f.gpu_payload,
+        ),
+        Err(GpuMigrationBridgeError::Snapshot(SnapshotError::InvalidManifest(msg)))
+            if msg.contains("overlapping peer ranges")
+    ));
+
+    // 2. Bundle identity mismatches (job_id, move_id, placement_epoch on manifest or GPU payload).
+    let mut wrong_job = f.chained_manifest.clone();
+    wrong_job.job_id = JobId::new(4, 999);
+    assert!(matches!(
+        validate_gpu_migration_bundle_consistency(
+            &wrong_job,
+            f.job_id,
+            f.move_id,
+            f.placement_epoch,
+            &f.gpu_payload,
+        ),
+        Err(GpuMigrationBridgeError::ManifestMismatch(msg)) if msg.contains("manifest job_id")
+    ));
+
+    let mut wrong_manifest_move = f.chained_manifest.clone();
+    wrong_manifest_move.move_id = f.move_id + 1;
+    assert!(matches!(
+        validate_gpu_migration_bundle_consistency(
+            &wrong_manifest_move,
+            f.job_id,
+            f.move_id,
+            f.placement_epoch,
+            &f.gpu_payload,
+        ),
+        Err(GpuMigrationBridgeError::ManifestMismatch(msg)) if msg.contains("manifest move_id")
+    ));
+
+    let mut wrong_payload_move = f.gpu_payload.clone();
+    wrong_payload_move.move_id = f.move_id + 1;
+    assert!(matches!(
+        validate_gpu_migration_bundle_consistency(
+            &f.chained_manifest,
+            f.job_id,
+            f.move_id,
+            f.placement_epoch,
+            &wrong_payload_move,
+        ),
+        Err(GpuMigrationBridgeError::ManifestMismatch(msg)) if msg.contains("GPU payload move_id")
+    ));
+
+    let mut wrong_manifest_epoch = f.chained_manifest.clone();
+    wrong_manifest_epoch.placement_epoch = PlacementEpoch(f.placement_epoch + 1);
+    assert!(matches!(
+        validate_gpu_migration_bundle_consistency(
+            &wrong_manifest_epoch,
+            f.job_id,
+            f.move_id,
+            f.placement_epoch,
+            &f.gpu_payload,
+        ),
+        Err(GpuMigrationBridgeError::ManifestMismatch(msg))
+            if msg.contains("manifest placement_epoch")
+    ));
+
+    let mut wrong_payload_epoch = f.gpu_payload.clone();
+    wrong_payload_epoch.placement_epoch = f.placement_epoch + 1;
+    assert!(matches!(
+        validate_gpu_migration_bundle_consistency(
+            &f.chained_manifest,
+            f.job_id,
+            f.move_id,
+            f.placement_epoch,
+            &wrong_payload_epoch,
+        ),
+        Err(GpuMigrationBridgeError::ManifestMismatch(msg))
+            if msg.contains("GPU payload placement_epoch")
+    ));
+
+    // 3. Descriptors minted by this move must match source_worker_id and placement_epoch,
+    //    even though carried-over descriptors with the earlier move's worker/epoch are allowed.
+    let assert_restore_rejected = |bad_manifest: TransientMigrationManifest, needle: &str| {
+        let bad_bytes = bad_manifest.encode().unwrap();
+        let mut target = GpuMigrationTarget::new(
+            f.move_id,
+            f.placement_epoch,
+            GpuSnapshotOrchestrator::new(SnapshotConfig::default()),
+        )
+        .unwrap();
+        let tracker = PeerResidueTracker::new();
+        let mut dst_ctrl = MockSandboxProcessControl::new(8 * MIB, 2 * MIB);
+        let mut dst_driver = MockCudaCheckpointDriver::new(true);
+        let err = verify_and_restore_gpu_migration(
+            &mut target,
+            &WardenGpuRestoreParams {
+                expected_job_id: f.job_id,
+                target_caps: &f.target_caps,
+                custom_store: None,
+                custom_sink_helper_overhead_bytes: 0,
+            },
+            &bad_bytes,
+            &f.gpu_payload_bytes,
+            &tracker,
+            &f.dst_proxy,
+            &mut dst_ctrl,
+            &mut dst_driver,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, GpuMigrationBridgeError::ManifestMismatch(ref msg) if msg.contains(needle)),
+            "expected ManifestMismatch containing `{needle}`, got {err:?}"
+        );
+        assert_eq!(target.phase(), GpuTargetPhase::Idle);
+        assert_eq!(tracker.pending_residue_bytes(), 0);
+        assert_eq!(dst_driver.process_state(100), None);
+    };
+
+    let mut current_wrong_worker = f.chained_manifest.clone();
+    current_wrong_worker.peer_ranges[current_idx].source_worker_id = f.earlier_worker_id;
+    assert_restore_rejected(current_wrong_worker, "source_worker_id");
+
+    let mut current_wrong_epoch = f.chained_manifest.clone();
+    current_wrong_epoch.peer_ranges[current_idx].placement_epoch = f.earlier_epoch;
+    assert_restore_rejected(current_wrong_epoch, "placement_epoch");
+
+    // Retagging a carried-over descriptor with this move's ID subjects it to current-move checks.
+    let mut misattributed_carried = f.chained_manifest.clone();
+    misattributed_carried.peer_ranges[carried_idx].origin_move_id = f.move_id;
+    assert_restore_rejected(misattributed_carried, "source_worker_id");
+
+    // 4. Truncating GPU-pinned coverage in either manifest.pinned_ranges or manifest.peer_ranges.
+    let mut truncated_pinned = f.chained_manifest.clone();
+    truncated_pinned.pinned_ranges[0].len_bytes = 4096;
+    assert_restore_rejected(truncated_pinned, "missing from manifest pinned_ranges");
+
+    let mut truncated_peer = f.chained_manifest.clone();
+    truncated_peer.peer_ranges[current_idx].len_bytes = 4096;
+    assert_restore_rejected(truncated_peer, "missing from manifest peer_ranges");
 }
