@@ -7,6 +7,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rvisor_protocol::{JobId, PlacementEpoch};
@@ -165,6 +166,23 @@ struct UploadedBatchFile {
     mtime_unix_ms: u64,
 }
 
+/// RAII guard keeping `in_flight_lease_acquires` non-zero across `AcquireLease` /
+/// `AcquireDirLease` RPCs until the granted lease is recorded locally (or acquisition ends).
+struct InFlightLeaseAcquireGuard<'a>(&'a AtomicUsize);
+
+impl<'a> InFlightLeaseAcquireGuard<'a> {
+    fn enter(counter: &'a AtomicUsize) -> Self {
+        counter.fetch_add(1, Ordering::SeqCst);
+        Self(counter)
+    }
+}
+
+impl Drop for InFlightLeaseAcquireGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 /// Warden client mount for a shared volume implementing close-to-open caching, local
 /// exclusive-lease writes and locks, writable shared mapping gating, directory lease
 /// batching, chunked recall with progress, session reconnect, and clone/resume snapshots.
@@ -175,6 +193,7 @@ pub struct SharedVolumeMount<T: VolumeTransport, U: BlobUploader, R: BlobReader>
     reader: R,
     cache: Mutex<VolumeCacheState>,
     dir_leases: DirLeaseManager,
+    in_flight_lease_acquires: AtomicUsize,
 }
 
 impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U, R> {
@@ -200,6 +219,7 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
             uploader,
             reader,
             cache: Mutex::new(VolumeCacheState::new()),
+            in_flight_lease_acquires: AtomicUsize::new(0),
         })
     }
 
@@ -325,6 +345,7 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
             return Ok(epoch);
         }
 
+        let _acquire_guard = InFlightLeaseAcquireGuard::enter(&self.in_flight_lease_acquires);
         let resp = self.rpc(VolumeRequest::AcquireDirLease {
             dir_inode,
             reserved_ino_count: self.config.dir_lease.reserved_ino_count,
@@ -800,8 +821,11 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
                     return Err(VolumeClientError::UnexpectedResponse("PublishDirBatch"));
                 }
                 Err(err) if err.is_stale_lease_epoch() => {
-                    let removed = self.dir_leases.remove_lease(batch.root_dir);
-                    self.session.untrack_dir_lease(batch.root_dir);
+                    let removed = self
+                        .dir_leases
+                        .remove_lease_if_epoch(batch.root_dir, batch.epoch);
+                    self.session
+                        .untrack_dir_lease_epoch(batch.root_dir, batch.epoch);
                     let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
                     for ino in removed {
                         if let Some(entry) = cache.inodes.get_mut(&ino) {
@@ -855,25 +879,32 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
         };
 
         let release_res = self.rpc(VolumeRequest::ReleaseDirLease { dir_inode, epoch });
-        let removed_files = self.dir_leases.remove_lease(dir_inode);
-        self.session.untrack_dir_lease(dir_inode);
-        {
-            let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-            for ino in removed_files {
-                if let Some(entry) = cache.inodes.get_mut(&ino) {
-                    entry.created_under_dir_lease = None;
-                }
-            }
-        }
-
         match release_res {
-            Ok(VolumeResponse::Unit) => Ok(DirRecallOutcome::Released {
-                dir_inode,
-                epoch,
-                ops_flushed,
-            }),
+            Ok(VolumeResponse::Unit) => {
+                let removed_files = self.dir_leases.remove_lease_if_epoch(dir_inode, epoch);
+                self.session.untrack_dir_lease_epoch(dir_inode, epoch);
+                let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+                for ino in removed_files {
+                    if let Some(entry) = cache.inodes.get_mut(&ino) {
+                        entry.created_under_dir_lease = None;
+                    }
+                }
+                Ok(DirRecallOutcome::Released {
+                    dir_inode,
+                    epoch,
+                    ops_flushed,
+                })
+            }
             Ok(_) => Err(VolumeClientError::UnexpectedResponse("Unit")),
             Err(err) if err.is_stale_lease_epoch() => {
+                let removed_files = self.dir_leases.remove_lease_if_epoch(dir_inode, epoch);
+                self.session.untrack_dir_lease_epoch(dir_inode, epoch);
+                let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+                for ino in removed_files {
+                    if let Some(entry) = cache.inodes.get_mut(&ino) {
+                        entry.created_under_dir_lease = None;
+                    }
+                }
                 Ok(DirRecallOutcome::Revoked { dir_inode, epoch })
             }
             Err(err) => Err(err),
@@ -888,12 +919,18 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
         target_dir: InodeId,
     ) -> Result<(), VolumeClientError> {
         self.flush_dir_batch(root_dir)?;
-        let _ = self.rpc(VolumeRequest::ReleaseDirLease {
+        let release_res = self.rpc(VolumeRequest::ReleaseDirLease {
             dir_inode: root_dir,
             epoch,
         });
-        let removed_files = self.dir_leases.remove_lease(root_dir);
-        self.session.untrack_dir_lease(root_dir);
+        match release_res {
+            Ok(VolumeResponse::Unit) => {}
+            Ok(_) => return Err(VolumeClientError::UnexpectedResponse("Unit")),
+            Err(err) if err.is_stale_lease_epoch() => {}
+            Err(err) => return Err(err),
+        }
+        let removed_files = self.dir_leases.remove_lease_if_epoch(root_dir, epoch);
+        self.session.untrack_dir_lease_epoch(root_dir, epoch);
         {
             let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
             for ino in removed_files {
@@ -1727,13 +1764,15 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
                         let (preserved_dirty_bytes, preserved_dirty_pages) = {
                             let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
                             if let Some(entry) = cache.inodes.get_mut(&inode) {
-                                entry.mark_lease_revoked_preserve_dirty();
+                                if entry.lease.is_none_or(|l| l.epoch == epoch) {
+                                    entry.mark_lease_revoked_preserve_dirty();
+                                }
                                 (entry.dirty_bytes(), entry.dirty_pages.len())
                             } else {
                                 (0, 0)
                             }
                         };
-                        self.session.untrack_file_lease(inode);
+                        self.session.untrack_file_lease_epoch(inode, epoch);
                         return Ok(FileRecallOutcome::RevokedPreservedDirty {
                             inode,
                             epoch,
@@ -1746,39 +1785,44 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
             }
         }
 
-        // Release the lease on the service and clear local lease state.
+        // Release the lease on the service and clear local lease state only once confirmed
+        // released or already revoked by the service.
         let release_res = self.rpc(VolumeRequest::ReleaseLease { inode, epoch });
-        {
-            let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(entry) = cache.inodes.get_mut(&inode)
-                && entry.lease.map(|l| l.epoch) == Some(epoch)
-            {
-                entry.lease = None;
-            }
-        }
-        self.session.untrack_file_lease(inode);
-
         match release_res {
-            Ok(VolumeResponse::Unit) => Ok(FileRecallOutcome::Released {
-                inode,
-                epoch,
-                chunks_published: stats.chunks_published,
-                bytes_published: stats.bytes_published,
-                progress_reports_sent: stats.progress_reports_sent,
-                locks_handed_over,
-                shared_mmap_revoked,
-            }),
+            Ok(VolumeResponse::Unit) => {
+                {
+                    let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(entry) = cache.inodes.get_mut(&inode)
+                        && entry.lease.map(|l| l.epoch) == Some(epoch)
+                    {
+                        entry.lease = None;
+                    }
+                }
+                self.session.untrack_file_lease_epoch(inode, epoch);
+                Ok(FileRecallOutcome::Released {
+                    inode,
+                    epoch,
+                    chunks_published: stats.chunks_published,
+                    bytes_published: stats.bytes_published,
+                    progress_reports_sent: stats.progress_reports_sent,
+                    locks_handed_over,
+                    shared_mmap_revoked,
+                })
+            }
             Ok(_) => Err(VolumeClientError::UnexpectedResponse("Unit")),
             Err(err) if err.is_stale_lease_epoch() => {
                 let (preserved_dirty_bytes, preserved_dirty_pages) = {
                     let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
                     if let Some(entry) = cache.inodes.get_mut(&inode) {
-                        entry.mark_lease_revoked_preserve_dirty();
+                        if entry.lease.is_none_or(|l| l.epoch == epoch) {
+                            entry.mark_lease_revoked_preserve_dirty();
+                        }
                         (entry.dirty_bytes(), entry.dirty_pages.len())
                     } else {
                         (0, 0)
                     }
                 };
+                self.session.untrack_file_lease_epoch(inode, epoch);
                 Ok(FileRecallOutcome::RevokedPreservedDirty {
                     inode,
                     epoch,
@@ -1790,14 +1834,37 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
         }
     }
 
+    /// Returns `true` if this mount holds, is acquiring, or may still be considered by the
+    /// service to hold any file lease (any mode, including recalling) or directory lease.
+    fn may_hold_any_lease(&self) -> bool {
+        // Read `in_flight_lease_acquires` (SeqCst) BEFORE checking `session`/`dir_leases`/`cache`
+        // so that if an acquire thread already installed its lease and decremented the counter,
+        // the subsequent lock acquisitions are guaranteed to observe the installed lease.
+        if self.in_flight_lease_acquires.load(Ordering::SeqCst) > 0 {
+            return true;
+        }
+        if self.session.has_held_or_pending_lease() {
+            return true;
+        }
+        if self.dir_leases.has_any_lease() {
+            return true;
+        }
+        let cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        cache.inodes.values().any(|e| e.lease.is_some())
+    }
+
     /// Drain pushed recall notices from the transport and optionally poll the service for
     /// pending recalls, executing each recall handler in order.
+    ///
+    /// When `poll_service` is `true` and this mount holds no file lease and no directory
+    /// lease (nor any in-flight lease acquire), returns without sending a `PollRecalls` RPC
+    /// after still draining any transport-pushed notices.
     pub fn poll_and_handle_recalls(
         &self,
         poll_service: bool,
     ) -> Result<Vec<RecallOutcome>, VolumeClientError> {
         let mut notices = self.session.drain_transport_recalls()?;
-        if poll_service {
+        if poll_service && self.may_hold_any_lease() {
             let resp = self.rpc(VolumeRequest::PollRecalls {
                 volume_id: self.config.volume_id,
                 job_id: self.config.job_id,
@@ -2057,6 +2124,7 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
             reader,
             cache: Mutex::new(cache_state),
             dir_leases,
+            in_flight_lease_acquires: AtomicUsize::new(0),
         };
         Ok((mount, revoked_leases))
     }
@@ -2156,6 +2224,7 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
             reader,
             cache: Mutex::new(cache_state),
             dir_leases,
+            in_flight_lease_acquires: AtomicUsize::new(0),
         })
     }
 
@@ -2179,14 +2248,16 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
     fn apply_revoked_leases(&self, revoked: &[HeldLease]) {
         for &lease in revoked {
             match lease {
-                HeldLease::File { inode, .. } => {
+                HeldLease::File { inode, epoch, .. } => {
                     let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-                    if let Some(entry) = cache.inodes.get_mut(&inode) {
+                    if let Some(entry) = cache.inodes.get_mut(&inode)
+                        && entry.lease.is_none_or(|l| l.epoch == epoch)
+                    {
                         entry.mark_lease_revoked_preserve_dirty();
                     }
                 }
-                HeldLease::Dir { dir_inode, .. } => {
-                    let removed = self.dir_leases.remove_lease(dir_inode);
+                HeldLease::Dir { dir_inode, epoch } => {
+                    let removed = self.dir_leases.remove_lease_if_epoch(dir_inode, epoch);
                     let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
                     for ino in removed {
                         if let Some(entry) = cache.inodes.get_mut(&ino) {
@@ -2237,6 +2308,7 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
         inode: InodeId,
         requested_mode: Option<LeaseMode>,
     ) -> Result<(LeaseMode, LeaseEpoch, u64, Vec<Extent>), VolumeClientError> {
+        let _acquire_guard = InFlightLeaseAcquireGuard::enter(&self.in_flight_lease_acquires);
         let first_mode = requested_mode.unwrap_or(LeaseMode::Exclusive);
         let resp = self.rpc(VolumeRequest::AcquireLease {
             inode,
@@ -2437,8 +2509,14 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
                 };
 
                 if let Some((file_offset, expected, actual)) = conflict {
-                    let _ = self.rpc(VolumeRequest::ReleaseLease { inode, epoch: ep });
-                    self.session.untrack_file_lease(inode);
+                    let release_res = self.rpc(VolumeRequest::ReleaseLease { inode, epoch: ep });
+                    if matches!(release_res, Ok(VolumeResponse::Unit))
+                        || release_res
+                            .as_ref()
+                            .is_err_and(VolumeClientError::is_stale_lease_epoch)
+                    {
+                        self.session.untrack_file_lease_epoch(inode, ep);
+                    }
                     return Err(VolumeClientError::ExtentVersionConflict {
                         inode,
                         file_offset,
@@ -2557,10 +2635,12 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
                             Err(err) if err.is_stale_lease_epoch() => {
                                 let mut cache =
                                     self.cache.lock().unwrap_or_else(|e| e.into_inner());
-                                if let Some(entry) = cache.inodes.get_mut(&inode) {
+                                if let Some(entry) = cache.inodes.get_mut(&inode)
+                                    && entry.lease.is_none_or(|l| l.epoch == lease_epoch)
+                                {
                                     entry.mark_lease_revoked_preserve_dirty();
                                 }
-                                self.session.untrack_file_lease(inode);
+                                self.session.untrack_file_lease_epoch(inode, lease_epoch);
                                 return Err(VolumeClientError::StaleLeaseEpoch {
                                     inode,
                                     expected: None,
@@ -2578,10 +2658,12 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
                 Ok(_) => return Err(VolumeClientError::UnexpectedResponse("Publish")),
                 Err(err) if err.is_stale_lease_epoch() => {
                     let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-                    if let Some(entry) = cache.inodes.get_mut(&inode) {
+                    if let Some(entry) = cache.inodes.get_mut(&inode)
+                        && entry.lease.is_none_or(|l| l.epoch == lease_epoch)
+                    {
                         entry.mark_lease_revoked_preserve_dirty();
                     }
-                    self.session.untrack_file_lease(inode);
+                    self.session.untrack_file_lease_epoch(inode, lease_epoch);
                     return Err(VolumeClientError::StaleLeaseEpoch {
                         inode,
                         expected: None,
@@ -2621,17 +2703,23 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
 
     /// Release an ephemeral lease acquired during an unleased publish that failed.
     fn release_ephemeral_lease(&self, inode: InodeId, lease_epoch: LeaseEpoch) {
-        let _ = self.rpc(VolumeRequest::ReleaseLease {
+        let release_res = self.rpc(VolumeRequest::ReleaseLease {
             inode,
             epoch: lease_epoch,
         });
-        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(entry) = cache.inodes.get_mut(&inode)
-            && entry.lease.map(|l| l.epoch) == Some(lease_epoch)
+        if matches!(release_res, Ok(VolumeResponse::Unit))
+            || release_res
+                .as_ref()
+                .is_err_and(VolumeClientError::is_stale_lease_epoch)
         {
-            entry.lease = None;
+            let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = cache.inodes.get_mut(&inode)
+                && entry.lease.map(|l| l.epoch) == Some(lease_epoch)
+            {
+                entry.lease = None;
+            }
+            self.session.untrack_file_lease_epoch(inode, lease_epoch);
         }
-        self.session.untrack_file_lease(inode);
     }
 
     /// Fetch latest server attributes and extent bytes for any dirty pages in `chunk` whose
@@ -2793,19 +2881,30 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
 
         if let Some(epoch) = epoch_to_release {
             let res = self.rpc(VolumeRequest::ReleaseLease { inode, epoch });
-            {
-                let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(entry) = cache.inodes.get_mut(&inode)
-                    && entry.lease.map(|l| l.epoch) == Some(epoch)
-                {
-                    entry.lease = None;
-                }
-            }
-            self.session.untrack_file_lease(inode);
             match res {
-                Ok(VolumeResponse::Unit) => {}
+                Ok(VolumeResponse::Unit) => {
+                    {
+                        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some(entry) = cache.inodes.get_mut(&inode)
+                            && entry.lease.map(|l| l.epoch) == Some(epoch)
+                        {
+                            entry.lease = None;
+                        }
+                    }
+                    self.session.untrack_file_lease_epoch(inode, epoch);
+                }
                 Ok(_) => return Err(VolumeClientError::UnexpectedResponse("Unit")),
-                Err(err) if err.is_stale_lease_epoch() => {}
+                Err(err) if err.is_stale_lease_epoch() => {
+                    {
+                        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some(entry) = cache.inodes.get_mut(&inode)
+                            && entry.lease.map(|l| l.epoch) == Some(epoch)
+                        {
+                            entry.lease = None;
+                        }
+                    }
+                    self.session.untrack_file_lease_epoch(inode, epoch);
+                }
                 Err(err) => return Err(err),
             }
         }

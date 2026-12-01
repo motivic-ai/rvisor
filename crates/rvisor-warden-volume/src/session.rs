@@ -221,6 +221,17 @@ impl<T: VolumeTransport> VolumeSession<T> {
         st.held_leases.remove(&LeaseKey::File(inode));
     }
 
+    /// Remove a file lease from reconnect re-presentation only if its tracked epoch matches `epoch`.
+    pub fn untrack_file_lease_epoch(&self, inode: InodeId, epoch: LeaseEpoch) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if matches!(
+            st.held_leases.get(&LeaseKey::File(inode)),
+            Some(HeldLease::File { epoch: e, .. }) if *e == epoch
+        ) {
+            st.held_leases.remove(&LeaseKey::File(inode));
+        }
+    }
+
     /// Register or update an active directory lease so it is re-presented on reconnect.
     pub fn track_dir_lease(&self, dir_inode: InodeId, epoch: DirLeaseEpoch) {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -236,10 +247,37 @@ impl<T: VolumeTransport> VolumeSession<T> {
         st.held_leases.remove(&LeaseKey::Dir(dir_inode));
     }
 
+    /// Remove a directory lease from reconnect re-presentation only if its tracked epoch matches `epoch`.
+    pub fn untrack_dir_lease_epoch(&self, dir_inode: InodeId, epoch: DirLeaseEpoch) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if matches!(
+            st.held_leases.get(&LeaseKey::Dir(dir_inode)),
+            Some(HeldLease::Dir { epoch: e, .. }) if *e == epoch
+        ) {
+            st.held_leases.remove(&LeaseKey::Dir(dir_inode));
+        }
+    }
+
     /// Snapshot all currently tracked held leases.
     pub fn held_leases(&self) -> Vec<HeldLease> {
         let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         st.held_leases.values().copied().collect()
+    }
+
+    /// Returns `true` if this session currently tracks any held file/directory lease or has an
+    /// unacknowledged lease acquire/release RPC in flight or awaiting reconnect replay.
+    pub fn has_held_or_pending_lease(&self) -> bool {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        !st.held_leases.is_empty()
+            || st.pending_unacked.values().any(|req| {
+                matches!(
+                    req,
+                    VolumeRequest::AcquireLease { .. }
+                        | VolumeRequest::AcquireDirLease { .. }
+                        | VolumeRequest::ReleaseLease { .. }
+                        | VolumeRequest::ReleaseDirLease { .. }
+                )
+            })
     }
 
     /// Sequence numbers of calls currently unacknowledged (pending replay on reconnect).
@@ -363,7 +401,10 @@ impl<T: VolumeTransport> VolumeSession<T> {
             st.leader_term = new_leader_term;
         }
         for revoked in revoked_leases {
-            st.held_leases.remove(&LeaseKey::from_held(revoked));
+            let key = LeaseKey::from_held(revoked);
+            if st.held_leases.get(&key) == Some(&revoked) {
+                st.held_leases.remove(&key);
+            }
             st.revoked_queue.push(revoked);
         }
         Ok(())
@@ -416,7 +457,10 @@ impl<T: VolumeTransport> VolumeSession<T> {
             st.session_id = new_session_id;
             st.leader_term = new_leader_term;
             for revoked in &revoked_leases {
-                st.held_leases.remove(&LeaseKey::from_held(*revoked));
+                let key = LeaseKey::from_held(*revoked);
+                if st.held_leases.get(&key) == Some(revoked) {
+                    st.held_leases.remove(&key);
+                }
             }
             st.pending_unacked
                 .iter()

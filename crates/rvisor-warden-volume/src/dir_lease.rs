@@ -242,6 +242,12 @@ impl DirLeaseManager {
         st.leases.get(&root).map(|e| e.epoch)
     }
 
+    /// Returns `true` if any directory lease is currently held locally.
+    pub fn has_any_lease(&self) -> bool {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        !st.leases.is_empty()
+    }
+
     /// If `file_inode` was created locally under a directory lease and has not yet been
     /// published to the service, returns the root leased directory inode that owns its batch.
     pub fn unpublished_file_root(&self, file_inode: InodeId) -> Option<InodeId> {
@@ -789,6 +795,20 @@ impl DirLeaseManager {
     /// that were still marked unpublished under it.
     pub fn remove_lease(&self, root_dir: InodeId) -> Vec<InodeId> {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        Self::remove_lease_locked(&mut st, root_dir)
+    }
+
+    /// Remove a directory lease only if its currently held epoch matches `epoch`, returning
+    /// all file inodes that were still marked unpublished under it.
+    pub fn remove_lease_if_epoch(&self, root_dir: InodeId, epoch: DirLeaseEpoch) -> Vec<InodeId> {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.leases.get(&root_dir).map(|e| e.epoch) != Some(epoch) {
+            return Vec::new();
+        }
+        Self::remove_lease_locked(&mut st, root_dir)
+    }
+
+    fn remove_lease_locked(st: &mut DirLeaseState, root_dir: InodeId) -> Vec<InodeId> {
         if let Some(entry) = st.leases.remove(&root_dir) {
             st.dir_to_root.remove(&root_dir);
             for nested in entry.nested_dirs {
