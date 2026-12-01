@@ -1088,7 +1088,13 @@ struct LiveApiSwitchAliasDirectory {
 }
 
 impl AliasDirectory for LiveApiSwitchAliasDirectory {
-    fn resolve_alias(&self, tenant_id: TenantId, network_id: u64, alias: &str) -> Option<JobId> {
+    fn resolve_alias(
+        &self,
+        tenant_id: TenantId,
+        _environment_id: u32,
+        network_id: u64,
+        alias: &str,
+    ) -> Option<JobId> {
         let (owner_tid, job_id) = self
             .api_dir
             .lookup_network_alias_with_owner(network_id, alias)

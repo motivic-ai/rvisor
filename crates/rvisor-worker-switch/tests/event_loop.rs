@@ -69,6 +69,7 @@ impl Cluster {
             region_id: sw.region_id(),
             epoch: PlacementEpoch(1),
             tenant_id: 1,
+            environment_id: 0,
             network_id: NETWORK,
             mesh_ids: MeshSet::EMPTY,
         });
@@ -288,7 +289,7 @@ fn reregistered_port_and_moved_in_sandbox_are_woken() {
     assert_eq!(ping_index(&recv(&mut b)), 1);
 
     let (port_m, mut m) = shm_pair();
-    sw.prepare_move_in(id_m, PlacementEpoch(2), NETWORK, MeshSet::EMPTY, None)
+    sw.prepare_move_in(id_m, PlacementEpoch(2), NETWORK, 0, MeshSet::EMPTY, None)
         .expect("prepare_move_in");
     let mut reg = registration(id_m, port_m);
     reg.epoch = PlacementEpoch(2);
@@ -344,7 +345,7 @@ fn duplicate_registration_is_rejected_and_loop_survives() {
 
     // The reviewer's sequence: before the fix the second port replaced the first without
     // deregistering it, and the first warden's close signal hit a stale token.
-    sw.prepare_move_in(id_j, PlacementEpoch(2), NETWORK, MeshSet::EMPTY, None)
+    sw.prepare_move_in(id_j, PlacementEpoch(2), NETWORK, 0, MeshSet::EMPTY, None)
         .expect("prepare_move_in");
     let (port_1, warden_1) = shm_pair();
     assert!(
