@@ -106,7 +106,8 @@ fn usage() -> &'static str {
 [--raft-compact-every <entries>] [--shutdown-transfer-ms <ms>]] \
 [--tls-cert <pem> --tls-key <pem> --tls-trust-bundle <pem> --tls-trust-domain <domain> --tls-region <region> \
 [--tls-cluster <name>] [--tls-server-name <sni>] [--tls-client-roles <csv>] [--tls-reload-interval-ms <ms>]] \
-[-V|--version] [-h|--help]"
+[-V|--version] [-h|--help]\n\
+Note: When --tls-* is configured on Unix, sending SIGHUP triggers an immediate SVID PEM hot-reload."
 }
 
 fn print_usage() {
@@ -672,6 +673,8 @@ fn run() -> Result<(), String> {
         );
     }
 
+    #[cfg(unix)]
+    let mut _svid_sighup_reloader = None;
     let (rvvm_tls_cfg, raft_peer_mtls, _svid_reloader) = match &cli.tls {
         Some(tls) => {
             let material = load_svid_from_pem_files(
@@ -695,6 +698,18 @@ fn run() -> Result<(), String> {
             } else {
                 None
             };
+            #[cfg(unix)]
+            {
+                _svid_sighup_reloader = Some(
+                    material
+                        .spawn_sighup_reloader(
+                            tls.cert_path.clone(),
+                            tls.key_path.clone(),
+                            tls.trust_bundle_path.clone(),
+                        )
+                        .map_err(|e| format!("failed to start SIGHUP SVID PEM reloader: {e}"))?,
+                );
+            }
             let mut mtls_cfg = VolumeRaftMtlsConfig::new(
                 material.resolver,
                 material.trust_bundle,
