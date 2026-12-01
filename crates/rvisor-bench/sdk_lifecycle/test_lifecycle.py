@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import signal
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -41,6 +42,29 @@ class LifecycleTest(unittest.TestCase):
             bench.report(path)
         self.assertIn("12.00..12.00", out.getvalue())
         self.assertNotIn("1555", out.getvalue())
+
+    def test_create_exec_measures_create_through_verified_first_command(self):
+        fake = MagicMock()
+        source = fake.Sandbox.create.return_value
+        source.id = "source"
+
+        def shell_exec(*args, timeout):
+            result = subprocess.run(args, text=True, capture_output=True, timeout=timeout)
+            return type("ExecResult", (), dict(stdout=result.stdout, stderr=result.stderr, exit_code=result.returncode))
+
+        source.exec.side_effect = shell_exec
+        old_handler = signal.signal(signal.SIGALRM, workload.timeout_handler)
+        self.addCleanup(signal.signal, signal.SIGALRM, old_handler)
+        opts = {"platform":"rvisor", "measurement":"timing", "run":1, "timeout":3,
+                "rvisor_image":"image", "scenario":"create-exec"}
+        with patch.dict(sys.modules, {"rvisor":fake}), patch.dict(os.environ, RVISOR_API_URL="http://localhost"), \
+             redirect_stdout(io.StringIO()) as output:
+            workload.lifecycle(opts, None)
+        rows = [json.loads(line) for line in output.getvalue().splitlines()]
+        self.assertEqual([r["phase"] for r in rows if r["kind"] == "phase"], list(bench.CREATE_EXEC_PHASES))
+        self.assertEqual(fake.Sandbox.create.call_args.kwargs["argv"], ["/bin/sleep", "180"])
+        source.terminate.assert_called_once_with(grace_ms=0)
+        source.snapshot.assert_not_called()
 
     def test_failed_restored_challenge_cleans_up_every_handle(self):
         fake = MagicMock()

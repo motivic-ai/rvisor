@@ -20,6 +20,10 @@ python crates/rvisor-bench/sdk_lifecycle/bench.py \
 
 The CLI also accepts `--platform rvisor` or `--platform modal`. It rotates the platform order on alternate repetitions. Capture paths must be new files. A run stops on the first failure, preserves phase rows and object identifiers already returned by the SDKs, and attempts to terminate both sandboxes and delete the rvisor snapshot by manifest digest. Modal 1.6.1 exposes no delete method on its memory snapshot handle. The local Modal stack manages its retention.
 
+## Create through first exec
+
+For SDK create + exec latency, add `--scenario create-exec` to the same command and choose a fresh `--out` path. The sandbox runs `/bin/sleep 180` as PID 1. One continuous `create_exec` timer starts before the SDK create call and ends after a guest `/bin/sh` command has returned verified stdout, stderr and exit status 7. The command uses shell builtins to print a fresh random marker. The next phase, `terminate`, includes termination and wait. Both providers use the same image, command, CPU and memory limits. Modal uses ordinary sandbox creation for this scenario. The default `--scenario lifecycle` runs the memory and filesystem checks below.
+
 ## Optional server resources
 
 Use `--measurement both` for an ungated timing run and a second, phase-gated resource run per repetition. Use `--measurement resources` for the second pass alone. For either option add `--cgroups path/to/scopes.json` to the same command. The observer runs on the client host by default. Set `--ssh "$WORKER_HOST"` to run it on a Linux server. It streams its Python source to the SSH command and leaves no files there. Standard SSH configuration applies. An existing master socket can be selected with `--ssh-option "ControlPath=$SOCKET"`. Add `--observer-sudo` for noninteractive sudo when the observer needs permission to read process PSS.

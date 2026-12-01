@@ -106,7 +106,7 @@ def phase(name, opts, observer):
             raise
         end, end_cpu = clock()
         rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
-        row = dict(kind="phase", platform=opts["platform"], run=opts["run"],
+        row = dict(kind="phase", scenario=opts.get("scenario", "lifecycle"), platform=opts["platform"], run=opts["run"],
                    measurement=opts["measurement"], phase=name,
                    wall_ms=(end-wall)/1e6, client_cpu_core_ms=(end_cpu-cpu)/1e6,
                    client_process_peak_rss_mib=rss / (1024**2 if sys.platform == "darwin" else 1024))
@@ -146,8 +146,7 @@ def challenge(sandbox, rvisor):
         raise RuntimeError("guest output closed before responding")
 
 
-def execute(sandbox, rvisor, mode, marker):
-    command = [GUEST_PYTHON, "-c", EXEC_SCRIPT, mode, marker]
+def execute(sandbox, rvisor, command, marker):
     result = sandbox.exec(*command, timeout=8)
     if rvisor:
         output = result.stdout, result.stderr, result.exit_code
@@ -167,7 +166,8 @@ def terminate(sandbox, rvisor):
 
 def lifecycle(opts, observer):
     is_rvisor = opts["platform"] == "rvisor"
-    argv = [GUEST_PYTHON, "-u", "-c", (HERE / "guest.py").read_text()]
+    combined = opts.get("scenario", "lifecycle") == "create-exec"
+    argv = ["/bin/sleep", "180"] if combined else [GUEST_PYTHON, "-u", "-c", (HERE / "guest.py").read_text()]
     with deadline(opts["timeout"]):
         if is_rvisor:
             from rvisor import Client, Sandbox
@@ -179,41 +179,49 @@ def lifecycle(opts, observer):
     marker = uuid.uuid4().hex
     source = restored = snapshot = None
     try:
-        with phase("create", opts, observer):
+        with phase("create_exec" if combined else "create", opts, observer):
             if is_rvisor:
                 source = Sandbox.create(client=client, image=opts["rvisor_image"], argv=argv,
                                         tty=False, cpu_millis=1000, memory_mib=512, wait_ready=True)
             else:
                 source = modal.Sandbox.create(*argv, app=app, image=image, cpu=1, memory=512,
-                                              timeout=180, _experimental_enable_snapshot=True)
+                                              timeout=180, _experimental_enable_snapshot=not combined)
+            if combined:
+                script = """printf '%s\\n' "$1"; printf '%s\\n' stderr-ok >&2; exit 7"""
+                execute(source, is_rvisor, ["/bin/sh", "-c", script, "sh", marker], marker)
         emit(kind="object", platform=opts["platform"], run=opts["run"], measurement=opts["measurement"],
              role="source", id=source.id if is_rvisor else source.object_id)
-        with phase("ready_proof", opts, observer):
-            before = challenge(source, is_rvisor)
-        with phase("exec", opts, observer):
-            execute(source, is_rvisor, "write", marker)
-        with phase("snapshot", opts, observer):
-            snapshot = source.snapshot(mode="fork") if is_rvisor else source._experimental_snapshot()
-        emit(kind="object", platform=opts["platform"], run=opts["run"], measurement=opts["measurement"],
-             role="snapshot", id=snapshot.manifest_digest if is_rvisor else snapshot.object_id)
-        with phase("terminate_source", opts, observer):
-            terminate(source, is_rvisor)
-        source = None
-        with phase("restore", opts, observer):
-            if is_rvisor:
-                restored = Sandbox.clone(snapshot, client=client, wait_ready=True)
-            else:
-                restored = modal.Sandbox._experimental_from_snapshot(snapshot)
-        emit(kind="object", platform=opts["platform"], run=opts["run"], measurement=opts["measurement"],
-             role="restored", id=restored.id if is_rvisor else restored.object_id)
-        with phase("restored_proof", opts, observer):
-            if challenge(restored, is_rvisor) != before:
-                raise RuntimeError("restored guest secret or 32 MiB checksum changed")
-        with phase("restored_exec", opts, observer):
-            execute(restored, is_rvisor, "read", marker)
-        with phase("terminate_restored", opts, observer):
-            terminate(restored, is_rvisor)
-        restored = None
+        if combined:
+            with phase("terminate", opts, observer):
+                terminate(source, is_rvisor)
+            source = None
+        else:
+            with phase("ready_proof", opts, observer):
+                before = challenge(source, is_rvisor)
+            with phase("exec", opts, observer):
+                execute(source, is_rvisor, [GUEST_PYTHON, "-c", EXEC_SCRIPT, "write", marker], marker)
+            with phase("snapshot", opts, observer):
+                snapshot = source.snapshot(mode="fork") if is_rvisor else source._experimental_snapshot()
+            emit(kind="object", platform=opts["platform"], run=opts["run"], measurement=opts["measurement"],
+                 role="snapshot", id=snapshot.manifest_digest if is_rvisor else snapshot.object_id)
+            with phase("terminate_source", opts, observer):
+                terminate(source, is_rvisor)
+            source = None
+            with phase("restore", opts, observer):
+                if is_rvisor:
+                    restored = Sandbox.clone(snapshot, client=client, wait_ready=True)
+                else:
+                    restored = modal.Sandbox._experimental_from_snapshot(snapshot)
+            emit(kind="object", platform=opts["platform"], run=opts["run"], measurement=opts["measurement"],
+                 role="restored", id=restored.id if is_rvisor else restored.object_id)
+            with phase("restored_proof", opts, observer):
+                if challenge(restored, is_rvisor) != before:
+                    raise RuntimeError("restored guest secret or 32 MiB checksum changed")
+            with phase("restored_exec", opts, observer):
+                execute(restored, is_rvisor, [GUEST_PYTHON, "-c", EXEC_SCRIPT, "read", marker], marker)
+            with phase("terminate_restored", opts, observer):
+                terminate(restored, is_rvisor)
+            restored = None
     finally:
         errors = []
         for sandbox in (restored, source):

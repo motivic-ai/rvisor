@@ -18,8 +18,13 @@ PHASES = ("create", "ready_proof", "exec", "snapshot", "terminate_source", "rest
 DEFAULT_IMAGE = "python:3.12-slim@sha256:aa943ce411423c7582288f18707ff66eddcbaeb510502d747a72aeb34f30d159"
 
 
+CREATE_EXEC_PHASES = ("create_exec", "terminate")
+
+
 def report(path):
     rows = [json.loads(line) for line in path.read_text().splitlines()]
+    scenario = next((r.get("scenario", "lifecycle") for r in rows if r["kind"] == "metadata"), "lifecycle")
+    phases = CREATE_EXEC_PHASES if scenario == "create-exec" else PHASES
     completed = {(r["platform"], r["measurement"], r["run"]) for r in rows if r["kind"] == "complete"}
     for provider, mode in sorted({(key[0], key[1]) for key in completed}):
         records = [r for r in rows if r["kind"] == "phase" and r["platform"] == provider
@@ -29,7 +34,7 @@ def report(path):
         if mode == "resources":
             header += "   server core-ms   cgroup peak MiB   peak above start MiB"
         print(header)
-        for phase in PHASES:
+        for phase in phases:
             phase_rows = [r for r in records if r["phase"] == phase]
             if not phase_rows:
                 raise ValueError(f"missing {provider} {mode} {phase}")
@@ -52,6 +57,7 @@ def report(path):
 
 def parse_args():
     p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--scenario", choices=["lifecycle", "create-exec"], default="lifecycle")
     p.add_argument("--platform", choices=["both", "rvisor", "modal"], default="both")
     p.add_argument("--measurement", choices=["both", "timing", "resources"], default="timing")
     p.add_argument("--runs", type=int, default=5)
@@ -134,12 +140,12 @@ def main():
         metadata = dict(kind="metadata", timestamp=datetime.now(timezone.utc).isoformat(), git=revision,
                         client_os=platform.system(), client_machine=platform.machine(),
                         python=platform.python_version(), rvisor_image=args.rvisor_image,
-                        modal_image=args.modal_image, cgroups=groups, runs=args.runs)
+                        modal_image=args.modal_image, cgroups=groups, runs=args.runs, scenario=args.scenario)
         print(json.dumps(metadata), file=output, flush=True)
         for i in range(args.runs):
             for mode in modes:
                 for provider in (providers if i % 2 == 0 else reversed(providers)):
-                    options = dict(platform=provider, measurement=mode, run=i+1, timeout=args.timeout,
+                    options = dict(scenario=args.scenario, platform=provider, measurement=mode, run=i+1, timeout=args.timeout,
                                    rvisor_image=args.rvisor_image, modal_image=args.modal_image,
                                    modal_app=args.modal_app, cgroups=groups.get(provider), ssh=args.ssh,
                                    ssh_options=args.ssh_option, observer_sudo=args.observer_sudo)
