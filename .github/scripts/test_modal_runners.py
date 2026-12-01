@@ -1,4 +1,6 @@
 import importlib.util
+import os
+import tempfile
 from pathlib import Path
 import sys
 import unittest
@@ -14,6 +16,69 @@ with patch.dict(sys.modules, {"modal": modal}):
 
 
 class ModalPilot(unittest.TestCase):
+    def test_lost_shard_claim_and_delivery_do_not_relaunch_or_terminate_the_jit(self):
+        sb = Mock()
+        sb.poll.return_value = None
+        sb.exec.return_value.wait.return_value = 0
+        live, bench, pool = Mock(), Mock(), Mock()
+        lost = modal.exception.TimeoutError("lost acknowledgement")
+        live.offer.return_value = ("1" * 40, b"workflow")
+        live.claim.side_effect = [lost, True]
+        live.deliver.side_effect = [lost, None]
+        future = pool.submit.return_value
+        future.done.return_value = True
+        future.result.return_value = "checked coverage"
+        running = {"status":"in_progress","runner_id":22}
+        api = Mock(side_effect=[running, running, running, {"status":"completed"}, None])
+        config = {"runner":{"id":22}, "encoded_jit_config":"single"}
+        with patch.dict(sys.modules, {"live_shards":live,"shard_bench":bench}), \
+             patch.object(runners,"ThreadPoolExecutor",return_value=pool), \
+             patch.object(runners,"register",return_value=config), patch.object(runners,"gh",api), \
+             patch.object(runners,"vm",return_value=sb), patch.object(runners.modal.Image,"from_id"), patch("time.sleep"):
+            runners.provision("org/repo", None, {"arm64":{"filesystem":"im-fs"}}, self.jobs[0],
+                              "arm64", self.jobs[0]["labels"][0], shards=True)
+        self.assertEqual(live.claim.call_count,2)
+        pool.submit.assert_called_once()
+        self.assertEqual(live.deliver.call_count,2)
+        self.assertEqual(live.deliver.call_args_list[0],live.deliver.call_args_list[1])
+        self.assertEqual(live.deliver.call_args.args[1:3],("passed","checked coverage"))
+        sb.terminate.assert_called_once()
+
+    def test_reattachment_retries_the_interrupted_native_result(self):
+        sb = Mock()
+        sb.poll.return_value = None
+        sb.exec.return_value.wait.return_value = 0
+        live = Mock()
+        live.deliver.side_effect = [modal.exception.TimeoutError("lost native result"), None]
+        running = {"status":"in_progress","runner_id":22}
+        api = Mock(side_effect=[running, running, {"status":"completed"}, None])
+        job = {**self.jobs[0], **running}
+        with patch.dict(sys.modules, {"live_shards":live,"shard_bench":Mock()}), \
+             patch.object(runners,"gh",api), patch.object(runners.modal.Sandbox,"from_name",return_value=sb), \
+             patch("time.sleep"):
+            runners.provision("org/repo", Mock(), {"arm64":{"filesystem":"im-fs"}}, job, "arm64",
+                              job["labels"][0], shards=True)
+        self.assertEqual(live.deliver.call_count,2)
+        self.assertEqual(live.deliver.call_args.args[1],"native")
+        live.offer.assert_not_called()
+        live.execute.assert_not_called()
+
+    def test_refresh_uses_only_complete_valid_manifests_for_new_jobs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "images.json"
+            first = {a:"im-first" for a in runners.ARCHES}
+            second = {a:"im-second" for a in runners.ARCHES}
+            runners.write_manifest(path, first)
+            stamp, in_flight = runners.load_images(path)
+            self.assertIs(runners.refresh_images(path, stamp, in_flight)[1], in_flight)
+            path.write_text('{"arm64":null}')
+            os.utime(path, ns=(stamp+1,stamp+1))
+            self.assertEqual(runners.refresh_images(path, stamp, in_flight), (stamp, first))
+            runners.write_manifest(path, second)
+            os.utime(path, ns=(stamp+2,stamp+2))
+            self.assertEqual(runners.refresh_images(path, stamp, in_flight), (stamp+2, second))
+            self.assertEqual(in_flight, first)
+
     def setUp(self):
         self.run = {"id": 11, "run_attempt": 2, "workflow_id": 9, "status": "queued", "event": "pull_request",
                     "head_sha": "current", "pull_requests": [{"number": 7}]}
@@ -30,6 +95,40 @@ class ModalPilot(unittest.TestCase):
     def select(self):
         with patch.object(runners, "gh", side_effect=lambda path, **kw: self.routes[path]):
             return [j["id"] for j, _, _ in runners.queued("org/repo", 11, 9)[0]]
+
+    def test_pending_workflow_with_two_queued_jobs_and_main_with_no_jobs(self):
+        self.run["status"] = "pending"
+        self.pr["labels"] = [{"name":"ci:modal"}]
+        self.jobs.append({"id":82, "name":"Linux (x86_64)", "status":"queued",
+                          "labels":["rvisor-modal-11-2-x86_64"]})
+        self.routes["repos/org/repo/actions/runs/11/attempts/2/jobs?per_page=100"]["total_count"] = 2
+        main = dict(self.run, id=12, event="push", head_branch="main")
+        self.routes["repos/org/repo/actions/runs/12/attempts/2/jobs?per_page=100"] = {"total_count":0, "jobs":[]}
+        prefix = "repos/org/repo/actions/workflows/9/runs?"
+        for status, runs in (("pending",[self.run,main]),("queued",[]),("in_progress",[])):
+            self.routes[prefix + f"status={status}&per_page=100&page=1"] = {"workflow_runs":runs}
+        def global_jobs():
+            return sorted(j["id"] for j, _, _ in runners.queued("org/repo",None,9)[0])
+        with patch.object(runners, "gh", side_effect=lambda path, **kw:self.routes[path]):
+            self.assertEqual(global_jobs(),[81,82])
+            self.pr["labels"] = []
+            self.assertEqual(global_jobs(),[])
+            self.routes["repos/org/repo/actions/variables/RVISOR_CI_PROVIDER"] = {"value":"modal"}
+            self.jobs[0]["status"]="waiting"
+            self.jobs[1]["status"]="completed"
+            self.assertEqual(global_jobs(),[])
+
+    def test_global_scan_queries_each_run_once_even_across_status_and_attempt_races(self):
+        self.pr["labels"] = [{"name":"ci:modal"}]
+        prefix = "repos/org/repo/actions/workflows/9/runs?"
+        for status, attempt in (("pending",2),("queued",2),("in_progress",1)):
+            self.routes[prefix + f"status={status}&per_page=100&page=1"] = {
+                "workflow_runs":[dict(self.run,status=status,run_attempt=attempt)]}
+        with patch.object(runners,"gh",side_effect=lambda path, **kw:self.routes[path]) as api:
+            jobs,_=runners.queued("org/repo",None,9)
+        self.assertEqual([j["id"] for j, _, _ in jobs],[81])
+        self.assertEqual([c.args[0] for c in api.call_args_list if "/attempts/" in c.args[0]],
+                         ["repos/org/repo/actions/runs/11/attempts/2/jobs?per_page=100"])
 
     def test_forged_labels_do_not_opt_in_a_fork(self):
         self.assertEqual(self.select(), [])
