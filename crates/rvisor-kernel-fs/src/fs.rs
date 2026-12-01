@@ -277,6 +277,12 @@ pub trait FsBacking: Send + Sync {
         true
     }
 
+    /// Returns `false` if an inode of this filesystem cannot have a second name; `link` then
+    /// fails with `EPERM` before anything is created.
+    fn allows_hard_links(&self) -> bool {
+        true
+    }
+
     /// Returns `true` if cached dentries must be revalidated via [`Self::revalidate`]
     /// on lookup (used by dynamic virtual filesystems like `procfs`).
     fn needs_revalidate(&self) -> bool {
@@ -2692,6 +2698,13 @@ impl Filesystem {
                 .is_some()
             {
                 return Err(Errno::EEXIST);
+            }
+            if self
+                .backing
+                .as_ref()
+                .is_some_and(|b| !b.allows_hard_links())
+            {
+                return Err(Errno::EPERM);
             }
             if !self.try_pin_inode(&pin, target_inode) {
                 return Err(Errno::ENOENT);
