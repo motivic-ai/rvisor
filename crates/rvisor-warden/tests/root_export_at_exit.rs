@@ -24,7 +24,7 @@ use rvisor_blob::{
 use rvisor_image::{ImageConfig, ImageReader, IngestOptions, InodeKind, ingest_dir};
 use rvisor_kernel_sys::TaskExit;
 use rvisor_protocol::{
-    Attempt, ExitReason, FrameHeader, JobId, PlacementEpoch, WardenControlMessage,
+    Attempt, ExitReason, FrameHeader, HostArch, JobId, PlacementEpoch, WardenControlMessage,
     WardenStartColdBoot,
 };
 use rvisor_warden::DIRECT_WARDEN_FAILURE_EXIT_CODE;
@@ -36,6 +36,7 @@ use rvisor_warden::image::{resolve_direct_elf, resolve_image_boot};
 use rvisor_warden::rootfs::LayeredBlobStore;
 use rvisor_warden::runtime::{PlatformBackend, RunningSandbox};
 use rvisor_warden_control::{ExitJournal, WardenJobDir};
+use rvisor_warden_snapshot::{CaptureOptions, RVIM_FS_KIND, SnapshotParts};
 
 const GUEST_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -154,15 +155,27 @@ fn build_base_image_with_config(
     tmp: &TempDir,
     config: ImageConfig,
 ) -> (Arc<dyn BlobStore>, BlobId, PathBuf) {
+    build_base_image_with(tmp, config, true)
+}
+
+fn build_base_image_with(
+    tmp: &TempDir,
+    config: ImageConfig,
+    with_tmp: bool,
+) -> (Arc<dyn BlobStore>, BlobId, PathBuf) {
     let elf_path = build_fixture(&tmp.0, "root_export");
     let elf = fs::read(&elf_path).expect("read compiled fixture");
 
     let root = tmp.0.join("rootfs");
-    for dir in ["bin", "etc", "data", "work", "tmp"] {
+    for dir in ["bin", "etc", "data", "work"] {
         fs::create_dir_all(root.join(dir)).expect("create rootfs dir");
     }
-    fs::set_permissions(root.join("tmp"), fs::Permissions::from_mode(0o1777)).expect("chmod tmp");
-    fs::write(root.join("tmp/base.txt"), b"from the base\n").expect("write tmp/base.txt");
+    if with_tmp {
+        fs::create_dir(root.join("tmp")).expect("create tmp");
+        fs::set_permissions(root.join("tmp"), fs::Permissions::from_mode(0o1777))
+            .expect("chmod tmp");
+        fs::write(root.join("tmp/base.txt"), b"from the base\n").expect("write tmp/base.txt");
+    }
     let probe_path = root.join("bin/probe");
     fs::write(&probe_path, &elf).expect("write probe");
     fs::set_permissions(&probe_path, fs::Permissions::from_mode(0o755)).expect("chmod probe");
@@ -467,6 +480,95 @@ fn root_export_keeps_tmp_on_the_root() {
         "without --export-root /tmp is a fresh tmpfs: {}",
         stderr(&out)
     );
+}
+
+#[test]
+fn root_export_does_not_create_tmp() {
+    let tmp = TempDir::new("no-tmp");
+    let (store, base_id, blob_dir) = build_base_image_with(&tmp, ImageConfig::default(), false);
+    let export_file = tmp.0.join("exported.id");
+    let exported = |probe: &[&str]| {
+        let out = run_probe(&base_id, &blob_dir, Some(&export_file), probe);
+        assert!(
+            out.status.success(),
+            "{probe:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        ImageReader::load(store.as_ref(), &read_exported_id(&export_file)).expect("load export")
+    };
+
+    let reader = exported(&["write", "/out.txt", "x"]);
+    assert!(reader.resolve_path("/out.txt").expect("resolve").is_some());
+    assert_eq!(
+        reader.resolve_path("/tmp").expect("resolve"),
+        None,
+        "the warden must not add /tmp to an exported root"
+    );
+
+    let reader = exported(&["mkdir", "/tmp"]);
+    let ino = reader
+        .resolve_path("/tmp")
+        .expect("resolve")
+        .expect("a /tmp the guest made is exported");
+    assert_eq!(
+        reader.getattr(ino).expect("getattr").kind,
+        InodeKind::Directory
+    );
+}
+
+#[test]
+fn snapshot_of_an_exporting_sandbox_keeps_a_guest_made_tmp() {
+    let tmp = TempDir::new("snapshot-tmp");
+    let (store, base_id, _blob_dir) = build_base_image_with(&tmp, ImageConfig::default(), false);
+    let boot = resolve_image_boot(
+        &store,
+        &base_id,
+        vec!["/bin/probe".into(), "mkdir-wait".into(), "/tmp".into()],
+        &[],
+    )
+    .expect("resolve image boot");
+    let fs = SandboxFsConfig {
+        export_root_at_exit: true,
+        ..SandboxFsConfig::default()
+    };
+    let mut sandbox =
+        RunningSandbox::launch_with_fs(PlatformBackend::Auto, boot, fs).expect("launch sandbox");
+
+    let arch = if cfg!(target_arch = "aarch64") {
+        HostArch::Arm64
+    } else {
+        HostArch::X86_64
+    };
+    let deadline = Instant::now() + GUEST_TIMEOUT;
+    loop {
+        let mut opts = CaptureOptions::durable_full(JobId::new(0, 1), arch);
+        opts.parts = SnapshotParts::FS_AND_MEMORY;
+        let snap = sandbox
+            .live_snapshotter()
+            .snapshot_live(&store, opts)
+            .expect("live snapshot");
+        let root = snap
+            .manifest
+            .fs_roots
+            .iter()
+            .find(|r| r.fs_kind == RVIM_FS_KIND)
+            .expect("image root in the manifest");
+        let reader = ImageReader::load(store.as_ref(), &root.root_blob).expect("load root");
+        if reader.resolve_path("/tmp").expect("resolve").is_some() {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the guest's /tmp never appeared in a snapshot's root"
+        );
+        thread::sleep(Duration::from_millis(50));
+    }
+
+    sandbox.send_sigkill().expect("kill guest");
+    sandbox
+        .recv_completion_timeout(GUEST_TIMEOUT)
+        .expect("sandbox timed out");
+    sandbox.finish_after_completion();
 }
 
 fn connect_with_retry(sock: &Path, timeout: Duration) -> UnixStream {

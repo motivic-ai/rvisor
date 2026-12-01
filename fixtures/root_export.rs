@@ -7,6 +7,8 @@
 //! - `mutate2`: checks `/out/sub/created.txt` from step 1, writes `/out/step2.txt`, exits 0.
 //! - `verify <path> <expected>`: exits 0 iff `<path>` has bytes equal to `<expected>`.
 //! - `write <path> <content>`: writes `<content>` to `<path>` and exits 0.
+//! - `mkdir <path>`: creates the directory `<path>` and exits 0.
+//! - `mkdir-wait <path>`: creates the directory `<path>` and sleeps until killed.
 //! - `noop`: reads `/etc/patchme` without mutating `/` and exits 0.
 //! - `fail`: creates `/out_should_not_export` and exits 1.
 //! - `check-env <KEY=VALUE>...`: verifies every `KEY=VALUE` matches the guest environment.
@@ -101,6 +103,12 @@ fn main() {
             let path = args.get(2).expect("write requires <path>");
             let content = args.get(3).expect("write requires <content>");
             fs::write(path, content).unwrap();
+        }
+        Some(mode @ ("mkdir" | "mkdir-wait")) => {
+            fs::create_dir(args.get(2).expect("mkdir requires <path>")).unwrap();
+            while mode == "mkdir-wait" {
+                thread::sleep(Duration::from_secs(1));
+            }
         }
         Some("noop") => {
             let _ = fs::read("/etc/patchme").unwrap();

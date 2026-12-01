@@ -1577,6 +1577,7 @@ impl SandboxFs {
                 .iter()
                 .map(|t| (Arc::downgrade(t), tmpfs_usage(t)))
                 .collect(),
+            scaffold: mountpoints(self.export_root_at_exit),
         }
     }
 
@@ -2152,6 +2153,7 @@ pub struct FsSnapshotGuard {
     guestfs: Weak<GuestFs>,
     gpu_file_kind: Option<FileKind>,
     tmpfs: Vec<(Weak<TmpFs>, (u64, u64))>,
+    scaffold: &'static [&'static [u8]],
 }
 
 impl FsSnapshotGuard {
@@ -2169,7 +2171,7 @@ impl FsSnapshotGuard {
         let fs = fs
             .upgrade()
             .ok_or_else(|| SnapshotError::InvalidArgument("image filesystem is gone".into()))?;
-        crate::rootfs::checkpoint_image_root(&fs, thread, base, store)
+        crate::rootfs::checkpoint_image_root(&fs, thread, base, store, self.scaffold)
             .map(Some)
             .map_err(|err| SnapshotError::InvalidArgument(format!("export image root: {err}")))
     }
@@ -2516,6 +2518,7 @@ impl FsSnapshotGuard {
             guestfs: Weak::new(),
             gpu_file_kind: None,
             tmpfs: Vec::new(),
+            scaffold: &MOUNTPOINTS,
         }
     }
 }
