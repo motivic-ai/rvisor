@@ -32,9 +32,9 @@ use rvisor_kernel_task::{
 use rvisor_protocol::{BlobClass, BlobTag, HashAlgorithm, HostArch, JobId};
 use rvisor_warden_snapshot::{
     CapturedTaskState, FileContentDesc, FsRootRef, MIN_SNAPSHOT_MANIFEST_VERSION, MemorySpaceDesc,
-    MigrationRowView, MultiHopSchemaStep, SNAPSHOT_MANIFEST_MAGIC, SNAPSHOT_MANIFEST_VERSION,
-    SavedClocks, SchemaRegistry, SnapshotError, SnapshotManifest, SnapshotMode, SnapshotParts,
-    TableImageIndex, TableImageRef, TablePersistMode, VmaSnapshotDesc, table_schema_digest,
+    MigrationRowView, MultiHopSchemaStep, SNAPSHOT_MANIFEST_MAGIC, SavedClocks, SchemaRegistry,
+    SnapshotError, SnapshotManifest, SnapshotMode, SnapshotParts, TableImageIndex, TableImageRef,
+    TablePersistMode, VmaSnapshotDesc, table_schema_digest,
 };
 
 // ---------------------------------------------------------------------------
@@ -224,7 +224,7 @@ fn expected_v2_live_task_manifest() -> SnapshotManifest {
     };
 
     SnapshotManifest {
-        format_version: SNAPSHOT_MANIFEST_VERSION,
+        format_version: 2,
         schema_epoch: 2,
         min_build: 1,
         arch: HostArch::X86_64,
@@ -733,7 +733,7 @@ fn u2_corpus_v2_live_task_loads_and_roundtrips_with_inline_parent() {
     let loaded =
         SnapshotManifest::load(&store, &blob_id).expect("v2 live-task manifest must load on HEAD");
     assert_eq!(loaded, expected);
-    assert_eq!(loaded.format_version, SNAPSHOT_MANIFEST_VERSION);
+    assert_eq!(loaded.format_version, 2);
     assert_eq!(loaded.parent_manifest, Some(parent_id));
     assert_eq!(loaded.live_tasks.len(), 1);
     let task = &loaded.live_tasks[0];
@@ -1435,7 +1435,10 @@ mod live_warden {
         assert_eq!(captured_env.kind, IndexKind::Manifest);
         assert_eq!(&captured_env.payload[0..4], &SNAPSHOT_MANIFEST_MAGIC);
         let wire_ver = u16::from_le_bytes([captured_env.payload[4], captured_env.payload[5]]);
-        assert_eq!(wire_ver, SNAPSHOT_MANIFEST_VERSION);
+        assert_eq!(
+            wire_ver, 2,
+            "captures without an RVIM root retain v2 compatibility"
+        );
         let parsed = SnapshotManifest::from_envelope(&captured_env)
             .expect("captured manifest must decode cleanly on HEAD");
         assert_eq!(parsed.job_id, job_id);

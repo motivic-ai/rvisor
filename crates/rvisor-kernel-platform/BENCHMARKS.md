@@ -16925,6 +16925,26 @@ std::time::Instant::now() (ref)      | mean=    19.1 ns/call
 
 </details>
 
+## Cold x86-64 warden on a KVM host advertising the clock rate
+
+On Intel Xeon 6975P-C (192 logical CPUs, Ubuntu 24.04.5 x86-64, Linux 7.0.0-1017-aws, KVM), leaf 0x15 returned zero fields and the KVM hypervisor exposed leaf 0x40000010 with EAX=2,700,000 kHz. In fresh warden processes, the change avoids the three 5 ms timing brackets. Both binaries used rustc 1.100.0 in release mode and the same static BusyBox fixture. Runtime base was the integrated git tree `8e7ccc37fbec044044d789300bb130bd1803e417` and the measured candidate adds only the clock implementation from `d247d540`. This hardware check covers the KVM path. Bare-metal leaf 0x15 and the bracket fallback are unchanged and covered in the existing tests.
+
+One warm-up per binary followed by 41 alternating pairs. The timer includes launching the warden, running the static BusyBox true applet, and reaping the process. The parent blocks on exit. A single watchdog bounds the complete invocation.
+
+```sh
+timeout 120 python3 crates/rvisor-kernel-platform/benches/warden_start.py \
+  --baseline "$BEFORE/rvisor-warden" --candidate "$AFTER/rvisor-warden" \
+  --busybox target/fixtures/x86_64-linux-musl/busybox
+```
+
+Baseline median 22.47 ms (21.39–29.33), candidate 7.22 ms (6.40–11.08). Within-pair median saving 14.98 ms; candidate faster in 41/41. Raw wall milliseconds from the invocation, in pair order:
+
+```
+baseline 22.466145, 23.289042, 22.723938, 22.632806, 22.789964, 22.333786, 23.151424, 22.002448, 21.907067, 23.835297, 22.509629, 23.252464, 23.507076, 22.423827, 22.967463, 21.727452, 22.145318, 21.885289, 25.464458, 21.698616, 21.393803, 21.675001, 21.452243, 24.701263, 22.259657, 22.592591, 22.654067, 21.902027, 23.102357, 23.200943, 29.330939, 22.036478, 22.625417, 22.392275, 22.519858, 21.702122, 21.538094, 27.145301, 22.131341, 21.764068, 22.021738
+candidate 8.436421, 7.774189, 6.983398, 8.980499, 7.224222, 7.554592, 7.780619, 7.022221, 6.630245, 6.770576, 7.081652, 7.220813, 6.998287, 7.067023, 7.434434, 7.057483, 7.496949, 11.078511, 6.609523, 6.772137, 6.449884, 7.586592, 6.830636, 9.452965, 6.890905, 9.097752, 7.852608, 7.504686, 7.152747, 6.729269, 6.835767, 9.696557, 8.536493, 10.036949, 6.519538, 7.311535, 7.000396, 7.314492, 6.400528, 7.365354, 7.303543
+```
+
+In a separate release stack, 21 alternating pairs of Mac CLI exec to the first default Bash prompt (direct TCP to the same Linux host and a fresh shell each time) had medians 99.07 ms baseline and 84.17 ms candidate. Median paired saving 11.86 ms; candidate faster in 17/21. All 42 commands returned guest exit code 7. The local process benchmark above isolates the change from network variability.
 
 ## Native arm64 (Neoverse-V2 CI-class VM): the #1244 batch in one command (`arm64_native_batch.sh`, issue #1371)
 
