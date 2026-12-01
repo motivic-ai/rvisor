@@ -304,3 +304,123 @@ test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; fini
 2. **Zero overhead over the raw OS durability floor on `put_data`:** Durable `4 KiB` blob write (`256.0 µs` p50, `3,821.6 ops/s`) matches the raw `fsync + rename + dir_sync` floor (`255.9 µs` p50, `3,851.3 ops/s`), while unsynced `LocalDirStore::put_data` runs at `30.3 µs` (4 KiB), `89.2 µs` (64 KiB, `684.9 MiB/s`), and `292.8 µs` (256 KiB, `835.2 MiB/s`), confirming why extent writes batch into larger blobs before syncing or uploading.
 3. **3-node `RaftVolumeLog` (`Fdatasync`) costs ~1.96× single-node `LocalWalVolumeLog` on local NVMe:** End-to-end 4-WAL-commit file creation runs at `3,254.8 commits/s` (`1.209 ms` file p50, `1.737 ms` p99) vs `6,380.8 commits/s` (`0.624 ms` p50) for single-node WAL, with full leader kill -> election -> `read_index` -> `VolumeService::open` failover in **`163.8 ms` median** (`[128.3..194.2 ms]`).
 4. **Not measured in this run:** Cross-AZ / multi-VM VPC network RTT for 3-node `RaftVolumeLog` (this run placed all 3 Raft peers on loopback over one EC2 Nitro NVMe volume).
+
+---
+
+# `rvisor-infra-volume` Shared Volume Saturation Benchmark (Issue `#1380`, Stage 1)
+
+Reproducible multi-peer saturation benchmark measuring sustained shared-volume throughput, time-to-observe, fairness, starvation, resource utilization, and post-run data integrity across six write/contention scenarios using `SharedVolumeMount` (`crates/rvisor-warden-volume`) in separate peer processes against one real `rvisor-infra-volume` process over TCP with extent blobs in a shared `LocalDirStore`.
+
+## Command
+
+```sh
+cargo bench -p rvisor-infra-volume --bench volume_saturation
+```
+
+Benchmark source: [`benches/volume_saturation.rs`](benches/volume_saturation.rs) (with shared scenario/verification logic in [`benches/volume_saturation/core.rs`](benches/volume_saturation/core.rs), control protocol in [`benches/volume_saturation/control.rs`](benches/volume_saturation/control.rs), and smoke/unit tests in [`tests/volume_saturation_smoke.rs`](tests/volume_saturation_smoke.rs)).
+
+## Authoritative Run (Stage 1 — Single-Host Multi-Peer Baseline)
+
+- **Commit:** `0836f5a8fb871875f21df93bc1129c0df2b79393` (`storage/volume-saturation-bench`)
+- **Build profile:** `bench` (`--release` / optimized)
+- **Toolchain:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `cargo 1.100.0 (3acc79c0c 2026-11-05)`
+- **Machine:** Shared cloud VM, `x86_64`, `Intel(R) Xeon(R) 6975P-C` (96 cores / 192 vCPUs), 371 GiB RAM
+- **OS / Kernel:** Linux `7.0.0-1017-aws x86_64`
+
+### Verbatim Raw Output
+
+```text
+========================================================================================================================
+rvisor-infra-volume Shared Volume Saturation Benchmark
+========================================================================================================================
+Mode:              default (local loopback)
+Path (lib-tcp-1host): SharedVolumeMount (crates/rvisor-warden-volume) in separate peer processes, each with its own job id, against one real rvisor-infra-volume process over TCP, with extent data in a blob store all peers share
+Service binary:    rvisor-infra-volume (compile-time CARGO_BIN_EXE_rvisor-infra-volume)
+Durability mode:   rvisor-infra-volume default (LocalWalVolumeLog fdatasync; LocalDirStore extent blobs)
+Log commit stats:  VolumeRequest::GetVolumeInfo.log_index delta (wal_c/s = WAL commits/s)
+Clock model:       single host (writers and observers read the same host wall clock)
+Window / reps:     1.00 s warmup + 5.00 s measured window, 3 rep(s) per point, max-writers=64
+Publication pts:   disjoint_files(small)=fsync, disjoint_files(large)=close, hot_file_disjoint_extents=fsync, hot_extent_subpage=fsync, locked_counter=unlock, lease_handoff=close
+========================================================================================================================
+
+=== Scenario: disjoint_files (small) (publication point: fsync) ===
+path          size     W   R | ops/s med [min..max]          MiB/s | tto_ms p50/p95/p99[min..max]/max     | fair min..max(rat) starve_ms | svc_cpu w_cpu(s/m)  r_cpu(s/m)   svc_wrM   wal_c/s |   errs status  
+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+lib-tcp-1host 4KiB     1   2 |    238.6 [  238.4..  245.6]    0.93 | 4.37/29.37/53.79[50.39..63.57]/111.80 | 1193..1193(1.00)       12.15 |    0.08 0.01/0.01   0.04/0.02       6.10     242.8 |      0 OK      
+lib-tcp-1host 4KiB     2   2 |    246.6 [  237.4..  247.6]    0.96 | 12.54/47.76/67.41[57.36..97.88]/170.51 | 524..663(0.79)        104.54 |    0.07 0.02/0.01   0.03/0.01       6.33     250.5 |      0 OK      
+  [sweep stopped: W=2 median 246.6 ops/s is not >= 5% above W=1 (238.6 ops/s); best W=2]
+  --- reader sweep at best W=2 ---
+lib-tcp-1host 4KiB     2   1 |    243.0 [  237.8..  282.6]    0.95 | 10.35/64.11/110.18[54.77..118.38]/160.22 | 665..748(0.89)        148.51 |    0.07 0.02/0.01   0.02/0.02       6.04     248.6 |      0 OK      
+lib-tcp-1host 4KiB     2   4 |    238.4 [  236.8..  283.0]    0.93 | 17.86/62.78/92.87[89.33..158.67]/238.81 | 430..754(0.57)        166.05 |    0.08 0.02/0.01   0.04/0.01       6.07     241.9 |      0 OK      
+lib-tcp-1host 4KiB     2  16 |    232.6 [  221.8..  241.8]    0.91 | 22.69/97.32/143.20[134.96..157.12]/294.87 | 559..650(0.86)        207.44 |    0.16 0.02/0.01   0.15/0.01       5.96     236.2 |      0 OK      
+
+=== Scenario: disjoint_files (large) (publication point: close) ===
+path          size     W   R | ops/s med [min..max]          MiB/s | tto_ms p50/p95/p99[min..max]/max     | fair min..max(rat) starve_ms | svc_cpu w_cpu(s/m)  r_cpu(s/m)   svc_wrM   wal_c/s |   errs status  
+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+lib-tcp-1host 8MiB     1   2 |     13.0 [   12.6..   13.0]  104.00 | 0.00/0.00/0.00[0.00..0.00]/0.00      | 63..63(1.00)          128.34 |    0.77 0.21/0.21   0.18/0.09      19.73      52.5 |      0 OK      
+lib-tcp-1host 8MiB     2   2 |     14.8 [   14.4..   15.0]  118.40 | 0.79/87.18/143.90[92.00..181.09]/182.36 | 36..39(0.92)          295.51 |    0.77 0.24/0.13   0.02/0.01      25.35      59.0 |      0 OK      
+lib-tcp-1host 8MiB     4   2 |     11.8 [   11.4..   14.2]   94.40 | 2140.62/3440.34/3883.16[3743.19..4036.99]/4036.99 | 14..16(0.88)          625.72 |    0.79 0.21/0.06   0.01/0.00      16.87      46.9 |      0 OK      
+  [sweep stopped: W=4 median 11.8 ops/s is not >= 5% above W=2 (14.8 ops/s); best W=2]
+  --- reader sweep at best W=2 ---
+lib-tcp-1host 8MiB     2   1 |     13.0 [   12.4..   14.4]  104.00 | 0.80/55.38/70.47[62.43..114.51]/122.19 | 32..33(0.97)          256.52 |    0.78 0.22/0.11   0.01/0.01      24.37      53.0 |      0 OK      
+lib-tcp-1host 8MiB     2   4 |     11.4 [   10.6..   12.4]   91.20 | 0.00/106.73/162.73[157.00..174.32]/228.45 | 27..30(0.90)          494.46 |    0.75 0.20/0.10   0.03/0.01      16.99      46.3 |      0 OK      
+lib-tcp-1host 8MiB     2  16 |     14.0 [   12.6..   14.2]  112.00 | 0.00/65.68/120.93[111.86..133.98]/238.21 | 35..36(0.97)          244.02 |    0.80 0.23/0.12   0.14/0.01      25.02      56.2 |      0 OK      
+
+=== Scenario: hot_file_disjoint_extents (publication point: fsync) ===
+path          size     W   R | ops/s med [min..max]          MiB/s | tto_ms p50/p95/p99[min..max]/max     | fair min..max(rat) starve_ms | svc_cpu w_cpu(s/m)  r_cpu(s/m)   svc_wrM   wal_c/s |   errs status  
+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+lib-tcp-1host 4KiB     1   2 |    179.4 [   41.6..  239.0]    0.70 | 0.53/11.12/16.00[12.86..24.81]/47.77 | 1195..1195(1.00)       55.46 |    0.04 0.01/0.01   0.02/0.01       3.81     182.1 |      0 OK      
+lib-tcp-1host 4KiB     2   2 |    249.0 [  210.8..  276.4]    0.97 | 4.07/18.18/28.41[27.54..33.25]/110.15 | 493..561(0.88)        110.07 |    0.05 0.02/0.01   0.02/0.01       5.28     252.7 |      0 OK      
+lib-tcp-1host 4KiB     4   2 |    233.4 [  157.6..  247.6]    0.91 | 7.91/33.26/51.87[50.90..75.41]/155.67 | 248..362(0.69)        204.92 |    0.03 0.02/0.01   0.01/0.01       4.95     237.4 |      0 OK      
+  [sweep stopped: W=4 median 233.4 ops/s is not >= 5% above W=2 (249.0 ops/s); best W=2]
+  --- reader sweep at best W=2 ---
+lib-tcp-1host 4KiB     2   1 |    258.0 [  251.8..  263.2]    1.01 | 4.28/19.15/30.08[25.90..32.63]/58.64 | 633..683(0.93)        161.76 |    0.04 0.02/0.01   0.01/0.01       5.48     262.1 |      0 OK      
+lib-tcp-1host 4KiB     2   4 |    273.4 [  263.6..  287.2]    1.07 | 5.11/20.98/38.81[35.44..50.37]/201.88 | 578..740(0.78)        273.99 |    0.05 0.02/0.01   0.02/0.01       5.79     277.7 |      0 OK      
+lib-tcp-1host 4KiB     2  16 |    225.2 [  214.2..  260.0]    0.88 | 7.79/34.94/60.42[55.40..62.29]/170.12 | 502..569(0.88)        180.80 |    0.09 0.02/0.01   0.06/0.01       4.77     228.7 |      0 OK      
+
+=== Scenario: hot_extent_subpage (publication point: fsync) ===
+path          size     W   R | ops/s med [min..max]          MiB/s | tto_ms p50/p95/p99[min..max]/max     | fair min..max(rat) starve_ms | svc_cpu w_cpu(s/m)  r_cpu(s/m)   svc_wrM   wal_c/s |   errs status  
+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+lib-tcp-1host 64B      1   2 |    225.6 [   86.4..  251.6]    0.01 | 0.30/0.65/2.11[2.08..3.58]/14.79     | 1128..1128(1.00)       57.30 |    0.06 0.01/0.01   0.03/0.02       4.79     229.3 |      0 OK      
+lib-tcp-1host 64B      2   2 |    253.4 [   55.4..  268.0]    0.02 | 0.36/2.36/14.20[9.25..21.60]/93.00   | 285..982(0.29)       1470.51 |    0.06 0.02/0.01   0.03/0.01       5.37     257.2 |     16 OK      
+  [errors: ExtentVersionConflict=16]
+lib-tcp-1host 64B      4   2 |    263.0 [  243.4..  264.2]    0.02 | 0.34/13.82/37.83[25.62..39.98]/162.17 | 142..493(0.29)       1122.86 |    0.05 0.03/0.01   0.02/0.01       5.57     267.2 |     25 OK      
+  [errors: ExtentVersionConflict=25]
+  [sweep stopped: W=4 median 263.0 ops/s is not >= 5% above W=2 (253.4 ops/s); best W=4]
+  --- reader sweep at best W=4 ---
+lib-tcp-1host 64B      4   1 |    251.6 [  250.4..  255.2]    0.02 | 0.31/12.19/39.25[36.19..65.66]/89.17 | 80..545(0.15)        1141.79 |    0.05 0.03/0.01   0.01/0.01       5.34     255.0 |     35 OK      
+  [errors: ExtentVersionConflict=35]
+lib-tcp-1host 64B      4   4 |    249.6 [  245.2..  257.8]    0.02 | 0.33/13.63/92.44[46.07..94.67]/240.17 | 97..570(0.17)        1369.35 |    0.05 0.02/0.01   0.01/0.01       5.30     253.5 |     27 OK      
+  [errors: ExtentVersionConflict=27]
+lib-tcp-1host 64B      4  16 |    251.6 [  247.6..  253.6]    0.02 | 0.44/23.60/113.59[65.36..114.33]/498.67 | 113..637(0.18)       2744.99 |    0.09 0.02/0.01   0.04/0.00       5.34     256.4 |      4 OK      
+  [errors: ExtentVersionConflict=4]
+
+=== Scenario: locked_counter (publication point: unlock) ===
+path          size     W   R | ops/s med [min..max]          MiB/s | tto_ms p50/p95/p99[min..max]/max     | fair min..max(rat) starve_ms | svc_cpu w_cpu(s/m)  r_cpu(s/m)   svc_wrM   wal_c/s |   errs status  
+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+lib-tcp-1host 8B       1   2 |     86.8 [   85.8..   96.4]    0.00 | 0.26/4.50/4.78[4.55..5.04]/6.55      | 429..429(1.00)         17.19 |    0.05 0.01/0.01   0.02/0.01       5.31     262.2 |      0 OK      
+lib-tcp-1host 8B       2   2 |     81.0 [   74.0..   85.4]    0.00 | 0.47/7.23/8.43[7.81..8.53]/11.00     | 178..249(0.71)        929.15 |    0.05 0.01/0.01   0.01/0.01       5.89     291.8 |      0 OK      
+  [sweep stopped: W=2 median 81.0 ops/s is not >= 5% above W=1 (86.8 ops/s); best W=1]
+  --- reader sweep at best W=1 ---
+lib-tcp-1host 8B       1   1 |     87.8 [   82.2..   89.0]    0.00 | 0.00/3.97/5.17[4.93..6.40]/9.33      | 439..439(1.00)         23.55 |    0.04 0.01/0.01   0.02/0.02       5.37     264.8 |      0 OK      
+lib-tcp-1host 8B       1   4 |     77.8 [   75.4..   86.4]    0.00 | 0.09/5.29/6.40[5.29..7.17]/8.52      | 389..389(1.00)         21.15 |    0.05 0.01/0.01   0.02/0.01       4.75     234.9 |      0 OK      
+lib-tcp-1host 8B       1  16 |     80.8 [   72.8..   85.2]    0.00 | 3.50/5.93/7.31[6.59..9.03]/12.22     | 404..404(1.00)         30.52 |    0.12 0.01/0.01   0.06/0.00       4.94     243.6 |      0 OK      
+
+=== Scenario: lease_handoff (publication point: close) ===
+path          size     W   R | ops/s med [min..max]          MiB/s | tto_ms p50/p95/p99[min..max]/max     | fair min..max(rat) starve_ms | svc_cpu w_cpu(s/m)  r_cpu(s/m)   svc_wrM   wal_c/s |   errs status  
+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+lib-tcp-1host 4KiB     1   2 |     71.6 [   13.2..   89.8]    0.28 | 0.06/5.38/6.77[5.76..40.80]/41.30    | 358..358(1.00)        135.65 |    0.05 0.01/0.01   0.02/0.01       4.35     214.4 |      0 OK      
+lib-tcp-1host 4KiB     2   2 |     71.8 [   71.6..   75.8]    0.28 | 0.05/8.78/11.14[10.57..16.46]/53.88  | 158..200(0.79)        460.34 |    0.04 0.01/0.01   0.01/0.01       5.27     261.5 |      0 OK      
+  [sweep stopped: W=2 median 71.8 ops/s is not >= 5% above W=1 (71.6 ops/s); best W=2]
+  --- reader sweep at best W=2 ---
+lib-tcp-1host 4KiB     2   1 |     67.4 [   66.6..   68.4]    0.26 | 3.20/8.45/9.76[9.17..12.52]/22.64    | 141..201(0.70)        321.59 |    0.04 0.01/0.01   0.01/0.01       5.06     251.2 |      0 OK      
+lib-tcp-1host 4KiB     2   4 |     76.8 [   75.4..   77.0]    0.30 | 3.53/9.56/21.07[12.95..26.92]/84.77  | 171..213(0.80)        678.10 |    0.05 0.01/0.01   0.02/0.01       5.28     261.9 |      0 OK      
+lib-tcp-1host 4KiB     2  16 |     78.8 [   78.2..   82.4]    0.31 | 4.27/18.08/76.20[54.94..88.40]/169.10 | 151..240(0.63)        970.00 |    0.08 0.01/0.01   0.04/0.00       5.14     255.1 |      0 OK      
+
+VERIFICATION: ALL POINTS PASSED (0 lost acknowledged writes).
+```
+
+### Observed
+
+Every point across all six scenarios verified with `0` lost acknowledged writes. Five of the six scenarios flattened at `214–292` WAL commits/s (`wal_c/s`) while service CPU (`svc_cpu`) stayed `0.03–0.16` CPU s/s and summed peer CPU stayed `<= 0.15` CPU s/s, pointing directly to the serialized per-commit `LocalWalVolumeLog` `fdatasync` rate on this host's filesystem as the active limit: `disjoint_files (small)` stopped rising at `W=2` (`246.6 ops/s`, `250.5 wal_c/s` vs `238.6 ops/s` at `W=1`), `hot_file_disjoint_extents` stopped rising at `W=4` (`233.4 ops/s` vs `249.0 ops/s` at `W=2`, `252.7 wal_c/s`), `hot_extent_subpage` stopped rising at `W=4` (`263.0 ops/s`, `267.2 wal_c/s` vs `253.4 ops/s` at `W=2`, with `4–35` `ExtentVersionConflict` retry exhaustions across 3 reps at `W >= 2`, fairness `0.15–0.29`, and `starve_ms` up to `2,744.99 ms`), `locked_counter` stopped rising at `W=2` (`81.0 ops/s`, `291.8 wal_c/s` vs `86.8 ops/s` at `W=1`, ~3 WAL commits/op), and `lease_handoff` stopped rising at `W=2` (`71.8 ops/s`, `261.5 wal_c/s` vs `71.6 ops/s` at `W=1`, ~3.5 WAL commits/op). The sixth scenario, `disjoint_files (large)` (`8 MiB` per file, published at `close`), stopped rising at `W=4` (`11.8 ops/s` / `94.40 MiB/s` vs `14.8 ops/s` / `118.40 MiB/s` at `W=2`) with `wal_c/s` at only `46.3–59.0 commits/s`, while `svc_cpu` sat flat at `0.75–0.80` CPU s/s and service writes (`svc_wrM`) reached `16.9–25.4 MiB` per 5 s window, pointing to single-service CPU/serialization overhead on large extent commits rather than `fdatasync` frequency. Caveat: this run executed on one shared virtualised cloud host where all peers and the `rvisor-infra-volume` service share host CPUs and storage over loopback TCP and extent blobs are stored in a local directory (`LocalDirStore`); isolated multi-host runs and object-store blob backends are not measured here, and wide single-rep spreads in a few `W=1`/`W=2` points reflect shared-host I/O contention. No architectural decision is recorded from this Stage 1 baseline yet.
+
