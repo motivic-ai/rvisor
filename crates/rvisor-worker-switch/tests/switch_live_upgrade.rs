@@ -1556,7 +1556,7 @@ fn upgrade_reader_rejects_malformed_mesh_sets_in_prepare_envelope() {
         body
     };
 
-    let recv_prepare_expect_invalid = |wire: &[u8], label: &str| {
+    let recv_prepare_expect_invalid = |wire: &[u8], label: &str, expected: &str| {
         let (tx, rx) = UnixStream::pair().unwrap();
         rvisor_ring::send_all_fds(tx.as_fd(), wire, &[]).unwrap();
 
@@ -1574,8 +1574,8 @@ fn upgrade_reader_rejects_malformed_mesh_sets_in_prepare_envelope() {
         .err()
         .unwrap_or_else(|| panic!("{label} must be rejected"));
         assert!(
-            matches!(err, SwitchUpgradeError::InvalidWire(_)),
-            "{label}: expected InvalidWire, got {err:?}"
+            matches!(err, SwitchUpgradeError::InvalidWire(msg) if msg.contains(expected)),
+            "{label}: expected InvalidWire containing `{expected}`, got {err:?}"
         );
     };
 
@@ -1594,26 +1594,40 @@ fn upgrade_reader_rejects_malformed_mesh_sets_in_prepare_envelope() {
     let mut no_bit = vec![1u8];
     no_bit.extend_from_slice(&99u64.to_le_bytes());
 
+    let bad_sets = [
+        (&nine, "MAX_MESH_MEMBERSHIPS"),
+        (&dup, "duplicate mesh id"),
+        (&no_bit, "mesh id missing MESH_ID_BIT"),
+    ];
+
     // Phase 1 Prepare sandbox entry: malformed mesh sets.
-    for bad_meshes in [&nine, &dup, &no_bit] {
+    for (bad_meshes, expected) in bad_sets {
         let wire = make_prepare_sandbox_envelope(10, bad_meshes);
-        recv_prepare_expect_invalid(&wire, "prepare malformed sandbox mesh set");
+        recv_prepare_expect_invalid(&wire, "prepare malformed sandbox mesh set", expected);
     }
 
     // Phase 1 Prepare sandbox entry: bit-63 home network_id.
     let wire_bad_home = make_prepare_sandbox_envelope(MESH_ID_BIT | 10, &[0u8]);
-    recv_prepare_expect_invalid(&wire_bad_home, "prepare bit-63 home network_id");
+    recv_prepare_expect_invalid(
+        &wire_bad_home,
+        "prepare bit-63 home network_id",
+        "home network_id has MESH_ID_BIT",
+    );
 
     // Phase 1 Prepare location entry: malformed mesh sets and bit-63 network_id.
-    for bad_meshes in [&nine, &dup, &no_bit] {
+    for (bad_meshes, expected) in bad_sets {
         let wire = seal(1, &make_location_only_body(20, bad_meshes));
-        recv_prepare_expect_invalid(&wire, "prepare malformed location mesh set");
+        recv_prepare_expect_invalid(&wire, "prepare malformed location mesh set", expected);
     }
     let wire_bad_loc_net = seal(1, &make_location_only_body(MESH_ID_BIT | 20, &[0u8]));
-    recv_prepare_expect_invalid(&wire_bad_loc_net, "prepare location bit-63 network_id");
+    recv_prepare_expect_invalid(
+        &wire_bad_loc_net,
+        "prepare location bit-63 network_id",
+        "location entry network_id has MESH_ID_BIT",
+    );
 
     // Phase 2 Commit: malformed mesh set in sandbox delta and in location entry.
-    let commit_expect_invalid = |commit_wire: &[u8], label: &str| {
+    let commit_expect_invalid = |commit_wire: &[u8], label: &str, expected: &str| {
         let active = Arc::new(
             Switch::new(
                 make_switch_config(1, key),
@@ -1650,26 +1664,34 @@ fn upgrade_reader_rejects_malformed_mesh_sets_in_prepare_envelope() {
             .err()
             .unwrap_or_else(|| panic!("{label} must be rejected"));
         assert!(
-            matches!(err, SwitchUpgradeError::InvalidWire(_)),
-            "{label}: expected InvalidWire, got {err:?}"
+            matches!(err, SwitchUpgradeError::InvalidWire(msg) if msg.contains(expected)),
+            "{label}: expected InvalidWire containing `{expected}`, got {err:?}"
         );
     };
 
-    for bad_meshes in [&nine, &dup, &no_bit] {
+    for (bad_meshes, expected) in bad_sets {
         let mut commit_body = Vec::new();
         commit_body.extend_from_slice(&1u32.to_le_bytes()); // sandbox_count = 1
         commit_body.extend_from_slice(&1u16.to_le_bytes()); // job_id.shard
         commit_body.extend_from_slice(&1u64.to_le_bytes()); // job_id.sequence
         commit_body.extend_from_slice(bad_meshes);
         let commit_wire = seal(2, &commit_body); // MSG_PHASE2_COMMIT
-        commit_expect_invalid(&commit_wire, "commit malformed sandbox mesh set");
+        commit_expect_invalid(&commit_wire, "commit malformed sandbox mesh set", expected);
 
         let commit_loc_wire = seal(2, &make_location_only_body(20, bad_meshes));
-        commit_expect_invalid(&commit_loc_wire, "commit malformed location mesh set");
+        commit_expect_invalid(
+            &commit_loc_wire,
+            "commit malformed location mesh set",
+            expected,
+        );
     }
 
     let commit_bad_loc_net = seal(2, &make_location_only_body(MESH_ID_BIT | 20, &[0u8]));
-    commit_expect_invalid(&commit_bad_loc_net, "commit location bit-63 network_id");
+    commit_expect_invalid(
+        &commit_bad_loc_net,
+        "commit location bit-63 network_id",
+        "location entry network_id has MESH_ID_BIT",
+    );
 }
 
 #[test]
