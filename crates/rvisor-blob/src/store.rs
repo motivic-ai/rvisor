@@ -17,7 +17,7 @@ use std::os::unix::fs::{FileExt, MetadataExt};
 use rvisor_protocol::{BlobClass, BlobId, BlobTag, HashAlgorithm};
 
 use crate::DEFAULT_LEAF_SIZE;
-use crate::envelope::{ColdBootOptions, ColdBootSpec, IndexEnvelope};
+use crate::envelope::{ColdBootSpec, IndexEnvelope};
 use crate::error::BlobError;
 use crate::frame::{FRAMED_MAGIC, decode_framed_header};
 use crate::hash::{LeafManifest, hash_blob_with_leaf_size, hash_data, hash_index};
@@ -128,26 +128,6 @@ pub trait BlobStore: Send + Sync {
     fn get_cold_boot_spec(&self, id: &BlobId) -> Result<ColdBootSpec, BlobError> {
         let env = self.get_index(id)?;
         ColdBootSpec::from_envelope(&env)
-    }
-
-    /// Encode `spec` and `options` as an [`IndexKind::Spec`](crate::IndexKind::Spec) index blob
-    /// and store it.
-    fn put_cold_boot_spec_with_options(
-        &self,
-        spec: &ColdBootSpec,
-        options: &ColdBootOptions,
-    ) -> Result<(BlobId, BlobMeta), BlobError> {
-        let env = spec.to_envelope_with_options(options)?;
-        self.put_index(&env)
-    }
-
-    /// Fetch, verify, and decode a [`ColdBootSpec`] and its [`ColdBootOptions`] index blob.
-    fn get_cold_boot_spec_with_options(
-        &self,
-        id: &BlobId,
-    ) -> Result<(ColdBootSpec, ColdBootOptions), BlobError> {
-        let env = self.get_index(id)?;
-        ColdBootSpec::from_envelope_with_options(&env)
     }
 
     /// Read `id` and verify its bytes match `id` under [`DEFAULT_LEAF_SIZE`].

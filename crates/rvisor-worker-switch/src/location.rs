@@ -122,6 +122,7 @@ pub struct LocationEntry {
     pub region_id: u16,
     pub epoch: PlacementEpoch,
     pub tenant_id: TenantId,
+    pub environment_id: u32,
     pub network_id: u64,
     pub mesh_ids: MeshSet,
 }
@@ -267,9 +268,9 @@ impl LocationCache {
     /// Apply a `Moved` control update from a peer switch or edge.
     ///
     /// Only advances the cached entry if `new_epoch > existing.epoch` (preventing
-    /// routing loops from stale replies). Preserves the cached `tenant_id`, `network_id`,
-    /// and `mesh_ids` if already known; if absent from the cache, drops/defers so a fresh
-    /// lookup fetches the authoritative record.
+    /// routing loops from stale replies). Preserves the cached `tenant_id`,
+    /// `environment_id`, `network_id`, and `mesh_ids` if already known; if absent
+    /// from the cache, drops/defers so a fresh lookup fetches the authoritative record.
     pub fn apply_moved(
         &mut self,
         job_id: JobId,
@@ -336,6 +337,7 @@ mod tests {
             region_id: 1,
             epoch: PlacementEpoch(2),
             tenant_id: 7,
+            environment_id: 13,
             network_id: 77,
             mesh_ids: MeshSet::new(&[m1]).unwrap(),
         };
@@ -348,11 +350,15 @@ mod tests {
         assert!(!cache.upsert(stale, 105));
         assert_eq!(cache.get(id, 110).unwrap().worker_id, 10);
 
-        // Moved to epoch 3 updates immediately and preserves tenant_id and mesh_ids
+        // Moved to epoch 3 updates immediately and preserves tenant_id, environment_id, and mesh_ids
         assert!(cache.apply_moved(id, 20, addr2, 1, PlacementEpoch(3), 200));
         assert_eq!(cache.get(id, 250).unwrap().worker_id, 20);
         assert_eq!(cache.get(id, 250).unwrap().epoch, PlacementEpoch(3));
         assert_eq!(cache.get(id, 250).unwrap().tenant_id, e2.tenant_id);
+        assert_eq!(
+            cache.get(id, 250).unwrap().environment_id,
+            e2.environment_id
+        );
         assert_eq!(cache.get(id, 250).unwrap().mesh_ids, e2.mesh_ids);
 
         // Stale moved (epoch 2) rejected

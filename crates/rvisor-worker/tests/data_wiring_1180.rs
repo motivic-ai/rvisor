@@ -754,6 +754,7 @@ fn bare_runtime_receives_no_data_flags() {
             argv: vec!["sh".into(), "-c".into(), script],
             env: vec!["PATH=/usr/bin:/bin".into()],
             tty: false,
+            options: Default::default(),
         })
         .expect("put bare spec");
 

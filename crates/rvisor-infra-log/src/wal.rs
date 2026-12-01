@@ -31,7 +31,8 @@ pub(crate) const WAL_FORMAT_VERSION: u16 = 1;
 pub(crate) const WAL_HEADER_LEN: usize = 16; // magic[4] + version[2] + shard_id[2] + initial_leader_term[8]
 
 pub(crate) const SNAPSHOT_MAGIC: [u8; 4] = *b"RVSS";
-pub(crate) const SNAPSHOT_FORMAT_VERSION: u16 = 1;
+/// Version 2 adds the incarnation beside a job's `last_snapshot`; version 1 is refused.
+pub(crate) const SNAPSHOT_FORMAT_VERSION: u16 = 2;
 
 const WAL_KIND_CREATE: u8 = 1;
 const WAL_KIND_PLACEMENT: u8 = 2;

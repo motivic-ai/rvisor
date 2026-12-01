@@ -1,4 +1,7 @@
 import importlib.util
+import math
+import threading
+import time
 import os
 import tempfile
 from pathlib import Path
@@ -91,6 +94,161 @@ class ModalPilot(unittest.TestCase):
         self.assertEqual(future.done.call_count,11)
         self.assertEqual(live.deliver.call_args.args[1:3],("passed","checked coverage"))
         self.assertEqual(api.call_count,4)  # the job at 0, 21 and 50 simulated seconds, then the runner
+
+    def decide(self, offers, held=0.0, limit=60, published=None, reattached=False, vm=None):
+        # One job whose shard decision meets `offers`, seen `held` seconds after its assignment.
+        sb, live, pool, now, nap = Mock(), Mock(), Mock(), [0.0], time.sleep
+        sb.poll.return_value = None
+        sb.exec.return_value.wait.return_value = 0
+        sb.exec.side_effect = vm
+        live.STATE = "/run/rvisor-ci/shards"
+        live.offer.side_effect = offers
+        live.publish_offer.side_effect = published
+        live.claim.return_value = False
+        running = {"status": "in_progress", "runner_id": 22}
+        age = Mock(return_value=held)
+
+        def released():
+            return [call.args for call in sb.exec.call_args_list if "/run/rvisor-ci/assigned" in " ".join(call.args)]
+
+        def api(path, *args, **kwargs):
+            return None if "/runners/" in path else {"status": "completed"} if released() else running
+
+        def sleep(seconds):
+            now[0] += seconds
+            nap(0.002)
+
+        job = {**self.jobs[0], **running} if reattached else self.jobs[0]
+        with patch.dict(sys.modules, {"live_shards": live, "shard_bench": Mock()}), \
+             patch.object(runners, "ThreadPoolExecutor", return_value=pool), \
+             patch.object(runners, "register", return_value={"runner": {"id": 22}, "encoded_jit_config": "single"}), \
+             patch.object(runners, "gh", api), patch.object(runners, "vm", return_value=sb), \
+             patch.object(runners.modal.Sandbox, "from_name", return_value=sb), \
+             patch.object(runners.modal.Image, "from_id"), patch("builtins.print") as said, \
+             patch.object(runners, "waited", age), patch.object(runners, "RELEASE_LIMIT", limit), \
+             patch.multiple("time", sleep=sleep, monotonic=lambda: now[0]):
+            runners.provision("org/repo", Mock(), {"arm64": {"filesystem": "im-fs"}}, job, "arm64", job["labels"][0], shards=True)
+        self.assertEqual({call.args[2] for call in age.call_args_list}, {"started_at"})
+        return live, [call.args[0] for call in said.call_args_list], released()
+
+    PLAIN = [("touch", "/run/rvisor-ci/assigned")]
+    WITHDRAWN = [("sh", "-c", 'rm -f "$1/offer"; touch /run/rvisor-ci/assigned', "sh", "/run/rvisor-ci/shards")]
+
+    def test_a_shard_decision_that_does_not_come_back_gives_way_to_the_native_path(self):
+        stuck = threading.Event()
+        self.addCleanup(stuck.set)
+        live, said, released = self.decide(lambda *args: stuck.wait(10) and ("1" * 40, b"workflow"), limit=0.2)
+        self.assertIn("Job 81: native workflow, no shard decision in time", said)
+        self.assertIn("Job 81: released 0 s after assignment", said)
+        self.assertEqual(released, self.WITHDRAWN)
+        live.claim.assert_not_called()
+        stuck.set()
+        time.sleep(0.1)
+        live.publish_offer.assert_not_called()  # a decision that arrives after the release offers nothing
+
+    def test_a_shard_decision_that_keeps_failing_is_retried_only_until_the_limit(self):
+        live, said, released = self.decide(runners.GitHubUnavailable("GitHub timed out"), limit=0.8)
+        self.assertIn("Job 81: retrying shard preflight: GitHub timed out", said)
+        self.assertIn("Job 81: native workflow, no shard decision in time", said)
+        self.assertEqual(released, self.WITHDRAWN)
+        time.sleep(0.1)
+        self.assertEqual(live.offer.call_count, 1)  # the retries end with the wait
+
+    def test_a_shard_decision_that_is_only_briefly_late_is_still_taken(self):
+        live, said, released = self.decide([runners.GitHubUnavailable("GitHub timed out"), ("1" * 40, b"workflow")], held=7.4)
+        self.assertEqual(live.offer.call_count, 2)
+        live.publish_offer.assert_called_once()
+        self.assertEqual(live.publish_offer.call_args.args[1:], ("1" * 40, True))
+        self.assertIn("Job 81: released 7 s after assignment", said)
+        self.assertFalse(any("native workflow" in line for line in said))
+        self.assertEqual(released, self.PLAIN)
+        self.assertTrue(live.claim.called)
+
+    def test_a_job_first_seen_after_the_limit_is_released_without_asking_for_a_decision(self):
+        live, said, released = self.decide([("1" * 40, b"workflow")], held=61)
+        live.offer.assert_not_called()
+        self.assertIn("Job 81: native workflow, first seen over 60 s after assignment", said)
+        self.assertEqual(released, self.WITHDRAWN)
+
+    def test_an_assignment_github_gives_no_time_for_counts_from_when_it_is_seen(self):
+        live, said, released = self.decide([("1" * 40, b"workflow")], held=math.inf)
+        self.assertTrue(live.claim.called)
+        self.assertIn("Job 81: released after an assignment of unknown time", said)
+
+    def test_a_decision_that_fails_for_good_is_not_retried_and_a_failed_offer_is_not_kept(self):
+        live, said, released = self.decide([ValueError("odd run")])
+        self.assertEqual(live.offer.call_count, 1)
+        self.assertIn("Job 81: native workflow after shard preflight: odd run", said)
+        self.assertEqual(released, self.WITHDRAWN)
+        live, said, released = self.decide([("1" * 40, b"workflow"), None],
+                                           published=[modal.exception.TimeoutError("no reply")])
+        self.assertEqual(live.offer.call_count, 2)
+        self.assertEqual(released, self.WITHDRAWN)
+        live.claim.assert_not_called()
+
+    def test_a_reattached_job_is_asked_again_however_old_its_assignment(self):
+        answered = Mock()
+        answered.wait.return_value = 0
+        live, said, released = self.decide([], held=900, reattached=True,
+                                           vm=[modal.exception.TimeoutError("no reply"), answered, answered, answered])
+        self.assertIn("Job 81: retrying shard preflight: no reply", said)
+        live.offer.assert_not_called()
+        self.assertEqual(live.deliver.call_args.args[1], "native")
+        self.assertEqual(released, self.PLAIN)
+
+    def test_a_reattached_job_can_still_be_offered_shards_after_its_release(self):
+        probe, answered = Mock(), Mock()
+        probe.wait.return_value, answered.wait.return_value = 1, 0
+        live, said, released = self.decide([("1" * 40, b"workflow")], held=900, reattached=True,
+                                           vm=lambda *args, **kwargs: probe if "readlink" in " ".join(args) else answered)
+        self.assertEqual(live.publish_offer.call_args.args[1:], ("1" * 40, False))
+        self.assertEqual(released, self.PLAIN)
+
+    def test_an_assignment_dated_ahead_of_this_clock_gets_the_whole_limit_and_no_more(self):
+        with patch.object(runners, "within", wraps=runners.within) as bounded:
+            live, said, released = self.decide([("1" * 40, b"workflow")], held=-5)
+        self.assertEqual(bounded.call_args_list[0].args[0], 60)
+        self.assertIn("Job 81: released 0 s after assignment", said)
+
+    def test_a_decision_that_fails_after_the_job_was_released_says_nothing(self):
+        stuck = threading.Event()
+        self.addCleanup(stuck.set)
+
+        def offer(*args):
+            stuck.wait(10)
+            raise runners.GitHubUnavailable("GitHub timed out")
+
+        before = set(threading.enumerate())
+        with patch("builtins.print") as late:
+            live, said, released = self.decide(offer, limit=0.2)
+            self.assertEqual(released, self.WITHDRAWN)
+            stuck.set()
+            for thread in set(threading.enumerate()) - before:
+                thread.join(5)
+        late.assert_not_called()
+
+    def test_a_release_the_vm_never_answers_fails_the_attempt_instead_of_holding_it(self):
+        stuck, answered, silent = threading.Event(), Mock(), Mock()
+        self.addCleanup(stuck.set)
+        answered.wait.return_value = 0
+        silent.wait.side_effect = lambda: stuck.wait(10)
+        with patch.object(runners, "RELEASE_ANSWER_LIMIT", 0.1), self.assertRaisesRegex(runners.NoAnswer, "no answer in 0 s"):
+            self.decide([None], vm=lambda *args, **kwargs: silent if "/run/rvisor-ci/assigned" in " ".join(args) else answered)
+
+    def test_a_bounded_call_gives_its_answer_or_its_error_or_runs_out(self):
+        self.assertEqual(runners.within(5, lambda: 7), 7)
+        with self.assertRaisesRegex(KeyError, "odd"):
+            runners.within(5, lambda: {}["odd"])
+        stuck = threading.Event()
+        self.addCleanup(stuck.set)
+        with self.assertRaisesRegex(runners.NoAnswer, "no answer in 0 s"):
+            runners.within(0.05, stuck.wait)
+
+    def test_a_wait_is_counted_from_the_time_asked_for(self):
+        job = {"created_at": "2026-12-01T20:00:00Z", "started_at": "2026-12-01T20:00:40Z"}
+        self.assertEqual(runners.waited(job, 1_796_155_260), 60)
+        self.assertEqual(runners.waited(job, 1_796_155_260, "started_at"), 20)
+        self.assertEqual(runners.waited({"started_at": None}, 0, "started_at"), math.inf)
 
     def test_a_vm_that_exits_is_looked_up_at_once_inside_the_twenty_seconds(self):
         sandbox = Mock()
@@ -506,7 +664,7 @@ class ModalPilot(unittest.TestCase):
             runners.provision("org/repo", app, {}, self.jobs[0], "arm64", self.jobs[0]["labels"][0])
         lookup.assert_called_once_with("test", "rvisor-modal-81")
         create.assert_not_called()
-        sandbox.exec.assert_called_once_with("touch", "/run/rvisor-ci/assigned")
+        sandbox.exec.assert_called_once_with("touch", "/run/rvisor-ci/assigned", timeout=30)
 
     def test_a_transient_observation_error_does_not_kill_a_build(self):
         sandbox = Mock()
@@ -519,7 +677,7 @@ class ModalPilot(unittest.TestCase):
         ])
         with patch.object(runners, "gh", api), patch.object(runners, "vm", return_value=sandbox), clock():
             runners.provision("org/repo", None, {"arm64": "im-abc"}, self.jobs[0], "arm64", self.jobs[0]["labels"][0])
-        sandbox.exec.assert_called_once_with("touch", "/run/rvisor-ci/assigned")
+        sandbox.exec.assert_called_once_with("touch", "/run/rvisor-ci/assigned", timeout=30)
         sandbox.terminate.assert_called_once()
         self.assertEqual(api.call_args.args[0], "repos/org/repo/actions/runners/22")
 
