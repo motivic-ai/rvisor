@@ -28,8 +28,8 @@ use rvisor_image::{
 use rvisor_protocol::JobId;
 use rvisor_warden::guestfs_bridge::format_blob_id_hex;
 use rvisor_worker::{
-    ImageBuildConfig, ImageBuildError, ImageBuildJobRunner, StepSandbox, StepSandboxError,
-    StepSandboxExit, StepSandboxRequest, WardenStepSandbox,
+    ImageBuildConfig, ImageBuildError, ImageBuildJobRunner, StepNetwork, StepSandbox,
+    StepSandboxError, StepSandboxExit, StepSandboxRequest, WardenStepSandbox,
 };
 
 const GUEST_TIMEOUT: Duration = Duration::from_secs(60);
@@ -96,23 +96,26 @@ impl Drop for ChildGuard {
     }
 }
 
-/// The static musl busybox fixture from `cargo xtask fixtures`, or `None` (test skipped)
-/// when it has not been built; under `CI` a missing fixture fails.
+/// The busybox fixture. Missing, it fails the test under `CI` or `cargo xtask
+/// test` (which names the fixture directory) and skips it otherwise.
 fn busybox_bytes() -> Option<Vec<u8>> {
-    let subdir = if cfg!(target_arch = "x86_64") {
-        "x86_64-linux-musl"
+    let (var, subdir) = if cfg!(target_arch = "x86_64") {
+        ("RVISOR_X86_64_FIXTURES_DIR", "x86_64-linux-musl")
     } else {
-        "aarch64-linux-musl"
+        ("RVISOR_FIXTURES_DIR", "aarch64-linux-musl")
     };
-    let bin = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../target/fixtures")
-        .join(subdir)
-        .join("busybox");
+    let configured = std::env::var_os(var).map(PathBuf::from);
+    let dir = configured.clone().unwrap_or_else(|| {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/fixtures")
+            .join(subdir)
+    });
+    let bin = dir.join("busybox");
     match fs::read(&bin) {
-        Ok(bytes) => Some(bytes),
-        Err(_) if std::env::var_os("CI").is_some() => {
+        Ok(b) => Some(b),
+        Err(_) if std::env::var_os("CI").is_some() || configured.is_some() => {
             panic!(
-                "{} missing: CI must run `cargo xtask fixtures` first",
+                "{} missing: run `cargo xtask fixtures` first",
                 bin.display()
             );
         }
@@ -493,8 +496,9 @@ COPY --from=builder /out/combined.txt /app/combined.txt
     );
 }
 
-/// Case 6: `ENV` and `WORKDIR` reach the real guest and are reflected in its
-/// working directory and environment variables.
+/// Case 6: `ENV`, in-scope `ARG` overrides (via `--env`), and `WORKDIR` / explicit
+/// `--cwd` reach the real guest and are reflected in its working directory and
+/// environment variables.
 #[test]
 fn env_and_workdir_reach_guest_run_step() {
     let Some(busybox) = busybox_bytes() else {
@@ -507,27 +511,35 @@ fn env_and_workdir_reach_guest_run_step() {
     let shared = Arc::new(LocalDirStore::open(&shared_dir).expect("open shared store"));
     let base_id = build_busybox_base_image(&shared, tmp.path(), &busybox);
 
+    // (a) In-scope `ARG` with build-arg override reaches the guest only through `--env`
+    //     and must not persist into the final image's `ImageConfig::env`.
     let df = r#"
 FROM base:test
+ARG BUILD_ARG=default-arg
 WORKDIR /work/nested
 ENV BUILD_TAG=alpha-42
-RUN printf 'cwd=%s\nbase=%s\ntag=%s\n' "$(pwd)" "$BASE_ENV" "$BUILD_TAG" > report.txt
+RUN printf 'cwd=%s\nbase=%s\ntag=%s\narg=%s\n' "$(pwd)" "$BASE_ENV" "$BUILD_TAG" "$BUILD_ARG" > report.txt
 "#;
-    let spec_id = store_spec(&shared, &tmp.path().join("ctx"), df, &[], base_id, None);
+    let ctx_dir = tmp.path().join("ctx");
+    fs::create_dir_all(&ctx_dir).expect("mkdir context");
+    fs::write(ctx_dir.join("Dockerfile"), df).expect("write Dockerfile");
+    let ctx = ingest_build_context(shared.as_ref(), &ctx_dir, &IngestOptions::default())
+        .expect("ingest context");
+    let spec = ImageBuildSpec::new(ctx.image_id)
+        .with_stage_base_blob("base:test", base_id)
+        .with_build_arg("BUILD_ARG", "override-99");
+    let (spec_id, _) = spec.store(shared.as_ref()).expect("store ImageBuildSpec");
 
+    let sandbox = WardenStepSandbox::new(warden_bin(), &shared_dir, &scratch_dir);
     let runner = ImageBuildJobRunner::new(shared.clone(), ImageBuildConfig::default())
-        .with_step_sandbox(Arc::new(WardenStepSandbox::new(
-            warden_bin(),
-            &shared_dir,
-            &scratch_dir,
-        )));
+        .with_step_sandbox(Arc::new(sandbox.clone()));
 
     let outcome = runner
         .execute_job(JobId::new(3, 1), spec_id, Arc::new(AtomicBool::new(false)))
-        .expect("ENV + WORKDIR build must succeed");
+        .expect("ENV + ARG + WORKDIR build must succeed");
 
     assert!(dir_entries(&scratch_dir).is_empty());
-    let expected = b"cwd=/work/nested\nbase=from-base\ntag=alpha-42\n";
+    let expected = b"cwd=/work/nested\nbase=from-base\ntag=alpha-42\narg=override-99\n";
     assert_eq!(
         read_image_file(
             shared.as_ref(),
@@ -546,6 +558,55 @@ RUN printf 'cwd=%s\nbase=%s\ntag=%s\n' "$(pwd)" "$BASE_ENV" "$BUILD_TAG" > repor
             .any(|e| e == "BUILD_TAG=alpha-42"),
         "expected BUILD_TAG=alpha-42 in {:?}",
         reader.config().env
+    );
+    assert!(
+        !reader
+            .config()
+            .env
+            .iter()
+            .any(|e| e.starts_with("BUILD_ARG=")),
+        "ARG override must not persist into final ImageConfig::env: {:?}",
+        reader.config().env
+    );
+
+    // (b) Direct `WardenStepSandbox::run` with `cwd` differing from the image's configured
+    //     working directory (unset on `base_id`), proving `--cwd` reaches the guest.
+    let base_reader = ImageReader::load(shared.as_ref(), &base_id).expect("load base");
+    assert!(
+        base_reader.config().working_dir.is_empty(),
+        "base image working_dir expected empty, got {:?}",
+        base_reader.config().working_dir
+    );
+    let cancel = AtomicBool::new(false);
+    let direct_req = StepSandboxRequest {
+        image: base_id,
+        export_blob_dir: None,
+        argv: vec![
+            "/bin/sh".into(),
+            "-c".into(),
+            "pwd > /direct-cwd.txt".into(),
+        ],
+        env: vec!["PATH=/bin".into()],
+        cwd: "/tmp",
+        network: StepNetwork::None,
+        cancel: &cancel,
+        deadline: None,
+    };
+    let direct_exit = sandbox
+        .run(&direct_req)
+        .expect("direct WardenStepSandbox::run with cwd=/tmp must succeed");
+    assert_eq!(
+        direct_exit.status, 0,
+        "direct run failed: {:?}",
+        direct_exit.output_tail
+    );
+    let exported_id = direct_exit
+        .image
+        .expect("direct run must export a root image");
+    assert!(dir_entries(&scratch_dir).is_empty());
+    assert_eq!(
+        read_image_file(shared.as_ref(), &exported_id, "/direct-cwd.txt"),
+        b"/tmp\n"
     );
 }
 
@@ -614,6 +675,37 @@ RUN printf 'guest-exit-3-marker\n' >&2; exit 3
     assert!(dir_entries(&scratch_dir).is_empty());
 }
 
+struct CancelJoinGuard<T> {
+    cancel: Arc<AtomicBool>,
+    handle: Option<thread::JoinHandle<T>>,
+}
+
+impl<T> CancelJoinGuard<T> {
+    fn new(cancel: Arc<AtomicBool>, handle: thread::JoinHandle<T>) -> Self {
+        Self {
+            cancel,
+            handle: Some(handle),
+        }
+    }
+
+    fn join(mut self) -> T {
+        self.handle
+            .take()
+            .expect("join handle present")
+            .join()
+            .expect("join cancelled build")
+    }
+}
+
+impl<T> Drop for CancelJoinGuard<T> {
+    fn drop(&mut self) {
+        if let Some(handle) = self.handle.take() {
+            self.cancel.store(true, Ordering::Release);
+            let _ = handle.join();
+        }
+    }
+}
+
 /// Case 8: cancelling during a long `RUN` returns `ImageBuildError::Cancelled`,
 /// kills and reaps the real `rvisor-warden` process, and leaves the stores clean
 /// so a subsequent build succeeds.
@@ -639,7 +731,7 @@ fn cancel_during_long_run_kills_warden_and_subsequent_build_succeeds() {
     {
         use std::io::Write;
         let body = format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$$\" > \"{p}.tmp\"\nmv \"{p}.tmp\" \"{p}\"\nexec \"{w}\" \"$@\"\n",
+            "#!/bin/sh\nprintf '%s\\n' \"$$\" > \"{p}.tmp\"\n/bin/mv \"{p}.tmp\" \"{p}\"\nexec \"{w}\" \"$@\"\n",
             p = pid_file.display(),
             w = warden_bin().display(),
         );
@@ -695,11 +787,14 @@ RUN echo guest-ready; exec /bin/sleep 60
     let runner_bg = Arc::clone(&runner);
     let cancel_bg = Arc::clone(&cancel);
     let done_bg = Arc::clone(&done);
-    let handle = thread::spawn(move || {
-        let res = runner_bg.execute_job(JobId::new(5, 1), long_spec_id, cancel_bg);
-        done_bg.store(true, Ordering::Release);
-        res
-    });
+    let build_guard = CancelJoinGuard::new(
+        Arc::clone(&cancel),
+        thread::spawn(move || {
+            let res = runner_bg.execute_job(JobId::new(5, 1), long_spec_id, cancel_bg);
+            done_bg.store(true, Ordering::Release);
+            res
+        }),
+    );
 
     // Wait until the real warden has booted the guest and the guest printed `guest-ready`.
     let deadline = Instant::now() + Duration::from_secs(30);
@@ -733,7 +828,7 @@ RUN echo guest-ready; exec /bin/sleep 60
 
     if !saw_ready || observed_pid.is_none() {
         cancel.store(true, Ordering::Release);
-        let early = handle.join().expect("join early-exit build");
+        let early = build_guard.join();
         panic!(
             "guest did not become ready before cancel (pid={observed_pid:?}, saw_ready={saw_ready}, result={early:?})"
         );
@@ -747,9 +842,8 @@ RUN echo guest-ready; exec /bin/sleep 60
     );
 
     cancel.store(true, Ordering::Release);
-    let err = handle
+    let err = build_guard
         .join()
-        .expect("join cancelled build")
         .expect_err("cancelled build must return Err");
     assert!(
         matches!(err, ImageBuildError::Cancelled),

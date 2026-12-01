@@ -48,6 +48,12 @@ const STEP_OUTPUT_TAIL_MAX_BYTES: usize = 8 * 1024;
 
 const STEP_POLL_INTERVAL: Duration = Duration::from_millis(10);
 
+/// Environment variables forwarded from the worker process into the step
+/// `rvisor-warden` child after clearing its environment.
+const WARDEN_FORWARDED_ENV: &[&str] = &["RVISOR_PLATFORM", "RVISOR_SYSTRAP_PATCH"];
+
+const SCRATCH_DIR_MAX_ATTEMPTS: usize = 1000;
+
 const ABORT_NONE: u8 = 0;
 const ABORT_CANCELLED: u8 = 1;
 const ABORT_TIMED_OUT: u8 = 2;
@@ -657,6 +663,9 @@ impl StepRunner for SandboxStepRunner {
 /// a network attachment (no `--nic-socket`), because direct-mode step sandboxes
 /// are not yet attached through the worker's network path.
 ///
+/// The child warden starts with a cleared environment carrying only
+/// `RVISOR_PLATFORM` and `RVISOR_SYSTRAP_PATCH` when set in the worker.
+///
 /// Non-zero direct-mode exit statuses are returned in [`StepSandboxExit::status`]
 /// unchanged: guest exit `n & 0xFF`, guest fatal signal `128 + signo`, CLI usage
 /// error `2`, and `125` for the warden's own failure (including a failed export
@@ -690,15 +699,31 @@ struct ScratchCallDir(PathBuf);
 
 impl ScratchCallDir {
     fn create(scratch_root: &Path) -> Result<Self, StepSandboxError> {
-        let seq = STEP_SANDBOX_SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = scratch_root.join(format!("step-p{}-{seq}", std::process::id()));
-        std::fs::create_dir_all(&dir).map_err(|err| {
+        std::fs::create_dir_all(scratch_root).map_err(|err| {
             StepSandboxError::Failed(format!(
-                "failed to create step scratch directory {}: {err}",
-                dir.display()
+                "failed to create step scratch root {}: {err}",
+                scratch_root.display()
             ))
         })?;
-        Ok(Self(dir))
+        let pid = std::process::id();
+        for _ in 0..SCRATCH_DIR_MAX_ATTEMPTS {
+            let seq = STEP_SANDBOX_SEQ.fetch_add(1, Ordering::Relaxed);
+            let dir = scratch_root.join(format!("step-p{pid}-{seq}"));
+            match std::fs::create_dir(&dir) {
+                Ok(()) => return Ok(Self(dir)),
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(err) => {
+                    return Err(StepSandboxError::Failed(format!(
+                        "failed to create step scratch directory {}: {err}",
+                        dir.display()
+                    )));
+                }
+            }
+        }
+        Err(StepSandboxError::Failed(format!(
+            "failed to create unique step scratch directory under {} after {SCRATCH_DIR_MAX_ATTEMPTS} attempts",
+            scratch_root.display()
+        )))
     }
 
     fn path(&self) -> &Path {
@@ -812,6 +837,22 @@ impl StepSandbox for WardenStepSandbox {
         {
             return Err(StepSandboxError::TimedOut);
         }
+        if request.argv.is_empty() {
+            return Err(StepSandboxError::Failed(
+                "step sandbox request argv must not be empty".into(),
+            ));
+        }
+        let cwd = if request.cwd.is_empty() {
+            "/"
+        } else {
+            request.cwd
+        };
+        if !cwd.starts_with('/') {
+            return Err(StepSandboxError::Failed(format!(
+                "step sandbox request cwd {:?} must be an absolute path",
+                request.cwd
+            )));
+        }
 
         let call_dir = ScratchCallDir::create(&self.scratch_dir)?;
         let export_file = call_dir.path().join("exported-root.id");
@@ -836,6 +877,12 @@ impl StepSandbox for WardenStepSandbox {
         })?;
 
         let mut cmd = Command::new(&self.warden_bin);
+        cmd.env_clear();
+        for var in WARDEN_FORWARDED_ENV {
+            if let Some(val) = std::env::var_os(var) {
+                cmd.env(var, val);
+            }
+        }
         cmd.arg("--image")
             .arg(format_blob_id_hex(&request.image))
             .arg("--blob-dir")
@@ -843,11 +890,6 @@ impl StepSandbox for WardenStepSandbox {
         if let Some(export_blob_dir) = request.export_blob_dir {
             cmd.arg("--export-blob-dir").arg(export_blob_dir);
         }
-        let cwd = if request.cwd.is_empty() {
-            "/"
-        } else {
-            request.cwd
-        };
         cmd.arg("--export-root")
             .arg(&export_file)
             .arg("--cwd")
@@ -866,6 +908,7 @@ impl StepSandbox for WardenStepSandbox {
                 self.warden_bin.display()
             ))
         })?);
+        drop(cmd);
 
         let status = loop {
             match child.try_wait() {
@@ -1293,15 +1336,34 @@ mod tests {
         assert_eq!(parse_blob_id_hex(&format!("+{}", &hex[1..])), None);
     }
 
+    struct TestDir(PathBuf);
+
+    impl TestDir {
+        fn new(label: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "rvisor-worker-{label}-{}-{}",
+                std::process::id(),
+                STEP_SANDBOX_SEQ.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::create_dir_all(&dir).expect("mkdir");
+            Self(dir)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
     #[test]
     fn output_tail_respects_limit_and_utf8_boundaries() {
-        let dir = std::env::temp_dir().join(format!(
-            "rvisor-worker-tail-unit-{}-{}",
-            std::process::id(),
-            STEP_SANDBOX_SEQ.fetch_add(1, Ordering::Relaxed)
-        ));
-        std::fs::create_dir_all(&dir).expect("mkdir");
-        let path = dir.join("out.log");
+        let dir = TestDir::new("tail-unit");
+        let path = dir.path().join("out.log");
 
         // Multi-byte UTF-8 ('€' is 3 bytes) cut mid-character.
         let repeated = "€".repeat(100);
@@ -1316,7 +1378,5 @@ mod tests {
         let bad_tail = read_output_tail(&path, 10);
         assert!(bad_tail.len() <= 10, "len={}", bad_tail.len());
         assert_eq!(bad_tail, "\u{FFFD}\u{FFFD}\u{FFFD}");
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }
