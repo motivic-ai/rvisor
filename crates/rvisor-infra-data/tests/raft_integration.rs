@@ -3651,3 +3651,167 @@ fn raft_3node_queue_max_wait_uncommitted_local_expiry_on_leader_death_and_stale_
     assert_eq!(got.len(), 1);
     assert_eq!(got[0].payload, b"survive");
 }
+
+#[test]
+fn raft_lock_wait_expiry_returns_lock_contended_and_proposal_timeout_returns_timeout() {
+    use rvisor_infra_data::{FLAG_DURABLE, StatusCode};
+
+    let mut cluster = RaftDataCluster::start_3node_configured(
+        "lock-wait-vs-propose-timeout",
+        WalDurability::InMemory,
+        10_000,
+        |rcfg| {
+            rcfg.default_timeout = Duration::from_millis(1000);
+            rcfg.check_quorum_timeout_ms = 10_000;
+        },
+    );
+    let leader_id = cluster
+        .wait_for_leader(Duration::from_secs(10), None)
+        .expect("leader elected");
+    let mut cli = cluster.replicas[&leader_id].client();
+
+    let send_raw_lock_acquire = |c: &mut DataClient,
+                                 object_id: u64,
+                                 holder_id: &str,
+                                 mode: LockMode,
+                                 ttl_ms: u64,
+                                 wait_ms: u32|
+     -> (RawFrameHeader, Vec<u8>) {
+        let mut w = BinWriter::new();
+        w.write_u64(object_id);
+        w.write_str(holder_id);
+        w.write_u8(mode as u8);
+        w.write_u64(ttl_ms);
+        w.write_u32(wait_ms);
+        c.send_pipelined(Opcode::LockAcquire, FLAG_DURABLE, w.as_slice())
+            .expect("send raw LockAcquire");
+        c.flush().expect("flush raw LockAcquire");
+        c.read_raw_unvalidated()
+            .expect("read raw LockAcquire reply")
+            .expect("expected raw reply frame")
+    };
+
+    // 1. Wait expiry on 3-node Raft leader returns LockContended (status 7), and the original
+    //    holder keeps the lock afterwards (verified across Lock, RLock, and RWLock).
+    let lk = cli
+        .create_or_open(&CreateOrOpenReq::named(
+            ObjectKind::Lock,
+            "raft-lock",
+            "excl",
+        ))
+        .unwrap();
+    let held = cli
+        .lock_acquire(lk.object_id, "holder-a", LockMode::Exclusive, 60_000, 0)
+        .unwrap();
+
+    let err = cli
+        .lock_acquire(lk.object_id, "holder-b", LockMode::Exclusive, 60_000, 35)
+        .unwrap_err();
+    assert_eq!(err.status_code(), StatusCode::LockContended);
+    assert!(!err.outcome_unknown());
+    assert!(
+        matches!(
+            err,
+            DataError::LockContended { current_token, .. } if current_token == held.fencing_token
+        ),
+        "expected LockContended on Raft leader wait expiry, got {err:?}"
+    );
+    let (raw_hdr, _) = send_raw_lock_acquire(
+        &mut cli,
+        lk.object_id,
+        "holder-raw",
+        LockMode::Exclusive,
+        60_000,
+        25,
+    );
+    assert_eq!(raw_hdr.status, StatusCode::LockContended as u16);
+
+    // Original holder MUST still hold the lock cleanly.
+    let chk = cli
+        .lock_check(lk.object_id, "holder-a", held.fencing_token)
+        .expect("holder-a must still hold lock after waiter's wait expired");
+    assert_eq!(chk.fencing_token, held.fencing_token);
+
+    // RLock and RWLock wait expiry on Raft leader also return LockContended (status 7).
+    let rlk = cli
+        .create_or_open(&CreateOrOpenReq::named(
+            ObjectKind::RLock,
+            "raft-lock",
+            "reent",
+        ))
+        .unwrap();
+    let r_held = cli
+        .lock_acquire(rlk.object_id, "r-a", LockMode::Reentrant, 60_000, 0)
+        .unwrap();
+    let r_err = cli
+        .lock_acquire(rlk.object_id, "r-b", LockMode::Reentrant, 60_000, 30)
+        .unwrap_err();
+    assert_eq!(r_err.status_code(), StatusCode::LockContended);
+    assert!(!r_err.outcome_unknown());
+    assert!(matches!(
+        r_err,
+        DataError::LockContended { current_token, .. } if current_token == r_held.fencing_token
+    ));
+
+    let rw = cli
+        .create_or_open(&CreateOrOpenReq::named(
+            ObjectKind::RWLock,
+            "raft-lock",
+            "rw",
+        ))
+        .unwrap();
+    let rw_held = cli
+        .lock_acquire(rw.object_id, "reader-a", LockMode::Shared, 60_000, 0)
+        .unwrap();
+    let rw_err = cli
+        .lock_acquire(rw.object_id, "writer-b", LockMode::Exclusive, 60_000, 30)
+        .unwrap_err();
+    assert_eq!(rw_err.status_code(), StatusCode::LockContended);
+    assert!(!rw_err.outcome_unknown());
+    assert!(matches!(
+        rw_err,
+        DataError::LockContended { current_token, .. } if current_token == rw_held.fencing_token
+    ));
+
+    // Release Lock so it is uncontended before forcing a proposal timeout.
+    cli.lock_release(lk.object_id, "holder-a", held.fencing_token)
+        .unwrap();
+
+    // 2. Kill both followers so the leader loses quorum while still believing it leads
+    //    (check_quorum_timeout_ms = 10s >> default_timeout = 1s). An uncontended LockAcquire
+    //    now proposes to Raft and times out -> MUST return ambiguous status 16 (Timeout).
+    let followers: Vec<NodeId> = cluster
+        .replicas
+        .keys()
+        .copied()
+        .filter(|&id| id != leader_id)
+        .collect();
+    assert_eq!(followers.len(), 2);
+    for fid in followers {
+        cluster.kill_node(fid);
+    }
+
+    let prop_err = cli
+        .lock_acquire(lk.object_id, "holder-c", LockMode::Exclusive, 60_000, 0)
+        .unwrap_err();
+    assert_eq!(
+        prop_err.status_code(),
+        StatusCode::Timeout,
+        "expected status 16 (Timeout) on Raft proposal timeout, got {prop_err:?}"
+    );
+    assert!(prop_err.outcome_unknown());
+
+    let (raw_to_hdr, _) = send_raw_lock_acquire(
+        &mut cli,
+        lk.object_id,
+        "holder-d",
+        LockMode::Exclusive,
+        60_000,
+        0,
+    );
+    assert_eq!(
+        raw_to_hdr.status,
+        StatusCode::Timeout as u16,
+        "expected raw status 16 (Timeout) on Raft proposal timeout"
+    );
+}

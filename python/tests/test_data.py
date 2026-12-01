@@ -1128,7 +1128,7 @@ class _MockRvdtServer:
                         w.write_u32(granted.depth)
                         return int(StatusCode.OK), w.to_bytes()
 
-                    if wait_ms == 0:
+                    if wait_ms == 0 or time.monotonic() >= deadline:
                         cur_tok = (
                             ls.exclusive.fencing_token
                             if ls.exclusive is not None
@@ -1145,8 +1145,8 @@ class _MockRvdtServer:
                         w.write_str("lock is held by another holder")
                         return int(StatusCode.LOCK_CONTENDED), w.to_bytes()
 
-                    if time.monotonic() >= deadline or self._stop.is_set():
-                        return self._err_str(StatusCode.TIMEOUT, "timed out waiting for lock")
+                    if self._stop.is_set():
+                        return self._err_str(StatusCode.DRAINING, "server is shutting down")
                     self._cond.wait(timeout=min(0.05, max(0.005, deadline - time.monotonic())))
 
             if opcode == Opcode.LOCK_RELEASE:
@@ -1898,6 +1898,209 @@ class TestDataPrimitives(unittest.TestCase):
             s2.release()
         finally:
             s1.delete()
+
+    def test_lock_wait_expiry_status_and_sdk_behavior(self) -> None:
+        # A wait that runs out is status 7 on the wire and LockContendedError, never a
+        # TimeoutError, from DataClient.lock_acquire(wait_ms=) and from acquire(timeout=) alike.
+        def assert_not_acquired(acquire: Any, holder_token: int | None) -> None:
+            with self.assertRaises(rvisor.LockContendedError) as cm:
+                acquire(timeout=0.04)
+            self.assertNotIsInstance(cm.exception, rvisor.TimeoutError)
+            self.assertEqual(cm.exception.status_code, int(StatusCode.LOCK_CONTENDED))
+            self.assertEqual(cm.exception.current_token, holder_token)
+            self.assertGreater(cm.exception.expires_at_ms, 0)
+
+        lk1 = rvisor.Lock("wait-status-lk", ttl=5.0)
+        lk2 = rvisor.Lock("wait-status-lk", ttl=5.0)
+        rl1 = rvisor.RLock("wait-status-rlk", ttl=5.0)
+        rl2 = rvisor.RLock("wait-status-rlk", ttl=5.0)
+        rw = rvisor.RWLock("wait-status-rw", ttl=5.0)
+        try:
+            with lk1:
+                t1 = lk1.fencing_token
+                assert t1 is not None
+                with self.assertRaises(rvisor.LockContendedError) as raw_cm:
+                    lk2._client.lock_acquire(
+                        lk2.object_id,
+                        lk2.holder_id,
+                        LockMode.EXCLUSIVE,
+                        ttl_ms=5_000,
+                        wait_ms=25,
+                    )
+                self.assertEqual(raw_cm.exception.status_code, int(StatusCode.LOCK_CONTENDED))
+                self.assertEqual(raw_cm.exception.current_token, t1)
+                self.assertGreater(raw_cm.exception.expires_at_ms, 0)
+
+                with self.assertRaises(rvisor.LockContendedError):
+                    lk2.acquire(timeout=0)
+                assert_not_acquired(lk2.acquire, t1)
+                self.assertIsNone(lk2.try_acquire())
+
+            with rl1:
+                rt1 = rl1.fencing_token
+                assert rt1 is not None
+                with self.assertRaises(rvisor.LockContendedError) as r_raw:
+                    rl2._client.lock_acquire(
+                        rl2.object_id,
+                        rl2.holder_id,
+                        LockMode.REENTRANT,
+                        ttl_ms=5_000,
+                        wait_ms=25,
+                    )
+                self.assertEqual(r_raw.exception.status_code, int(StatusCode.LOCK_CONTENDED))
+                self.assertEqual(r_raw.exception.current_token, rt1)
+                assert_not_acquired(rl2.acquire, rt1)
+
+            with rw.read_lock() as rh:
+                with self.assertRaises(rvisor.LockContendedError) as rw_raw:
+                    rw._client.lock_acquire(
+                        rw.object_id,
+                        "raw-writer",
+                        LockMode.EXCLUSIVE,
+                        ttl_ms=5_000,
+                        wait_ms=25,
+                    )
+                self.assertEqual(rw_raw.exception.status_code, int(StatusCode.LOCK_CONTENDED))
+                self.assertEqual(rw_raw.exception.current_token, rh.fencing_token)
+                assert_not_acquired(rw.acquire_write, rh.fencing_token)
+                self.assertIsNone(rw.try_acquire_write())
+
+            with rw.write_lock() as wh:
+                with self.assertRaises(rvisor.LockContendedError) as rw_read_raw:
+                    rw._client.lock_acquire(
+                        rw.object_id,
+                        "raw-reader",
+                        LockMode.SHARED,
+                        ttl_ms=5_000,
+                        wait_ms=25,
+                    )
+                self.assertEqual(rw_read_raw.exception.status_code, int(StatusCode.LOCK_CONTENDED))
+                self.assertEqual(rw_read_raw.exception.current_token, wh.fencing_token)
+                assert_not_acquired(rw.acquire_read, wh.fencing_token)
+                self.assertIsNone(rw.try_acquire_read())
+
+            # Ambiguous status-16 DataTimeoutError (e.g., Raft proposal timeout) must NEVER
+            # be retried by Lock.acquire(timeout=None) or swallowed by try_acquire().
+            calls = 0
+
+            def _raise_proposal_timeout(*args: Any, **kwargs: Any) -> Any:
+                nonlocal calls
+                calls += 1
+                raise rvisor.DataTimeoutError("raft proposal timed out")
+
+            self.assertIs(lk2._client, rw._client)
+            orig_acquire = lk2._client.lock_acquire
+            lk2._client.lock_acquire = _raise_proposal_timeout  # type: ignore[method-assign]
+            try:
+                # The bounded ones first: a loop that retried would then fail here, not hang.
+                attempts: list[Any] = [
+                    lambda: lk2.acquire(timeout=0.5),
+                    lambda: rw.acquire_read(timeout=0.5),
+                    lambda: lk2.acquire(timeout=None),
+                    lk2.try_acquire,
+                    lambda: rw.acquire_write(timeout=None),
+                    rw.try_acquire_read,
+                    rw.try_acquire_write,
+                ]
+                for n, attempt in enumerate(attempts, start=1):
+                    with self.assertRaises(rvisor.DataTimeoutError):
+                        attempt()
+                    self.assertEqual(calls, n)
+
+                # A server that answers LockContended before the wait is over: the caller
+                # still waits out its timeout, without a busy loop.
+                calls = 0
+
+                def _contended_at_once(*args: Any, **kwargs: Any) -> Any:
+                    nonlocal calls
+                    calls += 1
+                    raise rvisor.LockContendedError(7, 0, "held")
+
+                lk2._client.lock_acquire = _contended_at_once  # type: ignore[method-assign]
+                t0 = time.monotonic()
+                with self.assertRaises(rvisor.LockContendedError):
+                    lk2.acquire(timeout=0.03)
+                self.assertGreaterEqual(time.monotonic() - t0, 0.03)
+                self.assertTrue(2 <= calls <= 12, msg=f"calls={calls}")
+            finally:
+                lk2._client.lock_acquire = orig_acquire  # type: ignore[method-assign]
+        finally:
+            lk1.delete()
+            rl1.delete()
+            rw.delete()
+
+    def test_rlock_holder_drains_a_grant_it_has_no_handle_for(self) -> None:
+        # What `Lock.acquire` tells a caller to do after an unknown outcome on an `RLock`:
+        # the grant below stands for one made by a call that raised `DataTimeoutError`.
+        rl = rvisor.RLock("unknown-grant-rlk", ttl=5.0)
+        try:
+            rl._client.lock_acquire(
+                rl.object_id, rl.holder_id, LockMode.REENTRANT, ttl_ms=5_000, wait_ms=0
+            )
+            handle = rl.acquire(timeout=0)
+            self.assertEqual(handle.reentrant_depth, 2)
+            self.assertEqual(handle.release(), 1)
+            with self.assertRaises(rvisor.LockNotHeldError):
+                handle.release()
+            self.assertEqual(rl.release(), 0)
+            other = rvisor.RLock("unknown-grant-rlk", ttl=5.0)
+            with other.acquire(timeout=0):
+                pass
+        finally:
+            rl.delete()
+
+    def test_lock_acquire_wait_stays_within_its_deadline_and_tries_at_least_once(self) -> None:
+        import types
+        from unittest import mock
+
+        import rvisor.data as data_mod
+
+        class _Clock:
+            def __init__(self, jump: float) -> None:
+                self.now, self.jump = 0.0, jump
+
+            def monotonic(self) -> float:
+                now = self.now
+                self.now, self.jump = self.now + self.jump, 0.0
+                return now
+
+            def sleep(self, seconds: float) -> None:
+                assert seconds > 0.0, seconds
+                self.now += seconds
+
+        class _Held:
+            """A held lock: answers after `wait_ms`, or after 1 ms when it does not honour the wait."""
+
+            def __init__(self, clock: _Clock, honours_wait: bool) -> None:
+                self.clock, self.honours_wait = clock, honours_wait
+                self.calls: list[tuple[float, int]] = []
+
+            def lock_acquire(self, *args: Any, wait_ms: int, **kwargs: Any) -> Any:
+                self.calls.append((round(self.clock.now, 6), wait_ms))
+                self.clock.now += wait_ms / 1000.0 if self.honours_wait else 0.001
+                raise rvisor.LockContendedError(7, 0, "held")
+
+        # timeout, how far the clock jumps between setting the deadline and the first attempt,
+        # whether the service honours the wait, and the attempts expected as (start, wait_ms).
+        for timeout, jump, honours_wait, calls in (
+            (0.010, 0.0, False, [(0.0, 10), (0.006, 4)]),
+            (0.010, 1.0, False, [(1.0, 0)]),
+            (60.002, 0.0, True, [(0.0, 60_000)]),
+            (120.0, 0.0, True, [(0.0, 60_000), (60.005, 59_995)]),
+        ):
+            clock = _Clock(jump)
+            client = _Held(clock, honours_wait)
+            fake = types.SimpleNamespace(
+                **{**vars(time), "monotonic": clock.monotonic, "sleep": clock.sleep}
+            )
+            with mock.patch.object(data_mod, "time", fake):
+                with self.assertRaises(rvisor.LockContendedError):
+                    data_mod._acquire_with_timeout(
+                        client, 1, "h", LockMode.EXCLUSIVE, 1_000, timeout  # type: ignore[arg-type]
+                    )
+            self.assertEqual(client.calls, calls, msg=f"timeout={timeout} jump={jump}")
+            if not jump:
+                self.assertLessEqual(clock.now, timeout + 1e-9)
 
     def test_future_sync_asyncio_serialize_pickle_error_and_fanout(self) -> None:
         handle, control = rvisor.Future()

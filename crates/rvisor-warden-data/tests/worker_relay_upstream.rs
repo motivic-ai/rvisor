@@ -865,6 +865,35 @@ fn worker_relay_hybrid_local_shm_and_upstream_mtls_raft() {
         "LeaseGuardian must track lock acquired over WorkerRelayDataFile upstream path"
     );
 
+    // Waiting LockAcquire that expires while held MUST forward status 7 (LockContended) unchanged
+    // through WorkerRelayDataFile -> WorkerDataDaemon -> SocketDataUpstreamRelay -> Raft without
+    // retrying or modifying LeaseGuardian's tracked lease for holder-a.
+    let (st_wait, wait_body) = sbx_a.call(
+        fd_a,
+        Opcode::LockAcquire,
+        0,
+        310,
+        &encode_lock_acquire(
+            lock_a.object_id,
+            "holder-waiter",
+            LockMode::Exclusive,
+            10_000,
+            25,
+        ),
+    );
+    assert_eq!(
+        st_wait,
+        StatusCode::LockContended,
+        "expected LockContended (7) forwarded unchanged on wait expiry"
+    );
+    let wait_cur_tok = u64::from_le_bytes(wait_body[0..8].try_into().unwrap());
+    assert_eq!(wait_cur_tok, token);
+    assert_eq!(
+        guardian_a.held_leases().len(),
+        1,
+        "LeaseGuardian must not record or drop leases on wait-expired LockContended"
+    );
+
     let (st, body) = sbx_a.call(
         fd_a,
         Opcode::LockRenew,

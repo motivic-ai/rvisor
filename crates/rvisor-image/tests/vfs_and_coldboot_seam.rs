@@ -83,6 +83,7 @@ fn dyn_blob_store_cold_boot_image_reader_and_pager_extent_faulting() {
         argv: vec!["/bin/guest".into(), "--arg".into()],
         env: vec!["FOO=bar".into()],
         tty: false,
+        options: Default::default(),
     };
     let (spec_id, _) = dyn_store.put_cold_boot_spec(&spec).unwrap();
     let loaded_spec = dyn_ref.get_cold_boot_spec(&spec_id).unwrap();
@@ -95,6 +96,7 @@ fn dyn_blob_store_cold_boot_image_reader_and_pager_extent_faulting() {
         argv: vec!["/init".into()],
         env: vec![],
         tty: false,
+        options: Default::default(),
     };
     let (raw_spec_id, _) = dyn_ref.put_cold_boot_spec(&raw_spec).unwrap();
     assert_eq!(

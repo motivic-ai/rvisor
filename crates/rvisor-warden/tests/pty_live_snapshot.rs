@@ -118,6 +118,7 @@ fn put_guest_spec(blob_dir: &Path, subcmd: &str, tty: bool) -> BlobId {
             argv: vec!["pty_snapshot_guest".into(), subcmd.into()],
             env: vec![],
             tty,
+            options: Default::default(),
         })
         .expect("store cold boot spec");
     spec

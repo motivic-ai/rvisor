@@ -330,6 +330,7 @@ impl BareRaftStack {
                 argv,
                 env: Vec::new(),
                 tty: false,
+                options: Default::default(),
             })
             .expect("put cold boot spec")
             .0

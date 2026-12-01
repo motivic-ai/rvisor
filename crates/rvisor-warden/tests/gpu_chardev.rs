@@ -541,6 +541,7 @@ fn control_socket_boots_refuses_snapshot_and_terminates_a_gpu_sandbox() {
             argv: vec!["/gpu_probe".into(), "nvidia-hold".into()],
             env: vec![],
             tty: false,
+            options: Default::default(),
         })
         .unwrap();
     let gpu = nvidia_gpu(3);

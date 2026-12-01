@@ -749,6 +749,7 @@ fn cold_boot_spec_malformed_inputs_rejected_cleanly() {
         argv: vec![],
         env: vec![],
         tty: false,
+        options: Default::default(),
     };
     assert!(bad_spec_zero.encode().is_err());
 
@@ -757,6 +758,7 @@ fn cold_boot_spec_malformed_inputs_rejected_cleanly() {
         argv: vec![],
         env: vec![],
         tty: false,
+        options: Default::default(),
     };
     assert!(bad_spec_tag.encode().is_err());
 
@@ -767,6 +769,7 @@ fn cold_boot_spec_malformed_inputs_rejected_cleanly() {
         argv: vec!["/init".into(), "arg1".into()],
         env: vec!["K=V".into()],
         tty: false,
+        options: Default::default(),
     };
     let env = spec.to_envelope().unwrap();
     let encoded = env.encode().unwrap();
@@ -781,10 +784,10 @@ fn cold_boot_spec_malformed_inputs_rejected_cleanly() {
 
     // Unsupported spec_version rejected.
     let mut bad_ver = env.clone();
-    bad_ver.payload[0..2].copy_from_slice(&3u16.to_le_bytes());
+    bad_ver.payload[0..2].copy_from_slice(&4u16.to_le_bytes());
     assert!(matches!(
         ColdBootSpec::from_envelope(&bad_ver),
-        Err(BlobError::UnsupportedVersion { version: 3, .. })
+        Err(BlobError::UnsupportedVersion { version: 4, .. })
     ));
 
     // Out-of-bounds image_ref_index rejected.

@@ -328,6 +328,7 @@ fn run_fixture_cold_boot_and_sigterm(fixture_name: &str, platform_override: Opti
         argv: vec![fixture_name.to_owned()],
         env: vec![],
         tty: false,
+        options: Default::default(),
     };
     let (spec_blob, _) = store
         .put_cold_boot_spec(&spec)

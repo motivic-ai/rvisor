@@ -12,14 +12,8 @@ use crate::{ENVELOPE_MAGIC, ENVELOPE_VERSION, MIN_ENVELOPE_VERSION};
 /// Fixed binary header size of an [`IndexEnvelope`] (`magic + version + kind + ref_count + flags`).
 pub const ENVELOPE_HEADER_LEN: usize = 16;
 
-/// Payload version of a [`ColdBootSpec`] with no flag set.
-pub const COLD_BOOT_SPEC_VERSION: u16 = 1;
-
-/// Payload version of a [`ColdBootSpec`] with a trailing non-zero `flags: u32`.
-pub const COLD_BOOT_SPEC_VERSION_FLAGS: u16 = 2;
-
-/// Payload version of a [`ColdBootSpec`] carrying [`ColdBootOptions`].
-pub const COLD_BOOT_SPEC_VERSION_OPTIONS: u16 = 3;
+/// The one payload version of a [`ColdBootSpec`]. Any other version is refused.
+pub const COLD_BOOT_SPEC_VERSION: u16 = 3;
 
 /// Maximum byte length of a [`ColdBootOptions`] path (`cwd` or volume mount path).
 pub const MAX_SPEC_PATH_BYTES: usize = 4096;
@@ -35,7 +29,7 @@ pub const MAX_SPEC_VOLUME_MOUNTS: usize = 16;
 
 const SPEC_FLAG_TTY: u32 = 1;
 const SPEC_FLAG_EXPORT_ROOT: u32 = 1 << 1;
-const SPEC_FLAGS_V3_MASK: u32 = SPEC_FLAG_TTY | SPEC_FLAG_EXPORT_ROOT;
+const SPEC_FLAGS_MASK: u32 = SPEC_FLAG_TTY | SPEC_FLAG_EXPORT_ROOT;
 
 const MOUNT_FLAG_READ_ONLY: u32 = 1;
 
@@ -43,12 +37,6 @@ const SECTION_TAG_CWD: u16 = 1;
 const SECTION_TAG_USER: u16 = 2;
 const SECTION_TAG_NET_POLICY: u16 = 3;
 const SECTION_TAG_VOLUME_MOUNTS: u16 = 4;
-
-enum ColdBootSpecVersion {
-    V1,
-    V2,
-    V3,
-}
 
 /// Index-blob kind encoded in an [`IndexEnvelope`] header.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
@@ -239,7 +227,10 @@ fn parse_header_and_refs(bytes: &[u8]) -> Result<(u16, IndexKind, Vec<BlobId>, u
     Ok((version, kind, refs, payload_offset))
 }
 
-/// Optional cold-boot sandbox settings encoded in a version-3 [`ColdBootSpec`] payload.
+/// Optional cold-boot sandbox settings of a [`ColdBootSpec`].
+///
+/// A consumer that cannot apply an option that is set refuses the spec, naming it with
+/// [`ColdBootOptions::set_names`]; it never ignores one.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct ColdBootOptions {
     /// Guest working directory of the entry program (absolute path).
@@ -271,32 +262,46 @@ pub struct VolumeMountSpec {
 }
 
 impl ColdBootOptions {
-    /// Returns `true` when every option is unset (canonical encoding uses payload version 1 or 2).
+    /// Returns `true` when every option is unset.
     pub fn is_default(&self) -> bool {
-        self.cwd.is_none()
-            && self.user.is_none()
-            && !self.export_root
-            && self.net_policy.is_none()
-            && self.volume_mounts.is_empty()
+        self.set_names().is_empty()
+    }
+
+    /// Names of the options that are set, for the refusal of a consumer that cannot apply them.
+    pub fn set_names(&self) -> Vec<&'static str> {
+        let Self {
+            cwd,
+            user,
+            export_root,
+            net_policy,
+            volume_mounts,
+        } = self;
+        [
+            (cwd.is_some(), "cwd"),
+            (user.is_some(), "user"),
+            (*export_root, "export_root"),
+            (net_policy.is_some(), "net_policy"),
+            (!volume_mounts.is_empty(), "volume_mounts"),
+        ]
+        .into_iter()
+        .filter_map(|(set, name)| set.then_some(name))
+        .collect()
     }
 }
 
 /// Cold-boot sandbox specification stored as an [`IndexKind::Spec`] index blob.
 ///
-/// The referenced `image` [`BlobId`] is placed in `refs[0]` of the enclosing [`IndexEnvelope`]
-/// so garbage collection and replication discover the image reference without parsing the
-/// payload.
+/// The referenced `image` [`BlobId`] is the only entry in `refs` of the enclosing
+/// [`IndexEnvelope`], so garbage collection and replication discover the image reference without
+/// parsing the payload; `image_ref_index` is always 0.
 ///
-/// Payload (little-endian): `version: u16`, `image_ref_index: u32`, `argv` and `env` as
-/// `count: u32` then `len: u32` + UTF-8 bytes per string. With default [`ColdBootOptions`], a
-/// spec with no flag set is version [`COLD_BOOT_SPEC_VERSION`] and ends there; a spec with
-/// `tty` set is version [`COLD_BOOT_SPEC_VERSION_FLAGS`] and ends with `flags: u32` (bit 0:
-/// `tty`). When any [`ColdBootOptions`] field is set, version [`COLD_BOOT_SPEC_VERSION_OPTIONS`]
-/// appends `flags: u32` (bit 0: `tty`, bit 1: `export_root`), `section_count: u16`, and strictly
-/// ascending `(tag: u16, len: u32, body)` sections (`1`: `cwd`, `2`: `user`, `3`: `net_policy`,
-/// `4`: `volume_mounts`, whose body is `count: u16` followed per mount by `volume_id: u64`,
-/// `flags: u32` with bit 0 `read_only`, `path_len: u16`, and UTF-8 path bytes). Each
-/// `(ColdBootSpec, ColdBootOptions)` pair has exactly one encoding.
+/// Payload (little-endian): `version: u16` ([`COLD_BOOT_SPEC_VERSION`]), `image_ref_index: u32`,
+/// `argv` and `env` as `count: u32` then `len: u32` + UTF-8 bytes per string, `flags: u32`
+/// (bit 0: `tty`, bit 1: `export_root`), `section_count: u16`, and strictly ascending
+/// `(tag: u16, len: u32, body)` sections, one per option that is set (`1`: `cwd`, `2`: `user`,
+/// `3`: `net_policy`, `4`: `volume_mounts`, whose body is `count: u16` followed per mount by
+/// `volume_id: u64`, `flags: u32` with bit 0 `read_only`, `path_len: u16`, and UTF-8 path
+/// bytes). Each spec has exactly one encoding.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ColdBootSpec {
     pub image: BlobId,
@@ -304,48 +309,15 @@ pub struct ColdBootSpec {
     pub env: Vec<String>,
     /// The guest's fds 0, 1 and 2 are a terminal.
     pub tty: bool,
+    pub options: ColdBootOptions,
 }
 
 impl ColdBootSpec {
     /// Wrap this spec into an [`IndexEnvelope`] of kind [`IndexKind::Spec`] with `self.image`
     /// stored at `refs[0]`.
     pub fn to_envelope(&self) -> Result<IndexEnvelope, BlobError> {
-        validate_ref_id(&self.image)?;
-
-        let flags = if self.tty { SPEC_FLAG_TTY } else { 0 };
-        let version = if flags == 0 {
-            COLD_BOOT_SPEC_VERSION
-        } else {
-            COLD_BOOT_SPEC_VERSION_FLAGS
-        };
-        let mut payload = Vec::new();
-        payload.extend_from_slice(&version.to_le_bytes());
-        payload.extend_from_slice(&0u32.to_le_bytes()); // image_ref_index = 0
-        encode_string_list(&mut payload, &self.argv)?;
-        encode_string_list(&mut payload, &self.env)?;
-        if flags != 0 {
-            payload.extend_from_slice(&flags.to_le_bytes());
-        }
-
-        Ok(IndexEnvelope::new(
-            IndexKind::Spec,
-            vec![self.image],
-            payload,
-        ))
-    }
-
-    /// Wrap this spec and its [`ColdBootOptions`] into an [`IndexEnvelope`] of kind
-    /// [`IndexKind::Spec`] with `self.image` stored at `refs[0]`.
-    ///
-    /// Default options encode identically to [`ColdBootSpec::to_envelope`] (version 1 or 2).
-    pub fn to_envelope_with_options(
-        &self,
-        options: &ColdBootOptions,
-    ) -> Result<IndexEnvelope, BlobError> {
+        let options = &self.options;
         validate_options(options)?;
-        if options.is_default() {
-            return self.to_envelope();
-        }
         validate_ref_id(&self.image)?;
 
         let mut flags = if self.tty { SPEC_FLAG_TTY } else { 0 };
@@ -358,7 +330,7 @@ impl ColdBootSpec {
             + u16::from(!options.volume_mounts.is_empty());
 
         let mut payload = Vec::new();
-        payload.extend_from_slice(&COLD_BOOT_SPEC_VERSION_OPTIONS.to_le_bytes());
+        payload.extend_from_slice(&COLD_BOOT_SPEC_VERSION.to_le_bytes());
         payload.extend_from_slice(&0u32.to_le_bytes()); // image_ref_index = 0
         encode_string_list(&mut payload, &self.argv)?;
         encode_string_list(&mut payload, &self.env)?;
@@ -387,26 +359,8 @@ impl ColdBootSpec {
     }
 
     /// Decode a [`ColdBootSpec`] from an [`IndexEnvelope`], validating kind, version,
-    /// `image_ref_index`, UTF-8 strings, and absence of trailing bytes.
-    ///
-    /// Rejects payload version [`COLD_BOOT_SPEC_VERSION_OPTIONS`] (version 3) with
-    /// [`BlobError::UnsupportedVersion`] so callers that do not handle [`ColdBootOptions`] fail
-    /// closed; use [`ColdBootSpec::from_envelope_with_options`] to decode version-3 specs.
+    /// `image_ref_index`, UTF-8 strings, flags, sections, and absence of trailing bytes.
     pub fn from_envelope(env: &IndexEnvelope) -> Result<Self, BlobError> {
-        Self::decode_envelope(env, false).map(|(spec, _)| spec)
-    }
-
-    /// Decode a [`ColdBootSpec`] and its [`ColdBootOptions`] from an [`IndexEnvelope`].
-    pub fn from_envelope_with_options(
-        env: &IndexEnvelope,
-    ) -> Result<(Self, ColdBootOptions), BlobError> {
-        Self::decode_envelope(env, true)
-    }
-
-    fn decode_envelope(
-        env: &IndexEnvelope,
-        allow_options: bool,
-    ) -> Result<(Self, ColdBootOptions), BlobError> {
         if env.kind != IndexKind::Spec {
             return Err(BlobError::InvalidFormat(format!(
                 "expected IndexKind::Spec envelope, got {:?}",
@@ -422,54 +376,38 @@ impl ColdBootSpec {
             });
         }
 
-        let spec_version = match u16::from_le_bytes([payload[0], payload[1]]) {
-            COLD_BOOT_SPEC_VERSION => ColdBootSpecVersion::V1,
-            COLD_BOOT_SPEC_VERSION_FLAGS => ColdBootSpecVersion::V2,
-            COLD_BOOT_SPEC_VERSION_OPTIONS if allow_options => ColdBootSpecVersion::V3,
-            version => {
-                return Err(BlobError::UnsupportedVersion {
-                    kind: "cold_boot_spec",
-                    version,
-                });
-            }
-        };
+        let version = u16::from_le_bytes([payload[0], payload[1]]);
+        if version != COLD_BOOT_SPEC_VERSION {
+            return Err(BlobError::UnsupportedVersion {
+                kind: "cold_boot_spec",
+                version,
+            });
+        }
 
-        let image_ref_index =
-            u32::from_le_bytes(payload[2..6].try_into().expect("4 bytes")) as usize;
-        let image = *env.refs.get(image_ref_index).ok_or_else(|| {
-            BlobError::InvalidFormat(format!(
-                "cold_boot_spec image_ref_index {image_ref_index} out of bounds (refs.len() == {})",
+        let image_ref_index = u32::from_le_bytes(payload[2..6].try_into().expect("4 bytes"));
+        let [image] = env.refs[..] else {
+            return Err(BlobError::InvalidFormat(format!(
+                "cold_boot_spec has {} refs, expected the image alone",
                 env.refs.len()
-            ))
-        })?;
+            )));
+        };
+        if image_ref_index != 0 {
+            return Err(BlobError::InvalidFormat(format!(
+                "cold_boot_spec image_ref_index is {image_ref_index}, expected 0"
+            )));
+        }
         validate_ref_id(&image)?;
 
         let mut cursor = 6usize;
         let argv = decode_string_list(payload, &mut cursor, "argv")?;
         let env_vars = decode_string_list(payload, &mut cursor, "env")?;
-        let (flags, options) = match spec_version {
-            ColdBootSpecVersion::V1 => (0u32, ColdBootOptions::default()),
-            ColdBootSpecVersion::V2 => {
-                let flags = read_u32(payload, &mut cursor)?;
-                if flags == 0 || flags & !SPEC_FLAG_TTY != 0 {
-                    return Err(BlobError::InvalidFormat(format!(
-                        "cold_boot_spec version {COLD_BOOT_SPEC_VERSION_FLAGS} has flags {flags:#x}"
-                    )));
-                }
-                (flags, ColdBootOptions::default())
-            }
-            ColdBootSpecVersion::V3 => {
-                let flags = read_u32(payload, &mut cursor)?;
-                if flags & !SPEC_FLAGS_V3_MASK != 0 {
-                    return Err(BlobError::InvalidFormat(format!(
-                        "cold_boot_spec version {COLD_BOOT_SPEC_VERSION_OPTIONS} has flags {flags:#x}"
-                    )));
-                }
-                let export_root = flags & SPEC_FLAG_EXPORT_ROOT != 0;
-                let options = decode_options(payload, &mut cursor, export_root)?;
-                (flags, options)
-            }
-        };
+        let flags = read_u32(payload, &mut cursor)?;
+        if flags & !SPEC_FLAGS_MASK != 0 {
+            return Err(BlobError::InvalidFormat(format!(
+                "cold_boot_spec has unknown flags {flags:#x}"
+            )));
+        }
+        let options = decode_options(payload, &mut cursor, flags & SPEC_FLAG_EXPORT_ROOT != 0)?;
         if cursor != payload.len() {
             return Err(BlobError::InvalidFormat(format!(
                 "cold_boot_spec has {} trailing bytes",
@@ -478,15 +416,13 @@ impl ColdBootSpec {
         }
         validate_options(&options)?;
 
-        Ok((
-            Self {
-                image,
-                argv,
-                env: env_vars,
-                tty: flags & SPEC_FLAG_TTY != 0,
-            },
+        Ok(Self {
+            image,
+            argv,
+            env: env_vars,
+            tty: flags & SPEC_FLAG_TTY != 0,
             options,
-        ))
+        })
     }
 
     /// Encode this spec directly into its full [`IndexEnvelope`] wire bytes.
@@ -494,23 +430,10 @@ impl ColdBootSpec {
         self.to_envelope()?.encode()
     }
 
-    /// Encode this spec and its [`ColdBootOptions`] directly into full [`IndexEnvelope`] wire
-    /// bytes.
-    pub fn encode_with_options(&self, options: &ColdBootOptions) -> Result<Vec<u8>, BlobError> {
-        self.to_envelope_with_options(options)?.encode()
-    }
-
     /// Decode a [`ColdBootSpec`] directly from [`IndexEnvelope`] wire bytes.
     pub fn decode(bytes: &[u8]) -> Result<Self, BlobError> {
         let env = IndexEnvelope::decode(bytes)?;
         Self::from_envelope(&env)
-    }
-
-    /// Decode a [`ColdBootSpec`] and its [`ColdBootOptions`] directly from [`IndexEnvelope`]
-    /// wire bytes.
-    pub fn decode_with_options(bytes: &[u8]) -> Result<(Self, ColdBootOptions), BlobError> {
-        let env = IndexEnvelope::decode(bytes)?;
-        Self::from_envelope_with_options(&env)
     }
 }
 
@@ -634,11 +557,6 @@ fn decode_options(
     export_root: bool,
 ) -> Result<ColdBootOptions, BlobError> {
     let section_count = read_u16(payload, cursor)?;
-    if !export_root && section_count == 0 {
-        return Err(BlobError::InvalidFormat(
-            "cold_boot_spec version 3 has no options set".into(),
-        ));
-    }
 
     let mut options = ColdBootOptions {
         export_root,
@@ -794,7 +712,7 @@ fn decode_string_list(
     // Every encoded string consumes at least 4 bytes for its length prefix.
     if count > remaining / 4 {
         return Err(BlobError::BufferTooShort {
-            expected: *cursor + count.saturating_mul(4),
+            expected: cursor.saturating_add(count.saturating_mul(4)),
             actual: payload.len(),
         });
     }

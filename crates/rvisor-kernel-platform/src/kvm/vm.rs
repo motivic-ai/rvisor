@@ -14,11 +14,12 @@ use super::dirty_ring::DIRTY_RING_PREFERRED_BYTES;
 use super::guest_ram::{GuestRam, RamMapping};
 use super::sys::{
     EACCES, EINVAL, ENODEV, ENOENT, ENOSYS, ENXIO, EPERM, KVM_API_VERSION, KVM_CAP_DIRTY_LOG_RING,
-    KVM_CHECK_EXTENSION, KVM_CREATE_VCPU, KVM_CREATE_VM, KVM_ENABLE_CAP, KVM_GET_API_VERSION,
-    KVM_GET_VCPU_MMAP_SIZE, KVM_IOEVENTFD, KVM_IRQFD, KVM_MEM_READONLY, KVM_RUN_MIN_MMAP_SIZE,
-    KVM_RUN_OFF_EXIT_REASON, KVM_RUN_OFF_IMMEDIATE_EXIT, KVM_SET_USER_MEMORY_REGION, KvmEnableCap,
-    KvmIoeventfd, KvmIrqfd, KvmUserspaceMemoryRegion, MAP_FAILED, MAP_SHARED, PROT_READ,
-    PROT_WRITE, errno_to_platform_error, kvm_ioctl, last_errno, mmap, unmap_ram,
+    KVM_CAP_DIRTY_LOG_RING_ACQ_REL, KVM_CHECK_EXTENSION, KVM_CREATE_VCPU, KVM_CREATE_VM,
+    KVM_ENABLE_CAP, KVM_GET_API_VERSION, KVM_GET_VCPU_MMAP_SIZE, KVM_IOEVENTFD, KVM_IRQFD,
+    KVM_MEM_LOG_DIRTY_PAGES, KVM_MEM_READONLY, KVM_RUN_MIN_MMAP_SIZE, KVM_RUN_OFF_EXIT_REASON,
+    KVM_RUN_OFF_IMMEDIATE_EXIT, KVM_SET_USER_MEMORY_REGION, KvmEnableCap, KvmIoeventfd, KvmIrqfd,
+    KvmUserspaceMemoryRegion, MAP_FAILED, MAP_SHARED, PROT_READ, PROT_WRITE,
+    errno_to_platform_error, kvm_ioctl, last_errno, mmap, reset_dirty_rings, unmap_ram,
 };
 
 const O_RDWR: c_int = 2;
@@ -28,7 +29,39 @@ unsafe extern "C" {
     fn open(pathname: *const c_char, flags: c_int, ...) -> c_int;
 }
 
-pub(super) type RamSlots = Arc<Mutex<HashMap<u32, Arc<RamMapping>>>>;
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(super) enum DirtyTrackingState {
+    #[default]
+    Off,
+    On,
+    Failed,
+}
+
+impl DirtyTrackingState {
+    #[inline]
+    pub(super) fn slot_flags(self, read_only: bool) -> u32 {
+        let mut flags = if read_only { KVM_MEM_READONLY } else { 0 };
+        if self == Self::On && !read_only {
+            flags |= KVM_MEM_LOG_DIRTY_PAGES;
+        }
+        flags
+    }
+}
+
+pub(super) struct RamSlotEntry {
+    pub(super) mapping: Arc<RamMapping>,
+    pub(super) guest_addr: u64,
+    pub(super) read_only: bool,
+}
+
+#[derive(Default)]
+pub(super) struct RamSlotsState {
+    pub(super) slots: HashMap<u32, RamSlotEntry>,
+    pub(super) tracking: DirtyTrackingState,
+    pub(super) pending_reset: usize,
+}
+
+pub(super) type RamSlots = Arc<Mutex<RamSlotsState>>;
 
 /// The KVM system device (`/dev/kvm`), API version checked.
 pub struct Kvm {
@@ -82,7 +115,7 @@ impl Kvm {
         let fd = unsafe { OwnedFd::from_raw_fd(raw_vm as RawFd) };
         Ok(Vm {
             fd,
-            ram_slots: Arc::new(Mutex::new(HashMap::new())),
+            ram_slots: Arc::new(Mutex::new(RamSlotsState::default())),
         })
     }
 
@@ -102,6 +135,9 @@ impl Vm {
     ///
     /// KVM accepts a second call on a live slot only for the same mapping (a
     /// move or a flags change); a slot cannot be given different backing.
+    ///
+    /// `slot` must fit in `u16`; the upper 16 bits of KVM's slot field hold an
+    /// address-space id, which this interface does not use.
     pub fn set_ram(
         &self,
         slot: u32,
@@ -111,7 +147,8 @@ impl Vm {
     ) -> Result<(), PlatformError> {
         let page_size = crate::sys::host_page_size() as u64;
         let mem_size = ram.len();
-        if mem_size == 0
+        if slot > u16::MAX as u32
+            || mem_size == 0
             || !mem_size.is_multiple_of(page_size)
             || !guest_addr.is_multiple_of(page_size)
             || guest_addr.checked_add(mem_size).is_none()
@@ -119,13 +156,14 @@ impl Vm {
             return Err(PlatformError::InvalidArgument);
         }
 
-        let mut slots = self
+        let mut state = self
             .ram_slots
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let flags = state.tracking.slot_flags(read_only);
         let mem = KvmUserspaceMemoryRegion {
             slot,
-            flags: if read_only { KVM_MEM_READONLY } else { 0 },
+            flags,
             guest_phys_addr: guest_addr,
             memory_size: mem_size,
             userspace_addr: ram.userspace_addr(),
@@ -136,7 +174,14 @@ impl Vm {
             (&raw const mem) as c_long,
         )
         .map_err(errno_to_platform_error)?;
-        slots.insert(slot, ram.clone_mapping());
+        state.slots.insert(
+            slot,
+            RamSlotEntry {
+                mapping: ram.clone_mapping(),
+                guest_addr,
+                read_only,
+            },
+        );
         Ok(())
     }
 
@@ -195,31 +240,114 @@ impl Vm {
         Arc::clone(&self.ram_slots)
     }
 
-    /// Enable the per-vCPU dirty ring; returns the ring size in bytes, or `None` if unsupported or refused.
-    pub(super) fn enable_dirty_ring(&self, max_bytes: c_long) -> Option<usize> {
+    pub(super) fn lock_ram_slots(&self) -> std::sync::MutexGuard<'_, RamSlotsState> {
+        self.ram_slots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub(super) fn contains_ram_range(&self, guest_addr: u64, len: u64) -> bool {
+        if len == 0 {
+            return false;
+        }
+        let Some(end) = guest_addr.checked_add(len) else {
+            return false;
+        };
+        let state = self.lock_ram_slots();
+        state.slots.values().any(|entry| {
+            let Some(slot_end) = entry.guest_addr.checked_add(entry.mapping.len()) else {
+                return false;
+            };
+            guest_addr >= entry.guest_addr && end <= slot_end
+        })
+    }
+
+    pub(super) fn set_slot_dirty_logging(
+        &self,
+        slot: u32,
+        entry: &RamSlotEntry,
+        enable: bool,
+    ) -> Result<(), PlatformError> {
+        let mut flags = if entry.read_only { KVM_MEM_READONLY } else { 0 };
+        if enable && !entry.read_only {
+            flags |= KVM_MEM_LOG_DIRTY_PAGES;
+        }
+        let mem = KvmUserspaceMemoryRegion {
+            slot,
+            flags,
+            guest_phys_addr: entry.guest_addr,
+            memory_size: entry.mapping.len(),
+            userspace_addr: entry.mapping.userspace_addr(),
+        };
+        kvm_ioctl(
+            self.fd.as_raw_fd(),
+            KVM_SET_USER_MEMORY_REGION,
+            (&raw const mem) as c_long,
+        )
+        .map_err(errno_to_platform_error)?;
+        Ok(())
+    }
+
+    // The signal mask `reset_dirty_rings` holds does not stop signal-mode task
+    // work (an io_uring owned by the calling thread, for one); the caller's
+    // count check catches most such early stops, not one after the last entry
+    // was counted.
+    pub(super) fn reset_dirty_rings(&self) -> Result<usize, PlatformError> {
+        reset_dirty_rings(self.fd.as_raw_fd()).map_err(errno_to_platform_error)
+    }
+
+    /// Enables VM capability `cap` via `KVM_ENABLE_CAP`.
+    #[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
+    pub(super) fn enable_cap(&self, cap: u32, args: [u64; 4]) -> Result<(), PlatformError> {
+        let req = KvmEnableCap {
+            cap,
+            flags: 0,
+            args,
+            pad: [0; 64],
+        };
+        kvm_ioctl(
+            self.fd.as_raw_fd(),
+            KVM_ENABLE_CAP,
+            (&raw const req) as c_long,
+        )
+        .map_err(errno_to_platform_error)?;
+        Ok(())
+    }
+
+    /// Enable the per-vCPU dirty ring; prefers `KVM_CAP_DIRTY_LOG_RING_ACQ_REL`
+    /// over `KVM_CAP_DIRTY_LOG_RING`, returning the ring size in bytes or `None`
+    /// if neither capability is supported or accepted.
+    pub(super) fn enable_dirty_ring(&self) -> Option<usize> {
         let page_size = crate::sys::host_page_size();
-        let candidate_bytes = usize::try_from(max_bytes)
-            .ok()
-            .filter(|&n| n >= page_size)
-            .map(|n| {
-                let capped = n.min(DIRTY_RING_PREFERRED_BYTES);
-                (1usize << capped.ilog2()).max(page_size)
-            });
-        candidate_bytes.and_then(|ring_bytes| {
+        for cap_id in [KVM_CAP_DIRTY_LOG_RING_ACQ_REL, KVM_CAP_DIRTY_LOG_RING] {
+            let max_bytes = self.check_extension(cap_id);
+            let Some(ring_bytes) = usize::try_from(max_bytes)
+                .ok()
+                .filter(|&n| n >= page_size)
+                .map(|n| {
+                    let capped = n.min(DIRTY_RING_PREFERRED_BYTES);
+                    (1usize << capped.ilog2()).max(page_size)
+                })
+            else {
+                continue;
+            };
             let cap = KvmEnableCap {
-                cap: KVM_CAP_DIRTY_LOG_RING as u32,
+                cap: cap_id as u32,
                 flags: 0,
                 args: [ring_bytes as u64, 0, 0, 0],
                 pad: [0; 64],
             };
-            kvm_ioctl(
+            if kvm_ioctl(
                 self.fd.as_raw_fd(),
                 KVM_ENABLE_CAP,
                 (&raw const cap) as c_long,
             )
-            .ok()
-            .map(|_| ring_bytes)
-        })
+            .is_ok()
+            {
+                return Some(ring_bytes);
+            }
+        }
+        None
     }
 
     pub(super) fn create_vcpu(&self, index: u32) -> Result<OwnedFd, i32> {
@@ -310,5 +438,21 @@ mod tests {
         ] {
             assert_eq!(RunPage::map(-1, invalid).err(), Some(EINVAL));
         }
+    }
+
+    #[test]
+    fn dirty_tracking_state_slot_flags() {
+        assert_eq!(DirtyTrackingState::Off.slot_flags(false), 0);
+        assert_eq!(DirtyTrackingState::Off.slot_flags(true), KVM_MEM_READONLY);
+        assert_eq!(
+            DirtyTrackingState::On.slot_flags(false),
+            KVM_MEM_LOG_DIRTY_PAGES
+        );
+        assert_eq!(DirtyTrackingState::On.slot_flags(true), KVM_MEM_READONLY);
+        assert_eq!(DirtyTrackingState::Failed.slot_flags(false), 0);
+        assert_eq!(
+            DirtyTrackingState::Failed.slot_flags(true),
+            KVM_MEM_READONLY
+        );
     }
 }
