@@ -482,9 +482,7 @@ fn drain_console(
         if let Some(bytes) = buf.get(..n) {
             output.push(bytes);
         }
-        if transport.is_active() && transport.host_event(mem, irq) {
-            more = true;
-        }
+        more = transport.is_active() && transport.host_event(mem, irq);
     }
     more || handle.output_len() > 0
 }

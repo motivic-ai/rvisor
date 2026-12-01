@@ -355,6 +355,10 @@ impl MmioTransport {
     /// Control registers below `0x100` are 32 bits wide; writes of any other width, writes to
     /// unassigned or read-only offsets, and writes outside the valid state machine are ignored or
     /// transition the device to [`STATUS_FAILED`].
+    ///
+    /// A write to [`REG_QUEUE_NOTIFY`] services the queue once and drops what
+    /// [`Self::notify_queue`] returns: a caller that must finish work left over a device's
+    /// budget calls `notify_queue` itself.
     pub fn write(&mut self, offset: u64, data: &[u8], mem: &GuestMemory, irq: &dyn Interrupt) {
         if let Some(cfg_off) = offset.checked_sub(REG_CONFIG) {
             if !self.is_halted() && !data.is_empty() {
