@@ -24,5 +24,10 @@ tar -xzf fio.tar.gz
 cd fio-fio-3.39
 ./configure --build-static --disable-native --disable-numa --disable-rdma --disable-rados --disable-rbd --disable-http --disable-shm --disable-lex --disable-pmem --disable-xnvme --disable-isal --disable-libblkio
 make -j"${JOBS:-4}" fio
+strip -o "$out/fio-stock" fio
+# Select fio's upstream select(2) helper-timer path on every backend. The
+# Linux compile-time timerfd probe reflects the build host, not the guest.
+sed -i '/^#define CONFIG_HAVE_TIMERFD_CREATE$/d' config-host.h
+make -j"${JOBS:-4}" fio
 strip -o "$out/fio" fio
-(cd "$out" && sha256sum 7zzs fio stream io-check)
+(cd "$out" && sha256sum 7zzs fio fio-stock stream io-check)

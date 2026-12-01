@@ -30,6 +30,7 @@ def workloads():
                       '--group_reporting', '--eta=never', '--output-format=json']
         if name == 'fio_random':
             jobs[name].append('--fdatasync=64')
+    jobs['fio_stock'] = ['fio-stock', *[a.replace('64m', '4m').replace('fio_seq', 'fio_stock') for a in jobs['fio_seq'][1:]]]
     return jobs
 
 
@@ -51,7 +52,7 @@ def metrics(name, output):
     if name.startswith('fio_'):
         # Warnings preceding fio's JSON are retained with the raw output.
         r = json.loads(output[output.index('{'):]); j, = r['jobs']
-        n = (16 if name == 'fio_random' else 64) * 2**20
+        n = {'fio_random': 16, 'fio_stock': 4}.get(name, 64) * 2**20
         if j['error'] or any(j[op]['io_bytes'] != n for op in ('read', 'write')):
             raise ValueError('fio reported an error or incomplete verified byte counts')
         return {op + '_' + metric: j[op][key] / divisor for op in ('write', 'read')
@@ -74,7 +75,7 @@ class Guest:
         else:
             import modal
             self.box = modal.Sandbox.create('/bin/sleep', '3600', app=modal.App.lookup(args.modal_app),
-                image=modal.Image.from_registry(args.modal_image), cpu=1, memory=args.memory, timeout=3600)
+                image=modal.Image.from_registry(args.modal_image), cpu=(1, 1), memory=(args.memory, args.memory), timeout=3600)
 
     def command(self, argv, cwd):
         result = self.box.exec(*argv, workdir=cwd, timeout=self.timeout)
@@ -110,7 +111,7 @@ def host_call(args, platform, argv):
     if platform == 'runsc':
         bits = ['sudo', '-n', *bits]
     cmd = ['ssh', '-T', '--', args.host, shlex.join(bits)] if args.host else bits
-    config = dict(root=args.host_root, platform=platform, argv=argv, timeout=args.timeout)
+    config = dict(root=args.host_root, platform=platform, argv=argv, timeout=args.timeout, memory=args.memory)
     response = subprocess.run(cmd, input=json.dumps(config), text=True, capture_output=True, timeout=args.timeout+20)
     if response.returncode:
         raise ValueError(response.stderr[-800:])
@@ -147,6 +148,8 @@ def main():
                 box = Guest(args, name)
                 cleanup.callback(box.close)
                 box.bootstrap(packed)
+                limits = box.command([GUEST_PYTHON, '-c', "from pathlib import Path;import json;root=Path('/sys/fs/cgroup');print(json.dumps({n:(root/n).read_text().strip() if (root/n).exists() else None for n in ('cpu.max','memory.max')}))"], box.work)
+                emit(dict(kind='guest', platform=name, exposed_cgroup=limits))
                 guests[name] = box
         for i in range(args.runs):
             order = args.platforms[i % len(args.platforms):] + args.platforms[:i % len(args.platforms)]

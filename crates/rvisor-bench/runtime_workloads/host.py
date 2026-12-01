@@ -34,8 +34,11 @@ def execute(config):
             (bundle / 'config.json').write_text(json.dumps(spec))
             cmd = [str(root / 'runtime/runsc'), '--root=' + str(work / 'state'), '--platform=systrap',
                    '--ignore-cgroups', '--network=none', '--overlay2=none', 'run', '--bundle', str(bundle), 'bench-' + uuid.uuid4().hex]
+        scope = ['systemd-run', '--scope', '--quiet', '-p', 'CPUQuota=100%', '-p', f'MemoryMax={config["memory"]}M']
+        if os.geteuid() != 0:
+            scope.append('--user')
         try:
-            proc = subprocess.run(cmd, cwd=work, text=True, errors='replace', capture_output=True, timeout=config['timeout'])
+            proc = subprocess.run([*scope, '--', *cmd], cwd=work, text=True, errors='replace', capture_output=True, timeout=config['timeout'])
             return {'exit_code': proc.returncode, 'stdout': proc.stdout, 'stderr': proc.stderr}
         except subprocess.TimeoutExpired as err:
             return {'exit_code': 124, 'stdout': '', 'stderr': f'host command exceeded {err.timeout}s'}
