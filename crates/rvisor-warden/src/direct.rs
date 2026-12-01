@@ -22,7 +22,9 @@ use crate::cgroup::HostCgroupBridge;
 use crate::cli::{BlobSource, DirectImageArgs, DirectRunArgs};
 use crate::error::WardenError;
 use crate::fs_mount::{RootSource, SandboxFsConfig};
-use crate::image::{ResolvedColdBoot, resolve_direct_elf, resolve_image_boot, resolve_rootfs_elf};
+use crate::image::{
+    ResolvedColdBoot, resolve_direct_elf, resolve_image_boot_with_cwd, resolve_rootfs_elf,
+};
 use crate::runtime::{RunningSandbox, SandboxCompletion, set_console_sink};
 use crate::services::NicSource;
 use crate::snapshot::connect_pager_blob_store;
@@ -305,29 +307,36 @@ where
         Some(_) => resolve_rootfs_elf(&args.elf_path, &args.guest_args),
         None => resolve_direct_elf(&args.elf_path, &args.guest_args)?,
     };
-    run_boot_with_launcher(boot, host_tty, launcher)
+    run_boot_with_launcher(boot, host_tty, None, launcher)
 }
 
 /// Boot the entry program of `args.image` with the image mounted as the guest's `/`.
 pub fn run_direct_image(args: &DirectImageArgs) -> Result<i32, WardenError> {
-    let store: Arc<dyn BlobStore> = match &args.blobs {
+    if let Some(ref path) = args.export_root {
+        crate::rootfs::remove_stale_export_file(path)?;
+    }
+    let base_store: Arc<dyn BlobStore> = match &args.blobs {
         BlobSource::Dir(dir) => Arc::new(LocalDirStore::open(dir)?),
         BlobSource::Pager { socket, job_id } => connect_pager_blob_store(*job_id, socket)?,
     };
+    let store = crate::rootfs::layer_export_store(base_store, args.export_blob_dir.as_deref())?;
     let argv = args
         .guest_args
         .iter()
         .map(|a| a.clone().into_string())
         .collect::<Result<Vec<_>, _>>()
         .map_err(|_| WardenError::Cli("`--image` guest argv must be valid UTF-8".into()))?;
-    let boot = resolve_image_boot(&store, &args.image, argv, &[])?;
-    run_boot_with_launcher(boot, None, |boot| {
+    let boot =
+        resolve_image_boot_with_cwd(&store, &args.image, argv, &args.env, args.cwd.as_deref())?;
+    run_boot_with_launcher(boot, None, args.export_root.as_deref(), |boot| {
         let fs = SandboxFsConfig {
             data_socket: args.data_socket.clone(),
             data_worker_socket: args.data_worker_socket.clone(),
             data_namespace: args.data_namespace.clone(),
             gpus: args.gpus.clone(),
             guest_cgroup_dir: HostCgroupBridge::discover_guest_dir(args.guest_cgroup.as_deref()),
+            export_root_at_exit: args.export_root.is_some(),
+            cwd: args.cwd.clone(),
             ..SandboxFsConfig::default()
         };
         RunningSandbox::launch_with_fs(args.platform, boot, fs)
@@ -337,6 +346,7 @@ pub fn run_direct_image(args: &DirectImageArgs) -> Result<i32, WardenError> {
 fn run_boot_with_launcher<F>(
     boot: ResolvedColdBoot,
     host_tty: Option<&HostTerminal>,
+    export_root: Option<&Path>,
     mut launcher: F,
 ) -> Result<i32, WardenError>
 where
@@ -383,8 +393,35 @@ where
     }
     let _ = io::stderr().flush();
 
+    finish_direct_completion(completion, export_root)
+}
+
+fn finish_direct_completion(
+    completion: SandboxCompletion,
+    export_root: Option<&Path>,
+) -> Result<i32, WardenError> {
     match completion.result {
-        Ok(exit) => Ok(task_exit_to_process_code(exit)),
+        Ok(exit) => {
+            let code = task_exit_to_process_code(exit);
+            if let Some(path) = export_root
+                && matches!(exit, TaskExit::Exited(0) | TaskExit::GroupExited(0))
+            {
+                match completion.root_export {
+                    Some(Ok(image_id)) => crate::rootfs::write_export_id_atomic(path, &image_id)?,
+                    Some(Err(err)) => {
+                        return Err(WardenError::Internal(format!(
+                            "failed to export root filesystem: {err}"
+                        )));
+                    }
+                    None => {
+                        return Err(WardenError::Internal(
+                            "root export requested but no export result was produced".into(),
+                        ));
+                    }
+                }
+            }
+            Ok(code)
+        }
         Err(err) => Err(WardenError::RunLoop(err)),
     }
 }
@@ -447,5 +484,53 @@ impl Drop for DirectSignalForwarder {
         for id in self.ids.drain(..) {
             signal_hook::low_level::unregister(id);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn root_export_direct_failure_exits_with_warden_error() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        struct TempDir(std::path::PathBuf);
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let dir = TempDir(std::env::temp_dir().join(format!(
+            "rvisor-direct-export-unit-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        )));
+        std::fs::create_dir_all(&dir.0).expect("create temp dir");
+        let export_path = dir.0.join("out.id");
+
+        let failed = SandboxCompletion {
+            result: Ok(TaskExit::GroupExited(0)),
+            stats: None,
+            live_frames_after_teardown: 0,
+            root_export: Some(Err("store write failed".into())),
+        };
+        let err = finish_direct_completion(failed, Some(&export_path))
+            .expect_err("export failure after exit 0 must return Err");
+        assert!(err.to_string().contains("store write failed"), "{err}");
+        assert!(!export_path.exists());
+
+        let nonzero = SandboxCompletion {
+            result: Ok(TaskExit::GroupExited(7)),
+            stats: None,
+            live_frames_after_teardown: 0,
+            root_export: None,
+        };
+        assert_eq!(
+            finish_direct_completion(nonzero, Some(&export_path)).unwrap(),
+            7
+        );
+        assert!(!export_path.exists());
     }
 }
