@@ -1424,6 +1424,41 @@ mod tests {
     }
 
     #[test]
+    fn attach_and_attach_reply_reject_non_zero_reserved_bytes() {
+        let (req_hdr, mut req_payload) = Request::Attach {
+            role: AttachRole::Active,
+        }
+        .encode(1)
+        .unwrap();
+        assert_eq!(req_payload.len(), 2);
+        req_payload[1] = 1;
+        assert!(matches!(
+            Request::decode(&req_hdr, &req_payload),
+            Err(BrokerError::Protocol(_))
+        ));
+
+        let (resp_hdr, resp_payload) = Response::Attach(AttachReply {
+            epoch: 1,
+            role: WardenRole::Active,
+            arena_base: DEFAULT_ARENA_BASE,
+            arena_size: DEFAULT_ARENA_SIZE as u64,
+            max_ioctl_param_len: DEFAULT_MAX_IOCTL_PARAM_LEN,
+            has_ring: true,
+        })
+        .encode(1, 2)
+        .unwrap();
+        assert_eq!(resp_payload.len(), 32);
+        for idx in [2, 3] {
+            let mut bad = resp_payload.clone();
+            bad[idx] = 1;
+            assert!(matches!(
+                Response::decode(&resp_hdr, &bad),
+                Err(BrokerError::Protocol(_))
+            ));
+        }
+    }
+
+    #[test]
     fn map_transient_scatter_validates_run_bounds() {
         let empty = Request::MapTransientScatter {
             prot: 3,

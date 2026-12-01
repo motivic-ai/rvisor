@@ -230,13 +230,13 @@ fn spawn_open_devices_real_ioctls_and_errno_propagation() {
     assert!(broker.ready_line.contains(&format!("{arena_base:#x}")));
 
     let client = BrokerClient::connect(broker.socket_path()).expect("connect active");
-    assert_eq!(client.protocol_version(), PROTOCOL_VERSION);
     assert_eq!(client.role(), WardenRole::Active);
     assert_eq!(client.epoch(), 1);
     assert_eq!(client.arena().base(), arena_base);
     assert_eq!(client.ping(0x1234_5678).unwrap(), 0x1234_5678);
 
     let state = client.get_state().unwrap();
+    assert_eq!(state.protocol_version, PROTOCOL_VERSION);
     assert_eq!(state.job_id, JobId::new(3, 99));
     assert_eq!(state.epoch, 1);
     assert_eq!(state.worker_count, 4);
@@ -342,14 +342,13 @@ fn spawn_open_devices_real_ioctls_and_errno_propagation() {
 
 #[test]
 fn server_and_client_reject_wrong_protocol_versions() {
-    use rvisor_warden_gpuio::{AttachReply, BrokerErrorCode, FrameHeader, Request, Response};
+    use rvisor_warden_gpuio::{AttachReply, BrokerErrorCode, Request, Response};
     use std::os::unix::net::{UnixListener, UnixStream};
 
     let dir = TempDir::new("versions");
     let arena_base = next_test_arena_base();
     let mut broker = BrokerChild::spawn(&dir, arena_base, 2 * 1024 * 1024, 2, &[]);
 
-    // Server refuses any version other than PROTOCOL_VERSION on Attach without dying.
     for bad in [0, PROTOCOL_VERSION - 1, PROTOCOL_VERSION + 1] {
         let raw = UnixStream::connect(broker.socket_path()).unwrap();
         let (resp, fds) = raw_call(
@@ -375,8 +374,7 @@ fn server_and_client_reject_wrong_protocol_versions() {
         assert!(broker.is_running());
     }
 
-    // Server also refuses a wrong version mid-session.
-    let raw = UnixStream::connect(broker.socket_path()).unwrap();
+    let mut raw = UnixStream::connect(broker.socket_path()).unwrap();
     let (resp, _fds) = raw_call(
         &raw,
         &Request::Attach {
@@ -386,26 +384,71 @@ fn server_and_client_reject_wrong_protocol_versions() {
         1,
     );
     assert!(matches!(resp, Response::Attach(_)));
+
+    for bad in [0, PROTOCOL_VERSION - 1, PROTOCOL_VERSION + 1] {
+        let mut bad_standby = UnixStream::connect(broker.socket_path()).unwrap();
+        let (resp, fds) = raw_call(
+            &bad_standby,
+            &Request::Attach {
+                role: AttachRole::Standby,
+            },
+            bad,
+            1,
+        );
+        assert!(
+            matches!(
+                resp,
+                Response::Error {
+                    code: BrokerErrorCode::UnsupportedVersion,
+                    errno,
+                    ..
+                } if errno == i32::from(bad)
+            ),
+            "bad standby version {bad}: {resp:?}"
+        );
+        assert!(fds.is_empty());
+        let mut eof = [0u8; 1];
+        bad_standby
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        assert_eq!(bad_standby.read(&mut eof).unwrap(), 0);
+        assert!(broker.is_running());
+    }
+
+    let (state_resp, state_fds) = raw_call(&raw, &Request::GetState, PROTOCOL_VERSION, 2);
+    assert!(state_fds.is_empty());
+    assert!(matches!(
+        state_resp,
+        Response::State(s) if s.has_active && !s.has_standby
+    ));
+
     let standby = BrokerClient::attach_standby(broker.socket_path()).unwrap();
-    assert_eq!(standby.protocol_version(), PROTOCOL_VERSION);
     assert_eq!(
         standby.get_state().unwrap().protocol_version,
         PROTOCOL_VERSION
     );
-    let (resp, fds) = raw_call(&raw, &Request::Ping { nonce: 7 }, PROTOCOL_VERSION - 1, 2);
-    assert!(matches!(
-        resp,
-        Response::Error {
-            code: BrokerErrorCode::UnsupportedVersion,
-            ..
-        }
-    ));
+
+    let bad_mid = PROTOCOL_VERSION - 1;
+    let (resp, fds) = raw_call(&raw, &Request::Ping { nonce: 7 }, bad_mid, 3);
+    assert!(
+        matches!(
+            resp,
+            Response::Error {
+                code: BrokerErrorCode::UnsupportedVersion,
+                errno,
+                ..
+            } if errno == i32::from(bad_mid)
+        ),
+        "mid-session bad version {bad_mid}: {resp:?}"
+    );
     assert!(fds.is_empty());
+    let mut eof = [0u8; 1];
+    raw.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    assert_eq!(raw.read(&mut eof).unwrap(), 0);
     drop(raw);
     standby.detach().unwrap();
     assert!(broker.wait_exit_within(Duration::from_secs(5)).success());
 
-    // Client refuses a server replying with any version other than PROTOCOL_VERSION.
     for bad in [0, PROTOCOL_VERSION - 1, PROTOCOL_VERSION + 1] {
         let fake_sock = dir.join(&format!("fake-v{bad}.sock"));
         let listener = UnixListener::bind(&fake_sock).unwrap();
@@ -434,22 +477,6 @@ fn server_and_client_reject_wrong_protocol_versions() {
         );
         server.join().unwrap();
     }
-
-    // Verify Attach payload is rejected at decode time if FrameHeader carries a wrong version.
-    let (mut hdr, payload) = Request::Attach {
-        role: AttachRole::Standby,
-    }
-    .encode(1)
-    .unwrap();
-    hdr.version = PROTOCOL_VERSION - 1;
-    let decoded_hdr = FrameHeader::decode(&hdr.encode()).unwrap();
-    assert_eq!(
-        Request::decode(&decoded_hdr, &payload),
-        Err(BrokerError::UnsupportedVersion {
-            found: PROTOCOL_VERSION - 1,
-            expected: PROTOCOL_VERSION,
-        })
-    );
 }
 
 #[test]
@@ -834,6 +861,24 @@ fn poll_notifier_wakes_only_active_warden_across_upgrade_and_eofs_on_detach() {
     );
     drain_eventfd(&efd);
     assert_eq!(warden_a.take_poll_latch(bfd).unwrap().events, 0);
+
+    let unpromoted = BrokerClient::attach_standby(broker.socket_path()).unwrap();
+    let unpromoted_pipe = unpromoted.poll_notifier().unwrap();
+    assert_eq!(notified_within(&unpromoted_pipe, 50), None);
+    unpromoted.detach().unwrap();
+    assert_eq!(
+        notified_within(&unpromoted_pipe, 2000),
+        Some(0),
+        "EOF after unpromoted standby detach"
+    );
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while warden_a.get_state().unwrap().has_standby {
+        assert!(
+            Instant::now() < deadline,
+            "standby did not clear after detach"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
 
     // A standby is not woken; the active warden still is.
     let warden_b = BrokerClient::attach_standby(broker.socket_path()).unwrap();

@@ -14,8 +14,8 @@ use crate::arena::{ArenaLease, SharedArena};
 use crate::error::{BrokerError, Result};
 use crate::protocol::{
     AttachRole, BrokerFd, BrokerStateSnapshot, IOCTL_FLAG_PATCHED, IoctlPatch, IoctlResult,
-    MAX_IOCTL_PATCHES, PROTOCOL_VERSION, PollLatchResult, Request, Response, TransientMapInfo,
-    TransientMappingId, TransientScatterRun, WardenRole,
+    MAX_IOCTL_PATCHES, PollLatchResult, Request, Response, TransientMapInfo, TransientMappingId,
+    TransientScatterRun, WardenRole,
 };
 use crate::ring::{IoctlJobRequest, IoctlRing};
 use crate::sys;
@@ -124,11 +124,6 @@ impl BrokerClient {
     /// Returns a reference to the fixed-address shared parameter arena.
     pub fn arena(&self) -> &SharedArena {
         &self.arena
-    }
-
-    /// Returns the wire protocol version spoken by this client.
-    pub const fn protocol_version(&self) -> u16 {
-        PROTOCOL_VERSION
     }
 
     /// Returns the broker's maximum allowed ioctl parameter block length.
@@ -548,5 +543,106 @@ fn patched_request(
         flags: IOCTL_FLAG_PATCHED,
         patches,
         ..IoctlJobRequest::plain(fd, request, arena_offset, arena_len)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::arena::MIN_ARENA_SIZE;
+    use crate::protocol::{AttachReply, DEFAULT_MAX_IOCTL_PARAM_LEN, PROTOCOL_VERSION};
+    use std::fs;
+    use std::os::unix::net::UnixListener;
+    use std::path::PathBuf;
+    use std::sync::mpsc;
+    use std::thread;
+    use std::time::Duration;
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            static COUNTER: AtomicU64 = AtomicU64::new(1);
+            let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "rvisor-gpuio-client-{label}-{}-{id}",
+                std::process::id()
+            ));
+            fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn client_rejects_wrong_version_mid_session() {
+        let dir = TempDir::new("mid-session-version");
+        for (i, bad) in [0, PROTOCOL_VERSION - 1, PROTOCOL_VERSION + 1]
+            .into_iter()
+            .enumerate()
+        {
+            let sock = dir.0.join(format!("scripted-v{bad}.sock"));
+            let arena_base = 0x0000_3200_0000_0000 + (i as u64) * 0x1000_0000;
+            let listener = UnixListener::bind(&sock).unwrap();
+
+            let server = thread::spawn(move || {
+                let (conn, _) = listener.accept().unwrap();
+                let mut reader = UdsFrameReader::new(conn.as_raw_fd());
+
+                let (hdr, payload, _) = reader.recv_frame().unwrap();
+                assert!(matches!(
+                    Request::decode(&hdr, &payload).unwrap(),
+                    Request::Attach {
+                        role: AttachRole::Active
+                    }
+                ));
+                let arena_fd = sys::create_memfd("client-test-arena", MIN_ARENA_SIZE).unwrap();
+                let reply = Response::Attach(AttachReply {
+                    epoch: 1,
+                    role: WardenRole::Active,
+                    arena_base,
+                    arena_size: MIN_ARENA_SIZE as u64,
+                    max_ioctl_param_len: DEFAULT_MAX_IOCTL_PARAM_LEN,
+                    has_ring: false,
+                });
+                let (rhdr, rpayload) = reply.encode(hdr.correlation_id, 1).unwrap();
+                send_frame(conn.as_raw_fd(), &rhdr, &rpayload, &[arena_fd.as_raw_fd()]).unwrap();
+
+                let (phdr, ppayload, _) = reader.recv_frame().unwrap();
+                let nonce = match Request::decode(&phdr, &ppayload).unwrap() {
+                    Request::Ping { nonce } => nonce,
+                    other => panic!("expected Ping, got {other:?}"),
+                };
+                let (mut pong_hdr, pong_payload) = Response::Pong { nonce, epoch: 1 }
+                    .encode(phdr.correlation_id, 0)
+                    .unwrap();
+                pong_hdr.version = bad;
+                send_frame(conn.as_raw_fd(), &pong_hdr, &pong_payload, &[]).unwrap();
+            });
+
+            let client = BrokerClient::connect(&sock).unwrap();
+            let (tx, rx) = mpsc::channel();
+            let caller = thread::spawn(move || {
+                let res = client.ping(42);
+                let _ = tx.send(res);
+            });
+            let res = rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("mid-session wrong-version response must not hang client");
+            assert_eq!(
+                res,
+                Err(BrokerError::UnsupportedVersion {
+                    found: bad,
+                    expected: PROTOCOL_VERSION,
+                })
+            );
+            caller.join().unwrap();
+            server.join().unwrap();
+        }
     }
 }

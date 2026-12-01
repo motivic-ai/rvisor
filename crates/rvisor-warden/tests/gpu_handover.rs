@@ -1067,6 +1067,223 @@ mod linux_live_broker {
         run_pre_commit_abort_scenario("on-staged-fail", false);
     }
 
+    #[test]
+    fn refused_gpu_standby_attach_wrong_version_rolls_back_and_leaves_blue_and_broker_intact() {
+        use rvisor_warden_gpuio::{
+            AttachRole, BrokerError, FrameHeader, PROTOCOL_VERSION, Request, Response,
+        };
+        use std::io::Write;
+        use std::os::unix::net::UnixStream;
+
+        let tmp = TempDir::new("refused-standby-version");
+        let broker = InProcessBroker::start(&tmp);
+
+        let mut blue_vfs = host_vfs();
+        let blue_reg = Arc::new(BackingRegistry::new());
+        let (device_id, _) = register_dev_zero(&blue_reg);
+
+        let blue_transport =
+            GpuioBrokerTransport::attach_active(&broker.socket_path).expect("Blue attach_active");
+        let blue_epoch = blue_transport.epoch();
+        let blue_proxy = Arc::new(
+            NvidiaProxy::with_driver_version_str(
+                blue_transport,
+                vec![host_gpu_config()],
+                CapabilityMask::DEFAULT_COMPUTE,
+                DRIVER_VERSION,
+                false,
+            )
+            .expect("Blue NvidiaProxy::with_driver_version_str")
+            .with_dev_dir(broker.dev_dir.to_str().unwrap()),
+        );
+        let blue_dev = install_nvidia_devices_mappable(
+            &blue_vfs.vfs,
+            &blue_vfs.thread,
+            &blue_vfs.dev,
+            blue_proxy,
+            Arc::new(BackingDeviceRegistry(Arc::clone(&blue_reg))),
+        )
+        .expect("Blue install");
+
+        let ctl_fd = blue_vfs
+            .vfs
+            .open(
+                &blue_vfs.thread,
+                blue_vfs.fs_ctx,
+                &blue_vfs.fds,
+                b"/dev/nvidiactl",
+                OpenFlags::RDWR,
+                0,
+            )
+            .expect("Blue open /dev/nvidiactl");
+        let _gpu0_fd = blue_vfs
+            .vfs
+            .open(
+                &blue_vfs.thread,
+                blue_vfs.fs_ctx,
+                &blue_vfs.fds,
+                b"/dev/nvidia0",
+                OpenFlags::RDWR,
+                0,
+            )
+            .expect("Blue open /dev/nvidia0");
+
+        let (mut blue_tx, mut green_rx) = UnixSocketHandoverTransport::pair().unwrap();
+        let socket_bytes = broker.socket_path.as_os_str().as_bytes().to_vec();
+        let blue_dev_for_thread = Arc::clone(&blue_dev);
+        let blue_reg_for_thread = Arc::clone(&blue_reg);
+
+        let blue_handle = thread::spawn(move || {
+            let mut blue_state =
+                BlueGpuHandoverState::new(Some(blue_dev_for_thread), Some(blue_reg_for_thread));
+            let mut blue_fence = LeaseFence::new(PlacementEpoch(1));
+            let res = handover_gpu_blue(
+                &mut blue_state,
+                &mut blue_tx,
+                &mut blue_fence,
+                &CrashInjector::none(),
+                BlueGpuHandoverConfig {
+                    build_id: 10,
+                    min_compatible_build: 10,
+                    schema_epoch: 1,
+                    job_id: JobId::new(0, 100),
+                    placement_epoch: PlacementEpoch(1),
+                    handover_id: 3002,
+                    broker_socket_path: socket_bytes,
+                    quiesce_timeout: Duration::from_secs(5),
+                },
+            );
+            (blue_state, res)
+        });
+
+        let green_vfs = host_vfs();
+        let green_reg = Arc::new(BackingRegistry::new());
+        let green_reg_for_cb = Arc::clone(&green_reg);
+        let mut green_fence = LeaseFence::new(PlacementEpoch(1));
+        let bad_version = PROTOCOL_VERSION + 1;
+
+        let green_res = handover_gpu_green::<GpuioBrokerTransport>(
+            &mut green_rx,
+            &mut green_fence,
+            &CrashInjector::none(),
+            GreenGpuHandoverConfig {
+                green_build_id: 11,
+                vfs: &green_vfs.vfs,
+                thread: &green_vfs.thread,
+                dev_fs: Some(&green_vfs.dev),
+                backing_registry: Some(Arc::clone(&green_reg)),
+                device_registry: Some(Arc::new(BackingDeviceRegistry(Arc::clone(&green_reg)))),
+                connect_standby: Box::new(move |socket_path| {
+                    let imported = green_reg_for_cb
+                        .export_devices()
+                        .expect("export green devices before standby attach");
+                    assert_eq!(imported.len(), 1);
+                    assert_eq!(imported[0].0, device_id);
+
+                    let path = Path::new(std::ffi::OsStr::from_bytes(socket_path));
+                    let mut stream = UnixStream::connect(path)
+                        .map_err(|e| HandoverError::Callback(format!("connect broker: {e}")))?;
+                    stream
+                        .set_read_timeout(Some(Duration::from_secs(5)))
+                        .and_then(|()| stream.set_write_timeout(Some(Duration::from_secs(5))))
+                        .map_err(|e| HandoverError::Callback(format!("set timeouts: {e}")))?;
+                    let (mut hdr, payload) = Request::Attach {
+                        role: AttachRole::Standby,
+                    }
+                    .encode(1)
+                    .map_err(|e| HandoverError::Callback(e.to_string()))?;
+                    hdr.version = bad_version;
+                    stream
+                        .write_all(&hdr.encode())
+                        .and_then(|()| stream.write_all(&payload))
+                        .map_err(|e| HandoverError::Callback(format!("write Attach: {e}")))?;
+
+                    let mut hdr_buf = [0u8; FrameHeader::WIRE_LEN];
+                    stream
+                        .read_exact(&mut hdr_buf)
+                        .map_err(|e| HandoverError::Callback(format!("read reply header: {e}")))?;
+                    let rhdr = FrameHeader::decode(&hdr_buf)
+                        .map_err(|e| HandoverError::Callback(e.to_string()))?;
+                    let mut rpayload = vec![0u8; rhdr.payload_len as usize];
+                    stream
+                        .read_exact(&mut rpayload)
+                        .map_err(|e| HandoverError::Callback(format!("read reply payload: {e}")))?;
+                    let resp = Response::decode(&rhdr, &rpayload)
+                        .map_err(|e| HandoverError::Callback(e.to_string()))?;
+                    match resp {
+                        Response::Error {
+                            code,
+                            errno,
+                            detail,
+                        } => {
+                            let broker_err = BrokerError::from_wire(code, errno, detail);
+                            assert_eq!(
+                                broker_err,
+                                BrokerError::UnsupportedVersion {
+                                    found: bad_version,
+                                    expected: PROTOCOL_VERSION,
+                                }
+                            );
+                            Err(HandoverError::Callback(format!(
+                                "attach standby GpuioBrokerTransport at `{}` failed: {broker_err}",
+                                path.display()
+                            )))
+                        }
+                        other => Err(HandoverError::Callback(format!(
+                            "unexpected reply to wrong-version Standby attach: {other:?}"
+                        ))),
+                    }
+                }),
+                pin_rebind: Box::new(|_| {
+                    Err(PassthroughError::InvalidArgument("no pins expected".into()))
+                }),
+                on_staged: None,
+            },
+        );
+
+        let (blue_state, blue_res) = blue_handle.join().unwrap();
+        drop(green_vfs);
+
+        assert_eq!(green_res.outcome.final_phase, HandoverPhase::RolledBack);
+        assert!(green_res.outcome.rejected);
+        assert!(!green_res.outcome.guest_owned_by_green);
+        assert!(!green_res.outcome.resumed);
+        assert!(green_res.aborted);
+        assert!(green_res.committed.is_none());
+        assert!(matches!(
+            green_res.outcome.error,
+            Some(HandoverError::Callback(ref msg)) if msg.contains("unsupported protocol version")
+        ));
+        assert!(
+            green_reg.export_devices().unwrap().is_empty(),
+            "Green BackingRegistry must unregister imported device IDs on refused standby attach"
+        );
+
+        assert_eq!(blue_res.outcome.final_phase, HandoverPhase::RolledBack);
+        assert!(blue_res.outcome.rolled_back);
+        assert!(blue_res.outcome.guest_owned_by_blue);
+        assert!(!blue_res.outcome.commit_sent);
+        assert!(!blue_state.quiesced);
+        assert!(!blue_state.retired);
+        assert!(!blue_dev.is_handed_over());
+
+        let broker_state = blue_dev
+            .proxy()
+            .passthrough()
+            .broker()
+            .get_state()
+            .expect("Blue get_state after rollback");
+        assert_eq!(broker_state.epoch, blue_epoch);
+        assert_eq!(broker_state.your_role, WardenRole::Active);
+        assert!(broker_state.has_active);
+        assert!(!broker_state.has_standby);
+        assert_eq!(broker_state.fds.len(), 2);
+
+        let mem = HostMemory::new();
+        let client_after = alloc_root_client_via_vfs(&mut blue_vfs, ctl_fd, &mem);
+        assert_ne!(client_after, 0);
+    }
+
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     mod live_sandbox_gpu_handover {
         use std::sync::{Condvar, MutexGuard};

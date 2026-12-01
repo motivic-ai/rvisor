@@ -812,9 +812,11 @@ def case_broker_cli_and_ready(gpuio_bin: str | None, timeout: float, self_test: 
                         raise AssertionError(
                             f"expected ATTACH_REPLY v{PROTOCOL_VERSION} corr=1, got ver={ver} mtype={mtype} corr={corr}"
                         )
-                    role, has_ring, _reserved, max_param, epoch, arena_base, arena_size = struct.unpack(
+                    role, has_ring, reserved, max_param, epoch, arena_base, arena_size = struct.unpack(
                         "<BBHIQQQ", rpayload
                     )
+                    if reserved != 0:
+                        raise AssertionError(f"non-zero reserved bytes in attach reply: {reserved:#x}")
                     if role != 1 or not has_ring:
                         raise AssertionError(
                             f"unexpected attach reply: role={role} has_ring={has_ring}"
