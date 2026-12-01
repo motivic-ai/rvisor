@@ -1380,6 +1380,7 @@ mod tests {
             workflows: crate::workflows::WorkflowStore::new(),
             image_builds: crate::image_builds::ImageBuildStore::new(),
             context_upload_limits: crate::image_build_contexts::ContextUploadLimits::default(),
+            context_upload_slots: crate::image_build_contexts::ContextUploadSlots::new(1),
             ingress_wakeup_handler: None,
             wake_demand: WakeDemandTracker::new(),
             version_waiters: VersionWaiterSlots::new(1),
