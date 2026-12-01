@@ -3095,7 +3095,7 @@ mod x86_64_machine_tests {
     use std::time::{Duration, Instant};
 
     use rvisor_kernel_core::PlatformError;
-    use rvisor_kernel_platform::{Kvm, SystemEvent};
+    use rvisor_kernel_platform::{Kvm, SystemEvent, VmExit};
     use rvisor_vivid::block::{Block, FileBlockBackend};
     use rvisor_vivid::console::Console;
     use rvisor_vivid::x86_64::{FatalExit, MachineConfig, MachineExit, X86_64Machine};
@@ -3378,7 +3378,7 @@ mod x86_64_machine_tests {
                 exit,
                 Some(MachineExit::Error {
                     vcpu: 0,
-                    exit: FatalExit::SystemEvent(SystemEvent::Crash),
+                    exit: FatalExit::VmExit(VmExit::SystemEvent(SystemEvent::Crash)),
                 }),
                 "triple-faulting guest must end with a crash error on vCPU 0"
             );
