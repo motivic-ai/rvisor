@@ -3046,3 +3046,17 @@ The memory samples cover the worker's delegated cgroup and all sandbox descendan
 | Linux, same server | rvisor-ready | 11.68 [11.41–11.72] | 7.40 [7.39–7.41] | 94.12 [92.02–94.31] | 2.75 [2.51–4.31] |
 
 The same-host client observed 23.38 ready returns/s and 20.01 fully verified create-plus-command operations/s in these short trials. The idle cgroup charge grew by a median 94.12 MiB across eight ready-created sandboxes. Userspace proportional resident memory grew by 7.40 MiB per sandbox. File cache and kernel charges contribute to cgroup memory. These cohorts measure single-client operations and low-occupancy idle footprint. They do not establish a concurrent or fleet capacity ceiling.
+
+### Uninterrupted 32-sandbox creates and the KVM clock
+
+The second machine used an Intel Xeon 6975P-C with 192 online CPUs and 371.7 GiB RAM under Ubuntu 24.04.5 LTS, Linux 7.0.0-1017-aws x86-64. The local CPython 3.12.3 client kept all 32 sandboxes alive during each trial. Each sandbox requested 1 CPU and 512 MiB. The first worker inventory reported all 192 CPU cores and 380,643 MiB of allocation capacity available. The same seeded image and release stack were used on this machine. The clock candidate added `0f34a5d4` to the warden, leaving the API, scheduler and worker on the baseline build. Warden SHA-256 was `2c33c81eca03911664739edf4d769898d8d0bcc85943f7ce595eb16e2a1ba5e6` for the baseline and `c96eb2dcc9d07af87bdf8a2296c100e11fee9f4aa4f96d09bf54d4e8f5fe7b43` for the candidate.
+
+Run the [uninterrupted create command](serial_create/README.md) at harness revision `a6328dd0` for each return mode and warden. All timing starts at the first create. The first eight and final eight return rates use their summed SDK call durations. The driver immediately probed the last-created sandbox after all 32 returns, then executed the command in the other 31 sandboxes serially. The post-return probe duration is measured within each trial. The table gives the median and full range across three trials per configuration, with warden order alternating between repetitions.
+
+| Warden | Return | Serial returns/s | First 8 returns/s | Last 8 returns/s | All 32 returns ms | Last created verified ms | Post-return probe ms | All 32 verified ms |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| baseline | rvisor-handle | 115.27 [114.15–119.03] | 119.66 [106.88–127.27] | 121.18 [115.95–122.32] | 277.60 [268.83–280.32] | 327.25 [322.99–334.83] | 54.50 [45.40–58.42] | 833.07 [803.71–838.20] |
+| baseline | rvisor-ready | 18.01 [17.71–18.85] | 17.98 [17.36–19.10] | 18.81 [17.78–19.84] | 1776.50 [1697.76–1806.82] | 1783.47 [1712.79–1817.67] | 10.85 [6.98–15.03] | 2247.85 [2170.61–2354.39] |
+| clock | rvisor-ready | 25.39 [24.79–26.04] | 25.01 [24.69–26.27] | 26.25 [25.15–26.65] | 1260.25 [1229.01–1290.91] | 1268.39 [1243.63–1304.67] | 13.76 [8.13–14.62] | 1746.04 [1731.94–1819.15] |
+
+Using the KVM clock increased the median ready-return rate from 18.01 to 25.39 per second in this loop. Its last-created sandbox returned a verified command 1.268 s after the first create. All 288 guest proofs and all terminations completed.
