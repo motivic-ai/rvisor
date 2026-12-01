@@ -8,6 +8,7 @@ import json
 from pathlib import Path
 import tempfile
 import time
+import types
 import unittest
 
 from data_workloads.__main__ import main as cli_main
@@ -1712,6 +1713,35 @@ class RvisorAdapterErrorMappingTests(unittest.TestCase):
         # Malformed bracketed unix:// and file:// hints return None instead of raising ValueError.
         self.assertIsNone(_canonicalize_endpoint("unix://[::1"))
         self.assertIsNone(_canonicalize_endpoint("file://[::1"))
+
+    def test_ring_client_cursor_never_reads_from_the_server_stored_cursor(self) -> None:
+        sdk, adapter = self._make_adapter()
+        ring = adapter.open_ring("r")
+        entries = [types.SimpleNamespace(seq=i, raw=encode_item_payload(f"a0:{i}", 24)) for i in range(3)]
+        seen: list[int | None] = []
+        server_cursor = 0
+
+        def read(reader: str, from_seq: int | None, max_items: int, timeout: float) -> list:
+            nonlocal server_cursor
+            seen.append(from_seq)
+            start = server_cursor if from_seq is None else from_seq
+            batch = [e for e in entries if e.seq >= start][:max_items]
+            if batch:
+                server_cursor = batch[-1].seq + 1
+            if len(seen) == 1:
+                raise sdk.DataTimeoutError("reply lost after the server advanced its cursor")
+            return batch
+
+        sdk.ring_read_fn = read
+        with self.assertRaises(Ambiguous):
+            ring.read("r0", 8)
+        self.assertEqual([seq for seq, _ in ring.read("r0", 8)], [0, 1, 2])
+        self.assertEqual(ring.read("r0", 8), [])
+        self.assertEqual(seen, [0, 0, 3])
+
+        # The server-stored cursor is still what `server_cursor=True` asks for.
+        ring.read("r1", 8, server_cursor=True)
+        self.assertIsNone(seen[-1])
 
 
 class WorkloadBehaviorTests(unittest.TestCase):

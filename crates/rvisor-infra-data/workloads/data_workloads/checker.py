@@ -723,7 +723,7 @@ class _RingTracker:
                     f"{reader!r} seek_earliest returned {seek_pos} after {prev_seek}",
                     rec,
                 )
-            self.last_seek[reader] = seek_pos
+            self.last_seek[reader] = seek_pos if prev_seek is None else max(prev_seek, seek_pos)
             self.expected_after_seek[reader] = seek_pos
             return
         if op != "read":

@@ -573,10 +573,12 @@ class _RvisorRing(_RvisorPort):
         *,
         server_cursor: bool = False,
     ) -> list[tuple[int, bytes]]:
+        # A client-side cursor always sends an explicit position. `None` would read from the
+        # server-stored cursor, which a lost reply leaves ahead of what this client received.
         from_seq: int | None = None
         if not server_cursor:
             with self._cursor_lock:
-                from_seq = self._cursors.get(reader)
+                from_seq = self._cursors.get(reader, 0)
         entries = self._call(
             lambda obj: obj.read(
                 reader=reader,
