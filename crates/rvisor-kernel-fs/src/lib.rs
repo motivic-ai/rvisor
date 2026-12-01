@@ -160,7 +160,8 @@ pub use signalfd::{
 pub use snapshot::{
     DirChildSnapshot, EpollInterestEntry, EpollSnapshot, EventFdSnapshot, FdEntrySnapshot,
     FdTableSnapshot, FsContextSnapshot, InodePayload, InodeSnapshot, MountFsKind, MountSnapshot,
-    OpenFileSnapshot, OpenFileTarget, PipeSnapshot, RestoredVfsState, VFS_SNAPSHOT_MAGIC,
+    OpenFileSnapshot, OpenFileTarget, PipeSnapshot, PtySignalEventSnapshot, PtySlaveOrigin,
+    PtySlaveRecordSnapshot, PtySnapshot, RestoredVfsState, VFS_SNAPSHOT_MAGIC,
     VFS_SNAPSHOT_VERSION, VfsSnapshot, VfsSnapshotError,
 };
 pub use sysfs::{SysFs, SysFsConfig, format_cpu_list};
