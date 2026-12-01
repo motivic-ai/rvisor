@@ -3063,11 +3063,15 @@ Using the KVM clock increased the median ready-return rate from 18.01 to 25.39 p
 
 ### Uninterrupted creates on the 96-CPU worker
 
-The original 96-CPU worker also ran the uninterrupted 32-sandbox control at harness revision `a6328dd0`, using its baseline warden with the same image and resource requests. The local Linux client reached the API over a local route. Before and after the run, the worker reported zero active jobs, all 96,000 CPU-milliseconds and all 761,667 MiB available. The benchmark retained 32 live sandboxes during each trial.
+The original 96-CPU worker ran the uninterrupted 32-sandbox control at harness revision `a6328dd0`. Three repetitions per mode used its baseline warden, followed by three repetitions per mode on the combined release warden. These runs used the same worker, scheduler and API, the same warm image and the same resource requests. The local Linux client reached the API over a local route. Before and after the run, the worker reported zero active jobs, all 96,000 CPU-milliseconds and all 761,667 MiB available. The benchmark retained 32 live sandboxes during each trial. On top of the baseline tree, the combined build applied `32a942a8` (streamed checkpoints), `0f34a5d4` (KVM clock) and `d247d540` (test harness). The resulting tree was `710b2c02da70f487cb70d2d987fbfdecddab8b3a`. The deployed release warden had SHA-256 `21f14ee42c6b2a4522da859a36d0f7a3a1eb8435636d326c3baefdd1ab4bfa34`.
 
-| SDK return | Serial returns/s | First 8 returns/s | Last 8 returns/s | All 32 returns ms | Last created verified ms | Post-return probe ms | All 32 verified ms |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| rvisor-handle | 1583.15 [1466.63–1821.26] | 1030.91 [830.98–1240.17] | 2295.26 [1680.65–2325.83] | 20.21 [17.57–21.82] | 104.45 [90.71–104.77] | 82.95 [73.14–84.24] | 572.97 [547.25–584.21] |
-| rvisor-ready | 22.82 [22.70–23.23] | 23.31 [21.42–23.48] | 23.94 [22.71–24.60] | 1401.98 [1377.47–1409.42] | 1412.82 [1390.50–1422.51] | 13.03 [10.84–13.08] | 1906.22 [1849.90–1924.44] |
+| Warden | SDK return | Serial returns/s | First 8 returns/s | Last 8 returns/s | All 32 returns ms | Last created verified ms | Post-return probe ms | All 32 verified ms |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| baseline | rvisor-handle | 1583.15 [1466.63–1821.26] | 1030.91 [830.98–1240.17] | 2295.26 [1680.65–2325.83] | 20.21 [17.57–21.82] | 104.45 [90.71–104.77] | 82.95 [73.14–84.24] | 572.97 [547.25–584.21] |
+| baseline | rvisor-ready | 22.82 [22.70–23.23] | 23.31 [21.42–23.48] | 23.94 [22.71–24.60] | 1401.98 [1377.47–1409.42] | 1412.82 [1390.50–1422.51] | 13.03 [10.84–13.08] | 1906.22 [1849.90–1924.44] |
+| combined | rvisor-handle | 1960.49 [1653.79–2011.43] | 1358.13 [1021.08–1391.85] | 2363.45 [1968.35–2391.01] | 16.32 [15.91–19.35] | 81.16 [55.09–83.00] | 65.25 [35.74–66.68] | 516.76 [516.27–585.06] |
+| combined | rvisor-ready | 77.42 [74.84–78.81] | 63.35 [57.32–63.39] | 85.29 [68.99–86.84] | 413.35 [406.03–427.56] | 423.94 [413.58–434.48] | 7.56 [6.92–10.59] | 865.39 [859.30–900.37] |
 
 The uninterrupted baseline ready loop returned 22.82 sandboxes/s, close to the 23.38/s seen in the smaller batches on this machine. Handle-only calls returned faster in the last quarter of the burst. Output from the last-created sandbox reached the client a median 82.95 ms after the final handle returned. Each all-verified duration includes 32 separately issued guest exec calls. Cross-machine variation was substantial for handle-only calls. The two worker configurations are reported separately.
+
+On the combined release, all 32 ready returns took a median 413.35 ms and sandbox 32 returned its proof by 423.94 ms. The ready-return rate rose from 22.82/s to 77.42/s with the same retained cohort size and resource requests. For handle-only calls, the baseline and combined trial ranges overlap. All 192 guest checks and terminations succeeded on the combined release.
