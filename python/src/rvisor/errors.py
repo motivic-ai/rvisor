@@ -152,7 +152,10 @@ class LockError(DataError):
 
 
 class LockContendedError(LockError):
-    """Lock is currently held by another holder (`RVDT` status 7)."""
+    """Lock is held and the request was refused (`RVDT` status 7).
+
+    The holder may be the caller: a `Lock` or a write lock refuses its own holder acquiring again.
+    """
 
     def __init__(
         self,
