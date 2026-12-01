@@ -129,7 +129,7 @@ class RingPort(Protocol):
 
 @runtime_checkable
 class Adapter(Protocol):
-    """Factory for data primitive ports and metadata labels."""
+    """Comparable factory protocol (`dict` + `queue`) and metadata labels."""
 
     name: str
 
@@ -137,7 +137,30 @@ class Adapter(Protocol):
     def labels(self) -> dict[str, str]: ...
     def open_dict(self, name: str) -> DictPort: ...
     def open_queue(self, name: str) -> QueuePort: ...
-    def open_counter(self, name: str) -> CounterPort: ...
-    def open_lock(self, name: str) -> LockPort: ...
-    def open_ring(self, name: str) -> RingPort: ...
     def close(self) -> None: ...
+
+
+@runtime_checkable
+class CounterAdapter(Adapter, Protocol):
+    """Adapter extension advertising the `counter` capability."""
+
+    def open_counter(self, name: str) -> CounterPort: ...
+
+
+@runtime_checkable
+class LockAdapter(Adapter, Protocol):
+    """Adapter extension advertising the `lock` capability."""
+
+    def open_lock(self, name: str) -> LockPort: ...
+
+
+@runtime_checkable
+class RingAdapter(Adapter, Protocol):
+    """Adapter extension advertising the `ring` capability."""
+
+    def open_ring(self, name: str) -> RingPort: ...
+
+
+@runtime_checkable
+class FullAdapter(CounterAdapter, LockAdapter, RingAdapter, Protocol):
+    """Adapter implementing both comparable and rvisor-only primitive ports."""

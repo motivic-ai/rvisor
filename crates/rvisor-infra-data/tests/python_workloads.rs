@@ -18,8 +18,8 @@ use rvisor_infra_data::{CreateOrOpenReq, DataClient, DataError, ObjectKind};
 const BIN: &str = env!("CARGO_BIN_EXE_rvisor-infra-data");
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
 const LEADER_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
-const PRE_KILL_WAIT_TIMEOUT: Duration = Duration::from_secs(20);
-const WORKLOAD_WAIT_TIMEOUT: Duration = Duration::from_secs(90);
+const PRE_KILL_WAIT_TIMEOUT: Duration = Duration::from_secs(45);
+const WORKLOAD_WAIT_TIMEOUT: Duration = Duration::from_secs(120);
 
 const ALL_WORKLOADS: [&str; 6] = [
     "dict_rw",
@@ -407,7 +407,9 @@ fn python_workloads_three_node_raft_leader_kill() {
         .args(["--workloads", &workloads_csv])
         .arg("--parallel-workloads")
         .args(["--clients", "2"])
-        .args(["--duration", "12"])
+        .args(["--duration", "60"])
+        .args(["--post-mark-duration", "12"])
+        .args(["--queue-visibility-timeout", "2"])
         .args(["--payload-bytes", "64"])
         .args(["--lock-ttl", "0.2"])
         .args(["--lock-acquire-timeout", "1.5"])
@@ -456,8 +458,8 @@ fn python_workloads_three_node_raft_leader_kill() {
         "python_workloads: killing leader node {} ({}) after pre_kill_counts={:?}",
         cluster.members[leader_idx].id, addrs[leader_idx], pre_kill_counts
     );
-    fs::write(&mark_file, "kill\n").expect("write kill mark file");
     cluster.members[leader_idx].proc.kill_and_reap();
+    fs::write(&mark_file, "kill\n").expect("write kill mark file");
 
     let status = py_proc.wait_exit(WORKLOAD_WAIT_TIMEOUT).unwrap_or_else(|| {
         panic!(

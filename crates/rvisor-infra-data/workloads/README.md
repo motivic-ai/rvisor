@@ -6,9 +6,12 @@ standalone correctness checker over crash-safe JSONL operation histories.
 
 ## Adapter Contract (`data_workloads/ports.py`)
 
-External adapters (including a Modal comparator adapter) implement `Adapter` and
-the port protocols for the capabilities they advertise. All port payloads use
-raw `bytes` and `str` keys so serialization never differs between runtimes.
+External comparable adapters (including a Modal comparator adapter) implement
+`Adapter` (`open_dict`, `open_queue`) and the port protocols for the
+capabilities they advertise; rvisor-only adapters additionally satisfy
+`CounterAdapter`, `LockAdapter`, `RingAdapter`, and `FullAdapter`. All port
+payloads use raw `bytes` and `str` keys so serialization never differs between
+runtimes.
 
 ### Capabilities (`Adapter.capabilities() -> frozenset[str]`)
 
@@ -19,6 +22,15 @@ raw `bytes` and `str` keys so serialization never differs between runtimes.
     - **Removal semantics:** any item returned by `get` or `get_many` is removed
       from the queue. Adapters over claim/ack queues (such as `rvisor`) must
       claim and acknowledge before returning the item.
+    - **Visibility timeout and drain:** on claim/ack queues, a `get`/`get_many`
+      whose claim call times out or disconnects raises `Ambiguous(..., items=[])`.
+      Because the server may still hold the claimed item in-flight on a live
+      leader without the client knowing its payload, the workload records that
+      a consumer saw an ambiguous claim and extends `drain()` past the queue's
+      visibility timeout (exposed via `visibility_timeout_s` on the queue port
+      or `WorkloadConfig.queue_visibility_timeout_s`) before declaring the queue
+      idle. That lets any in-flight claim expire and re-queue for delivery
+      instead of producing a false-positive `queue_dropped_item`.
 - **rvisor-only ports**:
   - `dict_cas` (`VersionedDictPort`, extending `DictPort`):
     `get_versioned(key) -> tuple[bytes, int] | None`,
@@ -42,8 +54,11 @@ raw `bytes` and `str` keys so serialization never differs between runtimes.
 ### Required Labels (`Adapter.labels() -> dict[str, str]`)
 
 Every adapter returns at least `runtime`, `consistency` (`"linearizable"` /
-`"strong"` / `"serializable"` enables per-client monotonic Dict reads;
-`"stale_ok"` / `"eventual"` disables them), and `durability`.
+`"strong"` / `"serializable"` enables per-client monotonic Dict reads and
+observed-ambiguous rollback checks; `"stale_ok"` / `"eventual"` disables them),
+and `durability`. Checking a `dict_rw` history that omits the `meta` header or
+`labels.consistency` fails with exit status `2` (bad input) rather than silently
+downgrading consistency checks.
 
 ## Crash-Safe History Format (`data_workloads/history.py`)
 
@@ -81,26 +96,40 @@ no step ever waits on another client.
 - **`dict_rw`** (comparable): disjoint per-client keys, strictly increasing
   versions, cross-client reads, final read phase.
   - Invariants: reads only return written (`ok` or `ambiguous`) versions;
-    per-client monotonic reads under linearizable labels; final read matches
-    last `ok` write or a later `ambiguous` write.
+    per-client monotonic reads (including read-your-own-writes) and no rollback
+    below any observed version under linearizable labels; final read matches
+    last `ok` write or a later `ambiguous` write (and is never below an already
+    observed version under linearizable labels).
 - **`queue_mpmc`** (comparable): producers put unique items (`put`/`put_many`);
   consumers remove (`get`/`get_many`) and drain.
   - Invariants: every `ok` put delivered once (unless covered by an ambiguous
-    removal); `ambiguous` put delivered 0 or 1 times; no phantom deliveries.
+    removal); `ambiguous` put delivered 0 or 1 times; no phantom deliveries
+    (including in `claimed_items` on ambiguous gets).
 - **`queue_revisions`** (comparable): two queues `fnq:<name>@1` and
   `fnq:<name>@2`; producers put to `@1` then switch to `@2`, while consumers
   drain both.
   - Invariants: `queue_mpmc` invariants hold per queue, and no item put to one
-    queue is ever delivered from the other.
+    queue is ever delivered (or claimed) from the other.
 - **`counter_contend`** (rvisor-only): concurrent increments + final read.
-  - Invariants: `ok` add return values are unique; final value lies within
-    `[acked_sum, acked_sum + ambiguous_sum]`.
+  - Invariants: every `ok` add return value lies within achievable delta bounds;
+    when all observed deltas share a single non-zero sign, `ok` add return
+    values are unique and monotonic per client; final value lies within
+    `[acked_sum + ambig_neg_sum, acked_sum + ambig_pos_sum]` and does not roll
+    back past the extreme observed `add` value.
 - **`lock_fencing`** (rvisor-only): short-TTL lock contention with stalls past
-  TTL and versioned-CAS register writes refusing stale tokens.
-  - Invariants: fencing tokens are unique; accepted and observed register
-    versions have strictly increasing tokens.
+  TTL, versioned-CAS register writes refusing stale tokens, and a final register
+  read per client.
+  - Invariants: fencing tokens are unique and monotonic per client; `check()`
+    never returns `valid=True` for a token older than one the client already
+    observed; accepted and observed register versions have strictly increasing
+    tokens.
 - **`ring_fanout`** (rvisor-only): unique appends + independent readers
   recovering via `seek_earliest` on `RingLagged`.
+  - Invariants: per-appender monotonic append sequences; ambiguous appends may
+    appear at most at one sequence number; in `client` cursor mode, the first
+    non-empty read after `seek_earliest -> c` starts at `c`; every non-killed
+    reader without a trailing lag event observes the highest acknowledged
+    sequence number.
   - Default `cursor_mode="client"` tracks cursors client-side across failover;
     `cursor_mode="server"` uses the server-stored cursor (`from_seq=u64::MAX`,
     not replicated across Raft failover) and counts post-failover re-deliveries

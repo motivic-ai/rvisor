@@ -15,6 +15,7 @@ import json
 import os
 from pathlib import Path
 import threading
+import time
 from typing import Any, Iterator, Mapping, TextIO
 
 OUTCOME_OK = "ok"
@@ -37,6 +38,7 @@ class _BaseRecorder:
         self._client_seq: dict[str, int] = {}
         self._mark_path: Path | None = None if mark_file is None else Path(mark_file)
         self._marked = False
+        self._marked_at: float | None = None
 
     def _emit_locked(self, rec: dict[str, Any]) -> None:
         raise NotImplementedError
@@ -44,7 +46,15 @@ class _BaseRecorder:
     def _is_marked_locked(self) -> bool:
         if not self._marked and self._mark_path is not None and os.path.exists(self._mark_path):
             self._marked = True
+            self._marked_at = time.monotonic()
         return self._marked
+
+    def mark_seen_at(self) -> float | None:
+        """Return monotonic seconds when `mark_file` was first observed, or None."""
+        with self._lock:
+            if self._is_marked_locked():
+                return self._marked_at
+            return None
 
     def write_meta(
         self,
@@ -239,12 +249,12 @@ def _validate_record(obj: dict[str, Any], where: str) -> None:
 def iter_history_file(path: str | Path) -> Iterator[dict[str, Any]]:
     """Stream parsed JSON records from one JSONL history file.
 
-    A truncated partial JSON line (e.g. from a `SIGKILL` mid-write) is tolerated
-    only when it is the final non-empty line of the file.
+    A truncated partial JSON or UTF-8 line (e.g. from a `SIGKILL` mid-write) is
+    tolerated only when it is the final non-empty line of the file.
     """
     p = Path(path)
     try:
-        fh = p.open("r", encoding="utf-8")
+        fh = p.open("rb")
     except OSError as exc:
         raise BadHistoryError(f"cannot open history file {p}: {exc}") from exc
 
@@ -257,9 +267,10 @@ def iter_history_file(path: str | Path) -> Iterator[dict[str, Any]]:
             if pending_error is not None:
                 raise pending_error
             try:
-                obj = json.loads(stripped)
-            except json.JSONDecodeError as exc:
-                pending_error = BadHistoryError(f"malformed JSON in {p}:{line_no}: {exc}")
+                text = stripped.decode("utf-8")
+                obj = json.loads(text)
+            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                pending_error = BadHistoryError(f"malformed JSON/UTF-8 in {p}:{line_no}: {exc}")
                 continue
             if not isinstance(obj, dict):
                 raise BadHistoryError(f"expected JSON object in {p}:{line_no}, got {type(obj).__name__}")

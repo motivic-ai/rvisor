@@ -34,9 +34,18 @@ from data_workloads.memory import (
     FaultyMemoryAdapter,
     MemoryAdapter,
 )
-from data_workloads.rvisor_adapter import _is_lock_wait_timeout
+from data_workloads.ports import (
+    Adapter,
+    Ambiguous,
+    CAP_DICT,
+    CAP_QUEUE,
+    FullAdapter,
+    Rejected,
+)
+from data_workloads.rvisor_adapter import RvisorAdapter, _is_lock_wait_timeout
 from data_workloads.workloads import (
     ALL_WORKLOADS,
+    COMPARABLE_WORKLOADS,
     CounterClient,
     DictRwClient,
     LockFencingClient,
@@ -53,6 +62,7 @@ from data_workloads.workloads import (
     WORKLOAD_QUEUE_REVISIONS,
     WORKLOAD_RING_FANOUT,
     WorkloadConfig,
+    encode_item_payload,
     run_workload_threaded,
 )
 
@@ -241,6 +251,7 @@ class ReferenceAdapterTests(unittest.TestCase):
         l0 = LockFencingClient(adapter, cfg, "l0", 0)
         for _ in range(5):
             l0.step(rec, timeout=0.1, intended_ns=time.monotonic_ns() - lag_ns)
+        l0.final_read(rec)
 
         ra = RingAppenderClient(adapter, cfg, "ra0", 0)
         rr = RingReaderClient(adapter, cfg, "rr0", 0)
@@ -598,9 +609,11 @@ class CrashSafeHistoryTests(unittest.TestCase):
 
     def test_truncated_partial_json_tolerated_only_as_final_line(self) -> None:
         b = _PairBuilder()
+        meta_rec = {"type": "meta", "workload": WORKLOAD_DICT_RW, "adapter": "t", "labels": {"consistency": "linearizable"}}
         valid_lines = [
             json.dumps(r, separators=(",", ":"))
-            for r in b.op(WORKLOAD_DICT_RW, "c0", "put", "k:0:0", 1)
+            for r in [meta_rec]
+            + b.op(WORKLOAD_DICT_RW, "c0", "put", "k:0:0", 1)
             + b.op(WORKLOAD_DICT_RW, "c0", "final_get", "k:0:0", 1)
         ]
         partial = '{"type":"start","workload":"dict_rw","client":"c0"'
@@ -620,6 +633,21 @@ class CrashSafeHistoryTests(unittest.TestCase):
             )
             with self.assertRaises(BadHistoryError):
                 check_history_files([bad_file])
+
+            # Truncated multi-byte UTF-8 sequence on final line -> tolerated; mid-file -> BadHistoryError.
+            utf8_tail = Path(tmp) / "utf8_tail.jsonl"
+            utf8_tail.write_bytes(("\n".join(valid_lines) + "\n").encode("utf-8") + b'{"type":"start","key":"\xe2\x9c')
+            summary_utf8 = check_history_files([utf8_tail])
+            self.assertTrue(summary_utf8["ok"], msg=json.dumps(summary_utf8, indent=2))
+
+            utf8_mid = Path(tmp) / "utf8_mid.jsonl"
+            utf8_mid.write_bytes(
+                (valid_lines[0] + "\n").encode("utf-8")
+                + b'{"type":"start","key":"\xe2\x9c\n'
+                + ("\n".join(valid_lines[1:]) + "\n").encode("utf-8")
+            )
+            with self.assertRaises(BadHistoryError):
+                check_history_files([utf8_mid])
 
 
 class AmbiguousAndEdgeCaseTests(unittest.TestCase):
@@ -913,6 +941,850 @@ class CliExitCodeTests(unittest.TestCase):
             # Missing file -> exit 2
             rc_miss, _, _ = _run_cli(["check", str(Path(tmp) / "does_not_exist.jsonl")])
             self.assertEqual(rc_miss, 2)
+
+
+class SyntheticHistoryRegressionTests(unittest.TestCase):
+    """Regression tests for reviewer synthetic histories v1..v9 (violating) and l1..l3 (legal)."""
+
+    def test_v1_dict_rollback_after_ambig_read(self) -> None:
+        b = _PairBuilder()
+        recs = [
+            {"type": "meta", "workload": WORKLOAD_DICT_RW, "adapter": "t", "labels": {"consistency": "linearizable"}},
+            *b.op(WORKLOAD_DICT_RW, "c0", "put", "k:0:0", 1, OUTCOME_OK),
+            *b.op(WORKLOAD_DICT_RW, "c0", "put", "k:0:0", 2, OUTCOME_AMBIGUOUS),
+            *b.op(WORKLOAD_DICT_RW, "c1", "get", "k:0:0", 2, OUTCOME_OK),
+            *b.op(WORKLOAD_DICT_RW, "c0", "final_get", "k:0:0", 1, OUTCOME_OK),
+        ]
+        summary = check_history_records(recs)
+        self.assertFalse(summary["ok"], msg=json.dumps(summary, indent=2))
+        self.assertIn("dict_stale_final_read", _violation_kinds(summary, WORKLOAD_DICT_RW))
+
+    def test_v2_counter_rollback_below_observed_add(self) -> None:
+        b = _PairBuilder()
+        recs = [
+            *b.op(WORKLOAD_COUNTER_CONTEND, "c0", "add", "ctr", 1, OUTCOME_OK, start_value=1, start_meta={"delta": 1}),
+            *b.op(WORKLOAD_COUNTER_CONTEND, "c1", "add", "ctr", 2, OUTCOME_OK, start_value=1, start_meta={"delta": 1}),
+            *b.op(WORKLOAD_COUNTER_CONTEND, "c2", "add", "ctr", None, OUTCOME_AMBIGUOUS, start_value=1, start_meta={"delta": 1}),
+            *b.op(WORKLOAD_COUNTER_CONTEND, "c0", "add", "ctr", 4, OUTCOME_OK, start_value=1, start_meta={"delta": 1}),
+            *b.op(WORKLOAD_COUNTER_CONTEND, "c0", "final_get", "ctr", 3, OUTCOME_OK),
+        ]
+        summary = check_history_records(recs)
+        self.assertFalse(summary["ok"], msg=json.dumps(summary, indent=2))
+        self.assertIn("counter_final_out_of_range", _violation_kinds(summary, WORKLOAD_COUNTER_CONTEND))
+
+    def test_v3_ring_ambig_append_multi_seq(self) -> None:
+        b = _PairBuilder()
+        recs = [
+            *b.op(WORKLOAD_RING_FANOUT, "a0", "append", "a0:0", 0, OUTCOME_OK, start_value="a0:0"),
+            *b.op(WORKLOAD_RING_FANOUT, "a0", "append", "a0:1", None, OUTCOME_AMBIGUOUS, start_value="a0:1"),
+            *b.op(
+                WORKLOAD_RING_FANOUT,
+                "r0",
+                "read",
+                "r0",
+                [[0, "a0:0"], [1, "a0:1"], [2, "a0:1"], [3, "a0:1"]],
+                OUTCOME_OK,
+                start_meta={"cursor_mode": "client"},
+            ),
+        ]
+        summary = check_history_records(recs)
+        self.assertFalse(summary["ok"], msg=json.dumps(summary, indent=2))
+        self.assertIn("ring_duplicate_ambiguous_append", _violation_kinds(summary, WORKLOAD_RING_FANOUT))
+
+    def test_v4_ring_all_appends_lost(self) -> None:
+        b = _PairBuilder()
+        recs = [
+            *b.op(WORKLOAD_RING_FANOUT, "a0", "append", "a0:0", 0, OUTCOME_OK, start_value="a0:0"),
+            *b.op(WORKLOAD_RING_FANOUT, "a0", "append", "a0:1", 1, OUTCOME_OK, start_value="a0:1"),
+            *b.op(WORKLOAD_RING_FANOUT, "a0", "append", "a0:2", 2, OUTCOME_OK, start_value="a0:2"),
+            *b.op(WORKLOAD_RING_FANOUT, "r0", "read", "r0", [], OUTCOME_OK, start_meta={"cursor_mode": "client"}),
+            *b.op(WORKLOAD_RING_FANOUT, "r0", "read", "r0", [], OUTCOME_OK, start_meta={"cursor_mode": "client"}),
+        ]
+        summary = check_history_records(recs)
+        self.assertFalse(summary["ok"], msg=json.dumps(summary, indent=2))
+        self.assertIn("ring_dropped_append", _violation_kinds(summary, WORKLOAD_RING_FANOUT))
+
+    def test_v5_ring_gap_beyond_seek_earliest(self) -> None:
+        b = _PairBuilder()
+        recs: list[dict] = []
+        for i in range(15):
+            recs.extend(b.op(WORKLOAD_RING_FANOUT, "a0", "append", f"a0:{i}", i, OUTCOME_OK, start_value=f"a0:{i}"))
+        recs.extend(
+            b.op(WORKLOAD_RING_FANOUT, "r0", "read", "r0", [[0, "a0:0"]], OUTCOME_OK, start_meta={"cursor_mode": "client"})
+        )
+        recs.extend(
+            b.op(
+                WORKLOAD_RING_FANOUT,
+                "r0",
+                "read",
+                "r0",
+                {"lagged": True, "requested_seq": 1, "earliest_seq": 5, "tail_seq": 15},
+                OUTCOME_OK,
+                start_meta={"cursor_mode": "client"},
+            )
+        )
+        recs.extend(b.op(WORKLOAD_RING_FANOUT, "r0", "seek_earliest", "r0", 5, OUTCOME_OK))
+        recs.extend(
+            b.op(WORKLOAD_RING_FANOUT, "r0", "read", "r0", [[12, "a0:12"]], OUTCOME_OK, start_meta={"cursor_mode": "client"})
+        )
+        summary = check_history_records(recs)
+        self.assertFalse(summary["ok"], msg=json.dumps(summary, indent=2))
+        self.assertIn("ring_seq_gap", _violation_kinds(summary, WORKLOAD_RING_FANOUT))
+
+    def test_v6_lock_token_regression_and_stale_check(self) -> None:
+        b = _PairBuilder()
+        recs = [
+            *b.op(WORKLOAD_LOCK_FENCING, "c0", "acquire", "lk", 10, OUTCOME_OK),
+            *b.op(
+                WORKLOAD_LOCK_FENCING,
+                "c0",
+                "reg_cas",
+                "register",
+                {"token": 10, "expected_version": 0, "swapped": True, "new_version": 1},
+                OUTCOME_OK,
+            ),
+            *b.op(WORKLOAD_LOCK_FENCING, "c0", "release", "lk", {"token": 10}, OUTCOME_OK),
+            *b.op(WORKLOAD_LOCK_FENCING, "c0", "acquire", "lk", 2, OUTCOME_OK),
+            *b.op(WORKLOAD_LOCK_FENCING, "c0", "reg_read", "register", {"token": 10, "version": 1}, OUTCOME_OK),
+            *b.op(
+                WORKLOAD_LOCK_FENCING,
+                "c0",
+                "reg_refused",
+                "register",
+                {"token": 2, "register_token": 10, "register_version": 1},
+                OUTCOME_OK,
+            ),
+            *b.op(WORKLOAD_LOCK_FENCING, "c0", "check", "lk", {"token": 2, "valid": True}, OUTCOME_OK),
+        ]
+        summary = check_history_records(recs)
+        self.assertFalse(summary["ok"], msg=json.dumps(summary, indent=2))
+        kinds = _violation_kinds(summary, WORKLOAD_LOCK_FENCING)
+        self.assertIn("lock_token_non_monotonic", kinds)
+        self.assertIn("lock_stale_check_valid", kinds)
+
+    def test_v7_queue_phantom_in_ambig_claimed(self) -> None:
+        b = _PairBuilder()
+        recs = [
+            *b.op(WORKLOAD_QUEUE_MPMC, "p0", "put", "p0:0", "p0:0", OUTCOME_OK),
+            *b.op(WORKLOAD_QUEUE_MPMC, "c0", "get", "p0:0", "p0:0", OUTCOME_OK),
+            *b.op(
+                WORKLOAD_QUEUE_MPMC,
+                "c0",
+                "get",
+                None,
+                None,
+                OUTCOME_AMBIGUOUS,
+                start_meta={"max_items": 1},
+                meta={"claimed_items": ["phantom:99"]},
+            ),
+        ]
+        summary = check_history_records(recs)
+        self.assertFalse(summary["ok"], msg=json.dumps(summary, indent=2))
+        self.assertIn("queue_phantom_delivery", _violation_kinds(summary, WORKLOAD_QUEUE_MPMC))
+
+    def test_v8_queue_ambig_get_overbudget(self) -> None:
+        b = _PairBuilder()
+        recs = [
+            *b.op(WORKLOAD_QUEUE_MPMC, "p0", "put", "p0:0", "p0:0", OUTCOME_OK),
+            *b.op(WORKLOAD_QUEUE_MPMC, "p0", "put", "p0:1", "p0:1", OUTCOME_OK),
+            b.start(WORKLOAD_QUEUE_MPMC, "c0", "get", None, None, start_ns=3000, meta={"max_items": 1}),
+        ]
+        summary = check_history_records(recs)
+        self.assertFalse(summary["ok"], msg=json.dumps(summary, indent=2))
+        self.assertIn("queue_dropped_item", _violation_kinds(summary, WORKLOAD_QUEUE_MPMC))
+
+    def test_v9_dict_stale_read_your_own_write(self) -> None:
+        b = _PairBuilder()
+        recs = [
+            {"type": "meta", "workload": WORKLOAD_DICT_RW, "adapter": "t", "labels": {"consistency": "linearizable"}},
+            *b.op(WORKLOAD_DICT_RW, "c0", "put", "k:0:0", 1, OUTCOME_OK),
+            *b.op(WORKLOAD_DICT_RW, "c0", "put", "k:0:0", 2, OUTCOME_OK),
+            *b.op(WORKLOAD_DICT_RW, "c0", "get", "k:0:0", 1, OUTCOME_OK),
+            *b.op(WORKLOAD_DICT_RW, "c0", "final_get", "k:0:0", 2, OUTCOME_OK),
+        ]
+        summary = check_history_records(recs)
+        self.assertFalse(summary["ok"], msg=json.dumps(summary, indent=2))
+        self.assertIn("dict_non_monotonic_read", _violation_kinds(summary, WORKLOAD_DICT_RW))
+
+    def test_l1_legal_ambig_put_once_and_killed_get(self) -> None:
+        b = _PairBuilder()
+        recs = [
+            *b.op(WORKLOAD_QUEUE_MPMC, "p0", "put", "p0:0", "p0:0", OUTCOME_OK),
+            *b.op(WORKLOAD_QUEUE_MPMC, "p0", "put", "p0:1", "p0:1", OUTCOME_AMBIGUOUS),
+            *b.op(WORKLOAD_QUEUE_MPMC, "c0", "get", "p0:1", "p0:1", OUTCOME_OK),
+            b.start(WORKLOAD_QUEUE_MPMC, "c1", "get", None, None, start_ns=3000, meta={"max_items": 1}),
+        ]
+        summary = check_history_records(recs)
+        self.assertTrue(summary["ok"], msg=json.dumps(summary, indent=2))
+
+    def test_l2_legal_redelivery_after_ambig_ack(self) -> None:
+        b = _PairBuilder()
+        recs = [
+            *b.op(WORKLOAD_QUEUE_MPMC, "p0", "put", "p0:0", "p0:0", OUTCOME_OK),
+            *b.op(
+                WORKLOAD_QUEUE_MPMC,
+                "c0",
+                "get",
+                None,
+                None,
+                OUTCOME_AMBIGUOUS,
+                start_meta={"max_items": 1},
+                meta={"claimed_items": ["p0:0"]},
+            ),
+            *b.op(WORKLOAD_QUEUE_MPMC, "c1", "get", "p0:0", "p0:0", OUTCOME_OK),
+        ]
+        summary = check_history_records(recs)
+        self.assertTrue(summary["ok"], msg=json.dumps(summary, indent=2))
+
+    def test_l3_legal_counter_mixed_deltas(self) -> None:
+        b = _PairBuilder()
+        recs = [
+            *b.op(WORKLOAD_COUNTER_CONTEND, "c0", "add", "ctr", 1, OUTCOME_OK, start_value=1, start_meta={"delta": 1}),
+            *b.op(WORKLOAD_COUNTER_CONTEND, "c1", "add", "ctr", 0, OUTCOME_OK, start_value=-1, start_meta={"delta": -1}),
+            *b.op(WORKLOAD_COUNTER_CONTEND, "c0", "add", "ctr", 1, OUTCOME_OK, start_value=1, start_meta={"delta": 1}),
+            *b.op(WORKLOAD_COUNTER_CONTEND, "c0", "final_get", "ctr", 1, OUTCOME_OK),
+        ]
+        summary = check_history_records(recs)
+        self.assertTrue(summary["ok"], msg=json.dumps(summary, indent=2))
+
+
+class CheckerAdditionalInvariantTests(unittest.TestCase):
+    """Additional tests for Findings 1, 2, 3, 6, 10, and 11."""
+
+    def test_ring_non_monotonic_append_and_killed_or_lagged_readers(self) -> None:
+        b = _PairBuilder()
+        non_mono = [
+            *b.op(WORKLOAD_RING_FANOUT, "a0", "append", "a0:0", 2, OUTCOME_OK, start_value="a0:0"),
+            *b.op(WORKLOAD_RING_FANOUT, "a0", "append", "a0:1", 1, OUTCOME_OK, start_value="a0:1"),
+            *b.op(WORKLOAD_RING_FANOUT, "r0", "read", "r0", [[1, "a0:1"], [2, "a0:0"]], OUTCOME_OK),
+        ]
+        s_nm = check_history_records(non_mono)
+        self.assertFalse(s_nm["ok"])
+        self.assertIn("ring_append_not_monotonic", _violation_kinds(s_nm, WORKLOAD_RING_FANOUT))
+
+        # Killed reader (last op incomplete) must not trigger ring_dropped_append.
+        b = _PairBuilder()
+        killed = [
+            *b.op(WORKLOAD_RING_FANOUT, "a0", "append", "a0:0", 0, OUTCOME_OK, start_value="a0:0"),
+            *b.op(WORKLOAD_RING_FANOUT, "a0", "append", "a0:1", 1, OUTCOME_OK, start_value="a0:1"),
+            *b.op(WORKLOAD_RING_FANOUT, "r0", "read", "r0", [[0, "a0:0"]], OUTCOME_OK),
+            b.start(WORKLOAD_RING_FANOUT, "r0", "read", "r0", None, start_ns=3000),
+        ]
+        self.assertTrue(check_history_records(killed)["ok"])
+
+        # Reader whose last non-empty read was followed by a lag event must not trigger ring_dropped_append.
+        b = _PairBuilder()
+        trailing_lag = [
+            *b.op(WORKLOAD_RING_FANOUT, "a0", "append", "a0:0", 0, OUTCOME_OK, start_value="a0:0"),
+            *b.op(WORKLOAD_RING_FANOUT, "a0", "append", "a0:1", 1, OUTCOME_OK, start_value="a0:1"),
+            *b.op(WORKLOAD_RING_FANOUT, "r0", "read", "r0", [[0, "a0:0"]], OUTCOME_OK),
+            *b.op(
+                WORKLOAD_RING_FANOUT,
+                "r0",
+                "read",
+                "r0",
+                {"lagged": True, "requested_seq": 1, "earliest_seq": 1, "tail_seq": 2},
+                OUTCOME_OK,
+            ),
+        ]
+        self.assertTrue(check_history_records(trailing_lag)["ok"])
+
+    def test_counter_bounds_monotonicity_negative_and_zero_deltas(self) -> None:
+        # Out-of-bounds add return value caught even with mixed deltas.
+        b = _PairBuilder()
+        oob = [
+            *b.op(WORKLOAD_COUNTER_CONTEND, "c0", "add", "ctr", 10, OUTCOME_OK, start_value=1, start_meta={"delta": 1}),
+            *b.op(WORKLOAD_COUNTER_CONTEND, "c1", "add", "ctr", 0, OUTCOME_OK, start_value=-1, start_meta={"delta": -1}),
+            *b.op(WORKLOAD_COUNTER_CONTEND, "c0", "final_get", "ctr", 0, OUTCOME_OK),
+        ]
+        s_oob = check_history_records(oob)
+        self.assertFalse(s_oob["ok"])
+        self.assertIn("counter_add_out_of_range", _violation_kinds(s_oob, WORKLOAD_COUNTER_CONTEND))
+
+        # Per-client non-monotonic add under all-positive deltas caught.
+        b = _PairBuilder()
+        non_mono = [
+            *b.op(WORKLOAD_COUNTER_CONTEND, "c0", "add", "ctr", 2, OUTCOME_OK, start_value=1, start_meta={"delta": 1}),
+            *b.op(WORKLOAD_COUNTER_CONTEND, "c1", "add", "ctr", 3, OUTCOME_OK, start_value=1, start_meta={"delta": 1}),
+            *b.op(WORKLOAD_COUNTER_CONTEND, "c0", "add", "ctr", 1, OUTCOME_OK, start_value=1, start_meta={"delta": 1}),
+            *b.op(WORKLOAD_COUNTER_CONTEND, "c0", "final_get", "ctr", 3, OUTCOME_OK),
+        ]
+        s_nm = check_history_records(non_mono)
+        self.assertFalse(s_nm["ok"])
+        self.assertIn("counter_non_monotonic_add", _violation_kinds(s_nm, WORKLOAD_COUNTER_CONTEND))
+
+        # All-negative deltas: rollback above observed add caught.
+        b = _PairBuilder()
+        neg_rb = [
+            *b.op(WORKLOAD_COUNTER_CONTEND, "c0", "add", "ctr", -1, OUTCOME_OK, start_value=-1, start_meta={"delta": -1}),
+            *b.op(WORKLOAD_COUNTER_CONTEND, "c1", "add", "ctr", None, OUTCOME_AMBIGUOUS, start_value=-1, start_meta={"delta": -1}),
+            *b.op(WORKLOAD_COUNTER_CONTEND, "c0", "add", "ctr", -3, OUTCOME_OK, start_value=-1, start_meta={"delta": -1}),
+            *b.op(WORKLOAD_COUNTER_CONTEND, "c0", "final_get", "ctr", -2, OUTCOME_OK),
+        ]
+        s_neg = check_history_records(neg_rb)
+        self.assertFalse(s_neg["ok"])
+        self.assertIn("counter_final_out_of_range", _violation_kinds(s_neg, WORKLOAD_COUNTER_CONTEND))
+
+        # Zero delta mixed with positive allows duplicate return values while enforcing bounds.
+        b = _PairBuilder()
+        with_zero = [
+            *b.op(WORKLOAD_COUNTER_CONTEND, "c0", "add", "ctr", 1, OUTCOME_OK, start_value=1, start_meta={"delta": 1}),
+            *b.op(WORKLOAD_COUNTER_CONTEND, "c1", "add", "ctr", 1, OUTCOME_OK, start_value=0, start_meta={"delta": 0}),
+            *b.op(WORKLOAD_COUNTER_CONTEND, "c0", "final_get", "ctr", 1, OUTCOME_OK),
+        ]
+        self.assertTrue(check_history_records(with_zero)["ok"])
+
+    def test_dict_missing_meta_or_consistency_is_bad_history_exit_2(self) -> None:
+        b = _PairBuilder()
+        no_meta = [
+            *b.op(WORKLOAD_DICT_RW, "c0", "put", "k:0:0", 1),
+            *b.op(WORKLOAD_DICT_RW, "c0", "final_get", "k:0:0", 1),
+        ]
+        with self.assertRaises(BadHistoryError):
+            check_history_records(no_meta)
+
+        no_consistency = [
+            {"type": "meta", "workload": WORKLOAD_DICT_RW, "adapter": "t", "labels": {"runtime": "t"}},
+            *no_meta,
+        ]
+        with self.assertRaises(BadHistoryError):
+            check_history_records(no_consistency)
+
+        with tempfile.TemporaryDirectory(prefix="dw-nometa-") as tmp:
+            p = Path(tmp) / "dict_nometa.jsonl"
+            p.write_text("\n".join(json.dumps(r) for r in no_meta) + "\n", encoding="utf-8")
+            buf_out, buf_err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(buf_out), contextlib.redirect_stderr(buf_err):
+                rc = cli_main(["check", str(p)])
+            self.assertEqual(rc, 2)
+
+        # Under eventual consistency, v1 and v9 linearizable-only checks do not fire.
+        b = _PairBuilder()
+        ev = [
+            {"type": "meta", "workload": WORKLOAD_DICT_RW, "adapter": "t", "labels": {"consistency": "eventual"}},
+            *b.op(WORKLOAD_DICT_RW, "c0", "put", "k:0:0", 1, OUTCOME_OK),
+            *b.op(WORKLOAD_DICT_RW, "c0", "put", "k:0:0", 2, OUTCOME_AMBIGUOUS),
+            *b.op(WORKLOAD_DICT_RW, "c1", "get", "k:0:0", 2, OUTCOME_OK),
+            *b.op(WORKLOAD_DICT_RW, "c0", "final_get", "k:0:0", 1, OUTCOME_OK),
+        ]
+        self.assertTrue(check_history_records(ev)["ok"])
+
+    def test_queue_claimed_items_validation_and_revisions_phantom_check(self) -> None:
+        # Non-list claimed_items -> BadHistoryError.
+        b = _PairBuilder()
+        bad_claimed = [
+            *b.op(WORKLOAD_QUEUE_MPMC, "p0", "put", "p0:0", "p0:0", OUTCOME_OK),
+            *b.op(
+                WORKLOAD_QUEUE_MPMC,
+                "c0",
+                "get",
+                None,
+                None,
+                OUTCOME_AMBIGUOUS,
+                start_meta={"max_items": 1},
+                meta={"claimed_items": "p0:0"},
+            ),
+        ]
+        with self.assertRaises(BadHistoryError):
+            check_history_records(bad_claimed)
+
+        # queue_revisions: phantom and wrong-queue items in claimed_items are caught.
+        b = _PairBuilder()
+        q1, q2 = "fnq:t@1", "fnq:t@2"
+        qrev_bad = [
+            *b.op(WORKLOAD_QUEUE_REVISIONS, "p0", "put", "p0:0", "p0:0", OUTCOME_OK, start_meta={"queue": q1}),
+            *b.op(WORKLOAD_QUEUE_REVISIONS, "c0", "get", "p0:0", "p0:0", OUTCOME_OK, start_meta={"queue": q1}),
+            *b.op(
+                WORKLOAD_QUEUE_REVISIONS,
+                "c0",
+                "get",
+                None,
+                None,
+                OUTCOME_AMBIGUOUS,
+                start_meta={"queue": q2, "max_items": 2},
+                meta={"claimed_items": ["p0:0", "phantom:1"]},
+            ),
+        ]
+        s_qr = check_history_records(qrev_bad)
+        self.assertFalse(s_qr["ok"])
+        kinds = _violation_kinds(s_qr, WORKLOAD_QUEUE_REVISIONS)
+        self.assertIn("queue_phantom_delivery", kinds)
+        self.assertIn("queue_wrong_queue_delivery", kinds)
+
+    def test_duplicate_completed_op_id_and_bool_as_int_are_bad_history(self) -> None:
+        b = _PairBuilder()
+        pair = b.op(WORKLOAD_QUEUE_MPMC, "p0", "put", "p0:0", "p0:0", OUTCOME_OK)
+        with self.assertRaises(BadHistoryError):
+            check_history_records(pair + pair)
+
+        with tempfile.TemporaryDirectory(prefix="dw-dup-") as tmp:
+            p = Path(tmp) / "q.jsonl"
+            p.write_text("\n".join(json.dumps(r) for r in pair) + "\n", encoding="utf-8")
+            with self.assertRaises(BadHistoryError):
+                check_history_files([p, p])
+
+        # bool is not accepted as int in checker.py
+        b = _PairBuilder()
+        bool_dict = [
+            {"type": "meta", "workload": WORKLOAD_DICT_RW, "adapter": "t", "labels": {"consistency": "linearizable"}},
+            *b.op(WORKLOAD_DICT_RW, "c0", "put", "k:0:0", True, OUTCOME_OK),
+        ]
+        with self.assertRaises(BadHistoryError):
+            check_history_records(bool_dict)
+
+        b = _PairBuilder()
+        bool_ctr = [
+            *b.op(WORKLOAD_COUNTER_CONTEND, "c0", "add", "ctr", True, OUTCOME_OK, start_value=1, start_meta={"delta": 1}),
+        ]
+        with self.assertRaises(BadHistoryError):
+            check_history_records(bool_ctr)
+
+    def test_comparable_only_adapter_satisfies_adapter_protocol(self) -> None:
+        mem = MemoryAdapter()
+
+        class _ComparableOnly:
+            name = "comparable-only"
+
+            def capabilities(self) -> frozenset[str]:
+                return frozenset({CAP_DICT, CAP_QUEUE})
+
+            def labels(self) -> dict[str, str]:
+                return {"runtime": "comparable-only", "consistency": "linearizable", "durability": "memory"}
+
+            def open_dict(self, name: str):
+                return mem.open_dict(name)
+
+            def open_queue(self, name: str):
+                return mem.open_queue(name)
+
+            def close(self) -> None:
+                pass
+
+        comp = _ComparableOnly()
+        self.assertIsInstance(comp, Adapter)
+        self.assertNotIsInstance(comp, FullAdapter)
+        self.assertIsInstance(mem, FullAdapter)
+
+        cfg = WorkloadConfig(name_prefix="comp", num_clients=2, ops_per_client=6, drain_idle_rounds=2)
+        for wl in COMPARABLE_WORKLOADS:
+            rec = InMemoryRecorder(workload=wl, adapter=comp.name, labels=comp.labels())
+            run_workload_threaded(wl, comp, cfg, rec)
+            self.assertTrue(check_history_records(rec.records)["ok"])
+
+
+class _StubSdk:
+    """Minimal public-API stub of the `rvisor` SDK for deterministic adapter unit tests."""
+
+    class DataError(Exception):
+        def __init__(self, message: str = "") -> None:
+            super().__init__(message)
+            self.message = message
+
+    class NotLeaderError(DataError):
+        def __init__(self, message: str = "not leader", *, leader_addr: str = "") -> None:
+            super().__init__(message)
+            self.leader_addr = leader_addr
+
+    class DrainingError(DataError):
+        pass
+
+    class RingLaggedError(DataError):
+        def __init__(
+            self,
+            message: str = "lagged",
+            *,
+            requested_seq: int = 0,
+            earliest_seq: int = 5,
+            tail_seq: int = 10,
+        ) -> None:
+            super().__init__(message)
+            self.requested_seq = requested_seq
+            self.earliest_seq = earliest_seq
+            self.tail_seq = tail_seq
+
+    class DataTimeoutError(DataError):
+        pass
+
+    class TransportError(DataError):
+        pass
+
+    class TxConflictError(DataError):
+        pass
+
+    class LockContendedError(DataError):
+        pass
+
+    class LockExpiredError(DataError):
+        pass
+
+    class LockTakenError(DataError):
+        pass
+
+    class LockNotHeldError(DataError):
+        pass
+
+    class LockMode:
+        EXCLUSIVE = "exclusive"
+
+    class data_client:
+        MAX_LONG_POLL_WAIT_MS = 60_000
+
+    class _Msg:
+        def __init__(self, raw: bytes, delivery_id: int) -> None:
+            self.raw = raw
+            self.delivery_id = delivery_id
+
+    class _LockRes:
+        def __init__(self, token: int) -> None:
+            self.fencing_token = token
+
+    def __init__(self) -> None:
+        self.clients: list[object] = []
+        self.counter_add_fn = lambda delta, durable: 1
+        self.counter_get_fn = lambda stale_ok: 1
+        self.dict_get_fn = lambda key, stale_ok: b"v"
+        self.queue_get_many_fn = lambda n, timeout, auto_ack, consumer: []
+        self.queue_ack_fn = lambda *dids: len(dids)
+        self.lock_acquire_fn = lambda oid, hid, mode, ttl_ms, wait_ms: self._LockRes(1)
+
+    def DataClient(self, *, url: str, timeout: float = 10.0) -> object:
+        sdk = self
+
+        class _Client:
+            def __init__(self) -> None:
+                raw = url.strip()
+                self.url = raw if "://" in raw else f"rvdt://{raw}"
+                self.timeout = timeout
+                self.closed = False
+
+            def lock_acquire(self, oid: int, hid: str, mode: str, *, ttl_ms: int, wait_ms: int):
+                return sdk.lock_acquire_fn(oid, hid, mode, ttl_ms, wait_ms)
+
+            def lock_check(self, oid: int, hid: str, tok: int) -> None:
+                pass
+
+            def lock_release(self, oid: int, hid: str, tok: int) -> None:
+                pass
+
+            def close(self) -> None:
+                self.closed = True
+
+        cli = _Client()
+        self.clients.append(cli)
+        return cli
+
+    def Dict(self, name: str, **kwargs: object) -> object:
+        sdk = self
+
+        class _DictObj:
+            def get(self, key: str, *, stale_ok: bool = False):
+                return sdk.dict_get_fn(key, stale_ok)
+
+            def put(self, key: str, raw: bytes, *, durable: bool = True) -> None:
+                pass
+
+        return _DictObj()
+
+    def Counter(self, name: str, **kwargs: object) -> object:
+        sdk = self
+
+        class _CounterObj:
+            def add(self, delta: int, *, durable: bool = True) -> int:
+                return sdk.counter_add_fn(delta, durable)
+
+            def get(self, *, stale_ok: bool = False) -> int:
+                return sdk.counter_get_fn(stale_ok)
+
+        return _CounterObj()
+
+    def Queue(self, name: str, **kwargs: object) -> object:
+        sdk = self
+
+        class _QueueObj:
+            def get_many(self, n: int, *, timeout: float = 0.0, auto_ack: bool = False, consumer: str = ""):
+                return sdk.queue_get_many_fn(n, timeout, auto_ack, consumer)
+
+            def ack(self, *dids: int) -> int:
+                return sdk.queue_ack_fn(*dids)
+
+        return _QueueObj()
+
+    def Lock(self, name: str, **kwargs: object) -> object:
+        class _LockObj:
+            object_id = 42
+
+        return _LockObj()
+
+
+class RvisorAdapterErrorMappingTests(unittest.TestCase):
+    """Deterministic unit tests for RvisorAdapter error mapping (Finding 5 & 8)."""
+
+    def _make_adapter(self, **kwargs: object) -> tuple[_StubSdk, RvisorAdapter]:
+        sdk = _StubSdk()
+        adapter = RvisorAdapter(
+            ["127.0.0.1:4001", "127.0.0.1:4002", "127.0.0.1:4003"],
+            sdk=sdk,
+            **kwargs,  # type: ignore[arg-type]
+        )
+        return sdk, adapter
+
+    def test_not_leader_and_draining_map_to_rejected_and_update_target(self) -> None:
+        sdk, adapter = self._make_adapter()
+        ctr = adapter.open_counter("c")
+
+        # NotLeaderError with bare host:port hint -> Rejected and target jumps to index 2.
+        sdk.counter_add_fn = lambda d, dur: (_ for _ in ()).throw(
+            sdk.NotLeaderError("not leader", leader_addr="127.0.0.1:4003")
+        )
+        with self.assertRaises(Rejected):
+            ctr.add(1)
+        self.assertEqual(adapter._current_target()[0], 2)
+
+        # NotLeaderError with rvdt:// hint -> Rejected and target jumps to index 1.
+        sdk.counter_add_fn = lambda d, dur: (_ for _ in ()).throw(
+            sdk.NotLeaderError("not leader", leader_addr="rvdt://127.0.0.1:4002")
+        )
+        with self.assertRaises(Rejected):
+            ctr.add(1)
+        self.assertEqual(adapter._current_target()[0], 1)
+
+        # DrainingError -> Rejected and target rotates away from index 1.
+        sdk.counter_add_fn = lambda d, dur: (_ for _ in ()).throw(sdk.DrainingError("draining"))
+        with self.assertRaises(Rejected):
+            ctr.add(1)
+        self.assertNotEqual(adapter._current_target()[0], 1)
+
+    def test_counter_add_timeout_and_transport_errors(self) -> None:
+        sdk, adapter = self._make_adapter()
+        ctr = adapter.open_counter("c")
+
+        # DataTimeoutError on CounterAdd -> Ambiguous (catches Mutation (c)).
+        sdk.counter_add_fn = lambda d, dur: (_ for _ in ()).throw(sdk.DataTimeoutError("raft proposal timed out"))
+        with self.assertRaises(Ambiguous):
+            ctr.add(1)
+
+        # Post-send TransportError on CounterAdd -> Ambiguous (also catches Mutation (c)).
+        sdk.counter_add_fn = lambda d, dur: (_ for _ in ()).throw(sdk.TransportError("connection reset by peer"))
+        with self.assertRaises(Ambiguous):
+            ctr.add(1)
+
+        # Pre-send connect failure on non-idempotent CounterAdd -> Rejected.
+        sdk.counter_add_fn = lambda d, dur: (_ for _ in ()).throw(
+            sdk.TransportError("failed to connect to RVDT server rvdt://127.0.0.1:4001: connection refused")
+        )
+        with self.assertRaises(Rejected):
+            ctr.add(1)
+
+        # Pre-send connect failure on idempotent CounterGet (SDK may retry on reused socket) -> Ambiguous.
+        sdk.counter_get_fn = lambda stale_ok: (_ for _ in ()).throw(
+            sdk.TransportError("failed to connect to RVDT server rvdt://127.0.0.1:4001: connection refused")
+        )
+        with self.assertRaises(Ambiguous):
+            ctr.get()
+
+        # Post-send TransportError on idempotent DictGet -> Ambiguous.
+        d = adapter.open_dict("d")
+        sdk.dict_get_fn = lambda k, stale_ok: (_ for _ in ()).throw(sdk.TransportError("EOF while reading header"))
+        with self.assertRaises(Ambiguous):
+            d.get("k")
+
+    def test_lock_acquire_timeout_wait_vs_proposal(self) -> None:
+        sdk, adapter = self._make_adapter()
+        lk = adapter.open_lock("lk")
+
+        # Definite wait-deadline expiry -> returns None (not Ambiguous).
+        sdk.lock_acquire_fn = lambda oid, hid, mode, ttl_ms, wait_ms: (_ for _ in ()).throw(
+            sdk.DataTimeoutError("timed out waiting 50ms to acquire lock for 'rvisor-holder-1'")
+        )
+        self.assertIsNone(lk.acquire(0.2, 0.05))
+
+        # Raft proposal / commit timeout -> raises Ambiguous.
+        sdk.lock_acquire_fn = lambda oid, hid, mode, ttl_ms, wait_ms: (_ for _ in ()).throw(
+            sdk.DataTimeoutError("raft proposal timed out")
+        )
+        with self.assertRaises(Ambiguous):
+            lk.acquire(0.2, 0.05)
+
+    def test_queue_get_many_claim_and_ack_mapping(self) -> None:
+        sdk, adapter = self._make_adapter(queue_visibility_timeout=2.5)
+        q = adapter.open_queue("q")
+        self.assertEqual(q.visibility_timeout_s, 2.5)
+
+        # Claim failure (DataTimeoutError / post-send TransportError) -> Ambiguous with items == [].
+        sdk.queue_get_many_fn = lambda n, t, auto_ack, c: (_ for _ in ()).throw(sdk.DataTimeoutError("timeout"))
+        with self.assertRaises(Ambiguous) as cm_t:
+            q.get_many(2, timeout=0.05)
+        self.assertEqual(cm_t.exception.items, [])
+
+        sdk.queue_get_many_fn = lambda n, t, auto_ack, c: (_ for _ in ()).throw(sdk.TransportError("socket closed"))
+        with self.assertRaises(Ambiguous) as cm_tr:
+            q.get_many(2, timeout=0.05)
+        self.assertEqual(cm_tr.exception.items, [])
+
+        # Claim succeeds with 2 messages; ack returns 0 -> Ambiguous with claimed payloads (Finding 5).
+        m1, m2 = sdk._Msg(b"p1", 101), sdk._Msg(b"p2", 102)
+        sdk.queue_get_many_fn = lambda n, t, auto_ack, c: [m1, m2]
+        sdk.queue_ack_fn = lambda *dids: 0
+        with self.assertRaises(Ambiguous) as cm_zero:
+            q.get_many(2, timeout=0.05)
+        self.assertEqual(cm_zero.exception.items, [b"p1", b"p2"])
+
+        # Partial ack (1 of 2) -> Ambiguous with claimed payloads.
+        sdk.queue_ack_fn = lambda *dids: 1
+        with self.assertRaises(Ambiguous) as cm_part:
+            q.get_many(2, timeout=0.05)
+        self.assertEqual(cm_part.exception.items, [b"p1", b"p2"])
+
+        # Ack transport/timeout failure -> Ambiguous with claimed payloads.
+        sdk.queue_ack_fn = lambda *dids: (_ for _ in ()).throw(sdk.DataTimeoutError("ack timed out"))
+        with self.assertRaises(Ambiguous) as cm_ackt:
+            q.get_many(2, timeout=0.05)
+        self.assertEqual(cm_ackt.exception.items, [b"p1", b"p2"])
+
+        # Full ack -> returns payloads cleanly.
+        sdk.queue_ack_fn = lambda *dids: len(dids)
+        self.assertEqual(q.get_many(2, timeout=0.05), [b"p1", b"p2"])
+
+
+class WorkloadBehaviorTests(unittest.TestCase):
+    """Tests for Finding 5b (ambiguous claim drain wait) and Finding 9 (post-mark duration)."""
+
+    def test_queue_drain_waits_past_visibility_timeout_after_ambiguous_claim(self) -> None:
+        vis_s = 0.25
+
+        class _DelayedRedeliveryQueue:
+            visibility_timeout_s = vis_s
+
+            def __init__(self) -> None:
+                self._items: list[bytes] = []
+                self._in_flight: list[tuple[float, bytes]] = []
+                self._injected = False
+
+            def put(self, item: bytes) -> None:
+                self._items.append(bytes(item))
+
+            def put_many(self, items) -> None:
+                for x in items:
+                    self._items.append(bytes(x))
+
+            def _reap(self) -> None:
+                now = time.monotonic()
+                still: list[tuple[float, bytes]] = []
+                for exp, raw in self._in_flight:
+                    if now >= exp:
+                        self._items.append(raw)
+                    else:
+                        still.append((exp, raw))
+                self._in_flight = still
+
+            def get(self, timeout: float = 0.0) -> bytes | None:
+                batch = self.get_many(1, timeout=timeout)
+                return batch[0] if batch else None
+
+            def get_many(self, n: int, timeout: float = 0.0) -> list[bytes]:
+                self._reap()
+                if self._items and not self._injected:
+                    self._injected = True
+                    claimed = self._items.pop(0)
+                    self._in_flight.append((time.monotonic() + vis_s, claimed))
+                    raise Ambiguous("simulated claim timeout", items=[])
+                if self._items:
+                    out = self._items[:n]
+                    del self._items[:n]
+                    return out
+                if timeout > 0.0:
+                    time.sleep(min(timeout, 0.05))
+                return []
+
+        class _Adapter:
+            name = "delayed-q"
+
+            def __init__(self) -> None:
+                self._q = _DelayedRedeliveryQueue()
+
+            def capabilities(self) -> frozenset[str]:
+                return frozenset({CAP_QUEUE})
+
+            def labels(self) -> dict[str, str]:
+                return {"runtime": "test", "consistency": "linearizable", "durability": "memory"}
+
+            def open_dict(self, name: str):
+                raise NotImplementedError
+
+            def open_queue(self, name: str):
+                return self._q
+
+            def close(self) -> None:
+                pass
+
+        adapter = _Adapter()
+        cfg = WorkloadConfig(
+            name_prefix="vis",
+            num_clients=2,
+            ops_per_client=1,
+            queue_get_timeout_s=0.02,
+            drain_idle_rounds=2,
+            drain_timeout_s=5.0,
+        )
+        rec = InMemoryRecorder(workload=WORKLOAD_QUEUE_MPMC, adapter=adapter.name, labels=adapter.labels())
+        prod = QueueProducerClient(adapter, cfg, "p0", 0)
+        cons = QueueConsumerClient(adapter, cfg, "c0", 0)
+        prod.step(rec)
+        outcome, _ = cons.step(rec, timeout=0.02)
+        self.assertEqual(outcome, OUTCOME_AMBIGUOUS)
+        self.assertTrue(cons.saw_ambiguous_claim)
+        t0 = time.monotonic()
+        cons.drain(rec)
+        elapsed = time.monotonic() - t0
+        self.assertGreaterEqual(elapsed, vis_s)
+        summary = check_history_records(rec.records)
+        self.assertTrue(summary["ok"], msg=json.dumps(summary, indent=2))
+        self.assertEqual(summary["workloads"][WORKLOAD_QUEUE_MPMC]["metrics"]["unique_delivered"], 1)
+
+    def test_post_mark_duration_starts_clock_when_mark_appears(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="dw-postmark-") as tmp:
+            mark_file = Path(tmp) / "kill.mark"
+            out_dir = Path(tmp) / "out"
+
+            # --post-mark-duration without --mark-file -> exit 2
+            buf_out, buf_err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(buf_out), contextlib.redirect_stderr(buf_err):
+                rc_bad = cli_main(["run", "--adapter", "memory", "--workloads", "dict_rw", "--post-mark-duration", "1"])
+            self.assertEqual(rc_bad, 2)
+
+            # Write mark_file 0.2s after start; workload runs ~0.25s post-mark, far less than --duration 10.
+            adapter = MemoryAdapter()
+            cfg = WorkloadConfig(
+                name_prefix="pm",
+                num_clients=2,
+                ops_per_client=None,
+                duration_s=10.0,
+                post_mark_duration_s=0.25,
+                drain_idle_rounds=2,
+            )
+            hpath = out_dir / "qrev.jsonl"
+            import threading
+
+            def _write_mark() -> None:
+                time.sleep(0.2)
+                mark_file.write_text("kill\n", encoding="utf-8")
+
+            t = threading.Thread(target=_write_mark)
+            t0 = time.monotonic()
+            t.start()
+            with HistoryRecorder(
+                hpath, workload=WORKLOAD_QUEUE_REVISIONS, adapter=adapter.name, labels=adapter.labels(), mark_file=mark_file
+            ) as rec:
+                run_workload_threaded(WORKLOAD_QUEUE_REVISIONS, adapter, cfg, rec)
+            t.join()
+            elapsed = time.monotonic() - t0
+            self.assertLess(elapsed, 4.0)
+            summary = check_history_files([hpath])
+            self.assertTrue(summary["ok"], msg=json.dumps(summary, indent=2))
+            info = summary["workloads"][WORKLOAD_QUEUE_REVISIONS]
+            self.assertGreater(info["ok_before_mark"], 0)
+            self.assertGreater(info["ok_after_mark"], 0)
+            self.assertEqual(set(info["metrics"]["queues"].keys()), {"fnq:pm@1", "fnq:pm@2"})
 
 
 if __name__ == "__main__":

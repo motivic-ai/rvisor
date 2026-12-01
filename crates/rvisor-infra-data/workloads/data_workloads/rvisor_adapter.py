@@ -14,6 +14,7 @@ import secrets
 import threading
 import time
 from typing import Any, Callable, Sequence, TypeVar
+import urllib.parse
 
 from .ports import (
     Ambiguous,
@@ -59,6 +60,35 @@ def _seconds_to_ms(value: float, *, allow_zero: bool = False) -> int:
     return max(1, int(round(secs * 1000.0)))
 
 
+def _canonicalize_endpoint(raw_url: str) -> str | None:
+    """Normalize a data endpoint (`rvdt://`, `tcp://`, `unix://`, `file://`, `host:port`)."""
+    raw = raw_url.strip()
+    if not raw:
+        return None
+    low = raw.lower()
+    if low.startswith("unix://"):
+        parsed = urllib.parse.urlsplit(raw)
+        return f"unix://{parsed.path}" if (not parsed.netloc and parsed.path) else None
+    if low.startswith("file://"):
+        parsed = urllib.parse.urlsplit(raw)
+        return f"file://{parsed.path}" if parsed.path else None
+    try:
+        if "://" in raw:
+            parsed = urllib.parse.urlsplit(raw)
+            if parsed.scheme.lower() not in ("tcp", "rvdt"):
+                return None
+        else:
+            parsed = urllib.parse.urlsplit(f"rvdt://{raw}")
+        host = parsed.hostname
+        port = parsed.port
+    except ValueError:
+        return None
+    if not host or port is None or port < 1 or port > 65535:
+        return None
+    canon_host = f"[{host}]" if ":" in host else host
+    return f"rvdt://{canon_host}:{port}"
+
+
 class RvisorAdapter:
     """`Adapter` implementation over `python/src/rvisor` (`DataClient` + SDK primitives)."""
 
@@ -75,12 +105,12 @@ class RvisorAdapter:
         open_timeout: float = 30.0,
         queue_visibility_timeout: float = 15.0,
         ring_capacity: int = 65536,
+        sdk: Any = None,
     ) -> None:
-        import rvisor  # type: ignore[import-not-found]
-        from rvisor.data_client import _parse_data_endpoint  # type: ignore[import-not-found]
+        if sdk is None:
+            import rvisor as sdk  # type: ignore[import-not-found]
 
-        self._rvisor = rvisor
-        self._parse_endpoint = _parse_data_endpoint
+        self._rvisor = sdk
         self.name = name
         self._namespace = str(namespace)
         self._consistency = str(consistency).strip().lower()
@@ -98,9 +128,13 @@ class RvisorAdapter:
         self._clients: list[Any] = []
         self._url_to_idx: dict[str, int] = {}
         for idx, raw_url in enumerate(raw_urls):
-            client = rvisor.DataClient(url=raw_url, timeout=float(timeout))
+            client = sdk.DataClient(url=raw_url, timeout=float(timeout))
             self._clients.append(client)
             self._url_to_idx[client.url] = idx
+            for candidate in (raw_url, str(client.url)):
+                canon = _canonicalize_endpoint(candidate)
+                if canon is not None:
+                    self._url_to_idx.setdefault(canon, idx)
 
         self._durability_label = (
             "raft" if len(self._clients) > 1 else ("durable" if self._durable else "memory")
@@ -154,10 +188,7 @@ class RvisorAdapter:
         canon: str | None = None
         addr = (hint_addr or "").strip()
         if addr and not addr.startswith("node-"):
-            try:
-                canon = str(self._parse_endpoint(addr).canonical)
-            except Exception:
-                canon = None
+            canon = _canonicalize_endpoint(addr) or addr
         with self._lock:
             now = time.monotonic()
             if shun_s > 0.0:
@@ -387,6 +418,10 @@ class _RvisorQueue(_RvisorPort):
         super().__init__(adapter, kind, name, builder)
         self._consumer_id = f"rvisor-consumer-{os.getpid()}-{secrets.token_hex(8)}"
 
+    @property
+    def visibility_timeout_s(self) -> float:
+        return self._adapter._queue_visibility_timeout
+
     def put(self, item: bytes) -> None:
         raw = bytes(item)
         self._call(lambda obj: obj.put(raw, durable=self._adapter._durable))
@@ -404,7 +439,8 @@ class _RvisorQueue(_RvisorPort):
         if n <= 0:
             return []
         idx, obj = self._sdk()
-        # Claim (`auto_ack=False`) stays in leader memory; failure before ack removes nothing.
+        # Claim (`auto_ack=False`) stays in leader memory; failure before ack removes nothing,
+        # though a still-alive leader may hold the claim until `visibility_timeout_s` expires.
         msgs = self._adapter._call_translated(
             idx,
             lambda: obj.get_many(
@@ -425,9 +461,10 @@ class _RvisorQueue(_RvisorPort):
         )
         if acked == len(msgs):
             return payloads
-        if acked == 0:
-            raise Rejected("queue ack returned 0 (delivery claim expired or leader stepped down)")
-        raise Ambiguous(f"partial queue ack ({acked}/{len(msgs)})", items=payloads)
+        raise Ambiguous(
+            f"queue ack returned {acked}/{len(msgs)} (claim expired, leader stepped down, or retried after applied ack)",
+            items=payloads,
+        )
 
 
 class _RvisorCounter(_RvisorPort):
@@ -452,7 +489,7 @@ class _RvisorLock:
         ttl_ms = _seconds_to_ms(ttl, allow_zero=False)
         timeout_ms = _seconds_to_ms(timeout, allow_zero=True)
         deadline = None if timeout_ms == 0 else (time.monotonic() + timeout_ms / 1000.0)
-        max_wait_ms = int(getattr(rv.data_client, "MAX_LONG_POLL_WAIT_MS", 60_000))
+        max_wait_ms = int(getattr(getattr(rv, "data_client", None), "MAX_LONG_POLL_WAIT_MS", 60_000))
 
         while True:
             if deadline is None:

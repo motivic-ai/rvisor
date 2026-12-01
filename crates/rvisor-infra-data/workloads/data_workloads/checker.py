@@ -19,6 +19,7 @@ from .history import (
     OUTCOME_AMBIGUOUS,
     OUTCOME_OK,
     OUTCOME_REJECTED,
+    _is_int,
     _validate_record,
     iter_history_file,
 )
@@ -36,7 +37,10 @@ LINEARIZABLE_CONSISTENCY_LABELS: frozenset[str] = frozenset({"linearizable", "st
 
 
 def is_linearizable_reads(labels: Mapping[str, str]) -> bool:
-    return str(labels.get("consistency", "")).strip().lower() in LINEARIZABLE_CONSISTENCY_LABELS
+    raw = labels.get("consistency")
+    if raw is None or not str(raw).strip():
+        raise BadHistoryError("missing required meta header or labels.consistency")
+    return str(raw).strip().lower() in LINEARIZABLE_CONSISTENCY_LABELS
 
 
 def _percentile_ms(samples: array, pct: float) -> float:
@@ -134,6 +138,106 @@ class _WorkloadStats:
         return max(spans, default=0) / 1_000_000_000.0
 
 
+# ---------------------------------------------------------------------------
+# Per-Workload Invariant Trackers
+# ---------------------------------------------------------------------------
+
+
+class _DictTracker:
+    """Invariant tracker for `dict_rw`."""
+
+    def __init__(self) -> None:
+        self.valid_versions: dict[str, set[int]] = defaultdict(set)
+        self.last_acked: dict[str, int] = {}
+        self.ambig_versions: dict[str, set[int]] = defaultdict(set)
+        self.final_reads: list[tuple[str, int | None, dict[str, Any]]] = []
+        self.max_observed: dict[str, int] = {}
+        self.client_max_read: dict[tuple[str, str], int] = {}
+        self.linearizable = False
+
+    def configure(self, labels: Mapping[str, str]) -> None:
+        self.linearizable = is_linearizable_reads(labels)
+
+    def observe(self, rec: Mapping[str, Any], vt: _ViolationTracker) -> None:
+        del vt
+        op, outcome = str(rec["op"]), str(rec["outcome"])
+        key, value = rec.get("key"), rec.get("value")
+        if op == "put":
+            k = str(key)
+            if not _is_int(value):
+                raise BadHistoryError(f"dict_rw put value must be int, got {value!r}")
+            if outcome == OUTCOME_OK:
+                self.valid_versions[k].add(value)
+                if k not in self.last_acked or value > self.last_acked[k]:
+                    self.last_acked[k] = value
+            elif outcome == OUTCOME_AMBIGUOUS:
+                self.valid_versions[k].add(value)
+                self.ambig_versions[k].add(value)
+        elif op == "final_get" and outcome == OUTCOME_OK:
+            if value is not None and not _is_int(value):
+                raise BadHistoryError(f"dict_rw final_get value must be int or None, got {value!r}")
+            self.final_reads.append((str(key), value, dict(rec)))
+
+    def observe_pass2(self, rec: Mapping[str, Any], vt: _ViolationTracker) -> None:
+        op, client, k, val = str(rec["op"]), str(rec["client"]), str(rec["key"]), rec.get("value")
+        if op == "put":
+            if self.linearizable:
+                prev = self.client_max_read.get((client, k))
+                if prev is None or val > prev:
+                    self.client_max_read[(client, k)] = val
+            return
+        if op not in ("get", "final_get"):
+            return
+        if val is not None:
+            if not _is_int(val):
+                raise BadHistoryError(f"dict_rw {op} value must be int or None, got {val!r}")
+            if val not in self.valid_versions.get(k, ()):
+                vt.add("dict_phantom_value", f"key {k!r} unwritten version {val}", rec)
+            else:
+                prev_obs = self.max_observed.get(k)
+                if prev_obs is None or val > prev_obs:
+                    self.max_observed[k] = val
+        if self.linearizable:
+            obs = 0 if val is None else val
+            prev = self.client_max_read.get((client, k))
+            if prev is not None and obs < prev:
+                vt.add("dict_non_monotonic_read", f"{client!r} read {k!r}={obs} after {prev}", rec)
+            elif prev is None or obs > prev:
+                self.client_max_read[(client, k)] = obs
+
+    def finalize(self, vt: _ViolationTracker) -> None:
+        for k, val, rec in self.final_reads:
+            la = self.last_acked.get(k)
+            ambigs = self.ambig_versions.get(k, set())
+            if self.linearizable:
+                min_expected = max(la or 0, self.max_observed.get(k, 0))
+                if min_expected == 0:
+                    ok_final = val is None or val in ambigs
+                else:
+                    ok_final = val is not None and val >= min_expected and val in self.valid_versions.get(k, ())
+                expected_desc = min_expected if min_expected > 0 else None
+            else:
+                ok_final = (
+                    (val is None or val in ambigs)
+                    if la is None
+                    else (val == la or (val is not None and val > la and val in ambigs))
+                )
+                expected_desc = la
+            if not ok_final:
+                vt.add(
+                    "dict_stale_final_read",
+                    f"final read of {k!r} returned {val!r}, expected >= {expected_desc!r}",
+                    rec,
+                )
+
+    def metrics_dict(self) -> dict[str, Any]:
+        return {
+            "keys_written": len(self.valid_versions),
+            "final_reads": len(self.final_reads),
+            "linearizable_checked": self.linearizable,
+        }
+
+
 class _QueueTracker:
     """Per-queue invariant state shared by `queue_mpmc` and `queue_revisions`."""
 
@@ -143,6 +247,7 @@ class _QueueTracker:
         self.delivered_count: dict[str, int] = defaultdict(int)
         self.delivered_examples: dict[str, dict[str, Any]] = {}
         self.ambig_get_known: set[str] = set()
+        self.ambig_get_known_examples: dict[str, dict[str, Any]] = {}
         self.ambig_get_unknown_budget = 0
         self.consumer_prod_max: dict[tuple[str, str], int] = {}
         self.order_inversions = 0
@@ -193,9 +298,17 @@ class _QueueTracker:
             elif outcome == OUTCOME_AMBIGUOUS:
                 claimed = meta.get("claimed_items")
                 if claimed is None:
-                    self.ambig_get_unknown_budget += int(meta.get("max_items", 1))
+                    max_items = meta.get("max_items", 1)
+                    if not _is_int(max_items) or max_items < 0:
+                        raise BadHistoryError(f"queue max_items must be non-negative int, got {max_items!r}")
+                    self.ambig_get_unknown_budget += int(max_items)
                 else:
-                    self.ambig_get_known.update(str(x) for x in claimed)
+                    if not isinstance(claimed, list):
+                        raise BadHistoryError(f"claimed_items must be list or None, got {claimed!r}")
+                    for x in claimed:
+                        iid = str(x)
+                        self.ambig_get_known.add(iid)
+                        self.ambig_get_known_examples.setdefault(iid, dict(rec))
 
     def finalize(self, vt: _ViolationTracker, *, label: str = "", check_phantoms: bool = True) -> None:
         all_puts = self.acked_puts | self.ambig_puts
@@ -203,6 +316,13 @@ class _QueueTracker:
             for iid in self.delivered_count:
                 if iid not in all_puts:
                     vt.add("queue_phantom_delivery", f"item {iid!r} was never put{label}", self.delivered_examples.get(iid))
+            for iid in sorted(self.ambig_get_known):
+                if iid not in all_puts:
+                    vt.add(
+                        "queue_phantom_delivery",
+                        f"ambiguous claimed item {iid!r} was never put{label}",
+                        self.ambig_get_known_examples.get(iid),
+                    )
         missing = [iid for iid in self.acked_puts if self.delivered_count.get(iid, 0) == 0 and iid not in self.ambig_get_known]
         if len(missing) > self.ambig_get_unknown_budget:
             for iid in sorted(missing)[: len(missing) - self.ambig_get_unknown_budget]:
@@ -215,6 +335,484 @@ class _QueueTracker:
             "unique_delivered": len(self.delivered_count),
             "order_inversions": self.order_inversions,
         }
+
+
+class _QueueRevisionsTracker:
+    """Invariant tracker for `queue_revisions` across revision queues."""
+
+    def __init__(self) -> None:
+        self.trackers: dict[str, _QueueTracker] = defaultdict(_QueueTracker)
+        self.put_queue: dict[str, str] = {}
+        self.global_delivered: dict[str, int] = defaultdict(int)
+        self.delivered_from: list[tuple[str, str, dict[str, Any]]] = []
+
+    def observe(self, rec: Mapping[str, Any], vt: _ViolationTracker) -> None:
+        meta = rec.get("meta") or {}
+        qname = str(meta.get("queue", ""))
+        if not qname:
+            raise BadHistoryError(f"queue_revisions record missing meta.queue: {rec!r}")
+
+        def _on_del(iid: str, r: Mapping[str, Any], q: str = qname) -> None:
+            self.delivered_from.append((q, iid, dict(r)))
+            self.global_delivered[iid] += 1
+            if self.global_delivered[iid] == 2 and self.trackers[q].delivered_count[iid] < 2:
+                vt.add("queue_duplicate_delivery", f"item {iid!r} delivered across multiple queues", r)
+
+        self.trackers[qname].observe(
+            rec, vt, on_put=lambda iid, q=qname: self.put_queue.__setitem__(iid, q), on_del=_on_del
+        )
+
+    def finalize(self, vt: _ViolationTracker) -> None:
+        for q_del, iid, rec in self.delivered_from:
+            q_put = self.put_queue.get(iid)
+            if q_put is None:
+                vt.add("queue_phantom_delivery", f"item {iid!r} from {q_del!r} never put", rec)
+            elif q_put != q_del:
+                vt.add("queue_wrong_queue_delivery", f"item {iid!r} put to {q_put!r} delivered from {q_del!r}", rec)
+        for qname, tracker in sorted(self.trackers.items()):
+            for iid in sorted(tracker.ambig_get_known):
+                q_put = self.put_queue.get(iid)
+                ex = tracker.ambig_get_known_examples.get(iid)
+                if q_put is None:
+                    vt.add("queue_phantom_delivery", f"ambiguous claimed item {iid!r} from {qname!r} never put", ex)
+                elif q_put != qname:
+                    vt.add(
+                        "queue_wrong_queue_delivery",
+                        f"ambiguous claimed item {iid!r} put to {q_put!r} claimed from {qname!r}",
+                        ex,
+                    )
+            tracker.finalize(vt, label=f" on queue {qname!r}", check_phantoms=False)
+
+    def metrics_dict(self) -> dict[str, Any]:
+        per_q = {qn: tr.metrics_dict() for qn, tr in sorted(self.trackers.items())}
+        return {
+            "acked_puts": sum(m["acked_puts"] for m in per_q.values()),
+            "ambiguous_puts": sum(m["ambiguous_puts"] for m in per_q.values()),
+            "unique_delivered": sum(m["unique_delivered"] for m in per_q.values()),
+            "order_inversions": sum(m["order_inversions"] for m in per_q.values()),
+            "queues": per_q,
+        }
+
+
+class _CounterTracker:
+    """Invariant tracker for `counter_contend`."""
+
+    def __init__(self) -> None:
+        self.acked_sum = 0
+        self.ambig_pos_sum = 0
+        self.ambig_neg_sum = 0
+        self.total_pos_deltas = 0
+        self.total_neg_deltas = 0
+        self.has_pos_delta = False
+        self.has_neg_delta = False
+        self.has_zero_delta = False
+        self.min_add_val: int | None = None
+        self.max_add_val: int | None = None
+        self.seen_add_vals: set[int] = set()
+        self.client_last_add: dict[str, int] = {}
+        self.final_reads: list[tuple[int, dict[str, Any]]] = []
+
+    @property
+    def all_positive(self) -> bool:
+        return self.has_pos_delta and not self.has_neg_delta and not self.has_zero_delta
+
+    @property
+    def all_negative(self) -> bool:
+        return self.has_neg_delta and not self.has_pos_delta and not self.has_zero_delta
+
+    def observe(self, rec: Mapping[str, Any], vt: _ViolationTracker) -> None:
+        del vt
+        op, outcome = str(rec["op"]), str(rec["outcome"])
+        value, meta = rec.get("value"), rec.get("meta") or {}
+        if op == "add":
+            delta_raw = meta.get("delta", 1)
+            if not _is_int(delta_raw):
+                raise BadHistoryError(f"counter_contend add delta must be int, got {delta_raw!r}")
+            delta = int(delta_raw)
+            if outcome == OUTCOME_OK:
+                if not _is_int(value):
+                    raise BadHistoryError(f"counter_contend add ok value must be int, got {value!r}")
+                self._record_delta_sign(delta)
+                self.acked_sum += delta
+                if delta > 0:
+                    self.total_pos_deltas += delta
+                elif delta < 0:
+                    self.total_neg_deltas += delta
+                if self.min_add_val is None or value < self.min_add_val:
+                    self.min_add_val = value
+                if self.max_add_val is None or value > self.max_add_val:
+                    self.max_add_val = value
+            elif outcome == OUTCOME_AMBIGUOUS:
+                self._record_delta_sign(delta)
+                if delta > 0:
+                    self.ambig_pos_sum += delta
+                    self.total_pos_deltas += delta
+                elif delta < 0:
+                    self.ambig_neg_sum += delta
+                    self.total_neg_deltas += delta
+        elif op == "final_get" and outcome == OUTCOME_OK:
+            if not _is_int(value):
+                raise BadHistoryError(f"counter_contend final_get value must be int, got {value!r}")
+            self.final_reads.append((value, dict(rec)))
+
+    def _record_delta_sign(self, delta: int) -> None:
+        if delta > 0:
+            self.has_pos_delta = True
+        elif delta < 0:
+            self.has_neg_delta = True
+        else:
+            self.has_zero_delta = True
+
+    def observe_pass2(self, rec: Mapping[str, Any], vt: _ViolationTracker) -> None:
+        if str(rec["op"]) != "add":
+            return
+        client = str(rec["client"])
+        meta = rec.get("meta") or {}
+        delta = int(meta.get("delta", 1))
+        val = int(rec["value"])
+
+        lo_add = self.total_neg_deltas + (delta if delta > 0 else 0)
+        hi_add = self.total_pos_deltas + (delta if delta < 0 else 0)
+        if not (lo_add <= val <= hi_add):
+            vt.add(
+                "counter_add_out_of_range",
+                f"add({delta}) returned {val} outside achievable [{lo_add}, {hi_add}]",
+                rec,
+            )
+
+        if self.all_positive or self.all_negative:
+            if val in self.seen_add_vals:
+                vt.add("counter_duplicate_add_value", f"duplicate counter add value {val}", rec)
+            else:
+                self.seen_add_vals.add(val)
+            prev = self.client_last_add.get(client)
+            if prev is not None:
+                if self.all_positive and val <= prev:
+                    vt.add("counter_non_monotonic_add", f"{client!r} add returned {val} after {prev}", rec)
+                elif self.all_negative and val >= prev:
+                    vt.add("counter_non_monotonic_add", f"{client!r} add returned {val} after {prev}", rec)
+            self.client_last_add[client] = val
+
+    def finalize(self, vt: _ViolationTracker) -> None:
+        lo = self.acked_sum + self.ambig_neg_sum
+        hi = self.acked_sum + self.ambig_pos_sum
+        if self.all_positive and self.max_add_val is not None:
+            lo = max(lo, self.max_add_val)
+        elif self.all_negative and self.min_add_val is not None:
+            hi = min(hi, self.min_add_val)
+        for final_val, rec in self.final_reads:
+            if not (lo <= final_val <= hi):
+                vt.add("counter_final_out_of_range", f"final counter {final_val} outside [{lo}, {hi}]", rec)
+
+    def metrics_dict(self) -> dict[str, Any]:
+        return {
+            "acked_sum": self.acked_sum,
+            "ambiguous_min_sum": self.acked_sum + self.ambig_neg_sum,
+            "ambiguous_max_sum": self.acked_sum + self.ambig_pos_sum,
+            "final_values": [v for v, _ in self.final_reads],
+        }
+
+
+class _LockTracker:
+    """Invariant tracker for `lock_fencing`."""
+
+    def __init__(self) -> None:
+        self.granted_tokens: dict[int, str] = {}
+        self.accepted_by_ver: dict[int, tuple[int, dict[str, Any]]] = {}
+        self.observed_by_ver: dict[int, tuple[int, dict[str, Any]]] = {}
+        self.client_max_token: dict[str, int] = {}
+        self.stale_writes_refused = 0
+        self.checks_expired = 0
+        self.takeover_tokens: set[tuple[str, int]] = set()
+
+    def _bump_client_token(self, client: str, token: int) -> None:
+        prev = self.client_max_token.get(client)
+        if prev is None or token > prev:
+            self.client_max_token[client] = token
+
+    def observe(self, rec: Mapping[str, Any], vt: _ViolationTracker) -> None:
+        op, outcome, client = str(rec["op"]), str(rec["outcome"]), str(rec["client"])
+        value = rec.get("value")
+        if outcome != OUTCOME_OK:
+            return
+
+        if op == "acquire" and value is not None:
+            if not _is_int(value):
+                raise BadHistoryError(f"lock_fencing acquire token must be int, got {value!r}")
+            if value in self.granted_tokens:
+                vt.add("lock_duplicate_token", f"token {value} granted twice", rec)
+            else:
+                self.granted_tokens[value] = client
+            prev = self.client_max_token.get(client)
+            if prev is not None and value <= prev:
+                vt.add(
+                    "lock_token_non_monotonic",
+                    f"{client!r} acquired token {value} after seeing token {prev}",
+                    rec,
+                )
+            self._bump_client_token(client, value)
+        elif op == "reg_cas":
+            if not isinstance(value, dict):
+                raise BadHistoryError(f"lock_fencing reg_cas value must be dict, got {value!r}")
+            if value.get("swapped"):
+                raw_ver, raw_tok = value.get("new_version"), value.get("token")
+                if not _is_int(raw_ver) or not _is_int(raw_tok):
+                    raise BadHistoryError(f"lock_fencing reg_cas new_version/token must be int, got {value!r}")
+                ver, tok = int(raw_ver), int(raw_tok)
+                if ver in self.accepted_by_ver:
+                    vt.add("lock_duplicate_register_version", f"register v{ver} claimed twice", rec)
+                else:
+                    self.accepted_by_ver[ver] = (tok, dict(rec))
+                prev_obs = self.observed_by_ver.get(ver)
+                if prev_obs is not None and prev_obs[0] != tok:
+                    vt.add("lock_register_inconsistent_version", f"v{ver} tokens {prev_obs[0]} vs {tok}", rec)
+                else:
+                    self.observed_by_ver[ver] = (tok, dict(rec))
+                self._bump_client_token(client, tok)
+            elif _is_int(value.get("token")):
+                self._bump_client_token(client, int(value["token"]))
+        elif op == "reg_read" and value is not None:
+            if not isinstance(value, dict):
+                raise BadHistoryError(f"lock_fencing reg_read value must be dict, got {value!r}")
+            raw_ver, raw_tok = value.get("version"), value.get("token")
+            if not _is_int(raw_ver) or not _is_int(raw_tok):
+                raise BadHistoryError(f"lock_fencing reg_read version/token must be int, got {value!r}")
+            ver, tok = int(raw_ver), int(raw_tok)
+            prev_obs = self.observed_by_ver.get(ver)
+            if prev_obs is not None and prev_obs[0] != tok:
+                vt.add("lock_register_inconsistent_version", f"v{ver} read tokens {prev_obs[0]} vs {tok}", rec)
+            else:
+                self.observed_by_ver[ver] = (tok, dict(rec))
+            self._bump_client_token(client, tok)
+        elif op == "reg_refused":
+            self.stale_writes_refused += 1
+            if isinstance(value, dict):
+                if _is_int(value.get("token")):
+                    self.takeover_tokens.add((client, int(value["token"])))
+                    self._bump_client_token(client, int(value["token"]))
+                if _is_int(value.get("register_token")):
+                    self._bump_client_token(client, int(value["register_token"]))
+        elif op == "check":
+            if isinstance(value, dict):
+                valid = value.get("valid")
+                tok = value.get("token")
+                if valid is False:
+                    self.checks_expired += 1
+                    if _is_int(tok):
+                        self.takeover_tokens.add((client, int(tok)))
+                elif valid is True and _is_int(tok):
+                    max_seen = self.client_max_token.get(client)
+                    if max_seen is not None and int(tok) < max_seen:
+                        vt.add(
+                            "lock_stale_check_valid",
+                            f"{client!r} check returned valid=True for stale token {tok} < {max_seen}",
+                            rec,
+                        )
+
+    def finalize(self, vt: _ViolationTracker) -> None:
+        for mapping, skip_if_both_accepted in ((self.accepted_by_ver, False), (self.observed_by_ver, True)):
+            prev_tok: int | None = None
+            prev_ver: int | None = None
+            for ver in sorted(mapping):
+                tok, rec = mapping[ver]
+                if prev_tok is not None and tok <= prev_tok:
+                    if not (skip_if_both_accepted and ver in self.accepted_by_ver and prev_ver in self.accepted_by_ver):
+                        vt.add(
+                            "lock_stale_token_accepted",
+                            f"register v{ver} token {tok} <= v{prev_ver} token {prev_tok}",
+                            rec,
+                        )
+                prev_tok, prev_ver = tok, ver
+
+    def metrics_dict(self) -> dict[str, int]:
+        return {
+            "tokens_granted": len(self.granted_tokens),
+            "register_writes_accepted": len(self.accepted_by_ver),
+            "stale_writes_refused": self.stale_writes_refused,
+            "lock_checks_expired": self.checks_expired,
+            "lock_takeovers": len(self.takeover_tokens),
+        }
+
+
+class _RingTracker:
+    """Invariant tracker for `ring_fanout`."""
+
+    def __init__(self) -> None:
+        self.acked_appends: dict[int, str] = {}
+        self.ambig_appends: set[str] = set()
+        self.appender_last_seq: dict[str, int] = {}
+        self.readers: set[str] = set()
+        self.reader_last_op_seq: dict[str, int] = {}
+        self.reader_killed: dict[str, bool] = {}
+
+        self.prev_seq: dict[str, int] = {}
+        self.high_seq: dict[str, int] = {}
+        self.lagged_ok: dict[str, bool] = {}
+        self.expected_after_seek: dict[str, int | None] = {}
+        self.lagged_after_last_nonempty: dict[str, bool] = {}
+        self.seen_ambig_seq: dict[int, str] = {}
+        self.seen_ambig_item_seq: dict[str, int] = {}
+        self.lag_events = 0
+        self.entries_read = 0
+        self.ring_redelivered = 0
+
+    def observe(self, rec: Mapping[str, Any], vt: _ViolationTracker) -> None:
+        op, outcome, client = str(rec["op"]), str(rec["outcome"]), str(rec["client"])
+        key, value = rec.get("key"), rec.get("value")
+        if op == "append":
+            item_id = str(key)
+            if outcome == OUTCOME_OK:
+                if not _is_int(value):
+                    raise BadHistoryError(f"ring_fanout append ok value must be int, got {value!r}")
+                if value in self.acked_appends:
+                    vt.add("ring_duplicate_append_seq", f"ring seq {value} assigned twice", rec)
+                else:
+                    self.acked_appends[value] = item_id
+                prev_app = self.appender_last_seq.get(client)
+                if prev_app is not None and value <= prev_app:
+                    vt.add(
+                        "ring_append_not_monotonic",
+                        f"{client!r} append seq {value} <= previous {prev_app}",
+                        rec,
+                    )
+                self.appender_last_seq[client] = value
+            elif outcome == OUTCOME_AMBIGUOUS:
+                self.ambig_appends.add(item_id)
+        elif op in ("read", "seek_earliest"):
+            reader = str(key) if key is not None else client
+            self.readers.add(reader)
+            op_seq = int(rec["seq"])
+            if op_seq >= self.reader_last_op_seq.get(reader, -1):
+                self.reader_last_op_seq[reader] = op_seq
+                self.reader_killed[reader] = rec.get("end_ns") is None
+
+    def observe_pass2(self, rec: Mapping[str, Any], vt: _ViolationTracker) -> None:
+        op = str(rec["op"])
+        if op == "seek_earliest":
+            reader, val = str(rec["key"]), rec.get("value")
+            if not _is_int(val):
+                raise BadHistoryError(f"ring_fanout seek_earliest value must be int, got {val!r}")
+            self.expected_after_seek[reader] = int(val)
+            self.lagged_ok[reader] = False
+            return
+        if op != "read":
+            return
+
+        reader, val = str(rec["key"]), rec.get("value")
+        cursor_mode = str((rec.get("meta") or {}).get("cursor_mode", "client"))
+        if isinstance(val, dict) and val.get("lagged"):
+            self.lagged_ok[reader] = cursor_mode == "server"
+            self.expected_after_seek[reader] = None
+            self.lagged_after_last_nonempty[reader] = True
+            self.lag_events += 1
+            return
+        if not isinstance(val, list):
+            raise BadHistoryError(f"ring_fanout read value must be list or lagged dict, got {val!r}")
+        if not val:
+            return
+
+        batch_prev: int | None = None
+        for pair in val:
+            if not isinstance(pair, list) or len(pair) != 2 or not _is_int(pair[0]):
+                raise BadHistoryError(f"ring read entry must be [int, id], got {pair!r}")
+            seq, item_id = int(pair[0]), str(pair[1])
+            self.entries_read += 1
+
+            if batch_prev is not None:
+                if seq <= batch_prev:
+                    vt.add("ring_seq_not_increasing", f"{reader!r} saw {seq} after {batch_prev}", rec)
+                elif seq > batch_prev + 1:
+                    vt.add("ring_seq_gap", f"{reader!r} in-batch gap {batch_prev} -> {seq}", rec)
+            else:
+                seek_cur = self.expected_after_seek.get(reader)
+                if seek_cur is not None:
+                    if cursor_mode != "server":
+                        if seq > seek_cur:
+                            vt.add(
+                                "ring_seq_gap",
+                                f"{reader!r} gap after seek_earliest {seek_cur} -> {seq}",
+                                rec,
+                            )
+                        elif seq < seek_cur:
+                            vt.add(
+                                "ring_seq_not_increasing",
+                                f"{reader!r} saw {seq} before seek_earliest cursor {seek_cur}",
+                                rec,
+                            )
+                else:
+                    prev = self.prev_seq.get(reader)
+                    if prev is not None:
+                        if seq <= prev and cursor_mode != "server":
+                            vt.add("ring_seq_not_increasing", f"{reader!r} saw {seq} after {prev}", rec)
+                        elif seq > prev + 1 and not self.lagged_ok.get(reader, False):
+                            vt.add("ring_seq_gap", f"{reader!r} gap {prev} -> {seq} without lag", rec)
+
+            high = self.high_seq.get(reader)
+            if cursor_mode == "server" and high is not None and seq <= high:
+                self.ring_redelivered += 1
+            self.high_seq[reader] = seq if high is None else max(high, seq)
+            batch_prev = seq
+            self.prev_seq[reader] = seq
+
+            if seq in self.acked_appends:
+                if self.acked_appends[seq] != item_id:
+                    vt.add(
+                        "ring_payload_mismatch",
+                        f"seq {seq} expected {self.acked_appends[seq]!r}, got {item_id!r}",
+                        rec,
+                    )
+            elif item_id not in self.ambig_appends:
+                vt.add("ring_phantom_item", f"{reader!r} read seq {seq} {item_id!r} never appended", rec)
+            else:
+                seen_id = self.seen_ambig_seq.get(seq)
+                if seen_id is not None and seen_id != item_id:
+                    vt.add("ring_payload_mismatch", f"ambiguous seq {seq} {seen_id!r} vs {item_id!r}", rec)
+                else:
+                    self.seen_ambig_seq[seq] = item_id
+                seen_seq = self.seen_ambig_item_seq.get(item_id)
+                if seen_seq is not None and seen_seq != seq:
+                    vt.add(
+                        "ring_duplicate_ambiguous_append",
+                        f"ambiguous append {item_id!r} appeared at seq {seen_seq} and {seq}",
+                        rec,
+                    )
+                else:
+                    self.seen_ambig_item_seq[item_id] = seq
+
+        self.expected_after_seek[reader] = None
+        self.lagged_ok[reader] = False
+        self.lagged_after_last_nonempty[reader] = False
+
+    def finalize(self, vt: _ViolationTracker) -> None:
+        if not self.acked_appends:
+            return
+        max_acked = max(self.acked_appends)
+        for reader in sorted(self.readers):
+            if self.reader_killed.get(reader, False):
+                continue
+            if self.lagged_after_last_nonempty.get(reader, False):
+                continue
+            high = self.high_seq.get(reader)
+            if high is None or high < max_acked:
+                vt.add(
+                    "ring_dropped_append",
+                    f"reader {reader!r} finished at high_seq={high!r}, below highest acked seq {max_acked}",
+                    {"reader": reader, "high_seq": high, "max_acked_seq": max_acked},
+                )
+
+    def metrics_dict(self) -> dict[str, int]:
+        return {
+            "acked_appends": len(self.acked_appends),
+            "ambiguous_appends": len(self.ambig_appends),
+            "entries_read": self.entries_read,
+            "lag_events": self.lag_events,
+            "ring_redelivered": self.ring_redelivered,
+        }
+
+
+# ---------------------------------------------------------------------------
+# Streaming History Pairing & Orchestration
+# ---------------------------------------------------------------------------
 
 
 def _iter_raw_records(
@@ -234,13 +832,14 @@ def _iter_raw_records(
 def _iter_resolved_ops(sources: Any, *, is_records: bool) -> Iterator[tuple[str, dict[str, Any]]]:
     """Stream `('meta', rec)` and resolved `('op', rec)` from `start`/`end` records."""
     pending: dict[tuple[str, str, int], dict[str, Any]] = {}
+    completed: set[tuple[str, str, int]] = set()
     for raw in _iter_raw_records(sources, is_records=is_records):
         rtype = raw.get("type")
         if rtype == "meta":
             yield "meta", dict(raw)
         elif rtype == "start":
             op_id = (str(raw["workload"]), str(raw["client"]), int(raw["seq"]))
-            if op_id in pending:
+            if op_id in pending or op_id in completed:
                 raise BadHistoryError(f"duplicate start record for {op_id}")
             pending[op_id] = dict(raw)
         elif rtype == "end":
@@ -248,6 +847,7 @@ def _iter_resolved_ops(sources: Any, *, is_records: bool) -> Iterator[tuple[str,
             start = pending.pop(op_id, None)
             if start is None:
                 raise BadHistoryError(f"end record without matching start for {op_id}")
+            completed.add(op_id)
             start_ns, end_ns = int(start["start_ns"]), int(raw["end_ns"])
             if end_ns < start_ns:
                 raise BadHistoryError(f"end_ns < start_ns for {op_id} ({end_ns} < {start_ns})")
@@ -316,30 +916,14 @@ def _check_impl(
             stats_by_wl[wl] = st
         return st
 
-    # Per-workload Pass 1 state
-    dict_valid_versions: dict[str, set[int]] = defaultdict(set)
-    dict_last_acked: dict[str, int] = {}
-    dict_ambig_versions: dict[str, set[int]] = defaultdict(set)
-    dict_final_reads: list[tuple[str, int | None, dict[str, Any]]] = []
-
-    q_tracker = _QueueTracker()
-    qrev_trackers: dict[str, _QueueTracker] = defaultdict(_QueueTracker)
-    qrev_put_queue: dict[str, str] = {}
-    qrev_global_delivered: dict[str, int] = defaultdict(int)
-    qrev_delivered_from: list[tuple[str, str, dict[str, Any]]] = []
-
-    ctr_seen_add_vals: set[int] = set()
-    ctr_acked_sum = ctr_ambig_pos_sum = ctr_ambig_neg_sum = 0
-    ctr_final_reads: list[tuple[int, dict[str, Any]]] = []
-
-    lock_granted_tokens: dict[int, str] = {}
-    lock_accepted_by_ver: dict[int, tuple[int, dict[str, Any]]] = {}
-    lock_observed_by_ver: dict[int, tuple[int, dict[str, Any]]] = {}
-    lock_stale_writes_refused = lock_checks_expired = 0
-    lock_takeover_tokens: set[tuple[str, int]] = set()
-
-    ring_acked_appends: dict[int, str] = {}
-    ring_ambig_appends: set[str] = set()
+    trackers: dict[str, Any] = {
+        WORKLOAD_DICT_RW: _DictTracker(),
+        WORKLOAD_QUEUE_MPMC: _QueueTracker(),
+        WORKLOAD_QUEUE_REVISIONS: _QueueRevisionsTracker(),
+        WORKLOAD_COUNTER_CONTEND: _CounterTracker(),
+        WORKLOAD_LOCK_FENCING: _LockTracker(),
+        WORKLOAD_RING_FANOUT: _RingTracker(),
+    }
 
     # Pass 1: metadata, counts, latencies, writes, single-pass checks
     total_records = 0
@@ -365,247 +949,37 @@ def _check_impl(
             continue
 
         total_records += 1
-        wl, op, outcome, client = str(rec["workload"]), str(rec["op"]), str(rec["outcome"]), str(rec["client"])
-        key, value, meta = rec.get("key"), rec.get("value"), rec.get("meta") or {}
+        wl = str(rec["workload"])
         get_stats(wl).observe_op(rec)
-
-        if wl == WORKLOAD_DICT_RW:
-            if op == "put":
-                k = str(key)
-                if not isinstance(value, int):
-                    raise BadHistoryError(f"dict_rw put value must be int, got {value!r}")
-                if outcome == OUTCOME_OK:
-                    dict_valid_versions[k].add(value)
-                    if k not in dict_last_acked or value > dict_last_acked[k]:
-                        dict_last_acked[k] = value
-                elif outcome == OUTCOME_AMBIGUOUS:
-                    dict_valid_versions[k].add(value)
-                    dict_ambig_versions[k].add(value)
-            elif op == "final_get" and outcome == OUTCOME_OK:
-                if value is not None and not isinstance(value, int):
-                    raise BadHistoryError(f"dict_rw final_get value must be int or None, got {value!r}")
-                dict_final_reads.append((str(key), value, dict(rec)))
-
-        elif wl == WORKLOAD_QUEUE_MPMC:
-            q_tracker.observe(rec, violations_by_wl[WORKLOAD_QUEUE_MPMC])
-
-        elif wl == WORKLOAD_QUEUE_REVISIONS:
-            qname = str(meta.get("queue", ""))
-            if not qname:
-                raise BadHistoryError(f"queue_revisions record missing meta.queue: {rec!r}")
-            vt_qr = violations_by_wl[WORKLOAD_QUEUE_REVISIONS]
-
-            def _on_del(iid: str, r: Mapping[str, Any], q: str = qname) -> None:
-                qrev_delivered_from.append((q, iid, dict(r)))
-                qrev_global_delivered[iid] += 1
-                if qrev_global_delivered[iid] == 2 and qrev_trackers[q].delivered_count[iid] < 2:
-                    vt_qr.add("queue_duplicate_delivery", f"item {iid!r} delivered across multiple queues", r)
-
-            qrev_trackers[qname].observe(
-                rec, vt_qr, on_put=lambda iid, q=qname: qrev_put_queue.__setitem__(iid, q), on_del=_on_del
-            )
-
-        elif wl == WORKLOAD_COUNTER_CONTEND:
-            if op == "add":
-                delta = int(meta.get("delta", 1))
-                if outcome == OUTCOME_OK:
-                    if not isinstance(value, int):
-                        raise BadHistoryError(f"counter_contend add ok value must be int, got {value!r}")
-                    if value in ctr_seen_add_vals:
-                        violations_by_wl[wl].add("counter_duplicate_add_value", f"duplicate counter add value {value}", rec)
-                    else:
-                        ctr_seen_add_vals.add(value)
-                    ctr_acked_sum += delta
-                elif outcome == OUTCOME_AMBIGUOUS:
-                    if delta >= 0:
-                        ctr_ambig_pos_sum += delta
-                    else:
-                        ctr_ambig_neg_sum += delta
-            elif op == "final_get" and outcome == OUTCOME_OK:
-                if not isinstance(value, int):
-                    raise BadHistoryError(f"counter_contend final_get value must be int, got {value!r}")
-                ctr_final_reads.append((value, dict(rec)))
-
-        elif wl == WORKLOAD_LOCK_FENCING:
-            vt_lk = violations_by_wl[wl]
-            if op == "acquire" and outcome == OUTCOME_OK and value is not None:
-                if not isinstance(value, int):
-                    raise BadHistoryError(f"lock_fencing acquire token must be int, got {value!r}")
-                if value in lock_granted_tokens:
-                    vt_lk.add("lock_duplicate_token", f"token {value} granted twice", rec)
-                else:
-                    lock_granted_tokens[value] = client
-            elif op == "reg_cas" and outcome == OUTCOME_OK:
-                if not isinstance(value, dict):
-                    raise BadHistoryError(f"lock_fencing reg_cas value must be dict, got {value!r}")
-                if value.get("swapped"):
-                    ver, tok = int(value["new_version"]), int(value["token"])
-                    if ver in lock_accepted_by_ver:
-                        vt_lk.add("lock_duplicate_register_version", f"register v{ver} claimed twice", rec)
-                    else:
-                        lock_accepted_by_ver[ver] = (tok, dict(rec))
-                    prev_obs = lock_observed_by_ver.get(ver)
-                    if prev_obs is not None and prev_obs[0] != tok:
-                        vt_lk.add("lock_register_inconsistent_version", f"v{ver} tokens {prev_obs[0]} vs {tok}", rec)
-                    else:
-                        lock_observed_by_ver[ver] = (tok, dict(rec))
-            elif op == "reg_read" and outcome == OUTCOME_OK and value is not None:
-                if not isinstance(value, dict):
-                    raise BadHistoryError(f"lock_fencing reg_read value must be dict, got {value!r}")
-                ver, tok = int(value["version"]), int(value["token"])
-                prev_obs = lock_observed_by_ver.get(ver)
-                if prev_obs is not None and prev_obs[0] != tok:
-                    vt_lk.add("lock_register_inconsistent_version", f"v{ver} read tokens {prev_obs[0]} vs {tok}", rec)
-                else:
-                    lock_observed_by_ver[ver] = (tok, dict(rec))
-            elif op == "reg_refused" and outcome == OUTCOME_OK:
-                lock_stale_writes_refused += 1
-                if isinstance(value, dict) and isinstance(value.get("token"), int):
-                    lock_takeover_tokens.add((client, int(value["token"])))
-            elif op == "check" and outcome == OUTCOME_OK:
-                if isinstance(value, dict) and value.get("valid") is False:
-                    lock_checks_expired += 1
-                    if isinstance(value.get("token"), int):
-                        lock_takeover_tokens.add((client, int(value["token"])))
-
-        elif wl == WORKLOAD_RING_FANOUT and op == "append":
-            item_id = str(key)
-            if outcome == OUTCOME_OK:
-                if not isinstance(value, int):
-                    raise BadHistoryError(f"ring_fanout append ok value must be int, got {value!r}")
-                if value in ring_acked_appends:
-                    violations_by_wl[wl].add("ring_duplicate_append_seq", f"ring seq {value} assigned twice", rec)
-                else:
-                    ring_acked_appends[value] = item_id
-            elif outcome == OUTCOME_AMBIGUOUS:
-                ring_ambig_appends.add(item_id)
+        tracker = trackers.get(wl)
+        if tracker is not None:
+            tracker.observe(rec, violations_by_wl[wl])
 
     if total_records == 0:
         raise BadHistoryError("history contained zero operation records")
 
-    # Pass 2: validate reads against full write sets (`dict_rw` & `ring_fanout`)
-    dict_has = WORKLOAD_DICT_RW in stats_by_wl
-    ring_has = WORKLOAD_RING_FANOUT in stats_by_wl
-    dict_linearizable = dict_has and is_linearizable_reads(stats_by_wl[WORKLOAD_DICT_RW].labels)
-    dict_client_max_read: dict[tuple[str, str], int] = {}
-    ring_prev_seq: dict[str, int] = {}
-    ring_high_seq: dict[str, int] = {}
-    ring_lagged_ok: dict[str, bool] = {}
-    ring_seen_ambig_seq: dict[int, str] = {}
-    ring_lag_events = ring_entries_read = ring_redelivered = 0
+    if WORKLOAD_DICT_RW in stats_by_wl:
+        trackers[WORKLOAD_DICT_RW].configure(stats_by_wl[WORKLOAD_DICT_RW].labels)
 
-    if dict_has or ring_has:
+    # Pass 2: validate reads/returns against full Pass 1 state
+    pass2_wls = {
+        wl
+        for wl in (WORKLOAD_DICT_RW, WORKLOAD_COUNTER_CONTEND, WORKLOAD_RING_FANOUT)
+        if wl in stats_by_wl
+    }
+    if pass2_wls:
         for kind, rec in _iter_resolved_ops(sources, is_records=is_records):
             if kind != "op" or rec["outcome"] != OUTCOME_OK:
                 continue
-            wl, op = str(rec["workload"]), str(rec["op"])
-
-            if wl == WORKLOAD_DICT_RW and op in ("get", "final_get"):
-                client, k, val = str(rec["client"]), str(rec["key"]), rec.get("value")
-                if val is not None:
-                    if not isinstance(val, int):
-                        raise BadHistoryError(f"dict_rw {op} value must be int or None, got {val!r}")
-                    if val not in dict_valid_versions.get(k, ()):
-                        violations_by_wl[wl].add("dict_phantom_value", f"key {k!r} unwritten version {val}", rec)
-                if dict_linearizable:
-                    obs = 0 if val is None else val
-                    prev = dict_client_max_read.get((client, k))
-                    if prev is not None and obs < prev:
-                        violations_by_wl[wl].add("dict_non_monotonic_read", f"{client!r} read {k!r}={obs} after {prev}", rec)
-                    elif prev is None or obs > prev:
-                        dict_client_max_read[(client, k)] = obs
-
-            elif wl == WORKLOAD_RING_FANOUT and op == "read":
-                reader, val = str(rec["key"]), rec.get("value")
-                cursor_mode = str((rec.get("meta") or {}).get("cursor_mode", "client"))
-                if isinstance(val, dict) and val.get("lagged"):
-                    ring_lagged_ok[reader] = True
-                    ring_lag_events += 1
-                    continue
-                if not isinstance(val, list):
-                    raise BadHistoryError(f"ring_fanout read value must be list or lagged dict, got {val!r}")
-                vt_ring = violations_by_wl[wl]
-                batch_prev: int | None = None
-                for pair in val:
-                    if not isinstance(pair, list) or len(pair) != 2:
-                        raise BadHistoryError(f"ring read entry must be [seq, id], got {pair!r}")
-                    seq, item_id = int(pair[0]), str(pair[1])
-                    ring_entries_read += 1
-
-                    if batch_prev is not None:
-                        if seq <= batch_prev:
-                            vt_ring.add("ring_seq_not_increasing", f"{reader!r} saw {seq} after {batch_prev}", rec)
-                        elif seq > batch_prev + 1:
-                            vt_ring.add("ring_seq_gap", f"{reader!r} in-batch gap {batch_prev} -> {seq}", rec)
-                    else:
-                        prev = ring_prev_seq.get(reader)
-                        if prev is not None:
-                            if seq <= prev and cursor_mode != "server":
-                                vt_ring.add("ring_seq_not_increasing", f"{reader!r} saw {seq} after {prev}", rec)
-                            elif seq > prev + 1 and not ring_lagged_ok.get(reader, False):
-                                vt_ring.add("ring_seq_gap", f"{reader!r} gap {prev} -> {seq} without lag", rec)
-
-                    high = ring_high_seq.get(reader)
-                    if cursor_mode == "server" and high is not None and seq <= high:
-                        ring_redelivered += 1
-                    ring_high_seq[reader] = seq if high is None else max(high, seq)
-                    batch_prev = seq
-                    ring_prev_seq[reader] = seq
-                    ring_lagged_ok[reader] = False
-
-                    if seq in ring_acked_appends:
-                        if ring_acked_appends[seq] != item_id:
-                            vt_ring.add("ring_payload_mismatch", f"seq {seq} expected {ring_acked_appends[seq]!r}, got {item_id!r}", rec)
-                    elif item_id not in ring_ambig_appends:
-                        vt_ring.add("ring_phantom_item", f"{reader!r} read seq {seq} {item_id!r} never appended", rec)
-                    else:
-                        seen_id = ring_seen_ambig_seq.get(seq)
-                        if seen_id is not None and seen_id != item_id:
-                            vt_ring.add("ring_payload_mismatch", f"ambiguous seq {seq} {seen_id!r} vs {item_id!r}", rec)
-                        else:
-                            ring_seen_ambig_seq[seq] = item_id
+            wl = str(rec["workload"])
+            if wl in pass2_wls:
+                trackers[wl].observe_pass2(rec, violations_by_wl[wl])
 
     # Post-pass final invariant checks
-    if dict_has:
-        vt = violations_by_wl[WORKLOAD_DICT_RW]
-        for k, val, rec in dict_final_reads:
-            la, ambigs = dict_last_acked.get(k), dict_ambig_versions.get(k, set())
-            ok_final = (val is None or val in ambigs) if la is None else (val == la or (val is not None and val > la and val in ambigs))
-            if not ok_final:
-                vt.add("dict_stale_final_read", f"final read of {k!r} returned {val!r}, expected {la!r}", rec)
-
-    if WORKLOAD_QUEUE_MPMC in stats_by_wl:
-        q_tracker.finalize(violations_by_wl[WORKLOAD_QUEUE_MPMC])
-
-    if WORKLOAD_QUEUE_REVISIONS in stats_by_wl:
-        vt_qr = violations_by_wl[WORKLOAD_QUEUE_REVISIONS]
-        for q_del, iid, rec in qrev_delivered_from:
-            q_put = qrev_put_queue.get(iid)
-            if q_put is None:
-                vt_qr.add("queue_phantom_delivery", f"item {iid!r} from {q_del!r} never put", rec)
-            elif q_put != q_del:
-                vt_qr.add("queue_wrong_queue_delivery", f"item {iid!r} put to {q_put!r} delivered from {q_del!r}", rec)
-        for qname, tracker in sorted(qrev_trackers.items()):
-            tracker.finalize(vt_qr, label=f" on queue {qname!r}", check_phantoms=False)
-
-    if WORKLOAD_COUNTER_CONTEND in stats_by_wl:
-        vt = violations_by_wl[WORKLOAD_COUNTER_CONTEND]
-        lo, hi = ctr_acked_sum + ctr_ambig_neg_sum, ctr_acked_sum + ctr_ambig_pos_sum
-        for final_val, rec in ctr_final_reads:
-            if not (lo <= final_val <= hi):
-                vt.add("counter_final_out_of_range", f"final counter {final_val} outside [{lo}, {hi}]", rec)
-
-    if WORKLOAD_LOCK_FENCING in stats_by_wl:
-        vt = violations_by_wl[WORKLOAD_LOCK_FENCING]
-        for mapping, skip_if_both_accepted in ((lock_accepted_by_ver, False), (lock_observed_by_ver, True)):
-            prev_tok: int | None = None
-            prev_ver: int | None = None
-            for ver in sorted(mapping):
-                tok, rec = mapping[ver]
-                if prev_tok is not None and tok <= prev_tok:
-                    if not (skip_if_both_accepted and ver in lock_accepted_by_ver and prev_ver in lock_accepted_by_ver):
-                        vt.add("lock_stale_token_accepted", f"register v{ver} token {tok} <= v{prev_ver} token {prev_tok}", rec)
-                prev_tok, prev_ver = tok, ver
+    for wl in stats_by_wl:
+        tracker = trackers.get(wl)
+        if tracker is not None:
+            tracker.finalize(violations_by_wl[wl])
 
     # Build JSON summary
     workloads_out: dict[str, Any] = {}
@@ -615,44 +989,8 @@ def _check_impl(
         total_violations += vt.total
         dur_s = st.duration_s()
         ok_ops = st.outcomes.get(OUTCOME_OK, 0)
-
-        metrics: dict[str, Any] = {}
-        if wl == WORKLOAD_QUEUE_MPMC:
-            metrics = q_tracker.metrics_dict()
-        elif wl == WORKLOAD_QUEUE_REVISIONS:
-            per_q = {qn: tr.metrics_dict() for qn, tr in sorted(qrev_trackers.items())}
-            metrics = {
-                "acked_puts": sum(m["acked_puts"] for m in per_q.values()),
-                "ambiguous_puts": sum(m["ambiguous_puts"] for m in per_q.values()),
-                "unique_delivered": sum(m["unique_delivered"] for m in per_q.values()),
-                "order_inversions": sum(m["order_inversions"] for m in per_q.values()),
-                "queues": per_q,
-            }
-        elif wl == WORKLOAD_DICT_RW:
-            metrics = {"keys_written": len(dict_valid_versions), "final_reads": len(dict_final_reads), "linearizable_checked": dict_linearizable}
-        elif wl == WORKLOAD_COUNTER_CONTEND:
-            metrics = {
-                "acked_sum": ctr_acked_sum,
-                "ambiguous_min_sum": ctr_acked_sum + ctr_ambig_neg_sum,
-                "ambiguous_max_sum": ctr_acked_sum + ctr_ambig_pos_sum,
-                "final_values": [v for v, _ in ctr_final_reads],
-            }
-        elif wl == WORKLOAD_LOCK_FENCING:
-            metrics = {
-                "tokens_granted": len(lock_granted_tokens),
-                "register_writes_accepted": len(lock_accepted_by_ver),
-                "stale_writes_refused": lock_stale_writes_refused,
-                "lock_checks_expired": lock_checks_expired,
-                "lock_takeovers": len(lock_takeover_tokens),
-            }
-        elif wl == WORKLOAD_RING_FANOUT:
-            metrics = {
-                "acked_appends": len(ring_acked_appends),
-                "ambiguous_appends": len(ring_ambig_appends),
-                "entries_read": ring_entries_read,
-                "lag_events": ring_lag_events,
-                "ring_redelivered": ring_redelivered,
-            }
+        tracker = trackers.get(wl)
+        metrics = tracker.metrics_dict() if tracker is not None else {}
 
         entry: dict[str, Any] = {
             "adapter": st.adapter,

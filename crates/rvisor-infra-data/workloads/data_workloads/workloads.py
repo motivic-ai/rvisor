@@ -25,11 +25,14 @@ from .ports import (
     CAP_LOCK,
     CAP_QUEUE,
     CAP_RING,
+    CounterAdapter,
     CounterPort,
     DictPort,
+    LockAdapter,
     LockPort,
     QueuePort,
     Rejected,
+    RingAdapter,
     RingLagged,
     RingPort,
     VersionedDictPort,
@@ -75,12 +78,14 @@ class WorkloadConfig:
     num_clients: int = 2
     ops_per_client: int | None = 50
     duration_s: float | None = None
+    post_mark_duration_s: float | None = None
     payload_bytes: int = 64
     seed: int = 1
     keys_per_client: int = 4
     write_ratio: float = 0.5
     queue_batch_size: int = 1
     queue_get_timeout_s: float = 0.05
+    queue_visibility_timeout_s: float = 0.0
     revision_switch_fraction: float = 0.5
     drain_idle_rounds: int = 3
     drain_timeout_s: float = 20.0
@@ -132,9 +137,8 @@ def decode_item_payload(raw: bytes) -> str:
     return raw[2 : 2 + length].decode("utf-8")
 
 
-def encode_fenced_value(token: int, client_id: str, payload_bytes: int) -> bytes:
-    cid_bytes = client_id.encode("utf-8")
-    head = struct.pack("<QH", int(token), len(cid_bytes)) + cid_bytes
+def encode_fenced_value(token: int, payload_bytes: int) -> bytes:
+    head = struct.pack("<Q", int(token))
     pad = max(0, int(payload_bytes) - len(head))
     return head + (b"f" * pad) if pad else head
 
@@ -205,10 +209,20 @@ def _recorded_op(
     return outcome, result
 
 
-def _loop_deadline(config: WorkloadConfig) -> float | None:
-    if config.duration_s is not None:
-        return time.monotonic() + max(0.001, float(config.duration_s))
-    return time.monotonic() + 120.0
+def _effective_deadline(
+    started_at: float, config: WorkloadConfig, recorder: Any
+) -> float | None:
+    cap = (
+        started_at + max(0.001, float(config.duration_s))
+        if config.duration_s is not None
+        else started_at + 120.0
+    )
+    if config.post_mark_duration_s is not None:
+        mark_fn = getattr(recorder, "mark_seen_at", None)
+        marked_at = mark_fn() if callable(mark_fn) else None
+        if marked_at is not None:
+            return min(cap, marked_at + max(0.001, float(config.post_mark_duration_s)))
+    return cap
 
 
 def _backoff_sleep(backoff: float, config: WorkloadConfig, deadline: float | None) -> float:
@@ -218,24 +232,68 @@ def _backoff_sleep(backoff: float, config: WorkloadConfig, deadline: float | Non
     return min(config.max_retry_backoff_s, max(config.retry_backoff_s, backoff * 1.5))
 
 
+class _AmbiguousClaimState:
+    """Shared tracker for ambiguous queue claims so drain waits past visibility timeout."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._last_claim_s: float | None = None
+
+    @property
+    def seen(self) -> bool:
+        with self._lock:
+            return self._last_claim_s is not None
+
+    def record(self, now: float | None = None) -> None:
+        t = time.monotonic() if now is None else float(now)
+        with self._lock:
+            if self._last_claim_s is None or t > self._last_claim_s:
+                self._last_claim_s = t
+
+    def min_drain_until(self, visibility_timeout_s: float) -> float | None:
+        if visibility_timeout_s <= 0.0:
+            return None
+        with self._lock:
+            if self._last_claim_s is None:
+                return None
+            return self._last_claim_s + visibility_timeout_s + 0.5
+
+
+def _queue_visibility_timeout_s(queue: QueuePort, config: WorkloadConfig) -> float:
+    port_val = getattr(queue, "visibility_timeout_s", None)
+    if port_val is not None:
+        return max(0.0, float(port_val))
+    return max(0.0, float(config.queue_visibility_timeout_s))
+
+
 def _drain_until_idle(
     step_fn: Callable[[], tuple[str, int]],
     config: WorkloadConfig,
     label: str,
     *,
     idle_sleep_s: float = 0.0,
+    min_wait_until_fn: Callable[[], float | None] | None = None,
 ) -> None:
     deadline = time.monotonic() + config.drain_timeout_s
     idle = 0
     backoff = config.retry_backoff_s
-    while idle < config.drain_idle_rounds:
-        if time.monotonic() >= deadline:
+    while True:
+        min_until = min_wait_until_fn() if min_wait_until_fn is not None else None
+        if min_until is not None:
+            deadline = max(deadline, min_until + max(5.0, config.drain_timeout_s * 0.5))
+        now = time.monotonic()
+        if idle >= config.drain_idle_rounds and (min_until is None or now >= min_until):
+            return
+        if now >= deadline:
             raise TimeoutError(f"{label} drain timed out after {config.drain_timeout_s}s")
         outcome, count = step_fn()
         if outcome == OUTCOME_OK:
             backoff = config.retry_backoff_s
             if count == 0:
-                idle += 1
+                if min_until is not None and time.monotonic() < min_until:
+                    idle = 0
+                else:
+                    idle += 1
                 if idle_sleep_s > 0.0:
                     time.sleep(idle_sleep_s)
             else:
@@ -248,7 +306,7 @@ def _drain_until_idle(
 def _run_step_loop(
     client: Any, recorder: Any, config: WorkloadConfig, stop_event: threading.Event | None = None
 ) -> None:
-    deadline = _loop_deadline(config)
+    started_at = time.monotonic()
     completed = 0
     backoff = config.retry_backoff_s
     while True:
@@ -256,6 +314,7 @@ def _run_step_loop(
             break
         if config.ops_per_client is not None and completed >= config.ops_per_client:
             break
+        deadline = _effective_deadline(started_at, config, recorder)
         if deadline is not None and time.monotonic() >= deadline:
             break
         if client.step(recorder) == OUTCOME_REJECTED:
@@ -274,9 +333,10 @@ def _run_drain_loop(
     *,
     idle_sleep_s: float = 0.0,
 ) -> None:
-    deadline = _loop_deadline(config)
+    started_at = time.monotonic()
     backoff = config.retry_backoff_s
     while not done_event.is_set() and (stop_event is None or not stop_event.is_set()):
+        deadline = _effective_deadline(started_at, config, recorder)
         outcome, count = client.step(recorder)
         if outcome == OUTCOME_REJECTED:
             backoff = _backoff_sleep(backoff, config, deadline)
@@ -313,10 +373,6 @@ class DictRwClient:
             if config.num_clients > 1
             else list(self._owned_keys)
         )
-
-    @property
-    def owned_keys(self) -> list[str]:
-        return list(self._owned_keys)
 
     def step(self, recorder: Any, *, intended_ns: int | None = None) -> str:
         """Execute one `put` or `get` and return its recorded outcome."""
@@ -404,22 +460,29 @@ def _queue_get_step(
     timeout: float,
     intended_ns: int | None,
     extra_meta: dict[str, Any] | None = None,
+    ambig_claim_state: _AmbiguousClaimState | None = None,
 ) -> tuple[str, int]:
     start_meta: dict[str, Any] = {"max_items": batch_n, **(extra_meta or {})}
-    ambig = lambda exc: {"error": str(exc), "claimed_items": _decode_ambig_items(exc.items)}
+
+    def _ambig(exc: Ambiguous) -> dict[str, Any]:
+        decoded = _decode_ambig_items(exc.items)
+        if decoded == [] and ambig_claim_state is not None:
+            ambig_claim_state.record()
+        return {"error": str(exc), "claimed_items": decoded}
+
     if batch_n == 1:
         outcome, item_id = _recorded_op(
             recorder, workload, client_id, "get", None, None,
             lambda: None if (raw := queue.get(timeout=timeout)) is None else decode_item_payload(raw),
             intended_ns=intended_ns, start_meta=start_meta,
-            end_key=lambda iid: iid, end_value=lambda iid: iid, ambig_meta=ambig,
+            end_key=lambda iid: iid, end_value=lambda iid: iid, ambig_meta=_ambig,
         )
         return outcome, (1 if outcome == OUTCOME_OK and item_id is not None else 0)
     outcome, item_ids = _recorded_op(
         recorder, workload, client_id, "get_many", None, None,
         lambda: [decode_item_payload(r) for r in queue.get_many(batch_n, timeout=timeout)],
         intended_ns=intended_ns, start_meta=start_meta,
-        end_key=lambda iids: iids[0] if iids else None, end_value=lambda iids: iids, ambig_meta=ambig,
+        end_key=lambda iids: iids[0] if iids else None, end_value=lambda iids: iids, ambig_meta=_ambig,
     )
     return outcome, (len(item_ids) if outcome == OUTCOME_OK and item_ids is not None else 0)
 
@@ -446,11 +509,24 @@ class QueueProducerClient:
 class QueueConsumerClient:
     """Per-operation consumer client for `queue_mpmc`."""
 
-    def __init__(self, adapter: Adapter, config: WorkloadConfig, client_id: str, client_index: int) -> None:
+    def __init__(
+        self,
+        adapter: Adapter,
+        config: WorkloadConfig,
+        client_id: str,
+        client_index: int,
+        *,
+        ambig_claim_state: _AmbiguousClaimState | None = None,
+    ) -> None:
         self._config = config
         self._client_id = client_id
         self._queue: QueuePort = adapter.open_queue(f"{config.name_prefix}:queue_mpmc")
+        self._ambig_claim_state = ambig_claim_state if ambig_claim_state is not None else _AmbiguousClaimState()
         self._steps = 0
+
+    @property
+    def saw_ambiguous_claim(self) -> bool:
+        return self._ambig_claim_state.seen
 
     def step(
         self, recorder: Any, *, timeout: float | None = None, intended_ns: int | None = None
@@ -460,11 +536,18 @@ class QueueConsumerClient:
         return _queue_get_step(
             recorder, WORKLOAD_QUEUE_MPMC, self._client_id, self._queue,
             _batch_size(self._config, self._steps), eff_t, intended_ns,
+            ambig_claim_state=self._ambig_claim_state,
         )
 
     def drain(self, recorder: Any) -> None:
         drain_t = max(0.05, min(0.25, self._config.queue_get_timeout_s * 2.0))
-        _drain_until_idle(lambda: self.step(recorder, timeout=drain_t), self._config, "queue_mpmc")
+        vis_s = _queue_visibility_timeout_s(self._queue, self._config)
+        _drain_until_idle(
+            lambda: self.step(recorder, timeout=drain_t),
+            self._config,
+            "queue_mpmc",
+            min_wait_until_fn=lambda: self._ambig_claim_state.min_drain_until(vis_s),
+        )
 
 
 class QueueRevisionsProducerClient:
@@ -479,6 +562,7 @@ class QueueRevisionsProducerClient:
         *,
         switch_event: threading.Event | None = None,
         switch_after_steps: int | None = None,
+        switch_after_mark_s: float | None = None,
     ) -> None:
         self._config = config
         self._client_id = client_id
@@ -486,6 +570,7 @@ class QueueRevisionsProducerClient:
         self._q2 = (f"fnq:{config.name_prefix}@2", adapter.open_queue(f"fnq:{config.name_prefix}@2"))
         self._switch_event = switch_event
         self._switch_after_steps = switch_after_steps
+        self._switch_after_mark_s = switch_after_mark_s
         self._revision = 1
         self._seq = 0
         self._steps = 0
@@ -495,7 +580,7 @@ class QueueRevisionsProducerClient:
             raise ValueError(f"revision must be 1 or 2, got {revision!r}")
         self._revision = revision
 
-    def _active_queue(self) -> tuple[str, QueuePort]:
+    def _active_queue(self, recorder: Any = None) -> tuple[str, QueuePort]:
         if self._revision == 1:
             if self._switch_event is not None and self._switch_event.is_set():
                 self._revision = 2
@@ -503,10 +588,17 @@ class QueueRevisionsProducerClient:
                 self._revision = 2
                 if self._switch_event is not None:
                     self._switch_event.set()
+            elif self._switch_after_mark_s is not None and recorder is not None:
+                mark_fn = getattr(recorder, "mark_seen_at", None)
+                marked_at = mark_fn() if callable(mark_fn) else None
+                if marked_at is not None and time.monotonic() >= marked_at + self._switch_after_mark_s:
+                    self._revision = 2
+                    if self._switch_event is not None:
+                        self._switch_event.set()
         return self._q1 if self._revision == 1 else self._q2
 
     def step(self, recorder: Any, *, intended_ns: int | None = None) -> str:
-        qname, queue = self._active_queue()
+        qname, queue = self._active_queue(recorder)
         self._steps += 1
         outcome, self._seq = _queue_put_step(
             recorder, WORKLOAD_QUEUE_REVISIONS, self._client_id, queue, self._config,
@@ -519,21 +611,35 @@ class QueueRevisionsProducerClient:
 class QueueRevisionsConsumerClient:
     """Per-operation consumer for `queue_revisions`, draining both `@1` and `@2`."""
 
-    def __init__(self, adapter: Adapter, config: WorkloadConfig, client_id: str, client_index: int) -> None:
+    def __init__(
+        self,
+        adapter: Adapter,
+        config: WorkloadConfig,
+        client_id: str,
+        client_index: int,
+        *,
+        ambig_claim_state: _AmbiguousClaimState | None = None,
+    ) -> None:
         self._config = config
         self._client_id = client_id
         self._queues = [
             (f"fnq:{config.name_prefix}@1", adapter.open_queue(f"fnq:{config.name_prefix}@1")),
             (f"fnq:{config.name_prefix}@2", adapter.open_queue(f"fnq:{config.name_prefix}@2")),
         ]
+        self._ambig_claim_state = ambig_claim_state if ambig_claim_state is not None else _AmbiguousClaimState()
         self._steps = 0
+
+    @property
+    def saw_ambiguous_claim(self) -> bool:
+        return self._ambig_claim_state.seen
 
     def _step_q(self, recorder: Any, q_idx: int, timeout: float, intended_ns: int | None) -> tuple[str, int]:
         self._steps += 1
         qname, queue = self._queues[q_idx]
         return _queue_get_step(
             recorder, WORKLOAD_QUEUE_REVISIONS, self._client_id, queue,
-            _batch_size(self._config, self._steps), timeout, intended_ns, extra_meta={"queue": qname},
+            _batch_size(self._config, self._steps), timeout, intended_ns,
+            extra_meta={"queue": qname}, ambig_claim_state=self._ambig_claim_state,
         )
 
     def step(
@@ -545,10 +651,12 @@ class QueueRevisionsConsumerClient:
     def drain(self, recorder: Any) -> None:
         drain_t = max(0.05, min(0.25, self._config.queue_get_timeout_s * 2.0))
         for q_idx in (0, 1):
+            vis_s = _queue_visibility_timeout_s(self._queues[q_idx][1], self._config)
             _drain_until_idle(
                 lambda i=q_idx: self._step_q(recorder, i, drain_t, None),
                 self._config,
                 "queue_revisions",
+                min_wait_until_fn=lambda v=vis_s: self._ambig_claim_state.min_drain_until(v),
             )
 
 
@@ -560,7 +668,7 @@ class QueueRevisionsConsumerClient:
 class CounterClient:
     """Per-operation client for `counter_contend`."""
 
-    def __init__(self, adapter: Adapter, config: WorkloadConfig, client_id: str, client_index: int) -> None:
+    def __init__(self, adapter: CounterAdapter, config: WorkloadConfig, client_id: str, client_index: int) -> None:
         self._config = config
         self._client_id = client_id
         self._counter_name = f"{config.name_prefix}:counter_contend"
@@ -598,7 +706,7 @@ class CounterClient:
 class LockFencingClient:
     """Per-operation client for `lock_fencing`."""
 
-    def __init__(self, adapter: Adapter, config: WorkloadConfig, client_id: str, client_index: int) -> None:
+    def __init__(self, adapter: LockAdapter, config: WorkloadConfig, client_id: str, client_index: int) -> None:
         self._config = config
         self._client_id = client_id
         self._lock_name = f"{config.name_prefix}:lock_fencing"
@@ -646,7 +754,7 @@ class LockFencingClient:
             time.sleep(self._config.lock_ttl_s * self._config.stall_multiplier)
 
         if read_outcome == OUTCOME_OK:
-            payload = encode_fenced_value(token, self._client_id, self._config.payload_bytes)
+            payload = encode_fenced_value(token, self._config.payload_bytes)
             for _ in range(6):
                 if cur_tok >= token:
                     _recorded_op(
@@ -684,6 +792,18 @@ class LockFencingClient:
         )
         return OUTCOME_OK
 
+    def final_read(self, recorder: Any) -> None:
+        """Read the register until acknowledged (called after all writers finish)."""
+        deadline = time.monotonic() + self._config.final_read_timeout_s
+        backoff = self._config.retry_backoff_s
+        while True:
+            outcome, _, _ = self._read_register(recorder)
+            if outcome == OUTCOME_OK:
+                break
+            if time.monotonic() >= deadline:
+                raise TimeoutError("lock_fencing final_read timed out")
+            backoff = _backoff_sleep(backoff, self._config, deadline)
+
 
 # ---------------------------------------------------------------------------
 # 6. ring_fanout (rvisor-only)
@@ -693,7 +813,7 @@ class LockFencingClient:
 class RingAppenderClient:
     """Per-operation appender client for `ring_fanout`."""
 
-    def __init__(self, adapter: Adapter, config: WorkloadConfig, client_id: str, client_index: int) -> None:
+    def __init__(self, adapter: RingAdapter, config: WorkloadConfig, client_id: str, client_index: int) -> None:
         self._config = config
         self._client_id = client_id
         self._ring: RingPort = adapter.open_ring(f"{config.name_prefix}:ring_fanout")
@@ -716,7 +836,7 @@ class RingReaderClient:
 
     def __init__(
         self,
-        adapter: Adapter,
+        adapter: RingAdapter,
         config: WorkloadConfig,
         client_id: str,
         client_index: int,
@@ -862,17 +982,34 @@ def run_workload_threaded(
 
     if workload == WORKLOAD_QUEUE_MPMC:
         n_prod = max(1, n // 2)
+        ambig_state = _AmbiguousClaimState()
         prods = [QueueProducerClient(adapter, config, f"q-p{i}", i) for i in range(n_prod)]
-        cons = [QueueConsumerClient(adapter, config, f"q-c{i}", i) for i in range(max(1, n - n_prod))]
+        cons = [
+            QueueConsumerClient(adapter, config, f"q-c{i}", i, ambig_claim_state=ambig_state)
+            for i in range(max(1, n - n_prod))
+        ]
         _run_producer_consumer(prods, cons, recorder, config, stop_event)
         return
 
     if workload == WORKLOAD_QUEUE_REVISIONS:
         n_prod = max(1, n // 2)
+        ambig_state = _AmbiguousClaimState()
         switch_ev = threading.Event()
         timer: threading.Timer | None = None
         switch_steps: int | None = None
-        if config.duration_s is not None:
+        switch_after_mark_s: float | None = None
+        if config.post_mark_duration_s is not None:
+            switch_after_mark_s = max(
+                0.01, float(config.post_mark_duration_s) * float(config.revision_switch_fraction)
+            )
+            if config.duration_s is not None:
+                timer = threading.Timer(
+                    max(0.01, float(config.duration_s) * float(config.revision_switch_fraction)),
+                    switch_ev.set,
+                )
+                timer.daemon = True
+                timer.start()
+        elif config.duration_s is not None:
             timer = threading.Timer(
                 max(0.01, float(config.duration_s) * float(config.revision_switch_fraction)),
                 switch_ev.set,
@@ -884,11 +1021,16 @@ def run_workload_threaded(
         prods = [
             QueueRevisionsProducerClient(
                 adapter, config, f"qrev-p{i}", i,
-                switch_event=switch_ev, switch_after_steps=switch_steps,
+                switch_event=switch_ev,
+                switch_after_steps=switch_steps,
+                switch_after_mark_s=switch_after_mark_s,
             )
             for i in range(n_prod)
         ]
-        cons = [QueueRevisionsConsumerClient(adapter, config, f"qrev-c{i}", i) for i in range(max(1, n - n_prod))]
+        cons = [
+            QueueRevisionsConsumerClient(adapter, config, f"qrev-c{i}", i, ambig_claim_state=ambig_state)
+            for i in range(max(1, n - n_prod))
+        ]
         try:
             _run_producer_consumer(prods, cons, recorder, config, stop_event)
         finally:
@@ -897,23 +1039,25 @@ def run_workload_threaded(
         return
 
     if workload == WORKLOAD_COUNTER_CONTEND:
-        clients = [CounterClient(adapter, config, f"ctr-c{i}", i) for i in range(n)]
+        clients = [CounterClient(adapter, config, f"ctr-c{i}", i) for i in range(n)]  # type: ignore[arg-type]
         _run_parallel([lambda c=c: _run_step_loop(c, recorder, config, stop_event) for c in clients])
         clients[0].final_read(recorder)
         return
 
     if workload == WORKLOAD_LOCK_FENCING:
-        clients = [LockFencingClient(adapter, config, f"lock-c{i}", i) for i in range(max(2, n))]
+        clients = [LockFencingClient(adapter, config, f"lock-c{i}", i) for i in range(max(2, n))]  # type: ignore[arg-type]
         _run_parallel([lambda c=c: _run_step_loop(c, recorder, config, stop_event) for c in clients])
+        for c in clients:
+            c.final_read(recorder)
         return
 
     if workload == WORKLOAD_RING_FANOUT:
         n_app = max(1, n // 2)
         n_read = max(2, n - n_app) if config.ring_cursor_mode == "both" else max(1, n - n_app)
-        apps = [RingAppenderClient(adapter, config, f"ring-a{i}", i) for i in range(n_app)]
+        apps = [RingAppenderClient(adapter, config, f"ring-a{i}", i) for i in range(n_app)]  # type: ignore[arg-type]
         readers = [
             RingReaderClient(
-                adapter, config, f"ring-r{i}", i,
+                adapter, config, f"ring-r{i}", i,  # type: ignore[arg-type]
                 cursor_mode=("client" if i == 0 else "server") if config.ring_cursor_mode == "both" else config.ring_cursor_mode,
             )
             for i in range(n_read)
