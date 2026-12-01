@@ -369,7 +369,7 @@ impl fmt::Display for UnsupportedJobKind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "unsupported job kind {}: scheduler only places JobKind::Sandbox and JobKind::Function",
+            "unsupported job kind {}: scheduler only places JobKind::Sandbox, JobKind::Function, and JobKind::ImageBuild",
             self.kind_name()
         )
     }
@@ -377,17 +377,67 @@ impl fmt::Display for UnsupportedJobKind {
 
 impl std::error::Error for UnsupportedJobKind {}
 
+/// Named error returned when a [`JobCreateRequest`] cannot be converted into a
+/// worker [`SpawnItem`].
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
+pub enum SpawnBuildError {
+    /// Job carried a [`JobKind`] that this scheduler refuses to place.
+    UnsupportedJobKind(UnsupportedJobKind),
+    /// `JobKind::ImageBuild` create record carried no spec digest (`[0; 32]`).
+    ImageBuildMissingSpec,
+    /// `JobKind::ImageBuild` create record requested a mode other than `CreateMode::Create`.
+    ImageBuildNonFreshMode(CreateMode),
+    /// `JobKind::ImageBuild` create record carried a non-zero `manifest_digest`.
+    ImageBuildManifestNotAllowed,
+}
+
+impl fmt::Display for SpawnBuildError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UnsupportedJobKind(err) => write!(f, "{err}"),
+            Self::ImageBuildMissingSpec => {
+                write!(f, "JobKind::ImageBuild requires a non-zero spec_digest")
+            }
+            Self::ImageBuildNonFreshMode(mode) => write!(
+                f,
+                "JobKind::ImageBuild requires CreateMode::Create (fresh start), got {mode:?}"
+            ),
+            Self::ImageBuildManifestNotAllowed => {
+                write!(
+                    f,
+                    "JobKind::ImageBuild cannot carry a manifest_digest (builds are never resumed or moved)"
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for SpawnBuildError {}
+
 /// Permanent refusal reason recorded for a job ingested by [`SchedulerServer`].
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
 pub enum RefusalKind {
-    /// Job carried a [`JobKind`] that this scheduler refuses to place (e.g., `JobKind::ImageBuild`).
+    /// Job carried a [`JobKind`] that this scheduler refuses to place (e.g., `JobKind::Workflow`).
     UnsupportedJobKind(JobKind),
+    /// Job create request violated placement invariants for its [`JobKind`].
+    InvalidJobRequest(SpawnBuildError),
+}
+
+impl RefusalKind {
+    /// Map a [`SpawnBuildError`] into its corresponding [`RefusalKind`].
+    pub const fn from_spawn_error(err: SpawnBuildError) -> Self {
+        match err {
+            SpawnBuildError::UnsupportedJobKind(u) => Self::UnsupportedJobKind(u.kind),
+            other => Self::InvalidJobRequest(other),
+        }
+    }
 }
 
 impl fmt::Display for RefusalKind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::UnsupportedJobKind(kind) => write!(f, "{}", UnsupportedJobKind::new(*kind)),
+            Self::InvalidJobRequest(err) => write!(f, "{err}"),
         }
     }
 }
@@ -398,9 +448,26 @@ impl fmt::Display for RefusalKind {
 /// [`JobKind`] variant fails to compile until explicitly handled.
 pub const fn validate_schedulable_kind(kind: JobKind) -> Result<(), UnsupportedJobKind> {
     match kind {
-        JobKind::Sandbox | JobKind::Function => Ok(()),
-        JobKind::ImageBuild | JobKind::Workflow => Err(UnsupportedJobKind::new(kind)),
+        JobKind::Sandbox | JobKind::Function | JobKind::ImageBuild => Ok(()),
+        JobKind::Workflow => Err(UnsupportedJobKind::new(kind)),
     }
+}
+
+/// Validate that `req` can be scheduled and converted into a worker [`SpawnItem`].
+fn validate_create_request_for_placement(req: &JobCreateRequest) -> Result<(), SpawnBuildError> {
+    validate_schedulable_kind(req.kind).map_err(SpawnBuildError::UnsupportedJobKind)?;
+    if req.kind == JobKind::ImageBuild {
+        if req.spec_digest == [0u8; 32] {
+            return Err(SpawnBuildError::ImageBuildMissingSpec);
+        }
+        if req.flags.mode() != CreateMode::Create {
+            return Err(SpawnBuildError::ImageBuildNonFreshMode(req.flags.mode()));
+        }
+        if req.manifest_digest != [0u8; 32] {
+            return Err(SpawnBuildError::ImageBuildManifestNotAllowed);
+        }
+    }
+    Ok(())
 }
 
 /// Outcome of [`SchedulerServer::cancel_placement`].
@@ -903,7 +970,7 @@ impl SchedulerState {
             .filter_map(|(&wid, entry)| entry.is_active(now).then_some(wid))
             .collect();
         // A worker whose session predates `SpawnSource::Bare` cannot be sent one.
-        if job.request.runtime == JobRuntime::Bare {
+        if job.request.kind != JobKind::ImageBuild && job.request.runtime == JobRuntime::Bare {
             excluded.extend(
                 self.workers
                     .values()
@@ -1080,21 +1147,25 @@ impl SchedulerState {
                 }
                 continue;
             };
-            let (kind, retry_after) = (job.request.kind, job.retry_after);
+            let (req_validation, retry_after) = (
+                validate_create_request_for_placement(&job.request),
+                job.retry_after,
+            );
 
-            // Defense-in-depth exhaustive JobKind check before batch placement.
-            if let Err(unsupported) = validate_schedulable_kind(kind) {
+            // Defense-in-depth exhaustive JobKind + create-request check before batch placement.
+            if let Err(err) = req_validation {
                 let create_log_index = self.jobs.remove(&job_id).map_or(0, |j| j.create_log_index);
-                if self.record_refused_job(
-                    job_id,
-                    create_log_index,
-                    RefusalKind::UnsupportedJobKind(unsupported.kind),
-                ) {
-                    let count = unsupported_kind_refusals
-                        .fetch_add(1, Ordering::Relaxed)
-                        .saturating_add(1);
+                let refusal = RefusalKind::from_spawn_error(err);
+                if self.record_refused_job(job_id, create_log_index, refusal) {
+                    let count = if matches!(err, SpawnBuildError::UnsupportedJobKind(_)) {
+                        unsupported_kind_refusals
+                            .fetch_add(1, Ordering::Relaxed)
+                            .saturating_add(1)
+                    } else {
+                        unsupported_kind_refusals.load(Ordering::Relaxed)
+                    };
                     eprintln!(
-                        "rvisor-infra-scheduler: refusing job {}:{} in placement queue: {unsupported} (total_refusals={count})",
+                        "rvisor-infra-scheduler: refusing job {}:{} in placement queue: {err} (total_unsupported_kind_refusals={count})",
                         job_id.shard, job_id.sequence
                     );
                 }
@@ -1273,24 +1344,25 @@ impl SchedulerState {
             let attempt = Attempt(cand.next_attempt);
             let epoch = cand.next_epoch;
             // Construct and validate SpawnItem BEFORE recording any worker reservation
-            // or mutating job state so unsupported JobKinds never reserve capacity.
+            // or mutating job state so unsupported/invalid requests never reserve capacity.
             let spawn_item = match build_spawn_item(cand.job_id, &cand.request, attempt, epoch) {
                 Ok(item) => item,
-                Err(unsupported) => {
+                Err(err) => {
                     let create_log_index = self
                         .jobs
                         .remove(&cand.job_id)
                         .map_or(0, |j| j.create_log_index);
-                    if self.record_refused_job(
-                        cand.job_id,
-                        create_log_index,
-                        RefusalKind::UnsupportedJobKind(unsupported.kind),
-                    ) {
-                        let count = unsupported_kind_refusals
-                            .fetch_add(1, Ordering::Relaxed)
-                            .saturating_add(1);
+                    let refusal = RefusalKind::from_spawn_error(err);
+                    if self.record_refused_job(cand.job_id, create_log_index, refusal) {
+                        let count = if matches!(err, SpawnBuildError::UnsupportedJobKind(_)) {
+                            unsupported_kind_refusals
+                                .fetch_add(1, Ordering::Relaxed)
+                                .saturating_add(1)
+                        } else {
+                            unsupported_kind_refusals.load(Ordering::Relaxed)
+                        };
                         eprintln!(
-                            "rvisor-infra-scheduler: refusing job {}:{} in dispatch build: {unsupported} (total_refusals={count})",
+                            "rvisor-infra-scheduler: refusing job {}:{} in dispatch build: {err} (total_unsupported_kind_refusals={count})",
                             cand.job_id.shard, cand.job_id.sequence
                         );
                     }
@@ -1984,7 +2056,7 @@ impl SchedulerServer {
         }
         if let Ok(placed_jobs) = log_handle.list_placed_jobs() {
             for snap in placed_jobs {
-                if validate_schedulable_kind(snap.request.kind).is_err() {
+                if validate_create_request_for_placement(&snap.request).is_err() {
                     continue;
                 }
                 let p = snap.placement;
@@ -3938,6 +4010,22 @@ fn handle_exit_report(
         return;
     }
 
+    // Image builds are never moved; refuse any `Moved` exit reported for one.
+    if rec.reason == ExitReason::Moved {
+        let is_image_build = shared
+            .lock_state()
+            .jobs
+            .get(&rec.job_id)
+            .is_some_and(|j| j.request.kind == JobKind::ImageBuild);
+        if is_image_build {
+            eprintln!(
+                "rvisor-infra-scheduler: refusing ExitReason::Moved for JobKind::ImageBuild {}:{} from worker {}",
+                rec.job_id.shard, rec.job_id.sequence, session_worker_id
+            );
+            return;
+        }
+    }
+
     let result = (!report.result.is_zero()).then_some(report.result);
     if commit_exit(shared, rec, result) {
         let ack = WorkerMessage::ExitAck {
@@ -4444,40 +4532,55 @@ fn run_log_poller(shared: Arc<SchedulerShared>) {
                         // Exhaustive match on `JobKind` (no wildcard arm): future variants
                         // fail to compile until explicitly handled.
                         match item.request.kind {
-                            JobKind::Sandbox | JobKind::Function => {
-                                stage_trace::emit("sched_seen", item.job_id);
-                                let batch_promote_at = match item.request.flags.tier() {
-                                    Ok(JobTier::Batch) => Some(batch_promote_at(
-                                        item.request.batch_start_deadline_unix_ms,
-                                        now_unix_ms,
-                                        now,
-                                    )),
-                                    Ok(JobTier::OnDemand | JobTier::Spot) | Err(_) => None,
-                                };
-                                state.refused_jobs.remove(&item.job_id);
-                                state.jobs.insert(
-                                    item.job_id,
-                                    TrackedJob {
-                                        create_log_index: item.log_index,
-                                        request: item.request,
-                                        next_attempt: 1,
-                                        next_epoch,
-                                        excluded_workers: HashMap::new(),
-                                        all_excluded_since: None,
-                                        last_committed_placement: None,
-                                        phase: JobPhase::Pending,
-                                        queued: false,
-                                        exiting: false,
-                                        retry_after: None,
-                                        consecutive_failures: 0,
-                                        active_placement: None,
-                                        batch_promote_at,
-                                    },
-                                );
-                                state.enqueue_pending_back(item.job_id);
-                                woke = true;
+                            JobKind::Sandbox | JobKind::Function | JobKind::ImageBuild => {
+                                if let Err(err) =
+                                    validate_create_request_for_placement(&item.request)
+                                {
+                                    if state.record_refused_job(
+                                        item.job_id,
+                                        item.log_index,
+                                        RefusalKind::from_spawn_error(err),
+                                    ) {
+                                        eprintln!(
+                                            "rvisor-infra-scheduler: refusing job {}:{} at log_index {}: {err}",
+                                            item.job_id.shard, item.job_id.sequence, item.log_index
+                                        );
+                                    }
+                                } else {
+                                    stage_trace::emit("sched_seen", item.job_id);
+                                    let batch_promote_at = match item.request.flags.tier() {
+                                        Ok(JobTier::Batch) => Some(batch_promote_at(
+                                            item.request.batch_start_deadline_unix_ms,
+                                            now_unix_ms,
+                                            now,
+                                        )),
+                                        Ok(JobTier::OnDemand | JobTier::Spot) | Err(_) => None,
+                                    };
+                                    state.refused_jobs.remove(&item.job_id);
+                                    state.jobs.insert(
+                                        item.job_id,
+                                        TrackedJob {
+                                            create_log_index: item.log_index,
+                                            request: item.request,
+                                            next_attempt: 1,
+                                            next_epoch,
+                                            excluded_workers: HashMap::new(),
+                                            all_excluded_since: None,
+                                            last_committed_placement: None,
+                                            phase: JobPhase::Pending,
+                                            queued: false,
+                                            exiting: false,
+                                            retry_after: None,
+                                            consecutive_failures: 0,
+                                            active_placement: None,
+                                            batch_promote_at,
+                                        },
+                                    );
+                                    state.enqueue_pending_back(item.job_id);
+                                    woke = true;
+                                }
                             }
-                            kind @ (JobKind::ImageBuild | JobKind::Workflow) => {
+                            kind @ JobKind::Workflow => {
                                 let err = UnsupportedJobKind::new(kind);
                                 if state.record_refused_job(
                                     item.job_id,
@@ -4573,32 +4676,47 @@ fn run_placement_loop(shared: Arc<SchedulerShared>) {
 }
 
 /// Build a worker [`SpawnItem`] from a [`JobCreateRequest`], refusing any
-/// unsupported [`JobKind`] by name before dispatch.
+/// unsupported [`JobKind`] or malformed image build request by name before dispatch.
 pub fn build_spawn_item(
     job_id: JobId,
     req: &JobCreateRequest,
     attempt: Attempt,
     epoch: PlacementEpoch,
-) -> Result<SpawnItem, UnsupportedJobKind> {
-    // Exhaustive match on `JobKind` (no wildcard arm).
-    validate_schedulable_kind(req.kind)?;
+) -> Result<SpawnItem, SpawnBuildError> {
+    validate_create_request_for_placement(req)?;
 
-    let spec_blob = if req.spec_digest != [0u8; 32] {
-        BlobId::new(req.blob_tag, req.spec_digest)
-    } else {
-        BlobId::ZERO
-    };
-    let source = match req.runtime {
-        JobRuntime::Bare => SpawnSource::Bare { spec: spec_blob },
-        JobRuntime::Rvisor if req.manifest_digest != [0u8; 32] => SpawnSource::Manifest {
-            manifest: BlobId::new(req.blob_tag, req.manifest_digest),
-            spec: spec_blob,
-        },
-        JobRuntime::Rvisor => SpawnSource::ColdBoot { spec: spec_blob },
-    };
-    let mode = match req.flags.mode() {
-        CreateMode::Create => SpawnMode::Clone,
-        CreateMode::Resume => SpawnMode::Resume,
+    let (source, mode) = match req.kind {
+        JobKind::ImageBuild => (
+            SpawnSource::ImageBuild {
+                spec: BlobId::new(req.blob_tag, req.spec_digest),
+            },
+            SpawnMode::Clone,
+        ),
+        JobKind::Sandbox | JobKind::Function => {
+            let spec_blob = if req.spec_digest != [0u8; 32] {
+                BlobId::new(req.blob_tag, req.spec_digest)
+            } else {
+                BlobId::ZERO
+            };
+            let source = match req.runtime {
+                JobRuntime::Bare => SpawnSource::Bare { spec: spec_blob },
+                JobRuntime::Rvisor if req.manifest_digest != [0u8; 32] => SpawnSource::Manifest {
+                    manifest: BlobId::new(req.blob_tag, req.manifest_digest),
+                    spec: spec_blob,
+                },
+                JobRuntime::Rvisor => SpawnSource::ColdBoot { spec: spec_blob },
+            };
+            let mode = match req.flags.mode() {
+                CreateMode::Create => SpawnMode::Clone,
+                CreateMode::Resume => SpawnMode::Resume,
+            };
+            (source, mode)
+        }
+        kind @ JobKind::Workflow => {
+            return Err(SpawnBuildError::UnsupportedJobKind(
+                UnsupportedJobKind::new(kind),
+            ));
+        }
     };
 
     Ok(SpawnItem {
@@ -4693,17 +4811,10 @@ mod tests {
     }
 
     #[test]
-    fn validate_schedulable_kind_and_build_spawn_item_refuse_image_build_by_name() {
+    fn validate_schedulable_kind_and_build_spawn_item_admit_image_build_and_refuse_invalid() {
         assert_eq!(validate_schedulable_kind(JobKind::Sandbox), Ok(()));
         assert_eq!(validate_schedulable_kind(JobKind::Function), Ok(()));
-        let err = validate_schedulable_kind(JobKind::ImageBuild).unwrap_err();
-        assert_eq!(err, UnsupportedJobKind::new(JobKind::ImageBuild));
-        assert_eq!(err.kind_name(), "JobKind::ImageBuild");
-        let rendered = err.to_string();
-        assert!(
-            rendered.contains("JobKind::ImageBuild"),
-            "error message must name JobKind::ImageBuild, got: {rendered}"
-        );
+        assert_eq!(validate_schedulable_kind(JobKind::ImageBuild), Ok(()));
 
         let sandbox_req = sample_create_request(JobKind::Sandbox);
         let item = build_spawn_item(
@@ -4731,18 +4842,71 @@ mod tests {
             }
         );
 
+        // Valid fresh ImageBuild with spec_digest produces SpawnSource::ImageBuild + Clone.
         let build_req = sample_create_request(JobKind::ImageBuild);
-        let build_err =
+        let build_item =
             build_spawn_item(JobId::new(0, 2), &build_req, Attempt(1), PlacementEpoch(1))
-                .expect_err("JobKind::ImageBuild must fail closed in build_spawn_item");
-        assert_eq!(build_err.kind, JobKind::ImageBuild);
-        assert!(
-            build_err.to_string().contains("ImageBuild"),
-            "build_spawn_item error must name ImageBuild, got: {build_err}"
+                .expect("valid JobKind::ImageBuild should build SpawnItem");
+        assert_eq!(
+            build_item.source,
+            SpawnSource::ImageBuild {
+                spec: BlobId::new(build_req.blob_tag, build_req.spec_digest),
+            }
         );
+        assert_eq!(build_item.mode, SpawnMode::Clone);
 
-        let refusal = RefusalKind::UnsupportedJobKind(JobKind::ImageBuild);
-        assert!(refusal.to_string().contains("JobKind::ImageBuild"));
+        // Missing spec_digest fails closed with a named error.
+        let missing_spec = JobCreateRequest {
+            spec_digest: [0u8; 32],
+            ..build_req
+        };
+        let err = build_spawn_item(
+            JobId::new(0, 5),
+            &missing_spec,
+            Attempt(1),
+            PlacementEpoch(1),
+        )
+        .unwrap_err();
+        assert_eq!(err, SpawnBuildError::ImageBuildMissingSpec);
+        assert!(err.to_string().contains("spec_digest"));
+
+        // Resume mode fails closed with a named error.
+        let resume_build = JobCreateRequest {
+            flags: CreateFlags::new(
+                CreateMode::Resume,
+                JobTier::OnDemand,
+                PreemptionOutcome::Terminate,
+                false,
+            ),
+            ..build_req
+        };
+        let err = build_spawn_item(
+            JobId::new(0, 6),
+            &resume_build,
+            Attempt(1),
+            PlacementEpoch(1),
+        )
+        .unwrap_err();
+        assert_eq!(
+            err,
+            SpawnBuildError::ImageBuildNonFreshMode(CreateMode::Resume)
+        );
+        assert!(err.to_string().contains("Resume"));
+
+        // Non-zero manifest_digest fails closed with a named error.
+        let manifest_build = JobCreateRequest {
+            manifest_digest: [0x99; 32],
+            ..build_req
+        };
+        let err = build_spawn_item(
+            JobId::new(0, 7),
+            &manifest_build,
+            Attempt(1),
+            PlacementEpoch(1),
+        )
+        .unwrap_err();
+        assert_eq!(err, SpawnBuildError::ImageBuildManifestNotAllowed);
+        assert!(err.to_string().contains("manifest_digest"));
 
         let wf_err = validate_schedulable_kind(JobKind::Workflow).unwrap_err();
         assert_eq!(wf_err.kind_name(), "JobKind::Workflow");
@@ -4750,14 +4914,16 @@ mod tests {
         let wf_req = sample_create_request(JobKind::Workflow);
         assert_eq!(
             build_spawn_item(JobId::new(0, 3), &wf_req, Attempt(1), PlacementEpoch(1)),
-            Err(UnsupportedJobKind::new(JobKind::Workflow))
+            Err(SpawnBuildError::UnsupportedJobKind(
+                UnsupportedJobKind::new(JobKind::Workflow)
+            ))
         );
     }
 
     #[test]
     fn scheduler_state_refused_jobs_history_is_bounded_and_deduplicates() {
         let mut state = SchedulerState::new(0, LeaderTerm(1));
-        let reason = RefusalKind::UnsupportedJobKind(JobKind::ImageBuild);
+        let reason = RefusalKind::UnsupportedJobKind(JobKind::Workflow);
 
         // First refusal recorded; duplicate at same or lower log_index deduplicated.
         assert!(state.record_refused_job(JobId::new(0, 1), 10, reason));
