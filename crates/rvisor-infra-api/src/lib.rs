@@ -199,9 +199,19 @@ pub struct ApiConfig {
     pub attach_ticket_issuer: Option<Arc<rvisor_infra_svid::AttachTicketIssuer>>,
     /// TTL in milliseconds for issued direct-attach tickets.
     pub attach_ticket_ttl_ms: u64,
-    /// Maximum concurrently parked `GET /v1/internal/ingress/version` long-poll waiters.
-    /// Clamped at startup to at most `max_connections / 2` (min 1) so waiters cannot starve
-    /// normal lookup and mutation requests.
+    /// Maximum concurrently parked `GET /v1/internal/ingress/version` long-poll waiters
+    /// (default [`DEFAULT_MAX_VERSION_WAITERS`], 64).
+    ///
+    /// Clamped at startup to `min(max_version_waiters, max_connections / 4)` (`0` when
+    /// `max_connections <= 1`, and for any `max_connections < 4`, in which case long-polls return
+    /// `503 too_many_waiters` immediately). Alongside `attaches` at `(max_connections / 2).max(1)`,
+    /// this leaves room for ordinary requests:
+    /// - `max_connections = 1`: 0 version waiters (1 attach)
+    /// - `max_connections = 2`: 0 version waiters (1 attach, 1 ordinary)
+    /// - `max_connections = 8`: 2 version waiters (4 attaches, 2 ordinary)
+    /// - `max_connections = 128`: 32 version waiters (64 attaches, 32 ordinary)
+    /// - `max_connections = 256`: 64 version waiters (128 attaches, 64 ordinary)
+    /// - `max_connections = 1024`: 64 version waiters (default cap; 512 attaches, 448 ordinary)
     pub max_version_waiters: usize,
     /// Optional edge address advertised in issued attach tickets (`target_kind = "edge"`).
     /// When `None`, tickets target the sandbox's placed worker address (`target_kind = "worker"`).
@@ -477,6 +487,15 @@ impl ApiConfig {
     }
 }
 
+/// Compute the effective cap on parked `GET /v1/internal/ingress/version` waiters:
+/// at most `max_connections / 4` (`0` when `max_connections <= 1`), bounded by `configured`.
+pub(crate) fn effective_max_version_waiters(configured: usize, max_connections: usize) -> usize {
+    if max_connections <= 1 {
+        return 0;
+    }
+    configured.min(max_connections / 4)
+}
+
 fn normalize_api_key(key: Option<String>) -> Option<String> {
     key.and_then(|k| {
         let trimmed = k.trim();
@@ -577,9 +596,10 @@ impl ApiServer {
             workflows: config.workflows,
             ingress_wakeup_handler: config.ingress_wakeup_handler,
             wake_demand: WakeDemandTracker::new(),
-            version_waiters: VersionWaiterSlots::new(
-                config.max_version_waiters.min((max_connections / 2).max(1)),
-            ),
+            version_waiters: VersionWaiterSlots::new(effective_max_version_waiters(
+                config.max_version_waiters,
+                max_connections,
+            )),
             ingress_remote_signer: config.ingress_remote_signer,
             ingress_sign_limiter: SignRateLimiter::new(config.ingress_sign_rate_limit),
             cron_triggers: config.cron_triggers,
@@ -779,6 +799,11 @@ impl ApiServer {
         self.state.wake_demand.get(service_id, Instant::now())
     }
 
+    /// Return the number of currently parked `GET /v1/internal/ingress/version` waiters.
+    pub fn parked_version_waiters(&self) -> usize {
+        self.state.version_waiters.active()
+    }
+
     /// Block until the accept loop terminates (used by the standalone CLI binary).
     pub fn wait(&mut self) {
         if let Some(handle) = self.accept_thread.take() {
@@ -879,5 +904,34 @@ mod tests {
             err.to_string().contains("rpc_listen_addr"),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn effective_max_version_waiters_clamps_to_quarter_and_leaves_room_for_requests() {
+        let cases = [
+            (1usize, 0usize),
+            (2, 0),
+            (8, 2),
+            (128, 32),
+            (256, 64),
+            (1024, 64),
+        ];
+        for (max_conn, expected_waiters) in cases {
+            let waiters = effective_max_version_waiters(DEFAULT_MAX_VERSION_WAITERS, max_conn);
+            assert_eq!(
+                waiters, expected_waiters,
+                "max_connections={max_conn} default cap"
+            );
+            let attaches = (max_conn / 2).max(1);
+            if max_conn >= 2 {
+                assert!(
+                    attaches + waiters < max_conn,
+                    "max_connections={max_conn}: attaches={attaches} + waiters={waiters} must leave room"
+                );
+            }
+        }
+        // Explicit higher configured cap is still bounded by max_connections / 4.
+        assert_eq!(effective_max_version_waiters(500, 1024), 256);
+        assert_eq!(effective_max_version_waiters(500, 1), 0);
     }
 }

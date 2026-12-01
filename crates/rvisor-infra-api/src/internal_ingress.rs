@@ -115,6 +115,10 @@ impl VersionWaiterSlots {
         }
     }
 
+    pub(crate) fn active(&self) -> usize {
+        self.used.load(Ordering::Acquire)
+    }
+
     fn try_acquire(&self) -> Option<VersionWaiterGuard> {
         self.used
             .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
@@ -162,19 +166,87 @@ pub struct ServiceWakeDemand {
     pub peak_queued: u64,
     /// Largest `in_flight` count observed during the active demand window.
     pub peak_in_flight: u64,
-    /// Monotonic instant after which this demand expires if not refreshed.
+    /// Monotonic instant after which the desired count expires if not refreshed.
     pub expires_at: Instant,
+    /// Monotonic instant after which `starting_replicas` stop counting as capacity.
+    /// Set by posts that raise what the pool was asked to start (`delta_to_start > 0`)
+    /// and never extended by posts with `delta_to_start == 0`.
+    pub starting_expires_at: Option<Instant>,
+}
+
+struct WakeDemandEntry {
+    entry_id: u64,
+    starting_epoch: u64,
+    generation: u64,
+    desired_replicas: u32,
+    starting_target: u32,
+    starting_replicas: u32,
+    peak_queued: u64,
+    peak_in_flight: u64,
+    expires_at: Instant,
+    starting_expires_at: Option<Instant>,
+}
+
+impl WakeDemandEntry {
+    fn snapshot(&self, now: Instant) -> ServiceWakeDemand {
+        let starting_active = self.starting_expires_at.is_some_and(|exp| exp > now);
+        ServiceWakeDemand {
+            desired_replicas: self.desired_replicas,
+            starting_replicas: if starting_active {
+                self.starting_replicas
+            } else {
+                0
+            },
+            peak_queued: self.peak_queued,
+            peak_in_flight: self.peak_in_flight,
+            expires_at: self.expires_at,
+            starting_expires_at: if starting_active {
+                self.starting_expires_at
+            } else {
+                None
+            },
+        }
+    }
+}
+
+struct WakeDemandSnapshot {
+    starting_epoch: u64,
+    generation: u64,
+    desired_replicas: u32,
+    starting_target: u32,
+    starting_replicas: u32,
+    peak_queued: u64,
+    peak_in_flight: u64,
+    expires_at: Instant,
+    starting_expires_at: Option<Instant>,
+}
+
+pub(crate) struct WakeDemandUndo {
+    service_id: String,
+    entry_id: u64,
+    starting_epoch: u64,
+    generation: u64,
+    created_entry: bool,
+    delta_to_start: u32,
+    prev: Option<WakeDemandSnapshot>,
 }
 
 pub(crate) struct WakeDemandOutcome {
     pub(crate) desired_replicas: u32,
     pub(crate) delta_to_start: u32,
+    pub(crate) undo: Option<WakeDemandUndo>,
+}
+
+#[derive(Default)]
+struct WakeDemandState {
+    next_id: u64,
+    entries: HashMap<String, WakeDemandEntry>,
 }
 
 /// Idempotent per-service demand tracker shared by blocking and non-blocking wake posts.
 #[derive(Default)]
 pub(crate) struct WakeDemandTracker {
-    entries: Mutex<HashMap<String, ServiceWakeDemand>>,
+    state: Mutex<WakeDemandState>,
 }
 
 impl WakeDemandTracker {
@@ -183,11 +255,12 @@ impl WakeDemandTracker {
     }
 
     pub(crate) fn get(&self, service_id: &str, now: Instant) -> Option<ServiceWakeDemand> {
-        let guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         guard
+            .entries
             .get(service_id)
             .filter(|entry| entry.expires_at > now)
-            .cloned()
+            .map(|entry| entry.snapshot(now))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -206,6 +279,7 @@ impl WakeDemandTracker {
             return WakeDemandOutcome {
                 desired_replicas: 0,
                 delta_to_start: 0,
+                undo: None,
             };
         }
         let total_demand = queued.saturating_add(in_flight);
@@ -213,89 +287,205 @@ impl WakeDemandTracker {
             return WakeDemandOutcome {
                 desired_replicas: 0,
                 delta_to_start: 0,
+                undo: None,
             };
         }
         let target = u64::from(target_concurrency.max(1));
         let needed = u32::try_from(total_demand.div_ceil(target))
             .unwrap_or(u32::MAX)
             .min(max_replicas);
-        let expires_at = now + timeout;
+        let new_expires_at = now + timeout;
 
-        let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        if guard
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state
+            .entries
             .get(service_id)
             .is_some_and(|entry| entry.expires_at <= now)
         {
-            guard.remove(service_id);
+            state.entries.remove(service_id);
         }
 
-        if let Some(entry) = guard.get_mut(service_id) {
-            if ready_replicas >= entry.desired_replicas && ready_replicas >= needed {
-                guard.remove(service_id);
-                return WakeDemandOutcome {
-                    desired_replicas: 0,
-                    delta_to_start: 0,
-                };
-            }
-            let still_starting = entry.desired_replicas.saturating_sub(ready_replicas);
+        if state.entries.contains_key(service_id) {
+            state.next_id = state.next_id.wrapping_add(1);
+            let next_gen = state.next_id;
+            let entry = state.entries.get_mut(service_id).expect("checked above");
+            let prev = WakeDemandSnapshot {
+                starting_epoch: entry.starting_epoch,
+                generation: entry.generation,
+                desired_replicas: entry.desired_replicas,
+                starting_target: entry.starting_target,
+                starting_replicas: entry.starting_replicas,
+                peak_queued: entry.peak_queued,
+                peak_in_flight: entry.peak_in_flight,
+                expires_at: entry.expires_at,
+                starting_expires_at: entry.starting_expires_at,
+            };
+
+            let starting_active = entry.starting_expires_at.is_some_and(|exp| exp > now);
+            let still_starting = if starting_active {
+                entry
+                    .starting_target
+                    .saturating_sub(ready_replicas)
+                    .min(entry.starting_replicas)
+            } else {
+                0
+            };
+
             let effective_capacity = ready_replicas.saturating_add(still_starting);
-            entry.starting_replicas = still_starting;
+            entry.generation = next_gen;
+            entry.peak_queued = entry.peak_queued.max(queued);
+            entry.peak_in_flight = entry.peak_in_flight.max(in_flight);
+            entry.expires_at = entry.expires_at.max(new_expires_at);
+
             if needed <= effective_capacity {
-                entry.expires_at = entry.expires_at.max(expires_at);
+                if still_starting == 0 {
+                    entry.starting_target = 0;
+                    entry.starting_replicas = 0;
+                    entry.starting_expires_at = None;
+                    entry.desired_replicas = needed;
+                } else {
+                    entry.starting_replicas = still_starting;
+                    entry.desired_replicas = entry.desired_replicas.max(needed);
+                }
                 return WakeDemandOutcome {
                     desired_replicas: entry.desired_replicas,
                     delta_to_start: 0,
+                    undo: None,
                 };
             }
+
             let delta_to_start = needed - effective_capacity;
+            let new_starting = still_starting.saturating_add(delta_to_start);
+            if still_starting == 0 {
+                entry.starting_epoch = next_gen;
+                entry.starting_expires_at = Some(new_expires_at);
+            } else {
+                entry.starting_expires_at = Some(
+                    entry
+                        .starting_expires_at
+                        .map_or(new_expires_at, |exp| exp.max(new_expires_at)),
+                );
+            }
+            entry.starting_target = needed;
+            entry.starting_replicas = new_starting;
             entry.desired_replicas = needed;
-            entry.starting_replicas = needed.saturating_sub(ready_replicas);
-            entry.peak_queued = entry.peak_queued.max(queued);
-            entry.peak_in_flight = entry.peak_in_flight.max(in_flight);
-            entry.expires_at = entry.expires_at.max(expires_at);
+
+            let undo = WakeDemandUndo {
+                service_id: service_id.to_owned(),
+                entry_id: entry.entry_id,
+                starting_epoch: entry.starting_epoch,
+                generation: entry.generation,
+                created_entry: false,
+                delta_to_start,
+                prev: Some(prev),
+            };
             return WakeDemandOutcome {
                 desired_replicas: needed,
                 delta_to_start,
+                undo: Some(undo),
             };
         }
 
-        if needed <= ready_replicas {
-            return WakeDemandOutcome {
-                desired_replicas: 0,
-                delta_to_start: 0,
-            };
-        }
-
-        if guard.len() >= MAX_WAKE_DEMAND_ENTRIES {
-            guard.retain(|_, entry| entry.expires_at > now);
-            while guard.len() >= MAX_WAKE_DEMAND_ENTRIES {
-                let oldest = guard
+        if state.entries.len() >= MAX_WAKE_DEMAND_ENTRIES {
+            state.entries.retain(|_, entry| entry.expires_at > now);
+            while state.entries.len() >= MAX_WAKE_DEMAND_ENTRIES {
+                let oldest = state
+                    .entries
                     .iter()
                     .min_by_key(|(sid, entry)| (entry.expires_at, sid.as_str()))
                     .map(|(sid, _)| sid.clone());
                 match oldest {
                     Some(sid) => {
-                        guard.remove(&sid);
+                        state.entries.remove(&sid);
                     }
                     None => break,
                 }
             }
         }
 
-        let delta_to_start = needed - ready_replicas;
-        guard.insert(
+        state.next_id = state.next_id.wrapping_add(1);
+        let id = state.next_id;
+        let delta_to_start = needed.saturating_sub(ready_replicas);
+        let (starting_target, starting_expires_at) = if delta_to_start > 0 {
+            (needed, Some(new_expires_at))
+        } else {
+            (0, None)
+        };
+        state.entries.insert(
             service_id.to_owned(),
-            ServiceWakeDemand {
+            WakeDemandEntry {
+                entry_id: id,
+                starting_epoch: id,
+                generation: id,
                 desired_replicas: needed,
+                starting_target,
                 starting_replicas: delta_to_start,
                 peak_queued: queued,
                 peak_in_flight: in_flight,
-                expires_at,
+                expires_at: new_expires_at,
+                starting_expires_at,
             },
         );
+        let undo = (delta_to_start > 0).then(|| WakeDemandUndo {
+            service_id: service_id.to_owned(),
+            entry_id: id,
+            starting_epoch: id,
+            generation: id,
+            created_entry: true,
+            delta_to_start,
+            prev: None,
+        });
         WakeDemandOutcome {
             desired_replicas: needed,
             delta_to_start,
+            undo,
+        }
+    }
+
+    pub(crate) fn rollback(&self, undo: WakeDemandUndo) {
+        if undo.delta_to_start == 0 {
+            return;
+        }
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(entry) = state.entries.get_mut(&undo.service_id) else {
+            return;
+        };
+        if entry.entry_id != undo.entry_id {
+            return;
+        }
+        if entry.generation == undo.generation {
+            if undo.created_entry {
+                state.entries.remove(&undo.service_id);
+            } else if let Some(prev) = undo.prev {
+                entry.starting_epoch = prev.starting_epoch;
+                entry.generation = prev.generation;
+                entry.desired_replicas = prev.desired_replicas;
+                entry.starting_target = prev.starting_target;
+                entry.starting_replicas = prev.starting_replicas;
+                entry.peak_queued = prev.peak_queued;
+                entry.peak_in_flight = prev.peak_in_flight;
+                entry.expires_at = prev.expires_at;
+                entry.starting_expires_at = prev.starting_expires_at;
+            }
+            return;
+        }
+        // Another call updated this entry concurrently; undo only this call's delta
+        // if the same starting wave is still active, and bump generation so an earlier
+        // call cannot restore a snapshot that included our rolled-back delta.
+        if entry.starting_epoch == undo.starting_epoch {
+            state.next_id = state.next_id.wrapping_add(1);
+            let next_gen = state.next_id;
+            let entry = state
+                .entries
+                .get_mut(&undo.service_id)
+                .expect("checked above");
+            entry.generation = next_gen;
+            entry.starting_replicas = entry.starting_replicas.saturating_sub(undo.delta_to_start);
+            entry.starting_target = entry.starting_target.saturating_sub(undo.delta_to_start);
+            if entry.starting_replicas == 0 {
+                entry.starting_target = 0;
+                entry.starting_expires_at = None;
+            }
         }
     }
 }
@@ -544,7 +734,27 @@ fn apply_wake_demand(
                 request.timeout,
                 Instant::now(),
             );
-            Ok((directory_version, outcome))
+            let final_ver = if outcome.delta_to_start > 0
+                && let Some(ref handler) = state.ingress_wakeup_handler
+            {
+                match handler.scale_service(
+                    request,
+                    outcome.desired_replicas,
+                    outcome.delta_to_start,
+                    &state.ingress,
+                ) {
+                    Ok(v) => v,
+                    Err(err) => {
+                        if let Some(undo) = outcome.undo {
+                            state.wake_demand.rollback(undo);
+                        }
+                        return Err(err);
+                    }
+                }
+            } else {
+                directory_version
+            };
+            Ok((final_ver, outcome))
         }
     }
 }
@@ -985,12 +1195,13 @@ impl InternalSignerAuth {
 }
 
 /// Dispatch internal signer endpoints (`/v1/internal/ingress/certs/fetch`, `/v1/internal/ingress/sign`,
-/// `/v1/internal/ingress/service-auth`, `/v1/internal/ingress/service-auth/verify`).
+/// `/v1/internal/ingress/service-auth`, `/v1/internal/ingress/service-auth/verify`,
+/// `/v1/internal/ingress/version`).
 ///
 /// Strictly requires EITHER a constant-time match against `ingress_signer_token` (when
-/// configured), `AuthIdentity::Admin`, or (for `service-auth` snapshot and `sign` only) a
-/// scoped service router credential. Never permits tenant API keys (`403`) or unauthenticated
-/// callers (`401`).
+/// configured), `AuthIdentity::Admin`, or (for `service-auth` snapshot, `sign`, and `version`
+/// only) a scoped service router credential. Never permits tenant API keys (`403`) or
+/// unauthenticated callers (`401`).
 pub(crate) fn dispatch_internal_signer(req: &HttpRequest, state: &ApiState) -> HttpResponse {
     let signer_auth = match authenticate_ingress_signer(req, state) {
         Ok(auth) => auth,
@@ -1334,22 +1545,7 @@ fn handle_internal_ingress_wakeup(
 
     if !wakeup_req.wait {
         return match apply_wake_demand(&wakeup_req, state) {
-            Ok((ver, demand)) => {
-                let final_ver = if demand.delta_to_start > 0
-                    && let Some(ref handler) = state.ingress_wakeup_handler
-                {
-                    match handler.scale_service(
-                        &wakeup_req,
-                        demand.desired_replicas,
-                        demand.delta_to_start,
-                        &state.ingress,
-                    ) {
-                        Ok(v) => v,
-                        Err(err) => return map_wakeup_error(err, &state.ingress),
-                    }
-                } else {
-                    ver
-                };
+            Ok((final_ver, _)) => {
                 let mut out = JsonObject::new();
                 out.insert("directory_version".into(), JsonValue::from(final_ver));
                 HttpResponse::json(202, "Accepted", &JsonValue::Object(out))
@@ -2356,27 +2552,19 @@ mod tests {
         let r1 = tracker.record("svc", 3, 2, 0, 2, 4, Duration::from_secs(5), t0);
         assert_eq!(r1.desired_replicas, 3);
         assert_eq!(r1.delta_to_start, 3);
+        let d1 = tracker.get("svc", t0).unwrap();
+        assert_eq!(d1.starting_expires_at, Some(t0 + Duration::from_secs(5)));
 
         // One replica becomes ready; 2 are still starting -> capacity is 1 + 2 = 3.
-        let r2 = tracker.record(
-            "svc",
-            5,
-            0,
-            1,
-            2,
-            4,
-            Duration::from_secs(5),
-            t0 + Duration::from_millis(100),
-        );
+        let t1 = t0 + Duration::from_millis(100);
+        let r2 = tracker.record("svc", 5, 0, 1, 2, 4, Duration::from_secs(5), t1);
         assert_eq!(r2.desired_replicas, 3);
         assert_eq!(r2.delta_to_start, 0);
-        assert_eq!(
-            tracker
-                .get("svc", t0 + Duration::from_millis(100))
-                .unwrap()
-                .starting_replicas,
-            2
-        );
+        let d2 = tracker.get("svc", t1).unwrap();
+        assert_eq!(d2.starting_replicas, 2);
+        // Zero-delta post must NOT extend starting_expires_at, though it refreshes desired expiry.
+        assert_eq!(d2.starting_expires_at, Some(t0 + Duration::from_secs(5)));
+        assert_eq!(d2.expires_at, t1 + Duration::from_secs(5));
 
         // After timeout elapses, demand expires and a fresh post starts from ready capacity.
         let t_exp = t0 + Duration::from_secs(6);
@@ -2384,5 +2572,150 @@ mod tests {
         let r3 = tracker.record("svc", 4, 0, 1, 2, 4, Duration::from_secs(5), t_exp);
         assert_eq!(r3.desired_replicas, 2);
         assert_eq!(r3.delta_to_start, 1);
+    }
+
+    #[test]
+    fn wake_demand_tracker_repeated_equal_posts_do_not_extend_starting_expiry() {
+        let tracker = WakeDemandTracker::new();
+        let t0 = Instant::now();
+        let timeout = Duration::from_secs(5);
+
+        // Initial post asks to start 2 replicas (ceil(3 / 2) = 2), expiring at t0 + 5s.
+        let r1 = tracker.record("svc", 3, 0, 0, 2, 4, timeout, t0);
+        assert_eq!(r1.desired_replicas, 2);
+        assert_eq!(r1.delta_to_start, 2);
+
+        // Repeated equal posts at t0+2s and t0+4s keep desired alive but must not extend
+        // starting_expires_at beyond t0+5s.
+        let t2 = t0 + Duration::from_secs(2);
+        let r2 = tracker.record("svc", 3, 0, 0, 2, 4, timeout, t2);
+        assert_eq!(r2.delta_to_start, 0);
+        let d2 = tracker.get("svc", t2).unwrap();
+        assert_eq!(d2.desired_replicas, 2);
+        assert_eq!(d2.starting_replicas, 2);
+        assert_eq!(d2.starting_expires_at, Some(t0 + timeout));
+        assert_eq!(d2.expires_at, t2 + timeout);
+
+        let t4 = t0 + Duration::from_secs(4);
+        let r3 = tracker.record("svc", 3, 0, 0, 2, 4, timeout, t4);
+        assert_eq!(r3.delta_to_start, 0);
+        let d3 = tracker.get("svc", t4).unwrap();
+        assert_eq!(d3.starting_expires_at, Some(t0 + timeout));
+        assert_eq!(d3.expires_at, t4 + timeout);
+
+        // At t0+5s: desired is still alive (expires at t0+9s), but starting expired ->
+        // status sees starting_replicas == 0, and an equal post yields delta_to_start == 2 again.
+        let t5 = t0 + Duration::from_secs(5);
+        let d_at_exp = tracker.get("svc", t5).unwrap();
+        assert_eq!(d_at_exp.desired_replicas, 2);
+        assert_eq!(d_at_exp.starting_replicas, 0);
+        assert_eq!(d_at_exp.starting_expires_at, None);
+
+        let r4 = tracker.record("svc", 3, 0, 0, 2, 4, timeout, t5);
+        assert_eq!(r4.desired_replicas, 2);
+        assert_eq!(r4.delta_to_start, 2);
+        let d4 = tracker.get("svc", t5).unwrap();
+        assert_eq!(d4.starting_replicas, 2);
+        assert_eq!(d4.starting_expires_at, Some(t5 + timeout));
+    }
+
+    #[test]
+    fn wake_demand_tracker_larger_demand_raises_by_diff_and_ready_reduces_delta() {
+        let tracker = WakeDemandTracker::new();
+        let t0 = Instant::now();
+        let timeout = Duration::from_secs(5);
+
+        // Initial: ready=0, queued=3, target=2 -> needed=2, delta=2.
+        let r1 = tracker.record("svc", 3, 0, 0, 2, 6, timeout, t0);
+        assert_eq!(r1.desired_replicas, 2);
+        assert_eq!(r1.delta_to_start, 2);
+
+        // Larger demand: ready=0, queued=7 -> needed=4, already starting=2 -> delta=2.
+        let t1 = t0 + Duration::from_secs(1);
+        let r2 = tracker.record("svc", 7, 0, 0, 2, 6, timeout, t1);
+        assert_eq!(r2.desired_replicas, 4);
+        assert_eq!(r2.delta_to_start, 2);
+        // Raising starting refreshes starting_expires_at to the raising post's timeout.
+        assert_eq!(
+            tracker.get("svc", t1).unwrap().starting_expires_at,
+            Some(t1 + timeout)
+        );
+
+        // 2 replicas become ready (2 still starting); demand rises to queued=10 (needed=5) ->
+        // effective capacity = 2 ready + 2 starting = 4 -> delta = 1.
+        let t2 = t0 + Duration::from_secs(2);
+        let r3 = tracker.record("svc", 10, 0, 2, 2, 6, timeout, t2);
+        assert_eq!(r3.desired_replicas, 5);
+        assert_eq!(r3.delta_to_start, 1);
+
+        // Fresh service with ready=3, queued=10 (needed=5) -> ready reduces delta to 2.
+        let r4 = tracker.record("svc-warm", 10, 0, 3, 2, 6, timeout, t2);
+        assert_eq!(r4.desired_replicas, 5);
+        assert_eq!(r4.delta_to_start, 2);
+    }
+
+    #[test]
+    fn wake_demand_tracker_desired_stays_alive_under_periodic_reports_and_expires_without_them() {
+        let tracker = WakeDemandTracker::new();
+        let t0 = Instant::now();
+        let timeout = Duration::from_secs(5);
+
+        // Pool already has 2 ready replicas; periodic in-flight load reports keep desired=2 alive.
+        for step in 0..4u64 {
+            let ts = t0 + Duration::from_secs(step * 3);
+            let r = tracker.record("svc", 0, 4, 2, 2, 4, timeout, ts);
+            assert_eq!(r.desired_replicas, 2);
+            assert_eq!(r.delta_to_start, 0);
+            let d = tracker.get("svc", ts).unwrap();
+            assert_eq!(d.desired_replicas, 2);
+            assert_eq!(d.starting_replicas, 0);
+            assert_eq!(d.starting_expires_at, None);
+            assert_eq!(d.expires_at, ts + timeout);
+        }
+
+        // Last report was at t0 + 9s (expires at t0 + 14s). Alive at +13s, expired at +14s.
+        assert_eq!(
+            tracker
+                .get("svc", t0 + Duration::from_secs(13))
+                .unwrap()
+                .desired_replicas,
+            2
+        );
+        assert!(tracker.get("svc", t0 + Duration::from_secs(14)).is_none());
+    }
+
+    #[test]
+    fn wake_demand_tracker_rollback_handles_single_and_concurrent_failures() {
+        let tracker = WakeDemandTracker::new();
+        let t0 = Instant::now();
+        let timeout = Duration::from_secs(5);
+
+        // 1. Single call creates entry and fails -> entry removed, retry sees full delta.
+        let r1 = tracker.record("svc", 3, 0, 0, 2, 6, timeout, t0);
+        assert_eq!(r1.delta_to_start, 2);
+        tracker.rollback(r1.undo.unwrap());
+        assert!(tracker.get("svc", t0).is_none());
+
+        // 2. Concurrent A (delta=2) and B (delta=1); B succeeds, A fails ->
+        //    B's 1 starting replica remains; next post for needed=3 asks for delta=2.
+        let a = tracker.record("svc", 3, 0, 0, 2, 6, timeout, t0);
+        assert_eq!(a.delta_to_start, 2);
+        let b = tracker.record("svc", 5, 0, 0, 2, 6, timeout, t0);
+        assert_eq!(b.delta_to_start, 1);
+
+        tracker.rollback(a.undo.unwrap());
+        let after_a = tracker.get("svc", t0).unwrap();
+        assert_eq!(after_a.starting_replicas, 1);
+        assert!(after_a.starting_expires_at.is_some());
+
+        // If B also fails after A rolled back, starting drops to 0 (never resurrects A).
+        tracker.rollback(b.undo.unwrap());
+        let after_both = tracker.get("svc", t0).unwrap();
+        assert_eq!(after_both.starting_replicas, 0);
+        assert_eq!(after_both.starting_expires_at, None);
+
+        let retry = tracker.record("svc", 5, 0, 0, 2, 6, timeout, t0);
+        assert_eq!(retry.desired_replicas, 3);
+        assert_eq!(retry.delta_to_start, 3);
     }
 }

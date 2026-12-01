@@ -7,6 +7,7 @@
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -27,14 +28,14 @@ struct Resp {
     body: String,
 }
 
-fn http_req_timeout(
+fn connect_and_send_req(
     addr: SocketAddr,
     token: Option<&str>,
     method: &str,
     path: &str,
     body: &str,
     read_timeout: Duration,
-) -> Resp {
+) -> TcpStream {
     let mut s = TcpStream::connect(addr).expect("connect api");
     s.set_read_timeout(Some(read_timeout)).unwrap();
     let auth = match token {
@@ -46,6 +47,10 @@ fn http_req_timeout(
         body.len()
     );
     s.write_all(req.as_bytes()).unwrap();
+    s
+}
+
+fn read_http_resp(mut s: TcpStream) -> Resp {
     let mut raw = String::new();
     s.read_to_string(&mut raw).unwrap();
     let (head, resp_body) = raw.split_once("\r\n\r\n").expect("http response");
@@ -62,6 +67,47 @@ fn http_req_timeout(
         status,
         headers: head.to_owned(),
         body: resp_body.to_owned(),
+    }
+}
+
+fn http_req_timeout(
+    addr: SocketAddr,
+    token: Option<&str>,
+    method: &str,
+    path: &str,
+    body: &str,
+    read_timeout: Duration,
+) -> Resp {
+    let s = connect_and_send_req(addr, token, method, path, body, read_timeout);
+    read_http_resp(s)
+}
+
+fn wait_for_parked_waiters(api: &ApiServer, expected: usize, timeout: Duration) {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let cur = api.parked_version_waiters();
+        if cur == expected {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out after {timeout:?} waiting for {expected} parked version waiters (last observed {cur})"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn wait_for_wake_demand(api: &ApiServer, service_id: &str, timeout: Duration) {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if api.wake_demand(service_id).is_some() {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out after {timeout:?} waiting for wake demand to be recorded for `{service_id}`"
+        );
+        thread::sleep(Duration::from_millis(5));
     }
 }
 
@@ -201,10 +247,6 @@ fn non_blocking_wakeup_records_idempotent_bounded_demand_and_preserves_blocking(
         r#"{"service_id":"svc-blk","queued":3,"timeout_ms":40}"#,
     );
     assert_eq!(blk.status, 504, "body={}", blk.body);
-    let blk_demand = api.wake_demand("svc-blk");
-    // Blocking demand expired after its 40ms timeout, so re-check with a longer blocking wake
-    // interrupted by a ready replica.
-    let _ = blk_demand;
 
     // Non-blocking wake (`"wait": false`) returns 202 immediately (well under timeout_ms=10000).
     let t0 = Instant::now();
@@ -243,26 +285,25 @@ fn non_blocking_wakeup_records_idempotent_bounded_demand_and_preserves_blocking(
     );
     assert_eq!(fn_blk.status, 201, "body={}", fn_blk.body);
 
-    let bg_addr = addr;
-    let updater = thread::spawn(move || {
-        thread::sleep(Duration::from_millis(30));
-        let up = http_req(
-            bg_addr,
-            Some(ADMIN_KEY),
-            "POST",
-            "/v1/ingress/routes",
-            r#"{"hostname":"cold-blk.apps.rvisor.local","tenant_id":10,"target":{"kind":"replica_pool","service_id":"svc-blk","tenant_id":10,"network_id":10,"scale_from_zero":true,"drain_timeout_ms":5000,"replicas":[{"job_id":"1:9","endpoint":"127.0.0.1:19001","state":"ready"}]}}"#,
-        );
-        assert_eq!(up.status, 201, "body={}", up.body);
-    });
-    let blk_ok = http_req(
+    let blk_stream = connect_and_send_req(
         addr,
         Some(ADMIN_KEY),
         "POST",
         "/v1/internal/ingress/wakeup",
         r#"{"service_id":"svc-blk","queued":3,"timeout_ms":2000,"wait":true}"#,
+        Duration::from_secs(5),
     );
-    updater.join().unwrap();
+    let blk_handle = thread::spawn(move || read_http_resp(blk_stream));
+    wait_for_wake_demand(&api, "svc-blk", Duration::from_secs(5));
+    let up = http_req(
+        addr,
+        Some(ADMIN_KEY),
+        "POST",
+        "/v1/ingress/routes",
+        r#"{"hostname":"cold-blk.apps.rvisor.local","tenant_id":10,"target":{"kind":"replica_pool","service_id":"svc-blk","tenant_id":10,"network_id":10,"scale_from_zero":true,"drain_timeout_ms":5000,"replicas":[{"job_id":"1:9","endpoint":"127.0.0.1:19001","state":"ready"}]}}"#,
+    );
+    assert_eq!(up.status, 201, "body={}", up.body);
+    let blk_ok = blk_handle.join().unwrap();
     assert_eq!(blk_ok.status, 200, "body={}", blk_ok.body);
     assert!(
         blk_ok.body.contains(r#""ready":true"#),
@@ -431,7 +472,11 @@ fn non_blocking_wakeup_records_idempotent_bounded_demand_and_preserves_blocking(
     assert_eq!(p_warm.status, 202, "body={}", p_warm.body);
     assert_eq!(json_u64(&p_warm.body, "directory_version"), Some(warm_ver));
     assert!(recorder.take_scaled().is_empty());
-    assert!(api2.wake_demand("svc-warm").is_none());
+    let warm_demand = api2
+        .wake_demand("svc-warm")
+        .expect("desired demand recorded for load report");
+    assert_eq!(warm_demand.desired_replicas, 2);
+    assert_eq!(warm_demand.starting_replicas, 0);
 
     // Service with scale_from_zero=false and 0 replicas -> 503 even with wait=false.
     let r_nosfz = http_req(
@@ -714,19 +759,20 @@ fn ingress_version_long_poll_auth_validation_wakeup_timeout_and_fanout() {
     );
 
     // 4. Blocks and returns well before timeout when a directory change bumps the version.
+    let waiter_stream = connect_and_send_req(
+        addr,
+        Some(ADMIN_KEY),
+        "GET",
+        &format!("/v1/internal/ingress/version?after={v1}&timeout_ms=5000"),
+        "",
+        Duration::from_secs(10),
+    );
     let waiter = thread::spawn(move || {
         let t0 = Instant::now();
-        let resp = http_req_timeout(
-            addr,
-            Some(ADMIN_KEY),
-            "GET",
-            &format!("/v1/internal/ingress/version?after={v1}&timeout_ms=5000"),
-            "",
-            Duration::from_secs(10),
-        );
+        let resp = read_http_resp(waiter_stream);
         (resp, t0.elapsed())
     });
-    thread::sleep(Duration::from_millis(80));
+    wait_for_parked_waiters(&api, 1, Duration::from_secs(5));
     let bump = http_req(
         addr,
         Some(ADMIN_KEY),
@@ -748,23 +794,29 @@ fn ingress_version_long_poll_auth_validation_wakeup_timeout_and_fanout() {
 
     // 5. Fanout: many concurrent waiters are all woken by a single bump.
     const FANOUT: usize = 8;
-    let handles: Vec<_> = (0..FANOUT)
+    let streams: Vec<_> = (0..FANOUT)
         .map(|_| {
+            connect_and_send_req(
+                addr,
+                Some(signer_token),
+                "GET",
+                &format!("/v1/internal/ingress/version?after={v2}&timeout_ms=5000"),
+                "",
+                Duration::from_secs(10),
+            )
+        })
+        .collect();
+    let handles: Vec<_> = streams
+        .into_iter()
+        .map(|stream| {
             thread::spawn(move || {
                 let t0 = Instant::now();
-                let resp = http_req_timeout(
-                    addr,
-                    Some(signer_token),
-                    "GET",
-                    &format!("/v1/internal/ingress/version?after={v2}&timeout_ms=5000"),
-                    "",
-                    Duration::from_secs(10),
-                );
+                let resp = read_http_resp(stream);
                 (resp, t0.elapsed())
             })
         })
         .collect();
-    thread::sleep(Duration::from_millis(100));
+    wait_for_parked_waiters(&api, FANOUT, Duration::from_secs(5));
     let bump2 = http_req(
         addr,
         Some(ADMIN_KEY),
@@ -813,31 +865,27 @@ fn ingress_version_long_poll_waiter_bound_and_prompt_shutdown() {
 
     let v0 = api.ingress().directory_version();
 
-    // Park 2 waiters (filling the configured cap of 2).
-    let w1 = thread::spawn(move || {
-        http_req_timeout(
-            addr,
-            Some(ADMIN_KEY),
-            "GET",
-            &format!("/v1/internal/ingress/version?after={v0}&timeout_ms=5000"),
-            "",
-            Duration::from_secs(10),
-        )
-    });
-    let w2 = thread::spawn(move || {
-        http_req_timeout(
-            addr,
-            Some(ADMIN_KEY),
-            "GET",
-            &format!("/v1/internal/ingress/version?after={v0}&timeout_ms=5000"),
-            "",
-            Duration::from_secs(10),
-        )
-    });
+    // Connect and park 2 waiters (filling the configured cap of 2) before probing.
+    let s1 = connect_and_send_req(
+        addr,
+        Some(ADMIN_KEY),
+        "GET",
+        &format!("/v1/internal/ingress/version?after={v0}&timeout_ms=5000"),
+        "",
+        Duration::from_secs(10),
+    );
+    let s2 = connect_and_send_req(
+        addr,
+        Some(ADMIN_KEY),
+        "GET",
+        &format!("/v1/internal/ingress/version?after={v0}&timeout_ms=5000"),
+        "",
+        Duration::from_secs(10),
+    );
+    let w1 = thread::spawn(move || read_http_resp(s1));
+    let w2 = thread::spawn(move || read_http_resp(s2));
 
-    // Let w1 and w2 enter the long-poll before issuing the 3rd request so neither loses
-    // the slot race to the probe.
-    thread::sleep(Duration::from_millis(100));
+    wait_for_parked_waiters(&api, 2, Duration::from_secs(5));
     assert!(
         !w1.is_finished() && !w2.is_finished(),
         "w1 and w2 should be parked"
@@ -888,20 +936,22 @@ fn ingress_version_long_poll_waiter_bound_and_prompt_shutdown() {
     assert_eq!(json_u64(&r1.body, "directory_version"), Some(v1));
     assert_eq!(json_u64(&r2.body, "directory_version"), Some(v1));
 
-    // Park one waiter with a long timeout (30 s, also testing clamping with 999999),
-    // then shut down the API server and verify shutdown does not hang.
+    // Connect and park one waiter with a long timeout (30 s, also testing clamping with 999999),
+    // wait until it is observed parked, then shut down and verify shutdown does not hang.
+    let mut parked_stream = connect_and_send_req(
+        addr,
+        Some(ADMIN_KEY),
+        "GET",
+        &format!("/v1/internal/ingress/version?after={v1}&timeout_ms=999999"),
+        "",
+        Duration::from_secs(5),
+    );
     let parked = thread::spawn(move || {
-        let mut s = TcpStream::connect(addr).expect("connect parked");
-        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-        let req = format!(
-            "GET /v1/internal/ingress/version?after={v1}&timeout_ms=999999 HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {ADMIN_KEY}\r\nAccept: application/json\r\nConnection: close\r\n\r\n"
-        );
-        s.write_all(req.as_bytes()).unwrap();
         let mut raw = String::new();
-        let _ = s.read_to_string(&mut raw);
+        let _ = parked_stream.read_to_string(&mut raw);
         raw
     });
-    thread::sleep(Duration::from_millis(80));
+    wait_for_parked_waiters(&api, 1, Duration::from_secs(5));
 
     let shut_start = Instant::now();
     api.shutdown();
@@ -918,4 +968,216 @@ fn ingress_version_long_poll_waiter_bound_and_prompt_shutdown() {
             || parked_raw.starts_with("HTTP/1.1 200 "),
         "unexpected shutdown response: {parked_raw}"
     );
+}
+
+struct FailOnceScaleHandler {
+    remaining_failures: AtomicUsize,
+    calls: Mutex<Vec<(String, u32, u32)>>,
+}
+
+impl FailOnceScaleHandler {
+    fn new(failures: usize) -> Self {
+        Self {
+            remaining_failures: AtomicUsize::new(failures),
+            calls: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn calls(&self) -> Vec<(String, u32, u32)> {
+        self.calls.lock().unwrap().clone()
+    }
+}
+
+impl IngressWakeupHandler for FailOnceScaleHandler {
+    fn wakeup_service(
+        &self,
+        request: &IngressWakeupRequest,
+        ingress: &IngressDirectory,
+    ) -> Result<IngressWakeupResult, IngressWakeupError> {
+        Err(IngressWakeupError::Timeout {
+            service_id: request.service_id.clone(),
+            directory_version: ingress.directory_version(),
+            retry_after_secs: Some(1),
+        })
+    }
+
+    fn scale_service(
+        &self,
+        request: &IngressWakeupRequest,
+        desired: u32,
+        delta: u32,
+        ingress: &IngressDirectory,
+    ) -> Result<u64, IngressWakeupError> {
+        self.calls
+            .lock()
+            .unwrap()
+            .push((request.service_id.clone(), desired, delta));
+        let prev = self
+            .remaining_failures
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1));
+        if prev.is_ok() {
+            return Err(IngressWakeupError::Unavailable {
+                message: "scheduler temporarily unavailable".to_owned(),
+                directory_version: ingress.directory_version(),
+                retry_after_secs: Some(1),
+            });
+        }
+        Ok(ingress.directory_version())
+    }
+}
+
+#[test]
+fn failed_scale_service_rolls_back_demand_so_retry_scales_again() {
+    let handler = Arc::new(FailOnceScaleHandler::new(1));
+    let (api, _) = start_api(Some(Arc::clone(&handler) as Arc<dyn IngressWakeupHandler>));
+    let addr = api.local_addr();
+
+    let fn_resp = http_req(
+        addr,
+        Some(ADMIN_KEY),
+        "POST",
+        "/v1/functions",
+        r#"{"name":"svc-retry","tenant_id":10,"image":"app:v1","queue_object_id":10,"target_concurrency":2,"min_replicas":0,"max_replicas":4}"#,
+    );
+    assert_eq!(fn_resp.status, 201, "body={}", fn_resp.body);
+
+    let route_resp = http_req(
+        addr,
+        Some(ADMIN_KEY),
+        "POST",
+        "/v1/ingress/routes",
+        r#"{"hostname":"retry.apps.rvisor.local","tenant_id":10,"target":{"kind":"replica_pool","service_id":"svc-retry","tenant_id":10,"network_id":10,"scale_from_zero":true,"drain_timeout_ms":5000,"replicas":[]}}"#,
+    );
+    assert_eq!(route_resp.status, 201, "body={}", route_resp.body);
+    let ver = json_u64(&route_resp.body, "directory_version").unwrap();
+
+    // First post fails in scale_service -> 503 and demand is rolled back.
+    let first = http_req(
+        addr,
+        Some(ADMIN_KEY),
+        "POST",
+        "/v1/internal/ingress/wakeup",
+        r#"{"service_id":"svc-retry","queued":3,"timeout_ms":5000,"wait":false}"#,
+    );
+    assert_eq!(first.status, 503, "body={}", first.body);
+    assert!(
+        api.wake_demand("svc-retry").is_none(),
+        "failed scale_service must remove newly created demand entry"
+    );
+
+    // Retry with identical body calls scale_service again with desired=2, delta=2 and gets 202.
+    let second = http_req(
+        addr,
+        Some(ADMIN_KEY),
+        "POST",
+        "/v1/internal/ingress/wakeup",
+        r#"{"service_id":"svc-retry","queued":3,"timeout_ms":5000,"wait":false}"#,
+    );
+    assert_eq!(second.status, 202, "body={}", second.body);
+    assert_eq!(json_u64(&second.body, "directory_version"), Some(ver));
+    assert_eq!(
+        handler.calls(),
+        vec![
+            ("svc-retry".to_owned(), 2, 2),
+            ("svc-retry".to_owned(), 2, 2),
+        ]
+    );
+    let recorded = api
+        .wake_demand("svc-retry")
+        .expect("demand recorded after retry");
+    assert_eq!(recorded.desired_replicas, 2);
+    assert_eq!(recorded.starting_replicas, 2);
+}
+
+#[test]
+fn version_long_poll_returns_503_immediately_when_max_connections_is_one() {
+    let log = SharedShardLog::new(ShardLog::in_memory(0, LeaderTerm(1)));
+    let cfg = ApiConfig::new("127.0.0.1:0".parse().unwrap(), ApiBackend::EmbeddedLog(log))
+        .with_api_key(Some(ADMIN_KEY.into()))
+        .with_ingress(IngressDirectory::new("apps.rvisor.local").unwrap())
+        .with_max_connections(1);
+    let api = ApiServer::start(cfg).expect("start api");
+    let addr = api.local_addr();
+    let v0 = api.ingress().directory_version();
+
+    let t0 = Instant::now();
+    let resp = http_req(
+        addr,
+        Some(ADMIN_KEY),
+        "GET",
+        &format!("/v1/internal/ingress/version?after={v0}&timeout_ms=5000"),
+        "",
+    );
+    assert_eq!(resp.status, 503, "body={}", resp.body);
+    assert!(resp.body.contains("too_many_waiters"), "body={}", resp.body);
+    assert!(
+        t0.elapsed() < Duration::from_secs(1),
+        "expected immediate 503 when version_waiters=0, elapsed={:?}",
+        t0.elapsed()
+    );
+}
+
+#[test]
+fn scoped_router_token_non_blocking_wakeup_allows_own_service_and_refuses_other() {
+    let recorder = Arc::new(RecordingScaleHandler::default());
+    let (api, _) = start_api(Some(Arc::clone(&recorder) as Arc<dyn IngressWakeupHandler>));
+    let addr = api.local_addr();
+
+    for (svc, host) in [
+        ("svc-alpha", "alpha.apps.rvisor.local"),
+        ("svc-beta", "beta.apps.rvisor.local"),
+    ] {
+        let route = http_req(
+            addr,
+            Some(ADMIN_KEY),
+            "POST",
+            "/v1/ingress/routes",
+            &format!(
+                r#"{{"hostname":"{host}","tenant_id":10,"target":{{"kind":"replica_pool","service_id":"{svc}","tenant_id":10,"network_id":10,"scale_from_zero":true,"drain_timeout_ms":5000,"replicas":[]}}}}"#
+            ),
+        );
+        assert_eq!(route.status, 201, "svc={svc} body={}", route.body);
+    }
+
+    let rt_resp = http_req(
+        addr,
+        Some(ADMIN_KEY),
+        "POST",
+        "/v1/internal/services/svc-alpha/router-tokens",
+        r#"{"label":"edge-alpha"}"#,
+    );
+    assert_eq!(rt_resp.status, 201, "body={}", rt_resp.body);
+    let alpha_token = rt_resp
+        .body
+        .split(r#""token":""#)
+        .nth(1)
+        .and_then(|s| s.split('"').next())
+        .expect("router token")
+        .to_owned();
+
+    // Posting wait=false for the token's own service succeeds with 202 and triggers scaling.
+    let own = http_req(
+        addr,
+        Some(&alpha_token),
+        "POST",
+        "/v1/internal/ingress/wakeup",
+        r#"{"service_id":"svc-alpha","queued":2,"timeout_ms":5000,"wait":false}"#,
+    );
+    assert_eq!(own.status, 202, "body={}", own.body);
+    assert_eq!(
+        recorder.take_scaled(),
+        vec![("svc-alpha".to_owned(), 2, 2, 2)]
+    );
+
+    // Posting wait=false for another service is refused with 403 and starts nothing.
+    let other = http_req(
+        addr,
+        Some(&alpha_token),
+        "POST",
+        "/v1/internal/ingress/wakeup",
+        r#"{"service_id":"svc-beta","queued":2,"timeout_ms":5000,"wait":false}"#,
+    );
+    assert_eq!(other.status, 403, "body={}", other.body);
+    assert!(recorder.take_scaled().is_empty());
+    assert!(api.wake_demand("svc-beta").is_none());
 }
