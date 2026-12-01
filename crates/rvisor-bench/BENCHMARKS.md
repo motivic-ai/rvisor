@@ -3015,3 +3015,34 @@ Quiesce blackout ratio (execve p50 / SCM_RIGHTS p50):
 ```
 
 </details>
+
+## Serial SDK sandbox creates and idle memory
+
+Three repetitions each retained eight fresh rvisor sandboxes on one worker. Each PID 1 wrote a unique marker and then slept. The driver proved that each sandbox could return the marker, empty stderr and exit status 7 through a fresh exec. It terminated and waited for every sandbox before the next trial.
+
+The worker and local client ran on an Intel Xeon 6975P-C with 96 online CPUs and 743.8 GiB of memory, Ubuntu 24.04.5 LTS x86-64, Linux 7.0.0-1017-aws. The remote client ran on an Apple M5, macOS 26.5.1 arm64, using an SSH tunnel to that worker. Both clients used CPython 3.14.8. The stack used rustc 1.100.0 `--release`. To reproduce the runtime, merge `16adff54`, `b12c8e57` and `730803d6` onto `70d1e597` (tree `8e7ccc37fbec044044d789300bb130bd1803e417`). Each sandbox requested 1 CPU and 512 MiB. Its locally seeded warm image was built from `python:3.12-slim@sha256:aa943ce411423c7582288f18707ff66eddcbaeb510502d747a72aeb34f30d159`.
+
+Run the [SDK create benchmark command](serial_create/README.md) at harness revision `f6df5b1e` on each client. For the Mac, supply `--ssh "$WORKER_SSH"` on invocations that specify a runtime cgroup. The raw report below includes only rvisor rows. Each rate is eight creates divided by the timed wall interval. Each duration is the median of the three per-trial median call times.
+
+```text
+client  loop        endpoint        runs  ops/s p50 [min..max]  create p50 ms  proof p50 ms  cgroup slope MiB/job  PSS slope MiB/job
+darwin  create      rvisor-handle    3   54.78 [50.20..57.61]         15.51         45.89                11.64               7.39
+darwin  create      rvisor-ready     3   16.43 [13.98..16.78]         57.39         30.17                11.49               7.40
+darwin  responsive  rvisor-ready     3    9.99 [9.92..10.67]         54.85         30.40
+linux   create      rvisor-handle    3  623.20 [580.00..657.40]          1.35         37.35                11.76               7.40
+linux   create      rvisor-ready     3   23.38 [22.87..24.45]         41.28         15.91                11.68               7.40
+linux   responsive  rvisor-ready     3   20.01 [18.07..20.03]         40.69         10.37
+```
+
+The create loop issued serial batches of 1, 1, 2 and 4 creates. It paused between batches for guest checks and memory observations. A handle-only SDK return allows sandbox startup to overlap the following create. The ready return waits for the warden. The responsive loop required a verified guest response before issuing each subsequent create.
+
+The memory samples cover the worker's delegated cgroup and all sandbox descendants. Each slope is a least-squares fit with a free intercept across 0, 1, 2, 4 and 8 idle sandboxes. Brackets give the full range across three trials.
+
+| Client | Return | Cgroup MiB/retained sandbox | PSS MiB/retained sandbox | 0→8 cgroup MiB | Cgroup after–before MiB |
+|---|---|---:|---:|---:|---:|
+| Mac, SSH tunnel | rvisor-handle | 11.64 [11.52–11.64] | 7.39 [7.39–7.42] | 93.70 [92.88–93.84] | 3.34 [2.15–4.40] |
+| Mac, SSH tunnel | rvisor-ready | 11.49 [11.28–11.58] | 7.40 [7.40–7.41] | 91.17 [91.08–93.18] | 3.25 [1.65–4.20] |
+| Linux, same server | rvisor-handle | 11.76 [11.67–12.15] | 7.40 [7.38–7.41] | 94.74 [94.39–97.77] | 3.70 [2.10–4.51] |
+| Linux, same server | rvisor-ready | 11.68 [11.41–11.72] | 7.40 [7.39–7.41] | 94.12 [92.02–94.31] | 2.75 [2.51–4.31] |
+
+The same-host client observed 23.38 ready returns/s and 20.01 fully verified create-plus-command operations/s in these short trials. The idle cgroup charge grew by a median 94.12 MiB across eight ready-created sandboxes. Userspace proportional resident memory grew by 7.40 MiB per sandbox. File cache and kernel charges contribute to cgroup memory. These cohorts measure single-client operations and low-occupancy idle footprint. They do not establish a concurrent or fleet capacity ceiling.
