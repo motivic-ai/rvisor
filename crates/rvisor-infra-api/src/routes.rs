@@ -110,6 +110,7 @@ pub(crate) struct ApiState {
     pub(crate) enable_batch_tier: bool,
     pub(crate) stop: std::sync::Arc<AtomicBool>,
     pub(crate) attaches: console::AttachSlots,
+    pub(crate) execs: crate::exec::ExecSlots,
     /// Key shared with workers that signs console requests (`rvisor_protocol::peer_auth`).
     pub(crate) peer_key: Option<ring::hmac::Key>,
     /// Optional Ed25519 attach ticket issuer for `POST /v1/sandboxes/<id>/attach-ticket`.
@@ -369,6 +370,9 @@ pub(crate) fn dispatch_request(req: &HttpRequest, state: &ApiState) -> HttpRespo
                             "method_not_allowed",
                             "use POST",
                         );
+                    }
+                    if action == "exec" {
+                        return crate::exec::handle(id_str, req, auth, state, wants_json);
                     }
                     HttpResponse::error(
                         wants_json,
@@ -2031,7 +2035,11 @@ pub(crate) const fn snapshot_mode_str(mode: SnapshotMode) -> &'static str {
     }
 }
 
-fn snapshot_error_response(job_id: JobId, err: SnapshotOpError, wants_json: bool) -> HttpResponse {
+pub(crate) fn snapshot_error_response(
+    job_id: JobId,
+    err: SnapshotOpError,
+    wants_json: bool,
+) -> HttpResponse {
     let id = format_job_id(job_id);
     match err {
         SnapshotOpError::NotFound => HttpResponse::error(

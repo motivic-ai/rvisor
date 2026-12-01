@@ -150,6 +150,7 @@ pub(crate) struct LiveSnapshotState<P: Platform + 'static> {
     pub(crate) profile_recorder: Option<Arc<BlobProfileRecorder>>,
     pub(crate) backings: Vec<Arc<SnapshotExtentBacking>>,
     pub(crate) fs_guard: FsSnapshotGuard,
+    pub(crate) exec_env: Vec<u8>,
     pub(crate) guest_cpu: Option<GuestCpuFeatures>,
 }
 
@@ -166,14 +167,13 @@ impl<P: Platform + 'static> LiveSnapshotState<P> {
                 "live sandbox snapshots require SnapshotParts::MEMORY (FS_ONLY is unsupported)",
             )));
         }
-        crate::cpu_snapshot::check_host_can_capture_snapshot()?;
         if options.guest_cpu.is_none() {
             options.guest_cpu = self.guest_cpu;
         }
         options.allow_multitask_capture = true;
         let mut lineage_guard = self.lineage.lock().unwrap_or_else(|e| e.into_inner());
 
-        // Phase 1 (STW): acquire read gate, upgrade Weak<MmManager>, pause guest,
+        // Phase 1 (STW): exclude host exec, upgrade Weak<MmManager>, pause guest,
         // resolve all live AddressSpaces *under STW* (preventing races with concurrent
         // exit, clone/fork, or `execve` AS swaps), write-protect & freeze extents,
         // capture `RVPT0001` task tree + `RVFS0001` VFS/FDs + `/proc` metadata +
@@ -183,10 +183,35 @@ impl<P: Platform + 'static> LiveSnapshotState<P> {
             if self.exited.load(Ordering::Acquire) {
                 return Err(WardenError::SandboxExited);
             }
-            let gate = self.teardown_gate.read().unwrap_or_else(|e| e.into_inner());
+            // The supervisor owns a pipe reader and a completion channel on the
+            // host. A checkpoint cannot restore either into another warden.
+            let busy = || {
+                WardenError::Snapshot(SnapshotError::UnsupportedTaskState(
+                    "sandbox exec in progress; retry the snapshot after exec finishes",
+                ))
+            };
+            let gate = match self.teardown_gate.try_write() {
+                Ok(gate) => gate,
+                Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    return Err(if self.exited.load(Ordering::Acquire) {
+                        WardenError::SandboxExited
+                    } else {
+                        busy()
+                    });
+                }
+            };
+            if self
+                .kernel
+                .upgrade()
+                .is_some_and(|k| k.has_supervised_commands())
+            {
+                return Err(busy());
+            }
             if !*gate || self.exited.load(Ordering::Acquire) {
                 return Err(WardenError::SandboxExited);
             }
+            crate::cpu_snapshot::check_host_can_capture_snapshot()?;
             let Some(mm) = self.mm.upgrade() else {
                 return Err(WardenError::SandboxExited);
             };
@@ -401,6 +426,15 @@ impl<P: Platform + 'static> LiveSnapshotState<P> {
                     );
                 }
 
+                // The guest's starting environment also applies to exec after a restore.
+                if !self.exec_env.is_empty() {
+                    frozen.push_fs_root_blob(
+                        "/run/rvisor/exec-env",
+                        crate::exec::EXEC_ENV_KIND,
+                        0,
+                        self.exec_env.clone(),
+                    );
+                }
                 frozen.push_raw_table_blob(RVPT_TABLE_NAME, 0, 1, 0, task_tree.encode());
 
                 if !caller_supplied_guestfs {
@@ -700,6 +734,7 @@ mod tests {
                 profile_recorder: None,
                 backings: Vec::new(),
                 fs_guard: FsSnapshotGuard::detached(),
+                exec_env: Vec::new(),
                 guest_cpu: None,
             };
 
@@ -780,6 +815,7 @@ mod tests {
                 profile_recorder: None,
                 backings: Vec::new(),
                 fs_guard: FsSnapshotGuard::detached(),
+                exec_env: Vec::new(),
                 guest_cpu: None,
             };
 
