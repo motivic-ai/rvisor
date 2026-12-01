@@ -798,8 +798,9 @@ fn service_router_e2e_passthrough_chain_h2_multiplex_balance_and_client_ip() {
                 idle, 0,
                 "0/8 replicas must be idle under {policy:?}, got counts={counts:?}"
             );
-            // Picks race on in-flight counts, so the split is not exact; pinning the
-            // connection to one replica would give 8.0.
+            // A replica that finishes its handshake or a request early is picked again while
+            // the burst is still being sent, so LeastInFlight is close to even, not exact.
+            // Pinning the connection to one replica would give 8.0.
             assert!(
                 max_over_mean <= 2.0,
                 "single H2 conn load skew max/mean must be <= 2.0 under {policy:?}, got {max_over_mean:.2} counts={counts:?}"
