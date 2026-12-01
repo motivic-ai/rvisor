@@ -1,4 +1,7 @@
 import importlib.util
+import json
+import os
+import tempfile
 from pathlib import Path
 import sys
 import unittest
@@ -14,6 +17,22 @@ with patch.dict(sys.modules, {"modal": modal}):
 
 
 class ModalPilot(unittest.TestCase):
+    def test_refresh_uses_only_complete_valid_manifests_for_new_jobs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "images.json"
+            first = {a:"im-first" for a in runners.ARCHES}
+            second = {a:"im-second" for a in runners.ARCHES}
+            runners.write_manifest(path, first)
+            stamp, in_flight = runners.load_images(path)
+            self.assertIs(runners.refresh_images(path, stamp, in_flight)[1], in_flight)
+            path.write_text('{"arm64":null}')
+            os.utime(path, ns=(stamp+1,stamp+1))
+            self.assertEqual(runners.refresh_images(path, stamp, in_flight), (stamp, first))
+            runners.write_manifest(path, second)
+            os.utime(path, ns=(stamp+2,stamp+2))
+            self.assertEqual(runners.refresh_images(path, stamp, in_flight), (stamp+2, second))
+            self.assertEqual(in_flight, first)
+
     def setUp(self):
         self.run = {"id": 11, "run_attempt": 2, "workflow_id": 9, "status": "queued", "event": "pull_request",
                     "head_sha": "current", "pull_requests": [{"number": 7}]}

@@ -286,9 +286,11 @@ def queued(repo, run_id, workflow_id):
     return jobs, runs[0]["conclusion"] if run_id and runs[0]["status"] == "completed" else None
 
 
-def serve(args, app):
-    images = json.loads(args.images.read_text())
-    if set(images) != set(ARCHES):
+def load_images(path):
+    with path.open() as manifest:
+        images = json.load(manifest)
+        version = os.fstat(manifest.fileno()).st_mtime_ns
+    if not isinstance(images, dict) or set(images) != set(ARCHES):
         raise ValueError("expected one runner template per native architecture")
     for template in images.values():
         if isinstance(template, str) and re.fullmatch(r"im-[A-Za-z0-9]+", template):
@@ -297,6 +299,20 @@ def serve(args, app):
                 and re.fullmatch(r"sn-[A-Za-z0-9]+", template.get("memory", ""))
                 and re.fullmatch("[0-9a-f]{40}", template.get("base", ""))):
             raise ValueError("invalid runner snapshot manifest")
+    return version, images
+
+
+def refresh_images(path, version, images):
+    try:
+        if path.stat().st_mtime_ns != version:
+            return load_images(path)
+    except (OSError, TypeError, ValueError) as error:
+        print(f"Keeping the last valid runner manifest: {error}", flush=True)
+    return version, images
+
+
+def serve(args, app):
+    version, images = load_images(args.images)
     workflow_id = gh(f"repos/{args.repo}/actions/workflows/ci.yml")["id"]
     memory_arches = {"auto": {"x86_64"}, "memory": set(ARCHES), "filesystem": set()}[args.restore]
     with ThreadPoolExecutor(max_workers=args.max_runners) as pool:
@@ -329,6 +345,8 @@ def serve(args, app):
                 return
             pending = {j["id"] for j, _, _ in jobs} | active.keys()
             failures = {key: value for key, value in failures.items() if key in pending}
+            if jobs:
+                version, images = refresh_images(args.images, version, images)
             for job, arch, label in jobs:
                 count, next_attempt = failures.get(job["id"], (0, 0))
                 if count >= 3 or time.monotonic() < next_attempt:
