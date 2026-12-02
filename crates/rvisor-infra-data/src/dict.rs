@@ -586,6 +586,16 @@ impl DictObject {
         self.has_scan_index.load(Ordering::Acquire)
     }
 
+    /// Locked check for whether the derived `DictScan` key index is installed.
+    /// Synchronizes with index installation through `self.inner`.
+    pub fn has_scan_index_locked(&self) -> bool {
+        self.inner
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .store
+            .is_scan_index_ready()
+    }
+
     /// Snapshot derived scan-index statistics for testing and diagnostics.
     #[doc(hidden)]
     pub fn scan_index_stats(&self) -> DictScanIndexStats {

@@ -540,38 +540,23 @@ fn invalid_exec_payload_replies_and_keeps_session_open() {
 }
 
 #[test]
-fn exec_below_exec_protocol_version_returns_malformed_and_keeps_session_open() {
-    if !require_sh() {
-        return;
-    }
-
+fn exec_framed_below_the_protocol_version_is_refused_and_closes() {
     let mut session = AgentSession::start(AgentConfig::default());
-    let ver = session.handshake(1);
+    session.handshake(1);
 
-    // Mirror WardenControlServer: a valid v2 frame header carrying msg_type 115 (Exec)
-    // fails payload decoding with InvalidDiscriminant -> MALFORMED_FRAME, framing intact.
-    let v3_frame = WardenControlMessage::Exec(sh_exec("printf nope", LONG_TIMEOUT_MS))
-        .encode_frame_with_version(PROTOCOL_VERSION, 40)
-        .unwrap();
-    let payload = &v3_frame[FrameHeader::WIRE_LEN..];
-    let mut v2_frame = FrameHeader {
-        version: PROTOCOL_VERSION - 1,
-        msg_type: 115,
-        payload_len: payload.len() as u32,
-        correlation_id: 40,
-    }
-    .encode()
-    .to_vec();
-    v2_frame.extend_from_slice(payload);
-    session.send_raw(&v2_frame);
-    assert_eq!(session.recv_error_code(40), CONTROL_ERR_MALFORMED_FRAME);
-
-    // Session stays open and executes a subsequent v3 Exec normally.
-    assert_eq!(
-        session.exec(ver, 41, sh_exec("printf still-open", LONG_TIMEOUT_MS)),
-        exited(0, b"still-open", b"")
+    // No version below `PROTOCOL_VERSION` exists any more: an Exec header at the previous one
+    // is refused before a payload is read, so framing is lost and the session ends.
+    session.send_raw(
+        &FrameHeader {
+            version: PROTOCOL_VERSION - 1,
+            msg_type: 115,
+            payload_len: 0,
+            correlation_id: 40,
+        }
+        .encode(),
     );
-    assert!(session.close_and_join().is_ok());
+    assert_eq!(session.recv_error_code(40), CONTROL_ERR_MALFORMED_FRAME);
+    session.expect_eof_and_malformed();
 }
 
 #[test]

@@ -97,18 +97,32 @@ def load_api_key(
     return None
 
 
+_JOB_ID_PREFIX = "job-"
+_JOB_ID_TEXT_LEN = 20
+_JOB_ID_ALPHABET = "0123456789abcdefghjkmnpqrstvwxyz"
+_JOB_ID_DECODE = {c: i for i, c in enumerate(_JOB_ID_ALPHABET)}
+
+
+def _format_job_id(shard: int, seq: int) -> str:
+    """Text form of a job id, as `rvisor-protocol` writes it: `job-` and 16 base32 characters."""
+    value = (shard << 64) | seq
+    return _JOB_ID_PREFIX + "".join(
+        _JOB_ID_ALPHABET[(value >> (5 * i)) & 31] for i in range(15, -1, -1)
+    )
+
+
 def _parse_job_id(raw: str) -> tuple[int, int] | None:
-    parts = raw.strip().split(":")
-    if len(parts) != 2:
+    """Strict inverse of `_format_job_id`; `None` for anything else, the old colon form included."""
+    data = raw.encode("utf-8")
+    if not raw.startswith(_JOB_ID_PREFIX) or len(data) != _JOB_ID_TEXT_LEN:
         return None
-    try:
-        shard = int(parts[0])
-        seq = int(parts[1])
-    except ValueError:
-        return None
-    if shard < 0 or shard > 65535 or seq < 0:
-        return None
-    return shard, seq
+    value = 0
+    for byte in data[len(_JOB_ID_PREFIX):]:
+        digit = _JOB_ID_DECODE.get(chr(byte))
+        if digit is None:
+            return None
+        value = (value << 5) | digit
+    return value >> 64, value & ((1 << 64) - 1)
 
 
 def _sandbox_summary_state(raw_state: str, exit_reason: str | None) -> str:
@@ -167,7 +181,7 @@ class _SyntheticSandbox:
     ) -> None:
         self.shard = shard
         self.seq = seq
-        self.job_id = f"{shard}:{seq}"
+        self.job_id = _format_job_id(shard, seq)
         self.raw_state = raw_state
         self.runtime = runtime
         self.tenant_id = tenant_id
@@ -560,7 +574,7 @@ class SyntheticDataset:
                 400,
                 _error_json(
                     "invalid_job_id",
-                    f"invalid job_id `{id_str}`: expected `<shard>:<sequence>`",
+                    "invalid job_id: expected `job-` and 16 characters",
                 ),
             )
         with self._lock:

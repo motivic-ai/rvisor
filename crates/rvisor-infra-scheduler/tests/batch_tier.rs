@@ -158,6 +158,7 @@ fn join(sched: &SchedulerServer, identity: &str, reclaimable: bool) -> (TcpStrea
             max_protocol_version: rvisor_protocol::PROTOCOL_VERSION,
             identity: identity.into(),
             listen_addr: "127.0.0.1:0".into(),
+            tunnel_addr: String::new(),
             probe: probe(reclaimable),
         }),
         1,
@@ -195,6 +196,9 @@ fn create(
         runtime: rvisor_protocol::JobRuntime::Rvisor,
         batch_start_deadline_unix_ms: start_deadline_unix_ms,
         expected_incarnation: 0,
+        environment_id: 0,
+        mesh_ids: [0; 4],
+        attribution_id: [0; 16],
     };
     log.append_create(None, req, now).expect("create").job_id
 }
@@ -251,6 +255,8 @@ fn exit(stream: &mut TcpStream, join: &JoinResponse, item: &SpawnItem, corr: u64
                 attempt: item.attempt,
                 exit_code: 0,
                 exited_at_unix_ms: now_unix_ms(),
+                cpu_usec_total: 0,
+                mem_byte_ms_total: 0,
             },
             result: BlobId::ZERO,
         }),

@@ -42,7 +42,7 @@ use rvisor_kernel_fs::{
 use rvisor_kernel_mm::{MmConfig, MmManager};
 use rvisor_kernel_net::abi::{AF_INET, SandboxEpoch};
 use rvisor_kernel_net::addr::{
-    DEFAULT_CONTROL_PREFIX, DEFAULT_PRIVATE_PREFIX, SandboxId, SandboxNetworkIdentity,
+    DEFAULT_CONTROL_PREFIX, DEFAULT_PRIVATE_PREFIX, JobId, SandboxNetworkIdentity,
 };
 use rvisor_kernel_net::stack::NetStack;
 use rvisor_kernel_net::tcp::{SocketAddr, TcpConfig, TcpSocketId};
@@ -761,7 +761,7 @@ fn live_x86_64_ptrace_musl_guest_tcp_roundtrip_epoll_unix_and_proc_net() {
 
     // Guest NetSubsystem at 10.0.0.1 registered with VFS and `/proc/net` mounted.
     let guest_id = SandboxNetworkIdentity::new(
-        SandboxId::new(1, 1),
+        JobId::new(1, 1),
         DEFAULT_PRIVATE_PREFIX,
         DEFAULT_CONTROL_PREFIX,
         Ipv4Addr::new(10, 0, 0, 1),
@@ -776,7 +776,7 @@ fn live_x86_64_ptrace_musl_guest_tcp_roundtrip_epoll_unix_and_proc_net() {
 
     // External peer NetStack at 10.0.0.2 running a live TCP echo server on port 9090.
     let peer_id = SandboxNetworkIdentity::new(
-        SandboxId::new(1, 2),
+        JobId::new(1, 2),
         DEFAULT_PRIVATE_PREFIX,
         DEFAULT_CONTROL_PREFIX,
         Ipv4Addr::new(10, 0, 0, 2),

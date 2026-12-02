@@ -28,6 +28,7 @@ use crate::types::{
     DepartureReason, GroupId, JoinOutcome, Locality, MAX_GROUP_REPLICAS, MAX_LEASE_DURATION_MS,
     MembershipEvent, RegionState, RegionStatusEvent, RegionStatusRecord, RenewLeaseOutcome,
     ReplicaEndpoint, WorkerRecord, WorkerStatus, validate_region_id, validate_region_reason,
+    validate_tunnel_addr,
 };
 
 const CMD_JOIN: u8 = 1;
@@ -52,7 +53,9 @@ const REPLY_ERR_INVALID_REGION_TRANSITION: u8 = 6;
 /// Binary magic prefix for serialized membership snapshots (`"RVMS"`).
 pub const SNAPSHOT_MAGIC: [u8; 4] = *b"RVMS";
 /// Current membership snapshot schema version.
-pub const SNAPSHOT_VERSION: u16 = 1;
+///
+/// Version 2 carries `WorkerRecord::tunnel_addr`; version 1 is refused.
+pub const SNAPSHOT_VERSION: u16 = 2;
 
 /// Candidate worker lease identified by the leader's monotonic sweep as expired.
 ///
@@ -73,6 +76,7 @@ pub enum MembershipCommand {
         negotiated_protocol_version: u16,
         identity: String,
         listen_addr: String,
+        tunnel_addr: String,
         probe: HostProbe,
         locality: Locality,
         lease_duration_ms: u64,
@@ -143,6 +147,7 @@ impl MembershipCommand {
                 negotiated_protocol_version,
                 identity,
                 listen_addr,
+                tunnel_addr,
                 probe,
                 locality,
                 lease_duration_ms,
@@ -154,6 +159,7 @@ impl MembershipCommand {
                 put_u16(&mut out, *negotiated_protocol_version);
                 put_str(&mut out, identity, "cmd_join.identity")?;
                 put_str(&mut out, listen_addr, "cmd_join.listen_addr")?;
+                put_str(&mut out, tunnel_addr, "cmd_join.tunnel_addr")?;
                 put_host_probe(&mut out, probe);
                 put_locality(&mut out, locality)?;
                 put_u64(&mut out, *lease_duration_ms);
@@ -259,6 +265,7 @@ impl MembershipCommand {
                 let negotiated_protocol_version = cur.get_u16()?;
                 let identity = cur.get_str("cmd_join.identity")?;
                 let listen_addr = cur.get_str("cmd_join.listen_addr")?;
+                let tunnel_addr = cur.get_str("cmd_join.tunnel_addr")?;
                 let mut probe = cur.get_host_probe()?;
                 let locality = cur.get_locality()?;
                 let lease_duration_ms = cur.get_u64()?;
@@ -270,6 +277,7 @@ impl MembershipCommand {
                     negotiated_protocol_version,
                     identity,
                     listen_addr,
+                    tunnel_addr,
                     probe,
                     locality,
                     lease_duration_ms,
@@ -524,6 +532,7 @@ impl MembershipStateMachine {
                 negotiated_protocol_version,
                 identity,
                 listen_addr,
+                tunnel_addr,
                 probe,
                 locality,
                 lease_duration_ms,
@@ -536,6 +545,9 @@ impl MembershipStateMachine {
                     || fence_margin_ms >= lease_duration_ms
                 {
                     return encode_invalid_reply("invalid lease_duration_ms or fence_margin_ms");
+                }
+                if let Err(msg) = validate_tunnel_addr(&tunnel_addr) {
+                    return encode_invalid_reply(msg);
                 }
                 let worker_id = if !identity.is_empty() {
                     if let Some(&existing_wid) = self.identity_to_worker.get(&identity) {
@@ -559,6 +571,7 @@ impl MembershipStateMachine {
                     worker_id,
                     identity,
                     listen_addr,
+                    tunnel_addr,
                     probe,
                     locality,
                     lease_term,
@@ -1456,6 +1469,7 @@ mod tests {
             negotiated_protocol_version: 1,
             identity: "i-spot-001".into(),
             listen_addr: "10.0.1.10:9000".into(),
+            tunnel_addr: String::new(),
             probe: sample_probe(true),
             locality: Locality::new("us-east-1", "us-east-1a", "vpc-1"),
             lease_duration_ms: 30_000,
@@ -1478,6 +1492,7 @@ mod tests {
             negotiated_protocol_version: 1,
             identity: "i-ondemand-002".into(),
             listen_addr: "10.0.1.11:9000".into(),
+            tunnel_addr: String::new(),
             probe: sample_probe(false),
             locality: Locality::new("us-east-1", "us-east-1b", "vpc-1"),
             lease_duration_ms: 30_000,
@@ -1496,6 +1511,7 @@ mod tests {
             negotiated_protocol_version: 1,
             identity: "i-spot-001".into(),
             listen_addr: "10.0.1.10:9001".into(),
+            tunnel_addr: String::new(),
             probe: sample_probe(true),
             locality: Locality::new("us-east-1", "us-east-1a", "vpc-1"),
             lease_duration_ms: 30_000,
@@ -1542,6 +1558,7 @@ mod tests {
             negotiated_protocol_version: 1,
             identity: "w-1".into(),
             listen_addr: "127.0.0.1:10001".into(),
+            tunnel_addr: String::new(),
             probe: sample_probe(true),
             locality: Locality::new("us-west-2", "us-west-2a", "vpc-9"),
             lease_duration_ms: 500,
@@ -1638,6 +1655,7 @@ mod tests {
             negotiated_protocol_version: 1,
             identity: "w-snap".into(),
             listen_addr: "10.1.2.3:8080".into(),
+            tunnel_addr: "10.1.2.3:45000".into(),
             probe: sample_probe(false),
             locality: Locality::new("eu-central-1", "eu-central-1a", "vpc-eu"),
             lease_duration_ms: 20_000,
@@ -1709,6 +1727,7 @@ mod tests {
                 negotiated_protocol_version: 1,
                 identity: id.into(),
                 listen_addr: format!("10.0.0.{idx}:9000"),
+                tunnel_addr: String::new(),
                 probe: sample_probe(true),
                 locality: Locality::new("us-east-1", "us-east-1a", "vpc-1"),
                 lease_duration_ms: 30_000,
@@ -1725,6 +1744,7 @@ mod tests {
             negotiated_protocol_version: 1,
             identity: "w1".into(),
             listen_addr: "10.0.0.1:9000".into(),
+            tunnel_addr: String::new(),
             probe: sample_probe(true),
             locality: Locality::new("us-east-1", "us-east-1a", "vpc-1"),
             lease_duration_ms: 30_000,
@@ -1776,6 +1796,7 @@ mod tests {
             negotiated_protocol_version: 1,
             identity: "w3".into(),
             listen_addr: "10.0.0.3:9000".into(),
+            tunnel_addr: String::new(),
             probe: sample_probe(false),
             locality: Locality::new("us-east-1", "us-east-1a", "vpc-1"),
             lease_duration_ms: 30_000,
@@ -1859,6 +1880,7 @@ mod tests {
             negotiated_protocol_version: 1,
             identity: "w-fenced".into(),
             listen_addr: listen_addr.into(),
+            tunnel_addr: String::new(),
             probe: sample_probe(true),
             locality: Locality::new("us-east-1", "us-east-1a", "vpc-1"),
             lease_duration_ms: 30_000,
@@ -2278,6 +2300,7 @@ mod tests {
             negotiated_protocol_version: 1,
             identity: "w-legacy".into(),
             listen_addr: "10.0.0.1:9000".into(),
+            tunnel_addr: String::new(),
             probe: sample_probe(false),
             locality: Locality::new("us-east-1", "us-east-1a", "vpc-1"),
             lease_duration_ms: 30_000,
@@ -2374,6 +2397,7 @@ mod tests {
             negotiated_protocol_version: 3,
             identity: "w-cpu".into(),
             listen_addr: "10.0.0.1:9000".into(),
+            tunnel_addr: String::new(),
             probe: sample_probe(false),
             locality: Locality::new("us-west-2", "usw2-az1", "vpc-1"),
             lease_duration_ms: 15_000,
@@ -2393,6 +2417,7 @@ mod tests {
             negotiated_protocol_version: 3,
             identity: "w-gpu".into(),
             listen_addr: "10.0.0.2:9000".into(),
+            tunnel_addr: String::new(),
             probe: gpu_probe,
             locality: Locality::new("us-west-2", "usw2-az1", "vpc-1"),
             lease_duration_ms: 15_000,
@@ -2477,6 +2502,107 @@ mod tests {
                 .probe
                 .gpu_classes
                 .is_empty()
+        );
+    }
+
+    #[test]
+    fn tunnel_addr_validation_snapshot_and_v1_snapshot_refusal() {
+        let mut sm = MembershipStateMachine::default();
+
+        // Invalid tunnel_addr values are refused with messages naming `tunnel_addr`.
+        let mut next_log_idx = 1u64;
+        for bad in [
+            "not-an-addr",
+            "localhost:45000",
+            "10.0.0.1",
+            "0.0.0.0:45000",
+            "[::]:45000",
+            "[::ffff:0.0.0.0]:45000",
+            "10.0.0.1:0",
+            "[fd00::1]:0",
+        ] {
+            let cmd = MembershipCommand::Join {
+                negotiated_protocol_version: 3,
+                identity: "w-bad".into(),
+                listen_addr: "10.0.0.1:9000".into(),
+                tunnel_addr: bad.into(),
+                probe: sample_probe(false),
+                locality: Locality::new("us-east-1", "us-east-1a", "vpc-1"),
+                lease_duration_ms: 30_000,
+                fence_margin_ms: 5_000,
+                tunnel_key: [0x11; 32],
+                telemetry_interval_ms: 5_000,
+            };
+            let log_idx = next_log_idx;
+            next_log_idx += 1;
+            let reply = sm.apply(log_idx, LeaderTerm(1), &cmd.encode().unwrap());
+            let err = decode_join_reply(log_idx, LeaderTerm(1), &reply)
+                .expect_err("invalid tunnel_addr must be refused");
+            match err {
+                MembershipError::InvalidRequest(msg) => {
+                    assert!(
+                        msg.contains("tunnel_addr"),
+                        "error for {bad:?} must name tunnel_addr, got {msg:?}"
+                    );
+                }
+                other => panic!("expected InvalidRequest for {bad:?}, got {other:?}"),
+            }
+            assert_eq!(sm.worker_count(), 0);
+        }
+
+        // Valid IPv4, IPv6, and empty tunnel_addr join and survive snapshot round-trip.
+        for (idx, (id, addr)) in [
+            ("w-v4", "10.0.0.7:45000"),
+            ("w-v6", "[fd00::7]:45000"),
+            ("w-none", ""),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let cmd = MembershipCommand::Join {
+                negotiated_protocol_version: 3,
+                identity: id.into(),
+                listen_addr: format!("10.0.0.{}:9000", idx + 1),
+                tunnel_addr: addr.into(),
+                probe: sample_probe(false),
+                locality: Locality::new("us-east-1", "us-east-1a", "vpc-1"),
+                lease_duration_ms: 30_000,
+                fence_margin_ms: 5_000,
+                tunnel_key: [0x22; 32],
+                telemetry_interval_ms: 5_000,
+            };
+            let log_idx = next_log_idx;
+            next_log_idx += 1;
+            let reply = sm.apply(log_idx, LeaderTerm(1), &cmd.encode().unwrap());
+            let out = decode_join_reply(log_idx, LeaderTerm(1), &reply).unwrap();
+            assert_eq!(out.record.tunnel_addr, addr);
+        }
+
+        let snap = sm.encode_snapshot().unwrap();
+        let mut restored = MembershipStateMachine::default();
+        restored.restore_snapshot(&snap).unwrap();
+        assert_eq!(
+            restored.get_worker(1).unwrap().tunnel_addr,
+            "10.0.0.7:45000"
+        );
+        assert_eq!(
+            restored.get_worker(2).unwrap().tunnel_addr,
+            "[fd00::7]:45000"
+        );
+        assert_eq!(restored.get_worker(3).unwrap().tunnel_addr, "");
+
+        // v1 RVMS snapshots are refused now that SNAPSHOT_VERSION = 2.
+        let mut v1_snap = snap;
+        let body_len = v1_snap.len() - 4;
+        v1_snap[4..6].copy_from_slice(&1u16.to_le_bytes());
+        let crc = crc32(&v1_snap[..body_len]);
+        v1_snap[body_len..].copy_from_slice(&crc.to_le_bytes());
+        let err = restored
+            .restore_snapshot(&v1_snap)
+            .expect_err("v1 RVMS snapshot must be refused");
+        assert!(
+            err.contains("unsupported membership snapshot version: 1"),
+            "expected unsupported version 1 error, got {err:?}"
         );
     }
 }

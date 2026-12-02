@@ -354,6 +354,8 @@ impl BareRaftStack {
             },
             deadline_unix_ms: 4_000_000_000_000,
             tenant_id: 0,
+            environment_id: 0,
+            mesh_ids: [0; 4],
         }
     }
 

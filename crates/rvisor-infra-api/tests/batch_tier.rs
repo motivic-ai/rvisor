@@ -110,8 +110,7 @@ fn create(addr: SocketAddr, extra: &[(&str, &str)], body: &str) -> Resp {
 
 fn job_id(body: &str) -> JobId {
     let s = json_str(body, "job_id").expect("job_id");
-    let (sh, sq) = s.split_once(':').unwrap();
-    JobId::new(sh.parse().unwrap(), sq.parse().unwrap())
+    s.parse::<JobId>().expect("job id text")
 }
 
 #[test]
@@ -168,13 +167,7 @@ fn batch_converts_within_ms_once_and_a_retry_keeps_the_deadline() {
     );
     assert!(!log.query_job(JobId::new(id.shard, id.sequence + 1)).found);
 
-    let get = http(
-        addr,
-        "GET",
-        &format!("/v1/sandboxes/{}:{}", id.shard, id.sequence),
-        &[ACCEPT],
-        "",
-    );
+    let get = http(addr, "GET", &format!("/v1/sandboxes/{}", id), &[ACCEPT], "");
     assert_eq!(get.status, 200, "{}", get.body);
     assert_eq!(json_str(&get.body, "tier").as_deref(), Some("batch"));
     assert_eq!(
