@@ -10,13 +10,20 @@ const LIMIT: Duration = Duration::from_secs(5);
 struct Machine {
     calls: Vec<u64>,
     stopped: Option<u64>,
+    stop_at_noop: Option<u64>,
 }
 
 impl StateMachine for Machine {
     fn apply(&mut self, index: u64, _: LeaderTerm, payload: &[u8]) -> Vec<u8> {
         self.calls.push(index);
-        self.stopped = payload.first().map(|&n| u64::from(n));
+        if let Some(&n) = payload.first() {
+            self.stopped = Some(u64::from(n));
+        }
         Vec::new()
+    }
+
+    fn on_leader_noop(&mut self, _: LeaderTerm) {
+        self.stopped = self.stopped.or(self.stop_at_noop);
     }
 
     fn stopped_at(&self) -> Option<u64> {
@@ -245,6 +252,73 @@ fn raft_stop_removed_peer_transport() {
             "same_batch={same_batch}, readded={readded}"
         );
     }
+}
+
+#[test]
+fn raft_stop_keeps_a_voter_an_older_committed_configuration_lacks() {
+    let mut group = Group::new();
+    group.pass([append(0, vec![entry(1, EntryKind::Normal, vec![1])], 1)]);
+    let peers = [3, 4].map(|_| TcpListener::bind("127.0.0.1:0").unwrap());
+    let learner = |cfg: &ClusterConfig, node_id: NodeId| {
+        let addr = peers[node_id as usize - 3].local_addr().unwrap();
+        cfg.apply_change(&ConfChange::AddLearner { node_id, addr })
+            .unwrap()
+    };
+    let with_3 = learner(group.actor.core.config(), 3);
+    let with_4 = learner(&with_3, 4);
+    let voter_4 = with_4
+        .apply_change(&ConfChange::PromoteLearner { node_id: 4 })
+        .unwrap();
+    let without_4 = voter_4
+        .apply_change(&ConfChange::RemoveVoter { node_id: 4 })
+        .unwrap();
+    // One pass of four frames: three configurations commit, and the removal of voter 4 is
+    // appended only.
+    let frames = [with_3, with_4, voter_4, without_4]
+        .iter()
+        .zip(2..)
+        .map(|(cfg, index)| {
+            let change = entry(index, EntryKind::ConfChange, cfg.encode());
+            append(index - 1, vec![change], if index == 5 { 4 } else { 1 })
+        })
+        .collect::<Vec<_>>();
+    group.pass(frames);
+    assert_eq!(group.node.commit_index(), 4);
+    assert_eq!(group.node.applied_index(), 0);
+    let registered = group.actor.transport.registered_peer_ids();
+    assert!(registered.contains(&4), "{registered:?}");
+    group.pass([append(5, vec![], 5)]);
+    let registered = group.actor.transport.registered_peer_ids();
+    assert!(!registered.contains(&4), "{registered:?}");
+    assert!(registered.contains(&3), "{registered:?}");
+}
+
+#[test]
+fn raft_stop_begins_only_in_apply() {
+    let mut group = Group::new();
+    group.actor.sm.stop_at_noop = Some(1);
+    group.pass([append(
+        0,
+        vec![
+            entry(1, EntryKind::Noop, vec![]),
+            entry(2, EntryKind::Normal, vec![]),
+        ],
+        1,
+    )]);
+    // The no-op hook is given no index to report, so the node does not ask after it.
+    assert_eq!(group.actor.sm.stopped_at(), Some(1));
+    assert_eq!(group.node.stopped_at(), None);
+    assert_eq!(group.node.applied_index(), 1);
+    assert_eq!(group.actor.fatal_error, None);
+    group.pass([append(2, vec![], 2)]);
+    assert_eq!(group.actor.sm.calls, [2]);
+    assert_eq!(
+        group.actor.fatal_error,
+        Some(RaftError::StateMachine(
+            "stopped_at reported 1 after entry 2".into()
+        ))
+    );
+    assert_eq!(group.node.applied_index(), 1);
 }
 
 #[test]

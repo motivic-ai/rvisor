@@ -43,7 +43,7 @@ pub trait StateMachine: Send + 'static {
 
     /// The first entry this machine could not apply. It applies nothing from that index
     /// onward until a covering snapshot restores a usable state. The index must be nonzero.
-    /// The first `Some(n)` after `apply` or `on_leader_noop` must name the entry just handed over.
+    /// A stop begins only in `apply`: the first `Some(n)` must follow the `apply` of entry `n`.
     fn stopped_at(&self) -> Option<u64> {
         None
     }
@@ -1831,11 +1831,11 @@ impl<S: StateMachine> RaftActor<S> {
                         for entry in entries {
                             let response = match entry.kind {
                                 EntryKind::Normal => {
-                                    Some(self.sm.apply(entry.index, entry.term, &entry.payload))
+                                    self.sm.apply(entry.index, entry.term, &entry.payload)
                                 }
                                 EntryKind::Noop => {
                                     self.sm.on_leader_noop(entry.term);
-                                    None
+                                    continue;
                                 }
                                 EntryKind::ConfChange => {
                                     if let Ok(committed_cfg) = ClusterConfig::decode(&entry.payload)
@@ -1870,9 +1870,7 @@ impl<S: StateMachine> RaftActor<S> {
                                 }
                                 break;
                             }
-                            if let Some(response) = response
-                                && let Some(waiter) = self.batch_waiters.remove(&entry.index)
-                            {
+                            if let Some(waiter) = self.batch_waiters.remove(&entry.index) {
                                 let mut guard =
                                     waiter.shared.lock().unwrap_or_else(|e| e.into_inner());
                                 if guard.term == entry.term {
@@ -1965,13 +1963,14 @@ impl<S: StateMachine> RaftActor<S> {
                 .transport_commit_index
                 .max(self.core.applied_index())
                 .max(self.core.snapshot_index());
-            for previous in through..self.core.commit_index() {
-                if let Some(entry) = self.core.entry_at(previous + 1)
-                    && entry.kind == EntryKind::ConfChange
-                    && let Ok(cfg) = ClusterConfig::decode(&entry.payload)
-                {
-                    self.unregister_removed_peers(&cfg);
-                }
+            // Only the newest: an older one may lack a peer that a later committed one added.
+            let newest = (through + 1..=self.core.commit_index())
+                .rev()
+                .filter_map(|index| self.core.entry_at(index))
+                .find(|entry| entry.kind == EntryKind::ConfChange)
+                .and_then(|entry| ClusterConfig::decode(&entry.payload).ok());
+            if let Some(cfg) = newest {
+                self.unregister_removed_peers(&cfg);
             }
         }
         self.transport_commit_index = self.core.commit_index();
