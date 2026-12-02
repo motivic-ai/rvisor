@@ -4379,3 +4379,282 @@ fn record_manifest_owner_after_exit_records_ownership_without_moving_last_snapsh
     assert_eq!(entry.last_snapshot, Some(m2.digest));
     assert_eq!(entry.last_snapshot_incarnation, 1);
 }
+
+#[test]
+fn repeat_exit_with_unusable_result_deduplicates_without_wal_write() {
+    let tmp = TempDir::new("rvisor-log-repeat-unusable-result");
+    let shard = 6u16;
+    let term = LeaderTerm(1);
+    let mut log = ShardLog::open(&tmp.0, shard, term).unwrap();
+
+    let job_id = log
+        .append_create(term, make_image_build_create([0xE1; 16], 50_000), 1_000)
+        .unwrap()
+        .job_id;
+    log.append_placement(
+        term,
+        PlacementRecord::assigned(job_id, 10, Attempt(1), PlacementEpoch(1), 1, 100),
+    )
+    .unwrap();
+
+    let killed = ExitRecord {
+        record_version: RECORD_VERSION,
+        job_id,
+        worker_id: 10,
+        epoch: PlacementEpoch(1),
+        attempt: Attempt(1),
+        exit_code: -9,
+        reason: ExitReason::Killed,
+        exited_at_unix_ms: 1_500,
+    };
+    assert!(matches!(
+        log.append_exit_with_result(term, killed, None).unwrap(),
+        ExitOutcome::Recorded { .. }
+    ));
+    log.sync().unwrap();
+
+    let idx_after_killed = log.log_index();
+    let wal_len_after_killed = std::fs::metadata(tmp.0.join("wal.log")).unwrap().len();
+
+    let wrong_class = BlobId::new(
+        BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Data),
+        [0xE2; 32],
+    );
+    let zero_digest = BlobId::new(
+        BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
+        [0u8; 32],
+    );
+
+    for (label, bad_result) in [("wrong class", wrong_class), ("zero digest", zero_digest)] {
+        let repeat = ExitRecord {
+            reason: ExitReason::Exited,
+            exit_code: 0,
+            exited_at_unix_ms: 1_600,
+            ..killed
+        };
+        assert_eq!(
+            log.append_exit_with_result(term, repeat, Some(bad_result))
+                .unwrap_or_else(|e| panic!("repeat with {label} must deduplicate, got {e:?}")),
+            ExitOutcome::Deduplicated {
+                record: killed,
+                exit_count: 1,
+            },
+            "repeat with {label}"
+        );
+    }
+
+    log.sync().unwrap();
+    assert_eq!(log.log_index(), idx_after_killed);
+    assert_eq!(
+        std::fs::metadata(tmp.0.join("wal.log")).unwrap().len(),
+        wal_len_after_killed,
+        "deduplicated repeats must not append to the WAL"
+    );
+    let entry = log.job(job_id).unwrap();
+    assert_eq!(entry.state, JobState::Exited);
+    assert_eq!(entry.last_exit, Some(killed));
+    assert_eq!(entry.result, None);
+
+    drop(log);
+    let reopened = ShardLog::open(&tmp.0, shard, term).unwrap();
+    assert_eq!(reopened.log_index(), idx_after_killed);
+    let entry = reopened.job(job_id).unwrap();
+    assert_eq!(entry.state, JobState::Exited);
+    assert_eq!(entry.last_exit, Some(killed));
+    assert_eq!(entry.result, None);
+}
+
+#[test]
+fn terminal_exit_cancelling_stop_refuses_unusable_result_without_wal_write() {
+    let tmp = TempDir::new("rvisor-log-stop-cancel-bad-result");
+    let shard = 6u16;
+    let term = LeaderTerm(1);
+    let mut log = ShardLog::open(&tmp.0, shard, term).unwrap();
+
+    let idx_tag = BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index);
+    let m2 = BlobId::new(idx_tag, [0xE3; 32]);
+    let r1 = BlobId::new(idx_tag, [0xE4; 32]);
+    let wrong_class = BlobId::new(
+        BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Data),
+        [0xE5; 32],
+    );
+    let zero_digest = BlobId::new(idx_tag, [0u8; 32]);
+
+    // 1. Sandbox stopped with Moved + M2; cancelling Killed exit with a result must be refused.
+    let sb = log
+        .append_create(term, make_create([0xE6; 16], 50_000), 1_000)
+        .unwrap()
+        .job_id;
+    log.append_placement(
+        term,
+        PlacementRecord::assigned(sb, 10, Attempt(1), PlacementEpoch(1), 1, 100),
+    )
+    .unwrap();
+    let sb_stop = ExitRecord {
+        record_version: RECORD_VERSION,
+        job_id: sb,
+        worker_id: 10,
+        epoch: PlacementEpoch(1),
+        attempt: Attempt(1),
+        exit_code: 0,
+        reason: ExitReason::Moved,
+        exited_at_unix_ms: 1_500,
+    };
+    log.append_exit_with_result(term, sb_stop, Some(m2))
+        .unwrap();
+    log.sync().unwrap();
+    let idx_sb = log.log_index();
+    let wal_len_sb = std::fs::metadata(tmp.0.join("wal.log")).unwrap().len();
+
+    let sb_cancel = ExitRecord {
+        reason: ExitReason::Killed,
+        exit_code: -9,
+        exited_at_unix_ms: 1_600,
+        ..sb_stop
+    };
+    assert!(matches!(
+        log.append_exit_with_result(term, sb_cancel, Some(m2)),
+        Err(LogError::UnexpectedExitResult {
+            job_id,
+            kind: JobKind::Sandbox,
+            reason: ExitReason::Killed,
+        }) if job_id == sb
+    ));
+    assert!(matches!(
+        log.append_exit_with_result(term, sb_cancel, Some(wrong_class)),
+        Err(LogError::Wire(WireError::InvalidField(_)))
+    ));
+    log.sync().unwrap();
+    assert_eq!(log.log_index(), idx_sb);
+    assert_eq!(
+        std::fs::metadata(tmp.0.join("wal.log")).unwrap().len(),
+        wal_len_sb
+    );
+    let sb_entry = log.job(sb).unwrap();
+    assert_eq!(sb_entry.last_exit, Some(sb_stop));
+    assert_eq!(sb_entry.last_snapshot, Some(m2.digest));
+
+    // 2. ImageBuild stopped with Moved + R1; cancelling Exited exit with bad blob must be refused.
+    let ib = log
+        .append_create(term, make_image_build_create([0xE7; 16], 50_000), 1_700)
+        .unwrap()
+        .job_id;
+    log.append_placement(
+        term,
+        PlacementRecord::assigned(ib, 10, Attempt(1), PlacementEpoch(1), 1, 100),
+    )
+    .unwrap();
+    let ib_stop = ExitRecord {
+        job_id: ib,
+        ..sb_stop
+    };
+    log.append_exit_with_result(term, ib_stop, Some(r1))
+        .unwrap();
+    log.sync().unwrap();
+    let idx_ib = log.log_index();
+    let wal_len_ib = std::fs::metadata(tmp.0.join("wal.log")).unwrap().len();
+
+    let ib_cancel = ExitRecord {
+        reason: ExitReason::Exited,
+        exit_code: 0,
+        exited_at_unix_ms: 1_800,
+        ..ib_stop
+    };
+    assert!(matches!(
+        log.append_exit_with_result(term, ib_cancel, Some(wrong_class)),
+        Err(LogError::Wire(WireError::InvalidField(_)))
+    ));
+    assert!(matches!(
+        log.append_exit_with_result(term, ib_cancel, Some(zero_digest)),
+        Err(LogError::Wire(WireError::InvalidField(_)))
+    ));
+    log.sync().unwrap();
+    assert_eq!(log.log_index(), idx_ib);
+    assert_eq!(
+        std::fs::metadata(tmp.0.join("wal.log")).unwrap().len(),
+        wal_len_ib
+    );
+    let ib_entry = log.job(ib).unwrap();
+    assert_eq!(ib_entry.last_exit, Some(ib_stop));
+    assert_eq!(ib_entry.result, Some(r1));
+}
+
+#[test]
+fn from_snapshot_rejects_unexpected_result_on_exited_sandbox() {
+    let shard = 2u16;
+    let term = LeaderTerm(1);
+    let jid = JobId::new(shard, 1);
+    let valid_blob = BlobId::new(
+        BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
+        [0x65; 32],
+    );
+
+    let build_exited_snap = |req: JobCreateRequest, reason: ExitReason| -> Vec<u8> {
+        let exit_rec = ExitRecord {
+            record_version: RECORD_VERSION,
+            job_id: jid,
+            worker_id: 10,
+            epoch: PlacementEpoch(1),
+            attempt: Attempt(1),
+            exit_code: if reason == ExitReason::Killed { -9 } else { 0 },
+            reason,
+            exited_at_unix_ms: 2_000,
+        };
+        let mut p = Vec::new();
+        p.extend_from_slice(&shard.to_le_bytes());
+        p.extend_from_slice(&0u16.to_le_bytes());
+        p.extend_from_slice(&1u64.to_le_bytes()); // leader_term
+        p.extend_from_slice(&2u64.to_le_bytes()); // next_sequence
+        p.extend_from_slice(&3u64.to_le_bytes()); // log_index
+        p.extend_from_slice(&0u64.to_le_bytes()); // dedup entries
+        p.extend_from_slice(&1u64.to_le_bytes()); // jobs
+        p.extend_from_slice(&jid.to_le_bytes());
+        p.push(JobState::Exited as u8);
+        p.push(0x04 | 0x10); // last_exit + result
+        p.extend_from_slice(&2u64.to_le_bytes()); // next_epoch
+        p.extend_from_slice(&1u64.to_le_bytes()); // exit_count
+        p.extend_from_slice(&1u64.to_le_bytes()); // total_exits
+        p.extend_from_slice(&1u64.to_le_bytes()); // incarnation
+        p.extend_from_slice(&1u64.to_le_bytes()); // created_log_index
+        p.extend_from_slice(&3u64.to_le_bytes()); // updated_log_index
+        p.extend_from_slice(&req.encode().unwrap());
+        p.extend_from_slice(&exit_rec.encode().unwrap());
+        p.extend_from_slice(&valid_blob.to_bytes());
+        build_snapshot(&p)
+    };
+
+    for reason in [ExitReason::Exited, ExitReason::Killed] {
+        let snap = build_exited_snap(make_create([0x66; 16], 10_000), reason);
+        match ShardLog::from_snapshot(&snap) {
+            Err(LogError::Corruption(msg)) => {
+                assert!(
+                    msg.contains("invalid result blob in snapshot")
+                        && msg.contains("unexpected exit result"),
+                    "{reason:?}: unexpected corruption message: {msg}"
+                );
+            }
+            Err(other) => {
+                panic!("expected Corruption for sandbox {reason:?} with result, got Err({other:?})")
+            }
+            Ok(_) => panic!("expected Corruption for sandbox {reason:?} with result, got Ok"),
+        }
+
+        let tmp = TempDir::new("rvisor-log-snap-unexpected-sandbox-result");
+        std::fs::write(tmp.0.join("snapshot.bin"), &snap).unwrap();
+        assert!(
+            matches!(
+                ShardLog::open(&tmp.0, shard, term),
+                Err(LogError::Corruption(_))
+            ),
+            "{reason:?}: ShardLog::open must reject corrupt snapshot"
+        );
+    }
+
+    // Control: the same syntactically valid blob is still accepted on an exited ImageBuild.
+    let valid_ib_snap = build_exited_snap(
+        make_image_build_create([0x67; 16], 10_000),
+        ExitReason::Exited,
+    );
+    let loaded = ShardLog::from_snapshot(&valid_ib_snap).expect("valid image-build snapshot");
+    assert_eq!(loaded.job(jid).unwrap().result, Some(valid_blob));
+}

@@ -2266,3 +2266,93 @@ fn cluster_last_snapshot_incarnation_replicates_to_followers_and_survives_snapsh
         );
     }
 }
+
+#[test]
+fn cluster_repeat_exit_with_unusable_result_deduplicates_without_state_change() {
+    let cluster = ShardCluster::start_3node("repeat-exit-unusable", 5, WalDurability::Fdatasync);
+    let leader = cluster
+        .wait_for_leader(Duration::from_secs(5), None)
+        .expect("leader");
+    let now_ms = now_unix_ms();
+
+    let mut req = make_request(5, 1, now_ms + 120_000, 0xD1);
+    req.kind = JobKind::ImageBuild;
+    let res = leader.append_creates(now_ms, vec![req]).expect("create");
+    assert_eq!(res.created_count, 1);
+    let job_id = JobId::new(5, 1);
+
+    leader
+        .append_placement(PlacementRecord::assigned(
+            job_id,
+            101,
+            Attempt(1),
+            PlacementEpoch(1),
+            1,
+            100,
+        ))
+        .expect("place");
+
+    let killed = ExitRecord {
+        record_version: RECORD_VERSION,
+        job_id,
+        reason: ExitReason::Killed,
+        worker_id: 101,
+        epoch: PlacementEpoch(1),
+        attempt: Attempt(1),
+        exit_code: -9,
+        exited_at_unix_ms: now_ms + 10,
+    };
+    assert!(matches!(
+        leader
+            .append_exit_with_result(killed, None)
+            .expect("record killed"),
+        ExitOutcome::Recorded { .. }
+    ));
+
+    let idx_after_killed = leader.commit_index();
+    cluster.wait_all_applied(&[1, 2, 3], idx_after_killed, Duration::from_secs(5));
+    let log_index_before = leader.snapshot_state().expect("snap").log_index();
+
+    let wrong_class = BlobId::new(
+        BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Data),
+        [0xD2; 32],
+    );
+    let zero_digest = BlobId::new(
+        BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
+        [0u8; 32],
+    );
+
+    for (label, bad_result) in [("wrong class", wrong_class), ("zero digest", zero_digest)] {
+        let repeat = ExitRecord {
+            reason: ExitReason::Exited,
+            exit_code: 0,
+            exited_at_unix_ms: now_ms + 20,
+            ..killed
+        };
+        assert_eq!(
+            leader
+                .append_exit_with_result(repeat, Some(bad_result))
+                .unwrap_or_else(|e| panic!("raft repeat with {label} must deduplicate: {e:?}")),
+            ExitOutcome::Deduplicated {
+                record: killed,
+                exit_count: 1,
+            },
+            "raft repeat with {label}"
+        );
+    }
+
+    let target_idx = leader.commit_index();
+    cluster.wait_all_applied(&[1, 2, 3], target_idx, Duration::from_secs(5));
+    for id in [1u64, 2, 3] {
+        let sm = cluster.nodes[&id].snapshot_state().expect("node snapshot");
+        assert_eq!(
+            sm.log_index(),
+            log_index_before,
+            "node {id}: deduplicated repeats must not advance shard log_index"
+        );
+        let entry = sm.job(job_id).expect("job replicated");
+        assert_eq!(entry.state, JobState::Exited);
+        assert_eq!(entry.last_exit, Some(killed));
+        assert_eq!(entry.result, None);
+    }
+}

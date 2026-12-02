@@ -24,7 +24,7 @@ use crate::error::LogError;
 use crate::log::{
     CURRENT_SHARD_SM_VERSION, CompactionStats, ExitOutcome, JobEntry, LiveJobRoot,
     PlacementOutcome, SHARD_SM_VERSION_V1, SHARD_SM_VERSION_V2, ShardCapabilities, ShardLog,
-    ShardStateMachineVersion, validate_exit_result,
+    ShardStateMachineVersion,
 };
 use crate::raft::core::RaftError;
 use crate::raft::node::{BoundRaftNode, RaftConfig, RaftNode, ReplicatedLog, StateMachine};
@@ -1316,16 +1316,14 @@ impl ReplicatedShardLog {
         record: ExitRecord,
         result: Option<BlobId>,
     ) -> Result<ExitOutcome, RaftError> {
-        if let Err(err) = validate_exit_result(result) {
-            return Err(RaftError::StateMachine(err.to_string()));
-        }
         if record.reason == ExitReason::Moved {
             let eff = self.ensure_effective_version_activated()?;
             if eff < SHARD_SM_VERSION_V2 {
                 return self
                     .node
                     .linearizable_query(move |sm| {
-                        sm.shard_log().validate_non_terminal_moved_exit(record)
+                        sm.shard_log()
+                            .validate_non_terminal_moved_exit(record, result)
                     })?
                     .map_err(|e| RaftError::StateMachine(e.to_string()));
             }

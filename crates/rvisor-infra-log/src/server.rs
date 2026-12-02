@@ -4097,4 +4097,153 @@ mod group_commit_tests {
         });
         run_stop_manifest_post_wal_panic_case("panic-stop-sync-apply", false, Some(hook));
     }
+
+    #[test]
+    fn same_batch_repeat_exit_with_unusable_result_deduplicates_without_wal_write() {
+        let dir = TempWalDir::new("repeat-exit-unusable-result");
+        let shared = SharedShardLog::new(open_durable_shard_log(&dir));
+
+        let mut req = make_create(1);
+        req.kind = JobKind::ImageBuild;
+        req.manifest_digest = [0u8; 32];
+        req.spec_digest = [0x42; 32];
+        let job_id = shared
+            .append_create(Some(LeaderTerm(1)), req, 100)
+            .expect("seed image build")
+            .job_id;
+        shared
+            .append_placement(
+                LeaderTerm(1),
+                PlacementRecord::assigned(job_id, 7, Attempt(1), PlacementEpoch(1), 1, 1),
+            )
+            .expect("seed placement");
+
+        let killed = ExitRecord {
+            record_version: RECORD_VERSION,
+            job_id,
+            reason: ExitReason::Killed,
+            worker_id: 7,
+            epoch: PlacementEpoch(1),
+            attempt: Attempt(1),
+            exit_code: -9,
+            exited_at_unix_ms: 210,
+        };
+        assert!(matches!(
+            shared
+                .append_exit_with_result(LeaderTerm(1), killed, None)
+                .expect("record killed"),
+            ExitOutcome::Recorded {
+                exit_count: 1,
+                log_index: 3,
+                ..
+            }
+        ));
+
+        let wrong_class = BlobId::new(
+            BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Data),
+            [0x33; 32],
+        );
+        let zero_digest = BlobId::new(
+            BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
+            [0u8; 32],
+        );
+        let repeat_1 = ExitRecord {
+            reason: ExitReason::Exited,
+            exit_code: 0,
+            exited_at_unix_ms: 211,
+            ..killed
+        };
+        let repeat_2 = ExitRecord {
+            exited_at_unix_ms: 212,
+            ..repeat_1
+        };
+
+        let enter = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let enter_hook = Arc::clone(&enter);
+        let release_hook = Arc::clone(&release);
+        let sync_calls = Arc::new(AtomicUsize::new(0));
+        let sync_calls_hook = Arc::clone(&sync_calls);
+
+        shared.set_wal_sync_hook(Some(Arc::new(move || {
+            if sync_calls_hook.fetch_add(1, Ordering::SeqCst) == 0 {
+                enter_hook.wait();
+                release_hook.wait();
+            }
+            Ok(())
+        })));
+
+        let leader_log = shared.clone();
+        let leader = std::thread::spawn(move || {
+            leader_log
+                .append_create(Some(LeaderTerm(1)), make_create(10), 200)
+                .expect("leader create")
+        });
+        enter.wait();
+
+        let r1_log = shared.clone();
+        let r1_handle = std::thread::spawn(move || {
+            r1_log
+                .append_exit_with_result(LeaderTerm(1), repeat_1, Some(wrong_class))
+                .expect("staged wrong-class repeat must deduplicate")
+        });
+        shared.wait_for_queued_writes(1);
+
+        let r2_log = shared.clone();
+        let r2_handle = std::thread::spawn(move || {
+            r2_log
+                .append_exit_with_result(LeaderTerm(1), repeat_2, Some(zero_digest))
+                .expect("staged zero-digest repeat must deduplicate")
+        });
+        shared.wait_for_queued_writes(2);
+
+        let c_log = shared.clone();
+        let c_handle = std::thread::spawn(move || {
+            c_log
+                .append_create(Some(LeaderTerm(1)), make_create(11), 220)
+                .expect("batched create")
+        });
+        shared.wait_for_queued_writes(3);
+
+        release.wait();
+
+        let _ = leader.join().expect("leader join");
+        let out_1 = r1_handle.join().expect("r1 join");
+        let out_2 = r2_handle.join().expect("r2 join");
+        let c_out = c_handle.join().expect("c join");
+
+        assert_eq!(sync_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            out_1,
+            ExitOutcome::Deduplicated {
+                record: killed,
+                exit_count: 1,
+            }
+        );
+        assert_eq!(
+            out_2,
+            ExitOutcome::Deduplicated {
+                record: killed,
+                exit_count: 1,
+            }
+        );
+        // Only leader create (4) and batched create (5) advanced log_index.
+        assert_eq!(c_out.log_index, 5);
+        assert_eq!(shared.ping(), (0, LeaderTerm(1), 5));
+
+        let q = shared.query_job(job_id);
+        assert_eq!(q.state, JobState::Exited);
+        assert_eq!(q.exit, Some(killed));
+        assert_eq!(q.result, None);
+
+        drop(shared);
+        assert_eq!(
+            count_wal_exit_records(&dir),
+            1,
+            "staged repeats with unusable results must not write new exit records to the WAL"
+        );
+        let reopened = SharedShardLog::new(open_durable_shard_log(&dir));
+        assert_eq!(reopened.ping(), (0, LeaderTerm(1), 5));
+        assert_eq!(reopened.query_job(job_id), q);
+    }
 }
