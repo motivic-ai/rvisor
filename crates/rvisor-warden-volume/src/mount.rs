@@ -1230,7 +1230,8 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
     /// A stale-epoch response counts as released. Stops at the first transport-wide failure and
     /// reports it; on other failures, continues releasing remaining idle leases and reports the
     /// first error. Any unconfirmed release remains recorded in `pending_releases` and is retried
-    /// on subsequent calls, recall polls, or acquires.
+    /// on subsequent calls, recall polls, or acquires. A lease left alone because an acquire or a
+    /// recall is in flight for it is not an error.
     pub fn release_idle_leases(&self) -> Result<(), VolumeClientError> {
         // Drop buffered dirty pages of unlinked inodes that already have no handle and no mapping.
         {
@@ -1470,10 +1471,6 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
                 remaining_dir_ops,
                 discarded_during_sync,
             ));
-        }
-
-        if transport_failed && let Some(err) = first_err {
-            return Err(err);
         }
 
         if self.config.fsync_mode == VolumeFsyncMode::RemoteDurable {

@@ -13526,6 +13526,82 @@ fn stop_unreachable_service_stops_after_one_attempt_and_recovers() {
 }
 
 #[test]
+fn sync_mount_succeeds_when_only_a_recall_is_unhandled_and_service_is_unreachable() {
+    let srv = MockVolumeServer::new(469);
+    let blobs = MockBlobStore::new();
+    let transport_a = FaultHookTransport::new(Arc::clone(&srv));
+
+    let mount_a = SharedVolumeMount::mount(
+        MountConfig::new(469, JobId::new(1, 1), PlacementEpoch(1)).with_max_reconnect_retries(0),
+        Arc::clone(&transport_a),
+        Arc::clone(&blobs),
+        Arc::clone(&blobs),
+    )
+    .unwrap();
+
+    // A clean file lease (nothing written) with a recall for it already received.
+    let f = mount_a
+        .create(ROOT_INODE, "clean_recalled.txt", 0o644, 0, 0)
+        .unwrap();
+    let h = mount_a.open(f.inode, OpenFlags::EXCLUSIVE_WRITE).unwrap();
+    let (_, epoch) = mount_a.file_lease(f.inode).unwrap();
+    transport_a
+        .state
+        .lock()
+        .unwrap()
+        .pushed_recalls
+        .push(RecallNotice::FileRecall {
+            volume_id: 469,
+            inode: f.inode,
+            epoch,
+            reason: RecallReason::ExclusiveConflict,
+        });
+
+    let unreachable = Arc::new(AtomicBool::new(true));
+    let attempts: Arc<Mutex<Vec<VolumeRequest>>> = Arc::new(Mutex::new(Vec::new()));
+    let unreachable_hook = Arc::clone(&unreachable);
+    let attempts_hook = Arc::clone(&attempts);
+    transport_a.state.lock().unwrap().fault_decider = Some(Box::new(move |req| {
+        if unreachable_hook.load(Ordering::Acquire) {
+            attempts_hook.lock().unwrap().push(req.clone());
+            return Some((
+                FaultMode::BeforeApply,
+                VolumeClientError::Disconnected("service unreachable".into()),
+            ));
+        }
+        None
+    }));
+
+    // Nothing is unpublished, so a sync has nothing to report, whatever happened to the recall.
+    mount_a
+        .sync_mount()
+        .expect("sync_mount fails only when something is unpublished");
+    let attempted = attempts.lock().unwrap().clone();
+    assert!(
+        attempted.len() <= 1,
+        "at most one failed attempt for the queued recall, got: {attempted:?}"
+    );
+    assert!(
+        !attempted
+            .iter()
+            .any(|req| matches!(req, VolumeRequest::Publish { .. })),
+        "nothing to publish: {attempted:?}"
+    );
+
+    // Service recovers: the stop path converges with the handle closed.
+    unreachable.store(false, Ordering::Release);
+    mount_a.close(h).unwrap();
+    mount_a
+        .flush_all_and_release_idle()
+        .expect("stop must succeed after service recovers");
+    let snap = mount_a.export_mount_state();
+    assert!(snap.dirty_inodes.is_empty(), "{snap:?}");
+    assert!(snap.held_file_leases.is_empty(), "{snap:?}");
+    assert!(snap.open_handles.is_empty(), "{snap:?}");
+    assert_eq!(mount_a.debug_recall_state_counts(), (0, 0, 0, 0, 0));
+}
+
+#[test]
 fn unlink_on_one_mount_leaves_other_mount_open_handle_unaffected() {
     let srv = MockVolumeServer::new(468);
     let blobs = MockBlobStore::new();
