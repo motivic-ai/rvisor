@@ -1284,6 +1284,282 @@ mod linux_live_broker {
         assert_ne!(client_after, 0);
     }
 
+    struct CharUvmTransport(GpuioBrokerTransport);
+
+    impl rvisor_warden_gpu::passthrough::BrokerTransport for CharUvmTransport {
+        fn open_device(
+            &self,
+            host_path: &str,
+            flags: u32,
+        ) -> Result<rvisor_warden_gpu::passthrough::BrokerFdId, PassthroughError> {
+            use std::os::fd::AsFd;
+            if host_path.ends_with("nvidia-uvm") {
+                let dev = File::open("/dev/zero").map_err(|e| PassthroughError::BrokerErrno {
+                    op: "open_dev_zero",
+                    errno: e.raw_os_error().unwrap_or(5),
+                })?;
+                return self.0.import_borrowed_fd(dev.as_fd());
+            }
+            self.0.open_device(host_path, flags)
+        }
+        fn close_fd(
+            &self,
+            fd: rvisor_warden_gpu::passthrough::BrokerFdId,
+        ) -> Result<(), PassthroughError> {
+            self.0.close_fd(fd)
+        }
+        fn ioctl(
+            &self,
+            fd: rvisor_warden_gpu::passthrough::BrokerFdId,
+            request: u64,
+            arena_offset: u64,
+            param_buf: &mut [u8],
+        ) -> Result<i32, PassthroughError> {
+            self.0.ioctl(fd, request, arena_offset, param_buf)
+        }
+        fn import_fd(
+            &self,
+            local_fd_token: u32,
+        ) -> Result<rvisor_warden_gpu::passthrough::BrokerFdId, PassthroughError> {
+            self.0.import_fd(local_fd_token)
+        }
+        fn export_fd(
+            &self,
+            fd: rvisor_warden_gpu::passthrough::BrokerFdId,
+        ) -> Result<u32, PassthroughError> {
+            self.0.export_fd(fd)
+        }
+        fn export_device_fd(
+            &self,
+            fd: rvisor_warden_gpu::passthrough::BrokerFdId,
+        ) -> Result<OwnedFd, PassthroughError> {
+            self.0.export_device_fd(fd)
+        }
+        fn map_transient(
+            &self,
+            extent: rvisor_kernel_core::ExtentRun,
+            prot: rvisor_kernel_core::Prot,
+        ) -> Result<rvisor_warden_gpu::passthrough::TransientMapping, PassthroughError> {
+            self.0.map_transient(extent, prot)
+        }
+        fn unmap_transient(
+            &self,
+            id: rvisor_warden_gpu::passthrough::TransientMapId,
+        ) -> Result<(), PassthroughError> {
+            self.0.unmap_transient(id)
+        }
+        fn arm_poll(
+            &self,
+            fd: rvisor_warden_gpu::passthrough::BrokerFdId,
+            events: u32,
+        ) -> Result<(), PassthroughError> {
+            self.0.arm_poll(fd, events)
+        }
+        fn take_poll_latch(
+            &self,
+            fd: rvisor_warden_gpu::passthrough::BrokerFdId,
+        ) -> Result<u32, PassthroughError> {
+            self.0.take_poll_latch(fd)
+        }
+        fn arena_base(&self) -> u64 {
+            self.0.arena_base()
+        }
+        fn arena_capacity(&self) -> usize {
+            self.0.arena_capacity()
+        }
+    }
+
+    impl rvisor_warden::gpu_handover::GpuHandoverTransport for CharUvmTransport {
+        fn commit_broker_active(&self) -> Result<u64, String> {
+            self.0.commit_active().map_err(|e| e.to_string())
+        }
+    }
+
+    #[test]
+    fn gpu_handover_with_mapped_uvm_descriptor_refuses_checkpoint_until_closed() {
+        use rvisor_kernel_abi::mm::{MAP_FIXED, MAP_SHARED, PROT_READ, PROT_WRITE};
+        use rvisor_kernel_fs::MmapRequest;
+        use rvisor_warden_gpu::object_tree::NonCheckpointableReason;
+        use rvisor_warden_gpu::passthrough::{GuestFd, VirtualDeviceKind};
+
+        for (tag, add_managed) in [("uvm-plain", false), ("uvm-managed", true)] {
+            let tmp = TempDir::new(tag);
+            let broker = InProcessBroker::start(&tmp);
+
+            let blue_vfs = host_vfs();
+            let blue_reg = Arc::new(BackingRegistry::new());
+            let blue_transport = CharUvmTransport(
+                GpuioBrokerTransport::attach_active(&broker.socket_path)
+                    .expect("Blue attach_active"),
+            );
+            let blue_proxy = Arc::new(
+                NvidiaProxy::with_driver_version_str(
+                    blue_transport,
+                    vec![host_gpu_config()],
+                    CapabilityMask::DEFAULT_COMPUTE,
+                    DRIVER_VERSION,
+                    false,
+                )
+                .expect("Blue NvidiaProxy")
+                .with_dev_dir(broker.dev_dir.to_str().unwrap()),
+            );
+            let blue_dev = install_nvidia_devices_mappable(
+                &blue_vfs.vfs,
+                &blue_vfs.thread,
+                &blue_vfs.dev,
+                blue_proxy,
+                Arc::new(BackingDeviceRegistry(Arc::clone(&blue_reg))),
+            )
+            .expect("Blue install_nvidia_devices_mappable");
+
+            let uvm_fd = blue_vfs
+                .vfs
+                .open(
+                    &blue_vfs.thread,
+                    blue_vfs.fs_ctx,
+                    &blue_vfs.fds,
+                    b"/dev/nvidia-uvm",
+                    OpenFlags::RDWR,
+                    0,
+                )
+                .expect("Blue open /dev/nvidia-uvm");
+            let uvm_gfd: GuestFd = blue_dev
+                .proxy()
+                .passthrough()
+                .open_fds()
+                .into_iter()
+                .find(|f| f.device_kind == VirtualDeviceKind::NvidiaUvm)
+                .expect("open UVM guest_fd")
+                .guest_fd;
+
+            let uvm_req = |addr: u64, len: u64| MmapRequest {
+                addr,
+                len,
+                prot: PROT_READ | PROT_WRITE,
+                flags: MAP_SHARED | MAP_FIXED,
+                offset: addr,
+                page_size: 4096,
+            };
+            let plain_map = blue_vfs
+                .vfs
+                .mmap_device(
+                    &blue_vfs.thread,
+                    &blue_vfs.fds,
+                    uvm_fd,
+                    &uvm_req(0x3000_0000, 2 << 20),
+                )
+                .expect("Blue plain UVM mmap");
+            let managed_map = add_managed.then(|| {
+                blue_vfs
+                    .vfs
+                    .mmap_device(
+                        &blue_vfs.thread,
+                        &blue_vfs.fds,
+                        uvm_fd,
+                        &uvm_req(0x3200_0000, 64 << 20),
+                    )
+                    .expect("Blue managed UVM mmap")
+            });
+            if add_managed {
+                assert_eq!(
+                    blue_dev.proxy().check_checkpointable().unwrap_err(),
+                    vec![NonCheckpointableReason::UvmMappings {
+                        guest_fd: uvm_gfd,
+                        count: 2,
+                        bytes: 66 << 20,
+                    }]
+                );
+            } else {
+                assert!(blue_dev.proxy().check_checkpointable().is_ok());
+            }
+
+            let (mut blue_tx, mut green_rx) = UnixSocketHandoverTransport::pair().unwrap();
+            let socket_bytes = broker.socket_path.as_os_str().as_bytes().to_vec();
+            let blue_reg_bg = Arc::clone(&blue_reg);
+            let blue_dev_bg = Arc::clone(&blue_dev);
+            drop(blue_dev);
+
+            let blue_handle = thread::spawn(move || {
+                let mut blue_state =
+                    BlueGpuHandoverState::new(Some(blue_dev_bg), Some(blue_reg_bg));
+                let mut blue_fence = LeaseFence::new(PlacementEpoch(1));
+                let res = handover_gpu_blue(
+                    &mut blue_state,
+                    &mut blue_tx,
+                    &mut blue_fence,
+                    &CrashInjector::none(),
+                    BlueGpuHandoverConfig {
+                        build_id: 10,
+                        min_compatible_build: 10,
+                        schema_epoch: 1,
+                        job_id: JobId::new(0, 77),
+                        placement_epoch: PlacementEpoch(1),
+                        handover_id: 4001 + u64::from(add_managed),
+                        broker_socket_path: socket_bytes,
+                        quiesce_timeout: Duration::from_secs(5),
+                    },
+                );
+                (blue_state, res)
+            });
+
+            let green_vfs = host_vfs();
+            let green_reg = Arc::new(BackingRegistry::new());
+            let mut green_fence = LeaseFence::new(PlacementEpoch(1));
+            let green_res = handover_gpu_green(
+                &mut green_rx,
+                &mut green_fence,
+                &CrashInjector::none(),
+                GreenGpuHandoverConfig {
+                    green_build_id: 11,
+                    vfs: &green_vfs.vfs,
+                    thread: &green_vfs.thread,
+                    dev_fs: Some(&green_vfs.dev),
+                    backing_registry: Some(Arc::clone(&green_reg)),
+                    device_registry: Some(Arc::new(BackingDeviceRegistry(Arc::clone(&green_reg)))),
+                    connect_standby: Box::new(|p| attach_gpuio_standby(p).map(CharUvmTransport)),
+                    pin_rebind: Box::new(|_| {
+                        Err(PassthroughError::InvalidArgument("no pins".into()))
+                    }),
+                    on_staged: None,
+                },
+            );
+
+            let (blue_state, blue_res) = blue_handle.join().unwrap();
+            assert_eq!(blue_res.outcome.final_phase, HandoverPhase::BlueExited);
+            assert_eq!(
+                blue_res.exported_device_fds,
+                if add_managed { 2 } else { 1 }
+            );
+            drop(managed_map);
+            drop(plain_map);
+            drop(blue_vfs);
+            drop(blue_state);
+
+            assert_eq!(green_res.outcome.final_phase, HandoverPhase::Committed);
+            let committed = green_res.committed.expect("committed Green GPU state");
+            assert_eq!(
+                committed.imported_device_ids.len(),
+                if add_managed { 2 } else { 1 }
+            );
+            let green_dev = committed.device_file.expect("committed NvidiaDeviceFile");
+            assert_eq!(
+                green_dev.proxy().check_checkpointable().unwrap_err(),
+                vec![NonCheckpointableReason::UvmMappingsUntrackedAfterUpgrade {
+                    guest_fd: uvm_gfd,
+                }]
+            );
+
+            let offset = AtomicU64::new(0);
+            green_dev.release(&synthetic_release_ctx(
+                &green_vfs.thread,
+                &offset,
+                u64::from(uvm_gfd.0),
+                u64::MAX - 1,
+            ));
+            assert!(green_dev.proxy().check_checkpointable().is_ok());
+        }
+    }
+
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     mod live_sandbox_gpu_handover {
         use std::sync::{Condvar, MutexGuard};

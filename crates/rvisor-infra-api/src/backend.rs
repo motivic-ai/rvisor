@@ -509,11 +509,14 @@ mod tests {
         let mut backend =
             LogBackend::from_config(ApiBackend::EmbeddedLog(shared), Duration::from_secs(1))
                 .unwrap();
-        backend.slow = SlowWriteTimer::with_sink(
-            SLOW_LOG_PREFIX,
-            SlowWriteGate::with_interval(Duration::ZERO, Duration::ZERO),
-            Arc::new(move |line: &str| sink_lines.lock().unwrap().push(line.to_owned())),
-        );
+        // The timer the backend built, made to report every call.
+        assert_eq!(backend.slow.bound(), Duration::from_millis(250));
+        backend.slow = backend
+            .slow
+            .with_gate(SlowWriteGate::with_interval(Duration::ZERO, Duration::ZERO))
+            .with_sink(Arc::new(move |line: &str| {
+                sink_lines.lock().unwrap().push(line.to_owned())
+            }));
         let job_id = JobId::new(0, 1);
         let calls: [(&str, &dyn Fn()); 4] = [
             ("append_create", &|| {
@@ -570,7 +573,7 @@ mod tests {
             }),
         ];
         for (name, call) in calls {
-            let expected = format!("{SLOW_LOG_PREFIX}: slow log write {name}: ");
+            let expected = format!("rvisor-infra-api: slow log write {name}: ");
             let seen = (0..1_000).any(|_| {
                 call();
                 let lines = lines.lock().unwrap();

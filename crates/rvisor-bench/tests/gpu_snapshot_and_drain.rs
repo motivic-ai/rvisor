@@ -75,7 +75,7 @@ fn gpu_snapshot_cli_self_test_json_save_and_compare() {
     let parsed = GpuSnapshotReport::from_json(&saved).expect("parse saved json");
     assert_eq!(parsed.live_snapshot_resume.len(), 2);
     assert_eq!(parsed.uuid_remap_clone.len(), 2);
-    assert_eq!(parsed.uvm_pre_lock_refusal.lock_call_count, 0);
+    assert!(parsed.uvm_pre_lock_refusal.refused);
     assert_eq!(parsed.zero_checkpoint_handover.checkpoint_count, 0);
 
     // Compare against the saved baseline: must pass with 0 regressions.
@@ -201,9 +201,9 @@ fn gpu_snapshot_all_four_invariants_enforced() {
     let report = run_gpu_snapshot_scoreboard(&cfg).expect("self-test report");
     assert!(report.validate_invariants().is_ok());
 
-    let mut bad_lock = report.clone();
-    bad_lock.uvm_pre_lock_refusal.lock_call_count = 1;
-    assert!(bad_lock.validate_invariants().is_err());
+    let mut bad_uvm = report.clone();
+    bad_uvm.uvm_pre_lock_refusal.refused = false;
+    assert!(bad_uvm.validate_invariants().is_err());
 
     let mut bad_ckpt = report.clone();
     bad_ckpt.zero_checkpoint_handover.checkpoint_count = 1;
