@@ -40,3 +40,7 @@ harness = false
 [[bench]]
 name = "egress_uplink_3col"
 harness = false
+
+[[bench]]
+name = "mesh_paths"
+harness = false

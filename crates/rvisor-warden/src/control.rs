@@ -170,7 +170,8 @@ where
         std::fs::create_dir_all(parent).map_err(ControlError::Io)?;
     }
     if let Some(ref path) = args.export_root {
-        if let Some(parent) = path.parent()
+        if args.export_root_from_job_dir
+            && let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
             std::fs::create_dir_all(parent).map_err(ControlError::Io)?;
@@ -328,6 +329,7 @@ where
     // guest completion, incoming control commands, `Terminate` grace deadlines,
     // dynamic `LeaseFence` monitoring, and host termination signals.
     let mut term_state = TerminationState::default();
+    let mut execs = Vec::new();
     let mut snapshots = SnapshotRunner {
         server: server.handle(),
         blob_dir: args.blob_dir.clone(),
@@ -357,7 +359,7 @@ where
                     on_guest_ready(&server, &sandbox, &term_state, &mut guest_ready_sent);
                 }
                 MonitorEvent::Command(cmd) => {
-                    on_running_command(cmd, &sandbox, &mut term_state, &mut snapshots);
+                    on_running_command(cmd, &sandbox, &mut term_state, &mut snapshots, &mut execs);
                 }
             }
         }
@@ -401,7 +403,7 @@ where
                 on_guest_ready(&server, &sandbox, &term_state, &mut guest_ready_sent);
             }
             Ok(MonitorEvent::Command(cmd)) => {
-                on_running_command(cmd, &sandbox, &mut term_state, &mut snapshots);
+                on_running_command(cmd, &sandbox, &mut term_state, &mut snapshots, &mut execs);
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => {
@@ -422,6 +424,9 @@ where
     // and extents were already reaped/released inside the runner before sending
     // `SandboxCompletion`).
     snapshots.join();
+    for exec in execs {
+        let _ = exec.join();
+    }
     sandbox.finish_after_completion();
     if let Some(h) = cleanup.guest_bridge.take() {
         let _ = h.join();
@@ -659,10 +664,43 @@ fn on_running_command(
     sandbox: &RunningSandbox,
     term_state: &mut TerminationState,
     snapshots: &mut SnapshotRunner,
+    execs: &mut Vec<thread::JoinHandle<()>>,
 ) {
     match cmd {
         ControlCommand::Terminate(WardenTerminate { grace_ms }) => {
             term_state.apply_terminate(sandbox, grace_ms);
+        }
+        ControlCommand::Exec {
+            request,
+            client_id,
+            correlation_id,
+        } => {
+            execs.retain(|task| !task.is_finished());
+            let server = snapshots.server.clone();
+            let fail = |code, message: &str| {
+                let _ = snapshots.server.notify_exec_result(
+                    client_id,
+                    correlation_id,
+                    rvisor_protocol::WardenExecResult::Failed {
+                        code,
+                        message: message.into(),
+                    },
+                );
+            };
+            if execs.len() >= 16 {
+                fail(-16, "too many concurrent sandbox execs");
+                return;
+            }
+            let executor = sandbox.executor.clone();
+            match thread::Builder::new()
+                .name("warden-exec".into())
+                .spawn(move || {
+                    let result = executor.exec(request);
+                    let _ = server.notify_exec_result(client_id, correlation_id, result);
+                }) {
+                Ok(thread) => execs.push(thread),
+                Err(_) => fail(-16, "could not start sandbox exec"),
+            }
         }
         ControlCommand::Snapshot {
             request,
@@ -1144,6 +1182,19 @@ mod tests {
                 (Failed, -1),
             ),
             Case(term, no, (Signaled, SIGTERM), (Signaled, SIGTERM)),
+            Case(
+                term,
+                [true, false, false],
+                (Signaled, SIGTERM),
+                (Signaled, SIGTERM),
+            ),
+            Case(
+                term,
+                [false, true, false],
+                (Signaled, SIGTERM),
+                (Signaled, SIGTERM),
+            ),
+            Case(term, [false, false, true], (Moved, 0), (Moved, 0)),
             Case(kill, no, (Signaled, SIGKILL), (Signaled, SIGKILL)),
             Case(
                 kill,
@@ -1152,6 +1203,9 @@ mod tests {
                 (Killed, SIGKILL),
             ),
             Case(kill, [false, true, false], (Failed, -1), (Failed, -1)),
+            Case(kill, [true, true, false], (Failed, -1), (Failed, -1)),
+            Case(exit0, [true, false, false], (Exited, 0), (Failed, -1)),
+            Case(exit0, [false, true, false], (Exited, 0), (Failed, -1)),
             Case(error, no, (Failed, -1), (Failed, -1)),
             Case(exit0, [false, false, true], (Moved, 0), (Moved, 0)),
             Case(kill, [true, false, true], (Moved, 0), (Moved, 0)),

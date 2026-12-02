@@ -89,6 +89,90 @@ fn recv_msg(stream: &mut UnixStream) -> (u64, WardenControlMessage) {
 }
 
 #[test]
+fn exec_result_is_private_to_the_requesting_connection_and_correlation() {
+    use rvisor_protocol::{PROTOCOL_VERSION, WardenExec, WardenExecResult};
+    let tmp = TempDir::new("rvisor-exec");
+    let sock = tmp.0.join("control");
+    let server = WardenControlServer::bind(&sock).unwrap();
+    let mut observer = connect_client(&sock);
+    let start = sample_start(30_000);
+    write_frame(
+        &mut observer,
+        1,
+        &WardenControlMessage::StartColdBoot(start),
+    )
+    .unwrap();
+    assert_eq!(
+        server.recv_command_timeout(Duration::from_secs(2)).unwrap(),
+        Some(ControlCommand::StartColdBoot(start))
+    );
+    server.notify_ready().unwrap();
+    assert_eq!(recv_msg(&mut observer), (1, WardenControlMessage::Ready));
+
+    let mut client = connect_client(&sock);
+    write_frame(
+        &mut client,
+        70,
+        &WardenControlMessage::Hello {
+            min_protocol_version: rvisor_protocol::MIN_SUPPORTED_PROTOCOL_VERSION,
+            max_protocol_version: PROTOCOL_VERSION,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        recv_msg(&mut client),
+        (
+            70,
+            WardenControlMessage::HelloAck {
+                negotiated_protocol_version: PROTOCOL_VERSION,
+            }
+        )
+    );
+
+    let request = WardenExec {
+        argv: vec!["/bin/true".into()],
+        env: vec![],
+        workdir: None,
+        timeout_ms: rvisor_protocol::DEFAULT_EXEC_TIMEOUT_MS,
+    };
+    client
+        .write_all(
+            &WardenControlMessage::Exec(request.clone())
+                .encode_frame_with_version(PROTOCOL_VERSION, 71)
+                .unwrap(),
+        )
+        .unwrap();
+    let Some(ControlCommand::Exec {
+        request: received,
+        client_id,
+        correlation_id,
+    }) = server.recv_command_timeout(Duration::from_secs(2)).unwrap()
+    else {
+        panic!("expected exec command");
+    };
+    assert_eq!(request, received);
+    assert_eq!(correlation_id, 71);
+    let result = WardenExecResult::Exited {
+        exit_code: 0,
+        stdout: b"private".to_vec(),
+        stderr: vec![],
+    };
+    server
+        .handle()
+        .notify_exec_result(client_id, correlation_id, result.clone())
+        .unwrap();
+    assert_eq!(
+        recv_msg(&mut client),
+        (71, WardenControlMessage::ExecResult(result))
+    );
+    write_frame(&mut observer, 72, &WardenControlMessage::QueryStatus).unwrap();
+    assert_eq!(
+        recv_msg(&mut observer),
+        (72, WardenControlMessage::Status(WardenStatus::Running))
+    );
+}
+
+#[test]
 fn cold_boot_handshake_status_terminate_exited_and_journal() {
     let tmp = TempDir::new("rvisor-wc-handshake");
     let sock_path = tmp.0.join("warden.sock");

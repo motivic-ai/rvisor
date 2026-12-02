@@ -10,9 +10,10 @@ use crate::worker::{
     Cursor, FrameHeader, SnapshotMode, SnapshotParts, SpawnMode, put_str, put_u16, put_u32, put_u64,
 };
 use crate::{
-    CONSOLE_PROTOCOL_VERSION, DEFAULT_FRAME_VERSION, MAX_FRAME_PAYLOAD_LEN, WireError,
-    is_supported_version,
+    CONSOLE_PROTOCOL_VERSION, DEFAULT_FRAME_VERSION, MAX_FRAME_PAYLOAD_LEN, PROTOCOL_VERSION,
+    WireError, is_supported_version,
 };
+use crate::{WardenExec, WardenExecResult};
 
 /// Cold-boot start instruction sent from the worker to a newly spawned warden.
 ///
@@ -80,6 +81,8 @@ pub enum WardenStatus {
 /// Framed messages spoken over the warden's control listening socket.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum WardenControlMessage {
+    Exec(WardenExec),
+    ExecResult(WardenExecResult),
     /// Optional client handshake negotiating the wire protocol version (`N` or `N - 1`).
     Hello {
         min_protocol_version: u16,
@@ -129,6 +132,8 @@ pub enum WardenControlMessage {
 }
 
 impl WardenControlMessage {
+    const MSG_EXEC: u16 = 115;
+    const MSG_EXEC_RESULT: u16 = 116;
     const MSG_HELLO: u16 = 100;
     const MSG_START_COLD_BOOT: u16 = 101;
     const MSG_READY: u16 = 102;
@@ -252,6 +257,20 @@ impl WardenControlMessage {
                 payload.push(parts.0);
                 put_u64(&mut payload, m.bytes_written);
                 Self::MSG_SNAPSHOT_COMMITTED
+            }
+            Self::Exec(cmd) => {
+                if version < PROTOCOL_VERSION {
+                    return Err(WireError::UnsupportedVersion(version));
+                }
+                cmd.encode(&mut payload)?;
+                Self::MSG_EXEC
+            }
+            Self::ExecResult(r) => {
+                if version < PROTOCOL_VERSION {
+                    return Err(WireError::UnsupportedVersion(version));
+                }
+                r.encode(&mut payload)?;
+                Self::MSG_EXEC_RESULT
             }
             Self::ConsoleResize { rows, cols } => {
                 if version < CONSOLE_PROTOCOL_VERSION {
@@ -422,6 +441,12 @@ impl WardenControlMessage {
                         .validate_for_field("warden_snapshot_committed.captured_parts")?,
                     bytes_written: cur.get_u64()?,
                 })
+            }
+            Self::MSG_EXEC if version >= PROTOCOL_VERSION => {
+                Self::Exec(WardenExec::decode(&mut cur)?)
+            }
+            Self::MSG_EXEC_RESULT if version >= PROTOCOL_VERSION => {
+                Self::ExecResult(WardenExecResult::decode(&mut cur)?)
             }
             Self::MSG_CONSOLE_RESIZE => {
                 if version < CONSOLE_PROTOCOL_VERSION {

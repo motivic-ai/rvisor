@@ -2266,9 +2266,11 @@ class TestSdkModalSurfaceAndTransport(unittest.TestCase):
                 fh.write("#!/bin/sh\necho 'simulated bench boom' >&2\nexit 7\n")
             os.chmod(fail_bench, 0o755)
 
+            true_bin = mod.shutil.which("true")
+            self.assertIsNotNone(true_bin)
             with (
                 mock.patch.object(mod, "_find_workspace_binary", side_effect=lambda name, **_: fail_bench if name == "rvisor-bench" else None),
-                mock.patch.object(mod.shutil, "which", side_effect=lambda name: None if name == "runsc" else "/bin/true"),
+                mock.patch.object(mod.shutil, "which", side_effect=lambda name: true_bin if name == "true" else None),
             ):
                 res_fail = mod._collect_runtime_comparison(
                     enabled=True, startup_iters=2, syscall_iters=100, pagefault_pages=8

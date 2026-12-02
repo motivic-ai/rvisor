@@ -1132,29 +1132,22 @@ fn clearing_hold_settings_restores_edge_defaults() {
     });
 }
 
-/// Mirrors the `DirectoryVersionWatcher` refresh callback wired by
-/// `rvisor-infra-edge service-router` in `src/lib.rs`.
-fn attach_cli_style_watcher_callback(
+/// Like `ApiReplicaWakeup::attach_coordinator` (which `rvisor-infra-edge service-router` in
+/// `src/lib.rs` uses directly), notifies `coord` when the adopted pool has a ready replica, and
+/// additionally counts refreshes in `refreshes` so tests can observe inline and post-release
+/// watcher refreshes.
+fn attach_counting_watcher_callback(
     watcher: &DirectoryVersionWatcher,
-    dir: Arc<ApiIngressDirectory>,
     pool: Arc<ServicePool>,
     coord: &Arc<ScaleFromZeroCoordinator>,
-    refreshes: Option<Arc<AtomicUsize>>,
+    refreshes: Arc<AtomicUsize>,
 ) {
     let coord_weak = Arc::downgrade(coord);
     watcher.set_on_refresh(Arc::new(move |svc_id| {
         if svc_id != pool.service_id() {
             return;
         }
-        if let Some(resolved_pool) = dir.get_service_pool(svc_id) {
-            pool.set_hold_settings(resolved_pool.hold_timeout(), resolved_pool.max_held());
-            for (job_id, endpoint) in resolved_pool.eligible_replicas() {
-                pool.upsert_replica_state(job_id, endpoint, true, None);
-            }
-        }
-        if let Some(counter) = &refreshes {
-            counter.fetch_add(1, Ordering::AcqRel);
-        }
+        refreshes.fetch_add(1, Ordering::AcqRel);
         if pool.eligible_replica_count() > 0
             && let Some(coord) = coord_weak.upgrade()
         {
@@ -1392,11 +1385,12 @@ impl MockHoldApi {
 #[test]
 fn service_router_enforces_api_directory_hold_settings_on_first_cold_requests() {
     run_async(async {
-        // Part A: fresh ServiceRouter built the way `service-router` CLI builds it (standalone
-        // ServicePool + ApiIngressDirectory as service_hosts + DirectoryVersionWatcher +
-        // ApiReplicaWakeup::with_watcher) enforces lookup `max_held = 1` and sends lookup
-        // `hold_timeout_ms = 15000` with `wait: false` on its very first cold requests, before
-        // any replica wakes, and updates settings from the post-wake lookup.
+        // Part A: fresh ServiceRouter wired the way `service-router` CLI wires it (standalone
+        // ServicePool adopted by ApiIngressDirectory + ApiReplicaWakeup::new) enforces lookup
+        // `max_held = 1` and sends lookup `hold_timeout_ms = 15000` with `wait: false` on its very
+        // first cold requests, before any replica wakes, and updates settings from the post-wake
+        // lookup. Unlike `src/lib.rs` (which calls `ApiReplicaWakeup::attach_coordinator`), Part A
+        // keeps a custom `on_refresh` callback only so it can count `refreshes_a`.
         let replica = SimpleReplica::spawn(11).await.expect("spawn replica");
         let host_a = "cli-cap.apps.rvisor.test";
         let api_a = MockHoldApi::spawn(MockHoldApiState {
@@ -1428,15 +1422,11 @@ fn service_router_enforces_api_directory_hold_settings_on_first_cold_requests() 
         let dir_a = Arc::new(ApiIngressDirectory::new(ApiIngressDirectoryConfig::new(
             api_cfg_a.clone(),
         )));
-        let watcher_a = Arc::new(DirectoryVersionWatcher::new(
-            api_cfg_a.clone(),
-            Arc::clone(&dir_a),
-        ));
-        let wakeup_a: Arc<dyn ReplicaWakeup> = Arc::new(ApiReplicaWakeup::with_watcher(
-            api_cfg_a,
-            Arc::clone(&dir_a),
-            Arc::clone(&watcher_a),
-        ));
+        dir_a
+            .adopt_service_pool(Arc::clone(&pool_a))
+            .expect("adopt pool A");
+        let api_wakeup_a = Arc::new(ApiReplicaWakeup::new(api_cfg_a, Arc::clone(&dir_a)));
+        let wakeup_a: Arc<dyn ReplicaWakeup> = Arc::clone(&api_wakeup_a) as Arc<dyn ReplicaWakeup>;
         let coord_a = Arc::new(ScaleFromZeroCoordinator::new(
             ScaleFromZeroConfig {
                 cold_start_timeout: Duration::from_secs(30),
@@ -1446,12 +1436,11 @@ fn service_router_enforces_api_directory_hold_settings_on_first_cold_requests() 
             Arc::clone(&wakeup_a),
         ));
         let refreshes_a = Arc::new(AtomicUsize::new(0));
-        attach_cli_style_watcher_callback(
-            &watcher_a,
-            Arc::clone(&dir_a),
+        attach_counting_watcher_callback(
+            api_wakeup_a.watcher(),
             Arc::clone(&pool_a),
             &coord_a,
-            Some(Arc::clone(&refreshes_a)),
+            Arc::clone(&refreshes_a),
         );
 
         let mut router_a = ServiceRouter::start(
@@ -1503,7 +1492,8 @@ fn service_router_enforces_api_directory_hold_settings_on_first_cold_requests() 
         let refreshes_before_release = refreshes_a.load(Ordering::Acquire);
 
         // Release wake (version 1 -> 2, replica becomes ready); watcher refreshes directory,
-        // copies post-wake hold settings and replica onto pool_a, and notifies coordinator.
+        // reconciling post-wake hold settings and replica onto the adopted `pool_a` in place,
+        // and the callback notifies `coord_a`.
         api_a.release_wake();
         let (first_status, first_body) = first.await.unwrap();
         assert_eq!(first_status, StatusCode::OK);
@@ -1523,13 +1513,14 @@ fn service_router_enforces_api_directory_hold_settings_on_first_cold_requests() 
         assert_eq!(sig_a.held_rejected, 1);
         assert_eq!(sig_a.held_timed_out, 0);
 
-        watcher_a.stop();
+        api_wakeup_a.watcher().stop();
         let _ = router_a
             .drain_and_shutdown_async(Duration::from_secs(1))
             .await;
 
-        // Part B: fresh ServiceRouter built the same way enforces lookup `hold_timeout_ms = 500`
-        // on its very first cold request (well before the 30 s edge default).
+        // Part B: fresh ServiceRouter wired identically to `service-router` CLI in `src/lib.rs`
+        // (`adopt_service_pool` + `ApiReplicaWakeup::new` + `attach_coordinator`) enforces lookup
+        // `hold_timeout_ms = 500` on its very first cold request (well before the 30 s default).
         let host_b = "cli-timeout.apps.rvisor.test";
         let api_b = MockHoldApi::spawn(MockHoldApiState {
             host: host_b.to_owned(),
@@ -1560,15 +1551,11 @@ fn service_router_enforces_api_directory_hold_settings_on_first_cold_requests() 
         let dir_b = Arc::new(ApiIngressDirectory::new(ApiIngressDirectoryConfig::new(
             api_cfg_b.clone(),
         )));
-        let watcher_b = Arc::new(DirectoryVersionWatcher::new(
-            api_cfg_b.clone(),
-            Arc::clone(&dir_b),
-        ));
-        let wakeup_b: Arc<dyn ReplicaWakeup> = Arc::new(ApiReplicaWakeup::with_watcher(
-            api_cfg_b,
-            Arc::clone(&dir_b),
-            Arc::clone(&watcher_b),
-        ));
+        dir_b
+            .adopt_service_pool(Arc::clone(&pool_b))
+            .expect("adopt pool B");
+        let api_wakeup_b = Arc::new(ApiReplicaWakeup::new(api_cfg_b, Arc::clone(&dir_b)));
+        let wakeup_b: Arc<dyn ReplicaWakeup> = Arc::clone(&api_wakeup_b) as Arc<dyn ReplicaWakeup>;
         let coord_b = Arc::new(ScaleFromZeroCoordinator::new(
             ScaleFromZeroConfig {
                 cold_start_timeout: Duration::from_secs(30),
@@ -1577,13 +1564,7 @@ fn service_router_enforces_api_directory_hold_settings_on_first_cold_requests() 
             },
             Arc::clone(&wakeup_b),
         ));
-        attach_cli_style_watcher_callback(
-            &watcher_b,
-            Arc::clone(&dir_b),
-            Arc::clone(&pool_b),
-            &coord_b,
-            None,
-        );
+        api_wakeup_b.attach_coordinator(Arc::clone(&coord_b));
 
         let mut router_b = ServiceRouter::start(
             ServiceRouterConfig {
@@ -1632,7 +1613,7 @@ fn service_router_enforces_api_directory_hold_settings_on_first_cold_requests() 
         assert_eq!(sig_b.held_total, 1);
         assert_eq!(sig_b.held_timed_out, 1);
 
-        watcher_b.stop();
+        api_wakeup_b.watcher().stop();
         let _ = router_b
             .drain_and_shutdown_async(Duration::from_secs(1))
             .await;

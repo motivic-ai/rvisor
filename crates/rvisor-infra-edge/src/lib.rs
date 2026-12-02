@@ -33,8 +33,8 @@ use rvisor_protocol::{JobId, PlacementEpoch};
 
 use crate::api_client::{
     ApiClientConfig, ApiIngressDirectory, ApiIngressDirectoryConfig, ApiReplicaWakeup,
-    AsyncRemoteSignerConfig, AsyncRemoteSignerPool, DirectoryVersionWatcher, HttpRemoteSignBackend,
-    ServiceAuthFeed, ServiceAuthFeedConfig, base64_decode,
+    AsyncRemoteSignerConfig, AsyncRemoteSignerPool, HttpRemoteSignBackend, ServiceAuthFeed,
+    ServiceAuthFeedConfig, base64_decode,
 };
 use crate::packet::build_ipv4_tcp_packet;
 use crate::port_blocks::{
@@ -651,6 +651,12 @@ fn run_service_router_cli(args: &[String]) -> Result<(), String> {
     if api_host_check && api_addr.is_none() {
         return Err("--api-host-check requires --api ADDR".to_owned());
     }
+    if api_host_check && !backends.is_empty() {
+        return Err(
+            "--backend cannot be combined with --api-host-check: the API directory owns pool membership"
+                .to_owned(),
+        );
+    }
     if scale_from_zero && api_addr.is_none() {
         return Err("--scale-from-zero requires --api ADDR".to_owned());
     }
@@ -731,7 +737,10 @@ fn run_service_router_cli(args: &[String]) -> Result<(), String> {
             let ttl = Duration::from_millis(ttl_ms);
             dir_cfg = dir_cfg.with_ttls(ttl, ttl);
         }
-        Some(Arc::new(ApiIngressDirectory::new(dir_cfg)))
+        let dir = Arc::new(ApiIngressDirectory::new(dir_cfg));
+        dir.adopt_service_pool(Arc::clone(&pool))
+            .map_err(|e| format!("adopt service pool: {e}"))?;
+        Some(dir)
     } else {
         None
     };
@@ -755,15 +764,8 @@ fn run_service_router_cli(args: &[String]) -> Result<(), String> {
                 .expect("api_client_cfg present with --api")
         };
         let cold_start_timeout = Duration::from_millis(cold_start_timeout_ms);
-        let watcher = Arc::new(DirectoryVersionWatcher::new(
-            wakeup_client.clone(),
-            Arc::clone(&dir),
-        ));
-        let wakeup: Arc<dyn ReplicaWakeup> = Arc::new(ApiReplicaWakeup::with_watcher(
-            wakeup_client,
-            Arc::clone(&dir),
-            Arc::clone(&watcher),
-        ));
+        let api_wakeup = Arc::new(ApiReplicaWakeup::new(wakeup_client, dir));
+        let wakeup: Arc<dyn ReplicaWakeup> = Arc::clone(&api_wakeup) as Arc<dyn ReplicaWakeup>;
         let coord = Arc::new(ScaleFromZeroCoordinator::new(
             ScaleFromZeroConfig {
                 cold_start_timeout,
@@ -771,25 +773,7 @@ fn run_service_router_cli(args: &[String]) -> Result<(), String> {
             },
             Arc::clone(&wakeup),
         ));
-        let dir_cb = Arc::clone(&dir);
-        let pool_cb = Arc::clone(&pool);
-        let coord_weak = Arc::downgrade(&coord);
-        watcher.set_on_refresh(Arc::new(move |svc_id| {
-            if svc_id != pool_cb.service_id() {
-                return;
-            }
-            if let Some(resolved_pool) = dir_cb.get_service_pool(svc_id) {
-                pool_cb.set_hold_settings(resolved_pool.hold_timeout(), resolved_pool.max_held());
-                for (job_id, endpoint) in resolved_pool.eligible_replicas() {
-                    pool_cb.upsert_replica_state(job_id, endpoint, true, None);
-                }
-            }
-            if pool_cb.eligible_replica_count() > 0
-                && let Some(coord) = coord_weak.upgrade()
-            {
-                coord.notify_replica_ready(svc_id);
-            }
-        }));
+        api_wakeup.attach_coordinator(Arc::clone(&coord));
         Some((coord, wakeup))
     } else {
         None
@@ -866,13 +850,22 @@ fn run_service_router_cli(args: &[String]) -> Result<(), String> {
 
     let mut router =
         ServiceRouter::start(cfg, pool).map_err(|e| format!("start service-router: {e}"))?;
-    println!(
-        "rvisor-infra-edge service-router ready service_id={} listen={} policy={} backends={}",
-        service_id,
-        router.local_addr(),
-        policy_str,
-        backends.len()
-    );
+    if api_host_check {
+        println!(
+            "rvisor-infra-edge service-router ready service_id={} listen={} policy={} members=api",
+            service_id,
+            router.local_addr(),
+            policy_str,
+        );
+    } else {
+        println!(
+            "rvisor-infra-edge service-router ready service_id={} listen={} policy={} backends={}",
+            service_id,
+            router.local_addr(),
+            policy_str,
+            backends.len()
+        );
+    }
 
     if let Some(ms) = run_ms {
         thread::sleep(Duration::from_millis(ms));
@@ -1061,6 +1054,7 @@ fn print_usage() {
          Commands:\n\
          \x20 run [--region ID] [--internet ADDR] [--tunnel ADDR] [--inter-region ADDR] [--sni ADDR] [--run-ms MS]\n\
          \x20 service-router --listen ADDR --service-id ID --policy <round-robin|least-in-flight|bounded-hash|least-loaded> [--backend ADDR ...] [--drain-timeout-ms MS] [--expect-proxy-v2] [--tenant-id N] [--known-host HOST ...] [--bearer-token TOK ... | --public | --api ADDR [--router-token TOK | --api-token TOK | --api-token-file PATH] [--auth-poll-ms MS] [--api-host-check [--host-cache-ttl-ms MS] [--scale-from-zero [--wakeup-token TOK] [--cold-start-timeout-ms MS]]] [--tls-remote-signer [--service-domain DOMAIN] --tls-cert HOST=CERT_ID:PATH [--tls-custom-cert HOST=CERT_ID:PATH ...]]] [--worker-threads N] [--run-ms MS]\n\
+         \x20   (with --api-host-check, the API directory owns pool membership and replaces --policy at the first applied lookup; --backend is refused and --scale-from-zero enables the cold-start coordinator)\n\
          \x20 attach-proxy [--listen ADDR] [--ticket-pubkey KID:HEX64 ...] [--ticket-pubkey-file KID:PATH ...] [--route SHARD:SEQ=ADDR[@EPOCH] ...] [--control-prefix HEX12] [--warden-auth-key KEY] [--connect-timeout-ms MS] [--handshake-timeout-ms MS] [--run-ms MS]\n\
          \x20 bench-t10 [--full|--quick]              Run T10 Decision 7 port-block strategy benchmark\n\
          \x20 bench-router [--packets N] [--payload B] Measure stateless L3/L4 router throughput\n\

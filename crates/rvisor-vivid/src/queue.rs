@@ -133,7 +133,7 @@ impl Queue {
         self.faulted
     }
 
-    #[cfg(all(test, target_arch = "x86_64"))]
+    #[cfg(test)]
     pub(crate) fn in_flight(&self) -> u16 {
         self.next_avail.wrapping_sub(self.next_used)
     }
