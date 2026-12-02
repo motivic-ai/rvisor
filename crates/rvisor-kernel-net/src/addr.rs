@@ -1,4 +1,4 @@
-//! Sandbox network addressing: 80-bit [`SandboxId`], bijective `/48` IPv6
+//! Sandbox network addressing: 80-bit [`JobId`], bijective `/48` IPv6
 //! derivation, MAC derivation, and fixed local IPv4 / loopback addresses.
 
 use core::fmt;
@@ -40,9 +40,6 @@ pub struct JobId {
     pub shard: u16,
     pub sequence: u64,
 }
-
-/// Alias preserving compatibility for callers referencing the sandbox runtime identifier.
-pub type SandboxId = JobId;
 
 impl JobId {
     pub const WIRE_LEN: usize = 10;
@@ -115,14 +112,14 @@ impl JobId {
     }
 }
 
-impl fmt::Display for SandboxId {
+impl fmt::Display for JobId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{:04x}-{:016x}", self.shard, self.sequence)
     }
 }
 
 /// A 48-bit IPv6 prefix (`bytes[0..6]`) used to derive bijective 128-bit IPv6 addresses
-/// from 80-bit [`SandboxId`] values (`prefix[6] || shard[2] || sequence[8]`).
+/// from 80-bit [`JobId`] values (`prefix[6] || shard[2] || sequence[8]`).
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub struct Ipv6Prefix48(pub [u8; 6]);
 
@@ -152,8 +149,8 @@ impl Ipv6Prefix48 {
         ]))
     }
 
-    /// Bijectively map an 80-bit [`SandboxId`] into a 128-bit [`Ipv6Addr`] under this `/48`.
-    pub const fn derive_ipv6(self, id: SandboxId) -> Ipv6Addr {
+    /// Bijectively map an 80-bit [`JobId`] into a 128-bit [`Ipv6Addr`] under this `/48`.
+    pub const fn derive_ipv6(self, id: JobId) -> Ipv6Addr {
         let id_bytes = id.to_be_bytes();
         Ipv6Addr::from_bits(u128::from_be_bytes([
             self.0[0],
@@ -176,7 +173,7 @@ impl Ipv6Prefix48 {
     }
 
     /// Inverse of [`Self::derive_ipv6`]: returns `Some(id)` iff `addr` falls within this `/48`.
-    pub const fn extract_sandbox_id(self, addr: Ipv6Addr) -> Option<SandboxId> {
+    pub const fn extract_job_id(self, addr: Ipv6Addr) -> Option<JobId> {
         let o = addr.octets();
         if o[0] != self.0[0]
             || o[1] != self.0[1]
@@ -187,21 +184,21 @@ impl Ipv6Prefix48 {
         {
             return None;
         }
-        Some(SandboxId::from_be_bytes([
+        Some(JobId::from_be_bytes([
             o[6], o[7], o[8], o[9], o[10], o[11], o[12], o[13], o[14], o[15],
         ]))
     }
 
     /// Returns `true` if `addr` belongs to this `/48`.
     pub const fn contains(self, addr: Ipv6Addr) -> bool {
-        self.extract_sandbox_id(addr).is_some()
+        self.extract_job_id(addr).is_some()
     }
 }
 
 /// Complete network addressing identity of a sandbox.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
 pub struct SandboxNetworkIdentity {
-    pub sandbox_id: SandboxId,
+    pub job_id: JobId,
     pub private_prefix: Ipv6Prefix48,
     pub control_prefix: Ipv6Prefix48,
     pub ipv6_addr: Ipv6Addr,
@@ -213,9 +210,9 @@ pub struct SandboxNetworkIdentity {
 
 impl SandboxNetworkIdentity {
     /// Derive a sandbox's network identity using the default prefixes and local IPv4 address.
-    pub const fn new_default(sandbox_id: SandboxId) -> Self {
+    pub const fn new_default(job_id: JobId) -> Self {
         Self::new(
-            sandbox_id,
+            job_id,
             DEFAULT_PRIVATE_PREFIX,
             DEFAULT_CONTROL_PREFIX,
             DEFAULT_LOCAL_IPV4,
@@ -225,32 +222,32 @@ impl SandboxNetworkIdentity {
 
     /// Derive a sandbox's network identity under explicit prefixes and local IPv4 address.
     pub const fn new(
-        sandbox_id: SandboxId,
+        job_id: JobId,
         private_prefix: Ipv6Prefix48,
         control_prefix: Ipv6Prefix48,
         local_ipv4: Ipv4Addr,
         epoch: SandboxEpoch,
     ) -> Self {
         Self {
-            sandbox_id,
+            job_id,
             private_prefix,
             control_prefix,
-            ipv6_addr: private_prefix.derive_ipv6(sandbox_id),
-            control_ipv6_addr: control_prefix.derive_ipv6(sandbox_id),
+            ipv6_addr: private_prefix.derive_ipv6(job_id),
+            control_ipv6_addr: control_prefix.derive_ipv6(job_id),
             local_ipv4,
-            mac: sandbox_id.derive_mac(),
+            mac: job_id.derive_mac(),
             epoch,
         }
     }
 
-    /// Renumber this identity for a clone: assigns a new [`SandboxId`], recomputes the
+    /// Renumber this identity for a clone: assigns a new [`JobId`], recomputes the
     /// sandbox IPv6, control IPv6, and MAC addresses, keeps `local_ipv4` fixed, and bumps
     /// [`SandboxEpoch`].
-    pub fn renumber_for_clone(&mut self, new_sandbox_id: SandboxId) {
-        self.sandbox_id = new_sandbox_id;
-        self.ipv6_addr = self.private_prefix.derive_ipv6(new_sandbox_id);
-        self.control_ipv6_addr = self.control_prefix.derive_ipv6(new_sandbox_id);
-        self.mac = new_sandbox_id.derive_mac();
+    pub fn renumber_for_clone(&mut self, new_job_id: JobId) {
+        self.job_id = new_job_id;
+        self.ipv6_addr = self.private_prefix.derive_ipv6(new_job_id);
+        self.control_ipv6_addr = self.control_prefix.derive_ipv6(new_job_id);
+        self.mac = new_job_id.derive_mac();
         self.epoch = self.epoch.next();
     }
 }

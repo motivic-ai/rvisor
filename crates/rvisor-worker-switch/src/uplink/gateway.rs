@@ -23,7 +23,7 @@ use rvisor_kernel_net::abi::{
     AF_INET, DeferredActions, IPPROTO_TCP, SOL_SOCKET, SandboxEpoch, WaitToken,
 };
 use rvisor_kernel_net::addr::{
-    DEFAULT_CONTROL_PREFIX, DEFAULT_PRIVATE_PREFIX, SandboxId, SandboxNetworkIdentity,
+    DEFAULT_CONTROL_PREFIX, DEFAULT_PRIVATE_PREFIX, JobId as NetJobId, SandboxNetworkIdentity,
 };
 use rvisor_kernel_net::stack::NetStack;
 use rvisor_kernel_net::tcp::{TcpConfig, TcpSocketId, TcpState};
@@ -392,7 +392,7 @@ impl Gateway {
             self.next_sweep
                 .get_or_insert(Instant::now() + SWEEP_INTERVAL);
             let identity = SandboxNetworkIdentity::new(
-                SandboxId::new(job.shard, job.sequence),
+                NetJobId::new(job.shard, job.sequence),
                 DEFAULT_PRIVATE_PREFIX,
                 DEFAULT_CONTROL_PREFIX,
                 GATEWAY_IPV4,

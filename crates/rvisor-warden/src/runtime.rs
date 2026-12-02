@@ -1944,7 +1944,10 @@ impl RunningSandbox {
                     let leaked_tasks = join_tasks(&kernel, &spawner, run_res.is_err(), &mut thread);
                     thread.while_offline(|| net.shutdown());
 
-                    let result = run_res.map(|exit| kernel.init_exit().unwrap_or(exit));
+                    let result = run_res.and_then(|exit| match kernel.fatal_error() {
+                        Some(err) => Err(err),
+                        None => Ok(kernel.init_exit().unwrap_or(exit)),
+                    });
                     let stats = result.is_ok().then(|| kernel.stats());
                     if let Ok(exit) = result {
                         runner_control.notify_exited(exit);
