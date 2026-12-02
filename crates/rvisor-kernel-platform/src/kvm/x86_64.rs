@@ -3,10 +3,11 @@
 //! Architecture summary:
 //! - Guest executes in 64-bit Long Mode Ring 3 (`USER_CS = 0x33`, `USER_DS = 0x2b`,
 //!   `IOPL = 0`).
-//! - Every guest `syscall` enters a tiny supervisor-only Ring-0 `MSR_LSTAR` stub
-//!   (`out 0x80, al; sysretq`) that exits to the host via `KVM_EXIT_IO` without
-//!   clobbering any register. On steady-state syscall return (when `space`, TLB
-//!   generation, `fs_base`/`gs_base`, and canonical `rip`/`rflags` are unchanged),
+//! - Every guest `syscall` enters a supervisor-only Ring-0 `MSR_LSTAR` stub that
+//!   snapshots `ds`/`es`/`fs`/`gs` and `fs`/`gs` bases into per-vCPU Slot-0 scratch,
+//!   restores its scratch GPRs, and exits via `out 0x80, al` (`KVM_EXIT_IO`) before
+//!   `sysretq`. On steady-state syscall return (when `space`, TLB generation,
+//!   segment selectors/bases, and canonical `rip`/`rflags` are unchanged),
 //!   the host resumes at `sysretq` using `KVM_SYNC_X86_REGS` alone — one `KVM_RUN`
 //!   ioctl per syscall trap and zero `KVM_SET_SREGS` ioctls.
 //! - Every synchronous guest exception (`#PF`, `#UD`, `#BP`, `#DB`, `#DE`, `#GP`,
@@ -162,6 +163,11 @@ const PORT_EXC_BASE: u16 = 0x90;
 const VCPU_GDT_OFFSET: usize = 0x000;
 const VCPU_TSS_OFFSET: usize = 0x100;
 const VCPU_SCRATCH_OFFSET: usize = 0x200;
+
+#[inline]
+const fn vcpu_scratch_va(sys_page_idx: usize) -> u64 {
+    KERNEL_VA_BASE + (sys_page_idx as u64) * PAGE_SIZE + VCPU_SCRATCH_OFFSET as u64
+}
 const SCRATCH_OFF_RAX: usize = 0x00;
 const SCRATCH_OFF_RCX: usize = 0x08;
 const SCRATCH_OFF_RDX: usize = 0x10;
@@ -1418,6 +1424,8 @@ struct VcpuExecState {
     at_sysret_stub: bool,
     /// True iff hardware `CS/SS/DS/ES` are already configured for Ring 3.
     sregs_ring3_synced: bool,
+    /// True whenever the vCPU may have run since `MSR_KERNEL_GS_BASE` was last known to hold `vcpu_scratch_va`.
+    kernel_gs_base_unsettled: bool,
     cached_space: Option<Arc<SpaceHandle>>,
     loaded_space: Option<SpaceId>,
     loaded_tlb_gen: u64,
@@ -2867,6 +2875,19 @@ impl KvmPlatform {
         exec: &mut VcpuExecState,
         regs: &mut Regs,
     ) -> Result<Option<Exit>, PlatformError> {
+        let res = self.classify_async_exit(vcpu, exec, regs);
+        if res.is_ok() {
+            exec.kernel_gs_base_unsettled = false;
+        }
+        res
+    }
+
+    fn classify_async_exit(
+        &self,
+        vcpu: &Vcpu,
+        exec: &mut VcpuExecState,
+        regs: &mut Regs,
+    ) -> Result<Option<Exit>, PlatformError> {
         let kvm_regs = vcpu.ioctl_get_regs()?;
         #[cfg(test)]
         self.last_async_rip.store(kvm_regs.rip, Ordering::Relaxed);
@@ -2886,10 +2907,7 @@ impl KvmPlatform {
             let off = kvm_regs.rip - LSTAR_VA;
             if (LSTAR_SWAPGS_ENTER_END..=LSTAR_SWAPGS_EXIT_OFF).contains(&off) {
                 let guest_gs_base = vcpu.ioctl_get_msr(MSR_KERNEL_GS_BASE)?;
-                let scratch_va = KERNEL_VA_BASE
-                    + (vcpu.sys_page_idx as u64) * PAGE_SIZE
-                    + VCPU_SCRATCH_OFFSET as u64;
-                vcpu.ioctl_set_msr(MSR_KERNEL_GS_BASE, scratch_va)?;
+                vcpu.ioctl_set_msr(MSR_KERNEL_GS_BASE, vcpu_scratch_va(vcpu.sys_page_idx))?;
                 exec.loaded_gs_base = guest_gs_base;
             }
             if (LSTAR_CLOBBER_START..=LSTAR_SWAPGS_EXIT_OFF).contains(&off) {
@@ -3200,7 +3218,7 @@ impl Platform for KvmPlatform {
                 KvmMsrEntry {
                     index: MSR_KERNEL_GS_BASE,
                     reserved: 0,
-                    data: page_va + VCPU_SCRATCH_OFFSET as u64,
+                    data: vcpu_scratch_va(sys_page_idx),
                 },
             ],
         };
@@ -3324,6 +3342,7 @@ impl Platform for KvmPlatform {
             exec: Mutex::new(VcpuExecState {
                 at_sysret_stub: false,
                 sregs_ring3_synced: false,
+                kernel_gs_base_unsettled: false,
                 cached_space: None,
                 loaded_space: None,
                 loaded_tlb_gen: 0,
@@ -4128,7 +4147,7 @@ impl Platform for KvmPlatform {
             // High-canonical supervisor addresses (`>= KERNEL_VA_BASE`, `PML4[256..512]`)
             // are strictly inaccessible from Ring 3 (`U/S = 0` or non-present). Surfacing
             // `#PF(EXEC)` directly here also prevents KVM's `complete_fast_pio_out` from
-            // advancing `rip` by +2 if an untrusted caller sets `regs.rip == LSTAR_VA`
+            // advancing `rip` by +2 if an untrusted caller sets `regs.rip == LSTAR_VA + LSTAR_OUT_OFF`
             // (matching `vcpu->arch.pio.linear_rip`) immediately after `KVM_EXIT_IO`.
             if regs.rip >= KERNEL_VA_BASE {
                 regs.orig_rax = u64::MAX;
@@ -4140,6 +4159,11 @@ impl Platform for KvmPlatform {
                     addr: regs.rip,
                     access: Access::EXEC,
                 });
+            }
+
+            if exec.kernel_gs_base_unsettled {
+                vcpu.ioctl_set_msr(MSR_KERNEL_GS_BASE, vcpu_scratch_va(vcpu.sys_page_idx))?;
+                exec.kernel_gs_base_unsettled = false;
             }
 
             let cur_gen = space_handle.tlb_gen.load(Ordering::Acquire);
@@ -4164,7 +4188,7 @@ impl Platform for KvmPlatform {
                 && exec.loaded_gs_sel == gs_sel;
 
             // 2. Fast-path syscall resume via `sysretq` (zero `KVM_SET_SREGS` ioctl!):
-            //    Safe whenever vCPU is parked at `LSTAR + 2` (`sysretq`), `sregs`
+            //    Safe whenever vCPU is parked at `LSTAR_SYSRET_VA` (`sysretq`), `sregs`
             //    are unchanged, `rip` is strictly canonical user space, and the
             //    caller did not independently modify `rip`/`rcx`/`eflags`/`r11` or set `TF`/`RF`.
             let use_sysret_fast_path = exec.at_sysret_stub
@@ -4306,6 +4330,7 @@ impl Platform for KvmPlatform {
                 }
 
                 // 4. Enter KVM guest execution!
+                exec.kernel_gs_base_unsettled = true;
                 // SAFETY: `vcpu.fd` is a valid KVM vCPU fd and `exec` mutex serializes access.
                 let rc = unsafe {
                     syscall(
@@ -4326,6 +4351,7 @@ impl Platform for KvmPlatform {
                         // If `immediate_exit` aborted `KVM_RUN` before KVM ran `sync_regs`,
                         // `kvm_dirty_regs` is still non-zero and the guest never executed.
                         if !resuming_dirty_ring && self.has_sync_regs && vcpu.dirty_regs() != 0 {
+                            exec.kernel_gs_base_unsettled = false;
                             vcpu.set_dirty_regs(0);
                             if vcpu.notify.kick_pending.swap(false, Ordering::AcqRel) {
                                 return Ok(Exit::Kicked);
@@ -4380,7 +4406,16 @@ impl Platform for KvmPlatform {
                         let kvm_regs = if self.has_sync_regs {
                             vcpu.read_sync_regs()
                         } else {
-                            vcpu.ioctl_get_regs()?
+                            match vcpu.ioctl_get_regs() {
+                                Ok(r) => r,
+                                Err(e) => {
+                                    exec.at_sysret_stub = false;
+                                    exec.sregs_ring3_synced = false;
+                                    exec.loaded_space = None;
+                                    exec.loaded_tlb_gen = 0;
+                                    return Err(e);
+                                }
+                            }
                         };
 
                         if port == PORT_SYSCALL {
@@ -4390,13 +4425,24 @@ impl Platform for KvmPlatform {
                             sync_segments_from_scratch(&mut exec, page_host);
                             exec.at_sysret_stub = true;
                             exec.sregs_ring3_synced = false;
+                            exec.kernel_gs_base_unsettled = false;
                             populate_syscall_regs(regs, &kvm_regs, &exec);
                             return Ok(Exit::Syscall);
                         }
 
                         if (PORT_EXC_BASE..PORT_EXC_BASE + NUM_EXC_VECTORS as u16).contains(&port) {
-                            let kvm_sregs = vcpu.ioctl_get_sregs()?;
+                            let kvm_sregs = match vcpu.ioctl_get_sregs() {
+                                Ok(s) => s,
+                                Err(e) => {
+                                    exec.at_sysret_stub = false;
+                                    exec.sregs_ring3_synced = false;
+                                    exec.loaded_space = None;
+                                    exec.loaded_tlb_gen = 0;
+                                    return Err(e);
+                                }
+                            };
                             sync_segments_from_sregs(&mut exec, &kvm_sregs);
+                            exec.kernel_gs_base_unsettled = false;
                             let vec = (port - PORT_EXC_BASE) as u8;
                             return self.decode_exception(
                                 &vcpu, &mut exec, vec, &kvm_regs, &kvm_sregs, regs,
@@ -4860,7 +4906,7 @@ impl KvmPlatform {
 
 #[cfg(test)]
 mod tests {
-    use rvisor_kernel_core::{ExtentRun, Host};
+    use rvisor_kernel_core::{ExtentRun, Host, HostRegion};
 
     use crate::LinuxHost;
 
@@ -5073,136 +5119,273 @@ mod tests {
         code.extend_from_slice(&disp.to_le_bytes());
     }
 
-    fn run_lstar_boundary_matrix(kvm: &KvmPlatform, host: &LinuxHost, label: &str) {
-        let backing = host.alloc_backing(5 * PAGE_SIZE_USIZE).expect("alloc");
-        let code_va = 0x0000_0001_0040_0000u64;
-        let result_va = 0x0000_0001_0040_1000u64;
-        let tls_fs_va = 0x0000_0002_0050_0000u64;
-        let tls_gs_va = 0x0000_0003_0060_0000u64;
-        let stack_va = 0x0000_0004_0070_0000u64;
+    struct LstarBoundaryGuest {
+        backing: HostRegion,
+        space: SpaceId,
+        vcpu_id: VcpuId,
+        tls_fs_va: u64,
+        tls_gs_va: u64,
+        fs_sentinel: u64,
+        gs_sentinel: u64,
+        expected_rax: u64,
+        syscall_ret_val: u64,
+        post_syscall_rip: u64,
+        expected_eflags: u64,
+        init_regs: Regs,
+    }
 
-        let fs_sentinel = 0xa1b2_c3d4_e5f6_0718u64;
-        let gs_sentinel = 0x9988_7766_5544_3322u64;
-        write_u64_le(backing.base, 2 * PAGE_SIZE_USIZE, fs_sentinel);
-        write_u64_le(backing.base, 3 * PAGE_SIZE_USIZE, gs_sentinel);
+    impl LstarBoundaryGuest {
+        fn setup(kvm: &KvmPlatform, host: &LinuxHost) -> Self {
+            let backing = host.alloc_backing(5 * PAGE_SIZE_USIZE).expect("alloc");
+            let code_va = 0x0000_0001_0040_0000u64;
+            let result_va = 0x0000_0001_0040_1000u64;
+            let tls_fs_va = 0x0000_0002_0050_0000u64;
+            let tls_gs_va = 0x0000_0003_0060_0000u64;
+            let stack_va = 0x0000_0004_0070_0000u64;
 
-        let expected_rax = 0x1111_2222_3333_0027u64;
-        let syscall_ret_val = 0x55aa_66bb_77cc_88ddu64;
+            let fs_sentinel = 0xa1b2_c3d4_e5f6_0718u64;
+            let gs_sentinel = 0x9988_7766_5544_3322u64;
+            write_u64_le(backing.base, 2 * PAGE_SIZE_USIZE, fs_sentinel);
+            write_u64_le(backing.base, 3 * PAGE_SIZE_USIZE, gs_sentinel);
 
-        // Guest code: load ds = USER_CS, es = USER32_CS, rax = expected_rax; syscall #1;
-        // then snapshot all 16 GPRs + rflags + fs:[0] + gs:[0] + ds/es/fs/gs into result_va
-        // and execute syscall #2 (rax = 60, rdi = 0x42).
-        let mut code = Vec::new();
-        code.extend_from_slice(&[0x66, 0xb8, USER_CS as u8, 0x00]); // mov ax, USER_CS
-        code.extend_from_slice(&[0x8e, 0xd8]); // mov ds, ax
-        code.extend_from_slice(&[0x66, 0xb8, USER32_CS as u8, 0x00]); // mov ax, USER32_CS
-        code.extend_from_slice(&[0x8e, 0xc0]); // mov es, ax
-        code.extend_from_slice(&[0x48, 0xb8]); // movabs rax, expected_rax
-        code.extend_from_slice(&expected_rax.to_le_bytes());
-        code.extend_from_slice(&[0x0f, 0x05]); // syscall #1
-        let post_syscall_rip = code_va + code.len() as u64;
+            let expected_rax = 0x1111_2222_3333_0027u64;
+            let syscall_ret_val = 0x55aa_66bb_77cc_88ddu64;
 
-        // Slots 0..16: rax, rcx, rdx, rbx, rsp, rbp, rsi, rdi, r8..r15 (hardware encoding order).
-        for reg in 0u8..16 {
-            emit_mov_rip_rel_store(&mut code, code_va, result_va + u64::from(reg) * 8, reg);
-        }
-        // Slot 16: rflags via pushfq; pop rax.
-        code.extend_from_slice(&[0x9c, 0x58]);
-        emit_mov_rip_rel_store(&mut code, code_va, result_va + 16 * 8, 0);
-        // Slot 17: fs:[0].
-        code.extend_from_slice(&[0x64, 0x48, 0x8b, 0x04, 0x25, 0x00, 0x00, 0x00, 0x00]);
-        emit_mov_rip_rel_store(&mut code, code_va, result_va + 17 * 8, 0);
-        // Slot 18: gs:[0].
-        code.extend_from_slice(&[0x65, 0x48, 0x8b, 0x04, 0x25, 0x00, 0x00, 0x00, 0x00]);
-        emit_mov_rip_rel_store(&mut code, code_va, result_va + 18 * 8, 0);
-        // Slots 19..23: ds, es, fs, gs.
-        for (idx, modrm) in [(19u64, 0xd8u8), (20, 0xc0), (21, 0xe0), (22, 0xe8)] {
-            code.extend_from_slice(&[0x31, 0xc0, 0x66, 0x8c, modrm]);
-            emit_mov_rip_rel_store(&mut code, code_va, result_va + idx * 8, 0);
-        }
-        // Second syscall through the normal PORT_SYSCALL path.
-        code.extend_from_slice(&[0xb8, 60, 0, 0, 0]); // mov eax, 60
-        code.extend_from_slice(&[0xbf, 0x42, 0, 0, 0]); // mov edi, 0x42
-        code.extend_from_slice(&[0x0f, 0x05]); // syscall #2
+            // Guest code: load ds = USER_CS, es = USER32_CS, rax = expected_rax; syscall #1;
+            // then snapshot all 16 GPRs + rflags + fs:[0] + gs:[0] + ds/es/fs/gs into result_va
+            // and execute syscall #2 (rax = 60, rdi = 0x42).
+            let mut code = Vec::new();
+            code.extend_from_slice(&[0x66, 0xb8, USER_CS as u8, 0x00]); // mov ax, USER_CS
+            code.extend_from_slice(&[0x8e, 0xd8]); // mov ds, ax
+            code.extend_from_slice(&[0x66, 0xb8, USER32_CS as u8, 0x00]); // mov ax, USER32_CS
+            code.extend_from_slice(&[0x8e, 0xc0]); // mov es, ax
+            code.extend_from_slice(&[0x48, 0xb8]); // movabs rax, expected_rax
+            code.extend_from_slice(&expected_rax.to_le_bytes());
+            code.extend_from_slice(&[0x0f, 0x05]); // syscall #1
+            let post_syscall_rip = code_va + code.len() as u64;
 
-        assert!(code.len() <= PAGE_SIZE_USIZE);
-        // SAFETY: `backing.base` owns `5 * PAGE_SIZE_USIZE` bytes.
-        unsafe {
-            core::ptr::copy_nonoverlapping(code.as_ptr(), backing.base as *mut u8, code.len());
-        }
+            // Slots 0..16: rax, rcx, rdx, rbx, rsp, rbp, rsi, rdi, r8..r15 (hardware encoding order).
+            for reg in 0u8..16 {
+                emit_mov_rip_rel_store(&mut code, code_va, result_va + u64::from(reg) * 8, reg);
+            }
+            // Slot 16: rflags via pushfq; pop rax.
+            code.extend_from_slice(&[0x9c, 0x58]);
+            emit_mov_rip_rel_store(&mut code, code_va, result_va + 16 * 8, 0);
+            // Slot 17: fs:[0].
+            code.extend_from_slice(&[0x64, 0x48, 0x8b, 0x04, 0x25, 0x00, 0x00, 0x00, 0x00]);
+            emit_mov_rip_rel_store(&mut code, code_va, result_va + 17 * 8, 0);
+            // Slot 18: gs:[0].
+            code.extend_from_slice(&[0x65, 0x48, 0x8b, 0x04, 0x25, 0x00, 0x00, 0x00, 0x00]);
+            emit_mov_rip_rel_store(&mut code, code_va, result_va + 18 * 8, 0);
+            // Slots 19..23: ds, es, fs, gs.
+            for (idx, modrm) in [(19u64, 0xd8u8), (20, 0xc0), (21, 0xe0), (22, 0xe8)] {
+                code.extend_from_slice(&[0x31, 0xc0, 0x66, 0x8c, modrm]);
+                emit_mov_rip_rel_store(&mut code, code_va, result_va + idx * 8, 0);
+            }
+            // Second syscall through the normal PORT_SYSCALL path.
+            code.extend_from_slice(&[0xb8, 60, 0, 0, 0]); // mov eax, 60
+            code.extend_from_slice(&[0xbf, 0x42, 0, 0, 0]); // mov edi, 0x42
+            code.extend_from_slice(&[0x0f, 0x05]); // syscall #2
 
-        let space = kvm.new_address_space().expect("new_address_space");
-        let vcpu_id = kvm.new_vcpu(&VcpuConfig::default()).expect("new_vcpu");
-        for (i, (va, prot)) in [
-            (code_va, Prot::READ.union(Prot::EXEC)),
-            (result_va, Prot::READ.union(Prot::WRITE)),
-            (tls_fs_va, Prot::READ.union(Prot::WRITE)),
-            (tls_gs_va, Prot::READ.union(Prot::WRITE)),
-            (stack_va, Prot::READ.union(Prot::WRITE)),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            kvm.map(
+            assert!(code.len() <= PAGE_SIZE_USIZE);
+            // SAFETY: `backing.base` owns `5 * PAGE_SIZE_USIZE` bytes.
+            unsafe {
+                core::ptr::copy_nonoverlapping(code.as_ptr(), backing.base as *mut u8, code.len());
+            }
+
+            let space = kvm.new_address_space().expect("new_address_space");
+            let vcpu_id = kvm.new_vcpu(&VcpuConfig::default()).expect("new_vcpu");
+            for (i, (va, prot)) in [
+                (code_va, Prot::READ.union(Prot::EXEC)),
+                (result_va, Prot::READ.union(Prot::WRITE)),
+                (tls_fs_va, Prot::READ.union(Prot::WRITE)),
+                (tls_gs_va, Prot::READ.union(Prot::WRITE)),
+                (stack_va, Prot::READ.union(Prot::WRITE)),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                kvm.map(
+                    space,
+                    GuestRange::new(va, PAGE_SIZE),
+                    MapSource::Extents(ExtentRun {
+                        region: backing.id,
+                        offset: (i as u64) * PAGE_SIZE,
+                        len: PAGE_SIZE,
+                    }),
+                    prot,
+                )
+                .expect("map");
+            }
+
+            let expected_eflags =
+                eflags::DEFAULT_USER_EFLAGS | eflags::CF | eflags::ZF | eflags::OF;
+            let init_regs = Regs {
+                rax: 0x0101_0101_0101_0101,
+                rbx: 0x0202_0202_0202_0202,
+                rcx: 0x0303_0303_0303_0303,
+                rdx: 0x0404_0404_0404_0404,
+                rsi: 0x0505_0505_0505_0505,
+                rdi: 0x0606_0606_0606_0606,
+                rbp: 0x0707_0707_0707_0707,
+                rsp: stack_va + PAGE_SIZE - 16,
+                r8: 0x0808_0808_0808_0808,
+                r9: 0x0909_0909_0909_0909,
+                r10: 0x0a0a_0a0a_0a0a_0a0a,
+                r11: 0x0b0b_0b0b_0b0b_0b0b,
+                r12: 0x0c0c_0c0c_0c0c_0c0c,
+                r13: 0x0d0d_0d0d_0d0d_0d0d,
+                r14: 0x0e0e_0e0e_0e0e_0e0e,
+                r15: 0x0f0f_0f0f_0f0f_0f0f,
+                orig_rax: u64::MAX,
+                rip: code_va,
+                cs: USER_CS,
+                eflags: expected_eflags,
+                ss: USER_DS,
+                fs_base: tls_fs_va,
+                gs_base: tls_gs_va,
+                ds: USER_DS,
+                es: USER_DS,
+                fs: 0,
+                gs: 0,
+            };
+
+            Self {
+                backing,
                 space,
-                GuestRange::new(va, PAGE_SIZE),
-                MapSource::Extents(ExtentRun {
-                    region: backing.id,
-                    offset: (i as u64) * PAGE_SIZE,
-                    len: PAGE_SIZE,
-                }),
-                prot,
-            )
-            .expect("map");
+                vcpu_id,
+                tls_fs_va,
+                tls_gs_va,
+                fs_sentinel,
+                gs_sentinel,
+                expected_rax,
+                syscall_ret_val,
+                post_syscall_rip,
+                expected_eflags,
+                init_regs,
+            }
         }
 
-        let expected_eflags = eflags::DEFAULT_USER_EFLAGS | eflags::CF | eflags::ZF | eflags::OF;
-        let init_regs = Regs {
-            rax: 0x0101_0101_0101_0101,
-            rbx: 0x0202_0202_0202_0202,
-            rcx: 0x0303_0303_0303_0303,
-            rdx: 0x0404_0404_0404_0404,
-            rsi: 0x0505_0505_0505_0505,
-            rdi: 0x0606_0606_0606_0606,
-            rbp: 0x0707_0707_0707_0707,
-            rsp: stack_va + PAGE_SIZE - 16,
-            r8: 0x0808_0808_0808_0808,
-            r9: 0x0909_0909_0909_0909,
-            r10: 0x0a0a_0a0a_0a0a_0a0a,
-            r11: 0x0b0b_0b0b_0b0b_0b0b,
-            r12: 0x0c0c_0c0c_0c0c_0c0c,
-            r13: 0x0d0d_0d0d_0d0d_0d0d,
-            r14: 0x0e0e_0e0e_0e0e_0e0e,
-            r15: 0x0f0f_0f0f_0f0f_0f0f,
-            orig_rax: u64::MAX,
-            rip: code_va,
-            cs: USER_CS,
-            eflags: expected_eflags,
-            ss: USER_DS,
-            fs_base: tls_fs_va,
-            gs_base: tls_gs_va,
-            ds: USER_DS,
-            es: USER_DS,
-            fs: 0,
-            gs: 0,
-        };
-
-        let vcpu = kvm.lookup_vcpu(vcpu_id).expect("lookup_vcpu");
-        let space_handle = kvm.lookup_space_handle(space).expect("lookup_space");
-        let mut covered = Vec::new();
-
-        for step_idx in 0..=EXPECTED_LSTAR_OFFSETS.len() + 4 {
-            // Clear result page before this step.
+        fn clear_result_page(&self) {
             // SAFETY: `[backing.base + PAGE_SIZE_USIZE .. +2*PAGE_SIZE_USIZE)` is the result page.
             unsafe {
                 core::ptr::write_bytes(
-                    (backing.base + PAGE_SIZE_USIZE) as *mut u8,
+                    (self.backing.base + PAGE_SIZE_USIZE) as *mut u8,
                     0,
                     PAGE_SIZE_USIZE,
                 );
             }
+        }
 
-            let mut regs = init_regs;
+        fn assert_syscall1_regs(&self, regs: &Regs, ctx: &str) {
+            assert_eq!(regs.rax, self.expected_rax, "{ctx}: rax");
+            assert_eq!(regs.orig_rax, self.expected_rax, "{ctx}: orig_rax");
+            assert_eq!(regs.rbx, self.init_regs.rbx, "{ctx}: rbx");
+            assert_eq!(regs.rcx, self.post_syscall_rip, "{ctx}: rcx");
+            assert_eq!(regs.rdx, self.init_regs.rdx, "{ctx}: rdx");
+            assert_eq!(regs.rsi, self.init_regs.rsi, "{ctx}: rsi");
+            assert_eq!(regs.rdi, self.init_regs.rdi, "{ctx}: rdi");
+            assert_eq!(regs.rbp, self.init_regs.rbp, "{ctx}: rbp");
+            assert_eq!(regs.rsp, self.init_regs.rsp, "{ctx}: rsp");
+            assert_eq!(regs.r8, self.init_regs.r8, "{ctx}: r8");
+            assert_eq!(regs.r9, self.init_regs.r9, "{ctx}: r9");
+            assert_eq!(regs.r10, self.init_regs.r10, "{ctx}: r10");
+            assert_eq!(regs.r11, self.expected_eflags, "{ctx}: r11");
+            assert_eq!(regs.r12, self.init_regs.r12, "{ctx}: r12");
+            assert_eq!(regs.r13, self.init_regs.r13, "{ctx}: r13");
+            assert_eq!(regs.r14, self.init_regs.r14, "{ctx}: r14");
+            assert_eq!(regs.r15, self.init_regs.r15, "{ctx}: r15");
+            assert_eq!(regs.rip, self.post_syscall_rip, "{ctx}: rip");
+            assert_eq!(regs.eflags, self.expected_eflags, "{ctx}: eflags");
+            assert_eq!(regs.cs, USER_CS, "{ctx}: cs");
+            assert_eq!(regs.ss, USER_DS, "{ctx}: ss");
+            assert_eq!(regs.fs_base, self.tls_fs_va, "{ctx}: fs_base");
+            assert_eq!(regs.gs_base, self.tls_gs_va, "{ctx}: gs_base");
+            assert_eq!(regs.ds, USER_CS, "{ctx}: ds");
+            assert_eq!(regs.es, USER32_CS, "{ctx}: es");
+            assert_eq!(regs.fs, 0, "{ctx}: fs");
+            assert_eq!(regs.gs, 0, "{ctx}: gs");
+        }
+
+        fn assert_gs_page_untouched(&self, ctx: &str) {
+            assert_eq!(
+                read_u64_le(self.backing.base, 3 * PAGE_SIZE_USIZE),
+                self.gs_sentinel,
+                "{ctx}: guest GS page offset 0 sentinel corrupted"
+            );
+            // SAFETY: `backing.base` owns 5 pages, so page 3 is valid and no vCPU is running.
+            let rest = unsafe {
+                core::slice::from_raw_parts(
+                    (self.backing.base + 3 * PAGE_SIZE_USIZE + 8) as *const u8,
+                    PAGE_SIZE_USIZE - 8,
+                )
+            };
+            assert!(
+                rest.iter().all(|&b| b == 0),
+                "{ctx}: guest GS page modified past offset 0"
+            );
+        }
+
+        fn assert_post_resume(&self, regs: &Regs, ctx: &str) {
+            assert_eq!(regs.orig_rax, 60, "{ctx}: syscall #2 nr");
+            assert_eq!(regs.rdi, 0x42, "{ctx}: syscall #2 arg");
+            assert_eq!(regs.fs_base, self.tls_fs_va, "{ctx}: syscall #2 fs_base");
+            assert_eq!(regs.gs_base, self.tls_gs_va, "{ctx}: syscall #2 gs_base");
+            assert_eq!(regs.ds, USER_CS, "{ctx}: syscall #2 ds");
+            assert_eq!(regs.es, USER32_CS, "{ctx}: syscall #2 es");
+            assert_eq!(regs.fs, 0, "{ctx}: syscall #2 fs");
+            assert_eq!(regs.gs, 0, "{ctx}: syscall #2 gs");
+
+            let read_slot = |idx: usize| read_u64_le(self.backing.base, PAGE_SIZE_USIZE + idx * 8);
+            let expected_slots: [(&str, u64); 23] = [
+                ("guest rax", self.syscall_ret_val),
+                ("guest rcx", self.post_syscall_rip),
+                ("guest rdx", self.init_regs.rdx),
+                ("guest rbx", self.init_regs.rbx),
+                ("guest rsp", self.init_regs.rsp),
+                ("guest rbp", self.init_regs.rbp),
+                ("guest rsi", self.init_regs.rsi),
+                ("guest rdi", self.init_regs.rdi),
+                ("guest r8", self.init_regs.r8),
+                ("guest r9", self.init_regs.r9),
+                ("guest r10", self.init_regs.r10),
+                ("guest r11", self.expected_eflags),
+                ("guest r12", self.init_regs.r12),
+                ("guest r13", self.init_regs.r13),
+                ("guest r14", self.init_regs.r14),
+                ("guest r15", self.init_regs.r15),
+                ("guest rflags", self.expected_eflags),
+                ("guest fs:[0]", self.fs_sentinel),
+                ("guest gs:[0]", self.gs_sentinel),
+                ("guest ds", USER_CS),
+                ("guest es", USER32_CS),
+                ("guest fs", 0),
+                ("guest gs", 0),
+            ];
+            for (idx, (name, want)) in expected_slots.into_iter().enumerate() {
+                assert_eq!(read_slot(idx), want, "{ctx}: post-resume {name}");
+            }
+        }
+
+        fn teardown(self, kvm: &KvmPlatform, host: &LinuxHost) {
+            kvm.destroy_vcpu(self.vcpu_id).expect("destroy_vcpu");
+            kvm.destroy_address_space(self.space)
+                .expect("destroy_space");
+            host.release_region(self.backing.id)
+                .expect("release backing");
+        }
+    }
+
+    fn run_lstar_boundary_matrix(kvm: &KvmPlatform, host: &LinuxHost, label: &str) {
+        let guest = LstarBoundaryGuest::setup(kvm, host);
+        let vcpu = kvm.lookup_vcpu(guest.vcpu_id).expect("lookup_vcpu");
+        let space_handle = kvm.lookup_space_handle(guest.space).expect("lookup_space");
+        let mut covered = Vec::new();
+
+        for step_idx in 0..=EXPECTED_LSTAR_OFFSETS.len() + 4 {
+            guest.clear_result_page();
+
+            let mut regs = guest.init_regs;
             let off = {
                 let mut exec = vcpu.exec.lock().unwrap_or_else(|e| e.into_inner());
                 let cur_gen = space_handle.tlb_gen.load(Ordering::Acquire);
@@ -5244,7 +5427,7 @@ mod tests {
                     reason, KVM_EXIT_DEBUG,
                     "{label} step {step_idx}: expected KVM_EXIT_DEBUG at LSTAR_VA"
                 );
-                exec.loaded_space = Some(space);
+                exec.loaded_space = Some(guest.space);
                 exec.loaded_tlb_gen = cur_gen;
                 exec.loaded_fs_base = fs_seg.base;
                 exec.loaded_gs_base = gs_seg.base;
@@ -5298,93 +5481,18 @@ mod tests {
             };
 
             covered.push(off);
-
-            assert_eq!(regs.rax, expected_rax, "{label} off {off:#x}: rax");
-            assert_eq!(
-                regs.orig_rax, expected_rax,
-                "{label} off {off:#x}: orig_rax"
-            );
-            assert_eq!(regs.rbx, init_regs.rbx, "{label} off {off:#x}: rbx");
-            assert_eq!(regs.rcx, post_syscall_rip, "{label} off {off:#x}: rcx");
-            assert_eq!(regs.rdx, init_regs.rdx, "{label} off {off:#x}: rdx");
-            assert_eq!(regs.rsi, init_regs.rsi, "{label} off {off:#x}: rsi");
-            assert_eq!(regs.rdi, init_regs.rdi, "{label} off {off:#x}: rdi");
-            assert_eq!(regs.rbp, init_regs.rbp, "{label} off {off:#x}: rbp");
-            assert_eq!(regs.rsp, init_regs.rsp, "{label} off {off:#x}: rsp");
-            assert_eq!(regs.r8, init_regs.r8, "{label} off {off:#x}: r8");
-            assert_eq!(regs.r9, init_regs.r9, "{label} off {off:#x}: r9");
-            assert_eq!(regs.r10, init_regs.r10, "{label} off {off:#x}: r10");
-            assert_eq!(regs.r11, expected_eflags, "{label} off {off:#x}: r11");
-            assert_eq!(regs.r12, init_regs.r12, "{label} off {off:#x}: r12");
-            assert_eq!(regs.r13, init_regs.r13, "{label} off {off:#x}: r13");
-            assert_eq!(regs.r14, init_regs.r14, "{label} off {off:#x}: r14");
-            assert_eq!(regs.r15, init_regs.r15, "{label} off {off:#x}: r15");
-            assert_eq!(regs.rip, post_syscall_rip, "{label} off {off:#x}: rip");
-            assert_eq!(regs.eflags, expected_eflags, "{label} off {off:#x}: eflags");
-            assert_eq!(regs.cs, USER_CS, "{label} off {off:#x}: cs");
-            assert_eq!(regs.ss, USER_DS, "{label} off {off:#x}: ss");
-            assert_eq!(regs.fs_base, tls_fs_va, "{label} off {off:#x}: fs_base");
-            assert_eq!(regs.gs_base, tls_gs_va, "{label} off {off:#x}: gs_base");
-            assert_eq!(regs.ds, USER_CS, "{label} off {off:#x}: ds");
-            assert_eq!(regs.es, USER32_CS, "{label} off {off:#x}: es");
-            assert_eq!(regs.fs, 0, "{label} off {off:#x}: fs");
-            assert_eq!(regs.gs, 0, "{label} off {off:#x}: gs");
+            let ctx = format!("{label} off {off:#x}");
+            guest.assert_syscall1_regs(&regs, &ctx);
 
             // Resume via public `Platform::run` as the kernel would after handling the syscall.
-            regs.rax = syscall_ret_val;
+            regs.rax = guest.syscall_ret_val;
             assert_eq!(
-                kvm.run(vcpu_id, space, &mut regs).expect("resume run"),
+                kvm.run(guest.vcpu_id, guest.space, &mut regs)
+                    .expect("resume run"),
                 Exit::Syscall,
-                "{label} off {off:#x}: post-resume syscall #2"
+                "{ctx}: post-resume syscall #2"
             );
-            assert_eq!(regs.orig_rax, 60, "{label} off {off:#x}: syscall #2 nr");
-            assert_eq!(regs.rdi, 0x42, "{label} off {off:#x}: syscall #2 arg");
-            assert_eq!(
-                regs.fs_base, tls_fs_va,
-                "{label} off {off:#x}: syscall #2 fs_base"
-            );
-            assert_eq!(
-                regs.gs_base, tls_gs_va,
-                "{label} off {off:#x}: syscall #2 gs_base"
-            );
-            assert_eq!(regs.ds, USER_CS, "{label} off {off:#x}: syscall #2 ds");
-            assert_eq!(regs.es, USER32_CS, "{label} off {off:#x}: syscall #2 es");
-            assert_eq!(regs.fs, 0, "{label} off {off:#x}: syscall #2 fs");
-            assert_eq!(regs.gs, 0, "{label} off {off:#x}: syscall #2 gs");
-
-            let read_slot = |idx: usize| read_u64_le(backing.base, PAGE_SIZE_USIZE + idx * 8);
-            let expected_slots: [(&str, u64); 23] = [
-                ("guest rax", syscall_ret_val),
-                ("guest rcx", post_syscall_rip),
-                ("guest rdx", init_regs.rdx),
-                ("guest rbx", init_regs.rbx),
-                ("guest rsp", init_regs.rsp),
-                ("guest rbp", init_regs.rbp),
-                ("guest rsi", init_regs.rsi),
-                ("guest rdi", init_regs.rdi),
-                ("guest r8", init_regs.r8),
-                ("guest r9", init_regs.r9),
-                ("guest r10", init_regs.r10),
-                ("guest r11", expected_eflags),
-                ("guest r12", init_regs.r12),
-                ("guest r13", init_regs.r13),
-                ("guest r14", init_regs.r14),
-                ("guest r15", init_regs.r15),
-                ("guest rflags", expected_eflags),
-                ("guest fs:[0]", fs_sentinel),
-                ("guest gs:[0]", gs_sentinel),
-                ("guest ds", USER_CS),
-                ("guest es", USER32_CS),
-                ("guest fs", 0),
-                ("guest gs", 0),
-            ];
-            for (idx, (name, want)) in expected_slots.into_iter().enumerate() {
-                assert_eq!(
-                    read_slot(idx),
-                    want,
-                    "{label} off {off:#x}: post-resume {name}"
-                );
-            }
+            guest.assert_post_resume(&regs, &ctx);
 
             if off == LSTAR_OUT_OFF {
                 break;
@@ -5403,9 +5511,9 @@ mod tests {
             hw_bp.debugreg[7] = 0x0000_0403;
             set_guest_debug(&vcpu, &hw_bp);
             let entry_kvm_regs = user_regs_to_kvm_regs(
-                &init_regs,
-                init_regs.rip,
-                sanitize_user_rflags(init_regs.eflags),
+                &guest.init_regs,
+                guest.init_regs.rip,
+                sanitize_user_rflags(guest.init_regs.eflags),
             );
             if kvm.has_sync_regs {
                 vcpu.write_sync_regs(&entry_kvm_regs);
@@ -5448,9 +5556,61 @@ mod tests {
             "{label}: covered LSTAR offsets did not match all instruction boundaries"
         );
 
-        kvm.destroy_vcpu(vcpu_id).expect("destroy_vcpu");
-        kvm.destroy_address_space(space).expect("destroy_space");
-        host.release_region(backing.id).expect("release backing");
+        guest.teardown(kvm, host);
+    }
+
+    fn run_lstar_error_exit_repair(kvm: &KvmPlatform, host: &LinuxHost, label: &str) {
+        let guest = LstarBoundaryGuest::setup(kvm, host);
+        let vcpu = kvm.lookup_vcpu(guest.vcpu_id).expect("lookup_vcpu");
+
+        for bp_off in [LSTAR_CLOBBER_START, LSTAR_SWAPGS_EXIT_OFF] {
+            let ctx = format!("{label} bp {bp_off:#x}");
+            guest.clear_result_page();
+
+            let mut hw_bp = KvmGuestDebug {
+                control: KVM_GUESTDBG_ENABLE | KVM_GUESTDBG_USE_HW_BP,
+                pad: 0,
+                debugreg: [0; 8],
+            };
+            hw_bp.debugreg[0] = LSTAR_VA + bp_off;
+            hw_bp.debugreg[7] = 0x0000_0403;
+            set_guest_debug(&vcpu, &hw_bp);
+
+            let mut regs = guest.init_regs;
+            let err = kvm.run(guest.vcpu_id, guest.space, &mut regs);
+            assert!(
+                err.is_err(),
+                "{ctx}: expected Platform::run error on KVM_EXIT_DEBUG"
+            );
+            assert_eq!(
+                vcpu.ioctl_get_regs().expect("get_regs at bp").rip,
+                LSTAR_VA + bp_off,
+                "{ctx}: HW BP did not stop at expected LSTAR offset"
+            );
+
+            set_guest_debug(&vcpu, &KvmGuestDebug::default());
+
+            let mut regs = guest.init_regs;
+            assert_eq!(
+                kvm.run(guest.vcpu_id, guest.space, &mut regs)
+                    .expect("recovery run"),
+                Exit::Syscall,
+                "{ctx}: recovery run syscall #1"
+            );
+            guest.assert_syscall1_regs(&regs, &ctx);
+            guest.assert_gs_page_untouched(&ctx);
+
+            regs.rax = guest.syscall_ret_val;
+            assert_eq!(
+                kvm.run(guest.vcpu_id, guest.space, &mut regs)
+                    .expect("resume run"),
+                Exit::Syscall,
+                "{ctx}: post-resume syscall #2"
+            );
+            guest.assert_post_resume(&regs, &ctx);
+        }
+
+        guest.teardown(kvm, host);
     }
 
     #[test]
@@ -5467,6 +5627,22 @@ mod tests {
             .expect("KvmPlatform::with_registry_without_sync_regs");
         assert!(!kvm_no_sync.has_sync_regs());
         run_lstar_boundary_matrix(&kvm_no_sync, &host, "no_sync_regs");
+    }
+
+    #[test]
+    fn lstar_stub_error_exit_repairs_kernel_gs_base() {
+        let host = LinuxHost::new();
+        let kvm = match KvmPlatform::with_registry(host.registry()) {
+            Ok(p) => p,
+            Err(PlatformError::Unsupported) => return,
+            Err(e) => panic!("unexpected KvmPlatform error: {e:?}"),
+        };
+        run_lstar_error_exit_repair(&kvm, &host, "sync_regs");
+
+        let kvm_no_sync = KvmPlatform::with_registry_without_sync_regs(host.registry())
+            .expect("KvmPlatform::with_registry_without_sync_regs");
+        assert!(!kvm_no_sync.has_sync_regs());
+        run_lstar_error_exit_repair(&kvm_no_sync, &host, "no_sync_regs");
     }
 
     struct JoinGuard {

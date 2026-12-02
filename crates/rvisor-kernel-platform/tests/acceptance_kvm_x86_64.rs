@@ -5741,10 +5741,10 @@ fn run_fs_or_gs_null_load_case(kvm: &KvmPlatform, host: &LinuxHost, is_gs: bool)
         "{seg_name}: syscall #2 Regs base must match hardware base after null `mov {seg_name}, ax`"
     );
 
-    // Also verify non-null selector loads (`USER_CS` read-only code segment and `USER_DS`)
-    // followed by null selector load: both Intel and AMD unconditionally set base=0.
+    // Also verify non-null selector loads (`USER_CS` read-only code segment and `USER_DS`),
+    // forcing a full sregs reload while `USER_DS` is active before clearing back to null.
     #[rustfmt::skip]
-    let code2: [u8; 37] = [
+    let code2: [u8; 45] = [
         0x66, 0xb8, USER_CS as u8, 0x00, // mov ax, USER_CS (0x33)
         0x8e, mov_seg_ax_modrm, // mov fs/gs, ax
         0xb8, 0x27, 0x00, 0x00, 0x00, // mov eax, 39
@@ -5753,6 +5753,9 @@ fn run_fs_or_gs_null_load_case(kvm: &KvmPlatform, host: &LinuxHost, is_gs: bool)
         0x8e, mov_seg_ax_modrm, // mov fs/gs, ax
         0xb8, 0x27, 0x00, 0x00, 0x00, // mov eax, 39
         0x0f, 0x05, // syscall #2
+        0x31, 0xc0, // xor eax, eax
+        0x66, 0x8c, mov_seg_ax_modrm, // mov ax, fs/gs
+        0x49, 0x89, 0xc4, // mov r12, rax
         0x31, 0xc0, // xor eax, eax
         0x8e, mov_seg_ax_modrm, // mov fs/gs, ax (null)
         0xb8, 0x3c, 0x00, 0x00, 0x00, // mov eax, 60
@@ -5792,9 +5795,19 @@ fn run_fs_or_gs_null_load_case(kvm: &KvmPlatform, host: &LinuxHost, is_gs: bool)
     assert_eq!(sel_nn, USER_DS, "{seg_name}: selector after mov USER_DS");
     assert_eq!(base_nn, 0, "{seg_name}: base after mov USER_DS");
 
+    // Mutate the other base so the next run reloads sregs through `user_data_segment`.
+    if is_gs {
+        regs2.fs_base = tls_va;
+    } else {
+        regs2.gs_base = tls_va;
+    }
     assert_eq!(
         kvm.run(vcpu, space, &mut regs2).expect("null clear run #3"),
         Exit::Syscall
+    );
+    assert_eq!(
+        regs2.r12, USER_DS,
+        "{seg_name}: guest readback of USER_DS after sregs reload"
     );
     let (sel_z, base_z) = if is_gs {
         (regs2.gs, regs2.gs_base)
@@ -5883,8 +5896,16 @@ fn run_ds_es_case(kvm: &KvmPlatform, host: &LinuxHost, want_ds: u16, want_es: u1
     .expect("map stack");
 
     let mut regs = X86_64::init_user_regs(code_va, stack_va + PAGE_SIZE - 8);
-    regs.ds = USER_DS;
-    regs.es = USER_DS;
+    regs.ds = if want_ds == USER_DS as u16 {
+        0
+    } else {
+        USER_DS
+    };
+    regs.es = if want_es == USER_DS as u16 {
+        0
+    } else {
+        USER_DS
+    };
     regs.rdi = fault_va;
 
     assert_eq!(
@@ -5954,14 +5975,19 @@ fn kvm_x86_64_ring3_ds_es_readback_and_reload_persistence() {
         return;
     };
     let host = LinuxHost::new();
+    // GDT index 5 (DPL 3 data): Ring-3 load succeeds for RPL 0..=3 (max(CPL, RPL) <= DPL) and preserves RPL.
     run_ds_es_case(&kvm, &host, 0, USER_CS as u16);
     run_ds_es_case(&kvm, &host, USER32_CS as u16, 0);
+    run_ds_es_case(&kvm, &host, USER_DS as u16, 0x28);
+    run_ds_es_case(&kvm, &host, 0x29, 0x2a);
 
     let kvm_no_sync = KvmPlatform::with_registry_without_sync_regs(host.registry())
         .expect("KvmPlatform::with_registry_without_sync_regs");
     assert!(!kvm_no_sync.has_sync_regs());
     run_ds_es_case(&kvm_no_sync, &host, 0, USER_CS as u16);
     run_ds_es_case(&kvm_no_sync, &host, USER32_CS as u16, 0);
+    run_ds_es_case(&kvm_no_sync, &host, USER_DS as u16, 0x28);
+    run_ds_es_case(&kvm_no_sync, &host, 0x29, 0x2a);
 }
 
 fn run_selector_sanitization_and_updates(kvm: &KvmPlatform, host: &LinuxHost) {
@@ -6021,6 +6047,45 @@ fn run_selector_sanitization_and_updates(kvm: &KvmPlatform, host: &LinuxHost) {
         r.es = USER32_CS;
         r
     };
+
+    // GDT index 5 (DPL 3 data): Ring-3 load succeeds for RPL 0..=3 (max(CPL, RPL) <= DPL) and preserves RPL.
+    for &sel in &[0x28u64, 0x29, 0x2a, USER_DS] {
+        for field in 0..4 {
+            let mut r = base_regs;
+            match field {
+                0 => r.ds = sel,
+                1 => r.es = sel,
+                2 => r.fs = sel,
+                _ => r.gs = sel,
+            }
+            assert_eq!(
+                kvm.run(vcpu, space, &mut r)
+                    .expect("valid index-5 selector must survive load"),
+                Exit::Syscall,
+                "valid selector {sel:#x} in field {field}"
+            );
+            let want_ds = if field == 0 { sel } else { USER_CS };
+            let want_es = if field == 1 { sel } else { USER32_CS };
+            let want_fs = if field == 2 { sel } else { 0 };
+            let want_gs = if field == 3 { sel } else { 0 };
+            assert_eq!(r.ds, want_ds, "valid {sel:#x} field {field}: regs.ds");
+            assert_eq!(r.es, want_es, "valid {sel:#x} field {field}: regs.es");
+            assert_eq!(r.fs, want_fs, "valid {sel:#x} field {field}: regs.fs");
+            assert_eq!(r.gs, want_gs, "valid {sel:#x} field {field}: regs.gs");
+            assert_eq!(r.r12, want_ds, "valid {sel:#x} field {field}: guest ds");
+            assert_eq!(r.r13, want_es, "valid {sel:#x} field {field}: guest es");
+            assert_eq!(r.r14, want_fs, "valid {sel:#x} field {field}: guest fs");
+            assert_eq!(r.r15, want_gs, "valid {sel:#x} field {field}: guest gs");
+            assert_eq!(
+                r.fs_base, tls_fs_va,
+                "valid {sel:#x} field {field}: regs.fs_base"
+            );
+            assert_eq!(
+                r.gs_base, tls_gs_va,
+                "valid {sel:#x} field {field}: regs.gs_base"
+            );
+        }
+    }
 
     // Selectors Ring 3 could not load must fall back to null (selector 0, base 0),
     // matching Linux `loadsegment` `#GP` fixup, without returning an error.
