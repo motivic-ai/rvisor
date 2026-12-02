@@ -164,6 +164,9 @@ fn is_compute_plumbing(class: ClassId) -> bool {
         c::BLACKWELL_USERMODE_A,
         c::GF100_SUBDEVICE_MASTER,
         c::RM_USER_SHARED_DATA,
+        c::NV2081_BINAPI,
+        c::NV50_THIRD_PARTY_P2P,
+        c::NV_CONFIDENTIAL_COMPUTE,
     ]
     .contains(&class)
 }
@@ -219,6 +222,11 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
         } else {
             (h.class, None)
         };
+        // Display hardware control object; refused regardless of capabilities
+        // (also refused by the driver on a GPU with no display).
+        if class == c::NV04_DISPLAY_COMMON.raw() {
+            return self.deny_alloc(addr, mem, &primary, &h, class);
+        }
         // The driver sizes the parameters by class and ignores `paramsSize`
         // (`rmapiParamsCopyInit`; gVisor `rmAllocSimpleParams`), so it is not checked.
         let spec = match abi.check_rm_alloc(ClassId::new(class), caps, 0) {
@@ -367,9 +375,7 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
                 if q.h_app_client.0 != 0 {
                     self.require_client(q.h_app_client.0)?;
                 }
-                Tracked::Object(RmObjectKind::MiscNonRestorable {
-                    class_id: class.raw(),
-                })
+                Tracked::Object(RmObjectKind::ComputeContext)
             }
             IoctlKind::Custom(HandlerKind::RmAllocSubdevice) => {
                 let parent = self.with_object_tree(|t| {

@@ -1,10 +1,15 @@
-//! The supervisor and the trampoline. Linux only: `PR_SET_PDEATHSIG` has no portable equivalent.
+//! Linux per-job supervisors (`bare` and `image-build`) and the `bare` exec trampoline.
+//! Linux only: `PR_SET_PDEATHSIG` has no portable equivalent and both supervisors share
+//! the same control-socket lifecycle.
 
 use std::fs::{self, Permissions};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -16,6 +21,9 @@ use rvisor_blob::{BlobStore, LocalDirStore};
 use rvisor_protocol::{BlobClass, ExitReason, ExitRecord, RECORD_VERSION, WardenStartColdBoot};
 use rvisor_warden_control::{ControlCommand, ExitJournal, WardenControlServer, WardenTerminate};
 
+use crate::image_build::{
+    ImageBuildConfig, ImageBuildError, ImageBuildJobRunner, ImageBuildOutcome,
+};
 use crate::journal::now_unix_ms;
 
 const POLL: Duration = Duration::from_millis(20);
@@ -27,8 +35,12 @@ pub(super) fn run(args: &[String]) -> Result<(), String> {
     if args.first().is_some_and(|a| a == "--exec") {
         run_exec(&args[1..])
     } else {
-        run_supervisor(args)
+        run_bare_supervisor(args)
     }
+}
+
+pub(super) fn run_image_build(args: &[String]) -> Result<(), String> {
+    run_image_build_supervisor(args)
 }
 
 struct SupervisorArgs {
@@ -63,22 +75,50 @@ fn parse_supervisor_args(args: &[String]) -> Result<SupervisorArgs, String> {
     })
 }
 
-fn run_supervisor(args: &[String]) -> Result<(), String> {
-    let args = parse_supervisor_args(args)?;
-    let server = WardenControlServer::bind(&args.control_socket).map_err(|e| e.to_string())?;
-
-    let (start, mut child) = loop {
+/// Wait for `StartColdBoot` on `server` and invoke `start_fn` to initialize the job.
+/// Returns `None` if the worker terminated or disconnected before a job started.
+fn await_start<T>(
+    server: &WardenControlServer,
+    role: &str,
+    mut start_fn: impl FnMut(&WardenStartColdBoot) -> Result<T, String>,
+) -> Option<(WardenStartColdBoot, T)> {
+    loop {
         match server.recv_command_timeout(POLL * 5) {
-            Ok(Some(ControlCommand::StartColdBoot(req))) => match launch(&args, &req) {
-                Ok(child) => break (req, child),
+            Ok(Some(ControlCommand::StartColdBoot(req))) => match start_fn(&req) {
+                Ok(started) => return Some((req, started)),
                 Err(msg) => {
-                    eprintln!("rvisor-worker bare: start failed: {msg}");
+                    eprintln!("rvisor-worker {role}: start failed: {msg}");
                     let _ = server.notify_start_failed(-1, msg);
                 }
             },
-            Ok(Some(ControlCommand::Terminate(_))) | Err(_) => return Ok(()),
+            Ok(Some(ControlCommand::Terminate(_))) | Err(_) => return None,
             Ok(_) => {}
         }
+    }
+}
+
+/// Atomically journal `record`, notify connected control clients, flush briefly, and shut down.
+fn finish_exit(
+    server: WardenControlServer,
+    exit_journal: &Path,
+    record: ExitRecord,
+) -> Result<(), String> {
+    let journaled = ExitJournal::write_atomic(exit_journal, &record);
+    let _ = server.notify_exited(record);
+    let flush_deadline = Instant::now() + EXITED_FLUSH_WAIT;
+    while server.connected_clients() > 0 && Instant::now() < flush_deadline {
+        thread::sleep(Duration::from_millis(5));
+    }
+    server.shutdown();
+    journaled.map_err(|e| e.to_string())
+}
+
+fn run_bare_supervisor(args: &[String]) -> Result<(), String> {
+    let args = parse_supervisor_args(args)?;
+    let server = WardenControlServer::bind(&args.control_socket).map_err(|e| e.to_string())?;
+
+    let Some((start, mut child)) = await_start(&server, "bare", |req| launch(&args, req)) else {
+        return Ok(());
     };
     if let Err(err) = server.notify_ready() {
         let _ = child.kill();
@@ -88,14 +128,156 @@ fn run_supervisor(args: &[String]) -> Result<(), String> {
 
     let (status, forced) = supervise(&server, &mut child).map_err(|e| e.to_string())?;
     let record = exit_record(&start, status, forced);
-    let journaled = ExitJournal::write_atomic(&args.exit_journal, &record);
-    let _ = server.notify_exited(record);
-    let flush_deadline = Instant::now() + EXITED_FLUSH_WAIT;
-    while server.connected_clients() > 0 && Instant::now() < flush_deadline {
-        thread::sleep(Duration::from_millis(5));
+    finish_exit(server, &args.exit_journal, record)
+}
+
+enum BuildSuperviseOutcome {
+    Completed(Result<ImageBuildOutcome, ImageBuildError>),
+    FencedOrKilled,
+}
+
+fn run_image_build_supervisor(args: &[String]) -> Result<(), String> {
+    let args = parse_supervisor_args(args)?;
+    let server = WardenControlServer::bind(&args.control_socket).map_err(|e| e.to_string())?;
+
+    let Some((start, (rx, cancel))) =
+        await_start(&server, "image-build", |req| launch_image_build(&args, req))
+    else {
+        return Ok(());
+    };
+    if let Err(err) = server.notify_ready() {
+        cancel.store(true, Ordering::Release);
+        return Err(err.to_string());
     }
-    server.shutdown();
-    journaled.map_err(|e| e.to_string())
+
+    let outcome = supervise_image_build(&server, &rx, &cancel);
+    let record = match outcome {
+        BuildSuperviseOutcome::Completed(Ok(build_outcome)) => {
+            if cancel.load(Ordering::Acquire)
+                || server
+                    .lease_fence()
+                    .is_some_and(|f| f.is_expired_at(Instant::now()))
+            {
+                ImageBuildError::Cancelled.to_exit_record(
+                    start.job_id,
+                    start.worker_id,
+                    start.epoch,
+                    start.attempt,
+                    now_unix_ms(),
+                )
+            } else if let Err(err) =
+                super::write_result_atomic(&args.job_dir, build_outcome.receipt_id)
+            {
+                eprintln!("rvisor-worker image-build: write result failed: {err}");
+                ExitRecord {
+                    record_version: RECORD_VERSION,
+                    job_id: start.job_id,
+                    reason: ExitReason::Failed,
+                    worker_id: start.worker_id,
+                    epoch: start.epoch,
+                    attempt: start.attempt,
+                    exit_code: 1,
+                    exited_at_unix_ms: now_unix_ms(),
+                }
+            } else {
+                build_outcome.to_exit_record(
+                    start.worker_id,
+                    start.epoch,
+                    start.attempt,
+                    now_unix_ms(),
+                )
+            }
+        }
+        BuildSuperviseOutcome::Completed(Err(err)) => err.to_exit_record(
+            start.job_id,
+            start.worker_id,
+            start.epoch,
+            start.attempt,
+            now_unix_ms(),
+        ),
+        BuildSuperviseOutcome::FencedOrKilled => ImageBuildError::Cancelled.to_exit_record(
+            start.job_id,
+            start.worker_id,
+            start.epoch,
+            start.attempt,
+            now_unix_ms(),
+        ),
+    };
+    finish_exit(server, &args.exit_journal, record)
+}
+
+/// Run the image build directly against the worker's shared blob store (no per-build step
+/// store) so step images can be reused across workers; blobs of a failed build remain
+/// unreferenced and are left to collection.
+#[allow(clippy::type_complexity)]
+fn launch_image_build(
+    args: &SupervisorArgs,
+    start: &WardenStartColdBoot,
+) -> Result<
+    (
+        mpsc::Receiver<Result<ImageBuildOutcome, ImageBuildError>>,
+        Arc<AtomicBool>,
+    ),
+    String,
+> {
+    let store =
+        Arc::new(LocalDirStore::open(&args.blob_dir).map_err(|e| format!("blob dir: {e}"))?);
+    fs::create_dir_all(&args.job_dir).map_err(|e| format!("job dir: {e}"))?;
+    let cancel = Arc::new(AtomicBool::new(false));
+    let cancel_thread = Arc::clone(&cancel);
+    let job_id = start.job_id;
+    let spec_blob = start.spec_blob;
+    let (tx, rx) = mpsc::channel();
+    thread::Builder::new()
+        .name(format!("imgbuild-{}-{}", job_id.shard, job_id.sequence))
+        .spawn(move || {
+            let runner = ImageBuildJobRunner::new(store, ImageBuildConfig::new());
+            let _ = tx.send(runner.execute_job(job_id, spec_blob, cancel_thread));
+        })
+        .map_err(|e| format!("spawn build thread: {e}"))?;
+    Ok((rx, cancel))
+}
+
+fn supervise_image_build(
+    server: &WardenControlServer,
+    rx: &mpsc::Receiver<Result<ImageBuildOutcome, ImageBuildError>>,
+    cancel: &AtomicBool,
+) -> BuildSuperviseOutcome {
+    let mut kill_at: Option<Instant> = None;
+    loop {
+        match rx.try_recv() {
+            Ok(res) => return BuildSuperviseOutcome::Completed(res),
+            Err(mpsc::TryRecvError::Disconnected) => {
+                return BuildSuperviseOutcome::Completed(Err(ImageBuildError::Execution(
+                    rvisor_image::ImageError::BuildPlan("image build worker thread exited".into()),
+                )));
+            }
+            Err(mpsc::TryRecvError::Empty) => {}
+        }
+        let now = Instant::now();
+        if kill_at.is_some_and(|at| now >= at)
+            || server.lease_fence().is_some_and(|f| f.is_expired_at(now))
+        {
+            cancel.store(true, Ordering::Release);
+            return BuildSuperviseOutcome::FencedOrKilled;
+        }
+        let wait = match kill_at {
+            Some(at) => POLL.min(at.saturating_duration_since(now)),
+            None => POLL,
+        };
+        match server.recv_command_timeout(wait) {
+            Ok(Some(ControlCommand::Terminate(WardenTerminate { grace_ms }))) => {
+                cancel.store(true, Ordering::Release);
+                if grace_ms == 0 {
+                    return BuildSuperviseOutcome::FencedOrKilled;
+                }
+                let at = Instant::now() + Duration::from_millis(u64::from(grace_ms));
+                kill_at = Some(kill_at.map_or(at, |old| old.min(at)));
+            }
+            Ok(_) => {}
+            Err(_) => thread::sleep(wait),
+        }
+    }
 }
 
 /// Wait for the job to exit, delivering `Terminate` (SIGTERM, then SIGKILL after the grace) and
@@ -173,6 +355,16 @@ fn launch(args: &SupervisorArgs, start: &WardenStartColdBoot) -> Result<Child, S
     let spec = store
         .get_cold_boot_spec(&start.spec_blob)
         .map_err(|e| format!("spec blob: {e}"))?;
+    let mut unapplied = spec.options.set_names();
+    if spec.tty {
+        unapplied.insert(0, "tty");
+    }
+    if !unapplied.is_empty() {
+        return Err(format!(
+            "a bare job cannot apply these spec settings: {}",
+            unapplied.join(", ")
+        ));
+    }
     if spec.image.tag.class() != BlobClass::Data {
         return Err("a bare job's image must be a data blob holding its executable".into());
     }

@@ -6,8 +6,10 @@
 //!   isolation and provides a `(network_id, alias) -> JobId` lookup seam for
 //!   `rvisor-worker-switch`'s internal DNS proxy.
 //! - [`IngressDirectory`] keys routes by normalized lowercase SNI hostname with a
-//!   strictly monotonic `directory_version: u64` for edge cache invalidation and
-//!   negative TTLs:
+//!   strictly monotonic `directory_version: u64` and a constant random `directory_epoch: u64`
+//!   (16 lower-case hex digits on the wire) drawn once from the OS CSPRNG at construction.
+//!   Versions compare only within one epoch; each API process has its own in-memory directory,
+//!   counter, and epoch:
 //!   - Strictly separates the platform apps wildcard domain (`<label>.<apps-domain>`,
 //!     single ASCII DNS label `<= 63` bytes) from reserved control-plane domains
 //!     (`api.*`, `console.*` are always rejected for tenant registration).
@@ -504,9 +506,103 @@ pub enum IngressTarget {
         balancing_policy: BalancingPolicy,
         scale_from_zero: bool,
         drain_timeout_ms: u32,
+        /// Optional per-service hold timeout (ms) advertised to the edge (`> 0` when set).
+        hold_timeout_ms: Option<u64>,
+        /// Optional per-service maximum held requests advertised to the edge (`> 0` when set).
+        max_held: Option<u32>,
         replicas: Vec<ReplicaEndpoint>,
         auth_mode: ServiceAuthMode,
     },
+}
+
+/// Partial replica-pool update parsed from HTTP so omitted fields inherit the
+/// service's current pool state (or defaults when the service does not exist yet).
+#[derive(Clone, Debug)]
+pub(crate) struct ReplicaPoolPatch {
+    pub(crate) service_id: String,
+    pub(crate) tenant_id: TenantId,
+    pub(crate) network_id: Option<u64>,
+    pub(crate) balancing_policy: Option<BalancingPolicy>,
+    pub(crate) scale_from_zero: Option<bool>,
+    pub(crate) drain_timeout_ms: Option<u32>,
+    pub(crate) hold_timeout_ms: Option<Option<u64>>,
+    pub(crate) max_held: Option<Option<u32>>,
+    pub(crate) replicas: Option<Vec<ReplicaEndpoint>>,
+    pub(crate) auth_mode: Option<ServiceAuthMode>,
+}
+
+impl ReplicaPoolPatch {
+    pub(crate) fn resolve(self, existing: Option<&IngressTarget>) -> IngressTarget {
+        let (
+            def_network_id,
+            def_policy,
+            def_sfz,
+            def_drain,
+            def_hold_timeout,
+            def_max_held,
+            def_replicas,
+            def_auth_mode,
+        ) = match existing {
+            Some(IngressTarget::ReplicaPool {
+                network_id,
+                balancing_policy,
+                scale_from_zero,
+                drain_timeout_ms,
+                hold_timeout_ms,
+                max_held,
+                replicas,
+                auth_mode,
+                ..
+            }) => (
+                *network_id,
+                balancing_policy.clone(),
+                *scale_from_zero,
+                *drain_timeout_ms,
+                *hold_timeout_ms,
+                *max_held,
+                replicas.clone(),
+                *auth_mode,
+            ),
+            _ => (
+                self.tenant_id,
+                BalancingPolicy::RoundRobin,
+                false,
+                10_000,
+                None,
+                None,
+                Vec::new(),
+                ServiceAuthMode::default(),
+            ),
+        };
+        IngressTarget::ReplicaPool {
+            service_id: self.service_id,
+            tenant_id: self.tenant_id,
+            network_id: self.network_id.unwrap_or(def_network_id),
+            balancing_policy: self.balancing_policy.unwrap_or(def_policy),
+            scale_from_zero: self.scale_from_zero.unwrap_or(def_sfz),
+            drain_timeout_ms: self.drain_timeout_ms.unwrap_or(def_drain),
+            hold_timeout_ms: self.hold_timeout_ms.unwrap_or(def_hold_timeout),
+            max_held: self.max_held.unwrap_or(def_max_held),
+            replicas: self.replicas.unwrap_or(def_replicas),
+            auth_mode: self.auth_mode.unwrap_or(def_auth_mode),
+        }
+    }
+}
+
+/// Observed pool state token for `(tenant_id, service_id)` guarding read-check-write
+/// `ReplicaPoolPatch` upserts against concurrent modifications (including first writes).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct ServicePoolVersion(Option<u64>);
+
+#[allow(clippy::large_enum_variant)]
+pub(crate) enum PatchUpsertOutcome {
+    Committed(IngressRouteRecord, Option<IngressRouteRecord>),
+    StalePoolVersion,
+}
+
+enum TargetInput {
+    Full(IngressTarget),
+    ReplicaPoolPatch(ReplicaPoolPatch),
 }
 
 /// Stored ingress route binding an SNI hostname to an exposure mode and target.
@@ -579,10 +675,100 @@ pub enum IngressServiceLookup {
     NotFound { directory_version: u64 },
 }
 
+mod version_signal {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Condvar, Mutex};
+    use std::time::{Duration, Instant};
+
+    /// Monotonic directory version whose only mutating operation notifies waiters.
+    pub(super) struct DirectoryVersion {
+        value: u64,
+    }
+
+    impl DirectoryVersion {
+        pub(super) const fn new(initial: u64) -> Self {
+            Self { value: initial }
+        }
+
+        pub(super) const fn get(&self) -> u64 {
+            self.value
+        }
+
+        /// Advance the version by 1 and wake all parked waiters.
+        pub(super) fn bump(&mut self, signal: &VersionSignal) -> u64 {
+            self.value = self.value.saturating_add(1);
+            signal.publish(self.value);
+            self.value
+        }
+    }
+
+    /// Condvar broadcast paired with [`DirectoryVersion`].
+    pub(super) struct VersionSignal {
+        version: Mutex<u64>,
+        cv: Condvar,
+    }
+
+    impl VersionSignal {
+        pub(super) fn new(initial: u64) -> Self {
+            Self {
+                version: Mutex::new(initial),
+                cv: Condvar::new(),
+            }
+        }
+
+        fn publish(&self, version: u64) {
+            let mut guard = self.version.lock().unwrap_or_else(|e| e.into_inner());
+            if version > *guard {
+                *guard = version;
+            }
+            self.cv.notify_all();
+        }
+
+        pub(super) fn notify_all(&self) {
+            let _guard = self.version.lock().unwrap_or_else(|e| e.into_inner());
+            self.cv.notify_all();
+        }
+
+        /// Wait until `version > after`, `stop` is signaled, or `timeout` elapses.
+        ///
+        /// Returns `(current_version, stopped)`.
+        pub(super) fn wait_for_version_gt(
+            &self,
+            after: u64,
+            timeout: Duration,
+            stop: Option<&AtomicBool>,
+        ) -> (u64, bool) {
+            let deadline = Instant::now() + timeout;
+            let mut guard = self.version.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                if *guard > after {
+                    return (*guard, false);
+                }
+                if stop.is_some_and(|s| s.load(Ordering::Acquire)) {
+                    return (*guard, true);
+                }
+                let now = Instant::now();
+                if now >= deadline {
+                    return (*guard, false);
+                }
+                let remaining = deadline.saturating_duration_since(now);
+                let (next, _) = self
+                    .cv
+                    .wait_timeout(guard, remaining)
+                    .unwrap_or_else(|e| e.into_inner());
+                guard = next;
+            }
+        }
+    }
+}
+
+use std::sync::atomic::AtomicBool;
+use version_signal::{DirectoryVersion, VersionSignal};
+
 struct IngressDirectoryInner {
     apps_domain: String,
     reserved_domains: BTreeSet<String>,
-    directory_version: u64,
+    directory_version: DirectoryVersion,
     active_wildcard_cert_id: Option<u64>,
     custom_domains: BTreeMap<String, CustomDomainRecord>,
     routes: BTreeMap<String, IngressRouteRecord>,
@@ -670,21 +856,6 @@ fn effective_service_auth(
     found
 }
 
-/// A lookup answers with the service's effective mode, not the one route's own declaration.
-fn lookup_target(guard: &IngressDirectoryInner, route: &IngressRouteRecord) -> IngressTarget {
-    let mut target = route.target.clone();
-    if let IngressTarget::ReplicaPool {
-        service_id,
-        auth_mode,
-        ..
-    } = &mut target
-    {
-        *auth_mode = effective_service_auth(guard, service_id)
-            .map_or(ServiceAuthMode::BearerToken, |(_, mode)| mode);
-    }
-    target
-}
-
 fn index_route(
     hosts: &mut HashMap<String, BTreeSet<String>>,
     route: &IngressRouteRecord,
@@ -706,10 +877,29 @@ fn index_route(
     }
 }
 
+/// Format a `directory_epoch` as 16 zero-padded lower-case hex digits.
+pub(crate) fn format_directory_epoch(epoch: u64) -> String {
+    format!("{epoch:016x}")
+}
+
+/// Strictly parse 16 lower-case hex digits into a `directory_epoch`.
+pub(crate) fn parse_directory_epoch(raw: &str) -> Result<u64, String> {
+    if raw.len() != 16 || !raw.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return Err(format!(
+            "invalid `epoch` query parameter `{raw}`: expected 16 lower-case hex digits"
+        ));
+    }
+    u64::from_str_radix(raw, 16).map_err(|_| {
+        format!("invalid `epoch` query parameter `{raw}`: expected 16 lower-case hex digits")
+    })
+}
+
 /// Thread-safe shared-address ingress name & service directory (Issue #105).
 #[derive(Clone)]
 pub struct IngressDirectory {
     inner: Arc<RwLock<IngressDirectoryInner>>,
+    version_signal: Arc<VersionSignal>,
+    directory_epoch: u64,
 }
 
 impl Default for IngressDirectory {
@@ -726,7 +916,7 @@ impl fmt::Debug for IngressDirectory {
             .map(|g| {
                 (
                     g.apps_domain.clone(),
-                    g.directory_version,
+                    g.directory_version.get(),
                     g.routes.len(),
                     g.custom_domains.len(),
                 )
@@ -734,6 +924,10 @@ impl fmt::Debug for IngressDirectory {
             .unwrap_or_default();
         f.debug_struct("IngressDirectory")
             .field("apps_domain", &apps)
+            .field(
+                "directory_epoch",
+                &format_directory_epoch(self.directory_epoch),
+            )
             .field("directory_version", &ver)
             .field("routes", &routes)
             .field("custom_domains", &domains)
@@ -742,8 +936,17 @@ impl fmt::Debug for IngressDirectory {
 }
 
 impl IngressDirectory {
-    /// Construct a new ingress directory serving platform wildcard apps under `apps_domain`.
+    /// Construct a new ingress directory serving platform wildcard apps under `apps_domain`
+    /// with a random `directory_epoch` drawn once from the OS random source.
     pub fn new(apps_domain: &str) -> Result<Self, DirectoryError> {
+        let mut bytes = [0u8; 8];
+        fill_random_bytes(&mut bytes).map_err(DirectoryError::RngFailed)?;
+        Self::with_epoch(apps_domain, u64::from_be_bytes(bytes))
+    }
+
+    /// Construct a new ingress directory serving platform wildcard apps under `apps_domain`
+    /// with a caller-supplied `directory_epoch` (for deterministic tests).
+    pub fn with_epoch(apps_domain: &str, directory_epoch: u64) -> Result<Self, DirectoryError> {
         let normalized = normalize_hostname(apps_domain)?;
         if !normalized.contains('.') {
             return Err(DirectoryError::InvalidHostname(
@@ -767,7 +970,7 @@ impl IngressDirectory {
             inner: Arc::new(RwLock::new(IngressDirectoryInner {
                 apps_domain: normalized,
                 reserved_domains,
-                directory_version: 1,
+                directory_version: DirectoryVersion::new(1),
                 active_wildcard_cert_id: None,
                 custom_domains: BTreeMap::new(),
                 routes: BTreeMap::new(),
@@ -775,6 +978,8 @@ impl IngressDirectory {
                 service_hosts: HashMap::new(),
                 released: ReleasedLabels::default(),
             })),
+            version_signal: Arc::new(VersionSignal::new(1)),
+            directory_epoch,
         })
     }
 
@@ -787,12 +992,41 @@ impl IngressDirectory {
             .clone()
     }
 
+    /// Return the constant random epoch identifying this directory instance.
+    pub fn directory_epoch(&self) -> u64 {
+        self.directory_epoch
+    }
+
+    /// Return [`Self::directory_epoch`] formatted as 16 zero-padded lower-case hex digits.
+    pub fn directory_epoch_hex(&self) -> String {
+        format_directory_epoch(self.directory_epoch)
+    }
+
     /// Return the current strictly monotonic directory version.
     pub fn directory_version(&self) -> u64 {
         self.inner
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .directory_version
+            .get()
+    }
+
+    /// Wait until `directory_version` exceeds `after`, `stop` is signaled, or `timeout` elapses.
+    ///
+    /// Returns `(current_version, stopped)`.
+    pub(crate) fn wait_for_version_gt(
+        &self,
+        after: u64,
+        timeout: Duration,
+        stop: Option<&AtomicBool>,
+    ) -> (u64, bool) {
+        self.version_signal
+            .wait_for_version_gt(after, timeout, stop)
+    }
+
+    /// Wake all threads currently parked in [`Self::wait_for_version_gt`] (used on shutdown).
+    pub(crate) fn notify_waiters(&self) {
+        self.version_signal.notify_all();
     }
 
     /// Return the active platform wildcard certificate ID advertised on wildcard route lookups.
@@ -822,8 +1056,8 @@ impl IngressDirectory {
         }
         let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
         guard.active_wildcard_cert_id = Some(cert_id);
-        guard.directory_version = guard.directory_version.saturating_add(1);
-        Ok(guard.directory_version)
+        let ver = guard.directory_version.bump(&self.version_signal);
+        Ok(ver)
     }
 
     /// Register an additional explicit control-plane reserved domain (e.g. `control.rvisor.dev`).
@@ -831,7 +1065,7 @@ impl IngressDirectory {
         let host = normalize_hostname(raw_host)?;
         let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
         guard.reserved_domains.insert(host);
-        guard.directory_version = guard.directory_version.saturating_add(1);
+        guard.directory_version.bump(&self.version_signal);
         Ok(())
     }
 
@@ -879,8 +1113,7 @@ impl IngressDirectory {
         fill_random_bytes(&mut token_bytes).map_err(DirectoryError::RngFailed)?;
         let txt_token = format!("rvisor-verify={}", encode_hex(&token_bytes));
 
-        guard.directory_version = guard.directory_version.saturating_add(1);
-        let ver = guard.directory_version;
+        let ver = guard.directory_version.bump(&self.version_signal);
         let rec = CustomDomainRecord {
             hostname: host.clone(),
             tenant_id,
@@ -930,8 +1163,7 @@ impl IngressDirectory {
             }
         }
 
-        guard.directory_version = guard.directory_version.saturating_add(1);
-        let ver = guard.directory_version;
+        let ver = guard.directory_version.bump(&self.version_signal);
         let now = now_unix_ms();
         let updated = CustomDomainRecord {
             hostname: host.clone(),
@@ -966,8 +1198,7 @@ impl IngressDirectory {
             )));
         }
 
-        guard.directory_version = guard.directory_version.saturating_add(1);
-        let ver = guard.directory_version;
+        let ver = guard.directory_version.bump(&self.version_signal);
         let updated = CustomDomainRecord {
             hostname: host.clone(),
             tenant_id: existing.tenant_id,
@@ -1028,13 +1259,13 @@ impl IngressDirectory {
             return Err(DirectoryError::DomainRevoked(host));
         }
 
-        guard.directory_version = guard.directory_version.saturating_add(1);
+        let ver = guard.directory_version.bump(&self.version_signal);
         let entry = AcmeHttp01Challenge {
             hostname: host.clone(),
             tenant_id: domain.tenant_id,
             token: token.to_owned(),
             key_authorization: key_auth.to_owned(),
-            version: guard.directory_version,
+            version: ver,
         };
         guard
             .acme_http01
@@ -1083,37 +1314,158 @@ impl IngressDirectory {
     }
 
     /// [`Self::upsert_route`], also returning the route it replaced, taken under the same lock.
+    ///
+    /// For a [`IngressTarget::ReplicaPool`], pool state belongs to the service: every sibling
+    /// route of the same `service_id` is updated with the new target under the same write lock
+    /// and single `directory_version` bump.
     pub fn upsert_route_replacing(
         &self,
         tenant_id: TenantId,
         is_admin: bool,
         raw_host: &str,
         exposure_mode: ExposureMode,
-        mut target: IngressTarget,
+        target: IngressTarget,
         cert_id: Option<u64>,
     ) -> Result<(IngressRouteRecord, Option<IngressRouteRecord>), DirectoryError> {
-        let host = normalize_hostname(raw_host)?;
-        if let IngressTarget::ReplicaPool {
-            tenant_id: pool_tid,
-            service_id,
-            ..
-        } = &mut target
-        {
-            let trimmed = service_id.trim();
-            if trimmed.is_empty() {
-                return Err(DirectoryError::InvalidInput(
-                    "replica_pool target requires non-empty service_id".to_owned(),
-                ));
-            }
-            if trimmed.len() != service_id.len() {
-                *service_id = trimmed.to_owned();
-            }
-            if *pool_tid != tenant_id {
-                return Err(DirectoryError::Forbidden(
-                    "replica_pool target tenant_id does not match route owner".to_owned(),
-                ));
-            }
+        match self.upsert_route_replacing_inner(
+            tenant_id,
+            is_admin,
+            raw_host,
+            exposure_mode,
+            TargetInput::Full(target),
+            cert_id,
+            None,
+        )? {
+            PatchUpsertOutcome::Committed(rec, replaced) => Ok((rec, replaced)),
+            PatchUpsertOutcome::StalePoolVersion => unreachable!(),
         }
+    }
+
+    /// Upsert a replica-pool route where omitted fields inherit the service's current pool state
+    /// under the same write lock and single `directory_version` bump.
+    ///
+    /// When `expected_version` is `Some(token)`, the write is refused with
+    /// [`PatchUpsertOutcome::StalePoolVersion`] if `(tenant_id, service_id)`'s current pool
+    /// version no longer matches `token` (covering both modifications and a service appearing
+    /// after an absent read).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn upsert_route_patch_replacing(
+        &self,
+        tenant_id: TenantId,
+        is_admin: bool,
+        raw_host: &str,
+        exposure_mode: ExposureMode,
+        patch: ReplicaPoolPatch,
+        cert_id: Option<u64>,
+        expected_version: Option<ServicePoolVersion>,
+    ) -> Result<PatchUpsertOutcome, DirectoryError> {
+        self.upsert_route_replacing_inner(
+            tenant_id,
+            is_admin,
+            raw_host,
+            exposure_mode,
+            TargetInput::ReplicaPoolPatch(patch),
+            cert_id,
+            expected_version,
+        )
+    }
+
+    /// Current pool target and version token of `(tenant_id, service_id)` if at least one route
+    /// of `tenant_id` already names `service_id`.
+    pub(crate) fn service_pool(
+        &self,
+        tenant_id: TenantId,
+        service_id: &str,
+    ) -> (Option<IngressTarget>, ServicePoolVersion) {
+        let service_id = service_id.trim();
+        let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        let found = guard.service_hosts.get(service_id).and_then(|hosts| {
+            hosts
+                .iter()
+                .filter_map(|h| guard.routes.get(h))
+                .find(|r| r.tenant_id == tenant_id)
+        });
+        match found {
+            Some(r) => (Some(r.target.clone()), ServicePoolVersion(Some(r.version))),
+            None => (None, ServicePoolVersion(None)),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn upsert_route_replacing_inner(
+        &self,
+        tenant_id: TenantId,
+        is_admin: bool,
+        raw_host: &str,
+        exposure_mode: ExposureMode,
+        mut input: TargetInput,
+        cert_id: Option<u64>,
+        expected_pool_version: Option<ServicePoolVersion>,
+    ) -> Result<PatchUpsertOutcome, DirectoryError> {
+        let host = normalize_hostname(raw_host)?;
+        let pool_service_id: Option<String> = match &mut input {
+            TargetInput::Full(IngressTarget::ReplicaPool {
+                tenant_id: pool_tid,
+                service_id,
+                hold_timeout_ms,
+                max_held,
+                ..
+            }) => {
+                let trimmed = service_id.trim();
+                if trimmed.is_empty() {
+                    return Err(DirectoryError::InvalidInput(
+                        "replica_pool target requires non-empty service_id".to_owned(),
+                    ));
+                }
+                if trimmed.len() != service_id.len() {
+                    *service_id = trimmed.to_owned();
+                }
+                if *pool_tid != tenant_id {
+                    return Err(DirectoryError::Forbidden(
+                        "replica_pool target tenant_id does not match route owner".to_owned(),
+                    ));
+                }
+                if matches!(hold_timeout_ms, Some(0)) {
+                    return Err(DirectoryError::InvalidInput(
+                        "`hold_timeout_ms` must be greater than zero".to_owned(),
+                    ));
+                }
+                if matches!(max_held, Some(0)) {
+                    return Err(DirectoryError::InvalidInput(
+                        "`max_held` must be greater than zero".to_owned(),
+                    ));
+                }
+                Some(service_id.clone())
+            }
+            TargetInput::Full(IngressTarget::SingleJob { .. }) => None,
+            TargetInput::ReplicaPoolPatch(patch) => {
+                let trimmed = patch.service_id.trim();
+                if trimmed.is_empty() {
+                    return Err(DirectoryError::InvalidInput(
+                        "replica_pool target requires non-empty service_id".to_owned(),
+                    ));
+                }
+                if trimmed.len() != patch.service_id.len() {
+                    patch.service_id = trimmed.to_owned();
+                }
+                if patch.tenant_id != tenant_id {
+                    return Err(DirectoryError::Forbidden(
+                        "replica_pool target tenant_id does not match route owner".to_owned(),
+                    ));
+                }
+                if matches!(patch.hold_timeout_ms, Some(Some(0))) {
+                    return Err(DirectoryError::InvalidInput(
+                        "`hold_timeout_ms` must be greater than zero".to_owned(),
+                    ));
+                }
+                if matches!(patch.max_held, Some(Some(0))) {
+                    return Err(DirectoryError::InvalidInput(
+                        "`max_held` must be greater than zero".to_owned(),
+                    ));
+                }
+                Some(patch.service_id.clone())
+            }
+        };
 
         let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
         if is_reserved_control_domain(&host, &guard.reserved_domains) {
@@ -1178,17 +1530,18 @@ impl IngressDirectory {
         // Enforce exclusive per-tenant ownership of `ReplicaPool.service_id` across all routes
         // so one tenant can never hijack or DoS another tenant's scale-from-zero wakeup.
         // Multiple hostnames owned by the same tenant may share a `service_id`.
-        if let IngressTarget::ReplicaPool { service_id, .. } = &target {
-            for (other_host, other_route) in &guard.routes {
+        if let Some(ref service_id) = pool_service_id
+            && let Some(other_hosts) = guard.service_hosts.get(service_id)
+        {
+            for other_host in other_hosts {
                 if other_host == &host {
                     continue;
                 }
-                if let IngressTarget::ReplicaPool {
-                    service_id: other_sid,
-                    tenant_id: other_pool_tid,
-                    ..
-                } = &other_route.target
-                    && other_sid == service_id
+                if let Some(other_route) = guard.routes.get(other_host)
+                    && let IngressTarget::ReplicaPool {
+                        tenant_id: other_pool_tid,
+                        ..
+                    } = &other_route.target
                     && (other_route.tenant_id != tenant_id || *other_pool_tid != tenant_id)
                 {
                     return Err(DirectoryError::Forbidden(format!(
@@ -1198,8 +1551,30 @@ impl IngressDirectory {
             }
         }
 
-        guard.directory_version = guard.directory_version.saturating_add(1);
-        let ver = guard.directory_version;
+        let target = match input {
+            TargetInput::Full(t) => t,
+            TargetInput::ReplicaPoolPatch(patch) => {
+                let existing = guard
+                    .service_hosts
+                    .get(&patch.service_id)
+                    .and_then(|hosts| {
+                        hosts
+                            .iter()
+                            .filter_map(|h| guard.routes.get(h))
+                            .find(|r| r.tenant_id == tenant_id)
+                    });
+                if let Some(expected) = expected_pool_version {
+                    let actual = ServicePoolVersion(existing.map(|r| r.version));
+                    if actual != expected {
+                        return Ok(PatchUpsertOutcome::StalePoolVersion);
+                    }
+                }
+                patch.resolve(existing.map(|r| &r.target))
+            }
+        };
+
+        let ver = guard.directory_version.bump(&self.version_signal);
+        let now = now_unix_ms();
         let rec = IngressRouteRecord {
             hostname: host.clone(),
             tenant_id,
@@ -1208,7 +1583,7 @@ impl IngressDirectory {
             target,
             cert_id,
             version: ver,
-            updated_at_unix_ms: now_unix_ms(),
+            updated_at_unix_ms: now,
         };
         let inner = &mut *guard;
         inner.released.forget(&host);
@@ -1217,7 +1592,20 @@ impl IngressDirectory {
             index_route(&mut inner.service_hosts, old, false);
         }
         index_route(&mut inner.service_hosts, &rec, true);
-        Ok((rec, replaced))
+        if let IngressTarget::ReplicaPool { ref service_id, .. } = rec.target
+            && let Some(siblings) = inner.service_hosts.get(service_id)
+        {
+            for sibling_host in siblings {
+                if sibling_host != &rec.hostname
+                    && let Some(sibling) = inner.routes.get_mut(sibling_host)
+                {
+                    sibling.target = rec.target.clone();
+                    sibling.version = ver;
+                    sibling.updated_at_unix_ms = now;
+                }
+            }
+        }
+        Ok(PatchUpsertOutcome::Committed(rec, replaced))
     }
 
     /// Delete an ingress route owned by `tenant_id` (or any route if `is_admin`).
@@ -1238,7 +1626,7 @@ impl IngressDirectory {
             )));
         }
         let removed = guard.routes.remove(&host);
-        guard.directory_version = guard.directory_version.saturating_add(1);
+        let ver = guard.directory_version.bump(&self.version_signal);
         if let Some(r) = &removed {
             let inner = &mut *guard;
             index_route(&mut inner.service_hosts, r, false);
@@ -1250,7 +1638,6 @@ impl IngressDirectory {
         }
         // Tombstone: a verified custom domain whose route is deleted needs fresh proof before
         // anyone (its old owner included) can route it again, so a dangling CNAME is inert.
-        let ver = guard.directory_version;
         if removed
             .as_ref()
             .is_some_and(|r| r.domain_kind == DomainKind::Custom)
@@ -1265,13 +1652,12 @@ impl IngressDirectory {
         Ok(removed)
     }
 
-    /// Owner, effective auth mode and `directory_version` of a replica-pool service, over every
-    /// route naming it. `None` if no route does or if routes disagree on the owner. The service
-    /// is public only if every one of its routes says so.
+    /// Owner, auth mode and `directory_version` of a replica-pool service, over its routes.
+    /// `None` if no route names it or if routes ever disagree on the owner.
     pub fn service_auth(&self, service_id: &str) -> Option<(TenantId, ServiceAuthMode, u64)> {
         let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
         effective_service_auth(&guard, service_id.trim())
-            .map(|(owner, mode)| (owner, mode, guard.directory_version))
+            .map(|(owner, mode)| (owner, mode, guard.directory_version.get()))
     }
 
     /// Fail-closed SNI hostname lookup consumed by `rvisor-infra-edge`.
@@ -1283,7 +1669,7 @@ impl IngressDirectory {
     /// - Always returns the current monotonic `directory_version` for cache invalidation.
     pub fn lookup(&self, raw_host: &str) -> IngressLookupOutcome {
         let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
-        let dir_ver = guard.directory_version;
+        let dir_ver = guard.directory_version.get();
 
         let Ok(host) = normalize_hostname(raw_host) else {
             return IngressLookupOutcome::InvalidHostname {
@@ -1341,7 +1727,7 @@ impl IngressDirectory {
                     tenant_id: route.tenant_id,
                     domain_kind: DomainKind::PlatformWildcard,
                     exposure_mode: route.exposure_mode,
-                    target: lookup_target(&guard, route),
+                    target: route.target.clone(),
                     cert_id,
                     cert_tenant_id,
                     ownership: None,
@@ -1381,7 +1767,7 @@ impl IngressDirectory {
                             tenant_id: route.tenant_id,
                             domain_kind: DomainKind::Custom,
                             exposure_mode: route.exposure_mode,
-                            target: lookup_target(&guard, route),
+                            target: route.target.clone(),
                             cert_id: route.cert_id.unwrap_or(0),
                             cert_tenant_id: route.tenant_id,
                             ownership: Some(domain.ownership.clone()),
@@ -1405,7 +1791,7 @@ impl IngressDirectory {
         preferred_hostname: Option<&str>,
     ) -> IngressServiceLookup {
         let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
-        let dir_ver = guard.directory_version;
+        let dir_ver = guard.directory_version.get();
         let service_id = service_id.trim();
         if service_id.is_empty() {
             return IngressServiceLookup::NotFound {
@@ -2125,6 +2511,8 @@ mod tests {
                 },
                 scale_from_zero: true,
                 drain_timeout_ms: 15_000,
+                hold_timeout_ms: None,
+                max_held: None,
                 auth_mode: Default::default(),
                 replicas: vec![ReplicaEndpoint {
                     job_id: JobId::new(1, 2),
@@ -2383,6 +2771,8 @@ mod tests {
                     balancing_policy: BalancingPolicy::RoundRobin,
                     scale_from_zero: true,
                     drain_timeout_ms: 5_000,
+                    hold_timeout_ms: None,
+                    max_held: None,
                     auth_mode: Default::default(),
                     replicas: vec![ReplicaEndpoint {
                         job_id: JobId::new(0, 1),
@@ -2413,6 +2803,8 @@ mod tests {
                     balancing_policy: BalancingPolicy::RoundRobin,
                     scale_from_zero: true,
                     drain_timeout_ms: 5_000,
+                    hold_timeout_ms: None,
+                    max_held: None,
                     auth_mode: Default::default(),
                     replicas: vec![ReplicaEndpoint {
                         job_id: JobId::new(0, 99),
@@ -2440,6 +2832,8 @@ mod tests {
                 balancing_policy: BalancingPolicy::RoundRobin,
                 scale_from_zero: true,
                 drain_timeout_ms: 5_000,
+                hold_timeout_ms: None,
+                max_held: None,
                 auth_mode: Default::default(),
                 replicas: vec![ReplicaEndpoint {
                     job_id: JobId::new(0, 2),
@@ -2571,5 +2965,630 @@ mod tests {
                 .map(VecDeque::len)
                 .sum::<usize>()
         );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn replica_pool(
+        service_id: &str,
+        tenant_id: TenantId,
+        network_id: u64,
+        balancing_policy: BalancingPolicy,
+        scale_from_zero: bool,
+        drain_timeout_ms: u32,
+        hold_timeout_ms: Option<u64>,
+        max_held: Option<u32>,
+        replicas: Vec<ReplicaEndpoint>,
+        auth_mode: ServiceAuthMode,
+    ) -> IngressTarget {
+        IngressTarget::ReplicaPool {
+            service_id: service_id.to_owned(),
+            tenant_id,
+            network_id,
+            balancing_policy,
+            scale_from_zero,
+            drain_timeout_ms,
+            hold_timeout_ms,
+            max_held,
+            replicas,
+            auth_mode,
+        }
+    }
+
+    fn ready_replica(seq: u64, port: u16) -> ReplicaEndpoint {
+        ReplicaEndpoint {
+            job_id: JobId::new(0, seq),
+            endpoint: format!("127.0.0.1:{port}"),
+            state: ReplicaState::Ready,
+            reported_load_score: seq as u32,
+        }
+    }
+
+    #[test]
+    fn replica_pool_upsert_syncs_sibling_hostnames_in_one_version() {
+        let dir = IngressDirectory::new("apps.rvisor.local").unwrap();
+        let r1 = ready_replica(1, 18081);
+        let r2 = ready_replica(2, 18082);
+
+        let a_init = replica_pool(
+            "svc-sync",
+            10,
+            10,
+            BalancingPolicy::RoundRobin,
+            false,
+            5_000,
+            None,
+            None,
+            vec![r1.clone()],
+            ServiceAuthMode::BearerToken,
+        );
+        let rec_a = dir
+            .upsert_route(
+                10,
+                false,
+                "a.apps.rvisor.local",
+                ExposureMode::SharedProxy,
+                a_init,
+                None,
+            )
+            .unwrap();
+        let v_before = rec_a.version;
+
+        let b_updated = replica_pool(
+            "svc-sync",
+            10,
+            100,
+            BalancingPolicy::LeastInFlight,
+            true,
+            12_000,
+            Some(9_000),
+            Some(32),
+            vec![r1, r2],
+            ServiceAuthMode::Public,
+        );
+        let rec_b = dir
+            .upsert_route(
+                10,
+                false,
+                "b.apps.rvisor.local",
+                ExposureMode::SharedProxy,
+                b_updated.clone(),
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            rec_b.version,
+            v_before + 1,
+            "syncing sibling hostnames must consume exactly one version bump"
+        );
+
+        let (IngressLookupOutcome::Resolved(la), IngressLookupOutcome::Resolved(lb)) = (
+            dir.lookup("a.apps.rvisor.local"),
+            dir.lookup("b.apps.rvisor.local"),
+        ) else {
+            panic!("expected both hostnames to resolve");
+        };
+        assert_eq!(la.directory_version, rec_b.version);
+        assert_eq!(lb.directory_version, rec_b.version);
+        assert_eq!(la.target, b_updated);
+        assert_eq!(lb.target, b_updated);
+
+        let (
+            IngressServiceLookup::Found {
+                route: sa,
+                directory_version: va,
+            },
+            IngressServiceLookup::Found {
+                route: sb,
+                directory_version: vb,
+            },
+        ) = (
+            dir.lookup_service("svc-sync", Some("a.apps.rvisor.local")),
+            dir.lookup_service("svc-sync", Some("b.apps.rvisor.local")),
+        )
+        else {
+            panic!("expected lookup_service to find both hostnames");
+        };
+        assert_eq!(va, rec_b.version);
+        assert_eq!(vb, rec_b.version);
+        assert_eq!(sa.version, rec_b.version);
+        assert_eq!(sb.version, rec_b.version);
+        assert_eq!(sa.target, b_updated);
+        assert_eq!(sb.target, b_updated);
+        assert_eq!(
+            dir.service_auth("svc-sync"),
+            Some((10, ServiceAuthMode::Public, rec_b.version))
+        );
+    }
+
+    #[test]
+    fn replica_pool_each_field_change_propagates_to_sibling_hostname() {
+        let dir = IngressDirectory::new("apps.rvisor.local").unwrap();
+        let r1 = ready_replica(1, 18101);
+        let r2 = ready_replica(2, 18102);
+
+        let mut current = replica_pool(
+            "svc-fields",
+            10,
+            10,
+            BalancingPolicy::RoundRobin,
+            false,
+            5_000,
+            None,
+            None,
+            vec![r1.clone()],
+            ServiceAuthMode::BearerToken,
+        );
+        dir.upsert_route(
+            10,
+            false,
+            "a.apps.rvisor.local",
+            ExposureMode::SharedProxy,
+            current.clone(),
+            None,
+        )
+        .unwrap();
+        dir.upsert_route(
+            10,
+            false,
+            "b.apps.rvisor.local",
+            ExposureMode::SharedProxy,
+            current.clone(),
+            None,
+        )
+        .unwrap();
+
+        let assert_both = |expected: &IngressTarget| {
+            let IngressLookupOutcome::Resolved(la) = dir.lookup("a.apps.rvisor.local") else {
+                panic!("expected a to resolve");
+            };
+            let IngressLookupOutcome::Resolved(lb) = dir.lookup("b.apps.rvisor.local") else {
+                panic!("expected b to resolve");
+            };
+            assert_eq!(&la.target, expected);
+            assert_eq!(&lb.target, expected);
+            assert_eq!(la.directory_version, lb.directory_version);
+        };
+
+        let mut step = |host: &str, mutate: &dyn Fn(&mut IngressTarget)| {
+            mutate(&mut current);
+            dir.upsert_route(
+                10,
+                false,
+                host,
+                ExposureMode::SharedProxy,
+                current.clone(),
+                None,
+            )
+            .unwrap();
+            assert_both(&current);
+        };
+
+        step("b.apps.rvisor.local", &|t| {
+            if let IngressTarget::ReplicaPool { network_id, .. } = t {
+                *network_id = 42;
+            }
+        });
+        step("a.apps.rvisor.local", &|t| {
+            if let IngressTarget::ReplicaPool {
+                balancing_policy, ..
+            } = t
+            {
+                *balancing_policy = BalancingPolicy::BoundedConsistentHash {
+                    key: "x-key".to_owned(),
+                    load_bound: 150,
+                };
+            }
+        });
+        step("b.apps.rvisor.local", &|t| {
+            if let IngressTarget::ReplicaPool {
+                scale_from_zero, ..
+            } = t
+            {
+                *scale_from_zero = true;
+            }
+        });
+        step("a.apps.rvisor.local", &|t| {
+            if let IngressTarget::ReplicaPool {
+                drain_timeout_ms, ..
+            } = t
+            {
+                *drain_timeout_ms = 22_000;
+            }
+        });
+        step("b.apps.rvisor.local", &|t| {
+            if let IngressTarget::ReplicaPool {
+                hold_timeout_ms, ..
+            } = t
+            {
+                *hold_timeout_ms = Some(7_500);
+            }
+        });
+        step("a.apps.rvisor.local", &|t| {
+            if let IngressTarget::ReplicaPool { max_held, .. } = t {
+                *max_held = Some(48);
+            }
+        });
+        step("b.apps.rvisor.local", &|t| {
+            if let IngressTarget::ReplicaPool { replicas, .. } = t {
+                *replicas = vec![r1.clone(), r2.clone()];
+            }
+        });
+        step("a.apps.rvisor.local", &|t| {
+            if let IngressTarget::ReplicaPool { auth_mode, .. } = t {
+                *auth_mode = ServiceAuthMode::Public;
+            }
+        });
+        step("b.apps.rvisor.local", &|t| {
+            if let IngressTarget::ReplicaPool { replicas, .. } = t {
+                replicas.clear();
+            }
+        });
+    }
+
+    #[test]
+    fn replica_pool_delete_one_keeps_sibling_and_delete_last_clears_service() {
+        let dir = IngressDirectory::new("apps.rvisor.local").unwrap();
+        let target = replica_pool(
+            "svc-del",
+            10,
+            10,
+            BalancingPolicy::LeastLoadedReported,
+            true,
+            9_000,
+            Some(4_000),
+            Some(16),
+            vec![ready_replica(1, 18201)],
+            ServiceAuthMode::Public,
+        );
+        dir.upsert_route(
+            10,
+            false,
+            "a.apps.rvisor.local",
+            ExposureMode::SharedProxy,
+            target.clone(),
+            None,
+        )
+        .unwrap();
+        dir.upsert_route(
+            10,
+            false,
+            "b.apps.rvisor.local",
+            ExposureMode::SharedProxy,
+            target.clone(),
+            None,
+        )
+        .unwrap();
+
+        // Deleting one hostname leaves the other routable with the same pool state.
+        assert!(
+            dir.delete_route(10, false, "a.apps.rvisor.local")
+                .unwrap()
+                .is_some()
+        );
+        assert!(matches!(
+            dir.lookup("a.apps.rvisor.local"),
+            IngressLookupOutcome::NotFound { .. }
+        ));
+        match dir.lookup("b.apps.rvisor.local") {
+            IngressLookupOutcome::Resolved(rec) => assert_eq!(rec.target, target),
+            other => panic!("expected b to stay resolved, got {other:?}"),
+        }
+        assert!(matches!(
+            dir.service_auth("svc-del"),
+            Some((10, ServiceAuthMode::Public, _))
+        ));
+
+        // Another tenant still cannot use `svc-del` while B exists.
+        assert!(matches!(
+            dir.upsert_route(
+                20,
+                false,
+                "evil.apps.rvisor.local",
+                ExposureMode::SharedProxy,
+                replica_pool(
+                    "svc-del",
+                    20,
+                    20,
+                    BalancingPolicy::RoundRobin,
+                    false,
+                    10_000,
+                    None,
+                    None,
+                    vec![],
+                    ServiceAuthMode::BearerToken,
+                ),
+                None,
+            ),
+            Err(DirectoryError::Forbidden(_))
+        ));
+
+        // Deleting the last hostname removes the service's state completely.
+        assert!(
+            dir.delete_route(10, false, "b.apps.rvisor.local")
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(dir.service_auth("svc-del"), None);
+        assert!(matches!(
+            dir.lookup_service("svc-del", None),
+            IngressServiceLookup::NotFound { .. }
+        ));
+    }
+
+    #[test]
+    fn replica_pool_concurrent_upserts_never_mix_fields_and_converge() {
+        use std::sync::atomic::Ordering;
+        use std::thread;
+
+        let dir = IngressDirectory::new("apps.rvisor.local").unwrap();
+        let hosts = [
+            "c0.apps.rvisor.local",
+            "c1.apps.rvisor.local",
+            "c2.apps.rvisor.local",
+            "c3.apps.rvisor.local",
+        ];
+        let profiles: Vec<IngressTarget> = (0u64..4)
+            .map(|i| {
+                let policy = match i {
+                    0 => BalancingPolicy::RoundRobin,
+                    1 => BalancingPolicy::LeastInFlight,
+                    2 => BalancingPolicy::LeastLoadedReported,
+                    _ => BalancingPolicy::BoundedConsistentHash {
+                        key: format!("k{i}"),
+                        load_bound: 110 + i as u32,
+                    },
+                };
+                let auth = if i % 2 == 0 {
+                    ServiceAuthMode::Public
+                } else {
+                    ServiceAuthMode::BearerToken
+                };
+                replica_pool(
+                    "svc-conc",
+                    10,
+                    10 + i,
+                    policy,
+                    i % 2 == 0,
+                    1_000 + i as u32,
+                    Some(2_000 + i),
+                    Some(10 + i as u32),
+                    vec![ready_replica(i + 1, 19000 + i as u16)],
+                    auth,
+                )
+            })
+            .collect();
+
+        for host in hosts {
+            dir.upsert_route(
+                10,
+                false,
+                host,
+                ExposureMode::SharedProxy,
+                profiles[0].clone(),
+                None,
+            )
+            .unwrap();
+        }
+
+        let done = Arc::new(AtomicBool::new(false));
+        let mut readers = Vec::new();
+        for _ in 0..4 {
+            let dir_r = dir.clone();
+            let done_r = Arc::clone(&done);
+            let profiles_r = profiles.clone();
+            readers.push(thread::spawn(move || {
+                while !done_r.load(Ordering::Acquire) {
+                    for host in hosts {
+                        match dir_r.lookup(host) {
+                            IngressLookupOutcome::Resolved(rec) => {
+                                assert!(
+                                    profiles_r.contains(&rec.target),
+                                    "observed mixed/torn replica pool state on {host}: {:?}",
+                                    rec.target
+                                );
+                            }
+                            other => panic!("expected Resolved for {host}, got {other:?}"),
+                        }
+                    }
+                }
+            }));
+        }
+
+        let mut writers = Vec::new();
+        for (idx, host) in hosts.into_iter().enumerate() {
+            let dir_w = dir.clone();
+            let profile = profiles[idx].clone();
+            writers.push(thread::spawn(move || {
+                for _ in 0..200 {
+                    dir_w
+                        .upsert_route(
+                            10,
+                            false,
+                            host,
+                            ExposureMode::SharedProxy,
+                            profile.clone(),
+                            None,
+                        )
+                        .unwrap();
+                }
+            }));
+        }
+
+        for w in writers {
+            w.join().unwrap();
+        }
+        done.store(true, Ordering::Release);
+        for r in readers {
+            r.join().unwrap();
+        }
+
+        let final_records: Vec<IngressLookupRecord> = hosts
+            .into_iter()
+            .map(|h| match dir.lookup(h) {
+                IngressLookupOutcome::Resolved(rec) => rec,
+                other => panic!("expected Resolved for {h}, got {other:?}"),
+            })
+            .collect();
+        for rec in &final_records[1..] {
+            assert_eq!(rec.target, final_records[0].target);
+            assert_eq!(rec.directory_version, final_records[0].directory_version);
+        }
+        assert!(profiles.contains(&final_records[0].target));
+    }
+
+    #[test]
+    fn replica_pool_patch_rejects_stale_pool_version_including_first_write() {
+        let dir = IngressDirectory::new("apps.rvisor.local").unwrap();
+        let make_patch = |drain: Option<u32>| ReplicaPoolPatch {
+            service_id: "svc-cas".to_owned(),
+            tenant_id: 10,
+            network_id: None,
+            balancing_policy: None,
+            scale_from_zero: None,
+            drain_timeout_ms: drain,
+            hold_timeout_ms: None,
+            max_held: None,
+            replicas: None,
+            auth_mode: None,
+        };
+
+        // 1. First-write race: read absent token, another writer creates the service first.
+        let (existing0, v_absent) = dir.service_pool(10, "svc-cas");
+        assert!(existing0.is_none());
+        dir.upsert_route(
+            10,
+            true,
+            "a.apps.rvisor.local",
+            ExposureMode::SharedProxy,
+            replica_pool(
+                "svc-cas",
+                10,
+                77,
+                BalancingPolicy::RoundRobin,
+                false,
+                5000,
+                None,
+                None,
+                vec![],
+                ServiceAuthMode::BearerToken,
+            ),
+            None,
+        )
+        .unwrap();
+        let ver_after_a = dir.directory_version();
+        let stale_first = dir
+            .upsert_route_patch_replacing(
+                10,
+                false,
+                "b.apps.rvisor.local",
+                ExposureMode::SharedProxy,
+                make_patch(None),
+                None,
+                Some(v_absent),
+            )
+            .unwrap();
+        assert!(matches!(stale_first, PatchUpsertOutcome::StalePoolVersion));
+        assert!(matches!(
+            dir.lookup("b.apps.rvisor.local"),
+            IngressLookupOutcome::NotFound { .. }
+        ));
+        assert_eq!(dir.directory_version(), ver_after_a);
+
+        // 2. Concurrent modification race: read v1, another writer updates to v2.
+        let (existing1, v1) = dir.service_pool(10, "svc-cas");
+        assert!(existing1.is_some());
+        dir.upsert_route(
+            10,
+            true,
+            "a.apps.rvisor.local",
+            ExposureMode::SharedProxy,
+            replica_pool(
+                "svc-cas",
+                10,
+                10,
+                BalancingPolicy::LeastInFlight,
+                true,
+                8000,
+                None,
+                None,
+                vec![],
+                ServiceAuthMode::Public,
+            ),
+            None,
+        )
+        .unwrap();
+        let ver_after_v2 = dir.directory_version();
+        let stale_mid = dir
+            .upsert_route_patch_replacing(
+                10,
+                false,
+                "b.apps.rvisor.local",
+                ExposureMode::SharedProxy,
+                make_patch(Some(9000)),
+                None,
+                Some(v1),
+            )
+            .unwrap();
+        assert!(matches!(stale_mid, PatchUpsertOutcome::StalePoolVersion));
+        assert!(matches!(
+            dir.lookup("b.apps.rvisor.local"),
+            IngressLookupOutcome::NotFound { .. }
+        ));
+        assert_eq!(dir.directory_version(), ver_after_v2);
+
+        // 3. Re-read current token v2 -> write succeeds and inherits v2's pool.
+        let (_, v2) = dir.service_pool(10, "svc-cas");
+        let committed = dir
+            .upsert_route_patch_replacing(
+                10,
+                false,
+                "b.apps.rvisor.local",
+                ExposureMode::SharedProxy,
+                make_patch(Some(9000)),
+                None,
+                Some(v2),
+            )
+            .unwrap();
+        let PatchUpsertOutcome::Committed(rec_b, None) = committed else {
+            panic!("expected Committed for current version token");
+        };
+        assert_eq!(rec_b.hostname, "b.apps.rvisor.local");
+        if let IngressTarget::ReplicaPool {
+            network_id,
+            drain_timeout_ms,
+            auth_mode,
+            ..
+        } = &rec_b.target
+        {
+            assert_eq!(*network_id, 10);
+            assert_eq!(*drain_timeout_ms, 9000);
+            assert_eq!(*auth_mode, ServiceAuthMode::Public);
+        } else {
+            panic!("expected ReplicaPool");
+        }
+
+        // 4. Delete-all race: read v3, all hosts deleted, stale v3 is refused.
+        let (_, v3) = dir.service_pool(10, "svc-cas");
+        dir.delete_route(10, false, "a.apps.rvisor.local").unwrap();
+        dir.delete_route(10, false, "b.apps.rvisor.local").unwrap();
+        let stale_deleted = dir
+            .upsert_route_patch_replacing(
+                10,
+                false,
+                "c.apps.rvisor.local",
+                ExposureMode::SharedProxy,
+                make_patch(None),
+                None,
+                Some(v3),
+            )
+            .unwrap();
+        assert!(matches!(
+            stale_deleted,
+            PatchUpsertOutcome::StalePoolVersion
+        ));
+        assert!(matches!(
+            dir.lookup("c.apps.rvisor.local"),
+            IngressLookupOutcome::NotFound { .. }
+        ));
     }
 }

@@ -671,6 +671,7 @@ impl ApiRpcHandler {
                 RpcError::new(code, msg)
             }
             SnapshotOpError::StopNotRecorded(msg) => RpcError::new(StatusCode::Aborted, msg),
+            SnapshotOpError::StopUnconfirmed(msg) => RpcError::new(StatusCode::Unavailable, msg),
             SnapshotOpError::WorkerNotFound(msg) | SnapshotOpError::WorkerUnreachable(msg) => {
                 RpcError::new(StatusCode::Unavailable, msg)
             }
@@ -1356,7 +1357,9 @@ mod tests {
 
     use crate::backend::{ApiBackend, LogBackend};
     use crate::directory::{CertificateKeySource, IngressDirectory, TenantAliasDirectory};
-    use crate::internal_ingress::{IngressSignRateLimit, SignRateLimiter};
+    use crate::internal_ingress::{
+        IngressSignRateLimit, SignRateLimiter, VersionWaiterSlots, WakeDemandTracker,
+    };
     use crate::routes::AdminKeyHash;
     use crate::tenancy::TenantRegistry;
 
@@ -1376,6 +1379,8 @@ mod tests {
             functions: Arc::new(crate::functions::FunctionPoolStore::default()),
             workflows: crate::workflows::WorkflowStore::new(),
             ingress_wakeup_handler: None,
+            wake_demand: WakeDemandTracker::new(),
+            version_waiters: VersionWaiterSlots::new(1),
             ingress_remote_signer: None,
             ingress_sign_limiter: SignRateLimiter::new(IngressSignRateLimit::default()),
             cron_triggers: crate::cron::CronTriggerStore::new(),
@@ -1387,6 +1392,7 @@ mod tests {
             enable_batch_tier: false,
             stop: Arc::new(AtomicBool::new(false)),
             attaches: crate::console::AttachSlots::new(1),
+            execs: crate::exec::ExecSlots::new(1),
             peer_key: None,
             attach_ticket_issuer: None,
             attach_ticket_ttl_ms: rvisor_protocol::DEFAULT_ATTACH_TICKET_TTL_MS,

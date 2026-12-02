@@ -17,6 +17,9 @@ rvisor-infra-svid = { workspace = true }
 rustls = { workspace = true }
 rustls-pki-types = { workspace = true }
 
+[target.'cfg(unix)'.dependencies]
+signal-hook = { workspace = true }
+
 [lints]
 workspace = true
 

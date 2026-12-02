@@ -1,0 +1,355 @@
+# `data_workloads` — Data Primitive Workloads, Adapter Contract, and Checker
+
+Python 3.10+ standard-library-only package defining comparable and rvisor-only
+data-primitive workloads, the thin adapter interface they run against, and a
+standalone correctness checker over crash-safe JSONL operation histories.
+
+## Adapter Contract (`data_workloads/ports.py`)
+
+External comparable adapters (including a Modal comparator adapter) implement
+`Adapter` (`open_dict`, `open_queue`) and the port protocols for the
+capabilities they advertise; rvisor-only adapters additionally satisfy
+`CounterAdapter`, `LockAdapter`, `RingAdapter`, and `FullAdapter`. All port
+payloads use raw `bytes` and `str` keys so serialization never differs between
+runtimes.
+
+### Capabilities (`Adapter.capabilities() -> frozenset[str]`)
+
+- **Comparable ports** (implementable on Modal's public SDK in one call each):
+  - `dict` (`DictPort`): `put(key, value) -> None`, `get(key) -> bytes | None`
+  - `queue` (`QueuePort`): `put(item)`, `put_many(items)`,
+    `get(timeout=0.0) -> bytes | None`, `get_many(n, timeout=0.0) -> list[bytes]`
+    - **Removal semantics:** any item returned by `get` or `get_many` is removed
+      from the queue. Adapters over claim/ack queues (such as `rvisor`) must
+      claim and acknowledge before returning the item.
+    - **Visibility timeout and drain:** on claim/ack queues, a `get`/`get_many`
+      whose claim call times out or disconnects raises `Ambiguous(..., items=[])`.
+      Because the server may still hold the claimed item in-flight on a live
+      leader without the client knowing its payload, the workload records that
+      a consumer saw an ambiguous claim and extends `drain()` past the queue's
+      visibility timeout (exposed via `visibility_timeout_s` on the queue port
+      or `WorkloadConfig.queue_visibility_timeout_s`) before declaring the queue
+      idle. That lets any in-flight claim expire and re-queue for delivery
+      instead of producing a false-positive `queue_dropped_item`.
+- **rvisor-only ports**:
+  - `dict_cas` (`VersionedDictPort`, extending `DictPort`):
+    `get_versioned(key) -> tuple[bytes, int] | None`,
+    `cas(key, expected_version, value) -> tuple[bool, int]`
+  - `counter` (`CounterPort`): `add(delta) -> int`, `get() -> int`
+  - `lock` (`LockPort`, distinct holder per `open_lock`):
+    `acquire(ttl, timeout) -> int | None`, `check() -> bool`, `release() -> None`
+  - `ring` (`RingPort`): `append(item) -> int`,
+    `read(reader, max_items, timeout=0.0, *, server_cursor=False) -> list[tuple[int, bytes]]`
+    (raises `RingLagged` when behind `earliest_seq`),
+    `seek_earliest(reader) -> int`
+  - `future`: reserved capability name (`future_wakeup` is not implemented yet).
+
+### Failure Exceptions: `Rejected` vs `Ambiguous`
+
+- `Rejected`: the operation **definitely did not apply** and is safe to retry.
+- `Ambiguous`: the operation **may or may not have applied** and must not be
+  blindly retried for non-idempotent operations. For queue `get`/`get_many`,
+  `items` carries known claimed payloads (`[]` before ack, or `None` if unknown).
+
+### Required Labels (`Adapter.labels() -> dict[str, str]`)
+
+Every adapter returns at least `runtime`, `consistency` (`"linearizable"` /
+`"strong"` / `"serializable"` enables per-client monotonic Dict reads,
+observed-ambiguous rollback checks, and `dict_stale_final_read`; `"stale_ok"` /
+`"eventual"` disables them while still checking `dict_phantom_value`),
+and `durability`. Checking a `dict_rw` history that omits the `meta` header or
+`labels.consistency` fails with exit status `2` (bad input) rather than silently
+downgrading consistency checks.
+
+## Crash-Safe History Format (`data_workloads/history.py`)
+
+One compact JSON object per line (JSONL), flushed to the OS (`flush()`, not
+`fsync`) on every record so a client killed with `SIGKILL` loses at most the
+final partial line:
+
+```json
+{"type":"meta","workload":"dict_rw","adapter":"rvisor","labels":{"runtime":"rvisor","consistency":"linearizable","durability":"raft"}}
+{"type":"start","workload":"dict_rw","client":"dict-c0","seq":0,"op":"put","key":"k:0:0","value":1,"start_ns":1000,"intended_ns":950}
+{"type":"end","workload":"dict_rw","client":"dict-c0","seq":0,"outcome":"ok","end_ns":2000}
+```
+
+- Every `start` record carries everything needed to treat the operation as
+  `ambiguous` (`workload`, `client`, per-client `seq`, `op`, `key`, intended
+  `value`, `start_ns`, optional `intended_ns`, and op metadata such as `delta`,
+  `max_items`, or `queue`).
+- A `start` record with no matching `end` record is treated as `ambiguous` by
+  the checker (accepted in both resolutions: applied or not applied).
+- A truncated partial JSON line is tolerated **only** as the final non-empty
+  line of a file; malformed JSON earlier in a file fails with exit status `2`.
+- `outcome` on `end` records is `"ok"`, `"rejected"`, or `"ambiguous"`.
+- `start_ns`, `end_ns`, and `intended_ns` come from that client's local
+  `time.monotonic_ns()`. The checker never compares timestamps across clients,
+  and reports `latency_ms` (from `start_ns`) plus `intended_latency_ms` (from
+  `intended_ns`) whenever `intended_ns` is recorded.
+
+## Workloads and Invariants (`workloads.py`, `checker.py`)
+
+Every client exposes a `.step(recorder, ..., intended_ns=None)` method. Steps
+that can block (`QueueConsumerClient`, `QueueRevisionsConsumerClient`,
+`LockFencingClient`, `RingReaderClient`) accept `timeout` from the caller, and
+no step ever waits on another client.
+
+- **`dict_rw`** (comparable): disjoint per-client keys (`k:{client_index}:{slot}`),
+  strictly increasing versions, cross-client reads, final read phase.
+  - Driver requirements: `client_index` must be unique across processes (two
+    different clients putting the same key is rejected as a bad history with
+    exit status `2`), versions start at 1 (a put of a lower value is a bad
+    history), and final reads (`final_read()`) must start after every client
+    has finished its puts and gets.
+  - Invariants: reads only return written (`ok` or `ambiguous`) versions
+    (`dict_phantom_value`, enforced under every consistency label); under
+    linearizable labels, per-client monotonic reads (including
+    read-your-own-writes), no rollback below any version observed by a `get`,
+    and final reads match at least `max(last_acked, max_observed_get)` (or an
+    ambiguous write when no `ok` write or `get` observed a version). Under
+    non-linearizable labels (`stale_ok` / `eventual`), `dict_stale_final_read`
+    and `dict_non_monotonic_read` are skipped.
+- **`queue_mpmc`** (comparable): producers put unique items (`put`/`put_many`);
+  consumers remove (`get`/`get_many`) and drain.
+  - Invariants: every `ok` put delivered once (unless covered by an ambiguous
+    removal); `ambiguous` put delivered 0 or 1 times; no phantom deliveries
+    (including in `claimed_items` on ambiguous gets).
+- **`queue_revisions`** (comparable): two queues `fnq:<name>@1` and
+  `fnq:<name>@2`; producers put to `@1` then switch to `@2`, while consumers
+  drain both. A consumer stays on one queue until a read there comes back
+  empty, then moves to the other.
+  - Invariants: `queue_mpmc` invariants hold per queue, and no item put to one
+    queue is ever delivered (or claimed) from the other.
+- **`counter_contend`** (rvisor-only): concurrent increments + final read.
+  - Invariants: every `ok` add return value lies within achievable delta bounds;
+    the final value lies within
+    `[acked_sum + ambig_neg_sum, acked_sum + ambig_pos_sum]`. When no negative
+    delta is observed (symmetrically, no positive delta): `ok` returns of adds
+    with a non-zero delta are unique, a client's `add(delta)` returns at least
+    its previous return plus `delta`, and the final value does not roll back
+    past the extreme observed `add` value.
+- **`lock_fencing`** (rvisor-only): short-TTL lock contention with stalls past
+  TTL, versioned-CAS register writes refusing stale tokens, and a final register
+  read per client.
+  - Invariants: fencing tokens are unique and monotonic per client; `check()`
+    never returns `valid=True` for a token older than one the client already
+    observed; accepted and observed register versions have strictly increasing
+    tokens.
+- **`ring_fanout`** (rvisor-only): unique appends + independent readers
+  recovering via `seek_earliest` on `RingLagged`.
+  - Driver requirement: end every ring reader with `drain()` after all appenders
+    have stopped (`RingReaderClient.drain()` marks its reads with
+    `meta={"drain": True}`). A reader whose last operation is rejected,
+    ambiguous, unfinished, a lag report, or not an empty drain read is simply
+    not checked for `ring_dropped_append`.
+  - Invariants: per-appender monotonic append sequences; ambiguous appends may
+    appear at most at one sequence number; entries within one read are
+    consecutive; a reader's `seek_earliest` positions never go backwards, and
+    no read in either cursor mode returns a sequence number below the reader's
+    highest `seek_earliest` position; every reader that finishes with an `ok`
+    empty drain read observes the highest acknowledged sequence number (in
+    `server` cursor mode, up to the ambiguous-read budget below).
+  - In `client` cursor mode only: reads continue exactly where the previous
+    read ended, and the first non-empty read after `seek_earliest -> c` does
+    not skip past `c`. In `server` cursor mode neither is checked between
+    reads, because a leader change resets the stored cursor to the earliest
+    retained entry without a lag report; reads still cannot return a sequence
+    number below the reader's highest `seek_earliest` position. In `server`
+    cursor mode, ambiguous reads (including unmatched `start` records) excuse
+    `ring_dropped_append` by at most the sum of their `meta.max_items`
+    (counting from the highest of `high_seq + 1`, the reader's highest
+    `seek_earliest` position and the highest `earliest_seq` of its lag reports, or
+    the lowest acknowledged sequence when none exists, through the highest
+    acknowledged sequence,
+    never cleared by later acknowledged reads because a timed-out fetch can
+    execute late; an ambiguous read with `max_items` omitted or `0` remains
+    unboundedly exempt for older histories and unbounded reads).
+  - Default `cursor_mode="client"` tracks cursors client-side across failover;
+    `cursor_mode="server"` uses the server-stored cursor (`from_seq=u64::MAX`,
+    not replicated across Raft failover) and counts post-failover re-deliveries
+    in `ring_redelivered` (reported, not a violation).
+
+## Open-Loop Driver Example
+
+An external driver controls the arrival schedule on each client's monotonic
+clock and passes `intended_ns` (and `timeout` for blocking steps):
+
+```python
+import time
+from data_workloads.history import HistoryRecorder
+from data_workloads.memory import MemoryAdapter
+from data_workloads.workloads import (
+    QueueConsumerClient,
+    QueueProducerClient,
+    WorkloadConfig,
+)
+
+adapter = MemoryAdapter()
+cfg = WorkloadConfig(name_prefix="openloop", num_clients=2, payload_bytes=64)
+prod = QueueProducerClient(adapter, cfg, "q-p0", 0)
+cons = QueueConsumerClient(adapter, cfg, "q-c0", 0)
+
+interval_ns = 10_000_000  # 100 ops/s
+next_send_ns = time.monotonic_ns()
+with HistoryRecorder("/tmp/openloop.jsonl", workload="queue_mpmc", adapter=adapter.name, labels=adapter.labels()) as rec:
+    for _ in range(20):
+        now_ns = time.monotonic_ns()
+        if next_send_ns > now_ns:
+            time.sleep((next_send_ns - now_ns) / 1e9)
+        prod.step(rec, intended_ns=next_send_ns)
+        cons.step(rec, timeout=0.05, intended_ns=next_send_ns)
+        next_send_ns += interval_ns
+    cons.drain(rec)
+```
+
+## Commands
+
+Run from the repository root with `PYTHONDONTWRITEBYTECODE=1` and
+`PYTHONPATH=crates/rvisor-infra-data/workloads` (add `:python/src` for rvisor):
+
+```sh
+# Self-test unit suite (reference adapter + all fault-injecting variants)
+PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s crates/rvisor-infra-data/workloads -p 'test_*.py' -v
+
+# Run workloads against the in-process reference adapter (prints RESULT lines)
+PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=crates/rvisor-infra-data/workloads \
+  python3 -m data_workloads run --adapter memory --workloads all --clients 4 --ops 50 --out-dir /tmp/dw-out
+
+# Run workloads against a live rvisor-infra-data cluster
+PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=crates/rvisor-infra-data/workloads:python/src \
+  python3 -m data_workloads run --adapter rvisor \
+    --urls 127.0.0.1:4001,127.0.0.1:4002,127.0.0.1:4003 \
+    --workloads all --ring-cursor-mode both --clients 2 --duration 12 --out-dir /tmp/dw-rvisor
+
+# Check recorded history files standalone (exit 0=clean, 1=violation, 2=bad input)
+PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=crates/rvisor-infra-data/workloads \
+  python3 -m data_workloads check /tmp/dw-out
+```
+
+### Incomplete runs
+
+A drain ends when `drain_idle_rounds` reads in a row come back empty. It gives
+up when `--drain-timeout` seconds (default 20; keep it above a second, since
+the empty reads that end a drain also take time) pass without progress, however
+long the whole drain takes. Progress is a queue item this drain has not been
+handed before, or a ring read that goes past the highest sequence number this
+drain has seen, so a service that hands out the same thing forever does not
+keep a drain alive. A server-cursor ring reader whose stored cursor a leader
+change has reset reads the retained entries again; those reads count as
+progress while they keep moving forward, for up to three such resets in one
+drain. Anything else is retried after a short pause. After an ambiguous queue
+claim the drain waits out the
+visibility timeout once more, and no longer than that however many claims stay
+ambiguous. A drain also stops after `drain_cap_s` (30 minutes) in any case, and
+a final read gives up after `final_read_timeout_s`. Each of these raises
+`WorkloadIncomplete`.
+
+`run` then still checks every history, prints every `RESULT` line with
+`incomplete=1` on the workloads that gave up, lists them under `incomplete` in
+`summary.json` (whose `ok` is then `false`) and on standard error. What an
+incomplete workload left behind is not told apart from what was lost: its
+`violations` count, and a later `check` of its history, may report
+`queue_dropped_item` or `ring_dropped_append` for items that were only never
+read. The exit status is `1` if a workload that completed has a violation,
+otherwise `3` if any workload is incomplete, otherwise `0`.
+
+### Across hosts
+
+`cross_host_run.py` starts one `rvisor-infra-data` node on each of three or more
+hosts over ssh, runs `data_workloads run` with the selected workloads from
+another host, kills the leader with `SIGKILL` after `--kill-after` seconds of
+load, writes the mark file and lets the run go on for `--after-kill` seconds:
+
+```sh
+python3 crates/rvisor-infra-data/workloads/cross_host_run.py \
+    --node USER@NODE1=ADDR1 --node USER@NODE2=ADDR2 --node USER@NODE3=ADDR3 \
+    --client USER@CLIENT --node-bin PATH/rvisor-infra-data --src PATH/CHECKOUT
+```
+
+What it needs:
+
+- Non-interactive ssh (`BatchMode`) from the machine it runs on to every host,
+  and Linux with `python3` on every host, the node hosts included: the script
+  starts, inspects and stops everything through a small Python helper it sends
+  over ssh.
+- `ADDR`, the IPv4 address the other hosts reach that node at.
+- The service binary, built beforehand (`cargo build --release -p rvisor-infra-data`)
+  and copied to the same path on every node host, and a checkout of this
+  repository on the client host.
+
+Ports are picked free on each node just before it starts; a node that then fails
+to bind ends the run with exit status 2.
+
+Exit status: that of `data_workloads run` (0, 1 or 3, as above) when the run
+happened as described: every node was up, the leader was killed while the
+workloads ran, and every workload has acknowledged operations before the kill
+and, in a clean run, after it. Anything else is exit status 2: a bad argument, a
+failed ssh, a node or the client not running when the leader is to be killed, a
+client that ended some other way or left no summary, the script interrupted or
+sent `SIGTERM`.
+
+On every exit the script stops what it started, by the pid and start time it
+recorded for each process, and removes the nodes' `state` directories. It leaves
+a run directory under `--work-dir` on each host: `pid`, `stdout.log`,
+`stderr.log` and, for a node that was not killed, `exit` for each node, and
+those plus `mark` and `hist/` (the histories and `summary.json`) for the client.
+It does not delete them.
+
+`tests/python_workloads.rs` runs the script in CI with an `ssh` stand-in that
+runs each command on the same machine: a clean run, a node binary that does not
+exist, and `SIGTERM` part-way. `tests/test_cross_host_run.py` covers the
+arguments and the exit status.
+
+This is the three-node leader-kill test of `tests/python_workloads.rs` with a
+real network between the members and `fdatasync` on each member's own disk. It
+is a correctness run: a handful of closed-loop Python clients does not load the
+service, so its operation counts are not throughput figures. Open-loop load,
+many client processes and the comparison with another runtime belong to the
+parity driver in `crates/rvisor-bench/parity`.
+
+#### Recorded run (evidence that the run is clean across hosts; nothing was decided from it)
+
+- **Command**, with the four destinations and three addresses filled in and the defaults otherwise
+  (four clients per workload, 120 s of load, the leader killed, 180 s more, `fdatasync`,
+  `--drain-timeout 60`):
+  ```sh
+  python3 crates/rvisor-infra-data/workloads/cross_host_run.py \
+      --node USER@NODE1=ADDR1 --node USER@NODE2=ADDR2 --node USER@NODE3=ADDR3 \
+      --client USER@CLIENT --node-bin PATH/rvisor-infra-data --src PATH/CHECKOUT --work-dir DIR
+  ```
+- **Commit:** `506a502e`, a commit of pull request #1602's branch on `58867ebd` of `main` (the
+  pull request is squashed when it merges, so the id is found through the pull request). The
+  script and the checkout on the client host were at that commit. The node binary was a
+  `--release` build made at `61f5f3e9`, an earlier commit of the same branch, with
+  `rustc 1.100.0 (0ef1bc386 2026-11-09)`, one checksum on the three node hosts; nothing the
+  binary is built from differs between the two commits (they differ in this directory and in
+  `tests/python_workloads.rs`). Later commits of the pull request change this file and
+  `tests/test_cross_host_run.py` only.
+- **Machines:** the script ran on an arm64 macOS laptop (Python 3.14). The four hosts are x86-64
+  virtual machines in one cloud region, Ubuntu 24.04.5, Python 3.12.3, reaching each other over
+  an overlay network. Nodes: 96 vCPU `Intel(R) Xeon(R) 6975P-C` with 743 GiB, and two with
+  64 vCPU `Intel(R) Xeon(R) Platinum 8488C` and about 248 GiB. Client: 192 vCPU
+  `Intel(R) Xeon(R) 6975P-C` with 371 GiB. All four are shared with other builds and tests
+  (1-minute load averages of 4 to 9 on the node hosts when the run started).
+- **Result:** exit status 0. All six workloads ran for about 304 s with no violation and none
+  incomplete; the leader was killed 124 s after the workloads started and another node led
+  afterwards. The 19 or 20 rejected and 2 to 4 ambiguous operations per workload are the ones in
+  flight around the kill. `ring_redelivered` is the server-cursor reader being handed retained
+  entries again after the leader change (#1440). Earlier runs of the same shape with earlier
+  forms of the script were also clean; they are not recorded here.
+- **Not shown by it:** throughput (see above), behaviour under a partition or a slow disk, more
+  than one fault, arm64 hosts.
+
+```text
+15:25:24 3 nodes started; leader is node 1
+15:25:25 workloads started on the client host; 120s until the leader is killed
+15:27:29 killed the leader, node 1, and wrote the mark
+RESULT workload=dict_rw consistency=linearizable durability=raft runtime=rvisor rvisor_consistency=regional ok=78649 rejected=20 ambiguous=4 violations=0 incomplete=0 ok_before_mark=35255 ok_after_mark=43394 duration_s=303.6744
+RESULT workload=queue_mpmc consistency=linearizable durability=raft runtime=rvisor rvisor_consistency=regional ok=39248 rejected=20 ambiguous=4 violations=0 incomplete=0 ok_before_mark=17450 ok_after_mark=21798 duration_s=304.0787 order_inversions=0
+RESULT workload=queue_revisions consistency=linearizable durability=raft runtime=rvisor rvisor_consistency=regional ok=39258 rejected=20 ambiguous=4 violations=0 incomplete=0 ok_before_mark=17447 ok_after_mark=21811 duration_s=304.4461 order_inversions=0
+RESULT workload=counter_contend consistency=linearizable durability=raft runtime=rvisor rvisor_consistency=regional ok=39232 rejected=20 ambiguous=4 violations=0 incomplete=0 ok_before_mark=17454 ok_after_mark=21778 duration_s=303.6662
+RESULT workload=lock_fencing consistency=linearizable durability=raft runtime=rvisor rvisor_consistency=regional ok=19282 rejected=19 ambiguous=2 violations=0 incomplete=0 ok_before_mark=7946 ok_after_mark=11336 duration_s=303.9632 stale_writes_refused=786 lock_takeovers=1208
+RESULT workload=ring_fanout consistency=linearizable durability=raft runtime=rvisor rvisor_consistency=regional ok=200104 rejected=20 ambiguous=4 violations=0 incomplete=0 ok_before_mark=85486 ok_after_mark=114618 duration_s=303.6722 ring_redelivered=17386 lag_events=0
+histories and summary.json: <work-dir>/data-workloads-run-351ab357/client/hist on the client host
+15:30:41 workloads finished with exit status 0; leader is now node 2
+```

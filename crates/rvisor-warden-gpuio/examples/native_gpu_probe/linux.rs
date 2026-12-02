@@ -17,7 +17,7 @@ use crate::share::{self, share_mapping};
 use crate::sys;
 
 const USAGE: &str = "\
-Usage: native_gpu_probe [--self-test] [--only PROBE] [--abi-profile VER] [--rounds N] [--iters N]
+Usage: native_gpu_probe [--self-test] [--only PROBE] [--abi-profile VER] [--rounds N] [--iters N] [--spin-ns NS[,NS,...]]
 
 Probes the NVIDIA driver on this host: broker hop latency of a real RM control,
 cross-process mmap of a device descriptor, and UVM process binding. Prints one raw
@@ -28,7 +28,8 @@ report. Exits 0 with a 'no NVIDIA device nodes' line when /dev/nvidiactl is abse
                       (default: all, in one process)
   --abi-profile VER   use this version-tree profile (e.g. 580.196.11) for layouts
   --rounds N          latency rounds per transport (default 3)
-  --iters N           timed calls per round (default 2000)";
+  --iters N           timed calls per round (default 2000)
+  --spin-ns NS,...    run q2 for count=256 and each time budget in nanoseconds";
 
 const PROBES: &[&str] = &["env", "q2", "q3-sysmem", "q3-vidmem", "q4-flags0", "q4-mps"];
 
@@ -43,6 +44,7 @@ struct Opts {
     abi_profile: Option<DriverVersion>,
     rounds: usize,
     iters: usize,
+    spin_ns: Vec<u64>,
 }
 
 fn parse_args(args: &[String]) -> Result<Opts, String> {
@@ -53,6 +55,7 @@ fn parse_args(args: &[String]) -> Result<Opts, String> {
         abi_profile: None,
         rounds: 3,
         iters: 2000,
+        spin_ns: Vec::new(),
     };
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -74,6 +77,18 @@ fn parse_args(args: &[String]) -> Result<Opts, String> {
             "--abi-profile" => {
                 let v = it.next().and_then(|v| DriverVersion::parse(v).ok());
                 o.abi_profile = Some(v.ok_or("--abi-profile needs a version like 580.196.11")?);
+            }
+            "--spin-ns" => {
+                let raw = it
+                    .next()
+                    .ok_or("--spin-ns needs a comma-separated list of nanoseconds")?;
+                let parsed: Result<Vec<u64>, _> =
+                    raw.split(',').map(|s| s.trim().parse::<u64>()).collect();
+                let list = parsed
+                    .ok()
+                    .filter(|v| !v.is_empty())
+                    .ok_or("--spin-ns needs non-negative integer nanoseconds")?;
+                o.spin_ns = list;
             }
             other => return Err(format!("unknown argument: {other}")),
         }
@@ -280,6 +295,49 @@ fn env_report(opts: &Opts, print: bool) -> Option<DriverAbi> {
     abi
 }
 
+fn run_q2_spin_compare(opts: &Opts) -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
+    let mut base_args = vec![
+        "--only".to_string(),
+        "q2".to_string(),
+        "--rounds".to_string(),
+        opts.rounds.to_string(),
+        "--iters".to_string(),
+        opts.iters.to_string(),
+    ];
+    if let Some(v) = opts.abi_profile {
+        base_args.push("--abi-profile".to_string());
+        base_args.push(v.to_string());
+    }
+    let cases: Vec<(String, Option<u64>)> =
+        std::iter::once(("RVISOR_GPUIO_SPIN=256".to_string(), None))
+            .chain(
+                opts.spin_ns
+                    .iter()
+                    .map(|&ns| (format!("RVISOR_GPUIO_SPIN_NS={ns}"), Some(ns))),
+            )
+            .collect();
+    for (label, ns) in cases {
+        println!("\n  -- q2 {label}");
+        let _ = std::io::stdout().flush();
+        let mut cmd = std::process::Command::new(&exe);
+        cmd.args(&base_args)
+            .env_remove("RVISOR_GPUIO_SPIN")
+            .env_remove("RVISOR_GPUIO_SPIN_NS");
+        match ns {
+            None => cmd.env("RVISOR_GPUIO_SPIN", "256"),
+            Some(v) => cmd.env("RVISOR_GPUIO_SPIN_NS", v.to_string()),
+        };
+        let status = cmd
+            .status()
+            .map_err(|e| format!("spawn q2 child ({label}): {e}"))?;
+        if !status.success() {
+            return Err(format!("q2 child ({label}) failed: {status}"));
+        }
+    }
+    Ok(())
+}
+
 fn probe_nvidia(opts: &Opts) -> i32 {
     println!("== native_gpu_probe (rvisor-warden-gpuio example) ==");
     let want = |p: &str| opts.only.as_deref().is_none_or(|o| o == p);
@@ -297,9 +355,15 @@ fn probe_nvidia(opts: &Opts) -> i32 {
     };
     if want("q2") {
         section("q2 broker hop: direct vs rvisor-warden-gpuio broker");
-        probe(&mut failures, "q2 rm hop", || {
-            rm_hop(&abi, opts.rounds, opts.iters)
-        });
+        if opts.spin_ns.is_empty() {
+            probe(&mut failures, "q2 rm hop", || {
+                rm_hop(&abi, opts.rounds, opts.iters)
+            });
+        } else {
+            probe(&mut failures, "q2 rm hop spin compare", || {
+                run_q2_spin_compare(opts)
+            });
+        }
     }
     for (name, vidmem, kind) in [
         (
@@ -442,11 +506,22 @@ fn self_test_static(f: &mut usize) {
     );
     expect(
         f,
-        "--only / --abi-profile parse",
-        a(&["--only", "q3-vidmem", "--abi-profile", "615.78.08"]).is_ok_and(|o| {
+        "--only / --abi-profile / --spin-ns parse",
+        a(&[
+            "--only",
+            "q3-vidmem",
+            "--abi-profile",
+            "615.78.08",
+            "--spin-ns",
+            "0,2000,20000",
+        ])
+        .is_ok_and(|o| {
             o.only.as_deref() == Some("q3-vidmem")
                 && o.abi_profile == Some(DriverVersion::new(615, 78, 8))
-        }) && a(&["--only", "q9"]).is_err(),
+                && o.spin_ns == vec![0, 2000, 20000]
+        }) && a(&["--only", "q9"]).is_err()
+            && a(&["--spin-ns", ""]).is_err()
+            && a(&["--spin-ns", "abc"]).is_err(),
     );
     let size = |ver: &str, cmd: u32| {
         v(ver)

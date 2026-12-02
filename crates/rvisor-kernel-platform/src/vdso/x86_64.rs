@@ -1087,6 +1087,26 @@ mod linux_tsc {
         tsc_hz_from_cpuid_leaf15(leaf15.eax, leaf15.ebx, leaf15.ecx)
     }
 
+    /// KVM can supply a virtual TSC rate in kHz even when leaf 0x15 is empty.
+    /// Only interpret the timing leaf under its advertised hypervisor signature.
+    pub(super) fn kvm_tsc_freq_hz(
+        cpuid: impl Fn(u32) -> core::arch::x86_64::CpuidResult,
+    ) -> Option<u64> {
+        if cpuid(1).ecx & (1 << 31) == 0 {
+            return None;
+        }
+        let hv = cpuid(0x4000_0000);
+        if hv.eax < 0x4000_0010
+            || hv.ebx.to_le_bytes() != *b"KVMK"
+            || hv.ecx.to_le_bytes() != *b"VMKV"
+            || hv.edx.to_le_bytes() != *b"M\0\0\0"
+        {
+            return None;
+        }
+        let hz = u64::from(cpuid(0x4000_0010).eax) * 1000;
+        (hz != 0 && compute_mult_shift(hz).is_some()).then_some(hz)
+    }
+
     /// Sample a tightly bracketed `(tsc_midpoint, host_mono_ns)` pair by taking
     /// up to 8 back-to-back readings and selecting the narrowest `t_b - t_a`
     /// bracket, filtering out timer interrupts and hypervisor preemptions.
@@ -1181,7 +1201,7 @@ mod linux_tsc {
     ///
     /// 1. Returns `None` immediately if [`has_invariant_tsc`] is `false`.
     /// 2. Returns the process-wide cached frequency if already determined.
-    /// 3. Queries CPUID leaf `0x15` via [`detect_tsc_freq_hz`].
+    /// 3. Queries CPUID leaf `0x15`, then the advertised KVM timing leaf.
     /// 4. Falls back to a one-time median-of-3 × 5 ms sandwich calibration against
     ///    `host.monotonic_nanos()`, caching the result process-wide so subsequent
     ///    sandbox installations are instant.
@@ -1202,7 +1222,11 @@ mod linux_tsc {
             return Some(cached);
         }
 
-        let freq = resolve_tsc_freq_hz(true, detect_tsc_freq_hz, || measure_tsc_bracket_hz(host))?;
+        let freq = resolve_tsc_freq_hz(
+            true,
+            || detect_tsc_freq_hz().or_else(|| kvm_tsc_freq_hz(core::arch::x86_64::__cpuid)),
+            || measure_tsc_bracket_hz(host),
+        )?;
         CACHED_TSC_FREQ_HZ.store(freq, Ordering::Release);
         Some(freq)
     }
@@ -1433,8 +1457,48 @@ pub unsafe fn install_x86_64_vdso<H: Host, P: Platform + ?Sized>(
 #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
 mod tests {
     use super::linux_tsc::{resolve_tsc_freq_hz, tsc_hz_from_cpuid_leaf15};
+
     use crate::vdso::{VvarData, VvarError, VvarUpdater, read_vvar_consistent};
     use rvisor_kernel_core::Host;
+
+    #[test]
+    fn kvm_tsc_frequency_requires_an_advertised_kvm_timing_leaf() {
+        use core::arch::x86_64::CpuidResult;
+        let detect = |hypervisor, signature, max_leaf, khz| {
+            super::linux_tsc::kvm_tsc_freq_hz(|leaf| {
+                let mut value = CpuidResult {
+                    eax: 0,
+                    ebx: 0,
+                    ecx: 0,
+                    edx: 0,
+                };
+                match leaf {
+                    1 => value.ecx = if hypervisor { 1 << 31 } else { 0 },
+                    0x4000_0000 => {
+                        assert!(hypervisor);
+                        value.eax = max_leaf;
+                        value.ebx = u32::from_le_bytes(signature);
+                        value.ecx = u32::from_le_bytes(*b"VMKV");
+                        value.edx = u32::from_le_bytes(*b"M\0\0\0");
+                    }
+                    0x4000_0010 => {
+                        assert!(max_leaf >= leaf && signature == *b"KVMK");
+                        value.eax = khz;
+                    }
+                    _ => panic!("unexpected CPUID leaf {leaf:x}"),
+                }
+                value
+            })
+        };
+        assert_eq!(
+            detect(true, *b"KVMK", 0x4000_0010, 2_700_000),
+            Some(2_700_000_000)
+        );
+        assert_eq!(detect(true, *b"KVMK", 0x4000_0010, 0), None);
+        assert_eq!(detect(true, *b"KVMK", 0x4000_0001, 2_700_000), None);
+        assert_eq!(detect(true, *b"XenV", 0x4000_0010, 2_700_000), None);
+        assert_eq!(detect(false, *b"KVMK", 0x4000_0010, 2_700_000), None);
+    }
 
     #[test]
     fn cpuid_leaf15_crystal_clock_hz_exact_and_edge_cases() {

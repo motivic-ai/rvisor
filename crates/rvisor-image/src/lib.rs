@@ -8,6 +8,7 @@
 //! flat, fixed-layout inode/dirent/extent tables with image-local inode IDs (`1..=N`, root `1`).
 
 pub mod build;
+pub mod context_upload;
 pub mod delta;
 pub mod dockerfile;
 pub mod error;
@@ -18,16 +19,29 @@ pub mod ingest;
 pub mod json;
 pub mod overlay;
 pub mod reader;
+pub mod receipt;
 pub mod registry;
 pub mod spec;
 
 pub use build::{
     BUILD_INDEX_HEADER_LEN, BUILD_INDEX_MAGIC, BUILD_INDEX_VERSION, BUILD_STEP_ENTRY_LEN,
     BuildContext, BuildIndex, BuildOptions, BuildPlan, BuildStagePlan, BuildStep, BuildStepKind,
-    CopyFrom, CopySourceFs, MIN_BUILD_INDEX_VERSION, STEP_CACHE_KEY_DOMAIN, StepCacheKey,
-    StepParent, compute_step_cache_key, ingest_build_context, ingest_build_context_with_ignore,
+    CopyFrom, CopySourceFs, MAX_PLAN_RETAINED_BYTES, MAX_STAGE_ARG_BYTES, MAX_STAGE_ARGS,
+    MAX_STAGE_ENV_BYTES, MAX_STAGE_ENV_VARS, MAX_STAGE_WORKDIR_BYTES, MIN_BUILD_INDEX_VERSION,
+    STEP_CACHE_KEY_DOMAIN, StepCacheKey, StepParent, compute_step_cache_key, ingest_build_context,
+    ingest_build_context_with_ignore,
 };
-pub use delta::{DeltaContent, DeltaInode, DeltaNode, ImageDelta, commit_image_delta};
+pub use context_upload::{
+    CommitResult, ContextEntry, ContextEntryKind, ContextUploadError, ContextUploadOptions,
+    CountingStore, MAX_CONTEXT_ENTRIES, MAX_MISSING_DIGESTS, MAX_PUT_FILE_BYTES,
+    MAX_PUT_FILES_COUNT, MAX_PUT_FILES_TOTAL_BYTES, PutFilesResult, TarContextResult,
+    commit as commit_context, data_blob_id, index_blob_id, ingest_tar as ingest_context_tar,
+    listing as context_listing, missing as missing_context_digests, put_files as put_context_files,
+};
+pub use delta::{
+    DeltaContent, DeltaInode, DeltaInodeMap, DeltaNode, ImageDelta, commit_delta_with_inode_map,
+    commit_image_delta,
+};
 pub use dockerfile::{
     AddInstruction, ArgDecl, CommandForm, CopyInstruction, CopySource, DockerIgnore, Dockerfile,
     Healthcheck, Heredoc, Instruction, InstructionKind, KeyValue, ParserDirectives, RunInstruction,
@@ -60,6 +74,10 @@ pub use overlay::{
     OverlayPatchData, apply_overlay_to_image,
 };
 pub use reader::{DirEntryRef, ImageReader, MAX_SYMLINK_DEPTH, ResolvedExtent};
+pub use receipt::{
+    IMAGE_BUILD_RECEIPT_MAGIC, IMAGE_BUILD_RECEIPT_PAYLOAD_LEN, IMAGE_BUILD_RECEIPT_VERSION,
+    ImageBuildReceipt, MIN_IMAGE_BUILD_RECEIPT_VERSION, is_image_build_receipt,
+};
 pub use registry::{
     HttpRegistryTransport, ImageRef, ImageReference, OciRegistryClient, PullOptions, PullResult,
     PullStats, RegistryAuth, RegistryHttpTransport, RegistryRequest, RegistryResponse,

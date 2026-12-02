@@ -9,7 +9,7 @@ use std::os::unix::net::UnixStream;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -40,7 +40,7 @@ const RENEW_WRITE_TIMEOUT: Duration = Duration::from_millis(100);
 const RESIZE_WRITE_TIMEOUT: Duration = Duration::from_millis(100);
 const REATTACH_PROBE_TIMEOUT: Duration = Duration::from_millis(500);
 const EXITED_FOLLOWUP_TIMEOUT: Duration = Duration::from_millis(200);
-const EXIT_JOURNAL_GRACE_WAIT: Duration = Duration::from_millis(200);
+pub(crate) const EXIT_JOURNAL_GRACE_WAIT: Duration = Duration::from_millis(200);
 const EXIT_JOURNAL_POLL_STEP: Duration = Duration::from_millis(10);
 const MONITOR_IDLE_POLL: Duration = Duration::from_millis(25);
 const MONITOR_TERMINATING_POLL: Duration = Duration::from_millis(20);
@@ -108,6 +108,7 @@ pub struct SandboxControl {
     /// or `0` when none is pending. Written lock-free from the console thread and flushed
     /// on the sandbox's own supervisor thread once the warden session negotiates >= v3.
     pending_resize: AtomicU32,
+    in_flight_execs: AtomicUsize,
 }
 
 impl Default for SandboxControl {
@@ -132,6 +133,7 @@ impl SandboxControl {
             ready: AtomicBool::new(false),
             next_corr_id: AtomicU64::new(10),
             pending_resize: AtomicU32::new(0),
+            in_flight_execs: AtomicUsize::new(0),
         }
     }
 
@@ -153,6 +155,7 @@ impl SandboxControl {
             ready: AtomicBool::new(false),
             next_corr_id: AtomicU64::new(10),
             pending_resize: AtomicU32::new(0),
+            in_flight_execs: AtomicUsize::new(0),
         }
     }
 
@@ -457,6 +460,14 @@ impl SandboxControl {
         guard.exit_reason
     }
 
+    pub(crate) fn can_exec(&self) -> bool {
+        self.ready.load(Ordering::Acquire) && self.is_alive()
+    }
+
+    pub(crate) fn in_flight_execs(&self) -> &AtomicUsize {
+        &self.in_flight_execs
+    }
+
     /// Record that the warden reported (or was re-attached in) `Running`.
     pub fn mark_ready(&self) {
         self.ready.store(true, Ordering::Release);
@@ -745,8 +756,9 @@ pub struct FreshLaunchSpec {
     pub socket_path: PathBuf,
     pub exit_journal_path: PathBuf,
     pub warden_bin: PathBuf,
-    /// Job directory of a bare job; `warden_bin` is then this binary, run as `--personality bare`.
-    pub bare_job_dir: Option<PathBuf>,
+    /// Job directory of a self-supervised job (`bare` or `image-build`); `warden_bin` is
+    /// then this binary, run under `--personality bare` or `--personality image-build`.
+    pub job_dir: Option<PathBuf>,
     pub inherit_warden_stdout: bool,
     pub blob_dir: PathBuf,
     pub correlation_id: u64,
@@ -838,9 +850,11 @@ pub fn spawn_reattached_supervisor(
     reattached: ReattachedWarden,
 ) -> io::Result<thread::JoinHandle<()>> {
     let job_id = reattached.record.job_id;
+    let attempt = reattached.record.attempt;
     let control = Arc::clone(&reattached.control);
     let shared_rollback = Arc::clone(&shared);
     let name = format!("reattach-{}-{}", job_id.shard, job_id.sequence);
+    shared.register_reattached_job_series(&reattached.record);
     match thread::Builder::new().name(name).spawn(move || {
         monitor_warden_until_exit(
             shared,
@@ -855,6 +869,7 @@ pub fn spawn_reattached_supervisor(
         Err(err) => {
             control.mark_closed();
             shared_rollback.rollback_reattached_in_memory(job_id);
+            shared_rollback.discard_job_series(job_id, attempt);
             Err(err)
         }
     }
@@ -887,7 +902,7 @@ fn run_fresh_supervisor(shared: Arc<WorkerShared>, mut spec: FreshLaunchSpec) {
     // The create deadline, read once and kept on the monotonic clock: it bounds start-up.
     let start_deadline = Instant::now()
         + Duration::from_millis(spec.item.deadline_unix_ms.saturating_sub(now_unix_ms()));
-    let runtime = if spec.bare_job_dir.is_some() {
+    let runtime = if spec.job_dir.is_some() {
         JobRuntime::Bare
     } else {
         JobRuntime::Rvisor
@@ -914,7 +929,7 @@ fn run_fresh_supervisor(shared: Arc<WorkerShared>, mut spec: FreshLaunchSpec) {
         );
         return;
     }
-    if spec.bare_job_dir.is_none()
+    if spec.job_dir.is_none()
         && matches!(spec.item.source, SpawnSource::ColdBoot { spec: s } if s.is_zero())
     {
         drop(spec.prestarted.take());
@@ -1014,6 +1029,7 @@ fn run_fresh_supervisor(shared: Arc<WorkerShared>, mut spec: FreshLaunchSpec) {
                     let _ = fs::remove_file(net::nic_socket_path(&spec.socket_path));
                     let _ = fs::remove_file(&spec.exit_journal_path);
                     if after_spawn_ran {
+                        shared.discard_job_series(spec.item.job_id, spec.item.attempt);
                         shared.run_on_exit_committed_hooks(
                             spec.item.job_id,
                             spec.item.attempt.0,
@@ -1098,6 +1114,7 @@ fn run_fresh_supervisor(shared: Arc<WorkerShared>, mut spec: FreshLaunchSpec) {
         control_socket_path: spec.socket_path,
         exit_journal_path: spec.exit_journal_path,
         runtime,
+        is_image_build: matches!(spec.item.source, SpawnSource::ImageBuild { .. }),
     };
 
     // Upgrade fresh rvisor wardens above DEFAULT_FRAME_VERSION (e.g. v2 -> v3 for
@@ -1137,8 +1154,14 @@ fn try_launch_warden_until_ready(
             let _ = fs::remove_file(&spec.exit_journal_path);
 
             let mut cmd = Command::new(&spec.warden_bin);
-            if let Some(ref dir) = spec.bare_job_dir {
-                cmd.args(["--personality", "bare", "--job-dir"]).arg(dir);
+            if let Some(ref dir) = spec.job_dir {
+                let personality = if matches!(spec.item.source, SpawnSource::ImageBuild { .. }) {
+                    "image-build"
+                } else {
+                    "bare"
+                };
+                cmd.args(["--personality", personality, "--job-dir"])
+                    .arg(dir);
             }
             let console_hub = shared.consoles().filter(|_| spec.console.is_some());
             let mut child = match cmd
@@ -1224,6 +1247,7 @@ fn try_launch_warden_until_ready(
             lease,
             &nic_socket,
             child.id(),
+            None,
         ) {
             return LaunchAttemptOutcome::TerminalFailure {
                 child: Some(child),
@@ -1259,7 +1283,9 @@ fn try_launch_warden_until_ready(
     }
 
     let start_msg = match spec.item.source {
-        SpawnSource::ColdBoot { spec: spec_blob } | SpawnSource::Bare { spec: spec_blob } => {
+        SpawnSource::ColdBoot { spec: spec_blob }
+        | SpawnSource::Bare { spec: spec_blob }
+        | SpawnSource::ImageBuild { spec: spec_blob } => {
             WardenControlMessage::StartColdBoot(WardenStartColdBoot {
                 job_id: spec.item.job_id,
                 worker_id: spec.worker_id,
@@ -1482,9 +1508,9 @@ fn connect_warden_socket(
     }
 }
 
-/// The worker's switch, for a job that gets a NIC: every warden job, no bare job.
+/// The worker's switch, for a job that gets a NIC: every warden job, no bare or image-build job.
 fn job_net<'a>(shared: &'a WorkerShared, spec: &FreshLaunchSpec) -> Option<&'a net::WorkerNet> {
-    shared.net().filter(|_| spec.bare_job_dir.is_none())
+    shared.net().filter(|_| spec.job_dir.is_none())
 }
 
 fn fail_startup(
@@ -1494,7 +1520,7 @@ fn fail_startup(
     code: i32,
     message: String,
 ) {
-    let runtime = if spec.bare_job_dir.is_some() {
+    let runtime = if spec.job_dir.is_some() {
         JobRuntime::Bare
     } else {
         JobRuntime::Rvisor
@@ -1504,7 +1530,7 @@ fn fail_startup(
     let _ = fs::remove_file(&spec.socket_path);
     let _ = fs::remove_file(net::nic_socket_path(&spec.socket_path));
     let _ = fs::remove_file(&spec.exit_journal_path);
-    if let Some(ref dir) = spec.bare_job_dir {
+    if let Some(ref dir) = spec.job_dir {
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -1808,6 +1834,7 @@ mod tests {
             control_socket_path: dir.join(format!("s-1-{seq:x}-3.sock")),
             exit_journal_path: dir.join(format!("s-1-{seq:x}-3.exit")),
             runtime: JobRuntime::Rvisor,
+            is_image_build: false,
         }
     }
 

@@ -69,6 +69,8 @@ pub use http::{
     HttpRequest, HttpResponse, MtlsHttpResponse, RegistryHttpHandler, RegistryHttpServer,
     RegistryHttpServerHandle, RegistryMtlsClient, send_mtls_http_request,
 };
+#[cfg(unix)]
+pub use mtls::SvidSighupReloader;
 pub use mtls::{
     DEFAULT_DATA_SVID_SHARD, DEFAULT_DATA_TLS_SERVER_NAME, DEFAULT_REGISTRY_CLIENT_ROLES,
     DEFAULT_SVID_RELOAD_INTERVAL, DEFAULT_SVID_RELOAD_INTERVAL_MS, DEFAULT_VOLUME_TLS_SERVER_NAME,

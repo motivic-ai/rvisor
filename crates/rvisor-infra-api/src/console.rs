@@ -80,11 +80,11 @@ pub(crate) struct ConsoleUpgrade {
     _slot: AttachSlot,
 }
 
-struct Target {
-    listen_addr: String,
-    leader_term: LeaderTerm,
-    lease_term: LeaseTerm,
-    epoch: PlacementEpoch,
+pub(crate) struct Target {
+    pub(crate) listen_addr: String,
+    pub(crate) leader_term: LeaderTerm,
+    pub(crate) lease_term: LeaseTerm,
+    pub(crate) epoch: PlacementEpoch,
 }
 
 fn error(
@@ -139,6 +139,16 @@ fn locate(
     state: &ApiState,
     wants_json: bool,
 ) -> Result<Target, HttpResponse> {
+    locate_worker(job_id, auth, state, wants_json, false)
+}
+
+pub(crate) fn locate_worker(
+    job_id: JobId,
+    auth: AuthIdentity,
+    state: &ApiState,
+    wants_json: bool,
+    require_running: bool,
+) -> Result<Target, HttpResponse> {
     let status = state
         .backend
         .query_job(job_id)
@@ -151,7 +161,42 @@ fn locate(
     {
         return Err(not_found(job_id, wants_json));
     }
-    let placement = match status.placement {
+    let placement = if require_running {
+        if status.exit.is_some() {
+            return Err(error(
+                wants_json,
+                409,
+                "Conflict",
+                "sandbox_exited",
+                "sandbox has exited",
+            ));
+        }
+        if status.ready {
+            status.placement
+        } else {
+            let ready = state
+                .backend
+                .wait_ready(job_id, state.default_wait_timeout_ms, &state.stop)
+                .map_err(|err| backend_unavailable_response(&err, wants_json))?;
+            if !ready.ready {
+                return Err(error(
+                    wants_json,
+                    409,
+                    "Conflict",
+                    "sandbox_not_ready",
+                    if ready.failed_message.is_empty() {
+                        "sandbox did not become ready"
+                    } else {
+                        &ready.failed_message
+                    },
+                ));
+            }
+            ready.placement
+        }
+    } else {
+        status.placement
+    };
+    let placement = match placement {
         Some(p) => p,
         None => match status.exit {
             Some(exit) => match placement_from_exit(exit) {
@@ -311,6 +356,52 @@ pub(crate) fn handle_output(
     }
 }
 
+pub(crate) fn console_upgrade_requested(req: &HttpRequest) -> bool {
+    has_token(req, "upgrade", CONSOLE_UPGRADE_PROTOCOL) && has_token(req, "connection", "upgrade")
+}
+
+pub(crate) fn attach_options(
+    req: &HttpRequest,
+    wants_json: bool,
+) -> Result<(u64, bool), HttpResponse> {
+    if !console_upgrade_requested(req) {
+        return Err(error(
+            wants_json,
+            400,
+            "Bad Request",
+            "upgrade_required",
+            "attach needs `Connection: Upgrade` and `Upgrade: rvisor-console/1`",
+        )
+        .with_header("Upgrade", CONSOLE_UPGRADE_PROTOCOL));
+    }
+    let offset = match parse_offset(req) {
+        Ok(o) => o,
+        Err(msg) => {
+            return Err(error(
+                wants_json,
+                400,
+                "Bad Request",
+                "invalid_request",
+                &msg,
+            ));
+        }
+    };
+    let kill_on_close = match req.query_param("kill_on_close") {
+        None | Some("0") => false,
+        Some("1") => true,
+        Some(v) => {
+            return Err(error(
+                wants_json,
+                400,
+                "Bad Request",
+                "invalid_request",
+                &format!("invalid kill_on_close `{v}`: expected 0 or 1"),
+            ));
+        }
+    };
+    Ok((offset, kill_on_close))
+}
+
 pub(crate) fn handle_attach(
     id_str: &str,
     req: &HttpRequest,
@@ -318,38 +409,13 @@ pub(crate) fn handle_attach(
     state: &ApiState,
     wants_json: bool,
 ) -> HttpResponse {
-    if !has_token(req, "upgrade", CONSOLE_UPGRADE_PROTOCOL)
-        || !has_token(req, "connection", "upgrade")
-    {
-        return error(
-            wants_json,
-            400,
-            "Bad Request",
-            "upgrade_required",
-            "attach needs `Connection: Upgrade` and `Upgrade: rvisor-console/1`",
-        )
-        .with_header("Upgrade", CONSOLE_UPGRADE_PROTOCOL);
-    }
+    let (offset, kill_on_close) = match attach_options(req, wants_json) {
+        Ok(options) => options,
+        Err(error) => return error,
+    };
     let job_id = match parse_job_id(id_str) {
         Ok(id) => id,
         Err(msg) => return error(wants_json, 400, "Bad Request", "invalid_job_id", &msg),
-    };
-    let offset = match parse_offset(req) {
-        Ok(o) => o,
-        Err(msg) => return error(wants_json, 400, "Bad Request", "invalid_request", &msg),
-    };
-    let kill_on_close = match req.query_param("kill_on_close") {
-        None | Some("0") => false,
-        Some("1") => true,
-        Some(v) => {
-            return error(
-                wants_json,
-                400,
-                "Bad Request",
-                "invalid_request",
-                &format!("invalid kill_on_close `{v}`: expected 0 or 1"),
-            );
-        }
     };
     let target = match locate(job_id, auth, state, wants_json) {
         Ok(t) => t,

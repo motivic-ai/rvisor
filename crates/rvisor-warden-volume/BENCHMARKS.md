@@ -141,7 +141,7 @@ Same machine, OS, kernel, and toolchain, before moving the receive scratch buffe
 1. **Reusable RX scratch buffer in `RingVolumeTransport` (`RxHalf::recv_buf`):** Eliminating per-RPC `Vec::new()` allocation kept the ring peer inside its adaptive spin window instead of falling through to `eventfd` wakeup, reducing framed `"RVVM"` `Getattr` RTT from **~40.8 µs** to **0.93–1.58 µs** (~624k–1.05M RPCs/s).
 2. **Local advisory byte-range locking + 4 KiB dirty overlay under `Exclusive` lease:** Delivers **180–197 ns/tx** (**5.07–5.54M tx/s**, **0 RPCs**) for uncontended SQLite-style lock+write+unlock loops (**26–35× faster** and **7,500× fewer RPCs** than per-transaction `SharedWrite` RPCs even over a sub-microsecond local loopback ring).
 3. **V3 directory lease batching (`max_batch_ops = 256`):** Reduces 1,010 file/subdir creations from **1,010 RPCs to 6 RPCs** (**168× RPC reduction**), delivering **454–628k creates/s** locally and eliminating per-file network RTTs against a remote replicated volume service.
-4. **Ring `spin_iters` tuning:** Across 3 runs on WSL2, `spin=1024`, `spin=4096`, and `spin=8192` show overlapping spreads (`0.93–1.74 µs`), so no override above `rvisor-ring`'s `DEFAULT_SPIN_ITERS = 1024` is needed yet.
+4. **Ring `spin_iters` tuning:** Across 3 runs on WSL2, `spin=1024`, `spin=4096`, and `spin=8192` show overlapping spreads (`0.93–1.74 µs`), so nothing above `1024` is needed. Correction: `rvisor-ring`'s `DEFAULT_SPIN_ITERS` is `128`, not `1024` as this line said, and `128` was not one of the settings compared here; the Volume transport runs at that default (see the spin policy section of `crates/rvisor-ring/BENCHMARKS.md`).
 
 ## Not Measured on This Host
 

@@ -9,6 +9,7 @@
 
 pub mod console;
 pub mod constraints;
+pub mod exec;
 pub mod ids;
 pub mod peer_auth;
 pub mod records;
@@ -23,6 +24,10 @@ pub use constraints::{
     X_RVISOR_BINARY_VERSION_HEADER, from_f32_score, validate_region_name, vcpus_f32_to_millis,
 };
 
+pub use exec::{
+    DEFAULT_EXEC_TIMEOUT_MS, EXEC_REQUEST_WINDOW_MS, MAX_EXEC_ENTRIES, MAX_EXEC_OUTPUT_BYTES,
+    MAX_EXEC_TIMEOUT_MS, WardenExec, WardenExecResult, WorkerExecRequest, WorkerExecResponse,
+};
 pub use ids::{
     Attempt, BlobClass, BlobId, BlobTag, CRON_FIRING_ID_DOMAIN, Digest, HashAlgorithm,
     JOB_ID_LOCAL_SHARD_BITS, JOB_ID_LOCAL_SHARD_MASK, JOB_ID_REGION_BITS, JobId, LeaderTerm,
@@ -81,6 +86,13 @@ pub const DEFAULT_ATTACH_TICKET_TTL_MS: u64 = 60_000;
 /// only once both ends negotiated version >= 3 via `Hello`/`HelloAck`), and changes no other
 /// layout. `tenant_id` and the console messages joined version 3 before any release; a build
 /// from between #327 and them does not interoperate at version 3 with a build that has them.
+///
+/// [`SpawnSource::ImageBuild`] (source tag 3) and [`ExitReport::result`] are part of the current
+/// layout with no version of their own; worker and control plane are updated together.
+///
+/// Guest exec messages (`WorkerMessage::Exec*` and `WardenControlMessage::Exec*`) travel under
+/// `PROTOCOL_VERSION`: API, workers and wardens deploy together; there is no gate for a warden
+/// that predates exec.
 ///
 /// The rule for anything new: it is a new version, encoded and decoded only in a frame of that
 /// version or above. On a session (worker to control plane, worker to warden) its sender uses it

@@ -1,4 +1,4 @@
-//! High-throughput pipelined binary `RVDT` v1 TCP/Unix server, background reaper/sync worker,
+//! High-throughput pipelined binary `RVDT` v2 TCP/Unix server, background reaper/sync worker,
 //! and drop-draining [`DataServerHandle`].
 
 use std::fmt;
@@ -15,7 +15,9 @@ use std::time::{Duration, Instant};
 
 use rustls::{ServerConfig, ServerConnection, StreamOwned};
 use rvisor_infra_log::raft::{RaftNode, StateMachine};
+use rvisor_infra_svid::peer_svid_from_server_conn;
 
+use crate::auth::Caller;
 use crate::error::{DataError, StatusCode};
 use crate::proto::{
     BinWriter, FLAG_CANCEL, FRAME_HEADER_LEN, FrameHeader, MAX_DATA_FRAME_LEN, Opcode,
@@ -176,7 +178,13 @@ fn leadership_transfer_budget(remaining: Option<Duration>) -> Duration {
     }
 }
 
-/// Pipelined binary `RVDT` v1 server exposing a [`DataService`] over TCP or Unix domain sockets.
+#[derive(Clone, Debug, Default)]
+struct TlsPeerIdentityConfig {
+    trust_domain: Option<String>,
+    expected_shard: Option<String>,
+}
+
+/// Pipelined binary `RVDT` v2 server exposing a [`DataService`] over TCP or Unix domain sockets.
 ///
 /// Shutdown (the `stop` flag of [`Self::serve_until`]) is a drain: new requests are refused
 /// with `Draining`, requests already running are answered, every connection is told with a
@@ -187,9 +195,11 @@ pub struct DataServer {
     bound: BoundAddress,
     service: Arc<DataService>,
     tls_config: Option<Arc<ServerConfig>>,
+    tls_peer_identity: TlsPeerIdentityConfig,
     max_connections: usize,
     shutdown_timeout: Option<Duration>,
     on_writes_stopped: Option<ShutdownHook>,
+    reaper_enabled: bool,
 }
 
 impl DataServer {
@@ -205,9 +215,11 @@ impl DataServer {
                     bound: BoundAddress::Tcp(local),
                     service,
                     tls_config: None,
+                    tls_peer_identity: TlsPeerIdentityConfig::default(),
                     max_connections: DEFAULT_MAX_CONNECTIONS,
                     shutdown_timeout: None,
                     on_writes_stopped: None,
+                    reaper_enabled: true,
                 })
             }
             #[cfg(unix)]
@@ -227,9 +239,11 @@ impl DataServer {
                     bound: BoundAddress::Unix(path),
                     service,
                     tls_config: None,
+                    tls_peer_identity: TlsPeerIdentityConfig::default(),
                     max_connections: DEFAULT_MAX_CONNECTIONS,
                     shutdown_timeout: None,
                     on_writes_stopped: None,
+                    reaper_enabled: true,
                 })
             }
         }
@@ -257,6 +271,23 @@ impl DataServer {
         Ok(self)
     }
 
+    /// Configure the SPIFFE trust domain and `SvidRole::Log` shard used to recognize peer
+    /// `rvisor-infra-data` nodes on accepted mTLS connections.
+    ///
+    /// Without this call, no peer is classified as [`Caller::DataNode`] (every `SvidRole::Log`
+    /// peer is treated as `Caller::Role(Log)` and refused on reserved namespaces).
+    pub fn with_tls_peer_identity(
+        mut self,
+        trust_domain: impl Into<String>,
+        expected_shard: impl Into<String>,
+    ) -> Self {
+        self.tls_peer_identity = TlsPeerIdentityConfig {
+            trust_domain: Some(trust_domain.into()),
+            expected_shard: Some(expected_shard.into()),
+        };
+        self
+    }
+
     /// Configure the maximum number of concurrent accepted client connections (default: `1024`).
     pub fn with_max_connections(mut self, max_connections: usize) -> Self {
         self.max_connections = max_connections.max(1);
@@ -272,6 +303,14 @@ impl DataServer {
     /// [`Self::serve_until`] gives up on them and returns `Timeout` (default: wait for all).
     pub fn with_shutdown_timeout(mut self, timeout: Duration) -> Self {
         self.shutdown_timeout = Some(timeout);
+        self
+    }
+
+    /// Enable or disable the background reaper thread (default: `true`). Tests with a manual
+    /// clock disable it so wall-clock ticks do not race scripted clock advances.
+    #[doc(hidden)]
+    pub fn with_reaper(mut self, enabled: bool) -> Self {
+        self.reaper_enabled = enabled;
         self
     }
 
@@ -332,22 +371,30 @@ impl DataServer {
 
     /// Run the accept loop and background reaper until `stop` becomes `true`, then drain.
     pub fn serve_until(self, stop: Arc<AtomicBool>) -> Result<(), DataError> {
-        let reaper_svc = Arc::clone(&self.service);
-        let reaper_stop = Arc::clone(&stop);
-        let reaper = spawn_reaper_thread(reaper_svc, reaper_stop);
+        let reaper = if self.reaper_enabled {
+            Some(spawn_reaper_thread(
+                Arc::clone(&self.service),
+                Arc::clone(&stop),
+            ))
+        } else {
+            None
+        };
         let res = run_accept_loop(
             self.listener,
             Arc::clone(&self.service),
             self.tls_config,
+            Arc::new(self.tls_peer_identity),
             Arc::clone(&stop),
             self.max_connections,
             self.shutdown_timeout,
             self.on_writes_stopped,
-            &reaper,
+            reaper.as_ref(),
         );
         stop.store(true, Ordering::SeqCst);
         self.service.signal_shutdown();
-        let _ = reaper.join();
+        if let Some(reaper) = reaper {
+            let _ = reaper.join();
+        }
         res
     }
 
@@ -489,7 +536,7 @@ impl Drop for InDispatch<'_> {
 /// up is logged: the requests still running may be cut off with an unknown outcome.
 fn wait_for_dispatches(
     workers: &[(JoinHandle<()>, Option<DispatchFlag>)],
-    reaper: &JoinHandle<()>,
+    reaper: Option<&JoinHandle<()>>,
     until: Option<Instant>,
 ) {
     let began = Instant::now();
@@ -500,9 +547,10 @@ fn wait_for_dispatches(
             .filter(|&op| op != 0)
             .collect()
     };
+    let reaper_done = || reaper.is_none_or(JoinHandle::is_finished);
     loop {
         let ops = running();
-        if ops.is_empty() && reaper.is_finished() {
+        if ops.is_empty() && reaper_done() {
             return;
         }
         if until.is_some_and(|d| Instant::now() >= d) {
@@ -516,7 +564,7 @@ fn wait_for_dispatches(
                 began.elapsed().as_millis(),
                 ops.len(),
                 names.join(", "),
-                if reaper.is_finished() {
+                if reaper_done() {
                     ""
                 } else {
                     " and the reaper still running"
@@ -533,11 +581,12 @@ fn run_accept_loop(
     listener: Listener,
     service: Arc<DataService>,
     tls_config: Option<Arc<ServerConfig>>,
+    tls_peer_identity: Arc<TlsPeerIdentityConfig>,
     stop: Arc<AtomicBool>,
     max_connections: usize,
     shutdown_timeout: Option<Duration>,
     mut on_writes_stopped: Option<ShutdownHook>,
-    reaper: &JoinHandle<()>,
+    reaper: Option<&JoinHandle<()>>,
 ) -> Result<(), DataError> {
     static NEXT_CONN_ID: AtomicU64 = AtomicU64::new(1);
     let active_conns = Arc::new(AtomicUsize::new(0));
@@ -547,12 +596,13 @@ fn run_accept_loop(
         let conn_id = NEXT_CONN_ID.fetch_add(1, Ordering::Relaxed);
         let svc = Arc::clone(&service);
         let tls_cfg = tls_config.clone();
+        let peer_id_cfg = Arc::clone(&tls_peer_identity);
         let stop_conn = Arc::clone(&stop);
         thread::Builder::new()
             .name("rvisor-data-conn".into())
             .spawn(move || {
                 let _slot = slot;
-                handle_connection(conn_id, stream, tls_cfg, svc, stop_conn, flag);
+                handle_connection(conn_id, stream, tls_cfg, peer_id_cfg, svc, stop_conn, flag);
             })
             .ok()
     };
@@ -838,11 +888,12 @@ fn handle_connection(
     conn_id: u64,
     stream: ConnStream,
     tls_config: Option<Arc<ServerConfig>>,
+    tls_peer_identity: Arc<TlsPeerIdentityConfig>,
     service: Arc<DataService>,
     stop: Arc<AtomicBool>,
     in_dispatch: Option<DispatchFlag>,
 ) {
-    let stream = if let Some(tls_cfg) = tls_config {
+    let (stream, caller) = if let Some(tls_cfg) = tls_config {
         let ConnStream::Tcp(tcp) = stream else {
             return;
         };
@@ -851,9 +902,19 @@ fn handle_connection(
         else {
             return;
         };
-        ConnStream::Tls(Box::new(tls_stream))
+        let Ok(peer_svid) = peer_svid_from_server_conn(&tls_stream.conn) else {
+            return;
+        };
+        let Ok(caller) = Caller::from_verified_svid(
+            &peer_svid,
+            tls_peer_identity.trust_domain.as_deref(),
+            tls_peer_identity.expected_shard.as_deref(),
+        ) else {
+            return;
+        };
+        (ConnStream::Tls(Box::new(tls_stream)), caller)
     } else {
-        stream
+        (stream, Caller::None)
     };
 
     let _ = stream.set_read_timeout(Some(IDLE_READ_TIMEOUT));
@@ -994,7 +1055,12 @@ fn handle_connection(
                     burst_frames.push(next_frame);
                 }
 
-                service.dispatch_durable_burst(conn_id, &mut burst_frames, &mut burst_results);
+                service.dispatch_durable_burst(
+                    conn_id,
+                    caller,
+                    &mut burst_frames,
+                    &mut burst_results,
+                );
 
                 let mut write_failed = false;
                 for (bhdr, bres) in burst_results.drain(..) {
@@ -1055,8 +1121,9 @@ fn handle_connection(
         let (result, recycled_buf) = if raised.is_some() && service.is_shutdown() {
             (Err(draining()), req_payload)
         } else {
-            service.dispatch_frame_for_conn(
+            service.dispatch_frame_for_caller(
                 conn_id,
+                caller,
                 hdr.opcode,
                 hdr.flags,
                 hdr.stream_id,

@@ -23,8 +23,8 @@ use rvisor_kernel_core::{
 };
 use rvisor_kernel_frames::ExtentPool;
 use rvisor_kernel_fs::{
-    FdTable, FileKind, FileOpContext, FileOps, MemFs, MountFlags, OpenFlags, ProcFs, ProcFsConfig,
-    TmpFs, TmpFsConfig, Vfs,
+    CreateInodeSpec, FdTable, FileContentHost, FileKind, FileOpContext, FileOps, MemFs, MountFlags,
+    OpenFlags, ProcFs, ProcFsConfig, TmpFs, TmpFsConfig, Vfs, major, minor,
 };
 use rvisor_kernel_mm::{MmConfig, MmManager};
 use rvisor_kernel_sys::{
@@ -212,7 +212,11 @@ impl Env {
             )
             .expect("MmManager"),
         );
-        let vfs = Vfs::with_tasks(Arc::clone(&tasks)).expect("Vfs");
+        let vfs = Vfs::with_content_host(
+            Arc::clone(&tasks),
+            Arc::clone(&mm) as Arc<dyn FileContentHost>,
+        )
+        .expect("Vfs");
         let mm_dyn: Arc<dyn GuestMm> = Arc::clone(&mm) as _;
         vfs.set_proc_memory(Arc::new(GuestMmProcView(Arc::downgrade(&mm_dyn))));
         let thread = quiescence.register();
@@ -1393,5 +1397,275 @@ fn proc_maps_shows_write_only_and_mapping_is_readable() {
             .unwrap_or_else(|| panic!("{arch:?}: missing {prefix} in:\n{maps}"));
         let perms = line.split_whitespace().nth(1).unwrap();
         assert_eq!(perms, "-w-p", "{arch:?}: unexpected perms in line: {line}");
+    }
+}
+
+#[test]
+fn proc_maps_shows_file_names_splits_unlinks_and_fork() {
+    const MAP_SHARED: u64 = 1;
+
+    for arch in ARCHES {
+        let mut env = Env::new(arch);
+        env.vfs
+            .mkdir(&env.thread, env.fs_ctx, b"/dev", 0o755)
+            .unwrap();
+        let (devfs, _devpts) = env
+            .vfs
+            .mount_devfs(&env.thread, env.fs_ctx, b"/dev")
+            .unwrap();
+        devfs
+            .filesystem()
+            .create_entry(
+                &env.thread,
+                devfs.filesystem().root_dentry(),
+                b"shm",
+                &CreateInodeSpec::directory(0o1777),
+                false,
+            )
+            .unwrap();
+        let _shm = env
+            .vfs
+            .mount_tmpfs(&env.thread, env.fs_ctx, b"/dev/shm", TmpFsConfig::default())
+            .unwrap();
+
+        // Create and populate a 4-page file in /tmp.
+        let fd = env.open("/tmp/mapped.dat", O_CREAT | O_RDWR);
+        let page_buf = vec![b'A'; (4 * PAGE) as usize];
+        env.write_fd(fd, &page_buf);
+        let file_st = env
+            .vfs
+            .stat(&env.thread, env.fs_ctx, b"/tmp/mapped.dat")
+            .unwrap();
+        let expected_dev = format!("{:02x}:{:02x}", major(file_st.dev), minor(file_st.dev));
+        let expected_ino = file_st.ino.to_string();
+
+        // Map 3 pages starting at file offset PAGE.
+        let va = env.ok("mmap", &[0, 3 * PAGE, PROT_READ, MAP_PRIVATE, fd, PAGE]);
+
+        let find_line = |maps: &str, start: u64, end: u64| -> String {
+            let prefix = format!("{start:08x}-{end:08x} ");
+            maps.lines()
+                .find(|l| l.starts_with(&prefix))
+                .unwrap_or_else(|| panic!("{arch:?}: missing {prefix} in:\n{maps}"))
+                .to_string()
+        };
+        let parse_line = |line: &str| -> (String, String, String, String, Option<String>) {
+            let mut parts = line.split_whitespace();
+            let _range = parts.next().unwrap();
+            let perms = parts.next().unwrap().to_string();
+            let off = parts.next().unwrap().to_string();
+            let dev = parts.next().unwrap().to_string();
+            let ino = parts.next().unwrap().to_string();
+            let name = parts.next().map(|first| {
+                let rest: Vec<&str> = std::iter::once(first).chain(parts).collect();
+                rest.join(" ")
+            });
+            (perms, off, dev, ino, name)
+        };
+
+        // 1. Whole mapping reports path, offset, major:minor, inode matching stat.
+        let maps = env.contents("/proc/self/maps");
+        let (perms, off, dev, ino, name) = parse_line(&find_line(&maps, va, va + 3 * PAGE));
+        assert_eq!(perms, "r--p", "{arch:?}");
+        assert_eq!(off, format!("{PAGE:08x}"), "{arch:?}");
+        assert_eq!(dev, expected_dev, "{arch:?}");
+        assert_eq!(ino, expected_ino, "{arch:?}");
+        assert_eq!(name.as_deref(), Some("/tmp/mapped.dat"), "{arch:?}");
+
+        // 2. Split with mprotect on the middle page: all 3 pieces keep name & offsets.
+        env.ok("mprotect", &[va + PAGE, PAGE, PROT_READ | PROT_WRITE]);
+        let maps = env.contents("/proc/self/maps");
+        for (i, want_perms) in ["r--p", "rw-p", "r--p"].iter().enumerate() {
+            let s = va + (i as u64) * PAGE;
+            let (p, o, d, n_ino, n_path) = parse_line(&find_line(&maps, s, s + PAGE));
+            assert_eq!(p, *want_perms, "{arch:?} piece {i}");
+            assert_eq!(
+                o,
+                format!("{:08x}", PAGE + (i as u64) * PAGE),
+                "{arch:?} piece {i}"
+            );
+            assert_eq!(d, expected_dev, "{arch:?} piece {i}");
+            assert_eq!(n_ino, expected_ino, "{arch:?} piece {i}");
+            assert_eq!(
+                n_path.as_deref(),
+                Some("/tmp/mapped.dat"),
+                "{arch:?} piece {i}"
+            );
+        }
+
+        // 3. Partial munmap of the middle page: outer pieces keep name & offsets.
+        env.ok("munmap", &[va + PAGE, PAGE]);
+        let maps = env.contents("/proc/self/maps");
+        assert_eq!(
+            parse_line(&find_line(&maps, va, va + PAGE)).4.as_deref(),
+            Some("/tmp/mapped.dat")
+        );
+        let (_, right_off, _, _, right_name) =
+            parse_line(&find_line(&maps, va + 2 * PAGE, va + 3 * PAGE));
+        assert_eq!(right_off, format!("{:08x}", 3 * PAGE));
+        assert_eq!(right_name.as_deref(), Some("/tmp/mapped.dat"));
+
+        // 4. Unlink file and close fd: live mappings now report " (deleted)".
+        let p_ptr = env.cstr("/tmp/mapped.dat");
+        env.ok("unlinkat", &[AT_FDCWD, p_ptr, 0]);
+        env.ok("close", &[fd]);
+        let maps = env.contents("/proc/self/maps");
+        assert_eq!(
+            parse_line(&find_line(&maps, va, va + PAGE)).4.as_deref(),
+            Some("/tmp/mapped.dat (deleted)"),
+            "{arch:?}:\n{maps}"
+        );
+        assert_eq!(
+            parse_line(&find_line(&maps, va + 2 * PAGE, va + 3 * PAGE))
+                .4
+                .as_deref(),
+            Some("/tmp/mapped.dat (deleted)"),
+            "{arch:?}:\n{maps}"
+        );
+
+        // 5. /dev/zero (private & shared), /dev/shm, memfd, brk ([heap]), stack ([stack]), anon.
+        let dz_fd = env.open("/dev/zero", O_RDWR);
+        let dz_st = env.vfs.stat(&env.thread, env.fs_ctx, b"/dev/zero").unwrap();
+        let dz_dev = format!("{:02x}:{:02x}", major(dz_st.dev), minor(dz_st.dev));
+        let dz_priv = env.ok(
+            "mmap",
+            &[0, PAGE, PROT_READ | PROT_WRITE, MAP_PRIVATE, dz_fd, 0],
+        );
+        let dz_shared = env.ok(
+            "mmap",
+            &[0, PAGE, PROT_READ | PROT_WRITE, MAP_SHARED, dz_fd, 0],
+        );
+        env.ok("close", &[dz_fd]);
+
+        let shm_fd = env.open("/dev/shm/ring", O_CREAT | O_RDWR);
+        env.write_fd(shm_fd, &vec![0u8; PAGE as usize]);
+        let shm_st = env
+            .vfs
+            .stat(&env.thread, env.fs_ctx, b"/dev/shm/ring")
+            .unwrap();
+        let shm_va = env.ok(
+            "mmap",
+            &[0, PAGE, PROT_READ | PROT_WRITE, MAP_SHARED, shm_fd, 0],
+        );
+        env.ok("close", &[shm_fd]);
+
+        let anon_va = env.ok(
+            "mmap",
+            &[
+                0,
+                PAGE,
+                PROT_READ | PROT_WRITE,
+                MAP_PRIVATE | MAP_ANONYMOUS,
+                -1i64 as u64,
+                0,
+            ],
+        );
+
+        let layout = env.mm.layout();
+        let brk_base = layout.default_pie_base + 0x0100_0000;
+        env.mm.init_brk(env.as_handle, brk_base).unwrap();
+        let new_brk = env.ok("brk", &[brk_base + 2 * PAGE]);
+        assert_eq!(new_brk, brk_base + 2 * PAGE);
+
+        let stack_range = env
+            .mm
+            .map_stack(
+                &env.thread,
+                env.as_handle,
+                layout.default_stack_top,
+                2 * PAGE,
+            )
+            .unwrap();
+
+        let maps = env.contents("/proc/self/maps");
+        let (_, _, d, i, n) = parse_line(&find_line(&maps, dz_priv, dz_priv + PAGE));
+        assert_eq!(
+            (d.as_str(), i.as_str(), n.as_deref()),
+            (
+                dz_dev.as_str(),
+                dz_st.ino.to_string().as_str(),
+                Some("/dev/zero")
+            )
+        );
+        let (_, _, _, _, n) = parse_line(&find_line(&maps, dz_shared, dz_shared + PAGE));
+        assert_eq!(n.as_deref(), Some("/dev/zero (deleted)"));
+        let (_, _, d, i, n) = parse_line(&find_line(&maps, shm_va, shm_va + PAGE));
+        assert_eq!(
+            (d.as_str(), i.as_str(), n.as_deref()),
+            (
+                format!("{:02x}:{:02x}", major(shm_st.dev), minor(shm_st.dev)).as_str(),
+                shm_st.ino.to_string().as_str(),
+                Some("/dev/shm/ring"),
+            )
+        );
+        let (_, _, d, i, n) = parse_line(&find_line(&maps, anon_va, anon_va + PAGE));
+        assert_eq!((d.as_str(), i.as_str(), n), ("00:00", "0", None));
+        let (_, _, d, i, n) = parse_line(&find_line(&maps, brk_base, brk_base + 2 * PAGE));
+        assert_eq!(
+            (d.as_str(), i.as_str(), n.as_deref()),
+            ("00:00", "0", Some("[heap]"))
+        );
+        let stack_end = stack_range.end().unwrap();
+        let (_, _, d, i, n) = parse_line(&find_line(&maps, stack_range.start, stack_end));
+        assert_eq!(
+            (d.as_str(), i.as_str(), n.as_deref()),
+            ("00:00", "0", Some("[stack]"))
+        );
+
+        // 6. Fork and verify the child's /proc/<child>/maps carries every name.
+        let child_as = env.mm.fork_cow(&env.thread, env.as_handle).unwrap();
+        let child = env
+            .tasks
+            .fork_process(
+                env.owner.as_ref().unwrap(),
+                ForkOptions {
+                    handles: TaskHandleSet {
+                        address_space: child_as,
+                        ..TaskHandleSet::default()
+                    },
+                    ..ForkOptions::default()
+                },
+                &env.thread,
+            )
+            .unwrap();
+        let child_maps = env.contents(&format!("/proc/{}/maps", child.tgid));
+        assert_eq!(
+            parse_line(&find_line(&child_maps, va, va + PAGE))
+                .4
+                .as_deref(),
+            Some("/tmp/mapped.dat (deleted)"),
+            "{arch:?} child:\n{child_maps}"
+        );
+        assert_eq!(
+            parse_line(&find_line(&child_maps, dz_priv, dz_priv + PAGE))
+                .4
+                .as_deref(),
+            Some("/dev/zero")
+        );
+        assert_eq!(
+            parse_line(&find_line(&child_maps, shm_va, shm_va + PAGE))
+                .4
+                .as_deref(),
+            Some("/dev/shm/ring")
+        );
+        assert_eq!(
+            parse_line(&find_line(&child_maps, brk_base, brk_base + 2 * PAGE))
+                .4
+                .as_deref(),
+            Some("[heap]")
+        );
+        assert_eq!(
+            parse_line(&find_line(&child_maps, stack_range.start, stack_end))
+                .4
+                .as_deref(),
+            Some("[stack]")
+        );
+        assert_eq!(
+            parse_line(&find_line(&child_maps, anon_va, anon_va + PAGE)).4,
+            None
+        );
+
+        env.tasks.exit_task(child.owner, 0, &env.thread);
+        let _ = env.mm.put_address_space(&env.thread, child_as);
     }
 }

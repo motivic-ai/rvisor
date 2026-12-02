@@ -57,8 +57,132 @@ fn run_cli(url: &str, api_key: Option<&str>, args: &[&str]) -> Output {
     cmd.output().expect("execute rvisor CLI")
 }
 
+#[derive(Clone)]
+struct MockFnRev {
+    revision: u64,
+    queue_object_id: u64,
+    image: Option<String>,
+    spec_digest: Option<String>,
+    created_at_unix_ms: u64,
+}
+
+#[derive(Clone)]
+struct MockFnEntry {
+    record: JsonObject,
+    highest_revision: u64,
+    revisions: BTreeMap<u64, MockFnRev>,
+}
+
+impl MockFnEntry {
+    fn current_rev(&self) -> u64 {
+        self.record
+            .get("revision")
+            .and_then(JsonValue::as_u64)
+            .unwrap_or(1)
+    }
+
+    fn public_json(&self) -> JsonValue {
+        let mut obj = self.record.clone();
+        let cur = self.current_rev();
+        obj.insert(
+            "next_revision".into(),
+            JsonValue::from(self.highest_revision + 1),
+        );
+        let revs = self
+            .revisions
+            .values()
+            .map(|r| {
+                let mut o = JsonObject::new();
+                o.insert("revision".into(), JsonValue::from(r.revision));
+                o.insert("queue_object_id".into(), JsonValue::from(r.queue_object_id));
+                if let Some(ref img) = r.image {
+                    o.insert("image".into(), JsonValue::from(img.as_str()));
+                }
+                if let Some(ref dig) = r.spec_digest {
+                    o.insert("spec_digest".into(), JsonValue::from(dig.as_str()));
+                }
+                o.insert(
+                    "created_at_unix_ms".into(),
+                    JsonValue::from(r.created_at_unix_ms),
+                );
+                o.insert("current".into(), JsonValue::from(r.revision == cur));
+                JsonValue::Object(o)
+            })
+            .collect();
+        obj.insert("revisions".into(), JsonValue::Array(revs));
+        JsonValue::Object(obj)
+    }
+
+    fn internal_rows(&self) -> Vec<JsonValue> {
+        let cur = self.current_rev();
+        let make_row = |r: &MockFnRev| {
+            let mut row = self.record.clone();
+            row.insert("revision".into(), JsonValue::from(r.revision));
+            row.insert("queue_object_id".into(), JsonValue::from(r.queue_object_id));
+            match &r.image {
+                Some(img) => {
+                    row.insert("image".into(), JsonValue::from(img.as_str()));
+                }
+                None => {
+                    row.remove("image");
+                }
+            }
+            match &r.spec_digest {
+                Some(dig) => {
+                    row.insert("spec_digest".into(), JsonValue::from(dig.as_str()));
+                }
+                None => {
+                    row.remove("spec_digest");
+                }
+            }
+            if r.revision != cur {
+                row.insert("min_replicas".into(), JsonValue::from(0u64));
+                row.insert("buffer_replicas".into(), JsonValue::from(0u64));
+            }
+            row.insert("current".into(), JsonValue::from(r.revision == cur));
+            JsonValue::Object(row)
+        };
+        let mut rows = Vec::with_capacity(self.revisions.len());
+        if let Some(cur_rev) = self.revisions.get(&cur) {
+            rows.push(make_row(cur_rev));
+        }
+        for r in self.revisions.values() {
+            if r.revision != cur {
+                rows.push(make_row(r));
+            }
+        }
+        rows
+    }
+
+    fn status_json(&self, name: &str) -> JsonValue {
+        let cur = self.current_rev();
+        let revs = self
+            .revisions
+            .values()
+            .map(|r| {
+                let mut o = JsonObject::new();
+                o.insert("revision".into(), JsonValue::from(r.revision));
+                o.insert("current".into(), JsonValue::from(r.revision == cur));
+                o.insert("desired".into(), JsonValue::from(0u64));
+                o.insert("starting".into(), JsonValue::from(0u64));
+                o.insert("ready".into(), JsonValue::from(0u64));
+                o.insert("stopping".into(), JsonValue::from(0u64));
+                o.insert("queued".into(), JsonValue::Null);
+                o.insert("in_flight".into(), JsonValue::Null);
+                o.insert("oldest_queued_age_ms".into(), JsonValue::Null);
+                o.insert("sampled_at_unix_ms".into(), JsonValue::Null);
+                JsonValue::Object(o)
+            })
+            .collect();
+        let mut out = JsonObject::new();
+        out.insert("name".into(), JsonValue::from(name));
+        out.insert("revisions".into(), JsonValue::Array(revs));
+        JsonValue::Object(out)
+    }
+}
+
 struct MockState {
-    functions: BTreeMap<String, JsonObject>,
+    functions: BTreeMap<String, MockFnEntry>,
     triggers: BTreeMap<String, JsonObject>,
     next_schedule_id: u64,
 }
@@ -179,6 +303,27 @@ fn route_mock(
         if st.functions.contains_key(&name) {
             return err_json(409, "Conflict", "already_exists", "duplicate");
         }
+        let tc = obj
+            .get("target_concurrency")
+            .and_then(JsonValue::as_u64)
+            .unwrap_or(1);
+        let mc = obj
+            .get("max_concurrency")
+            .and_then(JsonValue::as_u64)
+            .unwrap_or(tc);
+        let qid = obj
+            .get("queue_object_id")
+            .and_then(JsonValue::as_u64)
+            .unwrap();
+        let image = obj
+            .get("image")
+            .and_then(JsonValue::as_str)
+            .map(ToOwned::to_owned);
+        let spec_digest = obj
+            .get("spec_digest")
+            .and_then(JsonValue::as_str)
+            .map(ToOwned::to_owned);
+
         let mut rec = JsonObject::new();
         rec.insert("name".into(), JsonValue::from(name.as_str()));
         rec.insert(
@@ -189,16 +334,14 @@ fn route_mock(
                     .unwrap_or(1),
             ),
         );
-        if let Some(v) = obj.get("image") {
-            rec.insert("image".into(), v.clone());
+        rec.insert("revision".into(), JsonValue::from(1u64));
+        if let Some(ref img) = image {
+            rec.insert("image".into(), JsonValue::from(img.as_str()));
         }
-        if let Some(v) = obj.get("spec_digest") {
-            rec.insert("spec_digest".into(), v.clone());
+        if let Some(ref dig) = spec_digest {
+            rec.insert("spec_digest".into(), JsonValue::from(dig.as_str()));
         }
-        rec.insert(
-            "queue_object_id".into(),
-            obj.get("queue_object_id").cloned().unwrap(),
-        );
+        rec.insert("queue_object_id".into(), JsonValue::from(qid));
         rec.insert(
             "shape_class".into(),
             obj.get("shape_class")
@@ -229,12 +372,8 @@ fn route_mock(
                 .cloned()
                 .unwrap_or_else(|| JsonValue::from("rvisor")),
         );
-        rec.insert(
-            "target_concurrency".into(),
-            obj.get("target_concurrency")
-                .cloned()
-                .unwrap_or_else(|| JsonValue::from(1u64)),
-        );
+        rec.insert("target_concurrency".into(), JsonValue::from(tc));
+        rec.insert("max_concurrency".into(), JsonValue::from(mc));
         rec.insert(
             "min_replicas".into(),
             obj.get("min_replicas")
@@ -282,44 +421,220 @@ fn route_mock(
             "updated_at_unix_ms".into(),
             JsonValue::from(1700000000000u64),
         );
-        st.functions.insert(name, rec.clone());
-        return (201, "Created", JsonValue::Object(rec));
+        let mut revisions = BTreeMap::new();
+        revisions.insert(
+            1,
+            MockFnRev {
+                revision: 1,
+                queue_object_id: qid,
+                image,
+                spec_digest,
+                created_at_unix_ms: 1700000000000,
+            },
+        );
+        let entry = MockFnEntry {
+            record: rec,
+            highest_revision: 1,
+            revisions,
+        };
+        let out = entry.public_json();
+        st.functions.insert(name, entry);
+        return (201, "Created", out);
     }
 
-    if (path == "/v1/functions" || path == "/v1/internal/functions") && method == "GET" {
+    if path == "/v1/functions" && method == "GET" {
         let items = st
             .functions
             .values()
-            .cloned()
-            .map(JsonValue::Object)
+            .map(MockFnEntry::public_json)
             .collect();
         let mut out = JsonObject::new();
         out.insert("functions".into(), JsonValue::Array(items));
         return (200, "OK", JsonValue::Object(out));
     }
 
-    if let Some(name) = path.strip_prefix("/v1/functions/") {
+    if path == "/v1/internal/functions" && method == "GET" {
+        let mut items = Vec::new();
+        for entry in st.functions.values() {
+            items.extend(entry.internal_rows());
+        }
+        let mut out = JsonObject::new();
+        out.insert("functions".into(), JsonValue::Array(items));
+        return (200, "OK", JsonValue::Object(out));
+    }
+
+    if let Some(rest) = path.strip_prefix("/v1/functions/") {
+        if let Some(name) = rest.strip_suffix("/status")
+            && method == "GET"
+        {
+            if let Some(entry) = st.functions.get(name) {
+                return (200, "OK", entry.status_json(name));
+            }
+            return err_json(404, "Not Found", "not_found", "function pool not found");
+        }
+        if let Some(name) = rest.strip_suffix("/rollback")
+            && method == "POST"
+        {
+            let req = parse_json(body).unwrap();
+            let rev = req
+                .as_object()
+                .unwrap()
+                .get("revision")
+                .and_then(JsonValue::as_u64)
+                .unwrap();
+            let Some(entry) = st.functions.get_mut(name) else {
+                return err_json(404, "Not Found", "not_found", "function pool not found");
+            };
+            let Some(target) = entry.revisions.get(&rev).cloned() else {
+                return err_json(404, "Not Found", "not_found", "function revision not found");
+            };
+            entry.record.insert("revision".into(), JsonValue::from(rev));
+            entry.record.insert(
+                "queue_object_id".into(),
+                JsonValue::from(target.queue_object_id),
+            );
+            match target.image {
+                Some(ref img) => {
+                    entry
+                        .record
+                        .insert("image".into(), JsonValue::from(img.as_str()));
+                }
+                None => {
+                    entry.record.remove("image");
+                }
+            }
+            match target.spec_digest {
+                Some(ref dig) => {
+                    entry
+                        .record
+                        .insert("spec_digest".into(), JsonValue::from(dig.as_str()));
+                }
+                None => {
+                    entry.record.remove("spec_digest");
+                }
+            }
+            return (200, "OK", entry.public_json());
+        }
+        if let Some((name, rev_str)) = rest.split_once("/revisions/")
+            && method == "DELETE"
+        {
+            let rev: u64 = rev_str.parse().unwrap();
+            let Some(entry) = st.functions.get_mut(name) else {
+                return err_json(404, "Not Found", "not_found", "function pool not found");
+            };
+            if rev == entry.current_rev() {
+                return err_json(
+                    400,
+                    "Bad Request",
+                    "invalid_request",
+                    "cannot retire current revision",
+                );
+            }
+            if entry.revisions.remove(&rev).is_none() {
+                return err_json(404, "Not Found", "not_found", "function revision not found");
+            }
+            let mut out = JsonObject::new();
+            out.insert("deleted".into(), JsonValue::from(true));
+            out.insert("name".into(), JsonValue::from(name));
+            out.insert("revision".into(), JsonValue::from(rev));
+            return (200, "OK", JsonValue::Object(out));
+        }
+
+        let name = rest;
         match method {
             "GET" => {
-                if let Some(rec) = st.functions.get(name) {
-                    return (200, "OK", JsonValue::Object(rec.clone()));
+                if let Some(entry) = st.functions.get(name) {
+                    return (200, "OK", entry.public_json());
                 }
                 return err_json(404, "Not Found", "not_found", "function pool not found");
             }
             "PATCH" => {
                 let req = parse_json(body).unwrap();
                 let patch = req.as_object().unwrap();
-                let Some(rec) = st.functions.get_mut(name) else {
+                let Some(entry) = st.functions.get_mut(name) else {
                     return err_json(404, "Not Found", "not_found", "function pool not found");
                 };
+                let old_image = entry
+                    .record
+                    .get("image")
+                    .and_then(JsonValue::as_str)
+                    .map(ToOwned::to_owned);
+                let old_digest = entry
+                    .record
+                    .get("spec_digest")
+                    .and_then(JsonValue::as_str)
+                    .map(ToOwned::to_owned);
+                let old_qid = entry
+                    .record
+                    .get("queue_object_id")
+                    .and_then(JsonValue::as_u64)
+                    .unwrap();
+
+                let mut cand = entry.record.clone();
                 for (k, v) in patch {
+                    if k == "expected_revision" {
+                        continue;
+                    }
                     if v.is_null() {
-                        rec.remove(k);
+                        cand.remove(k);
                     } else {
-                        rec.insert(k.clone(), v.clone());
+                        cand.insert(k.clone(), v.clone());
                     }
                 }
-                return (200, "OK", JsonValue::Object(rec.clone()));
+                let new_image = cand
+                    .get("image")
+                    .and_then(JsonValue::as_str)
+                    .map(ToOwned::to_owned);
+                let new_digest = cand
+                    .get("spec_digest")
+                    .and_then(JsonValue::as_str)
+                    .map(ToOwned::to_owned);
+                let new_qid = cand
+                    .get("queue_object_id")
+                    .and_then(JsonValue::as_u64)
+                    .unwrap();
+                let creates_rev =
+                    new_image != old_image || new_digest != old_digest || new_qid != old_qid;
+                if let Some(exp) = patch.get("expected_revision").and_then(JsonValue::as_u64) {
+                    let next_rev = entry.highest_revision + 1;
+                    if !creates_rev {
+                        return err_json(
+                            409,
+                            "Conflict",
+                            "revision_conflict",
+                            &format!(
+                                "expected new revision {exp}, but patch does not create a new revision"
+                            ),
+                        );
+                    }
+                    if exp != next_rev {
+                        return err_json(
+                            409,
+                            "Conflict",
+                            "revision_conflict",
+                            &format!(
+                                "expected new revision {exp}, but next revision is {next_rev}"
+                            ),
+                        );
+                    }
+                }
+                if creates_rev {
+                    let new_rev = entry.highest_revision + 1;
+                    entry.highest_revision = new_rev;
+                    cand.insert("revision".into(), JsonValue::from(new_rev));
+                    entry.revisions.insert(
+                        new_rev,
+                        MockFnRev {
+                            revision: new_rev,
+                            queue_object_id: new_qid,
+                            image: new_image,
+                            spec_digest: new_digest,
+                            created_at_unix_ms: 1700000001000,
+                        },
+                    );
+                }
+                entry.record = cand;
+                return (200, "OK", entry.public_json());
             }
             "DELETE" => {
                 if st.functions.remove(name).is_none() {
@@ -488,13 +803,19 @@ fn cli_function_and_cron_crud_against_mock() {
     let url = srv.url();
     let key = Some("mock-key");
 
-    // Help output
+    // Help output mentions new subcommands and flags.
     let help_fn = Command::new(rvisor_bin())
         .args(["function", "--help"])
         .output()
         .unwrap();
     assert!(help_fn.status.success());
-    assert!(String::from_utf8_lossy(&help_fn.stdout).contains("rvisor function create"));
+    let help_fn_out = String::from_utf8_lossy(&help_fn.stdout);
+    assert!(help_fn_out.contains("rvisor function create"));
+    assert!(help_fn_out.contains("rvisor function status"));
+    assert!(help_fn_out.contains("rvisor function rollback"));
+    assert!(help_fn_out.contains("rvisor function retire"));
+    assert!(help_fn_out.contains("--max-concurrency"));
+    assert!(help_fn_out.contains("--expected-revision"));
 
     let help_cron = Command::new(rvisor_bin())
         .args(["cron", "--help"])
@@ -503,7 +824,7 @@ fn cli_function_and_cron_crud_against_mock() {
     assert!(help_cron.status.success());
     assert!(String::from_utf8_lossy(&help_cron.stdout).contains("rvisor cron create"));
 
-    // Function create -> ls -> internal-ls -> get -> update -> rm -> 404
+    // Function create with --max-concurrency -> ls -> status -> update (+conflict) -> rollback -> retire -> rm -> 404
     let r = run_cli(
         &url,
         key,
@@ -516,6 +837,10 @@ fn cli_function_and_cron_crud_against_mock() {
             "77",
             "--image",
             "registry.local/infer:v1",
+            "--target-concurrency",
+            "2",
+            "--max-concurrency",
+            "6",
             "--queue-age-target-ms",
             "250",
         ],
@@ -523,6 +848,12 @@ fn cli_function_and_cron_crud_against_mock() {
     assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
     let v = parse_json(std::str::from_utf8(&r.stdout).unwrap().trim()).unwrap();
     assert_eq!(v.get("name").and_then(JsonValue::as_str), Some("infer"));
+    assert_eq!(v.get("revision").and_then(JsonValue::as_u64), Some(1));
+    assert_eq!(v.get("next_revision").and_then(JsonValue::as_u64), Some(2));
+    assert_eq!(
+        v.get("max_concurrency").and_then(JsonValue::as_u64),
+        Some(6)
+    );
     assert_eq!(
         v.get("queue_age_target_ms").and_then(JsonValue::as_u64),
         Some(250)
@@ -531,20 +862,49 @@ fn cli_function_and_cron_crud_against_mock() {
     let r_ls = run_cli(&url, key, &["function", "ls"]);
     assert!(r_ls.status.success());
     let ls_out = String::from_utf8_lossy(&r_ls.stdout);
-    assert!(ls_out.contains("NAME") && ls_out.contains("infer"));
+    assert!(ls_out.contains("NAME") && ls_out.contains("REV") && ls_out.contains("infer"));
 
-    let r_int = run_cli(&url, key, &["--json", "function", "internal-ls"]);
-    assert!(r_int.status.success());
-    let v_int = parse_json(std::str::from_utf8(&r_int.stdout).unwrap().trim()).unwrap();
+    let r_status_tbl = run_cli(&url, key, &["function", "status", "infer"]);
+    assert!(
+        r_status_tbl.status.success(),
+        "{}",
+        String::from_utf8_lossy(&r_status_tbl.stderr)
+    );
+    let st_out = String::from_utf8_lossy(&r_status_tbl.stdout);
+    assert!(st_out.contains("REV") && st_out.contains("READY") && st_out.contains("true"));
+
+    let r_status_json = run_cli(&url, key, &["--json", "function", "status", "infer"]);
+    assert!(r_status_json.status.success());
+    let st_v = parse_json(std::str::from_utf8(&r_status_json.stdout).unwrap().trim()).unwrap();
+    assert_eq!(st_v.get("name").and_then(JsonValue::as_str), Some("infer"));
     assert_eq!(
-        v_int
-            .get("functions")
+        st_v.get("revisions")
             .and_then(JsonValue::as_array)
             .unwrap()
             .len(),
         1
     );
 
+    // Wrong --expected-revision returns EXIT_ERROR (1) with revision conflict message.
+    let r_conflict = run_cli(
+        &url,
+        key,
+        &[
+            "function",
+            "update",
+            "infer",
+            "--image",
+            "registry.local/infer:v2",
+            "--queue-object-id",
+            "78",
+            "--expected-revision",
+            "9",
+        ],
+    );
+    assert_eq!(r_conflict.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&r_conflict.stderr).contains("revision conflict"));
+
+    // Matching --expected-revision creates rev 2 and updates max_concurrency.
     let r_upd = run_cli(
         &url,
         key,
@@ -553,11 +913,19 @@ fn cli_function_and_cron_crud_against_mock() {
             "function",
             "update",
             "infer",
+            "--image",
+            "registry.local/infer:v2",
+            "--queue-object-id",
+            "78",
+            "--max-concurrency",
+            "10",
             "--min-replicas",
             "2",
             "--max-replicas",
             "32",
             "--clear-queue-age-target-ms",
+            "--expected-revision",
+            "2",
         ],
     );
     assert!(
@@ -566,11 +934,94 @@ fn cli_function_and_cron_crud_against_mock() {
         String::from_utf8_lossy(&r_upd.stderr)
     );
     let v_upd = parse_json(std::str::from_utf8(&r_upd.stdout).unwrap().trim()).unwrap();
+    assert_eq!(v_upd.get("revision").and_then(JsonValue::as_u64), Some(2));
+    assert_eq!(
+        v_upd.get("next_revision").and_then(JsonValue::as_u64),
+        Some(3)
+    );
+    assert_eq!(
+        v_upd.get("max_concurrency").and_then(JsonValue::as_u64),
+        Some(10)
+    );
     assert_eq!(
         v_upd.get("min_replicas").and_then(JsonValue::as_u64),
         Some(2)
     );
     assert!(v_upd.get("queue_age_target_ms").is_none());
+
+    // Internal-ls now returns both revisions, current first then remaining ascending.
+    let r_int = run_cli(&url, key, &["--json", "function", "internal-ls"]);
+    assert!(r_int.status.success());
+    let v_int = parse_json(std::str::from_utf8(&r_int.stdout).unwrap().trim()).unwrap();
+    let int_items = v_int
+        .get("functions")
+        .and_then(JsonValue::as_array)
+        .unwrap();
+    assert_eq!(int_items.len(), 2);
+    assert_eq!(
+        int_items[0].get("revision").and_then(JsonValue::as_u64),
+        Some(2)
+    );
+    assert_eq!(
+        int_items[0].get("current").and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        int_items[1].get("revision").and_then(JsonValue::as_u64),
+        Some(1)
+    );
+    assert_eq!(
+        int_items[1].get("current").and_then(JsonValue::as_bool),
+        Some(false)
+    );
+
+    // Help text documents that --json prints fields known to this CLI.
+    let r_help = run_cli(&url, key, &["function", "--help"]);
+    assert!(r_help.status.success());
+    assert!(
+        String::from_utf8_lossy(&r_help.stdout).contains("fields known to this CLI"),
+        "{}",
+        String::from_utf8_lossy(&r_help.stdout)
+    );
+
+    // --tenant-id 0 is accepted by the CLI on function routes.
+    let r_ls_t0 = run_cli(&url, key, &["--json", "function", "ls", "--tenant-id", "0"]);
+    assert!(
+        r_ls_t0.status.success(),
+        "{}",
+        String::from_utf8_lossy(&r_ls_t0.stderr)
+    );
+
+    // Rollback missing --to -> EXIT_USAGE (2).
+    let r_rb_usage = run_cli(&url, key, &["function", "rollback", "infer"]);
+    assert_eq!(r_rb_usage.status.code(), Some(2));
+
+    // Rollback to rev 1 -> succeeds and switches revision back to 1.
+    let r_rb = run_cli(
+        &url,
+        key,
+        &["--json", "function", "rollback", "infer", "--to", "1"],
+    );
+    assert!(
+        r_rb.status.success(),
+        "{}",
+        String::from_utf8_lossy(&r_rb.stderr)
+    );
+    let v_rb = parse_json(std::str::from_utf8(&r_rb.stdout).unwrap().trim()).unwrap();
+    assert_eq!(v_rb.get("revision").and_then(JsonValue::as_u64), Some(1));
+    assert_eq!(
+        v_rb.get("next_revision").and_then(JsonValue::as_u64),
+        Some(3)
+    );
+
+    // Retire non-current rev 2.
+    let r_ret = run_cli(&url, key, &["function", "retire", "infer", "2"]);
+    assert!(
+        r_ret.status.success(),
+        "{}",
+        String::from_utf8_lossy(&r_ret.stderr)
+    );
+    assert!(String::from_utf8_lossy(&r_ret.stdout).contains("retired function infer revision 2"));
 
     let r_rm = run_cli(&url, key, &["function", "rm", "infer"]);
     assert!(r_rm.status.success());
@@ -726,9 +1177,73 @@ fn cli_function_and_cron_against_live_api_if_built() {
             "99",
             "--image",
             "registry.local/live:v1",
+            "--target-concurrency",
+            "2",
+            "--max-concurrency",
+            "6",
         ],
     );
     assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+
+    let r_st = run_cli(
+        &api.http_url,
+        Some(admin_key),
+        &["--json", "function", "status", "live-fn"],
+    );
+    assert!(
+        r_st.status.success(),
+        "{}",
+        String::from_utf8_lossy(&r_st.stderr)
+    );
+    let st_v = parse_json(std::str::from_utf8(&r_st.stdout).unwrap().trim()).unwrap();
+    assert_eq!(
+        st_v.get("name").and_then(JsonValue::as_str),
+        Some("live-fn")
+    );
+
+    let r_v2 = run_cli(
+        &api.http_url,
+        Some(admin_key),
+        &[
+            "--json",
+            "function",
+            "update",
+            "live-fn",
+            "--image",
+            "registry.local/live:v2",
+            "--queue-object-id",
+            "100",
+            "--expected-revision",
+            "2",
+        ],
+    );
+    assert!(
+        r_v2.status.success(),
+        "{}",
+        String::from_utf8_lossy(&r_v2.stderr)
+    );
+
+    let r_rb = run_cli(
+        &api.http_url,
+        Some(admin_key),
+        &["--json", "function", "rollback", "live-fn", "--to", "1"],
+    );
+    assert!(
+        r_rb.status.success(),
+        "{}",
+        String::from_utf8_lossy(&r_rb.stderr)
+    );
+
+    let r_ret = run_cli(
+        &api.http_url,
+        Some(admin_key),
+        &["--json", "function", "retire", "live-fn", "2"],
+    );
+    assert!(
+        r_ret.status.success(),
+        "{}",
+        String::from_utf8_lossy(&r_ret.stderr)
+    );
 
     let r_int = run_cli(
         &api.http_url,
@@ -737,6 +1252,29 @@ fn cli_function_and_cron_against_live_api_if_built() {
     );
     assert!(r_int.status.success());
     assert!(String::from_utf8_lossy(&r_int.stdout).contains("live-fn"));
+
+    // Operator tenant_id=0 works end-to-end via CLI --tenant-id 0.
+    let r_t0_ls = run_cli(
+        &api.http_url,
+        Some(admin_key),
+        &["--json", "function", "ls", "--tenant-id", "0"],
+    );
+    assert!(
+        r_t0_ls.status.success(),
+        "{}",
+        String::from_utf8_lossy(&r_t0_ls.stderr)
+    );
+    assert!(String::from_utf8_lossy(&r_t0_ls.stdout).contains("live-fn"));
+    let r_t0_get = run_cli(
+        &api.http_url,
+        Some(admin_key),
+        &["--json", "function", "get", "live-fn", "--tenant-id", "0"],
+    );
+    assert!(
+        r_t0_get.status.success(),
+        "{}",
+        String::from_utf8_lossy(&r_t0_get.stderr)
+    );
 
     let c = run_cli(
         &api.http_url,

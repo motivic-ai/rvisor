@@ -33,7 +33,7 @@ use rvisor_warden_gpu::dxg::{DXG_DEVICE_PATH, probe_host_adapters};
 use rvisor_warden_gpu::passthrough::BrokerTransport;
 use rvisor_warden_gpuio::{BrokerServer, FnExecutor, parse_cli_args, run_broker_cli};
 use rvisor_warden_snapshot::{
-    SNAPSHOT_MANIFEST_VERSION, SavedClocks, SnapshotManifest, SnapshotMode as ManifestSnapshotMode,
+    SavedClocks, SnapshotManifest, SnapshotMode as ManifestSnapshotMode,
     SnapshotParts as ManifestSnapshotParts,
 };
 
@@ -325,7 +325,7 @@ fn nvidia_flags<'a>(socket: &'a str, gpu: &'a str, dev: &'a str) -> [&'a str; 8]
 }
 
 fn assert_start_refused(status: ExitStatus, out: &str, err: &str, want: &str) {
-    assert_eq!(status.code(), Some(1), "stdout:\n{out}\nstderr:\n{err}");
+    assert_eq!(status.code(), Some(125), "stdout:\n{out}\nstderr:\n{err}");
     assert!(
         err.contains("GPU setup failed") && err.contains(want),
         "want {want:?} in:\n{err}"
@@ -541,6 +541,7 @@ fn control_socket_boots_refuses_snapshot_and_terminates_a_gpu_sandbox() {
             argv: vec!["/gpu_probe".into(), "nvidia-hold".into()],
             env: vec![],
             tty: false,
+            options: Default::default(),
         })
         .unwrap();
     let gpu = nvidia_gpu(3);
@@ -624,7 +625,7 @@ fn control_socket_refuses_restore_and_clone_of_a_gpu_sandbox() {
     let tmp = TempDir::new("rvisor-warden-gpu-manifest");
     let store = LocalDirStore::open(tmp.0.join("blobs")).unwrap();
     let non_gpu_manifest = SnapshotManifest {
-        format_version: SNAPSHOT_MANIFEST_VERSION,
+        format_version: 3,
         schema_epoch: 1,
         min_build: 1,
         arch: HostArch::X86_64,
@@ -646,6 +647,7 @@ fn control_socket_refuses_restore_and_clone_of_a_gpu_sandbox() {
         live_tasks: Vec::new(),
         guest_cpu: None,
         guestfs_state: None,
+        volume_mounts: Vec::new(),
     };
     let (manifest_id, _) = non_gpu_manifest.commit(&store).unwrap();
 

@@ -96,6 +96,8 @@ fn run(args: CliArgs) -> Result<(), String> {
             .map_err(|e| e.to_string())?
             .with_root_stores(Arc::clone(&store) as Arc<dyn BlobStore>, Arc::clone(&arena)),
     );
+    #[cfg(unix)]
+    let mut _svid_sighup_reloader = None;
     let (server_tls, volume_tls, data_tls, _svid_reloader) = if let Some(tls) = &args.tls {
         let mat =
             load_svid_from_pem_files(&tls.cert, &tls.key, &tls.trust_bundle, &tls.trust_domain)
@@ -113,6 +115,17 @@ fn run(args: CliArgs) -> Result<(), String> {
         } else {
             None
         };
+        #[cfg(unix)]
+        {
+            _svid_sighup_reloader = Some(
+                mat.spawn_sighup_reloader(
+                    tls.cert.clone(),
+                    tls.key.clone(),
+                    tls.trust_bundle.clone(),
+                )
+                .map_err(|e| e.to_string())?,
+            );
+        }
         let srv_tls = build_registry_server_tls(
             Arc::clone(&mat.resolver),
             mat.trust_bundle.clone(),
@@ -667,7 +680,7 @@ fn print_usage() {
          \x20 --tls-volume-server-name <name>      TLS SNI server name for outbound --volume-addr mTLS connections (default: {DEFAULT_VOLUME_TLS_SERVER_NAME})\n\
          \x20 --tls-data-shard <name>              Exact SvidRole::Log shard enforced on outbound --data-addr mTLS connections (default: {DEFAULT_DATA_SVID_SHARD})\n\
          \x20 --tls-data-server-name <name>        TLS SNI server name for outbound --data-addr mTLS connections (default: {DEFAULT_DATA_TLS_SERVER_NAME})\n\
-         \x20 --tls-reload-interval-ms <u64>       On-disk SVID PEM hot-reload poll interval in ms (default: {DEFAULT_SVID_RELOAD_INTERVAL_MS}, 0 disables)\n\
+         \x20 --tls-reload-interval-ms <u64>       On-disk SVID PEM hot-reload poll interval in ms (default: {DEFAULT_SVID_RELOAD_INTERVAL_MS}, 0 disables; Unix SIGHUP always triggers immediate reload)\n\
          \x20 -V, --version                        Print monotonic binary version ({BINARY_VERSION_TAG}) and exit\n\
          \x20 -h, --help                           Print usage and exit",
         DataServiceLiveRootSource::DEFAULT_MAX_TOTAL,

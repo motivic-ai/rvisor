@@ -19,6 +19,12 @@ pub enum Error {
     Protocol(String),
     /// Target resource was not found (`HTTP 404`).
     NotFound { path: String, message: String },
+    /// Function revision conflict (`HTTP 409` with `error: "revision_conflict"`).
+    RevisionConflict {
+        path: String,
+        message: String,
+        next_revision: Option<u64>,
+    },
     /// Endpoint is not implemented by the server (`HTTP 501`, e.g., M2/M3 routes on a G1 server).
     NotImplemented { path: String, message: String },
     /// Non-success HTTP status other than `404` or `501`.
@@ -34,6 +40,11 @@ impl Error {
     /// Returns `true` if this error is an `HTTP 404 Not Found`.
     pub fn is_not_found(&self) -> bool {
         matches!(self, Self::NotFound { .. })
+    }
+
+    /// Returns `true` if this error is an `HTTP 409 revision_conflict`.
+    pub fn is_revision_conflict(&self) -> bool {
+        matches!(self, Self::RevisionConflict { .. })
     }
 
     /// Returns `true` if this error is an `HTTP 501 Not Implemented`.
@@ -55,6 +66,7 @@ impl Error {
     pub fn status_code(&self) -> Option<u16> {
         match self {
             Self::NotFound { .. } => Some(404),
+            Self::RevisionConflict { .. } => Some(409),
             Self::NotImplemented { .. } => Some(501),
             Self::HttpStatus { status, .. } => Some(*status),
             _ => None,
@@ -75,6 +87,13 @@ impl fmt::Display for Error {
                     write!(f, "not found (404): {path}")
                 } else {
                     write!(f, "not found (404) on {path}: {message}")
+                }
+            }
+            Self::RevisionConflict { path, message, .. } => {
+                if message.is_empty() {
+                    write!(f, "revision conflict (409): {path}")
+                } else {
+                    write!(f, "revision conflict (409) on {path}: {message}")
                 }
             }
             Self::NotImplemented { path, message } => {

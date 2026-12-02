@@ -9,8 +9,10 @@ pub mod control;
 pub mod cpu_snapshot;
 pub mod direct;
 pub mod error;
+mod exec;
 pub mod fs_mount;
 pub mod gpu_handover;
+pub mod gpu_migration;
 pub mod gpu_snapshot;
 pub mod guestfs_bridge;
 pub mod handover_transport;
@@ -31,8 +33,12 @@ pub mod snapshot;
 mod tasks;
 pub mod tty;
 mod vdso;
+mod volume;
 
 use crate::cli::{WardenCommand, parse_args, usage_text, version_text, wire_version_text};
+
+/// Exit code for warden-side failures in direct modes (`--run`, `--rootfs`, `--image`).
+pub const DIRECT_WARDEN_FAILURE_EXIT_CODE: i32 = 125;
 
 /// Entry point invoked by `src/main.rs`. Returns the process exit status code.
 pub fn main_entry() -> i32 {
@@ -74,14 +80,14 @@ fn run() -> i32 {
             Ok(code) => code,
             Err(err) => {
                 eprintln!("rvisor-warden: {err}");
-                1
+                DIRECT_WARDEN_FAILURE_EXIT_CODE
             }
         },
         WardenCommand::DirectImage(args) => match direct::run_direct_image(&args) {
             Ok(code) => code,
             Err(err) => {
                 eprintln!("rvisor-warden: {err}");
-                1
+                DIRECT_WARDEN_FAILURE_EXIT_CODE
             }
         },
     }

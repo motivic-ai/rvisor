@@ -3,19 +3,19 @@
 //!
 //! [`WorkerRelayDataFile`] implements [`rvisor_kernel_fs::FileOps`] at the same guest path
 //! (`/run/rvisor/data`, [`DATA_FILE_KIND`], [`DATA_FILE_RDEV`]) as [`crate::DataFile`] and speaks
-//! standard **`RVDT` v1** on guest `write(2)` / `read(2)`. Each open file description connects a
+//! standard **`RVDT` v2** on guest `write(2)` / `read(2)`. Each open file description connects a
 //! [`WardenDataClient`] session over `SCM_RIGHTS` + `rvisor_ring::RingPair`, executing same-worker
 //! `Ring` and `Queue` RPCs directly over shared memory with zero TCP/network hops and zero wake
 //! thread hops.
 //!
-//! ## Worker-Local `RVDT` v1 Behavioral Differences
+//! ## Worker-Local `RVDT` v2 Behavioral Differences
 //!
 //! Compared to the regional `rvisor-infra-data` server, the worker-local shared-memory fast path
 //! has the following intentional behavioral differences:
 //!
 //! - **`wait_ms` is ignored**: `RingFetch` and `QueueGet` execute synchronously against local
 //!   shared memory and never long-poll; `wait_ms` is parsed for wire compatibility and ignored.
-//! - **`FLAG_CANCEL` is ignored**: `FLAG_CANCEL` is accepted in the `RVDT` v1 flag mask for wire
+//! - **`FLAG_CANCEL` is ignored**: `FLAG_CANCEL` is accepted in the `RVDT` v2 flag mask for wire
 //!   compatibility, but because local shared-memory RPCs complete immediately without in-flight
 //!   server waits, it has no effect.
 //! - **Per-sandbox `created` bit**: `CreateOrOpenObject`'s `created` response bit indicates
@@ -52,11 +52,11 @@ use super::scope::{
     DataScope, ScopeState, UpstreamFrameFilter, is_guest_opcode, is_object_prefixed_opcode,
 };
 
-/// Fixed `RVDT` v1 frame header size in bytes.
+/// Fixed `RVDT` v2 frame header size in bytes.
 const FRAME_HEADER_LEN: usize = 24;
 const DATA_FRAME_MAGIC: [u8; 4] = *b"RVDT";
-const DATA_PROTO_VERSION: u16 = 1;
-/// Maximum permitted `RVDT` v1 frame payload length (16 MiB), checked before allocation.
+const DATA_PROTO_VERSION: u16 = 2;
+/// Maximum permitted `RVDT` v2 frame payload length (16 MiB), checked before allocation.
 const MAX_DATA_FRAME_LEN: u32 = 16 * 1024 * 1024;
 /// Maximum queued unread reply bytes per connection before `write(2)` returns `EAGAIN`.
 const MAX_RX_QUEUE_BYTES: usize = 4 * 1024 * 1024;
@@ -71,13 +71,13 @@ const RECONNECT_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 /// Default per-RPC timeout restored after a successful reconnect.
 const STEADY_RPC_TIMEOUT: Duration = Duration::from_secs(10);
 
-// `RVDT` v1 header flags.
+// `RVDT` v2 header flags.
 const FLAG_RESPONSE: u16 = 0x0001;
 const FLAG_DURABLE: u16 = 0x0002;
 const FLAG_STREAM_END: u16 = 0x0008;
 const KNOWN_FLAGS_MASK: u16 = 0x001F;
 
-// `RVDT` v1 status codes (`WIRE_PROTOCOL.md` Section 3).
+// `RVDT` v2 status codes (`WIRE_PROTOCOL.md` Section 3).
 const STATUS_OK: u16 = 0;
 const STATUS_INVALID_FRAME: u16 = 1;
 const STATUS_INVALID_ARGUMENT: u16 = 2;
@@ -88,7 +88,7 @@ const STATUS_UNAUTHORIZED: u16 = 12;
 const STATUS_TIMEOUT: u16 = 16;
 const STATUS_INTERNAL_ERROR: u16 = 19;
 
-// `RVDT` v1 opcodes (`WIRE_PROTOCOL.md` Section 5).
+// `RVDT` v2 opcodes (`WIRE_PROTOCOL.md` Section 5).
 const OP_HELLO: u16 = 0x0001;
 const OP_PING: u16 = 0x0002;
 const OP_CREATE_OR_OPEN: u16 = 0x0006;
@@ -107,7 +107,7 @@ const LOCAL_OBJECT_ID_BASE: u64 = LOCAL_OBJECT_ID_BIT + 1;
 /// `RVDR` `UpstreamRelay` wire overhead (`RVDR_HEADER_LEN` + `object_id: u64` + `len: u32`).
 const RVDR_UPSTREAM_OVERHEAD: usize = RVDR_HEADER_LEN + 8 + 4;
 
-// `RVDT` v1 `ObjectKind` discriminants.
+// `RVDT` v2 `ObjectKind` discriminants.
 const OBJECT_KIND_RING: u8 = 1;
 const OBJECT_KIND_QUEUE: u8 = 2;
 
@@ -1261,7 +1261,7 @@ fn warden_err_to_errno(err: WardenDataError) -> Errno {
 }
 
 // ---------------------------------------------------------------------------
-// RVDT v1 Frame Dispatch -> WardenDataClient (RingPair shared memory)
+// RVDT v2 Frame Dispatch -> WardenDataClient (RingPair shared memory)
 // ---------------------------------------------------------------------------
 
 #[inline]
@@ -1996,8 +1996,9 @@ fn handle_queue_put(
     }
 
     let mut r = RvdtReader::new(payload);
-    let parsed: WireResult<(u64, Vec<&[u8]>)> = (|| {
+    let parsed: WireResult<(u64, u64, Vec<&[u8]>)> = (|| {
         let object_id = r.get_u64()?;
+        let max_wait_ms = r.get_u64()?;
         let count = r.get_checked_count(4)?;
         if count > MAX_BATCH_ITEMS {
             return Err((
@@ -2010,16 +2011,25 @@ fn handle_queue_put(
             items.push(r.get_bytes()?);
         }
         r.expect_eof()?;
-        Ok((object_id, items))
+        Ok((object_id, max_wait_ms, items))
     })();
 
-    let (object_id, items) = match parsed {
+    let (object_id, max_wait_ms, items) = match parsed {
         Ok(v) => v,
         Err((code, msg)) => {
             st.push_error_frame(hdr.opcode, hdr.stream_id, code, &msg);
             return;
         }
     };
+    if max_wait_ms != 0 {
+        st.push_error_frame(
+            hdr.opcode,
+            hdr.stream_id,
+            STATUS_INVALID_ARGUMENT,
+            "max_wait_ms is not supported on worker-local shared-memory fast path",
+        );
+        return;
+    }
 
     let spec = match shared.check_and_get_object(object_id, LocalObjectKind::Queue) {
         Ok(s) => s,
