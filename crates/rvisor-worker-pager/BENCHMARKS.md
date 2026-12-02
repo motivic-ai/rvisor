@@ -1100,3 +1100,125 @@ test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; fini
 2. **Warm local pager cache hits are `722.05×` faster than cold on-demand S3 (`1.55 ms` vs `1,120.00 ms`):** Confirms the value of retaining warm working sets in `PagerCache` under `--max-tenant-bytes`.
 3. **Not measured in this run:** Cross-region WAN S3 latency (this run measured in-region `us-east-1c` -> `s3.us-east-1.amazonaws.com`; cross-region RTT multiplies sequential demand latency proportionally more than parallel prefetch).
 
+---
+
+## Warm Cached Page-Read Round Trip vs Client Ring Spin Policy (Issue #1546)
+
+Measures a warm cache-hit `PagerClient::resolve_blob` round trip (4 KiB range across 16 pre-warmed 256 KiB fetch units) through the real `PagerClient` and `PagerDaemon` over `RingPair` + `SCM_RIGHTS`, varying the client ring's pre-sleep spin policy (`iter=0`, `iter=128` default, `iter=4096`, `time=20us`) while the daemon ring stays at the shipped default (`DEFAULT_SPIN_ITERS = 128`).
+
+### Command
+
+```sh
+cargo test --release -p rvisor-worker-pager --test bench bench_warm_resolve_spin_policy -- --ignored --nocapture --test-threads=1
+```
+
+### Environment
+
+- **Commit:** `68ec349719f45e72965bbc3dbb60416a03e73f58` (`storage/ring-spin-measure`)
+- **Toolchain & profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `cargo 1.100.0 (3acc79c0c 2026-11-05)`, `--release` (`optimized`)
+- **Machine:** `x86_64`, `Intel(R) Xeon(R) 6975P-C` (192 vCPUs), 371 GiB RAM, shared cloud VM
+- **OS / Kernel:** Ubuntu 24.04 (`Linux 7.0.0-1017-aws x86_64`)
+- **Host load (`uptime`):** before `41.27, 44.50, 50.45`; after `41.27, 44.50, 50.45` (192 vCPUs, shared and active; run immediately after `rvisor-ring::bench_spin_policy_vs_service_time`)
+
+### Summary (3 Repetitions, median `[min..max]`, `n = 2000`/policy)
+
+| Client ring policy | p50 (µs) | p95 (µs) | p99 (µs) | Client `wake_frac` | Daemon `srv_wake` |
+|---|---:|---:|---:|---:|---:|
+| `iter=0` | `28.13 [15.24..36.06]` | `40.80 [31.26..46.89]` | `48.53 [39.23..57.38]` | `1.0000 [1.0000..1.0000]` | `0.9970 [0.9965..0.9980]` |
+| `iter=128` (default) | `15.12 [13.74..35.82]` | `37.52 [30.93..46.26]` | `45.87 [37.38..54.51]` | `0.9990 [0.9985..0.9990]` | `0.9995 [0.9965..0.9995]` |
+| `iter=4096` | `12.63 [ 9.95..15.82]` | `20.38 [13.35..31.67]` | `25.07 [20.07..41.03]` | `0.0000 [0.0000..0.0030]` | `1.0000 [0.9935..1.0000]` |
+| `time=20us` | `13.38 [ 9.92..15.21]` | `24.28 [12.71..26.30]` | `39.04 [19.19..42.42]` | `0.0290 [0.0010..0.0305]` | `0.9960 [0.9845..0.9970]` |
+
+### Reading
+
+- **The shipped default (`iter=128`, ~2.87 µs on this host) pays a client `eventfd` wake on 99.85–99.90% of warm cached page reads.** A warm pager resolve (`openat` + `flock` + `SCM_RIGHTS` send) takes longer than ~2.9 µs, so `iter=128` expires and sleeps in `poll(2)` on nearly every call, matching `iter=0` in wake fraction (`0.9990` vs `1.0000`) and tail latency (`p95 37.52` vs `40.80 µs`, `p99 45.87` vs `48.53 µs`).
+- **`time=20us` avoids 97–99.9% of client wakes (`wake_frac 0.0010..0.0305`), and `iter=4096` (~106 µs on this host) avoids 99.7–100% (`0.0000..0.0030`).**
+- **Daemon-side wakes:** With the daemon ring left at the default `iter=128`, `srv_wake` stays at `0.9845..1.0000` across all client policies because client-side `recv_all_fds` + fd `close` + next request encode exceeds ~2.9 µs. That daemon wake falls inside every round trip measured here, under every client policy: no client setting removes it, and the daemon ring's policy was not varied.
+- **Spread vs gaps:** On client wake fraction, the gap (~97–100 percentage points) is orders of magnitude larger than the spread (`<= 0.03`). On `p95`, `time=20us` (`12.71..26.30 µs`) is completely below `iter=0` (`31.26..46.89 µs`) and `iter=128` (`30.93..46.26 µs`). On `p50` alone, the shared host's wakeup variance (`13.74..35.82 µs` for `iter=128` vs `9.95..15.82 µs` for `iter=4096` and `9.92..15.21 µs` for `time=20us`) causes slight range overlap across repetitions even though `iter=4096` and `time=20us` beat `iter=128` on rep 1 and rep 3.
+- **Decided (storage lead, #1770):** `DEFAULT_SPIN_ITERS` stays `128`, because the ring's other users were not measured (`crates/rvisor-ring/BENCHMARKS.md`). The pager client's ring moves to `SpinPolicy::Duration` of `20 µs` in a follow-up pull request, which repeats this benchmark as its before and after. A time budget rather than `iter=4096`: the iteration count lasted `92–106 µs` on this host across two invocations, several times this round trip, and its length follows the CPU.
+- **Not run:** `arm64`; an idle host (shared cloud VM, load average ~41 across 192 vCPUs in this invocation, ~9 in the second one below); any change to the daemon ring's spin.
+
+### Raw Output (All 3 Repetitions)
+
+```text
+running 1 test
+test bench_warm_resolve_spin_policy ... 
+
+=== 6. WARM CACHE-HIT PAGE RESOLVE VS CLIENT RING SPIN POLICY (release, 3 reps, n=2000/policy) ===
+
+--- Repetition 1/3 ---
+  policy     |     n |   p50_us |   p95_us |   p99_us | wake_frac |  srv_wake
+  iter=0     |  2000 |    36.06 |    46.89 |    57.38 |    1.0000 |    0.9980
+  iter=128   |  2000 |    35.82 |    46.26 |    54.51 |    0.9985 |    0.9995
+  iter=4096  |  2000 |     9.95 |    13.35 |    20.07 |    0.0000 |    1.0000
+  time=20us  |  2000 |    13.38 |    24.28 |    42.42 |    0.0305 |    0.9845
+
+--- Repetition 2/3 ---
+  policy     |     n |   p50_us |   p95_us |   p99_us | wake_frac |  srv_wake
+  iter=0     |  2000 |    28.13 |    40.80 |    48.53 |    1.0000 |    0.9965
+  iter=128   |  2000 |    13.74 |    37.52 |    45.87 |    0.9990 |    0.9995
+  iter=4096  |  2000 |    15.82 |    31.67 |    41.03 |    0.0030 |    0.9935
+  time=20us  |  2000 |    15.21 |    26.30 |    39.04 |    0.0290 |    0.9970
+
+--- Repetition 3/3 ---
+  policy     |     n |   p50_us |   p95_us |   p99_us | wake_frac |  srv_wake
+  iter=0     |  2000 |    15.24 |    31.26 |    39.23 |    1.0000 |    0.9970
+  iter=128   |  2000 |    15.12 |    30.93 |    37.38 |    0.9990 |    0.9965
+  iter=4096  |  2000 |    12.63 |    20.38 |    25.07 |    0.0000 |    1.0000
+  time=20us  |  2000 |     9.92 |    12.71 |    19.19 |    0.0010 |    0.9960
+
+--- 3-Repetition Summary (median [min..max]) ---
+  policy     |   p50_us med [min..max] |   p95_us med [min..max] |   p99_us med [min..max] |     wake med [min..max] | srv_wake med [min..max]
+  iter=0     |  28.13 [ 15.24.. 36.06] |  40.80 [ 31.26.. 46.89] |  48.53 [ 39.23.. 57.38] | 1.0000 [1.0000..1.0000] | 0.9970 [0.9965..0.9980]
+  iter=128   |  15.12 [ 13.74.. 35.82] |  37.52 [ 30.93.. 46.26] |  45.87 [ 37.38.. 54.51] | 0.9990 [0.9985..0.9990] | 0.9995 [0.9965..0.9995]
+  iter=4096  |  12.63 [  9.95.. 15.82] |  20.38 [ 13.35.. 31.67] |  25.07 [ 20.07.. 41.03] | 0.0000 [0.0000..0.0030] | 1.0000 [0.9935..1.0000]
+  time=20us  |  13.38 [  9.92.. 15.21] |  24.28 [ 12.71.. 26.30] |  39.04 [ 19.19.. 42.42] | 0.0290 [0.0010..0.0305] | 0.9960 [0.9845..0.9970]
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4 filtered out; finished in 1.04s
+```
+
+### Second Invocation (same benchmark code and host, lower load)
+
+Run by the storage lead directly after the second invocation recorded in `crates/rvisor-ring/BENCHMARKS.md`: the same command at `b241ce49` (benchmark code unchanged since `68ec3497`), same toolchain, `--release`. Host load (`uptime`) before: `9.18, 11.43, 20.48`; the reading after was not kept.
+
+```text
+running 1 test
+test bench_warm_resolve_spin_policy ... 
+=== 6. WARM CACHE-HIT PAGE RESOLVE VS CLIENT RING SPIN POLICY (release, 3 reps, n=2000/policy) ===
+
+--- Repetition 1/3 ---
+  policy     |     n |   p50_us |   p95_us |   p99_us | wake_frac |  srv_wake
+  iter=0     |  2000 |    36.53 |    46.78 |    51.76 |    1.0000 |    0.9980
+  iter=128   |  2000 |    34.93 |    43.98 |    51.13 |    0.9960 |    0.9955
+  iter=4096  |  2000 |     9.79 |    14.85 |    19.93 |    0.0000 |    0.9855
+  time=20us  |  2000 |     9.78 |    10.97 |    18.86 |    0.0020 |    0.9975
+
+--- Repetition 2/3 ---
+  policy     |     n |   p50_us |   p95_us |   p99_us | wake_frac |  srv_wake
+  iter=0     |  2000 |    35.25 |    44.01 |    49.71 |    1.0000 |    0.9985
+  iter=128   |  2000 |    36.35 |    47.13 |    52.59 |    0.9995 |    0.9995
+  iter=4096  |  2000 |     9.52 |    11.51 |    18.47 |    0.0000 |    0.9885
+  time=20us  |  2000 |     9.76 |    12.09 |    18.34 |    0.0000 |    0.9850
+
+--- Repetition 3/3 ---
+  policy     |     n |   p50_us |   p95_us |   p99_us | wake_frac |  srv_wake
+  iter=0     |  2000 |    36.34 |    45.56 |    52.48 |    1.0000 |    0.9995
+  iter=128   |  2000 |    36.55 |    45.55 |    52.38 |    1.0000 |    1.0000
+  iter=4096  |  2000 |     9.54 |    10.86 |    19.28 |    0.0000 |    0.9985
+  time=20us  |  2000 |    12.02 |    18.19 |    21.69 |    0.0030 |    0.9985
+
+--- 3-Repetition Summary (median [min..max]) ---
+  policy     |   p50_us med [min..max] |   p95_us med [min..max] |   p99_us med [min..max] |     wake med [min..max] | srv_wake med [min..max]
+  iter=0     |  36.34 [ 35.25.. 36.53] |  45.56 [ 44.01.. 46.78] |  51.76 [ 49.71.. 52.48] | 1.0000 [1.0000..1.0000] | 0.9985 [0.9980..0.9995]
+  iter=128   |  36.35 [ 34.93.. 36.55] |  45.55 [ 43.98.. 47.13] |  52.38 [ 51.13.. 52.59] | 0.9995 [0.9960..1.0000] | 0.9995 [0.9955..1.0000]
+  iter=4096  |   9.54 [  9.52..  9.79] |  11.51 [ 10.86.. 14.85] |  19.28 [ 18.47.. 19.93] | 0.0000 [0.0000..0.0000] | 0.9885 [0.9855..0.9985]
+  time=20us  |   9.78 [  9.76.. 12.02] |  12.09 [ 10.97.. 18.19] |  18.86 [ 18.34.. 21.69] | 0.0020 [0.0000..0.0030] | 0.9975 [0.9850..0.9985]
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4 filtered out; finished in 0.89s
+```
+
+The two invocations agree on what the client does. With the default of 128 iterations it takes an `eventfd` wake on `99.6–100%` of warm round trips here and on `99.85–99.90%` in the first; with 4096 iterations or a 20 µs budget, on at most `0.3%` here and at most `3.1%` in the first.
+
+They differ on what that wake costs at the median. In the first invocation the default's p50 was `15.12 µs` with repetitions from `13.74` to `35.82`, overlapping the others. Here it is `36.35 µs [34.93..36.55]` against `9.78 [9.76..12.02]` for the 20 µs budget and `9.54 [9.52..9.79]` for 4096 iterations: at least `22.9 µs` between the ranges, each `2.3 µs` wide or less. p95 is lower with the budget in both (here `12.09 [10.97..18.19]` against `45.55 [43.98..47.13]`). So the wake is certain, and its price at the median on this shared host went from about `2 µs` (first invocation, `15.12` vs `13.38`) to about `27 µs` (this one, `36.35` vs `9.78`).
