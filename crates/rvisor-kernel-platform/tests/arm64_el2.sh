@@ -17,7 +17,7 @@
 # Optional `EL2_DENY` is a fixed string; the run fails if a line of the guest's output contains it
 # (`EL2_DENY='skipping '` makes a test that skipped a failure).
 # Optional `EL2_REQUIRE` holds space-separated test names on one line; the run fails unless each
-# was run, and an ignored test was not run.
+# is a test of one of the binaries and is not ignored there (the binaries run every such test).
 #
 # Exits 0 only if the guest had /dev/kvm and every test binary passed, and non-zero otherwise.
 set -euo pipefail
@@ -122,6 +122,8 @@ EOF
 rc=0
 [ -c /dev/kvm ] || { echo "no /dev/kvm in the guest"; rc=1; }
 for t in /tests/*; do
+    "$t" --list --format terse | while read -r line; do echo "el2-test $line"; done
+    "$t" --list --ignored --format terse | while read -r line; do echo "el2-ignored $line"; done
     "$t" --test-threads=1 --nocapture || rc=1
 done
 echo "el2-exit=$rc"
@@ -150,10 +152,10 @@ if [ -n "${EL2_DENY:-}" ] && grep -n -F -- "$EL2_DENY" "$work/console.txt" >&2; 
     rc=1
 fi
 for name in ${required[@]+"${required[@]}"}; do
-    if ! grep -q -F -- "test $name ... " "$work/console.txt"; then
+    if ! grep -q -x -F -- "el2-test $name: test" "$work/console.txt"; then
         echo "arm64_el2: required test did not run: $name" >&2
         rc=1
-    elif grep -q -F -- "test $name ... ignored" "$work/console.txt"; then
+    elif grep -q -x -F -- "el2-ignored $name: test" "$work/console.txt"; then
         echo "arm64_el2: required test was ignored: $name" >&2
         rc=1
     fi
