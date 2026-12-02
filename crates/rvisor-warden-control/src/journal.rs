@@ -202,6 +202,8 @@ mod tests {
             attempt: Attempt(1),
             exit_code: code,
             exited_at_unix_ms: 1_800_000_000_000,
+            cpu_usec_total: 0,
+            mem_byte_ms_total: 0,
         }
     }
 
@@ -268,6 +270,15 @@ mod tests {
         assert!(matches!(
             ExitJournal::read_file(&long_path),
             Err(ControlError::Wire(WireError::TrailingBytes(1)))
+        ));
+
+        let v1_path = tmp.0.join("v1.journal");
+        let mut v1_bytes = sample_record(0).encode().unwrap();
+        v1_bytes[0..2].copy_from_slice(&1u16.to_le_bytes());
+        fs::write(&v1_path, v1_bytes).unwrap();
+        assert!(matches!(
+            ExitJournal::read_file(&v1_path),
+            Err(ControlError::Wire(WireError::UnsupportedVersion(1)))
         ));
     }
 

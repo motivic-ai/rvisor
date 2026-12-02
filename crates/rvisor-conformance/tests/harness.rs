@@ -1302,6 +1302,8 @@ fn rvisor_runner_speaks_warden_control_protocol_against_mock_warden() {
             attempt: start.attempt,
             exit_code: 0,
             exited_at_unix_ms: 1234,
+            cpu_usec_total: 0,
+            mem_byte_ms_total: 0,
         };
         conn.write_all(
             &WardenControlMessage::Exited(exit)

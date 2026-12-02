@@ -1628,8 +1628,8 @@ fn live_rvisor_infra_api_to_edge_client_all_five_endpoints_and_tls13_sign() {
             "scale_from_zero": false,
             "drain_timeout_ms": 5000,
             "replicas": [
-                { "job_id": "0:10", "endpoint": "127.0.0.1:28010", "state": "ready", "reported_load_score": 10 },
-                { "job_id": "0:11", "endpoint": "127.0.0.1:28011", "state": "ready", "reported_load_score": 50 }
+                { "job_id": "job-000000000000000a", "endpoint": "127.0.0.1:28010", "state": "ready", "reported_load_score": 10 },
+                { "job_id": "job-000000000000000b", "endpoint": "127.0.0.1:28011", "state": "ready", "reported_load_score": 50 }
             ]
         }
     }"#;
@@ -1729,9 +1729,9 @@ fn live_rvisor_infra_api_to_edge_client_all_five_endpoints_and_tls13_sign() {
                 "scale_from_zero": false,
                 "drain_timeout_ms": 5000,
                 "replicas": [
-                    {{ "job_id": "0:10", "endpoint": "127.0.0.1:28010", "state": "{r10_state}", "reported_load_score": 10 }},
-                    {{ "job_id": "0:11", "endpoint": "127.0.0.1:28011", "state": "{r11_state}", "reported_load_score": 20 }},
-                    {{ "job_id": "0:12", "endpoint": "127.0.0.1:28012", "state": "ready", "reported_load_score": 5 }}
+                    {{ "job_id": "job-000000000000000a", "endpoint": "127.0.0.1:28010", "state": "{r10_state}", "reported_load_score": 10 }},
+                    {{ "job_id": "job-000000000000000b", "endpoint": "127.0.0.1:28011", "state": "{r11_state}", "reported_load_score": 20 }},
+                    {{ "job_id": "job-000000000000000c", "endpoint": "127.0.0.1:28012", "state": "ready", "reported_load_score": 5 }}
                 ]
             }}
         }}"#
@@ -1825,7 +1825,7 @@ fn live_rvisor_infra_api_to_edge_client_all_five_endpoints_and_tls13_sign() {
         "PUT",
         "/v1/aliases/db-primary",
         &admin_hdrs,
-        r#"{"tenant_id":10,"network_id":100,"job_id":"0:42"}"#,
+        r#"{"tenant_id":10,"network_id":100,"job_id":"job-000000000000001a"}"#,
     );
     assert_eq!(alias_put.status, 200, "put alias body={}", alias_put.body);
 
@@ -2031,7 +2031,7 @@ fn live_rvisor_infra_api_to_edge_client_all_five_endpoints_and_tls13_sign() {
                     "scale_from_zero": true,
                     "drain_timeout_ms": 5000,
                     "replicas": [
-                        {{ "job_id": "0:77", "endpoint": "{cold_backend_addr}", "state": "ready", "reported_load_score": 5 }}
+                        {{ "job_id": "job-000000000000002d", "endpoint": "{cold_backend_addr}", "state": "ready", "reported_load_score": 5 }}
                     ]
                 }}
             }}"#

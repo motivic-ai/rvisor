@@ -774,7 +774,7 @@ fn cli_router_api_host_check_warm_service_routes_first_request_without_wake() {
             version: 1,
             scale_from_zero: true,
             hold_timeout_ms: None,
-            replicas: vec![("1:1", backend.addr(), "healthy")],
+            replicas: vec![("job-000g000000000001", backend.addr(), "healthy")],
             stopped: false,
         },
     );
@@ -833,7 +833,7 @@ fn cli_router_api_host_check_warm_service_without_scale_from_zero_routes_first_r
             version: 1,
             scale_from_zero: true,
             hold_timeout_ms: None,
-            replicas: vec![("1:1", backend.addr(), "healthy")],
+            replicas: vec![("job-000g000000000001", backend.addr(), "healthy")],
             stopped: false,
         },
     );
@@ -889,7 +889,7 @@ fn cli_router_api_host_check_follows_directory_swap_and_removal() {
             version: 1,
             scale_from_zero: false,
             hold_timeout_ms: None,
-            replicas: vec![("1:1", backend_a.addr(), "healthy")],
+            replicas: vec![("job-000g000000000001", backend_a.addr(), "healthy")],
             stopped: false,
         },
     );
@@ -931,7 +931,7 @@ fn cli_router_api_host_check_follows_directory_swap_and_removal() {
     let b_addr = backend_b.addr();
     api.update(|s| {
         s.version = 2;
-        s.replicas = vec![("1:2", b_addr, "healthy")];
+        s.replicas = vec![("job-000g000000000002", b_addr, "healthy")];
     });
 
     // Bounded poll until host cache expires and the router reconciles member-b.
@@ -1060,7 +1060,7 @@ fn cli_router_api_host_check_scale_from_zero_wake_and_subsequent_removal() {
     let ep = backend.addr();
     api.update(|s| {
         s.version = 2;
-        s.replicas = vec![("1:10", ep, "healthy")];
+        s.replicas = vec![("job-000g00000000000a", ep, "healthy")];
     });
 
     let (code, body) = req_guard.join();
@@ -1125,7 +1125,10 @@ fn cli_router_api_host_check_skips_draining_and_unhealthy_members() {
             version: 1,
             scale_from_zero: false,
             hold_timeout_ms: None,
-            replicas: vec![("1:1", a_addr, "healthy"), ("1:2", b_addr, "healthy")],
+            replicas: vec![
+                ("job-000g000000000001", a_addr, "healthy"),
+                ("job-000g000000000002", b_addr, "healthy"),
+            ],
             stopped: false,
         },
     );
@@ -1167,7 +1170,10 @@ fn cli_router_api_host_check_skips_draining_and_unhealthy_members() {
     // Mark member-a draining at version 2 while member-b stays healthy.
     api.update(|s| {
         s.version = 2;
-        s.replicas = vec![("1:1", a_addr, "draining"), ("1:2", b_addr, "healthy")];
+        s.replicas = vec![
+            ("job-000g000000000001", a_addr, "draining"),
+            ("job-000g000000000002", b_addr, "healthy"),
+        ];
     });
 
     // Two consecutive member-b responses prove v2 has reconciled (v1 strictly alternates).
@@ -1198,7 +1204,10 @@ fn cli_router_api_host_check_skips_draining_and_unhealthy_members() {
     // Mark member-b unhealthy and restore member-a healthy at version 3.
     api.update(|s| {
         s.version = 3;
-        s.replicas = vec![("1:1", a_addr, "healthy"), ("1:2", b_addr, "unhealthy")];
+        s.replicas = vec![
+            ("job-000g000000000001", a_addr, "healthy"),
+            ("job-000g000000000002", b_addr, "unhealthy"),
+        ];
     });
 
     wait_until(

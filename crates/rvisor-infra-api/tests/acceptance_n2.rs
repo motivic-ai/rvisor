@@ -144,7 +144,11 @@ fn n2_create_idempotent_retry_and_terminate_routing() {
     assert_eq!(body1.trim(), body2.trim());
 
     // Terminating a nonexistent sandbox must return 404.
-    let (missing_status, _) =
-        http_request(api_addr, "POST", "/v1/sandboxes/0:999999/terminate", "");
+    let (missing_status, _) = http_request(
+        api_addr,
+        "POST",
+        "/v1/sandboxes/job-000000000000yghz/terminate",
+        "",
+    );
     assert_eq!(missing_status, 404);
 }

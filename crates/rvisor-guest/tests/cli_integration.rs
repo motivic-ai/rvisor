@@ -109,7 +109,7 @@ impl CliFixture {
         fs::write(guest_dir.join("lifetime"), "7200\n").unwrap();
         fs::write(guest_dir.join("snapshot"), "").unwrap();
         fs::write(guest_dir.join("fork"), "").unwrap();
-        fs::write(guest_dir.join("meta/job_id"), "1:99\n").unwrap();
+        fs::write(guest_dir.join("meta/job_id"), "job-000g000000000033\n").unwrap();
         fs::write(guest_dir.join("meta/template"), "python-3.12\n").unwrap();
         fs::write(guest_dir.join("meta/region"), "eu-west-1\n").unwrap();
         fs::write(guest_dir.join("meta/tier"), "on-demand\n").unwrap();
@@ -197,7 +197,7 @@ fn cli_info_and_meta_text_and_json_and_env_override() {
         stderr_str(&info_json)
     );
     let out = stdout_str(&info_json);
-    assert!(out.contains("\"job_id\": \"1:99\""));
+    assert!(out.contains("\"job_id\": \"job-000g000000000033\""));
     assert!(out.contains("\"template\": \"python-3.12\""));
     assert!(out.contains("\"region\": \"eu-west-1\""));
     assert!(out.contains("\"tier\": \"on-demand\""));
@@ -212,7 +212,7 @@ fn cli_info_and_meta_text_and_json_and_env_override() {
         .unwrap();
     assert!(info_env.status.success());
     let text = stdout_str(&info_env);
-    assert!(text.contains("job_id: 1:99"));
+    assert!(text.contains("job_id: job-000g000000000033"));
     assert!(text.contains("m-10 migrate 12000ms"));
 
     // `meta` all keys + single key.

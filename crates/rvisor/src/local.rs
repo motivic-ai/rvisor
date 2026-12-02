@@ -3089,7 +3089,7 @@ pub fn run_local_smoke(opts: &LocalUpOptions) -> Result<SmokeReport, String> {
         strict_g1: stack.strict_g1(),
         api_url: stack.api_url().to_owned(),
         rpc_url: stack.rpc_url().map(ToOwned::to_owned),
-        job_id: rvisor_sdk::format_job_id(job_id),
+        job_id: job_id.to_string(),
         idempotent_retry_matched: true,
         workers_count: workers.len(),
         terminate_status: term.status.as_str().to_owned(),

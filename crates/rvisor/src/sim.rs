@@ -1845,7 +1845,7 @@ fn handle_create_sandbox(
                 worker_id: Some(1),
                 attempt: Some(Attempt(1)),
                 epoch: Some(PlacementEpoch(1)),
-                control_endpoint: Some(format!("sim://worker-1/{}:{}", id.shard, id.sequence)),
+                control_endpoint: Some(format!("sim://worker-1/{}", id)),
                 tier: Some(fields.tier),
                 batch_start_deadline_unix_ms: None,
                 preemption_outcome: Some(fields.preemption_outcome),
@@ -2768,10 +2768,7 @@ fn handle_fork(
         worker_id: Some(1),
         attempt: Some(Attempt(1)),
         epoch: Some(PlacementEpoch(1)),
-        control_endpoint: Some(format!(
-            "sim://worker-1/{}:{}",
-            new_id.shard, new_id.sequence
-        )),
+        control_endpoint: Some(format!("sim://worker-1/{}", new_id)),
         tier: Some(tier),
         batch_start_deadline_unix_ms: None,
         preemption_outcome: Some(outcome),

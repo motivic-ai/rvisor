@@ -1225,6 +1225,7 @@ impl ReplicaHarness {
             worker_id: 42,
             identity: "fn-worker-42".into(),
             listen_addr: worker.addr.to_string(),
+            tunnel_addr: String::new(),
             arch: HostArch::X86_64,
             lease_term: LeaseTerm(7),
             total_cpu_millis: 16_000,
@@ -1282,7 +1283,7 @@ impl ReplicaHarness {
         self.log
             .append_placement(
                 LeaderTerm(1),
-                PlacementRecord::assigned(job_id, 42, Attempt(1), PlacementEpoch(1), 0, 0),
+                PlacementRecord::assigned(job_id, 42, Attempt(1), PlacementEpoch(1), 0, 0, 1_000),
             )
             .expect("append placement");
     }
@@ -1300,6 +1301,8 @@ impl ReplicaHarness {
                     attempt: Attempt(1),
                     exit_code: 0,
                     exited_at_unix_ms: 1_700_000_001_000,
+                    cpu_usec_total: 0,
+                    mem_byte_ms_total: 0,
                 },
             )
             .expect("append exit");
@@ -2547,7 +2550,15 @@ fn retried_scale_after_dropped_log_reply_deduplicates_and_tracks_job() {
     // Confirm the tracked replica is that exact job by marking it ready in the log.
     log.append_placement(
         LeaderTerm(1),
-        PlacementRecord::assigned(committed_job_id, 42, Attempt(1), PlacementEpoch(1), 0, 0),
+        PlacementRecord::assigned(
+            committed_job_id,
+            42,
+            Attempt(1),
+            PlacementEpoch(1),
+            0,
+            0,
+            1_000,
+        ),
     )
     .expect("append placement");
     log.report_ready(ReadyReport {
@@ -2702,7 +2713,7 @@ fn rollback_does_not_switch_on_quota_full_log_failure_or_missing_spec() {
     for j in log.list_jobs() {
         log.append_placement(
             LeaderTerm(1),
-            PlacementRecord::assigned(j.job_id, 42, Attempt(1), PlacementEpoch(1), 0, 0),
+            PlacementRecord::assigned(j.job_id, 42, Attempt(1), PlacementEpoch(1), 0, 0, 1_000),
         )
         .unwrap();
         log.append_exit(
@@ -2716,6 +2727,8 @@ fn rollback_does_not_switch_on_quota_full_log_failure_or_missing_spec() {
                 attempt: Attempt(1),
                 exit_code: 0,
                 exited_at_unix_ms: 1_700_000_010_500,
+                cpu_usec_total: 0,
+                mem_byte_ms_total: 0,
             },
         )
         .unwrap();
@@ -2857,7 +2870,7 @@ fn dedup_to_exited_replica_advances_slot_and_creates_live_replacement() {
     // The committed job exits before the retry arrives.
     log.append_placement(
         LeaderTerm(1),
-        PlacementRecord::assigned(exited_job, 42, Attempt(1), PlacementEpoch(1), 0, 0),
+        PlacementRecord::assigned(exited_job, 42, Attempt(1), PlacementEpoch(1), 0, 0, 1_000),
     )
     .unwrap();
     log.append_exit(
@@ -2871,6 +2884,8 @@ fn dedup_to_exited_replica_advances_slot_and_creates_live_replacement() {
             attempt: Attempt(1),
             exit_code: 0,
             exited_at_unix_ms: 1_700_000_020_100,
+            cpu_usec_total: 0,
+            mem_byte_ms_total: 0,
         },
     )
     .unwrap();
@@ -2896,7 +2911,7 @@ fn dedup_to_exited_replica_advances_slot_and_creates_live_replacement() {
     // Confirm the single tracked replica is the replacement job.
     log.append_placement(
         LeaderTerm(1),
-        PlacementRecord::assigned(live_job, 42, Attempt(1), PlacementEpoch(1), 0, 0),
+        PlacementRecord::assigned(live_job, 42, Attempt(1), PlacementEpoch(1), 0, 0, 1_000),
     )
     .unwrap();
     log.report_ready(ReadyReport {
@@ -2988,7 +3003,7 @@ fn expired_slot_request_id_advances_slot_and_bounds_retries() {
 
     log.append_placement(
         LeaderTerm(1),
-        PlacementRecord::assigned(fresh_job, 42, Attempt(1), PlacementEpoch(1), 0, 0),
+        PlacementRecord::assigned(fresh_job, 42, Attempt(1), PlacementEpoch(1), 0, 0, 1_000),
     )
     .unwrap();
     log.report_ready(ReadyReport {
@@ -3092,7 +3107,7 @@ fn rollback_composes_with_exited_dedup_and_expired_slot() {
     let rev1_exited = log.list_jobs()[0].job_id;
     log.append_placement(
         LeaderTerm(1),
-        PlacementRecord::assigned(rev1_exited, 42, Attempt(1), PlacementEpoch(1), 0, 0),
+        PlacementRecord::assigned(rev1_exited, 42, Attempt(1), PlacementEpoch(1), 0, 0, 1_000),
     )
     .unwrap();
     log.append_exit(
@@ -3106,6 +3121,8 @@ fn rollback_composes_with_exited_dedup_and_expired_slot() {
             attempt: Attempt(1),
             exit_code: 0,
             exited_at_unix_ms: 1_700_000_040_000,
+            cpu_usec_total: 0,
+            mem_byte_ms_total: 0,
         },
     )
     .unwrap();

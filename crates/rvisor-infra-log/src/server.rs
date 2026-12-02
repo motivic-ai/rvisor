@@ -2640,6 +2640,9 @@ mod group_commit_tests {
             job_id: JobId::ZERO,
             batch_start_deadline_unix_ms: 0,
             expected_incarnation: 0,
+            environment_id: 0,
+            mesh_ids: [0; 4],
+            attribution_id: [0; 16],
         }
     }
 
@@ -2712,7 +2715,7 @@ mod group_commit_tests {
         shared
             .append_placement(
                 LeaderTerm(1),
-                PlacementRecord::assigned(seed_c, 3, Attempt(1), PlacementEpoch(1), 1, 1),
+                PlacementRecord::assigned(seed_c, 3, Attempt(1), PlacementEpoch(1), 1, 1, 1_000),
             )
             .expect("seed_c placement");
 
@@ -2758,11 +2761,27 @@ mod group_commit_tests {
             place_log.append_placements(vec![
                 (
                     LeaderTerm(1),
-                    PlacementRecord::assigned(seed_a, 1, Attempt(1), PlacementEpoch(1), 1, 1),
+                    PlacementRecord::assigned(
+                        seed_a,
+                        1,
+                        Attempt(1),
+                        PlacementEpoch(1),
+                        1,
+                        1,
+                        1_000,
+                    ),
                 ),
                 (
                     LeaderTerm(1),
-                    PlacementRecord::assigned(seed_b, 2, Attempt(1), PlacementEpoch(1), 1, 1),
+                    PlacementRecord::assigned(
+                        seed_b,
+                        2,
+                        Attempt(1),
+                        PlacementEpoch(1),
+                        1,
+                        1,
+                        1_000,
+                    ),
                 ),
             ])
         });
@@ -2780,6 +2799,8 @@ mod group_commit_tests {
                         attempt: Attempt(1),
                         exit_code: 0,
                         exited_at_unix_ms: 250,
+                        cpu_usec_total: 0,
+                        mem_byte_ms_total: 0,
                     },
                     None,
                 )
@@ -2948,6 +2969,7 @@ mod group_commit_tests {
                             PlacementEpoch(1),
                             1,
                             1,
+                            1_000,
                         ),
                     )
                 })
@@ -3040,8 +3062,8 @@ mod group_commit_tests {
         });
         enter.wait();
 
-        let p1 = PlacementRecord::assigned(job_id, 1, Attempt(1), PlacementEpoch(1), 1, 1);
-        let p2 = PlacementRecord::assigned(job_id, 2, Attempt(1), PlacementEpoch(1), 1, 1);
+        let p1 = PlacementRecord::assigned(job_id, 1, Attempt(1), PlacementEpoch(1), 1, 1, 1_000);
+        let p2 = PlacementRecord::assigned(job_id, 2, Attempt(1), PlacementEpoch(1), 1, 1, 1_000);
 
         let log1 = shared.clone();
         let h1 = std::thread::spawn(move || log1.append_placement(LeaderTerm(1), p1));
@@ -3099,7 +3121,7 @@ mod group_commit_tests {
         assert_eq!(job_batched, job_sep);
 
         let placement =
-            PlacementRecord::assigned(job_batched, 7, Attempt(1), PlacementEpoch(1), 1, 1);
+            PlacementRecord::assigned(job_batched, 7, Attempt(1), PlacementEpoch(1), 1, 1, 1_000);
         let exit = ExitRecord {
             record_version: RECORD_VERSION,
             job_id: job_batched,
@@ -3109,6 +3131,8 @@ mod group_commit_tests {
             attempt: Attempt(1),
             exit_code: 0,
             exited_at_unix_ms: 300,
+            cpu_usec_total: 0,
+            mem_byte_ms_total: 0,
         };
 
         let enter = Arc::new(Barrier::new(2));
@@ -3195,7 +3219,7 @@ mod group_commit_tests {
                 .job_id;
             log.append_placement(
                 LeaderTerm(1),
-                PlacementRecord::assigned(job_id, 1, Attempt(1), PlacementEpoch(1), 1, 1),
+                PlacementRecord::assigned(job_id, 1, Attempt(1), PlacementEpoch(1), 1, 1, 1_000),
             )
             .expect("initial placement");
             log.append_exit(
@@ -3209,6 +3233,8 @@ mod group_commit_tests {
                     attempt: Attempt(1),
                     exit_code: 0,
                     exited_at_unix_ms: 150,
+                    cpu_usec_total: 0,
+                    mem_byte_ms_total: 0,
                 },
             )
             .expect("initial exit");
@@ -3231,7 +3257,8 @@ mod group_commit_tests {
         };
         let resume_1 = make_resume(20);
         let resume_2 = make_resume(21);
-        let placement_2 = PlacementRecord::assigned(job_id, 2, Attempt(2), PlacementEpoch(2), 1, 1);
+        let placement_2 =
+            PlacementRecord::assigned(job_id, 2, Attempt(2), PlacementEpoch(2), 1, 1, 1_000);
 
         let enter = Arc::new(Barrier::new(2));
         let release = Arc::new(Barrier::new(2));
@@ -3427,11 +3454,11 @@ mod group_commit_tests {
         let dedup_create = shared.append_create(Some(LeaderTerm(1)), make_create(1), 300);
         let next_place = shared.append_placements(vec![(
             LeaderTerm(1),
-            PlacementRecord::assigned(seed_job, 1, Attempt(1), PlacementEpoch(1), 1, 1),
+            PlacementRecord::assigned(seed_job, 1, Attempt(1), PlacementEpoch(1), 1, 1, 1_000),
         )]);
         let future_term_place = shared.append_placement(
             LeaderTerm(99),
-            PlacementRecord::assigned(seed_job, 1, Attempt(1), PlacementEpoch(1), 1, 1),
+            PlacementRecord::assigned(seed_job, 1, Attempt(1), PlacementEpoch(1), 1, 1, 1_000),
         );
         let unplaced_exit = shared.append_exit(
             LeaderTerm(1),
@@ -3444,6 +3471,8 @@ mod group_commit_tests {
                 exit_code: 0,
                 reason: ExitReason::Exited,
                 exited_at_unix_ms: 300,
+                cpu_usec_total: 0,
+                mem_byte_ms_total: 0,
             },
         );
         let seed_after = shared.query_job(seed_job);
@@ -3597,7 +3626,7 @@ mod group_commit_tests {
             .append_create(Some(LeaderTerm(1)), make_create(2), 100)
             .expect("create job2")
             .job_id;
-        let p1 = PlacementRecord::assigned(job1, 10, Attempt(1), PlacementEpoch(1), 1, 1);
+        let p1 = PlacementRecord::assigned(job1, 10, Attempt(1), PlacementEpoch(1), 1, 1, 1_000);
         shared
             .append_placement(LeaderTerm(1), p1)
             .expect("place job1");
@@ -3626,7 +3655,7 @@ mod group_commit_tests {
         let next_create = shared.append_create(Some(LeaderTerm(1)), make_create(99), 600);
         let next_place = shared.append_placements(vec![(
             LeaderTerm(1),
-            PlacementRecord::assigned(job2, 20, Attempt(1), PlacementEpoch(1), 1, 1),
+            PlacementRecord::assigned(job2, 20, Attempt(1), PlacementEpoch(1), 1, 1, 1_000),
         )]);
         let next_sync = shared.sync();
         // Inspect disk state before `next_compact` so an unpoisoned second compact
@@ -3711,7 +3740,7 @@ mod group_commit_tests {
             .append_create(Some(LeaderTerm(1)), make_create(3), 600)
             .expect("create job3 after pre-WAL-rename failure")
             .job_id;
-        let p3 = PlacementRecord::assigned(job3, 30, Attempt(1), PlacementEpoch(1), 1, 1);
+        let p3 = PlacementRecord::assigned(job3, 30, Attempt(1), PlacementEpoch(1), 1, 1, 1_000);
         shared
             .append_placement(LeaderTerm(1), p3)
             .expect("place job3 after pre-WAL-rename failure");
@@ -3759,7 +3788,7 @@ mod group_commit_tests {
         shared
             .append_placement(
                 LeaderTerm(1),
-                PlacementRecord::assigned(job_id, 7, Attempt(1), PlacementEpoch(1), 1, 1),
+                PlacementRecord::assigned(job_id, 7, Attempt(1), PlacementEpoch(1), 1, 1, 1_000),
             )
             .expect("seed placement");
 
@@ -3777,6 +3806,8 @@ mod group_commit_tests {
             attempt: Attempt(1),
             exit_code: 0,
             exited_at_unix_ms: 210,
+            cpu_usec_total: 0,
+            mem_byte_ms_total: 0,
         };
         let worker_exit = ExitRecord {
             exited_at_unix_ms: 211,
@@ -3889,7 +3920,7 @@ mod group_commit_tests {
                 .job_id;
             log.append_placement(
                 LeaderTerm(1),
-                PlacementRecord::assigned(job_id, 7, Attempt(1), PlacementEpoch(1), 1, 1),
+                PlacementRecord::assigned(job_id, 7, Attempt(1), PlacementEpoch(1), 1, 1, 1_000),
             )
             .expect("seed placement");
             job_id
@@ -3911,6 +3942,8 @@ mod group_commit_tests {
             attempt: Attempt(1),
             exit_code: 0,
             exited_at_unix_ms: 210,
+            cpu_usec_total: 0,
+            mem_byte_ms_total: 0,
         };
         let killed_exit = ExitRecord {
             reason: ExitReason::Killed,
@@ -4011,7 +4044,8 @@ mod group_commit_tests {
             .append_create(Some(LeaderTerm(1)), make_create(1), 100)
             .expect("seed create")
             .job_id;
-        let placement = PlacementRecord::assigned(job_id, 7, Attempt(1), PlacementEpoch(1), 1, 1);
+        let placement =
+            PlacementRecord::assigned(job_id, 7, Attempt(1), PlacementEpoch(1), 1, 1, 1_000);
         shared
             .append_placement(LeaderTerm(1), placement)
             .expect("seed placement");
@@ -4044,6 +4078,8 @@ mod group_commit_tests {
             attempt: Attempt(1),
             exit_code: 137,
             exited_at_unix_ms: 210,
+            cpu_usec_total: 0,
+            mem_byte_ms_total: 0,
         };
         let moved_with_data_class = ExitRecord {
             reason: ExitReason::Moved,
@@ -4180,7 +4216,7 @@ mod group_commit_tests {
         shared
             .append_placement(
                 LeaderTerm(1),
-                PlacementRecord::assigned(job_id, 7, Attempt(1), PlacementEpoch(1), 1, 1),
+                PlacementRecord::assigned(job_id, 7, Attempt(1), PlacementEpoch(1), 1, 1, 1_000),
             )
             .expect("seed placement");
 
@@ -4198,6 +4234,8 @@ mod group_commit_tests {
             attempt: Attempt(1),
             exit_code: 0,
             exited_at_unix_ms: 210,
+            cpu_usec_total: 0,
+            mem_byte_ms_total: 0,
         };
 
         let enter = Arc::new(Barrier::new(2));
@@ -4328,7 +4366,7 @@ mod group_commit_tests {
         shared
             .append_placement(
                 LeaderTerm(1),
-                PlacementRecord::assigned(job_id, 7, Attempt(1), PlacementEpoch(1), 1, 1),
+                PlacementRecord::assigned(job_id, 7, Attempt(1), PlacementEpoch(1), 1, 1, 1_000),
             )
             .expect("seed placement");
 
@@ -4341,6 +4379,8 @@ mod group_commit_tests {
             attempt: Attempt(1),
             exit_code: -9,
             exited_at_unix_ms: 210,
+            cpu_usec_total: 0,
+            mem_byte_ms_total: 0,
         };
         assert!(matches!(
             shared
@@ -4537,6 +4577,7 @@ mod group_commit_tests {
                         PlacementEpoch(1),
                         1,
                         1,
+                        0,
                     ),
                 )
             })

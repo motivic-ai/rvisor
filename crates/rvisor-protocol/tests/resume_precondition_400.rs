@@ -31,6 +31,9 @@ fn base_resume_request() -> JobCreateRequest {
         job_id: JobId::new(1, 9),
         batch_start_deadline_unix_ms: 0,
         expected_incarnation: 5,
+        environment_id: 0,
+        mesh_ids: [0; 4],
+        attribution_id: [0; 16],
     }
 }
 
@@ -59,20 +62,23 @@ fn base_create_request() -> JobCreateRequest {
         job_id: JobId::ZERO,
         batch_start_deadline_unix_ms: 0,
         expected_incarnation: 0,
+        environment_id: 0,
+        mesh_ids: [0; 4],
+        attribution_id: [0; 16],
     }
 }
 
 #[test]
-fn resume_precondition_fields_round_trip_in_fixed_192_byte_layout() {
+fn resume_precondition_fields_round_trip_in_fixed_256_byte_layout() {
     let req = base_resume_request();
     assert!(req.flags.resume_require_stopped());
     assert_eq!(req.validate(), Ok(()));
 
     let wire = req.encode().expect("valid resume precondition record");
     assert_eq!(wire.len(), JobCreateRequest::WIRE_LEN);
-    assert_eq!(JobCreateRequest::WIRE_LEN, 192);
+    assert_eq!(JobCreateRequest::WIRE_LEN, 256);
     assert_eq!(&wire[160..168], &5u64.to_le_bytes());
-    assert!(wire[168..192].iter().all(|&b| b == 0));
+    assert!(wire[168..256].iter().all(|&b| b == 0));
 
     let decoded = JobCreateRequest::decode(&wire).expect("decode resume precondition record");
     assert_eq!(decoded, req);
@@ -85,7 +91,7 @@ fn resume_precondition_fields_round_trip_in_fixed_192_byte_layout() {
     legacy.expected_incarnation = 0;
     assert!(!legacy.flags.resume_require_stopped());
     let legacy_wire = legacy.encode().unwrap();
-    assert!(legacy_wire[160..192].iter().all(|&b| b == 0));
+    assert!(legacy_wire[160..256].iter().all(|&b| b == 0));
     assert_eq!(JobCreateRequest::decode(&legacy_wire).unwrap(), legacy);
 }
 
@@ -124,9 +130,9 @@ fn create_mode_rejects_expected_incarnation_and_resume_require_stopped() {
 }
 
 #[test]
-fn trailing_reserved_bytes_168_to_192_must_remain_zero() {
+fn trailing_reserved_bytes_must_remain_zero() {
     let wire = base_resume_request().encode().unwrap();
-    for idx in [168usize, 175, 191] {
+    for idx in [172usize, 175, 224, 240, 255] {
         let mut dirty = wire;
         dirty[idx] = 0x01;
         assert_eq!(

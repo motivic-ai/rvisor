@@ -1,4 +1,4 @@
-//! Stream-safe binary wire framing (`"RVMB"`, v1) for `rvisor-infra-membership`
+//! Stream-safe binary wire framing (`"RVMB"`, v2) for `rvisor-infra-membership`
 //! TCP RPC servers and clients.
 //!
 //! Enforces [`MAX_MEMBERSHIP_FRAME_PAYLOAD`] (16 MiB) on both encode and decode
@@ -31,10 +31,12 @@ use crate::types::{
 pub const MEMBERSHIP_FRAME_MAGIC: [u8; 4] = *b"RVMB";
 
 /// Current `"RVMB"` wire protocol version.
-pub const MEMBERSHIP_PROTOCOL_VERSION: u16 = 1;
+///
+/// Version 2 carries `JoinRequest::tunnel_addr` and `WorkerRecord::tunnel_addr`; version 1 is refused.
+pub const MEMBERSHIP_PROTOCOL_VERSION: u16 = 2;
 
-/// Oldest `"RVMB"` wire protocol version accepted by this build (supports `N` and `N - 1`).
-pub const MIN_SUPPORTED_MEMBERSHIP_PROTOCOL_VERSION: u16 = 1;
+/// Oldest `"RVMB"` wire protocol version accepted by this build.
+pub const MIN_SUPPORTED_MEMBERSHIP_PROTOCOL_VERSION: u16 = 2;
 
 /// Maximum permitted `"RVMB"` frame payload length (16 MiB).
 pub const MAX_MEMBERSHIP_FRAME_PAYLOAD: u32 = 16 * 1024 * 1024;
@@ -1151,6 +1153,7 @@ mod tests {
             worker_id: 7,
             identity: "i-abc123".into(),
             listen_addr: "10.0.0.7:9100".into(),
+            tunnel_addr: "10.0.0.7:45000".into(),
             probe: HostProbe {
                 arch: HostArch::X86_64,
                 cpu_feature_fingerprint: [0x33; 32],
@@ -1188,6 +1191,7 @@ mod tests {
             max_protocol_version: 1,
             identity: rec.identity.clone(),
             listen_addr: rec.listen_addr.clone(),
+            tunnel_addr: rec.tunnel_addr.clone(),
             probe: rec.probe.clone(),
         };
         let gid = GroupId::log_shard(3);
@@ -1588,6 +1592,7 @@ mod tests {
             max_protocol_version: 3,
             identity: rec.identity.clone(),
             listen_addr: rec.listen_addr.clone(),
+            tunnel_addr: rec.tunnel_addr.clone(),
             probe: rec.probe.clone(),
         };
 
@@ -1650,11 +1655,23 @@ mod tests {
             assert_eq!(got, msg);
         }
 
-        // Empty gpu_classes encodes identically to legacy v1 and decodes with empty Vec.
+        // Empty gpu_classes encodes and decodes with empty Vec.
         let legacy_event = MembershipMessage::Event(MembershipEvent::WorkerJoined(cpu_rec.clone()));
         let legacy_bytes = legacy_event.encode_frame(300).unwrap();
         let mut cur = std::io::Cursor::new(legacy_bytes);
         let (_h, decoded_legacy) = read_membership_frame(&mut cur).unwrap();
         assert_eq!(decoded_legacy, legacy_event);
+    }
+
+    #[test]
+    fn rvmb_v1_frames_are_refused() {
+        let mut frame = MembershipMessage::Ping.encode_frame(1).unwrap();
+        frame[4..6].copy_from_slice(&1u16.to_le_bytes());
+        let mut cur = std::io::Cursor::new(frame);
+        let err = read_membership_frame(&mut cur).expect_err("v1 RVMB frame must be refused");
+        assert!(
+            matches!(err, MembershipError::Wire(WireError::UnsupportedVersion(1))),
+            "expected UnsupportedVersion(1), got {err:?}"
+        );
     }
 }
