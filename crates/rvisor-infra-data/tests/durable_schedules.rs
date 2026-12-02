@@ -1234,6 +1234,41 @@ fn a_refused_delivery_is_given_back_when_its_ack_is_refused() {
     assert_eq!(items[0].payload, b"give back");
 }
 
+#[test]
+fn refusing_an_ack_after_the_delivery_expires_does_not_redeliver_it() {
+    let (log, server, mut writer, q) = setup_server(ObjectKind::Queue, false, false);
+    writer
+        .queue_put_batch_with_max_wait(q, &["only"], 15, true)
+        .unwrap();
+    let get = leased_get(server.service().clone(), q, "unconfirmed-get");
+    wait_for(&log.second_entered);
+    *log.next_action.lock().unwrap() = Action::RefuseAndHoldReceipt;
+    let mut other = client(&server);
+    thread::scope(|scope| {
+        let ack = scope.spawn(move || other.queue_ack(q, &[1], true));
+        wait_for(&log.entered);
+        log.term.store(2, Ordering::Release);
+        log.release_second.store(true, Ordering::Release);
+        assert!(matches!(join(get), Err(DataError::NotLeader { .. })));
+        log.clock_ms.store(50, Ordering::Release);
+        log.release.store(true, Ordering::Release);
+        assert!(matches!(
+            ack.join().unwrap(),
+            Err(DataError::NotLeader { .. })
+        ));
+    });
+    let stats = writer.queue_stats(q).unwrap();
+    assert_eq!(
+        (
+            stats.queued,
+            stats.in_flight,
+            stats.total_expired,
+            stats.total_redelivered
+        ),
+        (0, 0, 1, 0)
+    );
+}
+
 /// A delivery confirmed in a later term is refused and the message is given back at once, not
 /// hidden until its visibility timeout.
 #[test]

@@ -2,10 +2,12 @@
 //! across the lease barrier, then release it when the actor answers the second read.
 use super::*;
 use rvisor_infra_data::{DataLogEntry, UnresolvedSync};
+use std::sync::{Mutex, mpsc};
 
 struct DelayedReceipt {
     log: Arc<RaftDataLog<RaftNode<DataRaftStateMachine>>>,
     hold: AtomicBool,
+    hold_success: Mutex<Option<(mpsc::Sender<u64>, mpsc::Receiver<()>)>>,
 }
 
 impl DataLog for DelayedReceipt {
@@ -24,7 +26,13 @@ impl DataLog for DelayedReceipt {
         self.log.append_enqueue_for_term(p, term, generation)
     }
     fn wait_synced_index(&self, tok: u64) -> Result<u64, DataError> {
-        self.log.wait_synced_index(tok)
+        let index = self.log.wait_synced_index(tok)?;
+        let hold = self.hold_success.lock().unwrap().take();
+        if let Some((committed, release)) = hold {
+            committed.send(index).unwrap();
+            let _ = release.recv_timeout(Duration::from_secs(12));
+        }
+        Ok(index)
     }
     fn is_unresolved(&self, tok: u64) -> bool {
         self.log.is_unresolved(tok)
@@ -89,6 +97,7 @@ fn parked_write_read_sees_a_put_already_applied_on_a_follower() {
     let adapter = Arc::new(DelayedReceipt {
         log: cl.replicas[&leader].raft_log.clone(),
         hold: AtomicBool::new(true),
+        hold_success: Mutex::default(),
     });
     let service = DataService::open(
         DataServiceConfig::default(),
@@ -138,6 +147,80 @@ fn parked_write_read_sees_a_put_already_applied_on_a_follower() {
             .collect::<Vec<_>>()
     };
     assert_eq!(messages(seen), messages(visible));
+}
+
+#[test]
+fn durable_get_at_its_deadline_waits_for_a_committed_put() {
+    let cl = RaftDataCluster::start_3node("held-put-receipt", WalDurability::InMemory, 1000);
+    let leader = cl.wait_for_leader(Duration::from_secs(8), None).unwrap();
+    let follower = cl.replicas.values().find(|r| r.node_id != leader).unwrap();
+    let log = Arc::new(DelayedReceipt {
+        log: cl.replicas[&leader].raft_log.clone(),
+        hold: AtomicBool::new(false),
+        hold_success: Mutex::default(),
+    });
+    let service = DataService::open(
+        DataServiceConfig {
+            time_durable_writes: true,
+            ..Default::default()
+        },
+        log.clone(),
+        Arc::new(MemoryStore::new()),
+        cl.clock.clone(),
+    )
+    .unwrap();
+    let server = DataServer::bind(ListenEndpoint::Tcp("127.0.0.1:0".into()), Arc::new(service))
+        .unwrap()
+        .spawn();
+    let mut writer = DataClient::connect(server.bound_addr()).unwrap();
+    let mut reader = DataClient::connect(server.bound_addr()).unwrap();
+    let mut observer = follower.client();
+    for client in [&writer, &reader, &observer] {
+        bound_client_waits(client);
+    }
+    let q = writer
+        .create_or_open(&CreateOrOpenReq::named(ObjectKind::Queue, "read", "queue"))
+        .unwrap()
+        .object_id;
+    let before = log.last_index();
+    let (committed, receipt) = mpsc::channel();
+    let (release, held) = mpsc::channel();
+    *log.hold_success.lock().unwrap() = Some((committed, held));
+    thread::scope(|scope| {
+        let put = scope.spawn(move || writer.queue_put_batch(q, &["only"], true));
+        let index = receipt.recv_timeout(Duration::from_secs(8)).unwrap();
+        assert_eq!(index, before + 1);
+        cl.wait_all_applied(index, Duration::from_secs(5));
+        let visible = observer.queue_peek(q, None, 1, 64, true).unwrap().entries;
+        assert_eq!(visible.len(), 1);
+        assert_eq!(
+            (visible[0].seq, visible[0].preview.as_slice()),
+            (0, b"only".as_slice())
+        );
+
+        let service = server.service();
+        let gates = service.durable_timing().gate_waits;
+        let get = scope.spawn(move || {
+            reader.queue_get_with_durability(q, "reader", 1, 20, 60_000, true, true)
+        });
+        // The get sets its deadline before acquiring the gate for its first selection.
+        let until = Instant::now() + Duration::from_secs(5);
+        while service.durable_timing().gate_waits == gates {
+            assert!(Instant::now() < until, "get did not reach its gate");
+            thread::sleep(Duration::from_millis(1));
+        }
+        thread::sleep(Duration::from_millis(50));
+        release.send(()).unwrap();
+        let reply = put.join().unwrap().unwrap();
+        assert_eq!((reply.first_seq, reply.last_seq, reply.backlog), (0, 0, 1));
+        let items = get.join().unwrap().unwrap();
+        assert_eq!(items.len(), 1, "put at {index}, tail {}", log.last_index());
+        assert_eq!(
+            (items[0].seq, items[0].payload.as_slice()),
+            (0, b"only".as_slice())
+        );
+        assert_eq!(log.last_index(), index + 1);
+    });
 }
 
 #[test]

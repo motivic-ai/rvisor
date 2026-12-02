@@ -662,6 +662,169 @@ fn fenced_session_survives_restart_after_delete_sync_failure() {
     restart_before_close_retry(true, true);
 }
 
+fn serve_without_reaper(service: DataService) -> (crate::DataServerHandle, crate::DataClient) {
+    let server = crate::DataServer::bind(
+        crate::ListenEndpoint::Tcp("127.0.0.1:0".into()),
+        Arc::new(service),
+    )
+    .unwrap()
+    .with_reaper(false)
+    .spawn();
+    let client = crate::DataClient::connect(server.bound_addr()).unwrap();
+    let timeout = Some(Duration::from_secs(8));
+    client.set_timeouts(timeout, timeout).unwrap();
+    (server, client)
+}
+
+#[test]
+fn recovery_leaves_a_counter_owned_by_a_compacted_fenced_open() {
+    let dir = super::tests::fresh_dir("compacted-open");
+    let (snapshot, id, tail) = {
+        let (log, service) = group_commit_service(&dir.0);
+        let (server, mut client) = serve_without_reaper(service);
+        let (sid, _) = client
+            .session_open_fenced(60_000, JobId::new(1, 1), 1)
+            .unwrap();
+        assert_eq!((sid, log.last_index()), (1, 1));
+        let image = server
+            .service()
+            .encode_snapshot(1, log.leader_term())
+            .unwrap();
+        log.compact_up_to(1).unwrap();
+        let mut req = CreateOrOpenReq::ephemeral(ObjectKind::Counter, "compacted", sid);
+        req.durable_default = true;
+        let id = client.create_or_open(&req).unwrap().object_id;
+        assert_eq!(client.counter_add(id, 7, true).unwrap(), 7);
+        assert_eq!(log.last_index(), 3);
+        drop(client);
+        server.shutdown();
+        (image, id, log.last_index())
+    };
+
+    let (log, service) = group_commit_service(&dir.0);
+    let reopened = log.last_index();
+    assert_eq!(service.restore_snapshot(&snapshot).unwrap().0, 1);
+    let replayed = service.sync_from_log().unwrap();
+    let (_server, mut client) = serve_without_reaper(service);
+    let value = client
+        .counter_get(id, false)
+        .map_err(|err| err.status_code());
+    let removed = client.close_session(1).unwrap();
+    assert_eq!((reopened, replayed, value, removed), (tail, tail, Ok(7), 1));
+}
+
+thread_local! {
+    pub(super) static AFTER_CATALOG_INSERT: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[test]
+fn publisher_reports_timeout_when_a_helper_logged_its_create() {
+    use rvisor_infra_log::raft::BoundRaftNode;
+
+    let voters: Vec<_> = (1..=3)
+        .map(|id| (id, BoundRaftNode::bind_ephemeral().unwrap()))
+        .collect();
+    let membership =
+        ClusterConfig::voters_only(voters.iter().map(|(id, b)| (*id, b.addr)).collect());
+    let nodes: Vec<_> = voters
+        .into_iter()
+        .map(|(id, bound)| {
+            let mut cfg = RaftConfig::new(id, membership.clone(), WalDurability::InMemory, None);
+            cfg.default_timeout = Duration::from_millis(500);
+            cfg.election_timeout_min_ms = 1_000;
+            cfg.election_timeout_max_ms = 2_000;
+            cfg.check_quorum_timeout_ms = 5_000;
+            Arc::new(RaftNode::spawn(cfg, DataRaftStateMachine::default(), Some(bound)).unwrap())
+        })
+        .collect();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let leader = loop {
+        if let Some(node) = nodes.iter().find(|n| n.is_leader()) {
+            break node;
+        }
+        assert!(Instant::now() < deadline, "no elected leader");
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let service = DataService::with_raft_log(
+        DataServiceConfig::default(),
+        Arc::new(
+            RaftDataLog::from_node(leader.clone())
+                .with_proposal_timeout(Duration::from_millis(500)),
+        ),
+        Arc::new(MemoryStore::new()),
+        Arc::new(crate::ManualClock::new(1000)),
+    )
+    .unwrap();
+    let (server, mut helper) = serve_without_reaper(service);
+    let seed = helper
+        .create_or_open(&CreateOrOpenReq::named(
+            ObjectKind::Counter,
+            "publish",
+            "seed",
+        ))
+        .unwrap()
+        .object_id;
+    assert_eq!(seed, 1);
+    let publish = |namespace: &str, after_insert| {
+        AFTER_CATALOG_INSERT.set(Some(after_insert));
+        let mut req = BinWriter::new();
+        CreateOrOpenReq::ephemeral(ObjectKind::Counter, namespace, 0).encode(&mut req);
+        server
+            .service()
+            .dispatch_frame(
+                Opcode::CreateOrOpenObject,
+                0,
+                1,
+                req.into_vec(),
+                &mut BinWriter::new(),
+            )
+            .0
+    };
+    let service = server.service().clone();
+    let term = leader.leader_term();
+    let answer = publish(
+        "resync",
+        Box::new(move || {
+            assert_eq!(helper.counter_add(seed + 1, 9, true).unwrap(), 9);
+            service.recover_leadership().unwrap();
+            assert_eq!(helper.counter_get(seed + 1, false).unwrap(), 9);
+        }),
+    );
+    assert_eq!(leader.leader_term(), term);
+    assert!(matches!(answer, Err(DataError::Timeout(_))), "{answer:?}");
+
+    // A helper's parked SET instead makes the publisher time out at the gate.
+    let mut helper = crate::DataClient::connect(server.bound_addr()).unwrap();
+    let timeout = Some(Duration::from_secs(8));
+    helper.set_timeouts(timeout, timeout).unwrap();
+    let followers: Vec<_> = nodes
+        .iter()
+        .filter(|n| !Arc::ptr_eq(n, leader))
+        .cloned()
+        .collect();
+    let answer = publish(
+        "gate-timeout",
+        Box::new(move || {
+            assert_eq!(helper.counter_add(seed + 2, 9, true).unwrap(), 9);
+            for node in followers {
+                node.set_partitioned(true);
+            }
+            assert!(matches!(
+                helper.counter_set(seed + 2, 10, true),
+                Err(DataError::Timeout(_))
+            ));
+        }),
+    );
+    for node in &nodes {
+        node.set_partitioned(false);
+    }
+    assert!(
+        matches!(&answer, Err(DataError::Timeout(msg)) if msg == "waiting for a preceding durable write"),
+        "{answer:?}"
+    );
+}
+
 #[test]
 fn reused_session_number_only_owns_the_counter_created_after_its_open() {
     let dir = super::tests::fresh_dir("reused-session");

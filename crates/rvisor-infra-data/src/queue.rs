@@ -708,6 +708,7 @@ impl Drop for FastPathPin<'_> {
 /// Dropping without committing gives back refused deliveries and restores the other visibility leases.
 pub struct AckPin<'a> {
     queue: &'a QueueObject,
+    clock: &'a dyn Clock,
     dids: Vec<u64>,
     seqs: Vec<u64>,
     active: bool,
@@ -737,7 +738,7 @@ impl Drop for AckPin<'_> {
         if !self.active || self.dids.is_empty() {
             return;
         }
-        self.queue.unpin_ack_dids(&self.dids);
+        self.queue.unpin_ack_dids(&self.dids, self.clock);
     }
 }
 
@@ -1343,7 +1344,7 @@ impl QueueObject {
 
     /// Inspect and pin currently in-flight `delivery_ids` WITHOUT removing them (used by durable
     /// `QueueAck` so WAL commit precedes in-memory mutation). The returned [`AckPin`] owns their leases.
-    pub fn peek_ack_seqs(&self, delivery_ids: &[u64]) -> AckPin<'_> {
+    pub fn peek_ack_seqs<'a>(&'a self, delivery_ids: &[u64], clock: &'a dyn Clock) -> AckPin<'a> {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let mut seen = HashSet::with_hasher(FastBuildHasher::new());
         let mut pinned_dids = Vec::with_capacity(delivery_ids.len());
@@ -1368,6 +1369,7 @@ impl QueueObject {
         let active = !seqs.is_empty();
         AckPin {
             queue: self,
+            clock,
             dids: pinned_dids,
             seqs,
             active,
@@ -1444,7 +1446,7 @@ impl QueueObject {
         Self::commit_ack_dids_and_seqs_locked(&mut g, dids, seqs)
     }
 
-    pub(crate) fn unpin_ack_dids(&self, dids: &[u64]) {
+    pub(crate) fn unpin_ack_dids(&self, dids: &[u64], clock: &dyn Clock) {
         if dids.is_empty() {
             return;
         }
@@ -1454,7 +1456,7 @@ impl QueueObject {
             match g.pinned_in_flight_dids.remove(&did) {
                 Some(true) => {
                     if let Some(inf) = g.remove_in_flight(did) {
-                        let now = g.max_reaped_ms;
+                        let now = g.effective_now_ms(clock.now_ms());
                         restored |= g.requeue_or_expire_in_flight(inf, now);
                     }
                 }
@@ -2903,7 +2905,7 @@ mod tests {
         let _ = mono.sample(&f);
 
         // Client A starts durable QueueAck([did]) -> peeks & pins seq=[1], releases lock for WAL commit.
-        let ack_pin = f.queue.peek_ack_seqs(&[did]);
+        let ack_pin = f.queue.peek_ack_seqs(&[did], &f.clock);
         assert_eq!(ack_pin.seqs(), &[1]);
 
         // Concurrently, Client B sends a non-durable QueueAck([did]).
@@ -2923,6 +2925,36 @@ mod tests {
     }
 
     #[test]
+    fn a_refused_pinned_delivery_expires_at_release() {
+        for rewind in [false, true] {
+            let f = Fixture::new(false, 1000);
+            f.put_with_wait(b"only", 15);
+            let dids = f.get(1);
+            let pin = f.queue.peek_ack_seqs(&dids, &f.clock);
+            assert_eq!(pin.seqs(), &[0]);
+            f.queue.give_back_refused(&dids, f.clock.now_ms());
+            f.clock.advance_ms(50);
+            if rewind {
+                // A nack has already observed the later time.
+                f.queue.nack(&[], f.clock.now_ms());
+                f.clock.set_ms(1000);
+            }
+            drop(pin);
+            let stats = f.queue.stats(f.clock.now_ms());
+            assert_eq!(
+                (
+                    stats.queued,
+                    stats.in_flight,
+                    stats.total_expired,
+                    stats.total_redelivered
+                ),
+                (0, 0, 1, 0),
+                "rewind={rewind}"
+            );
+        }
+    }
+
+    #[test]
     fn a_refused_pinned_delivery_follows_the_ack_outcome() {
         for commit in [false, true] {
             let f = Fixture::new(false, 1000);
@@ -2930,7 +2962,7 @@ mod tests {
             f.put(b"second");
             f.put(b"accepted");
             let dids = f.get(3);
-            let pin = f.queue.peek_ack_seqs(&dids);
+            let pin = f.queue.peek_ack_seqs(&dids, &f.clock);
             assert_eq!(pin.seqs(), &[0, 1, 2]);
             f.queue.give_back_refused(&dids[..2], f.clock.now_ms());
             assert_eq!(f.queue.nack(&dids, f.clock.now_ms()), 0);
@@ -3070,7 +3102,7 @@ mod tests {
 
         // At t=1_450, durable QueueAck peeks & pins did.
         f.clock.set_ms(1_450);
-        let ack_pin = f.queue.peek_ack_seqs(&[did]);
+        let ack_pin = f.queue.peek_ack_seqs(&[did], &f.clock);
         assert_eq!(ack_pin.seqs(), &[0]);
 
         // While WAL commit runs, clock advances past both wait (1_100) and visibility (1_500).
@@ -3130,7 +3162,7 @@ mod tests {
 
         // 3. At t=1_099, Consumer A begins durable QueueAck([did_a]).
         f.clock.set_ms(1_099);
-        let ack_pin = f.queue.peek_ack_seqs(&[did_a]);
+        let ack_pin = f.queue.peek_ack_seqs(&[did_a], &f.clock);
         assert_eq!(ack_pin.seqs(), &[0]);
 
         // 4. At t=1_105 (while WAL ack is in flight), Consumer B tries to QueueGet.
@@ -3199,7 +3231,7 @@ mod tests {
 
             let items = f.get_decoded_vis(1, 500, false);
             let did = items[0].0;
-            let ack_pin = f.queue.peek_ack_seqs(&[did]);
+            let ack_pin = f.queue.peek_ack_seqs(&[did], &f.clock);
             assert_eq!(ack_pin.seqs(), &[0]);
 
             // Concurrent explicit nack while durable ack is committing.
@@ -3279,7 +3311,7 @@ mod tests {
             let mut mono = MonotonicExpired::new();
             f.put_with_wait(b"m0", 100);
             let did = f.get_decoded_vis(1, 200, false)[0].0;
-            let pin = f.queue.peek_ack_seqs(&[did]);
+            let pin = f.queue.peek_ack_seqs(&[did], &f.clock);
             assert_eq!(pin.seqs(), &[0]);
 
             f.clock.set_ms(1_300);
@@ -3740,12 +3772,12 @@ mod tests {
                                 queue.ack(&[did]);
                             }
                             1 => {
-                                let pin = queue.peek_ack_seqs(&[did]);
+                                let pin = queue.peek_ack_seqs(&[did], &clock);
                                 assert_queue_invariants(&queue);
                                 queue.commit_ack_dids_and_seqs(pin);
                             }
                             _ => {
-                                let pin = queue.peek_ack_seqs(&[did]);
+                                let pin = queue.peek_ack_seqs(&[did], &clock);
                                 assert_queue_invariants(&queue);
                                 drop(pin);
                                 live_dids.push(did);

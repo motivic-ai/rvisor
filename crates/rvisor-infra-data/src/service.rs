@@ -854,16 +854,22 @@ impl Drop for OwnedFastPathPin {
 
 struct OwnedAckPin {
     entry: Arc<ObjectEntry>,
+    clock: Arc<dyn Clock>,
     dids: Vec<u64>,
     seqs: Vec<u64>,
     active: bool,
 }
 
 impl OwnedAckPin {
-    fn new(entry: Arc<ObjectEntry>, (dids, seqs): (Vec<u64>, Vec<u64>)) -> Self {
+    fn new(
+        entry: Arc<ObjectEntry>,
+        clock: Arc<dyn Clock>,
+        (dids, seqs): (Vec<u64>, Vec<u64>),
+    ) -> Self {
         let active = !seqs.is_empty();
         Self {
             entry,
+            clock,
             dids,
             seqs,
             active,
@@ -887,7 +893,7 @@ impl Drop for OwnedAckPin {
         let PrimitiveBody::Queue(ref queue) = self.entry.body else {
             unreachable!();
         };
-        queue.unpin_ack_dids(&self.dids);
+        queue.unpin_ack_dids(&self.dids, self.clock.as_ref());
     }
 }
 
@@ -1698,6 +1704,8 @@ impl DataService {
 
         let start_from = max_applied.saturating_add(1);
         let entries = self.log.replay_from(start_from)?;
+        // A compacted prefix can contain the fenced OPEN that owns a CREATE in this tail.
+        unattached = unattached.filter(|_| entries.first().is_some_and(|entry| entry.index == 1));
         for entry in entries {
             if entry.index <= max_applied {
                 continue;
@@ -5064,6 +5072,11 @@ impl DataService {
             (entry, true)
         };
 
+        #[cfg(test)]
+        if let Some(after_insert) = abandoned::AFTER_CATALOG_INSERT.take() {
+            after_insert();
+        }
+
         // Persist named or always-durable objects to WAL + quorum immediately; roll back catalog
         // insertion if WAL/quorum persistence fails!
         if created
@@ -5081,7 +5094,12 @@ impl DataService {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                 {
-                    return Err(err);
+                    return Err(match err {
+                        DataError::Timeout(_) => err,
+                        _ => {
+                            DataError::Timeout(format!("object creation was already logged: {err}"))
+                        }
+                    });
                 }
                 gate.retired = Some(Retirement::Deleted);
             }
@@ -5399,45 +5417,46 @@ impl DataService {
         };
         let max_frame = MAX_DATA_FRAME_LEN as usize;
 
-        let (selected, cursor, done) = {
+        let mut resume_after = None;
+        let mut cursor = None;
+        let mut selected = Vec::new();
+        let done = loop {
+            #[cfg(test)]
+            if resume_after.is_some() && tests::CHECK_SCAN_HOLDS.get() {
+                assert!(
+                    self.catalog.try_write().is_ok(),
+                    "catalog still locked between batches"
+                );
+            }
             let cat = self.catalog.read().unwrap_or_else(|e| e.into_inner());
             let Some(ns_map) = cat.by_name.get(namespace) else {
-                out.write_u8(1);
-                out.write_str("");
-                out.write_u32(0);
-                return Ok(());
+                break true;
             };
 
-            let start_bound: Bound<&str> = match after_name {
+            let start_bound: Bound<&str> = match resume_after.as_deref().or(after_name) {
                 Some(after) if after >= name_prefix => Bound::Excluded(after),
                 _ => Bound::Included(name_prefix),
             };
 
-            let mut selected: Vec<Arc<ObjectEntry>> = Vec::with_capacity(limit.min(ns_map.len()));
+            selected.reserve(limit.min(ns_map.len()));
             let mut wire_rows_bytes = 0usize;
-            let mut last_examined: Option<&str> = None;
+            let mut last_examined = cursor.as_deref();
             let mut done = true;
 
+            let mut batch_end = None;
             let names = ns_map.range::<str, _>((start_bound, Bound::Unbounded));
             for (i, (name, &object_id)) in names.take(MAX_OBJECT_SCAN_EXAMINED).enumerate() {
                 #[cfg(test)]
-                tests::SCAN_NAMES_VISITED.set(tests::SCAN_NAMES_VISITED.get() + 1);
+                assert!(
+                    !tests::CHECK_SCAN_HOLDS.get() || i < MAX_OBJECT_SCAN_EXAMINED,
+                    "{} names visited in one hold",
+                    i + 1
+                );
                 if !name.starts_with(name_prefix) {
                     break;
                 }
                 if i + 1 == MAX_OBJECT_SCAN_EXAMINED {
-                    // Check the range endpoint without walking or testing another name.
-                    let end = name_prefix.char_indices().rev().find_map(|(pos, ch)| {
-                        let next = (ch..=char::MAX).nth(1)?;
-                        let mut end = name_prefix[..pos].to_owned();
-                        end.push(next);
-                        Some(end)
-                    });
-                    let upper = end.as_deref().map_or(Bound::Unbounded, Bound::Excluded);
-                    done = ns_map
-                        .range::<str, _>((Bound::Unbounded, upper))
-                        .next_back()
-                        .is_some_and(|(_, &last_id)| last_id == object_id);
+                    batch_end = Some((name, object_id));
                 }
                 let Some(entry) = cat
                     .by_id
@@ -5477,16 +5496,31 @@ impl DataService {
                 }
             }
 
-            let cursor = last_examined
-                .or(after_name.filter(|_| !done))
-                .unwrap_or("")
-                .to_owned();
-            (selected, cursor, done)
+            cursor = last_examined.map(str::to_owned);
+            if done && let Some((name, last_object_id)) = batch_end {
+                if cursor.is_none() {
+                    resume_after = Some(name.clone());
+                    continue;
+                }
+                // Check the range endpoint without walking or testing another name.
+                let end = name_prefix.char_indices().rev().find_map(|(pos, ch)| {
+                    let next = (ch..=char::MAX).nth(1)?;
+                    let mut end = name_prefix[..pos].to_owned();
+                    end.push(next);
+                    Some(end)
+                });
+                let upper = end.as_deref().map_or(Bound::Unbounded, Bound::Excluded);
+                done = ns_map
+                    .range::<str, _>((Bound::Unbounded, upper))
+                    .next_back()
+                    .is_some_and(|(_, &last_id)| last_id == last_object_id);
+            }
+            break done;
         };
 
         let mut now_ms: Option<u64> = None;
         out.write_u8(u8::from(done));
-        out.write_str(&cursor);
+        out.write_str(cursor.as_deref().unwrap_or(""));
         out.write_u32(selected.len() as u32);
         for entry in &selected {
             self.wait_replicated_read_applies(entry, stale_ok)?;
@@ -6011,9 +6045,7 @@ impl DataService {
                 let retry_empty;
                 let maybe_enqueued = {
                     let gate = self.durable_gate(&entry)?;
-                    retry_empty = deadline.is_none()
-                        && !waited_in_flight
-                        && entry.pending_applies.pending_count() > 0;
+                    retry_empty = !waited_in_flight && entry.pending_applies.pending_count() > 0;
                     out.clear();
                     let fast_pin = queue.peek_fast_path_into_writer(
                         max_items,
@@ -6068,18 +6100,18 @@ impl DataService {
                     self.finish_pipelined_commit(&entry, enqueued)?;
                     return Ok(());
                 }
-                if retry_empty {
-                    waited_in_flight = true;
-                    entry
-                        .pending_applies
-                        .wait_in_flight(self.log.is_replicated().then_some(self.log.as_ref()))?;
-                    continue;
-                }
                 if let Some(dl) = deadline
                     && !queue.is_closed()
                     && !self.shutdown.load(Ordering::Relaxed)
                     && queue.wait_for_ready(dl, self.clock.as_ref(), &self.shutdown, cancel_ref)?
                 {
+                    continue;
+                }
+                if retry_empty && deadline.is_none_or(|dl| Instant::now() >= dl) {
+                    waited_in_flight = true;
+                    entry
+                        .pending_applies
+                        .wait_in_flight(self.log.is_replicated().then_some(self.log.as_ref()))?;
                     continue;
                 }
                 OBSERVED.set(true);
@@ -6150,7 +6182,7 @@ impl DataService {
             let mut deadline = None;
             loop {
                 let gate = self.durable_gate(&entry)?;
-                let ack_pin = queue.peek_ack_seqs(&dids);
+                let ack_pin = queue.peek_ack_seqs(&dids, self.clock.as_ref());
                 if ack_pin.is_empty() {
                     if !ack_pin.skipped_pinned {
                         OBSERVED.set(true);
@@ -6178,7 +6210,11 @@ impl DataService {
                 );
                 let expire_guard = (!expire_seqs.is_empty())
                     .then(|| OwnedExpireFlushGuard::new(Arc::clone(&entry), expire_seqs.clone()));
-                let owned_pin = OwnedAckPin::new(Arc::clone(&entry), ack_pin.into_dids_and_seqs());
+                let owned_pin = OwnedAckPin::new(
+                    Arc::clone(&entry),
+                    Arc::clone(&self.clock),
+                    ack_pin.into_dids_and_seqs(),
+                );
                 let apply_fn = move || {
                     if let Some(eg) = expire_guard {
                         eg.commit();
@@ -10048,7 +10084,7 @@ mod tests {
     }
 
     thread_local! {
-        pub(super) static SCAN_NAMES_VISITED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        pub(super) static CHECK_SCAN_HOLDS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     }
 
     #[test]
@@ -10076,26 +10112,32 @@ mod tests {
             req.write_opt_str(after);
             req.write_u32(limit);
             let mut out = BinWriter::new();
-            SCAN_NAMES_VISITED.set(0);
+            CHECK_SCAN_HOLDS.set(true);
             svc.handle_object_scan(Caller::None, true, req.as_slice(), &mut out)
                 .unwrap();
-            assert!(
-                SCAN_NAMES_VISITED.get() <= MAX_OBJECT_SCAN_EXAMINED,
-                "{} names visited",
-                SCAN_NAMES_VISITED.get()
-            );
+            CHECK_SCAN_HOLDS.set(false);
             let mut r = BinReader::new(out.as_slice());
-            (
-                r.read_bool_u8("done").unwrap(),
-                r.read_string().unwrap(),
-                r.read_u32().unwrap(),
-            )
+            let done = r.read_bool_u8("done").unwrap();
+            let cursor = r.read_string().unwrap();
+            let mut names = Vec::new();
+            for _ in 0..r.read_u32().unwrap() {
+                r.read_u64().unwrap();
+                r.read_u8().unwrap();
+                r.read_u8().unwrap();
+                names.push(r.read_string().unwrap());
+                r.read_u64().unwrap();
+            }
+            r.finish().unwrap();
+            (done, cursor, names)
         };
-        assert_eq!(scan("", None, 1), (false, make_name(0), 1));
+        assert_eq!(scan("", None, 1), (false, make_name(0), vec![make_name(0)]));
+        let last = svc.lookup_object_unchecked(ids[4100]).unwrap();
+        last.logged_in_wal_fast.store(true, Ordering::Release);
         assert_eq!(
             scan(prefix, Some(&make_name(0)), 1),
-            (false, make_name(0), 0)
+            (true, make_name(4100), vec![make_name(4100)])
         );
+        last.logged_in_wal_fast.store(false, Ordering::Release);
         svc.create_or_open_internal(CreateOrOpenReq::named(
             ObjectKind::Counter,
             "test",
@@ -10105,7 +10147,7 @@ mod tests {
         // Exactly 4096 pending names remain in the prefix, followed by an unrelated name.
         assert_eq!(
             scan(prefix, Some(&make_name(4)), 1),
-            (true, String::new(), 0)
+            (true, String::new(), vec![])
         );
         // Place visible rows immediately on either side of the first page's budget.
         for i in [MAX_OBJECT_SCAN_EXAMINED - 1, MAX_OBJECT_SCAN_EXAMINED] {
@@ -10113,10 +10155,13 @@ mod tests {
                 .logged_in_wal_fast
                 .store(true, Ordering::Release);
         }
-        assert_eq!(scan(prefix, None, 3), (false, make_name(4095), 2));
+        assert_eq!(
+            scan(prefix, None, 3),
+            (false, make_name(4095), vec![make_name(0), make_name(4095)])
+        );
         assert_eq!(
             scan(prefix, Some(&make_name(4095)), 1),
-            (true, make_name(4096), 1)
+            (true, make_name(4096), vec![make_name(4096)])
         );
     }
 
