@@ -2188,6 +2188,132 @@ fn stale_queued_uds_ioctls_are_rejected_with_not_active_on_commit_active() {
     server_thread.join().unwrap();
 }
 
+fn gated_executor() -> (Arc<dyn IoctlExecutor>, mpsc::Receiver<()>, mpsc::Sender<()>) {
+    let (entered, started) = mpsc::channel();
+    let (release, gate) = mpsc::channel();
+    let gate = Mutex::new(gate);
+    let exec = rvisor_warden_gpuio::FnExecutor(move |_: RawFd, _: u64, _: &mut [u8]| {
+        entered.send(()).unwrap();
+        gate.lock().unwrap().recv().map_err(|_| libc::EPIPE)?;
+        Ok(0)
+    });
+    (Arc::new(exec), started, release)
+}
+
+#[test]
+fn a_full_old_socket_does_not_hold_up_commit() {
+    use rvisor_warden_gpuio::{FrameHeader, IoctlPatch, MAX_IOCTL_PATCHES, Request};
+    use std::io::ErrorKind;
+    use std::os::unix::net::UnixStream;
+
+    let dir = TempDir::new("stale-reply");
+    let sock = dir.join("broker.sock");
+    let timeout = Duration::from_secs(10);
+    let mut cfg = BrokerConfig::new(&sock);
+    cfg.arena_base = next_test_arena_base();
+    cfg.workers = 2;
+    cfg.commit_drain_timeout = Duration::from_secs(30);
+    let (exec, started, release) = gated_executor();
+    let server = BrokerServer::bind_with_executor(cfg, exec).unwrap();
+    let server_thread = thread::spawn(move || server.run().unwrap());
+    let standby = BrokerClient::attach_standby(&sock).unwrap();
+    let mut old = UnixStream::connect(&sock).unwrap();
+    let send = |req: Request, id| {
+        let (hdr, payload) = req.encode(id).unwrap();
+        write_all_fd(old.as_raw_fd(), &hdr.encode());
+        write_all_fd(old.as_raw_fd(), &payload);
+    };
+    send(
+        Request::Attach {
+            role: AttachRole::Active,
+        },
+        1,
+    );
+    send(
+        Request::OpenDevice {
+            path: "/dev/null".into(),
+            flags: libc::O_RDONLY as u32,
+        },
+        2,
+    );
+    let deadline = Instant::now() + timeout;
+    let fd = loop {
+        if let Some(info) = standby.get_state().unwrap().fds.first() {
+            break info.fd;
+        }
+        assert!(Instant::now() < deadline);
+        thread::yield_now();
+    };
+    let ioctl = |request| Request::Ioctl {
+        fd,
+        request,
+        arena_offset: 0,
+        arena_len: 0,
+        flags: 0,
+        patches: [IoctlPatch::NONE; MAX_IOCTL_PATCHES],
+    };
+    send(ioctl(3), 3);
+    send(ioctl(4), 4);
+    started.recv_timeout(timeout).unwrap();
+    started.recv_timeout(timeout).unwrap();
+    send(ioctl(5), 5);
+    // The same handler must enqueue the third ioctl before it can close the fd.
+    send(Request::CloseFd { fd }, 6);
+    let deadline = Instant::now() + timeout;
+    while !standby.get_state().unwrap().fds.is_empty() {
+        assert!(Instant::now() < deadline);
+        thread::yield_now();
+    }
+
+    old.set_nonblocking(true).unwrap();
+    let (mut header, _) = Request::GetState.encode(7).unwrap();
+    let mut offset = 0;
+    let mut blocked = 0;
+    let deadline = Instant::now() + timeout;
+    while blocked < 50 {
+        assert!(Instant::now() < deadline, "old socket never stayed full");
+        match old.write(&header.encode()[offset..]) {
+            Ok(0) => panic!("old socket closed"),
+            Ok(n) => {
+                blocked = 0;
+                offset += n;
+                if offset == FrameHeader::WIRE_LEN {
+                    offset = 0;
+                    header.correlation_id += 1;
+                }
+            }
+            Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                blocked += 1;
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+            Err(e) => panic!("writing to old socket: {e}"),
+        }
+    }
+
+    let (done, result) = mpsc::channel();
+    let committing = thread::spawn(move || {
+        done.send(standby.commit_active()).unwrap();
+        standby
+    });
+    let deadline = Instant::now() + timeout;
+    loop {
+        match BrokerClient::connect(&sock).err() {
+            Some(BrokerError::Busy) => break,
+            Some(BrokerError::AlreadyActive) => assert!(Instant::now() < deadline),
+            other => panic!("unexpected attach result: {other:?}"),
+        }
+        thread::yield_now();
+    }
+    release.send(()).unwrap();
+    release.send(()).unwrap();
+    let committed = result.recv_timeout(timeout);
+    drop(old);
+    committing.join().unwrap().detach().unwrap();
+    server_thread.join().unwrap();
+    assert_eq!(committed.unwrap(), Ok(2));
+}
+
 #[test]
 fn pre_attach_stalled_connection_does_not_hang_broker_teardown() {
     use std::os::unix::net::UnixStream;

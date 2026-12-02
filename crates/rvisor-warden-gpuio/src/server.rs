@@ -367,12 +367,20 @@ fn reject_stale_uds_jobs(stale: Vec<UdsIoctlJob>) {
     if stale.is_empty() {
         return;
     }
-    let resp = Response::from_error(&BrokerError::NotActive);
-    for job in stale {
-        if let Ok((hdr, payload)) = resp.encode(job.correlation_id, 0) {
-            let w = job.writer.lock().unwrap_or_else(|e| e.into_inner());
-            let _ = send_frame(w.as_raw_fd(), &hdr, &payload, &[]);
+    let deliver = |jobs: &[UdsIoctlJob]| {
+        let resp = Response::from_error(&BrokerError::NotActive);
+        for job in jobs {
+            let _ = send_reply(&job.writer, job.correlation_id, &resp, &[]);
         }
+    };
+    let stale = Arc::new(stale);
+    let jobs = Arc::clone(&stale);
+    if thread::Builder::new()
+        .name("gpuio-stale-replies".into())
+        .spawn(move || deliver(&jobs))
+        .is_err()
+    {
+        deliver(&stale);
     }
 }
 
