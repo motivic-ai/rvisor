@@ -4233,9 +4233,10 @@ struct MmInner {
     mm_seq: u32,
     /// Monotonic sequence number of the last spawn submitted to the spawner thread.
     spawn_seq: u32,
-    /// Slot 0's spawn (sequence [`SLOT0_SPAWN_SEQ`]) was kicked by `StubProcess::spawn`
-    /// and its thread is not adopted yet; the first `bind_slot` adopts it. While set, no
-    /// slot exists and no guest code has run in this stub. If the stub dies first, the
+    /// Slot 0's spawn (sequence [`SLOT0_SPAWN_SEQ`]) was kicked by `StubProcess::kick_slot0`
+    /// (during inline `StubProcess::spawn` or when `new_address_space` takes a pooled stub)
+    /// and its thread is not adopted yet; the first `bind_slot` or export adopts it. While set,
+    /// no slot exists and no guest code has run in this stub. If the stub dies first, the
     /// thread (if cloned at all) dies with it: `PR_SET_PDEATHSIG(SIGKILL)`, or the
     /// `getppid() == stub_pid` check right after it when the stub died before the `prctl`.
     slot0_pending: bool,
@@ -5255,9 +5256,9 @@ impl StubProcess {
             return Err(PlatformError::Backend(Errno::EBUSY.raw()));
         }
         if mm.slot0_pending {
-            // First bind in this stub: slot 0 was kicked by `StubProcess::spawn` and no slot
-            // has been adopted since, so no guest code has ever run here and only sealed stub
-            // code has written `spawn_ret`.
+            // First bind in this stub: slot 0 was kicked by `StubProcess::kick_slot0` and no
+            // slot has been adopted since, so no guest code has ever run here and only sealed
+            // stub code has written `spawn_ret`.
             mm.slot0_pending = false;
             let slot = self.adopt_kicked_locked(SLOT0_SPAWN_SEQ, 0, false)?;
             let mut table = self
@@ -5301,9 +5302,9 @@ impl StubProcess {
     ///
     /// Once guest code may have run in this stub (`guest_may_have_run`), `spawn_ret` in RW
     /// memory is untrusted so the kernel must confirm via `/proc/<tid>/status` that `tid` is
-    /// a live child vCPU of this stub. Before any guest code has run (slot 0, kicked in
-    /// `StubProcess::spawn` and adopted on the first bind), only sealed stub code has written
-    /// `spawn_ret`, so `pidfd_open` plus `STATE_STUB_READY` suffices.
+    /// a live child vCPU of this stub. Before any guest code has run (slot 0, kicked by
+    /// `StubProcess::kick_slot0` and adopted on the first bind or export), only sealed stub
+    /// code has written `spawn_ret`, so `pidfd_open` plus `STATE_STUB_READY` suffices.
     fn spawn_slot_locked(
         &self,
         mm: &mut MmInner,
@@ -10014,6 +10015,123 @@ mod tests {
         plat.destroy_address_space(other).expect("destroy other");
         plat.destroy_address_space(space).expect("destroy space");
         let mut pids = vec![pid, other_pid];
+        pids.extend(plat.debug_pooled_stub_pids());
+        drop(plat);
+        pids.sort_unstable();
+        pids.dedup();
+        for p in pids {
+            assert_pid_fully_reaped(p);
+        }
+        host.release_region(code_reg.id).expect("release");
+    }
+
+    #[test]
+    fn stub_pool_taken_space_exports_before_first_run() {
+        use crate::host::LinuxHost;
+        use rvisor_kernel_arch::Arch;
+        use rvisor_kernel_arch::arm64::{Arm64, PAGE_SIZE};
+        use rvisor_kernel_core::{ExtentRun, Host};
+
+        const CODE_VA: u64 = 0x0100_0000;
+        const SYS_GETPID: u64 = 172;
+        const LIFELINE_NS: u64 = 100_000_000;
+
+        let registry = Arc::new(BackingRegistry::new());
+        let host = LinuxHost::with_registry(Arc::clone(&registry));
+        let plat = SeccompTrapPlatform::with_registry_and_config(
+            Arc::clone(&registry),
+            SeccompTrapConfig::default()
+                .with_handover_lifeline_ns(LIFELINE_NS)
+                .with_stub_pool_size(1),
+        )
+        .expect("plat");
+
+        wait_for_pool_ready(&plat, 1, Duration::from_secs(20));
+        let pooled_pids = plat.debug_pooled_stub_pids();
+
+        let space = plat.new_address_space().expect("pooled space");
+        let pid = plat.stub_pid(space).expect("stub pid");
+        assert!(
+            pooled_pids.contains(&pid),
+            "expected pooled stub hit: pid {pid} not in {pooled_pids:?}"
+        );
+        {
+            let stub = plat.get_space(space).expect("get_space");
+            assert!(
+                stub.mm_lock
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .slot0_pending,
+                "expected deferred slot 0 kick to still be pending before export"
+            );
+        }
+
+        // Export before any `run()` so `export_space_live` adopts the deferred slot-0 kick.
+        let (export, export_fds) = plat
+            .export_space_live(space)
+            .expect("export_space_live before first run");
+        assert_eq!(export_fds.len(), LIVE_STUB_FD_COUNT);
+        assert_eq!(export.old_space_id, space.0);
+        assert_eq!(export.stub_pid, pid);
+        assert_eq!(export.spawn_seq, SLOT0_SPAWN_SEQ);
+        assert_eq!(export.slots.len(), 1);
+        assert_eq!(export.slots[0].index, 0);
+        assert!(export.slots[0].tid > 0);
+        assert_ne!(export.slots[0].tid, pid);
+        assert!(
+            verify_adopted_vcpu_process(pid, export.slots[0].tid).is_some(),
+            "exported slot 0 tid {} is not a live child vCPU of stub {pid}",
+            export.slots[0].tid
+        );
+        assert_eq!(LiveStubExportV1::from_bytes(&export.to_bytes()), Ok(export));
+        {
+            let stub = plat.get_space(space).expect("get_space");
+            assert!(
+                !stub
+                    .mm_lock
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .slot0_pending,
+                "export_space_live must clear slot0_pending after adopting slot 0"
+            );
+        }
+        drop(export_fds);
+
+        plat.abort_space_handoff(space)
+            .expect("abort_space_handoff");
+
+        let code_reg = host.alloc_backing(PAGE_SIZE as usize).expect("code");
+        // SAFETY: `code_reg.base` is a fresh writable page of `PAGE_SIZE` bytes.
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                ARM64_GETPID_INSNS.as_ptr(),
+                code_reg.base as *mut u8,
+                ARM64_GETPID_INSNS.len(),
+            );
+        }
+        plat.map(
+            space,
+            GuestRange::new(CODE_VA, PAGE_SIZE),
+            MapSource::Extents(ExtentRun {
+                region: code_reg.id,
+                offset: 0,
+                len: PAGE_SIZE,
+            }),
+            Prot::READ.union(Prot::EXEC),
+        )
+        .expect("map code");
+
+        let vcpu = plat.new_vcpu(&VcpuConfig::default()).expect("vcpu");
+        let mut regs = Arm64::init_user_regs(CODE_VA, 0x7eff_ff00_0000);
+        regs.pt.x[0] = 42;
+        assert_eq!(plat.run(vcpu, space, &mut regs), Ok(Exit::Syscall));
+        assert_eq!(regs.pt.x[8], SYS_GETPID);
+        assert_eq!(regs.pt.x[0], 42);
+        assert_eq!(regs.pt.pc, CODE_VA + 8);
+
+        plat.destroy_vcpu(vcpu).expect("destroy_vcpu");
+        plat.destroy_address_space(space).expect("destroy space");
+        let mut pids = vec![pid];
         pids.extend(plat.debug_pooled_stub_pids());
         drop(plat);
         pids.sort_unstable();

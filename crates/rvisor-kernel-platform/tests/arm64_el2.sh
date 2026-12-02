@@ -21,6 +21,10 @@ busybox=target/fixtures/aarch64-linux-musl/busybox
 
 guest_env_exports=""
 if [ -n "${EL2_GUEST_ENV:-}" ]; then
+    if [[ "$EL2_GUEST_ENV" == *$'\n'* ]]; then
+        echo "invalid EL2_GUEST_ENV: newline" >&2
+        exit 1
+    fi
     read -r -a guest_env_pairs <<< "$EL2_GUEST_ENV"
     for pair in ${guest_env_pairs[@]+"${guest_env_pairs[@]}"}; do
         if [[ ! "$pair" =~ ^[A-Za-z_][A-Za-z0-9_]*=[A-Za-z0-9_.,:/-]*$ ]]; then
@@ -45,6 +49,7 @@ fi
 root=$work/root
 mkdir -p "$root"/{bin,dev,proc,sys,tmp,tests}
 cp "$busybox" "$root/bin/busybox"
+ln -s busybox "$root/bin/sleep"
 cargo test -p rvisor-kernel-platform --target "$target" --no-run --message-format=json "$@" |
     python3 -c '
 import json, shutil, sys
