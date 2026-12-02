@@ -41,7 +41,7 @@ pub use shard::{
 pub use transport::{
     DEFAULT_RAFT_TLS_SERVER_NAME, PartitionControl, RaftPeerMtlsConfig, TcpTransport,
 };
-pub use wal::{RaftWal, WalDurability, WalWriter};
+pub use wal::{RaftWal, WAL_EXTENT, WalDurability, WalGrowth, WalWriter};
 pub use wire::{
     ClusterConfig, ConfChange, DEFAULT_SNAPSHOT_CHUNK_BYTES, EntryKind, LogEntry,
     MAX_APPEND_ENTRIES_BYTES, MAX_PROPOSAL_BYTES, MAX_RAFT_FRAME_PAYLOAD, MAX_SNAPSHOT_BYTES,
