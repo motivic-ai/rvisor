@@ -97,9 +97,10 @@ define_atomic_row! {
         pub pending_summary: AtomicU64,
         /// Lock-free mirror of the task's blocked `SigSet` (uncatchables always 0).
         pub blocked_mask: AtomicU64,
-        /// `blocked_mask` plus what an `rt_sigtimedwait` caller waits for and has unblocked
-        /// (Linux `blocked | real_blocked`): the signals a sender must not drop as ignored.
-        /// One word, so one load answers; two could straddle the gap between two waits.
+        /// `blocked_mask` plus what an `rt_sigtimedwait` caller waits for and has unblocked:
+        /// the signals a sender must not drop as ignored (for a signal blocked before the
+        /// wait, Linux `blocked | real_blocked`). One word, so one load answers; two could
+        /// straddle the gap between two waits.
         pub held_mask: AtomicU64,
         /// `TASK_FLAG_*` bitmask.
         pub state_flags: AtomicU32,
@@ -2496,8 +2497,8 @@ impl TaskTables {
                 .store(pending.pending_mask().0, Ordering::Release);
         }
 
-        // Not gated on `blocked`: it was read before the store above, and a waiter that
-        // unblocked `signo` since then may already have seen nothing pending.
+        // Not gated on the task's mask: a waiter can unblock `signo` before the store
+        // above is visible to it and see nothing pending.
         let _ = self.waiters.wake_signal(task);
 
         drop(tg_guard);
