@@ -259,6 +259,7 @@ pub struct RamRestorePlan {
     missing_bytes: u64,
     zero_bytes: u64,
     pager_requests: u64,
+    next_apply_idx: usize,
     applied_bytes_mapped: u64,
     applied_bytes_filled: u64,
 }
@@ -397,6 +398,7 @@ impl RamRestorePlan {
             missing_bytes,
             zero_bytes,
             pager_requests,
+            next_apply_idx: 0,
             applied_bytes_mapped: 0,
             applied_bytes_filled: 0,
         })
@@ -462,11 +464,17 @@ impl RamRestorePlan {
         }
     }
 
-    /// Apply every [`RamPiece::Resident`] piece in this plan to `region` without fetching anything.
+    /// Apply every unapplied [`RamPiece::Resident`] piece in this plan to `region` without
+    /// fetching anything.
     ///
     /// Uses [`RamRegion::map_piece`] whenever `image_offset`, `file_offset`, and `len` are
     /// multiples of `region.host_page_size()`, and falls back to reading bytes from the descriptor
     /// and calling [`RamRegion::fill`] otherwise.
+    ///
+    /// Each resident piece is applied at most once per plan. If an earlier call failed partway
+    /// through, retrying resumes from the failed piece without re-applying earlier pieces; a
+    /// subsequent call after all resident pieces have been applied is a no-op returning zero
+    /// stats so it cannot overwrite bytes modified after restore began.
     pub fn apply_resident<R: RamRegion + ?Sized>(
         &mut self,
         region: &R,
@@ -478,21 +486,24 @@ impl RamRestorePlan {
         }
 
         let mut total = ApplyStats::default();
-        for piece in &self.pieces {
+        while self.next_apply_idx < self.pieces.len() {
             if let RamPiece::Resident {
                 image_offset,
                 file,
                 file_offset,
                 len,
-            } = piece
+            } = &self.pieces[self.next_apply_idx]
             {
                 let stats = apply_piece_to_region(region, *image_offset, file, *file_offset, *len)?;
                 total.bytes_mapped = total.bytes_mapped.saturating_add(stats.bytes_mapped);
                 total.bytes_filled = total.bytes_filled.saturating_add(stats.bytes_filled);
+                self.applied_bytes_mapped =
+                    self.applied_bytes_mapped.saturating_add(stats.bytes_mapped);
+                self.applied_bytes_filled =
+                    self.applied_bytes_filled.saturating_add(stats.bytes_filled);
             }
+            self.next_apply_idx += 1;
         }
-        self.applied_bytes_mapped = self.applied_bytes_mapped.saturating_add(total.bytes_mapped);
-        self.applied_bytes_filled = self.applied_bytes_filled.saturating_add(total.bytes_filled);
         Ok(total)
     }
 }
@@ -643,8 +654,13 @@ where
         })
     }
 
-    /// Convenience helper that builds a [`RamRestorePlan`], applies all resident pieces to
-    /// `region`, and returns `(plan, resolver)`.
+    /// Convenience helper that builds a [`RamRestorePlan`], applies all resident pieces to a
+    /// fresh `region`, and returns `(plan, resolver)`.
+    ///
+    /// Because the returned `plan` has already had its resident pieces applied, calling
+    /// [`RamRestorePlan::apply_resident`] on it again is a no-op and will not overwrite bytes
+    /// written or faulted into `region` afterward. Callers must still pass a fresh (unpopulated)
+    /// `region` to each `prepare` call.
     pub fn prepare(
         tree: ExtentTree,
         ram_bytes: u64,
@@ -800,7 +816,10 @@ where
                         }
 
                         // Clip the returned fetch-unit span to the full ExtentRun so one fault
-                        // brings in its neighbours within the unit without crossing run bounds.
+                        // brings in its neighbours within the unit without crossing run bounds,
+                        // and apply only the subranges not already in `in_place` so we never
+                        // overwrite pages that were placed earlier (and may have been modified by
+                        // the guest).
                         let clipped_blob_start = span_start.max(run_blob_start);
                         let clipped_blob_end = span_end.min(run_blob_end);
                         let clipped_len = clipped_blob_end - clipped_blob_start;
@@ -808,32 +827,43 @@ where
                             run.guest_offset + (clipped_blob_start - run_blob_start);
                         let clipped_img_end = clipped_img_start + clipped_len;
 
-                        let applied = apply_piece_to_region(
-                            &self.region,
-                            clipped_img_start,
-                            &resolved.file,
-                            clipped_blob_start,
-                            clipped_len,
-                        )?;
-
-                        let newly_covered = {
-                            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                        let to_apply = {
+                            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
                             guard
                                 .in_place
-                                .insert_range(clipped_img_start, clipped_img_end)
+                                .missing_subranges(clipped_img_start, clipped_img_end)
                         };
 
-                        self.counters
-                            .bytes_mapped
-                            .fetch_add(applied.bytes_mapped, Ordering::Relaxed);
-                        self.counters
-                            .bytes_filled
-                            .fetch_add(applied.bytes_filled, Ordering::Relaxed);
-                        self.counters
-                            .bytes_fetched_by_faults
-                            .fetch_add(newly_covered, Ordering::Relaxed);
-                        fetched_bytes_this_call =
-                            fetched_bytes_this_call.saturating_add(newly_covered);
+                        for (sub_img_start, sub_img_end) in to_apply {
+                            let sub_len = sub_img_end - sub_img_start;
+                            let sub_blob_start =
+                                clipped_blob_start + (sub_img_start - clipped_img_start);
+                            let applied = apply_piece_to_region(
+                                &self.region,
+                                sub_img_start,
+                                &resolved.file,
+                                sub_blob_start,
+                                sub_len,
+                            )?;
+
+                            let newly_covered = {
+                                let mut guard =
+                                    self.state.lock().unwrap_or_else(|e| e.into_inner());
+                                guard.in_place.insert_range(sub_img_start, sub_img_end)
+                            };
+
+                            self.counters
+                                .bytes_mapped
+                                .fetch_add(applied.bytes_mapped, Ordering::Relaxed);
+                            self.counters
+                                .bytes_filled
+                                .fetch_add(applied.bytes_filled, Ordering::Relaxed);
+                            self.counters
+                                .bytes_fetched_by_faults
+                                .fetch_add(newly_covered, Ordering::Relaxed);
+                            fetched_bytes_this_call =
+                                fetched_bytes_this_call.saturating_add(newly_covered);
+                        }
 
                         cur = clipped_img_end.max(req_img_end);
                     }
@@ -1253,6 +1283,11 @@ mod tests {
         fn ops(&self) -> Vec<RegionOp> {
             self.inner.lock().unwrap().1.clone()
         }
+
+        fn write_guest_bytes(&self, offset: usize, bytes: &[u8]) {
+            let mut guard = self.inner.lock().unwrap();
+            guard.0[offset..offset + bytes.len()].copy_from_slice(bytes);
+        }
     }
 
     impl RamRegion for MemoryRamRegion {
@@ -1330,6 +1365,7 @@ mod tests {
         resolve_calls: Arc<AtomicU64>,
         fetches_per_unit: Arc<Mutex<HashMap<(BlobId, u32), u64>>>,
         resolve_delay: Duration,
+        coalesce_resolve_span: bool,
     }
 
     impl InMemorySource {
@@ -1343,11 +1379,17 @@ mod tests {
                 resolve_calls: Arc::new(AtomicU64::new(0)),
                 fetches_per_unit: Arc::new(Mutex::new(HashMap::new())),
                 resolve_delay: Duration::ZERO,
+                coalesce_resolve_span: false,
             }
         }
 
         fn with_resolve_delay(mut self, delay: Duration) -> Self {
             self.resolve_delay = delay;
+            self
+        }
+
+        fn with_coalesced_resolve_span(mut self) -> Self {
+            self.coalesce_resolve_span = true;
             self
         }
 
@@ -1503,8 +1545,19 @@ mod tests {
                         .or_insert(0) += 1;
                 }
             }
-            let present_offset = u64::from(first) * self.unit_bytes;
-            let present_end = ((u64::from(last) + 1) * self.unit_bytes).min(total_len);
+            let mut span_first = first;
+            let mut span_last = last;
+            if self.coalesce_resolve_span {
+                let present = &self.blobs[&blob_id].present_units;
+                while span_first > 0 && present.contains(&(span_first - 1)) {
+                    span_first -= 1;
+                }
+                while present.contains(&(span_last + 1)) {
+                    span_last += 1;
+                }
+            }
+            let present_offset = u64::from(span_first) * self.unit_bytes;
+            let present_end = ((u64::from(span_last) + 1) * self.unit_bytes).min(total_len);
             let file = File::open(&self.blobs[&blob_id].path)?;
             Ok(ResolvedRange {
                 file,
@@ -1890,5 +1943,219 @@ mod tests {
             matches!(err, PagerError::InvalidRequest(ref msg) if msg.contains("Peer")),
             "expected clear Peer error, got {err:?}"
         );
+    }
+
+    #[test]
+    fn on_missing_preserves_already_in_place_bytes_when_resolve_span_overlaps() {
+        let unit = DEFAULT_FETCH_UNIT; // 256 KiB
+        let ram = pattern_bytes(2 * unit, 19);
+        let store = Arc::new(MemoryStore::new());
+        let (tree, _) = ExtentTree::write_full(store.as_ref(), &ram, 4 * 1024 * 1024, &[]).unwrap();
+
+        let ExtentSource::Blob { blob_id, .. } = tree.all_runs()[0].source else {
+            panic!("expected Blob run");
+        };
+
+        // Warm unit 0 ([0, 256 KiB)) at plan time; leave unit 1 ([256 KiB, 512 KiB)) missing.
+        // Enable coalesced resolve spans so resolve_range for unit 1 returns [0, 512 KiB).
+        let mut source = InMemorySource::new("overlap-preserve", Arc::clone(&store), unit as u64)
+            .with_coalesced_resolve_span();
+        source.warm_unit(blob_id, 0);
+
+        let mut plan = RamRestorePlan::build(&tree, ram.len() as u64, &mut source).unwrap();
+        assert_eq!(plan.resident_bytes(), unit as u64);
+        assert_eq!(plan.missing_bytes(), unit as u64);
+
+        let region = Arc::new(MemoryRamRegion::new(ram.len(), EXTENT_PAGE_SIZE));
+        let applied = plan.apply_resident(&region).unwrap();
+        assert_eq!(applied.bytes_mapped, unit as u64);
+        assert_eq!(applied.bytes_filled, 0);
+
+        let resolver =
+            RamRestoreResolver::from_plan(tree, &plan, source, Arc::clone(&region), 16).unwrap();
+
+        // Simulate guest vCPU mutating pages in the already-in-place prefix [0, 256 KiB).
+        let guest_dirty = vec![0xEEu8; 8192];
+        region.write_guest_bytes(4096, &guest_dirty);
+        let ops_before_fault = region.ops().len();
+        let counters_before = resolver.counters();
+
+        // Fault on [256 KiB, 260 KiB); resolve_range returns the coalesced [0, 512 KiB) span.
+        resolver.on_missing(unit as u64, EXTENT_PAGE_SIZE).unwrap();
+
+        let img = region.image();
+        // Modified guest bytes in [0, 256 KiB) MUST survive untouched.
+        assert_eq!(
+            &img[4096..4096 + guest_dirty.len()],
+            &guest_dirty[..],
+            "already-in-place guest-modified bytes were overwritten by on_missing"
+        );
+        // Unmodified bytes in [0, 256 KiB) remain snapshot bytes.
+        assert_eq!(&img[0..4096], &ram[0..4096]);
+        // Faulted half [256 KiB, 512 KiB) now holds snapshot bytes.
+        assert_eq!(&img[unit..2 * unit], &ram[unit..2 * unit]);
+
+        // Only the uncovered subrange [256 KiB, 512 KiB) was applied during the fault.
+        assert_eq!(
+            &region.ops()[ops_before_fault..],
+            &[RegionOp::MapPiece {
+                image_offset: unit as u64,
+                file_offset: unit as u64,
+                len: unit as u64,
+            }]
+        );
+
+        let counters_after = resolver.counters();
+        let delta_mapped = counters_after.bytes_mapped - counters_before.bytes_mapped;
+        let delta_filled = counters_after.bytes_filled - counters_before.bytes_filled;
+        let delta_fetched =
+            counters_after.bytes_fetched_by_faults - counters_before.bytes_fetched_by_faults;
+        assert_eq!(delta_fetched, unit as u64);
+        assert_eq!(delta_mapped + delta_filled, delta_fetched);
+        assert_eq!(
+            counters_after.bytes_mapped + counters_after.bytes_filled,
+            ram.len() as u64
+        );
+    }
+
+    #[test]
+    fn on_missing_splits_around_interior_in_place_island() {
+        let unit = 64 * 1024usize;
+        let ram = pattern_bytes(3 * unit, 21);
+        let store = Arc::new(MemoryStore::new());
+        let (tree, _) = ExtentTree::write_full(store.as_ref(), &ram, 4 * 1024 * 1024, &[]).unwrap();
+        let ExtentSource::Blob { blob_id, .. } = tree.all_runs()[0].source else {
+            panic!("expected Blob run");
+        };
+
+        // Warm unit 1 (middle) at plan time; unit 0 and unit 2 are missing.
+        // Wrap a source that returns the full [0, 3*unit) span when unit 0 is faulted
+        // (simulating a source that brings in unit 0 and unit 2 together with unit 1).
+        struct WideSpanSource {
+            inner: InMemorySource,
+            blob_id: BlobId,
+        }
+        impl BlobRangeSource for WideSpanSource {
+            fn query_present(
+                &mut self,
+                blob_id: BlobId,
+                offset: u64,
+                len: u64,
+            ) -> Result<Option<ResolvedRange>, PagerError> {
+                self.inner.query_present(blob_id, offset, len)
+            }
+            fn resolve_range(
+                &mut self,
+                blob_id: BlobId,
+                offset: u64,
+                len: u64,
+            ) -> Result<ResolvedRange, PagerError> {
+                if blob_id == self.blob_id {
+                    // Warm unit 2 as well so coalesced span covers [0, 3*unit).
+                    self.inner.warm_unit(blob_id, 2);
+                }
+                self.inner.resolve_range(blob_id, offset, len)
+            }
+        }
+
+        let mut base = InMemorySource::new("interior-island", Arc::clone(&store), unit as u64)
+            .with_coalesced_resolve_span();
+        base.warm_unit(blob_id, 1);
+        let source = WideSpanSource {
+            inner: base,
+            blob_id,
+        };
+
+        let region = Arc::new(MemoryRamRegion::new(ram.len(), EXTENT_PAGE_SIZE));
+        let (plan, resolver) =
+            RamRestoreResolver::prepare(tree, ram.len() as u64, source, Arc::clone(&region), 16)
+                .unwrap();
+        assert_eq!(plan.resident_bytes(), unit as u64);
+
+        // Guest modifies the already-in-place middle unit.
+        let dirty_mid = vec![0xDDu8; unit];
+        region.write_guest_bytes(unit, &dirty_mid);
+        let ops_before = region.ops().len();
+        let c_before = resolver.counters();
+
+        resolver.on_missing(0, EXTENT_PAGE_SIZE).unwrap();
+
+        let img = region.image();
+        assert_eq!(&img[0..unit], &ram[0..unit]);
+        assert_eq!(&img[unit..2 * unit], &dirty_mid[..]);
+        assert_eq!(&img[2 * unit..3 * unit], &ram[2 * unit..3 * unit]);
+        assert_eq!(
+            &region.ops()[ops_before..],
+            &[
+                RegionOp::MapPiece {
+                    image_offset: 0,
+                    file_offset: 0,
+                    len: unit as u64,
+                },
+                RegionOp::MapPiece {
+                    image_offset: (2 * unit) as u64,
+                    file_offset: (2 * unit) as u64,
+                    len: unit as u64,
+                },
+            ]
+        );
+        let c_after = resolver.counters();
+        let delta_applied = (c_after.bytes_mapped - c_before.bytes_mapped)
+            + (c_after.bytes_filled - c_before.bytes_filled);
+        let delta_fetched = c_after.bytes_fetched_by_faults - c_before.bytes_fetched_by_faults;
+        assert_eq!(delta_fetched, (2 * unit) as u64);
+        assert_eq!(delta_applied, delta_fetched);
+    }
+
+    #[test]
+    fn apply_resident_second_call_and_after_prepare_does_not_overwrite() {
+        let unit = 64 * 1024usize;
+        let ram = pattern_bytes(2 * unit, 23);
+        let store = Arc::new(MemoryStore::new());
+        let (tree, _) = ExtentTree::write_full(store.as_ref(), &ram, 4 * 1024 * 1024, &[]).unwrap();
+        let ExtentSource::Blob { blob_id, .. } = tree.all_runs()[0].source else {
+            panic!("expected Blob run");
+        };
+
+        // 1. Explicit build -> apply_resident -> guest write + fault -> second apply_resident.
+        let mut source = InMemorySource::new("reapply-1", Arc::clone(&store), unit as u64);
+        source.warm_unit(blob_id, 0);
+        let mut plan = RamRestorePlan::build(&tree, ram.len() as u64, &mut source).unwrap();
+        let region = Arc::new(MemoryRamRegion::new(ram.len(), EXTENT_PAGE_SIZE));
+        let first = plan.apply_resident(&region).unwrap();
+        assert_eq!(first.bytes_mapped, unit as u64);
+        assert_eq!(first.bytes_filled, 0);
+
+        let resolver =
+            RamRestoreResolver::from_plan(tree.clone(), &plan, source, Arc::clone(&region), 8)
+                .unwrap();
+        let dirty = vec![0xCCu8; 4096];
+        region.write_guest_bytes(0, &dirty);
+        resolver.on_missing(unit as u64, 4096).unwrap();
+
+        let ops_before = region.ops().len();
+        let second = plan.apply_resident(&region).unwrap();
+        assert_eq!(second, ApplyStats::default());
+        assert_eq!(region.ops().len(), ops_before);
+        assert_eq!(&region.image()[0..4096], &dirty[..]);
+        assert_eq!(plan.counters().bytes_mapped, unit as u64);
+        assert_eq!(plan.counters().bytes_filled, 0);
+
+        // 2. prepare -> guest write + fault -> apply_resident on returned plan.
+        let mut source2 = InMemorySource::new("reapply-2", Arc::clone(&store), unit as u64);
+        source2.warm_unit(blob_id, 0);
+        let region2 = Arc::new(MemoryRamRegion::new(ram.len(), EXTENT_PAGE_SIZE));
+        let (mut plan2, resolver2) =
+            RamRestoreResolver::prepare(tree, ram.len() as u64, source2, Arc::clone(&region2), 8)
+                .unwrap();
+        region2.write_guest_bytes(4096, &dirty);
+        resolver2.on_missing(unit as u64, 4096).unwrap();
+
+        let ops_before2 = region2.ops().len();
+        let again = plan2.apply_resident(&region2).unwrap();
+        assert_eq!(again, ApplyStats::default());
+        assert_eq!(region2.ops().len(), ops_before2);
+        assert_eq!(&region2.image()[4096..8192], &dirty[..]);
+        assert_eq!(plan2.counters().bytes_mapped, unit as u64);
     }
 }
