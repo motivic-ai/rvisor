@@ -3595,6 +3595,14 @@ fn validate_mutating_request(
 // Deterministic state-machine application (live + WAL replay)
 // ---------------------------------------------------------------------------
 
+fn alloc_import_inode(next: &mut InodeId) -> Result<InodeId, VolumeError> {
+    let inode = *next;
+    *next = inode
+        .checked_add(1)
+        .ok_or_else(|| VolumeError::InvalidArgument("inode space exhausted".into()))?;
+    Ok(inode)
+}
+
 fn validate_import<'a>(
     vol: &VolumeState,
     target_dir: InodeId,
@@ -3628,10 +3636,9 @@ fn validate_import<'a>(
                 }
                 Some((inode, FileKind::Regular, old)) => (inode, old),
                 None => {
+                    let id = alloc_import_inode(&mut next_inode)?;
                     inodes =
                         checked_quota_usage(QuotaKind::Inodes, inodes, 1, vol.config.max_inodes)?;
-                    let id = next_inode;
-                    next_inode = next_inode.saturating_add(1);
                     (id, 0)
                 }
             };
@@ -3691,6 +3698,7 @@ fn apply_import(
                 }
                 cur_dir = child_ino;
             } else {
+                let inode = alloc_import_inode(&mut vol.next_inode)?;
                 cur_dir = vol
                     .create_directory_or_symlink(
                         cur_dir,
@@ -3699,7 +3707,7 @@ fn apply_import(
                         0,
                         0,
                         now_unix_ms,
-                        None,
+                        Some(inode),
                         None,
                     )?
                     .inode;
@@ -3740,9 +3748,9 @@ fn apply_import(
             }
             vol.mark_dirty_inode(old_ino);
         } else {
+            let new_ino = alloc_import_inode(&mut vol.next_inode)?;
             vol.check_inode_quota(1)?;
             vol.check_byte_quota(file.size)?;
-            let new_ino = vol.alloc_inode();
             let mut extents = BTreeMap::new();
             for delta in &file.extents {
                 vol.record_backing_blobs(&delta.backing);
@@ -6479,6 +6487,20 @@ mod tests {
             extents: vec![],
         };
         apply_import(&mut vol, ROOT_INODE, 1, &[file("d/file", 3)]).unwrap();
+        let compare = |vol: &VolumeState, keys: &[(&str, u64)]| {
+            let files: Vec<_> = keys.iter().map(|&(key, size)| file(key, size)).collect();
+            let expected = apply_import(&mut vol.clone(), ROOT_INODE, 1, &files)
+                .map(|_| ())
+                .map_err(|e| e.to_string());
+            let actual = validate_import(
+                vol,
+                ROOT_INODE,
+                files.iter().map(|f| (f.rel_path.as_slice(), f.size)),
+            )
+            .map_err(|e| e.to_string());
+            assert_eq!(actual, expected, "{keys:?}");
+            actual
+        };
         for (keys, max_inodes, max_bytes) in [
             (vec![("a", 0), ("a/b", 0)], 0, 0),
             (vec![("a/b", 0), ("a", 0)], 0, 0),
@@ -6494,21 +6516,25 @@ mod tests {
         ] {
             vol.config.max_inodes = max_inodes;
             vol.config.max_bytes = max_bytes;
-            let files: Vec<_> = keys.iter().map(|&(key, size)| file(key, size)).collect();
-            let expected = apply_import(&mut vol.clone(), ROOT_INODE, 1, &files)
-                .map(|_| ())
-                .map_err(|e| e.to_string());
-            let actual = validate_import(
-                &vol,
-                ROOT_INODE,
-                files.iter().map(|f| (f.rel_path.as_slice(), f.size)),
-            )
-            .map_err(|e| e.to_string());
-            assert_eq!(actual, expected, "{keys:?}");
+            let _ = compare(&vol, &keys);
+        }
+        let mut empty = VolumeState::new(
+            VolumeConfig {
+                max_inodes: 4,
+                ..Default::default()
+            },
+            1,
+            CowVolumeTree::default(),
+        );
+        let keys = [("a/x", 0), ("a/y", 0), ("a/y", 0), ("a/y", 0)];
+        for (next_inode, succeeds) in [(u64::MAX - 3, true), (u64::MAX, false)] {
+            empty.next_inode = next_inode;
+            assert_eq!(compare(&empty, &keys).is_ok(), succeeds);
         }
     }
 
     struct ToggleLeaderLog {
+        snapshot: std::sync::OnceLock<(u64, Vec<u8>)>,
         is_leader: AtomicBool,
         inner: LocalWalVolumeLog,
     }
@@ -6516,6 +6542,7 @@ mod tests {
     impl ToggleLeaderLog {
         fn new() -> Self {
             Self {
+                snapshot: Default::default(),
                 is_leader: AtomicBool::new(true),
                 inner: LocalWalVolumeLog::in_memory(),
             }
@@ -6523,6 +6550,10 @@ mod tests {
     }
 
     impl VolumeLog for ToggleLeaderLog {
+        fn state_snapshot(&self) -> Result<Option<(u64, Vec<u8>)>, VolumeError> {
+            Ok(self.snapshot.get().cloned())
+        }
+
         fn append(&self, payload: &[u8]) -> Result<u64, VolumeError> {
             if !self.is_leader.load(Ordering::SeqCst) {
                 return Err(VolumeError::NotLeader {
@@ -6548,6 +6579,108 @@ mod tests {
         fn last_index(&self) -> u64 {
             self.inner.last_index()
         }
+    }
+
+    #[test]
+    fn exhausted_import_preserves_wal_for_reopen() {
+        let log = Arc::new(ToggleLeaderLog::new());
+        let store = Arc::new(MemoryStore::new());
+        let open = || {
+            VolumeService::open(
+                store.clone(),
+                log.clone(),
+                Arc::new(ManualClock::new(1)),
+                None,
+                Default::default(),
+            )
+            .unwrap()
+        };
+        let svc = open();
+        svc.create_volume(
+            1,
+            VolumeConfig {
+                max_inodes: 4,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        {
+            let mut state = svc.state.lock().unwrap();
+            state.volumes.get_mut(&1).unwrap().next_inode = u64::MAX - 1;
+            let index = state.last_applied_index;
+            log.snapshot
+                .set((
+                    index,
+                    encode_service_snapshot(&state, index, log.leader_term()).unwrap(),
+                ))
+                .unwrap();
+        }
+        drop(svc);
+        let svc = open();
+        let (session_id, _, _) = svc
+            .open_session(1, 0, JobId::new(1, 1), PlacementEpoch(1), vec![])
+            .unwrap();
+        let call = |seq, request| {
+            svc.execute(VolumeRequestEnvelope {
+                session_id,
+                seq,
+                request,
+            })
+        };
+        let VolumeResponse::DirLeaseGranted {
+            epoch, ino_start, ..
+        } = call(
+            1,
+            VolumeRequest::AcquireDirLease {
+                dir_inode: ROOT_INODE,
+                reserved_ino_count: 1,
+            },
+        )
+        .unwrap()
+        else {
+            panic!("expected reservation")
+        };
+        assert_eq!(ino_start, u64::MAX - 1);
+        call(
+            2,
+            VolumeRequest::ReleaseDirLease {
+                dir_inode: ROOT_INODE,
+                epoch,
+            },
+        )
+        .unwrap();
+        let before = log.last_index();
+        let result = svc.execute(VolumeRequestEnvelope {
+            session_id: 0,
+            seq: 0,
+            request: VolumeRequest::ImportBucketPrefix {
+                volume_id: 1,
+                grant_id: 1,
+                bucket: "b".into(),
+                prefix: String::new(),
+                target_dir: ROOT_INODE,
+                eager: false,
+                objects: ["a/x", "a/y", "a/y", "a/y"]
+                    .into_iter()
+                    .map(|key| ImportedBucketObject {
+                        key: key.into(),
+                        size: 0,
+                        pin: crate::proto::ExternalPin::ETag("empty".into()),
+                        mtime_unix_ms: 1,
+                    })
+                    .collect(),
+            },
+        });
+        assert_eq!(log.last_index(), before);
+        assert!(
+            matches!(result, Err(VolumeError::InvalidArgument(ref msg)) if msg == "inode space exhausted")
+        );
+        drop(svc);
+        let reopened = open();
+        assert_eq!(reopened.last_applied_index(), before);
+        let state = reopened.state.lock().unwrap();
+        assert_eq!(state.volumes[&1].next_inode, u64::MAX);
+        assert!(state.volumes[&1].inodes[&ROOT_INODE].entries.is_empty());
     }
 
     #[test]

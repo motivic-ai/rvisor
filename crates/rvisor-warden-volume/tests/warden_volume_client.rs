@@ -14949,3 +14949,78 @@ fn oversized_directory_operation_is_reported_as_discarded_on_recall_exhaustion()
         Err(VolumeClientError::NotFound(_))
     ));
 }
+
+#[test]
+fn published_root_getattr_ignores_pending_children() {
+    let srv = MockVolumeServer::new(1);
+    let blobs = MockBlobStore::new();
+    let mount = SharedVolumeMount::mount(
+        MountConfig::new(1, JobId::new(1, 1), PlacementEpoch(1)),
+        srv.clone(),
+        blobs.clone(),
+        blobs,
+    )
+    .unwrap();
+    mount.acquire_dir_lease(ROOT_INODE).unwrap();
+    let before = mount.getattr(ROOT_INODE).unwrap();
+    mount.mkdir(ROOT_INODE, "keep", 0o755, 0, 0).unwrap();
+    mount.mkdir(ROOT_INODE, "remove", 0o755, 0, 0).unwrap();
+    mount.unlink(ROOT_INODE, "remove", true).unwrap();
+    let calls = srv.rpc_count();
+    assert_eq!(mount.getattr(ROOT_INODE).unwrap(), before);
+    assert_eq!(srv.rpc_count() - calls, 1);
+}
+
+#[test]
+fn lookup_of_a_directory_published_with_its_child_stays_local() {
+    let srv = MockVolumeServer::new(1);
+    let blobs = MockBlobStore::new();
+    let mount = SharedVolumeMount::mount(
+        MountConfig::new(1, JobId::new(1, 1), PlacementEpoch(1)),
+        srv.clone(),
+        blobs.clone(),
+        blobs,
+    )
+    .unwrap();
+    mount.acquire_dir_lease(ROOT_INODE).unwrap();
+    let parent = mount.mkdir(ROOT_INODE, "parent", 0o755, 0, 0).unwrap();
+    mount.mkdir(parent.inode, "child", 0o755, 0, 0).unwrap();
+    assert_eq!(mount.lookup(ROOT_INODE, "parent").unwrap().nlink, 3);
+    assert_eq!(mount.flush_dir_batch(ROOT_INODE).unwrap(), 2);
+
+    let calls = srv.rpc_count();
+    let after = mount.lookup(ROOT_INODE, "parent").unwrap();
+    assert_eq!(srv.rpc_count(), calls);
+    assert_eq!(after.nlink, 3);
+}
+
+#[test]
+fn published_root_getattr_accepts_reply_overlapping_flush() {
+    let srv = MockVolumeServer::new(1);
+    let blobs = MockBlobStore::new();
+    let transport = FaultHookTransport::new(srv.clone());
+    let mount = Arc::new(
+        SharedVolumeMount::mount(
+            MountConfig::new(1, JobId::new(1, 1), PlacementEpoch(1)),
+            transport.clone(),
+            blobs.clone(),
+            blobs,
+        )
+        .unwrap(),
+    );
+    mount.acquire_dir_lease(ROOT_INODE).unwrap();
+    let before = mount.getattr(ROOT_INODE).unwrap();
+    mount.mkdir(ROOT_INODE, "child", 0o755, 0, 0).unwrap();
+    let publisher = mount.clone();
+    transport.state.lock().unwrap().on_after_getattr = Some(Box::new(move || {
+        assert_eq!(publisher.flush_dir_batch(ROOT_INODE).unwrap(), 1);
+    }));
+    let calls = srv.rpc_count();
+    let attr = mount.getattr(ROOT_INODE).unwrap();
+    assert_eq!(
+        srv.rpc_count() - calls,
+        2,
+        "one Getattr and one PublishDirBatch"
+    );
+    assert_eq!(attr, before);
+}
