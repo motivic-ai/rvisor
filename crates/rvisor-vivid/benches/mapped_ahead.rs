@@ -492,16 +492,13 @@ exec /sbin/vivid-init
                  /bin/busybox split -b 4096 -a 3 - /corpus/d$d/f) || break; d=$((d+1)); done; \
                  dd if=/dev/zero of=/corpus/big bs=65536 count=32 2>/dev/null && \
                  mkdir -p /lower /upper /newroot /mnt; rc=$?; \
-                 n=$(ls /corpus/d$((d-1)) | wc -l); \
                  k=$(df -k / | tail -1 | while read fs blocks used rest; do echo $used; done); \
-                 echo \"COR\"\"PUS dirs=$d files_a_dir=$n image_used_kib=$k rc=$rc\""
+                 echo \"COR\"\"PUS dirs=$d image_used_kib=$k rc=$rc\""
             ),
         );
         let line = wait_line(m, "CORPUS dirs=");
         assert!(
-            field(&line, "dirs") == CORPUS_DIRS as f64
-                && field(&line, "files_a_dir") == CORPUS_FILES_A_DIR as f64
-                && field(&line, "rc") == 0.0,
+            field(&line, "dirs") == CORPUS_DIRS as f64 && field(&line, "rc") == 0.0,
             "{line}"
         );
         type_line(
@@ -513,25 +510,28 @@ exec /sbin/vivid-init
         } else {
             ""
         };
-        // Every directory is counted only now: read while the image is writable, a directory
-        // has its access time set, and the measured ext4 guest no longer sets it on its walk.
+        // No directory of the corpus is read before this: read while the image is writable, a
+        // directory has its access time set, and the measured ext4 guest no longer sets it on
+        // its walk. The count is of visible names: the 160 directories and `big`, 56 in each.
         type_line(
             m,
             &format!(
                 "chmod 0755 /sbin/vivid-overlay-init && sync && mount -o remount,ro /{export}; rc=$?; \
-                 t=0; odd=0; for x in /corpus/d*; do set -- $x/f*; t=$((t+$#)); \
+                 set -- /corpus/*; top=$#; t=0; odd=0; \
+                 for x in /corpus/d*; do set -- $x/*; t=$((t+$#)); \
                  [ $# -eq {CORPUS_FILES_A_DIR} ] || odd=$((odd+1)); done; \
-                 echo EX\"\"PORTED rc=$rc files=$t odd_dirs=$odd"
+                 echo EX\"\"PORTED sealed=$rc top=$top files=$t odd_dirs=$odd"
             ),
         );
-        let exported = wait_line(m, "EXPORTED rc=");
+        let exported = wait_line(m, "EXPORTED sealed=");
         assert!(
-            field(&exported, "rc") == 0.0
+            field(&exported, "sealed") == 0.0
+                && field(&exported, "top") == (CORPUS_DIRS + 1) as f64
                 && field(&exported, "files") == (CORPUS_DIRS * CORPUS_FILES_A_DIR) as f64
                 && field(&exported, "odd_dirs") == 0.0,
             "{line} {exported}"
         );
-        format!("{line} files={}", field(&exported, "files"))
+        format!("{line} {}", exported.trim_start_matches("EXPORTED "))
     }
 
     struct Images {
