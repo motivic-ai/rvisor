@@ -7,7 +7,7 @@
 //! measurement recorded in `BENCHMARKS.md`.
 //!
 //! ```sh
-//! cargo test --release -p rvisor-infra-data --test replication_bench -- --ignored --nocapture --test-threads=1
+//! cargo bench -p rvisor-infra-data --bench replication
 //! ```
 
 use std::collections::HashMap;
@@ -312,8 +312,6 @@ fn run_cell(group: &Group, op: Op, clients: usize) -> Cell {
     }
 }
 
-#[test]
-#[ignore = "benchmark: run with --release --ignored --nocapture"]
 fn bench_3node_raft() {
     let mut results: HashMap<(Op, usize), Vec<Cell>> = HashMap::new();
     for trial in 1..=TRIALS {
@@ -354,8 +352,6 @@ fn bench_3node_raft() {
 
 /// Compare sound leader-lease linearizable reads (`lease_reads: true`) against per-read
 /// `ReadIndex` (`lease_reads: false`) in the same invocation, alternating order across trials.
-#[test]
-#[ignore = "benchmark: run with --release --ignored --nocapture"]
 fn bench_3node_raft_leader_reads_lease_vs_read_index() {
     const LEASE_TRIALS: usize = 5;
     const READ_OPS: [Op; 2] = [Op::DictGet, Op::CounterGet];
@@ -436,6 +432,30 @@ fn bench_3node_raft_leader_reads_lease_vs_read_index() {
                     cells.iter().map(|c| c.errors).sum::<u64>()
                 );
             }
+        }
+    }
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args()
+        .skip(1)
+        .filter(|a| a != "--bench")
+        .collect();
+    match args.as_slice() {
+        [] => {
+            bench_3node_raft();
+            bench_3node_raft_leader_reads_lease_vs_read_index();
+        }
+        [case] if case == "bench_3node_raft" => bench_3node_raft(),
+        [case] if case == "bench_3node_raft_leader_reads_lease_vs_read_index" => {
+            bench_3node_raft_leader_reads_lease_vs_read_index();
+        }
+        _ => {
+            eprintln!(
+                "unknown replication bench argument: {}\nvalid cases: bench_3node_raft, bench_3node_raft_leader_reads_lease_vs_read_index",
+                args.join(" ")
+            );
+            std::process::exit(1);
         }
     }
 }

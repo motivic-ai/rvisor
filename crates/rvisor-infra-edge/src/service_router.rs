@@ -572,6 +572,8 @@ pub struct ServiceRouterConfig {
     pub upstream_h2_prior_knowledge: bool,
     /// Optional per-request/per-stream scale-from-zero hold coordinator and wakeup hook.
     pub scale_from_zero: Option<(Arc<ScaleFromZeroCoordinator>, Arc<dyn ReplicaWakeup>)>,
+    /// Optional periodic load reporter stopped and joined when the router shuts down or drops.
+    pub load_reporter: Option<Arc<crate::load_report::LoadReporter>>,
     /// Freshness TTL for [`BalancingPolicy::LeastLoadedReported`] scores before falling back
     /// to [`BalancingPolicy::LeastInFlight`] (default: 30s).
     pub load_ttl: Duration,
@@ -639,6 +641,7 @@ impl Default for ServiceRouterConfig {
             upstream_connect_timeout: Duration::from_secs(3),
             upstream_h2_prior_knowledge: false,
             scale_from_zero: None,
+            load_reporter: None,
             load_ttl: Duration::from_secs(30),
             host_lookups_per_sec: 50,
             known_hosts: Vec::new(),
@@ -665,6 +668,7 @@ impl fmt::Debug for ServiceRouterConfig {
                 &self.upstream_h2_prior_knowledge,
             )
             .field("scale_from_zero_enabled", &self.scale_from_zero.is_some())
+            .field("load_reporter_enabled", &self.load_reporter.is_some())
             .field("load_ttl", &self.load_ttl)
             .field("host_lookups_per_sec", &self.host_lookups_per_sec)
             .field("known_hosts", &self.known_hosts)
@@ -3324,6 +3328,9 @@ impl ServiceRouter {
         if let Some(h) = self.runtime_thread.take() {
             let _ = h.join();
         }
+        if let Some(ref reporter) = self.core.config.load_reporter {
+            reporter.stop();
+        }
         report
     }
 
@@ -3355,6 +3362,9 @@ impl ServiceRouter {
         if let Some(h) = self.runtime_thread.take() {
             let _ = tokio::task::spawn_blocking(move || h.join()).await;
         }
+        if let Some(reporter) = self.core.config.load_reporter.clone() {
+            let _ = tokio::task::spawn_blocking(move || reporter.stop()).await;
+        }
         report
     }
 }
@@ -3370,6 +3380,9 @@ impl Drop for ServiceRouter {
         }
         if let Some(h) = self.runtime_thread.take() {
             let _ = h.join();
+        }
+        if let Some(ref reporter) = self.core.config.load_reporter {
+            reporter.stop();
         }
     }
 }

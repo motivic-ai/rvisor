@@ -2,9 +2,9 @@
 
 //! Plaintext TCP vs mTLS 1.3 (`rvisor-infra-svid`) benchmark for `rvisor-infra-data`.
 //!
-//! Run explicitly in release mode:
+//! Run explicitly in optimised (`bench`) mode:
 //! ```sh
-//! cargo test --release -p rvisor-infra-data --test mtls_bench -- --ignored --nocapture --test-threads=1
+//! cargo bench -p rvisor-infra-data --bench mtls
 //! ```
 
 use std::net::SocketAddr;
@@ -474,8 +474,6 @@ fn run_ring_append_case(mode: TransportMode, fixture: &MtlsFixture) -> WorkloadS
     }
 }
 
-#[test]
-#[ignore = "benchmark: run explicitly with --release -- --ignored --nocapture --test-threads=1"]
 fn mtls_vs_plaintext_workloads() {
     let trials = trials_from_env();
     let fixture = MtlsFixture::new();
@@ -683,7 +681,7 @@ fn run_scaling_tier(
     let what = format!(
         "{total_conns} {} connections (about {} file descriptors in one process, see `ulimit -n`)",
         mode.label(),
-        2 * total_conns + 64
+        scaling_fds(total_conns)
     );
     for (o, mut ol, mut hl) in finish_workers(joins, handle, connected, &what) {
         total_ops += o;
@@ -706,8 +704,26 @@ fn run_scaling_tier(
     }
 }
 
-#[test]
-#[ignore = "benchmark: run explicitly with --release -- --ignored --nocapture --test-threads=1"]
+const SCALING_TIERS: [usize; 3] = [64, 256, 1024];
+
+/// File descriptors one tier needs in this process: both ends of every connection, and slack.
+fn scaling_fds(conns: usize) -> usize {
+    2 * conns + 64
+}
+
+fn soft_nofile_limit() -> Option<usize> {
+    let text = std::fs::read_to_string("/proc/self/limits").ok()?;
+    let soft = text
+        .lines()
+        .find_map(|line| line.strip_prefix("Max open files"))?
+        .split_whitespace()
+        .next()?;
+    if soft == "unlimited" {
+        return Some(usize::MAX);
+    }
+    soft.parse().ok()
+}
+
 fn mtls_vs_plaintext_connection_scaling() {
     let trials = trials_from_env();
     let fixture = MtlsFixture::new();
@@ -717,7 +733,7 @@ fn mtls_vs_plaintext_connection_scaling() {
     );
     println!("trials: {trials}, active workers: 16 round-robin DictGet 64B");
 
-    for &tier in &[64usize, 256, 1024] {
+    for &tier in &SCALING_TIERS {
         println!("=== tier: {tier} concurrent connections ===");
         let mut plain_ops = Vec::new();
         let mut mtls_ops = Vec::new();
@@ -802,5 +818,35 @@ fn mtls_vs_plaintext_connection_scaling() {
             "  summary {tier}c mTLS : {:.0}-{:.0} ops/s  hs_p50={:.1}-{:.1}us  rss_delta={:+.1}..{:+.1}MiB  ratio {:.2}-{:.2} (med {:.2})",
             mmin, mmax, mhs_min, mhs_max, mrss_min, mrss_max, rmin, rmax, rmed
         );
+    }
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args()
+        .skip(1)
+        .filter(|a| a != "--bench")
+        .collect();
+    match args.as_slice() {
+        [] => {
+            mtls_vs_plaintext_workloads();
+            let required = scaling_fds(SCALING_TIERS[SCALING_TIERS.len() - 1]);
+            match soft_nofile_limit() {
+                Some(limit) if limit < required => println!(
+                    "SKIP mtls_vs_plaintext_connection_scaling: RLIMIT_NOFILE={limit} < required {required} (raise with `ulimit -n 4096`)"
+                ),
+                _ => mtls_vs_plaintext_connection_scaling(),
+            }
+        }
+        [case] if case == "mtls_vs_plaintext_workloads" => mtls_vs_plaintext_workloads(),
+        [case] if case == "mtls_vs_plaintext_connection_scaling" => {
+            mtls_vs_plaintext_connection_scaling();
+        }
+        _ => {
+            eprintln!(
+                "unknown mtls bench argument: {}\nvalid cases: mtls_vs_plaintext_workloads, mtls_vs_plaintext_connection_scaling",
+                args.join(" ")
+            );
+            std::process::exit(1);
+        }
     }
 }

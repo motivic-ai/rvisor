@@ -17,6 +17,7 @@ pub const SYS_RT_SIGACTION: usize = 13;
 pub const SYS_RT_SIGPROCMASK: usize = 14;
 pub const SYS_IOCTL: usize = 16;
 pub const SYS_PREAD64: usize = 17;
+pub const SYS_MREMAP: usize = 25;
 pub const SYS_MADVISE: usize = 28;
 pub const SYS_GETPID: usize = 39;
 pub const SYS_CLONE: usize = 56;

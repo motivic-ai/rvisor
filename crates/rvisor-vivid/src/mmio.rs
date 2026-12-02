@@ -188,6 +188,7 @@ fn validate_transport_header(
     }
 
     let halted = (state.status & (STATUS_FAILED | STATUS_DEVICE_NEEDS_RESET)) != 0;
+    let failed = (state.status & STATUS_FAILED) != 0;
     let needs_reset = (state.status & STATUS_DEVICE_NEEDS_RESET) != 0;
     let driver_ok = (state.status & STATUS_DRIVER_OK) != 0;
     let features_ok = (state.status & STATUS_FEATURES_OK) != 0;
@@ -214,6 +215,11 @@ fn validate_transport_header(
             "DEVICE_NEEDS_RESET without DRIVER_OK",
         ));
     }
+    if failed && needs_reset {
+        return Err(Error::SnapshotMalformed(
+            "FAILED and DEVICE_NEEDS_RESET are mutually exclusive",
+        ));
+    }
     if !driver
         && (state.driver_features != 0
             || state.unsupported_driver_features
@@ -234,6 +240,17 @@ fn validate_transport_header(
     if any_ready && !features_ok {
         return Err(Error::SnapshotMalformed(
             "ready virtqueue without FEATURES_OK",
+        ));
+    }
+    let any_queue_configured = state.queues.iter().any(|q| {
+        q.configured_size != 0
+            || q.desc_table.raw() != 0
+            || q.avail_ring.raw() != 0
+            || q.used_ring.raw() != 0
+    });
+    if any_queue_configured && !features_ok {
+        return Err(Error::SnapshotMalformed(
+            "virtqueue configured without FEATURES_OK",
         ));
     }
     if driver_ok && queue_count != 0 && !any_ready {
@@ -1654,8 +1671,12 @@ mod tests {
 
         fn unready(state: &mut MmioTransportState) {
             for q in &mut state.queues {
+                q.configured_size = 0;
                 q.ready = false;
                 q.faulted = false;
+                q.desc_table = GuestAddress(0);
+                q.avail_ring = GuestAddress(0);
+                q.used_ring = GuestAddress(0);
                 q.next_avail = 0;
                 q.next_used = 0;
             }
@@ -1686,7 +1707,7 @@ mod tests {
             assert_eq!(new_transport().restore(&state, &mem), Ok(()), "{name}");
         }
 
-        let unreachable: [(&str, Change); 8] = [
+        let unreachable: [(&str, Change); 13] = [
             ("ready queue before FEATURES_OK", |s| {
                 s.status = STATUS_ACKNOWLEDGE | STATUS_DRIVER;
             }),
@@ -1695,6 +1716,9 @@ mod tests {
             }),
             ("needs reset without DRIVER_OK", |s| {
                 s.status = NEGOTIATED | STATUS_DEVICE_NEEDS_RESET;
+            }),
+            ("failed and needs reset together", |s| {
+                s.status |= STATUS_FAILED | STATUS_DEVICE_NEEDS_RESET;
             }),
             ("failed with a feature never offered", |s| {
                 s.status |= STATUS_FAILED;
@@ -1723,6 +1747,26 @@ mod tests {
                 unready(s);
                 s.driver_features = 0;
                 s.status = 0;
+            }),
+            ("unready queue size before FEATURES_OK", |s| {
+                unready(s);
+                s.status = STATUS_ACKNOWLEDGE | STATUS_DRIVER;
+                s.queues[0].configured_size = 16;
+            }),
+            ("unready queue desc_table before FEATURES_OK", |s| {
+                unready(s);
+                s.status = STATUS_ACKNOWLEDGE | STATUS_DRIVER;
+                s.queues[0].desc_table = GuestAddress(RAM_BASE + 0x1000);
+            }),
+            ("unready queue avail_ring before FEATURES_OK", |s| {
+                unready(s);
+                s.status = STATUS_ACKNOWLEDGE | STATUS_DRIVER;
+                s.queues[0].avail_ring = GuestAddress(RAM_BASE + 0x2000);
+            }),
+            ("unready queue used_ring before FEATURES_OK", |s| {
+                unready(s);
+                s.status = STATUS_ACKNOWLEDGE | STATUS_DRIVER;
+                s.queues[0].used_ring = GuestAddress(RAM_BASE + 0x3000);
             }),
         ];
         for (name, change) in unreachable {

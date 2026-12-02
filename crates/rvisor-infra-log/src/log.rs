@@ -813,7 +813,7 @@ impl ShardLog {
             payload: WalPayload::ManifestOwner {
                 tenant_id,
                 manifest,
-                job_id: Some(job_id),
+                job_id,
             },
         }))
     }
@@ -823,12 +823,11 @@ impl ShardLog {
         log_index: u64,
         tenant_id: TenantId,
         manifest: Digest,
-        job_id: Option<JobId>,
+        job_id: JobId,
     ) {
         self.log_index = log_index;
         self.manifest_owners.insert((tenant_id, manifest));
-        if let Some(jid) = job_id
-            && let Some(entry) = self.jobs.get_mut(&jid.sequence)
+        if let Some(entry) = self.jobs.get_mut(&job_id.sequence)
             && entry.state != JobState::Exited
         {
             entry.last_snapshot = Some(manifest);
@@ -2168,19 +2167,16 @@ impl ShardLog {
                         "WAL manifest owner has zero digest at index {idx}"
                     )));
                 }
-                if let Some(jid) = job_id {
-                    if jid.shard != self.shard_id {
-                        return Err(LogError::Corruption(format!(
-                            "WAL manifest owner for wrong shard {:?} (expected {}) at index {idx}",
-                            jid, self.shard_id
-                        )));
-                    }
-                    if !self.jobs.contains_key(&jid.sequence) {
-                        return Err(LogError::Corruption(format!(
-                            "WAL manifest owner for unknown job {:?} at index {idx}",
-                            jid
-                        )));
-                    }
+                if job_id.shard != self.shard_id {
+                    return Err(LogError::Corruption(format!(
+                        "WAL manifest owner for wrong shard {:?} (expected {}) at index {idx}",
+                        job_id, self.shard_id
+                    )));
+                }
+                if !self.jobs.contains_key(&job_id.sequence) {
+                    return Err(LogError::Corruption(format!(
+                        "WAL manifest owner for unknown job {job_id:?} at index {idx}"
+                    )));
                 }
                 self.apply_record_manifest_owner_committed(idx, tenant_id, manifest, job_id);
             }
