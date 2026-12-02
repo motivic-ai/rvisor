@@ -1987,9 +1987,15 @@ fn first_create_that_claims_its_manifest_on_a_fresh_three_voter_shard_is_accepte
             refused.items[0]
         );
         let leader = cluster.current_leader().expect("leader");
-        let state = leader.snapshot_state().unwrap();
-        assert_eq!(state.job_count(), 0, "packed={packed}");
-        assert!(!state.manifest_owned(claim.tenant_id, &claim.manifest_digest));
+        cluster.wait_all_applied(&[1, 2, 3], leader.commit_index(), Duration::from_secs(10));
+        for (id, node) in &cluster.nodes {
+            let state = node.snapshot_state().unwrap();
+            assert_eq!(state.job_count(), 0, "packed={packed}: voter {id}");
+            assert!(
+                !state.manifest_owned(claim.tenant_id, &claim.manifest_digest),
+                "packed={packed}: voter {id} holds a claim from a record that did not decode"
+            );
+        }
 
         let append = |l: &ReplicatedShardLog| {
             if packed {
@@ -2017,6 +2023,10 @@ fn first_create_that_claims_its_manifest_on_a_fresh_three_voter_shard_is_accepte
             assert!(
                 state.manifest_owned(claim.tenant_id, &claim.manifest_digest),
                 "packed={packed}: voter {id} does not hold the claim"
+            );
+            assert!(
+                !state.manifest_owned(claim.tenant_id ^ 1, &claim.manifest_digest),
+                "packed={packed}: voter {id} gave the claim to another tenant"
             );
         }
     }

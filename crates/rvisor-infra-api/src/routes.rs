@@ -1317,10 +1317,12 @@ fn made_by_fork(record: &JobCreateRequest, request_id: RequestId) -> bool {
     record.flags.claims_manifest() && record.creating_request_id() == request_id
 }
 
-/// A create, and with `fork_of` a fork of that job. A fork takes its snapshot after everything
-/// that can refuse the create, and the child's create record makes the manifest the tenant's as
+/// A create, and with `fork_of` a fork of that job. A fork takes its snapshot after every check
+/// made before the append, and the child's create record makes the manifest the tenant's as
 /// the log applies it (`CreateFlags::claims_manifest`). A retry is deduplicated and applies
 /// nothing: it returns the child, and a snapshot the tenant deleted in between stays deleted.
+/// A request id the log finds on another job is a conflict only then, after a snapshot that
+/// nobody comes to own.
 fn create_sandbox(
     req: &HttpRequest,
     auth: AuthIdentity,
