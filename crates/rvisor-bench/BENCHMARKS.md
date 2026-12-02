@@ -6259,7 +6259,7 @@ T 14:20:54 MemFree:181619 Cached:38082 Dirty:22 Writeback:0 Shmem:314 AnonHugePa
 
 </details>
 
-## GPU restore under a fault on one card: `Terminate` before the start is answered, a stopped broker, and the helper's bound (`cargo xtask bench gpu-parity --restore-fault`, issue 2138)
+## GPU restore under a fault on one card: `Terminate` after the start, a stopped broker, and the helper's bound (`cargo xtask bench gpu-parity --restore-fault`, issue 2138)
 
 The parity scoreboard of the record above with one fault sent a set time after the start of the restore from the
 stop snapshot (10 s; 30 s in command 8) to a warden that had not yet answered the start, and the same
@@ -6390,7 +6390,7 @@ harness's `StartFromManifest reply:` line in a fault invocation and from the `St
 `rows[0].error` in the one failed invocation without a fault, the reason from `rows[0].error` and the exit status
 from the `exit=` line appended to each invocation's output.
 
-### `Terminate` while the destination reads
+### `Terminate` after the start
 
 | | 4 GiB, base | 4 GiB, progress bound | 4 GiB, answer first | 4 GiB, answer first, again | 40 GiB, progress bound |
 |---|---|---|---|---|---|
@@ -6521,7 +6521,7 @@ more invocations, the same day on the same machine and card:
 | the row | fails: no answer (the read of the control socket timed out); the warden did not exit within 30 s | passes | passes |
 | exit status of the command | 1 | 0 | 0 |
 
-#### `Terminate` while the destination reads
+#### `Terminate` after the start
 
 | | base of `48baf950` | abandon | abandon, again |
 |---|---|---|---|
@@ -6633,10 +6633,10 @@ the same day on the same machine and card:
   message on a Unix socket, closed after the sandbox's GPU owner is gone), and when this was written the kernel
   lead planned another commit on pull request 2291. None of these four invocations was built to reach those paths.
 
-### A fourth chain: the checks' final form, and the next head of the stopped-broker series
+### A fourth chain: the checks as of `7cb83b6b`, and the next head of the stopped-broker series
 
 Four more invocations the same day on the same machine and card, after the fault mode's two checks had taken the
-form described above and the kernel swath had pushed `206c3414388f6b6c98a39d67f926adfc2f193fbe` to pull request
+form of `7cb83b6b` and the kernel swath had pushed `206c3414388f6b6c98a39d67f926adfc2f193fbe` to pull request
 2291 (two commits on `fad319c8`: a forced kill ends every guest thread group before the abandon, and every release
 of the sandbox's file system abandons the broker connection after its descriptor table is drained).
 
@@ -6673,13 +6673,13 @@ of the sandbox's file system abandons the broker connection after its descriptor
 | the row | passes | passes | passes | passes |
 | exit status of the command | 0 | 0 | 0 | 0 |
 
-- **All four rows pass.** On `fad319c8` with the checks' final form the verdicts and the sizes of the times are
+- **All four rows pass.** On `fad319c8` with the checks of `7cb83b6b` the verdicts and the sizes of the times are
   those of commands 18 to 21. On `206c3414` a stopped broker is answered
   207,739 ms after the fault and the warden's exit is seen
   10 ms after the answer was read; `Terminate` is
   answered in 776 ms.
 - **In none of the four did either check fire,** and in none did the harness have to kill the warden. They show
-  that the final form does not fail a passing row. The cases the checks are for are still shown by the unit test
+  that the form of `7cb83b6b` does not fail a passing row. The cases the checks are for are still shown by the unit test
   alone.
 - **Limits.** 4 GiB only, one invocation per cell. `206c3414` was not the last head: its review on pull request
   2291 asked for changes while these invocations ran (a process can still publish a runnable child after its
@@ -6696,7 +6696,7 @@ of the sandbox's file system abandons the broker connection after its descriptor
   802 ms at 16 GiB). After that result the kernel lead kept the bound and its
   180 s default (issue 2138). One invocation each: a completion against a refusal, not a difference of times, and
   not the least time such a restore takes on this host.
-- **Checked likewise: a `Terminate` sent 10 s (command 8: 30 s) after the start, before any answer, was answered
+- **Checked likewise: a `Terminate` sent 10 s (command 8: 30 s) after the start, before the harness had observed an answer, was answered
   with a cancellation.** Commands 1 and 8 were answered with an
   `Error` (`GPU resume cancelled`) 699 ms and 1,500 ms after
   the `Terminate`, with 978 MiB and 3,587 MiB read from storage by the destination before it; the base (command 2) answered `Ready` after 24,417 ms. On
