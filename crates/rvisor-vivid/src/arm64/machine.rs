@@ -153,7 +153,7 @@ impl VividArch for Arm64 {
     const MAX_VCPUS: u8 = LAYOUT_MAX_VCPUS as u8;
     const VIRTIO_MMIO_SIZE: u64 = VIRTIO_MMIO_SIZE;
     const DEVICE_MEMORY_END: u64 = IPA_LIMIT;
-    const SNAPSHOT_MAGIC: &'static [u8; 8] = b"RVVMDA64";
+    const SNAPSHOT_MAGIC: &'static [u8; 8] = crate::snapshot::ARM64_MAGIC;
 
     fn ram_regions(ram_bytes: u64) -> Result<Vec<(GuestAddress, u64)>, Error> {
         ram_regions(ram_bytes)
@@ -198,6 +198,9 @@ impl VividArch for Arm64 {
         kernel: LoadedKernel,
         params: &BootParams<'_>,
     ) -> Result<String, Error> {
+        if params.initrd.is_some() {
+            return Err(Error::InitrdUnsupported);
+        }
         let mut mpidrs = Vec::with_capacity(machine.vcpus.len());
         for vcpu in &machine.vcpus {
             mpidrs.push(Arm64::mpidr(vcpu).map_err(Error::Platform)?);
@@ -373,6 +376,7 @@ mod tests {
             MachineConfig {
                 ram_bytes: 64 * 1024 * 1024,
                 vcpus: 1,
+                initrd: None,
                 extra_cmdline: String::new(),
                 console: ConsoleConfig {
                     output_capacity: 0,
@@ -392,6 +396,7 @@ mod tests {
             MachineConfig {
                 ram_bytes: 64 * 1024 * 1024,
                 vcpus: 1,
+                initrd: None,
                 extra_cmdline: String::new(),
                 console: ConsoleConfig {
                     output_capacity: 64,

@@ -620,6 +620,555 @@ exit_counters[256]: mmio_exits_median=442.5 queue_notify_exits_median=0.0
 exit_counters[16]: mmio_exits_median=451.0 queue_notify_exits_median=0.0
 ```
 
+## Guest kernel with initial RAM disk support: boot against the kernel before (`console_probe`)
+
+The x86-64 guest fixture's kernel gained `CONFIG_BLK_DEV_INITRD`, with every `CONFIG_RD_*` decompressor off (`fixtures/vivid/x86_64.config`, issue #2149): a machine can now be given an uncompressed cpio archive whose `/init` the kernel runs before any root disk is mounted (`MachineConfig::initrd`). This checks the boot of a guest that is passed none. Same method as the three sections above: `console_probe` against the fixture built from the fragment before the change and from the one after it.
+
+### Environment
+
+- **Machine:** Intel Xeon 6975P-C, 96 online vCPUs, 743 GiB RAM; KVM virtual machine with nested VT-x; shared with other builds, nothing pinned
+- **OS:** Ubuntu 24.04.5, Linux `7.0.0-1017-aws` x86_64
+- **Toolchain & build profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `bench` profile
+- **Commit:** `25d68229`, the parent of the commit that added this section. Kernel "before": `cargo xtask fixtures --vivid --arch x86_64` with the fragment as it is at `main` `1f145dee`. Kernel "after": the same command with this commit's fragment. Both are Linux 6.1.193; `bzImage` is 3,142,656 bytes before and 3,146,752 after, `vmlinux` 18,918,552 and 18,934,352, and the resolved configurations differ in `CONFIG_BLK_DEV_INITRD=y` and the symbols it brings into view, all of them off or empty. The two fixtures' `rootfs.ext4` are the same bytes.
+
+### Command
+
+```sh
+RVISOR_VIVID_FIXTURE=<fixture directory> cargo bench -p rvisor-vivid --bench console_probe
+```
+
+Four runs, each of six pairs of invocations back to back with one binary, alternating the two fixture directories. Each invocation boots 12 pairs (24 boots). The first and third runs took "before" first in every pair of invocations; the second and fourth took "after" first, to tell the kernel from the order. `/proc/loadavg` before an invocation was between 20.7 and 29.1 in the first run, 13.7 and 30.3 in the second, 14.3 and 23.1 in the third and 10.0 and 13.8 in the fourth (in the raw output).
+
+### Decision
+
+**These runs do not settle what the option costs a boot that is passed no initial RAM disk: "after" was higher by 1 to 4 ms in a run's median pair, less than that kernel's own invocations differ among themselves in the same run.** The option stays in the one fixture kernel because the initial RAM disk of #2149 needs it, not because of a number here. With the default receive queue (16), the medians of the invocations' wall time to `VIVID-FIXTURE-READY`:
+
+| run | pairs of invocations | first of each pair | before: medians, ms | after: medians, ms | before: their median | after: their median | pairs where after is higher | pairs where the second is higher |
+|---|---|---|---|---|---|---|---|---|
+| 1 | 6 | before | 154.78 to 338.12 | 157.24 to 270.01 | 170.32 | 168.09 | 4 of 6 | 4 of 6 |
+| 2 | 6 | after | 155.62 to 159.10 | 156.19 to 165.14 | 157.63 | 160.44 | 5 of 6 | 1 of 6 |
+| 3 | 6 | before | 154.20 to 163.87 | 158.63 to 167.21 | 161.58 | 161.44 | 4 of 6 | 4 of 6 |
+| 4 | 6 | after | 158.18 to 178.55 | 160.64 to 170.94 | 161.70 | 163.31 | 4 of 6 | 2 of 6 |
+
+"After" was the higher in 17 of the 24 pairs, and the median of a run's six pair differences was +2.28, +4.00, +0.98 and +2.18 ms. Within a run the invocations of one kernel differ by 183.3, 3.5, 9.7 and 20.4 ms before, and by 112.8, 9.0, 8.6 and 10.3 ms after. The second invocation of a pair was the higher in 11 of 24, and the median pair difference was positive with either kernel first. A difference of a few milliseconds may be there; these runs do not size it.
+
+With the 256-entry queue "after" was the higher in 3, 5, 3 and 2 of 6 pairs. The sum of the captured initcalls with the 16-entry queue was higher after in 2, 1, 1 and 2 of 6. The median count of MMIO exits with the 16-entry queue was higher after in 6, 5, 4 and 4 of 6, by between -5.5 and +17.5 a pair; this record does not say where they come from.
+
+### Not measured
+
+A host that is not shared. A boot that is passed an initial RAM disk, against the same guest started from its root disk: that is the comparison #2149's init brings, and it belongs with that init. The memory the larger kernel uses. The arm64 fixture, whose fragment this change does not touch.
+
+### Raw output
+
+Run 1:
+
+```text
+--- kernel before (`/proc/loadavg` 1, 5, 15 min before: 28.83 19.35 17.97)
+console_probe: input_queue_size 256 vs 16, pairs=12 (override with RVISOR_VIVID_PAIRS=<n> or --pairs <n>)
+wall_time_ms[256]: median=177.63 min=160.48 max=417.90
+wall_time_ms[16]: median=172.49 min=159.16 max=318.61
+wall_time_pair_diff_ms[256-16]: median=+4.77 min=-12.00 max=+99.29 favoured_16=8/12
+largest_initcall_diff: virtio_console_init+0x0/0xd4 | [256] median=10436.0 us (9777..11033) | [16] median=2242.5 us (2193..2359) | delta=+8193.5 us (+8.19 ms)
+initcall_sum_us[256]: median=13334.0 (13.33 ms, range 12665..26574)
+initcall_sum_us[16]: median=5184.0 (5.18 ms, range 4945..7072)
+exit_counters[256]: mmio_exits_median=448.0 queue_notify_exits_median=0.0
+exit_counters[16]: mmio_exits_median=454.5 queue_notify_exits_median=0.0
+--- kernel after (`/proc/loadavg` 1, 5, 15 min before: 28.36 19.41 17.99)
+console_probe: input_queue_size 256 vs 16, pairs=12 (override with RVISOR_VIVID_PAIRS=<n> or --pairs <n>)
+wall_time_ms[256]: median=185.75 min=176.91 max=343.45
+wall_time_ms[16]: median=177.95 min=168.21 max=333.76
+wall_time_pair_diff_ms[256-16]: median=+10.45 min=-138.96 max=+114.30 favoured_16=8/12
+largest_initcall_diff: virtio_console_init+0x0/0xd4 | [256] median=10625.0 us (10416..10903) | [16] median=2271.5 us (2186..2376) | delta=+8353.5 us (+8.35 ms)
+initcall_sum_us[256]: median=13416.0 (13.42 ms, range 13094..24742)
+initcall_sum_us[16]: median=5147.0 (5.15 ms, range 5039..29211)
+exit_counters[256]: mmio_exits_median=461.5 queue_notify_exits_median=0.0
+exit_counters[16]: mmio_exits_median=464.5 queue_notify_exits_median=0.0
+--- kernel before (`/proc/loadavg` 1, 5, 15 min before: 28.90 19.83 18.15)
+console_probe: input_queue_size 256 vs 16, pairs=12 (override with RVISOR_VIVID_PAIRS=<n> or --pairs <n>)
+wall_time_ms[256]: median=182.52 min=175.87 max=494.39
+wall_time_ms[16]: median=215.50 min=159.66 max=385.40
+wall_time_pair_diff_ms[256-16]: median=+15.41 min=-129.28 max=+218.55 favoured_16=9/12
+largest_initcall_diff: virtio_console_init+0x0/0xd4 | [256] median=10432.5 us (10000..11169) | [16] median=2309.0 us (2148..2573) | delta=+8123.5 us (+8.12 ms)
+initcall_sum_us[256]: median=13435.0 (13.44 ms, range 12824..29340)
+initcall_sum_us[16]: median=5373.5 (5.37 ms, range 5072..29261)
+exit_counters[256]: mmio_exits_median=453.5 queue_notify_exits_median=0.0
+exit_counters[16]: mmio_exits_median=449.5 queue_notify_exits_median=0.0
+--- kernel after (`/proc/loadavg` 1, 5, 15 min before: 29.07 20.02 18.22)
+    Blocking waiting for file lock on package cache
+    Blocking waiting for file lock on package cache
+console_probe: input_queue_size 256 vs 16, pairs=12 (override with RVISOR_VIVID_PAIRS=<n> or --pairs <n>)
+wall_time_ms[256]: median=175.42 min=166.45 max=186.67
+wall_time_ms[16]: median=166.63 min=160.39 max=188.29
+wall_time_pair_diff_ms[256-16]: median=+7.02 min=-4.97 max=+14.66 favoured_16=11/12
+largest_initcall_diff: virtio_console_init+0x0/0xd4 | [256] median=10409.5 us (9870..10973) | [16] median=2264.0 us (2086..2414) | delta=+8145.5 us (+8.15 ms)
+initcall_sum_us[256]: median=13368.0 (13.37 ms, range 12564..14222)
+initcall_sum_us[16]: median=5054.0 (5.05 ms, range 4741..7219)
+exit_counters[256]: mmio_exits_median=459.0 queue_notify_exits_median=0.0
+exit_counters[16]: mmio_exits_median=467.0 queue_notify_exits_median=0.0
+--- kernel before (`/proc/loadavg` 1, 5, 15 min before: 26.81 19.84 18.18)
+    Blocking waiting for file lock on package cache
+    Blocking waiting for file lock on package cache
+    Blocking waiting for file lock on package cache
+console_probe: input_queue_size 256 vs 16, pairs=12 (override with RVISOR_VIVID_PAIRS=<n> or --pairs <n>)
+wall_time_ms[256]: median=179.74 min=169.27 max=193.68
+wall_time_ms[16]: median=168.16 min=160.83 max=201.82
+wall_time_pair_diff_ms[256-16]: median=+9.55 min=-21.14 max=+27.47 favoured_16=9/12
+largest_initcall_diff: virtio_console_init+0x0/0xd4 | [256] median=10514.0 us (10117..10857) | [16] median=2234.0 us (2122..2390) | delta=+8280.0 us (+8.28 ms)
+initcall_sum_us[256]: median=13619.5 (13.62 ms, range 12771..18310)
+initcall_sum_us[16]: median=5106.0 (5.11 ms, range 4814..6319)
+exit_counters[256]: mmio_exits_median=453.5 queue_notify_exits_median=0.0
+exit_counters[16]: mmio_exits_median=446.5 queue_notify_exits_median=0.0
+--- kernel after (`/proc/loadavg` 1, 5, 15 min before: 25.62 19.71 18.14)
+console_probe: input_queue_size 256 vs 16, pairs=12 (override with RVISOR_VIVID_PAIRS=<n> or --pairs <n>)
+wall_time_ms[256]: median=177.31 min=155.91 max=204.71
+wall_time_ms[16]: median=169.56 min=151.19 max=204.10
+wall_time_pair_diff_ms[256-16]: median=+5.20 min=-15.19 max=+23.09 favoured_16=10/12
+largest_initcall_diff: virtio_console_init+0x0/0xd4 | [256] median=10469.5 us (9539..11401) | [16] median=2258.0 us (2088..2477) | delta=+8211.5 us (+8.21 ms)
+initcall_sum_us[256]: median=13388.5 (13.39 ms, range 12027..17380)
+initcall_sum_us[16]: median=5116.5 (5.12 ms, range 4793..6330)
+exit_counters[256]: mmio_exits_median=452.5 queue_notify_exits_median=0.0
+exit_counters[16]: mmio_exits_median=458.5 queue_notify_exits_median=0.0
+--- kernel before (`/proc/loadavg` 1, 5, 15 min before: 27.25 20.14 18.29)
+console_probe: input_queue_size 256 vs 16, pairs=12 (override with RVISOR_VIVID_PAIRS=<n> or --pairs <n>)
+wall_time_ms[256]: median=172.10 min=162.00 max=197.64
+wall_time_ms[16]: median=166.97 min=153.77 max=188.34
+wall_time_pair_diff_ms[256-16]: median=+6.31 min=-9.53 max=+18.75 favoured_16=9/12
+largest_initcall_diff: virtio_console_init+0x0/0xd4 | [256] median=10236.0 us (9849..11097) | [16] median=2204.0 us (2053..2442) | delta=+8032.0 us (+8.03 ms)
+initcall_sum_us[256]: median=13062.0 (13.06 ms, range 12525..18013)
+initcall_sum_us[16]: median=5077.0 (5.08 ms, range 4682..8492)
+exit_counters[256]: mmio_exits_median=451.0 queue_notify_exits_median=0.0
+exit_counters[16]: mmio_exits_median=446.0 queue_notify_exits_median=0.0
+--- kernel after (`/proc/loadavg` 1, 5, 15 min before: 26.19 20.04 18.27)
+console_probe: input_queue_size 256 vs 16, pairs=12 (override with RVISOR_VIVID_PAIRS=<n> or --pairs <n>)
+wall_time_ms[256]: median=211.09 min=169.71 max=544.92
+wall_time_ms[16]: median=270.01 min=162.49 max=543.58
+wall_time_pair_diff_ms[256-16]: median=+7.91 min=-257.22 max=+139.48 favoured_16=8/12
+largest_initcall_diff: virtio_console_init+0x0/0xd4 | [256] median=10690.0 us (10235..12344) | [16] median=2223.0 us (2144..2454) | delta=+8467.0 us (+8.47 ms)
+initcall_sum_us[256]: median=14487.5 (14.49 ms, range 12881..30105)
+initcall_sum_us[16]: median=5607.5 (5.61 ms, range 4897..37928)
+exit_counters[256]: mmio_exits_median=450.5 queue_notify_exits_median=0.0
+exit_counters[16]: mmio_exits_median=454.0 queue_notify_exits_median=0.0
+--- kernel before (`/proc/loadavg` 1, 5, 15 min before: 25.81 20.16 18.33)
+console_probe: input_queue_size 256 vs 16, pairs=12 (override with RVISOR_VIVID_PAIRS=<n> or --pairs <n>)
+wall_time_ms[256]: median=367.03 min=267.37 max=486.64
+wall_time_ms[16]: median=338.12 min=267.83 max=421.16
+wall_time_pair_diff_ms[256-16]: median=+6.24 min=-75.39 max=+167.91 favoured_16=7/12
+largest_initcall_diff: virtio_console_init+0x0/0xd4 | [256] median=10241.0 us (10024..10588) | [16] median=2208.5 us (2106..2439) | delta=+8032.5 us (+8.03 ms)
+initcall_sum_us[256]: median=16579.0 (16.58 ms, range 12947..49313)
+initcall_sum_us[16]: median=5115.0 (5.12 ms, range 4827..27500)
+exit_counters[256]: mmio_exits_median=463.0 queue_notify_exits_median=0.0
+exit_counters[16]: mmio_exits_median=446.0 queue_notify_exits_median=0.0
+--- kernel after (`/proc/loadavg` 1, 5, 15 min before: 23.10 19.82 18.25)
+console_probe: input_queue_size 256 vs 16, pairs=12 (override with RVISOR_VIVID_PAIRS=<n> or --pairs <n>)
+wall_time_ms[256]: median=166.76 min=156.74 max=495.73
+wall_time_ms[16]: median=157.24 min=152.46 max=362.42
+wall_time_pair_diff_ms[256-16]: median=+3.61 min=-49.27 max=+133.31 favoured_16=10/12
+largest_initcall_diff: virtio_console_init+0x0/0xd4 | [256] median=9892.0 us (9708..10105) | [16] median=2154.5 us (2072..2353) | delta=+7737.5 us (+7.74 ms)
+initcall_sum_us[256]: median=12615.0 (12.62 ms, range 12321..14638)
+initcall_sum_us[16]: median=4891.5 (4.89 ms, range 4613..27082)
+exit_counters[256]: mmio_exits_median=455.5 queue_notify_exits_median=0.0
+exit_counters[16]: mmio_exits_median=459.5 queue_notify_exits_median=0.0
+--- kernel before (`/proc/loadavg` 1, 5, 15 min before: 21.89 19.63 18.19)
+console_probe: input_queue_size 256 vs 16, pairs=12 (override with RVISOR_VIVID_PAIRS=<n> or --pairs <n>)
+wall_time_ms[256]: median=158.93 min=151.96 max=165.50
+wall_time_ms[16]: median=154.78 min=150.40 max=160.91
+wall_time_pair_diff_ms[256-16]: median=+4.18 min=-3.84 max=+11.15 favoured_16=9/12
+largest_initcall_diff: virtio_console_init+0x0/0xd4 | [256] median=9778.0 us (9390..10761) | [16] median=2165.5 us (2067..2431) | delta=+7612.5 us (+7.61 ms)
+initcall_sum_us[256]: median=12720.0 (12.72 ms, range 12079..13546)
+initcall_sum_us[16]: median=5002.5 (5.00 ms, range 4764..7080)
+exit_counters[256]: mmio_exits_median=453.0 queue_notify_exits_median=0.0
+exit_counters[16]: mmio_exits_median=452.0 queue_notify_exits_median=0.0
+--- kernel after (`/proc/loadavg` 1, 5, 15 min before: 20.70 19.42 18.13)
+console_probe: input_queue_size 256 vs 16, pairs=12 (override with RVISOR_VIVID_PAIRS=<n> or --pairs <n>)
+wall_time_ms[256]: median=165.91 min=156.94 max=169.14
+wall_time_ms[16]: median=157.95 min=151.62 max=162.76
+wall_time_pair_diff_ms[256-16]: median=+8.60 min=-5.27 max=+14.05 favoured_16=10/12
+largest_initcall_diff: virtio_console_init+0x0/0xd4 | [256] median=9902.0 us (9706..10107) | [16] median=2171.5 us (2019..2437) | delta=+7730.5 us (+7.73 ms)
+initcall_sum_us[256]: median=12625.0 (12.62 ms, range 12441..14733)
+initcall_sum_us[16]: median=4946.0 (4.95 ms, range 4661..6150)
+exit_counters[256]: mmio_exits_median=457.5 queue_notify_exits_median=0.0
+exit_counters[16]: mmio_exits_median=461.5 queue_notify_exits_median=0.0
+```
+
+Run 2:
+
+```text
+--- kernel after (`/proc/loadavg` 1, 5, 15 min before: 18.86 19.06 18.03)
+console_probe: input_queue_size 256 vs 16, pairs=12 (override with RVISOR_VIVID_PAIRS=<n> or --pairs <n>)
+wall_time_ms[256]: median=170.95 min=161.34 max=184.70
+wall_time_ms[16]: median=159.45 min=151.16 max=178.59
+wall_time_pair_diff_ms[256-16]: median=+9.70 min=-3.44 max=+23.53 favoured_16=11/12
+largest_initcall_diff: virtio_console_init+0x0/0xd4 | [256] median=10222.5 us (9751..10764) | [16] median=2243.5 us (2072..2474) | delta=+7979.0 us (+7.98 ms)
+initcall_sum_us[256]: median=12930.5 (12.93 ms, range 12425..13568)
+initcall_sum_us[16]: median=5059.5 (5.06 ms, range 4761..5574)
+exit_counters[256]: mmio_exits_median=468.0 queue_notify_exits_median=0.0
+exit_counters[16]: mmio_exits_median=459.0 queue_notify_exits_median=0.0
+--- kernel before (`/proc/loadavg` 1, 5, 15 min before: 19.11 19.11 18.05)
+console_probe: input_queue_size 256 vs 16, pairs=12 (override with RVISOR_VIVID_PAIRS=<n> or --pairs <n>)
+wall_time_ms[256]: median=160.55 min=157.84 max=173.93
+wall_time_ms[16]: median=155.62 min=151.42 max=165.06
+wall_time_pair_diff_ms[256-16]: median=+6.40 min=-0.44 max=+13.14 favoured_16=10/12
+largest_initcall_diff: virtio_console_init+0x0/0xd4 | [256] median=9731.0 us (9586..10331) | [16] median=2165.5 us (2057..3186) | delta=+7565.5 us (+7.57 ms)
+initcall_sum_us[256]: median=12721.0 (12.72 ms, range 12319..13398)
+initcall_sum_us[16]: median=5048.5 (5.05 ms, range 4849..6806)
+exit_counters[256]: mmio_exits_median=452.0 queue_notify_exits_median=0.0
+exit_counters[16]: mmio_exits_median=454.0 queue_notify_exits_median=0.0
+--- kernel after (`/proc/loadavg` 1, 5, 15 min before: 18.06 18.89 17.98)
+console_probe: input_queue_size 256 vs 16, pairs=12 (override with RVISOR_VIVID_PAIRS=<n> or --pairs <n>)
+wall_time_ms[256]: median=163.47 min=160.32 max=176.96
+wall_time_ms[16]: median=157.79 min=152.69 max=164.84
+wall_time_pair_diff_ms[256-16]: median=+7.40 min=-2.02 max=+13.42 favoured_16=11/12
+largest_initcall_diff: virtio_console_init+0x0/0xd4 | [256] median=9768.5 us (9524..11141) | [16] median=2161.0 us (2023..3754) | delta=+7607.5 us (+7.61 ms)
+initcall_sum_us[256]: median=12602.5 (12.60 ms, range 12013..13757)
+initcall_sum_us[16]: median=4940.0 (4.94 ms, range 4660..6580)
+exit_counters[256]: mmio_exits_median=457.0 queue_notify_exits_median=0.0
+exit_counters[16]: mmio_exits_median=464.0 queue_notify_exits_median=0.0
+--- kernel before (`/proc/loadavg` 1, 5, 15 min before: 16.85 18.63 17.90)
+console_probe: input_queue_size 256 vs 16, pairs=12 (override with RVISOR_VIVID_PAIRS=<n> or --pairs <n>)
+wall_time_ms[256]: median=163.93 min=160.47 max=171.43
+wall_time_ms[16]: median=156.67 min=150.99 max=163.78
+wall_time_pair_diff_ms[256-16]: median=+7.84 min=-0.32 max=+16.53 favoured_16=11/12
+largest_initcall_diff: virtio_console_init+0x0/0xd4 | [256] median=9785.5 us (9492..10174) | [16] median=2086.5 us (2029..2439) | delta=+7699.0 us (+7.70 ms)
+initcall_sum_us[256]: median=12621.5 (12.62 ms, range 12285..13173)
+initcall_sum_us[16]: median=5096.5 (5.10 ms, range 4755..6261)
+exit_counters[256]: mmio_exits_median=458.0 queue_notify_exits_median=0.0
+exit_counters[16]: mmio_exits_median=457.0 queue_notify_exits_median=0.0
+--- kernel after (`/proc/loadavg` 1, 5, 15 min before: 15.66 18.35 17.82)
+console_probe: input_queue_size 256 vs 16, pairs=12 (override with RVISOR_VIVID_PAIRS=<n> or --pairs <n>)
+wall_time_ms[256]: median=165.97 min=157.10 max=182.38
+wall_time_ms[16]: median=156.19 min=154.03 max=164.34
+wall_time_pair_diff_ms[256-16]: median=+8.73 min=+1.36 max=+21.13 favoured_16=12/12
+largest_initcall_diff: virtio_console_init+0x0/0xd4 | [256] median=9867.5 us (9572..10322) | [16] median=2149.0 us (1961..2454) | delta=+7718.5 us (+7.72 ms)
+initcall_sum_us[256]: median=12601.5 (12.60 ms, range 12181..14756)
+initcall_sum_us[16]: median=4831.5 (4.83 ms, range 4595..5287)
+exit_counters[256]: mmio_exits_median=464.5 queue_notify_exits_median=0.0
+exit_counters[16]: mmio_exits_median=462.0 queue_notify_exits_median=0.0
+--- kernel before (`/proc/loadavg` 1, 5, 15 min before: 14.49 18.06 17.73)
+console_probe: input_queue_size 256 vs 16, pairs=12 (override with RVISOR_VIVID_PAIRS=<n> or --pairs <n>)
+wall_time_ms[256]: median=163.35 min=157.20 max=182.45
+wall_time_ms[16]: median=157.99 min=147.54 max=170.81
+wall_time_pair_diff_ms[256-16]: median=+6.06 min=+1.03 max=+15.62 favoured_16=12/12
+largest_initcall_diff: virtio_console_init+0x0/0xd4 | [256] median=9821.0 us (9518..10994) | [16] median=2181.0 us (2071..2406) | delta=+7640.0 us (+7.64 ms)
+initcall_sum_us[256]: median=12900.0 (12.90 ms, range 12456..13857)
+initcall_sum_us[16]: median=5030.5 (5.03 ms, range 4917..5895)
+exit_counters[256]: mmio_exits_median=456.0 queue_notify_exits_median=0.0
+exit_counters[16]: mmio_exits_median=456.0 queue_notify_exits_median=0.0
+--- kernel after (`/proc/loadavg` 1, 5, 15 min before: 13.65 17.83 17.65)
+console_probe: input_queue_size 256 vs 16, pairs=12 (override with RVISOR_VIVID_PAIRS=<n> or --pairs <n>)
+wall_time_ms[256]: median=174.11 min=160.16 max=249.99
+wall_time_ms[16]: median=165.14 min=158.80 max=209.68
+wall_time_pair_diff_ms[256-16]: median=+5.83 min=-35.40 max=+55.37 favoured_16=11/12
+largest_initcall_diff: virtio_console_init+0x0/0xd4 | [256] median=10039.5 us (9698..12360) | [16] median=2184.0 us (2048..2434) | delta=+7855.5 us (+7.86 ms)
+initcall_sum_us[256]: median=12777.5 (12.78 ms, range 12240..18822)
+initcall_sum_us[16]: median=5028.5 (5.03 ms, range 4823..6617)
+exit_counters[256]: mmio_exits_median=461.0 queue_notify_exits_median=0.0
+exit_counters[16]: mmio_exits_median=464.0 queue_notify_exits_median=0.0
+--- kernel before (`/proc/loadavg` 1, 5, 15 min before: 30.25 21.20 18.75)
+console_probe: input_queue_size 256 vs 16, pairs=12 (override with RVISOR_VIVID_PAIRS=<n> or --pairs <n>)
+wall_time_ms[256]: median=167.20 min=158.66 max=174.73
+wall_time_ms[16]: median=159.10 min=151.75 max=169.40
+wall_time_pair_diff_ms[256-16]: median=+4.90 min=+0.53 max=+21.86 favoured_16=12/12
+largest_initcall_diff: virtio_console_init+0x0/0xd4 | [256] median=9920.0 us (9625..11354) | [16] median=2206.5 us (2074..2300) | delta=+7713.5 us (+7.71 ms)
+initcall_sum_us[256]: median=12788.5 (12.79 ms, range 12352..14724)
+initcall_sum_us[16]: median=5037.5 (5.04 ms, range 4759..5335)
+exit_counters[256]: mmio_exits_median=448.0 queue_notify_exits_median=0.0
+exit_counters[16]: mmio_exits_median=449.0 queue_notify_exits_median=0.0
+--- kernel after (`/proc/loadavg` 1, 5, 15 min before: 28.07 20.90 18.66)
+console_probe: input_queue_size 256 vs 16, pairs=12 (override with RVISOR_VIVID_PAIRS=<n> or --pairs <n>)
+wall_time_ms[256]: median=167.20 min=158.29 max=178.01
+wall_time_ms[16]: median=161.44 min=150.55 max=171.18
+wall_time_pair_diff_ms[256-16]: median=+7.45 min=-7.19 max=+17.99 favoured_16=10/12
+largest_initcall_diff: virtio_console_init+0x0/0xd4 | [256] median=10065.5 us (9777..10614) | [16] median=2173.5 us (2112..2280) | delta=+7892.0 us (+7.89 ms)
+initcall_sum_us[256]: median=12756.5 (12.76 ms, range 12273..13254)
+initcall_sum_us[16]: median=5005.0 (5.00 ms, range 4655..5095)
+exit_counters[256]: mmio_exits_median=460.5 queue_notify_exits_median=0.0
+exit_counters[16]: mmio_exits_median=457.0 queue_notify_exits_median=0.0
+--- kernel before (`/proc/loadavg` 1, 5, 15 min before: 26.70 20.73 18.62)
+console_probe: input_queue_size 256 vs 16, pairs=12 (override with RVISOR_VIVID_PAIRS=<n> or --pairs <n>)
+wall_time_ms[256]: median=166.69 min=155.79 max=178.44
+wall_time_ms[16]: median=157.27 min=151.26 max=168.69
+wall_time_pair_diff_ms[256-16]: median=+8.79 min=+0.06 max=+22.46 favoured_16=12/12
+largest_initcall_diff: virtio_console_init+0x0/0xd4 | [256] median=10164.5 us (9541..10429) | [16] median=2138.0 us (2027..2351) | delta=+8026.5 us (+8.03 ms)
+initcall_sum_us[256]: median=13024.5 (13.02 ms, range 12349..14134)
+initcall_sum_us[16]: median=5006.5 (5.01 ms, range 4634..5912)
+exit_counters[256]: mmio_exits_median=442.0 queue_notify_exits_median=0.0
+exit_counters[16]: mmio_exits_median=452.0 queue_notify_exits_median=0.0
+--- kernel after (`/proc/loadavg` 1, 5, 15 min before: 24.80 20.44 18.54)
+console_probe: input_queue_size 256 vs 16, pairs=12 (override with RVISOR_VIVID_PAIRS=<n> or --pairs <n>)
+wall_time_ms[256]: median=170.04 min=163.21 max=190.78
+wall_time_ms[16]: median=163.74 min=152.15 max=181.70
+wall_time_pair_diff_ms[256-16]: median=+7.94 min=-4.49 max=+26.91 favoured_16=9/12
+largest_initcall_diff: virtio_console_init+0x0/0xd4 | [256] median=10049.0 us (9574..10530) | [16] median=2237.5 us (2056..2413) | delta=+7811.5 us (+7.81 ms)
+initcall_sum_us[256]: median=12978.0 (12.98 ms, range 12067..15101)
+initcall_sum_us[16]: median=5042.5 (5.04 ms, range 4619..7271)
+exit_counters[256]: mmio_exits_median=462.5 queue_notify_exits_median=0.0
+exit_counters[16]: mmio_exits_median=456.0 queue_notify_exits_median=0.0
+--- kernel before (`/proc/loadavg` 1, 5, 15 min before: 23.30 20.20 18.47)
+console_probe: input_queue_size 256 vs 16, pairs=12 (override with RVISOR_VIVID_PAIRS=<n> or --pairs <n>)
+wall_time_ms[256]: median=166.85 min=162.07 max=174.13
+wall_time_ms[16]: median=158.03 min=154.00 max=164.14
+wall_time_pair_diff_ms[256-16]: median=+8.94 min=-1.58 max=+14.92 favoured_16=11/12
+largest_initcall_diff: virtio_console_init+0x0/0xd4 | [256] median=10137.0 us (9758..10413) | [16] median=2176.5 us (2078..2724) | delta=+7960.5 us (+7.96 ms)
+initcall_sum_us[256]: median=13099.5 (13.10 ms, range 12409..14087)
+initcall_sum_us[16]: median=5101.0 (5.10 ms, range 4852..8718)
+exit_counters[256]: mmio_exits_median=453.0 queue_notify_exits_median=0.0
+exit_counters[16]: mmio_exits_median=456.0 queue_notify_exits_median=0.0
+```
+
+Run 3:
+
+```text
+--- kernel before (`/proc/loadavg` 1, 5, 15 min before: 23.06 20.39 18.72)
+console_probe: input_queue_size 256 vs 16, pairs=12 (override with RVISOR_VIVID_PAIRS=<n> or --pairs <n>)
+wall_time_ms[256]: median=163.34 min=158.89 max=206.37
+wall_time_ms[16]: median=154.20 min=149.57 max=162.26
+wall_time_pair_diff_ms[256-16]: median=+10.62 min=-0.12 max=+46.77 favoured_16=11/12
+largest_initcall_diff: virtio_console_init+0x0/0xd4 | [256] median=9824.0 us (9757..10527) | [16] median=2150.5 us (1990..2397) | delta=+7673.5 us (+7.67 ms)
+initcall_sum_us[256]: median=12736.5 (12.74 ms, range 12428..13370)
+initcall_sum_us[16]: median=4975.0 (4.97 ms, range 4667..5335)
+exit_counters[256]: mmio_exits_median=450.0 queue_notify_exits_median=0.0
+exit_counters[16]: mmio_exits_median=457.0 queue_notify_exits_median=0.0
+--- kernel after (`/proc/loadavg` 1, 5, 15 min before: 22.34 20.28 18.70)
+console_probe: input_queue_size 256 vs 16, pairs=12 (override with RVISOR_VIVID_PAIRS=<n> or --pairs <n>)
+wall_time_ms[256]: median=167.34 min=160.41 max=172.50
+wall_time_ms[16]: median=159.68 min=155.42 max=167.98
+wall_time_pair_diff_ms[256-16]: median=+7.03 min=-0.27 max=+17.08 favoured_16=11/12
+largest_initcall_diff: virtio_console_init+0x0/0xd4 | [256] median=10021.5 us (9501..10354) | [16] median=2240.0 us (2113..2349) | delta=+7781.5 us (+7.78 ms)
+initcall_sum_us[256]: median=12716.0 (12.72 ms, range 12144..13196)
+initcall_sum_us[16]: median=4959.5 (4.96 ms, range 4762..7637)
+exit_counters[256]: mmio_exits_median=454.0 queue_notify_exits_median=0.0
+exit_counters[16]: mmio_exits_median=455.0 queue_notify_exits_median=0.0
+--- kernel before (`/proc/loadavg` 1, 5, 15 min before: 20.87 20.01 18.62)
+console_probe: input_queue_size 256 vs 16, pairs=12 (override with RVISOR_VIVID_PAIRS=<n> or --pairs <n>)
+wall_time_ms[256]: median=166.58 min=154.47 max=182.51
+wall_time_ms[16]: median=160.57 min=151.38 max=173.40
+wall_time_pair_diff_ms[256-16]: median=+5.65 min=-11.90 max=+16.37 favoured_16=9/12
+largest_initcall_diff: virtio_console_init+0x0/0xd4 | [256] median=10005.5 us (9703..10233) | [16] median=2147.5 us (2065..2324) | delta=+7858.0 us (+7.86 ms)
+initcall_sum_us[256]: median=12763.0 (12.76 ms, range 12357..13135)
+initcall_sum_us[16]: median=4922.0 (4.92 ms, range 4826..5233)
+exit_counters[256]: mmio_exits_median=457.0 queue_notify_exits_median=0.0
+exit_counters[16]: mmio_exits_median=453.0 queue_notify_exits_median=0.0
+--- kernel after (`/proc/loadavg` 1, 5, 15 min before: 19.44 19.73 18.53)
+console_probe: input_queue_size 256 vs 16, pairs=12 (override with RVISOR_VIVID_PAIRS=<n> or --pairs <n>)
+wall_time_ms[256]: median=172.85 min=163.05 max=337.12
+wall_time_ms[16]: median=167.21 min=152.60 max=307.04
+wall_time_pair_diff_ms[256-16]: median=+9.39 min=-112.44 max=+135.72 favoured_16=10/12
+largest_initcall_diff: virtio_console_init+0x0/0xd4 | [256] median=10164.0 us (9830..10749) | [16] median=2236.5 us (2024..2455) | delta=+7927.5 us (+7.93 ms)
+initcall_sum_us[256]: median=12837.0 (12.84 ms, range 12527..14010)
+initcall_sum_us[16]: median=4932.5 (4.93 ms, range 4671..17624)
+exit_counters[256]: mmio_exits_median=455.0 queue_notify_exits_median=0.0
+exit_counters[16]: mmio_exits_median=447.5 queue_notify_exits_median=0.0
+--- kernel before (`/proc/loadavg` 1, 5, 15 min before: 19.72 19.78 18.56)
+console_probe: input_queue_size 256 vs 16, pairs=12 (override with RVISOR_VIVID_PAIRS=<n> or --pairs <n>)
+wall_time_ms[256]: median=171.79 min=161.02 max=190.50
+wall_time_ms[16]: median=163.87 min=149.72 max=182.05
+wall_time_pair_diff_ms[256-16]: median=+5.20 min=-1.60 max=+22.14 favoured_16=11/12
+largest_initcall_diff: virtio_console_init+0x0/0xd4 | [256] median=9968.5 us (9540..11185) | [16] median=2240.0 us (2085..2405) | delta=+7728.5 us (+7.73 ms)
+initcall_sum_us[256]: median=12834.5 (12.83 ms, range 12308..14098)
+initcall_sum_us[16]: median=5045.5 (5.05 ms, range 4890..5590)
+exit_counters[256]: mmio_exits_median=451.5 queue_notify_exits_median=0.0
+exit_counters[16]: mmio_exits_median=452.5 queue_notify_exits_median=0.0
+--- kernel after (`/proc/loadavg` 1, 5, 15 min before: 19.18 19.67 18.53)
+console_probe: input_queue_size 256 vs 16, pairs=12 (override with RVISOR_VIVID_PAIRS=<n> or --pairs <n>)
+wall_time_ms[256]: median=168.42 min=162.71 max=194.29
+wall_time_ms[16]: median=161.23 min=152.61 max=185.67
+wall_time_pair_diff_ms[256-16]: median=+7.55 min=+0.75 max=+11.24 favoured_16=12/12
+largest_initcall_diff: virtio_console_init+0x0/0xd4 | [256] median=10024.5 us (9709..11187) | [16] median=2295.0 us (2176..2551) | delta=+7729.5 us (+7.73 ms)
+initcall_sum_us[256]: median=12864.5 (12.86 ms, range 12393..14195)
+initcall_sum_us[16]: median=5040.5 (5.04 ms, range 4784..5357)
+exit_counters[256]: mmio_exits_median=466.0 queue_notify_exits_median=0.0
+exit_counters[16]: mmio_exits_median=465.0 queue_notify_exits_median=0.0
+--- kernel before (`/proc/loadavg` 1, 5, 15 min before: 17.97 19.41 18.45)
+console_probe: input_queue_size 256 vs 16, pairs=12 (override with RVISOR_VIVID_PAIRS=<n> or --pairs <n>)
+wall_time_ms[256]: median=172.08 min=162.26 max=186.14
+wall_time_ms[16]: median=162.60 min=151.20 max=166.02
+wall_time_pair_diff_ms[256-16]: median=+9.25 min=-0.78 max=+22.64 favoured_16=11/12
+largest_initcall_diff: virtio_console_init+0x0/0xd4 | [256] median=10210.5 us (9871..11248) | [16] median=2262.5 us (2077..2468) | delta=+7948.0 us (+7.95 ms)
+initcall_sum_us[256]: median=13250.5 (13.25 ms, range 12733..14038)
+initcall_sum_us[16]: median=5092.0 (5.09 ms, range 4768..5388)
+exit_counters[256]: mmio_exits_median=448.0 queue_notify_exits_median=0.0
+exit_counters[16]: mmio_exits_median=454.5 queue_notify_exits_median=0.0
+--- kernel after (`/proc/loadavg` 1, 5, 15 min before: 17.01 19.19 18.38)
+console_probe: input_queue_size 256 vs 16, pairs=12 (override with RVISOR_VIVID_PAIRS=<n> or --pairs <n>)
+wall_time_ms[256]: median=170.47 min=167.01 max=181.19
+wall_time_ms[16]: median=161.64 min=155.00 max=168.74
+wall_time_pair_diff_ms[256-16]: median=+9.75 min=-0.31 max=+20.79 favoured_16=11/12
+largest_initcall_diff: virtio_console_init+0x0/0xd4 | [256] median=10208.5 us (9764..10826) | [16] median=2213.5 us (2072..2324) | delta=+7995.0 us (+8.00 ms)
+initcall_sum_us[256]: median=13071.5 (13.07 ms, range 12473..15253)
+initcall_sum_us[16]: median=5003.0 (5.00 ms, range 4775..5546)
+exit_counters[256]: mmio_exits_median=458.0 queue_notify_exits_median=0.0
+exit_counters[16]: mmio_exits_median=459.0 queue_notify_exits_median=0.0
+--- kernel before (`/proc/loadavg` 1, 5, 15 min before: 16.37 19.02 18.33)
+console_probe: input_queue_size 256 vs 16, pairs=12 (override with RVISOR_VIVID_PAIRS=<n> or --pairs <n>)
+wall_time_ms[256]: median=178.02 min=166.76 max=186.80
+wall_time_ms[16]: median=163.34 min=156.69 max=176.71
+wall_time_pair_diff_ms[256-16]: median=+11.30 min=+1.19 max=+20.36 favoured_16=12/12
+largest_initcall_diff: virtio_console_init+0x0/0xd4 | [256] median=10140.5 us (9892..10729) | [16] median=2149.0 us (2098..2261) | delta=+7991.5 us (+7.99 ms)
+initcall_sum_us[256]: median=13162.5 (13.16 ms, range 12634..17560)
+initcall_sum_us[16]: median=5103.0 (5.10 ms, range 4897..6454)
+exit_counters[256]: mmio_exits_median=451.0 queue_notify_exits_median=0.0
+exit_counters[16]: mmio_exits_median=459.5 queue_notify_exits_median=0.0
+--- kernel after (`/proc/loadavg` 1, 5, 15 min before: 16.18 18.93 18.31)
+console_probe: input_queue_size 256 vs 16, pairs=12 (override with RVISOR_VIVID_PAIRS=<n> or --pairs <n>)
+wall_time_ms[256]: median=173.77 min=166.63 max=185.55
+wall_time_ms[16]: median=164.11 min=153.52 max=175.13
+wall_time_pair_diff_ms[256-16]: median=+9.62 min=-4.32 max=+13.90 favoured_16=11/12
+largest_initcall_diff: virtio_console_init+0x0/0xd4 | [256] median=10281.0 us (9862..10549) | [16] median=2214.5 us (2061..2325) | delta=+8066.5 us (+8.07 ms)
+initcall_sum_us[256]: median=13125.5 (13.13 ms, range 12555..13553)
+initcall_sum_us[16]: median=4960.0 (4.96 ms, range 4725..5211)
+exit_counters[256]: mmio_exits_median=465.0 queue_notify_exits_median=0.0
+exit_counters[16]: mmio_exits_median=461.0 queue_notify_exits_median=0.0
+--- kernel before (`/proc/loadavg` 1, 5, 15 min before: 14.89 18.57 18.20)
+console_probe: input_queue_size 256 vs 16, pairs=12 (override with RVISOR_VIVID_PAIRS=<n> or --pairs <n>)
+wall_time_ms[256]: median=165.73 min=160.46 max=173.86
+wall_time_ms[16]: median=157.44 min=146.64 max=166.46
+wall_time_pair_diff_ms[256-16]: median=+8.98 min=-1.48 max=+18.38 favoured_16=11/12
+largest_initcall_diff: virtio_console_init+0x0/0xd4 | [256] median=10126.5 us (9727..10320) | [16] median=2193.5 us (2070..2402) | delta=+7933.0 us (+7.93 ms)
+initcall_sum_us[256]: median=12998.0 (13.00 ms, range 12533..16795)
+initcall_sum_us[16]: median=4998.5 (5.00 ms, range 4916..5220)
+exit_counters[256]: mmio_exits_median=455.0 queue_notify_exits_median=0.0
+exit_counters[16]: mmio_exits_median=454.5 queue_notify_exits_median=0.0
+--- kernel after (`/proc/loadavg` 1, 5, 15 min before: 14.34 18.40 18.14)
+console_probe: input_queue_size 256 vs 16, pairs=12 (override with RVISOR_VIVID_PAIRS=<n> or --pairs <n>)
+wall_time_ms[256]: median=167.95 min=159.37 max=191.45
+wall_time_ms[16]: median=158.63 min=152.08 max=171.31
+wall_time_pair_diff_ms[256-16]: median=+7.20 min=-2.19 max=+36.08 favoured_16=10/12
+largest_initcall_diff: virtio_console_init+0x0/0xd4 | [256] median=9917.0 us (9742..10521) | [16] median=2199.5 us (2103..2452) | delta=+7717.5 us (+7.72 ms)
+initcall_sum_us[256]: median=12818.0 (12.82 ms, range 12424..13786)
+initcall_sum_us[16]: median=4952.0 (4.95 ms, range 4734..5574)
+exit_counters[256]: mmio_exits_median=457.0 queue_notify_exits_median=0.0
+exit_counters[16]: mmio_exits_median=466.0 queue_notify_exits_median=0.0
+```
+
+Run 4:
+
+```text
+--- kernel after (`/proc/loadavg` 1, 5, 15 min before: 13.75 18.21 18.08)
+console_probe: input_queue_size 256 vs 16, pairs=12 (override with RVISOR_VIVID_PAIRS=<n> or --pairs <n>)
+wall_time_ms[256]: median=170.42 min=161.84 max=186.67
+wall_time_ms[16]: median=164.43 min=153.07 max=199.26
+wall_time_pair_diff_ms[256-16]: median=+7.67 min=-12.59 max=+12.86 favoured_16=11/12
+largest_initcall_diff: virtio_console_init+0x0/0xd4 | [256] median=10151.0 us (9592..10799) | [16] median=2278.0 us (2124..2457) | delta=+7873.0 us (+7.87 ms)
+initcall_sum_us[256]: median=12907.5 (12.91 ms, range 12193..13502)
+initcall_sum_us[16]: median=5116.0 (5.12 ms, range 4784..6729)
+exit_counters[256]: mmio_exits_median=460.5 queue_notify_exits_median=0.0
+exit_counters[16]: mmio_exits_median=464.5 queue_notify_exits_median=0.0
+--- kernel before (`/proc/loadavg` 1, 5, 15 min before: 13.29 18.04 18.03)
+    Blocking waiting for file lock on package cache
+console_probe: input_queue_size 256 vs 16, pairs=12 (override with RVISOR_VIVID_PAIRS=<n> or --pairs <n>)
+wall_time_ms[256]: median=168.22 min=157.48 max=196.33
+wall_time_ms[16]: median=162.53 min=156.04 max=179.79
+wall_time_pair_diff_ms[256-16]: median=+6.35 min=-5.96 max=+33.27 favoured_16=10/12
+largest_initcall_diff: virtio_console_init+0x0/0xd4 | [256] median=9881.0 us (9341..10548) | [16] median=2192.0 us (2081..2499) | delta=+7689.0 us (+7.69 ms)
+initcall_sum_us[256]: median=12613.5 (12.61 ms, range 12005..14060)
+initcall_sum_us[16]: median=5201.0 (5.20 ms, range 4836..7902)
+exit_counters[256]: mmio_exits_median=456.0 queue_notify_exits_median=0.0
+exit_counters[16]: mmio_exits_median=459.0 queue_notify_exits_median=0.0
+--- kernel after (`/proc/loadavg` 1, 5, 15 min before: 12.39 17.77 17.94)
+console_probe: input_queue_size 256 vs 16, pairs=12 (override with RVISOR_VIVID_PAIRS=<n> or --pairs <n>)
+wall_time_ms[256]: median=168.51 min=161.87 max=191.07
+wall_time_ms[16]: median=162.46 min=154.88 max=167.42
+wall_time_pair_diff_ms[256-16]: median=+7.21 min=-4.52 max=+36.13 favoured_16=10/12
+largest_initcall_diff: virtio_console_init+0x0/0xd4 | [256] median=9829.5 us (9617..10219) | [16] median=2201.0 us (2083..2272) | delta=+7628.5 us (+7.63 ms)
+initcall_sum_us[256]: median=12654.5 (12.65 ms, range 12169..13233)
+initcall_sum_us[16]: median=5022.0 (5.02 ms, range 4835..6142)
+exit_counters[256]: mmio_exits_median=457.5 queue_notify_exits_median=0.0
+exit_counters[16]: mmio_exits_median=466.5 queue_notify_exits_median=0.0
+--- kernel before (`/proc/loadavg` 1, 5, 15 min before: 11.64 17.52 17.86)
+console_probe: input_queue_size 256 vs 16, pairs=12 (override with RVISOR_VIVID_PAIRS=<n> or --pairs <n>)
+wall_time_ms[256]: median=173.15 min=163.25 max=177.26
+wall_time_ms[16]: median=167.47 min=156.59 max=177.43
+wall_time_pair_diff_ms[256-16]: median=+5.54 min=-9.23 max=+13.58 favoured_16=8/12
+largest_initcall_diff: virtio_console_init+0x0/0xd4 | [256] median=10218.5 us (9841..10605) | [16] median=2197.5 us (2032..2313) | delta=+8021.0 us (+8.02 ms)
+initcall_sum_us[256]: median=13082.0 (13.08 ms, range 12704..13443)
+initcall_sum_us[16]: median=5044.5 (5.04 ms, range 4842..5372)
+exit_counters[256]: mmio_exits_median=452.5 queue_notify_exits_median=0.0
+exit_counters[16]: mmio_exits_median=456.5 queue_notify_exits_median=0.0
+--- kernel after (`/proc/loadavg` 1, 5, 15 min before: 11.27 17.35 17.80)
+console_probe: input_queue_size 256 vs 16, pairs=12 (override with RVISOR_VIVID_PAIRS=<n> or --pairs <n>)
+wall_time_ms[256]: median=168.59 min=162.54 max=201.37
+wall_time_ms[16]: median=164.17 min=151.11 max=182.18
+wall_time_pair_diff_ms[256-16]: median=+7.42 min=+2.75 max=+24.03 favoured_16=12/12
+largest_initcall_diff: virtio_console_init+0x0/0xd4 | [256] median=10005.5 us (9699..10672) | [16] median=2180.5 us (2055..2342) | delta=+7825.0 us (+7.83 ms)
+initcall_sum_us[256]: median=12744.0 (12.74 ms, range 12318..13389)
+initcall_sum_us[16]: median=4907.0 (4.91 ms, range 4662..5198)
+exit_counters[256]: mmio_exits_median=458.0 queue_notify_exits_median=0.0
+exit_counters[16]: mmio_exits_median=451.0 queue_notify_exits_median=0.0
+--- kernel before (`/proc/loadavg` 1, 5, 15 min before: 10.84 17.06 17.70)
+console_probe: input_queue_size 256 vs 16, pairs=12 (override with RVISOR_VIVID_PAIRS=<n> or --pairs <n>)
+wall_time_ms[256]: median=165.68 min=158.24 max=186.46
+wall_time_ms[16]: median=160.88 min=146.46 max=176.33
+wall_time_pair_diff_ms[256-16]: median=+6.19 min=-3.06 max=+25.33 favoured_16=9/12
+largest_initcall_diff: virtio_console_init+0x0/0xd4 | [256] median=9925.5 us (9565..10752) | [16] median=2133.5 us (2092..2320) | delta=+7792.0 us (+7.79 ms)
+initcall_sum_us[256]: median=12719.0 (12.72 ms, range 12255..13825)
+initcall_sum_us[16]: median=4937.5 (4.94 ms, range 4729..7039)
+exit_counters[256]: mmio_exits_median=460.5 queue_notify_exits_median=0.0
+exit_counters[16]: mmio_exits_median=453.5 queue_notify_exits_median=0.0
+--- kernel after (`/proc/loadavg` 1, 5, 15 min before: 10.85 16.96 17.67)
+    Blocking waiting for file lock on package cache
+    Blocking waiting for file lock on package cache
+    Blocking waiting for file lock on package cache
+console_probe: input_queue_size 256 vs 16, pairs=12 (override with RVISOR_VIVID_PAIRS=<n> or --pairs <n>)
+wall_time_ms[256]: median=165.52 min=160.73 max=177.74
+wall_time_ms[16]: median=161.06 min=153.00 max=166.90
+wall_time_pair_diff_ms[256-16]: median=+7.31 min=-6.17 max=+15.47 favoured_16=10/12
+largest_initcall_diff: virtio_console_init+0x0/0xd4 | [256] median=9820.5 us (9625..10105) | [16] median=2137.5 us (2052..2486) | delta=+7683.0 us (+7.68 ms)
+initcall_sum_us[256]: median=12513.5 (12.51 ms, range 12229..13066)
+initcall_sum_us[16]: median=4972.0 (4.97 ms, range 4699..7299)
+exit_counters[256]: mmio_exits_median=458.5 queue_notify_exits_median=0.0
+exit_counters[16]: mmio_exits_median=456.0 queue_notify_exits_median=0.0
+--- kernel before (`/proc/loadavg` 1, 5, 15 min before: 10.38 16.76 17.60)
+console_probe: input_queue_size 256 vs 16, pairs=12 (override with RVISOR_VIVID_PAIRS=<n> or --pairs <n>)
+wall_time_ms[256]: median=168.63 min=157.44 max=183.17
+wall_time_ms[16]: median=158.38 min=149.99 max=172.95
+wall_time_pair_diff_ms[256-16]: median=+11.09 min=-1.20 max=+15.37 favoured_16=11/12
+largest_initcall_diff: virtio_console_init+0x0/0xd4 | [256] median=10011.5 us (9771..10916) | [16] median=2142.5 us (2028..2528) | delta=+7869.0 us (+7.87 ms)
+initcall_sum_us[256]: median=12926.0 (12.93 ms, range 12618..19375)
+initcall_sum_us[16]: median=4910.0 (4.91 ms, range 4764..5753)
+exit_counters[256]: mmio_exits_median=456.5 queue_notify_exits_median=0.0
+exit_counters[16]: mmio_exits_median=458.0 queue_notify_exits_median=0.0
+--- kernel after (`/proc/loadavg` 1, 5, 15 min before: 9.95 16.56 17.53)
+console_probe: input_queue_size 256 vs 16, pairs=12 (override with RVISOR_VIVID_PAIRS=<n> or --pairs <n>)
+wall_time_ms[256]: median=176.96 min=155.45 max=198.88
+wall_time_ms[16]: median=170.94 min=149.42 max=209.03
+wall_time_pair_diff_ms[256-16]: median=+6.59 min=-15.52 max=+20.66 favoured_16=9/12
+largest_initcall_diff: virtio_console_init+0x0/0xd4 | [256] median=10539.0 us (9656..11141) | [16] median=2268.5 us (2081..2623) | delta=+8270.5 us (+8.27 ms)
+initcall_sum_us[256]: median=13325.5 (13.33 ms, range 12301..17711)
+initcall_sum_us[16]: median=5153.0 (5.15 ms, range 4621..5839)
+exit_counters[256]: mmio_exits_median=463.5 queue_notify_exits_median=0.0
+exit_counters[16]: mmio_exits_median=463.0 queue_notify_exits_median=0.0
+--- kernel before (`/proc/loadavg` 1, 5, 15 min before: 11.40 16.75 17.59)
+console_probe: input_queue_size 256 vs 16, pairs=12 (override with RVISOR_VIVID_PAIRS=<n> or --pairs <n>)
+wall_time_ms[256]: median=189.45 min=172.26 max=214.86
+wall_time_ms[16]: median=178.55 min=160.89 max=193.89
+wall_time_pair_diff_ms[256-16]: median=+14.25 min=-2.42 max=+37.56 favoured_16=11/12
+largest_initcall_diff: virtio_console_init+0x0/0xd4 | [256] median=10901.0 us (10254..11671) | [16] median=2288.0 us (2162..2406) | delta=+8613.0 us (+8.61 ms)
+initcall_sum_us[256]: median=13989.5 (13.99 ms, range 12976..14969)
+initcall_sum_us[16]: median=5259.5 (5.26 ms, range 5046..7094)
+exit_counters[256]: mmio_exits_median=453.5 queue_notify_exits_median=0.0
+exit_counters[16]: mmio_exits_median=446.0 queue_notify_exits_median=0.0
+--- kernel after (`/proc/loadavg` 1, 5, 15 min before: 13.29 17.06 17.68)
+console_probe: input_queue_size 256 vs 16, pairs=12 (override with RVISOR_VIVID_PAIRS=<n> or --pairs <n>)
+wall_time_ms[256]: median=164.10 min=160.08 max=185.78
+wall_time_ms[16]: median=160.64 min=156.20 max=177.90
+wall_time_pair_diff_ms[256-16]: median=+3.72 min=-4.63 max=+12.36 favoured_16=9/12
+largest_initcall_diff: virtio_console_init+0x0/0xd4 | [256] median=9936.0 us (9631..11073) | [16] median=2216.5 us (2126..2473) | delta=+7719.5 us (+7.72 ms)
+initcall_sum_us[256]: median=12745.5 (12.75 ms, range 12296..14092)
+initcall_sum_us[16]: median=5034.0 (5.03 ms, range 4758..5779)
+exit_counters[256]: mmio_exits_median=454.0 queue_notify_exits_median=0.0
+exit_counters[16]: mmio_exits_median=461.5 queue_notify_exits_median=0.0
+--- kernel before (`/proc/loadavg` 1, 5, 15 min before: 12.62 16.86 17.61)
+console_probe: input_queue_size 256 vs 16, pairs=12 (override with RVISOR_VIVID_PAIRS=<n> or --pairs <n>)
+wall_time_ms[256]: median=168.33 min=155.43 max=185.95
+wall_time_ms[16]: median=158.18 min=150.18 max=172.80
+wall_time_pair_diff_ms[256-16]: median=+10.27 min=-2.44 max=+19.53 favoured_16=11/12
+largest_initcall_diff: virtio_console_init+0x0/0xd4 | [256] median=10164.0 us (9552..10724) | [16] median=2185.0 us (2031..2318) | delta=+7979.0 us (+7.98 ms)
+initcall_sum_us[256]: median=13023.5 (13.02 ms, range 12216..13781)
+initcall_sum_us[16]: median=4982.0 (4.98 ms, range 4714..5459)
+exit_counters[256]: mmio_exits_median=458.0 queue_notify_exits_median=0.0
+exit_counters[16]: mmio_exits_median=460.0 queue_notify_exits_median=0.0
+```
+
 ## Guest RAM restore: eager copy against a private file mapping (`restore_ram`)
 
 Four ways to restore a paused x86-64 machine with one vCPU and 256 MiB of RAM from a RAM image file that `save_ram` wrote, in one invocation:

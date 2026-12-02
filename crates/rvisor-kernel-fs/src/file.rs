@@ -155,6 +155,17 @@ pub enum FileDescDropAction {
     ReleaseNow,
 }
 
+/// Outcome of [`FileDescriptionTable::try_pin_external_nonzero`].
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum ExternalPin {
+    /// One external pin is held.
+    Pinned,
+    /// The external pin count is at its maximum (2^31 - 1).
+    Full,
+    /// No external pin is left, the description is dead, or the handle is stale.
+    Gone,
+}
+
 /// Outcome of [`FileDescriptionTable::try_pin_poll`].
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum PollPin {
@@ -365,7 +376,8 @@ impl FileDescriptionTable {
     /// pin such as a task blocked in `recvmsg`). Succeeds even if `external_pins == 0`,
     /// for callers that hold a counted reference of another kind or run with the world
     /// stopped (`MSG_PEEK` of a queued right under the collector's lock, restore). An `epoll`
-    /// readiness check uses [`Self::try_pin_poll`] instead. Fails (`false`) if dead or stale.
+    /// readiness check uses [`Self::try_pin_poll`] instead. Fails (`false`) if dead or stale,
+    /// or if the count is at its maximum (2^31 - 1).
     #[inline]
     pub fn try_pin_external(&self, pin: &OnlinePin<'_>, file: Handle<FileDescription>) -> bool {
         let Some(hot) = self.hot.get(pin, &self.table, file) else {
@@ -373,11 +385,9 @@ impl FileDescriptionTable {
         };
         let mut cur = hot.pin_word.load(Ordering::Acquire);
         loop {
-            if (cur & FILE_DESC_DEAD_BIT) != 0 {
+            if (cur & FILE_DESC_DEAD_BIT) != 0 || (cur & EXT_PIN_MASK) == EXT_PIN_MASK {
                 return false;
             }
-            let ext = cur & EXT_PIN_MASK;
-            assert!(ext < EXT_PIN_MASK, "FileDescription external_pins overflow");
             match hot.pin_word.compare_exchange_weak(
                 cur,
                 cur + 1,
@@ -401,26 +411,46 @@ impl FileDescriptionTable {
         &self,
         pin: &OnlinePin<'_>,
         file: Handle<FileDescription>,
-    ) -> bool {
+    ) -> ExternalPin {
         let Some(hot) = self.hot.get(pin, &self.table, file) else {
-            return false;
+            return ExternalPin::Gone;
         };
         let mut cur = hot.pin_word.load(Ordering::Acquire);
         loop {
             let ext = cur & EXT_PIN_MASK;
             if (cur & FILE_DESC_DEAD_BIT) != 0 || ext == 0 {
-                return false;
+                return ExternalPin::Gone;
             }
-            assert!(ext < EXT_PIN_MASK, "FileDescription external_pins overflow");
+            if ext == EXT_PIN_MASK {
+                return ExternalPin::Full;
+            }
             match hot.pin_word.compare_exchange_weak(
                 cur,
                 cur + 1,
                 Ordering::AcqRel,
                 Ordering::Acquire,
             ) {
-                Ok(_) => return true,
+                Ok(_) => return ExternalPin::Pinned,
                 Err(actual) => cur = actual,
             }
+        }
+    }
+
+    /// Overwrite the external pin count of `file`, for single-threaded tests of the count at
+    /// its maximum.
+    #[doc(hidden)]
+    pub fn set_external_pins_for_test(
+        &self,
+        pin: &OnlinePin<'_>,
+        file: Handle<FileDescription>,
+        external_pins: u32,
+    ) {
+        if let Some(hot) = self.hot.get(pin, &self.table, file) {
+            let rest = hot.pin_word.load(Ordering::Acquire) & !EXT_PIN_MASK;
+            hot.pin_word.store(
+                rest | (external_pins as u64 & EXT_PIN_MASK),
+                Ordering::Release,
+            );
         }
     }
 

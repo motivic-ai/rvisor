@@ -131,6 +131,7 @@ fn make_cfg(ram_bytes: u64) -> MachineConfig {
     MachineConfig {
         ram_bytes,
         vcpus: 1,
+        initrd: None,
         extra_cmdline: String::new(),
         console: ConsoleConfig {
             output_capacity: 4096,
@@ -724,6 +725,7 @@ fn restore_partial_whole_image_missing_linux_guest() {
         MachineConfig {
             ram_bytes: GUEST_RAM_BYTES,
             vcpus: 1,
+            initrd: None,
             extra_cmdline: String::from("init=/sbin/vivid-init"),
             console: ConsoleConfig {
                 output_capacity: 64 * 1024,

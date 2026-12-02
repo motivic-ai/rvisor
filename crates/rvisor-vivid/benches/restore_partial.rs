@@ -1,3 +1,13 @@
+//! A Vivid machine restored while its RAM image is only partly on the host, through the worker
+//! pager's planner and resolver over an in-process daemon, beside the local warm restore.
+//!
+//! `RVISOR_VIVID_FIXTURE=<dir> cargo bench -p rvisor-vivid --bench restore_partial`
+//!
+//! Settings, all `RVISOR_VIVID_*`: `TRIALS` (5), `RAM_MIB` (256), `VCPUS` (1), `HELD_MIB` (4,
+//! random bytes the guest holds in its tmpfs across the save), `ORIGIN_DELAY_MS` (20, for every
+//! read of the origin store), `FETCH_UNIT_KIB` (the pager's default), `WORKDIR` (the system's
+//! temporary directory).
+
 #![forbid(unsafe_code)]
 
 #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
@@ -224,6 +234,7 @@ mod bench {
         MachineConfig {
             ram_bytes,
             vcpus,
+            initrd: None,
             extra_cmdline: "init=/sbin/vivid-init".into(),
             console: ConsoleConfig {
                 output_capacity: 65536,
@@ -288,7 +299,8 @@ mod bench {
     }
 
     impl Snapshot {
-        fn new(fixture: &Path, dir: Dir, ram_bytes: u64, vcpus: u8) -> Self {
+        fn new(fixture: &Path, dir: Dir, ram_bytes: u64, vcpus: u8, held_mib: u64) -> Self {
+            let held = held_mib * MIB;
             let disk = dir.0.join("root");
             fs::copy(fixture.join("rootfs.ext4"), &disk).unwrap();
             let ram = dir.0.join("ram");
@@ -304,7 +316,7 @@ mod bench {
                     &mut guest,
                     "save",
                     &format!(
-                        "dd if=/dev/urandom of=/tmp/held bs=65536 count=64 2>/dev/null && [ \"$(wc -c < /tmp/held)\" -eq 4194304 ] && {HASH}"
+                        "dd if=/dev/urandom of=/tmp/held bs=1048576 count={held_mib} 2>/dev/null && [ \"$(wc -c < /tmp/held)\" -eq {held} ] && {HASH}"
                     ),
                 );
                 assert!(
@@ -352,7 +364,7 @@ mod bench {
             .unwrap();
             let delay_ms = setting("ORIGIN_DELAY_MS", 20);
             println!(
-                "image ram_bytes={ram_bytes} zero_bytes={} data_bytes={data_bytes} blobs={} blob_cap_bytes={DEFAULT_BLOB_CAP} fetch_unit_bytes={unit} origin_delay_ms={delay_ms} vcpus={vcpus} tmpfs_bytes=4194304 sha256={hash}",
+                "image ram_bytes={ram_bytes} zero_bytes={} data_bytes={data_bytes} blobs={} blob_cap_bytes={DEFAULT_BLOB_CAP} fetch_unit_bytes={unit} origin_delay_ms={delay_ms} vcpus={vcpus} held_bytes={held} sha256={hash}",
                 ram_bytes - data_bytes,
                 blobs.len()
             );
@@ -701,14 +713,16 @@ mod bench {
                 || "unknown".into(),
                 |o| String::from_utf8_lossy(&o.stdout).trim().to_owned(),
             );
+        let held_mib = setting("HELD_MIB", 4);
         println!(
-            "setup trials={trials} filesystem={fs_type} guest_setup=4MiB_urandom_in_tmpfs guest_work=ls_-lR_/bin,sha256_tmpfs"
+            "setup trials={trials} filesystem={fs_type} guest_setup={held_mib}MiB_urandom_in_tmpfs guest_work=ls_-lR_/bin,sha256_tmpfs"
         );
         let s = Snapshot::new(
             &fixture,
             dir,
             setting("RAM_MIB", 256).checked_mul(MIB).unwrap(),
             setting("VCPUS", 1).try_into().unwrap(),
+            held_mib,
         );
         let empty = Profile::default();
         let (_, replay) = trial(&s, "partial-cold", 0, Some(&Pager::new(&s)), &empty);
