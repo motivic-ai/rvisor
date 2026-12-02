@@ -57,6 +57,11 @@ impl Drop for TempDir {
     }
 }
 
+struct FailWindow {
+    duration: Duration,
+    started: Option<Instant>,
+}
+
 struct CountingStore<S> {
     inner: S,
     get_calls: AtomicU64,
@@ -67,6 +72,7 @@ struct CountingStore<S> {
     range_delay_ms: AtomicU64,
     ranges_fetched: Mutex<Vec<(BlobId, u64, usize)>>,
     fail_range_remaining: Mutex<HashMap<(BlobId, u64), usize>>,
+    fail_range_window: Mutex<HashMap<(BlobId, u64), FailWindow>>,
 }
 
 impl<S> CountingStore<S> {
@@ -81,6 +87,7 @@ impl<S> CountingStore<S> {
             range_delay_ms: AtomicU64::new(0),
             ranges_fetched: Mutex::new(Vec::new()),
             fail_range_remaining: Mutex::new(HashMap::new()),
+            fail_range_window: Mutex::new(HashMap::new()),
         }
     }
 
@@ -94,6 +101,16 @@ impl<S> CountingStore<S> {
             .lock()
             .unwrap()
             .insert((blob_id, offset), times);
+    }
+
+    fn fail_range_for(&self, blob_id: BlobId, offset: u64, duration: Duration) {
+        self.fail_range_window.lock().unwrap().insert(
+            (blob_id, offset),
+            FailWindow {
+                duration,
+                started: None,
+            },
+        );
     }
 
     fn reset_counters(&self) {
@@ -156,6 +173,14 @@ impl<S: BlobStore> BlobStore for CountingStore<S> {
             {
                 *rem -= 1;
                 true
+            } else {
+                false
+            }
+        } || {
+            let mut guard = self.fail_range_window.lock().unwrap();
+            if let Some(window) = guard.get_mut(&(*id, offset)) {
+                let first = *window.started.get_or_insert_with(Instant::now);
+                first.elapsed() < window.duration
             } else {
                 false
             }
@@ -1260,6 +1285,7 @@ fn ram_restore_pager_restart_between_faults() {
     let resolver = resolver.with_retry_policy(RamRestoreRetryPolicy {
         max_elapsed: Duration::from_secs(5),
         retry_delay: Duration::from_millis(15),
+        ..RamRestoreRetryPolicy::default()
     });
     assert_eq!(plan.resident_bytes(), unit as u64);
 
@@ -1417,6 +1443,7 @@ fn ram_restore_pager_restart_during_fault() {
     let resolver = resolver.with_retry_policy(RamRestoreRetryPolicy {
         max_elapsed: Duration::from_secs(5),
         retry_delay: Duration::from_millis(15),
+        ..RamRestoreRetryPolicy::default()
     });
 
     let (trigger_tx, trigger_rx) = mpsc::channel::<()>();
@@ -1514,6 +1541,7 @@ fn ram_restore_transient_store_fetch_errors_over_real_daemon() {
     let resolver = resolver.with_retry_policy(RamRestoreRetryPolicy {
         max_elapsed: Duration::from_secs(5),
         retry_delay: Duration::from_millis(10),
+        ..RamRestoreRetryPolicy::default()
     });
 
     resolver.on_missing(0, EXTENT_PAGE_SIZE).unwrap();
@@ -1525,6 +1553,74 @@ fn ram_restore_transient_store_fetch_errors_over_real_daemon() {
     resolver.on_missing(unit as u64, EXTENT_PAGE_SIZE).unwrap();
     assert_eq!(region.image(), ram);
     assert_eq!(backing.get_range_calls(), 5);
+
+    drop(resolver);
+    daemon.shutdown();
+}
+
+#[test]
+fn ram_restore_store_outage_window_stays_below_pager_failure_limiter() {
+    let tmp = TempDir::new("store-outage-window");
+    let unit = 64 * 1024usize;
+    let (backing, daemon, sock_path, job) = setup_daemon(&tmp, unit);
+
+    let ram = non_zero_pattern(2 * unit, 96);
+    let (tree, _) = ExtentTree::write_full(backing.as_ref(), &ram, 4 * 1024 * 1024, &[]).unwrap();
+    attach_leaf_manifests(backing.as_ref(), &tree);
+    let ExtentSource::Blob { blob_id, .. } = tree.all_runs()[0].source else {
+        panic!("expected Blob run");
+    };
+    backing.reset_counters();
+
+    // Fail upstream range fetches for unit 0 for 1.2 s from the first attempt, then succeed.
+    // This is comfortably above the ~0.4 s cliff where a fixed 50 ms retry exhausts the pager's
+    // per-job failed-resolve burst (8 tokens, refill 1/s) and comfortably inside the 5 s default
+    // retry bound (~3.45 s headroom after the ~1.55 s recovery attempt).
+    let outage_window = Duration::from_millis(1_200);
+    backing.fail_range_for(blob_id, 0, outage_window);
+
+    let client = PagerClient::connect_unix(job, &sock_path).unwrap();
+    let region = Arc::new(TestRamRegion::new(ram.len(), EXTENT_PAGE_SIZE));
+    let (_plan, resolver) =
+        RamRestoreResolver::prepare(tree, ram.len() as u64, client, Arc::clone(&region), 16)
+            .unwrap();
+    assert_eq!(resolver.retry_policy(), RamRestoreRetryPolicy::default());
+
+    let started = Instant::now();
+    let res = resolver.on_missing(0, EXTENT_PAGE_SIZE);
+    let elapsed = started.elapsed();
+    let stats_after_fault = daemon.cache_stats();
+    if let Err(err) = res {
+        panic!(
+            "on_missing failed during {outage_window:?} store outage after {elapsed:?} \
+             (retries={}, get_range_calls={}, quota_denials={}): {err:?}",
+            resolver.counters().retries,
+            backing.get_range_calls(),
+            stats_after_fault.quota_denials,
+        );
+    }
+
+    assert_eq!(
+        stats_after_fault.quota_denials, 0,
+        "pager must never answer QuotaExceeded during a recoverable store outage"
+    );
+    assert!(
+        elapsed >= outage_window,
+        "fault returned before outage window elapsed ({elapsed:?} < {outage_window:?})"
+    );
+    assert_eq!(&region.image()[0..unit], &ram[0..unit]);
+    let retries = resolver.counters().retries;
+    assert!(retries >= 1, "expected >= 1 retry across outage window");
+    assert_eq!(backing.get_range_calls(), retries + 1);
+    println!(
+        "outage_window={outage_window:?} elapsed={elapsed:?} retries={retries} quota_denials={}",
+        stats_after_fault.quota_denials
+    );
+
+    // Fault unit 1 cleanly afterward and verify the full guest image.
+    resolver.on_missing(unit as u64, EXTENT_PAGE_SIZE).unwrap();
+    assert_eq!(region.image(), ram);
+    assert_eq!(daemon.cache_stats().quota_denials, 0);
 
     drop(resolver);
     daemon.shutdown();
