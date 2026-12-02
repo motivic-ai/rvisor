@@ -1939,10 +1939,17 @@ fn vivid_agent_messages_roundtrip_and_refuse_fields_out_of_bounds() {
     };
     let samples = [
         (118, info(MAX_AGENT_INFO_STRING_LEN)),
-        (119, WardenControlMessage::Quiesce { timeout_ms: 1 }),
         (
             119,
             WardenControlMessage::Quiesce {
+                operation_id: 1,
+                timeout_ms: 1,
+            },
+        ),
+        (
+            119,
+            WardenControlMessage::Quiesce {
+                operation_id: u64::MAX,
                 timeout_ms: MAX_QUIESCE_TIMEOUT_MS,
             },
         ),
@@ -1951,6 +1958,7 @@ fn vivid_agent_messages_roundtrip_and_refuse_fields_out_of_bounds() {
             121,
             WardenControlMessage::Lifecycle {
                 event: LifecycleEvent::Resumed,
+                operation_id: 0x0102_0304_0506_0708,
                 wall_time_unix_ns: 1_700_000_000_123_456_789,
             },
         ),
@@ -1958,7 +1966,16 @@ fn vivid_agent_messages_roundtrip_and_refuse_fields_out_of_bounds() {
             121,
             WardenControlMessage::Lifecycle {
                 event: LifecycleEvent::Cloned,
+                operation_id: u64::MAX,
                 wall_time_unix_ns: u64::MAX,
+            },
+        ),
+        (
+            121,
+            WardenControlMessage::Lifecycle {
+                event: LifecycleEvent::Continued,
+                operation_id: 1,
+                wall_time_unix_ns: 0,
             },
         ),
         (122, WardenControlMessage::LifecycleAck),
@@ -1998,24 +2015,81 @@ fn vivid_agent_messages_roundtrip_and_refuse_fields_out_of_bounds() {
         Err(WireError::InvalidField("agent_info.guest_os"))
     );
 
+    // The layouts: a quiesce is the operation and then the timeout; a lifecycle is the event
+    // byte, the operation, the wall time.
+    let quiesce = |operation_id: u64, timeout_ms: u64| {
+        [operation_id.to_le_bytes(), timeout_ms.to_le_bytes()].concat()
+    };
+    let lifecycle = |event: u8, operation_id: u64, wall_time_unix_ns: u64| {
+        let mut payload = vec![event];
+        payload.extend_from_slice(&operation_id.to_le_bytes());
+        payload.extend_from_slice(&wall_time_unix_ns.to_le_bytes());
+        payload
+    };
+    let decode = |msg_type, payload: &[u8]| {
+        WardenControlMessage::decode_payload(PROTOCOL_VERSION, msg_type, payload)
+    };
+    assert_eq!(
+        decode(119, &quiesce(7, 250)),
+        Ok(WardenControlMessage::Quiesce {
+            operation_id: 7,
+            timeout_ms: 250
+        })
+    );
+    assert_eq!(
+        decode(121, &lifecycle(2, 7, 9)),
+        Ok(WardenControlMessage::Lifecycle {
+            event: LifecycleEvent::Continued,
+            operation_id: 7,
+            wall_time_unix_ns: 9
+        })
+    );
+
     for timeout_ms in [0, MAX_QUIESCE_TIMEOUT_MS + 1] {
+        let refused = WireError::InvalidField("quiesce.timeout_ms");
+        let msg = WardenControlMessage::Quiesce {
+            operation_id: 7,
+            timeout_ms,
+        };
+        assert_eq!(msg.encode_frame(0), Err(refused.clone()));
+        assert_eq!(decode(119, &quiesce(7, timeout_ms)), Err(refused));
+    }
+
+    // Operation zero names nothing, on a quiesce and on every lifecycle event.
+    let no_quiesce_operation = WireError::InvalidField("quiesce.operation_id");
+    assert_eq!(
+        WardenControlMessage::Quiesce {
+            operation_id: 0,
+            timeout_ms: 250
+        }
+        .encode_frame(0),
+        Err(no_quiesce_operation.clone())
+    );
+    assert_eq!(decode(119, &quiesce(0, 250)), Err(no_quiesce_operation));
+    let no_lifecycle_operation = WireError::InvalidField("lifecycle.operation_id");
+    for (byte, event) in [
+        (0, LifecycleEvent::Resumed),
+        (1, LifecycleEvent::Cloned),
+        (2, LifecycleEvent::Continued),
+    ] {
+        assert_eq!(event as u8, byte);
+        let msg = WardenControlMessage::Lifecycle {
+            event,
+            operation_id: 0,
+            wall_time_unix_ns: 9,
+        };
+        assert_eq!(msg.encode_frame(0), Err(no_lifecycle_operation.clone()));
         assert_eq!(
-            WardenControlMessage::Quiesce { timeout_ms }.encode_frame(0),
-            Err(WireError::InvalidField("quiesce.timeout_ms"))
-        );
-        assert_eq!(
-            WardenControlMessage::decode_payload(PROTOCOL_VERSION, 119, &timeout_ms.to_le_bytes()),
-            Err(WireError::InvalidField("quiesce.timeout_ms"))
+            decode(121, &lifecycle(byte, 0, 9)),
+            Err(no_lifecycle_operation.clone())
         );
     }
 
-    let mut unknown_event = vec![2u8];
-    unknown_event.extend_from_slice(&7u64.to_le_bytes());
     assert_eq!(
-        WardenControlMessage::decode_payload(PROTOCOL_VERSION, 121, &unknown_event),
+        decode(121, &lifecycle(3, 7, 9)),
         Err(WireError::InvalidDiscriminant {
             field: "lifecycle.event",
-            value: 2
+            value: 3
         })
     );
 }

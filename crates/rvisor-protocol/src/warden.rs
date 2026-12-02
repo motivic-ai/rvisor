@@ -19,13 +19,18 @@ pub const MAX_AGENT_INFO_STRING_LEN: usize = 128;
 /// [`WardenControlMessage::Quiesce`].
 pub const MAX_QUIESCE_TIMEOUT_MS: u64 = 300_000;
 
-/// Guest lifecycle event delivered from the host to the Vivid guest agent after
-/// a VM restore or clone.
+/// What the host tells the Vivid guest agent has happened to its machine. Each one ends a
+/// quiesce; only the first two are news for the guest's applications.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
 #[repr(u8)]
 pub enum LifecycleEvent {
+    /// The machine was restored from a snapshot and is the job it was.
     Resumed = 0,
+    /// The machine was restored from a snapshot as a new job.
     Cloned = 1,
+    /// Nothing was restored: the machine that was asked to quiesce runs on as itself, after a
+    /// snapshot it survives (a fork's parent) or one that was given up. No application event.
+    Continued = 2,
 }
 
 /// Cold-boot start instruction sent from the worker to a newly spawned warden.
@@ -141,7 +146,8 @@ pub enum WardenControlMessage {
     /// Always ordered after `Ready` and never sent after `Exited`.
     GuestReady,
     /// Vivid guest agent: agent-to-host metadata sent
-    /// once, unsolicited (`correlation_id = 0`), immediately after the agent's `HelloAck`.
+    /// once, unsolicited (`correlation_id = 0`), immediately after the agent's `HelloAck`. A
+    /// host does not wait for it: an agent built before this message sends none.
     ///
     /// Each string field is bounded to at most [`MAX_AGENT_INFO_STRING_LEN`] UTF-8 bytes.
     AgentInfo {
@@ -152,19 +158,39 @@ pub enum WardenControlMessage {
     /// Vivid guest agent: host-to-agent request to
     /// flush and quiesce the guest before a VM snapshot pause.
     ///
-    /// `timeout_ms` must be in `1..=MAX_QUIESCE_TIMEOUT_MS`.
+    /// `operation_id` is the host's name for the snapshot operation: non-zero, and never used
+    /// again for another operation on this machine or a machine restored from it (a random
+    /// value will do). `timeout_ms` must be in `1..=MAX_QUIESCE_TIMEOUT_MS`.
+    ///
+    /// The guest stays quiesced for `operation_id` until a [`Self::Lifecycle`] ends it. A
+    /// repeat of the request it is quiesced for is acknowledged again and does nothing more;
+    /// a request for another operation is refused until then.
     Quiesce {
+        operation_id: u64,
         timeout_ms: u64,
     },
     /// Vivid guest agent: agent-to-host acknowledgement
     /// of [`Self::Quiesce`] under the request's correlation id, written as the last frame
     /// before a pause. Refusals use [`Self::Error`] under the same correlation id.
     Quiesced,
-    /// Vivid guest agent: host-to-agent notification
-    /// after a VM restore or clone carrying the event kind and host wall time in Unix
-    /// nanoseconds.
+    /// Vivid guest agent: host-to-agent notification that ends a quiesce. The agent answers
+    /// every one with [`Self::LifecycleAck`], whether or not it had anything left to do, so
+    /// the host may repeat one whose answer it lost.
+    ///
+    /// [`LifecycleEvent::Continued`] names the [`Self::Quiesce`] it releases in `operation_id`.
+    /// The agent releases the guest only while it is quiesced for exactly that operation, so
+    /// a release that arrives late cannot undo a later quiesce. It leaves the clock alone and
+    /// tells applications nothing; `wall_time_unix_ns` is not read.
+    ///
+    /// [`LifecycleEvent::Resumed`] and [`LifecycleEvent::Cloned`] follow a restore, and
+    /// `operation_id` is the host's name for that restore, under the rule
+    /// [`Self::Quiesce`] gives. The agent releases whatever quiesce the snapshot was taken
+    /// in, sets the guest's wall clock to `wall_time_unix_ns` (host time in nanoseconds since
+    /// the Unix epoch), and tells applications once: a repeat with the `operation_id` it
+    /// last acted on does nothing.
     Lifecycle {
         event: LifecycleEvent,
+        operation_id: u64,
         wall_time_unix_ns: u64,
     },
     /// Vivid guest agent: agent-to-host acknowledgement
@@ -326,19 +352,24 @@ impl WardenControlMessage {
                 )?;
                 Self::MSG_AGENT_INFO
             }
-            Self::Quiesce { timeout_ms } => {
-                if !(1..=MAX_QUIESCE_TIMEOUT_MS).contains(timeout_ms) {
-                    return Err(WireError::InvalidField("quiesce.timeout_ms"));
-                }
+            Self::Quiesce {
+                operation_id,
+                timeout_ms,
+            } => {
+                check_quiesce(*operation_id, *timeout_ms)?;
+                put_u64(&mut payload, *operation_id);
                 put_u64(&mut payload, *timeout_ms);
                 Self::MSG_QUIESCE
             }
             Self::Quiesced => Self::MSG_QUIESCED,
             Self::Lifecycle {
                 event,
+                operation_id,
                 wall_time_unix_ns,
             } => {
+                check_operation_id(*operation_id, "lifecycle.operation_id")?;
                 payload.push(*event as u8);
+                put_u64(&mut payload, *operation_id);
                 put_u64(&mut payload, *wall_time_unix_ns);
                 Self::MSG_LIFECYCLE
             }
@@ -498,17 +529,20 @@ impl WardenControlMessage {
                 )?,
             },
             Self::MSG_QUIESCE => {
+                let operation_id = cur.get_u64()?;
                 let timeout_ms = cur.get_u64()?;
-                if !(1..=MAX_QUIESCE_TIMEOUT_MS).contains(&timeout_ms) {
-                    return Err(WireError::InvalidField("quiesce.timeout_ms"));
+                check_quiesce(operation_id, timeout_ms)?;
+                Self::Quiesce {
+                    operation_id,
+                    timeout_ms,
                 }
-                Self::Quiesce { timeout_ms }
             }
             Self::MSG_QUIESCED => Self::Quiesced,
             Self::MSG_LIFECYCLE => {
                 let event = match cur.get_u8()? {
                     0 => LifecycleEvent::Resumed,
                     1 => LifecycleEvent::Cloned,
+                    2 => LifecycleEvent::Continued,
                     v => {
                         return Err(WireError::InvalidDiscriminant {
                             field: "lifecycle.event",
@@ -516,9 +550,12 @@ impl WardenControlMessage {
                         });
                     }
                 };
+                let operation_id = cur.get_u64()?;
+                check_operation_id(operation_id, "lifecycle.operation_id")?;
                 let wall_time_unix_ns = cur.get_u64()?;
                 Self::Lifecycle {
                     event,
+                    operation_id,
                     wall_time_unix_ns,
                 }
             }
@@ -535,6 +572,21 @@ impl WardenControlMessage {
         }
         Ok(msg)
     }
+}
+
+fn check_operation_id(operation_id: u64, field: &'static str) -> Result<(), WireError> {
+    if operation_id == 0 {
+        return Err(WireError::InvalidField(field));
+    }
+    Ok(())
+}
+
+fn check_quiesce(operation_id: u64, timeout_ms: u64) -> Result<(), WireError> {
+    check_operation_id(operation_id, "quiesce.operation_id")?;
+    if !(1..=MAX_QUIESCE_TIMEOUT_MS).contains(&timeout_ms) {
+        return Err(WireError::InvalidField("quiesce.timeout_ms"));
+    }
+    Ok(())
 }
 
 fn put_bounded_str(

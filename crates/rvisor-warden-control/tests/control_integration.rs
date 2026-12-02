@@ -1348,10 +1348,14 @@ fn guest_ready_rejected_before_ready_and_broadcast_once_idempotently() {
             guest_os: "linux".to_owned(),
             guest_arch: "x86_64".to_owned(),
         },
-        WardenControlMessage::Quiesce { timeout_ms: 1_000 },
+        WardenControlMessage::Quiesce {
+            operation_id: 1,
+            timeout_ms: 1_000,
+        },
         WardenControlMessage::Quiesced,
         WardenControlMessage::Lifecycle {
-            event: LifecycleEvent::Resumed,
+            event: LifecycleEvent::Continued,
+            operation_id: 1,
             wall_time_unix_ns: 1,
         },
         WardenControlMessage::LifecycleAck,
