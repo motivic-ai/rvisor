@@ -34,7 +34,7 @@ use t9_tls_eval::rustls_candidate::{
     drive_unbuffered_rustls_to_record_layer, extract_unbuffered_rustls,
 };
 use t9_tls_eval::worker_signer::{
-    CertId, PerSandboxRateLimit, RemoteSignerClient, SandboxId, TLS13_SERVER_VERIFY_PREFIX,
+    CertId, JobId, PerSandboxRateLimit, RemoteSignerClient, TLS13_SERVER_VERIFY_PREFIX,
     TlsSignatureScheme, UnixSocketRemoteSignerServer, WorkerRemoteSigner,
 };
 
@@ -87,8 +87,8 @@ fn bench_remote_signing_hop() {
     let uds = UnixSocketRemoteSignerServer::start(Arc::clone(&worker)).unwrap();
     let ed_cert = generate_ed25519_cert("bench.sandbox.test");
     let p256_cert = generate_ecdsa_p256_cert("bench.sandbox.test");
-    worker.register_key(SandboxId(1), CertId(1), ed_cert.private_key);
-    worker.register_key(SandboxId(2), CertId(2), p256_cert.private_key);
+    worker.register_key(JobId(1), CertId(1), ed_cert.private_key);
+    worker.register_key(JobId(2), CertId(2), p256_cert.private_key);
 
     let mut payload = TLS13_SERVER_VERIFY_PREFIX.to_vec();
     payload.extend_from_slice(&[0x42; 32]);
@@ -96,19 +96,19 @@ fn bench_remote_signing_hop() {
     let clients: Vec<(&str, Arc<dyn RemoteSignerClient>)> = vec![
         (
             "Ed25519 / in-proc channel queue",
-            Arc::new(worker.channel_client(SandboxId(1), CertId(1), TlsSignatureScheme::Ed25519)),
+            Arc::new(worker.channel_client(JobId(1), CertId(1), TlsSignatureScheme::Ed25519)),
         ),
         (
             "Ed25519 / Unix domain socket IPC",
             Arc::new(
-                uds.connect_client(SandboxId(1), CertId(1), TlsSignatureScheme::Ed25519)
+                uds.connect_client(JobId(1), CertId(1), TlsSignatureScheme::Ed25519)
                     .unwrap(),
             ),
         ),
         (
             "ECDSA P-256 / in-proc channel queue",
             Arc::new(worker.channel_client(
-                SandboxId(2),
+                JobId(2),
                 CertId(2),
                 TlsSignatureScheme::EcdsaSecp256r1Sha256,
             )),
@@ -117,7 +117,7 @@ fn bench_remote_signing_hop() {
             "ECDSA P-256 / Unix domain socket IPC",
             Arc::new(
                 uds.connect_client(
-                    SandboxId(2),
+                    JobId(2),
                     CertId(2),
                     TlsSignatureScheme::EcdsaSecp256r1Sha256,
                 )
@@ -169,8 +169,8 @@ fn bench_handshakes() {
     let uds = UnixSocketRemoteSignerServer::start(Arc::clone(&worker)).unwrap();
     let ed_cert = generate_ed25519_cert("bench.sandbox.test");
     let p256_cert = generate_ecdsa_p256_cert("bench.sandbox.test");
-    worker.register_key(SandboxId(10), CertId(1), ed_cert.private_key.clone());
-    worker.register_key(SandboxId(11), CertId(2), p256_cert.private_key.clone());
+    worker.register_key(JobId(10), CertId(1), ed_cert.private_key.clone());
+    worker.register_key(JobId(11), CertId(2), p256_cert.private_key.clone());
 
     let iters = 500;
     let warmup = 50;
@@ -218,14 +218,14 @@ fn bench_handshakes() {
     for (label, provider, is_ed, use_uds) in a1_arms {
         let (sb, cid, cert_der, scheme) = if is_ed {
             (
-                SandboxId(10),
+                JobId(10),
                 CertId(1),
                 ed_cert.cert_der.clone(),
                 TlsSignatureScheme::Ed25519,
             )
         } else {
             (
-                SandboxId(11),
+                JobId(11),
                 CertId(2),
                 p256_cert.cert_der.clone(),
                 TlsSignatureScheme::EcdsaSecp256r1Sha256,
@@ -360,14 +360,14 @@ fn bench_handshakes() {
     for (label, aead_b, ecdhe_b, is_ed, use_uds) in a2_arms {
         let (sb, cid, cert_der, scheme) = if is_ed {
             (
-                SandboxId(10),
+                JobId(10),
                 CertId(1),
                 ed_cert.cert_der.clone(),
                 TlsSignatureScheme::Ed25519,
             )
         } else {
             (
-                SandboxId(11),
+                JobId(11),
                 CertId(2),
                 p256_cert.cert_der.clone(),
                 TlsSignatureScheme::EcdsaSecp256r1Sha256,
