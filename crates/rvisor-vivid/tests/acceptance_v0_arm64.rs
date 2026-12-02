@@ -732,6 +732,7 @@ fn tiny_config(vcpus: u8) -> MachineConfig {
         root_disk: None,
         output_capacity: 0,
         agent_channel: None,
+        extra: Default::default(),
     }
 }
 
@@ -1353,6 +1354,7 @@ fn linux_boots_to_user_space_with_its_root_on_virtio_block() {
                 root_disk: Some(block),
                 output_capacity: 0,
                 agent_channel: None,
+                extra: Default::default(),
             },
             &mut kernel,
         )
@@ -1404,6 +1406,7 @@ fn linux_boots_to_user_space_with_its_root_on_virtio_block() {
                 root_disk: Some(block),
                 output_capacity: 0,
                 agent_channel: None,
+                extra: Default::default(),
             },
             &mut kernel,
         )
@@ -1472,6 +1475,7 @@ fn every_configured_vcpu_comes_online_in_the_guest() {
                 root_disk: Some(block),
                 output_capacity: 0,
                 agent_channel: None,
+                extra: Default::default(),
             },
             &mut kernel,
         )
@@ -1541,6 +1545,7 @@ fn linux_console_input_runs_shell_commands_poweroff_and_reboot() {
                 root_disk: Some(block),
                 output_capacity: 0,
                 agent_channel: None,
+                extra: Default::default(),
             },
             &mut kernel,
         )
@@ -1633,6 +1638,7 @@ fn linux_console_input_runs_shell_commands_poweroff_and_reboot() {
                 root_disk: Some(block),
                 output_capacity: 0,
                 agent_channel: None,
+                extra: Default::default(),
             },
             &mut kernel,
         )
@@ -1869,6 +1875,7 @@ fn pause_stops_every_vcpu_and_device_and_resume_continues() {
             root_disk: Some(block),
             output_capacity: 0,
             agent_channel: None,
+            extra: Default::default(),
         },
         &mut kernel,
     )
@@ -2831,6 +2838,7 @@ fn snapshot_and_restore_round_trip_across_cuts() {
         root_disk: Some(make_block(&guest.disk, true, 16)),
         output_capacity: 1024 * 1024,
         agent_channel: None,
+        extra: Default::default(),
     };
 
     let mut all_console_bytes: Vec<u8> = Vec::new();
@@ -3248,6 +3256,7 @@ fn snapshot_and_restore_keep_guest_memory_and_an_open_file_offset() {
                 root_disk: Some(open_block(&rootfs_copy)),
                 output_capacity,
                 agent_channel: None,
+                extra: Default::default(),
             },
             &state,
             &mut ram_reader,
@@ -3276,6 +3285,7 @@ fn snapshot_and_restore_keep_guest_memory_and_an_open_file_offset() {
             root_disk: Some(open_block(&rootfs_copy)),
             output_capacity: 0,
             agent_channel: None,
+            extra: Default::default(),
         },
         &mut kernel,
     )
@@ -3754,6 +3764,7 @@ fn save_is_refused_unless_paused_and_restore_refuses_a_mismatched_or_malformed_s
         root_disk: Some(make_block(&guest.disk, true, 64)),
         output_capacity: 8192,
         agent_channel: None,
+        extra: Default::default(),
     };
 
     let deadline = Instant::now() + TINY_DEADLINE;
@@ -3870,6 +3881,7 @@ fn save_is_refused_unless_paused_and_restore_refuses_a_mismatched_or_malformed_s
             root_disk: None,
             output_capacity: 0,
             agent_channel: None,
+            extra: Default::default(),
         },
         &mut Cursor::new(spin_img),
     )
@@ -3992,6 +4004,7 @@ fn restore_raises_a_device_interrupt_the_saved_state_still_holds() {
         root_disk: Some(make_block(&guest.disk, true, 16)),
         output_capacity: 64 * 1024,
         agent_channel: None,
+        extra: Default::default(),
     };
 
     let deadline = Instant::now() + TINY_DEADLINE;
@@ -4238,6 +4251,7 @@ fn mapped_restore_isolates_siblings_preserves_image_and_matches_reader() {
         root_disk: None,
         output_capacity: 4096,
         agent_channel: None,
+        extra: Default::default(),
     };
 
     let image = build_mapped_sibling_guest_image();
@@ -4455,6 +4469,7 @@ fn mapped_restore_over_sparse_image_reads_holes_as_zero_and_keeps_writes_private
         root_disk: None,
         output_capacity: 4096,
         agent_channel: None,
+        extra: Default::default(),
     };
 
     let t0 = Instant::now();
@@ -4574,6 +4589,7 @@ fn mapped_restore_refuses_invalid_pieces_before_mapping() {
         root_disk: None,
         output_capacity: 4096,
         agent_channel: None,
+        extra: Default::default(),
     };
 
     let mut spin = Asm64::new();
@@ -4773,6 +4789,7 @@ fn linux_agent_channel_is_a_second_console_carrying_bytes_both_ways() {
             root_disk: Some(block),
             output_capacity: 0,
             agent_channel: Some(AgentChannelConfig::default()),
+            extra: Default::default(),
         },
         &mut kernel,
     )
