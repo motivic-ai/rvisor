@@ -1568,7 +1568,7 @@ cargo bench -p rvisor-worker-pager --bench job_disk
 - **OS / Kernel:** Ubuntu 24.04 (`Linux 7.0.0-1017-aws x86_64`)
 - **File system of the temporary directory:** ext4 (no reflinks)
 - **Host load:** printed at the start and end of each invocation in the raw output. It rose during the third invocation (load average 15.6 at its start, 20.7 at its end), and that invocation's large-disk rows are its slowest.
-- Three invocations back to back. Store and source are a `LocalDirStore` on the same file system, so every figure is page cache to page cache: no network, no pager daemon, and no durable sync except where the code under test calls one.
+- Three invocations back to back. Store and source are a `LocalDirStore` on the same file system, so every figure is page cache to page cache: no network, no pager daemon, and no durable sync except where the code under test calls one. (Added with the `lazy_disk` record below: that the files stayed in the page cache was assumed here and not checked. On this host it does not always hold; the `lazy_disk` record has an invocation on a memory file system for comparison.)
 
 ### Summary (3 Invocations, median `[min..max]`)
 
