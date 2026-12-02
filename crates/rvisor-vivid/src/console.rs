@@ -1670,7 +1670,6 @@ mod tests {
         assert_console_receive_stream(2);
     }
 
-    #[cfg(target_arch = "x86_64")]
     #[test]
     fn halted_console_with_pending_tx_saves_and_restores_as_halted() {
         use crate::mmio::STATUS_FAILED;

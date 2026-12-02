@@ -9,7 +9,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 
-use rvisor_protocol::{HostArch, JobId, JobRuntime, JobTier, WorkerId};
+use rvisor_protocol::{GpuClass, HostArch, JobId, JobRuntime, JobTier, WorkerId};
 
 /// Minimum and default requested/limit vCPU in milli-vCPUs (`0.125 vCPU`).
 pub const MIN_VCPUS_MILLIS: u32 = 125;
@@ -66,7 +66,7 @@ impl fmt::Display for ConstraintError {
                 )
             }
             Self::GpuCountWithoutKind(count) => {
-                write!(f, "gpu_count={count} requires gpu_kind to be specified")
+                write!(f, "gpu_count={count} requires gpu_kind or gpu_exact_class")
             }
             Self::EmptyRegion => write!(f, "region must not be empty"),
         }
@@ -99,6 +99,8 @@ pub struct JobPlacementConstraints {
     pub gpu_kind: Option<String>,
     /// Number of required GPUs (`0` for CPU-only jobs).
     pub gpu_count: u16,
+    /// Optional exact GPU class required (e.g. for GPU snapshot restore).
+    pub gpu_exact_class: Option<GpuClass>,
     /// Target scheduling region.
     pub region: String,
     /// When `true`, job must be non-bursting and placed exclusively onto
@@ -121,6 +123,7 @@ impl Default for JobPlacementConstraints {
             min_cpu_perf_score: 0.0,
             gpu_kind: None,
             gpu_count: 0,
+            gpu_exact_class: None,
             region: "us-east-1".to_string(),
             sensitive: false,
         }
@@ -150,6 +153,7 @@ impl JobPlacementConstraints {
         match self.runtime {
             JobRuntime::Rvisor => 0,
             JobRuntime::Bare => 1,
+            JobRuntime::Vivid => 2,
         }
     }
 
@@ -187,7 +191,7 @@ impl JobPlacementConstraints {
                 self.min_cpu_perf_score,
             ));
         }
-        if self.gpu_count > 0 && self.gpu_kind.is_none() {
+        if self.gpu_count > 0 && self.gpu_kind.is_none() && self.gpu_exact_class.is_none() {
             return Err(ConstraintError::GpuCountWithoutKind(self.gpu_count));
         }
         if self.region.is_empty() {
@@ -195,7 +199,7 @@ impl JobPlacementConstraints {
         }
         // Exhaustive validation touchpoint for runtime and tier enums.
         let _runtime_ok = match self.runtime {
-            JobRuntime::Rvisor | JobRuntime::Bare => true,
+            JobRuntime::Rvisor | JobRuntime::Bare | JobRuntime::Vivid => true,
         };
         let _tier_ok = match self.tier {
             JobTier::OnDemand | JobTier::Spot | JobTier::Batch => true,
@@ -621,6 +625,8 @@ pub enum FeasibilityReject {
         required_mib: u64,
         free_mib: u64,
     },
+    /// The job's runtime is one no worker runs yet.
+    UnsupportedRuntime(JobRuntime),
 }
 
 /// Two-ledger capacity tracker for a single worker.
@@ -809,7 +815,7 @@ impl WorkerCapacityLedger {
         let snap = self.snapshot(estimator, now_unix_ms);
 
         if constraints.gpu_count > 0 {
-            if self.profile.gpu_kind != constraints.gpu_kind {
+            if constraints.gpu_kind.is_some() && self.profile.gpu_kind != constraints.gpu_kind {
                 return Err(FeasibilityReject::GpuMismatch);
             }
             if snap.gpu_free < constraints.gpu_count {
@@ -872,9 +878,9 @@ impl WorkerCapacityLedger {
             }
         }
 
-        // Exhaustive match touchpoint on runtime.
         match constraints.runtime {
             JobRuntime::Rvisor | JobRuntime::Bare => Ok(snap),
+            JobRuntime::Vivid => Err(FeasibilityReject::UnsupportedRuntime(constraints.runtime)),
         }
     }
 
@@ -1032,6 +1038,7 @@ impl WorkerOomCore {
         let _runtime_tag = match c.runtime {
             JobRuntime::Rvisor => 0u8,
             JobRuntime::Bare => 1u8,
+            JobRuntime::Vivid => 2u8,
         };
         match c.tier {
             JobTier::OnDemand => excess.saturating_mul(self.config.on_demand_excess_weight),

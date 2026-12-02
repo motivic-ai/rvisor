@@ -799,6 +799,9 @@ impl AmiCatalogFilterHook {
             (None, None) => None,
         };
         let effective_gpu_count = resolved.min_gpu_count.max(ctx.constraints.gpu_count);
+        if effective_gpu_count > 0 && ctx.constraints.gpu_exact_class.is_some() {
+            return Vec::new();
+        }
 
         let effective_min_perf = resolved
             .min_cpu_perf_score

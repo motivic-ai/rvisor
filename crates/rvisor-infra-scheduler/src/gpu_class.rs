@@ -381,4 +381,29 @@ mod tests {
         // - non-GPU requirement always matches
         assert!(GpuClassRequirement::count_only(0).matches_inventory(0, &[]));
     }
+
+    #[test]
+    fn exact_class_requirement_matches_only_identical_class_and_rejects_legacy() {
+        let mut h100_old_driver = h100_whole(4);
+        h100_old_driver.class.driver_version = "570.124.06".into();
+        let mut h100_half_vram = h100_whole(4);
+        h100_half_vram.class.memory_mib = 40_960;
+
+        let target = h100_whole(4).class;
+        let req = GpuClassRequirement::exact(target.clone(), 2);
+        assert!(!req.is_count_only());
+        assert!(!req.require_checkpointable);
+
+        assert!(req.matches_inventory(4, &[h100_whole(2)]));
+        assert!(!req.matches_inventory(4, &[h100_whole(1), h100_whole(1)]));
+        assert!(!req.matches_inventory(4, &[h100_whole(1), h100_mig_1g10gb(7)]));
+        assert!(!req.matches_inventory(4, &[h100_old_driver]));
+        assert!(!req.matches_inventory(4, &[h100_half_vram]));
+        assert!(!req.matches_inventory(4, &[h100_mig_1g10gb(7)]));
+        assert!(!req.matches_inventory(4, &[]));
+
+        let mig_req = GpuClassRequirement::exact(h100_mig_1g10gb(1).class, 4);
+        assert!(mig_req.matches_inventory(1, &[h100_mig_1g10gb(7)]));
+        assert!(!mig_req.matches_inventory(4, &[h100_whole(4)]));
+    }
 }

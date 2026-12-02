@@ -3,7 +3,6 @@
 //! This module contains no KVM types so callers such as the storage swath can
 //! construct piece lists without pulling in platform details.
 
-#[cfg(any(test, target_arch = "x86_64"))]
 use std::fs::File;
 use std::os::fd::BorrowedFd;
 
@@ -110,7 +109,6 @@ pub(crate) fn translate_image_range(
 /// Validates `pieces` against `regions` and `page_size`, checking alignment,
 /// image bounds, non-overlap, and backing file lengths, then splits each piece
 /// across region boundaries.
-#[cfg(any(test, target_arch = "x86_64"))]
 pub(crate) fn plan_ram_pieces<'a>(
     regions: &[(GuestAddress, u64)],
     pieces: &[RamPiece<'a>],

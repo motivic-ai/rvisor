@@ -380,7 +380,7 @@ fn scoped_file_isolates_tenants_and_allows_own_namespace_sessions_and_preauthori
     // Allowed: reading the pre-authorized pool queue without CreateOrOpenObject!
     let mut qstats = BinWriter::new();
     qstats.write_u64(pool_queue);
-    let (hdr, _) = env.call_raw(fd, Opcode::QueueStatsV2, 8, qstats.as_slice());
+    let (hdr, _) = env.call_raw(fd, Opcode::QueueStats, 8, qstats.as_slice());
     assert_eq!(hdr.status, StatusCode::Ok as u16);
 
     // Allowed: a second open fd on the same DataFile shares the sandbox's allowed_objects!
