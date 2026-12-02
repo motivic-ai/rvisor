@@ -44,6 +44,8 @@ pub struct RevisionReplicaStatus {
     pub starting: u32,
     pub ready: u32,
     pub stopping: u32,
+    /// True on scale responses when an active admission hold kept `desired` at `1`.
+    pub admission_held: bool,
 }
 
 impl RevisionReplicaStatus {
@@ -346,7 +348,22 @@ fn parse_replica_status_obj(
         starting: exact_u32(obj, "starting", ctx)?,
         ready: exact_u32(obj, "ready", ctx)?,
         stopping: exact_u32(obj, "stopping", ctx)?,
+        admission_held: opt_bool(obj, "admission_held", ctx)?,
     })
+}
+
+fn opt_bool(
+    obj: &BTreeMap<String, ExactJson>,
+    field: &str,
+    ctx: &str,
+) -> Result<bool, FunctionApiError> {
+    match obj.get(field) {
+        None => Ok(false),
+        Some(ExactJson::Bool(b)) => Ok(*b),
+        Some(_) => Err(FunctionApiError::Transport(format!(
+            "{ctx}.{field} must be a boolean"
+        ))),
+    }
 }
 
 fn exact_u64(
@@ -487,6 +504,7 @@ struct PoolActuatorState {
     last_acked_desired: Option<u32>,
     last_posted_at: Option<Instant>,
     last_post_failed: bool,
+    last_admission_held: bool,
     refused_at: Option<Instant>,
     last_refusal: Option<(u16, String)>,
     last_api_status: Option<PoolApiStatus>,
@@ -511,6 +529,7 @@ pub struct FunctionPoolActuator {
     samples_skipped: u64,
     revisions_retired: u64,
     refusal_logs_emitted: u64,
+    held_logs_emitted: u64,
     last_discovery_error: Option<String>,
 }
 
@@ -530,6 +549,7 @@ impl FunctionPoolActuator {
             samples_skipped: 0,
             revisions_retired: 0,
             refusal_logs_emitted: 0,
+            held_logs_emitted: 0,
             last_discovery_error: None,
         }
     }
@@ -543,6 +563,11 @@ impl FunctionPoolActuator {
     /// Number of distinct refusal log lines emitted across rounds.
     pub fn refusal_logs_emitted(&self) -> u64 {
         self.refusal_logs_emitted
+    }
+
+    /// Number of distinct admission-hold log lines emitted across rounds.
+    pub fn held_logs_emitted(&self) -> u64 {
+        self.held_logs_emitted
     }
 
     /// Build a point-in-time status snapshot for the daemon `/status` endpoint.
@@ -776,6 +801,18 @@ impl FunctionPoolActuator {
                         state.last_post_failed = false;
                         state.refused_at = None;
                         state.last_refusal = None;
+                        if resp.admission_held {
+                            if !state.last_admission_held {
+                                eprintln!(
+                                    "rvisor-infra-autoscaler: function scale held by admission for `{pool_id}`: requested={}, applied={}",
+                                    req.desired_replicas, resp.desired
+                                );
+                                state.last_admission_held = true;
+                                self.held_logs_emitted = self.held_logs_emitted.saturating_add(1);
+                            }
+                        } else {
+                            state.last_admission_held = false;
+                        }
                         round_replicas.insert(pool_id.clone(), resp);
                         state.last_api_status = Some(PoolApiStatus::Ok(200));
                     }
@@ -1073,6 +1110,7 @@ mod tests {
                     starting: 0,
                     ready: req.desired_replicas,
                     stopping: 0,
+                    admission_held: false,
                 }
             } else {
                 RevisionReplicaStatus {
@@ -1081,6 +1119,7 @@ mod tests {
                     starting: req.desired_replicas,
                     ready: 0,
                     stopping: 0,
+                    admission_held: false,
                 }
             };
             self.statuses
@@ -1132,6 +1171,7 @@ mod tests {
                 starting: 0,
                 ready: 0,
                 stopping: 0,
+                ..RevisionReplicaStatus::default()
             },
         );
         let mut queue = FakeQueue::new(t0);
@@ -1208,6 +1248,7 @@ mod tests {
                 starting: 0,
                 ready: 1,
                 stopping: 0,
+                ..RevisionReplicaStatus::default()
             },
         );
 
@@ -1287,6 +1328,7 @@ mod tests {
                 starting: 0,
                 ready: 5,
                 stopping: 0,
+                ..RevisionReplicaStatus::default()
             },
         );
 
@@ -1318,6 +1360,7 @@ mod tests {
                 starting: 0,
                 ready: 2,
                 stopping: 0,
+                ..RevisionReplicaStatus::default()
             },
         );
         api.add_fn(
@@ -1328,6 +1371,7 @@ mod tests {
                 starting: 0,
                 ready: 0,
                 stopping: 0,
+                ..RevisionReplicaStatus::default()
             },
         );
         // Scale to 0 leaves 2 replicas stopping first.
@@ -1339,6 +1383,7 @@ mod tests {
                 starting: 0,
                 ready: 0,
                 stopping: 2,
+                ..RevisionReplicaStatus::default()
             }),
         );
         // First retire attempt gets refused (400), second succeeds.
@@ -1372,6 +1417,7 @@ mod tests {
                 starting: 0,
                 ready: 0,
                 stopping: 0,
+                ..RevisionReplicaStatus::default()
             },
         );
 
@@ -1421,6 +1467,7 @@ mod tests {
                 starting: 0,
                 ready: 0,
                 stopping: 0,
+                ..RevisionReplicaStatus::default()
             },
         );
         // Same 409 twice, then a distinct 403, then 200.
@@ -1526,6 +1573,7 @@ mod tests {
                 starting: 0,
                 ready: 0,
                 stopping: 0,
+                ..RevisionReplicaStatus::default()
             },
         );
         api.add_fn(
@@ -1536,6 +1584,7 @@ mod tests {
                 starting: 0,
                 ready: 0,
                 stopping: 0,
+                ..RevisionReplicaStatus::default()
             },
         );
         // Transient failures: 503, 429, transport error, then success.
@@ -1658,6 +1707,7 @@ mod tests {
                 starting: 0,
                 ready: 0,
                 stopping: 0,
+                ..RevisionReplicaStatus::default()
             },
         );
         api.add_fn(
@@ -1668,6 +1718,7 @@ mod tests {
                 starting: 0,
                 ready: 0,
                 stopping: 0,
+                ..RevisionReplicaStatus::default()
             },
         );
 
@@ -1723,6 +1774,7 @@ mod tests {
                 starting: 0,
                 ready: 0,
                 stopping: 0,
+                ..RevisionReplicaStatus::default()
             },
         );
         api.add_fn(
@@ -1733,6 +1785,7 @@ mod tests {
                 starting: 0,
                 ready: 0,
                 stopping: 0,
+                ..RevisionReplicaStatus::default()
             },
         );
         api.add_fn(
@@ -1743,6 +1796,7 @@ mod tests {
                 starting: 0,
                 ready: 0,
                 stopping: 0,
+                ..RevisionReplicaStatus::default()
             },
         );
         api.status_errors.insert((7, "serr".to_owned()));
@@ -1803,6 +1857,7 @@ mod tests {
                 starting: 0,
                 ready: 0,
                 stopping: 0,
+                ..RevisionReplicaStatus::default()
             },
         );
 
@@ -1949,6 +2004,7 @@ mod tests {
                     starting: 0,
                     ready: 0,
                     stopping: 0,
+                    ..RevisionReplicaStatus::default()
                 },
             );
             queue.set(qid, queued, 0);
@@ -2132,5 +2188,98 @@ mod tests {
             assert_eq!(report.revisions_retired, 1);
             assert_eq!(api.inner.retire_calls.len(), 1);
         }
+    }
+
+    #[test]
+    fn admission_held_scale_response_parsed_and_logged_once_per_hold() {
+        // Parser accepts admission_held true/false and tolerates its absence.
+        let held = parse_scale_response(
+            br#"{"revision":1,"desired":1,"starting":1,"ready":0,"stopping":0,"admission_held":true}"#,
+        )
+        .unwrap();
+        assert!(held.admission_held);
+        assert_eq!(held.desired, 1);
+
+        let not_held = parse_scale_response(
+            br#"{"revision":1,"desired":0,"starting":0,"ready":0,"stopping":0,"admission_held":false}"#,
+        )
+        .unwrap();
+        assert!(!not_held.admission_held);
+
+        let omitted = parse_scale_response(
+            br#"{"revision":1,"desired":1,"starting":0,"ready":1,"stopping":0}"#,
+        )
+        .unwrap();
+        assert!(!omitted.admission_held);
+
+        // Actuator logs a held decision once across consecutive held rounds, then logs again if a
+        // later hold episode starts after the first clears.
+        let t0 = Instant::now();
+        let mut api = FakeApi::default();
+        let func = make_fn(10, "admit-hold", 1, true, 950);
+        let pool_id = func.pool_id();
+        api.add_fn(
+            func,
+            RevisionReplicaStatus {
+                revision: 1,
+                desired: 1,
+                starting: 1,
+                ready: 0,
+                stopping: 0,
+                admission_held: false,
+            },
+        );
+        let held_resp = RevisionReplicaStatus {
+            revision: 1,
+            desired: 1,
+            starting: 1,
+            ready: 0,
+            stopping: 0,
+            admission_held: true,
+        };
+        let cleared_resp = RevisionReplicaStatus {
+            revision: 1,
+            desired: 0,
+            starting: 0,
+            ready: 0,
+            stopping: 0,
+            admission_held: false,
+        };
+        api.push_scale_outcome(&pool_id, Ok(held_resp));
+        api.push_scale_outcome(&pool_id, Ok(held_resp));
+        api.push_scale_outcome(&pool_id, Ok(cleared_resp));
+        api.push_scale_outcome(&pool_id, Ok(held_resp));
+
+        let mut queue = FakeQueue::new(t0);
+        queue.set(950, 0, 0);
+
+        let mut actuator = FunctionPoolActuator::new(false);
+        let mut fleet = FleetSignals::new(1_000);
+
+        // Round 1: held -> logged once.
+        let r1 = actuator.run_round(&mut api, &mut queue, t0, 1_000, &mut fleet, || false);
+        assert_eq!(r1.posts_sent, 1);
+        assert_eq!(actuator.held_logs_emitted(), 1);
+
+        // Round 2: still held -> NOT logged again.
+        let t1 = t0 + Duration::from_secs(1);
+        queue.now = t1;
+        let r2 = actuator.run_round(&mut api, &mut queue, t1, 2_000, &mut fleet, || false);
+        assert_eq!(r2.posts_sent, 1);
+        assert_eq!(actuator.held_logs_emitted(), 1);
+
+        // Round 3: hold expired -> cleared, no held log.
+        let t2 = t0 + Duration::from_secs(2);
+        queue.now = t2;
+        let r3 = actuator.run_round(&mut api, &mut queue, t2, 3_000, &mut fleet, || false);
+        assert_eq!(r3.posts_sent, 1);
+        assert_eq!(actuator.held_logs_emitted(), 1);
+
+        // Round 4 (after refresh): new hold episode -> logged once more.
+        let t3 = t2 + DEFAULT_FUNCTION_REFRESH_INTERVAL;
+        queue.now = t3;
+        let r4 = actuator.run_round(&mut api, &mut queue, t3, 13_000, &mut fleet, || false);
+        assert_eq!(r4.posts_sent, 1);
+        assert_eq!(actuator.held_logs_emitted(), 2);
     }
 }
