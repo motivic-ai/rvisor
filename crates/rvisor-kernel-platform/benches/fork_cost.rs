@@ -71,9 +71,7 @@ mod bench {
     const CODE_VA: u64 = 0x40_0000;
     const STACK_TOP: u64 = 0x7eff_ff00_0000;
     const SUBPROCESS_TIMEOUT: Duration = Duration::from_secs(120);
-    #[cfg(target_arch = "x86_64")]
     const POOL_TARGETS: [usize; 4] = [0, 1, 2, 4];
-    #[cfg(target_arch = "x86_64")]
     const PAUSE_BETWEEN_CYCLES: Duration = Duration::from_millis(5);
 
     const RUSAGE_SELF: i32 = 0;
@@ -290,7 +288,6 @@ mod bench {
         );
     }
 
-    #[cfg(target_arch = "x86_64")]
     fn print_idle_pooled_stub_memory() {
         let plat =
             SeccompTrapPlatform::with_config(SeccompTrapConfig::default().with_stub_pool_size(1))
@@ -307,7 +304,7 @@ mod bench {
             );
             std::thread::sleep(Duration::from_millis(1));
         };
-        // Give pipelined slot 0 a moment to finish booting and park in FUTEX_WAIT.
+        // Give the freshly booted stub a moment to finish settling in FUTEX_WAIT.
         std::thread::sleep(Duration::from_millis(20));
         let path = format!("/proc/{pid}/smaps_rollup");
         println!("=== Idle pooled stub memory ({path}) ===");
@@ -351,56 +348,34 @@ mod bench {
         }
         let ids: Vec<RegionId> = regions.iter().map(|r| r.id).collect();
 
-        #[cfg(target_arch = "x86_64")]
         print_idle_pooled_stub_memory();
 
         println!("=== Part 1: address-space life cycle per backend, one phase per row ===");
         println!("load average at start: {}", loadavg());
-        #[cfg(target_arch = "x86_64")]
-        {
-            for (pattern_label, pause) in [
-                ("back-to-back (no pause)", Duration::ZERO),
-                (
-                    "paused (5ms between cycles, outside timed window, long enough for refill)",
-                    PAUSE_BETWEEN_CYCLES,
-                ),
+        for (pattern_label, pause) in [
+            ("back-to-back (no pause)", Duration::ZERO),
+            (
+                "paused (5ms between cycles, outside timed window, long enough for refill)",
+                PAUSE_BETWEEN_CYCLES,
+            ),
+        ] {
+            println!("-- Pattern: {pattern_label} --");
+            for (spin_label, base_cfg) in [
+                ("spin_ns=50us", SeccompTrapConfig::default()),
+                ("spin_ns=0", SeccompTrapConfig::pure_futex()),
             ] {
-                println!("-- Pattern: {pattern_label} --");
-                for (spin_label, base_cfg) in [
-                    ("spin_ns=50us", SeccompTrapConfig::default()),
-                    ("spin_ns=0", SeccompTrapConfig::pure_futex()),
-                ] {
-                    for target in POOL_TARGETS {
-                        let cfg = base_cfg.with_stub_pool_size(target);
-                        let systrap =
-                            SeccompTrapPlatform::with_config(cfg).expect("SeccompTrapPlatform");
-                        if target > 0 && !pause.is_zero() {
-                            // Let initial pool fill before warmup when measuring paused steady state.
-                            std::thread::sleep(Duration::from_millis(10));
-                        }
-                        let label = format!("SeccompTrapPlatform ({spin_label}, pool={target})");
-                        bench_platform(&label, &systrap, &ids, iters, pause);
-                        drop(systrap);
+                for target in POOL_TARGETS {
+                    let cfg = base_cfg.with_stub_pool_size(target);
+                    let systrap =
+                        SeccompTrapPlatform::with_config(cfg).expect("SeccompTrapPlatform");
+                    if target > 0 && !pause.is_zero() {
+                        // Let initial pool fill before warmup when measuring paused steady state.
+                        std::thread::sleep(Duration::from_millis(10));
                     }
+                    let label = format!("SeccompTrapPlatform ({spin_label}, pool={target})");
+                    bench_platform(&label, &systrap, &ids, iters, pause);
+                    drop(systrap);
                 }
-            }
-        }
-        #[cfg(target_arch = "aarch64")]
-        {
-            for (label, config) in [
-                (
-                    "SeccompTrapPlatform (spin_ns=50us)",
-                    SeccompTrapConfig::default(),
-                ),
-                (
-                    "SeccompTrapPlatform (spin_ns=0)",
-                    SeccompTrapConfig::pure_futex(),
-                ),
-            ] {
-                let systrap =
-                    SeccompTrapPlatform::with_config(config).expect("SeccompTrapPlatform");
-                bench_platform(label, &systrap, &ids, iters, Duration::ZERO);
-                drop(systrap);
             }
         }
         let ptrace = PtracePlatform::new().expect("PtracePlatform::new");
@@ -569,7 +544,6 @@ mod bench {
         }
         if let Some(warden) = warden {
             for &backend in WARDEN_BACKENDS {
-                #[cfg(target_arch = "x86_64")]
                 if backend == "systrap" {
                     for target in POOL_TARGETS {
                         let warden = warden.to_owned();

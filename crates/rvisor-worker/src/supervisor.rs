@@ -9,7 +9,7 @@ use std::os::unix::net::UnixStream;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -40,7 +40,7 @@ const RENEW_WRITE_TIMEOUT: Duration = Duration::from_millis(100);
 const RESIZE_WRITE_TIMEOUT: Duration = Duration::from_millis(100);
 const REATTACH_PROBE_TIMEOUT: Duration = Duration::from_millis(500);
 const EXITED_FOLLOWUP_TIMEOUT: Duration = Duration::from_millis(200);
-const EXIT_JOURNAL_GRACE_WAIT: Duration = Duration::from_millis(200);
+pub(crate) const EXIT_JOURNAL_GRACE_WAIT: Duration = Duration::from_millis(200);
 const EXIT_JOURNAL_POLL_STEP: Duration = Duration::from_millis(10);
 const MONITOR_IDLE_POLL: Duration = Duration::from_millis(25);
 const MONITOR_TERMINATING_POLL: Duration = Duration::from_millis(20);
@@ -108,6 +108,7 @@ pub struct SandboxControl {
     /// or `0` when none is pending. Written lock-free from the console thread and flushed
     /// on the sandbox's own supervisor thread once the warden session negotiates >= v3.
     pending_resize: AtomicU32,
+    in_flight_execs: AtomicUsize,
 }
 
 impl Default for SandboxControl {
@@ -132,6 +133,7 @@ impl SandboxControl {
             ready: AtomicBool::new(false),
             next_corr_id: AtomicU64::new(10),
             pending_resize: AtomicU32::new(0),
+            in_flight_execs: AtomicUsize::new(0),
         }
     }
 
@@ -153,6 +155,7 @@ impl SandboxControl {
             ready: AtomicBool::new(false),
             next_corr_id: AtomicU64::new(10),
             pending_resize: AtomicU32::new(0),
+            in_flight_execs: AtomicUsize::new(0),
         }
     }
 
@@ -455,6 +458,14 @@ impl SandboxControl {
             .wait_timeout_while(guard, timeout, |g| g.exit_reason.is_none())
             .unwrap_or_else(|e| e.into_inner());
         guard.exit_reason
+    }
+
+    pub(crate) fn can_exec(&self) -> bool {
+        self.ready.load(Ordering::Acquire) && self.is_alive()
+    }
+
+    pub(crate) fn in_flight_execs(&self) -> &AtomicUsize {
+        &self.in_flight_execs
     }
 
     /// Record that the warden reported (or was re-attached in) `Running`.
@@ -839,9 +850,11 @@ pub fn spawn_reattached_supervisor(
     reattached: ReattachedWarden,
 ) -> io::Result<thread::JoinHandle<()>> {
     let job_id = reattached.record.job_id;
+    let attempt = reattached.record.attempt;
     let control = Arc::clone(&reattached.control);
     let shared_rollback = Arc::clone(&shared);
     let name = format!("reattach-{}-{}", job_id.shard, job_id.sequence);
+    shared.register_reattached_job_series(&reattached.record);
     match thread::Builder::new().name(name).spawn(move || {
         monitor_warden_until_exit(
             shared,
@@ -856,6 +869,7 @@ pub fn spawn_reattached_supervisor(
         Err(err) => {
             control.mark_closed();
             shared_rollback.rollback_reattached_in_memory(job_id);
+            shared_rollback.discard_job_series(job_id, attempt);
             Err(err)
         }
     }
@@ -1015,6 +1029,7 @@ fn run_fresh_supervisor(shared: Arc<WorkerShared>, mut spec: FreshLaunchSpec) {
                     let _ = fs::remove_file(net::nic_socket_path(&spec.socket_path));
                     let _ = fs::remove_file(&spec.exit_journal_path);
                     if after_spawn_ran {
+                        shared.discard_job_series(spec.item.job_id, spec.item.attempt);
                         shared.run_on_exit_committed_hooks(
                             spec.item.job_id,
                             spec.item.attempt.0,

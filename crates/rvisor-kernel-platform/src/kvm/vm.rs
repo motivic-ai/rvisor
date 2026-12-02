@@ -14,10 +14,11 @@ use super::dirty_ring::DIRTY_RING_PREFERRED_BYTES;
 use super::guest_ram::{GuestRam, RamMapping};
 use super::sys::{
     EACCES, EINVAL, ENODEV, ENOENT, ENOSYS, ENXIO, EPERM, KVM_API_VERSION, KVM_CAP_DIRTY_LOG_RING,
-    KVM_CAP_DIRTY_LOG_RING_ACQ_REL, KVM_CHECK_EXTENSION, KVM_CREATE_VCPU, KVM_CREATE_VM,
-    KVM_ENABLE_CAP, KVM_GET_API_VERSION, KVM_GET_VCPU_MMAP_SIZE, KVM_IOEVENTFD, KVM_IRQFD,
-    KVM_MEM_LOG_DIRTY_PAGES, KVM_MEM_READONLY, KVM_RUN_MIN_MMAP_SIZE, KVM_RUN_OFF_EXIT_REASON,
-    KVM_RUN_OFF_IMMEDIATE_EXIT, KVM_SET_USER_MEMORY_REGION, KvmEnableCap, KvmIoeventfd, KvmIrqfd,
+    KVM_CAP_DIRTY_LOG_RING_ACQ_REL, KVM_CAP_DIRTY_LOG_RING_WITH_BITMAP, KVM_CHECK_EXTENSION,
+    KVM_CREATE_VCPU, KVM_CREATE_VM, KVM_ENABLE_CAP, KVM_GET_API_VERSION, KVM_GET_DIRTY_LOG,
+    KVM_GET_VCPU_MMAP_SIZE, KVM_IOEVENTFD, KVM_IRQFD, KVM_MEM_LOG_DIRTY_PAGES, KVM_MEM_READONLY,
+    KVM_RUN_MIN_MMAP_SIZE, KVM_RUN_OFF_EXIT_REASON, KVM_RUN_OFF_IMMEDIATE_EXIT,
+    KVM_SET_USER_MEMORY_REGION, KvmDirtyLog, KvmEnableCap, KvmIoeventfd, KvmIrqfd,
     KvmUserspaceMemoryRegion, MAP_FAILED, MAP_SHARED, PROT_READ, PROT_WRITE,
     errno_to_platform_error, kvm_ioctl, last_errno, mmap, reset_dirty_rings, unmap_ram,
 };
@@ -59,6 +60,7 @@ pub(super) struct RamSlotsState {
     pub(super) slots: HashMap<u32, RamSlotEntry>,
     pub(super) tracking: DirtyTrackingState,
     pub(super) pending_reset: usize,
+    pub(super) dirty_ring_with_bitmap: bool,
 }
 
 pub(super) type RamSlots = Arc<Mutex<RamSlotsState>>;
@@ -296,6 +298,40 @@ impl Vm {
         reset_dirty_rings(self.fd.as_raw_fd()).map_err(errno_to_platform_error)
     }
 
+    pub(super) fn get_slot_dirty_log(
+        &self,
+        slot: u32,
+        entry: &RamSlotEntry,
+        buf: &mut Vec<u64>,
+        on_page: &mut dyn FnMut(u64),
+    ) -> Result<(), PlatformError> {
+        let page_size = crate::sys::host_page_size() as u64;
+        let num_pages = usize::try_from(entry.mapping.len() / page_size)
+            .map_err(|_| PlatformError::InvalidArgument)?;
+        if num_pages == 0 {
+            return Ok(());
+        }
+        let words = num_pages.div_ceil(64);
+        buf.clear();
+        buf.resize(words, 0);
+        // The kernel writes one bit per page of the slot, rounded up to whole
+        // 64-bit words: exactly `buf`. The caller holds the slot table lock, so
+        // `entry` is the slot KVM has.
+        let log = KvmDirtyLog {
+            slot,
+            padding1: 0,
+            dirty_bitmap: buf.as_mut_ptr().cast::<u8>(),
+        };
+        kvm_ioctl(
+            self.fd.as_raw_fd(),
+            KVM_GET_DIRTY_LOG,
+            (&raw const log) as c_long,
+        )
+        .map_err(errno_to_platform_error)?;
+        decode_dirty_bitmap(num_pages, buf, on_page);
+        Ok(())
+    }
+
     /// Enables VM capability `cap` via `KVM_ENABLE_CAP`.
     #[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
     pub(super) fn enable_cap(&self, cap: u32, args: [u64; 4]) -> Result<(), PlatformError> {
@@ -311,6 +347,20 @@ impl Vm {
             (&raw const req) as c_long,
         )
         .map_err(errno_to_platform_error)?;
+        Ok(())
+    }
+
+    /// Enables `KVM_CAP_DIRTY_LOG_RING_WITH_BITMAP` so tracked writable slots
+    /// keep a backup bitmap alongside the dirty ring and `Machine::take_dirty`
+    /// drains it via `KVM_GET_DIRTY_LOG`.
+    #[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
+    pub(super) fn enable_dirty_ring_with_bitmap(&self) -> Result<(), PlatformError> {
+        if self.check_extension(KVM_CAP_DIRTY_LOG_RING_WITH_BITMAP) <= 0 {
+            return Err(PlatformError::Unsupported);
+        }
+        let mut state = self.lock_ram_slots();
+        self.enable_cap(KVM_CAP_DIRTY_LOG_RING_WITH_BITMAP as u32, [0; 4])?;
+        state.dirty_ring_with_bitmap = true;
         Ok(())
     }
 
@@ -422,9 +472,55 @@ impl RunPage {
     }
 }
 
+fn decode_dirty_bitmap(num_pages: usize, bitmap: &[u64], mut on_page: impl FnMut(u64)) {
+    for (word_idx, &word) in bitmap.iter().enumerate() {
+        if word == 0 {
+            continue;
+        }
+        let base_page = word_idx * 64;
+        if base_page >= num_pages {
+            break;
+        }
+        let limit = (num_pages - base_page).min(64);
+        let mut bits = if limit == 64 {
+            word
+        } else {
+            word & ((1u64 << limit) - 1)
+        };
+        while bits != 0 {
+            let bit = bits.trailing_zeros() as usize;
+            on_page((base_page + bit) as u64);
+            bits &= bits - 1;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn decode_dirty_bitmap_handles_boundaries_and_masks_trailing_bits() {
+        let decode = |num_pages: usize, bitmap: &[u64]| {
+            let mut pages = Vec::new();
+            decode_dirty_bitmap(num_pages, bitmap, |p| pages.push(p));
+            pages
+        };
+
+        assert_eq!(decode(0, &[u64::MAX]), Vec::<u64>::new());
+        assert_eq!(decode(1, &[0]), Vec::<u64>::new());
+        assert_eq!(decode(1, &[u64::MAX]), vec![0]);
+        assert_eq!(decode(5, &[0b1111_0101]), vec![0, 2, 4]);
+        assert_eq!(
+            decode(64, &[(1u64 << 0) | (1u64 << 63), u64::MAX]),
+            vec![0, 63]
+        );
+        assert_eq!(decode(65, &[(1u64 << 16), 0b111]), vec![16, 64]);
+        assert_eq!(
+            decode(130, &[0, (1u64 << 0) | (1u64 << 63), u64::MAX]),
+            vec![64, 127, 128, 129]
+        );
+    }
 
     #[test]
     fn run_page_map_rejects_invalid_sizes() {

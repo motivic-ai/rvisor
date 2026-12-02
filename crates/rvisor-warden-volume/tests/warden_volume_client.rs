@@ -16,7 +16,7 @@
 //! - Sparse holes, partial-extent read-modify-write, and truncation
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -33,6 +33,7 @@ use rvisor_warden_volume::{
     RecallOutcome, RecallReason, RingVolumePeer, RingVolumeTransport, SessionId,
     SharedMmapRecallPolicy, SharedVolumeMount, VolumeClientError, VolumeFsyncMode, VolumeId,
     VolumeMountSnapshot, VolumeRequest, VolumeRequestEnvelope, VolumeResponse, VolumeTransport,
+    wire_code,
 };
 
 // ---------------------------------------------------------------------------
@@ -134,6 +135,7 @@ struct ServerInode {
 struct ServerFileLease {
     mode: LeaseMode,
     epoch: LeaseEpoch,
+    recall_pending: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -143,11 +145,15 @@ struct ServerDirLease {
     ino_start: InodeId,
     ino_end: InodeId,
     nested_dirs: BTreeSet<InodeId>,
+    recall_pending: bool,
 }
 
 #[derive(Clone, Debug)]
 struct ServerSession {
     job_id: JobId,
+    /// Per-session idempotency cache `seq -> VolumeResponse` (fresh empty table on every
+    /// `OpenSession`, matching `rvisor-infra-volume/src/service.rs:3242`).
+    applied_seqs: HashMap<u64, VolumeResponse>,
 }
 
 struct MockVolumeState {
@@ -158,11 +164,10 @@ struct MockVolumeState {
     next_lease_epoch: LeaseEpoch,
     sessions: HashMap<SessionId, ServerSession>,
     active_job_epoch: HashMap<JobId, (PlacementEpoch, SessionId)>,
-    /// Per-job idempotency cache `(job_id, seq) -> VolumeResponse` (survives session reopen!).
-    applied_seqs: HashMap<(JobId, u64), VolumeResponse>,
     inodes: HashMap<InodeId, ServerInode>,
     file_leases: HashMap<InodeId, HashMap<JobId, ServerFileLease>>,
     dir_leases: HashMap<InodeId, ServerDirLease>,
+    dir_lease_owner_by_inode: HashMap<InodeId, InodeId>,
     recalls: HashMap<JobId, VecDeque<RecallNotice>>,
     rpc_log: Vec<RecordedRpc>,
     /// Fault injection: return `Disconnected` BEFORE applying the next `n` non-OpenSession RPCs.
@@ -205,10 +210,10 @@ impl MockVolumeState {
             next_lease_epoch: 1,
             sessions: HashMap::new(),
             active_job_epoch: HashMap::new(),
-            applied_seqs: HashMap::new(),
             inodes,
             file_leases: HashMap::new(),
             dir_leases: HashMap::new(),
+            dir_lease_owner_by_inode: HashMap::new(),
             recalls: HashMap::new(),
             rpc_log: Vec::new(),
             disconnect_before_apply: 0,
@@ -247,6 +252,44 @@ impl MockVolumeState {
             },
         );
         (off, new_ver)
+    }
+
+    fn remove_dir_lease(&mut self, dir_inode: InodeId) {
+        if let Some(dl) = self.dir_leases.remove(&dir_inode) {
+            self.dir_lease_owner_by_inode.remove(&dir_inode);
+            for nested in dl.nested_dirs {
+                self.dir_lease_owner_by_inode.remove(&nested);
+            }
+        }
+    }
+
+    fn conflicting_dir_lease(&self, dir_inode: InodeId, caller: JobId) -> Option<(InodeId, JobId)> {
+        let &root_dir = self.dir_lease_owner_by_inode.get(&dir_inode)?;
+        let dl = self.dir_leases.get(&root_dir)?;
+        if dl.job_id != caller {
+            Some((root_dir, dl.job_id))
+        } else {
+            None
+        }
+    }
+
+    fn issue_dir_recall(&mut self, root_dir: InodeId, reason: RecallReason) {
+        if let Some(dl) = self.dir_leases.get_mut(&root_dir)
+            && !dl.recall_pending
+        {
+            dl.recall_pending = true;
+            let holder = dl.job_id;
+            let epoch = dl.epoch;
+            self.recalls
+                .entry(holder)
+                .or_default()
+                .push_back(RecallNotice::DirRecall {
+                    volume_id: self.volume_id,
+                    dir_inode: root_dir,
+                    epoch,
+                    reason,
+                });
+        }
     }
 }
 
@@ -295,14 +338,123 @@ impl MockVolumeServer {
         }
     }
 
-    fn queue_recall(&self, job_id: JobId, notice: RecallNotice) {
+    fn force_revoke_dir_lease(&self, dir_inode: InodeId) {
+        self.state.lock().unwrap().remove_dir_lease(dir_inode);
+    }
+
+    fn dir_lease_owner(&self, dir_inode: InodeId) -> Option<InodeId> {
         self.state
             .lock()
             .unwrap()
-            .recalls
-            .entry(job_id)
-            .or_default()
-            .push_back(notice);
+            .dir_lease_owner_by_inode
+            .get(&dir_inode)
+            .copied()
+    }
+
+    fn file_lease_epoch(&self, inode: InodeId, job_id: JobId) -> Option<LeaseEpoch> {
+        self.state
+            .lock()
+            .unwrap()
+            .file_leases
+            .get(&inode)
+            .and_then(|m| m.get(&job_id))
+            .map(|l| l.epoch)
+    }
+
+    fn dir_lease_epoch(&self, dir_inode: InodeId, job_id: JobId) -> Option<DirLeaseEpoch> {
+        self.state
+            .lock()
+            .unwrap()
+            .dir_leases
+            .get(&dir_inode)
+            .filter(|dl| dl.job_id == job_id)
+            .map(|dl| dl.epoch)
+    }
+
+    fn lookup_child(&self, parent: InodeId, name: &str) -> Option<InodeId> {
+        self.state
+            .lock()
+            .unwrap()
+            .inodes
+            .get(&parent)
+            .and_then(|p| p.children.get(name).copied())
+    }
+
+    fn has_file_lease(&self, inode: InodeId, job_id: JobId) -> bool {
+        self.state
+            .lock()
+            .unwrap()
+            .file_leases
+            .get(&inode)
+            .is_some_and(|m| m.contains_key(&job_id))
+    }
+
+    fn has_dir_lease(&self, dir_inode: InodeId, job_id: JobId) -> bool {
+        self.state
+            .lock()
+            .unwrap()
+            .dir_leases
+            .get(&dir_inode)
+            .is_some_and(|dl| dl.job_id == job_id)
+    }
+
+    fn all_file_leases_for_job(&self, job_id: JobId) -> BTreeMap<InodeId, (LeaseMode, LeaseEpoch)> {
+        let st = self.state.lock().unwrap();
+        let mut out = BTreeMap::new();
+        for (&inode, holders) in &st.file_leases {
+            if let Some(l) = holders.get(&job_id) {
+                out.insert(inode, (l.mode, l.epoch));
+            }
+        }
+        out
+    }
+
+    fn all_dir_leases_for_job(&self, job_id: JobId) -> BTreeMap<InodeId, DirLeaseEpoch> {
+        let st = self.state.lock().unwrap();
+        let mut out = BTreeMap::new();
+        for (&dir_inode, dl) in &st.dir_leases {
+            if dl.job_id == job_id {
+                out.insert(dir_inode, dl.epoch);
+            }
+        }
+        out
+    }
+
+    fn count_poll_recalls_for_job(&self, job_id: JobId) -> usize {
+        self.state
+            .lock()
+            .unwrap()
+            .rpc_log
+            .iter()
+            .filter(|r| matches!(r.request, VolumeRequest::PollRecalls { job_id: j, .. } if j == job_id))
+            .count()
+    }
+
+    fn queue_recall(&self, job_id: JobId, notice: RecallNotice) {
+        let mut st = self.state.lock().unwrap();
+        match notice {
+            RecallNotice::FileRecall { inode, epoch, .. } => {
+                if let Some(l) = st
+                    .file_leases
+                    .get_mut(&inode)
+                    .and_then(|m| m.get_mut(&job_id))
+                    && l.epoch == epoch
+                {
+                    l.recall_pending = true;
+                }
+            }
+            RecallNotice::DirRecall {
+                dir_inode, epoch, ..
+            } => {
+                if let Some(dl) = st.dir_leases.get_mut(&dir_inode)
+                    && dl.job_id == job_id
+                    && dl.epoch == epoch
+                {
+                    dl.recall_pending = true;
+                }
+            }
+        }
+        st.recalls.entry(job_id).or_default().push_back(notice);
     }
 
     fn server_locks(&self, inode: InodeId) -> Vec<ByteRangeLock> {
@@ -365,18 +517,24 @@ impl MockVolumeServer {
 
             let sid = st.next_session_id;
             st.next_session_id += 1;
-            st.sessions.insert(sid, ServerSession { job_id });
+            st.sessions.insert(
+                sid,
+                ServerSession {
+                    job_id,
+                    applied_seqs: HashMap::new(),
+                },
+            );
             st.active_job_epoch.insert(job_id, (placement_epoch, sid));
 
             let mut revoked_leases = Vec::new();
             for lease in held_leases {
                 match lease {
-                    HeldLease::File { inode, epoch, .. } => {
+                    HeldLease::File { inode, mode, epoch } => {
                         let valid = st
                             .file_leases
                             .get(&inode)
                             .and_then(|m| m.get(&job_id))
-                            .is_some_and(|l| l.epoch == epoch);
+                            .is_some_and(|l| l.mode == mode && l.epoch == epoch);
                         if !valid {
                             revoked_leases.push(lease);
                         }
@@ -411,13 +569,13 @@ impl MockVolumeServer {
         let session = st
             .sessions
             .get(&env.session_id)
-            .cloned()
             .ok_or(VolumeClientError::StaleSession(env.session_id))?;
         let job_id = session.job_id;
 
-        // Idempotent sequence replay deduplication (survives session reopen!).
+        // Per-session idempotent sequence replay deduplication (matches service.rs:2220-2225,
+        // 3242: a reopened session starts with an empty applied_seqs table).
         if env.seq > 0
-            && let Some(cached) = st.applied_seqs.get(&(job_id, env.seq)).cloned()
+            && let Some(cached) = session.applied_seqs.get(&env.seq).cloned()
         {
             return Ok(cached);
         }
@@ -425,8 +583,14 @@ impl MockVolumeServer {
         let res = Self::dispatch_locked(&mut st, job_id, env.request);
         if let Ok(ref resp) = res
             && env.seq > 0
+            && !matches!(
+                resp,
+                VolumeResponse::LeasePendingRecall { .. }
+                    | VolumeResponse::DirLeasePendingRecall { .. }
+            )
+            && let Some(sess) = st.sessions.get_mut(&env.session_id)
         {
-            st.applied_seqs.insert((job_id, env.seq), resp.clone());
+            sess.applied_seqs.insert(env.seq, resp.clone());
         }
 
         // Fault injection AFTER applying request (proves exactly-once replay!).
@@ -448,6 +612,13 @@ impl MockVolumeServer {
         match req {
             VolumeRequest::OpenSession { .. } => unreachable!(),
             VolumeRequest::Lookup { parent, name } => {
+                if let Some((root_dir, holder)) = st.conflicting_dir_lease(parent, job_id) {
+                    st.issue_dir_recall(root_dir, RecallReason::DirLookup);
+                    return Err(VolumeClientError::DirLeasePendingRecall {
+                        dir_inode: root_dir,
+                        holder_job_id: holder,
+                    });
+                }
                 let p = st
                     .inodes
                     .get(&parent)
@@ -460,6 +631,13 @@ impl MockVolumeServer {
                 Ok(VolumeResponse::Attr { attr })
             }
             VolumeRequest::Readdir { dir } => {
+                if let Some((root_dir, holder)) = st.conflicting_dir_lease(dir, job_id) {
+                    st.issue_dir_recall(root_dir, RecallReason::DirLookup);
+                    return Err(VolumeClientError::DirLeasePendingRecall {
+                        dir_inode: root_dir,
+                        holder_job_id: holder,
+                    });
+                }
                 let d = st
                     .inodes
                     .get(&dir)
@@ -572,6 +750,13 @@ impl MockVolumeServer {
                 uid,
                 gid,
             } => {
+                if let Some((root_dir, holder)) = st.conflicting_dir_lease(parent, job_id) {
+                    st.issue_dir_recall(root_dir, RecallReason::DirMutation);
+                    return Err(VolumeClientError::DirLeasePendingRecall {
+                        dir_inode: root_dir,
+                        holder_job_id: holder,
+                    });
+                }
                 let p = st
                     .inodes
                     .get(&parent)
@@ -641,6 +826,42 @@ impl MockVolumeServer {
                 new_parent,
                 new_name,
             } => {
+                let mut conflicts = Vec::new();
+                for cand in [old_parent, new_parent] {
+                    if let Some(c) = st.conflicting_dir_lease(cand, job_id)
+                        && !conflicts.contains(&c)
+                    {
+                        conflicts.push(c);
+                    }
+                }
+                if let Some(&src_ino) = st
+                    .inodes
+                    .get(&old_parent)
+                    .and_then(|p| p.children.get(&old_name))
+                    && let Some(c) = st.conflicting_dir_lease(src_ino, job_id)
+                    && !conflicts.contains(&c)
+                {
+                    conflicts.push(c);
+                }
+                if let Some(&dst_ino) = st
+                    .inodes
+                    .get(&new_parent)
+                    .and_then(|p| p.children.get(&new_name))
+                    && let Some(c) = st.conflicting_dir_lease(dst_ino, job_id)
+                    && !conflicts.contains(&c)
+                {
+                    conflicts.push(c);
+                }
+                if !conflicts.is_empty() {
+                    let first = conflicts[0];
+                    for (root_dir, _) in conflicts {
+                        st.issue_dir_recall(root_dir, RecallReason::RenameConflict);
+                    }
+                    return Err(VolumeClientError::DirLeasePendingRecall {
+                        dir_inode: first.0,
+                        holder_job_id: first.1,
+                    });
+                }
                 let moved_ino = *st
                     .inodes
                     .get(&old_parent)
@@ -707,32 +928,62 @@ impl MockVolumeServer {
                 if !st.inodes.contains_key(&inode) {
                     return Err(VolumeClientError::NotFound(format!("inode {inode}")));
                 }
-                if let Some(holders) = st.file_leases.get(&inode) {
-                    for (&other_job, other_lease) in holders {
+                let mut conflict: Option<(JobId, LeaseEpoch, bool)> = None;
+                if let Some(holders) = st.file_leases.get_mut(&inode) {
+                    for (&other_job, other_lease) in holders.iter_mut() {
                         if other_job != job_id
                             && (mode == LeaseMode::Exclusive
                                 || other_lease.mode == LeaseMode::Exclusive)
                         {
-                            st.recalls.entry(other_job).or_default().push_back(
-                                RecallNotice::FileRecall {
-                                    volume_id: st.volume_id,
-                                    inode,
-                                    epoch: other_lease.epoch,
-                                    reason: RecallReason::ExclusiveConflict,
-                                },
-                            );
-                            return Ok(VolumeResponse::LeasePendingRecall {
-                                holder_job_id: other_job,
-                            });
+                            let should_issue = !other_lease.recall_pending;
+                            other_lease.recall_pending = true;
+                            conflict = Some((other_job, other_lease.epoch, should_issue));
+                            break;
                         }
                     }
                 }
+                if let Some((other_job, other_epoch, should_issue)) = conflict {
+                    if should_issue {
+                        let reason = match mode {
+                            LeaseMode::Exclusive => RecallReason::ExclusiveConflict,
+                            LeaseMode::SharedWrite => RecallReason::WriteConflict,
+                        };
+                        st.recalls.entry(other_job).or_default().push_back(
+                            RecallNotice::FileRecall {
+                                volume_id: st.volume_id,
+                                inode,
+                                epoch: other_epoch,
+                                reason,
+                            },
+                        );
+                    }
+                    return Ok(VolumeResponse::LeasePendingRecall {
+                        holder_job_id: other_job,
+                    });
+                }
+                // Match service.rs:4219-4228: same-mode re-acquire by the same job returns
+                // the existing epoch without clearing any pending recall.
+                if let Some(existing) = st.file_leases.get(&inode).and_then(|m| m.get(&job_id))
+                    && existing.mode == mode
+                {
+                    let node = &st.inodes[&inode];
+                    return Ok(VolumeResponse::LeaseGranted {
+                        epoch: existing.epoch,
+                        extent_versions: MockVolumeState::extent_versions_list(&node.extents),
+                        size: node.attr.size,
+                        extents: node.extents.values().cloned().collect(),
+                    });
+                }
                 let epoch = st.next_lease_epoch;
                 st.next_lease_epoch += 1;
-                st.file_leases
-                    .entry(inode)
-                    .or_default()
-                    .insert(job_id, ServerFileLease { mode, epoch });
+                st.file_leases.entry(inode).or_default().insert(
+                    job_id,
+                    ServerFileLease {
+                        mode,
+                        epoch,
+                        recall_pending: false,
+                    },
+                );
                 let node = &st.inodes[&inode];
                 Ok(VolumeResponse::LeaseGranted {
                     epoch,
@@ -742,17 +993,25 @@ impl MockVolumeServer {
                 })
             }
             VolumeRequest::ReleaseLease { inode, epoch } => {
-                if let Some(holders) = st.file_leases.get_mut(&inode)
-                    && let Some(l) = holders.get(&job_id)
-                {
-                    if l.epoch != epoch {
-                        return Err(VolumeClientError::StaleLeaseEpoch {
-                            inode,
-                            expected: Some(l.epoch),
-                            provided: epoch,
-                        });
-                    }
+                // Match service.rs:4247-4266: reject with StaleLeaseEpoch when not held or
+                // when epoch differs.
+                let expected = st
+                    .file_leases
+                    .get(&inode)
+                    .and_then(|m| m.get(&job_id))
+                    .map(|l| l.epoch);
+                if expected != Some(epoch) {
+                    return Err(VolumeClientError::StaleLeaseEpoch {
+                        inode,
+                        expected,
+                        provided: epoch,
+                    });
+                }
+                if let Some(holders) = st.file_leases.get_mut(&inode) {
                     holders.remove(&job_id);
+                    if holders.is_empty() {
+                        st.file_leases.remove(&inode);
+                    }
                 }
                 Ok(VolumeResponse::Unit)
             }
@@ -858,12 +1117,34 @@ impl MockVolumeServer {
                 dir_inode,
                 reserved_ino_count,
             } => {
-                if let Some(existing) = st.dir_leases.get(&dir_inode)
-                    && existing.job_id != job_id
-                {
-                    return Ok(VolumeResponse::DirLeasePendingRecall {
-                        holder_job_id: existing.job_id,
-                    });
+                let mut dir_conflict: Option<(JobId, DirLeaseEpoch, bool)> = None;
+                if let Some(existing) = st.dir_leases.get_mut(&dir_inode) {
+                    if existing.job_id != job_id {
+                        let should_issue = !existing.recall_pending;
+                        existing.recall_pending = true;
+                        dir_conflict = Some((existing.job_id, existing.epoch, should_issue));
+                    } else {
+                        // Match service.rs:4457-4465: same-job re-acquire returns the same
+                        // epoch and range without clearing any pending recall.
+                        return Ok(VolumeResponse::DirLeaseGranted {
+                            epoch: existing.epoch,
+                            ino_start: existing.ino_start,
+                            ino_count: (existing.ino_end - existing.ino_start) as u32,
+                        });
+                    }
+                }
+                if let Some((holder_job_id, holder_epoch, should_issue)) = dir_conflict {
+                    if should_issue {
+                        st.recalls.entry(holder_job_id).or_default().push_back(
+                            RecallNotice::DirRecall {
+                                volume_id: st.volume_id,
+                                dir_inode,
+                                epoch: holder_epoch,
+                                reason: RecallReason::ExclusiveConflict,
+                            },
+                        );
+                    }
+                    return Ok(VolumeResponse::DirLeasePendingRecall { holder_job_id });
                 }
                 let epoch = st.next_lease_epoch;
                 st.next_lease_epoch += 1;
@@ -877,8 +1158,10 @@ impl MockVolumeServer {
                         ino_start,
                         ino_end: ino_start + u64::from(reserved_ino_count),
                         nested_dirs: BTreeSet::new(),
+                        recall_pending: false,
                     },
                 );
+                st.dir_lease_owner_by_inode.insert(dir_inode, dir_inode);
                 Ok(VolumeResponse::DirLeaseGranted {
                     epoch,
                     ino_start,
@@ -886,18 +1169,21 @@ impl MockVolumeServer {
                 })
             }
             VolumeRequest::ReleaseDirLease { dir_inode, epoch } => {
-                if let Some(dl) = st.dir_leases.get(&dir_inode)
-                    && dl.job_id == job_id
-                {
-                    if dl.epoch != epoch {
-                        return Err(VolumeClientError::StaleLeaseEpoch {
-                            inode: dir_inode,
-                            expected: Some(dl.epoch),
-                            provided: epoch,
-                        });
-                    }
-                    st.dir_leases.remove(&dir_inode);
+                // Match service.rs:4496-4510: reject with StaleLeaseEpoch when not held by
+                // this job or when epoch differs.
+                let expected = st
+                    .dir_leases
+                    .get(&dir_inode)
+                    .filter(|dl| dl.job_id == job_id)
+                    .map(|dl| dl.epoch);
+                if expected != Some(epoch) {
+                    return Err(VolumeClientError::StaleLeaseEpoch {
+                        inode: dir_inode,
+                        expected,
+                        provided: epoch,
+                    });
                 }
+                st.remove_dir_lease(dir_inode);
                 Ok(VolumeResponse::Unit)
             }
             VolumeRequest::PublishDirBatch {
@@ -1013,6 +1299,7 @@ impl MockVolumeServer {
                                 .unwrap()
                                 .nested_dirs
                                 .insert(inode);
+                            st.dir_lease_owner_by_inode.insert(inode, dir_inode);
                             applied += 1;
                         }
                         DirBatchOp::Unlink { parent, name, .. } => {
@@ -1022,6 +1309,10 @@ impl MockVolumeServer {
                                 .and_then(|p| p.children.remove(&name))
                             {
                                 st.inodes.remove(&child_ino);
+                                if let Some(dl) = st.dir_leases.get_mut(&dir_inode) {
+                                    dl.nested_dirs.remove(&child_ino);
+                                }
+                                st.dir_lease_owner_by_inode.remove(&child_ino);
                             }
                             applied += 1;
                         }
@@ -1713,10 +2004,20 @@ fn dir_lease_1000_creates_nested_subdirs_batch_cap_fsync_and_recall_v3() {
     mount_a.fsync(hj).unwrap();
     mount_a.close(hj).unwrap();
 
-    // Mount B immediately sees and reads `sqlite-journal`!
-    let jb = mount_b.lookup(subdirs[0], "sqlite-journal").unwrap();
-    assert_eq!(jb.inode, journal.inode);
-    let hjb = mount_b.open(jb.inode, OpenFlags::READ_ONLY).unwrap();
+    // `sqlite-journal` is immediately committed on the service (while Mount A still holds the dir
+    // lease, Mount B's Lookup sees DirLeasePendingRecall, and Mount B can read the flushed inode).
+    assert_eq!(
+        srv.lookup_child(subdirs[0], "sqlite-journal"),
+        Some(journal.inode)
+    );
+    assert!(matches!(
+        mount_b.lookup(subdirs[0], "sqlite-journal"),
+        Err(VolumeClientError::DirLeasePendingRecall {
+            dir_inode: ROOT_INODE,
+            ..
+        })
+    ));
+    let hjb = mount_b.open(journal.inode, OpenFlags::READ_ONLY).unwrap();
     assert_eq!(mount_b.read(hjb, 0, 64).unwrap(), b"rollback-journal-page");
     mount_b.close(hjb).unwrap();
 
@@ -1742,7 +2043,11 @@ fn dir_lease_1000_creates_nested_subdirs_batch_cap_fsync_and_recall_v3() {
     assert!(mount_a.dir_lease(ROOT_INODE).is_none());
     assert!(mount_a.dir_lease(subdirs[0]).is_none());
 
-    // Mount B sees `final.txt`, sees `ephemeral.tmp` gone, and reads file #0's batched content!
+    // Mount B sees `sqlite-journal`, `final.txt`, sees `ephemeral.tmp` gone, and reads file #0!
+    assert_eq!(
+        mount_b.lookup(subdirs[0], "sqlite-journal").unwrap().inode,
+        journal.inode
+    );
     assert_eq!(
         mount_b.lookup(subdirs[2], "final.txt").unwrap().inode,
         extra.inode
@@ -1786,7 +2091,9 @@ fn dir_lease_max_batch_age_triggers_flush() {
     mount.create(ROOT_INODE, "new.txt", 0o644, 0, 0).unwrap();
     assert_eq!(mount.pending_dir_ops(ROOT_INODE), 1);
 
-    // `old.txt` is now visible on the service while `new.txt` is in the new batch.
+    // `old.txt` is now committed on the service while `new.txt` is still in the new batch.
+    assert!(srv.lookup_child(ROOT_INODE, "old.txt").is_some());
+    assert!(srv.lookup_child(ROOT_INODE, "new.txt").is_none());
     let reader_mount = SharedVolumeMount::mount(
         MountConfig::new(61, JobId::new(0, 2), PlacementEpoch(1)),
         Arc::clone(&srv),
@@ -1794,7 +2101,16 @@ fn dir_lease_max_batch_age_triggers_flush() {
         Arc::clone(&blobs),
     )
     .unwrap();
+    assert!(matches!(
+        reader_mount.lookup(ROOT_INODE, "old.txt"),
+        Err(VolumeClientError::DirLeasePendingRecall {
+            dir_inode: ROOT_INODE,
+            ..
+        })
+    ));
+    let _ = mount.poll_and_handle_recalls(true).unwrap();
     assert!(reader_mount.lookup(ROOT_INODE, "old.txt").is_ok());
+    assert!(reader_mount.lookup(ROOT_INODE, "new.txt").is_ok());
 }
 
 #[test]
@@ -2022,10 +2338,9 @@ fn session_reconnect_relay_restart_move_epoch_and_exactly_once_seq_replay() {
     let (_, leased_epoch) = mount.file_lease(seed.inode).unwrap();
     let old_sid = mount.session_info().session_id;
 
-    // Simulate leader failover + relay crash RIGHT AFTER the server applied `Create("once.txt")`
-    // (before client received the response!).
+    // Simulate leader failover + relay crash BEFORE the server applied `Create("once.txt")`.
     srv.bump_leader_term();
-    srv.set_disconnect_after_apply(1);
+    srv.set_disconnect_before_apply(1);
     let created = mount.create(ROOT_INODE, "once.txt", 0o644, 0, 0).unwrap();
     assert_eq!(created.parent, ROOT_INODE);
 
@@ -2038,6 +2353,40 @@ fn session_reconnect_relay_restart_move_epoch_and_exactly_once_seq_replay() {
         mount.file_lease(seed.inode),
         Some((LeaseMode::Exclusive, leased_epoch))
     );
+
+    // Same-session sequence deduplication: replaying the same `(session_id, seq)` on the same
+    // session returns the cached `Attr` without `AlreadyExists` (while a reopened session starts
+    // with an empty `applied_seqs` table, matching `rvisor-infra-volume/src/service.rs:3242`).
+    let dedupe_seq = new_info.next_seq + 100;
+    let first_resp = srv
+        .send_request(VolumeRequestEnvelope {
+            session_id: new_info.session_id,
+            seq: dedupe_seq,
+            request: VolumeRequest::Create {
+                parent: ROOT_INODE,
+                name: "dedupe.txt".into(),
+                mode: 0o644,
+                uid: 0,
+                gid: 0,
+                exclusive: true,
+            },
+        })
+        .unwrap();
+    let replay_resp = srv
+        .send_request(VolumeRequestEnvelope {
+            session_id: new_info.session_id,
+            seq: dedupe_seq,
+            request: VolumeRequest::Create {
+                parent: ROOT_INODE,
+                name: "dedupe.txt".into(),
+                mode: 0o644,
+                uid: 0,
+                gid: 0,
+                exclusive: true,
+            },
+        })
+        .unwrap();
+    assert_eq!(first_resp, replay_resp);
 
     let log = srv.rpc_log();
     let create_seqs: Vec<u64> = log
@@ -2966,6 +3315,15 @@ fn post_flush_unlink_and_rmdir_in_complete_dir_rejects_missing_without_poisoning
     // Subsequent create + flush MUST commit cleanly with zero error.
     let after = mount_a.create(sub.inode, "after.txt", 0o644, 0, 0).unwrap();
     mount_a.flush_dir_batch(ROOT_INODE).unwrap();
+    let dir_ep = mount_a.dir_lease(ROOT_INODE).unwrap();
+    assert_eq!(
+        mount_a.handle_dir_recall(ROOT_INODE, dir_ep).unwrap(),
+        DirRecallOutcome::Released {
+            dir_inode: ROOT_INODE,
+            epoch: dir_ep,
+            ops_flushed: 0,
+        }
+    );
 
     // Verify server state via second mount: `keep.txt` and `after.txt` exist; deleted entries gone.
     let server_names: Vec<String> = mount_b
@@ -3383,6 +3741,5972 @@ fn flush_dir_batch_sets_snapshot_barrier_for_concurrent_writes_before_rebase() {
     mount_b.close(h_r).unwrap();
     assert_eq!(&final_bytes[0..128], &vec![b'B'; 128][..]);
     assert_eq!(&final_bytes[128..256], &vec![b'2'; 128][..]);
+}
+
+#[test]
+fn poll_recalls_skipped_when_no_leases_held_and_active_while_leased() {
+    struct DrainCountingTransport {
+        inner: Arc<MockVolumeServer>,
+        drain_calls: AtomicUsize,
+        pushed: Mutex<Vec<RecallNotice>>,
+    }
+
+    impl VolumeTransport for DrainCountingTransport {
+        fn send_request(
+            &self,
+            envelope: VolumeRequestEnvelope,
+        ) -> Result<VolumeResponse, VolumeClientError> {
+            self.inner.send_request(envelope)
+        }
+
+        fn drain_recalls(&self) -> Result<Vec<RecallNotice>, VolumeClientError> {
+            self.drain_calls.fetch_add(1, Ordering::AcqRel);
+            Ok(std::mem::take(&mut *self.pushed.lock().unwrap()))
+        }
+    }
+
+    let count_poll_recalls = |srv: &MockVolumeServer| -> usize {
+        srv.rpc_log()
+            .iter()
+            .filter(|r| matches!(r.request, VolumeRequest::PollRecalls { .. }))
+            .count()
+    };
+
+    let srv = MockVolumeServer::new(105);
+    let blobs = MockBlobStore::new();
+    let transport = Arc::new(DrainCountingTransport {
+        inner: Arc::clone(&srv),
+        drain_calls: AtomicUsize::new(0),
+        pushed: Mutex::new(Vec::new()),
+    });
+    let job = JobId::new(0, 1);
+
+    let mount = SharedVolumeMount::mount(
+        MountConfig::new(105, job, PlacementEpoch(1)),
+        Arc::clone(&transport),
+        Arc::clone(&blobs),
+        Arc::clone(&blobs),
+    )
+    .unwrap();
+
+    // 1. No leases held: poll_and_handle_recalls(true) sends ZERO PollRecalls RPCs,
+    //    while still draining transport-pushed notices.
+    transport
+        .pushed
+        .lock()
+        .unwrap()
+        .push(RecallNotice::FileRecall {
+            volume_id: 105,
+            inode: 9999,
+            epoch: 1,
+            reason: RecallReason::ExclusiveConflict,
+        });
+    let drained_outcomes = mount.poll_and_handle_recalls(true).unwrap();
+    assert_eq!(count_poll_recalls(&srv), 0);
+    assert_eq!(transport.drain_calls.load(Ordering::Acquire), 1);
+    assert_eq!(
+        drained_outcomes,
+        vec![RecallOutcome::File(FileRecallOutcome::AlreadyReleased {
+            inode: 9999,
+            epoch: 1,
+        })]
+    );
+
+    // Create a file and perform read-only open/read/close: still zero leases -> zero PollRecalls.
+    let file = mount.create(ROOT_INODE, "idle.txt", 0o644, 0, 0).unwrap();
+    let hr = mount.open(file.inode, OpenFlags::READ_ONLY).unwrap();
+    assert!(mount.read(hr, 0, 64).unwrap().is_empty());
+    mount.close(hr).unwrap();
+    assert!(mount.poll_and_handle_recalls(true).unwrap().is_empty());
+    assert_eq!(count_poll_recalls(&srv), 0);
+    assert_eq!(transport.drain_calls.load(Ordering::Acquire), 2);
+
+    // 2. Exclusive file lease: polls PollRecalls and handles pending recall; stops after release.
+    let hw = mount.open(file.inode, OpenFlags::READ_WRITE).unwrap();
+    let (mode, ex_epoch) = mount.file_lease(file.inode).expect("exclusive lease held");
+    assert_eq!(mode, LeaseMode::Exclusive);
+
+    assert!(mount.poll_and_handle_recalls(true).unwrap().is_empty());
+    assert_eq!(count_poll_recalls(&srv), 1);
+
+    // Queue a pending file recall and confirm poll_and_handle_recalls(true) handles it.
+    mount.write(hw, 0, b"dirty-before-recall").unwrap();
+    srv.queue_recall(
+        job,
+        RecallNotice::FileRecall {
+            volume_id: 105,
+            inode: file.inode,
+            epoch: ex_epoch,
+            reason: RecallReason::ExclusiveConflict,
+        },
+    );
+    let outcomes = mount.poll_and_handle_recalls(true).unwrap();
+    assert_eq!(count_poll_recalls(&srv), 2);
+    assert!(matches!(
+        outcomes.as_slice(),
+        [RecallOutcome::File(FileRecallOutcome::Released { inode, epoch, .. })]
+            if *inode == file.inode && *epoch == ex_epoch
+    ));
+    assert!(mount.file_lease(file.inode).is_none());
+
+    // After the file lease was released by recall, polling stops.
+    assert!(mount.poll_and_handle_recalls(true).unwrap().is_empty());
+    assert_eq!(count_poll_recalls(&srv), 2);
+    mount.close(hw).unwrap();
+
+    // 3. SharedWrite file lease: polls while held, stops after idle release on close.
+    let hsw = mount.open(file.inode, OpenFlags::SHARED_WRITE).unwrap();
+    assert_eq!(
+        mount.file_lease(file.inode).map(|(m, _)| m),
+        Some(LeaseMode::SharedWrite)
+    );
+    assert!(mount.poll_and_handle_recalls(true).unwrap().is_empty());
+    assert_eq!(count_poll_recalls(&srv), 3);
+
+    mount.close(hsw).unwrap();
+    assert!(mount.file_lease(file.inode).is_none());
+    assert!(mount.poll_and_handle_recalls(true).unwrap().is_empty());
+    assert_eq!(count_poll_recalls(&srv), 3);
+
+    // 4. Directory lease: polls while held, handles DirRecall, stops after release.
+    let dir_epoch = mount.acquire_dir_lease(ROOT_INODE).unwrap();
+    assert!(mount.poll_and_handle_recalls(true).unwrap().is_empty());
+    assert_eq!(count_poll_recalls(&srv), 4);
+
+    let _batched = mount
+        .create(ROOT_INODE, "under_dir_lease.txt", 0o644, 0, 0)
+        .unwrap();
+    srv.queue_recall(
+        job,
+        RecallNotice::DirRecall {
+            volume_id: 105,
+            dir_inode: ROOT_INODE,
+            epoch: dir_epoch,
+            reason: RecallReason::DirLookup,
+        },
+    );
+    let dir_outcomes = mount.poll_and_handle_recalls(true).unwrap();
+    assert_eq!(count_poll_recalls(&srv), 5);
+    assert!(matches!(
+        dir_outcomes.as_slice(),
+        [RecallOutcome::Dir(DirRecallOutcome::Released { dir_inode, epoch, ops_flushed: 1 })]
+            if *dir_inode == ROOT_INODE && *epoch == dir_epoch
+    ));
+    assert!(mount.dir_lease(ROOT_INODE).is_none());
+
+    // After the directory lease was released, polling stops.
+    assert!(mount.poll_and_handle_recalls(true).unwrap().is_empty());
+    assert_eq!(count_poll_recalls(&srv), 5);
+
+    // 5. Restored mount from snapshot: restore_resume keeps polling for surviving leases,
+    //    while restore_clone strips leases and sends zero PollRecalls.
+    let _hw_snap = mount.open(file.inode, OpenFlags::READ_WRITE).unwrap();
+    let snap = mount.export_mount_state();
+
+    let cloned = SharedVolumeMount::restore_clone(
+        &snap,
+        JobId::new(0, 99),
+        PlacementEpoch(2),
+        Arc::clone(&srv),
+        Arc::clone(&blobs),
+        Arc::clone(&blobs),
+    )
+    .unwrap();
+    let polls_before_clone = count_poll_recalls(&srv);
+    assert!(cloned.poll_and_handle_recalls(true).unwrap().is_empty());
+    assert_eq!(count_poll_recalls(&srv), polls_before_clone);
+
+    let (resumed, revoked) = SharedVolumeMount::restore_resume(
+        &snap,
+        PlacementEpoch(2),
+        Arc::clone(&srv),
+        Arc::clone(&blobs),
+        Arc::clone(&blobs),
+    )
+    .unwrap();
+    assert!(revoked.is_empty());
+    let polls_before_resume = count_poll_recalls(&srv);
+    assert!(resumed.poll_and_handle_recalls(true).unwrap().is_empty());
+    assert_eq!(count_poll_recalls(&srv), polls_before_resume + 1);
+}
+
+#[test]
+fn poll_recalls_still_polls_while_lease_acquire_is_in_flight() {
+    struct AcquireHookTransport {
+        inner: Arc<MockVolumeServer>,
+        on_acquire_file: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+        on_acquire_dir: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+        on_publish: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+        fail_next_release: Mutex<bool>,
+    }
+
+    impl VolumeTransport for AcquireHookTransport {
+        fn send_request(
+            &self,
+            envelope: VolumeRequestEnvelope,
+        ) -> Result<VolumeResponse, VolumeClientError> {
+            match envelope.request {
+                VolumeRequest::AcquireLease { .. } => {
+                    if let Some(hook) = self.on_acquire_file.lock().unwrap().take() {
+                        hook();
+                    }
+                }
+                VolumeRequest::AcquireDirLease { .. } => {
+                    if let Some(hook) = self.on_acquire_dir.lock().unwrap().take() {
+                        hook();
+                    }
+                }
+                VolumeRequest::Publish { .. } => {
+                    if let Some(hook) = self.on_publish.lock().unwrap().take() {
+                        hook();
+                    }
+                }
+                VolumeRequest::ReleaseLease { .. } => {
+                    let mut flag = self.fail_next_release.lock().unwrap();
+                    if *flag {
+                        *flag = false;
+                        return Err(VolumeClientError::Timeout);
+                    }
+                }
+                _ => {}
+            }
+            self.inner.send_request(envelope)
+        }
+    }
+
+    let count_poll_recalls = |srv: &MockVolumeServer| -> usize {
+        srv.rpc_log()
+            .iter()
+            .filter(|r| matches!(r.request, VolumeRequest::PollRecalls { .. }))
+            .count()
+    };
+
+    let srv = MockVolumeServer::new(106);
+    let blobs = MockBlobStore::new();
+    let hooked = Arc::new(AcquireHookTransport {
+        inner: Arc::clone(&srv),
+        on_acquire_file: Mutex::new(None),
+        on_acquire_dir: Mutex::new(None),
+        on_publish: Mutex::new(None),
+        fail_next_release: Mutex::new(false),
+    });
+
+    let mount = Arc::new(
+        SharedVolumeMount::mount(
+            MountConfig::new(106, JobId::new(0, 1), PlacementEpoch(1)),
+            Arc::clone(&hooked),
+            Arc::clone(&blobs),
+            Arc::clone(&blobs),
+        )
+        .unwrap(),
+    );
+    let file = mount
+        .create(ROOT_INODE, "inflight.txt", 0o644, 0, 0)
+        .unwrap();
+
+    // Baseline: idle mount does not poll.
+    assert!(mount.poll_and_handle_recalls(true).unwrap().is_empty());
+    assert_eq!(count_poll_recalls(&srv), 0);
+
+    // While AcquireLease is in flight, a concurrent poll_and_handle_recalls(true) MUST poll.
+    let mount_for_file = Arc::clone(&mount);
+    *hooked.on_acquire_file.lock().unwrap() = Some(Box::new(move || {
+        mount_for_file.poll_and_handle_recalls(true).unwrap();
+    }));
+    let hw = mount.open(file.inode, OpenFlags::READ_WRITE).unwrap();
+    assert_eq!(count_poll_recalls(&srv), 1);
+
+    // While a lease is marked `recalling == true` (during recall publish before ReleaseLease),
+    // poll_and_handle_recalls(true) MUST still poll.
+    mount.write(hw, 0, b"recalling-data").unwrap();
+    let (_, ex_epoch) = mount.file_lease(file.inode).unwrap();
+    let mount_for_recall = Arc::clone(&mount);
+    *hooked.on_publish.lock().unwrap() = Some(Box::new(move || {
+        mount_for_recall.poll_and_handle_recalls(true).unwrap();
+    }));
+    // Also fail ReleaseLease once with Timeout: local usability is dropped immediately,
+    // and the next poll_and_handle_recalls(true) retries the pending release so polling stops.
+    *hooked.fail_next_release.lock().unwrap() = true;
+    assert!(matches!(
+        mount.handle_file_recall(file.inode, ex_epoch),
+        Err(VolumeClientError::Timeout)
+    ));
+    assert_eq!(count_poll_recalls(&srv), 2);
+    assert!(mount.file_lease(file.inode).is_none());
+    assert!(mount.poll_and_handle_recalls(true).unwrap().is_empty());
+    assert_eq!(count_poll_recalls(&srv), 2);
+    mount.close(hw).unwrap();
+
+    // After release, idle again -> zero new polls.
+    assert!(mount.poll_and_handle_recalls(true).unwrap().is_empty());
+    assert_eq!(count_poll_recalls(&srv), 2);
+
+    // While AcquireDirLease is in flight, a concurrent poll_and_handle_recalls(true) MUST poll.
+    let mount_for_dir = Arc::clone(&mount);
+    *hooked.on_acquire_dir.lock().unwrap() = Some(Box::new(move || {
+        mount_for_dir.poll_and_handle_recalls(true).unwrap();
+    }));
+    let dir_ep = mount.acquire_dir_lease(ROOT_INODE).unwrap();
+    assert_eq!(count_poll_recalls(&srv), 3);
+    mount.handle_dir_recall(ROOT_INODE, dir_ep).unwrap();
+
+    // After dir lease release, idle again -> zero new polls.
+    assert!(mount.poll_and_handle_recalls(true).unwrap().is_empty());
+    assert_eq!(count_poll_recalls(&srv), 3);
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+enum FaultMode {
+    BeforeApply,
+    AfterApply,
+}
+
+type FaultDecider = Box<dyn FnMut(&VolumeRequest) -> Option<(FaultMode, VolumeClientError)> + Send>;
+
+#[derive(Default)]
+struct FaultHookState {
+    acquire_file_faults: VecDeque<(FaultMode, VolumeClientError)>,
+    acquire_dir_faults: VecDeque<(FaultMode, VolumeClientError)>,
+    acquire_file_override_responses: VecDeque<VolumeResponse>,
+    acquire_dir_override_responses: VecDeque<VolumeResponse>,
+    release_file_faults: VecDeque<(FaultMode, VolumeClientError)>,
+    release_dir_faults: VecDeque<(FaultMode, VolumeClientError)>,
+    getattr_faults: VecDeque<(FaultMode, VolumeClientError)>,
+    handover_locks_faults: VecDeque<(FaultMode, VolumeClientError)>,
+    publish_dir_batch_faults: VecDeque<(FaultMode, VolumeClientError)>,
+    fault_decider: Option<FaultDecider>,
+    extra_open_session_revoked: Vec<HeldLease>,
+    on_after_acquire_file: Option<Box<dyn FnOnce(LeaseEpoch) + Send>>,
+    on_after_acquire_dir: Option<Box<dyn FnOnce(DirLeaseEpoch) + Send>>,
+    on_before_getattr: Option<Box<dyn FnOnce() + Send>>,
+    on_after_getattr: Option<Box<dyn FnOnce() + Send>>,
+    on_before_publish: Option<Box<dyn FnOnce() + Send>>,
+    on_before_publish_dir_batch: Option<Box<dyn FnOnce() + Send>>,
+    on_before_release_file: Option<Box<dyn FnOnce() + Send>>,
+    on_before_release_dir: Option<Box<dyn FnOnce() + Send>>,
+    pushed_recalls: Vec<RecallNotice>,
+}
+
+struct FailingBlobUploader {
+    inner: Arc<MockBlobStore>,
+    fail_uploads: AtomicBool,
+}
+
+impl FailingBlobUploader {
+    fn new(inner: Arc<MockBlobStore>) -> Arc<Self> {
+        Arc::new(Self {
+            inner,
+            fail_uploads: AtomicBool::new(false),
+        })
+    }
+
+    fn set_fail_uploads(&self, fail: bool) {
+        self.fail_uploads.store(fail, Ordering::Release);
+    }
+}
+
+impl BlobUploader for FailingBlobUploader {
+    fn upload_extent_data(&self, bytes: &[u8]) -> Result<(BlobId, u32, u32), VolumeClientError> {
+        if self.fail_uploads.load(Ordering::Acquire) {
+            return Err(VolumeClientError::BlobIo(
+                "injected persistent upload failure".into(),
+            ));
+        }
+        self.inner.upload_extent_data(bytes)
+    }
+
+    fn sync_durable(&self) -> Result<(), VolumeClientError> {
+        self.inner.sync_durable()
+    }
+}
+
+struct FaultHookTransport {
+    inner: Arc<MockVolumeServer>,
+    state: Mutex<FaultHookState>,
+}
+
+impl FaultHookTransport {
+    fn new(inner: Arc<MockVolumeServer>) -> Arc<Self> {
+        Arc::new(Self {
+            inner,
+            state: Mutex::new(FaultHookState::default()),
+        })
+    }
+}
+
+impl VolumeTransport for FaultHookTransport {
+    fn send_request(
+        &self,
+        envelope: VolumeRequestEnvelope,
+    ) -> Result<VolumeResponse, VolumeClientError> {
+        let mut before_publish_hook: Option<Box<dyn FnOnce() + Send>> = None;
+        let mut before_publish_dir_batch_hook: Option<Box<dyn FnOnce() + Send>> = None;
+        let mut before_release_file_hook: Option<Box<dyn FnOnce() + Send>> = None;
+        let mut before_release_dir_hook: Option<Box<dyn FnOnce() + Send>> = None;
+        let mut before_getattr_hook: Option<Box<dyn FnOnce() + Send>> = None;
+
+        {
+            let mut st = self.state.lock().unwrap();
+            match envelope.request {
+                VolumeRequest::ReleaseLease { .. } => {
+                    before_release_file_hook = st.on_before_release_file.take();
+                }
+                VolumeRequest::ReleaseDirLease { .. } => {
+                    before_release_dir_hook = st.on_before_release_dir.take();
+                }
+                VolumeRequest::Publish { .. } => {
+                    before_publish_hook = st.on_before_publish.take();
+                }
+                VolumeRequest::PublishDirBatch { .. } => {
+                    before_publish_dir_batch_hook = st.on_before_publish_dir_batch.take();
+                }
+                VolumeRequest::Getattr { .. } => {
+                    before_getattr_hook = st.on_before_getattr.take();
+                }
+                _ => {}
+            }
+        }
+
+        if let Some(hook) = before_publish_hook {
+            hook();
+        }
+        if let Some(hook) = before_publish_dir_batch_hook {
+            hook();
+        }
+        if let Some(hook) = before_release_file_hook {
+            hook();
+        }
+        if let Some(hook) = before_release_dir_hook {
+            hook();
+        }
+        if let Some(hook) = before_getattr_hook {
+            hook();
+        }
+
+        let mut after_fault: Option<VolumeClientError> = None;
+        let mut is_acquire_file = false;
+        let mut is_acquire_dir = false;
+        let mut is_getattr = false;
+        let mut is_open_session = false;
+
+        {
+            let mut st = self.state.lock().unwrap();
+            let mut injected: Option<(FaultMode, VolumeClientError)> = None;
+            match envelope.request {
+                VolumeRequest::ReleaseLease { .. } => {
+                    injected = st.release_file_faults.pop_front();
+                }
+                VolumeRequest::ReleaseDirLease { .. } => {
+                    injected = st.release_dir_faults.pop_front();
+                }
+                VolumeRequest::Getattr { .. } => {
+                    is_getattr = true;
+                    injected = st.getattr_faults.pop_front();
+                }
+                VolumeRequest::HandoverLocks { .. } => {
+                    injected = st.handover_locks_faults.pop_front();
+                }
+                VolumeRequest::PublishDirBatch { .. } => {
+                    injected = st.publish_dir_batch_faults.pop_front();
+                }
+                VolumeRequest::AcquireLease { .. } => {
+                    is_acquire_file = true;
+                    injected = st.acquire_file_faults.pop_front();
+                    if injected.is_none()
+                        && let Some(resp) = st.acquire_file_override_responses.pop_front()
+                    {
+                        return Ok(resp);
+                    }
+                }
+                VolumeRequest::AcquireDirLease { .. } => {
+                    is_acquire_dir = true;
+                    injected = st.acquire_dir_faults.pop_front();
+                    if injected.is_none()
+                        && let Some(resp) = st.acquire_dir_override_responses.pop_front()
+                    {
+                        return Ok(resp);
+                    }
+                }
+                VolumeRequest::OpenSession { .. } => {
+                    is_open_session = true;
+                }
+                _ => {}
+            }
+            if injected.is_none()
+                && let Some(ref mut decider) = st.fault_decider
+            {
+                injected = decider(&envelope.request);
+            }
+            if let Some((mode, err)) = injected {
+                match mode {
+                    FaultMode::BeforeApply => return Err(err),
+                    FaultMode::AfterApply => after_fault = Some(err),
+                }
+            }
+        }
+
+        let mut res = self.inner.send_request(envelope);
+
+        if is_open_session
+            && let Ok(VolumeResponse::SessionOpened {
+                ref mut revoked_leases,
+                ..
+            }) = res
+        {
+            let extra = std::mem::take(&mut self.state.lock().unwrap().extra_open_session_revoked);
+            revoked_leases.extend(extra);
+        }
+
+        if is_acquire_file && let Ok(VolumeResponse::LeaseGranted { epoch, .. }) = res {
+            let hook = self.state.lock().unwrap().on_after_acquire_file.take();
+            if let Some(hook) = hook {
+                hook(epoch);
+            }
+        }
+
+        if is_acquire_dir && let Ok(VolumeResponse::DirLeaseGranted { epoch, .. }) = res {
+            let hook = self.state.lock().unwrap().on_after_acquire_dir.take();
+            if let Some(hook) = hook {
+                hook(epoch);
+            }
+        }
+
+        if is_getattr && res.is_ok() {
+            let hook = self.state.lock().unwrap().on_after_getattr.take();
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
+
+        if let Some(err) = after_fault {
+            return Err(err);
+        }
+
+        res
+    }
+
+    fn drain_recalls(&self) -> Result<Vec<RecallNotice>, VolumeClientError> {
+        Ok(std::mem::take(
+            &mut self.state.lock().unwrap().pushed_recalls,
+        ))
+    }
+}
+
+fn count_poll_recalls_on(srv: &MockVolumeServer) -> usize {
+    srv.rpc_log()
+        .iter()
+        .filter(|r| matches!(r.request, VolumeRequest::PollRecalls { .. }))
+        .count()
+}
+
+#[test]
+fn idle_release_timeout_after_commit_drops_local_lease_and_stops_polling() {
+    let srv = MockVolumeServer::new(201);
+    let blobs = MockBlobStore::new();
+    let transport_a = FaultHookTransport::new(Arc::clone(&srv));
+
+    let mount_a = SharedVolumeMount::mount(
+        MountConfig::new(201, JobId::new(0, 1), PlacementEpoch(1)),
+        Arc::clone(&transport_a),
+        Arc::clone(&blobs),
+        Arc::clone(&blobs),
+    )
+    .unwrap();
+    let mount_b = SharedVolumeMount::mount(
+        MountConfig::new(201, JobId::new(0, 2), PlacementEpoch(1)),
+        Arc::clone(&srv),
+        Arc::clone(&blobs),
+        Arc::clone(&blobs),
+    )
+    .unwrap();
+
+    let file = mount_a.create(ROOT_INODE, "f.txt", 0o644, 0, 0).unwrap();
+    let h_a = mount_a.open(file.inode, OpenFlags::READ_WRITE).unwrap();
+    mount_a.write(h_a, 0, b"v1").unwrap();
+
+    // ReleaseLease commits on server, then reply times out before Mount A sees Unit.
+    transport_a
+        .state
+        .lock()
+        .unwrap()
+        .release_file_faults
+        .push_back((FaultMode::AfterApply, VolumeClientError::Timeout));
+    assert_eq!(mount_a.close(h_a), Err(VolumeClientError::Timeout));
+    assert!(
+        mount_a.file_lease(file.inode).is_none(),
+        "local lease must be unusable once ReleaseLease has been attempted"
+    );
+    assert!(mount_a.session().held_leases().is_empty());
+
+    // Mount B writes v2 (no recall because server already committed A's release) and takes a
+    // service-level exclusive lock on [0..4096).
+    let h_b = mount_b.open(file.inode, OpenFlags::READ_WRITE).unwrap();
+    mount_b.write(h_b, 0, b"v2-from-b").unwrap();
+    mount_b.close(h_b).unwrap();
+    assert_eq!(
+        mount_b
+            .lock(file.inode, 77, LockKind::Exclusive, 0, 4096)
+            .unwrap(),
+        LockResult::Acquired
+    );
+
+    // Mount A opens READ_ONLY: must revalidate from service and see v2 (not stale v1).
+    let h_a_ro = mount_a.open(file.inode, OpenFlags::READ_ONLY).unwrap();
+    assert_eq!(mount_a.read(h_a_ro, 0, 64).unwrap(), b"v2-from-b");
+    mount_a.close(h_a_ro).unwrap();
+
+    // Mount A tries to lock: must NOT grant a local lock from cache; must hit service and contend.
+    assert_eq!(
+        mount_a
+            .lock(file.inode, 88, LockKind::Exclusive, 0, 4096)
+            .unwrap(),
+        LockResult::Contended
+    );
+
+    // Next poll retries the pending ReleaseLease (server answers StaleLeaseEpoch), clearing it;
+    // polling then stops.
+    let polls_before = count_poll_recalls_on(&srv);
+    let releases_before = srv
+        .rpc_log()
+        .iter()
+        .filter(|r| matches!(r.request, VolumeRequest::ReleaseLease { .. }))
+        .count();
+    assert!(mount_a.poll_and_handle_recalls(true).unwrap().is_empty());
+    let releases_after = srv
+        .rpc_log()
+        .iter()
+        .filter(|r| matches!(r.request, VolumeRequest::ReleaseLease { .. }))
+        .count();
+    assert_eq!(
+        releases_after,
+        releases_before + 1,
+        "poll_and_handle_recalls(true) must retry the unconfirmed ReleaseLease"
+    );
+    assert_eq!(count_poll_recalls_on(&srv), polls_before);
+    assert!(mount_a.poll_and_handle_recalls(true).unwrap().is_empty());
+    assert_eq!(count_poll_recalls_on(&srv), polls_before);
+
+    mount_b.unlock(file.inode, 77, 0, 4096).unwrap();
+}
+
+#[test]
+fn dir_recall_release_timeout_before_and_after_commit_drops_lease_and_retries() {
+    let srv = MockVolumeServer::new(202);
+    let blobs = MockBlobStore::new();
+    let transport_a = FaultHookTransport::new(Arc::clone(&srv));
+    let job_a = JobId::new(0, 1);
+
+    let mount_a = SharedVolumeMount::mount(
+        MountConfig::new(202, job_a, PlacementEpoch(1)),
+        Arc::clone(&transport_a),
+        Arc::clone(&blobs),
+        Arc::clone(&blobs),
+    )
+    .unwrap();
+    let mount_b = SharedVolumeMount::mount(
+        MountConfig::new(202, JobId::new(0, 2), PlacementEpoch(1)),
+        Arc::clone(&srv),
+        Arc::clone(&blobs),
+        Arc::clone(&blobs),
+    )
+    .unwrap();
+
+    for (case_idx, fault_mode) in [FaultMode::AfterApply, FaultMode::BeforeApply]
+        .into_iter()
+        .enumerate()
+    {
+        let dir_ep = mount_a.acquire_dir_lease(ROOT_INODE).unwrap();
+        let batched_name = format!("batched_{case_idx}.txt");
+        mount_a
+            .create(ROOT_INODE, &batched_name, 0o644, 0, 0)
+            .unwrap();
+
+        srv.queue_recall(
+            job_a,
+            RecallNotice::DirRecall {
+                volume_id: 202,
+                dir_inode: ROOT_INODE,
+                epoch: dir_ep,
+                reason: RecallReason::DirMutation,
+            },
+        );
+        transport_a
+            .state
+            .lock()
+            .unwrap()
+            .release_dir_faults
+            .push_back((fault_mode, VolumeClientError::Timeout));
+
+        // Poll drains recall, flushes batched_name, and times out on ReleaseDirLease.
+        assert_eq!(
+            mount_a.poll_and_handle_recalls(true),
+            Err(VolumeClientError::Timeout)
+        );
+        assert!(
+            mount_a.dir_lease(ROOT_INODE).is_none(),
+            "dir lease must be unusable immediately after ReleaseDirLease attempt (case {case_idx})"
+        );
+        assert!(mount_a.session().held_leases().is_empty());
+
+        // Subsequent create must go directly to the service (NOT locally batched against dead lease).
+        let log_start = srv.rpc_log().len();
+        let direct_name = format!("direct_{case_idx}.txt");
+        mount_a
+            .create(ROOT_INODE, &direct_name, 0o644, 0, 0)
+            .unwrap();
+        assert_eq!(mount_a.pending_dir_ops(ROOT_INODE), 0);
+        assert!(
+            srv.rpc_log()[log_start..].iter().any(
+                |r| matches!(&r.request, VolumeRequest::Create { name, .. } if name == &direct_name)
+            ),
+            "create after failed ReleaseDirLease must issue Create RPC to service (case {case_idx})"
+        );
+        match fault_mode {
+            FaultMode::AfterApply => {
+                assert!(mount_b.lookup(ROOT_INODE, &direct_name).is_ok());
+            }
+            FaultMode::BeforeApply => {
+                assert_eq!(
+                    mount_b.lookup(ROOT_INODE, &direct_name),
+                    Err(VolumeClientError::DirLeasePendingRecall {
+                        dir_inode: ROOT_INODE,
+                        holder_job_id: job_a,
+                    })
+                );
+                assert!(mount_a.lookup(ROOT_INODE, &direct_name).is_ok());
+            }
+        }
+
+        // Next poll retries ReleaseDirLease (StaleLeaseEpoch on AfterApply, Unit on BeforeApply),
+        // freeing the lease on the server and stopping PollRecalls.
+        let polls_before = count_poll_recalls_on(&srv);
+        assert!(mount_a.poll_and_handle_recalls(true).unwrap().is_empty());
+        assert!(!srv.has_dir_lease(ROOT_INODE, job_a));
+        assert!(mount_b.lookup(ROOT_INODE, &direct_name).is_ok());
+        assert_eq!(count_poll_recalls_on(&srv), polls_before);
+        assert!(mount_a.poll_and_handle_recalls(true).unwrap().is_empty());
+        assert_eq!(count_poll_recalls_on(&srv), polls_before);
+    }
+}
+
+#[test]
+fn file_recall_via_poll_timeout_retries_on_next_poll_and_stops() {
+    let srv = MockVolumeServer::new(203);
+    let blobs = MockBlobStore::new();
+    let transport_a = FaultHookTransport::new(Arc::clone(&srv));
+    let job_a = JobId::new(0, 1);
+
+    let mount_a = SharedVolumeMount::mount(
+        MountConfig::new(203, job_a, PlacementEpoch(1)),
+        Arc::clone(&transport_a),
+        Arc::clone(&blobs),
+        Arc::clone(&blobs),
+    )
+    .unwrap();
+    let mount_b = SharedVolumeMount::mount(
+        MountConfig::new(203, JobId::new(0, 2), PlacementEpoch(1)),
+        Arc::clone(&srv),
+        Arc::clone(&blobs),
+        Arc::clone(&blobs),
+    )
+    .unwrap();
+
+    let file = mount_a.create(ROOT_INODE, "rec.txt", 0o644, 0, 0).unwrap();
+    let hw = mount_a
+        .open(file.inode, OpenFlags::EXCLUSIVE_WRITE)
+        .unwrap();
+    mount_a.write(hw, 0, b"payload-before-recall").unwrap();
+
+    // Contender B triggers a FileRecall on the service.
+    assert!(matches!(
+        mount_b.open(file.inode, OpenFlags::EXCLUSIVE_WRITE),
+        Err(VolumeClientError::LeasePendingRecall { .. })
+    ));
+
+    // Inject Timeout before apply on ReleaseLease once.
+    transport_a
+        .state
+        .lock()
+        .unwrap()
+        .release_file_faults
+        .push_back((FaultMode::BeforeApply, VolumeClientError::Timeout));
+
+    // First poll_and_handle_recalls(true) drains the recall, publishes dirty bytes, and times out
+    // on ReleaseLease. Local usability is dropped immediately, server still holds the lease.
+    assert_eq!(
+        mount_a.poll_and_handle_recalls(true),
+        Err(VolumeClientError::Timeout)
+    );
+    assert_eq!(count_poll_recalls_on(&srv), 1);
+    assert!(mount_a.file_lease(file.inode).is_none());
+    assert!(mount_a.session().held_leases().is_empty());
+    assert!(srv.has_file_lease(file.inode, job_a));
+
+    // Second poll_and_handle_recalls(true) retries ReleaseLease, completes it, and stops polling.
+    assert!(mount_a.poll_and_handle_recalls(true).unwrap().is_empty());
+    assert!(!srv.has_file_lease(file.inode, job_a));
+    assert_eq!(count_poll_recalls_on(&srv), 1);
+    assert!(mount_a.poll_and_handle_recalls(true).unwrap().is_empty());
+    assert_eq!(count_poll_recalls_on(&srv), 1);
+
+    // Mount B can now acquire Exclusive immediately and read published bytes.
+    let hb = mount_b
+        .open(file.inode, OpenFlags::EXCLUSIVE_WRITE)
+        .unwrap();
+    assert_eq!(mount_b.read(hb, 0, 64).unwrap(), b"payload-before-recall");
+    mount_b.close(hb).unwrap();
+    mount_a.close(hw).unwrap();
+}
+
+#[test]
+fn publish_conflict_release_timeout_leaves_no_session_orphan_and_stops_polling() {
+    let srv = MockVolumeServer::new(204);
+    let blobs = MockBlobStore::new();
+
+    let parent = SharedVolumeMount::mount(
+        MountConfig::new(204, JobId::new(0, 1), PlacementEpoch(1)),
+        Arc::clone(&srv),
+        Arc::clone(&blobs),
+        Arc::clone(&blobs),
+    )
+    .unwrap();
+
+    let file = parent
+        .create(ROOT_INODE, "conflict.bin", 0o644, 0, 0)
+        .unwrap();
+    let h0 = parent.open(file.inode, OpenFlags::EXCLUSIVE_WRITE).unwrap();
+    parent.write(h0, 0, b"v1-base").unwrap();
+    parent.close(h0).unwrap();
+
+    // Parent dirties page 0 at base_version 1, snapshots, then publishes v2.
+    let h1 = parent.open(file.inode, OpenFlags::EXCLUSIVE_WRITE).unwrap();
+    parent.write(h1, 0, b"v2-from-parent").unwrap();
+    let snap = parent.export_mount_state();
+    parent.close(h1).unwrap();
+
+    // Clone inherits strict dirty page (base_version=1) over server v2.
+    let clone_job = JobId::new(0, 2);
+    let transport_clone = FaultHookTransport::new(Arc::clone(&srv));
+    let clone = SharedVolumeMount::restore_clone(
+        &snap,
+        clone_job,
+        PlacementEpoch(1),
+        Arc::clone(&transport_clone),
+        Arc::clone(&blobs),
+        Arc::clone(&blobs),
+    )
+    .unwrap();
+
+    // Fail the conflict-path ReleaseLease once with Timeout before apply.
+    transport_clone
+        .state
+        .lock()
+        .unwrap()
+        .release_file_faults
+        .push_back((FaultMode::BeforeApply, VolumeClientError::Timeout));
+
+    let err = clone.publish_dirty(file.inode).unwrap_err();
+    assert!(matches!(
+        err,
+        VolumeClientError::ExtentVersionConflict {
+            inode,
+            file_offset: 0,
+            expected: 1,
+            actual: 2,
+        } if inode == file.inode
+    ));
+
+    // No orphan in session.held_leases; server lease is released on next poll, then polling stops.
+    assert!(
+        clone.session().held_leases().is_empty(),
+        "conflict path must not leave an orphan lease in session.held_leases"
+    );
+    assert!(srv.has_file_lease(file.inode, clone_job));
+
+    let polls_before = count_poll_recalls_on(&srv);
+    assert!(clone.poll_and_handle_recalls(true).unwrap().is_empty());
+    assert!(!srv.has_file_lease(file.inode, clone_job));
+    assert_eq!(count_poll_recalls_on(&srv), polls_before);
+    assert!(clone.poll_and_handle_recalls(true).unwrap().is_empty());
+    assert_eq!(count_poll_recalls_on(&srv), polls_before);
+}
+
+#[test]
+fn stale_epoch_and_reopen_revocation_for_old_epoch_preserve_newer_lease() {
+    let srv = MockVolumeServer::new(205);
+    let blobs = MockBlobStore::new();
+    let transport = FaultHookTransport::new(Arc::clone(&srv));
+    let job = JobId::new(0, 1);
+
+    let mount = SharedVolumeMount::mount(
+        MountConfig::new(205, job, PlacementEpoch(1)),
+        Arc::clone(&transport),
+        Arc::clone(&blobs),
+        Arc::clone(&blobs),
+    )
+    .unwrap();
+
+    let file = mount.create(ROOT_INODE, "ep.txt", 0o644, 0, 0).unwrap();
+
+    // Acquire and release E1, then acquire newer E2.
+    let h1 = mount.open(file.inode, OpenFlags::EXCLUSIVE_WRITE).unwrap();
+    let (_, e1) = mount.file_lease(file.inode).unwrap();
+    mount.close(h1).unwrap();
+
+    let h2 = mount.open(file.inode, OpenFlags::EXCLUSIVE_WRITE).unwrap();
+    let (_, e2) = mount.file_lease(file.inode).unwrap();
+    assert!(e2 > e1);
+
+    // Acquire and release D1, then acquire newer D2.
+    let d1 = mount.acquire_dir_lease(ROOT_INODE).unwrap();
+    mount.handle_dir_recall(ROOT_INODE, d1).unwrap();
+    let d2 = mount.acquire_dir_lease(ROOT_INODE).unwrap();
+    assert!(d2 > d1);
+
+    // 1. Stale-epoch recalls for old epochs E1 / D1 must not untrack or clear E2 / D2.
+    assert_eq!(
+        mount.handle_file_recall(file.inode, e1).unwrap(),
+        FileRecallOutcome::AlreadyReleased {
+            inode: file.inode,
+            epoch: e1,
+        }
+    );
+    assert_eq!(
+        mount.handle_dir_recall(ROOT_INODE, d1).unwrap(),
+        DirRecallOutcome::AlreadyReleased {
+            dir_inode: ROOT_INODE,
+            epoch: d1,
+        }
+    );
+    assert_eq!(
+        mount.file_lease(file.inode),
+        Some((LeaseMode::Exclusive, e2))
+    );
+    assert!(!mount.is_lease_revoked(file.inode));
+    assert_eq!(mount.dir_lease(ROOT_INODE), Some(d2));
+    assert!(mount.session().held_leases().contains(&HeldLease::File {
+        inode: file.inode,
+        mode: LeaseMode::Exclusive,
+        epoch: e2,
+    }));
+    assert!(mount.session().held_leases().contains(&HeldLease::Dir {
+        dir_inode: ROOT_INODE,
+        epoch: d2,
+    }));
+
+    // 2. Reopen-time revocation reporting old epochs E1 / D1 (both on explicit reconnect and
+    //    automatic reopen) must not untrack or clear newer E2 / D2.
+    transport
+        .state
+        .lock()
+        .unwrap()
+        .extra_open_session_revoked
+        .extend([
+            HeldLease::File {
+                inode: file.inode,
+                mode: LeaseMode::Exclusive,
+                epoch: e1,
+            },
+            HeldLease::Dir {
+                dir_inode: ROOT_INODE,
+                epoch: d1,
+            },
+        ]);
+    let rec = mount.reconnect(PlacementEpoch(2)).unwrap();
+    assert_eq!(rec.revoked_leases.len(), 2);
+    assert_eq!(
+        mount.file_lease(file.inode),
+        Some((LeaseMode::Exclusive, e2))
+    );
+    assert!(!mount.is_lease_revoked(file.inode));
+    assert_eq!(mount.dir_lease(ROOT_INODE), Some(d2));
+    assert!(mount.session().held_leases().contains(&HeldLease::File {
+        inode: file.inode,
+        mode: LeaseMode::Exclusive,
+        epoch: e2,
+    }));
+    assert!(mount.session().held_leases().contains(&HeldLease::Dir {
+        dir_inode: ROOT_INODE,
+        epoch: d2,
+    }));
+
+    // Also verify automatic reopen_if_unchanged + reconcile_session_revocations.
+    transport
+        .state
+        .lock()
+        .unwrap()
+        .extra_open_session_revoked
+        .extend([
+            HeldLease::File {
+                inode: file.inode,
+                mode: LeaseMode::Exclusive,
+                epoch: e1,
+            },
+            HeldLease::Dir {
+                dir_inode: ROOT_INODE,
+                epoch: d1,
+            },
+        ]);
+    srv.set_disconnect_before_apply(1);
+    let _ = mount.lookup(ROOT_INODE, "ep.txt").unwrap();
+    assert_eq!(
+        mount.file_lease(file.inode),
+        Some((LeaseMode::Exclusive, e2))
+    );
+    assert!(!mount.is_lease_revoked(file.inode));
+    assert_eq!(mount.dir_lease(ROOT_INODE), Some(d2));
+    assert!(mount.session().held_leases().contains(&HeldLease::File {
+        inode: file.inode,
+        mode: LeaseMode::Exclusive,
+        epoch: e2,
+    }));
+    assert!(mount.session().held_leases().contains(&HeldLease::Dir {
+        dir_inode: ROOT_INODE,
+        epoch: d2,
+    }));
+
+    mount.close(h2).unwrap();
+    mount.handle_dir_recall(ROOT_INODE, d2).unwrap();
+}
+
+#[test]
+fn untracked_recall_notice_sends_release_without_in_flight_acquire() {
+    let srv = MockVolumeServer::new(206);
+    let blobs = MockBlobStore::new();
+    let transport_a = FaultHookTransport::new(Arc::clone(&srv));
+    let job_a = JobId::new(0, 1);
+
+    let mount_a = SharedVolumeMount::mount(
+        MountConfig::new(206, job_a, PlacementEpoch(1)),
+        Arc::clone(&transport_a),
+        Arc::clone(&blobs),
+        Arc::clone(&blobs),
+    )
+    .unwrap();
+    let mount_b = SharedVolumeMount::mount(
+        MountConfig::new(206, JobId::new(0, 2), PlacementEpoch(1)),
+        Arc::clone(&srv),
+        Arc::clone(&blobs),
+        Arc::clone(&blobs),
+    )
+    .unwrap();
+
+    let file = mount_a
+        .create(ROOT_INODE, "orphan.txt", 0o644, 0, 0)
+        .unwrap();
+
+    // Create an orphan file lease directly on the server (untracked in mount_a's cache/session).
+    let orphan_file_epoch = match mount_a
+        .session()
+        .call(VolumeRequest::AcquireLease {
+            inode: file.inode,
+            mode: LeaseMode::Exclusive,
+        })
+        .unwrap()
+    {
+        VolumeResponse::LeaseGranted { epoch, .. } => epoch,
+        other => panic!("unexpected response: {other:?}"),
+    };
+    assert!(mount_a.file_lease(file.inode).is_none());
+    assert!(srv.has_file_lease(file.inode, job_a));
+
+    // Push recall for the untracked file lease with no acquire in flight -> must send ReleaseLease!
+    transport_a
+        .state
+        .lock()
+        .unwrap()
+        .pushed_recalls
+        .push(RecallNotice::FileRecall {
+            volume_id: 206,
+            inode: file.inode,
+            epoch: orphan_file_epoch,
+            reason: RecallReason::ExclusiveConflict,
+        });
+    let outcomes = mount_a.poll_and_handle_recalls(false).unwrap();
+    assert!(matches!(
+        outcomes.as_slice(),
+        [RecallOutcome::File(FileRecallOutcome::Released { inode, epoch, .. })]
+            if *inode == file.inode && *epoch == orphan_file_epoch
+    ));
+    assert!(!srv.has_file_lease(file.inode, job_a));
+    let hb = mount_b
+        .open(file.inode, OpenFlags::EXCLUSIVE_WRITE)
+        .unwrap();
+    mount_b.close(hb).unwrap();
+
+    // Same for an untracked directory lease.
+    let orphan_dir_epoch = match mount_a
+        .session()
+        .call(VolumeRequest::AcquireDirLease {
+            dir_inode: ROOT_INODE,
+            reserved_ino_count: 16,
+        })
+        .unwrap()
+    {
+        VolumeResponse::DirLeaseGranted { epoch, .. } => epoch,
+        other => panic!("unexpected response: {other:?}"),
+    };
+    assert!(mount_a.dir_lease(ROOT_INODE).is_none());
+    assert!(srv.has_dir_lease(ROOT_INODE, job_a));
+
+    transport_a
+        .state
+        .lock()
+        .unwrap()
+        .pushed_recalls
+        .push(RecallNotice::DirRecall {
+            volume_id: 206,
+            dir_inode: ROOT_INODE,
+            epoch: orphan_dir_epoch,
+            reason: RecallReason::ExclusiveConflict,
+        });
+    let dir_outcomes = mount_a.poll_and_handle_recalls(false).unwrap();
+    assert!(matches!(
+        dir_outcomes.as_slice(),
+        [RecallOutcome::Dir(DirRecallOutcome::Released { dir_inode, epoch, ops_flushed: 0 })]
+            if *dir_inode == ROOT_INODE && *epoch == orphan_dir_epoch
+    ));
+    assert!(!srv.has_dir_lease(ROOT_INODE, job_a));
+    let d_b = mount_b.acquire_dir_lease(ROOT_INODE).unwrap();
+    mount_b.handle_dir_recall(ROOT_INODE, d_b).unwrap();
+
+    // Stale-epoch answer for a completely unknown recall is treated as success (AlreadyReleased)
+    // and leaves no pending release.
+    transport_a
+        .state
+        .lock()
+        .unwrap()
+        .pushed_recalls
+        .push(RecallNotice::FileRecall {
+            volume_id: 206,
+            inode: file.inode,
+            epoch: 99999,
+            reason: RecallReason::ExclusiveConflict,
+        });
+    let stale_out = mount_a.poll_and_handle_recalls(false).unwrap();
+    assert_eq!(
+        stale_out,
+        vec![RecallOutcome::File(FileRecallOutcome::AlreadyReleased {
+            inode: file.inode,
+            epoch: 99999,
+        })]
+    );
+    let polls_before = count_poll_recalls_on(&srv);
+    assert!(mount_a.poll_and_handle_recalls(true).unwrap().is_empty());
+    assert_eq!(count_poll_recalls_on(&srv), polls_before);
+}
+
+#[test]
+fn recall_during_in_flight_acquire_is_deferred_and_handled_on_next_poll() {
+    let srv = MockVolumeServer::new(207);
+    let blobs = MockBlobStore::new();
+    let transport_a = FaultHookTransport::new(Arc::clone(&srv));
+    let job_a = JobId::new(0, 1);
+
+    let mount_a = Arc::new(
+        SharedVolumeMount::mount(
+            MountConfig::new(207, job_a, PlacementEpoch(1)),
+            Arc::clone(&transport_a),
+            Arc::clone(&blobs),
+            Arc::clone(&blobs),
+        )
+        .unwrap(),
+    );
+    let mount_b = SharedVolumeMount::mount(
+        MountConfig::new(207, JobId::new(0, 2), PlacementEpoch(1)),
+        Arc::clone(&srv),
+        Arc::clone(&blobs),
+        Arc::clone(&blobs),
+    )
+    .unwrap();
+
+    let file = mount_a
+        .create(ROOT_INODE, "defer.txt", 0o644, 0, 0)
+        .unwrap();
+
+    // 1. File acquire: right after server grants AcquireLease (before mount_a installs entry.lease),
+    //    queue a FileRecall and invoke poll_and_handle_recalls(true). It must defer the notice
+    //    instead of discarding it or releasing prematurely.
+    let mount_a_hook = Arc::clone(&mount_a);
+    let srv_hook = Arc::clone(&srv);
+    let file_ino = file.inode;
+    transport_a.state.lock().unwrap().on_after_acquire_file = Some(Box::new(move |epoch| {
+        srv_hook.queue_recall(
+            job_a,
+            RecallNotice::FileRecall {
+                volume_id: 207,
+                inode: file_ino,
+                epoch,
+                reason: RecallReason::ExclusiveConflict,
+            },
+        );
+        let in_flight_out = mount_a_hook.poll_and_handle_recalls(true).unwrap();
+        assert!(
+            in_flight_out.is_empty(),
+            "recall arriving while acquire is in flight must be deferred, got {in_flight_out:?}"
+        );
+    }));
+
+    let hw = mount_a
+        .open(file.inode, OpenFlags::EXCLUSIVE_WRITE)
+        .unwrap();
+    let (_, ex_epoch) = mount_a
+        .file_lease(file.inode)
+        .expect("acquired lease must still be installed after deferred recall");
+    assert!(srv.has_file_lease(file.inode, job_a));
+
+    // Write dirty bytes before the next poll runs.
+    mount_a.write(hw, 0, b"deferred-file-payload").unwrap();
+
+    // Next poll_and_handle_recalls(true) handles the deferred notice, publishing dirty data and
+    // releasing the lease cleanly; polling then stops.
+    let outcomes = mount_a.poll_and_handle_recalls(true).unwrap();
+    assert!(matches!(
+        outcomes.as_slice(),
+        [RecallOutcome::File(FileRecallOutcome::Released { inode, epoch, .. })]
+            if *inode == file.inode && *epoch == ex_epoch
+    ));
+    assert!(mount_a.file_lease(file.inode).is_none());
+    assert!(!srv.has_file_lease(file.inode, job_a));
+
+    let hb = mount_b.open(file.inode, OpenFlags::READ_ONLY).unwrap();
+    assert_eq!(mount_b.read(hb, 0, 64).unwrap(), b"deferred-file-payload");
+    mount_b.close(hb).unwrap();
+    mount_a.close(hw).unwrap();
+
+    let polls_after_file = count_poll_recalls_on(&srv);
+    assert!(mount_a.poll_and_handle_recalls(true).unwrap().is_empty());
+    assert_eq!(count_poll_recalls_on(&srv), polls_after_file);
+
+    // 2. Directory acquire: same interleaving for DirRecall.
+    let mount_a_dir_hook = Arc::clone(&mount_a);
+    let srv_dir_hook = Arc::clone(&srv);
+    transport_a.state.lock().unwrap().on_after_acquire_dir = Some(Box::new(move |epoch| {
+        srv_dir_hook.queue_recall(
+            job_a,
+            RecallNotice::DirRecall {
+                volume_id: 207,
+                dir_inode: ROOT_INODE,
+                epoch,
+                reason: RecallReason::ExclusiveConflict,
+            },
+        );
+        let in_flight_out = mount_a_dir_hook.poll_and_handle_recalls(true).unwrap();
+        assert!(
+            in_flight_out.is_empty(),
+            "dir recall arriving while acquire is in flight must be deferred, got {in_flight_out:?}"
+        );
+    }));
+
+    let dir_ep = mount_a.acquire_dir_lease(ROOT_INODE).unwrap();
+    assert_eq!(mount_a.dir_lease(ROOT_INODE), Some(dir_ep));
+    mount_a
+        .create(ROOT_INODE, "under_deferred_dir.txt", 0o644, 0, 0)
+        .unwrap();
+
+    let dir_outcomes = mount_a.poll_and_handle_recalls(true).unwrap();
+    assert!(matches!(
+        dir_outcomes.as_slice(),
+        [RecallOutcome::Dir(DirRecallOutcome::Released { dir_inode, epoch, ops_flushed: 1 })]
+            if *dir_inode == ROOT_INODE && *epoch == dir_ep
+    ));
+    assert!(mount_a.dir_lease(ROOT_INODE).is_none());
+    assert!(!srv.has_dir_lease(ROOT_INODE, job_a));
+    assert!(mount_b.lookup(ROOT_INODE, "under_deferred_dir.txt").is_ok());
+
+    let polls_after_dir = count_poll_recalls_on(&srv);
+    assert!(mount_a.poll_and_handle_recalls(true).unwrap().is_empty());
+    assert_eq!(count_poll_recalls_on(&srv), polls_after_dir);
+}
+
+#[test]
+fn open_failed_fetch_getattr_does_not_leave_held_lease() {
+    let srv = MockVolumeServer::new(208);
+    let blobs = MockBlobStore::new();
+    let transport_a = FaultHookTransport::new(Arc::clone(&srv));
+    let job_a = JobId::new(0, 1);
+
+    let mount_a = SharedVolumeMount::mount(
+        MountConfig::new(208, job_a, PlacementEpoch(1)),
+        Arc::clone(&transport_a),
+        Arc::clone(&blobs),
+        Arc::clone(&blobs),
+    )
+    .unwrap();
+    let mount_b = SharedVolumeMount::mount(
+        MountConfig::new(208, JobId::new(0, 2), PlacementEpoch(1)),
+        Arc::clone(&srv),
+        Arc::clone(&blobs),
+        Arc::clone(&blobs),
+    )
+    .unwrap();
+
+    // Create file via Mount B so Mount A does NOT have it cached (need_attr == true in open()).
+    let file = mount_b
+        .create(ROOT_INODE, "uncached.txt", 0o644, 0, 0)
+        .unwrap();
+
+    // Fail Getattr once with Timeout right after Mount A's AcquireLease succeeds.
+    transport_a
+        .state
+        .lock()
+        .unwrap()
+        .getattr_faults
+        .push_back((FaultMode::BeforeApply, VolumeClientError::Timeout));
+
+    assert_eq!(
+        mount_a.open(file.inode, OpenFlags::READ_WRITE),
+        Err(VolumeClientError::Timeout)
+    );
+    assert!(mount_a.file_lease(file.inode).is_none());
+    assert!(
+        mount_a.session().held_leases().is_empty(),
+        "failed fetch_getattr in open() must not leave a tracked lease in session"
+    );
+    assert!(
+        !srv.has_file_lease(file.inode, job_a),
+        "failed fetch_getattr in open() must release the acquired lease on the server"
+    );
+
+    // Mount B can acquire Exclusive immediately, and Mount A sends zero PollRecalls.
+    let hb = mount_b
+        .open(file.inode, OpenFlags::EXCLUSIVE_WRITE)
+        .unwrap();
+    mount_b.close(hb).unwrap();
+
+    let polls_before = count_poll_recalls_on(&srv);
+    assert!(mount_a.poll_and_handle_recalls(true).unwrap().is_empty());
+    assert_eq!(count_poll_recalls_on(&srv), polls_before);
+}
+
+#[test]
+fn acquire_over_pending_release_retries_release_first() {
+    let srv = MockVolumeServer::new(209);
+    let blobs = MockBlobStore::new();
+    let transport = FaultHookTransport::new(Arc::clone(&srv));
+    let job = JobId::new(0, 1);
+
+    let mount = SharedVolumeMount::mount(
+        MountConfig::new(209, job, PlacementEpoch(1)),
+        Arc::clone(&transport),
+        Arc::clone(&blobs),
+        Arc::clone(&blobs),
+    )
+    .unwrap();
+
+    let file = mount.create(ROOT_INODE, "reacq.txt", 0o644, 0, 0).unwrap();
+
+    // 1. File lease: fail idle release before apply -> pending release recorded for E1.
+    let h1 = mount.open(file.inode, OpenFlags::EXCLUSIVE_WRITE).unwrap();
+    let (_, e1) = mount.file_lease(file.inode).unwrap();
+    transport
+        .state
+        .lock()
+        .unwrap()
+        .release_file_faults
+        .push_back((FaultMode::BeforeApply, VolumeClientError::Timeout));
+    assert_eq!(mount.close(h1), Err(VolumeClientError::Timeout));
+    assert!(srv.has_file_lease(file.inode, job));
+
+    // If the retried release fails again, open() must fail with that error and NOT send AcquireLease.
+    transport
+        .state
+        .lock()
+        .unwrap()
+        .release_file_faults
+        .push_back((FaultMode::BeforeApply, VolumeClientError::Timeout));
+    let log_start = srv.rpc_log().len();
+    assert_eq!(
+        mount.open(file.inode, OpenFlags::EXCLUSIVE_WRITE),
+        Err(VolumeClientError::Timeout)
+    );
+    assert!(
+        !srv.rpc_log()[log_start..]
+            .iter()
+            .any(|r| matches!(r.request, VolumeRequest::AcquireLease { .. })),
+        "AcquireLease must not be sent while pending release retry still fails"
+    );
+
+    // Once the release succeeds, open() retries ReleaseLease(E1) FIRST, then AcquireLease gets E2 != E1.
+    let log_start = srv.rpc_log().len();
+    let h2 = mount.open(file.inode, OpenFlags::EXCLUSIVE_WRITE).unwrap();
+    let (_, e2) = mount.file_lease(file.inode).unwrap();
+    assert_ne!(
+        e2, e1,
+        "new acquire must not reuse pending-release epoch E1"
+    );
+    let slice = &srv.rpc_log()[log_start..];
+    let rel_idx = slice
+        .iter()
+        .position(|r| {
+            matches!(
+                r.request,
+                VolumeRequest::ReleaseLease { inode, epoch } if inode == file.inode && epoch == e1
+            )
+        })
+        .expect("ReleaseLease(E1) must be retried before AcquireLease");
+    let acq_idx = slice
+        .iter()
+        .position(|r| matches!(r.request, VolumeRequest::AcquireLease { inode, .. } if inode == file.inode))
+        .expect("AcquireLease must follow successful pending release retry");
+    assert!(rel_idx < acq_idx);
+    mount.close(h2).unwrap();
+
+    // 2. Directory lease: same rule for AcquireDirLease over pending ReleaseDirLease.
+    let d1 = mount.acquire_dir_lease(ROOT_INODE).unwrap();
+    transport
+        .state
+        .lock()
+        .unwrap()
+        .release_dir_faults
+        .push_back((FaultMode::BeforeApply, VolumeClientError::Timeout));
+    assert_eq!(
+        mount.handle_dir_recall(ROOT_INODE, d1),
+        Err(VolumeClientError::Timeout)
+    );
+    assert!(srv.has_dir_lease(ROOT_INODE, job));
+
+    // Failing retry aborts AcquireDirLease without sending it.
+    transport
+        .state
+        .lock()
+        .unwrap()
+        .release_dir_faults
+        .push_back((FaultMode::BeforeApply, VolumeClientError::Timeout));
+    let log_start = srv.rpc_log().len();
+    assert_eq!(
+        mount.acquire_dir_lease(ROOT_INODE),
+        Err(VolumeClientError::Timeout)
+    );
+    assert!(
+        !srv.rpc_log()[log_start..]
+            .iter()
+            .any(|r| matches!(r.request, VolumeRequest::AcquireDirLease { .. }))
+    );
+
+    // Succeeding retry sends ReleaseDirLease(D1) strictly before AcquireDirLease -> D2 != D1.
+    let log_start = srv.rpc_log().len();
+    let d2 = mount.acquire_dir_lease(ROOT_INODE).unwrap();
+    assert_ne!(d2, d1);
+    let slice = &srv.rpc_log()[log_start..];
+    let rel_idx = slice
+        .iter()
+        .position(|r| {
+            matches!(
+                r.request,
+                VolumeRequest::ReleaseDirLease { dir_inode, epoch }
+                    if dir_inode == ROOT_INODE && epoch == d1
+            )
+        })
+        .expect("ReleaseDirLease(D1) must precede AcquireDirLease");
+    let acq_idx = slice
+        .iter()
+        .position(|r| matches!(r.request, VolumeRequest::AcquireDirLease { dir_inode, .. } if dir_inode == ROOT_INODE))
+        .expect("AcquireDirLease must follow pending release retry");
+    assert!(rel_idx < acq_idx);
+    mount.handle_dir_recall(ROOT_INODE, d2).unwrap();
+}
+
+#[test]
+fn write_during_recall_in_progress_does_not_resurrect_lease() {
+    let srv = MockVolumeServer::new(210);
+    let blobs = MockBlobStore::new();
+    let transport = FaultHookTransport::new(Arc::clone(&srv));
+    let job = JobId::new(0, 1);
+
+    let mount = Arc::new(
+        SharedVolumeMount::mount(
+            MountConfig::new(210, job, PlacementEpoch(1)),
+            Arc::clone(&transport),
+            Arc::clone(&blobs),
+            Arc::clone(&blobs),
+        )
+        .unwrap(),
+    );
+
+    let file = mount
+        .create(ROOT_INODE, "resurrect.txt", 0o644, 0, 0)
+        .unwrap();
+    let hw = mount.open(file.inode, OpenFlags::EXCLUSIVE_WRITE).unwrap();
+    let (_, ex_epoch) = mount.file_lease(file.inode).unwrap();
+    mount.write(hw, 0, b"before-recall").unwrap();
+
+    // During recall publish (recalling == true, ReleaseLease not yet sent), a concurrent write
+    // must NOT re-acquire the same epoch and clear `recalling`.
+    let mount_hook = Arc::clone(&mount);
+    let write_result = Arc::new(Mutex::new(None));
+    let write_result_hook = Arc::clone(&write_result);
+    transport.state.lock().unwrap().on_before_publish = Some(Box::new(move || {
+        let res = mount_hook.write(hw, 0, b"during-recall-attempt");
+        *write_result_hook.lock().unwrap() = Some(res);
+    }));
+
+    let log_start = srv.rpc_log().len();
+    let outcome = mount.handle_file_recall(file.inode, ex_epoch).unwrap();
+    assert!(matches!(
+        outcome,
+        FileRecallOutcome::Released { inode, epoch, .. }
+            if inode == file.inode && epoch == ex_epoch
+    ));
+
+    let res = write_result
+        .lock()
+        .unwrap()
+        .take()
+        .expect("on_before_publish hook must have run");
+    assert!(
+        matches!(res, Err(VolumeClientError::LeasePendingRecall { inode, .. }) if inode == file.inode),
+        "write during in-progress recall must be rejected with LeasePendingRecall, got {res:?}"
+    );
+    assert!(
+        !srv.rpc_log()[log_start..]
+            .iter()
+            .any(|r| matches!(r.request, VolumeRequest::AcquireLease { .. })),
+        "write during recall must not issue AcquireLease"
+    );
+    assert!(mount.file_lease(file.inode).is_none());
+    assert!(!srv.has_file_lease(file.inode, job));
+    mount.close(hw).unwrap();
+}
+
+#[test]
+fn reconnect_replayed_acquire_is_tracked_and_released_on_recall() {
+    let srv = MockVolumeServer::new(211);
+    let blobs = MockBlobStore::new();
+    let job_a = JobId::new(0, 1);
+
+    let mount_a = SharedVolumeMount::mount(
+        MountConfig::new(211, job_a, PlacementEpoch(1)).with_max_reconnect_retries(0),
+        Arc::clone(&srv),
+        Arc::clone(&blobs),
+        Arc::clone(&blobs),
+    )
+    .unwrap();
+    let mount_b = SharedVolumeMount::mount(
+        MountConfig::new(211, JobId::new(0, 2), PlacementEpoch(1)),
+        Arc::clone(&srv),
+        Arc::clone(&blobs),
+        Arc::clone(&blobs),
+    )
+    .unwrap();
+
+    let file = mount_a
+        .create(ROOT_INODE, "replayed.txt", 0o644, 0, 0)
+        .unwrap();
+
+    // Disconnect before apply on AcquireLease -> fails and stays in session.pending_unacked.
+    srv.set_disconnect_before_apply(1);
+    assert!(
+        mount_a
+            .open(file.inode, OpenFlags::EXCLUSIVE_WRITE)
+            .unwrap_err()
+            .is_transient_disconnect()
+    );
+    assert!(!srv.has_file_lease(file.inode, job_a));
+
+    // Reconnect replays AcquireLease with nobody waiting for the reply; server grants it!
+    let rec = mount_a.reconnect(PlacementEpoch(2)).unwrap();
+    assert_eq!(rec.replayed.len(), 1);
+    assert!(matches!(
+        rec.replayed[0].1,
+        Ok(VolumeResponse::LeaseGranted { .. })
+    ));
+    assert!(srv.has_file_lease(file.inode, job_a));
+    assert!(
+        !mount_a.session().held_leases().is_empty(),
+        "replayed AcquireLease grant must be tracked in session.held_leases"
+    );
+
+    // Mount B contends -> service queues FileRecall for Mount A.
+    assert!(matches!(
+        mount_b.open(file.inode, OpenFlags::EXCLUSIVE_WRITE),
+        Err(VolumeClientError::LeasePendingRecall { .. })
+    ));
+
+    // Mount A polls (because session tracks the replayed grant) and Decision 4 releases it!
+    let outcomes = mount_a.poll_and_handle_recalls(true).unwrap();
+    assert!(matches!(
+        outcomes.as_slice(),
+        [RecallOutcome::File(FileRecallOutcome::Released { inode, .. })] if *inode == file.inode
+    ));
+    assert!(!srv.has_file_lease(file.inode, job_a));
+    assert!(mount_a.session().held_leases().is_empty());
+
+    // Mount B can now acquire Exclusive immediately, and Mount A stops polling.
+    let hb = mount_b
+        .open(file.inode, OpenFlags::EXCLUSIVE_WRITE)
+        .unwrap();
+    mount_b.close(hb).unwrap();
+
+    let polls_before = count_poll_recalls_on(&srv);
+    assert!(mount_a.poll_and_handle_recalls(true).unwrap().is_empty());
+    assert_eq!(count_poll_recalls_on(&srv), polls_before);
+}
+
+#[test]
+fn concurrent_open_racing_release_lease_from_recall_gets_new_epoch() {
+    let srv = MockVolumeServer::new(212);
+    let blobs = MockBlobStore::new();
+    let transport = FaultHookTransport::new(Arc::clone(&srv));
+    let job = JobId::new(0, 1);
+
+    let mount = Arc::new(
+        SharedVolumeMount::mount(
+            MountConfig::new(212, job, PlacementEpoch(1)),
+            Arc::clone(&transport),
+            Arc::clone(&blobs),
+            Arc::clone(&blobs),
+        )
+        .unwrap(),
+    );
+
+    let file = mount
+        .create(ROOT_INODE, "race_recall.txt", 0o644, 0, 0)
+        .unwrap();
+    let h1 = mount.open(file.inode, OpenFlags::EXCLUSIVE_WRITE).unwrap();
+    let (_, e1) = mount.file_lease(file.inode).unwrap();
+
+    // First, the recall's ReleaseLease(E1) times out BeforeApply, finishing the active recall
+    // with PendingRelease::File(E1) recorded. Then Stage 1 of poll_and_handle_recalls retries
+    // ReleaseLease(E1) while a concurrent open races it at on_before_release_file.
+    transport
+        .state
+        .lock()
+        .unwrap()
+        .release_file_faults
+        .push_back((FaultMode::BeforeApply, VolumeClientError::Timeout));
+    assert_eq!(
+        mount.handle_file_recall(file.inode, e1),
+        Err(VolumeClientError::Timeout)
+    );
+
+    let mount_hook = Arc::clone(&mount);
+    let ino = file.inode;
+    let hook_out = Arc::new(Mutex::new(None));
+    let hook_out_clone = Arc::clone(&hook_out);
+    transport.state.lock().unwrap().on_before_release_file = Some(Box::new(move || {
+        let h2 = mount_hook.open(ino, OpenFlags::EXCLUSIVE_WRITE).unwrap();
+        let lease_after = mount_hook.file_lease(ino);
+        *hook_out_clone.lock().unwrap() = Some((h2, lease_after));
+    }));
+
+    let log_start = srv.rpc_log().len();
+    assert!(mount.poll_and_handle_recalls(true).unwrap().is_empty());
+
+    let (h2, lease_after) = hook_out
+        .lock()
+        .unwrap()
+        .take()
+        .expect("on_before_release_file hook must have run");
+    let (_, e2) = lease_after.expect("concurrent open must hold a lease");
+    assert_ne!(
+        e2, e1,
+        "concurrent open racing ReleaseLease must flush E1 first and acquire a newer epoch"
+    );
+    assert!(e2 > e1);
+
+    let slice = &srv.rpc_log()[log_start..];
+    let first_rel_idx = slice
+        .iter()
+        .position(|r| {
+            matches!(
+                r.request,
+                VolumeRequest::ReleaseLease { inode, epoch } if inode == file.inode && epoch == e1
+            )
+        })
+        .expect("ReleaseLease(E1) must reach the service");
+    let acq_idx = slice
+        .iter()
+        .position(|r| matches!(r.request, VolumeRequest::AcquireLease { inode, .. } if inode == file.inode))
+        .expect("AcquireLease must follow the confirmed release");
+    assert!(
+        first_rel_idx < acq_idx,
+        "ReleaseLease(E1) must be confirmed before AcquireLease is sent"
+    );
+
+    assert_eq!(
+        mount.file_lease(file.inode),
+        Some((LeaseMode::Exclusive, e2))
+    );
+    assert_eq!(
+        srv.file_lease_epoch(file.inode, job),
+        Some(e2),
+        "service must still hold the newer epoch E2 after the racing ReleaseLease(E1) finishes"
+    );
+
+    mount.close(h1).unwrap();
+    mount.close(h2).unwrap();
+    assert!(!srv.has_file_lease(file.inode, job));
+}
+
+#[test]
+fn concurrent_open_racing_idle_release_gets_new_epoch() {
+    let srv = MockVolumeServer::new(213);
+    let blobs = MockBlobStore::new();
+    let transport = FaultHookTransport::new(Arc::clone(&srv));
+    let job = JobId::new(0, 1);
+
+    let mount = Arc::new(
+        SharedVolumeMount::mount(
+            MountConfig::new(213, job, PlacementEpoch(1)),
+            Arc::clone(&transport),
+            Arc::clone(&blobs),
+            Arc::clone(&blobs),
+        )
+        .unwrap(),
+    );
+
+    let file = mount
+        .create(ROOT_INODE, "race_idle.txt", 0o644, 0, 0)
+        .unwrap();
+    let h1 = mount.open(file.inode, OpenFlags::EXCLUSIVE_WRITE).unwrap();
+    let (_, e1) = mount.file_lease(file.inode).unwrap();
+
+    let mount_hook = Arc::clone(&mount);
+    let ino = file.inode;
+    let hook_out = Arc::new(Mutex::new(None));
+    let hook_out_clone = Arc::clone(&hook_out);
+    transport.state.lock().unwrap().on_before_release_file = Some(Box::new(move || {
+        let h2 = mount_hook.open(ino, OpenFlags::EXCLUSIVE_WRITE).unwrap();
+        let lease_after = mount_hook.file_lease(ino);
+        *hook_out_clone.lock().unwrap() = Some((h2, lease_after));
+    }));
+
+    let log_start = srv.rpc_log().len();
+    mount.close(h1).unwrap();
+
+    let (h2, lease_after) = hook_out
+        .lock()
+        .unwrap()
+        .take()
+        .expect("on_before_release_file hook must have run");
+    let (_, e2) = lease_after.expect("concurrent open must hold a lease");
+    assert_ne!(e2, e1);
+    assert!(e2 > e1);
+
+    let slice = &srv.rpc_log()[log_start..];
+    let first_rel_idx = slice
+        .iter()
+        .position(|r| {
+            matches!(
+                r.request,
+                VolumeRequest::ReleaseLease { inode, epoch } if inode == file.inode && epoch == e1
+            )
+        })
+        .expect("ReleaseLease(E1) must precede AcquireLease");
+    let acq_idx = slice
+        .iter()
+        .position(|r| matches!(r.request, VolumeRequest::AcquireLease { inode, .. } if inode == file.inode))
+        .expect("AcquireLease must run after ReleaseLease(E1)");
+    assert!(first_rel_idx < acq_idx);
+
+    assert_eq!(
+        mount.file_lease(file.inode),
+        Some((LeaseMode::Exclusive, e2))
+    );
+    assert_eq!(srv.file_lease_epoch(file.inode, job), Some(e2));
+
+    mount.write(h2, 0, b"written-under-e2").unwrap();
+    mount.close(h2).unwrap();
+    assert!(!srv.has_file_lease(file.inode, job));
+
+    // Also verify that if the outer releaser's ReleaseLease(E3) fails with Timeout AFTER the
+    // concurrent open flusher already confirmed E3, E3 is NOT re-inserted into pending_releases.
+    let h3 = mount.open(file.inode, OpenFlags::EXCLUSIVE_WRITE).unwrap();
+    let (_, e3) = mount.file_lease(file.inode).unwrap();
+    let mount_hook2 = Arc::clone(&mount);
+    let transport_hook2 = Arc::clone(&transport);
+    let hook_out2 = Arc::new(Mutex::new(None));
+    let hook_out2_clone = Arc::clone(&hook_out2);
+    transport.state.lock().unwrap().on_before_release_file = Some(Box::new(move || {
+        let h4 = mount_hook2.open(ino, OpenFlags::EXCLUSIVE_WRITE).unwrap();
+        let lease_after = mount_hook2.file_lease(ino);
+        // Inject Timeout for the outer releaser's ReleaseLease(E3) after open already confirmed E3.
+        transport_hook2
+            .state
+            .lock()
+            .unwrap()
+            .release_file_faults
+            .push_back((FaultMode::BeforeApply, VolumeClientError::Timeout));
+        *hook_out2_clone.lock().unwrap() = Some((h4, lease_after));
+    }));
+
+    assert_eq!(mount.close(h3), Err(VolumeClientError::Timeout));
+    let (h4, lease_after2) = hook_out2.lock().unwrap().take().unwrap();
+    let (_, e4) = lease_after2.unwrap();
+    assert!(e4 > e3);
+    assert_eq!(srv.file_lease_epoch(file.inode, job), Some(e4));
+
+    mount.close(h4).unwrap();
+    assert!(!srv.has_file_lease(file.inode, job));
+
+    // Polling must not retry already-confirmed E3 and must send zero PollRecalls.
+    let log_start = srv.rpc_log().len();
+    assert!(mount.poll_and_handle_recalls(true).unwrap().is_empty());
+    assert!(
+        srv.rpc_log()[log_start..].is_empty(),
+        "already-confirmed E3 must not be re-inserted into pending_releases after outer timeout"
+    );
+}
+
+#[test]
+fn concurrent_shared_write_open_racing_idle_release_keeps_server_lease() {
+    let srv = MockVolumeServer::new(214);
+    let blobs = MockBlobStore::new();
+    let transport = FaultHookTransport::new(Arc::clone(&srv));
+    let job = JobId::new(0, 1);
+
+    let mount = Arc::new(
+        SharedVolumeMount::mount(
+            MountConfig::new(214, job, PlacementEpoch(1)),
+            Arc::clone(&transport),
+            Arc::clone(&blobs),
+            Arc::clone(&blobs),
+        )
+        .unwrap(),
+    );
+
+    let file = mount
+        .create(ROOT_INODE, "race_shared.txt", 0o644, 0, 0)
+        .unwrap();
+    let h1 = mount.open(file.inode, OpenFlags::SHARED_WRITE).unwrap();
+    let (mode1, e1) = mount.file_lease(file.inode).unwrap();
+    assert_eq!(mode1, LeaseMode::SharedWrite);
+
+    // While a second SHARED_WRITE open has entered InFlightAcquireGuard, passed
+    // flush_pending_releases_for_target, and received E1 back from the service, h1 closes and
+    // calls maybe_release_idle_lease: it must skip releasing E1 while the acquire is in flight.
+    let mount_hook = Arc::clone(&mount);
+    let closed_in_hook = Arc::new(Mutex::new(false));
+    let closed_flag = Arc::clone(&closed_in_hook);
+    transport.state.lock().unwrap().on_after_acquire_file = Some(Box::new(move |granted_ep| {
+        assert_eq!(granted_ep, e1);
+        mount_hook.close(h1).unwrap();
+        *closed_flag.lock().unwrap() = true;
+    }));
+
+    let h2 = mount.open(file.inode, OpenFlags::SHARED_WRITE).unwrap();
+    assert!(*closed_in_hook.lock().unwrap());
+
+    assert_eq!(
+        mount.file_lease(file.inode),
+        Some((LeaseMode::SharedWrite, e1))
+    );
+    assert_eq!(
+        srv.file_lease_epoch(file.inode, job),
+        Some(e1),
+        "maybe_release_idle_lease must not release E1 while a SharedWrite acquire is in flight"
+    );
+
+    // Subsequent write and close must publish cleanly under E1 and release it once idle.
+    mount.write(h2, 0, b"shared-payload").unwrap();
+    mount.close(h2).unwrap();
+    assert!(!srv.has_file_lease(file.inode, job));
+
+    let polls_before = count_poll_recalls_on(&srv);
+    assert!(mount.poll_and_handle_recalls(true).unwrap().is_empty());
+    assert_eq!(count_poll_recalls_on(&srv), polls_before);
+}
+
+#[test]
+fn concurrent_acquire_dir_lease_racing_release_dir_lease_gets_new_epoch_and_keeps_create() {
+    let srv = MockVolumeServer::new(215);
+    let blobs = MockBlobStore::new();
+    let transport = FaultHookTransport::new(Arc::clone(&srv));
+    let job = JobId::new(0, 1);
+
+    let mount = Arc::new(
+        SharedVolumeMount::mount(
+            MountConfig::new(215, job, PlacementEpoch(1)),
+            Arc::clone(&transport),
+            Arc::clone(&blobs),
+            Arc::clone(&blobs),
+        )
+        .unwrap(),
+    );
+    let mount_b = SharedVolumeMount::mount(
+        MountConfig::new(215, JobId::new(0, 2), PlacementEpoch(1)),
+        Arc::clone(&srv),
+        Arc::clone(&blobs),
+        Arc::clone(&blobs),
+    )
+    .unwrap();
+
+    let d1 = mount.acquire_dir_lease(ROOT_INODE).unwrap();
+
+    // First, the recall's ReleaseDirLease(D1) times out BeforeApply, finishing the active recall
+    // with PendingRelease::Dir(D1) recorded. Then Stage 1 of poll_and_handle_recalls retries
+    // ReleaseDirLease(D1) while a concurrent acquire_dir_lease races it at on_before_release_dir.
+    transport
+        .state
+        .lock()
+        .unwrap()
+        .release_dir_faults
+        .push_back((FaultMode::BeforeApply, VolumeClientError::Timeout));
+    assert_eq!(
+        mount.handle_dir_recall(ROOT_INODE, d1),
+        Err(VolumeClientError::Timeout)
+    );
+
+    let mount_hook = Arc::clone(&mount);
+    let hook_epoch = Arc::new(Mutex::new(None));
+    let hook_epoch_clone = Arc::clone(&hook_epoch);
+    transport.state.lock().unwrap().on_before_release_dir = Some(Box::new(move || {
+        let d2 = mount_hook.acquire_dir_lease(ROOT_INODE).unwrap();
+        mount_hook
+            .create(ROOT_INODE, "kept_after_race.txt", 0o644, 0, 0)
+            .unwrap();
+        *hook_epoch_clone.lock().unwrap() = Some(d2);
+    }));
+
+    let log_start = srv.rpc_log().len();
+    assert!(mount.poll_and_handle_recalls(true).unwrap().is_empty());
+
+    let d2 = hook_epoch
+        .lock()
+        .unwrap()
+        .take()
+        .expect("on_before_release_dir hook must have run");
+    assert_ne!(
+        d2, d1,
+        "concurrent acquire_dir_lease racing ReleaseDirLease must get a newer epoch"
+    );
+    assert!(d2 > d1);
+
+    let slice = &srv.rpc_log()[log_start..];
+    let first_rel_idx = slice
+        .iter()
+        .position(|r| {
+            matches!(
+                r.request,
+                VolumeRequest::ReleaseDirLease { dir_inode, epoch }
+                    if dir_inode == ROOT_INODE && epoch == d1
+            )
+        })
+        .expect("ReleaseDirLease(D1) must precede AcquireDirLease");
+    let acq_idx = slice
+        .iter()
+        .position(|r| {
+            matches!(
+                r.request,
+                VolumeRequest::AcquireDirLease { dir_inode, .. } if dir_inode == ROOT_INODE
+            )
+        })
+        .expect("AcquireDirLease must follow ReleaseDirLease(D1)");
+    assert!(first_rel_idx < acq_idx);
+
+    assert_eq!(mount.dir_lease(ROOT_INODE), Some(d2));
+    assert_eq!(srv.dir_lease_epoch(ROOT_INODE, job), Some(d2));
+
+    // The local create buffered under D2 must flush cleanly to the service (not lost!).
+    assert_eq!(mount.flush_dir_batch(ROOT_INODE).unwrap(), 1);
+    mount.handle_dir_recall(ROOT_INODE, d2).unwrap();
+    assert!(!srv.has_dir_lease(ROOT_INODE, job));
+    assert!(mount_b.lookup(ROOT_INODE, "kept_after_race.txt").is_ok());
+}
+
+#[test]
+fn handover_locks_timeout_during_poll_recall_retries_and_does_not_wedge() {
+    let srv = MockVolumeServer::new(216);
+    let blobs = MockBlobStore::new();
+    let transport_a = FaultHookTransport::new(Arc::clone(&srv));
+    let job_a = JobId::new(0, 1);
+
+    let mount_a = SharedVolumeMount::mount(
+        MountConfig::new(216, job_a, PlacementEpoch(1)),
+        Arc::clone(&transport_a),
+        Arc::clone(&blobs),
+        Arc::clone(&blobs),
+    )
+    .unwrap();
+    let mount_b = SharedVolumeMount::mount(
+        MountConfig::new(216, JobId::new(0, 2), PlacementEpoch(1)),
+        Arc::clone(&srv),
+        Arc::clone(&blobs),
+        Arc::clone(&blobs),
+    )
+    .unwrap();
+
+    let file = mount_a
+        .create(ROOT_INODE, "locked_recall.txt", 0o644, 0, 0)
+        .unwrap();
+    let hw = mount_a
+        .open(file.inode, OpenFlags::EXCLUSIVE_WRITE)
+        .unwrap();
+    let (_, e1) = mount_a.file_lease(file.inode).unwrap();
+    mount_a.write(hw, 0, b"locked-data").unwrap();
+    assert_eq!(
+        mount_a
+            .lock(file.inode, 42, LockKind::Exclusive, 0, 4096)
+            .unwrap(),
+        LockResult::Acquired
+    );
+
+    // Mount B contends, queuing FileRecall(file.inode, e1) on the service.
+    assert!(matches!(
+        mount_b.open(file.inode, OpenFlags::EXCLUSIVE_WRITE),
+        Err(VolumeClientError::LeasePendingRecall { .. })
+    ));
+
+    // Inject one Timeout before apply on HandoverLocks.
+    transport_a
+        .state
+        .lock()
+        .unwrap()
+        .handover_locks_faults
+        .push_back((FaultMode::BeforeApply, VolumeClientError::Timeout));
+
+    // First poll drains FileRecall from the service, publishes dirty bytes, and fails on HandoverLocks.
+    assert_eq!(
+        mount_a.poll_and_handle_recalls(true),
+        Err(VolumeClientError::Timeout)
+    );
+    assert!(srv.has_file_lease(file.inode, job_a));
+
+    // Next poll retries the re-deferred FileRecall (service will NOT re-send it), hands over the
+    // lock, releases E1, and stops polling.
+    let outcomes = mount_a.poll_and_handle_recalls(true).unwrap();
+    assert!(matches!(
+        outcomes.as_slice(),
+        [RecallOutcome::File(FileRecallOutcome::Released {
+            inode,
+            epoch,
+            locks_handed_over: 1,
+            ..
+        })] if *inode == file.inode && *epoch == e1
+    ));
+    assert!(mount_a.file_lease(file.inode).is_none());
+    assert!(!srv.has_file_lease(file.inode, job_a));
+
+    // The handed-over lock reached the service and contends with Mount B.
+    let srv_locks = srv.server_locks(file.inode);
+    assert_eq!(srv_locks.len(), 1);
+    assert_eq!(srv_locks[0].owner, 42);
+    assert_eq!(
+        mount_b
+            .lock(file.inode, 99, LockKind::Exclusive, 0, 4096)
+            .unwrap(),
+        LockResult::Contended
+    );
+
+    // Polling stops once the recall completes.
+    let polls_after = count_poll_recalls_on(&srv);
+    assert!(mount_a.poll_and_handle_recalls(true).unwrap().is_empty());
+    assert_eq!(count_poll_recalls_on(&srv), polls_after);
+
+    // Inode is NOT wedged: write and open for write succeed afterwards.
+    mount_a.write(hw, 0, b"after-handover-retry").unwrap();
+    let hw2 = mount_a.open(file.inode, OpenFlags::READ_WRITE).unwrap();
+    mount_a.close(hw2).unwrap();
+    mount_a.close(hw).unwrap();
+    mount_a.unlock(file.inode, 42, 0, 4096).unwrap();
+
+    // Termination check: if HandoverLocks fails and the service revokes the lease before retry,
+    // the next poll returns RevokedPreservedDirty and stops polling (never re-defers forever).
+    let hw3 = mount_a
+        .open(file.inode, OpenFlags::EXCLUSIVE_WRITE)
+        .unwrap();
+    let (_, e3) = mount_a.file_lease(file.inode).unwrap();
+    assert_eq!(
+        mount_a
+            .lock(file.inode, 43, LockKind::Exclusive, 0, 4096)
+            .unwrap(),
+        LockResult::Acquired
+    );
+    srv.queue_recall(
+        job_a,
+        RecallNotice::FileRecall {
+            volume_id: 216,
+            inode: file.inode,
+            epoch: e3,
+            reason: RecallReason::ExclusiveConflict,
+        },
+    );
+    transport_a
+        .state
+        .lock()
+        .unwrap()
+        .handover_locks_faults
+        .push_back((FaultMode::BeforeApply, VolumeClientError::Timeout));
+    assert_eq!(
+        mount_a.poll_and_handle_recalls(true),
+        Err(VolumeClientError::Timeout)
+    );
+    srv.force_revoke_file_lease(file.inode, job_a);
+
+    let revoked = mount_a.poll_and_handle_recalls(true).unwrap();
+    assert!(matches!(
+        revoked.as_slice(),
+        [RecallOutcome::File(FileRecallOutcome::RevokedPreservedDirty { inode, epoch, .. })]
+            if *inode == file.inode && *epoch == e3
+    ));
+    let polls_done = count_poll_recalls_on(&srv);
+    assert!(mount_a.poll_and_handle_recalls(true).unwrap().is_empty());
+    assert_eq!(count_poll_recalls_on(&srv), polls_done);
+    mount_a.close(hw3).unwrap();
+}
+
+#[test]
+fn publish_dir_batch_timeout_during_poll_recall_retries_and_preserves_creates() {
+    let srv = MockVolumeServer::new(217);
+    let blobs = MockBlobStore::new();
+    let transport_a = FaultHookTransport::new(Arc::clone(&srv));
+    let job_a = JobId::new(0, 1);
+
+    let mount_a = SharedVolumeMount::mount(
+        MountConfig::new(217, job_a, PlacementEpoch(1)),
+        Arc::clone(&transport_a),
+        Arc::clone(&blobs),
+        Arc::clone(&blobs),
+    )
+    .unwrap();
+    let mount_b = SharedVolumeMount::mount(
+        MountConfig::new(217, JobId::new(0, 2), PlacementEpoch(1)),
+        Arc::clone(&srv),
+        Arc::clone(&blobs),
+        Arc::clone(&blobs),
+    )
+    .unwrap();
+
+    let dir_ep = mount_a.acquire_dir_lease(ROOT_INODE).unwrap();
+    mount_a
+        .create(ROOT_INODE, "batch_1.txt", 0o644, 0, 0)
+        .unwrap();
+    mount_a
+        .create(ROOT_INODE, "batch_2.txt", 0o644, 0, 0)
+        .unwrap();
+
+    // Mount B's lookup conflicts with Mount A's dir lease and queues DirRecall on the service.
+    assert_eq!(
+        mount_b.lookup(ROOT_INODE, "batch_1.txt"),
+        Err(VolumeClientError::DirLeasePendingRecall {
+            dir_inode: ROOT_INODE,
+            holder_job_id: job_a,
+        })
+    );
+
+    // Inject one Timeout before apply on PublishDirBatch.
+    transport_a
+        .state
+        .lock()
+        .unwrap()
+        .publish_dir_batch_faults
+        .push_back((FaultMode::BeforeApply, VolumeClientError::Timeout));
+
+    // First poll drains DirRecall from service and fails on PublishDirBatch.
+    assert_eq!(
+        mount_a.poll_and_handle_recalls(true),
+        Err(VolumeClientError::Timeout)
+    );
+    assert!(srv.has_dir_lease(ROOT_INODE, job_a));
+
+    // Next poll retries the re-deferred DirRecall, publishes both creates, releases the dir lease,
+    // and stops polling.
+    let outcomes = mount_a.poll_and_handle_recalls(true).unwrap();
+    assert_eq!(
+        outcomes,
+        vec![RecallOutcome::Dir(DirRecallOutcome::Released {
+            dir_inode: ROOT_INODE,
+            epoch: dir_ep,
+            ops_flushed: 2,
+        })]
+    );
+    assert!(mount_a.dir_lease(ROOT_INODE).is_none());
+    assert!(!srv.has_dir_lease(ROOT_INODE, job_a));
+    assert!(mount_b.lookup(ROOT_INODE, "batch_1.txt").is_ok());
+    assert!(mount_b.lookup(ROOT_INODE, "batch_2.txt").is_ok());
+
+    let polls_after = count_poll_recalls_on(&srv);
+    assert!(mount_a.poll_and_handle_recalls(true).unwrap().is_empty());
+    assert_eq!(count_poll_recalls_on(&srv), polls_after);
+
+    // Termination check: if PublishDirBatch fails and the service revokes the dir lease before
+    // retry, the next poll returns Revoked and stops polling.
+    let dir_ep2 = mount_a.acquire_dir_lease(ROOT_INODE).unwrap();
+    mount_a
+        .create(ROOT_INODE, "batch_3.txt", 0o644, 0, 0)
+        .unwrap();
+    srv.queue_recall(
+        job_a,
+        RecallNotice::DirRecall {
+            volume_id: 217,
+            dir_inode: ROOT_INODE,
+            epoch: dir_ep2,
+            reason: RecallReason::DirMutation,
+        },
+    );
+    transport_a
+        .state
+        .lock()
+        .unwrap()
+        .publish_dir_batch_faults
+        .push_back((FaultMode::BeforeApply, VolumeClientError::Timeout));
+    assert_eq!(
+        mount_a.poll_and_handle_recalls(true),
+        Err(VolumeClientError::Timeout)
+    );
+    srv.force_revoke_dir_lease(ROOT_INODE);
+
+    let revoked = mount_a.poll_and_handle_recalls(true).unwrap();
+    assert_eq!(
+        revoked,
+        vec![RecallOutcome::Dir(DirRecallOutcome::Revoked {
+            dir_inode: ROOT_INODE,
+            epoch: dir_ep2,
+        })]
+    );
+    let polls_done = count_poll_recalls_on(&srv);
+    assert!(mount_a.poll_and_handle_recalls(true).unwrap().is_empty());
+    assert_eq!(count_poll_recalls_on(&srv), polls_done);
+}
+
+#[test]
+fn deferred_recall_notices_deduplicate_on_insert() {
+    let srv = MockVolumeServer::new(218);
+    let blobs = MockBlobStore::new();
+    let transport = FaultHookTransport::new(Arc::clone(&srv));
+    let job = JobId::new(0, 1);
+
+    let mount = Arc::new(
+        SharedVolumeMount::mount(
+            MountConfig::new(218, job, PlacementEpoch(1)),
+            Arc::clone(&transport),
+            Arc::clone(&blobs),
+            Arc::clone(&blobs),
+        )
+        .unwrap(),
+    );
+
+    let file = mount.create(ROOT_INODE, "dedup.txt", 0o644, 0, 0).unwrap();
+    let file_ino = file.inode;
+
+    let mount_hook = Arc::clone(&mount);
+    let transport_hook = Arc::clone(&transport);
+    transport.state.lock().unwrap().on_after_acquire_file = Some(Box::new(move |epoch| {
+        // Push three notices for the same (inode, epoch) while the acquire is in flight.
+        {
+            let mut st = transport_hook.state.lock().unwrap();
+            st.pushed_recalls.push(RecallNotice::FileRecall {
+                volume_id: 218,
+                inode: file_ino,
+                epoch,
+                reason: RecallReason::ExclusiveConflict,
+            });
+            st.pushed_recalls.push(RecallNotice::FileRecall {
+                volume_id: 218,
+                inode: file_ino,
+                epoch,
+                reason: RecallReason::ExclusiveConflict,
+            });
+            st.pushed_recalls.push(RecallNotice::FileRecall {
+                volume_id: 218,
+                inode: file_ino,
+                epoch,
+                reason: RecallReason::WriteConflict,
+            });
+        }
+        assert!(
+            mount_hook
+                .poll_and_handle_recalls(false)
+                .unwrap()
+                .is_empty()
+        );
+
+        // Deliver another duplicate on a second poll while still in flight.
+        transport_hook
+            .state
+            .lock()
+            .unwrap()
+            .pushed_recalls
+            .push(RecallNotice::FileRecall {
+                volume_id: 218,
+                inode: file_ino,
+                epoch,
+                reason: RecallReason::ExclusiveConflict,
+            });
+        assert!(
+            mount_hook
+                .poll_and_handle_recalls(false)
+                .unwrap()
+                .is_empty()
+        );
+    }));
+
+    let hw = mount.open(file.inode, OpenFlags::EXCLUSIVE_WRITE).unwrap();
+    let (_, epoch) = mount.file_lease(file.inode).unwrap();
+
+    let log_start = srv.rpc_log().len();
+    let outcomes = mount.poll_and_handle_recalls(true).unwrap();
+    assert_eq!(
+        outcomes.len(),
+        1,
+        "deferred recall list must deduplicate duplicate notices for the same target and epoch, got {outcomes:?}"
+    );
+    assert!(matches!(
+        outcomes[0],
+        RecallOutcome::File(FileRecallOutcome::Released { inode, epoch: ep, .. })
+            if inode == file.inode && ep == epoch
+    ));
+    let release_count = srv.rpc_log()[log_start..]
+        .iter()
+        .filter(|r| matches!(r.request, VolumeRequest::ReleaseLease { .. }))
+        .count();
+    assert_eq!(
+        release_count, 1,
+        "deduplicated deferred recall must send ReleaseLease exactly once"
+    );
+    mount.close(hw).unwrap();
+}
+
+#[test]
+fn reconnect_replayed_acquire_does_not_overwrite_newer_tracked_epoch() {
+    let srv = MockVolumeServer::new(219);
+    let blobs = MockBlobStore::new();
+    let transport = FaultHookTransport::new(Arc::clone(&srv));
+    let job = JobId::new(0, 1);
+
+    let mount = SharedVolumeMount::mount(
+        MountConfig::new(219, job, PlacementEpoch(1)).with_max_reconnect_retries(0),
+        Arc::clone(&transport),
+        Arc::clone(&blobs),
+        Arc::clone(&blobs),
+    )
+    .unwrap();
+
+    let file = mount
+        .create(ROOT_INODE, "reconnect_guard.txt", 0o644, 0, 0)
+        .unwrap();
+
+    // 1. File lease: AcquireLease applies on server (epoch E1) then disconnects before ack,
+    //    leaving its seq in session.pending_unacked.
+    srv.set_disconnect_after_apply(1);
+    assert!(
+        mount
+            .open(file.inode, OpenFlags::EXCLUSIVE_WRITE)
+            .unwrap_err()
+            .is_transient_disconnect()
+    );
+    let e1 = srv
+        .file_lease_epoch(file.inode, job)
+        .expect("server applied E1 before disconnect");
+
+    // Server revokes E1; mount acquires strictly newer E2 > E1.
+    srv.force_revoke_file_lease(file.inode, job);
+    let hw = mount.open(file.inode, OpenFlags::EXCLUSIVE_WRITE).unwrap();
+    let (_, e2) = mount.file_lease(file.inode).unwrap();
+    assert!(e2 > e1);
+
+    // Reconnect replays the old unacked AcquireLease seq; inject a stale reply carrying E1
+    // (simulating an older cached/out-of-order reply). session.held_leases must keep E2.
+    transport
+        .state
+        .lock()
+        .unwrap()
+        .acquire_file_override_responses
+        .push_back(VolumeResponse::LeaseGranted {
+            epoch: e1,
+            extent_versions: Vec::new(),
+            size: 0,
+            extents: Vec::new(),
+        });
+    let rec = mount.reconnect(PlacementEpoch(2)).unwrap();
+    assert!(rec.replayed.iter().any(|(_, r)| matches!(
+        r,
+        Ok(VolumeResponse::LeaseGranted { epoch, .. }) if *epoch == e1
+    )));
+    assert!(
+        mount.session().held_leases().contains(&HeldLease::File {
+            inode: file.inode,
+            mode: LeaseMode::Exclusive,
+            epoch: e2,
+        }),
+        "replayed older AcquireLease(E1) must not overwrite newer tracked epoch E2; held={:?}",
+        mount.session().held_leases()
+    );
+    mount.close(hw).unwrap();
+
+    // 2. Directory lease: same check for D1 < D2.
+    srv.set_disconnect_after_apply(1);
+    assert!(
+        mount
+            .acquire_dir_lease(ROOT_INODE)
+            .unwrap_err()
+            .is_transient_disconnect()
+    );
+    let d1 = srv
+        .dir_lease_epoch(ROOT_INODE, job)
+        .expect("server applied D1 before disconnect");
+
+    srv.force_revoke_dir_lease(ROOT_INODE);
+    let d2 = mount.acquire_dir_lease(ROOT_INODE).unwrap();
+    assert!(d2 > d1);
+
+    transport
+        .state
+        .lock()
+        .unwrap()
+        .acquire_dir_override_responses
+        .push_back(VolumeResponse::DirLeaseGranted {
+            epoch: d1,
+            ino_start: 1000,
+            ino_count: 16,
+        });
+    let rec_dir = mount.reconnect(PlacementEpoch(3)).unwrap();
+    assert!(rec_dir.replayed.iter().any(|(_, r)| matches!(
+        r,
+        Ok(VolumeResponse::DirLeaseGranted { epoch, .. }) if *epoch == d1
+    )));
+    assert!(
+        mount.session().held_leases().contains(&HeldLease::Dir {
+            dir_inode: ROOT_INODE,
+            epoch: d2,
+        }),
+        "replayed older AcquireDirLease(D1) must not overwrite newer tracked epoch D2; held={:?}",
+        mount.session().held_leases()
+    );
+    mount.handle_dir_recall(ROOT_INODE, d2).unwrap();
+}
+
+#[test]
+fn failing_file_recall_does_not_starve_dir_recall_or_poll_recalls() {
+    let srv = MockVolumeServer::new(220);
+    let blobs = MockBlobStore::new();
+    let transport_a = FaultHookTransport::new(Arc::clone(&srv));
+    let job_a = JobId::new(0, 1);
+
+    let mount_a = SharedVolumeMount::mount(
+        MountConfig::new(220, job_a, PlacementEpoch(1))
+            .with_extent_conflict_policy(ExtentConflictPolicy::FailClosed),
+        Arc::clone(&transport_a),
+        Arc::clone(&blobs),
+        Arc::clone(&blobs),
+    )
+    .unwrap();
+    let mount_b = SharedVolumeMount::mount(
+        MountConfig::new(220, JobId::new(0, 2), PlacementEpoch(1)),
+        Arc::clone(&srv),
+        Arc::clone(&blobs),
+        Arc::clone(&blobs),
+    )
+    .unwrap();
+
+    // Create f1 at version 1, f3 for PollRecalls, and dir2 for the healthy directory recall.
+    let f1 = mount_a
+        .create(ROOT_INODE, "conflict_head.txt", 0o644, 0, 0)
+        .unwrap();
+    let h_init = mount_a.open(f1.inode, OpenFlags::EXCLUSIVE_WRITE).unwrap();
+    mount_a.write(h_init, 0, b"v1-base").unwrap();
+    mount_a.close(h_init).unwrap();
+
+    let dir2 = mount_b
+        .mkdir(ROOT_INODE, "healthy_dir", 0o755, 0, 0)
+        .unwrap();
+    let f3 = mount_a
+        .create(ROOT_INODE, "polled_file.txt", 0o644, 0, 0)
+        .unwrap();
+
+    // Mount A dirties f1 at base_version=1 under SharedWrite, then Mount B publishes version 2
+    // so Mount A's publish of f1 fails with ExtentVersionConflict every time under FailClosed.
+    let h1 = mount_a.open(f1.inode, OpenFlags::SHARED_WRITE).unwrap();
+    let (_, e1) = mount_a.file_lease(f1.inode).unwrap();
+    mount_a.write(h1, 0, b"a-stale-write").unwrap();
+
+    let hb1 = mount_b.open(f1.inode, OpenFlags::SHARED_WRITE).unwrap();
+    mount_b.write(hb1, 0, b"b-v2-write").unwrap();
+    mount_b.close(hb1).unwrap();
+
+    // Healthy directory lease on dir2 with batched creates, plus a healthy exclusive file lease f3.
+    let d2 = mount_a.acquire_dir_lease(dir2.inode).unwrap();
+    mount_a
+        .create(dir2.inode, "batched_a.txt", 0o644, 0, 0)
+        .unwrap();
+    mount_a
+        .create(dir2.inode, "batched_b.txt", 0o644, 0, 0)
+        .unwrap();
+    assert_eq!(mount_a.pending_dir_ops(dir2.inode), 2);
+
+    let h3 = mount_a.open(f3.inode, OpenFlags::EXCLUSIVE_WRITE).unwrap();
+    let (_, e3) = mount_a.file_lease(f3.inode).unwrap();
+    mount_a.write(h3, 0, b"f3-from-poll").unwrap();
+
+    // Queue failing FileRecall(f1, e1) AHEAD of healthy DirRecall(dir2, d2), and queue
+    // FileRecall(f3, e3) on the service so it is only discovered via PollRecalls.
+    transport_a.state.lock().unwrap().pushed_recalls.extend([
+        RecallNotice::FileRecall {
+            volume_id: 220,
+            inode: f1.inode,
+            epoch: e1,
+            reason: RecallReason::ExclusiveConflict,
+        },
+        RecallNotice::DirRecall {
+            volume_id: 220,
+            dir_inode: dir2.inode,
+            epoch: d2,
+            reason: RecallReason::DirMutation,
+        },
+    ]);
+    srv.queue_recall(
+        job_a,
+        RecallNotice::FileRecall {
+            volume_id: 220,
+            inode: f3.inode,
+            epoch: e3,
+            reason: RecallReason::ExclusiveConflict,
+        },
+    );
+
+    let polls_before = count_poll_recalls_on(&srv);
+    let err = mount_a.poll_and_handle_recalls(true).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            VolumeClientError::ExtentVersionConflict {
+                inode,
+                file_offset: 0,
+                expected: 1,
+                actual: 2,
+            } if inode == f1.inode
+        ),
+        "expected ExtentVersionConflict from failing file recall, got {err:?}"
+    );
+
+    // Healthy DirRecall behind the failing FileRecall MUST have completed in the same call.
+    assert!(
+        mount_a.dir_lease(dir2.inode).is_none(),
+        "healthy DirRecall must complete even when an earlier FileRecall failed"
+    );
+    assert!(!srv.has_dir_lease(dir2.inode, job_a));
+    assert_eq!(mount_a.pending_dir_ops(dir2.inode), 0);
+    assert!(mount_b.lookup(dir2.inode, "batched_a.txt").is_ok());
+    assert!(mount_b.lookup(dir2.inode, "batched_b.txt").is_ok());
+
+    // PollRecalls MUST have been sent in that same call, handling f3's recall too.
+    assert_eq!(
+        count_poll_recalls_on(&srv),
+        polls_before + 1,
+        "PollRecalls must still run in the same poll_and_handle_recalls(true) call"
+    );
+    assert!(mount_a.file_lease(f3.inode).is_none());
+    assert!(!srv.has_file_lease(f3.inode, job_a));
+    let hb3 = mount_b.open(f3.inode, OpenFlags::READ_ONLY).unwrap();
+    assert_eq!(mount_b.read(hb3, 0, 64).unwrap(), b"f3-from-poll");
+    mount_b.close(hb3).unwrap();
+
+    // The failed FileRecall(f1, e1) is still deferred and does not starve a subsequent recall.
+    let d3 = mount_a.acquire_dir_lease(dir2.inode).unwrap();
+    mount_a
+        .create(dir2.inode, "batched_c.txt", 0o644, 0, 0)
+        .unwrap();
+    srv.queue_recall(
+        job_a,
+        RecallNotice::DirRecall {
+            volume_id: 220,
+            dir_inode: dir2.inode,
+            epoch: d3,
+            reason: RecallReason::DirMutation,
+        },
+    );
+    let err2 = mount_a.poll_and_handle_recalls(true).unwrap_err();
+    assert!(matches!(
+        err2,
+        VolumeClientError::ExtentVersionConflict { inode, .. } if inode == f1.inode
+    ));
+    assert!(mount_a.dir_lease(dir2.inode).is_none());
+    assert!(mount_b.lookup(dir2.inode, "batched_c.txt").is_ok());
+
+    // Once the service revokes f1, the still-deferred FileRecall finishes cleanly.
+    srv.force_revoke_file_lease(f1.inode, job_a);
+    let revoked = mount_a.poll_and_handle_recalls(true).unwrap();
+    assert!(matches!(
+        revoked.as_slice(),
+        [RecallOutcome::File(FileRecallOutcome::RevokedPreservedDirty { inode, epoch, .. })]
+            if *inode == f1.inode && *epoch == e1
+    ));
+
+    mount_a.close(h3).unwrap();
+    let _ = mount_a.close(h1);
+}
+
+#[test]
+fn recall_retry_limit_gives_up_file_and_dir_leases_on_persistent_blob_io() {
+    let srv = MockVolumeServer::new(221);
+    let blobs = MockBlobStore::new();
+    let uploader = FailingBlobUploader::new(Arc::clone(&blobs));
+    let job_a = JobId::new(0, 1);
+
+    let mount_a = SharedVolumeMount::mount(
+        MountConfig::new(221, job_a, PlacementEpoch(1)).with_recall_retry_limit(3),
+        Arc::clone(&srv),
+        Arc::clone(&uploader),
+        Arc::clone(&blobs),
+    )
+    .unwrap();
+
+    // --- Part 1: File recall with persistent BlobIo before any metadata request ---
+    let file = mount_a
+        .create(ROOT_INODE, "blob_fail_file.txt", 0o644, 0, 0)
+        .unwrap();
+    let hw = mount_a
+        .open(file.inode, OpenFlags::EXCLUSIVE_WRITE)
+        .unwrap();
+    let (_, e1) = mount_a.file_lease(file.inode).unwrap();
+    let payload = b"dirty-bytes-preserved-on-giveup";
+    mount_a.write(hw, 0, payload).unwrap();
+
+    uploader.set_fail_uploads(true);
+    srv.queue_recall(
+        job_a,
+        RecallNotice::FileRecall {
+            volume_id: 221,
+            inode: file.inode,
+            epoch: e1,
+            reason: RecallReason::ExclusiveConflict,
+        },
+    );
+
+    // Calls 1 and 2 fail with BlobIo and keep the notice deferred.
+    assert!(matches!(
+        mount_a.poll_and_handle_recalls(true),
+        Err(VolumeClientError::BlobIo(_))
+    ));
+    assert_eq!(
+        mount_a.file_lease(file.inode),
+        Some((LeaseMode::Exclusive, e1))
+    );
+    assert!(matches!(
+        mount_a.poll_and_handle_recalls(true),
+        Err(VolumeClientError::BlobIo(_))
+    ));
+    assert_eq!(
+        mount_a.file_lease(file.inode),
+        Some((LeaseMode::Exclusive, e1))
+    );
+
+    // Call 3 hits recall_retry_limit (3): gives up the lease as revoked, sends ReleaseLease,
+    // preserves dirty pages, drops the notice, and reports RevokedPreservedDirty.
+    let log_before_giveup = srv.rpc_log().len();
+    let outcomes = mount_a.poll_and_handle_recalls(true).unwrap();
+    assert_eq!(
+        outcomes,
+        vec![RecallOutcome::File(
+            FileRecallOutcome::RevokedPreservedDirty {
+                inode: file.inode,
+                epoch: e1,
+                preserved_dirty_bytes: payload.len() as u64,
+                preserved_dirty_pages: 1,
+            }
+        )]
+    );
+    assert!(mount_a.file_lease(file.inode).is_none());
+    assert!(mount_a.is_lease_revoked(file.inode));
+    assert_eq!(mount_a.dirty_bytes(file.inode), payload.len() as u64);
+    assert!(mount_a.session().held_leases().is_empty());
+    assert!(!srv.has_file_lease(file.inode, job_a));
+    assert!(srv.rpc_log()[log_before_giveup..].iter().any(|r| matches!(
+        r.request,
+        VolumeRequest::ReleaseLease { inode, epoch } if inode == file.inode && epoch == e1
+    )));
+
+    // Next call sends zero PollRecalls and returns Ok([]).
+    let polls_after_file = count_poll_recalls_on(&srv);
+    assert!(mount_a.poll_and_handle_recalls(true).unwrap().is_empty());
+    assert_eq!(count_poll_recalls_on(&srv), polls_after_file);
+
+    // Also verify the case where the service already revoked the file lease before give-up
+    // (ReleaseLease returns StaleLeaseEpoch).
+    let file2 = mount_a
+        .create(ROOT_INODE, "blob_fail_file2.txt", 0o644, 0, 0)
+        .unwrap();
+    let hw2 = mount_a
+        .open(file2.inode, OpenFlags::EXCLUSIVE_WRITE)
+        .unwrap();
+    let (_, e2) = mount_a.file_lease(file2.inode).unwrap();
+    mount_a.write(hw2, 0, payload).unwrap();
+    srv.queue_recall(
+        job_a,
+        RecallNotice::FileRecall {
+            volume_id: 221,
+            inode: file2.inode,
+            epoch: e2,
+            reason: RecallReason::ExclusiveConflict,
+        },
+    );
+    assert!(matches!(
+        mount_a.poll_and_handle_recalls(true),
+        Err(VolumeClientError::BlobIo(_))
+    ));
+    assert!(matches!(
+        mount_a.poll_and_handle_recalls(true),
+        Err(VolumeClientError::BlobIo(_))
+    ));
+    srv.force_revoke_file_lease(file2.inode, job_a);
+    let outcomes2 = mount_a.poll_and_handle_recalls(true).unwrap();
+    assert_eq!(
+        outcomes2,
+        vec![RecallOutcome::File(
+            FileRecallOutcome::RevokedPreservedDirty {
+                inode: file2.inode,
+                epoch: e2,
+                preserved_dirty_bytes: payload.len() as u64,
+                preserved_dirty_pages: 1,
+            }
+        )]
+    );
+    assert!(mount_a.file_lease(file2.inode).is_none());
+    assert_eq!(mount_a.dirty_bytes(file2.inode), payload.len() as u64);
+    let polls_after_file2 = count_poll_recalls_on(&srv);
+    assert!(mount_a.poll_and_handle_recalls(true).unwrap().is_empty());
+    assert_eq!(count_poll_recalls_on(&srv), polls_after_file2);
+
+    // --- Part 2: Directory recall with persistent BlobIo before any metadata request ---
+    let d1 = mount_a.acquire_dir_lease(ROOT_INODE).unwrap();
+    let lost_file = mount_a
+        .create(ROOT_INODE, "lost_batched.txt", 0o644, 0, 0)
+        .unwrap();
+    let h_lost = mount_a
+        .open(lost_file.inode, OpenFlags::EXCLUSIVE_WRITE)
+        .unwrap();
+    mount_a.write(h_lost, 0, b"batched-file-payload").unwrap();
+    let _lost_sub = mount_a
+        .mkdir(ROOT_INODE, "lost_subdir", 0o755, 0, 0)
+        .unwrap();
+    assert_eq!(mount_a.pending_dir_ops(ROOT_INODE), 2);
+
+    srv.queue_recall(
+        job_a,
+        RecallNotice::DirRecall {
+            volume_id: 221,
+            dir_inode: ROOT_INODE,
+            epoch: d1,
+            reason: RecallReason::DirMutation,
+        },
+    );
+
+    assert!(matches!(
+        mount_a.poll_and_handle_recalls(true),
+        Err(VolumeClientError::BlobIo(_))
+    ));
+    assert_eq!(mount_a.dir_lease(ROOT_INODE), Some(d1));
+    assert!(matches!(
+        mount_a.poll_and_handle_recalls(true),
+        Err(VolumeClientError::BlobIo(_))
+    ));
+    assert_eq!(mount_a.dir_lease(ROOT_INODE), Some(d1));
+
+    let log_before_dir_giveup = srv.rpc_log().len();
+    let dir_outcomes = mount_a.poll_and_handle_recalls(true).unwrap();
+    assert_eq!(
+        dir_outcomes,
+        vec![RecallOutcome::Dir(DirRecallOutcome::Revoked {
+            dir_inode: ROOT_INODE,
+            epoch: d1,
+        })]
+    );
+    assert!(mount_a.dir_lease(ROOT_INODE).is_none());
+    assert_eq!(mount_a.pending_dir_ops(ROOT_INODE), 0);
+    assert!(!mount_a.is_unpublished_dir_file(lost_file.inode));
+    assert!(mount_a.session().held_leases().is_empty());
+    assert!(!srv.has_dir_lease(ROOT_INODE, job_a));
+    assert!(
+        srv.rpc_log()[log_before_dir_giveup..]
+            .iter()
+            .any(|r| matches!(
+                r.request,
+                VolumeRequest::ReleaseDirLease { dir_inode, epoch }
+                    if dir_inode == ROOT_INODE && epoch == d1
+            ))
+    );
+
+    // Next call sends zero PollRecalls and returns Ok([]).
+    let polls_after_dir = count_poll_recalls_on(&srv);
+    assert!(mount_a.poll_and_handle_recalls(true).unwrap().is_empty());
+    assert_eq!(count_poll_recalls_on(&srv), polls_after_dir);
+
+    // Unpublished directory batch was discarded (matching stale-epoch path): guest sees NotFound
+    // when looking up or accessing the unpublished file/subdir on the service.
+    assert!(matches!(
+        mount_a.lookup(ROOT_INODE, "lost_batched.txt"),
+        Err(VolumeClientError::NotFound(_))
+    ));
+    assert!(matches!(
+        mount_a.lookup(ROOT_INODE, "lost_subdir"),
+        Err(VolumeClientError::NotFound(_))
+    ));
+    assert!(matches!(
+        mount_a.getattr(lost_file.inode),
+        Err(VolumeClientError::NotFound(_))
+    ));
+    assert!(matches!(
+        mount_a.close(h_lost),
+        Err(VolumeClientError::NotFound(_))
+    ));
+    let _ = mount_a.close(hw);
+    let _ = mount_a.close(hw2);
+}
+
+#[test]
+fn acquire_nested_dir_lease_flushes_pending_ancestor_release_first() {
+    let srv = MockVolumeServer::new(222);
+    let blobs = MockBlobStore::new();
+    let transport_a = FaultHookTransport::new(Arc::clone(&srv));
+    let job_a = JobId::new(0, 1);
+
+    let mount_a = Arc::new(
+        SharedVolumeMount::mount(
+            MountConfig::new(222, job_a, PlacementEpoch(1)),
+            Arc::clone(&transport_a),
+            Arc::clone(&blobs),
+            Arc::clone(&blobs),
+        )
+        .unwrap(),
+    );
+    let mount_b = SharedVolumeMount::mount(
+        MountConfig::new(222, JobId::new(0, 2), PlacementEpoch(1)),
+        Arc::clone(&srv),
+        Arc::clone(&blobs),
+        Arc::clone(&blobs),
+    )
+    .unwrap();
+
+    // --- Part 1: Single-threaded pending ReleaseDirLease(ROOT_INODE) ---
+    let d1 = mount_a.acquire_dir_lease(ROOT_INODE).unwrap();
+    let sub1 = mount_a.mkdir(ROOT_INODE, "sub1", 0o755, 0, 0).unwrap();
+
+    // Recall flushes sub1 into root's nested_dirs on the mock, then ReleaseDirLease times out
+    // BeforeApply, leaving PendingRelease::Dir(ROOT_INODE, d1).
+    transport_a
+        .state
+        .lock()
+        .unwrap()
+        .release_dir_faults
+        .push_back((FaultMode::BeforeApply, VolumeClientError::Timeout));
+    assert_eq!(
+        mount_a.handle_dir_recall(ROOT_INODE, d1),
+        Err(VolumeClientError::Timeout)
+    );
+    assert!(srv.has_dir_lease(ROOT_INODE, job_a));
+    assert_eq!(srv.dir_lease_owner(sub1.inode), Some(ROOT_INODE));
+
+    let log_start = srv.rpc_log().len();
+    let d2 = mount_a.acquire_dir_lease(sub1.inode).unwrap();
+    // Run poll_and_handle_recalls(true) so any unflushed ReleaseDirLease(ROOT_INODE, d1) would
+    // run now and corrupt dir_lease_owner_by_inode[sub1] if the order had been wrong.
+    assert!(mount_a.poll_and_handle_recalls(true).unwrap().is_empty());
+
+    let slice = &srv.rpc_log()[log_start..];
+    let rel_idx = slice
+        .iter()
+        .position(|r| {
+            matches!(
+                r.request,
+                VolumeRequest::ReleaseDirLease { dir_inode, epoch }
+                    if dir_inode == ROOT_INODE && epoch == d1
+            )
+        })
+        .expect("ReleaseDirLease(ROOT_INODE, d1) must reach the mock");
+    let acq_idx = slice
+        .iter()
+        .position(|r| {
+            matches!(
+                r.request,
+                VolumeRequest::AcquireDirLease { dir_inode, .. } if dir_inode == sub1.inode
+            )
+        })
+        .expect("AcquireDirLease(sub1) must reach the mock");
+    assert!(
+        rel_idx < acq_idx,
+        "ReleaseDirLease(ROOT_INODE, d1) must commit BEFORE AcquireDirLease(sub1)"
+    );
+    assert!(!srv.has_dir_lease(ROOT_INODE, job_a));
+    assert_eq!(srv.dir_lease_epoch(sub1.inode, job_a), Some(d2));
+    assert_eq!(
+        srv.dir_lease_owner(sub1.inode),
+        Some(sub1.inode),
+        "mock dir_lease_owner_by_inode[sub1] must remain intact"
+    );
+    assert_eq!(
+        mount_b.lookup(sub1.inode, "anything"),
+        Err(VolumeClientError::DirLeasePendingRecall {
+            dir_inode: sub1.inode,
+            holder_job_id: job_a,
+        }),
+        "contending lookup on sub1 must still observe Mount A's active lease on sub1"
+    );
+    let part1_outcomes = mount_a.poll_and_handle_recalls(true).unwrap();
+    assert_eq!(
+        part1_outcomes,
+        vec![RecallOutcome::Dir(DirRecallOutcome::Released {
+            dir_inode: sub1.inode,
+            epoch: d2,
+            ops_flushed: 0,
+        })]
+    );
+
+    // --- Part 2: Concurrent form with hook just before ReleaseDirLease is sent ---
+    let d3 = mount_a.acquire_dir_lease(ROOT_INODE).unwrap();
+    let sub2 = mount_a.mkdir(ROOT_INODE, "sub2", 0o755, 0, 0).unwrap();
+
+    // Leave ReleaseDirLease(ROOT_INODE, d3) pending so Stage 1 of poll_and_handle_recalls retries
+    // it without an active recall guard, then race acquire_dir_lease(sub2) at on_before_release_dir.
+    transport_a
+        .state
+        .lock()
+        .unwrap()
+        .release_dir_faults
+        .push_back((FaultMode::BeforeApply, VolumeClientError::Timeout));
+    assert_eq!(
+        mount_a.handle_dir_recall(ROOT_INODE, d3),
+        Err(VolumeClientError::Timeout)
+    );
+    assert_eq!(srv.dir_lease_owner(sub2.inode), Some(ROOT_INODE));
+
+    let mount_a_hook = Arc::clone(&mount_a);
+    let sub2_ino = sub2.inode;
+    let hook_epoch = Arc::new(Mutex::new(None));
+    let hook_epoch_clone = Arc::clone(&hook_epoch);
+    transport_a.state.lock().unwrap().on_before_release_dir = Some(Box::new(move || {
+        let ep = mount_a_hook.acquire_dir_lease(sub2_ino).unwrap();
+        *hook_epoch_clone.lock().unwrap() = Some(ep);
+    }));
+
+    let log_start = srv.rpc_log().len();
+    assert!(mount_a.poll_and_handle_recalls(true).unwrap().is_empty());
+
+    let d4 = hook_epoch
+        .lock()
+        .unwrap()
+        .take()
+        .expect("on_before_release_dir hook must have run");
+    let slice = &srv.rpc_log()[log_start..];
+    let first_rel_idx = slice
+        .iter()
+        .position(|r| {
+            matches!(
+                r.request,
+                VolumeRequest::ReleaseDirLease { dir_inode, epoch }
+                    if dir_inode == ROOT_INODE && epoch == d3
+            )
+        })
+        .expect("ReleaseDirLease(ROOT_INODE, d3) must reach the mock");
+    let acq_idx = slice
+        .iter()
+        .position(|r| {
+            matches!(
+                r.request,
+                VolumeRequest::AcquireDirLease { dir_inode, .. } if dir_inode == sub2.inode
+            )
+        })
+        .expect("AcquireDirLease(sub2) must reach the mock");
+    assert!(
+        first_rel_idx < acq_idx,
+        "concurrent acquire_dir_lease(sub2) must flush ReleaseDirLease(ROOT_INODE, d3) first"
+    );
+    assert!(!srv.has_dir_lease(ROOT_INODE, job_a));
+    assert_eq!(mount_a.dir_lease(sub2.inode), Some(d4));
+    assert_eq!(srv.dir_lease_epoch(sub2.inode, job_a), Some(d4));
+    assert_eq!(
+        srv.dir_lease_owner(sub2.inode),
+        Some(sub2.inode),
+        "mock dir_lease_owner_by_inode[sub2] must not be erased by outer ReleaseDirLease(ROOT)"
+    );
+    assert_eq!(
+        mount_b.lookup(sub2.inode, "anything"),
+        Err(VolumeClientError::DirLeasePendingRecall {
+            dir_inode: sub2.inode,
+            holder_job_id: job_a,
+        })
+    );
+    let part2_outcomes = mount_a.poll_and_handle_recalls(true).unwrap();
+    assert_eq!(
+        part2_outcomes,
+        vec![RecallOutcome::Dir(DirRecallOutcome::Released {
+            dir_inode: sub2.inode,
+            epoch: d4,
+            ops_flushed: 0,
+        })]
+    );
+}
+
+#[test]
+fn acquire_and_recall_mutually_exclude_and_never_install_released_epoch() {
+    let srv = MockVolumeServer::new(223);
+    let blobs = MockBlobStore::new();
+    let transport = FaultHookTransport::new(Arc::clone(&srv));
+    let job = JobId::new(0, 1);
+
+    let mount = Arc::new(
+        SharedVolumeMount::mount(
+            MountConfig::new(223, job, PlacementEpoch(1)),
+            Arc::clone(&transport),
+            Arc::clone(&blobs),
+            Arc::clone(&blobs),
+        )
+        .unwrap(),
+    );
+
+    // --- (a) Untracked file lease recall vs concurrent open(EXCLUSIVE_WRITE) ---
+    let f_a = mount
+        .create(ROOT_INODE, "untracked_race.txt", 0o644, 0, 0)
+        .unwrap();
+
+    // (a1) Recall starts via poll_and_handle_recalls; concurrent open starts after recall began.
+    let e_a1 = match mount
+        .session()
+        .call(VolumeRequest::AcquireLease {
+            inode: f_a.inode,
+            mode: LeaseMode::Exclusive,
+        })
+        .unwrap()
+    {
+        VolumeResponse::LeaseGranted { epoch, .. } => epoch,
+        other => panic!("unexpected response: {other:?}"),
+    };
+    assert!(mount.file_lease(f_a.inode).is_none());
+    transport
+        .state
+        .lock()
+        .unwrap()
+        .pushed_recalls
+        .push(RecallNotice::FileRecall {
+            volume_id: 223,
+            inode: f_a.inode,
+            epoch: e_a1,
+            reason: RecallReason::ExclusiveConflict,
+        });
+    let mount_hook = Arc::clone(&mount);
+    let f_a_ino = f_a.inode;
+    let a1_res = Arc::new(Mutex::new(None));
+    let a1_res_clone = Arc::clone(&a1_res);
+    transport.state.lock().unwrap().on_before_release_file = Some(Box::new(move || {
+        let res = mount_hook.open(f_a_ino, OpenFlags::EXCLUSIVE_WRITE);
+        *a1_res_clone.lock().unwrap() = Some(res);
+    }));
+    let outcomes = mount.poll_and_handle_recalls(false).unwrap();
+    assert!(matches!(
+        outcomes.as_slice(),
+        [RecallOutcome::File(FileRecallOutcome::Released { inode, epoch, .. })]
+            if *inode == f_a.inode && *epoch == e_a1
+    ));
+    let open_a1 = a1_res.lock().unwrap().take().expect("hook must run");
+    assert!(
+        matches!(
+            open_a1,
+            Err(VolumeClientError::LeasePendingRecall { inode, .. }) if inode == f_a.inode
+        ),
+        "(a1) open during active untracked recall must return LeasePendingRecall, got {open_a1:?}"
+    );
+    assert_eq!(mount.file_lease(f_a.inode), None);
+    assert_eq!(srv.file_lease_epoch(f_a.inode, job), None);
+
+    // (a2) Untracked lease on server: open gets e_a2, recall fires before open installs locally.
+    let e_a2 = match mount
+        .session()
+        .call(VolumeRequest::AcquireLease {
+            inode: f_a.inode,
+            mode: LeaseMode::Exclusive,
+        })
+        .unwrap()
+    {
+        VolumeResponse::LeaseGranted { epoch, .. } => epoch,
+        other => panic!("unexpected response: {other:?}"),
+    };
+    let mount_hook = Arc::clone(&mount);
+    let recall_a2_res = Arc::new(Mutex::new(None));
+    let recall_a2_clone = Arc::clone(&recall_a2_res);
+    transport.state.lock().unwrap().on_after_acquire_file = Some(Box::new(move |ep| {
+        assert_eq!(ep, e_a2);
+        let res = mount_hook.handle_file_recall(f_a_ino, e_a2);
+        *recall_a2_clone.lock().unwrap() = Some(res);
+    }));
+    let h_a2 = mount.open(f_a.inode, OpenFlags::EXCLUSIVE_WRITE).unwrap();
+    let r_a2 = recall_a2_res.lock().unwrap().take().expect("hook must run");
+    assert!(
+        matches!(
+            r_a2,
+            Err(VolumeClientError::LeasePendingRecall { inode, .. }) if inode == f_a.inode
+        ),
+        "(a2) recall during in-flight open must not release e_a2 underneath open, got {r_a2:?}"
+    );
+    assert_eq!(
+        mount.file_lease(f_a.inode),
+        Some((LeaseMode::Exclusive, e_a2))
+    );
+    assert_eq!(
+        srv.file_lease_epoch(f_a.inode, job),
+        Some(e_a2),
+        "(a2) local and mock must agree on who holds e_a2"
+    );
+    mount.close(h_a2).unwrap();
+    assert_eq!(srv.file_lease_epoch(f_a.inode, job), None);
+
+    // --- (b) Tracked SharedWrite lease recalled vs concurrent open(SHARED_WRITE) ---
+    let f_b = mount
+        .create(ROOT_INODE, "shared_race.txt", 0o644, 0, 0)
+        .unwrap();
+    let h_b1 = mount.open(f_b.inode, OpenFlags::SHARED_WRITE).unwrap();
+    let (_, e_b1) = mount.file_lease(f_b.inode).unwrap();
+    let f_b_ino = f_b.inode;
+
+    // (b1) Recall active via poll_and_handle_recalls; concurrent open(SHARED_WRITE) starts.
+    srv.queue_recall(
+        job,
+        RecallNotice::FileRecall {
+            volume_id: 223,
+            inode: f_b.inode,
+            epoch: e_b1,
+            reason: RecallReason::ExclusiveConflict,
+        },
+    );
+    let mount_hook = Arc::clone(&mount);
+    let b1_res = Arc::new(Mutex::new(None));
+    let b1_res_clone = Arc::clone(&b1_res);
+    transport.state.lock().unwrap().on_before_release_file = Some(Box::new(move || {
+        let res = mount_hook.open(f_b_ino, OpenFlags::SHARED_WRITE);
+        *b1_res_clone.lock().unwrap() = Some(res);
+    }));
+    let b1_outcomes = mount.poll_and_handle_recalls(true).unwrap();
+    assert!(matches!(
+        b1_outcomes.as_slice(),
+        [RecallOutcome::File(FileRecallOutcome::Released { inode, epoch, .. })]
+            if *inode == f_b.inode && *epoch == e_b1
+    ));
+    let open_b1 = b1_res.lock().unwrap().take().expect("hook must run");
+    assert!(
+        matches!(
+            open_b1,
+            Err(VolumeClientError::LeasePendingRecall { inode, .. }) if inode == f_b.inode
+        ),
+        "(b1) open(SHARED_WRITE) during active recall must return LeasePendingRecall, got {open_b1:?}"
+    );
+    assert_eq!(mount.file_lease(f_b.inode), None);
+    assert_eq!(srv.file_lease_epoch(f_b.inode, job), None);
+
+    // (b2) Tracked SharedWrite e_b2: second open(SHARED_WRITE) receives e_b2 and pauses before
+    // installing; recall fires and must NOT release e_b2 while open is in flight.
+    let h_b2 = mount.open(f_b.inode, OpenFlags::SHARED_WRITE).unwrap();
+    let (_, e_b2) = mount.file_lease(f_b.inode).unwrap();
+    let mount_hook = Arc::clone(&mount);
+    let recall_b2_res = Arc::new(Mutex::new(None));
+    let recall_b2_clone = Arc::clone(&recall_b2_res);
+    transport.state.lock().unwrap().on_after_acquire_file = Some(Box::new(move |ep| {
+        assert_eq!(ep, e_b2);
+        let res = mount_hook.handle_file_recall(f_b_ino, e_b2);
+        *recall_b2_clone.lock().unwrap() = Some(res);
+    }));
+    let h_b3 = mount.open(f_b.inode, OpenFlags::SHARED_WRITE).unwrap();
+    let r_b2 = recall_b2_res.lock().unwrap().take().expect("hook must run");
+    assert!(
+        matches!(
+            r_b2,
+            Err(VolumeClientError::LeasePendingRecall { inode, .. }) if inode == f_b.inode
+        ),
+        "(b2) recall during in-flight SharedWrite open must not release e_b2, got {r_b2:?}"
+    );
+    assert_eq!(
+        mount.file_lease(f_b.inode),
+        Some((LeaseMode::SharedWrite, e_b2))
+    );
+    assert_eq!(
+        srv.file_lease_epoch(f_b.inode, job),
+        Some(e_b2),
+        "(b2) local and mock must agree on e_b2"
+    );
+    mount.close(h_b1).unwrap();
+    mount.close(h_b2).unwrap();
+    mount.close(h_b3).unwrap();
+    assert_eq!(srv.file_lease_epoch(f_b.inode, job), None);
+
+    // --- (c) Directory recall vs concurrent acquire_dir_lease ---
+    let sub_c = mount.mkdir(ROOT_INODE, "sub_c", 0o755, 0, 0).unwrap();
+    let d_c1 = mount.acquire_dir_lease(ROOT_INODE).unwrap();
+    mount
+        .create(ROOT_INODE, "dir_race_file.txt", 0o644, 0, 0)
+        .unwrap();
+    srv.queue_recall(
+        job,
+        RecallNotice::DirRecall {
+            volume_id: 223,
+            dir_inode: ROOT_INODE,
+            epoch: d_c1,
+            reason: RecallReason::DirMutation,
+        },
+    );
+
+    // (c1) During PublishDirBatch (still tracked locally!) AND before ReleaseDirLease,
+    // concurrent acquire_dir_lease on root or another dir must return DirLeasePendingRecall.
+    let mount_hook1 = Arc::clone(&mount);
+    let c1_batch_res = Arc::new(Mutex::new(None));
+    let c1_batch_clone = Arc::clone(&c1_batch_res);
+    transport.state.lock().unwrap().on_before_publish_dir_batch = Some(Box::new(move || {
+        let res = mount_hook1.acquire_dir_lease(ROOT_INODE);
+        *c1_batch_clone.lock().unwrap() = Some(res);
+    }));
+    let mount_hook2 = Arc::clone(&mount);
+    let sub_c_ino = sub_c.inode;
+    let c1_rel_res = Arc::new(Mutex::new(None));
+    let c1_rel_clone = Arc::clone(&c1_rel_res);
+    transport.state.lock().unwrap().on_before_release_dir = Some(Box::new(move || {
+        let res = mount_hook2.acquire_dir_lease(sub_c_ino);
+        *c1_rel_clone.lock().unwrap() = Some(res);
+    }));
+    let c1_outcomes = mount.poll_and_handle_recalls(true).unwrap();
+    assert!(matches!(
+        c1_outcomes.as_slice(),
+        [RecallOutcome::Dir(DirRecallOutcome::Released { dir_inode, epoch, ops_flushed: 1 })]
+            if *dir_inode == ROOT_INODE && *epoch == d_c1
+    ));
+    let acq_c1_batch = c1_batch_res
+        .lock()
+        .unwrap()
+        .take()
+        .expect("on_before_publish_dir_batch hook must run");
+    assert!(
+        matches!(
+            acq_c1_batch,
+            Err(VolumeClientError::DirLeasePendingRecall { dir_inode, .. })
+                if dir_inode == ROOT_INODE
+        ),
+        "(c1) acquire_dir_lease during PublishDirBatch of active recall must return DirLeasePendingRecall, got {acq_c1_batch:?}"
+    );
+    let acq_c1_rel = c1_rel_res
+        .lock()
+        .unwrap()
+        .take()
+        .expect("on_before_release_dir hook must run");
+    assert!(
+        matches!(
+            acq_c1_rel,
+            Err(VolumeClientError::DirLeasePendingRecall { dir_inode, .. })
+                if dir_inode == sub_c.inode
+        ),
+        "(c1) acquire_dir_lease(sub) during ReleaseDirLease of active recall must return DirLeasePendingRecall, got {acq_c1_rel:?}"
+    );
+    assert_eq!(mount.dir_lease(ROOT_INODE), None);
+    assert_eq!(srv.dir_lease_epoch(ROOT_INODE, job), None);
+    assert_eq!(mount.dir_lease(sub_c.inode), None);
+    assert_eq!(srv.dir_lease_epoch(sub_c.inode, job), None);
+
+    // (c2) Untracked dir lease on server: acquire_dir_lease receives d_c2 and pauses before
+    // installing; recall fires and must NOT release d_c2 underneath acquire_dir_lease.
+    let d_c2 = match mount
+        .session()
+        .call(VolumeRequest::AcquireDirLease {
+            dir_inode: ROOT_INODE,
+            reserved_ino_count: 16,
+        })
+        .unwrap()
+    {
+        VolumeResponse::DirLeaseGranted { epoch, .. } => epoch,
+        other => panic!("unexpected response: {other:?}"),
+    };
+    let mount_hook = Arc::clone(&mount);
+    let recall_c2_res = Arc::new(Mutex::new(None));
+    let recall_c2_clone = Arc::clone(&recall_c2_res);
+    transport.state.lock().unwrap().on_after_acquire_dir = Some(Box::new(move |ep| {
+        assert_eq!(ep, d_c2);
+        let res = mount_hook.handle_dir_recall(ROOT_INODE, d_c2);
+        *recall_c2_clone.lock().unwrap() = Some(res);
+    }));
+    let got_d_c2 = mount.acquire_dir_lease(ROOT_INODE).unwrap();
+    assert_eq!(got_d_c2, d_c2);
+    let r_c2 = recall_c2_res.lock().unwrap().take().expect("hook must run");
+    assert!(
+        matches!(
+            r_c2,
+            Err(VolumeClientError::DirLeasePendingRecall { dir_inode, .. })
+                if dir_inode == ROOT_INODE
+        ),
+        "(c2) dir recall during in-flight acquire_dir_lease must not release d_c2, got {r_c2:?}"
+    );
+    assert_eq!(mount.dir_lease(ROOT_INODE), Some(d_c2));
+    assert_eq!(
+        srv.dir_lease_epoch(ROOT_INODE, job),
+        Some(d_c2),
+        "(c2) local and mock must agree on d_c2"
+    );
+    mount.handle_dir_recall(ROOT_INODE, d_c2).unwrap();
+}
+
+#[test]
+fn direct_recall_handler_during_in_flight_acquire_returns_pending_recall_and_preserves_lease() {
+    let srv = MockVolumeServer::new(224);
+    let blobs = MockBlobStore::new();
+    let transport = FaultHookTransport::new(Arc::clone(&srv));
+    let job = JobId::new(0, 1);
+
+    let mount = Arc::new(
+        SharedVolumeMount::mount(
+            MountConfig::new(224, job, PlacementEpoch(1)),
+            Arc::clone(&transport),
+            Arc::clone(&blobs),
+            Arc::clone(&blobs),
+        )
+        .unwrap(),
+    );
+
+    // 1. Direct handle_file_recall while open() is in flight.
+    let file = mount
+        .create(ROOT_INODE, "direct_file.txt", 0o644, 0, 0)
+        .unwrap();
+    let file_ino = file.inode;
+    let mount_hook = Arc::clone(&mount);
+    let file_recall_res = Arc::new(Mutex::new(None));
+    let file_recall_clone = Arc::clone(&file_recall_res);
+    let log_before_file = srv.rpc_log().len();
+    transport.state.lock().unwrap().on_after_acquire_file = Some(Box::new(move |ep| {
+        let res = mount_hook.handle_file_recall(file_ino, ep);
+        *file_recall_clone.lock().unwrap() = Some(res);
+    }));
+
+    let h = mount.open(file.inode, OpenFlags::EXCLUSIVE_WRITE).unwrap();
+    let (_, ex_epoch) = mount.file_lease(file.inode).unwrap();
+    let direct_file = file_recall_res
+        .lock()
+        .unwrap()
+        .take()
+        .expect("on_after_acquire_file hook must run");
+    assert_eq!(
+        direct_file,
+        Err(VolumeClientError::LeasePendingRecall {
+            inode: file.inode,
+            holder_job_id: job,
+        })
+    );
+    assert!(
+        !srv.rpc_log()[log_before_file..]
+            .iter()
+            .any(|r| matches!(r.request, VolumeRequest::ReleaseLease { .. })),
+        "direct handle_file_recall during in-flight acquire must not send ReleaseLease"
+    );
+    assert_eq!(
+        mount.file_lease(file.inode),
+        Some((LeaseMode::Exclusive, ex_epoch))
+    );
+    assert_eq!(srv.file_lease_epoch(file.inode, job), Some(ex_epoch));
+    mount.close(h).unwrap();
+
+    // 2. Direct handle_dir_recall while acquire_dir_lease() is in flight (including nested dir).
+    let sub = mount.mkdir(ROOT_INODE, "direct_sub", 0o755, 0, 0).unwrap();
+    let mount_hook = Arc::clone(&mount);
+    let dir_recall_same = Arc::new(Mutex::new(None));
+    let dir_recall_same_clone = Arc::clone(&dir_recall_same);
+    let dir_recall_root = Arc::new(Mutex::new(None));
+    let dir_recall_root_clone = Arc::clone(&dir_recall_root);
+    let sub_ino = sub.inode;
+    let log_before_dir = srv.rpc_log().len();
+    transport.state.lock().unwrap().on_after_acquire_dir = Some(Box::new(move |ep| {
+        *dir_recall_same_clone.lock().unwrap() = Some(mount_hook.handle_dir_recall(sub_ino, ep));
+        *dir_recall_root_clone.lock().unwrap() = Some(mount_hook.handle_dir_recall(ROOT_INODE, ep));
+    }));
+
+    let dir_ep = mount.acquire_dir_lease(sub.inode).unwrap();
+    assert_eq!(
+        dir_recall_same.lock().unwrap().take().unwrap(),
+        Err(VolumeClientError::DirLeasePendingRecall {
+            dir_inode: sub.inode,
+            holder_job_id: job,
+        })
+    );
+    assert_eq!(
+        dir_recall_root.lock().unwrap().take().unwrap(),
+        Err(VolumeClientError::DirLeasePendingRecall {
+            dir_inode: ROOT_INODE,
+            holder_job_id: job,
+        })
+    );
+    assert!(
+        !srv.rpc_log()[log_before_dir..]
+            .iter()
+            .any(|r| matches!(r.request, VolumeRequest::ReleaseDirLease { .. })),
+        "direct handle_dir_recall during in-flight acquire must not send ReleaseDirLease"
+    );
+    assert_eq!(mount.dir_lease(sub.inode), Some(dir_ep));
+    assert_eq!(srv.dir_lease_epoch(sub.inode, job), Some(dir_ep));
+    mount.handle_dir_recall(sub.inode, dir_ep).unwrap();
+
+    // 3. Deferring a notice via process_recall_notices while an acquire is in flight must NOT
+    //    count as a failed attempt toward recall_retry_limit.
+    let srv_def = MockVolumeServer::new(225);
+    let transport_def = FaultHookTransport::new(Arc::clone(&srv_def));
+    let mount_def = Arc::new(
+        SharedVolumeMount::mount(
+            MountConfig::new(225, job, PlacementEpoch(1)).with_recall_retry_limit(2),
+            Arc::clone(&transport_def),
+            Arc::clone(&blobs),
+            Arc::clone(&blobs),
+        )
+        .unwrap(),
+    );
+    let f_def = mount_def
+        .create(ROOT_INODE, "defer_no_count.txt", 0o644, 0, 0)
+        .unwrap();
+    let f_def_ino = f_def.inode;
+    let mount_def_hook = Arc::clone(&mount_def);
+    let transport_def_hook = Arc::clone(&transport_def);
+    transport_def.state.lock().unwrap().on_after_acquire_file = Some(Box::new(move |ep| {
+        transport_def_hook
+            .state
+            .lock()
+            .unwrap()
+            .pushed_recalls
+            .push(RecallNotice::FileRecall {
+                volume_id: 225,
+                inode: f_def_ino,
+                epoch: ep,
+                reason: RecallReason::ExclusiveConflict,
+            });
+        // Defer the same notice 4 times (> recall_retry_limit == 2) while acquire is in flight.
+        for _ in 0..4 {
+            assert!(
+                mount_def_hook
+                    .poll_and_handle_recalls(false)
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+    }));
+    let h_def = mount_def
+        .open(f_def.inode, OpenFlags::EXCLUSIVE_WRITE)
+        .unwrap();
+    let (_, ep_def) = mount_def.file_lease(f_def.inode).unwrap();
+    mount_def.write(h_def, 0, b"deferred-not-failed").unwrap();
+
+    let def_outcomes = mount_def.poll_and_handle_recalls(true).unwrap();
+    assert!(matches!(
+        def_outcomes.as_slice(),
+        [RecallOutcome::File(FileRecallOutcome::Released { inode, epoch, .. })]
+            if *inode == f_def.inode && *epoch == ep_def
+    ));
+    assert!(mount_def.file_lease(f_def.inode).is_none());
+    assert!(!srv_def.has_file_lease(f_def.inode, job));
+    mount_def.close(h_def).unwrap();
+}
+
+#[test]
+fn deferred_recall_blocks_new_conflicting_acquires_until_handled() {
+    let srv = MockVolumeServer::new(226);
+    let blobs = MockBlobStore::new();
+    let transport_a = FaultHookTransport::new(Arc::clone(&srv));
+    let job_a = JobId::new(0, 1);
+
+    let mount_a = Arc::new(
+        SharedVolumeMount::mount(
+            MountConfig::new(226, job_a, PlacementEpoch(1)),
+            Arc::clone(&transport_a),
+            Arc::clone(&blobs),
+            Arc::clone(&blobs),
+        )
+        .unwrap(),
+    );
+    let mount_b = SharedVolumeMount::mount(
+        MountConfig::new(226, JobId::new(0, 2), PlacementEpoch(1)),
+        Arc::clone(&srv),
+        Arc::clone(&blobs),
+        Arc::clone(&blobs),
+    )
+    .unwrap();
+
+    // --- Part 1: DirRecall deferred behind an in-flight acquire of an unrelated directory ---
+    let dir1 = mount_b.mkdir(ROOT_INODE, "wait_d1", 0o755, 0, 0).unwrap();
+    let dir2 = mount_b.mkdir(ROOT_INODE, "wait_d2", 0o755, 0, 0).unwrap();
+    let dir3 = mount_b.mkdir(ROOT_INODE, "wait_d3", 0o755, 0, 0).unwrap();
+
+    let d1 = mount_a.acquire_dir_lease(dir1.inode).unwrap();
+    mount_a
+        .create(dir1.inode, "batched_wait.txt", 0o644, 0, 0)
+        .unwrap();
+    assert_eq!(mount_a.pending_dir_ops(dir1.inode), 1);
+
+    // Mount B contends on dir1, queuing DirRecall(dir1, d1) on the mock.
+    assert_eq!(
+        mount_b.lookup(dir1.inode, "batched_wait.txt"),
+        Err(VolumeClientError::DirLeasePendingRecall {
+            dir_inode: dir1.inode,
+            holder_job_id: job_a,
+        })
+    );
+
+    // While acquire_dir_lease(dir2) is in flight, poll_and_handle_recalls(true) defers
+    // DirRecall(dir1, d1). A new acquire_dir_lease(dir3) started while it waits MUST get
+    // DirLeasePendingRecall (both during dir2's acquire and after dir2 finishes before poll).
+    let mount_a_hook = Arc::clone(&mount_a);
+    let dir3_ino = dir3.inode;
+    let dir3_during_hook = Arc::new(Mutex::new(None));
+    let dir3_during_hook_clone = Arc::clone(&dir3_during_hook);
+    transport_a.state.lock().unwrap().on_after_acquire_dir = Some(Box::new(move |_| {
+        assert!(
+            mount_a_hook
+                .poll_and_handle_recalls(true)
+                .unwrap()
+                .is_empty()
+        );
+        *dir3_during_hook_clone.lock().unwrap() = Some(mount_a_hook.acquire_dir_lease(dir3_ino));
+    }));
+
+    let d2 = mount_a.acquire_dir_lease(dir2.inode).unwrap();
+    let res_during = dir3_during_hook
+        .lock()
+        .unwrap()
+        .take()
+        .expect("on_after_acquire_dir hook must run");
+    assert_eq!(
+        res_during,
+        Err(VolumeClientError::DirLeasePendingRecall {
+            dir_inode: dir3.inode,
+            holder_job_id: job_a,
+        }),
+        "acquire_dir_lease(dir3) while DirRecall(dir1) waits behind dir2 must be refused"
+    );
+
+    // After dir2's acquire completes (no acquire in flight), a new acquire_dir_lease(dir3)
+    // before the next poll MUST STILL be refused so DirRecall(dir1) wins next.
+    assert_eq!(
+        mount_a.acquire_dir_lease(dir3.inode),
+        Err(VolumeClientError::DirLeasePendingRecall {
+            dir_inode: dir3.inode,
+            holder_job_id: job_a,
+        }),
+        "acquire_dir_lease(dir3) while DirRecall(dir1) is waiting must be refused"
+    );
+
+    // Next poll runs the waiting DirRecall(dir1, d1) and flushes its batched create to the mock.
+    let dir_outcomes = mount_a.poll_and_handle_recalls(true).unwrap();
+    assert_eq!(
+        dir_outcomes,
+        vec![RecallOutcome::Dir(DirRecallOutcome::Released {
+            dir_inode: dir1.inode,
+            epoch: d1,
+            ops_flushed: 1,
+        })]
+    );
+    assert!(mount_a.dir_lease(dir1.inode).is_none());
+    assert!(!srv.has_dir_lease(dir1.inode, job_a));
+    assert!(mount_b.lookup(dir1.inode, "batched_wait.txt").is_ok());
+    assert_eq!(
+        mount_a.debug_recall_state_counts(),
+        (0, 0, 0, 0, 0),
+        "waiting_recalls and all recall guards must be empty after waiting DirRecall completes"
+    );
+
+    // After the waiting recall completes, directory acquires succeed again.
+    let d3 = mount_a.acquire_dir_lease(dir3.inode).unwrap();
+    assert_eq!(mount_a.dir_lease(dir3.inode), Some(d3));
+    mount_a.handle_dir_recall(dir2.inode, d2).unwrap();
+    mount_a.handle_dir_recall(dir3.inode, d3).unwrap();
+
+    // --- Part 2: FileRecall deferred behind an in-flight open of the same inode ---
+    let file = mount_b
+        .create(ROOT_INODE, "wait_file.txt", 0o644, 0, 0)
+        .unwrap();
+    let h1 = mount_a.open(file.inode, OpenFlags::SHARED_WRITE).unwrap();
+    let (_, e1) = mount_a.file_lease(file.inode).unwrap();
+    mount_a.write(h1, 0, b"before-file-wait").unwrap();
+
+    // Mount B contends for Exclusive, queuing FileRecall(file, e1) on the mock.
+    assert_eq!(
+        mount_b.open(file.inode, OpenFlags::EXCLUSIVE_WRITE),
+        Err(VolumeClientError::LeasePendingRecall {
+            inode: file.inode,
+            holder_job_id: job_a,
+        })
+    );
+
+    let mount_a_hook = Arc::clone(&mount_a);
+    let file_ino = file.inode;
+    let open3_during_hook = Arc::new(Mutex::new(None));
+    let open3_during_hook_clone = Arc::clone(&open3_during_hook);
+    transport_a.state.lock().unwrap().on_after_acquire_file = Some(Box::new(move |_| {
+        assert!(
+            mount_a_hook
+                .poll_and_handle_recalls(true)
+                .unwrap()
+                .is_empty()
+        );
+        *open3_during_hook_clone.lock().unwrap() =
+            Some(mount_a_hook.open(file_ino, OpenFlags::SHARED_WRITE));
+    }));
+
+    let h2 = mount_a.open(file.inode, OpenFlags::SHARED_WRITE).unwrap();
+    let open3_res = open3_during_hook
+        .lock()
+        .unwrap()
+        .take()
+        .expect("on_after_acquire_file hook must run");
+    assert_eq!(
+        open3_res,
+        Err(VolumeClientError::LeasePendingRecall {
+            inode: file.inode,
+            holder_job_id: job_a,
+        }),
+        "new open(SHARED_WRITE) while FileRecall waits behind in-flight open must be refused"
+    );
+
+    // After h2's open completes, a new open before the next poll must still be refused.
+    assert_eq!(
+        mount_a.open(file.inode, OpenFlags::SHARED_WRITE),
+        Err(VolumeClientError::LeasePendingRecall {
+            inode: file.inode,
+            holder_job_id: job_a,
+        }),
+        "new open(SHARED_WRITE) while FileRecall is waiting must be refused"
+    );
+
+    // Next poll runs the waiting FileRecall, publishing dirty bytes and releasing e1.
+    let file_outcomes = mount_a.poll_and_handle_recalls(true).unwrap();
+    assert!(matches!(
+        file_outcomes.as_slice(),
+        [RecallOutcome::File(FileRecallOutcome::Released { inode, epoch, .. })]
+            if *inode == file.inode && *epoch == e1
+    ));
+    assert!(mount_a.file_lease(file.inode).is_none());
+    assert!(!srv.has_file_lease(file.inode, job_a));
+    assert_eq!(
+        mount_a.debug_recall_state_counts(),
+        (0, 0, 0, 0, 0),
+        "waiting_recalls and all recall guards must be empty after waiting FileRecall completes"
+    );
+
+    let hb_ro = mount_b.open(file.inode, OpenFlags::READ_ONLY).unwrap();
+    assert_eq!(mount_b.read(hb_ro, 0, 64).unwrap(), b"before-file-wait");
+    mount_b.close(hb_ro).unwrap();
+
+    // After the waiting recall completes, opening the file for write succeeds again.
+    let h3 = mount_a.open(file.inode, OpenFlags::SHARED_WRITE).unwrap();
+    let (_, e2) = mount_a.file_lease(file.inode).unwrap();
+    assert!(e2 > e1);
+    mount_a.close(h1).unwrap();
+    mount_a.close(h2).unwrap();
+    mount_a.close(h3).unwrap();
+}
+
+#[test]
+fn failed_redeferred_recall_does_not_block_new_acquires() {
+    let srv = MockVolumeServer::new(227);
+    let blobs = MockBlobStore::new();
+    let uploader = FailingBlobUploader::new(Arc::clone(&blobs));
+    let job_a = JobId::new(0, 1);
+
+    let mount_a = SharedVolumeMount::mount(
+        MountConfig::new(227, job_a, PlacementEpoch(1)).with_recall_retry_limit(5),
+        Arc::clone(&srv),
+        Arc::clone(&uploader),
+        Arc::clone(&blobs),
+    )
+    .unwrap();
+
+    let dir1 = mount_a.mkdir(ROOT_INODE, "fail_d1", 0o755, 0, 0).unwrap();
+    let dir2 = mount_a.mkdir(ROOT_INODE, "fail_d2", 0o755, 0, 0).unwrap();
+    let f1 = mount_a
+        .create(ROOT_INODE, "fail_f1.txt", 0o644, 0, 0)
+        .unwrap();
+    let f2 = mount_a
+        .create(ROOT_INODE, "fail_f2.txt", 0o644, 0, 0)
+        .unwrap();
+
+    // 1. Failing DirRecall on dir1 re-defers on BlobIo; acquiring dir2 must still succeed.
+    let d1 = mount_a.acquire_dir_lease(dir1.inode).unwrap();
+    let batched = mount_a
+        .create(dir1.inode, "dirty_batched.txt", 0o644, 0, 0)
+        .unwrap();
+    let h_batched = mount_a
+        .open(batched.inode, OpenFlags::EXCLUSIVE_WRITE)
+        .unwrap();
+    mount_a.write(h_batched, 0, b"needs-upload").unwrap();
+
+    uploader.set_fail_uploads(true);
+    srv.queue_recall(
+        job_a,
+        RecallNotice::DirRecall {
+            volume_id: 227,
+            dir_inode: dir1.inode,
+            epoch: d1,
+            reason: RecallReason::DirMutation,
+        },
+    );
+    assert!(matches!(
+        mount_a.poll_and_handle_recalls(true),
+        Err(VolumeClientError::BlobIo(_))
+    ));
+    assert_eq!(
+        mount_a.debug_recall_state_counts().2,
+        0,
+        "failed re-deferred DirRecall must not set waiting_recalls"
+    );
+
+    // A new directory acquire on dir2 MUST NOT be blocked by dir1's failed re-deferred recall.
+    let d2 = mount_a.acquire_dir_lease(dir2.inode).unwrap();
+    assert_eq!(mount_a.dir_lease(dir2.inode), Some(d2));
+
+    // 2. Failing FileRecall on f1 re-defers on BlobIo; opening f2 (and f1 SHARED_WRITE) must
+    //    not be blocked.
+    let h_f1 = mount_a.open(f1.inode, OpenFlags::SHARED_WRITE).unwrap();
+    let (_, e1) = mount_a.file_lease(f1.inode).unwrap();
+    mount_a.write(h_f1, 0, b"dirty-f1").unwrap();
+    srv.queue_recall(
+        job_a,
+        RecallNotice::FileRecall {
+            volume_id: 227,
+            inode: f1.inode,
+            epoch: e1,
+            reason: RecallReason::ExclusiveConflict,
+        },
+    );
+    assert!(matches!(
+        mount_a.poll_and_handle_recalls(true),
+        Err(VolumeClientError::BlobIo(_))
+    ));
+    assert_eq!(
+        mount_a.debug_recall_state_counts().2,
+        0,
+        "failed re-deferred FileRecall must not set waiting_recalls"
+    );
+
+    let h_f2 = mount_a.open(f2.inode, OpenFlags::EXCLUSIVE_WRITE).unwrap();
+    let h_f1_second = mount_a.open(f1.inode, OpenFlags::SHARED_WRITE).unwrap();
+
+    // Restore uploads and verify both re-deferred recalls finish cleanly on the next poll.
+    uploader.set_fail_uploads(false);
+    let outcomes = mount_a.poll_and_handle_recalls(true).unwrap();
+    assert_eq!(outcomes.len(), 2);
+    mount_a.handle_dir_recall(dir2.inode, d2).unwrap();
+    mount_a.close(h_batched).unwrap();
+    mount_a.close(h_f2).unwrap();
+    mount_a.close(h_f1).unwrap();
+    mount_a.close(h_f1_second).unwrap();
+}
+
+#[test]
+fn open_failed_fetch_getattr_preserves_lease_shared_with_concurrent_opener() {
+    let srv = MockVolumeServer::new(228);
+    let blobs = MockBlobStore::new();
+    let transport_a = FaultHookTransport::new(Arc::clone(&srv));
+    let job_a = JobId::new(0, 1);
+
+    let mount_a = Arc::new(
+        SharedVolumeMount::mount(
+            MountConfig::new(228, job_a, PlacementEpoch(1)),
+            Arc::clone(&transport_a),
+            Arc::clone(&blobs),
+            Arc::clone(&blobs),
+        )
+        .unwrap(),
+    );
+    let mount_b = SharedVolumeMount::mount(
+        MountConfig::new(228, JobId::new(0, 2), PlacementEpoch(1)),
+        Arc::clone(&srv),
+        Arc::clone(&blobs),
+        Arc::clone(&blobs),
+    )
+    .unwrap();
+
+    // --- Variant A: second opener paused just before installing the lease in cache ---
+    let file_a = mount_b
+        .create(ROOT_INODE, "uncached_race_a.txt", 0o644, 0, 0)
+        .unwrap();
+    let file_a_ino = file_a.inode;
+
+    let b_t2_paused = Arc::new(std::sync::Barrier::new(2));
+    let b_t1_failed = Arc::new(std::sync::Barrier::new(2));
+    let t2_handle: Arc<Mutex<Option<thread::JoinHandle<Result<_, VolumeClientError>>>>> =
+        Arc::new(Mutex::new(None));
+
+    let mount_a_for_hook = Arc::clone(&mount_a);
+    let transport_for_hook = Arc::clone(&transport_a);
+    let b_t2_paused_hook = Arc::clone(&b_t2_paused);
+    let b_t1_failed_hook = Arc::clone(&b_t1_failed);
+    let t2_handle_hook = Arc::clone(&t2_handle);
+
+    let log_start_a = srv.rpc_log().len();
+    transport_a.state.lock().unwrap().on_before_getattr = Some(Box::new(move || {
+        // Install on_after_getattr for opener 2 so opener 2 pauses right before locking cache.
+        let b_paused = Arc::clone(&b_t2_paused_hook);
+        let b_failed = Arc::clone(&b_t1_failed_hook);
+        transport_for_hook.state.lock().unwrap().on_after_getattr = Some(Box::new(move || {
+            b_paused.wait();
+            b_failed.wait();
+        }));
+
+        let m2 = Arc::clone(&mount_a_for_hook);
+        let jh = thread::spawn(move || m2.open(file_a_ino, OpenFlags::EXCLUSIVE_WRITE));
+        *t2_handle_hook.lock().unwrap() = Some(jh);
+
+        // Wait until opener 2 has received e1 + Getattr and is paused before cache install.
+        b_t2_paused_hook.wait();
+
+        // Fail opener 1's Getattr with Timeout.
+        transport_for_hook
+            .state
+            .lock()
+            .unwrap()
+            .getattr_faults
+            .push_back((FaultMode::BeforeApply, VolumeClientError::Timeout));
+    }));
+
+    let open1_res = mount_a.open(file_a.inode, OpenFlags::EXCLUSIVE_WRITE);
+    // Unblock opener 2 regardless of open1_res so the test cannot hang on failure.
+    b_t1_failed.wait();
+    let h2_a = t2_handle
+        .lock()
+        .unwrap()
+        .take()
+        .expect("opener 2 must have been spawned")
+        .join()
+        .unwrap()
+        .unwrap();
+
+    assert_eq!(open1_res, Err(VolumeClientError::Timeout));
+    assert!(
+        !srv.rpc_log()[log_start_a..]
+            .iter()
+            .any(|r| matches!(r.request, VolumeRequest::ReleaseLease { inode, .. } if inode == file_a.inode)),
+        "(Variant A) failed fetch_getattr must not send ReleaseLease while opener 2 is in flight"
+    );
+    let (mode_a, e_a) = mount_a
+        .file_lease(file_a.inode)
+        .expect("(Variant A) opener 2 must hold local lease");
+    assert_eq!(mode_a, LeaseMode::Exclusive);
+    assert_eq!(
+        srv.file_lease_epoch(file_a.inode, job_a),
+        Some(e_a),
+        "(Variant A) mock must still hold epoch {e_a} for survivor"
+    );
+    mount_a.write(h2_a, 0, b"variant-a-ok").unwrap();
+    assert_eq!(
+        mount_a
+            .lock(file_a.inode, 101, LockKind::Exclusive, 0, 4096)
+            .unwrap(),
+        LockResult::Acquired
+    );
+    assert_eq!(mount_a.local_locks(file_a.inode).len(), 1);
+    mount_a.unlock(file_a.inode, 101, 0, 4096).unwrap();
+    mount_a.close(h2_a).unwrap();
+    assert!(!srv.has_file_lease(file_a.inode, job_a));
+
+    // --- Variant B: second opener already completed, wrote, and took a local lock ---
+    let file_b = mount_b
+        .create(ROOT_INODE, "uncached_race_b.txt", 0o644, 0, 0)
+        .unwrap();
+    let file_b_ino = file_b.inode;
+
+    let mount_a_for_hook = Arc::clone(&mount_a);
+    let transport_for_hook = Arc::clone(&transport_a);
+    let h2_b_slot = Arc::new(Mutex::new(None));
+    let h2_b_slot_clone = Arc::clone(&h2_b_slot);
+    let log_start_b = srv.rpc_log().len();
+    transport_a.state.lock().unwrap().on_before_getattr = Some(Box::new(move || {
+        let h2 = mount_a_for_hook
+            .open(file_b_ino, OpenFlags::EXCLUSIVE_WRITE)
+            .unwrap();
+        mount_a_for_hook.write(h2, 0, b"variant-b-ok").unwrap();
+        assert_eq!(
+            mount_a_for_hook
+                .lock(file_b_ino, 202, LockKind::Exclusive, 0, 4096)
+                .unwrap(),
+            LockResult::Acquired
+        );
+        *h2_b_slot_clone.lock().unwrap() = Some(h2);
+        transport_for_hook
+            .state
+            .lock()
+            .unwrap()
+            .getattr_faults
+            .push_back((FaultMode::BeforeApply, VolumeClientError::Timeout));
+    }));
+
+    assert_eq!(
+        mount_a.open(file_b.inode, OpenFlags::EXCLUSIVE_WRITE),
+        Err(VolumeClientError::Timeout)
+    );
+    let h2_b = h2_b_slot
+        .lock()
+        .unwrap()
+        .take()
+        .expect("opener 2 must have completed in hook");
+    assert!(
+        !srv.rpc_log()[log_start_b..]
+            .iter()
+            .any(|r| matches!(r.request, VolumeRequest::ReleaseLease { inode, .. } if inode == file_b.inode)),
+        "(Variant B) failed fetch_getattr must not send ReleaseLease when opener 2 holds the lease"
+    );
+    let (mode_b, e_b) = mount_a
+        .file_lease(file_b.inode)
+        .expect("(Variant B) survivor must keep local lease");
+    assert_eq!(mode_b, LeaseMode::Exclusive);
+    assert_eq!(
+        srv.file_lease_epoch(file_b.inode, job_a),
+        Some(e_b),
+        "(Variant B) mock must still hold epoch {e_b} for survivor"
+    );
+    let locks_b = mount_a.local_locks(file_b.inode);
+    assert_eq!(locks_b.len(), 1);
+    assert_eq!(locks_b[0].owner, 202);
+    assert_eq!(
+        mount_a.dirty_bytes(file_b.inode),
+        b"variant-b-ok".len() as u64
+    );
+
+    mount_a.unlock(file_b.inode, 202, 0, 4096).unwrap();
+    mount_a.close(h2_b).unwrap();
+    assert!(!srv.has_file_lease(file_b.inode, job_a));
+
+    let hb_ro = mount_b.open(file_b.inode, OpenFlags::READ_ONLY).unwrap();
+    assert_eq!(mount_b.read(hb_ro, 0, 64).unwrap(), b"variant-b-ok");
+    mount_b.close(hb_ro).unwrap();
+}
+
+struct SeededRng(u64);
+
+impl SeededRng {
+    fn new(seed: u64) -> Self {
+        Self(seed ^ 0x9E37_79B9_7F4A_7C15)
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    fn next_usize(&mut self, bound: usize) -> usize {
+        (self.next_u64() as usize) % bound
+    }
+}
+
+fn is_expected_concurrent_error(err: &VolumeClientError) -> bool {
+    matches!(
+        err,
+        VolumeClientError::LeasePendingRecall { .. }
+            | VolumeClientError::DirLeasePendingRecall { .. }
+            | VolumeClientError::StaleLeaseEpoch { .. }
+            | VolumeClientError::LeaseRevoked { .. }
+            | VolumeClientError::ExtentVersionConflict { .. }
+            | VolumeClientError::Timeout
+            | VolumeClientError::Disconnected(_)
+            | VolumeClientError::StaleSession(_)
+    )
+}
+
+fn make_seeded_fault_decider(seed: u64, fault_pct: u64) -> FaultDecider {
+    let mut rng = SeededRng::new(seed);
+    Box::new(move |req: &VolumeRequest| {
+        let eligible = matches!(
+            req,
+            VolumeRequest::AcquireLease { .. }
+                | VolumeRequest::AcquireDirLease { .. }
+                | VolumeRequest::ReleaseLease { .. }
+                | VolumeRequest::ReleaseDirLease { .. }
+                | VolumeRequest::Publish { .. }
+                | VolumeRequest::PublishDirBatch { .. }
+                | VolumeRequest::HandoverLocks { .. }
+        );
+        if !eligible {
+            return None;
+        }
+        let roll = rng.next_u64() % 100;
+        if roll < fault_pct {
+            let bits = rng.next_u64();
+            let mode = if (bits & 1) == 0 {
+                FaultMode::BeforeApply
+            } else {
+                FaultMode::AfterApply
+            };
+            let err = if (bits & 2) == 0 {
+                VolumeClientError::Timeout
+            } else {
+                VolumeClientError::Disconnected("injected seeded disconnect".into())
+            };
+            Some((mode, err))
+        } else {
+            None
+        }
+    })
+}
+
+fn run_multithreaded_invariant_seed(seed_idx: usize, seed: u64) {
+    let vol_id = 300 + seed_idx as u64;
+    let srv = MockVolumeServer::new(vol_id);
+    let blobs = MockBlobStore::new();
+    let transport_a = FaultHookTransport::new(Arc::clone(&srv));
+    let transport_b = FaultHookTransport::new(Arc::clone(&srv));
+    let job_a = JobId::new(0, 1);
+    let job_b = JobId::new(0, 2);
+
+    let dir_cfg = DirLeaseConfig {
+        reserved_ino_count: 16,
+        max_batch_ops: 8,
+        max_batch_age: Duration::from_secs(60),
+    };
+    let mount_a = Arc::new(
+        SharedVolumeMount::mount(
+            MountConfig::new(vol_id, job_a, PlacementEpoch(1)).with_dir_lease_config(dir_cfg),
+            Arc::clone(&transport_a),
+            Arc::clone(&blobs),
+            Arc::clone(&blobs),
+        )
+        .unwrap(),
+    );
+    let mount_b = Arc::new(
+        SharedVolumeMount::mount(
+            MountConfig::new(vol_id, job_b, PlacementEpoch(1)).with_dir_lease_config(dir_cfg),
+            Arc::clone(&transport_b),
+            Arc::clone(&blobs),
+            Arc::clone(&blobs),
+        )
+        .unwrap(),
+    );
+
+    // Pre-create a handful of shared files and directories before switching faults on.
+    let mut files = Vec::new();
+    for i in 0..4 {
+        let attr = mount_a
+            .create(ROOT_INODE, &format!("f{i}.bin"), 0o644, 0, 0)
+            .unwrap();
+        files.push(attr.inode);
+    }
+    let mut dirs = Vec::new();
+    for i in 0..3 {
+        let attr = mount_a
+            .mkdir(ROOT_INODE, &format!("d{i}"), 0o755, 0, 0)
+            .unwrap();
+        dirs.push(attr.inode);
+    }
+
+    // Switch on seeded transport faults on both mounts (release, acquire, publish, handover).
+    transport_a.state.lock().unwrap().fault_decider =
+        Some(make_seeded_fault_decider(seed ^ 0xA11CE, 12));
+    transport_b.state.lock().unwrap().fault_decider =
+        Some(make_seeded_fault_decider(seed ^ 0xB0B0, 12));
+
+    let done = Arc::new(AtomicBool::new(false));
+    let expected_errors = Arc::new(AtomicUsize::new(0));
+    let created_a: Arc<Mutex<Vec<(InodeId, String)>>> = Arc::new(Mutex::new(Vec::new()));
+    let created_b: Arc<Mutex<Vec<(InodeId, String)>>> = Arc::new(Mutex::new(Vec::new()));
+    let pending_unlocks_a: Arc<Mutex<Vec<(InodeId, u64)>>> = Arc::new(Mutex::new(Vec::new()));
+    let pending_unlocks_b: Arc<Mutex<Vec<(InodeId, u64)>>> = Arc::new(Mutex::new(Vec::new()));
+    let revoked_dirs_a: Arc<Mutex<BTreeSet<InodeId>>> = Arc::new(Mutex::new(BTreeSet::new()));
+    let revoked_dirs_b: Arc<Mutex<BTreeSet<InodeId>>> = Arc::new(Mutex::new(BTreeSet::new()));
+
+    let spawn_poller = |mount: Arc<
+        SharedVolumeMount<Arc<FaultHookTransport>, Arc<MockBlobStore>, Arc<MockBlobStore>>,
+    >,
+                        done_flag: Arc<AtomicBool>,
+                        revoked_dirs: Arc<Mutex<BTreeSet<InodeId>>>,
+                        err_counter: Arc<AtomicUsize>| {
+        thread::spawn(move || {
+            while !done_flag.load(Ordering::Acquire) {
+                match mount.poll_and_handle_recalls(true) {
+                    Ok(outcomes) => {
+                        for outcome in outcomes {
+                            if let RecallOutcome::Dir(DirRecallOutcome::Revoked {
+                                dir_inode, ..
+                            }) = outcome
+                            {
+                                revoked_dirs.lock().unwrap().insert(dir_inode);
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        assert!(
+                            is_expected_concurrent_error(&err),
+                            "seed {seed:#x}: unexpected poller error: {err:?}"
+                        );
+                        if let VolumeClientError::StaleLeaseEpoch { inode, .. } = err {
+                            revoked_dirs.lock().unwrap().insert(inode);
+                        }
+                        err_counter.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                thread::yield_now();
+            }
+        })
+    };
+
+    let poller_a = spawn_poller(
+        Arc::clone(&mount_a),
+        Arc::clone(&done),
+        Arc::clone(&revoked_dirs_a),
+        Arc::clone(&expected_errors),
+    );
+    let poller_b = spawn_poller(
+        Arc::clone(&mount_b),
+        Arc::clone(&done),
+        Arc::clone(&revoked_dirs_b),
+        Arc::clone(&expected_errors),
+    );
+
+    let mut workers = Vec::new();
+    let ops_per_thread = 60usize;
+
+    // 3 worker threads on Mount A + 2 contending worker threads on Mount B.
+    for (mount_idx, tid_count) in [(0usize, 3usize), (1usize, 2usize)] {
+        for tid in 0..tid_count {
+            let mount = if mount_idx == 0 {
+                Arc::clone(&mount_a)
+            } else {
+                Arc::clone(&mount_b)
+            };
+            let files_c = files.clone();
+            let dirs_c = dirs.clone();
+            let created = if mount_idx == 0 {
+                Arc::clone(&created_a)
+            } else {
+                Arc::clone(&created_b)
+            };
+            let pending_unlocks = if mount_idx == 0 {
+                Arc::clone(&pending_unlocks_a)
+            } else {
+                Arc::clone(&pending_unlocks_b)
+            };
+            let revoked_dirs = if mount_idx == 0 {
+                Arc::clone(&revoked_dirs_a)
+            } else {
+                Arc::clone(&revoked_dirs_b)
+            };
+            let err_counter = Arc::clone(&expected_errors);
+
+            workers.push(thread::spawn(move || {
+                let mut rng = SeededRng::new(
+                    seed ^ ((mount_idx as u64 + 1) << 40) ^ ((tid as u64 + 1) << 16),
+                );
+                let owner_base = ((mount_idx as u64 + 1) << 32) | ((tid as u64 + 1) << 16);
+
+                for op_idx in 0..ops_per_thread {
+                    let choice = rng.next_usize(10);
+                    if choice < 4 {
+                        // File cycle: open for write, optional lock, write, close (+ unlock).
+                        let ino = files_c[rng.next_usize(files_c.len())];
+                        let flags = match rng.next_usize(2) {
+                            0 => OpenFlags::EXCLUSIVE_WRITE,
+                            _ => OpenFlags::READ_WRITE,
+                        };
+                        match mount.open(ino, flags) {
+                            Ok(h) => {
+                                let took_lock = (rng.next_u64() & 3) == 0;
+                                let lock_owner = owner_base + op_idx as u64;
+                                let mut locked = false;
+                                if took_lock {
+                                    match mount.lock(ino, lock_owner, LockKind::Exclusive, 0, 4096)
+                                    {
+                                        Ok(LockResult::Acquired) => locked = true,
+                                        Ok(LockResult::Contended) => {}
+                                        Err(err) => {
+                                            assert!(
+                                                is_expected_concurrent_error(&err),
+                                                "seed {seed:#x}: unexpected lock error: {err:?}"
+                                            );
+                                            err_counter.fetch_add(1, Ordering::Relaxed);
+                                        }
+                                    }
+                                }
+
+                                let off = (rng.next_usize(2) as u64) * EXTENT_ALIGN;
+                                let payload = format!("m{mount_idx}t{tid}o{op_idx}");
+                                if let Err(err) = mount.write(h, off, payload.as_bytes()) {
+                                    assert!(
+                                        is_expected_concurrent_error(&err),
+                                        "seed {seed:#x}: unexpected write error: {err:?}"
+                                    );
+                                    err_counter.fetch_add(1, Ordering::Relaxed);
+                                }
+
+                                if locked && let Err(err) = mount.unlock(ino, lock_owner, 0, 4096) {
+                                    assert!(
+                                        is_expected_concurrent_error(&err),
+                                        "seed {seed:#x}: unexpected unlock error: {err:?}"
+                                    );
+                                    pending_unlocks.lock().unwrap().push((ino, lock_owner));
+                                    err_counter.fetch_add(1, Ordering::Relaxed);
+                                }
+
+                                if let Err(err) = mount.close(h) {
+                                    assert!(
+                                        is_expected_concurrent_error(&err),
+                                        "seed {seed:#x}: unexpected close error: {err:?}"
+                                    );
+                                    err_counter.fetch_add(1, Ordering::Relaxed);
+                                }
+                            }
+                            Err(err) => {
+                                assert!(
+                                    is_expected_concurrent_error(&err),
+                                    "seed {seed:#x}: unexpected open error: {err:?}"
+                                );
+                                err_counter.fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
+                    } else if choice < 6 {
+                        // Acquire directory lease.
+                        let d = dirs_c[rng.next_usize(dirs_c.len())];
+                        if let Err(err) = mount.acquire_dir_lease(d) {
+                            assert!(
+                                is_expected_concurrent_error(&err),
+                                "seed {seed:#x}: unexpected acquire_dir_lease error: {err:?}"
+                            );
+                            err_counter.fetch_add(1, Ordering::Relaxed);
+                        }
+                    } else if choice < 8 {
+                        // Create file or mkdir under a directory (batched if leased, direct otherwise).
+                        let d = dirs_c[rng.next_usize(dirs_c.len())];
+                        let name = format!("m{mount_idx}_t{tid}_o{op_idx}");
+                        let res = if (rng.next_u64() & 1) == 0 {
+                            mount.create(d, &name, 0o644, 0, 0)
+                        } else {
+                            mount.mkdir(d, &name, 0o755, 0, 0)
+                        };
+                        match res {
+                            Ok(_) => {
+                                created.lock().unwrap().push((d, name));
+                            }
+                            Err(err) => {
+                                assert!(
+                                    is_expected_concurrent_error(&err),
+                                    "seed {seed:#x}: unexpected create/mkdir error: {err:?}"
+                                );
+                                if let VolumeClientError::StaleLeaseEpoch { inode, .. } = err {
+                                    revoked_dirs.lock().unwrap().insert(inode);
+                                }
+                                err_counter.fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
+                    } else {
+                        // Contending lookup / readdir to drive DirRecalls across mounts.
+                        let d = dirs_c[rng.next_usize(dirs_c.len())];
+                        if (rng.next_u64() & 1) == 0 {
+                            match mount.lookup(d, "probe") {
+                                Ok(_) | Err(VolumeClientError::NotFound(_)) => {}
+                                Err(err) => {
+                                    assert!(
+                                        is_expected_concurrent_error(&err),
+                                        "seed {seed:#x}: unexpected lookup error: {err:?}"
+                                    );
+                                    err_counter.fetch_add(1, Ordering::Relaxed);
+                                }
+                            }
+                        } else if let Err(err) = mount.readdir(d) {
+                            assert!(
+                                is_expected_concurrent_error(&err),
+                                "seed {seed:#x}: unexpected readdir error: {err:?}"
+                            );
+                            err_counter.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                }
+            }));
+        }
+    }
+
+    for w in workers {
+        w.join().unwrap();
+    }
+    done.store(true, Ordering::Release);
+    poller_a.join().unwrap();
+    poller_b.join().unwrap();
+
+    // Ensure faults and disconnect-driven session reopens actually occurred during the run so
+    // the test exercises both error paths and call_with_seq reopen-and-replay under concurrency.
+    assert!(
+        expected_errors.load(Ordering::Relaxed) > 0,
+        "seed {seed:#x}: expected at least one contended/fault error during concurrent run"
+    );
+    let open_session_count = srv
+        .rpc_log()
+        .iter()
+        .filter(|r| matches!(r.request, VolumeRequest::OpenSession { .. }))
+        .count();
+    assert!(
+        open_session_count > 2,
+        "seed {seed:#x}: expected disconnect faults to trigger session reopens (saw only {open_session_count} OpenSession RPCs)"
+    );
+
+    // Switch off all transport faults before settling.
+    transport_a.state.lock().unwrap().fault_decider = None;
+    transport_b.state.lock().unwrap().fault_decider = None;
+
+    // If any request exhausted automatic reconnect retries while disconnected, replay it via
+    // an explicit reconnect before settling (matching live recovery after transport loss).
+    for mount in [&mount_a, &mount_b] {
+        if !mount.session().pending_unacked_seqs().is_empty() {
+            let next_epoch = PlacementEpoch(mount.session_info().placement_epoch.0 + 1);
+            mount.reconnect(next_epoch).unwrap();
+        }
+    }
+
+    // Release any advisory locks whose unlock failed during fault injection so idle file leases
+    // are not held purely by a caller-owned lock.
+    for (mount, unlocks) in [
+        (&mount_a, &pending_unlocks_a),
+        (&mount_b, &pending_unlocks_b),
+    ] {
+        for &(ino, owner) in unlocks.lock().unwrap().iter() {
+            let _ = mount.unlock(ino, owner, 0, 4096);
+        }
+    }
+
+    // Settle loop: poll both mounts until all pending releases, recalls, and deferred notices drain.
+    let drain_settle = || {
+        for _ in 0..500 {
+            let mut progressed = false;
+            for (mount, revoked_dirs) in [(&mount_a, &revoked_dirs_a), (&mount_b, &revoked_dirs_b)]
+            {
+                match mount.poll_and_handle_recalls(true) {
+                    Ok(outcomes) => {
+                        if !outcomes.is_empty() {
+                            progressed = true;
+                        }
+                        for outcome in outcomes {
+                            if let RecallOutcome::Dir(DirRecallOutcome::Revoked {
+                                dir_inode, ..
+                            }) = outcome
+                            {
+                                revoked_dirs.lock().unwrap().insert(dir_inode);
+                            }
+                        }
+                    }
+                    Err(VolumeClientError::ExtentVersionConflict { .. }) => {
+                        // Preserved strict dirty page conflicting on recall retries until
+                        // recall_retry_limit gives up the lease cleanly.
+                        progressed = true;
+                    }
+                    Err(err) => panic!("seed {seed:#x}: unexpected settle poll error: {err:?}"),
+                }
+            }
+            let counts_a = mount_a.debug_recall_state_counts();
+            let counts_b = mount_b.debug_recall_state_counts();
+            if !progressed && counts_a == (0, 0, 0, 0, 0) && counts_b == (0, 0, 0, 0, 0) {
+                break;
+            }
+        }
+    };
+
+    drain_settle();
+
+    // Resolve any remaining orphaned leases the way a real system does: the other mount contends
+    // on each shared target, triggering recalls that the holder polls and answers, without peeking.
+    for contender in [&mount_b, &mount_a] {
+        for &ino in &files {
+            match contender.open(ino, OpenFlags::EXCLUSIVE_WRITE) {
+                Ok(h) => {
+                    let _ = contender.close(h);
+                }
+                Err(VolumeClientError::LeasePendingRecall { .. }) => {}
+                Err(err) => {
+                    panic!("seed {seed:#x}: unexpected settle file contend error: {err:?}")
+                }
+            }
+        }
+        for &d in &dirs {
+            match contender.lookup(d, "settle_probe") {
+                Ok(_)
+                | Err(VolumeClientError::NotFound(_))
+                | Err(VolumeClientError::DirLeasePendingRecall { .. }) => {}
+                Err(err) => {
+                    panic!("seed {seed:#x}: unexpected settle dir contend error: {err:?}")
+                }
+            }
+        }
+        drain_settle();
+    }
+
+    // Check invariants on both mounts.
+    for (label, mount, job, created, revoked_dirs) in [
+        ("mount_a", &mount_a, job_a, &created_a, &revoked_dirs_a),
+        ("mount_b", &mount_b, job_b, &created_b, &revoked_dirs_b),
+    ] {
+        // Invariant 3: no guard or deferred notice left.
+        assert_eq!(
+            mount.debug_recall_state_counts(),
+            (0, 0, 0, 0, 0),
+            "seed {seed:#x} {label}: non-empty recall state counts (in_flight, active, waiting, deferred, pending_releases)"
+        );
+        assert!(
+            !mount.debug_any_file_lease_recalling(),
+            "seed {seed:#x} {label}: file lease still marked recalling after settle"
+        );
+
+        let snap = mount.export_mount_state();
+        let mock_files = srv.all_file_leases_for_job(job);
+        let mock_dirs = srv.all_dir_leases_for_job(job);
+
+        // Invariant 1: every file or dir lease held locally is held by that job at the mock with
+        // the SAME epoch.
+        for fl in &snap.held_file_leases {
+            let mock_ep = mock_files.get(&fl.inode).map(|&(_, ep)| ep);
+            assert_eq!(
+                mock_ep,
+                Some(fl.epoch),
+                "seed {seed:#x} {label}: local file lease {:?} disagrees with mock {:?} (dirty_count={})",
+                fl,
+                mock_files,
+                snap.dirty_inodes.len(),
+            );
+        }
+        for dl in &snap.held_dir_leases {
+            assert_eq!(
+                mock_dirs.get(&dl.root_dir).copied(),
+                Some(dl.epoch),
+                "seed {seed:#x} {label}: local dir lease ({}, {}) disagrees with mock {:?}",
+                dl.root_dir,
+                dl.epoch,
+                mock_dirs
+            );
+        }
+
+        // Invariant 2: every lease the mock holds for this job is held locally at that epoch;
+        // and a mount with no open handles, no mappings, and no batched ops holds no file lease.
+        let local_files: BTreeMap<InodeId, LeaseEpoch> = snap
+            .held_file_leases
+            .iter()
+            .map(|fl| (fl.inode, fl.epoch))
+            .collect();
+        let local_dirs: BTreeMap<InodeId, DirLeaseEpoch> = snap
+            .held_dir_leases
+            .iter()
+            .map(|dl| (dl.root_dir, dl.epoch))
+            .collect();
+        for (&ino, &(_, mock_ep)) in &mock_files {
+            assert_eq!(
+                local_files.get(&ino).copied(),
+                Some(mock_ep),
+                "seed {seed:#x} {label}: mock holds file lease ({ino}, {mock_ep}) not held locally (local={local_files:?}, session_held={:?})",
+                mount.session().held_leases(),
+            );
+        }
+        for (&dir_ino, &mock_ep) in &mock_dirs {
+            assert_eq!(
+                local_dirs.get(&dir_ino).copied(),
+                Some(mock_ep),
+                "seed {seed:#x} {label}: mock holds dir lease ({dir_ino}, {mock_ep}) not held locally (local={local_dirs:?})"
+            );
+        }
+
+        assert!(
+            snap.open_handles.is_empty(),
+            "seed {seed:#x} {label}: expected no open handles after workers joined"
+        );
+        let has_batched_ops = snap
+            .held_dir_leases
+            .iter()
+            .any(|dl| !dl.pending_ops.is_empty());
+        if !has_batched_ops && snap.dirty_inodes.is_empty() {
+            assert!(
+                snap.held_file_leases.is_empty(),
+                "seed {seed:#x} {label}: idle mount with no handles/dirty/batches still holds file leases {:?} (local_locks={:?}, session_held={:?})",
+                snap.held_file_leases,
+                snap.local_locks,
+                mount.session().held_leases()
+            );
+        }
+
+        // Invariant 4: flush directory batches and check every Ok create/mkdir is present at the mock
+        // unless this mount observed a revoked outcome or stale-epoch error for that dir.
+        for &d in &dirs {
+            match mount.flush_dir_batch(d) {
+                Ok(_) => {}
+                Err(VolumeClientError::StaleLeaseEpoch { inode, .. }) => {
+                    revoked_dirs.lock().unwrap().insert(inode);
+                }
+                Err(err) => {
+                    panic!("seed {seed:#x} {label}: unexpected flush_dir_batch({d}) error: {err:?}")
+                }
+            }
+        }
+        let rev = revoked_dirs.lock().unwrap();
+        for (parent, name) in created.lock().unwrap().iter() {
+            if !rev.contains(parent) {
+                assert!(
+                    srv.lookup_child(*parent, name).is_some(),
+                    "seed {seed:#x} {label}: acknowledged create/mkdir ({parent}, {name}) missing at mock (revoked_dirs={rev:?})"
+                );
+            }
+        }
+    }
+
+    assert!(
+        expected_errors.load(Ordering::Relaxed) > 0,
+        "seed {seed:#x}: expected concurrent contention and injected faults to produce documented errors"
+    );
+
+    // Invariant 5: a second settle pass sends no PollRecalls from a mount that holds nothing.
+    // Check immediately for any mount that already holds nothing, and also recall any remaining
+    // idle directory leases on a mount with no file leases so Invariant 5 is exercised on every
+    // seed (not vacuously skipped).
+    for (label, mount, other, job) in [
+        ("mount_a", &mount_a, &mount_b, job_a),
+        ("mount_b", &mount_b, &mount_a, job_b),
+    ] {
+        let mut snap = mount.export_mount_state();
+        if snap.held_file_leases.is_empty() && !snap.held_dir_leases.is_empty() {
+            for dl in &snap.held_dir_leases {
+                let _ = other.lookup(dl.root_dir, "settle_probe");
+            }
+            for _ in 0..16 {
+                let outcomes = mount.poll_and_handle_recalls(true).unwrap();
+                if outcomes.is_empty() && mount.debug_recall_state_counts() == (0, 0, 0, 0, 0) {
+                    break;
+                }
+            }
+            snap = mount.export_mount_state();
+        }
+        let holds_nothing = snap.held_file_leases.is_empty()
+            && snap.held_dir_leases.is_empty()
+            && mount.session().held_leases().is_empty()
+            && mount.session().pending_unacked_seqs().is_empty()
+            && mount.debug_recall_state_counts() == (0, 0, 0, 0, 0)
+            && mount.debug_possible_orphan_count() == 0;
+        if holds_nothing {
+            assert!(
+                !mount.may_hold_any_lease(),
+                "seed {seed:#x} {label}: may_hold_any_lease() true despite holding nothing"
+            );
+            let polls_before = srv.count_poll_recalls_for_job(job);
+            assert!(mount.poll_and_handle_recalls(true).unwrap().is_empty());
+            assert_eq!(
+                srv.count_poll_recalls_for_job(job),
+                polls_before,
+                "seed {seed:#x} {label}: mount holding nothing sent PollRecalls on second settle pass"
+            );
+        }
+    }
+}
+
+#[test]
+fn multithreaded_lease_recall_and_fault_invariants() {
+    const SEEDS: [u64; 8] = [
+        0x1570_0001,
+        0x1570_0002,
+        0x243F_6A88_85A3_08D3,
+        0x1319_8A2E_0370_7344,
+        0xA409_3822_299F_31D0,
+        0x082E_FA98_EC4E_6C89,
+        0x4528_21E6_38D0_1377,
+        0xBE54_66CF_34E9_0C6C,
+    ];
+    for (idx, &seed) in SEEDS.iter().enumerate() {
+        run_multithreaded_invariant_seed(idx, seed);
+    }
+}
+
+#[test]
+fn acquire_file_lease_lost_reply_after_apply_keeps_polling_and_releases_orphan() {
+    let srv = MockVolumeServer::new(320);
+    let blobs = MockBlobStore::new();
+    let transport_a = FaultHookTransport::new(Arc::clone(&srv));
+    let job_a = JobId::new(0, 1);
+    let job_b = JobId::new(0, 2);
+
+    let mount_a = SharedVolumeMount::mount(
+        MountConfig::new(320, job_a, PlacementEpoch(1)),
+        Arc::clone(&transport_a),
+        Arc::clone(&blobs),
+        Arc::clone(&blobs),
+    )
+    .unwrap();
+    let mount_b = SharedVolumeMount::mount(
+        MountConfig::new(320, job_b, PlacementEpoch(1)),
+        Arc::clone(&srv),
+        Arc::clone(&blobs),
+        Arc::clone(&blobs),
+    )
+    .unwrap();
+
+    let file = mount_a
+        .create(ROOT_INODE, "orphan.bin", 0o644, 0, 0)
+        .unwrap();
+
+    transport_a
+        .state
+        .lock()
+        .unwrap()
+        .acquire_file_faults
+        .push_back((FaultMode::AfterApply, VolumeClientError::Timeout));
+
+    assert_eq!(
+        mount_a.open(file.inode, OpenFlags::EXCLUSIVE_WRITE),
+        Err(VolumeClientError::Timeout)
+    );
+    assert_eq!(mount_a.file_lease(file.inode), None);
+    assert!(mount_a.session().held_leases().is_empty());
+    assert!(mount_a.may_hold_any_lease());
+    assert_eq!(mount_a.debug_possible_orphan_count(), 1);
+    assert!(srv.has_file_lease(file.inode, job_a));
+    let orphan_epoch = srv.file_lease_epoch(file.inode, job_a).unwrap();
+
+    // Contender triggers recall of the orphaned lease.
+    assert!(matches!(
+        mount_b.open(file.inode, OpenFlags::EXCLUSIVE_WRITE),
+        Err(VolumeClientError::LeasePendingRecall { inode, holder_job_id })
+            if inode == file.inode && holder_job_id == job_a
+    ));
+
+    // ONE poll_and_handle_recalls(true) fetches the notice and releases the orphan.
+    let outcomes = mount_a.poll_and_handle_recalls(true).unwrap();
+    assert_eq!(
+        outcomes,
+        vec![RecallOutcome::File(FileRecallOutcome::Released {
+            inode: file.inode,
+            epoch: orphan_epoch,
+            chunks_published: 0,
+            bytes_published: 0,
+            progress_reports_sent: 0,
+            locks_handed_over: 0,
+            shared_mmap_revoked: false,
+        })]
+    );
+    assert!(!srv.has_file_lease(file.inode, job_a));
+
+    // Contender's acquire now succeeds.
+    let h_b = mount_b
+        .open(file.inode, OpenFlags::EXCLUSIVE_WRITE)
+        .unwrap();
+    mount_b.close(h_b).unwrap();
+
+    // Orphan set is empty and next poll on mount_a sends no PollRecalls.
+    assert_eq!(mount_a.debug_possible_orphan_count(), 0);
+    assert!(!mount_a.may_hold_any_lease());
+    let polls_before = srv.count_poll_recalls_for_job(job_a);
+    assert!(mount_a.poll_and_handle_recalls(true).unwrap().is_empty());
+    assert_eq!(srv.count_poll_recalls_for_job(job_a), polls_before);
+}
+
+#[test]
+fn acquire_dir_lease_lost_reply_after_apply_keeps_polling_and_releases_orphan() {
+    let srv = MockVolumeServer::new(321);
+    let blobs = MockBlobStore::new();
+    let transport_a = FaultHookTransport::new(Arc::clone(&srv));
+    let job_a = JobId::new(0, 1);
+    let job_b = JobId::new(0, 2);
+
+    let mount_a = SharedVolumeMount::mount(
+        MountConfig::new(321, job_a, PlacementEpoch(1)),
+        Arc::clone(&transport_a),
+        Arc::clone(&blobs),
+        Arc::clone(&blobs),
+    )
+    .unwrap();
+    let mount_b = SharedVolumeMount::mount(
+        MountConfig::new(321, job_b, PlacementEpoch(1)),
+        Arc::clone(&srv),
+        Arc::clone(&blobs),
+        Arc::clone(&blobs),
+    )
+    .unwrap();
+
+    let dir = mount_a
+        .mkdir(ROOT_INODE, "orphan_dir", 0o755, 0, 0)
+        .unwrap();
+
+    transport_a
+        .state
+        .lock()
+        .unwrap()
+        .acquire_dir_faults
+        .push_back((FaultMode::AfterApply, VolumeClientError::Timeout));
+
+    assert_eq!(
+        mount_a.acquire_dir_lease(dir.inode),
+        Err(VolumeClientError::Timeout)
+    );
+    assert_eq!(mount_a.dir_lease(dir.inode), None);
+    assert!(mount_a.session().held_leases().is_empty());
+    assert!(mount_a.may_hold_any_lease());
+    assert_eq!(mount_a.debug_possible_orphan_count(), 1);
+    assert!(srv.has_dir_lease(dir.inode, job_a));
+    let orphan_epoch = srv.dir_lease_epoch(dir.inode, job_a).unwrap();
+
+    // Contender triggers recall of the orphaned directory lease.
+    assert!(matches!(
+        mount_b.acquire_dir_lease(dir.inode),
+        Err(VolumeClientError::DirLeasePendingRecall { dir_inode, holder_job_id })
+            if dir_inode == dir.inode && holder_job_id == job_a
+    ));
+
+    // ONE poll_and_handle_recalls(true) fetches the notice and releases the orphan.
+    let outcomes = mount_a.poll_and_handle_recalls(true).unwrap();
+    assert_eq!(
+        outcomes,
+        vec![RecallOutcome::Dir(DirRecallOutcome::Released {
+            dir_inode: dir.inode,
+            epoch: orphan_epoch,
+            ops_flushed: 0,
+        })]
+    );
+    assert!(!srv.has_dir_lease(dir.inode, job_a));
+
+    // Contender's acquire now succeeds.
+    assert!(mount_b.acquire_dir_lease(dir.inode).is_ok());
+
+    // Orphan set is empty and next poll on mount_a sends no PollRecalls.
+    assert_eq!(mount_a.debug_possible_orphan_count(), 0);
+    assert!(!mount_a.may_hold_any_lease());
+    let polls_before = srv.count_poll_recalls_for_job(job_a);
+    assert!(mount_a.poll_and_handle_recalls(true).unwrap().is_empty());
+    assert_eq!(srv.count_poll_recalls_for_job(job_a), polls_before);
+}
+
+#[test]
+fn upgrade_file_lease_lost_reply_recall_drops_superseded_epoch_and_preserves_strict_dirty() {
+    let srv = MockVolumeServer::new(322);
+    let blobs = MockBlobStore::new();
+    let transport_a = FaultHookTransport::new(Arc::clone(&srv));
+    let job_a = JobId::new(0, 1);
+    let job_b = JobId::new(0, 2);
+
+    let mount_a = SharedVolumeMount::mount(
+        MountConfig::new(322, job_a, PlacementEpoch(1)),
+        Arc::clone(&transport_a),
+        Arc::clone(&blobs),
+        Arc::clone(&blobs),
+    )
+    .unwrap();
+    let mount_b = SharedVolumeMount::mount(
+        MountConfig::new(322, job_b, PlacementEpoch(1)),
+        Arc::clone(&srv),
+        Arc::clone(&blobs),
+        Arc::clone(&blobs),
+    )
+    .unwrap();
+
+    let shared_flags = OpenFlags {
+        read: true,
+        write: true,
+        truncate: false,
+        append: false,
+        requested_lease: Some(LeaseMode::SharedWrite),
+    };
+
+    // Case 1: contender modifies the extent after recall -> fsync fails closed with ExtentVersionConflict.
+    let f_conflict = mount_a
+        .create(ROOT_INODE, "upg_conflict.bin", 0o644, 0, 0)
+        .unwrap();
+    let h_a1 = mount_a.open(f_conflict.inode, shared_flags).unwrap();
+    let (mode_e1, epoch_e1) = mount_a.file_lease(f_conflict.inode).unwrap();
+    assert_eq!(mode_e1, LeaseMode::SharedWrite);
+    mount_a.write(h_a1, 0, b"mount-a-dirty").unwrap();
+
+    transport_a
+        .state
+        .lock()
+        .unwrap()
+        .acquire_file_faults
+        .push_back((FaultMode::AfterApply, VolumeClientError::Timeout));
+    assert_eq!(
+        mount_a.open(f_conflict.inode, OpenFlags::EXCLUSIVE_WRITE),
+        Err(VolumeClientError::Timeout)
+    );
+    assert_eq!(
+        mount_a.file_lease(f_conflict.inode),
+        Some((LeaseMode::SharedWrite, epoch_e1))
+    );
+    assert_eq!(mount_a.debug_possible_orphan_count(), 1);
+    assert!(mount_a.may_hold_any_lease());
+    let upgraded_e1 = srv.file_lease_epoch(f_conflict.inode, job_a).unwrap();
+    assert!(upgraded_e1 > epoch_e1);
+
+    assert!(matches!(
+        mount_b.open(f_conflict.inode, OpenFlags::EXCLUSIVE_WRITE),
+        Err(VolumeClientError::LeasePendingRecall { inode, holder_job_id })
+            if inode == f_conflict.inode && holder_job_id == job_a
+    ));
+
+    let outcomes = mount_a.poll_and_handle_recalls(true).unwrap();
+    assert_eq!(
+        outcomes,
+        vec![RecallOutcome::File(FileRecallOutcome::Released {
+            inode: f_conflict.inode,
+            epoch: upgraded_e1,
+            chunks_published: 0,
+            bytes_published: 0,
+            progress_reports_sent: 0,
+            locks_handed_over: 0,
+            shared_mmap_revoked: false,
+        })]
+    );
+    assert!(!srv.has_file_lease(f_conflict.inode, job_a));
+    assert_eq!(mount_a.file_lease(f_conflict.inode), None);
+    assert!(mount_a.is_lease_revoked(f_conflict.inode));
+    assert_eq!(mount_a.dirty_bytes(f_conflict.inode), 13);
+    assert_eq!(mount_a.debug_possible_orphan_count(), 0);
+    assert!(!mount_a.may_hold_any_lease());
+
+    // Mount B writes at offset 0 (advancing version 0 -> 1).
+    let h_b1 = mount_b
+        .open(f_conflict.inode, OpenFlags::EXCLUSIVE_WRITE)
+        .unwrap();
+    mount_b.write(h_b1, 0, b"mount-b-wins!").unwrap();
+    mount_b.close(h_b1).unwrap();
+
+    // Mount A's fsync MUST fail closed with ExtentVersionConflict (strict version check).
+    assert_eq!(
+        mount_a.fsync(h_a1),
+        Err(VolumeClientError::ExtentVersionConflict {
+            inode: f_conflict.inode,
+            file_offset: 0,
+            expected: 0,
+            actual: 1,
+        })
+    );
+    assert_eq!(mount_a.dirty_bytes(f_conflict.inode), 13);
+
+    // Case 2: contender does NOT modify the extent -> fsync republishes cleanly under a new lease.
+    let f_clean = mount_a
+        .create(ROOT_INODE, "upg_clean.bin", 0o644, 0, 0)
+        .unwrap();
+    let h_a2 = mount_a.open(f_clean.inode, shared_flags).unwrap();
+    let (_, epoch_e2) = mount_a.file_lease(f_clean.inode).unwrap();
+    mount_a.write(h_a2, 0, b"republish-me").unwrap();
+
+    transport_a
+        .state
+        .lock()
+        .unwrap()
+        .acquire_file_faults
+        .push_back((FaultMode::AfterApply, VolumeClientError::Timeout));
+    assert_eq!(
+        mount_a.open(f_clean.inode, OpenFlags::EXCLUSIVE_WRITE),
+        Err(VolumeClientError::Timeout)
+    );
+    assert_eq!(mount_a.debug_possible_orphan_count(), 1);
+    assert!(mount_a.may_hold_any_lease());
+    let upgraded_e2 = srv.file_lease_epoch(f_clean.inode, job_a).unwrap();
+    assert!(upgraded_e2 > epoch_e2);
+
+    assert!(matches!(
+        mount_b.open(f_clean.inode, OpenFlags::EXCLUSIVE_WRITE),
+        Err(VolumeClientError::LeasePendingRecall { inode, holder_job_id })
+            if inode == f_clean.inode && holder_job_id == job_a
+    ));
+    let outcomes2 = mount_a.poll_and_handle_recalls(true).unwrap();
+    assert_eq!(
+        outcomes2,
+        vec![RecallOutcome::File(FileRecallOutcome::Released {
+            inode: f_clean.inode,
+            epoch: upgraded_e2,
+            chunks_published: 0,
+            bytes_published: 0,
+            progress_reports_sent: 0,
+            locks_handed_over: 0,
+            shared_mmap_revoked: false,
+        })]
+    );
+    assert_eq!(mount_a.file_lease(f_clean.inode), None);
+    assert_eq!(mount_a.dirty_bytes(f_clean.inode), 12);
+    assert_eq!(mount_a.debug_possible_orphan_count(), 0);
+    assert!(!mount_a.may_hold_any_lease());
+
+    let h_b2 = mount_b
+        .open(f_clean.inode, OpenFlags::EXCLUSIVE_WRITE)
+        .unwrap();
+    mount_b.close(h_b2).unwrap();
+
+    mount_a.fsync(h_a2).unwrap();
+    assert_eq!(mount_a.dirty_bytes(f_clean.inode), 0);
+    mount_a.close(h_a2).unwrap();
+
+    let h_b2_ro = mount_b.open(f_clean.inode, OpenFlags::READ_ONLY).unwrap();
+    assert_eq!(mount_b.read(h_b2_ro, 0, 64).unwrap(), b"republish-me");
+    mount_b.close(h_b2_ro).unwrap();
+
+    // Case 3: upgrade reply lost, then local close sends ReleaseLease(E) -> StaleLeaseEpoch;
+    // mount MUST keep polling until the newer epoch E+1 is recalled and released.
+    let f_stale = mount_a
+        .create(ROOT_INODE, "upg_stale.bin", 0o644, 0, 0)
+        .unwrap();
+    let h_a3 = mount_a.open(f_stale.inode, shared_flags).unwrap();
+    let (_, epoch_e3) = mount_a.file_lease(f_stale.inode).unwrap();
+
+    transport_a
+        .state
+        .lock()
+        .unwrap()
+        .acquire_file_faults
+        .push_back((FaultMode::AfterApply, VolumeClientError::Timeout));
+    assert_eq!(
+        mount_a.open(f_stale.inode, OpenFlags::EXCLUSIVE_WRITE),
+        Err(VolumeClientError::Timeout)
+    );
+    let upgraded_e3 = srv.file_lease_epoch(f_stale.inode, job_a).unwrap();
+    assert!(upgraded_e3 > epoch_e3);
+
+    // Close releases local epoch E -> StaleLeaseEpoch from server (which holds E+1).
+    mount_a.close(h_a3).unwrap();
+    assert_eq!(mount_a.file_lease(f_stale.inode), None);
+    assert!(mount_a.session().held_leases().is_empty());
+    assert_eq!(mount_a.debug_possible_orphan_count(), 1);
+    assert!(mount_a.may_hold_any_lease());
+    assert_eq!(
+        srv.file_lease_epoch(f_stale.inode, job_a),
+        Some(upgraded_e3)
+    );
+
+    assert!(matches!(
+        mount_b.open(f_stale.inode, OpenFlags::EXCLUSIVE_WRITE),
+        Err(VolumeClientError::LeasePendingRecall { inode, holder_job_id })
+            if inode == f_stale.inode && holder_job_id == job_a
+    ));
+    let outcomes3 = mount_a.poll_and_handle_recalls(true).unwrap();
+    assert_eq!(
+        outcomes3,
+        vec![RecallOutcome::File(FileRecallOutcome::Released {
+            inode: f_stale.inode,
+            epoch: upgraded_e3,
+            chunks_published: 0,
+            bytes_published: 0,
+            progress_reports_sent: 0,
+            locks_handed_over: 0,
+            shared_mmap_revoked: false,
+        })]
+    );
+    assert!(!srv.has_file_lease(f_stale.inode, job_a));
+    assert_eq!(mount_a.debug_possible_orphan_count(), 0);
+    assert!(!mount_a.may_hold_any_lease());
+
+    let polls_before = srv.count_poll_recalls_for_job(job_a);
+    assert!(mount_a.poll_and_handle_recalls(true).unwrap().is_empty());
+    assert_eq!(srv.count_poll_recalls_for_job(job_a), polls_before);
+}
+
+#[test]
+fn refused_acquires_do_not_record_possible_orphan_and_keep_skipping_poll() {
+    let srv = MockVolumeServer::new(323);
+    let blobs = MockBlobStore::new();
+    let transport_a = FaultHookTransport::new(Arc::clone(&srv));
+    let job_a = JobId::new(0, 1);
+    let job_b = JobId::new(0, 2);
+
+    let mount_a = Arc::new(
+        SharedVolumeMount::mount(
+            MountConfig::new(323, job_a, PlacementEpoch(1)),
+            Arc::clone(&transport_a),
+            Arc::clone(&blobs),
+            Arc::clone(&blobs),
+        )
+        .unwrap(),
+    );
+    let mount_b = SharedVolumeMount::mount(
+        MountConfig::new(323, job_b, PlacementEpoch(1)),
+        Arc::clone(&srv),
+        Arc::clone(&blobs),
+        Arc::clone(&blobs),
+    )
+    .unwrap();
+
+    let f1 = mount_b
+        .create(ROOT_INODE, "held_by_b.bin", 0o644, 0, 0)
+        .unwrap();
+    let d1 = mount_b
+        .mkdir(ROOT_INODE, "held_dir_b", 0o755, 0, 0)
+        .unwrap();
+    let h_b = mount_b.open(f1.inode, OpenFlags::EXCLUSIVE_WRITE).unwrap();
+    mount_b.acquire_dir_lease(d1.inode).unwrap();
+
+    // Pending-recall refusals from the service do not put targets in possible_orphans.
+    assert!(matches!(
+        mount_a.open(f1.inode, OpenFlags::EXCLUSIVE_WRITE),
+        Err(VolumeClientError::LeasePendingRecall { .. })
+    ));
+    assert!(matches!(
+        mount_a.acquire_dir_lease(d1.inode),
+        Err(VolumeClientError::DirLeasePendingRecall { .. })
+    ));
+    assert_eq!(mount_a.debug_possible_orphan_count(), 0);
+    assert!(!mount_a.may_hold_any_lease());
+    let polls_before = srv.count_poll_recalls_for_job(job_a);
+    assert!(mount_a.poll_and_handle_recalls(true).unwrap().is_empty());
+    assert_eq!(srv.count_poll_recalls_for_job(job_a), polls_before);
+
+    // PermissionDenied refusals do not put targets in possible_orphans.
+    {
+        let mut st = transport_a.state.lock().unwrap();
+        st.acquire_file_faults.push_back((
+            FaultMode::BeforeApply,
+            VolumeClientError::PermissionDenied("denied".into()),
+        ));
+        st.acquire_dir_faults.push_back((
+            FaultMode::BeforeApply,
+            VolumeClientError::PermissionDenied("denied".into()),
+        ));
+    }
+    assert!(matches!(
+        mount_a.open(f1.inode, OpenFlags::EXCLUSIVE_WRITE),
+        Err(VolumeClientError::PermissionDenied(_))
+    ));
+    assert!(matches!(
+        mount_a.acquire_dir_lease(d1.inode),
+        Err(VolumeClientError::PermissionDenied(_))
+    ));
+    assert_eq!(mount_a.debug_possible_orphan_count(), 0);
+    assert!(!mount_a.may_hold_any_lease());
+    let polls_before = srv.count_poll_recalls_for_job(job_a);
+    assert!(mount_a.poll_and_handle_recalls(true).unwrap().is_empty());
+    assert_eq!(srv.count_poll_recalls_for_job(job_a), polls_before);
+
+    mount_b.close(h_b).unwrap();
+
+    // Local guard refusal (ActiveRecallGuard blocking InFlightAcquireGuard before anything is sent).
+    let f2 = mount_a
+        .create(ROOT_INODE, "local_guard.bin", 0o644, 0, 0)
+        .unwrap();
+    let h_a2 = mount_a.open(f2.inode, OpenFlags::EXCLUSIVE_WRITE).unwrap();
+    mount_a.write(h_a2, 0, b"dirty").unwrap();
+    let (_, ep2) = mount_a.file_lease(f2.inode).unwrap();
+
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (resume_tx, resume_rx) = std::sync::mpsc::channel();
+    transport_a.state.lock().unwrap().on_before_publish = Some(Box::new(move || {
+        entered_tx.send(()).unwrap();
+        resume_rx.recv().unwrap();
+    }));
+
+    let m_a_recall = Arc::clone(&mount_a);
+    let recall_t = thread::spawn(move || m_a_recall.handle_file_recall(f2.inode, ep2));
+    entered_rx.recv().unwrap();
+
+    // Refused locally by InFlightAcquireGuard before any RPC is sent.
+    assert!(matches!(
+        mount_a.open(f2.inode, OpenFlags::EXCLUSIVE_WRITE),
+        Err(VolumeClientError::LeasePendingRecall { inode, holder_job_id })
+            if inode == f2.inode && holder_job_id == job_a
+    ));
+
+    resume_tx.send(()).unwrap();
+    assert!(matches!(
+        recall_t.join().unwrap(),
+        Ok(FileRecallOutcome::Released { .. })
+    ));
+    mount_a.close(h_a2).unwrap();
+
+    assert_eq!(mount_a.debug_possible_orphan_count(), 0);
+    assert!(!mount_a.may_hold_any_lease());
+    let polls_before = srv.count_poll_recalls_for_job(job_a);
+    assert!(mount_a.poll_and_handle_recalls(true).unwrap().is_empty());
+    assert_eq!(srv.count_poll_recalls_for_job(job_a), polls_before);
+}
+
+#[test]
+fn later_successful_acquire_clears_possible_orphan() {
+    let srv = MockVolumeServer::new(324);
+    let blobs = MockBlobStore::new();
+    let transport_a = FaultHookTransport::new(Arc::clone(&srv));
+    let job_a = JobId::new(0, 1);
+
+    let mount_a = SharedVolumeMount::mount(
+        MountConfig::new(324, job_a, PlacementEpoch(1)),
+        Arc::clone(&transport_a),
+        Arc::clone(&blobs),
+        Arc::clone(&blobs),
+    )
+    .unwrap();
+
+    let file = mount_a
+        .create(ROOT_INODE, "clear_file.bin", 0o644, 0, 0)
+        .unwrap();
+    let dir = mount_a.mkdir(ROOT_INODE, "clear_dir", 0o755, 0, 0).unwrap();
+
+    // File: Timeout before apply records possible_orphan -> polls until cleared by later acquire.
+    transport_a
+        .state
+        .lock()
+        .unwrap()
+        .acquire_file_faults
+        .push_back((FaultMode::BeforeApply, VolumeClientError::Timeout));
+    assert_eq!(
+        mount_a.open(file.inode, OpenFlags::EXCLUSIVE_WRITE),
+        Err(VolumeClientError::Timeout)
+    );
+    assert_eq!(mount_a.debug_possible_orphan_count(), 1);
+    assert!(mount_a.may_hold_any_lease());
+    let polls_before = srv.count_poll_recalls_for_job(job_a);
+    assert!(mount_a.poll_and_handle_recalls(true).unwrap().is_empty());
+    assert_eq!(srv.count_poll_recalls_for_job(job_a), polls_before + 1);
+
+    // Later successful acquire clears the entry; closing releases the lease and stops polling.
+    let h = mount_a
+        .open(file.inode, OpenFlags::EXCLUSIVE_WRITE)
+        .unwrap();
+    assert_eq!(mount_a.debug_possible_orphan_count(), 0);
+    mount_a.close(h).unwrap();
+    assert!(!mount_a.may_hold_any_lease());
+    let polls_before = srv.count_poll_recalls_for_job(job_a);
+    assert!(mount_a.poll_and_handle_recalls(true).unwrap().is_empty());
+    assert_eq!(srv.count_poll_recalls_for_job(job_a), polls_before);
+
+    // Dir: Timeout before apply records possible_orphan -> later successful acquire clears it.
+    transport_a
+        .state
+        .lock()
+        .unwrap()
+        .acquire_dir_faults
+        .push_back((FaultMode::BeforeApply, VolumeClientError::Timeout));
+    assert_eq!(
+        mount_a.acquire_dir_lease(dir.inode),
+        Err(VolumeClientError::Timeout)
+    );
+    assert_eq!(mount_a.debug_possible_orphan_count(), 1);
+    assert!(mount_a.may_hold_any_lease());
+    let polls_before = srv.count_poll_recalls_for_job(job_a);
+    assert!(mount_a.poll_and_handle_recalls(true).unwrap().is_empty());
+    assert_eq!(srv.count_poll_recalls_for_job(job_a), polls_before + 1);
+
+    let dir_ep = mount_a.acquire_dir_lease(dir.inode).unwrap();
+    assert_eq!(mount_a.debug_possible_orphan_count(), 0);
+    assert!(matches!(
+        mount_a.handle_dir_recall(dir.inode, dir_ep),
+        Ok(DirRecallOutcome::Released { .. })
+    ));
+    assert!(!mount_a.may_hold_any_lease());
+    let polls_before = srv.count_poll_recalls_for_job(job_a);
+    assert!(mount_a.poll_and_handle_recalls(true).unwrap().is_empty());
+    assert_eq!(srv.count_poll_recalls_for_job(job_a), polls_before);
+}
+
+#[test]
+fn stale_queued_recall_after_uncertain_acquire_keeps_possible_orphan_and_releases_newer_epoch() {
+    let srv = MockVolumeServer::new(325);
+    let blobs = MockBlobStore::new();
+    let transport_a = FaultHookTransport::new(Arc::clone(&srv));
+    let job_a = JobId::new(0, 1);
+    let job_b = JobId::new(0, 2);
+
+    let mount_a = SharedVolumeMount::mount(
+        MountConfig::new(325, job_a, PlacementEpoch(1)),
+        Arc::clone(&transport_a),
+        Arc::clone(&blobs),
+        Arc::clone(&blobs),
+    )
+    .unwrap();
+    let mount_b = SharedVolumeMount::mount(
+        MountConfig::new(325, job_b, PlacementEpoch(1)),
+        Arc::clone(&srv),
+        Arc::clone(&blobs),
+        Arc::clone(&blobs),
+    )
+    .unwrap();
+
+    // Directory lease sequence (deterministic reproduction of seed 0x13198a2e03707344):
+    // 1. Mount A holds D1; Mount B contends, queueing DirRecall(dir, D1).
+    let dir = mount_a.mkdir(ROOT_INODE, "stale_dir", 0o755, 0, 0).unwrap();
+    let d1 = mount_a.acquire_dir_lease(dir.inode).unwrap();
+    assert!(matches!(
+        mount_b.lookup(dir.inode, "probe"),
+        Err(VolumeClientError::DirLeasePendingRecall { dir_inode, holder_job_id })
+            if dir_inode == dir.inode && holder_job_id == job_a
+    ));
+
+    // 2. Before polling the queued notice, Mount A releases D1 directly (local lease is None),
+    //    leaving the stale DirRecall(dir, D1) sitting in the server's recall queue.
+    assert!(matches!(
+        mount_a.handle_dir_recall(dir.inode, d1),
+        Ok(DirRecallOutcome::Released { dir_inode, epoch, .. })
+            if dir_inode == dir.inode && epoch == d1
+    ));
+    assert_eq!(mount_a.dir_lease(dir.inode), None);
+
+    // 3. Uncertain acquire grants D2 > D1 at the server and loses the reply.
+    transport_a
+        .state
+        .lock()
+        .unwrap()
+        .acquire_dir_faults
+        .push_back((FaultMode::AfterApply, VolumeClientError::Timeout));
+    assert_eq!(
+        mount_a.acquire_dir_lease(dir.inode),
+        Err(VolumeClientError::Timeout)
+    );
+    let d2 = srv.dir_lease_epoch(dir.inode, job_a).unwrap();
+    assert!(d2 > d1);
+    assert_eq!(mount_a.debug_possible_orphan_count(), 1);
+    assert!(mount_a.may_hold_any_lease());
+
+    // 4. Poll answers the stale queued notice DirRecall(dir, D1) -> StaleLeaseEpoch.
+    //    The possible_orphan entry MUST stay and mount_a MUST keep polling.
+    let outcomes = mount_a.poll_and_handle_recalls(true).unwrap();
+    assert_eq!(
+        outcomes,
+        vec![RecallOutcome::Dir(DirRecallOutcome::AlreadyReleased {
+            dir_inode: dir.inode,
+            epoch: d1,
+        })]
+    );
+    assert_eq!(srv.dir_lease_epoch(dir.inode, job_a), Some(d2));
+    assert_eq!(
+        mount_a.debug_possible_orphan_count(),
+        1,
+        "stale-epoch release for old dir notice D1 must not clear possible_orphan for live D2"
+    );
+    assert!(
+        mount_a.may_hold_any_lease(),
+        "mount_a must keep polling while D2 is still held at the service"
+    );
+
+    // 5. Mount B contends -> service queues DirRecall(dir, D2); next poll releases D2 with Unit.
+    assert!(matches!(
+        mount_b.lookup(dir.inode, "probe"),
+        Err(VolumeClientError::DirLeasePendingRecall { dir_inode, holder_job_id })
+            if dir_inode == dir.inode && holder_job_id == job_a
+    ));
+    let outcomes2 = mount_a.poll_and_handle_recalls(true).unwrap();
+    assert_eq!(
+        outcomes2,
+        vec![RecallOutcome::Dir(DirRecallOutcome::Released {
+            dir_inode: dir.inode,
+            epoch: d2,
+            ops_flushed: 0,
+        })]
+    );
+    assert!(!srv.has_dir_lease(dir.inode, job_a));
+    assert_eq!(mount_a.debug_possible_orphan_count(), 0);
+    assert!(!mount_a.may_hold_any_lease());
+    assert!(mount_b.acquire_dir_lease(dir.inode).is_ok());
+
+    // File lease sequence (same pattern):
+    let file = mount_a
+        .create(ROOT_INODE, "stale_file.bin", 0o644, 0, 0)
+        .unwrap();
+    let h_a = mount_a
+        .open(file.inode, OpenFlags::EXCLUSIVE_WRITE)
+        .unwrap();
+    let (_, e1) = mount_a.file_lease(file.inode).unwrap();
+    assert!(matches!(
+        mount_b.open(file.inode, OpenFlags::EXCLUSIVE_WRITE),
+        Err(VolumeClientError::LeasePendingRecall { inode, holder_job_id })
+            if inode == file.inode && holder_job_id == job_a
+    ));
+    mount_a.close(h_a).unwrap();
+    assert_eq!(mount_a.file_lease(file.inode), None);
+
+    transport_a
+        .state
+        .lock()
+        .unwrap()
+        .acquire_file_faults
+        .push_back((FaultMode::AfterApply, VolumeClientError::Timeout));
+    assert_eq!(
+        mount_a.open(file.inode, OpenFlags::EXCLUSIVE_WRITE),
+        Err(VolumeClientError::Timeout)
+    );
+    let e2 = srv.file_lease_epoch(file.inode, job_a).unwrap();
+    assert!(e2 > e1);
+
+    let file_outcomes = mount_a.poll_and_handle_recalls(true).unwrap();
+    assert_eq!(
+        file_outcomes,
+        vec![RecallOutcome::File(FileRecallOutcome::AlreadyReleased {
+            inode: file.inode,
+            epoch: e1,
+        })]
+    );
+    assert_eq!(srv.file_lease_epoch(file.inode, job_a), Some(e2));
+    assert_eq!(
+        mount_a.debug_possible_orphan_count(),
+        1,
+        "stale-epoch release for old file notice E1 must not clear possible_orphan for live E2"
+    );
+    assert!(mount_a.may_hold_any_lease());
+
+    assert!(matches!(
+        mount_b.open(file.inode, OpenFlags::EXCLUSIVE_WRITE),
+        Err(VolumeClientError::LeasePendingRecall { inode, holder_job_id })
+            if inode == file.inode && holder_job_id == job_a
+    ));
+    let file_outcomes2 = mount_a.poll_and_handle_recalls(true).unwrap();
+    assert_eq!(
+        file_outcomes2,
+        vec![RecallOutcome::File(FileRecallOutcome::Released {
+            inode: file.inode,
+            epoch: e2,
+            chunks_published: 0,
+            bytes_published: 0,
+            progress_reports_sent: 0,
+            locks_handed_over: 0,
+            shared_mmap_revoked: false,
+        })]
+    );
+    assert!(!srv.has_file_lease(file.inode, job_a));
+    assert_eq!(mount_a.debug_possible_orphan_count(), 0);
+    assert!(!mount_a.may_hold_any_lease());
+    let h_b = mount_b
+        .open(file.inode, OpenFlags::EXCLUSIVE_WRITE)
+        .unwrap();
+    mount_b.close(h_b).unwrap();
+}
+
+#[test]
+fn two_consecutive_uncertain_acquires_stale_middle_recall_keeps_possible_orphan_for_latest_epoch() {
+    let srv = MockVolumeServer::new(326);
+    let blobs = MockBlobStore::new();
+    let transport_a = FaultHookTransport::new(Arc::clone(&srv));
+    let job_a = JobId::new(0, 1);
+    let job_b = JobId::new(0, 2);
+
+    let mount_a = SharedVolumeMount::mount(
+        MountConfig::new(326, job_a, PlacementEpoch(1)),
+        Arc::clone(&transport_a),
+        Arc::clone(&blobs),
+        Arc::clone(&blobs),
+    )
+    .unwrap();
+    let mount_b = SharedVolumeMount::mount(
+        MountConfig::new(326, job_b, PlacementEpoch(1)),
+        Arc::clone(&srv),
+        Arc::clone(&blobs),
+        Arc::clone(&blobs),
+    )
+    .unwrap();
+
+    let shared_flags = OpenFlags {
+        read: true,
+        write: true,
+        truncate: false,
+        append: false,
+        requested_lease: Some(LeaseMode::SharedWrite),
+    };
+
+    let file = mount_a
+        .create(ROOT_INODE, "double_uncertain.bin", 0o644, 0, 0)
+        .unwrap();
+    let h_a = mount_a.open(file.inode, shared_flags).unwrap();
+    let (_, e1) = mount_a.file_lease(file.inode).unwrap();
+
+    // Acquire 1 (Exclusive): applies E2 > E1 at service, reply lost.
+    transport_a
+        .state
+        .lock()
+        .unwrap()
+        .acquire_file_faults
+        .push_back((FaultMode::AfterApply, VolumeClientError::Timeout));
+    assert_eq!(
+        mount_a.open(file.inode, OpenFlags::EXCLUSIVE_WRITE),
+        Err(VolumeClientError::Timeout)
+    );
+    let e2 = srv.file_lease_epoch(file.inode, job_a).unwrap();
+    assert!(e2 > e1);
+
+    // Contender queues FileRecall(file, E2).
+    assert!(matches!(
+        mount_b.open(file.inode, OpenFlags::EXCLUSIVE_WRITE),
+        Err(VolumeClientError::LeasePendingRecall { inode, holder_job_id })
+            if inode == file.inode && holder_job_id == job_a
+    ));
+
+    // Before Mount A polls FileRecall(E2), Acquire 2 (SharedWrite) applies E3 > E2, reply lost.
+    transport_a
+        .state
+        .lock()
+        .unwrap()
+        .acquire_file_faults
+        .push_back((FaultMode::AfterApply, VolumeClientError::Timeout));
+    assert_eq!(
+        mount_a.open(file.inode, shared_flags),
+        Err(VolumeClientError::Timeout)
+    );
+    let e3 = srv.file_lease_epoch(file.inode, job_a).unwrap();
+    assert!(e3 > e2);
+
+    // Mount A polls FileRecall(file, E2) -> sends ReleaseLease(E2) -> StaleLeaseEpoch (service holds E3).
+    // Local E1 is dropped because E1 <= E2, so only possible_orphans keeps mount_a polling!
+    let outcomes1 = mount_a.poll_and_handle_recalls(true).unwrap();
+    assert_eq!(
+        outcomes1,
+        vec![RecallOutcome::File(FileRecallOutcome::AlreadyReleased {
+            inode: file.inode,
+            epoch: e2,
+        })]
+    );
+    assert_eq!(mount_a.file_lease(file.inode), None);
+    assert!(mount_a.session().held_leases().is_empty());
+    assert_eq!(srv.file_lease_epoch(file.inode, job_a), Some(e3));
+    assert_eq!(
+        mount_a.debug_possible_orphan_count(),
+        1,
+        "stale-epoch answer for middle epoch E2 must not clear possible_orphan for live E3"
+    );
+    assert!(
+        mount_a.may_hold_any_lease(),
+        "mount_a must keep polling until live epoch E3 is recalled and released"
+    );
+
+    // Contender triggers FileRecall(file, E3); Mount A polls and releases E3 cleanly.
+    assert!(matches!(
+        mount_b.open(file.inode, OpenFlags::EXCLUSIVE_WRITE),
+        Err(VolumeClientError::LeasePendingRecall { inode, holder_job_id })
+            if inode == file.inode && holder_job_id == job_a
+    ));
+    let outcomes2 = mount_a.poll_and_handle_recalls(true).unwrap();
+    assert_eq!(
+        outcomes2,
+        vec![RecallOutcome::File(FileRecallOutcome::Released {
+            inode: file.inode,
+            epoch: e3,
+            chunks_published: 0,
+            bytes_published: 0,
+            progress_reports_sent: 0,
+            locks_handed_over: 0,
+            shared_mmap_revoked: false,
+        })]
+    );
+    assert!(!srv.has_file_lease(file.inode, job_a));
+    assert_eq!(mount_a.debug_possible_orphan_count(), 0);
+    assert!(!mount_a.may_hold_any_lease());
+
+    let h_b = mount_b
+        .open(file.inode, OpenFlags::EXCLUSIVE_WRITE)
+        .unwrap();
+    mount_b.close(h_b).unwrap();
+    mount_a.close(h_a).unwrap();
+}
+
+#[test]
+fn acquire_disconnected_after_apply_then_replayed_pending_recall_or_refusal_records_possible_orphan()
+ {
+    let srv = MockVolumeServer::new(327);
+    let blobs = MockBlobStore::new();
+    let transport_a = FaultHookTransport::new(Arc::clone(&srv));
+    let job_a = JobId::new(0, 1);
+    let job_b = JobId::new(0, 2);
+
+    let mount_a = SharedVolumeMount::mount(
+        MountConfig::new(327, job_a, PlacementEpoch(1)),
+        Arc::clone(&transport_a),
+        Arc::clone(&blobs),
+        Arc::clone(&blobs),
+    )
+    .unwrap();
+    let mount_b = SharedVolumeMount::mount(
+        MountConfig::new(327, job_b, PlacementEpoch(1)),
+        Arc::clone(&srv),
+        Arc::clone(&blobs),
+        Arc::clone(&blobs),
+    )
+    .unwrap();
+
+    // Case 1a: File AcquireLease attempt 0 applies + Disconnected; attempt 1 returns LeasePendingRecall.
+    let f1 = mount_a
+        .create(ROOT_INODE, "disc_f1.bin", 0o644, 0, 0)
+        .unwrap();
+    {
+        let mut st = transport_a.state.lock().unwrap();
+        st.acquire_file_faults.push_back((
+            FaultMode::AfterApply,
+            VolumeClientError::Disconnected("lost after apply".into()),
+        ));
+        st.acquire_file_override_responses
+            .push_back(VolumeResponse::LeasePendingRecall {
+                holder_job_id: job_b,
+            });
+    }
+    assert!(matches!(
+        mount_a.open(f1.inode, OpenFlags::EXCLUSIVE_WRITE),
+        Err(VolumeClientError::LeasePendingRecall { inode, holder_job_id })
+            if inode == f1.inode && holder_job_id == job_b
+    ));
+    let e1 = srv.file_lease_epoch(f1.inode, job_a).unwrap();
+    assert!(mount_a.session().pending_unacked_seqs().is_empty());
+    assert_eq!(
+        mount_a.debug_possible_orphan_count(),
+        1,
+        "replayed AcquireLease getting LeasePendingRecall after disconnect must record possible_orphan"
+    );
+    assert!(mount_a.may_hold_any_lease());
+
+    assert!(matches!(
+        mount_b.open(f1.inode, OpenFlags::EXCLUSIVE_WRITE),
+        Err(VolumeClientError::LeasePendingRecall { inode, holder_job_id })
+            if inode == f1.inode && holder_job_id == job_a
+    ));
+    let out1 = mount_a.poll_and_handle_recalls(true).unwrap();
+    assert_eq!(
+        out1,
+        vec![RecallOutcome::File(FileRecallOutcome::Released {
+            inode: f1.inode,
+            epoch: e1,
+            chunks_published: 0,
+            bytes_published: 0,
+            progress_reports_sent: 0,
+            locks_handed_over: 0,
+            shared_mmap_revoked: false,
+        })]
+    );
+    assert_eq!(mount_a.debug_possible_orphan_count(), 0);
+    assert!(!mount_a.may_hold_any_lease());
+    let hb1 = mount_b.open(f1.inode, OpenFlags::EXCLUSIVE_WRITE).unwrap();
+    mount_b.close(hb1).unwrap();
+
+    // Case 1b: File AcquireLease attempt 0 applies + Disconnected; attempt 1 returns QuiesceInProgress refusal.
+    let f2 = mount_a
+        .create(ROOT_INODE, "disc_f2.bin", 0o644, 0, 0)
+        .unwrap();
+    {
+        let mut st = transport_a.state.lock().unwrap();
+        st.acquire_file_faults.push_back((
+            FaultMode::AfterApply,
+            VolumeClientError::Disconnected("lost after apply".into()),
+        ));
+        st.acquire_file_faults.push_back((
+            FaultMode::BeforeApply,
+            VolumeClientError::Remote {
+                code: wire_code::QUIESCE_IN_PROGRESS,
+                message: "quiescing".into(),
+            },
+        ));
+    }
+    assert!(matches!(
+        mount_a.open(f2.inode, OpenFlags::EXCLUSIVE_WRITE),
+        Err(VolumeClientError::Remote { code, .. }) if code == wire_code::QUIESCE_IN_PROGRESS
+    ));
+    let e2 = srv.file_lease_epoch(f2.inode, job_a).unwrap();
+    assert!(mount_a.session().pending_unacked_seqs().is_empty());
+    assert_eq!(
+        mount_a.debug_possible_orphan_count(),
+        1,
+        "replayed AcquireLease getting refusal error after disconnect must record possible_orphan"
+    );
+    assert!(mount_a.may_hold_any_lease());
+
+    assert!(matches!(
+        mount_b.open(f2.inode, OpenFlags::EXCLUSIVE_WRITE),
+        Err(VolumeClientError::LeasePendingRecall { inode, holder_job_id })
+            if inode == f2.inode && holder_job_id == job_a
+    ));
+    let out2 = mount_a.poll_and_handle_recalls(true).unwrap();
+    assert_eq!(
+        out2,
+        vec![RecallOutcome::File(FileRecallOutcome::Released {
+            inode: f2.inode,
+            epoch: e2,
+            chunks_published: 0,
+            bytes_published: 0,
+            progress_reports_sent: 0,
+            locks_handed_over: 0,
+            shared_mmap_revoked: false,
+        })]
+    );
+    assert_eq!(mount_a.debug_possible_orphan_count(), 0);
+    assert!(!mount_a.may_hold_any_lease());
+
+    // Case 2a: Dir AcquireDirLease attempt 0 applies + Disconnected; attempt 1 returns DirLeasePendingRecall.
+    let d1 = mount_a.mkdir(ROOT_INODE, "disc_d1", 0o755, 0, 0).unwrap();
+    {
+        let mut st = transport_a.state.lock().unwrap();
+        st.acquire_dir_faults.push_back((
+            FaultMode::AfterApply,
+            VolumeClientError::Disconnected("lost after apply".into()),
+        ));
+        st.acquire_dir_override_responses
+            .push_back(VolumeResponse::DirLeasePendingRecall {
+                holder_job_id: job_b,
+            });
+    }
+    assert!(matches!(
+        mount_a.acquire_dir_lease(d1.inode),
+        Err(VolumeClientError::DirLeasePendingRecall { dir_inode, holder_job_id })
+            if dir_inode == d1.inode && holder_job_id == job_b
+    ));
+    let de1 = srv.dir_lease_epoch(d1.inode, job_a).unwrap();
+    assert!(mount_a.session().pending_unacked_seqs().is_empty());
+    assert_eq!(
+        mount_a.debug_possible_orphan_count(),
+        1,
+        "replayed AcquireDirLease getting DirLeasePendingRecall after disconnect must record possible_orphan"
+    );
+    assert!(mount_a.may_hold_any_lease());
+
+    assert!(matches!(
+        mount_b.acquire_dir_lease(d1.inode),
+        Err(VolumeClientError::DirLeasePendingRecall { dir_inode, holder_job_id })
+            if dir_inode == d1.inode && holder_job_id == job_a
+    ));
+    let out_d1 = mount_a.poll_and_handle_recalls(true).unwrap();
+    assert_eq!(
+        out_d1,
+        vec![RecallOutcome::Dir(DirRecallOutcome::Released {
+            dir_inode: d1.inode,
+            epoch: de1,
+            ops_flushed: 0,
+        })]
+    );
+    assert_eq!(mount_a.debug_possible_orphan_count(), 0);
+    assert!(!mount_a.may_hold_any_lease());
+
+    // Case 2b: Dir AcquireDirLease attempt 0 applies + Disconnected; attempt 1 returns PermissionDenied refusal.
+    let d2 = mount_a.mkdir(ROOT_INODE, "disc_d2", 0o755, 0, 0).unwrap();
+    {
+        let mut st = transport_a.state.lock().unwrap();
+        st.acquire_dir_faults.push_back((
+            FaultMode::AfterApply,
+            VolumeClientError::Disconnected("lost after apply".into()),
+        ));
+        st.acquire_dir_faults.push_back((
+            FaultMode::BeforeApply,
+            VolumeClientError::PermissionDenied("refused on replay".into()),
+        ));
+    }
+    assert!(matches!(
+        mount_a.acquire_dir_lease(d2.inode),
+        Err(VolumeClientError::PermissionDenied(_))
+    ));
+    let de2 = srv.dir_lease_epoch(d2.inode, job_a).unwrap();
+    assert!(mount_a.session().pending_unacked_seqs().is_empty());
+    assert_eq!(
+        mount_a.debug_possible_orphan_count(),
+        1,
+        "replayed AcquireDirLease getting refusal error after disconnect must record possible_orphan"
+    );
+    assert!(mount_a.may_hold_any_lease());
+
+    assert!(matches!(
+        mount_b.acquire_dir_lease(d2.inode),
+        Err(VolumeClientError::DirLeasePendingRecall { dir_inode, holder_job_id })
+            if dir_inode == d2.inode && holder_job_id == job_a
+    ));
+    let out_d2 = mount_a.poll_and_handle_recalls(true).unwrap();
+    assert_eq!(
+        out_d2,
+        vec![RecallOutcome::Dir(DirRecallOutcome::Released {
+            dir_inode: d2.inode,
+            epoch: de2,
+            ops_flushed: 0,
+        })]
+    );
+    assert_eq!(mount_a.debug_possible_orphan_count(), 0);
+    assert!(!mount_a.may_hold_any_lease());
+}
+
+#[test]
+fn acquire_retries_exhausted_while_disconnected_keeps_polling_then_reconnect_pending_recall_records_possible_orphan()
+ {
+    let srv = MockVolumeServer::new(328);
+    let blobs = MockBlobStore::new();
+    let transport_a = FaultHookTransport::new(Arc::clone(&srv));
+    let job_a = JobId::new(0, 1);
+    let job_b = JobId::new(0, 2);
+
+    let mount_a = SharedVolumeMount::mount(
+        MountConfig::new(328, job_a, PlacementEpoch(1)).with_max_reconnect_retries(1),
+        Arc::clone(&transport_a),
+        Arc::clone(&blobs),
+        Arc::clone(&blobs),
+    )
+    .unwrap();
+    let mount_b = SharedVolumeMount::mount(
+        MountConfig::new(328, job_b, PlacementEpoch(1)),
+        Arc::clone(&srv),
+        Arc::clone(&blobs),
+        Arc::clone(&blobs),
+    )
+    .unwrap();
+
+    // File lease: attempt 0 applies + Disconnected, attempt 1 also Disconnected -> retries exhausted.
+    let f1 = mount_a
+        .create(ROOT_INODE, "rec_f1.bin", 0o644, 0, 0)
+        .unwrap();
+    {
+        let mut st = transport_a.state.lock().unwrap();
+        st.acquire_file_faults.push_back((
+            FaultMode::AfterApply,
+            VolumeClientError::Disconnected("attempt 0 lost after apply".into()),
+        ));
+        st.acquire_file_faults.push_back((
+            FaultMode::BeforeApply,
+            VolumeClientError::Disconnected("attempt 1 lost".into()),
+        ));
+    }
+    assert!(
+        mount_a
+            .open(f1.inode, OpenFlags::EXCLUSIVE_WRITE)
+            .unwrap_err()
+            .is_transient_disconnect()
+    );
+    let e1 = srv.file_lease_epoch(f1.inode, job_a).unwrap();
+
+    // Request stays in pending_unacked; mount keeps polling via has_held_or_pending_lease().
+    assert_eq!(mount_a.session().pending_unacked_seqs().len(), 1);
+    assert!(mount_a.session().has_held_or_pending_lease());
+    assert_eq!(mount_a.debug_possible_orphan_count(), 0);
+    assert!(mount_a.may_hold_any_lease());
+    let polls_before = srv.count_poll_recalls_for_job(job_a);
+    assert!(mount_a.poll_and_handle_recalls(true).unwrap().is_empty());
+    assert_eq!(srv.count_poll_recalls_for_job(job_a), polls_before + 1);
+
+    // Explicit reconnect replays it and receives LeasePendingRecall -> possible_orphan recorded.
+    transport_a
+        .state
+        .lock()
+        .unwrap()
+        .acquire_file_override_responses
+        .push_back(VolumeResponse::LeasePendingRecall {
+            holder_job_id: job_b,
+        });
+    let rec = mount_a.reconnect(PlacementEpoch(2)).unwrap();
+    assert_eq!(rec.replayed.len(), 1);
+    assert!(mount_a.session().pending_unacked_seqs().is_empty());
+    assert_eq!(
+        mount_a.debug_possible_orphan_count(),
+        1,
+        "reconnect replay getting LeasePendingRecall must record possible_orphan before dropping pending_unacked"
+    );
+    assert!(mount_a.may_hold_any_lease());
+
+    assert!(matches!(
+        mount_b.open(f1.inode, OpenFlags::EXCLUSIVE_WRITE),
+        Err(VolumeClientError::LeasePendingRecall { inode, holder_job_id })
+            if inode == f1.inode && holder_job_id == job_a
+    ));
+    let out_f = mount_a.poll_and_handle_recalls(true).unwrap();
+    assert_eq!(
+        out_f,
+        vec![RecallOutcome::File(FileRecallOutcome::Released {
+            inode: f1.inode,
+            epoch: e1,
+            chunks_published: 0,
+            bytes_published: 0,
+            progress_reports_sent: 0,
+            locks_handed_over: 0,
+            shared_mmap_revoked: false,
+        })]
+    );
+    assert_eq!(mount_a.debug_possible_orphan_count(), 0);
+    assert!(!mount_a.may_hold_any_lease());
+
+    // Directory lease: retries exhausted while disconnected, then reconnect replay gets DirLeasePendingRecall.
+    let d1 = mount_a.mkdir(ROOT_INODE, "rec_d1", 0o755, 0, 0).unwrap();
+    {
+        let mut st = transport_a.state.lock().unwrap();
+        st.acquire_dir_faults.push_back((
+            FaultMode::AfterApply,
+            VolumeClientError::Disconnected("attempt 0 dir lost after apply".into()),
+        ));
+        st.acquire_dir_faults.push_back((
+            FaultMode::BeforeApply,
+            VolumeClientError::Disconnected("attempt 1 dir lost".into()),
+        ));
+    }
+    assert!(
+        mount_a
+            .acquire_dir_lease(d1.inode)
+            .unwrap_err()
+            .is_transient_disconnect()
+    );
+    let de1 = srv.dir_lease_epoch(d1.inode, job_a).unwrap();
+    assert_eq!(mount_a.session().pending_unacked_seqs().len(), 1);
+    assert!(mount_a.session().has_held_or_pending_lease());
+    assert_eq!(mount_a.debug_possible_orphan_count(), 0);
+    assert!(mount_a.may_hold_any_lease());
+
+    transport_a
+        .state
+        .lock()
+        .unwrap()
+        .acquire_dir_override_responses
+        .push_back(VolumeResponse::DirLeasePendingRecall {
+            holder_job_id: job_b,
+        });
+    let rec_dir = mount_a.reconnect(PlacementEpoch(3)).unwrap();
+    assert_eq!(rec_dir.replayed.len(), 1);
+    assert!(mount_a.session().pending_unacked_seqs().is_empty());
+    assert_eq!(
+        mount_a.debug_possible_orphan_count(),
+        1,
+        "reconnect replay getting DirLeasePendingRecall must record possible_orphan before dropping pending_unacked"
+    );
+    assert!(mount_a.may_hold_any_lease());
+
+    assert!(matches!(
+        mount_b.acquire_dir_lease(d1.inode),
+        Err(VolumeClientError::DirLeasePendingRecall { dir_inode, holder_job_id })
+            if dir_inode == d1.inode && holder_job_id == job_a
+    ));
+    let out_d = mount_a.poll_and_handle_recalls(true).unwrap();
+    assert_eq!(
+        out_d,
+        vec![RecallOutcome::Dir(DirRecallOutcome::Released {
+            dir_inode: d1.inode,
+            epoch: de1,
+            ops_flushed: 0,
+        })]
+    );
+    assert_eq!(mount_a.debug_possible_orphan_count(), 0);
+    assert!(!mount_a.may_hold_any_lease());
+    assert!(mount_b.acquire_dir_lease(d1.inode).is_ok());
+
+    // Refusal error on reconnect replay (QuiesceInProgress) also records possible_orphan before
+    // dropping pending_unacked.
+    let f2 = mount_a
+        .create(ROOT_INODE, "rec_f2.bin", 0o644, 0, 0)
+        .unwrap();
+    {
+        let mut st = transport_a.state.lock().unwrap();
+        st.acquire_file_faults.push_back((
+            FaultMode::AfterApply,
+            VolumeClientError::Disconnected("attempt 0 lost after apply".into()),
+        ));
+        st.acquire_file_faults.push_back((
+            FaultMode::BeforeApply,
+            VolumeClientError::Disconnected("attempt 1 lost".into()),
+        ));
+    }
+    assert!(
+        mount_a
+            .open(f2.inode, OpenFlags::EXCLUSIVE_WRITE)
+            .unwrap_err()
+            .is_transient_disconnect()
+    );
+    let e2 = srv.file_lease_epoch(f2.inode, job_a).unwrap();
+    assert_eq!(mount_a.session().pending_unacked_seqs().len(), 1);
+    assert_eq!(mount_a.debug_possible_orphan_count(), 0);
+    assert!(mount_a.may_hold_any_lease());
+
+    transport_a
+        .state
+        .lock()
+        .unwrap()
+        .acquire_file_faults
+        .push_back((
+            FaultMode::BeforeApply,
+            VolumeClientError::Remote {
+                code: wire_code::QUIESCE_IN_PROGRESS,
+                message: "quiescing".into(),
+            },
+        ));
+    let rec_refused = mount_a.reconnect(PlacementEpoch(4)).unwrap();
+    assert_eq!(rec_refused.replayed.len(), 1);
+    assert!(mount_a.session().pending_unacked_seqs().is_empty());
+    assert_eq!(mount_a.debug_possible_orphan_count(), 1);
+    assert!(mount_a.may_hold_any_lease());
+
+    assert!(matches!(
+        mount_b.open(f2.inode, OpenFlags::EXCLUSIVE_WRITE),
+        Err(VolumeClientError::LeasePendingRecall { inode, holder_job_id })
+            if inode == f2.inode && holder_job_id == job_a
+    ));
+    let out_f2 = mount_a.poll_and_handle_recalls(true).unwrap();
+    assert_eq!(
+        out_f2,
+        vec![RecallOutcome::File(FileRecallOutcome::Released {
+            inode: f2.inode,
+            epoch: e2,
+            chunks_published: 0,
+            bytes_published: 0,
+            progress_reports_sent: 0,
+            locks_handed_over: 0,
+            shared_mmap_revoked: false,
+        })]
+    );
+    assert_eq!(mount_a.debug_possible_orphan_count(), 0);
+    assert!(!mount_a.may_hold_any_lease());
+}
+
+#[test]
+fn acquire_blob_io_or_not_leader_after_apply_records_possible_orphan() {
+    let srv = MockVolumeServer::new(329);
+    let blobs = MockBlobStore::new();
+    let transport_a = FaultHookTransport::new(Arc::clone(&srv));
+    let job_a = JobId::new(0, 1);
+    let job_b = JobId::new(0, 2);
+
+    let mount_a = SharedVolumeMount::mount(
+        MountConfig::new(329, job_a, PlacementEpoch(1)),
+        Arc::clone(&transport_a),
+        Arc::clone(&blobs),
+        Arc::clone(&blobs),
+    )
+    .unwrap();
+    let mount_b = SharedVolumeMount::mount(
+        MountConfig::new(329, job_b, PlacementEpoch(1)),
+        Arc::clone(&srv),
+        Arc::clone(&blobs),
+        Arc::clone(&blobs),
+    )
+    .unwrap();
+
+    for (idx, err) in [
+        VolumeClientError::BlobIo("auto-flush put_index failed".into()),
+        VolumeClientError::NotLeader("auto-flush RootFlushed step-down".into()),
+        VolumeClientError::InvalidArgument("auto-flush envelope overflow".into()),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        // File lease:
+        let file = mount_a
+            .create(ROOT_INODE, &format!("post_commit_f{idx}.bin"), 0o644, 0, 0)
+            .unwrap();
+        transport_a
+            .state
+            .lock()
+            .unwrap()
+            .acquire_file_faults
+            .push_back((FaultMode::AfterApply, err.clone()));
+        assert_eq!(
+            mount_a.open(file.inode, OpenFlags::EXCLUSIVE_WRITE),
+            Err(err.clone())
+        );
+        let fe = srv.file_lease_epoch(file.inode, job_a).unwrap();
+        assert_eq!(
+            mount_a.debug_possible_orphan_count(),
+            1,
+            "AcquireLease error {err:?} after apply must record possible_orphan"
+        );
+        assert!(mount_a.may_hold_any_lease());
+
+        assert!(matches!(
+            mount_b.open(file.inode, OpenFlags::EXCLUSIVE_WRITE),
+            Err(VolumeClientError::LeasePendingRecall { inode, holder_job_id })
+                if inode == file.inode && holder_job_id == job_a
+        ));
+        let out_f = mount_a.poll_and_handle_recalls(true).unwrap();
+        assert_eq!(
+            out_f,
+            vec![RecallOutcome::File(FileRecallOutcome::Released {
+                inode: file.inode,
+                epoch: fe,
+                chunks_published: 0,
+                bytes_published: 0,
+                progress_reports_sent: 0,
+                locks_handed_over: 0,
+                shared_mmap_revoked: false,
+            })]
+        );
+        assert_eq!(mount_a.debug_possible_orphan_count(), 0);
+        assert!(!mount_a.may_hold_any_lease());
+
+        // Dir lease:
+        let dir = mount_a
+            .mkdir(ROOT_INODE, &format!("post_commit_d{idx}"), 0o755, 0, 0)
+            .unwrap();
+        transport_a
+            .state
+            .lock()
+            .unwrap()
+            .acquire_dir_faults
+            .push_back((FaultMode::AfterApply, err.clone()));
+        assert_eq!(mount_a.acquire_dir_lease(dir.inode), Err(err.clone()));
+        let de = srv.dir_lease_epoch(dir.inode, job_a).unwrap();
+        assert_eq!(
+            mount_a.debug_possible_orphan_count(),
+            1,
+            "AcquireDirLease error {err:?} after apply must record possible_orphan"
+        );
+        assert!(mount_a.may_hold_any_lease());
+
+        assert!(matches!(
+            mount_b.acquire_dir_lease(dir.inode),
+            Err(VolumeClientError::DirLeasePendingRecall { dir_inode, holder_job_id })
+                if dir_inode == dir.inode && holder_job_id == job_a
+        ));
+        let out_d = mount_a.poll_and_handle_recalls(true).unwrap();
+        assert_eq!(
+            out_d,
+            vec![RecallOutcome::Dir(DirRecallOutcome::Released {
+                dir_inode: dir.inode,
+                epoch: de,
+                ops_flushed: 0,
+            })]
+        );
+        assert_eq!(mount_a.debug_possible_orphan_count(), 0);
+        assert!(!mount_a.may_hold_any_lease());
+    }
 }
 
 #[test]

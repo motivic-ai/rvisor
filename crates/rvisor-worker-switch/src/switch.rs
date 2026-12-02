@@ -429,6 +429,15 @@ pub struct SwitchStats {
     /// Frames forwarded (locally or into the tunnel) allowed only by a shared mesh.
     pub mesh_forwarded_frames: u64,
     pub tunnel_tx_datagrams: u64,
+    /// Tunnel datagrams handed to the transport that it did not send (across batched runs,
+    /// unbatched data sends, and control frames such as `Moved`). Every datagram handed to the
+    /// transport is counted in either [`Self::tunnel_tx_datagrams`] or this counter.
+    ///
+    /// The forwarding counters ([`Self::mesh_forwarded_frames`],
+    /// [`Self::egress_forwarded_datagrams`], [`Self::move_out_stragglers_forwarded`] and the
+    /// like) record routing decisions, in frames, whether or not the tunnel send that follows
+    /// succeeds. For datagrams the transport accepted, read [`Self::tunnel_tx_datagrams`].
+    pub tunnel_tx_failed_datagrams: u64,
     /// Sends that handed the transport more than one tunnel datagram ([`SwitchConfig::tunnel_tx_gso`]).
     pub tunnel_tx_batched_sends: u64,
     pub tunnel_rx_datagrams: u64,
@@ -895,6 +904,12 @@ impl Switch {
     }
 
     /// Atomically replace a registered sandbox's environment scope and private mesh memberships.
+    ///
+    /// Membership changes are enforced on the next frame this switch processes; frames already
+    /// accepted are delivered. This switch's destination check and its own DNS answers change at
+    /// once. Another switch's source check and DNS answers follow within its location TTL of its
+    /// last directory lookup or `Moved` notice for the sandbox, and until then its frames are
+    /// dropped here.
     pub fn set_mesh_memberships(
         &self,
         job_id: JobId,
@@ -1915,7 +1930,9 @@ impl Switch {
             if let Some(sb) = st.sandboxes.get(&id) {
                 return Some((sb.tenant_id, sb.environment_id, sb.network_id, sb.mesh_ids));
             }
-            if let Some(m) = st.moving_out.get(&id) {
+            if let Some(m) = st.moving_out.get(&id)
+                && now < m.grace_until_ms
+            {
                 return Some((m.tenant_id, m.environment_id, m.network_id, m.mesh_ids));
             }
             if let Some(cached) = st.location_cache.get(id, now) {
@@ -2798,11 +2815,16 @@ impl Switch {
             return Ok(());
         }
         self.flush_tunnel_tx();
-        self.transport
-            .send_to(dst_addr, &wire)
-            .map_err(SwitchError::Tunnel)?;
-        self.state.lock().unwrap().stats.tunnel_tx_datagrams += 1;
-        Ok(())
+        match self.transport.send_to(dst_addr, &wire) {
+            Ok(_) => {
+                self.state.lock().unwrap().stats.tunnel_tx_datagrams += 1;
+                Ok(())
+            }
+            Err(e) => {
+                self.state.lock().unwrap().stats.tunnel_tx_failed_datagrams += 1;
+                Err(SwitchError::Tunnel(e))
+            }
+        }
     }
 
     // ------------------------------------------------------------------------
@@ -2928,9 +2950,12 @@ impl Switch {
         let Some(dst) = run.dst.take() else {
             return;
         };
-        let batched = run.count > 1;
+        let total = run.count;
+        let batched = total > 1;
         let sent = if batched {
-            self.transport.send_segments(dst, &run.buf, run.seg)
+            let sent = self.transport.send_segments(dst, &run.buf, run.seg);
+            debug_assert!(sent <= total, "transport sent {sent} of {total} datagrams");
+            sent.min(total)
         } else {
             usize::from(self.transport.send_to(dst, &run.buf).is_ok())
         };
@@ -2940,6 +2965,7 @@ impl Switch {
         drop(run);
         let mut st = self.state.lock().unwrap();
         st.stats.tunnel_tx_datagrams += sent as u64;
+        st.stats.tunnel_tx_failed_datagrams += (total - sent) as u64;
         st.stats.tunnel_tx_batched_sends += u64::from(batched);
     }
 }
