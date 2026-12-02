@@ -13,7 +13,7 @@ pub const VIRTIO_ID_PMEM: u32 = 27;
 pub const PMEM_ALIGN: u64 = 2 * 1024 * 1024;
 
 const VIRTIO_PMEM_REQ_TYPE_FLUSH: u32 = 0;
-pub(crate) const QUEUE_SIZE: u16 = 64;
+const QUEUE_SIZE: u16 = 64;
 /// Most requests one notification answers before the device thread looks at its other work.
 pub const MAX_REQUESTS_PER_NOTIFY: usize = 16;
 const REQ_BYTES: u32 = 4;

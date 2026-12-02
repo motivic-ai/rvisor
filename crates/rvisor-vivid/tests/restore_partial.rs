@@ -804,14 +804,18 @@ fn check_restore_touched_ranges(vcpus: u8, no_kvmclock: bool) {
             return;
         };
         if !place {
-            for &(off, len) in calls.lock().unwrap().iter() {
-                assert!(
-                    ranges
-                        .iter()
-                        .any(|&(start, size)| start <= off && off + len <= start + size),
-                    "restore resolved {off:#x}+{len:#x} outside {ranges:x?}"
-                );
+            // The resolver supplied only what it was asked for, so the calls are the pages touched.
+            let mut touched = calls.lock().unwrap().clone();
+            touched.sort_unstable();
+            touched.dedup();
+            let mut merged: Vec<(u64, u64)> = Vec::new();
+            for (off, len) in touched {
+                match merged.last_mut() {
+                    Some((start, size)) if *start + *size == off => *size += len,
+                    _ => merged.push((off, len)),
+                }
             }
+            assert_eq!(merged, ranges, "a restore with every page missing");
             continue;
         }
         assert!(calls.lock().unwrap().is_empty(), "resident restore faulted");
