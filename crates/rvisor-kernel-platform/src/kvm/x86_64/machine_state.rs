@@ -617,8 +617,10 @@ fn decode_state(
 }
 
 impl X86_64 {
-    /// Guest physical byte ranges accessed by KVM while replaying this saved ISA state,
-    /// including addresses that may fall outside the machine's memory slots.
+    /// Guest physical byte ranges KVM may access while this saved ISA state is set, including
+    /// addresses outside the machine's memory slots. Linux 6.1 and later map the system-time
+    /// page when its MSR is set; Linux 5.15 only records the address until the vCPU runs, so
+    /// there that range is listed and not accessed.
     pub fn restore_guest_ranges(
         config: &(X86_64VmConfig, Vec<X86_64VcpuConfig>),
         view: &[u8],
@@ -646,8 +648,8 @@ impl X86_64 {
                     // kvm_write_wall_clock reads the version and writes pvclock_wall_clock.
                     WALL_CLOCK_NEW if value != 0 => ranges.push((value, 12)),
                     SYSTEM_TIME_NEW if value & 1 != 0 => {
-                        // kvm_gpc_activate faults in the page now. Its 32-byte
-                        // pvclock_vcpu_time_info must fit on that one page.
+                        // kvm_gpc_activate maps the page now, if the 32-byte
+                        // pvclock_vcpu_time_info fits on it.
                         let addr = value & !1;
                         if addr % PAGE_SIZE <= PAGE_SIZE - 32 {
                             ranges.push((addr, 32));

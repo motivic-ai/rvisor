@@ -2021,16 +2021,21 @@ impl<A: private::VividArch> Machine<A> {
         Ok(PreparedMachine { shared })
     }
 
-    /// The RAM image ranges a restore of `state` itself touches before the guest runs, as sorted,
-    /// merged, page-aligned `(image_offset, len)` pairs in the coordinates of
+    /// The RAM image ranges a restore of `state` may itself touch before the guest runs, as
+    /// sorted, merged, page-aligned `(image_offset, len)` pairs in the coordinates of
     /// [`Self::restore_partial`]'s `missing`. A caller that places these in `prepare` gets a
     /// restore that returns without calling its resolver. Needs neither KVM nor the RAM image.
     ///
     /// On x86-64 these are the pages KVM accesses when the saved registers are set: each vCPU's
     /// paravirtual wall clock, its enabled system-time page, and the page-directory pointers of
     /// a vCPU in legacy PAE paging. A source that names no page in RAM adds nothing. Vivid's own
-    /// device restore reads no guest RAM. What the guest and the device threads touch once the
-    /// machine starts is not listed. Whether the state suits this host is the restore's to check.
+    /// device restore reads no guest RAM. On Linux 6.1 and later the list is exactly what a
+    /// restore touches; Linux 5.15 leaves the system-time page until the vCPU runs, so there it
+    /// can hold one page more per distinct system-time page.
+    ///
+    /// What the guest and the device threads touch once the machine starts is not listed. The
+    /// state is decoded, not validated: for one that a restore refuses (a configuration that
+    /// does not match, registers KVM rejects) the list says nothing about that restore.
     ///
     /// arm64 has not been examined and returns [`Error::Platform`]`(`[`PlatformError::Unsupported`]`)`.
     pub fn restore_touched_ranges(state: &[u8]) -> Result<Vec<(u64, u64)>, Error> {

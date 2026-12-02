@@ -816,6 +816,8 @@ mod tests {
             ([hole, 0x2000, high + RAM_ALIGN, u64::MAX], vec![]),
             ([0, 1, 0, 0], vec![(0, 4096)]), // enabled system time at GPA zero
             ([0, 0x6ff1, 0, 0], vec![]),     // system time would straddle
+            ([0, 0x6fe1, 0, 0], vec![(0x6000, 4096)]), // the last address at which it fits
+            ([0, 0x6fe3, 0, 0], vec![]),
             ([high + 0x1ff8, 0, 0, 0], vec![(hole + 0x1000, 8192)]),
             (
                 [high + RAM_ALIGN - 1, 0, 0, 0],
@@ -844,7 +846,8 @@ mod tests {
             (false, true, false, vec![]),
             (true, false, false, vec![]),
         ] {
-            isa[sr + 224..sr + 232].copy_from_slice(&(u64::from(pg) << 31).to_le_bytes());
+            // CR0.PE stays set: KVM refuses paging without protection.
+            isa[sr + 224..sr + 232].copy_from_slice(&(u64::from(pg) << 31 | 1).to_le_bytes());
             isa[sr + 248..sr + 256].copy_from_slice(&(u64::from(pae) << 5).to_le_bytes());
             isa[sr + 264..sr + 272].copy_from_slice(&(u64::from(long) << 10).to_le_bytes());
             assert_eq!(ranges(&isa), Ok(expected));
