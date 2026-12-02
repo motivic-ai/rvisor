@@ -7,7 +7,8 @@
 
 use core::fmt;
 use std::fs::{self, File, OpenOptions};
-use std::io;
+use std::io::{self, Read};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -336,17 +337,6 @@ fn open_and_start_machine(config: &MonitorConfig) -> Result<X86_64Machine, Start
         message: format!("failed to open kernel {}: {err}", config.kernel.display()),
     })?;
 
-    let initrd = config
-        .initrd
-        .as_ref()
-        .map(|path| {
-            fs::read(path).map_err(|err| StartFailure {
-                code: error_codes::IMAGE_RESOLVE_FAILED,
-                message: format!("failed to read initial RAM disk {}: {err}", path.display()),
-            })
-        })
-        .transpose()?;
-
     let root_disk = match config.root_disk.as_ref() {
         Some(path) => {
             let file = OpenOptions::new()
@@ -380,6 +370,12 @@ fn open_and_start_machine(config: &MonitorConfig) -> Result<X86_64Machine, Start
             message: format!("memory_mib {} overflows byte count", config.memory_mib),
         })?;
 
+    let initrd = config
+        .initrd
+        .as_deref()
+        .map(|path| read_initrd(path, ram_bytes))
+        .transpose()?;
+
     let machine_cfg = MachineConfig {
         ram_bytes,
         vcpus: config.vcpus,
@@ -399,6 +395,33 @@ fn open_and_start_machine(config: &MonitorConfig) -> Result<X86_64Machine, Start
     let prepared =
         X86_64Machine::build(machine_cfg, &mut kernel_file).map_err(start_failure_from_vivid)?;
     prepared.start().map_err(start_failure_from_vivid)
+}
+
+/// Reads a regular file of at most `ram_bytes`. A pipe or a device is refused without waiting
+/// for it, so the read cannot outlast the start's lease on a writer that never comes.
+fn read_initrd(path: &Path, ram_bytes: u64) -> Result<Vec<u8>, StartFailure> {
+    const O_NONBLOCK: i32 = 0o4000;
+    let fail = |what: &dyn fmt::Display| StartFailure {
+        code: error_codes::IMAGE_RESOLVE_FAILED,
+        message: format!("failed to read initial RAM disk {}: {what}", path.display()),
+    };
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(O_NONBLOCK)
+        .open(path)
+        .map_err(|err| fail(&err))?;
+    let meta = file.metadata().map_err(|err| fail(&err))?;
+    if !meta.is_file() {
+        return Err(fail(&"not a regular file"));
+    }
+    if meta.len() > ram_bytes {
+        return Err(start_failure_from_vivid(Error::InitrdTooLarge));
+    }
+    let mut bytes = Vec::new();
+    file.take(ram_bytes)
+        .read_to_end(&mut bytes)
+        .map_err(|err| fail(&err))?;
+    Ok(bytes)
 }
 
 fn start_failure_from_vivid(err: Error) -> StartFailure {

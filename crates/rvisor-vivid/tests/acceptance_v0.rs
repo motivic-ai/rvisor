@@ -1801,11 +1801,16 @@ struct TempDir {
 impl TempDir {
     fn new(tag: &str) -> Self {
         static COUNTER: AtomicUsize = AtomicUsize::new(0);
-        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let path =
-            std::env::temp_dir().join(format!("rvisor-vivid-{tag}-{}-{id}", std::process::id()));
-        fs::create_dir_all(&path).expect("create temp dir");
-        Self { path }
+        loop {
+            let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir()
+                .join(format!("rvisor-vivid-{tag}-{}-{id}", std::process::id()));
+            match fs::create_dir(&path) {
+                Ok(()) => return Self { path },
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(err) => panic!("create temp dir: {err}"),
+            }
+        }
     }
 
     fn path(&self) -> &Path {
@@ -4052,7 +4057,7 @@ mod x86_64_machine_tests {
         out.resize(out.len().next_multiple_of(4), 0);
     }
 
-    pub(super) fn boot_initial_ram_disk(with_root_disk: bool) {
+    pub(super) fn boot_initial_ram_disk(with_root_disk: bool, with_init: bool) {
         if !kvm_available() {
             return;
         }
@@ -4070,17 +4075,16 @@ mod x86_64_machine_tests {
         let mut archive = Vec::new();
         newc_entry(&mut archive, "dev", 0o040755, (0, 0), &[]);
         newc_entry(&mut archive, "dev/console", 0o020600, (5, 1), &[]);
-        let (root_disk, extra_cmdline, marker) = if with_root_disk {
+        let root_disk = with_root_disk.then(|| {
             let path = tmp.path().join("rootfs.ext4");
             fs::copy(rootfs, &path).expect("copy root disk");
-            (
-                Some(file_disk(open_disk(&path, true), false)),
-                "init=/sbin/vivid-init",
-                "VIVID-FIXTURE-READY",
-            )
-        } else {
+            file_disk(open_disk(&path, true), false)
+        });
+        let marker = if with_init {
             newc_entry(&mut archive, "init", 0o100755, (0, 0), &initrd_init_elf());
-            (None, "", INITRD_MARKER)
+            INITRD_MARKER
+        } else {
+            "VIVID-FIXTURE-READY"
         };
         newc_entry(&mut archive, "TRAILER!!!", 0, (0, 0), &[]);
         let mut machine = X86_64Machine::start(
@@ -4088,7 +4092,7 @@ mod x86_64_machine_tests {
                 ram_bytes: GUEST_RAM_BYTES,
                 vcpus: 1,
                 initrd: Some(archive),
-                extra_cmdline: String::from(extra_cmdline),
+                extra_cmdline: String::from("init=/sbin/vivid-init"),
                 console: ConsoleConfig {
                     output_capacity: 64 * 1024,
                     input_capacity: 4096,
@@ -9769,7 +9773,16 @@ fn linux_guest_runs_init_from_an_initial_ram_disk() {
     #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
     eprintln!("skipping x86-64 Vivid boot test on non-x86_64 Linux target");
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    x86_64_machine_tests::boot_initial_ram_disk(false);
+    x86_64_machine_tests::boot_initial_ram_disk(false, true);
+}
+
+/// The RAM disk's `/init` runs first with a root disk attached too.
+#[test]
+fn linux_guest_runs_init_from_an_initial_ram_disk_before_its_root_disk() {
+    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+    eprintln!("skipping x86-64 Vivid boot test on non-x86_64 Linux target");
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    x86_64_machine_tests::boot_initial_ram_disk(true, true);
 }
 
 #[test]
@@ -9777,7 +9790,7 @@ fn linux_guest_boots_root_disk_when_initial_ram_disk_has_no_init() {
     #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
     eprintln!("skipping x86-64 Vivid boot test on non-x86_64 Linux target");
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    x86_64_machine_tests::boot_initial_ram_disk(true);
+    x86_64_machine_tests::boot_initial_ram_disk(true, false);
 }
 
 /// With more than one vCPU configured, the guest reports every processor online.

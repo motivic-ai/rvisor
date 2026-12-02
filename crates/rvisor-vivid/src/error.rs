@@ -182,7 +182,8 @@ pub enum Error {
     Io(io::ErrorKind),
     /// Requested vCPU count was zero or above the architecture's maximum.
     InvalidVcpuCount,
-    /// Initial RAM disk did not fit in low RAM beside the kernel.
+    /// Initial RAM disk did not fit in low RAM beside the kernel. One that fits can still leave
+    /// the guest kernel too little memory to boot.
     InitrdTooLarge,
     /// Initial RAM disk boot is unsupported on arm64.
     InitrdUnsupported,

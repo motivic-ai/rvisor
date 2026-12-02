@@ -487,7 +487,8 @@ mod tests {
     use rvisor_kernel_platform::{BackingRegistry, GuestRam, LinuxHost};
 
     use crate::x86_64::layout::{
-        HIGH_RAM_START, MIN_RAM_BYTES, MMIO_WINDOW_START, RAM_ALIGN, virtio_mmio_addr,
+        HIGH_RAM_START, INITRD_END_MAX, MIN_RAM_BYTES, MMIO_WINDOW_START, RAM_ALIGN,
+        virtio_mmio_addr,
     };
 
     fn alloc_ram(bytes: usize) -> Arc<GuestRam> {
@@ -649,12 +650,26 @@ mod tests {
         cfg.kernel.start = cfg.kernel.entry;
         let bp = write_boot_data(&mem, &cfg).expect("fit below kernel").rsi;
         assert_eq!(read_u32_le(&mem, bp + 0x218), LOW_MEM_RESERVED_END as u32);
-        assert_eq!(
-            initrd_address(MMIO_WINDOW_START, cfg.kernel, 1)
-                .unwrap()
-                .raw(),
-            MMIO_WINDOW_START - 4096
-        );
+    }
+
+    #[test]
+    fn initial_ram_disk_stays_below_the_address_linux_advertises() {
+        let ram_bytes = INITRD_END_MAX + RAM_ALIGN;
+        let mem = make_low_mem(ram_bytes as usize);
+        let bytes = [0x3c; 4097];
+        let cfg = BootConfig {
+            ram_bytes,
+            vcpus: 1,
+            cmdline: "",
+            initrd: Some(&bytes),
+            kernel: sample_kernel(),
+        };
+        let bp = write_boot_data(&mem, &cfg).expect("write boot data").rsi;
+        let image = u64::from(read_u32_le(&mem, bp + 0x218));
+        assert_eq!(image, INITRD_END_MAX - 8192);
+        let mut copy = [0; 4097];
+        mem.read(GuestAddress(image), &mut copy).unwrap();
+        assert_eq!(copy, bytes);
     }
 
     #[test]
