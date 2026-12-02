@@ -8,7 +8,7 @@
 //! temporary file in the same directory, synced, and atomically renamed into
 //! place so readers never observe torn state.
 
-use std::fs::{self, File};
+use std::fs::{self, File, TryLockError};
 use std::io::{self, ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -22,6 +22,7 @@ use rvisor_protocol::{
 const JOURNAL_MAGIC: [u8; 4] = *b"RVWJ";
 const JOURNAL_VERSION: u16 = 5;
 const JOURNAL_FILENAME: &str = "worker-journal.bin";
+const LOCK_FILENAME: &str = "worker.lock";
 
 /// Terminal outcome of a completed spawn request persisted until its request
 /// deadline so retries after worker restarts stay idempotent.
@@ -89,21 +90,45 @@ pub struct JournalData {
 }
 
 /// Atomic file store for [`JournalData`] inside `--journal-dir`.
+///
+/// Holds an exclusive advisory lock on `worker.lock` in the directory for as long as it
+/// lives, so one directory has one worker.
 pub struct JournalStore {
     dir: PathBuf,
     file_path: PathBuf,
     tmp_seq: AtomicU64,
+    _lock: File,
 }
 
 impl JournalStore {
-    /// Open or create the journal directory.
+    /// Open or create the journal directory and take its lock, failing at once when
+    /// another store holds it.
     pub fn open(dir: PathBuf) -> io::Result<Self> {
         fs::create_dir_all(&dir)?;
+        let lock = File::options()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(dir.join(LOCK_FILENAME))?;
+        match lock.try_lock() {
+            Ok(()) => {}
+            Err(TryLockError::WouldBlock) => {
+                return Err(io::Error::new(
+                    ErrorKind::ResourceBusy,
+                    format!(
+                        "journal directory `{}` is held by another worker",
+                        dir.display()
+                    ),
+                ));
+            }
+            Err(TryLockError::Error(err)) => return Err(err),
+        }
         let file_path = dir.join(JOURNAL_FILENAME);
         Ok(Self {
             dir,
             file_path,
             tmp_seq: AtomicU64::new(0),
+            _lock: lock,
         })
     }
 
@@ -523,6 +548,27 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn second_open_of_a_held_directory_is_refused_until_the_first_is_dropped() {
+        let tmp = TempDir::new("rvisor-worker-journal-lock");
+        let first = JournalStore::open(tmp.0.clone()).unwrap();
+
+        let err = JournalStore::open(tmp.0.clone())
+            .err()
+            .expect("a held journal directory must not open twice");
+        assert_eq!(err.kind(), ErrorKind::ResourceBusy);
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "journal directory `{}` is held by another worker",
+                tmp.0.display()
+            )
+        );
+
+        drop(first);
+        JournalStore::open(tmp.0.clone()).expect("the lock is released with the store");
     }
 
     #[test]

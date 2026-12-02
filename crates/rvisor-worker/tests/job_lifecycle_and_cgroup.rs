@@ -1503,8 +1503,8 @@ fn restart_recovered_exit_cleans_up_exact_stale_cgroup_dir() {
     // Persist an active job in the worker journal whose socket & exit journal are gone
     // (so restart recovery produces a RecoveredExit for (job_id, Attempt(2), PlacementEpoch(3))).
     let journal_dir = tmp.0.join("journal");
-    let store = JournalStore::open(journal_dir.clone()).unwrap();
-    store
+    JournalStore::open(journal_dir.clone())
+        .unwrap()
         .save(&JournalData {
             highest_leader_term: LeaderTerm(1),
             tombstones: Vec::new(),
