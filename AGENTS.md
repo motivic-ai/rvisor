@@ -163,10 +163,12 @@ How swaths work together:
   Markdown or `docs/` builds nothing, passes in seconds, and is queued like any other. Never put
   `[skip ci]`, or any other spelling that GitHub's "Skipping workflow runs" page lists, in a commit
   message: a squash carries every commit message, and the marker stops the run. A new push to a pull request cancels the run of the one before, so push when you want the
-  checks, not after every commit. Pushes to `main` run everything, one run at a time with only the
-  newest waiting, so a red `main` may cover more than one merge; a push that changes only Markdown
-  or `docs/` starts no run there. Whoever queues a pull request looks at the run on `main` that
-  covers its merge. When it is red, the lead whose crate the
-  failing test is in finds which merge did it; for an end-to-end step, the devex lead does.
+  checks, not after every commit. Pushes to `main` run everything except the arm64 KVM and Vivid
+  tests in the emulated-EL2 guest, which run on pull requests and merge queue entries when the plan
+  selects the Vivid steps (#2082), one run at a time with only the newest waiting, so a red `main`
+  may cover more than one merge; a push that changes only Markdown or `docs/` starts no run there.
+  Whoever queues a pull request looks at the run on `main` that covers its merge. When it is red,
+  the lead whose crate the failing test is in finds which merge did it; for an end-to-end step, the
+  devex lead does.
 - When two swaths need the same thing, the one that needs it first builds the smallest version that
   works and says so in an issue; nobody waits on a perfect interface.
