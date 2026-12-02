@@ -539,12 +539,8 @@ pub fn live_interruption_ms(
         .iter()
         .position(|&(_, _, real)| real > ack_real_ns)
         .ok_or("no launch completed on the source after the checkpoint was acknowledged")?;
-    longest_gap_ms(&ops[before..=after])
-}
-
-fn longest_gap_ms(ops: &[Op]) -> Result<f64, String> {
     let mut longest = 0u64;
-    for pair in ops.windows(2) {
+    for pair in ops[before..=after].windows(2) {
         if pair[1].0 != pair[0].0 + 1 {
             return Err(format!(
                 "launch sequence jumps from {} to {} across the checkpoint",
@@ -562,13 +558,9 @@ fn ops_completed_between(ops: &[Op], from_real_ns: u64, to_real_ns: u64) -> usiz
         .count()
 }
 
-/// The closing launch is stamped after `verified` and logged at or after `verified_line` (the
-/// source log's length when the harness saw the clone verified), so a launch from before a
-/// backward clock step cannot close the window.
 fn clone_source_gap(
     lines: &[(u64, String)],
     request_line: usize,
-    verified_line: usize,
     request: u64,
     verified: u64,
 ) -> Option<Result<f64, String>> {
@@ -581,6 +573,9 @@ fn clone_source_gap(
             "no source launch logged before the clone request".into()
         ));
     };
+    if let Err(e) = check_steady_clock("the source", line_stamps(&lines[start..])) {
+        return Some(Err(e));
+    }
     let ops = ops_of(&lines[start..]);
     if ops.windows(2).any(|pair| pair[0].2 > pair[1].2) || ops[0].2 > request || request > verified
     {
@@ -588,10 +583,7 @@ fn clone_source_gap(
             "realtime went backwards across the clone request and verification".into(),
         ));
     }
-    let before = ops.iter().rposition(|op| op.2 <= request)?;
-    let seen = ops_of(&lines[start..verified_line.clamp(start, lines.len())]).len();
-    let after = seen + ops.get(seen..)?.iter().position(|op| op.2 > verified)?;
-    Some(longest_gap_ms(&ops[before..=after]))
+    (ops.last()?.2 > verified).then(|| live_interruption_ms(&ops, request, verified))
 }
 
 /// One repeat of one column at one size.
@@ -1654,19 +1646,33 @@ fn check_clone_exit(exit: ExitRecord, job_id: JobId) -> Result<(), String> {
     Ok(())
 }
 
-/// The wall clock orders the source's launches against the clone's, so it may not step meanwhile.
-const CLOCK_STEP_LIMIT: Duration = Duration::from_secs(1);
+/// The wall clock orders the source's launches, the clone's and the harness's own stamps against
+/// each other, so none of the three may see it step: the realtime and monotonic stamps of one
+/// stream differ by a constant.
+const CLOCK_STEP_LIMIT: Duration = Duration::from_millis(100);
 
-fn check_clock_step(from_real_ns: u64, to_real_ns: u64, mono: Duration) -> Result<(), String> {
-    match to_real_ns
-        .checked_sub(from_real_ns)
-        .map(Duration::from_nanos)
-    {
-        Some(wall) if wall.abs_diff(mono) <= CLOCK_STEP_LIMIT => Ok(()),
-        _ => Err(format!(
-            "the wall clock stepped during the clone ({from_real_ns} ns to {to_real_ns} ns over {mono:?})"
-        )),
+fn check_steady_clock(
+    what: &str,
+    stamps: impl IntoIterator<Item = (u64, u64)>,
+) -> Result<(), String> {
+    let mut first = None;
+    for (mono_ns, real_ns) in stamps {
+        let offset = i128::from(real_ns) - i128::from(mono_ns);
+        let step = offset - *first.get_or_insert(offset);
+        if step.unsigned_abs() > CLOCK_STEP_LIMIT.as_nanos() {
+            return Err(format!(
+                "the wall clock stepped by {step} ns on {what} during the clone"
+            ));
+        }
     }
+    Ok(())
+}
+
+/// `(mono_done_ns, real_done_ns)` of every probe line that carries both.
+fn line_stamps(lines: &[(u64, String)]) -> impl Iterator<Item = (u64, u64)> + '_ {
+    lines.iter().filter_map(|(_, line)| {
+        Some((kv_u64(line, "mono_done_ns")?, kv_u64(line, "real_done_ns")?))
+    })
 }
 
 fn spawn_warden(
@@ -1798,10 +1804,6 @@ fn restore_warden(
         String::new()
     };
     let (first_op, verified, after_full) = wait_destination(&log, floor_seq)?;
-    let verified_line = match &target {
-        RestoreTarget::Clone { source, .. } => log_len(source),
-        _ => 0,
-    };
     let dest = session.pid();
     let disk_read_bytes = tree_sum(dest, "io", "read_bytes:");
     match target {
@@ -1827,20 +1829,31 @@ fn restore_warden(
                 source,
                 STEP_TIMEOUT,
                 "a source launch after clone verification",
-                |lines| clone_source_gap(lines, source_line, verified_line, request, verified),
+                |lines| clone_source_gap(lines, source_line, request, verified),
             )?;
             row.set("clone_source_longest_gap_ms", gap);
             row.set(
                 "clone_device_used_bytes",
                 device_used_bytes(ctx.gpu_uuid, Duration::from_secs(10))? as f64,
             );
+            let sampled = (t0.elapsed(), realtime_ns());
             wait_clone_launch(
                 &log,
                 log_len(&log),
-                realtime_ns(),
+                sampled.1,
                 "a clone launch after the device memory sample",
             )?;
-            check_clock_step(request, realtime_ns(), t0.elapsed())?;
+            let harness = [
+                (Duration::ZERO, request),
+                sampled,
+                (t0.elapsed(), realtime_ns()),
+            ];
+            check_steady_clock(
+                "the harness",
+                harness.map(|(mono, real)| (mono.as_nanos() as u64, real)),
+            )?;
+            let lines = log.lock().map_err(|_| "probe log lock poisoned")?;
+            check_steady_clock("the clone", line_stamps(&lines))?;
         }
         RestoreTarget::Live => {}
         RestoreTarget::Stop(row) => {
@@ -2784,30 +2797,11 @@ mod tests {
         .collect();
         let request = 1_215_000_000;
         let verified = 1_230_000_000;
-        assert_eq!(clone_source_gap(&lines[..4], 2, 4, request, verified), None);
+        assert_eq!(clone_source_gap(&lines[..4], 2, request, verified), None);
         assert_eq!(
-            clone_source_gap(&lines, 2, 4, request, verified),
+            clone_source_gap(&lines, 2, request, verified),
             Some(Ok(45.0))
         );
-    }
-
-    #[test]
-    fn clone_gap_stays_open_past_launches_logged_before_the_clone_was_seen_verified() {
-        // One launch a second until 130 s, then a 10.5 s stall. The clock steps back 12 s for the
-        // clone's check, stamped 128 s, and forward again before the source's next launch.
-        let mut lines: Vec<_> = (0..7)
-            .map(|seq| (0, op(seq, 124_000 + 1_000 * seq, 124_000 + 1_000 * seq)))
-            .collect();
-        lines.push((0, op(7, 140_500, 140_500)));
-        let request = 124_500_000_000;
-        let verified = 128_000_000_000;
-        assert_eq!(clone_source_gap(&lines[..7], 1, 7, request, verified), None);
-        assert_eq!(
-            clone_source_gap(&lines, 1, 7, request, verified),
-            Some(Ok(10_500.0))
-        );
-        assert_eq!(clone_source_gap(&lines, 1, 8, request, verified), None);
-        assert_eq!(clone_source_gap(&lines, 1, 99, request, verified), None);
     }
 
     #[test]
@@ -2820,20 +2814,20 @@ mod tests {
         let request = 12_000_000;
         let verified = 20_000_000;
         assert!(matches!(
-            clone_source_gap(&lines, 2, 2, request, verified),
+            clone_source_gap(&lines, 2, request, verified),
             Some(Err(_))
         ));
         assert!(matches!(
-            clone_source_gap(&lines, 1, 1, 100_000_000, 101_000_000),
+            clone_source_gap(&lines, 1, 100_000_000, 101_000_000),
             Some(Err(_))
         ));
-        assert_eq!(clone_source_gap(&lines[..5], 5, 5, request, verified), None);
+        assert_eq!(clone_source_gap(&lines[..5], 5, request, verified), None);
         assert_eq!(
-            clone_source_gap(&lines, 5, 5, request, verified),
+            clone_source_gap(&lines, 5, request, verified),
             Some(Ok(1.0))
         );
         assert!(matches!(
-            clone_source_gap(&lines, 5, 5, request, request - 1),
+            clone_source_gap(&lines, 5, request, request - 1),
             Some(Err(_))
         ));
     }
@@ -2879,15 +2873,40 @@ mod tests {
     }
 
     #[test]
-    fn a_wall_clock_step_during_the_clone_fails_the_row() {
-        const S: u64 = 1_000_000_000;
-        let mono = Duration::from_secs(30);
-        assert_eq!(check_clock_step(10 * S, 40 * S, mono), Ok(()));
-        assert_eq!(check_clock_step(10 * S, 41 * S, mono), Ok(()));
-        assert_eq!(check_clock_step(10 * S, 39 * S, mono), Ok(()));
-        assert!(check_clock_step(10 * S, 42 * S, mono).is_err());
-        assert!(check_clock_step(10 * S, 38 * S, mono).is_err());
-        assert!(check_clock_step(10 * S, 9 * S, mono).is_err());
+    fn a_wall_clock_step_seen_by_any_stream_fails_the_clone() {
+        let limit = CLOCK_STEP_LIMIT.as_nanos() as u64;
+        assert_eq!(check_steady_clock("x", []), Ok(()));
+        assert_eq!(
+            check_steady_clock("x", [(5, 1_000), (9, 1_004 + limit), (20, 1_015)]),
+            Ok(())
+        );
+        assert!(check_steady_clock("x", [(5, 1_000), (9, 1_005 + limit)]).is_err());
+        assert!(check_steady_clock("x", [(5, 1_000 + limit), (9, 1_003)]).is_err());
+
+        // The clone's check is stamped 12 s back; its next launch is not.
+        let clone = [
+            (0, op(7, 139_000, 127_000)),
+            (0, "FULL seq=7 launches=8 mismatches=0 mono_done_ns=140000000000 real_done_ns=128000000000 ok".to_owned()),
+            (0, "READY pid=1 mib=64".to_owned()),
+            (0, op(8, 140_300, 140_300)),
+        ];
+        assert_eq!(
+            check_steady_clock("the clone", line_stamps(&clone[..3])),
+            Ok(())
+        );
+        let error = check_steady_clock("the clone", line_stamps(&clone)).unwrap_err();
+        assert!(error.contains("on the clone"), "{error}");
+
+        // A source launch stamped 12 s ahead of the one before it fails the gap.
+        let source = [
+            (0, op(0, 10, 1_010)),
+            (0, op(1, 20, 13_020)),
+            (0, op(2, 30, 13_030)),
+        ];
+        assert!(matches!(
+            clone_source_gap(&source, 1, 1_015_000_000, 1_016_000_000),
+            Some(Err(e)) if e.contains("on the source")
+        ));
     }
 
     #[test]
