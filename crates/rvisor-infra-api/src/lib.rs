@@ -67,9 +67,9 @@ pub use function_store::{
     FUNCTION_STORE_POLL_INTERVAL,
 };
 pub use functions::{
-    FunctionPoolError, FunctionPoolRecord, FunctionPoolStore, FunctionPoolUpdate, FunctionRevision,
-    MAX_FUNCTION_NAME_LEN, MAX_FUNCTION_REVISIONS, MAX_SCALE_WINDOW_MS, QueueSample,
-    validate_function_name,
+    ADMISSION_HOLD, ADMISSION_VALID, FunctionPoolError, FunctionPoolRecord, FunctionPoolStore,
+    FunctionPoolUpdate, FunctionRevision, MAX_ADMISSION_COUNT, MAX_FUNCTION_NAME_LEN,
+    MAX_FUNCTION_REVISIONS, MAX_SCALE_WINDOW_MS, QueueSample, validate_function_name,
 };
 pub use internal_ingress::{
     DEFAULT_INGRESS_SIGN_BURST, DEFAULT_INGRESS_SIGN_RATE_PER_SEC, DEFAULT_MAX_VERSION_WAITERS,
@@ -227,6 +227,12 @@ pub struct ApiConfig {
     /// Optional `rvisor-infra-data` endpoints for durable, shared function pool persistence.
     /// When empty, function pools use the default in-memory backing.
     pub data_addrs: Vec<String>,
+    /// Hold duration keeping a function revision's desired count at least 1 after an admission.
+    pub admission_hold: Duration,
+    /// Warm admission validity window (ms) returned when at least one replica is ready.
+    pub admission_valid_ms: u64,
+    /// Optional wall-clock override (Unix ms) for admission hold and sample staleness checks.
+    pub clock: Option<Arc<dyn Fn() -> u64 + Send + Sync>>,
 }
 
 impl fmt::Debug for ApiConfig {
@@ -282,6 +288,9 @@ impl fmt::Debug for ApiConfig {
             .field("max_version_waiters", &self.max_version_waiters)
             .field("attach_ticket_edge_addr", &self.attach_ticket_edge_addr)
             .field("data_addrs", &self.data_addrs)
+            .field("admission_hold", &self.admission_hold)
+            .field("admission_valid_ms", &self.admission_valid_ms)
+            .field("clock", &self.clock.as_ref().map(|_| "<custom>"))
             .finish()
     }
 }
@@ -322,12 +331,33 @@ impl ApiConfig {
             attach_ticket_ttl_ms: rvisor_protocol::DEFAULT_ATTACH_TICKET_TTL_MS,
             attach_ticket_edge_addr: None,
             data_addrs: Vec::new(),
+            admission_hold: ADMISSION_HOLD,
+            admission_valid_ms: ADMISSION_VALID,
+            clock: None,
         }
     }
 
     /// Configure one or more `rvisor-infra-data` endpoints for durable function pool persistence.
     pub fn with_data_addrs(mut self, addrs: Vec<String>) -> Self {
         self.data_addrs = addrs;
+        self
+    }
+
+    /// Override the hold duration after a function admission (defaults to [`ADMISSION_HOLD`]).
+    pub fn with_admission_hold(mut self, hold: Duration) -> Self {
+        self.admission_hold = hold;
+        self
+    }
+
+    /// Override the warm admission validity window in milliseconds (defaults to [`ADMISSION_VALID`]).
+    pub fn with_admission_valid_ms(mut self, valid_ms: u64) -> Self {
+        self.admission_valid_ms = valid_ms;
+        self
+    }
+
+    /// Override the wall clock (Unix milliseconds) used for admission hold and staleness checks.
+    pub fn with_clock(mut self, clock: Arc<dyn Fn() -> u64 + Send + Sync>) -> Self {
+        self.clock = Some(clock);
         self
     }
 
@@ -646,6 +676,9 @@ impl ApiServer {
             attach_ticket_issuer: config.attach_ticket_issuer,
             attach_ticket_ttl_ms: config.attach_ticket_ttl_ms,
             attach_ticket_edge_addr: config.attach_ticket_edge_addr,
+            admission_hold: config.admission_hold,
+            admission_valid_ms: config.admission_valid_ms,
+            clock: config.clock,
         });
 
         if start_function_poll {

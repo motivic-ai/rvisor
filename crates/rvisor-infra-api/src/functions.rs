@@ -97,6 +97,14 @@ pub const DEFAULT_SCALEUP_WINDOW_MS: u64 = 0;
 pub const DEFAULT_SCALEDOWN_WINDOW_MS: u64 = 60_000;
 pub const DEFAULT_STALE_AFTER_MS: u64 = 10_000;
 
+/// Hold duration keeping a revision's desired count at least 1 after an admission so the
+/// autoscaler does not scale it back to zero before the caller pushes its input.
+pub const ADMISSION_HOLD: Duration = Duration::from_secs(30);
+/// Warm admission validity window in milliseconds returned when at least one replica is ready.
+pub const ADMISSION_VALID: u64 = 2_000;
+/// Maximum `count` accepted in a single `POST /v1/functions/<name>/admissions` request.
+pub const MAX_ADMISSION_COUNT: u64 = 10_000;
+
 /// Last queue sample posted to `POST /v1/internal/functions/scale` for one revision.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct QueueSample {
@@ -345,6 +353,11 @@ const REPLICA_REQ_ID_DOMAIN: &[u8] = b"rvisor-fn-replica-slot-v1\0";
 /// Extra iterations per spawn call for skipping exited-dedup or expired slots.
 const MAX_REPLICA_SLOT_SKIPS: u32 = 8;
 
+/// Stored per-revision state persisted in the function store entry.
+///
+/// `admission_hold_until_unix_ms`, `accepted`, and `rejected` live inside the entry so multiple
+/// API fronts agree when backed by `rvisor-infra-data` (and survive API restarts); under the
+/// default in-memory backing they live for the API process lifetime.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct StoredRevision {
     pub(crate) meta: FunctionRevision,
@@ -352,6 +365,9 @@ pub(crate) struct StoredRevision {
     pub(crate) pending_slots: Vec<u64>,
     pub(crate) desired_replicas: u32,
     pub(crate) next_replica_slot: u64,
+    pub(crate) admission_hold_until_unix_ms: u64,
+    pub(crate) accepted: u64,
+    pub(crate) rejected: u64,
 }
 
 impl StoredRevision {
@@ -362,6 +378,9 @@ impl StoredRevision {
             pending_slots: Vec::new(),
             desired_replicas: 0,
             next_replica_slot: 0,
+            admission_hold_until_unix_ms: 0,
+            accepted: 0,
+            rejected: 0,
         }
     }
 
@@ -1527,6 +1546,17 @@ pub(crate) fn dispatch_functions(
             )
             .with_header("Allow", "POST"),
         },
+        [name, "admissions"] => match req.method.as_str() {
+            "POST" => handle_admit_function(req, auth, state, name),
+            _ => HttpResponse::error(
+                true,
+                405,
+                "Method Not Allowed",
+                "method_not_allowed",
+                "supported method: POST",
+            )
+            .with_header("Allow", "POST"),
+        },
         [name, "revisions", rev_str] => match req.method.as_str() {
             "DELETE" => handle_retire_revision(req, auth, state, name, rev_str),
             _ => HttpResponse::error(
@@ -2259,7 +2289,7 @@ where
     let active_after = done_entry.revisions.get(&revision).map_or(0, |r| {
         r.replicas.iter().filter(|x| !x.stopping).count() as u32
     });
-    let (final_entry, finished) = if *skipped_slots <= MAX_REPLICA_SLOT_SKIPS {
+    let (mut final_entry, finished) = if *skipped_slots <= MAX_REPLICA_SLOT_SKIPS {
         match finalize(&done_entry, active_after)? {
             Some(e) => (e, true),
             None => (done_entry, false),
@@ -2267,6 +2297,14 @@ where
     } else {
         (done_entry, false)
     };
+    if !finished
+        && restore_desired_on_error
+        && batch.created.is_empty()
+        && let Some(rev_mut) = final_entry.revisions.get_mut(&revision)
+        && rev_mut.pending_slots.is_empty()
+    {
+        rev_mut.desired_replicas = orig_desired;
+    }
 
     if let StepCas::Mismatch(fresh) =
         try_cas_step(state, tenant_id, name, &intent_raw, Some(&final_entry))?
@@ -2370,7 +2408,12 @@ pub(crate) fn handle_internal_scale_function(req: &HttpRequest, state: &ApiState
             } else {
                 0
             };
-            let clamped_desired = desired_replicas.clamp(min_bound, pool.max_replicas);
+            let base_desired = desired_replicas.clamp(min_bound, pool.max_replicas);
+            let now_ms = state.now_unix_ms();
+            let admission_held = now_ms < stored_rev.admission_hold_until_unix_ms
+                && base_desired < 1
+                && pool.max_replicas >= 1;
+            let clamped_desired = if admission_held { 1 } else { base_desired };
 
             let (mut live, exited) = query_live_replicas(state, &stored_rev.replicas)?;
             let active_count = live.iter().filter(|(r, _)| !r.stopping).count() as u32;
@@ -2396,6 +2439,7 @@ pub(crate) fn handle_internal_scale_function(req: &HttpRequest, state: &ApiState
                     revision,
                     clamped_desired,
                     &live,
+                    admission_held,
                 )));
             }
 
@@ -2440,6 +2484,7 @@ pub(crate) fn handle_internal_scale_function(req: &HttpRequest, state: &ApiState
                         revision,
                         clamped_desired,
                         &live,
+                        admission_held,
                     )));
                 }
                 Ok(HandlerStep::Continue)
@@ -2506,13 +2551,19 @@ pub(crate) fn handle_internal_scale_function(req: &HttpRequest, state: &ApiState
                     revision,
                     clamped_desired,
                     &final_live,
+                    admission_held,
                 )))
             }
         },
     )
 }
 
-fn scale_ok_response(revision: u64, clamped_desired: u32, live: &[LiveReplica]) -> HttpResponse {
+fn scale_ok_response(
+    revision: u64,
+    clamped_desired: u32,
+    live: &[LiveReplica],
+    admission_held: bool,
+) -> HttpResponse {
     let (starting, ready, stopping) = count_replica_states(live);
     let mut resp = JsonObject::new();
     resp.insert("revision".into(), JsonValue::from(revision));
@@ -2520,6 +2571,178 @@ fn scale_ok_response(revision: u64, clamped_desired: u32, live: &[LiveReplica]) 
     resp.insert("starting".into(), JsonValue::from(starting));
     resp.insert("ready".into(), JsonValue::from(ready));
     resp.insert("stopping".into(), JsonValue::from(stopping));
+    resp.insert("admission_held".into(), JsonValue::from(admission_held));
+    HttpResponse::json(200, "OK", &JsonValue::Object(resp))
+}
+
+/// `POST /v1/functions/<name>/admissions`: admit `count` inputs against the current revision,
+/// starting a first replica directly when cold and refreshing the per-revision admission hold.
+fn handle_admit_function(
+    req: &HttpRequest,
+    auth: AuthIdentity,
+    state: &ApiState,
+    name: &str,
+) -> HttpResponse {
+    let tenant_id = match resolve_target_tenant(req, auth) {
+        Ok(tid) => tid,
+        Err(resp) => return resp,
+    };
+
+    let obj = match parse_json_body_object(req) {
+        Ok(o) => o,
+        Err(msg) => return bad_request(&msg),
+    };
+    for key in obj.keys() {
+        if key != "count" {
+            return bad_request(&format!("unknown field `{key}`"));
+        }
+    }
+    let Some(count) = obj.get("count").and_then(JsonValue::as_u64) else {
+        return bad_request("`count` is required and must be a positive integer");
+    };
+    if count == 0 || count > MAX_ADMISSION_COUNT {
+        return bad_request(&format!("`count` must be in 1..={MAX_ADMISSION_COUNT}"));
+    }
+
+    let lock = state.functions.lock_function(tenant_id, name);
+    let _op_guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+
+    let mut skipped_slots: u32 = 0;
+
+    run_handler_cas_loop(
+        state,
+        tenant_id,
+        name,
+        "exhausted compare-and-set retries admitting function work",
+        |loaded| {
+            let entry = &loaded.entry;
+            let revision = entry.current.revision;
+            let Some(stored_rev) = entry.revisions.get(&revision) else {
+                return Err(not_found("function revision not found"));
+            };
+            let pool = &entry.current;
+            let now_ms = state.now_unix_ms();
+            let hold_ms = u64::try_from(state.admission_hold.as_millis()).unwrap_or(u64::MAX);
+            let hold_until = stored_rev
+                .admission_hold_until_unix_ms
+                .max(now_ms.saturating_add(hold_ms));
+
+            let (mut live, _exited) = query_live_replicas(state, &stored_rev.replicas)?;
+            let (starting, ready, _stopping) = count_replica_states(&live);
+            let active_count = starting.saturating_add(ready);
+
+            if active_count > 0 {
+                let mut candidate = entry.clone();
+                if let Some(rev_mut) = candidate.revisions.get_mut(&revision) {
+                    rev_mut.replicas = live.iter().map(|(r, _)| *r).collect();
+                    rev_mut.admission_hold_until_unix_ms = hold_until;
+                    rev_mut.accepted = rev_mut.accepted.saturating_add(count);
+                }
+                if matches!(
+                    try_cas_step(state, tenant_id, name, &loaded.raw, Some(&candidate))?,
+                    StepCas::Mismatch(_)
+                ) {
+                    return Ok(HandlerStep::RetryCas);
+                }
+                return Ok(HandlerStep::Done(admit_ok_response(
+                    revision,
+                    stored_rev.meta.queue_object_id,
+                    ready,
+                    starting,
+                    state.admission_valid_ms,
+                )));
+            }
+
+            if pool.max_replicas == 0 {
+                return Err(HttpResponse::error(
+                    true,
+                    409,
+                    "Conflict",
+                    "max_replicas_zero",
+                    "function pool has `max_replicas` 0; cannot start replicas",
+                ));
+            }
+
+            let spec_digest = resolve_revision_spec_digest(&stored_rev.meta)?;
+            let target_desired = stored_rev.desired_replicas.max(1).min(pool.max_replicas);
+            let Some(outcome) = reserve_and_spawn_slots(
+                state,
+                tenant_id,
+                name,
+                revision,
+                &loaded,
+                live.iter().map(|(r, _)| *r).collect(),
+                target_desired,
+                true,
+                1,
+                spec_digest,
+                &mut skipped_slots,
+                |done_entry, active_after| {
+                    if active_after >= 1 {
+                        let mut final_entry = done_entry.clone();
+                        if let Some(rev_mut) = final_entry.revisions.get_mut(&revision) {
+                            rev_mut.admission_hold_until_unix_ms =
+                                rev_mut.admission_hold_until_unix_ms.max(hold_until);
+                            rev_mut.accepted = rev_mut.accepted.saturating_add(count);
+                        }
+                        Ok(Some(final_entry))
+                    } else {
+                        Ok(None)
+                    }
+                },
+            )?
+            else {
+                return Ok(HandlerStep::RetryCas);
+            };
+
+            if !outcome.finished {
+                return Ok(HandlerStep::Continue);
+            }
+            for (job_id, is_ready) in outcome.created {
+                if !live.iter().any(|(r, _)| r.job_id == job_id) {
+                    live.push((
+                        TrackedReplica {
+                            job_id,
+                            stopping: false,
+                            terminate_delivered: false,
+                        },
+                        Some(is_ready),
+                    ));
+                }
+            }
+            let (starting_after, ready_after, _stopping_after) = count_replica_states(&live);
+            Ok(HandlerStep::Done(admit_ok_response(
+                revision,
+                stored_rev.meta.queue_object_id,
+                ready_after,
+                starting_after,
+                state.admission_valid_ms,
+            )))
+        },
+    )
+}
+
+fn admit_ok_response(
+    revision: u64,
+    queue_object_id: u64,
+    ready_replicas: u32,
+    starting_replicas: u32,
+    admission_valid_ms: u64,
+) -> HttpResponse {
+    let valid_for_ms = if ready_replicas > 0 {
+        admission_valid_ms
+    } else {
+        0
+    };
+    let mut resp = JsonObject::new();
+    resp.insert("revision".into(), JsonValue::from(revision));
+    resp.insert("queue_object_id".into(), JsonValue::from(queue_object_id));
+    resp.insert("ready_replicas".into(), JsonValue::from(ready_replicas));
+    resp.insert(
+        "starting_replicas".into(),
+        JsonValue::from(starting_replicas),
+    );
+    resp.insert("valid_for_ms".into(), JsonValue::from(valid_for_ms));
     HttpResponse::json(200, "OK", &JsonValue::Object(resp))
 }
 
@@ -2912,6 +3135,8 @@ fn handle_get_function_status(
         item.insert("starting".into(), JsonValue::from(starting));
         item.insert("ready".into(), JsonValue::from(ready));
         item.insert("stopping".into(), JsonValue::from(stopping));
+        item.insert("accepted".into(), JsonValue::from(rev.accepted));
+        item.insert("rejected".into(), JsonValue::from(rev.rejected));
         match state
             .functions
             .get_last_sample(tenant_id, name, rev.meta.revision)
@@ -4137,6 +4362,9 @@ mod tests {
             attach_ticket_issuer: None,
             attach_ticket_ttl_ms: rvisor_protocol::DEFAULT_ATTACH_TICKET_TTL_MS,
             attach_ticket_edge_addr: None,
+            admission_hold: ADMISSION_HOLD,
+            admission_valid_ms: ADMISSION_VALID,
+            clock: None,
         })
     }
 
@@ -4182,6 +4410,9 @@ mod tests {
             },
             desired_replicas: desired,
             next_replica_slot: 1,
+            admission_hold_until_unix_ms: 0,
+            accepted: 0,
+            rejected: 0,
             replicas: Vec::new(),
             pending_slots: vec![0],
         };

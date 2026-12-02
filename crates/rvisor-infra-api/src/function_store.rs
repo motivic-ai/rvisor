@@ -4,7 +4,7 @@
 //! compare-and-set one over raw bytes) with an in-memory default ([`MemoryFunctionBacking`])
 //! and typed errors for store unavailability and lost compare-and-set races.
 //!
-//! ## Binary Entry Layout (version 1)
+//! ## Binary Entry Layout (version 2)
 //!
 //! Every stored value in the `functions` dict encodes one `FunctionPoolEntry` in canonical
 //! little-endian binary format with explicit lengths, bounded counts, and no trailing bytes.
@@ -38,7 +38,7 @@
 //! Offset / Field                  Type / Format
 //! ------------------------------------------------------------------------
 //! magic                           [u8; 4] = b"RVFN"
-//! version                         u16 LE  = 1
+//! version                         u16 LE  = 2
 //! generation                      u64 LE  (>= 1)
 //! slot_seed                       [u8; 16]
 //! highest_revision                u64 LE  (>= 1)
@@ -77,6 +77,9 @@
 //!   created_at_unix_ms            u64 LE
 //!   desired_replicas              u32 LE
 //!   next_replica_slot             u64 LE
+//!   admission_hold_until_unix_ms  u64 LE
+//!   accepted                      u64 LE
+//!   rejected                      u64 LE
 //!   replica_count                 u32 LE  (<= MAX_ENCODED_REPLICAS_PER_REVISION)
 //!   for each tracked replica:
 //!     job_id.shard                u16 LE
@@ -134,7 +137,7 @@ const DICT_GET_RESPONSE_PER_ENTRY_OVERHEAD: usize = 1 + 8 + 4;
 /// Magic header for encoded function pool entries.
 pub(crate) const FUNCTION_ENTRY_MAGIC: [u8; 4] = *b"RVFN";
 /// Current (and only accepted) binary encoding version.
-pub(crate) const FUNCTION_ENTRY_VERSION: u16 = 1;
+pub(crate) const FUNCTION_ENTRY_VERSION: u16 = 2;
 /// Maximum byte length of an encoded optional string (`image` or `spec_digest`).
 pub(crate) const MAX_ENCODED_STRING_LEN: usize = 4096;
 /// Maximum number of tracked replicas (and pending slots) encoded per retained revision.
@@ -167,6 +170,7 @@ const ENCODED_REVISION_MAX_BYTES: usize = 8
     + 8
     + 4
     + 8
+    + 8 * 3
     + 4
     + MAX_ENCODED_REPLICAS_PER_REVISION * ENCODED_REPLICA_BYTES
     + 4
@@ -270,7 +274,7 @@ fn write_opt_str(
     }
 }
 
-/// Encode a [`FunctionPoolEntry`] into its canonical version-1 binary representation.
+/// Encode a [`FunctionPoolEntry`] into its canonical version-2 binary representation.
 pub(crate) fn encode_entry(entry: &FunctionPoolEntry) -> Result<Vec<u8>, EntryCodecError> {
     if entry.generation == 0 {
         return Err(EntryCodecError("`generation` must be >= 1".to_owned()));
@@ -360,6 +364,9 @@ pub(crate) fn encode_entry(entry: &FunctionPoolEntry) -> Result<Vec<u8>, EntryCo
         out.extend_from_slice(&rev.meta.created_at_unix_ms.to_le_bytes());
         out.extend_from_slice(&rev.desired_replicas.to_le_bytes());
         out.extend_from_slice(&rev.next_replica_slot.to_le_bytes());
+        out.extend_from_slice(&rev.admission_hold_until_unix_ms.to_le_bytes());
+        out.extend_from_slice(&rev.accepted.to_le_bytes());
+        out.extend_from_slice(&rev.rejected.to_le_bytes());
         out.extend_from_slice(&(rev.replicas.len() as u32).to_le_bytes());
         for rep in &rev.replicas {
             if rep.terminate_delivered && !rep.stopping {
@@ -483,7 +490,7 @@ impl<'a> Reader<'a> {
     }
 }
 
-/// Strictly decode one version-1 binary [`FunctionPoolEntry`], rejecting unknown versions,
+/// Strictly decode one version-2 binary [`FunctionPoolEntry`], rejecting unknown versions,
 /// truncation, out-of-bounds counts, invalid invariants, and trailing bytes.
 pub(crate) fn decode_entry(bytes: &[u8]) -> Result<FunctionPoolEntry, EntryCodecError> {
     if bytes.len() > MAX_ENCODED_ENTRY_BYTES {
@@ -630,6 +637,9 @@ pub(crate) fn decode_entry(bytes: &[u8]) -> Result<FunctionPoolEntry, EntryCodec
         let rev_created_at = r.read_u64()?;
         let desired_replicas = r.read_u32()?;
         let next_replica_slot = r.read_u64()?;
+        let admission_hold_until_unix_ms = r.read_u64()?;
+        let accepted = r.read_u64()?;
+        let rejected = r.read_u64()?;
         let replica_count = r.read_u32()? as usize;
         if replica_count > MAX_ENCODED_REPLICAS_PER_REVISION {
             return Err(EntryCodecError(format!(
@@ -716,6 +726,9 @@ pub(crate) fn decode_entry(bytes: &[u8]) -> Result<FunctionPoolEntry, EntryCodec
                 pending_slots,
                 desired_replicas,
                 next_replica_slot,
+                admission_hold_until_unix_ms,
+                accepted,
+                rejected,
             },
         );
     }
@@ -1325,6 +1338,9 @@ mod tests {
             pending_slots: vec![3, 4],
             desired_replicas: 0,
             next_replica_slot: 5,
+            admission_hold_until_unix_ms: 1_700_000_030_000,
+            accepted: 12,
+            rejected: 3,
         };
         let rev2 = StoredRevision {
             meta: FunctionRevision {
@@ -1345,6 +1361,9 @@ mod tests {
             pending_slots: vec![0],
             desired_replicas: 3,
             next_replica_slot: 2,
+            admission_hold_until_unix_ms: 1_700_000_040_000,
+            accepted: 99,
+            rejected: 7,
         };
         FunctionPoolEntry {
             generation: 7,
@@ -1408,8 +1427,8 @@ mod tests {
         bad_magic[0] = b'X';
         assert!(decode_entry(&bad_magic).is_err());
 
-        // Unsupported versions (0 and 2).
-        for bad_ver in [0u16, 2u16, u16::MAX] {
+        // Unsupported versions (0, 1, and 3).
+        for bad_ver in [0u16, 1u16, 3u16, u16::MAX] {
             let mut v = bytes.clone();
             v[4..6].copy_from_slice(&bad_ver.to_le_bytes());
             assert!(decode_entry(&v).is_err(), "version {bad_ver} must fail");
@@ -1768,6 +1787,9 @@ mod tests {
                         },
                         desired_replicas: MAX_ENCODED_REPLICAS_PER_REVISION as u32,
                         next_replica_slot: MAX_ENCODED_REPLICAS_PER_REVISION as u64,
+                        admission_hold_until_unix_ms: 1_700_000_030_000 + r,
+                        accepted: 100 + r,
+                        rejected: r,
                         replicas: max_replicas.clone(),
                         pending_slots: max_pending.clone(),
                     },
