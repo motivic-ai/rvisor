@@ -1117,47 +1117,6 @@ fn send_error_response(
     )
 }
 
-#[cfg(unix)]
-struct ShutdownSignalGuard {
-    ids: Vec<signal_hook::SigId>,
-}
-
-#[cfg(unix)]
-impl ShutdownSignalGuard {
-    fn install(stop: &Arc<AtomicBool>) -> Result<Self, PagerError> {
-        use signal_hook::consts::{SIGINT, SIGTERM};
-        let mut guard = Self {
-            ids: Vec::with_capacity(4),
-        };
-        for sig in [SIGTERM, SIGINT] {
-            let cond_id =
-                signal_hook::flag::register_conditional_shutdown(sig, 1, Arc::clone(stop))
-                    .map_err(|e| {
-                        PagerError::InvalidConfig(format!(
-                            "failed to install signal handler for signal {sig}: {e}"
-                        ))
-                    })?;
-            guard.ids.push(cond_id);
-            let flag_id = signal_hook::flag::register(sig, Arc::clone(stop)).map_err(|e| {
-                PagerError::InvalidConfig(format!(
-                    "failed to install signal handler for signal {sig}: {e}"
-                ))
-            })?;
-            guard.ids.push(flag_id);
-        }
-        Ok(guard)
-    }
-}
-
-#[cfg(unix)]
-impl Drop for ShutdownSignalGuard {
-    fn drop(&mut self) {
-        for id in self.ids.drain(..) {
-            signal_hook::low_level::unregister(id);
-        }
-    }
-}
-
 /// CLI / worker-personality entry point (`rvisor-worker --personality pager` and
 /// `rvisor-worker-pager` binary).
 pub fn run_pager_main(args: &[String]) -> Result<(), PagerError> {
@@ -1541,11 +1500,6 @@ pub fn run_pager_main(args: &[String]) -> Result<(), PagerError> {
     if let Some(backend) = volume_backend {
         daemon.set_volume_relay(backend);
     }
-
-    let stop_flag = Arc::new(AtomicBool::new(false));
-    #[cfg(unix)]
-    let _shutdown_signals = ShutdownSignalGuard::install(&stop_flag)?;
-
     if hold_sandbox_socket && let Some(sock) = socket_path.take() {
         daemon.hold_unix(sock, addr_file.clone())?;
     }
@@ -1579,10 +1533,7 @@ pub fn run_pager_main(args: &[String]) -> Result<(), PagerError> {
 
     if let Some(ms) = exit_after_ms {
         let deadline = Instant::now() + Duration::from_millis(ms);
-        while Instant::now() < deadline
-            && !daemon.shared.shutdown.load(Ordering::Acquire)
-            && !stop_flag.load(Ordering::Acquire)
-        {
+        while Instant::now() < deadline {
             let remaining = deadline.saturating_duration_since(Instant::now());
             thread::sleep(remaining.min(Duration::from_millis(20)));
         }
@@ -1591,21 +1542,15 @@ pub fn run_pager_main(args: &[String]) -> Result<(), PagerError> {
         let stdin = std::io::stdin();
         loop {
             match stdin.lock().read(&mut buf) {
-                Err(e) if e.kind() == ErrorKind::Interrupted => {
-                    if stop_flag.load(Ordering::Acquire) {
-                        break;
-                    }
-                    continue;
-                }
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
                 Ok(0) | Err(_) => break,
                 Ok(_) => {}
             }
         }
     } else {
         // Stay alive until terminated by parent/supervisor even when spawned with Stdio::null().
-        while !daemon.shared.shutdown.load(Ordering::Acquire) && !stop_flag.load(Ordering::Acquire)
-        {
-            thread::sleep(Duration::from_millis(25));
+        while !daemon.shared.shutdown.load(Ordering::Acquire) {
+            thread::sleep(Duration::from_millis(250));
         }
     }
 
