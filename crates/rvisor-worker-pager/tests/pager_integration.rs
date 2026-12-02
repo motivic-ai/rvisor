@@ -7,7 +7,7 @@ use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Barrier, Mutex, mpsc};
+use std::sync::{Arc, Barrier, Mutex, RwLock, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -22,10 +22,9 @@ use rvisor_ring::{
 };
 use rvisor_worker_pager::{
     ExternalRangeStoreFetcher, PAGER_CLIENT_SPIN_BUDGET, PAGER_PROTO_VERSION, PagerBlobStore,
-    PagerCache, PagerCacheBlobStore, PagerClient, PagerConfig, PagerDaemon, PagerError,
-    PrefetchRange, SandboxRegistration, VerifyMode, VolumeRelayBackend, WorkingSetList,
-    WorkingSetRecorder, apply_working_set_prefetch, default_pager_ring_config, file_charge,
-    run_pager_main,
+    PagerCacheBlobStore, PagerClient, PagerConfig, PagerDaemon, PagerError, PrefetchRange,
+    SandboxRegistration, VerifyMode, VolumeRelayBackend, WorkingSetList, WorkingSetRecorder,
+    apply_working_set_prefetch, default_pager_ring_config, file_charge, run_pager_main,
 };
 
 // ---------------------------------------------------------------------------
@@ -57,6 +56,11 @@ impl Drop for TempDir {
         let _ = fs::remove_dir_all(&self.path);
     }
 }
+
+/// A child that another test spawns holds copies of this process's descriptors until it execs, and
+/// with them the shared lock on a blob file a test has just closed, so an eviction leaves that blob.
+/// A spawn takes this for writing; a test that asserts an eviction holds it for reading throughout.
+static SPAWN_LOCK: RwLock<()> = RwLock::new(());
 
 fn deterministic_bytes(len: usize, seed: u8) -> Vec<u8> {
     let mut out = vec![0u8; len];
@@ -459,6 +463,7 @@ fn demo_3_working_set_record_envelope_and_cold_prefetch() {
 
 #[test]
 fn demo_4_restart_presence_recovery_pin_redeclare_and_budget_eviction() {
+    let _no_spawn = SPAWN_LOCK.read().unwrap_or_else(|e| e.into_inner());
     let tmp = TempDir::new("demo4");
     let store_dir = tmp.path().join("store");
     let cache_dir = tmp.path().join("cache");
@@ -633,7 +638,7 @@ fn demo_4_restart_presence_recovery_pin_redeclare_and_budget_eviction() {
     // Sandbox A drops its b1 descriptors -> b1 (512 KiB, LRU) is evicted on the next eviction
     // pass, leaving b4 (256 KiB) <= 512 KiB!
     drop((res_a1_before, res_a1_u0_after, res_a1_u1_after));
-    evict_until(daemon2.cache(), || !daemon2.cache().contains_blob(&b1));
+    daemon2.cache().evict_to_budget();
     assert!(!daemon2.cache().contains_blob(&b1));
     assert!(daemon2.cache().contains_blob(&b4));
     assert_eq!(daemon2.cache_stats().accounted_bytes, 256 * 1024);
@@ -653,19 +658,6 @@ fn demo_4_restart_presence_recovery_pin_redeclare_and_budget_eviction() {
     assert_eq!(reboot_stats.accounted_bytes, 0);
 }
 
-/// Evict until `settled` holds. A child that another test has forked keeps copies of this
-/// process's descriptors until it execs, and a blob whose file is open anywhere is not evicted.
-fn evict_until(cache: &PagerCache, settled: impl Fn() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        cache.evict_to_budget();
-        if settled() || Instant::now() >= deadline {
-            return;
-        }
-        thread::sleep(Duration::from_millis(5));
-    }
-}
-
 fn budget_cfg(cache_dir: &Path, max_cache_bytes: u64) -> PagerConfig {
     let mut cfg = PagerConfig::new(cache_dir);
     cfg.max_cache_bytes = max_cache_bytes;
@@ -676,6 +668,7 @@ fn budget_cfg(cache_dir: &Path, max_cache_bytes: u64) -> PagerConfig {
 
 #[test]
 fn held_blobs_may_exceed_budget_until_their_descriptors_close() {
+    let _no_spawn = SPAWN_LOCK.read().unwrap_or_else(|e| e.into_inner());
     let tmp = TempDir::new("held-over-budget");
     let store: Arc<dyn PagerBlobStore> = Arc::new(MemoryStore::new());
     let blobs: Vec<BlobId> = (0..3)
@@ -713,14 +706,14 @@ fn held_blobs_may_exceed_budget_until_their_descriptors_close() {
 
     let last = held.pop().unwrap();
     drop(held);
-    evict_until(cache, || cache.stats().accounted_bytes <= budget);
+    cache.evict_to_budget();
     let s = cache.stats();
     assert_eq!(s.accounted_bytes, budget);
     assert_eq!((s.held_blobs, s.held_bytes), (0, 0));
     assert!(cache.contains_blob(&blobs[2]));
 
     drop(last);
-    evict_until(cache, || cache.stats().accounted_bytes <= budget);
+    cache.evict_to_budget();
     assert!(cache.stats().accounted_bytes <= budget);
 }
 
@@ -951,6 +944,7 @@ fn a_job_charge_outlives_its_session_and_ends_with_its_registration() {
 
 #[test]
 fn a_cache_file_is_charged_once_and_its_successor_again() {
+    let _no_spawn = SPAWN_LOCK.read().unwrap_or_else(|e| e.into_inner());
     let tmp = TempDir::new("job-bound-refetch");
     let cache_dir = tmp.path().join("cache");
     let store: Arc<dyn PagerBlobStore> = Arc::new(MemoryStore::new());
@@ -1033,6 +1027,7 @@ fn tiny_blobs_cost_a_fetch_unit_each() {
 
 #[test]
 fn flock_facts_the_pager_relies_on() {
+    let _no_spawn = SPAWN_LOCK.read().unwrap_or_else(|e| e.into_inner());
     let tmp = TempDir::new("flock-facts");
     let path = tmp.path().join("f");
     fs::write(&path, b"x").unwrap();
@@ -1079,6 +1074,7 @@ fn flock_facts_the_pager_relies_on() {
 
 #[test]
 fn a_job_locking_its_descriptor_stalls_no_other_job() {
+    let _no_spawn = SPAWN_LOCK.read().unwrap_or_else(|e| e.into_inner());
     let tmp = TempDir::new("flock-ex");
     let store: Arc<dyn PagerBlobStore> = Arc::new(MemoryStore::new());
     let blob = half_mib_blobs(store.as_ref(), 1, 0x60)[0];
@@ -1133,7 +1129,7 @@ fn a_job_locking_its_descriptor_stalls_no_other_job() {
     }
     drop((files, v));
     daemon.unregister_sandbox(victim);
-    evict_until(daemon.cache(), || !daemon.cache().contains_blob(&blob));
+    daemon.cache().evict_to_budget();
     assert!(!daemon.cache().contains_blob(&blob));
 }
 
@@ -1167,6 +1163,7 @@ struct LeaseHolder {
 
 impl LeaseHolder {
     fn spawn(file: File, args: &[&str]) -> (Self, String) {
+        let spawning = SPAWN_LOCK.write().unwrap_or_else(|e| e.into_inner());
         let mut child = Command::new("python3")
             .args(["-I", "-c", LEASE_HOLDER])
             .args(args)
@@ -1175,6 +1172,7 @@ impl LeaseHolder {
             .stderr(Stdio::piped())
             .spawn()
             .expect("spawn python3");
+        drop(spawning);
         let mut line = String::new();
         BufReader::new(child.stderr.take().unwrap())
             .read_line(&mut line)
