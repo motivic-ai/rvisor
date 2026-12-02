@@ -1721,6 +1721,9 @@ class DashboardLoadTests(unittest.TestCase):
             self.assertEqual(_dashboard_threads(), [])
 
     def test_in_doubt_cleanup_records_last_failure(self) -> None:
+        digit_limit = sys.get_int_max_str_digits()
+        sys.set_int_max_str_digits(4300)
+        self.addCleanup(sys.set_int_max_str_digits, digit_limit)
         for route, resolve_failures, terminate_failures, status, code in (
             ("terminate", [], ["503"] * 3, 503, "log_unavailable"),
             ("resolve", ["401", "401", "503"], [], 503, "log_unavailable"),
@@ -1753,6 +1756,63 @@ class DashboardLoadTests(unittest.TestCase):
                 self.assertEqual(sample["message"], "" if status == 202 else "log temporarily unavailable")
                 rendered = report_mod.format_report(report_mod.summarize_file(out))
                 self.assertRegex(rendered, rf"cleanup\s+{route}\s+http_{status}\s+{re.escape(code)}")
+
+    def test_run_closes_and_keeps_its_error_when_cleanup_or_a_close_fails(self) -> None:
+        client_cls = load_mod._import_rvisor()[0]
+        client_init, client_close = client_cls.__init__, client_cls.close
+        writer_close = load_mod._JsonlWriter.close
+
+        def full_disk(writer: Any) -> None:
+            writer_close(writer)
+            raise OSError("disk full")
+
+        for cleanup_fails, close_fails, create_failures, expected in (
+            (True, False, [], "LookupError('cleanup')"),
+            (False, True, ["drop_after_commit", "401", "503", "503", "503"], "401"),
+            (False, True, [], "OSError('disk full')"),
+        ):
+            state = _FakeApiState(api_key="k", create_failures=create_failures)
+            handlers = {sig: signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM)}
+            with (
+                self.subTest(expected=expected),
+                _FakeApiServer(state) as srv,
+                tempfile.TemporaryDirectory() as tmp,
+                mock.patch.object(client_cls, "__init__", autospec=True, side_effect=client_init) as opened,
+                mock.patch.object(client_cls, "close", autospec=True, side_effect=client_close) as closed,
+                mock.patch.object(
+                    load_mod._JsonlWriter,
+                    "close",
+                    autospec=True,
+                    side_effect=full_disk if close_fails else writer_close,
+                ) as written,
+                mock.patch.object(
+                    load_mod.LifecycleTracker,
+                    "unterminated_ids",
+                    autospec=True,
+                    side_effect=LookupError("cleanup") if cleanup_fails else load_mod.LifecycleTracker.unterminated_ids,
+                ),
+                mock.patch("sys.stderr", new_callable=io.StringIO) as stderr,
+            ):
+                cfg = load_mod.LoadConfig(
+                    out=str(Path(tmp) / "run.jsonl"), resources=1, viewers=0, seed_concurrency=1, duration=0.2
+                )
+                with self.assertRaises(Exception) as ctx:
+                    load_mod.run_load(cfg, api_url=srv.url, api_key="k", install_signal_handlers=True)
+                if expected == "401":
+                    self.assertEqual(getattr(ctx.exception, "status", None), 401)
+                    self.assertIn("close failed: OSError('disk full')", stderr.getvalue())
+                else:
+                    self.assertEqual(repr(ctx.exception), expected)
+                leaked = [
+                    call.args[0]
+                    for call in opened.call_args_list
+                    if mock.call(call.args[0]) not in closed.call_args_list
+                ]
+                for client in leaked:
+                    client_close(client)
+                self.assertEqual(leaked, [])
+                self.assertEqual(written.call_count, 1)
+                self.assertEqual({sig: signal.getsignal(sig) for sig in handlers}, handlers)
 
     def test_churn_401_counts_in_auth_errors(self) -> None:
         for op_kind in ("create", "terminate"):
@@ -3397,6 +3457,10 @@ class DashboardLoadTests(unittest.TestCase):
 
         # 1b. Short-key floor, scheme-before-key ordering, and exact vs substring code filtering.
         self.assertEqual(load_mod._filter_message("Bad raft socket", "B"), "Bad raft socket")
+        self.assertEqual(
+            load_mod._parse_http_error(b'{"error":{"code":"bad","message":"lone \\ud800 surrogate"}}'),
+            ("bad", "lone ? surrogate"),
+        )
         one_char_bearer = load_mod._filter_message("Authorization: Bearer supersecret", "B")
         self.assertEqual(one_char_bearer, "Authorization: Bearer [redacted]")
         self.assertNotIn("supersecret", one_char_bearer)

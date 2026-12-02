@@ -139,7 +139,7 @@ def _filter_message(
     cleaned = _AUTH_SCHEME_RE.sub(rf"\1 {_REDACTED}", text)
     if api_key and len(api_key) >= _MIN_KEY_REDACT_LEN:
         cleaned = cleaned.replace(api_key, _REDACTED)
-    cleaned = _CTRL_RE.sub(" ", cleaned)
+    cleaned = _CTRL_RE.sub(" ", cleaned).encode("utf-8", "replace").decode("utf-8")
     if len(cleaned) > max_chars:
         cut = max_chars
         start = max(0, max_chars - len(_REDACTED) + 1)
@@ -487,7 +487,6 @@ class _JsonlWriter:
 
     def close(self) -> None:
         with self._lock:
-            self._fh.flush()
             self._fh.close()
 
 
@@ -2468,17 +2467,18 @@ def run_load(
                 complete["error"] = run_error
                 writer.write(complete)
             finally:
-                try:
-                    writer.close()
-                finally:
+                close_error: Exception | None = None
+                for close in (writer.close, client.close, stop_event.close):
                     try:
-                        client.close()
-                    finally:
-                        try:
-                            stop_event.close()
-                        finally:
-                            for sig, prev in prev_signals.items():
-                                signal.signal(sig, prev)
+                        close()
+                    except Exception as exc:
+                        close_error = close_error or exc
+                for sig, prev in prev_signals.items():
+                    signal.signal(sig, prev)
+                if close_error is not None:
+                    if sys.exc_info()[1] is None:
+                        raise close_error
+                    print(f"dashboard_load: close failed: {close_error!r}", file=sys.stderr)
 
     return complete
 
