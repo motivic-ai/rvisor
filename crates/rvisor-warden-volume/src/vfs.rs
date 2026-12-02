@@ -74,9 +74,19 @@ pub const VOLUME_FILE_KIND: FsFileKind = FsFileKind(FsFileKind::CUSTOM_BASE + 20
 /// Default filesystem type label reported for mounted [`VolumeFs`] instances.
 pub const DEFAULT_VOLUME_FS_TYPE: &str = "rvisor-volume";
 
-/// Local VFS inode counter floor so locally allocated VFS inode numbers (`open(O_CREAT)`,
-/// `mkdir`, `symlink`) never collide with volume-assigned [`InodeId`]s.
+/// Local VFS inode counter floor so locally allocated VFS inode numbers (currently
+/// local-only `symlink` entries; `open(O_CREAT)` and `mkdir` receive their volume-assigned
+/// [`InodeId`] via `create_entry_in_backing`) never collide with volume-assigned [`InodeId`]s.
 const LOCAL_INO_BASE: u64 = 1u64 << 62;
+
+/// Hard cap on [`InodeMapState::pending_lookups`].
+///
+/// In normal `VolumeFs` operation, `Filesystem::lookup_child_pinned` always pairs
+/// `lookup_with_thread` with `on_lookup_complete` (and `on_inode_materialized` when
+/// accepted), so the map only holds concurrently in-flight lookups. This cap bounds
+/// memory even if a caller never invokes `on_lookup_complete` or `on_inode_materialized`
+/// for a discarded lookup on an inode that has no live handle.
+const MAX_PENDING_LOOKUPS: usize = 1024;
 
 /// Bit shift placing the 24-bit `mount_id` into `InodeMeta::backend_id`.
 const MOUNT_ID_SHIFT: u32 = 40;
@@ -524,12 +534,34 @@ impl VolumeFsConfig {
 #[derive(Clone, Debug)]
 struct CachedEntryMeta {
     /// Currently registered live VFS `Handle<Inode>` owning this `entry_meta` slot
-    /// (`None` while a cold `lookup_with_thread` is in flight before `on_inode_materialized`).
+    /// (`None` only between `create_entry_in_backing` and `on_entry_created`, or if
+    /// `on_entry_renamed` cannot uniquely identify a live owner).
     inode: Option<Handle<Inode>>,
     vol_ino: InodeId,
     parent_vol_ino: InodeId,
     name: String,
     attr: InodeAttr,
+}
+
+#[derive(Clone, Debug)]
+struct PendingLookup {
+    parent_vol_ino: InodeId,
+    name: String,
+    attr: InodeAttr,
+    backend_id: u64,
+    /// Monotonic insertion sequence used for oldest-first eviction at `MAX_PENDING_LOOKUPS`.
+    seq: u64,
+    /// Number of `lookup_with_thread` calls for this `vol_ino` not yet paired with
+    /// `on_lookup_complete`.
+    in_flight: u32,
+    /// Newly allocated `Handle<Inode>`s accepted by `register_or_get_inode` that have not
+    /// yet reached `on_inode_materialized` (or failed in `insert_new_dentry_locked` and
+    /// been freed via `on_inode_free_with_thread`).
+    materializing: Vec<Handle<Inode>>,
+    /// Most recent `Handle<Inode>` accepted under `parent_guard` by
+    /// `register_or_get_inode`, preventing a slower earlier materialization from stealing
+    /// `entry_meta` ownership back from a newer one.
+    latest_candidate: Option<Handle<Inode>>,
 }
 
 type PendingRenameKey = (u64, Vec<u8>, u64, Vec<u8>);
@@ -553,6 +585,12 @@ struct InodeMapState {
     live_vol_inodes: HashMap<InodeId, HashSet<Handle<Inode>>>,
     /// Cached parent + name + last observed attributes per VFS `ino` (for `revalidate`).
     entry_meta: HashMap<u64, CachedEntryMeta>,
+    /// Staged lookup results keyed by volume `InodeId`, written by `lookup_with_thread`
+    /// and promoted into `entry_meta` / `vfs_to_vol` / `vol_to_vfs` / backend maps by
+    /// `on_inode_materialized`.
+    pending_lookups: HashMap<InodeId, PendingLookup>,
+    /// Monotonic sequence counter for `PendingLookup::seq`.
+    next_pending_lookup_seq: u64,
     /// Local-only symlinks (until volume wire protocol adds a `Symlink` RPC).
     local_symlinks: HashSet<u64>,
     /// Maps `(parent_vfs_ino, name)` -> symlink `vfs_ino` so lock-free `remove_entry_in_backing`
@@ -568,6 +606,61 @@ struct InodeMapState {
 }
 
 impl InodeMapState {
+    fn stage_pending_lookup(
+        &mut self,
+        parent_vol_ino: InodeId,
+        name: String,
+        attr: InodeAttr,
+        backend_id: u64,
+    ) {
+        let vol_ino = attr.inode;
+        self.next_pending_lookup_seq = self.next_pending_lookup_seq.wrapping_add(1);
+        let seq = self.next_pending_lookup_seq;
+
+        if let Some(existing) = self.pending_lookups.get_mut(&vol_ino) {
+            existing.parent_vol_ino = parent_vol_ino;
+            existing.name = name;
+            existing.attr = attr;
+            existing.backend_id = backend_id;
+            existing.seq = seq;
+            existing.in_flight = existing.in_flight.saturating_add(1);
+            return;
+        }
+
+        if self.pending_lookups.len() >= MAX_PENDING_LOOKUPS {
+            // Prefer evicting the oldest entry with no active materialization; fall back
+            // to the oldest entry overall if every entry is materializing.
+            let victim = self
+                .pending_lookups
+                .iter()
+                .filter(|(_, p)| p.materializing.is_empty())
+                .min_by_key(|(_, p)| p.seq)
+                .map(|(&k, _)| k)
+                .or_else(|| {
+                    self.pending_lookups
+                        .iter()
+                        .min_by_key(|(_, p)| p.seq)
+                        .map(|(&k, _)| k)
+                });
+            if let Some(k) = victim {
+                self.pending_lookups.remove(&k);
+            }
+        }
+
+        self.pending_lookups.insert(
+            vol_ino,
+            PendingLookup {
+                parent_vol_ino,
+                name,
+                attr,
+                backend_id,
+                seq,
+                in_flight: 1,
+                materializing: Vec::new(),
+                latest_candidate: None,
+            },
+        );
+    }
     fn link_vfs_to_vol(&mut self, vfs_ino: u64, vol_ino: InodeId) {
         if let Some(prev_vol) = self.vfs_to_vol.insert(vfs_ino, vol_ino)
             && prev_vol != vol_ino
@@ -614,6 +707,9 @@ impl InodeMapState {
     }
 }
 
+#[cfg(test)]
+type OnLookupCompleteHook = Arc<dyn Fn(u64) + Send + Sync>;
+
 struct VolumeFsState {
     mount_id: u32,
     config: VolumeFsConfig,
@@ -626,6 +722,8 @@ struct VolumeFsState {
     /// `SharedVolumeMount::cache`.
     inode_io_locks: Mutex<HashMap<InodeId, Arc<Mutex<()>>>>,
     last_error: Mutex<Option<VolumeClientError>>,
+    #[cfg(test)]
+    on_lookup_complete_hook: Mutex<Option<OnLookupCompleteHook>>,
 }
 
 impl VolumeFsState {
@@ -640,6 +738,8 @@ impl VolumeFsState {
             table: RwLock::new(table),
             inode_io_locks: Mutex::new(HashMap::new()),
             last_error: Mutex::new(None),
+            #[cfg(test)]
+            on_lookup_complete_hook: Mutex::new(None),
         }
     }
 
@@ -707,7 +807,14 @@ impl VolumeFsState {
 
     fn resolve_backend_id(&self, backend_id: u64) -> Option<InodeId> {
         let guard = self.table.read().unwrap_or_else(|e| e.into_inner());
-        guard.backend_to_vol.get(&backend_id).copied()
+        if let Some(&vol_ino) = guard.backend_to_vol.get(&backend_id) {
+            return Some(vol_ino);
+        }
+        guard
+            .pending_lookups
+            .values()
+            .find(|p| p.backend_id == backend_id)
+            .map(|p| p.attr.inode)
     }
 
     fn record_error(&self, err: VolumeClientError) {
@@ -1122,8 +1229,8 @@ impl FileOps for VolumeFsRegistry {
                 .map_err(volume_err_to_errno)?
         };
         let mut st = attr_to_stat(dev, &attr);
-        // Match the VFS `InodeMeta::ino` so `stat(path).ino == fstat(fd).ino` holds for
-        // locally-created files (`LOCAL_INO_BASE + k`) as well as looked-up files.
+        // Match the VFS `InodeMeta::ino` so `stat(path).ino == fstat(fd).ino` agrees with
+        // the VFS inode metadata (volume regular files carry their volume-assigned `InodeId`).
         if let Some(fs) = ctx.fs
             && let Ok(vfs_st) = fs.stat_inode(ctx.inode)
         {
@@ -1220,31 +1327,32 @@ impl FsBacking for VolumeFsBacking {
             Err(e) => return Err(volume_err_to_errno(e)),
         };
 
-        let backend_id = if attr.kind == VolFileKind::Regular {
-            self.state.get_or_alloc_backend_id(attr.inode)
-        } else {
-            0
-        };
-
-        {
+        let backend_id = {
             let mut guard = self.state.table.write().unwrap_or_else(|e| e.into_inner());
-            guard.link_vfs_to_vol(attr.inode, attr.inode);
-            let preserved_inode = guard
-                .entry_meta
-                .get(&attr.inode)
-                .filter(|prev| prev.vol_ino == attr.inode)
-                .and_then(|prev| prev.inode);
-            guard.entry_meta.insert(
-                attr.inode,
-                CachedEntryMeta {
-                    inode: preserved_inode,
-                    vol_ino: attr.inode,
-                    parent_vol_ino,
-                    name: name_str.to_owned(),
-                    attr: attr.clone(),
-                },
+            let backend_id = if attr.kind == VolFileKind::Regular {
+                guard
+                    .vol_to_backend
+                    .get(&attr.inode)
+                    .copied()
+                    .or_else(|| {
+                        guard
+                            .pending_lookups
+                            .get(&attr.inode)
+                            .map(|p| p.backend_id)
+                            .filter(|&bid| bid != 0)
+                    })
+                    .unwrap_or_else(|| self.state.alloc_pending_backend_id())
+            } else {
+                0
+            };
+            guard.stage_pending_lookup(
+                parent_vol_ino,
+                name_str.to_owned(),
+                attr.clone(),
+                backend_id,
             );
-        }
+            backend_id
+        };
 
         let entry = BackingEntry {
             ino: attr.inode,
@@ -1271,8 +1379,104 @@ impl FsBacking for VolumeFsBacking {
         Ok(Some((entry, extra)))
     }
 
+    fn register_or_get_inode(
+        &self,
+        _pin: &rvisor_kernel_table::OnlinePin<'_>,
+        _fs: &Filesystem,
+        ino: u64,
+        candidate: Handle<Inode>,
+    ) -> Option<Handle<Inode>> {
+        if candidate.is_valid() {
+            let mut guard = self.state.table.write().unwrap_or_else(|e| e.into_inner());
+            if let Some(pending) = guard.pending_lookups.get_mut(&ino) {
+                if !pending.materializing.contains(&candidate) {
+                    pending.materializing.push(candidate);
+                }
+                pending.latest_candidate = Some(candidate);
+            }
+        }
+        None
+    }
+
+    fn on_lookup_complete(&self, _thread: &RegisteredThread, ino: u64, _file_kind: FsFileKind) {
+        {
+            let mut guard = self.state.table.write().unwrap_or_else(|e| e.into_inner());
+            if let Some(pending) = guard.pending_lookups.get_mut(&ino) {
+                pending.in_flight = pending.in_flight.saturating_sub(1);
+                if pending.in_flight == 0 && pending.materializing.is_empty() {
+                    guard.pending_lookups.remove(&ino);
+                }
+            }
+        }
+        #[cfg(test)]
+        {
+            let hook = self
+                .state
+                .on_lookup_complete_hook
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            if let Some(hook) = hook {
+                hook(ino);
+            }
+        }
+    }
+
     fn on_inode_materialized(&self, ino: u64, inode: Handle<Inode>) {
         let mut guard = self.state.table.write().unwrap_or_else(|e| e.into_inner());
+        let commit = if let Some(pending) = guard.pending_lookups.get_mut(&ino) {
+            let was_registered =
+                if let Some(pos) = pending.materializing.iter().position(|&h| h == inode) {
+                    pending.materializing.remove(pos);
+                    true
+                } else {
+                    false
+                };
+            let data = (
+                pending.parent_vol_ino,
+                pending.name.clone(),
+                pending.attr.clone(),
+                pending.backend_id,
+                pending.latest_candidate,
+            );
+            if !was_registered || (pending.in_flight == 0 && pending.materializing.is_empty()) {
+                guard.pending_lookups.remove(&ino);
+            }
+            Some(data)
+        } else {
+            None
+        };
+
+        if let Some((parent_vol_ino, name, attr, backend_id, latest_candidate)) = commit {
+            let vol_ino = attr.inode;
+            let owned_by_newer = latest_candidate.is_some_and(|latest| {
+                latest != inode
+                    && guard
+                        .entry_meta
+                        .get(&ino)
+                        .is_some_and(|m| m.inode == Some(latest))
+            });
+            if !owned_by_newer {
+                guard.link_vfs_to_vol(ino, vol_ino);
+                if backend_id != 0 {
+                    guard.backend_to_vol.insert(backend_id, vol_ino);
+                    guard.vol_to_backend.insert(vol_ino, backend_id);
+                }
+                guard.entry_meta.insert(
+                    ino,
+                    CachedEntryMeta {
+                        inode: Some(inode),
+                        vol_ino,
+                        parent_vol_ino,
+                        name,
+                        attr,
+                    },
+                );
+            }
+            guard.register_live_inode(vol_ino, inode);
+            return;
+        }
+
         let vol_ino = if let Some(meta) = guard.entry_meta.get_mut(&ino) {
             meta.inode = Some(inode);
             Some(meta.vol_ino)
@@ -1701,10 +1905,15 @@ impl FsBacking for VolumeFsBacking {
             }
             let removed_meta = guard.entry_meta.remove(&child_ino);
             guard.dir_non_empty.remove(&child_ino);
-            removed_meta
+            let vol_ino = removed_meta
                 .map(|m| m.vol_ino)
                 .or_else(|| guard.vfs_to_vol.get(&child_ino).copied())
-                .or_else(|| (child_ino != 0 && child_ino < LOCAL_INO_BASE).then_some(child_ino))
+                .or_else(|| (child_ino != 0 && child_ino < LOCAL_INO_BASE).then_some(child_ino));
+            guard.pending_lookups.remove(&child_ino);
+            if let Some(v_ino) = vol_ino {
+                guard.pending_lookups.remove(&v_ino);
+            }
+            vol_ino
         };
         if let Some(vol_ino) = removed_vol_ino {
             self.state.mount.mark_inode_unlinked(vol_ino);
@@ -1731,14 +1940,21 @@ impl FsBacking for VolumeFsBacking {
                     .remove(&(new_parent_ino, new_name.to_vec()));
                 let removed_meta = guard.entry_meta.remove(&r_ino);
                 guard.dir_non_empty.remove(&r_ino);
-                if !was_local_symlink && r_ino != moved_ino {
+                let r_vol = if !was_local_symlink && r_ino != moved_ino {
                     removed_meta
                         .map(|m| m.vol_ino)
                         .or_else(|| guard.vfs_to_vol.get(&r_ino).copied())
                         .or_else(|| (r_ino != 0 && r_ino < LOCAL_INO_BASE).then_some(r_ino))
                 } else {
                     None
+                };
+                if r_ino != moved_ino {
+                    guard.pending_lookups.remove(&r_ino);
+                    if let Some(v_ino) = r_vol {
+                        guard.pending_lookups.remove(&v_ino);
+                    }
                 }
+                r_vol
             } else {
                 None
             };
@@ -1905,6 +2121,23 @@ impl FsBacking for VolumeFsBacking {
                 && guard.vol_to_backend.get(&mapped_vol) == Some(&backend_id)
             {
                 guard.vol_to_backend.remove(&mapped_vol);
+            }
+
+            // Reclaim a failed materialization handle from `pending_lookups` and drop the
+            // pending entry if the inode is permanently unlinked (`nlink == 0`) or no
+            // lookup is still in flight / materializing for it. When `nlink > 0` and a
+            // lookup is in flight (e.g., `h_old` freeing between `lookup_with_thread` and
+            // `on_inode_materialized(h_new)` after a `revalidate` purge), keep the pending
+            // entry so `on_inode_materialized` can commit `h_new`.
+            let pending_key = vol_ino.unwrap_or(ino);
+            if let Some(pending) = guard.pending_lookups.get_mut(&pending_key) {
+                pending.materializing.retain(|&h| h != inode);
+                if pending.latest_candidate == Some(inode) {
+                    pending.latest_candidate = pending.materializing.last().copied();
+                }
+                if nlink == 0 || (pending.in_flight == 0 && pending.materializing.is_empty()) {
+                    guard.pending_lookups.remove(&pending_key);
+                }
             }
 
             if no_live_vol_handles { vol_ino } else { None }
@@ -2308,6 +2541,18 @@ impl VolumeFs {
             || guard.live_vol_inodes.contains_key(&ino)
             || guard.vol_to_backend.contains_key(&ino)
             || guard.backend_to_vol.values().any(|&v| v == ino)
+            || guard.pending_lookups.contains_key(&ino)
+    }
+
+    /// Number of staged entries currently held in `pending_lookups`.
+    #[doc(hidden)]
+    pub fn debug_pending_lookup_count(&self) -> usize {
+        self.state
+            .table
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .pending_lookups
+            .len()
     }
 }
 
@@ -2565,6 +2810,7 @@ mod tests {
     struct UnitServerInode {
         attr: InodeAttr,
         children: HashMap<String, InodeId>,
+        extents: Vec<crate::proto::Extent>,
     }
 
     struct UnitMockServerState {
@@ -2598,6 +2844,7 @@ mod tests {
                         nlink: 2,
                     },
                     children: HashMap::new(),
+                    extents: Vec::new(),
                 },
             );
             Arc::new(Self {
@@ -2663,14 +2910,177 @@ mod tests {
                         UnitServerInode {
                             attr: attr.clone(),
                             children: HashMap::new(),
+                            extents: Vec::new(),
                         },
                     );
-                    st.inodes
-                        .get_mut(&parent)
-                        .unwrap()
-                        .children
-                        .insert(name, ino);
+                    if let Some(p) = st.inodes.get_mut(&parent) {
+                        p.children.insert(name, ino);
+                        p.attr.mtime_unix_ms = now;
+                    }
                     Ok(VolumeResponse::Attr { attr })
+                }
+                VolumeRequest::Mkdir {
+                    parent,
+                    name,
+                    mode,
+                    uid,
+                    gid,
+                } => {
+                    st.clock_ms += 1;
+                    let now = st.clock_ms;
+                    let ino = st.next_ino;
+                    st.next_ino += 1;
+                    let attr = InodeAttr {
+                        inode: ino,
+                        parent,
+                        kind: VolFileKind::Directory,
+                        mode,
+                        uid,
+                        gid,
+                        size: 0,
+                        mtime_unix_ms: now,
+                        atime_unix_ms: now,
+                        nlink: 2,
+                    };
+                    st.inodes.insert(
+                        ino,
+                        UnitServerInode {
+                            attr: attr.clone(),
+                            children: HashMap::new(),
+                            extents: Vec::new(),
+                        },
+                    );
+                    if let Some(p) = st.inodes.get_mut(&parent) {
+                        p.children.insert(name, ino);
+                        p.attr.nlink += 1;
+                        p.attr.mtime_unix_ms = now;
+                    }
+                    Ok(VolumeResponse::Attr { attr })
+                }
+                VolumeRequest::Unlink { parent, name, .. } => {
+                    st.clock_ms += 1;
+                    let now = st.clock_ms;
+                    let child_ino = st
+                        .inodes
+                        .get_mut(&parent)
+                        .and_then(|d| {
+                            d.attr.mtime_unix_ms = now;
+                            d.children.remove(&name)
+                        })
+                        .ok_or(VolumeClientError::NotFound(name))?;
+                    st.inodes.remove(&child_ino);
+                    Ok(VolumeResponse::Unit)
+                }
+                VolumeRequest::Getattr { inode } => {
+                    let node = st
+                        .inodes
+                        .get(&inode)
+                        .ok_or_else(|| VolumeClientError::NotFound(inode.to_string()))?;
+                    Ok(VolumeResponse::Getattr {
+                        attr: node.attr.clone(),
+                        extents: node.extents.clone(),
+                    })
+                }
+                VolumeRequest::Readdir { dir } => {
+                    let child_ids: Vec<(String, InodeId)> = st
+                        .inodes
+                        .get(&dir)
+                        .ok_or_else(|| VolumeClientError::NotFound(dir.to_string()))?
+                        .children
+                        .iter()
+                        .map(|(n, &id)| (n.clone(), id))
+                        .collect();
+                    let entries = child_ids
+                        .into_iter()
+                        .filter_map(|(name, inode)| {
+                            st.inodes.get(&inode).map(|n| DirEntry {
+                                name,
+                                inode,
+                                kind: n.attr.kind,
+                            })
+                        })
+                        .collect();
+                    Ok(VolumeResponse::Readdir { entries })
+                }
+                VolumeRequest::AcquireLease { inode, .. } => {
+                    let epoch = st.next_epoch;
+                    st.next_epoch += 1;
+                    let node = st
+                        .inodes
+                        .get(&inode)
+                        .ok_or_else(|| VolumeClientError::NotFound(inode.to_string()))?;
+                    let extent_versions = node
+                        .extents
+                        .iter()
+                        .map(|e| (e.file_offset, e.version))
+                        .collect();
+                    Ok(VolumeResponse::LeaseGranted {
+                        epoch,
+                        extent_versions,
+                        size: node.attr.size,
+                        extents: node.extents.clone(),
+                    })
+                }
+                VolumeRequest::ReleaseLease { .. } => Ok(VolumeResponse::Unit),
+                VolumeRequest::Publish {
+                    inode,
+                    deltas,
+                    mtime_unix_ms,
+                    ..
+                } => {
+                    let node = st
+                        .inodes
+                        .get_mut(&inode)
+                        .ok_or_else(|| VolumeClientError::NotFound(inode.to_string()))?;
+                    let mut committed_versions = Vec::new();
+                    for delta in deltas {
+                        let end = delta.file_offset.saturating_add(delta.len);
+                        if end > node.attr.size {
+                            node.attr.size = end;
+                        }
+                        if let Some(existing) = node
+                            .extents
+                            .iter_mut()
+                            .find(|e| e.file_offset == delta.file_offset)
+                        {
+                            existing.len = delta.len;
+                            existing.backing = delta.backing;
+                            existing.version += 1;
+                            committed_versions.push((delta.file_offset, existing.version));
+                        } else {
+                            node.extents.push(crate::proto::Extent {
+                                file_offset: delta.file_offset,
+                                len: delta.len,
+                                backing: delta.backing,
+                                version: 1,
+                            });
+                            committed_versions.push((delta.file_offset, 1));
+                        }
+                    }
+                    node.attr.mtime_unix_ms = mtime_unix_ms.max(node.attr.mtime_unix_ms + 1);
+                    Ok(VolumeResponse::Publish {
+                        new_size: node.attr.size,
+                        committed_versions,
+                    })
+                }
+                VolumeRequest::Truncate {
+                    inode,
+                    new_size,
+                    mtime_unix_ms,
+                    ..
+                } => {
+                    let node = st
+                        .inodes
+                        .get_mut(&inode)
+                        .ok_or_else(|| VolumeClientError::NotFound(inode.to_string()))?;
+                    node.attr.size = new_size;
+                    node.attr.mtime_unix_ms = mtime_unix_ms.max(node.attr.mtime_unix_ms + 1);
+                    if new_size == 0 {
+                        node.extents.clear();
+                    }
+                    Ok(VolumeResponse::Attr {
+                        attr: node.attr.clone(),
+                    })
                 }
                 VolumeRequest::Lookup { parent, name } => {
                     let child_ino = *st
@@ -2755,6 +3165,7 @@ mod tests {
                                 UnitServerInode {
                                     attr,
                                     children: HashMap::new(),
+                                    extents: Vec::new(),
                                 },
                             );
                             st.inodes
@@ -2780,12 +3191,14 @@ mod tests {
 
     struct UnitBlobs {
         next_id: AtomicU64,
+        blobs: Mutex<HashMap<BlobId, Vec<u8>>>,
     }
 
     impl UnitBlobs {
         fn new() -> Arc<Self> {
             Arc::new(Self {
                 next_id: AtomicU64::new(1),
+                blobs: Mutex::new(HashMap::new()),
             })
         }
     }
@@ -2799,14 +3212,12 @@ mod tests {
             let id = self.next_id.fetch_add(1, Ordering::Relaxed);
             let mut digest = [0u8; 32];
             digest[0..8].copy_from_slice(&id.to_le_bytes());
-            Ok((
-                BlobId::new(
-                    BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Data),
-                    digest,
-                ),
-                0,
-                bytes.len() as u32,
-            ))
+            let blob_id = BlobId::new(
+                BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Data),
+                digest,
+            );
+            self.blobs.lock().unwrap().insert(blob_id, bytes.to_vec());
+            Ok((blob_id, 0, bytes.len() as u32))
         }
 
         fn sync_durable(&self) -> Result<(), VolumeClientError> {
@@ -2817,11 +3228,17 @@ mod tests {
     impl BlobReader for UnitBlobs {
         fn read_extent(
             &self,
-            _blob: &BlobId,
-            _offset: u32,
-            _len: u32,
+            blob: &BlobId,
+            offset: u32,
+            len: u32,
         ) -> Result<Vec<u8>, VolumeClientError> {
-            Ok(Vec::new())
+            let guard = self.blobs.lock().unwrap();
+            let Some(data) = guard.get(blob) else {
+                return Ok(Vec::new());
+            };
+            let start = (offset as usize).min(data.len());
+            let end = start.saturating_add(len as usize).min(data.len());
+            Ok(data[start..end].to_vec())
         }
     }
 
@@ -2939,6 +3356,16 @@ mod tests {
             !guard.vol_to_backend.contains_key(&vol_ino),
             "vol_to_backend leaked vol_ino={vol_ino}"
         );
+        assert!(
+            !guard.pending_lookups.contains_key(&vfs_ino),
+            "pending_lookups leaked vfs_ino={vfs_ino}: {:?}",
+            guard.pending_lookups.get(&vfs_ino)
+        );
+        assert!(
+            !guard.pending_lookups.contains_key(&vol_ino),
+            "pending_lookups leaked vol_ino={vol_ino}: {:?}",
+            guard.pending_lookups.get(&vol_ino)
+        );
     }
 
     #[test]
@@ -2964,6 +3391,14 @@ mod tests {
             .unwrap()
             .expect("moved entry visible under new name");
         assert_eq!(looked_up.ino, entry.ino);
+        backing.on_lookup_complete(&thread, looked_up.ino, looked_up.file_kind);
+        {
+            let guard = state.table.read().unwrap();
+            let meta = guard.entry_meta.get(&entry.ino).expect("entry_meta live");
+            assert_eq!(meta.inode, Some(h1));
+            assert_eq!(meta.name, "old.txt");
+            assert!(guard.pending_lookups.is_empty());
+        }
 
         backing.on_entry_renamed(
             ROOT_INODE, b"old.txt", ROOT_INODE, b"new.txt", entry.ino, None, false,
@@ -3034,6 +3469,7 @@ mod tests {
         assert_eq!(looked_a.ino, entry_a.ino);
         assert_eq!(looked_a.size, 17);
         assert_eq!(transport.publish_dir_batch_calls(), 0);
+        backing.on_lookup_complete(&thread, looked_a.ino, looked_a.file_kind);
 
         backing.on_inode_free_with_thread(
             &thread,
@@ -3066,6 +3502,7 @@ mod tests {
             .unwrap()
             .expect("renamed dir-lease file found");
         assert_eq!(looked_b.ino, entry_b.ino);
+        backing.on_lookup_complete(&thread, looked_b.ino, looked_b.file_kind);
 
         backing.on_entry_renamed(
             ROOT_INODE,
@@ -3109,6 +3546,7 @@ mod tests {
             .unwrap()
             .expect("flushed dir-lease file found under new name");
         assert_eq!(looked_c.ino, entry_c.ino);
+        backing.on_lookup_complete(&thread, looked_c.ino, looked_c.file_kind);
 
         backing.on_entry_renamed(
             ROOT_INODE,
@@ -3298,6 +3736,7 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(looked.ino, entry.ino);
+        backing.on_lookup_complete(&thread, looked.ino, looked.file_kind);
         assert_eq!(
             state
                 .table
@@ -3331,6 +3770,7 @@ mod tests {
         } = make_unit_backing();
         let thread = quiescence.register();
         let h1 = Handle::<Inode>::from_raw_parts(1, 1);
+        let h2 = Handle::<Inode>::from_raw_parts(2, 1);
 
         let entry = create_live_regular(&backing, &thread, b"remote.txt", h1);
         transport.mutate_attr(entry.ino, |a| {
@@ -3339,20 +3779,45 @@ mod tests {
             a.mtime_unix_ms += 25;
         });
 
-        // Discarded lookup (no `on_inode_materialized`) after another mount changed attrs.
+        // Discarded lookup (no `on_inode_materialized`) after another mount changed attrs
+        // must leave the live `entry_meta` record untouched so `revalidate` still sees the
+        // remote change and triggers a refresh on the next walk.
         let (looked, _) = backing
             .lookup_with_thread(&thread, ROOT_INODE, b"remote.txt")
             .unwrap()
             .unwrap();
         assert_eq!(looked.ino, entry.ino);
         assert_eq!(looked.size, 42);
+        backing.on_lookup_complete(&thread, looked.ino, looked.file_kind);
         {
             let guard = state.table.read().unwrap();
             let meta = guard.entry_meta.get(&entry.ino).expect("entry_meta live");
             assert_eq!(meta.inode, Some(h1));
+            assert_eq!(meta.attr.size, 0);
+            assert_eq!(meta.attr.mode, 0o644);
+            assert!(guard.pending_lookups.is_empty());
+        }
+        assert!(
+            !backing.revalidate(&thread, entry.ino),
+            "revalidate must still return false after a discarded lookup with changed attrs"
+        );
+
+        // Next walk accepts the lookup and refreshes `entry_meta` under `h2`.
+        let (looked2, _) = backing
+            .lookup_with_thread(&thread, ROOT_INODE, b"remote.txt")
+            .unwrap()
+            .unwrap();
+        assert_eq!(looked2.size, 42);
+        backing.on_inode_materialized(entry.ino, h2);
+        {
+            let guard = state.table.read().unwrap();
+            let meta = guard.entry_meta.get(&entry.ino).expect("entry_meta live");
+            assert_eq!(meta.inode, Some(h2));
             assert_eq!(meta.attr.size, 42);
             assert_eq!(meta.attr.mode, 0o600);
+            assert!(guard.pending_lookups.is_empty());
         }
+        assert!(backing.revalidate(&thread, entry.ino));
 
         backing.on_inode_free_with_thread(
             &thread,
@@ -3362,6 +3827,830 @@ mod tests {
             entry.backend_id,
             1,
         );
-        assert_no_bookkeeping_for(&state, entry.ino, entry.ino, entry.backend_id);
+        backing.on_inode_free_with_thread(
+            &thread,
+            entry.ino,
+            h2,
+            VOLUME_FILE_KIND,
+            looked2.backend_id,
+            1,
+        );
+        assert_no_bookkeeping_for(&state, entry.ino, entry.ino, looked2.backend_id);
+    }
+
+    fn create_live_dir(
+        backing: &VolumeFsBacking,
+        thread: &RegisteredThread,
+        name: &[u8],
+        handle: Handle<Inode>,
+    ) -> BackingEntry {
+        let spec = CreateInodeSpec {
+            mode: S_IFDIR | 0o755,
+            uid: 0,
+            gid: 0,
+            rdev: 0,
+            file_kind: FsFileKind::DIRECTORY,
+            backend_id: 0,
+            size: 0,
+            symlink_target: None,
+            evictable: Some(true),
+            explicit_ino: None,
+            content: Handle::INVALID,
+        };
+        let entry = backing
+            .create_entry_in_backing(thread, ROOT_INODE, name, &spec)
+            .unwrap()
+            .unwrap();
+        backing.on_entry_created(ROOT_INODE, name, entry.ino, handle, entry.mode, 0);
+        entry
+    }
+
+    #[test]
+    fn lookup_after_revalidate_purge_survives_old_free_before_materialized_for_regular_file() {
+        let UnitBackingFixture {
+            transport,
+            state,
+            backing,
+            quiescence,
+            ..
+        } = make_unit_backing();
+        let thread = quiescence.register();
+        let h_old = Handle::<Inode>::from_raw_parts(1, 1);
+        let h_new = Handle::<Inode>::from_raw_parts(2, 1);
+
+        let entry = create_live_regular(&backing, &thread, b"reval_reg.txt", h_old);
+
+        transport.mutate_attr(entry.ino, |a| {
+            a.size = 64;
+            a.mtime_unix_ms += 10;
+        });
+        assert!(!backing.revalidate(&thread, entry.ino));
+
+        // Kernel purges the stale dentry (`h_old` stays pinned), performs the backing
+        // lookup, then `h_old`'s last pin drops BEFORE `on_inode_materialized(h_new)`.
+        let (looked, _) = backing
+            .lookup_with_thread(&thread, ROOT_INODE, b"reval_reg.txt")
+            .unwrap()
+            .unwrap();
+        assert_eq!(looked.ino, entry.ino);
+        assert_eq!(looked.size, 64);
+
+        backing.on_inode_free_with_thread(
+            &thread,
+            entry.ino,
+            h_old,
+            VOLUME_FILE_KIND,
+            entry.backend_id,
+            1,
+        );
+
+        backing.on_inode_materialized(entry.ino, h_new);
+
+        {
+            let guard = state.table.read().unwrap();
+            let meta = guard
+                .entry_meta
+                .get(&entry.ino)
+                .expect("entry_meta must exist for newly materialized regular file");
+            assert_eq!(meta.inode, Some(h_new));
+            assert_eq!(meta.vol_ino, entry.ino);
+            assert_eq!(meta.attr.size, 64);
+            assert_eq!(guard.vfs_to_vol.get(&entry.ino), Some(&entry.ino));
+            assert_eq!(guard.vol_to_vfs.get(&entry.ino), Some(&vec![entry.ino]));
+            let live = guard
+                .live_vol_inodes
+                .get(&entry.ino)
+                .expect("live_vol_inodes must contain h_new");
+            assert_eq!(live.len(), 1);
+            assert!(live.contains(&h_new));
+            assert_eq!(
+                guard.backend_to_vol.get(&looked.backend_id),
+                Some(&entry.ino),
+                "backend_to_vol must resolve h_new's backend_id"
+            );
+            assert_eq!(
+                guard.vol_to_backend.get(&entry.ino),
+                Some(&looked.backend_id),
+                "vol_to_backend must map vol_ino to h_new's backend_id"
+            );
+        }
+        assert_eq!(state.resolve_backend_id(looked.backend_id), Some(entry.ino));
+        assert!(backing.revalidate(&thread, entry.ino));
+
+        backing.on_inode_free_with_thread(
+            &thread,
+            entry.ino,
+            h_new,
+            VOLUME_FILE_KIND,
+            looked.backend_id,
+            1,
+        );
+        assert_no_bookkeeping_for(&state, entry.ino, entry.ino, looked.backend_id);
+    }
+
+    #[test]
+    fn lookup_after_revalidate_purge_survives_old_free_before_materialized_for_directory() {
+        let UnitBackingFixture {
+            transport,
+            state,
+            backing,
+            quiescence,
+            ..
+        } = make_unit_backing();
+        let thread = quiescence.register();
+        let h_old = Handle::<Inode>::from_raw_parts(1, 1);
+        let h_new = Handle::<Inode>::from_raw_parts(2, 1);
+
+        let entry = create_live_dir(&backing, &thread, b"reval_dir", h_old);
+
+        transport.mutate_attr(entry.ino, |a| {
+            a.mtime_unix_ms += 10;
+            a.nlink += 1;
+        });
+        assert!(!backing.revalidate(&thread, entry.ino));
+
+        let (looked, _) = backing
+            .lookup_with_thread(&thread, ROOT_INODE, b"reval_dir")
+            .unwrap()
+            .unwrap();
+        assert_eq!(looked.ino, entry.ino);
+        assert_eq!(looked.backend_id, 0);
+
+        backing.on_inode_free_with_thread(&thread, entry.ino, h_old, FsFileKind::DIRECTORY, 0, 2);
+
+        backing.on_inode_materialized(entry.ino, h_new);
+
+        {
+            let guard = state.table.read().unwrap();
+            let meta = guard
+                .entry_meta
+                .get(&entry.ino)
+                .expect("entry_meta must exist for newly materialized directory");
+            assert_eq!(meta.inode, Some(h_new));
+            assert_eq!(meta.vol_ino, entry.ino);
+            assert_eq!(guard.vfs_to_vol.get(&entry.ino), Some(&entry.ino));
+            assert_eq!(guard.vol_to_vfs.get(&entry.ino), Some(&vec![entry.ino]));
+            let live = guard
+                .live_vol_inodes
+                .get(&entry.ino)
+                .expect("live_vol_inodes must contain h_new");
+            assert_eq!(live.len(), 1);
+            assert!(live.contains(&h_new));
+        }
+        assert!(backing.revalidate(&thread, entry.ino));
+
+        backing.on_inode_free_with_thread(&thread, entry.ino, h_new, FsFileKind::DIRECTORY, 0, 2);
+        assert_no_bookkeeping_for(&state, entry.ino, entry.ino, 0);
+    }
+
+    struct UnitLatch {
+        ready: Mutex<bool>,
+        cv: std::sync::Condvar,
+    }
+
+    impl UnitLatch {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                ready: Mutex::new(false),
+                cv: std::sync::Condvar::new(),
+            })
+        }
+
+        fn signal(&self) {
+            let mut g = self.ready.lock().unwrap_or_else(|e| e.into_inner());
+            *g = true;
+            self.cv.notify_all();
+        }
+
+        fn wait(&self, what: &str) {
+            let timeout = std::time::Duration::from_secs(10);
+            let deadline = std::time::Instant::now() + timeout;
+            let mut g = self.ready.lock().unwrap_or_else(|e| e.into_inner());
+            while !*g {
+                let rem = deadline.saturating_duration_since(std::time::Instant::now());
+                if rem.is_zero() {
+                    panic!("timed out after {timeout:?} waiting for {what}");
+                }
+                let (guard, res) = self
+                    .cv
+                    .wait_timeout(g, rem)
+                    .unwrap_or_else(|e| e.into_inner());
+                g = guard;
+                if res.timed_out() && !*g {
+                    panic!("timed out after {timeout:?} waiting for {what}");
+                }
+            }
+        }
+    }
+
+    struct UnitThreadGuard<T, F: FnOnce()> {
+        handle: Option<std::thread::JoinHandle<T>>,
+        on_drop: Option<F>,
+    }
+
+    impl<T, F: FnOnce()> UnitThreadGuard<T, F> {
+        fn new(handle: std::thread::JoinHandle<T>, on_drop: F) -> Self {
+            Self {
+                handle: Some(handle),
+                on_drop: Some(on_drop),
+            }
+        }
+
+        fn join(mut self) -> T {
+            if let Some(f) = self.on_drop.take() {
+                f();
+            }
+            self.handle
+                .take()
+                .expect("thread handle present")
+                .join()
+                .expect("worker thread must not panic")
+        }
+    }
+
+    impl<T, F: FnOnce()> Drop for UnitThreadGuard<T, F> {
+        fn drop(&mut self) {
+            if let Some(f) = self.on_drop.take() {
+                f();
+            }
+            if let Some(h) = self.handle.take() {
+                let _ = h.join();
+            }
+        }
+    }
+
+    struct UnitVfsMount {
+        domain: Arc<QuiescenceDomain>,
+        vfs: Arc<Vfs>,
+        _root_mem: rvisor_kernel_fs::MemFs,
+        ctx: Handle<FsContext>,
+        fds: Arc<rvisor_kernel_fs::FdTable>,
+        handle: VolumeFsHandle,
+    }
+
+    fn make_unit_vfs_mount(
+        transport: Arc<UnitMockTransport>,
+        blobs: Arc<UnitBlobs>,
+        job_id: JobId,
+    ) -> UnitVfsMount {
+        ensure_unit_host();
+        let domain = QuiescenceDomain::new();
+        let thread = domain.register();
+        let vfs = Vfs::new(Arc::clone(&domain)).unwrap();
+        let root_mem =
+            rvisor_kernel_fs::MemFs::new(Arc::clone(&domain), &thread, Arc::clone(vfs.mem_store()))
+                .unwrap();
+        vfs.mount_root(&thread, root_mem.filesystem(), MountFlags::EMPTY)
+            .unwrap();
+        let ctx = vfs.create_root_fs_context(&thread, 0o022).unwrap();
+        let fds = rvisor_kernel_fs::FdTable::with_default_limit();
+        vfs.mkdir(&thread, ctx, b"/vol", 0o755).unwrap();
+        let mount = Arc::new(
+            SharedVolumeMount::mount(
+                MountConfig::new(501, job_id, PlacementEpoch(1)),
+                transport,
+                Arc::clone(&blobs),
+                blobs,
+            )
+            .unwrap(),
+        );
+        let handle = VolumeFs::mount_shared_at(
+            &vfs,
+            &thread,
+            ctx,
+            b"/vol",
+            mount,
+            MountFlags::EMPTY,
+            VolumeFsConfig::compact(),
+            VolumeFsRegistry::new(),
+        )
+        .unwrap();
+        UnitVfsMount {
+            domain,
+            vfs,
+            _root_mem: root_mem,
+            ctx,
+            fds,
+            handle,
+        }
+    }
+
+    #[test]
+    fn threaded_revalidate_purge_old_free_before_materialized_preserves_regular_file_io_and_tables()
+    {
+        let transport = UnitMockTransport::new();
+        let blobs = UnitBlobs::new();
+        let sb_a = make_unit_vfs_mount(
+            Arc::clone(&transport),
+            Arc::clone(&blobs),
+            JobId::new(1, 501),
+        );
+        let sb_b = make_unit_vfs_mount(
+            Arc::clone(&transport),
+            Arc::clone(&blobs),
+            JobId::new(1, 502),
+        );
+        let thread_a = sb_a.domain.register();
+        let thread_b = sb_b.domain.register();
+
+        // Create `/vol/file.txt` on mount A and keep an open FD pinning `h_old`.
+        let fd_old = sb_a
+            .vfs
+            .open(
+                &thread_a,
+                sb_a.ctx,
+                &sb_a.fds,
+                b"/vol/file.txt",
+                FsOpenFlags::CREAT | FsOpenFlags::RDWR,
+                0o644,
+            )
+            .unwrap();
+        assert_eq!(
+            sb_a.vfs.write(&thread_a, &sb_a.fds, fd_old, b"v1").unwrap(),
+            2
+        );
+        let st_old = sb_a.vfs.fstat(&thread_a, &sb_a.fds, fd_old).unwrap();
+        let ino = st_old.ino;
+        sb_a.handle.sync_file(ino).unwrap();
+
+        // Mount B modifies `/vol/file.txt` in place (bumping size & mtime).
+        let updated = b"v2-updated-payload";
+        let fd_b = sb_b
+            .vfs
+            .open(
+                &thread_b,
+                sb_b.ctx,
+                &sb_b.fds,
+                b"/vol/file.txt",
+                FsOpenFlags::RDWR | FsOpenFlags::TRUNC,
+                0,
+            )
+            .unwrap();
+        assert_eq!(
+            sb_b.vfs.write(&thread_b, &sb_b.fds, fd_b, updated).unwrap(),
+            updated.len()
+        );
+        sb_b.vfs.close(&thread_b, &sb_b.fds, fd_b).unwrap();
+
+        // Pause walker thread inside `on_lookup_complete` (after `lookup_with_thread`,
+        // `insert_new_dentry_locked`, and `drop(parent_guard)`, strictly BEFORE
+        // `on_inode_materialized`).
+        let hit_between = UnitLatch::new();
+        let release_walker = UnitLatch::new();
+        let fired = Arc::new(AtomicBool::new(false));
+        {
+            let hit = Arc::clone(&hit_between);
+            let rel = Arc::clone(&release_walker);
+            let fired = Arc::clone(&fired);
+            *sb_a
+                .handle
+                .volume_fs()
+                .state
+                .on_lookup_complete_hook
+                .lock()
+                .unwrap() = Some(Arc::new(move |looked_ino| {
+                if looked_ino == ino && !fired.swap(true, Ordering::AcqRel) {
+                    hit.signal();
+                    rel.wait("main thread to drop fd_old before on_inode_materialized");
+                }
+            }));
+        }
+
+        let domain_w = Arc::clone(&sb_a.domain);
+        let vfs_w = Arc::clone(&sb_a.vfs);
+        let ctx_w = sb_a.ctx;
+        let walker = UnitThreadGuard::new(
+            std::thread::spawn(move || {
+                let t = domain_w.register();
+                vfs_w.stat(&t, ctx_w, b"/vol/file.txt")
+            }),
+            {
+                let rel = Arc::clone(&release_walker);
+                move || rel.signal()
+            },
+        );
+
+        hit_between
+            .wait("walker to reach window between lookup_with_thread and on_inode_materialized");
+        // Drop last pin on `h_old`, triggering `on_inode_free_with_thread(h_old)` while the
+        // walker has not yet called `on_inode_materialized(h_new)`.
+        sb_a.vfs.close(&thread_a, &sb_a.fds, fd_old).unwrap();
+        let st_new = walker.join().expect("walker stat must succeed");
+        *sb_a
+            .handle
+            .volume_fs()
+            .state
+            .on_lookup_complete_hook
+            .lock()
+            .unwrap() = None;
+        assert_eq!(st_new.ino, ino);
+        assert_eq!(st_new.size, updated.len() as u64);
+
+        // Verify all tables hold `h_new` and `open` + `read` on `h_new` resolve cleanly.
+        {
+            let guard = sb_a.handle.volume_fs().state.table.read().unwrap();
+            let meta = guard
+                .entry_meta
+                .get(&ino)
+                .expect("entry_meta must hold newly materialized h_new");
+            assert!(meta.inode.is_some());
+            assert_eq!(meta.attr.size, updated.len() as u64);
+            assert_eq!(guard.vfs_to_vol.get(&ino), Some(&ino));
+            assert_eq!(guard.vol_to_vfs.get(&ino), Some(&vec![ino]));
+            assert_eq!(guard.live_vol_inodes.get(&ino).map(HashSet::len), Some(1));
+            let bid = *guard
+                .vol_to_backend
+                .get(&ino)
+                .expect("vol_to_backend must remain populated for h_new");
+            assert_eq!(guard.backend_to_vol.get(&bid), Some(&ino));
+        }
+
+        let rfd = sb_a
+            .vfs
+            .open(
+                &thread_a,
+                sb_a.ctx,
+                &sb_a.fds,
+                b"/vol/file.txt",
+                FsOpenFlags::RDONLY,
+                0,
+            )
+            .expect("open on newly materialized h_new must succeed (backend_to_vol intact)");
+        let mut buf = vec![0u8; 64];
+        let n = sb_a.vfs.read(&thread_a, &sb_a.fds, rfd, &mut buf).unwrap();
+        assert_eq!(&buf[..n], updated);
+        sb_a.vfs.close(&thread_a, &sb_a.fds, rfd).unwrap();
+
+        sb_a.vfs
+            .unlink(&thread_a, sb_a.ctx, b"/vol/file.txt")
+            .unwrap();
+        assert!(
+            !sb_a.handle.volume_fs().debug_has_inode_bookkeeping(ino),
+            "unlinking h_new must leave zero bookkeeping: {:?}",
+            sb_a.handle.volume_fs().debug_table_counts()
+        );
+        assert_eq!(
+            sb_a.handle.volume_fs().debug_table_counts(),
+            (0, 1, 1, 0, 0, 0)
+        );
+        assert_eq!(sb_a.handle.volume_fs().debug_pending_lookup_count(), 0);
+    }
+
+    #[test]
+    fn threaded_revalidate_purge_old_free_before_materialized_preserves_local_symlink_in_dir() {
+        let transport = UnitMockTransport::new();
+        let blobs = UnitBlobs::new();
+        let sb_a = make_unit_vfs_mount(
+            Arc::clone(&transport),
+            Arc::clone(&blobs),
+            JobId::new(1, 503),
+        );
+        let sb_b = make_unit_vfs_mount(
+            Arc::clone(&transport),
+            Arc::clone(&blobs),
+            JobId::new(1, 504),
+        );
+        let thread_a = sb_a.domain.register();
+        let thread_b = sb_b.domain.register();
+
+        // Create `/vol/dir` on mount A and hold an open dirfd pinning `h_old`.
+        sb_a.vfs
+            .mkdir(&thread_a, sb_a.ctx, b"/vol/dir", 0o755)
+            .unwrap();
+        let dir_fd = sb_a
+            .vfs
+            .open(
+                &thread_a,
+                sb_a.ctx,
+                &sb_a.fds,
+                b"/vol/dir",
+                FsOpenFlags::RDONLY | FsOpenFlags::DIRECTORY,
+                0,
+            )
+            .unwrap();
+        let dir_ino = sb_a.vfs.fstat(&thread_a, &sb_a.fds, dir_fd).unwrap().ino;
+
+        // Mount B creates a file under `/vol/dir`, bumping `/vol/dir`'s mtime.
+        let rfd = sb_b
+            .vfs
+            .open(
+                &thread_b,
+                sb_b.ctx,
+                &sb_b.fds,
+                b"/vol/dir/remote.txt",
+                FsOpenFlags::CREAT | FsOpenFlags::RDWR,
+                0o644,
+            )
+            .unwrap();
+        sb_b.vfs.close(&thread_b, &sb_b.fds, rfd).unwrap();
+
+        // Pause Thread 1's `symlink` walk of `/vol/dir` between `lookup_with_thread` and
+        // `on_inode_materialized`.
+        let hit_between = UnitLatch::new();
+        let release_walker = UnitLatch::new();
+        let fired = Arc::new(AtomicBool::new(false));
+        {
+            let hit = Arc::clone(&hit_between);
+            let rel = Arc::clone(&release_walker);
+            let fired = Arc::clone(&fired);
+            *sb_a
+                .handle
+                .volume_fs()
+                .state
+                .on_lookup_complete_hook
+                .lock()
+                .unwrap() = Some(Arc::new(move |looked_ino| {
+                if looked_ino == dir_ino && !fired.swap(true, Ordering::AcqRel) {
+                    hit.signal();
+                    rel.wait("main thread to close dir_fd before on_inode_materialized");
+                }
+            }));
+        }
+
+        let domain_w = Arc::clone(&sb_a.domain);
+        let vfs_w = Arc::clone(&sb_a.vfs);
+        let ctx_w = sb_a.ctx;
+        let walker = UnitThreadGuard::new(
+            std::thread::spawn(move || {
+                let t = domain_w.register();
+                vfs_w.symlink(&t, ctx_w, b"target-val", b"/vol/dir/sym")
+            }),
+            {
+                let rel = Arc::clone(&release_walker);
+                move || rel.signal()
+            },
+        );
+
+        hit_between
+            .wait("walker to reach window between lookup_with_thread and on_inode_materialized");
+        // Drop last pin on `/vol/dir`'s `h_old` before `on_inode_materialized(h_new)`.
+        sb_a.vfs.close(&thread_a, &sb_a.fds, dir_fd).unwrap();
+        walker
+            .join()
+            .expect("symlink under re-materialized /vol/dir must succeed");
+        *sb_a
+            .handle
+            .volume_fs()
+            .state
+            .on_lookup_complete_hook
+            .lock()
+            .unwrap() = None;
+
+        // Review's first concrete failure: on the next lookup of `/vol/dir/sym`,
+        // `revalidate(dir_ino)` must return `true` so `d_new` is NOT purged and the
+        // local-only symlink survives.
+        let sym_st = sb_a
+            .vfs
+            .lstat(&thread_a, sb_a.ctx, b"/vol/dir/sym")
+            .expect("local symlink under re-materialized directory must survive next lookup");
+        assert_eq!(sym_st.mode & rvisor_kernel_fs::S_IFMT, S_IFLNK);
+        assert_eq!(
+            sb_a.vfs
+                .readlink(&thread_a, sb_a.ctx, b"/vol/dir/sym")
+                .unwrap(),
+            b"target-val"
+        );
+
+        // Clean up and verify zero bookkeeping leaks.
+        sb_a.vfs
+            .unlink(&thread_a, sb_a.ctx, b"/vol/dir/sym")
+            .unwrap();
+        sb_a.vfs
+            .unlink(&thread_a, sb_a.ctx, b"/vol/dir/remote.txt")
+            .unwrap();
+        sb_a.vfs.rmdir(&thread_a, sb_a.ctx, b"/vol/dir").unwrap();
+        assert!(!sb_a.handle.volume_fs().debug_has_inode_bookkeeping(dir_ino));
+        assert_eq!(
+            sb_a.handle.volume_fs().debug_table_counts(),
+            (0, 1, 1, 0, 0, 0)
+        );
+        assert_eq!(sb_a.handle.volume_fs().debug_pending_lookup_count(), 0);
+    }
+
+    #[test]
+    fn pending_lookups_cleared_on_commit_discard_free_unlink_rename_replace_and_bounded() {
+        let UnitBackingFixture {
+            transport,
+            mount,
+            state,
+            backing,
+            quiescence,
+        } = make_unit_backing();
+        let thread = quiescence.register();
+
+        // 1. Accepted lookup: staged in `pending_lookups`, then removed by `on_inode_materialized`.
+        let attr_acc = mount.create(ROOT_INODE, "acc.txt", 0o644, 0, 0).unwrap();
+        let h_acc = Handle::<Inode>::from_raw_parts(10, 1);
+        let (looked_acc, _) = backing
+            .lookup_with_thread(&thread, ROOT_INODE, b"acc.txt")
+            .unwrap()
+            .unwrap();
+        assert_eq!(looked_acc.ino, attr_acc.inode);
+        {
+            let guard = state.table.read().unwrap();
+            assert_eq!(guard.pending_lookups.len(), 1);
+            assert!(
+                !guard.entry_meta.contains_key(&attr_acc.inode),
+                "lookup_with_thread must not write entry_meta before commit"
+            );
+            assert!(
+                !guard.vfs_to_vol.contains_key(&attr_acc.inode),
+                "lookup_with_thread must not write vfs_to_vol before commit"
+            );
+            assert!(
+                !guard.backend_to_vol.contains_key(&looked_acc.backend_id),
+                "lookup_with_thread must not write backend_to_vol before commit"
+            );
+            assert!(
+                !guard.vol_to_backend.contains_key(&attr_acc.inode),
+                "lookup_with_thread must not write vol_to_backend before commit"
+            );
+        }
+        backing.on_inode_materialized(attr_acc.inode, h_acc);
+        assert!(state.table.read().unwrap().pending_lookups.is_empty());
+        backing.on_inode_free_with_thread(
+            &thread,
+            attr_acc.inode,
+            h_acc,
+            VOLUME_FILE_KIND,
+            looked_acc.backend_id,
+            1,
+        );
+        assert_no_bookkeeping_for(
+            &state,
+            attr_acc.inode,
+            attr_acc.inode,
+            looked_acc.backend_id,
+        );
+
+        // 2. Discarded lookup followed by inode free (`on_lookup_complete` + `nlink = 1`,
+        //    and also `nlink = 0` without `on_lookup_complete`).
+        let h_disc1 = Handle::<Inode>::from_raw_parts(11, 1);
+        let e_disc1 = create_live_regular(&backing, &thread, b"disc1.txt", h_disc1);
+        let (l1, _) = backing
+            .lookup_with_thread(&thread, ROOT_INODE, b"disc1.txt")
+            .unwrap()
+            .unwrap();
+        assert_eq!(state.table.read().unwrap().pending_lookups.len(), 1);
+        backing.on_lookup_complete(&thread, l1.ino, l1.file_kind);
+        assert!(state.table.read().unwrap().pending_lookups.is_empty());
+        backing.on_inode_free_with_thread(
+            &thread,
+            e_disc1.ino,
+            h_disc1,
+            VOLUME_FILE_KIND,
+            e_disc1.backend_id,
+            1,
+        );
+        assert_no_bookkeeping_for(&state, e_disc1.ino, e_disc1.ino, e_disc1.backend_id);
+
+        let h_disc2 = Handle::<Inode>::from_raw_parts(12, 1);
+        let e_disc2 = create_live_regular(&backing, &thread, b"disc2.txt", h_disc2);
+        let _ = backing
+            .lookup_with_thread(&thread, ROOT_INODE, b"disc2.txt")
+            .unwrap()
+            .unwrap();
+        assert_eq!(state.table.read().unwrap().pending_lookups.len(), 1);
+        backing.on_inode_free_with_thread(
+            &thread,
+            e_disc2.ino,
+            h_disc2,
+            VOLUME_FILE_KIND,
+            e_disc2.backend_id,
+            0,
+        );
+        assert_no_bookkeeping_for(&state, e_disc2.ino, e_disc2.ino, e_disc2.backend_id);
+
+        // 3. Discarded lookup dropped by `on_entry_removed` (unlink).
+        let h_un = Handle::<Inode>::from_raw_parts(13, 1);
+        let e_un = create_live_regular(&backing, &thread, b"unlinked.txt", h_un);
+        let _ = backing
+            .lookup_with_thread(&thread, ROOT_INODE, b"unlinked.txt")
+            .unwrap()
+            .unwrap();
+        assert_eq!(state.table.read().unwrap().pending_lookups.len(), 1);
+        backing.on_entry_removed(ROOT_INODE, b"unlinked.txt", e_un.ino, false);
+        assert!(
+            state.table.read().unwrap().pending_lookups.is_empty(),
+            "on_entry_removed must drop pending_lookups entry"
+        );
+        backing.on_inode_free_with_thread(
+            &thread,
+            e_un.ino,
+            h_un,
+            VOLUME_FILE_KIND,
+            e_un.backend_id,
+            0,
+        );
+        assert_no_bookkeeping_for(&state, e_un.ino, e_un.ino, e_un.backend_id);
+
+        // 4. Discarded lookup dropped by `on_entry_renamed`'s replaced branch (rename-replace).
+        let h_src = Handle::<Inode>::from_raw_parts(14, 1);
+        let h_dst = Handle::<Inode>::from_raw_parts(15, 1);
+        let e_src = create_live_regular(&backing, &thread, b"src_r.txt", h_src);
+        let e_dst = create_live_regular(&backing, &thread, b"dst_r.txt", h_dst);
+        let _ = backing
+            .lookup_with_thread(&thread, ROOT_INODE, b"dst_r.txt")
+            .unwrap()
+            .unwrap();
+        assert!(
+            state
+                .table
+                .read()
+                .unwrap()
+                .pending_lookups
+                .contains_key(&e_dst.ino)
+        );
+        backing
+            .rename_entry_in_backing(
+                &thread,
+                ROOT_INODE,
+                b"src_r.txt",
+                ROOT_INODE,
+                b"dst_r.txt",
+                0,
+            )
+            .unwrap();
+        backing.on_entry_renamed(
+            ROOT_INODE,
+            b"src_r.txt",
+            ROOT_INODE,
+            b"dst_r.txt",
+            e_src.ino,
+            Some(e_dst.ino),
+            false,
+        );
+        assert!(
+            !state
+                .table
+                .read()
+                .unwrap()
+                .pending_lookups
+                .contains_key(&e_dst.ino),
+            "on_entry_renamed replaced branch must drop pending_lookups for replaced inode"
+        );
+        backing.on_inode_free_with_thread(
+            &thread,
+            e_dst.ino,
+            h_dst,
+            VOLUME_FILE_KIND,
+            e_dst.backend_id,
+            0,
+        );
+        backing.on_inode_free_with_thread(
+            &thread,
+            e_src.ino,
+            h_src,
+            VOLUME_FILE_KIND,
+            e_src.backend_id,
+            1,
+        );
+        assert_no_bookkeeping_for(&state, e_dst.ino, e_dst.ino, e_dst.backend_id);
+        assert_no_bookkeeping_for(&state, e_src.ino, e_src.ino, e_src.backend_id);
+
+        // 5. Discarded lookups for inodes with NO live handle:
+        //    (a) `on_lookup_complete` removes immediately and leaves zero backend map leaks.
+        let attr_nolive = mount.create(ROOT_INODE, "nolive.txt", 0o644, 0, 0).unwrap();
+        let (l_nl, _) = backing
+            .lookup_with_thread(&thread, ROOT_INODE, b"nolive.txt")
+            .unwrap()
+            .unwrap();
+        backing.on_lookup_complete(&thread, l_nl.ino, l_nl.file_kind);
+        assert_no_bookkeeping_for(
+            &state,
+            attr_nolive.inode,
+            attr_nolive.inode,
+            l_nl.backend_id,
+        );
+
+        //    (b) Even if a caller never invokes `on_lookup_complete`, `pending_lookups`
+        //        is strictly bounded by `MAX_PENDING_LOOKUPS` (oldest evicted) and
+        //        `entry_meta`/`vfs_to_vol`/`backend_to_vol`/`vol_to_backend` remain untouched.
+        let mut first_ino = 0u64;
+        for i in 0..(MAX_PENDING_LOOKUPS + 16) {
+            let name = format!("cap_{i}.txt");
+            let attr = mount.create(ROOT_INODE, &name, 0o644, 0, 0).unwrap();
+            if i == 0 {
+                first_ino = attr.inode;
+            }
+            let _ = backing
+                .lookup_with_thread(&thread, ROOT_INODE, name.as_bytes())
+                .unwrap()
+                .unwrap();
+        }
+        {
+            let guard = state.table.read().unwrap();
+            assert_eq!(guard.pending_lookups.len(), MAX_PENDING_LOOKUPS);
+            assert!(
+                !guard.pending_lookups.contains_key(&first_ino),
+                "oldest pending entry must be evicted once MAX_PENDING_LOOKUPS is exceeded"
+            );
+            assert!(guard.entry_meta.is_empty());
+            assert_eq!(guard.vfs_to_vol.len(), 1); // ROOT_INODE only
+            assert_eq!(guard.vol_to_vfs.len(), 1); // ROOT_INODE only
+            assert!(guard.backend_to_vol.is_empty());
+            assert!(guard.vol_to_backend.is_empty());
+        }
+        let _ = transport;
     }
 }

@@ -5963,6 +5963,42 @@ fn cold_lookup_new_name_racing_rename_cleans_up_after_unlink() {
         st.ino
     };
 
+    struct ThreadJoinGuard<T, F: FnOnce()> {
+        handle: Option<std::thread::JoinHandle<T>>,
+        on_drop: Option<F>,
+    }
+
+    impl<T, F: FnOnce()> ThreadJoinGuard<T, F> {
+        fn new(handle: std::thread::JoinHandle<T>, on_drop: F) -> Self {
+            Self {
+                handle: Some(handle),
+                on_drop: Some(on_drop),
+            }
+        }
+
+        fn join(mut self) -> T {
+            if let Some(f) = self.on_drop.take() {
+                f();
+            }
+            self.handle
+                .take()
+                .expect("thread handle present")
+                .join()
+                .expect("thread B must not panic")
+        }
+    }
+
+    impl<T, F: FnOnce()> Drop for ThreadJoinGuard<T, F> {
+        fn drop(&mut self) {
+            if let Some(f) = self.on_drop.take() {
+                f();
+            }
+            if let Some(h) = self.handle.take() {
+                let _ = h.join();
+            }
+        }
+    }
+
     // Interleaving 1: pause B's cold Lookup("new_a.txt") before the service answers, run
     // A's rename("old_a.txt" -> "new_a.txt") to completion, then release B's Lookup.
     // On `main`, A's rename has already inserted "new_a.txt" in the local dentry cache, so
@@ -5990,26 +6026,25 @@ fn cold_lookup_new_name_racing_rename_cleans_up_after_unlink() {
             None
         })));
 
-        let release_on_panic = ReleaseOnDrop::new({
-            let release_b = Arc::clone(&release_b);
-            move || release_b.signal()
-        });
-
         let domain_b = Arc::clone(&sb.domain);
         let vfs_b = Arc::clone(&sb.vfs);
         let ctx_b = sb.ctx;
-        let t_b = std::thread::spawn(move || {
-            let thread = domain_b.register();
-            vfs_b.stat(&thread, ctx_b, b"/vol/new_a.txt")
-        });
+        let t_b = ThreadJoinGuard::new(
+            std::thread::spawn(move || {
+                let thread = domain_b.register();
+                vfs_b.stat(&thread, ctx_b, b"/vol/new_a.txt")
+            }),
+            {
+                let release_b = Arc::clone(&release_b);
+                move || release_b.signal()
+            },
+        );
 
         b_in_lookup.wait("thread B to enter Lookup(new_a.txt)");
         sb.vfs
             .rename(&sb.thread, sb.ctx, b"/vol/old_a.txt", b"/vol/new_a.txt", 0)
             .unwrap();
-        release_b.signal();
-        let b_res = t_b.join().expect("thread B must not panic");
-        drop(release_on_panic);
+        let b_res = t_b.join();
         transport.set_hook(None);
 
         match b_res {
@@ -6051,6 +6086,7 @@ fn cold_lookup_new_name_racing_rename_cleans_up_after_unlink() {
             handle.volume_fs().debug_table_counts()
         );
         assert_eq!(handle.volume_fs().debug_table_counts(), (0, 1, 1, 0, 0, 0));
+        assert_eq!(handle.volume_fs().debug_pending_lookup_count(), 0);
     }
 
     // Interleaving 2: pause B's cold Lookup("new_b.txt") before the service answers; let A's
@@ -6109,31 +6145,31 @@ fn cold_lookup_new_name_racing_rename_cleans_up_after_unlink() {
             _ => None,
         })));
 
-        let unstick_on_panic = ReleaseOnDrop::new({
-            let release_b = Arc::clone(&release_b);
-            let b_finished = Arc::clone(&b_finished);
-            move || {
-                release_b.signal();
-                b_finished.signal();
-            }
-        });
-
         let domain_b = Arc::clone(&sb.domain);
         let vfs_b = Arc::clone(&sb.vfs);
         let ctx_b = sb.ctx;
         let b_finished_t = Arc::clone(&b_finished);
-        let t_b = std::thread::spawn(move || {
-            let _done = ReleaseOnDrop::new(move || b_finished_t.signal());
-            let thread = domain_b.register();
-            vfs_b.stat(&thread, ctx_b, b"/vol/new_b.txt")
-        });
+        let t_b = ThreadJoinGuard::new(
+            std::thread::spawn(move || {
+                let _done = ReleaseOnDrop::new(move || b_finished_t.signal());
+                let thread = domain_b.register();
+                vfs_b.stat(&thread, ctx_b, b"/vol/new_b.txt")
+            }),
+            {
+                let release_b = Arc::clone(&release_b);
+                let b_finished = Arc::clone(&b_finished);
+                move || {
+                    release_b.signal();
+                    b_finished.signal();
+                }
+            },
+        );
 
         b_in_lookup.wait("thread B to enter Lookup(new_b.txt)");
         sb.vfs
             .rename(&sb.thread, sb.ctx, b"/vol/old_b.txt", b"/vol/new_b.txt", 0)
             .unwrap();
-        let b_res = t_b.join().expect("thread B must not panic");
-        drop(unstick_on_panic);
+        let b_res = t_b.join();
         transport.set_hook(None);
 
         match b_res {
@@ -6175,13 +6211,16 @@ fn cold_lookup_new_name_racing_rename_cleans_up_after_unlink() {
             handle.volume_fs().debug_table_counts()
         );
         assert_eq!(handle.volume_fs().debug_table_counts(), (0, 1, 1, 0, 0, 0));
+        assert_eq!(handle.volume_fs().debug_pending_lookup_count(), 0);
     }
 
     // Interleaving 3: pause B's cold Lookup("new_c.txt"), run A's rename, let a second mount
     // update attributes of "new_c.txt", then release B. `lookup_child_pinned` discards B's
-    // lookup via `find_child_under_parent_lock` without `on_inode_materialized`. When the
-    // second mount then unlinks "new_c.txt" and `sb` purges the stale dentry (freeing the
-    // inode via `on_inode_free_with_thread` without `on_entry_removed`), nothing may leak.
+    // lookup via `find_child_under_parent_lock` without `on_inode_materialized`. Because B's
+    // discarded lookup must NOT overwrite `entry_meta`, the next `stat("/vol/new_c.txt")`
+    // still revalidates false and refreshes the inode's size to `updated_payload.len()`.
+    // When the second mount then unlinks "new_c.txt" and `sb` purges the stale dentry (freeing
+    // the inode via `on_inode_free_with_thread` without `on_entry_removed`), nothing may leak.
     {
         let sb_remote = SandboxVfs::new();
         let _remote_handle =
@@ -6207,18 +6246,19 @@ fn cold_lookup_new_name_racing_rename_cleans_up_after_unlink() {
             None
         })));
 
-        let release_on_panic = ReleaseOnDrop::new({
-            let release_b = Arc::clone(&release_b);
-            move || release_b.signal()
-        });
-
         let domain_b = Arc::clone(&sb.domain);
         let vfs_b = Arc::clone(&sb.vfs);
         let ctx_b = sb.ctx;
-        let t_b = std::thread::spawn(move || {
-            let thread = domain_b.register();
-            vfs_b.stat(&thread, ctx_b, b"/vol/new_c.txt")
-        });
+        let t_b = ThreadJoinGuard::new(
+            std::thread::spawn(move || {
+                let thread = domain_b.register();
+                vfs_b.stat(&thread, ctx_b, b"/vol/new_c.txt")
+            }),
+            {
+                let release_b = Arc::clone(&release_b);
+                move || release_b.signal()
+            },
+        );
 
         b_in_lookup.wait("thread B to enter Lookup(new_c.txt)");
         sb.vfs
@@ -6250,9 +6290,7 @@ fn cold_lookup_new_name_racing_rename_cleans_up_after_unlink() {
             .close(&sb_remote.thread, &sb_remote.fds, r_fd)
             .unwrap();
 
-        release_b.signal();
-        let b_res = t_b.join().expect("thread B must not panic");
-        drop(release_on_panic);
+        let b_res = t_b.join();
         transport.set_hook(None);
 
         match b_res {
@@ -6264,6 +6302,16 @@ fn cold_lookup_new_name_racing_rename_cleans_up_after_unlink() {
         assert_eq!(
             sb.vfs.stat(&sb.thread, sb.ctx, b"/vol/old_c.txt"),
             Err(Errno::ENOENT)
+        );
+        let st_refreshed = sb
+            .vfs
+            .stat(&sb.thread, sb.ctx, b"/vol/new_c.txt")
+            .expect("moved file stat must succeed");
+        assert_eq!(st_refreshed.ino, ino);
+        assert_eq!(
+            st_refreshed.size,
+            updated_payload.len() as u64,
+            "stat after discarded lookup must revalidate false and refresh remote size"
         );
         let rfd = sb
             .vfs
@@ -6295,6 +6343,7 @@ fn cold_lookup_new_name_racing_rename_cleans_up_after_unlink() {
             handle.volume_fs().debug_table_counts()
         );
         assert_eq!(handle.volume_fs().debug_table_counts(), (0, 1, 1, 0, 0, 0));
+        assert_eq!(handle.volume_fs().debug_pending_lookup_count(), 0);
     }
 
     assert!(handle.take_last_error().is_none());
