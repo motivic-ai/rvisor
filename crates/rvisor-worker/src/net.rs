@@ -621,7 +621,7 @@ impl Drop for WorkerNet {
 
 /// Connect to `path` without blocking past `deadline`, even when the listener's accept
 /// queue is full (a blocking `connect` would wait there with no bound).
-fn connect_by(path: &Path, deadline: Instant) -> io::Result<UnixStream> {
+pub(crate) fn connect_by(path: &Path, deadline: Instant) -> io::Result<UnixStream> {
     use rustix::net::{AddressFamily, SocketAddrUnix, SocketFlags, SocketType};
     let addr = SocketAddrUnix::new(path)?;
     loop {

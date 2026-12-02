@@ -233,6 +233,45 @@ impl BlobSpiller {
         }
     }
 
+    /// Write the leading `min(preview_bytes, val.byte_len())` bytes of `val` as a length-prefixed
+    /// `bytes` field into `w`. For spilled values, reads only that prefix range via
+    /// [`BlobStore::get_range`], never the full blob.
+    #[inline]
+    pub fn write_preview_bytes(
+        &self,
+        val: &StoredValue,
+        preview_bytes: usize,
+        w: &mut BinWriter,
+    ) -> Result<(), DataError> {
+        let take = preview_bytes.min(val.byte_len());
+        if take == 0 {
+            w.write_bytes(&[]);
+            return Ok(());
+        }
+        match val {
+            StoredValue::Inline(v) => {
+                w.write_bytes(&v[..take]);
+                Ok(())
+            }
+            StoredValue::SharedSlice { buf, start, .. } => {
+                let s = *start as usize;
+                w.write_bytes(&buf[s..s + take]);
+                Ok(())
+            }
+            StoredValue::Spilled { blob_id, .. } => {
+                let bytes = self.store.get_range(blob_id, 0, take)?;
+                if bytes.len() != take {
+                    return Err(DataError::InternalError(format!(
+                        "blob store short range read: expected {take} bytes, got {}",
+                        bytes.len()
+                    )));
+                }
+                w.write_bytes(&bytes);
+                Ok(())
+            }
+        }
+    }
+
     /// Encode a [`StoredValue`] for WAL persistence (`inline_for_replication == true` forces raw
     /// bytes so followers with independent local blob stores stay self-contained).
     pub fn encode_wal_value(

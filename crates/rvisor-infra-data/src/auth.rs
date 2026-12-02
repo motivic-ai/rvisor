@@ -142,6 +142,7 @@ pub const fn is_read_opcode(opcode: Opcode) -> bool {
         | Opcode::QueueStatsV2
         | Opcode::DictGet
         | Opcode::DictKeys
+        | Opcode::DictScan
         | Opcode::DictLen
         | Opcode::CounterGet
         | Opcode::LockCheck
@@ -310,6 +311,7 @@ mod tests {
             (Opcode::DictDelete, false),
             (Opcode::DictCas, false),
             (Opcode::DictKeys, true),
+            (Opcode::DictScan, true),
             (Opcode::DictTx, false),
             (Opcode::DictLen, true),
             (Opcode::DictClear, false),
