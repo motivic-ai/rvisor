@@ -622,7 +622,7 @@ exit_counters[16]: mmio_exits_median=451.0 queue_notify_exits_median=0.0
 
 ## Guest kernel with initial RAM disk support: boot against the kernel before (`console_probe`)
 
-The x86-64 guest fixture's kernel gained `CONFIG_BLK_DEV_INITRD`, with every `CONFIG_RD_*` decompressor off (`fixtures/vivid/x86_64.config`, issue #2149): a machine can now be given an uncompressed cpio archive whose `/init` the kernel runs before any root disk is mounted (`MachineConfig::initrd`). This checks the boot of a guest that is passed none, which is every guest today. Same method as the three sections above: `console_probe` against the fixture built from the fragment before the change and from the one after it.
+The x86-64 guest fixture's kernel gained `CONFIG_BLK_DEV_INITRD`, with every `CONFIG_RD_*` decompressor off (`fixtures/vivid/x86_64.config`, issue #2149): a machine can now be given an uncompressed cpio archive whose `/init` the kernel runs before any root disk is mounted (`MachineConfig::initrd`). This checks the boot of a guest that is passed none. Same method as the three sections above: `console_probe` against the fixture built from the fragment before the change and from the one after it.
 
 ### Environment
 
@@ -650,7 +650,7 @@ Four runs, each of six pairs of invocations back to back with one binary, altern
 | 3 | 6 | before | 154.20 to 163.87 | 158.63 to 167.21 | 161.58 | 161.44 | 4 of 6 | 4 of 6 |
 | 4 | 6 | after | 158.18 to 178.55 | 160.64 to 170.94 | 161.70 | 163.31 | 4 of 6 | 2 of 6 |
 
-"After" was the higher in 17 of the 24 pairs, and the median of a run's six pair differences was +2.28, +4.00, +0.98 and +2.18 ms. Within a run the invocations of one kernel differ by 183.3, 3.5, 9.7 and 20.4 ms before, and by 112.8, 9.0, 8.6 and 10.3 ms after. The order does not account for it: the second invocation of a pair was the higher in 11 of 24. A difference of a few milliseconds may be there; a host that is not shared would be needed to size it.
+"After" was the higher in 17 of the 24 pairs, and the median of a run's six pair differences was +2.28, +4.00, +0.98 and +2.18 ms. Within a run the invocations of one kernel differ by 183.3, 3.5, 9.7 and 20.4 ms before, and by 112.8, 9.0, 8.6 and 10.3 ms after. The second invocation of a pair was the higher in 11 of 24, and the median pair difference was positive with either kernel first. A difference of a few milliseconds may be there; these runs do not size it.
 
 With the 256-entry queue "after" was the higher in 3, 5, 3 and 2 of 6 pairs. The sum of the captured initcalls with the 16-entry queue was higher after in 2, 1, 1 and 2 of 6. The median count of MMIO exits with the 16-entry queue was higher after in 6, 5, 4 and 4 of 6, by between -5.5 and +17.5 a pair; this record does not say where they come from.
 

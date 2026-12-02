@@ -417,10 +417,13 @@ fn read_initrd(path: &Path, ram_bytes: u64) -> Result<Vec<u8>, StartFailure> {
     if meta.len() > ram_bytes {
         return Err(start_failure_from_vivid(Error::InitrdTooLarge));
     }
+    read_at_most(file, ram_bytes).map_err(|err| fail(&err))
+}
+
+/// The file can grow after its length was checked; what is read cannot.
+fn read_at_most(reader: impl Read, limit: u64) -> io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
-    file.take(ram_bytes)
-        .read_to_end(&mut bytes)
-        .map_err(|err| fail(&err))?;
+    reader.take(limit).read_to_end(&mut bytes)?;
     Ok(bytes)
 }
 
@@ -491,6 +494,13 @@ mod tests {
     use crate::machine::FatalExit;
 
     use super::*;
+
+    #[test]
+    fn an_initial_ram_disk_that_grew_is_read_up_to_its_limit() {
+        let grown = [7u8; 65536];
+        assert_eq!(read_at_most(&grown[..], 4096).unwrap(), [7u8; 4096]);
+        assert_eq!(read_at_most(&grown[..1], 4096).unwrap(), [7u8]);
+    }
 
     #[test]
     fn exit_outcome_mappings() {
