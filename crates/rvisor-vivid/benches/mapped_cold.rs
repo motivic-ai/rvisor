@@ -299,7 +299,7 @@ mod bench {
         let image = open(&image_path, false);
         let resolve_image = {
             let (armed, held_pages) = (Arc::clone(&armed), Arc::clone(&held_pages));
-            move |memory: &MappedMemory<'_>, offset: u64, _: u64| {
+            move |memory: &MappedMemory, offset: u64, _: u64| {
                 if armed.load(Ordering::Acquire) {
                     held_pages.fetch_add(1, Ordering::AcqRel);
                     thread::sleep(EXEC_PAGE_DELAY);
@@ -315,7 +315,7 @@ mod bench {
         let (disk_cold, pmem_cold) = (Arc::<ColdUnits>::default(), Arc::<ColdUnits>::default());
         let resolve_cold = {
             let cold = Arc::clone(&pmem_cold);
-            move |memory: &MappedMemory<'_>, offset: u64, _: u64| {
+            move |memory: &MappedMemory, offset: u64, _: u64| {
                 cold.wait_if_first(offset);
                 memory.fill(offset, &[0u8; PAGE as usize])
             }
