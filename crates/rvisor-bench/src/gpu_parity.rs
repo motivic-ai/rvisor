@@ -16,6 +16,10 @@
 //! - `restore_to_verified_ms`: the restore request to the first full byte check that passes on
 //!   the destination (wall clock on both sides, one host).
 //!
+//! With `--columns warden --clone`, a second warden starts from the live snapshot on the same
+//! card while the source serves. The row times clone readiness and verification, measures the
+//! longest source launch gap over that interval, and samples device memory with both running.
+//!
 //! A step that did not run is unavailable with its reason, never a pass and never a zero. Every
 //! repeat is a raw row, failed ones included.
 
@@ -125,6 +129,36 @@ pub const METRICS: &[(&str, bool, &str)] = &[
         "live_restore_to_verified_ms",
         false,
         "restore of the live checkpoint: request to first full byte check passed",
+    ),
+    (
+        "clone_to_ready_ms",
+        false,
+        "clone request to the second warden's ready",
+    ),
+    (
+        "clone_to_verified_ms",
+        false,
+        "clone request to its first full byte check passed",
+    ),
+    (
+        "clone_helper_resume_ms",
+        false,
+        "the guest helper's resume inside the clone",
+    ),
+    (
+        "clone_disk_read_bytes",
+        false,
+        "bytes read from storage by the clone's processes alive at its first full check (a lower bound)",
+    ),
+    (
+        "clone_source_longest_gap_ms",
+        false,
+        "longest gap between completed source launches from clone request through verification",
+    ),
+    (
+        "clone_device_used_bytes",
+        false,
+        "device memory in use with the verified clone and source running on the same card",
     ),
     (
         "restore_message_to_ready_ms",
@@ -319,6 +353,7 @@ pub struct GpuParityConfig {
     pub runsc: Option<PathBuf>,
     /// Drop the page cache of every snapshot file in the store before each restore.
     pub drop_cache: bool,
+    pub clone_live: bool,
     pub restore_fault: Option<RestoreFault>,
     pub restore_fault_after: Duration,
     pub restore_fault_reply_within: Option<Duration>,
@@ -335,6 +370,7 @@ impl Default for GpuParityConfig {
             cuda_checkpoint: None,
             runsc: None,
             drop_cache: true,
+            clone_live: false,
             restore_fault: None,
             restore_fault_after: Duration::from_secs(30),
             restore_fault_reply_within: None,
@@ -352,6 +388,12 @@ impl GpuParityConfig {
         }
         if self.restore_fault.is_some() && self.columns != ["warden"] {
             return Err("--restore-fault requires --columns to be exactly warden".to_owned());
+        }
+        if self.clone_live && self.columns != ["warden"] {
+            return Err("--clone requires --columns to be exactly warden".to_owned());
+        }
+        if self.clone_live && self.restore_fault.is_some() {
+            return Err("--clone cannot be used with --restore-fault".to_owned());
         }
         if self.restore_fault_after.is_zero() {
             return Err("--restore-fault-after requires a positive integer in seconds".to_owned());
@@ -516,6 +558,10 @@ fn ops_completed_between(ops: &[Op], from_real_ns: u64, to_real_ns: u64) -> usiz
         .count()
 }
 
+fn clone_source_gap(ops: &[Op], request: u64, verified: u64) -> Option<Result<f64, String>> {
+    (ops.last()?.2 > verified).then(|| live_interruption_ms(ops, request, verified))
+}
+
 /// One repeat of one column at one size.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct RunRow {
@@ -556,6 +602,7 @@ pub struct GpuParityReport {
     pub gpu_name: Option<String>,
     pub probe_sha256: Option<String>,
     pub runsc_version: Option<String>,
+    pub clone_live: bool,
     pub restore_fault: Option<String>,
     pub cache: &'static str,
     pub columns: Vec<String>,
@@ -671,6 +718,9 @@ impl GpuParityReport {
         if let Some(fault) = &self.restore_fault {
             out.push_str(&format!("restore fault: {fault}\n"));
         }
+        if self.clone_live {
+            out.push_str("clone: live snapshot on the source GPU\n");
+        }
         for (column, reason) in &self.column_unavailable {
             out.push_str(&format!("column {column} unavailable: {reason}\n"));
         }
@@ -764,8 +814,13 @@ impl GpuParityReport {
             .iter()
             .map(|(k, v)| format!("\"{k}\":\"{}\"", escape_json(v)))
             .collect();
+        let clone = if self.clone_live {
+            "\"clone\":true,"
+        } else {
+            ""
+        };
         format!(
-            "{{\"scoreboard\":\"gpu-parity\",\"kernel\":\"{}\",\"driver_version\":{},\"gpu_name\":{},\"probe_sha256\":{},\"runsc_version\":{},\"restore_fault\":{},\"cache\":\"{}\",\"column_unavailable\":{{{}}},\"rows\":[{}]}}",
+            "{{\"scoreboard\":\"gpu-parity\",\"kernel\":\"{}\",\"driver_version\":{},\"gpu_name\":{},\"probe_sha256\":{},\"runsc_version\":{},\"restore_fault\":{},{clone}\"cache\":\"{}\",\"column_unavailable\":{{{}}},\"rows\":[{}]}}",
             escape_json(&self.kernel),
             opt(&self.driver_version),
             opt(&self.gpu_name),
@@ -1183,25 +1238,61 @@ fn check_survivors(tree: FaultTree) -> Result<(), String> {
     }
 }
 
-fn parse_device_used_bytes(stdout: &str) -> Option<u64> {
+fn parse_device_memory_bytes(stdout: &str) -> Option<u64> {
     stdout.trim().parse::<u64>().ok()?.checked_mul(1 << 20)
 }
 
-fn device_used_bytes(uuid: &str, timeout: Duration) -> Result<u64, String> {
+fn parse_device_used_and_total_bytes(stdout: &str) -> Option<(u64, u64)> {
+    let mut lines = stdout.trim().lines();
+    let (used, total) = lines.next()?.split_once(',')?;
+    if lines.next().is_some() {
+        return None;
+    }
+    Some((
+        parse_device_memory_bytes(used)?,
+        parse_device_memory_bytes(total)?,
+    ))
+}
+
+fn query_device_memory(uuid: &str, fields: &str, timeout: Duration) -> Result<String, String> {
     if uuid.is_empty() {
         return Err("selected GPU has no UUID".to_owned());
     }
     let mut cmd = Command::new("nvidia-smi");
-    cmd.args([
-        "-i",
-        uuid,
-        "--query-gpu=memory.used",
-        "--format=csv,noheader,nounits",
-    ]);
+    cmd.args(["-i", uuid])
+        .arg(format!("--query-gpu={fields}"))
+        .arg("--format=csv,noheader,nounits");
     let (stdout, _, _) =
         run_command_with_timeout(cmd, timeout).map_err(|e| format!("nvidia-smi -i {uuid}: {e}"))?;
-    parse_device_used_bytes(&stdout)
+    Ok(stdout)
+}
+
+fn device_used_bytes(uuid: &str, timeout: Duration) -> Result<u64, String> {
+    let stdout = query_device_memory(uuid, "memory.used", timeout)?;
+    parse_device_memory_bytes(&stdout)
         .ok_or_else(|| format!("invalid nvidia-smi memory.used for {uuid}: {stdout:?}"))
+}
+
+fn device_used_and_total_bytes(uuid: &str) -> Result<(u64, u64), String> {
+    let stdout = query_device_memory(uuid, "memory.used,memory.total", Duration::from_secs(10))?;
+    parse_device_used_and_total_bytes(&stdout).ok_or_else(|| {
+        format!("invalid nvidia-smi memory.used,memory.total for {uuid}: {stdout:?}")
+    })
+}
+
+fn clone_fits(row: &mut RunRow, used: u64, device_bytes: u64, total: u64) -> bool {
+    if u128::from(used) + u128::from(device_bytes) + (512 << 20) <= u128::from(total) {
+        return true;
+    }
+    let reason = format!(
+        "{used} bytes used + {device_bytes} probe bytes + 512 MiB exceeds {total} bytes total"
+    );
+    for &(key, _, _) in METRICS {
+        if key.starts_with("clone_") {
+            row.lacks(&[key], &reason);
+        }
+    }
+    false
 }
 
 fn check_device_memory(row: &mut RunRow, uuid: &str, before: u64) -> Result<(), String> {
@@ -1559,6 +1650,7 @@ fn send_restore(
     n: u32,
     job_id: JobId,
     manifest: BlobId,
+    mode: SpawnMode,
 ) -> Result<(), String> {
     session.send(
         &WardenControlMessage::StartFromManifest(WardenStartFromManifest {
@@ -1568,17 +1660,25 @@ fn send_restore(
             epoch: PlacementEpoch(u64::from(n)),
             manifest,
             spec_blob: BlobId::ZERO,
-            mode: SpawnMode::Resume,
+            mode,
             lease_deadline_ms: LEASE_MS,
         }),
         RESTORE_START_ID,
     )
 }
 
+enum RestoreTarget<'a> {
+    Stop(&'a mut RunRow),
+    Live,
+    Clone {
+        row: &'a mut RunRow,
+        source: &'a StampedLog,
+    },
+}
+
 /// Starts warden `n` from `manifest` and ends it once its first full check has passed. The
 /// request is taken before the broker and the warden are started, as a `runsc restore` cannot
-/// leave its own start out. The destination's first launch has to be after `floor_seq`. With
-/// `row`, the attribution of this restore goes into it.
+/// leave its own start out. The destination's first launch has to be after `floor_seq`.
 fn restore_warden(
     ctx: &WardenCtx<'_>,
     tmp: &Path,
@@ -1586,14 +1686,18 @@ fn restore_warden(
     job_id: JobId,
     manifest: BlobId,
     floor_seq: u64,
-    row: Option<&mut RunRow>,
+    target: RestoreTarget<'_>,
 ) -> Result<Restored, String> {
+    let mode = match &target {
+        RestoreTarget::Clone { .. } => SpawnMode::Clone,
+        _ => SpawnMode::Resume,
+    };
     let request = realtime_ns();
     let t0 = Instant::now();
     let (mut broker, mut session) = spawn_warden(ctx, tmp, n)?;
     let log = session.stdout_log();
     let sent = Instant::now();
-    send_restore(&mut session, n, job_id, manifest)?;
+    send_restore(&mut session, n, job_id, manifest, mode)?;
     match session.recv()? {
         WardenControlMessage::Ready => {}
         WardenControlMessage::Error { code, message } => {
@@ -1607,28 +1711,59 @@ fn restore_warden(
     let ready_ms = t0.elapsed().as_secs_f64() * 1000.0;
     let message_to_ready_ms = sent.elapsed().as_secs_f64() * 1000.0;
     let helper_ms = session.wait_helper_resume_ms(Duration::from_secs(2))?;
-    let backing = session.resume_read_line(Duration::from_millis(500));
+    let backing = if mode == SpawnMode::Resume {
+        session.resume_read_line(Duration::from_millis(500))
+    } else {
+        String::new()
+    };
     let (first_op, verified) = wait_destination(&log, floor_seq)?;
     let dest = session.pid();
     let disk_read_bytes = tree_sum(dest, "io", "read_bytes:");
-    if let Some(row) = row {
-        row.set("restore_message_to_ready_ms", message_to_ready_ms);
-        row.set("helper_resume_ms", helper_ms);
-        set_backing_counters(row, &backing);
-        if let Some(b) = tree_peak_rss_bytes(dest) {
-            row.set("restore_peak_rss_bytes", b);
+    match target {
+        RestoreTarget::Clone { row, source } => {
+            row.set("clone_to_ready_ms", ready_ms);
+            row.set("clone_to_verified_ms", ms_between(request, verified));
+            row.set("clone_helper_resume_ms", helper_ms);
+            if let Some(b) = disk_read_bytes {
+                row.set("clone_disk_read_bytes", b);
+            } else {
+                row.lacks(
+                    &["clone_disk_read_bytes"],
+                    "no readable /proc/<pid>/io in the clone's process tree",
+                );
+            }
+            let gap = wait_log(
+                source,
+                STEP_TIMEOUT,
+                "a source launch after clone verification",
+                |lines| clone_source_gap(&ops_of(lines), request, verified),
+            )?;
+            row.set("clone_source_longest_gap_ms", gap);
+            row.set(
+                "clone_device_used_bytes",
+                device_used_bytes(ctx.gpu_uuid, Duration::from_secs(10))? as f64,
+            );
         }
-        if let Some(b) = tree_pss_bytes(dest) {
-            row.set("restore_pss_bytes", b);
-        }
-        if let Some(b) = disk_read_bytes {
-            row.set("restore_disk_read_bytes", b);
-        }
-        if let Some(n) = tree_sum(dest, "io", "syscr:") {
-            row.set("restore_read_calls", n);
-        }
-        if let Some(b) = tree_sum(dest, "io", "rchar:") {
-            row.set("restore_read_call_bytes", b);
+        RestoreTarget::Live => {}
+        RestoreTarget::Stop(row) => {
+            row.set("restore_message_to_ready_ms", message_to_ready_ms);
+            row.set("helper_resume_ms", helper_ms);
+            set_backing_counters(row, &backing);
+            if let Some(b) = tree_peak_rss_bytes(dest) {
+                row.set("restore_peak_rss_bytes", b);
+            }
+            if let Some(b) = tree_pss_bytes(dest) {
+                row.set("restore_pss_bytes", b);
+            }
+            if let Some(b) = disk_read_bytes {
+                row.set("restore_disk_read_bytes", b);
+            }
+            if let Some(n) = tree_sum(dest, "io", "syscr:") {
+                row.set("restore_read_calls", n);
+            }
+            if let Some(b) = tree_sum(dest, "io", "rchar:") {
+                row.set("restore_read_call_bytes", b);
+            }
         }
     }
     session.send(
@@ -1723,7 +1858,7 @@ fn fault_restore_warden(
     let broker_pid = broker.inner_mut().id();
     let mut writer = session.control_writer()?;
     let sent = Instant::now();
-    send_restore(&mut session, 2, job_id, manifest)?;
+    send_restore(&mut session, 2, job_id, manifest, SpawnMode::Resume)?;
     let after = ctx.config.restore_fault_after;
     let mut tree = FaultTree::new();
     let (reply, replied, (injection, recorded, read_bytes)) = thread::scope(|scope| {
@@ -1853,12 +1988,37 @@ fn run_warden(ctx: &WardenCtx<'_>, mib: u64, run: usize, row: &mut RunRow) -> Re
         }
     }
     let log1 = s1.stdout_log();
-    row.set("device_bytes", wait_serving(&log1)? as f64);
+    let device_bytes = wait_serving(&log1)?;
+    row.set("device_bytes", device_bytes as f64);
 
     let from_line = log_len(&log1);
     let (live_committed, live) = snapshot(&mut s1, &store, ctx, SnapshotMode::Fork, 2)?;
     wait_served_after(&log1, from_line, live.durable)?;
     set_live_scores(row, &log_snapshot(&log1), &live)?;
+
+    let drop_caches = || {
+        if ctx.config.drop_cache {
+            drop_caches_since(&[(blob_dir, ctx.image_files)], false)
+        } else {
+            Ok(0.0)
+        }
+    };
+    if ctx.config.clone_live {
+        let (used, total) = device_used_and_total_bytes(ctx.gpu_uuid)?;
+        if clone_fits(row, used, device_bytes, total) {
+            drop_caches()?;
+            restore_warden(
+                ctx,
+                tmp.path(),
+                5,
+                JobId::new(22, 200 + run as u64),
+                live_committed.manifest,
+                last_seq_before(&log_snapshot(&log1), live.request)?,
+                RestoreTarget::Clone { row, source: &log1 },
+            )
+            .map_err(|e| format!("live snapshot clone: {e}"))?;
+        }
+    }
 
     let (stop_committed, stop) = snapshot(&mut s1, &store, ctx, SnapshotMode::Stop, 3)?;
     set_stop_scores(row, &stop);
@@ -1884,13 +2044,6 @@ fn run_warden(ctx: &WardenCtx<'_>, mib: u64, run: usize, row: &mut RunRow) -> Re
     broker1.kill_and_wait();
     let mut lines = log_snapshot(&log1);
 
-    let drop_caches = || {
-        if ctx.config.drop_cache {
-            drop_caches_since(&[(blob_dir, ctx.image_files)], false)
-        } else {
-            Ok(0.0)
-        }
-    };
     row.set("cache_dropped_bytes", drop_caches()?);
     if let Some(fault) = ctx.config.restore_fault {
         return fault_restore_warden(ctx, tmp.path(), job_id, stop_committed.manifest, fault, row);
@@ -1902,7 +2055,7 @@ fn run_warden(ctx: &WardenCtx<'_>, mib: u64, run: usize, row: &mut RunRow) -> Re
         job_id,
         stop_committed.manifest,
         last_seq(&lines)?,
-        Some(row),
+        RestoreTarget::Stop(row),
     )?;
     drop_caches()?;
     let from_live = restore_warden(
@@ -1912,7 +2065,7 @@ fn run_warden(ctx: &WardenCtx<'_>, mib: u64, run: usize, row: &mut RunRow) -> Re
         job_id,
         live_committed.manifest,
         last_seq_before(&lines, live.request)?,
-        None,
+        RestoreTarget::Live,
     )?;
     set_restore_scores(row, &from_stop, &from_live);
     set_first_full_check(row, "source_full_check_ms", &lines);
@@ -2233,6 +2386,7 @@ pub fn run_gpu_parity_scoreboard(config: &GpuParityConfig) -> Result<GpuParityRe
         probe_sha256: None,
         runsc_version: None,
         restore_fault: config.fault_description(),
+        clone_live: config.clone_live,
         cache: if config.drop_cache { "dropped" } else { "kept" },
         columns: COLUMNS
             .iter()
@@ -2407,11 +2561,97 @@ mod tests {
 
     #[test]
     fn device_used_bytes_requires_one_card_in_mib() {
-        assert_eq!(parse_device_used_bytes(" 12 \n"), Some(12 << 20));
-        assert_eq!(parse_device_used_bytes("0\n"), Some(0));
+        assert_eq!(parse_device_memory_bytes(" 12 \n"), Some(12 << 20));
+        assert_eq!(parse_device_memory_bytes("0\n"), Some(0));
         for invalid in ["", "[N/A]", "12\n3\n", "18446744073709551615"] {
-            assert_eq!(parse_device_used_bytes(invalid), None);
+            assert_eq!(parse_device_memory_bytes(invalid), None);
         }
+    }
+
+    #[test]
+    fn used_and_total_memory_are_one_cards_mib_in_query_order() {
+        assert_eq!(
+            parse_device_used_and_total_bytes(" 12, 81920\n"),
+            Some((12 << 20, 81920 << 20))
+        );
+        for invalid in [
+            "12",
+            "12,",
+            "12, [N/A]",
+            "12, 18446744073709551615",
+            "12, 24\n2, 8",
+            "12,\n24",
+        ] {
+            assert_eq!(parse_device_used_and_total_bytes(invalid), None);
+        }
+    }
+
+    #[test]
+    fn insufficient_room_marks_each_clone_metric_and_preserves_the_row() {
+        let mut row = RunRow::new("warden", 1 << 30, 0);
+        let total = (2 << 30) + (512 << 20);
+        assert!(clone_fits(&mut row, 1 << 30, 1 << 30, total));
+        assert!(row.unavailable.is_empty());
+        assert!(!clone_fits(&mut row, 1 << 30, 1 << 30, total - 1));
+        let keys = [
+            "clone_to_ready_ms",
+            "clone_to_verified_ms",
+            "clone_helper_resume_ms",
+            "clone_disk_read_bytes",
+            "clone_source_longest_gap_ms",
+            "clone_device_used_bytes",
+        ];
+        assert_eq!(row.unavailable.len(), keys.len());
+        for key in keys {
+            let mut entries = METRICS.iter().filter(|m| m.0 == key);
+            assert!(!entries.next().unwrap().1);
+            assert!(entries.next().is_none(), "{key}");
+            assert_eq!(
+                row.unavailable[key],
+                "1073741824 bytes used + 1073741824 probe bytes + 512 MiB exceeds 2684354559 bytes total"
+            );
+        }
+        assert!(row.error.is_none());
+    }
+
+    #[test]
+    fn clone_requires_only_warden_and_excludes_restore_faults() {
+        let mut cfg = GpuParityConfig {
+            clone_live: true,
+            ..GpuParityConfig::default()
+        };
+        for columns in [
+            cfg.columns.clone(),
+            vec!["native".into()],
+            vec!["runsc".into(), "warden".into()],
+        ] {
+            cfg.columns = columns;
+            assert_eq!(
+                cfg.validate().unwrap_err(),
+                "--clone requires --columns to be exactly warden"
+            );
+        }
+        cfg.columns = vec!["warden".into()];
+        assert_eq!(cfg.validate(), Ok(()));
+        cfg.restore_fault = Some(RestoreFault::Terminate);
+        assert_eq!(
+            cfg.validate().unwrap_err(),
+            "--clone cannot be used with --restore-fault"
+        );
+    }
+
+    #[test]
+    fn clone_gap_ends_at_the_first_source_launch_strictly_after_verification() {
+        let lines: Vec<_> = [10, 210, 220, 230, 280, 500]
+            .into_iter()
+            .enumerate()
+            .map(|(seq, ms)| (0, op(seq as u64, ms, 1000 + ms)))
+            .collect();
+        let ops = ops_of(&lines);
+        let request = 1_215_000_000;
+        let verified = 1_230_000_000;
+        assert_eq!(clone_source_gap(&ops[..4], request, verified), None);
+        assert_eq!(clone_source_gap(&ops, request, verified), Some(Ok(50.0)));
     }
 
     #[test]
@@ -2626,6 +2866,7 @@ mod tests {
             gpu_name: None,
             probe_sha256: Some("ab".to_owned()),
             runsc_version: None,
+            clone_live: false,
             restore_fault: None,
             cache: "dropped",
             columns: COLUMNS.iter().map(|c| (*c).to_owned()).collect(),
