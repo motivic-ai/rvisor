@@ -47,8 +47,7 @@ pub const CURRENT_SHARD_SM_VERSION: ShardStateMachineVersion = SHARD_SM_VERSION_
 pub struct ShardCapabilities {
     /// Highest state-machine version supported by this replica's binary.
     pub supported_version: ShardStateMachineVersion,
-    /// Active state-machine version gated by the minimum across all current voters
-    /// (or the configured version for a single-node [`ShardLog`]).
+    /// The state-machine version this replica runs at.
     pub effective_version: ShardStateMachineVersion,
 }
 
