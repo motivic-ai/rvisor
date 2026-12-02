@@ -17,7 +17,7 @@
 
 use std::collections::VecDeque;
 use std::fs;
-use std::io;
+use std::io::{self, Read};
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, UdpSocket};
 use std::os::fd::AsFd;
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -593,6 +593,7 @@ fn live_tcp_stream_survives_worker_and_switch_live_upgrade_zero_drop() {
         new_net.switch().stats()
     );
     assert_eq!(new_net.switch().stats().tunnel_rx_datagrams, 3);
+    let rx_before = sb_a.pump.stats().rx_frames;
     send_edge_syn(
         &edge,
         &new_net,
@@ -603,6 +604,7 @@ fn live_tcp_stream_survives_worker_and_switch_live_upgrade_zero_drop() {
     );
     assert!(wait_until(Duration::from_secs(5), || {
         new_net.switch().stats().edge_ingress_delivered == 1
+            && sb_a.pump.stats().rx_frames == rx_before + 1
     }));
     assert_eq!(new_net.attached_sandbox_count(), 2);
     assert_eq!(new_net.switch().registered_sandbox_count(), 2);
@@ -1425,6 +1427,65 @@ fn net_edge_rejects_own_bound_tunnel_address() {
 }
 
 #[test]
+fn net_edge_rejects_plain_ipv4_address_of_mapped_tunnel() {
+    let mut cfg = NetConfig {
+        tunnel_bind: "[::ffff:127.0.0.1]:0".parse().unwrap(),
+        ..NetConfig::default()
+    };
+    let bound = WorkerNet::bind(&cfg).expect("bind IPv4-mapped loopback tunnel");
+    let edge = (Ipv4Addr::LOCALHOST, bound.tunnel_addr().port()).into();
+    cfg.edge_addrs.push(edge);
+    let err = bound
+        .start(&cfg, 1, REGION, TEST_KEY)
+        .err()
+        .expect("own edge accepted in plain IPv4 form");
+    assert!(
+        err.to_string().contains(&format!(
+            "--net-edge value `{edge}` matches the serving tunnel address"
+        )),
+        "{err}"
+    );
+}
+
+#[test]
+fn net_edge_delivers_from_another_host_on_the_tunnel_port() {
+    let mut cfg = NetConfig::default();
+    let (bound, edge) = (0..8)
+        .find_map(|_| {
+            let bound = WorkerNet::bind(&cfg).unwrap();
+            match UdpSocket::bind(("127.0.0.2", bound.tunnel_addr().port())) {
+                Ok(edge) => Some((bound, edge)),
+                Err(e) if e.kind() == io::ErrorKind::AddrInUse => None,
+                Err(e) => panic!("bind loopback edge: {e}"),
+            }
+        })
+        .expect("no free shared port for worker and edge in eight attempts");
+    cfg.edge_addrs.push(edge.local_addr().unwrap());
+    let net = bound.start(&cfg, 1, REGION, TEST_KEY).unwrap();
+    let tmp = TempDirGuard::new("same-port-edge");
+    let sandbox = attach_live_sandbox(
+        &net,
+        tmp.path(),
+        EDGE_JOB,
+        PlacementEpoch(1),
+        Instant::now() + Duration::from_secs(60),
+        None,
+    );
+    let rx_before = sandbox.pump.stats().rx_frames;
+    send_edge_syn(
+        &edge,
+        &net,
+        EDGE_JOB,
+        REGION,
+        TunnelFlags::EDGE_INGRESS,
+        TEST_KEY,
+    );
+    assert!(wait_until(Duration::from_secs(5), || {
+        sandbox.pump.stats().rx_frames == rx_before + 1
+    }));
+}
+
+#[test]
 fn net_edge_rejects_own_inherited_tunnel_address_and_active_keeps_forwarding() {
     let tmp = TempDirGuard::new("own-edge");
     let edge = edge_socket();
@@ -1433,7 +1494,7 @@ fn net_edge_rejects_own_inherited_tunnel_address_and_active_keeps_forwarding() {
         ..NetConfig::default()
     };
     let active = WorkerNet::start(&cfg, 1, REGION, TEST_KEY).unwrap();
-    let _sandbox = attach_live_sandbox(
+    let sandbox = attach_live_sandbox(
         &active,
         tmp.path(),
         EDGE_JOB,
@@ -1444,7 +1505,7 @@ fn net_edge_rejects_own_inherited_tunnel_address_and_active_keeps_forwarding() {
 
     let addr = active.tunnel_addr();
     cfg.edge_addrs.push(addr);
-    let (tx, rx) = UnixStream::pair().unwrap();
+    let (tx, mut rx) = UnixStream::pair().unwrap();
     active.prepare_live_upgrade(&tx).unwrap();
     let err = StandbyWorkerNet::prepare_from_peer(&cfg, 1, REGION, TEST_KEY, &rx)
         .err()
@@ -1454,7 +1515,10 @@ fn net_edge_rejects_own_inherited_tunnel_address_and_active_keeps_forwarding() {
             .contains(&format!("--net-edge value `{addr}`")),
         "{err}"
     );
+    rx.set_nonblocking(true).unwrap();
+    assert_eq!(rx.read(&mut [0]).expect("NIC bundle must remain unread"), 1);
 
+    let rx_before = sandbox.pump.stats().rx_frames;
     send_edge_syn(
         &edge,
         &active,
@@ -1465,6 +1529,7 @@ fn net_edge_rejects_own_inherited_tunnel_address_and_active_keeps_forwarding() {
     );
     assert!(wait_until(Duration::from_secs(5), || {
         active.switch().stats().edge_ingress_delivered == 1
+            && sandbox.pump.stats().rx_frames == rx_before + 1
     }));
 }
 

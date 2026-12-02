@@ -314,8 +314,18 @@ impl SwitchConfig {
     }
 
     pub(crate) fn validate_tunnel_addr(&self, local_addr: SocketAddr) -> Result<(), SwitchError> {
-        if self.authenticated_edges.contains(&local_addr) {
-            return Err(SwitchError::OwnTunnelEdge(local_addr));
+        fn canonical(addr: SocketAddr) -> SocketAddr {
+            match addr.ip().to_canonical() {
+                IpAddr::V4(ip) => (ip, addr.port()).into(),
+                IpAddr::V6(_) => addr,
+            }
+        }
+
+        let local = canonical(local_addr);
+        for &edge in &self.authenticated_edges {
+            if canonical(edge) == local {
+                return Err(SwitchError::OwnTunnelEdge(edge));
+            }
         }
         Ok(())
     }
@@ -3935,6 +3945,26 @@ mod tests {
     };
     use crate::nic::InMemoryNicPort;
     use crate::tunnel::UdpTunnelTransport;
+
+    #[test]
+    fn own_tunnel_edge_matches_mapped_ipv4_and_preserves_ipv6_zones() {
+        let mut cfg = SwitchConfig::new(1, 1, [0; 32], [0; 32]);
+        for (local, edge, own) in [
+            ("[::ffff:127.0.0.1]:42", "127.0.0.1:42", true),
+            ("127.0.0.1:42", "[::ffff:127.0.0.1]:42", true),
+            ("[::ffff:127.0.0.1]:42", "127.0.0.1:43", false),
+            ("[fe80::1%1]:42", "[fe80::1%2]:42", false),
+        ] {
+            let edge = edge.parse().unwrap();
+            cfg.authenticated_edges = HashSet::from([edge]);
+            let result = cfg.validate_tunnel_addr(local.parse().unwrap());
+            if own {
+                assert!(matches!(result, Err(SwitchError::OwnTunnelEdge(e)) if e == edge));
+            } else {
+                result.unwrap();
+            }
+        }
+    }
 
     struct CountingClock {
         now_ms: AtomicU64,

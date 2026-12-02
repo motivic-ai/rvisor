@@ -109,13 +109,15 @@ impl Personality {
                    --net-egress-block <ip:port:n> Egress port block for one sandbox (repeat for a pool)\n\
                    --net-tunnel-bind <ip:port>   UDP address for cross-host switch tunnel traffic (default: 127.0.0.1:0)\n\
                    --net-edge <ip:port>          Trusted regional edge tunnel address (repeatable, requires --net).\n\
-                                                 On a reply cache miss, the worker sends to the first entry as given, in any address form.\n\
-                                                 The switch checks each edge-ingress data frame's sender against the list exactly as the tunnel\n\
-                                                 socket reports it. A mismatch drops the frame and counts as unlisted if the datagram reaches the switch.\n\
-                                                 Use the socket's family, [::ffff:a.b.c.d]:port for IPv4 on dual-stack IPv6, and a numeric zone for link-local IPv6.\n\
-                                                 Startup rejects missing or unparseable values, unspecified, multicast or IPv4 broadcast addresses\n\
-                                                 in any spelling, port 0, duplicates, a zone outside link-local IPv6, a missing link-local zone,\n\
-                                                 and the serving tunnel socket's own address. When regional edges change, update the flags and restart every worker.\n\
+                                                 On a reply cache miss, the worker attempts the first entry as given. Match the sender as the socket reports it\n\
+                                                 ([::ffff:a.b.c.d]:port for IPv4 on dual-stack IPv6). With the wrong form, ingress is dropped or never arrives,\n\
+                                                 and the reply may fail or arrive. Authenticated, decoded edge-ingress data from an unlisted sender is dropped\n\
+                                                 and counted as unlisted. A bad MAC counts as an authentication failure from any sender. Unreceived datagrams count nowhere.\n\
+                                                 Startup rejects missing or malformed entries, port 0, duplicates, and unspecified, multicast or limited broadcast\n\
+                                                 (255.255.255.255) addresses, including IPv4-mapped forms. Subnet-directed broadcasts cannot be identified and are accepted.\n\
+                                                 Link-local IPv6 requires a nonzero numeric zone. All other addresses require a zero or absent zone.\n\
+                                                 The worker rejects its own tunnel address, including the equivalent IPv4-mapped or plain IPv4 form.\n\
+                                                 When regional edges change, update the flags and restart every worker.\n\
                    --egress-uplink <none|host>   Internet egress uplink mode (default: none; requires --net)\n\
                    --egress-uplink-allow <cidr>  CIDR permitted by host uplink (repeatable; requires --egress-uplink host)\n\
                    --egress-uplink-deny <cidr>   CIDR denied by host uplink (repeatable; requires --egress-uplink host)\n\
