@@ -7,6 +7,8 @@
 #
 # The selectors default to `--test kvm_machine_arm64`. Needs curl, cpio, python3, and either
 # qemu-system-aarch64 on PATH or docker (EL2_QEMU_IMAGE names an Alpine image to install it in).
+# Optional `EL2_GUEST_ENV` holds space-separated `NAME=value` pairs exported by `/init` before
+# running the tests (each pair must match `^[A-Za-z_][A-Za-z0-9_]*=[A-Za-z0-9_.,:/-]*$`).
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 
@@ -16,6 +18,22 @@ kernel_sha256=9e24e2ae4db247fe7f05034b7b2d351a0c8b1e5cb0f174e58789476493fd0b97
 kernel=$PWD/target/el2/vmlinuz-virt
 busybox=target/fixtures/aarch64-linux-musl/busybox
 [ $# -gt 0 ] || set -- --test kvm_machine_arm64
+
+guest_env_exports=""
+if [ -n "${EL2_GUEST_ENV:-}" ]; then
+    if [[ "$EL2_GUEST_ENV" == *$'\n'* ]]; then
+        echo "invalid EL2_GUEST_ENV: newline" >&2
+        exit 1
+    fi
+    read -r -a guest_env_pairs <<< "$EL2_GUEST_ENV"
+    for pair in ${guest_env_pairs[@]+"${guest_env_pairs[@]}"}; do
+        if [[ ! "$pair" =~ ^[A-Za-z_][A-Za-z0-9_]*=[A-Za-z0-9_.,:/-]*$ ]]; then
+            echo "invalid EL2_GUEST_ENV entry: $pair" >&2
+            exit 1
+        fi
+        guest_env_exports+="export $pair"$'\n'
+    done
+fi
 
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
@@ -31,6 +49,7 @@ fi
 root=$work/root
 mkdir -p "$root"/{bin,dev,proc,sys,tmp,tests}
 cp "$busybox" "$root/bin/busybox"
+ln -s busybox "$root/bin/sleep"
 cargo test -p rvisor-kernel-platform --target "$target" --no-run --message-format=json "$@" |
     python3 -c '
 import json, shutil, sys
@@ -39,13 +58,17 @@ for line in sys.stdin:
     if exe:
         shutil.copy(exe, sys.argv[1])
 ' "$root/tests"
-cat > "$root/init" <<'EOF'
+{
+    cat <<'EOF'
 #!/bin/busybox sh
 /bin/busybox mount -t devtmpfs dev /dev
 /bin/busybox mount -t proc proc /proc
 /bin/busybox mount -t sysfs sys /sys
 /bin/busybox mount -t tmpfs tmp /tmp
 /bin/busybox uname -srm
+EOF
+    printf '%s' "$guest_env_exports"
+    cat <<'EOF'
 rc=0
 [ -c /dev/kvm ] || { echo "no /dev/kvm in the guest"; rc=1; }
 for t in /tests/*; do
@@ -54,6 +77,7 @@ done
 echo "el2-exit=$rc"
 /bin/busybox poweroff -f
 EOF
+} > "$root/init"
 chmod +x "$root/init"
 (cd "$root" && find . | cpio -o -H newc --quiet | gzip -1) > "$work/initramfs.gz"
 
