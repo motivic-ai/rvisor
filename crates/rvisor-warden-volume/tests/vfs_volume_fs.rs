@@ -3538,6 +3538,51 @@ fn local_symlinks_lifecycle_without_spurious_volume_rpcs() {
     assert!(handle.take_last_error().is_none());
 }
 
+#[test]
+fn kept_directory_revalidates_again_after_its_attributes_change() {
+    let server = SharedMockVolumeServer::new(1651);
+    let blobs = MockBlobStore::new();
+    let sb = SandboxVfs::new();
+    let _handle = sb.mount_volume(b"/vol", &server, &blobs, 1651, JobId::new(16, 51));
+    let other = SharedVolumeMount::mount(
+        MountConfig::new(1651, JobId::new(16, 52), PlacementEpoch(1)),
+        MockTransport {
+            server: Arc::clone(&server),
+        },
+        Arc::clone(&blobs),
+        Arc::clone(&blobs),
+    )
+    .unwrap();
+
+    sb.vfs.mkdir(&sb.thread, sb.ctx, b"/vol/d", 0o755).unwrap();
+    sb.vfs
+        .mkdir(&sb.thread, sb.ctx, b"/vol/d/child", 0o755)
+        .unwrap();
+
+    // Another mount changes the directory's attributes while it has a cached child here.
+    let d = other.lookup(ROOT_INODE, "d").unwrap();
+    other
+        .setattr(d.inode, Some(0o750), None, None, None, None, None)
+        .unwrap();
+
+    // The first walk sees the change. Whether or not the kernel detaches the directory, the
+    // record must describe the entry again afterwards.
+    sb.vfs.lstat(&sb.thread, sb.ctx, b"/vol/d/child").unwrap();
+
+    // So a local symlink made under it now survives later walks through the directory.
+    sb.vfs
+        .symlink(&sb.thread, sb.ctx, b"target.txt", b"/vol/d/sym")
+        .unwrap();
+    for _ in 0..3 {
+        sb.vfs.lstat(&sb.thread, sb.ctx, b"/vol/d/child").unwrap();
+        assert_eq!(
+            sb.vfs.readlink(&sb.thread, sb.ctx, b"/vol/d/sym").unwrap(),
+            b"target.txt"
+        );
+    }
+    sb.vfs.unlink(&sb.thread, sb.ctx, b"/vol/d/sym").unwrap();
+}
+
 // ---------------------------------------------------------------------------
 // Test 17: Local symlink rename overwriting real file / symlink & real file overwriting symlink
 // ---------------------------------------------------------------------------

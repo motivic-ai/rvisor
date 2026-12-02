@@ -1295,6 +1295,17 @@ impl FsBacking for VolumeFsBacking {
             } else {
                 0
             };
+            // A directory the kernel cannot detach while it has cached children keeps its
+            // dentry and this lookup is discarded. Refresh the attributes of the record that
+            // already describes this same entry, or it would never revalidate again.
+            if attr.kind == VolFileKind::Directory
+                && let Some(meta) = guard.entry_meta.get_mut(&attr.inode)
+                && meta.vol_ino == attr.inode
+                && meta.parent_vol_ino == parent_vol_ino
+                && meta.name == name_str
+            {
+                meta.attr = attr.clone();
+            }
             guard.stage_pending_lookup(parent_vol_ino, name_str.to_owned(), attr.clone());
             backend_id
         };
