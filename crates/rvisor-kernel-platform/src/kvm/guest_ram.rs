@@ -275,7 +275,10 @@ impl GuestRam {
     /// `UFFDIO_WAKE`. This makes `map_piece` idempotent with respect to
     /// concurrent faults and concurrent [`Self::fill`] calls so a second
     /// supply cannot discard guest writes. When no [`MissingWatch`] is active,
-    /// the whole range is replaced with the private file mapping.
+    /// the whole range is replaced with the private file mapping. A watch that
+    /// has ended (stopped, or its watcher failed) but is still attached refuses
+    /// with [`PlatformError::InvalidArgument`]: its unsupplied pages are
+    /// inaccessible for good.
     ///
     /// This function is safe for callers without `unsafe`, including from a
     /// [`MissingWatch`] callback or any other thread concurrently with
@@ -2207,7 +2210,9 @@ mod tests {
             crate::sys::mprotect(src + 2 * ps, 2 * ps, 0).expect("protect the source's tail");
         }
         let inner = ram.mapping.active_watch().expect("active watch");
-        let res = inner.fill_range_raw(ram.mapping.base as usize, 0, src as *const u8, 4 * ps);
+        // SAFETY: nothing else refers to `src`; its first half is readable and its tail is not.
+        let res =
+            unsafe { inner.fill_range_raw(ram.mapping.base as usize, 0, src as *const u8, 4 * ps) };
         drop(inner);
         unmap_ram(src, 4 * ps);
         assert!(res.is_err(), "the fill must report the unreadable tail");

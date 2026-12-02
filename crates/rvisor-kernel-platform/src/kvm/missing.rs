@@ -368,8 +368,12 @@ fn uffdio_wake(uffd: RawFd, start: usize, len: usize) {
     let _ = unsafe { crate::sys::ioctl(uffd, UFFDIO_WAKE, (&raw mut range) as usize) };
 }
 
-// Returns how many bytes from the start are in place (copied, or found present) with the outcome.
-fn uffdio_copy_range(
+/// Returns how many bytes from the start are in place (copied, or found present) with the outcome.
+///
+/// # Safety
+///
+/// As [`WatchInner::fill_range_raw`].
+unsafe fn uffdio_copy_range(
     uffd: RawFd,
     dst_base: usize,
     src: *const u8,
@@ -383,14 +387,14 @@ fn uffdio_copy_range(
         let chunk = if single_page { page_size } else { remaining };
         let mut cp = UffdioCopy {
             dst: (dst_base + done) as u64,
-            src: (src as usize + done) as u64,
+            src: src.wrapping_add(done) as u64,
             len: chunk as u64,
             mode: 0,
             copy: 0,
         };
-        // SAFETY: `uffd` is a valid userfaultfd owned by `WatchInner` and `[dst, dst + chunk)`
-        // lies within the live `RamMapping` reservation, into which only atomic references are
-        // formed. The kernel reads the source itself and fails with `EFAULT` where it cannot.
+        // SAFETY: `uffd` is a valid userfaultfd owned by `WatchInner`, and the kernel places pages
+        // only inside ranges registered with it, into which only atomic references are formed.
+        // The caller upholds the condition on the source.
         let res = unsafe { crate::sys::ioctl(uffd, UFFDIO_COPY, (&raw mut cp) as usize) };
         match res {
             Ok(_) => {
@@ -463,11 +467,19 @@ impl WatchInner {
         offset: usize,
         bytes: &[u8],
     ) -> Result<(), PlatformError> {
-        self.fill_range_raw(base, offset, bytes.as_ptr(), bytes.len())
+        // SAFETY: `bytes` is a live shared slice for the whole call.
+        unsafe { self.fill_range_raw(base, offset, bytes.as_ptr(), bytes.len()) }
     }
 
-    // Takes the source as a pointer so that a test can pass one the kernel cannot read to the end.
-    pub(super) fn fill_range_raw(
+    /// [`Self::fill_range`] with the source as a pointer, so that a test can pass one the kernel
+    /// cannot read to the end.
+    ///
+    /// # Safety
+    ///
+    /// For the whole call, no `&mut` reference covers any byte of `[src, src + len)`, and every
+    /// byte of it that the kernel can read is one the caller may read. Bytes the kernel cannot
+    /// read are allowed: the copy stops there with an error.
+    pub(super) unsafe fn fill_range_raw(
         &self,
         base: usize,
         offset: usize,
@@ -488,13 +500,17 @@ impl WatchInner {
         for (run_start_page, run_pages) in runs {
             let rel_off = (run_start_page - start_page) * page_size;
             let dst = base + run_start_page * page_size;
-            let (done, res) = uffdio_copy_range(
-                self.uffd.as_raw_fd(),
-                dst,
-                src.wrapping_add(rel_off),
-                run_pages * page_size,
-                page_size,
-            );
+            // SAFETY: the run lies inside `[src, src + len)`, for which the caller upholds the
+            // condition.
+            let (done, res) = unsafe {
+                uffdio_copy_range(
+                    self.uffd.as_raw_fd(),
+                    dst,
+                    src.wrapping_add(rel_off),
+                    run_pages * page_size,
+                    page_size,
+                )
+            };
             // Pages in place are no longer missing even when a later one failed.
             state.clear_missing_range(run_start_page, done / page_size);
             res?;
@@ -635,7 +651,9 @@ where
     struct EndOnExit<'a>(&'a WatchInner, usize);
     impl Drop for EndOnExit<'_> {
         fn drop(&mut self) {
-            let on_its_own = !self.0.stop_requested.load(Ordering::Acquire);
+            // A panic in `on_fault` is an error even when a stop was already asked for.
+            let on_its_own =
+                std::thread::panicking() || !self.0.stop_requested.load(Ordering::Acquire);
             self.0
                 .end(self.1, on_its_own.then_some(PlatformError::Backend(EIO)));
         }

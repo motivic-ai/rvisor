@@ -6569,3 +6569,57 @@ fn machine_x86_64_missing_panicking_resolver_unblocks_vcpu_and_reports_error() {
         assert_eq!(machine.vcpus[0].run(), Err(PlatformError::Backend(14)));
     });
 }
+
+#[test]
+fn machine_x86_64_missing_resolver_panicking_during_stop_reports_error() {
+    let Some(kvm) = try_kvm() else {
+        return;
+    };
+    run_bounded(Duration::from_secs(10), move |note| {
+        let ram = GuestRam::reserve((8 * PAGE) as u64).expect("reserve");
+        let code: &[u8] = &[
+            0xa0, 0x00, 0x40, // mov al, [0x4000]
+            0xe6, 0x80, // out 0x80, al (must never be reached!)
+            0xf4, // hlt
+        ];
+        ram.write(0x1000, code).expect("write code");
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+        let (stopping_tx, stopping_rx) = std::sync::mpsc::channel::<()>();
+        let Some(watch) = try_watch_missing(&ram, &[(0x4000, (2 * PAGE) as u64)], move |_, _| {
+            let _ = entered_tx.send(());
+            let _ = stopping_rx.recv_timeout(Duration::from_secs(5));
+            // `stop` sets its flag before it joins this thread; give it time to get there.
+            std::thread::sleep(Duration::from_millis(300));
+            panic!("the resolver panics (this test expects it)")
+        }) else {
+            return;
+        };
+
+        let machine = X86_64::build(&kvm, &X86_64VmConfig, &[X86_64VcpuConfig]).expect("build");
+        machine.vm.set_ram(0, 0, &ram, false).expect("set_ram");
+        X86_64::set_boot_state(
+            &machine,
+            &X86_64BootState {
+                rip: 0x1000,
+                rsi: 0,
+                long_mode: None,
+            },
+        )
+        .expect("set_boot_state");
+
+        note("run into the missing page, then stop while the resolver is running".into());
+        std::thread::scope(|s| {
+            let runner = s.spawn(|| machine.vcpus[0].run());
+            entered_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("the resolver was called");
+            stopping_tx.send(()).expect("the resolver is waiting");
+            assert_eq!(watch.stop(), Err(PlatformError::Backend(5)));
+            assert_eq!(
+                runner.join().expect("vcpu thread panicked"),
+                Err(PlatformError::Backend(14))
+            );
+        });
+    });
+}
