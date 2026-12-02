@@ -27,8 +27,7 @@ use rvisor_vivid::arm64::layout::{
 use rvisor_vivid::arm64::{
     AgentChannelConfig, Arm64Machine, ConsoleConfig, ExtraDevices, FatalExit, LazyMapped,
     MAX_VIRTIO_DEVICES, MachineConfig, MachineExit, Mapped, MappedMemory, MappedPrepare,
-    MappedResolver,
-    PreparedMachine,
+    MappedResolver, PreparedMachine,
 };
 use rvisor_vivid::block::{
     Block, BlockBackend, FileBlockBackend, VIRTIO_BLK_S_OK, VIRTIO_BLK_T_IN,
