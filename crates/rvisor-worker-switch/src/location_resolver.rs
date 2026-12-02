@@ -29,12 +29,19 @@
 //!   (back): **marks** (negative and error entries) and **positives**. When the table is full and
 //!   a new ID is stored, if the marks list is non-empty its front (the oldest mark, expired or
 //!   not) is evicted; otherwise the front of the positives list (the least recently fetched) is
-//!   evicted — one eviction per store, O(1) in the worst case. Consequently, a sandbox scanning
-//!   unknown IDs can only evict other marks (each of which costs one more fetch when asked again;
-//!   at most one positive slot if the table held zero marks when the scan began), while positive
-//!   entries are evicted by other positive entries, least recently fetched first. An expired mark
-//!   or an over-`max_stale` positive entry that is never asked for again stays in the table until
-//!   evicted, which is fine because the table is bounded; `stats().entries` counts them.
+//!   evicted — one eviction per store. Nothing scans the table: every operation under the lock
+//!   is a constant number of map and list steps, O(1) amortised. The amortisation is the index's:
+//!   a `HashMap` rehashes when it grows (the index and the slab are allocated up front for up to
+//!   the default bound, so not in ordinary use) and, under steady insert-and-evict churn, now and
+//!   then to reclaim deleted slots. Consequently, a sandbox scanning unknown IDs can only evict
+//!   other marks (at most one positive slot if the table held zero marks when the scan began),
+//!   while positive entries are evicted by other positive entries, least recently fetched first.
+//!   An evicted mark costs one more fetch when its ID is asked for again, so "one fetch per ID per
+//!   `negative_ttl`" holds only while the mark is still in the table; once a scan cycles through
+//!   more unknown IDs than the table has room for marks, what bounds the fetch rate is the number
+//!   of resolver threads and `max_pending`. An expired mark or an over-`max_stale` positive entry
+//!   that is never asked for again stays in the table until evicted, which is fine because the
+//!   table is bounded; `stats().entries` counts them.
 //!
 //! # Clock
 //!
@@ -274,8 +281,8 @@ struct EntryNode {
 
 /// Slab-backed table with a `HashMap<JobId, usize>` index and two intrusive doubly linked lists
 /// (`marks` and `positives`), each ordered from oldest-stored (`head`) to most-recently-stored
-/// (`tail`). Every point operation (`get`, `get_mut`, `store`, `remove`, eviction) is O(1) in the
-/// worst case.
+/// (`tail`). Every point operation (`get`, `get_mut`, `store`, `remove`, eviction) is a constant
+/// number of map and list steps: O(1), amortised over the index's occasional rehash.
 struct EntryTable {
     index: HashMap<JobId, usize>,
     slots: Vec<Option<EntryNode>>,
@@ -285,10 +292,11 @@ struct EntryTable {
 }
 
 impl EntryTable {
-    fn new() -> Self {
+    fn new(max_entries: usize) -> Self {
+        let prealloc = max_entries.min(DEFAULT_MAX_ENTRIES);
         Self {
-            index: HashMap::new(),
-            slots: Vec::new(),
+            index: HashMap::with_capacity(prealloc),
+            slots: Vec::with_capacity(prealloc),
             free_list: Vec::new(),
             marks: ListEnds::default(),
             positives: ListEnds::default(),
@@ -517,10 +525,10 @@ struct Inner {
 }
 
 impl Inner {
-    fn new(max_pending: usize) -> Self {
+    fn new(max_pending: usize, max_entries: usize) -> Self {
         let prealloc_pending = max_pending.min(DEFAULT_MAX_PENDING);
         Self {
-            table: EntryTable::new(),
+            table: EntryTable::new(max_entries),
             next_seq: 0,
             departure_gen: 0,
             pending_queue: VecDeque::with_capacity(prealloc_pending),
@@ -774,7 +782,10 @@ impl ResolvingLocationDirectory {
             config: resolved_cfg,
             fetcher,
             clock,
-            inner: Mutex::new(Inner::new(resolved_cfg.max_pending)),
+            inner: Mutex::new(Inner::new(
+                resolved_cfg.max_pending,
+                resolved_cfg.max_entries,
+            )),
             cvar: Condvar::new(),
         });
 
@@ -1090,8 +1101,8 @@ mod tests {
             expires_at_ms: 1_500,
         };
 
-        let mut table = EntryTable::new();
         let cap = 4;
+        let mut table = EntryTable::new(cap);
         assert_invariants(&table, cap);
 
         // Fill with 2 positives and 2 marks.
