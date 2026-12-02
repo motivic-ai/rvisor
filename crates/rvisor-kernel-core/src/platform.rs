@@ -264,15 +264,17 @@ pub trait Platform: Send + Sync {
     ///
     /// Afterwards nothing an earlier task could leave on the vCPU reaches the next
     /// one: no register or segment state, no cached address space, no latched
-    /// [`Self::kick`]. The vCPU holds nothing in any address space it ran in. Its
-    /// FP/SIMD/XSAVE state is unspecified until [`Self::set_fp_state`]. The backend
-    /// may keep host resources that carry no guest state.
+    /// [`Self::kick`]. The vCPU holds nothing in any address space it ran in. The
+    /// one exception is its FP/SIMD/XSAVE state, which may still be the earlier
+    /// task's: the caller calls [`Self::set_fp_state`] before the next [`Self::run`].
+    /// The backend may keep host resources that carry no guest state.
     ///
     /// The caller guarantees that no thread is inside [`Self::run`] on `vcpu`, and
     /// makes `vcpu` a target of [`Self::kick`] again only after this returns.
     ///
     /// A backend that returns [`PlatformError::Unsupported`], as the default does,
-    /// leaves the vCPU unchanged; the caller destroys it and creates another.
+    /// leaves the vCPU unchanged; the caller destroys it and creates another. After
+    /// any other error the vCPU's state is unspecified and the caller destroys it.
     fn reset_vcpu(&self, vcpu: VcpuId) -> Result<(), PlatformError> {
         let _ = vcpu;
         Err(PlatformError::Unsupported)
