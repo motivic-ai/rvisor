@@ -199,6 +199,53 @@ pub struct BackingMetaExtra {
     pub evictable: Option<bool>,
 }
 
+/// What a backing reports for an entry it revalidated as still the same one.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct BackingAttrs {
+    /// Permission and special bits. The file type is not taken from here.
+    pub mode: u32,
+    pub uid: u32,
+    pub gid: u32,
+    pub nlink: u32,
+    /// Applied to a directory only: a regular file whose size changed is stale.
+    pub size: u64,
+    pub atime_ns: Option<u64>,
+    pub mtime_ns: Option<u64>,
+    pub ctime_ns: Option<u64>,
+}
+
+impl BackingAttrs {
+    fn apply_to(&self, meta: &mut InodeMeta) {
+        meta.mode = (meta.mode & !0o7777) | (self.mode & 0o7777);
+        meta.uid = self.uid;
+        meta.gid = self.gid;
+        meta.nlink = self.nlink;
+        if is_dir(meta.mode) {
+            meta.size = self.size;
+        }
+        meta.atime_ns = self.atime_ns.unwrap_or(meta.atime_ns);
+        meta.mtime_ns = self.mtime_ns.unwrap_or(meta.mtime_ns);
+        meta.ctime_ns = self.ctime_ns.unwrap_or(meta.ctime_ns);
+    }
+}
+
+/// Answer of [`FsBacking::revalidate`].
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum Revalidated {
+    Valid,
+    /// The cached dentry and what is cached under it are removed.
+    Stale,
+    /// The same inode number and file kind as cached, with these attributes now. The dentry
+    /// stays and the kernel writes them into the inode it holds.
+    Fresh(BackingAttrs),
+}
+
+impl From<bool> for Revalidated {
+    fn from(valid: bool) -> Self {
+        if valid { Self::Valid } else { Self::Stale }
+    }
+}
+
 /// Target of a magic link.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum MagicLink {
@@ -293,9 +340,10 @@ pub trait FsBacking: Send + Sync {
     }
 
     /// Revalidate a cached entry by `ino` (invoked with zero kernel locks held).
-    /// Returning `false` invalidates and removes the stale dentry subtree.
-    fn revalidate(&self, _thread: &RegisteredThread, _ino: u64) -> bool {
-        true
+    /// [`Revalidated::Fresh`] is applied after this returns, in the order calls return; a
+    /// backing that must order it against its own `setattr` serialises that itself.
+    fn revalidate(&self, _thread: &RegisteredThread, _ino: u64) -> Revalidated {
+        Revalidated::Valid
     }
 
     /// Returns `true` if symlink targets may be resolved dynamically via [`Self::dynamic_readlink`]
@@ -2372,12 +2420,21 @@ impl Filesystem {
             };
 
             if let Some((child, child_inode, child_seq)) = cached_hit {
-                let valid = if let Some(backing) = &self.backing {
-                    self.read_inode_meta(child_inode)
-                        .is_ok_and(|m| backing.revalidate(thread, m.ino))
-                } else {
-                    true
+                let answer = match &self.backing {
+                    Some(backing) => self
+                        .read_inode_meta(child_inode)
+                        .map_or(Revalidated::Stale, |m| backing.revalidate(thread, m.ino)),
+                    None => Revalidated::Valid,
                 };
+                // A link count of zero means unlinked here; no live entry may take one.
+                let answer = match answer {
+                    Revalidated::Fresh(attrs) if attrs.nlink == 0 => Revalidated::Stale,
+                    other => other,
+                };
+                if let Revalidated::Fresh(attrs) = answer {
+                    let _ = self.update_inode_meta(child_inode, |m| attrs.apply_to(m));
+                }
+                let valid = answer != Revalidated::Stale;
                 if valid {
                     return Ok(child);
                 }
@@ -2597,6 +2654,7 @@ impl Filesystem {
         }
         // Check `expected_seq` and the pending mark before Phase 1 so a stale
         // revalidation cannot purge cached descendants of a renamed directory.
+        let mut expected_name = None;
         if depth == 0 {
             let Some(parent_guard) = self.dentry_lock.read(&self.dentries, parent) else {
                 return false;
@@ -2614,19 +2672,21 @@ impl Filesystem {
             let Some(c_seq) = self.dentry_seq.get(&pin, &self.dentries, child) else {
                 return false;
             };
+            let name_h = c_cold.name.load(Ordering::Acquire);
+            let Some(cname) = self.strings.read_to_vec(&pin, name_h) else {
+                return false;
+            };
             if let Some(stamp) = expected_seq
                 && !c_seq.read_validate(stamp)
             {
                 return false;
             }
-            if (parent_guard.read(&self.dir_state).flags & DIR_STATE_PENDING_MASK) != 0 {
-                let name_h = c_cold.name.load(Ordering::Acquire);
-                if let Some(cname) = self.strings.read_to_vec(&pin, name_h)
-                    && self.pending_names.contains(parent, &cname)
-                {
-                    return true;
-                }
+            if (parent_guard.read(&self.dir_state).flags & DIR_STATE_PENDING_MASK) != 0
+                && self.pending_names.contains(parent, &cname)
+            {
+                return true;
             }
+            expected_name = Some(cname);
         }
         // Phase 1: Snapshot immediate cached children under shared read lock on `child`.
         let grandchildren: Vec<Handle<Dentry>> = {
@@ -2650,6 +2710,9 @@ impl Filesystem {
             out
         };
 
+        // Detaching a grandchild moves `child`'s sequence, so after that the stamp
+        // cannot tell a rename of `child` from this walk's own work; its name can.
+        let stamp_still_meaningful = grandchildren.is_empty();
         for gc in grandchildren {
             let _ = self.purge_stale_subtree(thread, child, gc, None, depth + 1);
         }
@@ -2684,18 +2747,25 @@ impl Filesystem {
                 .dentry_seq
                 .get_guarded(&self.dentries, child)
                 .expect("locked child must exist");
-            if let Some(stamp) = expected_seq
+            if stamp_still_meaningful
+                && let Some(stamp) = expected_seq
                 && !c_seq.read_validate(stamp)
             {
                 return false;
             }
             let name_h = c_cold.name.load(Ordering::Acquire);
-            if (parent_guard.read(&self.dir_state).flags & DIR_STATE_PENDING_MASK) != 0 {
-                if depth > 0 && self.pending_names.contains(parent, PENDING_SELF_NAME) {
+            let pending = (parent_guard.read(&self.dir_state).flags & DIR_STATE_PENDING_MASK) != 0;
+            if pending && depth > 0 && self.pending_names.contains(parent, PENDING_SELF_NAME) {
+                return false;
+            }
+            if pending || expected_name.is_some() {
+                let pin = thread.pin();
+                let cname = self.strings.read_to_vec(&pin, name_h);
+                if expected_name.is_some() && cname != expected_name {
                     return false;
                 }
-                let pin = thread.pin();
-                if let Some(cname) = self.strings.read_to_vec(&pin, name_h)
+                if pending
+                    && let Some(cname) = cname
                     && self.pending_names.contains(parent, &cname)
                 {
                     return true;

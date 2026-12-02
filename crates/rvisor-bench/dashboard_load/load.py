@@ -28,6 +28,12 @@ import time
 from typing import Any, Callable, Mapping, Sequence
 import urllib.parse
 
+try:
+    from job_ids import parse_job_id
+except ModuleNotFoundError:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from job_ids import parse_job_id
+
 _SEED_MAX_RETRIES = 5
 _SEED_RETRY_BASE_S = 0.2
 _DEFAULT_PAGE_LIMIT = 100
@@ -605,14 +611,12 @@ def is_exited_entry(entry: Mapping[str, Any]) -> bool:
 
 
 def _parse_job_id_key(jid: str) -> tuple[int, int] | None:
-    """Parse '<shard>:<seq>' into cursor.rs order_key (seq, shard)."""
-    shard_s, sep, seq_s = jid.partition(":")
-    if not sep:
-        return None
+    """Parse a job id's text into cursor.rs order_key (seq, shard)."""
     try:
-        return int(seq_s), int(shard_s)
+        shard, seq = parse_job_id(jid)
     except ValueError:
         return None
+    return seq, shard
 
 
 def check_list_consistency(

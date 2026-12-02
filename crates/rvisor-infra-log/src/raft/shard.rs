@@ -39,7 +39,7 @@ const PEER_CAP_RETRY_REACHABLE: Duration = Duration::from_millis(50);
 const PEER_CAP_RETRY_UNREACHABLE: Duration = Duration::from_millis(250);
 
 const SHARD_SM_SNAP_MAGIC: [u8; 4] = *b"RVSM";
-const SHARD_SM_SNAP_VERSION: u16 = 1;
+const SHARD_SM_SNAP_VERSION: u16 = 2;
 const SHARD_SM_SNAP_HEADER_LEN: usize = 16;
 
 const CMD_CREATE_BATCH: u8 = 1;
@@ -63,7 +63,7 @@ const ITEM_ERR: u8 = 2;
 /// Replicated command batch applied deterministically to a shard's [`ShardLog`].
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ShardCommand {
-    /// Packed batch of 192-byte [`JobCreateRequest`]s evaluated at replicated `now_unix_ms`.
+    /// Packed batch of 256-byte [`JobCreateRequest`]s evaluated at replicated `now_unix_ms`.
     CreateBatch {
         now_unix_ms: u64,
         requests: Vec<JobCreateRequest>,
@@ -117,7 +117,7 @@ pub enum ShardCommand {
 }
 
 impl ShardCommand {
-    /// Encode a pre-packed buffer of 192-byte [`JobCreateRequest`]s directly into a
+    /// Encode a pre-packed buffer of 256-byte [`JobCreateRequest`]s directly into a
     /// `CreateBatch` command payload without intermediate decoding/re-encoding.
     pub fn encode_packed_creates(
         now_unix_ms: u64,
@@ -782,6 +782,7 @@ impl ShardStateMachine {
             network_id: cur.network_id,
             egress_block: cur.egress_block,
             attempt,
+            placed_at_unix_ms: 0,
         };
         match self.log.append_placement(active_term, intent) {
             Ok(outcome) => encode_placement_outcome(outcome),
@@ -821,6 +822,7 @@ impl ShardStateMachine {
             network_id: intent.network_id,
             egress_block,
             attempt,
+            placed_at_unix_ms: 0,
         };
         match self.log.append_placement(active_term, committed) {
             Ok(outcome) => {
@@ -849,6 +851,7 @@ impl ShardStateMachine {
             network_id: 0,
             egress_block: 0,
             attempt,
+            placed_at_unix_ms: 0,
         };
         match self.log.append_placement(active_term, aborted) {
             Ok(outcome) => encode_placement_outcome(outcome),
@@ -1281,7 +1284,7 @@ impl ReplicatedShardLog {
         decode_create_batch_reply(receipt.index, receipt.term, &receipt.response)
     }
 
-    /// Replicate and apply a pre-packed 192B/record create batch with an explicit timeout.
+    /// Replicate and apply a pre-packed 256B/record create batch with an explicit timeout.
     pub fn append_packed_creates_timeout(
         &self,
         now_unix_ms: u64,
@@ -1803,6 +1806,9 @@ mod tests {
             job_id: JobId::ZERO,
             batch_start_deadline_unix_ms: 0,
             expected_incarnation: 0,
+            environment_id: 0,
+            mesh_ids: [0; 4],
+            attribution_id: [0; 16],
         }
     }
 
@@ -1827,6 +1833,7 @@ mod tests {
             PlacementEpoch(1),
             42,
             100,
+            1_000,
         ))
         .encode()
         .unwrap();
@@ -1981,6 +1988,7 @@ mod tests {
             PlacementEpoch(1),
             1,
             2,
+            1_000,
         ))
         .encode()
         .unwrap();
@@ -2006,6 +2014,8 @@ mod tests {
             exit_code: 0,
             reason: ExitReason::Moved,
             exited_at_unix_ms: 2000,
+            cpu_usec_total: 0,
+            mem_byte_ms_total: 0,
         };
         let moved_cmd = ShardCommand::Exit {
             record: moved_rec,
@@ -2177,6 +2187,7 @@ mod tests {
             PlacementEpoch(2),
             1,
             100,
+            1_000,
         ))
         .encode()
         .unwrap();
@@ -2191,6 +2202,8 @@ mod tests {
             exit_code: 0,
             reason: ExitReason::Exited,
             exited_at_unix_ms: 2_000,
+            cpu_usec_total: 0,
+            mem_byte_ms_total: 0,
         };
 
         // Strict Raft CMD_EXIT wire lengths: 1 + 64 + 1 for None, 1 + 64 + 1 + 33 for Some.
@@ -2278,5 +2291,60 @@ mod tests {
         let mut restored = ShardStateMachine::new(7);
         restored.restore_snapshot(&snap).unwrap();
         assert_eq!(restored.log.job(job_id).unwrap().result, Some(r1));
+    }
+
+    #[test]
+    fn shard_sm_snapshot_rejects_v1_and_round_trips_full_v2_create_fields() {
+        use rvisor_protocol::MESH_ID_BIT;
+
+        let mut req = make_req(7, 1);
+        req.environment_id = 55;
+        req.mesh_ids = [
+            MESH_ID_BIT | 0x10,
+            MESH_ID_BIT | 0x20,
+            MESH_ID_BIT | 0x30,
+            MESH_ID_BIT | 0x40,
+        ];
+        req.attribution_id = [0x9E; 16];
+
+        let mut sm = ShardStateMachine::new(7);
+        let cmd = ShardCommand::CreateBatch {
+            now_unix_ms: 1_000,
+            requests: vec![req],
+        }
+        .encode()
+        .unwrap();
+        let reply = sm.apply(1, LeaderTerm(1), &cmd);
+        let out = decode_create_batch_reply(1, LeaderTerm(1), &reply).unwrap();
+        assert_eq!(out.created_count, 1);
+
+        let snap = sm.encode_snapshot().unwrap();
+        assert_eq!(
+            u16::from_le_bytes(snap[4..6].try_into().unwrap()),
+            SHARD_SM_SNAP_VERSION
+        );
+        assert_eq!(SHARD_SM_SNAP_VERSION, 2);
+
+        let mut old_snap = snap.clone();
+        old_snap[4..6].copy_from_slice(&1u16.to_le_bytes());
+        let mut target = ShardStateMachine::new(7);
+        let err = target
+            .restore_snapshot(&old_snap)
+            .expect_err("v1 RVSM snapshot must be refused");
+        assert!(
+            err.contains("unsupported shard state machine snapshot version: 1"),
+            "unexpected error: {err}"
+        );
+
+        let mut restored = ShardStateMachine::new(7);
+        restored.restore_snapshot(&snap).unwrap();
+        assert_eq!(
+            restored
+                .shard_log()
+                .job(JobId::new(7, 1))
+                .unwrap()
+                .create_request,
+            req
+        );
     }
 }

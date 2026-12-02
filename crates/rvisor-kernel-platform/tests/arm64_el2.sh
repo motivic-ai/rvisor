@@ -17,9 +17,10 @@ set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 
 target=aarch64-unknown-linux-musl
-kernel_url=https://dl-cdn.alpinelinux.org/alpine/v3.21/releases/aarch64/netboot-3.21.10/vmlinuz-virt
-kernel_sha256=9e24e2ae4db247fe7f05034b7b2d351a0c8b1e5cb0f174e58789476493fd0b97
-kernel=$PWD/target/el2/vmlinuz-virt
+# Debian's arm64 kernel has KVM and userfaultfd built in; Alpine's `virt` kernel has no userfaultfd.
+kernel_url=https://snapshot.debian.org/archive/debian/20261201T000000Z/dists/trixie/main/installer-arm64/20250803+deb13u8/images/netboot/debian-installer/arm64/linux
+kernel_sha256=0c57da85c644612106cba32d3528151c73b752ad72eb0f20b898f677406e5e65
+kernel=$PWD/target/el2/linux-debian-13
 busybox=target/fixtures/aarch64-linux-musl/busybox
 [ $# -gt 0 ] || set -- --test kvm_machine_arm64
 
@@ -54,10 +55,10 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
 if ! echo "$kernel_sha256  $kernel" | sha256sum --check --status 2>/dev/null; then
-    curl -fsSL -o "$work/vmlinuz-virt" "$kernel_url"
-    echo "$kernel_sha256  $work/vmlinuz-virt" | sha256sum --check --quiet
+    curl -fsSL --retry 3 -o "$work/kernel" "$kernel_url"
+    echo "$kernel_sha256  $work/kernel" | sha256sum --check --quiet
     mkdir -p "$(dirname "$kernel")"
-    mv -f "$work/vmlinuz-virt" "$kernel"
+    mv -f "$work/kernel" "$kernel"
 fi
 [ -x "$busybox" ] || cargo xtask fixtures --arch arm64
 

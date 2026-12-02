@@ -233,6 +233,8 @@ fn run_warden(sock: &Path, journal: &Path, mode: &str, bulk: usize) {
                 .duration_since(UNIX_EPOCH)
                 .unwrap()
                 .as_millis() as u64,
+            cpu_usec_total: 0,
+            mem_byte_ms_total: 0,
         };
         let tmp = journal.with_extension("tmp");
         fs::write(&tmp, rec.encode().unwrap()).unwrap();
@@ -464,6 +466,8 @@ impl Worker {
             },
             deadline_unix_ms: 4_000_000_000_000,
             tenant_id: 1,
+            environment_id: 0,
+            mesh_ids: [0; 4],
         };
         send_msg(
             &mut self.cp,
@@ -746,43 +750,6 @@ fn replay_echo_eof_and_exit_after_the_last_byte() {
         w.attach_with(job, 0, LeaderTerm(2)).err(),
         Some(ConsoleStatus::NotFound)
     );
-}
-
-#[test]
-fn a_worker_on_a_version_2_session_closes_console_requests_without_a_reply() {
-    let tmp = TempDir::new("rvisor-console-v2");
-    let warden = launcher(&tmp.0, "noread", 0);
-    let cp = TcpListener::bind("127.0.0.1:0").unwrap();
-    let w = start_worker_at(&tmp, &cp, &warden, &[], 2);
-    for msg in [
-        WorkerMessage::ConsoleAttachRequest(ConsoleAttachRequest {
-            leader_term: LEADER,
-            lease_term: LEASE,
-            job_id: JobId::new(1, 1),
-            epoch: EPOCH,
-            offset: 0,
-            auth: [0; 32],
-        }),
-        WorkerMessage::ConsoleReadRequest(ConsoleReadRequest {
-            leader_term: LEADER,
-            lease_term: LEASE,
-            job_id: JobId::new(1, 1),
-            epoch: EPOCH,
-            offset: 0,
-            max_len: 1,
-            auth: [0; 32],
-        }),
-    ] {
-        let mut s = TcpStream::connect(w.listen).unwrap();
-        s.set_read_timeout(Some(WAIT)).unwrap();
-        send_msg(&mut s, &msg, 1);
-        let mut b = [0u8; 1];
-        assert_eq!(
-            s.read(&mut b).unwrap(),
-            0,
-            "expected end of stream, no reply"
-        );
-    }
 }
 
 #[test]
@@ -1073,6 +1040,7 @@ fn api_stack_on(w: &Worker, log: SharedShardLog, peer_key: Option<&[u8]>) -> Api
         worker_id: WORKER_ID,
         identity: "w".into(),
         listen_addr: w.listen.to_string(),
+        tunnel_addr: String::new(),
         arch: HostArch::X86_64,
         lease_term: LEASE,
         total_cpu_millis: 8000,
@@ -1170,9 +1138,8 @@ fn api_attach(
     let mut s = TcpStream::connect(api).unwrap();
     s.set_read_timeout(Some(WAIT)).unwrap();
     let mut req = format!(
-        "GET /v1/sandboxes/{}:{}/attach{query} HTTP/1.1\r\nHost: t\r\nAuthorization: Bearer {key}\r\nConnection: Upgrade\r\nUpgrade: rvisor-console/1\r\n\r\n",
-        job.shard, job.sequence
-    )
+        "GET /v1/sandboxes/{}/attach{query} HTTP/1.1\r\nHost: t\r\nAuthorization: Bearer {key}\r\nConnection: Upgrade\r\nUpgrade: rvisor-console/1\r\n\r\n",
+        job)
     .into_bytes();
     req.extend_from_slice(early);
     s.write_all(&req).unwrap();
@@ -1185,19 +1152,18 @@ fn api_attach(
 fn api_create(stack: &ApiStack, w: &mut Worker, key: &str) -> JobId {
     let c = http(stack.api.local_addr(), "POST", "/v1/sandboxes", key);
     assert_eq!(c.status, 201, "{}", String::from_utf8_lossy(&c.body));
-    let seq: u64 = String::from_utf8_lossy(&c.body)
+    let job: JobId = String::from_utf8_lossy(&c.body)
         .lines()
-        .find_map(|l| l.strip_prefix("job_id=0:").map(str::to_owned))
+        .find_map(|l| l.strip_prefix("job_id=").map(str::to_owned))
         .unwrap()
         .parse()
         .unwrap();
-    let job = JobId::new(0, seq);
     w.spawn(job);
     stack
         .log
         .append_placement(
             LEADER,
-            PlacementRecord::assigned(job, WORKER_ID, Attempt(1), EPOCH, 0, 0),
+            PlacementRecord::assigned(job, WORKER_ID, Attempt(1), EPOCH, 0, 0, 1_000),
         )
         .unwrap();
     job
@@ -1209,7 +1175,7 @@ fn api_attach_and_output_through_the_real_worker() {
     let stack = api_stack(&w);
     let api = stack.api.local_addr();
     let job = api_create(&stack, &mut w, &stack.k1);
-    let path = |route: &str| format!("/v1/sandboxes/0:{}/{route}", job.sequence);
+    let path = |route: &str| format!("/v1/sandboxes/{}/{route}", job);
 
     let mut early = Vec::new();
     put_console_frame(&mut early, CONSOLE_STDIN, b"early\n");
@@ -1231,17 +1197,17 @@ fn api_attach_and_output_through_the_real_worker() {
     assert_eq!(out.header("x-rvisor-output-next"), Some("13"));
     assert_eq!(out.body, b" early\n");
 
-    let foreign = http(
-        api,
-        "GET",
-        &format!("/v1/sandboxes/0:{}", job.sequence),
-        &stack.k2,
-    );
+    let foreign = http(api, "GET", &format!("/v1/sandboxes/{}", job), &stack.k2);
     assert_eq!(foreign.status, 404);
     let r = http(api, "GET", &path("output"), &stack.k2);
     assert_eq!((r.status, &r.body), (404, &foreign.body));
     assert_eq!(api_attach(api, job, "", &stack.k2, &[]).err(), Some(404));
-    let unknown = http(api, "GET", "/v1/sandboxes/0:999/output", &stack.k1);
+    let unknown = http(
+        api,
+        "GET",
+        "/v1/sandboxes/job-00000000000000z7/output",
+        &stack.k1,
+    );
     assert_eq!(unknown.status, 404);
 
     c.send(CONSOLE_STDIN_EOF, &[]);
@@ -1286,7 +1252,7 @@ fn api_kill_on_close_terminates_through_the_real_worker() {
     let r = http(
         api,
         "GET",
-        &format!("/v1/sandboxes/0:{}/output", kept.sequence),
+        &format!("/v1/sandboxes/{}/output", kept),
         &stack.k1,
     );
     assert_eq!((r.status, r.body.as_slice()), (200, &b"ready\n"[..]));
@@ -1423,7 +1389,7 @@ fn api_with_the_peer_key_reaches_a_keyed_worker_and_a_wrong_key_does_not() {
     let out = http(
         api,
         "GET",
-        &format!("/v1/sandboxes/0:{}/output", job.sequence),
+        &format!("/v1/sandboxes/{}/output", job),
         &stack.k1,
     );
     assert_eq!((out.status, out.body.as_slice()), (200, &b"hello$ "[..]));
@@ -1433,7 +1399,7 @@ fn api_with_the_peer_key_reaches_a_keyed_worker_and_a_wrong_key_does_not() {
         let r = http(
             other.api.local_addr(),
             "GET",
-            &format!("/v1/sandboxes/0:{}/output", job.sequence),
+            &format!("/v1/sandboxes/{}/output", job),
             &other.k1,
         );
         assert_eq!(
@@ -1496,7 +1462,7 @@ fn a_busy_worker_is_not_reported_as_too_old() {
     let stack = api_stack(&w);
     let api = stack.api.local_addr();
     let job = api_create(&stack, &mut w, &stack.k1);
-    let path = format!("/v1/sandboxes/0:{}/output", job.sequence);
+    let path = format!("/v1/sandboxes/{}/output", job);
     assert_eq!(http(api, "GET", &path, &stack.k1).status, 200);
 
     let idle: Vec<TcpStream> = (0..32)
@@ -1568,31 +1534,6 @@ fn console_resize_forwards_to_v3_warden_through_api() {
     w.wait_exit(job);
 }
 
-#[test]
-fn console_resize_not_sent_to_v2_warden() {
-    let (tmp, _cp, mut w) = setup("rvisor-console-resize-v2", "resize_v2", 0, &[]);
-    let job = JobId::new(1, 1);
-    w.spawn(job);
-
-    let mut c = w.attach(job, 0);
-    let mut seen = Seen::default();
-    c.until_output(&mut seen, b"hello$ ");
-
-    c.send(CONSOLE_RESIZE, &[40, 0, 120, 0]);
-    c.send(CONSOLE_STDIN, b"ok\n");
-    c.until_output(&mut seen, b"ok\n");
-
-    // Wait across several supervisor poll intervals to ensure no v3 frame is emitted.
-    thread::sleep(Duration::from_millis(120));
-    assert_eq!(find_resize_log(&tmp), None);
-
-    c.send(CONSOLE_STDIN_EOF, &[]);
-    assert_eq!(c.drain_all().exit, Some((ExitReason::Exited, 7)));
-    let rec = w.wait_exit(job);
-    assert_eq!((rec.reason, rec.exit_code), (ExitReason::Exited, 7));
-    assert_eq!(find_resize_log(&tmp), None);
-}
-
 #[cfg(target_os = "linux")]
 #[test]
 fn bare_job_has_no_console_on_attach_or_output() {
@@ -1630,6 +1571,8 @@ fn bare_job_has_no_console_on_attach_or_output() {
         },
         deadline_unix_ms: 4_000_000_000_000,
         tenant_id: 1,
+        environment_id: 0,
+        mesh_ids: [0; 4],
     };
     send_msg(
         &mut w.cp,

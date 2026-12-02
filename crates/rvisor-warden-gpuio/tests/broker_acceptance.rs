@@ -225,8 +225,13 @@ fn mkfifo(path: &Path) {
 fn spawn_open_devices_real_ioctls_and_errno_propagation() {
     let dir = TempDir::new("basic");
     let arena_base = next_test_arena_base();
-    let mut broker =
-        BrokerChild::spawn(&dir, arena_base, 4 * 1024 * 1024, 4, &["--job-id", "3:99"]);
+    let mut broker = BrokerChild::spawn(
+        &dir,
+        arena_base,
+        4 * 1024 * 1024,
+        4,
+        &["--job-id", "job-001g000000000033"],
+    );
     assert!(broker.ready_line.contains(&format!("{arena_base:#x}")));
 
     let client = BrokerClient::connect(broker.socket_path()).expect("connect active");

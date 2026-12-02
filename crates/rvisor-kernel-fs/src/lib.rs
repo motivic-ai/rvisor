@@ -107,11 +107,12 @@ pub use file::{
     FileDescriptionTable, FileReleaseHook, PinnedFile,
 };
 pub use fs::{
-    BackingEntry, BackingMetaExtra, BackingSetattr, CreateInodeSpec, DENTRY_FLAG_CACHED,
-    DENTRY_FLAG_DEAD, DENTRY_FLAG_EVICTABLE, DENTRY_FLAG_LRU_REF, DENTRY_FLAG_MOUNTPOINT,
-    DENTRY_FLAG_PARENT_PINNED, DENTRY_FLAG_PINNED_ROOT, DENTRY_FLAG_UNLINKED, DENTRY_PIN_MASK,
-    DentryCold, DentryDirState, EvictionReport, Filesystem, FilesystemConfig, FsBacking, FsBudget,
-    FsId, FsMemoryStats, FsUsage, InodeMeta, LockfreeChildLookup, MagicLink, TableMemoryTracker,
+    BackingAttrs, BackingEntry, BackingMetaExtra, BackingSetattr, CreateInodeSpec,
+    DENTRY_FLAG_CACHED, DENTRY_FLAG_DEAD, DENTRY_FLAG_EVICTABLE, DENTRY_FLAG_LRU_REF,
+    DENTRY_FLAG_MOUNTPOINT, DENTRY_FLAG_PARENT_PINNED, DENTRY_FLAG_PINNED_ROOT,
+    DENTRY_FLAG_UNLINKED, DENTRY_PIN_MASK, DentryCold, DentryDirState, EvictionReport, Filesystem,
+    FilesystemConfig, FsBacking, FsBudget, FsId, FsMemoryStats, FsUsage, InodeMeta,
+    LockfreeChildLookup, MagicLink, Revalidated, TableMemoryTracker,
 };
 pub use fs_context::{FsContextState, FsContextTable};
 pub use lock::{

@@ -99,7 +99,7 @@ impl Drop for SequenceServer {
 #[test]
 fn sandbox_info_parses_region_blackout_and_missing_json_and_kv() {
     let blackout_json = parse_json(
-        r#"{"job_id":"0:42","state":"region_blackout","region":"us-east-1","tier":"on-demand"}"#,
+        r#"{"job_id":"job-000000000000001a","state":"region_blackout","region":"us-east-1","tier":"on-demand"}"#,
     )
     .expect("parse blackout json");
     let sb = SandboxInfo::from_json_value(&blackout_json).expect("decode blackout");
@@ -127,7 +127,7 @@ fn sandbox_info_parses_region_blackout_and_missing_json_and_kv() {
     assert_eq!(SandboxInfo::from_kv_text(&kv).unwrap(), sb);
 
     // `missing` state is terminal and unavailable, but NOT exited.
-    let missing_kv = "job_id=1:7\nstate=missing\nregion=eu-west-1\n";
+    let missing_kv = "job_id=job-000g000000000007\nstate=missing\nregion=eu-west-1\n";
     let missing = SandboxInfo::from_kv_text(missing_kv).expect("decode missing kv");
     assert_eq!(missing.job_id, JobId::new(1, 7));
     assert_eq!(missing.region.as_deref(), Some("eu-west-1"));
@@ -138,9 +138,10 @@ fn sandbox_info_parses_region_blackout_and_missing_json_and_kv() {
     assert!(missing.is_terminal());
 
     // When `region` is absent, `to_json_value` omits `"region"` completely.
-    let no_region =
-        SandboxInfo::from_json_value(&parse_json(r#"{"job_id":"0:1","state":"running"}"#).unwrap())
-            .unwrap();
+    let no_region = SandboxInfo::from_json_value(
+        &parse_json(r#"{"job_id":"job-0000000000000001","state":"running"}"#).unwrap(),
+    )
+    .unwrap();
     assert!(no_region.region.is_none());
     assert!(no_region.to_json_value().get("region").is_none());
     assert!(!no_region.is_exited());
@@ -152,7 +153,7 @@ fn sandbox_info_parses_region_blackout_and_missing_json_and_kv() {
     // Actual exit state remains `is_exited()` + `is_terminal()` and NOT unavailable.
     let exited = SandboxInfo::from_json_value(
         &parse_json(
-            r#"{"job_id":"0:2","state":"exited","exit":{"reason":"exited","exit_code":0,"exited_at_unix_ms":1000,"exit_count":1}}"#,
+            r#"{"job_id":"job-0000000000000002","state":"exited","exit":{"reason":"exited","exit_code":0,"exited_at_unix_ms":1000,"exit_count":1}}"#,
         )
         .unwrap(),
     )
@@ -198,7 +199,7 @@ fn frontend_summary_backward_compat_and_populated_counts() {
 #[test]
 fn wait_for_exit_returns_immediately_on_missing() {
     let srv = SequenceServer::start(vec![
-        r#"{"job_id":"0:10","state":"missing","region":"us-west-2"}"#.to_owned(),
+        r#"{"job_id":"job-000000000000000a","state":"missing","region":"us-west-2"}"#.to_owned(),
     ]);
     let client = Client::connect(&srv.base_url).expect("connect");
     let info = client
@@ -219,7 +220,8 @@ fn wait_for_exit_returns_immediately_on_missing() {
 #[test]
 fn wait_for_exit_returns_immediately_on_region_blackout_by_default() {
     let srv = SequenceServer::start(vec![
-        r#"{"job_id":"0:11","state":"region_blackout","region":"us-east-1"}"#.to_owned(),
+        r#"{"job_id":"job-000000000000000b","state":"region_blackout","region":"us-east-1"}"#
+            .to_owned(),
     ]);
     let client = Client::connect(&srv.base_url).expect("connect");
     let info = client
@@ -240,10 +242,10 @@ fn wait_for_exit_returns_immediately_on_region_blackout_by_default() {
 #[test]
 fn wait_for_exit_waits_through_blackout_when_opted_in() {
     let srv = SequenceServer::start(vec![
-        r#"{"job_id":"0:12","state":"region_blackout","region":"us-east-1"}"#.to_owned(),
-        r#"{"job_id":"0:12","state":"region_blackout","region":"us-east-1"}"#.to_owned(),
-        r#"{"job_id":"0:12","state":"running","region":"us-east-1"}"#.to_owned(),
-        r#"{"job_id":"0:12","state":"exited","region":"us-east-1","exit":{"reason":"exited","exit_code":0,"exited_at_unix_ms":2000,"exit_count":1}}"#.to_owned(),
+        r#"{"job_id":"job-000000000000000c","state":"region_blackout","region":"us-east-1"}"#.to_owned(),
+        r#"{"job_id":"job-000000000000000c","state":"region_blackout","region":"us-east-1"}"#.to_owned(),
+        r#"{"job_id":"job-000000000000000c","state":"running","region":"us-east-1"}"#.to_owned(),
+        r#"{"job_id":"job-000000000000000c","state":"exited","region":"us-east-1","exit":{"reason":"exited","exit_code":0,"exited_at_unix_ms":2000,"exit_count":1}}"#.to_owned(),
     ]);
     let client = Client::connect(&srv.base_url).expect("connect");
     let info = client
