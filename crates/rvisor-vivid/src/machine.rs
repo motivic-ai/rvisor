@@ -1612,6 +1612,15 @@ struct ValidatedRestore<'a, A: private::VividArch> {
     vcpu_cfgs: Vec<A::VcpuConfig>,
 }
 
+impl<A: private::VividArch> ValidatedRestore<'_, A> {
+    fn build_machine(&self) -> Result<KvmMachine<A>, Error> {
+        let kvm = Kvm::open().map_err(Error::Platform)?;
+        let machine = A::build(&kvm, &self.vm_cfg, &self.vcpu_cfgs).map_err(Error::Platform)?;
+        A::check_machine_view(&machine, self.decoded.machine_view)?;
+        Ok(machine)
+    }
+}
+
 fn validate_restore_inputs<'a, A: private::VividArch>(
     config: &MachineConfig,
     state: &'a [u8],
@@ -1750,7 +1759,7 @@ fn restore_into_shared<A: private::VividArch>(
     if let Some(ram) = ram {
         shared.mem.fill_all_from(ram, true)?;
     }
-    A::restore(&shared.machine, decoded.isa_state).map_err(Error::Platform)?;
+    A::restore_state(&shared.machine, decoded.isa_state)?;
     lock_unpoison(&shared.serial).restore(decoded.devices.serial)?;
 
     for (dev, state) in shared.devices.iter().zip(&decoded.devices.transports) {
@@ -1940,9 +1949,7 @@ impl<A: private::VividArch> Machine<A> {
     ) -> Result<PreparedMachine<A>, Error> {
         let validated = validate_restore_inputs::<A>(&config, state)?;
 
-        let kvm = Kvm::open().map_err(Error::Platform)?;
-        let kvm_machine =
-            A::build(&kvm, &validated.vm_cfg, &validated.vcpu_cfgs).map_err(Error::Platform)?;
+        let kvm_machine = validated.build_machine()?;
         let unbooted = build_unbooted(
             config,
             validated.console_dev,
@@ -1972,9 +1979,7 @@ impl<A: private::VividArch> Machine<A> {
         let validated = validate_restore_inputs::<A>(&config, state)?;
         let planned = plan_ram_pieces(&validated.regions, pieces, dirty_page_bytes())?;
 
-        let kvm = Kvm::open().map_err(Error::Platform)?;
-        let kvm_machine =
-            A::build(&kvm, &validated.vm_cfg, &validated.vcpu_cfgs).map_err(Error::Platform)?;
+        let kvm_machine = validated.build_machine()?;
         let unbooted = build_unbooted(
             config,
             validated.console_dev,
@@ -2028,9 +2033,7 @@ impl<A: private::VividArch> Machine<A> {
         let page_size = dirty_page_bytes();
         let planned_missing = plan_missing_ranges(&validated.regions, missing, page_size)?;
 
-        let kvm = Kvm::open().map_err(Error::Platform)?;
-        let kvm_machine =
-            A::build(&kvm, &validated.vm_cfg, &validated.vcpu_cfgs).map_err(Error::Platform)?;
+        let kvm_machine = validated.build_machine()?;
         let unbooted = build_unbooted(
             config,
             validated.console_dev,
@@ -2245,6 +2248,7 @@ impl<A: private::VividArch> Machine<A> {
             &platform_config,
             &isa_state,
             &devices,
+            A::machine_view(&self.shared.machine),
         )
     }
 

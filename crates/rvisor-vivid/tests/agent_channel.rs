@@ -1186,7 +1186,7 @@ fn agent_channel_pause_resume_preserves_bytes_in_both_directions() {
 }
 
 // ---------------------------------------------------------------------------
-// Test 6: Save and restore with agent channel, in-flight refusal, and v1 compat.
+// Test 6: Save and restore with agent channel, in-flight refusal, and the snapshot without a channel.
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -1412,7 +1412,7 @@ fn agent_channel_save_and_restore_and_v1_compat() {
     );
     assert_eq!(restored.stop(), MachineExit::Stopped);
 
-    // Version 1 snapshot without agent channel: exact v1 header, config section bytes, and restore.
+    // Version 2 snapshot without agent channel: exact v2 header, config section bytes, and restore.
     {
         let elf = minimal_hlt_elf();
         let mut plain = MachineGuard::new(
@@ -1429,25 +1429,25 @@ fn agent_channel_save_and_restore_and_v1_compat() {
                 },
                 &mut Cursor::new(&elf),
             )
-            .expect("start plain v1 machine"),
+            .expect("start plain v2 machine"),
         );
         thread::sleep(Duration::from_millis(20));
-        plain.as_mut().pause().expect("pause plain v1");
-        let v1_state = plain.as_ref().save_state().expect("save plain v1 state");
-        let mut v1_ram = Vec::new();
+        plain.as_mut().pause().expect("pause plain v2");
+        let v2_state = plain.as_ref().save_state().expect("save plain v2 state");
+        let mut v2_ram = Vec::new();
         plain
             .as_ref()
-            .save_ram(&mut v1_ram)
-            .expect("save plain v1 ram");
+            .save_ram(&mut v2_ram)
+            .expect("save plain v2 ram");
         assert_eq!(plain.stop(), MachineExit::Stopped);
 
-        // Verify exact v1 header and 28-byte config section (no trailing agent channel bytes).
-        assert_eq!(&v1_state[0..8], b"RVVMDX64");
+        // Verify exact v2 header and 28-byte config section (no trailing agent channel bytes).
+        assert_eq!(&v2_state[0..8], b"RVVMDX64");
         assert_eq!(
-            u32::from_le_bytes(v1_state[8..12].try_into().expect("ver")),
-            1
+            u32::from_le_bytes(v2_state[8..12].try_into().expect("ver")),
+            2
         );
-        let cfg_len = u32::from_le_bytes(v1_state[12..16].try_into().expect("cfg_len")) as usize;
+        let cfg_len = u32::from_le_bytes(v2_state[12..16].try_into().expect("cfg_len")) as usize;
         let mut expected_cfg = Vec::with_capacity(28);
         expected_cfg.extend_from_slice(&MIN_RAM_BYTES.to_le_bytes());
         expected_cfg.push(1u8);
@@ -1456,9 +1456,9 @@ fn agent_channel_save_and_restore_and_v1_compat() {
         expected_cfg.extend_from_slice(&console::DEFAULT_INPUT_QUEUE_SIZE.to_le_bytes());
         expected_cfg.push(0u8); // has_root_disk = false
         assert_eq!(cfg_len, expected_cfg.len());
-        assert_eq!(&v1_state[16..16 + cfg_len], expected_cfg.as_slice());
+        assert_eq!(&v2_state[16..16 + cfg_len], expected_cfg.as_slice());
 
-        // Restoring the v1 snapshot without agent channel succeeds and has no agent channel.
+        // Restoring the v2 snapshot without agent channel succeeds and has no agent channel.
         let prep = X86_64Machine::restore(
             MachineConfig {
                 ram_bytes: MIN_RAM_BYTES,
@@ -1470,12 +1470,12 @@ fn agent_channel_save_and_restore_and_v1_compat() {
                 agent_channel: None,
                 extra: Default::default(),
             },
-            &v1_state,
-            &mut Cursor::new(&v1_ram),
+            &v2_state,
+            &mut Cursor::new(&v2_ram),
         )
-        .expect("restore plain v1");
+        .expect("restore plain v2");
         assert!(prep.take_agent_channel().is_none());
-        let mut restored_plain = MachineGuard::new(prep.start().expect("start restored plain v1"));
+        let mut restored_plain = MachineGuard::new(prep.start().expect("start restored plain v2"));
         assert_eq!(restored_plain.stop(), MachineExit::Stopped);
     }
 }

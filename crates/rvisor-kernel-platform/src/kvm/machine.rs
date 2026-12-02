@@ -408,6 +408,76 @@ impl<A: MachineArch + ?Sized> Machine<A> {
     }
 }
 
+/// Guest-visible machine property that prevents a restore.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MachineMismatch {
+    Cpuid {
+        leaf: u32,
+        subleaf: u32,
+        register: &'static str,
+        saved: u32,
+        host: u32,
+    },
+    MsrList,
+    ExtendedStateSize {
+        saved: u32,
+        host: u32,
+    },
+    TscFrequency {
+        saved: u32,
+        host: Result<u32, PlatformError>,
+    },
+}
+
+impl core::fmt::Display for MachineMismatch {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Cpuid {
+                leaf,
+                subleaf,
+                register,
+                saved,
+                host,
+            } => write!(
+                f,
+                "CPUID leaf {leaf:#x} subleaf {subleaf:#x} {register}: saved {saved:#x}, host {host:#x}"
+            ),
+            Self::MsrList => write!(f, "saved MSR list differs from host"),
+            Self::ExtendedStateSize { saved, host } => write!(
+                f,
+                "extended-state size: saved {saved} bytes, host {host} bytes"
+            ),
+            Self::TscFrequency {
+                saved,
+                host: Ok(host),
+            } => {
+                write!(f, "TSC frequency: saved {saved} kHz, host {host} kHz")
+            }
+            Self::TscFrequency {
+                saved,
+                host: Err(err),
+            } => {
+                write!(
+                    f,
+                    "TSC frequency: saved {saved} kHz, host frequency unavailable ({err})"
+                )
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MachineRestoreError {
+    Platform(PlatformError),
+    Mismatch(MachineMismatch),
+}
+
+impl From<PlatformError> for MachineRestoreError {
+    fn from(err: PlatformError) -> Self {
+        Self::Platform(err)
+    }
+}
+
 /// Architecture-specific KVM machine construction and boot interface.
 pub trait MachineArch {
     /// VM-wide configuration.
@@ -448,6 +518,18 @@ pub trait MachineArch {
         bytes: &[u8],
     ) -> Result<(Self::VmConfig, Vec<Self::VcpuConfig>), PlatformError>;
 
+    /// Canonical bytes describing the built machine's guest-visible CPU model.
+    fn machine_view(_m: &Machine<Self>) -> &[u8] {
+        &[]
+    }
+
+    fn check_machine_view(m: &Machine<Self>, saved: &[u8]) -> Result<(), MachineRestoreError> {
+        if saved != Self::machine_view(m) {
+            return Err(PlatformError::InvalidArgument.into());
+        }
+        Ok(())
+    }
+
     /// Every vCPU must be out of `run`. Writes whatever the interrupt
     /// controller keeps in guest RAM, so that the last pass over dirty RAM sees
     /// it. Nothing to do on x86-64.
@@ -461,7 +543,15 @@ pub trait MachineArch {
     /// Called once, on a freshly built machine whose vCPUs have never entered
     /// the guest. Refuses, before setting anything, a blob whose recorded
     /// configuration differs from `m.config`.
-    fn restore(m: &Machine<Self>, state: &[u8]) -> Result<(), PlatformError>;
+    fn restore(m: &Machine<Self>, state: &[u8]) -> Result<(), PlatformError> {
+        Self::restore_state(m, state).map_err(|err| match err {
+            MachineRestoreError::Platform(e) => e,
+            MachineRestoreError::Mismatch(_) => PlatformError::InvalidArgument,
+        })
+    }
+
+    /// Restores the ISA state, retaining the reason for a machine mismatch.
+    fn restore_state(m: &Machine<Self>, state: &[u8]) -> Result<(), MachineRestoreError>;
 }
 
 mod exclusive {

@@ -6,7 +6,7 @@ use std::os::fd::RawFd;
 
 use rvisor_kernel_core::PlatformError;
 
-use super::super::machine::{Machine, VcpuFd};
+use super::super::machine::{Machine, MachineMismatch, MachineRestoreError, VcpuFd};
 use super::super::sys::{
     E2BIG, EIO, KVM_GET_MP_STATE, KVM_SET_MP_STATE, KvmMpState, errno_to_platform_error, kvm_ioctl,
 };
@@ -15,16 +15,16 @@ use super::machine::{X86_64, X86_64VcpuConfig, X86_64VmConfig};
 use super::uapi::{
     KVM_CAP_XSAVE2, KVM_GET_CLOCK, KVM_GET_DEBUGREGS, KVM_GET_IRQCHIP, KVM_GET_LAPIC,
     KVM_GET_MSR_INDEX_LIST, KVM_GET_MSRS, KVM_GET_PIT2, KVM_GET_REGS, KVM_GET_SREGS,
-    KVM_GET_VCPU_EVENTS, KVM_GET_XCRS, KVM_GET_XSAVE, KVM_GET_XSAVE2, KVM_IRQCHIP_IOAPIC,
-    KVM_IRQCHIP_PIC_MASTER, KVM_IRQCHIP_PIC_SLAVE, KVM_SET_CLOCK, KVM_SET_DEBUGREGS,
-    KVM_SET_IRQCHIP, KVM_SET_LAPIC, KVM_SET_MSRS, KVM_SET_PIT2, KVM_SET_REGS, KVM_SET_SREGS,
-    KVM_SET_VCPU_EVENTS, KVM_SET_XCRS, KVM_SET_XSAVE, KVM_XSAVE_MAX_SIZE, KvmClockData,
-    KvmDebugregs, KvmIrqchip, KvmLapicState, KvmPitState2, KvmRegs, KvmSregs, KvmVcpuEvents,
-    KvmXcrs,
+    KVM_GET_TSC_KHZ, KVM_GET_VCPU_EVENTS, KVM_GET_XCRS, KVM_GET_XSAVE, KVM_GET_XSAVE2,
+    KVM_IRQCHIP_IOAPIC, KVM_IRQCHIP_PIC_MASTER, KVM_IRQCHIP_PIC_SLAVE, KVM_SET_CLOCK,
+    KVM_SET_DEBUGREGS, KVM_SET_IRQCHIP, KVM_SET_LAPIC, KVM_SET_MSRS, KVM_SET_PIT2, KVM_SET_REGS,
+    KVM_SET_SREGS, KVM_SET_TSC_KHZ, KVM_SET_VCPU_EVENTS, KVM_SET_XCRS, KVM_SET_XSAVE,
+    KVM_XSAVE_MAX_SIZE, KvmClockData, KvmDebugregs, KvmIrqchip, KvmLapicState, KvmPitState2,
+    KvmRegs, KvmSregs, KvmVcpuEvents, KvmXcrs,
 };
 
 const CONFIG_MAGIC: &[u8; 8] = b"RVXC0001";
-const STATE_MAGIC: &[u8; 8] = b"RVVX0001";
+const STATE_MAGIC: &[u8; 8] = b"RVVX0002";
 const MAX_VCPUS: usize = 255;
 
 const IRQCHIP_IDS: [u32; 3] = [
@@ -180,7 +180,7 @@ pub(super) fn query_save_msrs(kvm_fd: RawFd) -> Result<Vec<u32>, PlatformError> 
     Ok(msrs)
 }
 
-fn vm_xsave_size(vm: &Vm) -> Result<(usize, bool), PlatformError> {
+pub(super) fn vm_xsave_size(vm: &Vm) -> Result<(usize, bool), PlatformError> {
     let cap = vm.check_extension(KVM_CAP_XSAVE2);
     if cap > 0 {
         let size = usize::try_from(cap).map_err(|_| PlatformError::Unsupported)?;
@@ -379,7 +379,13 @@ fn save_locked(
         }
     }
 
-    Ok(())
+    let bsp = guards.first().ok_or(PlatformError::InvalidArgument)?;
+    push_section(out, &tsc_khz(bsp.as_raw_fd())?.to_le_bytes())
+}
+
+fn tsc_khz(fd: RawFd) -> Result<u32, PlatformError> {
+    let khz = kvm_ioctl(fd, KVM_GET_TSC_KHZ, 0).map_err(errno_to_platform_error)?;
+    u32::try_from(khz).map_err(|_| PlatformError::InvalidArgument)
 }
 
 struct Reader<'a> {
@@ -448,6 +454,7 @@ struct DecodedVcpuState {
 }
 
 struct DecodedState {
+    tsc_khz: u32,
     clock: KvmClockData,
     pit2: KvmPitState2,
     irqchips: [KvmIrqchip; 3],
@@ -533,8 +540,17 @@ fn decode_state(
         });
     }
 
+    let tsc_khz = u32::from_le_bytes(
+        r.read_section()?
+            .try_into()
+            .map_err(|_| PlatformError::InvalidArgument)?,
+    );
+    if tsc_khz == 0 {
+        return Err(PlatformError::InvalidArgument);
+    }
     r.finish()?;
     Ok(DecodedState {
+        tsc_khz,
         clock,
         pit2,
         irqchips,
@@ -542,16 +558,16 @@ fn decode_state(
     })
 }
 
-pub(super) fn restore(m: &Machine<X86_64>, state: &[u8]) -> Result<(), PlatformError> {
+pub(super) fn restore(m: &Machine<X86_64>, state: &[u8]) -> Result<(), MachineRestoreError> {
     let mut guards = Vec::with_capacity(m.vcpus.len());
     for vcpu in &m.vcpus {
         guards.push(vcpu.lock()?);
     }
     if m.vcpus.iter().any(VcpuFd::has_run) {
-        return Err(PlatformError::InvalidArgument);
+        return Err(PlatformError::InvalidArgument.into());
     }
     if m.vcpus.len() != m.config.1.len() {
-        return Err(PlatformError::InvalidArgument);
+        return Err(PlatformError::InvalidArgument.into());
     }
 
     let (xsave_size, _) = vm_xsave_size(&m.vm)?;
@@ -562,7 +578,19 @@ pub(super) fn restore(m: &Machine<X86_64>, state: &[u8]) -> Result<(), PlatformE
             .map(|&(index, _)| index)
             .eq(m.irqchip.save_msrs.iter().copied())
     }) {
-        return Err(PlatformError::InvalidArgument);
+        return Err(PlatformError::InvalidArgument.into());
+    }
+
+    for guard in &guards {
+        let fd = guard.as_raw_fd();
+        if kvm_ioctl(fd, KVM_SET_TSC_KHZ, decoded.tsc_khz.into()).is_err() {
+            return Err(MachineRestoreError::Mismatch(
+                MachineMismatch::TscFrequency {
+                    saved: decoded.tsc_khz,
+                    host: tsc_khz(fd),
+                },
+            ));
+        }
     }
 
     let vm_fd = m.vm.as_raw_fd();
@@ -621,7 +649,7 @@ pub(super) fn restore(m: &Machine<X86_64>, state: &[u8]) -> Result<(), PlatformE
             let written = kvm_ioctl(vcpu_fd, KVM_SET_MSRS, buf.as_ptr() as c_long)
                 .map_err(errno_to_platform_error)?;
             if usize::try_from(written).ok() != Some(count) {
-                return Err(PlatformError::Backend(EIO));
+                return Err(PlatformError::Backend(EIO).into());
             }
         }
 
@@ -655,4 +683,67 @@ pub(super) fn restore(m: &Machine<X86_64>, state: &[u8]) -> Result<(), PlatformE
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Kvm, MachineArch};
+
+    #[test]
+    fn machine_view_is_the_same_for_any_number_of_vcpus() {
+        let kvm = match Kvm::open() {
+            Ok(kvm) => kvm,
+            Err(PlatformError::Unsupported) => {
+                eprintln!("skipping machine view test: /dev/kvm unavailable");
+                return;
+            }
+            Err(e) => panic!("open KVM: {e}"),
+        };
+        let one = X86_64::build(&kvm, &X86_64VmConfig, &[X86_64VcpuConfig]).unwrap();
+        let three = X86_64::build(
+            &kvm,
+            &X86_64VmConfig,
+            &[X86_64VcpuConfig, X86_64VcpuConfig, X86_64VcpuConfig],
+        )
+        .unwrap();
+        assert!(!X86_64::machine_view(&one).is_empty());
+        assert_eq!(X86_64::machine_view(&one), X86_64::machine_view(&three));
+    }
+
+    #[test]
+    fn restore_scales_every_vcpu_to_the_saved_frequency() {
+        const KVM_CAP_TSC_CONTROL: c_long = 60;
+        let kvm = match Kvm::open() {
+            Ok(kvm) => kvm,
+            Err(PlatformError::Unsupported) => {
+                eprintln!("skipping TSC scaling test: /dev/kvm unavailable");
+                return;
+            }
+            Err(e) => panic!("open KVM: {e}"),
+        };
+        if kvm.check_extension(KVM_CAP_TSC_CONTROL) <= 0 {
+            eprintln!("skipping TSC scaling test: KVM_CAP_TSC_CONTROL unavailable");
+            return;
+        }
+        let build =
+            || X86_64::build(&kvm, &X86_64VmConfig, &[X86_64VcpuConfig, X86_64VcpuConfig]).unwrap();
+        let src = build();
+        let scaled = tsc_khz(src.vcpus[0].lock().unwrap().as_raw_fd()).unwrap() / 2;
+        for vcpu in &src.vcpus {
+            kvm_ioctl(
+                vcpu.lock().unwrap().as_raw_fd(),
+                KVM_SET_TSC_KHZ,
+                scaled.into(),
+            )
+            .unwrap();
+        }
+        let mut state = Vec::new();
+        save(&src, &mut state).unwrap();
+        let dest = build();
+        restore(&dest, &state).unwrap();
+        for vcpu in &dest.vcpus {
+            assert_eq!(tsc_khz(vcpu.lock().unwrap().as_raw_fd()).unwrap(), scaled);
+        }
+    }
 }

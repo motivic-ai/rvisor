@@ -8,12 +8,12 @@ use rvisor_kernel_arch::x86_64::PAGE_SIZE;
 use rvisor_kernel_core::PlatformError;
 
 use super::super::dirty_ring::VcpuDirtyRing;
-use super::super::machine::{Machine, MachineArch, VcpuFd, VcpuGuard};
+use super::super::machine::{Machine, MachineArch, MachineRestoreError, VcpuFd, VcpuGuard};
 use super::super::sys::{KVM_CAP_IMMEDIATE_EXIT, errno_to_platform_error, kvm_ioctl};
 use super::super::vm::{Kvm, RunPage};
 use super::cpuid::{query_supported_cpuid, set_vcpu_cpuid};
 use super::machine_state::{
-    decode_config, encode_config, flush_to_guest_ram, query_save_msrs, restore, save,
+    decode_config, encode_config, flush_to_guest_ram, query_save_msrs, restore, save, vm_xsave_size,
 };
 use super::uapi::{
     KVM_CAP_TSC_DEADLINE_TIMER, KVM_CREATE_IRQCHIP, KVM_CREATE_PIT2, KVM_GET_SREGS,
@@ -55,6 +55,7 @@ pub struct X86_64VcpuConfig;
 #[derive(Debug)]
 pub struct X86_64IrqChip {
     pub(super) save_msrs: Vec<u32>,
+    machine_view: Vec<u8>,
     boot_state_set: AtomicBool,
 }
 
@@ -267,6 +268,7 @@ impl MachineArch for X86_64 {
             0
         };
 
+        let mut machine_view = Vec::new();
         let mut vcpu_fds = Vec::with_capacity(vcpus.len());
         for idx in 0..vcpus.len() {
             let i = u32::try_from(idx).map_err(|_| PlatformError::InvalidArgument)?;
@@ -293,6 +295,12 @@ impl MachineArch for X86_64 {
             }
             set_vcpu_cpuid(vcpu_fd.as_raw_fd(), &cpuid)?;
 
+            if i == 0 {
+                // vCPU 0 already has both per-vCPU APIC ID fields cleared.
+                let (size, _) = vm_xsave_size(&vm)?;
+                machine_view = super::machine_view::encode(&mut cpuid, &save_msrs, size as u32);
+            }
+
             vcpu_fds.push(VcpuFd::new(
                 vcpu_fd,
                 i,
@@ -306,6 +314,7 @@ impl MachineArch for X86_64 {
             vcpus: vcpu_fds,
             irqchip: X86_64IrqChip {
                 save_msrs,
+                machine_view,
                 boot_state_set: AtomicBool::new(false),
             },
             config: (vm_cfg.clone(), vcpus.to_vec()),
@@ -358,7 +367,15 @@ impl MachineArch for X86_64 {
         save(m, out)
     }
 
-    fn restore(m: &Machine<Self>, state: &[u8]) -> Result<(), PlatformError> {
+    fn machine_view(m: &Machine<Self>) -> &[u8] {
+        &m.irqchip.machine_view
+    }
+
+    fn check_machine_view(m: &Machine<Self>, saved: &[u8]) -> Result<(), MachineRestoreError> {
+        super::machine_view::compare(saved, Self::machine_view(m))
+    }
+
+    fn restore_state(m: &Machine<Self>, state: &[u8]) -> Result<(), MachineRestoreError> {
         restore(m, state)
     }
 }
