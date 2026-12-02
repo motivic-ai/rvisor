@@ -5051,9 +5051,12 @@ mod tests {
 
     #[test]
     fn adopt_service_pool_rejects_tenant_mismatch_without_mutating_pool() {
-        let dir = ApiIngressDirectory::new(ApiIngressDirectoryConfig::new(ApiClientConfig::new(
-            "127.0.0.1:9".parse().unwrap(),
-        )));
+        let api_cfg = ApiClientConfig::new("127.0.0.1:9".parse().unwrap());
+        let dir = Arc::new(ApiIngressDirectory::new(
+            ApiIngressDirectoryConfig::new(api_cfg.clone())
+                .with_ttls(Duration::from_secs(60), Duration::from_secs(60)),
+        ));
+        let watcher = DirectoryVersionWatcher::new(api_cfg, Arc::clone(&dir));
 
         let ep_evil: SocketAddr = "127.0.0.1:19999".parse().unwrap();
         let ep_good: SocketAddr = "127.0.0.1:18080".parse().unwrap();
@@ -5117,11 +5120,145 @@ mod tests {
             max_held: None,
             replicas: vec![(JobId::new(1, 1), ep_good)],
         });
+        // `started_at` taken before version 10 was learned (not a restart); reuse an instant
+        // strictly at or before `version_learned_at` so version 5 does not reset the epoch.
+        let before_v10_learn = dir.state.read().unwrap().version_learned_at;
         let resolved = dir
-            .apply_lookup_to_cache("good.apps.rvisor.local", good, Instant::now())
+            .apply_lookup_to_cache("good.apps.rvisor.local", good, before_v10_learn)
             .expect("matching lookup applies");
         assert!(Arc::ptr_eq(&pool, &resolved.pool));
         assert_eq!(resolved.network_id, 20);
         assert_eq!(pool.eligible_replicas(), vec![(JobId::new(1, 1), ep_good)]);
+        assert_eq!(dir.directory_restarts_observed(), 0);
+
+        // Advance `good.apps.rvisor.local` to a positive cache entry at version 20, capturing an
+        // overlapping request start time before version 20 is learned.
+        let stale_started_at = Instant::now();
+        let good_v20 = make_replica_pool_lookup(TestPoolLookup {
+            hostname: "good.apps.rvisor.local",
+            directory_version: 20,
+            service_id: "svc-guard",
+            tenant_id: 7,
+            network_id: 20,
+            policy: BalancingPolicy::LeastInFlight,
+            scale_from_zero: false,
+            hold_timeout_ms: None,
+            max_held: None,
+            replicas: vec![(JobId::new(1, 1), ep_good)],
+        });
+        dir.apply_lookup_to_cache("good.apps.rvisor.local", good_v20, Instant::now())
+            .expect("v20 positive lookup applies");
+        assert_eq!(dir.directory_version(), 20);
+        assert_eq!(dir.directory_restarts_observed(), 0);
+
+        // An older (v15 < v20) mismatching lookup for the same hostname fails closed but must NOT
+        // overwrite the newer v20 positive cache entry (`!host_has_newer` guard) or mutate `pool`.
+        let stale_wrong_tenant = make_replica_pool_lookup(TestPoolLookup {
+            hostname: "good.apps.rvisor.local",
+            directory_version: 15,
+            service_id: "svc-guard",
+            tenant_id: 99,
+            network_id: 20,
+            policy: BalancingPolicy::RoundRobin,
+            scale_from_zero: true,
+            hold_timeout_ms: Some(999),
+            max_held: Some(3),
+            replicas: vec![(JobId::new(9, 2), ep_evil)],
+        });
+        assert_eq!(
+            dir.apply_lookup_to_cache(
+                "good.apps.rvisor.local",
+                stale_wrong_tenant,
+                stale_started_at,
+            )
+            .err(),
+            Some(IngressResolveError::NotFound)
+        );
+        assert_eq!(dir.directory_restarts_observed(), 0);
+        let cached = dir
+            .resolve_hostname_cached("good.apps.rvisor.local")
+            .expect("positive cache entry preserved")
+            .expect("must remain positive, not overwritten by older negative entry");
+        assert!(Arc::ptr_eq(&pool, &cached.pool));
+        assert_eq!(
+            dir.cached_lookup("good.apps.rvisor.local")
+                .expect("cached raw lookup")
+                .directory_version,
+            20
+        );
+        assert_eq!(pool.eligible_replicas(), vec![(JobId::new(1, 1), ep_good)]);
+        assert_eq!(pool.policy(), BalancingPolicy::LeastInFlight);
+        assert!(!pool.scale_from_zero());
+
+        // Seed a watched service on `watcher` (without spawning its background thread) so we can
+        // directly observe `on_directory_restart` when a mismatching lookup reveals an API restart.
+        {
+            let mut wst = watcher.shared.state.lock().unwrap();
+            assert_eq!(wst.epoch, 0);
+            wst.watched.insert(
+                "svc-watched".to_owned(),
+                WatchedService {
+                    deadline: Instant::now() + Duration::from_secs(60),
+                    refreshed_at: Some(20),
+                    needs_retry: false,
+                },
+            );
+        }
+
+        // A mismatching lookup started strictly after `version_learned_at` with a lower version
+        // (v2 < v20) reveals a directory restart: it still fails closed without mutating `pool`,
+        // resets the directory state, and delivers the restart notification to listeners.
+        let post_learn = dir.state.read().unwrap().version_learned_at + Duration::from_millis(1);
+        let restart_wrong_tenant = make_replica_pool_lookup(TestPoolLookup {
+            hostname: "restart-evil.apps.rvisor.local",
+            directory_version: 2,
+            service_id: "svc-guard",
+            tenant_id: 99,
+            network_id: 20,
+            policy: BalancingPolicy::RoundRobin,
+            scale_from_zero: true,
+            hold_timeout_ms: Some(777),
+            max_held: Some(2),
+            replicas: vec![(JobId::new(9, 3), ep_evil)],
+        });
+        assert_eq!(
+            dir.apply_lookup_to_cache(
+                "restart-evil.apps.rvisor.local",
+                restart_wrong_tenant,
+                post_learn,
+            )
+            .err(),
+            Some(IngressResolveError::NotFound)
+        );
+        assert_eq!(dir.directory_restarts_observed(), 1);
+        assert_eq!(dir.directory_version(), 2);
+        assert!(
+            dir.resolve_hostname_cached("good.apps.rvisor.local")
+                .is_none(),
+            "old-epoch positive cache entry must be cleared by the restart"
+        );
+        assert_eq!(
+            dir.resolve_hostname_cached("restart-evil.apps.rvisor.local")
+                .and_then(Result::err),
+            Some(IngressResolveError::NotFound)
+        );
+        assert_eq!(pool.eligible_replicas(), vec![(JobId::new(1, 1), ep_good)]);
+        assert_eq!(pool.policy(), BalancingPolicy::LeastInFlight);
+        assert!(!pool.scale_from_zero());
+        assert_eq!(pool.hold_timeout(), None);
+        assert_eq!(pool.max_held(), None);
+        {
+            let wst = watcher.shared.state.lock().unwrap();
+            assert_eq!(
+                wst.epoch, 1,
+                "restart notification must be delivered on tenant-mismatch early return"
+            );
+            let entry = wst
+                .watched
+                .get("svc-watched")
+                .expect("watched entry retained");
+            assert_eq!(entry.refreshed_at, None);
+            assert!(entry.needs_retry);
+        }
     }
 }

@@ -42,12 +42,32 @@ impl<T> Drop for JoinGuard<T> {
     }
 }
 
-struct RouterChild(Child);
+struct RouterChild {
+    child: Child,
+    _reserved_ports: Vec<DeadPort>,
+}
 
 impl Drop for RouterChild {
     fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// A loopback TCP port reserved for the lifetime of this guard without calling `listen()`, so
+/// no concurrent test can reuse the port while every connect gets an immediate `ECONNREFUSED`.
+struct DeadPort(tokio::net::TcpSocket);
+
+impl DeadPort {
+    fn reserve() -> Self {
+        let sock = tokio::net::TcpSocket::new_v4().expect("create dead-port socket");
+        sock.bind("127.0.0.1:0".parse().unwrap())
+            .expect("bind dead-port socket");
+        Self(sock)
+    }
+
+    fn addr(&self) -> SocketAddr {
+        self.0.local_addr().expect("dead-port local_addr")
     }
 }
 
@@ -71,27 +91,19 @@ fn base_args(backend: SocketAddr) -> Vec<String> {
     args
 }
 
-/// A loopback port with nothing listening: the router's upstream connect fails, so a request
-/// that passes the gate comes back `502`.
-fn dead_backend() -> SocketAddr {
-    TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-}
-
 fn spawn_router_with_args(args: &[String]) -> (RouterChild, SocketAddr, String) {
-    let mut child = RouterChild(
-        Command::new(env!("CARGO_BIN_EXE_rvisor-infra-edge"))
+    let mut child = RouterChild {
+        child: Command::new(env!("CARGO_BIN_EXE_rvisor-infra-edge"))
             .args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
             .expect("spawn service-router"),
-    );
-    let stdout = child.0.stdout.take().unwrap();
-    let stderr = child.0.stderr.take().unwrap();
+        _reserved_ports: Vec::new(),
+    };
+    let stdout = child.child.stdout.take().unwrap();
+    let stderr = child.child.stderr.take().unwrap();
     let mut line = String::new();
     let n = BufReader::new(stdout)
         .read_line(&mut line)
@@ -99,7 +111,7 @@ fn spawn_router_with_args(args: &[String]) -> (RouterChild, SocketAddr, String) 
     if n == 0 {
         let mut err_buf = String::new();
         let _ = BufReader::new(stderr).read_to_string(&mut err_buf);
-        let status = child.0.try_wait().ok().flatten();
+        let status = child.child.try_wait().ok().flatten();
         panic!("service-router exited before ready (status={status:?}): {err_buf}");
     }
     let addr = line
@@ -112,9 +124,11 @@ fn spawn_router_with_args(args: &[String]) -> (RouterChild, SocketAddr, String) 
 }
 
 fn spawn_router(extra: &[&str]) -> (RouterChild, SocketAddr) {
-    let mut args = base_args(dead_backend());
+    let dead = DeadPort::reserve();
+    let mut args = base_args(dead.addr());
     args.extend(extra.iter().map(|s| s.to_string()));
-    let (child, addr, ready) = spawn_router_with_args(&args);
+    let (mut child, addr, ready) = spawn_router_with_args(&args);
+    child._reserved_ports.push(dead);
     assert!(
         ready.contains("backends=1"),
         "static router ready line must report backends=1, got: {ready:?}"
@@ -192,8 +206,8 @@ impl CountingBackend {
                             accepted_bg.fetch_add(1, Ordering::AcqRel);
                             let jh = thread::spawn(move || {
                                 let _ = stream.set_nodelay(true);
-                                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-                                let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+                                let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                                let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
                                 let mut buf = Vec::with_capacity(1024);
                                 let mut chunk = [0u8; 512];
                                 while !buf.windows(4).any(|w| w == b"\r\n\r\n") && buf.len() < 16384
@@ -468,7 +482,8 @@ fn cli_router_denies_by_default_and_opens_only_on_explicit_public() {
     assert_eq!(status(at, None), 502, "--public admits a tokenless request");
 
     // `--api` with nothing listening: no snapshot ever lands, so everything is denied.
-    let api = dead_backend().to_string();
+    let dead_api = DeadPort::reserve();
+    let api = dead_api.addr().to_string();
     let (_g, at) = spawn_router(&["--api", &api, "--tenant-id", "7"]);
     assert_eq!(status(at, None), 401);
     assert_eq!(status(at, Some("Bearer rvst_00.11")), 401);
@@ -476,7 +491,8 @@ fn cli_router_denies_by_default_and_opens_only_on_explicit_public() {
 
 #[test]
 fn cli_router_refuses_contradictory_auth_flags() {
-    let api = dead_backend().to_string();
+    let dead_api = DeadPort::reserve();
+    let api = dead_api.addr().to_string();
     for (with_backend, extra) in [
         (true, vec!["--public", "--bearer-token", "x"]),
         (true, vec!["--bearer-token", "x", "--public"]),
@@ -502,9 +518,12 @@ fn cli_router_refuses_contradictory_auth_flags() {
             ],
         ),
     ] {
+        let _dead_backend;
         let mut args = if with_backend {
-            base_args(dead_backend())
+            _dead_backend = Some(DeadPort::reserve());
+            base_args(_dead_backend.as_ref().unwrap().addr())
         } else {
+            _dead_backend = None;
             base_args_no_backend()
         };
         args.extend(extra.iter().map(|s| s.to_string()));
@@ -521,8 +540,10 @@ fn cli_router_refuses_contradictory_auth_flags() {
 
 #[test]
 fn cli_router_refuses_backend_with_api_host_check() {
-    let api = dead_backend().to_string();
-    let mut args = base_args(dead_backend());
+    let dead_api = DeadPort::reserve();
+    let dead_backend = DeadPort::reserve();
+    let api = dead_api.addr().to_string();
+    let mut args = base_args(dead_backend.addr());
     args.extend(
         ["--api", api.as_str(), "--api-host-check"]
             .into_iter()
@@ -548,7 +569,8 @@ fn cli_router_refuses_backend_with_api_host_check() {
 
 #[test]
 fn cli_router_refuses_cold_start_timeout_above_ceiling() {
-    let api = dead_backend().to_string();
+    let dead_api = DeadPort::reserve();
+    let api = dead_api.addr().to_string();
     for (with_backend, extra) in [
         (true, vec!["--public", "--cold-start-timeout-ms", "60001"]),
         (
@@ -564,9 +586,12 @@ fn cli_router_refuses_cold_start_timeout_above_ceiling() {
         ),
         (true, vec!["--public", "--cold-start-timeout-ms", "0"]),
     ] {
+        let _dead_backend;
         let mut args = if with_backend {
-            base_args(dead_backend())
+            _dead_backend = Some(DeadPort::reserve());
+            base_args(_dead_backend.as_ref().unwrap().addr())
         } else {
+            _dead_backend = None;
             base_args_no_backend()
         };
         args.extend(extra.iter().map(|s| s.to_string()));
@@ -592,7 +617,8 @@ fn cli_router_refuses_cold_start_timeout_above_ceiling() {
 
 #[test]
 fn cli_router_scale_from_zero_requires_api_host_check() {
-    let api = dead_backend().to_string();
+    let dead_api = DeadPort::reserve();
+    let api = dead_api.addr().to_string();
     let mut args = base_args_no_backend();
     args.extend(
         ["--api", api.as_str(), "--scale-from-zero"]
@@ -634,7 +660,7 @@ fn cli_router_api_host_check_warm_service_routes_first_request_without_wake() {
         },
     );
 
-    // Part 1: warm start with --scale-from-zero and --known-host (and zero --backend).
+    // Warm start with --scale-from-zero and --known-host (and zero --backend).
     let args_sfz: Vec<String> = [
         "service-router",
         "--listen",
@@ -674,9 +700,26 @@ fn cli_router_api_host_check_warm_service_routes_first_request_without_wake() {
         "warm service must not send any wake request"
     );
     assert!(api.state.lookup_count.load(Ordering::Acquire) >= 1);
+}
 
-    // Part 2: warm start with --scale-from-zero OFF (and zero --backend).
-    let auth_before = api.state.auth_polls.load(Ordering::Acquire);
+#[test]
+fn cli_router_api_host_check_warm_service_without_scale_from_zero_routes_first_request() {
+    let backend = CountingBackend::start("warm-member");
+    let api = MockDirectoryApi::start(
+        "svc-warm",
+        7,
+        10,
+        "warm.apps.rvisor.local",
+        DirSnapshot {
+            version: 1,
+            scale_from_zero: true,
+            hold_timeout_ms: None,
+            replicas: vec![("1:1", backend.addr(), "healthy")],
+            stopped: false,
+        },
+    );
+
+    // Warm start with --scale-from-zero OFF (and zero --backend).
     let args_plain: Vec<String> = [
         "service-router",
         "--listen",
@@ -701,17 +744,17 @@ fn cli_router_api_host_check_warm_service_routes_first_request_without_wake() {
         ready_plain.contains("members=api") && !ready_plain.contains("backends="),
         "expected members=api in ready line, got: {ready_plain:?}"
     );
-    wait_until(
-        Duration::from_secs(5),
-        "second router auth feed ready",
-        || api.state.auth_polls.load(Ordering::Acquire) >= auth_before + 2,
-    );
+    api.wait_auth_ready();
 
-    let (code2, body2) = http_get(addr_plain, "warm.apps.rvisor.local", None);
-    assert_eq!(code2, 200, "warm non-sfz request must succeed");
-    assert_eq!(body2, "warm-member");
-    assert_eq!(backend.accepted(), 2);
+    let (code, body) = http_get(addr_plain, "warm.apps.rvisor.local", None);
+    assert_eq!(
+        code, 200,
+        "warm non-sfz request must succeed, body={body:?}"
+    );
+    assert_eq!(body, "warm-member");
+    assert_eq!(backend.accepted(), 1);
     assert_eq!(api.state.wake_count.load(Ordering::Acquire), 0);
+    assert!(api.state.lookup_count.load(Ordering::Acquire) >= 1);
 }
 
 #[test]
@@ -906,34 +949,45 @@ fn cli_router_api_host_check_scale_from_zero_wake_and_subsequent_removal() {
     assert_eq!(body, "woken-member");
     assert_eq!(backend.accepted(), 1);
 
-    // Now the directory removes the member at version 3 (with short hold timeout so requests
-    // fail promptly without dialing the removed member).
+    // Now the directory removes the member at version 3. Keep a generous 3 s hold so a 1 s
+    // scheduling stall in either process cannot expire the hold before `ensure_replica` posts the
+    // new wake, and observe `wake_count` rising while the request is held.
     let wakes_before_remove = api.state.wake_count.load(Ordering::Acquire);
     api.update(|s| {
         s.version = 3;
         s.replicas.clear();
-        s.hold_timeout_ms = Some(150);
+        s.hold_timeout_ms = Some(3_000);
     });
 
-    // Bounded poll until host cache expires and a new request sees the empty pool (503).
+    // Poll until a request misses the 50 ms host cache, reconciles v3 (empty pool), and enters
+    // the 3 s cold-start hold; it returns 503 when that hold times out.
+    req_guard.0 = Some(thread::spawn(move || {
+        loop {
+            let (code, body) = http_get(router_addr, "cold.apps.rvisor.local", None);
+            if code != 200 {
+                return (code, body);
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+    }));
+
     wait_until(
         Duration::from_secs(5),
-        "router to drop removed member after host cache TTL",
-        || http_get(router_addr, "cold.apps.rvisor.local", None).0 == 503,
+        "cold request after member removal to post a new wake",
+        || api.state.wake_count.load(Ordering::Acquire) > wakes_before_remove,
     );
 
-    // Subsequent request must NOT connect to the removed member.
+    // Once the new wake has arrived, v3 has reconciled and `req_guard` is held on the empty pool;
+    // neither the held request nor a subsequent request may connect to the removed member.
     let accepted_after_remove = backend.accepted();
     let (code_after, _) = http_get(router_addr, "cold.apps.rvisor.local", None);
+    let (code_held, _) = req_guard.join();
+    assert_eq!(code_held, 503);
     assert_eq!(code_after, 503);
     assert_eq!(
         backend.accepted(),
         accepted_after_remove,
         "removed member must receive zero new connections"
-    );
-    assert!(
-        api.state.wake_count.load(Ordering::Acquire) > wakes_before_remove,
-        "cold request after member removal with scale_from_zero=true should post a new wake"
     );
 }
 
