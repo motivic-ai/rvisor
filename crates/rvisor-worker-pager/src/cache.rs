@@ -2380,6 +2380,10 @@ impl PagerCache {
                 continue;
             }
             let (file, created_new) = opened?;
+            // A file that outlived its record (a sandbox still holds it) keeps what it had.
+            if !created_new {
+                file.set_len(0)?;
+            }
             let created_id = created_new
                 .then(|| file.metadata().ok().map(|m| (m.dev(), m.ino())))
                 .flatten();
@@ -3440,6 +3444,39 @@ mod tests {
         assert_eq!(cache.stats().recovered_blobs, 0);
         let again = cache.resolve(job, blob, 0, 4096).unwrap();
         assert!(read(&again.file, 0, 2 * UNIT) == data);
+    }
+
+    #[test]
+    fn an_empty_blobs_file_that_outlived_its_record_is_emptied() {
+        let dir = TempDir::new("held-empty");
+        let (blob, manifest) =
+            LeafManifest::compute(BlobClass::Data, &[], DEFAULT_LEAF_SIZE).unwrap();
+        let store = MemoryStore::new();
+        store.put(&blob, &[]).unwrap();
+        store.put_leaf_manifest(&blob, &manifest).unwrap();
+        let store: Arc<dyn PagerBlobStore> = Arc::new(store);
+        let open =
+            || PagerCache::open(CacheConfig::new(dir.0.join("cache")), Arc::clone(&store)).unwrap();
+        let job = JobId::new(1, 31);
+
+        let cache = open();
+        drop(cache.resolve(job, blob, 0, 0).unwrap());
+        let file = cache.blob_file_path(&blob).unwrap();
+        let record = cache.presence_file_path(&blob).unwrap();
+        drop(cache);
+        // A version 1 record, and a file with other bytes that a sandbox still holds.
+        let old = PresenceRecord::decode(&fs::read(&record).unwrap()).unwrap();
+        fs::write(&record, old.encode_as(1)).unwrap();
+        fs::remove_file(&file).unwrap();
+        fs::write(&file, b"stale").unwrap();
+        let held = File::open(&file).unwrap();
+        held.try_lock_shared().unwrap();
+
+        let cache = open();
+        let again = cache.resolve(job, blob, 0, 0).unwrap();
+        assert_eq!(again.total_len, 0);
+        assert_eq!(again.file.metadata().unwrap().len(), 0);
+        assert_eq!(held.metadata().unwrap().len(), 0);
     }
 
     #[test]
