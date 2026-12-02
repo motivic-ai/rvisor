@@ -67,6 +67,10 @@ const LISTED_MSRS: &[u32] = &[
     0x4b56_4d05, // MSR_KVM_POLL_CONTROL
 ];
 
+// KVM in Linux 6.1 lets a guest write IA32_TSX_CTRL where the host has it and leaves it out of
+// its index list, so it is saved wherever a vCPU can read it.
+const UNLISTED_MSRS: &[u32] = &[0x0000_0122];
+
 const ALWAYS_SAVED_MSRS: &[u32] = &[
     0x0000_02ff, // MTRRdefType
     0x0000_0200, // IA32_MTRR_PHYSBASE0
@@ -156,29 +160,37 @@ fn uapi_from_bytes<T: UapiPod>(bytes: &[u8]) -> Result<T, PlatformError> {
     Ok(out)
 }
 
-pub(super) fn query_save_msrs(kvm_fd: RawFd) -> Result<Vec<u32>, PlatformError> {
+/// The MSRs a save carries for the machine whose first vCPU is `vcpu_fd`, in a fixed order.
+pub(super) fn query_save_msrs(kvm_fd: RawFd, vcpu_fd: RawFd) -> Result<Vec<u32>, PlatformError> {
     let mut hdr = [0u32; 1];
     let nmsrs = match kvm_ioctl(kvm_fd, KVM_GET_MSR_INDEX_LIST, hdr.as_mut_ptr() as c_long) {
         Ok(_) | Err(E2BIG) => hdr[0] as usize,
         Err(err) => return Err(errno_to_platform_error(err)),
     };
-    let mut msrs = Vec::with_capacity(LISTED_MSRS.len() + ALWAYS_SAVED_MSRS.len());
+    let mut buf = vec![0u32; 1 + nmsrs];
     if nmsrs > 0 {
-        let mut buf = vec![0u32; 1 + nmsrs];
         buf[0] = u32::try_from(nmsrs).map_err(|_| PlatformError::Unsupported)?;
         kvm_ioctl(kvm_fd, KVM_GET_MSR_INDEX_LIST, buf.as_mut_ptr() as c_long)
             .map_err(errno_to_platform_error)?;
-        let actual = (buf[0] as usize).min(nmsrs);
-        let supported = &buf[1..1 + actual];
-
-        for &msr in LISTED_MSRS {
-            if supported.contains(&msr) {
-                msrs.push(msr);
-            }
-        }
     }
+    let actual = (buf[0] as usize).min(nmsrs);
+    Ok(select_save_msrs(&buf[1..1 + actual], |msr| {
+        let mut one = [1u64, u64::from(msr), 0];
+        matches!(
+            kvm_ioctl(vcpu_fd, KVM_GET_MSRS, one.as_mut_ptr() as c_long),
+            Ok(1)
+        )
+    }))
+}
+
+fn select_save_msrs(listed: &[u32], vcpu_reads: impl Fn(u32) -> bool) -> Vec<u32> {
+    let mut msrs: Vec<u32> = LISTED_MSRS
+        .iter()
+        .copied()
+        .filter(|msr| listed.contains(msr) || (UNLISTED_MSRS.contains(msr) && vcpu_reads(*msr)))
+        .collect();
     msrs.extend_from_slice(ALWAYS_SAVED_MSRS);
-    Ok(msrs)
+    msrs
 }
 
 pub(super) fn vm_xsave_size(vm: &Vm) -> Result<(usize, bool), PlatformError> {
@@ -693,6 +705,22 @@ pub(super) fn restore(m: &Machine<X86_64>, state: &[u8]) -> Result<(), PlatformE
 mod tests {
     use super::*;
     use crate::{Kvm, MachineArch};
+
+    #[test]
+    fn an_msr_kvm_does_not_list_is_saved_where_a_vcpu_reads_it() {
+        const TSX_CTRL: u32 = 0x122;
+        let listed = [0x10, 0xe1, TSX_CTRL, 0x140];
+        let unlisted = [0x10, 0xe1, 0x140];
+        let with = select_save_msrs(&listed, |_| false);
+        assert_eq!(with[..4], listed);
+        assert_eq!(with[4..], *ALWAYS_SAVED_MSRS);
+        assert_eq!(select_save_msrs(&unlisted, |msr| msr == TSX_CTRL), with);
+        let without = select_save_msrs(&unlisted, |_| false);
+        assert_eq!(without[..3], unlisted);
+        // Only the MSRs named as possibly unlisted are probed.
+        assert_eq!(select_save_msrs(&[], |_| true)[0], TSX_CTRL);
+        assert_eq!(select_save_msrs(&[], |_| true)[1..], *ALWAYS_SAVED_MSRS);
+    }
 
     #[test]
     fn machine_view_is_the_same_for_any_number_of_vcpus() {

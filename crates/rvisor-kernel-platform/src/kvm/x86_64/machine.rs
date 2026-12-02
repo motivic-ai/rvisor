@@ -261,7 +261,6 @@ impl MachineArch for X86_64 {
 
         let mmap_size = kvm.vcpu_mmap_size()?;
         let supported_cpuid = query_supported_cpuid(kvm.as_raw_fd())?;
-        let save_msrs = query_save_msrs(kvm.as_raw_fd())?;
         // KVM_GET_SUPPORTED_CPUID leaves this bit out because it depends on the in-kernel LAPIC.
         let tsc_deadline = if kvm.check_extension(KVM_CAP_TSC_DEADLINE_TIMER) > 0 {
             CPUID_1_ECX_TSC_DEADLINE
@@ -270,6 +269,7 @@ impl MachineArch for X86_64 {
         };
 
         let mut bsp_cpuid = Vec::new();
+        let mut save_msrs = Vec::new();
         let mut vcpu_fds = Vec::with_capacity(vcpus.len());
         for idx in 0..vcpus.len() {
             let i = u32::try_from(idx).map_err(|_| PlatformError::InvalidArgument)?;
@@ -299,6 +299,7 @@ impl MachineArch for X86_64 {
             if i == 0 {
                 // vCPU 0 already has both per-vCPU APIC ID fields cleared.
                 bsp_cpuid = cpuid;
+                save_msrs = query_save_msrs(kvm.as_raw_fd(), vcpu_fd.as_raw_fd())?;
             }
 
             vcpu_fds.push(VcpuFd::new(

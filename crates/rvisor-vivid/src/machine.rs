@@ -1941,7 +1941,9 @@ impl<A: private::VividArch> Machine<A> {
     ///
     /// Refuses any configuration mismatch (reporting the differing field) before opening KVM,
     /// allocating RAM, or reading from `ram`. `extra_cmdline` and `output_capacity` need not match
-    /// the saved machine.
+    /// the saved machine. A state from another machine view, a malformed ISA state and a TSC
+    /// frequency KVM will not set are refused on the fresh KVM machine, before RAM is allocated
+    /// or `ram` is read.
     pub fn restore(
         config: MachineConfig,
         state: &[u8],
@@ -1967,7 +1969,9 @@ impl<A: private::VividArch> Machine<A> {
     /// Rebuilds an unbooted Vivid machine from `config`, validates `state` and `pieces` before
     /// opening KVM or reserving memory, maps each piece privately (`MAP_PRIVATE`) into a reserved
     /// guest RAM region without copying bytes, restores ISA and device state, and returns a
-    /// [`PreparedMachine`] ready to resume execution from the saved point.
+    /// [`PreparedMachine`] ready to resume execution from the saved point. The machine view, the
+    /// ISA state and the TSC frequency are checked on the fresh KVM machine before a piece is
+    /// mapped.
     ///
     /// Image ranges not covered by any piece read as zero. Guest and monitor writes go to private
     /// pages and never modify any backing file or sibling machine restored from the same files.
@@ -2003,6 +2007,8 @@ impl<A: private::VividArch> Machine<A> {
     /// device state. When `missing` is empty no watch is created and `userfaultfd` is not needed;
     /// when `missing` is non-empty and the host refuses `userfaultfd`, returns
     /// [`Error::Platform`]`(`[`PlatformError::Unsupported`]`)` before any guest state is restored.
+    /// The machine view, the ISA state and the TSC frequency are checked on the fresh KVM machine
+    /// before `prepare` is called.
     ///
     /// `handle` and its clones place anywhere only until `prepare` returns. If `prepare` fails
     /// or panics they are closed for good. Otherwise they are closed while the watches are set
