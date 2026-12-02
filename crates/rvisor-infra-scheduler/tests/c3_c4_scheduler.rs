@@ -1,8 +1,8 @@
 #![forbid(unsafe_code)]
 
 //! Comprehensive integration tests for M5 Packages C3 & C4 (`rvisor-infra-scheduler`):
-//! - All 6 Repo Rule 6 generated built-in filter stages (`page_size`, `va_width`, `draining`,
-//!   `shape_class`, `job_tier`, `capacity`) + mixed-tier `OnDemand` non-visibility
+//! - The generated built-in filter stages (`page_size`, `va_width`, `draining`,
+//!   `shape_class`, `job_tier`, `capacity`, `vivid`) + mixed-tier `OnDemand` non-visibility
 //! - Per-shard watermark reservation reconciliation under out-of-order telemetry
 //! - Sticky restore affinity cascade (`worker -> VPC -> AZ -> region`, M5 Demo 5) + region pin + seeded tie-breaking
 //! - Live atomic `pack` <-> `spread` plugin swap on `SchedulerServer` and under concurrent load
@@ -186,7 +186,7 @@ fn wait_for_workers(sched: &SchedulerServer, expected: usize) {
 }
 
 #[test]
-fn c3_all_six_builtin_stages_and_mixed_tier_isolation() {
+fn c3_all_builtin_stages_and_mixed_tier_isolation() {
     // Verify Repo Rule 6 generated stage table ordering & uniqueness.
     let names: Vec<&str> = BUILTIN_STAGES.iter().map(|s| s.name).collect();
     assert_eq!(
@@ -198,6 +198,7 @@ fn c3_all_six_builtin_stages_and_mixed_tier_isolation() {
             "shape_class",
             "job_tier",
             "capacity",
+            "vivid",
         ]
     );
 
@@ -926,7 +927,7 @@ fn c4_deterministic_batch_recording_replay_and_trace_schema() {
     let tr_decoded = BatchDecisionTrace::decode(&tr_bytes).expect("decode trace");
     assert_eq!(tr_decoded, live.trace);
     let json = live.trace.to_json();
-    assert!(json.contains("\"schema_version\":1"));
+    assert!(json.contains("\"schema_version\":2"));
     assert!(json.contains("\"plugin_name\":\"spread\""));
     assert!(json.contains("\"fuel_consumed\":"));
     assert!(json.contains("\"copy_latency_ns\":"));
