@@ -189,8 +189,18 @@ impl PagerClient {
     /// without triggering any upstream fetch.
     ///
     /// Returns `Ok(Some(range))` with the first contiguous present span intersecting
-    /// `[offset, offset + len)` (and tracks the pin locally), or `Ok(None)` if no unit in the
-    /// range is cached.
+    /// `[offset, offset + len)`, or `Ok(None)` if no unit in the range is cached.
+    ///
+    /// # Pinning and budget accounting
+    ///
+    /// A cache miss (`Ok(None)`) neither pins the blob nor charges job/tenant budgets. A hit
+    /// (`Ok(Some(_))`) pins `blob_id` for this job (recording it in [`Self::held_pins`]) and
+    /// charges the job and tenant cache budgets under the daemon's configured
+    /// [`crate::CacheAccountingMode`] (full blob size by default). If a caller plans a warm
+    /// image across many blobs and hits [`PagerError::QuotaExceeded`] partway through, blobs
+    /// pinned by earlier hits stay in [`Self::held_pins`] and charged until unpinned or the
+    /// client disconnects (releasing pins) and the sandbox is unregistered (releasing job
+    /// charges).
     pub fn query_blob_presence(
         &mut self,
         blob_id: BlobId,

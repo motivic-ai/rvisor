@@ -44,6 +44,12 @@ const MAX_FILL_CHUNK_BYTES: usize = 4 * 1024 * 1024;
 ///
 /// Both [`Self::map_piece`] and [`Self::fill`] must be safe to call concurrently from any thread
 /// (including while vCPUs run) and idempotent per image byte range.
+///
+/// # Zero-page precondition
+///
+/// Ranges planned as [`RamPiece::Zero`] are never passed to [`Self::map_piece`] or [`Self::fill`].
+/// Untouched ranges of the region must already read as zero (for example, from a fresh anonymous
+/// zero mapping) and must not require [`RamRestoreResolver::on_missing`] to populate them.
 pub trait RamRegion: Send + Sync {
     /// Privately map `[file_offset, file_offset + len)` of `file` into the region at
     /// `image_offset`.
@@ -215,9 +221,9 @@ impl RamPiece {
         self.len() == 0
     }
 
-    /// Exclusive end RAM image byte offset of this piece (`image_offset + len`).
+    /// Exclusive end RAM image byte offset of this piece (`image_offset.saturating_add(len)`).
     pub const fn end(&self) -> u64 {
-        self.image_offset() + self.len()
+        self.image_offset().saturating_add(self.len())
     }
 }
 
@@ -241,7 +247,12 @@ pub struct RamRestoreCounters {
     pub bytes_filled: u64,
     /// Number of missing-range faults resolved by [`RamRestoreResolver::on_missing`].
     pub faults_resolved: u64,
-    /// Total bytes fetched by faults that were not present before the fault.
+    /// Guest-image bytes newly added to the in-place set by demand faults.
+    ///
+    /// Because [`crate::PagerResponse::Resolved`] does not distinguish an upstream store fetch
+    /// from a local pager cache hit, this counter includes bytes satisfied from the pager's local
+    /// cache (for example, a unit warmed by a sibling restore or a second run sharing an
+    /// already-fetched unit).
     pub bytes_fetched_by_faults: u64,
     /// Total requests sent to [`BlobRangeSource`] (plan presence queries plus fault resolves).
     pub pager_requests: u64,
@@ -252,6 +263,7 @@ pub struct RamRestoreCounters {
 /// Planned partition of `[0, ram_bytes)` into ordered, coalesced [`RamPiece`]s.
 #[derive(Debug)]
 pub struct RamRestorePlan {
+    tree_root: BlobId,
     ram_bytes: u64,
     pieces: Vec<RamPiece>,
     resident_pieces: u64,
@@ -270,6 +282,16 @@ impl RamRestorePlan {
     ///
     /// Fails if `ram_bytes != tree.total_size()` or if `tree` contains any [`ExtentSource::Peer`]
     /// run (not supported for a Vivid restore yet).
+    ///
+    /// # Pinning and budget accounting
+    ///
+    /// When backed by [`PagerClient`], each cached blob with at least one present fetch unit in
+    /// the queried range is pinned and charged against the job and tenant cache budgets (using
+    /// full blob size under the default [`crate::CacheAccountingMode::FullBlob`] mode). If
+    /// `build` fails partway through (for example with [`PagerError::QuotaExceeded`] under tight
+    /// `max_job_bytes` or `max_tenant_bytes`), blobs hit earlier in the walk remain pinned in
+    /// [`PagerClient::held_pins`] and charged until the client unpins them or disconnects
+    /// (releasing pins) and the sandbox is unregistered (releasing job charges).
     pub fn build<S: BlobRangeSource + ?Sized>(
         tree: &ExtentTree,
         ram_bytes: u64,
@@ -340,6 +362,12 @@ impl RamRestorePlan {
                                                 .into(),
                                         )
                                     })?;
+                                if span_end > resolved.total_len {
+                                    return Err(PagerError::Protocol(format!(
+                                        "query_present returned span [{span_start}..{span_end}) past blob total_len ({})",
+                                        resolved.total_len
+                                    )));
+                                }
                                 let hit_start = span_start.max(cur_blob);
                                 let hit_end = span_end.min(run_blob_end);
                                 if hit_end <= hit_start {
@@ -391,6 +419,7 @@ impl RamRestorePlan {
         }
 
         Ok(Self {
+            tree_root: tree.root_blob(),
             ram_bytes,
             pieces: builder.pieces,
             resident_pieces,
@@ -610,11 +639,27 @@ where
         region: R,
         max_first_touch: usize,
     ) -> Result<Self, PagerError> {
+        if tree.root_blob() != plan.tree_root {
+            return Err(PagerError::InvalidRequest(format!(
+                "plan was built for extent tree root {:?} but got {:?}",
+                plan.tree_root,
+                tree.root_blob()
+            )));
+        }
         if tree.total_size() != plan.ram_bytes {
             return Err(PagerError::InvalidRequest(format!(
                 "plan ram_bytes ({}) does not match extent tree total_size ({})",
                 plan.ram_bytes,
                 tree.total_size()
+            )));
+        }
+        let applied_resident_bytes = plan
+            .applied_bytes_mapped
+            .saturating_add(plan.applied_bytes_filled);
+        if plan.resident_bytes > 0 && applied_resident_bytes < plan.resident_bytes {
+            return Err(PagerError::InvalidRequest(format!(
+                "plan has {} resident bytes with only {} applied; call RamRestorePlan::apply_resident first",
+                plan.resident_bytes, applied_resident_bytes
             )));
         }
         if region.host_page_size() == 0 {
@@ -809,6 +854,12 @@ where
                                     "resolve_range returned overflowing present span".into(),
                                 )
                             })?;
+                        if span_end > resolved.total_len {
+                            return Err(PagerError::Protocol(format!(
+                                "resolve_range returned span [{span_start}..{span_end}) past blob total_len ({})",
+                                resolved.total_len
+                            )));
+                        }
                         if span_start > req_blob_start || span_end < req_blob_end {
                             return Err(PagerError::Protocol(format!(
                                 "resolve_range returned span [{span_start}..{span_end}) that does not cover requested [{req_blob_start}..{req_blob_end})"
@@ -2812,5 +2863,154 @@ mod tests {
                 "on_missing should reject resolve span {bad_resolve:?}, got {err:?}"
             );
         }
+    }
+
+    #[test]
+    fn from_plan_refuses_mismatched_tree_root_and_unapplied_resident_plan() {
+        let unit = 64 * 1024usize;
+        let store = Arc::new(MemoryStore::new());
+        let ram_a = pattern_bytes(unit, 81);
+        let ram_b = pattern_bytes(unit, 82);
+        let (tree_a, _) =
+            ExtentTree::write_full(store.as_ref(), &ram_a, 4 * 1024 * 1024, &[]).unwrap();
+        let (tree_b, _) =
+            ExtentTree::write_full(store.as_ref(), &ram_b, 4 * 1024 * 1024, &[]).unwrap();
+        assert_ne!(tree_a.root_blob(), tree_b.root_blob());
+        assert_eq!(tree_a.total_size(), tree_b.total_size());
+
+        // 1. Plan built for tree_a (with resident bytes applied) is refused for tree_b even
+        //    though total_size matches.
+        let mut src1 = InMemorySource::new("root-mismatch", Arc::clone(&store), unit as u64);
+        src1.warm_all(&tree_a);
+        let mut plan_a = RamRestorePlan::build(&tree_a, unit as u64, &mut src1).unwrap();
+        let region1 = Arc::new(MemoryRamRegion::new(unit, EXTENT_PAGE_SIZE));
+        plan_a.apply_resident(&region1).unwrap();
+        let err = RamRestoreResolver::from_plan(tree_b, &plan_a, src1, region1, 8)
+            .err()
+            .expect("expected mismatched root error");
+        assert!(matches!(err, PagerError::InvalidRequest(_)));
+
+        // 2. Plan with resident_bytes > 0 whose apply_resident was never called is refused.
+        let mut src2 = InMemorySource::new("unapplied", Arc::clone(&store), unit as u64);
+        src2.warm_all(&tree_a);
+        let plan_unapplied = RamRestorePlan::build(&tree_a, unit as u64, &mut src2).unwrap();
+        assert!(plan_unapplied.resident_bytes() > 0);
+        let region2 = Arc::new(MemoryRamRegion::new(unit, EXTENT_PAGE_SIZE));
+        let err = RamRestoreResolver::from_plan(tree_a.clone(), &plan_unapplied, src2, region2, 8)
+            .err()
+            .expect("expected unapplied resident plan error");
+        assert!(matches!(err, PagerError::InvalidRequest(_)));
+
+        // 3. Plan with resident_bytes == 0 succeeds in from_plan without calling apply_resident.
+        let mut src3 = InMemorySource::new("zero-res", Arc::clone(&store), unit as u64);
+        let plan_cold = RamRestorePlan::build(&tree_a, unit as u64, &mut src3).unwrap();
+        assert_eq!(plan_cold.resident_bytes(), 0);
+        let region3 = Arc::new(MemoryRamRegion::new(unit, EXTENT_PAGE_SIZE));
+        assert!(RamRestoreResolver::from_plan(tree_a, &plan_cold, src3, region3, 8).is_ok());
+    }
+
+    #[test]
+    fn ram_piece_end_saturates_and_span_past_total_len_is_rejected() {
+        assert_eq!(
+            RamPiece::Zero {
+                image_offset: u64::MAX - 10,
+                len: 100,
+            }
+            .end(),
+            u64::MAX
+        );
+        assert_eq!(
+            RamPiece::Missing {
+                image_offset: 4096,
+                len: 8192,
+            }
+            .end(),
+            12_288
+        );
+
+        let dir = TempDir::new("past-total-len");
+        let blob_path = dir.0.join("blob.bin");
+        let blob_data = pattern_bytes(32 * 1024, 91);
+        fs::write(&blob_path, &blob_data).unwrap();
+
+        let store = Arc::new(MemoryStore::new());
+        let (blob_id, _) = store.put_data(&blob_data).unwrap();
+        let leaf = ExtentTreeNode::Leaf {
+            bucket_index: 0,
+            runs: vec![ExtentRun {
+                guest_offset: 0,
+                len: 16 * 1024,
+                source: ExtentSource::Blob {
+                    blob_id,
+                    blob_offset: 16 * 1024,
+                },
+            }],
+        };
+        let (root, _) = store.put_index(&leaf.to_envelope().unwrap()).unwrap();
+        let tree = ExtentTree::load(store.as_ref(), root, 16 * 1024).unwrap();
+
+        struct PastEofSource {
+            path: PathBuf,
+            total_len: u64,
+            return_on_query: bool,
+        }
+        impl BlobRangeSource for PastEofSource {
+            fn query_present(
+                &mut self,
+                _blob_id: BlobId,
+                _offset: u64,
+                _len: u64,
+            ) -> Result<Option<ResolvedRange>, PagerError> {
+                if !self.return_on_query {
+                    return Ok(None);
+                }
+                // Overlaps [16K..32K) but extends to 40K > total_len (32K).
+                Ok(Some(ResolvedRange {
+                    file: File::open(&self.path)?,
+                    present_offset: 16 * 1024,
+                    present_len: 24 * 1024,
+                    total_len: self.total_len,
+                }))
+            }
+            fn resolve_range(
+                &mut self,
+                _blob_id: BlobId,
+                _offset: u64,
+                _len: u64,
+            ) -> Result<ResolvedRange, PagerError> {
+                // Covers requested range inside [16K..32K) but extends to 40K > total_len (32K).
+                Ok(ResolvedRange {
+                    file: File::open(&self.path)?,
+                    present_offset: 16 * 1024,
+                    present_len: 24 * 1024,
+                    total_len: self.total_len,
+                })
+            }
+        }
+
+        // build() refuses span past total_len.
+        let mut src_q = PastEofSource {
+            path: blob_path.clone(),
+            total_len: blob_data.len() as u64,
+            return_on_query: true,
+        };
+        assert!(matches!(
+            RamRestorePlan::build(&tree, 16 * 1024, &mut src_q),
+            Err(PagerError::Protocol(_))
+        ));
+
+        // on_missing() refuses span past total_len.
+        let src_r = PastEofSource {
+            path: blob_path,
+            total_len: blob_data.len() as u64,
+            return_on_query: false,
+        };
+        let region = Arc::new(MemoryRamRegion::new(16 * 1024, EXTENT_PAGE_SIZE));
+        let (_plan, resolver) =
+            RamRestoreResolver::prepare(tree, 16 * 1024, src_r, region, 8).unwrap();
+        assert!(matches!(
+            resolver.on_missing(0, 4096),
+            Err(PagerError::Protocol(_))
+        ));
     }
 }
