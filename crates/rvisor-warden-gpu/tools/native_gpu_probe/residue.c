@@ -23,12 +23,15 @@
 // 4 KiB holds 512 words MARK ^ (index in those 4 KiB), so a page that comes back at another
 // address is still recognised. A scan counts 4 KiB runs whose words all match, words that
 // match, and words that are not zero; the host buffer is filled with a non-zero byte before
-// every copy from the device, so a copy that delivered nothing does not read as zero. sweep
-// and scrub exit 1 when the pieces cover less than the free memory less 64 MiB.
+// every copy of a scan, so a copy that delivered nothing does not read as zero. sweep and
+// scrub exit 1 when no piece could be taken or the pieces cover less than the free memory
+// less 64 MiB.
 //
-// Times: init_ms is cuInit to a current context, alloc_ms taking the pieces, set_ms the
-// device-side sets with a synchronize, read_ms the copies to pageable host memory and the
-// word-by-word scan, total_ms process start to the report. Teardown is in none of them.
+// Times: init_ms is entry to main to a current context; alloc_ms taking the pieces and one
+// memory query; pattern_ms the pattern set, a synchronize and 4 KiB read from each piece;
+// set_ms the zero set and a synchronize; read_ms overwriting the host buffer, the copies to
+// pageable host memory and the word-by-word scan; total_ms entry to main through the last
+// scan. The report and the teardown are in none of them.
 //
 // Covers memory from cuMemAlloc on device 0 only: not cuMemAllocManaged, not pinned host
 // memory, not what the driver keeps for itself or leaves free below 2 MiB.
@@ -137,6 +140,7 @@ static size_t take_all(size_t *covered) {
             must(r, "cuMemAlloc piece");
         }
     }
+    if (!n) fail("no piece could be allocated");
     return n;
 }
 
@@ -194,9 +198,10 @@ int main(int argc, char **argv) {
     prctl(PR_SET_PDEATHSIG, SIGKILL);
     const char *mode = argc > 1 ? argv[1] : "";
     int whole = strcmp(mode, "sweep") == 0 || strcmp(mode, "scrub") == 0;
-    const char *end = argc > 3 ? argv[3] : "exit";
+    int fills = strcmp(mode, "fill") == 0;
+    const char *end = fills && argc == 4 ? argv[3] : "exit";
     int known_end = !strcmp(end, "exit") || !strcmp(end, "free") || !strcmp(end, "kill");
-    if (argc < (whole ? 2 : 3) || !known_end) {
+    if (!known_end || (whole ? argc != 2 : argc != 3 && !(fills && argc == 4))) {
         printf("usage: residue verify|fill|scan|reuse <MiB|max> [exit|free|kill] | residue "
                "sweep|scrub\n");
         return 2;

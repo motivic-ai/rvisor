@@ -11938,9 +11938,10 @@ wall time: 30 s of TRACE_BUDGET_S=900
 For the scrub a worker has to run on a GPU slot between two jobs (issue 2306): does device memory that one
 process wrote come back to the next process that allocates, and what does zeroing and reading back the card cost.
 
-- **Commands (two invocations, back to back):** `crates/rvisor-warden-gpu/tools/native_gpu_residue.sh 4096`, then
-  `crates/rvisor-warden-gpu/tools/native_gpu_residue.sh max`, each with its output redirected to a file. The
-  script compiles `tools/native_gpu_probe/residue.c` with `cc -O2` against the CUDA driver API and runs it.
+- **Commands (two invocations):** `crates/rvisor-warden-gpu/tools/native_gpu_residue.sh 4096`, then
+  `crates/rvisor-warden-gpu/tools/native_gpu_residue.sh max`; by the author's account one straight after the
+  other, each with its output redirected to a file. The script compiles `tools/native_gpu_probe/residue.c` with
+  `cc -O2` against the CUDA driver API and runs it.
 - **Commit:** the script and the probe of `20e2dc75` on this branch, copied to the host; by the author's account
   the sha256 of the two files on the host matched the commit's before the run. Nothing else of the repository is
   used.
@@ -11977,18 +11978,19 @@ printed `FILLED`).
 | fill and exit; scrub in a new process (45,102 MiB in 48 pieces) | the pattern read back from the start of all 48 pieces; after the zeroing, 0 words not zero |
 | sweep after the scrub | 0 |
 
-The 4,096 MiB invocation found the same: its control matched all 536,870,912 words and every other read found 0.
+The 4,096 MiB invocation found the same: its control matched all 536,870,912 words, and every residue scan and
+the final scan of its scrub found no word that is not zero.
 Its first sweep and its scrub took 45,104 MiB in 46 pieces.
 
 | the scrub's times | `max` invocation | 4,096 MiB invocation |
 |---|---|---|
-| `init_ms`: `cuInit` to a current context | 220 | 165 |
-| `alloc_ms`: taking the pieces | 639 | 10 |
-| `pattern_ms`: the pattern set, a synchronize, 4 KiB read from each piece | 69 | 69 |
+| `init_ms`: entry to `main` to a current context | 220 | 165 |
+| `alloc_ms`: taking the pieces, and one memory query | 639 | 10 |
+| `pattern_ms`: the pattern set, a synchronize, 4 KiB read from each piece and compared | 69 | 69 |
 | `set_ms`: the zero set and a synchronize | 69 | 69 |
-| `read_ms`: copies to pageable host memory and a word-by-word scan on one thread | 11,662 | 11,682 |
-| `total_ms`: process start to the report | 12,659 | 11,995 |
-| wall time of the step as the script saw it, teardown included | 12,870 | 12,193 |
+| `read_ms`: overwriting the host buffer, copies to pageable host memory, a word-by-word scan on one thread | 11,662 | 11,682 |
+| `total_ms`: entry to `main` through the last scan | 12,659 | 11,995 |
+| wall time of the step as the script saw it (its `timeout` and `tee` pipeline, start-up, report and teardown included; from the adjustable clock) | 12,870 | 12,193 |
 
 `cuMemGetInfo` reported 45,539 MiB in total and 45,105 MiB free before the pieces were taken, in a process that
 holds only its context; the probe does not break the other 434 MiB down. After the pieces were taken it reported
@@ -11996,9 +11998,10 @@ holds only its context; the probe does not break the other 434 MiB down. After t
 
 ### What it decides
 
-- **Every value read from memory that a previous allocation had written was zero,** in five cases at two sizes:
-  the writer exited without freeing, freed, or was killed; within one process after a free; and in a sweep of
-  45,102 MiB after a writer of 44,544 MiB had exited. The control shows the scan sees the marker when it is there.
+- **Every word scanned in the five cases that follow a fill read zero, at both fill sizes:** the writer exited
+  without freeing, freed, or was killed; within one process after a free; and in a sweep after a writer had
+  exited. Whether a scanned word is backed by memory the writer had written is not known. The control shows the
+  scan sees the marker when it is there.
   The output does not say why the values are zero (cleared when freed, when the context ends, or when allocated;
   or other memory handed out). NVIDIA's driver API reference describes `cuMemAlloc` memory as not cleared, so
   this is observed behaviour on one card and one driver version, not a documented guarantee, and the scrub does
@@ -12008,9 +12011,10 @@ holds only its context; the probe does not break the other 434 MiB down. After t
   same way had been read back from the start of each piece. It does not identify what the next process is given.
   That the next process cannot read the previous job's data needs a further step this run does not supply: that
   what `cuMemAlloc` hands out afterwards comes from the memory the scrubber held, or is cleared by the driver. The
-  435 to 437 MiB the scrubber never held are outside it in any case.
-- **Such a scrub took 12.2 s and 12.9 s per process on this card,** start-up and teardown included, nearly all of
-  it the read-back and its check. The two device-side sets are 69 ms each.
+  435 to 437 MiB of the reported total outside the allocations checked in a scrub are outside it in any case.
+- **Such a scrub took 12.2 s and 12.9 s per process on this card** as the script saw it, 11.7 s of each in the
+  read-back and its check. The zero set with its synchronize is 69 ms, and so is the pattern set with its
+  synchronize and the reads of the pieces' first 4 KiB.
 - **Interim choice for the worker's scrub timeout: 60 s per slot** on this card, between four and five times the
   slower of the two. Interim because it rests on two invocations on one shared machine.
 
@@ -12021,11 +12025,39 @@ holds only its context; the probe does not break the other 434 MiB down. After t
 - **Other ways the next job reaches device memory:** allocations below 2 MiB, `cuMemAllocManaged` (UVM), the
   virtual memory management calls, memory imported from another process, pinned host memory, and whatever the
   warden's proxy and the broker expose that a native process does not use.
-- State the driver or the card keeps outside what `cuMemAlloc` hands out, the 434 MiB above among it.
+- State the driver or the card keeps outside what `cuMemAlloc` hands out.
 - A read while the writer is still alive, two contexts at once, another card or driver version, MIG, bare metal.
-- A check on the device instead of a read-back to the host, which would be the way to shorten the scrub.
-- Earlier invocations of the probe before it had its controls and exit statuses gave the same counts; they are
-  not part of this record.
+- A check on the device instead of a read-back to the host, a candidate for shortening the scrub.
+
+### The scrub as one command
+
+`crates/rvisor-warden-gpu/tools/native_gpu_scrub.sh <card UUID>` is the command a worker can run on a slot: the
+card idle before and after (no compute process, at most 64 MiB in use), `residue scrub` on that card, the card's
+uncorrected ECC count and pending page retirement; exit 0 with a last line `scrub: clean ...`, or exit 1 with
+`scrub: dirty: <reason>`.
+
+- **Commands:** five invocations of the script in one shell script that is not in the repository, on the same
+  machine and card a few minutes after the invocations above: on the idle card; while a second process
+  (`residue verify max`, started 6 s earlier) held the card; with a UUID no card has; killed with `SIGKILL` 5 s
+  after its start, with the card read 3 s later; on the idle card again.
+- **Commit:** the script and the probe of `6b900851` on this branch, by the author's account with matching
+  sha256 on the host. The probe differs from the one measured above by one call (it asks to be killed when its
+  parent dies).
+
+| invocation | exit | last line |
+|---|---|---|
+| idle card | 0 | `scrub: clean`, 45,104 MiB of 45,539 MiB covered, 0 uncorrected ECC errors, page retirement not reported by this card, 13,172 ms |
+| a second process holds the card | 1 | `scrub: dirty: before: compute processes on the card` |
+| a UUID no card has | 1 | `scrub: dirty: before: nvidia-smi does not know the card` |
+| killed after 5 s | 137 | none, and no line before it; 3 s later the card read 0 MiB in use and no compute process |
+| idle card again | 0 | `scrub: clean`, 45,104 MiB covered, 13,009 ms |
+
+- **The command refuses a card in use and an unknown card, and the card was free 3 s after the command was
+  killed.** One invocation each. By the timing of the two clean invocations the probe was in its read-back at the
+  kill; the output of the killed one does not show that. The second process ended by itself with its control
+  intact.
+- **Not run:** a scrub that fails its read-back or its pattern control, an ECC error, a card that reports page
+  retirement, the worker's own timeout, a MIG slice, two cards.
 
 <details>
 <summary>Raw output of the two invocations, verbatim except that absolute paths are replaced by `<cuda>`, `<tools>` and `<tmp>`; the last line of each is the invoking shell's echo of the script's exit status (click to expand)</summary>
@@ -12152,6 +12184,43 @@ SWEPT mib=45102 words=5911609344 nonzero_words=0 marked_words=0 marked_4k=0 firs
 exit=0 wall_ms=12754
 NVIDIA L40S, 615.71.09, 0 MiB, 46068 MiB
 script exit=0
+```
+
+</details>
+
+<details>
+<summary>Raw output of the five invocations of the scrub command, verbatim except that the card's UUID is replaced by `GPU-<uuid>` and the runner's path and job number by `<runner>`; the three numbers after "card 3 s later" are MiB in use, compute processes, and lines the killed command had printed (click to expand)</summary>
+
+```text
+2026-12-02T20:28:26Z
+######## clean
+SCRUB total_mib=45539 free_before_mib=45105 covered_mib=45104 pieces=46 left_free_kib=1600 pattern_unset_pieces=0 init_ms=221 alloc_ms=10 pattern_ms=69 set_ms=69 read_ms=12319 total_ms=12688
+SCRUBBED mib=45104 words=5911871488 nonzero_words=0 marked_words=0 marked_4k=0 first_nonzero_offset=-1
+scrub: clean card=GPU-<uuid> covered_mib=45104 total_mib=45539 ecc_uncorrected=0 retirement_pending=[N/A] wall_ms=13172
+exit=0
+######## a second process holds the card
+scrub: dirty: before: compute processes on the card: GPU-<uuid>, 1037349 
+exit=1
+holder exit=0
+VERIFY mib=44544 words=5838471168 nonzero_words=5838471168 marked_words=5838471168 marked_4k=11403264 first_nonzero_offset=0
+######## a card that does not exist
+scrub: dirty: before: nvidia-smi does not know the card
+exit=1
+######## the command is killed 5 s after its start
+<runner>: Killed                  $S "$U" > $O/b-killed.txt 2>&1
+exit=137
+card 3 s later (MiB in use, compute processes):
+0 MiB
+0
+0
+######## clean again
+SCRUB total_mib=45539 free_before_mib=45105 covered_mib=45104 pieces=46 left_free_kib=1600 pattern_unset_pieces=0 init_ms=207 alloc_ms=10 pattern_ms=69 set_ms=69 read_ms=12217 total_ms=12572
+SCRUBBED mib=45104 words=5911871488 nonzero_words=0 marked_words=0 marked_4k=0 first_nonzero_offset=-1
+scrub: clean card=GPU-<uuid> covered_mib=45104 total_mib=45539 ecc_uncorrected=0 retirement_pending=[N/A] wall_ms=13009
+exit=0
+0 MiB
+0
+2026-12-02T20:29:17Z
 ```
 
 </details>

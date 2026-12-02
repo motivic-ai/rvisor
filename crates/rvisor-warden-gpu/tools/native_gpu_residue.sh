@@ -8,7 +8,7 @@
 # report to stdout, with each step's exit status and wall time, and exits 1 when a step ended
 # in a way the sequence does not expect.
 #
-#   crates/rvisor-warden-gpu/tools/native_gpu_residue.sh [MiB|max] 2>&1 | tee native_gpu_residue.txt
+#   crates/rvisor-warden-gpu/tools/native_gpu_residue.sh [MiB|max] > native_gpu_residue.txt 2>&1
 #
 # Needs a C compiler and the CUDA toolkit headers (CUDA_HOME, default /usr/local/cuda).
 set -u
@@ -27,14 +27,17 @@ step() {
     printf -- '--- %s\n' "$*"
     t0=$(date +%s%N)
     timeout -k 10 600 "$@" | tee "$WORK/step.out"
-    rc=${PIPESTATUS[0]}
-    printf 'exit=%s wall_ms=%s\n' "$rc" "$((($(date +%s%N) - t0) / 1000000))"
-    if [ "$rc" != "$want" ]; then
-        printf 'unexpected: wanted exit=%s\n' "$want"
+    rc=("${PIPESTATUS[@]}")
+    printf 'exit=%s wall_ms=%s\n' "${rc[0]}" "$((($(date +%s%N) - t0) / 1000000))"
+    if [ "${rc[0]}" != "$want" ] || [ "${rc[1]}" != 0 ]; then
+        printf 'unexpected: wanted exit=%s, and the output kept (tee exit=%s)\n' "$want" "${rc[1]}"
         FAILED=1
     fi
 }
-card() { nvidia-smi --query-gpu=name,driver_version,memory.used,memory.total --format=csv,noheader; }
+card() {
+    nvidia-smi --query-gpu=name,driver_version,memory.used,memory.total --format=csv,noheader ||
+        { echo 'unexpected: nvidia-smi failed'; FAILED=1; }
+}
 
 date -u +%Y-%m-%dT%H:%M:%SZ
 uname -srm
@@ -49,7 +52,7 @@ step 0 "$R" verify "$SIZE"
 for end in exit free kill; do
     if [ "$end" = kill ]; then
         step 137 "$R" fill "$SIZE" kill
-        grep -q '^FILLED' "$WORK/step.out" || { echo 'unexpected: killed before FILLED'; FAILED=1; }
+        grep -q '^FILLED mib=[0-9]' "$WORK/step.out" || { echo 'unexpected: killed before FILLED'; FAILED=1; }
     else
         step 0 "$R" fill "$SIZE" "$end"
     fi
