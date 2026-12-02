@@ -11,16 +11,16 @@
 //! worker with an empty cache, a private copy per job, and a capture after a few pages are
 //! written. With `--mkfs-erofs <path>`, upstream `mkfs.erofs` builds a lower from the same tar
 //! right after ingest (`--quiet --preserve-mtime -Enoinline_data --tar`; `tool_peak_rss_kib` is
-//! its peak memory from `/usr/bin/time`, or `unavailable` without it) and `fsck.erofs` checks
-//! it: the time to set beside `ingest` plus `image_to_erofs`.
+//! its peak memory from `/usr/bin/time -f %M -o`, or `unavailable` where that does not run) and
+//! `fsck.erofs` checks it: the time to set beside `ingest` plus `image_to_erofs`.
 //! Then the other shape of root: the image as one read-only EROFS lower, the same build once
 //! more in a fresh process of this benchmark (`image_to_erofs_alone`: the writer's own peak
-//! memory, which the line before it cannot show while what ingest left resident is counted),
-//! `fsck.erofs` over the lower where erofs-utils is installed, the lower as an extent tree in
-//! the store, its file on a worker with an empty cache, and an empty ext4 upper per job in place
-//! of a copy. Each line has the wall and CPU time, this process's peak memory and the bytes read
-//! from and written to a block device (the tools are child processes: their CPU time and device
-//! bytes are counted, their memory is not).
+//! memory, which the line before it cannot show, since a phase's peak starts from what the
+//! process already holds), `fsck.erofs` over the lower where erofs-utils is installed, the
+//! lower as an extent tree in the store, its file on a worker with an empty cache, and an empty
+//! ext4 upper per job in place of a copy. Each line has the wall and CPU time, this process's
+//! peak memory and the bytes read from and written to a block device (the tools are child
+//! processes: their CPU time and device bytes are counted, their memory is not).
 //! Everything is under a new directory in `--work`, removed at the end unless `--keep` is given.
 //! Nothing here boots a guest.
 
@@ -280,7 +280,13 @@ mod linux {
         let path = dir.path.join("root-lower-mkfs.erofs");
         let time = Path::new("/usr/bin/time");
         let rss = dir.path.join("mkfs-rss");
-        let timed = time.exists();
+        // Whether this `time` takes the two options, asked before the phase.
+        let timed = Command::new(time)
+            .args(["-f", "%M", "-o"])
+            .arg(&rss)
+            .arg("true")
+            .output()
+            .is_ok_and(|out| out.status.success());
         let mut cmd = if timed {
             let mut cmd = Command::new(time);
             cmd.args(["-f", "%M", "-o"]).arg(&rss).arg(tool);
@@ -649,16 +655,20 @@ mod linux {
                 )
             },
         )?;
-        let alone_path = dir.path.join("root-lower-alone.erofs");
+        let this_exe = std::env::current_exe().map_err(|e| text(&e))?;
+        let image_key = rvisor_blob::format_key(&image_id).map_err(|e| text(&e))?;
+        // The child's lower and its temporary sibling: removed whatever became of the child.
+        let alone_dir = dir.path.join("lower-alone");
+        fs::create_dir(&alone_dir).map_err(|e| text(&e))?;
         let line = checked_output(
-            Command::new(std::env::current_exe().map_err(|e| text(&e))?)
+            Command::new(this_exe)
                 .arg("--lower-alone")
                 .arg(&store_dir)
-                .arg(rvisor_blob::format_key(&image_id).map_err(|e| text(&e))?)
-                .arg(&alone_path),
-        )?;
-        print!("{}", String::from_utf8_lossy(&line));
-        fs::remove_file(alone_path).map_err(|e| text(&e))?;
+                .arg(image_key)
+                .arg(alone_dir.join("root-lower.erofs")),
+        );
+        fs::remove_dir_all(&alone_dir).map_err(|e| text(&e))?;
+        print!("{}", String::from_utf8_lossy(&line?));
         check_lower("check_lower", &lower_path)?;
         let store_before_lower = tree_bytes(&store_dir).map_err(|e| text(&e))?.0;
         let lower_file = File::open(&lower_path).map_err(|e| text(&e))?;
