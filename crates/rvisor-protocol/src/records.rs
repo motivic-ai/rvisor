@@ -462,6 +462,8 @@ pub struct JobCreateRequest {
     pub attribution_id: [u8; 16],
 }
 
+const _: () = assert!(JobCreateRequest::WIRE_LEN == 256);
+
 impl JobCreateRequest {
     /// Fixed wire size: 256 bytes (four 64-byte cache lines).
     pub const WIRE_LEN: usize = 256;
@@ -713,6 +715,8 @@ pub struct PlacementRecord {
     pub placed_at_unix_ms: u64,
 }
 
+const _: () = assert!(PlacementRecord::WIRE_LEN == 64);
+
 impl PlacementRecord {
     /// Fixed wire size: 64 bytes (one cache line).
     pub const WIRE_LEN: usize = 64;
@@ -840,8 +844,8 @@ pub enum ExitReason {
 /// - `32..36`: `attempt: u32`
 /// - `36..40`: `exit_code: i32`
 /// - `40..48`: `exited_at_unix_ms: u64`
-/// - `48..56`: `cpu_usec_total: u64` (`0` = not recorded)
-/// - `56..64`: `mem_byte_ms_total: u64` (`0` = not recorded)
+/// - `48..56`: `cpu_usec_total: u64` (reserved for usage accounting; nothing fills it yet; `0` = not recorded)
+/// - `56..64`: `mem_byte_ms_total: u64` (reserved for usage accounting; nothing fills it yet; `0` = not recorded)
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct ExitRecord {
     pub record_version: u16,
@@ -852,11 +856,15 @@ pub struct ExitRecord {
     pub attempt: Attempt,
     pub exit_code: i32,
     pub exited_at_unix_ms: u64,
-    /// Cumulative CPU time consumed in microseconds (`0` = not recorded).
+    /// Cumulative CPU time consumed in microseconds; reserved for usage accounting, nothing fills
+    /// it yet, and `0` means not recorded.
     pub cpu_usec_total: u64,
-    /// Cumulative memory-time integral in byte-milliseconds (`0` = not recorded).
+    /// Cumulative memory-time integral in byte-milliseconds; reserved for usage accounting,
+    /// nothing fills it yet, and `0` means not recorded.
     pub mem_byte_ms_total: u64,
 }
+
+const _: () = assert!(ExitRecord::WIRE_LEN == 64);
 
 impl ExitRecord {
     /// Fixed wire size: 64 bytes (one cache line).

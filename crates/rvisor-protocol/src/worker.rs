@@ -378,13 +378,15 @@ pub struct DrainResponse {
 pub struct ExitReport {
     pub lease_term: LeaseTerm,
     pub record: ExitRecord,
-    /// The job's result blob, [`BlobId::ZERO`] when the job has none; for an image build it is
+    /// The job's result blob, [`BlobId::ZERO`] when the job has none. For an image build, it is
     /// the build's receipt (the build result index, whose references are the final image and then
-    /// the build index). For a sandbox, a non-zero result (a sha256 index blob with a non-zero
-    /// digest) is set only on an [`ExitReason::Moved`] exit and is the manifest of the snapshot
-    /// the stop or move committed, which the log records as the job's last snapshot in the same
-    /// record as the exit; on any other sandbox exit it must be [`BlobId::ZERO`], and the log
-    /// refuses a first exit that carries one.
+    /// the build index). For a sandbox, a non-zero result (a SHA-256 index blob with a non-zero
+    /// digest) is accepted only on an [`ExitReason::Moved`] exit: when that `Moved` exit ends the
+    /// job (a stop, or a move with no open move intent), the log records the result as the job's
+    /// last snapshot in the same record as the exit; when a move intent is open, the `Moved` exit
+    /// is not terminal and leaves the last snapshot alone. A non-zero result on any other sandbox
+    /// exit is refused by the log, both on a first exit and on a terminal exit that cancels a
+    /// recorded stop.
     pub result: BlobId,
 }
 
