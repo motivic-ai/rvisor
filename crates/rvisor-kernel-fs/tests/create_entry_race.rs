@@ -157,6 +157,7 @@ struct RaceBacking {
     on_create_eexist_hook: Mutex<Option<VoidHook>>,
     after_remove_hook: Mutex<Option<VoidHook>>,
     before_lookup_hook: Mutex<Option<VoidHook>>,
+    after_lookup_hook: Mutex<Option<VoidHook>>,
     before_revalidate_hook: Mutex<Option<VoidHook>>,
     before_rename_hook: Mutex<Option<VoidHook>>,
     after_rename_hook: Mutex<Option<VoidHook>>,
@@ -174,6 +175,7 @@ impl RaceBacking {
             on_create_eexist_hook: Mutex::new(None),
             after_remove_hook: Mutex::new(None),
             before_lookup_hook: Mutex::new(None),
+            after_lookup_hook: Mutex::new(None),
             before_revalidate_hook: Mutex::new(None),
             before_rename_hook: Mutex::new(None),
             after_rename_hook: Mutex::new(None),
@@ -281,6 +283,8 @@ impl FsBacking for RaceBacking {
             evictable: Some(true),
             ..BackingMetaExtra::default()
         };
+        drop(st);
+        Self::fire_hook(&self.after_lookup_hook);
         Ok(Some((entry, extra)))
     }
 
@@ -2150,8 +2154,172 @@ fn remove_entry_race_prestarted_revalidate_purge_during_window() {
     env.assert_root_synced(&[], 1);
 }
 
+/// A cold lookup of `path` gets a positive answer from the backing and stops before it
+/// inserts the child. `between` runs, then `first` opens its backing window (`hook_slot`),
+/// in which the lookup is let go and must not finish.
+fn cold_lookup_waits_out_window(
+    env: &TestEnv,
+    path: &'static [u8],
+    hook_slot: &Mutex<Option<VoidHook>>,
+    between: impl FnOnce(),
+    first: impl FnOnce(),
+) -> Result<u64, Errno> {
+    let (looked_tx, looked_rx) = mpsc::channel();
+    let (go_tx, go_rx) = mpsc::channel();
+    let (done_tx, done_rx) = mpsc::channel();
+    let vfs = Arc::clone(&env.vfs);
+    let q = Arc::clone(env.vfs.quiescence());
+    let fs_ctx = env.fs_ctx;
+    RaceBacking::set_hook(&env.backing.after_lookup_hook, move || {
+        looked_tx.send(()).unwrap();
+        go_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    });
+    std::thread::scope(|s| {
+        let b = s.spawn(move || {
+            let t2 = q.register();
+            let out = vfs.stat(&t2, fs_ctx, path).map(|st| st.ino);
+            let _ = done_tx.send(());
+            out
+        });
+        looked_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        between();
+        RaceBacking::set_hook(hook_slot, move || {
+            go_tx.send(()).unwrap();
+            assert_eq!(
+                done_rx.recv_timeout(WINDOW),
+                Err(mpsc::RecvTimeoutError::Timeout),
+                "the cold lookup finished inside the backing window"
+            );
+        });
+        first();
+        b.join().unwrap()
+    })
+}
+
+#[test]
+fn dir_mark_race_cold_lookup_waits_for_the_directory() {
+    // 1. `rmdir("/vol/d")`: a lookup holding a stale positive answer for `d/f` must not
+    //    insert `f` into `d` while the backing removes `d`.
+    {
+        let env = TestEnv::new(false);
+        env.vfs
+            .mkdir(&env.thread, env.fs_ctx, b"/vol/d", 0o755)
+            .unwrap();
+        let d_ino = env.stat_ino(b"/vol/d").unwrap();
+        env.backing.seed_regular(d_ino, b"f");
+        let mut rmdir_res = None;
+        let looked = cold_lookup_waits_out_window(
+            &env,
+            b"/vol/d/f",
+            &env.backing.after_remove_hook,
+            || {
+                env.vfs
+                    .unlink(&env.thread, env.fs_ctx, b"/vol/d/f")
+                    .unwrap()
+            },
+            || rmdir_res = Some(env.vfs.rmdir(&env.thread, env.fs_ctx, b"/vol/d")),
+        );
+        assert_eq!(rmdir_res, Some(Ok(())));
+        assert_eq!(looked, Err(Errno::ENOENT));
+        assert_eq!(env.stat_ino(b"/vol/d"), Err(Errno::ENOENT));
+        assert_eq!(env.local_names(env.vol_fs.root_dentry()), BTreeMap::new());
+        assert_eq!(env.backing.backing_names(1), BTreeMap::new());
+        assert!(env.backing.state.lock().unwrap().recorded_errors.is_empty());
+        assert_eq!(held_lock_count(), 0);
+    }
+
+    // 2. `rename("/vol/src", "/vol/d")` replacing the empty `d`: the same lookup must not
+    //    insert `f` into the replaced `d`.
+    {
+        let env = TestEnv::new(false);
+        env.vfs
+            .mkdir(&env.thread, env.fs_ctx, b"/vol/d", 0o755)
+            .unwrap();
+        env.vfs
+            .mkdir(&env.thread, env.fs_ctx, b"/vol/src", 0o755)
+            .unwrap();
+        let d_ino = env.stat_ino(b"/vol/d").unwrap();
+        let src_ino = env.stat_ino(b"/vol/src").unwrap();
+        env.backing.seed_regular(d_ino, b"f");
+        let mut rename_res = None;
+        let looked = cold_lookup_waits_out_window(
+            &env,
+            b"/vol/d/f",
+            &env.backing.after_rename_hook,
+            || {
+                env.vfs
+                    .unlink(&env.thread, env.fs_ctx, b"/vol/d/f")
+                    .unwrap()
+            },
+            || {
+                rename_res =
+                    Some(
+                        env.vfs
+                            .rename(&env.thread, env.fs_ctx, b"/vol/src", b"/vol/d", 0),
+                    )
+            },
+        );
+        assert_eq!(rename_res, Some(Ok(())));
+        assert_eq!(looked, Err(Errno::ENOENT));
+        assert_eq!(env.stat_ino(b"/vol/d"), Ok(src_ino));
+        assert_eq!(env.stat_ino(b"/vol/d/f"), Err(Errno::ENOENT));
+        assert_eq!(
+            env.local_names(env.vol_fs.root_dentry()),
+            BTreeMap::from([(b"d".to_vec(), src_ino)])
+        );
+        assert_eq!(
+            env.backing.backing_names(1),
+            BTreeMap::from([(b"d".to_vec(), src_ino)])
+        );
+        assert!(env.backing.state.lock().unwrap().recorded_errors.is_empty());
+        assert_eq!(held_lock_count(), 0);
+    }
+
+    // 3. `rename("/vol/sub", "/vol/sub2")` moving a directory: a lookup of an existing
+    //    child waits for the move and then finds the child, not `ENOENT`.
+    {
+        let env = TestEnv::new(false);
+        env.vfs
+            .mkdir(&env.thread, env.fs_ctx, b"/vol/sub", 0o755)
+            .unwrap();
+        let sub_ino = env.stat_ino(b"/vol/sub").unwrap();
+        let f_ino = env.backing.seed_regular(sub_ino, b"f");
+        let mut rename_res = None;
+        let looked = cold_lookup_waits_out_window(
+            &env,
+            b"/vol/sub/f",
+            &env.backing.after_rename_hook,
+            || {},
+            || {
+                rename_res =
+                    Some(
+                        env.vfs
+                            .rename(&env.thread, env.fs_ctx, b"/vol/sub", b"/vol/sub2", 0),
+                    )
+            },
+        );
+        assert_eq!(rename_res, Some(Ok(())));
+        assert_eq!(looked, Ok(f_ino));
+        assert_eq!(env.stat_ino(b"/vol/sub2/f"), Ok(f_ino));
+        assert_eq!(env.stat_ino(b"/vol/sub"), Err(Errno::ENOENT));
+        assert!(env.backing.state.lock().unwrap().recorded_errors.is_empty());
+        assert_eq!(held_lock_count(), 0);
+    }
+}
+
 #[test]
 fn dir_mark_race_no_deadlock_scenarios() {
+    let (done_tx, done_rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        dir_mark_race_scenarios();
+        let _ = done_tx.send(());
+    });
+    done_rx
+        .recv_timeout(Duration::from_secs(120))
+        .expect("a scenario panicked or did not finish: deadlock");
+}
+
+fn dir_mark_race_scenarios() {
     // 1. `rename("/vol/a/x", "/vol/b/x")` against `rmdir("/vol/a")` and `rmdir("/vol/b")`.
     {
         let env = TestEnv::new(true);

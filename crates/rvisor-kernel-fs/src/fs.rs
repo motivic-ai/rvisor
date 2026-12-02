@@ -2384,7 +2384,7 @@ impl Filesystem {
                 // Stale dynamic entry (e.g. exited PID or closed FD in procfs): drop our
                 // pin, purge the stale cached subtree, and fall through to backing lookup.
                 self.unpin_dentry(thread, child);
-                if self.purge_stale_subtree(thread, parent, child, child, child_seq, 0) {
+                if self.purge_stale_subtree(thread, parent, child, child_seq, 0) {
                     continue;
                 }
             }
@@ -2461,8 +2461,16 @@ impl Filesystem {
         if backing.is_hidden_in_backing(parent_ino, name) {
             return Err(Errno::ENOENT);
         }
-        if (dir_flags & DIR_STATE_PENDING_MASK) != 0 && self.pending_names.contains(parent, name) {
-            return Err(Errno::ENOENT);
+        if (dir_flags & DIR_STATE_PENDING_MASK) != 0 {
+            if self.pending_names.contains(parent, PENDING_SELF_NAME) {
+                drop(parent_guard);
+                drop(_lookup_complete);
+                self.pending_names.wait(parent, PENDING_SELF_NAME);
+                return self.lookup_child_pinned(thread, parent, name);
+            }
+            if self.pending_names.contains(parent, name) {
+                return Err(Errno::ENOENT);
+            }
         }
 
         let evictable = extra.evictable.unwrap_or(true);
@@ -2581,14 +2589,13 @@ impl Filesystem {
         thread: &RegisteredThread,
         parent: Handle<Dentry>,
         child: Handle<Dentry>,
-        root: Handle<Dentry>,
-        root_expected_seq: Option<SeqStamp>,
+        expected_seq: Option<SeqStamp>,
         depth: usize,
     ) -> bool {
         if depth > 8 || parent == child {
             return false;
         }
-        // Check `root_expected_seq` and the pending mark before Phase 1 so a stale
+        // Check `expected_seq` and the pending mark before Phase 1 so a stale
         // revalidation cannot purge cached descendants of a renamed directory.
         if depth == 0 {
             let Some(parent_guard) = self.dentry_lock.read(&self.dentries, parent) else {
@@ -2607,7 +2614,7 @@ impl Filesystem {
             let Some(c_seq) = self.dentry_seq.get(&pin, &self.dentries, child) else {
                 return false;
             };
-            if let Some(stamp) = root_expected_seq
+            if let Some(stamp) = expected_seq
                 && !c_seq.read_validate(stamp)
             {
                 return false;
@@ -2630,22 +2637,6 @@ impl Filesystem {
             if ds.mount_refcount > 0 || ds.flags != 0 {
                 return false;
             }
-            if let Some(stamp) = root_expected_seq {
-                let pin = thread.pin();
-                if !self
-                    .dentry_seq
-                    .get(&pin, &self.dentries, root)
-                    .is_some_and(|s| s.read_validate(stamp))
-                {
-                    return false;
-                }
-            }
-            if depth > 0
-                && self.has_backing_mutations
-                && self.pending_names.contains(root, PENDING_SELF_NAME)
-            {
-                return false;
-            }
             let mut out = Vec::with_capacity(ds.children.len() as usize);
             let mut cur = ds.children.head;
             while cur.is_valid() {
@@ -2660,7 +2651,7 @@ impl Filesystem {
         };
 
         for gc in grandchildren {
-            let _ = self.purge_stale_subtree(thread, child, gc, root, root_expected_seq, depth + 1);
+            let _ = self.purge_stale_subtree(thread, child, gc, None, depth + 1);
         }
 
         // Phase 2: Acquire parent -> child write locks and detach `child` from `parent`.
@@ -2693,22 +2684,8 @@ impl Filesystem {
                 .dentry_seq
                 .get_guarded(&self.dentries, child)
                 .expect("locked child must exist");
-            if let Some(stamp) = root_expected_seq {
-                let root_valid = if depth == 0 {
-                    c_seq.read_validate(stamp)
-                } else {
-                    let pin = thread.pin();
-                    self.dentry_seq
-                        .get(&pin, &self.dentries, root)
-                        .is_some_and(|s| s.read_validate(stamp))
-                };
-                if !root_valid {
-                    return false;
-                }
-            }
-            if depth > 0
-                && self.has_backing_mutations
-                && self.pending_names.contains(root, PENDING_SELF_NAME)
+            if let Some(stamp) = expected_seq
+                && !c_seq.read_validate(stamp)
             {
                 return false;
             }
@@ -2721,7 +2698,7 @@ impl Filesystem {
                 if let Some(cname) = self.strings.read_to_vec(&pin, name_h)
                     && self.pending_names.contains(parent, &cname)
                 {
-                    return depth == 0;
+                    return true;
                 }
             }
             let name_hash = c_cold.name_hash.load(Ordering::Acquire);
