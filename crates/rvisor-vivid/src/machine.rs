@@ -1176,7 +1176,6 @@ pub(crate) struct UnbootedMachine<A: private::VividArch> {
 }
 
 impl<A: private::VividArch> UnbootedMachine<A> {
-    #[cfg(target_arch = "x86_64")]
     pub(crate) fn view_digest(&self) -> [u8; 32] {
         crate::snapshot::view_digest(A::SNAPSHOT_MAGIC, A::machine_view(&self.machine))
     }
