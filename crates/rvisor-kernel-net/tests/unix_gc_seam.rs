@@ -17,8 +17,8 @@ use rvisor_kernel_core::kind::{FileDescription, FsContext};
 use rvisor_kernel_core::{Host, HostError, HostRegion, RegionId, host, init_host};
 use rvisor_kernel_fs::{
     EPOLL_CLOEXEC, EPOLL_CTL_ADD, EPOLLIN, EpollEvent, EpollWaitOutcome, FdTable,
-    FileDescDropAction, MemFs, MountFlags, OpenFlags, PinnedFile, PollEvents, PollFd, PollOutcome,
-    ReadinessListener, Vfs,
+    FileDescDropAction, FileKind, FileOpContext, FileOps, MemFs, MountFlags, OpenFlags, PollEvents,
+    PollFd, PollOutcome, PollPin, ReadinessListener, Vfs,
 };
 use rvisor_kernel_net::abi::{
     AF_UNIX, DeferredActions, Errno, MsgFlags, PeerCredentials, SOCK_DGRAM, SOCK_STREAM, net_errno,
@@ -2055,10 +2055,10 @@ fn gate_gc_races_sendmsg_recvmsg_close_and_transient_pin() {
         assert_eq!(sb.net.unix().live_count(), 0);
     }
 
-    // --- Gate C: hitlist GC with transient `epoll`-style pin ---
-    // Subcase C1: transient pin held on `fh_a` during Phase 1 scan -> `fh_a` is a root,
-    // nothing observable changes on EITHER `a` or `b` (no half-collected state!), and
-    // dropping the pin triggers collection of the entire group.
+    // --- Gate C: hitlist GC with an `epoll` poll pin held on a member ---
+    // Subcase C1: a poll pin is held on `fh_a` before the scan. It is not a root: the
+    // group is collected in this pass, `b` is released at once, and `a` (emptied) is
+    // released when the poll pin drops, with no further collection.
     {
         let a = sb
             .net
@@ -2113,34 +2113,48 @@ fn gate_gc_races_sendmsg_recvmsg_close_and_transient_pin() {
                 sb.vfs.file_table().unpin_external(&pin, fh_b),
                 FileDescDropAction::BecameGcCandidate
             );
-            // Transient `epoll`-style pin on `fh_a` (0 -> 1) before the scan.
-            assert!(sb.vfs.file_table().try_pin_external(&pin, fh_a));
+            // `epoll`'s readiness check pins `fh_a` (no external pin) before the scan.
+            assert_eq!(
+                sb.vfs.file_table().try_pin_poll(&pin, fh_a),
+                PollPin::Pinned
+            );
+            let pa = sb.vfs.file_table().pin_counts(&pin, fh_a).unwrap();
+            assert_eq!(
+                (pa.external_pins, pa.inflight_count, pa.poll_pins),
+                (0, 1, 1)
+            );
         }
-
-        let stats = sb.net.collect_unix_garbage(&sb.thread);
-        assert_eq!(stats.collected, 0);
-        assert_eq!(stats.rescued, 1);
-        assert_eq!(stats.dropped_messages, 0);
-
-        // Nothing observable changed on EITHER member while the transient pin is held:
-        // both endpoints live, both names still bound, queues intact, pipe still open!
-        assert_eq!(sb.net.unix().live_count(), 2);
-        sb.assert_abstract_still_bound(b"gate_ep_a");
-        sb.assert_abstract_still_bound(b"gate_ep_b");
         assert_eq!(sb.net.unix().unread_bytes(ep_a).unwrap(), 2);
         assert_eq!(sb.net.unix().unread_bytes(ep_b).unwrap(), 2);
-        sb.assert_pipe_still_open(pr);
 
-        // Drop the transient pin -> hook fires and collects the whole group!
-        sb.vfs.unpin_file(&sb.thread, PinnedFile(fh_a));
-        assert_eq!(sb.net.unix().live_count(), 0);
-        sb.assert_abstract_rebindable(b"gate_ep_a");
+        let stats = sb.net.collect_unix_garbage(&sb.thread);
+        assert_eq!(stats.collected, 2);
+        assert_eq!(stats.rescued, 0);
+
+        // `b` is gone; `a` has lost its queued rights and waits for the poll pin only.
+        assert_eq!(sb.net.unix().live_count(), 1);
+        sb.assert_abstract_still_bound(b"gate_ep_a");
         sb.assert_abstract_rebindable(b"gate_ep_b");
         sb.assert_pipe_eof(pr);
+        {
+            let pin = sb.thread.pin();
+            let pa = sb.vfs.file_table().pin_counts(&pin, fh_a).unwrap();
+            assert_eq!(
+                (pa.external_pins, pa.inflight_count, pa.poll_pins, pa.dead),
+                (0, 0, 1, false)
+            );
+        }
+
+        // The readiness check ends: `a` is released by counting, with no collection.
+        let runs_before_unpin = sb.net.unix_gc_counters().collections_run;
+        sb.vfs.unpin_file_poll(&sb.thread, fh_a);
+        assert_eq!(sb.net.unix().live_count(), 0);
+        assert_eq!(sb.net.unix_gc_counters().collections_run, runs_before_unpin);
+        sb.assert_abstract_rebindable(b"gate_ep_a");
         sb.vfs.close(&sb.thread, &sb.fds, pr).unwrap();
     }
 
-    // Subcase C2: transient pin taken AFTER Phase 1 scans `fh_a` (before Phase 4):
+    // Subcase C2: the poll pin is taken AFTER Phase 1 scans `fh_a` (before Phase 4):
     // Phase 4 empties queues without marking `fh_a` dead out of band; `b` releases
     // immediately and `a` releases cleanly via ordinary `ReleaseNow` when the pin drops.
     {
@@ -2182,7 +2196,7 @@ fn gate_gc_races_sendmsg_recvmsg_close_and_transient_pin() {
             );
         }
 
-        // Acquire the transient pin on `fh_a` only when `pin_counts` scans `fh_b`
+        // Take the poll pin on `fh_a` only when `pin_counts` scans `fh_b`
         // (after `fh_a` was already scanned with `ext == 0`).
         let pinned_a = AtomicBool::new(false);
         let mut deferred = DeferredActions::new();
@@ -2196,7 +2210,10 @@ fn gate_gc_races_sendmsg_recvmsg_close_and_transient_pin() {
                     .pin_counts(&pin, fh)
                     .map(|p| (p.external_pins, p.inflight_count, p.dead));
                 if fh == fh_b && !pinned_a.swap(true, Ordering::SeqCst) {
-                    assert!(sb.vfs.file_table().try_pin_external(&pin, fh_a));
+                    assert_eq!(
+                        sb.vfs.file_table().try_pin_poll(&pin, fh_a),
+                        PollPin::Pinned
+                    );
                 }
                 res
             },
@@ -2205,21 +2222,21 @@ fn gate_gc_races_sendmsg_recvmsg_close_and_transient_pin() {
         assert_eq!(stats.collected, 2);
         sb.drain_hitlist(&mut deferred);
 
-        // `fh_a` was NEVER marked dead out of band; it has `(ext=1, inf=0, dead=false)`.
+        // `fh_a` was NEVER marked dead out of band; only the poll pin is left on it.
         {
             let pin = sb.thread.pin();
             let pa = sb.vfs.file_table().pin_counts(&pin, fh_a).unwrap();
             assert_eq!(
-                (pa.external_pins, pa.inflight_count, pa.dead),
-                (1, 0, false)
+                (pa.external_pins, pa.inflight_count, pa.poll_pins, pa.dead),
+                (0, 0, 1, false)
             );
         }
         assert_eq!(sb.net.unix().live_count(), 1);
         sb.assert_pipe_eof(pr);
 
-        // Dropping `fh_a`'s transient pin hits ordinary `ReleaseNow` -> `fh_a` gone!
+        // Dropping `fh_a`'s poll pin hits ordinary `ReleaseNow` -> `fh_a` gone!
         let runs_before_unpin = sb.net.unix_gc_counters().collections_run;
-        sb.vfs.unpin_file(&sb.thread, PinnedFile(fh_a));
+        sb.vfs.unpin_file_poll(&sb.thread, fh_a);
         assert_eq!(sb.net.unix().live_count(), 0);
         assert_eq!(
             sb.net.unix_gc_counters().collections_run,
@@ -2713,10 +2730,9 @@ fn epoll_watched_inflight_socket_does_not_storm_gc_and_collects_on_carrier_close
         assert_eq!(events[0].data, 0x77);
     }
     let runs_after_100 = sb.net.unix_gc_counters().collections_run;
-    assert!(
-        runs_after_100 - runs_before <= 1,
-        "100 epoll_wait passes must run at most 1 collection (ran {})",
-        runs_after_100 - runs_before
+    assert_eq!(
+        runs_after_100, runs_before,
+        "a readiness check holds a poll pin, whose release runs no collection"
     );
     assert_eq!(sb.net.unix().live_count(), 3);
     sb.assert_pipe_still_open(pr);
@@ -2882,13 +2898,11 @@ fn listener_with_rights_free_embryos_skips_gc_trigger() {
 }
 
 #[test]
-fn gate_transient_epoll_pin_during_gc_collects_when_pin_drops() {
-    // Part (iv) of Item 4: a pre-stamped candidate `a` in cycle `a <-> b` gains a
-    // transient `epoll`-style pin (`try_pin_external`) right before `b` closes and triggers
-    // collection C2. C2 sees `a` pinned (`ext == 1`, treated as a root, NOT re-stamped)
-    // and collects nothing. Dropping the transient pin fires `GcCandidateHook(a)`; `a`'s
-    // older stamp `(C1, G)` does not match `(C2, G)`, so collection C3 runs and collects
-    // the entire cycle without any other event.
+fn gate_epoll_poll_pin_during_gc_is_not_a_root_and_release_waits_for_the_unpin() {
+    // A stamped candidate `a` in cycle `a <-> b` is being polled by `epoll` (a poll pin)
+    // when `b` closes and triggers collection C2. The poll pin is not a root: C2 collects
+    // the cycle. `b` is released at once and `a` when the poll pin drops, by counting,
+    // with no third collection and no trigger from the unpin.
     let sb = TestSandbox::new(18);
     let a = sb
         .net
@@ -2919,14 +2933,17 @@ fn gate_transient_epoll_pin_during_gc_collects_when_pin_drops() {
     assert_eq!(runs_after_c1, 1);
     assert_eq!(sb.net.unix_gc_counters().endpoints_collected, 0);
 
-    // Take a transient `epoll`-style pin on `fh_a` (`ext: 0 -> 1`).
+    // `epoll`'s readiness check pins `fh_a`.
     {
         let pin = sb.thread.pin();
-        assert!(sb.vfs.file_table().try_pin_external(&pin, fh_a));
+        assert_eq!(
+            sb.vfs.file_table().try_pin_poll(&pin, fh_a),
+            PollPin::Pinned
+        );
     }
 
     // Close `b` on another thread, gated with a barrier so C2 definitely executes while
-    // `fh_a` holds the transient pin.
+    // `fh_a` holds the poll pin.
     let before_close = Arc::new(Barrier::new(2));
     let after_close = Arc::new(Barrier::new(2));
     let b_before = Arc::clone(&before_close);
@@ -2943,19 +2960,19 @@ fn gate_transient_epoll_pin_during_gc_collects_when_pin_drops() {
     after_close.wait();
     closer.join().unwrap();
 
-    // C2 ran while `fh_a` was pinned -> rescued `b`, collected nothing!
+    // C2 ran while `fh_a` was being polled and collected the cycle all the same.
     assert_eq!(sb.net.unix_gc_counters().collections_run, runs_after_c1 + 1);
-    assert_eq!(sb.net.unix_gc_counters().endpoints_collected, 0);
-    assert_eq!(sb.net.unix().live_count(), 2);
-    sb.assert_pipe_still_open(pr);
-
-    // Drop the transient pin on `fh_a` -> stamp `(C1, G) != (C2, G)` -> C3 runs and collects!
-    sb.vfs.unpin_file(&sb.thread, PinnedFile(fh_a));
-    assert_eq!(sb.net.unix().live_count(), 0);
     assert_eq!(sb.net.unix_gc_counters().endpoints_collected, 2);
-    sb.assert_abstract_rebindable(b"gate_stamp_a");
+    assert_eq!(sb.net.unix().live_count(), 1);
     sb.assert_abstract_rebindable(b"gate_stamp_b");
+    sb.assert_abstract_still_bound(b"gate_stamp_a");
     sb.assert_pipe_eof(pr);
+
+    // The readiness check ends -> `a` is released; no collection runs for it.
+    sb.vfs.unpin_file_poll(&sb.thread, fh_a);
+    assert_eq!(sb.net.unix().live_count(), 0);
+    assert_eq!(sb.net.unix_gc_counters().collections_run, runs_after_c1 + 1);
+    sb.assert_abstract_rebindable(b"gate_stamp_a");
     sb.vfs.close(&sb.thread, &sb.fds, pr).unwrap();
 }
 
@@ -3613,4 +3630,134 @@ fn gate_recvmsg_takes_received_rights_under_gc_read_lock() {
     sb.vfs.close(&sb.thread, &sb.fds, carrier).unwrap();
     sb.vfs.close(&sb.thread, &sb.fds, pr).unwrap();
     assert_eq!(sb.net.unix().live_count(), 0);
+}
+
+/// File operations that record the pin counts of their own description at every readiness
+/// check.
+struct PinProbeOps {
+    vfs: OnceLock<std::sync::Weak<Vfs>>,
+    seen: Mutex<Vec<(u32, u32, u32)>>,
+}
+
+impl FileOps for PinProbeOps {
+    fn read(&self, _ctx: &FileOpContext<'_>, _buf: &mut [u8]) -> Result<usize, Errno> {
+        Ok(0)
+    }
+
+    fn write(&self, _ctx: &FileOpContext<'_>, data: &[u8]) -> Result<usize, Errno> {
+        Ok(data.len())
+    }
+
+    fn poll_readiness(&self, ctx: &FileOpContext<'_>) -> PollEvents {
+        if let Some(vfs) = self.vfs.get().and_then(std::sync::Weak::upgrade) {
+            let pin = ctx.thread.pin();
+            if let Some(c) = vfs.file_table().pin_counts(&pin, ctx.file) {
+                self.seen
+                    .lock()
+                    .unwrap()
+                    .push((c.external_pins, c.inflight_count, c.poll_pins));
+            }
+        }
+        PollEvents::IN
+    }
+
+    fn register_waiter(
+        &self,
+        _ctx: &FileOpContext<'_>,
+        _listener: Arc<dyn ReadinessListener>,
+    ) -> Result<u64, Errno> {
+        Ok(1)
+    }
+
+    fn supports_epoll(&self, _ctx: &FileOpContext<'_>) -> bool {
+        true
+    }
+}
+
+#[test]
+fn epoll_readiness_check_holds_a_poll_pin_and_no_external_pin() {
+    let sb = TestSandbox::new(24);
+    let tasks = Arc::clone(sb.vfs.tasks());
+    let main_task = tasks
+        .spawn_init_process(&sb.thread, TaskHandleSet::default())
+        .unwrap();
+    let mut main_thread = sb.vfs.quiescence().register();
+
+    let kind = FileKind::from_raw(FileKind::CUSTOM_BASE + 9);
+    let probe = Arc::new(PinProbeOps {
+        vfs: OnceLock::new(),
+        seen: Mutex::new(Vec::new()),
+    });
+    probe.vfs.set(Arc::downgrade(&sb.vfs)).unwrap();
+    sb.vfs
+        .register_file_ops(kind, Arc::clone(&probe) as Arc<dyn FileOps>);
+
+    let epfd = sb
+        .vfs
+        .epoll_create1(&main_thread, &sb.fds, EPOLL_CLOEXEC)
+        .unwrap();
+    let fd = sb
+        .vfs
+        .create_anon_fd(&main_thread, &sb.fds, kind, OpenFlags::RDWR, 1, 0)
+        .unwrap();
+    let fh = sb.file_handle(fd);
+    sb.vfs
+        .epoll_ctl(
+            &main_thread,
+            &sb.fds,
+            epfd,
+            EPOLL_CTL_ADD,
+            fd,
+            Some(EpollEvent {
+                events: EPOLLIN,
+                data: 0x9,
+            }),
+        )
+        .unwrap();
+
+    // Leave the description alive in flight only, still registered.
+    {
+        let pin = sb.thread.pin();
+        assert!(sb.vfs.file_table().add_inflight(&pin, fh));
+    }
+    sb.vfs.close(&main_thread, &sb.fds, fd).unwrap();
+    probe.seen.lock().unwrap().clear();
+
+    // It still reports events, and while it is being asked it holds one poll pin and no
+    // external pin: a descriptor lookup at that moment finds nothing to pin.
+    let mut events = [EpollEvent { events: 0, data: 0 }; 4];
+    for _ in 0..3 {
+        let wait = sb
+            .vfs
+            .epoll_wait(
+                &sb.fds,
+                epfd,
+                &mut events,
+                Some(Deadline::new(ClockId::Monotonic, host().monotonic_nanos())),
+                &main_task.owner,
+                &mut main_thread,
+            )
+            .unwrap();
+        assert_eq!(wait, EpollWaitOutcome::Ready(1));
+        assert_eq!(events[0].data, 0x9);
+    }
+    let seen = probe.seen.lock().unwrap().clone();
+    assert!(seen.len() >= 3, "readiness checks seen: {seen:?}");
+    assert!(
+        seen.iter().all(|c| *c == (0, 1, 1)),
+        "(external, in flight, poll) at each readiness check: {seen:?}"
+    );
+    {
+        let pin = sb.thread.pin();
+        let c = sb.vfs.file_table().pin_counts(&pin, fh).unwrap();
+        assert_eq!((c.external_pins, c.inflight_count, c.poll_pins), (0, 1, 0));
+        assert_eq!(
+            sb.vfs.file_table().remove_inflight(&pin, fh),
+            FileDescDropAction::ReleaseNow
+        );
+    }
+    sb.vfs
+        .file_table()
+        .finish_release(&sb.thread, sb.vfs.mounts(), sb.vfs.ops_registry(), fh);
+    sb.vfs.close(&main_thread, &sb.fds, epfd).unwrap();
 }

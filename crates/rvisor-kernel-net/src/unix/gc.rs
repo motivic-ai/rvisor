@@ -332,12 +332,10 @@ impl UnixTable {
     ///   in its `accept_queue`, pushing all extracted rights onto `deferred.released_fds`
     ///   (the hitlist), maintaining `recv_bytes` and peer `OUT` wakes, and leaving plain
     ///   messages, endpoint state, bindings, peers, and descriptions untouched.
-    /// - A description that held a transient `epoll` pin during Phase 1 is treated as a
-    ///   root for this pass (nothing in its group changes) and its group is collected on a
-    ///   later pass when that pin drops. A description that gains an `epoll` pin between
-    ///   Phase 1 and Phase 4 still has its rights-bearing messages emptied onto the hitlist,
-    ///   and its description reaches zero references by ordinary counting once the `epoll`
-    ///   pin drops.
+    /// - A poll pin (`epoll`'s readiness check) is not an external pin and is not read
+    ///   here: a candidate that is being polled is judged like any other, has its
+    ///   rights-bearing messages emptied onto the hitlist if it is garbage, and its
+    ///   description reaches zero references by ordinary counting once the poll pin drops.
     ///
     /// The caller MUST execute `deferred` strictly after this method returns (with zero
     /// locks held) so `release_inflight_file_descs` drops the hitlist's in-flight counts

@@ -832,12 +832,10 @@ impl NetSubsystem {
     ///     (including groups reachable only from another unreachable group) has its
     ///     rights-bearing messages moved to the hitlist and all resulting releases and
     ///     peer wakes finish before returning.
-    ///   - With guest tasks running, it never takes anything from a reachable socket, but
-    ///     is not a fixpoint: a group whose member holds an instant `epoll` readiness pin
-    ///     during Phase 1 is treated as a root for this pass and waits for a later pass
-    ///     when that pin drops (a member that gains an `epoll` pin between Phase 1 and
-    ///     Phase 4 still has its rights-bearing messages emptied and releases by ordinary
-    ///     counting when the pin drops).
+    ///   - With guest tasks running, it never takes anything from a reachable socket. An
+    ///     `epoll` readiness check in progress on a member holds a poll pin, which is not
+    ///     a root: the group's rights-bearing messages are emptied all the same and that
+    ///     member is released when the check ends.
     /// - Returns [`GcStats::default()`] without running if [`Self::register_with_vfs`]
     ///   has not been called or the `Vfs` has already been dropped.
     pub fn collect_unix_garbage(&self, thread: &RegisteredThread) -> GcStats {
@@ -886,9 +884,8 @@ impl NetSubsystem {
     /// - Otherwise `E` can become unreachable only when an external pin drops on some
     ///   description `X` that had `ext > 0` during `latest_id`; `X` was not stamped in that
     ///   pass, so `X`'s hook runs a new collection (bumping `latest_id`).
-    /// - If a collection ran while `epoll` held an instant pin on `E`, `E` was treated as a
-    ///   root (not stamped); when `epoll` unpins `E`, `latest_id` has advanced past `E`'s
-    ///   old stamp, so the collection runs.
+    /// - An `epoll` readiness check holds a poll pin, which a collection does not read and
+    ///   whose release runs no trigger: it changes nothing here.
     fn maybe_collect_for_candidate(
         &self,
         vfs: &Vfs,

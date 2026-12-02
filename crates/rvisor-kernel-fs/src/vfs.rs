@@ -2212,6 +2212,13 @@ impl Vfs {
             .unpin_and_release(thread, &self.mounts, &self.ops, file.handle());
     }
 
+    /// Drop a poll pin taken with [`FileDescriptionTable::try_pin_poll`] and run final
+    /// teardown if it was the last reference.
+    pub fn unpin_file_poll(&self, thread: &RegisteredThread, file: Handle<FileDescription>) {
+        self.files
+            .unpin_poll_and_release(thread, &self.mounts, &self.ops, file);
+    }
+
     // -----------------------------------------------------------------------
     // Metadata mutations: truncate / ftruncate, chmod / fchmod, utimens / futimens
     // -----------------------------------------------------------------------

@@ -24,10 +24,10 @@ use rvisor_kernel_core::{Host, HostError, HostRegion, LockLevel, RegionId, init_
 use rvisor_kernel_fs::{
     AttrContext, AttrNotifier, AttrReadMode, AttrTree, BackingEntry, CreateInodeSpec,
     EventCounterAttr, FD_CLOEXEC, FdTable, FileDescDropAction, FileDescSpec, FileKind,
-    FileOpContext, FileOps, Filesystem, FilesystemConfig, FsBacking, FsBudget, LookupFlags, MemFs,
-    MountFlags, NAME_MAX, O_CLOEXEC, OpenFlags, PollEvents, RENAME_NOREPLACE, ReadOnlyAttr,
-    ReadWriteAttr, ReadinessListener, S_IFDIR, S_IFLNK, S_IFMT, S_IFREG, SeekFrom,
-    TableMemoryTracker, TransactionAttr, Vfs,
+    FileOpContext, FileOps, Filesystem, FilesystemConfig, FsBacking, FsBudget, GcCandidateHook,
+    GcKill, LookupFlags, MemFs, MountFlags, NAME_MAX, O_CLOEXEC, OpenFlags, PollEvents, PollPin,
+    RENAME_NOREPLACE, ReadOnlyAttr, ReadWriteAttr, ReadinessListener, S_IFDIR, S_IFLNK, S_IFMT,
+    S_IFREG, SeekFrom, TableMemoryTracker, TransactionAttr, Vfs,
 };
 use rvisor_kernel_table::{GlobalLock, Handle, QuiescenceDomain, TableConfig};
 
@@ -1399,7 +1399,7 @@ fn fd_table_file_description_fork_cloexec_concurrency_and_scm_rights_gc() {
         assert!(c.is_externally_rooted());
         assert!(!c.is_gc_candidate());
         // GC MUST refuse to kill it while blocked recvmsg holds external pin (Hazard O:D11.4)!
-        assert!(!vfs.file_table().try_gc_kill(&pin, sock_h));
+        assert_eq!(vfs.file_table().try_gc_kill(&pin, sock_h), GcKill::Refused);
     }
 
     // Now blocker exits `recvmsg` without taking the FD -> external_pins drops 1 -> 0 while inflight == 1!
@@ -1430,7 +1430,10 @@ fn fd_table_file_description_fork_cloexec_concurrency_and_scm_rights_gc() {
             vfs.file_table().unpin_external(&pin, sock_h),
             FileDescDropAction::BecameGcCandidate
         );
-        assert!(vfs.file_table().try_gc_kill(&pin, sock_h));
+        assert_eq!(
+            vfs.file_table().try_gc_kill(&pin, sock_h),
+            GcKill::ReleaseNow
+        );
         // Once killed by GC, no speculative pin may land!
         assert!(!vfs.file_table().try_pin_external(&pin, sock_h));
     }
@@ -2392,9 +2395,9 @@ fn audit_2_file_desc_gc_kill_and_remove_inflight_releases_exactly_once() {
             FileDescDropAction::BecameGcCandidate
         );
         // GC claims ownership of teardown by setting FILE_DESC_DEAD_BIT (0 -> 1).
-        assert!(vfs.file_table().try_gc_kill(&pin, h1));
+        assert_eq!(vfs.file_table().try_gc_kill(&pin, h1), GcKill::ReleaseNow);
         // Second GC kill attempt must fail.
-        assert!(!vfs.file_table().try_gc_kill(&pin, h1));
+        assert_eq!(vfs.file_table().try_gc_kill(&pin, h1), GcKill::Refused);
         // Draining both inflight refs while FILE_DESC_DEAD_BIT is already set MUST return Alive!
         assert_eq!(
             vfs.file_table().remove_inflight(&pin, h1),
@@ -2429,7 +2432,7 @@ fn audit_2_file_desc_gc_kill_and_remove_inflight_releases_exactly_once() {
             vfs.file_table().unpin_external(&pin, h2),
             FileDescDropAction::BecameGcCandidate
         );
-        assert!(vfs.file_table().try_gc_kill(&pin, h2));
+        assert_eq!(vfs.file_table().try_gc_kill(&pin, h2), GcKill::ReleaseNow);
     }
     vfs.file_table()
         .finish_release(&thread, vfs.mounts(), vfs.ops_registry(), h2);
@@ -2572,6 +2575,31 @@ fn get_and_pin_refuses_a_slot_whose_description_has_no_external_pin() {
         assert_eq!((c.external_pins, c.inflight_count, c.dead), (0, 1, false));
     }
 
+    // The same lookup while an `epoll` readiness check holds its pin on the description
+    // (the third task of the interleaving): the poll pin is not an external pin, so the
+    // lookup is refused all the same and nothing is pinned.
+    {
+        let pin = thread.pin();
+        assert_eq!(vfs.file_table().try_pin_poll(&pin, h), PollPin::Pinned);
+        assert!(!vfs.file_table().try_pin_external_nonzero(&pin, h));
+    }
+    assert_eq!(
+        fds.get_and_pin(&thread, vfs.file_table(), fd).err(),
+        Some(Errno::EBADF)
+    );
+    {
+        let pin = thread.pin();
+        let c = vfs.file_table().pin_counts(&pin, h).unwrap();
+        assert_eq!(
+            (c.external_pins, c.inflight_count, c.poll_pins, c.dead),
+            (0, 1, 1, false)
+        );
+        assert_eq!(
+            vfs.file_table().unpin_poll(&pin, h),
+            FileDescDropAction::Alive
+        );
+    }
+
     assert_eq!(fds.remove_fd(fd), Ok(h));
     {
         let pin = thread.pin();
@@ -2582,6 +2610,223 @@ fn get_and_pin_refuses_a_slot_whose_description_has_no_external_pin() {
     }
     vfs.file_table()
         .finish_release(&thread, vfs.mounts(), vfs.ops_registry(), h);
+    vfs.unpin_fs_context(&thread, ctx);
+}
+
+struct CountingCandidateHook(AtomicUsize);
+
+impl GcCandidateHook for CountingCandidateHook {
+    fn on_gc_candidate(
+        &self,
+        _thread: &rvisor_kernel_table::RegisteredThread,
+        _file: Handle<rvisor_kernel_core::kind::FileDescription>,
+    ) {
+        self.0.fetch_add(1, Ordering::AcqRel);
+    }
+}
+
+#[test]
+fn poll_pins_are_counted_apart_and_the_description_is_released_exactly_once() {
+    let (_domain, vfs, _root_mem, thread, ctx) = setup_vfs();
+    let kind = FileKind::from_raw(FileKind::CUSTOM_BASE + 7);
+    let ops = MockUnixSocketOps::new();
+    vfs.register_file_ops(kind, Arc::clone(&ops) as Arc<dyn FileOps>);
+    let hook = Arc::new(CountingCandidateHook(AtomicUsize::new(0)));
+    vfs.file_table()
+        .register_gc_candidate_hook(Arc::clone(&hook) as Arc<dyn GcCandidateHook>);
+    let fds = FdTable::with_default_limit();
+    let baseline = vfs.file_table().stats().live_rows;
+    let released = || ops.released.load(Ordering::Acquire);
+    let open = || {
+        let fd = vfs
+            .create_anon_fd(&thread, &fds, kind, OpenFlags::RDWR, 7, 0)
+            .unwrap();
+        let pinned = fds.get_and_pin(&thread, vfs.file_table(), fd).unwrap();
+        let h = pinned.handle();
+        vfs.unpin_file(&thread, pinned);
+        (fd, h)
+    };
+    let counts = |h| {
+        let pin = thread.pin();
+        vfs.file_table()
+            .pin_counts(&pin, h)
+            .map(|c| (c.external_pins, c.inflight_count, c.poll_pins, c.dead))
+    };
+    let pin_poll = |h| {
+        let pin = thread.pin();
+        vfs.file_table().try_pin_poll(&pin, h)
+    };
+
+    // A. A poll pin beside a descriptor: dropping it changes nothing else.
+    let (fd, h) = open();
+    assert_eq!(pin_poll(h), PollPin::Pinned);
+    assert_eq!(counts(h), Some((1, 0, 1, false)));
+    vfs.unpin_file_poll(&thread, h);
+    assert_eq!(counts(h), Some((1, 0, 0, false)));
+    assert_eq!(released(), 0);
+
+    // B. The poll pin is the last reference: `close` does not release under the poller,
+    // the poll unpin does, once.
+    assert_eq!(pin_poll(h), PollPin::Pinned);
+    vfs.close(&thread, &fds, fd).unwrap();
+    assert_eq!(counts(h), Some((0, 0, 1, false)));
+    assert_eq!(released(), 0);
+    {
+        let pin = thread.pin();
+        assert!(!vfs.file_table().try_pin_external_nonzero(&pin, h));
+    }
+    vfs.unpin_file_poll(&thread, h);
+    assert_eq!(released(), 1);
+    assert_eq!(counts(h), None);
+    assert_eq!(vfs.file_table().stats().live_rows, baseline);
+
+    // C. In flight only and polled: the poll unpin reports no candidate and fires no hook;
+    // the last in-flight reference releases.
+    let (fd, h) = open();
+    {
+        let pin = thread.pin();
+        assert!(vfs.file_table().add_inflight(&pin, h));
+    }
+    vfs.close(&thread, &fds, fd).unwrap();
+    assert_eq!(hook.0.load(Ordering::Acquire), 1);
+    assert_eq!(pin_poll(h), PollPin::Pinned);
+    assert_eq!(counts(h), Some((0, 1, 1, false)));
+    {
+        let pin = thread.pin();
+        assert_eq!(
+            vfs.file_table().unpin_poll(&pin, h),
+            FileDescDropAction::Alive
+        );
+    }
+    assert_eq!(pin_poll(h), PollPin::Pinned);
+    vfs.unpin_file_poll(&thread, h);
+    assert_eq!(hook.0.load(Ordering::Acquire), 1);
+    assert_eq!(counts(h), Some((0, 1, 0, false)));
+    {
+        let pin = thread.pin();
+        assert_eq!(
+            vfs.file_table().remove_inflight(&pin, h),
+            FileDescDropAction::ReleaseNow
+        );
+    }
+    vfs.file_table()
+        .finish_release(&thread, vfs.mounts(), vfs.ops_registry(), h);
+    assert_eq!(released(), 2);
+    assert_eq!(vfs.file_table().stats().live_rows, baseline);
+
+    // D. In flight only, polled, and the last in-flight reference goes first: the poll
+    // unpin releases.
+    let (fd, h) = open();
+    {
+        let pin = thread.pin();
+        assert!(vfs.file_table().add_inflight(&pin, h));
+    }
+    vfs.close(&thread, &fds, fd).unwrap();
+    assert_eq!(pin_poll(h), PollPin::Pinned);
+    {
+        let pin = thread.pin();
+        assert_eq!(
+            vfs.file_table().remove_inflight(&pin, h),
+            FileDescDropAction::Alive
+        );
+    }
+    assert_eq!(counts(h), Some((0, 0, 1, false)));
+    assert_eq!(released(), 2);
+    vfs.unpin_file_poll(&thread, h);
+    assert_eq!(released(), 3);
+    assert_eq!(counts(h), None);
+    assert_eq!(vfs.file_table().stats().live_rows, baseline);
+
+    // E. A kill while two readiness checks hold poll pins: the kill succeeds, nothing is
+    // released under a poller, no new poll pin lands, and the last poll unpin releases.
+    let (fd, h) = open();
+    {
+        let pin = thread.pin();
+        assert!(vfs.file_table().add_inflight(&pin, h));
+    }
+    vfs.close(&thread, &fds, fd).unwrap();
+    assert_eq!(pin_poll(h), PollPin::Pinned);
+    assert_eq!(pin_poll(h), PollPin::Pinned);
+    {
+        let pin = thread.pin();
+        assert_eq!(
+            vfs.file_table().try_gc_kill(&pin, h),
+            GcKill::ReleaseAtLastPollUnpin
+        );
+        assert_eq!(vfs.file_table().try_gc_kill(&pin, h), GcKill::Refused);
+        assert!(!vfs.file_table().try_pin_external(&pin, h));
+        assert!(!vfs.file_table().add_inflight(&pin, h));
+    }
+    assert_eq!(pin_poll(h), PollPin::Gone);
+    assert_eq!(counts(h), Some((0, 1, 2, true)));
+    vfs.unpin_file_poll(&thread, h);
+    assert_eq!(released(), 3);
+    {
+        let pin = thread.pin();
+        assert_eq!(
+            vfs.file_table().remove_inflight(&pin, h),
+            FileDescDropAction::Alive
+        );
+    }
+    assert_eq!(released(), 3);
+    vfs.unpin_file_poll(&thread, h);
+    assert_eq!(released(), 4);
+    assert_eq!(counts(h), None);
+    assert_eq!(vfs.file_table().stats().live_rows, baseline);
+    assert_eq!(hook.0.load(Ordering::Acquire), 3);
+
+    vfs.unpin_fs_context(&thread, ctx);
+}
+
+#[test]
+fn poll_pin_and_inflight_fields_refuse_at_their_maximum_without_touching_the_others() {
+    let (_domain, vfs, _root_mem, thread, ctx) = setup_vfs();
+    let fds = FdTable::with_default_limit();
+    let fd = vfs
+        .create_anon_fd(&thread, &fds, FileKind::UNIX_SOCKET, OpenFlags::RDWR, 99, 0)
+        .unwrap();
+    let pinned = fds.get_and_pin(&thread, vfs.file_table(), fd).unwrap();
+    let h = pinned.handle();
+    vfs.unpin_file(&thread, pinned);
+    let files = vfs.file_table();
+    let pin = thread.pin();
+
+    const POLL_MAX: u32 = (1 << 12) - 1;
+    const INFLIGHT_MAX: u32 = (1 << 20) - 1;
+
+    for _ in 0..POLL_MAX {
+        assert_eq!(files.try_pin_poll(&pin, h), PollPin::Pinned);
+    }
+    assert_eq!(files.try_pin_poll(&pin, h), PollPin::Full);
+    for _ in 0..INFLIGHT_MAX {
+        assert!(files.add_inflight(&pin, h));
+    }
+    assert!(!files.add_inflight(&pin, h));
+    let c = files.pin_counts(&pin, h).unwrap();
+    assert_eq!(
+        (c.external_pins, c.inflight_count, c.poll_pins, c.dead),
+        (1, INFLIGHT_MAX, POLL_MAX, false)
+    );
+
+    // One poll pin dropped: the next readiness check gets its pin.
+    assert_eq!(files.unpin_poll(&pin, h), FileDescDropAction::Alive);
+    assert_eq!(files.try_pin_poll(&pin, h), PollPin::Pinned);
+    assert!(files.transfer_inflight_to_external(&pin, h));
+    assert!(files.add_inflight(&pin, h));
+    assert_eq!(files.unpin_external(&pin, h), FileDescDropAction::Alive);
+
+    for _ in 0..POLL_MAX {
+        assert_eq!(files.unpin_poll(&pin, h), FileDescDropAction::Alive);
+    }
+    for _ in 0..INFLIGHT_MAX {
+        assert_eq!(files.remove_inflight(&pin, h), FileDescDropAction::Alive);
+    }
+    let c = files.pin_counts(&pin, h).unwrap();
+    assert_eq!(
+        (c.external_pins, c.inflight_count, c.poll_pins, c.dead),
+        (1, 0, 0, false)
+    );
+    vfs.close(&thread, &fds, fd).unwrap();
     vfs.unpin_fs_context(&thread, ctx);
 }
 

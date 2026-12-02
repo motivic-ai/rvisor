@@ -104,7 +104,7 @@ pub use extentfs::{
 pub use fd_table::{AtomicFdSlot, DEFAULT_NOFILE_LIMIT, FdTable, MAX_FD_LIMIT};
 pub use file::{
     FileDescDropAction, FileDescHot, FileDescMeta, FileDescPins, FileDescSpec,
-    FileDescriptionTable, FileReleaseHook, GcCandidateHook, PinnedFile,
+    FileDescriptionTable, FileReleaseHook, GcCandidateHook, GcKill, PinnedFile, PollPin,
 };
 pub use fs::{
     BackingEntry, BackingMetaExtra, BackingSetattr, CreateInodeSpec, DENTRY_FLAG_CACHED,
