@@ -512,14 +512,13 @@ fn bench_warm_resolve_spin_policy() {
                 .register_sandbox(SandboxRegistration::new(job, 1, PlacementEpoch(1)))
                 .unwrap();
 
-            let (mut c_ep, s_ep) = RingPair::create(default_pager_ring_config()).unwrap();
-            c_ep.rx_mut().set_spin_policy(policy);
-            c_ep.tx_mut().set_spin_policy(policy);
+            let (c_ep, s_ep) = RingPair::create(default_pager_ring_config()).unwrap();
             let client_wakes = c_ep.rx().wake_counter();
             let server_wakes = s_ep.rx().wake_counter();
 
             daemon.attach_session(job, s_ep).unwrap();
             let mut client = PagerClient::connect_endpoint(job, c_ep).unwrap();
+            client.set_spin_policy(policy);
 
             // Pre-warm all fetch units in the daemon's host cache.
             for u in 0..NUM_UNITS {
@@ -759,13 +758,11 @@ fn bench_concurrent_warm_resolve_spin_policy() {
                         daemon
                             .register_sandbox(SandboxRegistration::new(job, 1, PlacementEpoch(1)))
                             .unwrap();
-                        let (mut c_ep, s_ep) =
-                            RingPair::create(default_pager_ring_config()).unwrap();
-                        c_ep.rx_mut().set_spin_policy(policy);
-                        c_ep.tx_mut().set_spin_policy(policy);
+                        let (c_ep, s_ep) = RingPair::create(default_pager_ring_config()).unwrap();
                         let client_wakes = c_ep.rx().wake_counter();
                         daemon.attach_session(job, s_ep).unwrap();
                         let mut client = PagerClient::connect_endpoint(job, c_ep).unwrap();
+                        client.set_spin_policy(policy);
 
                         let blob = blobs[j];
                         let start_barrier = Arc::clone(&start_barrier);
@@ -982,13 +979,12 @@ fn bench_cold_resolve_spin_policy() {
                                     PlacementEpoch(1),
                                 ))
                                 .unwrap();
-                            let (mut c_ep, s_ep) =
+                            let (c_ep, s_ep) =
                                 RingPair::create(default_pager_ring_config()).unwrap();
-                            c_ep.rx_mut().set_spin_policy(policy);
-                            c_ep.tx_mut().set_spin_policy(policy);
                             let client_wakes = c_ep.rx().wake_counter();
                             daemon.attach_session(job, s_ep).unwrap();
                             let mut client = PagerClient::connect_endpoint(job, c_ep).unwrap();
+                            client.set_spin_policy(policy);
 
                             let blobs_for_thread: Vec<BlobId> = if threads == 1 {
                                 let num_blobs = ops_per_thread.div_ceil(COLD_UNITS_PER_BLOB);

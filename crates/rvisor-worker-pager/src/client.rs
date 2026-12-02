@@ -16,7 +16,7 @@ use std::time::Duration;
 use rvisor_blob::{BlobClass, BlobId, BlobMeta, ExternalPin};
 use rvisor_protocol::JobId;
 use rvisor_ring::{
-    DEFAULT_SPIN_ITERS, MemfdRegion, RingConfig, RingEndpoint, RingPair, RingPairConfig,
+    DEFAULT_SPIN_ITERS, MemfdRegion, RingConfig, RingEndpoint, RingPair, RingPairConfig, SpinPolicy,
 };
 
 use crate::error::PagerError;
@@ -28,6 +28,15 @@ use crate::proto::{
 
 /// Default per-RPC timeout on [`PagerClient`].
 const DEFAULT_CLIENT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Pre-sleep spin budget applied to both ring halves of [`PagerClient`].
+pub const PAGER_CLIENT_SPIN_BUDGET: Duration = Duration::from_micros(20);
+
+fn apply_client_spin_budget(endpoint: &mut RingEndpoint) {
+    let policy = SpinPolicy::Duration(PAGER_CLIENT_SPIN_BUDGET);
+    endpoint.tx_mut().set_spin_policy(policy);
+    endpoint.rx_mut().set_spin_policy(policy);
+}
 
 /// Default [`RingPairConfig`] sized for pager IPC sessions (256 KiB rings, 128 KiB max frame).
 pub fn default_pager_ring_config() -> RingPairConfig {
@@ -110,10 +119,11 @@ impl PagerClient {
 
     fn from_endpoint_inner(
         job_id: JobId,
-        endpoint: RingEndpoint,
+        mut endpoint: RingEndpoint,
         socket_path: Option<PathBuf>,
         ring_cfg: RingPairConfig,
     ) -> Result<Self, PagerError> {
+        apply_client_spin_budget(&mut endpoint);
         Ok(Self {
             job_id,
             endpoint,
@@ -131,6 +141,22 @@ impl PagerClient {
     pub fn with_timeout(mut self, timeout: Option<Duration>) -> Self {
         self.io_timeout = timeout;
         self
+    }
+
+    /// Return the active pre-sleep [`SpinPolicy`] on this client's `(tx, rx)` ring halves.
+    pub fn spin_policy(&self) -> (SpinPolicy, SpinPolicy) {
+        (
+            self.endpoint.tx().spin_policy(),
+            self.endpoint.rx().spin_policy(),
+        )
+    }
+
+    /// Override the pre-sleep [`SpinPolicy`] on both halves of this client's ring endpoint.
+    ///
+    /// Reconnecting resets the new endpoint back to [`PAGER_CLIENT_SPIN_BUDGET`].
+    pub fn set_spin_policy(&mut self, policy: SpinPolicy) {
+        self.endpoint.tx_mut().set_spin_policy(policy);
+        self.endpoint.rx_mut().set_spin_policy(policy);
     }
 
     /// Return the negotiated pager IPC wire protocol version.
@@ -415,9 +441,10 @@ impl PagerClient {
     /// immediately send `RedeclarePins` for all locally held pins.
     pub fn reconnect_endpoint_and_redeclare(
         &mut self,
-        new_endpoint: RingEndpoint,
+        mut new_endpoint: RingEndpoint,
     ) -> Result<(), PagerError> {
         self.endpoint.close();
+        apply_client_spin_budget(&mut new_endpoint);
         self.endpoint = new_endpoint;
         self.negotiated_version = PAGER_PROTO_VERSION;
         self.perform_hello()?;
