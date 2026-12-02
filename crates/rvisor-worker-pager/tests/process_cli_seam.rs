@@ -271,6 +271,7 @@ fn pager_binary_stays_alive_on_null_stdin_and_enforces_admin_and_relay_isolation
         seq: 1,
         request: VolumeRequest::OpenSession {
             volume_id: 99,
+            tenant_id: 0,
             job_id,
             placement_epoch: PlacementEpoch(1),
             held_leases: vec![],
@@ -288,6 +289,7 @@ fn pager_binary_stays_alive_on_null_stdin_and_enforces_admin_and_relay_isolation
         seq: 2,
         request: VolumeRequest::OpenSession {
             volume_id: 42,
+            tenant_id: 0,
             job_id: other_job,
             placement_epoch: PlacementEpoch(1),
             held_leases: vec![],
@@ -305,6 +307,7 @@ fn pager_binary_stays_alive_on_null_stdin_and_enforces_admin_and_relay_isolation
         seq: 3,
         request: VolumeRequest::OpenSession {
             volume_id: 42,
+            tenant_id: 0,
             job_id,
             placement_epoch: PlacementEpoch(99),
             held_leases: vec![],

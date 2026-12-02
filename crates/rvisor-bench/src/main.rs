@@ -7,13 +7,14 @@ use std::time::Duration;
 
 use rvisor_bench::workloads::{WorkloadBenchConfig, run_workloads};
 use rvisor_bench::{
-    CreateBenchConfig, CutoverBenchConfig, DrainConfig, DrainWorkerKind, GpuBenchConfig,
-    GpuScoreboardReport, GpuSnapshotConfig, GpuSnapshotReport, GpuWorkload, JoinReport, JoinTarget,
-    LoadgenConfig, LoadgenTier, NullWorkerConfig, RuntimeBenchConfig, SnapshotBenchConfig,
-    compare_gpu_reports, compare_gpu_snapshot_reports, parse_byte_size, run_create_scoreboard,
-    run_cutover_benchmark, run_drain_scoreboard, run_exec_blue_helper, run_exec_green_helper,
-    run_gpu_scoreboard, run_gpu_snapshot_scoreboard, run_loadgen, run_null_worker,
-    run_runtime_scoreboard, run_scm_green_helper, run_snapshot_scoreboard,
+    ChatterBody, ChatterConfig, CreateBenchConfig, CutoverBenchConfig, DrainConfig,
+    DrainWorkerKind, GpuBenchConfig, GpuScoreboardReport, GpuSnapshotConfig, GpuSnapshotReport,
+    GpuWorkload, JoinReport, JoinTarget, LoadgenConfig, LoadgenTier, NullWorkerConfig,
+    RuntimeBenchConfig, SnapshotBenchConfig, compare_gpu_reports, compare_gpu_snapshot_reports,
+    parse_byte_size, run_chatter, run_create_scoreboard, run_cutover_benchmark,
+    run_drain_scoreboard, run_exec_blue_helper, run_exec_green_helper, run_gpu_scoreboard,
+    run_gpu_snapshot_scoreboard, run_loadgen, run_null_worker, run_runtime_scoreboard,
+    run_scm_green_helper, run_snapshot_scoreboard,
 };
 
 fn print_usage() {
@@ -32,7 +33,8 @@ fn print_usage() {
          \x20 snapshot [options]        Run the 3-column snapshot size-scaling and multi-clone PSS density scoreboard\n\
          \x20 cutover [options]         Run the hermetic live-worker upgrade cutover benchmark (SCM_RIGHTS vs execve+memfd)\n\
          \x20 null-worker [options]     Run the protocol null worker (package N5)\n\
-         \x20 loadgen [options]         Run the control-plane load generator (package N5)"
+         \x20 loadgen [options]         Run the control-plane load generator (package N5)\n\
+         \x20 chatter [options]         Emit a paced, self-describing log stream to stdout"
     );
 }
 
@@ -179,6 +181,20 @@ fn print_loadgen_usage() {
          \x20 --terminate                  Also terminate each created sandbox\n\
          \x20 --tier <on-demand|spot>      Job tier (default: on-demand)\n\
          \x20 --json                       Emit compact JSON report"
+    );
+}
+
+fn print_chatter_usage() {
+    eprintln!(
+        "Usage: rvisor-bench chatter --bytes-per-sec <R> [options]\n\n\
+         Options:\n\
+         \x20 --bytes-per-sec <R>                  Target output rate in bytes/sec (required, > 0)\n\
+         \x20 --seconds <T>                        Stop after T seconds (optional)\n\
+         \x20 --bytes <N>                          Stop after writing at least N bytes (optional)\n\
+         \x20 --body <build|traceback|json|progress|mixed>\n\
+         \x20                                      Body generator kind (default: mixed)\n\
+         \x20 --seed <S>                           Deterministic generator seed (default: 1)\n\n\
+         When stdout is blocked, the summary is written once the pipe drains or closes."
     );
 }
 
@@ -898,6 +914,95 @@ fn cmd_loadgen(args: &[String]) {
     }
 }
 
+#[derive(Debug, PartialEq)]
+enum ChatterCliAction {
+    Help,
+    Run(ChatterConfig),
+}
+
+fn parse_chatter_args(args: &[String]) -> Result<ChatterCliAction, String> {
+    let mut cfg = ChatterConfig::default();
+    let mut has_rate = false;
+    let mut i = 1;
+
+    let take_val = |args: &[String], i: &mut usize, flag: &str| -> Result<String, String> {
+        *i += 1;
+        args.get(*i)
+            .cloned()
+            .ok_or_else(|| format!("{flag} requires an argument"))
+    };
+
+    while i < args.len() {
+        match args[i].as_str() {
+            "-h" | "--help" => return Ok(ChatterCliAction::Help),
+            "--bytes-per-sec" => {
+                let raw = take_val(args, &mut i, "--bytes-per-sec")?;
+                cfg.bytes_per_sec = raw
+                    .parse::<u64>()
+                    .map_err(|e| format!("invalid --bytes-per-sec `{raw}`: {e}"))?;
+                has_rate = true;
+            }
+            "--seconds" => {
+                let raw = take_val(args, &mut i, "--seconds")?;
+                let secs = raw
+                    .parse::<f64>()
+                    .map_err(|e| format!("invalid --seconds `{raw}`: {e}"))?;
+                cfg.seconds = Some(secs);
+            }
+            "--bytes" => {
+                let raw = take_val(args, &mut i, "--bytes")?;
+                let n = raw
+                    .parse::<u64>()
+                    .map_err(|e| format!("invalid --bytes `{raw}`: {e}"))?;
+                cfg.bytes = Some(n);
+            }
+            "--body" => {
+                let raw = take_val(args, &mut i, "--body")?;
+                cfg.body = ChatterBody::parse(&raw)?;
+            }
+            "--seed" => {
+                let raw = take_val(args, &mut i, "--seed")?;
+                cfg.seed = raw
+                    .parse::<u64>()
+                    .map_err(|e| format!("invalid --seed `{raw}`: {e}"))?;
+            }
+            other => return Err(format!("unknown `chatter` option: {other}")),
+        }
+        i += 1;
+    }
+
+    if !has_rate {
+        return Err("`chatter` requires --bytes-per-sec <R>".to_owned());
+    }
+    cfg.validate()?;
+    Ok(ChatterCliAction::Run(cfg))
+}
+
+fn cmd_chatter(args: &[String]) {
+    let cfg = match parse_chatter_args(args) {
+        Ok(ChatterCliAction::Help) => {
+            print_chatter_usage();
+            return;
+        }
+        Ok(ChatterCliAction::Run(cfg)) => cfg,
+        Err(e) => {
+            eprintln!("error: {e}");
+            print_chatter_usage();
+            process::exit(2);
+        }
+    };
+
+    match run_chatter(&cfg) {
+        Ok(summary) => {
+            eprintln!("{}", summary.format_json());
+        }
+        Err(e) => {
+            eprintln!("rvisor-bench chatter error: {e}");
+            process::exit(1);
+        }
+    }
+}
+
 fn print_cutover_usage() {
     eprintln!(
         "Usage: rvisor-bench cutover [options]\n\n\
@@ -1478,6 +1583,9 @@ fn main() {
             );
             println!("null-worker  Protocol null worker speaking rvisor-protocol (package N5)");
             println!("loadgen      Concurrent control-plane load generator (package N5)");
+            println!(
+                "chatter      Paced self-describing log stream generator for log-collection tests"
+            );
         }
         "join" => cmd_join(&args),
         "drain" => cmd_drain(&args),
@@ -1508,6 +1616,7 @@ fn main() {
         }
         "null-worker" => cmd_null_worker(&args),
         "loadgen" => cmd_loadgen(&args),
+        "chatter" => cmd_chatter(&args),
         "-V" | "--version" => println!("{}", rvisor_bench::version_string()),
         "-h" | "--help" | "help" => print_usage(),
         other => {
@@ -1751,5 +1860,89 @@ mod tests {
         let (code_err, msgs) = evaluate_gpu_snapshot_exit_code(&report, &cfg, true);
         assert_eq!(code_err, 1);
         assert!(msgs.iter().any(|m| m.contains("invariant check failed")));
+    }
+
+    #[test]
+    fn chatter_cli_parses_and_rejects_invalid_args() {
+        let act = parse_chatter_args(&s(&["chatter", "--bytes-per-sec", "1000"])).unwrap();
+        let ChatterCliAction::Run(cfg) = act else {
+            panic!("expected Run");
+        };
+        assert_eq!(cfg.bytes_per_sec, 1000);
+        assert_eq!(cfg.seconds, None);
+        assert_eq!(cfg.bytes, None);
+        assert_eq!(cfg.body, ChatterBody::Mixed);
+        assert_eq!(cfg.seed, 1);
+
+        let act = parse_chatter_args(&s(&[
+            "chatter",
+            "--bytes-per-sec",
+            "50000",
+            "--seconds",
+            "2.5",
+            "--bytes",
+            "4096",
+            "--body",
+            "traceback",
+            "--seed",
+            "99",
+        ]))
+        .unwrap();
+        let ChatterCliAction::Run(cfg) = act else {
+            panic!("expected Run");
+        };
+        assert_eq!(cfg.bytes_per_sec, 50_000);
+        assert_eq!(cfg.seconds, Some(2.5));
+        assert_eq!(cfg.bytes, Some(4096));
+        assert_eq!(cfg.body, ChatterBody::Traceback);
+        assert_eq!(cfg.seed, 99);
+
+        assert_eq!(
+            parse_chatter_args(&s(&["chatter", "--help"])).unwrap(),
+            ChatterCliAction::Help
+        );
+        assert!(parse_chatter_args(&s(&["chatter"])).is_err());
+        assert!(parse_chatter_args(&s(&["chatter", "--bytes-per-sec", "0"])).is_err());
+        assert!(
+            parse_chatter_args(&s(&["chatter", "--bytes-per-sec", "100", "--seconds", "0"]))
+                .is_err()
+        );
+        assert!(
+            parse_chatter_args(&s(&[
+                "chatter",
+                "--bytes-per-sec",
+                "100",
+                "--seconds",
+                "1e20"
+            ]))
+            .is_err()
+        );
+        assert!(
+            parse_chatter_args(&s(&[
+                "chatter",
+                "--bytes-per-sec",
+                "100",
+                "--seconds",
+                "inf"
+            ]))
+            .is_err()
+        );
+        assert!(
+            parse_chatter_args(&s(&[
+                "chatter",
+                "--bytes-per-sec",
+                "100",
+                "--seconds",
+                "NaN"
+            ]))
+            .is_err()
+        );
+        assert!(
+            parse_chatter_args(&s(&["chatter", "--bytes-per-sec", "100", "--bytes", "0"])).is_err()
+        );
+        assert!(
+            parse_chatter_args(&s(&["chatter", "--bytes-per-sec", "100", "--body", "nope"]))
+                .is_err()
+        );
     }
 }

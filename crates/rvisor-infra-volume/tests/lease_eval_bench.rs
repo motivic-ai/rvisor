@@ -926,7 +926,7 @@ fn bench_w1_uncontended_file_lease_lifecycle() {
         )
         .unwrap();
         let (sess, _, _) = svc
-            .open_session(VOL_ID, j, PlacementEpoch(1), Vec::new())
+            .open_session(VOL_ID, 0, j, PlacementEpoch(1), Vec::new())
             .unwrap();
         let mut inodes = Vec::with_capacity(n_inodes);
         let mut seq = 1u64;
@@ -1477,7 +1477,7 @@ fn bench_w3_contended_recall_progress_pause_leader_tick() {
         )
         .unwrap();
         let (sess, _, _) = svc
-            .open_session(VOL_ID, job(1), PlacementEpoch(1), Vec::new())
+            .open_session(VOL_ID, 0, job(1), PlacementEpoch(1), Vec::new())
             .unwrap();
         let mut inodes = Vec::with_capacity(svc_active);
         let mut seq = 1u64;

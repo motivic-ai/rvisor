@@ -291,7 +291,10 @@ impl TestCluster {
                 1,
                 VolumeRequest::CreateVolume {
                     volume_id,
-                    config: VolumeConfig::default(),
+                    config: VolumeConfig {
+                        tenant_id: 1,
+                        ..VolumeConfig::default()
+                    },
                 },
             )
             .expect("CreateVolume RPC");

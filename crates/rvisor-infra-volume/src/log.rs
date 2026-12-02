@@ -17,7 +17,7 @@ use rvisor_infra_log::raft::{NodeId, RaftError, RaftNode, ReplicatedLog, StateMa
 use rvisor_protocol::LeaderTerm;
 
 use crate::error::VolumeError;
-use crate::raft_sm::VolumeRaftStateMachine;
+use crate::raft_sm::{VolumeRaftFatalHandle, VolumeRaftStateMachine};
 
 type SnapshotProvider = Arc<dyn Fn() -> Result<Option<(u64, Vec<u8>)>, VolumeError> + Send + Sync>;
 type CompactedIndexProvider = Arc<dyn Fn() -> u64 + Send + Sync>;
@@ -120,6 +120,12 @@ pub trait VolumeLog: Send + Sync {
     fn leader_status_hint(&self) -> Option<(bool, LeaderTerm, u64)> {
         None
     }
+
+    /// Return any fatal state-machine error (such as an undecodable committed Raft log record)
+    /// that requires the volume service and server to stop serving immediately.
+    fn fatal_error(&self) -> Option<String> {
+        None
+    }
 }
 
 /// Consensus-backed [`VolumeLog`] adapter bridging any [`rvisor_infra_log::raft::ReplicatedLog`]
@@ -147,6 +153,7 @@ pub struct RaftVolumeLog<L: ReplicatedLog + ?Sized> {
     peer_addrs: Arc<RwLock<HashMap<NodeId, String>>>,
     snapshot_provider: Option<SnapshotProvider>,
     compacted_provider: Option<CompactedIndexProvider>,
+    fatal_handle: Option<VolumeRaftFatalHandle>,
 }
 
 impl<L: ReplicatedLog + ?Sized> Clone for RaftVolumeLog<L> {
@@ -156,6 +163,7 @@ impl<L: ReplicatedLog + ?Sized> Clone for RaftVolumeLog<L> {
             peer_addrs: Arc::clone(&self.peer_addrs),
             snapshot_provider: self.snapshot_provider.as_ref().map(Arc::clone),
             compacted_provider: self.compacted_provider.as_ref().map(Arc::clone),
+            fatal_handle: self.fatal_handle.clone(),
         }
     }
 }
@@ -169,6 +177,13 @@ impl<L: ReplicatedLog + ?Sized> std::fmt::Debug for RaftVolumeLog<L> {
             .field("leader_term", &self.log.leader_term())
             .field("last_index", &self.log.last_index())
             .field("has_snapshot_provider", &self.snapshot_provider.is_some())
+            .field(
+                "has_fatal_error",
+                &self
+                    .fatal_handle
+                    .as_ref()
+                    .is_some_and(VolumeRaftFatalHandle::is_fatal),
+            )
             .finish()
     }
 }
@@ -181,7 +196,15 @@ impl<L: ReplicatedLog + ?Sized> RaftVolumeLog<L> {
             peer_addrs: Arc::new(RwLock::new(HashMap::new())),
             snapshot_provider: None,
             compacted_provider: None,
+            fatal_handle: None,
         }
+    }
+
+    fn check_not_fatal(&self) -> Result<(), VolumeError> {
+        if let Some(msg) = self.fatal_error() {
+            return Err(VolumeError::CorruptLog(msg));
+        }
+        Ok(())
     }
 
     /// Attach a `NodeId -> client address` lookup table used to populate
@@ -206,7 +229,10 @@ impl<L: ReplicatedLog + ?Sized> RaftVolumeLog<L> {
 
     /// Execute a linearizable Raft `ReadIndex` barrier on this replica.
     pub fn read_index(&self) -> Result<u64, VolumeError> {
-        self.log.read_index().map_err(|e| self.map_raft_error(e))
+        self.check_not_fatal()?;
+        let idx = self.log.read_index().map_err(|e| self.map_raft_error(e))?;
+        self.check_not_fatal()?;
+        Ok(idx)
     }
 
     pub fn is_leader(&self) -> bool {
@@ -226,29 +252,47 @@ impl<L: ReplicatedLog + ?Sized> RaftVolumeLog<L> {
     }
 
     pub fn add_learner(&self, node_id: NodeId, addr: SocketAddr) -> Result<u64, VolumeError> {
-        self.log
+        self.check_not_fatal()?;
+        let idx = self
+            .log
             .add_learner(node_id, addr)
-            .map_err(|e| self.map_raft_error(e))
+            .map_err(|e| self.map_raft_error(e))?;
+        self.check_not_fatal()?;
+        Ok(idx)
     }
 
     pub fn promote_learner(&self, node_id: NodeId) -> Result<u64, VolumeError> {
-        self.log
+        self.check_not_fatal()?;
+        let idx = self
+            .log
             .promote_learner(node_id)
-            .map_err(|e| self.map_raft_error(e))
+            .map_err(|e| self.map_raft_error(e))?;
+        self.check_not_fatal()?;
+        Ok(idx)
     }
 
     pub fn remove_voter(&self, node_id: NodeId) -> Result<u64, VolumeError> {
-        self.log
+        self.check_not_fatal()?;
+        let idx = self
+            .log
             .remove_voter(node_id)
-            .map_err(|e| self.map_raft_error(e))
+            .map_err(|e| self.map_raft_error(e))?;
+        self.check_not_fatal()?;
+        Ok(idx)
     }
 
     pub fn shutdown(&self) {
         self.log.shutdown();
+        if let Some(ref handle) = self.fatal_handle {
+            handle.join_shutdown();
+        }
     }
 
     pub fn kill(&self) {
         self.log.kill();
+        if let Some(ref handle) = self.fatal_handle {
+            handle.join_shutdown();
+        }
     }
 
     fn resolve_leader_hint(&self, leader_hint: Option<NodeId>) -> Option<String> {
@@ -265,6 +309,9 @@ impl<L: ReplicatedLog + ?Sized> RaftVolumeLog<L> {
     }
 
     fn map_raft_error(&self, err: RaftError) -> VolumeError {
+        if let Some(msg) = self.fatal_error() {
+            return VolumeError::CorruptLog(msg);
+        }
         map_raft_error_with_resolver(
             err,
             |hint| self.resolve_leader_hint(hint),
@@ -323,19 +370,24 @@ impl<S: StateMachine> RaftVolumeLog<RaftNode<S>> {
         target: Option<NodeId>,
         timeout: Duration,
     ) -> Result<NodeId, VolumeError> {
-        self.log
+        self.check_not_fatal()?;
+        let new_leader = self
+            .log
             .transfer_leadership(target, timeout)
-            .map_err(|e| self.map_raft_error(e))
+            .map_err(|e| self.map_raft_error(e))?;
+        self.check_not_fatal()?;
+        Ok(new_leader)
     }
 
     /// Attempt a bounded planned leadership transfer if this replica is currently leader and
     /// `transfer_budget > Duration::ZERO`, then unconditionally stop the Raft node.
     pub fn graceful_shutdown(&self, transfer_budget: Duration) -> Option<NodeId> {
-        let transferred = if !transfer_budget.is_zero() && self.is_leader() {
-            self.transfer_leadership(None, transfer_budget).ok()
-        } else {
-            None
-        };
+        let transferred =
+            if self.fatal_error().is_none() && !transfer_budget.is_zero() && self.is_leader() {
+                self.transfer_leadership(None, transfer_budget).ok()
+            } else {
+                None
+            };
         self.shutdown();
         transferred
     }
@@ -343,21 +395,60 @@ impl<S: StateMachine> RaftVolumeLog<RaftNode<S>> {
 
 impl RaftVolumeLog<RaftNode<VolumeRaftStateMachine>> {
     /// Wrap a stateful [`RaftNode<VolumeRaftStateMachine>`] as a snapshot-capable
+    /// [`RaftVolumeLog`], sharing a pre-captured [`VolumeRaftFatalHandle`] directly so the
+    /// latched fatal decode message is never lost even if the node halts before wrapping.
+    ///
+    /// Installs the node-halt hook on `fatal_handle` so any fatal decode error immediately
+    /// isolates and shuts down `node` from a dedicated thread.
+    pub fn from_node_with_handle(
+        node: Arc<RaftNode<VolumeRaftStateMachine>>,
+        fatal_handle: VolumeRaftFatalHandle,
+    ) -> Self {
+        fatal_handle.bind_node(&node);
+        Self::from_node_parts(node, Some(fatal_handle))
+    }
+
+    /// Wrap a stateful [`RaftNode<VolumeRaftStateMachine>`] as a snapshot-capable
     /// [`RaftVolumeLog`].
     ///
-    /// Automatically exposes [`VolumeRaftStateMachine`] checkpoints through
-    /// [`VolumeLog::state_snapshot`] so [`crate::VolumeService`] recovers compacted state
-    /// seamlessly across failover, restarts, and `InstallSnapshot` catch-up without stalling the
-    /// Raft actor thread during binary encoding or CRC32C computation.
+    /// Prefer [`Self::from_node_with_handle`] whenever the caller constructed the
+    /// [`VolumeRaftStateMachine`] so the fatal-error handle is shared directly without querying
+    /// the Raft actor.
     pub fn from_node(node: Arc<RaftNode<VolumeRaftStateMachine>>) -> Self {
+        let fatal_handle = node.query_state(|sm| sm.fatal_handle()).ok();
+        if let Some(ref handle) = fatal_handle {
+            handle.bind_node(&node);
+        }
+        Self::from_node_parts(node, fatal_handle)
+    }
+
+    fn from_node_parts(
+        node: Arc<RaftNode<VolumeRaftStateMachine>>,
+        fatal_handle: Option<VolumeRaftFatalHandle>,
+    ) -> Self {
         let snap_node = Arc::clone(&node);
+        let snap_fatal = fatal_handle.clone();
         let provider: SnapshotProvider = Arc::new(move || {
-            let map_query_err = |e: RaftError| match e {
-                RaftError::Timeout => {
-                    VolumeError::Io(io::Error::new(ErrorKind::TimedOut, e.to_string()))
+            if let Some(msg) = snap_fatal
+                .as_ref()
+                .and_then(VolumeRaftFatalHandle::fatal_error)
+            {
+                return Err(VolumeError::CorruptLog(msg));
+            }
+            let map_query_err = |e: RaftError| {
+                if let Some(msg) = snap_fatal
+                    .as_ref()
+                    .and_then(VolumeRaftFatalHandle::fatal_error)
+                {
+                    return VolumeError::CorruptLog(msg);
                 }
-                RaftError::Corruption(msg) => VolumeError::CorruptLog(msg),
-                other => VolumeError::Io(io::Error::other(other.to_string())),
+                match e {
+                    RaftError::Timeout => {
+                        VolumeError::Io(io::Error::new(ErrorKind::TimedOut, e.to_string()))
+                    }
+                    RaftError::Corruption(msg) => VolumeError::CorruptLog(msg),
+                    other => VolumeError::Io(io::Error::other(other.to_string())),
+                }
             };
             // Fence with the Raft actor loop so `publish_status()` has flushed the latest
             // `applied_index` (including trailing `Noop` / `ConfigChange` entries that do not
@@ -372,33 +463,61 @@ impl RaftVolumeLog<RaftNode<VolumeRaftStateMachine>> {
             let published_applied = snap_node.applied_index();
             let published_snapshot = snap_node.snapshot_index();
             let frozen = snap_node
-                .query_state(move |sm| {
+                .query_state(move |sm| -> Result<Option<_>, VolumeError> {
+                    if let Some(msg) = sm.fatal_error() {
+                        return Err(VolumeError::CorruptLog(msg.to_owned()));
+                    }
                     let sm_idx = sm.last_applied_index();
                     if sm_idx == 0 && published_snapshot == 0 {
-                        None
+                        Ok(None)
                     } else {
                         let effective = sm_idx.max(published_applied);
                         let mut frozen = sm.capture_frozen_snapshot();
                         frozen.advance_applied_index(effective);
-                        Some(frozen)
+                        Ok(Some(frozen))
                     }
                 })
-                .map_err(map_query_err)?;
+                .map_err(map_query_err)??;
+            if let Some(msg) = snap_fatal
+                .as_ref()
+                .and_then(VolumeRaftFatalHandle::fatal_error)
+            {
+                return Err(VolumeError::CorruptLog(msg));
+            }
             let Some(frozen) = frozen else {
                 return Ok(None);
             };
             let idx = frozen.applied_index();
             let bytes = frozen.encode()?;
+            if let Some(msg) = snap_fatal
+                .as_ref()
+                .and_then(VolumeRaftFatalHandle::fatal_error)
+            {
+                return Err(VolumeError::CorruptLog(msg));
+            }
             Ok(Some((idx, bytes)))
         });
         let compacted_node = Arc::clone(&node);
+        let compacted_fatal = fatal_handle.clone();
         let compacted_provider: CompactedIndexProvider = Arc::new(move || {
+            if compacted_fatal
+                .as_ref()
+                .is_some_and(VolumeRaftFatalHandle::is_fatal)
+            {
+                return u64::MAX;
+            }
             // Fence with the Raft actor loop before reading the `snapshot_index` atomic:
             // `NodeCmd::ReplayFrom` clamps against `core.snapshot_index()` and replies in Step 4
             // before `publish_status()` stores the new atomic watermark at the end of the loop
             // iteration. A subsequent `query_state` runs in the next iteration (strictly after
             // `publish_status()`). Fail closed (`u64::MAX`) if the actor timed out or stopped.
             if compacted_node.query_state(|_| ()).is_err() {
+                return u64::MAX;
+            }
+            if compacted_fatal
+                .as_ref()
+                .is_some_and(VolumeRaftFatalHandle::is_fatal)
+            {
                 return u64::MAX;
             }
             compacted_node.snapshot_index()
@@ -408,24 +527,29 @@ impl RaftVolumeLog<RaftNode<VolumeRaftStateMachine>> {
             peer_addrs: Arc::new(RwLock::new(HashMap::new())),
             snapshot_provider: Some(provider),
             compacted_provider: Some(compacted_provider),
+            fatal_handle,
         }
     }
 }
 
 impl<L: ReplicatedLog + ?Sized> VolumeLog for RaftVolumeLog<L> {
     fn append(&self, payload: &[u8]) -> Result<u64, VolumeError> {
+        self.check_not_fatal()?;
         let receipt = self
             .log
             .propose(payload.to_vec())
             .map_err(|e| self.map_raft_error(e))?;
+        self.check_not_fatal()?;
         Ok(receipt.index)
     }
 
     fn replay_from(&self, from_index: u64) -> Result<Vec<LogEntry>, VolumeError> {
+        self.check_not_fatal()?;
         let entries = self
             .log
             .replay_from(from_index)
             .map_err(|e| self.map_raft_error(e))?;
+        self.check_not_fatal()?;
         Ok(entries
             .into_iter()
             .map(|e| LogEntry {
@@ -441,9 +565,12 @@ impl<L: ReplicatedLog + ?Sized> VolumeLog for RaftVolumeLog<L> {
     }
 
     fn compact_up_to(&self, up_to_index: u64) -> Result<(), VolumeError> {
+        self.check_not_fatal()?;
         self.log
             .compact_up_to(up_to_index)
-            .map_err(|e| self.map_raft_error(e))
+            .map_err(|e| self.map_raft_error(e))?;
+        self.check_not_fatal()?;
+        Ok(())
     }
 
     fn last_index(&self) -> u64 {
@@ -451,6 +578,7 @@ impl<L: ReplicatedLog + ?Sized> VolumeLog for RaftVolumeLog<L> {
     }
 
     fn state_snapshot(&self) -> Result<Option<(u64, Vec<u8>)>, VolumeError> {
+        self.check_not_fatal()?;
         match &self.snapshot_provider {
             Some(provider) => provider(),
             None => Ok(None),
@@ -462,10 +590,14 @@ impl<L: ReplicatedLog + ?Sized> VolumeLog for RaftVolumeLog<L> {
     }
 
     fn ensure_leader_committed_index(&self) -> Result<u64, VolumeError> {
-        if self.log.has_lease() {
-            return Ok(self.log.last_index());
-        }
-        self.log.read_index().map_err(|e| self.map_raft_error(e))
+        self.check_not_fatal()?;
+        let idx = if self.log.has_lease() {
+            self.log.last_index()
+        } else {
+            self.log.read_index().map_err(|e| self.map_raft_error(e))?
+        };
+        self.check_not_fatal()?;
+        Ok(idx)
     }
 
     fn leader_status_hint(&self) -> Option<(bool, LeaderTerm, u64)> {
@@ -474,6 +606,12 @@ impl<L: ReplicatedLog + ?Sized> VolumeLog for RaftVolumeLog<L> {
             self.log.leader_term(),
             self.log.last_index(),
         ))
+    }
+
+    fn fatal_error(&self) -> Option<String> {
+        self.fatal_handle
+            .as_ref()
+            .and_then(VolumeRaftFatalHandle::fatal_error)
     }
 }
 
