@@ -1744,7 +1744,9 @@ mod tests {
         assert!(is_transient_leader_error(
             "NotLeader: redirect=127.0.0.1:41234"
         ));
-        assert!(!is_transient_leader_error("job 0:1 not found"));
+        assert!(!is_transient_leader_error(
+            "job job-0000000000000001 not found"
+        ));
         assert!(!is_transient_leader_error(
             "request expired: now=2 > deadline=1"
         ));
