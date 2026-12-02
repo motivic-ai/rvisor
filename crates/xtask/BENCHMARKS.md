@@ -24,9 +24,11 @@ Download Alpine's prebuilt `busybox-static` rather than build busybox from sourc
   (x86_64) and 661,748 bytes (aarch64).
 - Each apk is pinned by sha256 in `crates/xtask/src/main.rs`; a source whose bytes do not match is
   passed over and its download deleted, and the command fails when no source yields the pinned bytes.
-  Each source gets one minute (`curl --max-time 60`, one retry within it), so a source that hangs
-  leaves the other time within CI's fixtures step. The verified apk is cached in `target/fixtures/downloads/`, so later runs need
-  no network. `bin/busybox.static` is extracted with `tar` (no root, no `apk`), checked to be a
+  An attempt at a source is cut off at one minute (`curl --max-time 60`) and a source gets at most
+  two attempts, so a source that hangs leaves the other time within CI's fixtures step. The
+  verified apk is cached in `target/fixtures/downloads/`, so later runs need no network; the check
+  of a cached file, its removal when it does not match, and the rename of a verified download run
+  under a lock file beside it, so two runs sharing the cache cannot remove each other's download. `bin/busybox.static` is extracted with `tar` (no root, no `apk`), checked to be a
   little-endian ELF64 of the right `e_machine` with no `PT_INTERP` and no `PT_DYNAMIC`, then renamed
   into place.
 - Both binaries are `ET_EXEC` (non-PIE), fully static against musl.

@@ -30,7 +30,7 @@ mod untar;
 mod vivid_fixture;
 
 use std::env;
-use std::fs;
+use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
@@ -1477,8 +1477,9 @@ fn fetch_busybox(
     res
 }
 
-/// Downloads the first of `urls` that yields the pinned digest. Each source gets one minute, so
-/// a source that hangs leaves the next one time within the fixtures step.
+/// Downloads the first of `urls` that yields the pinned digest. An attempt is cut off at one
+/// minute and a source gets at most two, so a source that hangs leaves the next one time within
+/// the fixtures step.
 fn download_pinned_from(urls: &[&str], sha256: &str, dst: &Path) -> Result<(), String> {
     const LIMITS: [&str; 8] = [
         "--connect-timeout",
@@ -1506,20 +1507,23 @@ fn download_pinned(url: &str, sha256: &str, dst: &Path) -> Result<(), String> {
 }
 
 /// A `dst` with any other digest is removed first, so a failed download leaves nothing there.
+/// The check, the removal and the rename run under `dst`'s lock, so one run cannot remove what
+/// another has just verified.
 fn download_pinned_within(
     url: &str,
     sha256: &str,
     dst: &Path,
     limits: &[&str],
 ) -> Result<(), String> {
+    if let Some(dir) = dst.parent() {
+        fs::create_dir_all(dir).map_err(|e| format!("failed to create {}: {e}", dir.display()))?;
+    }
+    let _lock = lock_download(dst)?;
     if dst.is_file() {
         if sha256_file(dst)? == sha256 {
             return Ok(());
         }
         fs::remove_file(dst).map_err(|e| format!("failed to remove {}: {e}", dst.display()))?;
-    }
-    if let Some(dir) = dst.parent() {
-        fs::create_dir_all(dir).map_err(|e| format!("failed to create {}: {e}", dir.display()))?;
     }
     let tmp = unique_tmp_path(dst);
     let mut curl = Command::new("curl");
@@ -1537,6 +1541,27 @@ fn download_pinned_within(
         let _ = fs::remove_file(&tmp);
     }
     res
+}
+
+fn download_lock_path(dst: &Path) -> PathBuf {
+    let name = dst
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("fixture");
+    dst.with_file_name(format!(".{name}.lock"))
+}
+
+fn lock_download(dst: &Path) -> Result<File, String> {
+    let path = download_lock_path(dst);
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)
+        .map_err(|e| format!("failed to open {}: {e}", path.display()))?;
+    file.lock()
+        .map_err(|e| format!("failed to lock {}: {e}", path.display()))?;
+    Ok(file)
 }
 
 fn ubuntu_base(arch: &str) -> (&'static str, &'static str) {
@@ -3096,6 +3121,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(fs::read(&dst).unwrap(), b"hello\n");
+        download_pinned_from(&[&url("missing")], sha256, &dst).unwrap();
 
         let none = dir.join("none");
         fs::write(&none, b"stale\n").unwrap();
@@ -3106,6 +3132,45 @@ mod tests {
             "{err}"
         );
         assert!(!none.exists());
+        let left: Vec<_> = fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .filter(|name| name.contains(".tmp-"))
+            .collect();
+        assert!(left.is_empty(), "{left:?}");
+    }
+
+    #[test]
+    fn a_stale_download_is_not_removed_while_another_run_holds_its_lock() {
+        let scratch = ScratchDir::new("repair");
+        let dir = scratch.0.clone();
+        let sha256 = "5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03";
+        let dst = dir.join("dst");
+        fs::write(&dst, b"stale\n").unwrap();
+
+        let held = lock_download(&dst).unwrap();
+        let (done, waiter) = std::sync::mpsc::channel();
+        let late = {
+            let (dir, dst) = (dir.clone(), dst.clone());
+            thread::spawn(move || {
+                let missing = format!("file://{}", dir.join("missing").display());
+                let _ = done.send(download_pinned_from(&[&missing], sha256, &dst));
+            })
+        };
+        assert!(
+            waiter
+                .recv_timeout(std::time::Duration::from_millis(250))
+                .is_err()
+        );
+
+        let repaired = dir.join("repaired");
+        fs::write(&repaired, b"hello\n").unwrap();
+        fs::rename(&repaired, &dst).unwrap();
+        drop(held);
+
+        waiter.recv().unwrap().unwrap();
+        late.join().unwrap();
+        assert_eq!(fs::read(&dst).unwrap(), b"hello\n");
     }
 
     #[test]
