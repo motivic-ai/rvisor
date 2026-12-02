@@ -3501,7 +3501,7 @@ fn admit_fresh_item(
             Some(pre) => pre.console(),
             None => shared.consoles.as_ref().map(|_| Console::new()),
         },
-        JobRuntime::Bare => None,
+        JobRuntime::Bare | JobRuntime::Vivid => None,
     };
     if !self_supervised && let Some(ref console) = console {
         console.attach_control(&control);

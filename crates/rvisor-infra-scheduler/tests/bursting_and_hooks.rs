@@ -269,6 +269,25 @@ fn sensitive_numa_pool_enforces_strict_bidirectional_isolation() {
 }
 
 #[test]
+fn reserved_vivid_runtime_fails_hard_feasibility_and_is_not_placed() {
+    let estimator = EqPeakHoldEstimator::default();
+    let mut worker = WorkerCapacityLedger::new(base_worker(1));
+    let mut job = on_demand_job(1_000, 1_000, 1_024, 1_024);
+    assert!(worker.check_hard_feasibility(&job, &estimator, 0).is_ok());
+    job.runtime = JobRuntime::Vivid;
+    assert_eq!(
+        worker.check_hard_feasibility(&job, &estimator, 0).err(),
+        Some(FeasibilityReject::UnsupportedRuntime(JobRuntime::Vivid))
+    );
+    assert!(
+        worker
+            .place_job(JobId::new(0, 9), job, &estimator, 0)
+            .is_err()
+    );
+    assert_eq!(worker.job_count(), 0);
+}
+
+#[test]
 fn eq_peak_hold_decay_math_and_core_ring_warm_start_across_estimator_swap() {
     // Verify fixed-capacity ring eviction.
     let mut ring: ObservationRing<u32, 3> = ObservationRing::new();

@@ -1732,7 +1732,7 @@ fn kill_supervised(
 ) -> Option<ExitStatus> {
     let grace = match runtime {
         JobRuntime::Bare if control.notify_fence_terminate() => BARE_GROUP_KILL_WAIT,
-        JobRuntime::Bare | JobRuntime::Rvisor => Duration::ZERO,
+        JobRuntime::Bare | JobRuntime::Rvisor | JobRuntime::Vivid => Duration::ZERO,
     };
     wait_child_with_grace(child, grace)
 }
