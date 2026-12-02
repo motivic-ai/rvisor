@@ -52,7 +52,11 @@ fn native_gpu_probe_self_test_passes() {
 
 #[test]
 fn native_gpu_probe_script_parses() {
-    for name in ["native_gpu_probe.sh", "native_gpu_residue.sh"] {
+    for name in [
+        "native_gpu_probe.sh",
+        "native_gpu_residue.sh",
+        "native_gpu_scrub.sh",
+    ] {
         let script = format!(
             "{}/../rvisor-warden-gpu/tools/{name}",
             env!("CARGO_MANIFEST_DIR")

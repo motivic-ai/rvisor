@@ -41,6 +41,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/prctl.h>
 #include <time.h>
 
 #define MARK 0x5ca1ab1e0ddba11dULL
@@ -189,6 +190,8 @@ static int sweep(int scrub, uint64_t *buf, double start_ms, double init_ms) {
 
 int main(int argc, char **argv) {
     double start_ms = now_ms();
+    // Whoever runs the probe may be killed while it holds the card; it then goes too.
+    prctl(PR_SET_PDEATHSIG, SIGKILL);
     const char *mode = argc > 1 ? argv[1] : "";
     int whole = strcmp(mode, "sweep") == 0 || strcmp(mode, "scrub") == 0;
     const char *end = argc > 3 ? argv[3] : "exit";
