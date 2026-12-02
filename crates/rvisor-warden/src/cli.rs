@@ -20,12 +20,14 @@ use std::path::PathBuf;
 
 use rvisor_blob::VolumeMountSpec;
 use rvisor_protocol::{
-    BlobId, JobId, MIN_SUPPORTED_PROTOCOL_VERSION, PROTOCOL_VERSION, PlacementEpoch, RECORD_VERSION,
+    BlobId, JobId, MAX_EXEC_TIMEOUT_MS, MIN_SUPPORTED_PROTOCOL_VERSION, PROTOCOL_VERSION,
+    PlacementEpoch, RECORD_VERSION,
 };
 use rvisor_warden_control::{WARDEN_BINARY_VERSION_TAG, WardenJobDir};
 use rvisor_warden_data::{DataScope, MAX_NAME_LEN};
 use rvisor_warden_gpu::sandbox::{GPU_FLAGS, GpuFlags, SandboxGpus};
 
+use crate::gpu_snapshot::GPU_RESUME_STALL_TIMEOUT_MS;
 use crate::runtime::PlatformBackend;
 use crate::tty::TtySize;
 use crate::volume::{validate_volume_mount_path, volume_mount_paths_overlap};
@@ -60,6 +62,9 @@ pub struct ControlSocketArgs {
     pub guest_cgroup: Option<PathBuf>,
     /// The GPU flags (`rvisor_warden_gpu::sandbox`); `None` for a sandbox without GPUs.
     pub gpus: Option<SandboxGpus>,
+    /// `--gpu-resume-stall-ms <n>`: the longest the GPU resume after a start from a manifest
+    /// may go without a page being brought in from the snapshot.
+    pub gpu_resume_stall_ms: u64,
     /// `--export-root <file>`: export the `RVIM` root on exit 0 and write its 66-hex `BlobId`.
     pub export_root: Option<PathBuf>,
     /// True when `export_root` is the `--job-dir` default (`<job-dir>/root-export.id`) rather
@@ -208,6 +213,7 @@ where
     let mut cwd: Option<String> = None;
     let mut volumes: Vec<VolumeMountSpec> = Vec::new();
     let mut volume_epoch: Option<u64> = None;
+    let mut gpu_resume_stall_ms: Option<u64> = None;
     let mut guest_args: Vec<OsString> = Vec::new();
     let mut saw_double_dash = false;
 
@@ -358,6 +364,20 @@ where
                     )?;
                     continue;
                 }
+                "--gpu-resume-stall-ms" => {
+                    let val = iter.next().ok_or_else(|| {
+                        "`--gpu-resume-stall-ms` requires an integer value".to_owned()
+                    })?;
+                    set_once_u64(
+                        &mut gpu_resume_stall_ms,
+                        "--gpu-resume-stall-ms",
+                        parse_u64_flag(
+                            "--gpu-resume-stall-ms",
+                            &utf8("--gpu-resume-stall-ms", val)?,
+                        )?,
+                    )?;
+                    continue;
+                }
                 flag if GPU_FLAGS.contains(&flag) => {
                     let val = iter
                         .next()
@@ -424,6 +444,15 @@ where
                 "--volume-epoch",
                 parse_u64_flag("--volume-epoch", val)?,
             )?;
+        } else if let Some(val) = arg
+            .to_str()
+            .and_then(|s| s.strip_prefix("--gpu-resume-stall-ms="))
+        {
+            set_once_u64(
+                &mut gpu_resume_stall_ms,
+                "--gpu-resume-stall-ms",
+                parse_u64_flag("--gpu-resume-stall-ms", val)?,
+            )?;
         } else if let Some((flag, val)) = arg
             .to_str()
             .and_then(|s| s.split_once('='))
@@ -454,6 +483,14 @@ where
         return Err("`--export-root` cannot be combined with `--volume`".into());
     }
 
+    if gpu_resume_stall_ms.is_some() && (image.is_some() || run_elf.is_some()) {
+        return Err("`--gpu-resume-stall-ms` is only valid in control-socket mode".into());
+    }
+    if gpu_resume_stall_ms.is_some_and(|ms| !(1..=MAX_EXEC_TIMEOUT_MS).contains(&ms)) {
+        return Err(format!(
+            "`--gpu-resume-stall-ms` must be between 1 and {MAX_EXEC_TIMEOUT_MS}"
+        ));
+    }
     let has_control_flags = job_dir.is_some()
         || control_socket.is_some()
         || blob_dir.is_some()
@@ -686,6 +723,7 @@ where
         data_namespace,
         guest_cgroup,
         gpus,
+        gpu_resume_stall_ms: gpu_resume_stall_ms.unwrap_or(GPU_RESUME_STALL_TIMEOUT_MS),
         export_root,
         export_root_from_job_dir,
         export_blob_dir,
@@ -881,6 +919,8 @@ pub fn usage_text() -> &'static str {
      --volume <volume-id>,<guest-path>[,ro] mounts a shared volume over --pager-socket (repeatable;\n\
      <guest-path> must be absolute, normalized, not /, and not under /proc, /sys, /dev, /run/rvisor)\n\
      --volume-epoch <n> sets the placement epoch for shared volumes in --image mode (default: 1)\n\
+     --gpu-resume-stall-ms <n> (control-socket mode): after a start from a manifest, the GPU resume fails\n\
+     when no page is brought in from the snapshot for this long (default: 180000)\n\
      --tty makes the guest console a terminal on the warden's stdin/stdout; its size is\n\
      --tty-size (default 24x80), or the host terminal's when stdin is one\n\
      --nic-socket: with --control-socket the warden listens on it and the worker sends the NIC;\n\
@@ -932,6 +972,7 @@ mod tests {
                 data_namespace: None,
                 guest_cgroup: None,
                 gpus: None,
+                gpu_resume_stall_ms: 180_000,
                 export_root: None,
                 export_root_from_job_dir: false,
                 export_blob_dir: None,
@@ -1451,6 +1492,34 @@ mod tests {
     }
 
     #[test]
+    fn gpu_resume_stall_ms_is_a_control_mode_flag_within_the_exec_limit() {
+        let control = |extra: &[&str]| {
+            let base = [
+                "--control-socket=/w.sock",
+                "--blob-dir=/b",
+                "--exit-journal=/j",
+            ];
+            parse_args(base.iter().chain(extra).copied())
+        };
+        for (extra, want) in [
+            (&[][..], 180_000),
+            (&["--gpu-resume-stall-ms", "500"][..], 500),
+            (&["--gpu-resume-stall-ms=3600000"][..], 3_600_000),
+        ] {
+            let WardenCommand::ControlSocket(args) = control(extra).unwrap() else {
+                panic!("expected ControlSocket");
+            };
+            assert_eq!(args.gpu_resume_stall_ms, want);
+        }
+        for bad in ["0", "3600001"] {
+            let err = control(&["--gpu-resume-stall-ms", bad]).unwrap_err();
+            assert!(err.contains("between 1 and 3600000"), "{err}");
+        }
+        let err = parse_args(["--run", "/bin/guest", "--gpu-resume-stall-ms=5"]).unwrap_err();
+        assert!(err.contains("control-socket mode"), "{err}");
+    }
+
+    #[test]
     fn parses_pager_socket_in_control_mode() {
         let cmd = parse_args([
             "--control-socket=/w.sock",
@@ -1498,6 +1567,7 @@ mod tests {
                 data_namespace: None,
                 guest_cgroup: None,
                 gpus: None,
+                gpu_resume_stall_ms: 180_000,
                 export_root: Some(PathBuf::from(
                     "/run/rvisor/jobs/0001-000000000000002a/root-export.id"
                 )),

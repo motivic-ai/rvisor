@@ -15,6 +15,7 @@ use rvisor_protocol::{MAX_EXEC_OUTPUT_BYTES, WardenExec, WardenExecResult};
 pub(crate) const EXEC_ENV_KIND: &str = "exec_env_v1";
 const DEFAULT_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 const READ_BATCH: usize = 16 * 1024;
+pub(crate) const ECANCELED: Errno = Errno(125);
 const KILL_REAP_WAIT: Duration = Duration::from_secs(2);
 
 struct ActiveExec<'a>(&'a AtomicUsize);
@@ -23,6 +24,14 @@ impl Drop for ActiveExec<'_> {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::Release);
     }
+}
+
+/// With a watch, `timeout_ms` bounds the time without `progress` changing, and `cancelled`
+/// ends the command with `-ECANCELED`. Both run on the executor's registered thread about
+/// every 100 ms: they must return at once and not wait on anything that can wait for the guest.
+pub(crate) struct ExecWatch<'a> {
+    pub progress: &'a dyn Fn() -> u64,
+    pub cancelled: &'a dyn Fn() -> bool,
 }
 
 #[derive(Clone)]
@@ -62,7 +71,15 @@ impl GuestExecutor {
     }
 
     pub(crate) fn exec(&self, req: WardenExec) -> WardenExecResult {
-        match self.execute(req) {
+        self.exec_inner(req, None)
+    }
+
+    pub(crate) fn exec_watched(&self, req: WardenExec, watch: &ExecWatch<'_>) -> WardenExecResult {
+        self.exec_inner(req, Some(watch))
+    }
+
+    fn exec_inner(&self, req: WardenExec, watch: Option<&ExecWatch<'_>>) -> WardenExecResult {
+        match self.execute(req, watch) {
             Ok(out) => out,
             Err(errno) => WardenExecResult::Failed {
                 code: -errno.raw(),
@@ -74,9 +91,14 @@ impl GuestExecutor {
         }
     }
 
-    fn execute(&self, req: WardenExec) -> Result<WardenExecResult, Errno> {
+    fn execute(
+        &self,
+        req: WardenExec,
+        watch: Option<&ExecWatch<'_>>,
+    ) -> Result<WardenExecResult, Errno> {
         req.validate().map_err(|_| Errno::EINVAL)?;
-        let deadline = Instant::now() + Duration::from_millis(req.timeout_ms);
+        let timeout = Duration::from_millis(req.timeout_ms);
+        let mut deadline = Instant::now() + timeout;
         // Acquire the teardown gate before registering a thread. Sleeping in a
         // host lock must never strand an online thread across a quiescent barrier.
         let active = match self.teardown.try_read() {
@@ -91,6 +113,36 @@ impl GuestExecutor {
         let _active_exec = ActiveExec(&self.active_execs);
         let k = self.kernel.upgrade().ok_or(Errno::ESRCH)?;
         let mut thread = self.domain.register();
+        if watch.is_some_and(|w| (w.cancelled)()) {
+            return Err(ECANCELED);
+        }
+        let mut sample = watch.map(|w| {
+            (
+                w,
+                (w.progress)(),
+                Instant::now() + Duration::from_millis(100),
+            )
+        });
+        let mut check_deadline = || {
+            let now = Instant::now();
+            if let Some((w, previous, next)) = &mut sample
+                && (now >= *next || now >= deadline)
+            {
+                if (w.cancelled)() {
+                    return Err(ECANCELED);
+                }
+                let progress = (w.progress)();
+                if *previous != progress {
+                    deadline = now + timeout;
+                }
+                *previous = progress;
+                *next = Instant::now() + Duration::from_millis(100);
+            }
+            if now >= deadline {
+                return Err(Errno::ETIMEDOUT);
+            }
+            Ok(())
+        };
         let vfs = k.vfs().ok_or(Errno::ENOSYS)?;
         let tasks = k.tasks();
         let init = tasks.init_thread_group();
@@ -211,7 +263,14 @@ impl GuestExecutor {
         }
         let mut readers_closed = false;
         let result = running.and_then(|(group, done)| {
-            let result = collect(vfs, &done, &readers, deadline, &self.exited, &mut thread);
+            let result = collect(
+                vfs,
+                &done,
+                &readers,
+                &mut check_deadline,
+                &self.exited,
+                &mut thread,
+            );
             vfs.close_all_fds(&thread, &readers);
             readers_closed = true;
             k.finish_supervised(group, result.is_err(), &thread);
@@ -309,7 +368,7 @@ fn collect(
     vfs: &Vfs,
     done: &mpsc::Receiver<TaskExit>,
     readers: &FdTable,
-    deadline: Instant,
+    check_deadline: &mut impl FnMut() -> Result<(), Errno>,
     exited: &AtomicBool,
     thread: &mut RegisteredThread,
 ) -> Result<WardenExecResult, Errno> {
@@ -320,9 +379,7 @@ fn collect(
         if exited.load(Ordering::Acquire) {
             return Err(Errno::ESRCH);
         }
-        if Instant::now() >= deadline {
-            return Err(Errno(110));
-        }
+        check_deadline()?;
         let out = drain(vfs, thread, readers, 0, &mut stdout)?;
         let err = drain(vfs, thread, readers, 1, &mut stderr)?;
         if matches!(out, ReadResult::Data) || matches!(err, ReadResult::Data) {
@@ -352,3 +409,11 @@ fn collect(
         }
     }
 }
+
+#[cfg(all(
+    test,
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[path = "exec_tests.rs"]
+mod tests;
