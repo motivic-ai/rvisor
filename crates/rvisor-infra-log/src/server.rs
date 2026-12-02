@@ -120,6 +120,15 @@ pub struct JobQueryStatus {
     pub result: Option<BlobId>,
 }
 
+impl JobQueryStatus {
+    /// The snapshot taken in the job's current incarnation. A resume starts a new incarnation,
+    /// and the snapshot it started from is not a snapshot of that one.
+    pub fn current_snapshot(&self) -> Option<Digest> {
+        self.last_snapshot
+            .filter(|_| self.last_snapshot_incarnation == self.incarnation)
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct ReadinessEntry {
     attempt: Attempt,

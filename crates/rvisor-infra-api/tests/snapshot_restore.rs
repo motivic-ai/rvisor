@@ -994,7 +994,41 @@ fn rvrp_get_and_list_tell_a_stopped_job_from_an_exited_one() {
         )
         .expect("resume");
     let rec = both(paused);
-    assert_eq!((rec.state, rec.exit_count), (SandboxState::Pending, 0));
+    assert_eq!(
+        (rec.state, rec.exit_count, rec.last_snapshot),
+        (SandboxState::Pending, 0, [0; 32])
+    );
+}
+
+/// Issue #2136: a resume starts a new incarnation, and the snapshot it started from is not a
+/// snapshot of that one. The first answer, a retry of the same request and a read agree.
+#[test]
+fn a_resumed_sandbox_shows_no_last_snapshot_in_the_answer_its_retry_or_a_read() {
+    let stack = Stack::start();
+    let job = stack.create_running(r#"{"request_id":"00000000000000000000000000000031"}"#);
+    let path = format!("/v1/sandboxes/{job}");
+    let (status, body) = stack.post(&format!("{path}/snapshot"), r#"{"mode":"stop"}"#);
+    assert_eq!(status, 200, "{body}");
+    let (_, stopped) = stack.get(&path);
+    let field = format!(r#""last_snapshot":"{}""#, manifest_hex());
+    assert!(stopped.contains(&field), "{stopped}");
+
+    let resume = resume_body(job, "00000000000000000000000000000032");
+    let (status, first) = stack.post("/v1/sandboxes", &resume);
+    assert_eq!(status, 201, "{first}");
+    let (status, retry) = stack.post("/v1/sandboxes", &resume);
+    assert_eq!(status, 200, "{retry}");
+    let (status, read) = stack.get(&path);
+    assert_eq!(status, 200, "{read}");
+    for answer in [&first, &retry, &read] {
+        assert!(!answer.contains("last_snapshot"), "{answer}");
+    }
+
+    // The log still holds the digest, as the snapshot of the incarnation before.
+    let q = stack.log.query_job(job);
+    assert_eq!(q.last_snapshot, Some(MANIFEST));
+    assert_ne!(q.last_snapshot_incarnation, q.incarnation);
+    assert_eq!(q.current_snapshot(), None);
 }
 
 fn restore_body(mode: &str, manifest: &[u8; 32], request_id: u8, extra: &str) -> String {
