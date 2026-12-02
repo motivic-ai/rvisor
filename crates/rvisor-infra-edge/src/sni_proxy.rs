@@ -765,7 +765,6 @@ impl ConsistentHashRing {
 pub struct SniTarget {
     pub job_id: JobId,
     pub backend_addr: SocketAddr,
-    pub network_id: u64,
 }
 
 /// Pluggable directory mapping lowercase SNI hostname -> internal sandbox ingress endpoint.

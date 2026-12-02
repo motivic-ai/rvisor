@@ -242,7 +242,6 @@ fn burst_during_cold_start_reports_doubling_demand_and_serves_all() {
         let pool = Arc::new(ServicePool::new(
             "svc-burst".into(),
             1,
-            1,
             BalancingPolicy::LeastInFlight,
             true,
         ));
@@ -325,7 +324,6 @@ fn cold_start_timeout_returns_503_and_counts_held_timed_out() {
         let pool = Arc::new(ServicePool::new(
             "svc-timeout".into(),
             1,
-            1,
             BalancingPolicy::LeastInFlight,
             true,
         ));
@@ -387,7 +385,6 @@ fn second_episode_after_replica_drain_starts_fresh_at_queued_one() {
         let replica = SimpleReplica::spawn(3).await.expect("spawn replica");
         let pool = Arc::new(ServicePool::new(
             "svc-ep2".into(),
-            1,
             1,
             BalancingPolicy::LeastInFlight,
             true,
@@ -510,7 +507,6 @@ fn demand_update_failure_is_not_fatal_to_held_burst() {
         let pool = Arc::new(ServicePool::new(
             "svc-update-err".into(),
             1,
-            1,
             BalancingPolicy::LeastInFlight,
             true,
         ));
@@ -594,7 +590,6 @@ fn hold_limit_and_initial_wake_failure_update_outcome_counters() {
         let pool_cap = Arc::new(ServicePool::new(
             "svc-cap".into(),
             1,
-            1,
             BalancingPolicy::LeastInFlight,
             true,
         ));
@@ -667,7 +662,6 @@ fn hold_limit_and_initial_wake_failure_update_outcome_counters() {
         let pool_fail = Arc::new(ServicePool::new(
             "svc-wake-fail".into(),
             1,
-            1,
             BalancingPolicy::LeastInFlight,
             true,
         ));
@@ -718,7 +712,6 @@ fn cancelled_h2_stream_during_hold_counts_held_abandoned() {
     run_async(async {
         let pool = Arc::new(ServicePool::new(
             "svc-abandon".into(),
-            1,
             1,
             BalancingPolicy::LeastInFlight,
             true,
@@ -815,7 +808,6 @@ fn per_service_hold_timeout_fires_before_edge_default() {
         let pool = Arc::new(ServicePool::new(
             "svc-pool-timeout".into(),
             1,
-            1,
             BalancingPolicy::LeastInFlight,
             true,
         ));
@@ -887,7 +879,6 @@ fn per_service_max_held_refuses_second_request_below_edge_default() {
         let pool = Arc::new(ServicePool::new(
             "svc-pool-cap".into(),
             1,
-            1,
             BalancingPolicy::LeastInFlight,
             true,
         ));
@@ -958,7 +949,6 @@ fn per_service_hold_timeout_clamped_to_max_cold_start_timeout() {
         let pool = Arc::new(ServicePool::new(
             "svc-pool-clamp".into(),
             1,
-            1,
             BalancingPolicy::LeastInFlight,
             true,
         ));
@@ -1027,7 +1017,6 @@ fn clearing_hold_settings_restores_edge_defaults() {
         let replica = SimpleReplica::spawn(10).await.expect("spawn replica");
         let pool = Arc::new(ServicePool::new(
             "svc-pool-clear".into(),
-            1,
             1,
             BalancingPolicy::LeastInFlight,
             true,
@@ -1259,7 +1248,6 @@ impl MockHoldApi {
                                             "kind": "replica_pool",
                                             "service_id": "{}",
                                             "tenant_id": {},
-                                            "network_id": 1,
                                             "balancing_policy": "least_in_flight",
                                             "scale_from_zero": true,
                                             "drain_timeout_ms": 5000,
@@ -1416,7 +1404,6 @@ fn service_router_enforces_api_directory_hold_settings_on_first_cold_requests() 
         let pool_a = Arc::new(ServicePool::new(
             "svc-cli-cap".into(),
             7,
-            0,
             BalancingPolicy::LeastInFlight,
             true,
         ));
@@ -1545,7 +1532,6 @@ fn service_router_enforces_api_directory_hold_settings_on_first_cold_requests() 
         let pool_b = Arc::new(ServicePool::new(
             "svc-cli-timeout".into(),
             8,
-            0,
             BalancingPolicy::LeastInFlight,
             true,
         ));

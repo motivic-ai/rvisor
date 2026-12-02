@@ -87,6 +87,7 @@ fn cold_boot_create_req(
         environment_id: 0,
         mesh_ids: [0; 4],
         attribution_id: [0; 16],
+        origin_request_id: [0; 16],
     }
 }
 
@@ -988,6 +989,7 @@ fn image_build_create_req(spec_id: Option<BlobId>, req_seq: u64, now_ms: u64) ->
         environment_id: 0,
         mesh_ids: [0; 4],
         attribution_id: [0; 16],
+        origin_request_id: [0; 16],
     }
 }
 
@@ -1019,6 +1021,7 @@ fn image_build_resume_req(job_id: JobId, req_seq: u64, now_ms: u64) -> JobCreate
         environment_id: 0,
         mesh_ids: [0; 4],
         attribution_id: [0; 16],
+        origin_request_id: [0; 16],
     }
 }
 
