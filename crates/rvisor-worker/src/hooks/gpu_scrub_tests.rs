@@ -3,10 +3,22 @@
 use super::*;
 use rvisor_warden_gpu::scrub::DirtyReason;
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
+
 use std::sync::atomic::AtomicU64;
 
 const BOUND: Duration = Duration::from_secs(4);
+
+fn write_script(path: &Path, body: &str) {
+    assert!(
+        Command::new("sh")
+            .args(["-c", r#"printf %s "$1" > "$0" && chmod 755 "$0""#])
+            .arg(path)
+            .arg(body)
+            .status()
+            .unwrap()
+            .success()
+    );
+}
 
 struct Fixture(PathBuf);
 
@@ -20,8 +32,8 @@ impl Fixture {
         ));
         fs::create_dir(&dir).unwrap();
         let fixture = Self(dir);
-        fs::write(
-            fixture.0.join("body"),
+        write_script(
+            &fixture.0.join("body"),
             r#"
 cd "${0%/*}" || exit 1
 test "$#" = 1 && ! read -r unused || exit 2
@@ -42,15 +54,11 @@ if test -e fail || test -e "fail-$1"; then
 fi
 echo clean
 "#,
-        )
-        .unwrap();
-        let wrapper = fixture.0.join("scrub");
-        fs::write(
-            &wrapper,
+        );
+        write_script(
+            &fixture.0.join("scrub"),
             "#!/bin/sh\nexec /bin/sh \"${0%/*}/body\" \"$@\"\n",
-        )
-        .unwrap();
-        fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+        );
         fixture
     }
 
@@ -62,6 +70,12 @@ echo clean
     ) -> (Arc<PersistedGpuScrubAdapter>, ScrubThread) {
         let stop = Arc::new(AtomicBool::new(false));
         let command = CommandGpuScrubber {
+            worker_binary: std::env::current_exe()
+                .unwrap()
+                .ancestors()
+                .map(|dir| dir.join("rvisor-worker"))
+                .find(|exe| exe.is_file())
+                .expect("built worker bundle"),
             command: self.0.join("scrub"),
             timeout,
             stop: stop.clone(),
@@ -76,7 +90,7 @@ echo clean
             )
             .unwrap(),
         );
-        let worker = adapter.start_scrubbing(stop, HashSet::new()).unwrap();
+        let worker = adapter.start_scrubbing(stop).unwrap();
         (adapter, worker)
     }
 
@@ -292,7 +306,7 @@ fn shutdown_reaps_inflight_scrub_and_leaves_dirty() {
 #[test]
 fn signal_and_spawn_errors_keep_slot_dirty() {
     let f = Fixture::new();
-    fs::write(f.0.join("body"), "echo signal-detail >&2\nkill -TERM $$\n").unwrap();
+    write_script(&f.0.join("body"), "echo signal-detail >&2\nkill -TERM $$\n");
     let (a, worker) = f.open(&[card(1)], "boot", BOUND);
     until("death by signal", || {
         failure(&a, &card(1)).is_some_and(|m| m.contains("signal") && m.ends_with("signal-detail"))
@@ -303,7 +317,139 @@ fn signal_and_spawn_errors_keep_slot_dirty() {
     let (a, _worker) = f.open(&[card(1)], "boot", BOUND);
     until("spawn error", || {
         failure(&a, &card(1))
-            .is_some_and(|m| m.contains("No such file") && m.contains("unavailable"))
+            .is_some_and(|m| m.contains("No such file") && m.contains("exit status: 1"))
     });
+    assert_eq!(a.clean_slot_count(), 0);
+}
+
+#[test]
+fn release_store_error_wakes_scrub_after_store_recovers() {
+    let f = Fixture::new();
+    let slots = [card(1), card(2)];
+    let (a, _thread) = f.open(&slots, "boot", BOUND);
+    until("both marks", || a.clean_slot_count() == 2);
+    let job = JobId::new(1, 1);
+    let other = JobId::new(1, 2);
+    a.assign_slots(job, &slots[..1]).unwrap();
+    a.assign_slots(other, &slots[1..]).unwrap();
+    fs::write(f.0.join("block"), "").unwrap();
+    a.on_job_cleanup(other, GpuCleanupReason::SandboxExited);
+    until("other card is scrubbing", || f.calls().len() == 3);
+    let mark = f.0.join("marks").join(slots[0].stable_filename());
+    fs::create_dir(&mark).unwrap();
+    let report = a.on_job_cleanup(job, GpuCleanupReason::SandboxExited);
+    fs::remove_dir(mark).unwrap();
+    fs::remove_file(f.0.join("block")).unwrap();
+    until("released card scrubbed after store recovered", || {
+        a.clean_slot_count() == 2
+    });
+    assert_eq!(report.slots_marked_dirty, 1);
+    assert_eq!(a.acquire_clean_slots(job, 1).unwrap(), slots[..1]);
+}
+
+#[test]
+fn acquisition_rollback_wakes_scrub() {
+    let f = Fixture::new();
+    let slots = [card(1), card(2)];
+    let (a, _thread) = f.open(&slots, "boot", BOUND);
+    until("both marks", || a.clean_slot_count() == 2);
+    let mark = f.0.join("marks").join(slots[1].stable_filename());
+    fs::remove_file(&mark).unwrap();
+    fs::create_dir(&mark).unwrap();
+    assert!(a.acquire_clean_slots(JobId::new(1, 1), 2).is_err());
+    until("rolled back card rescrubbed", || {
+        f.calls().len() == 3 && a.clean_slot_count() == 2
+    });
+    assert_eq!(f.calls().last().unwrap(), &slots[0].uuid.to_string());
+}
+
+#[test]
+fn recovery_holds_direct_scrub_until_verified_cleanup() {
+    use rvisor_warden_gpu::scrub::{MockGpuHealthChecker, MockGpuScrubber};
+    let f = Fixture::new();
+    let slot = card(1);
+    let a = Arc::new(
+        PersistedGpuScrubAdapter::open(
+            [slot],
+            "boot",
+            f.0.join("marks"),
+            Box::new(MockGpuScrubber::new()),
+            Box::new(MockGpuHealthChecker::new()),
+        )
+        .unwrap(),
+    );
+    let job = JobId::new(1, 1);
+    a.recover(Ok(HashSet::from([job])));
+    assert!(a.dirty_slots().is_empty());
+    assert!(a.scrub_slot(&slot).is_err());
+    #[derive(Debug)]
+    struct Cleaner(Mutex<VecDeque<Result<bool, String>>>);
+    impl GpuBrokerCleaner for Cleaner {
+        fn cleanup_job_broker(&self, _: JobId) -> Result<bool, String> {
+            self.0.lock().unwrap().pop_front().unwrap()
+        }
+    }
+    let hook = GpuCleanupHook::with_persisted_adapter(
+        a.clone(),
+        Some(Arc::new(Cleaner(Mutex::new(VecDeque::from([
+            Err("kill failed".into()),
+            Ok(false),
+            Ok(true),
+            Err("remove failed".into()),
+            Ok(false),
+            Ok(true),
+        ]))))),
+    );
+    for _ in 0..2 {
+        hook.on_job_cleanup(job, GpuCleanupReason::SandboxExited);
+        assert!(a.scrub_slot(&slot).is_err());
+    }
+    hook.on_job_cleanup(job, GpuCleanupReason::SandboxExited);
+    assert!(a.scrub_slot(&slot).unwrap().is_clean());
+    a.assign_slots(job, &[slot]).unwrap();
+    for expected in [0, 0, 1] {
+        let report = hook.on_job_cleanup(job, GpuCleanupReason::SandboxExited);
+        assert_eq!(report.slots_marked_dirty, expected);
+        if expected == 0 {
+            assert!(
+                matches!(a.slot_state(&slot), Some(GpuLeaseState::Assigned { job_id, .. }) if job_id == job)
+            );
+        }
+    }
+    assert!(a.scrub_slot(&slot).unwrap().is_clean());
+    a.recover(Err(io::Error::other("record scan failed")));
+    assert_eq!(a.clean_slot_count(), 0);
+    assert!(a.acquire_clean_slots(job, 1).is_err());
+    hook.adapter
+        .on_job_cleanup(job, GpuCleanupReason::SandboxExited);
+    assert!(a.assign_slots(job, &[slot]).is_err());
+}
+
+#[test]
+fn mark_directory_error_holds_even_after_directory_is_repaired() {
+    use rvisor_warden_gpu::scrub::{MockGpuHealthChecker, MockGpuScrubber};
+    let f = Fixture::new();
+    let dir = f.0.join("marks");
+    let slots = [card(1), card(2)];
+    let open = || {
+        PersistedGpuScrubAdapter::open_for_worker(
+            slots.to_vec(),
+            dir.clone(),
+            true,
+            Box::new(MockGpuScrubber::new()),
+            Box::new(MockGpuHealthChecker::new()),
+        )
+    };
+    let a = open();
+    assert!(a.scrub_slot(&slots[0]).unwrap().is_clean());
+    let bad = dir.join("unremovable.clean");
+    fs::create_dir(&bad).unwrap();
+    let a = open();
+    fs::remove_dir(&bad).unwrap();
+    for slot in slots {
+        assert!(a.slot_state(&slot).unwrap().is_dirty());
+        assert!(a.scrub_slot(&slot).is_err());
+    }
+    assert!(a.dirty_slots().is_empty());
     assert_eq!(a.clean_slot_count(), 0);
 }

@@ -235,8 +235,15 @@ fn write_file(path: &Path, contents: &str) {
 
 fn write_fake_broker_script(dir: &Path, name: &str, body: &str) -> PathBuf {
     let path = dir.join(name);
-    fs::write(&path, body).expect("write script");
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("chmod script");
+    assert!(
+        Command::new("sh")
+            .args(["-c", r#"printf %s "$1" > "$0" && chmod 755 "$0""#])
+            .arg(&path)
+            .arg(body)
+            .status()
+            .unwrap()
+            .success()
+    );
     path
 }
 
@@ -430,7 +437,7 @@ fn nvidia_and_mig_allowlist_spawn_ready_warden_flags_and_cleanup() {
             "#!/bin/sh\n\
              printf '%s\\n' \"$@\" > \"{}\"\n\
              echo \"READY socket=test arena_base=0x300000000000 arena_size=16777216\"\n\
-             sleep 30\n",
+             exec sleep 30\n",
             args_log.display()
         ),
     );
@@ -559,44 +566,27 @@ fn nvidia_and_mig_allowlist_spawn_ready_warden_flags_and_cleanup() {
 }
 
 #[test]
-fn wsl2_dxg_fallback_builds_exact_misc_device_rule() {
+fn nvidia_lease_cannot_use_a_dxg_backend() {
     let tmp = TempDir::new("rvisor-gpu-broker-dxg");
     let sysfs = tmp.path().join("sysfs");
-    // No `/proc/driver/nvidia/version`, only `/proc/misc` with `dxg`.
-    write_file(&sysfs.join("proc/misc"), "122 dxg\n235 autofs\n");
-    let (uid, gid) = non_root_uid_gid();
-    let fake_broker = write_fake_broker_script(
-        tmp.path(),
-        "fake-dxg-broker.sh",
-        "#!/bin/sh\necho READY\nsleep 30\n",
-    );
-
+    let (slot, _) = setup_mock_nvidia_sysfs(&sysfs, false);
+    fs::remove_file(sysfs.join("proc/driver/nvidia/version")).unwrap();
+    write_file(&sysfs.join("proc/misc"), "122 dxg\n");
     let factory = Arc::new(MockCgroupFactory::new());
     let mut cfg = GpuBrokerConfig::new(
-        tmp.path().join("cgroup"),
+        tmp.path().join("cg"),
         tmp.path().join("state"),
-        &fake_broker,
-        uid,
-        gid,
+        "/bin/false",
+        1,
+        1,
     );
     cfg.sysfs_root = sysfs;
-
-    let mgr = Arc::new(GpuBrokerManager::with_cgroup_factory(cfg, factory));
-    let mut guard = BrokerCleanupGuard::new(Arc::clone(&mgr));
-    let job_id = JobId::new(4, 7);
-    guard.track(job_id);
-
-    let dxg_slot = GpuSlotKey::whole_gpu(0, GpuUuid::from_bytes([0xDD; 16]));
-    let handle = mgr
-        .prepare_and_spawn(job_id, &[dxg_slot])
-        .expect("dxg fallback should succeed");
-    assert_eq!(
-        handle.device_rules,
-        vec![DeviceRule::char(10, 122, ACCESS_READ | ACCESS_WRITE)]
-    );
-    assert!(handle.warden_flags.nvidia_driver.is_none());
-    assert!(handle.warden_flags.nvidia_gpus.is_empty());
-    assert_eq!(handle.warden_flags.broker_socket, handle.socket_path);
+    let mgr = GpuBrokerManager::with_cgroup_factory(cfg, factory.clone());
+    let err = mgr
+        .prepare_and_spawn(JobId::new(4, 7), &[slot])
+        .unwrap_err();
+    assert!(err.to_string().contains("DXG"), "{err}");
+    assert!(factory.ops().is_empty());
 }
 
 #[test]
@@ -649,7 +639,7 @@ fn restart_orphan_reconciliation_cleans_orphans_and_preserves_reattached() {
     let fake_broker = write_fake_broker_script(
         tmp.path(),
         "fake-orphan-broker.sh",
-        "#!/bin/sh\necho READY\nsleep 30\n",
+        "#!/bin/sh\necho READY\nexec sleep 30\n",
     );
 
     let state_dir = tmp.path().join("state");
@@ -684,12 +674,10 @@ fn restart_orphan_reconciliation_cleans_orphans_and_preserves_reattached() {
     let mut reattached = HashSet::new();
     reattached.insert(keep_job);
 
-    let outcomes = mgr2.reconcile_orphaned_brokers(&reattached);
-    assert_eq!(outcomes.len(), 2);
-    assert_eq!(outcomes[0].job_id, orphan_a);
-    assert!(outcomes[0].error.is_none());
-    assert_eq!(outcomes[1].job_id, orphan_b);
-    assert!(outcomes[1].error.is_none());
+    assert_eq!(
+        mgr2.reconcile_orphaned_brokers(&reattached).unwrap(),
+        reattached
+    );
 
     // Orphan records and sockets are gone; reattached job record and socket remain.
     assert!(mgr2.load_record(orphan_a).unwrap().is_none());
@@ -796,7 +784,7 @@ fn gpu_cleanup_hook_persisted_tears_down_confined_broker_and_marks_slot_dirty() 
     let fake_broker = write_fake_broker_script(
         tmp.path(),
         "fake-hook-broker.sh",
-        "#!/bin/sh\necho READY\nsleep 30\n",
+        "#!/bin/sh\necho READY\nexec sleep 30\n",
     );
 
     let factory = Arc::new(MockCgroupFactory::new());
@@ -861,4 +849,79 @@ fn resolve_nvidia_driver_profile_maps_exact_unqualified_and_branch_versions() {
     );
     assert!(resolve_nvidia_driver_profile("470.199.02").is_err());
     assert!(resolve_nvidia_driver_profile("not-a-version").is_err());
+}
+
+#[test]
+fn gpu_scrub_recovery_accounts_for_cgroups_without_records_and_rejects_bad_records() {
+    let tmp = TempDir::new("gpu-recovery");
+    let group = tmp.path().join("cg");
+    let state = tmp.path().join("state");
+    let cfg = GpuBrokerConfig::new(&group, &state, "/bin/false", 1, 1);
+    let factory = Arc::new(MockCgroupFactory::new());
+    let mgr = GpuBrokerManager::with_cgroup_factory(cfg, factory.clone());
+    let live = JobId::new(1, 1);
+    let kept = group.join("gpuio-1-1");
+    let orphan = group.join("gpuio-2-3");
+    let unrelated = group.join("unrelated");
+    let jobs = HashSet::from([live, JobId::new(1, 9)]);
+    assert!(mgr.reconcile_orphaned_brokers(&jobs).is_err());
+    for path in [&kept, &orphan, &unrelated, &state] {
+        fs::create_dir_all(path).unwrap();
+    }
+    assert_eq!(
+        mgr.reconcile_orphaned_brokers(&jobs).unwrap(),
+        HashSet::from([live])
+    );
+    assert!(kept.is_dir() && unrelated.is_dir());
+    assert!(!orphan.exists());
+    assert!(factory.ops().contains(&MockCgroupOp::Kill(orphan)));
+    let record = state.join("broker-1-1.state");
+    fs::write(&record, "invalid record").unwrap();
+    assert_eq!(
+        mgr.load_record(live).unwrap_err().kind(),
+        io::ErrorKind::InvalidData
+    );
+    assert!(mgr.reconcile_orphaned_brokers(&jobs).is_err());
+    fs::remove_file(&record).unwrap();
+    fs::create_dir(&record).unwrap();
+    assert!(mgr.reconcile_orphaned_brokers(&jobs).is_err());
+    fs::remove_dir(record).unwrap();
+    assert!(mgr.cleanup_job(live).unwrap());
+    assert!(!kept.exists());
+}
+
+#[test]
+fn gpu_scrub_record_read_failure_keeps_child_tracked() {
+    let tmp = TempDir::new("gpu-record-child");
+    let sysfs = tmp.path().join("sysfs");
+    let (slot, _) = setup_mock_nvidia_sysfs(&sysfs, false);
+    let broker = write_fake_broker_script(
+        tmp.path(),
+        "broker",
+        "#!/bin/sh\necho READY\nexec sleep 60\n",
+    );
+    let (uid, gid) = non_root_uid_gid();
+    let state = tmp.path().join("state");
+    let mut cfg = GpuBrokerConfig::new(tmp.path().join("cg"), &state, broker, uid, gid);
+    cfg.sysfs_root = sysfs;
+    let mgr = Arc::new(GpuBrokerManager::with_cgroup_factory(
+        cfg,
+        Arc::new(MockCgroupFactory::new()),
+    ));
+    let mut guard = BrokerCleanupGuard::new(mgr.clone());
+    let job = JobId::new(1, 1);
+    guard.track(job);
+    let handle = mgr.prepare_and_spawn(job, &[slot]).unwrap();
+    let record = state.join("broker-1-1.state");
+    let backup = state.join("saved");
+    fs::rename(&record, &backup).unwrap();
+    fs::create_dir(&record).unwrap();
+    let result = mgr.cleanup_job(job);
+    fs::remove_dir(&record).unwrap();
+    fs::rename(backup, &record).unwrap();
+    assert!(result.is_err());
+    assert!(mgr.cleanup_job(job).unwrap());
+    assert!(!handle.cgroup_path.exists());
+    #[cfg(target_os = "linux")]
+    assert!(!Path::new(&format!("/proc/{}", handle.pid)).exists());
 }

@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use rvisor_protocol::{
     AdmitDecision, Attempt, BlobClass, BlobId, BlobTag, CONSOLE_PROTOCOL_VERSION, CancelRequest,
@@ -46,10 +46,10 @@ use crate::exposure::{
 };
 use crate::gpu_broker::{GpuBrokerConfig, GpuBrokerManager};
 use crate::hooks::{
-    CommandGpuScrubber, DefaultGpuCleanupAdapter, DefaultHostGpuHealthChecker,
-    DefaultHostGpuScrubber, GpuBrokerCleaner, GpuCleanupHook, GpuCleanupReason, JobLifecycleHook,
-    JobSpawnContext, PersistedGpuScrubAdapter, ReadOnlyLocalDirSpecValidator, SnapshotCommitEvent,
-    SnapshotCommittedHook, SpecValidatorHook, TlsSignerHook, WorkerHooks,
+    CommandGpuScrubber, DefaultHostGpuHealthChecker, DefaultHostGpuScrubber, GpuCleanupHook,
+    GpuCleanupReason, JobLifecycleHook, JobSpawnContext, PersistedGpuScrubAdapter,
+    ReadOnlyLocalDirSpecValidator, SnapshotCommitEvent, SnapshotCommittedHook, SpecValidatorHook,
+    TlsSignerHook, WorkerHooks,
 };
 use crate::imds::{ImdsClient, ImdsConfig, ImdsEndpoint, RebalanceNotice, ReclaimNotice};
 use crate::job_series::{JobSeriesStore, SeriesRead};
@@ -1963,7 +1963,12 @@ fn raise_nofile_soft_limit_to_hard() {
 fn raise_nofile_soft_limit_to_hard() {}
 
 /// Run the `rvisor-worker` daemon until the control-plane connection closes.
-pub fn run(mut config: WorkerConfig) -> io::Result<()> {
+pub fn run(config: WorkerConfig) -> io::Result<()> {
+    run_with_worker_binary(config, env::current_exe()?)
+}
+
+/// Run from an embedding process with an explicit worker bundle for exec personalities.
+pub fn run_with_worker_binary(mut config: WorkerConfig, worker_binary: PathBuf) -> io::Result<()> {
     config
         .validate_gpu_broker()
         .map_err(|e| io::Error::new(ErrorKind::InvalidInput, e))?;
@@ -2438,8 +2443,7 @@ pub fn run(mut config: WorkerConfig) -> io::Result<()> {
             );
             None
         } else {
-            let broker_binary =
-                env::current_exe().unwrap_or_else(|_| PathBuf::from("rvisor-worker"));
+            let broker_binary = worker_binary.clone();
             let mut broker_cfg = GpuBrokerConfig::new(
                 cgroup_parent,
                 journal.dir().join("gpu-brokers"),
@@ -2454,130 +2458,40 @@ pub fn run(mut config: WorkerConfig) -> io::Result<()> {
         None
     };
 
-    let mut unresolved_brokers = HashSet::new();
-    if let Some(ref broker_mgr) = gpu_broker {
-        let reattached_job_ids: HashSet<JobId> =
-            reattached_wardens.iter().map(|r| r.record.job_id).collect();
-        let orphan_outcomes = broker_mgr.reconcile_orphaned_brokers(&reattached_job_ids);
-        if config.gpu_scrub_command.is_some() && config.gpu_scrub_adapter.is_none() {
-            // Restart records have job IDs but no slot keys. A missing clean mark
-            // may belong to a surviving broker until its job has been cleaned up.
-            for id in reattached_job_ids {
-                if broker_mgr.load_record(id)?.is_some() {
-                    unresolved_brokers.insert(id);
-                }
+    let reattached_jobs = reattached_wardens.iter().map(|r| r.record.job_id).collect();
+    let recovery = gpu_broker.as_ref().map_or_else(
+        || Ok(HashSet::new()),
+        |manager| manager.reconcile_orphaned_brokers(&reattached_jobs),
+    );
+    if let Ok(jobs) = &recovery {
+        for id in jobs {
+            if let Some(job) = worker_state.sandboxes.get_mut(id) {
+                job.has_gpu = true;
             }
-            unresolved_brokers.extend(
-                orphan_outcomes
-                    .iter()
-                    .filter(|o| o.error.is_some())
-                    .map(|o| o.job_id),
-            );
-        }
-        if !orphan_outcomes.is_empty() {
-            eprintln!(
-                "rvisor-worker: reconciled {} orphaned gpuio broker(s) on startup",
-                orphan_outcomes.len()
-            );
         }
     }
-
-    let broker_cleaner: Option<Arc<dyn GpuBrokerCleaner>> = gpu_broker
-        .as_ref()
-        .map(|mgr| Arc::clone(mgr) as Arc<dyn GpuBrokerCleaner>);
-
-    let mut scrub_thread = None;
-    let gpu_cleanup = if let Some(adapter) = config.gpu_scrub_adapter.take() {
-        let hook = GpuCleanupHook::new(adapter);
-        if let Some(cleaner) = broker_cleaner {
-            hook.with_broker_cleaner(cleaner)
-        } else {
-            hook
-        }
-    } else if probe.gpu_count > 0 || gpu_broker.is_some() {
-        let sysfs_root = gpu_broker
-            .as_ref()
-            .map_or_else(|| PathBuf::from("/"), |m| m.config().sysfs_root.clone());
-        let slots = rvisor_warden_gpu::inventory::host_gpu_inventory(&sysfs_root)
-            .ok()
-            .and_then(|inv| inv.nvidia)
-            .map(|nv| nv.assignable_slots())
-            .unwrap_or_default();
-        if !slots.is_empty() {
-            let mark_dir = journal.dir().join("gpu-clean-marks");
-            let mut boot_id = PersistedGpuScrubAdapter::host_boot_id();
-            if config.gpu_scrub_command.is_some() {
-                // The worker cannot know who used a card while it was not running, so a
-                // mark written by an earlier worker process matches nothing.
-                let started = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .map_or(0, |d| d.as_nanos());
-                boot_id = format!("{boot_id} worker {} {started}", std::process::id());
-            }
-            let stop = Arc::new(AtomicBool::new(false));
-            let persisted = |scrubber, health| {
-                GpuCleanupHook::persisted(
-                    slots,
-                    boot_id,
-                    mark_dir,
-                    scrubber,
-                    health,
-                    broker_cleaner.clone(),
-                )
-            };
-            let configured = config.gpu_scrub_command.is_some();
-            let adapter = match config.gpu_scrub_command {
-                Some(command) => {
-                    let cmd = CommandGpuScrubber {
-                        command,
-                        timeout: Duration::from_millis(config.gpu_scrub_timeout_ms),
-                        stop: stop.clone(),
-                    };
-                    persisted(Box::new(cmd.clone()), Box::new(cmd))
-                }
-                None => persisted(
-                    Box::new(DefaultHostGpuScrubber),
-                    Box::new(DefaultHostGpuHealthChecker),
-                ),
-            };
-            match adapter {
-                Ok((hook, adapter)) => {
-                    if configured {
-                        scrub_thread = Some(adapter.start_scrubbing(stop, unresolved_brokers)?);
-                    }
-                    hook
-                }
-                Err(err) => {
-                    eprintln!(
-                        "rvisor-worker: failed to open persisted GPU clean-mark store ({err}); \
-                         falling back to in-memory scrub adapter"
-                    );
-                    let hook = GpuCleanupHook::new(Arc::new(
-                        DefaultGpuCleanupAdapter::with_dirty_inventory(probe.gpu_count),
-                    ));
-                    if let Some(cleaner) = broker_cleaner {
-                        hook.with_broker_cleaner(cleaner)
-                    } else {
-                        hook
-                    }
-                }
-            }
-        } else {
-            let count = if config.gpu_scrub_command.is_some() {
-                0
-            } else {
-                probe.gpu_count
-            };
-            let hook = GpuCleanupHook::default_for_gpu_count(count);
-            if let Some(cleaner) = broker_cleaner {
-                hook.with_broker_cleaner(cleaner)
-            } else {
-                hook
-            }
-        }
+    let (mut gpu_cleanup, scrub_thread) = if let Some(adapter) = config.gpu_scrub_adapter.take() {
+        let mut hook = GpuCleanupHook::new(adapter);
+        hook.recover_injected(recovery);
+        (hook, None)
     } else {
-        GpuCleanupHook::default_for_gpu_count(probe.gpu_count)
+        let command = config.gpu_scrub_command.map(|command| CommandGpuScrubber {
+            worker_binary,
+            command,
+            timeout: Duration::from_millis(config.gpu_scrub_timeout_ms),
+            stop: Arc::new(AtomicBool::new(false)),
+        });
+        open_host_gpu_cleanup(
+            probe.gpu_count,
+            gpu_broker.as_ref().map(|m| m.config().sysfs_root.as_path()),
+            journal.dir().join("gpu-clean-marks"),
+            command,
+            recovery,
+        )?
     };
+    if let Some(manager) = &gpu_broker {
+        gpu_cleanup = gpu_cleanup.with_broker_cleaner(manager.clone());
+    }
 
     let hooks = WorkerHooks {
         tls_signer: Arc::new(TlsSignerHook::default()),
@@ -2779,12 +2693,52 @@ pub fn run(mut config: WorkerConfig) -> io::Result<()> {
     loop_result
 }
 
+fn open_host_gpu_cleanup(
+    gpu_count: u16,
+    broker_root: Option<&Path>,
+    mark_dir: PathBuf,
+    command: Option<CommandGpuScrubber>,
+    recovery: io::Result<HashSet<JobId>>,
+) -> io::Result<(GpuCleanupHook, Option<crate::hooks::ScrubThread>)> {
+    if gpu_count == 0 && broker_root.is_none() {
+        return Ok((GpuCleanupHook::default_for_gpu_count(0), None));
+    }
+    let slots =
+        rvisor_warden_gpu::inventory::host_gpu_inventory(broker_root.unwrap_or(Path::new("/")))
+            .ok()
+            .and_then(|inv| inv.nvidia)
+            .map(|nv| nv.assignable_slots())
+            .unwrap_or_default();
+    let stop = command.as_ref().map(|cmd| cmd.stop.clone());
+    let adapter = Arc::new(match command {
+        Some(cmd) => PersistedGpuScrubAdapter::open_for_worker(
+            slots,
+            mark_dir,
+            true,
+            Box::new(cmd.clone()),
+            Box::new(cmd),
+        ),
+        None => PersistedGpuScrubAdapter::open_for_worker(
+            slots,
+            mark_dir,
+            false,
+            Box::new(DefaultHostGpuScrubber),
+            Box::new(DefaultHostGpuHealthChecker),
+        ),
+    });
+    adapter.recover(recovery);
+    let thread = stop.map(|stop| adapter.start_scrubbing(stop)).transpose()?;
+    Ok((
+        GpuCleanupHook::with_persisted_adapter(adapter, None),
+        thread,
+    ))
+}
+
 fn signal_shutdown(
     shared: &WorkerShared,
     cp_writer: &FrameWriter,
     scrub_thread: Option<crate::hooks::ScrubThread>,
 ) {
-    drop(scrub_thread);
     if let Some(net) = &shared.net {
         net.stop();
     }
@@ -2826,6 +2780,7 @@ fn signal_shutdown(
     if let Some(hub) = &shared.consoles {
         hub.shutdown();
     }
+    drop(scrub_thread);
 }
 
 fn run_inbound_listener(listener: TcpListener, shared: Arc<WorkerShared>, protocol_version: u16) {
@@ -6642,6 +6597,95 @@ mod tests {
             items: vec![item],
         };
         handle_spawn_batch(shared, writer, 9, batch).unwrap();
+    }
+
+    #[test]
+    fn gpu_scrub_device_count_cannot_supply_missing_slot_keys() {
+        let tmp = TestTempDir::new("gpu-count");
+        let root = tmp.0.join("sysfs");
+        let info = root.join("proc/driver/nvidia/gpus/0000:01:00.0");
+        fs::create_dir_all(&info).unwrap();
+        fs::write(
+            root.join("proc/driver/nvidia/version"),
+            "NVRM version: NVIDIA UNIX x86_64 580.105.08",
+        )
+        .unwrap();
+        fs::write(
+            info.join("information"),
+            "Model: NVIDIA H100\nDevice Minor: 0\nBus Location: 0000:01:00.0\n",
+        )
+        .unwrap();
+        let (hook, _) = open_host_gpu_cleanup(
+            1,
+            Some(&root),
+            tmp.0.join("marks"),
+            None,
+            Ok(HashSet::new()),
+        )
+        .unwrap();
+        assert_eq!(hook.clean_slot_count(), 0);
+        assert!(hook.acquire_clean_slots(JobId::new(1, 1), 1).is_err());
+    }
+
+    #[test]
+    fn gpu_scrub_scanner_panic_refuses_gpu_item() {
+        use crate::hooks::GpuScrubAdapter;
+        use rvisor_warden_gpu::{
+            nvidia::GpuUuid,
+            scrub::{GpuScrubber, GpuSlotKey, MockGpuHealthChecker, ScrubError, ScrubReport},
+        };
+        struct PanicOnSecondCard;
+        impl GpuScrubber for PanicOnSecondCard {
+            fn scrub(&mut self, slot: &GpuSlotKey) -> Result<ScrubReport, ScrubError> {
+                assert_eq!(slot.host_minor, 0, "injected scrub failure");
+                Ok(ScrubReport::default())
+            }
+        }
+        let tmp = TestTempDir::new("gpu-panic");
+        let (mut shared, writer, mut replies) = vivid_test_worker(&tmp, None, vec![]);
+        let inner = Arc::get_mut(&mut shared).unwrap();
+        let slots = [0, 1]
+            .map(|minor| GpuSlotKey::whole_gpu(minor, GpuUuid::from_bytes([minor as u8; 16])));
+        let adapter = Arc::new(
+            PersistedGpuScrubAdapter::open(
+                slots,
+                "boot",
+                tmp.0.join("marks"),
+                Box::new(PanicOnSecondCard),
+                Box::new(MockGpuHealthChecker::new()),
+            )
+            .unwrap(),
+        );
+        assert!(adapter.scrub_slot(&slots[0]).unwrap().is_clean());
+        let _thread = adapter
+            .start_scrubbing(Arc::new(AtomicBool::new(false)))
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while adapter.clean_slot_count() != 0 {
+            assert!(
+                Instant::now() < deadline,
+                "scanner still reports the first clean slot"
+            );
+            thread::yield_now();
+        }
+        let job = JobId::new(1, 1);
+        assert!(adapter.acquire_clean_slots(job, 1).is_err());
+        inner.gpu_every_job = true;
+        inner.gpu_broker = Some(Arc::new(GpuBrokerManager::new(GpuBrokerConfig::new(
+            tmp.0.join("cg"),
+            tmp.0.join("state"),
+            "/bin/false",
+            1,
+            1,
+        ))));
+        inner.hooks.gpu_cleanup = GpuCleanupHook::new(adapter);
+        let mut item = vivid_item(job, VIVID_COLD_BOOT);
+        item.runtime = JobRuntime::Rvisor;
+        spawn_one(&shared, &writer, item);
+        let (_, reply) = read_worker_frame(&mut replies).unwrap().unwrap();
+        assert!(
+            matches!(reply,WorkerMessage::SpawnAdmitReply(r) if r.decision == AdmitDecision::Refused(RefusalReason::NoCapacity))
+        );
     }
 
     const VIVID_COLD_BOOT: SpawnSource = SpawnSource::ColdBoot { spec: BlobId::ZERO };

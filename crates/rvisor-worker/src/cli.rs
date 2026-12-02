@@ -391,13 +391,20 @@ impl Eq for WorkerConfig {}
 
 impl WorkerConfig {
     pub(crate) fn validate_gpu_broker(&self) -> Result<(), String> {
-        if self.gpu_every_job
+        if (self.gpu_every_job || self.gpu_scrub_command.is_some())
             && self.gpu_broker_manager.is_none()
             && (self.gpu_broker_cgroup_parent.is_none()
                 || !matches!(self.gpu_broker_uid, Some(1..))
                 || self.gpu_broker_gid.is_none())
         {
-            return Err("--gpu-every-job requires --gpu-broker-cgroup-parent, a non-root --gpu-broker-uid and --gpu-broker-gid, or an injected broker manager".into());
+            let flag = if self.gpu_every_job {
+                "--gpu-every-job"
+            } else {
+                "--gpu-scrub-command"
+            };
+            return Err(format!(
+                "{flag} requires --gpu-broker-cgroup-parent, a non-root --gpu-broker-uid and --gpu-broker-gid, or an injected broker manager"
+            ));
         }
         Ok(())
     }
@@ -1131,11 +1138,17 @@ mod tests {
             args.extend_from_slice(extra);
             parse_worker_args(&args.into_iter().map(str::to_owned).collect::<Vec<_>>())
         };
-        assert_eq!(
+        assert!(
             parse(&["--gpu-scrub-command", "scrub"])
-                .unwrap()
-                .gpu_scrub_timeout_ms,
-            60_000
+                .unwrap_err()
+                .contains("--gpu-scrub-command requires")
+        );
+        assert_eq!(parse(&[]).unwrap().gpu_scrub_timeout_ms, 60_000);
+        let mut invalid = parse(&[]).unwrap();
+        invalid.gpu_scrub_command = Some("scrub".into());
+        assert_eq!(
+            crate::worker::run(invalid).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidInput
         );
         assert!(
             parse(&[
