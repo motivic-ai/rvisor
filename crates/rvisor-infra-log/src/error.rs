@@ -95,6 +95,8 @@ pub enum LogError {
         expected: JobRuntime,
         got: JobRuntime,
     },
+    /// A resume named a different tenant than the job belongs to.
+    ResumeTenantMismatch(JobId),
     /// The resume named a stale incarnation or the job's last exit was not a clean stop.
     ResumePreconditionFailed {
         job_id: JobId,
@@ -218,6 +220,12 @@ impl fmt::Display for LogError {
                 "job runtime mismatch for {}: expected={expected:?}, got={got:?}",
                 job_id
             ),
+            Self::ResumeTenantMismatch(id) => {
+                write!(
+                    f,
+                    "resume precondition failed for {id}: job belongs to another tenant"
+                )
+            }
             Self::ResumePreconditionFailed {
                 job_id,
                 expected_incarnation,
@@ -377,6 +385,10 @@ mod tests {
                     got: JobRuntime::Bare,
                 },
                 "job runtime mismatch for job-001g000000000005: expected=Rvisor, got=Bare",
+            ),
+            (
+                LogError::ResumeTenantMismatch(id),
+                "resume precondition failed for job-001g000000000005: job belongs to another tenant",
             ),
             (
                 LogError::ResumePreconditionFailed {

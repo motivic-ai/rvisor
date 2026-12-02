@@ -2524,6 +2524,9 @@ where
                     got: request.runtime,
                 });
             }
+            if existing.create_request.tenant_id != request.tenant_id {
+                return Err(LogError::ResumeTenantMismatch(target));
+            }
             if request.expected_incarnation != 0
                 && existing.incarnation != request.expected_incarnation
             {
