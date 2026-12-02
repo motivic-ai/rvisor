@@ -4,8 +4,8 @@ use std::time::Duration;
 
 use rvisor_infra_log::rpc::ControlMessage;
 use rvisor_infra_log::{
-    CreateOutcome, ExitOutcome, JobState, LogClient, LogError, LogServer, SHARD_SM_VERSION_V1,
-    SHARD_SM_VERSION_V2, ShardLog, SharedShardLog,
+    CreateOutcome, ExitOutcome, JobState, LogClient, LogError, LogServer, ReadyReport,
+    SHARD_SM_VERSION_V1, SHARD_SM_VERSION_V2, ShardLog, SharedShardLog,
 };
 use rvisor_protocol::{
     AffinityHint, Attempt, BlobClass, BlobTag, CreateFlags, CreateMode, Digest, ExitReason,
@@ -438,6 +438,125 @@ fn a_stopped_job_resumes_and_a_retry_of_the_accepted_resume_outlives_a_later_ter
 }
 
 #[test]
+fn resume_checks_live_state_and_kind_before_tenant() {
+    let term = LeaderTerm(1);
+    let mut log = ShardLog::in_memory(0, term);
+    let job_id = log
+        .append_create(term, create_req([1; 16], [0; 32]), 1_000)
+        .unwrap()
+        .job_id;
+    place(&mut log, term, job_id, 1);
+    let shared = SharedShardLog::new(log);
+    shared.report_ready(ReadyReport {
+        job_id,
+        attempt: Attempt(1),
+        epoch: PlacementEpoch(1),
+        ready: true,
+        control_endpoint: String::new(),
+        error_code: 0,
+        error_message: String::new(),
+    });
+    assert_eq!(shared.query_job(job_id).state, JobState::Running);
+    let foreign = JobCreateRequest {
+        tenant_id: 2,
+        ..resume_req(job_id, [2; 16], [0xA1; 32], 1)
+    };
+    let err = shared
+        .append_create(Some(term), foreign, 2_000)
+        .unwrap_err();
+    assert!(
+        matches!(err, LogError::JobAlreadyLive(id) if id == job_id),
+        "{err}"
+    );
+    shared
+        .append_exit(term, exit_record(job_id, 1, ExitReason::Moved))
+        .unwrap();
+    let wrong_kind = JobCreateRequest {
+        kind: JobKind::Function,
+        ..foreign
+    };
+    let err = shared
+        .append_create(Some(term), wrong_kind, 3_000)
+        .unwrap_err();
+    assert!(
+        matches!(err, LogError::JobKindMismatch { job_id: id, expected: JobKind::Sandbox, got: JobKind::Function } if id == job_id),
+        "{err}"
+    );
+}
+
+#[test]
+fn direct_resume_refuses_a_tenant_change_and_replays_the_accepted_request_id() {
+    let term = LeaderTerm(1);
+    let mut log = ShardLog::in_memory(0, term);
+    let create = JobCreateRequest {
+        tenant_id: 12345,
+        ..create_req([1; 16], [0; 32])
+    };
+    let job_id = log.append_create(term, create, 1_000).unwrap().job_id;
+    let manifest = [0xA1; 32];
+    place_and_stop(&mut log, term, job_id, 1, manifest);
+    let index = log.log_index();
+    let stopped = log.job(job_id).unwrap().clone();
+    let foreign = JobCreateRequest {
+        tenant_id: 67890,
+        ..resume_req(job_id, [2; 16], manifest, 1)
+    };
+    let err = log.append_create(term, foreign, 3_000).unwrap_err();
+    assert!(
+        matches!(err, LogError::ResumeTenantMismatch(id) if id == job_id),
+        "{err}"
+    );
+    assert_eq!(
+        err.to_string(),
+        format!("resume precondition failed for {job_id}: job belongs to another tenant")
+    );
+    assert_eq!(log.log_index(), index);
+    assert_eq!(log.job(job_id), Some(&stopped));
+    for also_wrong in [
+        JobCreateRequest {
+            expected_incarnation: 7,
+            ..foreign
+        },
+        JobCreateRequest {
+            manifest_digest: [0; 32],
+            ..foreign
+        },
+    ] {
+        let err = log.append_create(term, also_wrong, 3_000).unwrap_err();
+        assert!(
+            matches!(err, LogError::ResumeTenantMismatch(id) if id == job_id),
+            "{err}"
+        );
+    }
+
+    let own = JobCreateRequest {
+        tenant_id: create.tenant_id,
+        ..foreign
+    };
+    let accepted = log.append_create(term, own, 3_000).unwrap();
+    assert_eq!(
+        accepted,
+        CreateOutcome {
+            job_id,
+            log_index: index + 1,
+            deduplicated: false
+        }
+    );
+    assert_eq!(
+        log.append_create(term, foreign, 3_000).unwrap(),
+        CreateOutcome {
+            deduplicated: true,
+            ..accepted
+        }
+    );
+    assert_eq!(log.log_index(), accepted.log_index);
+    assert_eq!(
+        log.job(job_id).unwrap().create_request.tenant_id,
+        create.tenant_id
+    );
+}
+
+#[test]
 fn group_commit_refuses_a_missing_resume_manifest_without_consuming_the_request_id() {
     let term = LeaderTerm(1);
     let mut log = ShardLog::in_memory(0, term);
@@ -460,11 +579,23 @@ fn group_commit_refuses_a_missing_resume_manifest_without_consuming_the_request_
     assert_eq!(shared.ping().2, index);
     assert_eq!(shared.query_job(job_id), stopped);
 
-    let accepted = append(JobCreateRequest {
+    let own = JobCreateRequest {
         manifest_digest: manifest,
         ..missing
-    })
-    .unwrap();
+    };
+    let foreign = JobCreateRequest {
+        tenant_id: own.tenant_id + 1,
+        ..own
+    };
+    let err = append(foreign).unwrap_err();
+    assert!(
+        matches!(err, LogError::ResumeTenantMismatch(id) if id == job_id),
+        "{err}"
+    );
+    assert_eq!(shared.ping().2, index);
+    assert_eq!(shared.query_job(job_id), stopped);
+
+    let accepted = append(own).unwrap();
     assert_eq!(
         accepted,
         CreateOutcome {
@@ -473,17 +604,20 @@ fn group_commit_refuses_a_missing_resume_manifest_without_consuming_the_request_
             log_index: index + 1
         }
     );
-    assert_eq!(
-        append(missing).unwrap(),
-        CreateOutcome {
-            deduplicated: true,
-            ..accepted
-        }
-    );
+    for replay in [missing, foreign] {
+        assert_eq!(
+            append(replay).unwrap(),
+            CreateOutcome {
+                deduplicated: true,
+                ..accepted
+            }
+        );
+    }
     assert_eq!(shared.ping().2, accepted.log_index);
     let resumed = shared.query_job(job_id);
     assert_eq!(resumed.incarnation, 2);
     assert_eq!(resumed.create_request.unwrap().manifest_digest, manifest);
+    assert_eq!(resumed.create_request.unwrap().tenant_id, own.tenant_id);
 }
 
 #[test]
