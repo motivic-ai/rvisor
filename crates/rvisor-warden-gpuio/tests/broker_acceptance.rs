@@ -120,20 +120,35 @@ impl BrokerChild {
 
         let mut child = cmd.spawn().expect("spawn rvisor-warden-gpuio binary");
         let stdout = child.stdout.take().expect("piped stdout");
-        let mut reader = BufReader::new(stdout);
-        let mut ready_line = String::new();
-        reader
-            .read_line(&mut ready_line)
-            .expect("read broker readiness line");
-        assert!(
-            ready_line.starts_with("READY "),
-            "expected READY line from broker, got: `{ready_line}`"
-        );
-
-        Self {
+        let mut broker = Self {
             child: Some(child),
             socket_path,
-            ready_line,
+            ready_line: String::new(),
+        };
+        BufReader::new(stdout)
+            .read_line(&mut broker.ready_line)
+            .expect("read broker readiness line");
+        assert!(
+            broker.ready_line.starts_with("READY "),
+            "expected READY line from broker, got: `{}`",
+            broker.ready_line
+        );
+        broker
+    }
+
+    /// The broker's connection threads: one for each connection whose handler has not returned.
+    fn conn_threads(&self) -> usize {
+        let pid = self.child.as_ref().expect("child still tracked").id();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            if let Some(count) = scan_conn_threads(pid) {
+                return count;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the broker's threads kept changing"
+            );
+            thread::sleep(Duration::from_millis(1));
         }
     }
 
@@ -170,6 +185,26 @@ impl Drop for BrokerChild {
             let _ = child.wait();
         }
     }
+}
+
+/// `None` when a thread's name could not be read because the thread was gone: the listing is
+/// then not a count of anything.
+fn scan_conn_threads(pid: u32) -> Option<usize> {
+    let mut count = 0;
+    for task in fs::read_dir(format!("/proc/{pid}/task")).expect("list broker threads") {
+        let comm = task.expect("broker thread entry").path().join("comm");
+        match fs::read_to_string(comm) {
+            Ok(comm) => count += usize::from(comm.starts_with("gpuio-conn-")),
+            Err(e)
+                if e.kind() == std::io::ErrorKind::NotFound
+                    || e.raw_os_error() == Some(libc::ESRCH) =>
+            {
+                return None;
+            }
+            Err(e) => panic!("read broker thread name: {e}"),
+        }
+    }
+    Some(count)
 }
 
 fn create_pipe() -> (OwnedFd, OwnedFd) {
@@ -1207,6 +1242,102 @@ fn crash_of_active_warden_with_standby_present_keeps_broker_alive_for_commit() {
     drop(lease);
 
     // When Warden B disconnects, no Active or Standby remains -> broker exits cleanly 0.
+    drop(warden_b);
+    assert!(broker.wait_exit_within(Duration::from_secs(5)).success());
+}
+
+#[test]
+fn abandon_by_a_demoted_warden_leaves_the_new_actives_descriptors() {
+    let dir = TempDir::new("abandon-demoted");
+    let arena_base = next_test_arena_base();
+    let mut broker = BrokerChild::spawn(&dir, arena_base, 2 * 1024 * 1024, 2, &[]);
+
+    let (pipe_r, pipe_w) = create_pipe();
+    write_all_fd(pipe_w.as_raw_fd(), b"kept-by-green"); // 13 bytes
+
+    let warden_a = BrokerClient::connect(broker.socket_path()).unwrap();
+    let notifier_a = warden_a.poll_notifier().unwrap();
+    assert!(notified_within(&notifier_a, 2000).is_some_and(|n| n > 0));
+    let pipe_bfd = warden_a.import_fd(pipe_r.as_fd()).unwrap();
+    let warden_b = BrokerClient::attach_standby(broker.socket_path()).unwrap();
+    warden_b.commit_active().unwrap();
+    assert_eq!(warden_a.get_state().unwrap().your_role, WardenRole::Demoted);
+    assert_eq!(broker.conn_threads(), 2);
+
+    warden_a.abandon();
+    assert_eq!(warden_a.close_fd(pipe_bfd), Err(BrokerError::Closed));
+    assert_eq!(
+        notified_within(&notifier_a, 2000),
+        Some(0),
+        "EOF once the broker has seen the abandoned connection end"
+    );
+    // The handler drops its notifier before it detaches the connection, so wait for it to return.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while broker.conn_threads() != 1 {
+        assert!(
+            Instant::now() < deadline,
+            "the abandoned connection's handler did not return"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+
+    let st = warden_b.get_state().unwrap();
+    assert!(st.has_active);
+    assert_eq!(st.your_role, WardenRole::Active);
+    assert_eq!(st.fds.len(), 1);
+    assert!(broker.is_running());
+    let lease = warden_b.arena().alloc(4).unwrap();
+    let res = warden_b
+        .ioctl_with_lease(pipe_bfd, IOCTL_FIONREAD, &lease)
+        .unwrap();
+    assert_eq!(res.ret, 0);
+    assert_eq!(lease.read_i32(0).unwrap(), 13);
+    drop(lease);
+
+    // The last attached warden abandons: the broker tears down as for any other end.
+    warden_b.abandon();
+    assert!(broker.wait_exit_within(Duration::from_secs(5)).success());
+}
+
+#[test]
+fn abandon_by_the_active_warden_keeps_descriptors_for_a_standby_to_commit() {
+    let dir = TempDir::new("abandon-active");
+    let arena_base = next_test_arena_base();
+    let mut broker = BrokerChild::spawn(&dir, arena_base, 2 * 1024 * 1024, 2, &[]);
+
+    let (pipe_r, pipe_w) = create_pipe();
+    write_all_fd(pipe_w.as_raw_fd(), b"kept-for-commit"); // 15 bytes
+
+    let warden_a = BrokerClient::connect(broker.socket_path()).unwrap();
+    let pipe_bfd = warden_a.import_fd(pipe_r.as_fd()).unwrap();
+    let warden_b = BrokerClient::attach_standby(broker.socket_path()).unwrap();
+
+    warden_a.abandon();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let st = warden_b.get_state().unwrap();
+        if !st.has_active {
+            assert!(st.has_standby);
+            assert_eq!(st.fds.len(), 1);
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "broker did not see the abandoned active connection end"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(broker.is_running());
+
+    assert_eq!(warden_b.commit_active().unwrap(), 2);
+    let lease = warden_b.arena().alloc(4).unwrap();
+    let res = warden_b
+        .ioctl_with_lease(pipe_bfd, IOCTL_FIONREAD, &lease)
+        .unwrap();
+    assert_eq!(res.ret, 0);
+    assert_eq!(lease.read_i32(0).unwrap(), 15);
+    drop(lease);
+
     drop(warden_b);
     assert!(broker.wait_exit_within(Duration::from_secs(5)).success());
 }
