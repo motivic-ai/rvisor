@@ -15,8 +15,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use rvisor_protocol::{
-    Attempt, BlobClass, BlobId, BlobTag, HashAlgorithm, JobId, PROTOCOL_VERSION, PlacementEpoch,
-    RECORD_VERSION,
+    Attempt, BlobClass, BlobId, BlobTag, HashAlgorithm, JobId, LifecycleEvent, PROTOCOL_VERSION,
+    PlacementEpoch, RECORD_VERSION,
 };
 use rvisor_warden_control::{
     ControlCommand, ControlError, DEFAULT_MAX_FRAME_PAYLOAD_LEN, ExitJournal, ExitReason,
@@ -1340,6 +1340,42 @@ fn guest_ready_rejected_before_ready_and_broadcast_once_idempotently() {
             ..
         }
     ));
+
+    // A warden has no guest agent: each of the agent's messages is refused the same way.
+    let agent_messages = [
+        WardenControlMessage::AgentInfo {
+            agent_version: "0.1.0".to_owned(),
+            guest_os: "linux".to_owned(),
+            guest_arch: "x86_64".to_owned(),
+        },
+        WardenControlMessage::Quiesce {
+            operation_id: 1,
+            timeout_ms: 1_000,
+        },
+        WardenControlMessage::Quiesced,
+        WardenControlMessage::Lifecycle {
+            event: LifecycleEvent::Continued,
+            operation_id: 1,
+            wall_time_unix_ns: 1,
+        },
+        WardenControlMessage::LifecycleAck,
+    ];
+    for (i, msg) in agent_messages.iter().enumerate() {
+        let corr = 40 + i as u64;
+        write_frame(&mut client_b, corr, msg).unwrap();
+        let (got, reply) = recv_msg(&mut client_b);
+        assert_eq!(got, corr, "{msg:?}");
+        assert!(
+            matches!(
+                reply,
+                WardenControlMessage::Error {
+                    code: error_codes::UNEXPECTED_MESSAGE,
+                    ..
+                }
+            ),
+            "{msg:?}: {reply:?}"
+        );
+    }
 
     // notify_guest_ready broadcasts (0, GuestReady) once to every connected client.
     server.notify_guest_ready().unwrap();
