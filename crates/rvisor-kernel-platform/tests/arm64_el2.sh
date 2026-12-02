@@ -160,14 +160,14 @@ if command -v qemu-system-aarch64 > /dev/null; then
     qemu-system-aarch64 --version | sed -n 1p
 else
     qemu=(docker run --rm -i -v "$work:$work:ro" -v "$kernel:$kernel:ro" "${EL2_QEMU_IMAGE:-alpine:3.21}"
-        sh -c 'apk add -q qemu-system-aarch64 > /dev/null && qemu-system-aarch64 --version | sed -n 1p &&
+        sh -c 'apk add -q qemu-system-aarch64 > /dev/null && qemu-system-aarch64 --version | sed -n 1p >&2 &&
             exec qemu-system-aarch64 "$@"' qemu)
 fi
 timeout "${EL2_TIMEOUT:-900}" "${qemu[@]}" \
     -machine virt,virtualization=on,gic-version=3 -cpu max -smp 2 -m "$mem_mib" \
     -nographic -no-reboot -nic none -kernel "$kernel" -initrd "$work/initramfs.gz" \
     -append "console=ttyAMA0 quiet panic=-1 hugepagesz=2M hugepages=8" < /dev/null | tee "$work/console.log"
-tr -d '\r' < "$work/console.log" > "$work/console.txt"
+LC_ALL=C sed $'s/\r$//' "$work/console.log" > "$work/console.txt"
 rc=0
 if [ -n "${EL2_DENY:-}" ] && grep -n -F -- "$EL2_DENY" "$work/console.txt" >&2; then
     echo "arm64_el2: the guest's output contains '$EL2_DENY'" >&2
