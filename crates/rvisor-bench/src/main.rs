@@ -1327,8 +1327,9 @@ const GPU_PARITY_USAGE: &str = "Usage: rvisor-bench gpu-parity [options]\n\n\
      \x20 --gpuio-broker <path>    Path to rvisor-warden-gpuio\n\
      \x20 --cuda-checkpoint <path> Path to the driver's cuda-checkpoint tool\n\
      \x20 --runsc <path>           Path to runsc\n\
-     \x20 --keep-cache             Do not drop the snapshot files' page cache before a restore\n\
-     \x20 --clone                  Clone on the source GPU while it serves (requires --columns warden)\n\
+     \x20 --keep-cache             Keep the snapshot files' page cache before a clone or restore\n\
+     \x20 --clone                  Clone on the source GPU while it serves (warden column only, incompatible with --restore-fault)\n\
+     \x20                         Drops the snapshot files' page cache before the clone unless --keep-cache is set\n\
      \x20 --restore-fault <stall-broker|terminate>\n\
      \x20                         Inject a fault during restore (requires --columns warden)\n\
      \x20 --restore-fault-after <seconds>\n\

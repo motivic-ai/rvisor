@@ -35,7 +35,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use rvisor_blob::{BlobId, BlobStore, ColdBootSpec, LocalDirStore};
 use rvisor_protocol::{
-    Attempt, ExitReason, JobId, PlacementEpoch, SnapshotMode, SnapshotParts, SpawnMode,
+    Attempt, ExitReason, ExitRecord, JobId, PlacementEpoch, SnapshotMode, SnapshotParts, SpawnMode,
     WardenControlMessage, WardenSnapshot, WardenSnapshotCommitted, WardenStartColdBoot,
     WardenStartFromManifest, WardenTerminate,
 };
@@ -148,7 +148,7 @@ pub const METRICS: &[(&str, bool, &str)] = &[
     (
         "clone_disk_read_bytes",
         false,
-        "bytes read from storage by the clone's processes alive at its first full check (a lower bound)",
+        "storage bytes read by the clone's process tree, sampled after the harness sees the first full check (a lower bound from readable /proc/<pid>/io counters at sampling time)",
     ),
     (
         "clone_source_longest_gap_ms",
@@ -558,8 +558,29 @@ fn ops_completed_between(ops: &[Op], from_real_ns: u64, to_real_ns: u64) -> usiz
         .count()
 }
 
-fn clone_source_gap(ops: &[Op], request: u64, verified: u64) -> Option<Result<f64, String>> {
-    (ops.last()?.2 > verified).then(|| live_interruption_ms(ops, request, verified))
+fn clone_source_gap(
+    lines: &[(u64, String)],
+    request_line: usize,
+    request: u64,
+    verified: u64,
+) -> Option<Result<f64, String>> {
+    let Some(start) = lines.get(..request_line).and_then(|prefix| {
+        prefix
+            .iter()
+            .rposition(|(_, line)| matches!(parse_probe_line(line), ProbeLine::Op { .. }))
+    }) else {
+        return Some(Err(
+            "no source launch logged before the clone request".into()
+        ));
+    };
+    let ops = ops_of(&lines[start..]);
+    if ops.windows(2).any(|pair| pair[0].2 > pair[1].2) || ops[0].2 > request || request > verified
+    {
+        return Some(Err(
+            "realtime went backwards across the clone request and verification".into(),
+        ));
+    }
+    (ops.last()?.2 > verified).then(|| live_interruption_ms(&ops, request, verified))
 }
 
 /// One repeat of one column at one size.
@@ -1551,15 +1572,15 @@ fn last_seq(lines: &[(u64, String)]) -> Result<u64, String> {
 }
 
 /// Waits for the destination's first launch and the full check after it. Returns the wall-clock
-/// completion of each. A first launch that is not after the source's last is an older state.
-fn wait_destination(log: &StampedLog, last_source_seq: u64) -> Result<(u64, u64), String> {
+/// completion of each and the log position following the check.
+fn wait_destination(log: &StampedLog, last_source_seq: u64) -> Result<(u64, u64, usize), String> {
     wait_log(
         log,
         STEP_TIMEOUT,
         "a launch and a full check on the destination",
         |lines| {
             let mut first_op = None;
-            for (_, l) in lines {
+            for (i, (_, l)) in lines.iter().enumerate() {
                 match parse_probe_line(l) {
                     ProbeLine::Op {
                         seq, real_done_ns, ..
@@ -1578,7 +1599,7 @@ fn wait_destination(log: &StampedLog, last_source_seq: u64) -> Result<(u64, u64)
                         ..
                     } => {
                         return Some(match (first_op, ok && mismatches == 0) {
-                            (Some(op), true) => Ok((op, real_done_ns)),
+                            (Some(op), true) => Ok((op, real_done_ns, i + 1)),
                             _ => Err(format!("full check on the destination failed: `{l}`")),
                         });
                     }
@@ -1588,6 +1609,33 @@ fn wait_destination(log: &StampedLog, last_source_seq: u64) -> Result<(u64, u64)
             None
         },
     )
+}
+
+fn launch_after(lines: &[(u64, String)], real_ns: u64) -> bool {
+    lines.iter().any(|(_, line)| {
+        matches!(parse_probe_line(line), ProbeLine::Op { real_done_ns, .. } if real_done_ns > real_ns)
+    })
+}
+
+fn wait_clone_launch(
+    log: &StampedLog,
+    from_line: usize,
+    after: u64,
+    what: &str,
+) -> Result<(), String> {
+    wait_log(log, STEP_TIMEOUT, what, |lines| {
+        launch_after(&lines[from_line..], after).then_some(Ok(()))
+    })
+}
+
+fn check_clone_exit(exit: ExitRecord, job_id: JobId) -> Result<(), String> {
+    if exit.job_id != job_id || exit.reason != ExitReason::Killed {
+        return Err(format!(
+            "clone termination expected Killed for {job_id:?}, got {:?} for {:?}",
+            exit.reason, exit.job_id
+        ));
+    }
+    Ok(())
 }
 
 fn spawn_warden(
@@ -1676,7 +1724,7 @@ enum RestoreTarget<'a> {
     },
 }
 
-/// Starts warden `n` from `manifest` and ends it once its first full check has passed. The
+/// Starts warden `n` from `manifest` and ends it after the destination checks. The
 /// request is taken before the broker and the warden are started, as a `runsc restore` cannot
 /// leave its own start out. The destination's first launch has to be after `floor_seq`.
 fn restore_warden(
@@ -1688,11 +1736,13 @@ fn restore_warden(
     floor_seq: u64,
     target: RestoreTarget<'_>,
 ) -> Result<Restored, String> {
-    let mode = match &target {
-        RestoreTarget::Clone { .. } => SpawnMode::Clone,
-        _ => SpawnMode::Resume,
+    let (mode, source_line, request) = match &target {
+        RestoreTarget::Clone { source, .. } => {
+            let lines = source.lock().map_err(|_| "probe log lock poisoned")?;
+            (SpawnMode::Clone, lines.len(), realtime_ns())
+        }
+        _ => (SpawnMode::Resume, 0, realtime_ns()),
     };
-    let request = realtime_ns();
     let t0 = Instant::now();
     let (mut broker, mut session) = spawn_warden(ctx, tmp, n)?;
     let log = session.stdout_log();
@@ -1716,7 +1766,7 @@ fn restore_warden(
     } else {
         String::new()
     };
-    let (first_op, verified) = wait_destination(&log, floor_seq)?;
+    let (first_op, verified, after_full) = wait_destination(&log, floor_seq)?;
     let dest = session.pid();
     let disk_read_bytes = tree_sum(dest, "io", "read_bytes:");
     match target {
@@ -1732,17 +1782,29 @@ fn restore_warden(
                     "no readable /proc/<pid>/io in the clone's process tree",
                 );
             }
+            wait_clone_launch(
+                &log,
+                after_full,
+                verified,
+                "the clone's own launch after its first full check",
+            )?;
             let gap = wait_log(
                 source,
                 STEP_TIMEOUT,
                 "a source launch after clone verification",
-                |lines| clone_source_gap(&ops_of(lines), request, verified),
+                |lines| clone_source_gap(lines, source_line, request, verified),
             )?;
             row.set("clone_source_longest_gap_ms", gap);
             row.set(
                 "clone_device_used_bytes",
                 device_used_bytes(ctx.gpu_uuid, Duration::from_secs(10))? as f64,
             );
+            wait_clone_launch(
+                &log,
+                log_len(&log),
+                realtime_ns(),
+                "a clone launch after the device memory sample",
+            )?;
         }
         RestoreTarget::Live => {}
         RestoreTarget::Stop(row) => {
@@ -1770,7 +1832,10 @@ fn restore_warden(
         &WardenControlMessage::Terminate(WardenTerminate { grace_ms: 0 }),
         2,
     )?;
-    session.wait_exited()?;
+    let exit = session.wait_exited()?;
+    if mode == SpawnMode::Clone {
+        check_clone_exit(exit, job_id)?;
+    }
     drop(session);
     broker.kill_and_wait();
     Ok(Restored {
@@ -2241,7 +2306,7 @@ impl RunscCtx {
             return Err("runsc restore failed".to_owned());
         }
         let ready_ms = t0.elapsed().as_secs_f64() * 1000.0;
-        let (first_op, verified) = wait_destination(&log, floor_seq)?;
+        let (first_op, verified, _) = wait_destination(&log, floor_seq)?;
         guard.cleanup();
         Ok(Restored {
             request,
@@ -2642,16 +2707,93 @@ mod tests {
 
     #[test]
     fn clone_gap_ends_at_the_first_source_launch_strictly_after_verification() {
-        let lines: Vec<_> = [10, 210, 220, 230, 280, 500]
-            .into_iter()
-            .enumerate()
-            .map(|(seq, ms)| (0, op(seq as u64, ms, 1000 + ms)))
-            .collect();
-        let ops = ops_of(&lines);
+        let lines: Vec<_> = [
+            (10, 1010),
+            (210, 1210),
+            (220, 1220),
+            (230, 1230),
+            (275, 1280),
+            (500, 1500),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(seq, (mono, real))| (0, op(seq as u64, mono, real)))
+        .collect();
         let request = 1_215_000_000;
         let verified = 1_230_000_000;
-        assert_eq!(clone_source_gap(&ops[..4], request, verified), None);
-        assert_eq!(clone_source_gap(&ops, request, verified), Some(Ok(50.0)));
+        assert_eq!(clone_source_gap(&lines[..4], 2, request, verified), None);
+        assert_eq!(
+            clone_source_gap(&lines, 2, request, verified),
+            Some(Ok(45.0))
+        );
+    }
+
+    #[test]
+    fn clone_gap_rejects_backwards_realtime_in_the_request_window() {
+        let lines: Vec<_> = [100, 101, 10, 11, 12, 21]
+            .into_iter()
+            .enumerate()
+            .map(|(i, real)| (0, op(i as u64, i as u64 + 1, real)))
+            .collect();
+        let request = 12_000_000;
+        let verified = 20_000_000;
+        assert!(matches!(
+            clone_source_gap(&lines, 2, request, verified),
+            Some(Err(_))
+        ));
+        assert!(matches!(
+            clone_source_gap(&lines, 1, 100_000_000, 101_000_000),
+            Some(Err(_))
+        ));
+        assert_eq!(clone_source_gap(&lines[..5], 5, request, verified), None);
+        assert_eq!(
+            clone_source_gap(&lines, 5, request, verified),
+            Some(Ok(1.0))
+        );
+        assert!(matches!(
+            clone_source_gap(&lines, 5, request, request - 1),
+            Some(Err(_))
+        ));
+    }
+
+    #[test]
+    fn clone_launch_must_succeed_and_complete_strictly_after_the_cutoff() {
+        let lines = [
+            (99_000_000, op(1, 1, 10)),
+            (99_000_001, "OP seq=2 launch=failed FAIL".into()),
+            (99_000_002, op(3, 3, 11)),
+        ];
+        assert!(!launch_after(&lines[..2], 10_000_000));
+        assert!(launch_after(&lines, 10_000_000));
+    }
+
+    #[test]
+    fn clone_exit_requires_its_job_id_and_the_zero_grace_kill() {
+        let job_id = JobId::new(22, 200);
+        let exit = ExitRecord {
+            record_version: rvisor_protocol::RECORD_VERSION,
+            job_id,
+            reason: ExitReason::Killed,
+            worker_id: 5,
+            epoch: PlacementEpoch(5),
+            attempt: Attempt(5),
+            exit_code: 9,
+            exited_at_unix_ms: 0,
+            cpu_usec_total: 0,
+            mem_byte_ms_total: 0,
+        };
+        assert_eq!(check_clone_exit(exit, job_id), Ok(()));
+        assert!(check_clone_exit(exit, JobId::new(22, 100)).is_err());
+        assert!(
+            check_clone_exit(
+                ExitRecord {
+                    reason: ExitReason::Exited,
+                    ..exit
+                },
+                job_id
+            )
+            .is_err()
+        );
     }
 
     #[test]
