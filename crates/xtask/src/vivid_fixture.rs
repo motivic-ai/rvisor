@@ -1686,9 +1686,12 @@ not_a_config_line
         make_exec(&cross_tools[4]);
         assert!(check_host_tools_in(cross, false, &path_dirs, &[], |_| true).is_ok());
 
-        let err = check_host_tools_in(cross, true, &path_dirs, &[], |_| false).unwrap_err();
+        let err = check_host_tools_in(cross, X86_64_SPEC.needs_libelf, &path_dirs, &[], |_| false)
+            .unwrap_err();
         assert!(err.contains("gelf.h"), "unexpected error: {err}");
-        assert!(check_host_tools_in(cross, false, &path_dirs, &[], |_| false).is_ok());
+        assert!(
+            check_host_tools_in(cross, ARM64_SPEC.needs_libelf, &path_dirs, &[], |_| false).is_ok()
+        );
 
         fs::remove_file(dir.join("gcc")).unwrap();
         let err = check_host_tools_in(cross, false, &path_dirs, &[], |_| true).unwrap_err();
