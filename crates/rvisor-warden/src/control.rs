@@ -560,7 +560,7 @@ fn start_sandbox_from_manifest(
         volume_mounts: args.volumes.clone(),
         volume_pager,
         volume_placement_epoch: req.epoch,
-        ..SandboxFsConfig::for_job(req.job_id)
+        ..SandboxFsConfig::default()
     };
     let (sandbox, _info) = RunningSandbox::restore_on_backend_with_fs(
         args.platform,

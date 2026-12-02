@@ -2373,7 +2373,11 @@ impl FsSnapshotGuard {
                     "live snapshot refused: the sandbox has mounted shared volumes".into(),
                 )
             })?;
-        Ok(Some(vols.pause_recalls()))
+        vols.pause_recalls().map(Some).ok_or_else(|| {
+            SnapshotError::InvalidArgument(
+                "live snapshot refused: volume recalls did not pause in time".into(),
+            )
+        })
     }
 
     /// Under STW with recalls paused, refuse if any live task holds a lock, mapping, open FD,
@@ -2481,6 +2485,7 @@ impl FsSnapshotGuard {
                 )));
             }
         }
+        drop(pin);
 
         // 4. Current working directory or root directory across every live task's FsContext.
         let mut fallback_ctxs = Vec::new();

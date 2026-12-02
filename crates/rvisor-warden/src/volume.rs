@@ -12,7 +12,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rvisor_blob::{BlobId, BlobStore, VolumeMountSpec};
 use rvisor_kernel_abi::errno::Errno;
@@ -36,6 +36,8 @@ const RESERVED_MOUNT_PREFIXES: [&str; 4] = ["/proc", "/sys", "/dev", "/run/rviso
 
 /// Interval between `poll_and_handle_recalls(true)` passes on the per-sandbox recall thread.
 const RECALL_POLL_INTERVAL: Duration = Duration::from_millis(25);
+/// Bound on how long a snapshot waits, with the world stopped, for the recall thread to pause.
+const RECALL_PAUSE_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Validate a guest volume mountpoint path.
 ///
@@ -447,26 +449,31 @@ impl MountedVolumesInner {
         &self.mounts
     }
 
-    pub(crate) fn pause_recalls(self: &Arc<Self>) -> RecallPauseGuard {
-        let mut guard = self
-            .recall_ctrl
-            .state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+    /// `None` when the recall thread is still inside a poll after [`RECALL_PAUSE_TIMEOUT`].
+    pub(crate) fn pause_recalls(self: &Arc<Self>) -> Option<RecallPauseGuard> {
+        let ctrl = &self.recall_ctrl;
+        let mut guard = ctrl.state.lock().unwrap_or_else(|e| e.into_inner());
         guard.pause_requested = true;
-        self.recall_ctrl.cv.notify_all();
+        ctrl.cv.notify_all();
+        let deadline = Instant::now() + RECALL_PAUSE_TIMEOUT;
         while !guard.paused && !guard.stop {
-            guard = self
-                .recall_ctrl
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                guard.pause_requested = false;
+                ctrl.cv.notify_all();
+                return None;
+            }
+            guard = ctrl
                 .cv
-                .wait(guard)
-                .unwrap_or_else(|e| e.into_inner());
+                .wait_timeout(guard, left)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
         }
         drop(guard);
-        RecallPauseGuard {
+        Some(RecallPauseGuard {
             inner: Arc::clone(self),
             armed: true,
-        }
+        })
     }
 
     pub(crate) fn publish_and_release_clean(
@@ -875,6 +882,16 @@ impl Drop for MountedVolumes {
 }
 
 fn recall_loop(mounts: Vec<Arc<VolumeFs>>, ctrl: Arc<RecallControl>) {
+    struct Gone<'a>(&'a RecallControl);
+    impl Drop for Gone<'_> {
+        fn drop(&mut self) {
+            let mut guard = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.stop = true;
+            guard.paused = true;
+            self.0.cv.notify_all();
+        }
+    }
+    let _gone = Gone(&ctrl);
     loop {
         {
             let mut guard = ctrl.state.lock().unwrap_or_else(|e| e.into_inner());
