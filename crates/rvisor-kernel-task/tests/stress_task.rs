@@ -1076,6 +1076,16 @@ fn stress_group_signal_is_not_lost_against_a_waiter_going_to_sleep() {
 /// first stays alive until then, so that nothing but the mask change can wake the other.
 #[test]
 fn group_signal_blocked_by_the_woken_thread_reaches_the_other_sleeper() {
+    group_signal_declined_by_the_woken_thread(false);
+}
+
+/// The same when the woken thread exits without taking the signal.
+#[test]
+fn group_signal_reaches_the_other_sleeper_when_the_woken_thread_exits() {
+    group_signal_declined_by_the_woken_thread(true);
+}
+
+fn group_signal_declined_by_the_woken_thread(exits: bool) {
     const DEADLINE: Duration = Duration::from_secs(20);
     let _host = common::test_host();
     let domain = QuiescenceDomain::new();
@@ -1121,6 +1131,8 @@ fn group_signal_blocked_by_the_woken_thread_reaches_the_other_sleeper() {
                 tasks
                     .dequeue_deliverable_signal(&owner, &reg)
                     .map(|d| d.signo)
+            } else if exits {
+                None
             } else {
                 tasks.set_blocked_mask(&mut owner, SigSet::of(SIGUSR1));
                 while !taken.load(Ordering::Acquire) && began.elapsed() < 2 * DEADLINE {
