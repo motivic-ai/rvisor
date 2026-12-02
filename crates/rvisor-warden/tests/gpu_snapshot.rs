@@ -2358,14 +2358,20 @@ mod linux_gpu_checkpoint_helper_tests {
         )
     }
 
-    fn spawn_warden(
+    fn spawn_warden_inner(
         sock: &Path,
         blobs: &Path,
         journal: &Path,
         broker_sock: &Path,
         dev_dir: &Path,
         gpu: &str,
-    ) -> (ChildGuard, UnixStream, mpsc::Receiver<String>) {
+        capture_stderr: bool,
+    ) -> (
+        ChildGuard,
+        UnixStream,
+        mpsc::Receiver<String>,
+        Option<thread::JoinHandle<Vec<String>>>,
+    ) {
         fs::create_dir_all(blobs).unwrap();
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_rvisor-warden"));
         cmd.args([
@@ -2387,7 +2393,11 @@ mod linux_gpu_checkpoint_helper_tests {
         .env_remove("RVISOR_PLATFORM")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::inherit());
+        .stderr(if capture_stderr {
+            Stdio::piped()
+        } else {
+            Stdio::inherit()
+        });
         let mut guard = ChildGuard(Some(cmd.spawn().expect("spawn control warden")));
         let stdout = guard.0.as_mut().unwrap().stdout.take().unwrap();
         let (tx, rx) = mpsc::channel();
@@ -2395,6 +2405,15 @@ mod linux_gpu_checkpoint_helper_tests {
             for line in BufReader::new(stdout).lines().map_while(Result::ok) {
                 let _ = tx.send(line);
             }
+        });
+        let stderr_handle = capture_stderr.then(|| {
+            let stderr = guard.0.as_mut().unwrap().stderr.take().unwrap();
+            thread::spawn(move || {
+                BufReader::new(stderr)
+                    .lines()
+                    .map_while(Result::ok)
+                    .collect()
+            })
         });
         let deadline = Instant::now() + Duration::from_secs(10);
         let conn = loop {
@@ -2405,7 +2424,38 @@ mod linux_gpu_checkpoint_helper_tests {
             }
         };
         conn.set_read_timeout(Some(TIMEOUT)).unwrap();
+        (guard, conn, rx, stderr_handle)
+    }
+
+    fn spawn_warden(
+        sock: &Path,
+        blobs: &Path,
+        journal: &Path,
+        broker_sock: &Path,
+        dev_dir: &Path,
+        gpu: &str,
+    ) -> (ChildGuard, UnixStream, mpsc::Receiver<String>) {
+        let (guard, conn, rx, _) =
+            spawn_warden_inner(sock, blobs, journal, broker_sock, dev_dir, gpu, false);
         (guard, conn, rx)
+    }
+
+    fn spawn_warden_with_stderr(
+        sock: &Path,
+        blobs: &Path,
+        journal: &Path,
+        broker_sock: &Path,
+        dev_dir: &Path,
+        gpu: &str,
+    ) -> (
+        ChildGuard,
+        UnixStream,
+        mpsc::Receiver<String>,
+        thread::JoinHandle<Vec<String>>,
+    ) {
+        let (guard, conn, rx, stderr) =
+            spawn_warden_inner(sock, blobs, journal, broker_sock, dev_dir, gpu, true);
+        (guard, conn, rx, stderr.expect("stderr captured"))
     }
 
     fn read_frame(stream: &mut UnixStream) -> WardenControlMessage {
@@ -2862,7 +2912,7 @@ mod linux_gpu_checkpoint_helper_tests {
         let dev2 = standin_dev(&tmp, "dev2");
         let broker2 = Broker::spawn(tmp.path.join("gpuio2.sock"), &dev2);
         let gpu2 = gpu_spec(UUID_B);
-        let (mut guard2, mut conn2, lines2) = spawn_warden(
+        let (mut guard2, mut conn2, lines2, stderr2) = spawn_warden_with_stderr(
             &tmp.path.join("control2.sock"),
             &blobs,
             &tmp.path.join("exit2.journal"),
@@ -2888,6 +2938,25 @@ mod linux_gpu_checkpoint_helper_tests {
         assert_eq!(r_line, expected);
 
         terminate_and_wait(&mut conn2, 2, &mut guard2, broker2);
+        let stderr_lines = stderr2.join().expect("join stderr reader");
+        let resume_lines: Vec<&String> = stderr_lines
+            .iter()
+            .filter(|l| l.starts_with("rvisor-warden: GPU checkpoint resume took "))
+            .collect();
+        assert_eq!(
+            resume_lines.len(),
+            1,
+            "expected one GPU checkpoint resume timing line on stderr, got: {stderr_lines:?}"
+        );
+        let ms_str = resume_lines[0]
+            .strip_prefix("rvisor-warden: GPU checkpoint resume took ")
+            .and_then(|s| s.strip_suffix(" ms"))
+            .expect("GPU checkpoint resume timing line format");
+        assert!(
+            !ms_str.is_empty() && ms_str.bytes().all(|b| b.is_ascii_digit()),
+            "expected integer ms in `{}`",
+            resume_lines[0]
+        );
     }
 
     #[test]
@@ -2944,7 +3013,7 @@ mod linux_gpu_checkpoint_helper_tests {
         let dev2 = standin_dev(&tmp, "dev2");
         let broker2 = Broker::spawn(tmp.path.join("gpuio2.sock"), &dev2);
         let gpu2 = gpu_spec(UUID_B);
-        let (mut guard2, mut conn2, _lines2) = spawn_warden(
+        let (mut guard2, mut conn2, _lines2, stderr2) = spawn_warden_with_stderr(
             &tmp.path.join("control2.sock"),
             &blobs,
             &tmp.path.join("exit2.journal"),
@@ -2982,6 +3051,26 @@ mod linux_gpu_checkpoint_helper_tests {
         drop(conn2);
         assert!(guard2.wait_timeout(Duration::from_secs(10)).success());
         assert!(broker2.wait_exit().success());
+        let stderr_lines = stderr2.join().expect("join stderr reader");
+        assert!(
+            !stderr_lines
+                .iter()
+                .any(|l| l.contains("GPU checkpoint resume took")),
+            "failed restore must not emit GPU checkpoint resume timing line, got: {stderr_lines:?}"
+        );
+        for prefix in [
+            "rvisor-warden: GPU checkpoint resume failed after ",
+            "rvisor-warden: GPU checkpoint resume read: ",
+        ] {
+            assert_eq!(
+                stderr_lines
+                    .iter()
+                    .filter(|l| l.starts_with(prefix))
+                    .count(),
+                1,
+                "a failed restore reports how long the helper ran and what it read, got: {stderr_lines:?}"
+            );
+        }
     }
 
     #[test]

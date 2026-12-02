@@ -12,8 +12,8 @@ use std::time::{Duration, Instant};
 use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_abi::signal::{
     FIRST_RT_SIGNAL, KernelSigAction, SA_RESTART, SEGV_MAPERR, SIG_BLOCK, SIG_DFL, SIG_IGN,
-    SIGCHLD, SIGKILL, SIGSEGV, SIGTERM, SIGUSR1, SIGUSR2, SS_DISABLE, SS_ONSTACK, SigInfo, SigSet,
-    SignalStack,
+    SIGCHLD, SIGKILL, SIGSEGV, SIGTERM, SIGUSR1, SIGUSR2, SIGWINCH, SS_DISABLE, SS_ONSTACK,
+    SigInfo, SigSet, SignalStack,
 };
 use rvisor_kernel_arch::arm64::{FpState, Regs, UserPtRegs};
 use rvisor_kernel_core::LockLevel;
@@ -1076,6 +1076,16 @@ fn stress_group_signal_is_not_lost_against_a_waiter_going_to_sleep() {
 /// first stays alive until then, so that nothing but the mask change can wake the other.
 #[test]
 fn group_signal_blocked_by_the_woken_thread_reaches_the_other_sleeper() {
+    group_signal_declined_by_the_woken_thread(false);
+}
+
+/// The same when the woken thread exits without taking the signal.
+#[test]
+fn group_signal_reaches_the_other_sleeper_when_the_woken_thread_exits() {
+    group_signal_declined_by_the_woken_thread(true);
+}
+
+fn group_signal_declined_by_the_woken_thread(exits: bool) {
     const DEADLINE: Duration = Duration::from_secs(20);
     let _host = common::test_host();
     let domain = QuiescenceDomain::new();
@@ -1121,6 +1131,8 @@ fn group_signal_blocked_by_the_woken_thread_reaches_the_other_sleeper() {
                 tasks
                     .dequeue_deliverable_signal(&owner, &reg)
                     .map(|d| d.signo)
+            } else if exits {
+                None
             } else {
                 tasks.set_blocked_mask(&mut owner, SigSet::of(SIGUSR1));
                 while !taken.load(Ordering::Acquire) && began.elapsed() < 2 * DEADLINE {
@@ -1151,4 +1163,43 @@ fn group_signal_blocked_by_the_woken_thread_reaches_the_other_sleeper() {
     let mut took = [first.join().unwrap(), second.join().unwrap()];
     took.sort();
     assert_eq!(took, [None, Some(SIGUSR1)]);
+}
+
+/// A thread's exit does not change what the group discards: `SIGWINCH`, ignored by default
+/// and blocked by nobody, is dropped by every send that races the exit of a sibling.
+#[test]
+fn stress_ignored_group_signal_sent_while_a_sibling_exits_is_discarded() {
+    let _host = common::test_host();
+    let domain = QuiescenceDomain::new();
+    let main_thread = domain.register();
+    let tasks = TaskTables::new(Arc::clone(&domain)).unwrap();
+    let t0 = tasks
+        .spawn_init_process(&main_thread, TaskHandleSet::default())
+        .unwrap();
+    let tg = t0.thread_group;
+    for round in 0..2000 {
+        let t1 = tasks
+            .clone_thread(tg, SigSet::EMPTY, &main_thread, TaskHandleSet::default())
+            .unwrap();
+        let start = Barrier::new(2);
+        let gone = AtomicBool::new(false);
+        thread::scope(|s| {
+            s.spawn(|| {
+                let reg = domain.register();
+                start.wait();
+                let _ = tasks.exit_task(t1.owner, 0, &reg);
+                gone.store(true, Ordering::Release);
+            });
+            start.wait();
+            while !gone.load(Ordering::Acquire) {
+                let queued = tasks
+                    .queue_group_signal(tg, SIGWINCH, SigInfo::default(), &main_thread)
+                    .unwrap();
+                assert!(!queued, "round {round}: kept an ignored signal");
+            }
+        });
+        let left = tasks.dequeue_signal_in_set(&t0.owner, &main_thread, SigSet::of(SIGWINCH));
+        assert!(left.is_none(), "round {round}: {left:?}");
+    }
+    let _ = tasks.exit_task(t0.owner, 0, &main_thread);
 }
