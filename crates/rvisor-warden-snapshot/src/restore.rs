@@ -595,6 +595,7 @@ impl SnapshotExtentBacking {
                 len,
             } => {
                 if let Some(ref rec) = self.recorder {
+                    rec.record(object_id, logical_page, 1);
                     rec.record(object_id, sub_start, avail_pages);
                 }
                 let raw = self

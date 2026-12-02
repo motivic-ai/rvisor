@@ -5892,6 +5892,21 @@ fn lazy_read_in_order(
     blob_aligned: bool,
     order: &[(usize, u64)],
 ) -> (u64, u64) {
+    let (reads, bytes, _) = lazy_read_with(store, manifest_id, order, |opts| {
+        opts.fetch_unit_pages = fetch_unit_pages;
+        opts.blob_aligned_fetch = blob_aligned;
+    });
+    (reads, bytes)
+}
+
+/// As [`lazy_read_in_order`] with the restore options left to the caller; also returns the
+/// recorded profile, if the options asked for one.
+fn lazy_read_with(
+    store: &Arc<dyn BlobStore>,
+    manifest_id: &BlobId,
+    order: &[(usize, u64)],
+    configure: impl FnOnce(&mut RestoreOptions),
+) -> (u64, u64, Option<BlobProfile>) {
     let q = QuiescenceDomain::new();
     let ts = TableSet::new(Arc::clone(&q));
     let mm = MmManager::new(
@@ -5919,8 +5934,7 @@ fn lazy_read_in_order(
             clone_hooks: &[],
         };
         let mut opts = RestoreOptions::resume(1);
-        opts.fetch_unit_pages = fetch_unit_pages;
-        opts.blob_aligned_fetch = blob_aligned;
+        configure(&mut opts);
         SnapshotEngine::restore_snapshot(store, manifest_id, opts, &mut r_in).unwrap()
     };
     let as_h = restored.restored_spaces[0].1;
@@ -5930,16 +5944,17 @@ fn lazy_read_in_order(
         mm.copy_in(as_h, va, &mut got).unwrap();
         assert!(
             got == fetch_test_page(region, page),
-            "region {region} page {page} differs (unit {fetch_unit_pages}, aligned {blob_aligned})"
+            "region {region} page {page} differs"
         );
     }
     let reads = restored.backings.iter().map(|b| b.stats().blob_reads).sum();
     let bytes = restored.backings.iter().map(|b| b.stats().bytes_read).sum();
+    let profile = restored.profile_recorder.as_ref().map(|r| r.snapshot());
     mm.destroy_address_space(&reg, as_h).unwrap();
     for fc in restored.lazy_backing_files {
         let _ = mm.destroy_file_content(&reg, fc);
     }
-    (reads, bytes)
+    (reads, bytes, profile)
 }
 
 fn fetch_test_orders() -> [Vec<(usize, u64)>; 3] {
@@ -6074,6 +6089,41 @@ fn blob_aligned_fetch_serves_a_second_page_of_a_unit_without_a_read() {
     let (reads, bytes) = lazy_read_in_order(&store, &manifest_id, 16, true, &[(0, 9), (0, 1)]);
     assert_eq!(reads, 1);
     assert_eq!(bytes, 16 * PAGE_SIZE_U64);
+}
+
+/// The read covers the unit; the profile still starts with the page that faulted, so a
+/// preload budget of one page is spent on it and not on the first page of the unit.
+#[test]
+fn blob_aligned_fetch_records_the_faulting_page_first_in_the_profile() {
+    let _h = test_host();
+    let store: Arc<dyn BlobStore> = Arc::new(MemoryStore::new());
+    let manifest_id = capture_for_fetch_tests(&store);
+    let demand = [(0usize, 9u64)];
+
+    let (reads, bytes, profile) = lazy_read_with(&store, &manifest_id, &demand, |opts| {
+        opts.fetch_unit_pages = 16;
+        opts.record_profile_key = Some("fetch-test".into());
+    });
+    assert_eq!((reads, bytes), (1, 16 * PAGE_SIZE_U64));
+    let profile = profile.unwrap();
+    let first = profile.entries[0];
+    assert_eq!(
+        (first.page_start, first.page_count),
+        (FETCH_REGIONS[0].0 / PAGE_SIZE_U64 + 9, 1)
+    );
+    let recorded: u64 = profile
+        .entries
+        .iter()
+        .map(|e| u64::from(e.page_count))
+        .sum();
+    assert_eq!(recorded, 16);
+
+    let (reads, _, _) = lazy_read_with(&store, &manifest_id, &demand, |opts| {
+        opts.fetch_unit_pages = 16;
+        opts.preload_profile = Some(profile);
+        opts.preload_budget_bytes = PAGE_SIZE;
+    });
+    assert_eq!(reads, 0);
 }
 
 #[test]
