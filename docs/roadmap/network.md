@@ -46,7 +46,7 @@ Checked on 2026-12-02 at 18:35 UTC.
 | `#2045` links a restored Unix listener to its file description so the cycle collector can find it. | Kernel signed off and queued it. It is waiting in Trunk. |
 | `#2225` removes the edge's dependency on `network_id` in hostname answers. | Approved, green, queued by network. Control drops the field from the API after it is on `main`. |
 | `#2160` registers each job on its private home network and installs its environment and mesh IDs at attach. | Reviewed, control signed off and both Linux checks passed. Kernel owes its word on the warden test and the orchestrator names who queues it (`#2255`). |
-| `#2215` bounds job sequences in the log, writes the private ID at placement and uses it in the API. | Network signed off the edge test and control's reviewer approved the merge with `main`. Both Linux jobs are running. Control queues it when green. |
+| `#2215` bounds job sequences in the log, writes the private ID at placement and uses it in the API. | Network signed off the edge test, control's reviewer approved the merge with `main`, and both Linux jobs pass. Control queues it. |
 | `#1869` reads cold-boot options in the supervisor and hands the policy to NIC attach. | Control has green CI and needs kernel's sign-off on the later warden flag and test change. |
 | `network/edge-location-live-test` exercises `ApiLocationDirectory` against a real API process, including placement, exit and refresh. | Pushed, with no PR. Network opens it when control's locations route (`#2236`) lands. The edge client (`#2200`) has merged. |
 
