@@ -4,10 +4,10 @@
 //! fails if the wake source it exercises is not in the epoll set (the loop has no fallback timer
 //! while every port and the tunnel have a wake fd).
 
-use std::net::{Ipv6Addr, SocketAddr};
+use std::net::{Ipv6Addr, SocketAddr, UdpSocket};
 use std::os::fd::RawFd;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -15,9 +15,10 @@ use std::time::{Duration, Instant};
 use rvisor_protocol::{JobId, PlacementEpoch};
 use rvisor_worker_switch::{
     EgressPolicy, InMemoryAliasDirectory, InMemoryLocationDirectory, InMemoryNicPort,
-    LocationEntry, ManualClock, MeshSet, MockUpstreamResolver, NicFrame, NicPort, RateLimits,
-    SandboxRegistration, SharedMemNicPort, Switch, SwitchConfig, TunnelError, TunnelTransport,
-    UdpTunnelTransport, WardenShmNicHandle, build_ipv6_udp_packet,
+    LocationEntry, MESH_ID_BIT, ManualClock, MeshSet, MockUpstreamResolver, NicFrame, NicPort,
+    NonceGenerator, RateLimits, SandboxRegistration, SharedMemNicPort, Switch, SwitchConfig,
+    TunnelError, TunnelFlags, TunnelHeader, TunnelMessageType, TunnelTransport, UdpTunnelTransport,
+    WardenShmNicHandle, build_ipv6_udp_packet, decode_tunnel_datagram, encode_tunnel_datagram,
 };
 
 const RECV_TIMEOUT: Duration = Duration::from_secs(2);
@@ -410,15 +411,44 @@ fn polled_port_full_batch_is_drained_without_waiting() {
     );
 }
 
-/// UDP transport whose next receive fails once after [`FlakyTransport::fail_next`].
+/// UDP transport that can inject receive errors and refuse single or batched sends on demand.
 struct FlakyTransport {
     inner: UdpTunnelTransport,
     fail: AtomicBool,
+    /// Number of upcoming `send_to` calls to fail with `WouldBlock`.
+    fail_send_to: AtomicUsize,
+    /// If not `usize::MAX`, the next `send_segments` call sends only this many datagrams and
+    /// refuses the rest.
+    next_batch_limit: AtomicUsize,
+    /// Total datagrams handed to `send_to` and `send_segments`.
+    handed_tx: AtomicU64,
 }
 
 impl FlakyTransport {
+    fn new() -> Self {
+        Self {
+            inner: UdpTunnelTransport::bind("127.0.0.1:0".parse().unwrap()).expect("bind"),
+            fail: AtomicBool::new(false),
+            fail_send_to: AtomicUsize::new(0),
+            next_batch_limit: AtomicUsize::new(usize::MAX),
+            handed_tx: AtomicU64::new(0),
+        }
+    }
+
     fn fail_next(&self) {
         self.fail.store(true, Ordering::Release);
+    }
+
+    fn fail_next_sends(&self, count: usize) {
+        self.fail_send_to.store(count, Ordering::Release);
+    }
+
+    fn limit_next_batch(&self, send_count: usize) {
+        self.next_batch_limit.store(send_count, Ordering::Release);
+    }
+
+    fn handed_tx(&self) -> u64 {
+        self.handed_tx.load(Ordering::Acquire)
     }
 }
 
@@ -428,7 +458,33 @@ impl TunnelTransport for FlakyTransport {
     }
 
     fn send_to(&self, dst: SocketAddr, datagram: &[u8]) -> Result<usize, TunnelError> {
+        self.handed_tx.fetch_add(1, Ordering::Relaxed);
+        if self
+            .fail_send_to
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
+            .is_ok()
+        {
+            return Err(TunnelError::Io(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "injected send failure",
+            )));
+        }
         self.inner.send_to(dst, datagram)
+    }
+
+    fn send_segments(&self, dst: SocketAddr, buf: &[u8], seg: usize) -> usize {
+        let step = seg.max(1);
+        let total = buf.len().div_ceil(step);
+        self.handed_tx.fetch_add(total as u64, Ordering::Relaxed);
+        let limit = self.next_batch_limit.swap(usize::MAX, Ordering::AcqRel);
+        if limit != usize::MAX {
+            return buf
+                .chunks(step)
+                .take(limit)
+                .filter(|d| self.inner.send_to(dst, d).is_ok())
+                .count();
+        }
+        self.inner.send_segments(dst, buf, seg)
     }
 
     fn try_recv_from(&self, buf: &mut [u8]) -> Result<Option<(usize, SocketAddr)>, TunnelError> {
@@ -447,10 +503,7 @@ impl TunnelTransport for FlakyTransport {
 fn tunnel_recv_error_is_counted_and_does_not_stall_the_socket() {
     let c = Cluster::new();
     let sw1 = c.switch(1);
-    let flaky = Arc::new(FlakyTransport {
-        inner: UdpTunnelTransport::bind("127.0.0.1:0".parse().unwrap()).expect("bind"),
-        fail: AtomicBool::new(false),
-    });
+    let flaky = Arc::new(FlakyTransport::new());
     let sw2 = c.switch_on(
         SwitchConfig::new(2, 1, [0x5A; 32], [0xC3; 32]),
         Arc::clone(&flaky) as _,
@@ -469,4 +522,349 @@ fn tunnel_recv_error_is_counted_and_does_not_stall_the_socket() {
     a.tx_send(&ping(ip_a, ip_b, 5)).expect("tx_send");
     assert_eq!(ping_index(&recv(&mut b)), 5);
     assert_eq!(sw2.stats().tunnel_recv_errors, 1);
+}
+
+fn poll_rx_until(sw: &Switch, want_rx: u64) {
+    let deadline = Instant::now() + RECV_TIMEOUT;
+    while sw.stats().tunnel_rx_datagrams < want_rx {
+        sw.poll_tunnel_rx();
+        if sw.stats().tunnel_rx_datagrams >= want_rx {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for {want_rx} tunnel rx datagrams (got {})",
+            sw.stats().tunnel_rx_datagrams
+        );
+        thread::yield_now();
+    }
+}
+
+fn assert_tx_conservation(sw: &Switch, transport: &FlakyTransport) {
+    let st = sw.stats();
+    assert_eq!(
+        transport.handed_tx(),
+        st.tunnel_tx_datagrams + st.tunnel_tx_failed_datagrams,
+        "handed != sent + failed (handed={}, sent={}, failed={})",
+        transport.handed_tx(),
+        st.tunnel_tx_datagrams,
+        st.tunnel_tx_failed_datagrams,
+    );
+}
+
+fn edge_ingress_ipv6(sw: &Switch) -> Ipv6Addr {
+    let p = sw.address_config().edge_ingress_prefix;
+    Ipv6Addr::from([
+        p[0], p[1], p[2], p[3], p[4], p[5], 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+    ])
+}
+
+#[test]
+fn tunnel_tx_failed_batched_run_counts_unsent_segments() {
+    let c = Cluster::new();
+    let flaky = Arc::new(FlakyTransport::new());
+    let mut cfg1 = SwitchConfig::new(1, 1, [0x5A; 32], [0xC3; 32]);
+    cfg1.tunnel_tx_gso = true;
+    let sw1 = c.switch_on(cfg1, Arc::clone(&flaky) as _);
+    let sw2 = c.switch(2);
+
+    let mesh = MeshSet::new(&[MESH_ID_BIT | 7]).expect("mesh");
+    let (id_a, id_b) = (JobId::new(12, 1), JobId::new(12, 2));
+    let (port_a, a) = InMemoryNicPort::pair(64);
+    let (port_b, b) = InMemoryNicPort::pair(64);
+    let ip_a = sw1
+        .register_sandbox(registration(id_a, Arc::new(port_a)))
+        .expect("register a");
+    sw1.set_mesh_memberships(id_a, 0, mesh).expect("mesh a");
+
+    let mut reg_b = registration(id_b, Arc::new(port_b));
+    reg_b.network_id = NETWORK + 1;
+    let ip_b = sw2.register_sandbox(reg_b).expect("register b");
+    sw2.set_mesh_memberships(id_b, 0, mesh).expect("mesh b");
+    c.locations.upsert(LocationEntry {
+        job_id: id_b,
+        worker_id: sw2.worker_id(),
+        worker_addr: sw2.local_tunnel_addr(),
+        region_id: sw2.region_id(),
+        epoch: PlacementEpoch(1),
+        tenant_id: 1,
+        environment_id: 0,
+        network_id: NETWORK + 1,
+        mesh_ids: mesh,
+    });
+
+    const N: u32 = 10;
+    const K: usize = 3;
+    for n in 0..N {
+        a.tx_send(ping(ip_a, ip_b, n)).expect("tx_send");
+    }
+    flaky.limit_next_batch(K);
+    assert_eq!(sw1.poll_sandbox_tx(), N as usize);
+
+    let st = sw1.stats();
+    assert_eq!(st.tunnel_tx_batched_sends, 1);
+    assert_eq!(st.tunnel_tx_datagrams, K as u64);
+    assert_eq!(st.tunnel_tx_failed_datagrams, (N as usize - K) as u64);
+    // Mesh routing decision is counted before the tunnel send; subtracting failed yields sent.
+    assert_eq!(st.mesh_forwarded_frames, u64::from(N));
+    assert_eq!(
+        st.mesh_forwarded_frames - st.tunnel_tx_failed_datagrams,
+        st.tunnel_tx_datagrams
+    );
+    assert_tx_conservation(&sw1, &flaky);
+
+    poll_rx_until(&sw2, K as u64);
+    let mut got = Vec::new();
+    b.rx_recv_batch(&mut got, N as usize);
+    assert_eq!(got.len(), K);
+    assert_eq!(
+        got.iter().map(ping_index).collect::<Vec<_>>(),
+        vec![0, 1, 2]
+    );
+
+    // Single-datagram run inside `send_run` (`tunnel_tx_gso = true`, `count == 1`) also counts.
+    flaky.fail_next_sends(1);
+    a.tx_send(ping(ip_a, ip_b, 99)).expect("tx_send");
+    assert_eq!(sw1.poll_sandbox_tx(), 1);
+    let st = sw1.stats();
+    assert_eq!(st.tunnel_tx_batched_sends, 1);
+    assert_eq!(st.tunnel_tx_datagrams, K as u64);
+    assert_eq!(st.tunnel_tx_failed_datagrams, (N as usize - K + 1) as u64);
+    assert_eq!(st.mesh_forwarded_frames, u64::from(N) + 1);
+    assert_tx_conservation(&sw1, &flaky);
+}
+
+#[test]
+fn tunnel_tx_failed_unbatched_data_frame_is_counted() {
+    let c = Cluster::new();
+    let flaky = Arc::new(FlakyTransport::new());
+    let mut cfg1 = SwitchConfig::new(1, 1, [0x5A; 32], [0xC3; 32]);
+    cfg1.tunnel_tx_gso = false;
+    let sw1 = c.switch_on(cfg1, Arc::clone(&flaky) as _);
+    let sw2 = c.switch(2);
+
+    let (port_a, a) = InMemoryNicPort::pair(16);
+    let (port_b, b) = InMemoryNicPort::pair(16);
+    let ip_a = c.register(&sw1, JobId::new(13, 1), Arc::new(port_a));
+    let ip_b = c.register(&sw2, JobId::new(13, 2), Arc::new(port_b));
+
+    flaky.fail_next_sends(1);
+    a.tx_send(ping(ip_a, ip_b, 1)).expect("tx_send");
+    assert_eq!(sw1.poll_sandbox_tx(), 1);
+
+    let st = sw1.stats();
+    assert_eq!(st.tunnel_tx_datagrams, 0);
+    assert_eq!(st.tunnel_tx_failed_datagrams, 1);
+    assert_eq!(st.tunnel_tx_batched_sends, 0);
+    assert_tx_conservation(&sw1, &flaky);
+    assert_eq!(sw2.poll_tunnel_rx(), 0);
+
+    // Next frame succeeds; counters reflect 1 sent + 1 failed = 2 handed.
+    a.tx_send(ping(ip_a, ip_b, 2)).expect("tx_send");
+    assert_eq!(sw1.poll_sandbox_tx(), 1);
+    let st = sw1.stats();
+    assert_eq!(st.tunnel_tx_datagrams, 1);
+    assert_eq!(st.tunnel_tx_failed_datagrams, 1);
+    assert_tx_conservation(&sw1, &flaky);
+
+    poll_rx_until(&sw2, 1);
+    let mut got = Vec::new();
+    b.rx_recv_batch(&mut got, 4);
+    assert_eq!(got.len(), 1);
+    assert_eq!(ping_index(&got[0]), 2);
+}
+
+#[test]
+fn tunnel_tx_failed_moved_control_frame_is_counted() {
+    let c = Cluster::new();
+    let edge_sock = UdpSocket::bind("127.0.0.1:0").expect("bind edge");
+    edge_sock
+        .set_read_timeout(Some(RECV_TIMEOUT))
+        .expect("set_read_timeout");
+    let edge_addr = edge_sock.local_addr().expect("edge local_addr");
+
+    let flaky = Arc::new(FlakyTransport::new());
+    let mut cfg1 = SwitchConfig::new(1, 1, [0x5A; 32], [0xC3; 32]);
+    cfg1.authenticated_edges.insert(edge_addr);
+    let crypto = cfg1.tunnel_crypto.clone();
+    let sw1 = c.switch_on(cfg1, Arc::clone(&flaky) as _);
+    let sw2 = c.switch(2);
+
+    let id_b = JobId::new(14, 1);
+    let (port_b, _b) = InMemoryNicPort::pair(16);
+    let ip_b = c.register(&sw1, id_b, Arc::new(port_b));
+
+    sw1.begin_move_out(
+        id_b,
+        0,
+        sw2.worker_id(),
+        sw2.local_tunnel_addr(),
+        sw2.region_id(),
+        PlacementEpoch(2),
+    )
+    .expect("begin_move_out");
+
+    // An authenticated edge-ingress packet for a moving-out sandbox triggers NotifyMovedOnly,
+    // which sends only a `Moved` control frame back to the edge.
+    let inner = build_ipv6_udp_packet(edge_ingress_ipv6(&sw1), ip_b, 443, 8080, b"hi");
+    let hdr = TunnelHeader::data(
+        id_b,
+        NETWORK,
+        PlacementEpoch(1),
+        1,
+        1,
+        TunnelFlags::EDGE_INGRESS,
+        inner.len() as u32,
+    );
+    let wire =
+        encode_tunnel_datagram(hdr, &inner, &crypto, &NonceGenerator::new()).expect("encode");
+
+    flaky.fail_next_sends(1);
+    edge_sock
+        .send_to(&wire, sw1.local_tunnel_addr())
+        .expect("send edge ingress");
+    poll_rx_until(&sw1, 1);
+
+    let st = sw1.stats();
+    assert_eq!(st.edge_ingress_moved_notified, 1);
+    assert_eq!(st.moved_control_sent, 0);
+    assert_eq!(st.tunnel_tx_datagrams, 0);
+    assert_eq!(st.tunnel_tx_failed_datagrams, 1);
+    assert_tx_conservation(&sw1, &flaky);
+
+    // Repeat without failure: `Moved` succeeds and is received by the edge.
+    edge_sock
+        .send_to(&wire, sw1.local_tunnel_addr())
+        .expect("send edge ingress 2");
+    poll_rx_until(&sw1, 2);
+
+    let st = sw1.stats();
+    assert_eq!(st.edge_ingress_moved_notified, 2);
+    assert_eq!(st.moved_control_sent, 1);
+    assert_eq!(st.tunnel_tx_datagrams, 1);
+    assert_eq!(st.tunnel_tx_failed_datagrams, 1);
+    assert_tx_conservation(&sw1, &flaky);
+
+    let mut rx_buf = [0u8; 2048];
+    let (n, _) = edge_sock.recv_from(&mut rx_buf).expect("recv Moved");
+    let (dec_hdr, _) = decode_tunnel_datagram(&rx_buf[..n], 1, &crypto).expect("decode Moved");
+    assert_eq!(dec_hdr.msg_type, TunnelMessageType::Moved);
+
+    // A peer-switch straggler triggers ForwardStraggler (1 Data forward + 1 Moved control):
+    // failing both sends counts 2 failed datagrams while move_out_stragglers_forwarded still
+    // records the routing decision.
+    let straggler_hdr = TunnelHeader::data(
+        id_b,
+        NETWORK,
+        PlacementEpoch(1),
+        1,
+        1,
+        TunnelFlags::NONE,
+        inner.len() as u32,
+    );
+    let straggler_wire =
+        encode_tunnel_datagram(straggler_hdr, &inner, &crypto, &NonceGenerator::new())
+            .expect("encode straggler");
+    flaky.fail_next_sends(2);
+    edge_sock
+        .send_to(&straggler_wire, sw1.local_tunnel_addr())
+        .expect("send straggler");
+    poll_rx_until(&sw1, 3);
+
+    let st = sw1.stats();
+    assert_eq!(st.move_out_stragglers_forwarded, 1);
+    assert_eq!(st.moved_control_sent, 1);
+    assert_eq!(st.tunnel_tx_datagrams, 1);
+    assert_eq!(st.tunnel_tx_failed_datagrams, 3);
+    assert_tx_conservation(&sw1, &flaky);
+}
+
+#[test]
+fn tunnel_tx_all_succeed_keeps_failed_counter_zero() {
+    let c = Cluster::new();
+    let edge_sock = UdpSocket::bind("127.0.0.1:0").expect("bind edge");
+    edge_sock
+        .set_read_timeout(Some(RECV_TIMEOUT))
+        .expect("set_read_timeout");
+    let edge_addr = edge_sock.local_addr().expect("edge local_addr");
+
+    let flaky_gso = Arc::new(FlakyTransport::new());
+    let mut cfg1 = SwitchConfig::new(1, 1, [0x5A; 32], [0xC3; 32]);
+    cfg1.tunnel_tx_gso = true;
+    cfg1.authenticated_edges.insert(edge_addr);
+    let crypto = cfg1.tunnel_crypto.clone();
+    let sw1 = c.switch_on(cfg1, Arc::clone(&flaky_gso) as _);
+
+    let flaky_plain = Arc::new(FlakyTransport::new());
+    let mut cfg2 = SwitchConfig::new(2, 1, [0x5A; 32], [0xC3; 32]);
+    cfg2.tunnel_tx_gso = false;
+    let sw2 = c.switch_on(cfg2, Arc::clone(&flaky_plain) as _);
+
+    let (id_a, id_b, id_m) = (JobId::new(15, 1), JobId::new(15, 2), JobId::new(15, 3));
+    let (port_a, a) = InMemoryNicPort::pair(32);
+    let (port_b, b) = InMemoryNicPort::pair(32);
+    let (port_m, _m) = InMemoryNicPort::pair(16);
+    let ip_a = c.register(&sw1, id_a, Arc::new(port_a));
+    let ip_b = c.register(&sw2, id_b, Arc::new(port_b));
+    let ip_m = c.register(&sw1, id_m, Arc::new(port_m));
+
+    // Batched run on sw1 (8 frames).
+    for n in 0..8u32 {
+        a.tx_send(ping(ip_a, ip_b, n)).expect("tx_send a");
+    }
+    assert_eq!(sw1.poll_sandbox_tx(), 8);
+    poll_rx_until(&sw2, 8);
+    let mut got_b = Vec::new();
+    b.rx_recv_batch(&mut got_b, 16);
+    assert_eq!(got_b.len(), 8);
+
+    // Unbatched sends on sw2 (3 frames).
+    for n in 0..3u32 {
+        b.tx_send(ping(ip_b, ip_a, n)).expect("tx_send b");
+    }
+    assert_eq!(sw2.poll_sandbox_tx(), 3);
+    poll_rx_until(&sw1, 3);
+    let mut got_a = Vec::new();
+    a.rx_recv_batch(&mut got_a, 16);
+    assert_eq!(got_a.len(), 3);
+
+    // Control frame (`Moved`) on sw1.
+    sw1.begin_move_out(
+        id_m,
+        0,
+        sw2.worker_id(),
+        sw2.local_tunnel_addr(),
+        sw2.region_id(),
+        PlacementEpoch(2),
+    )
+    .expect("begin_move_out");
+    let inner = build_ipv6_udp_packet(edge_ingress_ipv6(&sw1), ip_m, 443, 8080, b"ok");
+    let hdr = TunnelHeader::data(
+        id_m,
+        NETWORK,
+        PlacementEpoch(1),
+        1,
+        1,
+        TunnelFlags::EDGE_INGRESS,
+        inner.len() as u32,
+    );
+    let wire =
+        encode_tunnel_datagram(hdr, &inner, &crypto, &NonceGenerator::new()).expect("encode");
+    edge_sock
+        .send_to(&wire, sw1.local_tunnel_addr())
+        .expect("send edge ingress");
+    poll_rx_until(&sw1, 4);
+
+    let st1 = sw1.stats();
+    assert_eq!(st1.tunnel_tx_batched_sends, 1);
+    assert_eq!(st1.tunnel_tx_datagrams, 9);
+    assert_eq!(st1.tunnel_tx_failed_datagrams, 0);
+    assert_eq!(st1.moved_control_sent, 1);
+    assert_tx_conservation(&sw1, &flaky_gso);
+
+    let st2 = sw2.stats();
+    assert_eq!(st2.tunnel_tx_batched_sends, 0);
+    assert_eq!(st2.tunnel_tx_datagrams, 3);
+    assert_eq!(st2.tunnel_tx_failed_datagrams, 0);
+    assert_tx_conservation(&sw2, &flaky_plain);
 }

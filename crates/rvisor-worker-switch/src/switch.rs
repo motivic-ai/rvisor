@@ -429,6 +429,15 @@ pub struct SwitchStats {
     /// Frames forwarded (locally or into the tunnel) allowed only by a shared mesh.
     pub mesh_forwarded_frames: u64,
     pub tunnel_tx_datagrams: u64,
+    /// Tunnel datagrams handed to the transport that it did not send (across batched runs,
+    /// unbatched data sends, and control frames such as `Moved`). Every datagram handed to the
+    /// transport is counted in either [`Self::tunnel_tx_datagrams`] or this counter.
+    ///
+    /// Forwarding counters incremented when a routing decision is made (such as
+    /// [`Self::mesh_forwarded_frames`], [`Self::egress_forwarded_datagrams`], and
+    /// [`Self::move_out_stragglers_forwarded`]) still count frames whose subsequent tunnel send
+    /// fails, so subtracting this counter yields the datagrams that actually left the socket.
+    pub tunnel_tx_failed_datagrams: u64,
     /// Sends that handed the transport more than one tunnel datagram ([`SwitchConfig::tunnel_tx_gso`]).
     pub tunnel_tx_batched_sends: u64,
     pub tunnel_rx_datagrams: u64,
@@ -2806,11 +2815,16 @@ impl Switch {
             return Ok(());
         }
         self.flush_tunnel_tx();
-        self.transport
-            .send_to(dst_addr, &wire)
-            .map_err(SwitchError::Tunnel)?;
-        self.state.lock().unwrap().stats.tunnel_tx_datagrams += 1;
-        Ok(())
+        match self.transport.send_to(dst_addr, &wire) {
+            Ok(_) => {
+                self.state.lock().unwrap().stats.tunnel_tx_datagrams += 1;
+                Ok(())
+            }
+            Err(e) => {
+                self.state.lock().unwrap().stats.tunnel_tx_failed_datagrams += 1;
+                Err(SwitchError::Tunnel(e))
+            }
+        }
     }
 
     // ------------------------------------------------------------------------
@@ -2936,7 +2950,8 @@ impl Switch {
         let Some(dst) = run.dst.take() else {
             return;
         };
-        let batched = run.count > 1;
+        let total = run.count;
+        let batched = total > 1;
         let sent = if batched {
             self.transport.send_segments(dst, &run.buf, run.seg)
         } else {
@@ -2948,6 +2963,7 @@ impl Switch {
         drop(run);
         let mut st = self.state.lock().unwrap();
         st.stats.tunnel_tx_datagrams += sent as u64;
+        st.stats.tunnel_tx_failed_datagrams += total.saturating_sub(sent) as u64;
         st.stats.tunnel_tx_batched_sends += u64::from(batched);
     }
 }
