@@ -5,7 +5,7 @@ use std::fs::File;
 use std::io::{self, Read, Seek, Write};
 use std::os::fd::{AsFd, BorrowedFd};
 use std::os::unix::net::UnixStream;
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, PoisonError, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
@@ -68,6 +68,14 @@ pub enum MachineExit {
         vcpu: u32,
         /// Fatal exit or platform error observed on that vCPU.
         exit: FatalExit,
+    },
+    /// A device thread got a platform error from guest memory: the guest handed the device a
+    /// buffer, or put a queue, in a page the host could not supply.
+    DeviceError {
+        /// Zero-based index of the device's virtio-mmio slot.
+        device: u32,
+        /// The platform error.
+        error: PlatformError,
     },
 }
 
@@ -132,10 +140,14 @@ impl From<File> for Mapped {
 /// there; `resolve` may supply more than it was asked for. It must return.
 ///
 /// If it fails, or returns without supplying the page, the page stays inaccessible. A vCPU
-/// that touches it ends the machine with a platform error. A monitor or device thread that
-/// touches it, through [`Machine::read_guest_memory`] or a buffer the guest handed a device,
-/// is killed by `SIGSEGV`, and the process with it. Retry what can be retried inside it.
+/// that touches it ends the machine with [`MachineExit::Error`], and a device thread that
+/// touches it, through a buffer the guest handed a device, ends it with
+/// [`MachineExit::DeviceError`]. [`Machine::read_guest_memory`] returns the platform error
+/// for it and the machine runs on. Retry what can be retried inside it.
 /// Needs kernel-mode `userfaultfd` on the host.
+///
+/// Pages can also be supplied before the guest touches them, from any thread, through
+/// [`Machine::mapped_memory`]; `resolve` is not called for a page that is there.
 pub struct LazyMapped {
     /// Bytes of memory the guest sees.
     pub len: u64,
@@ -145,21 +157,31 @@ pub struct LazyMapped {
 
 /// A [`LazyMapped`] resolver: `(memory, offset, len)`.
 pub type MappedResolver =
-    Box<dyn FnMut(&MappedMemory<'_>, u64, u64) -> Result<(), PlatformError> + Send>;
+    Box<dyn FnMut(&MappedMemory, u64, u64) -> Result<(), PlatformError> + Send>;
 
 /// What [`Machine::save_mapped`] hands pages to: `(offset, bytes)`.
 pub type MappedSink<'a> = dyn FnMut(u64, &[u8]) -> Result<(), Error> + 'a;
 
-/// What a [`LazyMapped`] resolver supplies pages through. Offsets and lengths are multiples of
-/// the host page size; a page that is already there is left as it is.
-pub struct MappedMemory<'a> {
-    ram: &'a GuestRam,
+/// What the pages of a [`LazyMapped`] device are supplied through: by its resolver, and by any
+/// thread that holds a clone ([`Machine::mapped_memory`]). Offsets and lengths are multiples
+/// of the host page size. A page that is already there is left as it is, so a range may be
+/// supplied twice, by two threads at once, or after the guest wrote to it.
+///
+/// It does not keep the machine's memory: once the machine is dropped every call is refused
+/// with [`PlatformError::InvalidArgument`].
+#[derive(Clone)]
+pub struct MappedMemory {
+    ram: Weak<GuestRam>,
 }
 
-impl MappedMemory<'_> {
+impl MappedMemory {
+    fn ram(&self) -> Result<Arc<GuestRam>, PlatformError> {
+        self.ram.upgrade().ok_or(PlatformError::InvalidArgument)
+    }
+
     /// Copies `bytes` in at `offset`.
     pub fn fill(&self, offset: u64, bytes: &[u8]) -> Result<(), PlatformError> {
-        self.ram.fill(offset, bytes)
+        self.ram()?.fill(offset, bytes)
     }
 
     /// Maps `len` bytes of `file` from `file_offset` privately at `offset`, without a copy.
@@ -170,7 +192,7 @@ impl MappedMemory<'_> {
         file_offset: u64,
         len: u64,
     ) -> Result<(), PlatformError> {
-        self.ram.map_piece(offset, file, file_offset, len)
+        self.ram()?.map_piece(offset, file, file_offset, len)
     }
 }
 
@@ -436,7 +458,7 @@ mod private {
     use crate::ram_image::WatchedImage;
     use crate::serial::Serial8250;
 
-    use super::{BuiltConfig, MachineExit, MmioDeviceSlot, RunControl};
+    use super::{BuiltConfig, MachineExit, MappedMemory, MmioDeviceSlot, RunControl};
 
     pub struct SharedState<A: MachineArch> {
         pub(super) cmdline: String,
@@ -455,6 +477,8 @@ mod private {
         // After `machine`, so no vCPU can wait on a page when the watches end, and before
         // `mem`, so they end while the memory they watch is still mapped.
         pub(super) _device_watches: Vec<MissingWatch>,
+        /// One entry per mapped device: what a [`Mapped::Lazy`] one is supplied through.
+        pub(super) lazy_mapped: Vec<Option<MappedMemory>>,
         // Dropped after `machine` (and after vCPU/device threads join) and before `mem`. Its
         // own drop closes the `RamImage` handle before the watches end.
         pub(super) _missing_watches: Option<WatchedImage>,
@@ -486,6 +510,8 @@ mod private {
     {
         const MAX_VCPUS: u8;
         const VIRTIO_MMIO_SIZE: u64;
+        /// Exclusive end of the guest physical addresses device memory may take.
+        const DEVICE_MEMORY_END: u64;
         const SNAPSHOT_MAGIC: &'static [u8; 8];
 
         fn ram_regions(ram_bytes: u64) -> Result<Vec<(GuestAddress, u64)>, Error>;
@@ -590,12 +616,13 @@ fn drain_console(
     transport.is_active()
 }
 
+/// Returns the platform error a device event got from guest memory, if that ended the loop.
 fn run_device_loop(
     dev: &MmioDeviceSlot,
     control: &RunControl,
     mem: &GuestMemory,
     console_output: &ConsoleOutput,
-) {
+) -> Option<PlatformError> {
     loop {
         match control.lifecycle() {
             Lifecycle::Ended => break,
@@ -621,7 +648,7 @@ fn run_device_loop(
             Lifecycle::Running => {}
         }
 
-        let more = {
+        let (more, failed) = {
             let mut transport = lock_unpoison(&dev.transport);
             let queue_count = transport.queues().len();
             let mut more = false;
@@ -642,13 +669,17 @@ fn run_device_loop(
             {
                 more = true;
             }
-            more
+            (more, transport.take_host_error())
         };
+        if failed.is_some() {
+            return failed;
+        }
 
         if more && control.lifecycle() != Lifecycle::Ended {
             let _ = dev.notify.signal();
         }
     }
+    None
 }
 
 fn agent_channel_poll_state(
@@ -682,12 +713,13 @@ fn agent_channel_poll_state(
     (false, events)
 }
 
+/// Returns the platform error a device event got from guest memory, if that ended the loop.
 fn run_agent_channel_loop(
     dev: &MmioDeviceSlot,
     agent_sock: &AgentSocket,
     control: &RunControl,
     mem: &GuestMemory,
-) {
+) -> Option<PlatformError> {
     loop {
         match control.lifecycle() {
             Lifecycle::Ended => break,
@@ -735,24 +767,37 @@ fn run_agent_channel_loop(
             Lifecycle::Running => {}
         }
 
-        let more = {
+        let (more, failed) = {
             let mut transport = lock_unpoison(&dev.transport);
-            transport.host_event(mem, &dev.irq)
+            (
+                transport.host_event(mem, &dev.irq),
+                transport.take_host_error(),
+            )
         };
+        if failed.is_some() {
+            return failed;
+        }
         if more && control.lifecycle() != Lifecycle::Ended {
             let _ = dev.notify.signal();
         }
     }
+    None
 }
 
 fn device_loop<A: VividArch>(shared: Arc<SharedState<A>>, slot_idx: usize) {
     let Some(dev) = shared.devices.get(slot_idx) else {
         return;
     };
-    if let Some(agent_sock) = &dev.agent_socket {
-        run_agent_channel_loop(dev, agent_sock, &shared.control, &shared.mem);
+    let failed = if let Some(agent_sock) = &dev.agent_socket {
+        run_agent_channel_loop(dev, agent_sock, &shared.control, &shared.mem)
     } else {
-        run_device_loop(dev, &shared.control, &shared.mem, &shared.console_output);
+        run_device_loop(dev, &shared.control, &shared.mem, &shared.console_output)
+    };
+    if let Some(error) = failed {
+        shared.request_end(MachineExit::DeviceError {
+            device: slot_idx as u32,
+            error,
+        });
     }
 }
 
@@ -950,6 +995,7 @@ struct UnbootedMachine<A: private::VividArch> {
     devices: Vec<MmioDeviceSlot>,
     machine: KvmMachine<A>,
     device_watches: Vec<MissingWatch>,
+    lazy_mapped: Vec<Option<MappedMemory>>,
     mem: GuestMemory,
     mmio_specs: Vec<(u64, u32)>,
     has_root_disk: bool,
@@ -1159,22 +1205,29 @@ fn build_unbooted<A: private::VividArch>(
     }
 
     let mut device_watches = Vec::new();
+    let mut lazy_mapped = Vec::new();
     for (index, (mapped, (start, len))) in config.extra.mapped.into_iter().zip(placed).enumerate() {
         let ram = Arc::new(GuestRam::reserve(len).map_err(Error::Platform)?);
-        match mapped {
-            Mapped::File(file) => ram
-                .map_piece(0, file.as_fd(), 0, len)
-                .map_err(Error::Platform)?,
+        lazy_mapped.push(match mapped {
+            Mapped::File(file) => {
+                ram.map_piece(0, file.as_fd(), 0, len)
+                    .map_err(Error::Platform)?;
+                None
+            }
             Mapped::Lazy(LazyMapped { mut resolve, .. }) => {
-                let watched = Arc::clone(&ram);
+                let memory = MappedMemory {
+                    ram: Arc::downgrade(&ram),
+                };
+                let watched = memory.clone();
                 let watch = ram
                     .watch_missing(&[(0, len)], move |offset, len| {
-                        resolve(&MappedMemory { ram: &watched }, offset, len)
+                        resolve(&watched, offset, len)
                     })
                     .map_err(Error::Platform)?;
                 device_watches.push(watch);
+                Some(memory)
             }
-        }
+        });
         let ram_slot = u32::try_from(regions.len() + index)
             .map_err(|_| Error::Device("mapped file memory slot overflow"))?;
         machine
@@ -1204,6 +1257,7 @@ fn build_unbooted<A: private::VividArch>(
         devices,
         machine,
         device_watches,
+        lazy_mapped,
         mem,
         mmio_specs,
         has_root_disk,
@@ -1293,6 +1347,7 @@ fn finish_shared<A: private::VividArch>(
         kickers,
         machine: unbooted.machine,
         _device_watches: unbooted.device_watches,
+        lazy_mapped: unbooted.lazy_mapped,
         _missing_watches: missing_watches,
         mem: unbooted.mem,
     })
@@ -1318,7 +1373,14 @@ fn place_mapped<A: private::VividArch>(
         let start = next.ok_or(Error::Device(
             "no guest address available for a mapped file",
         ))?;
-        next = start.checked_add(len);
+        let end = start
+            .raw()
+            .checked_add(len)
+            .filter(|&end| end <= A::DEVICE_MEMORY_END)
+            .ok_or(Error::Device(
+                "a mapped file does not fit in the guest's address space",
+            ))?;
+        next = Some(GuestAddress(end));
         placed.push((start, len));
     }
     Ok(placed)
@@ -1564,6 +1626,14 @@ impl<A: private::VividArch> PreparedMachine<A> {
         lock_unpoison(&self.shared.agent_channel_peer).take()
     }
 
+    /// What the `index`th mapped device is supplied through, for supplying its pages ahead of
+    /// the guest's first touch from any thread, alongside its resolver. `None` for a device
+    /// given as a file, which has nothing left to supply, and for an `index` the machine has
+    /// no mapped device at.
+    pub fn mapped_memory(&self, index: usize) -> Option<MappedMemory> {
+        self.shared.lazy_mapped.get(index).cloned().flatten()
+    }
+
     /// Spawns one host thread per device and one per vCPU, and starts executing the guest.
     pub fn start(self) -> Result<Machine<A>, Error> {
         let dev_count = self.shared.devices.len();
@@ -1752,8 +1822,9 @@ impl<A: private::VividArch> Machine<A> {
     ///
     /// If the resolver `R` returns an error (or returns `Ok(())` without supplying the faulting
     /// page), that page becomes inaccessible: a vCPU touching it ends the machine with
-    /// [`MachineExit::Error`] carrying [`FatalExit::Platform`], while a monitor or device thread
-    /// touching it takes `SIGSEGV`.
+    /// [`MachineExit::Error`] carrying [`FatalExit::Platform`], a device thread touching it
+    /// ends the machine with [`MachineExit::DeviceError`], and [`Machine::read_guest_memory`]
+    /// returns the platform error.
     ///
     /// The cause of a failure does not come back through this API: an error from `prepare` is
     /// returned as [`Error::Io`] with its kind only, and an error from the resolver shows only
@@ -1832,6 +1903,15 @@ impl<A: private::VividArch> Machine<A> {
     /// the channel for the guest: unread guest output is lost and later output is discarded.
     pub fn take_agent_channel(&self) -> Option<UnixStream> {
         lock_unpoison(&self.shared.agent_channel_peer).take()
+    }
+
+    /// What the `index`th mapped device is supplied through, for supplying its pages ahead of
+    /// the guest's first touch from any thread, alongside its resolver, as on
+    /// [`PreparedMachine::mapped_memory`]. `None` for a device
+    /// given as a file, which has nothing left to supply, and for an `index` the machine has
+    /// no mapped device at.
+    pub fn mapped_memory(&self, index: usize) -> Option<MappedMemory> {
+        self.shared.lazy_mapped.get(index).cloned().flatten()
     }
 
     /// Returns the kernel command line `build` wrote into guest memory. Empty on a restored
@@ -2589,7 +2669,9 @@ mod tests {
         let ctrl_t = Arc::clone(&f.control);
         let mem_t = Arc::clone(&f.mem);
         let out_t = f.output.clone();
-        let worker = thread::spawn(move || run_device_loop(&dev_t, &ctrl_t, &mem_t, &out_t));
+        let worker = thread::spawn(move || {
+            run_device_loop(&dev_t, &ctrl_t, &mem_t, &out_t);
+        });
         let _guard = DeviceLoopGuard {
             control: Arc::clone(&f.control),
             dev: Arc::clone(&f.dev),
@@ -2863,7 +2945,9 @@ mod tests {
             let ctrl_t = Arc::clone(&f.control);
             let mem_t = Arc::clone(&f.mem);
             let out_t = f.output.clone();
-            let worker = thread::spawn(move || run_device_loop(&dev_t, &ctrl_t, &mem_t, &out_t));
+            let worker = thread::spawn(move || {
+                run_device_loop(&dev_t, &ctrl_t, &mem_t, &out_t);
+            });
             let _dev_guard = DeviceLoopGuard {
                 control: Arc::clone(&f.control),
                 dev: Arc::clone(&f.dev),
@@ -2933,7 +3017,9 @@ mod tests {
         let ctrl_t = Arc::clone(&f.control);
         let mem_t = Arc::clone(&f.mem);
         let out_t = f.output.clone();
-        let worker = thread::spawn(move || run_device_loop(&dev_t, &ctrl_t, &mem_t, &out_t));
+        let worker = thread::spawn(move || {
+            run_device_loop(&dev_t, &ctrl_t, &mem_t, &out_t);
+        });
         let _guard = DeviceLoopGuard {
             control: Arc::clone(&f.control),
             dev: Arc::clone(&f.dev),
@@ -3100,7 +3186,9 @@ mod tests {
         let ctrl_t = Arc::clone(&f.control);
         let mem_t = Arc::clone(&f.mem);
         let out_t = f.output.clone();
-        let worker = thread::spawn(move || run_device_loop(&dev_t, &ctrl_t, &mem_t, &out_t));
+        let worker = thread::spawn(move || {
+            run_device_loop(&dev_t, &ctrl_t, &mem_t, &out_t);
+        });
         let _guard = DeviceLoopGuard {
             control: Arc::clone(&f.control),
             dev: Arc::clone(&f.dev),

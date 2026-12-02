@@ -5722,6 +5722,113 @@ mod x86_64_machine_tests {
         check("image with the quota and project features", &text);
     }
 
+    fn find_debugfs() -> Option<PathBuf> {
+        if let Some(path) = std::env::var_os("RVISOR_VIVID_DEBUGFS") {
+            return Some(PathBuf::from(path));
+        }
+        ["/usr/sbin/debugfs", "/sbin/debugfs", "/usr/bin/debugfs"]
+            .iter()
+            .map(PathBuf::from)
+            .find(|p| p.is_file())
+    }
+
+    pub(super) fn run_linux_guest_honours_file_capabilities_and_acls_on_ext4() {
+        // Written into a copy of the root disk from the host: `/cap/sh`, the fixture's shell
+        // with a file capability (CAP_NET_RAW, permitted and effective), and two files only
+        // root may read by their mode, one with an ACL that lets user 1000 read it. A guest
+        // kernel built without ext4's security and ACL attributes ignores both: a program run
+        // from `/cap/sh` by user 1000 has no capability, and the ACL lets nobody in.
+        const CAP_NET_RAW: u64 = 1 << 13;
+        const SCRIPT: &str = "echo 'u:x:1000:1000::/:/bin/sh' >> /etc/passwd; \
+            echo 'while read k v; do [ \"$k\" = CapEff: ] && echo $v; done < /proc/self/status' \
+            > /probe.sh; \
+            echo \"XA-PLAIN=$(/bin/busybox su u -c '/bin/sh /probe.sh' 2>&1)\"; \
+            echo \"XA-CAP=$(/bin/busybox su u -c '/cap/sh /probe.sh' 2>&1)\"; \
+            echo \"XA-MODE=$(/bin/busybox su u -c 'cat /mode-file' 2>&1)\"; \
+            echo \"XA-ACL=$(/bin/busybox su u -c 'cat /acl-file' 2>&1)\"; \
+            echo \"XA-ROOT=$(cat /mode-file)\"; echo XA\"\"-DONE\n";
+
+        if !kvm_available() {
+            return;
+        }
+        let Some((vmlinux_path, rootfs_path)) = locate_fixture() else {
+            return;
+        };
+        let Some(debugfs) = find_debugfs() else {
+            eprintln!(
+                "skipping Vivid ext4 attribute test: no debugfs found (set RVISOR_VIVID_DEBUGFS)"
+            );
+            return;
+        };
+
+        let (tmp, rootfs_file) = copy_rootfs(&rootfs_path, "ext4-attributes");
+        let image = tmp.path().join("rootfs.ext4");
+        let at = |name: &str| tmp.path().join(name).display().to_string();
+        // `struct vfs_cap_data`, revision 2 with the effective bit: one capability permitted.
+        let mut capability = Vec::new();
+        for word in [0x0200_0001_u32, CAP_NET_RAW as u32, 0, 0, 0] {
+            capability.extend_from_slice(&word.to_le_bytes());
+        }
+        fs::write(at("capability"), capability).expect("write the capability");
+        // A POSIX ACL as `getxattr` gives it: version 2, then (tag, permissions, id). The
+        // owner reads and writes, user 1000 reads, the group and the others get nothing.
+        let mut acl = 2_u32.to_le_bytes().to_vec();
+        for (tag, perm, id) in [
+            (0x01_u16, 6_u16, u32::MAX),
+            (0x02, 4, 1000),
+            (0x04, 0, u32::MAX),
+            (0x10, 4, u32::MAX),
+            (0x20, 0, u32::MAX),
+        ] {
+            acl.extend_from_slice(&tag.to_le_bytes());
+            acl.extend_from_slice(&perm.to_le_bytes());
+            acl.extend_from_slice(&id.to_le_bytes());
+        }
+        fs::write(at("acl"), acl).expect("write the ACL");
+        fs::write(at("line"), "root-only-42\n").expect("write the line");
+        let requests = format!(
+            "dump /bin/busybox {shell}\nmkdir cap\nwrite {shell} cap/sh\n\
+             sif cap/sh mode 0100755\nsif cap/sh uid 0\nsif cap/sh gid 0\n\
+             ea_set -f {capability} cap/sh security.capability\n\
+             write {line} mode-file\nwrite {line} acl-file\n\
+             sif mode-file mode 0100600\nsif mode-file uid 0\nsif mode-file gid 0\n\
+             sif acl-file mode 0100640\nsif acl-file uid 0\nsif acl-file gid 0\n\
+             ea_set -f {acl} acl-file system.posix_acl_access\n",
+            shell = at("busybox"),
+            capability = at("capability"),
+            line = at("line"),
+            acl = at("acl"),
+        );
+        fs::write(at("requests"), requests).expect("write the debugfs requests");
+        let out = std::process::Command::new(&debugfs)
+            .args(["-w", "-f", &at("requests")])
+            .arg(&image)
+            .output()
+            .expect("run debugfs");
+        let edits = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(out.status.success(), "debugfs failed:\n{edits}");
+
+        let text = run_guest_script(&vmlinux_path, rootfs_file, "", SCRIPT, b"XA-DONE");
+        for needle in [
+            // User 1000 has no capability of its own, and gets the file's from `/cap/sh`.
+            String::from("XA-PLAIN=0000000000000000"),
+            format!("XA-CAP={CAP_NET_RAW:016x}"),
+            // The mode keeps user 1000 out, and the ACL lets it in.
+            String::from("XA-MODE=cat: can't open '/mode-file': Permission denied"),
+            String::from("XA-ACL=root-only-42"),
+            String::from("XA-ROOT=root-only-42"),
+        ] {
+            assert!(
+                text.contains(&needle),
+                "the guest did not print {needle}\n--- hvc0 ---\n{text}\n--- debugfs ---\n{edits}"
+            );
+        }
+    }
+
     pub(super) fn run_linux_guest_has_overlayfs_and_erofs() {
         // An overlay of a tmpfs upper over a directory of the root: a file is read through it,
         // a write to it lands in the upper, and the lower keeps its last line. EROFS has no
@@ -6060,7 +6167,7 @@ mod x86_64_machine_tests {
         let image = open_disk(&image_path, false);
         let resolve = {
             let asked = Arc::clone(&asked);
-            move |memory: &MappedMemory<'_>, offset: u64, fault_len: u64| {
+            move |memory: &MappedMemory, offset: u64, fault_len: u64| {
                 asked.lock().expect("asked").push((offset, fault_len));
                 let unit = offset - offset % UNIT;
                 if (unit / UNIT).is_multiple_of(2) {
@@ -6160,7 +6267,7 @@ mod x86_64_machine_tests {
         let calls = Arc::new(AtomicUsize::new(0));
         let resolve = {
             let calls = Arc::clone(&calls);
-            move |_: &MappedMemory<'_>, _: u64, _: u64| {
+            move |_: &MappedMemory, _: u64, _: u64| {
                 calls.fetch_add(1, Ordering::AcqRel);
                 Err(PlatformError::Backend(5))
             }
@@ -6204,6 +6311,209 @@ mod x86_64_machine_tests {
         );
         assert!(calls.load(Ordering::Acquire) >= 1);
         machine.stop();
+    }
+
+    pub(super) fn run_mapped_memory_is_supplied_ahead_of_the_guest() {
+        // Three mapped devices. The first, an ext4 image, is supplied whole before the machine
+        // starts, from another thread: its resolver is never called. The second is left to its
+        // resolver until the guest has read its first line, then supplied whole from another
+        // thread while the guest runs: its resolver is not called again. The third is a file
+        // and has nothing to supply.
+        const UNIT: u64 = 64 * 1024;
+        const FIRST: &str = "echo \"AH-HOST=$(head -n 1 /dev/pmem1)\"; echo AH\"\"-FIRST\n";
+        const SCRIPT: &str = "mkdir /tmp/pm; mount -t ext4 -o dax /dev/pmem0 /tmp/pm; \
+            echo \"AH-MNT=$?\"; echo \"AH-EXEC=$(/tmp/pm/bin/busybox echo ran-$((6*7)))\"; \
+            echo ah-data-$((6*7)) > /tmp/pm/ah-file; sync; \
+            echo \"AH-READ=$(cat /tmp/pm/ah-file)\"; \
+            dd if=/dev/pmem1 of=/dev/null bs=1M 2>/dev/null; echo \"AH-DD=$?\"; \
+            echo \"AH-END=$(dd if=/dev/pmem1 bs=512 skip=8191 count=1 2>/dev/null | head -n 1)\"; \
+            echo guest-pmem1-0 > /dev/pmem1; sync; \
+            echo \"AH-GUEST=$(head -n 1 /dev/pmem1)\"; echo AH\"\"-DONE\n";
+
+        if !kvm_available() || !missing_watch_available() {
+            return;
+        }
+        let Some((vmlinux_path, rootfs_path)) = locate_fixture() else {
+            return;
+        };
+
+        let (tmp, rootfs_file) = copy_rootfs(&rootfs_path, "mapped-ahead");
+        let image_path = tmp.path().join("image.ext4");
+        fs::copy(&rootfs_path, &image_path).expect("copy the image");
+        let len = fs::metadata(&image_path)
+            .expect("image")
+            .len()
+            .next_multiple_of(PMEM_ALIGN);
+        open_disk(&image_path, true)
+            .set_len(len)
+            .expect("pad the image");
+        let image = fs::read(&image_path).expect("read the image");
+        let second_path = tmp.path().join("second.img");
+        let second_len = 2 * PMEM_ALIGN;
+        create_marked_disk(
+            &second_path,
+            second_len / 512,
+            &[(0, "host-pmem1-0\n"), (8191, "host-pmem1-end\n")],
+        );
+        let second = fs::read(&second_path).expect("read the second device's file");
+        let small_path = tmp.path().join("small.img");
+        create_marked_disk(&small_path, PMEM_ALIGN / 512, &[(0, "host-pmem2-0\n")]);
+
+        // Each resolver maps 64 KiB of its file around the touch and counts its calls.
+        let lazy = |path: &Path, len: u64, calls: &Arc<AtomicUsize>| {
+            let (file, calls) = (open_disk(path, false), Arc::clone(calls));
+            Mapped::Lazy(LazyMapped {
+                len,
+                resolve: Box::new(move |memory, offset, _| {
+                    calls.fetch_add(1, Ordering::AcqRel);
+                    let unit = offset - offset % UNIT;
+                    memory.map_piece(unit, file.as_fd(), unit, UNIT)
+                }),
+            })
+        };
+        let (image_calls, second_calls) =
+            (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let cfg = mapped_machine_cfg(
+            rootfs_file,
+            vec![
+                lazy(&image_path, len, &image_calls),
+                lazy(&second_path, second_len, &second_calls),
+                open_disk(&small_path, false).into(),
+            ],
+        );
+        let lens = [len, second_len, PMEM_ALIGN];
+
+        let mut kernel = File::open(&vmlinux_path).expect("open vmlinux");
+        let prepared = X86_64Machine::build(cfg, &mut kernel).expect("X86_64Machine::build");
+        let image_memory = prepared
+            .mapped_memory(0)
+            .expect("the first device's memory");
+        let second_memory = prepared
+            .mapped_memory(1)
+            .expect("the second device's memory");
+        assert!(
+            prepared.mapped_memory(2).is_none(),
+            "a device given as a file has memory to supply"
+        );
+        assert!(prepared.mapped_memory(3).is_none());
+
+        let supply_whole = |memory: &MappedMemory, path: &Path, len: u64| {
+            let (memory, file) = (memory.clone(), open_disk(path, false));
+            thread::spawn(move || memory.map_piece(0, file.as_fd(), 0, len))
+                .join()
+                .expect("supplying thread")
+        };
+        assert_eq!(supply_whole(&image_memory, &image_path, len), Ok(()));
+
+        let t0 = Instant::now();
+        let mut machine = prepared.start().expect("PreparedMachine::start");
+        assert!(machine.mapped_memory(2).is_none());
+        if !machine.wait_console(b"VIVID-FIXTURE-READY", t0 + BOOT_DEADLINE) {
+            guest_failure(machine, "guest did not print VIVID-FIXTURE-READY");
+        }
+        let deadline = Instant::now() + BOOT_DEADLINE;
+        if !wait_console_after(&machine, b"VIVID-FIXTURE-READY", b"# ", deadline) {
+            guest_failure(machine, "guest shell prompt did not appear");
+        }
+        write_all_console_input(&machine, FIRST.as_bytes(), deadline);
+        if !machine.wait_console(b"AH-FIRST", deadline) {
+            guest_failure(machine, "guest did not read the second device");
+        }
+        let calls_before = second_calls.load(Ordering::Acquire);
+        assert!(
+            calls_before >= 1,
+            "the second device's resolver was never called"
+        );
+
+        // The handle the running machine gives is the same memory. Some of it is there already.
+        let running_memory = machine
+            .mapped_memory(1)
+            .expect("the second device's memory");
+        assert_eq!(
+            supply_whole(&running_memory, &second_path, second_len),
+            Ok(())
+        );
+        write_all_console_input(&machine, SCRIPT.as_bytes(), deadline);
+        if !machine.wait_console(b"AH-DONE", deadline) {
+            guest_failure(machine, "guest script did not finish");
+        }
+        let text = String::from_utf8_lossy(&machine.console_output().snapshot()).into_owned();
+        for needle in [
+            "AH-HOST=host-pmem1-0",
+            "AH-MNT=0",
+            "AH-EXEC=ran-42",
+            "AH-READ=ah-data-42",
+            "AH-DD=0",
+            "AH-END=host-pmem1-end",
+            "AH-GUEST=guest-pmem1-0",
+        ] {
+            assert!(
+                text.contains(needle),
+                "the guest did not print {needle}\n--- hvc0 ---\n{text}"
+            );
+        }
+        assert_eq!(
+            image_calls.load(Ordering::Acquire),
+            0,
+            "the resolver of memory supplied before the start was called"
+        );
+        assert_eq!(
+            second_calls.load(Ordering::Acquire),
+            calls_before,
+            "the resolver was called for memory that had been supplied"
+        );
+
+        // Supplying again, by a mapping or by a copy, leaves what the guest wrote.
+        machine.pause().expect("pause");
+        let image_now = read_mapped(&machine, &lens, 0);
+        let second_now = read_mapped(&machine, &lens, 1);
+        assert!(image_now != image, "the guest wrote nothing to the image");
+        assert!(second_now.starts_with(b"guest-pmem1-0\n"));
+        assert!(second_now[14..] == second[14..]);
+        let page = rvisor_kernel_platform::dirty_page_bytes();
+        // The guest read all of the second device. What was supplied ahead of it is still the
+        // file's: the machine's own pages are the one the guest wrote and one for each call
+        // of the resolver, at most.
+        let kept: u64 = capture_mapped(&machine, 1, second_len)
+            .iter()
+            .map(|(_, bytes)| bytes.len() as u64)
+            .sum();
+        assert!(
+            kept >= page && kept <= (calls_before as u64 + 1) * page,
+            "{kept} bytes of the second device are the machine's own after {calls_before} calls"
+        );
+        assert_eq!(supply_whole(&image_memory, &image_path, len), Ok(()));
+        assert_eq!(
+            supply_whole(&second_memory, &second_path, second_len),
+            Ok(())
+        );
+        assert_eq!(second_memory.fill(0, &vec![0xaa; page as usize]), Ok(()));
+        assert!(read_mapped(&machine, &lens, 0) == image_now);
+        assert!(read_mapped(&machine, &lens, 1) == second_now);
+        machine.resume();
+
+        let reset_deadline = Instant::now() + RESET_DEADLINE;
+        write_all_console_input(&machine, b"reboot -f\n", reset_deadline);
+        if machine.wait_exit(reset_deadline) != Some(MachineExit::Reset) {
+            guest_failure(machine, "reboot -f did not reset the machine");
+        }
+        machine.stop();
+        drop(machine);
+
+        // A handle does not outlive the machine's memory.
+        assert_eq!(
+            supply_whole(&image_memory, &image_path, len),
+            Err(PlatformError::InvalidArgument)
+        );
+        assert_eq!(
+            second_memory.fill(0, &vec![0u8; page as usize]),
+            Err(PlatformError::InvalidArgument)
+        );
+        assert!(
+            fs::read(&image_path).expect("read the image") == image,
+            "the guest's writes reached the image"
+        );
+        assert!(fs::read(&second_path).expect("read the second device's file") == second);
     }
 
     /// What `save_mapped` handed over for one device, in the order given.
@@ -9013,6 +9323,16 @@ fn linux_root_is_writable_on_plain_and_quota_images() {
     x86_64_machine_tests::run_linux_root_is_writable_on_plain_and_quota_images();
 }
 
+/// The guest kernel has ext4's security and ACL attributes: a file capability on the root disk
+/// takes effect for an unprivileged user, and an ACL lets in a user the mode keeps out.
+#[test]
+fn linux_guest_honours_file_capabilities_and_acls_on_ext4() {
+    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+    eprintln!("skipping x86-64 Vivid ext4 attribute test on non-x86_64 Linux target");
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    x86_64_machine_tests::run_linux_guest_honours_file_capabilities_and_acls_on_ext4();
+}
+
 /// The Linux guest mounts an overlay whose writes land in the upper and leave the lower alone,
 /// and has EROFS among its filesystems.
 #[test]
@@ -9062,6 +9382,17 @@ fn linux_guest_uses_lazily_supplied_mapped_memory() {
     eprintln!("skipping x86-64 Vivid lazy mapped memory test on non-x86_64 Linux target");
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     x86_64_machine_tests::run_linux_guest_uses_lazily_supplied_mapped_memory();
+}
+
+/// Mapped memory can be supplied ahead of the guest from any thread, before the machine starts
+/// and while it runs: the resolver is not called for what is there, and supplying again leaves
+/// what the guest wrote.
+#[test]
+fn mapped_memory_is_supplied_ahead_of_the_guest() {
+    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+    eprintln!("skipping x86-64 Vivid supply-ahead test on non-x86_64 Linux target");
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    x86_64_machine_tests::run_mapped_memory_is_supplied_ahead_of_the_guest();
 }
 
 /// A resolver that fails leaves its page inaccessible: the vCPU that touches it ends the machine
