@@ -511,11 +511,15 @@ impl DurableApplyQueue {
         }
         if drained > 0 {
             self.pending_count.fetch_sub(drained, Ordering::Release);
-            if guard.slots.is_empty()
-                && std::mem::take(&mut guard.watched)
+            if guard.watched
+                && !guard
+                    .slots
+                    .iter()
+                    .any(|slot| slot.status == ApplySlotStatus::Parked)
                 && let Some(registry) = self.registry.upgrade()
             {
                 registry.remove(self);
+                guard.watched = false;
             }
             if guard.waiters > 0 {
                 self.cv.notify_all();
@@ -737,6 +741,16 @@ impl ApplyQueues {
     fn parked_apply_mark(&self) -> Option<u64> {
         let mark = self.parked_applies.load(Ordering::Acquire);
         mark.is_multiple_of(PARKED_APPLY_STARTED).then_some(mark)
+    }
+
+    fn collect_deltas<T>(&self, collect: impl FnOnce() -> T) -> Option<T> {
+        let mark = self.parked_apply_mark()?;
+        let deltas = collect();
+        #[cfg(test)]
+        if let Some(pause) = parked_export::AFTER_COLLECT.take() {
+            pause();
+        }
+        (self.parked_apply_mark() == Some(mark)).then_some(deltas)
     }
 
     fn parked_apply_started(&self) {
@@ -2463,17 +2477,6 @@ impl DataService {
         let mut deferred = false;
 
         for entry in snapshot {
-            let Some(mark) = self.apply_queues.parked_apply_mark() else {
-                deferred = true;
-                continue;
-            };
-            let whole = || {
-                #[cfg(test)]
-                if let Some(pause) = parked_export::AFTER_COLLECT.take() {
-                    pause();
-                }
-                self.apply_queues.parked_apply_mark() == Some(mark)
-            };
             let mut all_ok = !any_blackout;
             let mut send = |recovering: bool, to_region: &dyn Fn(&str) -> bool| {
                 for region in &active_peers {
@@ -2493,19 +2496,6 @@ impl DataService {
                 PrimitiveBody::Dict(dict) => {
                     // Dirty incremental deltas for steady-state (`Healthy` / `Degraded`) peers,
                     // and the full anti-entropy set for any `Recovering` peers.
-                    let dirty = dict
-                        .has_dirty_deltas()
-                        .then(|| dict.export_dirty_deltas_with_gen(&self.spiller).ok())
-                        .flatten()
-                        .filter(|(_, deltas)| !deltas.is_empty());
-                    let full = (!recovering_peers.is_empty())
-                        .then(|| dict.export_deltas(true, false, &self.spiller).ok())
-                        .flatten()
-                        .filter(|deltas| !deltas.is_empty());
-                    if (dirty.is_some() || full.is_some()) && !whole() {
-                        deferred = true;
-                        continue;
-                    }
                     let send_dict = |region: &str, deltas: &[DictDeltaEntry]| {
                         self.remote_regions
                             .send_dict_delta(
@@ -2517,28 +2507,36 @@ impl DataService {
                             )
                             .is_ok()
                     };
-                    if let Some((_, deltas)) = &dirty {
-                        send(false, &|region| send_dict(region, deltas));
+                    let Some(dirty) = self.apply_queues.collect_deltas(|| {
+                        dict.has_dirty_deltas()
+                            .then(|| dict.export_dirty_deltas_with_gen(&self.spiller).ok())
+                            .flatten()
+                            .filter(|(_, deltas)| !deltas.is_empty())
+                    }) else {
+                        deferred = true;
+                        continue;
+                    };
+                    let dirty_gen = dirty.map(|(gen_at_collect, deltas)| {
+                        send(false, &|region| send_dict(region, &deltas));
+                        gen_at_collect
+                    });
+                    if !recovering_peers.is_empty() {
+                        let Some(full) = self
+                            .apply_queues
+                            .collect_deltas(|| dict.export_deltas(true, false, &self.spiller).ok())
+                        else {
+                            deferred = true;
+                            continue;
+                        };
+                        if let Some(deltas) = full.filter(|deltas| !deltas.is_empty()) {
+                            send(true, &|region| send_dict(region, &deltas));
+                        }
                     }
-                    if let Some(deltas) = &full {
-                        send(true, &|region| send_dict(region, deltas));
-                    }
-                    if all_ok && let Some((snap_gen, _)) = dirty {
+                    if all_ok && let Some(snap_gen) = dirty_gen {
                         dict.clear_dirty_up_to(snap_gen);
                     }
                 }
                 PrimitiveBody::Counter(counter) => {
-                    let dirty = counter
-                        .is_dirty()
-                        .then(|| counter.export_delta_with_gen())
-                        .filter(|(_, slots)| !slots.is_empty());
-                    let full = (!recovering_peers.is_empty())
-                        .then(|| counter.export_delta(false))
-                        .filter(|slots| !slots.is_empty());
-                    if (dirty.is_some() || full.is_some()) && !whole() {
-                        deferred = true;
-                        continue;
-                    }
                     let send_counter = |region: &str, slots: &[CounterDeltaSlot]| {
                         self.remote_regions
                             .send_counter_delta(
@@ -2550,13 +2548,32 @@ impl DataService {
                             )
                             .is_ok()
                     };
-                    if let Some((_, slots)) = &dirty {
-                        send(false, &|region| send_counter(region, slots));
+                    let Some(dirty) = self.apply_queues.collect_deltas(|| {
+                        counter
+                            .is_dirty()
+                            .then(|| counter.export_delta_with_gen())
+                            .filter(|(_, slots)| !slots.is_empty())
+                    }) else {
+                        deferred = true;
+                        continue;
+                    };
+                    let dirty_gen = dirty.map(|(gen_at_collect, deltas)| {
+                        send(false, &|region| send_counter(region, &deltas));
+                        gen_at_collect
+                    });
+                    if !recovering_peers.is_empty() {
+                        let Some(full) = self
+                            .apply_queues
+                            .collect_deltas(|| counter.export_delta(false))
+                        else {
+                            deferred = true;
+                            continue;
+                        };
+                        if !full.is_empty() {
+                            send(true, &|region| send_counter(region, &full));
+                        }
                     }
-                    if let Some(slots) = &full {
-                        send(true, &|region| send_counter(region, slots));
-                    }
-                    if all_ok && let Some((snap_gen, _)) = dirty {
+                    if all_ok && let Some(snap_gen) = dirty_gen {
                         counter.clear_dirty_up_to(snap_gen);
                     }
                 }
@@ -8049,6 +8066,10 @@ impl DataService {
         last_applied_index: u64,
         last_applied_term: LeaderTerm,
     ) -> Result<FrozenDataSnapshot, DataError> {
+        #[cfg(test)]
+        if let Some(pause) = parked_export::BEFORE_CAPTURE_MARK.take() {
+            pause();
+        }
         let mark = self.apply_queues.snapshot_mark()?;
         let (next_object_id, live_entries): (u64, Vec<Arc<ObjectEntry>>) = {
             let cat = self.catalog.read().unwrap_or_else(|e| e.into_inner());
@@ -8147,6 +8168,11 @@ impl DataService {
         if self.apply_queues.snapshot_mark()? != mark {
             return Err(DataError::Timeout(
                 "parked write applied during snapshot capture".into(),
+            ));
+        }
+        if last_applied_index < *self.applied_index.lock().unwrap_or_else(|e| e.into_inner()) {
+            return Err(DataError::Timeout(
+                "snapshot index is behind the service's applied index".into(),
             ));
         }
         Ok(FrozenDataSnapshot {
