@@ -8061,7 +8061,8 @@ combined with `--restore-fault`.
   clocks (below) were added after it and did not run in them. Commands 7 to 10 ran `757ccee0`, which has those
   checks, later the same day on the same machine and card. Commands 11 to 16 ran `57b02f70`, later again the same
   day on the same machine and card: it answers a review of `757ccee0`'s code (the host's clock is checked over the
-  whole row, a start of the watch after the source fails the row, and the checks after the clone's `Ready` are one
+  whole row, a start of the watch after the source fails a row in which the clone fits, and the checks after the
+  clone's `Ready` are one
   function that the crate's tests drive without a card). Commands 17 and 18 ran `9a10e54d`, later again the same
   day on the same machine and card: it answers a review of `57b02f70`'s code (every check of the watch compares
   the watch's first sample with the start of the source, on the path that skips the clone as well; an
@@ -8307,9 +8308,9 @@ the row.
 ### Not Measured Here
 
 - 40 GiB at a commit that has the clock checks (the 24 GiB rows of commands 16 and 18 take the same path); any repeat of
-  a condition on one commit; `--runs` above 1; a row in which a clock check fires on a real step, or in which the
-  watch started late or could not take its closing sample (the first of those two has a unit test, the second
-  none).
+  a condition on one commit under comparable load; `--runs` above 1; a row in which a clock check fires on a real
+  step, or in which the watch started late or could not take its closing sample (the first of those two has a unit
+  test, the second none).
 - The native and `runsc` columns: the clone mode has none.
 - A clone through a worker or the SDK; warden replacement; MIG; arm64; bare metal.
 
