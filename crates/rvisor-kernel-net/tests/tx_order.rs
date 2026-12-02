@@ -121,8 +121,18 @@ fn run_flow() -> Result<(), String> {
 fn stall_report(stack: &NetStack, sock: TcpSocketId, now_us: u64) -> String {
     const TCP_INFO: i32 = 11;
     let mut info = [0u8; 104];
-    let _ = stack.tcp_getsockopt(sock, IPPROTO_TCP, TCP_INFO, &mut info, now_us);
+    let read = stack.tcp_getsockopt(sock, IPPROTO_TCP, TCP_INFO, &mut info, now_us);
     let word = |at: usize| u32::from_le_bytes(info[at..at + 4].try_into().unwrap());
+    let tcp = match read {
+        Ok(len) if len >= 84 => format!(
+            "tcp_info unacked {} segments, cwnd {}, ca_state {}, retransmits {}",
+            word(24),
+            word(80),
+            info[1],
+            info[2]
+        ),
+        other => format!("TCP_INFO unavailable ({other:?})"),
+    };
     let dev = stack.proc_net_dev();
     let eth0: Vec<&str> = dev
         .lines()
@@ -131,11 +141,7 @@ fn stall_report(stack: &NetStack, sock: TcpSocketId, now_us: u64) -> String {
         .split_whitespace()
         .collect();
     format!(
-        "tcp_info unacked {} segments, cwnd {}, ca_state {}, retransmits {}; eth0 sent {} frames, dropped {}",
-        word(24),
-        word(80),
-        info[1],
-        info[2],
+        "{tcp}; eth0 sent {} frames, dropped {}",
         eth0.get(10).unwrap_or(&"?"),
         eth0.get(12).unwrap_or(&"?"),
     )
