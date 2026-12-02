@@ -2319,7 +2319,7 @@ fn missing_watch_available() -> bool {
     match ram.watch_missing(&[(0, PMEM_ALIGN)], |_, _| Ok(())) {
         Ok(_) => true,
         Err(PlatformError::Unsupported) => {
-            eprintln!("skipping Vivid lazy mapped memory test: no kernel-mode userfaultfd");
+            eprintln!("skipping arm64 Vivid missing-memory test: no kernel-mode userfaultfd");
             false
         }
         Err(err) => panic!("watch_missing: {err:?}"),
@@ -2673,14 +2673,13 @@ fn mapped_memory_is_supplied_ahead_of_the_guest() {
     let page = dirty_page_bytes();
     // The guest read all of the second device. On arm64 a read leaves a page the file's even
     // when the vCPU waited for it, so the machine's own is the one page the guest wrote.
-    let kept: u64 = capture_mapped(&machine, 1, second_len)
-        .iter()
-        .map(|(_, bytes)| bytes.len() as u64)
-        .sum();
+    let kept = capture_mapped(&machine, 1, second_len);
     assert_eq!(
-        kept, page,
-        "{kept} bytes of the second device are the machine's own after {calls_before} calls"
+        kept.iter().map(|(at, bytes)| (*at, bytes.len())).collect::<Vec<_>>(),
+        [(0, page as usize)],
+        "the machine's own pages of the second device after {calls_before} calls"
     );
+    assert!(kept[0].1 == second_now[..page as usize]);
     assert_eq!(supply_whole(&image_memory, &image_path, len), Ok(()));
     assert_eq!(
         supply_whole(&second_memory, &second_path, second_len),
@@ -6638,14 +6637,10 @@ where
     P: FnOnce(RamImage) -> io::Result<R>,
     R: FnMut(u64, u64) -> io::Result<()> + Send + 'static,
 {
-    match Arm64Machine::restore_partial(config, state, missing, prepare) {
-        Ok(prepared) => Some(prepared),
-        Err(Error::Platform(PlatformError::Unsupported)) => {
-            eprintln!("skipping arm64 Vivid partial restore test: no kernel-mode userfaultfd");
-            None
-        }
-        Err(err) => panic!("restore_partial: {err:?}"),
+    if !missing_watch_available() {
+        return None;
     }
+    Some(Arm64Machine::restore_partial(config, state, missing, prepare).expect("restore_partial"))
 }
 
 fn in_ranges(offset: u64, ranges: &[(u64, u64)]) -> bool {
@@ -6995,7 +6990,7 @@ fn restore_partial_whole_image_missing_linux_guest() {
     let deadline = Instant::now() + LINUX_BOOT_DEADLINE;
     write_all_console_input(&machine, b"echo \"CM\"\"D1:$(uname -s):END\"\n", deadline);
     let cmd1 = wait_console_line_containing(&mut machine, "CMD1:", ":END", deadline, "CMD1");
-    assert!(cmd1.contains("CMD1:Linux:END"), "{cmd1}");
+    assert_eq!(cmd1, "CMD1:Linux:END");
     wait_prompt_after(&mut machine, cmd1.as_bytes(), deadline, "CMD1");
     write_all_console_input(
         &machine,
@@ -7003,10 +6998,8 @@ fn restore_partial_whole_image_missing_linux_guest() {
         deadline,
     );
     let cmd2 = wait_console_line_containing(&mut machine, "CMD2:", ":END", deadline, "CMD2");
-    assert!(
-        cmd2.contains("CMD2:vivid-partial-secret-4291:END"),
-        "{cmd2}"
-    );
+    assert_eq!(cmd2, "CMD2:vivid-partial-secret-4291:END");
+    wait_prompt_after(&mut machine, cmd2.as_bytes(), deadline, "CMD2");
     assert_eq!(machine.stop(), MachineExit::Stopped);
     drop(machine);
 
