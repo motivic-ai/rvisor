@@ -46,9 +46,9 @@ use rvisor_warden_snapshot::{
 use crate::cgroup::HostCgroupBridge;
 use crate::error::WardenError;
 use crate::fs_mount::{
-    CONSOLE_FDS_KIND, ConsoleFdSnapshot, ConsoleTtyState, PROC_META_KIND, ProcMetaSnapshot,
-    RVFS_FS_KIND, RVPT_TABLE_NAME, RootSource, SandboxFs, SandboxFsConfig, WardenDataFile,
-    WeakMmHost,
+    CONSOLE_FDS_KIND, ConsoleFdSnapshot, ConsoleOutputPump, ConsoleTtyState, PROC_META_KIND,
+    ProcMetaSnapshot, RVFS_FS_KIND, RVPT_TABLE_NAME, RootSource, SandboxFs, SandboxFsConfig,
+    WardenDataFile, WeakMmHost,
 };
 use crate::guestfs_bridge::{
     ForkTxHandler, WardenGuestSignalSink, WardenGuestTxBackend, WardenGuestTxHandle,
@@ -294,6 +294,7 @@ pub struct RunningSandbox {
     completed: bool,
     live_snapshot: Arc<dyn LiveSnapshotOps>,
     tty: Option<TtyHandle>,
+    console_output: Arc<ConsoleOutputPump>,
     installed_gpus: Option<Weak<InstalledSandboxGpus>>,
     guest_tx: Option<WardenGuestTxHandle>,
     pass_driver: Option<BackgroundPassHandle>,
@@ -1740,6 +1741,7 @@ impl RunningSandbox {
         }
         let fs_guard = fs.snapshot_guard();
         let tty = fs.tty_handle();
+        let console_output = fs.console_output();
         let installed_gpus = fs.installed_gpus().map(Arc::downgrade);
         let guestfs = Arc::clone(fs.guestfs());
         let cgroup_controller = fs.cgroup_controller().cloned();
@@ -2070,6 +2072,7 @@ impl RunningSandbox {
             completed: false,
             live_snapshot,
             tty,
+            console_output,
             installed_gpus,
             guest_tx: None,
             pass_driver: None,
@@ -2181,6 +2184,14 @@ impl RunningSandbox {
         self.control.send_sigkill(&ctrl_thread)
     }
 
+    pub fn discard_console_output(&self) {
+        self.console_output.discard();
+    }
+
+    pub(crate) fn console_output(&self) -> Arc<ConsoleOutputPump> {
+        Arc::clone(&self.console_output)
+    }
+
     /// Return a cloneable [`TaskControl`] handle to this running sandbox.
     pub fn task_control(&self) -> TaskControl {
         self.control.clone()
@@ -2286,11 +2297,13 @@ impl RunningSandbox {
         let control = self.control.clone();
         let quiescence = Arc::clone(&self.quiescence);
         let breaches = Arc::clone(&self.lease_breaches);
+        let console_output = Arc::clone(&self.console_output);
         guardian.set_breach_callback(Arc::new(move |ev: &DeadlineBreachEvent| {
             breaches
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .push(ev.clone());
+            console_output.discard();
             let ctrl_thread = quiescence.register();
             let _ = control.send_sigkill(&ctrl_thread);
         }));
@@ -2498,7 +2511,9 @@ impl Drop for RunningSandbox {
             tx.signal_stop();
         }
         self.guestfs.set_signal_sink(None);
+        self.guestfs.set_ready_sink(None);
         if !self.completed {
+            self.console_output.discard();
             let _ = self.send_sigkill();
         }
         self.join_runner();

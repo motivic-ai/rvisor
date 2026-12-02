@@ -42,7 +42,7 @@ use crate::fs::{
 use crate::fs_context::FsContextTable;
 use crate::lock::FileLocks;
 use crate::memfs::{DirectoryFileOps, MemFileStore, SymlinkFileOps};
-use crate::mount::{MountTable, PathHandle, PinnedPath};
+use crate::mount::{MountAttempt, MountTable, PathHandle, PinnedPath};
 use crate::ops::{
     CallerFile, FileKind, FileOpContext, FileOps, FileOpsRegistry, GuestMemoryIo, IoctlFileContext,
     MmapRequest, ReadinessListener,
@@ -359,18 +359,32 @@ impl Vfs {
         child_fs: Arc<Filesystem>,
         flags: MountFlags,
     ) -> Result<Handle<Mount>, Errno> {
-        let target = self.lookup_path(
-            thread,
-            fs_ctx,
-            mountpoint_path,
-            LookupFlags::FOLLOW_LAST_SYMLINK | LookupFlags::MUST_BE_DIR,
-        )?;
-        self.memory_tracker.register(&child_fs);
-        let res = self
-            .mounts
-            .mount(thread, target.mount, target.dentry, child_fs, flags);
-        self.unpin_path(thread, target);
-        res
+        loop {
+            let target = self.lookup_path(
+                thread,
+                fs_ctx,
+                mountpoint_path,
+                LookupFlags::FOLLOW_LAST_SYMLINK | LookupFlags::MUST_BE_DIR,
+            )?;
+            let target_dentry = target.dentry;
+            let attempt = self.mounts.try_mount_if_not_pending(
+                thread,
+                target.mount,
+                target_dentry,
+                Arc::clone(&child_fs),
+                flags,
+            );
+            self.unpin_path(thread, target);
+            match attempt? {
+                MountAttempt::Mounted(m) => {
+                    self.memory_tracker.register(&child_fs);
+                    return Ok(m);
+                }
+                MountAttempt::PendingDir(parent_fs) => {
+                    parent_fs.wait_dir_self_pending(target_dentry);
+                }
+            }
+        }
     }
 
     /// Unmount the filesystem mounted at `mountpoint_path`.

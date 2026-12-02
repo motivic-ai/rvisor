@@ -2765,3 +2765,115 @@ backends:       native, systrap, ptrace, kvm
 - **`ptrace` (x86-64):** Ranges overlap (`3411.6..3685.4` vs `3606.3..3613.4 us/iter`, median `-63.9 us/iter`, `default` spread `273.8 us/iter`), so `ptrace` is undecided on this shared host.
 - **vCPU reuse deferred:** Keeping the vCPU as well measured about 0.74 ms less per iteration on nested KVM in an earlier version of this pull request and was removed because of the defect in #1693.
 - **Pool bound (`MAX_IDLE_TASK_THREADS = 8`):** Serial process creation needs 1 parked thread for 100% reuse; capping at 8 covers typical short shell pipelines and small thread bursts while keeping idle overhead bounded to 8 host threads, 0 live vCPUs, and 0 `QuiescenceDomain` slots.
+
+---
+
+## Task Pool vCPU Reuse Comparison (`process_churn`, issues #1693 and #1830)
+
+Compares the two pooled `WardenSpawner` modes on `process_churn` (`N ∈ {0, 200, 800}`, 1 warm-up + 5 timed runs per `(column, N)` per invocation), both in one invocation via `--pool threads,default` (`RVISOR_TASK_POOL`):
+- `threads`: park up to `MAX_IDLE_TASK_THREADS` (`8`) finished worker threads; the vCPU is destroyed before parking and each task gets a fresh one (what `default` did before this change).
+- `default`: the parked thread also keeps its vCPU, reset with `Platform::reset_vcpu`, for the next task. On a backend that returns `Unsupported` (x86-64 `ptrace`, the only one today) the pool stops asking after the first park and behaves as `threads`.
+
+- **Command:** `cargo xtask fixtures --arch x86_64`, then three back-to-back invocations of:
+  ```text
+  cargo bench -p rvisor-warden --bench process_churn -- --pool threads,default
+  ```
+- **Commit:** `82bfef7b4785e22bfb155eba209c20c6262f7a9a`
+- **Toolchain & build profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `cargo 1.100.0 (3acc79c0c 2026-11-05)`, `bench` profile (`optimized`, `rvisor-warden v1` built alongside the bench target)
+- **Machine:** Intel(R) Xeon(R) 6975P-C (192 logical CPUs, `x86_64`, 64-byte cache lines, 4 KiB pages), 371 GiB RAM, virtual machine with nested `/dev/kvm`, Linux `7.0.0-1017-aws`
+- **Host load (1m / 5m / 15m):** shared machine, other builds and tests running; Run 1 before `12.77 11.80 10.44` / after `4.75 9.01 9.59`; Run 2 before `4.75 9.01 9.59` / after `4.23 7.47 8.95`; Run 3 before `4.23 7.47 8.95` / after `8.66 7.77 8.84`
+- **Exit status:** `0` for all 3 invocations
+- **Not verified here:** `arm64`, bare-metal Linux (non-nested KVM), and an unshared/idle host.
+
+### Three-Run Slope Summary (`(median(800) - median(0)) / 800`, us/iter)
+
+| Column | Variant | R1 (us/iter) | R2 (us/iter) | R3 (us/iter) | Median (us/iter) | Min..Max (us/iter) | Spread | Delta vs `threads` (median) | Per-run delta (`default - threads`) |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---|
+| `native` | `—` | `299.6` | `295.3` | `305.6` | `299.6` | `295.3..305.6` | `10.3` | — | — |
+| `systrap` | `threads` | `2483.3` | `2546.7` | `2707.1` | `2546.7` | `2483.3..2707.1` | `223.8` | — | — |
+| `systrap` | `default` | `2454.0` | `2563.4` | `2628.6` | `2563.4` | `2454.0..2628.6` | `174.6` | `+16.7` (`+0.7%`) | `-29.3`, `+16.7`, `-78.5` |
+| `ptrace` | `threads` | `3670.8` | `3662.1` | `3846.0` | `3670.8` | `3662.1..3846.0` | `183.9` | — | — |
+| `ptrace` | `default` | `3667.9` | `3676.5` | `3803.1` | `3676.5` | `3667.9..3803.1` | `135.2` | `+5.7` (`+0.2%`) | `-2.9`, `+14.4`, `-42.9` |
+| `kvm` | `threads` | `4006.2` | `4197.4` | `4115.9` | `4115.9` | `4006.2..4197.4` | `191.2` | — | — |
+| `kvm` | `default` | `3334.7` | `3379.8` | `3340.1` | `3340.1` | `3334.7..3379.8` | `45.1` | `-775.8` (`-18.8%`) | `-671.5`, `-817.6`, `-775.8` |
+
+### What was decided
+
+- **`kvm`: reuse is faster, and stays on by default.** The slope falls from `4006.2..4197.4` to `3334.7..3379.8` us/iter. The ranges do not overlap: the slowest `default` run is `626.4` us/iter below the fastest `threads` run, against a wider spread of `191.2` us/iter. Per run the saving is `671.5`, `817.6` and `775.8` us per `fork` + `execve` + `exit` + `wait4`. The backend-level benchmark (`vcpu_reuse` in `crates/rvisor-kernel-platform/BENCHMARKS.md`) measured `630.96..641.02` us saved per vCPU on the same kind of host; the warden-level saving is at or above that in every run.
+- **`systrap`: nothing decided on cost.** `2483.3..2707.1` against `2454.0..2628.6` us/iter; the ranges overlap and the per-run difference changes sign. Consistent with `vcpu_reuse`, where a systrap vCPU costs about 2 us either way. Reuse stays on there because one rule for every backend is simpler and nothing shows a cost.
+- **`ptrace`: nothing decided, as expected.** `reset_vcpu` returns `Unsupported`, so after the first park the two modes run the same code. `3662.1..3846.0` against `3667.9..3803.1` us/iter.
+- **`RVISOR_TASK_POOL` stays** with `off`, `threads` and `default`, as the switch this benchmark compares with.
+
+### Raw Output (Runs 1–3)
+
+```text
+=== RUN 1 LOADAVG_BEFORE: 12.77 11.80 10.44 4/8325 3158391 ===
+=== process_churn: BusyBox fork + execve + exit + wait4 ===
+workload:       /bin/sh -c 'i=0; while [ $i -lt N ]; do /bin/true; i=$((i+1)); done'
+iters:          0, 200, 800  (warmup=1, runs=5)
+warden_version: rvisor-warden v1
+task_pool:      threads,default
+build_profile:  bench/release (optimised)
+arch:           x86_64
+kernel:         7.0.0-1017-aws
+cpu:            Intel(R) Xeon(R) 6975P-C
+logical_cpus:   192
+virtualization: yes (hypervisor flag; Amazon EC2 c8i.48xlarge)
+loadavg_1m:     before=12.77 after=4.75
+backends:       native, systrap/threads, systrap/default, ptrace/threads, ptrace/default, kvm/threads, kvm/default
+
+| Metric | native | systrap/threads | systrap/default | ptrace/threads | ptrace/default | kvm/threads | kvm/default |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Start-up (N=0), ms | 1.23 (1.12..1.36) | 9.44 (7.52..10.14) | 7.66 (7.17..8.11) | 7.64 (7.39..7.71) | 7.12 (6.98..7.36) | 34.78 (30.99..37.32) | 34.46 (26.46..35.81) |
+| Wall time (N=200), ms | 64.78 (61.63..65.24) | 506.21 (499.90..539.40) | 488.05 (483.00..530.94) | 730.71 (710.09..750.08) | 725.55 (712.82..752.37) | 823.27 (819.95..835.16) | 691.96 (688.69..739.36) |
+| Wall time (N=800), ms | 240.95 (239.19..245.05) | 1996.05 (1947.40..2030.46) | 1970.90 (1937.17..2139.59) | 2944.29 (2923.40..2965.80) | 2941.43 (2896.49..2981.92) | 3239.72 (3217.10..3368.23) | 2702.21 (2666.75..2722.63) |
+| Slope (0..800), us/iter | 299.6 | 2483.3 | 2454.0 | 3670.8 | 3667.9 | 4006.2 | 3334.7 |
+| Slope ratio vs native | 1.00x | 8.29x | 8.19x | 12.25x | 12.24x | 13.37x | 11.13x |
+=== RUN 1 EXIT=0 LOADAVG_AFTER: 4.75 9.01 9.59 3/8324 3298641 ===
+=== RUN 2 LOADAVG_BEFORE: 4.75 9.01 9.59 4/8324 3298642 ===
+=== process_churn: BusyBox fork + execve + exit + wait4 ===
+workload:       /bin/sh -c 'i=0; while [ $i -lt N ]; do /bin/true; i=$((i+1)); done'
+iters:          0, 200, 800  (warmup=1, runs=5)
+warden_version: rvisor-warden v1
+task_pool:      threads,default
+build_profile:  bench/release (optimised)
+arch:           x86_64
+kernel:         7.0.0-1017-aws
+cpu:            Intel(R) Xeon(R) 6975P-C
+logical_cpus:   192
+virtualization: yes (hypervisor flag; Amazon EC2 c8i.48xlarge)
+loadavg_1m:     before=4.75 after=4.23
+backends:       native, systrap/threads, systrap/default, ptrace/threads, ptrace/default, kvm/threads, kvm/default
+
+| Metric | native | systrap/threads | systrap/default | ptrace/threads | ptrace/default | kvm/threads | kvm/default |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Start-up (N=0), ms | 1.48 (1.07..2.03) | 8.30 (7.35..10.24) | 7.71 (7.10..9.39) | 8.30 (7.36..10.26) | 7.35 (6.91..9.53) | 33.70 (30.18..37.86) | 31.98 (27.33..42.45) |
+| Wall time (N=200), ms | 63.52 (60.13..64.69) | 495.52 (484.50..535.37) | 524.95 (492.72..536.56) | 721.79 (694.63..776.31) | 715.94 (701.00..731.83) | 838.08 (822.24..865.86) | 707.02 (692.90..733.09) |
+| Wall time (N=800), ms | 237.71 (229.41..270.20) | 2045.67 (1979.90..2293.57) | 2058.44 (2009.81..2208.96) | 2937.98 (2784.08..3042.55) | 2948.52 (2936.62..3110.37) | 3391.59 (3249.42..3405.96) | 2735.80 (2666.42..2753.62) |
+| Slope (0..800), us/iter | 295.3 | 2546.7 | 2563.4 | 3662.1 | 3676.5 | 4197.4 | 3379.8 |
+| Slope ratio vs native | 1.00x | 8.62x | 8.68x | 12.40x | 12.45x | 14.21x | 11.45x |
+=== RUN 2 EXIT=0 LOADAVG_AFTER: 4.23 7.47 8.95 3/8300 3444800 ===
+=== RUN 3 LOADAVG_BEFORE: 4.23 7.47 8.95 4/8300 3444801 ===
+=== process_churn: BusyBox fork + execve + exit + wait4 ===
+workload:       /bin/sh -c 'i=0; while [ $i -lt N ]; do /bin/true; i=$((i+1)); done'
+iters:          0, 200, 800  (warmup=1, runs=5)
+warden_version: rvisor-warden v1
+task_pool:      threads,default
+build_profile:  bench/release (optimised)
+arch:           x86_64
+kernel:         7.0.0-1017-aws
+cpu:            Intel(R) Xeon(R) 6975P-C
+logical_cpus:   192
+virtualization: yes (hypervisor flag; Amazon EC2 c8i.48xlarge)
+loadavg_1m:     before=4.14 after=8.66
+backends:       native, systrap/threads, systrap/default, ptrace/threads, ptrace/default, kvm/threads, kvm/default
+
+| Metric | native | systrap/threads | systrap/default | ptrace/threads | ptrace/default | kvm/threads | kvm/default |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Start-up (N=0), ms | 1.51 (1.29..1.79) | 8.95 (8.86..9.39) | 8.24 (8.09..13.05) | 7.73 (7.18..13.75) | 7.42 (7.27..8.27) | 37.99 (31.40..58.21) | 37.32 (32.52..47.33) |
+| Wall time (N=200), ms | 66.39 (62.70..71.87) | 517.04 (510.87..584.99) | 538.95 (510.42..564.60) | 742.08 (717.23..795.14) | 781.42 (690.48..813.11) | 854.99 (834.69..881.05) | 709.44 (703.58..730.28) |
+| Wall time (N=800), ms | 246.01 (239.01..267.72) | 2174.65 (2042.24..2447.18) | 2111.12 (2025.03..2432.15) | 3084.53 (2756.95..3188.21) | 3049.88 (2928.83..3098.62) | 3330.69 (3232.14..3465.77) | 2709.42 (2687.51..2812.45) |
+| Slope (0..800), us/iter | 305.6 | 2707.1 | 2628.6 | 3846.0 | 3803.1 | 4115.9 | 3340.1 |
+| Slope ratio vs native | 1.00x | 8.86x | 8.60x | 12.58x | 12.44x | 13.47x | 10.93x |
+=== RUN 3 EXIT=0 LOADAVG_AFTER: 8.66 7.77 8.84 5/8420 3600250 ===
+```

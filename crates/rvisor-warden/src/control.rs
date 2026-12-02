@@ -26,6 +26,7 @@ use rvisor_warden_control::{
     WardenControlServer, WardenTerminate, check_minimum_warden_build,
 };
 use rvisor_warden_gpu::sandbox::{InstalledSandboxGpus, SandboxGpus};
+use rvisor_warden_guestfs::GuestReadySink;
 use rvisor_warden_snapshot::{
     CaptureOptions, CommittedSnapshot, RestoreOptions, SnapshotError, SnapshotManifest,
 };
@@ -34,7 +35,7 @@ use crate::cgroup::HostCgroupBridge;
 use crate::cli::ControlSocketArgs;
 use crate::error::{WardenError, warden_error_codes};
 use crate::exec::GuestExecutor;
-use crate::fs_mount::SandboxFsConfig;
+use crate::fs_mount::{ConsoleOutputPump, SandboxFsConfig};
 use crate::image::{ResolvedColdBoot, resolve_cold_boot_from_store};
 use crate::runtime::{
     LiveSnapshotter, RunningSandbox, SandboxCompletion, ensure_host_initialized, monotonic_nanos,
@@ -65,6 +66,9 @@ const MAX_WIRE_ERROR_BYTES: usize = 4_096;
 /// How long a `Stop`/`Move` snapshot keeps the stopped guest after replying, waiting
 /// for the worker's `Terminate`, before the warden ends the sandbox on its own.
 const STOP_HOLD: Duration = Duration::from_secs(5);
+
+/// Upper bound on draining buffered console output when a `Stop`/`Move` snapshot ends the sandbox.
+const STOP_DRAIN_LIMIT: Duration = Duration::from_secs(2);
 
 /// Warden build number written into captured manifests and checked on restore.
 const SNAPSHOT_BUILD: u32 = WARDEN_BINARY_VERSION as u32;
@@ -249,7 +253,8 @@ where
     let guest_done_rx = sandbox
         .take_completion_rx()
         .expect("fresh RunningSandbox owns completion receiver");
-    let guest_tx = event_tx.clone();
+    let guest_tx = Arc::new(Mutex::new(event_tx.clone()));
+    let ready_tx = Arc::downgrade(&guest_tx);
     match thread::Builder::new()
         .name("warden-guest-watch".into())
         .spawn(move || {
@@ -262,7 +267,10 @@ where
                 root_export: None,
                 volume_sync_error: None,
             });
-            let _ = guest_tx.send(MonitorEvent::GuestDone(comp));
+            let _ = guest_tx
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .send(MonitorEvent::GuestDone(comp));
         }) {
         Ok(h) => cleanup.guest_bridge = Some(h),
         Err(err) => {
@@ -305,13 +313,21 @@ where
     }
 
     // Phase 2: Transition control server to `Running` and reply `Ready` BEFORE
-    // polling guest completion so `Ready` can never be overtaken by `Exited` even
-    // for an instantaneous guest binary.
+    // polling guest completion or installing the readiness sink so `Ready` can
+    // never be overtaken by `GuestReady` or `Exited`.
     if let Err(err) = server.notify_ready() {
         let _ = sandbox.send_sigkill();
         drop(sandbox);
         cleanup.shutdown_and_join();
         return Err(WardenError::Control(err));
+    }
+
+    let mut guest_ready_sent = false;
+    let ready_sink = Arc::new(ControlReadySink { tx: ready_tx });
+    if sandbox.guestfs().set_ready_sink(Some(ready_sink)) {
+        sandbox.guestfs().set_ready_sink(None);
+        guest_ready_sent = true;
+        let _ = server.notify_guest_ready();
     }
 
     // Phase 3: Supervise the running guest on a unified event channel driven by
@@ -329,6 +345,7 @@ where
         installed_gpus: sandbox.installed_gpus_weak(),
         ending: Arc::clone(&term_state.ending),
         terminate_tx,
+        console_output: sandbox.console_output(),
         busy: Arc::new(AtomicBool::new(false)),
         thread: None,
     };
@@ -345,6 +362,9 @@ where
                 MonitorEvent::GuestDone(comp) => {
                     drained_done = Some(comp);
                     break;
+                }
+                MonitorEvent::GuestReady => {
+                    on_guest_ready(&server, &sandbox, &term_state, &mut guest_ready_sent);
                 }
                 MonitorEvent::Command(cmd) => {
                     on_running_command(cmd, &sandbox, &mut term_state, &mut snapshots, &mut execs);
@@ -365,7 +385,9 @@ where
         {
             lease_expired = true;
             term_state.ending.request();
+            sandbox.guestfs().set_ready_sink(None);
             term_state.forced_kill = true;
+            sandbox.discard_console_output();
             let _ = sandbox.send_sigkill();
         }
 
@@ -386,6 +408,9 @@ where
         let wait = compute_next_wait(&term_state, active_fence);
         match event_rx.recv_timeout(wait) {
             Ok(MonitorEvent::GuestDone(comp)) => break comp,
+            Ok(MonitorEvent::GuestReady) => {
+                on_guest_ready(&server, &sandbox, &term_state, &mut guest_ready_sent);
+            }
             Ok(MonitorEvent::Command(cmd)) => {
                 on_running_command(cmd, &sandbox, &mut term_state, &mut snapshots, &mut execs);
             }
@@ -732,6 +757,7 @@ struct SnapshotRunner {
     installed_gpus: Option<Weak<InstalledSandboxGpus>>,
     ending: Arc<SandboxEnding>,
     terminate_tx: mpsc::Sender<MonitorEvent>,
+    console_output: Arc<ConsoleOutputPump>,
     busy: Arc<AtomicBool>,
     thread: Option<thread::JoinHandle<()>>,
 }
@@ -777,6 +803,7 @@ impl SnapshotRunner {
         let busy = Arc::clone(&self.busy);
         let ending = Arc::clone(&self.ending);
         let terminate_tx = self.terminate_tx.clone();
+        let console_output = Arc::clone(&self.console_output);
         let job_id = self.identity.job_id;
         let holds = matches!(request.mode, SnapshotMode::Stop | SnapshotMode::Move);
         let spawned = thread::Builder::new()
@@ -792,6 +819,7 @@ impl SnapshotRunner {
                     request,
                     &ending,
                     &terminate_tx,
+                    &console_output,
                     &mut |result| {
                         if !holds || result.is_err() {
                             busy.store(false, Ordering::Release);
@@ -861,6 +889,7 @@ fn take_snapshot(
     request: WardenSnapshot,
     ending: &SandboxEnding,
     terminate_tx: &mpsc::Sender<MonitorEvent>,
+    console_output: &ConsoleOutputPump,
     reply: &mut dyn FnMut(SnapshotReply),
 ) {
     let store: Arc<dyn BlobStore> = match LocalDirStore::open(blob_dir) {
@@ -931,6 +960,7 @@ fn take_snapshot(
                         if moved {
                             ending.wait_requested(STOP_HOLD);
                         }
+                        console_output.drain_within(STOP_DRAIN_LIMIT);
                         true
                     }
                     Err(err) => {
@@ -1035,6 +1065,10 @@ impl SandboxEnding {
         self.changed.notify_all();
     }
 
+    fn is_requested(&self) -> bool {
+        self.lock().requested
+    }
+
     /// Claim the coming exit for a committed snapshot, unless the sandbox was
     /// already being ended for another reason.
     fn claim_moved(&self) -> bool {
@@ -1055,8 +1089,38 @@ impl SandboxEnding {
     }
 }
 
+struct ControlReadySink {
+    tx: Weak<Mutex<mpsc::Sender<MonitorEvent>>>,
+}
+
+impl GuestReadySink for ControlReadySink {
+    fn on_ready(&self) {
+        if let Some(tx) = self.tx.upgrade() {
+            let _ = tx
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .send(MonitorEvent::GuestReady);
+        }
+    }
+}
+
+fn on_guest_ready(
+    server: &WardenControlServer,
+    sandbox: &RunningSandbox,
+    term_state: &TerminationState,
+    guest_ready_sent: &mut bool,
+) {
+    sandbox.guestfs().set_ready_sink(None);
+    if *guest_ready_sent || term_state.ending.is_requested() {
+        return;
+    }
+    *guest_ready_sent = true;
+    let _ = server.notify_guest_ready();
+}
+
 enum MonitorEvent {
     GuestDone(SandboxCompletion),
+    GuestReady,
     Command(ControlCommand),
 }
 
@@ -1071,12 +1135,17 @@ struct TerminationState {
 impl TerminationState {
     fn apply_terminate(&mut self, sandbox: &RunningSandbox, grace_ms: u32) {
         self.ending.request();
+        sandbox.guestfs().set_ready_sink(None);
         if self.forced_kill {
             return;
         }
         if grace_ms == 0 {
             self.forced_kill = true;
             self.kill_deadline_ns = None;
+            // On a committed `Stop`/`Move` snapshot, let `take_snapshot`'s bounded drain flush buffered output.
+            if !self.ending.moved() {
+                sandbox.discard_console_output();
+            }
             let _ = sandbox.send_sigkill();
             return;
         }
@@ -1105,6 +1174,7 @@ impl TerminationState {
         {
             self.forced_kill = true;
             self.kill_deadline_ns = None;
+            sandbox.discard_console_output();
             let _ = sandbox.send_sigkill();
         }
     }
@@ -1597,6 +1667,7 @@ mod gpu_fence_tests {
             },
             &ending,
             &term_tx,
+            &sandbox.console_output(),
             &mut |r| reply_slot = Some(r),
         );
 

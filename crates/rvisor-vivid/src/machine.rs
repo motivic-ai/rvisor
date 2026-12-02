@@ -1,7 +1,7 @@
 //! ISA-neutral Vivid machine construction and vCPU execution loop.
 
 use core::sync::atomic::{AtomicU8, AtomicU64, Ordering};
-use std::io::{Read, Seek};
+use std::io::{Read, Seek, Write};
 use std::os::fd::AsFd;
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
@@ -18,9 +18,14 @@ use crate::console::{Console, ConsoleHandle};
 use crate::device::{Interrupt, VirtioDevice};
 use crate::error::Error;
 use crate::mem::{GuestAddress, GuestMemory};
-use crate::mmio::{MmioTransport, REG_QUEUE_NOTIFY};
+use crate::mmio::{MmioTransport, REG_QUEUE_NOTIFY, validate_transport_state_against_regions};
 use crate::output::{ConsoleOutput, DEFAULT_OUTPUT_CAPACITY, lock_unpoison};
+use crate::ram_image::{RamPiece, RegionPiece, plan_ram_pieces};
 use crate::serial::Serial8250;
+use crate::snapshot::{
+    DecodedSnapshot, DeviceSnapshotState, MachineSnapshotConfig, RootDiskSnapshotConfig,
+    check_config_match, decode_snapshot, encode_snapshot,
+};
 
 // Bounded per-exit drain iterations for the virtio console output ring.
 const CONSOLE_DRAIN_CHUNK: usize = 4096;
@@ -111,26 +116,24 @@ impl Interrupt for IrqFdInterrupt {
     }
 }
 
-#[cfg(target_arch = "x86_64")]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct BuiltRootDisk {
-    pub sectors: u64,
-    pub read_only: bool,
-    pub queue_size: u16,
+struct BuiltRootDisk {
+    sectors: u64,
+    read_only: bool,
+    queue_size: u16,
 }
 
-#[cfg(target_arch = "x86_64")]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct BuiltConfig {
-    pub ram_bytes: u64,
-    pub vcpus: u8,
-    pub console_output_capacity: usize,
-    pub console_input_capacity: usize,
-    pub console_input_queue_size: u16,
-    pub root_disk: Option<BuiltRootDisk>,
+struct BuiltConfig {
+    ram_bytes: u64,
+    vcpus: u8,
+    console_output_capacity: usize,
+    console_input_capacity: usize,
+    console_input_queue_size: u16,
+    root_disk: Option<BuiltRootDisk>,
 }
 
-pub(crate) struct MmioDeviceSlot {
+struct MmioDeviceSlot {
     base: u64,
     end: u64,
     transport: Mutex<MmioTransport>,
@@ -139,20 +142,14 @@ pub(crate) struct MmioDeviceSlot {
     console_handle: Option<ConsoleHandle>,
 }
 
-#[cfg(target_arch = "x86_64")]
 impl MmioDeviceSlot {
     #[inline]
-    pub(crate) fn transport(&self) -> &Mutex<MmioTransport> {
-        &self.transport
-    }
-
-    #[inline]
-    pub(crate) fn signal_irq(&self) {
+    fn signal_irq(&self) {
         let _ = self.irq.fd.signal();
     }
 
     #[inline]
-    pub(crate) fn signal_notify(&self) {
+    fn signal_notify(&self) {
         let _ = self.notify.signal();
     }
 }
@@ -211,7 +208,6 @@ impl RunControl {
         lock_unpoison(&self.lock).lifecycle == Lifecycle::Paused
     }
 
-    #[cfg(target_arch = "x86_64")]
     fn is_fully_parked(&self) -> bool {
         let st = lock_unpoison(&self.lock);
         st.lifecycle == Lifecycle::Paused && st.parked == st.total_threads
@@ -333,13 +329,10 @@ mod private {
     use crate::output::ConsoleOutput;
     use crate::serial::Serial8250;
 
-    #[cfg(target_arch = "x86_64")]
-    use super::BuiltConfig;
-    use super::{MachineExit, MmioDeviceSlot, RunControl};
+    use super::{BuiltConfig, MachineExit, MmioDeviceSlot, RunControl};
 
     pub struct SharedState<A: MachineArch> {
         pub(super) cmdline: String,
-        #[cfg(target_arch = "x86_64")]
         pub(super) built_config: BuiltConfig,
         pub(super) control: RunControl,
         pub(super) mmio_exits: AtomicU64,
@@ -379,8 +372,12 @@ mod private {
     {
         const MAX_VCPUS: u8;
         const VIRTIO_MMIO_SIZE: u64;
+        const SNAPSHOT_MAGIC: &'static [u8; 8];
 
         fn ram_regions(ram_bytes: u64) -> Result<Vec<(GuestAddress, u64)>, Error>;
+
+        /// Returns the fixed VM-wide KVM configuration Vivid builds and expects on restore.
+        fn vm_config() -> Self::VmConfig;
 
         fn build_kvm(kvm: &Kvm, vcpus: u8) -> Result<KvmMachine<Self>, PlatformError>;
 
@@ -411,29 +408,6 @@ mod private {
 pub(crate) use private::{BootParams, ExitAction, SharedState, VividArch};
 
 impl<A: MachineArch> SharedState<A> {
-    #[cfg(target_arch = "x86_64")]
-    pub(crate) fn is_fully_parked(&self) -> bool {
-        self.control.is_fully_parked()
-    }
-
-    #[cfg(target_arch = "x86_64")]
-    #[inline]
-    pub(crate) fn devices(&self) -> &[MmioDeviceSlot] {
-        &self.devices
-    }
-
-    #[cfg(target_arch = "x86_64")]
-    #[inline]
-    pub(crate) fn mem(&self) -> &GuestMemory {
-        &self.mem
-    }
-
-    #[cfg(target_arch = "x86_64")]
-    #[inline]
-    pub(crate) fn built_config(&self) -> &BuiltConfig {
-        &self.built_config
-    }
-
     fn request_end(&self, outcome: MachineExit) {
         if self.control.request_end(outcome) {
             for kicker in &self.kickers {
@@ -743,8 +717,7 @@ fn vcpu_loop<A: VividArch>(shared: Arc<SharedState<A>>, vcpu_idx: usize) {
     }
 }
 
-pub(crate) struct UnbootedMachine<A: private::VividArch> {
-    #[cfg(target_arch = "x86_64")]
+struct UnbootedMachine<A: private::VividArch> {
     built_config: BuiltConfig,
     output_cap: usize,
     devices: Vec<MmioDeviceSlot>,
@@ -755,15 +728,14 @@ pub(crate) struct UnbootedMachine<A: private::VividArch> {
     root_read_only: bool,
 }
 
-pub(crate) fn build_unbooted<A: private::VividArch>(
+fn build_unbooted<A: private::VividArch>(
     config: MachineConfig,
     console_dev: Console,
     console_handle: ConsoleHandle,
     regions: &[(GuestAddress, u64)],
     machine: KvmMachine<A>,
-    mapped_pieces: Option<&[crate::ram_image::RegionPiece<'_>]>,
+    mapped_pieces: Option<&[RegionPiece<'_>]>,
 ) -> Result<UnbootedMachine<A>, Error> {
-    #[cfg(target_arch = "x86_64")]
     let built_config = BuiltConfig {
         ram_bytes: config.ram_bytes,
         vcpus: config.vcpus,
@@ -900,7 +872,6 @@ pub(crate) fn build_unbooted<A: private::VividArch>(
     };
 
     Ok(UnbootedMachine {
-        #[cfg(target_arch = "x86_64")]
         built_config,
         output_cap,
         devices,
@@ -912,7 +883,7 @@ pub(crate) fn build_unbooted<A: private::VividArch>(
     })
 }
 
-pub(crate) fn finish_shared<A: private::VividArch>(
+fn finish_shared<A: private::VividArch>(
     unbooted: UnbootedMachine<A>,
     cmdline: String,
 ) -> Arc<SharedState<A>> {
@@ -920,7 +891,6 @@ pub(crate) fn finish_shared<A: private::VividArch>(
     let total_threads = unbooted.devices.len() + unbooted.machine.vcpus.len();
     Arc::new(SharedState {
         cmdline,
-        #[cfg(target_arch = "x86_64")]
         built_config: unbooted.built_config,
         control: RunControl::new(total_threads),
         mmio_exits: AtomicU64::new(0),
@@ -935,17 +905,151 @@ pub(crate) fn finish_shared<A: private::VividArch>(
     })
 }
 
+fn snapshot_config_from(config: &MachineConfig) -> MachineSnapshotConfig {
+    MachineSnapshotConfig {
+        ram_bytes: config.ram_bytes,
+        vcpus: config.vcpus,
+        console_output_capacity: config.console.output_capacity,
+        console_input_capacity: config.console.input_capacity,
+        console_input_queue_size: config.console.input_queue_size,
+        root_disk: config.root_disk.as_ref().map(|blk| RootDiskSnapshotConfig {
+            sectors: blk.capacity_sectors(),
+            read_only: blk.is_read_only(),
+            queue_size: blk.queue_size(),
+        }),
+    }
+}
+
+fn snapshot_config_from_built(config: &BuiltConfig) -> MachineSnapshotConfig {
+    MachineSnapshotConfig {
+        ram_bytes: config.ram_bytes,
+        vcpus: config.vcpus,
+        console_output_capacity: config.console_output_capacity,
+        console_input_capacity: config.console_input_capacity,
+        console_input_queue_size: config.console_input_queue_size,
+        root_disk: config.root_disk.map(|blk| RootDiskSnapshotConfig {
+            sectors: blk.sectors,
+            read_only: blk.read_only,
+            queue_size: blk.queue_size,
+        }),
+    }
+}
+
+struct ValidatedRestore<'a, A: private::VividArch> {
+    regions: Vec<(GuestAddress, u64)>,
+    console_dev: Console,
+    console_handle: ConsoleHandle,
+    decoded: DecodedSnapshot<'a>,
+    vm_cfg: A::VmConfig,
+    vcpu_cfgs: Vec<A::VcpuConfig>,
+}
+
+fn validate_restore_inputs<'a, A: private::VividArch>(
+    config: &MachineConfig,
+    state: &'a [u8],
+) -> Result<ValidatedRestore<'a, A>, Error> {
+    if config.vcpus == 0 || config.vcpus > A::MAX_VCPUS {
+        return Err(Error::InvalidVcpuCount);
+    }
+    let regions = A::ram_regions(config.ram_bytes)?;
+    let (console_dev, console_handle) = Console::new(
+        config.console.output_capacity,
+        config.console.input_capacity,
+        config.console.input_queue_size,
+    )?;
+    let target_cfg = snapshot_config_from(config);
+
+    let decoded = decode_snapshot(A::SNAPSHOT_MAGIC, A::MAX_VCPUS, state)?;
+    check_config_match(&decoded.config, &target_cfg)?;
+
+    let (vm_cfg, vcpu_cfgs) = A::decode_config(decoded.platform_config).map_err(Error::Platform)?;
+    if vm_cfg != A::vm_config() {
+        return Err(Error::SnapshotConfigMismatch {
+            field: "platform_config.vm",
+        });
+    }
+    if vcpu_cfgs.len() != usize::from(config.vcpus) {
+        return Err(Error::SnapshotConfigMismatch {
+            field: "platform_config.vcpus",
+        });
+    }
+
+    let Some(console_state) = decoded.devices.transports.first() else {
+        return Err(Error::SnapshotMalformed("missing console transport state"));
+    };
+    validate_transport_state_against_regions(
+        console_dev.device_type(),
+        console_dev.features(),
+        console_dev.config_generation(),
+        console_dev.queue_max_sizes(),
+        console_state,
+        &regions,
+    )?;
+    if let Some(block_dev) = config.root_disk.as_ref() {
+        let Some(block_state) = decoded.devices.transports.get(1) else {
+            return Err(Error::SnapshotMalformed("missing block transport state"));
+        };
+        validate_transport_state_against_regions(
+            block_dev.device_type(),
+            block_dev.features(),
+            block_dev.config_generation(),
+            block_dev.queue_max_sizes(),
+            block_state,
+            &regions,
+        )?;
+    }
+
+    Ok(ValidatedRestore {
+        regions,
+        console_dev,
+        console_handle,
+        decoded,
+        vm_cfg,
+        vcpu_cfgs,
+    })
+}
+
+fn restore_into_shared<A: private::VividArch>(
+    shared: &SharedState<A>,
+    decoded: &DecodedSnapshot<'_>,
+    ram: Option<&mut dyn Read>,
+) -> Result<(), Error> {
+    if decoded.devices.transports.len() != shared.devices.len() {
+        return Err(Error::SnapshotMalformed("virtio transport count mismatch"));
+    }
+
+    if let Some(ram) = ram {
+        shared.mem.fill_all_from(ram, true)?;
+    }
+    A::restore(&shared.machine, decoded.isa_state).map_err(Error::Platform)?;
+    lock_unpoison(&shared.serial).restore(decoded.devices.serial)?;
+
+    for (dev, state) in shared.devices.iter().zip(&decoded.devices.transports) {
+        let active = {
+            let mut transport = lock_unpoison(&dev.transport);
+            transport.restore(state, &shared.mem)?;
+            transport.is_active()
+        };
+        // Re-assert pending virtio IRQ after ISA restore in case the irqfd workqueue had not yet
+        // latched it into the interrupt controller (IOAPIC/LAPIC or vGIC) before pause.
+        if state.interrupt_status != 0 {
+            dev.signal_irq();
+        }
+        // Wake the device thread once on start so any available descriptors written before pause
+        // are processed even though this machine uses a fresh eventfd.
+        if active {
+            dev.signal_notify();
+        }
+    }
+    Ok(())
+}
+
 /// A validated, loaded Vivid machine whose vCPUs have not yet been started.
 pub struct PreparedMachine<A: private::VividArch> {
     shared: Arc<SharedState<A>>,
 }
 
 impl<A: private::VividArch> PreparedMachine<A> {
-    #[cfg(target_arch = "x86_64")]
-    pub(crate) fn from_shared(shared: Arc<SharedState<A>>) -> Self {
-        Self { shared }
-    }
-
     /// Populates host page-table entries for `[image_offset, image_offset + len)`
     /// in raw guest RAM image order for read access ahead of starting the machine.
     pub fn populate_ram(&self, image_offset: u64, len: u64) -> Result<(), Error> {
@@ -993,12 +1097,6 @@ pub struct Machine<A: private::VividArch> {
 }
 
 impl<A: private::VividArch> Machine<A> {
-    #[cfg(target_arch = "x86_64")]
-    #[inline]
-    pub(crate) fn shared(&self) -> &SharedState<A> {
-        &self.shared
-    }
-
     /// Allocates guest RAM, creates the KVM machine, loads `kernel_image`, wires devices and
     /// interrupts, writes Linux direct-boot data, and configures the boot vCPU state.
     ///
@@ -1054,6 +1152,68 @@ impl<A: private::VividArch> Machine<A> {
         R: Read + Seek,
     {
         Self::build(config, kernel_image)?.start()
+    }
+
+    /// Rebuilds an unbooted Vivid machine from `config`, validates `state` against it before
+    /// touching any guest state, fills guest RAM from `ram` in ascending guest physical address
+    /// order, restores ISA and device state, and returns a [`PreparedMachine`] ready to resume
+    /// execution from the saved point.
+    ///
+    /// Refuses any configuration mismatch (reporting the differing field) before opening KVM,
+    /// allocating RAM, or reading from `ram`. `extra_cmdline` and `output_capacity` need not match
+    /// the saved machine.
+    pub fn restore(
+        config: MachineConfig,
+        state: &[u8],
+        ram: &mut dyn Read,
+    ) -> Result<PreparedMachine<A>, Error> {
+        let validated = validate_restore_inputs::<A>(&config, state)?;
+
+        let kvm = Kvm::open().map_err(Error::Platform)?;
+        let kvm_machine =
+            A::build(&kvm, &validated.vm_cfg, &validated.vcpu_cfgs).map_err(Error::Platform)?;
+        let unbooted = build_unbooted(
+            config,
+            validated.console_dev,
+            validated.console_handle,
+            &validated.regions,
+            kvm_machine,
+            None,
+        )?;
+        let shared = finish_shared(unbooted, String::new());
+        restore_into_shared(&shared, &validated.decoded, Some(ram))?;
+        Ok(PreparedMachine { shared })
+    }
+
+    /// Rebuilds an unbooted Vivid machine from `config`, validates `state` and `pieces` before
+    /// opening KVM or reserving memory, maps each piece privately (`MAP_PRIVATE`) into a reserved
+    /// guest RAM region without copying bytes, restores ISA and device state, and returns a
+    /// [`PreparedMachine`] ready to resume execution from the saved point.
+    ///
+    /// Image ranges not covered by any piece read as zero. Guest and monitor writes go to private
+    /// pages and never modify any backing file or sibling machine restored from the same files.
+    pub fn restore_mapped(
+        config: MachineConfig,
+        state: &[u8],
+        pieces: &[RamPiece<'_>],
+    ) -> Result<PreparedMachine<A>, Error> {
+        let validated = validate_restore_inputs::<A>(&config, state)?;
+        let planned = plan_ram_pieces(&validated.regions, pieces, dirty_page_bytes())?;
+
+        let kvm = Kvm::open().map_err(Error::Platform)?;
+        let kvm_machine =
+            A::build(&kvm, &validated.vm_cfg, &validated.vcpu_cfgs).map_err(Error::Platform)?;
+        let unbooted = build_unbooted(
+            config,
+            validated.console_dev,
+            validated.console_handle,
+            &validated.regions,
+            kvm_machine,
+            Some(&planned),
+        )?;
+        let shared = finish_shared(unbooted, String::new());
+        restore_into_shared(&shared, &validated.decoded, None)?;
+        Ok(PreparedMachine { shared })
     }
 
     /// Returns the kernel command line `build` wrote into guest memory. Empty on a restored
@@ -1169,6 +1329,52 @@ impl<A: private::VividArch> Machine<A> {
         let mut out = Vec::new();
         A::save(&self.shared.machine, &mut out).map_err(Error::Platform)?;
         Ok(out)
+    }
+
+    /// Captures the versioned machine state blob (configuration, platform configuration, ISA
+    /// state, 8250 serial registers, and virtio-mmio transport and queue state).
+    ///
+    /// Refused with [`Error::NotPaused`] unless the machine is currently paused. Checks that no
+    /// virtio device has an in-flight chain. Host-side buffers that are not guest state (captured
+    /// console/serial output and console input not yet delivered to the guest) are not saved.
+    pub fn save_state(&self) -> Result<Vec<u8>, Error> {
+        if !self.shared.control.is_fully_parked() {
+            return Err(Error::NotPaused);
+        }
+        let (vm_cfg, vcpu_cfgs) = &self.shared.machine.config;
+        let mut platform_config = Vec::new();
+        A::encode_config(vm_cfg, vcpu_cfgs, &mut platform_config);
+
+        let mut isa_state = Vec::new();
+        A::save(&self.shared.machine, &mut isa_state).map_err(Error::Platform)?;
+
+        let serial = lock_unpoison(&self.shared.serial).snapshot();
+        let mut transports = Vec::with_capacity(self.shared.devices.len());
+        for dev in &self.shared.devices {
+            transports.push(lock_unpoison(&dev.transport).snapshot()?);
+        }
+
+        let snapshot_config = snapshot_config_from_built(&self.shared.built_config);
+        let devices = DeviceSnapshotState { serial, transports };
+        encode_snapshot(
+            A::SNAPSHOT_MAGIC,
+            &snapshot_config,
+            &platform_config,
+            &isa_state,
+            &devices,
+        )
+    }
+
+    /// Writes guest RAM to `out` region by region in ascending guest physical address order,
+    /// matching the stream order consumed by [`Self::restore`].
+    ///
+    /// Refused with [`Error::NotPaused`] unless the machine is currently paused. Host-side buffers
+    /// that are not guest state (captured output and undelivered console input) are not included.
+    pub fn save_ram(&self, out: &mut dyn Write) -> Result<(), Error> {
+        if !self.shared.control.is_fully_parked() {
+            return Err(Error::NotPaused);
+        }
+        self.shared.mem.copy_all_to(out)
     }
 
     fn join_threads(&mut self) {
