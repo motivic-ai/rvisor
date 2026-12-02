@@ -128,6 +128,7 @@ fn placement_from_exit(exit: ExitRecord) -> Option<PlacementRecord> {
         exit.epoch,
         0,
         0,
+        0,
     ))
 }
 
@@ -618,6 +619,8 @@ mod tests {
             attempt: Attempt(1),
             exit_code: 0,
             exited_at_unix_ms: 0,
+            cpu_usec_total: 0,
+            mem_byte_ms_total: 0,
         }
     }
 

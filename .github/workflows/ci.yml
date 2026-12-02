@@ -162,7 +162,7 @@ jobs:
           exit 1
 
       - name: Configure low-memory host linker (ld.lld)
-        if: steps.shards.outputs.covered != 'true' && (steps.plan.outputs.check != 'false')
+        if: steps.shards.outputs.covered != 'true' && (steps.plan.outputs.check != 'false') || (matrix.arch == 'x86_64' && steps.plan.outputs.vivid != 'false')
         run: |
           set -euo pipefail
           source .github/scripts/ci-linker.sh
@@ -177,7 +177,7 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Install cargo-nextest
-        if: steps.shards.outputs.covered != 'true' && (steps.plan.outputs.tests != 'none')
+        if: steps.shards.outputs.covered != 'true' && (steps.plan.outputs.tests != 'none') || (matrix.arch == 'x86_64' && steps.plan.outputs.vivid != 'false')
         uses: taiki-e/install-action@v2
         with:
           tool: nextest
@@ -231,7 +231,7 @@ jobs:
 
       - name: Restore the Vivid guest fixture cache
         id: vivid-cache
-        if: steps.shards.outputs.covered != 'true' && (matrix.arch == 'x86_64' && steps.plan.outputs.vivid != 'false')
+        if: matrix.arch == 'x86_64' && steps.plan.outputs.vivid != 'false'
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: target/fixtures/x86_64-vivid
@@ -239,7 +239,7 @@ jobs:
           restore-keys: vivid-fixture-${{ matrix.arch }}-${{ hashFiles('fixtures/vivid/x86_64.config', 'crates/xtask/src/vivid_fixture.rs') }}-
 
       - name: Build the x86_64 Vivid guest fixture
-        if: steps.shards.outputs.covered != 'true' && (matrix.arch == 'x86_64' && steps.plan.outputs.vivid != 'false')
+        if: matrix.arch == 'x86_64' && steps.plan.outputs.vivid != 'false'
         timeout-minutes: 10
         run: |
           set -euo pipefail
@@ -315,7 +315,7 @@ jobs:
         run: cargo xtask bench join
 
       - name: Vivid tests that boot Linux must have booted it, not skipped
-        if: steps.shards.outputs.covered != 'true' && (matrix.arch == 'x86_64' && steps.plan.outputs.vivid != 'false')
+        if: matrix.arch == 'x86_64' && steps.plan.outputs.vivid != 'false'
         timeout-minutes: 5
         run: |
           set -euo pipefail
@@ -324,18 +324,25 @@ jobs:
             exit 0
           fi
           # The step above hides a passing test's output, and a Vivid test that finds no KVM or
-          # no fixture passes. Run the three that boot the fixture again and read what they say.
-          cargo nextest run --workspace --no-capture --no-tests=fail \
+          # no fixture passes. Rerun the boot tests with output so a skipped guest is visible.
+          cargo nextest run -p rvisor-vivid --no-capture --no-tests=fail \
             -E 'package(rvisor-vivid) & test(/^(linux_|every_configured_vcpu)/)' 2>&1 | tee "$RUNNER_TEMP/vivid-boot.log"
           if grep -q "skipping Vivid" "$RUNNER_TEMP/vivid-boot.log"; then
             echo "::error::A Vivid boot test skipped on a runner that has /dev/kvm and the fixture."
             exit 1
           fi
-          ran=$(grep -c '^test result: ok\. 1 passed;' "$RUNNER_TEMP/vivid-boot.log" || true)
-          if [ "$ran" -ne 3 ]; then
-            echo "::error::Expected the three Vivid boot tests, and $ran ran. Change the filter and the count with the tests."
-            exit 1
-          fi
+          for test in \
+            every_configured_vcpu_comes_online_in_the_guest \
+            linux_boots_to_user_space_with_its_root_on_virtio_block \
+            linux_console_input_runs_shell_commands_and_reboots \
+            linux_guest_has_overlayfs_and_erofs \
+            linux_root_is_writable_on_plain_and_quota_images
+          do
+            if ! grep -Fxq "test $test ... ok" "$RUNNER_TEMP/vivid-boot.log"; then
+              echo "::error::Missing passing Vivid boot test $test"
+              exit 1
+            fi
+          done
 
       - name: Build local stack binaries once (debug profile)
         if: steps.shards.outputs.covered != 'true' && (steps.plan.outputs.stack != 'false' || steps.plan.outputs.warden != 'false')

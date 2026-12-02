@@ -550,6 +550,8 @@ fn run_mock_join_cp(listener: TcpListener, stop: &AtomicBool) -> Result<LiveJoin
             },
             deadline_unix_ms: 0,
             tenant_id: 0,
+            environment_id: 0,
+            mesh_ids: [0; 4],
         }],
     });
     let spawn_frame = spawn

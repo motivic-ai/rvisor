@@ -195,12 +195,17 @@ fn worker_loop<P: Platform + 'static>(
                     match run_guest_task(&kernel, work.task, vcpu, &mut t.thread) {
                         Ok(_) => t.vcpu.take(),
                         Err(err) => {
-                            eprintln!("rvisor-warden: guest run loop error: {err}");
+                            if kernel.fatal_error().is_none() {
+                                eprintln!(
+                                    "rvisor-warden: guest run loop error after init exited: {err}"
+                                );
+                            }
                             None
                         }
                     }
                 }
-                Err(_) => {
+                Err(err) => {
+                    eprintln!("rvisor-warden: no vCPU for a new guest task, killing it: {err}");
                     t.kernel.discard_task(work.task, &t.thread);
                     None
                 }

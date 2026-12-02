@@ -152,6 +152,7 @@ pub(crate) fn put_join_request(out: &mut Vec<u8>, req: &JoinRequest) -> Result<(
     put_u16(out, req.max_protocol_version);
     put_str(out, &req.identity, "join_request.identity")?;
     put_str(out, &req.listen_addr, "join_request.listen_addr")?;
+    put_str(out, &req.tunnel_addr, "join_request.tunnel_addr")?;
     put_host_probe(out, &req.probe);
     Ok(())
 }
@@ -196,6 +197,7 @@ pub(crate) fn put_worker_record(out: &mut Vec<u8>, rec: &WorkerRecord) -> Result
     put_u64(out, rec.worker_id);
     put_str(out, &rec.identity, "worker_record.identity")?;
     put_str(out, &rec.listen_addr, "worker_record.listen_addr")?;
+    put_str(out, &rec.tunnel_addr, "worker_record.tunnel_addr")?;
     put_host_probe(out, &rec.probe);
     put_locality(out, &rec.locality)?;
     put_u64(out, rec.lease_term.0);
@@ -478,12 +480,14 @@ impl<'a> Cursor<'a> {
         let max_protocol_version = self.get_u16()?;
         let identity = self.get_str("join_request.identity")?;
         let listen_addr = self.get_str("join_request.listen_addr")?;
+        let tunnel_addr = self.get_str("join_request.tunnel_addr")?;
         let probe = self.get_host_probe()?;
         Ok(JoinRequest {
             min_protocol_version,
             max_protocol_version,
             identity,
             listen_addr,
+            tunnel_addr,
             probe,
         })
     }
@@ -530,6 +534,7 @@ impl<'a> Cursor<'a> {
             worker_id: self.get_u64()?,
             identity: self.get_str("worker_record.identity")?,
             listen_addr: self.get_str("worker_record.listen_addr")?,
+            tunnel_addr: self.get_str("worker_record.tunnel_addr")?,
             probe: self.get_host_probe()?,
             locality: self.get_locality()?,
             lease_term: LeaseTerm(self.get_u64()?),

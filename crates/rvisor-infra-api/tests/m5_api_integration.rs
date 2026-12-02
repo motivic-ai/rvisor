@@ -319,6 +319,7 @@ fn start_three_shards(
                 worker_id: 77,
                 identity: "worker-77".into(),
                 listen_addr: w_addr.to_string(),
+                tunnel_addr: String::new(),
                 arch: HostArch::X86_64,
                 lease_term: LeaseTerm(5),
                 total_cpu_millis: 16_000,
@@ -479,7 +480,15 @@ fn multi_shard_routing_home_shard_split_idempotent_retry_resume_and_cross_shard_
     logs[2]
         .append_placement(
             shard2_term,
-            PlacementRecord::assigned(resume_target, 77, Attempt(1), PlacementEpoch(1), 0, 0),
+            PlacementRecord::assigned(
+                resume_target,
+                77,
+                Attempt(1),
+                PlacementEpoch(1),
+                0,
+                0,
+                1_000,
+            ),
         )
         .unwrap();
     logs[2]
@@ -494,6 +503,8 @@ fn multi_shard_routing_home_shard_split_idempotent_retry_resume_and_cross_shard_
                 attempt: Attempt(1),
                 exit_code: 0,
                 exited_at_unix_ms: 1_700_000_000_000,
+                cpu_usec_total: 0,
+                mem_byte_ms_total: 0,
             },
         )
         .unwrap();
@@ -584,7 +595,7 @@ fn multi_shard_routing_home_shard_split_idempotent_retry_resume_and_cross_shard_
         logs[s]
             .append_placement(
                 expected_terms[s],
-                PlacementRecord::assigned(jid, 77, Attempt(1), epoch, 0, 0),
+                PlacementRecord::assigned(jid, 77, Attempt(1), epoch, 0, 0, 1_000),
             )
             .unwrap();
         logs[s].report_ready(ReadyReport {
@@ -1013,7 +1024,7 @@ fn tenancy_isolation_rate_limits_per_tier_quotas_idempotent_retry_and_exit_relea
     logs[a1_shard]
         .append_placement(
             shard_term,
-            PlacementRecord::assigned(a1_id, 1, Attempt(1), PlacementEpoch(1), 0, 0),
+            PlacementRecord::assigned(a1_id, 1, Attempt(1), PlacementEpoch(1), 0, 0, 1_000),
         )
         .unwrap();
     logs[a1_shard]
@@ -1028,6 +1039,8 @@ fn tenancy_isolation_rate_limits_per_tier_quotas_idempotent_retry_and_exit_relea
                 attempt: Attempt(1),
                 exit_code: 0,
                 exited_at_unix_ms: 1_700_000_001_000,
+                cpu_usec_total: 0,
+                mem_byte_ms_total: 0,
             },
         )
         .unwrap();
@@ -2065,7 +2078,7 @@ fn frontend_sandboxes_cursor_pagination_walk_forward_errors_tenancy_and_state_fi
         logs[s]
             .append_placement(
                 terms[s],
-                PlacementRecord::assigned(jid, 77, Attempt(1), PlacementEpoch(1), 0, 0),
+                PlacementRecord::assigned(jid, 77, Attempt(1), PlacementEpoch(1), 0, 0, 1_000),
             )
             .unwrap();
     }
@@ -2090,6 +2103,8 @@ fn frontend_sandboxes_cursor_pagination_walk_forward_errors_tenancy_and_state_fi
                 attempt: Attempt(1),
                 exit_code: 0,
                 exited_at_unix_ms: 1_700_000_000_000,
+                cpu_usec_total: 0,
+                mem_byte_ms_total: 0,
             },
         )
         .unwrap();
@@ -2260,6 +2275,9 @@ fn frontend_sandboxes_cursor_shard_ceiling_503_and_max_token_round_trip() {
             job_id: JobId::ZERO,
             batch_start_deadline_unix_ms: 0,
             expected_incarnation: 0,
+            environment_id: 0,
+            mesh_ids: [0; 4],
+            attribution_id: [0; 16],
         };
         log.append_create(Some(LeaderTerm(1)), req, 1).unwrap();
         shards.push((sid, log));
@@ -2844,7 +2862,7 @@ fn security_b3_b4_ingress_route_and_alias_ownership_fail_closed() {
     shared_log
         .append_placement(
             LeaderTerm(1),
-            PlacementRecord::assigned(a_id, 1, Attempt(1), PlacementEpoch(1), 1001, 0),
+            PlacementRecord::assigned(a_id, 1, Attempt(1), PlacementEpoch(1), 1001, 0, 1_000),
         )
         .unwrap();
 
@@ -3146,6 +3164,9 @@ fn security_b5_fail_closed_resume_and_cross_tenant_request_id_isolation() {
                 job_id: JobId::ZERO,
                 batch_start_deadline_unix_ms: 0,
                 expected_incarnation: 0,
+                environment_id: 0,
+                mesh_ids: [0; 4],
+                attribution_id: [0; 16],
             },
             1_000,
         )
@@ -3200,7 +3221,7 @@ fn security_b5_fail_closed_resume_and_cross_tenant_request_id_isolation() {
     shared_log
         .append_placement(
             LeaderTerm(1),
-            PlacementRecord::assigned(a_job, 1, Attempt(1), PlacementEpoch(1), 0, 0),
+            PlacementRecord::assigned(a_job, 1, Attempt(1), PlacementEpoch(1), 0, 0, 1_000),
         )
         .unwrap();
     shared_log
@@ -3215,6 +3236,8 @@ fn security_b5_fail_closed_resume_and_cross_tenant_request_id_isolation() {
                 attempt: Attempt(1),
                 exit_code: 0,
                 exited_at_unix_ms: 1_700_000_000_000,
+                cpu_usec_total: 0,
+                mem_byte_ms_total: 0,
             },
         )
         .unwrap();

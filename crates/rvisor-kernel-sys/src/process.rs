@@ -241,6 +241,7 @@ pub struct Kernel {
     shared_files_tasks: Mutex<HashSet<Handle<Task>>>,
     exec_count: AtomicUsize,
     init_exit: Mutex<Option<TaskExit>>,
+    fatal_error: OnceLock<RunLoopError>,
     has_supervised: AtomicBool,
     supervised: Mutex<HashMap<Handle<ThreadGroup>, SupervisedCommand>>,
     stats: Mutex<RunLoopStats>,
@@ -310,6 +311,7 @@ impl Kernel {
             shared_files_tasks: Mutex::new(HashSet::new()),
             exec_count: AtomicUsize::new(0),
             init_exit: Mutex::new(None),
+            fatal_error: OnceLock::new(),
             has_supervised: AtomicBool::new(false),
             supervised: Mutex::new(HashMap::new()),
             stats: Mutex::new(RunLoopStats::default()),
@@ -371,6 +373,18 @@ impl Kernel {
     /// Exit of the init process's last thread, once it has exited.
     pub fn init_exit(&self) -> Option<TaskExit> {
         *self.init_exit.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The first run-loop error of any task before init's exit was recorded.
+    pub fn fatal_error(&self) -> Option<RunLoopError> {
+        self.fatal_error.get().copied()
+    }
+
+    fn fail_sandbox(&self, err: RunLoopError, thread: &RegisteredThread) {
+        if self.init_exit().is_none() {
+            let _ = self.fatal_error.set(err);
+        }
+        self.kill_all(thread);
     }
 
     /// Apply the guest stack limit to a newly loaded ELF program.
@@ -890,9 +904,9 @@ pub fn run_guest_task(
                 fs_ctx,
                 thread,
             );
-            return Err(RunLoopError::Platform(
-                rvisor_kernel_core::PlatformError::InvalidArgument,
-            ));
+            let err = RunLoopError::Platform(rvisor_kernel_core::PlatformError::InvalidArgument);
+            kernel.fail_sandbox(err, thread);
+            return Err(err);
         }
     };
     let services = RunLoopServices {
@@ -959,7 +973,7 @@ pub fn run_guest_task(
                     vfs.unpin_fs_context(thread, fc);
                 }
             }
-            kernel.kill_all(thread);
+            kernel.fail_sandbox(err, thread);
             Err(err)
         }
     }

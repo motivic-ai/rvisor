@@ -278,6 +278,7 @@ fn join_round_trip(gpu_classes: Vec<GpuSlotClass>) {
         max_protocol_version: PROTOCOL_VERSION,
         identity: "w".into(),
         listen_addr: "127.0.0.1:0".into(),
+        tunnel_addr: String::new(),
         probe: HostProbe {
             arch: HostArch::X86_64,
             cpu_feature_fingerprint: [0; 32],

@@ -5,7 +5,7 @@ use std::collections::VecDeque;
 use std::net::Ipv4Addr;
 
 use crate::abi::{AF_INET, AF_INET6, DeferredActions, SOL_SOCKET};
-use crate::addr::{SandboxId, SandboxNetworkIdentity};
+use crate::addr::{JobId, SandboxNetworkIdentity};
 use crate::stack::NetStack;
 use crate::tcp::{LossEvent, RecoveryStats, SocketAddr, TcpConfig, TcpSocketId};
 use crate::wire::icmp::build_icmp_ptb_vec;
@@ -55,7 +55,7 @@ impl TestNet {
     }
 
     pub fn with_config(config: TcpConfig) -> Self {
-        let id = SandboxId::new(1, 1);
+        let id = JobId::new(1, 1);
         let identity = SandboxNetworkIdentity::new_default(id);
         let stack = NetStack::new(identity, 4, config);
         Self {
@@ -423,14 +423,14 @@ pub struct TwoNodeLink {
 impl TwoNodeLink {
     pub fn new(config: TcpConfig) -> Self {
         let id_a = SandboxNetworkIdentity::new(
-            SandboxId::new(1, 1),
+            JobId::new(1, 1),
             crate::addr::DEFAULT_PRIVATE_PREFIX,
             crate::addr::DEFAULT_CONTROL_PREFIX,
             Ipv4Addr::new(10, 0, 0, 1),
             crate::abi::SandboxEpoch(1),
         );
         let id_b = SandboxNetworkIdentity::new(
-            SandboxId::new(1, 2),
+            JobId::new(1, 2),
             crate::addr::DEFAULT_PRIVATE_PREFIX,
             crate::addr::DEFAULT_CONTROL_PREFIX,
             Ipv4Addr::new(10, 0, 0, 2),

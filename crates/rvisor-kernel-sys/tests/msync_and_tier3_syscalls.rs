@@ -26,7 +26,7 @@ use rvisor_kernel_frames::ExtentPool;
 use rvisor_kernel_fs::{FdTable, FileContentHost, MemFs, MountFlags, TmpFs, TmpFsConfig, Vfs};
 use rvisor_kernel_mm::{MmConfig, MmManager};
 use rvisor_kernel_net::abi::{AF_UNIX, MsgFlags, SOCK_DGRAM, SOCK_STREAM, net_errno};
-use rvisor_kernel_net::addr::{SandboxId, SandboxNetworkIdentity};
+use rvisor_kernel_net::addr::{JobId, SandboxNetworkIdentity};
 use rvisor_kernel_net::sockabi::{LinuxIovec, LinuxMsgHdr, SOCK_NONBLOCK};
 use rvisor_kernel_net::stack::NetStack;
 use rvisor_kernel_net::tcp::TcpConfig;
@@ -218,7 +218,7 @@ impl Env {
             .mount_tmpfs(&thread, fs_ctx, b"/tmp", TmpFsConfig::default())
             .unwrap();
 
-        let id = SandboxNetworkIdentity::new_default(SandboxId::new(1, 1));
+        let id = SandboxNetworkIdentity::new_default(JobId::new(1, 1));
         let stack = Arc::new(NetStack::new(id, 4, TcpConfig::default()));
         let net = NetSubsystem::new(stack);
         net.register_with_vfs(&vfs);
