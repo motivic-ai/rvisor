@@ -2947,7 +2947,10 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
 
 fn is_transport_wide_failure(err: &VolumeClientError) -> bool {
     err.is_transient_disconnect()
-        || matches!(err, VolumeClientError::Timeout | VolumeClientError::Ring(_))
+        || matches!(
+            err,
+            VolumeClientError::Timeout | VolumeClientError::Ring(_) | VolumeClientError::BlobIo(_)
+        )
 }
 
 fn format_unpublished_summary(
