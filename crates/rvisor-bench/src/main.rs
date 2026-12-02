@@ -1327,7 +1327,9 @@ const GPU_PARITY_USAGE: &str = "Usage: rvisor-bench gpu-parity [options]\n\n\
      \x20 --gpuio-broker <path>    Path to rvisor-warden-gpuio\n\
      \x20 --cuda-checkpoint <path> Path to the driver's cuda-checkpoint tool\n\
      \x20 --runsc <path>           Path to runsc\n\
-     \x20 --keep-cache             Do not drop the snapshot files' page cache before a restore\n\
+     \x20 --keep-cache             Keep the snapshot files' page cache before a clone or restore\n\
+     \x20 --clone                  Clone on the source GPU while it serves (warden column only, incompatible with --restore-fault)\n\
+     \x20                         Drops the snapshot files' page cache before the clone unless --keep-cache is set\n\
      \x20 --restore-fault <stall-broker|terminate>\n\
      \x20                         Inject a fault during restore (requires --columns warden)\n\
      \x20 --restore-fault-after <seconds>\n\
@@ -1383,6 +1385,7 @@ fn parse_gpu_parity_args(
             "--runsc" => cfg.runsc = Some(PathBuf::from(value()?)),
             "--json" => json = Some(PathBuf::from(value()?)),
             "--keep-cache" if inline.is_none() => cfg.drop_cache = false,
+            "--clone" if inline.is_none() => cfg.clone_live = true,
             _ => return Err(format!("unknown `gpu-parity` option: {raw}")),
         }
     }
@@ -2040,6 +2043,12 @@ mod tests {
         assert_eq!(json, None);
         assert_eq!(parse_gpu_parity_args(&s(&["gpu-parity", "-h"])), Ok(None));
 
+        let (clone, _) =
+            parse_gpu_parity_args(&s(&["gpu-parity", "--columns", "warden", "--clone"]))
+                .unwrap()
+                .unwrap();
+        assert!(clone.clone_live);
+
         let (stall, _) = parse_gpu_parity_args(&s(&[
             "gpu-parity",
             "--columns=warden",
@@ -2075,6 +2084,7 @@ mod tests {
             &["gpu-parity", "--json"],
             &["gpu-parity", "--json="],
             &["gpu-parity", "--keep-cache=1"],
+            &["gpu-parity", "--columns=warden", "--clone=true"],
             &["gpu-parity", "--columns=warden", "--restore-fault=other"],
             &[
                 "gpu-parity",

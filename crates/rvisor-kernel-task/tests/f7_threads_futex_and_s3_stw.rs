@@ -1599,6 +1599,72 @@ fn f7_robust_list_exit_sets_owner_died_and_wakes_waiter() {
 // ============================================================================
 
 #[test]
+fn stw_membership_exec_before_service_parks() {
+    common::test_host();
+    let domain = QuiescenceDomain::new();
+    let coord = domain.register();
+    let tasks = TaskTables::new(domain.clone()).unwrap();
+    let parent = tasks
+        .spawn_init_process(&coord, TaskHandleSet::default())
+        .unwrap();
+    let stw = StopTheWorldCoordinator::new();
+    let timeout = Duration::from_secs(3);
+    let ready = Barrier::new(2);
+
+    thread::scope(|s| {
+        let service = s.spawn(|| {
+            let mut reg = domain.register();
+            ready.wait();
+            let deadline = Instant::now() + timeout;
+            while !reg.is_park_requested() {
+                assert!(Instant::now() < deadline);
+                thread::yield_now();
+            }
+            let child = tasks
+                .spawn_exec_process(&reg, TaskHandleSet::default())
+                .unwrap();
+            assert!(tasks.park_if_stop_requested(child.owner, &mut reg).1);
+        });
+        let (kick, kicked) = std::sync::mpsc::channel();
+        let parent_domain = &domain;
+        let parent_tasks = &tasks;
+        let parent_worker = s.spawn(move || {
+            let mut reg = parent_domain.register();
+            kicked.recv_timeout(timeout).unwrap();
+            assert!(
+                parent_tasks
+                    .park_if_stop_requested(parent.owner, &mut reg)
+                    .1
+            );
+        });
+        ready.wait();
+        let guard = stw
+            .stop_the_world_with_caller(&tasks, &domain, Some(&coord), timeout, |_| {
+                let _ = kick.send(());
+            })
+            .unwrap();
+        let alive = tasks.alive_tasks();
+        assert_eq!(alive.len(), 2);
+        for task in alive {
+            assert!(
+                tasks.is_task_stop_requested(task),
+                "alive task {task:?} has no stop request"
+            );
+            assert!(tasks.waiters().is_parked_for_stop(task));
+            assert_eq!(tasks.ownership_state(task), Some(OwnershipState::Parked));
+            assert!(guard.parked_tasks().contains(&task));
+        }
+        assert!(!parent_worker.is_finished());
+        assert!(!service.is_finished());
+        guard.resume();
+    });
+    for task in tasks.alive_tasks() {
+        assert!(!tasks.is_task_stop_requested(task));
+        assert!(!tasks.waiters().is_parked_for_stop(task));
+    }
+}
+
+#[test]
 fn s3_stw_8_threads_20_cycles_mixed_workloads() {
     let _host = common::test_host();
     let domain = QuiescenceDomain::new();

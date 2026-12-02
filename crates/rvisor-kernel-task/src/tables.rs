@@ -343,6 +343,7 @@ pub struct TaskTables {
     /// Host monotonic time at the last CPU-clock tick (`0`: no ticker, read the host clock).
     pub(crate) coarse_clock: AtomicU64,
     stw_progress_seq_fast: AtomicU64,
+    tasks_created: AtomicU64,
     pub(crate) exiting_in_flight: AtomicUsize,
     stw_gate: Mutex<StwGateState>,
     stw_cv: Condvar,
@@ -479,6 +480,7 @@ impl TaskTables {
             stw_active_fast: AtomicBool::new(false),
             coarse_clock: AtomicU64::new(0),
             stw_progress_seq_fast: AtomicU64::new(0),
+            tasks_created: AtomicU64::new(0),
             exiting_in_flight: AtomicUsize::new(0),
             stw_gate: Mutex::new(StwGateState::default()),
             stw_cv: Condvar::new(),
@@ -697,6 +699,11 @@ impl TaskTables {
     #[inline]
     pub(crate) fn remove_tgid_index(&self, tgid: u32) {
         self.pid_index.write().unwrap().tgids.remove(&tgid);
+    }
+
+    #[inline]
+    pub(crate) fn tasks_created(&self) -> u64 {
+        self.tasks_created.load(Ordering::Acquire)
     }
 
     #[inline]
@@ -920,6 +927,7 @@ impl TaskTables {
                 return Err(HostError::NotFound);
             }
             let task = task_draft.publish();
+            self.tasks_created.fetch_add(1, Ordering::Release);
             self.waiters.bind_task(task);
             let mut list = *tg_guard.read(&self.tg_tasks);
             list.push_back_container(
@@ -1099,6 +1107,7 @@ impl TaskTables {
 
             let tg = tg_draft.publish();
             let task = task_draft.publish();
+            self.tasks_created.fetch_add(1, Ordering::Release);
             debug_assert_eq!(tg, tg_preview);
             debug_assert_eq!(task, task_preview);
 

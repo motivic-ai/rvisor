@@ -1,5 +1,8 @@
 //! Shared RAII mock `rvisor-infra-api` HTTP/1.1 server (`127.0.0.1:0`) for integration tests.
 
+#[allow(dead_code)]
+pub mod temp_dir;
+
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
