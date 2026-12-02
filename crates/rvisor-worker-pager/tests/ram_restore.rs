@@ -1715,7 +1715,7 @@ fn ram_restore_pager_restart_with_different_fetch_unit() {
 fn fetched_image_ranges_are_resident_in_the_plan_over_real_daemon() {
     let tmp = TempDir::new("fetch-ranges");
     let unit = DEFAULT_FETCH_UNIT;
-    let (backing, _daemon, sock_path, job) = setup_daemon(&tmp, unit);
+    let (backing, daemon, sock_path, job) = setup_daemon(&tmp, unit);
 
     // [0..256K) zero, [256K..320K) data, [320K..512K) zero, [512K..1536K) data (4 fetch units),
     // [1536K..1792K) zero.
@@ -1758,6 +1758,7 @@ fn fetched_image_ranges_are_resident_in_the_plan_over_real_daemon() {
         vec![(multi_blob, (2 * unit) as u64, unit)]
     );
     assert!(client.held_pins().contains(&multi_blob));
+    assert!(daemon.cache().is_pinned(&multi_blob));
 
     let mut plan = RamRestorePlan::build(&tree, ram.len() as u64, &mut client).unwrap();
     assert_eq!(plan.resident_bytes(), unit as u64);
@@ -1769,6 +1770,7 @@ fn fetched_image_ranges_are_resident_in_the_plan_over_real_daemon() {
             ((5 * unit) as u64, unit as u64),
         ]
     );
+    assert_eq!(backing.get_calls(), 0);
     assert_eq!(backing.get_range_calls(), 1);
 
     let region = Arc::new(TestRamRegion::new(ram.len(), EXTENT_PAGE_SIZE));
