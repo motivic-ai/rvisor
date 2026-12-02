@@ -1197,6 +1197,7 @@ impl QueueObject {
                 {
                     let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
                     let now_ms = clock.now_ms();
+                    g.maybe_drop_idle_peek_index(now_ms);
                     g.reap_if_needed_at(now_ms);
                     let expires_at_ms = g.visibility_deadline_ms(now_ms, visibility_timeout_ms);
 
@@ -3466,7 +3467,7 @@ mod tests {
                     }
                 }
                 7 => {
-                    // Nack (returns to front -> grows front_unsorted).
+                    // Nack (returns to the front; counted in front_unsorted when out of order).
                     if !live_dids.is_empty() {
                         let idx = (next_u64() as usize) % live_dids.len();
                         let did = live_dids.swap_remove(idx);
@@ -3982,20 +3983,32 @@ mod tests {
 
     #[test]
     fn queue_peek_idle_index_is_dropped_by_a_get_without_ticks() {
-        let (queue, clock, spiller, _dids) = peek_fixture(400, 300);
-        walk_peek_all(&queue, clock.now_ms(), 50, 0, &spiller);
-        let has_index = || queue.inner.lock().unwrap().in_flight_by_seq.is_some();
-        assert!(has_index());
+        // Inline bodies and spilled ones are claimed on different paths of a get.
+        for spilled in [false, true] {
+            let spiller = BlobSpiller::new(Arc::new(MemoryStore::new()), 32);
+            let clock = ManualClock::new(100_000);
+            let queue = QueueObject::new(false, 600_000, 0);
+            let body = vec![7u8; if spilled { 128 } else { 8 }];
+            let batch: Vec<StoredValue> = (0..400)
+                .map(|_| spiller.store_slice(&body).unwrap())
+                .collect();
+            assert_eq!(batch[0].is_spilled(), spilled);
+            queue.put_batch(batch, 0, &clock);
+            peek_fixture_get(&queue, &clock, &spiller, 300);
+            walk_peek_all(&queue, clock.now_ms(), 50, 0, &spiller);
+            let has_index = || queue.inner.lock().unwrap().in_flight_by_seq.is_some();
+            assert!(has_index());
 
-        clock.set_ms(100_000 + PEEK_INDEX_IDLE_MS - 1);
-        peek_fixture_get(&queue, &clock, &spiller, 1);
-        assert!(has_index());
-        assert_queue_invariants(&queue);
+            clock.set_ms(100_000 + PEEK_INDEX_IDLE_MS - 1);
+            peek_fixture_get(&queue, &clock, &spiller, 1);
+            assert!(has_index(), "spilled={spilled}");
+            assert_queue_invariants(&queue);
 
-        clock.set_ms(100_000 + PEEK_INDEX_IDLE_MS);
-        peek_fixture_get(&queue, &clock, &spiller, 1);
-        assert!(!has_index());
-        assert_queue_invariants(&queue);
+            clock.set_ms(100_000 + PEEK_INDEX_IDLE_MS);
+            peek_fixture_get(&queue, &clock, &spiller, 1);
+            assert!(!has_index(), "spilled={spilled}");
+            assert_queue_invariants(&queue);
+        }
     }
 
     #[test]

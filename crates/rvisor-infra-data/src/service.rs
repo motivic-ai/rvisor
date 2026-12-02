@@ -916,11 +916,7 @@ impl DataService {
             let stale_ok = (flags & FLAG_STALE_OK) != 0;
             let is_cacheable_read = matches!(
                 opcode,
-                Opcode::DictGet
-                    | Opcode::DictKeys
-                    | Opcode::DictScan
-                    | Opcode::DictLen
-                    | Opcode::CounterGet
+                Opcode::DictGet | Opcode::DictKeys | Opcode::DictLen | Opcode::CounterGet
             );
             if !(stale_ok && is_cacheable_read) {
                 return true;
