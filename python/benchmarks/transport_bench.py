@@ -55,7 +55,7 @@ SAMPLE_PAYLOAD = json.dumps(
 
 RESPONSE_JSON = json.dumps(
     {
-        "job_id": "0:42",
+        "job_id": "job-000000000000001a",
         "state": "running",
         "worker_id": 1,
         "attempt": 1,
@@ -504,7 +504,7 @@ def run_serial(
         t0 = time.perf_counter_ns()
         res = fn()
         t1 = time.perf_counter_ns()
-        assert res["job_id"] == "0:42"
+        assert res["job_id"] == "job-000000000000001a"
         latencies_ms.append((t1 - t0) / 1e6)
     elapsed = time.perf_counter() - t_start
     latencies_ms.sort()
@@ -537,7 +537,7 @@ def run_threaded(
             t0 = time.perf_counter_ns()
             res = fn()
             t1 = time.perf_counter_ns()
-            assert res["job_id"] == "0:42"
+            assert res["job_id"] == "job-000000000000001a"
             lats.append((t1 - t0) / 1e6)
         return lats
 

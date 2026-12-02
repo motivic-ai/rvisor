@@ -65,6 +65,11 @@ pub mod output;
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
+pub mod pmem;
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 pub mod queue;
 #[cfg(all(
     target_os = "linux",

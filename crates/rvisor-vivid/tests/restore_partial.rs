@@ -139,6 +139,7 @@ fn make_cfg(ram_bytes: u64) -> MachineConfig {
         root_disk: None,
         output_capacity: 4096,
         agent_channel: None,
+        extra: Default::default(),
     }
 }
 
@@ -729,6 +730,7 @@ fn restore_partial_whole_image_missing_linux_guest() {
             root_disk: Some(block),
             output_capacity: 0,
             agent_channel: None,
+            extra: Default::default(),
         }
     };
 

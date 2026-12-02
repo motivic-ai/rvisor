@@ -189,7 +189,7 @@ fn accept_and_join_with_version(listener: &TcpListener, negotiated_version: u16)
     });
     write_worker_frame_with_version(
         &mut stream,
-        negotiated_version,
+        PROTOCOL_VERSION,
         &join_resp,
         hdr.correlation_id,
     )
@@ -216,6 +216,8 @@ fn make_cold_boot_item(job_id: JobId, req_byte: u8, tenant_id: TenantId) -> Spaw
         },
         deadline_unix_ms: now_unix_ms() + 30_000,
         tenant_id,
+        environment_id: 0,
+        mesh_ids: [0; 4],
     }
 }
 
@@ -306,6 +308,8 @@ fn data_wiring_1180_fake_warden_helper() {
                 reason: ExitReason::Exited,
                 exit_code: 0,
                 exited_at_unix_ms: now_unix_ms(),
+                cpu_usec_total: 0,
+                mem_byte_ms_total: 0,
             })
             .encode_frame(2)
             .unwrap();
@@ -498,11 +502,11 @@ fn worker_run_fails_closed_when_scheduler_negotiates_pre_tenant_protocol() {
     let err = worker_handle
         .join()
         .expect("worker thread")
-        .expect_err("data-configured worker must refuse protocol < SPAWN_TENANT_PROTOCOL_VERSION");
+        .expect_err("worker must refuse negotiated protocol < PROTOCOL_VERSION");
     assert_eq!(err.kind(), ErrorKind::InvalidData);
     assert!(
-        err.to_string().contains("--data-namespace"),
-        "expected error mentioning --data-namespace, got: {err}"
+        err.to_string().contains("unsupported protocol version"),
+        "expected unsupported protocol version error, got: {err}"
     );
     assert!(
         !args_log.exists(),
@@ -798,6 +802,8 @@ fn bare_runtime_receives_no_data_flags() {
         },
         deadline_unix_ms: now_unix_ms() + 30_000,
         tenant_id: 303,
+        environment_id: 0,
+        mesh_ids: [0; 4],
     };
     send_worker_msg(
         &mut cp,

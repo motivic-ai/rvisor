@@ -1081,14 +1081,17 @@ mod tests {
 
     #[test]
     fn parse_job_id_handles_kv_and_json() {
-        assert_eq!(parse_job_id("job_id=0:42\n"), Some("0:42".to_owned()));
         assert_eq!(
-            parse_job_id("status=ready\njob_id=3:99\n"),
-            Some("3:99".to_owned())
+            parse_job_id("job_id=job-000000000000001a\n"),
+            Some("job-000000000000001a".to_owned())
         );
         assert_eq!(
-            parse_job_id("{\"job_id\": \"1:7\"}"),
-            Some("1:7".to_owned())
+            parse_job_id("status=ready\njob_id=job-001g000000000033\n"),
+            Some("job-001g000000000033".to_owned())
+        );
+        assert_eq!(
+            parse_job_id("{\"job_id\": \"job-000g000000000007\"}"),
+            Some("job-000g000000000007".to_owned())
         );
         assert_eq!(parse_job_id("status=ok\n"), None);
     }
@@ -1249,7 +1252,7 @@ mod tests {
                 AttemptOutcome {
                     req_idx: 0,
                     is_retry: true,
-                    job_id: Some("0:10".to_owned()),
+                    job_id: Some("job-000000000000000a".to_owned()),
                 },
                 // req 1: original fails, retry 1 succeeds, retry 2 matches -> NOT lost, 1 matched.
                 AttemptOutcome {
@@ -1260,18 +1263,18 @@ mod tests {
                 AttemptOutcome {
                     req_idx: 1,
                     is_retry: true,
-                    job_id: Some("0:11".to_owned()),
+                    job_id: Some("job-000000000000000b".to_owned()),
                 },
                 AttemptOutcome {
                     req_idx: 1,
                     is_retry: true,
-                    job_id: Some("0:11".to_owned()),
+                    job_id: Some("job-000000000000000b".to_owned()),
                 },
                 // req 2: original succeeds, retry fails -> still NOT lost.
                 AttemptOutcome {
                     req_idx: 2,
                     is_retry: false,
-                    job_id: Some("0:12".to_owned()),
+                    job_id: Some("job-000000000000000c".to_owned()),
                 },
                 AttemptOutcome {
                     req_idx: 2,
@@ -1306,7 +1309,7 @@ mod tests {
                 AttemptOutcome {
                     req_idx: 0,
                     is_retry: true,
-                    job_id: Some("0:20".to_owned()),
+                    job_id: Some("job-000000000000000m".to_owned()),
                 },
                 AttemptOutcome {
                     req_idx: 1,
@@ -1463,7 +1466,7 @@ mod tests {
     fn http_framing_chunked_takes_precedence_over_content_length() {
         // RFC 9112 §6.3: Transfer-Encoding: chunked overrides Content-Length.
         // Keep socket open to prove the client does NOT wait for 99999 bytes.
-        let raw = b"HTTP/1.1 200 OK\r\nContent-Length: 99999\r\nTransfer-Encoding: chunked\r\n\r\n10\r\njob_id=0:777777\n\r\n0\r\nX-Trailer: ok\r\n\r\n";
+        let raw = b"HTTP/1.1 200 OK\r\nContent-Length: 99999\r\nTransfer-Encoding: chunked\r\n\r\n1c\r\njob_id=job-000000000000qqhh\n\r\n0\r\nX-Trailer: ok\r\n\r\n";
         let t0 = Instant::now();
         let (res, stream_kept) = send_single_raw_response(raw, true);
         let (status, body) =
@@ -1473,7 +1476,7 @@ mod tests {
             "client stalled waiting for Content-Length"
         );
         assert_eq!(status, 200);
-        assert_eq!(body, b"job_id=0:777777\n");
+        assert_eq!(body, b"job_id=job-000000000000qqhh\n");
         assert!(stream_kept);
     }
 

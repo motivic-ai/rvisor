@@ -103,7 +103,7 @@ mod linux_x86_64 {
     use rvisor_kernel_net::abi::{AF_INET, AF_INET6, IPPROTO_TCP, SandboxEpoch};
     use rvisor_kernel_net::addr::{
         DEFAULT_CONTROL_PREFIX, DEFAULT_LOCAL_IPV4, DEFAULT_PRIVATE_PREFIX, JobId as NetJobId,
-        SandboxId, SandboxNetworkIdentity,
+        SandboxNetworkIdentity,
     };
     use rvisor_kernel_net::nat::EgressPortBlock;
     use rvisor_kernel_net::stack::NetStack;
@@ -3202,7 +3202,7 @@ pub extern "C" fn main(argc: c_int, argv: *const *const u8) -> c_int {
         argv: &[&[u8]],
     ) -> BenchSample {
         let guest_stack = Arc::new(NetStack::new(
-            SandboxNetworkIdentity::new_default(SandboxId::new(3, next_job_seq())),
+            SandboxNetworkIdentity::new_default(NetJobId::new(3, next_job_seq())),
             4,
             TcpConfig::default(),
         ));
@@ -3230,7 +3230,7 @@ pub extern "C" fn main(argc: c_int, argv: *const *const u8) -> c_int {
         let peer_ip = Ipv4Addr::new(10, 0, 0, 2);
 
         let guest_ident = SandboxNetworkIdentity::new(
-            SandboxId::new(1, next_job_seq()),
+            NetJobId::new(1, next_job_seq()),
             DEFAULT_PRIVATE_PREFIX,
             DEFAULT_CONTROL_PREFIX,
             guest_ip,
@@ -3240,7 +3240,7 @@ pub extern "C" fn main(argc: c_int, argv: *const *const u8) -> c_int {
         let guest_net = NetSubsystem::new(guest_stack);
 
         let peer_ident = SandboxNetworkIdentity::new(
-            SandboxId::new(99, next_job_seq()),
+            NetJobId::new(99, next_job_seq()),
             DEFAULT_PRIVATE_PREFIX,
             DEFAULT_CONTROL_PREFIX,
             peer_ip,
@@ -3490,7 +3490,7 @@ pub extern "C" fn main(argc: c_int, argv: *const *const u8) -> c_int {
             platform,
             guest_bin,
             &[
-                format!("--job-id={}:{}", job_a.shard, job_a.sequence),
+                format!("--job-id={}", job_a),
                 format!("--nic-socket={}", sock_path.display()),
             ],
             &guest_args,
@@ -3686,7 +3686,7 @@ pub extern "C" fn main(argc: c_int, argv: *const *const u8) -> c_int {
         guest_net.set_tx_waker(Some(warden_pump.tx_waker()));
 
         let peer_ident = SandboxNetworkIdentity::new(
-            SandboxId::new(99, next_job_seq()),
+            NetJobId::new(99, next_job_seq()),
             DEFAULT_PRIVATE_PREFIX,
             DEFAULT_CONTROL_PREFIX,
             peer_ip,
@@ -4887,7 +4887,7 @@ pub extern "C" fn main(argc: c_int, argv: *const *const u8) -> c_int {
 
         fn make_peer_netstack() -> (Arc<NetStack>, TcpSocketId) {
             let peer_ident = SandboxNetworkIdentity::new(
-                SandboxId::new(99, next_job_seq()),
+                NetJobId::new(99, next_job_seq()),
                 DEFAULT_PRIVATE_PREFIX,
                 DEFAULT_CONTROL_PREFIX,
                 MH_PEER_NETSTACK_IP,

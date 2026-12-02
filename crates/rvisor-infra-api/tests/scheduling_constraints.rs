@@ -47,16 +47,12 @@ fn post_json(addr: SocketAddr, body: &str) -> (u16, String) {
 
 fn job_id_of(body: &str) -> JobId {
     let start = body.find(r#""job_id":""#).expect("job_id in body") + 10;
-    let (shard, seq) = body[start..]
+    body[start..]
         .split_once('"')
         .expect("closing quote")
         .0
-        .split_once(':')
-        .expect("shard:seq");
-    JobId::new(
-        shard.parse().expect("shard"),
-        seq.parse().expect("sequence"),
-    )
+        .parse::<JobId>()
+        .expect("job id text")
 }
 
 #[test]

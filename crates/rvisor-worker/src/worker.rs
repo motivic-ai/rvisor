@@ -24,9 +24,9 @@ use rvisor_protocol::{
     AdmitDecision, Attempt, BlobClass, BlobId, BlobTag, CONSOLE_PROTOCOL_VERSION, CancelRequest,
     CancelResponse, CancelStatus, ConsoleAttachRequest, ConsoleAttachResponse, ConsoleReadRequest,
     ConsoleReadResponse, ConsoleStatus, DEFAULT_FRAME_VERSION, DrainRequest, DrainResponse,
-    ExitReason, ExitRecord, ExitReport, HashAlgorithm, HostProbe, JOIN_GPU_CLASSES_VERSION, JobId,
-    JobLimits, JobRuntime, JoinRequest, LeaderTerm, LeaseRenewRequest, LeaseRenewResponse,
-    LeaseTerm, MIN_SUPPORTED_PROTOCOL_VERSION, PROTOCOL_VERSION, PlacementEpoch, PreemptionOutcome,
+    ExitReason, ExitRecord, ExitReport, HashAlgorithm, HostProbe, JobId, JobLimits, JobRuntime,
+    JoinRequest, LeaderTerm, LeaseRenewRequest, LeaseRenewResponse, LeaseTerm,
+    MIN_SUPPORTED_PROTOCOL_VERSION, PROTOCOL_VERSION, PlacementEpoch, PreemptionOutcome,
     ReadyOutcome, RefusalReason, RequestId, SPAWN_TENANT_PROTOCOL_VERSION, SnapshotMode,
     SnapshotParts, SnapshotRequest, SnapshotResponse, SnapshotStatus, SpawnAdmitReply, SpawnBatch,
     SpawnItem, SpawnReadyEvent, SpawnSource, TenantId, TerminateRequest, TerminateResponse,
@@ -267,18 +267,11 @@ pub fn warden_data_args(
     Ok(cfg.map(|c| c.to_warden_args(tenant_id)).unwrap_or_default())
 }
 
-/// Wire protocol version used to frame `JoinRequest` for `probe`.
+/// Wire protocol version used to frame `JoinRequest`.
 ///
-/// Uses `MIN_SUPPORTED_PROTOCOL_VERSION` (v1) when `probe.gpu_classes` is empty so
-/// N-1 control planes accept non-GPU joins cleanly, and [`JOIN_GPU_CLASSES_VERSION`]
-/// (v4) when `probe.gpu_classes` is non-empty so control-plane decoders read the
-/// trailing `gpu_classes` section.
-pub const fn join_request_frame_version(probe: &HostProbe) -> u16 {
-    if probe.gpu_classes.is_empty() {
-        MIN_SUPPORTED_PROTOCOL_VERSION
-    } else {
-        JOIN_GPU_CLASSES_VERSION
-    }
+/// Always [`PROTOCOL_VERSION`] (5); every `JoinRequest` carries `tunnel_addr` and `gpu_classes`.
+pub const fn join_request_frame_version(_probe: &HostProbe) -> u16 {
+    PROTOCOL_VERSION
 }
 
 /// Measured phase timings for the one-round-trip worker `join` path.
@@ -1733,6 +1726,8 @@ impl WorkerShared {
                 attempt,
                 exit_code: code,
                 exited_at_unix_ms: now_ms,
+                cpu_usec_total: 0,
+                mem_byte_ms_total: 0,
             };
             state.exit_outbox.insert(
                 (job_id, attempt, epoch),
@@ -2209,17 +2204,20 @@ pub fn run(mut config: WorkerConfig) -> io::Result<()> {
     // Anchor lease grant time BEFORE sending JoinRequest so network RTT never
     // shifts the worker fence past the control plane's grant window.
     let join_start = Instant::now();
+    let tunnel_addr = bound_net
+        .as_ref()
+        .map(|net| net.tunnel_addr().to_string())
+        .unwrap_or_default();
     let join_req = WorkerMessage::JoinRequest(JoinRequest {
         min_protocol_version: MIN_SUPPORTED_PROTOCOL_VERSION,
         max_protocol_version: PROTOCOL_VERSION,
         identity,
         listen_addr: bound_addr.to_string(),
+        tunnel_addr,
         probe: probe.clone(),
     });
-    // Frame `JoinRequest` at `MIN_SUPPORTED_PROTOCOL_VERSION` (v1) when `gpu_classes`
-    // is empty so N-1 control planes accept non-GPU joins cleanly, and at
-    // `JOIN_GPU_CLASSES_VERSION` (v4) when `gpu_classes` is non-empty so control-plane
-    // decoders (`FrameHeader::decode_worker`) read the trailing `gpu_classes` section.
+    // Frame `JoinRequest` at `PROTOCOL_VERSION` (5); every join carries `tunnel_addr`
+    // and `gpu_classes`.
     let join_frame_version = join_request_frame_version(&probe);
     write_worker_frame_with_version(&mut cp_stream, join_frame_version, &join_req, 1)?;
 
@@ -4310,8 +4308,8 @@ fn invoke_snapshot_committed_hook(shared: &WorkerShared, event: SnapshotCommitEv
         .is_err()
     {
         eprintln!(
-            "rvisor-worker: SnapshotCommittedHook panicked for job {}:{} snapshot_id={}",
-            event.job_id.shard, event.job_id.sequence, event.snapshot_id
+            "rvisor-worker: SnapshotCommittedHook panicked for job {} snapshot_id={}",
+            event.job_id, event.snapshot_id
         );
     }
 }
@@ -5403,7 +5401,7 @@ mod tests {
         server
             .set_read_timeout(Some(Duration::from_secs(5)))
             .unwrap();
-        let writer = Arc::new(FrameWriter::with_protocol_version(client, 2));
+        let writer = Arc::new(FrameWriter::with_protocol_version(client, PROTOCOL_VERSION));
         let mut ask = |peer, job_id, lease_term, leader_term| {
             let req = SnapshotRequest {
                 leader_term: LeaderTerm(leader_term),
@@ -5794,6 +5792,8 @@ mod tests {
                 attempt: Attempt(1),
                 exit_code: 9,
                 exited_at_unix_ms: 0,
+                cpu_usec_total: 0,
+                mem_byte_ms_total: 0,
             };
             supervisor_control.finalize_exit(&mut rec);
             supervisor_control.mark_exited(rec.reason);
@@ -5969,6 +5969,8 @@ mod tests {
             },
             deadline_unix_ms: 4_000_000_000_000,
             tenant_id: 0,
+            environment_id: 0,
+            mesh_ids: [0; 4],
         };
         let mut guard = shared.state.lock().unwrap();
         let resolved = check_locked_fence_or_existing(
@@ -6421,6 +6423,8 @@ mod tests {
                     attempt: s.attempt,
                     exit_code: 0,
                     exited_at_unix_ms: now_unix_ms(),
+                    cpu_usec_total: 0,
+                    mem_byte_ms_total: 0,
                 }),
                 2,
             )
@@ -6450,6 +6454,8 @@ mod tests {
                 },
                 deadline_unix_ms: now_unix_ms() + 60_000,
                 tenant_id: 77,
+                environment_id: 0,
+                mesh_ids: [0; 4],
             },
             worker_id: 1,
             warden_protocol_version: PROTOCOL_VERSION,
@@ -6679,6 +6685,8 @@ mod tests {
             reason: ExitReason::Exited,
             exit_code: 0,
             exited_at_unix_ms: 100,
+            cpu_usec_total: 0,
+            mem_byte_ms_total: 0,
         };
 
         // Successful image build with no result file downgrades to Failed + ZERO.
@@ -6835,6 +6843,8 @@ mod tests {
             exit_code: -9,
             reason: ExitReason::Killed,
             exited_at_unix_ms: 200,
+            cpu_usec_total: 0,
+            mem_byte_ms_total: 0,
         };
         assert_eq!(control.finalize_exit(&mut exit_rec), None);
         assert_eq!(exit_rec.reason, ExitReason::Killed);
@@ -7174,6 +7184,8 @@ mod tests {
                 attempt,
                 exit_code: 0,
                 exited_at_unix_ms: t0 + 24_000,
+                cpu_usec_total: 0,
+                mem_byte_ms_total: 0,
             },
             &sock_path,
             &exit_journal_path,
@@ -7189,6 +7201,8 @@ mod tests {
                 attempt,
                 exit_code: 0,
                 exited_at_unix_ms: t0 + 24_000,
+                cpu_usec_total: 0,
+                mem_byte_ms_total: 0,
             },
             &sampled_sock,
             &sampled_exit,
@@ -7510,6 +7524,8 @@ mod tests {
                 attempt,
                 exit_code: 0,
                 exited_at_unix_ms: t0 + 15_000,
+                cpu_usec_total: 0,
+                mem_byte_ms_total: 0,
             })
             .unwrap();
         }
@@ -7654,6 +7670,8 @@ mod tests {
                         attempt: start.attempt,
                         exit_code: 0,
                         exited_at_unix_ms: now_unix_ms(),
+                        cpu_usec_total: 0,
+                        mem_byte_ms_total: 0,
                     };
                     let _ = write_warden_frame(&mut stream, &WardenControlMessage::Exited(rec), 0);
                     break;
@@ -7999,6 +8017,8 @@ mod tests {
                 spec: BlobId::new(BlobTag(1), [0xAB; 32]),
             },
             deadline_unix_ms: now_unix_ms() + 30_000,
+            environment_id: 0,
+            mesh_ids: [0; 4],
         };
         let spec = FreshLaunchSpec {
             item,

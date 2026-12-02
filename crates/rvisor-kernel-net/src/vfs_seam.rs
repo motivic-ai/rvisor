@@ -33,7 +33,7 @@ use crate::abi::{
     IPPROTO_TCP, IPPROTO_UDP, MsgFlags, PeerCredentials, Readiness, SCM_MAX_FD, SOCK_DGRAM,
     SOCK_RAW, SOCK_STREAM, ShutdownHow, WaitToken, net_errno,
 };
-use crate::addr::SandboxId;
+use crate::addr::JobId;
 use crate::icmp::{IPPROTO_ICMP, IPPROTO_ICMPV6, IcmpSocketId};
 use crate::netlink::{NetlinkAddr, NetlinkPortTable, NetlinkRecvResult, NetlinkSocket};
 use crate::sockabi::{
@@ -626,9 +626,9 @@ impl NetSubsystem {
         Self::with_unix_table(stack, Arc::new(UnixTable::new()))
     }
 
-    /// Construct a new [`NetSubsystem`] with default [`NetStack`] for `sandbox_id`.
-    pub fn new_default(sandbox_id: SandboxId) -> Arc<Self> {
-        Self::new(Arc::new(NetStack::new_default(sandbox_id)))
+    /// Construct a new [`NetSubsystem`] with default [`NetStack`] for `job_id`.
+    pub fn new_default(job_id: JobId) -> Arc<Self> {
+        Self::new(Arc::new(NetStack::new_default(job_id)))
     }
 
     /// Construct a new [`NetSubsystem`] with an explicit [`UnixTable`] (e.g., with a custom `UnixPathHook`).
@@ -1167,8 +1167,8 @@ impl NetSubsystem {
     /// and `TaskTables`/`WaitTable` `sandbox_epoch` (triggering `EpollRegistry` rescan),
     /// eagerly reset inherited active TCP connections, and deliver `EPOLLERR | EPOLLHUP`
     /// wakes to all registered `ReadinessListener`s and `WaitQueue`s outside locks.
-    pub fn on_clone(&self, new_sandbox_id: SandboxId) -> usize {
-        let (reset_count, actions) = self.stack.on_clone(new_sandbox_id);
+    pub fn on_clone(&self, new_job_id: JobId) -> usize {
+        let (reset_count, actions) = self.stack.on_clone(new_job_id);
         if let Some(tasks) = self.resolve_tasks() {
             tasks.bump_sandbox_epoch();
         }

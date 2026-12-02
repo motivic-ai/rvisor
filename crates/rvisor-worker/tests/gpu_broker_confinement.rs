@@ -479,7 +479,7 @@ fn nvidia_and_mig_allowlist_spawn_ready_warden_flags_and_cleanup() {
     ));
     assert_eq!(ops[1], MockCgroupOp::Confine(handle.cgroup_path.clone()));
 
-    // 3. Verify broker CLI invocation received `--personality gpuio --socket ... --job-id 3:42`.
+    // 3. Verify broker CLI invocation received `--personality gpuio --socket ... --job-id job-001g00000000001a`.
     let recorded_args = fs::read_to_string(&args_log).expect("read broker args");
     let arg_lines: Vec<&str> = recorded_args.lines().collect();
     assert_eq!(
@@ -490,7 +490,7 @@ fn nvidia_and_mig_allowlist_spawn_ready_warden_flags_and_cleanup() {
             "--socket",
             handle.socket_path.to_str().unwrap(),
             "--job-id",
-            "3:42",
+            "job-001g00000000001a",
         ]
     );
 

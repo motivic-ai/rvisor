@@ -24,17 +24,17 @@ describe('urlState', () => {
   it('round-trips full URL state cleanly with readable colons and commas', () => {
     const original: DashboardUrlState = {
       view: 'workers',
-      q: '0:42',
+      q: '1a',
       states: new Set(['running', 'pending']),
       sort: 'state:desc',
-      id: '0:42',
+      id: 'job-000000000000001a',
       t0: '2026-12-01T10:00:00Z',
       t1: '2026-12-01T11:00:00Z',
     };
 
     const query = serializeStateToQuery(original);
     expect(query).toBe(
-      '?view=workers&q=0:42&states=running,pending&sort=state:desc&id=0:42&t0=2026-12-01T10:00:00Z&t1=2026-12-01T11:00:00Z',
+      '?view=workers&q=1a&states=running,pending&sort=state:desc&id=job-000000000000001a&t0=2026-12-01T10:00:00Z&t1=2026-12-01T11:00:00Z',
     );
 
     const parsed = readStateFromUrl(query);

@@ -11,6 +11,7 @@ pub mod cli;
 pub mod crypto;
 pub mod dns;
 pub mod gso;
+mod hold;
 pub mod location;
 pub mod location_resolver;
 pub mod nic;
@@ -53,13 +54,14 @@ pub use gso::{
     segment_tcp_gso, segment_tcp_packet,
 };
 pub use location::{
-    InMemoryLocationDirectory, LocationCache, LocationEntry, LocationLookup, MAX_MESH_MEMBERSHIPS,
-    MESH_ID_BIT, MeshMemberships, MeshNames, MeshSet, MeshSetError,
+    InMemoryLocationDirectory, LocationAnswer, LocationCache, LocationEntry, LocationLookup,
+    MAX_MESH_MEMBERSHIPS, MESH_ID_BIT, MeshMemberships, MeshNames, MeshSet, MeshSetError,
 };
 pub use location_resolver::{
-    DEFAULT_ERROR_BACKOFF, DEFAULT_MAX_ENTRIES, DEFAULT_MAX_PENDING, DEFAULT_MAX_STALE,
-    DEFAULT_NEGATIVE_TTL, DEFAULT_REFRESH_AFTER, DEFAULT_WORKERS, LocationFetch,
-    LocationFetchError, LocationResolverConfig, LocationResolverStats, ResolvingLocationDirectory,
+    DEFAULT_ERROR_BACKOFF, DEFAULT_MAX_ENTRIES, DEFAULT_MAX_PENDING,
+    DEFAULT_MAX_PENDING_PER_REQUESTER, DEFAULT_MAX_STALE, DEFAULT_NEGATIVE_TTL,
+    DEFAULT_REFRESH_AFTER, DEFAULT_WORKERS, LocationFetch, LocationFetchError,
+    LocationResolverConfig, LocationResolverStats, ResolvingLocationDirectory,
 };
 pub use nic::{
     DEFAULT_RING_CAPACITY, InMemoryNicPort, MAX_NIC_PAYLOAD_LEN, MIN_NIC_PROTOCOL_VERSION,
@@ -93,7 +95,9 @@ pub use shm_nic::{
     nic_frame_to_meta,
 };
 pub use switch::{
-    CaptureEgressSink, EgressPacket, EgressRefusal, EgressReturn, EgressSink, EgressUplink,
+    CaptureEgressSink, DEFAULT_LOCATION_HOLD_BYTES_PER_SANDBOX, DEFAULT_LOCATION_HOLD_BYTES_TOTAL,
+    DEFAULT_LOCATION_HOLD_FRAMES_PER_SANDBOX, DEFAULT_LOCATION_HOLD_FRAMES_TOTAL,
+    DEFAULT_LOCATION_HOLD_MS, EgressPacket, EgressRefusal, EgressReturn, EgressSink, EgressUplink,
     ImportedSandboxState, MAX_EDGE_INGRESS_PEERS, ManualClock, MonotonicClock, MoveInSummary,
     MoveOutSummary, ReturnError, SandboxRegistration, Switch, SwitchConfig, SwitchError,
     SwitchStats, SystemMonotonicClock,

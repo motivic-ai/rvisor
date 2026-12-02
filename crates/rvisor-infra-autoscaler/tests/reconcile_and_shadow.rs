@@ -154,6 +154,7 @@ fn sample_join_req(identity: &str, port: u16, reclaimable: bool) -> JoinRequest 
         max_protocol_version: PROTOCOL_VERSION,
         identity: identity.into(),
         listen_addr: format!("127.0.0.1:{port}"),
+        tunnel_addr: String::new(),
         probe: sample_probe(reclaimable),
     }
 }

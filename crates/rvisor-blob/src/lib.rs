@@ -61,9 +61,10 @@ pub use sigv4::{
 };
 pub use snapshot::{
     CopyOutStats, EXTENT_INTERNAL_FANOUT, EXTENT_LEAF_SPAN, EXTENT_PAGE_SIZE, EXTENT_TREE_MAGIC,
-    EXTENT_TREE_VERSION, ExtentRun, ExtentSource, ExtentTree, ExtentTreeNode, ExtentWriteStats,
-    FamilyArenaStore, FamilyId, FamilyOverlayStore, FamilyPurgeStats, SNAPSHOT_MANIFEST_MAGIC,
-    SNAPSHOT_MANIFEST_VERSION, SnapshotKind, SnapshotManifest, SnapshotMode, SnapshotParts,
+    EXTENT_TREE_VERSION, ExtentDeltaWriter, ExtentRun, ExtentSource, ExtentTree, ExtentTreeNode,
+    ExtentTreeWriter, ExtentWriteStats, FamilyArenaStore, FamilyId, FamilyOverlayStore,
+    FamilyPurgeStats, SNAPSHOT_MANIFEST_MAGIC, SNAPSHOT_MANIFEST_VERSION, SnapshotKind,
+    SnapshotManifest, SnapshotMode, SnapshotParts,
 };
 pub use split::{BlobSlice, ExtentPacker, split_fixed};
 pub use store::{BlobMeta, BlobStore, LocalDirStore};

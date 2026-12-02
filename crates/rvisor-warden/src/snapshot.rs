@@ -175,6 +175,7 @@ impl<P: Platform + 'static> LiveSnapshotState<P> {
             options.guest_cpu = self.guest_cpu;
         }
         options.allow_multitask_capture = true;
+        options.world_stays_stopped_through_commit = end.is_some();
         let mut lineage_guard = self.lineage.lock().unwrap_or_else(|e| e.into_inner());
 
         // Phase 1 (STW): exclude host exec, upgrade Weak<MmManager>, pause guest,

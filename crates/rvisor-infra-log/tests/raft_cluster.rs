@@ -105,6 +105,9 @@ fn make_request(
         job_id: JobId::ZERO,
         batch_start_deadline_unix_ms: 0,
         expected_incarnation: 0,
+        environment_id: 0,
+        mesh_ids: [0; 4],
+        attribution_id: [0; 16],
     }
 }
 
@@ -472,6 +475,7 @@ fn cluster_dynamic_membership_add_promote_remove_and_converge() {
             PlacementEpoch(1),
             10,
             20,
+            1_000,
         ))
         .expect("place job1");
     leader
@@ -482,6 +486,7 @@ fn cluster_dynamic_membership_add_promote_remove_and_converge() {
             PlacementEpoch(1),
             10,
             21,
+            1_000,
         ))
         .expect("place job2");
 
@@ -535,6 +540,8 @@ fn cluster_dynamic_membership_add_promote_remove_and_converge() {
             attempt: Attempt(1),
             exit_code: 0,
             exited_at_unix_ms: now_ms + 10,
+            cpu_usec_total: 0,
+            mem_byte_ms_total: 0,
         })
         .expect("exit job2");
     assert!(matches!(exit_out, ExitOutcome::Recorded { .. }));
@@ -642,6 +649,7 @@ fn cluster_compaction_and_install_snapshot_to_new_learner() {
                 PlacementEpoch(1),
                 42,
                 1000 + seq,
+                1_000,
             ))
         });
     }
@@ -890,6 +898,7 @@ fn cluster_wal_crash_restart_recovery_and_torn_tail_truncation() {
             PlacementEpoch(1),
             7,
             88,
+            1_000,
         ))
         .expect("place job 1");
 
@@ -1129,6 +1138,7 @@ fn cluster_safety_wal_error_halts_node_and_bad_snapshot_never_acks() {
                 PlacementEpoch(1),
                 10,
                 20,
+                1_000,
             ))
             .expect("place job 1");
         old_leader
@@ -1452,6 +1462,7 @@ fn mixed_version_raft_cluster_gates_stop_and_manifest_owner_until_all_voters_upg
             PlacementEpoch(1),
             42,
             100,
+            1_000,
         ))
         .expect("place job");
 
@@ -1497,6 +1508,8 @@ fn mixed_version_raft_cluster_gates_stop_and_manifest_owner_until_all_voters_upg
         exit_code: 0,
         reason: ExitReason::Moved,
         exited_at_unix_ms: 2_000,
+        cpu_usec_total: 0,
+        mem_byte_ms_total: 0,
     };
     assert_eq!(
         leader
@@ -1859,6 +1872,7 @@ fn homogeneous_v2_raft_shard_auto_discovers_capabilities_and_survives_leader_fai
             PlacementEpoch(1),
             1,
             100,
+            1_000,
         ))
         .expect("place job 1");
     leader1
@@ -1873,6 +1887,8 @@ fn homogeneous_v2_raft_shard_auto_discovers_capabilities_and_survives_leader_fai
         exit_code: 0,
         reason: ExitReason::Moved,
         exited_at_unix_ms: 2_000,
+        cpu_usec_total: 0,
+        mem_byte_ms_total: 0,
     };
     assert!(matches!(
         leader1.append_exit(stop1).expect("stop job 1"),
@@ -1921,6 +1937,7 @@ fn homogeneous_v2_raft_shard_auto_discovers_capabilities_and_survives_leader_fai
             PlacementEpoch(1),
             2,
             200,
+            1_000,
         ))
         .expect("place job 2");
     leader2
@@ -1935,6 +1952,8 @@ fn homogeneous_v2_raft_shard_auto_discovers_capabilities_and_survives_leader_fai
         exit_code: 0,
         reason: ExitReason::Moved,
         exited_at_unix_ms: 4_000,
+        cpu_usec_total: 0,
+        mem_byte_ms_total: 0,
     };
     assert!(matches!(
         leader2.append_exit(stop2).expect("stop job 2"),
@@ -1971,6 +1990,7 @@ fn cluster_append_exit_with_result_replicates_to_followers_and_rejects_stale() {
             PlacementEpoch(2),
             1,
             100,
+            1_000,
         ))
         .expect("place");
 
@@ -1984,6 +2004,8 @@ fn cluster_append_exit_with_result_replicates_to_followers_and_rejects_stale() {
         attempt: Attempt(1),
         exit_code: 0,
         exited_at_unix_ms: now_ms + 5,
+        cpu_usec_total: 0,
+        mem_byte_ms_total: 0,
     };
     assert!(
         leader
@@ -2053,6 +2075,7 @@ fn cluster_sandbox_moved_exit_with_manifest_replicates_to_followers_and_deduplic
             PlacementEpoch(1),
             1,
             100,
+            1_000,
         ))
         .expect("place epoch 1");
     leader
@@ -2063,6 +2086,7 @@ fn cluster_sandbox_moved_exit_with_manifest_replicates_to_followers_and_deduplic
             PlacementEpoch(2),
             1,
             100,
+            1_000,
         ))
         .expect("place epoch 2");
 
@@ -2081,6 +2105,8 @@ fn cluster_sandbox_moved_exit_with_manifest_replicates_to_followers_and_deduplic
         attempt: Attempt(1),
         exit_code: 0,
         exited_at_unix_ms: now_ms + 4,
+        cpu_usec_total: 0,
+        mem_byte_ms_total: 0,
     };
     assert!(
         leader
@@ -2098,6 +2124,8 @@ fn cluster_sandbox_moved_exit_with_manifest_replicates_to_followers_and_deduplic
         attempt: Attempt(2),
         exit_code: 0,
         exited_at_unix_ms: now_ms + 5,
+        cpu_usec_total: 0,
+        mem_byte_ms_total: 0,
     };
     assert!(leader.append_exit_with_result(bad_exit, Some(m2)).is_err());
 
@@ -2189,6 +2217,7 @@ fn cluster_last_snapshot_incarnation_replicates_to_followers_and_survives_snapsh
             PlacementEpoch(1),
             1,
             100,
+            1_000,
         ))
         .expect("place inc 1");
     leader.record_manifest_owner(job_id, m1).expect("record m1");
@@ -2202,6 +2231,8 @@ fn cluster_last_snapshot_incarnation_replicates_to_followers_and_survives_snapsh
             attempt: Attempt(1),
             exit_code: 0,
             exited_at_unix_ms: now_ms + 10,
+            cpu_usec_total: 0,
+            mem_byte_ms_total: 0,
         })
         .expect("stop inc 1");
 
@@ -2245,6 +2276,7 @@ fn cluster_last_snapshot_incarnation_replicates_to_followers_and_survives_snapsh
             PlacementEpoch(2),
             1,
             100,
+            1_000,
         ))
         .expect("place inc 2");
     leader.record_manifest_owner(job_id, m2).expect("record m2");
@@ -2265,6 +2297,148 @@ fn cluster_last_snapshot_incarnation_replicates_to_followers_and_survives_snapsh
             "node {id} after inc 2 snapshot"
         );
     }
+}
+
+#[test]
+fn cluster_v2_create_record_fields_survive_wal_and_snapshot_reopen() {
+    use rvisor_protocol::MESH_ID_BIT;
+
+    let mut cluster = ShardCluster::start_3node("v2-records-reopen", 6, WalDurability::Fdatasync);
+    let now_ms = 1_850_000_000_000u64;
+    let deadline = now_ms + 600_000;
+
+    let mut req = make_request(6, 1, deadline, 0);
+    req.environment_id = 0x00AA_BBCC;
+    req.mesh_ids = [
+        MESH_ID_BIT | 0x11,
+        MESH_ID_BIT | 0x22,
+        MESH_ID_BIT | 0x33,
+        MESH_ID_BIT | 0x44,
+    ];
+    req.attribution_id = [
+        0xB0, 0xB1, 0xB2, 0xB3, 0xB4, 0xB5, 0xB6, 0xB7, 0xB8, 0xB9, 0xBA, 0xBB, 0xBC, 0xBD, 0xBE,
+        0xBF,
+    ];
+    let expected_create_wire = req.encode().unwrap();
+
+    let (job_id, create_idx) = cluster.with_leader(|l| {
+        let out = l.append_creates(now_ms, vec![req])?;
+        assert_eq!(out.created_count, 1);
+        let jid = match &out.items[0] {
+            rvisor_infra_log::raft::CreateBatchItem::Created(id) => *id,
+            other => panic!("expected Created, got {other:?}"),
+        };
+        Ok((jid, l.commit_index()))
+    });
+
+    let placement = PlacementRecord::assigned(
+        job_id,
+        42,
+        Attempt(1),
+        PlacementEpoch(1),
+        0x1010,
+        0x2020,
+        1_850_000_001_234,
+    );
+    let expected_placement_wire = placement.encode().unwrap();
+    let place_idx = cluster.with_leader(|l| {
+        l.append_placement(placement)?;
+        Ok(l.commit_index())
+    });
+
+    let exit = ExitRecord {
+        record_version: RECORD_VERSION,
+        job_id,
+        reason: ExitReason::Exited,
+        worker_id: 42,
+        epoch: PlacementEpoch(1),
+        attempt: Attempt(1),
+        exit_code: 0,
+        exited_at_unix_ms: 1_850_000_005_678,
+        cpu_usec_total: 42_424,
+        mem_byte_ms_total: 987_654_321,
+    };
+    let expected_exit_wire = exit.encode().unwrap();
+    let exit_idx = cluster.with_leader(|l| {
+        l.append_exit(exit)?;
+        Ok(l.commit_index())
+    });
+    let _ = (create_idx, place_idx);
+
+    cluster.wait_all_applied(&[1, 2, 3], exit_idx, Duration::from_secs(5));
+
+    // Pick a follower to restart from WAL, then compact and restart from snapshot.
+    let leader_id = cluster.current_leader().expect("leader").node_id();
+    let victim_id = [1u64, 2, 3]
+        .into_iter()
+        .find(|&id| id != leader_id)
+        .unwrap();
+    let victim_addr = cluster.nodes[&victim_id].local_addr();
+    let victim_dir = cluster.temp_dir.path().join(format!("node-{victim_id}"));
+
+    let restart_victim = |cluster: &mut ShardCluster| {
+        if let Some(old) = cluster.nodes.remove(&victim_id) {
+            old.shutdown();
+        }
+        let addrs: Vec<(NodeId, SocketAddr)> = [1u64, 2, 3]
+            .into_iter()
+            .map(|id| {
+                if id == victim_id {
+                    (id, victim_addr)
+                } else {
+                    (id, cluster.nodes[&id].local_addr())
+                }
+            })
+            .collect();
+        let cfg = ClusterConfig::voters_only(addrs);
+        let bound = BoundRaftNode::bind(victim_addr).expect("rebind victim");
+        let raft_cfg = RaftConfig::new(
+            victim_id,
+            cfg,
+            WalDurability::Fdatasync,
+            Some(victim_dir.clone()),
+        );
+        let node = ReplicatedShardLog::spawn(6, raft_cfg, Some(bound)).expect("reopen victim");
+        cluster.nodes.insert(victim_id, Arc::new(node));
+        cluster.wait_all_applied(&[victim_id], exit_idx, Duration::from_secs(5));
+    };
+
+    // 1. Reopen from Raft WAL (no snapshot yet).
+    restart_victim(&mut cluster);
+    let sm_wal = cluster.nodes[&victim_id].snapshot_state().unwrap();
+    let entry_wal = sm_wal.job(job_id).unwrap();
+    assert_eq!(entry_wal.create_request, req);
+    assert_eq!(
+        entry_wal.create_request.encode().unwrap(),
+        expected_create_wire
+    );
+    assert_eq!(entry_wal.last_exit.unwrap(), exit);
+    assert_eq!(
+        entry_wal.last_exit.unwrap().encode().unwrap(),
+        expected_exit_wire
+    );
+
+    // 2. Compact snapshot on the victim (and cluster) and reopen from snapshot.
+    cluster.nodes[&victim_id]
+        .node()
+        .compact_up_to(exit_idx)
+        .expect("compact victim");
+    assert!(cluster.nodes[&victim_id].snapshot_index() >= exit_idx);
+
+    restart_victim(&mut cluster);
+    let sm_snap = cluster.nodes[&victim_id].snapshot_state().unwrap();
+    let entry_snap = sm_snap.job(job_id).unwrap();
+    assert_eq!(entry_snap.create_request, req);
+    assert_eq!(
+        entry_snap.create_request.encode().unwrap(),
+        expected_create_wire
+    );
+    assert_eq!(entry_snap.last_exit.unwrap(), exit);
+    assert_eq!(
+        entry_snap.last_exit.unwrap().encode().unwrap(),
+        expected_exit_wire
+    );
+    let _ = expected_placement_wire;
 }
 
 #[test]
@@ -2289,6 +2463,7 @@ fn cluster_repeat_exit_with_unusable_result_deduplicates_without_state_change() 
             PlacementEpoch(1),
             1,
             100,
+            1_000,
         ))
         .expect("place");
 
@@ -2301,6 +2476,8 @@ fn cluster_repeat_exit_with_unusable_result_deduplicates_without_state_change() 
         attempt: Attempt(1),
         exit_code: -9,
         exited_at_unix_ms: now_ms + 10,
+        cpu_usec_total: 0,
+        mem_byte_ms_total: 0,
     };
     assert!(matches!(
         leader
