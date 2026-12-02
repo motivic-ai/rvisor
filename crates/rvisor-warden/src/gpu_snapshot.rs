@@ -859,8 +859,10 @@ pub const GPU_CHECKPOINT_QUIESCE_TIMEOUT_MS: u64 = 15_000;
 
 /// Overall executor deadline for a guest `rvisor-gpu-checkpoint` invocation.
 /// Larger than [`GPU_CHECKPOINT_QUIESCE_TIMEOUT_MS`] so the helper can unlock
-/// and exit cleanly with code 3 before the executor kills it.
-pub const GPU_CHECKPOINT_EXEC_TIMEOUT_MS: u64 = 30_000;
+/// and exit cleanly with code 3 before the executor kills it. `resume` after a
+/// start from a manifest pages the checkpoint back in from the snapshot, which
+/// took 84 s for 4 GiB of device memory on an L40S.
+pub const GPU_CHECKPOINT_EXEC_TIMEOUT_MS: u64 = 180_000;
 
 const MAX_HELPER_STDOUT_BYTES: usize = 256;
 
