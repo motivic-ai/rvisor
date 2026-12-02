@@ -96,6 +96,8 @@ pub enum SwitchUpgradeError {
     UnsupportedVersion(u16),
     /// Phase 2 commit sandbox set did not match Phase 1 prepared descriptors.
     SandboxMismatch(JobId),
+    /// A prepared sandbox is registered on a home network that is not its job's own.
+    HomeNetworkMismatch { job_id: JobId, network_id: u64 },
 }
 
 impl fmt::Display for SwitchUpgradeError {
@@ -118,6 +120,11 @@ impl fmt::Display for SwitchUpgradeError {
                 f,
                 "switch upgrade commit sandbox {}-{} missing prepared handover state",
                 id.shard, id.sequence
+            ),
+            Self::HomeNetworkMismatch { job_id, network_id } => write!(
+                f,
+                "switch upgrade refused: sandbox {}-{} is on home network {network_id}, not its job's own; drain the old worker and restart it",
+                job_id.shard, job_id.sequence
             ),
         }
     }

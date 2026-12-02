@@ -893,9 +893,14 @@ fn standby_refuses_legacy_tenant_network_and_active_keeps_forwarding() {
                 .err()
                 .expect("standby accepted the legacy tenant network");
             assert!(
-                matches!(err, SwitchUpgradeError::SandboxMismatch(id) if id == job_id),
+                matches!(
+                    err,
+                    SwitchUpgradeError::HomeNetworkMismatch { job_id: id, network_id: n }
+                        if id == job_id && n == tenant_id
+                ),
                 "{err:?}"
             );
+            assert!(err.to_string().contains("home network 9"), "{err}");
             assert_eq!(active.registered_sandbox_count(), 1);
             let frame =
                 NicFrame::new_ip(build_ipv6_udp_packet(ip, ip, 4000, 5000, b"after refusal"));
