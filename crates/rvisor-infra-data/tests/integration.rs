@@ -2556,7 +2556,10 @@ fn m2_remote_region_pool_no_non_idempotent_retry_and_concurrent_pooling() {
     let err = pool
         .forward_raw("mock", Opcode::CounterAdd, 0, add_w.as_slice())
         .unwrap_err();
-    assert!(matches!(err, DataError::Io(_)));
+    assert!(
+        matches!(err, DataError::Timeout(_)),
+        "a write dropped after it was sent has an unknown outcome, got {err:?}"
+    );
     assert_eq!(
         received_non_idemp.load(Ordering::SeqCst),
         1,
