@@ -8,12 +8,12 @@ use std::io;
 use std::net::{SocketAddr, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use rvisor_infra_log::rpc::{RpcError, WorkerSummary};
 use rvisor_infra_log::{
     ExitOutcome, JobState, LogClient, LogError, PendingCreatesBatch, PlacementOutcome, ReadyReport,
-    SharedShardLog, SlowWriteGate, format_slow_log_call_line,
+    SharedShardLog, SlowWriteTimer,
 };
 use rvisor_protocol::{
     BlobId, ExitRecord, JobCreateRequest, JobId, LeaderTerm, PlacementEpoch, PlacementRecord,
@@ -23,25 +23,6 @@ use rvisor_protocol::{
 const REMOTE_RPC_TIMEOUT: Duration = Duration::from_secs(2);
 const SLOW_LOG_WRITE_BOUND: Duration = Duration::from_millis(250);
 const SLOW_LOG_PREFIX: &str = "rvisor-infra-scheduler";
-
-fn check_slow_write(
-    gate: &Mutex<SlowWriteGate>,
-    call: &str,
-    elapsed: Duration,
-    now: Instant,
-) -> Option<String> {
-    let emit = {
-        gate.lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .check(elapsed, now)
-    }?;
-    Some(format_slow_log_call_line(
-        SLOW_LOG_PREFIX,
-        call,
-        elapsed,
-        emit.suppressed,
-    ))
-}
 
 /// Result of attempting to commit an [`ExitRecord`] to the request log.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -200,7 +181,7 @@ pub struct PlacedJobSnapshot {
 /// remote `rvisor-infra-log` TCP server.
 pub struct LogHandle {
     inner: LogHandleInner,
-    slow_gate: Mutex<SlowWriteGate>,
+    slow: SlowWriteTimer,
 }
 
 enum LogHandleInner {
@@ -232,21 +213,14 @@ impl LogHandle {
     fn from_inner(inner: LogHandleInner) -> Self {
         Self {
             inner,
-            slow_gate: Mutex::new(SlowWriteGate::new(SLOW_LOG_WRITE_BOUND)),
+            slow: SlowWriteTimer::new(SLOW_LOG_PREFIX, SLOW_LOG_WRITE_BOUND),
         }
     }
 
-    fn time_write<T>(&self, call: &str, f: impl FnOnce() -> T) -> T {
-        let start = Instant::now();
-        let out = f();
-        let now = Instant::now();
-        let elapsed = now.saturating_duration_since(start);
-        if elapsed > SLOW_LOG_WRITE_BOUND
-            && let Some(line) = check_slow_write(&self.slow_gate, call, elapsed, now)
-        {
-            eprintln!("{line}");
-        }
-        out
+    #[cfg(test)]
+    fn with_slow_timer(mut self, slow: SlowWriteTimer) -> Self {
+        self.slow = slow;
+        self
     }
 
     /// Return the embedded [`SharedShardLog`] if running in colocated mode.
@@ -341,18 +315,24 @@ impl LogHandle {
         if items.is_empty() {
             return Vec::new();
         }
-        self.time_write("append_placements", || match &self.inner {
-            LogHandleInner::Embedded(log) => log
-                .append_placements(items)
-                .into_iter()
-                .map(Self::map_embedded_placement_result)
-                .collect(),
+        match &self.inner {
+            LogHandleInner::Embedded(log) => self.slow.time("append_placements", || {
+                log.append_placements(items)
+                    .into_iter()
+                    .map(Self::map_embedded_placement_result)
+                    .collect()
+            }),
+            // One RPC per record, so each is timed by itself: a long batch of writes at their
+            // normal latency is not a slow write.
             LogHandleInner::Remote(remote) => items
                 .into_iter()
                 .map(|(leader_term, record)| {
-                    match remote.with_client(&remote.ops_client, |c| {
-                        c.append_placement(leader_term, record)
-                    }) {
+                    let sent = self.slow.time("append_placement", || {
+                        remote.with_client(&remote.ops_client, |c| {
+                            c.append_placement(leader_term, record)
+                        })
+                    });
+                    match sent {
                         Ok(Ok(outcome)) => PlacementAppendResult::Committed(outcome),
                         Ok(Err(msg)) => classify_remote_placement_error(msg),
                         Err(err) => PlacementAppendResult::Error(err.to_string()),
@@ -365,7 +345,7 @@ impl LogHandle {
                 .into_iter()
                 .map(Self::map_embedded_placement_result)
                 .collect(),
-        })
+        }
     }
 
     /// Commit an [`ExitRecord`] under strict `leader_term` fencing.
@@ -381,7 +361,7 @@ impl LogHandle {
         record: ExitRecord,
         result: Option<BlobId>,
     ) -> ExitAppendResult {
-        self.time_write("append_exit", || match &self.inner {
+        self.slow.time("append_exit", || match &self.inner {
             LogHandleInner::Embedded(log) => Self::map_embedded_exit_result(
                 log.append_exit_with_result(leader_term, record, result),
             ),
@@ -442,7 +422,7 @@ impl LogHandle {
 
     /// Report ephemeral readiness or startup failure for a job placement.
     pub fn report_ready(&self, report: ReadyReport) -> Result<(), String> {
-        self.time_write("report_ready", || match &self.inner {
+        self.slow.time("report_ready", || match &self.inner {
             LogHandleInner::Embedded(log) => {
                 log.report_ready(report);
                 Ok(())
@@ -460,7 +440,7 @@ impl LogHandle {
 
     /// Register or update a worker entry in the log's ephemeral worker directory.
     pub fn register_worker(&self, worker: WorkerSummary) -> Result<(), String> {
-        self.time_write("register_worker", || match &self.inner {
+        self.slow.time("register_worker", || match &self.inner {
             LogHandleInner::Embedded(log) => {
                 log.register_worker(worker);
                 Ok(())
@@ -478,7 +458,7 @@ impl LogHandle {
 
     /// Remove a worker entry from the log's ephemeral worker directory.
     pub fn unregister_worker(&self, worker_id: WorkerId) -> Result<(), String> {
-        self.time_write("unregister_worker", || match &self.inner {
+        self.slow.time("unregister_worker", || match &self.inner {
             LogHandleInner::Embedded(log) => {
                 log.unregister_worker(worker_id);
                 Ok(())
@@ -626,38 +606,131 @@ mod tests {
         ));
     }
 
+    /// Each write the handle wraps reaches the timer under its own name. The timer here reports
+    /// every call that takes any time at all, and a call is repeated until its line shows.
     #[test]
-    fn slow_log_write_decision_and_line_format() {
-        let gate = Mutex::new(SlowWriteGate::new(SLOW_LOG_WRITE_BOUND));
-        let t0 = Instant::now();
+    fn every_wrapped_write_is_timed_under_its_name() {
+        use rvisor_infra_log::{ShardLog, SlowWriteGate};
+        use rvisor_protocol::{Attempt, ExitReason, HostArch, LeaseTerm, RECORD_VERSION};
 
-        assert_eq!(
-            check_slow_write(&gate, "append_placements", Duration::from_millis(250), t0),
-            None
-        );
-        assert_eq!(
-            check_slow_write(&gate, "append_placements", Duration::from_millis(310), t0),
-            Some("rvisor-infra-scheduler: slow log write append_placements: 310 ms".into())
-        );
-        assert_eq!(
-            check_slow_write(
-                &gate,
-                "append_exit",
-                Duration::from_millis(400),
-                t0 + Duration::from_millis(200),
-            ),
-            None
-        );
-        assert_eq!(
-            check_slow_write(
-                &gate,
-                "append_exit",
-                Duration::from_millis(280),
-                t0 + Duration::from_secs(1),
-            ),
-            Some(
-                "rvisor-infra-scheduler: slow log write append_exit: 280 ms (suppressed=1)".into()
-            )
-        );
+        let lines = Arc::new(Mutex::new(Vec::<String>::new()));
+        let sink_lines = Arc::clone(&lines);
+        let handle =
+            LogHandle::embedded_log(SharedShardLog::new(ShardLog::in_memory(0, LeaderTerm(1))))
+                .with_slow_timer(SlowWriteTimer::with_sink(
+                    SLOW_LOG_PREFIX,
+                    SlowWriteGate::with_interval(Duration::ZERO, Duration::ZERO),
+                    Arc::new(move |line: &str| sink_lines.lock().unwrap().push(line.to_owned())),
+                ));
+        let job_id = JobId::new(0, 1);
+        let calls: [(&str, &dyn Fn()); 5] = [
+            ("append_placements", &|| {
+                let record =
+                    PlacementRecord::assigned(job_id, 7, Attempt(1), PlacementEpoch(1), 0, 0, 1);
+                let _ = handle.append_placements(vec![(LeaderTerm(1), record)]);
+            }),
+            ("append_exit", &|| {
+                let record = ExitRecord {
+                    record_version: RECORD_VERSION,
+                    job_id,
+                    reason: ExitReason::Exited,
+                    worker_id: 7,
+                    epoch: PlacementEpoch(1),
+                    attempt: Attempt(1),
+                    exit_code: 0,
+                    exited_at_unix_ms: 1,
+                    cpu_usec_total: 0,
+                    mem_byte_ms_total: 0,
+                };
+                let _ = handle.append_exit(LeaderTerm(1), record);
+            }),
+            ("report_ready", &|| {
+                let report = ReadyReport {
+                    job_id,
+                    attempt: Attempt(1),
+                    epoch: PlacementEpoch(1),
+                    ready: true,
+                    control_endpoint: String::new(),
+                    error_code: 0,
+                    error_message: String::new(),
+                };
+                handle.report_ready(report).unwrap();
+            }),
+            ("register_worker", &|| {
+                let worker = WorkerSummary {
+                    worker_id: 7,
+                    identity: String::new(),
+                    listen_addr: String::new(),
+                    tunnel_addr: String::new(),
+                    arch: HostArch::Arm64,
+                    lease_term: LeaseTerm(1),
+                    total_cpu_millis: 0,
+                    free_cpu_millis: 0,
+                    total_memory_mib: 0,
+                    free_memory_mib: 0,
+                    reclaimable: false,
+                    draining: false,
+                    active_jobs: 0,
+                };
+                handle.register_worker(worker).unwrap();
+            }),
+            ("unregister_worker", &|| {
+                handle.unregister_worker(7).unwrap()
+            }),
+        ];
+        for (name, call) in calls {
+            let expected = format!("{SLOW_LOG_PREFIX}: slow log write {name}: ");
+            let seen = (0..1_000).any(|_| {
+                call();
+                let lines = lines.lock().unwrap();
+                lines.iter().any(|line| line.starts_with(&expected))
+            });
+            assert!(seen, "no line for {name}: {:?}", lines.lock().unwrap());
+        }
+    }
+
+    /// A remote log takes placements one RPC at a time, and each RPC is timed by itself: three
+    /// records give three lines, none for the batch.
+    #[test]
+    fn remote_placements_are_timed_one_rpc_at_a_time() {
+        use rvisor_infra_log::{LogServer, ShardLog, SlowWriteGate};
+        use rvisor_protocol::Attempt;
+
+        let server = LogServer::bind(
+            "127.0.0.1:0",
+            SharedShardLog::new(ShardLog::in_memory(0, LeaderTerm(1))),
+        )
+        .unwrap();
+        let (remote, _) = RemoteLogHandle::connect(&server.local_addr().to_string()).unwrap();
+        let lines = Arc::new(Mutex::new(Vec::<String>::new()));
+        let sink_lines = Arc::clone(&lines);
+        let handle = LogHandle::remote(remote).with_slow_timer(SlowWriteTimer::with_sink(
+            SLOW_LOG_PREFIX,
+            SlowWriteGate::with_interval(Duration::ZERO, Duration::ZERO),
+            Arc::new(move |line: &str| sink_lines.lock().unwrap().push(line.to_owned())),
+        ));
+        let items = (1..=3)
+            .map(|seq| {
+                let record = PlacementRecord::assigned(
+                    JobId::new(0, seq),
+                    7,
+                    Attempt(1),
+                    PlacementEpoch(1),
+                    0,
+                    0,
+                    1,
+                );
+                (LeaderTerm(1), record)
+            })
+            .collect();
+        assert_eq!(handle.append_placements(items).len(), 3);
+        let lines = lines.lock().unwrap();
+        assert_eq!(lines.len(), 3, "{lines:?}");
+        for line in lines.iter() {
+            assert!(
+                line.starts_with("rvisor-infra-scheduler: slow log write append_placement: "),
+                "{line}"
+            );
+        }
     }
 }
