@@ -531,7 +531,7 @@ fn remote_log_create_resume_idempotency_and_wait_ready_json_and_text() {
     // A stop: the only exit a resume comes back from. Its manifest is recorded as the
     // tenant's through another job, so the stopped job's own view does not change.
     shared_log
-        .record_manifest_owner(JobId::new(0, 1), [0xA1; 32])
+        .record_manifest_owner(JobId::new(0, 1), [0xA1; 32], 1)
         .expect("record a manifest the tenant owns");
     shared_log
         .append_exit(

@@ -148,6 +148,9 @@ class LiveShards(unittest.TestCase):
             self.assertEqual(conditions[name], "if: " + vivid)
         for name in ("Install cargo-nextest", "Configure low-memory host linker (ld.lld)"):
             self.assertIn(" || (" + vivid + ")", conditions[name])
+        el2 = "arm64 KVM and Vivid tests in an emulated-EL2 guest"
+        self.assertEqual(conditions[el2], "if: " + vivid.replace(" && ", " && github.ref != 'refs/heads/main' && "))
+        native_boot_steps.add(el2)
         for name, pred in conditions.items():
             if name not in native_boot_steps:
                 self.assertTrue("inputs.main_steps" in pred or "steps.shards.outputs.covered != 'true'" in pred, pred)

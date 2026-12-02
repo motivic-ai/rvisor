@@ -397,7 +397,7 @@ impl MachineArch for Arm64 {
         super::machine_state::save(m, out)
     }
 
-    fn restore(m: &Machine<Self>, state: &[u8]) -> Result<(), PlatformError> {
+    fn restore_state(m: &Machine<Self>, state: &[u8]) -> Result<(), PlatformError> {
         super::machine_state::restore(m, state)
     }
 }

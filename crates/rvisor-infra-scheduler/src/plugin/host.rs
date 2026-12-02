@@ -6,7 +6,7 @@
 //! - Copy-per-call 64-byte/worker columnar SoA refresh into linear memory.
 //! - Pre-call `JobTier` bucketing so `JobTier::OnDemand` invocations NEVER even see
 //!   reclaimable workers in linear memory, paired with authoritative host post-validation
-//!   against all 6 Repo Rule 6 generated built-in stages and deterministic fallback.
+//!   against the generated built-in stages and deterministic fallback.
 //! - Pre-instantiated & pre-touched standby live atomic plugin swaps (`pack` <-> `spread`)
 //!   with zero downtime, zero dropped requests, and zero page-fault jitter.
 //! - Parallel background shadow mode with agreement/diff metrics & traces (lazily spawned).
@@ -944,7 +944,7 @@ impl PluginHost {
 
     /// Execute one placement batch against `table` + `reservations` at monotonic instant `now`.
     ///
-    /// Never panics or hangs on hostile/trapping plugins; always enforces all 6 generated
+    /// Never panics or hangs on hostile/trapping plugins; always enforces all generated
     /// built-in stages and falls back deterministically to the native placer if needed.
     pub fn place_batch(
         &self,
@@ -1086,7 +1086,7 @@ pub fn compare_replay(
 
 /// Execute a batch through a compiled [`ActivePluginSlot`], bucketing `OnDemand` requests
 /// so `JobTier::OnDemand` invocations NEVER see reclaimable workers in Wasm linear memory,
-/// then authoritatively verifying every returned placement against all 6 built-in stages.
+/// then authoritatively verifying every returned placement against the built-in stages.
 #[allow(clippy::too_many_arguments)]
 fn execute_slot_batch(
     slot: &ActivePluginSlot,
@@ -1128,10 +1128,7 @@ fn execute_slot_batch(
         };
     }
 
-    // Short-circuit requests nothing places BEFORE invoking Wasmtime so direct `place_batch`
-    // calls with `JobKind::Workflow` or `JobRuntime::Vivid` refuse cleanly with
-    // `worker_id: None`, zero spurious `fallback_count`, and zero Wasmtime instance
-    // reset/teardown.
+    // Reject unsupported requests before invoking Wasmtime.
     let has_unplaceable = requests.iter().any(|r| unplaceable(&r.request).is_some());
     if has_unplaceable {
         let mut schedulable_indices = Vec::with_capacity(b);
@@ -1780,7 +1777,7 @@ fn execute_single_wasm_bucket(
         }
     };
 
-    // 3. Authoritative host post-validation against all 6 generated built-in filter stages!
+    // 3. Authoritative host post-validation against all generated built-in filter stages!
     //    Uses a sparse capacity overlay (`O(R + B)`) instead of cloning 3 * W columns (`240 KiB` at W=20k).
     let val_start = Instant::now();
     let mut overlay = SparseCapacityOverlay::with_capacity(abi_reserved.len() + b);
@@ -1819,6 +1816,8 @@ fn execute_single_wasm_bucket(
                             arch: meta.arch,
                             page_size_bytes: meta.page_size_bytes,
                             user_va_bits: meta.user_va_bits,
+                            vivid: meta.vivid,
+                            vivid_partial_restore: meta.vivid_partial_restore,
                             connected: meta.connected,
                             lease_expired: now >= meta.lease_expires_at,
                             effective_free_cpu_millis: eff_cpu,
@@ -1996,7 +1995,7 @@ fn classify_wasm_error(err: &wasmtime::Error, memory_limit_denied: bool) -> Fall
     }
 }
 
-/// Pure-Rust native batch placer running all 6 Repo Rule 6 built-in stages with the exact
+/// Pure-Rust native batch placer running the built-in stages with the exact
 /// same scoring, sticky restore affinity, sampling, and deterministic tie-breaking as the
 /// compiled `pack.wasm` / `spread.wasm` plugins.
 #[allow(clippy::too_many_arguments)]
@@ -2437,6 +2436,8 @@ fn place_single_native(
             arch: meta.arch,
             page_size_bytes: meta.page_size_bytes,
             user_va_bits: meta.user_va_bits,
+            vivid: meta.vivid,
+            vivid_partial_restore: meta.vivid_partial_restore,
             connected: meta.connected,
             lease_expired: now >= meta.lease_expires_at,
             effective_free_cpu_millis: eff_cpu,
@@ -2548,6 +2549,8 @@ fn place_single_native_sampled(
             arch: meta.arch,
             page_size_bytes: meta.page_size_bytes,
             user_va_bits: meta.user_va_bits,
+            vivid: meta.vivid,
+            vivid_partial_restore: meta.vivid_partial_restore,
             connected: meta.connected,
             lease_expired: now >= meta.lease_expires_at,
             effective_free_cpu_millis: eff_cpu,
@@ -2667,6 +2670,8 @@ fn count_builtin_rejections(
             arch: meta.arch,
             page_size_bytes: meta.page_size_bytes,
             user_va_bits: meta.user_va_bits,
+            vivid: meta.vivid,
+            vivid_partial_restore: meta.vivid_partial_restore,
             connected: meta.connected,
             lease_expired: now >= meta.lease_expires_at,
             effective_free_cpu_millis: eff_cpu,
@@ -2727,8 +2732,92 @@ mod tests {
                 environment_id: 0,
                 mesh_ids: [0; 4],
                 attribution_id: [0; 16],
+                origin_request_id: [0; 16],
             },
         )
+    }
+
+    #[test]
+    fn vivid_restore_filters_sticky_native_samples_and_validates_wasm_choices() {
+        let now = Instant::now();
+        let mut table = WorkerTable::new();
+        let mut meta = WorkerHostMeta::compliant(HostArch::X86_64, now + Duration::from_secs(60));
+        for worker_id in 1..=2 {
+            meta.vivid = true;
+            meta.vivid_partial_restore = worker_id == 2;
+            table.upsert(
+                WorkerRow {
+                    worker_id,
+                    lease_term: 1,
+                    shape_class: 1,
+                    free_cpu_millis: 4000,
+                    total_cpu_millis: 4000,
+                    free_memory_mib: 8192,
+                    total_memory_mib: 8192,
+                    ..Default::default()
+                },
+                meta,
+            );
+        }
+        table.sync_soa_bytes();
+        let reservations = ReservationTracker::new(0);
+        let mut req = make_req(1, JobTier::OnDemand, 500, 256, 1);
+        req.request.runtime = rvisor_protocol::JobRuntime::Vivid;
+        req.request.manifest_digest = [9; 32];
+        req.request.affinity_hint.worker_id = 1;
+        let requests = [req];
+        let host = PluginHost::with_builtin_spread(PluginHostConfig::default()).unwrap();
+        for (index, expected) in [
+            (
+                0,
+                FallbackReason::HostValidationRejected(FilterReject::VividLazyMemoryUnavailable),
+            ),
+            (1, FallbackReason::None),
+        ] {
+            host.swap_plugin_bytes(
+                "fixed",
+                &build_hostile_bypass_wasm(index, u64::from(index) + 1),
+            )
+            .unwrap();
+            let result = host.place_batch(&table, &reservations, &requests, 1, now);
+            assert_eq!(result.decisions[0].worker_id, Some(2));
+            assert_eq!(result.decisions[0].fallback_reason, expected);
+        }
+        for sample_k in [0, 1] {
+            let result = place_batch_native(
+                &table,
+                &reservations,
+                &requests,
+                1,
+                1,
+                now,
+                BuiltinPolicy::Pack,
+                sample_k,
+                true,
+                FallbackReason::NoPluginLoaded,
+            );
+            assert_eq!(result.decisions[0].worker_id, Some(2));
+            assert_eq!(
+                result.trace.requests[0].stage_rejections.vivid_lazy_memory,
+                1
+            );
+        }
+        let counts = count_builtin_rejections(
+            &table,
+            &SparseCapacityOverlay::with_capacity(0),
+            &requests[0],
+            0,
+            now,
+            2,
+        );
+        assert_eq!(counts.vivid_lazy_memory, 1);
+        assert_eq!(counts.total_rejected(), 1);
+        let recorded =
+            RecordedBatch::capture(1, &table, &reservations, &requests, 1, 0, now, vec![]);
+        let replay = RecordedBatch::decode(&recorded.encode()).unwrap();
+        let (table, _) = replay.materialize(now);
+        assert!(table.host_meta[0].vivid && !table.host_meta[0].vivid_partial_restore);
+        assert!(table.host_meta[1].vivid && table.host_meta[1].vivid_partial_restore);
     }
 
     #[test]

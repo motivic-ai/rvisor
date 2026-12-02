@@ -481,6 +481,10 @@ impl GpuioBrokerTransport {
 }
 
 impl BrokerTransport for GpuioBrokerTransport {
+    fn abandon_broker(&self) {
+        self.client.abandon();
+    }
+
     fn open_device(&self, path: &str, flags: u32) -> Result<BrokerFdId, PassthroughError> {
         let bfd = self
             .client
