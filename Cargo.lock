@@ -1111,6 +1111,7 @@ version = "0.1.0"
 dependencies = [
  "ring",
  "rvisor-blob",
+ "rvisor-infra-data",
  "rvisor-infra-log",
  "rvisor-infra-membership",
  "rvisor-infra-svid",
