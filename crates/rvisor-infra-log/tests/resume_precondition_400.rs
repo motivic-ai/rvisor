@@ -39,6 +39,9 @@ fn create_req(req_id: RequestId, manifest: Digest) -> JobCreateRequest {
         job_id: JobId::ZERO,
         batch_start_deadline_unix_ms: 0,
         expected_incarnation: 0,
+        environment_id: 0,
+        mesh_ids: [0; 4],
+        attribution_id: [0; 16],
     }
 }
 
@@ -74,6 +77,9 @@ fn resume_req(
         job_id,
         batch_start_deadline_unix_ms: 0,
         expected_incarnation,
+        environment_id: 0,
+        mesh_ids: [0; 4],
+        attribution_id: [0; 16],
     }
 }
 
@@ -93,6 +99,7 @@ fn place_and_stop(
         epoch: PlacementEpoch(epoch),
         network_id: 0,
         egress_block: 0,
+        placed_at_unix_ms: 0,
     };
     log.append_placement(term, placement).unwrap();
     log.record_manifest_owner(term, job_id, manifest).unwrap();
@@ -105,6 +112,8 @@ fn place_and_stop(
         exit_code: 0,
         reason: ExitReason::Moved,
         exited_at_unix_ms: 2_000 + epoch,
+        cpu_usec_total: 0,
+        mem_byte_ms_total: 0,
     };
     assert!(matches!(
         log.append_exit(term, stop_exit).unwrap(),
@@ -135,6 +144,8 @@ fn delayed_resume_after_cancel_is_rejected_without_reviving_job() {
         exit_code: 0,
         reason: ExitReason::Killed,
         exited_at_unix_ms: 3_000,
+        cpu_usec_total: 0,
+        mem_byte_ms_total: 0,
     };
     assert!(matches!(
         log.append_exit(term, cancel).unwrap(),
@@ -263,6 +274,8 @@ fn legacy_unconstrained_resume_remains_compatible() {
         exit_code: 0,
         reason: ExitReason::Killed,
         exited_at_unix_ms: 3_000,
+        cpu_usec_total: 0,
+        mem_byte_ms_total: 0,
     };
     log.append_exit(term, cancel).unwrap();
 
@@ -292,6 +305,7 @@ fn v1_shard_rejects_resume_precondition_with_unsupported_capability() {
         epoch: PlacementEpoch(1),
         network_id: 0,
         egress_block: 0,
+        placed_at_unix_ms: 0,
     };
     log.append_placement(term, placement).unwrap();
     let exit = ExitRecord {
@@ -303,6 +317,8 @@ fn v1_shard_rejects_resume_precondition_with_unsupported_capability() {
         exit_code: 0,
         reason: ExitReason::Exited,
         exited_at_unix_ms: 1_200,
+        cpu_usec_total: 0,
+        mem_byte_ms_total: 0,
     };
     log.append_exit(term, exit).unwrap();
 
@@ -355,6 +371,7 @@ fn remote_log_client_exposes_incarnation_and_preserves_precondition_error() {
                 epoch: PlacementEpoch(1),
                 network_id: 0,
                 egress_block: 0,
+                placed_at_unix_ms: 0,
             },
         )
         .unwrap()
@@ -372,6 +389,8 @@ fn remote_log_client_exposes_incarnation_and_preserves_precondition_error() {
                 exit_code: 0,
                 reason: ExitReason::Moved,
                 exited_at_unix_ms: 1_200,
+                cpu_usec_total: 0,
+                mem_byte_ms_total: 0,
             },
         )
         .unwrap()
@@ -388,6 +407,8 @@ fn remote_log_client_exposes_incarnation_and_preserves_precondition_error() {
                 exit_code: 0,
                 reason: ExitReason::Killed,
                 exited_at_unix_ms: 1_300,
+                cpu_usec_total: 0,
+                mem_byte_ms_total: 0,
             },
         )
         .unwrap()
@@ -398,7 +419,7 @@ fn remote_log_client_exposes_incarnation_and_preserves_precondition_error() {
         .unwrap()
         .expect_err("remote append_create must surface resume precondition failure");
     assert!(
-        err_msg.starts_with("resume precondition failed for 0:1:"),
+        err_msg.starts_with("resume precondition failed for job-0000000000000001:"),
         "unexpected remote error: {err_msg}"
     );
     assert!(

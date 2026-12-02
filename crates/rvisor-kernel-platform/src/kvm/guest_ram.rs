@@ -1,8 +1,9 @@
 //! Owned host mapping of one guest RAM backing region.
 
 use core::sync::atomic::{AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering};
+use std::collections::BTreeMap;
 use std::os::fd::{AsRawFd, BorrowedFd};
-use std::sync::{Arc, RwLock, Weak};
+use std::sync::{Arc, Mutex, PoisonError, RwLock, Weak};
 
 use rvisor_kernel_core::{PlatformError, RegionId};
 
@@ -20,9 +21,35 @@ pub(super) struct RamMapping {
     reserved: bool,
     written: Box<[AtomicU64]>,
     watch: RwLock<Option<Weak<WatchInner>>>,
+    // Ranges a file piece was mapped over, merged, start to end. Taken after `watch`.
+    pieces: Mutex<BTreeMap<usize, usize>>,
 }
 
 impl RamMapping {
+    fn note_piece(&self, start: usize, end: usize) {
+        let mut pieces = self.pieces.lock().unwrap_or_else(PoisonError::into_inner);
+        let (mut start, mut end) = (start, end);
+        while let Some((&s, &e)) = pieces.range(..=end).next_back() {
+            if e < start {
+                break;
+            }
+            start = start.min(s);
+            end = end.max(e);
+            pieces.remove(&s);
+        }
+        pieces.insert(start, end);
+    }
+
+    /// Whether any byte of `[start, end)` was ever given to [`GuestRam::map_piece`].
+    pub(super) fn holds_piece(&self, start: usize, end: usize) -> bool {
+        self.pieces
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .range(..end)
+            .next_back()
+            .is_some_and(|(_, &e)| e > start)
+    }
+
     #[inline]
     pub(super) fn len(&self) -> u64 {
         self.len as u64
@@ -221,6 +248,7 @@ impl GuestRam {
                 reserved: false,
                 written,
                 watch: RwLock::new(None),
+                pieces: Mutex::new(BTreeMap::new()),
             }),
         })
     }
@@ -253,6 +281,7 @@ impl GuestRam {
                 reserved: true,
                 written,
                 watch: RwLock::new(None),
+                pieces: Mutex::new(BTreeMap::new()),
             }),
         })
     }
@@ -367,6 +396,9 @@ impl GuestRam {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(watch) = watch_guard.as_ref().and_then(Weak::upgrade) {
+            // Noted under `watch` and before the call, so that no later watch can start between
+            // the two; a call that then fails leaves the range noted.
+            self.mapping.note_piece(off_usize, off_usize + len_usize);
             drop(watch_guard);
             return watch.map_piece_missing(
                 self.mapping.base as usize,
@@ -403,6 +435,7 @@ impl GuestRam {
             // `mmap` may then take the hole, so the region no longer owns its whole range.
             std::process::abort();
         }
+        self.mapping.note_piece(off_usize, off_usize + len_usize);
         Ok(())
     }
 
@@ -413,9 +446,14 @@ impl GuestRam {
     /// Refuses a non-reserved region, a region that already has an active
     /// [`MissingWatch`], empty or unaligned or overlapping or out-of-bounds
     /// ranges (`InvalidArgument`), or a host where kernel-mode `userfaultfd`
-    /// is unavailable (`Unsupported`). Ranges should not have been touched or
-    /// replaced with a file piece prior to watching; registering a file-backed
-    /// range fails with `InvalidArgument` and leaves the region unwatched.
+    /// is unavailable (`Unsupported`). Ranges should not have been touched
+    /// prior to watching. A range any part of which [`Self::map_piece`] has
+    /// mapped a file over, whatever filesystem the file is on, is refused
+    /// with `InvalidArgument` and the region stays unwatched. (The host
+    /// itself refuses to watch a mapping of a disk file but accepts one of a
+    /// tmpfs file or a memfd, whose pages would never fault and would be
+    /// taken away when the watch ends.) So is a range an earlier watch on
+    /// this region was asked to supply by `map_piece`.
     ///
     /// `on_fault` runs on the watcher's own thread, never on the faulting
     /// thread. The faulting access stays blocked until the page is supplied
@@ -516,6 +554,56 @@ impl GuestRam {
         // populates host PTEs for reading without mutating memory.
         unsafe { crate::sys::madvise(addr, len_usize, MADV_POPULATE_READ) }
             .map_err(errno_to_platform_error)
+    }
+
+    /// Page-aligned `(offset, len)` runs of the region, ascending and merged, whose pages
+    /// belong to this process alone: pages written through the mapping by anyone (the guest,
+    /// a device, the monitor) since a file piece was mapped there, and pages [`Self::fill`]
+    /// copied in. A page still shared with the file its piece maps, or never touched, is in
+    /// no run. Where no file piece is mapped, a page that was only read counts too; it holds
+    /// zeroes.
+    ///
+    /// Read from `/proc/self/pagemap`. The answer is exact only if nothing writes the region
+    /// meanwhile.
+    pub fn private_runs(&self) -> Result<Vec<(u64, u64)>, PlatformError> {
+        use std::os::unix::fs::FileExt as _;
+
+        // Documentation/admin-guide/mm/pagemap.rst: present, swapped, file-page or shared.
+        const PRESENT: u64 = 1 << 63;
+        const SWAPPED: u64 = 1 << 62;
+        const FILE_OR_SHARED: u64 = 1 << 61;
+        const ENTRIES_PER_READ: usize = 8192;
+
+        let io = |e: std::io::Error| errno_to_platform_error(e.raw_os_error().unwrap_or(5));
+        let page = crate::sys::host_page_size();
+        let pagemap = std::fs::File::open("/proc/self/pagemap").map_err(io)?;
+        let first = self.mapping.base as usize / page;
+        let pages = self.mapping.len / page;
+        let mut runs: Vec<(u64, u64)> = Vec::new();
+        let mut buf = vec![0u8; 8 * pages.min(ENTRIES_PER_READ)];
+        let mut at = 0usize;
+        while at < pages {
+            let take = (pages - at).min(ENTRIES_PER_READ);
+            let Some(raw) = buf.get_mut(..8 * take) else {
+                return Err(PlatformError::InvalidArgument);
+            };
+            pagemap
+                .read_exact_at(raw, ((first + at) * 8) as u64)
+                .map_err(io)?;
+            for (i, entry) in raw.as_chunks::<8>().0.iter().enumerate() {
+                let entry = u64::from_ne_bytes(*entry);
+                if entry & (PRESENT | SWAPPED) == 0 || entry & FILE_OR_SHARED != 0 {
+                    continue;
+                }
+                let offset = ((at + i) * page) as u64;
+                match runs.last_mut() {
+                    Some((start, len)) if *start + *len == offset => *len += page as u64,
+                    _ => runs.push((offset, page as u64)),
+                }
+            }
+            at += take;
+        }
+        Ok(runs)
     }
 
     /// Returns the mapped length in bytes.
@@ -1384,6 +1472,54 @@ mod tests {
     }
 
     #[test]
+    fn private_runs_are_the_pages_written_since_a_piece_was_mapped() {
+        use std::os::fd::AsFd;
+
+        let ps = crate::sys::host_page_size() as u64;
+        let tmp = TempDir::new("private-runs");
+        let (path, original) = write_pattern_file(&tmp, "img.bin", 4);
+        let file = std::fs::File::open(&path).expect("open image");
+
+        // File pages 0..4 at region pages 2..6; pages 0..2 and 6..8 have no piece.
+        let ram = GuestRam::reserve(8 * ps).expect("reserve");
+        ram.map_piece(2 * ps, file.as_fd(), 0, 4 * ps)
+            .expect("map_piece");
+        assert_eq!(ram.private_runs(), Ok(Vec::new()));
+
+        // Reading a file piece shares the file's pages and makes none of them private.
+        let mut all = vec![0u8; (4 * ps) as usize];
+        ram.read(2 * ps, &mut all).expect("read the piece");
+        assert_eq!(all, original);
+        assert_eq!(ram.private_runs(), Ok(Vec::new()));
+
+        ram.write(3 * ps + 9, b"w").expect("write page 3");
+        assert_eq!(ram.private_runs(), Ok(vec![(3 * ps, ps)]));
+        ram.store_u64(4 * ps, 7, Ordering::Release)
+            .expect("write page 4");
+        assert_eq!(ram.private_runs(), Ok(vec![(3 * ps, 2 * ps)]));
+        ram.write(0, b"w").expect("write page 0");
+        assert_eq!(ram.private_runs(), Ok(vec![(0, ps), (3 * ps, 2 * ps)]));
+
+        // Outside a piece a page that was only read counts.
+        let mut byte = [0xffu8; 1];
+        ram.read(7 * ps, &mut byte).expect("read page 7");
+        assert_eq!(byte, [0]);
+        assert_eq!(
+            ram.private_runs(),
+            Ok(vec![(0, ps), (3 * ps, 2 * ps), (7 * ps, ps)])
+        );
+
+        // The file is untouched, and a second region over it has nothing private.
+        assert_eq!(std::fs::read(&path).expect("read image"), original);
+        let other = GuestRam::reserve(8 * ps).expect("reserve other");
+        other
+            .map_piece(2 * ps, file.as_fd(), 0, 4 * ps)
+            .expect("map_piece other");
+        other.read(2 * ps, &mut all).expect("read other");
+        assert_eq!(other.private_runs(), Ok(Vec::new()));
+    }
+
+    #[test]
     fn reserve_map_piece_reads_isolates_siblings_and_leaves_uncovered_zero() {
         use std::os::fd::AsFd;
 
@@ -1898,7 +2034,7 @@ mod tests {
 
     #[test]
     fn missing_watch_fill_idempotent_non_missing_skipped_and_refusals() {
-        use std::os::fd::AsFd;
+        use std::os::fd::{AsFd, FromRawFd, OwnedFd};
         use std::sync::atomic::AtomicUsize;
 
         let ps = crate::sys::host_page_size();
@@ -2001,7 +2137,8 @@ mod tests {
         drop(shared);
         host.release_region(region.id).expect("release_region");
 
-        // Registering a file-backed piece fails with InvalidArgument and leaves region unwatched.
+        // A range that holds a file piece is refused and the region stays unwatched, whether
+        // the file is in the temporary directory or in memory (which the host would accept).
         let tmp = TempDir::new("watch-file-vma");
         let (path, _) = write_pattern_file(&tmp, "f.bin", 1);
         let file = std::fs::File::open(&path).expect("open");
@@ -2012,6 +2149,60 @@ mod tests {
                 .err(),
             Some(PlatformError::InvalidArgument)
         );
+
+        let raw = crate::sys::memfd_create(b"rvisor-watch-piece\0", crate::sys::MFD_CLOEXEC)
+            .expect("memfd_create");
+        // SAFETY: `memfd_create` returned a fresh valid owned file descriptor.
+        let mem_file = std::fs::File::from(unsafe { OwnedFd::from_raw_fd(raw) });
+        mem_file.set_len(ps_u64).expect("size the memfd");
+        ram.map_piece(3 * ps_u64, mem_file.as_fd(), 0, ps_u64)
+            .expect("map_piece of a memfd");
+        for range in [(3 * ps_u64, ps_u64), (0, 4 * ps_u64)] {
+            assert_eq!(
+                ram.watch_missing(&[range], |_, _| Ok(())).err(),
+                Some(PlatformError::InvalidArgument),
+                "a watch over {range:?}, which holds a memfd piece"
+            );
+        }
+        // The pages next to the pieces can still be watched.
+        let Some(watch) = try_watch_missing(&ram, &[(ps_u64, ps_u64)], |_, _| Ok(())) else {
+            return;
+        };
+        watch.stop().expect("stop the watch beside the pieces");
+    }
+
+    #[test]
+    fn pieces_are_noted_merged_and_found_by_any_overlap() {
+        let ps = crate::sys::host_page_size();
+        let ram = GuestRam::reserve(64 * ps as u64).expect("reserve");
+        let m = &ram.mapping;
+        assert!(!m.holds_piece(0, 64 * ps));
+
+        m.note_piece(8 * ps, 10 * ps);
+        m.note_piece(20 * ps, 22 * ps);
+        assert!(!m.holds_piece(0, 8 * ps));
+        assert!(m.holds_piece(0, 8 * ps + 1));
+        assert!(m.holds_piece(9 * ps, 9 * ps + 1));
+        assert!(m.holds_piece(10 * ps - 1, 30 * ps));
+        assert!(!m.holds_piece(10 * ps, 20 * ps));
+        assert!(m.holds_piece(10 * ps, 20 * ps + 1));
+        assert!(!m.holds_piece(22 * ps, 64 * ps));
+
+        // Adjacent, overlapping and covering ranges merge into one.
+        m.note_piece(10 * ps, 12 * ps);
+        m.note_piece(6 * ps, 9 * ps);
+        m.note_piece(0, 30 * ps);
+        assert_eq!(
+            m.pieces
+                .lock()
+                .expect("pieces")
+                .iter()
+                .map(|(&s, &e)| (s, e))
+                .collect::<Vec<_>>(),
+            vec![(0, 30 * ps)]
+        );
+        assert!(m.holds_piece(29 * ps, 64 * ps));
+        assert!(!m.holds_piece(30 * ps, 64 * ps));
     }
 
     #[test]

@@ -383,6 +383,8 @@ fn make_spawn_item(job_id: JobId, tenant_id: u64, epoch: u64) -> SpawnItem {
         },
         deadline_unix_ms: now_unix_ms() + 60_000,
         tenant_id,
+        environment_id: 0,
+        mesh_ids: [0; 4],
     }
 }
 
@@ -518,6 +520,8 @@ fn gpu_step11_fake_warden_helper() {
             attempt,
             exit_code: 0,
             exited_at_unix_ms: now_unix_ms(),
+            cpu_usec_total: 0,
+            mem_byte_ms_total: 0,
         }),
         2,
     );
@@ -574,6 +578,7 @@ fn probe_gpu_classes_and_join_request_framing_v1_vs_v4() {
         max_protocol_version: PROTOCOL_VERSION,
         identity: "w-cpu".into(),
         listen_addr: "127.0.0.1:9000".into(),
+        tunnel_addr: String::new(),
         probe: probe_no_gpu,
     });
     let frame_v1 = join_v1
@@ -596,7 +601,7 @@ fn probe_gpu_classes_and_join_request_framing_v1_vs_v4() {
         other => panic!("expected JoinRequest, got {other:?}"),
     }
 
-    // 2. Non-empty gpu_classes -> frame JoinRequest at JOIN_GPU_CLASSES_VERSION (v4)
+    // 2. Non-empty gpu_classes -> frame JoinRequest at PROTOCOL_VERSION (v5)
     let probe_with_gpu = HostProbe {
         arch: HostArch::X86_64,
         cpu_feature_fingerprint: [0u8; 32],
@@ -615,13 +620,15 @@ fn probe_gpu_classes_and_join_request_framing_v1_vs_v4() {
     };
     let v_with_gpu = join_request_frame_version(&probe_with_gpu);
     assert_eq!(v_with_gpu, JOIN_GPU_CLASSES_VERSION);
-    assert_eq!(v_with_gpu, 4);
+    assert_eq!(v_with_gpu, PROTOCOL_VERSION);
+    assert_eq!(v_with_gpu, 5);
 
     let join_v4 = WorkerMessage::JoinRequest(JoinRequest {
         min_protocol_version: MIN_SUPPORTED_PROTOCOL_VERSION,
         max_protocol_version: PROTOCOL_VERSION,
         identity: "w-gpu".into(),
         listen_addr: "127.0.0.1:9001".into(),
+        tunnel_addr: String::new(),
         probe: probe_with_gpu,
     });
     let frame_v4 = join_v4

@@ -16,6 +16,7 @@ import threading
 import time
 
 from rvisor import Client, Sandbox
+from rvisor.ids import parse_job_id
 
 
 GUEST = """
@@ -58,7 +59,7 @@ def measure(client, args, mib, rep):
         expected = proof(sandbox, nonce)
         if mib == 0:
             assert expected[1] == hashlib.sha256(b"").hexdigest().encode()
-        shard, seq = sandbox.id.split(":")
+        shard, seq = parse_job_id(sandbox.id)
         group, = args.cgroup_root.glob(f"job-{shard}-{seq}-*-*")
         pids = {pid for procs in group.rglob("cgroup.procs") for pid in procs.read_text().split()}
         processes = [Path("/proc") / pid for pid in pids]

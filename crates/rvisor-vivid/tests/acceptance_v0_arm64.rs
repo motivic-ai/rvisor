@@ -11,6 +11,7 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufReader, BufWriter, Cursor, Read, Seek, SeekFrom, Write};
 use std::os::fd::AsFd;
+use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::thread;
@@ -23,7 +24,10 @@ use rvisor_vivid::arm64::layout::{
     GIC_DIST_ADDR, GIC_REDIST_ADDR, IPA_LIMIT, MIN_RAM_BYTES, RAM_ALIGN, RAM_BASE, UART_ADDR,
     virtio_mmio_addr, virtio_mmio_spi,
 };
-use rvisor_vivid::arm64::{Arm64Machine, ConsoleConfig, MachineConfig, MachineExit};
+use rvisor_vivid::arm64::{
+    AgentChannelConfig, Arm64Machine, ConsoleConfig, ExtraDevices, MAX_VIRTIO_DEVICES,
+    MachineConfig, MachineExit,
+};
 use rvisor_vivid::block::{
     Block, BlockBackend, FileBlockBackend, VIRTIO_BLK_S_OK, VIRTIO_BLK_T_IN,
 };
@@ -730,6 +734,7 @@ fn tiny_config(vcpus: u8) -> MachineConfig {
         root_disk: None,
         output_capacity: 0,
         agent_channel: None,
+        extra: Default::default(),
     }
 }
 
@@ -1351,6 +1356,7 @@ fn linux_boots_to_user_space_with_its_root_on_virtio_block() {
                 root_disk: Some(block),
                 output_capacity: 0,
                 agent_channel: None,
+                extra: Default::default(),
             },
             &mut kernel,
         )
@@ -1402,6 +1408,7 @@ fn linux_boots_to_user_space_with_its_root_on_virtio_block() {
                 root_disk: Some(block),
                 output_capacity: 0,
                 agent_channel: None,
+                extra: Default::default(),
             },
             &mut kernel,
         )
@@ -1470,6 +1477,7 @@ fn every_configured_vcpu_comes_online_in_the_guest() {
                 root_disk: Some(block),
                 output_capacity: 0,
                 agent_channel: None,
+                extra: Default::default(),
             },
             &mut kernel,
         )
@@ -1539,6 +1547,7 @@ fn linux_console_input_runs_shell_commands_poweroff_and_reboot() {
                 root_disk: Some(block),
                 output_capacity: 0,
                 agent_channel: None,
+                extra: Default::default(),
             },
             &mut kernel,
         )
@@ -1631,6 +1640,7 @@ fn linux_console_input_runs_shell_commands_poweroff_and_reboot() {
                 root_disk: Some(block),
                 output_capacity: 0,
                 agent_channel: None,
+                extra: Default::default(),
             },
             &mut kernel,
         )
@@ -1686,6 +1696,636 @@ fn linux_console_input_runs_shell_commands_poweroff_and_reboot() {
         assert_eq!(machine.write_console_input(b"after-reboot\n"), 0);
         eprintln!("arm64 vivid console+reboot completed in {:?}", t0.elapsed());
     }
+}
+
+// ---------------------------------------------------------------------------
+// A writable root on plain and quota images; overlayfs and EROFS in the guest
+// ---------------------------------------------------------------------------
+
+fn guest_failure(mut machine: Arm64Machine, what: &str) -> ! {
+    let hvc = String::from_utf8_lossy(&machine.console_output().snapshot()).into_owned();
+    let ser = String::from_utf8_lossy(&machine.serial_output().snapshot()).into_owned();
+    let exit = machine.stop();
+    panic!("{what} (exit={exit:?})\n--- hvc0 ---\n{hvc}\n--- serial ---\n{ser}");
+}
+
+fn file_disk(file: File, read_only: bool) -> Block<Box<dyn BlockBackend>> {
+    let backend = FileBlockBackend::new(file).expect("FileBlockBackend::new");
+    Block::new(Box::new(backend) as Box<dyn BlockBackend>, read_only, 256).expect("Block::new")
+}
+
+/// A one-vCPU Linux machine on `root` with a shell on `hvc0`, and `disks` after the root disk
+/// and the agent channel.
+fn linux_config(
+    root: File,
+    agent_channel: Option<AgentChannelConfig>,
+    disks: Vec<Block<Box<dyn BlockBackend>>>,
+) -> MachineConfig {
+    MachineConfig {
+        ram_bytes: GUEST_RAM_BYTES,
+        vcpus: 1,
+        extra_cmdline: String::from("init=/sbin/vivid-init"),
+        console: ConsoleConfig {
+            output_capacity: 64 * 1024,
+            input_capacity: 4096,
+            input_queue_size: console::DEFAULT_INPUT_QUEUE_SIZE,
+        },
+        root_disk: Some(file_disk(root, false)),
+        output_capacity: 0,
+        agent_channel,
+        extra: ExtraDevices {
+            disks,
+            ..Default::default()
+        },
+    }
+}
+
+/// Boots the Linux fixture on `rootfs_file` with a shell on `hvc0`, types `script`, waits for
+/// `done` in the shell's output, reboots, and returns everything the console printed.
+fn run_guest_script(image_path: &Path, rootfs_file: File, script: &str, done: &[u8]) -> String {
+    run_guest_script_with_disks(image_path, rootfs_file, Vec::new(), script, done)
+}
+
+/// As [`run_guest_script`], with `extra_disks` attached after the root disk.
+fn run_guest_script_with_disks(
+    image_path: &Path,
+    rootfs_file: File,
+    extra_disks: Vec<Block<Box<dyn BlockBackend>>>,
+    script: &str,
+    done: &[u8],
+) -> String {
+    let mut kernel = File::open(image_path).expect("open Image");
+
+    let t0 = Instant::now();
+    let mut machine =
+        Arm64Machine::start(linux_config(rootfs_file, None, extra_disks), &mut kernel)
+            .expect("Arm64Machine::start (guest script)");
+
+    if !machine.wait_console(b"VIVID-FIXTURE-READY", t0 + LINUX_BOOT_DEADLINE) {
+        guest_failure(machine, "guest did not print VIVID-FIXTURE-READY");
+    }
+    let deadline = Instant::now() + LINUX_CMD_DEADLINE;
+    if !wait_console_after(&machine, b"VIVID-FIXTURE-READY", b"# ", deadline) {
+        guest_failure(machine, "guest shell prompt did not appear");
+    }
+    write_all_console_input(&machine, script.as_bytes(), deadline);
+    if !machine.wait_console(done, deadline) {
+        guest_failure(machine, "guest script did not finish");
+    }
+    let reset_deadline = Instant::now() + LINUX_CMD_DEADLINE;
+    write_all_console_input(&machine, b"reboot -f\n", reset_deadline);
+    if machine.wait_exit(reset_deadline) != Some(MachineExit::Reset) {
+        guest_failure(machine, "reboot -f did not reset the machine");
+    }
+    let text = String::from_utf8_lossy(&machine.console_output().snapshot()).into_owned();
+    machine.stop();
+    text
+}
+
+fn find_tune2fs() -> Option<PathBuf> {
+    if let Some(path) = std::env::var_os("RVISOR_VIVID_TUNE2FS") {
+        return Some(PathBuf::from(path));
+    }
+    ["/usr/sbin/tune2fs", "/sbin/tune2fs", "/usr/bin/tune2fs"]
+        .iter()
+        .map(PathBuf::from)
+        .find(|p| p.is_file())
+}
+
+/// The read-only-compatible feature word of an ext4 image's superblock.
+fn ext4_ro_compat_features(image: &Path) -> u32 {
+    let mut word = [0u8; 4];
+    let mut file = File::open(image).expect("open ext4 image");
+    file.seek(SeekFrom::Start(1024 + 0x64))
+        .expect("seek to the superblock");
+    file.read_exact(&mut word).expect("read the feature word");
+    u32::from_le_bytes(word)
+}
+
+/// The Linux guest's root is mounted read-write and a file created there is written, synced and
+/// read back, on the fixture's image and on a copy given the ext4 quota and project features.
+#[test]
+fn linux_root_is_writable_on_plain_and_quota_images() {
+    const EXT4_RO_COMPAT_QUOTA: u32 = 0x0100;
+    const EXT4_RO_COMPAT_PROJECT: u32 = 0x2000;
+    // The shell echoes what is typed; the quotes keep the end marker out of that echo.
+    const SCRIPT: &str = "while read d m f o r; do [ \"$m\" = / ] && echo \"WP-MOUNT=$o\"; \
+        done < /proc/mounts; echo wp-data-$((6*7)) | dd of=/wprobe conv=fsync 2>/dev/null; \
+        echo \"WP-DD=$?\"; echo \"WP-READ=$(cat /wprobe)\"; echo WP\"\"-DONE\n";
+
+    if !kvm_available() {
+        return;
+    }
+    let Some((image_path, rootfs_path)) = locate_fixture() else {
+        return;
+    };
+
+    let check = |what: &str, text: &str| {
+        for needle in ["WP-MOUNT=rw", "WP-DD=0", "WP-READ=wp-data-42"] {
+            assert!(
+                text.contains(needle),
+                "{what}: the guest did not print {needle}\n--- hvc0 ---\n{text}"
+            );
+        }
+    };
+
+    let (_tmp, rootfs_file) = copy_rootfs(&rootfs_path, "writable-plain");
+    let text = run_guest_script(&image_path, rootfs_file, SCRIPT, b"WP-DONE");
+    check("plain image", &text);
+
+    let Some(tune2fs) = find_tune2fs() else {
+        eprintln!(
+            "skipping the quota half of the writable-root test: no tune2fs found \
+             (set RVISOR_VIVID_TUNE2FS)"
+        );
+        return;
+    };
+    let (tmp, rootfs_file) = copy_rootfs(&rootfs_path, "writable-quota");
+    let image = tmp.path().join("rootfs.ext4");
+    let out = std::process::Command::new(&tune2fs)
+        .args(["-O", "quota,project"])
+        .arg(&image)
+        .output()
+        .expect("run tune2fs");
+    assert!(
+        out.status.success(),
+        "tune2fs -O quota,project failed: {}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let features = ext4_ro_compat_features(&image);
+    assert_eq!(
+        features & (EXT4_RO_COMPAT_QUOTA | EXT4_RO_COMPAT_PROJECT),
+        EXT4_RO_COMPAT_QUOTA | EXT4_RO_COMPAT_PROJECT,
+        "the image does not have the quota and project features ({features:#x})"
+    );
+    let text = run_guest_script(&image_path, rootfs_file, SCRIPT, b"WP-DONE");
+    check("image with the quota and project features", &text);
+}
+
+/// The Linux guest mounts an overlay whose writes land in the upper and leave the lower alone,
+/// and has EROFS among its filesystems.
+#[test]
+fn linux_guest_has_overlayfs_and_erofs() {
+    // An overlay of a tmpfs upper over a directory of the root: a file is read through it,
+    // a write to it lands in the upper, and the lower keeps its last line. EROFS has no
+    // image here to mount, so the check is that the guest kernel registered it.
+    const SCRIPT: &str = "mkdir /tmp/u /tmp/w /tmp/m; \
+        mount -t overlay overlay -o lowerdir=/sbin,upperdir=/tmp/u,workdir=/tmp/w /tmp/m; \
+        echo \"OV-MNT=$?\"; echo \"OV-LOWER=$(head -n 1 /tmp/m/vivid-init)\"; \
+        echo ov-data-$((6*7)) >> /tmp/m/vivid-init; \
+        echo \"OV-UPPER=$(tail -n 1 /tmp/u/vivid-init)\"; \
+        echo \"OV-ROOT=$(tail -n 1 /sbin/vivid-init)\"; \
+        while read a b; do [ \"$a\" = erofs ] && echo \"FS-BLOCK=$a\"; done < /proc/filesystems; \
+        echo OV\"\"-DONE\n";
+
+    if !kvm_available() {
+        return;
+    }
+    let Some((image_path, rootfs_path)) = locate_fixture() else {
+        return;
+    };
+
+    let (_tmp, rootfs_file) = copy_rootfs(&rootfs_path, "overlay");
+    let text = run_guest_script(&image_path, rootfs_file, SCRIPT, b"OV-DONE");
+    for needle in [
+        "OV-MNT=0",
+        "OV-LOWER=#!/bin/sh",
+        "OV-UPPER=ov-data-42",
+        "OV-ROOT=exec /bin/sh",
+        "FS-BLOCK=erofs",
+    ] {
+        assert!(
+            text.contains(needle),
+            "the guest did not print {needle}\n--- hvc0 ---\n{text}"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Extra block devices after the root disk
+// ---------------------------------------------------------------------------
+
+/// Creates `path` as a zero-filled disk of `sectors` sectors with `line` at each of `marked`
+/// sectors, for a guest to read back.
+fn create_marked_disk(path: &Path, sectors: u64, marked: &[(u64, &str)]) {
+    let file = File::create_new(path).expect("create disk file");
+    file.set_len(sectors * 512).expect("size disk file");
+    for &(sector, line) in marked {
+        file.write_all_at(line.as_bytes(), sector * 512)
+            .expect("write disk marker");
+    }
+}
+
+fn open_disk(path: &Path, writable: bool) -> File {
+    OpenOptions::new()
+        .read(true)
+        .write(writable)
+        .open(path)
+        .expect("open disk file")
+}
+
+/// The text at the start of `sector`, up to its first NUL.
+fn disk_line(path: &Path, sector: u64) -> String {
+    let mut buf = [0u8; 512];
+    open_disk(path, false)
+        .read_exact_at(&mut buf, sector * 512)
+        .expect("read disk sector");
+    let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+    String::from_utf8_lossy(&buf[..end]).into_owned()
+}
+
+/// The name Linux gives its `index`th virtio disk: `vda` to `vdz`, then `vdaa`.
+fn virtio_disk_name(index: usize) -> String {
+    let letter = |n: usize| char::from(b'a' + n as u8);
+    if index < 26 {
+        format!("vd{}", letter(index))
+    } else {
+        format!("vd{}{}", letter(index / 26 - 1), letter(index % 26))
+    }
+}
+
+/// The guest names the extra disks `vdb`, `vdc`, in the order given, reads each and writes the
+/// writable ones; a machine with more devices than virtio slots is refused.
+#[test]
+fn linux_guest_reads_and_writes_extra_disks_by_name() {
+    // Each disk has its own size and its own line at sector 7, so what the guest reads under a
+    // name says which backend the name got; the first is read-only.
+    const SCRIPT: &str = "for d in vdb vdc vdd vde; do \
+        echo \"XD-$d: size=$(cat /sys/block/$d/size) ro=$(cat /sys/block/$d/ro) \
+        host=$(dd if=/dev/$d bs=512 skip=7 count=1 2>/dev/null | head -n 1)\"; \
+        echo guest-$d-$((6*7)) | dd of=/dev/$d bs=512 seek=3 2>/dev/null; \
+        echo \"XD-$d: write=$?\"; done; sync; echo XD\"\"-DONE\n";
+
+    if !kvm_available() {
+        return;
+    }
+    let Some((image_path, rootfs_path)) = locate_fixture() else {
+        return;
+    };
+
+    let (tmp, rootfs_file) = copy_rootfs(&rootfs_path, "extra-disks");
+    let paths: Vec<PathBuf> = (0..4)
+        .map(|i| tmp.path().join(format!("extra-{i}.img")))
+        .collect();
+    let mut disks = Vec::new();
+    for (i, path) in (0u64..).zip(&paths) {
+        create_marked_disk(path, (i + 1) * 2048, &[(7, &format!("host-disk-{i}\n"))]);
+        disks.push(file_disk(open_disk(path, i != 0), i == 0));
+    }
+
+    let text = run_guest_script_with_disks(&image_path, rootfs_file, disks, SCRIPT, b"XD-DONE");
+    for needle in [
+        "XD-vdb: size=2048 ro=1 host=host-disk-0",
+        "XD-vdc: size=4096 ro=0 host=host-disk-1",
+        "XD-vdd: size=6144 ro=0 host=host-disk-2",
+        "XD-vde: size=8192 ro=0 host=host-disk-3",
+        "XD-vdb: write=1",
+        "XD-vdc: write=0",
+        "XD-vdd: write=0",
+        "XD-vde: write=0",
+    ] {
+        assert!(
+            text.contains(needle),
+            "the guest did not print {needle}\n--- hvc0 ---\n{text}"
+        );
+    }
+    assert_eq!(disk_line(&paths[0], 3), "");
+    assert_eq!(disk_line(&paths[1], 3), "guest-vdc-42\n");
+    assert_eq!(disk_line(&paths[2], 3), "guest-vdd-42\n");
+    assert_eq!(disk_line(&paths[3], 3), "guest-vde-42\n");
+
+    // One device more than the machine has virtio slots has no address, and the machine says
+    // so instead of starting.
+    let (over_tmp, rootfs_file) = copy_rootfs(&rootfs_path, "extra-disks-over");
+    let disks = (0..MAX_VIRTIO_DEVICES - 1)
+        .map(|i| {
+            let path = over_tmp.path().join(format!("extra-{i}.img"));
+            create_marked_disk(&path, 8, &[]);
+            file_disk(open_disk(&path, true), false)
+        })
+        .collect();
+    let mut kernel = File::open(&image_path).expect("open Image");
+    match Arm64Machine::start(linux_config(rootfs_file, None, disks), &mut kernel) {
+        Err(err) => assert_eq!(
+            err,
+            Error::Device("no virtio-mmio address available for extra disk")
+        ),
+        Ok(_) => panic!("a machine with more devices than virtio slots started"),
+    }
+}
+
+/// An overlay with its lower on one extra disk and its upper on another: a write through it
+/// lands on the upper disk and the read-only lower disk is not written.
+#[test]
+fn linux_overlay_of_a_lower_disk_and_an_upper_disk() {
+    // The shape of a root made of two devices: a read-only lower on `vdb` and a writable
+    // upper on `vdc`, both copies of the fixture's ext4 image here.
+    const SCRIPT: &str = "mkdir /tmp/lo /tmp/up /tmp/m; \
+        mount -t ext4 -o ro /dev/vdb /tmp/lo; echo \"OD-LO=$?\"; \
+        mount -t ext4 /dev/vdc /tmp/up; echo \"OD-UP=$?\"; mkdir /tmp/up/u /tmp/up/w; \
+        mount -t overlay overlay \
+        -o lowerdir=/tmp/lo/sbin,upperdir=/tmp/up/u,workdir=/tmp/up/w /tmp/m; \
+        echo \"OD-MNT=$?\"; echo \"OD-READ=$(head -n 1 /tmp/m/vivid-init)\"; \
+        echo od-data-$((6*7)) >> /tmp/m/vivid-init; \
+        echo \"OD-UPPER=$(tail -n 1 /tmp/up/u/vivid-init)\"; \
+        echo \"OD-LOWER=$(tail -n 1 /tmp/lo/sbin/vivid-init)\"; \
+        umount /tmp/m; umount /tmp/up; echo \"OD-UMNT=$?\"; echo OD\"\"-DONE\n";
+
+    if !kvm_available() {
+        return;
+    }
+    let Some((image_path, rootfs_path)) = locate_fixture() else {
+        return;
+    };
+
+    let (tmp, rootfs_file) = copy_rootfs(&rootfs_path, "overlay-disks");
+    let lower_path = tmp.path().join("lower.ext4");
+    let upper_path = tmp.path().join("upper.ext4");
+    fs::copy(&rootfs_path, &lower_path).expect("copy the lower image");
+    fs::copy(&rootfs_path, &upper_path).expect("copy the upper image");
+    let disks = vec![
+        file_disk(open_disk(&lower_path, false), true),
+        file_disk(open_disk(&upper_path, true), false),
+    ];
+
+    let text = run_guest_script_with_disks(&image_path, rootfs_file, disks, SCRIPT, b"OD-DONE");
+    for needle in [
+        "OD-LO=0",
+        "OD-UP=0",
+        "OD-MNT=0",
+        "OD-READ=#!/bin/sh",
+        "OD-UPPER=od-data-42",
+        "OD-LOWER=exec /bin/sh",
+        "OD-UMNT=0",
+    ] {
+        assert!(
+            text.contains(needle),
+            "the guest did not print {needle}\n--- hvc0 ---\n{text}"
+        );
+    }
+    let fixture = fs::read(&rootfs_path).expect("read the fixture image");
+    assert!(
+        fs::read(&lower_path).expect("read the lower image") == fixture,
+        "the read-only lower disk was written"
+    );
+    let upper = fs::read(&upper_path).expect("read the upper image");
+    let written = b"od-data-42\n";
+    assert!(
+        upper.windows(written.len()).any(|w| w == written),
+        "the line written through the overlay is not on the upper disk"
+    );
+}
+
+/// A machine saved with extra disks is restored only into the same list of disks, and the
+/// restored guest goes on reading and writing them.
+#[test]
+fn snapshot_and_restore_keep_extra_disks() {
+    if !kvm_available() {
+        return;
+    }
+    let Some((image_path, rootfs_path)) = locate_fixture() else {
+        return;
+    };
+
+    let (tmp, rootfs_file) = copy_rootfs(&rootfs_path, "extra-disks-snapshot");
+    let root_path = tmp.path().join("rootfs.ext4");
+    let ro_path = tmp.path().join("ro.img");
+    let rw_path = tmp.path().join("rw.img");
+    // Sector 2000 of the read-only disk is far from anything the guest reads before the save,
+    // so reading it afterwards is a request to the restored device.
+    create_marked_disk(&ro_path, 4096, &[(2000, "host-ro-2000\n")]);
+    create_marked_disk(&rw_path, 2048, &[(0, "host-rw-0\n"), (1, "host-rw-1\n")]);
+    let ro_disk = || file_disk(open_disk(&ro_path, false), true);
+    let rw_disk = || file_disk(open_disk(&rw_path, true), false);
+
+    let mut kernel = File::open(&image_path).expect("open Image");
+    let t0 = Instant::now();
+    let mut machine = Arm64Machine::start(
+        linux_config(rootfs_file, None, vec![ro_disk(), rw_disk()]),
+        &mut kernel,
+    )
+    .expect("Arm64Machine::start (extra disks snapshot)");
+    wait_prompt_after(
+        &mut machine,
+        b"VIVID-FIXTURE-READY",
+        t0 + LINUX_BOOT_DEADLINE,
+        "boot",
+    );
+
+    // The guest keeps `vdc` open on fd 4, one sector in, and has written sector 3.
+    let deadline = Instant::now() + LINUX_CMD_DEADLINE;
+    write_all_console_input(
+        &machine,
+        b"exec 4</dev/vdc\n\
+          S0=$(dd bs=512 count=1 <&4 2>/dev/null | head -n 1)\n\
+          echo before-$((6*7)) | dd of=/dev/vdc bs=512 seek=3 2>/dev/null; W0=$?; sync\n\
+          echo \"PR\"\"EP:S0=$S0:W0=$W0:END\"\n",
+        deadline,
+    );
+    let prep =
+        wait_console_line_containing(&mut machine, "PREP:", ":END", deadline, "setup marker");
+    wait_prompt_after(&mut machine, prep.as_bytes(), deadline, "PREP");
+    assert_eq!(extract_field(&prep, "S0="), "host-rw-0");
+    assert_eq!(extract_field(&prep, "W0="), "0");
+
+    machine.pause().expect("pause");
+    let state = machine.save_state().expect("save_state");
+    let mut ram = Vec::new();
+    machine.save_ram(&mut ram).expect("save_ram");
+    assert_eq!(machine.stop(), MachineExit::Stopped);
+    drop(machine);
+    assert_eq!(disk_line(&rw_path, 3), "before-42\n");
+
+    // A machine with another list of extra disks is not the one that was saved.
+    let refused = |disks: Vec<Block<Box<dyn BlockBackend>>>, field: &'static str| {
+        let cfg = linux_config(open_disk(&root_path, true), None, disks);
+        match Arm64Machine::restore(cfg, &state, &mut Cursor::new(&ram)) {
+            Err(err) => assert_eq!(err, Error::SnapshotConfigMismatch { field }),
+            Ok(_) => panic!("restore with a differing {field} was accepted"),
+        }
+    };
+    refused(Vec::new(), "extra.disks");
+    refused(vec![ro_disk()], "extra.disks");
+    refused(vec![rw_disk(), ro_disk()], "extra.disks.sectors");
+    refused(
+        vec![file_disk(open_disk(&ro_path, true), false), rw_disk()],
+        "extra.disks.read_only",
+    );
+    let small_queue = Block::new(
+        Box::new(FileBlockBackend::new(open_disk(&rw_path, true)).expect("FileBlockBackend"))
+            as Box<dyn BlockBackend>,
+        false,
+        128,
+    )
+    .expect("Block::new");
+    refused(vec![ro_disk(), small_queue], "extra.disks.queue_size");
+
+    // Each extra disk's saved transport is checked against the disk it is restored into, before
+    // any RAM is read: with the two records exchanged, the writable disk is handed the
+    // read-only feature it never offered.
+    let mut pos = snapshot_section_bounds(&state)[3].0 + 7 + 4;
+    let mut records = Vec::new();
+    for _ in 0..4 {
+        let len = u32::from_le_bytes(state[pos..pos + 4].try_into().expect("u32")) as usize;
+        records.push(pos + 4..pos + 4 + len);
+        pos += 4 + len;
+    }
+    assert_eq!(records[2].len(), records[3].len());
+    let mut exchanged = state.clone();
+    exchanged[records[2].clone()].copy_from_slice(&state[records[3].clone()]);
+    exchanged[records[3].clone()].copy_from_slice(&state[records[2].clone()]);
+    let cfg = linux_config(
+        open_disk(&root_path, true),
+        None,
+        vec![ro_disk(), rw_disk()],
+    );
+    let mut reader = CountingReader::new(&ram);
+    match Arm64Machine::restore(cfg, &exchanged, &mut reader) {
+        Err(Error::SnapshotMalformed(_)) => {}
+        Err(err) => panic!("exchanged disk transports: unexpected error {err:?}"),
+        Ok(_) => panic!("restore with exchanged disk transports was accepted"),
+    }
+    assert_eq!(reader.bytes_read, 0);
+
+    let cfg = linux_config(
+        open_disk(&root_path, true),
+        None,
+        vec![ro_disk(), rw_disk()],
+    );
+    let mut machine = Arm64Machine::restore(cfg, &state, &mut Cursor::new(&ram))
+        .expect("restore with the saved disks")
+        .start()
+        .expect("start the restored machine");
+
+    // The open file is still one sector in, the read-only disk answers a read it has not served
+    // before, and a write to the writable disk reaches its file.
+    let deadline = Instant::now() + LINUX_CMD_DEADLINE;
+    write_all_console_input(
+        &machine,
+        b"S1=$(dd bs=512 count=1 <&4 2>/dev/null | head -n 1)\n\
+          R=$(dd if=/dev/vdb bs=512 skip=2000 count=1 2>/dev/null | head -n 1)\n\
+          echo after-$((6*7)) | dd of=/dev/vdc bs=512 seek=5 2>/dev/null; W1=$?; sync\n\
+          echo \"CH\"\"K:S1=$S1:R=$R:W1=$W1:END\"\n",
+        deadline,
+    );
+    let chk = wait_console_line_containing(&mut machine, "CHK:", ":END", deadline, "check marker");
+    assert_eq!(extract_field(&chk, "S1="), "host-rw-1");
+    assert_eq!(extract_field(&chk, "R="), "host-ro-2000");
+    assert_eq!(extract_field(&chk, "W1="), "0");
+    assert_eq!(machine.stop(), MachineExit::Stopped);
+    drop(machine);
+    assert_eq!(disk_line(&rw_path, 3), "before-42\n");
+    assert_eq!(disk_line(&rw_path, 5), "after-42\n");
+}
+
+/// Every virtio slot the arm64 machine has is in use: the console, the root disk, the agent
+/// channel, and disks up to the last slot. The guest finds the channel third and the disks
+/// after it in the order given, and the machine is saved and restored with its last disk still
+/// answering.
+#[test]
+fn linux_machine_with_every_virtio_slot_in_use_runs_and_is_restored() {
+    const SCRIPT: &str = "echo \"FS-CH\"\"AN=$(cat /sys/bus/virtio/devices/virtio2/device)\"; \
+        for b in /sys/block/vd*; do d=${b##*/}; [ $d = vda ] && continue; \
+        echo \"FS-$d: size=$(cat $b/size) \
+        host=$(dd if=/dev/$d bs=512 skip=7 count=1 2>/dev/null | head -n 1)\"; done; \
+        echo FS\"\"-DONE\n";
+
+    if !kvm_available() {
+        return;
+    }
+    let Some((image_path, rootfs_path)) = locate_fixture() else {
+        return;
+    };
+
+    let (tmp, rootfs_file) = copy_rootfs(&rootfs_path, "every-slot");
+    let root_path = tmp.path().join("rootfs.ext4");
+    let count = MAX_VIRTIO_DEVICES as usize - 3;
+    let paths: Vec<PathBuf> = (0..count)
+        .map(|i| tmp.path().join(format!("extra-{i}.img")))
+        .collect();
+    // Each disk has its own size and its own line at sector 7. Sector 2000 of the last one is
+    // far from anything the guest reads before the save.
+    for (i, path) in (0u64..).zip(&paths) {
+        create_marked_disk(path, 2048 + 8 * i, &[(7, &format!("host-disk-{i}\n"))]);
+    }
+    let last_path = &paths[count - 1];
+    open_disk(last_path, true)
+        .write_all_at(b"host-late-2000\n", 2000 * 512)
+        .expect("write the late marker");
+    let last = virtio_disk_name(count);
+    let config = |root: File| {
+        let disks = paths
+            .iter()
+            .map(|path| file_disk(open_disk(path, true), false))
+            .collect();
+        linux_config(root, Some(AgentChannelConfig::default()), disks)
+    };
+
+    let mut kernel = File::open(&image_path).expect("open Image");
+    let t0 = Instant::now();
+    let mut machine = Arm64Machine::start(config(rootfs_file), &mut kernel)
+        .expect("Arm64Machine::start (every slot)");
+    wait_prompt_after(
+        &mut machine,
+        b"VIVID-FIXTURE-READY",
+        t0 + LINUX_BOOT_DEADLINE,
+        "boot",
+    );
+    let deadline = Instant::now() + LINUX_CMD_DEADLINE;
+    write_all_console_input(&machine, SCRIPT.as_bytes(), deadline);
+    wait_prompt_after(&mut machine, b"FS-DONE", deadline, "the list of disks");
+    let text = String::from_utf8_lossy(&machine.console_output().snapshot()).into_owned();
+    assert!(
+        text.contains("FS-CHAN=0x0003"),
+        "the third device is not the channel\n--- hvc0 ---\n{text}"
+    );
+    for (i, sectors) in (0..count).zip((2048u64..).step_by(8)) {
+        let needle = format!(
+            "FS-{}: size={sectors} host=host-disk-{i}",
+            virtio_disk_name(i + 1)
+        );
+        assert!(
+            text.contains(&needle),
+            "the guest did not print {needle}\n--- hvc0 ---\n{text}"
+        );
+    }
+    assert!(
+        !text.contains(&format!("FS-{}:", virtio_disk_name(count + 1))),
+        "the guest has a disk more than it was given\n--- hvc0 ---\n{text}"
+    );
+
+    machine.pause().expect("pause");
+    let state = machine.save_state().expect("save_state");
+    let mut ram = Vec::new();
+    machine.save_ram(&mut ram).expect("save_ram");
+    assert_eq!(machine.stop(), MachineExit::Stopped);
+    drop(machine);
+
+    let mut machine = Arm64Machine::restore(
+        config(open_disk(&root_path, true)),
+        &state,
+        &mut Cursor::new(&ram),
+    )
+    .expect("restore with every slot in use")
+    .start()
+    .expect("start the restored machine");
+
+    // The disk in the last slot answers a read it has not served before and takes a write.
+    let deadline = Instant::now() + LINUX_CMD_DEADLINE;
+    let check = format!(
+        "L=$(dd if=/dev/{last} bs=512 skip=2000 count=1 2>/dev/null | head -n 1)\n\
+         echo after-$((6*7)) | dd of=/dev/{last} bs=512 seek=3 2>/dev/null; W=$?; sync\n\
+         echo \"FS\"\"CHK:L=$L:W=$W:END\"\n"
+    );
+    write_all_console_input(&machine, check.as_bytes(), deadline);
+    let chk =
+        wait_console_line_containing(&mut machine, "FSCHK:", ":END", deadline, "check marker");
+    assert_eq!(extract_field(&chk, "L="), "host-late-2000");
+    assert_eq!(extract_field(&chk, "W="), "0");
+    assert_eq!(machine.stop(), MachineExit::Stopped);
+    drop(machine);
+    assert_eq!(disk_line(last_path, 3), "after-42\n");
 }
 
 // ---------------------------------------------------------------------------
@@ -1867,6 +2507,7 @@ fn pause_stops_every_vcpu_and_device_and_resume_continues() {
             root_disk: Some(block),
             output_capacity: 0,
             agent_channel: None,
+            extra: Default::default(),
         },
         &mut kernel,
     )
@@ -2829,6 +3470,7 @@ fn snapshot_and_restore_round_trip_across_cuts() {
         root_disk: Some(make_block(&guest.disk, true, 16)),
         output_capacity: 1024 * 1024,
         agent_channel: None,
+        extra: Default::default(),
     };
 
     let mut all_console_bytes: Vec<u8> = Vec::new();
@@ -3246,6 +3888,7 @@ fn snapshot_and_restore_keep_guest_memory_and_an_open_file_offset() {
                 root_disk: Some(open_block(&rootfs_copy)),
                 output_capacity,
                 agent_channel: None,
+                extra: Default::default(),
             },
             &state,
             &mut ram_reader,
@@ -3274,6 +3917,7 @@ fn snapshot_and_restore_keep_guest_memory_and_an_open_file_offset() {
             root_disk: Some(open_block(&rootfs_copy)),
             output_capacity: 0,
             agent_channel: None,
+            extra: Default::default(),
         },
         &mut kernel,
     )
@@ -3752,6 +4396,7 @@ fn save_is_refused_unless_paused_and_restore_refuses_a_mismatched_or_malformed_s
         root_disk: Some(make_block(&guest.disk, true, 64)),
         output_capacity: 8192,
         agent_channel: None,
+        extra: Default::default(),
     };
 
     let deadline = Instant::now() + TINY_DEADLINE;
@@ -3868,6 +4513,7 @@ fn save_is_refused_unless_paused_and_restore_refuses_a_mismatched_or_malformed_s
             root_disk: None,
             output_capacity: 0,
             agent_channel: None,
+            extra: Default::default(),
         },
         &mut Cursor::new(spin_img),
     )
@@ -3990,6 +4636,7 @@ fn restore_raises_a_device_interrupt_the_saved_state_still_holds() {
         root_disk: Some(make_block(&guest.disk, true, 16)),
         output_capacity: 64 * 1024,
         agent_channel: None,
+        extra: Default::default(),
     };
 
     let deadline = Instant::now() + TINY_DEADLINE;
@@ -4236,6 +4883,7 @@ fn mapped_restore_isolates_siblings_preserves_image_and_matches_reader() {
         root_disk: None,
         output_capacity: 4096,
         agent_channel: None,
+        extra: Default::default(),
     };
 
     let image = build_mapped_sibling_guest_image();
@@ -4453,6 +5101,7 @@ fn mapped_restore_over_sparse_image_reads_holes_as_zero_and_keeps_writes_private
         root_disk: None,
         output_capacity: 4096,
         agent_channel: None,
+        extra: Default::default(),
     };
 
     let t0 = Instant::now();
@@ -4572,6 +5221,7 @@ fn mapped_restore_refuses_invalid_pieces_before_mapping() {
         root_disk: None,
         output_capacity: 4096,
         agent_channel: None,
+        extra: Default::default(),
     };
 
     let mut spin = Asm64::new();
@@ -4736,4 +5386,81 @@ fn mapped_restore_refuses_invalid_pieces_before_mapping() {
         "arm64 mapped_restore refusal checks completed in {:?}",
         t0.elapsed()
     );
+}
+
+// ---------------------------------------------------------------------------
+// Agent channel: a second virtio console in a Linux guest
+// ---------------------------------------------------------------------------
+
+#[test]
+fn linux_agent_channel_is_a_second_console_carrying_bytes_both_ways() {
+    if !kvm_available() {
+        return;
+    }
+    let Some((image_path, rootfs_path)) = locate_fixture() else {
+        return;
+    };
+
+    let (_tmp, rootfs_file) = copy_rootfs(&rootfs_path, "agent-channel");
+    let backend = FileBlockBackend::new(rootfs_file).expect("FileBlockBackend::new");
+    let block =
+        Block::new(Box::new(backend) as Box<dyn BlockBackend>, false, 256).expect("Block::new");
+    let mut kernel = File::open(&image_path).expect("open Image");
+
+    let t0 = Instant::now();
+    let mut machine = Arm64Machine::start(
+        MachineConfig {
+            ram_bytes: GUEST_RAM_BYTES,
+            vcpus: 1,
+            extra_cmdline: String::from("init=/sbin/vivid-init"),
+            console: ConsoleConfig {
+                output_capacity: 64 * 1024,
+                input_capacity: 4096,
+                input_queue_size: console::DEFAULT_INPUT_QUEUE_SIZE,
+            },
+            root_disk: Some(block),
+            output_capacity: 0,
+            agent_channel: Some(AgentChannelConfig::default()),
+            extra: Default::default(),
+        },
+        &mut kernel,
+    )
+    .expect("Arm64Machine::start (agent channel)");
+    let mut sock = machine.take_agent_channel().expect("agent channel socket");
+    assert!(machine.take_agent_channel().is_none());
+    wait_prompt_after(
+        &mut machine,
+        b"VIVID-FIXTURE-READY",
+        t0 + LINUX_BOOT_DEADLINE,
+        "boot",
+    );
+
+    // The typed commands spell each marker with a break, so only their output matches.
+    let deadline = Instant::now() + LINUX_CMD_DEADLINE;
+    write_all_console_input(
+        &machine,
+        b"[ \"$(cat /sys/bus/virtio/devices/virtio2/device)\" = 0x0003 ] && \
+          exec 3<>/dev/hvc1 && stty raw -echo <&3 && echo \"HVC1\"\"_OPEN\"\n",
+        deadline,
+    );
+    wait_prompt_after(&mut machine, b"HVC1_OPEN", deadline, "opening /dev/hvc1");
+
+    write_all_console_input(&machine, b"echo from-guest-$((6*7)) >&3\n", deadline);
+    sock.set_read_timeout(Some(LINUX_CMD_DEADLINE))
+        .expect("set_read_timeout");
+    let mut got = [0u8; 14];
+    if let Err(err) = sock.read_exact(&mut got) {
+        let hvc = String::from_utf8_lossy(&machine.console_output().snapshot()).into_owned();
+        let exit = machine.stop();
+        panic!("guest to host read failed: {err} (exit={exit:?})\n--- hvc0 ---\n{hvc}");
+    }
+    assert_eq!(&got, b"from-guest-42\n");
+
+    write_all_console_input(&machine, b"echo \"GOT\"\"=$(head -c 12 <&3)\"\n", deadline);
+    sock.write_all(b"from-host-77")
+        .expect("host to guest write");
+    wait_prompt_after(&mut machine, b"GOT=from-host-77", deadline, "host to guest");
+
+    assert_eq!(machine.stop(), MachineExit::Stopped);
+    eprintln!("arm64 vivid agent channel completed in {:?}", t0.elapsed());
 }

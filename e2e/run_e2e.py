@@ -315,12 +315,12 @@ def run_g1_tier(*, strict: bool, guest: rvisor.Image | None = None) -> list[Case
 
     def case_missing_sandbox_404() -> str:
         try:
-            rvisor.Sandbox.from_id("0:999999999")
+            rvisor.Sandbox.from_id("job-0000000000xsnjfz")
         except rvisor.NotFoundError as exc:
             if exc.status != 404:
                 raise AssertionError(f"expected 404, got {exc.status}")
             return "404 NotFoundError verified"
-        raise AssertionError("expected NotFoundError for nonexistent sandbox 0:999999999")
+        raise AssertionError("expected NotFoundError for a sandbox that does not exist")
 
     def case_app_lifecycle() -> str:
         app = rvisor.App("e2e-g1-app")
@@ -469,7 +469,7 @@ def run_rpc_tier(*, strict: bool, require_rpc: bool = False) -> list[CaseResult]
         if again.status != rvisor.TerminateOutcome.ALREADY_EXITED:
             raise AssertionError(f"second RVRP terminate expected already_exited, got {again.status}")
         try:
-            c.get_sandbox("0:999999999")
+            c.get_sandbox("job-0000000000xsnjfz")
         except rvisor.NotFoundError as exc:
             if exc.status != 404:
                 raise AssertionError(f"expected 404 mapping, got {exc.status}") from exc
@@ -1313,17 +1313,21 @@ def run_m2_tier(*, strict: bool, ubuntu: bool = False) -> list[CaseResult]:
     return results
 
 
-def run_m3_tier(*, strict: bool) -> list[CaseResult]:
+def run_m3_tier(
+    *, strict: bool, guest: rvisor.Image | None = None, ubuntu: bool = False
+) -> list[CaseResult]:
+    """`ubuntu`: the stack has the Ubuntu image, whose shell lets the fork case read the guest."""
     results: list[CaseResult] = []
+    wait_ready = True if guest is not None else None
 
     def case_snapshot_and_create_from_snapshot() -> str:
-        with rvisor.Sandbox() as sb:
+        with rvisor.Sandbox(image=guest, wait_ready=wait_ready) as sb:
             snap = sb.snapshot(mode=rvisor.SnapshotMode.FORK)
             if not snap.snapshot_id or not snap.manifest_digest:
                 raise AssertionError(f"invalid snapshot: {snap}")
             if snap.captured_parts is None:
                 raise AssertionError(f"snapshot missing captured_parts: {snap}")
-            with rvisor.Sandbox(image=snap) as clone:
+            with rvisor.Sandbox(image=snap, wait_ready=wait_ready) as clone:
                 if clone.id == sb.id:
                     raise AssertionError(f"clone returned identical job_id: {clone.id}")
                 return (
@@ -1332,17 +1336,49 @@ def run_m3_tier(*, strict: bool) -> list[CaseResult]:
                 )
 
     def case_fork_sandbox() -> str:
-        with rvisor.Sandbox() as parent:
-            child = parent.fork(tier=rvisor.JobTier.SPOT)
+        def marker(sb: rvisor.Sandbox, write: str | None = None) -> str:
+            script = "cat /tmp/marker" if write is None else f"printf {write} > /tmp/marker"
+            res = sb.exec("/bin/sh", "-c", script, timeout=10)
+            if res.exit_code != 0:
+                raise AssertionError(f"marker in {sb.id}: {res}")
+            return res.stdout
+
+        if ubuntu:
+            start = rvisor.Sandbox(image="ubuntu", argv=["/bin/sleep", "120"], wait_ready=True)
+        else:
+            start = rvisor.Sandbox(image=guest, wait_ready=wait_ready)
+        with start as parent:
+            if ubuntu:
+                marker(parent, "before-fork")
+            request_id = rvisor.generate_request_id()
+            child = parent.fork(
+                tier=rvisor.JobTier.SPOT, request_id=request_id, wait_ready=True if ubuntu else wait_ready
+            )
             try:
                 if child.id == parent.id:
                     raise AssertionError("fork returned identical job_id")
-                return f"parent={parent.id} -> fork={child.id}"
+                if child.info.tier != rvisor.JobTier.SPOT:
+                    raise AssertionError(f"fork asked for spot, child is {child.info.tier}")
+                retried = parent.fork(tier=rvisor.JobTier.SPOT, request_id=request_id)
+                if retried.id != child.id:
+                    raise AssertionError(f"retried fork made {retried.id}, the first made {child.id}")
+                if not ubuntu:
+                    return f"parent={parent.id} -> fork={child.id} (tier and retry checked)"
+                # The child starts with the parent's files, and neither sees the other's writes.
+                if (seen := marker(child)) != "before-fork":
+                    raise AssertionError(f"child does not have the parent's file: {seen!r}")
+                marker(child, "child")
+                if (seen := marker(parent)) != "before-fork":
+                    raise AssertionError(f"the child's write reached the parent: {seen!r}")
+                marker(parent, "parent-later")
+                if (seen := marker(child)) != "child":
+                    raise AssertionError(f"the parent's write reached the child: {seen!r}")
+                return f"parent={parent.id} -> fork={child.id} (tier, retry, contents, isolation)"
             finally:
                 child.terminate()
 
     def case_stop_snapshot_and_resume() -> str:
-        sb = rvisor.Sandbox()
+        sb = rvisor.Sandbox(image=guest, wait_ready=wait_ready)
         resumed: rvisor.Sandbox | None = None
         try:
             snap = sb.pause()
@@ -1377,7 +1413,7 @@ def run_m3_tier(*, strict: bool) -> list[CaseResult]:
                     pass
 
     def case_delete_snapshot_lifecycle() -> str:
-        with rvisor.Sandbox() as sb:
+        with rvisor.Sandbox(image=guest, wait_ready=wait_ready) as sb:
             snap = sb.snapshot(mode=rvisor.SnapshotMode.FORK)
             with rvisor.Client.from_env() as client:
                 deleted = client.delete_snapshot(snap.manifest_digest)
@@ -4043,15 +4079,15 @@ def main(argv: list[str] | None = None) -> int:
             all_results.extend(run_rpc_tier(strict=args.strict, require_rpc=direct_real))
         if "frontend" in tiers:
             all_results.extend(run_frontend_tier(strict=args.strict))
+        ubuntu = bool(
+            (local_stack.ubuntu_image_id if local_stack else None)
+            or client_env.get("RVISOR_UBUNTU_IMAGE_ID")
+            or (not args.self_test and os.environ.get("RVISOR_UBUNTU_IMAGE_ID"))
+        )
         if "m2" in tiers:
-            ubuntu = bool(
-                (local_stack.ubuntu_image_id if local_stack else None)
-                or client_env.get("RVISOR_UBUNTU_IMAGE_ID")
-                or (not args.self_test and os.environ.get("RVISOR_UBUNTU_IMAGE_ID"))
-            )
             all_results.extend(run_m2_tier(strict=args.strict, ubuntu=ubuntu))
         if "m3" in tiers:
-            all_results.extend(run_m3_tier(strict=args.strict))
+            all_results.extend(run_m3_tier(strict=args.strict, guest=guest, ubuntu=ubuntu))
         if "m5" in tiers:
             all_results.extend(run_m5_tier(strict=args.strict))
         if "net" in tiers:

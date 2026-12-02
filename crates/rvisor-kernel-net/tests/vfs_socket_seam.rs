@@ -33,7 +33,7 @@ use rvisor_kernel_net::abi::{
     PeerCredentials, SCM_MAX_FD, SOCK_DGRAM, SOCK_SEQPACKET, SOCK_STREAM, SOL_SOCKET, ShutdownHow,
     net_errno,
 };
-use rvisor_kernel_net::addr::SandboxId;
+use rvisor_kernel_net::addr::JobId;
 use rvisor_kernel_net::icmp::IPPROTO_ICMP;
 use rvisor_kernel_net::iface::{ETH0_IFINDEX, IFF_LOOPBACK, IFF_UP, LO_IFINDEX};
 use rvisor_kernel_net::netlink::wire::{
@@ -192,7 +192,7 @@ impl TestSandbox {
             .unwrap();
         let fs_ctx = vfs.create_root_fs_context(&thread, 0o022).unwrap();
         let fds = FdTable::with_default_limit();
-        let net = NetSubsystem::new_default(SandboxId::new(1, seq));
+        let net = NetSubsystem::new_default(JobId::new(1, seq));
         net.register_with_vfs(&vfs);
         Self {
             _domain: domain,
@@ -1676,7 +1676,7 @@ fn readiness_listeners_fire_outside_locks_on_rx_close_nic_and_on_clone() {
     // --- NetSubsystem::on_clone fires EPOLLERR | EPOLLHUP strictly outside locks! ---
     let _ = cli_listener.take();
     let _ = acc_listener.take();
-    let reset_count = sb.net.on_clone(SandboxId::new(1, 999));
+    let reset_count = sb.net.on_clone(JobId::new(1, 999));
     assert!(reset_count >= 2);
 
     let cli_clone_ev = cli_listener.take();
@@ -2082,11 +2082,11 @@ fn sockabi_codecs_truncation_alignment_and_bounds() {
     assert_eq!(decode_cmsgs(&wire).unwrap(), combo);
 
     // Clock override smoke test on NetSubsystem
-    let net = NetSubsystem::new_default(SandboxId::new(2, 1));
+    let net = NetSubsystem::new_default(JobId::new(2, 1));
     net.set_clock(Some(Arc::new(|| 123_456)));
     assert_eq!(net.now_us(), 123_456);
     net.set_clock(None);
-    let _ = NetStack::new_default(SandboxId::new(2, 2));
+    let _ = NetStack::new_default(JobId::new(2, 2));
 }
 
 // ===========================================================================
@@ -2262,7 +2262,7 @@ fn epoll_registry_wakes_on_tcp_rx_peer_close_on_clone_unix_and_netlink() {
             }
             thread::sleep(Duration::from_millis(1));
         }
-        let reset = net_bg.on_clone(SandboxId::new(1, 2008));
+        let reset = net_bg.on_clone(JobId::new(1, 2008));
         assert!(reset >= 2);
     });
 
@@ -3161,7 +3161,7 @@ fn tcp_connect_to_refused_port_never_returns_ok() {
     //    after maybe_wake_tx() flushes the SYN and before connect_with_creds reads
     //    tcp_state(). This models the race observed in worker_net where connect()
     //    returned 0 and the subsequent write() failed with ECONNREFUSED.
-    let peer = NetSubsystem::new_default(SandboxId::new(1, 9002));
+    let peer = NetSubsystem::new_default(JobId::new(1, 9002));
     let peer_ip = peer.stack().identity().ipv6_addr;
     let net_cb = Arc::clone(&sb.net);
     let peer_cb = Arc::clone(&peer);
@@ -5039,7 +5039,7 @@ fn new_restored_net_sandbox(
     let domain = QuiescenceDomain::new();
     let thread = domain.register();
     let vfs = Vfs::new(Arc::clone(&domain)).unwrap();
-    let net = NetSubsystem::new_default(SandboxId::new(1, seq));
+    let net = NetSubsystem::new_default(JobId::new(1, seq));
     net.register_with_vfs(&vfs);
     (domain, vfs, thread, net)
 }

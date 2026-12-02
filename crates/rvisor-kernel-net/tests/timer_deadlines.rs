@@ -11,7 +11,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use rvisor_kernel_net::abi::{AF_INET, AF_INET6, IPPROTO_TCP, SOL_SOCKET};
-use rvisor_kernel_net::addr::SandboxId;
+use rvisor_kernel_net::addr::JobId;
 use rvisor_kernel_net::stack::{NetStack, TEST_PEER_IPV4, TestNet};
 use rvisor_kernel_net::tcp::shard::DEFAULT_CORK_TIMEOUT_US;
 use rvisor_kernel_net::tcp::{SocketAddr, TcpState};
@@ -229,7 +229,7 @@ fn user_timeout_aborts_at_deadline_without_rto_overshoot() {
 /// while arming a strictly earlier deadline (e.g. 40 ms delayed ACK) wakes it immediately.
 #[test]
 fn parked_timer_thread_ignores_later_deadlines_and_wakes_on_earlier() {
-    let net = NetSubsystem::new_default(SandboxId::new(1, 534));
+    let net = NetSubsystem::new_default(JobId::new(1, 534));
     let clock = Arc::new(std::sync::atomic::AtomicU64::new(1_000_000));
     let c_cb = Arc::clone(&clock);
     net.set_clock(Some(Arc::new(move || c_cb.load(Ordering::Acquire))));
@@ -393,8 +393,8 @@ fn bench_busy_send_ack_timer_wakeups() {
     const TRIALS: usize = 5;
 
     let run_one = |deadline_mode: bool| -> (f64, u64) {
-        let net = NetSubsystem::new_default(SandboxId::new(1, 700));
-        let peer = NetSubsystem::new_default(SandboxId::new(1, 701));
+        let net = NetSubsystem::new_default(JobId::new(1, 700));
+        let peer = NetSubsystem::new_default(JobId::new(1, 701));
         let start = Instant::now();
         let clock = Arc::new(move || 1_000_000 + start.elapsed().as_micros() as u64);
         net.set_clock(Some(

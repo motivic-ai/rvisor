@@ -2411,8 +2411,9 @@ fn validate_raft_state_dir_handles_empty_snapshot_plus_tail_and_torn_tail() {
     }
     let wal_path = torn_dir.join("raft.wal");
     let raw = fs::read(&wal_path).unwrap();
-    // Chop 5 bytes off the last record so it is partially written.
-    fs::write(&wal_path, &raw[..raw.len() - 5]).unwrap();
+    // The file ends in reserved zeros; cut it inside the last record so that is partially written.
+    let records_end = raw.iter().rposition(|&b| b != 0).unwrap() + 1;
+    fs::write(&wal_path, &raw[..records_end - 5]).unwrap();
     validate_raft_state_dir(&torn_dir, WalDurability::Fdatasync)
         .expect("partially written last WAL record must be tolerated like RaftWal recovery");
 }

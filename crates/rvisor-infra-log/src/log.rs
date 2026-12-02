@@ -1195,6 +1195,7 @@ impl ShardLog {
             network_id,
             egress_block,
             attempt,
+            placed_at_unix_ms: 0,
         };
         self.append_placement(leader_term, intent).map(|o| o.record)
     }
@@ -2211,7 +2212,7 @@ impl ShardLog {
         let mut job_entries: Vec<&JobEntry> = self.jobs.values().collect();
         job_entries.sort_unstable_by_key(|e| e.job_id);
 
-        let estimated_payload = 44 + dedup_entries.len() * 34 + job_entries.len() * 320;
+        let estimated_payload = 44 + dedup_entries.len() * 34 + job_entries.len() * 384;
         let mut out = Vec::with_capacity(SNAPSHOT_HEADER_LEN + estimated_payload);
         out.resize(SNAPSHOT_HEADER_LEN, 0);
 
@@ -3272,6 +3273,9 @@ mod tests {
             job_id: JobId::ZERO,
             batch_start_deadline_unix_ms: 0,
             expected_incarnation: 0,
+            environment_id: 0,
+            mesh_ids: [0; 4],
+            attribution_id: [0; 16],
         }
     }
 
@@ -3295,7 +3299,15 @@ mod tests {
                 .job_id;
             log.append_placement(
                 term,
-                PlacementRecord::assigned(job_id, 10, Attempt(1), PlacementEpoch(1), 1, 1_001),
+                PlacementRecord::assigned(
+                    job_id,
+                    10,
+                    Attempt(1),
+                    PlacementEpoch(1),
+                    1,
+                    1_001,
+                    1_000,
+                ),
             )
             .unwrap();
             let exit = ExitRecord {
@@ -3307,6 +3319,8 @@ mod tests {
                 exit_code: 0,
                 reason: *reason,
                 exited_at_unix_ms: 1_002,
+                cpu_usec_total: 0,
+                mem_byte_ms_total: 0,
             };
             let log_res = log.append_exit_with_result(term, exit, *result);
             match expected {
@@ -3342,6 +3356,7 @@ mod tests {
                             PlacementEpoch(1),
                             1,
                             1_001,
+                            1_000,
                         ),
                     )
                     .unwrap();
@@ -3354,6 +3369,8 @@ mod tests {
                     exit_code: 0,
                     reason: ExitReason::Moved,
                     exited_at_unix_ms: 1_002,
+                    cpu_usec_total: 0,
+                    mem_byte_ms_total: 0,
                 };
                 stop_log
                     .append_exit_with_result(term, stop_exit, None)
@@ -3400,7 +3417,15 @@ mod tests {
                 .job_id;
             log.append_placement(
                 term,
-                PlacementRecord::assigned(job_id, 10, Attempt(1), PlacementEpoch(1), 1, 1_001),
+                PlacementRecord::assigned(
+                    job_id,
+                    10,
+                    Attempt(1),
+                    PlacementEpoch(1),
+                    1,
+                    1_001,
+                    1_000,
+                ),
             )
             .unwrap();
             let first = ExitRecord {
@@ -3412,6 +3437,8 @@ mod tests {
                 exit_code: -9,
                 reason: ExitReason::Killed,
                 exited_at_unix_ms: 1_002,
+                cpu_usec_total: 0,
+                mem_byte_ms_total: 0,
             };
             assert!(matches!(
                 log.append_exit_with_result(term, first, None).unwrap(),
@@ -3453,7 +3480,7 @@ mod tests {
             .job_id;
         log.append_placement(
             term,
-            PlacementRecord::assigned(job_id, 10, Attempt(1), PlacementEpoch(1), 1, 1_001),
+            PlacementRecord::assigned(job_id, 10, Attempt(1), PlacementEpoch(1), 1, 1_001, 1_000),
         )
         .unwrap();
 
@@ -3466,6 +3493,8 @@ mod tests {
             exit_code: 0,
             reason: ExitReason::Moved,
             exited_at_unix_ms: 1_002,
+            cpu_usec_total: 0,
+            mem_byte_ms_total: 0,
         };
         let wrong_class = BlobId::new(
             BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Data),
