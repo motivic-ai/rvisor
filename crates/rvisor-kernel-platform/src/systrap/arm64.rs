@@ -5319,8 +5319,6 @@ impl StubProcess {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             debug_assert!(table.slots.len() == 1 && table.by_vcpu.is_empty());
             table.by_vcpu.insert(vcpu, 0);
-            drop(table);
-            self.slot0_unadopted.store(false, Ordering::Release);
             return Ok(slot);
         }
         let index = {
@@ -5473,11 +5471,17 @@ impl StubProcess {
         });
         // In the table before the wait, so that a teardown from here on kills this vCPU
         // process and waits for it before the stub. The caller adds it to `by_vcpu` or `free`.
-        self.slots
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .slots
-            .push(Arc::clone(&slot));
+        {
+            let mut table = self
+                .slots
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            debug_assert_eq!(table.slots.len(), index as usize);
+            table.slots.push(Arc::clone(&slot));
+        }
+        if index == 0 {
+            self.slot0_unadopted.store(false, Ordering::Release);
+        }
         self.wait_for_state_inner(
             self.slot_hdr(index),
             STATE_STUB_READY,
@@ -5699,19 +5703,25 @@ impl StubProcess {
         if self.skips_teardown() {
             return;
         }
-        // Read before `all_slots()`: adoption pushes slot 0 and only then clears the flag.
-        let slot0_unadopted = self.slot0_unadopted.load(Ordering::Acquire);
-        let slots = self.all_slots();
-        for slot in &slots {
+        for slot in self.all_slots() {
             let _ = slot.signal(SIGKILL);
         }
         if !self.poll_stub_exited() {
             let deadline = monotonic_nanos().saturating_add(INTERNAL_RPC_TIMEOUT_NS);
-            let slot0 = slot0_unadopted
+            let slot0 = self
+                .slot0_unadopted
+                .load(Ordering::Acquire)
                 .then(|| self.collect_pending_slot0_pidfd(deadline))
                 .flatten();
             if let Some(ref pidfd) = slot0 {
                 let _ = pidfd_send_signal(pidfd.as_raw_fd(), SIGKILL);
+            }
+            // The table is read after the flag: a slot 0 adopted in between is in it (and
+            // `collect_pending_slot0_pidfd` refuses a tid that is), as is any slot whose
+            // bootstrap a concurrent `bind_slot` has started.
+            let slots = self.all_slots();
+            for slot in &slots {
+                let _ = slot.signal(SIGKILL);
             }
             wait_all_exited(
                 slots.iter().map(|s| &s.pidfd).chain(slot0.as_ref()),
@@ -7025,16 +7035,14 @@ impl SeccompTrapPlatform {
 
             // Adopt pending slot 0 so Green always sees `slot0_pending == false`.
             if mm.slot0_pending {
-                stub.adopt_kicked_locked(SLOT0_SPAWN_SEQ, 0, false)?;
                 mm.slot0_pending = false;
+                stub.adopt_kicked_locked(SLOT0_SPAWN_SEQ, 0, false)?;
                 let mut table = stub
                     .slots
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 debug_assert!(table.slots.len() == 1);
                 table.free.push(0);
-                drop(table);
-                stub.slot0_unadopted.store(false, Ordering::Release);
             }
 
             // Verify every live slot is parked (`try_lock`, even `run_gen`, alive) BEFORE
@@ -10506,7 +10514,7 @@ mod tests {
                 assert_eq!(
                     plat.destroy_fast_count.load(Ordering::Relaxed),
                     CYCLES as u64,
-                    "all cycles should use the non-blocking DyingStubs path"
+                    "all cycles should use the fast path"
                 );
                 assert_no_zombies_or_orphans_while_alive(&plat, Duration::from_secs(10));
                 drop(plat);
@@ -10595,7 +10603,7 @@ mod tests {
                 assert_eq!(
                     plat.destroy_fast_count.load(Ordering::Relaxed),
                     CYCLES as u64,
-                    "all multi-vCPU cycles should use the non-blocking DyingStubs path"
+                    "all multi-vCPU cycles should use the fast path"
                 );
                 assert_no_zombies_or_orphans_while_alive(&plat, Duration::from_secs(10));
                 drop(plat);
@@ -10753,7 +10761,7 @@ mod tests {
                     assert_eq!(
                         fast_after - fast_before,
                         8,
-                        "completed unadopted slot 0 should use the non-blocking path"
+                        "completed unadopted slot 0 should use the fast path"
                     );
                     assert_no_zombies_or_orphans_while_alive(&plat, Duration::from_secs(10));
                     drop(plat);
