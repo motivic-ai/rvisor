@@ -207,12 +207,11 @@ pub struct UuidRemapCloneRow {
     pub error: Option<String>,
 }
 
-/// Scenario 3: UVM sandbox refused before any `cuCheckpointProcessLock` (`lock_call_count == 0`).
+/// Scenario 3: UVM sandbox refused by the warden before any `cuCheckpointProcessLock`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct UvmPreLockRefusalResult {
     pub refused: bool,
     pub refusal_latency_ms: Option<f64>,
-    pub lock_call_count: u64,
     pub sandbox_unaffected: bool,
     pub refusal_reason: String,
     pub unavailable_reason: Option<String>,
@@ -427,12 +426,6 @@ impl GpuSnapshotReport {
             if !self.uvm_pre_lock_refusal.refused {
                 errors.push("uvm_pre_lock_refusal: refused must be true".to_owned());
             }
-            if self.uvm_pre_lock_refusal.lock_call_count != 0 {
-                errors.push(format!(
-                    "uvm_pre_lock_refusal: lock_call_count must be 0 (got {})",
-                    self.uvm_pre_lock_refusal.lock_call_count
-                ));
-            }
             if !self.uvm_pre_lock_refusal.sandbox_unaffected {
                 errors.push("uvm_pre_lock_refusal: sandbox_unaffected must be true".to_owned());
             }
@@ -612,8 +605,10 @@ impl GpuSnapshotReport {
         }
 
         out.push_str("\n## 3. UVM Pre-Lock Refusal (`uvm_pre_lock_refusal`)\n\n");
-        out.push_str("| refused | refusal_latency_ms | lock_call_count | sandbox_unaffected | refusal_reason | Status |\n");
-        out.push_str("|---|---|---|---|---|---|\n");
+        out.push_str(
+            "| refused | refusal_latency_ms | sandbox_unaffected | refusal_reason | Status |\n",
+        );
+        out.push_str("|---|---|---|---|---|\n");
         let uvm = &self.uvm_pre_lock_refusal;
         if let Some(ref err) = uvm.error {
             let lat = uvm
@@ -621,26 +616,26 @@ impl GpuSnapshotReport {
                 .map(|v| format!("{v:.3} ms"))
                 .unwrap_or_else(|| "N/A".to_owned());
             out.push_str(&format!(
-                "| {} | {lat} | {} | {} | {} | ERROR: {err} |\n",
-                uvm.refused, uvm.lock_call_count, uvm.sandbox_unaffected, uvm.refusal_reason
+                "| {} | {lat} | {} | {} | ERROR: {err} |\n",
+                uvm.refused, uvm.sandbox_unaffected, uvm.refusal_reason
             ));
         } else if let Some(ref reason) = uvm.unavailable_reason {
             out.push_str(&format!(
-                "| N/A | N/A | N/A | N/A | N/A | N/A (unavailable): {reason} |\n"
+                "| N/A | N/A | N/A | N/A | N/A (unavailable): {reason} |\n"
             ));
         } else {
             let lat = uvm
                 .refusal_latency_ms
                 .map(|v| format!("{v:.3} ms"))
                 .unwrap_or_else(|| "N/A".to_owned());
-            let status = if uvm.refused && uvm.lock_call_count == 0 && uvm.sandbox_unaffected {
+            let status = if uvm.refused && uvm.sandbox_unaffected {
                 "PASS"
             } else {
                 "FAIL"
             };
             out.push_str(&format!(
-                "| {} | {lat} | {} | {} | {} | {status} |\n",
-                uvm.refused, uvm.lock_call_count, uvm.sandbox_unaffected, uvm.refusal_reason
+                "| {} | {lat} | {} | {} | {status} |\n",
+                uvm.refused, uvm.sandbox_unaffected, uvm.refusal_reason
             ));
         }
 
@@ -759,9 +754,8 @@ impl GpuSnapshotReport {
             .map(|v| format!("{v:.3}"))
             .unwrap_or_else(|| "null".to_owned());
         let uvm_json = format!(
-            "{{\"refused\":{},\"refusal_latency_ms\":{uvm_lat},\"lock_call_count\":{},\"sandbox_unaffected\":{},\"refusal_reason\":\"{}\",\"unavailable_reason\":{},\"error\":{}}}",
+            "{{\"refused\":{},\"refusal_latency_ms\":{uvm_lat},\"sandbox_unaffected\":{},\"refusal_reason\":\"{}\",\"unavailable_reason\":{},\"error\":{}}}",
             uvm.refused,
-            uvm.lock_call_count,
             uvm.sandbox_unaffected,
             escape_json(&uvm.refusal_reason),
             json_opt_str(uvm.unavailable_reason.as_deref()),
@@ -886,7 +880,6 @@ impl GpuSnapshotReport {
         let uvm_pre_lock_refusal = UvmPreLockRefusalResult {
             refused: uvm_obj.req_bool("refused")?,
             refusal_latency_ms: uvm_obj.opt_f64("refusal_latency_ms")?,
-            lock_call_count: uvm_obj.req_u64("lock_call_count")?,
             sandbox_unaffected: uvm_obj.req_bool("sandbox_unaffected")?,
             refusal_reason: uvm_obj.req_string("refusal_reason")?,
             unavailable_reason: uvm_obj.opt_string("unavailable_reason")?,
@@ -1037,6 +1030,32 @@ pub fn compare_gpu_snapshot_reports(
         }
     }
 
+    for cur_row in &current.stop_and_restore {
+        if let Some(base_row) = baseline
+            .stop_and_restore
+            .iter()
+            .find(|b| b.vram_bytes == cur_row.vram_bytes)
+        {
+            let sz = format_byte_size(cur_row.vram_bytes);
+            if let (Some(cur_lat), Some(base_lat)) =
+                (&cur_row.stop_snapshot_ms, &base_row.stop_snapshot_ms)
+            {
+                check_metric(
+                    &format!("stop_and_restore[{sz}].stop.p50"),
+                    cur_lat.p50,
+                    base_lat.p50,
+                );
+            }
+            if let (Some(cur_lat), Some(base_lat)) = (&cur_row.restore_ms, &base_row.restore_ms) {
+                check_metric(
+                    &format!("stop_and_restore[{sz}].restore.p50"),
+                    cur_lat.p50,
+                    base_lat.p50,
+                );
+            }
+        }
+    }
+
     for cur_row in &current.uuid_remap_clone {
         if let (Some(cur_lat), Some(base_row)) = (
             &cur_row.clone_start_and_serve_ms,
@@ -1175,9 +1194,8 @@ fn run_self_test(config: &GpuSnapshotConfig) -> Result<GpuSnapshotReport, String
         uvm_pre_lock_refusal: UvmPreLockRefusalResult {
             refused: true,
             refusal_latency_ms: Some(0.085),
-            lock_call_count: 0,
             sandbox_unaffected: true,
-            refusal_reason: "UVM memory active: refused before cuCheckpointProcessLock".to_owned(),
+            refusal_reason: "NotCheckpointable: UVM memory active".to_owned(),
             unavailable_reason: None,
             error: None,
         },
@@ -1203,9 +1221,9 @@ fn run_self_test(config: &GpuSnapshotConfig) -> Result<GpuSnapshotReport, String
 
     // 4. Verify negative invariant checks catch every violation.
     let mut bad_uvm = report.clone();
-    bad_uvm.uvm_pre_lock_refusal.lock_call_count = 1;
+    bad_uvm.uvm_pre_lock_refusal.refused = false;
     if bad_uvm.validate_invariants().is_ok() {
-        return Err("self-test: UVM lock_call_count=1 was not rejected".to_owned());
+        return Err("self-test: UVM refused=false was not rejected".to_owned());
     }
 
     let mut bad_ho = report.clone();
@@ -1251,7 +1269,7 @@ fn run_self_test(config: &GpuSnapshotConfig) -> Result<GpuSnapshotReport, String
         .map_err(|e| format!("self-test JSON round-trip parse failed: {e}"))?;
     if parsed.live_snapshot_resume.len() != report.live_snapshot_resume.len()
         || parsed.uuid_remap_clone.len() != report.uuid_remap_clone.len()
-        || parsed.uvm_pre_lock_refusal.lock_call_count != 0
+        || !parsed.uvm_pre_lock_refusal.refused
         || parsed.zero_checkpoint_handover.checkpoint_count != 0
     {
         return Err("self-test JSON round-trip content mismatch".to_owned());
@@ -1535,9 +1553,9 @@ fn run_native_gpu_snapshot(config: &GpuSnapshotConfig) -> Result<GpuSnapshotRepo
     // Assemble the ckpt + rvisor-gpu-checkpoint guest image once (reusing gpu.rs)
     // whenever the host can run CUDA checkpoint scenarios.
     let mut assembled_tmp: Option<TempDirGuard> = None;
-    let assembled_ctx: Result<(AssembledGuestImage, String, bool), String> =
+    let assembled_ctx: Result<(AssembledGuestImage, String, bool), AssembledCtxError> =
         if let Some(ref reason) = checkpoint_err {
-            Err(reason.clone())
+            Err(AssembledCtxError::Unavailable(reason.clone()))
         } else if let Some(ref helper) = helper_bin {
             let driver = driver_version.expect("checked above");
             match TempDirGuard::new("rvisor-gpu-snap-img") {
@@ -1558,7 +1576,15 @@ fn run_native_gpu_snapshot(config: &GpuSnapshotConfig) -> Result<GpuSnapshotRepo
                         });
                     let res = match (build_ckpt_probe(&src_dir, &ckpt_host, &stop), gpu_spec) {
                         (Ok(ckpt_bin), Ok(spec)) => {
-                            let ptx_opt = build_ckpt_ptx(&src_dir, &ptx_host, &stop).ok();
+                            let ptx_opt = match build_ckpt_ptx(&src_dir, &ptx_host, &stop) {
+                                Ok(path) => Some(path),
+                                Err(err) => {
+                                    eprintln!(
+                                        "gpu-snapshot [warning]: PTX kernel build failed ({err}); post-restore PTX kernel verification disabled (ptx_kernel_verified=false)"
+                                    );
+                                    None
+                                }
+                            };
                             let has_ptx = ptx_opt.is_some();
                             assemble_ckpt_guest_image(
                                 tmp.path(),
@@ -1569,17 +1595,20 @@ fn run_native_gpu_snapshot(config: &GpuSnapshotConfig) -> Result<GpuSnapshotRepo
                                 &stop,
                             )
                             .map(|img| (img, spec, has_ptx))
+                            .map_err(AssembledCtxError::BuildError)
                         }
-                        (Err(e), _) => Err(e),
-                        (_, Err(e)) => Err(e),
+                        (Err(e), _) => Err(AssembledCtxError::BuildError(e)),
+                        (_, Err(e)) => Err(AssembledCtxError::BuildError(e)),
                     };
                     assembled_tmp = Some(tmp);
                     res
                 }
-                Err(e) => Err(e),
+                Err(e) => Err(AssembledCtxError::BuildError(e)),
             }
         } else {
-            Err("rvisor-gpu-checkpoint binary not found beside rvisor-bench".to_owned())
+            Err(AssembledCtxError::Unavailable(
+                "rvisor-gpu-checkpoint binary not found beside rvisor-bench".to_owned(),
+            ))
         };
     let _keep_assembled_tmp = assembled_tmp;
 
@@ -1694,25 +1723,10 @@ fn run_native_gpu_snapshot(config: &GpuSnapshotConfig) -> Result<GpuSnapshotRepo
                     ));
                 }
             }
-            Err(reason) => {
+            Err(ctx_err) => {
                 for &vram_bytes in &config.vram_sizes {
-                    live_snapshot_resume.push(LiveSnapshotResumeRow {
-                        vram_bytes,
-                        snapshot_pause_ms: None,
-                        source_kept_running: false,
-                        checkpoint_count: 0,
-                        unavailable_reason: Some(reason.clone()),
-                        error: None,
-                    });
-                    stop_and_restore.push(StopRestoreRow {
-                        vram_bytes,
-                        stop_snapshot_ms: None,
-                        restore_ms: None,
-                        verified_mismatches_zero: false,
-                        ptx_kernel_verified: false,
-                        unavailable_reason: Some(reason.clone()),
-                        error: None,
-                    });
+                    live_snapshot_resume.push(assembled_ctx_live_row(vram_bytes, ctx_err));
+                    stop_and_restore.push(assembled_ctx_stop_restore_row(vram_bytes, ctx_err));
                 }
             }
         }
@@ -1780,15 +1794,7 @@ fn run_native_gpu_snapshot(config: &GpuSnapshotConfig) -> Result<GpuSnapshotRepo
                 let driver = driver_version.expect("checked above");
                 run_control_uvm_refusal(warden, broker, image, driver, gpu_spec)
             }
-            Err(reason) => UvmPreLockRefusalResult {
-                refused: false,
-                refusal_latency_ms: None,
-                lock_call_count: 0,
-                sandbox_unaffected: false,
-                refusal_reason: String::new(),
-                unavailable_reason: Some(reason.clone()),
-                error: None,
-            },
+            Err(ctx_err) => assembled_ctx_uvm_result(ctx_err),
         }
     };
 
@@ -2765,6 +2771,68 @@ fn run_control_stop_restore_row(
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum AssembledCtxError {
+    Unavailable(String),
+    BuildError(String),
+}
+
+fn assembled_ctx_live_row(vram_bytes: u64, err: &AssembledCtxError) -> LiveSnapshotResumeRow {
+    let (unavailable_reason, error) = match err {
+        AssembledCtxError::Unavailable(r) => (Some(r.clone()), None),
+        AssembledCtxError::BuildError(e) => (None, Some(e.clone())),
+    };
+    LiveSnapshotResumeRow {
+        vram_bytes,
+        snapshot_pause_ms: None,
+        source_kept_running: false,
+        checkpoint_count: 0,
+        unavailable_reason,
+        error,
+    }
+}
+
+fn assembled_ctx_stop_restore_row(vram_bytes: u64, err: &AssembledCtxError) -> StopRestoreRow {
+    let (unavailable_reason, error) = match err {
+        AssembledCtxError::Unavailable(r) => (Some(r.clone()), None),
+        AssembledCtxError::BuildError(e) => (None, Some(e.clone())),
+    };
+    StopRestoreRow {
+        vram_bytes,
+        stop_snapshot_ms: None,
+        restore_ms: None,
+        verified_mismatches_zero: false,
+        ptx_kernel_verified: false,
+        unavailable_reason,
+        error,
+    }
+}
+
+fn assembled_ctx_uvm_result(err: &AssembledCtxError) -> UvmPreLockRefusalResult {
+    let (unavailable_reason, error) = match err {
+        AssembledCtxError::Unavailable(r) => (Some(r.clone()), None),
+        AssembledCtxError::BuildError(e) => (None, Some(e.clone())),
+    };
+    UvmPreLockRefusalResult {
+        refused: false,
+        refusal_latency_ms: None,
+        sandbox_unaffected: false,
+        refusal_reason: String::new(),
+        unavailable_reason,
+        error,
+    }
+}
+
+fn validate_control_uvm_refusal_message(message: &str) -> Result<(), String> {
+    if message.starts_with("NotCheckpointable:") {
+        Ok(())
+    } else {
+        Err(format!(
+            "managed snapshot expected warden NotCheckpointable: refusal, got: `{message}`"
+        ))
+    }
+}
+
 fn run_control_uvm_refusal(
     warden: &Path,
     broker: &Path,
@@ -2778,7 +2846,6 @@ fn run_control_uvm_refusal(
         return UvmPreLockRefusalResult {
             refused: false,
             refusal_latency_ms: None,
-            lock_call_count: 0,
             sandbox_unaffected: false,
             refusal_reason: String::new(),
             unavailable_reason: Some("control-socket UVM refusal requires Unix".to_owned()),
@@ -2859,13 +2926,7 @@ fn run_control_uvm_refusal(
             )?;
             let refusal_reason = match session.recv()? {
                 WardenControlMessage::Error { message, .. } => {
-                    if !message.contains("not checkpointable")
-                        && !message.contains("NotCheckpointable")
-                    {
-                        return Err(format!(
-                            "managed snapshot refused with unexpected error: `{message}`"
-                        ));
-                    }
+                    validate_control_uvm_refusal_message(&message)?;
                     message
                 }
                 WardenControlMessage::SnapshotCommitted(c) => {
@@ -2905,7 +2966,6 @@ fn run_control_uvm_refusal(
             Ok((ms, reason)) => UvmPreLockRefusalResult {
                 refused: true,
                 refusal_latency_ms: Some(ms),
-                lock_call_count: 0,
                 sandbox_unaffected: true,
                 refusal_reason: reason,
                 unavailable_reason: None,
@@ -2914,7 +2974,6 @@ fn run_control_uvm_refusal(
             Err(e) => UvmPreLockRefusalResult {
                 refused: false,
                 refusal_latency_ms: None,
-                lock_call_count: 0,
                 sandbox_unaffected: false,
                 refusal_reason: String::new(),
                 unavailable_reason: None,
@@ -3247,7 +3306,6 @@ fn run_native_uvm_refusal(
             return UvmPreLockRefusalResult {
                 refused: false,
                 refusal_latency_ms: None,
-                lock_call_count: 0,
                 sandbox_unaffected: false,
                 refusal_reason: String::new(),
                 unavailable_reason: None,
@@ -3262,7 +3320,6 @@ fn run_native_uvm_refusal(
             return UvmPreLockRefusalResult {
                 refused: false,
                 refusal_latency_ms: None,
-                lock_call_count: 0,
                 sandbox_unaffected: false,
                 refusal_reason: String::new(),
                 unavailable_reason: None,
@@ -3280,19 +3337,27 @@ fn run_native_uvm_refusal(
         Ok((stdout, stderr, elapsed)) => {
             let combined = format!("{stdout}\n{stderr}");
             match parse_uvm_refusal_telemetry(&combined, elapsed.as_secs_f64() * 1000.0) {
-                Ok(t) => UvmPreLockRefusalResult {
-                    refused: t.refused,
-                    refusal_latency_ms: Some(t.refusal_latency_ms),
-                    lock_call_count: t.lock_call_count,
-                    sandbox_unaffected: t.sandbox_unaffected,
-                    refusal_reason: t.refusal_reason,
-                    unavailable_reason: None,
-                    error: None,
-                },
+                Ok(t) => {
+                    let error = if t.lock_call_count != 0 {
+                        Some(format!(
+                            "expected 0 cuCheckpointProcessLock calls before refusal, got {}",
+                            t.lock_call_count
+                        ))
+                    } else {
+                        None
+                    };
+                    UvmPreLockRefusalResult {
+                        refused: t.refused,
+                        refusal_latency_ms: Some(t.refusal_latency_ms),
+                        sandbox_unaffected: t.sandbox_unaffected,
+                        refusal_reason: t.refusal_reason,
+                        unavailable_reason: None,
+                        error,
+                    }
+                }
                 Err(e) => UvmPreLockRefusalResult {
                     refused: false,
                     refusal_latency_ms: None,
-                    lock_call_count: 0,
                     sandbox_unaffected: false,
                     refusal_reason: String::new(),
                     unavailable_reason: None,
@@ -3303,7 +3368,6 @@ fn run_native_uvm_refusal(
         Err(e) => UvmPreLockRefusalResult {
             refused: false,
             refusal_latency_ms: None,
-            lock_call_count: 0,
             sandbox_unaffected: false,
             refusal_reason: String::new(),
             unavailable_reason: None,
@@ -3893,7 +3957,6 @@ mod tests {
         assert!(!report.has_unavailable());
         assert_eq!(report.live_snapshot_resume.len(), 3);
         assert_eq!(report.uuid_remap_clone.len(), 3);
-        assert_eq!(report.uvm_pre_lock_refusal.lock_call_count, 0);
         assert!(report.uvm_pre_lock_refusal.refused);
         assert!(report.uvm_pre_lock_refusal.sandbox_unaffected);
         assert_eq!(report.zero_checkpoint_handover.checkpoint_count, 0);
@@ -3906,16 +3969,16 @@ mod tests {
         let parsed = GpuSnapshotReport::from_json(&json).expect("parse json");
         assert_eq!(parsed.live_snapshot_resume.len(), 3);
         assert_eq!(parsed.uuid_remap_clone.len(), 3);
-        assert_eq!(parsed.uvm_pre_lock_refusal.lock_call_count, 0);
+        assert!(parsed.uvm_pre_lock_refusal.refused);
         assert_eq!(parsed.zero_checkpoint_handover.checkpoint_count, 0);
 
         let cmp = compare_gpu_snapshot_reports(&report, &parsed, 15.0);
         assert!(cmp.passed());
-        assert_eq!(cmp.compared_metrics, 7); // 3 live + 3 clone + 1 handover
+        assert_eq!(cmp.compared_metrics, 13); // 3 live + 6 stop/restore + 3 clone + 1 handover
     }
 
     #[test]
-    fn baseline_comparison_detects_pause_and_clone_regressions() {
+    fn baseline_comparison_detects_pause_stop_restore_and_clone_regressions() {
         let cfg = GpuSnapshotConfig {
             self_test: true,
             vram_sizes: vec![64 * 1024 * 1024],
@@ -3929,6 +3992,12 @@ mod tests {
             .as_mut()
             .unwrap()
             .p50 *= 1.30;
+        current.stop_and_restore[0]
+            .stop_snapshot_ms
+            .as_mut()
+            .unwrap()
+            .p50 *= 1.30;
+        current.stop_and_restore[0].restore_ms.as_mut().unwrap().p50 *= 1.30;
         current.uuid_remap_clone[0]
             .clone_start_and_serve_ms
             .as_mut()
@@ -3937,8 +4006,59 @@ mod tests {
 
         let cmp = compare_gpu_snapshot_reports(&current, &baseline, 15.0);
         assert!(!cmp.passed());
-        assert_eq!(cmp.regressions.len(), 2);
+        assert_eq!(cmp.regressions.len(), 4);
         assert!(cmp.summary.contains("[REGRESSION]"));
+    }
+
+    #[test]
+    fn assembled_ctx_error_distinguishes_unavailable_from_build_error() {
+        let cfg = GpuSnapshotConfig {
+            self_test: true,
+            vram_sizes: vec![64 * 1024 * 1024],
+            runs: 1,
+            ..GpuSnapshotConfig::default()
+        };
+        let base = run_gpu_snapshot_scoreboard(&cfg).expect("self-test report");
+
+        let unavail = AssembledCtxError::Unavailable("no helper binary".to_owned());
+        let mut unavail_report = base.clone();
+        unavail_report.live_snapshot_resume =
+            vec![assembled_ctx_live_row(64 * 1024 * 1024, &unavail)];
+        unavail_report.stop_and_restore =
+            vec![assembled_ctx_stop_restore_row(64 * 1024 * 1024, &unavail)];
+        unavail_report.uvm_pre_lock_refusal = assembled_ctx_uvm_result(&unavail);
+        assert!(unavail_report.has_unavailable());
+        assert!(!unavail_report.has_errors());
+        assert!(unavail_report.validate_invariants().is_ok());
+
+        let build_err = AssembledCtxError::BuildError("cc ckpt.c failed".to_owned());
+        let mut build_err_report = base;
+        build_err_report.live_snapshot_resume =
+            vec![assembled_ctx_live_row(64 * 1024 * 1024, &build_err)];
+        build_err_report.stop_and_restore =
+            vec![assembled_ctx_stop_restore_row(64 * 1024 * 1024, &build_err)];
+        build_err_report.uvm_pre_lock_refusal = assembled_ctx_uvm_result(&build_err);
+        assert!(!build_err_report.has_unavailable());
+        assert!(build_err_report.has_errors());
+        let errs = build_err_report
+            .validate_invariants()
+            .expect_err("build errors must fail invariants even with --allow-unavailable");
+        assert!(errs.len() >= 3, "expected errors on all 3 rows: {errs:?}");
+    }
+
+    #[test]
+    fn control_uvm_refusal_requires_warden_not_checkpointable_prefix() {
+        assert!(
+            validate_control_uvm_refusal_message(
+                "NotCheckpointable: sandbox has active UVM memory"
+            )
+            .is_ok()
+        );
+        let err = validate_control_uvm_refusal_message(
+            "rvisor-gpu-checkpoint quiesce failed: process is not checkpointable",
+        )
+        .expect_err("helper-side refusal must fail");
+        assert!(err.contains("NotCheckpointable:"), "got: {err}");
     }
 
     #[test]
