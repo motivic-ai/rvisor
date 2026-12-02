@@ -73,6 +73,8 @@ const WAL_CMD_FUTURE_SUBSCRIBE: u8 = 18;
 const WAL_CMD_FUTURE_ACK: u8 = 19;
 const WAL_CMD_RING_APPEND_INLINE: u8 = 20;
 thread_local! {
+    /// Replicated term synchronized at mutation admission (zero outside that request).
+    static ADMITTED_TERM: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// Whether the request running on this thread is already backed by the log: it handed an
     /// entry to `DataLog::append`, or confirmed leadership itself.
     static CONFIRMED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -250,6 +252,7 @@ enum ApplySlotStatus {
 struct PendingApplySlot {
     order_key: u64,
     sync_tok: u64,
+    generation: u64,
     status: ApplySlotStatus,
     apply: Option<Box<dyn FnOnce() + Send>>,
 }
@@ -267,6 +270,8 @@ struct ApplyQueueInner {
 struct DurableApplyQueue {
     inner: Mutex<ApplyQueueInner>,
     pending_count: AtomicUsize,
+    /// A slot was refused before append and slots made under its generation may remain.
+    refused: AtomicBool,
     cv: Condvar,
 }
 
@@ -279,6 +284,7 @@ impl DurableApplyQueue {
                 waiters: 0,
             }),
             pending_count: AtomicUsize::new(0),
+            refused: AtomicBool::new(false),
             cv: Condvar::new(),
         }
     }
@@ -288,13 +294,25 @@ impl DurableApplyQueue {
         self.pending_count.load(Ordering::Acquire)
     }
 
-    fn enqueue(&self, sync_tok: u64, apply: Box<dyn FnOnce() + Send>) -> u64 {
+    fn submission_generation(&self, log: &dyn DataLog) -> u64 {
+        if self.pending_count() != 0 {
+            let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            // A finished front is always drained before the queue lock is released.
+            if let Some(front) = inner.slots.front() {
+                return front.generation;
+            }
+        }
+        log.refusal_generation()
+    }
+
+    fn enqueue(&self, sync_tok: u64, generation: u64, apply: Box<dyn FnOnce() + Send>) -> u64 {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let order_key = guard.next_order_key;
         guard.next_order_key += 1;
         guard.slots.push_back(PendingApplySlot {
             order_key,
             sync_tok,
+            generation,
             status: ApplySlotStatus::Waiting,
             apply: Some(apply),
         });
@@ -640,6 +658,18 @@ const REAPER_REGISTERED: u8 = 1;
 const REAPER_RETIRED: u8 = 2;
 static NEXT_REAPER_KEY: AtomicU64 = AtomicU64::new(1);
 
+enum Retirement {
+    Deleted,
+    Resynced,
+}
+
+#[derive(Default)]
+struct DurableGate {
+    retired: Option<Retirement>,
+    // Captured before state-dependent preparation can observe a predecessor's pins.
+    generation: u64,
+}
+
 struct ObjectEntry {
     meta: ObjectMeta,
     create_params: CreateOrOpenReq,
@@ -658,7 +688,7 @@ struct ObjectEntry {
     wal_create_mu: Mutex<bool>,
     /// Per-object durable write gate serializing durable WAL append + in-memory mutation order.
     /// Untouched on non-durable hot paths (`durable == false`).
-    durable_gate: Mutex<()>,
+    durable_gate: Mutex<DurableGate>,
     /// Ordered post-sync apply queue for local WAL group-commit and Raft pipelining.
     pending_applies: DurableApplyQueue,
     body: PrimitiveBody,
@@ -680,7 +710,7 @@ impl ObjectEntry {
             reaper_key: NEXT_REAPER_KEY.fetch_add(1, Ordering::Relaxed),
             reaper_state: AtomicU8::new(REAPER_IDLE),
             wal_create_mu: Mutex::new(logged),
-            durable_gate: Mutex::new(()),
+            durable_gate: Mutex::default(),
             pending_applies: DurableApplyQueue::new(),
             body,
         }
@@ -1100,9 +1130,10 @@ impl DataService {
         // `state_snapshot()` and `replay_from()` see every entry committed in prior terms.
         let mut linearized_term = 0u64;
         if svc.log.is_replicated() && svc.log.is_leader() {
+            let term = svc.log.leader_term().0;
             match svc.log.linearize_barrier() {
                 Ok(_) => {
-                    linearized_term = svc.log.leader_term().0;
+                    linearized_term = term;
                 }
                 Err(DataError::NotLeader { .. }) => {}
                 Err(err) => return Err(err),
@@ -1110,7 +1141,8 @@ impl DataService {
         }
 
         svc.sync_from_log_inner(true)?;
-        if linearized_term != 0 && svc.log.is_leader() {
+        if linearized_term != 0 && svc.log.leader_term().0 == linearized_term && svc.log.is_leader()
+        {
             svc.synced_leader_term
                 .store(linearized_term, Ordering::Release);
         }
@@ -1164,12 +1196,16 @@ impl DataService {
             .failover_sync_mu
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        self.recover_leadership_locked(self.log.leader_term().0)
+    }
+
+    fn recover_leadership_locked(&self, term: u64) -> Result<u64, DataError> {
         let _barrier = self.log.linearize_barrier()?;
         let applied = self.sync_from_log_inner(true)?;
-        let term = self.log.leader_term().0;
-        if term != 0 && self.log.is_leader() {
-            self.synced_leader_term.store(term, Ordering::Release);
+        if self.log.is_replicated() && (self.log.leader_term().0 != term || !self.log.is_leader()) {
+            return Err(self.leadership_error("leadership changed during synchronization"));
         }
+        self.synced_leader_term.store(term, Ordering::Release);
         Ok(applied)
     }
 
@@ -1180,19 +1216,66 @@ impl DataService {
             .failover_sync_mu
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        self.sync_from_log_inner(false)
+        if !self.log.is_replicated() {
+            return self.sync_from_log_inner(false);
+        }
+        if self.log.is_leader() {
+            let term = self.log.leader_term().0;
+            let applied = *self.applied_index.lock().unwrap_or_else(|e| e.into_inner());
+            if term != 0
+                && self.synced_leader_term.load(Ordering::Acquire) == term
+                && self.log.last_index() <= applied
+            {
+                return Ok(applied);
+            }
+            return self.recover_leadership_locked(term);
+        }
+        self.sync_follower_locked()
     }
 
-    fn sync_from_log_as_follower(&self) -> Result<u64, DataError> {
+    fn sync_from_log_as_follower(&self) -> Result<(), DataError> {
         let _sync_guard = self
             .failover_sync_mu
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let stepped_down = self.synced_leader_term.swap(0, Ordering::AcqRel) != 0;
-        self.sync_from_log_inner(stepped_down)
+        if self.log.is_leader() {
+            return self.ensure_leader_synced_locked().map(drop);
+        }
+        self.sync_follower_locked().map(drop)
+    }
+
+    fn sync_follower_locked(&self) -> Result<u64, DataError> {
+        let prior = self.synced_leader_term.swap(0, Ordering::AcqRel);
+        self.sync_from_log_inner(prior != 0).inspect_err(|_| {
+            // The next follower read must retry the replacement even at the same index.
+            self.synced_leader_term.store(prior, Ordering::Release);
+        })
+    }
+
+    fn settle_catalog(&self) {
+        let entries: Vec<_> = self
+            .catalog
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .by_id
+            .values()
+            .cloned()
+            .collect();
+        let retire = self.log.has_state_snapshot();
+        for entry in entries {
+            let mut gate = entry.durable_gate.lock().unwrap_or_else(|e| e.into_inner());
+            if retire && gate.retired.is_none() {
+                gate.retired = Some(Retirement::Resynced);
+            }
+            entry.pending_applies.wait_empty();
+        }
     }
 
     fn sync_from_log_inner(&self, force_snapshot_replace: bool) -> Result<u64, DataError> {
+        if force_snapshot_replace && self.log.is_replicated() {
+            self.synced_leader_term.store(0, Ordering::Release);
+            self.settle_catalog();
+        }
         let mut applied_guard = self.applied_index.lock().unwrap_or_else(|e| e.into_inner());
         let mut max_applied = *applied_guard;
 
@@ -1220,33 +1303,41 @@ impl DataService {
     /// Fast-path leader term check: on single-node local WAL or steady-state Raft leadership
     /// costs a single atomic load; on leadership takeover into a strictly higher Raft term,
     /// linearizes via `ReadIndex` and restores the authoritative committed snapshot once.
-    fn ensure_leader_synced(&self) -> Result<(), DataError> {
+    fn ensure_leader_synced(&self) -> Result<u64, DataError> {
         if !self.log.is_replicated() {
-            return Ok(());
+            return Ok(0);
         }
         let term = self.log.leader_term().0;
         if term != 0 && self.synced_leader_term.load(Ordering::Acquire) == term {
-            return Ok(());
+            return Ok(term);
         }
         let _sync_guard = self
             .failover_sync_mu
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        self.ensure_leader_synced_locked()
+    }
+
+    fn ensure_leader_synced_locked(&self) -> Result<u64, DataError> {
         let term = self.log.leader_term().0;
         if term != 0 && self.synced_leader_term.load(Ordering::Acquire) == term {
-            return Ok(());
+            return Ok(term);
         }
         if !self.log.is_leader() {
-            return self.log.check_leader();
+            return Err(self.leadership_error("leadership changed during synchronization"));
         }
-        let _barrier = self.log.linearize_barrier()?;
-        self.sync_from_log_inner(true)?;
-        let confirmed_term = self.log.leader_term().0;
-        if confirmed_term != 0 && self.log.is_leader() {
-            self.synced_leader_term
-                .store(confirmed_term, Ordering::Release);
+        self.recover_leadership_locked(term).map(|_| term)
+    }
+
+    fn leadership_error(&self, msg: &str) -> DataError {
+        let leader_addr = match self.log.check_leader() {
+            Err(DataError::NotLeader { leader_addr, .. }) => leader_addr,
+            _ => String::new(),
+        };
+        DataError::NotLeader {
+            leader_addr,
+            msg: msg.into(),
         }
-        Ok(())
     }
 
     /// Construct an in-memory single-node [`DataService`] (convenient for unit tests).
@@ -1454,7 +1545,7 @@ impl DataService {
         if entry.is_remote_global(&self.cfg.region_name) {
             return Ok(());
         }
-        let _gate = self.durable_gate(entry);
+        let mut gate = self.durable_gate(entry)?;
         entry.pending_applies.wait_empty();
         let logged = *entry
             .wal_create_mu
@@ -1466,6 +1557,7 @@ impl DataService {
             w.write_u64(entry.meta.object_id);
             self.commit_wal_bytes(w.as_slice())?;
         }
+        gate.retired = Some(Retirement::Deleted);
         Ok(())
     }
 
@@ -1981,16 +2073,52 @@ impl DataService {
         self.log.is_replicated()
     }
 
-    fn durable_gate<'a>(&self, entry: &'a ObjectEntry) -> MutexGuard<'a, ()> {
+    fn durable_gate<'a>(
+        &self,
+        entry: &'a ObjectEntry,
+    ) -> Result<MutexGuard<'a, DurableGate>, DataError> {
         let started = self.cfg.time_durable_writes.then(Instant::now);
-        let gate = entry.durable_gate.lock().unwrap_or_else(|e| e.into_inner());
+        let mut gate = entry.durable_gate.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(started) = started {
             let t = &self.durable_timing;
             t.gate_waits.fetch_add(1, Ordering::Relaxed);
             t.gate_wait_ns
                 .fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
         }
-        gate
+        match gate.retired {
+            Some(Retirement::Deleted) => {
+                return Err(DataError::NotFound(format!(
+                    "object {} was deleted",
+                    entry.meta.object_id
+                )));
+            }
+            Some(Retirement::Resynced) => {
+                return Err(self.leadership_error("object state was replaced by a resync"));
+            }
+            None => {}
+        }
+        let admitted = ADMITTED_TERM.get();
+        if admitted != 0
+            && (self.synced_leader_term.load(Ordering::Acquire) != admitted
+                || (self.log.has_state_snapshot()
+                    && entry.synced_term != 0
+                    && entry.synced_term != admitted))
+        {
+            return Err(
+                self.leadership_error("object is no longer synchronized for the admitted term")
+            );
+        }
+        if self.log.is_replicated() {
+            let applies = &entry.pending_applies;
+            if applies.refused.load(Ordering::Acquire) {
+                // Slots behind a refused one inherit its generation and are refused in turn.
+                // Let them drain so the next submission starts from the current generation.
+                applies.wait_empty();
+                applies.refused.store(false, Ordering::Release);
+            }
+            gate.generation = applies.submission_generation(self.log.as_ref());
+        }
+        Ok(gate)
     }
 
     fn timed_commit<T>(
@@ -2020,7 +2148,10 @@ impl DataService {
 
     fn commit_wal_bytes(&self, wal_payload: &[u8]) -> Result<u64, DataError> {
         CONFIRMED.set(true);
-        let idx = self.timed_commit(|| self.log.append(wal_payload))?;
+        let idx = self.timed_commit(|| match ADMITTED_TERM.get() {
+            0 => self.log.append(wal_payload),
+            term => self.log.append_for_term(wal_payload, LeaderTerm(term)),
+        })?;
         if self.log.is_replicated() {
             let mut applied = self.applied_index.lock().unwrap_or_else(|e| e.into_inner());
             if idx > *applied {
@@ -2037,7 +2168,9 @@ impl DataService {
             return;
         }
         loop {
-            let gate = self.durable_gate(entry);
+            let Ok(gate) = self.durable_gate(entry) else {
+                break;
+            };
             let seqs = queue.try_claim_pending_expired_seqs(MAX_QUEUE_EXPIRE_WAL_BATCH, &[]);
             if seqs.is_empty() {
                 break;
@@ -2080,10 +2213,14 @@ impl DataService {
     /// The term a pipelined write through `entry` is pinned to. Taking leadership on a log with
     /// snapshots replaces every entry, so an entry is good for the term it was built in and a
     /// write through an older one must be refused. A log without snapshots keeps its entries
-    /// across terms; there `None` leaves the pin to the log, at the moment of submission.
+    /// across terms and uses the request's admission term instead.
     fn expected_entry_term(&self, entry: &ObjectEntry) -> Option<LeaderTerm> {
         (self.log.has_state_snapshot() && entry.synced_term != 0)
             .then_some(LeaderTerm(entry.synced_term))
+            .or_else(|| {
+                let term = ADMITTED_TERM.get();
+                (term != 0).then_some(LeaderTerm(term))
+            })
     }
 
     #[inline]
@@ -2112,7 +2249,7 @@ impl DataService {
         wal_payload: &[u8],
         apply_fn: impl FnOnce() -> R + Send + 'static,
     ) -> Result<R, DataError> {
-        let gate = self.durable_gate(entry);
+        let gate = self.durable_gate(entry)?;
         let enqueued = self.enqueue_pipelined_under_gate(
             entry,
             gate,
@@ -2131,7 +2268,7 @@ impl DataService {
     fn enqueue_pipelined_under_gate<R: Send + 'static>(
         &self,
         entry: &ObjectEntry,
-        gate: std::sync::MutexGuard<'_, ()>,
+        gate: MutexGuard<'_, DurableGate>,
         wal: PipelinedWalPayload<'_>,
         apply_fn: impl FnOnce() -> R + Send + 'static,
     ) -> Result<PipelinedEnqueue<R>, DataError> {
@@ -2144,6 +2281,7 @@ impl DataService {
             let cell_writer = Arc::clone(&result_cell);
             let order_key = entry.pending_applies.enqueue(
                 0,
+                gate.generation,
                 Box::new(move || {
                     let res = apply_fn();
                     *cell_writer.1.lock().unwrap_or_else(|e| e.into_inner()) = Some(res);
@@ -2155,13 +2293,21 @@ impl DataService {
                 PipelinedWalPayload::Single {
                     prefix: [],
                     payload,
-                } => self.log.append_enqueue_for_term(payload, expected_term),
-                PipelinedWalPayload::Single { prefix, payload } => self
-                    .log
-                    .append_enqueue_prefixed_for_term(prefix, payload, expected_term),
+                } => {
+                    self.log
+                        .append_enqueue_for_term(payload, expected_term, Some(gate.generation))
+                }
+                PipelinedWalPayload::Single { prefix, payload } => {
+                    self.log.append_enqueue_prefixed_for_term(
+                        prefix,
+                        payload,
+                        expected_term,
+                        Some(gate.generation),
+                    )
+                }
                 PipelinedWalPayload::Batch(payloads) => self
                     .log
-                    .append_batch_enqueue_for_term(payloads, expected_term)
+                    .append_batch_enqueue_for_term(payloads, expected_term, Some(gate.generation))
                     .map(|(_, tok)| (0, tok)),
             };
             let sync_tok = match submit_res {
@@ -2207,6 +2353,7 @@ impl DataService {
         let cell_writer = Arc::clone(&result_cell);
         let order_key = entry.pending_applies.enqueue(
             sync_tok,
+            0,
             Box::new(move || {
                 let res = apply_fn();
                 *cell_writer.1.lock().unwrap_or_else(|e| e.into_inner()) = Some(res);
@@ -2240,6 +2387,9 @@ impl DataService {
         CONFIRMED.set(true);
         match self.timed_commit(|| self.log.wait_synced_index(sync_tok)) {
             Ok(raft_idx) => {
+                if self.log.is_replicated() && raft_idx > 0 {
+                    self.set_applied_index(raft_idx);
+                }
                 if !result_cell.0.load(Ordering::Acquire) {
                     let drained = if let Some(synced_tok) = self.log.synced_token() {
                         entry
@@ -2252,12 +2402,6 @@ impl DataService {
                         entry.pending_applies.finish_and_drain(order_key, true);
                     }
                 }
-                if self.log.is_replicated() && raft_idx > 0 {
-                    let mut applied = self.applied_index.lock().unwrap_or_else(|e| e.into_inner());
-                    if raft_idx > *applied {
-                        *applied = raft_idx;
-                    }
-                }
                 let out = result_cell
                     .1
                     .lock()
@@ -2267,6 +2411,10 @@ impl DataService {
                 Ok(out)
             }
             Err(err) => {
+                if matches!(err, DataError::NotLeader { .. }) {
+                    // Set before the slot leaves the queue: an empty queue has no flag to come.
+                    entry.pending_applies.refused.store(true, Ordering::Release);
+                }
                 entry
                     .pending_applies
                     .mark_and_drain_nonblocking(order_key, false);
@@ -2620,6 +2768,7 @@ impl DataService {
         CONFIRMED.set(false);
         let (res, payload) =
             self.dispatch_frame_inner(conn_id, caller, opcode, flags, stream_id, req_payload, out);
+        ADMITTED_TERM.set(0);
         if !CONFIRMED.get()
             && !matches!(
                 res,
@@ -2644,6 +2793,7 @@ impl DataService {
         req_payload: Vec<u8>,
         out: &mut BinWriter,
     ) -> (Result<(), DataError>, Vec<u8>) {
+        ADMITTED_TERM.set(0);
         out.clear();
         if self.shutdown.load(Ordering::Relaxed) && opcode != Opcode::Ping {
             return (
@@ -2658,17 +2808,18 @@ impl DataService {
 
         if self.log.is_replicated() {
             if is_replicated_mutating_opcode(opcode) {
-                if let Err(err) = self
+                match self
                     .log
                     .check_leader()
                     .and_then(|()| self.ensure_leader_synced())
                 {
-                    return (Err(err), req_payload);
+                    Ok(term) => ADMITTED_TERM.set(term),
+                    Err(err) => return (Err(err), req_payload),
                 }
             } else if is_replicated_read_opcode(opcode) {
                 if self.log.is_leader() {
                     // ReadIndex: a deposed leader still believes it leads until check_quorum fires.
-                    let synced = self.ensure_leader_synced().and_then(|()| {
+                    let synced = self.ensure_leader_synced().and_then(|_| {
                         if stale_ok {
                             Ok(())
                         } else {
@@ -2720,7 +2871,7 @@ impl DataService {
             Opcode::BlobRoots => authorize_blob_roots(caller)
                 .and_then(|()| self.handle_blob_roots(&req_payload, out)),
             Opcode::OpenObject => self.handle_open_object(caller, &req_payload, out),
-            Opcode::ObjectScan => self.handle_object_scan(caller, &req_payload, out),
+            Opcode::ObjectScan => self.handle_object_scan(caller, stale_ok, &req_payload, out),
 
             Opcode::RingFetch => {
                 self.handle_ring_fetch(conn_id, caller, flags, stream_id, &req_payload, out)
@@ -3210,8 +3361,19 @@ impl DataService {
         // sequence numbers in WAL order). All other primitives encode WAL bytes BEFORE acquiring
         // `durable_gate` so concurrent burst threads don't serialize on encoding/allocation.
         let needs_gate_for_encode = entry.meta.kind == ObjectKind::Queue;
+        let acquire_gate = || {
+            self.durable_gate(&entry)
+                .inspect_err(|err| {
+                    let mut outs = shared_outputs.lock().unwrap_or_else(|e| e.into_inner());
+                    for &idx in &slot_indices {
+                        outs[idx] = Some(Err(err.clone()));
+                    }
+                })
+                .ok()
+        };
         let maybe_gate = if needs_gate_for_encode {
-            Some(self.durable_gate(&entry))
+            let Some(gate) = acquire_gate() else { return };
+            Some(gate)
         } else {
             None
         };
@@ -3396,7 +3558,10 @@ impl DataService {
 
         let _gate = match maybe_gate {
             Some(g) => g,
-            None => self.durable_gate(&entry),
+            None => match acquire_gate() {
+                Some(gate) => gate,
+                None => return,
+            },
         };
         if let Err(err) = self.ensure_object_logged(&entry) {
             drop(_gate);
@@ -3518,6 +3683,7 @@ impl DataService {
                 let applied_writer = Arc::clone(&applied);
                 let order_key = entry.pending_applies.enqueue(
                     sync_tok,
+                    0,
                     Box::new(move || {
                         run_apply(&entry_clone, apply_tasks, &outputs_clone);
                         applied_writer.store(true, Ordering::Release);
@@ -3920,10 +4086,12 @@ impl DataService {
         &self,
         mut req: CreateOrOpenReq,
     ) -> Result<CreateOrOpenResp, DataError> {
-        if self.log.is_replicated() {
+        let term = if self.log.is_replicated() {
             self.log.check_leader()?;
-            self.ensure_leader_synced()?;
-        }
+            self.ensure_leader_synced()?
+        } else {
+            0
+        };
         let now_ms = self.clock.now_ms();
         if let (Some(lo), Some(hi)) = (req.min_val, req.max_val)
             && lo > hi
@@ -4050,6 +4218,10 @@ impl DataService {
                 });
             }
 
+            // Publication must precede the settler's catalog walk or follow the replacement.
+            if term != 0 && self.synced_leader_term.load(Ordering::Acquire) != term {
+                return Err(self.leadership_error("catalog changed while creating the object"));
+            }
             let object_id = cat.next_object_id;
             if ephemeral && req.session_id != 0 {
                 self.sessions
@@ -4089,13 +4261,7 @@ impl DataService {
                 remote_object_id,
             };
 
-            let entry = Arc::new(ObjectEntry::new(
-                meta,
-                req.clone(),
-                false,
-                self.current_entry_term(),
-                body,
-            ));
+            let entry = Arc::new(ObjectEntry::new(meta, req.clone(), false, term, body));
             cat.by_id.insert(object_id, Arc::clone(&entry));
             if !ephemeral {
                 cat.insert_by_name(&req.namespace, req.name.clone(), object_id);
@@ -4109,7 +4275,9 @@ impl DataService {
         if created
             && (!entry.meta.ephemeral || entry.meta.durable_default || self.log.is_replicated())
             && !is_remote_global
-            && let Err(err) = self.ensure_object_logged(&entry)
+            && let Err(err) = self
+                .durable_gate(&entry)
+                .and_then(|_gate| self.ensure_object_logged(&entry))
         {
             let mut cat = self.catalog.write().unwrap_or_else(|e| e.into_inner());
             if let Some(existing) = cat.by_id.get(&entry.meta.object_id)
@@ -4367,6 +4535,7 @@ impl DataService {
     fn handle_object_scan(
         &self,
         caller: Caller,
+        stale_ok: bool,
         payload: &[u8],
         out: &mut BinWriter,
     ) -> Result<(), DataError> {
@@ -4476,6 +4645,7 @@ impl DataService {
         out.write_str(&cursor);
         out.write_u32(selected.len() as u32);
         for entry in &selected {
+            self.wait_replicated_read_applies(entry, stale_ok);
             let count = match &entry.body {
                 PrimitiveBody::Dict(d) => d.len(),
                 PrimitiveBody::Queue(q) => {
@@ -4848,7 +5018,10 @@ impl DataService {
         let durable = durable_flag || entry.meta.durable_default;
         let resp = if durable && !stored.is_empty() {
             let enqueued = {
-                let gate = self.durable_gate(&entry);
+                let gate = match self.durable_gate(&entry) {
+                    Ok(gate) => gate,
+                    Err(err) => return (Err(err), recycled),
+                };
                 if let Err(err) = self.ensure_object_logged(&entry) {
                     return (Err(err), recycled);
                 }
@@ -4998,8 +5171,12 @@ impl DataService {
             };
             let mut waited_in_flight = false;
             loop {
+                let retry_empty;
                 let maybe_enqueued = {
-                    let gate = self.durable_gate(&entry);
+                    let gate = self.durable_gate(&entry)?;
+                    retry_empty = deadline.is_none()
+                        && !waited_in_flight
+                        && entry.pending_applies.pending_count() > 0;
                     out.clear();
                     let fast_pin = queue.peek_fast_path_into_writer(
                         max_items,
@@ -5055,6 +5232,10 @@ impl DataService {
                         };
                         Some(enqueued)
                     } else {
+                        #[cfg(test)]
+                        if let Some(apply) = zero_wait::AFTER_EMPTY_PEEK.take() {
+                            apply();
+                        }
                         None
                     }
                 };
@@ -5062,10 +5243,7 @@ impl DataService {
                     self.finish_pipelined_commit(&entry, enqueued)?;
                     return Ok(());
                 }
-                if deadline.is_none()
-                    && !waited_in_flight
-                    && entry.pending_applies.pending_count() > 0
-                {
+                if retry_empty {
                     waited_in_flight = true;
                     entry.pending_applies.wait_in_flight();
                     continue;
@@ -5147,7 +5325,7 @@ impl DataService {
             let mut waited_pinned = false;
             loop {
                 let (maybe_enqueued, any_pinned) = {
-                    let gate = self.durable_gate(&entry);
+                    let gate = self.durable_gate(&entry)?;
                     let ack_pin = queue.peek_ack_seqs(&dids);
                     if !ack_pin.is_empty() {
                         let acked_seqs = ack_pin.seqs();
@@ -5581,7 +5759,7 @@ impl DataService {
         let now_ms = self.clock.now_ms();
         let durable = durable_flag || entry.meta.durable_default;
         let resp = if durable {
-            let _gate = self.durable_gate(&entry);
+            let _gate = self.durable_gate(&entry)?;
             entry.pending_applies.wait_empty();
             match dict.preview_cas(&key, expected.as_deref(), &self.spiller)? {
                 DictCasPreview::Mismatch { version, current } => crate::proto::DictCasResp {
@@ -5808,7 +5986,7 @@ impl DataService {
         let now_ms = self.clock.now_ms();
         let durable = durable_flag || entry.meta.durable_default;
         let new_version = if durable {
-            let _gate = self.durable_gate(&entry);
+            let _gate = self.durable_gate(&entry)?;
             entry.pending_applies.wait_empty();
             dict.validate_tx(&read_checks)?;
             self.ensure_object_logged(&entry)?;
@@ -5896,7 +6074,7 @@ impl DataService {
         let now_ms = self.clock.now_ms();
         let durable = durable_flag || entry.meta.durable_default;
         let (cleared, version) = if durable {
-            let _gate = self.durable_gate(&entry);
+            let _gate = self.durable_gate(&entry)?;
             entry.pending_applies.wait_empty();
             if dict.is_empty() {
                 (0, dict.version())
@@ -5956,7 +6134,7 @@ impl DataService {
             w.write_u8(WAL_CMD_COUNTER_ADD);
             w.write_u64(object_id);
             w.write_i64(delta);
-            let gate = self.durable_gate(&entry);
+            let gate = self.durable_gate(&entry)?;
             if counter
                 .is_safe_to_pipeline_add_with_pending(delta, entry.pending_applies.pending_count())
             {
@@ -6053,7 +6231,7 @@ impl DataService {
 
         let durable = durable_flag || entry.meta.durable_default;
         let (prev, val) = if durable {
-            let _gate = self.durable_gate(&entry);
+            let _gate = self.durable_gate(&entry)?;
             entry.pending_applies.wait_empty();
             counter.validate_set(value)?;
             self.ensure_object_logged(&entry)?;
@@ -6103,7 +6281,7 @@ impl DataService {
 
         let durable = durable_flag || entry.meta.durable_default;
         let resp = if durable {
-            let _gate = self.durable_gate(&entry);
+            let _gate = self.durable_gate(&entry)?;
             entry.pending_applies.wait_empty();
             match counter.preview_cas(expected, new_value)? {
                 CounterCasPreview::Mismatch(cur) => crate::proto::CounterCasResp {
@@ -6202,7 +6380,7 @@ impl DataService {
                     .unwrap_or_else(|e| e.into_inner())
                     .validate_active_session(sid, self.clock.now_ms())?;
             }
-            let _gate = self.durable_gate(&entry);
+            let _gate = self.durable_gate(&entry)?;
             let _commit_guard = lock.begin_commit_guard();
             match lock.preview_acquire(
                 holder_id,
@@ -6300,7 +6478,7 @@ impl DataService {
                 .unwrap_or_else(|e| e.into_inner())
                 .validate_active_session(sid, self.clock.now_ms())?;
         }
-        let _gate = self.durable_gate(&entry);
+        let _gate = self.durable_gate(&entry)?;
         let _commit_guard = lock.begin_commit_guard();
         let now_ms = self.clock.now_ms();
         let _ = lock.preview_release(holder_id, fencing_token, now_ms)?;
@@ -6363,7 +6541,7 @@ impl DataService {
                 .unwrap_or_else(|e| e.into_inner())
                 .validate_active_session(sid, self.clock.now_ms())?;
         }
-        let _gate = self.durable_gate(&entry);
+        let _gate = self.durable_gate(&entry)?;
         let _commit_guard = lock.begin_commit_guard();
         let plan = lock.preview_renew(holder_id, fencing_token, ttl_ms, self.clock.now_ms())?;
 
@@ -6451,7 +6629,7 @@ impl DataService {
         let PrimitiveBody::Future(ref fut) = entry.body else {
             unreachable!();
         };
-        let _gate = self.durable_gate(&entry);
+        let _gate = self.durable_gate(&entry)?;
         // Validate token & unresolved state BEFORE spilling blob or mutating/waking waiters!
         fut.validate_resolve(write_token)?;
         let stored = self.spiller.store_slice(val_slice)?;
@@ -6556,7 +6734,7 @@ impl DataService {
         // Persist new subscriber registrations BEFORE mutating `subscribers`, then release
         // `durable_gate` BEFORE blocking in `wait_delivery` so `FutureResolve` never deadlocks!
         let (delivery_id, already_acked) = {
-            let _gate = self.durable_gate(&entry);
+            let _gate = self.durable_gate(&entry)?;
             match fut.plan_subscriber(read_token, subscriber_id)? {
                 FutureSubscribePlan::Existing { delivery_id, acked } => (delivery_id, acked),
                 FutureSubscribePlan::New { delivery_id } => {
@@ -6633,7 +6811,7 @@ impl DataService {
         let PrimitiveBody::Future(ref fut) = entry.body else {
             unreachable!();
         };
-        let _gate = self.durable_gate(&entry);
+        let _gate = self.durable_gate(&entry)?;
         let acked = if fut.can_ack_notification(delivery_id) {
             self.ensure_object_logged(&entry)?;
             let mut w = BinWriter::with_capacity(24);
@@ -6717,8 +6895,8 @@ impl DataService {
             unreachable!();
         };
 
-        let merged = if entry.meta.durable_default {
-            let _gate = self.durable_gate(&entry);
+        let merged = if entry.meta.durable_default || self.log.is_replicated() {
+            let _gate = self.durable_gate(&entry)?;
             entry.pending_applies.wait_empty();
             if dict.would_merge_any(&deltas) {
                 self.ensure_object_logged(&entry)?;
@@ -6798,24 +6976,25 @@ impl DataService {
             unreachable!();
         };
 
-        let merged_value = if entry.meta.durable_default && !slots.is_empty() {
-            let _gate = self.durable_gate(&entry);
-            entry.pending_applies.wait_empty();
-            self.ensure_object_logged(&entry)?;
-            let mut w = BinWriter::with_capacity(24 + slots.len() * 20);
-            w.write_u8(WAL_CMD_COUNTER_MERGE_DELTA);
-            w.write_u64(opened.object_id);
-            w.write_u32(slots.len() as u32);
-            for s in &slots {
-                w.write_u32(s.region_id);
-                w.write_u64(s.pos);
-                w.write_u64(s.neg);
-            }
-            self.commit_wal_bytes(w.as_slice())?;
-            counter.merge_delta(&slots)
-        } else {
-            counter.merge_delta(&slots)
-        };
+        let merged_value =
+            if (entry.meta.durable_default || self.log.is_replicated()) && !slots.is_empty() {
+                let _gate = self.durable_gate(&entry)?;
+                entry.pending_applies.wait_empty();
+                self.ensure_object_logged(&entry)?;
+                let mut w = BinWriter::with_capacity(24 + slots.len() * 20);
+                w.write_u8(WAL_CMD_COUNTER_MERGE_DELTA);
+                w.write_u64(opened.object_id);
+                w.write_u32(slots.len() as u32);
+                for s in &slots {
+                    w.write_u32(s.region_id);
+                    w.write_u64(s.pos);
+                    w.write_u64(s.neg);
+                }
+                self.commit_wal_bytes(w.as_slice())?;
+                counter.merge_delta(&slots)
+            } else {
+                counter.merge_delta(&slots)
+            };
         out.write_i64(merged_value);
         Ok(())
     }
@@ -7810,6 +7989,8 @@ const fn is_replicated_mutating_opcode(opcode: Opcode) -> bool {
             | Opcode::QueueNack
             | Opcode::DictPut
             | Opcode::DictDelete
+            | Opcode::SyncDictDelta
+            | Opcode::SyncCounterDelta
             | Opcode::DictCas
             | Opcode::DictTx
             | Opcode::DictClear
@@ -8042,6 +8223,10 @@ fn effective_raft_compact_bytes(
         cfg_compact_bytes
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/schedules/zero_wait.rs"]
+mod zero_wait;
 
 #[cfg(test)]
 mod tests {
