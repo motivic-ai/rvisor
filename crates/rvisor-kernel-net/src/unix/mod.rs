@@ -1472,14 +1472,19 @@ impl UnixTable {
 
     /// Receive data and ancillary data (`SCM_RIGHTS`, `SCM_CREDENTIALS`) from a Unix socket,
     /// calling `take_right(right, peek)` for each right about to be returned, while
-    /// `gc_lock.read()` is still held and no `Slot` lock is.
+    /// `gc_lock.read()` is still held.
     ///
     /// The callback takes the receiver's reference: for `MSG_PEEK` it pins the description,
     /// for a real receive it moves the in-flight reference to an external pin. Doing both
     /// under the lock means a collection never runs between the queue being read and the
     /// reference being taken, so it never sees a right that is in no queue and not yet held.
+    ///
+    /// For `MSG_PEEK` it runs with the receiver's `Slot` lock held, so no other receive can
+    /// take the message and drop the right first: it must not block or take a kernel lock.
+    /// For a real receive no `Slot` lock is held.
+    ///
     /// A right for which the callback returns `false` is left out of `output.rights` and sets
-    /// `MsgFlags::CTRUNC`.
+    /// `MsgFlags::CTRUNC`; a received one is then released as a truncated right is.
     pub fn recvmsg_taking_rights<P>(
         &self,
         ep_id: EndpointId,
@@ -1547,7 +1552,11 @@ impl UnixTable {
                         out_flags |= MsgFlags::CTRUNC;
                     }
                     for &fd in front.rights.iter().take(limit.max_rights) {
-                        rights.push(fd);
+                        if take_right(fd, true) {
+                            rights.push(fd);
+                        } else {
+                            out_flags |= MsgFlags::CTRUNC;
+                        }
                     }
                     (orig, copy, front.sender_addr.clone(), front.creds)
                 } else {
@@ -1566,9 +1575,6 @@ impl UnixTable {
                     for (i, fd) in msg.rights.drain(..).enumerate() {
                         if i < limit.max_rights {
                             rights.push(fd);
-                            if let Some(u) = fd.unix_endpoint {
-                                transferred_unix.push(u);
-                            }
                         } else if let Some(u) = fd.unix_endpoint {
                             dropped_unix.push(u);
                         } else {
@@ -1636,7 +1642,11 @@ impl UnixTable {
                                     out_flags |= MsgFlags::CTRUNC;
                                 }
                                 for &fd in msg.rights.iter().take(limit.max_rights) {
-                                    rights.push(fd);
+                                    if take_right(fd, true) {
+                                        rights.push(fd);
+                                    } else {
+                                        out_flags |= MsgFlags::CTRUNC;
+                                    }
                                 }
                             }
                         }
@@ -1671,9 +1681,6 @@ impl UnixTable {
                                 for (i, fd) in front.rights.drain(..).enumerate() {
                                     if i < limit.max_rights {
                                         rights.push(fd);
-                                        if let Some(u) = fd.unix_endpoint {
-                                            transferred_unix.push(u);
-                                        }
                                     } else if let Some(u) = fd.unix_endpoint {
                                         dropped_unix.push(u);
                                     } else {
@@ -1726,18 +1733,25 @@ impl UnixTable {
             }
         };
 
-        // Take the receiver's reference to each returned right under `gc_lock.read()`, with
-        // no `Slot` lock held.
-        if !output.rights.is_empty() {
+        if peek {
+            peeked_unix.extend(output.rights.iter().filter_map(|fd| fd.unix_endpoint));
+        } else if !output.rights.is_empty() {
+            // Take the receiver's reference to each received right under `gc_lock.read()`,
+            // with no `Slot` lock held. The message is gone, so a refused right is dropped
+            // as a truncated one is.
             let mut taken = Vec::with_capacity(output.rights.len());
             for fd in output.rights.drain(..) {
-                if take_right(fd, peek) {
-                    if peek && let Some(u) = fd.unix_endpoint {
-                        peeked_unix.push(u);
+                if take_right(fd, false) {
+                    if let Some(u) = fd.unix_endpoint {
+                        transferred_unix.push(u);
                     }
                     taken.push(fd);
                 } else {
                     output.flags |= MsgFlags::CTRUNC;
+                    match fd.unix_endpoint {
+                        Some(u) => dropped_unix.push(u),
+                        None => deferred.push_release_fd(fd),
+                    }
                 }
             }
             output.rights = taken;
