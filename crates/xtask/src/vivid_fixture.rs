@@ -68,6 +68,7 @@ struct VividArchSpec {
     kbuild_arch: &'static str,
     native_host_arch: &'static str,
     cross_compile_prefix: Option<&'static str>,
+    needs_libelf: bool,
     make_targets: &'static [&'static str],
     kernel_outputs: &'static [(&'static str, &'static str)],
     kernel_artifacts: &'static [&'static str],
@@ -82,6 +83,7 @@ const X86_64_SPEC: VividArchSpec = VividArchSpec {
     kbuild_arch: "x86_64",
     native_host_arch: "x86_64",
     cross_compile_prefix: None,
+    needs_libelf: true,
     make_targets: &["vmlinux", "bzImage"],
     kernel_outputs: &[
         ("vmlinux", "vmlinux"),
@@ -106,6 +108,7 @@ const ARM64_SPEC: VividArchSpec = VividArchSpec {
     kbuild_arch: "arm64",
     native_host_arch: "aarch64",
     cross_compile_prefix: Some("aarch64-linux-gnu-"),
+    needs_libelf: false,
     make_targets: &["Image"],
     kernel_outputs: &[
         ("arch/arm64/boot/Image", "Image"),
@@ -597,7 +600,7 @@ fn build_vivid(
 
     check_vivid_host(spec.arch, env::consts::OS, env::consts::ARCH)?;
     let cross_compile = spec.cross_compile(env::consts::ARCH);
-    let tools = check_host_tools(cross_compile)?;
+    let tools = check_host_tools(cross_compile, spec.needs_libelf)?;
 
     fs::create_dir_all(&out_dir)
         .map_err(|e| format!("failed to create {}: {e}", out_dir.display()))?;
@@ -692,17 +695,19 @@ fn remove_if_exists(path: &Path) -> Result<(), String> {
     }
 }
 
+#[derive(Debug)]
 struct HostTools {
     mke2fs: PathBuf,
     debugfs: PathBuf,
 }
 
-fn check_host_tools(cross_compile: Option<&str>) -> Result<HostTools, String> {
+fn check_host_tools(cross_compile: Option<&str>, needs_libelf: bool) -> Result<HostTools, String> {
     let path_dirs: Vec<PathBuf> = env::var_os("PATH")
         .map(|p| env::split_paths(&p).collect())
         .unwrap_or_default();
     check_host_tools_in(
         cross_compile,
+        needs_libelf,
         &path_dirs,
         &[Path::new("/usr/sbin"), Path::new("/sbin")],
         has_gelf_header,
@@ -711,6 +716,7 @@ fn check_host_tools(cross_compile: Option<&str>) -> Result<HostTools, String> {
 
 fn check_host_tools_in(
     cross_compile: Option<&str>,
+    needs_libelf: bool,
     path_dirs: &[PathBuf],
     sbin_dirs: &[&Path],
     check_gelf: fn(Option<&Path>) -> bool,
@@ -722,11 +728,11 @@ fn check_host_tools_in(
         missing.push("gcc".to_owned());
     }
     if let Some(prefix) = cross_compile {
-        let cross_gcc = format!("{prefix}gcc");
-        if find_executable_in(&cross_gcc, path_dirs, &[]).is_none() {
-            missing.push(format!(
-                "{cross_gcc} (arm64 cross-compiler, e.g. gcc-aarch64-linux-gnu)"
-            ));
+        for tool in ["gcc", "ld", "objcopy", "ar", "nm"] {
+            let name = format!("{prefix}{tool}");
+            if find_executable_in(&name, path_dirs, &[]).is_none() {
+                missing.push(format!("{name} (cross toolchain)"));
+            }
         }
     }
     for tool in ["make", "flex", "bison", "bc", "xz"] {
@@ -742,7 +748,7 @@ fn check_host_tools_in(
     if debugfs_path.is_none() {
         missing.push("debugfs".to_owned());
     }
-    if !check_gelf(gcc_path.as_deref()) {
+    if needs_libelf && !check_gelf(gcc_path.as_deref()) {
         missing.push("gelf.h (libelf-dev / elfutils-libelf-devel)".to_owned());
     }
 
@@ -1631,7 +1637,7 @@ not_a_config_line
     }
 
     #[test]
-    fn check_host_tools_names_cross_compiler_only_when_required_and_absent() {
+    fn check_host_tools_names_missing_cross_toolchain_host_gcc_and_libelf_only_when_needed() {
         let dir = unique_tmp_path(&env::temp_dir().join("xtask-vivid-tools"));
         let _guard = RemoveDirOnDrop(dir.clone());
         fs::create_dir_all(&dir).unwrap();
@@ -1650,26 +1656,46 @@ not_a_config_line
 
         let path_dirs = [dir.clone()];
 
-        // Native build (no cross prefix) succeeds without aarch64-linux-gnu-gcc.
-        assert!(check_host_tools_in(None, &path_dirs, &[], |_| true).is_ok());
-
-        // Cross build fails naming aarch64-linux-gnu-gcc when absent.
         let cross = ARM64_SPEC.cross_compile("x86_64");
-        let err = check_host_tools_in(cross, &path_dirs, &[], |_| true)
-            .err()
-            .expect("missing cross compiler should fail");
+        let cross_tools =
+            ["gcc", "ld", "objcopy", "ar", "nm"].map(|t| format!("aarch64-linux-gnu-{t}"));
+
+        assert!(check_host_tools_in(None, true, &path_dirs, &[], |_| true).is_ok());
+
+        let err = check_host_tools_in(cross, false, &path_dirs, &[], |_| true).unwrap_err();
         assert!(
-            err.contains("missing required host tools") && err.contains("aarch64-linux-gnu-gcc"),
+            err.contains("missing required host tools"),
             "unexpected error: {err}"
         );
+        for tool in &cross_tools {
+            assert!(err.contains(tool.as_str()), "{tool} not named: {err}");
+        }
         assert!(
             !err.contains("make") && !err.contains("mke2fs"),
             "present tools should not be listed as missing: {err}"
         );
 
-        // Once aarch64-linux-gnu-gcc is present on PATH, cross build check passes.
-        make_exec("aarch64-linux-gnu-gcc");
-        assert!(check_host_tools_in(cross, &path_dirs, &[], |_| true).is_ok());
+        for tool in &cross_tools[..4] {
+            make_exec(tool);
+        }
+        let err = check_host_tools_in(cross, false, &path_dirs, &[], |_| true).unwrap_err();
+        assert!(
+            err.contains("aarch64-linux-gnu-nm") && !err.contains("aarch64-linux-gnu-gcc"),
+            "unexpected error: {err}"
+        );
+        make_exec(&cross_tools[4]);
+        assert!(check_host_tools_in(cross, false, &path_dirs, &[], |_| true).is_ok());
+
+        let err = check_host_tools_in(cross, true, &path_dirs, &[], |_| false).unwrap_err();
+        assert!(err.contains("gelf.h"), "unexpected error: {err}");
+        assert!(check_host_tools_in(cross, false, &path_dirs, &[], |_| false).is_ok());
+
+        fs::remove_file(dir.join("gcc")).unwrap();
+        let err = check_host_tools_in(cross, false, &path_dirs, &[], |_| true).unwrap_err();
+        assert!(
+            err.ends_with(": gcc"),
+            "the host gcc stays required for a cross build: {err}"
+        );
     }
 
     #[test]
