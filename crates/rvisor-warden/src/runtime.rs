@@ -253,18 +253,7 @@ impl LiveSnapshotter {
         options: CaptureOptions,
         end: &mut dyn FnMut(&CommittedSnapshot) -> bool,
     ) -> Result<CommittedSnapshot, WardenError> {
-        self.0.snapshot_and_end(store, options, false, end)
-    }
-
-    pub(crate) fn snapshot_and_end_allowing_gpu_fds(
-        &self,
-        store: &Arc<dyn BlobStore>,
-        options: CaptureOptions,
-        allow_gpu_dev_fds: bool,
-        end: &mut dyn FnMut(&CommittedSnapshot) -> bool,
-    ) -> Result<CommittedSnapshot, WardenError> {
-        self.0
-            .snapshot_and_end(store, options, allow_gpu_dev_fds, end)
+        self.0.snapshot_and_end(store, options, end)
     }
 }
 
@@ -2108,8 +2097,7 @@ impl RunningSandbox {
         options: CaptureOptions,
         end: &mut dyn FnMut(&CommittedSnapshot) -> bool,
     ) -> Result<CommittedSnapshot, WardenError> {
-        self.live_snapshot
-            .snapshot_and_end(store, options, false, end)
+        self.live_snapshot.snapshot_and_end(store, options, end)
     }
 
     /// Cloneable [`Self::snapshot_live`] handle that can run on another thread.

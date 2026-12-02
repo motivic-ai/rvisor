@@ -114,7 +114,6 @@ pub(crate) trait LiveSnapshotOps: Send + Sync {
         &self,
         store: &Arc<dyn BlobStore>,
         options: CaptureOptions,
-        allow_gpu_dev_fds: bool,
         end: &mut dyn FnMut(&CommittedSnapshot) -> bool,
     ) -> Result<CommittedSnapshot, WardenError>;
 
@@ -164,7 +163,6 @@ impl<P: Platform + 'static> LiveSnapshotState<P> {
         &self,
         store: &Arc<dyn BlobStore>,
         mut options: CaptureOptions,
-        allow_gpu_dev_fds: bool,
         end: Option<&mut dyn FnMut(&CommittedSnapshot) -> bool>,
     ) -> Result<CommittedSnapshot, WardenError> {
         options.parts.validate()?;
@@ -254,8 +252,7 @@ impl<P: Platform + 'static> LiveSnapshotState<P> {
                 &lineage_guard,
                 kick,
                 || {
-                    self.fs_guard
-                        .check_for_parts_with_gpu_fds(capture_parts, allow_gpu_dev_fds)?;
+                    self.fs_guard.check_for_parts(capture_parts)?;
                     let alive = self.tasks.alive_tasks();
                     if alive.is_empty() {
                         stw_err = Some(WardenError::SandboxExited);
@@ -431,7 +428,7 @@ impl<P: Platform + 'static> LiveSnapshotState<P> {
                         &fs_contexts,
                         &fd_table_refs,
                         &live_tgids,
-                        allow_gpu_dev_fds,
+                        false,
                     )?
                 {
                     if let Some(root_blob) = image_root {
@@ -539,17 +536,16 @@ impl<P: Platform + 'static> LiveSnapshotOps for LiveSnapshotState<P> {
         store: &Arc<dyn BlobStore>,
         options: CaptureOptions,
     ) -> Result<CommittedSnapshot, WardenError> {
-        self.capture(store, options, false, None)
+        self.capture(store, options, None)
     }
 
     fn snapshot_and_end(
         &self,
         store: &Arc<dyn BlobStore>,
         options: CaptureOptions,
-        allow_gpu_dev_fds: bool,
         end: &mut dyn FnMut(&CommittedSnapshot) -> bool,
     ) -> Result<CommittedSnapshot, WardenError> {
-        self.capture(store, options, allow_gpu_dev_fds, Some(end))
+        self.capture(store, options, Some(end))
     }
 
     fn backing_stats(&self) -> BackingStatsSnapshot {
@@ -877,7 +873,7 @@ mod tests {
             );
 
             let err_end = state
-                .snapshot_and_end(&store, opts, false, &mut |_| true)
+                .snapshot_and_end(&store, opts, &mut |_| true)
                 .expect_err("snapshot_and_end after task exit must return SandboxExited");
             assert!(
                 matches!(err_end, WardenError::SandboxExited),

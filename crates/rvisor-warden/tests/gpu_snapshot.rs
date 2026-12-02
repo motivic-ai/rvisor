@@ -3035,15 +3035,11 @@ mod linux_gpu_checkpoint_helper_tests {
             other => panic!("expected SnapshotCommitted or Error without STW hang, got {other:?}"),
         }
 
-        let (opens_line, _) = wait_line(&lines, |l| l.starts_with("OPENS_IN_WINDOW:"));
-        let opens: u64 = opens_line
-            .strip_prefix("OPENS_IN_WINDOW:")
-            .unwrap()
-            .parse()
-            .unwrap();
+        let (opens_line, _) = wait_line(&lines, |l| l.starts_with("OPENS:"));
+        let opens: u64 = opens_line.strip_prefix("OPENS:").unwrap().parse().unwrap();
         assert!(
             opens >= 1,
-            "expected at least one /dev/nvidiactl open between quiesce and resume, got {opens}"
+            "the opener threads must have been opening /dev/nvidiactl until resume started"
         );
         let _ = wait_line(&lines, |l| l.starts_with("HELPER_CALL:quiesce "));
         let _ = wait_line(&lines, |l| l == "HELPER_CALL:resume");

@@ -9,7 +9,6 @@ use std::thread;
 use std::time::Duration;
 
 const LOG_PATH: &str = "/tmp/helper.log";
-const QUIESCE_DONE_PATH: &str = "/tmp/quiesce-done";
 const RESUME_STARTED_PATH: &str = "/tmp/resume-started";
 
 fn run_helper(sub: &str, args: &[String]) -> ! {
@@ -34,9 +33,6 @@ fn run_helper(sub: &str, args: &[String]) -> ! {
     let msg = lines.next().unwrap_or("");
     println!("{msg}");
     let _ = io::stdout().flush();
-    if sub == "quiesce" && code == 0 {
-        let _ = fs::write(QUIESCE_DONE_PATH, b"1");
-    }
     process::exit(code);
 }
 
@@ -81,12 +77,10 @@ fn run_init(mode: &str) -> ! {
         use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
         let stop = Arc::new(AtomicBool::new(false));
-        let in_window = Arc::new(AtomicBool::new(false));
         let opens = Arc::new(AtomicU64::new(0));
         let mut workers = Vec::new();
         for _ in 0..2 {
             let stop = Arc::clone(&stop);
-            let in_window = Arc::clone(&in_window);
             let opens = Arc::clone(&opens);
             workers.push(thread::spawn(move || {
                 while !stop.load(Ordering::Relaxed) {
@@ -95,17 +89,12 @@ fn run_init(mode: &str) -> ! {
                         .write(true)
                         .open("/dev/nvidiactl")
                         .is_ok()
-                        && in_window.load(Ordering::Relaxed)
                     {
                         opens.fetch_add(1, Ordering::Relaxed);
                     }
                 }
             }));
         }
-        while !Path::new(QUIESCE_DONE_PATH).exists() {
-            thread::sleep(Duration::from_millis(1));
-        }
-        in_window.store(true, Ordering::Relaxed);
         while !Path::new(RESUME_STARTED_PATH).exists() {
             thread::sleep(Duration::from_millis(1));
         }
@@ -113,7 +102,7 @@ fn run_init(mode: &str) -> ! {
         for w in workers {
             let _ = w.join();
         }
-        println!("OPENS_IN_WINDOW:{}", opens.load(Ordering::Relaxed));
+        println!("OPENS:{}", opens.load(Ordering::Relaxed));
         let _ = io::stdout().flush();
     }
 

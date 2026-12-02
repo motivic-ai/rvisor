@@ -1086,7 +1086,8 @@ pub(crate) fn run_gpu_checkpoint_resume(
 /// - Returns `Ok(None)` for a non-GPU sandbox restoring a non-GPU manifest.
 /// - Fails closed with [`WardenError::Gpu`] on any GPU/non-GPU mismatch, missing
 ///   `SnapshotParts::MEMORY`/`GPU`, tampered `GpuSnapshotMeta` or `"RVGE"` extent
-///   tree, DXG target, or hardware/PCI/driver/count mismatch.
+///   tree, or DXG target, and with [`WardenError::GpuHardwareMismatch`] when the
+///   target's PCI id, driver version, slice profile or GPU count differs.
 /// - Returns `Ok(Some((image, remapping)))` when a GPU manifest is valid and
 ///   compatible with `target_gpus`.
 pub fn validate_gpu_manifest_for_restore(

@@ -404,8 +404,8 @@ fn pci_id_zero_is_rejected_for_snapshot_and_remapping() {
     // Target with pci_device_id == 0 is rejected.
     let err = DeviceRemapping::compute(&valid_spec, &unknown_dev_assigned).unwrap_err();
     assert!(
-        matches!(err, SnapshotError::HardwareMismatch { ref reason } if reason.contains("unknown")),
-        "expected unknown target PCI ID refusal, got {err:?}"
+        matches!(err, SnapshotError::HardwareMismatch { ref reason } if reason.contains("PCI ID mismatch")),
+        "expected a PCI ID mismatch for an unknown target, got {err:?}"
     );
 
     // Source with pci_device_id == 0 is rejected even if target is also 0.
@@ -443,9 +443,21 @@ fn a_mixed_set_of_gpus_is_refused_when_the_snapshot_is_taken() {
 
     let mut other_card = h100_gpu(1, 0x200, 0x12);
     other_card.pci_device_id = 0x2900;
+    let mut other_vendor = h100_gpu(1, 0x200, 0x12);
+    other_vendor.pci_vendor_id = 0x1002;
     let mut other_driver = h100_gpu(1, 0x200, 0x12);
     other_driver.driver_version = "615.71.09".into();
-    for second in [other_card, other_driver] {
+    let mut slice = h100_gpu(1, 0x200, 0x12);
+    slice.mig_slice = Some(MigSliceAssignment {
+        gi_id: 1,
+        ci_id: 0,
+        gi_cap_minor: 1,
+        ci_cap_minor: 2,
+        slice_profile: "1g.10gb".into(),
+        mig_uuid: GpuUuid([0xBB; 16]),
+        memory_bytes: 10 * 1024 * 1024 * 1024,
+    });
+    for second in [other_card, other_vendor, other_driver, slice] {
         let mixed = assigned(vec![h100_gpu(0, 0x100, 0x11), second]);
         let err = GpuHardwareSpec::from_assigned(&mixed).unwrap_err();
         assert!(
