@@ -375,7 +375,8 @@ impl<A: MachineArch + ?Sized> Machine<A> {
     ///
     /// May be called while vCPUs are inside [`VcpuFd::run`]. When `run` returns
     /// [`VmExit::DirtyRingFull`], the monitor calls `take_dirty` and runs the
-    /// vCPU again.
+    /// vCPU again. What `flush_to_guest_ram` writes is reported only by a
+    /// `take_dirty` made after it, so the last pass calls this after the flush.
     ///
     /// Returns [`PlatformError::InvalidArgument`] when tracking is off or in
     /// the failed state. If resetting the dirty rings or reading a backup dirty
