@@ -19,7 +19,12 @@ fn serve_channel(
     let file = if kind.is_socket() {
         File::from(OwnedFd::from(UnixStream::connect(path)?))
     } else if kind.is_char_device() {
-        OpenOptions::new().read(true).write(true).open(path)?
+        // The path can change between the check and the open: serve only what was opened.
+        let file = OpenOptions::new().read(true).write(true).open(path)?;
+        if !file.metadata()?.file_type().is_char_device() {
+            return Err("not a character device or a socket".into());
+        }
+        file
     } else {
         return Err("not a character device or a socket".into());
     };

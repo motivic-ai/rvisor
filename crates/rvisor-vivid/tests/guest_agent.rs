@@ -96,13 +96,17 @@ fn guest_agent_serves_on_the_second_console() {
         }
         result => result.expect("read fixture MANIFEST"),
     };
-    assert!(
-        manifest
-            .lines()
-            .any(|line| line.starts_with("rootfs.ext4_sha256=")),
-        "{} is not a Vivid fixture manifest",
-        fixture.join("MANIFEST").display()
-    );
+    for artifact in ["vmlinux", "rootfs.ext4"] {
+        let key = format!("{artifact}_sha256=");
+        assert!(
+            fixture.join(artifact).is_file()
+                && manifest
+                    .lines()
+                    .any(|line| line.strip_prefix(&key).is_some_and(|d| d.len() == 64)),
+            "{} is not a Vivid fixture with {artifact}",
+            fixture.display()
+        );
+    }
     if !manifest
         .lines()
         .any(|line| line.starts_with("vivid_agent_sha256="))
