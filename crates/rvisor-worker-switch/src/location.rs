@@ -297,6 +297,14 @@ pub trait LocationLookup: Send + Sync {
             None => LocationAnswer::Absent,
         }
     }
+
+    /// As [`Self::lookup_or_pending`], on behalf of `requester` (the local sandbox whose frame
+    /// or DNS query needs the answer). A directory may bound what one requester can have
+    /// outstanding.
+    fn lookup_or_pending_for(&self, job_id: JobId, requester: JobId) -> LocationAnswer {
+        let _ = requester;
+        self.lookup_or_pending(job_id)
+    }
 }
 
 /// Thread-safe in-memory mock of the placement lookup directory.
