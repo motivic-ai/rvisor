@@ -19,7 +19,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rvisor_protocol::{
     BlobClass, BlobId, BlobTag, HashAlgorithm, JobId, LeaderTerm, PlacementEpoch,
@@ -32,7 +32,8 @@ use rvisor_warden_volume::{
     LocalLockTable, LockKind, LockResult, MountConfig, OpenFlags, ROOT_INODE, RecallNotice,
     RecallOutcome, RecallReason, RingVolumePeer, RingVolumeTransport, SessionId,
     SharedMmapRecallPolicy, SharedVolumeMount, VolumeClientError, VolumeFsyncMode, VolumeId,
-    VolumeMountSnapshot, VolumeRequest, VolumeRequestEnvelope, VolumeResponse, VolumeTransport,
+    VolumeMountSnapshot, VolumeRequest, VolumeRequestEnvelope, VolumeResponse, VolumeSession,
+    VolumeTransport,
     wire_code,
 };
 
@@ -344,6 +345,15 @@ impl MockVolumeServer {
     fn bump_leader_term(&self) {
         let mut st = self.state.lock().unwrap();
         st.leader_term = LeaderTerm(st.leader_term.0 + 1);
+    }
+
+    fn active_session_id(&self, job_id: JobId) -> Option<SessionId> {
+        self.state
+            .lock()
+            .unwrap()
+            .active_job_epoch
+            .get(&job_id)
+            .map(|&(_, sid)| sid)
     }
 
     fn force_revoke_file_lease(&self, inode: InodeId, job_id: JobId) {
@@ -9883,4 +9893,350 @@ fn acquire_blob_io_or_not_leader_after_apply_records_possible_orphan() {
         assert_eq!(mount_a.debug_possible_orphan_count(), 0);
         assert!(!mount_a.may_hold_any_lease());
     }
+}
+
+struct ReopenGateState {
+    /// Number of non-OpenSession requests to hold until `fail_gate_target` arrive, then fail all.
+    fail_gate_target: usize,
+    fail_gate_arrived: usize,
+    /// If true, pause the next `OpenSession` AFTER server execution until `release_open` is set.
+    pause_next_open: bool,
+    open_paused_count: usize,
+    release_open: bool,
+    open_calls: usize,
+    open_in_flight: usize,
+    open_max_concurrent: usize,
+}
+
+struct ReopenGateTransport {
+    srv: Arc<MockVolumeServer>,
+    state: Mutex<ReopenGateState>,
+    cv: std::sync::Condvar,
+}
+
+impl ReopenGateTransport {
+    fn new(srv: Arc<MockVolumeServer>) -> Arc<Self> {
+        Arc::new(Self {
+            srv,
+            state: Mutex::new(ReopenGateState {
+                fail_gate_target: 0,
+                fail_gate_arrived: 0,
+                pause_next_open: false,
+                open_paused_count: 0,
+                release_open: false,
+                open_calls: 0,
+                open_in_flight: 0,
+                open_max_concurrent: 0,
+            }),
+            cv: std::sync::Condvar::new(),
+        })
+    }
+
+    fn wait_cond(
+        &self,
+        timeout: Duration,
+        label: &str,
+        mut pred: impl FnMut(&ReopenGateState) -> bool,
+    ) {
+        let deadline = Instant::now() + timeout;
+        let mut st = self.state.lock().unwrap();
+        while !pred(&st) {
+            let now = Instant::now();
+            assert!(now < deadline, "timed out waiting for {label}");
+            let (guard, _) = self.cv.wait_timeout(st, deadline - now).unwrap();
+            st = guard;
+        }
+    }
+}
+
+impl VolumeTransport for ReopenGateTransport {
+    fn send_request(
+        &self,
+        env: VolumeRequestEnvelope,
+    ) -> Result<VolumeResponse, VolumeClientError> {
+        if matches!(env.request, VolumeRequest::OpenSession { .. }) {
+            let should_pause = {
+                let mut st = self.state.lock().unwrap();
+                st.open_calls += 1;
+                st.open_in_flight += 1;
+                if st.open_in_flight > st.open_max_concurrent {
+                    st.open_max_concurrent = st.open_in_flight;
+                }
+                let p = st.pause_next_open;
+                if p {
+                    st.pause_next_open = false;
+                }
+                self.cv.notify_all();
+                p
+            };
+
+            let res = self.srv.handle_envelope(env);
+
+            if should_pause {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                let mut st = self.state.lock().unwrap();
+                st.open_paused_count += 1;
+                self.cv.notify_all();
+                while !st.release_open {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        st.open_in_flight -= 1;
+                        self.cv.notify_all();
+                        panic!("timed out waiting for test to release paused OpenSession");
+                    }
+                    let (guard, _) = self.cv.wait_timeout(st, deadline - now).unwrap();
+                    st = guard;
+                }
+                st.open_in_flight -= 1;
+                self.cv.notify_all();
+            } else {
+                let mut st = self.state.lock().unwrap();
+                st.open_in_flight -= 1;
+                self.cv.notify_all();
+            }
+            return res;
+        }
+
+        // Non-OpenSession request: coordinate simultaneous disconnect failure if armed.
+        let fail_now = {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut st = self.state.lock().unwrap();
+            if st.fail_gate_target > 0 && st.fail_gate_arrived < st.fail_gate_target {
+                st.fail_gate_arrived += 1;
+                self.cv.notify_all();
+                while st.fail_gate_arrived < st.fail_gate_target {
+                    let now = Instant::now();
+                    assert!(
+                        now < deadline,
+                        "timed out waiting for peer thread at fail_gate"
+                    );
+                    let (guard, _) = self.cv.wait_timeout(st, deadline - now).unwrap();
+                    st = guard;
+                }
+                true
+            } else {
+                false
+            }
+        };
+        if fail_now {
+            return Err(VolumeClientError::Disconnected(
+                "synchronized disconnect on old session".into(),
+            ));
+        }
+
+        self.srv.handle_envelope(env)
+    }
+}
+
+fn join_with_timeout<T: Send + 'static>(
+    handle: thread::JoinHandle<T>,
+    timeout: Duration,
+    label: &str,
+) -> T {
+    let deadline = Instant::now() + timeout;
+    while !handle.is_finished() {
+        assert!(Instant::now() < deadline, "timed out joining {label}");
+        thread::sleep(Duration::from_millis(2));
+    }
+    handle.join().unwrap_or_else(|_| panic!("{label} panicked"))
+}
+
+#[test]
+fn concurrent_reopen_if_unchanged_sends_single_open_session_and_stores_current_id() {
+    let srv = MockVolumeServer::new(340);
+    let transport = ReopenGateTransport::new(Arc::clone(&srv));
+    let job = JobId::new(0, 40);
+
+    let (session, _) =
+        VolumeSession::open(340, job, PlacementEpoch(1), Vec::new(), Arc::clone(&transport))
+            .unwrap();
+    let session = Arc::new(session);
+    let initial_sid = session.info().session_id;
+    assert_eq!(srv.active_session_id(job), Some(initial_sid));
+
+    // Arm gate so both worker threads fail on `initial_sid` simultaneously, and pause the
+    // first OpenSession after server execution so the second thread reaches reopen_lock
+    // while the first OpenSession is in flight.
+    {
+        let mut st = transport.state.lock().unwrap();
+        st.fail_gate_target = 2;
+        st.fail_gate_arrived = 0;
+        st.pause_next_open = true;
+        st.release_open = false;
+        st.open_calls = 0;
+        st.open_max_concurrent = 0;
+    }
+
+    let s1 = Arc::clone(&session);
+    let t1 = thread::spawn(move || s1.call(VolumeRequest::Getattr { inode: ROOT_INODE }));
+    let s2 = Arc::clone(&session);
+    let t2 = thread::spawn(move || s2.call(VolumeRequest::Getattr { inode: ROOT_INODE }));
+
+    // Wait until the winning thread's OpenSession has executed on the mock and paused.
+    transport.wait_cond(Duration::from_secs(5), "first reopen paused", |st| {
+        st.open_paused_count == 1
+    });
+    // Give the losing thread time to reach `reopen_if_unchanged` and block on `reopen_lock`.
+    thread::sleep(Duration::from_millis(50));
+    {
+        let mut st = transport.state.lock().unwrap();
+        assert_eq!(
+            st.open_calls, 1,
+            "second thread must wait on reopen_lock and not send a concurrent OpenSession"
+        );
+        assert_eq!(st.open_max_concurrent, 1);
+        st.release_open = true;
+        transport.cv.notify_all();
+    }
+
+    let r1 = join_with_timeout(t1, Duration::from_secs(5), "worker t1").unwrap();
+    let r2 = join_with_timeout(t2, Duration::from_secs(5), "worker t2").unwrap();
+    assert!(matches!(r1, VolumeResponse::Getattr { .. }));
+    assert!(matches!(r2, VolumeResponse::Getattr { .. }));
+
+    let st = transport.state.lock().unwrap();
+    assert_eq!(
+        st.open_calls, 1,
+        "exactly one OpenSession must be sent when two threads fail on the same session"
+    );
+    assert_eq!(st.open_max_concurrent, 1);
+    drop(st);
+
+    let stored_sid = session.info().session_id;
+    assert_ne!(stored_sid, initial_sid);
+    assert_eq!(
+        Some(stored_sid),
+        srv.active_session_id(job),
+        "stored session_id must match the service's current active session"
+    );
+
+    // Subsequent call succeeds without another OpenSession.
+    assert!(matches!(
+        session
+            .call(VolumeRequest::Getattr { inode: ROOT_INODE })
+            .unwrap(),
+        VolumeResponse::Getattr { .. }
+    ));
+    assert_eq!(transport.state.lock().unwrap().open_calls, 1);
+}
+
+#[test]
+fn reconnect_racing_reopen_serializes_open_session_and_stores_servers_current_id() {
+    let srv = MockVolumeServer::new(341);
+    let transport = ReopenGateTransport::new(Arc::clone(&srv));
+    let job = JobId::new(0, 41);
+
+    let (session, _) =
+        VolumeSession::open(341, job, PlacementEpoch(1), Vec::new(), Arc::clone(&transport))
+            .unwrap();
+    let session = Arc::new(session);
+    let sid1 = session.info().session_id;
+
+    // Ordering A: `reconnect(PlacementEpoch(2))` holds `reopen_lock` while a failing `call`
+    // enters `reopen_if_unchanged(sid1)`. Only ONE OpenSession (from reconnect) must be sent.
+    {
+        let mut st = transport.state.lock().unwrap();
+        st.fail_gate_target = 1;
+        st.fail_gate_arrived = 0;
+        st.pause_next_open = true;
+        st.open_paused_count = 0;
+        st.release_open = false;
+        st.open_calls = 0;
+        st.open_max_concurrent = 0;
+    }
+
+    let s_rec = Arc::clone(&session);
+    let t_rec = thread::spawn(move || s_rec.reconnect(PlacementEpoch(2)));
+    transport.wait_cond(Duration::from_secs(5), "reconnect OpenSession paused", |st| {
+        st.open_paused_count == 1
+    });
+
+    // Launch a call that fails on `sid1` while `reconnect` is still inside `OpenSession`.
+    let s_call = Arc::clone(&session);
+    let t_call = thread::spawn(move || s_call.call(VolumeRequest::Getattr { inode: ROOT_INODE }));
+    transport.wait_cond(Duration::from_secs(5), "call failed on sid1", |st| {
+        st.fail_gate_arrived == 1
+    });
+    thread::sleep(Duration::from_millis(50));
+    {
+        let mut st = transport.state.lock().unwrap();
+        assert_eq!(
+            st.open_calls, 1,
+            "reopen_if_unchanged must wait on reopen_lock while reconnect is opening"
+        );
+        st.release_open = true;
+        transport.cv.notify_all();
+    }
+
+    let rec_out = join_with_timeout(t_rec, Duration::from_secs(5), "reconnect A").unwrap();
+    let call_out = join_with_timeout(t_call, Duration::from_secs(5), "call A").unwrap();
+    assert!(matches!(call_out, VolumeResponse::Getattr { .. }));
+    assert_ne!(rec_out.session_id, sid1);
+    assert_eq!(session.info().session_id, rec_out.session_id);
+    assert_eq!(session.info().placement_epoch, PlacementEpoch(2));
+    assert_eq!(srv.active_session_id(job), Some(rec_out.session_id));
+    {
+        let st = transport.state.lock().unwrap();
+        assert_eq!(
+            st.open_calls, 1,
+            "after reconnect stores the new session id, waiting reopen_if_unchanged must not open again"
+        );
+        assert_eq!(st.open_max_concurrent, 1);
+    }
+
+    // Ordering B: `reopen_if_unchanged` acquires `reopen_lock` first and pauses AFTER the server
+    // allocates S3 (evicting S2), while `reconnect(PlacementEpoch(2))` races it.
+    // Without `reopen_lock`, reconnect could allocate S4 (evicting S3), store S4, and then
+    // `reopen_if_unchanged` would overwrite `st.session_id` with the evicted S3!
+    {
+        let mut st = transport.state.lock().unwrap();
+        st.fail_gate_target = 1;
+        st.fail_gate_arrived = 0;
+        st.pause_next_open = true;
+        st.open_paused_count = 0;
+        st.release_open = false;
+        st.open_calls = 0;
+        st.open_max_concurrent = 0;
+    }
+
+    let s_call2 = Arc::clone(&session);
+    let t_call2 = thread::spawn(move || s_call2.call(VolumeRequest::Getattr { inode: ROOT_INODE }));
+    transport.wait_cond(Duration::from_secs(5), "reopen OpenSession paused", |st| {
+        st.open_paused_count == 1
+    });
+
+    let s_rec2 = Arc::clone(&session);
+    let t_rec2 = thread::spawn(move || s_rec2.reconnect(PlacementEpoch(2)));
+    thread::sleep(Duration::from_millis(50));
+    {
+        let mut st = transport.state.lock().unwrap();
+        assert_eq!(
+            st.open_calls, 1,
+            "reconnect must block on reopen_lock until in-flight reopen finishes storing its session id"
+        );
+        assert_eq!(st.open_max_concurrent, 1);
+        st.release_open = true;
+        transport.cv.notify_all();
+    }
+
+    let rec_out2 = join_with_timeout(t_rec2, Duration::from_secs(5), "reconnect B").unwrap();
+    let call_out2 = join_with_timeout(t_call2, Duration::from_secs(5), "call B").unwrap();
+    assert!(matches!(call_out2, VolumeResponse::Getattr { .. }));
+    assert_eq!(
+        session.info().session_id,
+        srv.active_session_id(job).unwrap(),
+        "stored session_id must match the service's current active session (never an evicted id)"
+    );
+    assert_eq!(session.info().session_id, rec_out2.session_id);
+    assert_eq!(transport.state.lock().unwrap().open_max_concurrent, 1);
+
+    // Subsequent call must succeed immediately with zero extra OpenSession RPCs.
+    let opens_before = transport.state.lock().unwrap().open_calls;
+    assert!(matches!(
+        session
+            .call(VolumeRequest::Getattr { inode: ROOT_INODE })
+            .unwrap(),
+        VolumeResponse::Getattr { .. }
+    ));
+    assert_eq!(transport.state.lock().unwrap().open_calls, opens_before);
 }

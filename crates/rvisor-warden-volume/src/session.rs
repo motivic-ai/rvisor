@@ -105,7 +105,11 @@ struct SessionState {
 
 /// Stateful, idempotent client session over a [`VolumeTransport`].
 ///
-/// Never holds any internal lock across [`VolumeTransport::send_request`] calls.
+/// `state` is never held across [`VolumeTransport::send_request`] calls. `reopen_lock` is held
+/// across at most one `OpenSession` RPC in `reopen_if_unchanged` and the open-and-store phase of
+/// `reconnect_with_acquire_outcomes` so concurrent callers cannot race `OpenSession` and store a
+/// superseded session id; no other mount or session lock is ever held across `reopen_lock`, and
+/// nothing holding `state` ever acquires `reopen_lock`.
 pub struct VolumeSession<T: VolumeTransport> {
     volume_id: VolumeId,
     job_id: JobId,
@@ -113,6 +117,7 @@ pub struct VolumeSession<T: VolumeTransport> {
     transport: T,
     next_seq: AtomicU64,
     max_reconnect_retries: usize,
+    reopen_lock: Mutex<()>,
     state: Mutex<SessionState>,
 }
 
@@ -216,6 +221,7 @@ impl<T: VolumeTransport> VolumeSession<T> {
             transport,
             next_seq: AtomicU64::new(start_seq),
             max_reconnect_retries,
+            reopen_lock: Mutex::new(()),
             state: Mutex::new(SessionState {
                 placement_epoch,
                 session_id,
@@ -473,6 +479,7 @@ impl<T: VolumeTransport> VolumeSession<T> {
     /// Re-open a session at the current placement epoch if another thread has not already
     /// moved past `failed_session_id`.
     fn reopen_if_unchanged(&self, failed_session_id: SessionId) -> Result<(), VolumeClientError> {
+        let _reopen_guard = self.reopen_lock.lock().unwrap_or_else(|e| e.into_inner());
         let (placement_epoch, held_leases) = {
             let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if st.session_id != failed_session_id {
@@ -507,10 +514,8 @@ impl<T: VolumeTransport> VolumeSession<T> {
         };
 
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if st.session_id == failed_session_id || st.placement_epoch == placement_epoch {
-            st.session_id = new_session_id;
-            st.leader_term = new_leader_term;
-        }
+        st.session_id = new_session_id;
+        st.leader_term = new_leader_term;
         for revoked in revoked_leases {
             let key = LeaseKey::from_held(revoked);
             if st.held_leases.get(&key) == Some(&revoked) {
@@ -540,54 +545,63 @@ impl<T: VolumeTransport> VolumeSession<T> {
         new_epoch: PlacementEpoch,
         mut on_possible_orphan: impl FnMut(ReplayedAcquireTarget),
     ) -> Result<(ReconnectOutcome, Vec<ReplayedAcquireTarget>), VolumeClientError> {
-        let held_leases = {
-            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if new_epoch < st.placement_epoch {
-                return Err(VolumeClientError::StalePlacementEpoch {
-                    current: st.placement_epoch,
-                    offered: new_epoch,
-                });
-            }
-            st.held_leases.values().copied().collect::<Vec<_>>()
-        };
-
-        let resp = self.transport.send_request(VolumeRequestEnvelope {
-            session_id: 0,
-            seq: 0,
-            request: VolumeRequest::OpenSession {
-                volume_id: self.volume_id,
-                tenant_id: 0,
-                job_id: self.job_id,
-                placement_epoch: new_epoch,
-                client_instance: self.client_instance,
-                held_leases,
-            },
-        })?;
-
-        let (new_session_id, new_leader_term, revoked_leases) = match resp {
-            VolumeResponse::SessionOpened {
-                session_id,
-                leader_term,
-                revoked_leases,
-            } => (session_id, leader_term, revoked_leases),
-            _ => return Err(VolumeClientError::UnexpectedResponse("SessionOpened")),
-        };
-
-        let pending_to_replay: Vec<(u64, VolumeRequest)> = {
-            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            st.placement_epoch = new_epoch;
-            st.session_id = new_session_id;
-            st.leader_term = new_leader_term;
-            for revoked in &revoked_leases {
-                let key = LeaseKey::from_held(*revoked);
-                if st.held_leases.get(&key) == Some(revoked) {
-                    st.held_leases.remove(&key);
+        let (new_session_id, new_leader_term, revoked_leases, pending_to_replay) = {
+            let _reopen_guard = self.reopen_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let held_leases = {
+                let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                if new_epoch < st.placement_epoch {
+                    return Err(VolumeClientError::StalePlacementEpoch {
+                        current: st.placement_epoch,
+                        offered: new_epoch,
+                    });
                 }
-            }
-            st.pending_unacked
-                .iter()
-                .map(|(&seq, req)| (seq, req.clone()))
-                .collect()
+                st.held_leases.values().copied().collect::<Vec<_>>()
+            };
+
+            let resp = self.transport.send_request(VolumeRequestEnvelope {
+                session_id: 0,
+                seq: 0,
+                request: VolumeRequest::OpenSession {
+                    volume_id: self.volume_id,
+                    tenant_id: 0,
+                    job_id: self.job_id,
+                    placement_epoch: new_epoch,
+                    client_instance: self.client_instance,
+                    held_leases,
+                },
+            })?;
+
+            let (new_session_id, new_leader_term, revoked_leases) = match resp {
+                VolumeResponse::SessionOpened {
+                    session_id,
+                    leader_term,
+                    revoked_leases,
+                } => (session_id, leader_term, revoked_leases),
+                _ => return Err(VolumeClientError::UnexpectedResponse("SessionOpened")),
+            };
+
+            let pending_to_replay: Vec<(u64, VolumeRequest)> = {
+                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                st.placement_epoch = new_epoch;
+                st.session_id = new_session_id;
+                st.leader_term = new_leader_term;
+                for revoked in &revoked_leases {
+                    let key = LeaseKey::from_held(*revoked);
+                    if st.held_leases.get(&key) == Some(revoked) {
+                        st.held_leases.remove(&key);
+                    }
+                }
+                st.pending_unacked
+                    .iter()
+                    .map(|(&seq, req)| (seq, req.clone()))
+                    .collect()
+            };
+            (
+                new_session_id,
+                new_leader_term,
+                revoked_leases,
+                pending_to_replay,
+            )
         };
 
         // Replay unacknowledged calls in ascending sequence order with their exact original `seq`.
