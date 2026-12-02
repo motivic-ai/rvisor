@@ -27,7 +27,7 @@ include!(concat!(
 ));
 
 /// Bump whenever this builder's layout, init script, or build recipe changes.
-pub(crate) const VIVID_BUILDER_VERSION: &str = "2";
+pub(crate) const VIVID_BUILDER_VERSION: &str = "3";
 
 /// Pinned Linux 6.1 LTS release from kernel.org (`cdn.kernel.org/pub/linux/kernel/v6.x/`).
 pub(crate) const VIVID_KERNEL_VERSION: &str = "6.1.193";
