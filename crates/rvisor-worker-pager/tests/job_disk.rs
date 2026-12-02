@@ -778,3 +778,73 @@ fn job_disk_drop_removes_file_unless_keep_called() {
         .unwrap();
     assert_eq!(&got, b"preserved");
 }
+
+// ---------------------------------------------------------------------------
+// 7. JobDisk::create refuses an existing path without removing or modifying it
+// ---------------------------------------------------------------------------
+
+#[test]
+fn job_disk_create_existing_path_returns_already_exists_and_preserves_file() {
+    let tmp = TempDir::new("create-existing");
+    let store = LocalDirStore::open(tmp.path().join("store")).expect("open store");
+    let base_path = tmp.path().join("base.img");
+    let base_f = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(&base_path)
+        .unwrap();
+    base_f.set_len(16 * 1024).unwrap();
+    let (tree, _) = write_disk_tree(&store, &base_f, DiskTreeWriteOptions::default()).unwrap();
+
+    let existing_path = tmp.path().join("existing.img");
+    let sentinel = non_zero_pattern(16 * 1024, 55);
+    fs::write(&existing_path, &sentinel).unwrap();
+
+    let err = JobDisk::create(&base_f, tree, &existing_path)
+        .expect_err("JobDisk::create on an existing path must fail");
+    assert!(
+        matches!(err, PagerError::Io(ref io_err) if io_err.kind() == ErrorKind::AlreadyExists),
+        "expected AlreadyExists, got {err:?}"
+    );
+    assert!(
+        existing_path.exists(),
+        "JobDisk::create must not unlink a pre-existing file on AlreadyExists"
+    );
+    assert_eq!(
+        fs::read(&existing_path).unwrap(),
+        sentinel,
+        "pre-existing file bytes must remain intact"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 8. Materialised base files are marked read-only (0o444)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn job_disk_materialized_base_is_read_only() {
+    let tmp = TempDir::new("readonly-base");
+    let store = LocalDirStore::open(tmp.path().join("store")).expect("open store");
+    let src_path = tmp.path().join("src.img");
+    let src_f = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(&src_path)
+        .unwrap();
+    src_f.write_all_at(&non_zero_pattern(8192, 19), 0).unwrap();
+    let (tree, _) = write_disk_tree(&store, &src_f, DiskTreeWriteOptions::default()).unwrap();
+
+    let mut src = LocalDirRangeSource::new(&store);
+    let mat_path = tmp.path().join("mat.img");
+    materialize(&tree, &mut src, &mat_path).expect("materialize");
+    assert_eq!(fs::metadata(&mat_path).unwrap().mode() & 0o777, 0o444);
+
+    let cache = BaseDiskCache::new(tmp.path().join("cache"));
+    let _f = cache
+        .ensure(tree.root_blob(), &tree, &mut src)
+        .expect("ensure");
+    let cached_path = cache.path_for(tree.root_blob()).unwrap();
+    assert_eq!(fs::metadata(&cached_path).unwrap().mode() & 0o777, 0o444);
+}

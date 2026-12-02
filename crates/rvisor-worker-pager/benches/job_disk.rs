@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use rvisor_blob::{BlobId, EXTENT_PAGE_SIZE, LocalDirStore};
+use rvisor_blob::{BlobId, EXTENT_PAGE_SIZE, ExtentTree, LocalDirStore};
 use rvisor_worker_pager::{
     BlobRangeSource, DiskTreeWriteOptions, JobDisk, PagerError, ResolvedRange, materialize,
     write_disk_tree,
@@ -26,6 +26,8 @@ use rvisor_worker_pager::{
 
 const MIB: u64 = 1024 * 1024;
 const GIB: u64 = 1024 * MIB;
+const COMPARE_ROUNDS: usize = 8;
+const QUICK_COMPARE_ROUNDS: usize = 2;
 
 struct TempDir {
     path: PathBuf,
@@ -121,8 +123,8 @@ fn fill_pattern(buf: &mut [u8], seed: u64) {
     }
 }
 
-/// Create a sparse disk image of `logical_bytes` with `data_bytes` spread across 16 evenly spaced
-/// regions (leaving sparse holes between them, plus a few interior zero pages).
+/// Create a sparse disk image of `logical_bytes` with `data_bytes` of non-zero patterned data
+/// spread across 16 evenly spaced regions (leaving sparse holes between them).
 fn make_sparse_disk(path: &Path, logical_bytes: u64, data_bytes: u64) -> File {
     let f = OpenOptions::new()
         .read(true)
@@ -168,12 +170,78 @@ fn mib_s(bytes: u64, d: Duration) -> f64 {
     }
 }
 
+fn median_min_max(samples: &[Duration]) -> (Duration, Duration, Duration) {
+    assert!(!samples.is_empty());
+    let mut sorted = samples.to_vec();
+    sorted.sort();
+    let min = sorted[0];
+    let max = *sorted.last().expect("non-empty samples");
+    let mid = sorted.len() / 2;
+    let median = if sorted.len().is_multiple_of(2) {
+        Duration::from_secs_f64((sorted[mid - 1].as_secs_f64() + sorted[mid].as_secs_f64()) / 2.0)
+    } else {
+        sorted[mid]
+    };
+    (median, min, max)
+}
+
+/// Create a plain writable `File` copy using the exact same `JobDisk::create` path so `File` and
+/// `JobDisk` benchmarks operate on identically constructed files.
+fn create_plain_copy(base_file: &File, tree: &ExtentTree, path: &Path) -> File {
+    let helper = JobDisk::create(base_file, tree.clone(), path).expect("copy plain target");
+    helper.keep();
+    drop(helper);
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .expect("open plain target")
+}
+
+/// Time two operations `op_a` (`File`) and `op_b` (`JobDisk`) interleaved over `rounds` in
+/// alternating order (`A B B A ...`) so neither side consistently runs first.
+fn time_interleaved<S, FA, FB>(
+    rounds: usize,
+    state: &mut S,
+    mut op_a: FA,
+    mut op_b: FB,
+) -> (Vec<Duration>, Vec<Duration>)
+where
+    FA: FnMut(&mut S),
+    FB: FnMut(&mut S),
+{
+    let mut samples_a = Vec::with_capacity(rounds);
+    let mut samples_b = Vec::with_capacity(rounds);
+    for round in 0..rounds {
+        if round.is_multiple_of(2) {
+            let t0 = Instant::now();
+            op_a(state);
+            samples_a.push(t0.elapsed());
+
+            let t0 = Instant::now();
+            op_b(state);
+            samples_b.push(t0.elapsed());
+        } else {
+            let t0 = Instant::now();
+            op_b(state);
+            samples_b.push(t0.elapsed());
+
+            let t0 = Instant::now();
+            op_a(state);
+            samples_a.push(t0.elapsed());
+        }
+    }
+    (samples_a, samples_b)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn run_disk_suite(
     label: &str,
     logical_bytes: u64,
     data_bytes: u64,
     seq_read_bytes: u64,
     rand_write_pages: usize,
+    compare_rounds: usize,
     capture_sizes: &[u64],
     rows: &mut Vec<Row>,
 ) {
@@ -225,11 +293,12 @@ fn run_disk_suite(
 
     // 3. JobDisk::create (reflink vs sparse copy).
     let base_file = File::open(&base_path).expect("open base");
-    let job_path = tmp.path().join("job-io.img");
+    let job_create_path = tmp.path().join("job-create.img");
     let t0 = Instant::now();
-    let job = JobDisk::create(&base_file, tree.clone(), &job_path).expect("JobDisk::create");
+    let job_create =
+        JobDisk::create(&base_file, tree.clone(), &job_create_path).expect("JobDisk::create");
     let d_create = t0.elapsed();
-    let copy_alloc = allocated_mib(&job_path);
+    let copy_alloc = allocated_mib(&job_create_path);
     rows.push(Row {
         disk: label.to_owned(),
         op: "JobDisk::create".to_owned(),
@@ -237,68 +306,86 @@ fn run_disk_suite(
         mib_per_s: mib_s(data_bytes, d_create),
         detail: format!(
             "reflinked={} base_alloc={base_alloc:.1}MiB copy_alloc={copy_alloc:.1}MiB",
-            job.was_reflinked()
+            job_create.was_reflinked()
         ),
     });
+    drop(job_create);
 
-    // 4. Sequential read: JobDisk vs plain File (same run, same warmed file contents).
+    // 4. Sequential read: plain File vs JobDisk on two identically copied, identically warmed
+    //    files with the same offset sequence, interleaved in A B B A ... order.
     let read_total = seq_read_bytes.min(logical_bytes);
+    let mut read_offsets: Vec<(u64, usize)> = Vec::new();
+    let mut off = 0u64;
+    while off < read_total {
+        let n = usize::try_from((read_total - off).min(64 * 1024)).unwrap();
+        read_offsets.push((off, n));
+        off += n as u64;
+    }
+
+    let plain_r_path = tmp.path().join("plain-read.img");
+    let plain_r_file = create_plain_copy(&base_file, &tree, &plain_r_path);
+    let job_r_path = tmp.path().join("job-read.img");
+    let job_r = JobDisk::create(&base_file, tree.clone(), &job_r_path).expect("create job_r");
+
     let mut rbuf = vec![0u8; 64 * 1024];
-    let plain_read_file = File::open(&job_path).expect("open plain read");
-
-    // Warm page cache once over the read span.
-    let mut off = 0u64;
-    while off < read_total {
-        let n = usize::try_from((read_total - off).min(rbuf.len() as u64)).unwrap();
-        plain_read_file.read_exact_at(&mut rbuf[..n], off).unwrap();
-        off += n as u64;
+    // Warm both files identically before timing.
+    for &(ro, n) in &read_offsets {
+        plain_r_file.read_exact_at(&mut rbuf[..n], ro).unwrap();
+    }
+    for &(ro, n) in &read_offsets {
+        job_r.read_at(ro, &mut rbuf[..n]).unwrap();
     }
 
-    let t0 = Instant::now();
-    let mut off = 0u64;
-    while off < read_total {
-        let n = usize::try_from((read_total - off).min(rbuf.len() as u64)).unwrap();
-        plain_read_file.read_exact_at(&mut rbuf[..n], off).unwrap();
-        off += n as u64;
-    }
-    let d_plain_read = t0.elapsed();
-
-    let t0 = Instant::now();
-    let mut off = 0u64;
-    while off < read_total {
-        let n = usize::try_from((read_total - off).min(rbuf.len() as u64)).unwrap();
-        job.read_at(off, &mut rbuf[..n]).unwrap();
-        off += n as u64;
-    }
-    let d_job_read = t0.elapsed();
-    let read_overhead_pct = ((d_job_read.as_secs_f64() / d_plain_read.as_secs_f64()) - 1.0) * 100.0;
+    let (plain_r_samples, job_r_samples) = time_interleaved(
+        compare_rounds,
+        &mut rbuf,
+        |buf| {
+            for &(ro, n) in &read_offsets {
+                plain_r_file.read_exact_at(&mut buf[..n], ro).unwrap();
+            }
+        },
+        |buf| {
+            for &(ro, n) in &read_offsets {
+                job_r.read_at(ro, &mut buf[..n]).unwrap();
+            }
+        },
+    );
+    let (plain_r_med, plain_r_min, plain_r_max) = median_min_max(&plain_r_samples);
+    let (job_r_med, job_r_min, job_r_max) = median_min_max(&job_r_samples);
+    let read_ratio = job_r_med.as_secs_f64() / plain_r_med.as_secs_f64();
     rows.push(Row {
         disk: label.to_owned(),
         op: format!("seq_read File ({}MiB)", read_total / MIB),
-        elapsed_ms: d_plain_read.as_secs_f64() * 1e3,
-        mib_per_s: mib_s(read_total, d_plain_read),
-        detail: "64KiB pread baseline".to_owned(),
+        elapsed_ms: plain_r_med.as_secs_f64() * 1e3,
+        mib_per_s: mib_s(read_total, plain_r_med),
+        detail: format!(
+            "median [{:.2}..{:.2}]ms ({compare_rounds} rounds, 64KiB pread)",
+            plain_r_min.as_secs_f64() * 1e3,
+            plain_r_max.as_secs_f64() * 1e3,
+        ),
     });
     rows.push(Row {
         disk: label.to_owned(),
         op: format!("seq_read JobDisk ({}MiB)", read_total / MIB),
-        elapsed_ms: d_job_read.as_secs_f64() * 1e3,
-        mib_per_s: mib_s(read_total, d_job_read),
-        detail: format!("vs File: {read_overhead_pct:+.2}%"),
+        elapsed_ms: job_r_med.as_secs_f64() * 1e3,
+        mib_per_s: mib_s(read_total, job_r_med),
+        detail: format!(
+            "median [{:.2}..{:.2}]ms JobDisk/File={read_ratio:.3}x ({:+.2}%)",
+            job_r_min.as_secs_f64() * 1e3,
+            job_r_max.as_secs_f64() * 1e3,
+            (read_ratio - 1.0) * 100.0,
+        ),
     });
-    drop(plain_read_file);
+    drop(plain_r_file);
+    let _ = fs::remove_file(&plain_r_path);
+    drop(job_r);
 
-    // 5. 4 KiB random write throughput: JobDisk vs plain File (identical pre-copied files & PRNG).
+    // 5. 4 KiB random write throughput: plain File vs JobDisk on two identically copied,
+    //    identically warmed files with the same PRNG offset sequence, interleaved A B B A ....
     let plain_w_path = tmp.path().join("plain-write.img");
-    let plain_job_helper =
-        JobDisk::create(&base_file, tree.clone(), &plain_w_path).expect("copy plain write target");
-    plain_job_helper.keep();
-    drop(plain_job_helper);
-    let plain_w_file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(&plain_w_path)
-        .expect("open plain write");
+    let plain_w_file = create_plain_copy(&base_file, &tree, &plain_w_path);
+    let job_w_path = tmp.path().join("job-write.img");
+    let job_w = JobDisk::create(&base_file, tree.clone(), &job_w_path).expect("create job_w");
 
     let total_pages = logical_bytes / EXTENT_PAGE_SIZE;
     let mut offsets = Vec::with_capacity(rand_write_pages);
@@ -313,43 +400,60 @@ fn run_disk_suite(
     fill_pattern(&mut page_buf, 42);
     let rand_total_bytes = (rand_write_pages as u64) * EXTENT_PAGE_SIZE;
 
-    let t0 = Instant::now();
+    // Warm both files identically with 1 full pass of the same offset sequence before timing.
     for &wo in &offsets {
         plain_w_file.write_all_at(&page_buf, wo).unwrap();
     }
-    let d_plain_write = t0.elapsed();
-
-    let t0 = Instant::now();
     for &wo in &offsets {
-        job.write_at(wo, &page_buf).unwrap();
+        job_w.write_at(wo, &page_buf).unwrap();
     }
-    let d_job_write = t0.elapsed();
-    let write_overhead_pct =
-        ((d_job_write.as_secs_f64() / d_plain_write.as_secs_f64()) - 1.0) * 100.0;
+
+    let (plain_w_samples, job_w_samples) = time_interleaved(
+        compare_rounds,
+        &mut (),
+        |_| {
+            for &wo in &offsets {
+                plain_w_file.write_all_at(&page_buf, wo).unwrap();
+            }
+        },
+        |_| {
+            for &wo in &offsets {
+                job_w.write_at(wo, &page_buf).unwrap();
+            }
+        },
+    );
+    let (plain_w_med, plain_w_min, plain_w_max) = median_min_max(&plain_w_samples);
+    let (job_w_med, job_w_min, job_w_max) = median_min_max(&job_w_samples);
+    let write_ratio = job_w_med.as_secs_f64() / plain_w_med.as_secs_f64();
     rows.push(Row {
         disk: label.to_owned(),
         op: format!("rand_w4k File ({rand_write_pages})"),
-        elapsed_ms: d_plain_write.as_secs_f64() * 1e3,
-        mib_per_s: mib_s(rand_total_bytes, d_plain_write),
+        elapsed_ms: plain_w_med.as_secs_f64() * 1e3,
+        mib_per_s: mib_s(rand_total_bytes, plain_w_med),
         detail: format!(
-            "{:.0} ops/s",
-            rand_write_pages as f64 / d_plain_write.as_secs_f64()
+            "{:.0} ops/s median [{:.2}..{:.2}]ms ({compare_rounds} rounds)",
+            rand_write_pages as f64 / plain_w_med.as_secs_f64(),
+            plain_w_min.as_secs_f64() * 1e3,
+            plain_w_max.as_secs_f64() * 1e3,
         ),
     });
     rows.push(Row {
         disk: label.to_owned(),
         op: format!("rand_w4k JobDisk ({rand_write_pages})"),
-        elapsed_ms: d_job_write.as_secs_f64() * 1e3,
-        mib_per_s: mib_s(rand_total_bytes, d_job_write),
+        elapsed_ms: job_w_med.as_secs_f64() * 1e3,
+        mib_per_s: mib_s(rand_total_bytes, job_w_med),
         detail: format!(
-            "{:.0} ops/s (vs File: {write_overhead_pct:+.2}%)",
-            rand_write_pages as f64 / d_job_write.as_secs_f64()
+            "{:.0} ops/s median [{:.2}..{:.2}]ms JobDisk/File={write_ratio:.3}x ({:+.2}%)",
+            rand_write_pages as f64 / job_w_med.as_secs_f64(),
+            job_w_min.as_secs_f64() * 1e3,
+            job_w_max.as_secs_f64() * 1e3,
+            (write_ratio - 1.0) * 100.0,
         ),
     });
 
     drop(plain_w_file);
     let _ = fs::remove_file(&plain_w_path);
-    drop(job);
+    drop(job_w);
 
     // 6. Capture after writing 1 MiB, 64 MiB, (and 1 GiB on 2 GiB disk).
     let mut write_chunk = vec![0u8; 1024 * 1024];
@@ -389,9 +493,26 @@ fn run_disk_suite(
 
 fn main() {
     let quick = std::env::args().any(|a| a == "--test");
+    let compare_rounds = if quick {
+        QUICK_COMPARE_ROUNDS
+    } else {
+        COMPARE_ROUNDS
+    };
     let load_start = fs::read_to_string("/proc/loadavg").unwrap_or_default();
     println!("load average at start: {}", load_start.trim());
     println!("temp dir: {}", std::env::temp_dir().display());
+    println!(
+        "File vs JobDisk comparison ({compare_rounds} interleaved rounds, alternating order A B B A ...):"
+    );
+    println!(
+        "  seq_read: two separate copies made via JobDisk::create from the same base, each warmed with 1 full 64KiB sequential read pass over the measured span, then timed over the same offset sequence."
+    );
+    println!(
+        "  rand_w4k: two separate copies made via JobDisk::create from the same base, each warmed with 1 full pass of the same PRNG 4KiB offset sequence (pre-allocating written extents and warming page cache/bitmap), then timed over that same offset sequence."
+    );
+    println!(
+        "  Comparison rows report median elapsed_ms, median MiB/s, [min..max]ms over rounds, and JobDisk/File median ratio."
+    );
 
     let mut rows = Vec::new();
     if quick {
@@ -401,6 +522,7 @@ fn main() {
             4 * MIB,
             4 * MIB,
             256,
+            compare_rounds,
             &[MIB, 4 * MIB],
             &mut rows,
         );
@@ -411,6 +533,7 @@ fn main() {
             32 * MIB,
             32 * MIB,
             8_192,
+            compare_rounds,
             &[MIB, 64 * MIB],
             &mut rows,
         );
@@ -420,6 +543,7 @@ fn main() {
             300 * MIB,
             64 * MIB,
             16_384,
+            compare_rounds,
             &[MIB, 64 * MIB, GIB],
             &mut rows,
         );

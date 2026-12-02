@@ -141,6 +141,16 @@ fn validate_write_options(options: DiskTreeWriteOptions) -> Result<(), PagerErro
             options.window_bytes
         )));
     }
+    if options.blob_cap != 0
+        && (options.blob_cap < page
+            || !options.blob_cap.is_multiple_of(page)
+            || u32::try_from(options.blob_cap).is_err())
+    {
+        return Err(PagerError::InvalidRequest(format!(
+            "disk blob_cap ({}) must be 0 or a non-zero multiple of {EXTENT_PAGE_SIZE} fitting in u32",
+            options.blob_cap
+        )));
+    }
     Ok(())
 }
 
@@ -242,6 +252,9 @@ fn is_seek_hole_unsupported(err: Errno) -> bool {
 ///
 /// - The file's byte length MUST be a multiple of 4 KiB (`EXTENT_PAGE_SIZE`); any other length is
 ///   refused with [`PagerError::InvalidRequest`].
+/// - `file` MUST NOT change (be written, truncated, or extended) while `write_disk_tree` is
+///   reading it.
+/// - Scanning holes via `SEEK_DATA`/`SEEK_HOLE` moves `file`'s descriptor seek position.
 /// - Unallocated filesystem holes reported by `SEEK_DATA`/`SEEK_HOLE` are skipped without reading,
 ///   and all-zero 4 KiB pages inside allocated data ranges are omitted so zero runs store nothing.
 /// - Memory usage is bounded by `options.window_bytes + blob_cap` regardless of disk size.
@@ -409,10 +422,12 @@ fn try_reflink_whole_file(src: &File, dst: &File) -> io::Result<bool> {
 /// runs through `source`.
 ///
 /// - Zero runs are never written and remain filesystem holes.
-/// - Bytes are written into a unique temporary file in the same directory as `dst_path`, synced
-///   with `sync_all`, and atomically renamed into place so crashes never leave a partial file at
-///   `dst_path` and concurrent materialisations of the same tree are harmless.
-/// - Any error removes the temporary file before returning.
+/// - Bytes are written into a unique temporary file in the same directory as `dst_path`, marked
+///   read-only (`0o444` on Unix), synced with `sync_all`, and atomically renamed into place so
+///   crashes never leave a partial file at `dst_path` and concurrent materialisations of the same
+///   tree are harmless.
+/// - Any error removes the temporary file created by this call before returning; pre-existing
+///   temporary files are skipped and left untouched.
 pub fn materialize<S: BlobRangeSource + ?Sized>(
     tree: &ExtentTree,
     source: &mut S,
@@ -439,15 +454,24 @@ pub fn materialize<S: BlobRangeSource + ?Sized>(
         fs::create_dir_all(parent)?;
     }
 
-    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_path = parent.join(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
-    let mut guard = TempFileGuard::new(tmp_path.clone());
-
-    let tmp_file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create_new(true)
-        .open(&tmp_path)?;
+    let pid = std::process::id();
+    let (tmp_file, tmp_path, mut guard) = loop {
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = parent.join(format!(".{file_name}.tmp.{pid}.{seq}"));
+        match OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
+        {
+            Ok(file) => {
+                let guard = TempFileGuard::new(tmp_path.clone());
+                break (file, tmp_path, guard);
+            }
+            Err(err) if err.kind() == ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(PagerError::Io(err)),
+        }
+    };
     tmp_file.set_len(total_size)?;
 
     let mut data_bytes_written: u64 = 0;
@@ -524,6 +548,11 @@ pub fn materialize<S: BlobRangeSource + ?Sized>(
         runs_written += 1;
     }
 
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        tmp_file.set_permissions(fs::Permissions::from_mode(0o444))?;
+    }
     tmp_file.sync_all()?;
     drop(tmp_file);
     fs::rename(&tmp_path, dst_path)?;
@@ -541,8 +570,17 @@ pub fn materialize<S: BlobRangeSource + ?Sized>(
 /// Directory-backed cache of materialised read-only sparse base disk files, keyed by each disk
 /// tree's root [`BlobId`].
 ///
-/// This first slice performs **no eviction**; cached base files remain in `dir` until removed
-/// externally.
+/// # Trust Model and Lifecycle
+///
+/// - A cached file already present at the canonical path is trusted by its byte length alone (its
+///   contents are not re-hashed on open).
+/// - Because present files are trusted by length, `dir` MUST be writable only by the worker.
+///   Materialised base files are marked read-only (`0o444` on Unix) before being renamed into
+///   place.
+/// - Leftover staging temporary files (`.<name>.tmp.<pid>.<seq>`) from a crashed process are
+///   never opened as a base and are not swept by [`BaseDiskCache`].
+/// - This first slice performs **no eviction**; cached base files remain in `dir` until removed
+///   externally.
 #[derive(Clone, Debug)]
 pub struct BaseDiskCache {
     dir: PathBuf,
@@ -654,12 +692,12 @@ impl JobDisk {
         validate_no_peer_runs(&runs)?;
 
         let path = path.into();
-        let mut guard = TempFileGuard::new(path.clone());
         let dst_file = OpenOptions::new()
             .read(true)
             .write(true)
             .create_new(true)
             .open(&path)?;
+        let mut guard = TempFileGuard::new(path.clone());
 
         let reflinked = if try_reflink_whole_file(base_file, &dst_file)? {
             true
@@ -1183,5 +1221,100 @@ mod tests {
             assert_eq!(bytes.len(), total as usize);
         }
         writer.join().expect("writer thread panicked");
+    }
+
+    #[test]
+    fn materialize_skips_leftover_tmp_file_without_removing_or_reusing_it() {
+        let tmp = UnitTempDir::new("leftover-tmp");
+        let store = LocalDirStore::open(tmp.path().join("store")).unwrap();
+        let src_path = tmp.path().join("src.img");
+        let src_f = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&src_path)
+            .unwrap();
+        let expected = vec![0x3cu8; 16 * 1024];
+        src_f.write_all_at(&expected, 0).unwrap();
+        let (tree, _) = write_disk_tree(&store, &src_f, DiskTreeWriteOptions::default()).unwrap();
+
+        let out_dir = tmp.path().join("out");
+        fs::create_dir_all(&out_dir).unwrap();
+        let dst_path = out_dir.join("base.img");
+
+        // Pre-create the exact first staging filename `materialize` would pick.
+        let next_seq = TMP_SEQ.load(Ordering::Relaxed);
+        let leftover_path =
+            out_dir.join(format!(".base.img.tmp.{}.{next_seq}", std::process::id()));
+        let sentinel = b"leftover-staging-file-must-survive";
+        fs::write(&leftover_path, sentinel).unwrap();
+
+        let mut src = LocalDirSource(&store);
+        materialize(&tree, &mut src, &dst_path)
+            .expect("materialize must retry past an existing temporary file");
+
+        let mut got = vec![0u8; expected.len()];
+        File::open(&dst_path)
+            .unwrap()
+            .read_exact_at(&mut got, 0)
+            .unwrap();
+        assert_eq!(got, expected);
+
+        assert!(
+            leftover_path.exists(),
+            "materialize must not remove a pre-existing leftover temporary file"
+        );
+        assert_eq!(
+            fs::read(&leftover_path).unwrap(),
+            sentinel,
+            "materialize must not reuse or modify a pre-existing leftover temporary file"
+        );
+    }
+
+    #[test]
+    fn capture_with_options_validates_blob_cap_before_clean_fast_path() {
+        let tmp = UnitTempDir::new("clean-opts");
+        let store = LocalDirStore::open(tmp.path().join("store")).unwrap();
+        let base_path = tmp.path().join("base.img");
+        let base_f = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&base_path)
+            .unwrap();
+        base_f.set_len(16 * 1024).unwrap();
+        let (tree, _) = write_disk_tree(&store, &base_f, DiskTreeWriteOptions::default()).unwrap();
+
+        let disk = JobDisk::create(&base_f, tree.clone(), tmp.path().join("job.img")).unwrap();
+        assert_eq!(disk.dirty_page_count(), 0);
+
+        for bad_cap in [1usize, 512, 4095, 4097] {
+            let err = disk
+                .capture_with_options(
+                    &store,
+                    DiskTreeWriteOptions {
+                        blob_cap: bad_cap,
+                        window_bytes: EXTENT_PAGE_SIZE as usize,
+                    },
+                )
+                .expect_err("invalid blob_cap must fail even when no pages are dirty");
+            assert!(
+                matches!(err, PagerError::InvalidRequest(_)),
+                "unexpected error for bad_cap {bad_cap}: {err}"
+            );
+        }
+
+        // blob_cap == 0 selects DEFAULT_BLOB_CAP and succeeds on the clean fast path.
+        let (cap, stats) = disk
+            .capture_with_options(
+                &store,
+                DiskTreeWriteOptions {
+                    blob_cap: 0,
+                    window_bytes: EXTENT_PAGE_SIZE as usize,
+                },
+            )
+            .expect("blob_cap == 0 must succeed");
+        assert_eq!(cap.root_blob(), tree.root_blob());
+        assert_eq!(stats.total_bytes_written(), 0);
     }
 }
