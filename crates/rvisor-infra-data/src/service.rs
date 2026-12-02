@@ -1362,6 +1362,22 @@ impl DataService {
         self.recover_leadership_locked(term).map(|_| term)
     }
 
+    fn term_stands(&self, term: u64) -> bool {
+        term == 0
+            || (self.log.leader_term().0 == term
+                && self.synced_leader_term.load(Ordering::Acquire) == term)
+    }
+
+    /// Confirms an answer taken from local state without a proposal. A barrier that succeeds
+    /// in a later term says nothing for a catalog synchronized in an earlier one.
+    fn confirm_local_answer(&self, term: u64) -> Result<(), DataError> {
+        self.log.linearize_barrier()?;
+        if !self.term_stands(term) {
+            return Err(self.leadership_error("leadership changed before the answer was confirmed"));
+        }
+        Ok(())
+    }
+
     fn leadership_error(&self, msg: &str) -> DataError {
         let leader_addr = match self.log.check_leader() {
             Err(DataError::NotLeader { leader_addr, .. }) => leader_addr,
@@ -2876,10 +2892,7 @@ impl DataService {
             // A barrier that succeeded in a later term says nothing for a catalog synchronized
             // in an earlier one, whether the read found a value there or found nothing.
             let term = ADMITTED_TERM.replace(0);
-            if term != 0
-                && (self.log.leader_term().0 != term
-                    || self.synced_leader_term.load(Ordering::Acquire) != term)
-            {
+            if !self.term_stands(term) {
                 out.clear();
                 return (
                     Err(self.leadership_error("leadership changed during the read")),
@@ -2893,13 +2906,13 @@ impl DataService {
         CONFIRMED.set(false);
         let (res, payload) =
             self.dispatch_frame_inner(conn_id, caller, opcode, flags, stream_id, req_payload, out);
-        ADMITTED_TERM.set(0);
+        let term = ADMITTED_TERM.replace(0);
         if !CONFIRMED.get()
             && !matches!(
                 res,
                 Err(DataError::NotLeader { .. } | DataError::Draining(_))
             )
-            && let Err(err) = self.log.linearize_barrier()
+            && let Err(err) = self.confirm_local_answer(term)
         {
             out.clear();
             return (Err(err), payload);
@@ -4284,12 +4297,13 @@ impl DataService {
         &self,
         mut req: CreateOrOpenReq,
     ) -> Result<CreateOrOpenResp, DataError> {
-        let term = match ADMITTED_TERM.get() {
-            0 if self.log.is_replicated() => {
-                self.log.check_leader()?;
-                self.ensure_leader_synced()?
-            }
-            admitted => admitted,
+        // A caller outside dispatch has no final barrier behind it.
+        let unconfirmed = ADMITTED_TERM.get() == 0 && self.log.is_replicated();
+        let term = if unconfirmed {
+            self.log.check_leader()?;
+            self.ensure_leader_synced()?
+        } else {
+            ADMITTED_TERM.get()
         };
         let _admitted = AdmittedTerm::enter(term);
         let now_ms = self.clock.now_ms();
@@ -4327,7 +4341,11 @@ impl DataService {
                     .and_then(|id| cat.by_id.get(&id).cloned())
             };
             if let Some(entry) = existing {
-                return self.open_existing(&entry, &req);
+                let resp = self.open_existing(&entry, &req)?;
+                if unconfirmed {
+                    self.confirm_local_answer(term)?;
+                }
+                return Ok(resp);
             }
         }
 
@@ -4384,7 +4402,11 @@ impl DataService {
                 && let Some(existing) = cat.by_id.get(&existing_id).cloned()
             {
                 drop(cat);
-                return self.open_existing(&existing, &req);
+                let resp = self.open_existing(&existing, &req)?;
+                if unconfirmed {
+                    self.confirm_local_answer(term)?;
+                }
+                return Ok(resp);
             }
 
             // Publication must precede the settler's catalog walk or follow the replacement.
@@ -5511,7 +5533,7 @@ impl DataService {
         }
         // A delivery from a deposed leader must not hide the message until visibility timeout.
         if self.log.is_replicated() && !delivery_ids.is_empty() {
-            if let Err(err) = self.log.linearize_barrier() {
+            if let Err(err) = self.confirm_local_answer(ADMITTED_TERM.get()) {
                 queue.nack(&delivery_ids, self.clock.now_ms());
                 return Err(err);
             }
