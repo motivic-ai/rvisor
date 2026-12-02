@@ -6262,9 +6262,9 @@ T 14:20:54 MemFree:181619 Cached:38082 Dirty:22 Writeback:0 Shmem:314 AnonHugePa
 ## GPU restore under a fault on one card: `Terminate` mid-restore, a stopped broker, and the helper's bound (`cargo xtask bench gpu-parity --restore-fault`, issue 2138)
 
 The parity scoreboard of the record above with one fault injected into the restore from the stop snapshot while it
-still reads from storage, and the same restores without a fault, on three wardens: the one this commit builds
+still reads from storage, and the same restores without a fault, on three wardens: the warden built at `ccd92d24`
 ("base"), and two commits of pull request 2174 (kernel swath) passed with `--warden`. `--restore-fault` exists only in
-the Warden column.
+the Warden column, and every invocation here selected the Warden column only.
 
 - **Commands (eleven invocations, in this order; `<bound>` and `<answer>` are the two other wardens, below):**
   with `--columns warden --runs 1` and `--json <file>` on each,
@@ -6280,29 +6280,35 @@ the Warden column.
   10. `--vram-sizes 4GiB --restore-fault stall-broker --restore-fault-after 10 --warden <answer>/rvisor-warden`
   11. command 9 again.
 
-  Commands 1 to 8 ran back to back in one chain; `<answer>` was built after it and commands 9 to 11 followed, back to
-  back. One invocation per cell, one repeat each: no spread is reported, and a difference between two cells that is
-  not a pass against a failure is one sample against one sample.
-- **Commit:** the scoreboard and the base warden are `ccd92d24ae584fbf488c02b12d65b5d0213391ca`, an ancestor of
-  this branch's head. The merge with `main` that followed left `gpu_parity.rs` and `gpu_snapshot.rs` as they were and
-  changed other files of the workspace, three source files of the warden and its broker among them; nothing was
-  rerun after it. The tree that ran was compared with that commit blob by blob after the runs (2,234 files, none
-  different). `<bound>` is `rvisor-warden` of
-  `fdee9be3e570f13be028b46ae4140dbf9d2eefba` ("progress bound": the helper's resume fails after 180 s without a page
-  read instead of 180 s in total, and `Terminate` cancels it); `<answer>` is `rvisor-warden` of
-  `6bd7c662c6fc6c61e1e563b8025fc664f0643d28`, one commit later ("answer first": a failed start is answered when the
-  teardown is done or after 2 s, and the process exits with status 1 if the teardown is still blocked 5 s after
-  that). Both are on the branch of pull request 2174 and not on `main`; each was built with
-  `cargo build --release -p rvisor-warden` in a checkout of its commit (2,236 files each, none different, compared
-  the same way), into one shared target directory, the second after the first had been copied out.
+  Commands 1 to 8 ran one after another in one chain; `<answer>` was built after it and commands 9 to 11 followed.
+  The pairs that are adjacent are 1 and 2 (`terminate` at 4 GiB, progress bound and base) and 4 and 5 (40 GiB from
+  storage, base and progress bound). The two `stall-broker` invocations, 3 and 10, are separated by six other
+  invocations and a build. One invocation per cell and one repeat each, on a shared virtual machine: no spread is
+  reported, and a difference between two cells that is not a pass against a failure is one sample against one
+  sample.
+- **Commit:** the scoreboard, the broker and the base warden are `ccd92d24ae584fbf488c02b12d65b5d0213391ca`, an
+  ancestor of this branch's head. The merge with `main` that followed left `gpu_parity.rs` and `gpu_snapshot.rs` as
+  they were and changed other files of the workspace, among them the command lines of the warden and of its broker
+  (`rvisor-warden/src/cli.rs`, `rvisor-warden-gpuio/src/cli.rs`); nothing was rerun after it. `<bound>` is
+  `rvisor-warden` of `fdee9be3e570f13be028b46ae4140dbf9d2eefba` ("progress bound": the helper's resume fails after
+  180 s in which the warden's backing counters did not move, instead of after 180 s in total, and `Terminate` cancels
+  it); `<answer>` is `rvisor-warden` of `6bd7c662c6fc6c61e1e563b8025fc664f0643d28`, its child ("answer first": a
+  failed start is answered when the teardown is done or after 2 s, and the process exits with status 1 if the
+  teardown is still blocked 5 s after that). Both are on the branch of pull request 2174 and not on `main`; each was
+  built with `cargo build --release -p rvisor-warden` in a checkout of its commit, into one shared target directory,
+  the second after the first had been copied out. To run this again: the scoreboard at `ccd92d24`, and the two
+  wardens built at their commits and kept under two paths. After the runs the author compared each of the three
+  trees that had been built with its commit, blob by blob (2,234, 2,236 and 2,236 files, none different); the output
+  of that comparison is not in this file.
 - **Toolchain & profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `cargo 1.100.0 (3acc79c0c 2026-11-05)`,
-  `cargo xtask bench` (`--release` profile); the probe, CUDA toolkit and `rvisor-warden-gpuio` broker of the record
-  above.
+  `cargo xtask bench` (`--release` profile); the probe and CUDA toolkit of the record above.
 - **Machine:** the machine of the record above: a shared x86-64 cloud virtual machine, 32 vCPUs (AMD EPYC 7R13),
   248 GiB RAM, one NVIDIA L40S (46,068 MiB), Ubuntu 24.04.5, Linux 7.0.0, NVIDIA open kernel module and userspace
   615.71.09, root filesystem ext4 on an NVMe volume, no `/dev/kvm`. No build or other benchmark of this record's
-  author ran during an invocation. Beside commands 1 to 8 ran a sampler of the host's memory counters (every 5 s)
-  and a kernel probe; during command 3 a debugger attached to the destination's warden three times, once it was
+  author ran during a measurement (the first invocation compiled the scoreboard for 8 s before the benchmark
+  started). Beside commands 1 to 8 ran a sampler of the host's memory counters (about every 5 s) and a `bpftrace`
+  script with one kernel probe, `kprobe:user_proactive_reclaim`, started by the chain's script before command 1 and
+  ended after command 8; during command 3 a debugger attached to the destination's warden three times, once it was
   200 s, 300 s and 616 s old, to print its stacks. Not bare metal.
 - **Checks at `ccd92d24`, same host, before command 1:** `cargo fmt --all -- --check` exit 0; `cargo xtask check` exit
   0; `cargo xtask test rvisor-bench gpu` exit 0 (57 + 7 + 8 passed).
@@ -6310,30 +6316,38 @@ the Warden column.
 ### What a fault row does and checks
 
 The source runs as in the record above up to the durable stop snapshot; the two normal restores are skipped. The
-harness reads `memory.used` of the card, starts a broker and a warden for the destination and sends
-`StartFromManifest` with correlation id 1. `--restore-fault-after` seconds later it records the destination's process
-tree and what the tree has read from storage, and injects the fault: `terminate` sends `Terminate` with no grace on
-the control socket; `stall-broker` sends `SIGSTOP` to the destination's broker, which stands in for a broker that
-does not return from the driver. It then waits for the answer to the start, up to 600 s.
+harness reads `memory.used` of the card, starts a broker and a warden for the destination, sends `StartFromManifest`
+with correlation id 1 and starts reading the answer, with a 600 s timeout on that read. `--restore-fault-after`
+seconds after the start it records the destination's process tree and what the tree has read from storage, and
+injects the fault: `terminate` sends `Terminate` with no grace on the control socket; `stall-broker` sends `SIGSTOP`
+to the destination's broker, which stands in for a broker that does not return from the driver.
 
-The row passes when all of these hold; otherwise it lists each that does not:
+The row fails with the reasons joined, one from each of these that does not hold:
 
-- the answer is an `Error` with correlation id 1 (or, for `terminate`, an `Exited` for the job), and with
-  `--restore-fault-reply-within` it arrives within that many seconds of the fault (`fault_to_reply_ms`);
-- the warden exits without being killed within 30 s, with a success status (`fault_to_exit_ms` is from the fault to
-  that exit; in `stall-broker` mode the harness sends `Terminate` after the answer);
-- no process of the recorded tree is alive 5 s later (by pidfd, so a recycled pid does not count);
-- `memory.used` is within 64 MiB of its reading before the destination started, after the harness has killed the
-  stopped broker.
+- the answer: it arrives after the fault, and it is an `Error` with correlation id 1 (or, for `terminate`, an
+  `Exited` for the job); with `--restore-fault-reply-within`, it arrives within that many seconds of the fault
+  (`fault_to_reply_ms`). Only the first of these that fails is reported;
+- the exit: once the read of the answer has returned (in `stall-broker` mode the harness then sends `Terminate`),
+  the warden exits without being killed within 30 s, with a success status. `fault_to_exit_ms` is from the fault to
+  the harness seeing that exit;
+- the destination's process tree could be recorded at the fault, and no process of it is alive 5 s after the exit
+  (by pidfd, so a recycled pid does not count; one deadline for all of them);
+- after the harness has killed the broker, `memory.used` comes down to at most 64 MiB above its reading before the
+  destination started, within 10 s.
 
 `fault_helper_failed_ms` and `resume_longest_gap_ms` are read from the warden's standard error
-(`GPU checkpoint resume failed after <n> ms`, `longest_gap_ms=<n>`); the base warden prints no gap.
+(`GPU checkpoint resume failed after <n> ms`, `longest_gap_ms=<n>`); the base warden prints no gap. The gap is the
+longest interval in which the warden saw no change in the sum of its backing counters during the helper's resume,
+from the start of the resume to the helper's return; times of single page reads are not recorded.
+
+A failed row prints no values in the scoreboard's table. Its cells below are from its row in the `--json` file
+(`rows[0].values`), which is printed after that invocation's output in the raw block.
 
 ### `Terminate` while the destination reads
 
 | | 4 GiB, base | 4 GiB, progress bound | 4 GiB, answer first | 4 GiB, answer first, again | 40 GiB, progress bound |
 |---|---|---|---|---|---|
-| fault injected after the start message (`fault_after_ms`) | 10,044 ms | 10,044 ms | 10,043 ms | 10,044 ms | 30,044 ms |
+| fault injected after the start message (`fault_after_ms`) | 10,043 ms | 10,044 ms | 10,043 ms | 10,044 ms | 30,044 ms |
 | read from storage by the destination by then (`fault_read_bytes`) | 1,011 MiB | 978 MiB | 1,027 MiB | 999 MiB | 3,587 MiB |
 | answer to `StartFromManifest` | `Ready`, id 1 | `Error (-14)`, id 1: `GPU setup failed: GPU resume cancelled (sandbox exec: Operation canceled (os error 125))` | `Error (-14)`, id 1: `GPU setup failed: GPU resume cancelled (sandbox exec: Operation canceled (os error 125))` | `Error (-14)`, id 1: `GPU setup failed: GPU resume cancelled (sandbox exec: Operation canceled (os error 125))` | `Error (-14)`, id 1: `GPU setup failed: GPU resume cancelled (sandbox exec: Operation canceled (os error 125))` |
 | `fault_to_reply_ms` | 24,417 | 699 | 693 | 690 | 1,500 |
@@ -6342,12 +6356,11 @@ The row passes when all of these hold; otherwise it lists each that does not:
 | `resume_longest_gap_ms` | none | 104 | 105 | 104 | 105 |
 | `backing_read_bytes` | 4,104 MiB | 982 MiB | 1,031 MiB | 1,004 MiB | 3,589 MiB |
 | card before the destination / after its end | 0 MiB / 0 MiB | 0 MiB / 0 MiB | 0 MiB / 0 MiB | 0 MiB / 0 MiB | 0 MiB / 0 MiB |
-| the row | fails: `unexpected StartFromManifest answer after Terminate: id 1, Ready` | passes | passes | passes | passes |
+| the row | fails: the answer after `Terminate` was `Ready` | passes | passes | passes | passes |
 | exit status of the command | 1 | 0 | 0 | 0 | 0 |
 
-The base warden did not act on the `Terminate` until the restore had completed: it answered `Ready`
-24,417 ms after the fault with all 4,104 MiB
-read, and then exited.
+The base warden answered `Ready` 24,417 ms after the `Terminate`, with
+4,104 MiB of backing reads, and then exited.
 
 ### A stopped broker
 
@@ -6362,83 +6375,94 @@ read, and then exited.
 | `resume_longest_gap_ms` | none | 182,000 |
 | `backing_read_bytes` | 4,103 MiB | 4,103 MiB |
 | card before the destination / after its end | 0 MiB / 0 MiB | 0 MiB / 0 MiB |
-| the row | fails: `read control header failed: Resource temporarily unavailable (os error 11); warden did not exit within 30s` | fails: `warden exited with exit status: 1: rvisor-warden: GPU checkpoint resume failed after 215952 ms | rvisor-warden: GPU checkpoint resume read: backend=Auto page_in_calls=127505 pages_faulted=1050428 blob_reads=16467 bytes_read=4302553088 zero_faults=111038 warm_c` |
+| the row | fails: no answer (the read of the control socket timed out); the warden did not exit within 30 s | fails: the warden exited with status 1 |
 | exit status of the command | 1 | 1 |
 
-- **Base.** The helper failed at 182,000 ms, the start was never answered in
-  the 600 s the harness waits, and the warden did not exit on `Terminate` and was killed by the harness. Stacks of
-  that warden taken with a debugger while it waited (posted on issue 2138) show its main thread joining the sandbox's
-  runner, and two guest tasks in the broker client: one in `IoctlRing::submit_and_wait_while`, whose wait ends only
-  when the broker closes its socket, and one in `BrokerClient::call_uds`, in a `recvmsg` with no bound, closing a GPU
-  descriptor as the task dies.
-- **Answer first.** The read from storage ran to its end after the broker stopped
-  (4,103 MiB), the helper then waited on the stopped broker and the bound by progress
-  fired (`longest_gap_ms=182000`). The start was answered with an `Error` 207,970 ms
-  after the fault, about 2 s after the helper's failure, and the warden exited
-  213,178 ms after the fault with status 1, having printed
-  `GPU restore teardown still blocked 5s after start failure`. The exit status is the only thing the row reports as
-  failed: no process of the tree was left and the card read 0 MiB afterwards.
+- **Base** (command 3). The warden printed `GPU checkpoint resume failed after 182000 ms`, the read of the answer
+  timed out, and the warden did not exit within 30 s of the harness's `Terminate` and was killed. The full error,
+  with the warden's standard error, is in the raw block. Stacks of that warden, taken with a debugger when it was
+  200 s, 300 s and 616 s old (posted on issue 2138), show the same in all three: its main thread joining the
+  sandbox's runner, the runner joining the guest's tasks, one guest task in `IoctlRing::submit_and_wait_while`, which
+  with the peer stopped returns only when the broker's socket closes, and one in `BrokerClient::call_uds`, in a
+  `recvmsg` with no bound, closing a GPU descriptor as the task dies.
+- **Answer first** (command 10). The row records 1,007 MiB read from storage by the
+  destination's tree at the fault, 4,103 MiB of backing reads at the end, a longest
+  interval without progress of 182,000 ms and `checkpoint helper timed out`. That fits a read that ran to its end
+  after the broker stopped and a helper that then waited on the stopped broker; no stack was taken of this warden,
+  so where it waited is an inference from the base warden's stacks. The start was answered with an `Error`
+  207,970 ms after the fault, and the harness saw the warden exit
+  5,208 ms after the answer with status 1, having printed
+  `GPU restore teardown still blocked 5s after start failure`. The harness does not time the 2 s the warden's code
+  waits between the failure and the answer. The exit status is the only reason the row gives.
+
+The two stopped-broker rows are one invocation each, with six other invocations and a build between them, on
+wardens two commits apart; they show two outcomes, not a measured difference. The warden in between ("progress
+bound") was not run with a stopped broker at this commit of the scoreboard.
 
 ### The same restores with no fault
 
 | | 40 GiB, dropped, base | 40 GiB, dropped, progress bound | 40 GiB, kept, progress bound | 16 GiB, dropped, progress bound |
 |---|---|---|---|---|
-| the row | fails: `StartFromManifest failed (-14): GPU setup failed: GPU resume failed: checkpoint helper timed out (sandbox exec: Connection timed out (os error 110))` | passes | passes | passes |
+| the row | fails: the start was answered `Error (-14)`, `checkpoint helper timed out` | passes | passes | passes |
 | `restore_to_ready_ms` | none | 312,504 | 57,977 | 125,929 |
 | `restore_to_verified_ms` | none | 363,791 | 110,395 | 146,514 |
 | `helper_resume_ms` | none | 312,417 | 57,924 | 125,843 |
 | `resume_longest_gap_ms` | none | 1,607 | 1,707 | 802 |
 | `backing_read_bytes` | none | 40,968 MiB | 40,968 MiB | 16,392 MiB |
 | `restore_disk_read_bytes` | none | 40,976 MiB | 0 MiB | 16,400 MiB |
-| `live_restore_to_ready_ms` | none | 311,277 | 56,331 | 127,338 |
+| `live_restore_to_ready_ms` | none | 311,276 | 56,331 | 127,337 |
 | `live_restore_to_verified_ms` | none | 362,391 | 107,686 | 148,381 |
 | `live_restore_disk_read_bytes` | none | 40,976 MiB | 0 MiB | 16,400 MiB |
-| `live_interruption_ms` | 96,933 | 98,584 | 100,084 | 40,292 |
+| `live_interruption_ms` | 96,933 | 98,584 | 100,083 | 40,292 |
 | `stop_to_durable_ms` | 98,846 | 100,577 | 99,268 | 51,138 |
 | exit status of the command | 1 | 0 | 0 | 0 |
 
 The base warden's helper was cut by its fixed limit: its warden printed `GPU checkpoint resume failed after 180005 ms`
-with `bytes_read=24509923328` (23,374 MiB of the 40,968 MiB a completed restore reads). With the bound by progress
-the same restore completed and passed the probe's full check, and no gap between two page reads exceeded
-1,607 ms. The row with the cache kept read nothing from storage in either
-restore.
+with `bytes_read=24509923328` (23,374 MiB; a completed restore's `backing_read_bytes` is 40,968 MiB). A failed start
+leaves the base row without `backing_read_bytes`; the figure is in its error text in the raw block. With the bound by
+progress the same restore completed and passed the probe's full check, with a longest interval without progress of
+1,607 ms on the restore of the stop snapshot. In the row with the cache kept,
+both restores read 0 MiB from storage (`restore_disk_read_bytes`, `live_restore_disk_read_bytes`); that says what
+the two restores read, not that every page of the snapshots stayed resident throughout.
 
 ### What Is Decided vs Open
 
-- **Decided by the kernel swath on issue 2138, from commands 4 and 5 (pull request 2174, a draft when this was
-  written): the helper's resume is bounded by time without progress, not by its total time.** A 40 GiB restore from storage needs 312,417 ms of
-  helper resume on this host and cannot complete under a 180 s total; under the bound by progress its longest gap
-  was 1,607 ms (1,707 ms kept,
-  802 ms at 16 GiB). One invocation each; the result is a completion against
-  a refusal, not a difference of times.
-- **Decided there as well, from commands 1, 2 and 8: `Terminate` cancels a restore that is reading.** The answer
-  came 699 ms after the `Terminate` at 4 GiB and
-  1,500 ms at 40 GiB, against 24,417 ms
-  and a `Ready` on the base warden. "Answer first" leaves it where it was
-  (693 ms and 690 ms): on this
-  path the answer still follows the teardown.
-- **Open: a stopped broker.** "Answer first" turns no answer into an answer after
-  207,970 ms and a process that ends with status 1; the row still fails. The two
-  waits in the broker client are what the teardown is blocked on. A client-side call that ends them is pull request
-  2206; a warden that makes that call has not been run here.
-- **Open: 180 s without progress as the value.** Nothing here varies it. With a stopped broker it is most of the
-  time to the answer.
-- **Open: what evicts a kept snapshot on this host** (the record above). The one kept row here lost nothing. A
-  kernel probe on the proactive-reclaim entry ran beside commands 1 to 8 and printed no event.
+- **Checked on a card, not decided here: the bound by progress (pull request 2174, a draft when this was written).**
+  The kernel swath wrote the bound and the cancellation before these runs. In the one pair run (commands 4 and 5),
+  the base was cut at 180 s and the bound let the 40 GiB restore from storage complete, with
+  312,417 ms of helper resume and a longest interval without progress of
+  1,607 ms (1,707 ms kept,
+  802 ms at 16 GiB). After that result the kernel lead kept the bound and its
+  180 s default (issue 2138). One invocation each: a completion against a refusal, not a difference of times, and
+  not the least time such a restore takes on this host.
+- **Checked likewise: `Terminate` cancels a restore that is reading.** Commands 1 and 8 were answered with an
+  `Error` 699 ms and 1,500 ms after
+  the `Terminate`; the base (command 2) answered `Ready` after 24,417 ms. On
+  "answer first" the two invocations took 693 ms and
+  690 ms. Three passing observations at 4 GiB; whether the two wardens
+  differ here is not established by them. The kernel lead states that on this path the answer follows the teardown
+  on "answer first" too.
+- **Open: a stopped broker.** On "answer first" the start is answered and the process ends with status 1; the row
+  still fails. A client-side call that ends the two waits seen in the base warden's stacks is pull request 2206; a
+  warden that makes that call has not been run here.
+- **Open: 180 s as the value of the bound.** Nothing here varies it.
+- **Open: what evicts a kept snapshot on this host** (the record above). The `bpftrace` script printed its attach
+  line and no event; its output carries no start or end time of its own.
 
 ### Not Measured Here
 
-- `stall-broker` at 16 GiB or 40 GiB, a broker stopped before the read starts or after it ends, and a broker that
-  is killed instead of stopped.
+- `stall-broker` on "progress bound"; `stall-broker` at 16 GiB or 40 GiB at this commit of the scoreboard; a broker
+  stopped before the read starts or after it ends; a broker that is killed instead of stopped.
+- `terminate` at 40 GiB on the base warden and on "answer first" at this commit of the scoreboard; the base warden
+  at 40 GiB with the cache kept and at 16 GiB in this chain (the record above has both at other commits).
 - A warden that calls the broker abandon (pull request 2206 and the call on pull request 2174's branch).
-- The base warden at 16 GiB in this chain (the record above has it at other commits), and `terminate` on "answer
-  first" at 40 GiB.
 - Any repeat: every cell is one invocation, except `terminate` at 4 GiB on "answer first", which ran twice.
-- The native and `runsc` columns, which have no fault mode. Another machine, a second card, MIG, arm64, bare metal.
+- The native and `runsc` columns: the fault mode has none, and the four invocations without a fault did not select
+  them. Another machine, a second card, MIG, arm64, bare metal.
 - Runs of an earlier, unpushed version of the fault mode are on issue 2138 as claims and are not part of this record.
 
 <details>
-<summary>Raw output of the eleven invocations in the order they ran, verbatim except that build-progress lines are left out and absolute paths are replaced by `<checkout>`, `<out>`, `<bound>` and `<answer>` (click to expand)</summary>
+<summary>Raw output of the eleven invocations in the order they ran, verbatim except that build-progress lines are left out and absolute paths are replaced by `<checkout>`, `<out>`, `<bound>` and `<answer>`; after each failed invocation, the values of its row in the `--json` file (click to expand)</summary>
 
 ```text
 ######## i1-4g-terminate-fix
@@ -6508,6 +6532,31 @@ failed repeats:
 - warden 4 GiB run 0: unexpected StartFromManifest answer after Terminate: id 1, Ready
 xtask error: `cargo xtask bench (--release)` failed (exit status: 1)
 exit=1
+######## i2-4g-terminate-base: the values of this failed row in its --json file (rows[0].values)
+backing_blob_reads=16499
+backing_page_in_calls=127537
+backing_pages_faulted=1050662
+backing_read_bytes=4303511552
+cache_dropped_bytes=8629027399
+device_bytes=4294967296
+fault_after_ms=10043.491541
+fault_device_used_before_bytes=0
+fault_device_used_bytes=0
+fault_read_bytes=1060032512
+fault_to_exit_ms=25807.713182
+fault_to_reply_ms=24417.399198
+live_interruption_ms=11694.730345
+live_ops_before_durable=3
+live_request_to_ack_ms=11728.397056
+live_request_to_durable_ms=16856.156928
+live_snapshot_bytes=4324032099
+source_peak_rss_bytes=10594045952
+source_pss_bytes=5017875456
+stop_durable_listing_ms=15.766689
+stop_request_to_ack_ms=9072.911616
+stop_snapshot_bytes=4324040291
+stop_snapshot_files=798
+stop_to_durable_ms=13526.51904
 
 ######## i0-4g-stall-base
      Running `target/debug/xtask bench gpu-parity --columns warden --runs 1 --vram-sizes 4GiB --restore-fault stall-broker --restore-fault-after 10 --json <out>/i0-4g-stall-base.json`
@@ -6532,6 +6581,30 @@ failed repeats:
 - warden 4 GiB run 0: read control header failed: Resource temporarily unavailable (os error 11) (stderr: rvisor-warden: GPU checkpoint resume failed after 182000 ms | rvisor-warden: GPU checkpoint resume read: backend=Auto page_in_calls=127505 pages_faulted=1050428 blob_reads=16467 bytes_read=4302553088 zero_faults=111038 warm_cache_hits=0); warden did not exit within 30s
 xtask error: `cargo xtask bench (--release)` failed (exit status: 1)
 exit=1
+######## i0-4g-stall-base: the values of this failed row in its --json file (rows[0].values)
+backing_blob_reads=16467
+backing_page_in_calls=127505
+backing_pages_faulted=1050428
+backing_read_bytes=4302553088
+cache_dropped_bytes=8629027399
+device_bytes=4294967296
+fault_after_ms=10061.74517
+fault_device_used_before_bytes=0
+fault_device_used_bytes=0
+fault_helper_failed_ms=182000
+fault_read_bytes=1056624640
+live_interruption_ms=11511.65578
+live_ops_before_durable=3
+live_request_to_ack_ms=11546.023424
+live_request_to_durable_ms=16492.251136
+live_snapshot_bytes=4324032099
+source_peak_rss_bytes=10597392384
+source_pss_bytes=5018174464
+stop_durable_listing_ms=10.477709
+stop_request_to_ack_ms=9461.253376
+stop_snapshot_bytes=4324040291
+stop_snapshot_files=795
+stop_to_durable_ms=14201.25824
 
 ######## i3-40g-cold-base
      Running `target/debug/xtask bench gpu-parity --columns warden --runs 1 --vram-sizes 40GiB --json <out>/i3-40g-cold-base.json`
@@ -6554,6 +6627,21 @@ failed repeats:
 - warden 40 GiB run 0: StartFromManifest failed (-14): GPU setup failed: GPU resume failed: checkpoint helper timed out (sandbox exec: Connection timed out (os error 110)) (stderr: rvisor-warden: GPU checkpoint resume failed after 180005 ms | rvisor-warden: GPU checkpoint resume read: backend=Auto page_in_calls=203567 pages_faulted=5983868 blob_reads=93552 bytes_read=24509923328 zero_faults=110014 warm_cache_hits=0 | rvisor-warden: start from manifest failed: GPU setup failed: GPU resume failed: checkpoint helper timed out (sandbox exec: Connection timed out (os error 110)))
 xtask error: `cargo xtask bench (--release)` failed (exit status: 1)
 exit=1
+######## i3-40g-cold-base: the values of this failed row in its --json file (rows[0].values)
+cache_dropped_bytes=85939058973
+device_bytes=42949672960
+live_interruption_ms=96933.360109
+live_ops_before_durable=1
+live_request_to_ack_ms=96933.057024
+live_request_to_durable_ms=104821.156096
+live_snapshot_bytes=42979047886
+source_peak_rss_bytes=97140637696
+source_pss_bytes=48284668928
+stop_durable_listing_ms=78.601942
+stop_request_to_ack_ms=80646.625024
+stop_snapshot_bytes=42979056078
+stop_snapshot_files=5466
+stop_to_durable_ms=98845.507328
 
 ######## i4-40g-cold-fix
      Running `target/debug/xtask bench gpu-parity --columns warden --runs 1 --vram-sizes 40GiB --warden <bound>/rvisor-warden --json <out>/i4-40g-cold-fix.json`
@@ -6816,6 +6904,33 @@ failed repeats:
 - warden 4 GiB run 0: warden exited with exit status: 1: rvisor-warden: GPU checkpoint resume failed after 215952 ms | rvisor-warden: GPU checkpoint resume read: backend=Auto page_in_calls=127505 pages_faulted=1050428 blob_reads=16467 bytes_read=4302553088 zero_faults=111038 warm_cache_hits=0 longest_gap_ms=182000 | rvisor-warden: start from manifest failed: GPU setup failed: GPU resume failed: checkpoint helper timed out (sandbox exec: Connection timed out (os error 110)) | rvisor-warden: GPU restore teardown still blocked 5s after start failure
 xtask error: `cargo xtask bench (--release)` failed (exit status: 1)
 exit=1
+######## j2-4g-stall-6bd7: the values of this failed row in its --json file (rows[0].values)
+backing_blob_reads=16467
+backing_page_in_calls=127505
+backing_pages_faulted=1050428
+backing_read_bytes=4302553088
+cache_dropped_bytes=8629027399
+device_bytes=4294967296
+fault_after_ms=10044.23901
+fault_device_used_before_bytes=0
+fault_device_used_bytes=0
+fault_helper_failed_ms=215952
+fault_read_bytes=1056100352
+fault_to_exit_ms=213177.577712
+fault_to_reply_ms=207969.81798999998
+live_interruption_ms=11193.84822
+live_ops_before_durable=3
+live_request_to_ack_ms=11227.439616
+live_request_to_durable_ms=16347.762432
+live_snapshot_bytes=4324032099
+resume_longest_gap_ms=182000
+source_peak_rss_bytes=10596827136
+source_pss_bytes=5018159104
+stop_durable_listing_ms=10.046481
+stop_request_to_ack_ms=9076.915968
+stop_snapshot_bytes=4324040291
+stop_snapshot_files=799
+stop_to_durable_ms=13565.9136
 
 ######## j3-4g-terminate-6bd7-b
      Running `target/debug/xtask bench gpu-parity --columns warden --runs 1 --vram-sizes 4GiB --restore-fault terminate --restore-fault-after 10 --restore-fault-reply-within 5 --warden <answer>/rvisor-warden --json <out>/j3-4g-terminate-6bd7-b.json`
@@ -6868,7 +6983,7 @@ exit=0
 <summary>Output of the checks before command 1, and of the two warden builds (`<work>` is the directory holding the checkouts; click to expand)</summary>
 
 ```text
-######## checks at ccd92d24 (the last line but one is the sha256 prefix of <bound>/rvisor-warden)
+######## checks at ccd92d24 (the last line but one is the sha256 prefix of the progress-bound warden where it was built)
 15:38:09Z
 fmt exit=0
 xtask check exit=0
@@ -6879,7 +6994,7 @@ test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; fini
 fixed warden: b9c3b5859b87989b 1 line(s) of help name --gpu-resume-stall-ms
 15:38:45Z
 
-######## build of fdee9be3
+######## build of fdee9be3 (one line, a listing of the built file with its owner, is left out; the last line but one is its sha256 prefix)
 15:30:11Z
    Compiling rvisor-warden-snapshot v0.1.0 (<work>/kfix/crates/rvisor-warden-snapshot)
    Compiling rvisor-worker-pager v0.1.0 (<work>/kfix/crates/rvisor-worker-pager)
@@ -6890,7 +7005,7 @@ build exit=0
 b9c3b5859b87989b
 15:30:44Z
 
-######## build of 6bd7c662, with the sha256 prefixes of both wardens
+######## build of 6bd7c662, then the sha256 prefixes of the copy of the progress-bound warden that commands 1 to 8 had used from its build location, and of this one
 16:44:12Z
    Compiling rvisor-warden-volume v0.1.0 (<work>/kfix2/crates/rvisor-warden-volume)
    Compiling rvisor-warden-gpu v0.1.0 (<work>/kfix2/crates/rvisor-warden-gpu)
