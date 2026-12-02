@@ -8747,68 +8747,102 @@ mod x86_64_machine_tests {
             return;
         }
         let elf = build_two_vcpu_spinner_elf(0x20_5000, 0x1_0000);
-        let config = |last_len, prepare| {
-            let device = |len, prepare| {
+        let config = |lens: &[u64], mut first_prepare: Option<MappedPrepare>| {
+            let mut cfg = spinner_config();
+            let device = |&len| {
                 Mapped::Lazy(LazyMapped {
                     len,
                     missing: Some(vec![]),
-                    prepare,
+                    prepare: first_prepare.take(),
                     resolve: Box::new(|_, _, _| unreachable!()),
                 })
             };
-            let mut cfg = spinner_config();
-            cfg.extra.mapped = vec![device(PMEM_ALIGN, prepare), device(last_len, None)];
+            cfg.extra.mapped = lens.iter().map(device).collect();
             cfg
         };
-        let mut machine =
-            X86_64Machine::start(config(PMEM_ALIGN, None), &mut Cursor::new(&elf)).unwrap();
-        machine.pause().unwrap();
-        let mut state = machine.save_state().unwrap();
-        assert_eq!(machine.stop(), MachineExit::Stopped);
-        drop(machine);
+        let saved = |lens: &[u64]| {
+            let mut machine =
+                X86_64Machine::start(config(lens, None), &mut Cursor::new(&elf)).unwrap();
+            machine.pause().unwrap();
+            let state = machine.save_state().unwrap();
+            assert_eq!(machine.stop(), MachineExit::Stopped);
+            state
+        };
+        // The state with EAX[7:0] of its view's CPUID.80000008H replaced, and the header's digest.
+        let with_bits = |state: &[u8], bits: u8| {
+            let mut state = state.to_vec();
+            let (view, end) = snapshot_section_bounds(&state)[4];
+            let count = u32::from_le_bytes(state[view + 4..view + 8].try_into().unwrap()) as usize;
+            let leaf = state[view + 8..view + 8 + count * 28]
+                .as_chunks_mut::<28>()
+                .0
+                .iter_mut()
+                .find(|entry| entry[..4] == 0x8000_0008u32.to_le_bytes())?;
+            leaf[12] = bits;
+            let digest = sha2::Sha256::digest([&state[..8], &state[view..end]].concat());
+            state[12..44].copy_from_slice(&digest);
+            Some(state)
+        };
+        let restores = |state: &[u8], lens: &[u64]| {
+            [
+                X86_64Machine::restore_mapped(config(lens, None), state, &[]).err(),
+                X86_64Machine::restore_partial(config(lens, None), state, &[(0, 0)], |_| {
+                    Ok(|_, _| Ok(()))
+                })
+                .err(),
+            ]
+        };
 
-        let sections = snapshot_section_bounds(&state);
-        let (view, end) = sections[4];
-        let bits = X86_64::phys_addr_bits(&state[view..end]).unwrap();
+        let ram_only = saved(&[]);
+        let (view, end) = snapshot_section_bounds(&ram_only)[4];
+        let bits = X86_64::gpa_bits(&ram_only[view..end]).unwrap();
         let limit = 1u64 << bits;
         let start = device_memory_start(MIN_RAM_BYTES).unwrap().raw();
-        eprintln!("built Vivid machine reports {bits} physical address bits");
+        eprintln!("built Vivid machine maps {bits} guest physical address bits");
         let refused = Some(Error::Device(
             "a mapped file does not fit in the guest's address space",
         ));
-        // The first device fits, but even its prepare callback must never run.
+
+        // Built view: the last device ends 2 MiB above the limit, or the first does when nothing
+        // fits above RAM. Either way the first device's prepare callback must never run.
         let first_prepare: MappedPrepare = Box::new(|_| panic!("reserved the first device"));
+        let last = limit.saturating_sub(start).max(PMEM_ALIGN);
         assert_eq!(
             X86_64Machine::build(
-                config(limit - start, Some(first_prepare)),
+                config(&[PMEM_ALIGN, last], Some(first_prepare)),
                 &mut Cursor::new(&elf)
             )
             .err(),
             refused,
         );
 
-        // A saved machine with a narrower view: the same two devices cross 4 GiB.
-        let count = u32::from_le_bytes(state[view + 4..view + 8].try_into().unwrap()) as usize;
-        let leaf = state[view + 8..view + 8 + count * 28]
-            .as_chunks_mut::<28>()
-            .0
-            .iter_mut()
-            .find(|entry| entry[..4] == 0x8000_0008u32.to_le_bytes())
-            .unwrap();
-        leaf[12] = 32;
-        let digest = sha2::Sha256::digest([&state[..8], &state[view..end]].concat());
-        state[12..44].copy_from_slice(&digest);
+        // Saved view too narrow for RAM alone, with no device.
+        let Some(narrow) = with_bits(&ram_only, 24) else {
+            eprintln!("the built view has no CPUID leaf 0x8000_0008 to edit: saved cases not run");
+            return;
+        };
+        let ram_refused = Some(Error::RamSizeOverflow {
+            bytes: MIN_RAM_BYTES,
+        });
         assert_eq!(
-            X86_64Machine::restore_mapped(config(PMEM_ALIGN, None), &state, &[]).err(),
-            refused
+            X86_64Machine::restore(config(&[], None), &narrow, &mut Cursor::new(&[])).err(),
+            ram_refused
         );
-        assert_eq!(
-            X86_64Machine::restore_partial(config(PMEM_ALIGN, None), &state, &[(0, 0)], |_| {
-                Ok(|_, _| Ok(()))
-            })
-            .err(),
-            refused,
-        );
+        assert_eq!(restores(&narrow, &[]), [ram_refused; 2]);
+
+        // Saved views narrower than the built one, from a machine whose two devices fit.
+        let lens = [PMEM_ALIGN, 1 << 32];
+        if start + PMEM_ALIGN + (1 << 32) > limit {
+            eprintln!("{bits} bits leave no room for two devices: saved device cases not run");
+            return;
+        }
+        let seed = saved(&lens);
+        // At 33 bits only the last device crosses; at 32 bits both are outside.
+        assert!(start + PMEM_ALIGN <= 1 << 33 && start + PMEM_ALIGN + (1 << 32) > 1 << 33);
+        for bits in [33, 32] {
+            let state = with_bits(&seed, bits).unwrap();
+            assert_eq!(restores(&state, &lens), [refused; 2]);
+        }
     }
 
     #[test]

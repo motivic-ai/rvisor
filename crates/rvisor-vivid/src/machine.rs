@@ -2425,19 +2425,27 @@ mod tests {
 
     const VIRTIO_MMIO_SIZE: u64 = 0x1000;
 
+    /// A machine view whose CPUID.80000008H:EAX gives `bits` physical and 48 linear address bits.
+    #[cfg(target_arch = "x86_64")]
+    fn view_with_physical_bits(bits: u32) -> Vec<u8> {
+        let max_leaf = [0x8000_0000, 0, 0, 0x8000_0008, 0, 0, 0];
+        let widths = [0x8000_0008, 0, 0, 0x3000 | bits, 0, 0, 0];
+        [[4096, 2].as_slice(), &max_leaf, &widths]
+            .concat()
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect()
+    }
+
     #[cfg(target_arch = "x86_64")]
     #[test]
     fn mapped_devices_fit_up_to_the_cpuid_limit() {
         use crate::x86_64::layout::{MIN_RAM_BYTES, MMIO_WINDOW_END};
         use rvisor_kernel_platform::kvm::x86_64::X86_64;
 
-        // CPUID.80000008H:EAX advertises 36 physical and 48 linear address bits.
-        let view: Vec<_> = [4096u32, 1, 0x8000_0008, 0, 0, 0x3024, 0, 0, 0]
-            .into_iter()
-            .flat_map(u32::to_le_bytes)
-            .collect();
+        let view = view_with_physical_bits(39);
         let limit = X86_64::physical_address_end(&view).unwrap();
-        let capacity = (1 << 36) - MMIO_WINDOW_END;
+        let capacity = (1 << 39) - MMIO_WINDOW_END;
         let base = GuestAddress(MMIO_WINDOW_END);
         let device = |len| {
             Mapped::Lazy(LazyMapped {
@@ -2459,7 +2467,7 @@ mod tests {
             place(&devices),
             Ok(vec![
                 (base, capacity - PMEM_ALIGN),
-                (GuestAddress((1 << 36) - PMEM_ALIGN), PMEM_ALIGN),
+                (GuestAddress((1 << 39) - PMEM_ALIGN), PMEM_ALIGN),
             ])
         );
         devices.push(device(PMEM_ALIGN));
@@ -2473,11 +2481,8 @@ mod tests {
         use crate::x86_64::layout::{MMIO_WINDOW_END, MMIO_WINDOW_START, RAM_ALIGN, ram_regions};
         use rvisor_kernel_platform::kvm::x86_64::X86_64;
 
-        let view: Vec<_> = [0u32, 1, 0x8000_0008, 0, 0, 36, 0, 0, 0]
-            .into_iter()
-            .flat_map(u32::to_le_bytes)
-            .collect();
-        let limit = 1 << 36;
+        let view = view_with_physical_bits(39);
+        let limit = 1 << 39;
         let fits = limit - (MMIO_WINDOW_END - MMIO_WINDOW_START);
         let check =
             |bytes| physical_address_end::<X86_64>(&view, bytes, &ram_regions(bytes).unwrap());

@@ -154,7 +154,7 @@ impl VividArch for X86_64 {
     const SNAPSHOT_MAGIC: &'static [u8; 8] = crate::snapshot::X86_64_MAGIC;
 
     fn physical_address_end(view: &[u8]) -> Result<u64, Error> {
-        let bits = Self::phys_addr_bits(view).map_err(Error::Platform)?;
+        let bits = Self::gpa_bits(view).map_err(Error::Platform)?;
         1u64.checked_shl(u32::from(bits))
             .ok_or(Error::Platform(PlatformError::InvalidArgument))
     }
