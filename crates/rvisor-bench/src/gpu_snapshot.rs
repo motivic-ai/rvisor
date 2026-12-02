@@ -55,6 +55,7 @@ const MIN_CHECKPOINT_DRIVER_MAJOR: u32 = 550;
 
 const BROKER_READY_TIMEOUT: Duration = Duration::from_secs(10);
 const SCENARIO_TIMEOUT: Duration = Duration::from_secs(180);
+pub(crate) const REAP_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Configuration for `rvisor-bench gpu-snapshot`.
 #[derive(Clone, Debug, PartialEq)]
@@ -2411,8 +2412,14 @@ impl ControlWardenSession {
             }
             thread::sleep(Duration::from_millis(10));
         };
-        self.child.kill_and_wait();
-        Err(error)
+        if self.child.kill_and_wait_for(REAP_TIMEOUT) {
+            Err(error)
+        } else {
+            Err(format!(
+                "{error}; not reaped within {}s of SIGKILL",
+                REAP_TIMEOUT.as_secs()
+            ))
+        }
     }
 
     pub(crate) fn set_read_timeout(&mut self, timeout: Duration) {

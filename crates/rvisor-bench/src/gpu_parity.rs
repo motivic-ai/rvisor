@@ -49,7 +49,7 @@ use crate::gpu::{
     sudo_noninteractive_ok, validate_confined_dir, write_gpu_oci_bundle,
 };
 use crate::gpu_snapshot::{
-    ControlWardenSession, StampedLog, TempDirGuard, find_in_path, parse_blob_id_hex,
+    ControlWardenSession, REAP_TIMEOUT, StampedLog, TempDirGuard, find_in_path, parse_blob_id_hex,
     read_kernel_release, read_nvidia_driver_version, realtime_ns, resolve_sibling_bin,
     run_command_with_timeout, select_host_gpu, spawn_gpuio_broker, verify_committed_gpu_manifest,
 };
@@ -1224,7 +1224,12 @@ fn record_tree(root: u32, tree: &mut FaultTree) -> Result<(), String> {
         }
         tree.insert(pid, (start, fd));
     }
-    Ok(())
+    match tree.get(&root) {
+        Some((_, fd)) if !pidfd_exited(fd, Instant::now())? => Ok(()),
+        _ => Err(format!(
+            "destination warden {root} had exited before the fault"
+        )),
+    }
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -2027,13 +2032,20 @@ fn fault_restore_warden(
         }
     });
     let survivors = check_survivors(tree);
-    broker.kill_and_wait();
+    let reaped = if broker.kill_and_wait_for(REAP_TIMEOUT) {
+        Ok(())
+    } else {
+        Err(format!(
+            "the broker was not reaped within {}s of SIGKILL",
+            REAP_TIMEOUT.as_secs()
+        ))
+    };
     let memory = check_device_memory(row, ctx.gpu_uuid, before);
     if let Some(ms) = session.helper_failed_ms() {
         row.set("fault_helper_failed_ms", ms);
     }
     set_backing_counters(row, &session.resume_read_line(Duration::from_millis(500)));
-    let errors: Vec<_> = [answer, exit, recorded, survivors, memory]
+    let errors: Vec<_> = [answer, exit, recorded, survivors, reaped, memory]
         .into_iter()
         .filter_map(Result::err)
         .collect();
@@ -2662,6 +2674,26 @@ mod tests {
         for invalid in ["", "[N/A]", "12\n3\n", "18446744073709551615"] {
             assert_eq!(parse_device_memory_bytes(invalid), None);
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_warden_that_exited_before_the_fault_fails_the_recording() {
+        let mut child = ChildGuard::new(
+            Command::new("sleep")
+                .arg("60")
+                .spawn()
+                .expect("spawn sleep"),
+        );
+        let pid = child.inner_mut().id();
+        let mut tree = FaultTree::new();
+        assert_eq!(record_tree(pid, &mut tree), Ok(()));
+        child.inner_mut().kill().expect("kill sleep");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        assert_eq!(pidfd_exited(&tree[&pid].1, deadline), Ok(true));
+        let error = record_tree(pid, &mut FaultTree::new()).unwrap_err();
+        assert!(error.contains("had exited before the fault"), "{error}");
+        assert!(child.kill_and_wait_for(Duration::from_secs(5)));
     }
 
     #[test]

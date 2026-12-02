@@ -6262,8 +6262,9 @@ T 14:20:54 MemFree:181619 Cached:38082 Dirty:22 Writeback:0 Shmem:314 AnonHugePa
 ## GPU restore under a fault on one card: `Terminate` mid-restore, a stopped broker, and the helper's bound (`cargo xtask bench gpu-parity --restore-fault`, issue 2138)
 
 The parity scoreboard of the record above with one fault injected into the restore from the stop snapshot while it
-still reads from storage, and the same restores without a fault, on three wardens: the warden built at `ccd92d24`
-("base"), and two commits of pull request 2174 (kernel swath) passed with `--warden`. `--restore-fault` exists only in
+still reads from storage, and the same restores without a fault. The first chain (commands 1 to 11) is on three
+wardens: the warden built at `ccd92d24` ("base"), and two commits of pull request 2174 (kernel swath) passed with
+`--warden`; a second chain (commands 12 to 17) follows further down. `--restore-fault` exists only in
 the Warden column, and every invocation here selected the Warden column only.
 
 - **Commands (eleven invocations, in this order; `<bound>` and `<answer>` are the two other wardens, below):**
@@ -6289,7 +6290,8 @@ the Warden column, and every invocation here selected the Warden column only.
 - **Commit:** the scoreboard, the broker and the base warden are `ccd92d24ae584fbf488c02b12d65b5d0213391ca`, an
   ancestor of this branch's head. The merge with `main` that followed left `gpu_parity.rs` and `gpu_snapshot.rs` as
   they were and changed other files of the workspace, among them the command lines of the warden and of its broker
-  (`rvisor-warden/src/cli.rs`, `rvisor-warden-gpuio/src/cli.rs`); nothing was rerun after it. `<bound>` is
+  (`rvisor-warden/src/cli.rs`, `rvisor-warden-gpuio/src/cli.rs`); nothing of the first chain was rerun after it
+  (the second chain runs two of its configurations on the later base). `<bound>` is
   `rvisor-warden` of `fdee9be3e570f13be028b46ae4140dbf9d2eefba` ("progress bound": the helper's resume fails after
   180 s in which the warden's backing counters did not move, instead of after 180 s in total, and `Terminate` cancels
   it); `<answer>` is `rvisor-warden` of `6bd7c662c6fc6c61e1e563b8025fc664f0643d28`, its child ("answer first": a
@@ -6307,8 +6309,9 @@ the Warden column, and every invocation here selected the Warden column only.
   615.71.09, root filesystem ext4 on an NVMe volume, no `/dev/kvm`. No build or other benchmark of this record's
   author ran during a measurement (the first invocation compiled the scoreboard for 8 s before the benchmark
   started). Beside commands 1 to 8 ran a sampler of the host's memory counters (about every 5 s) and a `bpftrace`
-  script with one kernel probe, `kprobe:user_proactive_reclaim`, started by the chain's script before command 1 and
-  ended after command 8; during command 3 a debugger attached to the destination's warden three times, once it was
+  script with one kernel probe, `kprobe:user_proactive_reclaim`, which by the author's account the chain's script started before command 1
+  and ended after command 8 (the script's capture holds only its attach line, for that probe and the timer that
+  ends it, so neither the probe's name nor its coverage can be read from the capture); during command 3 a debugger attached to the destination's warden three times, once it was
   200 s, 300 s and 616 s old, to print its stacks. Not bare metal.
 - **Checks at `ccd92d24`, same host, before command 1:** `cargo fmt --all -- --check` exit 0; `cargo xtask check` exit
   0; `cargo xtask test rvisor-bench gpu` exit 0 (57 + 7 + 8 passed).
@@ -6322,7 +6325,8 @@ seconds after the start it records the destination's process tree and what the t
 injects the fault: `terminate` sends `Terminate` with no grace on the control socket; `stall-broker` sends `SIGSTOP`
 to the destination's broker, which stands in for a broker that does not return from the driver.
 
-The row fails with the reasons joined, one from each of these that does not hold:
+The row fails with the errors of five checks joined (the injection and the answer, the exit, the recording of
+the tree, survivors, the card's memory):
 
 - the answer: it arrives after the fault, and it is an `Error` with correlation id 1 (or, for `terminate`, an
   `Exited` for the job); with `--restore-fault-reply-within`, it arrives within that many seconds of the fault
@@ -6340,8 +6344,11 @@ The row fails with the reasons joined, one from each of these that does not hold
 longest interval in which the warden saw no change in the sum of its backing counters during the helper's resume,
 from the start of the resume to the helper's return; times of single page reads are not recorded.
 
-A failed row prints no values in the scoreboard's table. Its cells below are from its row in the `--json` file
-(`rows[0].values`), which is printed after that invocation's output in the raw block.
+A failed row prints no values in the scoreboard's table. Its numeric cells below are from its row in the `--json`
+file (`rows[0].values`), which is printed after that invocation's output in the raw block; the answer is from the
+harness's `StartFromManifest reply:` line in a fault invocation and from the `StartFromManifest failed` text of
+`rows[0].error` in the one failed invocation without a fault, the reason from `rows[0].error` and the exit status
+from the `exit=` line appended to each invocation's output.
 
 ### `Terminate` while the destination reads
 
@@ -6396,7 +6403,8 @@ The base warden answered `Ready` 24,417 ms after the `Terminate`, with
   waits between the failure and the answer. The exit status is the only reason the row gives.
 
 The two stopped-broker rows are one invocation each, with six other invocations and a build between them, on
-wardens two commits apart; they show two outcomes, not a measured difference. The warden in between ("progress
+two wardens, the second with both of the kernel swath's changes on top of the first's source; they show two
+outcomes, not a measured difference. The warden in between ("progress
 bound") was not run with a stopped broker at this commit of the scoreboard.
 
 ### The same restores with no fault
@@ -6425,6 +6433,91 @@ progress the same restore completed and passed the probe's full check, with a lo
 both restores read 0 MiB from storage (`restore_disk_read_bytes`, `live_restore_disk_read_bytes`); that says what
 the two restores read, not that every page of the snapshots stayed resident throughout.
 
+### A second chain: the warden that calls the broker abandon
+
+After the eleven invocations above, the kernel swath pushed `6da54c285a0c97ceff863d3329aa428d39811875` on the branch
+of pull request 2174 ("abandon": "answer first" merged with pull request 2206's branch at `b41ecbca` and with pull
+request 2093's head, plus a call of `InstalledSandboxGpus::abandon_broker()` where the warden kills a sandbox). Six
+more invocations, the same day on the same machine and card:
+
+- **Commands, in this order,** each with `--columns warden --runs 1 --vram-sizes 4GiB` and `--json <file>`:
+
+  12. `cargo xtask bench gpu-parity --restore-fault stall-broker --restore-fault-after 10 --warden <abandon>/rvisor-warden`
+  13. `--restore-fault terminate --restore-fault-after 10 --restore-fault-reply-within 5 --warden <abandon>/rvisor-warden`
+  14. command 12 again
+  15. command 13 again
+  16. command 13 without `--warden`
+  17. command 12 without `--warden`.
+
+- **Commit:** the scoreboard, the broker and the base warden of this chain are `48baf950` of this branch (an
+  ancestor of this commit that differs from it in this file only). It is not the scoreboard of the first chain:
+  between `ccd92d24` and `48baf950` the merge with `main` raised the control protocol's version from 5 to 6
+  (`PROTOCOL_VERSION` in `rvisor-protocol`, the only version accepted on the wire), so by the source a scoreboard
+  built at `ccd92d24` sends frames that a warden built at `6da54c28` refuses; that pairing was not tried.
+  `gpu_parity.rs` and `gpu_snapshot.rs` are the same at both. So the rows of this chain are compared with each other, and with the
+  first chain only as outcomes. `<abandon>` was built with `cargo build --release -p rvisor-warden` in an extraction
+  of its commit (`git archive`), with every source file touched first. After the chain the author compared both
+  trees that had been built with their commits, blob by blob (2,263 and 2,267 files, none different); the output of
+  that comparison is not in this file.
+- **Toolchain, profile and machine:** as above. No sampler, probe or debugger ran beside this chain.
+- **Checks at `48baf950`, same host, before command 12:** `cargo fmt --all -- --check` exit 0;
+  `cargo xtask test rvisor-bench gpu` exit 0 (57 + 7 + 8 passed). `cargo xtask check` was not run at this commit on
+  this host.
+
+#### A stopped broker
+
+| | base of `48baf950` | abandon | abandon, again |
+|---|---|---|---|
+| fault injected after the start message (`fault_after_ms`) | 10,044 ms | 10,044 ms | 10,044 ms |
+| read from storage by the destination by then (`fault_read_bytes`) | 1,064 MiB | 1,006 MiB | 1,017 MiB |
+| answer to `StartFromManifest` | none: the harness's read of the control socket timed out after 600 s | `Error (-14)`, id 1: `GPU setup failed: GPU resume failed: checkpoint helper timed out (sandbox exec: Connection timed out (os error 110))` | `Error (-14)`, id 1: `GPU setup failed: GPU resume failed: checkpoint helper timed out (sandbox exec: Connection timed out (os error 110))` |
+| `fault_to_reply_ms` | none | 206,731 | 206,810 |
+| `fault_to_exit_ms` | none | 206,751 | 206,820 |
+| the warden's `resume failed after` (`fault_helper_failed_ms`) | 182,000 | 215,183 | 215,244 |
+| `resume_longest_gap_ms` | none | 182,000 | 182,000 |
+| `backing_read_bytes` | 4,103 MiB | 4,103 MiB | 4,103 MiB |
+| card before the destination / after its end | 0 MiB / 0 MiB | 0 MiB / 0 MiB | 0 MiB / 0 MiB |
+| the row | fails: no answer (the read of the control socket timed out); the warden did not exit within 30 s | passes | passes |
+| exit status of the command | 1 | 0 | 0 |
+
+#### `Terminate` while the destination reads
+
+| | base of `48baf950` | abandon | abandon, again |
+|---|---|---|---|
+| fault injected after the start message (`fault_after_ms`) | 10,055 ms | 10,044 ms | 10,043 ms |
+| read from storage by the destination by then (`fault_read_bytes`) | 1,015 MiB | 1,016 MiB | 1,018 MiB |
+| answer to `StartFromManifest` | `Ready`, id 1 | `Error (-14)`, id 1: `GPU setup failed: GPU resume cancelled (sandbox exec: Operation canceled (os error 125))` | `Error (-14)`, id 1: `GPU setup failed: GPU resume cancelled (sandbox exec: Operation canceled (os error 125))` |
+| `fault_to_reply_ms` | 24,263 | 781 | 760 |
+| `fault_to_exit_ms` | 25,602 | 791 | 770 |
+| the warden's `resume failed after` (`fault_helper_failed_ms`) | none | 10,048 | 10,050 |
+| `resume_longest_gap_ms` | none | 105 | 105 |
+| `backing_read_bytes` | 4,104 MiB | 1,019 MiB | 1,021 MiB |
+| card before the destination / after its end | 0 MiB / 0 MiB | 0 MiB / 0 MiB | 0 MiB / 0 MiB |
+| the row | fails: the answer after `Terminate` was `Ready` | passes | passes |
+| exit status of the command | 1 | 0 | 0 |
+
+- **A stopped broker.** On "abandon" the row passes in both invocations: the start is answered with an `Error`
+  206,731 ms and 206,810 ms after the
+  fault, the harness sees the warden's exit, with a success status,
+  20 ms and
+  10 ms after it has read the answer (it sends
+  `Terminate` and then polls every 10 ms), none of the processes recorded at the fault is alive 5 s later and the
+  card reads 0 MiB. The base of this chain behaves as the base of the first:
+  no answer within the 600 s of the read, and no exit within 30 s of the harness's `Terminate`.
+- **The time to the answer** in these two invocations is close to the one invocation on "answer first"
+  (207,970 ms, on the other scoreboard); they do not establish that it is the same. By the kernel lead's account on issue 2138
+  the abandon is called where the warden kills the sandbox, which on this path is after the bound has fired, so it
+  frees the teardown and does not shorten the wait for the bound.
+- **`Terminate`.** 781 ms and
+  760 ms on "abandon"; the base answers `Ready` after
+  24,263 ms.
+- **Limits.** 4 GiB only; each base once and each "abandon" row twice, on a shared virtual machine. `6da54c28` was
+  the head of pull request 2174 when this was written and not meant to be its last: the kernel lead had accepted
+  three findings of its review and planned a successor (the kill is to be pending before the abandon; the
+  sandbox's GPU owner is to be kept until the last descriptor is closed, for a `Terminate` with a grace followed by
+  an escalation; the forced exit is not to depend on writing its diagnostic). These rows take none of the last two
+  paths, and they are results for `6da54c28`.
+
 ### What Is Decided vs Open
 
 - **Checked on a card, not decided here: the bound by progress (pull request 2174, a draft when this was written).**
@@ -6439,12 +6532,14 @@ the two restores read, not that every page of the snapshots stayed resident thro
   `Error` 699 ms and 1,500 ms after
   the `Terminate`; the base (command 2) answered `Ready` after 24,417 ms. On
   "answer first" the two invocations took 693 ms and
-  690 ms. Three passing observations at 4 GiB; whether the two wardens
+  690 ms. Three passing observations at 4 GiB in the first chain (commands 1, 9 and 11); whether the two wardens
   differ here is not established by them. The kernel lead states that on this path the answer follows the teardown
   on "answer first" too.
-- **Open: a stopped broker.** On "answer first" the start is answered and the process ends with status 1; the row
-  still fails. A client-side call that ends the two waits seen in the base warden's stacks is pull request 2206; a
-  warden that makes that call has not been run here.
+- **Checked on a card, at 4 GiB, twice: with the abandon call a stopped broker did not hold the warden** (the
+  second chain: the row passes in both invocations on `6da54c28`, and fails on the base of the same scoreboard).
+  On "answer first" alone the start is answered and the process ends with status 1. The client-side call is pull
+  request 2206 and the call site pull request 2174; neither was on `main` when this was written, and a successor of
+  `6da54c28` was planned.
 - **Open: 180 s as the value of the bound.** Nothing here varies it.
 - **Open: what evicts a kept snapshot on this host** (the record above). The `bpftrace` script printed its attach
   line and no event; its output carries no start or end time of its own.
@@ -6455,8 +6550,10 @@ the two restores read, not that every page of the snapshots stayed resident thro
   stopped before the read starts or after it ends; a broker that is killed instead of stopped.
 - `terminate` at 40 GiB on the base warden and on "answer first" at this commit of the scoreboard; the base warden
   at 40 GiB with the cache kept and at 16 GiB in this chain (the record above has both at other commits).
-- A warden that calls the broker abandon (pull request 2206 and the call on pull request 2174's branch).
-- Any repeat: every cell is one invocation, except `terminate` at 4 GiB on "answer first", which ran twice.
+- With the abandon call: 16 GiB and 40 GiB; a `Terminate` with a grace followed by an escalation; a forced exit
+  whose diagnostic cannot be written; and the planned successor of `6da54c28` on pull request 2174.
+- Repeats: every condition ran once, except three that ran twice: `terminate` at 4 GiB on "answer first"
+  (commands 9 and 11), and `stall-broker` and `terminate` at 4 GiB on "abandon" (commands 12 and 14, 13 and 15).
 - The native and `runsc` columns: the fault mode has none, and the four invocations without a fault did not select
   them. Another machine, a second card, MIG, arm64, bare metal.
 - Runs of an earlier, unpushed version of the fault mode are on issue 2138 as claims and are not part of this record.
@@ -6980,6 +7077,304 @@ exit=0
 </details>
 
 <details>
+<summary>Raw output of the six invocations of the second chain, in the order they ran, with the same omissions and replacements and `<abandon>` for the third warden's directory; then the output of its checks and of the warden's build (click to expand)</summary>
+
+```text
+######## k1-4g-stall-6da54c28
+     Running `target/debug/xtask bench gpu-parity --columns warden --runs 1 --vram-sizes 4GiB --restore-fault stall-broker --restore-fault-after 10 --warden <abandon>/rvisor-warden --json <out>/k1-4g-stall-6da54c28.json`
+     Running `target/release/rvisor-bench gpu-parity --columns warden --runs 1 --vram-sizes 4GiB --restore-fault stall-broker --restore-fault-after 10 --warden <abandon>/rvisor-warden --json <out>/k1-4g-stall-6da54c28.json`
+gpu-parity StallBroker StartFromManifest reply: Ok((1, Error { code: -14, message: "GPU setup failed: GPU resume failed: checkpoint helper timed out (sandbox exec: Connection timed out (os error 110))" }))
+gpu-parity [warden 4096MiB run=0]: live_interruption_ms=11585.0 stop_to_durable_ms=13485.3
+=== rvisor GPU checkpoint parity scoreboard ===
+kernel: 7.0.0-1017-aws | driver: 615.71.09 | gpu: NVIDIA L40S | snapshot page cache before each restore: dropped
+probe sha256: c14364d2d07a0df96109b7aed0b18cefba1bf98b1731a9851806dbcba4df017f | runsc: not run
+restore fault: stall-broker after 10 s
+cells: median [min .. max] (n) over the repeats that completed
+
+--- device memory 4 GiB ---
+| metric | warden |
+|---|---|
+| **score** live_interruption_ms | 11585.0 [11585.0 .. 11585.0] (n=1) |
+| **score** stop_to_durable_ms | 13485.3 [13485.3 .. 13485.3] (n=1) |
+| **score** restore_to_ready_ms | unavailable: the normal restores are skipped in fault mode |
+| **score** restore_to_verified_ms | unavailable: the normal restores are skipped in fault mode |
+| live_request_to_ack_ms | 11609.6 [11609.6 .. 11609.6] (n=1) |
+| live_request_to_durable_ms | 16509.0 [16509.0 .. 16509.0] (n=1) |
+| live_ops_before_durable | 2 [2 .. 2] (n=1) |
+| stop_request_to_ack_ms | 9073.4 [9073.4 .. 9073.4] (n=1) |
+| resume_longest_gap_ms | 182000.0 [182000.0 .. 182000.0] (n=1) |
+| fault_after_ms | 10043.8 [10043.8 .. 10043.8] (n=1) |
+| fault_read_bytes | 1006.2 MiB [1006.2 MiB .. 1006.2 MiB] (n=1) |
+| fault_to_reply_ms | 206730.6 [206730.6 .. 206730.6] (n=1) |
+| fault_to_exit_ms | 206750.9 [206750.9 .. 206750.9] (n=1) |
+| fault_helper_failed_ms | 215183.0 [215183.0 .. 215183.0] (n=1) |
+| fault_device_used_before_bytes | 0.0 MiB [0.0 MiB .. 0.0 MiB] (n=1) |
+| fault_device_used_bytes | 0.0 MiB [0.0 MiB .. 0.0 MiB] (n=1) |
+| device_bytes | 4096.0 MiB [4096.0 MiB .. 4096.0 MiB] (n=1) |
+| live_snapshot_bytes | 4123.7 MiB [4123.7 MiB .. 4123.7 MiB] (n=1) |
+| stop_snapshot_bytes | 4123.7 MiB [4123.7 MiB .. 4123.7 MiB] (n=1) |
+| stop_snapshot_files | 798 [798 .. 798] (n=1) |
+| stop_durable_listing_ms | 10.4 [10.4 .. 10.4] (n=1) |
+| backing_page_in_calls | 127505 [127505 .. 127505] (n=1) |
+| backing_pages_faulted | 1050428 [1050428 .. 1050428] (n=1) |
+| backing_blob_reads | 16467 [16467 .. 16467] (n=1) |
+| backing_read_bytes | 4103.2 MiB [4103.2 MiB .. 4103.2 MiB] (n=1) |
+| cache_dropped_bytes | 8229.3 MiB [8229.3 MiB .. 8229.3 MiB] (n=1) |
+| source_peak_rss_bytes | 10105.8 MiB [10105.8 MiB .. 10105.8 MiB] (n=1) |
+| source_pss_bytes | 4785.8 MiB [4785.8 MiB .. 4785.8 MiB] (n=1) |
+exit=0
+
+######## k2-4g-terminate-6da54c28
+     Running `target/debug/xtask bench gpu-parity --columns warden --runs 1 --vram-sizes 4GiB --restore-fault terminate --restore-fault-after 10 --restore-fault-reply-within 5 --warden <abandon>/rvisor-warden --json <out>/k2-4g-terminate-6da54c28.json`
+     Running `target/release/rvisor-bench gpu-parity --columns warden --runs 1 --vram-sizes 4GiB --restore-fault terminate --restore-fault-after 10 --restore-fault-reply-within 5 --warden <abandon>/rvisor-warden --json <out>/k2-4g-terminate-6da54c28.json`
+gpu-parity Terminate StartFromManifest reply: Ok((1, Error { code: -14, message: "GPU setup failed: GPU resume cancelled (sandbox exec: Operation canceled (os error 125))" }))
+gpu-parity [warden 4096MiB run=0]: live_interruption_ms=11992.8 stop_to_durable_ms=14232.6
+=== rvisor GPU checkpoint parity scoreboard ===
+kernel: 7.0.0-1017-aws | driver: 615.71.09 | gpu: NVIDIA L40S | snapshot page cache before each restore: dropped
+probe sha256: c14364d2d07a0df96109b7aed0b18cefba1bf98b1731a9851806dbcba4df017f | runsc: not run
+restore fault: terminate after 10 s, reply within 5 s
+cells: median [min .. max] (n) over the repeats that completed
+
+--- device memory 4 GiB ---
+| metric | warden |
+|---|---|
+| **score** live_interruption_ms | 11992.8 [11992.8 .. 11992.8] (n=1) |
+| **score** stop_to_durable_ms | 14232.6 [14232.6 .. 14232.6] (n=1) |
+| **score** restore_to_ready_ms | unavailable: the normal restores are skipped in fault mode |
+| **score** restore_to_verified_ms | unavailable: the normal restores are skipped in fault mode |
+| live_request_to_ack_ms | 12028.0 [12028.0 .. 12028.0] (n=1) |
+| live_request_to_durable_ms | 17004.0 [17004.0 .. 17004.0] (n=1) |
+| live_ops_before_durable | 3 [3 .. 3] (n=1) |
+| stop_request_to_ack_ms | 10017.7 [10017.7 .. 10017.7] (n=1) |
+| resume_longest_gap_ms | 105.0 [105.0 .. 105.0] (n=1) |
+| fault_after_ms | 10043.8 [10043.8 .. 10043.8] (n=1) |
+| fault_read_bytes | 1015.7 MiB [1015.7 MiB .. 1015.7 MiB] (n=1) |
+| fault_to_reply_ms | 780.6 [780.6 .. 780.6] (n=1) |
+| fault_to_exit_ms | 790.8 [790.8 .. 790.8] (n=1) |
+| fault_helper_failed_ms | 10048.0 [10048.0 .. 10048.0] (n=1) |
+| fault_device_used_before_bytes | 0.0 MiB [0.0 MiB .. 0.0 MiB] (n=1) |
+| fault_device_used_bytes | 0.0 MiB [0.0 MiB .. 0.0 MiB] (n=1) |
+| device_bytes | 4096.0 MiB [4096.0 MiB .. 4096.0 MiB] (n=1) |
+| live_snapshot_bytes | 4123.7 MiB [4123.7 MiB .. 4123.7 MiB] (n=1) |
+| stop_snapshot_bytes | 4123.7 MiB [4123.7 MiB .. 4123.7 MiB] (n=1) |
+| stop_snapshot_files | 798 [798 .. 798] (n=1) |
+| stop_durable_listing_ms | 13.0 [13.0 .. 13.0] (n=1) |
+| backing_page_in_calls | 114145 [114145 .. 114145] (n=1) |
+| backing_pages_faulted | 260860 [260860 .. 260860] (n=1) |
+| backing_blob_reads | 4130 [4130 .. 4130] (n=1) |
+| backing_read_bytes | 1019.0 MiB [1019.0 MiB .. 1019.0 MiB] (n=1) |
+| cache_dropped_bytes | 8229.3 MiB [8229.3 MiB .. 8229.3 MiB] (n=1) |
+| source_peak_rss_bytes | 10107.2 MiB [10107.2 MiB .. 10107.2 MiB] (n=1) |
+| source_pss_bytes | 4785.9 MiB [4785.9 MiB .. 4785.9 MiB] (n=1) |
+exit=0
+
+######## k3-4g-stall-6da54c28-b
+     Running `target/debug/xtask bench gpu-parity --columns warden --runs 1 --vram-sizes 4GiB --restore-fault stall-broker --restore-fault-after 10 --warden <abandon>/rvisor-warden --json <out>/k3-4g-stall-6da54c28-b.json`
+     Running `target/release/rvisor-bench gpu-parity --columns warden --runs 1 --vram-sizes 4GiB --restore-fault stall-broker --restore-fault-after 10 --warden <abandon>/rvisor-warden --json <out>/k3-4g-stall-6da54c28-b.json`
+gpu-parity StallBroker StartFromManifest reply: Ok((1, Error { code: -14, message: "GPU setup failed: GPU resume failed: checkpoint helper timed out (sandbox exec: Connection timed out (os error 110))" }))
+gpu-parity [warden 4096MiB run=0]: live_interruption_ms=11236.9 stop_to_durable_ms=13330.0
+=== rvisor GPU checkpoint parity scoreboard ===
+kernel: 7.0.0-1017-aws | driver: 615.71.09 | gpu: NVIDIA L40S | snapshot page cache before each restore: dropped
+probe sha256: c14364d2d07a0df96109b7aed0b18cefba1bf98b1731a9851806dbcba4df017f | runsc: not run
+restore fault: stall-broker after 10 s
+cells: median [min .. max] (n) over the repeats that completed
+
+--- device memory 4 GiB ---
+| metric | warden |
+|---|---|
+| **score** live_interruption_ms | 11236.9 [11236.9 .. 11236.9] (n=1) |
+| **score** stop_to_durable_ms | 13330.0 [13330.0 .. 13330.0] (n=1) |
+| **score** restore_to_ready_ms | unavailable: the normal restores are skipped in fault mode |
+| **score** restore_to_verified_ms | unavailable: the normal restores are skipped in fault mode |
+| live_request_to_ack_ms | 11272.7 [11272.7 .. 11272.7] (n=1) |
+| live_request_to_durable_ms | 16540.4 [16540.4 .. 16540.4] (n=1) |
+| live_ops_before_durable | 4 [4 .. 4] (n=1) |
+| stop_request_to_ack_ms | 8905.1 [8905.1 .. 8905.1] (n=1) |
+| resume_longest_gap_ms | 182000.0 [182000.0 .. 182000.0] (n=1) |
+| fault_after_ms | 10044.2 [10044.2 .. 10044.2] (n=1) |
+| fault_read_bytes | 1017.4 MiB [1017.4 MiB .. 1017.4 MiB] (n=1) |
+| fault_to_reply_ms | 206809.5 [206809.5 .. 206809.5] (n=1) |
+| fault_to_exit_ms | 206819.7 [206819.7 .. 206819.7] (n=1) |
+| fault_helper_failed_ms | 215244.0 [215244.0 .. 215244.0] (n=1) |
+| fault_device_used_before_bytes | 0.0 MiB [0.0 MiB .. 0.0 MiB] (n=1) |
+| fault_device_used_bytes | 0.0 MiB [0.0 MiB .. 0.0 MiB] (n=1) |
+| device_bytes | 4096.0 MiB [4096.0 MiB .. 4096.0 MiB] (n=1) |
+| live_snapshot_bytes | 4123.7 MiB [4123.7 MiB .. 4123.7 MiB] (n=1) |
+| stop_snapshot_bytes | 4123.7 MiB [4123.7 MiB .. 4123.7 MiB] (n=1) |
+| stop_snapshot_files | 796 [796 .. 796] (n=1) |
+| stop_durable_listing_ms | 10.0 [10.0 .. 10.0] (n=1) |
+| backing_page_in_calls | 127505 [127505 .. 127505] (n=1) |
+| backing_pages_faulted | 1050428 [1050428 .. 1050428] (n=1) |
+| backing_blob_reads | 16467 [16467 .. 16467] (n=1) |
+| backing_read_bytes | 4103.2 MiB [4103.2 MiB .. 4103.2 MiB] (n=1) |
+| cache_dropped_bytes | 8229.3 MiB [8229.3 MiB .. 8229.3 MiB] (n=1) |
+| source_peak_rss_bytes | 10106.9 MiB [10106.9 MiB .. 10106.9 MiB] (n=1) |
+| source_pss_bytes | 4786.3 MiB [4786.3 MiB .. 4786.3 MiB] (n=1) |
+exit=0
+
+######## k4-4g-terminate-6da54c28-b
+     Running `target/debug/xtask bench gpu-parity --columns warden --runs 1 --vram-sizes 4GiB --restore-fault terminate --restore-fault-after 10 --restore-fault-reply-within 5 --warden <abandon>/rvisor-warden --json <out>/k4-4g-terminate-6da54c28-b.json`
+     Running `target/release/rvisor-bench gpu-parity --columns warden --runs 1 --vram-sizes 4GiB --restore-fault terminate --restore-fault-after 10 --restore-fault-reply-within 5 --warden <abandon>/rvisor-warden --json <out>/k4-4g-terminate-6da54c28-b.json`
+gpu-parity Terminate StartFromManifest reply: Ok((1, Error { code: -14, message: "GPU setup failed: GPU resume cancelled (sandbox exec: Operation canceled (os error 125))" }))
+gpu-parity [warden 4096MiB run=0]: live_interruption_ms=11858.1 stop_to_durable_ms=13623.9
+=== rvisor GPU checkpoint parity scoreboard ===
+kernel: 7.0.0-1017-aws | driver: 615.71.09 | gpu: NVIDIA L40S | snapshot page cache before each restore: dropped
+probe sha256: c14364d2d07a0df96109b7aed0b18cefba1bf98b1731a9851806dbcba4df017f | runsc: not run
+restore fault: terminate after 10 s, reply within 5 s
+cells: median [min .. max] (n) over the repeats that completed
+
+--- device memory 4 GiB ---
+| metric | warden |
+|---|---|
+| **score** live_interruption_ms | 11858.1 [11858.1 .. 11858.1] (n=1) |
+| **score** stop_to_durable_ms | 13623.9 [13623.9 .. 13623.9] (n=1) |
+| **score** restore_to_ready_ms | unavailable: the normal restores are skipped in fault mode |
+| **score** restore_to_verified_ms | unavailable: the normal restores are skipped in fault mode |
+| live_request_to_ack_ms | 11894.2 [11894.2 .. 11894.2] (n=1) |
+| live_request_to_durable_ms | 16813.0 [16813.0 .. 16813.0] (n=1) |
+| live_ops_before_durable | 3 [3 .. 3] (n=1) |
+| stop_request_to_ack_ms | 9459.2 [9459.2 .. 9459.2] (n=1) |
+| resume_longest_gap_ms | 105.0 [105.0 .. 105.0] (n=1) |
+| fault_after_ms | 10043.4 [10043.4 .. 10043.4] (n=1) |
+| fault_read_bytes | 1017.7 MiB [1017.7 MiB .. 1017.7 MiB] (n=1) |
+| fault_to_reply_ms | 759.6 [759.6 .. 759.6] (n=1) |
+| fault_to_exit_ms | 769.8 [769.8 .. 769.8] (n=1) |
+| fault_helper_failed_ms | 10050.0 [10050.0 .. 10050.0] (n=1) |
+| fault_device_used_before_bytes | 0.0 MiB [0.0 MiB .. 0.0 MiB] (n=1) |
+| fault_device_used_bytes | 0.0 MiB [0.0 MiB .. 0.0 MiB] (n=1) |
+| device_bytes | 4096.0 MiB [4096.0 MiB .. 4096.0 MiB] (n=1) |
+| live_snapshot_bytes | 4123.7 MiB [4123.7 MiB .. 4123.7 MiB] (n=1) |
+| stop_snapshot_bytes | 4123.7 MiB [4123.7 MiB .. 4123.7 MiB] (n=1) |
+| stop_snapshot_files | 797 [797 .. 797] (n=1) |
+| stop_durable_listing_ms | 12.2 [12.2 .. 12.2] (n=1) |
+| backing_page_in_calls | 114152 [114152 .. 114152] (n=1) |
+| backing_pages_faulted | 261308 [261308 .. 261308] (n=1) |
+| backing_blob_reads | 4137 [4137 .. 4137] (n=1) |
+| backing_read_bytes | 1020.7 MiB [1020.7 MiB .. 1020.7 MiB] (n=1) |
+| cache_dropped_bytes | 8229.3 MiB [8229.3 MiB .. 8229.3 MiB] (n=1) |
+| source_peak_rss_bytes | 10107.0 MiB [10107.0 MiB .. 10107.0 MiB] (n=1) |
+| source_pss_bytes | 4785.7 MiB [4785.7 MiB .. 4785.7 MiB] (n=1) |
+exit=0
+
+######## k5-4g-terminate-base
+     Running `target/debug/xtask bench gpu-parity --columns warden --runs 1 --vram-sizes 4GiB --restore-fault terminate --restore-fault-after 10 --restore-fault-reply-within 5 --json <out>/k5-4g-terminate-base.json`
+     Running `target/release/rvisor-bench gpu-parity --columns warden --runs 1 --vram-sizes 4GiB --restore-fault terminate --restore-fault-after 10 --restore-fault-reply-within 5 --json <out>/k5-4g-terminate-base.json`
+gpu-parity Terminate StartFromManifest reply: Ok((1, Ready))
+gpu-parity [warden 4096MiB run=0]: live_interruption_ms=11305.4 stop_to_durable_ms=13513.8 ERROR: unexpected StartFromManifest answer after Terminate: id 1, Ready
+=== rvisor GPU checkpoint parity scoreboard ===
+kernel: 7.0.0-1017-aws | driver: 615.71.09 | gpu: NVIDIA L40S | snapshot page cache before each restore: dropped
+probe sha256: c14364d2d07a0df96109b7aed0b18cefba1bf98b1731a9851806dbcba4df017f | runsc: not run
+restore fault: terminate after 10 s, reply within 5 s
+cells: median [min .. max] (n) over the repeats that completed
+
+--- device memory 4 GiB ---
+| metric | warden |
+|---|---|
+| **score** live_interruption_ms | failed (see raw rows) |
+| **score** stop_to_durable_ms | failed (see raw rows) |
+| **score** restore_to_ready_ms | unavailable: the normal restores are skipped in fault mode |
+| **score** restore_to_verified_ms | unavailable: the normal restores are skipped in fault mode |
+
+failed repeats:
+- warden 4 GiB run 0: unexpected StartFromManifest answer after Terminate: id 1, Ready
+xtask error: `cargo xtask bench (--release)` failed (exit status: 1)
+exit=1
+######## k5-4g-terminate-base: the values of this failed row in its --json file (rows[0].values)
+backing_blob_reads=16499
+backing_page_in_calls=127537
+backing_pages_faulted=1050662
+backing_read_bytes=4303511552
+cache_dropped_bytes=8629027399
+device_bytes=4294967296
+fault_after_ms=10054.603417999999
+fault_device_used_before_bytes=0
+fault_device_used_bytes=0
+fault_read_bytes=1064226816
+fault_to_exit_ms=25602.408930999998
+fault_to_reply_ms=24262.952778
+live_interruption_ms=11305.370551
+live_ops_before_durable=3
+live_request_to_ack_ms=11340.076032
+live_request_to_durable_ms=16254.972672
+live_snapshot_bytes=4324032099
+source_peak_rss_bytes=10599665664
+source_pss_bytes=5018658816
+stop_durable_listing_ms=10.710898
+stop_request_to_ack_ms=9344.775936
+stop_snapshot_bytes=4324040291
+stop_snapshot_files=798
+stop_to_durable_ms=13513.8368
+
+######## k6-4g-stall-base
+     Running `target/debug/xtask bench gpu-parity --columns warden --runs 1 --vram-sizes 4GiB --restore-fault stall-broker --restore-fault-after 10 --json <out>/k6-4g-stall-base.json`
+     Running `target/release/rvisor-bench gpu-parity --columns warden --runs 1 --vram-sizes 4GiB --restore-fault stall-broker --restore-fault-after 10 --json <out>/k6-4g-stall-base.json`
+gpu-parity StallBroker StartFromManifest reply: Err("read control header failed: Resource temporarily unavailable (os error 11) (stderr: rvisor-warden: GPU checkpoint resume failed after 182000 ms | rvisor-warden: GPU checkpoint resume read: backend=Auto page_in_calls=127505 pages_faulted=1050428 blob_reads=16467 bytes_read=4302553088 zero_faults=111038 warm_cache_hits=0)")
+gpu-parity [warden 4096MiB run=0]: live_interruption_ms=11840.2 stop_to_durable_ms=13549.4 ERROR: read control header failed: Resource temporarily unavailable (os error 11) (stderr: rvisor-warden: GPU checkpoint resume failed after 182000 ms | rvisor-warden: GPU checkpoint resume read: backend=Auto page_in_calls=127505 pages_faulted=1050428 blob_reads=16467 bytes_read=4302553088 zero_faults=111038 warm_cache_hits=0); warden did not exit within 30s
+=== rvisor GPU checkpoint parity scoreboard ===
+kernel: 7.0.0-1017-aws | driver: 615.71.09 | gpu: NVIDIA L40S | snapshot page cache before each restore: dropped
+probe sha256: c14364d2d07a0df96109b7aed0b18cefba1bf98b1731a9851806dbcba4df017f | runsc: not run
+restore fault: stall-broker after 10 s
+cells: median [min .. max] (n) over the repeats that completed
+
+--- device memory 4 GiB ---
+| metric | warden |
+|---|---|
+| **score** live_interruption_ms | failed (see raw rows) |
+| **score** stop_to_durable_ms | failed (see raw rows) |
+| **score** restore_to_ready_ms | unavailable: the normal restores are skipped in fault mode |
+| **score** restore_to_verified_ms | unavailable: the normal restores are skipped in fault mode |
+
+failed repeats:
+- warden 4 GiB run 0: read control header failed: Resource temporarily unavailable (os error 11) (stderr: rvisor-warden: GPU checkpoint resume failed after 182000 ms | rvisor-warden: GPU checkpoint resume read: backend=Auto page_in_calls=127505 pages_faulted=1050428 blob_reads=16467 bytes_read=4302553088 zero_faults=111038 warm_cache_hits=0); warden did not exit within 30s
+xtask error: `cargo xtask bench (--release)` failed (exit status: 1)
+exit=1
+######## k6-4g-stall-base: the values of this failed row in its --json file (rows[0].values)
+backing_blob_reads=16467
+backing_page_in_calls=127505
+backing_pages_faulted=1050428
+backing_read_bytes=4302553088
+cache_dropped_bytes=8629027399
+device_bytes=4294967296
+fault_after_ms=10043.678496
+fault_device_used_before_bytes=0
+fault_device_used_bytes=0
+fault_helper_failed_ms=182000
+fault_read_bytes=1116131328
+live_interruption_ms=11840.230812
+live_ops_before_durable=3
+live_request_to_ack_ms=11874.58944
+live_request_to_durable_ms=16742.625024
+live_snapshot_bytes=4324032099
+source_peak_rss_bytes=10597437440
+source_pss_bytes=5018276864
+stop_durable_listing_ms=9.984612
+stop_request_to_ack_ms=9262.405632
+stop_snapshot_bytes=4324040291
+stop_snapshot_files=798
+stop_to_durable_ms=13549.360384
+
+######## checks at 48baf950, then the build of 6da54c28 with the sha256 prefix of the built warden
+17:25:46Z
+fmt exit=0
+test rvisor-bench gpu exit=0
+test result: ok. 57 passed; 0 failed; 0 ignored; 0 measured; 40 filtered out; finished in 0.06s
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 0.00s
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 0.06s
+17:26:06Z
+17:26:06Z
+   Compiling rvisor-warden-volume v0.1.0 (<work>/kfix-6da54c28/crates/rvisor-warden-volume)
+   Compiling rvisor-warden-gpu v0.1.0 (<work>/kfix-6da54c28/crates/rvisor-warden-gpu)
+   Compiling rvisor-worker-switch v0.1.0 (<work>/kfix-6da54c28/crates/rvisor-worker-switch)
+   Compiling rvisor-warden v0.1.0 (<work>/kfix-6da54c28/crates/rvisor-warden)
+    Finished `release` profile [optimized] target(s) in 29.11s
+build exit=0
+d572565ff9bd4cfa
+17:26:35Z
+```
+
+</details>
+
+<details>
 <summary>Output of the checks before command 1, and of the two warden builds (`<work>` is the directory holding the checkouts; click to expand)</summary>
 
 ```text
@@ -7005,7 +7400,7 @@ build exit=0
 b9c3b5859b87989b
 15:30:44Z
 
-######## build of 6bd7c662, then the sha256 prefixes of the copy of the progress-bound warden that commands 1 to 8 had used from its build location, and of this one
+######## build of 6bd7c662, then the sha256 prefixes of the copy of the progress-bound warden (commands 1 and 5 to 8 used it from its build location) and of this one
 16:44:12Z
    Compiling rvisor-warden-volume v0.1.0 (<work>/kfix2/crates/rvisor-warden-volume)
    Compiling rvisor-warden-gpu v0.1.0 (<work>/kfix2/crates/rvisor-warden-gpu)
