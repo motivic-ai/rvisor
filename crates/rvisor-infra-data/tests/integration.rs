@@ -7136,7 +7136,7 @@ fn object_scan_counts_agree_and_do_not_mutate_queue() {
     // still in-flight, waiting 6 & 7 live => 4 live messages total.
     clock.set_ms(10_500);
 
-    // Run ObjectScan multiple times at t=10_500 BEFORE any QueueStatsV2 or QueueGet.
+    // Run ObjectScan multiple times at t=10_500 BEFORE any QueueStats or QueueGet.
     let scan_1 = client
         .object_scan("ns-counts", None, "", None, 200)
         .unwrap();
@@ -7161,7 +7161,7 @@ fn object_scan_counts_agree_and_do_not_mutate_queue() {
     assert_eq!(pre_stats_scanned.total_expired, 0);
     assert_eq!(pre_stats_scanned.queued + pre_stats_scanned.in_flight, 7);
 
-    // Now advance back to 10_500 and verify ObjectScan's counts agree with DictLen, QueueStatsV2,
+    // Now advance back to 10_500 and verify ObjectScan's counts agree with DictLen, QueueStats,
     // and RingStats at the exact same moment, and subsequent QueueGet delivery order matches
     // q_control identically.
     clock.set_ms(10_500);
@@ -7534,7 +7534,7 @@ fn queue_peek_paged_walk_previews_and_stats_match() {
         }
         let oid = client.create_or_open(&req).unwrap().object_id;
 
-        // Empty queue returns done=true and zero counts matching QueueStatsV2.
+        // Empty queue returns done=true and zero counts matching QueueStats.
         let empty = client.queue_peek(oid, None, 0, 64, false).unwrap();
         assert!(empty.done);
         assert!(empty.entries.is_empty());
@@ -7842,7 +7842,7 @@ fn queue_peek_non_interference_randomized_twin_queues() {
             assert_eq!(entries.len() as u64, pq + pi);
 
             // Every 5th step (not every step, so unswept periods are also exercised), compare
-            // QueueStatsV2 on both queues identically and assert peek counts matched.
+            // QueueStats on both queues identically and assert peek counts matched.
             if step % 5 == 0 {
                 let st_a = cli_a.queue_stats(q_a).unwrap();
                 let st_b = cli_b.queue_stats(q_b).unwrap();
@@ -8114,7 +8114,7 @@ fn queue_peek_limits_frame_cap_spilled_range_and_errors() {
     );
     let (_srv, mut client) = serve_and_connect(svc);
 
-    // 1. Unknown object and wrong kind match QueueStatsV2.
+    // 1. Unknown object and wrong kind match QueueStats.
     let unknown_stats = client.queue_stats(999_999).unwrap_err();
     let unknown_peek = client.queue_peek(999_999, None, 10, 64, false).unwrap_err();
     assert_eq!(unknown_stats.status_code(), StatusCode::NotFound);
@@ -8246,6 +8246,6 @@ fn page_reads_may_be_slow_and_are_not_run_inline() {
     let payload = 1u64.to_le_bytes();
     assert!(svc.may_block_or_slow_op(Opcode::QueuePeek, 0, &payload));
     assert!(svc.may_block_or_slow_op(Opcode::DictScan, 0, &payload));
-    assert!(!svc.may_block_or_slow_op(Opcode::QueueStatsV2, 0, &payload));
+    assert!(!svc.may_block_or_slow_op(Opcode::QueueStats, 0, &payload));
     assert!(!svc.may_block_or_slow_op(Opcode::DictLen, 0, &payload));
 }
