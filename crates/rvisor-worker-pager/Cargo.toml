@@ -27,5 +27,9 @@ rvisor-warden-volume = { workspace = true }
 name = "job_disk"
 harness = false
 
+[[bench]]
+name = "lazy_disk"
+harness = false
+
 [lints]
 workspace = true
