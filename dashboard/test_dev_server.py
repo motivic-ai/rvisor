@@ -125,7 +125,7 @@ class SyntheticDatasetTests(unittest.TestCase):
 
         bad_status, _ = ds.render_sandbox_detail_json("not-an-id")
         self.assertEqual(bad_status, 400)
-        miss_status, _ = ds.render_sandbox_detail_json("0:9999999")
+        miss_status, _ = ds.render_sandbox_detail_json("job-000000000009h5kz")
         self.assertEqual(miss_status, 404)
 
         # 3. /v1/frontend/workers
@@ -314,7 +314,7 @@ class ProxyAndHttpServerTests(unittest.TestCase):
                     self.assertNotIn(secret_key.encode("utf-8"), data)
 
                     # DELETE is also refused with 405
-                    status, _, _ = _request(proxy_port, "DELETE", "/v1/sandboxes/0:1")
+                    status, _, _ = _request(proxy_port, "DELETE", "/v1/sandboxes/job-0000000000000001")
                     self.assertEqual(status, 405)
                     self.assertEqual(len(received), before_count)
 

@@ -53,13 +53,12 @@ fn post_json(addr: SocketAddr, auth: Option<&str>, body: &str) -> (u16, String) 
 
 fn job_id_of(body: &str) -> JobId {
     let start = body.find(r#""job_id":""#).expect("job_id in body") + 10;
-    let (shard, seq) = body[start..]
+    body[start..]
         .split_once('"')
         .unwrap()
         .0
-        .split_once(':')
-        .unwrap();
-    JobId::new(shard.parse().unwrap(), seq.parse().unwrap())
+        .parse::<JobId>()
+        .expect("job id text")
 }
 
 fn start(log: &SharedShardLog, with_keys: bool) -> (ApiServer, Option<String>) {
@@ -129,15 +128,12 @@ fn bare_runtime_is_refused_for_tenant_keys_and_accepted_for_the_admin_key() {
     );
 
     // The operator's job is invisible to every tenant key.
-    let path = format!("/v1/sandboxes/{}:{}", bare_job.shard, bare_job.sequence);
+    let path = format!("/v1/sandboxes/{}", bare_job);
     let (status, body) = send(addr, "GET", &path, tenant, "application/json", "");
     assert_eq!(status, 404, "body={body}");
     let (status, body) = send(addr, "GET", "/v1/sandboxes", tenant, "application/json", "");
     assert_eq!(status, 200, "body={body}");
-    assert!(
-        !body.contains(&format!("\"{}:{}\"", bare_job.shard, bare_job.sequence)),
-        "body={body}"
-    );
+    assert!(!body.contains(&format!("\"{}\"", bare_job)), "body={body}");
     let (status, body) = send(
         addr,
         "POST",
@@ -170,7 +166,9 @@ fn bare_runtime_validates_its_shape_and_unknown_runtimes_are_refused() {
     for body in [
         r#"{"runtime":"bare"}"#.to_owned(),
         format!(r#"{{"runtime":"bare","spec_digest":"{SPEC}","manifest_digest":"{SPEC}"}}"#),
-        format!(r#"{{"runtime":"bare","spec_digest":"{SPEC}","mode":"resume","job_id":"0:1"}}"#),
+        format!(
+            r#"{{"runtime":"bare","spec_digest":"{SPEC}","mode":"resume","job_id":"job-0000000000000001"}}"#
+        ),
         r#"{"runtime":"vm"}"#.to_owned(),
         r#"{"runtime":""}"#.to_owned(),
         r#"{"runtime":1}"#.to_owned(),
@@ -219,8 +217,8 @@ fn get_and_list_sandboxes_expose_runtime_field() {
     );
     let bare_job = job_id_of(&bare_create);
 
-    let rvisor_id = format!("{}:{}", rvisor_job.shard, rvisor_job.sequence);
-    let bare_id = format!("{}:{}", bare_job.shard, bare_job.sequence);
+    let rvisor_id = rvisor_job.to_string();
+    let bare_id = bare_job.to_string();
 
     // GET /v1/sandboxes/<id> exposes "runtime":"rvisor" for sandboxes.
     let (status, body) = send(

@@ -1260,7 +1260,8 @@ fn e2e_multishard_raft_c0_discovery_api_wasm_live_swap_and_leader_failover() {
         );
         let jid = extract_json_str(&resp.body, "job_id").expect("job_id");
         assert!(
-            jid.starts_with(&format!("{target_shard}:")),
+            jid.parse::<JobId>()
+                .is_ok_and(|id| id.shard == target_shard),
             "expected shard {target_shard} job_id, got {jid}"
         );
         expected_ta_jobs.insert(rid_hex, jid);
@@ -1288,7 +1289,10 @@ fn e2e_multishard_raft_c0_discovery_api_wasm_live_swap_and_leader_failover() {
             resp.body
         );
         let jid = extract_json_str(&resp.body, "job_id").expect("job_id");
-        assert!(jid.starts_with(&format!("{target_shard}:")));
+        assert!(
+            jid.parse::<JobId>()
+                .is_ok_and(|id| id.shard == target_shard)
+        );
         expected_tb_jobs.insert(rid_hex, jid);
     }
 
@@ -1453,7 +1457,10 @@ fn e2e_multishard_raft_c0_discovery_api_wasm_live_swap_and_leader_failover() {
             r1.body
         );
         let jid1 = extract_json_str(&r1.body, "job_id").expect("post-failover job_id");
-        assert!(jid1.starts_with(&format!("{target_shard}:")));
+        assert!(
+            jid1.parse::<JobId>()
+                .is_ok_and(|id| id.shard == target_shard)
+        );
 
         // Immediate retry with identical request_id -> must deduplicate to exact same JobId!
         let r2 = http_send(

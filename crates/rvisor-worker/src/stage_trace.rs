@@ -1,7 +1,7 @@
 //! Opt-in create-path stage timestamps for `cargo xtask bench create`.
 //!
 //! When `RVISOR_STAGE_TRACE` names a file, [`emit`] appends one line
-//! `<stage> <shard>:<sequence> <unix_ns>` per call. Timestamps are `CLOCK_REALTIME`
+//! `<stage> <job_id> <unix_ns>` per call. Timestamps are `CLOCK_REALTIME`
 //! (`SystemTime`) so processes on one host share a clock. Unset, each call is one
 //! `OnceLock` load. Same format as `rvisor_infra_log::stage_trace`.
 
@@ -39,7 +39,7 @@ pub fn emit(stage: &str, job: JobId) {
 
 pub fn emit_at(stage: &str, job: JobId, unix_ns: u64) {
     if let Some(mut file) = sink() {
-        let line = format!("{stage} {}:{} {unix_ns}\n", job.shard, job.sequence);
+        let line = format!("{stage} {} {unix_ns}\n", job);
         let _ = file.write_all(line.as_bytes());
     }
 }

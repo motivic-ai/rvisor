@@ -136,8 +136,7 @@ fn json_u64_field(body: &str, key: &str) -> Option<u64> {
 
 fn job_id_of(body: &str) -> JobId {
     let raw = json_str_field(body, "job_id").expect("job_id in JSON");
-    let (s, q) = raw.split_once(':').expect("shard:seq");
-    JobId::new(s.parse().unwrap(), q.parse().unwrap())
+    raw.parse::<JobId>().expect("job id text")
 }
 
 struct MockWorker {
@@ -426,7 +425,7 @@ fn attach_ticket_endpoint_validation_isolation_and_verification() {
     let resp = send_http(
         unconfigured.local_addr(),
         "POST",
-        "/v1/sandboxes/0:1/attach-ticket",
+        "/v1/sandboxes/job-0000000000000001/attach-ticket",
         &[("Authorization", &auth_a), ("Accept", "application/json")],
         "",
     );
@@ -459,7 +458,7 @@ fn attach_ticket_endpoint_validation_isolation_and_verification() {
     let resp = send_http(
         addr,
         "GET",
-        "/v1/sandboxes/0:1/attach-ticket",
+        "/v1/sandboxes/job-0000000000000001/attach-ticket",
         &[("Authorization", &auth_a), ("Accept", "application/json")],
         "",
     );
@@ -469,7 +468,7 @@ fn attach_ticket_endpoint_validation_isolation_and_verification() {
     let resp = send_http(
         addr,
         "POST",
-        "/v1/sandboxes/0:999/attach-ticket",
+        "/v1/sandboxes/job-00000000000000z7/attach-ticket",
         &[("Authorization", &auth_a), ("Accept", "application/json")],
         "",
     );
@@ -489,10 +488,7 @@ fn attach_ticket_endpoint_validation_isolation_and_verification() {
     );
     assert_eq!(create_resp.status, 201, "{}", create_resp.body);
     let job_id = job_id_of(&create_resp.body);
-    let ticket_path = format!(
-        "/v1/sandboxes/{}:{}/attach-ticket",
-        job_id.shard, job_id.sequence
-    );
+    let ticket_path = format!("/v1/sandboxes/{}/attach-ticket", job_id);
 
     let resp = send_http(
         addr,
@@ -551,10 +547,7 @@ fn attach_ticket_endpoint_validation_isolation_and_verification() {
     assert_eq!(target_addr, worker.addr.to_string());
     assert_eq!(target_kind, "worker");
     assert_eq!(session_id_hex.len(), 32);
-    assert_eq!(
-        fallback_url,
-        format!("/v1/sandboxes/{}:{}/attach", job_id.shard, job_id.sequence)
-    );
+    assert_eq!(fallback_url, format!("/v1/sandboxes/{}/attach", job_id));
 
     let claims = verifier
         .verify(
@@ -671,7 +664,7 @@ fn issue_402_stop_last_snapshot_idempotent_stop_default_resume_and_delete_snapsh
     );
     assert_eq!(create.status, 201, "{}", create.body);
     let job_id = job_id_of(&create.body);
-    let job_path = format!("/v1/sandboxes/{}:{}", job_id.shard, job_id.sequence);
+    let job_path = format!("/v1/sandboxes/{}", job_id);
     place_job(&log, job_id, 1);
 
     // Before stop, GET /v1/sandboxes/<id> omits last_snapshot.
@@ -749,8 +742,8 @@ fn issue_402_stop_last_snapshot_idempotent_stop_default_resume_and_delete_snapsh
             ("Accept", "application/json"),
         ],
         &format!(
-            r#"{{"mode":"resume","job_id":"{}:{}","request_id":"00000000000000000000000000000011"}}"#,
-            job_id.shard, job_id.sequence
+            r#"{{"mode":"resume","job_id":"{}","request_id":"00000000000000000000000000000011"}}"#,
+            job_id
         ),
     );
     assert_eq!(resume_resp.status, 201, "{}", resume_resp.body);
@@ -898,8 +891,8 @@ fn issue_402_stop_last_snapshot_idempotent_stop_default_resume_and_delete_snapsh
             ("Accept", "application/json"),
         ],
         &format!(
-            r#"{{"mode":"resume","job_id":"{}:{}","request_id":"00000000000000000000000000000012"}}"#,
-            job_id.shard, job_id.sequence
+            r#"{{"mode":"resume","job_id":"{}","request_id":"00000000000000000000000000000012"}}"#,
+            job_id
         ),
     );
     assert_eq!(resume_no_snap.status, 400, "{}", resume_no_snap.body);
