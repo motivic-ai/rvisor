@@ -280,12 +280,12 @@ impl CgroupV2Hook {
         epoch: PlacementEpoch,
     ) -> Option<PathBuf> {
         let job_dir = self.root.join(job_cgroup_dir_name(job_id, attempt, epoch));
-        let dir = if self.policy.nested_warden_guest || job_dir.join("guest").is_dir() {
-            job_dir.join("guest")
+        let guest = job_dir.join("guest");
+        if guest.is_dir() {
+            Some(guest)
         } else {
-            job_dir
-        };
-        dir.is_dir().then_some(dir)
+            job_dir.is_dir().then_some(job_dir)
+        }
     }
 
     /// Sample memory, CPU time, and PSI stall telemetry for an active job placement.
@@ -421,7 +421,7 @@ impl JobLifecycleHook for CgroupV2Hook {
             .join(job_cgroup_dir_name(ctx.job_id, ctx.attempt.0, ctx.epoch));
         create_cgroup_dir(&job_dir)?;
 
-        let use_nested = self.policy.nested_warden_guest && ctx.runtime != JobRuntime::Bare;
+        let use_nested = self.policy.nested_warden_guest && ctx.runtime == JobRuntime::Rvisor;
 
         // Record the cgroup directory immediately so `on_exit_committed` will still
         // clean it up if any subsequent limit or `cgroup.procs` write fails.
