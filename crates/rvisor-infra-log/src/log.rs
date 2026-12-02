@@ -1777,8 +1777,9 @@ impl ShardLog {
 
     /// A create whose flags claim its manifest makes it the tenant's in the step that applies the
     /// create. No job's `last_snapshot` changes: the manifest was taken from another job, which
-    /// would not resume from it. For a create only: a resume carries the job's bit and claims
-    /// nothing, or resuming a fork's child would give back a snapshot the tenant deleted.
+    /// would not resume from it. For a create only: a resume's record keeps the job's bit
+    /// (`resumed_record`) and claims nothing, or resuming a fork's child would give back a
+    /// snapshot the tenant deleted.
     #[inline]
     fn claim_manifest(&mut self, request: &JobCreateRequest) {
         if request.flags.claims_manifest() {
@@ -1833,7 +1834,7 @@ impl ShardLog {
                     .jobs
                     .get_mut(&job_id.sequence)
                     .expect("validated resumed job exists");
-                existing.create_request = request;
+                existing.create_request = resumed_record(&existing.create_request, request);
                 existing.state = JobState::Pending;
                 existing.current_placement = None;
                 existing.open_move_intent = None;
@@ -2327,6 +2328,19 @@ fn check_claims_manifest(
     Ok(())
 }
 
+/// The record a job holds once `resume` is applied. A job's record is replaced by each resume,
+/// so what its create settled is carried over from `prev`, whatever the request said of it:
+/// whether the create claimed its manifest, and the create's request id. A resume claims
+/// nothing itself.
+#[inline]
+fn resumed_record(prev: &JobCreateRequest, mut resume: JobCreateRequest) -> JobCreateRequest {
+    resume.flags = resume
+        .flags
+        .with_claims_manifest(prev.flags.claims_manifest());
+    resume.origin_request_id = prev.creating_request_id();
+    resume
+}
+
 fn validate_create_request(req: &JobCreateRequest) -> Result<(), LogError> {
     req.encode()?;
     Ok(())
@@ -2497,11 +2511,6 @@ where
                     expected: existing.create_request.runtime,
                     got: request.runtime,
                 });
-            }
-            if existing.create_request.flags.claims_manifest() != request.flags.claims_manifest() {
-                return Err(LogError::Wire(WireError::InvalidField(
-                    "create_flags.claims_manifest of a resume must be the job's",
-                )));
             }
             if request.expected_incarnation != 0
                 && existing.incarnation != request.expected_incarnation
@@ -2876,7 +2885,7 @@ impl<'a> StagedBatch<'a> {
                         .expect("validated job exists")
                         .clone()
                 });
-                entry.create_request = request;
+                entry.create_request = resumed_record(&entry.create_request, request);
                 entry.state = JobState::Pending;
                 entry.current_placement = None;
                 entry.open_move_intent = None;
@@ -3314,6 +3323,7 @@ mod tests {
             environment_id: 0,
             mesh_ids: [0; 4],
             attribution_id: [0; 16],
+            origin_request_id: [0; 16],
         }
     }
 

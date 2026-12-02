@@ -233,6 +233,7 @@ impl ApiRpcHandler {
             environment_id: 0,
             mesh_ids: [0; 4],
             attribution_id: [0; 16],
+            origin_request_id: [0; 16],
         };
         if req.mode == CreateMode::Resume {
             let target = resume_target(&self.state, auth, req.job_id)

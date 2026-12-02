@@ -63,6 +63,7 @@ fn create_record_fixed_256_bytes_and_flags() {
         environment_id: 17,
         mesh_ids: [MESH_ID_BIT | 1, MESH_ID_BIT | 2, 0, 0],
         attribution_id: [0xCD; 16],
+        origin_request_id: [0; 16],
     };
 
     let bytes = req.encode().unwrap();
@@ -183,7 +184,7 @@ fn create_record_fixed_256_bytes_and_flags() {
     ));
 
     // Reserved bytes must be zero.
-    for idx in [147usize, 151, 172, 175, 224, 255] {
+    for idx in [147usize, 151, 172, 175, 240, 255] {
         let mut dirty = rbytes;
         dirty[idx] = 1;
         assert_eq!(
@@ -223,6 +224,7 @@ fn bare_runtime_requires_terminate_preemption_outcome() {
         environment_id: 0,
         mesh_ids: [0; 4],
         attribution_id: [0; 16],
+        origin_request_id: [0; 16],
     };
 
     // Bare + Terminate round-trips cleanly across tiers.
@@ -305,6 +307,7 @@ fn compute_request(
         environment_id: 0,
         mesh_ids: [0; 4],
         attribution_id: [0; 16],
+        origin_request_id: [0; 16],
     }
 }
 
@@ -400,7 +403,7 @@ fn batch_tier_carries_a_wall_clock_start_deadline_at_bytes_152_to_160() {
     );
 
     // The bytes around the field stay reserved.
-    for i in [147usize, 151, 172, 175, 224, 255] {
+    for i in [147usize, 151, 172, 175, 240, 255] {
         let mut b = bytes;
         b[i] = 1;
         assert_eq!(
@@ -1224,6 +1227,7 @@ fn versioning_negotiation_frame_cap_and_blob_tag_validation() {
         environment_id: 0,
         mesh_ids: [0; 4],
         attribution_id: [0; 16],
+        origin_request_id: [0; 16],
     };
     assert!(matches!(
         bad_tag_req.encode(),
@@ -2170,8 +2174,9 @@ fn create_flags_claims_manifest_is_bit_4_of_a_create_that_names_a_manifest() {
     bare_wire[32..64].fill(0);
     assert_eq!(JobCreateRequest::decode(&bare_wire), Err(no_manifest));
 
-    // A resume carries the bit of the job's record, so the record still says how the job was
-    // made. It claims nothing, so it needs no manifest for the bit's sake.
+    // The record a job holds after a resume keeps the bit and the request of the create that
+    // made the job, so it still says how the job was made. It claims nothing, so it needs no
+    // manifest for the bit's sake.
     let resume = CreateFlags::new(
         CreateMode::Resume,
         JobTier::Spot,
@@ -2185,12 +2190,33 @@ fn create_flags_claims_manifest_is_bit_4_of_a_create_that_names_a_manifest() {
             flags: resume,
             job_id: JobId::new(0, 7),
             manifest_digest: manifest,
+            origin_request_id: [0xC4; 16],
             ..req
         };
-        let decoded = JobCreateRequest::decode(&resumed.encode().unwrap()).unwrap();
+        let wire = resumed.encode().unwrap();
+        assert_eq!(wire[224..240], [0xC4; 16]);
+        let decoded = JobCreateRequest::decode(&wire).unwrap();
         assert_eq!(decoded, resumed);
         assert!(decoded.flags.claims_manifest());
+        assert_eq!(decoded.creating_request_id(), [0xC4; 16]);
+        // What follows it is still reserved.
+        let mut past = wire;
+        past[240] = 1;
+        assert_eq!(
+            JobCreateRequest::decode(&past),
+            Err(WireError::NonZeroReserved("create_record.reserved"))
+        );
     }
+
+    // A create is its own origin and names no other.
+    req.manifest_digest = [0xA7; 32];
+    assert_eq!(req.creating_request_id(), req.request_id);
+    let named = WireError::InvalidField("origin_request_id must be zero for CreateMode::Create");
+    let mut create_wire = req.encode().unwrap();
+    req.origin_request_id = [0xC4; 16];
+    assert_eq!(req.encode(), Err(named.clone()));
+    create_wire[224..240].fill(0xC4);
+    assert_eq!(JobCreateRequest::decode(&create_wire), Err(named));
 }
 
 #[test]
@@ -2340,6 +2366,7 @@ fn all_three_records_reject_every_truncation_trailing_bytes_and_every_reserved_b
         environment_id: 42,
         mesh_ids: [MESH_ID_BIT | 1, MESH_ID_BIT | 9, 0, 0],
         attribution_id: [0x77; 16],
+        origin_request_id: [0; 16],
     };
     let create_wire = create.encode().unwrap();
     for len in 0..JobCreateRequest::WIRE_LEN {
@@ -2361,7 +2388,7 @@ fn all_three_records_reject_every_truncation_trailing_bytes_and_every_reserved_b
             "create trailing {extra}"
         );
     }
-    for idx in (147..152).chain(172..176).chain(224..256) {
+    for idx in (147..152).chain(172..176).chain(240..256) {
         let mut dirty = create_wire;
         dirty[idx] = 0x80;
         assert_eq!(
@@ -2508,6 +2535,7 @@ fn golden_bytes_for_fully_populated_v2_records() {
             0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0xA6, 0xA7, 0xA8, 0xA9, 0xAA, 0xAB, 0xAC, 0xAD,
             0xAE, 0xAF,
         ],
+        origin_request_id: [0; 16],
     };
     let expected_create: [u8; 256] = [
         // 0..16: version(2), blob_tag(1), kind(1), shape_class(4), tenant_id(8)
@@ -2535,7 +2563,7 @@ fn golden_bytes_for_fully_populated_v2_records() {
         0x80, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00,
         0x00, 0x80, // 208..224: attribution_id(16)
         0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0xA6, 0xA7, 0xA8, 0xA9, 0xAA, 0xAB, 0xAC, 0xAD, 0xAE,
-        0xAF, // 224..256: reserved(32)
+        0xAF, // 224..256: origin_request_id(16), reserved(16)
         0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
         0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
         0x00, 0x00,

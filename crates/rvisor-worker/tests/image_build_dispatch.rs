@@ -1103,6 +1103,7 @@ fn end_to_end_scheduler_and_worker_build_records_exit_with_result() {
         environment_id: 0,
         mesh_ids: [0; 4],
         attribution_id: [0; 16],
+        origin_request_id: [0; 16],
     };
     let job_id = log
         .append_create(None, req, now)

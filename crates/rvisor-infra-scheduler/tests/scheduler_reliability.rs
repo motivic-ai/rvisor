@@ -109,6 +109,7 @@ fn make_create(request_id: [u8; 16], cpu_millis: u32, memory_mib: u32) -> JobCre
         environment_id: 0,
         mesh_ids: [0; 4],
         attribution_id: [0; 16],
+        origin_request_id: [0; 16],
     }
 }
 

@@ -1309,6 +1309,13 @@ fn handle_fork(
     create_sandbox(&create, auth, state, wants_json, Some(parent))
 }
 
+/// Whether the job whose latest record is `record` is the child the fork `request_id` made: its
+/// create claimed its manifest, and was that request. A request that resumed the child, or made
+/// any other job, is not it.
+fn made_by_fork(record: &JobCreateRequest, request_id: RequestId) -> bool {
+    record.flags.claims_manifest() && record.creating_request_id() == request_id
+}
+
 /// A create, and with `fork_of` a fork of that job. A fork takes its snapshot after everything
 /// that can refuse the create, and the child's create record makes the manifest the tenant's as
 /// the log applies it (`CreateFlags::claims_manifest`). A retry is deduplicated and applies
@@ -1479,6 +1486,7 @@ fn create_sandbox(
         environment_id: 0,
         mesh_ids: [0; 4],
         attribution_id: [0; 16],
+        origin_request_id: [0; 16],
     };
     if let Some(ref constraints) = parsed.scheduling_constraints
         && let Err(msg) = apply_constraints_selective(
@@ -1547,6 +1555,7 @@ fn create_sandbox(
         }
     }
 
+    let mut fork_request_id = None;
     let submitted = match submit_routed_create(
         state,
         auth,
@@ -1557,6 +1566,7 @@ fn create_sandbox(
         parsed.spec_digest,
         |target_shard, log_request_id, reservation, job_req, requested_spec_digest| {
             if let Some(parent) = fork_of {
+                fork_request_id = Some(log_request_id);
                 // A front that remembers the child names its manifest again and pauses nothing.
                 // Only the request that took the snapshot claims it, so a retry the log does
                 // not deduplicate cannot give a deleted snapshot back.
@@ -1571,7 +1581,7 @@ fn create_sandbox(
                         .query_job(child)
                         .map_err(|err| backend_unavailable_response(&err, wants_json))?
                         .create_request
-                        .filter(|r| r.flags.claims_manifest())
+                        .filter(|r| made_by_fork(r, log_request_id))
                         .map(|r| r.manifest_digest)
                         .ok_or_else(|| request_id_conflict(wants_json))?,
                     None => {
@@ -1630,12 +1640,14 @@ fn create_sandbox(
     };
     let (outcome, verified_dedup_status) = (submitted.outcome, submitted.verified_dedup_status);
 
-    if fork_of.is_some() && outcome.deduplicated {
+    if let Some(fork_request_id) = fork_request_id
+        && outcome.deduplicated
+    {
         // A retry applies nothing, so a snapshot the tenant deleted since stays deleted.
         let forked = verified_dedup_status
             .as_ref()
             .and_then(|q| q.create_request)
-            .is_some_and(|r| r.flags.claims_manifest());
+            .is_some_and(|r| made_by_fork(&r, fork_request_id));
         if !forked {
             return request_id_conflict(wants_json);
         }

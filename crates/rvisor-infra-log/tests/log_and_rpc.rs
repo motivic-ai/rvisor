@@ -82,6 +82,7 @@ fn make_create(req_id: RequestId, deadline_unix_ms: u64) -> JobCreateRequest {
         environment_id: 0,
         mesh_ids: [0; 4],
         attribution_id: [0; 16],
+        origin_request_id: [0; 16],
     }
 }
 
@@ -2617,20 +2618,14 @@ fn a_create_that_claims_its_manifest_makes_it_the_tenants_in_the_same_record() {
     assert_eq!((retry.job_id, retry.deduplicated), (child.job_id, true));
     assert!(!log.manifest_owned(99, &m1));
 
-    // A resume carries the job's bit, so the job's record still says it was made by a claiming
-    // create, and claims nothing: the deleted manifest stays deleted. A resume with another
-    // job's bit is refused either way round.
-    let resume = |request_id: u8, job_id, claims| JobCreateRequest {
-        flags: make_resume([0; 16], job_id, 10_000)
-            .flags
-            .with_claims_manifest(claims),
-        job_id,
-        ..claim(request_id, 99)
-    };
-    for job_id in [other, child.job_id] {
+    // A job's record is replaced by each resume, and the log carries over what the create
+    // settled, whatever the resume says of it: the bit, and the create's request id. A resume
+    // claims nothing, so the deleted manifest stays deleted.
+    let stop = |log: &mut ShardLog, job_id, epoch| {
+        let epoch = PlacementEpoch(epoch);
         log.append_placement(
             term,
-            PlacementRecord::assigned(job_id, 10, Attempt(1), PlacementEpoch(1), 1, 1, 1_000),
+            PlacementRecord::assigned(job_id, 10, Attempt(1), epoch, 1, 1, 1_000),
         )
         .unwrap();
         let stopped = ExitRecord {
@@ -2638,7 +2633,7 @@ fn a_create_that_claims_its_manifest_makes_it_the_tenants_in_the_same_record() {
             job_id,
             reason: ExitReason::Moved,
             worker_id: 10,
-            epoch: PlacementEpoch(1),
+            epoch,
             attempt: Attempt(1),
             exit_code: 0,
             exited_at_unix_ms: 1_000,
@@ -2646,29 +2641,42 @@ fn a_create_that_claims_its_manifest_makes_it_the_tenants_in_the_same_record() {
             mem_byte_ms_total: 0,
         };
         log.append_exit(term, stopped).unwrap();
-    }
-    let before = log.log_index();
-    for (request_id, job_id, claims) in [(0x65, other, true), (0x66, child.job_id, false)] {
-        assert!(matches!(
-            log.append_create(term, resume(request_id, job_id, claims), 1_000),
-            Err(LogError::Wire(WireError::InvalidField(
-                "create_flags.claims_manifest of a resume must be the job's"
-            )))
-        ));
-    }
-    assert_eq!(log.log_index(), before);
-    let resumed = log
-        .append_create(term, resume(0x67, child.job_id, true), 1_000)
+    };
+    let resume = |request_id: u8, job_id, claims| JobCreateRequest {
+        flags: make_resume([0; 16], job_id, 10_000)
+            .flags
+            .with_claims_manifest(claims),
+        job_id,
+        ..claim(request_id, 99)
+    };
+    // Mode, the bit, the record's own request, and the request of the create that made the job.
+    let made = |log: &ShardLog, job_id| {
+        let r = log.job(job_id).unwrap().create_request;
+        let (own, creating) = (r.request_id[0], r.creating_request_id()[0]);
+        (r.flags.mode(), r.flags.claims_manifest(), own, creating)
+    };
+    assert_eq!(
+        made(&log, child.job_id),
+        (CreateMode::Create, true, 0x61, 0x61)
+    );
+    stop(&mut log, other, 1);
+    stop(&mut log, child.job_id, 1);
+    // Each resume says the opposite of its job, and names the deleted manifest.
+    log.append_create(term, resume(0x65, other, true), 1_000)
         .unwrap();
+    log.append_create(term, resume(0x66, child.job_id, false), 1_000)
+        .unwrap();
+    assert_eq!(made(&log, other), (CreateMode::Resume, false, 0x65, 0x60));
     assert_eq!(
-        (resumed.job_id, resumed.deduplicated),
-        (child.job_id, false)
+        made(&log, child.job_id),
+        (CreateMode::Resume, true, 0x66, 0x61)
     );
-    let record = log.job(child.job_id).unwrap().create_request;
-    assert_eq!(
-        (record.flags.mode(), record.flags.claims_manifest()),
-        (CreateMode::Resume, true)
-    );
+    // A second resume carries the create's request again, not the first resume's.
+    stop(&mut log, child.job_id, 2);
+    log.append_create(term, resume(0x67, child.job_id, false), 1_000)
+        .unwrap();
+    let resumed_twice = (CreateMode::Resume, true, 0x67, 0x61);
+    assert_eq!(made(&log, child.job_id), resumed_twice);
     assert!(!log.manifest_owned(99, &m1));
     let retry = log.append_create(term, claim(0x61, 99), 1_000).unwrap();
     assert_eq!((retry.job_id, retry.deduplicated), (child.job_id, true));
@@ -2682,10 +2690,12 @@ fn a_create_that_claims_its_manifest_makes_it_the_tenants_in_the_same_record() {
     drop(log);
     let mut log = ShardLog::open(&tmp.0, shard, term).unwrap();
     assert_eq!(owners(&log), [false, true]);
+    assert_eq!(made(&log, child.job_id), resumed_twice);
     log.compact(1_100).unwrap();
     drop(log);
     let log = ShardLog::open(&tmp.0, shard, term).unwrap();
     assert_eq!(owners(&log), [false, true]);
+    assert_eq!(made(&log, child.job_id), resumed_twice);
 
     // Through the server's batched append, as the API reaches it.
     let shared = SharedShardLog::new(log);
