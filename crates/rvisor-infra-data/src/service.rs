@@ -1504,7 +1504,16 @@ impl DataService {
         svc.sync_from_log_inner(true, (!svc.log.is_replicated()).then_some(&mut unattached))?;
         for id in unattached {
             let entry = svc.lookup_object_unchecked(id)?;
-            svc.delete_local_session_object(&entry)?;
+            // The session may have been opened later in the log than the object.
+            let session = entry.create_params.session_id;
+            let attached = svc
+                .sessions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .attach_ephemeral(session, id, 0);
+            if attached.is_err() {
+                svc.delete_local_session_object(&entry)?;
+            }
         }
         if linearized_term != 0 && svc.log.leader_term().0 == linearized_term && svc.log.is_leader()
         {
@@ -2765,11 +2774,9 @@ impl DataService {
                     gate.dependency,
                 )
             };
-            let (index, sync_tok) = submit_res.inspect_err(|err| {
-                if matches!(err, DataError::Timeout(_)) {
-                    CONFIRMED.set(true);
-                }
-            })?;
+            // The log's own answer: a refusal is definite and a timeout is not, with or
+            // without a barrier.
+            let (index, sync_tok) = submit_res.inspect_err(|_| CONFIRMED.set(true))?;
             // A log that committed inside the enqueue reports the index here and none from
             // the wait.
             if sync_tok == 0 && index > 0 {

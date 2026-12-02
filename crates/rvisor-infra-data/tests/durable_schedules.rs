@@ -38,6 +38,7 @@ enum Action {
     RefuseAndHoldReceipt,
     HoldAfterCommit,
     TimeoutAfterAppend,
+    RefuseBeforeAppend,
     HoldIndexUpdate,
     HoldBeforeAppend,
     PanicBeforeAppend,
@@ -178,6 +179,10 @@ impl DataLog for ScheduledLog {
         if mode == Action::HoldBeforeAppend {
             self.entered.store(true, Ordering::Release);
             hold(&self.release);
+        }
+        if mode == Action::RefuseBeforeAppend {
+            self.stop_barrier.store(true, Ordering::Release);
+            return Err(DataError::InvalidArgument("refused before append".into()));
         }
         let own_refusal =
             mode == Action::RefuseAndHoldReceipt || term.is_some_and(|t| t != self.leader_term());
@@ -1412,6 +1417,24 @@ fn a_commit_discarded_during_submission_keeps_its_unknown_status() {
     log.release.store(true, Ordering::Release);
     let err = join(write).unwrap_err();
     assert_eq!(err.status_code(), rvisor_infra_data::StatusCode::Timeout);
+}
+
+/// The other direction: a refusal the log gave before appending stays that refusal, though the
+/// barrier behind the request fails.
+#[test]
+fn a_definite_enqueue_refusal_is_not_replaced_by_the_barriers_error() {
+    let (log, server, mut client, id) = setup_server(ObjectKind::Counter, true, false);
+    let before = log.last_index();
+    *log.next_action.lock().unwrap() = Action::RefuseBeforeAppend;
+    let err = client.counter_add(id, 1, true).unwrap_err();
+    log.stop_barrier.store(false, Ordering::Release);
+    assert_eq!(
+        err.status_code(),
+        rvisor_infra_data::StatusCode::InvalidArgument
+    );
+    assert_eq!(log.last_index(), before);
+    assert_eq!(client.counter_get(id, false).unwrap(), 0);
+    server.shutdown();
 }
 
 #[test]

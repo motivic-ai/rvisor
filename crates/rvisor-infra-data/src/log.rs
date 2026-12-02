@@ -154,8 +154,10 @@ pub trait DataLog: Send + Sync {
     /// commits inside the enqueue returns the index here with token 0.
     ///
     /// On error, only `DataError::Timeout` may have appended. Every other error
-    /// guarantees this command was refused. A timeout without a token leaves
-    /// resolution to authoritative recovery, as with synchronous append.
+    /// guarantees this command was refused. A log that hands a command off must return a token
+    /// and report an unknown outcome through it: a timeout without a token has nothing to poll,
+    /// and a later write can move the applied index past the record (#1991), as with a
+    /// synchronous append that timed out.
     ///
     /// Allows callers to coalesce concurrent durable writers onto a single group-commit `fdatasync`
     /// while preserving strict WAL ordering.
