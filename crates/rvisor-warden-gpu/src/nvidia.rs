@@ -730,6 +730,7 @@ impl From<PassthroughError> for NvidiaError {
 #[derive(Debug)]
 struct GateInner {
     state: GateState,
+    permanently_fenced: bool,
     held_waiters: usize,
     active_mutators: usize,
 }
@@ -774,6 +775,7 @@ impl SnapshotGate {
         Self {
             inner: Mutex::new(GateInner {
                 state: GateState::Open,
+                permanently_fenced: false,
                 held_waiters: 0,
                 active_mutators: 0,
             }),
@@ -870,15 +872,20 @@ impl SnapshotGate {
     /// Fence the gate (e.g., on lease deadline), waking all held guest threads
     /// immediately with [`PassthroughError::Fenced`].
     pub fn fence(&self) {
+        self.set_fence(false);
+    }
+
+    fn set_fence(&self, permanent: bool) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.permanently_fenced |= permanent;
         inner.state = GateState::Fenced;
         self.cv.notify_all();
     }
 
-    /// Explicitly clear a sticky [`GateState::Fenced`] state after a fresh lease is granted.
+    /// Clear a lease fence after a fresh lease is granted, unless the proxy was abandoned.
     pub fn clear_fence(&self) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if inner.state == GateState::Fenced {
+        if inner.state == GateState::Fenced && !inner.permanently_fenced {
             inner.state = GateState::Open;
             self.cv.notify_all();
         }
@@ -1502,9 +1509,11 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
         self.passthrough.in_flight_tracker().trigger_lease_fence();
     }
 
-    /// Fence the lost sandbox and permanently abandon its broker connection.
+    /// Permanently fence the killed sandbox's snapshot gate and in-flight tracker,
+    /// then abandon its transport. The gpuio transport interrupts outstanding broker
+    /// calls. Clearing a lease or upgrade fence cannot reactivate this proxy.
     pub fn abandon_broker(&self) {
-        self.trigger_lease_fence();
+        self.gate.set_fence(true);
         self.passthrough.abandon_broker();
     }
 

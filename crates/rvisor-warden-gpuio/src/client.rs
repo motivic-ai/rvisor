@@ -8,7 +8,7 @@ use std::net::Shutdown;
 use std::os::fd::{AsRawFd, BorrowedFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use crate::arena::{ArenaLease, SharedArena};
@@ -32,7 +32,6 @@ struct DemuxState {
 pub struct BrokerClient {
     stream: UnixStream,
     writer: Mutex<()>,
-    abandoned: AtomicBool,
     demux: Mutex<DemuxState>,
     demux_cv: Condvar,
     next_corr: AtomicU64,
@@ -107,7 +106,6 @@ impl BrokerClient {
         Ok(Self {
             stream,
             writer: Mutex::new(()),
-            abandoned: AtomicBool::new(false),
             demux: Mutex::new(DemuxState {
                 reader: Some(reader),
                 completed: HashMap::new(),
@@ -123,10 +121,14 @@ impl BrokerClient {
         })
     }
 
-    /// Permanently abandons this connection when tearing down a lost sandbox.
-    /// An outstanding ioctl may still execute in the broker.
+    /// Ends control-call and ring-ioctl waits on this attached client and permanently
+    /// closes it. It cannot interrupt connect or attach before a client exists. The poll
+    /// waker can remain blocked on its separate pipe until the broker closes the writer,
+    /// and sandbox teardown does not join it. An interrupted ioctl has an unknown outcome.
+    /// The driver may still use guest memory whose pins are released. The caller must
+    /// neither continue running the sandbox nor reuse its memory.
     pub fn abandon(&self) {
-        self.abandoned.store(true, Ordering::Release);
+        self.arena.retire();
         if let Some(ring) = self.ring.get() {
             ring.close_client();
         }
@@ -135,7 +137,7 @@ impl BrokerClient {
     }
 
     fn check_abandoned(&self) -> Result<()> {
-        if self.abandoned.load(Ordering::Acquire) {
+        if self.arena.is_retired() {
             Err(BrokerError::Closed)
         } else {
             Ok(())
@@ -292,7 +294,7 @@ impl BrokerClient {
     /// Whether this client still accepts replies and the broker holds its end of the socket.
     fn broker_connected(&self) -> bool {
         let gone = libc::POLLHUP | libc::POLLERR | libc::POLLRDHUP;
-        !self.abandoned.load(Ordering::Acquire)
+        !self.arena.is_retired()
             && !sys::poll_once_nonblocking(self.stream.as_raw_fd(), libc::POLLRDHUP)
                 .is_ok_and(|revents| revents & gone != 0)
     }

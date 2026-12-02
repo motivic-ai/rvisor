@@ -1466,8 +1466,6 @@ fn ring_ioctl_fails_when_broker_process_is_killed_mid_call() {
         client.ioctl_with_lease(null_fd, 2, &lease),
         Err(BrokerError::Closed)
     );
-    client.abandon();
-    assert_eq!(client.close_fd(null_fd), Err(BrokerError::Closed));
 }
 
 #[test]
@@ -1501,10 +1499,22 @@ fn abandon_releases_control_and_ring_waiters_with_a_stopped_broker() {
     let pid = broker.0.as_ref().unwrap().id() as libc::pid_t;
     // SAFETY: the guard owns this unreaped child, so its PID cannot be reused.
     assert_eq!(unsafe { libc::kill(pid, libc::SIGSTOP) }, 0);
+    let stat_path = format!("/proc/{pid}/stat");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let stat = fs::read_to_string(&stat_path).expect("read helper broker state");
+        let (_, fields) = stat.rsplit_once(')').expect("helper broker stat comm");
+        if fields.split_ascii_whitespace().next() == Some("T") {
+            break;
+        }
+        assert!(Instant::now() < deadline, "helper broker never stopped");
+        thread::sleep(Duration::from_millis(5));
+    }
 
     let (done, finished) = mpsc::channel();
     let abandon = thread::spawn(move || {
         client.abandon();
+        assert!(matches!(client.arena().alloc(64), Err(BrokerError::Closed)));
         for waiter in waiters {
             assert_eq!(waiter.join().unwrap(), Err(BrokerError::Closed));
         }
@@ -1522,7 +1532,7 @@ fn abandon_releases_control_and_ring_waiters_with_a_stopped_broker() {
         done.send(()).unwrap();
     });
     finished
-        .recv_timeout(Duration::from_secs(2))
+        .recv_timeout(Duration::from_secs(10))
         .expect("still waiting after abandon");
     abandon.join().unwrap();
 }

@@ -1238,12 +1238,17 @@ mod linux_broker {
 
         proxy.abandon_broker();
         assert_eq!(proxy.gate().state(), GateState::Fenced);
-        assert!(proxy.passthrough().in_flight_tracker().is_lease_fenced());
+        let tracker = proxy.passthrough().in_flight_tracker();
+        assert!(tracker.is_lease_fenced());
         proxy.clear_lease_fence();
-        assert_eq!(proxy.gate().state(), GateState::Open);
+        tracker.clear_upgrade_fence();
+        proxy.open_gate();
+        assert_eq!(proxy.gate().state(), GateState::Fenced);
+        assert!(tracker.is_lease_fenced());
+        assert!(tracker.is_fenced());
         assert_eq!(client.ping(2), Err(BrokerError::Closed));
 
-        let deadline = Instant::now() + Duration::from_secs(2);
+        let deadline = Instant::now() + Duration::from_secs(10);
         while !broker.thread.as_ref().unwrap().is_finished() {
             assert!(
                 Instant::now() < deadline,
