@@ -28,7 +28,7 @@ export interface SandboxRecord {
   readonly state: string;
   readonly runtime: string;
   readonly tenant_id: number | null;
-  readonly worker_id: number | null;
+  readonly worker_id: string | null;
   readonly attempt: number | null;
   readonly epoch: number | null;
   readonly control_endpoint: string;

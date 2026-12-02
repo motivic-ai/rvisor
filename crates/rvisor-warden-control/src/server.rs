@@ -1223,6 +1223,17 @@ fn handle_client_message(
                 "unexpected server-only control message from client",
             )
             .is_ok(),
+        WardenControlMessage::AgentInfo { .. }
+        | WardenControlMessage::Quiesce { .. }
+        | WardenControlMessage::Quiesced
+        | WardenControlMessage::Lifecycle { .. }
+        | WardenControlMessage::LifecycleAck => conn
+            .send_error(
+                corr_id,
+                error_codes::UNEXPECTED_MESSAGE,
+                "unsupported guest agent control message",
+            )
+            .is_ok(),
     }
 }
 

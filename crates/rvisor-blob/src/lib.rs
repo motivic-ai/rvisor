@@ -83,8 +83,14 @@ pub const MAX_LEAF_SIZE: u32 = 1024 * 1024;
 /// Default maximum blob size cap (8 MiB).
 pub const DEFAULT_BLOB_CAP: usize = 8 * 1024 * 1024;
 
-/// Default runtime fetch unit (256 KiB, a multiple of [`DEFAULT_LEAF_SIZE`]).
+/// Default page-in batch: the most one guest fault reads and installs (256 KiB, a multiple of
+/// [`DEFAULT_LEAF_SIZE`]).
 pub const DEFAULT_FETCH_UNIT: usize = 256 * 1024;
+
+/// Default cache fill unit: what a worker cache reads from upstream on a miss, counted from byte
+/// zero of the blob. One blob at [`DEFAULT_BLOB_CAP`], so a blob packed at the default cap is one
+/// upstream request and a shorter blob ends at its length.
+pub const DEFAULT_FILL_UNIT: usize = DEFAULT_BLOB_CAP;
 
 /// Binary magic bytes identifying an [`IndexEnvelope`] (`"RVIX"`).
 pub const ENVELOPE_MAGIC: [u8; 4] = *b"RVIX";

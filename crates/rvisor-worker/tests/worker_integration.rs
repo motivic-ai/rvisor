@@ -243,6 +243,19 @@ fn spawn_worker(
     warden_bin: &Path,
     addr_file: Option<&Path>,
 ) -> ChildGuard {
+    let mut cmd = worker_command(cp_addr, blob_dir, journal_dir, warden_bin);
+    if let Some(af) = addr_file {
+        cmd.arg("--addr-file").arg(af);
+    }
+    ChildGuard::spawn(&mut cmd)
+}
+
+fn worker_command(
+    cp_addr: SocketAddr,
+    blob_dir: &Path,
+    journal_dir: &Path,
+    warden_bin: &Path,
+) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_rvisor-worker"));
     cmd.arg("--control-plane")
         .arg(cp_addr.to_string())
@@ -254,10 +267,7 @@ fn spawn_worker(
         .arg(journal_dir)
         .arg("--warden-bin")
         .arg(warden_bin);
-    if let Some(af) = addr_file {
-        cmd.arg("--addr-file").arg(af);
-    }
-    ChildGuard::spawn(&mut cmd)
+    cmd
 }
 
 fn wait_for_file(path: &Path, timeout: Duration) {
@@ -1215,8 +1225,11 @@ fn second_worker_on_a_held_journal_dir_exits_before_join_and_leaves_the_job_runn
         WorkerMessage::SpawnReadyEvent(ev) if matches!(ev.outcome, ReadyOutcome::Ready { .. })
     ));
 
-    // A second worker on the same journal directory, with its own listen address.
-    let mut worker2 = spawn_worker(cp_addr, &blob_dir, &journal_dir, &fake_warden, None);
+    // A second worker on the same journal directory, with its own listen address. Its cgroup
+    // root does not exist, which it would report instead if it opened that before the journal.
+    let mut cmd = worker_command(cp_addr, &blob_dir, &journal_dir, &fake_warden);
+    cmd.arg("--cgroup-root").arg(tmp.0.join("no-cgroup-root"));
+    let mut worker2 = ChildGuard::spawn(&mut cmd);
     let deadline = Instant::now() + Duration::from_secs(10);
     while worker2.0.as_mut().unwrap().try_wait().unwrap().is_none() {
         assert!(
@@ -1235,6 +1248,7 @@ fn second_worker_on_a_held_journal_dir_exits_before_join_and_leaves_the_job_runn
         )),
         "expected the held-directory error on stderr, got: {stderr}"
     );
+    assert!(!stderr.contains("cgroup root"), "{stderr}");
     assert_eq!(
         cp.accept().unwrap_err().kind(),
         ErrorKind::WouldBlock,

@@ -56,6 +56,8 @@ pub mod mem;
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 pub mod mmio;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub mod monitor;
 #[cfg(all(
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")
@@ -138,4 +140,4 @@ pub use queue::{Buffer, DescriptorChain, Queue};
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
-pub use ram_image::RamPiece;
+pub use ram_image::{RamImage, RamPiece};
