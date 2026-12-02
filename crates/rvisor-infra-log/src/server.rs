@@ -3516,4 +3516,585 @@ mod group_commit_tests {
         assert!(reopened.query_job(job2).found);
         assert_eq!(reopened.query_job(job3).placement, Some(p3));
     }
+
+    fn count_wal_exit_records(dir: &TempWalDir) -> usize {
+        let loaded = WalStorage::open_and_load(
+            dir.0.clone(),
+            0,
+            LeaderTerm(1),
+            crate::SyncMode::Always,
+            64 * 1024,
+        )
+        .expect("load wal records");
+        loaded
+            .wal_records
+            .iter()
+            .filter(|r| matches!(r.payload, WalPayload::Exit { .. }))
+            .count()
+    }
+
+    #[test]
+    fn same_batch_api_and_worker_stop_exits_deduplicate_and_record_manifest_once() {
+        let dir = TempWalDir::new("stop-manifest-dedup");
+        let shared = SharedShardLog::new(open_durable_shard_log(&dir));
+
+        let job_id = shared
+            .append_create(Some(LeaderTerm(1)), make_create(1), 100)
+            .expect("seed create")
+            .job_id;
+        shared
+            .append_placement(
+                LeaderTerm(1),
+                PlacementRecord::assigned(job_id, 7, Attempt(1), PlacementEpoch(1), 1, 1),
+            )
+            .expect("seed placement");
+
+        let m2_digest = [0x22; 32];
+        let m2 = BlobId::new(
+            BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
+            m2_digest,
+        );
+        let api_exit = ExitRecord {
+            record_version: RECORD_VERSION,
+            job_id,
+            reason: ExitReason::Moved,
+            worker_id: 7,
+            epoch: PlacementEpoch(1),
+            attempt: Attempt(1),
+            exit_code: 0,
+            exited_at_unix_ms: 210,
+        };
+        let worker_exit = ExitRecord {
+            exited_at_unix_ms: 211,
+            ..api_exit
+        };
+
+        let enter = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let enter_hook = Arc::clone(&enter);
+        let release_hook = Arc::clone(&release);
+        let sync_calls = Arc::new(AtomicUsize::new(0));
+        let sync_calls_hook = Arc::clone(&sync_calls);
+
+        shared.set_wal_sync_hook(Some(Arc::new(move || {
+            if sync_calls_hook.fetch_add(1, Ordering::SeqCst) == 0 {
+                enter_hook.wait();
+                release_hook.wait();
+            }
+            Ok(())
+        })));
+
+        let leader_log = shared.clone();
+        let leader = std::thread::spawn(move || {
+            leader_log
+                .append_create(Some(LeaderTerm(1)), make_create(10), 200)
+                .expect("leader create")
+        });
+        enter.wait();
+
+        let api_log = shared.clone();
+        let api_handle = std::thread::spawn(move || {
+            api_log
+                .append_exit_with_result(LeaderTerm(1), api_exit, Some(m2))
+                .expect("api stop exit")
+        });
+        shared.wait_for_queued_writes(1);
+
+        let worker_log = shared.clone();
+        let worker_handle = std::thread::spawn(move || {
+            worker_log
+                .append_exit_with_result(LeaderTerm(1), worker_exit, Some(m2))
+                .expect("worker stop exit")
+        });
+        shared.wait_for_queued_writes(2);
+
+        release.wait();
+
+        let _ = leader.join().expect("leader join");
+        let out_api = api_handle.join().expect("api join");
+        let out_worker = worker_handle.join().expect("worker join");
+
+        // Both stop exits coalesced into one group-commit sync after the leader create.
+        assert_eq!(sync_calls.load(Ordering::SeqCst), 2);
+        assert!(
+            matches!(
+                (&out_api, &out_worker),
+                (
+                    ExitOutcome::Recorded {
+                        exit_count: 1,
+                        log_index: 4,
+                        ..
+                    },
+                    ExitOutcome::Deduplicated { exit_count: 1, .. }
+                ) | (
+                    ExitOutcome::Deduplicated { exit_count: 1, .. },
+                    ExitOutcome::Recorded {
+                        exit_count: 1,
+                        log_index: 4,
+                        ..
+                    }
+                )
+            ),
+            "expected one Recorded and one Deduplicated, got api={out_api:?}, worker={out_worker:?}"
+        );
+
+        let q = shared.query_job(job_id);
+        assert_eq!(q.state, JobState::Exited);
+        assert_eq!(q.exit.map(|e| e.reason), Some(ExitReason::Moved));
+        assert_eq!(q.exit_count, 1);
+        assert_eq!(q.incarnation, 1);
+        assert_eq!(q.last_snapshot, Some(m2_digest));
+        assert_eq!(q.last_snapshot_incarnation, q.incarnation);
+        assert_eq!(q.result, None);
+        assert!(shared.manifest_owned(1, &m2_digest));
+        assert_eq!(shared.ping(), (0, LeaderTerm(1), 4));
+
+        drop(shared);
+        assert_eq!(
+            count_wal_exit_records(&dir),
+            1,
+            "deduplicated stop exit must produce one exit record in the WAL, not two"
+        );
+        let reopened = SharedShardLog::new(open_durable_shard_log(&dir));
+        assert_eq!(reopened.ping(), (0, LeaderTerm(1), 4));
+        assert_eq!(reopened.query_job(job_id), q);
+        assert!(reopened.manifest_owned(1, &m2_digest));
+    }
+
+    #[test]
+    fn same_batch_stop_exit_then_killed_exit_matches_separate_batches() {
+        let dir_batched = TempWalDir::new("stop-then-killed-batched");
+        let batched = SharedShardLog::new(open_durable_shard_log(&dir_batched));
+        let dir_sep = TempWalDir::new("stop-then-killed-separate");
+        let separate = SharedShardLog::new(open_durable_shard_log(&dir_sep));
+
+        let seed = |log: &SharedShardLog| {
+            let job_id = log
+                .append_create(Some(LeaderTerm(1)), make_create(1), 100)
+                .expect("seed create")
+                .job_id;
+            log.append_placement(
+                LeaderTerm(1),
+                PlacementRecord::assigned(job_id, 7, Attempt(1), PlacementEpoch(1), 1, 1),
+            )
+            .expect("seed placement");
+            job_id
+        };
+        let job_id = seed(&batched);
+        assert_eq!(seed(&separate), job_id);
+
+        let m2_digest = [0x44; 32];
+        let m2 = BlobId::new(
+            BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
+            m2_digest,
+        );
+        let moved_exit = ExitRecord {
+            record_version: RECORD_VERSION,
+            job_id,
+            reason: ExitReason::Moved,
+            worker_id: 7,
+            epoch: PlacementEpoch(1),
+            attempt: Attempt(1),
+            exit_code: 0,
+            exited_at_unix_ms: 210,
+        };
+        let killed_exit = ExitRecord {
+            reason: ExitReason::Killed,
+            exit_code: 137,
+            exited_at_unix_ms: 215,
+            ..moved_exit
+        };
+
+        let enter = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let enter_hook = Arc::clone(&enter);
+        let release_hook = Arc::clone(&release);
+        let sync_calls = Arc::new(AtomicUsize::new(0));
+        let sync_calls_hook = Arc::clone(&sync_calls);
+
+        batched.set_wal_sync_hook(Some(Arc::new(move || {
+            if sync_calls_hook.fetch_add(1, Ordering::SeqCst) == 0 {
+                enter_hook.wait();
+                release_hook.wait();
+            }
+            Ok(())
+        })));
+
+        let leader_log = batched.clone();
+        let leader = std::thread::spawn(move || {
+            leader_log
+                .append_create(Some(LeaderTerm(1)), make_create(10), 200)
+                .expect("leader create")
+        });
+        enter.wait();
+
+        let moved_log = batched.clone();
+        let moved_handle = std::thread::spawn(move || {
+            moved_log
+                .append_exit_with_result(LeaderTerm(1), moved_exit, Some(m2))
+                .expect("batched moved exit")
+        });
+        batched.wait_for_queued_writes(1);
+
+        let killed_log = batched.clone();
+        let killed_handle = std::thread::spawn(move || {
+            killed_log
+                .append_exit_with_result(LeaderTerm(1), killed_exit, None)
+                .expect("batched killed exit")
+        });
+        batched.wait_for_queued_writes(2);
+
+        release.wait();
+
+        let _ = leader.join().expect("leader join");
+        let out_moved_batched = moved_handle.join().expect("moved join");
+        let out_killed_batched = killed_handle.join().expect("killed join");
+        assert_eq!(sync_calls.load(Ordering::SeqCst), 2);
+
+        // Run the same sequence in separate batches on `separate`.
+        separate
+            .append_create(Some(LeaderTerm(1)), make_create(10), 200)
+            .expect("separate leader create");
+        let out_moved_sep = separate
+            .append_exit_with_result(LeaderTerm(1), moved_exit, Some(m2))
+            .expect("separate moved exit");
+        let out_killed_sep = separate
+            .append_exit_with_result(LeaderTerm(1), killed_exit, None)
+            .expect("separate killed exit");
+
+        assert_eq!(out_moved_batched, out_moved_sep);
+        assert_eq!(out_killed_batched, out_killed_sep);
+        assert_eq!(batched.ping(), separate.ping());
+        assert_eq!(batched.query_job(job_id), separate.query_job(job_id));
+        assert_eq!(
+            batched.manifest_owned(1, &m2_digest),
+            separate.manifest_owned(1, &m2_digest)
+        );
+        assert!(batched.manifest_owned(1, &m2_digest));
+        assert_eq!(batched.live_job_roots(), separate.live_job_roots());
+
+        let q = batched.query_job(job_id);
+        assert_eq!(q.state, JobState::Exited);
+        assert_eq!(q.exit, Some(killed_exit));
+        assert_eq!(q.last_snapshot, Some(m2_digest));
+        assert_eq!(q.last_snapshot_incarnation, 1);
+        assert_eq!(q.result, None);
+
+        drop(batched);
+        let reopened = SharedShardLog::new(open_durable_shard_log(&dir_batched));
+        assert_eq!(reopened.ping(), separate.ping());
+        assert_eq!(reopened.query_job(job_id), separate.query_job(job_id));
+        assert!(reopened.manifest_owned(1, &m2_digest));
+        assert_eq!(reopened.live_job_roots(), separate.live_job_roots());
+    }
+
+    #[test]
+    fn same_batch_refused_exit_result_fails_without_wal_record_beside_valid_create() {
+        let dir = TempWalDir::new("refused-exit-beside-create");
+        let shared = SharedShardLog::new(open_durable_shard_log(&dir));
+
+        let job_id = shared
+            .append_create(Some(LeaderTerm(1)), make_create(1), 100)
+            .expect("seed create")
+            .job_id;
+        let placement = PlacementRecord::assigned(job_id, 7, Attempt(1), PlacementEpoch(1), 1, 1);
+        shared
+            .append_placement(LeaderTerm(1), placement)
+            .expect("seed placement");
+
+        // Reference un-batched ShardLog with identical state to compare refusal errors.
+        let mut unbatched = ShardLog::in_memory(0, LeaderTerm(1));
+        let u_job = unbatched
+            .append_create(LeaderTerm(1), make_create(1), 100)
+            .expect("unbatched create")
+            .job_id;
+        assert_eq!(u_job, job_id);
+        unbatched
+            .append_placement(LeaderTerm(1), placement)
+            .expect("unbatched placement");
+
+        let valid_manifest = BlobId::new(
+            BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
+            [0x55; 32],
+        );
+        let wrong_class_blob = BlobId::new(
+            BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Data),
+            [0x66; 32],
+        );
+        let killed_with_manifest = ExitRecord {
+            record_version: RECORD_VERSION,
+            job_id,
+            reason: ExitReason::Killed,
+            worker_id: 7,
+            epoch: PlacementEpoch(1),
+            attempt: Attempt(1),
+            exit_code: 137,
+            exited_at_unix_ms: 210,
+        };
+        let moved_with_data_class = ExitRecord {
+            reason: ExitReason::Moved,
+            exit_code: 0,
+            exited_at_unix_ms: 211,
+            ..killed_with_manifest
+        };
+
+        let expected_killed_err = unbatched
+            .append_exit_with_result(LeaderTerm(1), killed_with_manifest, Some(valid_manifest))
+            .expect_err("unbatched Killed+manifest must fail");
+        let expected_data_err = unbatched
+            .append_exit_with_result(LeaderTerm(1), moved_with_data_class, Some(wrong_class_blob))
+            .expect_err("unbatched Moved+DataClass must fail");
+
+        let enter = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let enter_hook = Arc::clone(&enter);
+        let release_hook = Arc::clone(&release);
+        let sync_calls = Arc::new(AtomicUsize::new(0));
+        let sync_calls_hook = Arc::clone(&sync_calls);
+
+        shared.set_wal_sync_hook(Some(Arc::new(move || {
+            if sync_calls_hook.fetch_add(1, Ordering::SeqCst) == 0 {
+                enter_hook.wait();
+                release_hook.wait();
+            }
+            Ok(())
+        })));
+
+        let leader_log = shared.clone();
+        let leader = std::thread::spawn(move || {
+            leader_log
+                .append_create(Some(LeaderTerm(1)), make_create(10), 200)
+                .expect("leader create")
+        });
+        enter.wait();
+
+        let killed_log = shared.clone();
+        let killed_handle = std::thread::spawn(move || {
+            killed_log.append_exit_with_result(
+                LeaderTerm(1),
+                killed_with_manifest,
+                Some(valid_manifest),
+            )
+        });
+        shared.wait_for_queued_writes(1);
+
+        let data_log = shared.clone();
+        let data_handle = std::thread::spawn(move || {
+            data_log.append_exit_with_result(
+                LeaderTerm(1),
+                moved_with_data_class,
+                Some(wrong_class_blob),
+            )
+        });
+        shared.wait_for_queued_writes(2);
+
+        let create_log = shared.clone();
+        let create_handle = std::thread::spawn(move || {
+            create_log.append_create(Some(LeaderTerm(1)), make_create(20), 212)
+        });
+        shared.wait_for_queued_writes(3);
+
+        release.wait();
+
+        let _ = leader.join().expect("leader join");
+        let killed_res = killed_handle.join().expect("killed join");
+        let data_res = data_handle.join().expect("data join");
+        let create_res = create_handle.join().expect("create join");
+
+        assert_eq!(sync_calls.load(Ordering::SeqCst), 2);
+        let killed_err = killed_res.expect_err("batched Killed+manifest must fail");
+        assert_eq!(killed_err.to_string(), expected_killed_err.to_string());
+        assert!(matches!(
+            killed_err,
+            LogError::UnexpectedExitResult {
+                job_id: j,
+                kind: JobKind::Sandbox,
+                reason: ExitReason::Killed,
+            } if j == job_id
+        ));
+
+        let data_err = data_res.expect_err("batched Moved+DataClass must fail");
+        assert_eq!(data_err.to_string(), expected_data_err.to_string());
+        assert!(matches!(
+            data_err,
+            LogError::Wire(WireError::InvalidField(
+                "exit.result must be a sha256 index blob"
+            ))
+        ));
+
+        let created = create_res.expect("valid create in same batch must succeed");
+        assert!(!created.deduplicated);
+        assert_eq!(created.log_index, 4);
+        assert_eq!(shared.ping(), (0, LeaderTerm(1), 4));
+
+        let q = shared.query_job(job_id);
+        assert_eq!(q.state, JobState::Placed);
+        assert_eq!(q.placement, Some(placement));
+        assert!(q.exit.is_none());
+        assert!(q.last_snapshot.is_none());
+        assert!(!shared.manifest_owned(1, &valid_manifest.digest));
+        assert!(!shared.manifest_owned(1, &wrong_class_blob.digest));
+
+        drop(shared);
+        assert_eq!(
+            count_wal_exit_records(&dir),
+            0,
+            "refused exits must not write any exit record to the WAL"
+        );
+        let reopened = SharedShardLog::new(open_durable_shard_log(&dir));
+        assert_eq!(reopened.ping(), (0, LeaderTerm(1), 4));
+        assert_eq!(reopened.query_job(job_id).state, JobState::Placed);
+        assert!(reopened.query_job(job_id).exit.is_none());
+        assert!(reopened.query_job(job_id).last_snapshot.is_none());
+        assert!(!reopened.manifest_owned(1, &valid_manifest.digest));
+        assert!(!reopened.manifest_owned(1, &wrong_class_blob.digest));
+        assert!(reopened.query_job(created.job_id).found);
+    }
+
+    fn run_stop_manifest_post_wal_panic_case(
+        label: &str,
+        panic_between_write_and_sync: bool,
+        apply_hook: Option<BatchApplyHook>,
+    ) {
+        let dir = TempWalDir::new(label);
+        let shared = SharedShardLog::new(open_durable_shard_log(&dir));
+
+        let job_id = shared
+            .append_create(Some(LeaderTerm(1)), make_create(1), 100)
+            .expect("seed create")
+            .job_id;
+        shared
+            .append_placement(
+                LeaderTerm(1),
+                PlacementRecord::assigned(job_id, 7, Attempt(1), PlacementEpoch(1), 1, 1),
+            )
+            .expect("seed placement");
+
+        let m2_digest = [0x77; 32];
+        let m2 = BlobId::new(
+            BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
+            m2_digest,
+        );
+        let moved_exit = ExitRecord {
+            record_version: RECORD_VERSION,
+            job_id,
+            reason: ExitReason::Moved,
+            worker_id: 7,
+            epoch: PlacementEpoch(1),
+            attempt: Attempt(1),
+            exit_code: 0,
+            exited_at_unix_ms: 210,
+        };
+
+        let enter = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let enter_hook = Arc::clone(&enter);
+        let release_hook = Arc::clone(&release);
+        let sync_calls = Arc::new(AtomicUsize::new(0));
+        let sync_calls_hook = Arc::clone(&sync_calls);
+
+        shared.set_wal_sync_hook(Some(Arc::new(move || {
+            match sync_calls_hook.fetch_add(1, Ordering::SeqCst) {
+                0 => {
+                    enter_hook.wait();
+                    release_hook.wait();
+                    Ok(())
+                }
+                1 if panic_between_write_and_sync => {
+                    panic!("injected panic between WAL write and sync on stop exit");
+                }
+                _ => Ok(()),
+            }
+        })));
+        shared.set_batch_apply_hook(apply_hook);
+
+        let leader_log = shared.clone();
+        let leader = std::thread::spawn(move || {
+            leader_log
+                .append_create(Some(LeaderTerm(1)), make_create(10), 200)
+                .expect("leader create")
+        });
+        enter.wait();
+
+        let exit_log = shared.clone();
+        let exit_handle = std::thread::spawn(move || {
+            exit_log.append_exit_with_result(LeaderTerm(1), moved_exit, Some(m2))
+        });
+        shared.wait_for_queued_writes(1);
+
+        let create_log = shared.clone();
+        let create_handle = std::thread::spawn(move || {
+            create_log.append_create(Some(LeaderTerm(1)), make_create(21), 211)
+        });
+        shared.wait_for_queued_writes(2);
+
+        release.wait();
+
+        let _ = leader.join().expect("leader join");
+        let res_exit = exit_handle.join();
+        let res_create = create_handle.join();
+        match (res_exit, res_create) {
+            (Err(_), Ok(follower)) => {
+                assert!(
+                    matches!(follower, Err(LogError::Io(_))),
+                    "follower create must receive Io error, got {follower:?}"
+                );
+            }
+            (Ok(follower), Err(_)) => {
+                assert!(
+                    matches!(follower, Err(LogError::Io(_))),
+                    "follower exit must receive Io error, got {follower:?}"
+                );
+            }
+            (Ok(a), Ok(b)) => panic!("expected batch #2 leader to panic, got {a:?} and {b:?}"),
+            (Err(_), Err(_)) => panic!("expected follower not to panic"),
+        }
+        assert_eq!(shared.completed_len(), 0);
+
+        // WAL must be poisoned for subsequent group-commit and solo writes.
+        let post_create = shared.append_create(Some(LeaderTerm(1)), make_create(99), 300);
+        let post_exit = shared.append_exit_with_result(LeaderTerm(1), moved_exit, Some(m2));
+        let post_owner = shared.record_manifest_owner(job_id, [0x88; 32]);
+        assert_poisoned_io(&post_create, "append_create after stop-exit panic");
+        assert_poisoned_io(&post_exit, "append_exit after stop-exit panic");
+        assert_poisoned_io(&post_owner, "record_manifest_owner after stop-exit panic");
+
+        drop(shared);
+        let reopened = SharedShardLog::new(
+            ShardLog::open(&dir.0, 0, LeaderTerm(1))
+                .expect("reopen after poisoned stop-exit panic must succeed"),
+        );
+
+        let q = reopened.query_job(job_id);
+        let owned = reopened.manifest_owned(1, &m2_digest);
+        let has_exit = q.state == JobState::Exited && q.exit == Some(moved_exit);
+        let has_snap = q.last_snapshot == Some(m2_digest) && q.last_snapshot_incarnation == 1;
+        assert!(
+            (has_exit && has_snap && owned) || (!has_exit && !has_snap && !owned),
+            "reopen must show owner, last_snapshot, and exit all together or none: \
+             has_exit={has_exit}, has_snap={has_snap}, owned={owned}, q={q:?}"
+        );
+        // Because the panic happened after wal.append_batch wrote the complete CRC-valid
+        // batch, reopen recovers the exit, last_snapshot, and ownership atomically together.
+        assert!(has_exit && has_snap && owned);
+        assert_eq!(q.result, None);
+        assert!(reopened.query_job(JobId::new(0, 3)).found);
+        assert!(!reopened.manifest_owned(1, &[0x88; 32]));
+        assert!(!reopened.query_job(JobId::new(0, 4)).found);
+    }
+
+    #[test]
+    fn leader_panic_after_wal_write_with_stop_manifest_exit_poisons_and_reopens_atomically() {
+        run_stop_manifest_post_wal_panic_case("panic-stop-write-sync", true, None);
+
+        let before_apply_calls = Arc::new(AtomicUsize::new(0));
+        let hook: BatchApplyHook = Arc::new(move |point| {
+            if point == ApplyHookPoint::BeforeApply
+                && before_apply_calls.fetch_add(1, Ordering::SeqCst) == 1
+            {
+                panic!("injected panic between WAL sync and Phase 3 apply on stop exit");
+            }
+        });
+        run_stop_manifest_post_wal_panic_case("panic-stop-sync-apply", false, Some(hook));
+    }
 }
