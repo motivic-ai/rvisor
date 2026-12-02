@@ -6449,8 +6449,8 @@ more invocations, the same day on the same machine and card:
   16. command 13 without `--warden`
   17. command 12 without `--warden`.
 
-- **Commit:** the scoreboard, the broker and the base warden of this chain are `48baf950` of this branch (the
-  commit before this one; it differs from this one in this file only). It is not the scoreboard of the first chain:
+- **Commit:** the scoreboard, the broker and the base warden of this chain are `48baf950` of this branch (an
+  ancestor of this commit that differs from it in this file only). It is not the scoreboard of the first chain:
   between `ccd92d24` and `48baf950` the merge with `main` raised the control protocol's version from 5 to 6
   (`PROTOCOL_VERSION` in `rvisor-protocol`, the only version accepted on the wire), so by the source a scoreboard
   built at `ccd92d24` sends frames that a warden built at `6da54c28` refuses; that pairing was not tried.
