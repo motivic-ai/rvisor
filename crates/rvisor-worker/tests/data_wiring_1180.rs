@@ -17,9 +17,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rvisor_protocol::{
     AdmitDecision, Attempt, BlobClass, BlobId, BlobTag, ExitReason, ExitRecord, FrameHeader,
-    HashAlgorithm, JobId, JobLimits, JoinResponse, LeaderTerm, LeaseTerm, PROTOCOL_VERSION,
-    PlacementEpoch, RECORD_VERSION, ReadyOutcome, SPAWN_TENANT_PROTOCOL_VERSION, SpawnBatch,
-    SpawnItem, SpawnMode, SpawnSource, TenantId, WorkerMessage,
+    HashAlgorithm, JobId, JobLimits, JobRuntime, JoinResponse, LeaderTerm, LeaseTerm,
+    PROTOCOL_VERSION, PlacementEpoch, RECORD_VERSION, ReadyOutcome, SPAWN_TENANT_PROTOCOL_VERSION,
+    SpawnBatch, SpawnItem, SpawnMode, SpawnSource, TenantId, WorkerMessage,
 };
 use rvisor_warden_control::WardenControlMessage;
 use rvisor_worker::wire::{
@@ -210,6 +210,7 @@ fn make_cold_boot_item(job_id: JobId, req_byte: u8, tenant_id: TenantId) -> Spaw
             ),
         },
         mode: SpawnMode::Clone,
+        runtime: JobRuntime::Rvisor,
         limits: JobLimits {
             cpu_millis: 500,
             memory_mib: 128,
@@ -796,6 +797,7 @@ fn bare_runtime_receives_no_data_flags() {
         epoch: PlacementEpoch(1),
         source: SpawnSource::Bare { spec },
         mode: SpawnMode::Clone,
+        runtime: JobRuntime::Bare,
         limits: JobLimits {
             cpu_millis: 500,
             memory_mib: 128,

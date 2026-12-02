@@ -62,6 +62,8 @@ fn join_at(
         total_memory_mib: 8192,
         total_cpu_millis: 4000,
         has_kvm: false,
+        vivid: false,
+        vivid_partial_restore: false,
         reclaimable,
         reclaim_notice_ms: if reclaimable { 30_000 } else { 0 },
         gpu_count: 0,
@@ -172,6 +174,7 @@ fn bare_jobs_follow_their_tier_and_reach_the_worker_as_bare() {
     )
     .unwrap();
     assert_eq!(item.source, SpawnSource::Bare { spec });
+    assert_eq!(item.runtime, JobRuntime::Bare);
 
     let log = sched.shared_log().expect("embedded log").clone();
     let job = log
@@ -213,6 +216,8 @@ fn an_older_worker_cannot_join_and_a_v5_worker_receives_bare_jobs() {
             total_memory_mib: 8192,
             total_cpu_millis: 4000,
             has_kvm: false,
+            vivid: false,
+            vivid_partial_restore: false,
             reclaimable: false,
             reclaim_notice_ms: 0,
             gpu_count: 0,

@@ -18,12 +18,12 @@ use crate::error::{DataError, StatusCode};
 use crate::proto::{
     BinReader, BinWriter, CounterCasResp, CounterDeltaSlot, CreateOrOpenReq, CreateOrOpenResp,
     DATA_PROTO_VERSION, DictCasResp, DictDeltaEntry, DictGetItem, DictKeysResp, DictScanEntry,
-    DictScanResp, DictTxWrite, FLAG_DURABLE, FLAG_STALE_OK, FrameHeader, FutureAwaitResp,
-    FutureSubscribeResp, HelloResp, LockAcquireResp, LockCheckResp, LockMode, LockRenewResp,
-    MAX_BLOB_ROOTS_PAGE, MIN_DATA_PROTO_VERSION, ObjectKind, ObjectScanEntry, ObjectScanResp,
-    ObjectSummary, Opcode, QueueDelivery, QueuePeekEntry, QueuePeekResp, QueuePeekState,
-    QueuePutResp, QueueStatsResp, RingAppendResp, RingFetchItem, RingFetchResp, RingSeekResp,
-    RingStatsResp, decode_error_payload, read_raw_frame, write_frame,
+    DictScanResp, DictTxWrite, FLAG_DURABLE, FLAG_GRANT, FLAG_STALE_OK, FrameHeader,
+    FutureAwaitResp, FutureSubscribeResp, HelloResp, LockAcquireResp, LockCheckResp, LockMode,
+    LockRenewResp, MAX_BLOB_ROOTS_PAGE, MIN_DATA_PROTO_VERSION, ObjectKind, ObjectScanEntry,
+    ObjectScanResp, ObjectSummary, Opcode, QueueDelivery, QueuePeekEntry, QueuePeekResp,
+    QueuePeekState, QueuePutResp, QueueStatsResp, RingAppendResp, RingFetchItem, RingFetchResp,
+    RingSeekResp, RingStatsResp, decode_error_payload, read_raw_frame, write_frame,
 };
 use crate::server::BoundAddress;
 use crate::tls::{
@@ -121,6 +121,8 @@ pub struct DataClient {
     resp_buf: Vec<u8>,
     /// The server sent its shutdown notice; nothing more is sent on this connection.
     drained: bool,
+    /// When set, every unary request runs under this grant handle.
+    grant_handle: Option<u32>,
 }
 
 impl Drop for DataClient {
@@ -227,6 +229,7 @@ impl DataClient {
             req_buf: BinWriter::with_capacity(64 * 1024),
             resp_buf: Vec::with_capacity(64 * 1024),
             drained: false,
+            grant_handle: None,
         }
     }
 
@@ -301,8 +304,14 @@ impl DataClient {
         Ok(())
     }
 
-    fn call_unary(&mut self, opcode: Opcode, flags: u16) -> Result<(), DataError> {
+    fn call_unary(&mut self, opcode: Opcode, mut flags: u16) -> Result<(), DataError> {
         self.check_drained()?;
+        if let Some(handle) = self.grant_handle
+            && opcode != Opcode::GrantPresent
+        {
+            self.req_buf.write_u32(handle);
+            flags |= FLAG_GRANT;
+        }
         let sid = self.alloc_stream_id();
         let payload = self.req_buf.as_slice();
         let hdr = FrameHeader::request(opcode, flags, sid, payload.len() as u32);
@@ -374,6 +383,24 @@ impl DataClient {
         };
         r.finish()?;
         Ok(resp)
+    }
+
+    /// Present a job's signed grant and answer the handle the server gives it on this
+    /// connection. A worker presents; see [`Self::act_under_grant`] for using the handle.
+    pub fn present_grant(&mut self, signed_grant: &[u8]) -> Result<u32, DataError> {
+        self.req_buf.clear();
+        self.req_buf.write_raw(signed_grant);
+        self.call_unary(Opcode::GrantPresent, 0)?;
+        let mut r = BinReader::new(&self.resp_buf);
+        let handle = r.read_u32()?;
+        r.finish()?;
+        Ok(handle)
+    }
+
+    /// Send every later unary request under `handle` (`None` goes back to the peer's own
+    /// identity). Pipelined sends carry no grant.
+    pub fn act_under_grant(&mut self, handle: Option<u32>) {
+        self.grant_handle = handle;
     }
 
     pub fn ping(&mut self, nonce: u64) -> Result<(u64, u64), DataError> {

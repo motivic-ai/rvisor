@@ -302,6 +302,7 @@ fn make_image_build_item(seq: u64, spec: BlobId) -> SpawnItem {
         epoch: PlacementEpoch(1),
         source: SpawnSource::ImageBuild { spec },
         mode: SpawnMode::Clone,
+        runtime: JobRuntime::Rvisor,
         limits: JobLimits {
             cpu_millis: 500,
             memory_mib: 128,
@@ -675,6 +676,7 @@ fn sandbox_job_exit_report_carries_zero_result() {
         epoch: PlacementEpoch(1),
         source: SpawnSource::ColdBoot { spec: spec_id },
         mode: SpawnMode::Clone,
+        runtime: JobRuntime::Rvisor,
         limits: JobLimits {
             cpu_millis: 500,
             memory_mib: 64,

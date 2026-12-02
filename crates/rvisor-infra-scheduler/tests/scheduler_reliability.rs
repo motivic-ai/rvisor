@@ -70,6 +70,8 @@ fn default_probe(cpu_millis: u32, mem_mib: u32) -> HostProbe {
         reclaim_notice_ms: 0,
         gpu_count: 0,
         has_kvm: false,
+        vivid: false,
+        vivid_partial_restore: false,
         kernel_major: 6,
         kernel_minor: 10,
         page_size_bytes: 4096,

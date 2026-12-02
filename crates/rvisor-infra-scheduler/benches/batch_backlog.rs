@@ -93,6 +93,8 @@ fn join_worker(sched: &SchedulerServer, idx: usize, spawned: Arc<AtomicU64>) -> 
         total_memory_mib: WORKER_MEM,
         total_cpu_millis: WORKER_CPU,
         has_kvm: false,
+        vivid: false,
+        vivid_partial_restore: false,
         reclaimable: false,
         reclaim_notice_ms: 0,
         gpu_count: 0,

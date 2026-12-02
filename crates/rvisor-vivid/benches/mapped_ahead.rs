@@ -430,6 +430,8 @@ mod bench {
                     let (origin, file) = (Arc::clone(origin), open(image, false));
                     Mapped::Lazy(LazyMapped {
                         len: image_len,
+                        missing: None,
+                        prepare: None,
                         resolve: Box::new(move |memory: &MappedMemory, offset: u64, _: u64| {
                             let unit = offset / origin.window;
                             origin.fetch(offset, PAGE);

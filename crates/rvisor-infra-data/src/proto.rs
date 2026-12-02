@@ -67,9 +67,14 @@ pub const FLAG_STALE_OK: u16 = 0x0004;
 pub const FLAG_STREAM_END: u16 = 0x0008;
 /// Header flag: `1` = cancel in-flight `stream_id`.
 pub const FLAG_CANCEL: u16 = 0x0010;
+/// Header flag: `1` = the request runs under a job's grant; its payload ends with the
+/// `grant_handle: u32` that `GrantPresent` answered on this connection.
+pub const FLAG_GRANT: u16 = 0x0020;
 /// Bitmask of all defined `RVDT` v2 header flags.
 pub const KNOWN_FLAGS_MASK: u16 =
-    FLAG_RESPONSE | FLAG_DURABLE | FLAG_STALE_OK | FLAG_STREAM_END | FLAG_CANCEL;
+    FLAG_RESPONSE | FLAG_DURABLE | FLAG_STALE_OK | FLAG_STREAM_END | FLAG_CANCEL | FLAG_GRANT;
+/// Byte length of the grant handle that ends the payload of a [`FLAG_GRANT`] request.
+pub const GRANT_HANDLE_LEN: usize = 4;
 
 /// `CreateOrOpenObject::obj_flags` bit 0: single-reader fast path for Queue.
 pub const OBJ_FLAG_SINGLE_READER: u32 = 0x0000_0001;
@@ -192,6 +197,7 @@ pub enum Opcode {
     SessionOpenFenced = 0x000B,
     OpenObject = 0x000C,
     ObjectScan = 0x000D,
+    GrantPresent = 0x000E,
 
     // Ring (0x01xx)
     RingAppend = 0x0101,
@@ -257,6 +263,7 @@ impl Opcode {
             0x000B => Some(Self::SessionOpenFenced),
             0x000C => Some(Self::OpenObject),
             0x000D => Some(Self::ObjectScan),
+            0x000E => Some(Self::GrantPresent),
 
             0x0101 => Some(Self::RingAppend),
             0x0102 => Some(Self::RingFetch),

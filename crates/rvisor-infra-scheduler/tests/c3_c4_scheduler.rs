@@ -154,6 +154,8 @@ fn join_mock_worker(
                 total_memory_mib: total_mem,
                 total_cpu_millis: total_cpu,
                 has_kvm: true,
+                vivid: false,
+                vivid_partial_restore: false,
                 reclaimable,
                 reclaim_notice_ms: if reclaimable { 60_000 } else { 0 },
                 gpu_count: 0,
