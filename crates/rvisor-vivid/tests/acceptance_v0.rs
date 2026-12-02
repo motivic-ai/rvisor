@@ -3106,7 +3106,6 @@ mod x86_64_machine_tests {
         Block, BlockBackend, FileBlockBackend, MAX_REQUESTS_PER_NOTIFY, VIRTIO_BLK_S_OK,
         VIRTIO_BLK_T_IN,
     };
-    use rvisor_vivid::console::Console;
     use rvisor_vivid::mmio::{
         INTERRUPT_VRING, REG_DRIVER_FEATURES, REG_DRIVER_FEATURES_SEL, REG_INTERRUPT_ACK,
         REG_INTERRUPT_STATUS, REG_QUEUE_DESC_HIGH, REG_QUEUE_DESC_LOW, REG_QUEUE_DEVICE_HIGH,
@@ -3116,7 +3115,9 @@ mod x86_64_machine_tests {
     };
     use rvisor_vivid::queue::{VIRTQ_DESC_F_NEXT, VIRTQ_DESC_F_WRITE};
     use rvisor_vivid::x86_64::layout::{IOAPIC_ADDR, LAPIC_ADDR, virtio_mmio_addr};
-    use rvisor_vivid::x86_64::{FatalExit, MachineConfig, MachineExit, X86_64Machine};
+    use rvisor_vivid::x86_64::{
+        ConsoleConfig, FatalExit, MachineConfig, MachineExit, X86_64Machine,
+    };
     use rvisor_vivid::{EM_X86_64, Error, GuestAddress};
 
     use super::{TempDir, encode_blk_hdr};
@@ -3414,6 +3415,64 @@ mod x86_64_machine_tests {
             self.push(&[0x48, 0x0f, 0xb7, 0xc0]);
         }
 
+        fn cmp_eax_imm32(&mut self, val: u32) {
+            self.push(&[0x3d]);
+            self.push(&val.to_le_bytes());
+        }
+
+        fn jae_placeholder(&mut self) -> usize {
+            self.push(&[0x0f, 0x83, 0, 0, 0, 0]);
+            self.pos() - 4
+        }
+
+        fn mov_rdi_rax(&mut self) {
+            self.push(&[0x48, 0x89, 0xc7]);
+        }
+
+        fn mov_rcx_rax(&mut self) {
+            self.push(&[0x48, 0x89, 0xc1]);
+        }
+
+        fn mov_ax_bx(&mut self) {
+            self.push(&[0x66, 0x89, 0xd8]);
+        }
+
+        fn cmp_ax_bx(&mut self) {
+            self.push(&[0x66, 0x39, 0xd8]);
+        }
+
+        fn cmp_bx_di(&mut self) {
+            self.push(&[0x66, 0x39, 0xfb]);
+        }
+
+        fn movzx_rax_bx(&mut self) {
+            self.push(&[0x48, 0x0f, 0xb7, 0xc3]);
+        }
+
+        fn and_eax_imm8(&mut self, mask: u8) {
+            self.push(&[0x83, 0xe0, mask]);
+        }
+
+        fn shl_rax_imm8(&mut self, shift: u8) {
+            self.push(&[0x48, 0xc1, 0xe0, shift]);
+        }
+
+        fn add_rcx_rax(&mut self) {
+            self.push(&[0x48, 0x01, 0xc1]);
+        }
+
+        fn add_rsi_rax(&mut self) {
+            self.push(&[0x48, 0x01, 0xc6]);
+        }
+
+        fn test_rcx_rcx(&mut self) {
+            self.push(&[0x48, 0x85, 0xc9]);
+        }
+
+        fn inc_bx(&mut self) {
+            self.push(&[0x66, 0xff, 0xc3]);
+        }
+
         fn add_m64_rdx_rax(&mut self) {
             self.push(&[0x48, 0x01, 0x02]);
         }
@@ -3534,7 +3593,7 @@ mod x86_64_machine_tests {
         }
     }
 
-    fn query_blk_irq_line() -> Option<u32> {
+    fn query_irq_line(slot: u32) -> Option<u32> {
         let kvm = match Kvm::open() {
             Ok(kvm) => kvm,
             Err(PlatformError::Unsupported) => {
@@ -3545,7 +3604,11 @@ mod x86_64_machine_tests {
         };
         let probe =
             X86_64::build(&kvm, &X86_64VmConfig, &[X86_64VcpuConfig]).expect("probe X86_64::build");
-        Some(X86_64::irq_line(&probe.irqchip, 1).expect("block IRQ line for slot 1"))
+        Some(X86_64::irq_line(&probe.irqchip, slot).expect("IRQ line for slot"))
+    }
+
+    fn query_blk_irq_line() -> Option<u32> {
+        query_irq_line(1)
     }
 
     fn init_identity_page_tables(
@@ -3842,7 +3905,6 @@ mod x86_64_machine_tests {
         let backend = FileBlockBackend::new(disk_file).expect("FileBlockBackend::new");
         let block =
             Block::new(Box::new(backend) as Box<dyn BlockBackend>, true, 64).expect("Block::new");
-        let console = Console::new(4096, 4096).expect("Console::new");
 
         let deadline = Instant::now() + FAULT_DEADLINE;
         let mut machine = X86_64Machine::start(
@@ -3850,7 +3912,10 @@ mod x86_64_machine_tests {
                 ram_bytes: MIN_RAM_BYTES,
                 vcpus: 1,
                 extra_cmdline: String::new(),
-                console,
+                console: ConsoleConfig {
+                    output_capacity: 4096,
+                    input_capacity: 4096,
+                },
                 root_disk: Some(block),
                 output_capacity: 0,
             },
@@ -3921,7 +3986,6 @@ mod x86_64_machine_tests {
             let backend = FileBlockBackend::new(rootfs_file).expect("FileBlockBackend::new");
             let block = Block::new(Box::new(backend) as Box<dyn BlockBackend>, false, 256)
                 .expect("Block::new");
-            let console = Console::new(64 * 1024, 4096).expect("Console::new");
             let mut kernel = File::open(&vmlinux_path).expect("open vmlinux");
 
             let t0 = Instant::now();
@@ -3930,7 +3994,10 @@ mod x86_64_machine_tests {
                     ram_bytes: GUEST_RAM_BYTES,
                     vcpus: 1,
                     extra_cmdline: String::from("init=/sbin/vivid-init"),
-                    console,
+                    console: ConsoleConfig {
+                        output_capacity: 64 * 1024,
+                        input_capacity: 4096,
+                    },
                     root_disk: Some(block),
                     output_capacity: 0,
                 },
@@ -3969,7 +4036,6 @@ mod x86_64_machine_tests {
             let backend = FileBlockBackend::new(rootfs_file).expect("FileBlockBackend::new");
             let block = Block::new(Box::new(backend) as Box<dyn BlockBackend>, false, 256)
                 .expect("Block::new");
-            let console = Console::new(64 * 1024, 4096).expect("Console::new");
             let mut kernel = File::open(&vmlinux_path).expect("open vmlinux");
 
             let t0 = Instant::now();
@@ -3978,7 +4044,10 @@ mod x86_64_machine_tests {
                     ram_bytes: GUEST_RAM_BYTES,
                     vcpus: 1,
                     extra_cmdline: String::from("init=/sbin/vivid-init vivid.exit=reboot"),
-                    console,
+                    console: ConsoleConfig {
+                        output_capacity: 64 * 1024,
+                        input_capacity: 4096,
+                    },
                     root_disk: Some(block),
                     output_capacity: 0,
                 },
@@ -4023,7 +4092,6 @@ mod x86_64_machine_tests {
         let backend = FileBlockBackend::new(rootfs_file).expect("FileBlockBackend::new");
         let block =
             Block::new(Box::new(backend) as Box<dyn BlockBackend>, false, 256).expect("Block::new");
-        let console = Console::new(64 * 1024, 4096).expect("Console::new");
         let mut kernel = File::open(&vmlinux_path).expect("open vmlinux");
 
         let t0 = Instant::now();
@@ -4034,7 +4102,10 @@ mod x86_64_machine_tests {
                 extra_cmdline: String::from(
                     "console=ttyS0 console=hvc0 init=/sbin/vivid-init vivid.exit=reboot",
                 ),
-                console,
+                console: ConsoleConfig {
+                    output_capacity: 64 * 1024,
+                    input_capacity: 4096,
+                },
                 root_disk: Some(block),
                 output_capacity: 0,
             },
@@ -4090,13 +4161,15 @@ mod x86_64_machine_tests {
                 }],
                 &[(0x200, &code)],
             );
-            let console = Console::new(4096, 4096).expect("Console::new");
             let mut machine = X86_64Machine::start(
                 MachineConfig {
                     ram_bytes: MIN_RAM_BYTES,
                     vcpus: 1,
                     extra_cmdline: String::new(),
-                    console,
+                    console: ConsoleConfig {
+                        output_capacity: 4096,
+                        input_capacity: 4096,
+                    },
                     root_disk: None,
                     output_capacity: 0,
                 },
@@ -4127,13 +4200,15 @@ mod x86_64_machine_tests {
                 }],
                 &[(0x200, &[0x90; 4])],
             );
-            let console = Console::new(4096, 4096).expect("Console::new");
             let err = X86_64Machine::start(
                 MachineConfig {
                     ram_bytes: MIN_RAM_BYTES,
                     vcpus: 1,
                     extra_cmdline: String::new(),
-                    console,
+                    console: ConsoleConfig {
+                        output_capacity: 4096,
+                        input_capacity: 4096,
+                    },
                     root_disk: None,
                     output_capacity: 0,
                 },
@@ -4170,13 +4245,15 @@ mod x86_64_machine_tests {
                 ],
                 &[(0x200, &[0x90; 4])],
             );
-            let console = Console::new(4096, 4096).expect("Console::new");
             let err = X86_64Machine::start(
                 MachineConfig {
                     ram_bytes: MIN_RAM_BYTES,
                     vcpus: 1,
                     extra_cmdline: String::new(),
-                    console,
+                    console: ConsoleConfig {
+                        output_capacity: 4096,
+                        input_capacity: 4096,
+                    },
                     root_disk: None,
                     output_capacity: 0,
                 },
@@ -4199,13 +4276,15 @@ mod x86_64_machine_tests {
                 }],
                 &[(0x200, &[0x90; 4])],
             );
-            let console = Console::new(4096, 4096).expect("Console::new");
             let err = X86_64Machine::start(
                 MachineConfig {
                     ram_bytes: MIN_RAM_BYTES,
                     vcpus: 1,
                     extra_cmdline: String::new(),
-                    console,
+                    console: ConsoleConfig {
+                        output_capacity: 4096,
+                        input_capacity: 4096,
+                    },
                     root_disk: None,
                     output_capacity: 0,
                 },
@@ -4234,13 +4313,15 @@ mod x86_64_machine_tests {
                 }],
                 &[(0x200, &[0x90; 4])],
             );
-            let console = Console::new(4096, 4096).expect("Console::new");
             let err = X86_64Machine::start(
                 MachineConfig {
                     ram_bytes: MIN_RAM_BYTES,
                     vcpus: 1,
                     extra_cmdline: String::new(),
-                    console,
+                    console: ConsoleConfig {
+                        output_capacity: 4096,
+                        input_capacity: 4096,
+                    },
                     root_disk: None,
                     output_capacity: 0,
                 },
@@ -4592,7 +4673,6 @@ mod x86_64_machine_tests {
         };
         let block = Block::new(Box::new(backend) as Box<dyn BlockBackend>, true, Q_SIZE)
             .expect("Block::new");
-        let console = Console::new(4096, 4096).expect("Console::new");
 
         let deadline = Instant::now() + FAULT_DEADLINE;
         let mut machine = X86_64Machine::start(
@@ -4600,7 +4680,10 @@ mod x86_64_machine_tests {
                 ram_bytes: MIN_RAM_BYTES,
                 vcpus: 2,
                 extra_cmdline: String::new(),
-                console,
+                console: ConsoleConfig {
+                    output_capacity: 4096,
+                    input_capacity: 4096,
+                },
                 root_disk: Some(block),
                 output_capacity: 0,
             },
@@ -4830,13 +4913,15 @@ mod x86_64_machine_tests {
         let spin_elf = build_two_vcpu_spinner_elf(SPIN_BSP_COUNTER, AP_CODE_ADDR);
 
         {
-            let console = Console::new(4096, 4096).expect("Console::new");
             let mut m = X86_64Machine::start(
                 MachineConfig {
                     ram_bytes: MIN_RAM_BYTES,
                     vcpus: 2,
                     extra_cmdline: String::new(),
-                    console,
+                    console: ConsoleConfig {
+                        output_capacity: 4096,
+                        input_capacity: 4096,
+                    },
                     root_disk: None,
                     output_capacity: 0,
                 },
@@ -4862,13 +4947,15 @@ mod x86_64_machine_tests {
         }
 
         {
-            let console = Console::new(4096, 4096).expect("Console::new");
             let mut m = X86_64Machine::start(
                 MachineConfig {
                     ram_bytes: MIN_RAM_BYTES,
                     vcpus: 2,
                     extra_cmdline: String::new(),
-                    console,
+                    console: ConsoleConfig {
+                        output_capacity: 4096,
+                        input_capacity: 4096,
+                    },
                     root_disk: None,
                     output_capacity: 0,
                 },
@@ -4892,6 +4979,556 @@ mod x86_64_machine_tests {
                 t0.elapsed()
             );
         }
+    }
+
+    struct ConsoleRxGuest {
+        elf: Vec<u8>,
+        vq_used_addr: u64,
+        irq_count_addr: u64,
+        rx_buf_base: u64,
+    }
+
+    const CONSOLE_RX_SENTINEL: u8 = 0xa5;
+
+    fn build_console_rx_guest_elf(
+        console_base: u64,
+        console_irq_line: u32,
+        expected_irqs: u8,
+    ) -> ConsoleRxGuest {
+        let ioapic_base = u64::from(IOAPIC_ADDR);
+        let lapic_base = u64::from(LAPIC_ADDR);
+
+        const Q_SIZE: u16 = 8;
+        const RX_BUFS: usize = 4;
+        const RX_BUF_LEN: u32 = 64;
+        const IRQ_VECTOR: u8 = 0x40;
+
+        const SEG_BASE: u64 = 0x20_0000;
+        const SEG_LEN: usize = 0x0c000;
+        const CODE_OFF: usize = 0x0000;
+        const ISR_OFF: usize = 0x1000;
+        const PML4_OFF: usize = 0x2000;
+        const PDPT_OFF: usize = 0x3000;
+        const PD0_OFF: usize = 0x4000;
+        const PD3_OFF: usize = 0x5000;
+        const IDT_OFF: usize = 0x6000;
+        const DATA_OFF: usize = 0x7000;
+        const VQ_DESC_OFF: usize = 0x8000;
+        const VQ_AVAIL_OFF: usize = 0x9000;
+        const VQ_USED_OFF: usize = 0xa000;
+        const RX_BUF_OFF: usize = 0xb000;
+
+        const CODE_ADDR: u64 = SEG_BASE + CODE_OFF as u64;
+        const ISR_ADDR: u64 = SEG_BASE + ISR_OFF as u64;
+        const PML4_ADDR: u64 = SEG_BASE + PML4_OFF as u64;
+        const IDT_ADDR: u64 = SEG_BASE + IDT_OFF as u64;
+        const IDTR_ADDR: u64 = SEG_BASE + DATA_OFF as u64;
+        const IRQ_COUNT_ADDR: u64 = SEG_BASE + DATA_OFF as u64 + 0x10;
+        const LAST_USED_ADDR: u64 = SEG_BASE + DATA_OFF as u64 + 0x18;
+        const VQ_DESC_ADDR: u64 = SEG_BASE + VQ_DESC_OFF as u64;
+        const VQ_AVAIL_ADDR: u64 = SEG_BASE + VQ_AVAIL_OFF as u64;
+        const VQ_USED_ADDR: u64 = SEG_BASE + VQ_USED_OFF as u64;
+        const RX_BUF_BASE: u64 = SEG_BASE + RX_BUF_OFF as u64;
+
+        let mut seg = vec![0u8; SEG_LEN];
+        init_identity_page_tables(&mut seg, PML4_OFF, PDPT_OFF, PD0_OFF, PD3_OFF, SEG_BASE);
+        install_idt_gate(&mut seg, IDT_OFF, DATA_OFF, IDT_ADDR, IRQ_VECTOR, ISR_ADDR);
+
+        for i in 0..RX_BUFS {
+            let buf_off = RX_BUF_OFF + i * (RX_BUF_LEN as usize);
+            seg[buf_off..buf_off + (RX_BUF_LEN as usize)].fill(CONSOLE_RX_SENTINEL);
+            write_vq_desc(
+                &mut seg,
+                VQ_DESC_OFF,
+                i,
+                RX_BUF_BASE + (i as u64) * u64::from(RX_BUF_LEN),
+                RX_BUF_LEN,
+                VIRTQ_DESC_F_WRITE,
+                0,
+            );
+            let avail_slot_off = VQ_AVAIL_OFF + 4 + i * 2;
+            seg[avail_slot_off..avail_slot_off + 2].copy_from_slice(&(i as u16).to_le_bytes());
+        }
+        seg[VQ_AVAIL_OFF + 2..VQ_AVAIL_OFF + 4].copy_from_slice(&(RX_BUFS as u16).to_le_bytes());
+
+        // Interrupt handler: require InterruptStatus == INTERRUPT_VRING, write InterruptACK,
+        // require InterruptStatus == 0, emit "B:<bytes>\n" from newly used RX buffers, EOI.
+        let mut isr = Asm64::new();
+        isr.push(&[0x50, 0x53, 0x51, 0x52, 0x56, 0x57]); // push rax,rbx,rcx,rdx,rsi,rdi
+        isr.mov_rcx_imm64(console_base);
+        isr.mov_eax_m32_rcx_disp(REG_INTERRUPT_STATUS as u32);
+        isr.cmp_eax_imm32(INTERRUPT_VRING);
+        let jne_bad_before = isr.jne_placeholder();
+        isr.mov_m32_rcx_disp_eax(REG_INTERRUPT_ACK as u32);
+        isr.mov_eax_m32_rcx_disp(REG_INTERRUPT_STATUS as u32);
+        isr.cmp_eax_imm32(0);
+        let jne_bad_after = isr.jne_placeholder();
+
+        isr.mov_rcx_imm64(VQ_USED_ADDR + 2);
+        isr.mov_ax_m16_rcx();
+        isr.mov_rdx_imm64(LAST_USED_ADDR);
+        isr.mov_bx_m16_rdx();
+        isr.cmp_ax_bx();
+        let je_bad_used = isr.je_placeholder();
+        isr.mov_rdi_rax();
+
+        isr.emit_serial_byte(b'B');
+        isr.emit_serial_byte(b':');
+
+        let used_loop = isr.pos();
+        isr.cmp_bx_di();
+        let je_used_done = isr.je_placeholder();
+        isr.movzx_rax_bx();
+        isr.and_eax_imm8((Q_SIZE - 1) as u8);
+        isr.shl_rax_imm8(3);
+        isr.mov_rcx_imm64(VQ_USED_ADDR + 4);
+        isr.add_rcx_rax();
+        isr.mov_eax_m32_rcx_disp(0);
+        isr.shl_rax_imm8(6);
+        isr.mov_rsi_imm64(RX_BUF_BASE);
+        isr.add_rsi_rax();
+        isr.mov_eax_m32_rcx_disp(4);
+        isr.mov_rcx_rax();
+        isr.test_rcx_rcx();
+        let je_bad_used_len = isr.je_placeholder();
+        isr.mov_dx_imm16(0x3f8);
+        let byte_loop = isr.pos();
+        isr.mov_al_m8_rsi();
+        isr.out_dx_al();
+        isr.inc_rsi();
+        isr.dec_rcx();
+        isr.jne_back(byte_loop);
+        isr.inc_bx();
+        isr.jmp_back(used_loop);
+
+        let used_done = isr.pos();
+        isr.patch(je_used_done, used_done);
+        isr.mov_rdx_imm64(LAST_USED_ADDR);
+        isr.mov_ax_bx();
+        isr.mov_m16_rdx_ax();
+        // The count is in memory before the newline the host waits for.
+        isr.mov_rdx_imm64(IRQ_COUNT_ADDR);
+        isr.inc_m64_rdx();
+        isr.emit_serial_byte(b'\n');
+        let jmp_eoi_ok = isr.jmp_placeholder();
+
+        let bad_before = isr.pos();
+        isr.patch(jne_bad_before, bad_before);
+        isr.emit_serial_byte(b'!');
+        isr.emit_serial_byte(b'1');
+        isr.emit_serial_byte(b'\n');
+        isr.mov_rdx_imm64(IRQ_COUNT_ADDR);
+        isr.mov_m64_rdx_imm32(u32::from(expected_irqs));
+        let jmp_eoi_b1 = isr.jmp_placeholder();
+
+        let bad_after = isr.pos();
+        isr.patch(jne_bad_after, bad_after);
+        isr.emit_serial_byte(b'!');
+        isr.emit_serial_byte(b'2');
+        isr.emit_serial_byte(b'\n');
+        isr.mov_rdx_imm64(IRQ_COUNT_ADDR);
+        isr.mov_m64_rdx_imm32(u32::from(expected_irqs));
+        let jmp_eoi_b2 = isr.jmp_placeholder();
+
+        let bad_used = isr.pos();
+        isr.patch(je_bad_used, bad_used);
+        isr.patch(je_bad_used_len, bad_used);
+        isr.emit_serial_byte(b'!');
+        isr.emit_serial_byte(b'3');
+        isr.emit_serial_byte(b'\n');
+        isr.mov_rdx_imm64(IRQ_COUNT_ADDR);
+        isr.mov_m64_rdx_imm32(u32::from(expected_irqs));
+
+        let eoi_pos = isr.pos();
+        isr.patch(jmp_eoi_ok, eoi_pos);
+        isr.patch(jmp_eoi_b1, eoi_pos);
+        isr.patch(jmp_eoi_b2, eoi_pos);
+        isr.mov_rax_imm64(lapic_base);
+        isr.mov_m32_rax_disp_imm32(0xb0, 0);
+        isr.push(&[0x5f, 0x5e, 0x5a, 0x59, 0x5b, 0x58, 0x48, 0xcf]); // pop rdi..rax; iretq
+        assert!(isr.0.len() <= 0x1000);
+        seg[ISR_OFF..ISR_OFF + isr.0.len()].copy_from_slice(&isr.0);
+
+        // Main guest code: route console IRQ, bring up virtio console RX queue, notify via
+        // ioeventfd, report "R\n" on 8250, halt with interrupts enabled until `expected_irqs`
+        // interrupts have run, then reset.
+        let mut code = Asm64::new();
+        code.emit_apic_and_ioapic_setup(
+            PML4_ADDR,
+            IDTR_ADDR,
+            lapic_base,
+            ioapic_base,
+            console_irq_line,
+            IRQ_VECTOR,
+        );
+        code.emit_virtio_blk_bringup(
+            console_base,
+            u32::from(Q_SIZE),
+            VQ_DESC_ADDR,
+            VQ_AVAIL_ADDR,
+            VQ_USED_ADDR,
+        );
+        code.mov_m32_rax_disp_imm32(REG_QUEUE_NOTIFY as u32, 0);
+        code.emit_serial_byte(b'R');
+        code.emit_serial_byte(b'\n');
+
+        code.mov_rdx_imm64(IRQ_COUNT_ADDR);
+        let wait_loop = code.pos();
+        code.push(&[0xfa]); // cli
+        code.cmp_m64_rdx_imm8(expected_irqs);
+        let jae_done = code.jae_placeholder();
+        code.push(&[0xfb, 0xf4]); // sti; hlt
+        code.jmp_back(wait_loop);
+        let done_pos = code.pos();
+        code.patch(jae_done, done_pos);
+        code.push(&[0xfa]); // cli
+        code.emit_kbd_reset();
+        assert!(code.0.len() <= 0x1000);
+        seg[CODE_OFF..CODE_OFF + code.0.len()].copy_from_slice(&code.0);
+
+        let elf = build_elf64(
+            CODE_ADDR,
+            &[ElfPhdrSpec {
+                p_offset: 0x200,
+                p_paddr: SEG_BASE,
+                p_filesz: seg.len() as u64,
+                p_memsz: seg.len() as u64,
+            }],
+            &[(0x200, &seg)],
+        );
+
+        ConsoleRxGuest {
+            elf,
+            vq_used_addr: VQ_USED_ADDR,
+            irq_count_addr: IRQ_COUNT_ADDR,
+            rx_buf_base: RX_BUF_BASE,
+        }
+    }
+
+    pub(super) fn run_console_input_reaches_guest_and_interrupt_ack_clears_status() {
+        let Some(console_irq_line) = query_irq_line(0) else {
+            return;
+        };
+        let console_base = virtio_mmio_addr(0)
+            .expect("virtio-mmio address for console slot 0")
+            .raw();
+        let guest = build_console_rx_guest_elf(console_base, console_irq_line, 2);
+
+        let deadline = Instant::now() + FAULT_DEADLINE;
+        let mut machine = X86_64Machine::start(
+            MachineConfig {
+                ram_bytes: MIN_RAM_BYTES,
+                vcpus: 1,
+                extra_cmdline: String::new(),
+                console: ConsoleConfig {
+                    output_capacity: 4096,
+                    input_capacity: 64,
+                },
+                root_disk: None,
+                output_capacity: 0,
+            },
+            &mut Cursor::new(guest.elf),
+        )
+        .expect("start console-input guest");
+
+        assert!(
+            machine.wait_serial(b"R\n", deadline),
+            "guest did not report console ready on 8250 (serial={:?})",
+            String::from_utf8_lossy(&machine.serial_output().snapshot())
+        );
+
+        assert_eq!(machine.write_console_input(b"first-batch"), 11);
+        assert!(
+            machine.wait_serial(b"B:first-batch\n", deadline),
+            "guest did not report first console input batch on 8250 (serial={:?})",
+            String::from_utf8_lossy(&machine.serial_output().snapshot())
+        );
+
+        assert_eq!(machine.write_console_input(b"second-batch"), 12);
+        assert!(
+            machine.wait_serial(b"B:second-batch\n", deadline),
+            "guest did not report second console input batch on 8250 (serial={:?})",
+            String::from_utf8_lossy(&machine.serial_output().snapshot())
+        );
+
+        let exit = machine.wait_exit(deadline);
+        let serial_snap = machine.serial_output().snapshot();
+        assert_eq!(
+            exit,
+            Some(MachineExit::Reset),
+            "guest must end with MachineExit::Reset (serial={:?})",
+            String::from_utf8_lossy(&serial_snap)
+        );
+        assert_eq!(
+            serial_snap.as_slice(),
+            b"R\nB:first-batch\nB:second-batch\n",
+            "unexpected 8250 output from console-input guest"
+        );
+        assert_eq!(read_guest_u64(&machine, guest.irq_count_addr), 2);
+        let counters = machine.exit_counters();
+        assert_eq!(
+            counters.queue_notify_exits, 0,
+            "console input delivery must not add QueueNotify exits (counters={counters:?})"
+        );
+        assert!(
+            counters.mmio_exits > 0,
+            "console setup and InterruptACK must produce MMIO exits (counters={counters:?})"
+        );
+        assert_eq!(machine.write_console_input(b"after-end"), 0);
+    }
+
+    pub(super) fn run_console_input_waits_while_paused_and_delivers_on_resume() {
+        let Some(console_irq_line) = query_irq_line(0) else {
+            return;
+        };
+        let console_base = virtio_mmio_addr(0)
+            .expect("virtio-mmio address for console slot 0")
+            .raw();
+        let guest = build_console_rx_guest_elf(console_base, console_irq_line, 2);
+
+        const IN_CAP: usize = 16;
+        let deadline = Instant::now() + FAULT_DEADLINE;
+        let mut machine = X86_64Machine::start(
+            MachineConfig {
+                ram_bytes: MIN_RAM_BYTES,
+                vcpus: 1,
+                extra_cmdline: String::new(),
+                console: ConsoleConfig {
+                    output_capacity: 4096,
+                    input_capacity: IN_CAP,
+                },
+                root_disk: None,
+                output_capacity: 0,
+            },
+            &mut Cursor::new(guest.elf),
+        )
+        .expect("start paused console-input guest");
+
+        assert!(
+            machine.wait_serial(b"R\n", deadline),
+            "guest did not report console ready on 8250 (serial={:?})",
+            String::from_utf8_lossy(&machine.serial_output().snapshot())
+        );
+
+        assert_eq!(machine.write_console_input(b"pre-pause"), 9);
+        assert!(
+            machine.wait_serial(b"B:pre-pause\n", deadline),
+            "guest did not report pre-pause batch (serial={:?})",
+            String::from_utf8_lossy(&machine.serial_output().snapshot())
+        );
+
+        machine.pause().expect("pause console-input guest");
+        assert!(machine.is_paused());
+
+        let paused_used = read_guest_u16(&machine, guest.vq_used_addr + 2);
+        let paused_irqs = read_guest_u64(&machine, guest.irq_count_addr);
+        let paused_serial_written = machine.serial_output().total_written();
+        let paused_exits = machine.exit_counters();
+        assert_eq!(paused_used, 1);
+        assert_eq!(paused_irqs, 1);
+
+        // Write past the 16-byte input ring while paused: short count, non-blocking, bounded.
+        assert_eq!(machine.write_console_input(b"0123456789abcdefXXXX"), IN_CAP);
+        assert_eq!(machine.write_console_input(b"more"), 0);
+
+        let rx_buf1 = guest.rx_buf_base + 64;
+        for sample in 0..4 {
+            if sample > 0 {
+                thread::sleep(Duration::from_millis(50));
+            }
+            assert_eq!(
+                read_guest_u16(&machine, guest.vq_used_addr + 2),
+                paused_used,
+                "RX used.idx moved while paused (sample {sample})"
+            );
+            assert_eq!(
+                read_guest_u64(&machine, guest.irq_count_addr),
+                paused_irqs,
+                "IRQ count moved while paused (sample {sample})"
+            );
+            assert_eq!(
+                machine.serial_output().total_written(),
+                paused_serial_written,
+                "serial output moved while paused (sample {sample})"
+            );
+            assert_eq!(
+                machine.exit_counters(),
+                paused_exits,
+                "exit counters moved while paused (sample {sample})"
+            );
+            let mut probe = [0u8; IN_CAP];
+            machine
+                .read_guest_memory(GuestAddress(rx_buf1), &mut probe)
+                .expect("read paused RX buffer");
+            assert_eq!(
+                probe, [CONSOLE_RX_SENTINEL; IN_CAP],
+                "RX guest buffer changed while paused (sample {sample})"
+            );
+        }
+
+        // Resume with no further host write: the 16 accepted bytes must arrive in order.
+        machine.resume();
+        let resume_deadline = Instant::now() + FAULT_DEADLINE;
+        assert!(
+            machine.wait_serial(b"B:0123456789abcdef\n", resume_deadline),
+            "bytes written while paused did not arrive after resume (serial={:?})",
+            String::from_utf8_lossy(&machine.serial_output().snapshot())
+        );
+
+        let exit = machine.wait_exit(resume_deadline);
+        let serial_snap = machine.serial_output().snapshot();
+        assert_eq!(
+            exit,
+            Some(MachineExit::Reset),
+            "guest must end with MachineExit::Reset (serial={:?})",
+            String::from_utf8_lossy(&serial_snap)
+        );
+        assert_eq!(
+            serial_snap.as_slice(),
+            b"R\nB:pre-pause\nB:0123456789abcdef\n"
+        );
+        assert_eq!(read_guest_u64(&machine, guest.irq_count_addr), 2);
+        assert_eq!(machine.exit_counters().queue_notify_exits, 0);
+        assert_eq!(machine.write_console_input(b"ended"), 0);
+    }
+
+    fn write_all_console_input(machine: &X86_64Machine, bytes: &[u8], deadline: Instant) {
+        let mut sent = 0usize;
+        while sent < bytes.len() {
+            let n = machine.write_console_input(&bytes[sent..]);
+            if n > 0 {
+                sent += n;
+            } else {
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out queuing console input after {sent}/{} bytes",
+                    bytes.len()
+                );
+                thread::sleep(Duration::from_millis(1));
+            }
+        }
+    }
+
+    fn wait_console_after(
+        machine: &X86_64Machine,
+        marker: &[u8],
+        needle: &[u8],
+        deadline: Instant,
+    ) -> bool {
+        let out = machine.console_output();
+        loop {
+            let snap = out.snapshot();
+            if let Some(pos) = snap.windows(marker.len()).position(|w| w == marker) {
+                let tail = &snap[pos + marker.len()..];
+                if tail.windows(needle.len()).any(|w| w == needle) {
+                    return true;
+                }
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    pub(super) fn run_linux_console_input_runs_shell_commands_and_reboots() {
+        if !kvm_available() {
+            return;
+        }
+        let Some((vmlinux_path, rootfs_path)) = locate_fixture() else {
+            return;
+        };
+
+        let (_tmp, rootfs_file) = copy_rootfs(&rootfs_path, "console-input");
+        let backend = FileBlockBackend::new(rootfs_file).expect("FileBlockBackend::new");
+        let block =
+            Block::new(Box::new(backend) as Box<dyn BlockBackend>, false, 256).expect("Block::new");
+        let mut kernel = File::open(&vmlinux_path).expect("open vmlinux");
+
+        let t0 = Instant::now();
+        let mut machine = X86_64Machine::start(
+            MachineConfig {
+                ram_bytes: GUEST_RAM_BYTES,
+                vcpus: 1,
+                extra_cmdline: String::from("init=/sbin/vivid-init"),
+                console: ConsoleConfig {
+                    output_capacity: 64 * 1024,
+                    input_capacity: 4096,
+                },
+                root_disk: Some(block),
+                output_capacity: 0,
+            },
+            &mut kernel,
+        )
+        .expect("X86_64Machine::start (console input)");
+
+        let ready_deadline = t0 + BOOT_DEADLINE;
+        if !machine.wait_console(b"VIVID-FIXTURE-READY", ready_deadline) {
+            let hvc = String::from_utf8_lossy(&machine.console_output().snapshot()).into_owned();
+            let ser = String::from_utf8_lossy(&machine.serial_output().snapshot()).into_owned();
+            let exit = machine.stop();
+            panic!(
+                "guest did not print VIVID-FIXTURE-READY within {BOOT_DEADLINE:?} \
+                 (exit={exit:?})\n--- hvc0 ---\n{hvc}\n--- ttyS0 ---\n{ser}"
+            );
+        }
+
+        let cmd_deadline = Instant::now() + BOOT_DEADLINE;
+        if !wait_console_after(&machine, b"VIVID-FIXTURE-READY", b"# ", cmd_deadline) {
+            let hvc = String::from_utf8_lossy(&machine.console_output().snapshot()).into_owned();
+            let ser = String::from_utf8_lossy(&machine.serial_output().snapshot()).into_owned();
+            let exit = machine.stop();
+            panic!(
+                "guest shell prompt did not appear after VIVID-FIXTURE-READY \
+                 (exit={exit:?})\n--- hvc0 ---\n{hvc}\n--- ttyS0 ---\n{ser}"
+            );
+        }
+
+        write_all_console_input(&machine, b"echo vivid-$((6*7))\n", cmd_deadline);
+        if !machine.wait_console(b"vivid-42", cmd_deadline) {
+            let hvc = String::from_utf8_lossy(&machine.console_output().snapshot()).into_owned();
+            let ser = String::from_utf8_lossy(&machine.serial_output().snapshot()).into_owned();
+            let exit = machine.stop();
+            panic!(
+                "first shell command did not produce vivid-42 \
+                 (exit={exit:?})\n--- hvc0 ---\n{hvc}\n--- ttyS0 ---\n{ser}"
+            );
+        }
+
+        write_all_console_input(&machine, b"echo sum-$((100+234))\n", cmd_deadline);
+        if !machine.wait_console(b"sum-334", cmd_deadline) {
+            let hvc = String::from_utf8_lossy(&machine.console_output().snapshot()).into_owned();
+            let ser = String::from_utf8_lossy(&machine.serial_output().snapshot()).into_owned();
+            let exit = machine.stop();
+            panic!(
+                "second shell command did not produce sum-334 \
+                 (exit={exit:?})\n--- hvc0 ---\n{hvc}\n--- ttyS0 ---\n{ser}"
+            );
+        }
+
+        let reset_deadline = Instant::now() + RESET_DEADLINE;
+        write_all_console_input(&machine, b"reboot -f\n", reset_deadline);
+        let exit = machine.wait_exit(reset_deadline);
+        if exit != Some(MachineExit::Reset) {
+            let hvc = String::from_utf8_lossy(&machine.console_output().snapshot()).into_owned();
+            let ser = String::from_utf8_lossy(&machine.serial_output().snapshot()).into_owned();
+            let _ = machine.stop();
+            panic!(
+                "shell reboot -f did not produce MachineExit::Reset \
+                 (exit={exit:?})\n--- hvc0 ---\n{hvc}\n--- ttyS0 ---\n{ser}"
+            );
+        }
+
+        let counters = machine.exit_counters();
+        assert_eq!(
+            counters.queue_notify_exits, 0,
+            "Linux console input session must have zero QueueNotify vCPU exits (counters={counters:?})"
+        );
+        assert!(
+            counters.mmio_exits > 0,
+            "Linux console input session must have non-zero MMIO exits (counters={counters:?})"
+        );
+        assert_eq!(machine.write_console_input(b"after-reset\n"), 0);
     }
 }
 
@@ -4950,6 +5587,36 @@ fn pause_stops_every_vcpu_and_device_and_resume_continues() {
     eprintln!("skipping x86-64 Vivid pause/resume test on non-x86_64 Linux target");
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     x86_64_machine_tests::run_pause_stops_every_vcpu_and_device_and_resume_continues();
+}
+
+/// Host bytes written to the virtio console reach a halted guest across two interrupts without
+/// adding `QueueNotify` vCPU exits, and `InterruptACK` clears `InterruptStatus` to zero.
+#[test]
+fn console_input_reaches_guest_and_interrupt_ack_clears_status() {
+    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+    eprintln!("skipping x86-64 Vivid console-input test on non-x86_64 Linux target");
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    x86_64_machine_tests::run_console_input_reaches_guest_and_interrupt_ack_clears_status();
+}
+
+/// Host console input written while the machine is paused stays in the bounded host-side ring
+/// without touching guest RAM until `resume`, then arrives with no further host call.
+#[test]
+fn console_input_waits_while_paused_and_delivers_on_resume() {
+    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+    eprintln!("skipping x86-64 Vivid paused console-input test on non-x86_64 Linux target");
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    x86_64_machine_tests::run_console_input_waits_while_paused_and_delivers_on_resume();
+}
+
+/// Typing commands into `hvc0` on the Linux fixture executes them in the guest shell and reboots
+/// cleanly to `MachineExit::Reset`.
+#[test]
+fn linux_console_input_runs_shell_commands_and_reboots() {
+    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+    eprintln!("skipping x86-64 Vivid Linux console-input test on non-x86_64 Linux target");
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    x86_64_machine_tests::run_linux_console_input_runs_shell_commands_and_reboots();
 }
 
 /// A process in the guest holding a value in memory and a file open at an offset continues after
