@@ -753,11 +753,6 @@ impl Kernel {
             }
         }
 
-        // A thread leaving after `exit_group` or a fatal signal reports the group's status.
-        let exit = match tasks.thread_group_exit_status(thread_group) {
-            Some((true, raw)) => crate::signal::decode_group_exit_status(raw),
-            _ => exit,
-        };
         let parent = tasks
             .thread_group_tree_info(thread_group)
             .map_or(Handle::INVALID, |(p, _)| p);
@@ -774,6 +769,12 @@ impl Kernel {
             .map(|(_, sid)| sid);
         let tgid = tasks.task_meta(thread, task).map(|m| m.tgid);
         let res = tasks.exit_task_with_status(owner, status, thread);
+        // The exit decided the group's status under its locks: report what a waiter reads.
+        let exit = if res.group_exited {
+            crate::signal::decode_wait_status(res.wait_status)
+        } else {
+            exit
+        };
         if !res.was_last_in_group && !tasks.is_group_exiting(thread_group) {
             tasks.exit_group_stop(thread_group, thread);
         }

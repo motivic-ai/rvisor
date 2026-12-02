@@ -45,6 +45,7 @@ use rvisor_kernel_sys::{
 use rvisor_kernel_table::{DeferredList, Handle, QuiescenceDomain, RegisteredThread};
 use rvisor_kernel_task::{
     FutexKey, SpawnedTask, StopTheWorldCoordinator, TaskHandleSet, TaskTables, WNOHANG,
+    group_exit_signaled,
 };
 
 const ARCHES: [ArchKind; 2] = [ArchKind::Arm64, ArchKind::X86_64];
@@ -624,9 +625,13 @@ impl Env {
         comm.split(|&b| b == 0).next().unwrap().to_vec()
     }
 
-    fn teardown(mut self, init: NewTask) {
+    fn teardown(self, init: NewTask) {
         let init_tg = init.thread_group;
         self.exit(init, TaskExit::GroupExited(0));
+        self.teardown_after_init(init_tg);
+    }
+
+    fn teardown_after_init(mut self, init_tg: Handle<rvisor_kernel_core::kind::ThreadGroup>) {
         for t in std::mem::take(&mut *self.spawner.spawned.lock().unwrap()) {
             self.exit(
                 t,
@@ -1040,6 +1045,36 @@ fn clone_rejects_invalid_flags_and_clone3_sizes() {
         );
         env.kernel = saved;
         env.teardown(init);
+    }
+}
+
+#[test]
+fn group_exit_recorded_before_a_plain_exit_is_what_wait_and_the_supervisor_see() {
+    let killed = group_exit_signaled(SIGKILL, false);
+    for arch in ARCHES {
+        let (mut env, mut init) = Env::new(arch);
+        let page = env.mmap(init.address_space, PAGE, MAP_PRIVATE);
+        let pid = ret(env.clone(&mut init, SIGCHLD as u64, 0, 0, 0, 0));
+        let child = env.take_spawned();
+        env.tasks.initiate_group_exit(child.thread_group, killed);
+        env.exit(child, TaskExit::Exited(3));
+        assert_eq!(
+            ret(env.sys(&mut init, "wait4", [pid, page, 0, 0, 0, 0])),
+            pid
+        );
+        assert_eq!(env.read_u32(init.address_space, page), SIGKILL as u32);
+
+        let init_tg = init.thread_group;
+        env.tasks.initiate_group_exit(init_tg, killed);
+        env.exit(init, TaskExit::Exited(3));
+        assert_eq!(
+            env.kernel().init_exit(),
+            Some(TaskExit::Signaled {
+                signo: SIGKILL,
+                core_dump: false
+            })
+        );
+        env.teardown_after_init(init_tg);
     }
 }
 
