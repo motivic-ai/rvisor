@@ -1772,3 +1772,279 @@ fn stop_snapshot_repeat_after_resume_is_refused_not_503() {
     assert_eq!(status, 409, "{body}");
     assert!(body.contains(r#""error":"not_running""#), "{body}");
 }
+
+#[test]
+fn stop_snapshot_lost_api_answer_after_live_snapshot_recovers_stop_manifest_from_exit_report() {
+    let stack = InterceptingStack::start();
+    let job = stack.create_running("000000000000000000000000000000c1");
+    let id = format!("{}:{}", job.shard, job.sequence);
+    let path = format!("/v1/sandboxes/{id}/snapshot");
+    let m1 = [0x11; 32];
+    let m2 = [0x22; 32];
+    let m2_blob = BlobId::new(
+        BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
+        m2,
+    );
+
+    // 1. Live snapshot records M1 as this incarnation's last_snapshot.
+    stack.worker.set_manifest(m1);
+    let (status, body) = http(stack.api.local_addr(), "POST", &path, r#"{"mode":"fork"}"#);
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains(&hex(&m1)), "{body}");
+
+    // 2. Stop commits M2 at the worker, then the API's path is cut before recording owner/exit.
+    stack.worker.set_manifest(m2);
+    stack.log_server.set_hook(Some(Box::new(|_, msg| {
+        if matches!(msg, ControlMessage::RecordManifestOwner { .. }) {
+            InterceptAction::DropConn
+        } else {
+            InterceptAction::Pass
+        }
+    })));
+    let (status, body) = http(stack.api.local_addr(), "POST", &path, r#"{"mode":"stop"}"#);
+    assert_eq!(status, 503, "{body}");
+
+    // 3. Worker's Moved exit report carrying M2 lands in the log.
+    stack.log_server.set_hook(None);
+    stack
+        .log
+        .append_exit_with_result(
+            TERM,
+            ExitRecord {
+                record_version: RECORD_VERSION,
+                job_id: job,
+                reason: ExitReason::Moved,
+                worker_id: WORKER,
+                epoch: PlacementEpoch(1),
+                attempt: Attempt(1),
+                exit_code: 0,
+                exited_at_unix_ms: 2,
+            },
+            Some(m2_blob),
+        )
+        .expect("record worker Moved exit with stop manifest");
+
+    // 4. Retrying stop answers M2 (not M1) from the log without calling the worker again.
+    let snaps_before = stack.worker.snapshots.lock().unwrap().len();
+    let (status, body) = http(stack.api.local_addr(), "POST", &path, r#"{"mode":"stop"}"#);
+    assert_eq!(status, 200, "{body}");
+    assert!(
+        body.contains(&hex(&m2)),
+        "expected stop retry to return M2 ({}), got: {body}",
+        hex(&m2)
+    );
+    assert!(
+        !body.contains(&hex(&m1)),
+        "stop retry returned stale M1: {body}"
+    );
+    assert_eq!(stack.worker.snapshots.lock().unwrap().len(), snaps_before);
+
+    // 5. Default resume (no manifest_digest) resumes from M2.
+    let (status, body) = http(
+        stack.api.local_addr(),
+        "POST",
+        "/v1/sandboxes",
+        &format!(
+            r#"{{"mode":"resume","job_id":"{id}","request_id":"000000000000000000000000000000c2","tier":"on-demand","memory_mib":64}}"#
+        ),
+    );
+    assert_eq!(status, 201, "{body}");
+    assert_eq!(
+        stack
+            .log
+            .query_job(job)
+            .create_request
+            .expect("create request")
+            .manifest_digest,
+        m2
+    );
+}
+
+#[test]
+fn stop_snapshot_lost_api_answer_with_no_earlier_snapshot_recovers_stop_manifest_from_exit_report()
+{
+    let stack = InterceptingStack::start();
+    let job = stack.create_running("000000000000000000000000000000c3");
+    let id = format!("{}:{}", job.shard, job.sequence);
+    let path = format!("/v1/sandboxes/{id}/snapshot");
+    let m2 = [0x33; 32];
+    let m2_blob = BlobId::new(
+        BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
+        m2,
+    );
+
+    // Stop commits M2 at the worker, then the API's path is cut before recording owner/exit.
+    stack.worker.set_manifest(m2);
+    stack.log_server.set_hook(Some(Box::new(|_, msg| {
+        if matches!(msg, ControlMessage::RecordManifestOwner { .. }) {
+            InterceptAction::DropConn
+        } else {
+            InterceptAction::Pass
+        }
+    })));
+    let (status, body) = http(stack.api.local_addr(), "POST", &path, r#"{"mode":"stop"}"#);
+    assert_eq!(status, 503, "{body}");
+
+    // Worker's Moved exit report carrying M2 lands in the log.
+    stack.log_server.set_hook(None);
+    stack
+        .log
+        .append_exit_with_result(
+            TERM,
+            ExitRecord {
+                record_version: RECORD_VERSION,
+                job_id: job,
+                reason: ExitReason::Moved,
+                worker_id: WORKER,
+                epoch: PlacementEpoch(1),
+                attempt: Attempt(1),
+                exit_code: 0,
+                exited_at_unix_ms: 2,
+            },
+            Some(m2_blob),
+        )
+        .expect("record worker Moved exit with stop manifest");
+
+    // Retrying stop answers M2 from the log without calling the worker again.
+    let snaps_before = stack.worker.snapshots.lock().unwrap().len();
+    let (status, body) = http(stack.api.local_addr(), "POST", &path, r#"{"mode":"stop"}"#);
+    assert_eq!(status, 200, "{body}");
+    assert!(
+        body.contains(&hex(&m2)),
+        "expected stop retry to return M2 ({}), got: {body}",
+        hex(&m2)
+    );
+    assert_eq!(stack.worker.snapshots.lock().unwrap().len(), snaps_before);
+
+    // Default resume (no manifest_digest) resumes from M2.
+    let (status, body) = http(
+        stack.api.local_addr(),
+        "POST",
+        "/v1/sandboxes",
+        &format!(
+            r#"{{"mode":"resume","job_id":"{id}","request_id":"000000000000000000000000000000c4","tier":"on-demand","memory_mib":64}}"#
+        ),
+    );
+    assert_eq!(status, 201, "{body}");
+    assert_eq!(
+        stack
+            .log
+            .query_job(job)
+            .create_request
+            .expect("create request")
+            .manifest_digest,
+        m2
+    );
+}
+
+#[test]
+fn stop_snapshot_worker_first_and_api_first_orders_converge_to_identical_log_state() {
+    let m2 = [0x44; 32];
+    let m2_blob = BlobId::new(
+        BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
+        m2,
+    );
+
+    // Order A (worker first): worker's Moved exit report carrying M2 lands in the log
+    // BEFORE the API appends RecordManifestOwner and AppendExit.
+    let stack_worker_first = InterceptingStack::start();
+    let job_a = stack_worker_first.create_running("000000000000000000000000000000c5");
+    stack_worker_first.worker.set_manifest(m2);
+    let log_a = stack_worker_first.log.clone();
+    let injected = Arc::new(AtomicBool::new(false));
+    let injected_hook = Arc::clone(&injected);
+    stack_worker_first
+        .log_server
+        .set_hook(Some(Box::new(move |_, msg| {
+            if matches!(msg, ControlMessage::RecordManifestOwner { .. })
+                && !injected_hook.swap(true, Ordering::AcqRel)
+            {
+                log_a
+                    .append_exit_with_result(
+                        TERM,
+                        ExitRecord {
+                            record_version: RECORD_VERSION,
+                            job_id: job_a,
+                            reason: ExitReason::Moved,
+                            worker_id: WORKER,
+                            epoch: PlacementEpoch(1),
+                            attempt: Attempt(1),
+                            exit_code: 0,
+                            exited_at_unix_ms: 2,
+                        },
+                        Some(m2_blob),
+                    )
+                    .expect("worker-first exit report");
+            }
+            InterceptAction::Pass
+        })));
+    let (status_a, body_a) = http(
+        stack_worker_first.api.local_addr(),
+        "POST",
+        &format!("/v1/sandboxes/{}:{}/snapshot", job_a.shard, job_a.sequence),
+        r#"{"mode":"stop"}"#,
+    );
+    assert_eq!(status_a, 200, "{body_a}");
+    assert!(body_a.contains(&hex(&m2)), "{body_a}");
+    assert!(injected.load(Ordering::Acquire));
+
+    // Order B (API first): API runs RecordManifestOwner and AppendExit(Moved, None),
+    // returns 200 with M2, and THEN the worker's Moved exit report carrying M2 lands.
+    let stack_api_first = InterceptingStack::start();
+    let job_b = stack_api_first.create_running("000000000000000000000000000000c5");
+    stack_api_first.worker.set_manifest(m2);
+    let (status_b, body_b) = http(
+        stack_api_first.api.local_addr(),
+        "POST",
+        &format!("/v1/sandboxes/{}:{}/snapshot", job_b.shard, job_b.sequence),
+        r#"{"mode":"stop"}"#,
+    );
+    assert_eq!(status_b, 200, "{body_b}");
+    assert!(body_b.contains(&hex(&m2)), "{body_b}");
+    let dup = stack_api_first
+        .log
+        .append_exit_with_result(
+            TERM,
+            ExitRecord {
+                record_version: RECORD_VERSION,
+                job_id: job_b,
+                reason: ExitReason::Moved,
+                worker_id: WORKER,
+                epoch: PlacementEpoch(1),
+                attempt: Attempt(1),
+                exit_code: 0,
+                exited_at_unix_ms: 2,
+            },
+            Some(m2_blob),
+        )
+        .expect("worker-second exit report deduplicates cleanly");
+    assert!(matches!(
+        dup,
+        rvisor_infra_log::ExitOutcome::Deduplicated { .. }
+    ));
+
+    // Both orders produce the same log state (modulo timestamp of the exit record).
+    let qa = stack_worker_first.log.query_job(job_a);
+    let qb = stack_api_first.log.query_job(job_b);
+    assert_eq!(qa.state, JobState::Exited);
+    assert_eq!(qa.state, qb.state);
+    assert_eq!(qa.exit.map(|e| e.reason), Some(ExitReason::Moved));
+    assert_eq!(qa.exit.map(|e| e.reason), qb.exit.map(|e| e.reason));
+    assert_eq!(qa.last_snapshot, Some(m2));
+    assert_eq!(qa.last_snapshot, qb.last_snapshot);
+    assert_eq!(qa.last_snapshot_incarnation, 1);
+    assert_eq!(qa.last_snapshot_incarnation, qb.last_snapshot_incarnation);
+    assert_eq!(qa.result, None);
+    assert_eq!(qa.result, qb.result);
+    let tenant_id = qa.create_request.expect("create request").tenant_id;
+    assert_eq!(
+        tenant_id,
+        qb.create_request.expect("create request").tenant_id
+    );
+    assert!(stack_worker_first.log.manifest_owned(tenant_id, &m2));
+    assert!(stack_api_first.log.manifest_owned(tenant_id, &m2));
+    assert_eq!(
+        stack_worker_first.log.live_job_roots(),
+        stack_api_first.log.live_job_roots()
+    );
+}

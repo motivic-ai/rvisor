@@ -17,15 +17,14 @@ use std::time::{Duration, Instant};
 
 use rvisor_protocol::{
     Attempt, BlobId, Digest, ExitReason, ExitRecord, JobCreateRequest, JobId, LeaderTerm,
-    PlacementEpoch, PlacementKind, PlacementRecord, RECORD_VERSION, ShardId, TenantId, WireError,
-    WorkerId,
+    PlacementEpoch, PlacementKind, PlacementRecord, RECORD_VERSION, ShardId, TenantId, WorkerId,
 };
 
 use crate::error::LogError;
 use crate::log::{
     CURRENT_SHARD_SM_VERSION, CompactionStats, ExitOutcome, JobEntry, LiveJobRoot,
     PlacementOutcome, SHARD_SM_VERSION_V1, SHARD_SM_VERSION_V2, ShardCapabilities, ShardLog,
-    ShardStateMachineVersion,
+    ShardStateMachineVersion, validate_exit_result,
 };
 use crate::raft::core::RaftError;
 use crate::raft::node::{BoundRaftNode, RaftConfig, RaftNode, ReplicatedLog, StateMachine};
@@ -1317,16 +1316,8 @@ impl ReplicatedShardLog {
         record: ExitRecord,
         result: Option<BlobId>,
     ) -> Result<ExitOutcome, RaftError> {
-        if let Some(blob) = result {
-            if blob.is_zero() {
-                return Err(RaftError::StateMachine(
-                    LogError::Wire(WireError::InvalidField("exit.result must be non-zero"))
-                        .to_string(),
-                ));
-            }
-            if let Err(err) = blob.tag.algorithm() {
-                return Err(RaftError::StateMachine(LogError::Wire(err).to_string()));
-            }
+        if let Err(err) = validate_exit_result(result) {
+            return Err(RaftError::StateMachine(err.to_string()));
         }
         if record.reason == ExitReason::Moved {
             let eff = self.ensure_effective_version_activated()?;
@@ -2168,9 +2159,11 @@ mod tests {
         let r1 = BlobId::new(tag, [0x91; 32]);
         let r2 = BlobId::new(tag, [0x92; 32]);
 
+        let mut build_req = make_req(7, 1);
+        build_req.kind = rvisor_protocol::JobKind::ImageBuild;
         let create_cmd = ShardCommand::CreateBatch {
             now_unix_ms: 1_000,
-            requests: vec![make_req(7, 1)],
+            requests: vec![build_req],
         }
         .encode()
         .unwrap();

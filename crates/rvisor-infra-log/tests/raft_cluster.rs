@@ -1957,9 +1957,9 @@ fn cluster_append_exit_with_result_replicates_to_followers_and_rejects_stale() {
     let r_stale = BlobId::new(tag, [0xA1; 32]);
     let r_cur = BlobId::new(tag, [0xA2; 32]);
 
-    let res = leader
-        .append_creates(now_ms, vec![make_request(2, 1, now_ms + 120_000, 0xAB)])
-        .expect("create");
+    let mut req = make_request(2, 1, now_ms + 120_000, 0xAB);
+    req.kind = JobKind::ImageBuild;
+    let res = leader.append_creates(now_ms, vec![req]).expect("create");
     assert_eq!(res.created_count, 1);
     let job_id = JobId::new(2, 1);
 
@@ -2022,6 +2022,98 @@ fn cluster_append_exit_with_result_replicates_to_followers_and_rejects_stale() {
         assert_eq!(entry.state, JobState::Exited);
         assert_eq!(entry.result, Some(r_cur));
         assert_eq!(sm.live_job_roots(), vec![expected_root]);
+    }
+}
+
+#[test]
+fn cluster_sandbox_moved_exit_with_manifest_replicates_to_followers_and_rejects_conflict() {
+    let cluster = ShardCluster::start_3node("stop-manifest-exit", 4, WalDurability::Fdatasync);
+    let leader = cluster
+        .wait_for_leader(Duration::from_secs(5), None)
+        .expect("leader");
+    let now_ms = now_unix_ms();
+    let tag = BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index);
+    let m1 = [0xB1; 32];
+    let m2 = BlobId::new(tag, [0xB2; 32]);
+    let m3 = BlobId::new(tag, [0xB3; 32]);
+
+    let req = make_request(4, 1, now_ms + 120_000, 0xAC);
+    let tenant_id = req.tenant_id;
+    let res = leader.append_creates(now_ms, vec![req]).expect("create");
+    assert_eq!(res.created_count, 1);
+    let job_id = JobId::new(4, 1);
+
+    leader
+        .append_placement(PlacementRecord::assigned(
+            job_id,
+            101,
+            Attempt(1),
+            PlacementEpoch(1),
+            1,
+            100,
+        ))
+        .expect("place");
+
+    // Earlier live snapshot M1 recorded by API.
+    leader
+        .record_manifest_owner(job_id, m1)
+        .expect("record live snapshot m1");
+
+    // Non-Moved exit with non-zero result on sandbox is refused.
+    let bad_exit = ExitRecord {
+        record_version: RECORD_VERSION,
+        job_id,
+        reason: ExitReason::Exited,
+        worker_id: 101,
+        epoch: PlacementEpoch(1),
+        attempt: Attempt(1),
+        exit_code: 0,
+        exited_at_unix_ms: now_ms + 5,
+    };
+    assert!(leader.append_exit_with_result(bad_exit, Some(m2)).is_err());
+
+    // Moved exit with stop manifest M2 atomically sets owner, last_snapshot, and exit.
+    let stop_exit = ExitRecord {
+        reason: ExitReason::Moved,
+        exited_at_unix_ms: now_ms + 10,
+        ..bad_exit
+    };
+    assert!(matches!(
+        leader
+            .append_exit_with_result(stop_exit, Some(m2))
+            .expect("stop exit with manifest"),
+        ExitOutcome::Recorded { .. }
+    ));
+
+    // Same-result repeat deduplicates; conflicting-result repeat is refused.
+    assert!(matches!(
+        leader
+            .append_exit_with_result(stop_exit, Some(m2))
+            .expect("duplicate stop exit with same manifest"),
+        ExitOutcome::Deduplicated { .. }
+    ));
+    assert!(leader.append_exit_with_result(stop_exit, Some(m3)).is_err());
+
+    let target_idx = leader.commit_index();
+    cluster.wait_all_applied(&[1, 2, 3], target_idx, Duration::from_secs(5));
+
+    for id in [1u64, 2, 3] {
+        let sm = cluster.nodes[&id].snapshot_state().expect("node snapshot");
+        let entry = sm.job(job_id).expect("job replicated");
+        assert_eq!(entry.state, JobState::Exited);
+        assert_eq!(entry.last_exit, Some(stop_exit));
+        assert_eq!(entry.last_snapshot, Some(m2.digest));
+        assert_eq!(entry.last_snapshot_incarnation, 1);
+        assert_eq!(entry.result, None);
+        assert!(sm.manifest_owned(tenant_id, &m1));
+        assert!(sm.manifest_owned(tenant_id, &m2.digest));
+        assert!(!sm.manifest_owned(tenant_id, &m3.digest));
+        assert!(
+            sm.live_job_roots().iter().any(|r| r.job_id == job_id
+                && r.manifest_blob == Some(m2)
+                && r.result_blob.is_none()),
+            "node {id} must pin stop manifest M2 as manifest_blob"
+        );
     }
 }
 

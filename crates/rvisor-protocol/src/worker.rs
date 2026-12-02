@@ -377,8 +377,11 @@ pub struct DrainResponse {
 pub struct ExitReport {
     pub lease_term: LeaseTerm,
     pub record: ExitRecord,
-    /// The job's result blob, [`BlobId::ZERO`] when the job has none; for an image build it is
-    /// the build result index, whose references are the final image and then the build index.
+    /// The job's result blob, [`BlobId::ZERO`] when the job has none. For an image build it is
+    /// the build result index, whose references are the final image and then the build index;
+    /// for a sandbox job's [`crate::ExitReason::Moved`] exit after a committed `Stop` or `Move`
+    /// snapshot it is the committed snapshot manifest index blob ([`BlobId::ZERO`] when no
+    /// committed stop or move snapshot precedes the exit).
     pub result: BlobId,
 }
 

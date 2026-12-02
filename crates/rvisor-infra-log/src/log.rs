@@ -11,7 +11,7 @@ use std::path::PathBuf;
 
 use rvisor_protocol::{
     Attempt, BlobClass, BlobId, BlobTag, CreateMode, Digest, ExitReason, ExitRecord, HashAlgorithm,
-    JobCreateRequest, JobId, LeaderTerm, PlacementEpoch, PlacementKind, PlacementRecord,
+    JobCreateRequest, JobId, JobKind, LeaderTerm, PlacementEpoch, PlacementKind, PlacementRecord,
     RECORD_VERSION, RequestId, ShardId, TenantId, WireError, WorkerId, is_supported_record_version,
 };
 
@@ -64,6 +64,28 @@ const MIN_JOB_ENTRY_LEN: usize = JobId::WIRE_LEN + 1 + 1 + 6 * 8 + JobCreateRequ
 const MANIFEST_OWNER_LEN: usize = 8 + 32;
 const SNAPSHOT_MANIFEST_BLOB_TAG: BlobTag =
     BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index);
+
+pub(crate) fn validate_exit_result(result: Option<BlobId>) -> Result<(), LogError> {
+    if let Some(blob) = result {
+        if blob.is_zero() {
+            return Err(LogError::Wire(WireError::InvalidField(
+                "exit.result must be non-zero",
+            )));
+        }
+        blob.tag.algorithm()?;
+        if blob.tag != SNAPSHOT_MANIFEST_BLOB_TAG {
+            return Err(LogError::Wire(WireError::InvalidField(
+                "exit.result must be a sha256 index blob",
+            )));
+        }
+        if blob.digest == [0u8; 32] {
+            return Err(LogError::Wire(WireError::InvalidField(
+                "exit.result digest must be non-zero",
+            )));
+        }
+    }
+    Ok(())
+}
 const JOB_SLAB_SHIFT: usize = 12;
 const JOB_SLAB_CHUNK_LEN: usize = 1 << JOB_SLAB_SHIFT; // 4,096 entries per chunk
 const JOB_SLAB_MASK: usize = JOB_SLAB_CHUNK_LEN - 1;
@@ -1359,6 +1381,12 @@ impl ShardLog {
 
     /// Append an [`ExitRecord`] together with an optional result blob under strict `leader_term`
     /// fencing and current-placement matching.
+    ///
+    /// For a non-`ImageBuild` job with [`ExitReason::Moved`] and a non-zero `result`, records
+    /// the manifest as owned by the job's tenant and sets `last_snapshot` (for the current
+    /// incarnation) atomically in the same applied exit record. A non-zero `result` on a
+    /// non-`ImageBuild` job with any other exit reason is refused with
+    /// [`LogError::UnexpectedExitResult`].
     pub fn append_exit_with_result(
         &mut self,
         leader_term: LeaderTerm,
@@ -1377,19 +1405,21 @@ impl ShardLog {
                 got: record.job_id.shard,
             });
         }
-        if let Some(blob) = result {
-            if blob.is_zero() {
-                return Err(LogError::Wire(WireError::InvalidField(
-                    "exit.result must be non-zero",
-                )));
-            }
-            blob.tag.algorithm()?;
-        }
+        validate_exit_result(result)?;
 
         let entry = self
             .jobs
             .get(&record.job_id.sequence)
             .ok_or(LogError::JobNotFound(record.job_id))?;
+
+        let is_sandbox = entry.create_request.kind != JobKind::ImageBuild;
+        if is_sandbox && record.reason != ExitReason::Moved && result.is_some() {
+            return Err(LogError::UnexpectedExitResult {
+                job_id: record.job_id,
+                kind: entry.create_request.kind,
+                reason: record.reason,
+            });
+        }
 
         let got = (record.worker_id, record.attempt, record.epoch);
 
@@ -1408,6 +1438,23 @@ impl ShardLog {
             // A stopped job (last exit `Moved`) is cancelled by a terminal exit for the
             // same placement; everything else for that placement is a retry.
             if prev.reason != ExitReason::Moved || record.reason == ExitReason::Moved {
+                if is_sandbox
+                    && prev.reason == ExitReason::Moved
+                    && record.reason == ExitReason::Moved
+                    && let Some(blob) = result
+                {
+                    let recorded_manifest = entry
+                        .last_snapshot
+                        .filter(|_| entry.last_snapshot_incarnation == entry.incarnation);
+                    if recorded_manifest != Some(blob.digest) {
+                        return Err(LogError::ConflictingExitResult {
+                            job_id: record.job_id,
+                            expected: recorded_manifest
+                                .map(|d| BlobId::new(SNAPSHOT_MANIFEST_BLOB_TAG, d)),
+                            got: Some(blob),
+                        });
+                    }
+                }
                 return Ok(ExitOutcome::Deduplicated {
                     record: prev,
                     exit_count: entry.exit_count,
@@ -2077,7 +2124,19 @@ impl ShardLog {
             entry.total_exits = entry.total_exits.saturating_add(1);
         }
         entry.last_exit = Some(record);
-        entry.result = result;
+        if entry.create_request.kind != JobKind::ImageBuild {
+            entry.result = None;
+            if record.reason == ExitReason::Moved
+                && let Some(blob) = result
+            {
+                let tenant_id = entry.create_request.tenant_id;
+                entry.last_snapshot = Some(blob.digest);
+                entry.last_snapshot_incarnation = entry.incarnation;
+                self.manifest_owners.insert((tenant_id, blob.digest));
+            }
+        } else {
+            entry.result = result;
+        }
         entry.exit_count = 1;
         entry.updated_log_index = log_index;
     }
@@ -2241,9 +2300,7 @@ impl ShardLog {
                 self.apply_placement_committed(idx, p);
             }
             WalPayload::Exit { record: e, result } => {
-                if let Some(blob) = result
-                    && (blob.is_zero() || blob.tag.algorithm().is_err())
-                {
+                if validate_exit_result(result).is_err() {
                     return Err(LogError::Corruption(format!(
                         "WAL exit has invalid result blob at index {idx}"
                     )));
@@ -2260,6 +2317,15 @@ impl ShardLog {
                         e.job_id
                     )));
                 };
+                if entry.create_request.kind != JobKind::ImageBuild
+                    && e.reason != ExitReason::Moved
+                    && result.is_some()
+                {
+                    return Err(LogError::Corruption(format!(
+                        "WAL exit has unexpected result blob for {:?} job {:?} with reason {:?} at index {idx}",
+                        entry.create_request.kind, e.job_id, e.reason
+                    )));
+                }
                 if !entry.state.is_live() {
                     let cancels_stop = entry.last_exit.is_some_and(|prev| {
                         prev.reason == ExitReason::Moved

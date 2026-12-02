@@ -18,12 +18,12 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use rvisor_protocol::{
-    AdmitDecision, Attempt, BlobId, CONSOLE_PROTOCOL_VERSION, CancelRequest, CancelResponse,
-    CancelStatus, ConsoleAttachRequest, ConsoleAttachResponse, ConsoleReadRequest,
+    AdmitDecision, Attempt, BlobClass, BlobId, BlobTag, CONSOLE_PROTOCOL_VERSION, CancelRequest,
+    CancelResponse, CancelStatus, ConsoleAttachRequest, ConsoleAttachResponse, ConsoleReadRequest,
     ConsoleReadResponse, ConsoleStatus, DEFAULT_FRAME_VERSION, DrainRequest, DrainResponse,
-    ExitReason, ExitRecord, ExitReport, HostProbe, JOIN_GPU_CLASSES_VERSION, JobId, JobLimits,
-    JobRuntime, JoinRequest, LeaderTerm, LeaseRenewRequest, LeaseRenewResponse, LeaseTerm,
-    MIN_SUPPORTED_PROTOCOL_VERSION, PROTOCOL_VERSION, PlacementEpoch, PreemptionOutcome,
+    ExitReason, ExitRecord, ExitReport, HashAlgorithm, HostProbe, JOIN_GPU_CLASSES_VERSION, JobId,
+    JobLimits, JobRuntime, JoinRequest, LeaderTerm, LeaseRenewRequest, LeaseRenewResponse,
+    LeaseTerm, MIN_SUPPORTED_PROTOCOL_VERSION, PROTOCOL_VERSION, PlacementEpoch, PreemptionOutcome,
     ReadyOutcome, RefusalReason, RequestId, SPAWN_TENANT_PROTOCOL_VERSION, SnapshotMode,
     SnapshotParts, SnapshotRequest, SnapshotResponse, SnapshotStatus, SpawnAdmitReply, SpawnBatch,
     SpawnItem, SpawnReadyEvent, SpawnSource, TenantId, TerminateRequest, TerminateResponse,
@@ -822,18 +822,38 @@ pub struct WorkerShared {
 
 /// Resolves the `ExitReport::result` for an exiting job.
 ///
-/// Only a successful `JobKind::ImageBuild` exit (`Exited` with exit code 0)
-/// carries a non-zero result, read from `<job_dir>/result` before the job
-/// directory is removed. If that file is missing, unreadable, invalid, or
-/// zero, the exit is downgraded to `ExitReason::Failed` (exit code `-1`) with
-/// `BlobId::ZERO` so a build never reports success without a durable receipt.
+const SNAPSHOT_MANIFEST_BLOB_TAG: BlobTag =
+    BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index);
+
+fn is_valid_snapshot_manifest(manifest: BlobId) -> bool {
+    manifest.tag == SNAPSHOT_MANIFEST_BLOB_TAG && manifest.digest != [0u8; 32]
+}
+
+/// Resolve the [`ExitReport::result`] blob for a completed job.
+///
+/// - For `JobKind::ImageBuild`: only a successful exit (`Exited` with exit code 0)
+///   carries a non-zero result, read from `<job_dir>/result` before the job
+///   directory is removed. If that file is missing, unreadable, invalid, or
+///   zero, the exit is downgraded to `ExitReason::Failed` (exit code `-1`) with
+///   `BlobId::ZERO` so a build never reports success without a durable receipt.
+/// - For non-build jobs: a [`ExitReason::Moved`] exit after a committed `Stop`
+///   or `Move` snapshot carries that snapshot's manifest blob; any other exit
+///   reason (or a `Moved` exit with no committed stop/move behind it) carries
+///   [`BlobId::ZERO`].
 fn resolve_exit_result(
     is_image_build: bool,
     record: &mut ExitRecord,
     exit_journal_path: &Path,
+    stop_manifest: Option<BlobId>,
 ) -> BlobId {
     if !is_image_build {
-        return BlobId::ZERO;
+        return if record.reason == ExitReason::Moved {
+            stop_manifest
+                .filter(|m| is_valid_snapshot_manifest(*m))
+                .unwrap_or(BlobId::ZERO)
+        } else {
+            BlobId::ZERO
+        };
     }
     if record.reason == ExitReason::Exited && record.exit_code == 0 {
         let job_dir = bare::job_dir(exit_journal_path);
@@ -1243,7 +1263,10 @@ impl WorkerShared {
                 blob_dir: &self.blob_dir,
                 warden: &item.control,
             }) {
-                Ok(exec) if !exec.manifest.is_zero() && exec.captured_parts.validate().is_ok() => {
+                Ok(exec)
+                    if is_valid_snapshot_manifest(exec.manifest)
+                        && exec.captured_parts.validate().is_ok() =>
+                {
                     let committed = {
                         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
                         let now = Instant::now();
@@ -1279,7 +1302,12 @@ impl WorkerShared {
                         };
                         invoke_snapshot_committed_hook(self, event);
                     }
-                    let _ = item.control.stop_after_snapshot();
+                    let stop_manifest = if committed {
+                        exec.manifest
+                    } else {
+                        BlobId::ZERO
+                    };
+                    let _ = item.control.stop_after_snapshot(stop_manifest);
                     report.checkpointed += 1;
                 }
                 Ok(_) => {
@@ -1646,7 +1674,7 @@ impl WorkerShared {
         let _ = fs::remove_file(crate::net::nic_socket_path(socket_path));
         let persisted = {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            control.finalize_exit(&mut record);
+            let stop_manifest = control.finalize_exit(&mut record);
             let now_ms = now_unix_ms();
             let (tenant_id, is_image_build) =
                 if let Some(entry) = state.sandboxes.remove(&record.job_id) {
@@ -1669,7 +1697,12 @@ impl WorkerShared {
                 } else {
                     (0, false)
                 };
-            let result = resolve_exit_result(is_image_build, &mut record, exit_journal_path);
+            let result = resolve_exit_result(
+                is_image_build,
+                &mut record,
+                exit_journal_path,
+                stop_manifest,
+            );
             state.exposure.unregister_job(record.job_id);
             state.prune_expired_entries(now_ms);
             state.record_exited_sandbox(record.job_id, record.epoch);
@@ -1953,6 +1986,7 @@ pub fn run(mut config: WorkerConfig) -> io::Result<()> {
                     active.is_image_build,
                     &mut record,
                     &active.exit_journal_path,
+                    None,
                 );
                 if active.deadline_unix_ms > now_ms {
                     request_index.insert(
@@ -3655,6 +3689,7 @@ fn cancel_moved_exit_in_outbox(
         {
             let prev = *entry;
             entry.record.reason = ExitReason::Killed;
+            entry.result = BlobId::ZERO;
             let min_corr = shared.next_correlation_id();
             let prev_min_corr = state.rewritten_exit_min_corr.insert(key, min_corr);
             if let Err(err) = shared.persist_locked(&state) {
@@ -4144,7 +4179,8 @@ fn execute_snapshot_fenced(
     }) {
         Ok(exec) => {
             // Reject malformed backend results before mutating exposure or notifying hooks.
-            if exec.manifest.is_zero() || exec.captured_parts.validate().is_err() {
+            if !is_valid_snapshot_manifest(exec.manifest) || exec.captured_parts.validate().is_err()
+            {
                 return SnapshotResponse {
                     job_id: req.job_id,
                     epoch: req.epoch,
@@ -4235,7 +4271,7 @@ fn execute_snapshot_fenced(
                     };
                     invoke_snapshot_committed_hook(shared, event);
                     if matches!(req.mode, SnapshotMode::Stop | SnapshotMode::Move) {
-                        let exit = if control.stop_after_snapshot() {
+                        let exit = if control.stop_after_snapshot(exec.manifest) {
                             control
                                 .wait_exited(STOP_EXIT_WAIT)
                                 .or_else(|| control.abandon_stop(STOP_EXIT_WAIT))
@@ -6342,7 +6378,7 @@ mod tests {
 
         // Successful image build with no result file downgrades to Failed + ZERO.
         let mut rec = base_record;
-        let resolved = resolve_exit_result(true, &mut rec, &exit_journal);
+        let resolved = resolve_exit_result(true, &mut rec, &exit_journal, None);
         assert_eq!(resolved, BlobId::ZERO);
         assert_eq!(rec.reason, ExitReason::Failed);
         assert_eq!(rec.exit_code, -1);
@@ -6350,16 +6386,30 @@ mod tests {
         // Successful image build with valid result file returns receipt id.
         bare::write_result_atomic(&job_dir, receipt).unwrap();
         let mut rec = base_record;
-        let resolved = resolve_exit_result(true, &mut rec, &exit_journal);
+        let resolved = resolve_exit_result(true, &mut rec, &exit_journal, None);
         assert_eq!(resolved, receipt);
         assert_eq!(rec.reason, ExitReason::Exited);
         assert_eq!(rec.exit_code, 0);
 
-        // Non-build job always returns ZERO even if a result file is present.
+        // Non-build Exited job always returns ZERO even if a result file or stop_manifest is present.
         let mut rec = base_record;
-        let resolved = resolve_exit_result(false, &mut rec, &exit_journal);
+        let resolved = resolve_exit_result(false, &mut rec, &exit_journal, Some(receipt));
         assert_eq!(resolved, BlobId::ZERO);
         assert_eq!(rec.reason, ExitReason::Exited);
+
+        // Non-build Moved job with committed stop manifest carries it; without one returns ZERO.
+        let mut rec = ExitRecord {
+            reason: ExitReason::Moved,
+            ..base_record
+        };
+        assert_eq!(
+            resolve_exit_result(false, &mut rec, &exit_journal, Some(receipt)),
+            receipt
+        );
+        assert_eq!(
+            resolve_exit_result(false, &mut rec, &exit_journal, None),
+            BlobId::ZERO
+        );
 
         // Failed / non-zero image build returns ZERO without altering reason.
         let mut rec = ExitRecord {
@@ -6367,7 +6417,7 @@ mod tests {
             exit_code: -1,
             ..base_record
         };
-        let resolved = resolve_exit_result(true, &mut rec, &exit_journal);
+        let resolved = resolve_exit_result(true, &mut rec, &exit_journal, None);
         assert_eq!(resolved, BlobId::ZERO);
         assert_eq!(rec.reason, ExitReason::Killed);
     }
