@@ -79,6 +79,9 @@ fn make_create(
         job_id: JobId::ZERO,
         batch_start_deadline_unix_ms: 0,
         expected_incarnation: 0,
+        environment_id: 0,
+        mesh_ids: [0; 4],
+        attribution_id: [0; 16],
     }
 }
 
@@ -239,6 +242,7 @@ fn tcp_log_server_and_client_full_lifecycle_with_condvar_wakeups() {
         PlacementEpoch(1),
         0x100,
         0x200,
+        1_000,
     );
     let placed = sched
         .append_placement(term, placement)
@@ -312,6 +316,8 @@ fn tcp_log_server_and_client_full_lifecycle_with_condvar_wakeups() {
         attempt: Attempt(1),
         exit_code: 0,
         exited_at_unix_ms: 2_500,
+        cpu_usec_total: 0,
+        mem_byte_ms_total: 0,
     };
     let exit_out = sched
         .append_exit(term, exit_rec)
@@ -351,6 +357,7 @@ fn tcp_log_server_and_client_full_lifecycle_with_condvar_wakeups() {
                 PlacementEpoch(1),
                 0x100,
                 0x201,
+                1_000,
             ),
         )
         .unwrap()
@@ -397,6 +404,7 @@ fn tcp_log_server_and_client_full_lifecycle_with_condvar_wakeups() {
                 PlacementEpoch(1),
                 0x100,
                 0x202,
+                1_000,
             ),
         )
         .unwrap()
@@ -417,6 +425,8 @@ fn tcp_log_server_and_client_full_lifecycle_with_condvar_wakeups() {
         attempt: Attempt(1),
         exit_code: -1,
         exited_at_unix_ms: 3_200,
+        cpu_usec_total: 0,
+        mem_byte_ms_total: 0,
     };
     sched
         .append_exit(term, j3_exit)
@@ -641,7 +651,7 @@ fn tcp_roundtrip_query_job_last_snapshot_live_roots_and_remove_manifest_owner() 
     client
         .append_placement(
             term,
-            PlacementRecord::assigned(job1, 1, Attempt(1), PlacementEpoch(1), 1, 1),
+            PlacementRecord::assigned(job1, 1, Attempt(1), PlacementEpoch(1), 1, 1, 1_000),
         )
         .unwrap()
         .unwrap();
@@ -673,6 +683,8 @@ fn tcp_roundtrip_query_job_last_snapshot_live_roots_and_remove_manifest_owner() 
                 exit_code: 0,
                 reason: ExitReason::Moved,
                 exited_at_unix_ms: 2_000,
+                cpu_usec_total: 0,
+                mem_byte_ms_total: 0,
             },
         )
         .unwrap()
@@ -688,7 +700,7 @@ fn tcp_roundtrip_query_job_last_snapshot_live_roots_and_remove_manifest_owner() 
     client
         .append_placement(
             term,
-            PlacementRecord::assigned(job2, 2, Attempt(1), PlacementEpoch(1), 1, 1),
+            PlacementRecord::assigned(job2, 2, Attempt(1), PlacementEpoch(1), 1, 1, 1_000),
         )
         .unwrap()
         .unwrap();
@@ -709,6 +721,8 @@ fn tcp_roundtrip_query_job_last_snapshot_live_roots_and_remove_manifest_owner() 
                 exit_code: 0,
                 reason: ExitReason::Exited,
                 exited_at_unix_ms: 2_500,
+                cpu_usec_total: 0,
+                mem_byte_ms_total: 0,
             },
         )
         .unwrap()

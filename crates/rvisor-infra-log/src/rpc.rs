@@ -21,10 +21,12 @@ use crate::log::{
 pub const CONTROL_FRAME_MAGIC: [u8; 4] = *b"RVSC";
 
 /// Current internal log RPC protocol version.
-pub const CONTROL_PROTOCOL_VERSION: u16 = 1;
+///
+/// Version 2 carries v2 fixed-layout log records (256-byte `JobCreateRequest`); version 1 is refused.
+pub const CONTROL_PROTOCOL_VERSION: u16 = 2;
 
 /// Oldest internal log RPC protocol version accepted by this build.
-pub const MIN_SUPPORTED_CONTROL_PROTOCOL_VERSION: u16 = 1;
+pub const MIN_SUPPORTED_CONTROL_PROTOCOL_VERSION: u16 = 2;
 
 /// Maximum permitted frame payload size (16 MiB) on both encode and decode.
 pub const MAX_CONTROL_FRAME_PAYLOAD: u32 = 16 * 1024 * 1024;

@@ -80,6 +80,9 @@ fn make_create(i: u64) -> JobCreateRequest {
         job_id: JobId::ZERO,
         batch_start_deadline_unix_ms: 0,
         expected_incarnation: 0,
+        environment_id: 0,
+        mesh_ids: [0; 4],
+        attribution_id: [0; 16],
     }
 }
 
@@ -128,7 +131,15 @@ fn bench_in_memory() {
             .job_id;
         log2.append_placement(
             term,
-            PlacementRecord::assigned(sid, (i & 63) + 1, Attempt(1), PlacementEpoch(1), 1, i),
+            PlacementRecord::assigned(
+                sid,
+                (i & 63) + 1,
+                Attempt(1),
+                PlacementEpoch(1),
+                1,
+                i,
+                1_000,
+            ),
         )
         .unwrap();
         log2.append_exit(
@@ -142,6 +153,8 @@ fn bench_in_memory() {
                 attempt: Attempt(1),
                 exit_code: 0,
                 exited_at_unix_ms: 2_000,
+                cpu_usec_total: 0,
+                mem_byte_ms_total: 0,
             },
         )
         .unwrap();
@@ -239,8 +252,15 @@ fn bench_placement_lookups() {
         for i in 0..n {
             let req = make_create(i);
             let sid = log.append_create(term, req, 1_000).unwrap().job_id;
-            let p =
-                PlacementRecord::assigned(sid, (i & 127) + 1, Attempt(1), PlacementEpoch(1), 1, i);
+            let p = PlacementRecord::assigned(
+                sid,
+                (i & 127) + 1,
+                Attempt(1),
+                PlacementEpoch(1),
+                1,
+                i,
+                1_000,
+            );
             log.append_placement(term, p).unwrap();
             sip_map.insert(sid.sequence, p);
             fat_map.insert(sid.sequence, log.job(sid).unwrap().clone());

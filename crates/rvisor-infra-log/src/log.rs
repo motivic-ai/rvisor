@@ -1287,6 +1287,7 @@ impl ShardLog {
             network_id,
             egress_block,
             attempt,
+            placed_at_unix_ms: 0,
         };
         self.append_placement(leader_term, intent).map(|o| o.record)
     }
@@ -2369,7 +2370,7 @@ impl ShardLog {
         let mut job_entries: Vec<&JobEntry> = self.jobs.values().collect();
         job_entries.sort_unstable_by_key(|e| e.job_id);
 
-        let estimated_payload = 44 + dedup_entries.len() * 34 + job_entries.len() * 320;
+        let estimated_payload = 44 + dedup_entries.len() * 34 + job_entries.len() * 384;
         let mut out = Vec::with_capacity(SNAPSHOT_HEADER_LEN + estimated_payload);
         out.resize(SNAPSHOT_HEADER_LEN, 0);
 
