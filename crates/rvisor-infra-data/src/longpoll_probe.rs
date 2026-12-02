@@ -1,4 +1,4 @@
-//! Opt-in atomic stage timestamps for `tests/rvrp_bench.rs` long-poll wake diagnosis.
+//! Opt-in atomic stage timestamps for `benches/rvrp.rs` long-poll wake diagnosis.
 //!
 //! Disabled (`ENABLED == false`) in all production and unit-test paths, costing one
 //! relaxed atomic load on `RingAppend` / `RingFetch`.

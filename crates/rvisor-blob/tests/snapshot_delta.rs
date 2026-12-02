@@ -420,6 +420,42 @@ fn issue100_review_hardening_rvet_rvmf_bounds_peer_and_copy_out_fail_closed() {
     let bad_leaf_env = bad_leaf.to_envelope().unwrap();
     assert!(rvisor_blob::ExtentTreeNode::from_envelope(&bad_leaf_env).is_err());
 
+    // Unaligned blob_offset in leaf Blob run rejected; page-aligned blob_offset accepted.
+    for unaligned_off in [1u32, 512, 4095, 4097, 8190] {
+        let unaligned_leaf = rvisor_blob::ExtentTreeNode::Leaf {
+            bucket_index: 0,
+            runs: vec![rvisor_blob::ExtentRun {
+                guest_offset: 0,
+                len: 4096,
+                source: rvisor_blob::ExtentSource::Blob {
+                    blob_id: dummy_data_id,
+                    blob_offset: unaligned_off,
+                },
+            }],
+        };
+        let env = unaligned_leaf.to_envelope().unwrap();
+        assert!(
+            rvisor_blob::ExtentTreeNode::from_envelope(&env).is_err(),
+            "blob_offset {unaligned_off} must be rejected at decode"
+        );
+    }
+    for aligned_off in [0u32, 4096, 8192, 256 * 1024] {
+        let aligned_leaf = rvisor_blob::ExtentTreeNode::Leaf {
+            bucket_index: 0,
+            runs: vec![rvisor_blob::ExtentRun {
+                guest_offset: 0,
+                len: 4096,
+                source: rvisor_blob::ExtentSource::Blob {
+                    blob_id: dummy_data_id,
+                    blob_offset: aligned_off,
+                },
+            }],
+        };
+        let env = aligned_leaf.to_envelope().unwrap();
+        let decoded = rvisor_blob::ExtentTreeNode::from_envelope(&env).unwrap();
+        assert_eq!(decoded, aligned_leaf);
+    }
+
     // Cyclic / level-mismatched internal node chain rejected cleanly without stack overflow or loop.
     let level1_bad = rvisor_blob::ExtentTreeNode::Internal {
         level: 1,

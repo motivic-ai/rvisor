@@ -12,12 +12,15 @@
 //! - `verify-records <file> <writers-csv> <count-per-writer>`
 //! - `write-unclosed-wait <file>`
 //! - `pager-restart-io <dir> <file1> <len1> <file2> <len2>`
+//! - `stop-resume <dir> <file1> <len1> <file2> <len2>`
+//! - `hold-and-release <file|dir|cwd|lock|symlink> <dir>`
 //! - `ready-sleep`
 
 use std::collections::HashSet;
 use std::env;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, ErrorKind, Read, Write};
+use std::os::unix::fs::{MetadataExt, symlink};
 use std::path::Path;
 use std::process;
 use std::thread;
@@ -519,6 +522,153 @@ fn cmd_pager_restart_io(args: &[String]) {
     }
 }
 
+fn cmd_stop_resume(args: &[String]) {
+    if args.len() != 5 {
+        fail("usage: stop-resume <dir> <file1> <len1> <file2> <len2>");
+    }
+    let dir = Path::new(&args[0]);
+    let file1_path = dir.join(&args[1]);
+    let len1: usize = args[2].parse().unwrap_or_else(|_| fail("bad len1"));
+    let file2_path = dir.join(&args[3]);
+    let len2: usize = args[4].parse().unwrap_or_else(|_| fail("bad len2"));
+
+    retry_eagain("create_dir_all", || fs::create_dir_all(dir));
+    let data1 = pattern_bytes(len1);
+    {
+        let mut f1 = retry_eagain("create file1", || File::create(&file1_path));
+        f1.write_all(&data1)
+            .unwrap_or_else(|e| fail(&format!("write file1: {e}")));
+    }
+    let ino1 = retry_eagain("stat file1 before stop", || fs::metadata(&file1_path)).ino();
+
+    println!("ready");
+    let _ = io::stdout().flush();
+    wait_for_stdin_go();
+
+    let meta_after = retry_eagain("stat file1 after resume", || fs::metadata(&file1_path));
+    if meta_after.ino() != ino1 {
+        fail(&format!(
+            "file1 inode changed across resume: before={ino1} after={}",
+            meta_after.ino()
+        ));
+    }
+    if meta_after.len() as usize != len1 {
+        fail(&format!(
+            "file1 size changed across resume: {} != {len1}",
+            meta_after.len()
+        ));
+    }
+    let got1 = retry_eagain("read file1 after resume", || fs::read(&file1_path));
+    if got1 != data1 {
+        fail(&format!(
+            "file1 content mismatch after resume: {} vs {} bytes",
+            got1.len(),
+            data1.len()
+        ));
+    }
+
+    let data2 = pattern_bytes(len2);
+    {
+        let mut f2 = retry_eagain("create file2", || File::create(&file2_path));
+        f2.write_all(&data2)
+            .unwrap_or_else(|e| fail(&format!("write file2: {e}")));
+    }
+    println!("resumed-ok");
+    let _ = io::stdout().flush();
+}
+
+fn cmd_hold_and_release(args: &[String]) {
+    if args.len() != 2 {
+        fail("usage: hold-and-release <file|dir|cwd|lock|symlink> <dir>");
+    }
+    let kind = args[0].as_str();
+    let dir = Path::new(&args[1]);
+    let probe_dir = dir.join("probe");
+    retry_eagain("create_dir_all", || fs::create_dir_all(&probe_dir));
+
+    let mut held_file: Option<File> = None;
+    let mut held_dir: Option<File> = None;
+    let mut held_lock: Option<File> = None;
+    let link_path = dir.join("local_sym");
+
+    match kind {
+        "file" => {
+            let mut f = retry_eagain("create held file", || File::create(dir.join("held.txt")));
+            f.write_all(b"held-part1")
+                .unwrap_or_else(|e| fail(&format!("write held file: {e}")));
+            held_file = Some(f);
+        }
+        "dir" => {
+            let d = retry_eagain("open held dir", || File::open(dir));
+            held_dir = Some(d);
+        }
+        "cwd" => {
+            env::set_current_dir(dir).unwrap_or_else(|e| fail(&format!("chdir to volume: {e}")));
+        }
+        "lock" => {
+            let mut f = retry_eagain("create locked file", || File::create(dir.join("locked.txt")));
+            f.write_all(b"locked")
+                .unwrap_or_else(|e| fail(&format!("write locked file: {e}")));
+            f.lock()
+                .unwrap_or_else(|e| fail(&format!("flock held file: {e}")));
+            held_lock = Some(f);
+        }
+        "symlink" => {
+            symlink("target.txt", &link_path)
+                .unwrap_or_else(|e| fail(&format!("create local symlink: {e}")));
+        }
+        other => fail(&format!("unknown hold kind {other:?}")),
+    }
+
+    let mut stdin = io::BufReader::new(io::stdin());
+    println!("ready");
+    let _ = io::stdout().flush();
+    let mut line = String::new();
+    let _ = stdin.read_line(&mut line);
+
+    // Prove the guest can still write to the volume after a refused snapshot.
+    let probe_path = probe_dir.join("after_refusal.txt");
+    {
+        let mut p = retry_eagain("write probe after refusal", || File::create(&probe_path));
+        p.write_all(b"still-writable")
+            .unwrap_or_else(|e| fail(&format!("write probe: {e}")));
+    }
+
+    match kind {
+        "file" => {
+            if let Some(mut f) = held_file.take() {
+                f.write_all(b"-part2")
+                    .unwrap_or_else(|e| fail(&format!("write held file part2: {e}")));
+            }
+        }
+        "dir" => {
+            drop(held_dir.take());
+        }
+        "cwd" => {
+            env::set_current_dir("/").unwrap_or_else(|e| fail(&format!("chdir /: {e}")));
+        }
+        "lock" => {
+            if let Some(f) = held_lock.take() {
+                f.unlock().unwrap_or_else(|e| fail(&format!("unlock: {e}")));
+            }
+        }
+        "symlink" => {
+            retry_eagain("unlink local symlink", || fs::remove_file(&link_path));
+        }
+        _ => unreachable!(),
+    }
+
+    println!("released");
+    let _ = io::stdout().flush();
+    line.clear();
+    let _ = stdin.read_line(&mut line);
+
+    let got = retry_eagain("verify probe", || fs::read(&probe_path));
+    if got != b"still-writable" {
+        fail(&format!("probe mismatch: {got:?}"));
+    }
+}
+
 fn cmd_ready_sleep() {
     println!("ready");
     let _ = io::stdout().flush();
@@ -545,6 +695,8 @@ fn main() {
         "verify-records" => cmd_verify_records(&args[1..]),
         "write-unclosed-wait" => cmd_write_unclosed_wait(&args[1..]),
         "pager-restart-io" => cmd_pager_restart_io(&args[1..]),
+        "stop-resume" => cmd_stop_resume(&args[1..]),
+        "hold-and-release" => cmd_hold_and_release(&args[1..]),
         "ready-sleep" => cmd_ready_sleep(),
         other => fail(&format!("unknown subcommand {other:?}")),
     }

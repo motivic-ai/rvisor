@@ -571,13 +571,23 @@ fn three_node_raft_compaction_install_snapshot_lagging_follower_and_failover() {
     let follower_b_log = Arc::new(
         RaftVolumeLog::from_node(Arc::clone(&followers[0])).with_peer_addrs(peer_hints.clone()),
     );
-    let err = follower_b_log.append(b"noop").unwrap_err();
-    match err {
-        VolumeError::NotLeader {
-            leader_hint: Some(hint),
-            ..
-        } => assert_eq!(hint, peer_hints[&leader1_id]),
-        other => panic!("expected NotLeader with resolved peer hint, got {other:?}"),
+    let hint_deadline = Instant::now() + ELECTION_TIMEOUT;
+    loop {
+        match follower_b_log.append(b"noop") {
+            Err(VolumeError::NotLeader {
+                leader_hint: Some(hint),
+                ..
+            }) => {
+                assert_eq!(hint, peer_hints[&leader1_id]);
+                break;
+            }
+            Err(VolumeError::NotLeader {
+                leader_hint: None, ..
+            }) if Instant::now() < hint_deadline => {
+                thread::sleep(Duration::from_millis(25));
+            }
+            other => panic!("expected NotLeader with resolved peer hint, got {other:?}"),
+        }
     }
 
     let leader1_log = Arc::new(

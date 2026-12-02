@@ -574,13 +574,6 @@ impl VfsSnapshot {
                     };
 
                     let kind = FileKind::from_raw(meta.kind);
-                    if inflight_count != 0 {
-                        return Err(VfsSnapshotError::UnsupportedFileKind {
-                            kind,
-                            fd: Some(fd),
-                            detail: "open file description is in flight via SCM_RIGHTS".to_owned(),
-                        });
-                    }
                     let target = match kind {
                         FileKind::EXTENT_FILE | FileKind::DIRECTORY | FileKind::SYMLINK
                             if image_root && meta.mount == vfs.mounts().root_mount() =>
@@ -842,6 +835,14 @@ impl VfsSnapshot {
                             OpenFileTarget::PtySlave { pty_idx, origin }
                         }
                         other => {
+                            if inflight_count != 0 {
+                                return Err(VfsSnapshotError::UnsupportedFileKind {
+                                    kind: other,
+                                    fd: Some(fd),
+                                    detail: "open file description is in flight via SCM_RIGHTS"
+                                        .to_owned(),
+                                });
+                            }
                             if status_flags.contains(OpenFlags::PATH) {
                                 return Err(VfsSnapshotError::UnsupportedFileKind {
                                     kind: other,
@@ -1334,6 +1335,23 @@ impl VfsSnapshot {
         thread: &RegisteredThread,
         after_root: impl FnOnce(&Arc<Vfs>, &RegisteredThread) -> Result<(), VfsSnapshotError>,
     ) -> Result<RestoredVfsState, VfsSnapshotError> {
+        self.restore_with_mount_hooks(vfs, thread, after_root, |_, _, _| Ok(()))
+    }
+
+    /// Like [`Self::restore_with_post_root`], additionally invoking `before_objects`
+    /// after all snapshot mounts are attached and before `FsContext`s and `FdTable`s
+    /// are restored.
+    pub fn restore_with_mount_hooks(
+        &self,
+        vfs: &Arc<Vfs>,
+        thread: &RegisteredThread,
+        after_root: impl FnOnce(&Arc<Vfs>, &RegisteredThread) -> Result<(), VfsSnapshotError>,
+        before_objects: impl FnOnce(
+            &Arc<Vfs>,
+            &RegisteredThread,
+            Handle<FsContext>,
+        ) -> Result<(), VfsSnapshotError>,
+    ) -> Result<RestoredVfsState, VfsSnapshotError> {
         assert_eq!(
             held_lock_count(),
             0,
@@ -1400,6 +1418,10 @@ impl VfsSnapshot {
         // Ensure we have a temporary root FsContext if needed for path lookups.
         if guard.temp_root_ctx.is_none() && vfs.mounts().root_mount().is_valid() {
             guard.temp_root_ctx = Some(vfs.create_root_fs_context(thread, 0)?);
+        }
+
+        if let Some(root_ctx) = guard.temp_root_ctx {
+            before_objects(vfs, thread, root_ctx)?;
         }
 
         self.restore_objects(&mut guard, pending_unlinks)?;

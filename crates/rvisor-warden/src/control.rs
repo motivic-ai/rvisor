@@ -515,15 +515,29 @@ fn start_sandbox_from_manifest(
             "lease fence expired before restore".into(),
         ));
     }
-    if !args.volumes.is_empty() {
-        return Err(WardenError::Snapshot(SnapshotError::InvalidArgument(
-            "restoring a sandbox with mounted shared volumes is not supported yet".into(),
-        )));
-    }
     let base_store: Arc<dyn BlobStore> = Arc::new(LocalDirStore::open(&args.blob_dir)?);
     let store = crate::rootfs::layer_export_store(base_store, args.export_blob_dir.as_deref())?;
     let manifest = SnapshotManifest::load(store.as_ref(), &req.manifest)?;
     check_minimum_warden_build(u64::from(manifest.min_build), WARDEN_BINARY_VERSION)?;
+    if req.mode == SpawnMode::Clone
+        && (!manifest.volume_mounts.is_empty() || !args.volumes.is_empty())
+    {
+        return Err(WardenError::Snapshot(SnapshotError::InvalidArgument(
+            "cloning a sandbox with mounted shared volumes is not supported".into(),
+        )));
+    }
+    crate::volume::check_volume_mounts_match(&manifest.volume_mounts, &args.volumes)
+        .map_err(|msg| WardenError::Snapshot(SnapshotError::InvalidArgument(msg)))?;
+    let volume_pager = if !manifest.volume_mounts.is_empty() {
+        let Some(ref socket) = args.pager_socket else {
+            return Err(WardenError::Volume(
+                "--volume requires --pager-socket".into(),
+            ));
+        };
+        Some(connect_volume_pager(req.job_id, socket)?)
+    } else {
+        None
+    };
     let gpu_remapping = crate::gpu_snapshot::validate_gpu_manifest_for_restore(
         &manifest,
         args.gpus.as_ref(),
@@ -548,6 +562,9 @@ fn start_sandbox_from_manifest(
         data_namespace: args.data_namespace.clone(),
         guest_cgroup_dir: HostCgroupBridge::discover_guest_dir(args.guest_cgroup.as_deref()),
         gpus: args.gpus.clone(),
+        volume_mounts: args.volumes.clone(),
+        volume_pager,
+        volume_placement_epoch: req.epoch,
         ..SandboxFsConfig::default()
     };
     let (sandbox, _info) = RunningSandbox::restore_on_backend_with_fs(

@@ -21216,3 +21216,84 @@ write |   3 | 16 MiB |      2 | bytewise |     5284046853 |     5216354025 |    
 write |   3 | 16 MiB |      2 | word     |    14417131563 |    14129907231 |    14521283746 |    14.417 |   2.73x
 load average at end: 7.78 7.35 8.92
 ```
+
+## x86-64 vCPU reuse: `reset_vcpu` against `destroy_vcpu` + `new_vcpu` (`vcpu_reuse`, issue #1693)
+
+`Platform::reset_vcpu` lets the kernel hand a vCPU to another guest task instead of destroying it and creating a new one. This benchmark is the cost side of that: per backend, in one invocation and alternating, `destroy_vcpu` + `new_vcpu` + one `run` to the guest's first syscall against `reset_vcpu` + the same `run`, each repetition in the other of two address spaces.
+
+### Environment
+
+- **Commit:** the commit that added this section.
+- **Machine:** `Intel(R) Xeon(R) 6975P-C`, 96 vCPUs, 743 GiB RAM, a shared cloud VM with nested virtualisation (the KVM numbers are nested), Linux `7.0.0-1017-aws` `x86_64`. 1-minute load average 6.50 during the three invocations. Nothing was pinned.
+- **Toolchain and profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `bench` profile.
+
+### Command
+
+```bash
+cargo bench -p rvisor-kernel-platform --bench vcpu_reuse
+```
+
+Run three times back to back; 300 repetitions per arm after 20 warm-up repetitions.
+
+### Decision
+
+- **`KvmPlatform`: `reset_vcpu` is implemented and is the cheaper path.** Median 64.75 to 64.91 us against 695.72 to 705.78 us, 10.7x to 10.9x, and in every invocation the slowest reset repetition (77.75 to 100.05 us) is faster than the fastest destroy-and-create repetition (300.91 to 660.22 us). The reset is two ioctls and a clear of the vCPU's scratch area; the next `run` reloads everything else.
+- **`SeccompTrapPlatform`: nothing is decided on cost.** The medians are 1.64 to 2.12 us for the reset and 1.73 to 2.06 us for destroy and create, the sign of the difference changes between invocations (+0.09, -0.06, +0.11 us), and the ranges overlap throughout. A systrap vCPU owns no kernel object, so there is little for either path to do. `reset_vcpu` is implemented there because the contract's caller should not need a second path per backend, not because it is faster.
+- **Ptrace: left at the default `Unsupported`.** Releasing the tracee thread a vCPU is bound to costs what `destroy_vcpu` costs, so a reset would keep nothing. The destroy-and-create figure (median 371 to 431 us) is printed for reference only.
+
+### Not measured
+
+Bare metal, where the KVM ioctls cost less and the ratio will differ; AMD; arm64 (this benchmark is x86-64 only); the effect on process creation in a guest workload, which is the kernel's measurement to make once it calls `reset_vcpu`.
+
+### Raw output
+
+#### Run 1
+
+```text
+=== x86-64 vCPU Reuse Cost (loadavg: 6.50 11.92 13.22 7/6618 2673803) ===
+[KvmPlatform] (warmup=20, n=300, alternating spaces)
+  destroy_vcpu+new_vcpu+run    | median=  705.78 us | min..max= 660.22.. 1617.75 us
+  reset_vcpu+run               | median=   64.75 us | min..max=  62.49..  100.05 us
+  savings                      | +641.02 us/iter (10.90x faster median)
+[SeccompTrapPlatform] (warmup=20, n=300, alternating spaces)
+  destroy_vcpu+new_vcpu+run    | median=    1.73 us | min..max=   1.45..   18.35 us
+  reset_vcpu+run               | median=    1.64 us | min..max=   1.35..    2.01 us
+  savings                      | +0.09 us/iter (1.06x faster median)
+[PtracePlatform] (warmup=20, n=300, alternating spaces)
+  destroy_vcpu+new_vcpu+run    | median=  431.25 us | min..max= 131.66.. 4904.97 us
+  reset_vcpu+run               | Unsupported (default)
+```
+
+#### Run 2
+
+```text
+=== x86-64 vCPU Reuse Cost (loadavg: 6.50 11.92 13.22 3/6603 2674397) ===
+[KvmPlatform] (warmup=20, n=300, alternating spaces)
+  destroy_vcpu+new_vcpu+run    | median=  695.72 us | min..max= 652.74.. 1139.49 us
+  reset_vcpu+run               | median=   64.76 us | min..max=  62.71..   87.12 us
+  savings                      | +630.96 us/iter (10.74x faster median)
+[SeccompTrapPlatform] (warmup=20, n=300, alternating spaces)
+  destroy_vcpu+new_vcpu+run    | median=    2.06 us | min..max=   1.69..    3.13 us
+  reset_vcpu+run               | median=    2.12 us | min..max=   1.50..   12.39 us
+  savings                      | -0.06 us/iter (0.97x faster median)
+[PtracePlatform] (warmup=20, n=300, alternating spaces)
+  destroy_vcpu+new_vcpu+run    | median=  378.56 us | min..max= 122.46.. 5407.28 us
+  reset_vcpu+run               | Unsupported (default)
+```
+
+#### Run 3
+
+```text
+=== x86-64 vCPU Reuse Cost (loadavg: 6.50 11.92 13.22 4/6601 2674851) ===
+[KvmPlatform] (warmup=20, n=300, alternating spaces)
+  destroy_vcpu+new_vcpu+run    | median=  699.33 us | min..max= 300.91.. 1185.28 us
+  reset_vcpu+run               | median=   64.91 us | min..max=  62.06..   77.75 us
+  savings                      | +634.42 us/iter (10.77x faster median)
+[SeccompTrapPlatform] (warmup=20, n=300, alternating spaces)
+  destroy_vcpu+new_vcpu+run    | median=    2.06 us | min..max=   1.68..    2.97 us
+  reset_vcpu+run               | median=    1.95 us | min..max=   1.52..   12.39 us
+  savings                      | +0.11 us/iter (1.06x faster median)
+[PtracePlatform] (warmup=20, n=300, alternating spaces)
+  destroy_vcpu+new_vcpu+run    | median=  371.46 us | min..max= 122.36..  864.53 us
+  reset_vcpu+run               | Unsupported (default)
+```

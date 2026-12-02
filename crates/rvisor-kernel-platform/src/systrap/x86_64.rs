@@ -7115,6 +7115,24 @@ impl SeccompTrapPlatform {
             .ok_or(PlatformError::InvalidArgument)
     }
 
+    /// Drop `vcpu`'s live stub-thread ownership in whichever space it last ran in.
+    fn release_vcpu(&self, vcpu: VcpuId, state: &VcpuState) {
+        let live = {
+            let mut vi = state.lock_inner();
+            let live = vi.live.take();
+            vi.fp_dirty_to_stub = false;
+            state.fp_dirty.store(false, Ordering::Release);
+            state.live_slot.store(0, Ordering::Relaxed);
+            state.live_space.store(0, Ordering::Release);
+            live
+        };
+        if let Some((space_id, slot)) = live
+            && let Ok(stub) = self.get_space(space_id)
+        {
+            stub.clear_fp_owner_if(slot, vcpu);
+        }
+    }
+
     /// Store FP state pulled off `(space, slot)` into `owner`'s cache, if still live there.
     fn store_pulled_fp(&self, owner: VcpuId, space: SpaceId, slot: u32, fp: Option<Vec<u8>>) {
         if let Ok(v) = self.get_vcpu(owner) {
@@ -7752,18 +7770,17 @@ impl Platform for SeccompTrapPlatform {
         let Some(state) = self.vcpus.remove(vcpu, vcpu.0 as usize) else {
             return Err(PlatformError::InvalidArgument);
         };
-        let live = {
-            let mut vi = state.lock_inner();
-            let live = vi.live.take();
-            if live.is_some() {
-                state.live_space.store(0, Ordering::Release);
-            }
-            live
-        };
-        if let Some((space_id, slot)) = live
-            && let Ok(stub) = self.get_space(space_id)
+        self.release_vcpu(vcpu, &state);
+        Ok(())
+    }
+
+    fn reset_vcpu(&self, vcpu: VcpuId) -> Result<(), PlatformError> {
+        let state = self.get_vcpu(vcpu)?;
+        self.release_vcpu(vcpu, &state);
         {
-            stub.clear_fp_owner_if(slot, vcpu);
+            let mut ks = state.lock_kick();
+            ks.pending = false;
+            state.kick_pending.store(false, Ordering::Release);
         }
         Ok(())
     }
@@ -10667,5 +10684,99 @@ mod tests {
                 assert_pid_fully_reaped(pid);
             }
         }
+    }
+
+    #[test]
+    fn reset_vcpu_releases_fp_owner_and_space_takes_nonblocking_destroy_path() {
+        use crate::host::LinuxHost;
+        use rvisor_kernel_arch::Arch;
+        use rvisor_kernel_arch::x86_64::{PAGE_SIZE, X86_64};
+        use rvisor_kernel_core::Host;
+
+        let registry = Arc::new(BackingRegistry::new());
+        let host = LinuxHost::with_registry(Arc::clone(&registry));
+        let plat = SeccompTrapPlatform::with_registry(Arc::clone(&registry)).expect("platform");
+        let code_reg = host
+            .alloc_backing(PAGE_SIZE as usize)
+            .expect("alloc_backing");
+        let code: [u8; 7] = [0xb8, 0x27, 0x00, 0x00, 0x00, 0x0f, 0x05];
+        // SAFETY: `code_reg.base` is a fresh writable page of `PAGE_SIZE` bytes.
+        unsafe {
+            core::ptr::copy_nonoverlapping(code.as_ptr(), code_reg.base as *mut u8, code.len());
+        }
+
+        let space_a = plat.new_address_space().expect("space_a");
+        let space_b = plat.new_address_space().expect("space_b");
+        let pid_a = plat.stub_pid(space_a).expect("pid_a");
+        let pid_b = plat.stub_pid(space_b).expect("pid_b");
+        for space in [space_a, space_b] {
+            plat.map(
+                space,
+                GuestRange::new(0x0040_0000, PAGE_SIZE),
+                MapSource::Extents(ExtentRun {
+                    region: code_reg.id,
+                    offset: 0,
+                    len: PAGE_SIZE,
+                }),
+                Prot::READ.union(Prot::EXEC),
+            )
+            .expect("map code");
+        }
+
+        let vcpu = plat.new_vcpu(&VcpuConfig::default()).expect("new_vcpu");
+        let mut regs = X86_64::init_user_regs(0x0040_0000, 0x7eff_ff00_0000);
+        assert_eq!(plat.run(vcpu, space_a, &mut regs), Ok(Exit::Syscall));
+
+        let vcpu_state = plat.get_vcpu(vcpu).expect("get_vcpu");
+        assert_eq!(vcpu_state.live_space.load(Ordering::Acquire), space_a.0);
+        {
+            let stub_a = plat.get_space(space_a).expect("stub_a");
+            assert_eq!(stub_a.thread(0).and_then(|t| t.owner()), Some(vcpu));
+        }
+
+        plat.kick(vcpu).expect("pre-kick");
+        plat.reset_vcpu(vcpu).expect("reset_vcpu");
+
+        assert_eq!(vcpu_state.live_space.load(Ordering::Acquire), 0);
+        assert_eq!(vcpu_state.live_slot.load(Ordering::Acquire), 0);
+        assert!(!vcpu_state.fp_dirty.load(Ordering::Acquire));
+        assert!(!vcpu_state.kick_pending.load(Ordering::Acquire));
+        assert!(vcpu_state.lock_inner().live.is_none());
+        {
+            let stub_a = plat.get_space(space_a).expect("stub_a");
+            assert_eq!(
+                stub_a.thread(0).and_then(|t| t.owner()),
+                None,
+                "reset_vcpu must clear fp_owner on space_a's stub thread"
+            );
+        }
+        drop(vcpu_state);
+
+        // Destroying space_a must take the non-blocking fast path (no blocking, no fallback).
+        plat.destroy_address_space(space_a)
+            .expect("destroy space_a");
+        assert_eq!(plat.destroy_fast_count.load(Ordering::Relaxed), 1);
+        assert_eq!(plat.destroy_fallback_count.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            plat.destroy_shared_blocking_count.load(Ordering::Relaxed),
+            0
+        );
+
+        let mut regs_b = X86_64::init_user_regs(0x0040_0000, 0x7eff_ff00_0000);
+        assert_eq!(plat.run(vcpu, space_b, &mut regs_b), Ok(Exit::Syscall));
+
+        plat.destroy_vcpu(vcpu).expect("destroy_vcpu");
+        plat.destroy_address_space(space_b)
+            .expect("destroy space_b");
+        let mut pids = plat.debug_pooled_stub_pids();
+        pids.push(pid_a);
+        pids.push(pid_b);
+        drop(plat);
+        pids.sort_unstable();
+        pids.dedup();
+        for pid in pids {
+            assert_pid_fully_reaped(pid);
+        }
+        host.release_region(code_reg.id).expect("release_region");
     }
 }

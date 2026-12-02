@@ -1418,6 +1418,38 @@ impl QueueObject {
         }
     }
 
+    /// Count of waiting plus in-flight messages at `now_ms` without mutating any queue state
+    /// (no wait-expiry sweep, no visibility-timeout redelivery, no `max_reaped_ms` update).
+    pub fn live_count_readonly(&self, now_ms: u64) -> u64 {
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let eff_now_ms = now_ms.max(g.max_reaped_ms);
+        let waiting_expired = if g
+            .wait_expirations
+            .first_key_value()
+            .is_some_and(|(&(exp_ms, _), _)| exp_ms <= eff_now_ms)
+        {
+            g.wait_expirations.range(..=(eff_now_ms, u64::MAX)).count()
+        } else {
+            0
+        };
+        let mut inflight_expired_and_dropped = 0usize;
+        if g.expirations
+            .first_key_value()
+            .is_some_and(|(&(vis_exp_ms, _), _)| vis_exp_ms <= now_ms)
+        {
+            for (&(_vis_exp_ms, did), ()) in g.expirations.range(..=(now_ms, u64::MAX)) {
+                if let Some(inf) = g.in_flight.get(&did)
+                    && inf.entry.expire_at_ms != 0
+                    && inf.entry.expire_at_ms <= eff_now_ms
+                {
+                    inflight_expired_and_dropped += 1;
+                }
+            }
+        }
+        (g.live_ready_len() + g.in_flight.len())
+            .saturating_sub(waiting_expired + inflight_expired_and_dropped) as u64
+    }
+
     /// Estimate the serialized byte size produced by [`Self::encode_snapshot`].
     pub fn estimated_snapshot_bytes(&self) -> usize {
         let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());

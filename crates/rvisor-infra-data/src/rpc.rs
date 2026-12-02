@@ -581,7 +581,7 @@ impl DataRpcHandler {
         }
     }
 
-    // Bench-only knobs for `tests/rvrp_bench.rs`; not for a served handler.
+    // Bench-only knobs for `benches/rvrp.rs`; not for a served handler.
 
     /// Park wire-durable burst writes on the connection worker, as before the flush hook,
     /// instead of committing them in `flush_durable_batch`.
