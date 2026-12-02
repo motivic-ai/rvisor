@@ -33,7 +33,7 @@ impl TempDir {
             "rvisor-image-hardening-{label}-{}-{n}",
             std::process::id()
         ));
-        fs::create_dir_all(&path).expect("create temp dir");
+        fs::create_dir(&path).expect("create temp dir");
         Self(path)
     }
 
@@ -684,4 +684,264 @@ fn ls_prints_no_arrow_for_an_empty_symlink_target() {
         listing.lines().any(|l| l == "120777 0 0 0 1 - /b/loop"),
         "{listing}"
     );
+}
+
+#[test]
+fn packing_follows_the_surviving_tree_across_memory_budgets() {
+    let tmp = TempDir::new("packing");
+    let layout = tmp.path().join("layout");
+    let spool = tmp.path().join("spool");
+    fs::create_dir(&spool).unwrap();
+    let file = EntryType::Regular;
+    let lower = tar_of(&[
+        ("z", file, b"duplicate"),
+        ("h", EntryType::Link, b"z"),
+        ("dead", file, b"lower content removed"),
+        ("replace", file, b"lower content replaced"),
+        ("limit", file, b"1234567890"),
+        ("above", file, b"12345678901"),
+        ("below-cap", file, b"abcdefghijklmno"),
+        ("cap", file, b"abcdefghijklmnop"),
+        ("cap-plus", file, b"abcdefghijklmnopq"),
+        ("cap-plus-copy", file, b"abcdefghijklmnopq"),
+        ("empty", file, b""),
+    ]);
+    let upper = tar_of(&[
+        (".wh.dead", file, b""),
+        ("replace", file, b"now"),
+        ("a", file, b"duplicate"),
+    ]);
+    write_layout(
+        &layout,
+        &[LayoutImage {
+            platform: None,
+            layers: vec![lower, upper],
+            cmd: "/x",
+        }],
+        false,
+    );
+    for (pack, threshold) in [(true, 10), (true, 100), (false, 10)] {
+        let mut previous = None;
+        for budget in [0, 9, usize::MAX] {
+            let store = LocalDirStore::open(
+                tmp.path()
+                    .join(format!("store-{pack}-{threshold}-{budget}")),
+            )
+            .unwrap();
+            let opts = IngestOptions::default()
+                .with_blob_cap(16)
+                .with_small_file_threshold(threshold)
+                .with_pack_small_files(pack)
+                .with_small_file_memory_budget(budget)
+                .with_spool_dir(&spool);
+            let result = ingest_oci_dir(&store, &layout, &opts).unwrap();
+            let reader = ImageReader::load(&store, &result.image_id).unwrap();
+            let refs: Vec<_> = reader
+                .index()
+                .refs
+                .iter()
+                .map(|id| (*id, store.get_verified(id).unwrap()))
+                .collect();
+            let inode = |path| reader.resolve_path(path).unwrap().unwrap();
+            assert!(reader.resolve_path("/dead").unwrap().is_none());
+            assert_eq!(inode("/h"), inode("/z"));
+            assert_eq!(
+                reader.file_extents(inode("/a")).unwrap(),
+                reader.file_extents(inode("/z")).unwrap()
+            );
+            assert!(reader.file_extents(inode("/empty")).unwrap().is_empty());
+            assert_eq!(reader.read_file(&store, inode("/replace")).unwrap(), b"now");
+            assert_eq!(
+                reader.file_extents(inode("/cap-plus")).unwrap(),
+                reader.file_extents(inode("/cap-plus-copy")).unwrap()
+            );
+            let limit_extent = reader.file_extents(inode("/limit")).unwrap()[0];
+            let packed = store.get_verified(&limit_extent.blob_id).unwrap();
+            assert_eq!(
+                packed,
+                if pack {
+                    &b"1234567890now"[..]
+                } else {
+                    b"1234567890"
+                }
+            );
+            for (path, lengths) in [("/cap", &[16][..]), ("/cap-plus", &[16, 1][..])] {
+                let extents = reader.file_extents(inode(path)).unwrap();
+                assert_eq!(extents.iter().map(|e| e.len).collect::<Vec<_>>(), lengths);
+                assert!(extents.iter().all(|e| e.blob_offset == 0));
+            }
+            assert_eq!(fs::read_dir(&spool).unwrap().count(), 0);
+            let snapshot = (result.image_id, refs);
+            if let Some(expected) = &previous {
+                assert_eq!(&snapshot, expected);
+            }
+            previous = Some(snapshot);
+        }
+    }
+}
+
+#[test]
+fn small_file_spool_is_lazy_and_anonymous_on_error() {
+    let tmp = TempDir::new("spool-error");
+    let store = LocalDirStore::open(tmp.path().join("store")).unwrap();
+    let spool = tmp.path().join("spool");
+    let opts = IngestOptions::default()
+        .with_spool_dir(&spool)
+        .with_small_file_memory_budget(3);
+    let tar = tar_of(&[
+        ("first", EntryType::Regular, b"abc"),
+        ("second", EntryType::Regular, b"x"),
+        ("third", EntryType::Regular, b"y"),
+    ]);
+    let ingest = |opts: &IngestOptions| {
+        ingest_rootfs_tar(&store, tar.as_slice(), ImageConfig::default(), opts)
+    };
+    let error = ingest(&opts).unwrap_err();
+    assert!(matches!(&error, ImageError::Io(e) if e.kind() == std::io::ErrorKind::NotFound));
+    assert!(error.to_string().contains(&spool.display().to_string()));
+    ingest(&opts.clone().with_small_file_memory_budget(5)).unwrap();
+    fs::create_dir(&spool).unwrap();
+    for (name, limited) in [
+        ("max_layer_entries", opts.clone().with_max_layer_entries(2)),
+        ("max_total_inodes", opts.clone().with_max_total_inodes(2)),
+        (
+            "max_layer_uncompressed_bytes",
+            opts.clone().with_max_layer_uncompressed_bytes(2049),
+        ),
+        (
+            "max_total_uncompressed_bytes",
+            opts.with_max_total_uncompressed_bytes(2049),
+        ),
+    ] {
+        let error = ingest(&limited).unwrap_err();
+        assert!(
+            matches!(&error, ImageError::InvalidArchive(message) if message.contains(name)),
+            "{error}"
+        );
+        assert_eq!(
+            error.to_string(),
+            ingest(&limited.with_small_file_memory_budget(5))
+                .unwrap_err()
+                .to_string()
+        );
+        assert_eq!(fs::read_dir(&spool).unwrap().count(), 0);
+    }
+}
+
+#[test]
+fn tar_context_hardlinks_share_content_across_spool_and_memory() {
+    use rvisor_image::{ContextUploadOptions, ingest_context_tar};
+
+    let tmp = TempDir::new("context-spool");
+    let spool = tmp.path().join("spool");
+    fs::create_dir(&spool).unwrap();
+    // 'a' sorts before the two copies of 'z', and the hard link expands to a context file.
+    let tar = tar_of(&[
+        ("z", EntryType::Regular, b"one"),
+        ("a", EntryType::Regular, b"two"),
+        ("b", EntryType::Link, b"z"),
+        ("c", EntryType::Regular, b"one"),
+    ]);
+    let mut baseline = None;
+    for budget in [usize::MAX, 3, 0] {
+        let store = LocalDirStore::open(tmp.path().join(budget.to_string())).unwrap();
+        let opts = ContextUploadOptions {
+            ingest: IngestOptions::default()
+                .with_small_file_memory_budget(budget)
+                .with_spool_dir(&spool),
+            ..Default::default()
+        };
+        let id = ingest_context_tar(&store, tar.as_slice(), &opts)
+            .unwrap()
+            .context_id;
+        let reader = ImageReader::load(&store, &id).unwrap();
+        assert_eq!(reader.index().refs.len(), 1);
+        assert_eq!(
+            store.get_verified(&reader.index().refs[0]).unwrap(),
+            b"twoone"
+        );
+        assert_eq!(id, *baseline.get_or_insert(id));
+        assert_eq!(fs::read_dir(&spool).unwrap().count(), 0);
+    }
+}
+
+#[test]
+fn pack_limit_is_inclusive_and_only_survivors_enter_the_packed_blob() {
+    let tmp = TempDir::new("pack-limit");
+    let layout = tmp.path().join("layout");
+    let file = EntryType::Regular;
+    let lower = tar_of(&[("z", file, b"Z"), ("dead", file, b"X"), ("a", file, b"Y")]);
+    let upper = tar_of(&[
+        ("c", file, b"123"),
+        ("b", file, b"BB"),
+        ("a", file, b"A"),
+        (".wh.dead", file, b""),
+    ]);
+    write_layout(
+        &layout,
+        &[LayoutImage {
+            platform: None,
+            layers: vec![lower, upper],
+            cmd: "/x",
+        }],
+        false,
+    );
+    let store = LocalDirStore::open(tmp.path().join("store")).unwrap();
+    let opts = IngestOptions::default()
+        .with_blob_cap(8)
+        .with_small_file_threshold(2)
+        .with_spool_dir(tmp.path())
+        .with_small_file_memory_budget(0);
+    let result = ingest_oci_dir(&store, &layout, &opts).unwrap();
+    let reader = ImageReader::load(&store, &result.image_id).unwrap();
+    let blobs: Vec<_> = reader
+        .refs()
+        .iter()
+        .map(|id| store.get_verified(id).unwrap())
+        .collect();
+    assert_eq!(blobs, [b"ABBZ".as_slice(), b"123"]);
+}
+
+#[test]
+fn host_and_byte_sources_use_the_configured_packing_budget() {
+    use rvisor_image::{
+        GpuLayerEntry, GpuUserspaceLayerConfig, ingest_gpu_userspace_layer, ingest_single_binary,
+    };
+
+    let tmp = TempDir::new("host-spool");
+    let store = LocalDirStore::open(tmp.path().join("store")).unwrap();
+    let root = tmp.path().join("root");
+    fs::create_dir(&root).unwrap();
+    let path = root.join("binary");
+    fs::write(&path, b"abc").unwrap();
+    let missing = tmp.path().join("missing");
+    for pack in [true, false] {
+        let opts = IngestOptions::default()
+            .with_spool_dir(&missing)
+            .with_small_file_memory_budget(0)
+            .with_pack_small_files(pack);
+        let gpu = GpuUserspaceLayerConfig::new("1.0").with_ingest_options(opts.clone());
+        for res in [
+            ingest_dir(&store, &root, ImageConfig::default(), &opts),
+            ingest_single_binary(&store, "/binary", b"abc", ImageConfig::default(), &opts),
+            ingest_gpu_userspace_layer(
+                &store,
+                &[GpuLayerEntry::file_bytes("/binary", b"abc", 0o755)],
+                &gpu,
+            ),
+            ingest_gpu_userspace_layer(
+                &store,
+                &[GpuLayerEntry::file_path("/binary", &path, 0o755)],
+                &gpu,
+            ),
+        ] {
+            if pack {
+                assert!(
+                    matches!(res, Err(ImageError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound)
+                );
+            } else {
+                res.unwrap();
+            }
+        }
+    }
 }

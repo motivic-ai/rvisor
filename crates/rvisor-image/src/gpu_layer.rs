@@ -13,7 +13,6 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
 use rvisor_blob::BlobStore;
 
@@ -23,7 +22,7 @@ use crate::format::{
     encode_linux_rdev, validate_xattr_name, validate_xattr_value,
 };
 use crate::ingest::{
-    FileContent, IngestBudget, IngestOptions, IngestResult, Node, NodeBody, StoreRef, TreeState,
+    IngestBudget, IngestOptions, IngestResult, Node, NodeBody, StoreRef, TreeState,
     check_image_path, check_symlink_target, count_entry, os_str_to_bytes, read_host_dir_sorted,
     read_host_file_content,
 };
@@ -377,7 +376,7 @@ pub fn ingest_gpu_userspace_layer<S: BlobStore + ?Sized>(
                         }
                         budget.charge(len)?;
                         layer_bytes += len;
-                        FileContent::InMemory(Arc::new(bytes.clone()))
+                        tree.file_from_bytes(&store_ref, bytes, opts)?
                     }
                     GpuLayerFileSource::HostPath(host_path) => {
                         let meta = fs::symlink_metadata(host_path)?;
@@ -388,6 +387,7 @@ pub fn ingest_gpu_userspace_layer<S: BlobStore + ?Sized>(
                             )));
                         }
                         read_host_file_content(
+                            &mut tree,
                             &store_ref,
                             host_path,
                             meta.len(),

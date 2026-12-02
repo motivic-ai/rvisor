@@ -2,10 +2,11 @@
 //! directories), host directories, and single binaries into content-addressed `RVIM`
 //! [`ImageIndex`] blobs plus deduplicated data blobs in a [`BlobStore`].
 
+use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, File};
-use std::io::{self, Read};
+use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -37,8 +38,8 @@ use crate::registry::TargetPlatform;
 /// even when small configuration files differ.
 pub const DEFAULT_SMALL_FILE_THRESHOLD: usize = DEFAULT_LEAF_SIZE as usize;
 
-/// Files larger than this threshold (64 MiB) are streamed directly into `BlobStore` in
-/// `blob_cap` chunks while reading a tar layer so peak RAM stays bounded on huge layers.
+/// Tar and host files advertised above 64 MiB have always used fixed splitting, including
+/// when a caller configures a larger packing limit. Preserve their on-disk representation.
 const STREAM_SPILL_THRESHOLD: u64 = 64 * 1024 * 1024;
 
 /// Maximum depth when resolving nested OCI image indexes.
@@ -86,6 +87,10 @@ pub struct IngestOptions {
     /// Maximum regular file size (bytes) eligible for small-file packing when
     /// [`Self::pack_small_files`] is `true` (defaults to [`DEFAULT_SMALL_FILE_THRESHOLD`]).
     pub small_file_threshold: usize,
+    /// Bytes of packable file content to keep in memory per ingest (default 256 MiB).
+    pub small_file_memory_budget: usize,
+    /// Directory for the anonymous overflow file (defaults to the system temporary directory).
+    pub spool_dir: PathBuf,
     /// Optional repository tag selector for multi-image `docker save` archives (`RepoTags`) or
     /// OCI `index.json` (`org.opencontainers.image.ref.name`). When `None`, selects the first
     /// image entry.
@@ -117,6 +122,8 @@ impl Default for IngestOptions {
             blob_cap: DEFAULT_BLOB_CAP,
             pack_small_files: true,
             small_file_threshold: DEFAULT_SMALL_FILE_THRESHOLD,
+            small_file_memory_budget: 256 * 1024 * 1024,
+            spool_dir: std::env::temp_dir(),
             repo_tag: None,
             platform: TargetPlatform::host_linux(),
             max_archive_bytes: DEFAULT_MAX_ARCHIVE_BYTES,
@@ -145,6 +152,27 @@ impl IngestOptions {
     pub const fn with_small_file_threshold(mut self, small_file_threshold: usize) -> Self {
         self.small_file_threshold = small_file_threshold;
         self
+    }
+
+    /// Override the memory available for retaining packable file contents.
+    pub const fn with_small_file_memory_budget(mut self, bytes: usize) -> Self {
+        self.small_file_memory_budget = bytes;
+        self
+    }
+
+    /// Select the directory for spooling packable file contents past the memory budget.
+    pub fn with_spool_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.spool_dir = dir.into();
+        self
+    }
+
+    pub(crate) fn pack_limit(&self) -> usize {
+        if self.pack_small_files {
+            self.small_file_threshold
+                .min(self.blob_cap.saturating_sub(1))
+        } else {
+            0
+        }
     }
 
     /// Select a specific image by repository tag or OCI reference name.
@@ -692,6 +720,7 @@ pub fn ingest_single_binary<S: BlobStore + ?Sized>(
 
     let mut tree = TreeState::new(opts.max_total_inodes);
     let parent_id = tree.ensure_parent_dir(parent_components, 1)?;
+    let content = tree.file_from_bytes(store, bytes, opts)?;
     let node_id = tree.alloc_node(Node {
         kind: InodeKind::Regular,
         mode: 0o755,
@@ -701,7 +730,7 @@ pub fn ingest_single_binary<S: BlobStore + ?Sized>(
         mtime_nsec: 0,
         rdev_major: 0,
         rdev_minor: 0,
-        body: NodeBody::Regular(FileContent::InMemory(Arc::new(bytes.to_vec()))),
+        body: NodeBody::Regular(content),
         xattrs: Vec::new(),
     })?;
     tree.insert_entry(parent_id, file_name.clone(), node_id, 1)?;
@@ -1273,6 +1302,11 @@ pub(crate) const ROOT_NODE_IDX: usize = 0;
 #[derive(Clone)]
 pub(crate) enum FileContent {
     InMemory(Arc<Vec<u8>>),
+    /// Region of the owning tree's anonymous spool, shared when context hard links expand.
+    Spooled {
+        offset: u64,
+        len: usize,
+    },
     Stored {
         size: u64,
         slices: Vec<BlobSlice>,
@@ -1288,6 +1322,7 @@ impl FileContent {
     pub(crate) fn size(&self) -> u64 {
         match self {
             Self::InMemory(bytes) => bytes.len() as u64,
+            Self::Spooled { len, .. } => *len as u64,
             Self::Stored { size, .. } | Self::DataBlob { size, .. } => *size,
         }
     }
@@ -1320,10 +1355,41 @@ pub(crate) struct Node {
     pub(crate) xattrs: Vec<ImageXattr>,
 }
 
+fn anonymous_spool(dir: &Path) -> io::Result<File> {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let mut opts = File::options();
+    opts.read(true).write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    loop {
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = dir.join(format!("rvisor-image-spool-{}-{seq}", std::process::id()));
+        match opts.open(&path) {
+            Ok(file) => {
+                fs::remove_file(path)?;
+                return Ok(file);
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(io::Error::new(
+                    e.kind(),
+                    format!("create ingest spool in {}: {e}", dir.display()),
+                ));
+            }
+        }
+    }
+}
+
 pub(crate) struct TreeState {
     nodes: Vec<Node>,
     max_inodes: u32,
     dirent_allocs: u64,
+    retained_bytes: usize,
+    spool: Option<BufWriter<File>>,
+    spool_len: u64,
 }
 
 impl TreeState {
@@ -1344,7 +1410,95 @@ impl TreeState {
             nodes: vec![root],
             max_inodes,
             dirent_allocs: 0,
+            retained_bytes: 0,
+            spool: None,
+            spool_len: 0,
         }
+    }
+
+    pub(crate) fn file_from_bytes<S: BlobStore + ?Sized>(
+        &mut self,
+        store: &S,
+        bytes: &[u8],
+        opts: &IngestOptions,
+    ) -> Result<FileContent, ImageError> {
+        if bytes.len() <= opts.pack_limit() {
+            self.keep_small(bytes.into(), opts)
+        } else {
+            Ok(FileContent::Stored {
+                size: bytes.len() as u64,
+                slices: split_fixed(store, bytes, opts.blob_cap)?,
+            })
+        }
+    }
+
+    pub(crate) fn keep_small(
+        &mut self,
+        bytes: Cow<'_, [u8]>,
+        opts: &IngestOptions,
+    ) -> Result<FileContent, ImageError> {
+        let len = bytes.len();
+        if len
+            <= opts
+                .small_file_memory_budget
+                .saturating_sub(self.retained_bytes)
+        {
+            self.retained_bytes += len;
+            // read_to_end may have reserved more than the file uses.
+            let bytes = bytes.into_owned().into_boxed_slice().into_vec();
+            return Ok(FileContent::InMemory(Arc::new(bytes)));
+        }
+        if self.spool.is_none() {
+            self.spool = Some(BufWriter::with_capacity(
+                256 * 1024,
+                anonymous_spool(&opts.spool_dir)?,
+            ));
+        }
+        let offset = self.spool_len;
+        self.spool.as_mut().unwrap().write_all(&bytes)?;
+        self.spool_len += len as u64;
+        Ok(FileContent::Spooled { offset, len })
+    }
+
+    fn read_file<S: BlobStore + ?Sized>(
+        &mut self,
+        store: &S,
+        reader: &mut impl Read,
+        size_hint: u64,
+        opts: &IngestOptions,
+    ) -> Result<FileContent, ImageError> {
+        // Historically tar and host files advertised above 64 MiB always used fixed splitting,
+        // even if a caller configured a larger packing threshold. For other files use the
+        // actual length: a host file can change between stat and read.
+        let pack_limit = if size_hint > STREAM_SPILL_THRESHOLD {
+            0
+        } else {
+            opts.pack_limit()
+        };
+        let mut buf =
+            Vec::with_capacity(size_hint.min(64 * 1024).min(opts.blob_cap as u64) as usize);
+        let mut slices = Vec::new();
+        let mut size = 0;
+        loop {
+            buf.clear();
+            reader.take(opts.blob_cap as u64).read_to_end(&mut buf)?;
+            if size == 0 && buf.len() <= pack_limit {
+                return self.keep_small(buf.into(), opts);
+            }
+            if !buf.is_empty() {
+                let (blob_id, _) = store.put_data(&buf)?;
+                slices.push(BlobSlice {
+                    blob_id,
+                    offset: 0,
+                    len: buf.len() as u32,
+                });
+                size += buf.len() as u64;
+            }
+            if buf.len() < opts.blob_cap {
+                break;
+            }
+        }
+        Ok(FileContent::Stored { size, slices })
     }
 
     pub(crate) fn alloc_node(&mut self, node: Node) -> Result<usize, ImageError> {
@@ -1744,7 +1898,9 @@ impl TreeState {
                     }
                 }
                 EntryType::Regular | EntryType::Continuous => {
-                    let content = read_tar_file_content(store, &mut entry, opts.blob_cap)
+                    let size = entry.size();
+                    let content = self
+                        .read_file(store, &mut entry, size, opts)
                         .map_err(|e| budget.map_err(e))?;
                     let node_id = self.alloc_node(Node {
                         kind: InodeKind::Regular,
@@ -1854,7 +2010,7 @@ impl TreeState {
     /// Assign canonical image-local inode IDs, persist deduplicated/packed file data blobs,
     /// encode the `RVIM` [`ImageIndex`] inside an [`IndexEnvelope`], and store it in `store`.
     pub(crate) fn finalize<S: BlobStore + ?Sized>(
-        &self,
+        mut self,
         store: &S,
         config: ImageConfig,
         layers_applied: u32,
@@ -1872,19 +2028,22 @@ impl TreeState {
 
         self.assign_inodes_dfs(&mut node_to_ino, &mut ordered_nodes, &mut nlinks)?;
 
-        // Phase 2: Store file contents (deduplicated small-file packing or deterministic fixed
-        // splitting at `blob_cap` multiples).
+        // Phase 2: Pack surviving small files in canonical order and resolve stored extents.
         let mut file_extents_by_ino: Vec<Vec<ResolvedExtent>> =
             vec![Vec::new(); ordered_nodes.len()];
-        let mut small_dedupe: HashMap<&[u8], usize> = HashMap::new();
-        let mut split_dedupe: HashMap<&[u8], Vec<BlobSlice>> = HashMap::new();
+        let mut small_dedupe = HashMap::<[u8; 32], usize>::new();
+        let mut spool = self
+            .spool
+            .take()
+            .map(BufWriter::into_inner)
+            .transpose()
+            .map_err(|e| e.into_error())?;
+        let mut scratch = Vec::new();
         let mut small_blob_dedupe: HashMap<BlobId, usize> = HashMap::new();
         let mut split_blob_dedupe: HashMap<BlobId, Vec<BlobSlice>> = HashMap::new();
         let mut small_file_runs: Vec<(usize, usize)> = Vec::new();
         let mut packer = ExtentPacker::new(store, opts.blob_cap)?;
-        let effective_pack_limit = opts
-            .small_file_threshold
-            .min(opts.blob_cap.saturating_sub(1));
+        let effective_pack_limit = opts.pack_limit();
 
         let mut file_count = 0u32;
         let mut logical_bytes = 0u64;
@@ -1902,26 +2061,27 @@ impl TreeState {
                 .ok_or_else(|| ImageError::InvalidFormat("logical_bytes exceeds u64".into()))?;
 
             match content {
-                FileContent::InMemory(bytes) => {
-                    if bytes.is_empty() {
-                        continue;
-                    }
-                    if opts.pack_small_files && bytes.len() <= effective_pack_limit {
-                        let run_idx = match small_dedupe.get(bytes.as_slice()) {
-                            Some(&existing) => existing,
-                            None => {
-                                let run = packer.push(bytes)?;
-                                small_dedupe.insert(bytes.as_slice(), run);
-                                run
+                FileContent::InMemory(_) | FileContent::Spooled { .. } => {
+                    let bytes = match content {
+                        FileContent::InMemory(bytes) => bytes.as_slice(),
+                        FileContent::Spooled { offset, len } => {
+                            let file = spool.as_mut().expect("spooled content has a spool");
+                            file.seek(SeekFrom::Start(*offset))?;
+                            scratch.resize(*len, 0);
+                            file.read_exact(&mut scratch)?;
+                            &scratch
+                        }
+                        _ => unreachable!(),
+                    };
+                    if !bytes.is_empty() {
+                        let key = Sha256::digest(bytes).into();
+                        let run = match small_dedupe.entry(key) {
+                            std::collections::hash_map::Entry::Occupied(e) => *e.get(),
+                            std::collections::hash_map::Entry::Vacant(e) => {
+                                *e.insert(packer.push(bytes)?)
                             }
                         };
-                        small_file_runs.push((ino_idx, run_idx));
-                    } else if let Some(existing_slices) = split_dedupe.get(bytes.as_slice()) {
-                        file_extents_by_ino[ino_idx] = slices_to_resolved_extents(existing_slices);
-                    } else {
-                        let slices = split_fixed(store, bytes, opts.blob_cap)?;
-                        file_extents_by_ino[ino_idx] = slices_to_resolved_extents(&slices);
-                        split_dedupe.insert(bytes.as_slice(), slices);
+                        small_file_runs.push((ino_idx, run));
                     }
                 }
                 FileContent::Stored { slices, .. } => {
@@ -1932,7 +2092,7 @@ impl TreeState {
                     if size == 0 {
                         continue;
                     }
-                    if opts.pack_small_files && size <= effective_pack_limit as u64 {
+                    if size <= effective_pack_limit as u64 {
                         let run_idx = match small_blob_dedupe.get(blob_id) {
                             Some(&existing) => existing,
                             None => {
@@ -2464,7 +2624,7 @@ pub(crate) fn extract_layer_delta<S: BlobStore + ?Sized>(
                             slices,
                         });
                     }
-                    FileContent::DataBlob { .. } => {
+                    FileContent::DataBlob { .. } | FileContent::Spooled { .. } => {
                         unreachable!("read_tar_file_content only returns InMemory or Stored")
                     }
                 }
@@ -3193,8 +3353,15 @@ fn walk_host_dir<S: BlobStore + ?Sized>(
             }
             tree.alloc_node(node)?
         } else if file_type.is_file() {
-            let content =
-                read_host_file_content(store, &path, meta.len(), opts, budget, &mut layer_bytes)?;
+            let content = read_host_file_content(
+                tree,
+                store,
+                &path,
+                meta.len(),
+                opts,
+                budget,
+                &mut layer_bytes,
+            )?;
             let mut node = Node {
                 kind: InodeKind::Regular,
                 mode: 0o644,
@@ -3247,6 +3414,7 @@ fn walk_host_dir<S: BlobStore + ?Sized>(
 }
 
 pub(crate) fn read_host_file_content<S: BlobStore + ?Sized>(
+    tree: &mut TreeState,
     store: &S,
     path: &Path,
     size: u64,
@@ -3271,35 +3439,11 @@ pub(crate) fn read_host_file_content<S: BlobStore + ?Sized>(
         "a host directory",
         budget,
     );
-    if size <= STREAM_SPILL_THRESHOLD {
-        let mut bytes = Vec::with_capacity((size as usize).min(64 * 1024));
-        reader
-            .read_to_end(&mut bytes)
-            .map_err(|e| budget.map_io(e))?;
-        *layer_bytes = reader.bytes_read();
-        return Ok(FileContent::InMemory(Arc::new(bytes)));
-    }
-    let mut slices = Vec::new();
-    let mut total_size = 0u64;
-    let mut buf = vec![0u8; opts.blob_cap];
-    loop {
-        let filled = read_full_chunk(&mut reader, &mut buf).map_err(|e| budget.map_io(e))?;
-        if filled == 0 {
-            break;
-        }
-        let (blob_id, _) = store.put_data(&buf[..filled])?;
-        slices.push(BlobSlice {
-            blob_id,
-            offset: 0,
-            len: filled as u32,
-        });
-        total_size += filled as u64;
-    }
+    let content = tree
+        .read_file(store, &mut reader, size, opts)
+        .map_err(|e| budget.map_err(e))?;
     *layer_bytes = reader.bytes_read();
-    Ok(FileContent::Stored {
-        size: total_size,
-        slices,
-    })
+    Ok(content)
 }
 
 #[cfg(unix)]
@@ -3389,6 +3533,35 @@ fn decode_rdev(rdev: u64) -> (u32, u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn changing_file_size_preserves_the_original_packing_decision() {
+        let store = rvisor_blob::MemoryStore::new();
+        let mut tree = TreeState::new(1);
+        let opts = IngestOptions::default()
+            .with_blob_cap(8)
+            .with_small_file_threshold(4);
+        let data = b"abcdefghij";
+        let content = tree.read_file(&store, &mut &data[..], 2, &opts).unwrap();
+        let FileContent::Stored { size, slices } = content else {
+            panic!("grew past pack limit")
+        };
+        assert_eq!(size, 10);
+        assert_eq!(slices, split_fixed(&store, data, 8).unwrap());
+
+        let content = tree.read_file(&store, &mut &data[..3], 10, &opts).unwrap();
+        assert!(matches!(content, FileContent::InMemory(bytes) if bytes.as_slice() == b"abc"));
+
+        let cap = STREAM_SPILL_THRESHOLD as usize + 8;
+        let opts = opts.with_small_file_threshold(cap).with_blob_cap(cap);
+        let content = tree
+            .read_file(&store, &mut &data[..], STREAM_SPILL_THRESHOLD + 1, &opts)
+            .unwrap();
+        let FileContent::Stored { slices, .. } = content else {
+            panic!("advertised above the legacy streaming cutoff")
+        };
+        assert_eq!(slices, split_fixed(&store, data, cap).unwrap());
+    }
 
     #[test]
     fn parses_pax_timestamps() {

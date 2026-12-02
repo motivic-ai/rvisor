@@ -3,7 +3,7 @@
 //! The host half of the control row of the root-disk comparison: one corpus from its tar to a
 //! private disk per job, by the path a Vivid job takes today.
 //!
-//! `cargo bench -p rvisor-image --bench root_disk_control -- <files-N|payload> --work <dir> [--seed <n>] [--jobs <n>] [--keep]`
+//! `cargo bench -p rvisor-image --bench root_disk_control -- <files-N|payload> --work <dir> [--spool <dir>] [--seed <n>] [--jobs <n>] [--keep]`
 //!
 //! Phases, one line each: the corpus as a tar, ingest into a local store, the image as an ext4
 //! disk by this crate's own writer and then by `mke2fs` and `debugfs`, each with `e2fsck` and
@@ -51,7 +51,7 @@ mod linux {
     };
     use sha2::{Digest as _, Sha256};
 
-    const USAGE: &str = "usage: root_disk_control <files-N|payload> --work <dir> [--seed <n>] [--jobs <n>] [--keep]";
+    const USAGE: &str = "usage: root_disk_control <files-N|payload> --work <dir> [--spool <dir>] [--seed <n>] [--jobs <n>] [--keep]";
     const MIB: u64 = 1 << 20;
     const PAGE: u64 = 4096;
     const WRITTEN_PAGES: u64 = 1024;
@@ -231,9 +231,11 @@ mod linux {
         let mut args = std::env::args().skip(1);
         let (mut name, mut work, mut seed, mut jobs, mut keep) =
             (None, None, DEFAULT_CORPUS_SEED, 4u32, false);
+        let mut spool = std::env::temp_dir();
         while let Some(arg) = args.next() {
             match arg.as_str() {
                 "--work" => work = Some(PathBuf::from(args.next().ok_or(USAGE)?)),
+                "--spool" => spool = PathBuf::from(args.next().ok_or(USAGE)?),
                 "--seed" => seed = args.next().and_then(|s| s.parse().ok()).ok_or(USAGE)?,
                 "--jobs" => jobs = args.next().and_then(|s| s.parse().ok()).ok_or(USAGE)?,
                 "--keep" => keep = true,
@@ -295,6 +297,7 @@ mod linux {
             "ingest",
             || {
                 let opts = IngestOptions {
+                    spool_dir: spool,
                     max_archive_bytes: manifest.tar_bytes,
                     max_layer_uncompressed_bytes: manifest.tar_bytes,
                     max_total_uncompressed_bytes: manifest.tar_bytes,
@@ -312,14 +315,15 @@ mod linux {
             },
             |(r, store)| {
                 format!(
-                    "inodes={} files={} logical_bytes={} unique_blob_bytes={} data_blobs={} store_bytes={} store_files={}",
+                    "inodes={} files={} logical_bytes={} unique_blob_bytes={} data_blobs={} store_bytes={} store_files={} image_id={}",
                     r.stats.inode_count,
                     r.stats.file_count,
                     r.stats.logical_bytes,
                     r.stats.unique_blob_bytes,
                     r.stats.blob_count,
                     store.0,
-                    store.2
+                    store.2,
+                    rvisor_blob::hex_encode(&r.image_id.to_bytes())
                 )
             },
         )?;
