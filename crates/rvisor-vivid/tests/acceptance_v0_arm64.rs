@@ -737,6 +737,7 @@ fn tiny_config(vcpus: u8) -> MachineConfig {
     MachineConfig {
         ram_bytes: MIN_RAM_BYTES,
         vcpus,
+        initrd: None,
         extra_cmdline: String::new(),
         console: ConsoleConfig {
             output_capacity: 4096,
@@ -1359,6 +1360,7 @@ fn linux_boots_to_user_space_with_its_root_on_virtio_block() {
             MachineConfig {
                 ram_bytes: GUEST_RAM_BYTES,
                 vcpus: 1,
+                initrd: None,
                 extra_cmdline: String::from("init=/sbin/vivid-init"),
                 console: ConsoleConfig {
                     output_capacity: 64 * 1024,
@@ -1411,6 +1413,7 @@ fn linux_boots_to_user_space_with_its_root_on_virtio_block() {
             MachineConfig {
                 ram_bytes: GUEST_RAM_BYTES,
                 vcpus: 1,
+                initrd: None,
                 extra_cmdline: String::from("init=/sbin/vivid-init vivid.exit=reboot"),
                 console: ConsoleConfig {
                     output_capacity: 64 * 1024,
@@ -1478,6 +1481,7 @@ fn every_configured_vcpu_comes_online_in_the_guest() {
             MachineConfig {
                 ram_bytes: GUEST_RAM_BYTES,
                 vcpus,
+                initrd: None,
                 extra_cmdline: String::from(
                     "console=ttyS0 console=hvc0 init=/sbin/vivid-init vivid.exit=reboot",
                 ),
@@ -1550,6 +1554,7 @@ fn linux_console_input_runs_shell_commands_poweroff_and_reboot() {
             MachineConfig {
                 ram_bytes: GUEST_RAM_BYTES,
                 vcpus: 1,
+                initrd: None,
                 extra_cmdline: String::from("init=/sbin/vivid-init"),
                 console: ConsoleConfig {
                     output_capacity: 64 * 1024,
@@ -1643,6 +1648,7 @@ fn linux_console_input_runs_shell_commands_poweroff_and_reboot() {
             MachineConfig {
                 ram_bytes: GUEST_RAM_BYTES,
                 vcpus: 1,
+                initrd: None,
                 extra_cmdline: String::from("init=/sbin/vivid-init"),
                 console: ConsoleConfig {
                     output_capacity: 64 * 1024,
@@ -1743,6 +1749,7 @@ fn linux_config(
     MachineConfig {
         ram_bytes: GUEST_RAM_BYTES,
         vcpus: 1,
+        initrd: None,
         extra_cmdline: String::from("init=/sbin/vivid-init"),
         console: ConsoleConfig {
             output_capacity: 64 * 1024,
@@ -3963,6 +3970,7 @@ fn pause_stops_every_vcpu_and_device_and_resume_continues() {
         MachineConfig {
             ram_bytes: GUEST_RAM_BYTES,
             vcpus: 2,
+            initrd: None,
             extra_cmdline: String::from("init=/sbin/vivid-init"),
             console: ConsoleConfig {
                 output_capacity: 64 * 1024,
@@ -4926,6 +4934,7 @@ fn snapshot_and_restore_round_trip_across_cuts() {
     let make_cfg = || MachineConfig {
         ram_bytes: MIN_RAM_BYTES,
         vcpus: 2,
+        initrd: None,
         extra_cmdline: String::new(),
         console: ConsoleConfig {
             output_capacity: 256 * 1024,
@@ -5344,6 +5353,7 @@ fn snapshot_and_restore_keep_guest_memory_and_an_open_file_offset() {
             MachineConfig {
                 ram_bytes: GUEST_RAM_BYTES,
                 vcpus: 2,
+                initrd: None,
                 extra_cmdline: String::from(extra_cmdline),
                 console: ConsoleConfig {
                     output_capacity: 64 * 1024,
@@ -5373,6 +5383,7 @@ fn snapshot_and_restore_keep_guest_memory_and_an_open_file_offset() {
         MachineConfig {
             ram_bytes: GUEST_RAM_BYTES,
             vcpus: 2,
+            initrd: None,
             extra_cmdline: String::from("init=/sbin/vivid-init"),
             console: ConsoleConfig {
                 output_capacity: 64 * 1024,
@@ -5852,6 +5863,7 @@ fn save_is_refused_unless_paused_and_restore_refuses_a_mismatched_or_malformed_s
     let base_cfg = || MachineConfig {
         ram_bytes: MIN_RAM_BYTES,
         vcpus: 2,
+        initrd: None,
         extra_cmdline: String::from("foo=bar"),
         console: ConsoleConfig {
             output_capacity: 4096,
@@ -5969,6 +5981,7 @@ fn save_is_refused_unless_paused_and_restore_refuses_a_mismatched_or_malformed_s
         MachineConfig {
             ram_bytes: MIN_RAM_BYTES,
             vcpus: 2,
+            initrd: None,
             extra_cmdline: String::new(),
             console: ConsoleConfig {
                 output_capacity: 4096,
@@ -6092,6 +6105,7 @@ fn restore_raises_a_device_interrupt_the_saved_state_still_holds() {
     let make_cfg = || MachineConfig {
         ram_bytes: MIN_RAM_BYTES,
         vcpus: 2,
+        initrd: None,
         extra_cmdline: String::new(),
         console: ConsoleConfig {
             output_capacity: 64 * 1024,
@@ -6339,6 +6353,7 @@ fn mapped_restore_isolates_siblings_preserves_image_and_matches_reader() {
     let make_cfg = || MachineConfig {
         ram_bytes: MIN_RAM_BYTES,
         vcpus: 1,
+        initrd: None,
         extra_cmdline: String::new(),
         console: ConsoleConfig {
             output_capacity: 4096,
@@ -6557,6 +6572,7 @@ fn mapped_restore_over_sparse_image_reads_holes_as_zero_and_keeps_writes_private
     let make_cfg = || MachineConfig {
         ram_bytes: MIN_RAM_BYTES,
         vcpus: 1,
+        initrd: None,
         extra_cmdline: String::new(),
         console: ConsoleConfig {
             output_capacity: 4096,
@@ -6677,6 +6693,7 @@ fn mapped_restore_refuses_invalid_pieces_before_mapping() {
     let make_cfg = || MachineConfig {
         ram_bytes: MIN_RAM_BYTES,
         vcpus: 1,
+        initrd: None,
         extra_cmdline: String::new(),
         console: ConsoleConfig {
             output_capacity: 4096,
@@ -7412,6 +7429,7 @@ fn linux_agent_channel_is_a_second_console_carrying_bytes_both_ways() {
         MachineConfig {
             ram_bytes: GUEST_RAM_BYTES,
             vcpus: 1,
+            initrd: None,
             extra_cmdline: String::from("init=/sbin/vivid-init"),
             console: ConsoleConfig {
                 output_capacity: 64 * 1024,
