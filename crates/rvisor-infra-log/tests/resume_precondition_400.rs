@@ -527,6 +527,22 @@ fn direct_resume_refuses_a_tenant_change_and_replays_the_accepted_request_id() {
     );
     assert_eq!(log.log_index(), index);
     assert_eq!(log.job(job_id), Some(&stopped));
+    for also_wrong in [
+        JobCreateRequest {
+            expected_incarnation: 7,
+            ..foreign
+        },
+        JobCreateRequest {
+            manifest_digest: [0; 32],
+            ..foreign
+        },
+    ] {
+        let err = log.append_create(term, also_wrong, 3_000).unwrap_err();
+        assert!(
+            matches!(err, LogError::ResumeTenantMismatch(id) if id == job_id),
+            "{err}"
+        );
+    }
 
     let own = JobCreateRequest {
         tenant_id: create.tenant_id,
