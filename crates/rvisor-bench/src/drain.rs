@@ -52,22 +52,21 @@ impl ChildGuard {
         }
     }
 
-    /// Kills the child and waits up to `timeout` for it. Returns false for a child that is still
-    /// there, which is then left behind.
-    pub(crate) fn kill_and_wait_for(&mut self, timeout: Duration) -> bool {
+    /// Kills the child and waits up to `timeout` for it. A child that was not reaped is an error
+    /// and is left behind.
+    pub(crate) fn kill_and_wait_for(&mut self, timeout: Duration) -> Result<(), String> {
         let Some(mut c) = self.child.take() else {
-            return true;
+            return Ok(());
         };
         let _ = c.kill();
         let deadline = Instant::now() + timeout;
         loop {
-            if !matches!(c.try_wait(), Ok(None)) {
-                return true;
+            match c.try_wait() {
+                Ok(Some(_)) => return Ok(()),
+                Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(10)),
+                Ok(None) => return Err(format!("still running {timeout:?} after SIGKILL")),
+                Err(e) => return Err(format!("try_wait after SIGKILL: {e}")),
             }
-            if Instant::now() >= deadline {
-                return false;
-            }
-            thread::sleep(Duration::from_millis(10));
         }
     }
 
