@@ -1085,6 +1085,7 @@ dependencies = [
 name = "rvisor-image"
 version = "0.1.0"
 dependencies = [
+ "crc32c",
  "flate2",
  "rustix",
  "rustls",
