@@ -1199,6 +1199,8 @@ fn quarantine(state: &Mutex<CacheState>, manifests_dir: &Path, blob_id: &BlobId)
 enum Step {
     /// A resolver opened a cache file and has not yet checked it is still the current one.
     Opened,
+    /// A resolver saw every unit it needs present and has not yet opened the cache file.
+    Present,
     /// A unit was written into a cache file and is not yet recorded.
     Written,
 }
@@ -1343,10 +1345,13 @@ impl PagerCache {
         Ok(cache)
     }
 
+    /// The hook is out of its slot while it runs, so it may itself resolve.
     #[cfg(test)]
     fn step(&self, step: Step) {
-        if let Some(hook) = self.step_hook.lock().unwrap().as_mut() {
+        let hook = self.step_hook.lock().unwrap().take();
+        if let Some(mut hook) = hook {
             hook(step);
+            self.step_hook.lock().unwrap().get_or_insert(hook);
         }
     }
 
@@ -1796,7 +1801,7 @@ impl PagerCache {
             for _attempt in 0..MAX_RESOLVE_RETRIES {
                 self.ensure_empty_blob_entry(&blob_id, &blob_path, &presence_path)?;
                 if let Some(file) =
-                    self.open_for_checked(pin_for, blob_id, total_len, &blob_path)?
+                    self.open_for_checked(pin_for, blob_id, total_len, &blob_path, None)?
                 {
                     fetch_hold.commit();
                     return Ok(ResolvedBlobRange {
@@ -1837,22 +1842,25 @@ impl PagerCache {
                 self.fetch_and_commit_unit(blob_id, &meta, unit_idx, &blob_path, &presence_path)?;
             }
 
-            // Touch LRU and verify all requested units are present on the same generation before
-            // opening, so a detach/quarantine mid-loop re-fetches missing units into the new file.
-            let all_present = {
+            // Touch LRU and take the generation on which all requested units are present, so a
+            // detach/quarantine mid-loop or before the open re-fetches into the new file.
+            let present_gen = {
                 let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
                 let tick = guard.next_tick();
-                if let Some(entry) = guard.entries.get_mut(&blob_id) {
+                guard.entries.get_mut(&blob_id).and_then(|entry| {
                     entry.last_access = tick;
-                    (first_unit..=last_unit).all(|u| entry.presence.is_present(u))
-                } else {
-                    false
-                }
+                    (first_unit..=last_unit)
+                        .all(|u| entry.presence.is_present(u))
+                        .then_some(entry.generation)
+                })
             };
-            if !all_present {
+            if present_gen.is_none() {
                 continue;
             }
-            if let Some(file) = self.open_for_checked(pin_for, blob_id, total_len, &blob_path)? {
+            self.step(Step::Present);
+            if let Some(file) =
+                self.open_for_checked(pin_for, blob_id, total_len, &blob_path, present_gen)?
+            {
                 fetch_hold.commit();
                 let (present_offset, present_len) =
                     compute_present_span(unit_range, unit_bytes, total_len);
@@ -1872,17 +1880,20 @@ impl PagerCache {
     /// [`open_shared`] for a resolver holding a fetch hold, verifying the entry's generation across
     /// the open, charging `pin_for` once the file is stably opened, and detaching on `WouldBlock`
     /// (write lease). Returns `Ok(None)` when the caller should retry on the replacement file.
+    /// `seen_gen` is the generation whose units the caller found present; `None` takes the
+    /// current one, for a caller that reports no span.
     fn open_for_checked(
         &self,
         pin_for: Option<JobId>,
         blob_id: BlobId,
         total_len: u64,
         path: &Path,
+        seen_gen: Option<u64>,
     ) -> Result<Option<File>, PagerError> {
-        let expected_gen = {
+        let expected_gen = seen_gen.or_else(|| {
             let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             guard.entries.get(&blob_id).map(|e| e.generation)
-        };
+        });
         let Some(expected_gen) = expected_gen else {
             return Ok(None);
         };
@@ -3308,6 +3319,33 @@ mod tests {
         // Replaced every time it is opened, the file is given up on rather than chased for ever.
         quarantine_at(&cache, blob, Step::Opened, usize::MAX);
         assert!(cache.resolve(job, blob, 0, 4096).is_err());
+    }
+
+    #[test]
+    fn a_file_replaced_after_its_units_were_seen_present_is_filled_again() {
+        let dir = TempDir::new("replaced-present");
+        let (cache, blob, data) = cache_with_blob(&dir, 2);
+        let cache = Arc::new(cache);
+        let (job, other) = (JobId::new(1, 6), JobId::new(1, 7));
+
+        // Once this resolve has seen unit 1 present, the file is quarantined and another job's
+        // resolve makes a new one that holds unit 0 only.
+        let (inner, mut once) = (Arc::clone(&cache), true);
+        on_step(&cache, move |step| {
+            if step == Step::Present && std::mem::take(&mut once) {
+                quarantine(&inner.state, &inner.manifests_dir, &blob);
+                drop(inner.resolve(other, blob, 0, 4096).unwrap());
+            }
+        });
+        let resolved = cache.resolve(job, blob, UNIT, 4096).unwrap();
+        *cache.step_hook.lock().unwrap() = None;
+        assert_eq!(
+            (resolved.present_offset, resolved.present_len),
+            (UNIT, UNIT)
+        );
+        let mut unit = vec![0; UNIT as usize];
+        resolved.file.read_exact_at(&mut unit, UNIT).unwrap();
+        assert!(unit == data[UNIT as usize..], "a unit reads as a hole");
     }
 
     #[test]
