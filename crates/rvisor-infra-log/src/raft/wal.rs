@@ -81,6 +81,7 @@ pub struct RaftWal {
     durability: WalDurability,
     file: File,
     committed_len: u64,
+    reserved_len: u64,
     stage: Vec<u8>,
     bytes_written: Arc<AtomicU64>,
     sync_count: Arc<AtomicU64>,
@@ -170,6 +171,7 @@ impl RaftWal {
             durability,
             file,
             committed_len,
+            reserved_len: committed_len,
             stage: Vec::with_capacity(1024 * 1024),
             bytes_written: Arc::new(AtomicU64::new(0)),
             sync_count: Arc::new(AtomicU64::new(0)),
@@ -222,8 +224,19 @@ impl RaftWal {
             }
         }
 
+        self.flush_staged()
+    }
+
+    fn flush_staged(&mut self) -> Result<(), RaftError> {
         if self.stage.is_empty() {
             return Ok(());
+        }
+
+        let end = self.committed_len + self.stage.len() as u64;
+        if self.durability == WalDurability::Fdatasync && end > self.reserved_len {
+            let reserved = end.next_multiple_of(1 << 20);
+            self.file.set_len(reserved).map_err(io_err)?;
+            self.reserved_len = reserved;
         }
 
         let write_res = self.file.write_all(&self.stage).and_then(|()| {
@@ -236,6 +249,7 @@ impl RaftWal {
 
         if let Err(err) = write_res {
             let _ = self.file.set_len(self.committed_len);
+            self.reserved_len = self.committed_len;
             let _ = self.file.seek(SeekFrom::Start(self.committed_len));
             return Err(io_err(err));
         }
@@ -274,6 +288,7 @@ impl RaftWal {
         }
         self.file = new_file;
         self.committed_len = new_len;
+        self.reserved_len = new_len;
         self.bytes_written.fetch_add(new_len, Ordering::Relaxed);
         Ok(())
     }
@@ -307,6 +322,7 @@ impl RaftWal {
         }
         self.file = new_file;
         self.committed_len = new_len;
+        self.reserved_len = new_len;
         self.bytes_written.fetch_add(new_len, Ordering::Relaxed);
         Ok(())
     }
@@ -365,28 +381,7 @@ impl RaftWal {
             }
         }
 
-        if self.stage.is_empty() {
-            return Ok(());
-        }
-
-        let write_res = self.file.write_all(&self.stage).and_then(|()| {
-            if self.durability == WalDurability::Fdatasync {
-                self.file.sync_data()?;
-                self.sync_count.fetch_add(1, Ordering::Relaxed);
-            }
-            Ok(())
-        });
-
-        if let Err(err) = write_res {
-            let _ = self.file.set_len(self.committed_len);
-            let _ = self.file.seek(SeekFrom::Start(self.committed_len));
-            return Err(io_err(err));
-        }
-
-        let len = self.stage.len() as u64;
-        self.committed_len += len;
-        self.bytes_written.fetch_add(len, Ordering::Relaxed);
-        Ok(())
+        self.flush_staged()
     }
 }
 
