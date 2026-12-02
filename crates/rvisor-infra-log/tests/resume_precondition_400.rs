@@ -251,92 +251,182 @@ fn stale_delayed_resume_cannot_roll_back_to_older_snapshot_and_winner_retry_dedu
     assert_eq!(log.job(job_id).unwrap().create_request.manifest_digest, m2);
 }
 
-#[test]
-fn legacy_unconstrained_resume_remains_compatible() {
-    let shard: ShardId = 0;
-    let term = LeaderTerm(1);
-    let mut log = ShardLog::in_memory(shard, term);
-    let m1 = [0xC3; 32];
-
-    let job_id = log
-        .append_create(term, create_req([0x01; 16], [0u8; 32]), 1_000)
-        .unwrap()
-        .job_id;
-    place_and_stop(&mut log, term, job_id, 1, m1);
-
-    // Cancel the job.
-    let cancel = ExitRecord {
+fn exit_record(job_id: JobId, epoch: u64, reason: ExitReason) -> ExitRecord {
+    ExitRecord {
         record_version: RECORD_VERSION,
         job_id,
         worker_id: 7,
         attempt: Attempt(1),
-        epoch: PlacementEpoch(1),
+        epoch: PlacementEpoch(epoch),
         exit_code: 0,
-        reason: ExitReason::Killed,
-        exited_at_unix_ms: 3_000,
+        reason,
+        exited_at_unix_ms: 3_000 + epoch,
         cpu_usec_total: 0,
         mem_byte_ms_total: 0,
-    };
-    log.append_exit(term, cancel).unwrap();
-
-    // Legacy resume with expected_incarnation=0 and resume_require_stopped=false still succeeds.
-    let legacy = resume_req(job_id, [0x02; 16], m1, 0, false);
-    let ok = log.append_create(term, legacy, 4_000).unwrap();
-    assert!(!ok.deduplicated);
-    assert_eq!(log.job(job_id).unwrap().incarnation, 2);
+    }
 }
 
-#[test]
-fn v1_shard_rejects_resume_precondition_with_unsupported_capability() {
-    let shard: ShardId = 0;
-    let term = LeaderTerm(1);
-    let mut log = ShardLog::in_memory_with_version(shard, term, SHARD_SM_VERSION_V1);
-
-    let job_id = log
-        .append_create(term, create_req([0x01; 16], [0u8; 32]), 1_000)
-        .unwrap()
-        .job_id;
+fn place(log: &mut ShardLog, term: LeaderTerm, job_id: JobId, epoch: u64) {
     let placement = PlacementRecord {
         record_version: RECORD_VERSION,
         kind: PlacementKind::Assigned,
         job_id,
         worker_id: 7,
         attempt: Attempt(1),
-        epoch: PlacementEpoch(1),
+        epoch: PlacementEpoch(epoch),
         network_id: 0,
         egress_block: 0,
         placed_at_unix_ms: 0,
     };
     log.append_placement(term, placement).unwrap();
-    let exit = ExitRecord {
-        record_version: RECORD_VERSION,
-        job_id,
-        worker_id: 7,
-        attempt: Attempt(1),
-        epoch: PlacementEpoch(1),
-        exit_code: 0,
-        reason: ExitReason::Exited,
-        exited_at_unix_ms: 1_200,
-        cpu_usec_total: 0,
-        mem_byte_ms_total: 0,
-    };
-    log.append_exit(term, exit).unwrap();
+}
 
+fn refused_as_not_stopped(
+    log: &mut ShardLog,
+    term: LeaderTerm,
+    request: JobCreateRequest,
+    reason: ExitReason,
+) {
+    let job_id = request.job_id;
+    let index_before = log.log_index();
+    let incarnation = log.job(job_id).unwrap().incarnation;
     let err = log
-        .append_create(
-            term,
-            resume_req(job_id, [0x02; 16], [0u8; 32], 1, false),
-            2_000,
-        )
-        .expect_err("v1 shard must gate resume preconditions");
-    assert!(matches!(
-        err,
-        LogError::UnsupportedCapability {
-            feature: "resume_precondition",
-            required: SHARD_SM_VERSION_V2,
-            effective: SHARD_SM_VERSION_V1,
+        .append_create(term, request, 4_000)
+        .expect_err("a job whose last exit is not a stop must not be resumed");
+    assert!(
+        matches!(
+            err,
+            LogError::ResumePreconditionFailed {
+                job_id: refused,
+                expected_incarnation,
+                actual_incarnation,
+                last_exit_reason: Some(last),
+            } if refused == job_id
+                && expected_incarnation == request.expected_incarnation
+                && actual_incarnation == incarnation
+                && last == reason
+        ),
+        "unexpected error: {err:?}"
+    );
+    assert_eq!(log.log_index(), index_before);
+    let entry = log.job(job_id).unwrap();
+    assert_eq!(entry.state, JobState::Exited);
+    assert_eq!(entry.incarnation, incarnation);
+    assert_eq!(entry.last_exit.unwrap().reason, reason);
+}
+
+/// Only a stop is resumed. Any other exit is final for the job's id, whatever the request
+/// asks for or leaves out, with or without a manifest, and at either state machine version:
+/// a shard of several voters starts at version 1 and stays there until its first stop.
+#[test]
+fn a_resume_of_a_terminal_job_is_refused_whatever_the_request_says() {
+    let term = LeaderTerm(1);
+    let m1 = [0xC3; 32];
+
+    for (n, (version, reason)) in [SHARD_SM_VERSION_V1, SHARD_SM_VERSION_V2]
+        .into_iter()
+        .flat_map(|version| {
+            [
+                ExitReason::Exited,
+                ExitReason::Signaled,
+                ExitReason::Killed,
+                ExitReason::Failed,
+            ]
+            .map(|reason| (version, reason))
+        })
+        .enumerate()
+    {
+        let mut log = ShardLog::in_memory_with_version(0, term, version);
+        let job_id = log
+            .append_create(term, create_req([0x01; 16], [0u8; 32]), 1_000)
+            .unwrap()
+            .job_id;
+        place(&mut log, term, job_id, 1);
+        if version >= SHARD_SM_VERSION_V2 {
+            log.record_manifest_owner(term, job_id, m1).unwrap();
         }
-    ));
+        log.append_exit(term, exit_record(job_id, 1, reason))
+            .unwrap();
+
+        let n = n as u8;
+        for (i, (manifest, incarnation, flag)) in [
+            ([0u8; 32], 0, false),
+            (m1, 0, false),
+            (m1, 1, false),
+            (m1, 1, true),
+            ([0u8; 32], 0, true),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let req = resume_req(
+                job_id,
+                [0x40 + 8 * n + i as u8; 16],
+                manifest,
+                incarnation,
+                flag,
+            );
+            refused_as_not_stopped(&mut log, term, req, reason);
+        }
+    }
+
+    // A stopped job that was cancelled is terminal too: this request used to revive it.
+    let mut log = ShardLog::in_memory(0, term);
+    let job_id = log
+        .append_create(term, create_req([0x01; 16], [0u8; 32]), 1_000)
+        .unwrap()
+        .job_id;
+    place_and_stop(&mut log, term, job_id, 1, m1);
+    log.append_exit(term, exit_record(job_id, 1, ExitReason::Killed))
+        .unwrap();
+    refused_as_not_stopped(
+        &mut log,
+        term,
+        resume_req(job_id, [0x02; 16], m1, 0, false),
+        ExitReason::Killed,
+    );
+}
+
+/// A stop is resumed by a request that states no precondition, and a retry of that request
+/// keeps its answer after the resumed job has ended for good.
+#[test]
+fn a_stopped_job_resumes_and_a_retry_of_the_accepted_resume_outlives_a_later_terminal_exit() {
+    let term = LeaderTerm(1);
+    let m1 = [0xC3; 32];
+    let mut log = ShardLog::in_memory(0, term);
+    let job_id = log
+        .append_create(term, create_req([0x01; 16], [0u8; 32]), 1_000)
+        .unwrap()
+        .job_id;
+    place_and_stop(&mut log, term, job_id, 1, m1);
+
+    let accepted = resume_req(job_id, [0x02; 16], m1, 0, false);
+    let ok = log.append_create(term, accepted, 3_000).unwrap();
+    assert!(!ok.deduplicated);
+    assert_eq!(log.job(job_id).unwrap().incarnation, 2);
+
+    place(&mut log, term, job_id, 2);
+    log.append_exit(term, exit_record(job_id, 2, ExitReason::Killed))
+        .unwrap();
+
+    let retry = log.append_create(term, accepted, 3_500).unwrap();
+    assert_eq!(
+        retry,
+        CreateOutcome {
+            job_id,
+            deduplicated: true,
+            log_index: log.log_index(),
+        }
+    );
+    assert_eq!(log.job(job_id).unwrap().state, JobState::Exited);
+    assert_eq!(log.job(job_id).unwrap().incarnation, 2);
+
+    refused_as_not_stopped(
+        &mut log,
+        term,
+        resume_req(job_id, [0x03; 16], m1, 0, false),
+        ExitReason::Killed,
+    );
 }
 
 #[test]

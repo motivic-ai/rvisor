@@ -20,6 +20,7 @@ Shared contract between `rvisor-infra-data` (Rust server/client), `rvisor-worker
 - `0x0004` `FLAG_STALE_OK`: `1` = allow local possibly-stale read on `global` object, or without a `ReadIndex` round in Raft mode (section 6)
 - `0x0008` `FLAG_STREAM_END`: `1` = final frame for this `stream_id` (always set on unary responses)
 - `0x0010` `FLAG_CANCEL`: `1` = cancel in-flight `stream_id`
+- `0x0020` `FLAG_GRANT`: `1` = the request runs under a job's grant; the payload ends with `grant_handle: u32`, after everything the opcode's request lists (section 11)
 
 ## 2. Primitive Binary Encodings (all little-endian)
 - `u8`, `u16`, `u32`, `u64`, `i64`, `u128` (16 bytes LE)
@@ -123,6 +124,10 @@ Requests refused after the WAL has failed (anything written once the server has 
   - **Bounded catalog-lock work and paging:** under the catalog read lock a page examines at most `4096` names (`MAX_OBJECT_SCAN_EXAMINED`) and stops early if adding the next name would exceed `limit` (`200`) or `MAX_DATA_FRAME_LEN` (16 MiB). `cursor` is the last name examined, whether or not `kind_filter` selected it; the caller passes `cursor` back as `after_name`. When `kind_filter` rejects all examined names, the page may return `done = 0`, `count = 0`, and an advanced `cursor`. `done = 1` when no name with `name_prefix` remains after `cursor`.
   - **Per-row `count`:** Dict: live keys; Queue: waiting plus in-flight messages (excluding unswept expired waiting messages and expired visibility leases whose `max_wait_ms` also elapsed); Ring: retained entries; all other kinds: `0`. Each count is read after releasing the catalog lock, holding only that object's own lock, and mutates nothing in the object (no expiry sweep, timer update, or index build). The count is this region's local state and nothing is forwarded: for a `Global` object homed in another region a Queue or Ring reports `0`, and a Dict the number of keys this region has cached from forwarded calls (`0` until one is made).
   - **Walk guarantee:** across a walk using returned cursors, every named object that exists for the entire walk appears exactly once; an object created or deleted during the walk may or may not appear; none appears twice. Pure read (sections 6 and 10).
+- `0x000E` `GrantPresent`:
+  - Req: the signed grant, the whole payload (`rvisor_protocol::DataGrant`, `RVDG` version 1, at most 1,148 bytes).
+  - Resp: `grant_handle: u32`, valid on this connection only.
+  - Answered for a `worker` peer on a node that was given grant keys; section 11 has the checks and the refusals.
 
 ### Ring (`0x01xx`)
 - `0x0101` `RingAppend`:
@@ -369,3 +374,26 @@ On a TLS 1.3 mTLS listener, each connection keeps the verified SPIFFE identity p
   - A peer data node (`SvidRole::Log` on the configured data shard) from any region in the trust domain is trusted in full, and `--tls-shard` must not be a shard name used by another `log`-role service (such as `rvisor-infra-log` or `rvisor-infra-volume`).
   - A library user of `DataServer::bind_tcp_tls` gets no data-node peers by default (every `SvidRole::Log` peer is treated as `Caller::Role(Log)` and refused on reserved namespaces) unless it calls `with_tls_peer_identity`.
   - Roles are admitted at the TLS handshake by `--tls-client-roles` as before; the rules in this section apply after handshake admission.
+
+## 11. Job Grants
+
+A node started with `--data-grant-keys <file>` (one `<kid>:<64 hex>` Ed25519 public key per line; requires `--tls-*`) holds a `worker` peer to the grants of the jobs it acts for. Without the flag nothing in this section applies and `GrantPresent` answers `InvalidArgument`.
+
+- **Presenting.** A `worker` peer sends `GrantPresent` with the signed bytes. The node refuses with `InvalidArgument` bytes that do not decode (unknown version, trailing bytes, entries out of order), and with `Unauthorized` an unknown `kid`, a signature that does not verify, a grant past `not_after_unix_ms` on the node's clock, an `audience` other than `<--tls-trust-domain>/<--tls-shard>`, and a namespace that starts with `rvisor.`. Any other peer is refused with `Unauthorized`. The answer is a handle, an index local to the connection.
+  - A grant presented again for a job the connection already holds a grant for takes that handle when its `(incarnation, epoch)` is not lower, and is refused with `FencingTokenStale` when it is. A connection holds at most 4,096 grants.
+  - The grant's `worker_id` is not compared with the peer yet: a worker's SVID names its instance, not its worker id (#2116).
+- **Using.** A request under a grant sets `FLAG_GRANT` and appends the handle to its payload. An unknown handle is `Unauthorized`. The node's clock is read on every request, and a grant past `not_after_unix_ms` is refused with `Unauthorized` from that moment, with no allowance.
+- **What a grant allows.** An operation on an object needs an entry `(object_id, kind)` whose `kind` is the object's kind and whose object is in the grant's `namespace`. Without one the request answers `NotFound`, exactly as for an id that does not exist (`DeleteObject` answers `removed = 0`). With one, it needs the operation's bit, or it answers `Unauthorized`:
+
+  | bit | opcodes |
+  |---|---|
+  | 0 | `RingFetch`, `RingSeek`, `QueueGet`, `QueueAck`, `QueueNack`, `QueuePeek`, `DictGet`, `DictKeys`, `DictScan`, `DictLen`, `CounterGet`, `LockCheck`, `FutureAwait`, `FutureSubscribe`, `FutureAckNotification` |
+  | 1 | `RingAppend`, `QueuePut`, `DictPut`, `DictDelete`, `DictCas`, `DictTx`, `DictClear`, `CounterAdd`, `CounterSet`, `CounterCas`, `LockAcquire`, `LockRelease`, `LockRenew`, `FutureResolve` |
+  | 0 or 1 | `RingStats`, `QueueStats` |
+  | 2 | `DeleteObject` |
+
+  - `CreateOrOpenObject` with a name and `OpenObject` answer the id of an object the grant names, with any bit, and `NotFound` for every other name; under a grant neither creates. `CreateOrOpenObject` without a name is `Unauthorized`. A `Future`'s write token is answered only with bit 1.
+  - `Hello`, `Ping` and `CancelStream` need no entry.
+  - Refused under any grant with `Unauthorized`: `OpenSession`, `SessionOpenFenced`, `HeartbeatSession`, `CloseSession`, `ListObjects`, `ObjectScan`, `BlobRoots`, `GrantPresent`, `SyncDictDelta`, `SyncCounterDelta`.
+- **A worker without a grant.** On a node with grant keys, a `worker` peer's request without `FLAG_GRANT` is refused with `Unauthorized` unless it is `Hello`, `Ping`, `CancelStream` or `GrantPresent`. Other roles are unaffected, and so is a listener without TLS, where no grant can be presented.
+- **Limits of this version.** Sessions and unnamed objects are not available to a job yet, so a lock cannot be held through a session under a grant. The fence is kept per connection, not per node, and nothing revokes a grant before its expiry. A request that is already waiting (a long poll) when its grant expires runs to its own timeout. A frame with `FLAG_GRANT` is never batched into a durable burst.

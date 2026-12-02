@@ -449,7 +449,7 @@ fn resume_wrong_shard_and_idempotent_resume_retry() {
         ExitRecord {
             record_version: RECORD_VERSION,
             job_id: sid,
-            reason: ExitReason::Exited,
+            reason: ExitReason::Moved,
             worker_id: 1,
             epoch: PlacementEpoch(1),
             attempt: Attempt(1),
@@ -2089,7 +2089,7 @@ fn critic_7_live_job_roots_tracks_pending_placed_zero_digests_exit_and_resume() 
         ExitRecord {
             record_version: RECORD_VERSION,
             job_id: j2,
-            reason: ExitReason::Exited,
+            reason: ExitReason::Moved,
             worker_id: 10,
             epoch: PlacementEpoch(1),
             attempt: Attempt(1),
@@ -2298,7 +2298,7 @@ fn image_build_job_kind_create_and_cross_kind_resume_mismatch() {
         ExitRecord {
             record_version: RECORD_VERSION,
             job_id: jid,
-            reason: ExitReason::Exited,
+            reason: ExitReason::Moved,
             worker_id: 7,
             epoch: PlacementEpoch(1),
             attempt: Attempt(1),
@@ -3502,7 +3502,7 @@ fn append_exit_with_result_survives_wal_replay_snapshot_resume_and_live_job_root
             epoch: PlacementEpoch(1),
             attempt: Attempt(1),
             exit_code: 0,
-            reason: ExitReason::Exited,
+            reason: ExitReason::Moved,
             exited_at_unix_ms: 2_000,
             cpu_usec_total: 0,
             mem_byte_ms_total: 0,

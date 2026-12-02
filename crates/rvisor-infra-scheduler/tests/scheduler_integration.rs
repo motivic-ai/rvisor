@@ -892,7 +892,7 @@ fn manifest_resume_drain_and_terminate_forwarding() {
             record: ExitRecord {
                 record_version: RECORD_VERSION,
                 job_id,
-                reason: ExitReason::Exited,
+                reason: ExitReason::Moved,
                 worker_id: w1_join.worker_id,
                 epoch: first.epoch,
                 attempt: first.attempt,
@@ -1388,7 +1388,7 @@ fn rapid_exit_and_immediate_resume_neither_clobbers_nor_leaks_capacity() {
                 record: ExitRecord {
                     record_version: RECORD_VERSION,
                     job_id,
-                    reason: ExitReason::Exited,
+                    reason: ExitReason::Moved,
                     worker_id: w_join.worker_id,
                     epoch: current_item.epoch,
                     attempt: current_item.attempt,
@@ -1995,8 +1995,8 @@ fn places_image_build_with_spec_records_exit_result_and_refuses_invalid_builds()
     );
     assert_eq!(sched.total_reservations(), 0);
 
-    // 4. Invalid ImageBuild records (missing spec digest, Resume mode, manifest digest)
-    //    are refused and never placed, without blocking a subsequent Sandbox.
+    // 4. Invalid ImageBuild records (missing spec digest, manifest digest) are refused and
+    //    never placed, without blocking a subsequent Sandbox.
     let mut no_spec_req = build_req;
     no_spec_req.request_id = [0xF2; 16];
     no_spec_req.spec_digest = [0u8; 32];
@@ -2014,10 +2014,11 @@ fn places_image_build_with_spec_records_exit_result_and_refuses_invalid_builds()
         PreemptionOutcome::Terminate,
         false,
     );
-    let resume_job = shared_log
-        .append_create(None, resume_req, now)
-        .expect("append resume ImageBuild")
-        .job_id;
+    // A build is never stopped, so the log itself refuses to resume one.
+    assert!(matches!(
+        shared_log.append_create(None, resume_req, now),
+        Err(rvisor_infra_log::LogError::ResumePreconditionFailed { job_id, .. }) if job_id == build_job
+    ));
 
     let mut manifest_req = build_req;
     manifest_req.request_id = [0xF4; 16];
@@ -2056,11 +2057,6 @@ fn places_image_build_with_spec_records_exit_result_and_refuses_invalid_builds()
             no_spec_job,
             no_spec_req,
             SpawnBuildError::ImageBuildMissingSpec,
-        ),
-        (
-            resume_job,
-            resume_req,
-            SpawnBuildError::ImageBuildNonFreshMode(CreateMode::Resume),
         ),
         (
             manifest_job,
