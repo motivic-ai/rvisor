@@ -746,6 +746,26 @@ fn second_pager_on_one_cache_dir_is_refused() {
     PagerDaemon::new(budget_cfg(&cache_dir, 1 << 20), store).unwrap();
 }
 
+/// A descriptor of the lock file can outlive its pager briefly (a forked child that has not
+/// reached `exec` yet). A pager started in that window waits for the lock instead of failing.
+#[test]
+fn pager_start_waits_out_a_briefly_held_cache_dir_lock() {
+    let tmp = TempDir::new("dir-lock-brief");
+    let cache_dir = tmp.path().join("cache");
+    let store: Arc<dyn PagerBlobStore> = Arc::new(MemoryStore::new());
+    drop(PagerDaemon::new(budget_cfg(&cache_dir, 1 << 20), Arc::clone(&store)).unwrap());
+
+    let straggler = File::open(cache_dir.join(".lock")).unwrap();
+    straggler.try_lock().unwrap();
+    let release = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(100));
+        drop(straggler);
+    });
+
+    PagerDaemon::new(budget_cfg(&cache_dir, 1 << 20), store).unwrap();
+    release.join().unwrap();
+}
+
 const HALF_MIB: u64 = 512 * 1024;
 
 /// What one cache file of a `len`-byte blob costs a job under `budget_cfg`'s 256 KiB units.

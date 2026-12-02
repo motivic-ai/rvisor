@@ -333,6 +333,7 @@ fn populate_volume_with_live_roots(
             seq: 0,
             request: VolumeRequest::OpenSession {
                 volume_id: vol_id,
+                tenant_id: 77,
                 job_id,
                 placement_epoch: PlacementEpoch(1),
                 held_leases: Vec::new(),

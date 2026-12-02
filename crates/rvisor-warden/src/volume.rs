@@ -1065,6 +1065,7 @@ mod tests {
             0,
             VolumeRequest::OpenSession {
                 volume_id: 1,
+                tenant_id: 0,
                 job_id: JobId::new(1, 1),
                 placement_epoch: PlacementEpoch(1),
                 held_leases: Vec::new(),
@@ -1648,7 +1649,13 @@ mod tests {
         );
         let volume_id = 42u64;
         service
-            .create_volume(volume_id, VolumeConfig::default())
+            .create_volume(
+                volume_id,
+                VolumeConfig {
+                    tenant_id: 1,
+                    ..VolumeConfig::default()
+                },
+            )
             .unwrap();
         let server = VolumeServer::bind(
             ListenEndpoint::Tcp("127.0.0.1:0".into()),

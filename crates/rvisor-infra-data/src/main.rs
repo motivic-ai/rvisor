@@ -796,7 +796,8 @@ fn run() -> Result<(), String> {
             .map_err(|e| format!("failed to build RVDT mTLS server config: {e}"))?;
         server = server
             .with_tls_config(server_tls)
-            .map_err(|e| format!("failed to enable TLS on listener: {e}"))?;
+            .map_err(|e| format!("failed to enable TLS on listener: {e}"))?
+            .with_tls_peer_identity(&mtls.trust_domain, &mtls.expected_shard);
     }
     if let Some(raft_log) = &raft_log {
         server = server.with_raft_shutdown(Arc::clone(raft_log));

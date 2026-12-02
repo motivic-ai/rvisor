@@ -16,8 +16,9 @@ use std::time::{Duration, Instant};
 use rustls_pki_types::ServerName;
 use rvisor_blob::{BlobSlice, BlobStore, LocalDirStore};
 use rvisor_infra_log::raft::{
-    BoundRaftNode, ClusterConfig, DEFAULT_RAFT_TLS_SERVER_NAME, NodeId, RaftConfig, RaftNode,
-    ReplicatedLog, WalDurability,
+    BoundRaftNode, ClusterConfig, DEFAULT_RAFT_TLS_SERVER_NAME, EntryKind, HardState,
+    LogEntry as RaftLogEntry, NodeId, PersistRequest, RaftConfig, RaftNode, RaftWal, ReplicatedLog,
+    WalDurability,
 };
 use rvisor_infra_svid::{
     DEFAULT_INTERMEDIATE_TTL_SECS, DEFAULT_LEAF_TTL_SECS, DEFAULT_ROOT_TTL_SECS, LeafSvid,
@@ -438,7 +439,7 @@ fn raft_peer_mtls_cluster_compaction_install_snapshot_failover_and_rogue_rejecti
         .create_volume(vol_id, VolumeConfig::default())
         .unwrap();
     let (sess, _, _) = svcs[&leader1_id]
-        .open_session(vol_id, job(1), PlacementEpoch(1), vec![])
+        .open_session(vol_id, 0, job(1), PlacementEpoch(1), vec![])
         .unwrap();
 
     // Stop Follower B, write 6 files, and compact the Raft log on Leader 1 so Follower B
@@ -799,6 +800,7 @@ fn cli_three_node_raft_cluster_compaction_leader_failover_and_restart() {
             seq: 2,
             request: VolumeRequest::OpenSession {
                 volume_id: vol_id,
+                tenant_id: 0,
                 job_id: job(10),
                 placement_epoch: PlacementEpoch(1),
                 held_leases: vec![],
@@ -1170,6 +1172,7 @@ fn cli_three_node_raft_cluster_with_end_to_end_svid_mtls() {
             seq: 2,
             request: VolumeRequest::OpenSession {
                 volume_id: vol_id,
+                tenant_id: 0,
                 job_id: job(88),
                 placement_epoch: PlacementEpoch(1),
                 held_leases: vec![],
@@ -2034,4 +2037,108 @@ fn cli_three_node_mtls_raft_sighup_rotation_and_fail_safe() {
             .expect("committed write after wrong-SPIFFE-ID SIGHUP"),
         VolumeResponse::VolumeCreated { volume_id: 805, .. }
     ));
+}
+
+#[test]
+fn raft_cli_refuses_v1_wal_state_dir_at_startup_before_listening() {
+    let tmp = TempDir::new("raft-v1-wal-refuse");
+    let blob_dir = tmp.path().join("blobs");
+    let state_dir = tmp.path().join("state");
+    let raft_dir = state_dir.join("raft");
+    fs::create_dir_all(&blob_dir).unwrap();
+
+    // Seed a Raft WAL containing a legacy LOG_CMD_VERSION == 1 Normal entry at index 1.
+    let mut v1_payload = Vec::new();
+    v1_payload.extend_from_slice(&1u16.to_le_bytes()); // unsupported LOG_CMD_VERSION == 1
+    v1_payload.push(1u8); // CreateVolume tag
+    v1_payload.extend_from_slice(&42u64.to_le_bytes());
+    {
+        let (mut wal, _) = RaftWal::open_and_recover(&raft_dir, WalDurability::Fdatasync).unwrap();
+        let req = PersistRequest {
+            persist_id: 1,
+            hard_state: Some(HardState {
+                term: rvisor_protocol::LeaderTerm(1),
+                voted_for: Some(1),
+            }),
+            truncate_after: None,
+            entries: vec![RaftLogEntry {
+                index: 1,
+                term: rvisor_protocol::LeaderTerm(1),
+                kind: EntryKind::Normal,
+                payload: v1_payload,
+            }],
+            snapshot: None,
+            snapshot_suffix: Vec::new(),
+        };
+        wal.apply_persist_group(&[req]).unwrap();
+    }
+
+    let vol_bin = env!("CARGO_BIN_EXE_rvisor-infra-volume");
+    let mut child_guard = ChildGuard(Some(
+        Command::new(vol_bin)
+            .arg("--blob-dir")
+            .arg(&blob_dir)
+            .arg("--state-dir")
+            .arg(&state_dir)
+            .arg("--node-id")
+            .arg("1")
+            .arg("--listen")
+            .arg("127.0.0.1:0")
+            .arg("--raft-listen")
+            .arg("127.0.0.1:0")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn rvisor-infra-volume binary"),
+    ));
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let exited = loop {
+        if let Some(status) = child_guard
+            .0
+            .as_mut()
+            .expect("child")
+            .try_wait()
+            .expect("try_wait")
+        {
+            break Some(status);
+        }
+        if Instant::now() >= deadline {
+            break None;
+        }
+        thread::sleep(Duration::from_millis(20));
+    };
+
+    if exited.is_none() {
+        let mut child = child_guard.0.take().expect("child");
+        let _ = child.kill();
+        let out = child.wait_with_output().unwrap();
+        panic!(
+            "rvisor-infra-volume did not refuse v1 Raft WAL at startup! stdout={:?} stderr={:?}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    let out = child_guard
+        .0
+        .take()
+        .expect("child")
+        .wait_with_output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success(),
+        "expected non-zero exit for v1 Raft WAL, got status {:?}, stdout={stdout:?}, stderr={stderr:?}",
+        out.status
+    );
+    assert!(
+        !stdout.contains("listening="),
+        "must refuse before printing listening=, got stdout={stdout:?}"
+    );
+    assert!(
+        stderr.contains("index 1") && stderr.contains("version 1"),
+        "stderr must name index 1 and version 1, got: {stderr:?}"
+    );
 }
