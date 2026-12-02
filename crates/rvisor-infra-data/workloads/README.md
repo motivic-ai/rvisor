@@ -20,17 +20,37 @@ runtimes.
   - `queue` (`QueuePort`): `put(item)`, `put_many(items)`,
     `get(timeout=0.0) -> bytes | None`, `get_many(n, timeout=0.0) -> list[bytes]`
     - **Removal semantics:** any item returned by `get` or `get_many` is removed
-      from the queue. Adapters over claim/ack queues (such as `rvisor`) must
-      claim and acknowledge before returning the item.
-    - **Visibility timeout and drain:** on claim/ack queues, a `get`/`get_many`
-      whose claim call times out or disconnects raises `Ambiguous(..., items=[])`.
-      Because the server may still hold the claimed item in-flight on a live
-      leader without the client knowing its payload, the workload records that
-      a consumer saw an ambiguous claim and extends `drain()` past the queue's
-      visibility timeout (exposed via `visibility_timeout_s` on the queue port
-      or `WorkloadConfig.queue_visibility_timeout_s`) before declaring the queue
-      idle. That lets any in-flight claim expire and re-queue for delivery
-      instead of producing a false-positive `queue_dropped_item`.
+      from the queue. `RvisorAdapter` supports two removal modes, controlled by
+      `queue_ack="explicit" | "auto"` (CLI: `--queue-ack {explicit,auto}`,
+      default `explicit`) and recorded in `labels()["queue_removal"]`:
+      - **`explicit` (`queue_removal="claim_ack"`, default):** `get` /
+        `get_many` claims (`auto_ack=False`) and then acknowledges before
+        returning the item (two round trips). A timeout or disconnect during
+        the claim raises `Ambiguous(..., items=[])` (0 ambiguous-removal budget
+        in the checker because an unacknowledged claim redelivers after the
+        visibility timeout); a timeout or disconnect during the ack raises
+        `Ambiguous(..., items=claimed_payloads)` (budget limited to those exact
+        payloads). Because the server may hold an unacknowledged claim in
+        flight on a live leader without the client knowing its payload, the
+        consumer records `saw_ambiguous_claim` and extends `drain()` past
+        `visibility_timeout_s` before declaring the queue idle so any in-flight
+        claim expires and re-queues instead of causing a false-positive
+        `queue_dropped_item`.
+      - **`auto` (`queue_removal="one_call"`):** `get` / `get_many` removes in
+        one call with `auto_ack=True`, matching one-call queues such as
+        `modal.Queue.get`. A timeout or disconnect after the request may have
+        left the client raises `Ambiguous(..., items=None)` because the server
+        may have removed and permanently discarded up to `max_items` items
+        whose payloads the client never learned; the checker credits up to
+        `max_items` toward its ambiguous-removal budget (the same accounting
+        as for `ModalAdapter`). The budget is not tied to particular items, so
+        it also excuses an acknowledged put lost for any other reason: the
+        summary's queue metrics report `ambig_get_unknown_budget` and
+        `excused_missing` (acknowledged puts never delivered and excused by the
+        budget), and a green row with `excused_missing` above zero is green
+        only up to that many items. `visibility_timeout_s` reports `0.0` in this
+        mode, and `drain()` does not wait out a visibility timeout because
+        auto-acknowledged removals leave no claim to expire.
 - **rvisor-only ports**:
   - `dict_cas` (`VersionedDictPort`, extending `DictPort`):
     `get_versioned(key) -> tuple[bytes, int] | None`,
@@ -54,12 +74,13 @@ runtimes.
 ### Required Labels (`Adapter.labels() -> dict[str, str]`)
 
 Every adapter returns at least `runtime`, `consistency` (`"linearizable"` /
-`"strong"` / `"serializable"` enables per-client monotonic Dict reads,
-observed-ambiguous rollback checks, and `dict_stale_final_read`; `"stale_ok"` /
-`"eventual"` disables them while still checking `dict_phantom_value`),
-and `durability`. Checking a `dict_rw` history that omits the `meta` header or
-`labels.consistency` fails with exit status `2` (bad input) rather than silently
-downgrading consistency checks.
+`"strong"` / `"serializable"` enables linearizable Dict checks for `dict_rw`
+and `dict_hot`; `"stale_ok"` / `"eventual"` disables them while still checking
+`dict_phantom_value`), and `durability`. `RvisorAdapter` also sets
+`queue_removal` (`"claim_ack"` for `queue_ack="explicit"`, `"one_call"` for
+`queue_ack="auto"`). Checking a `dict_rw` or `dict_hot` history that omits the
+`meta` header or `labels.consistency` fails with exit status `2` (bad input)
+rather than silently downgrading consistency checks.
 
 ## Crash-Safe History Format (`data_workloads/history.py`)
 
@@ -109,6 +130,82 @@ no step ever waits on another client.
     ambiguous write when no `ok` write or `get` observed a version). Under
     non-linearizable labels (`stale_ok` / `eventual`), `dict_stale_final_read`
     and `dict_non_monotonic_read` are skipped.
+- **`dict_hot`** (comparable): contending multi-writer/multi-reader hot-key
+  workload over `DictPort` only (`put`, `get`; no versions or CAS). Every client
+  puts to and gets from the same small set of keys `hk:0`..`hk:{hot_keys-1}`
+  (`--hot-keys`, default `1`), writing a run-unique value `"{client_id}:{key}:{kseq}"`
+  padded to `payload_bytes`, followed by a final-read phase (`final_get` on
+  every hot key after all writers stop).
+  - Driver requirements: values written to a given key must be non-empty
+    strings unique across the run (duplicate `put` values on the same key fail
+    with exit status `2`), and `final_read()` must start after every writer has
+    finished its Phase-1 puts and gets.
+  - Invariants (all sound without cross-client clocks):
+    - *Unwritten value (`dict_phantom_value`, every consistency label):* every
+      `ok` `get` or `final_get` returns either `None` (legal under every label
+      when non-linearizable, and under linearizable labels before any client
+      has completed a put or read a non-`None` value on that key) or a value
+      from an `ok` or `ambiguous` `put` to that key (a `rejected` put or a
+      put to another key is a violation).
+    - *Per-client monotonic reads (`dict_non_monotonic_read`, linearizable
+      only):* along each client's own `seq` order on key `k`, once the client
+      has completed an `ok` `put` or observed a non-`None` value on `k`, it may
+      never later read `None`; it may never read one of its own later puts
+      (`put_seq > op_seq`); and once it has seen (or completed) a value `v`
+      from writer `w`, it may never later read an `ok` put from `w` that
+      finished before `v` started (delayed `ambiguous` puts from `w` remain
+      allowed to apply late).
+    - *Acyclic write order (`dict_write_order_cycle`, linearizable only):*
+      the directed write-order graph per key induced by same-writer sequential
+      puts and same-client consecutive observations/writes (for each client's
+      `seq`-ordered ops on `k`: `w`'s `ok` puts in order, `prev_ok -> observed_ambig`,
+      and `last_seen_or_put -> next_seen_or_put`; a `get` adds the edge only
+      when the two values differ, a `put` always, so reading one's own later
+      put also closes a one-node cycle) must be acyclic. Catches cross-client
+      disagreement on the order of concurrent writes (e.g., client A sees
+      `x -> y` while client B sees `y -> x`).
+    - *Final-read agreement and freshness (`dict_final_read_disagreement`,
+      `dict_stale_final_read`, linearizable only):* letting
+      `P1_cert(k)` be the set of values on `k` whose write was `ok` or was
+      observed by a Phase-1 `get`, if `P1_cert(k)` is non-empty no `final_get`
+      may return `None`; all `final_get` values that lie in `P1_cert(k) | {None}`
+      must agree (an `ambiguous` put unobserved during Phase 1 may still commit
+      on the wire between two `final_get`s); and no `final_get` may return a
+      value that has a directed path in the write-order graph to another value
+      already in `P1_cert(k)` (so a final read cannot return a value known to
+      be overwritten before Phase 2, including one superseded in its own
+      writer's sequence).
+    - *What a green `dict_hot` row means, by label:*
+      - Under `stale_ok` / `eventual`, only `dict_phantom_value` runs. A green
+        row says every value read was one written to that key. It says nothing
+        about ordering, freshness, lost acknowledged writes or agreement of the
+        final reads. In a paired table, a green `eventual` row and a green
+        `linearizable` row are not the same claim.
+      - Under `linearizable`, all four rules run, and these still pass:
+        - A cross-client real-time violation that closes no cycle. Timestamps
+          are never compared across clients, so if client A completes
+          `put(k, v1)` then `put(k, v2)` (or client B completes `put(k, v2)`
+          strictly after A's `put(k, v1)` ended) and a client C that has never
+          touched `k` reads `v1` once, nothing is flagged. Seeing it needs one
+          shared monotonic clock (all clients on one host, or a bounded-skew
+          clock recorded in the history) or a causal order recorded by the
+          driver.
+        - An acknowledged `put` that was silently dropped and then overwritten
+          by another client before the dropping client read the key and before
+          the final phase. On a hot key that is the usual case: other writers
+          cover the gap. A dropped write is seen when it is the last write to
+          the key, or when a read follows it closely enough to show an older
+          value.
+        - Among final reads: two `final_get`s that return two different
+          `ambiguous` puts no Phase-1 `get` observed (each may have committed
+          late), and an `ambiguous` put that never became visible.
+      - Measured on the model in `tests/test_dict_hot_and_queue_ack.py`
+        (`DictHotPropertyTests.test_injected_bugs_detected`, fixed seeds, runs
+        in which the fault fired): a value from another key 500 of 500; one
+        stale read 269 of 388; a quarter of reads stale 413 of 465; one dropped
+        acknowledged put 85 of 390; a quarter of acknowledged puts dropped 245
+        of 473. These describe that model's short histories, not a service:
+        longer runs with more readers see more, a write-heavy key sees less.
 - **`queue_mpmc`** (comparable): producers put unique items (`put`/`put_many`);
   consumers remove (`get`/`get_many`) and drain.
   - Invariants: every `ok` put delivered once (unless covered by an ambiguous
