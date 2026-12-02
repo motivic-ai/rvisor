@@ -38,7 +38,10 @@ use rvisor_protocol::{
     ShardId, TenantId, WorkerId,
 };
 
-use crate::backend::{BackendError, JobAndWorkers, embedded_job_and_workers, read_job_and_workers};
+use crate::backend::{
+    BackendError, JobAndWorkers, check_shard, embedded_job_and_workers, read_job_and_workers,
+    read_workers_for_shard,
+};
 
 /// Default maximum pooled idle [`LogClient`] connections per shard replica.
 pub const MAX_POOLED_SHARD_CLIENTS: usize = 32;
@@ -1193,7 +1196,19 @@ impl ShardHandle {
         }
     }
 
-    fn list_workers(&self) -> Result<Vec<WorkerSummary>, BackendError> {
+    fn list_workers(&self, shard_id: ShardId) -> Result<Vec<WorkerSummary>, BackendError> {
+        match &self.client {
+            ShardClientKind::Remote(r) => {
+                r.execute_with_failover(|c| read_workers_for_shard(c, shard_id))
+            }
+            ShardClientKind::Embedded(s) => {
+                check_shard(s.ping().0, shard_id).map_err(|e| BackendError::new(e.to_string()))?;
+                Ok(s.list_workers())
+            }
+        }
+    }
+
+    fn all_workers(&self) -> Result<Vec<WorkerSummary>, BackendError> {
         match &self.client {
             ShardClientKind::Remote(r) => r.execute_with_failover(LogClient::list_workers),
             ShardClientKind::Embedded(s) => Ok(s.list_workers()),
@@ -1577,7 +1592,7 @@ impl MultiShardBackend {
             .shards
             .get(&shard_id)
             .ok_or_else(|| BackendError::new(format!("unknown shard {shard_id}")))?;
-        handle.list_workers()
+        handle.list_workers(shard_id)
     }
 
     /// Aggregate and deduplicate workers across all configured shards, preferring the
@@ -1585,7 +1600,7 @@ impl MultiShardBackend {
     pub fn list_workers(&self) -> Result<Vec<WorkerSummary>, BackendError> {
         let mut by_id: BTreeMap<WorkerId, WorkerSummary> = BTreeMap::new();
         for handle in self.shards.values() {
-            for w in handle.list_workers()? {
+            for w in handle.all_workers()? {
                 match by_id.get(&w.worker_id) {
                     Some(existing) if existing.lease_term > w.lease_term => {}
                     _ => {

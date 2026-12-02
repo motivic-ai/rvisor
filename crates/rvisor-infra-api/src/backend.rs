@@ -175,11 +175,22 @@ fn is_retryable_stale_rpc(err: &RpcError) -> bool {
 
 pub(crate) type JobAndWorkers = (JobQueryStatus, Vec<WorkerSummary>);
 
-fn wrong_shard(serving: ShardId, job_id: JobId) -> String {
-    format!(
-        "log serves shard {serving}, not shard {} of job {job_id}",
-        job_id.shard
-    )
+pub(crate) fn check_shard(serving: ShardId, expected: ShardId) -> io::Result<()> {
+    if serving == expected {
+        return Ok(());
+    }
+    Err(io::Error::new(
+        ErrorKind::InvalidData,
+        format!("log serves shard {serving}, not shard {expected}"),
+    ))
+}
+
+pub(crate) fn read_workers_for_shard(
+    c: &mut LogClient,
+    shard_id: ShardId,
+) -> Result<Vec<WorkerSummary>, RpcError> {
+    check_shard(c.ping()?.0, shard_id)?;
+    c.list_workers()
 }
 
 /// Both reads on one connection, once the log on it is known to serve the job's shard: a log
@@ -189,13 +200,7 @@ pub(crate) fn read_job_and_workers(
     c: &mut LogClient,
     job_id: JobId,
 ) -> Result<JobAndWorkers, RpcError> {
-    let (serving, _, _) = c.ping()?;
-    if serving != job_id.shard {
-        return Err(RpcError::Io(io::Error::new(
-            ErrorKind::InvalidData,
-            wrong_shard(serving, job_id),
-        )));
-    }
+    check_shard(c.ping()?.0, job_id.shard)?;
     let status = c.query_job(job_id)?;
     let workers = match status.placement {
         Some(_) => c.list_workers()?,
@@ -208,10 +213,7 @@ pub(crate) fn embedded_job_and_workers(
     log: &SharedShardLog,
     job_id: JobId,
 ) -> Result<JobAndWorkers, BackendError> {
-    let serving = log.ping().0;
-    if serving != job_id.shard {
-        return Err(BackendError::new(wrong_shard(serving, job_id)));
-    }
+    check_shard(log.ping().0, job_id.shard).map_err(|e| BackendError::new(e.to_string()))?;
     let status = log.query_job(job_id);
     let workers = match status.placement {
         Some(_) => log.list_workers(),
@@ -505,8 +507,12 @@ impl LogBackend {
         shard_id: ShardId,
     ) -> Result<Vec<WorkerSummary>, BackendError> {
         match &self.inner {
-            LogBackendInner::Remote(pool) => pool.execute(LogClient::list_workers),
-            LogBackendInner::Embedded(shared) => Ok(shared.list_workers()),
+            LogBackendInner::Remote(pool) => pool.execute(|c| read_workers_for_shard(c, shard_id)),
+            LogBackendInner::Embedded(shared) => {
+                check_shard(shared.ping().0, shard_id)
+                    .map_err(|e| BackendError::new(e.to_string()))?;
+                Ok(shared.list_workers())
+            }
             LogBackendInner::Multi(ms) => ms.list_workers_for_shard(shard_id),
         }
     }
@@ -545,6 +551,19 @@ fn is_ready_wait_terminal(st: &JobReadyStatus) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn embedded_worker_listing_rejects_another_shard() {
+        let log = SharedShardLog::new(rvisor_infra_log::ShardLog::in_memory(3, LeaderTerm(1)));
+        for config in [
+            ApiBackend::EmbeddedLog(log.clone()),
+            ApiBackend::EmbeddedMultiShard(vec![(2, log.clone())]),
+        ] {
+            let backend = LogBackend::from_config(config, Duration::from_secs(1)).unwrap();
+            let err = backend.list_workers_for_shard(2).unwrap_err();
+            assert_eq!(err.message, "log serves shard 3, not shard 2");
+        }
+    }
 
     /// Each write the backend wraps reaches the timer under its own name. The timer here reports
     /// every call that takes any time at all, and a call is repeated until its line shows.
