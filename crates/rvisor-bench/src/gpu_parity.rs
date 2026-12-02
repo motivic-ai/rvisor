@@ -1216,10 +1216,14 @@ fn record_tree(root: u32, tree: &mut FaultTree) -> Result<(), String> {
         }
         tree.insert(pid, (start, fd));
     }
+    Ok(())
+}
+
+fn check_running(root: u32, tree: &FaultTree) -> Result<(), String> {
     match tree.get(&root) {
         Some((_, fd)) if !pidfd_exited(fd, Instant::now())? => Ok(()),
         _ => Err(format!(
-            "destination warden {root} had exited before the fault"
+            "destination warden {root} was not seen running just before the fault"
         )),
     }
 }
@@ -1997,6 +2001,7 @@ fn fault_restore_warden(
             thread::sleep(after);
             let recorded = record_tree(dest, &mut tree);
             let read_bytes = tree_sum(dest, "io", "read_bytes:");
+            let recorded = recorded.and_then(|()| check_running(dest, &tree));
             let injected = Instant::now();
             let injection = match fault {
                 RestoreFault::StallBroker => signal(broker_pid, "-STOP"),
@@ -2062,14 +2067,9 @@ fn fault_restore_warden(
         }
     });
     let survivors = check_survivors(tree);
-    let reaped = if broker.kill_and_wait_for(REAP_TIMEOUT) {
-        Ok(())
-    } else {
-        Err(format!(
-            "the broker was not reaped within {}s of SIGKILL",
-            REAP_TIMEOUT.as_secs()
-        ))
-    };
+    let reaped = broker
+        .kill_and_wait_for(REAP_TIMEOUT)
+        .map_err(|e| format!("broker {e}"));
     let memory = check_device_memory(row, ctx.gpu_uuid, before);
     if let Some(ms) = session.helper_failed_ms() {
         row.set("fault_helper_failed_ms", ms);
@@ -2718,12 +2718,15 @@ mod tests {
         let pid = child.inner_mut().id();
         let mut tree = FaultTree::new();
         assert_eq!(record_tree(pid, &mut tree), Ok(()));
+        assert_eq!(check_running(pid, &tree), Ok(()));
         child.inner_mut().kill().expect("kill sleep");
         let deadline = Instant::now() + Duration::from_secs(5);
         assert_eq!(pidfd_exited(&tree[&pid].1, deadline), Ok(true));
-        let error = record_tree(pid, &mut FaultTree::new()).unwrap_err();
-        assert!(error.contains("had exited before the fault"), "{error}");
-        assert!(child.kill_and_wait_for(Duration::from_secs(5)));
+        let error = check_running(pid, &tree).unwrap_err();
+        assert!(error.contains("was not seen running"), "{error}");
+        assert!(check_running(pid, &FaultTree::new()).is_err());
+        assert_eq!(child.kill_and_wait_for(Duration::from_secs(5)), Ok(()));
+        assert_eq!(child.kill_and_wait_for(Duration::from_secs(5)), Ok(()));
     }
 
     #[test]

@@ -2412,13 +2412,9 @@ impl ControlWardenSession {
             }
             thread::sleep(Duration::from_millis(10));
         };
-        if self.child.kill_and_wait_for(REAP_TIMEOUT) {
-            Err(error)
-        } else {
-            Err(format!(
-                "{error}; not reaped within {}s of SIGKILL",
-                REAP_TIMEOUT.as_secs()
-            ))
+        match self.child.kill_and_wait_for(REAP_TIMEOUT) {
+            Ok(()) => Err(error),
+            Err(e) => Err(format!("{error}; warden {e}")),
         }
     }
 
