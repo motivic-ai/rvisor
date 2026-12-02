@@ -162,7 +162,9 @@ class ExpectationTests(unittest.TestCase):
         self.assertEqual(expected["/nested/d00/link"],
                          {"kind": "symlink", "target": "f0000000", "resolves_to": self.manifest["first"]["sha256"]})
         self.assertEqual(workload.same_inode(self.manifest), [("/nested/d00/f0000000", "/links/h0000000")])
-        for target, leads_to in (("../../links/h0000000", self.manifest["first"]), ("nowhere", None), ("/etc/hostname", None)):
+        first = self.manifest["first"]
+        for target, leads_to in (("../../links/h0000000", first), ("/nested/d00/f0000000", first), ("/links/../links/h0000000", first),
+                                 ("nowhere", None), ("../../../nested/d00/f0000000", None), ("/etc/hostname", None)):
             elsewhere = self.manifest | {"symlink": {"path": "nested/d00/link", "target": target}}
             self.assertIs(workload.symlink_leads_to(elsewhere), leads_to, target)
         self.assertEqual(workload.expected_from_manifest(elsewhere)["/nested/d00/link"], {"kind": "symlink", "target": "/etc/hostname"})
@@ -209,8 +211,11 @@ class ExpectationTests(unittest.TestCase):
 
 
 def _fake_rvisor(tar_path: Path, work: Path, *, shared_clone: bool = False, read_only: bool = False,
-                 extra_api: bool = False, split_links: bool | str = False, blind_links: bool = False):
-    """A stand-in SDK: a sandbox is a directory, exec runs the probe on it, a snapshot is a copy."""
+                 extra_api: bool = False, split_links: bool | str = False, blind_links: bool = False, copy_up: str = ""):
+    """A stand-in SDK: a sandbox is a directory, exec runs the probe on it, a snapshot is a copy.
+
+    `copy_up` is the first letter of a mutation's tag: after that mutation the two names its hardlink
+    step made are two inodes, and each still reports two links."""
     counter = iter(range(1_000_000))
     state = {"sandboxes": [], "deleted": [], "closed": False}
 
@@ -250,6 +255,13 @@ def _fake_rvisor(tar_path: Path, work: Path, *, shared_clone: bool = False, read
                 return Result(subprocess.CompletedProcess(argv, 3, "write_check=create_failed\n", "Read-only file system\n"))
             env = dict(os.environ, PROBE_ROOT=str(self.root))
             proc = subprocess.run(["sh", "-c", *argv[3:]], env=env, capture_output=True, text=True, timeout=timeout)
+            if copy_up and argv[5] == "mutate" and argv[6].startswith(copy_up) and proc.returncode == 0:
+                name = self.root / argv[11].lstrip("/")
+                link = name.with_name(name.name + ".link")
+                link.unlink()
+                subprocess.run(["cp", "-a", str(name), str(link)], check=True)
+                for path in (name, link):
+                    os.link(path, self.root / f".spare-{next(counter)}")
             if blind_links and argv[5] == "state":
                 # The link keeps its text and nothing can be read through it.
                 proc.stdout = "".join(line.rpartition("\t")[0] + "\t-\n" if line.startswith("L\t") else line
@@ -369,8 +381,33 @@ class LifecycleTests(unittest.TestCase):
         rc, rows, _ = self.run_workload(split_links=True)
         self.assertEqual(rc, 1)
         row = next(r for r in rows if r.get("check") == "clone_has_parent_tree")
-        self.assertEqual(row["ok"], False)
+        # Four names with one link where two were expected, and two pairs that are not one inode.
+        self.assertEqual((row["ok"], row["mismatches"]), (False, 6))
         self.assertIn("/nested/d00/f0000000 and /links/h0000000: not one inode", row["first"])
+
+    def failed_checks(self, rows: list[dict]) -> dict[tuple[str, str], list[str]]:
+        return {(r["check"], r["who"]): r["first"] for r in rows if r["kind"] == "check" and r["ok"] is False}
+
+    def test_a_copy_up_that_breaks_the_parents_new_hard_link_fails_wherever_that_tree_is_checked(self) -> None:
+        rc, rows, _ = self.run_workload(copy_up="p")
+        self.assertEqual(rc, 1)
+        failed = self.failed_checks(rows)
+        self.assertEqual(set(failed), {
+            ("parent_has_its_changes", "parent"), ("clone_has_parent_tree", "clone_a"), ("clone_has_parent_tree", "clone_b"),
+            ("unchanged_by_sibling_writes", "parent"), ("unchanged_by_sibling_writes", "clone_b"),
+            ("stop_restore_has_parent_tree", "from_stop"),
+        })
+        # Both names still report two links, so the inode is the only thing that tells.
+        (only,) = {tuple(first) for first in failed.values()}
+        self.assertRegex(only[0], r"^(/\S+) and \1\.link: not one inode$")
+        self.assertEqual(len(only), 1)
+
+    def test_a_copy_up_that_breaks_a_clones_new_hard_link_fails_in_that_clone_only(self) -> None:
+        rc, rows, _ = self.run_workload(copy_up="a")
+        self.assertEqual(rc, 1)
+        ((where, first),) = self.failed_checks(rows).items()
+        self.assertEqual((where, len(first)), (("clone_a_has_its_changes", "clone_a"), 1))
+        self.assertRegex(first[0], r"^(/\S+) and \1\.link: not one inode$")
 
     def test_a_stop_restore_whose_hard_links_became_copies_fails(self) -> None:
         rc, rows, _ = self.run_workload(split_links="stop")
