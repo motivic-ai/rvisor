@@ -169,6 +169,22 @@ pub const METRICS: &[(&str, bool, &str)] = &[
         "bytes those read calls returned (/proc/<pid>/io rchar)",
     ),
     (
+        "backing_page_in_calls",
+        false,
+        "the warden's lazy backings during the helper's resume: page-in calls (its own counters, from its stderr line)",
+    ),
+    (
+        "backing_pages_faulted",
+        false,
+        "the same: pages those calls installed",
+    ),
+    ("backing_blob_reads", false, "the same: reads of the store"),
+    (
+        "backing_read_bytes",
+        false,
+        "the same: bytes those reads returned",
+    ),
+    (
         "cache_dropped_bytes",
         false,
         "bytes of the snapshot files whose page cache was dropped before each restore (everything written to the store since the image import; the guest image stays cached in every column)",
@@ -1153,6 +1169,20 @@ struct Restored {
 /// request is taken before the broker and the warden are started, as a `runsc restore` cannot
 /// leave its own start out. The destination's first launch has to be after `floor_seq`. With
 /// `row`, the attribution of this restore goes into it.
+/// Metrics taken from the warden's line about its lazy backings, and the field of each.
+const BACKING_COUNTERS: &[(&str, &str)] = &[
+    ("backing_page_in_calls", "page_in_calls"),
+    ("backing_pages_faulted", "pages_faulted"),
+    ("backing_blob_reads", "blob_reads"),
+    ("backing_read_bytes", "bytes_read"),
+];
+
+fn backing_counter(line: &str, key: &str) -> Option<f64> {
+    line.split_whitespace()
+        .find_map(|field| field.strip_prefix(key)?.strip_prefix('='))
+        .and_then(|v| v.parse().ok())
+}
+
 fn restore_warden(
     ctx: &WardenCtx<'_>,
     tmp: &Path,
@@ -1193,10 +1223,16 @@ fn restore_warden(
     let ready_ms = t0.elapsed().as_secs_f64() * 1000.0;
     let message_to_ready_ms = sent.elapsed().as_secs_f64() * 1000.0;
     let helper_ms = session.wait_helper_resume_ms(Duration::from_secs(2))?;
+    let backing = session.resume_read_line(Duration::from_millis(500));
     let (first_op, verified) = wait_destination(&log, floor_seq)?;
     if let Some(row) = row {
         row.set("restore_message_to_ready_ms", message_to_ready_ms);
         row.set("helper_resume_ms", helper_ms);
+        for &(metric, key) in BACKING_COUNTERS {
+            if let Some(v) = backing_counter(&backing, key) {
+                row.set(metric, v);
+            }
+        }
         let dest = session.pid();
         if let Some(b) = tree_peak_rss_bytes(dest) {
             row.set("restore_peak_rss_bytes", b);
@@ -2021,6 +2057,26 @@ mod tests {
         assert_eq!(bytes, 16);
         let (again, _) = fsync_new_files(tmp.path(), &list_files(tmp.path()).unwrap()).unwrap();
         assert!(again.is_empty());
+    }
+
+    #[test]
+    fn backing_counters_come_from_the_wardens_line_by_exact_field_name() {
+        let line = "backend=Auto page_in_calls=342059 pages_faulted=14513055 blob_reads=231014 bytes_read=59445473280 zero_faults=111045 warm_cache_hits=0";
+        let got: Vec<Option<f64>> = BACKING_COUNTERS
+            .iter()
+            .map(|(_, key)| backing_counter(line, key))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                Some(342059.0),
+                Some(14513055.0),
+                Some(231014.0),
+                Some(59445473280.0)
+            ]
+        );
+        assert_eq!(backing_counter(line, "reads"), None);
+        assert_eq!(backing_counter("", "blob_reads"), None);
     }
 
     #[test]
