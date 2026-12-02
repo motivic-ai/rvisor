@@ -3716,29 +3716,30 @@ impl DataService {
             shared_outputs.lock().unwrap_or_else(|e| e.into_inner())[slot_idx] = Some(outcome);
         };
         for (slot_idx, frame) in frames.drain(..).enumerate() {
-            let prepared = self.prepare_burst_frame(caller, slot_idx, frame);
-            if pending_run.first().is_some_and(|first| match &prepared {
-                BurstPrepareResult::Pipelineable(item) => {
-                    first.entry.meta.object_id != item.entry.meta.object_id
-                }
-                BurstPrepareResult::FallbackSync(_) => true,
-                BurstPrepareResult::ImmediateErr(..) => false,
-            }) {
+            let mut flush = |run| {
                 self.enqueue_same_object_burst_run(
-                    std::mem::take(&mut pending_run),
+                    run,
                     &shared_outputs,
                     &mut pending_drains,
                     &mut max_sync_tok,
                     &mut dispatch_sync,
                 );
+            };
+            // A slow run finishes synchronously, before the next object's catalog lookup.
+            if let Some(first) = pending_run.first()
+                && let Some(id) = frame.payload.first_chunk()
+                && first.entry.meta.object_id != u64::from_le_bytes(*id)
+            {
+                flush(std::mem::take(&mut pending_run));
             }
-            match prepared {
+            match self.prepare_burst_frame(caller, slot_idx, frame) {
                 BurstPrepareResult::Pipelineable(item) => pending_run.push(item),
                 BurstPrepareResult::ImmediateErr(_hdr, err) => {
                     shared_outputs.lock().unwrap_or_else(|e| e.into_inner())[slot_idx] =
                         Some(Err(err));
                 }
                 BurstPrepareResult::FallbackSync(frame) => {
+                    flush(std::mem::take(&mut pending_run));
                     self.commit_burst_drains(
                         &mut pending_drains,
                         &mut max_sync_tok,
