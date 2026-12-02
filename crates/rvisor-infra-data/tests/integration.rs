@@ -2556,7 +2556,10 @@ fn m2_remote_region_pool_no_non_idempotent_retry_and_concurrent_pooling() {
     let err = pool
         .forward_raw("mock", Opcode::CounterAdd, 0, add_w.as_slice())
         .unwrap_err();
-    assert!(matches!(err, DataError::Io(_)));
+    assert!(
+        matches!(err, DataError::Timeout(_)),
+        "a write dropped after it was sent has an unknown outcome, got {err:?}"
+    );
     assert_eq!(
         received_non_idemp.load(Ordering::SeqCst),
         1,
@@ -8248,4 +8251,30 @@ fn page_reads_may_be_slow_and_are_not_run_inline() {
     assert!(svc.may_block_or_slow_op(Opcode::DictScan, 0, &payload));
     assert!(!svc.may_block_or_slow_op(Opcode::QueueStats, 0, &payload));
     assert!(!svc.may_block_or_slow_op(Opcode::DictLen, 0, &payload));
+}
+
+#[test]
+fn durable_write_timers_count_only_when_asked_for() {
+    for timed in [false, true] {
+        let svc = Arc::new(
+            DataService::open(
+                DataServiceConfig {
+                    time_durable_writes: timed,
+                    ..DataServiceConfig::default()
+                },
+                Arc::new(LocalWalDataLog::in_memory()),
+                Arc::new(MemoryStore::new()),
+                Arc::new(SystemClock::new()),
+            )
+            .unwrap(),
+        );
+        let (server, mut client) = serve_and_connect(Arc::clone(&svc));
+        let mut req = CreateOrOpenReq::named(ObjectKind::Queue, "ns", "q");
+        req.durable_default = true;
+        let queue = client.create_or_open(&req).unwrap().object_id;
+        client.queue_put_batch(queue, &[b"a"], true).unwrap();
+        let t = svc.durable_timing();
+        assert_eq!((t.gate_waits > 0, t.commits > 0), (timed, timed), "{t:?}");
+        server.shutdown();
+    }
 }

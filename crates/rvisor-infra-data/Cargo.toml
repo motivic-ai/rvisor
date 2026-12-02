@@ -82,3 +82,7 @@ harness = false
 [[bench]]
 name = "reaper"
 harness = false
+
+[[bench]]
+name = "shared_object"
+harness = false

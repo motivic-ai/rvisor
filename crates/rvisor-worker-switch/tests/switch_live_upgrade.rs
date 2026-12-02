@@ -27,7 +27,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use rvisor_kernel_net::abi::{AF_INET6, Errno};
-use rvisor_kernel_net::addr::SandboxId;
+use rvisor_kernel_net::addr::JobId as NetJobId;
 use rvisor_kernel_net::stack::NetStack;
 use rvisor_kernel_net::tcp::{SocketAddr as NetSocketAddr, TcpSocketId, TcpState};
 use rvisor_kernel_net::tls::{
@@ -354,11 +354,11 @@ fn standby_switch_abort_leaves_active_switch_and_live_tcp_untouched() {
         })
         .unwrap();
 
-    let stack_a = Arc::new(NetStack::new_default(SandboxId::new(
+    let stack_a = Arc::new(NetStack::new_default(NetJobId::new(
         job_a.shard,
         job_a.sequence,
     )));
-    let stack_b = Arc::new(NetStack::new_default(SandboxId::new(
+    let stack_b = Arc::new(NetStack::new_default(NetJobId::new(
         job_b.shard,
         job_b.sequence,
     )));
@@ -557,11 +557,11 @@ fn live_switch_self_upgrade_preserves_active_tcp_and_learned_policy_with_zero_re
         .unwrap();
 
     // Start real NetStack + WardenShmNicPump for sandboxes A and B.
-    let stack_a = Arc::new(NetStack::new_default(SandboxId::new(
+    let stack_a = Arc::new(NetStack::new_default(NetJobId::new(
         job_a.shard,
         job_a.sequence,
     )));
-    let stack_b = Arc::new(NetStack::new_default(SandboxId::new(
+    let stack_b = Arc::new(NetStack::new_default(NetJobId::new(
         job_b.shard,
         job_b.sequence,
     )));
@@ -863,11 +863,11 @@ fn warden_standby_commit_and_abort_preserves_live_tls13_record_numbers() {
         })
         .unwrap();
 
-    let client_stack = Arc::new(NetStack::new_default(SandboxId::new(
+    let client_stack = Arc::new(NetStack::new_default(NetJobId::new(
         client_job.shard,
         client_job.sequence,
     )));
-    let server_stack = Arc::new(NetStack::new_default(SandboxId::new(
+    let server_stack = Arc::new(NetStack::new_default(NetJobId::new(
         server_job.shard,
         server_job.sequence,
     )));

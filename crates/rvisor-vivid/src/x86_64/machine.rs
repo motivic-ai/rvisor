@@ -16,7 +16,9 @@ use crate::output::lock_unpoison;
 use crate::x86_64::boot::{BootConfig, MAX_VCPUS, virtio_mmio_cmdline, write_boot_data};
 use crate::x86_64::layout::{KERNEL_MIN_ADDR, VIRTIO_MMIO_SIZE, ram_regions, virtio_mmio_addr};
 
-pub use crate::machine::{ConsoleConfig, ExitCounters, FatalExit, MachineConfig, MachineExit};
+pub use crate::machine::{
+    AgentChannelConfig, ConsoleConfig, ExitCounters, FatalExit, MachineConfig, MachineExit,
+};
 pub use crate::output::{ConsoleOutput, DEFAULT_OUTPUT_CAPACITY};
 
 /// A validated, loaded x86-64 Vivid machine whose vCPUs have not yet been started.
@@ -282,6 +284,7 @@ mod tests {
                 },
                 root_disk: None,
                 output_capacity: 0,
+                agent_channel: None,
             },
             &mut Cursor::new(Vec::<u8>::new()),
         );
@@ -299,6 +302,7 @@ mod tests {
                 },
                 root_disk: None,
                 output_capacity: 0,
+                agent_channel: None,
             },
             &mut Cursor::new(Vec::<u8>::new()),
         );
@@ -317,6 +321,7 @@ mod tests {
                     },
                     root_disk: None,
                     output_capacity: 0,
+                    agent_channel: None,
                 },
                 &mut Cursor::new(Vec::<u8>::new()),
             )

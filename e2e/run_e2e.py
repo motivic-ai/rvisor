@@ -1313,17 +1313,18 @@ def run_m2_tier(*, strict: bool, ubuntu: bool = False) -> list[CaseResult]:
     return results
 
 
-def run_m3_tier(*, strict: bool) -> list[CaseResult]:
+def run_m3_tier(*, strict: bool, guest: rvisor.Image | None = None) -> list[CaseResult]:
     results: list[CaseResult] = []
+    wait_ready = True if guest is not None else None
 
     def case_snapshot_and_create_from_snapshot() -> str:
-        with rvisor.Sandbox() as sb:
+        with rvisor.Sandbox(image=guest, wait_ready=wait_ready) as sb:
             snap = sb.snapshot(mode=rvisor.SnapshotMode.FORK)
             if not snap.snapshot_id or not snap.manifest_digest:
                 raise AssertionError(f"invalid snapshot: {snap}")
             if snap.captured_parts is None:
                 raise AssertionError(f"snapshot missing captured_parts: {snap}")
-            with rvisor.Sandbox(image=snap) as clone:
+            with rvisor.Sandbox(image=snap, wait_ready=wait_ready) as clone:
                 if clone.id == sb.id:
                     raise AssertionError(f"clone returned identical job_id: {clone.id}")
                 return (
@@ -1332,7 +1333,7 @@ def run_m3_tier(*, strict: bool) -> list[CaseResult]:
                 )
 
     def case_fork_sandbox() -> str:
-        with rvisor.Sandbox() as parent:
+        with rvisor.Sandbox(image=guest, wait_ready=wait_ready) as parent:
             child = parent.fork(tier=rvisor.JobTier.SPOT)
             try:
                 if child.id == parent.id:
@@ -1342,7 +1343,7 @@ def run_m3_tier(*, strict: bool) -> list[CaseResult]:
                 child.terminate()
 
     def case_stop_snapshot_and_resume() -> str:
-        sb = rvisor.Sandbox()
+        sb = rvisor.Sandbox(image=guest, wait_ready=wait_ready)
         resumed: rvisor.Sandbox | None = None
         try:
             snap = sb.pause()
@@ -1377,7 +1378,7 @@ def run_m3_tier(*, strict: bool) -> list[CaseResult]:
                     pass
 
     def case_delete_snapshot_lifecycle() -> str:
-        with rvisor.Sandbox() as sb:
+        with rvisor.Sandbox(image=guest, wait_ready=wait_ready) as sb:
             snap = sb.snapshot(mode=rvisor.SnapshotMode.FORK)
             with rvisor.Client.from_env() as client:
                 deleted = client.delete_snapshot(snap.manifest_digest)
@@ -4051,7 +4052,7 @@ def main(argv: list[str] | None = None) -> int:
             )
             all_results.extend(run_m2_tier(strict=args.strict, ubuntu=ubuntu))
         if "m3" in tiers:
-            all_results.extend(run_m3_tier(strict=args.strict))
+            all_results.extend(run_m3_tier(strict=args.strict, guest=guest))
         if "m5" in tiers:
             all_results.extend(run_m5_tier(strict=args.strict))
         if "net" in tiers:

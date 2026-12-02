@@ -530,11 +530,9 @@ impl SharedMockVolumeServer {
                         children: BTreeMap::new(),
                     },
                 );
-                st.inodes
-                    .get_mut(&parent)
-                    .unwrap()
-                    .children
-                    .insert(name, ino);
+                let p = st.inodes.get_mut(&parent).unwrap();
+                p.children.insert(name, ino);
+                p.attr.mtime_unix_ms = now;
                 Ok(VolumeResponse::Attr { attr })
             }
 
@@ -581,6 +579,7 @@ impl SharedMockVolumeServer {
                 let p = st.inodes.get_mut(&parent).unwrap();
                 p.children.insert(name, ino);
                 p.attr.nlink += 1;
+                p.attr.mtime_unix_ms = now;
                 Ok(VolumeResponse::Attr { attr })
             }
 
@@ -610,11 +609,13 @@ impl SharedMockVolumeServer {
                 } else if child.attr.kind == FileKind::Directory {
                     return Err(VolumeClientError::IsDir(child_ino));
                 }
-                st.inodes.get_mut(&parent).unwrap().children.remove(&name);
+                let now = st.next_time_ms();
+                let p = st.inodes.get_mut(&parent).unwrap();
+                p.children.remove(&name);
                 if is_dir {
-                    let p = st.inodes.get_mut(&parent).unwrap();
                     p.attr.nlink = p.attr.nlink.saturating_sub(1);
                 }
+                p.attr.mtime_unix_ms = now;
                 st.inodes.remove(&child_ino);
                 st.file_leases.remove(&child_ino);
                 Ok(VolumeResponse::Unit)
@@ -648,22 +649,27 @@ impl SharedMockVolumeServer {
                 {
                     return Err(VolumeClientError::NotEmpty(r_ino));
                 }
-                st.inodes
-                    .get_mut(&old_parent)
-                    .unwrap()
-                    .children
-                    .remove(&old_name);
+                let now = st.next_time_ms();
+                let moves_dir = old_parent != new_parent
+                    && st.inodes[&src_ino].attr.kind == FileKind::Directory;
+                let op = st.inodes.get_mut(&old_parent).unwrap();
+                op.children.remove(&old_name);
+                if moves_dir {
+                    op.attr.nlink = op.attr.nlink.saturating_sub(1);
+                }
+                op.attr.mtime_unix_ms = now;
                 if let Some(r_ino) = replaced
                     && r_ino != src_ino
                 {
                     st.inodes.remove(&r_ino);
                     st.file_leases.remove(&r_ino);
                 }
-                st.inodes
-                    .get_mut(&new_parent)
-                    .unwrap()
-                    .children
-                    .insert(new_name, src_ino);
+                let np = st.inodes.get_mut(&new_parent).unwrap();
+                np.children.insert(new_name, src_ino);
+                if moves_dir && replaced.is_none() {
+                    np.attr.nlink += 1;
+                }
+                np.attr.mtime_unix_ms = now;
                 let src = st.inodes.get_mut(&src_ino).unwrap();
                 src.attr.parent = new_parent;
                 Ok(VolumeResponse::Attr {
@@ -3538,6 +3544,208 @@ fn local_symlinks_lifecycle_without_spurious_volume_rpcs() {
     assert!(handle.take_last_error().is_none());
 }
 
+#[test]
+fn local_symlink_survives_the_mounts_own_changes_in_its_directory() {
+    let server = SharedMockVolumeServer::new(1652);
+    let blobs = MockBlobStore::new();
+    let sb = SandboxVfs::new();
+    let _handle = sb.mount_volume(b"/vol", &server, &blobs, 1652, JobId::new(16, 53));
+
+    sb.vfs.mkdir(&sb.thread, sb.ctx, b"/vol/d", 0o755).unwrap();
+    sb.vfs
+        .symlink(&sb.thread, sb.ctx, b"target.txt", b"/vol/d/sym")
+        .unwrap();
+    let sym_is_there = |after: &str| {
+        assert_eq!(
+            sb.vfs
+                .readlink(&sb.thread, sb.ctx, b"/vol/d/sym")
+                .unwrap_or_else(|e| panic!("local symlink lost after {after}: {e:?}")),
+            b"target.txt"
+        );
+    };
+
+    // Each of these changes the directory's link count or mtime at the service.
+    sb.vfs
+        .mkdir(&sb.thread, sb.ctx, b"/vol/d/x", 0o755)
+        .unwrap();
+    sym_is_there("mkdir");
+
+    let fd = sb
+        .vfs
+        .open(
+            &sb.thread,
+            sb.ctx,
+            &sb.fds,
+            b"/vol/d/f",
+            OpenFlags::CREAT | OpenFlags::RDWR,
+            0o644,
+        )
+        .unwrap();
+    sym_is_there("create");
+    sb.vfs.write(&sb.thread, &sb.fds, fd, b"data").unwrap();
+    sb.vfs.close(&sb.thread, &sb.fds, fd).unwrap();
+    sym_is_there("write and close");
+
+    sb.vfs
+        .rename(&sb.thread, sb.ctx, b"/vol/d/f", b"/vol/d/g", 0)
+        .unwrap();
+    sym_is_there("rename");
+    sb.vfs.unlink(&sb.thread, sb.ctx, b"/vol/d/g").unwrap();
+    sym_is_there("unlink");
+    sb.vfs.rmdir(&sb.thread, sb.ctx, b"/vol/d/x").unwrap();
+    sym_is_there("rmdir");
+}
+
+#[test]
+fn working_directory_survives_changes_under_it_by_this_mount_and_another() {
+    let server = SharedMockVolumeServer::new(1654);
+    let blobs = MockBlobStore::new();
+    let sb = SandboxVfs::new();
+    let _handle = sb.mount_volume(b"/vol", &server, &blobs, 1654, JobId::new(16, 56));
+    let other = SharedVolumeMount::mount(
+        MountConfig::new(1654, JobId::new(16, 57), PlacementEpoch(1)),
+        MockTransport {
+            server: Arc::clone(&server),
+        },
+        Arc::clone(&blobs),
+        Arc::clone(&blobs),
+    )
+    .unwrap();
+    let lstat = |path: &[u8]| sb.vfs.lstat(&sb.thread, sb.ctx, path);
+    let mkdir = |path: &[u8]| sb.vfs.mkdir(&sb.thread, sb.ctx, path, 0o755);
+    // `stat` of the directory by path shows the link count and mtime the service has.
+    let stat_is_the_services = |path: &[u8], name: &str, nlink: u32| {
+        let stat = lstat(path).unwrap();
+        let attr = other.lookup(ROOT_INODE, name).unwrap();
+        assert_eq!(attr.nlink, nlink, "{name} at the service");
+        assert_eq!(
+            (stat.nlink, stat.mtime_ns),
+            (attr.nlink, attr.mtime_unix_ms * 1_000_000),
+            "stat of {name}"
+        );
+    };
+
+    // The mount's own change, then a walk through the directory by its absolute path.
+    mkdir(b"/vol/d").unwrap();
+    sb.vfs.chdir(&sb.thread, sb.ctx, b"/vol/d").unwrap();
+    mkdir(b"x").unwrap();
+    lstat(b"/vol/d/x").unwrap();
+    lstat(b"x").expect("working directory lost after the mount's own mkdir");
+    mkdir(b"y").expect("working directory lost after the mount's own mkdir");
+    stat_is_the_services(b"/vol/d", "d", 4);
+
+    // Another mount's change, with entries cached under the directory.
+    let d = other.lookup(ROOT_INODE, "d").unwrap();
+    other.mkdir(d.inode, "remote", 0o755, 0, 0).unwrap();
+    stat_is_the_services(b"/vol/d", "d", 5);
+    lstat(b"remote").expect("working directory lost after another mount's mkdir");
+    mkdir(b"z").expect("working directory lost after another mount's mkdir");
+    stat_is_the_services(b"/vol/d", "d", 6);
+
+    // The same with nothing cached under the directory.
+    mkdir(b"/vol/e").unwrap();
+    sb.vfs.chdir(&sb.thread, sb.ctx, b"/vol/e").unwrap();
+    let e = other.lookup(ROOT_INODE, "e").unwrap();
+    other.mkdir(e.inode, "remote", 0o755, 0, 0).unwrap();
+    stat_is_the_services(b"/vol/e", "e", 3);
+    lstat(b"remote").expect("working directory with nothing cached lost");
+    mkdir(b"z").expect("working directory with nothing cached lost");
+    stat_is_the_services(b"/vol/e", "e", 4);
+}
+
+#[test]
+fn directory_takes_another_mounts_chmod_in_place_and_is_replaced_when_its_name_is_another_inode() {
+    let server = SharedMockVolumeServer::new(1653);
+    let blobs = MockBlobStore::new();
+    let sb = SandboxVfs::new();
+    let _handle = sb.mount_volume(b"/vol", &server, &blobs, 1653, JobId::new(16, 54));
+    let other = SharedVolumeMount::mount(
+        MountConfig::new(1653, JobId::new(16, 55), PlacementEpoch(1)),
+        MockTransport {
+            server: Arc::clone(&server),
+        },
+        Arc::clone(&blobs),
+        Arc::clone(&blobs),
+    )
+    .unwrap();
+
+    sb.vfs.mkdir(&sb.thread, sb.ctx, b"/vol/d", 0o755).unwrap();
+    sb.vfs
+        .symlink(&sb.thread, sb.ctx, b"target.txt", b"/vol/d/sym")
+        .unwrap();
+    let first = sb.vfs.lstat(&sb.thread, sb.ctx, b"/vol/d").unwrap();
+
+    // Another mount changes the mode: the directory is kept, with the new permission bits.
+    let d = other.lookup(ROOT_INODE, "d").unwrap();
+    other
+        .setattr(d.inode, Some(0o700), None, None, None, None, None)
+        .unwrap();
+    let chmodded = sb.vfs.lstat(&sb.thread, sb.ctx, b"/vol/d").unwrap();
+    assert_eq!(chmodded.ino, first.ino);
+    assert_eq!(chmodded.mode & 0o777, 0o700);
+    assert_eq!(
+        sb.vfs
+            .readlink(&sb.thread, sb.ctx, b"/vol/d/sym")
+            .expect("a chmod by another mount dropped what was cached under the directory"),
+        b"target.txt"
+    );
+    // Nothing stays cached under the directory: until #1984 the kernel does not detach a
+    // stale directory that has a cached child.
+    sb.vfs.unlink(&sb.thread, sb.ctx, b"/vol/d/sym").unwrap();
+
+    // Another mount replaces the directory with a new one under the same name.
+    other.unlink(ROOT_INODE, "d", true).unwrap();
+    let replacement = other.mkdir(ROOT_INODE, "d", 0o755, 0, 0).unwrap();
+    let replaced = sb.vfs.lstat(&sb.thread, sb.ctx, b"/vol/d").unwrap();
+    assert_eq!(replaced.ino, replacement.inode);
+    assert_ne!(replaced.ino, first.ino);
+}
+
+#[test]
+fn kept_directory_revalidates_again_after_its_attributes_change() {
+    let server = SharedMockVolumeServer::new(1651);
+    let blobs = MockBlobStore::new();
+    let sb = SandboxVfs::new();
+    let _handle = sb.mount_volume(b"/vol", &server, &blobs, 1651, JobId::new(16, 51));
+    let other = SharedVolumeMount::mount(
+        MountConfig::new(1651, JobId::new(16, 52), PlacementEpoch(1)),
+        MockTransport {
+            server: Arc::clone(&server),
+        },
+        Arc::clone(&blobs),
+        Arc::clone(&blobs),
+    )
+    .unwrap();
+
+    sb.vfs.mkdir(&sb.thread, sb.ctx, b"/vol/d", 0o755).unwrap();
+    sb.vfs
+        .mkdir(&sb.thread, sb.ctx, b"/vol/d/child", 0o755)
+        .unwrap();
+
+    // Another mount changes the directory's attributes while it has a cached child here.
+    let d = other.lookup(ROOT_INODE, "d").unwrap();
+    other
+        .setattr(d.inode, Some(0o750), None, None, None, None, None)
+        .unwrap();
+
+    // The first walk sees the change. Whether or not the kernel detaches the directory, the
+    // record must describe the entry again afterwards.
+    sb.vfs.lstat(&sb.thread, sb.ctx, b"/vol/d/child").unwrap();
+
+    // So a local symlink made under it now survives later walks through the directory.
+    sb.vfs
+        .symlink(&sb.thread, sb.ctx, b"target.txt", b"/vol/d/sym")
+        .unwrap();
+    for _ in 0..3 {
+        sb.vfs.lstat(&sb.thread, sb.ctx, b"/vol/d/child").unwrap();
+        assert_eq!(
+            sb.vfs.readlink(&sb.thread, sb.ctx, b"/vol/d/sym").unwrap(),
+            b"target.txt"
+        );
+    }
+    sb.vfs.unlink(&sb.thread, sb.ctx, b"/vol/d/sym").unwrap();
+}
+
 // ---------------------------------------------------------------------------
 // Test 17: Local symlink rename overwriting real file / symlink & real file overwriting symlink
 // ---------------------------------------------------------------------------
@@ -5956,6 +6164,437 @@ fn no_such_volume_maps_to_typed_error_and_enoent_in_volume_fs() {
         .stat(&sb.thread, sb.ctx, b"/vol/blocked")
         .expect_err("NoSuchVolume during lookup must fail stat");
     assert_eq!(err, Errno::ENOENT);
+}
+
+#[test]
+fn cold_lookup_new_name_racing_rename_cleans_up_after_unlink() {
+    let server = SharedMockVolumeServer::new(1863);
+    let blobs = MockBlobStore::new();
+    let sb = SandboxVfs::new();
+    let transport = CheckedTransport::new(Arc::clone(&server));
+    sb.vfs.mkdir(&sb.thread, sb.ctx, b"/vol", 0o755).unwrap();
+    let mount = Arc::new(
+        SharedVolumeMount::mount(
+            MountConfig::new(1863, JobId::new(18, 63), PlacementEpoch(1)),
+            SharedCheckedTransport(Arc::clone(&transport)),
+            Arc::clone(&blobs),
+            Arc::clone(&blobs),
+        )
+        .unwrap(),
+    );
+    let session_id = mount.session_info().session_id;
+    let handle = VolumeFs::mount_shared_at(
+        &sb.vfs,
+        &sb.thread,
+        sb.ctx,
+        b"/vol",
+        Arc::clone(&mount),
+        MountFlags::EMPTY,
+        VolumeFsConfig::default(),
+        VolumeFsRegistry::new(),
+    )
+    .unwrap();
+
+    // Helper: create a file, write payload, close, and return its VFS inode number.
+    let create_file = |path: &[u8], payload: &[u8]| -> u64 {
+        let fd = sb
+            .vfs
+            .open(
+                &sb.thread,
+                sb.ctx,
+                &sb.fds,
+                path,
+                OpenFlags::CREAT | OpenFlags::RDWR,
+                0o644,
+            )
+            .unwrap();
+        assert_eq!(
+            sb.vfs.write(&sb.thread, &sb.fds, fd, payload).unwrap(),
+            payload.len()
+        );
+        let st = sb.vfs.fstat(&sb.thread, &sb.fds, fd).unwrap();
+        sb.vfs.close(&sb.thread, &sb.fds, fd).unwrap();
+        st.ino
+    };
+
+    struct ThreadJoinGuard<T, F: FnOnce()> {
+        handle: Option<std::thread::JoinHandle<T>>,
+        on_drop: Option<F>,
+    }
+
+    impl<T, F: FnOnce()> ThreadJoinGuard<T, F> {
+        fn new(handle: std::thread::JoinHandle<T>, on_drop: F) -> Self {
+            Self {
+                handle: Some(handle),
+                on_drop: Some(on_drop),
+            }
+        }
+
+        fn join(mut self) -> T {
+            if let Some(f) = self.on_drop.take() {
+                f();
+            }
+            self.handle
+                .take()
+                .expect("thread handle present")
+                .join()
+                .expect("thread B must not panic")
+        }
+    }
+
+    impl<T, F: FnOnce()> Drop for ThreadJoinGuard<T, F> {
+        fn drop(&mut self) {
+            if let Some(f) = self.on_drop.take() {
+                f();
+            }
+            if let Some(h) = self.handle.take() {
+                let _ = h.join();
+            }
+        }
+    }
+
+    // Interleaving 1: pause B's cold Lookup("new_a.txt") before the service answers, run
+    // A's rename("old_a.txt" -> "new_a.txt") to completion, then release B's Lookup.
+    // On `main`, A's rename has already inserted "new_a.txt" in the local dentry cache, so
+    // `lookup_child_pinned` finds the moved dentry under `parent_guard` and discards B's
+    // lookup without calling `on_inode_materialized`.
+    {
+        let payload = b"rename-race-payload-interleaving-1";
+        let ino = create_file(b"/vol/old_a.txt", payload);
+
+        let b_in_lookup = BoundedLatch::new();
+        let release_b = BoundedLatch::new();
+        let paused_once = Arc::new(AtomicBool::new(false));
+
+        let b_in_lookup_h = Arc::clone(&b_in_lookup);
+        let release_b_h = Arc::clone(&release_b);
+        let paused_once_h = Arc::clone(&paused_once);
+        transport.set_hook(Some(Arc::new(move |req| {
+            if let VolumeRequest::Lookup { name, .. } = req
+                && name == "new_a.txt"
+                && !paused_once_h.swap(true, Ordering::AcqRel)
+            {
+                b_in_lookup_h.signal();
+                release_b_h.wait("main thread to release B's Lookup(new_a.txt)");
+            }
+            None
+        })));
+
+        let domain_b = Arc::clone(&sb.domain);
+        let vfs_b = Arc::clone(&sb.vfs);
+        let ctx_b = sb.ctx;
+        let t_b = ThreadJoinGuard::new(
+            std::thread::spawn(move || {
+                let thread = domain_b.register();
+                vfs_b.stat(&thread, ctx_b, b"/vol/new_a.txt")
+            }),
+            {
+                let release_b = Arc::clone(&release_b);
+                move || release_b.signal()
+            },
+        );
+
+        b_in_lookup.wait("thread B to enter Lookup(new_a.txt)");
+        sb.vfs
+            .rename(&sb.thread, sb.ctx, b"/vol/old_a.txt", b"/vol/new_a.txt", 0)
+            .unwrap();
+        let b_res = t_b.join();
+        transport.set_hook(None);
+
+        let st_b = b_res.expect("thread B stat after completed rename must see moved entry");
+        assert_eq!(st_b.ino, ino);
+
+        assert_eq!(
+            sb.vfs.stat(&sb.thread, sb.ctx, b"/vol/old_a.txt"),
+            Err(Errno::ENOENT)
+        );
+        let st_new = sb
+            .vfs
+            .stat(&sb.thread, sb.ctx, b"/vol/new_a.txt")
+            .expect("moved file reachable under new name");
+        assert_eq!(st_new.ino, ino);
+
+        let rfd = sb
+            .vfs
+            .open(
+                &sb.thread,
+                sb.ctx,
+                &sb.fds,
+                b"/vol/new_a.txt",
+                OpenFlags::RDONLY,
+                0,
+            )
+            .unwrap();
+        assert_eq!(sb.read_all(rfd), payload);
+        sb.vfs.close(&sb.thread, &sb.fds, rfd).unwrap();
+
+        sb.vfs
+            .unlink(&sb.thread, sb.ctx, b"/vol/new_a.txt")
+            .unwrap();
+        assert!(
+            !handle.volume_fs().debug_has_inode_bookkeeping(ino),
+            "backing tables leaked inode {ino}: {:?}",
+            handle.volume_fs().debug_table_counts()
+        );
+        assert_eq!(handle.volume_fs().debug_table_counts(), (0, 1, 1, 0, 0, 0));
+        assert_eq!(handle.volume_fs().debug_pending_lookup_count(), 0);
+    }
+
+    // Interleaving 2: pause B's cold Lookup("new_b.txt") before the service answers; let A's
+    // Rename RPC commit on the service and pause before returning from `rename_entry_in_backing`
+    // (so `entry_meta` still says "old_b.txt"); release B's Lookup and let B finish before A
+    // runs `rename_inner` + `on_entry_renamed`. With #1845 on `main`, A holds the pending name
+    // mark for "new_b.txt" across `rename_entry_in_backing`, so B's lookup is discarded with
+    // ENOENT under `parent_guard` without materializing a second dentry.
+    {
+        let payload = b"rename-race-payload-interleaving-2";
+        let ino = create_file(b"/vol/old_b.txt", payload);
+
+        let b_in_lookup = BoundedLatch::new();
+        let release_b = BoundedLatch::new();
+        let b_finished = BoundedLatch::new();
+        let lookup_paused = Arc::new(AtomicBool::new(false));
+        let rename_paused = Arc::new(AtomicBool::new(false));
+
+        let server_h = Arc::clone(&server);
+        let b_in_lookup_h = Arc::clone(&b_in_lookup);
+        let release_b_h = Arc::clone(&release_b);
+        let b_finished_h = Arc::clone(&b_finished);
+        let lookup_paused_h = Arc::clone(&lookup_paused);
+        let rename_paused_h = Arc::clone(&rename_paused);
+        transport.set_hook(Some(Arc::new(move |req| match req {
+            VolumeRequest::Lookup { name, .. }
+                if name == "new_b.txt" && !lookup_paused_h.swap(true, Ordering::AcqRel) =>
+            {
+                b_in_lookup_h.signal();
+                release_b_h.wait("thread A to finish service Rename before B Lookup");
+                None
+            }
+            VolumeRequest::Rename {
+                old_parent,
+                old_name,
+                new_parent,
+                new_name,
+            } if old_name == "old_b.txt"
+                && new_name == "new_b.txt"
+                && !rename_paused_h.swap(true, Ordering::AcqRel) =>
+            {
+                let res = server_h.handle(VolumeRequestEnvelope {
+                    session_id,
+                    seq: 9999,
+                    request: VolumeRequest::Rename {
+                        old_parent: *old_parent,
+                        old_name: old_name.clone(),
+                        new_parent: *new_parent,
+                        new_name: new_name.clone(),
+                    },
+                });
+                release_b_h.signal();
+                b_finished_h.wait("thread B to finish lookup before A commits rename locally");
+                Some(res)
+            }
+            _ => None,
+        })));
+
+        let domain_b = Arc::clone(&sb.domain);
+        let vfs_b = Arc::clone(&sb.vfs);
+        let ctx_b = sb.ctx;
+        let b_finished_t = Arc::clone(&b_finished);
+        let t_b = ThreadJoinGuard::new(
+            std::thread::spawn(move || {
+                let _done = ReleaseOnDrop::new(move || b_finished_t.signal());
+                let thread = domain_b.register();
+                vfs_b.stat(&thread, ctx_b, b"/vol/new_b.txt")
+            }),
+            {
+                let release_b = Arc::clone(&release_b);
+                let b_finished = Arc::clone(&b_finished);
+                move || {
+                    release_b.signal();
+                    b_finished.signal();
+                }
+            },
+        );
+
+        b_in_lookup.wait("thread B to enter Lookup(new_b.txt)");
+        sb.vfs
+            .rename(&sb.thread, sb.ctx, b"/vol/old_b.txt", b"/vol/new_b.txt", 0)
+            .unwrap();
+        let b_res = t_b.join();
+        transport.set_hook(None);
+
+        assert_eq!(
+            b_res,
+            Err(Errno::ENOENT),
+            "thread B stat while rename holds the pending name mark must return ENOENT"
+        );
+
+        assert_eq!(
+            sb.vfs.stat(&sb.thread, sb.ctx, b"/vol/old_b.txt"),
+            Err(Errno::ENOENT)
+        );
+        let st_new = sb
+            .vfs
+            .stat(&sb.thread, sb.ctx, b"/vol/new_b.txt")
+            .expect("moved file reachable under new name");
+        assert_eq!(st_new.ino, ino);
+
+        let rfd = sb
+            .vfs
+            .open(
+                &sb.thread,
+                sb.ctx,
+                &sb.fds,
+                b"/vol/new_b.txt",
+                OpenFlags::RDONLY,
+                0,
+            )
+            .unwrap();
+        assert_eq!(sb.read_all(rfd), payload);
+        sb.vfs.close(&sb.thread, &sb.fds, rfd).unwrap();
+
+        sb.vfs
+            .unlink(&sb.thread, sb.ctx, b"/vol/new_b.txt")
+            .unwrap();
+        assert!(
+            !handle.volume_fs().debug_has_inode_bookkeeping(ino),
+            "backing tables leaked inode {ino}: {:?}",
+            handle.volume_fs().debug_table_counts()
+        );
+        assert_eq!(handle.volume_fs().debug_table_counts(), (0, 1, 1, 0, 0, 0));
+        assert_eq!(handle.volume_fs().debug_pending_lookup_count(), 0);
+    }
+
+    // Interleaving 3: pause B's cold Lookup("new_c.txt"), run A's rename, let a second mount
+    // update attributes of "new_c.txt", then release B. `lookup_child_pinned` discards B's
+    // lookup via `find_child_under_parent_lock` without `on_inode_materialized`. Because B's
+    // discarded lookup must NOT overwrite `entry_meta`, the next `stat("/vol/new_c.txt")`
+    // still revalidates false and refreshes the inode's size to `updated_payload.len()`.
+    // When the second mount then unlinks "new_c.txt" and `sb` purges the stale dentry (freeing
+    // the inode via `on_inode_free_with_thread` without `on_entry_removed`), nothing may leak.
+    {
+        let sb_remote = SandboxVfs::new();
+        let _remote_handle =
+            sb_remote.mount_volume(b"/vol", &server, &blobs, 1863, JobId::new(18, 64));
+
+        let ino = create_file(b"/vol/old_c.txt", b"v1");
+
+        let b_in_lookup = BoundedLatch::new();
+        let release_b = BoundedLatch::new();
+        let paused_once = Arc::new(AtomicBool::new(false));
+
+        let b_in_lookup_h = Arc::clone(&b_in_lookup);
+        let release_b_h = Arc::clone(&release_b);
+        let paused_once_h = Arc::clone(&paused_once);
+        transport.set_hook(Some(Arc::new(move |req| {
+            if let VolumeRequest::Lookup { name, .. } = req
+                && name == "new_c.txt"
+                && !paused_once_h.swap(true, Ordering::AcqRel)
+            {
+                b_in_lookup_h.signal();
+                release_b_h.wait("main thread to release B's Lookup(new_c.txt)");
+            }
+            None
+        })));
+
+        let domain_b = Arc::clone(&sb.domain);
+        let vfs_b = Arc::clone(&sb.vfs);
+        let ctx_b = sb.ctx;
+        let t_b = ThreadJoinGuard::new(
+            std::thread::spawn(move || {
+                let thread = domain_b.register();
+                vfs_b.stat(&thread, ctx_b, b"/vol/new_c.txt")
+            }),
+            {
+                let release_b = Arc::clone(&release_b);
+                move || release_b.signal()
+            },
+        );
+
+        b_in_lookup.wait("thread B to enter Lookup(new_c.txt)");
+        sb.vfs
+            .rename(&sb.thread, sb.ctx, b"/vol/old_c.txt", b"/vol/new_c.txt", 0)
+            .unwrap();
+
+        // Second mount modifies the moved file so B's Lookup returns updated attributes.
+        let r_fd = sb_remote
+            .vfs
+            .open(
+                &sb_remote.thread,
+                sb_remote.ctx,
+                &sb_remote.fds,
+                b"/vol/new_c.txt",
+                OpenFlags::RDWR | OpenFlags::TRUNC,
+                0,
+            )
+            .unwrap();
+        let updated_payload = b"v2-updated-by-remote";
+        assert_eq!(
+            sb_remote
+                .vfs
+                .write(&sb_remote.thread, &sb_remote.fds, r_fd, updated_payload)
+                .unwrap(),
+            updated_payload.len()
+        );
+        sb_remote
+            .vfs
+            .close(&sb_remote.thread, &sb_remote.fds, r_fd)
+            .unwrap();
+
+        let b_res = t_b.join();
+        transport.set_hook(None);
+
+        let st_b = b_res.expect("thread B stat after completed rename must see moved entry");
+        assert_eq!(st_b.ino, ino);
+
+        assert_eq!(
+            sb.vfs.stat(&sb.thread, sb.ctx, b"/vol/old_c.txt"),
+            Err(Errno::ENOENT)
+        );
+        let st_refreshed = sb
+            .vfs
+            .stat(&sb.thread, sb.ctx, b"/vol/new_c.txt")
+            .expect("moved file stat must succeed");
+        assert_eq!(st_refreshed.ino, ino);
+        assert_eq!(
+            st_refreshed.size,
+            updated_payload.len() as u64,
+            "stat after discarded lookup must revalidate false and refresh remote size"
+        );
+        let rfd = sb
+            .vfs
+            .open(
+                &sb.thread,
+                sb.ctx,
+                &sb.fds,
+                b"/vol/new_c.txt",
+                OpenFlags::RDONLY,
+                0,
+            )
+            .unwrap();
+        assert_eq!(sb.read_all(rfd), updated_payload);
+        sb.vfs.close(&sb.thread, &sb.fds, rfd).unwrap();
+
+        // Remote unlink + local stat purges the stale dentry and frees the inode via
+        // `on_inode_free_with_thread` without `on_entry_removed`.
+        sb_remote
+            .vfs
+            .unlink(&sb_remote.thread, sb_remote.ctx, b"/vol/new_c.txt")
+            .unwrap();
+        assert_eq!(
+            sb.vfs.stat(&sb.thread, sb.ctx, b"/vol/new_c.txt"),
+            Err(Errno::ENOENT)
+        );
+        assert!(
+            !handle.volume_fs().debug_has_inode_bookkeeping(ino),
+            "backing tables leaked inode {ino} after remote-unlink purge: {:?}",
+            handle.volume_fs().debug_table_counts()
+        );
+        assert_eq!(handle.volume_fs().debug_table_counts(), (0, 1, 1, 0, 0, 0));
+        assert_eq!(handle.volume_fs().debug_pending_lookup_count(), 0);
+    }
+
+    assert!(handle.take_last_error().is_none());
 }
 
 // ---------------------------------------------------------------------------

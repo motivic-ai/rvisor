@@ -11,11 +11,11 @@ use std::time::{Duration, Instant};
 
 use rvisor_protocol::{JobId, PlacementEpoch, WorkerId};
 use rvisor_worker_switch::{
-    DEFAULT_MAX_ENTRIES, EgressPolicy, InMemoryAliasDirectory, InMemoryNicPort, LocationEntry,
-    LocationFetch, LocationFetchError, LocationLookup, LocationResolverConfig, ManualClock,
-    MeshSet, MockUpstreamResolver, MonotonicClock, NicFrame, RateLimits,
-    ResolvingLocationDirectory, SandboxRegistration, Switch, SwitchConfig, SwitchStats,
-    UdpTunnelTransport, build_ipv6_udp_packet,
+    DEFAULT_MAX_ENTRIES, DEFAULT_MAX_PENDING_PER_REQUESTER, EgressPolicy, InMemoryAliasDirectory,
+    InMemoryNicPort, LocationAnswer, LocationEntry, LocationFetch, LocationFetchError,
+    LocationLookup, LocationResolverConfig, ManualClock, MeshSet, MockUpstreamResolver,
+    MonotonicClock, NicFrame, RateLimits, ResolvingLocationDirectory, SandboxRegistration, Switch,
+    SwitchConfig, SwitchStats, UdpTunnelTransport, build_ipv6_udp_packet,
 };
 
 type FetchResult = Result<Option<LocationEntry>, LocationFetchError>;
@@ -851,6 +851,41 @@ fn wake_hook_fires_once_per_resolved_miss_without_lock_held() {
     assert_eq!(woke_id2, job1);
     assert_eq!(found2, Some(v3));
     assert!(rx.try_recv().is_err());
+
+    // Absent (Ok(None)), failed (Err), and invalidated fetches for missing IDs also fire the hook.
+    let job_absent = JobId::new(1, 702);
+    fake.block(job_absent);
+    assert_eq!(dir.lookup(job_absent), None);
+    fake.wait_for_entered(job_absent, 1, Duration::from_secs(5));
+    fake.release_once(job_absent, Ok(None));
+    let (woke_absent, _, found_absent, _) = rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("hook must fire when missing id settles absent");
+    assert_eq!(woke_absent, job_absent);
+    assert_eq!(found_absent, None);
+
+    let job_err = JobId::new(1, 703);
+    fake.block(job_err);
+    assert_eq!(dir.lookup(job_err), None);
+    fake.wait_for_entered(job_err, 1, Duration::from_secs(5));
+    fake.release_once(job_err, Err(LocationFetchError::new("boom")));
+    let (woke_err, _, found_err, _) = rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("hook must fire when missing id settles with error");
+    assert_eq!(woke_err, job_err);
+    assert_eq!(found_err, None);
+
+    let job_inv = JobId::new(1, 704);
+    fake.block(job_inv);
+    assert_eq!(dir.lookup(job_inv), None);
+    fake.wait_for_entered(job_inv, 1, Duration::from_secs(5));
+    assert!(!dir.invalidate(job_inv));
+    fake.release_once(job_inv, Ok(Some(entry(job_inv, 10, 7010, 1))));
+    let (woke_inv, _, _, _) = rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("hook must fire when missing id fetch is discarded by invalidate");
+    assert_eq!(woke_inv, job_inv);
+    assert!(rx.try_recv().is_err());
 }
 
 // ============================================================================
@@ -990,173 +1025,307 @@ fn slow_directory_does_not_slow_packet_path() {
 }
 
 // ============================================================================
-// Test 10: Switch level — miss drops & counts once, retransmission tunnels
+// Test 10: Switch level — hold & release on settlement, plus hold_ms = 0 drop
 // ============================================================================
 
 #[test]
-fn switch_counts_location_miss_drop_and_tunnels_retransmission_after_resolve() {
+fn switch_holds_first_frame_and_delivers_on_settle_or_drops_when_hold_disabled() {
     const NETWORK: u64 = 42;
     const INTER_KEY: [u8; 32] = [0x3C; 32];
     const POLICY_KEY: [u8; 32] = [0xA5; 32];
     const INTRA_KEY: [u8; 32] = [0x11; 32];
 
-    let clock = Arc::new(ManualClock::new(1_000));
-    let fake = FakeLocationFetch::new();
-    let job_a = JobId::new(1, 1001);
-    let job_b = JobId::new(1, 1002);
-    fake.block(job_b);
+    // Part A: default hold enabled — first frame is held, not dropped, and delivered byte-for-byte
+    // once the fetch settles and one poll_once runs.
+    {
+        let clock = Arc::new(ManualClock::new(1_000));
+        let fake = FakeLocationFetch::new();
+        let job_a = JobId::new(1, 1001);
+        let job_b = JobId::new(1, 1002);
+        fake.block(job_b);
 
-    let resolving_dir = Arc::new(ResolvingLocationDirectory::with_clock(
-        Arc::clone(&fake) as Arc<dyn LocationFetch>,
-        LocationResolverConfig::default(),
-        Arc::clone(&clock) as Arc<dyn MonotonicClock>,
-    ));
-    let _guard = fake.release_on_drop();
+        let resolving_dir = Arc::new(ResolvingLocationDirectory::with_clock(
+            Arc::clone(&fake) as Arc<dyn LocationFetch>,
+            LocationResolverConfig::default(),
+            Arc::clone(&clock) as Arc<dyn MonotonicClock>,
+        ));
+        let _guard = fake.release_on_drop();
 
-    let spawn_switch = |worker_id: WorkerId, locations: Arc<dyn LocationLookup>| -> Switch {
-        let mut cfg = SwitchConfig::new(worker_id, 1, INTER_KEY, POLICY_KEY);
-        cfg.tunnel_crypto.intra_region_key = Some(INTRA_KEY);
-        let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
-        Switch::new(
-            cfg,
-            Arc::new(UdpTunnelTransport::bind(addr).expect("bind tunnel socket")),
-            locations,
-            Arc::new(InMemoryAliasDirectory::new()),
-            Arc::new(MockUpstreamResolver::new()),
-            Arc::clone(&clock) as Arc<dyn rvisor_worker_switch::MonotonicClock>,
-            None,
-        )
-        .expect("Switch::new")
-    };
+        let spawn_switch =
+            |worker_id: WorkerId, locations: Arc<dyn LocationLookup>| -> Arc<Switch> {
+                let mut cfg = SwitchConfig::new(worker_id, 1, INTER_KEY, POLICY_KEY);
+                cfg.tunnel_crypto.intra_region_key = Some(INTRA_KEY);
+                let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+                Arc::new(
+                    Switch::new(
+                        cfg,
+                        Arc::new(UdpTunnelTransport::bind(addr).expect("bind tunnel socket")),
+                        locations,
+                        Arc::new(InMemoryAliasDirectory::new()),
+                        Arc::new(MockUpstreamResolver::new()),
+                        Arc::clone(&clock) as Arc<dyn rvisor_worker_switch::MonotonicClock>,
+                        None,
+                    )
+                    .expect("Switch::new"),
+                )
+            };
 
-    let sw1 = spawn_switch(1, Arc::clone(&resolving_dir) as Arc<dyn LocationLookup>);
-    let sw2 = spawn_switch(2, Arc::clone(&resolving_dir) as Arc<dyn LocationLookup>);
+        let sw1 = spawn_switch(1, Arc::clone(&resolving_dir) as Arc<dyn LocationLookup>);
+        let sw2 = spawn_switch(2, Arc::clone(&resolving_dir) as Arc<dyn LocationLookup>);
 
-    let (port_a, warden_a) = InMemoryNicPort::pair(64);
-    let ip_a = sw1
-        .register_sandbox(SandboxRegistration {
-            job_id: job_a,
-            tenant_id: 1,
-            network_id: NETWORK,
-            epoch: PlacementEpoch(1),
-            lease_deadline_ms: u64::MAX,
-            egress_blocks: Vec::new(),
-            dedicated_ingress_ips: Vec::new(),
-            egress_policy: EgressPolicy::deny_all(),
-            rate_limits: RateLimits::UNLIMITED,
-            nic: Arc::new(port_a),
-            imported_state: None,
-        })
-        .expect("register job_a");
+        let (settled_tx, settled_rx) = mpsc::channel();
+        let sw1_weak = Arc::downgrade(&sw1);
+        resolving_dir.set_on_resolved(Box::new(move |id| {
+            if let Some(sw) = sw1_weak.upgrade() {
+                sw.on_location_settled(id);
+            }
+            let _ = settled_tx.send(id);
+        }));
 
-    let (port_b, warden_b) = InMemoryNicPort::pair(64);
-    let ip_b = sw2
-        .register_sandbox(SandboxRegistration {
-            job_id: job_b,
-            tenant_id: 1,
-            network_id: NETWORK,
-            epoch: PlacementEpoch(1),
-            lease_deadline_ms: u64::MAX,
-            egress_blocks: Vec::new(),
-            dedicated_ingress_ips: Vec::new(),
-            egress_policy: EgressPolicy::deny_all(),
-            rate_limits: RateLimits::UNLIMITED,
-            nic: Arc::new(port_b),
-            imported_state: None,
-        })
-        .expect("register job_b");
+        let (port_a, warden_a) = InMemoryNicPort::pair(64);
+        let ip_a = sw1
+            .register_sandbox(SandboxRegistration {
+                job_id: job_a,
+                tenant_id: 1,
+                network_id: NETWORK,
+                epoch: PlacementEpoch(1),
+                lease_deadline_ms: u64::MAX,
+                egress_blocks: Vec::new(),
+                dedicated_ingress_ips: Vec::new(),
+                egress_policy: EgressPolicy::deny_all(),
+                rate_limits: RateLimits::UNLIMITED,
+                nic: Arc::new(port_a),
+                imported_state: None,
+            })
+            .expect("register job_a");
 
-    // First packet to job_b hits a location miss while job_b's fetch is blocked on its gate.
-    let pkt1 = NicFrame::new_ip(build_ipv6_udp_packet(
-        ip_a,
-        ip_b,
-        40_001,
-        50_001,
-        b"first-attempt",
-    ));
-    warden_a.tx_send(pkt1).expect("send first packet");
+        let (port_b, warden_b) = InMemoryNicPort::pair(64);
+        let ip_b = sw2
+            .register_sandbox(SandboxRegistration {
+                job_id: job_b,
+                tenant_id: 1,
+                network_id: NETWORK,
+                epoch: PlacementEpoch(1),
+                lease_deadline_ms: u64::MAX,
+                egress_blocks: Vec::new(),
+                dedicated_ingress_ips: Vec::new(),
+                egress_policy: EgressPolicy::deny_all(),
+                rate_limits: RateLimits::UNLIMITED,
+                nic: Arc::new(port_b),
+                imported_state: None,
+            })
+            .expect("register job_b");
 
-    wait_until("sw1 processes first packet", Duration::from_secs(5), || {
-        sw1.poll_once();
-        sw1.stats().location_miss_drops == 1
-    });
+        let sent_payload = build_ipv6_udp_packet(ip_a, ip_b, 40_001, 50_001, b"first-frame-held");
+        warden_a
+            .tx_send(NicFrame::new_ip(sent_payload.clone()))
+            .expect("send first packet");
 
-    // Only location_miss_drops changed; every other SwitchStats counter stays zero.
-    assert_eq!(
-        sw1.stats(),
-        SwitchStats {
-            location_miss_drops: 1,
-            ..SwitchStats::default()
-        }
-    );
-    let mut rx_buf = Vec::new();
-    assert_eq!(warden_b.rx_recv_batch(&mut rx_buf, 8), 0);
+        assert_eq!(sw1.poll_once(), 1);
+        assert_eq!(sw1.held_location_frame_count(), 1);
+        assert_eq!(
+            sw1.stats(),
+            SwitchStats {
+                location_held_frames: 1,
+                ..SwitchStats::default()
+            }
+        );
+        let mut rx_buf = Vec::new();
+        assert_eq!(warden_b.rx_recv_batch(&mut rx_buf, 8), 0);
 
-    // Wait for the background resolver to enter fetch(job_b), then release it with sw2's address.
-    fake.wait_for_entered(job_b, 1, Duration::from_secs(5));
-    fake.release_once(
-        job_b,
-        Ok(Some(LocationEntry {
-            job_id: job_b,
-            worker_id: sw2.worker_id(),
-            worker_addr: sw2.local_tunnel_addr(),
-            region_id: sw2.region_id(),
-            epoch: PlacementEpoch(1),
-            tenant_id: 1,
-            environment_id: 0,
-            network_id: NETWORK,
-            mesh_ids: MeshSet::EMPTY,
-        })),
-    );
-    wait_until(
-        "resolving directory stores job_b",
-        Duration::from_secs(5),
-        || resolving_dir.stats().fetches_ok == 1 && resolving_dir.stats().pending == 0,
-    );
+        // Open gate; wait until the hook has called sw1.on_location_settled(job_b).
+        fake.wait_for_entered(job_b, 1, Duration::from_secs(5));
+        fake.release_once(
+            job_b,
+            Ok(Some(LocationEntry {
+                job_id: job_b,
+                worker_id: sw2.worker_id(),
+                worker_addr: sw2.local_tunnel_addr(),
+                region_id: sw2.region_id(),
+                epoch: PlacementEpoch(1),
+                tenant_id: 1,
+                environment_id: 0,
+                network_id: NETWORK,
+                mesh_ids: MeshSet::EMPTY,
+            })),
+        );
+        assert_eq!(settled_rx.recv_timeout(Duration::from_secs(5)), Ok(job_b));
 
-    // Retransmitted packet now finds job_b and is tunnelled across to sw2.
-    let pkt2 = NicFrame::new_ip(build_ipv6_udp_packet(
-        ip_a,
-        ip_b,
-        40_001,
-        50_001,
-        b"retransmit-ok",
-    ));
-    warden_a.tx_send(pkt2).expect("send retransmitted packet");
+        // One poll_once on sw1 releases and tunnels the held frame.
+        assert_eq!(sw1.poll_once(), 1);
+        assert_eq!(sw1.held_location_frame_count(), 0);
+        assert_eq!(
+            sw1.stats(),
+            SwitchStats {
+                location_held_frames: 1,
+                location_hold_released: 1,
+                tunnel_tx_datagrams: 1,
+                ..SwitchStats::default()
+            }
+        );
 
-    wait_until(
-        "retransmitted packet delivered to job_b",
-        Duration::from_secs(5),
-        || {
-            sw1.poll_once();
+        wait_until("peer delivers held frame", Duration::from_secs(5), || {
             sw2.poll_once();
             warden_b.rx_recv_batch(&mut rx_buf, 8) > 0
-        },
-    );
+        });
+        assert_eq!(rx_buf.len(), 1);
+        assert_eq!(rx_buf[0].payload, sent_payload);
+        // No duplicate delivery.
+        assert_eq!(sw1.poll_once(), 0);
+        sw2.poll_once();
+        assert_eq!(warden_b.rx_recv_batch(&mut rx_buf, 8), 0);
+        assert_eq!(
+            sw2.stats(),
+            SwitchStats {
+                tunnel_rx_datagrams: 1,
+                gro_frames_delivered: 1,
+                ..SwitchStats::default()
+            }
+        );
+    }
 
-    assert_eq!(rx_buf.len(), 1);
-    let frame = rx_buf.pop().expect("delivered frame");
-    assert!(
-        frame.payload.ends_with(b"retransmit-ok"),
-        "expected retransmitted payload, got {:?}",
-        frame.payload
-    );
-    assert_eq!(
-        sw1.stats(),
-        SwitchStats {
-            location_miss_drops: 1,
-            tunnel_tx_datagrams: 1,
-            ..SwitchStats::default()
-        }
-    );
-    assert_eq!(
-        sw2.stats(),
-        SwitchStats {
-            tunnel_rx_datagrams: 1,
-            gro_frames_delivered: 1,
-            ..SwitchStats::default()
-        }
-    );
+    // Part B: location_hold_ms = 0 disables holding — old drop-and-retransmit behaviour preserved.
+    {
+        let clock = Arc::new(ManualClock::new(1_000));
+        let fake = FakeLocationFetch::new();
+        let job_a = JobId::new(1, 1003);
+        let job_b = JobId::new(1, 1004);
+        fake.block(job_b);
+
+        let resolving_dir = Arc::new(ResolvingLocationDirectory::with_clock(
+            Arc::clone(&fake) as Arc<dyn LocationFetch>,
+            LocationResolverConfig::default(),
+            Arc::clone(&clock) as Arc<dyn MonotonicClock>,
+        ));
+        let _guard = fake.release_on_drop();
+
+        let spawn_switch = |worker_id: WorkerId, locations: Arc<dyn LocationLookup>| -> Switch {
+            let mut cfg = SwitchConfig::new(worker_id, 1, INTER_KEY, POLICY_KEY);
+            cfg.tunnel_crypto.intra_region_key = Some(INTRA_KEY);
+            cfg.location_hold_ms = 0;
+            let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+            Switch::new(
+                cfg,
+                Arc::new(UdpTunnelTransport::bind(addr).expect("bind tunnel socket")),
+                locations,
+                Arc::new(InMemoryAliasDirectory::new()),
+                Arc::new(MockUpstreamResolver::new()),
+                Arc::clone(&clock) as Arc<dyn rvisor_worker_switch::MonotonicClock>,
+                None,
+            )
+            .expect("Switch::new")
+        };
+
+        let sw1 = spawn_switch(1, Arc::clone(&resolving_dir) as Arc<dyn LocationLookup>);
+        let sw2 = spawn_switch(2, Arc::clone(&resolving_dir) as Arc<dyn LocationLookup>);
+
+        let (port_a, warden_a) = InMemoryNicPort::pair(64);
+        let ip_a = sw1
+            .register_sandbox(SandboxRegistration {
+                job_id: job_a,
+                tenant_id: 1,
+                network_id: NETWORK,
+                epoch: PlacementEpoch(1),
+                lease_deadline_ms: u64::MAX,
+                egress_blocks: Vec::new(),
+                dedicated_ingress_ips: Vec::new(),
+                egress_policy: EgressPolicy::deny_all(),
+                rate_limits: RateLimits::UNLIMITED,
+                nic: Arc::new(port_a),
+                imported_state: None,
+            })
+            .expect("register job_a");
+
+        let (port_b, warden_b) = InMemoryNicPort::pair(64);
+        let ip_b = sw2
+            .register_sandbox(SandboxRegistration {
+                job_id: job_b,
+                tenant_id: 1,
+                network_id: NETWORK,
+                epoch: PlacementEpoch(1),
+                lease_deadline_ms: u64::MAX,
+                egress_blocks: Vec::new(),
+                dedicated_ingress_ips: Vec::new(),
+                egress_policy: EgressPolicy::deny_all(),
+                rate_limits: RateLimits::UNLIMITED,
+                nic: Arc::new(port_b),
+                imported_state: None,
+            })
+            .expect("register job_b");
+
+        let pkt1 = NicFrame::new_ip(build_ipv6_udp_packet(
+            ip_a,
+            ip_b,
+            40_001,
+            50_001,
+            b"first-attempt",
+        ));
+        warden_a.tx_send(pkt1).expect("send first packet");
+
+        wait_until("sw1 drops first packet", Duration::from_secs(5), || {
+            sw1.poll_once();
+            sw1.stats().location_miss_drops == 1
+        });
+        assert_eq!(sw1.held_location_frame_count(), 0);
+        assert_eq!(
+            sw1.stats(),
+            SwitchStats {
+                location_miss_drops: 1,
+                ..SwitchStats::default()
+            }
+        );
+
+        fake.wait_for_entered(job_b, 1, Duration::from_secs(5));
+        fake.release_once(
+            job_b,
+            Ok(Some(LocationEntry {
+                job_id: job_b,
+                worker_id: sw2.worker_id(),
+                worker_addr: sw2.local_tunnel_addr(),
+                region_id: sw2.region_id(),
+                epoch: PlacementEpoch(1),
+                tenant_id: 1,
+                environment_id: 0,
+                network_id: NETWORK,
+                mesh_ids: MeshSet::EMPTY,
+            })),
+        );
+        wait_until(
+            "resolving directory stores job_b",
+            Duration::from_secs(5),
+            || resolving_dir.stats().fetches_ok == 1 && resolving_dir.stats().pending == 0,
+        );
+
+        let pkt2 = NicFrame::new_ip(build_ipv6_udp_packet(
+            ip_a,
+            ip_b,
+            40_001,
+            50_001,
+            b"retransmit-ok",
+        ));
+        warden_a.tx_send(pkt2).expect("send retransmitted packet");
+
+        let mut rx_buf = Vec::new();
+        wait_until(
+            "retransmitted packet delivered to job_b",
+            Duration::from_secs(5),
+            || {
+                sw1.poll_once();
+                sw2.poll_once();
+                warden_b.rx_recv_batch(&mut rx_buf, 8) > 0
+            },
+        );
+        assert_eq!(rx_buf.len(), 1);
+        assert!(rx_buf[0].payload.ends_with(b"retransmit-ok"));
+        assert_eq!(
+            sw1.stats(),
+            SwitchStats {
+                location_miss_drops: 1,
+                tunnel_tx_datagrams: 1,
+                ..SwitchStats::default()
+            }
+        );
+    }
 }
 
 // ============================================================================
@@ -1270,10 +1439,9 @@ fn on_worker_departed_invalidates_all_in_flight_fetches_but_not_queued() {
             dir.stats().fetches_ok == 1 && dir.stats().pending == 0
         });
         assert_eq!(dir.stats().entries, 0);
-        assert!(
-            rx.try_recv().is_err(),
-            "hook must not fire for fetch invalidated by on_worker_departed"
-        );
+        // Fetch for a missing id discarded by on_worker_departed still fires the settle hook
+        // so held frames can re-enqueue a post-departure fetch without waiting for their deadline.
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok(job_missing));
 
         // Next lookup fetches again and stores the post-departure placement.
         assert_eq!(dir.lookup(job_missing), None);
@@ -1382,9 +1550,11 @@ fn on_worker_departed_invalidates_all_in_flight_fetches_but_not_queued() {
             dir.stats().fetches_ok == 2 && dir.stats().pending == 0
         });
 
-        // job_inflight was discarded, while job_queued fetched after departure and was stored.
+        // job_inflight was discarded (missing at start -> settle hook fires), while job_queued
+        // fetched after departure and was stored (settle hook fires too).
         assert_eq!(dir.stats().entries, 1);
         assert_eq!(dir.lookup(job_queued), Some(e_queued));
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok(job_inflight));
         assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok(job_queued));
         assert!(rx.try_recv().is_err());
     }
@@ -1411,6 +1581,8 @@ fn insert_racing_in_flight_fetch_respects_epoch_and_store_order() {
     }));
 
     // 1. Fetch returns a lower epoch than the concurrent insert -> discarded, counted as stale.
+    // Because the id had no entry when the fetch started, the settle hook fires so held frames
+    // wake immediately and see the inserted entry.
     let job_lower = JobId::new(1, 1301);
     fake.block(job_lower);
     assert_eq!(dir.lookup(job_lower), None);
@@ -1423,7 +1595,7 @@ fn insert_racing_in_flight_fetch_respects_epoch_and_store_order() {
     });
     assert_eq!(dir.lookup(job_lower), Some(inserted_lower));
     assert_eq!(dir.stats().stale_epochs_discarded, 1);
-    assert!(rx.try_recv().is_err());
+    assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok(job_lower));
 
     // 2. Fetch returns an equal epoch to the concurrent insert -> later-stored insert wins.
     let job_equal = JobId::new(1, 1302);
@@ -1438,7 +1610,7 @@ fn insert_racing_in_flight_fetch_respects_epoch_and_store_order() {
     });
     assert_eq!(dir.lookup(job_equal), Some(inserted_equal));
     assert_eq!(dir.stats().stale_epochs_discarded, 1);
-    assert!(rx.try_recv().is_err());
+    assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok(job_equal));
 
     // 3. Fetch returns a strictly higher epoch than the concurrent insert -> fetched replaces it.
     let job_higher = JobId::new(1, 1303);
@@ -1454,7 +1626,7 @@ fn insert_racing_in_flight_fetch_respects_epoch_and_store_order() {
     });
     assert_eq!(dir.lookup(job_higher), Some(fetched_higher));
     assert_eq!(dir.stats().stale_epochs_discarded, 1);
-    assert!(rx.try_recv().is_err());
+    assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok(job_higher));
 
     // 4. Fetch returns Ok(None) after a concurrent insert -> inserted entry is kept.
     let job_none = JobId::new(1, 1304);
@@ -1468,5 +1640,546 @@ fn insert_racing_in_flight_fetch_respects_epoch_and_store_order() {
         dir.stats().fetches_not_found == 1 && dir.stats().pending == 0
     });
     assert_eq!(dir.lookup(job_none), Some(inserted_none));
+    assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok(job_none));
     assert!(rx.try_recv().is_err());
+}
+
+// ============================================================================
+// Per-requester bound on outstanding fetches
+// ============================================================================
+
+fn gated_directory(
+    fake: &Arc<FakeLocationFetch>,
+    clock: &Arc<ManualClock>,
+    cfg: LocationResolverConfig,
+) -> ResolvingLocationDirectory {
+    ResolvingLocationDirectory::with_clock(
+        Arc::clone(fake) as Arc<dyn LocationFetch>,
+        cfg,
+        Arc::clone(clock) as Arc<dyn MonotonicClock>,
+    )
+}
+
+#[test]
+fn one_requester_cannot_fill_the_queue() {
+    let fake = FakeLocationFetch::new_all_blocked();
+    let clock = Arc::new(ManualClock::new(1_000));
+    let dir = gated_directory(&fake, &clock, LocationResolverConfig::default());
+    let _guard = fake.release_on_drop();
+
+    let scanner = JobId::new(1, 9_001);
+    let other = JobId::new(1, 9_002);
+    let bound = DEFAULT_MAX_PENDING_PER_REQUESTER;
+    assert_eq!(bound, 32);
+
+    for i in 0..100u64 {
+        let answer = dir.lookup_or_pending_for(JobId::new(1, 20_000 + i), scanner);
+        let expected = if (i as usize) < bound {
+            LocationAnswer::Pending
+        } else {
+            LocationAnswer::Absent
+        };
+        assert_eq!(answer, expected, "scan lookup {i}");
+    }
+    let st = dir.stats();
+    assert_eq!(st.misses_enqueued, 32);
+    assert_eq!(st.misses_dropped_requester, 68);
+    assert_eq!(st.misses_dropped_full, 0);
+    assert_eq!(st.pending, 32);
+    assert_eq!(st.requesters_charged, 1);
+
+    let wanted = JobId::new(1, 30_000);
+    assert_eq!(
+        dir.lookup_or_pending_for(wanted, other),
+        LocationAnswer::Pending
+    );
+    let st = dir.stats();
+    assert_eq!(st.misses_enqueued, 33);
+    assert_eq!(st.pending, 33);
+    assert_eq!(st.requesters_charged, 2);
+
+    // A lookup with no requester is not charged to anyone and is not refused.
+    assert_eq!(
+        dir.lookup_or_pending(JobId::new(1, 30_001)),
+        LocationAnswer::Pending
+    );
+    assert_eq!(dir.stats().requesters_charged, 2);
+
+    fake.release_all();
+    wait_until("queue drains", Duration::from_secs(5), || {
+        dir.stats().pending == 0
+    });
+    let st = dir.stats();
+    assert_eq!(st.requesters_charged, 0);
+    assert_eq!(st.fetches_not_found, 34);
+    let log = fake.call_log();
+    assert_eq!(log.len(), 34);
+    let scanned = log
+        .iter()
+        .filter(|(id, _)| (20_000..20_100).contains(&id.sequence))
+        .count();
+    assert_eq!(scanned, 32);
+    assert_eq!(fake.call_count(wanted), 1);
+}
+
+#[test]
+fn requester_charge_is_released_on_every_exit() {
+    let fake = FakeLocationFetch::new_all_blocked();
+    let clock = Arc::new(ManualClock::new(1_000));
+    let dir = Arc::new(gated_directory(
+        &fake,
+        &clock,
+        LocationResolverConfig {
+            workers: 1,
+            max_pending_per_requester: 2,
+            ..LocationResolverConfig::default()
+        },
+    ));
+    let _guard = fake.release_on_drop();
+
+    let requester = JobId::new(1, 9_100);
+    let id = |n: u64| JobId::new(1, 40_000 + n);
+    let mut probe = 0u64;
+    let mut dropped = 0u64;
+    let mut assert_at_bound = |what: &str| {
+        probe += 1;
+        dropped += 1;
+        assert_eq!(
+            dir.lookup_or_pending_for(JobId::new(1, 50_000 + probe), requester),
+            LocationAnswer::Absent,
+            "{what}"
+        );
+        assert_eq!(dir.stats().misses_dropped_requester, dropped, "{what}");
+        assert_eq!(dir.stats().pending, 2, "{what}");
+    };
+    let enqueue = |n: u64| {
+        assert_eq!(
+            dir.lookup_or_pending_for(id(n), requester),
+            LocationAnswer::Pending,
+            "enqueue {n}"
+        );
+    };
+
+    // One fetch in flight, one queued: the bound.
+    enqueue(1);
+    enqueue(2);
+    fake.wait_for_entered(id(1), 1, Duration::from_secs(5));
+    assert_at_bound("two outstanding");
+
+    // Present.
+    fake.release_once(id(1), Ok(Some(entry(id(1), 10, 7_101, 1))));
+    wait_until("present settles", Duration::from_secs(5), || {
+        dir.stats().fetches_ok == 1
+    });
+    enqueue(3);
+    fake.wait_for_entered(id(2), 1, Duration::from_secs(5));
+    assert_at_bound("after present");
+
+    // Absent.
+    fake.release_once(id(2), Ok(None));
+    wait_until("absent settles", Duration::from_secs(5), || {
+        dir.stats().fetches_not_found == 1
+    });
+    enqueue(4);
+    fake.wait_for_entered(id(3), 1, Duration::from_secs(5));
+    assert_at_bound("after absent");
+
+    // Error.
+    fake.release_once(id(3), Err(LocationFetchError::new("down")));
+    wait_until("error settles", Duration::from_secs(5), || {
+        dir.stats().fetches_failed == 1
+    });
+    enqueue(5);
+    fake.wait_for_entered(id(4), 1, Duration::from_secs(5));
+    assert_at_bound("after error");
+
+    // Discarded by `invalidate`: the charge stays until the fetch returns.
+    dir.invalidate(id(4));
+    assert_at_bound("invalidated, still in flight");
+    fake.release_once(id(4), Ok(Some(entry(id(4), 10, 7_104, 1))));
+    wait_until("invalidated fetch returns", Duration::from_secs(5), || {
+        dir.stats().fetches_ok == 2
+    });
+    assert_eq!(dir.lookup(id(4)), None);
+    assert_eq!(fake.call_count(id(4)), 1);
+    fake.wait_for_entered(id(5), 1, Duration::from_secs(5));
+    // The plain lookup above enqueued id(4) again, charged to nobody.
+    assert_eq!(dir.stats().pending, 2);
+    assert_eq!(dir.stats().requesters_charged, 1);
+    enqueue(6);
+
+    // Discarded by `on_worker_departed`.
+    dir.on_worker_departed(10);
+    fake.release_once(id(5), Ok(Some(entry(id(5), 10, 7_105, 1))));
+    wait_until("departed fetch returns", Duration::from_secs(5), || {
+        dir.stats().fetches_ok == 3
+    });
+    // Outstanding now: id(4) again (nobody's) in flight, id(6) queued.
+    fake.wait_for_entered(id(4), 2, Duration::from_secs(5));
+    enqueue(7);
+    assert_eq!(dir.stats().pending, 3);
+    probe += 1;
+    assert_eq!(
+        dir.lookup_or_pending_for(JobId::new(1, 50_000 + probe), requester),
+        LocationAnswer::Absent
+    );
+
+    // `stop()` drops the queued ones at once; the fetch in flight is nobody's.
+    let stopper = {
+        let dir = Arc::clone(&dir);
+        thread::spawn(move || dir.stop())
+    };
+    wait_until("queued fetches dropped", Duration::from_secs(5), || {
+        dir.stats().pending == 1
+    });
+    assert_eq!(dir.stats().requesters_charged, 0);
+    fake.release_all();
+    stopper.join().unwrap();
+    assert_eq!(dir.stats().pending, 0);
+    assert_eq!(dir.stats().requesters_charged, 0);
+}
+
+#[test]
+fn requester_charge_of_a_fetch_in_flight_at_stop_is_released() {
+    let fake = FakeLocationFetch::new_all_blocked();
+    let clock = Arc::new(ManualClock::new(1_000));
+    let dir = Arc::new(gated_directory(
+        &fake,
+        &clock,
+        LocationResolverConfig {
+            workers: 1,
+            ..LocationResolverConfig::default()
+        },
+    ));
+    let _guard = fake.release_on_drop();
+
+    let requester = JobId::new(1, 9_150);
+    let first = JobId::new(1, 41_000);
+    for n in 0..3u64 {
+        assert_eq!(
+            dir.lookup_or_pending_for(JobId::new(1, 41_000 + n), requester),
+            LocationAnswer::Pending
+        );
+    }
+    fake.wait_for_entered(first, 1, Duration::from_secs(5));
+    let stopper = {
+        let dir = Arc::clone(&dir);
+        thread::spawn(move || dir.stop())
+    };
+    wait_until("queued fetches dropped", Duration::from_secs(5), || {
+        dir.stats().pending == 1
+    });
+    assert_eq!(dir.stats().requesters_charged, 1);
+    fake.release_all();
+    stopper.join().unwrap();
+    assert_eq!(dir.stats().pending, 0);
+    assert_eq!(dir.stats().requesters_charged, 0);
+}
+
+#[test]
+fn an_outstanding_fetch_is_shared_without_a_charge() {
+    let fake = FakeLocationFetch::new_all_blocked();
+    let clock = Arc::new(ManualClock::new(1_000));
+    let dir = gated_directory(
+        &fake,
+        &clock,
+        LocationResolverConfig {
+            workers: 1,
+            max_pending_per_requester: 2,
+            ..LocationResolverConfig::default()
+        },
+    );
+    let _guard = fake.release_on_drop();
+
+    let a = JobId::new(1, 9_200);
+    let b = JobId::new(1, 9_201);
+    let id = |n: u64| JobId::new(1, 42_000 + n);
+
+    // A enqueues Y; B asks for Y and is not charged: B can still enqueue its full bound.
+    assert_eq!(dir.lookup_or_pending_for(id(1), a), LocationAnswer::Pending);
+    assert_eq!(dir.lookup_or_pending_for(id(1), b), LocationAnswer::Pending);
+    assert_eq!(dir.lookup_or_pending_for(id(2), b), LocationAnswer::Pending);
+    assert_eq!(dir.lookup_or_pending_for(id(3), b), LocationAnswer::Pending);
+    assert_eq!(dir.lookup_or_pending_for(id(4), b), LocationAnswer::Absent);
+    assert_eq!(dir.stats().misses_dropped_requester, 1);
+
+    // A reaches its bound, then asks for an ID that B enqueued: shared, not refused.
+    assert_eq!(dir.lookup_or_pending_for(id(5), a), LocationAnswer::Pending);
+    assert_eq!(dir.lookup_or_pending_for(id(6), a), LocationAnswer::Absent);
+    assert_eq!(dir.stats().misses_dropped_requester, 2);
+    assert_eq!(dir.lookup_or_pending_for(id(2), a), LocationAnswer::Pending);
+    assert_eq!(dir.lookup_or_pending_for(id(5), a), LocationAnswer::Pending);
+    let st = dir.stats();
+    assert_eq!(st.misses_dropped_requester, 2);
+    assert_eq!(st.misses_enqueued, 4);
+    assert_eq!(st.pending, 4);
+    assert_eq!(st.requesters_charged, 2);
+}
+
+#[test]
+fn a_refresh_is_charged_and_skipped_at_the_requester_bound_while_the_entry_is_served() {
+    let fake = FakeLocationFetch::new_all_blocked();
+    let clock = Arc::new(ManualClock::new(1_000));
+    let dir = gated_directory(
+        &fake,
+        &clock,
+        LocationResolverConfig {
+            workers: 1,
+            max_pending_per_requester: 1,
+            ..LocationResolverConfig::default()
+        },
+    );
+    let _guard = fake.release_on_drop();
+
+    let requester = JobId::new(1, 9_300);
+    let other = JobId::new(1, 9_301);
+    let first = entry(JobId::new(1, 43_000), 10, 7_300, 1);
+    let second = entry(JobId::new(1, 43_001), 10, 7_301, 1);
+    assert!(dir.insert(first));
+    assert!(dir.insert(second));
+    clock.set_ms(1_000 + 11_000);
+
+    // The first refresh takes the requester's one slot.
+    assert_eq!(
+        dir.lookup_or_pending_for(first.job_id, requester),
+        LocationAnswer::Found(first)
+    );
+    let st = dir.stats();
+    assert_eq!((st.stale_hits, st.misses_enqueued, st.pending), (1, 1, 1));
+    assert_eq!(st.requesters_charged, 1);
+
+    // At the bound: the entry is still served at once, its refresh is left for later.
+    assert_eq!(
+        dir.lookup_or_pending_for(second.job_id, requester),
+        LocationAnswer::Found(second)
+    );
+    let st = dir.stats();
+    assert_eq!((st.stale_hits, st.misses_enqueued, st.pending), (2, 1, 1));
+    assert_eq!(st.refreshes_skipped_requester, 1);
+    assert_eq!(st.misses_dropped_requester, 0);
+
+    // A miss at the bound is refused as before.
+    assert_eq!(
+        dir.lookup_or_pending_for(JobId::new(1, 43_002), requester),
+        LocationAnswer::Absent
+    );
+    assert_eq!(dir.stats().misses_dropped_requester, 1);
+
+    // Its own outstanding refresh is shared, not counted again.
+    assert_eq!(
+        dir.lookup_or_pending_for(first.job_id, requester),
+        LocationAnswer::Found(first)
+    );
+    assert_eq!(dir.stats().refreshes_skipped_requester, 1);
+
+    // Another requester's lookup of the skipped entry enqueues its refresh on its own budget,
+    // and the first requester then shares it.
+    assert_eq!(
+        dir.lookup_or_pending_for(second.job_id, other),
+        LocationAnswer::Found(second)
+    );
+    let st = dir.stats();
+    assert_eq!(
+        (st.misses_enqueued, st.pending, st.requesters_charged),
+        (2, 2, 2)
+    );
+    assert_eq!(
+        dir.lookup_or_pending_for(second.job_id, requester),
+        LocationAnswer::Found(second)
+    );
+    assert_eq!(dir.stats().refreshes_skipped_requester, 1);
+
+    // A lookup with no requester is not bounded.
+    let third = entry(JobId::new(1, 43_003), 10, 7_303, 1);
+    assert!(dir.insert(third));
+    clock.set_ms(1_000 + 22_000);
+    assert_eq!(
+        dir.lookup_or_pending(third.job_id),
+        LocationAnswer::Found(third)
+    );
+    assert_eq!(dir.stats().pending, 3);
+}
+
+#[test]
+fn refreshes_from_one_requester_cannot_fill_the_queue() {
+    // One sandbox that talks to many known peers while the directory is slow: every entry it
+    // uses is due a refresh and no fetch returns.
+    let fake = FakeLocationFetch::new_all_blocked();
+    let clock = Arc::new(ManualClock::new(1_000));
+    let dir = gated_directory(&fake, &clock, LocationResolverConfig::default());
+    let _guard = fake.release_on_drop();
+
+    let busy = JobId::new(1, 9_350);
+    let other = JobId::new(1, 9_351);
+    let known: Vec<LocationEntry> = (0..1_024u64)
+        .map(|n| entry(JobId::new(1, 90_000 + n), 10, 7_400, 1))
+        .collect();
+    for e in &known {
+        assert!(dir.insert(*e));
+    }
+    clock.set_ms(1_000 + 11_000);
+
+    for e in &known {
+        assert_eq!(
+            dir.lookup_or_pending_for(e.job_id, busy),
+            LocationAnswer::Found(*e)
+        );
+    }
+    let st = dir.stats();
+    assert_eq!(st.stale_hits, 1_024);
+    assert_eq!(st.pending, DEFAULT_MAX_PENDING_PER_REQUESTER);
+    assert_eq!(st.requesters_charged, 1);
+    assert_eq!(
+        st.refreshes_skipped_requester as usize,
+        1_024 - DEFAULT_MAX_PENDING_PER_REQUESTER
+    );
+
+    // Another sandbox's first lookup of a new peer still gets a fetch.
+    assert_eq!(
+        dir.lookup_or_pending_for(JobId::new(1, 95_000), other),
+        LocationAnswer::Pending
+    );
+    let st = dir.stats();
+    assert_eq!(st.misses_dropped_full, 0);
+    assert_eq!(st.pending, DEFAULT_MAX_PENDING_PER_REQUESTER + 1);
+    assert_eq!(st.requesters_charged, 2);
+}
+
+#[test]
+fn requester_bound_of_zero_is_one_and_above_max_pending_is_max_pending() {
+    let clock = Arc::new(ManualClock::new(1_000));
+    let requester = JobId::new(1, 9_400);
+
+    let fake = FakeLocationFetch::new_all_blocked();
+    let dir = gated_directory(
+        &fake,
+        &clock,
+        LocationResolverConfig {
+            max_pending_per_requester: 0,
+            ..LocationResolverConfig::default()
+        },
+    );
+    let _guard = fake.release_on_drop();
+    assert_eq!(
+        dir.lookup_or_pending_for(JobId::new(1, 44_000), requester),
+        LocationAnswer::Pending
+    );
+    assert_eq!(
+        dir.lookup_or_pending_for(JobId::new(1, 44_001), requester),
+        LocationAnswer::Absent
+    );
+    assert_eq!(dir.stats().misses_dropped_requester, 1);
+
+    let fake2 = FakeLocationFetch::new_all_blocked();
+    let dir2 = gated_directory(
+        &fake2,
+        &clock,
+        LocationResolverConfig {
+            max_pending: 4,
+            max_pending_per_requester: 100,
+            ..LocationResolverConfig::default()
+        },
+    );
+    let _guard2 = fake2.release_on_drop();
+    for n in 0..4u64 {
+        assert_eq!(
+            dir2.lookup_or_pending_for(JobId::new(1, 44_100 + n), requester),
+            LocationAnswer::Pending
+        );
+    }
+    assert_eq!(
+        dir2.lookup_or_pending_for(JobId::new(1, 44_104), requester),
+        LocationAnswer::Absent
+    );
+    let st = dir2.stats();
+    assert_eq!(st.misses_dropped_requester, 1);
+    assert_eq!(st.misses_dropped_full, 0);
+}
+
+#[test]
+fn requester_charges_return_to_zero_under_concurrent_lookups_and_invalidation() {
+    const REQUESTERS: u64 = 4;
+    const BOUND: usize = 4;
+    const IDS: u64 = 48;
+    const ROUNDS: u64 = 3_000;
+
+    let fake = FakeLocationFetch::new();
+    let clock = Arc::new(ManualClock::new(1_000));
+    let dir = Arc::new(gated_directory(
+        &fake,
+        &clock,
+        LocationResolverConfig {
+            max_pending_per_requester: BOUND,
+            negative_ttl: Duration::ZERO,
+            ..LocationResolverConfig::default()
+        },
+    ));
+    let _guard = fake.release_on_drop();
+
+    let done = Arc::new(AtomicBool::new(false));
+    let disturber = {
+        let dir = Arc::clone(&dir);
+        let done = Arc::clone(&done);
+        thread::spawn(move || {
+            let mut n = 0u64;
+            while !done.load(Ordering::Acquire) {
+                dir.invalidate(JobId::new(1, 60_000 + n % IDS));
+                if n.is_multiple_of(16) {
+                    dir.on_worker_departed(10);
+                }
+                n += 1;
+                thread::yield_now();
+            }
+        })
+    };
+    let mut handles = Vec::new();
+    for r in 0..REQUESTERS {
+        let dir = Arc::clone(&dir);
+        handles.push(thread::spawn(move || {
+            let requester = JobId::new(1, 9_500 + r);
+            let mut x = 0x9E37_79B9_7F4A_7C15u64.wrapping_mul(r + 1);
+            for _ in 0..ROUNDS {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                let _ = dir.lookup_or_pending_for(JobId::new(1, 60_000 + x % IDS), requester);
+            }
+        }));
+    }
+    for h in handles {
+        h.join().unwrap();
+    }
+    done.store(true, Ordering::Release);
+    disturber.join().unwrap();
+
+    wait_until("queue drains", Duration::from_secs(10), || {
+        dir.stats().pending == 0
+    });
+    let st = dir.stats();
+    assert_eq!(st.requesters_charged, 0);
+    assert_eq!(
+        st.misses_enqueued,
+        st.fetches_ok + st.fetches_not_found + st.fetches_failed
+    );
+    assert_eq!(st.misses_enqueued as usize, fake.fetches_left());
+
+    // Every requester has its whole bound again.
+    {
+        let mut gate = fake.state.lock().unwrap();
+        gate.default_blocked = true;
+    }
+    for r in 0..REQUESTERS {
+        let requester = JobId::new(1, 9_500 + r);
+        for n in 0..BOUND as u64 {
+            assert_eq!(
+                dir.lookup_or_pending_for(JobId::new(1, 70_000 + r * 100 + n), requester),
+                LocationAnswer::Pending,
+                "requester {r} slot {n}"
+            );
+        }
+        assert_eq!(
+            dir.lookup_or_pending_for(JobId::new(1, 70_000 + r * 100 + 99), requester),
+            LocationAnswer::Absent
+        );
+    }
 }

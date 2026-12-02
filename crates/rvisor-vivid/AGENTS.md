@@ -7,9 +7,9 @@ Swath: platform. The x86-64 machine is the platform-x86 lead's; the arm64 machin
 Vivid is a second job runtime beside the warden. The warden is a userspace Linux kernel for one process tree. Vivid is a virtual machine monitor: the guest brings its own kernel and this crate is the machine around it. V0 is the first machine, a Linux guest on x86-64 KVM that reaches an `exec` through the guest agent and survives snapshot and restore:
 
 - **Machine loop:** one thread per vCPU on `VcpuFd::run`, exits dispatched to devices, pause and resume, power-off and reset.
-- **virtio over MMIO:** the transport, split virtqueues, and two devices, console and block. Queue notifications arrive by `ioeventfd` and interrupts leave by `irqfd`.
+- **virtio over MMIO:** the transport, split virtqueues, and three devices: the console (`hvc0`), an optional root block device (`/dev/vda`), and an optional second console that is the guest agent's byte channel (`/dev/hvc1`, `MachineConfig::agent_channel`; the embedder's end is a `UnixStream` taken once with `take_agent_channel`, lossless in both directions with backpressure). The device order is fixed, console, then root disk, then agent channel, because it decides which console a Linux guest calls `hvc1`. Queue notifications arrive by `ioeventfd` and interrupts leave by `irqfd`.
 - **Linux direct boot:** an uncompressed kernel image, the boot parameters and command line, and the processor table, written into guest RAM by the monitor.
-- **Save and restore:** the machine configuration, the ISA state blob from the platform crate, and this crate's own device state.
+- **Save and restore:** the machine configuration, the ISA state blob from the platform crate, and this crate's own device state. Bytes on the host side of a device are not saved: console and serial output, `hvc0` input not yet delivered, and whatever is still in the agent channel's socket. `save_state` refuses while a device holds a chain in flight or bytes read from the socket and not yet given to the guest, so the agent quiesces its channel before a save; a restored machine hands out a fresh socket.
 
 Not in V0: PCI, ACPI, firmware, Windows, virtio-net (the network swath adds it on this transport), device passthrough, memory ballooning, and the `JobRuntime` byte, which is proposed only after the V0 proof is on `main`.
 
