@@ -653,6 +653,7 @@ impl SandboxFs {
             init_fs_ctx_id,
             init_fd_table_id,
             console_fds,
+            |_| {},
         )
     }
 
@@ -667,6 +668,7 @@ impl SandboxFs {
         init_fs_ctx_id: u32,
         init_fd_table_id: u32,
         console_fds: Option<&ConsoleFdSnapshot>,
+        pre_restore_ops: impl FnOnce(&Arc<Vfs>),
     ) -> Result<(Self, RestoredVfsState), WardenError> {
         config.validate_export_root()?;
         if !config.volume_mounts.is_empty() && config.volume_pager.is_none() {
@@ -734,6 +736,7 @@ impl SandboxFs {
                 stderr_passthrough: config.stderr_passthrough,
             }),
         );
+        pre_restore_ops(&vfs);
 
         let mut devfs_mount = Handle::INVALID;
         let mut guestfs_mount = Handle::INVALID;

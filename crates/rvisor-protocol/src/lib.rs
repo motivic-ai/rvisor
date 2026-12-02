@@ -9,6 +9,7 @@
 
 pub mod console;
 pub mod constraints;
+pub mod data_grant;
 pub mod exec;
 pub mod ids;
 pub mod peer_auth;
@@ -22,6 +23,15 @@ pub use constraints::{
     JobSchedulingConstraints, LogicalRegion, MAX_CPU_CAPS, MAX_CPU_TOKEN_LEN, MAX_REGION_NAME_LEN,
     ResourceRange, SANDBOXES_PATH_PREFIX, VERSION_ENDPOINT_PATH, VersionInfo,
     X_RVISOR_BINARY_VERSION_HEADER, from_f32_score, validate_region_name, vcpus_f32_to_millis,
+};
+pub use data_grant::{
+    DATA_GRANT_DOMAIN, DATA_GRANT_ENTRY_WIRE_LEN, DATA_GRANT_EPHEMERAL_KINDS_MASK,
+    DATA_GRANT_FIXED_HEADER_LEN, DATA_GRANT_KIND_RANGE, DATA_GRANT_MAGIC, DATA_GRANT_OP_BIT0,
+    DATA_GRANT_OP_BIT1, DATA_GRANT_OP_DELETE, DATA_GRANT_OPS_MASK, DATA_GRANT_SIGNATURE_LEN,
+    DATA_GRANT_VERSION, DataGrant, DataGrantEntry, MAX_DATA_GRANT_AUDIENCE_LEN,
+    MAX_DATA_GRANT_ENTRIES, MAX_DATA_GRANT_LEN, MAX_DATA_GRANT_NAMESPACE_LEN,
+    MAX_DATA_GRANT_SIGNED_LEN, MAX_DATA_OBJECT_KIND, MIN_DATA_OBJECT_KIND,
+    is_valid_data_object_kind,
 };
 
 pub use exec::{

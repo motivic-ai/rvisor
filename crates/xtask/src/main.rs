@@ -170,7 +170,7 @@ fn cmd_check(root: &Path) -> Result<(), String> {
     )?;
 
     println!("==> Running clippy (cargo clippy --workspace --all-targets -- -D warnings)");
-    run_checked(
+    let clippy = run_checked(
         Command::new("cargo").current_dir(root).args([
             "clippy",
             "--workspace",
@@ -180,10 +180,50 @@ fn cmd_check(root: &Path) -> Result<(), String> {
             "warnings",
         ]),
         "cargo clippy",
-    )?;
+    );
+
+    // Clippy has resolved the workspace by now, so a stale lock file has been rewritten. This is
+    // reported beside a clippy failure, so that one does not hide the other.
+    let lockfile = if lockfile_behind_manifests(root) == Some(true) {
+        Err(
+            "Cargo.lock is behind the manifests: cargo rewrote it, and no Cargo.toml has an \
+             uncommitted change. Commit the Cargo.lock that is now in the tree."
+                .to_owned(),
+        )
+    } else {
+        Ok(())
+    };
+    match (clippy, lockfile) {
+        (Err(clippy), Err(lockfile)) => return Err(format!("{clippy}\n{lockfile}")),
+        (clippy, lockfile) => clippy.and(lockfile)?,
+    }
 
     println!("==> All checks passed.");
     Ok(())
+}
+
+/// Whether `Cargo.lock` has an uncommitted change while no `Cargo.toml` has one (changed, staged or
+/// new). With a manifest change pending, a changed lock file is work in progress. `None` when
+/// `root` is not the top of a git checkout.
+fn lockfile_behind_manifests(root: &Path) -> Option<bool> {
+    // Only a repository at `root` itself counts, whatever the directory sits inside and whatever
+    // repository the environment names (a git hook sets these).
+    let ceiling = fs::canonicalize(root).ok()?.parent()?.to_path_buf();
+    let changed = |pathspec: &str| {
+        let output = Command::new("git")
+            .current_dir(root)
+            .env("GIT_CEILING_DIRECTORIES", &ceiling)
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .args(["status", "--porcelain", "--untracked-files=all", "--"])
+            .arg(pathspec)
+            .stderr(Stdio::null())
+            .output()
+            .ok()?;
+        output.status.success().then_some(!output.stdout.is_empty())
+    };
+    Some(changed("Cargo.lock")? && !changed(":(glob)**/Cargo.toml")?)
 }
 
 fn build_cargo_test_args(root: &Path, crate_name: &str, filters: &[String]) -> Vec<String> {
@@ -2613,6 +2653,120 @@ mod tests {
         assert!(!has_forbid_unsafe_attr(
             "fn main() {}\n#![forbid(unsafe_code)]\n"
         ));
+    }
+
+    struct ScratchDir(PathBuf);
+
+    impl ScratchDir {
+        fn new(tag: &str) -> Self {
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            let dir = env::temp_dir().join(format!(
+                "xtask-{tag}-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for ScratchDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn lockfile_is_behind_only_when_it_alone_has_an_uncommitted_change() {
+        let scratch = ScratchDir::new("lockfile");
+        let dir = scratch.0.join("repo");
+        fs::create_dir_all(dir.join("crates/a")).unwrap();
+        fs::write(dir.join("Cargo.lock"), "version = 4\n").unwrap();
+        fs::write(dir.join("Cargo.toml"), "[workspace]\n").unwrap();
+        fs::write(dir.join("crates/a/Cargo.toml"), "[package]\n").unwrap();
+        assert_eq!(lockfile_behind_manifests(&dir), None, "not a checkout");
+
+        // The user's git configuration (hooks, templates, signing) must not reach these commands.
+        let git = |args: &[&str]| {
+            let status = Command::new("git")
+                .current_dir(&dir)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env_remove("GIT_DIR")
+                .env_remove("GIT_WORK_TREE")
+                .env_remove("GIT_INDEX_FILE")
+                .args([
+                    "-c",
+                    "user.name=xtask",
+                    "-c",
+                    "user.email=xtask@example.invalid",
+                ])
+                .args(args)
+                .stdout(Stdio::null())
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?}");
+        };
+        let commit = |message: &str| {
+            git(&["add", "."]);
+            git(&["commit", "-q", "-m", message]);
+        };
+        git(&["init", "-q"]);
+        // The user's configuration may hide untracked files; the check must still see them.
+        git(&["config", "status.showUntrackedFiles", "no"]);
+        assert_eq!(
+            lockfile_behind_manifests(&dir),
+            Some(false),
+            "all of it is new"
+        );
+        let below = dir.join("crates");
+        assert_eq!(lockfile_behind_manifests(&below), None, "not the top");
+        commit("base");
+        assert_eq!(lockfile_behind_manifests(&dir), Some(false));
+
+        let stale = "version = 4\n# an edge cargo added\n";
+        fs::write(dir.join("Cargo.lock"), stale).unwrap();
+        assert_eq!(lockfile_behind_manifests(&dir), Some(true));
+        git(&["add", "Cargo.lock"]);
+        assert_eq!(
+            lockfile_behind_manifests(&dir),
+            Some(true),
+            "staged is not committed"
+        );
+
+        let pending = "work in progress";
+        fs::write(
+            dir.join("crates/a/Cargo.toml"),
+            "[package]\n[dependencies]\n",
+        )
+        .unwrap();
+        assert_eq!(
+            lockfile_behind_manifests(&dir),
+            Some(false),
+            "{pending}: a crate"
+        );
+        git(&["checkout", "-q", "--", "crates/a/Cargo.toml"]);
+        assert_eq!(lockfile_behind_manifests(&dir), Some(true));
+
+        fs::write(dir.join("Cargo.toml"), "[workspace]\nresolver = \"3\"\n").unwrap();
+        assert_eq!(
+            lockfile_behind_manifests(&dir),
+            Some(false),
+            "{pending}: the root"
+        );
+        git(&["checkout", "-q", "--", "Cargo.toml"]);
+
+        fs::create_dir_all(dir.join("crates/b")).unwrap();
+        fs::write(dir.join("crates/b/Cargo.toml"), "[package]\n").unwrap();
+        assert_eq!(
+            lockfile_behind_manifests(&dir),
+            Some(false),
+            "{pending}: a new crate"
+        );
+
+        commit("dependency");
+        assert_eq!(lockfile_behind_manifests(&dir), Some(false));
     }
 
     #[test]

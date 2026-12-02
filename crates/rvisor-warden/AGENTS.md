@@ -5,7 +5,7 @@
 Implement the per-sandbox `rvisor-warden` binary for Gate G1:
 
 - Bind the listening Unix control socket (`--control-socket <path>`) before booting the guest — the warden **never** connects out; the worker connects to it.
-- Speak `rvisor_protocol::WardenControlMessage` over the control socket (`StartColdBoot`, `Ready`, `Terminate`, `QueryStatus`, `Status`, `Exited`, `Error`).
+- Speak `rvisor_protocol::WardenControlMessage` over the control socket (`StartColdBoot`, `Ready`, `GuestReady`, `Terminate`, `QueryStatus`, `Status`, `Exited`, `Error`).
 - Load the cold-boot `Spec` index blob and image ELF blob from `--blob-dir <dir>` using `rvisor-blob` (`B0`).
 - Initialize the process-wide Linux `Host` (`init_host`) and arm64 `ptrace` `Platform` (`R3`), boot the static arm64 ELF binary (`R4`–`R7d`), and reply `WardenControlMessage::Ready` once the sandbox is live.
 - On `Terminate { grace_ms }`, deliver `SIGTERM` to the guest; if the guest does not exit within `grace_ms`, force-terminate it.
@@ -73,4 +73,11 @@ cargo xtask linux-test rvisor-warden acceptance_r8
 - Volume RPCs and extent blobs share the sandbox's `WardenPagerBlobStore` session through a per-sandbox `VolumeFsRegistry`. A per-sandbox recall thread polls `poll_and_handle_recalls(true)` and joins before teardown runs `sync_mount` and unmounts every volume; a failed final publish is reported on stderr and makes direct-mode exit non-zero.
 - Live snapshots fail closed in `FsSnapshotGuard` (across all `SnapshotParts` combinations) while any shared volume is mounted.
 - `--export-root` and `--volume` cannot be combined: an exported root is not tested with a volume mounted over it.
+
+## Guest Readiness (`WardenControlMessage::GuestReady`)
+
+- `Ready` remains the launch acknowledgement sent as soon as the guest is launched (cold boot or manifest).
+- In control-socket mode, the warden unconditionally installs a `GuestReadySink` on `/run/rvisor/ready` after `Ready` has been sent. When the guest first writes `1` (or immediately after `Ready` if the node was already written before sink installation or restored as ready from a snapshot manifest, for both resume and clone), the warden broadcasts `WardenControlMessage::GuestReady` (no payload, `correlation_id = 0`) once to every connected client (protocol version >= 2).
+- Clients that connect later while the sandbox is `Running` receive `GuestReady` replayed once after `HelloAck` (if negotiating version >= 2) or after `Status(Running)` on `QueryStatus` (if no `Hello` was sent).
+- Ordering: `GuestReady` never precedes `Ready`, is suppressed once termination/ending is requested, and is never sent after `Exited` (a client connecting after exit gets `Exited` only).
 
