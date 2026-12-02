@@ -44,7 +44,8 @@ pub use dir_lease::{DirLeaseConfig, DirLeaseManager, MAX_SERVER_DIR_BATCH_OPS, S
 pub use error::{VolumeClientError, wire_code};
 pub use locks::LocalLockTable;
 pub use mount::{
-    DEFAULT_MAX_CONFLICT_REBASE_RETRIES, ExtentConflictPolicy, MountConfig, SharedVolumeMount,
+    DEFAULT_MAX_CONFLICT_REBASE_RETRIES, DEFAULT_RECALL_RETRY_LIMIT, ExtentConflictPolicy,
+    MountConfig, SharedVolumeMount,
 };
 pub use proto::{
     BlobSlice, ByteRangeLock, DirBatchOp, DirEntry, DirLeaseEpoch, EXTENT_ALIGN, Extent,
