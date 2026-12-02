@@ -1516,24 +1516,27 @@ fn wakeup_service_serializes_queued_wait_false_and_clamps_timeout_ms() {
     assert_eq!(bodies.len(), 3);
     assert!(
         bodies[0].contains("\"queued\":8")
+            && bodies[0].contains("\"in_flight\":0")
             && bodies[0].contains("\"timeout_ms\":750")
             && bodies[0].contains("\"wait\":false"),
-        "expected queued=8, timeout_ms=750, wait=false; got {}",
+        "expected queued=8, in_flight=0, timeout_ms=750, wait=false; got {}",
         bodies[0]
     );
     assert!(
         bodies[1].contains("\"queued\":16")
+            && bodies[1].contains("\"in_flight\":0")
             && bodies[1].contains("\"timeout_ms\":5000")
             && bodies[1].contains("\"wait\":false"),
-        "expected queued=16, timeout_ms=5000, wait=false; got {}",
+        "expected queued=16, in_flight=0, timeout_ms=5000, wait=false; got {}",
         bodies[1]
     );
     let expected_cap = format!("\"timeout_ms\":{}", MAX_WAKE_DEMAND_TTL.as_millis());
     assert!(
         bodies[2].contains("\"queued\":32")
+            && bodies[2].contains("\"in_flight\":0")
             && bodies[2].contains(&expected_cap)
             && bodies[2].contains("\"wait\":false"),
-        "expected queued=32, {expected_cap}, wait=false; got {}",
+        "expected queued=32, in_flight=0, {expected_cap}, wait=false; got {}",
         bodies[2]
     );
 }

@@ -4,9 +4,9 @@ use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub const DEFAULT_DIRECTORY_EPOCH: &str = "0123456789abcdef";
 #[allow(dead_code)]
@@ -162,6 +162,7 @@ const MAX_MOCK_HTTP_BODY_BYTES: usize = 1024 * 1024;
 pub struct MockApiServer {
     addr: SocketAddr,
     stop: Arc<AtomicBool>,
+    refuse_connections: Arc<AtomicBool>,
     accept_thread: Option<JoinHandle<()>>,
     conn_threads: Arc<Mutex<Vec<JoinHandle<()>>>>,
     active_streams: Arc<Mutex<HashMap<u64, TcpStream>>>,
@@ -175,6 +176,8 @@ impl MockApiServer {
 
         let stop = Arc::new(AtomicBool::new(false));
         let stop_bg = Arc::clone(&stop);
+        let refuse_connections = Arc::new(AtomicBool::new(false));
+        let refuse_bg = Arc::clone(&refuse_connections);
         let conn_threads: Arc<Mutex<Vec<JoinHandle<()>>>> = Arc::new(Mutex::new(Vec::new()));
         let conn_threads_bg = Arc::clone(&conn_threads);
         let active_streams: Arc<Mutex<HashMap<u64, TcpStream>>> =
@@ -191,6 +194,10 @@ impl MockApiServer {
                             if stop_bg.load(Ordering::Acquire) {
                                 let _ = stream.shutdown(Shutdown::Both);
                                 break;
+                            }
+                            if refuse_bg.load(Ordering::Acquire) {
+                                let _ = stream.shutdown(Shutdown::Both);
+                                continue;
                             }
                             let conn_id = next_conn_id.fetch_add(1, Ordering::Relaxed);
                             if let Ok(clone) = stream.try_clone() {
@@ -230,6 +237,7 @@ impl MockApiServer {
         Self {
             addr,
             stop,
+            refuse_connections,
             accept_thread: Some(accept_thread),
             conn_threads,
             active_streams,
@@ -238,6 +246,13 @@ impl MockApiServer {
 
     pub fn addr(&self) -> SocketAddr {
         self.addr
+    }
+
+    /// When `true`, incoming TCP connections are immediately closed without invoking the handler,
+    /// simulating an unreachable/unresponsive API while preserving the bound port for recovery.
+    #[allow(dead_code)]
+    pub fn set_refuse_connections(&self, refuse: bool) {
+        self.refuse_connections.store(refuse, Ordering::Release);
     }
 }
 
@@ -436,4 +451,167 @@ fn percent_decode(s: &str) -> String {
         i += 1;
     }
     String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Parsed body received on `POST /v1/internal/ingress/wakeup`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[allow(dead_code)]
+pub struct RecordedWakeBody {
+    pub service_id: String,
+    pub queued: u64,
+    pub in_flight: u64,
+    pub timeout_ms: u64,
+    pub wait: bool,
+    pub arrived_at: Instant,
+}
+
+#[allow(dead_code)]
+fn extract_json_field<'a>(body: &'a str, key: &str) -> Option<&'a str> {
+    let needle = format!("\"{key}\":");
+    let start = body.find(&needle)? + needle.len();
+    let rest = body[start..].trim_start();
+    if let Some(after_quote) = rest.strip_prefix('"') {
+        let mut end = 0;
+        let bytes = after_quote.as_bytes();
+        while end < bytes.len() {
+            if bytes[end] == b'\\' {
+                end += 2;
+                continue;
+            }
+            if bytes[end] == b'"' {
+                return Some(&after_quote[..end]);
+            }
+            end += 1;
+        }
+        None
+    } else {
+        let end = rest
+            .find(|c: char| c == ',' || c == '}' || c.is_ascii_whitespace())
+            .unwrap_or(rest.len());
+        Some(&rest[..end])
+    }
+}
+
+/// Parse a `POST /v1/internal/ingress/wakeup` JSON body into a [`RecordedWakeBody`].
+#[allow(dead_code)]
+pub fn parse_wake_body(raw: &[u8]) -> Result<RecordedWakeBody, String> {
+    let text = std::str::from_utf8(raw).map_err(|e| format!("non-utf8 wake body: {e}"))?;
+    let service_id = extract_json_field(text, "service_id")
+        .ok_or_else(|| format!("missing service_id in wake body: {text}"))?
+        .to_owned();
+    let queued = extract_json_field(text, "queued")
+        .ok_or_else(|| format!("missing queued in wake body: {text}"))?
+        .parse::<u64>()
+        .map_err(|e| format!("invalid queued in wake body {text}: {e}"))?;
+    let in_flight = extract_json_field(text, "in_flight")
+        .ok_or_else(|| format!("missing in_flight in wake body: {text}"))?
+        .parse::<u64>()
+        .map_err(|e| format!("invalid in_flight in wake body {text}: {e}"))?;
+    let timeout_ms = extract_json_field(text, "timeout_ms")
+        .ok_or_else(|| format!("missing timeout_ms in wake body: {text}"))?
+        .parse::<u64>()
+        .map_err(|e| format!("invalid timeout_ms in wake body {text}: {e}"))?;
+    let wait = match extract_json_field(text, "wait") {
+        Some("true") => true,
+        Some("false") => false,
+        other => return Err(format!("invalid wait ({other:?}) in wake body: {text}")),
+    };
+    Ok(RecordedWakeBody {
+        service_id,
+        queued,
+        in_flight,
+        timeout_ms,
+        wait,
+        arrived_at: Instant::now(),
+    })
+}
+
+/// Gated recorder for parsed `POST /v1/internal/ingress/wakeup` bodies.
+#[derive(Default)]
+#[allow(dead_code)]
+pub struct WakeRecorder {
+    entries: Mutex<Vec<RecordedWakeBody>>,
+    cv: Condvar,
+}
+
+#[allow(dead_code)]
+impl WakeRecorder {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn record_raw(&self, raw: &[u8]) -> RecordedWakeBody {
+        let parsed = parse_wake_body(raw).expect("valid wake JSON body");
+        let mut guard = self.entries.lock().unwrap();
+        guard.push(parsed.clone());
+        self.cv.notify_all();
+        parsed
+    }
+
+    pub fn snapshot(&self) -> Vec<RecordedWakeBody> {
+        self.entries.lock().unwrap().clone()
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.lock().unwrap().len()
+    }
+
+    pub fn count_for(&self, service_id: &str) -> usize {
+        self.entries
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|e| e.service_id == service_id)
+            .count()
+    }
+
+    /// Block until `pred` holds on the recorded slice or `limit` elapses, returning a snapshot.
+    pub fn wait_until(
+        &self,
+        limit: Duration,
+        what: &str,
+        mut pred: impl FnMut(&[RecordedWakeBody]) -> bool,
+    ) -> Vec<RecordedWakeBody> {
+        let deadline = Instant::now() + limit;
+        let mut guard = self.entries.lock().unwrap();
+        while !pred(&guard) {
+            let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+                panic!(
+                    "timed out waiting for {what} after {limit:?}; recorded={:?}",
+                    *guard
+                );
+            };
+            if left.is_zero() {
+                panic!(
+                    "timed out waiting for {what} after {limit:?}; recorded={:?}",
+                    *guard
+                );
+            }
+            let (g, _) = self.cv.wait_timeout(guard, left).unwrap();
+            guard = g;
+        }
+        guard.clone()
+    }
+
+    /// Wait for `window` verifying that `self.len()` never grows above `expected_len`.
+    pub fn assert_quiet_for(&self, expected_len: usize, window: Duration, what: &str) {
+        let deadline = Instant::now() + window;
+        let mut guard = self.entries.lock().unwrap();
+        loop {
+            assert_eq!(
+                guard.len(),
+                expected_len,
+                "{what}: unexpected wake/report arrived during quiet window: {:?}",
+                &guard[expected_len.min(guard.len())..]
+            );
+            let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+                return;
+            };
+            if left.is_zero() {
+                return;
+            }
+            let (g, _) = self.cv.wait_timeout(guard, left).unwrap();
+            guard = g;
+        }
+    }
 }

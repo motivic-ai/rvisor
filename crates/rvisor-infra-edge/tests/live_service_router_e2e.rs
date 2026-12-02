@@ -1024,3 +1024,202 @@ fn live_cross_process_service_router_tls13_scale_from_zero_and_multi_cert_sni() 
         },
     );
 }
+
+#[test]
+fn live_cross_process_service_router_periodic_load_report_against_real_api() {
+    let tmp = TempDir::new();
+    let (_api_guard, api_addr) = start_api(&tmp);
+    let admin_auth = format!("Bearer {ADMIN_KEY}");
+    let admin_h = [("Authorization", admin_auth.as_str())];
+
+    let tenant_id = 11u64;
+    let service_id = "svc-load-live";
+    let host = "load-live.apps.rvisor.local";
+
+    let t_resp = api_http(
+        api_addr,
+        "POST",
+        "/v1/tenants",
+        &admin_h,
+        &format!(r#"{{"tenant_id":{tenant_id},"name":"load-live-tenant","issue_key":true}}"#),
+    );
+    assert_eq!(t_resp.status, 201, "create tenant: {}", t_resp.body);
+    let tenant_key = json_str(&t_resp.body, "api_key").expect("tenant api_key");
+    let tenant_auth = format!("Bearer {tenant_key}");
+    let tenant_h = [("Authorization", tenant_auth.as_str())];
+
+    let cold_route = format!(
+        r#"{{
+            "hostname": "{host}",
+            "exposure_mode": "shared_proxy",
+            "target": {{
+                "kind": "replica_pool",
+                "service_id": "{service_id}",
+                "tenant_id": {tenant_id},
+                "network_id": {tenant_id},
+                "balancing_policy": "least_in_flight",
+                "scale_from_zero": true,
+                "drain_timeout_ms": 5000,
+                "replicas": []
+            }}
+        }}"#
+    );
+    let r = api_http(
+        api_addr,
+        "POST",
+        "/v1/ingress/routes",
+        &tenant_h,
+        &cold_route,
+    );
+    assert_eq!(r.status, 201, "seed cold route: {}", r.body);
+
+    let rt_resp = api_http(
+        api_addr,
+        "POST",
+        &format!("/v1/internal/services/{service_id}/router-tokens"),
+        &admin_h,
+        r#"{"label":"load-live-router"}"#,
+    );
+    assert_eq!(rt_resp.status, 201, "issue router token: {}", rt_resp.body);
+    let router_token = json_str(&rt_resp.body, "token").expect("router token");
+
+    let st_resp = api_http(
+        api_addr,
+        "POST",
+        &format!("/v1/services/{service_id}/tokens"),
+        &tenant_h,
+        r#"{"label":"load-live-client"}"#,
+    );
+    assert_eq!(st_resp.status, 201, "issue service token: {}", st_resp.body);
+    let service_token = json_str(&st_resp.body, "token").expect("service token");
+
+    // Spawn the real `service-router` binary with --scale-from-zero, extended
+    // --cold-start-timeout-ms 120000 (> 60 s), and --load-report-ms 1000, capturing stderr.
+    let router_args = vec![
+        "service-router".to_owned(),
+        "--listen".to_owned(),
+        "127.0.0.1:0".to_owned(),
+        "--service-id".to_owned(),
+        service_id.to_owned(),
+        "--tenant-id".to_owned(),
+        tenant_id.to_string(),
+        "--api".to_owned(),
+        api_addr.to_string(),
+        "--router-token".to_owned(),
+        router_token,
+        "--api-host-check".to_owned(),
+        "--host-cache-ttl-ms".to_owned(),
+        "200".to_owned(),
+        "--auth-poll-ms".to_owned(),
+        "100".to_owned(),
+        "--scale-from-zero".to_owned(),
+        "--wakeup-token".to_owned(),
+        ADMIN_KEY.to_owned(),
+        "--cold-start-timeout-ms".to_owned(),
+        "120000".to_owned(),
+        "--load-report-ms".to_owned(),
+        "1000".to_owned(),
+    ];
+    let mut child = Command::new(env!("CARGO_BIN_EXE_rvisor-infra-edge"))
+        .args(&router_args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn service-router");
+    let stdout = child.stdout.take().expect("stdout piped");
+    let mut stderr = child.stderr.take().expect("stderr piped");
+    let mut router_guard = ChildGuard(Some(child));
+
+    let stderr_thread = thread::spawn(move || {
+        let mut buf = String::new();
+        let _ = stderr.read_to_string(&mut buf);
+        buf
+    });
+
+    let mut line = String::new();
+    let n = BufReader::new(stdout)
+        .read_line(&mut line)
+        .expect("read ready line");
+    assert!(n > 0, "service-router exited before ready");
+    let router_addr: SocketAddr = line
+        .split_whitespace()
+        .find_map(|w| w.strip_prefix("listen="))
+        .unwrap_or_else(|| panic!("no listen= in ready line: {line:?}"))
+        .parse()
+        .expect("parse router listen addr");
+
+    // Wait for auth feed to ingest the initial snapshot.
+    thread::sleep(Duration::from_millis(200));
+
+    let replica = LiveReplica::start("LIVE_LOAD_REPORT_OK");
+    let replica_addr = replica.addr;
+
+    // Hold the cold request past one full 1000 ms load-report period so at least one periodic
+    // load report posts to the real `rvisor-infra-api` binary during the hold, then register the
+    // ready replica and confirm the request succeeds cleanly.
+    let scaler_auth = admin_auth.clone();
+    let scaler_thread = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(1_300));
+        let warm_route = format!(
+            r#"{{
+                "tenant_id": {tenant_id},
+                "hostname": "{host}",
+                "exposure_mode": "shared_proxy",
+                "target": {{
+                    "kind": "replica_pool",
+                    "service_id": "{service_id}",
+                    "tenant_id": {tenant_id},
+                    "network_id": {tenant_id},
+                    "balancing_policy": "least_in_flight",
+                    "scale_from_zero": true,
+                    "drain_timeout_ms": 5000,
+                    "replicas": [
+                        {{ "job_id": "0:99", "endpoint": "{replica_addr}", "state": "ready" }}
+                    ]
+                }}
+            }}"#
+        );
+        let w = api_http(
+            api_addr,
+            "POST",
+            "/v1/ingress/routes",
+            &[("Authorization", scaler_auth.as_str())],
+            &warm_route,
+        );
+        assert_eq!(w.status, 201, "register live replica route: {}", w.body);
+    });
+
+    let mut s =
+        TcpStream::connect_timeout(&router_addr, Duration::from_secs(5)).expect("connect router");
+    s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    let req = format!(
+        "GET /hello HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {service_token}\r\nConnection: close\r\n\r\n"
+    );
+    s.write_all(req.as_bytes()).unwrap();
+    let mut raw = Vec::new();
+    let _ = s.read_to_end(&mut raw);
+    let text = String::from_utf8_lossy(&raw).into_owned();
+    let (head, resp_body) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+    let status: u16 = head
+        .split_whitespace()
+        .nth(1)
+        .and_then(|c| c.parse().ok())
+        .unwrap_or_else(|| panic!("bad router response: {text}"));
+    scaler_thread.join().expect("scaler thread");
+
+    assert_eq!(status, 200, "cold request failed: {resp_body}");
+    assert_eq!(resp_body, "LIVE_LOAD_REPORT_OK");
+    assert_eq!(replica.hits.load(Ordering::Acquire), 1);
+
+    // Stop the router so stderr closes cleanly, and assert zero load-report failures were logged.
+    if let Some(mut c) = router_guard.0.take() {
+        let _ = c.kill();
+        let _ = c.wait();
+    }
+    let stderr_text = stderr_thread.join().expect("join stderr reader");
+    assert!(
+        !stderr_text.contains("load report failed"),
+        "unexpected load-report errors against real API binary: {stderr_text:?}"
+    );
+}

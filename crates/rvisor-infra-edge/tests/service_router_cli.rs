@@ -573,8 +573,31 @@ fn cli_router_refuses_backend_with_api_host_check() {
 fn cli_router_refuses_cold_start_timeout_above_ceiling() {
     let dead_api = DeadPort::reserve();
     let api = dead_api.addr().to_string();
-    for (with_backend, extra) in [
-        (true, vec!["--public", "--cold-start-timeout-ms", "60001"]),
+
+    // Without --scale-from-zero (no periodic load reporter), the ceiling stays 60000 ms.
+    for (with_backend, extra, expected_limit) in [
+        (
+            true,
+            vec!["--public", "--cold-start-timeout-ms", "60001"],
+            "60000",
+        ),
+        (
+            false,
+            vec![
+                "--api",
+                api.as_str(),
+                "--api-host-check",
+                "--cold-start-timeout-ms",
+                "120000",
+            ],
+            "60000",
+        ),
+        (
+            true,
+            vec!["--public", "--cold-start-timeout-ms", "0"],
+            "60000",
+        ),
+        // With --scale-from-zero (periodic load reporter running), the ceiling is 600000 ms.
         (
             false,
             vec![
@@ -583,10 +606,22 @@ fn cli_router_refuses_cold_start_timeout_above_ceiling() {
                 "--api-host-check",
                 "--scale-from-zero",
                 "--cold-start-timeout-ms",
-                "60001",
+                "600001",
             ],
+            "600000",
         ),
-        (true, vec!["--public", "--cold-start-timeout-ms", "0"]),
+        (
+            false,
+            vec![
+                "--api",
+                api.as_str(),
+                "--api-host-check",
+                "--scale-from-zero",
+                "--cold-start-timeout-ms",
+                "0",
+            ],
+            "600000",
+        ),
     ] {
         let _dead_backend;
         let mut args = if with_backend {
@@ -607,14 +642,94 @@ fn cli_router_refuses_cold_start_timeout_above_ceiling() {
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(!stdout.contains("ready"), "{extra:?} started: {stdout}");
         assert!(
-            stderr.contains("60000"),
-            "{extra:?} error should name the 60000 ms limit, got stderr: {stderr}"
+            stderr.contains(expected_limit),
+            "{extra:?} error should name the {expected_limit} ms limit, got stderr: {stderr}"
         );
     }
 
-    // At the ceiling (60000 ms), startup succeeds cleanly.
+    // Without --scale-from-zero, at the 60000 ms ceiling startup succeeds cleanly.
     let (_g, at) = spawn_router(&["--public", "--cold-start-timeout-ms", "60000"]);
     assert_eq!(status(at, None), 502);
+
+    // With --scale-from-zero --api-host-check, 120000 ms and 600000 ms are accepted.
+    for timeout_ms in ["120000", "600000"] {
+        let mut args = base_args_no_backend();
+        args.extend(
+            [
+                "--api",
+                api.as_str(),
+                "--api-host-check",
+                "--scale-from-zero",
+                "--cold-start-timeout-ms",
+                timeout_ms,
+            ]
+            .into_iter()
+            .map(str::to_owned),
+        );
+        let (_child, _addr, ready) = spawn_router_with_args(&args);
+        assert!(
+            ready.contains("members=api"),
+            "expected ready router with --cold-start-timeout-ms {timeout_ms}, got: {ready:?}"
+        );
+    }
+}
+
+#[test]
+fn cli_router_validates_load_report_ms_range() {
+    let dead_api = DeadPort::reserve();
+    let api = dead_api.addr().to_string();
+
+    for bad in ["500", "0", "999", "20001", "not-a-number"] {
+        let mut args = base_args_no_backend();
+        args.extend(
+            [
+                "--api",
+                api.as_str(),
+                "--api-host-check",
+                "--scale-from-zero",
+                "--load-report-ms",
+                bad,
+            ]
+            .into_iter()
+            .map(str::to_owned),
+        );
+        let out = Command::new(env!("CARGO_BIN_EXE_rvisor-infra-edge"))
+            .args(&args)
+            .stdin(Stdio::null())
+            .output()
+            .expect("run service-router");
+        assert!(
+            !out.status.success(),
+            "--load-report-ms {bad} must refuse to start"
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!stdout.contains("ready"), "unexpected ready: {stdout}");
+        assert!(
+            stderr.contains("--load-report-ms") && stderr.contains("1000..=20000"),
+            "--load-report-ms {bad} stderr must name flag and its range, got: {stderr}"
+        );
+    }
+
+    // At the 1000 ms minimum, startup succeeds cleanly.
+    let mut ok_args = base_args_no_backend();
+    ok_args.extend(
+        [
+            "--api",
+            api.as_str(),
+            "--api-host-check",
+            "--scale-from-zero",
+            "--load-report-ms",
+            "1000",
+        ]
+        .into_iter()
+        .map(str::to_owned),
+    );
+    let (_child, _addr, ready) = spawn_router_with_args(&ok_args);
+    assert!(
+        ready.contains("members=api"),
+        "expected ready router with --load-report-ms 1000, got: {ready:?}"
+    );
 }
 
 #[test]
