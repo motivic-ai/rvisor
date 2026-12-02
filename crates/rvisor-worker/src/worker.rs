@@ -38,7 +38,7 @@ use crate::cgroup::{
     CgroupPolicy, CgroupSeriesFds, CgroupSeriesSample, CgroupV2Hook, SERIES_READ_BUF_LEN,
     detect_delegated_cgroup_root,
 };
-use crate::cli::WorkerConfig;
+use crate::cli::{VividConfig, WorkerConfig};
 use crate::console::{Console, ConsoleHub, RING_BYTES};
 use crate::exposure::{
     ExposureConfig, ExposureTracker, SnapshotBackend, SnapshotTask, WardenSnapshotBackend,
@@ -796,6 +796,8 @@ pub struct WorkerShared {
     telemetry_interval_ms: u32,
     pool: WardenPool,
     net: Option<WorkerNet>,
+    /// Set when this worker advertises the `vivid` runtime.
+    vivid: Option<VividConfig>,
     data_config: Option<WardenDataConfig>,
     snapshot_backend: Arc<dyn SnapshotBackend>,
     spec_validator: Option<Arc<dyn SpecValidatorHook>>,
@@ -1168,6 +1170,7 @@ impl WorkerShared {
             telemetry_interval_ms: 1_000,
             pool: WardenPool::disabled(),
             net: None,
+            vivid: None,
             data_config: None,
             snapshot_backend,
             spec_validator: None,
@@ -1464,6 +1467,10 @@ impl WorkerShared {
 
     pub(crate) fn has_data_endpoint(&self) -> bool {
         self.data_config.is_some()
+    }
+
+    pub(crate) fn vivid(&self) -> Option<&VividConfig> {
+        self.vivid.as_ref()
     }
 
     pub(crate) fn warden_data_args(&self, tenant_id: TenantId) -> Vec<String> {
@@ -2092,10 +2099,11 @@ pub fn run(mut config: WorkerConfig) -> io::Result<()> {
                 used_cpu_millis = used_cpu_millis.saturating_add(active.limits.cpu_millis);
                 used_memory_mib = used_memory_mib.saturating_add(active.limits.memory_mib);
                 let initial_bytes = u64::from(active.limits.memory_mib).saturating_mul(1024 * 1024);
-                let outcome = if active.is_image_build || active.runtime == JobRuntime::Bare {
-                    PreemptionOutcome::Terminate
-                } else {
+                let warden = active.runtime == JobRuntime::Rvisor && !active.is_image_build;
+                let outcome = if warden {
                     PreemptionOutcome::Move
+                } else {
+                    PreemptionOutcome::Terminate
                 };
                 exposure.register_job(active.job_id, initial_bytes, outcome, Instant::now());
                 let endpoint = active.control_socket_path.to_string_lossy().into_owned();
@@ -2107,8 +2115,7 @@ pub fn run(mut config: WorkerConfig) -> io::Result<()> {
                         control_endpoint: endpoint,
                     },
                 );
-                let is_checkpointable =
-                    !active.is_image_build && !matches!(active.runtime, JobRuntime::Bare);
+                let is_checkpointable = warden;
                 recovered_sandboxes.insert(
                     active.job_id,
                     ActiveSandboxEntry {
@@ -2172,11 +2179,14 @@ pub fn run(mut config: WorkerConfig) -> io::Result<()> {
 
     // 1. Fast host capability probe (off network/DNS).
     let probe_start = Instant::now();
-    let probe = probe_host(&ProbeOptions {
+    let mut probe = probe_host(&ProbeOptions {
         reclaimable: config.reclaimable,
         reclaim_notice_ms: config.reclaim_notice_ms,
         warden_bin: warden_bin.clone(),
     });
+    let tool_dirs: Vec<PathBuf> =
+        env::split_paths(&env::var_os("PATH").unwrap_or_default()).collect();
+    let vivid = crate::vivid::advertise(config.vivid.clone(), &mut probe, &tool_dirs);
     let identity = config.identity.clone().unwrap_or_else(default_identity);
     let probe_us = elapsed_us(probe_start);
 
@@ -2526,6 +2536,7 @@ pub fn run(mut config: WorkerConfig) -> io::Result<()> {
         telemetry_interval_ms: join_resp.telemetry_interval_ms,
         pool,
         net,
+        vivid,
         data_config,
         snapshot_backend: Arc::new(WardenSnapshotBackend),
         spec_validator,
@@ -3403,15 +3414,19 @@ fn admit_fresh_item(
     let bare = matches!(item.source, SpawnSource::Bare { .. });
     let is_image_build = matches!(item.source, SpawnSource::ImageBuild { .. });
     let self_supervised = bare || is_image_build;
+    let vivid = item.runtime == JobRuntime::Vivid;
+    // An rvisor sandbox under a warden: the one kind with a pool, a console, a NIC, GPUs
+    // and, so far, a snapshot.
+    let warden = !self_supervised && !vivid;
     let self_bin = if self_supervised && bare::SUPPORTED {
         env::current_exe().ok()
     } else {
         None
     };
-    let outcome = if self_supervised {
-        PreemptionOutcome::Terminate
-    } else {
+    let outcome = if warden {
         PreemptionOutcome::Move
+    } else {
+        PreemptionOutcome::Terminate
     };
 
     // Enforce the exact same `<= now_ms` cutoff used by `prune_expired_entries`
@@ -3425,11 +3440,11 @@ fn admit_fresh_item(
         Some(RefusalReason::Draining)
     } else if let Err(reason) = spec_validation {
         Some(reason)
-    } else if bare != (item.runtime == JobRuntime::Bare) {
+    } else if bare != (item.runtime == JobRuntime::Bare) || (is_image_build && vivid) {
         Some(RefusalReason::InvalidSpec)
     } else if (is_manifest && shared.negotiated_protocol_version < 2)
         || (self_supervised && self_bin.is_none())
-        || item.runtime == JobRuntime::Vivid
+        || (vivid && shared.vivid.is_none())
     {
         Some(RefusalReason::UnsupportedBuild)
     } else if state.sandboxes.contains_key(&item.job_id) {
@@ -3463,12 +3478,12 @@ fn admit_fresh_item(
     // GPU jobs, self-supervised jobs (bare and image-build), and data-scoped
     // jobs must never consume an idle pre-started warden (data-scoped jobs
     // carry a per-tenant `--data-namespace` at warden spawn time).
-    let gpu_count: u16 = if !self_supervised && shared.gpu_broker.is_some() {
+    let gpu_count: u16 = if warden && shared.gpu_broker.is_some() {
         1
     } else {
         0
     };
-    let prestarted = if self_supervised || gpu_count > 0 || shared.has_data_endpoint() {
+    let prestarted = if !warden || gpu_count > 0 || shared.has_data_endpoint() {
         None
     } else {
         shared.pool.try_acquire()
@@ -3498,7 +3513,7 @@ fn admit_fresh_item(
     let runtime = if self_supervised {
         JobRuntime::Bare
     } else {
-        JobRuntime::Rvisor
+        item.runtime
     };
     let console = match runtime {
         JobRuntime::Rvisor => match &prestarted {
@@ -3536,7 +3551,7 @@ fn admit_fresh_item(
             control: Arc::clone(&control),
             console: console.clone(),
             tenant_id: item.tenant_id,
-            is_checkpointable: !self_supervised,
+            is_checkpointable: warden,
             has_gpu: gpu_count > 0,
         },
     );
@@ -3559,7 +3574,11 @@ fn admit_fresh_item(
     state
         .exposure
         .register_job(item.job_id, initial_exposure_bytes, outcome, now);
-    let job_dir = self_supervised.then(|| bare::job_dir(&exit_journal_path));
+    let job_dir = (!warden).then(|| bare::job_dir(&exit_journal_path));
+    let warden_bin = match &shared.vivid {
+        Some(config) if vivid => config.monitor_bin.clone(),
+        _ => self_bin.unwrap_or_else(|| shared.warden_bin.clone()),
+    };
 
     Ok(ItemAdmission::Launch(Box::new(FreshLaunchSpec {
         item,
@@ -3568,7 +3587,8 @@ fn admit_fresh_item(
         max_warden_protocol_version: shared.negotiated_protocol_version,
         socket_path,
         exit_journal_path,
-        warden_bin: self_bin.unwrap_or_else(|| shared.warden_bin.clone()),
+        runtime,
+        warden_bin,
         job_dir,
         inherit_warden_stdout: shared.inherit_warden_stdout,
         blob_dir: shared.blob_dir.clone(),
@@ -5310,6 +5330,7 @@ mod tests {
             telemetry_interval_ms: 1_000,
             pool: WardenPool::disabled(),
             net: None,
+            vivid: None,
             data_config: None,
             snapshot_backend: backend,
             spec_validator: None,
@@ -6476,6 +6497,7 @@ mod tests {
             max_warden_protocol_version: PROTOCOL_VERSION,
             socket_path,
             exit_journal_path,
+            runtime: JobRuntime::Bare,
             warden_bin: stub_bin,
             job_dir: Some(bare_job_dir),
             inherit_warden_stdout: false,
@@ -6503,6 +6525,262 @@ mod tests {
 
         let exits = exit_calls.lock().unwrap();
         assert_eq!(*exits, vec![(job_id, attempt.0, epoch)]);
+    }
+
+    fn vivid_item(job_id: JobId, source: SpawnSource) -> SpawnItem {
+        SpawnItem {
+            request_id: [job_id.sequence as u8; 16],
+            job_id,
+            attempt: Attempt(1),
+            epoch: PlacementEpoch(2),
+            source,
+            mode: rvisor_protocol::SpawnMode::Clone,
+            runtime: JobRuntime::Vivid,
+            limits: JobLimits {
+                cpu_millis: 500,
+                memory_mib: 64,
+            },
+            deadline_unix_ms: now_unix_ms() + 60_000,
+            tenant_id: 7,
+            environment_id: 0,
+            mesh_ids: [0; 4],
+        }
+    }
+
+    /// A worker with `vivid` set, a control-plane writer, and the end its replies arrive on.
+    fn vivid_test_worker(
+        tmp: &TestTempDir,
+        vivid: Option<VividConfig>,
+        hooks: Vec<Arc<dyn JobLifecycleHook>>,
+    ) -> (Arc<WorkerShared>, Arc<FrameWriter>, TcpStream) {
+        let mut inner = Arc::try_unwrap(make_test_shared(
+            tmp,
+            test_worker_state(30_000, 5_000),
+            Arc::new(LocalSnapshotBackend),
+            None,
+        ))
+        .ok()
+        .expect("unique Arc");
+        inner.vivid = vivid;
+        inner.job_lifecycle_hooks = hooks;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        server
+            .set_read_timeout(Some(Duration::from_secs(20)))
+            .unwrap();
+        let writer = Arc::new(FrameWriter::with_protocol_version(client, PROTOCOL_VERSION));
+        (Arc::new(inner), writer, server)
+    }
+
+    fn spawn_one(shared: &Arc<WorkerShared>, writer: &Arc<FrameWriter>, item: SpawnItem) {
+        let batch = SpawnBatch {
+            leader_term: LeaderTerm(1),
+            lease_term: LeaseTerm(1),
+            items: vec![item],
+        };
+        handle_spawn_batch(shared, writer, 9, batch).unwrap();
+    }
+
+    /// A Vivid job goes to the monitor with the monitor's own command line and a job
+    /// directory, is a job with no snapshot yet, and leaves nothing behind when it ends.
+    #[test]
+    fn a_vivid_job_starts_under_the_monitor_and_leaves_nothing_behind() {
+        use rvisor_warden_control::WardenControlMessage;
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::net::UnixListener;
+
+        struct Seen(Arc<Mutex<Vec<JobRuntime>>>);
+        impl JobLifecycleHook for Seen {
+            fn after_spawn(&self, ctx: &JobSpawnContext) -> io::Result<()> {
+                self.0.lock().unwrap().push(ctx.runtime);
+                Ok(())
+            }
+            fn on_exit_committed(&self, _: JobId, _: u32, _: PlacementEpoch) {}
+        }
+
+        let tmp = TestTempDir::new("rvisor-unit-vivid-launch");
+        // The stand-in records its arguments once its job directory exists, and stays up.
+        let argv = tmp.0.join("monitor-argv");
+        let monitor_bin = tmp.0.join("fake-monitor.sh");
+        fs::write(
+            &monitor_bin,
+            format!(
+                "#!/bin/sh\n[ -d \"$2\" ] && printf '%s\\n' \"$@\" > \"{0}.tmp\" && mv \"{0}.tmp\" \"{0}\"\nexec sleep 20\n",
+                argv.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&monitor_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let runtimes = Arc::new(Mutex::new(Vec::new()));
+        let (shared, writer, mut replies) = vivid_test_worker(
+            &tmp,
+            Some(VividConfig {
+                monitor_bin,
+                monitor_args: vec!["--kernel=/boot/vmlinux".into()],
+            }),
+            vec![Arc::new(Seen(Arc::clone(&runtimes)))],
+        );
+
+        let job_id = JobId::new(3, 41);
+        let item = vivid_item(job_id, SpawnSource::ColdBoot { spec: BlobId::ZERO });
+        let (socket_path, exit_journal_path) =
+            shared.sandbox_paths(job_id, item.attempt, item.epoch);
+        let job_dir = bare::job_dir(&exit_journal_path);
+
+        // The monitor's control socket: `Ready` to the start, the guest's exit when told.
+        let (finish, finished) = std::sync::mpsc::channel::<()>();
+        let (sock, argv_written) = (socket_path.clone(), argv.clone());
+        let monitor = thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !argv_written.exists() && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(5));
+            }
+            let listener = UnixListener::bind(&sock).unwrap();
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = crate::wire::WardenFrameReader::new();
+            let crate::wire::FrameRead::Frame(_, WardenControlMessage::StartColdBoot(start)) =
+                reader.read_next(&mut stream).unwrap()
+            else {
+                panic!("expected StartColdBoot");
+            };
+            let mut send = |msg: WardenControlMessage, seq| {
+                crate::wire::write_warden_frame_with_version(
+                    &mut stream,
+                    DEFAULT_FRAME_VERSION,
+                    &msg,
+                    seq,
+                )
+                .unwrap()
+            };
+            send(WardenControlMessage::Ready, 1);
+            finished.recv().unwrap();
+            send(
+                WardenControlMessage::Exited(ExitRecord {
+                    record_version: rvisor_protocol::RECORD_VERSION,
+                    job_id: start.job_id,
+                    reason: ExitReason::Exited,
+                    worker_id: start.worker_id,
+                    epoch: start.epoch,
+                    attempt: start.attempt,
+                    exit_code: 0,
+                    exited_at_unix_ms: now_unix_ms(),
+                    cpu_usec_total: 0,
+                    mem_byte_ms_total: 0,
+                }),
+                2,
+            );
+            start
+        });
+
+        spawn_one(&shared, &writer, item);
+        let mut next = || read_worker_frame(&mut replies).unwrap().expect("a reply").1;
+        assert!(matches!(
+            next(),
+            WorkerMessage::SpawnAdmitReply(r) if r.decision == AdmitDecision::Admitted
+        ));
+        assert!(matches!(
+            next(),
+            WorkerMessage::SpawnReadyEvent(ev) if matches!(ev.outcome, ReadyOutcome::Ready { .. })
+        ));
+
+        let args: Vec<PathBuf> = fs::read_to_string(&argv)
+            .unwrap()
+            .lines()
+            .map(PathBuf::from)
+            .collect();
+        assert_eq!(
+            args,
+            [
+                Path::new("--job-dir"),
+                job_dir.as_path(),
+                Path::new("--control-socket"),
+                socket_path.as_path(),
+                Path::new("--exit-journal"),
+                exit_journal_path.as_path(),
+                Path::new("--kernel=/boot/vmlinux"),
+            ]
+        );
+        assert!(job_dir.is_dir());
+        assert_eq!(*runtimes.lock().unwrap(), [JobRuntime::Vivid]);
+        {
+            let state = shared.state.lock().unwrap();
+            let entry = &state.sandboxes[&job_id];
+            assert_eq!(entry.record.runtime, JobRuntime::Vivid);
+            assert!(!entry.is_checkpointable && !entry.has_gpu && entry.console.is_none());
+        }
+
+        finish.send(()).unwrap();
+        let start = monitor.join().unwrap();
+        assert_eq!(
+            (start.job_id, start.epoch, start.spec_blob),
+            (job_id, item.epoch, BlobId::ZERO)
+        );
+        // The job's files go after its exit is in the worker's journal.
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while shared.state.lock().unwrap().sandboxes.contains_key(&job_id)
+            || job_dir.exists()
+            || socket_path.exists()
+            || exit_journal_path.exists()
+        {
+            assert!(
+                Instant::now() < deadline,
+                "left behind: job dir {}, socket {}, exit journal {}",
+                job_dir.exists(),
+                socket_path.exists(),
+                exit_journal_path.exists()
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// Without a monitor a Vivid item is not run here; with one, only a sandbox's sources
+    /// go with the runtime.
+    #[test]
+    fn a_vivid_item_needs_a_monitor_and_a_sandbox_source() {
+        let tmp = TestTempDir::new("rvisor-unit-vivid-refuse");
+        let monitor = VividConfig {
+            monitor_bin: tmp.0.join("never-started"),
+            monitor_args: Vec::new(),
+        };
+        let spec = BlobId::ZERO;
+        for (n, (vivid, source, reason)) in [
+            (
+                None,
+                SpawnSource::ColdBoot { spec },
+                RefusalReason::UnsupportedBuild,
+            ),
+            (
+                Some(monitor.clone()),
+                SpawnSource::ImageBuild { spec },
+                RefusalReason::InvalidSpec,
+            ),
+            (
+                Some(monitor),
+                SpawnSource::Bare { spec },
+                RefusalReason::InvalidSpec,
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (shared, writer, mut replies) = vivid_test_worker(&tmp, vivid, Vec::new());
+            spawn_one(
+                &shared,
+                &writer,
+                vivid_item(JobId::new(3, 50 + n as u64), source),
+            );
+            let reply = read_worker_frame(&mut replies).unwrap().expect("a reply").1;
+            assert!(
+                matches!(
+                    &reply,
+                    WorkerMessage::SpawnAdmitReply(r) if r.decision == AdmitDecision::Refused(reason)
+                ),
+                "{source:?}: {reply:?}"
+            );
+            assert!(shared.state.lock().unwrap().sandboxes.is_empty());
+        }
     }
 
     #[test]
@@ -8044,6 +8322,7 @@ mod tests {
             socket_path: sock_path,
             exit_journal_path,
             blob_dir: shared.blob_dir.clone(),
+            runtime: JobRuntime::Rvisor,
             warden_bin: shared.warden_bin.clone(),
             inherit_warden_stdout: false,
             warden_protocol_version: PROTOCOL_VERSION,

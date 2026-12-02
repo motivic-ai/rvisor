@@ -421,7 +421,7 @@ impl JobLifecycleHook for CgroupV2Hook {
             .join(job_cgroup_dir_name(ctx.job_id, ctx.attempt.0, ctx.epoch));
         create_cgroup_dir(&job_dir)?;
 
-        let use_nested = self.policy.nested_warden_guest && ctx.runtime != JobRuntime::Bare;
+        let use_nested = self.policy.nested_warden_guest && ctx.runtime == JobRuntime::Rvisor;
 
         // Record the cgroup directory immediately so `on_exit_committed` will still
         // clean it up if any subsequent limit or `cgroup.procs` write fails.

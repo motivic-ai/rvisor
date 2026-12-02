@@ -103,6 +103,8 @@ impl Personality {
                    --gpu-broker-uid <uid>        Non-root UID for confined gpuio broker processes\n\
                    --gpu-broker-gid <gid>        Non-root GID for confined gpuio broker processes\n\
                    --nvidia-driver-layer <dir>   Host-matching NVIDIA userspace driver layer directory\n\
+                   --vivid-monitor-bin <path>    Monitor binary for jobs of the vivid runtime (without it they are refused)\n\
+                   --vivid-monitor-arg <arg>     Argument passed to every monitor (repeatable; requires --vivid-monitor-bin)\n\
                    --net                         Give every sandbox an eth0 on this worker's virtual switch\n\
                    --net-tenant <u64>            Tenant of sandboxes whose spawn names none (default: 0)\n\
                    --net-egress-block <ip:port:n> Egress port block for one sandbox (repeat for a pool)\n\
@@ -177,6 +179,15 @@ fn vec_arc_ptr_eq<T: ?Sized>(a: &[Arc<T>], b: &[Arc<T>]) -> bool {
         })
 }
 
+/// How this worker runs `JobRuntime::Vivid` jobs (`--vivid-monitor-bin`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VividConfig {
+    /// The per-job monitor binary (`rvisor-vivid-monitor`).
+    pub monitor_bin: PathBuf,
+    /// Arguments handed to every monitor after the worker's own (`--vivid-monitor-arg`).
+    pub monitor_args: Vec<String>,
+}
+
 /// Validated runtime configuration for the `worker` personality.
 #[derive(Clone)]
 pub struct WorkerConfig {
@@ -240,6 +251,9 @@ pub struct WorkerConfig {
     pub nvidia_driver_layer: Option<PathBuf>,
     /// `--net`: sandboxes get an `eth0` on the worker's switch.
     pub net: Option<NetConfig>,
+    /// `--vivid-monitor-bin`: this worker starts a monitor for each `JobRuntime::Vivid` job.
+    /// Without it such a job is refused.
+    pub vivid: Option<VividConfig>,
     /// Optional admission-time spec validator invoked before reserving capacity
     /// or spawning a warden. When `None`, `worker::run` installs a read-only
     /// `ReadOnlyLocalDirSpecValidator` backed by `blob_dir` to refuse
@@ -292,6 +306,7 @@ impl fmt::Debug for WorkerConfig {
             .field("gpu_broker_gid", &self.gpu_broker_gid)
             .field("nvidia_driver_layer", &self.nvidia_driver_layer)
             .field("net", &self.net)
+            .field("vivid", &self.vivid)
             .field(
                 "spec_validator",
                 &self.spec_validator.as_ref().map(|_| CustomHookDebug),
@@ -348,6 +363,7 @@ impl PartialEq for WorkerConfig {
             && self.gpu_broker_gid == other.gpu_broker_gid
             && self.nvidia_driver_layer == other.nvidia_driver_layer
             && self.net == other.net
+            && self.vivid == other.vivid
             && opt_arc_ptr_eq(&self.spec_validator, &other.spec_validator)
             && opt_arc_ptr_eq(
                 &self.snapshot_committed_hook,
@@ -548,6 +564,8 @@ fn parse_worker_args(args: &[String]) -> Result<WorkerConfig, String> {
     let mut gpu_broker_uid: Option<u32> = None;
     let mut gpu_broker_gid: Option<u32> = None;
     let mut nvidia_driver_layer: Option<PathBuf> = None;
+    let mut vivid_monitor_bin: Option<PathBuf> = None;
+    let mut vivid_monitor_args: Vec<String> = Vec::new();
     let mut net = false;
     let mut net_tunnel_bind_set = false;
     let mut net_config = NetConfig::default();
@@ -589,6 +607,10 @@ fn parse_worker_args(args: &[String]) -> Result<WorkerConfig, String> {
                 }
                 inherit_warden_stdout = true;
             }
+            "--vivid-monitor-bin" => {
+                vivid_monitor_bin = Some(PathBuf::from(next_val("--vivid-monitor-bin")?));
+            }
+            "--vivid-monitor-arg" => vivid_monitor_args.push(next_val("--vivid-monitor-arg")?),
             "--net" => {
                 if inline_val.is_some() {
                     return Err("--net does not take a value".into());
@@ -778,6 +800,14 @@ fn parse_worker_args(args: &[String]) -> Result<WorkerConfig, String> {
     if data_socket.is_some() && data_worker_socket.is_some() {
         return Err("`--data-socket` and `--data-worker-socket` are mutually exclusive".into());
     }
+    let vivid = match vivid_monitor_bin {
+        Some(monitor_bin) => Some(VividConfig {
+            monitor_bin,
+            monitor_args: vivid_monitor_args,
+        }),
+        None if vivid_monitor_args.is_empty() => None,
+        None => return Err("--vivid-monitor-arg needs --vivid-monitor-bin".into()),
+    };
     if data_namespace_prefix.is_some() && data_socket.is_none() && data_worker_socket.is_none() {
         return Err(
             "`--data-namespace-prefix` requires `--data-socket <path>` or `--data-worker-socket <path>`"
@@ -816,6 +846,7 @@ fn parse_worker_args(args: &[String]) -> Result<WorkerConfig, String> {
         gpu_broker_gid,
         nvidia_driver_layer,
         net: net.then_some(net_config),
+        vivid,
         spec_validator: None,
         snapshot_committed_hook: None,
         job_lifecycle_hooks: Vec::new(),
@@ -1015,6 +1046,7 @@ mod tests {
                 gpu_broker_gid: None,
                 nvidia_driver_layer: None,
                 net: None,
+                vivid: None,
                 spec_validator: None,
                 snapshot_committed_hook: None,
                 job_lifecycle_hooks: Vec::new(),
@@ -1264,6 +1296,7 @@ mod tests {
                 gpu_broker_gid: None,
                 nvidia_driver_layer: None,
                 net: None,
+                vivid: None,
                 spec_validator: None,
                 snapshot_committed_hook: None,
                 job_lifecycle_hooks: Vec::new(),
@@ -1356,6 +1389,48 @@ mod tests {
         let err = parse_args("rvisor-worker", base.iter().chain(&["--pager-admin-sock"]))
             .expect_err("missing value for --pager-admin-sock must fail");
         assert!(err.contains("--pager-admin-sock"), "{err}");
+    }
+
+    #[test]
+    fn parse_worker_vivid_monitor_flags() {
+        let base = [
+            "--control-plane=127.0.0.1:7000",
+            "--listen=127.0.0.1:0",
+            "--blob-dir=/tmp/b",
+            "--journal-dir=/tmp/j",
+        ];
+        let vivid = |extra: &[&str]| match parse_args("rvisor-worker", base.iter().chain(extra)) {
+            Ok(CliAction::RunWorker(cfg)) => Ok(cfg.vivid),
+            Ok(_) => panic!("expected RunWorker"),
+            Err(err) => Err(err),
+        };
+
+        assert_eq!(vivid(&[]), Ok(None));
+        assert_eq!(
+            vivid(&["--vivid-monitor-bin", "/opt/monitor"]),
+            Ok(Some(VividConfig {
+                monitor_bin: PathBuf::from("/opt/monitor"),
+                monitor_args: Vec::new(),
+            }))
+        );
+        // An argument is passed on as written, with its own `=` and in the order given.
+        assert_eq!(
+            vivid(&[
+                "--vivid-monitor-arg=--kernel=/boot/vmlinux",
+                "--vivid-monitor-bin=/opt/monitor",
+                "--vivid-monitor-arg",
+                "--vcpus=2",
+            ]),
+            Ok(Some(VividConfig {
+                monitor_bin: PathBuf::from("/opt/monitor"),
+                monitor_args: vec!["--kernel=/boot/vmlinux".into(), "--vcpus=2".into()],
+            }))
+        );
+
+        let err = vivid(&["--vivid-monitor-arg=--vcpus=2"]).unwrap_err();
+        assert!(err.contains("--vivid-monitor-bin"), "{err}");
+        let err = vivid(&["--vivid-monitor-bin"]).unwrap_err();
+        assert!(err.contains("--vivid-monitor-bin"), "{err}");
     }
 
     #[test]
