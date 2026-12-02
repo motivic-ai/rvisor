@@ -510,6 +510,12 @@ enum CachedEntryLookup {
     Undecodable(String),
 }
 
+enum WarmAdmissionOutcome {
+    Admitted,
+    QueueFull(u64),
+    Stale,
+}
+
 /// Per-revision in-process queue depth state: the last autoscaler sample, the API's own
 /// receipt timestamp (`received_at_unix_ms`) used for staleness checks, and admitted counts
 /// accepted by this API process since that sample was stored.
@@ -1035,6 +1041,32 @@ impl FunctionPoolStore {
             .undecodable_log_lines
     }
 
+    #[cfg(test)]
+    fn has_admission_counter(&self, tenant_id: TenantId, name: &str, revision: u64) -> bool {
+        self.admission_counters
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(&(tenant_id, name.to_owned(), revision))
+    }
+
+    #[cfg(test)]
+    fn has_any_admission_counter(&self, tenant_id: TenantId, name: &str) -> bool {
+        self.admission_counters
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .keys()
+            .any(|(tid, n, _)| *tid == tenant_id && n == name)
+    }
+
+    #[cfg(test)]
+    fn has_any_last_sample(&self, tenant_id: TenantId, name: &str) -> bool {
+        self.last_samples
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .keys()
+            .any(|(tid, n, _)| *tid == tenant_id && n == name)
+    }
+
     /// Cache age in milliseconds when the backing store is unreachable/degraded, else `None`.
     #[cfg(test)]
     pub(crate) fn stale_cache_age_ms(&self) -> Option<u64> {
@@ -1060,8 +1092,26 @@ impl FunctionPoolStore {
         entry: Option<&FunctionPoolEntry>,
     ) {
         let key = (tenant_id, name.to_owned());
+        {
+            let guard = self.cache.read().unwrap_or_else(|e| e.into_inner());
+            if guard.effective_key_epoch(&key) != read_epoch {
+                return;
+            }
+            if !guard.undecodable.contains_key(&key)
+                && !guard.logged_undecodable.contains(&key)
+                && guard.entries.get(&key) == entry
+            {
+                return;
+            }
+        }
         let mut guard = self.cache.write().unwrap_or_else(|e| e.into_inner());
         if guard.effective_key_epoch(&key) != read_epoch {
+            return;
+        }
+        if !guard.undecodable.contains_key(&key)
+            && !guard.logged_undecodable.contains(&key)
+            && guard.entries.get(&key) == entry
+        {
             return;
         }
         guard.apply_locked(key, entry);
@@ -1268,37 +1318,108 @@ impl FunctionPoolStore {
         }
     }
 
-    /// Atomically verify `max_queued` against any fresh sample and record `count` as admitted
-    /// on the lock-free warm fast path. Returns `Ok(())` when admitted, or `Err(queued)` when
-    /// refused with `429 queue_full` (recording `count` in `rejected`).
+    /// Re-validate the warm fast-path snapshot against this process's cache, verify `max_queued`
+    /// against any fresh sample, and record `count` as admitted (or `rejected` on `429`).
+    ///
+    /// Lock order: `cache` (read) -> `last_samples` (write) -> `admission_counters` (write).
+    /// Returns `Stale` without recording anything when the cached function is absent, changed
+    /// generation/slot seed or current revision, or any counted active replica is no longer
+    /// tracked or has been marked `stopping`.
     #[allow(clippy::too_many_arguments)]
     fn try_record_warm_admission(
         &self,
         tenant_id: TenantId,
         name: &str,
+        generation: u64,
+        slot_seed: RequestId,
         revision: u64,
+        counted_replicas: &[JobId],
         max_queued: Option<u64>,
         count: u64,
         now_ms: u64,
         stale_ms: u64,
-    ) -> Result<(), u64> {
-        let key = (tenant_id, name.to_owned(), revision);
-        {
-            let mut guard = self.last_samples.write().unwrap_or_else(|e| e.into_inner());
-            if let Some(state) = guard.get_mut(&key) {
-                if let Some(limit) = max_queued
-                    && let Some(queued) = state.fresh_queued(now_ms, stale_ms)
-                    && queued.saturating_add(count) > limit
-                {
-                    drop(guard);
-                    self.record_rejected(tenant_id, name, revision, count);
-                    return Err(queued);
-                }
+    ) -> WarmAdmissionOutcome {
+        let cache_key = (tenant_id, name.to_owned());
+        let cache_guard = self.cache.read().unwrap_or_else(|e| e.into_inner());
+        let valid = cache_guard.entries.get(&cache_key).is_some_and(|cached| {
+            cached.generation == generation
+                && cached.slot_seed == slot_seed
+                && cached.current.revision == revision
+                && cached.revisions.get(&revision).is_some_and(|cached_rev| {
+                    !counted_replicas.is_empty()
+                        && counted_replicas.iter().all(|&job_id| {
+                            cached_rev
+                                .replicas
+                                .iter()
+                                .any(|r| r.job_id == job_id && !r.stopping)
+                        })
+                })
+        });
+        if !valid {
+            return WarmAdmissionOutcome::Stale;
+        }
+
+        let rev_key = (tenant_id, name.to_owned(), revision);
+        let mut samples_guard = self.last_samples.write().unwrap_or_else(|e| e.into_inner());
+        let mut rejected_queued = None;
+        if let Some(state) = samples_guard.get_mut(&rev_key) {
+            if let Some(limit) = max_queued
+                && let Some(queued) = state.fresh_queued(now_ms, stale_ms)
+                && queued.saturating_add(count) > limit
+            {
+                rejected_queued = Some(queued);
+            } else {
                 state.admitted_since_sample = state.admitted_since_sample.saturating_add(count);
             }
         }
-        self.record_accepted(tenant_id, name, revision, count);
-        Ok(())
+        let mut counters_guard = self
+            .admission_counters
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        let entry = counters_guard.entry(rev_key).or_default();
+        if let Some(queued) = rejected_queued {
+            entry.rejected = entry.rejected.saturating_add(count);
+            return WarmAdmissionOutcome::QueueFull(queued);
+        }
+        entry.accepted = entry.accepted.saturating_add(count);
+        WarmAdmissionOutcome::Admitted
+    }
+
+    /// Re-validate against this process's cache and record `count` in `rejected` on the
+    /// lock-free `429 queue_full` fast path.
+    ///
+    /// Lock order: `cache` (read) -> `admission_counters` (write). Returns `false` without
+    /// recording anything when the function is no longer present in the cache with the same
+    /// generation/slot seed and current revision.
+    fn try_record_fast_rejected(
+        &self,
+        tenant_id: TenantId,
+        name: &str,
+        generation: u64,
+        slot_seed: RequestId,
+        revision: u64,
+        count: u64,
+    ) -> bool {
+        let cache_key = (tenant_id, name.to_owned());
+        let cache_guard = self.cache.read().unwrap_or_else(|e| e.into_inner());
+        let valid = cache_guard.entries.get(&cache_key).is_some_and(|cached| {
+            cached.generation == generation
+                && cached.slot_seed == slot_seed
+                && cached.current.revision == revision
+                && cached.revisions.contains_key(&revision)
+        });
+        if !valid {
+            return false;
+        }
+        let mut counters_guard = self
+            .admission_counters
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        let entry = counters_guard
+            .entry((tenant_id, name.to_owned(), revision))
+            .or_default();
+        entry.rejected = entry.rejected.saturating_add(count);
+        true
     }
 
     fn get_admission_counters(&self, tenant_id: TenantId, name: &str, revision: u64) -> (u64, u64) {
@@ -2941,6 +3062,35 @@ fn scale_ok_response(
 /// sample newer than `admission_sample_stale` exists, nothing is refused on depth because the API
 /// has no data client and will not guess), starting a first replica directly when cold, and
 /// refreshing the per-revision admission hold.
+#[cfg(test)]
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+enum FastAdmissionHookPoint {
+    BeforeFastReject,
+    BeforeWarmRevalidate,
+}
+
+#[cfg(test)]
+type FastAdmissionHook = Box<dyn FnMut(FastAdmissionHookPoint)>;
+
+#[cfg(test)]
+thread_local! {
+    static FAST_ADMISSION_HOOK: std::cell::RefCell<Option<FastAdmissionHook>> =
+        std::cell::RefCell::new(None);
+}
+
+#[cfg(test)]
+fn run_fast_admission_hook(point: FastAdmissionHookPoint) {
+    let hook = FAST_ADMISSION_HOOK.with(|slot| slot.borrow_mut().take());
+    if let Some(mut hook) = hook {
+        hook(point);
+        FAST_ADMISSION_HOOK.with(|slot| {
+            if slot.borrow().is_none() {
+                *slot.borrow_mut() = Some(hook);
+            }
+        });
+    }
+}
+
 fn handle_admit_function(
     req: &HttpRequest,
     auth: AuthIdentity,
@@ -2974,8 +3124,9 @@ fn handle_admit_function(
 
     // Lock-free fast path for `429 queue_full` and warm no-write admissions:
     // load the entry, check `max_queued`, and if warm with no exited replicas and no hold
-    // refresh needed (> hold / 4), answer without taking `_op_guard` or writing the store.
-    {
+    // refresh needed (> hold / 4), re-validate against this process's cache and answer
+    // without taking `_op_guard` or writing the store.
+    'fast_path: {
         let loaded = match state.functions.load_entry_fresh(tenant_id, name) {
             Ok(Some(l)) => l,
             Ok(None) => return not_found("function pool not found"),
@@ -2995,10 +3146,19 @@ fn handle_admit_function(
                 .fresh_estimated_queued(tenant_id, name, revision, now_ms, stale_ms)
             && queued.saturating_add(count) > max_queued
         {
-            state
-                .functions
-                .record_rejected(tenant_id, name, revision, count);
-            return queue_full_response(queued, max_queued, count);
+            #[cfg(test)]
+            run_fast_admission_hook(FastAdmissionHookPoint::BeforeFastReject);
+            if state.functions.try_record_fast_rejected(
+                tenant_id,
+                name,
+                entry.generation,
+                entry.slot_seed,
+                revision,
+                count,
+            ) {
+                return queue_full_response(queued, max_queued, count);
+            }
+            break 'fast_path;
         }
 
         let desired_hold = now_ms.saturating_add(hold_ms);
@@ -3019,24 +3179,39 @@ fn handle_admit_function(
             };
             let (starting, ready, _stopping) = count_replica_states(&live);
             if starting.saturating_add(ready) > 0 && exited.is_empty() {
-                if let Err(queued) = state.functions.try_record_warm_admission(
+                let counted_replicas: Vec<JobId> = live
+                    .iter()
+                    .filter(|(rep, _)| !rep.stopping)
+                    .map(|(rep, _)| rep.job_id)
+                    .collect();
+                #[cfg(test)]
+                run_fast_admission_hook(FastAdmissionHookPoint::BeforeWarmRevalidate);
+                match state.functions.try_record_warm_admission(
                     tenant_id,
                     name,
+                    entry.generation,
+                    entry.slot_seed,
                     revision,
+                    &counted_replicas,
                     pool.max_queued,
                     count,
                     now_ms,
                     stale_ms,
                 ) {
-                    return queue_full_response(queued, pool.max_queued.unwrap_or(0), count);
+                    WarmAdmissionOutcome::Admitted => {
+                        return admit_ok_response(
+                            revision,
+                            stored_rev.meta.queue_object_id,
+                            ready,
+                            starting,
+                            state.admission_valid_ms,
+                        );
+                    }
+                    WarmAdmissionOutcome::QueueFull(queued) => {
+                        return queue_full_response(queued, pool.max_queued.unwrap_or(0), count);
+                    }
+                    WarmAdmissionOutcome::Stale => {}
                 }
-                return admit_ok_response(
-                    revision,
-                    stored_rev.meta.queue_object_id,
-                    ready,
-                    starting,
-                    state.admission_valid_ms,
-                );
             }
         }
     }
@@ -7534,5 +7709,426 @@ mod tests {
             &state,
         );
         assert_eq!(other_tenant.status, 404);
+    }
+
+    struct FastAdmissionHookGuard;
+
+    impl FastAdmissionHookGuard {
+        fn install(hook: FastAdmissionHook) -> Self {
+            FAST_ADMISSION_HOOK.with(|slot| {
+                *slot.borrow_mut() = Some(hook);
+            });
+            Self
+        }
+    }
+
+    impl Drop for FastAdmissionHookGuard {
+        fn drop(&mut self) {
+            FAST_ADMISSION_HOOK.with(|slot| {
+                *slot.borrow_mut() = None;
+            });
+        }
+    }
+
+    #[test]
+    fn warm_and_fast_429_admissions_revalidate_cache_before_recording() {
+        let log = rvisor_infra_log::SharedShardLog::new(rvisor_infra_log::ShardLog::in_memory(
+            0,
+            rvisor_protocol::LeaderTerm(1),
+        ));
+        let worker = InProcessWorker::start(log.clone(), false);
+        let backing = Arc::new(MemoryFunctionBacking::new());
+        let base_ms = 1_700_000_000_000u64;
+        let clock = Arc::new(AtomicU64::new(base_ms));
+        let clock_fn = Arc::clone(&clock);
+        let mut state = Arc::try_unwrap(make_test_api_state(log.clone(), backing))
+            .ok()
+            .expect("unique test ApiState");
+        state.admission_hold = Duration::from_secs(20); // hold / 4 = 5_000 ms
+        state.clock = Some(Arc::new(move || clock_fn.load(Ordering::Acquire)));
+        let state = Arc::new(state);
+
+        // Helper: create a function, scale rev 1 to 1 ready replica, and run one warm admission
+        // to populate the hold so the next admission inside hold/4 hits the lock-free warm path.
+        let setup_warm_fn = |name: &str, queue_id: u64| {
+            let create_body = format!(
+                r#"{{"name":"{name}","spec_digest":"{TEST_SPEC_HEX}","queue_object_id":{queue_id},"min_replicas":0,"max_replicas":4}}"#
+            );
+            assert_eq!(
+                dispatch_functions(
+                    &test_http_req("POST", "/v1/functions", None, &create_body),
+                    AuthIdentity::Tenant(1),
+                    &state,
+                )
+                .status,
+                201
+            );
+            let before_jobs: BTreeSet<JobId> = live_fn_jobs(&log).into_iter().collect();
+            let scale_body = format!(
+                r#"{{"tenant_id":1,"name":"{name}","revision":1,"desired_replicas":1,"sample":{{"queued":0,"in_flight":0,"oldest_queued_age_ms":0,"sampled_at_unix_ms":{base_ms}}}}}"#
+            );
+            assert_eq!(
+                handle_internal_scale_function(
+                    &test_http_req("POST", "/v1/internal/functions/scale", None, &scale_body),
+                    &state,
+                )
+                .status,
+                200
+            );
+            let new_job = live_fn_jobs(&log)
+                .into_iter()
+                .find(|id| !before_jobs.contains(id))
+                .expect("spawned replica");
+            InProcessWorker::place_now(&log, new_job);
+            clock.store(base_ms, Ordering::Release);
+            let warm_seed = dispatch_functions(
+                &test_http_req(
+                    "POST",
+                    &format!("/v1/functions/{name}/admissions"),
+                    None,
+                    r#"{"count":1}"#,
+                ),
+                AuthIdentity::Tenant(1),
+                &state,
+            );
+            assert_eq!(warm_seed.status, 200);
+            assert!(state.functions.has_admission_counter(1, name, 1));
+            new_job
+        };
+
+        // Case 1: DELETE /v1/functions/<name> completes between replica query and warm re-validation.
+        setup_warm_fn("race-del", 971);
+        clock.store(base_ms + 500, Ordering::Release);
+        {
+            let hook_ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let hook_ran_c = Arc::clone(&hook_ran);
+            let state_c = Arc::clone(&state);
+            let _guard = FastAdmissionHookGuard::install(Box::new(move |point| {
+                if point == FastAdmissionHookPoint::BeforeWarmRevalidate {
+                    hook_ran_c.store(true, Ordering::Release);
+                    let del = dispatch_functions(
+                        &test_http_req("DELETE", "/v1/functions/race-del", None, ""),
+                        AuthIdentity::Tenant(1),
+                        &state_c,
+                    );
+                    assert_eq!(del.status, 200);
+                    assert!(!state_c.functions.has_any_admission_counter(1, "race-del"));
+                }
+            }));
+            let resp = dispatch_functions(
+                &test_http_req(
+                    "POST",
+                    "/v1/functions/race-del/admissions",
+                    None,
+                    r#"{"count":1}"#,
+                ),
+                AuthIdentity::Tenant(1),
+                &state,
+            );
+            assert!(hook_ran.load(Ordering::Acquire), "warm hook must run");
+            assert_eq!(
+                resp.status,
+                404,
+                "warm admission racing delete must answer 404, got {}: {}",
+                resp.status,
+                String::from_utf8_lossy(&resp.body)
+            );
+        }
+        assert!(
+            !state.functions.has_any_admission_counter(1, "race-del"),
+            "deleted function must not have resurrected admission counters"
+        );
+        assert!(
+            !state.functions.has_any_last_sample(1, "race-del"),
+            "deleted function must not retain last_samples"
+        );
+
+        // Case 2: PATCH to rev 2 + DELETE /revisions/1 completes between replica query and re-validation.
+        setup_warm_fn("race-retire", 972);
+        clock.store(base_ms + 500, Ordering::Release);
+        {
+            let hook_ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let hook_ran_c = Arc::clone(&hook_ran);
+            let state_c = Arc::clone(&state);
+            let _guard = FastAdmissionHookGuard::install(Box::new(move |point| {
+                if point == FastAdmissionHookPoint::BeforeWarmRevalidate {
+                    hook_ran_c.store(true, Ordering::Release);
+                    let patch_body = format!(
+                        r#"{{"spec_digest":"{}","queue_object_id":973}}"#,
+                        "dd".repeat(32)
+                    );
+                    assert_eq!(
+                        dispatch_functions(
+                            &test_http_req(
+                                "PATCH",
+                                "/v1/functions/race-retire",
+                                None,
+                                &patch_body,
+                            ),
+                            AuthIdentity::Tenant(1),
+                            &state_c,
+                        )
+                        .status,
+                        200
+                    );
+                    assert_eq!(
+                        dispatch_functions(
+                            &test_http_req(
+                                "DELETE",
+                                "/v1/functions/race-retire/revisions/1",
+                                None,
+                                "",
+                            ),
+                            AuthIdentity::Tenant(1),
+                            &state_c,
+                        )
+                        .status,
+                        200
+                    );
+                    assert!(!state_c.functions.has_admission_counter(1, "race-retire", 1));
+                }
+            }));
+            let resp = dispatch_functions(
+                &test_http_req(
+                    "POST",
+                    "/v1/functions/race-retire/admissions",
+                    None,
+                    r#"{"count":1}"#,
+                ),
+                AuthIdentity::Tenant(1),
+                &state,
+            );
+            assert!(hook_ran.load(Ordering::Acquire), "warm hook must run");
+            assert_eq!(resp.status, 200);
+            let json = crate::json::parse_json(std::str::from_utf8(&resp.body).unwrap()).unwrap();
+            let obj = json.as_object().unwrap();
+            assert_eq!(
+                obj.get("revision").and_then(JsonValue::as_u64),
+                Some(2),
+                "admission racing rev-1 retirement must fall through to current rev 2: {:?}",
+                String::from_utf8_lossy(&resp.body)
+            );
+            assert_eq!(
+                obj.get("queue_object_id").and_then(JsonValue::as_u64),
+                Some(973)
+            );
+            assert_eq!(
+                obj.get("ready_replicas").and_then(JsonValue::as_u64),
+                Some(0)
+            );
+            assert_eq!(
+                obj.get("starting_replicas").and_then(JsonValue::as_u64),
+                Some(1)
+            );
+        }
+        assert!(
+            !state.functions.has_admission_counter(1, "race-retire", 1),
+            "retired revision 1 must not have resurrected admission counters"
+        );
+        assert_eq!(
+            state.functions.get_admission_counters(1, "race-retire", 2),
+            (1, 0)
+        );
+
+        // Case 3: Fast-path 429 racing local DELETE must not record `rejected` or answer 429.
+        let create_429 = format!(
+            r#"{{"name":"race-429","spec_digest":"{TEST_SPEC_HEX}","queue_object_id":974,"min_replicas":0,"max_replicas":4,"max_queued":5}}"#
+        );
+        assert_eq!(
+            dispatch_functions(
+                &test_http_req("POST", "/v1/functions", None, &create_429),
+                AuthIdentity::Tenant(1),
+                &state,
+            )
+            .status,
+            201
+        );
+        clock.store(base_ms, Ordering::Release);
+        let scale_429 = format!(
+            r#"{{"tenant_id":1,"name":"race-429","revision":1,"desired_replicas":0,"sample":{{"queued":5,"in_flight":0,"oldest_queued_age_ms":0,"sampled_at_unix_ms":{base_ms}}}}}"#
+        );
+        assert_eq!(
+            handle_internal_scale_function(
+                &test_http_req("POST", "/v1/internal/functions/scale", None, &scale_429),
+                &state,
+            )
+            .status,
+            200
+        );
+        {
+            let hook_ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let hook_ran_c = Arc::clone(&hook_ran);
+            let state_c = Arc::clone(&state);
+            let _guard = FastAdmissionHookGuard::install(Box::new(move |point| {
+                if point == FastAdmissionHookPoint::BeforeFastReject {
+                    hook_ran_c.store(true, Ordering::Release);
+                    assert_eq!(
+                        dispatch_functions(
+                            &test_http_req("DELETE", "/v1/functions/race-429", None, ""),
+                            AuthIdentity::Tenant(1),
+                            &state_c,
+                        )
+                        .status,
+                        200
+                    );
+                }
+            }));
+            let resp = dispatch_functions(
+                &test_http_req(
+                    "POST",
+                    "/v1/functions/race-429/admissions",
+                    None,
+                    r#"{"count":1}"#,
+                ),
+                AuthIdentity::Tenant(1),
+                &state,
+            );
+            assert!(hook_ran.load(Ordering::Acquire), "fast-429 hook must run");
+            assert_eq!(
+                resp.status,
+                404,
+                "fast-path 429 racing delete must answer 404, got {}: {}",
+                resp.status,
+                String::from_utf8_lossy(&resp.body)
+            );
+        }
+        assert!(
+            !state.functions.has_any_admission_counter(1, "race-429"),
+            "fast-path 429 for deleted function must record nothing in rejected"
+        );
+
+        // Case 4: DELETE + re-CREATE of the same name (new generation) between query and re-validation.
+        setup_warm_fn("race-recreate", 975);
+        clock.store(base_ms + 500, Ordering::Release);
+        {
+            let hook_ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let hook_ran_c = Arc::clone(&hook_ran);
+            let state_c = Arc::clone(&state);
+            let _guard = FastAdmissionHookGuard::install(Box::new(move |point| {
+                if point == FastAdmissionHookPoint::BeforeWarmRevalidate {
+                    hook_ran_c.store(true, Ordering::Release);
+                    assert_eq!(
+                        dispatch_functions(
+                            &test_http_req("DELETE", "/v1/functions/race-recreate", None, ""),
+                            AuthIdentity::Tenant(1),
+                            &state_c,
+                        )
+                        .status,
+                        200
+                    );
+                    let recreate = format!(
+                        r#"{{"name":"race-recreate","spec_digest":"{TEST_SPEC_HEX}","queue_object_id":976,"min_replicas":0,"max_replicas":4}}"#
+                    );
+                    assert_eq!(
+                        dispatch_functions(
+                            &test_http_req("POST", "/v1/functions", None, &recreate),
+                            AuthIdentity::Tenant(1),
+                            &state_c,
+                        )
+                        .status,
+                        201
+                    );
+                }
+            }));
+            let resp = dispatch_functions(
+                &test_http_req(
+                    "POST",
+                    "/v1/functions/race-recreate/admissions",
+                    None,
+                    r#"{"count":1}"#,
+                ),
+                AuthIdentity::Tenant(1),
+                &state,
+            );
+            assert!(hook_ran.load(Ordering::Acquire), "recreate hook must run");
+            assert_eq!(resp.status, 200);
+            let json = crate::json::parse_json(std::str::from_utf8(&resp.body).unwrap()).unwrap();
+            let obj = json.as_object().unwrap();
+            assert_eq!(
+                obj.get("queue_object_id").and_then(JsonValue::as_u64),
+                Some(976),
+                "admission racing delete+recreate must serve the new generation"
+            );
+            assert_eq!(
+                obj.get("ready_replicas").and_then(JsonValue::as_u64),
+                Some(0)
+            );
+            assert_eq!(
+                obj.get("starting_replicas").and_then(JsonValue::as_u64),
+                Some(1)
+            );
+        }
+
+        // Case 5: Replica marked stopping (still running on log) between query and re-validation.
+        setup_warm_fn("race-stopping", 977);
+        // Step past hold expiry so scale(desired=0) marks the replica stopping.
+        // Fail the first terminate so the replica remains tracked with stopping=true and still live on log.
+        clock.store(base_ms + 30_000, Ordering::Release);
+        // First refresh hold via warm admission at t = base_ms + 30_000, then test stopping with
+        // a second admission at base_ms + 30_500 where the hook advances clock past hold and scales to 0.
+        assert_eq!(
+            dispatch_functions(
+                &test_http_req(
+                    "POST",
+                    "/v1/functions/race-stopping/admissions",
+                    None,
+                    r#"{"count":1}"#,
+                ),
+                AuthIdentity::Tenant(1),
+                &state,
+            )
+            .status,
+            200
+        );
+        clock.store(base_ms + 30_500, Ordering::Release);
+        {
+            let hook_ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let hook_ran_c = Arc::clone(&hook_ran);
+            let state_c = Arc::clone(&state);
+            let clock_c = Arc::clone(&clock);
+            let fail_next = Arc::clone(&worker.fail_next_terminates);
+            let _guard = FastAdmissionHookGuard::install(Box::new(move |point| {
+                if point == FastAdmissionHookPoint::BeforeWarmRevalidate {
+                    hook_ran_c.store(true, Ordering::Release);
+                    // Advance past hold so scale(desired=0) is not held and marks replica stopping.
+                    clock_c.store(base_ms + 60_000, Ordering::Release);
+                    fail_next.store(1, Ordering::Release);
+                    let scale_down = format!(
+                        r#"{{"tenant_id":1,"name":"race-stopping","revision":1,"desired_replicas":0,"sample":{{"queued":0,"in_flight":0,"oldest_queued_age_ms":0,"sampled_at_unix_ms":{}}}}}"#,
+                        base_ms + 60_000
+                    );
+                    let sc = handle_internal_scale_function(
+                        &test_http_req("POST", "/v1/internal/functions/scale", None, &scale_down),
+                        &state_c,
+                    );
+                    // Terminate delivery failed once (502), leaving the replica marked stopping=true in cache.
+                    assert_eq!(sc.status, 502);
+                }
+            }));
+            let resp = dispatch_functions(
+                &test_http_req(
+                    "POST",
+                    "/v1/functions/race-stopping/admissions",
+                    None,
+                    r#"{"count":1}"#,
+                ),
+                AuthIdentity::Tenant(1),
+                &state,
+            );
+            assert!(hook_ran.load(Ordering::Acquire), "stopping hook must run");
+            assert_eq!(resp.status, 200);
+            let json = crate::json::parse_json(std::str::from_utf8(&resp.body).unwrap()).unwrap();
+            let obj = json.as_object().unwrap();
+            assert_eq!(
+                obj.get("ready_replicas").and_then(JsonValue::as_u64),
+                Some(0),
+                "admission must not report a stopping replica as ready"
+            );
+            assert_eq!(
+                obj.get("starting_replicas").and_then(JsonValue::as_u64),
+                Some(1),
+                "admission must fall through and start a replacement replica"
+            );
+        }
     }
 }
