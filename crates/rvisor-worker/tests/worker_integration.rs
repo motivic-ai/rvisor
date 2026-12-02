@@ -1176,6 +1176,119 @@ fn restart_reattaches_live_warden_and_terminates() {
 }
 
 #[test]
+fn second_worker_on_a_held_journal_dir_exits_before_join_and_leaves_the_job_running() {
+    let tmp = TempDir::new("rvisor-journal-lock");
+    let blob_dir = tmp.0.join("blobs");
+    let journal_dir = tmp.0.join("journal");
+    fs::create_dir_all(&blob_dir).unwrap();
+    fs::create_dir_all(&journal_dir).unwrap();
+    let fake_warden = write_fake_warden_launcher(&tmp.0, "standard");
+
+    let cp = TcpListener::bind("127.0.0.1:0").unwrap();
+    let cp_addr = cp.local_addr().unwrap();
+
+    let mut worker1 = spawn_worker(cp_addr, &blob_dir, &journal_dir, &fake_warden, None);
+    let (mut conn1, _) = accept_and_join(&cp, 31, 1);
+
+    let req_id = [0x62; 16];
+    write_worker_msg(
+        &mut conn1,
+        &WorkerMessage::SpawnBatch(SpawnBatch {
+            leader_term: LeaderTerm(2),
+            lease_term: LeaseTerm(1),
+            items: vec![make_spawn_item(req_id, 1, 1, 200, 64)],
+        }),
+        400,
+    );
+    let (_, _) = read_worker_frame(&mut conn1);
+    let (_, ready) = read_worker_frame(&mut conn1);
+    assert!(matches!(
+        ready,
+        WorkerMessage::SpawnReadyEvent(ev) if matches!(ev.outcome, ReadyOutcome::Ready { .. })
+    ));
+
+    // A second worker on the same journal directory, with its own listen address.
+    let mut worker2 = spawn_worker(cp_addr, &blob_dir, &journal_dir, &fake_warden, None);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while worker2.0.as_mut().unwrap().try_wait().unwrap().is_none() {
+        assert!(
+            Instant::now() < deadline,
+            "second worker on a held journal directory must exit"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    let output = worker2.wait_with_output();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains(&format!(
+            "journal directory `{}` is held by another worker",
+            journal_dir.display()
+        )),
+        "expected the held-directory error on stderr, got: {stderr}"
+    );
+    assert_eq!(
+        cp.accept().unwrap_err().kind(),
+        ErrorKind::WouldBlock,
+        "second worker must not connect or attempt join"
+    );
+
+    // The first worker's job still runs and still answers.
+    write_worker_msg(
+        &mut conn1,
+        &WorkerMessage::CancelRequest(CancelRequest {
+            leader_term: LeaderTerm(2),
+            lease_term: LeaseTerm(1),
+            request_id: req_id,
+            attempt: Attempt(1),
+            deadline_unix_ms: 4_000_000_000_000,
+        }),
+        401,
+    );
+    let (_, cancel_resp) = read_worker_frame(&mut conn1);
+    assert!(matches!(
+        cancel_resp,
+        WorkerMessage::CancelResponse(r) if r.status == CancelStatus::Running
+    ));
+    write_worker_msg(
+        &mut conn1,
+        &WorkerMessage::TerminateRequest(TerminateRequest {
+            leader_term: LeaderTerm(2),
+            lease_term: LeaseTerm(1),
+            job_id: JobId::new(1, 1),
+            epoch: PlacementEpoch(1),
+            grace_ms: 1_500,
+        }),
+        402,
+    );
+    let (_, term_resp) = read_worker_frame(&mut conn1);
+    assert!(matches!(
+        term_resp,
+        WorkerMessage::TerminateResponse(r) if r.status == TerminateStatus::Delivered
+    ));
+    let (_, exit_rep) = read_worker_frame(&mut conn1);
+    assert!(matches!(
+        exit_rep,
+        WorkerMessage::ExitReport(rep)
+            if rep.record.job_id == JobId::new(1, 1)
+                && rep.record.reason == ExitReason::Exited
+                && rep.record.exit_code == 0
+    ));
+    write_worker_msg(
+        &mut conn1,
+        &WorkerMessage::ExitAck {
+            job_id: JobId::new(1, 1),
+            attempt: Attempt(1),
+            epoch: PlacementEpoch(1),
+        },
+        403,
+    );
+
+    drop(conn1);
+    worker1.kill_and_reap();
+}
+
+#[test]
 fn leader_term_fencing_survives_restart() {
     let tmp = TempDir::new("rvisor-n4-leader-fence");
     let blob_dir = tmp.0.join("blobs");

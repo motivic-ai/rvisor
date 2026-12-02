@@ -1965,6 +1965,8 @@ pub fn run(mut config: WorkerConfig) -> io::Result<()> {
         config.data_namespace_prefix.clone(),
     )
     .map_err(|msg| io::Error::new(ErrorKind::InvalidInput, msg))?;
+    // Taken first: a second worker on this directory stops before it touches a cgroup or warden.
+    let journal = JournalStore::open(config.journal_dir.clone())?;
     raise_nofile_soft_limit_to_hard();
     let peer_key = config
         .peer_key_file
@@ -2000,7 +2002,6 @@ pub fn run(mut config: WorkerConfig) -> io::Result<()> {
         job_lifecycle_hooks.push(Arc::new(PagerLifecycleHook::new(admin_sock.clone())));
     }
     fs::create_dir_all(&config.blob_dir)?;
-    let journal = JournalStore::open(config.journal_dir.clone())?;
     let loaded = journal.load()?;
 
     // Recover any prior state from `--journal-dir` (zero work on a fresh host).
@@ -5282,8 +5283,13 @@ mod tests {
         backend: Arc<dyn SnapshotBackend>,
         snapshot_committed_hook: Option<Arc<dyn SnapshotCommittedHook>>,
     ) -> Arc<WorkerShared> {
+        // One journal directory per worker state: some tests build several on one `tmp`.
+        static JOURNALS: AtomicU64 = AtomicU64::new(0);
         let blob_dir = tmp.0.join("blobs");
-        let journal_dir = tmp.0.join("journal");
+        let journal_dir = tmp.0.join(format!(
+            "journal-{}",
+            JOURNALS.fetch_add(1, Ordering::Relaxed)
+        ));
         fs::create_dir_all(&blob_dir).unwrap();
         let journal = JournalStore::open(journal_dir).unwrap();
         Arc::new(WorkerShared {
@@ -6015,7 +6021,7 @@ mod tests {
 
     /// The job leaves the active table, its `Failed` exit enters the outbox and the exited
     /// table in the same journal write, and a terminate then answers `AlreadyExited`.
-    fn assert_failure_recorded(tmp: &TestTempDir, shared: &WorkerShared, job_id: JobId) {
+    fn assert_failure_recorded(shared: &WorkerShared, job_id: JobId) {
         let epoch = PlacementEpoch(1);
         {
             let state = shared.state.lock().unwrap();
@@ -6028,10 +6034,7 @@ mod tests {
             );
             assert_eq!(exit.result, BlobId::ZERO);
         }
-        let journaled = JournalStore::open(tmp.0.join("journal"))
-            .unwrap()
-            .load()
-            .unwrap();
+        let journaled = shared.journal.load().unwrap();
         assert!(
             journaled
                 .exit_outbox
@@ -6083,7 +6086,7 @@ mod tests {
             -10,
             "blob error".into(),
         );
-        assert_failure_recorded(&tmp, &shared, job_id);
+        assert_failure_recorded(&shared, job_id);
     }
 
     #[test]
@@ -6120,7 +6123,7 @@ mod tests {
                 })
             ))
         ));
-        assert_failure_recorded(&tmp, &shared, job_id);
+        assert_failure_recorded(&shared, job_id);
     }
 
     #[cfg(target_os = "linux")]
