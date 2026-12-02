@@ -1,6 +1,6 @@
 //! Warden-control lifecycle supervisor for a Vivid virtual machine.
 //!
-//! Binds one Unix control socket (`WardenControlServer`), starts an x86-64 Vivid
+//! Binds one Unix control socket (`WardenControlServer`), starts a host-architecture Vivid
 //! machine on `StartColdBoot`, enforces the monotonic `LeaseFence`, writes an
 //! atomic `ExitJournal` before broadcasting `Exited`, and refuses unsupported
 //! requests without ending a running machine.
@@ -14,16 +14,22 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rvisor_kernel_core::PlatformError;
-use rvisor_kernel_platform::kvm::x86_64::X86_64;
 use rvisor_protocol::{ExitReason, ExitRecord, RECORD_VERSION, WardenExecResult};
 use rvisor_warden_control::{ControlCommand, ControlError, ExitJournal, WardenControlServer};
 
 use crate::block::{Block, BlockBackend, FileBlockBackend};
 use crate::console;
 use crate::error::Error;
-use crate::machine::{ConsoleConfig, ExtraDevices, MachineConfig, MachineExit};
-use crate::x86_64::X86_64Machine;
-use crate::x86_64::layout::MIN_RAM_BYTES;
+use crate::machine::{ConsoleConfig, ExtraDevices, MachineConfig, MachineExit, UnbootedMachine};
+
+#[cfg(target_arch = "aarch64")]
+use crate::arm64::{Arm64Machine as HostMachine, layout::MIN_RAM_BYTES};
+#[cfg(target_arch = "x86_64")]
+use crate::x86_64::{X86_64Machine as HostMachine, layout::MIN_RAM_BYTES};
+#[cfg(target_arch = "aarch64")]
+use rvisor_kernel_platform::kvm::arm64::Arm64 as HostArch;
+#[cfg(target_arch = "x86_64")]
+use rvisor_kernel_platform::kvm::x86_64::X86_64 as HostArch;
 
 /// Default vCPU count when `--vcpus` is omitted.
 pub const DEFAULT_VCPUS: u8 = 1;
@@ -52,7 +58,7 @@ pub mod error_codes {
     pub const IMAGE_RESOLVE_FAILED: i32 = -11;
     /// Host KVM backend is unavailable.
     pub const UNSUPPORTED_PLATFORM: i32 = -12;
-    /// Kernel ELF image, load bounds, or command line was invalid.
+    /// Kernel image, load bounds, or command line was invalid.
     pub const ELF_LOAD_FAILED: i32 = -13;
     /// KVM, guest RAM, vCPU, or virtio device initialization failed.
     pub const RUNTIME_INIT_FAILED: i32 = -14;
@@ -71,15 +77,15 @@ pub struct MonitorConfig {
     pub control_socket: PathBuf,
     /// Atomic exit-journal output path.
     pub exit_journal: PathBuf,
-    /// Path to the uncompressed x86-64 ELF Linux kernel image.
+    /// Path to the uncompressed Linux kernel (ELF on x86-64, flat `Image` on arm64).
     pub kernel: PathBuf,
-    /// Optional uncompressed cpio archive to load at boot.
+    /// Optional uncompressed cpio archive to load at boot (x86-64 only).
     pub initrd: Option<PathBuf>,
     /// Optional path to a writable root disk image (never created or copied).
     pub root_disk: Option<PathBuf>,
-    /// Number of vCPUs (`1..=254`).
+    /// Number of vCPUs, up to the host architecture's limit.
     pub vcpus: u8,
-    /// Guest RAM size in MiB (at least 32, multiple of 2).
+    /// Guest RAM size in MiB, subject to the host architecture's layout.
     pub memory_mib: u64,
     /// Extra kernel command-line arguments appended after the machine defaults.
     pub cmdline: String,
@@ -156,6 +162,13 @@ fn classify_vivid_error(err: Error) -> (i32, String) {
         | Error::ElfOverlappingSegments
         | Error::ElfNoLoadSegments
         | Error::ElfEntryOutsideSegments { .. }
+        | Error::ImageBaseNotAligned { .. }
+        | Error::ImageTruncated
+        | Error::ImageBadMagic
+        | Error::ImageBigEndian
+        | Error::ImageZeroSize
+        | Error::ImageFileExceedsImageSize { .. }
+        | Error::ImageTextOffsetTooLarge { .. }
         | Error::InvalidKernelRange { .. }
         | Error::KernelOverlapsBootData { .. }
         | Error::KernelOutsideRam { .. }
@@ -333,7 +346,7 @@ pub fn run_monitor(config: &MonitorConfig) -> Result<MonitorOutcome, MonitorErro
     })
 }
 
-fn open_and_start_machine(config: &MonitorConfig) -> Result<X86_64Machine, StartFailure> {
+fn open_and_start_machine(config: &MonitorConfig) -> Result<HostMachine, StartFailure> {
     let mut kernel_file = File::open(&config.kernel).map_err(|err| StartFailure {
         code: error_codes::IMAGE_RESOLVE_FAILED,
         message: format!("failed to open kernel {}: {err}", config.kernel.display()),
@@ -385,13 +398,13 @@ fn open_and_start_machine(config: &MonitorConfig) -> Result<X86_64Machine, Start
         ..machine_config(ram_bytes, config.vcpus)
     };
     let prepared =
-        X86_64Machine::build(machine_cfg, &mut kernel_file).map_err(start_failure_from_vivid)?;
+        HostMachine::build(machine_cfg, &mut kernel_file).map_err(start_failure_from_vivid)?;
     prepared.start().map_err(start_failure_from_vivid)
 }
 
 /// Returns the machine view digest of a minimum-size monitor machine before loading a kernel.
 pub fn probe_kvm() -> Result<[u8; 32], Error> {
-    let machine = crate::machine::UnbootedMachine::<X86_64>::new(machine_config(MIN_RAM_BYTES, 1))?;
+    let machine = UnbootedMachine::<HostArch>::new(machine_config(MIN_RAM_BYTES, 1))?;
     Ok(machine.view_digest())
 }
 
@@ -568,10 +581,15 @@ mod tests {
             classify_vivid_error(Error::Platform(PlatformError::Unsupported)).0,
             error_codes::UNSUPPORTED_PLATFORM
         );
-        assert_eq!(
-            classify_vivid_error(Error::ElfBadMagic).0,
-            error_codes::ELF_LOAD_FAILED
-        );
+        for err in [Error::ElfBadMagic, Error::ImageBadMagic] {
+            assert_eq!(classify_vivid_error(err).0, error_codes::ELF_LOAD_FAILED);
+        }
+        for err in [Error::InitrdTooLarge, Error::InitrdUnsupported] {
+            assert_eq!(
+                classify_vivid_error(err).0,
+                error_codes::RUNTIME_INIT_FAILED
+            );
+        }
         assert_eq!(
             classify_vivid_error(Error::CmdlineNotAscii).0,
             error_codes::ELF_LOAD_FAILED
