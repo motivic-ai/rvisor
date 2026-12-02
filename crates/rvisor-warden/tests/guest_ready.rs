@@ -945,6 +945,7 @@ fn pre_sink_write_sends_ready_then_guest_ready_once() {
         guest_cgroup: None,
         gpus: None,
         export_root: None,
+        export_root_from_job_dir: false,
         export_blob_dir: None,
         volumes: vec![],
     };

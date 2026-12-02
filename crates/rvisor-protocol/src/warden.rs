@@ -149,7 +149,7 @@ impl WardenControlMessage {
     const MSG_SNAPSHOT: u16 = 112;
     const MSG_SNAPSHOT_COMMITTED: u16 = 113;
     const MSG_CONSOLE_RESIZE: u16 = 114;
-    const MSG_GUEST_READY: u16 = 115;
+    const MSG_GUEST_READY: u16 = 117;
 
     /// Encode this message at [`DEFAULT_FRAME_VERSION`].
     pub fn encode_frame(&self, correlation_id: u64) -> Result<Vec<u8>, WireError> {
