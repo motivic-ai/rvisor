@@ -18,11 +18,12 @@ use std::time::{Duration, Instant};
 use rvisor_blob::{BlobClass, BlobError, BlobId, BlobMeta, BlobStore, LocalDirStore, MemoryStore};
 use rvisor_infra_data::proto::{decode_error_payload, encode_error_payload};
 use rvisor_infra_data::{
-    BinWriter, Consistency, CreateOrOpenReq, DATA_FRAME_MAGIC, DATA_PROTO_VERSION, DataClient,
-    DataError, DataLog, DataServer, DataServerHandle, DataService, DataServiceConfig,
-    DictDeltaEntry, DictScanEntry, DictTxWrite, DurabilityMode, ListenEndpoint, LocalWalDataLog,
-    LockMode, MAX_DATA_FRAME_LEN, MAX_DICT_SCAN_LIMIT, MAX_DICT_SCAN_PREVIEW_BYTES, ManualClock,
-    OBJ_FLAG_SINGLE_READER, ObjectKind, Opcode, RawFrameHeader, StatusCode, SystemClock,
+    BinWriter, Consistency, CreateOrOpenReq, DATA_FRAME_MAGIC, DATA_PROTO_VERSION,
+    DEFAULT_DICT_SCAN_INDEX_IDLE_MS, DataClient, DataError, DataLog, DataServer, DataServerHandle,
+    DataService, DataServiceConfig, DictDeltaEntry, DictScanEntry, DictTxWrite, DurabilityMode,
+    ListenEndpoint, LocalWalDataLog, LockMode, MAX_DATA_FRAME_LEN, MAX_DICT_SCAN_KEYS_EXAMINED,
+    MAX_DICT_SCAN_LIMIT, MAX_DICT_SCAN_PREVIEW_BYTES, ManualClock, OBJ_FLAG_SINGLE_READER,
+    ObjectKind, Opcode, RawFrameHeader, StatusCode, SystemClock,
 };
 
 struct TempDirGuard {
@@ -5268,7 +5269,7 @@ fn dict_scan_concurrent_writers_walk_guarantee() {
     use std::sync::atomic::AtomicBool;
 
     let svc = Arc::new(DataService::in_memory());
-    let srv = DataServer::bind(ListenEndpoint::Tcp("127.0.0.1:0".into()), svc)
+    let srv = DataServer::bind(ListenEndpoint::Tcp("127.0.0.1:0".into()), Arc::clone(&svc))
         .unwrap()
         .spawn();
     let addr = srv.bound_addr().to_string();
@@ -5289,6 +5290,14 @@ fn dict_scan_concurrent_writers_walk_guarantee() {
             .unwrap();
         stable_keys.insert(k);
     }
+
+    // Warm the ordered index before the concurrent walk loop so every measured walk runs on the
+    // warm indexed path (the cold build-vs-writers race has its own dedicated test).
+    let warmup = setup.dict_scan(oid, b"", None, 10, 16, false).unwrap();
+    assert_eq!(warmup.entries.len(), 10);
+    let warm_stats = svc.dict_scan_index_stats(oid).unwrap();
+    assert!(warm_stats.has_index);
+    assert_eq!(warm_stats.builds, 1);
 
     let num_writers = 3usize;
     let barrier = Arc::new(Barrier::new(num_writers + 1));
@@ -5353,6 +5362,21 @@ fn dict_scan_concurrent_writers_walk_guarantee() {
         h.join().unwrap();
     }
     assert!(writer_iters.load(Ordering::Relaxed) >= (num_writers * 50) as u64);
+
+    // Confirm all walks ran on the indexed path and the index remained exact after writers stopped.
+    let final_stats = svc.dict_scan_index_stats(oid).unwrap();
+    assert!(final_stats.has_index);
+    assert_eq!(final_stats.builds, 1);
+    assert!(final_stats.indexed_scans >= 25);
+    assert!(final_stats.index_mutations > 0);
+    let final_live = setup.dict_len(oid, false).unwrap();
+    assert_eq!(final_stats.index_len as u64, final_live);
+    let (final_scan, _, scan_live, _) = walk_dict_scan(&mut reader, oid, b"", 50, 16, false);
+    let final_keys = setup.dict_keys(oid, b"", 0, 10_000, false).unwrap();
+    assert!(final_keys.done);
+    assert_eq!(scan_live, final_live);
+    let scan_keys: Vec<Vec<u8>> = final_scan.into_iter().map(|e| e.key).collect();
+    assert_eq!(scan_keys, final_keys.keys);
 }
 
 #[test]
@@ -5453,4 +5477,928 @@ fn dict_scan_is_pure_read_no_version_or_dirty_change() {
     assert_eq!(svc_a.sync_cross_region_once(), 1);
     let synced = cb.dict_get(db.object_id, &["dirty-k"], false).unwrap();
     assert_eq!(synced[0].as_ref().unwrap().value, b"dirty-v");
+}
+
+#[test]
+fn dict_scan_index_matches_model_across_all_mutations_snapshot_and_wal() {
+    use std::collections::BTreeMap;
+
+    const SEED: u64 = 0xD1C7_5CA4_2026_1201;
+    let mut rng = SEED;
+    let mut next_u64 = || -> u64 {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        rng
+    };
+
+    let dir = TempDirGuard::new("dict-scan-model");
+    let wal = Arc::new(LocalWalDataLog::open(dir.path(), DurabilityMode::WalBuffered).unwrap());
+    let blob_store: Arc<dyn BlobStore> = Arc::new(MemoryStore::new());
+    let clock = Arc::new(ManualClock::new(1_000_000));
+    let svc = Arc::new(
+        DataService::open(
+            DataServiceConfig {
+                region_id: 1,
+                region_name: "reg-a".into(),
+                ..DataServiceConfig::default()
+            },
+            Arc::clone(&wal) as Arc<dyn DataLog>,
+            Arc::clone(&blob_store),
+            Arc::clone(&clock) as Arc<dyn rvisor_infra_data::Clock>,
+        )
+        .unwrap(),
+    );
+    let srv = DataServer::bind(ListenEndpoint::Tcp("127.0.0.1:0".into()), Arc::clone(&svc))
+        .unwrap()
+        .spawn();
+    let mut client = DataClient::connect(srv.bound_addr()).unwrap();
+
+    let mut reg_req = CreateOrOpenReq::named(ObjectKind::Dict, "model", "regional");
+    reg_req.consistency = Consistency::Regional;
+    reg_req.durable_default = true;
+    let reg_oid = client.create_or_open(&reg_req).unwrap().object_id;
+
+    let mut glob_req = CreateOrOpenReq::named(ObjectKind::Dict, "model", "global");
+    glob_req.consistency = Consistency::Global;
+    glob_req.durable_default = true;
+    let glob_oid = client.create_or_open(&glob_req).unwrap().object_id;
+
+    // Key universe across 4 prefixes plus exact prefix key `b/`.
+    let mut universe: Vec<Vec<u8>> = Vec::with_capacity(65);
+    universe.push(b"b/".to_vec());
+    for i in 0..64u32 {
+        let pref = match i % 4 {
+            0 => "a/",
+            1 => "b/",
+            2 => "c/",
+            _ => "z/",
+        };
+        universe.push(format!("{pref}k{:02}", i / 4).into_bytes());
+    }
+
+    let mut reg_model: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
+    let mut glob_model: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
+    let mut deleted_history: Vec<Vec<u8>> = Vec::new();
+    let mut merge_ts_ms = 2_000_000u64;
+
+    let verify_against_model = |cli: &mut DataClient,
+                                service: &DataService,
+                                oid: u64,
+                                model: &BTreeMap<Vec<u8>, Vec<u8>>,
+                                tag: &str| {
+        for &(prefix, page_size) in &[
+            (b"".as_slice(), 7u32),
+            (b"b/".as_slice(), 5u32),
+            (b"z/".as_slice(), 3u32),
+        ] {
+            let (entries, _, live_len, _) = walk_dict_scan(cli, oid, prefix, page_size, 32, false);
+            assert_eq!(live_len, model.len() as u64, "{tag}: live_len mismatch");
+            let expected: Vec<(&Vec<u8>, &Vec<u8>)> = model
+                .iter()
+                .filter(|(k, _)| k.starts_with(prefix))
+                .collect();
+            assert_eq!(
+                entries.len(),
+                expected.len(),
+                "{tag}: len mismatch for prefix {:?}",
+                String::from_utf8_lossy(prefix)
+            );
+            for (got, (exp_k, exp_v)) in entries.iter().zip(&expected) {
+                assert_eq!(&got.key, *exp_k, "{tag}: key mismatch");
+                assert_eq!(
+                    got.value_len,
+                    exp_v.len() as u64,
+                    "{tag}: value_len mismatch"
+                );
+                assert_eq!(
+                    got.preview.as_slice(),
+                    &exp_v[..exp_v.len().min(32)],
+                    "{tag}: preview mismatch"
+                );
+            }
+        }
+        let stats = service.dict_scan_index_stats(oid).unwrap();
+        assert!(stats.has_index, "{tag}: expected warm index");
+        assert_eq!(stats.index_len, model.len(), "{tag}: index_len drifted");
+    };
+
+    // Initial scan builds the index on both dicts.
+    verify_against_model(&mut client, &svc, reg_oid, &reg_model, "init-reg");
+    verify_against_model(&mut client, &svc, glob_oid, &glob_model, "init-glob");
+
+    for step in 0..240u32 {
+        clock.advance_ms(1);
+        let op = next_u64() % 10;
+        let idx = (next_u64() as usize) % universe.len();
+        let key = universe[idx].clone();
+        let val = format!("step-{step:04}-v-{}", next_u64() % 10_000).into_bytes();
+
+        match op {
+            // Put new or overwrite existing key.
+            0 | 1 => {
+                let was_live = reg_model.contains_key(&key);
+                let muts_before = svc.dict_scan_index_stats(reg_oid).unwrap().index_mutations;
+                client
+                    .dict_put(reg_oid, &[(key.as_slice(), val.as_slice())], true)
+                    .unwrap();
+                let muts_after = svc.dict_scan_index_stats(reg_oid).unwrap().index_mutations;
+                if was_live {
+                    assert_eq!(
+                        muts_after, muts_before,
+                        "overwriting an existing live key must not touch the scan index"
+                    );
+                } else {
+                    assert_eq!(muts_after, muts_before + 1);
+                }
+                reg_model.insert(key.clone(), val.clone());
+
+                client
+                    .dict_put(glob_oid, &[(key.as_slice(), val.as_slice())], true)
+                    .unwrap();
+                glob_model.insert(key, val);
+            }
+            // Delete key (live or absent).
+            2 | 3 => {
+                client
+                    .dict_delete(reg_oid, &[key.as_slice()], true)
+                    .unwrap();
+                if reg_model.remove(&key).is_some() {
+                    deleted_history.push(key.clone());
+                }
+                client
+                    .dict_delete(glob_oid, &[key.as_slice()], true)
+                    .unwrap();
+                glob_model.remove(&key);
+            }
+            // Explicitly re-put a previously deleted (tombstoned) key.
+            4 => {
+                let target = deleted_history.pop().unwrap_or(key);
+                client
+                    .dict_put(reg_oid, &[(target.as_slice(), val.as_slice())], true)
+                    .unwrap();
+                reg_model.insert(target.clone(), val.clone());
+
+                client
+                    .dict_put(glob_oid, &[(target.as_slice(), val.as_slice())], true)
+                    .unwrap();
+                glob_model.insert(target, val);
+            }
+            // DictCas: put-swap, delete-swap, and mismatch.
+            5 => {
+                let cur = reg_model.get(&key).cloned();
+                let new_val = if next_u64().is_multiple_of(2) {
+                    Some(val.clone())
+                } else {
+                    None
+                };
+                let resp = client
+                    .dict_cas(reg_oid, &key, cur.as_deref(), new_val.as_deref(), true)
+                    .unwrap();
+                assert!(resp.swapped);
+                match new_val {
+                    Some(v) => {
+                        reg_model.insert(key.clone(), v);
+                    }
+                    None => {
+                        if reg_model.remove(&key).is_some() {
+                            deleted_history.push(key.clone());
+                        }
+                    }
+                }
+                // Also exercise a CAS mismatch (must leave model & index unchanged).
+                let mismatch = client
+                    .dict_cas(
+                        reg_oid,
+                        &key,
+                        Some(b"definitely-wrong-expected"),
+                        Some(b"unused"),
+                        true,
+                    )
+                    .unwrap();
+                assert!(!mismatch.swapped);
+            }
+            // DictTx: multi-key put + delete with read-version check.
+            6 | 7 => {
+                let k2 = universe[(idx + 7) % universe.len()].clone();
+                let cur_ver = client.dict_get(reg_oid, &[key.as_slice()], false).unwrap()[0]
+                    .as_ref()
+                    .map_or(0, |it| it.version);
+                let writes = vec![
+                    DictTxWrite::Put {
+                        key: key.clone(),
+                        value: val.clone(),
+                    },
+                    DictTxWrite::Delete { key: k2.clone() },
+                ];
+                let (committed, _) = client
+                    .dict_tx(reg_oid, &[(key.as_slice(), cur_ver)], &writes, true)
+                    .unwrap();
+                assert!(committed);
+                reg_model.insert(key.clone(), val.clone());
+                if reg_model.remove(&k2).is_some() {
+                    deleted_history.push(k2.clone());
+                }
+
+                // Conflicting tx must abort and leave index intact.
+                let bad_ver = cur_ver.wrapping_add(999);
+                let conflict = client.dict_tx(
+                    reg_oid,
+                    &[(key.as_slice(), bad_ver)],
+                    &[DictTxWrite::Delete { key: key.clone() }],
+                    true,
+                );
+                assert_eq!(conflict.unwrap_err().status_code(), StatusCode::TxConflict);
+            }
+            // Cross-region SyncDictDelta (merge_delta): winning put, winning tombstone, and stale loser.
+            8 => {
+                merge_ts_ms += 10;
+                let deleted = next_u64().is_multiple_of(3);
+                let delta = DictDeltaEntry {
+                    key: key.clone(),
+                    deleted,
+                    hlc_ms: merge_ts_ms,
+                    logical: 0,
+                    region_id: 2,
+                    value: if deleted { Vec::new() } else { val.clone() },
+                };
+                let merged = client
+                    .sync_dict_delta("model", "regional", 2, &[delta])
+                    .unwrap();
+                assert_eq!(merged, 1);
+                if deleted {
+                    if reg_model.remove(&key).is_some() {
+                        deleted_history.push(key.clone());
+                    }
+                } else {
+                    reg_model.insert(key.clone(), val.clone());
+                }
+                // Stale delta (hlc_ms = 1) must lose and leave model & index unchanged.
+                let stale = DictDeltaEntry {
+                    key: key.clone(),
+                    deleted: !deleted,
+                    hlc_ms: 1,
+                    logical: 0,
+                    region_id: 2,
+                    value: b"stale".to_vec(),
+                };
+                let stale_merged = client
+                    .sync_dict_delta("model", "regional", 2, &[stale])
+                    .unwrap();
+                assert_eq!(stale_merged, 0);
+            }
+            // Periodic clear on both Regional and Global dicts.
+            _ => {
+                if step.is_multiple_of(30) {
+                    client.dict_clear(reg_oid, true).unwrap();
+                    reg_model.clear();
+                    client.dict_clear(glob_oid, true).unwrap();
+                    glob_model.clear();
+                    verify_against_model(&mut client, &svc, reg_oid, &reg_model, "after-clear-reg");
+                    verify_against_model(
+                        &mut client,
+                        &svc,
+                        glob_oid,
+                        &glob_model,
+                        "after-clear-glob",
+                    );
+                } else {
+                    client
+                        .dict_put(reg_oid, &[(key.as_slice(), val.as_slice())], true)
+                        .unwrap();
+                    reg_model.insert(key.clone(), val.clone());
+                    client
+                        .dict_put(glob_oid, &[(key.as_slice(), val.as_slice())], true)
+                        .unwrap();
+                    glob_model.insert(key, val);
+                }
+            }
+        }
+
+        if step % 15 == 14 {
+            verify_against_model(&mut client, &svc, reg_oid, &reg_model, "loop-reg");
+            verify_against_model(&mut client, &svc, glob_oid, &glob_model, "loop-glob");
+        }
+    }
+
+    verify_against_model(&mut client, &svc, reg_oid, &reg_model, "final-reg");
+    verify_against_model(&mut client, &svc, glob_oid, &glob_model, "final-glob");
+
+    // 2. Snapshot & restore: index is derived state (absent after restore), rebuilds cleanly,
+    // and stays equal to the model under further mutations.
+    let snap = svc
+        .encode_snapshot(10, rvisor_protocol::LeaderTerm(1))
+        .unwrap();
+    let svc_restored = Arc::new(
+        DataService::open(
+            DataServiceConfig {
+                region_id: 1,
+                region_name: "reg-a".into(),
+                ..DataServiceConfig::default()
+            },
+            Arc::new(LocalWalDataLog::in_memory()),
+            Arc::new(MemoryStore::new()),
+            Arc::new(ManualClock::new(2_000_000)),
+        )
+        .unwrap(),
+    );
+    svc_restored.restore_snapshot(&snap).unwrap();
+    assert!(
+        !svc_restored
+            .dict_scan_index_stats(reg_oid)
+            .unwrap()
+            .has_index,
+        "restored snapshot must not carry a scan index"
+    );
+    assert!(
+        !svc_restored
+            .dict_scan_index_stats(glob_oid)
+            .unwrap()
+            .has_index,
+        "restored snapshot must not carry a scan index"
+    );
+
+    let srv_restored = DataServer::bind(
+        ListenEndpoint::Tcp("127.0.0.1:0".into()),
+        Arc::clone(&svc_restored),
+    )
+    .unwrap()
+    .spawn();
+    let mut cli_restored = DataClient::connect(srv_restored.bound_addr()).unwrap();
+    let mut restored_reg_model = reg_model.clone();
+    let mut restored_glob_model = glob_model.clone();
+    verify_against_model(
+        &mut cli_restored,
+        &svc_restored,
+        reg_oid,
+        &restored_reg_model,
+        "snapshot-reg",
+    );
+    verify_against_model(
+        &mut cli_restored,
+        &svc_restored,
+        glob_oid,
+        &restored_glob_model,
+        "snapshot-glob",
+    );
+    // Post-restore mutations (put, delete, re-put, clear).
+    cli_restored
+        .dict_put(
+            reg_oid,
+            &[(b"b/snap-new".as_slice(), b"v1".as_slice())],
+            false,
+        )
+        .unwrap();
+    restored_reg_model.insert(b"b/snap-new".to_vec(), b"v1".to_vec());
+    cli_restored
+        .dict_delete(reg_oid, &[b"b/snap-new".as_slice()], false)
+        .unwrap();
+    restored_reg_model.remove(b"b/snap-new".as_slice());
+    cli_restored
+        .dict_put(
+            reg_oid,
+            &[(b"b/snap-new".as_slice(), b"v2".as_slice())],
+            false,
+        )
+        .unwrap();
+    restored_reg_model.insert(b"b/snap-new".to_vec(), b"v2".to_vec());
+    verify_against_model(
+        &mut cli_restored,
+        &svc_restored,
+        reg_oid,
+        &restored_reg_model,
+        "snapshot-reg-post-mut",
+    );
+    cli_restored.dict_clear(glob_oid, false).unwrap();
+    restored_glob_model.clear();
+    verify_against_model(
+        &mut cli_restored,
+        &svc_restored,
+        glob_oid,
+        &restored_glob_model,
+        "snapshot-glob-post-clear",
+    );
+    drop(cli_restored);
+    srv_restored.shutdown();
+
+    // 3. WAL replay: reopen from the same WAL directory, verify index is absent initially,
+    // rebuilds cleanly, and stays equal to the model under further mutations.
+    drop(client);
+    srv.shutdown();
+    drop(svc);
+    drop(wal);
+
+    let wal_reopen =
+        Arc::new(LocalWalDataLog::open(dir.path(), DurabilityMode::WalBuffered).unwrap());
+    let svc_replayed = Arc::new(
+        DataService::open(
+            DataServiceConfig {
+                region_id: 1,
+                region_name: "reg-a".into(),
+                ..DataServiceConfig::default()
+            },
+            wal_reopen as Arc<dyn DataLog>,
+            Arc::new(MemoryStore::new()),
+            Arc::new(ManualClock::new(3_000_000)),
+        )
+        .unwrap(),
+    );
+    assert!(
+        !svc_replayed
+            .dict_scan_index_stats(reg_oid)
+            .unwrap()
+            .has_index,
+        "WAL replay must not pre-build a scan index"
+    );
+    let srv_replayed = DataServer::bind(
+        ListenEndpoint::Tcp("127.0.0.1:0".into()),
+        Arc::clone(&svc_replayed),
+    )
+    .unwrap()
+    .spawn();
+    let mut cli_replayed = DataClient::connect(srv_replayed.bound_addr()).unwrap();
+    verify_against_model(
+        &mut cli_replayed,
+        &svc_replayed,
+        reg_oid,
+        &reg_model,
+        "wal-reg",
+    );
+    verify_against_model(
+        &mut cli_replayed,
+        &svc_replayed,
+        glob_oid,
+        &glob_model,
+        "wal-glob",
+    );
+    cli_replayed
+        .dict_put(
+            reg_oid,
+            &[(b"z/wal-new".as_slice(), b"wal-val".as_slice())],
+            true,
+        )
+        .unwrap();
+    reg_model.insert(b"z/wal-new".to_vec(), b"wal-val".to_vec());
+    verify_against_model(
+        &mut cli_replayed,
+        &svc_replayed,
+        reg_oid,
+        &reg_model,
+        "wal-reg-post-mut",
+    );
+    drop(cli_replayed);
+    srv_replayed.shutdown();
+
+    // 4. Remote-homed Global dict local cache paths (`apply_cache_put` / `apply_cache_delete`).
+    let svc_home = Arc::new(
+        DataService::open(
+            DataServiceConfig {
+                region_id: 1,
+                region_name: "home".into(),
+                ..DataServiceConfig::default()
+            },
+            Arc::new(LocalWalDataLog::in_memory()),
+            Arc::new(MemoryStore::new()),
+            Arc::new(ManualClock::new(4_000_000)),
+        )
+        .unwrap(),
+    );
+    let srv_home = DataServer::bind(
+        ListenEndpoint::Tcp("127.0.0.1:0".into()),
+        Arc::clone(&svc_home),
+    )
+    .unwrap()
+    .spawn();
+    let mut cfg_edge = DataServiceConfig {
+        region_id: 2,
+        region_name: "edge".into(),
+        ..DataServiceConfig::default()
+    };
+    cfg_edge
+        .remote_regions
+        .insert("home".into(), srv_home.bound_addr().to_string());
+    let svc_edge = Arc::new(
+        DataService::open(
+            cfg_edge,
+            Arc::new(LocalWalDataLog::in_memory()),
+            Arc::new(MemoryStore::new()),
+            Arc::new(ManualClock::new(4_000_000)),
+        )
+        .unwrap(),
+    );
+    let srv_edge = DataServer::bind(
+        ListenEndpoint::Tcp("127.0.0.1:0".into()),
+        Arc::clone(&svc_edge),
+    )
+    .unwrap()
+    .spawn();
+
+    let mut ch = DataClient::connect(srv_home.bound_addr()).unwrap();
+    let mut ce = DataClient::connect(srv_edge.bound_addr()).unwrap();
+    let mut g_home_req = CreateOrOpenReq::named(ObjectKind::Dict, "cache-scan", "g");
+    g_home_req.consistency = Consistency::Global;
+    g_home_req.home_region = "home".into();
+    let home_oid = ch.create_or_open(&g_home_req).unwrap().object_id;
+    let edge_oid = ce.create_or_open(&g_home_req).unwrap().object_id;
+
+    // Warm local cache index on edge via stale_ok scan.
+    let init_edge = ce.dict_scan(edge_oid, b"", None, 10, 16, true).unwrap();
+    assert!(init_edge.entries.is_empty());
+    assert!(svc_edge.dict_scan_index_stats(edge_oid).unwrap().has_index);
+
+    // Forwarded put caches locally via `apply_cache_put`.
+    ce.dict_put(edge_oid, &[("k1", "v1"), ("k2", "v2")], false)
+        .unwrap();
+    let cached1 = ce.dict_scan(edge_oid, b"", None, 10, 16, true).unwrap();
+    let keys1: Vec<Vec<u8>> = cached1.entries.into_iter().map(|e| e.key).collect();
+    assert_eq!(keys1, vec![b"k1".to_vec(), b"k2".to_vec()]);
+
+    // Delete on home, then forwarded DictGet on edge observes absence -> `apply_cache_delete`.
+    ch.dict_delete(home_oid, &["k1"], false).unwrap();
+    let got = ce.dict_get(edge_oid, &["k1"], false).unwrap();
+    assert!(got[0].is_none());
+    let cached2 = ce.dict_scan(edge_oid, b"", None, 10, 16, true).unwrap();
+    let keys2: Vec<Vec<u8>> = cached2.entries.into_iter().map(|e| e.key).collect();
+    assert_eq!(keys2, vec![b"k2".to_vec()]);
+    assert_eq!(
+        svc_edge.dict_scan_index_stats(edge_oid).unwrap().index_len,
+        1
+    );
+}
+
+#[test]
+fn dict_scan_index_build_races_concurrent_writers() {
+    use std::collections::HashSet;
+    use std::sync::Barrier;
+    use std::sync::atomic::AtomicBool;
+
+    let svc = Arc::new(DataService::in_memory());
+    let srv = DataServer::bind(ListenEndpoint::Tcp("127.0.0.1:0".into()), Arc::clone(&svc))
+        .unwrap()
+        .spawn();
+    let addr = srv.bound_addr().to_string();
+
+    let mut setup = DataClient::connect_str(&addr).unwrap();
+    let dict = setup
+        .create_or_open(&CreateOrOpenReq::named(ObjectKind::Dict, "race-build", "d"))
+        .unwrap();
+    let oid = dict.object_id;
+
+    // Seed 40,000 keys so the out-of-lock sort + BTreeSet construction takes several milliseconds
+    // and genuinely overlaps with the 4 concurrent writer threads.
+    let stable_count = 500usize;
+    let mut stable_keys: HashSet<Vec<u8>> = HashSet::with_capacity(stable_count);
+    let mut batch: Vec<(Vec<u8>, Vec<u8>)> = Vec::with_capacity(1000);
+    for i in 0..stable_count {
+        let k = format!("stable/{i:04}").into_bytes();
+        stable_keys.insert(k.clone());
+        batch.push((k, b"stable-init-val".to_vec()));
+    }
+    for i in 0..5_000usize {
+        batch.push((format!("churn/{i:05}").into_bytes(), b"churn-init".to_vec()));
+        if batch.len() == 1000 {
+            setup.dict_put(oid, &batch, false).unwrap();
+            batch.clear();
+        }
+    }
+    for i in 0..34_500usize {
+        batch.push((format!("fill/{i:05}").into_bytes(), b"fill-val".to_vec()));
+        if batch.len() == 1000 {
+            setup.dict_put(oid, &batch, false).unwrap();
+            batch.clear();
+        }
+    }
+    if !batch.is_empty() {
+        setup.dict_put(oid, &batch, false).unwrap();
+    }
+
+    assert!(!svc.dict_scan_index_stats(oid).unwrap().has_index);
+
+    let num_writers = 4usize;
+    let barrier = Arc::new(Barrier::new(num_writers + 1));
+    let stop = Arc::new(AtomicBool::new(false));
+    let writer_ops = Arc::new(AtomicU64::new(0));
+
+    let mut handles = Vec::with_capacity(num_writers);
+    for tid in 0..num_writers {
+        let addr = addr.clone();
+        let barrier = Arc::clone(&barrier);
+        let stop = Arc::clone(&stop);
+        let writer_ops = Arc::clone(&writer_ops);
+        handles.push(thread::spawn(move || {
+            let mut c = DataClient::connect_str(&addr).unwrap();
+            barrier.wait();
+            let mut i = 0usize;
+            while !stop.load(Ordering::Relaxed) || i < 40 {
+                // Insert a brand-new key, delete a churn key, overwrite a stable key.
+                let nk = format!("race_new/{tid}/{i:06}").into_bytes();
+                let dk = format!("churn/{:05}", (tid * 1000 + i) % 5_000).into_bytes();
+                let sk = format!("stable/{:04}", (tid * 97 + i) % stable_count).into_bytes();
+                c.dict_put(
+                    oid,
+                    &[
+                        (nk.as_slice(), b"new-race-val".as_slice()),
+                        (sk.as_slice(), b"stable-updated".as_slice()),
+                    ],
+                    false,
+                )
+                .unwrap();
+                c.dict_delete(oid, &[dk.as_slice()], false).unwrap();
+                writer_ops.fetch_add(1, Ordering::Relaxed);
+                i += 1;
+                if i >= 2000 {
+                    break;
+                }
+            }
+        }));
+    }
+
+    let mut reader = DataClient::connect_str(&addr).unwrap();
+    barrier.wait();
+    // Wait until writers are actively mutating the dict before triggering the cold index build.
+    while writer_ops.load(Ordering::Relaxed) < 20 {
+        thread::yield_now();
+    }
+
+    // First walk triggers the cold build racing active writers; follow with two more walks.
+    for walk_idx in 0..3usize {
+        let (entries, _, _, _) = walk_dict_scan(&mut reader, oid, b"stable/", 37, 16, false);
+        let mut seen: HashSet<Vec<u8>> = HashSet::with_capacity(entries.len());
+        for e in &entries {
+            assert!(
+                seen.insert(e.key.clone()),
+                "race walk {walk_idx} duplicated key {:?}",
+                e.key
+            );
+        }
+        for sk in &stable_keys {
+            assert!(
+                seen.contains(sk),
+                "race walk {walk_idx} missed stable key {:?}",
+                String::from_utf8_lossy(sk)
+            );
+        }
+    }
+
+    stop.store(true, Ordering::Relaxed);
+    for h in handles {
+        h.join().unwrap();
+    }
+
+    // After writers quiesce, every key in the dict (including every key written during the build)
+    // must match a full `DictKeys` sort exactly.
+    let stats = svc.dict_scan_index_stats(oid).unwrap();
+    assert!(stats.has_index);
+    assert!(stats.builds >= 1);
+    let final_live = setup.dict_len(oid, false).unwrap();
+    assert_eq!(stats.index_len as u64, final_live);
+
+    let (scan_entries, _, scan_live, _) = walk_dict_scan(&mut reader, oid, b"", 200, 0, false);
+    assert_eq!(scan_live, final_live);
+    let mut expected_keys = Vec::with_capacity(final_live as usize);
+    let mut cursor = 0u64;
+    loop {
+        let resp = setup.dict_keys(oid, b"", cursor, 5000, false).unwrap();
+        expected_keys.extend(resp.keys);
+        if resp.done {
+            break;
+        }
+        cursor = resp.next_cursor;
+    }
+    let got_keys: Vec<Vec<u8>> = scan_entries.into_iter().map(|e| e.key).collect();
+    assert_eq!(got_keys.len(), expected_keys.len());
+    assert_eq!(got_keys, expected_keys);
+}
+
+#[test]
+fn dict_scan_index_idle_drop_no_write_cost_and_rebuild() {
+    let clock = Arc::new(ManualClock::new(10_000));
+    let svc = Arc::new(
+        DataService::open(
+            DataServiceConfig::default(),
+            Arc::new(LocalWalDataLog::in_memory()),
+            Arc::new(MemoryStore::new()),
+            Arc::clone(&clock) as Arc<dyn rvisor_infra_data::Clock>,
+        )
+        .unwrap(),
+    );
+    let srv = DataServer::bind(ListenEndpoint::Tcp("127.0.0.1:0".into()), Arc::clone(&svc))
+        .unwrap()
+        .spawn();
+    let mut client = DataClient::connect(srv.bound_addr()).unwrap();
+
+    let dict = client
+        .create_or_open(&CreateOrOpenReq::named(ObjectKind::Dict, "idle", "d"))
+        .unwrap();
+    let oid = dict.object_id;
+
+    // Writes before any scan never build or touch an index.
+    for i in 0..100u32 {
+        let k = format!("k/{i:03}");
+        client
+            .dict_put(oid, &[(k.as_bytes(), b"v".as_slice())], false)
+            .unwrap();
+    }
+    let s0 = svc.dict_scan_index_stats(oid).unwrap();
+    assert!(!s0.has_index);
+    assert_eq!(s0.index_len, 0);
+    assert_eq!(s0.builds, 0);
+    assert_eq!(s0.drops, 0);
+    assert_eq!(s0.index_mutations, 0);
+
+    // First scan at t = 10_000 builds the index.
+    let p1 = client.dict_scan(oid, b"", None, 10, 8, false).unwrap();
+    assert_eq!(p1.entries.len(), 10);
+    let s1 = svc.dict_scan_index_stats(oid).unwrap();
+    assert!(s1.has_index);
+    assert_eq!(s1.index_len, 100);
+    assert_eq!(s1.builds, 1);
+    assert_eq!(s1.drops, 0);
+
+    // New key increments index_mutations; overwrite does not.
+    client
+        .dict_put(oid, &[(b"k/100".as_slice(), b"new".as_slice())], false)
+        .unwrap();
+    assert_eq!(svc.dict_scan_index_stats(oid).unwrap().index_mutations, 1);
+    client
+        .dict_put(
+            oid,
+            &[(b"k/100".as_slice(), b"overwritten".as_slice())],
+            false,
+        )
+        .unwrap();
+    assert_eq!(svc.dict_scan_index_stats(oid).unwrap().index_mutations, 1);
+
+    // 1 ms before the 60 s idle deadline: index is still kept.
+    clock.advance_ms(DEFAULT_DICT_SCAN_INDEX_IDLE_MS - 1);
+    svc.tick_reaper();
+    let s2 = svc.dict_scan_index_stats(oid).unwrap();
+    assert!(s2.has_index);
+    assert_eq!(s2.drops, 0);
+
+    // Another scan refreshes the idle timer.
+    let _ = client.dict_scan(oid, b"", None, 5, 8, false).unwrap();
+    clock.advance_ms(DEFAULT_DICT_SCAN_INDEX_IDLE_MS - 1);
+    svc.tick_reaper();
+    assert!(svc.dict_scan_index_stats(oid).unwrap().has_index);
+
+    // Advancing 1 more ms reaches 60,000 ms idle -> tick_reaper drops the index.
+    clock.advance_ms(1);
+    svc.tick_reaper();
+    let s_dropped = svc.dict_scan_index_stats(oid).unwrap();
+    assert!(
+        !s_dropped.has_index,
+        "index must be dropped after idle period"
+    );
+    assert_eq!(
+        s_dropped.index_len, 0,
+        "dropped dict must hold no index entries"
+    );
+    assert_eq!(s_dropped.drops, 1);
+    let muts_at_drop = s_dropped.index_mutations;
+
+    // Writes after the drop pay zero index updates.
+    client
+        .dict_put(
+            oid,
+            &[(b"k/101".as_slice(), b"after-drop".as_slice())],
+            false,
+        )
+        .unwrap();
+    client
+        .dict_delete(oid, &[b"k/000".as_slice()], false)
+        .unwrap();
+    let s_post_write = svc.dict_scan_index_stats(oid).unwrap();
+    assert!(!s_post_write.has_index);
+    assert_eq!(
+        s_post_write.index_mutations, muts_at_drop,
+        "writes after idle drop must pay no index updates"
+    );
+
+    // A later scan rebuilds the index and reflects all mutations made while dropped.
+    clock.advance_ms(1_000);
+    let (entries, _, live_len, _) = walk_dict_scan(&mut client, oid, b"", 50, 16, false);
+    assert_eq!(live_len, 101);
+    assert_eq!(entries.len(), 101);
+    assert!(!entries.iter().any(|e| e.key == b"k/000"));
+    assert!(
+        entries
+            .iter()
+            .any(|e| e.key == b"k/101" && e.preview == b"after-drop")
+    );
+
+    let s_rebuilt = svc.dict_scan_index_stats(oid).unwrap();
+    assert!(s_rebuilt.has_index);
+    assert_eq!(s_rebuilt.builds, 2);
+    assert_eq!(s_rebuilt.index_len, 101);
+}
+
+#[test]
+fn dict_scan_long_tombstone_run_and_prefix_range_start() {
+    let svc = Arc::new(DataService::in_memory());
+    let srv = DataServer::bind(ListenEndpoint::Tcp("127.0.0.1:0".into()), Arc::clone(&svc))
+        .unwrap()
+        .spawn();
+    let mut client = DataClient::connect(srv.bound_addr()).unwrap();
+
+    // Regional dict keeps tombstones in `entries` on delete.
+    let mut req = CreateOrOpenReq::named(ObjectKind::Dict, "tomb", "d");
+    req.consistency = Consistency::Regional;
+    let oid = client.create_or_open(&req).unwrap().object_id;
+
+    // 10,000 keys before our target prefix (`aaa/...`), 10,000 keys under `tomb/` that will be
+    // deleted into tombstones, exact prefix key `tomb/`, 10 live keys `tomb/z00..z09`, and 10
+    // keys `zzz/00..09`.
+    let mut batch: Vec<(Vec<u8>, Vec<u8>)> = Vec::with_capacity(1000);
+    for i in 0..10_000u32 {
+        batch.push((format!("aaa/{i:05}").into_bytes(), b"a".to_vec()));
+        if batch.len() == 1000 {
+            client.dict_put(oid, &batch, false).unwrap();
+            batch.clear();
+        }
+    }
+    let mut tomb_keys: Vec<Vec<u8>> = Vec::with_capacity(10_000);
+    for i in 0..10_000u32 {
+        let k = format!("tomb/{i:05}").into_bytes();
+        tomb_keys.push(k.clone());
+        batch.push((k, b"t".to_vec()));
+        if batch.len() == 1000 {
+            client.dict_put(oid, &batch, false).unwrap();
+            batch.clear();
+        }
+    }
+    batch.push((b"tomb/".to_vec(), b"exact".to_vec()));
+    for i in 0..10u32 {
+        batch.push((format!("tomb/z{i:02}").into_bytes(), b"live".to_vec()));
+        batch.push((format!("zzz/{i:02}").into_bytes(), b"z".to_vec()));
+    }
+    client.dict_put(oid, &batch, false).unwrap();
+
+    // Warm the index first so deletes also exercise live index removal of 10,000 keys.
+    let _ = client.dict_scan(oid, b"zzz/", None, 5, 8, false).unwrap();
+    for chunk in tomb_keys.chunks(1000) {
+        client.dict_delete(oid, chunk, false).unwrap();
+    }
+
+    // Scanning `tomb/` must skip all 10,000 `aaa/` keys AND all 10,000 `tomb/` tombstones,
+    // examining far fewer than MAX_DICT_SCAN_KEYS_EXAMINED keys.
+    let page = client
+        .dict_scan(oid, b"tomb/", None, 20, 16, false)
+        .unwrap();
+    assert!(page.done);
+    let mut expected = vec![b"tomb/".to_vec()];
+    for i in 0..10u32 {
+        expected.push(format!("tomb/z{i:02}").into_bytes());
+    }
+    let got: Vec<Vec<u8>> = page.entries.iter().map(|e| e.key.clone()).collect();
+    assert_eq!(got, expected);
+
+    let stats = svc.dict_scan_index_stats(oid).unwrap();
+    assert_eq!(stats.index_len, 10_000 + 11 + 10);
+    assert!(
+        stats.last_keys_examined <= MAX_DICT_SCAN_KEYS_EXAMINED as u64,
+        "examined {} > cap {}",
+        stats.last_keys_examined,
+        MAX_DICT_SCAN_KEYS_EXAMINED
+    );
+    assert!(
+        stats.last_keys_examined <= 11,
+        "expected <= 11 examined keys with live-only index, got {}",
+        stats.last_keys_examined
+    );
+
+    // `after_key < prefix` must start at `Included(prefix)` and include exact key `tomb/`.
+    let page_before = client
+        .dict_scan(oid, b"tomb/", Some(b"aaa/5000"), 20, 16, false)
+        .unwrap();
+    assert!(page_before.done);
+    let got_before: Vec<Vec<u8>> = page_before.entries.iter().map(|e| e.key.clone()).collect();
+    assert_eq!(got_before, expected);
+    assert!(svc.dict_scan_index_stats(oid).unwrap().last_keys_examined <= 11);
+
+    // `after_key == prefix` must exclude `tomb/` and start at `tomb/z00`.
+    let page_eq = client
+        .dict_scan(oid, b"tomb/", Some(b"tomb/"), 20, 16, false)
+        .unwrap();
+    assert!(page_eq.done);
+    let got_eq: Vec<Vec<u8>> = page_eq.entries.iter().map(|e| e.key.clone()).collect();
+    assert_eq!(got_eq, &expected[1..]);
+
+    // Prefix near the end (`zzz/`) must start directly at `zzz/` without scanning `aaa/`.
+    let page_zzz = client.dict_scan(oid, b"zzz/", None, 20, 16, false).unwrap();
+    assert!(page_zzz.done);
+    assert_eq!(page_zzz.entries.len(), 10);
+    assert!(svc.dict_scan_index_stats(oid).unwrap().last_keys_examined <= 10);
+
+    // Delete remaining live `tomb/` keys -> 10,011 tombstones, 0 live keys under `tomb/`.
+    client.dict_delete(oid, &expected, false).unwrap();
+    let page_empty = client
+        .dict_scan(oid, b"tomb/", None, 20, 16, false)
+        .unwrap();
+    assert!(page_empty.done);
+    assert!(page_empty.entries.is_empty());
+    assert_eq!(
+        svc.dict_scan_index_stats(oid).unwrap().last_keys_examined,
+        0
+    );
 }

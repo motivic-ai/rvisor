@@ -22,7 +22,10 @@ use crate::catalog::{
     StoredValue, parse_session_holder_id,
 };
 use crate::counter::{CounterCasPreview, CounterObject, FrozenCounter};
-use crate::dict::{DictCasPreview, DictObject, FrozenDict, PreparedDictTxWrite};
+use crate::dict::{
+    DEFAULT_DICT_SCAN_INDEX_IDLE_MS, DictCasPreview, DictObject, DictScanIndexStats, FrozenDict,
+    PreparedDictTxWrite,
+};
 use crate::error::DataError;
 use crate::future::{FrozenFuture, FutureObject, FutureSubscribePlan};
 use crate::lock::{FrozenLock, LockObject};
@@ -196,6 +199,10 @@ pub struct DataServiceConfig {
     /// [`RegionHealth::Degraded`] to [`RegionHealth::Blackout`]. Defaults to
     /// [`DEFAULT_BLACKOUT_FAILURE_THRESHOLD`] (3).
     pub blackout_failure_threshold: u32,
+    /// Idle period (ms) with no `DictScan` on a dictionary before its derived ordered key index
+    /// is dropped by [`DataService::tick_reaper`]. Defaults to
+    /// [`DEFAULT_DICT_SCAN_INDEX_IDLE_MS`] (60,000 ms).
+    pub dict_scan_index_idle_ms: u64,
 }
 
 impl Default for DataServiceConfig {
@@ -213,6 +220,7 @@ impl Default for DataServiceConfig {
             raft_compact_trailing_entries: DEFAULT_RAFT_COMPACT_TRAILING_ENTRIES,
             raft_max_snapshot_bytes: DEFAULT_RAFT_MAX_SNAPSHOT_BYTES,
             blackout_failure_threshold: DEFAULT_BLACKOUT_FAILURE_THRESHOLD,
+            dict_scan_index_idle_ms: DEFAULT_DICT_SCAN_INDEX_IDLE_MS,
         }
     }
 }
@@ -792,6 +800,16 @@ impl DataService {
         !self.remote_regions.is_empty()
     }
 
+    /// Snapshot a dictionary's derived `DictScan` ordered-index stats for testing and diagnostics.
+    #[doc(hidden)]
+    pub fn dict_scan_index_stats(&self, object_id: u64) -> Option<DictScanIndexStats> {
+        let entry = self.lookup_object_kind(object_id, ObjectKind::Dict).ok()?;
+        let PrimitiveBody::Dict(ref dict) = entry.body else {
+            return None;
+        };
+        Some(dict.scan_index_stats())
+    }
+
     /// Return the current observed [`RegionHealth`] for a configured remote peer region.
     pub fn remote_region_health(&self, region: &str) -> Option<RegionHealth> {
         self.remote_regions.region_health(region)
@@ -1075,23 +1093,39 @@ impl DataService {
     /// compaction (leaders and followers), plus leader-only session + ephemeral object expiry,
     /// queue visibility timeouts, and lock TTL leases.
     pub fn tick_reaper(&self) {
-        // Reap local async ring long-poll waiters (timeouts and cancellations) on every node
-        // regardless of Raft leadership: `FLAG_STALE_OK` `RingFetch` calls may park on followers
-        // or stepped-down leaders, and this only touches local connection state (no WAL writes).
+        // Reap local async ring long-poll waiters and idle derived dict scan indexes on every
+        // node regardless of Raft leadership: `FLAG_STALE_OK` `RingFetch` / `DictScan` calls run
+        // on followers too, and both touch only node-local derived state (no WAL writes).
         {
-            let ring_entries: Vec<Arc<ObjectEntry>> = {
+            let (ring_entries, dict_entries): (Vec<Arc<ObjectEntry>>, Vec<Arc<ObjectEntry>>) = {
                 let cat = self.catalog.read().unwrap_or_else(|e| e.into_inner());
-                cat.by_id
-                    .values()
-                    .filter(|entry| matches!(entry.body, PrimitiveBody::Ring(_)))
-                    .cloned()
-                    .collect()
+                let mut rings = Vec::new();
+                let mut dicts = Vec::new();
+                for entry in cat.by_id.values() {
+                    match &entry.body {
+                        PrimitiveBody::Ring(_) => rings.push(Arc::clone(entry)),
+                        PrimitiveBody::Dict(d) if d.has_scan_index() => {
+                            dicts.push(Arc::clone(entry));
+                        }
+                        _ => {}
+                    }
+                }
+                (rings, dicts)
             };
             if !ring_entries.is_empty() {
                 let now = Instant::now();
                 for entry in ring_entries {
                     if let PrimitiveBody::Ring(r) = &entry.body {
                         r.reap_async_waiters(now);
+                    }
+                }
+            }
+            if !dict_entries.is_empty() {
+                let now_ms = self.clock.now_ms();
+                let idle_ms = self.cfg.dict_scan_index_idle_ms;
+                for entry in dict_entries {
+                    if let PrimitiveBody::Dict(d) = &entry.body {
+                        d.drop_index_if_idle(now_ms, idle_ms);
                     }
                 }
             }
@@ -4560,7 +4594,16 @@ impl DataService {
         let PrimitiveBody::Dict(ref dict) = entry.body else {
             unreachable!();
         };
-        dict.scan_into_writer(prefix, after_key, limit, preview_bytes, &self.spiller, out)
+        let now_ms = self.clock.now_ms();
+        dict.scan_into_writer(
+            prefix,
+            after_key,
+            limit,
+            preview_bytes,
+            now_ms,
+            &self.spiller,
+            out,
+        )
     }
 
     fn handle_dict_tx(

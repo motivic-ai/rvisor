@@ -1,9 +1,10 @@
 //! High-throughput `Dict` primitive with per-object `RwLock`, zero-dependency fast keyed hashing,
 //! optimistic concurrency transactions (`DictTx`), CAS, and LWW-Element-Map CRDT cross-region merge.
 
-use std::cmp::Ordering;
-use std::collections::{BinaryHeap, HashMap, HashSet};
-use std::sync::RwLock;
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::ops::Bound;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Mutex, RwLock};
 
 use rvisor_blob::BlobId;
 
@@ -14,6 +15,21 @@ use crate::proto::{
     MAX_DATA_FRAME_LEN, MAX_DICT_SCAN_LIMIT, MAX_DICT_SCAN_PREVIEW_BYTES,
 };
 use crate::util::FastBuildHasher;
+
+/// Default idle period before a dictionary drops its derived ordered `DictScan` key index (60 s).
+pub const DEFAULT_DICT_SCAN_INDEX_IDLE_MS: u64 = 60_000;
+
+/// Defensive cap on ordered-index entries examined by a single `DictScan` page under the read lock.
+/// Because the index contains only live keys, a page normally examines at most `limit + 1` (<= 201)
+/// keys regardless of tombstone density.
+pub const MAX_DICT_SCAN_KEYS_EXAMINED: usize = 4096;
+
+/// Maximum key-set transitions buffered during an out-of-lock scan index build before retrying.
+const MAX_SCAN_BUILD_OPS: usize = 500_000;
+
+/// Bounded out-of-lock build retries on concurrent `restore_snapshot` or delta-log overflow before
+/// falling back to a single write-lock build.
+const MAX_SCAN_BUILD_RETRIES: usize = 2;
 
 /// Pre-spilled write item for atomic `DictTx` execution and WAL replay.
 #[derive(Clone, Debug)]
@@ -32,6 +48,19 @@ pub enum DictCasPreview {
     },
 }
 
+/// Inspection counters for a dictionary's derived `DictScan` ordered key index.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct DictScanIndexStats {
+    pub has_index: bool,
+    pub index_len: usize,
+    pub builds: u64,
+    pub drops: u64,
+    pub indexed_scans: u64,
+    pub index_mutations: u64,
+    pub last_keys_examined: u64,
+}
+
 #[derive(Clone, Debug)]
 struct DictEntry {
     /// `None` represents a CRDT tombstone.
@@ -42,34 +71,6 @@ struct DictEntry {
     region_id: u32,
 }
 
-struct ScanCandidate<'a> {
-    key: &'a [u8],
-    entry: &'a DictEntry,
-}
-
-impl Eq for ScanCandidate<'_> {}
-
-impl PartialEq for ScanCandidate<'_> {
-    #[inline]
-    fn eq(&self, other: &Self) -> bool {
-        self.key == other.key
-    }
-}
-
-impl Ord for ScanCandidate<'_> {
-    #[inline]
-    fn cmp(&self, other: &Self) -> Ordering {
-        self.key.cmp(other.key)
-    }
-}
-
-impl PartialOrd for ScanCandidate<'_> {
-    #[inline]
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
 impl DictEntry {
     #[inline]
     fn lww_key(&self) -> (u64, u32, u32) {
@@ -77,17 +78,397 @@ impl DictEntry {
     }
 }
 
+/// Encapsulates the hash map, `live_len`, and derived ordered `DictScan` index behind private
+/// fields so no mutation path in `DictInner` or `DictObject` can modify the map without keeping
+/// `live_len` and `scan_index` in step.
+mod store {
+    use std::collections::hash_map::Entry;
+    use std::collections::{BTreeSet, HashMap};
+
+    use super::{DictEntry, MAX_SCAN_BUILD_OPS};
+    use crate::util::FastBuildHasher;
+
+    pub(super) enum ScanIndexState {
+        /// No ordered index built. New-key adds and deletes pay a single enum-tag check.
+        None,
+        /// An out-of-lock build is in progress. Live-set transitions are buffered in `ops`
+        /// (`true` = became live, `false` = became dead/removed); `clear()` sets `cleared = true`
+        /// and empties `ops`.
+        Building {
+            cleared: bool,
+            overflowed: bool,
+            ops: Vec<(Box<[u8]>, bool)>,
+        },
+        /// Ordered index of strictly live keys (`entry.value.is_some()`).
+        Ready(BTreeSet<Box<[u8]>>),
+    }
+
+    impl ScanIndexState {
+        #[inline]
+        fn on_key_added(&mut self, key: &[u8], mutations: &mut u64) {
+            match self {
+                Self::None => {}
+                Self::Ready(set) => {
+                    set.insert(Box::<[u8]>::from(key));
+                    *mutations += 1;
+                }
+                Self::Building {
+                    overflowed, ops, ..
+                } => {
+                    *mutations += 1;
+                    if !*overflowed {
+                        if ops.len() >= MAX_SCAN_BUILD_OPS {
+                            ops.clear();
+                            *overflowed = true;
+                        } else {
+                            ops.push((Box::<[u8]>::from(key), true));
+                        }
+                    }
+                }
+            }
+        }
+
+        #[inline]
+        fn on_key_removed(&mut self, key: &[u8], mutations: &mut u64) {
+            match self {
+                Self::None => {}
+                Self::Ready(set) => {
+                    set.remove(key);
+                    *mutations += 1;
+                }
+                Self::Building {
+                    overflowed, ops, ..
+                } => {
+                    *mutations += 1;
+                    if !*overflowed {
+                        if ops.len() >= MAX_SCAN_BUILD_OPS {
+                            ops.clear();
+                            *overflowed = true;
+                        } else {
+                            ops.push((Box::<[u8]>::from(key), false));
+                        }
+                    }
+                }
+            }
+        }
+
+        #[inline]
+        fn on_clear(&mut self, mutations: &mut u64) -> Option<BTreeSet<Box<[u8]>>> {
+            match self {
+                Self::None => None,
+                Self::Ready(set) => {
+                    *mutations += 1;
+                    if set.is_empty() {
+                        None
+                    } else {
+                        Some(std::mem::take(set))
+                    }
+                }
+                Self::Building {
+                    cleared,
+                    overflowed,
+                    ops,
+                } => {
+                    *mutations += 1;
+                    *cleared = true;
+                    *overflowed = false;
+                    ops.clear();
+                    None
+                }
+            }
+        }
+    }
+
+    pub(super) struct DictStore {
+        map: HashMap<Vec<u8>, DictEntry, FastBuildHasher>,
+        live_len: u64,
+        scan_index: ScanIndexState,
+        index_mutations: u64,
+    }
+
+    impl DictStore {
+        pub(super) fn new() -> Self {
+            Self {
+                map: HashMap::with_hasher(FastBuildHasher::new()),
+                live_len: 0,
+                scan_index: ScanIndexState::None,
+                index_mutations: 0,
+            }
+        }
+
+        #[inline]
+        pub(super) fn map(&self) -> &HashMap<Vec<u8>, DictEntry, FastBuildHasher> {
+            &self.map
+        }
+
+        #[inline]
+        pub(super) fn live_len(&self) -> u64 {
+            self.live_len
+        }
+
+        #[inline]
+        pub(super) fn scan_index_ready(&self) -> Option<&BTreeSet<Box<[u8]>>> {
+            match &self.scan_index {
+                ScanIndexState::Ready(set) => Some(set),
+                _ => None,
+            }
+        }
+
+        #[inline]
+        pub(super) fn is_scan_index_ready(&self) -> bool {
+            matches!(self.scan_index, ScanIndexState::Ready(_))
+        }
+
+        #[inline]
+        pub(super) fn scan_index_len(&self) -> usize {
+            match &self.scan_index {
+                ScanIndexState::Ready(set) => set.len(),
+                _ => 0,
+            }
+        }
+
+        #[inline]
+        pub(super) fn index_mutations(&self) -> u64 {
+            self.index_mutations
+        }
+
+        /// Insert or overwrite a live entry. Overwriting an already-live key never touches the
+        /// ordered scan index.
+        #[inline]
+        pub(super) fn insert_live(&mut self, key: Vec<u8>, entry: DictEntry) {
+            debug_assert!(entry.value.is_some());
+            match self.map.entry(key) {
+                Entry::Occupied(mut occ) => {
+                    let existing = occ.get_mut();
+                    let was_live = existing.value.is_some();
+                    *existing = entry;
+                    if !was_live {
+                        self.live_len += 1;
+                        self.scan_index
+                            .on_key_added(occ.key(), &mut self.index_mutations);
+                    }
+                }
+                Entry::Vacant(vac) => {
+                    self.live_len += 1;
+                    self.scan_index
+                        .on_key_added(vac.key(), &mut self.index_mutations);
+                    vac.insert(entry);
+                }
+            }
+        }
+
+        /// Insert or overwrite an entry that may be live (`Some`) or a tombstone (`None`), used
+        /// by CRDT LWW delta merge.
+        #[inline]
+        pub(super) fn upsert_entry(&mut self, key: Vec<u8>, entry: DictEntry) {
+            let now_live = entry.value.is_some();
+            match self.map.entry(key) {
+                Entry::Occupied(mut occ) => {
+                    let existing = occ.get_mut();
+                    let was_live = existing.value.is_some();
+                    *existing = entry;
+                    match (was_live, now_live) {
+                        (false, true) => {
+                            self.live_len += 1;
+                            self.scan_index
+                                .on_key_added(occ.key(), &mut self.index_mutations);
+                        }
+                        (true, false) => {
+                            self.live_len -= 1;
+                            self.scan_index
+                                .on_key_removed(occ.key(), &mut self.index_mutations);
+                        }
+                        _ => {}
+                    }
+                }
+                Entry::Vacant(vac) => {
+                    if now_live {
+                        self.live_len += 1;
+                        self.scan_index
+                            .on_key_added(vac.key(), &mut self.index_mutations);
+                    }
+                    vac.insert(entry);
+                }
+            }
+        }
+
+        /// Delete a key: in `Regional` mode records `tombstone` (`Some`), otherwise removes the
+        /// entry (`None`). Returns whether the key was live before the delete.
+        #[inline]
+        pub(super) fn delete_key(&mut self, key: &[u8], tombstone: Option<DictEntry>) -> bool {
+            match tombstone {
+                Some(tomb) => {
+                    debug_assert!(tomb.value.is_none());
+                    if let Some(existing) = self.map.get_mut(key) {
+                        let was_live = existing.value.is_some();
+                        *existing = tomb;
+                        if was_live {
+                            self.live_len -= 1;
+                            self.scan_index
+                                .on_key_removed(key, &mut self.index_mutations);
+                        }
+                        was_live
+                    } else {
+                        self.map.insert(key.to_vec(), tomb);
+                        false
+                    }
+                }
+                None => {
+                    if let Some(old) = self.map.remove(key)
+                        && old.value.is_some()
+                    {
+                        self.live_len -= 1;
+                        self.scan_index
+                            .on_key_removed(key, &mut self.index_mutations);
+                        true
+                    } else {
+                        false
+                    }
+                }
+            }
+        }
+
+        /// Clear all entries in `Global` mode. Returns any previous index set so the caller can
+        /// drop it outside the write lock.
+        pub(super) fn clear_global(&mut self) -> Option<BTreeSet<Box<[u8]>>> {
+            self.map.clear();
+            self.live_len = 0;
+            self.scan_index.on_clear(&mut self.index_mutations)
+        }
+
+        /// Tombstone all live entries in `Regional` mode and record them as dirty for sync.
+        /// Returns any previous index set so the caller can drop it outside the write lock.
+        pub(super) fn clear_regional(
+            &mut self,
+            ver: u64,
+            hlc: (u64, u32),
+            region_id: u32,
+            dirty_gen: &mut u64,
+            dirty_keys: &mut HashMap<Vec<u8>, u64, FastBuildHasher>,
+        ) -> Option<BTreeSet<Box<[u8]>>> {
+            for (k, entry) in &mut self.map {
+                if entry.value.is_some() {
+                    entry.value = None;
+                    entry.version = ver;
+                    entry.hlc_ms = hlc.0;
+                    entry.logical = hlc.1;
+                    entry.region_id = region_id;
+                    *dirty_gen += 1;
+                    dirty_keys.insert(k.clone(), *dirty_gen);
+                }
+            }
+            self.live_len = 0;
+            self.scan_index.on_clear(&mut self.index_mutations)
+        }
+
+        /// Wholesale replacement of entries (snapshot restore). Drops any existing or in-progress
+        /// scan index and returns the old state so the caller can drop it outside the write lock.
+        pub(super) fn replace_all(
+            &mut self,
+            map: HashMap<Vec<u8>, DictEntry, FastBuildHasher>,
+            live_len: u64,
+        ) -> ScanIndexState {
+            self.map = map;
+            self.live_len = live_len;
+            std::mem::replace(&mut self.scan_index, ScanIndexState::None)
+        }
+
+        pub(super) fn begin_scan_index_build(&mut self) {
+            if matches!(self.scan_index, ScanIndexState::None) {
+                self.scan_index = ScanIndexState::Building {
+                    cleared: false,
+                    overflowed: false,
+                    ops: Vec::new(),
+                };
+            }
+        }
+
+        pub(super) fn abort_scan_index_build(&mut self) {
+            if matches!(self.scan_index, ScanIndexState::Building { .. }) {
+                self.scan_index = ScanIndexState::None;
+            }
+        }
+
+        /// Replay key-set transitions recorded during the out-of-lock build onto `set` and
+        /// install the result as `Ready`. Returns `false` if a `restore_snapshot` or delta-log
+        /// overflow raced with the build. Any replaced set remains in `set` for the caller to
+        /// drop outside the write lock.
+        pub(super) fn finish_scan_index_build(&mut self, set: &mut BTreeSet<Box<[u8]>>) -> bool {
+            match std::mem::replace(&mut self.scan_index, ScanIndexState::None) {
+                ScanIndexState::Building {
+                    cleared,
+                    overflowed: false,
+                    ops,
+                } => {
+                    let mut target = if cleared {
+                        BTreeSet::new()
+                    } else {
+                        std::mem::take(set)
+                    };
+                    for (k, is_live) in ops {
+                        if is_live {
+                            target.insert(k);
+                        } else {
+                            target.remove(k.as_ref());
+                        }
+                    }
+                    self.scan_index = ScanIndexState::Ready(target);
+                    true
+                }
+                ScanIndexState::Ready(existing) => {
+                    self.scan_index = ScanIndexState::Ready(existing);
+                    true
+                }
+                ScanIndexState::Building {
+                    overflowed: true, ..
+                }
+                | ScanIndexState::None => false,
+            }
+        }
+
+        pub(super) fn install_scan_index(&mut self, set: BTreeSet<Box<[u8]>>) {
+            self.scan_index = ScanIndexState::Ready(set);
+        }
+
+        pub(super) fn drop_scan_index(&mut self) -> Option<BTreeSet<Box<[u8]>>> {
+            match self.scan_index {
+                ScanIndexState::Ready(_) => {
+                    let ScanIndexState::Ready(set) =
+                        std::mem::replace(&mut self.scan_index, ScanIndexState::None)
+                    else {
+                        unreachable!();
+                    };
+                    Some(set)
+                }
+                ScanIndexState::None | ScanIndexState::Building { .. } => None,
+            }
+        }
+    }
+}
+
+use store::DictStore;
+
+fn build_btree_from_arena(arena: &[u8], ends: &[usize]) -> BTreeSet<Box<[u8]>> {
+    let mut slices: Vec<&[u8]> = Vec::with_capacity(ends.len());
+    let mut prev = 0usize;
+    for &end in ends {
+        slices.push(&arena[prev..end]);
+        prev = end;
+    }
+    slices.sort_unstable();
+    slices.into_iter().map(Box::<[u8]>::from).collect()
+}
+
 struct DictInner {
     consistency: Consistency,
     region_id: u32,
     version: u64,
-    live_len: u64,
     last_hlc_ms: u64,
     last_logical: u32,
     /// Monotonic generation incremented on every local Regional mutation so concurrent writes
     /// during cross-region `SyncDictDelta` RPCs are never cleared prematurely.
     dirty_gen: u64,
-    entries: HashMap<Vec<u8>, DictEntry, FastBuildHasher>,
+    store: DictStore,
     dirty_keys: HashMap<Vec<u8>, u64, FastBuildHasher>,
 }
 
@@ -109,7 +490,7 @@ impl DictInner {
 
     fn put_internal(&mut self, key: Vec<u8>, value: StoredValue, version: u64, hlc: (u64, u32)) {
         let dirty_key = (self.consistency == Consistency::Regional).then(|| key.clone());
-        let old = self.entries.insert(
+        self.store.insert_live(
             key,
             DictEntry {
                 value: Some(value),
@@ -119,9 +500,6 @@ impl DictInner {
                 region_id: self.region_id,
             },
         );
-        if !old.is_some_and(|e| e.value.is_some()) {
-            self.live_len += 1;
-        }
         if let Some(key) = dirty_key {
             self.dirty_gen += 1;
             let write_gen = self.dirty_gen;
@@ -130,27 +508,18 @@ impl DictInner {
     }
 
     fn delete_internal(&mut self, key: &[u8], version: u64, hlc: (u64, u32)) -> bool {
-        let was_live = self.entries.get(key).is_some_and(|e| e.value.is_some());
-        if was_live {
-            self.live_len -= 1;
-        }
+        let tombstone = (self.consistency == Consistency::Regional).then_some(DictEntry {
+            value: None,
+            version,
+            hlc_ms: hlc.0,
+            logical: hlc.1,
+            region_id: self.region_id,
+        });
+        let was_live = self.store.delete_key(key, tombstone);
         if self.consistency == Consistency::Regional {
-            // Keep tombstone so deletions converge across regions.
-            self.entries.insert(
-                key.to_vec(),
-                DictEntry {
-                    value: None,
-                    version,
-                    hlc_ms: hlc.0,
-                    logical: hlc.1,
-                    region_id: self.region_id,
-                },
-            );
             self.dirty_gen += 1;
             let write_gen = self.dirty_gen;
             self.dirty_keys.insert(key.to_vec(), write_gen);
-        } else {
-            self.entries.remove(key);
         }
         was_live
     }
@@ -160,6 +529,14 @@ impl DictInner {
 /// and LWW-Element-Map CRDT delta sync.
 pub struct DictObject {
     inner: RwLock<DictInner>,
+    /// Serializes out-of-lock scan index builds so concurrent cold scans never duplicate work.
+    scan_build_lock: Mutex<()>,
+    has_scan_index: AtomicBool,
+    last_scan_ms: AtomicU64,
+    scan_builds: AtomicU64,
+    scan_drops: AtomicU64,
+    indexed_scans: AtomicU64,
+    last_scan_keys_examined: AtomicU64,
 }
 
 impl std::fmt::Debug for DictObject {
@@ -169,7 +546,7 @@ impl std::fmt::Debug for DictObject {
             .field("consistency", &g.consistency)
             .field("region_id", &g.region_id)
             .field("version", &g.version)
-            .field("live_len", &g.live_len)
+            .field("live_len", &g.store.live_len())
             .finish()
     }
 }
@@ -181,20 +558,76 @@ impl DictObject {
                 consistency,
                 region_id,
                 version: 0,
-                live_len: 0,
                 last_hlc_ms: 0,
                 last_logical: 0,
                 dirty_gen: 0,
-                entries: HashMap::with_hasher(FastBuildHasher::new()),
+                store: DictStore::new(),
                 dirty_keys: HashMap::with_hasher(FastBuildHasher::new()),
             }),
+            scan_build_lock: Mutex::new(()),
+            has_scan_index: AtomicBool::new(false),
+            last_scan_ms: AtomicU64::new(0),
+            scan_builds: AtomicU64::new(0),
+            scan_drops: AtomicU64::new(0),
+            indexed_scans: AtomicU64::new(0),
+            last_scan_keys_examined: AtomicU64::new(0),
         }
+    }
+
+    /// Lock-free check for whether a derived `DictScan` ordered key index is currently built.
+    #[inline]
+    pub fn has_scan_index(&self) -> bool {
+        self.has_scan_index.load(Ordering::Acquire)
+    }
+
+    /// Snapshot derived scan-index statistics for testing and diagnostics.
+    #[doc(hidden)]
+    pub fn scan_index_stats(&self) -> DictScanIndexStats {
+        let g = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        DictScanIndexStats {
+            has_index: g.store.is_scan_index_ready(),
+            index_len: g.store.scan_index_len(),
+            builds: self.scan_builds.load(Ordering::Relaxed),
+            drops: self.scan_drops.load(Ordering::Relaxed),
+            indexed_scans: self.indexed_scans.load(Ordering::Relaxed),
+            index_mutations: g.store.index_mutations(),
+            last_keys_examined: self.last_scan_keys_examined.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Drop the derived ordered `DictScan` key index if it has been idle for at least `idle_ms`.
+    /// Intended for periodic background maintenance (`DataService::tick_reaper`), never from a
+    /// read-only path. Deallocates the `BTreeSet` outside the write lock.
+    pub fn drop_index_if_idle(&self, now_ms: u64, idle_ms: u64) -> bool {
+        if !self.has_scan_index.load(Ordering::Acquire) {
+            return false;
+        }
+        let last = self.last_scan_ms.load(Ordering::Acquire);
+        if now_ms.saturating_sub(last) < idle_ms {
+            return false;
+        }
+        let dropped = {
+            let mut g = self.inner.write().unwrap_or_else(|e| e.into_inner());
+            let last = self.last_scan_ms.load(Ordering::Acquire);
+            if now_ms.saturating_sub(last) < idle_ms {
+                return false;
+            }
+            let old = g.store.drop_scan_index();
+            if old.is_some() {
+                self.has_scan_index.store(false, Ordering::Release);
+                self.scan_drops.fetch_add(1, Ordering::Relaxed);
+            }
+            old
+        };
+        let did_drop = dropped.is_some();
+        drop(dropped);
+        did_drop
     }
 
     /// Collect all live spilled [`BlobId`]s referenced by this dictionary (GC root enumeration).
     pub fn collect_live_blobs(&self, out: &mut HashSet<BlobId>) {
         let g = self.inner.read().unwrap_or_else(|e| e.into_inner());
-        for entry in g.entries.values() {
+        for entry in g.store.map().values() {
             if let Some(ref val) = entry.value
                 && let Some(id) = val.blob_id()
             {
@@ -216,10 +649,11 @@ impl DictObject {
         let deferred: Option<Vec<Option<(u64, StoredValue)>>>;
         {
             let g = self.inner.read().unwrap_or_else(|e| e.into_inner());
+            let entries = g.store.map();
             let mut any_spilled = false;
             let mut wire_bytes = 4usize; // count: u32
             for &k in keys {
-                let entry_wire = if let Some(entry) = g.entries.get(k)
+                let entry_wire = if let Some(entry) = entries.get(k)
                     && let Some(ref val) = entry.value
                 {
                     if val.is_spilled() {
@@ -240,7 +674,7 @@ impl DictObject {
                 out.reserve(wire_bytes);
                 out.write_u32(keys.len() as u32);
                 for &k in keys {
-                    if let Some(entry) = g.entries.get(k)
+                    if let Some(entry) = entries.get(k)
                         && let Some(ref val) = entry.value
                     {
                         out.write_u8(1);
@@ -257,7 +691,7 @@ impl DictObject {
 
             let mut snap = Vec::with_capacity(keys.len());
             for &k in keys {
-                if let Some(entry) = g.entries.get(k)
+                if let Some(entry) = entries.get(k)
                     && let Some(ref val) = entry.value
                 {
                     snap.push(Some((entry.version, val.clone())));
@@ -340,7 +774,8 @@ impl DictObject {
     ) -> Result<DictCasPreview, DataError> {
         let snap = {
             let g = self.inner.read().unwrap_or_else(|e| e.into_inner());
-            g.entries
+            g.store
+                .map()
                 .get(key)
                 .and_then(|e| e.value.as_ref().map(|v| (e.version, v.clone())))
         };
@@ -409,7 +844,7 @@ impl DictObject {
         spiller: &BlobSpiller,
     ) -> Result<DictCasResp, DataError> {
         let mut g = self.inner.write().unwrap_or_else(|e| e.into_inner());
-        let (cur_bytes, cur_ver) = match g.entries.get(&key) {
+        let (cur_bytes, cur_ver) = match g.store.map().get(&key) {
             Some(entry) if entry.value.is_some() => {
                 let bytes = spiller.resolve_to_vec(entry.value.as_ref().unwrap())?;
                 (Some(bytes), entry.version)
@@ -449,9 +884,9 @@ impl DictObject {
     /// Validate OCC `DictTx` read checks WITHOUT mutating the dictionary.
     pub fn validate_tx(&self, read_checks: &[(Vec<u8>, u64)]) -> Result<(), DataError> {
         let g = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        let entries = g.store.map();
         for (key, expected_ver) in read_checks {
-            let actual_ver = g
-                .entries
+            let actual_ver = entries
                 .get(key)
                 .filter(|e| e.value.is_some())
                 .map_or(0, |e| e.version);
@@ -493,7 +928,8 @@ impl DictObject {
         let mut g = self.inner.write().unwrap_or_else(|e| e.into_inner());
         for (key, expected_ver) in read_checks {
             let actual_ver = g
-                .entries
+                .store
+                .map()
                 .get(key)
                 .filter(|e| e.value.is_some())
                 .map_or(0, |e| e.version);
@@ -549,7 +985,8 @@ impl DictObject {
     pub fn keys(&self, prefix: &[u8], cursor: u64, limit: u32) -> DictKeysResp {
         let g = self.inner.read().unwrap_or_else(|e| e.into_inner());
         let mut matching: Vec<&[u8]> = g
-            .entries
+            .store
+            .map()
             .iter()
             .filter(|(k, e)| e.value.is_some() && k.starts_with(prefix))
             .map(|(k, _)| k.as_slice())
@@ -585,16 +1022,123 @@ impl DictObject {
         }
     }
 
+    /// Build the derived live-key ordered index with sorting and `BTreeSet` construction running
+    /// outside the dictionary lock. Concurrent key-set mutations during the build are buffered in
+    /// `ScanIndexState::Building` and applied before installation.
+    fn ensure_scan_index(&self, now_ms: u64) {
+        let _build_guard = self
+            .scan_build_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+
+        {
+            let g = self.inner.read().unwrap_or_else(|e| e.into_inner());
+            if g.store.is_scan_index_ready() {
+                self.last_scan_ms.store(now_ms, Ordering::Release);
+                return;
+            }
+        }
+
+        // Reset `Building -> None` if an allocation panic unwinds mid-build so writers never keep
+        // buffering delta ops.
+        struct BuildResetGuard<'a> {
+            inner: &'a RwLock<DictInner>,
+            active: bool,
+        }
+        impl Drop for BuildResetGuard<'_> {
+            fn drop(&mut self) {
+                if self.active {
+                    let mut g = self.inner.write().unwrap_or_else(|e| e.into_inner());
+                    g.store.abort_scan_index_build();
+                }
+            }
+        }
+
+        for _attempt in 0..=MAX_SCAN_BUILD_RETRIES {
+            {
+                let mut g = self.inner.write().unwrap_or_else(|e| e.into_inner());
+                if g.store.is_scan_index_ready() {
+                    self.last_scan_ms.store(now_ms, Ordering::Release);
+                    return;
+                }
+                g.store.begin_scan_index_build();
+            }
+            let mut reset_guard = BuildResetGuard {
+                inner: &self.inner,
+                active: true,
+            };
+
+            // Single read-lock pass copying live key bytes into one flat buffer (zero per-key
+            // allocations while the read lock is held).
+            let (arena, ends) = {
+                let g = self.inner.read().unwrap_or_else(|e| e.into_inner());
+                let live = g.store.live_len() as usize;
+                let mut arena = Vec::with_capacity(live.saturating_mul(24));
+                let mut ends = Vec::with_capacity(live);
+                for (k, entry) in g.store.map() {
+                    if entry.value.is_some() {
+                        arena.extend_from_slice(k);
+                        ends.push(arena.len());
+                    }
+                }
+                (arena, ends)
+            };
+
+            // Sort and construct the BTreeSet with no lock held.
+            let mut set = build_btree_from_arena(&arena, &ends);
+            drop(arena);
+            drop(ends);
+
+            let installed = {
+                let mut g = self.inner.write().unwrap_or_else(|e| e.into_inner());
+                let ok = g.store.finish_scan_index_build(&mut set);
+                if ok {
+                    self.last_scan_ms.store(now_ms, Ordering::Release);
+                    self.has_scan_index.store(true, Ordering::Release);
+                    self.scan_builds.fetch_add(1, Ordering::Relaxed);
+                }
+                ok
+            };
+            reset_guard.active = false;
+            // Drop any unused/replaced `set` outside the write lock.
+            drop(set);
+            if installed {
+                return;
+            }
+        }
+
+        // Bounded-retry fallback: build directly under the write lock.
+        let mut g = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        if !g.store.is_scan_index_ready() {
+            let live = g.store.live_len() as usize;
+            let mut arena = Vec::with_capacity(live.saturating_mul(24));
+            let mut ends = Vec::with_capacity(live);
+            for (k, entry) in g.store.map() {
+                if entry.value.is_some() {
+                    arena.extend_from_slice(k);
+                    ends.push(arena.len());
+                }
+            }
+            let set = build_btree_from_arena(&arena, &ends);
+            g.store.install_scan_index(set);
+            self.has_scan_index.store(true, Ordering::Release);
+            self.scan_builds.fetch_add(1, Ordering::Relaxed);
+        }
+        self.last_scan_ms.store(now_ms, Ordering::Release);
+    }
+
     /// Key-cursor paginated scan over live entries matching `prefix` strictly above `after_key`,
-    /// ascending in byte order. Performs one pass over the hash map under the read lock using a
-    /// bounded max-heap of size `limit`, copies the selected page under the lock, and resolves any
-    /// spilled preview ranges after releasing the read lock.
+    /// ascending in byte order. Builds a derived live-key ordered index on the first scan and
+    /// serves each page as a bounded range read under the read lock; any spilled preview range
+    /// reads execute after releasing the read lock.
+    #[allow(clippy::too_many_arguments)]
     pub fn scan_into_writer(
         &self,
         prefix: &[u8],
         after_key: Option<&[u8]>,
         limit: u32,
         preview_bytes: u32,
+        now_ms: u64,
         spiller: &BlobSpiller,
         out: &mut BinWriter,
     ) -> Result<(), DataError> {
@@ -613,63 +1157,71 @@ impl DictObject {
             entries: Vec<(Vec<u8>, u64, StoredValue)>,
         }
 
+        let lower = match after_key {
+            Some(after) if after >= prefix => Bound::Excluded(after),
+            _ if !prefix.is_empty() => Bound::Included(prefix),
+            _ => Bound::Unbounded,
+        };
+
         let deferred: Option<DeferredScanPage>;
-        {
+        loop {
             let g = self.inner.read().unwrap_or_else(|e| e.into_inner());
+            let Some(index) = g.store.scan_index_ready() else {
+                drop(g);
+                self.ensure_scan_index(now_ms);
+                continue;
+            };
+
+            self.last_scan_ms.store(now_ms, Ordering::Release);
+            debug_assert_eq!(
+                index.len(),
+                g.store.live_len() as usize,
+                "scan index length drifted from live_len"
+            );
+
             let dict_version = g.version;
-            let live_len = g.live_len;
+            let live_len = g.store.live_len();
+            let entries = g.store.map();
 
-            let mut heap: BinaryHeap<ScanCandidate<'_>> = BinaryHeap::with_capacity(lim);
-            let mut has_more = false;
-            for (k, entry) in &g.entries {
-                if entry.value.is_none() {
-                    continue;
-                }
-                let k_slice = k.as_slice();
-                if !k_slice.starts_with(prefix) {
-                    continue;
-                }
-                if let Some(after) = after_key
-                    && k_slice <= after
-                {
-                    continue;
-                }
-                if heap.len() < lim {
-                    heap.push(ScanCandidate {
-                        key: k_slice,
-                        entry,
-                    });
-                } else {
-                    has_more = true;
-                    if let Some(top) = heap.peek()
-                        && k_slice < top.key
-                    {
-                        *heap.peek_mut().expect("heap is non-empty") = ScanCandidate {
-                            key: k_slice,
-                            entry,
-                        };
-                    }
-                }
-            }
-
-            let selected = heap.into_sorted_vec();
             // Response header: done(1) + dict_version(8) + live_len(8) + count(4) = 21 bytes.
             let mut wire_bytes = 21usize;
-            let mut take_count = 0usize;
+            let mut selected: Vec<(&[u8], &DictEntry)> = Vec::with_capacity(lim);
+            let mut has_more = false;
             let mut any_spilled_preview = false;
-            for cand in &selected {
-                let val = cand
-                    .entry
-                    .value
-                    .as_ref()
-                    .expect("scan filtered to live entries");
+            let mut examined = 0u64;
+
+            for k in index.range::<[u8], _>((lower, Bound::Unbounded)) {
+                let k_slice: &[u8] = k.as_ref();
+                if !k_slice.starts_with(prefix) {
+                    break;
+                }
+                if examined >= MAX_DICT_SCAN_KEYS_EXAMINED as u64 {
+                    has_more = true;
+                    break;
+                }
+                examined += 1;
+
+                let Some(entry) = entries.get(k_slice) else {
+                    debug_assert!(false, "scan index contains key absent from map");
+                    continue;
+                };
+                let Some(val) = entry.value.as_ref() else {
+                    debug_assert!(false, "scan index contains tombstoned key");
+                    continue;
+                };
+
+                if selected.len() == lim {
+                    has_more = true;
+                    break;
+                }
+
                 let preview_len = preview_cap.min(val.byte_len());
                 // Entry: key_len(4) + key + version(8) + value_len(8) + preview_len(4) + preview.
                 let entry_wire = 24usize
-                    .saturating_add(cand.key.len())
+                    .saturating_add(k_slice.len())
                     .saturating_add(preview_len);
                 if wire_bytes.saturating_add(entry_wire) > max_frame {
-                    if take_count == 0 {
+                    if selected.is_empty() {
                         return Err(DataError::InvalidFrame(format!(
                             "DictScan entry exceeds max frame size {MAX_DATA_FRAME_LEN}"
                         )));
@@ -678,11 +1230,15 @@ impl DictObject {
                     break;
                 }
                 wire_bytes += entry_wire;
-                take_count += 1;
                 if preview_len > 0 && val.is_spilled() {
                     any_spilled_preview = true;
                 }
+                selected.push((k_slice, entry));
             }
+
+            self.indexed_scans.fetch_add(1, Ordering::Relaxed);
+            self.last_scan_keys_examined
+                .store(examined, Ordering::Relaxed);
 
             let done = !has_more;
             if !any_spilled_preview {
@@ -690,15 +1246,11 @@ impl DictObject {
                 out.write_u8(u8::from(done));
                 out.write_u64(dict_version);
                 out.write_u64(live_len);
-                out.write_u32(take_count as u32);
-                for cand in &selected[..take_count] {
-                    let val = cand
-                        .entry
-                        .value
-                        .as_ref()
-                        .expect("scan filtered to live entries");
-                    out.write_bytes(cand.key);
-                    out.write_u64(cand.entry.version);
+                out.write_u32(selected.len() as u32);
+                for (k_slice, entry) in &selected {
+                    let val = entry.value.as_ref().expect("scan filtered to live entries");
+                    out.write_bytes(k_slice);
+                    out.write_u64(entry.version);
                     out.write_u64(val.byte_len() as u64);
                     let take = preview_cap.min(val.byte_len());
                     if take == 0 {
@@ -710,14 +1262,10 @@ impl DictObject {
                 return Ok(());
             }
 
-            let mut snap = Vec::with_capacity(take_count);
-            for cand in &selected[..take_count] {
-                let val = cand
-                    .entry
-                    .value
-                    .as_ref()
-                    .expect("scan filtered to live entries");
-                snap.push((cand.key.to_vec(), cand.entry.version, val.clone()));
+            let mut snap = Vec::with_capacity(selected.len());
+            for (k_slice, entry) in &selected {
+                let val = entry.value.as_ref().expect("scan filtered to live entries");
+                snap.push((k_slice.to_vec(), entry.version, val.clone()));
             }
             deferred = Some(DeferredScanPage {
                 done,
@@ -725,6 +1273,7 @@ impl DictObject {
                 live_len,
                 entries: snap,
             });
+            break;
         }
 
         if let Some(page) = deferred {
@@ -746,7 +1295,8 @@ impl DictObject {
         self.inner
             .read()
             .unwrap_or_else(|e| e.into_inner())
-            .live_len
+            .store
+            .live_len()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -759,40 +1309,38 @@ impl DictObject {
 
     /// Clear all live keys (recording tombstones in `Regional` mode so deletes converge).
     pub fn clear(&self, now_ms: u64) -> (u64, u64) {
-        let mut g = self.inner.write().unwrap_or_else(|e| e.into_inner());
-        let cleared = g.live_len;
-        if cleared == 0 {
-            return (0, g.version);
-        }
-        let ver = g.bump_version();
-        let hlc = g.next_hlc(now_ms);
-        if g.consistency == Consistency::Regional {
-            let live_keys: Vec<Vec<u8>> = g
-                .entries
-                .iter()
-                .filter(|(_, e)| e.value.is_some())
-                .map(|(k, _)| k.clone())
-                .collect();
-            for k in live_keys {
-                g.delete_internal(&k, ver, hlc);
+        let (cleared, ver, old_index) = {
+            let mut g = self.inner.write().unwrap_or_else(|e| e.into_inner());
+            let cleared = g.store.live_len();
+            if cleared == 0 {
+                return (0, g.version);
             }
-        } else {
-            g.entries.clear();
-            g.live_len = 0;
-        }
+            let ver = g.bump_version();
+            let hlc = g.next_hlc(now_ms);
+            let old_index = if g.consistency == Consistency::Regional {
+                let region_id = g.region_id;
+                let DictInner {
+                    ref mut store,
+                    ref mut dirty_gen,
+                    ref mut dirty_keys,
+                    ..
+                } = *g;
+                store.clear_regional(ver, hlc, region_id, dirty_gen, dirty_keys)
+            } else {
+                g.store.clear_global()
+            };
+            (cleared, ver, old_index)
+        };
+        drop(old_index);
         (cleared, ver)
     }
 
     /// Update local cached state for a remote-homed `Global` dict after a forwarded read/write.
     pub fn apply_cache_put(&self, key: Vec<u8>, value: StoredValue, version: u64) {
         let mut g = self.inner.write().unwrap_or_else(|e| e.into_inner());
-        let was_live = g.entries.get(&key).is_some_and(|e| e.value.is_some());
-        if !was_live {
-            g.live_len += 1;
-        }
         g.version = g.version.max(version);
         let region_id = g.region_id;
-        g.entries.insert(
+        g.store.insert_live(
             key,
             DictEntry {
                 value: Some(value),
@@ -807,11 +1355,7 @@ impl DictObject {
     /// Remove cached key for a remote-homed `Global` dict.
     pub fn apply_cache_delete(&self, key: &[u8]) {
         let mut g = self.inner.write().unwrap_or_else(|e| e.into_inner());
-        if let Some(old) = g.entries.remove(key)
-            && old.value.is_some()
-        {
-            g.live_len -= 1;
-        }
+        g.store.delete_key(key, None);
     }
 
     pub fn has_dirty_deltas(&self) -> bool {
@@ -832,10 +1376,11 @@ impl DictObject {
         let (snap_gen, snapshot): (u64, Vec<(Vec<u8>, DictEntry)>) = {
             let g = self.inner.read().unwrap_or_else(|e| e.into_inner());
             let snap_gen = g.dirty_gen;
+            let entries = g.store.map();
             let snap = g
                 .dirty_keys
                 .keys()
-                .filter_map(|k| g.entries.get(k).cloned().map(|e| (k.clone(), e)))
+                .filter_map(|k| entries.get(k).cloned().map(|e| (k.clone(), e)))
                 .collect();
             (snap_gen, snap)
         };
@@ -876,15 +1421,16 @@ impl DictObject {
         let snapshot: Vec<(Vec<u8>, DictEntry)> = {
             let mut g = self.inner.write().unwrap_or_else(|e| e.into_inner());
             let keys: Vec<Vec<u8>> = if all {
-                g.entries.keys().cloned().collect()
+                g.store.map().keys().cloned().collect()
             } else {
                 g.dirty_keys.keys().cloned().collect()
             };
             if clear_dirty {
                 g.dirty_keys.clear();
             }
+            let entries = g.store.map();
             keys.into_iter()
-                .filter_map(|k| g.entries.get(&k).cloned().map(|e| (k, e)))
+                .filter_map(|k| entries.get(&k).cloned().map(|e| (k, e)))
                 .collect()
         };
 
@@ -909,9 +1455,10 @@ impl DictObject {
     /// Check whether any incoming delta would win LWW merge (read-only check for WAL ordering).
     pub fn would_merge_any(&self, deltas: &[DictDeltaEntry]) -> bool {
         let g = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        let entries = g.store.map();
         deltas.iter().any(|d| {
             let incoming_ts = (d.hlc_ms, d.logical, d.region_id);
-            match g.entries.get(&d.key) {
+            match entries.get(&d.key) {
                 None => true,
                 Some(existing) => incoming_ts > existing.lww_key(),
             }
@@ -945,20 +1492,13 @@ impl DictObject {
                 g.last_logical = logical;
             }
             let incoming_ts = (hlc_ms, logical, region_id);
-            let should_apply = match g.entries.get(&key) {
+            let should_apply = match g.store.map().get(&key) {
                 None => true,
                 Some(existing) => incoming_ts > existing.lww_key(),
             };
             if should_apply {
-                let was_live = g.entries.get(&key).is_some_and(|e| e.value.is_some());
-                let now_live = value.is_some();
-                match (was_live, now_live) {
-                    (false, true) => g.live_len += 1,
-                    (true, false) => g.live_len -= 1,
-                    _ => {}
-                }
                 let ver = g.bump_version();
-                g.entries.insert(
+                g.store.upsert_entry(
                     key,
                     DictEntry {
                         value,
@@ -978,7 +1518,7 @@ impl DictObject {
     pub fn estimated_snapshot_bytes(&self) -> usize {
         let g = self.inner.read().unwrap_or_else(|e| e.into_inner());
         let mut total = 24usize;
-        for (key, entry) in &g.entries {
+        for (key, entry) in g.store.map() {
             total = total.saturating_add(29).saturating_add(key.len());
             if let Some(val) = &entry.value {
                 total = total.saturating_add(5).saturating_add(val.byte_len());
@@ -991,9 +1531,10 @@ impl DictObject {
     /// serialization can run off the Raft actor thread.
     pub fn capture_snapshot(&self) -> FrozenDict {
         let g = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        let entries_map = g.store.map();
         let mut estimated_bytes = 24usize;
-        let mut entries = Vec::with_capacity(g.entries.len());
-        for (key, entry) in &g.entries {
+        let mut entries = Vec::with_capacity(entries_map.len());
+        for (key, entry) in entries_map {
             estimated_bytes = estimated_bytes.saturating_add(29).saturating_add(key.len());
             if let Some(val) = &entry.value {
                 estimated_bytes = estimated_bytes
@@ -1028,6 +1569,7 @@ impl DictObject {
     }
 
     /// Restore dictionary state from a snapshot produced by [`Self::encode_snapshot`].
+    /// Drops any derived scan index.
     pub fn restore_snapshot(
         &self,
         spiller: &BlobSpiller,
@@ -1064,14 +1606,18 @@ impl DictObject {
             );
         }
 
-        let mut g = self.inner.write().unwrap_or_else(|e| e.into_inner());
-        g.version = version;
-        g.live_len = live_len;
-        g.last_hlc_ms = last_hlc_ms;
-        g.last_logical = last_logical;
-        g.dirty_gen = 0;
-        g.dirty_keys.clear();
-        g.entries = entries;
+        let old_index = {
+            let mut g = self.inner.write().unwrap_or_else(|e| e.into_inner());
+            g.version = version;
+            g.last_hlc_ms = last_hlc_ms;
+            g.last_logical = last_logical;
+            g.dirty_gen = 0;
+            g.dirty_keys.clear();
+            let old = g.store.replace_all(entries, live_len);
+            self.has_scan_index.store(false, Ordering::Release);
+            old
+        };
+        drop(old_index);
         Ok(())
     }
 }
@@ -1126,5 +1672,165 @@ impl FrozenDict {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use rvisor_blob::MemoryStore;
+
+    use super::*;
+    use crate::catalog::DEFAULT_BLOB_SPILL_THRESHOLD;
+    use crate::proto::DictScanResp;
+
+    fn test_spiller() -> BlobSpiller {
+        BlobSpiller::new(Arc::new(MemoryStore::new()), DEFAULT_BLOB_SPILL_THRESHOLD)
+    }
+
+    fn scan_page(
+        dict: &DictObject,
+        prefix: &[u8],
+        after_key: Option<&[u8]>,
+        limit: u32,
+        preview_bytes: u32,
+        now_ms: u64,
+        spiller: &BlobSpiller,
+    ) -> DictScanResp {
+        let mut out = BinWriter::new();
+        dict.scan_into_writer(
+            prefix,
+            after_key,
+            limit,
+            preview_bytes,
+            now_ms,
+            spiller,
+            &mut out,
+        )
+        .expect("scan_into_writer");
+        let mut r = BinReader::new(out.as_slice());
+        let done = r.read_bool_u8("done").unwrap();
+        let dict_version = r.read_u64().unwrap();
+        let live_len = r.read_u64().unwrap();
+        let count = r.read_checked_count(24).unwrap();
+        let mut entries = Vec::with_capacity(count);
+        for _ in 0..count {
+            entries.push(crate::proto::DictScanEntry {
+                key: r.read_bytes_vec().unwrap(),
+                version: r.read_u64().unwrap(),
+                value_len: r.read_u64().unwrap(),
+                preview: r.read_bytes_vec().unwrap(),
+            });
+        }
+        r.finish().unwrap();
+        DictScanResp {
+            done,
+            dict_version,
+            live_len,
+            entries,
+        }
+    }
+
+    fn inline(b: &[u8]) -> StoredValue {
+        StoredValue::Inline(Arc::from(b))
+    }
+
+    #[test]
+    fn dict_scan_build_delta_replays_concurrent_writes_deterministically() {
+        let spiller = test_spiller();
+        let dict = DictObject::new(Consistency::Regional, 1);
+        dict.put_batch(
+            vec![
+                (b"k1".to_vec(), inline(b"v1")),
+                (b"k2".to_vec(), inline(b"v2")),
+                (b"k3".to_vec(), inline(b"v3")),
+            ],
+            100,
+        );
+
+        // Simulate Phase 1 + Phase 2 snapshot taken while Building is active.
+        let mut set = {
+            let mut g = dict.inner.write().unwrap();
+            g.store.begin_scan_index_build();
+            let mut arena = Vec::new();
+            let mut ends = Vec::new();
+            for (k, entry) in g.store.map() {
+                if entry.value.is_some() {
+                    arena.extend_from_slice(k);
+                    ends.push(arena.len());
+                }
+            }
+            build_btree_from_arena(&arena, &ends)
+        };
+
+        // Concurrent writes while Phase 3 runs outside the lock:
+        // - add k4, delete k2, overwrite k1, add+delete k5, delete+re-put k3.
+        dict.put_batch(
+            vec![
+                (b"k4".to_vec(), inline(b"v4")),
+                (b"k1".to_vec(), inline(b"v1-new")),
+                (b"k5".to_vec(), inline(b"v5")),
+            ],
+            101,
+        );
+        dict.delete_batch(&[b"k2".to_vec(), b"k5".to_vec(), b"k3".to_vec()], 102);
+        dict.put_batch(vec![(b"k3".to_vec(), inline(b"v3-resurrected"))], 103);
+
+        // Phase 4: apply delta and install.
+        {
+            let mut g = dict.inner.write().unwrap();
+            assert!(g.store.finish_scan_index_build(&mut set));
+            dict.has_scan_index.store(true, Ordering::Release);
+            dict.last_scan_ms.store(104, Ordering::Release);
+        }
+
+        let resp = scan_page(&dict, b"", None, 10, 64, 104, &spiller);
+        assert!(resp.done);
+        let keys: Vec<Vec<u8>> = resp.entries.into_iter().map(|e| e.key).collect();
+        assert_eq!(keys, vec![b"k1".to_vec(), b"k3".to_vec(), b"k4".to_vec()]);
+        assert_eq!(dict.scan_index_stats().index_len, 3);
+    }
+
+    #[test]
+    fn dict_scan_build_delta_handles_concurrent_clear_and_writes() {
+        let spiller = test_spiller();
+        let dict = DictObject::new(Consistency::Regional, 1);
+        dict.put_batch(
+            vec![
+                (b"old1".to_vec(), inline(b"v")),
+                (b"old2".to_vec(), inline(b"v")),
+            ],
+            100,
+        );
+
+        let mut set = {
+            let mut g = dict.inner.write().unwrap();
+            g.store.begin_scan_index_build();
+            let mut arena = Vec::new();
+            let mut ends = Vec::new();
+            for (k, entry) in g.store.map() {
+                if entry.value.is_some() {
+                    arena.extend_from_slice(k);
+                    ends.push(arena.len());
+                }
+            }
+            build_btree_from_arena(&arena, &ends)
+        };
+
+        dict.clear(101);
+        dict.put_batch(vec![(b"after_clear".to_vec(), inline(b"v"))], 102);
+
+        {
+            let mut g = dict.inner.write().unwrap();
+            assert!(g.store.finish_scan_index_build(&mut set));
+            dict.has_scan_index.store(true, Ordering::Release);
+            dict.last_scan_ms.store(103, Ordering::Release);
+        }
+
+        let resp = scan_page(&dict, b"", None, 10, 64, 103, &spiller);
+        assert!(resp.done);
+        let keys: Vec<Vec<u8>> = resp.entries.into_iter().map(|e| e.key).collect();
+        assert_eq!(keys, vec![b"after_clear".to_vec()]);
     }
 }
