@@ -1,0 +1,75 @@
+name: mm_range_piece on the hosted arm64 runner (temporary branch, never merged)
+
+permissions:
+  contents: read
+
+on:
+  push:
+    branches: [devex/kvm-fallback-diag]
+    paths: [.github/workflows/arm-bench.yml]
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  bench:
+    name: mm_range_piece at main dbd4af9f (arm64 runner sample ${{ matrix.sample }})
+    runs-on: blacksmith-4vcpu-ubuntu-2404-arm
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        sample: [1, 2]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: dbd4af9f2a6dc638bcbdc56aea582d3be37f6793
+
+      - name: Read pinned Rust toolchain from rust-toolchain.toml
+        id: toolchain
+        run: |
+          channel=$(awk -F'"' '/^channel[[:space:]]*=/ { print $2; exit }' rust-toolchain.toml)
+          echo "channel=$channel" >> "$GITHUB_OUTPUT"
+
+      - name: Install pinned Rust toolchain
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master on 2026-11-15
+        with:
+          toolchain: ${{ steps.toolchain.outputs.channel }}
+
+      - name: Configure low-memory host linker (ld.lld)
+        run: |
+          set -euo pipefail
+          source .github/scripts/ci-linker.sh
+          configure_ci_linker
+
+      - name: Host context
+        run: |
+          set -u
+          uname -srvm
+          echo "online cpus: $(nproc)"
+          lscpu | grep -E '^(Architecture|Vendor ID|Model name|Model|Stepping|CPU\(s\)|Thread\(s\) per core|Core\(s\) per socket|Socket\(s\)|BogoMIPS)' || true
+          grep -m1 -E '^(CPU implementer|CPU part|CPU variant|CPU revision)' /proc/cpuinfo || true
+          grep -E '^(CPU implementer|CPU part|CPU variant|CPU revision)' /proc/cpuinfo | sort -u
+          echo "page size: $(getconf PAGESIZE)"
+          free -m | sed -n 1,2p
+          echo "vm.max_map_count: $(cat /proc/sys/vm/max_map_count)"
+          echo "virtualisation: $(systemd-detect-virt 2>/dev/null || echo unknown)"
+          echo "load average: $(cat /proc/loadavg)"
+          rustc --version
+          git rev-parse HEAD
+
+      - name: Build the benchmark
+        run: cargo bench -p rvisor-kernel-platform --bench mm_range_piece --no-run
+
+      - name: Three invocations back to back
+        run: |
+          set -u
+          for i in 1 2 3; do
+            echo "=== invocation $i: load average: $(cat /proc/loadavg)"
+            start=$(date +%s)
+            cargo bench -p rvisor-kernel-platform --bench mm_range_piece
+            echo "=== invocation $i: exit=$? seconds=$(( $(date +%s) - start ))"
+          done
+          echo "=== end: load average: $(cat /proc/loadavg)"

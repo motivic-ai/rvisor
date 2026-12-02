@@ -6,6 +6,7 @@ permissions:
 on:
   push:
     branches: [devex/kvm-fallback-diag]
+    paths: [.github/workflows/kvm-diag.yml]
 
 env:
   CARGO_TERM_COLOR: never
