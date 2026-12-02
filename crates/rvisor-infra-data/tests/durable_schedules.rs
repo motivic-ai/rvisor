@@ -38,6 +38,7 @@ enum Action {
     RefuseAndHoldReceipt,
     HoldAfterCommit,
     TimeoutAfterAppend,
+    RefuseBeforeAppend,
     HoldIndexUpdate,
     HoldBeforeAppend,
     PanicBeforeAppend,
@@ -178,6 +179,10 @@ impl DataLog for ScheduledLog {
         if mode == Action::HoldBeforeAppend {
             self.entered.store(true, Ordering::Release);
             hold(&self.release);
+        }
+        if mode == Action::RefuseBeforeAppend {
+            self.stop_barrier.store(true, Ordering::Release);
+            return Err(DataError::InvalidArgument("refused before append".into()));
         }
         let own_refusal =
             mode == Action::RefuseAndHoldReceipt || term.is_some_and(|t| t != self.leader_term());
@@ -386,7 +391,10 @@ fn setup_server(
     log.snapshot.store(snapshots, Ordering::Release);
     let svc = Arc::new(
         DataService::open(
-            DataServiceConfig::default(),
+            DataServiceConfig {
+                time_durable_writes: true,
+                ..Default::default()
+            },
             log.clone(),
             Arc::new(MemoryStore::new()),
             log.clone(),
@@ -1098,6 +1106,194 @@ fn a_read_whose_barrier_lands_in_a_later_term_does_not_report_an_object_missing(
     server.shutdown();
 }
 
+/// A mutation answered without a proposal is an answer from the catalog too: a compare-and-set
+/// that found another value must not report it from the term-1 catalog once the barrier
+/// succeeded in term 2.
+#[test]
+fn a_cas_mismatch_whose_barrier_lands_in_a_later_term_is_refused() {
+    let (log, server, _, oid) = setup(ObjectKind::Counter);
+    let svc = server.service().clone();
+    let cas = thread::Builder::new()
+        .name("prepared-read".into())
+        .spawn(move || {
+            let mut req = BinWriter::new();
+            req.write_u64(oid);
+            req.write_i64(9);
+            req.write_i64(50);
+            svc.dispatch_frame(
+                Opcode::CounterCas,
+                0,
+                1,
+                req.into_vec(),
+                &mut BinWriter::new(),
+            )
+            .0
+        })
+        .unwrap();
+    wait_for(&log.entered);
+    log.term.store(2, Ordering::Release);
+    log.release.store(true, Ordering::Release);
+    assert!(matches!(join(cas), Err(DataError::NotLeader { .. })));
+    server.shutdown();
+}
+
+/// A delivery confirmed in a later term is refused and the message is given back at once, not
+/// hidden until its visibility timeout.
+#[test]
+fn a_delivery_whose_barrier_lands_in_a_later_term_is_refused_and_given_back() {
+    let (log, server, mut c, q) = setup(ObjectKind::Queue);
+    c.queue_put_batch(q, &["first"], true).unwrap();
+    let svc = server.service().clone();
+    let get = thread::Builder::new()
+        .name("prepared-read".into())
+        .spawn(move || {
+            let mut req = BinWriter::new();
+            req.write_u64(q);
+            req.write_str("a");
+            req.write_u32(1);
+            req.write_u32(0);
+            req.write_u64(60000);
+            req.write_u8(0);
+            svc.dispatch_frame(
+                Opcode::QueueGet,
+                0,
+                1,
+                req.into_vec(),
+                &mut BinWriter::new(),
+            )
+            .0
+        })
+        .unwrap();
+    wait_for(&log.entered);
+    log.term.store(2, Ordering::Release);
+    log.release.store(true, Ordering::Release);
+    assert!(matches!(join(get), Err(DataError::NotLeader { .. })));
+    let again = c.queue_get(q, "b", 1, 0, 60000, false).unwrap();
+    server.shutdown();
+    assert_eq!(
+        again.len(),
+        1,
+        "the refused delivery kept the message hidden"
+    );
+}
+
+/// The same for a caller outside dispatch, which has no final barrier behind it: an open of
+/// an existing name is confirmed in the term it was looked up in.
+#[test]
+fn an_open_of_an_existing_name_outside_dispatch_is_confirmed_in_its_term() {
+    let (log, server, _, oid) = setup(ObjectKind::Counter);
+    let svc = server.service().clone();
+    let open = thread::Builder::new()
+        .name("prepared-read".into())
+        .spawn(move || {
+            svc.create_or_open_internal(CreateOrOpenReq::named(ObjectKind::Counter, "test", "obj"))
+                .map(|resp| resp.object_id)
+        })
+        .unwrap();
+    wait_for(&log.entered);
+    log.term.store(2, Ordering::Release);
+    log.release.store(true, Ordering::Release);
+    let opened = join(open);
+    server.shutdown();
+    assert!(
+        matches!(opened, Err(DataError::NotLeader { .. })),
+        "object {oid}: {opened:?}"
+    );
+}
+
+fn named_fetch(svc: Arc<DataService>, ring: u64) -> thread::JoinHandle<Result<(), DataError>> {
+    thread::Builder::new()
+        .name("prepared-read".into())
+        .spawn(move || {
+            let mut req = BinWriter::new();
+            req.write_u64(ring);
+            req.write_str("r");
+            req.write_u64(u64::MAX);
+            req.write_u32(1);
+            req.write_u32(1024);
+            req.write_u32(0);
+            svc.dispatch_frame(
+                Opcode::RingFetch,
+                0,
+                1,
+                req.into_vec(),
+                &mut BinWriter::new(),
+            )
+            .0
+        })
+        .unwrap()
+}
+
+/// A fetch with a named reader on a ring homed in another region is answered by that region,
+/// which has moved the cursor. The answer does not rest on this member's catalog, so a change
+/// of term here does not drop it: a refusal would have the client fetch again and skip an item.
+#[test]
+fn a_forwarded_fetch_keeps_its_answer_when_the_term_changes_here() {
+    let home = DataServer::bind(
+        ListenEndpoint::Tcp("127.0.0.1:0".into()),
+        Arc::new(DataService::in_memory()),
+    )
+    .unwrap()
+    .with_reaper(false)
+    .spawn();
+    let mut at_home = client(&home);
+    let log = Arc::new(ScheduledLog::default());
+    log.term.store(1, Ordering::Release);
+    let cfg = DataServiceConfig {
+        region_name: "away".into(),
+        remote_regions: [("local".into(), home.bound_addr().to_string())].into(),
+        ..Default::default()
+    };
+    let svc = Arc::new(
+        DataService::open(cfg, log.clone(), Arc::new(MemoryStore::new()), log.clone()).unwrap(),
+    );
+    let server = DataServer::bind(ListenEndpoint::Tcp("127.0.0.1:0".into()), svc)
+        .unwrap()
+        .with_reaper(false)
+        .spawn();
+    let mut req = CreateOrOpenReq::named(ObjectKind::Ring, "test", "remote-ring");
+    req.consistency = rvisor_infra_data::Consistency::Global;
+    req.home_region = "local".into();
+    let ring = client(&server).create_or_open(&req).unwrap().object_id;
+    let ring_at_home = at_home
+        .open_object("test", "remote-ring", None)
+        .unwrap()
+        .object_id;
+    at_home
+        .ring_append_batch(ring_at_home, &["a", "b"], true)
+        .unwrap();
+    at_home.ring_seek(ring_at_home, "r", 0).unwrap();
+
+    let fetch = named_fetch(server.service().clone(), ring);
+    wait_for(&log.entered);
+    log.term.store(2, Ordering::Release);
+    log.release.store(true, Ordering::Release);
+    let answer = join(fetch);
+    let next = at_home
+        .ring_fetch(ring_at_home, "r", u64::MAX, 1, 1024, 0)
+        .unwrap()
+        .items[0]
+        .seq;
+    server.shutdown();
+    home.shutdown();
+    assert!(answer.is_ok(), "{answer:?}");
+    assert_eq!(next, 1);
+}
+
+/// The same fetch on a ring this member holds: the cursor moved here, so the read is not
+/// refused as if nothing had happened; its outcome is unknown.
+#[test]
+fn a_fetch_that_moved_its_cursor_is_not_refused_as_not_applied() {
+    let (log, server, _, ring) = setup(ObjectKind::Ring);
+    let fetch = named_fetch(server.service().clone(), ring);
+    wait_for(&log.entered);
+    log.term.store(2, Ordering::Release);
+    log.release.store(true, Ordering::Release);
+    let answer = join(fetch);
+    server.shutdown();
+    assert!(matches!(answer, Err(DataError::Timeout(_))), "{answer:?}");
+}
+
 /// A linearizable read that found this member a follower is refused, though an election has
 /// made it the leader by the time it looks again.
 #[test]
@@ -1185,7 +1381,7 @@ fn an_explicit_sync_does_not_report_a_write_that_arrived_during_its_walk() {
 
 #[test]
 fn an_open_is_not_handed_the_id_of_a_creation_that_did_not_commit() {
-    let (log, server, mut c, _) = setup_server(ObjectKind::Dict, true, false);
+    let (log, server, mut c, oid) = setup_server(ObjectKind::Dict, true, false);
     log.hold_serial.store(true, Ordering::Release);
     let mut first = client(&server);
     let req = CreateOrOpenReq::named(ObjectKind::Dict, "test", "provisional");
@@ -1200,18 +1396,65 @@ fn an_open_is_not_handed_the_id_of_a_creation_that_did_not_commit() {
     let listed = c.list_objects("test", None).unwrap();
     assert!(listed.iter().all(|o| o.name != "provisional"));
     let mut opener = client(&server);
+    let waits = server.service().durable_timing().gate_waits;
     let opening = thread::spawn(move || opener.create_or_open(&req));
-    thread::sleep(Duration::from_millis(200));
-    assert!(
-        !opening.is_finished(),
-        "an id was handed out before its creation committed"
-    );
+    // The creator holds the gate. Only the opener can start another gate wait.
+    let until = Instant::now() + Duration::from_secs(5);
+    while server.service().durable_timing().gate_waits == waits && !opening.is_finished() {
+        assert!(
+            Instant::now() < until,
+            "opener did not reach the creation gate"
+        );
+        thread::sleep(Duration::from_millis(1));
+    }
+    let reached_gate = server.service().durable_timing().gate_waits > waits;
     log.term.store(2, Ordering::Release);
     log.release.store(true, Ordering::Release);
     assert!(matches!(join(creating), Err(DataError::NotLeader { .. })));
-    // A number given out here would be given again to the next creation.
-    assert!(matches!(join(opening), Err(DataError::NotLeader { .. })));
+    let opened = join(opening);
+    let replacement = c
+        .create_or_open(&CreateOrOpenReq::named(
+            ObjectKind::Dict,
+            "test",
+            "unrelated",
+        ))
+        .unwrap();
+    assert_eq!(replacement.object_id, oid + 1);
+    let put = opened
+        .as_ref()
+        .ok()
+        .map(|handle| c.dict_put(handle.object_id, &[("key", "value")], true));
+    let len = c.dict_len(replacement.object_id, false).unwrap();
     server.shutdown();
+    assert_eq!(len, 0, "put through the provisional handle: {put:?}");
+    assert!(
+        matches!(opened, Err(DataError::NotLeader { .. })),
+        "{opened:?}"
+    );
+    assert!(
+        reached_gate,
+        "opener returned before reaching the creation gate"
+    );
+}
+
+#[test]
+fn a_pending_name_does_not_require_another_scan_page() {
+    let (log, server, mut c, oid) = setup_server(ObjectKind::Dict, true, false);
+    let mut first = client(&server);
+    log.hold_serial.store(true, Ordering::Release);
+    let creating = thread::spawn(move || {
+        first.create_or_open(&CreateOrOpenReq::named(ObjectKind::Dict, "test", "zz"))
+    });
+    wait_for(&log.entered);
+    let page = c.object_scan("test", None, "", None, 1).unwrap();
+    log.release.store(true, Ordering::Release);
+    join(creating).unwrap();
+    server.shutdown();
+
+    assert_eq!(page.entries.len(), 1);
+    assert_eq!(page.entries[0].object_id, oid);
+    assert_eq!(page.cursor, "obj");
+    assert!(page.done, "only the pending name follows the visible row");
 }
 
 #[test]
@@ -1317,6 +1560,24 @@ fn a_commit_discarded_during_submission_keeps_its_unknown_status() {
     log.release.store(true, Ordering::Release);
     let err = join(write).unwrap_err();
     assert_eq!(err.status_code(), rvisor_infra_data::StatusCode::Timeout);
+}
+
+/// The other direction: a refusal the log gave before appending stays that refusal, though the
+/// barrier behind the request fails.
+#[test]
+fn a_definite_enqueue_refusal_is_not_replaced_by_the_barriers_error() {
+    let (log, server, mut client, id) = setup_server(ObjectKind::Counter, true, false);
+    let before = log.last_index();
+    *log.next_action.lock().unwrap() = Action::RefuseBeforeAppend;
+    let err = client.counter_add(id, 1, true).unwrap_err();
+    log.stop_barrier.store(false, Ordering::Release);
+    assert_eq!(
+        err.status_code(),
+        rvisor_infra_data::StatusCode::InvalidArgument
+    );
+    assert_eq!(log.last_index(), before);
+    assert_eq!(client.counter_get(id, false).unwrap(), 0);
+    server.shutdown();
 }
 
 #[test]

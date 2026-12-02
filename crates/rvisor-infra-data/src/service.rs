@@ -77,6 +77,10 @@ const WAL_CMD_RING_APPEND_INLINE: u8 = 20;
 thread_local! {
     /// Replicated term synchronized at mutation admission (zero outside that request).
     static ADMITTED_TERM: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// The request was sent to its object's home region: the answer is that region's.
+    static FORWARDED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// A read moved a reader's cursor on this member.
+    static MOVED_CURSOR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Whether the request running on this thread is already backed by the log: it handed an
     /// entry to `DataLog::append`, or confirmed leadership itself.
     static CONFIRMED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -1381,6 +1385,7 @@ struct RaftCompactionTracker {
 /// gate wait and are not in `commits` or `commit_ns`.
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
 pub struct DurableTiming {
+    /// Counts waits as they enter the gate, including a wait still in progress.
     pub gate_waits: u64,
     pub gate_wait_ns: u64,
     pub commits: u64,
@@ -1516,7 +1521,16 @@ impl DataService {
         svc.sync_from_log_inner(true, (!svc.log.is_replicated()).then_some(&mut unattached))?;
         for id in unattached {
             let entry = svc.lookup_object_unchecked(id)?;
-            svc.delete_local_session_object(&entry)?;
+            // The session may have been opened later in the log than the object.
+            let session = entry.create_params.session_id;
+            let attached = svc
+                .sessions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .attach_ephemeral(session, id, 0);
+            if attached.is_err() {
+                svc.delete_local_session_object(&entry)?;
+            }
         }
         if linearized_term != 0 && svc.log.leader_term().0 == linearized_term && svc.log.is_leader()
         {
@@ -1714,6 +1728,22 @@ impl DataService {
             return Err(self.leadership_error("leadership changed during synchronization"));
         }
         self.recover_leadership_locked(term).map(|_| term)
+    }
+
+    fn term_stands(&self, term: u64) -> bool {
+        term == 0
+            || (self.log.leader_term().0 == term
+                && self.synced_leader_term.load(Ordering::Acquire) == term)
+    }
+
+    /// Confirms an answer taken from local state without a proposal. A barrier that succeeds
+    /// in a later term says nothing for a catalog synchronized in an earlier one.
+    fn confirm_local_answer(&self, term: u64) -> Result<(), DataError> {
+        self.log.linearize_barrier()?;
+        if !self.term_stands(term) {
+            return Err(self.leadership_error("leadership changed before the answer was confirmed"));
+        }
+        Ok(())
     }
 
     fn leadership_error(&self, msg: &str) -> DataError {
@@ -2491,12 +2521,16 @@ impl DataService {
         entry: &'a ObjectEntry,
         lock: impl FnOnce() -> MutexGuard<'a, DurableGate>,
     ) -> Result<MutexGuard<'a, DurableGate>, DataError> {
-        let started = self.cfg.time_durable_writes.then(Instant::now);
+        let started = self.cfg.time_durable_writes.then(|| {
+            self.durable_timing
+                .gate_waits
+                .fetch_add(1, Ordering::Relaxed);
+            Instant::now()
+        });
         let mut gate = lock();
         if let Some(started) = started {
-            let t = &self.durable_timing;
-            t.gate_waits.fetch_add(1, Ordering::Relaxed);
-            t.gate_wait_ns
+            self.durable_timing
+                .gate_wait_ns
                 .fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
         }
         if self.is_shutdown() {
@@ -2771,11 +2805,9 @@ impl DataService {
                     gate.dependency,
                 )
             };
-            let (index, sync_tok) = submit_res.inspect_err(|err| {
-                if matches!(err, DataError::Timeout(_)) {
-                    CONFIRMED.set(true);
-                }
-            })?;
+            // The log's own answer: a refusal is definite and a timeout is not, with or
+            // without a barrier.
+            let (index, sync_tok) = submit_res.inspect_err(|_| CONFIRMED.set(true))?;
             // A log that committed inside the enqueue reports the index here and none from
             // the wait.
             if sync_tok == 0 && index > 0 {
@@ -3318,15 +3350,15 @@ impl DataService {
             // A barrier that succeeded in a later term says nothing for a catalog synchronized
             // in an earlier one, whether the read found a value there or found nothing.
             let term = ADMITTED_TERM.replace(0);
-            if term != 0
-                && (self.log.leader_term().0 != term
-                    || self.synced_leader_term.load(Ordering::Acquire) != term)
-            {
+            if !FORWARDED.get() && !self.term_stands(term) {
                 out.clear();
-                return (
-                    Err(self.leadership_error("leadership changed during the read")),
-                    payload,
-                );
+                // A refusal says nothing happened, and the cursor has moved.
+                let err = if MOVED_CURSOR.get() {
+                    DataError::Timeout("leadership changed after the read moved its cursor".into())
+                } else {
+                    self.leadership_error("leadership changed during the read")
+                };
+                return (Err(err), payload);
             }
             return (res, payload);
         }
@@ -3335,13 +3367,13 @@ impl DataService {
         CONFIRMED.set(false);
         let (res, payload) =
             self.dispatch_frame_inner(conn_id, caller, opcode, flags, stream_id, req_payload, out);
-        ADMITTED_TERM.set(0);
+        let term = ADMITTED_TERM.replace(0);
         if !CONFIRMED.get()
             && !matches!(
                 res,
                 Err(DataError::NotLeader { .. } | DataError::Draining(_))
             )
-            && let Err(err) = self.log.linearize_barrier()
+            && let Err(err) = self.confirm_local_answer(if FORWARDED.get() { 0 } else { term })
         {
             out.clear();
             return (Err(err), payload);
@@ -3361,6 +3393,8 @@ impl DataService {
         out: &mut BinWriter,
     ) -> (Result<(), DataError>, Vec<u8>) {
         ADMITTED_TERM.set(0);
+        FORWARDED.set(false);
+        MOVED_CURSOR.set(false);
         out.clear();
         if self.shutdown.load(Ordering::Relaxed) && opcode != Opcode::Ping {
             return (
@@ -4465,6 +4499,7 @@ impl DataService {
         }
         let mut rewritten = req_payload.to_vec();
         rewritten[0..8].copy_from_slice(&remote_id.to_le_bytes());
+        FORWARDED.set(true);
         let (_hdr, resp) =
             self.remote_regions
                 .forward_raw(&entry.meta.home_region, opcode, flags, &rewritten)?;
@@ -4876,12 +4911,13 @@ impl DataService {
         &self,
         mut req: CreateOrOpenReq,
     ) -> Result<CreateOrOpenResp, DataError> {
-        let term = match ADMITTED_TERM.get() {
-            0 if self.log.is_replicated() => {
-                self.log.check_leader()?;
-                self.ensure_leader_synced()?
-            }
-            admitted => admitted,
+        // A caller outside dispatch has no final barrier behind it.
+        let unconfirmed = ADMITTED_TERM.get() == 0 && self.log.is_replicated();
+        let term = if unconfirmed {
+            self.log.check_leader()?;
+            self.ensure_leader_synced()?
+        } else {
+            ADMITTED_TERM.get()
         };
         let _admitted = AdmittedTerm::enter(term);
         let now_ms = self.clock.now_ms();
@@ -4919,7 +4955,11 @@ impl DataService {
                     .and_then(|id| cat.by_id.get(&id).cloned())
             };
             if let Some(entry) = existing {
-                return self.open_existing(&entry, &req);
+                let resp = self.open_existing(&entry, &req)?;
+                if unconfirmed {
+                    self.confirm_local_answer(term)?;
+                }
+                return Ok(resp);
             }
         }
 
@@ -4976,7 +5016,11 @@ impl DataService {
                 && let Some(existing) = cat.by_id.get(&existing_id).cloned()
             {
                 drop(cat);
-                return self.open_existing(&existing, &req);
+                let resp = self.open_existing(&existing, &req)?;
+                if unconfirmed {
+                    self.confirm_local_answer(term)?;
+                }
+                return Ok(resp);
             }
 
             // Publication must precede the settler's catalog walk or follow the replacement.
@@ -5407,13 +5451,10 @@ impl DataService {
             let mut examined = 0usize;
             let mut wire_rows_bytes = 0usize;
             let mut last_examined: Option<&str> = None;
-            let mut stopped_early = false;
-            let mut prefix_exhausted = false;
+            let mut done = true;
 
-            let mut iter = ns_map.range::<str, _>((start_bound, Bound::Unbounded));
-            for (name, &object_id) in &mut iter {
+            for (name, &object_id) in ns_map.range::<str, _>((start_bound, Bound::Unbounded)) {
                 if !name.starts_with(name_prefix) {
-                    prefix_exhausted = true;
                     break;
                 }
                 let Some(entry) = cat
@@ -5423,6 +5464,10 @@ impl DataService {
                 else {
                     continue;
                 };
+                if selected.len() >= limit || examined >= MAX_OBJECT_SCAN_EXAMINED {
+                    done = false;
+                    break;
+                }
                 let matches_kind = filter_kind.is_none_or(|k| entry.meta.kind == k);
                 let next_rows_bytes = if matches_kind {
                     wire_rows_bytes.saturating_add(22usize.saturating_add(name.len()))
@@ -5439,7 +5484,7 @@ impl DataService {
                             name.len()
                         )));
                     }
-                    stopped_early = true;
+                    done = false;
                     break;
                 }
 
@@ -5449,18 +5494,8 @@ impl DataService {
                     wire_rows_bytes = next_rows_bytes;
                     selected.push(Arc::clone(entry));
                 }
-                if selected.len() >= limit || examined >= MAX_OBJECT_SCAN_EXAMINED {
-                    break;
-                }
             }
 
-            let done = if stopped_early {
-                false
-            } else if prefix_exhausted {
-                true
-            } else {
-                !iter.next().is_some_and(|(n, _)| n.starts_with(name_prefix))
-            };
             let cursor = last_examined.unwrap_or("").to_owned();
             (selected, cursor, done)
         };
@@ -5723,6 +5758,7 @@ impl DataService {
         let PrimitiveBody::Ring(ref ring) = entry.body else {
             unreachable!();
         };
+        MOVED_CURSOR.set(!reader_id.is_empty());
         ring.fetch_into_writer(
             reader_id,
             from_seq,
@@ -5760,6 +5796,7 @@ impl DataService {
         let PrimitiveBody::Ring(ref ring) = entry.body else {
             unreachable!();
         };
+        MOVED_CURSOR.set(true);
         let resp = ring.seek(reader_id, target_seq)?;
         out.write_u64(resp.new_cursor);
         out.write_u64(resp.earliest_seq);
@@ -6086,7 +6123,7 @@ impl DataService {
         }
         // A delivery from a deposed leader must not hide the message until visibility timeout.
         if self.log.is_replicated() && !delivery_ids.is_empty() {
-            if let Err(err) = self.log.linearize_barrier() {
+            if let Err(err) = self.confirm_local_answer(ADMITTED_TERM.get()) {
                 queue.nack(&delivery_ids, self.clock.now_ms());
                 return Err(err);
             }

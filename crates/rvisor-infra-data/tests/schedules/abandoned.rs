@@ -662,6 +662,41 @@ fn fenced_session_survives_restart_after_delete_sync_failure() {
     restart_before_close_retry(true, true);
 }
 
+/// A log in which the object's creation precedes its session's fenced open: the session exists
+/// once replay is done, so recovery attaches the object and deletes nothing.
+#[test]
+fn recovery_keeps_an_object_whose_session_opens_later_in_the_log() {
+    let dir = super::tests::fresh_dir("late-open");
+    {
+        let log =
+            LocalWalDataLog::open(&dir.0, crate::DurabilityMode::WalFdatasyncGroupCommit).unwrap();
+        let mut req = CreateOrOpenReq::ephemeral(ObjectKind::Counter, "close", 44);
+        req.durable_default = true;
+        req.home_region = DataServiceConfig::default().region_name;
+        let mut create = BinWriter::new();
+        encode_wal_create_object(&mut create, 77, &req, 0, 0, None);
+        log.append(create.as_slice()).unwrap();
+        let mut open = BinWriter::new();
+        open.write_u8(WAL_CMD_SESSION_OPEN_FENCED);
+        open.write_u64(44);
+        open.write_u64(60_000);
+        open.write_u64(61_000);
+        open.write_u16(1);
+        open.write_u64(1);
+        open.write_u64(1);
+        open.write_u64(1000);
+        log.append(open.as_slice()).unwrap();
+    }
+    for _ in 0..2 {
+        let (log, service) = group_commit_service(&dir.0);
+        assert!(service.lookup_object_unchecked(77).is_ok());
+        assert_eq!(delete_count(&log, 77), 0);
+    }
+    let (log, service) = group_commit_service(&dir.0);
+    assert_eq!(service.close_session(44).unwrap(), 1);
+    assert_eq!(delete_count(&log, 77), 1);
+}
+
 #[test]
 fn simultaneous_local_closes_count_each_object_once() {
     let dir = super::tests::fresh_dir("two-closes");

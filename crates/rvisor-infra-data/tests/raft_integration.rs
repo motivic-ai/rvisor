@@ -5247,9 +5247,19 @@ fn consumers_on_several_queues_wake_when_their_timed_out_puts_commit() {
     let term = cluster.replicas[&leader].raft.leader_term();
     let applied = cluster.replicas[&leader].raft.applied_index();
     set_partitioned(&cluster, &followers, true);
-    for (i, &q) in queues.iter().enumerate() {
+    // Together, so that the followers are cut off for one write wait and not four, which is
+    // longer than the shortest election timeout.
+    let puts: Vec<_> = queues
+        .iter()
+        .enumerate()
+        .map(|(i, &q)| {
+            let mut writer = cluster.replicas[&leader].client();
+            thread::spawn(move || writer.queue_put_batch(q, &[format!("m{i}")], true))
+        })
+        .collect();
+    for put in puts {
         assert!(matches!(
-            cli.queue_put_batch(q, &[format!("m{i}")], true),
+            put.join().expect("writer thread"),
             Err(DataError::Timeout(_))
         ));
     }
