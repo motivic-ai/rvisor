@@ -154,6 +154,16 @@ pub const METRICS: &[(&str, bool, &str)] = &[
         "files the stop checkpoint wrote",
     ),
     (
+        "stop_durable_listing_ms",
+        false,
+        "inside stop_to_durable_ms: the harness finding what to fsync (a listing of the whole store under Warden, of the image directory under runsc)",
+    ),
+    (
+        "runsc_wrapper_ms",
+        false,
+        "an empty run of the wrapper every runsc command goes through (`sudo -n -- timeout`, or `timeout` as root); inside each runsc score, not subtracted",
+    ),
+    (
         "restore_disk_read_bytes",
         false,
         "bytes the destination's processes read from storage (/proc/<pid>/io read_bytes of those alive at the first full check: a lower bound)",
@@ -779,9 +789,12 @@ fn new_files(dir: &Path, before: &Listing) -> Result<(Vec<PathBuf>, u64), String
 }
 
 /// `fsync`s every file under `dir` that `before` does not have as it is now, and the
-/// directories holding them. Returns those files and their total length.
-fn fsync_new_files(dir: &Path, before: &Listing) -> Result<(Vec<PathBuf>, u64), String> {
+/// directories holding them. Returns those files, their total length and the milliseconds the
+/// listing took.
+fn fsync_new_files(dir: &Path, before: &Listing) -> Result<(Vec<PathBuf>, u64, f64), String> {
+    let t0 = Instant::now();
     let (files, bytes) = new_files(dir, before)?;
+    let listing_ms = t0.elapsed().as_secs_f64() * 1000.0;
     let mut dirs = Vec::new();
     for path in &files {
         fs::File::open(path)
@@ -796,7 +809,7 @@ fn fsync_new_files(dir: &Path, before: &Listing) -> Result<(Vec<PathBuf>, u64), 
             .and_then(|f| f.sync_all())
             .map_err(|e| format!("fsync {}: {e}", d.display()))?;
     }
-    Ok((files, bytes))
+    Ok((files, bytes, listing_ms))
 }
 
 /// Drops the page cache of each file, one file at a time (`POSIX_FADV_DONTNEED`, through
@@ -1010,6 +1023,7 @@ struct Taken {
     durable: u64,
     files: Vec<PathBuf>,
     bytes: u64,
+    listing_ms: f64,
 }
 
 fn snapshot(
@@ -1041,7 +1055,7 @@ fn snapshot(
         other => return Err(format!("unexpected {mode:?} snapshot reply: {other:?}")),
     };
     let ack = realtime_ns();
-    let (files, bytes) = fsync_new_files(blob_dir, &before)?;
+    let (files, bytes, listing_ms) = fsync_new_files(blob_dir, &before)?;
     let durable = realtime_ns();
     verify_committed_gpu_manifest(store, &committed, ctx.gpu_spec)?;
     let taken = Taken {
@@ -1050,6 +1064,7 @@ fn snapshot(
         durable,
         files,
         bytes,
+        listing_ms,
     };
     Ok((committed, taken))
 }
@@ -1078,6 +1093,7 @@ fn set_stop_scores(row: &mut RunRow, stop: &Taken) {
     row.set("stop_to_durable_ms", ms_between(stop.request, stop.durable));
     row.set("stop_snapshot_bytes", stop.bytes as f64);
     row.set("stop_snapshot_files", stop.files.len() as f64);
+    row.set("stop_durable_listing_ms", stop.listing_ms);
 }
 
 /// The last launch completed at or before `real_ns`.
@@ -1383,8 +1399,9 @@ fn run_warden(ctx: &WardenCtx<'_>, mib: u64, run: usize, row: &mut RunRow) -> Re
 }
 
 /// The files under `dir`, written out with `sync FILE...` (an `fsync` each) and with privilege
-/// when another user wrote them, and their total length.
-fn sync_dir(dir: &Path, use_sudo: bool) -> Result<(Vec<PathBuf>, u64), String> {
+/// when another user wrote them, their total length, and the milliseconds the listing took.
+fn sync_dir(dir: &Path, use_sudo: bool) -> Result<(Vec<PathBuf>, u64, f64), String> {
+    let t0 = Instant::now();
     let mut files = Vec::new();
     let mut bytes = 0u64;
     let mut dirs = vec![dir.to_path_buf()];
@@ -1405,10 +1422,11 @@ fn sync_dir(dir: &Path, use_sudo: bool) -> Result<(Vec<PathBuf>, u64), String> {
         }
         i += 1;
     }
+    let listing_ms = t0.elapsed().as_secs_f64() * 1000.0;
     let mut cmd = privileged_cmd(use_sudo, "sync");
     cmd.arg("--").args(&files).args(&dirs);
     timed(cmd, "sync")?;
-    Ok((files, bytes))
+    Ok((files, bytes, listing_ms))
 }
 
 fn wait_exit(child: &mut ChildGuard, timeout: Duration, what: &str) -> Result<bool, String> {
@@ -1481,17 +1499,20 @@ impl RunscCtx {
     }
 
     /// `runsc` with its global flags, under `timeout` so that a dead harness leaves no sandbox.
-    fn cmd(&self) -> Command {
+    fn wrapper(&self) -> Command {
         let mut cmd = privileged_cmd(self.use_sudo, &self.timeout_bin);
-        cmd.args(["-k", "5", "1800"])
-            .arg(&self.bin)
-            .arg(runsc_root_arg(&self.root))
-            .args([
-                "--platform=systrap",
-                "--network=none",
-                "--ignore-cgroups",
-                "--nvproxy",
-            ]);
+        cmd.args(["-k", "5", "1800"]);
+        cmd
+    }
+
+    fn cmd(&self) -> Command {
+        let mut cmd = self.wrapper();
+        cmd.arg(&self.bin).arg(runsc_root_arg(&self.root)).args([
+            "--platform=systrap",
+            "--network=none",
+            "--ignore-cgroups",
+            "--nvproxy",
+        ]);
         if self.allow_unsupported {
             cmd.arg("--nvproxy-allow-unsupported-driver");
         }
@@ -1569,13 +1590,14 @@ impl RunscCtx {
         let request = realtime_ns();
         timed(cmd, "runsc checkpoint")?;
         let ack = realtime_ns();
-        let (files, bytes) = sync_dir(image, self.use_sudo)?;
+        let (files, bytes, listing_ms) = sync_dir(image, self.use_sudo)?;
         Ok(Taken {
             request,
             ack,
             durable: realtime_ns(),
             files,
             bytes,
+            listing_ms,
         })
     }
 }
@@ -1614,6 +1636,10 @@ fn run_runsc(
     let (mut child, log) = spawn_logged(run)?;
     let mut source_guard = ctx.container(&source);
     row.set("device_bytes", wait_serving(&log)? as f64);
+
+    let mut empty = ctx.wrapper();
+    empty.arg("true");
+    row.set("runsc_wrapper_ms", timed(empty, "the runsc wrapper")?);
 
     let from_line = log_len(&log);
     let live = ctx.checkpoint(&source, &live_dir, true)?;
@@ -2046,7 +2072,7 @@ mod tests {
         fs::write(tmp.path().join("a/b/new"), [0u8; 7]).unwrap();
         fs::write(tmp.path().join("top"), [0u8; 5]).unwrap();
         fs::write(tmp.path().join("a/grows"), [0u8; 4]).unwrap();
-        let (files, bytes) = fsync_new_files(tmp.path(), &before).unwrap();
+        let (files, bytes, _) = fsync_new_files(tmp.path(), &before).unwrap();
         assert_eq!(
             files,
             [
@@ -2056,7 +2082,7 @@ mod tests {
             ]
         );
         assert_eq!(bytes, 16);
-        let (again, _) = fsync_new_files(tmp.path(), &list_files(tmp.path()).unwrap()).unwrap();
+        let (again, _, _) = fsync_new_files(tmp.path(), &list_files(tmp.path()).unwrap()).unwrap();
         assert!(again.is_empty());
     }
 
