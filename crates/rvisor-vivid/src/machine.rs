@@ -3,7 +3,7 @@
 use core::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::fs::File;
 use std::io::{self, Read, Seek, Write};
-use std::os::fd::AsFd;
+use std::os::fd::{AsFd, BorrowedFd};
 use std::os::unix::net::UnixStream;
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
@@ -11,8 +11,8 @@ use std::time::Instant;
 
 use rvisor_kernel_core::{Host, PlatformError};
 use rvisor_kernel_platform::{
-    BackingRegistry, EventFd, GuestRam, Kvm, LinuxHost, Machine as KvmMachine, MachineArch, POLLIN,
-    POLLOUT, PollFd, VcpuFd, VmExit, dirty_page_bytes, poll_fds,
+    BackingRegistry, EventFd, GuestRam, Kvm, LinuxHost, Machine as KvmMachine, MachineArch,
+    MissingWatch, POLLIN, POLLOUT, PollFd, VcpuFd, VmExit, dirty_page_bytes, poll_fds,
 };
 
 use crate::agent_channel::{AgentChannel, AgentSocket};
@@ -98,12 +98,80 @@ pub struct ExtraDevices {
     /// Further virtio block devices, attached in this order after the agent channel. With a
     /// root disk the guest names them `/dev/vdb`, `/dev/vdc` and so on.
     pub disks: Vec<Block<Box<dyn BlockBackend>>>,
-    /// Files the guest gets as persistent-memory disks (`/dev/pmem0`, `/dev/pmem1`, and so on),
-    /// attached in this order after the disks. A filesystem on one, mounted with `dax`, maps the
-    /// file's pages into guest processes without a copy. Each file is mapped privately: what the
-    /// guest writes stays in the machine and never reaches the file. A file's length is a
-    /// non-zero multiple of 2 MiB, and the file must not shrink while the machine has it.
-    pub mapped: Vec<File>,
+    /// Memory the guest gets as persistent-memory disks (`/dev/pmem0`, `/dev/pmem1`, and so on),
+    /// attached in this order after the disks. A filesystem on one, mounted with `dax`, maps its
+    /// pages into guest processes without a copy. What the guest writes stays in the machine:
+    /// every page can be written and a written page is the machine's own, so a machine can come
+    /// to hold its RAM and the whole length of its mapped memory. Each length is a non-zero
+    /// multiple of 2 MiB.
+    pub mapped: Vec<Mapped>,
+}
+
+/// The memory of one persistent-memory disk.
+pub enum Mapped {
+    /// The whole of a file, mapped privately: the guest's writes never reach it. The file must
+    /// not shrink while the machine has it: a guest's read of a range that is gone does not
+    /// complete, and the machine does not end with an error for it.
+    File(File),
+    /// Memory with nothing in it at start, supplied when the guest first touches it.
+    Lazy(LazyMapped),
+}
+
+impl From<File> for Mapped {
+    fn from(file: File) -> Self {
+        Self::File(file)
+    }
+}
+
+/// Memory of `len` bytes that `resolve` supplies.
+///
+/// `resolve(memory, offset, len)` is called for each first touch of a page that has not been
+/// supplied, with the page's range, on the one thread the device has for it. The calls come
+/// one at a time: while it works on one page, every other first touch of the device waits
+/// behind it. The vCPU or monitor thread that touched the page waits until that page is
+/// there; `resolve` may supply more than it was asked for. It must return.
+///
+/// If it fails, or returns without supplying the page, the page stays inaccessible. A vCPU
+/// that touches it ends the machine with a platform error. A monitor or device thread that
+/// touches it, through [`Machine::read_guest_memory`] or a buffer the guest handed a device,
+/// is killed by `SIGSEGV`, and the process with it. Retry what can be retried inside it.
+/// Needs kernel-mode `userfaultfd` on the host.
+pub struct LazyMapped {
+    /// Bytes of memory the guest sees.
+    pub len: u64,
+    /// Supplies the pages of a range.
+    pub resolve: MappedResolver,
+}
+
+/// A [`LazyMapped`] resolver: `(memory, offset, len)`.
+pub type MappedResolver =
+    Box<dyn FnMut(&MappedMemory<'_>, u64, u64) -> Result<(), PlatformError> + Send>;
+
+/// What [`Machine::save_mapped`] hands pages to: `(offset, bytes)`.
+pub type MappedSink<'a> = dyn FnMut(u64, &[u8]) -> Result<(), Error> + 'a;
+
+/// What a [`LazyMapped`] resolver supplies pages through. Offsets and lengths are multiples of
+/// the host page size; a page that is already there is left as it is.
+pub struct MappedMemory<'a> {
+    ram: &'a GuestRam,
+}
+
+impl MappedMemory<'_> {
+    /// Copies `bytes` in at `offset`.
+    pub fn fill(&self, offset: u64, bytes: &[u8]) -> Result<(), PlatformError> {
+        self.ram.fill(offset, bytes)
+    }
+
+    /// Maps `len` bytes of `file` from `file_offset` privately at `offset`, without a copy.
+    pub fn map_piece(
+        &self,
+        offset: u64,
+        file: BorrowedFd<'_>,
+        file_offset: u64,
+        len: u64,
+    ) -> Result<(), PlatformError> {
+        self.ram.map_piece(offset, file, file_offset, len)
+    }
 }
 
 /// Configuration for building a Vivid machine.
@@ -156,7 +224,7 @@ struct BuiltConfig {
     root_disk: Option<DiskSnapshotConfig>,
     agent_channel: Option<AgentChannelConfig>,
     extra_disks: Vec<DiskSnapshotConfig>,
-    mapped_files: usize,
+    mapped: Vec<u64>,
 }
 
 fn disk_snapshot_config(blk: &Block<Box<dyn BlockBackend>>) -> DiskSnapshotConfig {
@@ -357,7 +425,9 @@ mod private {
     use std::sync::Mutex;
 
     use rvisor_kernel_core::PlatformError;
-    use rvisor_kernel_platform::{Kicker, Kvm, Machine as KvmMachine, MachineArch, VmExit};
+    use rvisor_kernel_platform::{
+        Kicker, Kvm, Machine as KvmMachine, MachineArch, MissingWatch, VmExit,
+    };
 
     use crate::error::Error;
     use crate::loader::LoadedKernel;
@@ -382,6 +452,9 @@ mod private {
         // `kickers` precedes `machine` so kickers drop their `RunPage` references before `machine`.
         pub(super) kickers: Vec<Kicker>,
         pub machine: KvmMachine<A>,
+        // After `machine`, so no vCPU can wait on a page when the watches end, and before
+        // `mem`, so they end while the memory they watch is still mapped.
+        pub(super) _device_watches: Vec<MissingWatch>,
         // Dropped after `machine` (and after vCPU/device threads join) and before `mem`. Its
         // own drop closes the `RamImage` handle before the watches end.
         pub(super) _missing_watches: Option<WatchedImage>,
@@ -876,6 +949,7 @@ struct UnbootedMachine<A: private::VividArch> {
     agent_channel_peer: Option<UnixStream>,
     devices: Vec<MmioDeviceSlot>,
     machine: KvmMachine<A>,
+    device_watches: Vec<MissingWatch>,
     mem: GuestMemory,
     mmio_specs: Vec<(u64, u32)>,
     has_root_disk: bool,
@@ -891,6 +965,7 @@ fn build_unbooted<A: private::VividArch>(
     machine: KvmMachine<A>,
     mapped_pieces: Option<&[RegionPiece<'_>]>,
 ) -> Result<UnbootedMachine<A>, Error> {
+    let placed = place_mapped::<A>(config.ram_bytes, &config.extra.mapped)?;
     let built_config = BuiltConfig {
         ram_bytes: config.ram_bytes,
         vcpus: config.vcpus,
@@ -905,7 +980,7 @@ fn build_unbooted<A: private::VividArch>(
             .iter()
             .map(disk_snapshot_config)
             .collect(),
-        mapped_files: config.extra.mapped.len(),
+        mapped: placed.iter().map(|&(_, len)| len).collect(),
     };
 
     let registry = Arc::new(BackingRegistry::new());
@@ -1083,22 +1158,23 @@ fn build_unbooted<A: private::VividArch>(
         )?;
     }
 
-    let mut device_memory = A::device_memory_start(config.ram_bytes);
-    for (index, file) in config.extra.mapped.iter().enumerate() {
-        let len = file.metadata().map_err(|e| Error::Io(e.kind()))?.len();
-        if len == 0 || !len.is_multiple_of(PMEM_ALIGN) {
-            return Err(Error::Device(
-                "a mapped file's length is not a non-zero multiple of 2 MiB",
-            ));
+    let mut device_watches = Vec::new();
+    for (index, (mapped, (start, len))) in config.extra.mapped.into_iter().zip(placed).enumerate() {
+        let ram = Arc::new(GuestRam::reserve(len).map_err(Error::Platform)?);
+        match mapped {
+            Mapped::File(file) => ram
+                .map_piece(0, file.as_fd(), 0, len)
+                .map_err(Error::Platform)?,
+            Mapped::Lazy(LazyMapped { mut resolve, .. }) => {
+                let watched = Arc::clone(&ram);
+                let watch = ram
+                    .watch_missing(&[(0, len)], move |offset, len| {
+                        resolve(&MappedMemory { ram: &watched }, offset, len)
+                    })
+                    .map_err(Error::Platform)?;
+                device_watches.push(watch);
+            }
         }
-        let start = device_memory.ok_or(Error::Device(
-            "no guest address available for a mapped file",
-        ))?;
-        device_memory = start.checked_add(len);
-        let ram = GuestRam::reserve(len).map_err(Error::Platform)?;
-        ram.map_piece(0, file.as_fd(), 0, len)
-            .map_err(Error::Platform)?;
-        let ram = Arc::new(ram);
         let ram_slot = u32::try_from(regions.len() + index)
             .map_err(|_| Error::Device("mapped file memory slot overflow"))?;
         machine
@@ -1127,6 +1203,7 @@ fn build_unbooted<A: private::VividArch>(
         agent_channel_peer,
         devices,
         machine,
+        device_watches,
         mem,
         mmio_specs,
         has_root_disk,
@@ -1215,12 +1292,39 @@ fn finish_shared<A: private::VividArch>(
         devices: unbooted.devices,
         kickers,
         machine: unbooted.machine,
+        _device_watches: unbooted.device_watches,
         _missing_watches: missing_watches,
         mem: unbooted.mem,
     })
 }
 
-fn snapshot_config_from(config: &MachineConfig) -> MachineSnapshotConfig {
+/// Where each mapped device's memory goes and how long it is, in the order given.
+fn place_mapped<A: private::VividArch>(
+    ram_bytes: u64,
+    mapped: &[Mapped],
+) -> Result<Vec<(GuestAddress, u64)>, Error> {
+    let mut next = A::device_memory_start(ram_bytes);
+    let mut placed = Vec::with_capacity(mapped.len());
+    for device in mapped {
+        let len = match device {
+            Mapped::File(file) => file.metadata().map_err(|e| Error::Io(e.kind()))?.len(),
+            Mapped::Lazy(lazy) => lazy.len,
+        };
+        if len == 0 || !len.is_multiple_of(PMEM_ALIGN) {
+            return Err(Error::Device(
+                "a mapped file's length is not a non-zero multiple of 2 MiB",
+            ));
+        }
+        let start = next.ok_or(Error::Device(
+            "no guest address available for a mapped file",
+        ))?;
+        next = start.checked_add(len);
+        placed.push((start, len));
+    }
+    Ok(placed)
+}
+
+fn snapshot_config_from(config: &MachineConfig, mapped: Vec<u64>) -> MachineSnapshotConfig {
     MachineSnapshotConfig {
         ram_bytes: config.ram_bytes,
         vcpus: config.vcpus,
@@ -1235,6 +1339,7 @@ fn snapshot_config_from(config: &MachineConfig) -> MachineSnapshotConfig {
             .iter()
             .map(disk_snapshot_config)
             .collect(),
+        mapped,
     }
 }
 
@@ -1248,6 +1353,7 @@ fn snapshot_config_from_built(config: &BuiltConfig) -> MachineSnapshotConfig {
         root_disk: config.root_disk,
         agent_channel: config.agent_channel,
         extra_disks: config.extra_disks.clone(),
+        mapped: config.mapped.clone(),
     }
 }
 
@@ -1268,10 +1374,8 @@ fn validate_restore_inputs<'a, A: private::VividArch>(
     if config.vcpus == 0 || config.vcpus > A::MAX_VCPUS {
         return Err(Error::InvalidVcpuCount);
     }
-    if !config.extra.mapped.is_empty() {
-        return Err(Error::MappedFileNotSaved);
-    }
     let regions = A::ram_regions(config.ram_bytes)?;
+    let placed = place_mapped::<A>(config.ram_bytes, &config.extra.mapped)?;
     let (console_dev, console_handle) = Console::new(
         config.console.output_capacity,
         config.console.input_capacity,
@@ -1280,7 +1384,7 @@ fn validate_restore_inputs<'a, A: private::VividArch>(
     if let Some(ac) = config.agent_channel {
         ac.validate()?;
     }
-    let target_cfg = snapshot_config_from(config);
+    let target_cfg = snapshot_config_from(config, placed.iter().map(|&(_, len)| len).collect());
 
     let decoded = decode_snapshot(A::SNAPSHOT_MAGIC, A::MAX_VCPUS, state)?;
     check_config_match(&decoded.config, &target_cfg)?;
@@ -1356,6 +1460,23 @@ fn validate_restore_inputs<'a, A: private::VividArch>(
             disk.config_generation(),
             disk.queue_max_sizes(),
             disk_state,
+            &regions,
+        )?;
+        next_transport += 1;
+    }
+    for &(start, len) in &placed {
+        let Some(state) = decoded.devices.transports.get(next_transport) else {
+            return Err(Error::SnapshotMalformed(
+                "missing mapped device transport state",
+            ));
+        };
+        let pmem = Pmem::new(start, len)?;
+        validate_transport_state_against_regions(
+            pmem.device_type(),
+            pmem.features(),
+            pmem.config_generation(),
+            pmem.queue_max_sizes(),
+            state,
             &regions,
         )?;
         next_transport += 1;
@@ -1831,14 +1952,10 @@ impl<A: private::VividArch> Machine<A> {
     /// Captures the versioned machine state blob (configuration, platform configuration, ISA
     /// state, 8250 serial registers, and virtio-mmio transport and queue state).
     ///
-    /// Refused with [`Error::NotPaused`] unless the machine is currently paused, and with
-    /// [`Error::MappedFileNotSaved`] for a machine with a mapped file. Checks that no
+    /// Refused with [`Error::NotPaused`] unless the machine is currently paused. Checks that no
     /// virtio device has an in-flight chain. Host-side buffers that are not guest state (captured
     /// console/serial output and console input not yet delivered to the guest) are not saved.
     pub fn save_state(&self) -> Result<Vec<u8>, Error> {
-        if self.shared.built_config.mapped_files != 0 {
-            return Err(Error::MappedFileNotSaved);
-        }
         if !self.shared.control.is_fully_parked() {
             return Err(Error::NotPaused);
         }
@@ -1869,17 +1986,55 @@ impl<A: private::VividArch> Machine<A> {
     /// Writes guest RAM to `out` region by region in ascending guest physical address order,
     /// matching the stream order consumed by [`Self::restore`].
     ///
-    /// Refused with [`Error::NotPaused`] unless the machine is currently paused, and with
-    /// [`Error::MappedFileNotSaved`] for a machine with a mapped file. Host-side buffers
+    /// Refused with [`Error::NotPaused`] unless the machine is currently paused. Host-side buffers
     /// that are not guest state (captured output and undelivered console input) are not included.
+    /// The memory of mapped devices is not RAM and is not here; see [`Self::save_mapped`].
     pub fn save_ram(&self, out: &mut dyn Write) -> Result<(), Error> {
-        if self.shared.built_config.mapped_files != 0 {
-            return Err(Error::MappedFileNotSaved);
-        }
         if !self.shared.control.is_fully_parked() {
             return Err(Error::NotPaused);
         }
         self.shared.mem.copy_all_to(out)
+    }
+
+    /// Hands `sink` what has to be kept of the `index`th mapped device's memory, as
+    /// `(offset, bytes)` in ascending order and whole host pages: every page that belongs to
+    /// this machine alone. Those are the pages the guest, a device or the monitor wrote, the
+    /// pages a resolver supplied by a copy, and, on an x86-64 host, a page whose first touch
+    /// the machine had to wait for: KVM brings such a page in writable there, so it is the
+    /// machine's own even when a resolver mapped a file and the guest only read. A page that
+    /// is still a file's, or was never touched, is left out, and the device's file or
+    /// resolver supplies it again.
+    ///
+    /// A restore takes mapped devices of the same lengths in [`ExtraDevices::mapped`] whose
+    /// memory reads as it did here: what the device's file or resolver gave, with these pages
+    /// over it. A [`Mapped::Lazy`] whose resolver serves both does that.
+    ///
+    /// Refused with [`Error::NotPaused`] unless the machine is currently paused, and with
+    /// [`Error::Device`] for an `index` the machine has no mapped device at.
+    pub fn save_mapped(&self, index: usize, sink: &mut MappedSink<'_>) -> Result<(), Error> {
+        const CHUNK_BYTES: u64 = 64 * 1024;
+        if !self.shared.control.is_fully_parked() {
+            return Err(Error::NotPaused);
+        }
+        let ram = self
+            .shared
+            .mem
+            .device_region(index)
+            .ok_or(Error::Device("no mapped device at this index"))?;
+        let mut buf = vec![0u8; CHUNK_BYTES as usize];
+        for (start, len) in ram.private_runs().map_err(Error::Platform)? {
+            let mut done = 0u64;
+            while done < len {
+                let take = (len - done).min(CHUNK_BYTES);
+                let Some(chunk) = buf.get_mut(..take as usize) else {
+                    return Err(Error::Device("mapped device chunk out of bounds"));
+                };
+                ram.read(start + done, chunk).map_err(Error::Platform)?;
+                sink(start + done, chunk)?;
+                done += take;
+            }
+        }
+        Ok(())
     }
 
     fn join_threads(&mut self) {

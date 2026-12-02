@@ -1178,8 +1178,8 @@ impl SchedulerState {
                         unsupported_kind_refusals.load(Ordering::Relaxed)
                     };
                     eprintln!(
-                        "rvisor-infra-scheduler: refusing job {}:{} in placement queue: {err} (total_unsupported_kind_refusals={count})",
-                        job_id.shard, job_id.sequence
+                        "rvisor-infra-scheduler: refusing job {} in placement queue: {err} (total_unsupported_kind_refusals={count})",
+                        job_id
                     );
                 }
                 continue;
@@ -1377,8 +1377,8 @@ impl SchedulerState {
                             unsupported_kind_refusals.load(Ordering::Relaxed)
                         };
                         eprintln!(
-                            "rvisor-infra-scheduler: refusing job {}:{} in dispatch build: {err} (total_unsupported_kind_refusals={count})",
-                            cand.job_id.shard, cand.job_id.sequence
+                            "rvisor-infra-scheduler: refusing job {} in dispatch build: {err} (total_unsupported_kind_refusals={count})",
+                            cand.job_id
                         );
                     }
                     continue;
@@ -2485,8 +2485,8 @@ impl SchedulerServer {
                     let rec = placement_exit(job_id, a, reason);
                     let msg = (reason == ExitReason::Failed).then(|| {
                         format!(
-                            "worker {worker_id} rejoined under lease {} without job {}:{}",
-                            lease_term.0, job_id.shard, job_id.sequence
+                            "worker {worker_id} rejoined under lease {} without job {}",
+                            lease_term.0, job_id
                         )
                     });
                     job.exiting = true;
@@ -4071,8 +4071,8 @@ fn handle_exit_report(
             .is_some_and(|j| j.request.kind == JobKind::ImageBuild);
         if is_image_build {
             eprintln!(
-                "rvisor-infra-scheduler: recording ExitReason::Moved as Failed for JobKind::ImageBuild {}:{} from worker {}",
-                rec.job_id.shard, rec.job_id.sequence, session_worker_id
+                "rvisor-infra-scheduler: recording ExitReason::Moved as Failed for JobKind::ImageBuild {} from worker {}",
+                rec.job_id, session_worker_id
             );
             rec.reason = ExitReason::Failed;
             rec.exit_code = -1;
@@ -4106,8 +4106,8 @@ fn commit_exit(shared: &SchedulerShared, rec: ExitRecord, result: Option<BlobId>
             Ok(()) => result,
             Err(reason) => {
                 eprintln!(
-                    "rvisor-infra-scheduler: dropping unusable exit result for {}:{} ({}): appending exit without result",
-                    rec.job_id.shard, rec.job_id.sequence, reason
+                    "rvisor-infra-scheduler: dropping unusable exit result for {} ({}): appending exit without result",
+                    rec.job_id, reason
                 );
                 None
             }
@@ -4618,8 +4618,8 @@ fn run_log_poller(shared: Arc<SchedulerShared>) {
                                         RefusalKind::from_spawn_error(err),
                                     ) {
                                         eprintln!(
-                                            "rvisor-infra-scheduler: refusing job {}:{} at log_index {}: {err}",
-                                            item.job_id.shard, item.job_id.sequence, item.log_index
+                                            "rvisor-infra-scheduler: refusing job {} at log_index {}: {err}",
+                                            item.job_id, item.log_index
                                         );
                                     }
                                 } else {
@@ -4668,8 +4668,8 @@ fn run_log_poller(shared: Arc<SchedulerShared>) {
                                         .fetch_add(1, Ordering::Relaxed)
                                         .saturating_add(1);
                                     eprintln!(
-                                        "rvisor-infra-scheduler: refusing job {}:{} at log_index {}: {err} (total_refusals={count})",
-                                        item.job_id.shard, item.job_id.sequence, item.log_index
+                                        "rvisor-infra-scheduler: refusing job {} at log_index {}: {err} (total_refusals={count})",
+                                        item.job_id, item.log_index
                                     );
                                 }
                             }

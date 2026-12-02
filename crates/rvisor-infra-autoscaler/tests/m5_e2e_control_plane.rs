@@ -47,6 +47,7 @@ use rvisor_protocol::{
     AffinityHint, Attempt, BlobClass, BlobId, BlobTag, CreateFlags, CreateMode, HashAlgorithm,
     HostArch, HostProbe, JobCreateRequest, JobId, JobKind, JobTier, JoinRequest, LeaseTerm,
     PROTOCOL_VERSION, PlacementEpoch, PreemptionOutcome, RECORD_VERSION, ShardId, WorkerId,
+    format_worker_id,
 };
 
 // ============================================================================
@@ -1197,7 +1198,7 @@ fn e2e_multishard_raft_c0_discovery_api_wasm_live_swap_and_leader_failover() {
         assert!(
             admin_workers
                 .body
-                .contains(&format!(r#""worker_id":{wid}"#)),
+                .contains(&format!(r#""worker_id":"{}""#, format_worker_id(*wid))),
             "missing worker {wid} in {}",
             admin_workers.body
         );

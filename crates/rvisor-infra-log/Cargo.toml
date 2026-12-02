@@ -11,5 +11,9 @@ readme.workspace = true
 rvisor-infra-svid = { workspace = true }
 rvisor-protocol = { workspace = true }
 
+[[bench]]
+name = "wal_growth"
+harness = false
+
 [lints]
 workspace = true

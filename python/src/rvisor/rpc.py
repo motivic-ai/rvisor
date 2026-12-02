@@ -12,7 +12,7 @@ import threading
 from typing import Callable, Mapping, TypeVar
 
 from . import rvisor_edge_rvrpc as edge
-from .ids import format_job_id, parse_job_id
+from .ids import format_job_id, format_worker_id, parse_job_id
 from .errors import (
     ApiError,
     ConfigurationError,
@@ -356,10 +356,10 @@ class RpcTransport:
                 self._conn = None
 
 
-def _placement(worker_id: int, attempt: int, epoch: int) -> dict[str, int | None]:
+def _placement(worker_id: int, attempt: int, epoch: int) -> dict[str, int | str | None]:
     placed = worker_id != 0
     return {
-        "worker_id": worker_id if placed else None,
+        "worker_id": format_worker_id(worker_id) if placed else None,
         "attempt": attempt if placed else None,
         "epoch": epoch if placed else None,
     }

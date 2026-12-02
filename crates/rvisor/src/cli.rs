@@ -16,9 +16,9 @@ use rvisor_sdk::{
     SnapshotMode, SnapshotRequest, StartWorkflowRunRequest, StoreCertificateRequest,
     UpdateCronTriggerRequest, UpdateFunctionPoolRequest, UpsertIngressRouteRequest, WaitOptions,
     WorkerInfo, WorkflowDefinition, WorkflowRun, WorkflowRunStatus, WorkflowStepStatus,
-    exit_reason_str, job_runtime_str, job_tier_str, parse_create_mode, parse_digest, parse_job_id,
-    parse_job_runtime, parse_job_tier, parse_preemption_outcome, parse_request_id,
-    preemption_outcome_str,
+    exit_reason_str, format_worker_id, job_runtime_str, job_tier_str, parse_create_mode,
+    parse_digest, parse_job_id, parse_job_runtime, parse_job_tier, parse_preemption_outcome,
+    parse_request_id, preemption_outcome_str,
 };
 
 use crate::local::{
@@ -724,21 +724,21 @@ fn cmd_ls(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit> {
         println!("(no sandboxes)");
     } else {
         println!(
-            "{:<14} {:<16} {:<8} {:<10} {:<10} {:<10}",
+            "{:<20} {:<16} {:<8} {:<20} {:<10} {:<10}",
             "JOB_ID", "STATE", "RUNTIME", "WORKER", "TIER", "EXIT_CODE"
         );
         for sb in &list {
             let runtime = sb.runtime.map_or("-", job_runtime_str);
             let worker = sb
                 .worker_id
-                .map_or_else(|| "-".to_owned(), |w| w.to_string());
+                .map_or_else(|| "-".to_owned(), |w| format_worker_id(w).to_string());
             let tier = sb.tier.map_or("-", job_tier_str);
             let exit = sb
                 .exit
                 .as_ref()
                 .map_or_else(|| "-".to_owned(), |e| e.exit_code.to_string());
             println!(
-                "{:<14} {:<16} {:<8} {:<10} {:<10} {:<10}",
+                "{:<20} {:<16} {:<8} {:<20} {:<10} {:<10}",
                 sb.id_string(),
                 sb.state,
                 runtime,
@@ -1715,7 +1715,7 @@ fn cmd_workers(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit>
         println!("(no workers)");
     } else {
         println!(
-            "{:<10} {:<10} {:<24} {:<10} {:<12} {:<12} {:<12} {:<8}",
+            "{:<20} {:<10} {:<24} {:<10} {:<12} {:<12} {:<12} {:<8}",
             "WORKER_ID", "STATE", "ENDPOINT", "ARCH", "REGION", "AZ", "RECLAIMABLE", "ACTIVE"
         );
         for w in &workers {
@@ -1730,8 +1730,15 @@ fn cmd_workers(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit>
                 .active_jobs
                 .map_or_else(|| "-".to_owned(), |n| n.to_string());
             println!(
-                "{:<10} {:<10} {:<24} {:<10} {:<12} {:<12} {:<12} {:<8}",
-                w.worker_id, w.state, endpoint, arch, region, az, reclaim, active
+                "{:<20} {:<10} {:<24} {:<10} {:<12} {:<12} {:<12} {:<8}",
+                format_worker_id(w.worker_id),
+                w.state,
+                endpoint,
+                arch,
+                region,
+                az,
+                reclaim,
+                active
             );
         }
     }
@@ -1808,7 +1815,7 @@ fn cmd_frontend_sandboxes(global: &mut GlobalOpts, args: &[String]) -> Result<i3
             println!("(no sandboxes)");
         } else {
             println!(
-                "{:<14} {:<16} {:<10} {:<10} {:<10}",
+                "{:<20} {:<16} {:<10} {:<20} {:<10}",
                 "JOB_ID", "STATE", "TENANT", "WORKER", "TIER"
             );
             for item in &resp.sandboxes {
@@ -1818,10 +1825,10 @@ fn cmd_frontend_sandboxes(global: &mut GlobalOpts, args: &[String]) -> Result<i3
                 let worker = item
                     .info
                     .worker_id
-                    .map_or_else(|| "-".to_owned(), |w| w.to_string());
+                    .map_or_else(|| "-".to_owned(), |w| format_worker_id(w).to_string());
                 let tier = item.info.tier.map_or("-", job_tier_str);
                 println!(
-                    "{:<14} {:<16} {:<10} {:<10} {:<10}",
+                    "{:<20} {:<16} {:<10} {:<20} {:<10}",
                     item.info.id_string(),
                     item.info.state,
                     tenant,
@@ -1912,7 +1919,7 @@ fn cmd_frontend_workers(global: &mut GlobalOpts, args: &[String]) -> Result<i32,
             println!("(no workers)");
         } else {
             println!(
-                "{:<10} {:<10} {:<24} {:<10} {:<12} {:<12} {:<12} {:<8}",
+                "{:<20} {:<10} {:<24} {:<10} {:<12} {:<12} {:<12} {:<8}",
                 "WORKER_ID", "STATE", "ENDPOINT", "ARCH", "REGION", "AZ", "RECLAIMABLE", "ACTIVE"
             );
             for w in &resp.workers {
@@ -1927,8 +1934,15 @@ fn cmd_frontend_workers(global: &mut GlobalOpts, args: &[String]) -> Result<i32,
                     .active_jobs
                     .map_or_else(|| "-".to_owned(), |n| n.to_string());
                 println!(
-                    "{:<10} {:<10} {:<24} {:<10} {:<12} {:<12} {:<12} {:<8}",
-                    w.worker_id, w.state, endpoint, arch, region, az, reclaim, active
+                    "{:<20} {:<10} {:<24} {:<10} {:<12} {:<12} {:<12} {:<8}",
+                    format_worker_id(w.worker_id),
+                    w.state,
+                    endpoint,
+                    arch,
+                    region,
+                    az,
+                    reclaim,
+                    active
                 );
             }
         }
@@ -2025,12 +2039,12 @@ fn cmd_alias(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit> {
                 println!("(no aliases for tenant {})", resp.tenant_id);
             } else {
                 println!(
-                    "{:<24} {:<14} {:<10} {:<10}",
+                    "{:<24} {:<20} {:<10} {:<10}",
                     "ALIAS", "JOB_ID", "TENANT", "NETWORK"
                 );
                 for a in &resp.aliases {
                     println!(
-                        "{:<24} {:<14} {:<10} {:<10}",
+                        "{:<24} {:<20} {:<10} {:<10}",
                         a.alias, a.job_id, a.tenant_id, a.network_id
                     );
                 }
@@ -5213,7 +5227,7 @@ fn print_sandbox(info: &SandboxInfo, json: bool) {
         println!("runtime: {}", job_runtime_str(rt));
     }
     if let Some(w) = info.worker_id {
-        println!("worker_id: {w}");
+        println!("worker_id: {}", format_worker_id(w));
     }
     if let Some(a) = info.attempt {
         println!("attempt: {}", a.0);

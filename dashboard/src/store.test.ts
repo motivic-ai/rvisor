@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { jobIdText } from './jobIdText';
+import { jobIdText, workerIdText } from './jobIdText';
 import { dashInstrumentation, resetFirstPainted, schedulePaintStamp } from './metrics';
 import { FLASH_DURATION_MS, SandboxStore } from './store';
 import type { RawSandbox, SandboxSummary } from './types';
@@ -13,7 +13,8 @@ function makeSyntheticRows(count: number, shards = 4): RawSandbox[] {
     const shard = i % shards;
     const seq = Math.floor(i / shards) + 1;
     const state = STATES[(i * 7 + shard) % STATES.length];
-    const workerId = state === 'pending' ? null : (i % 16) + 1;
+    const workerNumber = (i % 16) + 1;
+    const workerId = state === 'pending' ? null : workerIdText(workerNumber);
     rows.push({
       job_id: jobIdText(shard, seq),
       state,
@@ -22,7 +23,7 @@ function makeSyntheticRows(count: number, shards = 4): RawSandbox[] {
       worker_id: workerId,
       attempt: state === 'pending' ? null : 1,
       epoch: state === 'pending' ? null : 1,
-      control_endpoint: state === 'running' ? `127.0.0.1:${4100 + (workerId ?? 1)}` : '',
+      control_endpoint: state === 'running' ? `127.0.0.1:${4100 + workerNumber}` : '',
       exit:
         state === 'exited' || state === 'stopped'
           ? {
@@ -70,9 +71,9 @@ describe('SandboxStore', () => {
     store.subscribe(notifications);
 
     const initial: RawSandbox[] = [
-      { job_id: 'job-0000000000000001', state: 'running', runtime: 'rvisor', tenant_id: 1, worker_id: 1, attempt: 1, epoch: 1, control_endpoint: '127.0.0.1:4101' },
+      { job_id: 'job-0000000000000001', state: 'running', runtime: 'rvisor', tenant_id: 1, worker_id: workerIdText(1), attempt: 1, epoch: 1, control_endpoint: '127.0.0.1:4101' },
       { job_id: 'job-0000000000000002', state: 'pending', runtime: 'rvisor', tenant_id: 2 },
-      { job_id: 'job-0000000000000003', state: 'placed', runtime: 'bare', tenant_id: 1, worker_id: 2, attempt: 1, epoch: 1 },
+      { job_id: 'job-0000000000000003', state: 'placed', runtime: 'bare', tenant_id: 1, worker_id: workerIdText(2), attempt: 1, epoch: 1 },
     ];
 
     const diff1 = store.applySnapshot(initial, makeSummary(initial));
@@ -92,9 +93,9 @@ describe('SandboxStore', () => {
     // - job-0000000000000003 removed
     // - job-0000000000000004 added
     const next: RawSandbox[] = [
-      { job_id: 'job-0000000000000001', state: 'running', runtime: 'rvisor', tenant_id: 1, worker_id: 1, attempt: 1, epoch: 1, control_endpoint: '127.0.0.1:4101' },
-      { job_id: 'job-0000000000000002', state: 'placed', runtime: 'rvisor', tenant_id: 2, worker_id: 3, attempt: 1, epoch: 1 },
-      { job_id: 'job-0000000000000004', state: 'running', runtime: 'rvisor', tenant_id: 3, worker_id: 4, attempt: 1, epoch: 1, control_endpoint: '127.0.0.1:4104' },
+      { job_id: 'job-0000000000000001', state: 'running', runtime: 'rvisor', tenant_id: 1, worker_id: workerIdText(1), attempt: 1, epoch: 1, control_endpoint: '127.0.0.1:4101' },
+      { job_id: 'job-0000000000000002', state: 'placed', runtime: 'rvisor', tenant_id: 2, worker_id: workerIdText(3), attempt: 1, epoch: 1 },
+      { job_id: 'job-0000000000000004', state: 'running', runtime: 'rvisor', tenant_id: 3, worker_id: workerIdText(4), attempt: 1, epoch: 1, control_endpoint: '127.0.0.1:4104' },
     ];
 
     const diff2 = store.applySnapshot(next, makeSummary(next));

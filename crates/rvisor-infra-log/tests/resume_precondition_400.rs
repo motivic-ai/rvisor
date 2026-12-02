@@ -421,7 +421,7 @@ fn remote_log_client_exposes_incarnation_and_preserves_precondition_error() {
         .unwrap()
         .expect_err("remote append_create must surface resume precondition failure");
     assert!(
-        err_msg.starts_with("resume precondition failed for 0:1:"),
+        err_msg.starts_with("resume precondition failed for job-0000000000000001:"),
         "unexpected remote error: {err_msg}"
     );
     assert!(

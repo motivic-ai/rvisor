@@ -19,8 +19,8 @@ use crate::x86_64::layout::{
 };
 
 pub use crate::machine::{
-    AgentChannelConfig, ConsoleConfig, ExitCounters, ExtraDevices, FatalExit, MachineConfig,
-    MachineExit,
+    AgentChannelConfig, ConsoleConfig, ExitCounters, ExtraDevices, FatalExit, LazyMapped,
+    MachineConfig, MachineExit, Mapped, MappedMemory, MappedResolver, MappedSink,
 };
 pub use crate::output::{ConsoleOutput, DEFAULT_OUTPUT_CAPACITY};
 

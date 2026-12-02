@@ -31,7 +31,7 @@ pub use server::{
 };
 pub use util::{
     FastBuildHasher, FastHasher, SLOW_WRITE_LOG_INTERVAL, SlowWriteEmit, SlowWriteGate,
-    format_slow_log_call_line,
+    SlowWriteSink, SlowWriteTimer, format_slow_log_call_line,
 };
 pub use wal::SyncMode;
 

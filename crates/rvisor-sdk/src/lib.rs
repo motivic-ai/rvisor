@@ -63,7 +63,7 @@ pub use rvisor_protocol::constraints::{
 pub use rvisor_protocol::{
     Attempt, BINARY_VERSION, BINARY_VERSION_TAG, DEFAULT_EXEC_TIMEOUT_MS, Digest, ExitReason,
     JobId, JobRuntime, JobTier, MAX_EXEC_TIMEOUT_MS, PlacementEpoch, PreemptionOutcome, RequestId,
-    ShapeClassId, WorkerId,
+    ShapeClassId, WorkerId, WorkerIdText, format_worker_id, parse_worker_id,
 };
 pub use rvisor_rpc::edge::{ExecStreamChunk, ExecStreamRequest};
 pub use types::{
