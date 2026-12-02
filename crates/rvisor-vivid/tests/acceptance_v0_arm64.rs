@@ -4789,6 +4789,7 @@ fn linux_agent_channel_is_a_second_console_carrying_bytes_both_ways() {
             root_disk: Some(block),
             output_capacity: 0,
             agent_channel: Some(AgentChannelConfig::default()),
+            extra: Default::default(),
         },
         &mut kernel,
     )
