@@ -8768,7 +8768,8 @@ mod x86_64_machine_tests {
             assert_eq!(machine.stop(), MachineExit::Stopped);
             state
         };
-        // The state with EAX[7:0] of its view's CPUID.80000008H replaced, and the header's digest.
+        // The state with EAX[7:0] of its view's CPUID.80000008H replaced, and the header's digest;
+        // nothing when the view has no such leaf or the edit does not change its width.
         let with_bits = |state: &[u8], bits: u8| {
             let mut state = state.to_vec();
             let (view, end) = snapshot_section_bounds(&state)[4];
@@ -8781,7 +8782,7 @@ mod x86_64_machine_tests {
             leaf[12] = bits;
             let digest = sha2::Sha256::digest([&state[..8], &state[view..end]].concat());
             state[12..44].copy_from_slice(&digest);
-            Some(state)
+            (X86_64::gpa_bits(&state[view..end]) == Ok(bits)).then_some(state)
         };
         let restores = |state: &[u8], lens: &[u64]| {
             [
@@ -8803,13 +8804,17 @@ mod x86_64_machine_tests {
             "a mapped file does not fit in the guest's address space",
         ));
 
-        // Built view: the last device ends 2 MiB above the limit, or the first does when nothing
-        // fits above RAM. Either way the first device's prepare callback must never run.
+        // Built view: the last of two devices crosses the limit, or the only one does when
+        // nothing fits above RAM. Either way the first device's prepare callback must never run.
         let first_prepare: MappedPrepare = Box::new(|_| panic!("reserved the first device"));
-        let last = limit.saturating_sub(start).max(PMEM_ALIGN);
+        let crossing = if start < limit {
+            vec![PMEM_ALIGN, limit - start]
+        } else {
+            vec![PMEM_ALIGN]
+        };
         assert_eq!(
             X86_64Machine::build(
-                config(&[PMEM_ALIGN, last], Some(first_prepare)),
+                config(&crossing, Some(first_prepare)),
                 &mut Cursor::new(&elf)
             )
             .err(),
@@ -8818,7 +8823,9 @@ mod x86_64_machine_tests {
 
         // Saved view too narrow for RAM alone, with no device.
         let Some(narrow) = with_bits(&ram_only, 24) else {
-            eprintln!("the built view has no CPUID leaf 0x8000_0008 to edit: saved cases not run");
+            eprintln!(
+                "the built view's width cannot be narrowed by its CPUID: saved cases not run"
+            );
             return;
         };
         let ram_refused = Some(Error::RamSizeOverflow {
@@ -8833,7 +8840,7 @@ mod x86_64_machine_tests {
         // Saved views narrower than the built one, from a machine whose two devices fit.
         let lens = [PMEM_ALIGN, 1 << 32];
         if start + PMEM_ALIGN + (1 << 32) > limit {
-            eprintln!("{bits} bits leave no room for two devices: saved device cases not run");
+            eprintln!("{bits} bits leave no room for 2 MiB and 4 GiB devices: saved cases not run");
             return;
         }
         let seed = saved(&lens);

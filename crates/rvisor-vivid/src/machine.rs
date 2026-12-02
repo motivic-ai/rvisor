@@ -688,6 +688,7 @@ mod private {
         const LAYOUT_END: u64 = u64::MAX;
         const SNAPSHOT_MAGIC: &'static [u8; 8];
 
+        /// Exclusive end of the guest physical addresses of a built or saved machine view.
         fn physical_address_end(_view: &[u8]) -> Result<u64, Error> {
             Ok(Self::LAYOUT_END)
         }

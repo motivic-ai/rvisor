@@ -52,8 +52,9 @@ fn key(e: &Entry) -> (u32, u32) {
 }
 
 impl super::X86_64 {
-    /// Width of the guest physical addresses a machine view lets KVM map: CPUID.80000008H
-    /// EAX[7:0], or a nonzero EAX[23:16] below it, and KVM's 36 for a view without that leaf.
+    /// Guest physical address width a machine view reports: CPUID.80000008H EAX[7:0], or a
+    /// nonzero EAX[23:16] below it, and KVM's 36 when the leaf is absent or outside the
+    /// advertised extended range.
     pub fn gpa_bits(view: &[u8]) -> Result<u8, PlatformError> {
         let cpuid = decode(view)?.cpuid;
         let eax = |leaf| cpuid.iter().find(|e| key(e).0 == leaf).map(|e| e[3]);
