@@ -199,7 +199,7 @@ impl SharedInner {
     fn poison_wal(&self) {
         let mut wal = self.wal.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(w) = wal.as_mut() {
-            w.poison();
+            w.poison("writer panicked after touching WAL");
         }
     }
 }
@@ -321,6 +321,11 @@ impl Drop for SoloLeaderGuard<'_> {
 /// Durable writes coalesce through a leader-follower group-commit queue so WAL
 /// I/O and `fdatasync` execute outside `state` and never block concurrent readers.
 ///
+/// After a failed WAL rollback, a failed WAL rotation, or a writer that panicked
+/// after touching the WAL, storage becomes poisoned: every subsequent write is
+/// refused with an I/O error until the log is reopened (which in this process
+/// requires a restart), while reads continue to work.
+///
 /// Embeddable directly inside `rvisor-infra-scheduler` (for colocated G1
 /// multiplexing) or served standalone via [`LogServer`].
 #[derive(Clone)]
@@ -374,6 +379,15 @@ impl SharedShardLog {
         let mut wal = self.lock_wal();
         if let Some(w) = wal.as_mut() {
             w.set_sync_hook(hook);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_wal_post_rename_hook(&self, hook: Option<SyncHook>) {
+        let _solo = self.acquire_solo_write();
+        let mut wal = self.lock_wal();
+        if let Some(w) = wal.as_mut() {
+            w.set_post_wal_rename_hook(hook);
         }
     }
 
@@ -3193,12 +3207,31 @@ mod group_commit_tests {
         }
         assert!(!shared.query_job(job_4).found);
 
-        // Subsequent writes must be refused with the poisoned Io error.
+        // Subsequent writes must be refused with the poisoned Io error — including
+        // no-record writes that Phase 1 staging would otherwise deduplicate or reject.
         let next_create = shared.append_create(Some(LeaderTerm(1)), make_create(99), 300);
+        let dedup_create = shared.append_create(Some(LeaderTerm(1)), make_create(1), 300);
         let next_place = shared.append_placements(vec![(
             LeaderTerm(1),
             PlacementRecord::assigned(seed_job, 1, Attempt(1), PlacementEpoch(1), 1, 1),
         )]);
+        let future_term_place = shared.append_placement(
+            LeaderTerm(99),
+            PlacementRecord::assigned(seed_job, 1, Attempt(1), PlacementEpoch(1), 1, 1),
+        );
+        let unplaced_exit = shared.append_exit(
+            LeaderTerm(1),
+            ExitRecord {
+                record_version: RECORD_VERSION,
+                job_id: JobId::new(0, 999),
+                worker_id: 1,
+                epoch: PlacementEpoch(1),
+                attempt: Attempt(1),
+                exit_code: 0,
+                reason: ExitReason::Exited,
+                exited_at_unix_ms: 300,
+            },
+        );
         let seed_after = shared.query_job(seed_job);
 
         drop(shared);
@@ -3211,8 +3244,14 @@ mod group_commit_tests {
                 reopen_res.as_ref().err()
             ),
         );
+        assert_poisoned_io(&dedup_create, "deduplicated append_create after panic");
         assert_eq!(next_place.len(), 1);
         assert_poisoned_io(&next_place[0], "append_placements after panic");
+        assert_poisoned_io(
+            &future_term_place,
+            "future-term append_placement after panic",
+        );
+        assert_poisoned_io(&unplaced_exit, "non-live append_exit after panic");
         assert!(seed_after.found);
         assert!(seed_after.placement.is_none());
 
@@ -3329,5 +3368,152 @@ mod group_commit_tests {
             SharedShardLog::new(reopen_res.expect("reopen after poisoned solo panic must succeed"));
         assert_eq!(reopened.ping(), (0, LeaderTerm(2), 2));
         assert_eq!(reopened.list_jobs().len(), 1);
+    }
+
+    #[test]
+    fn compact_rotate_failure_after_wal_rename_poisons_wal_until_reopen() {
+        let dir = TempWalDir::new("compact-post-wal-rename");
+        let shared = SharedShardLog::new(open_durable_shard_log(&dir));
+
+        let job1 = shared
+            .append_create(Some(LeaderTerm(1)), make_create(1), 100)
+            .expect("create job1")
+            .job_id;
+        let job2 = shared
+            .append_create(Some(LeaderTerm(1)), make_create(2), 100)
+            .expect("create job2")
+            .job_id;
+        let p1 = PlacementRecord::assigned(job1, 10, Attempt(1), PlacementEpoch(1), 1, 1);
+        shared
+            .append_placement(LeaderTerm(1), p1)
+            .expect("place job1");
+        assert_eq!(shared.ping(), (0, LeaderTerm(1), 3));
+
+        // Fail once right after `fs::rename(&wal_tmp, &wal_path)` has unlinked the old `wal.log`.
+        let fired = Arc::new(AtomicBool::new(false));
+        let fired_hook = Arc::clone(&fired);
+        shared.set_wal_post_rename_hook(Some(Arc::new(move || {
+            if !fired_hook.swap(true, Ordering::SeqCst) {
+                return Err(io::Error::other("injected post-WAL-rename failure"));
+            }
+            Ok(())
+        })));
+
+        let compact_err = shared
+            .compact(500)
+            .expect_err("compact must return rotate error");
+        assert!(
+            matches!(compact_err, LogError::Io(_)),
+            "expected Io error from failed rotate, got {compact_err:?}"
+        );
+        assert!(fired.load(Ordering::SeqCst));
+
+        // Subsequent writes, sync, and compact must all return the poisoned Io error.
+        let next_create = shared.append_create(Some(LeaderTerm(1)), make_create(99), 600);
+        let next_place = shared.append_placements(vec![(
+            LeaderTerm(1),
+            PlacementRecord::assigned(job2, 20, Attempt(1), PlacementEpoch(1), 1, 1),
+        )]);
+        let next_sync = shared.sync();
+        // Inspect disk state before `next_compact` so an unpoisoned second compact
+        // cannot mask writes silently lost to the unlinked WAL inode.
+        let present_before_second_compact = ShardLog::open(&dir.0, 0, LeaderTerm(1))
+            .expect("reopen after post-rotate writes")
+            .job(JobId::new(0, 3))
+            .is_some();
+        let next_compact = shared.compact(600);
+
+        // Reads continue to answer with the pre-compaction state.
+        let ping_after = shared.ping();
+        let job1_after = shared.query_job(job1);
+        let job2_after = shared.query_job(job2);
+
+        drop(shared);
+        let reopened = SharedShardLog::new(
+            ShardLog::open(&dir.0, 0, LeaderTerm(1))
+                .expect("reopen after failed rotate must succeed"),
+        );
+
+        assert_poisoned_io(
+            &next_create,
+            &format!(
+                "append_create after failed rotate (present_after_reopen={present_before_second_compact})"
+            ),
+        );
+        assert_eq!(next_place.len(), 1);
+        assert_poisoned_io(&next_place[0], "append_placements after failed rotate");
+        assert_poisoned_io(&next_sync, "sync after failed rotate");
+        assert_poisoned_io(&next_compact, "compact after failed rotate");
+
+        assert_eq!(ping_after, (0, LeaderTerm(1), 3));
+        assert!(job1_after.found);
+        assert_eq!(job1_after.placement, Some(p1));
+        assert!(job2_after.found);
+        assert!(job2_after.placement.is_none());
+
+        // Reopen shows exactly the state at compaction: every record committed before it, nothing after.
+        assert_eq!(reopened.ping(), (0, LeaderTerm(1), 3));
+        assert_eq!(reopened.list_jobs().len(), 2);
+        assert_eq!(reopened.query_job(job1).placement, Some(p1));
+        assert!(reopened.query_job(job2).found);
+        assert!(reopened.query_job(job2).placement.is_none());
+        assert!(!reopened.query_job(JobId::new(0, 3)).found);
+    }
+
+    #[test]
+    fn compact_failure_before_wal_rename_keeps_storage_usable_and_replays_new_writes() {
+        let dir = TempWalDir::new("compact-pre-wal-rename");
+        let shared = SharedShardLog::new(open_durable_shard_log(&dir));
+
+        let job1 = shared
+            .append_create(Some(LeaderTerm(1)), make_create(1), 100)
+            .expect("create job1")
+            .job_id;
+        let job2 = shared
+            .append_create(Some(LeaderTerm(1)), make_create(2), 100)
+            .expect("create job2")
+            .job_id;
+
+        // Block creation of `wal.log.tmp` so `snapshot.bin` is written and atomically renamed,
+        // then rotation fails before `fs::rename(&wal_tmp, &wal_path)`.
+        let wal_tmp = dir.0.join(crate::wal::WAL_TMP_NAME);
+        std::fs::create_dir(&wal_tmp).expect("create wal.log.tmp dir blocker");
+
+        let compact_err = shared
+            .compact(500)
+            .expect_err("compact must fail before WAL rename");
+        assert!(
+            matches!(compact_err, LogError::Io(_)),
+            "expected Io error, got {compact_err:?}"
+        );
+        assert!(
+            dir.0.join(crate::wal::SNAPSHOT_FILE_NAME).is_file(),
+            "snapshot.bin must have been renamed before the failure"
+        );
+        std::fs::remove_dir(&wal_tmp).expect("remove wal.log.tmp dir blocker");
+
+        // Storage stays usable: later writes append to the live unrotated `wal.log`.
+        let job3 = shared
+            .append_create(Some(LeaderTerm(1)), make_create(3), 600)
+            .expect("create job3 after pre-WAL-rename failure")
+            .job_id;
+        let p3 = PlacementRecord::assigned(job3, 30, Attempt(1), PlacementEpoch(1), 1, 1);
+        shared
+            .append_placement(LeaderTerm(1), p3)
+            .expect("place job3 after pre-WAL-rename failure");
+
+        drop(shared);
+
+        // Reopen loads `snapshot.bin` (at log_index 2), skips unrotated WAL records 1..=2,
+        // and replays post-failure records 3..=4.
+        let reopened = SharedShardLog::new(
+            ShardLog::open(&dir.0, 0, LeaderTerm(1))
+                .expect("reopen with snapshot + unrotated WAL + post-failure tail must succeed"),
+        );
+        assert_eq!(reopened.ping(), (0, LeaderTerm(1), 4));
+        assert_eq!(reopened.list_jobs().len(), 3);
+        assert!(reopened.query_job(job1).found);
+        assert!(reopened.query_job(job2).found);
+        assert_eq!(reopened.query_job(job3).placement, Some(p3));
     }
 }

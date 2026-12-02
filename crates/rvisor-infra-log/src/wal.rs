@@ -141,16 +141,18 @@ pub(crate) struct WalStorage<F: WalSink = File> {
     buf: Vec<u8>,
     file: F,
     committed_file_len: u64,
-    /// Set after a rollback failure or a leader panic while a write may have
-    /// reached the WAL; cleared only on reopen. A complete, checksum-valid
-    /// frame whose sync failed and whose truncate failed is replayed at reopen,
-    /// which is indistinguishable from a crash just after a successful sync;
-    /// callers tolerate it because creates deduplicate by request id and
-    /// placements and exits are fenced by epoch.
+    /// Set after a rollback failure, a post-rename rotate failure, or a leader
+    /// panic while a write may have reached the WAL; cleared only on reopen.
+    /// A complete, checksum-valid frame whose sync failed and whose truncate
+    /// failed is replayed at reopen, which is indistinguishable from a crash
+    /// just after a successful sync; callers tolerate it because creates
+    /// deduplicate by request id and placements and exits are fenced by epoch.
     poisoned: bool,
     sync_count: Arc<AtomicU64>,
     #[cfg(test)]
     sync_hook: Option<SyncHook>,
+    #[cfg(test)]
+    post_wal_rename_hook: Option<SyncHook>,
 }
 
 impl WalStorage<File> {
@@ -211,6 +213,8 @@ impl WalStorage<File> {
                 sync_count: Arc::new(AtomicU64::new(0)),
                 #[cfg(test)]
                 sync_hook: None,
+                #[cfg(test)]
+                post_wal_rename_hook: None,
             },
         })
     }
@@ -244,10 +248,28 @@ impl WalStorage<File> {
             drop(f);
         }
         fs::rename(&wal_tmp, &wal_path)?;
-        sync_dir(&self.dir)?;
 
-        let mut new_file = OpenOptions::new().read(true).write(true).open(&wal_path)?;
-        let new_len = new_file.seek(SeekFrom::End(0))?;
+        // Old `wal.log` is now unlinked while `self.file` still points at it.
+        // Any error from here on must poison storage so later writes cannot be
+        // acknowledged into the unlinked inode.
+        let rotate_tail = (|| -> Result<(File, u64), LogError> {
+            #[cfg(test)]
+            if let Some(hook) = self.post_wal_rename_hook.as_ref() {
+                hook()?;
+            }
+            sync_dir(&self.dir)?;
+            let mut new_file = OpenOptions::new().read(true).write(true).open(&wal_path)?;
+            let new_len = new_file.seek(SeekFrom::End(0))?;
+            Ok((new_file, new_len))
+        })();
+
+        let (new_file, new_len) = match rotate_tail {
+            Ok(v) => v,
+            Err(err) => {
+                self.poison("WAL rotate failed after rename");
+                return Err(err);
+            }
+        };
         self.file = new_file;
         self.committed_file_len = new_len;
         self.buf.clear();
@@ -265,6 +287,11 @@ impl<F: WalSink> WalStorage<F> {
         self.sync_hook = hook;
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_post_wal_rename_hook(&mut self, hook: Option<SyncHook>) {
+        self.post_wal_rename_hook = hook;
+    }
+
     fn sync_data_file(&mut self) -> std::io::Result<()> {
         #[cfg(test)]
         if let Some(hook) = self.sync_hook.as_ref() {
@@ -275,8 +302,14 @@ impl<F: WalSink> WalStorage<F> {
         Ok(())
     }
 
-    pub(crate) fn poison(&mut self) {
-        self.poisoned = true;
+    pub(crate) fn poison(&mut self, reason: &str) {
+        if !self.poisoned {
+            self.poisoned = true;
+            eprintln!(
+                "rvisor-infra-log: shard {} WAL poisoned ({reason}); writes refused until reopen/restart",
+                self.shard_id
+            );
+        }
     }
 
     pub(crate) fn check_poisoned(&self) -> Result<(), LogError> {
@@ -298,7 +331,7 @@ impl<F: WalSink> WalStorage<F> {
                     .map(|_| ())
             })
         {
-            self.poisoned = true;
+            self.poison("WAL rollback failed");
             return Err(err);
         }
         Ok(())
@@ -895,6 +928,7 @@ mod tests {
             poisoned: false,
             sync_count: Arc::new(AtomicU64::new(0)),
             sync_hook: None,
+            post_wal_rename_hook: None,
         };
 
         // Record 1 commits cleanly.
@@ -951,6 +985,7 @@ mod tests {
             poisoned: false,
             sync_count: Arc::new(AtomicU64::new(0)),
             sync_hook: None,
+            post_wal_rename_hook: None,
         };
 
         // Frame 1 buffers in memory without writing to disk yet.
@@ -1018,6 +1053,7 @@ mod tests {
             poisoned: false,
             sync_count: Arc::new(AtomicU64::new(0)),
             sync_hook: None,
+            post_wal_rename_hook: None,
         };
 
         // Commit record 1 (28 bytes) cleanly.
@@ -1073,6 +1109,7 @@ mod tests {
                 poisoned: false,
                 sync_count: Arc::new(AtomicU64::new(0)),
                 sync_hook: None,
+                post_wal_rename_hook: None,
             };
 
             // r0 sits buffered (28B).
@@ -1150,6 +1187,7 @@ mod tests {
                 poisoned: false,
                 sync_count: Arc::new(AtomicU64::new(0)),
                 sync_hook: None,
+                post_wal_rename_hook: None,
             };
 
             storage.append(&term_record(1, 2)).unwrap();
@@ -1221,6 +1259,7 @@ mod tests {
                 poisoned: false,
                 sync_count: Arc::new(AtomicU64::new(0)),
                 sync_hook: None,
+                post_wal_rename_hook: None,
             };
 
             storage.append(&term_record(1, 2)).unwrap();
@@ -1272,6 +1311,7 @@ mod tests {
                 poisoned: false,
                 sync_count: Arc::new(AtomicU64::new(0)),
                 sync_hook: None,
+                post_wal_rename_hook: None,
             };
 
             storage.append(&term_record(1, 2)).unwrap();
@@ -1319,6 +1359,7 @@ mod tests {
                 poisoned: false,
                 sync_count: Arc::new(AtomicU64::new(0)),
                 sync_hook: None,
+                post_wal_rename_hook: None,
             };
 
             storage.append(&term_record(1, 2)).unwrap();
