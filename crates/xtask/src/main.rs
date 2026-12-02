@@ -163,7 +163,7 @@ fn cmd_check(root: &Path) -> Result<(), String> {
     )?;
 
     println!("==> Running clippy (cargo clippy --workspace --all-targets -- -D warnings)");
-    run_checked(
+    let clippy = run_checked(
         Command::new("cargo").current_dir(root).args([
             "clippy",
             "--workspace",
@@ -173,39 +173,45 @@ fn cmd_check(root: &Path) -> Result<(), String> {
             "warnings",
         ]),
         "cargo clippy",
-    )?;
+    );
 
-    // Clippy has resolved the workspace by now, so a stale lock file has been rewritten.
-    if lockfile_behind_manifests(root) == Some(true) {
-        return Err(
-            "Cargo.lock is behind the manifests: cargo rewrote it, and no Cargo.toml differs \
-             from HEAD. Commit the Cargo.lock that is now in the tree."
+    // Clippy has resolved the workspace by now, so a stale lock file has been rewritten. This is
+    // reported beside a clippy failure, so that one does not hide the other.
+    let lockfile = if lockfile_behind_manifests(root) == Some(true) {
+        Err(
+            "Cargo.lock is behind the manifests: cargo rewrote it, and no Cargo.toml has an \
+             uncommitted change. Commit the Cargo.lock that is now in the tree."
                 .to_owned(),
-        );
+        )
+    } else {
+        Ok(())
+    };
+    match (clippy, lockfile) {
+        (Err(clippy), Err(lockfile)) => return Err(format!("{clippy}\n{lockfile}")),
+        (clippy, lockfile) => clippy.and(lockfile)?,
     }
 
     println!("==> All checks passed.");
     Ok(())
 }
 
-/// Whether the lock file differs from HEAD's while every manifest matches HEAD's. With uncommitted
-/// manifest changes a changed lock file is work in progress; `None` when git cannot say.
+/// Whether `Cargo.lock` has an uncommitted change while no `Cargo.toml` has one (changed, staged or
+/// new). With a manifest change pending, a changed lock file is work in progress. `None` when
+/// `root` is not the top of a git checkout.
 fn lockfile_behind_manifests(root: &Path) -> Option<bool> {
-    let differs_from_head = |pathspec: &str| {
-        let status = Command::new("git")
-            .current_dir(root)
-            .args(["diff", "--quiet", "HEAD", "--", pathspec])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .ok()?;
-        match status.code() {
-            Some(0) => Some(false),
-            Some(1) => Some(true),
-            _ => None,
+    let changed = |pathspec: &str| {
+        let mut git = Command::new("git");
+        git.current_dir(root)
+            .args(["status", "--porcelain", "--untracked-files=all", "--"])
+            .arg(pathspec)
+            .stderr(Stdio::null());
+        if let Some(parent) = root.parent() {
+            git.env("GIT_CEILING_DIRECTORIES", parent);
         }
+        let output = git.output().ok()?;
+        output.status.success().then_some(!output.stdout.is_empty())
     };
-    Some(differs_from_head("Cargo.lock")? && !differs_from_head(":(glob)**/Cargo.toml")?)
+    Some(changed("Cargo.lock")? && !changed(":(glob)**/Cargo.toml")?)
 }
 
 fn build_cargo_test_args(root: &Path, crate_name: &str, filters: &[String]) -> Vec<String> {
@@ -2498,44 +2504,83 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn lockfile_is_behind_only_when_it_alone_differs_from_head() {
-        let dir = env::temp_dir().join(format!("xtask-lockfile-test-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(dir.join("crates/a")).unwrap();
+    struct ScratchDir(PathBuf);
 
+    impl ScratchDir {
+        fn new(tag: &str) -> Self {
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            let dir = env::temp_dir().join(format!(
+                "xtask-{tag}-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for ScratchDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn lockfile_is_behind_only_when_it_alone_has_an_uncommitted_change() {
+        let scratch = ScratchDir::new("lockfile");
+        let dir = scratch.0.join("repo");
+        fs::create_dir_all(dir.join("crates/a")).unwrap();
+        fs::write(dir.join("Cargo.lock"), "version = 4\n").unwrap();
+        fs::write(dir.join("Cargo.toml"), "[workspace]\n").unwrap();
+        fs::write(dir.join("crates/a/Cargo.toml"), "[package]\n").unwrap();
+        assert_eq!(lockfile_behind_manifests(&dir), None, "not a checkout");
+
+        // The user's git configuration (hooks, templates, signing) must not reach these commands.
         let git = |args: &[&str]| {
             let status = Command::new("git")
                 .current_dir(&dir)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env_remove("GIT_DIR")
+                .env_remove("GIT_WORK_TREE")
+                .env_remove("GIT_INDEX_FILE")
                 .args([
                     "-c",
                     "user.name=xtask",
                     "-c",
                     "user.email=xtask@example.invalid",
                 ])
-                .args(["-c", "commit.gpgsign=false"])
                 .args(args)
                 .stdout(Stdio::null())
                 .status()
                 .unwrap();
             assert!(status.success(), "git {args:?}");
         };
-        fs::write(dir.join("Cargo.lock"), "version = 4\n").unwrap();
-        fs::write(dir.join("Cargo.toml"), "[workspace]\n").unwrap();
-        fs::write(dir.join("crates/a/Cargo.toml"), "[package]\n").unwrap();
+        let commit = |message: &str| {
+            git(&["add", "."]);
+            git(&["commit", "-q", "-m", message]);
+        };
         git(&["init", "-q"]);
-        assert_eq!(lockfile_behind_manifests(&dir), None, "no HEAD yet");
-        git(&["add", "."]);
-        git(&["commit", "-q", "-m", "base"]);
+        assert_eq!(
+            lockfile_behind_manifests(&dir),
+            Some(false),
+            "all of it is new"
+        );
+        commit("base");
         assert_eq!(lockfile_behind_manifests(&dir), Some(false));
 
-        fs::write(
-            dir.join("Cargo.lock"),
-            "version = 4\n# an edge cargo added\n",
-        )
-        .unwrap();
+        let stale = "version = 4\n# an edge cargo added\n";
+        fs::write(dir.join("Cargo.lock"), stale).unwrap();
         assert_eq!(lockfile_behind_manifests(&dir), Some(true));
+        git(&["add", "Cargo.lock"]);
+        assert_eq!(
+            lockfile_behind_manifests(&dir),
+            Some(true),
+            "staged is not committed"
+        );
 
+        let pending = "work in progress";
         fs::write(
             dir.join("crates/a/Cargo.toml"),
             "[package]\n[dependencies]\n",
@@ -2544,13 +2589,29 @@ mod tests {
         assert_eq!(
             lockfile_behind_manifests(&dir),
             Some(false),
-            "work in progress"
+            "{pending}: a crate"
+        );
+        git(&["checkout", "-q", "--", "crates/a/Cargo.toml"]);
+        assert_eq!(lockfile_behind_manifests(&dir), Some(true));
+
+        fs::write(dir.join("Cargo.toml"), "[workspace]\nresolver = \"3\"\n").unwrap();
+        assert_eq!(
+            lockfile_behind_manifests(&dir),
+            Some(false),
+            "{pending}: the root"
+        );
+        git(&["checkout", "-q", "--", "Cargo.toml"]);
+
+        fs::create_dir_all(dir.join("crates/b")).unwrap();
+        fs::write(dir.join("crates/b/Cargo.toml"), "[package]\n").unwrap();
+        assert_eq!(
+            lockfile_behind_manifests(&dir),
+            Some(false),
+            "{pending}: a new crate"
         );
 
-        git(&["add", "."]);
-        git(&["commit", "-q", "-m", "dependency"]);
+        commit("dependency");
         assert_eq!(lockfile_behind_manifests(&dir), Some(false));
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
