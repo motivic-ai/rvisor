@@ -12035,55 +12035,60 @@ holds only its context; the probe does not break the other 434 MiB down. After t
 argument is the card's full UUID. It exits 0 with a last line `scrub: clean ...` when all of this held:
 `nvidia-smi` answers to that UUID with the same UUID and, before and after, lists no compute process on the card
 and at most 64 MiB in use; `residue scrub` on that card exited 0 and printed exactly its two lines, with no piece
-whose pattern was not read back, no word left, and as many MiB read back as set; the card's count of uncorrected
-volatile ECC errors reads `0` or `[N/A]` and its pending page retirement reads `No` or `[N/A]`. Every row of the
-process list, both lines of the probe and the health row are matched whole against the form the script expects,
-and an answer in another form is a failed check. Any other outcome that the script lives to report is exit 1 with
-a last line `scrub: dirty: <reason>`. The two idle checks are samples. The script has no timeout of its own. The
-probe asks to be killed when the script dies and does not start on the card when the script is already dead; when
-the driver has the memory free again after that is not arranged by it.
+whose pattern was not read back, no word left, sizes that add up (at least one piece, coverage within 64 MiB of
+the free memory, as many MiB and words read back as set); the card's count of uncorrected volatile ECC errors
+reads `0` or `[N/A]` and its pending page retirement reads `No` or `[N/A]`. A text answer of `nvidia-smi` or of
+the probe in another form than the script expects is a failed check; the tools are trusted to be themselves, and
+what bash does not keep of an answer (NUL bytes, blank lines around it) is not seen. Any other outcome that the
+script lives to report is exit 1 with a last line `scrub: dirty: <reason>`. The verdict is the last line of
+standard output together with the exit status; the lines before it are the tools' own. The two idle checks are
+samples. The script has no timeout of its own. The probe asks to be killed when the script dies and does not
+start on the card when the script is already dead; when the driver has the memory free again after that is not
+arranged by it.
 
 - **Command:** `crates/rvisor-warden-gpu/tools/native_gpu_scrub_check.sh > FILE 2>&1`, once. It runs the scrub
   command six times on GPU 0: on the idle card; while a second process (`residue verify max`, started by the
   check, which waits for its `FILLED` line) holds the card; with a UUID no card has; with a card index in place
   of a UUID; under `timeout --foreground -s KILL 5`, with the card read after a further `sleep 3`; on the idle
-  card again. It checks each case's exit status and whole last line, the holder's pid in the refusal, the
-  holder's exit status and control, and the card's readings after the holder, after the kill and at the end; it
-  ends with `check: ok` when every one of those was as expected and with `check: failed` otherwise.
-- **Commit:** `5d7b469e` on this branch. By the author's account the files of that commit were on the host and
+  card again. It checks the exit status and whole last line of five of them and that the killed one printed
+  nothing, the holder's pid in the refusal, the holder's exit status and control, and the card's readings (every
+  row of the process list matched whole) after the holder, after the kill and at the end. It ends with
+  `check: ok` when every one of those was as expected, and with `check: failed` otherwise or when it could not
+  be set up.
+- **Commit:** `1fd200cd` on this branch. By the author's account the files of that commit were on the host and
   compared one by one against the commit, on the machine and card of the invocations above, with nothing else on
-  the card, and the check's exit status was 0.
+  the card, the command was invoked once as written, and its exit status was 0.
 
 | case | exit | result |
 |---|---|---|
-| idle card | 0 | `scrub: clean`, 45,104 MiB of 45,539 MiB covered, ECC count `0`, page retirement `[N/A]`, 13,308 ms |
+| idle card | 0 | `scrub: clean`, 45,104 MiB of 45,539 MiB covered, ECC count `0`, page retirement `[N/A]`, 12,539 ms |
 | a second process holds the card | 1 | `scrub: dirty: before: compute processes on the card:` and the holder's pid |
-| a UUID no card has | 1 | `scrub: dirty: before: nvidia-smi could not look the card up`, the reason whenever the lookup of the UUID fails |
+| a UUID no card has | 1 | `scrub: dirty: before: nvidia-smi could not look the card up`, the reason for any failed lookup of the UUID at the first idle check |
 | a card index | 1 | `scrub: dirty: usage: native_gpu_scrub.sh <card UUID>` |
 | killed after 5 s | 137 | 0 bytes of output; after the further 3 s the card read 0 MiB in use and no compute process |
-| idle card again | 0 | `scrub: clean`, 45,104 MiB of 45,539 MiB covered, 12,485 ms |
+| idle card again | 0 | `scrub: clean`, 45,104 MiB of 45,539 MiB covered, 12,692 ms |
 
 - **The command refused a card in use, an unknown UUID and a card index, and the card read idle 3 s after the
   command was killed.** One invocation each, on one card. The killed command had written nothing, so its output
   does not show where it was at the kill, nor whether the probe had already asked for its death signal. The
   holder exited 0 and its report has every word matching its mark. These are single readings and no bound on how
   soon the card is free.
-- **With stand-ins for the tools:** `cargo xtask test rvisor-warden-gpuio native_gpu` at the same commit on the
-  same machine: 3 passed, exit 0 (raw output below). One of the three,
+- **With stand-ins for the tools:** by the author's account `cargo xtask test rvisor-warden-gpuio native_gpu` at
+  the same commit on the same machine: 3 passed, exit 0 (raw output below). One of the three,
   `native_gpu_scrub_says_clean_only_for_the_answers_it_names`, runs the script against stand-ins for
   `nvidia-smi`, the compiler and the probe, the first and the last of which check how they are called: 7 sets
-  of answers that have to end clean with the whole last line as expected, and 33 that have to end dirty with
-  the expected start of the reason, among them a
-  failed process listing, a process on the card, a process row in another form, 65 MiB in use before, 65 MiB in
-  use after, a probe that fails, a report with a line missing, doubled, added or cut short, a word left, a
-  pattern not read back, less read back than set, an ECC count of 1, a pending retirement and health rows in
-  other forms.
+  of answers that have to end clean with the whole last line as expected, and 37 that have to end dirty with
+  the expected start of the reason, among them a failed process listing, a process on the card, a process row
+  in another form, 65 MiB in use before, 65 MiB in use after, a probe that fails, a report with a line missing,
+  doubled, added or cut short, a word left, a pattern not read back, less read back than set, sizes that
+  contradict each other, an ECC count of 1, a pending retirement and health rows in other forms.
 - **Not run:** on a card, a scrub that fails its read-back or its pattern control, an ECC error, a pending
   retirement, a process that takes the card between the two idle checks, and a script that dies before the probe
-  has asked for its death signal (that case was neither arranged nor seen). Neither on a card nor with the
-  stand-ins: a report that could not be written, the worker's own timeout, a MIG slice, two cards. This card
-  answers `[N/A]` for pending page retirement; whether another query reports memory it is about to repair was
-  not looked at.
+  has asked for its death signal (the author neither arranged nor identified that case). Neither on a card nor
+  with the stand-ins: a report that could not be written, an answer with bytes or blank lines that bash drops,
+  inherited shell options, the worker's own timeout and its handling of the output, a MIG slice, two cards. This
+  card answers `[N/A]` for pending page retirement; whether another query reports memory it is about to repair
+  was not looked at.
 
 <details>
 <summary>Raw output of the two invocations, by the author's account verbatim except that absolute paths are replaced by `<cuda>`, `<tools>` and `<tmp>`; the last line of each is the invoking shell's echo of the script's exit status (click to expand)</summary>
@@ -12218,25 +12223,29 @@ script exit=0
 <summary>Raw output of the check of the scrub command, by the author's account verbatim except that the card's UUID is replaced by `GPU-<uuid>` (click to expand)</summary>
 
 ```text
-2026-12-02T21:07:03Z
+2026-12-02T21:34:39Z
 NVIDIA L40S, 615.71.09, 0 MiB, 46068 MiB
 ######## idle card
-SCRUB total_mib=45539 free_before_mib=45105 covered_mib=45104 pieces=46 left_free_kib=1600 pattern_unset_pieces=0 init_ms=214 alloc_ms=10 pattern_ms=69 set_ms=69 read_ms=12399 total_ms=12760
+SCRUB total_mib=45539 free_before_mib=45105 covered_mib=45104 pieces=46 left_free_kib=1600 pattern_unset_pieces=0 init_ms=218 alloc_ms=10 pattern_ms=69 set_ms=69 read_ms=11644 total_ms=12010
 SCRUBBED mib=45104 words=5911871488 nonzero_words=0 marked_words=0 marked_4k=0 first_nonzero_offset=-1
-scrub: clean card=GPU-<uuid> covered_mib=45104 total_mib=45539 ecc_uncorrected=0 retirement_pending=[N/A] wall_ms=13308
+
+scrub: clean card=GPU-<uuid> covered_mib=45104 total_mib=45539 ecc_uncorrected=0 retirement_pending=[N/A] wall_ms=12539
 exit=0
 ######## a second process holds the card
-holder pid=1739810 filled=yes
-scrub: dirty: before: compute processes on the card: 1739810 
+holder pid=2207896 filled=yes
+
+scrub: dirty: before: compute processes on the card: 2207896 
 exit=1
 FILLED mib=44544
 VERIFY mib=44544 words=5838471168 nonzero_words=5838471168 marked_words=5838471168 marked_4k=11403264 first_nonzero_offset=0
 holder exit=0
 card: 0 MiB in use, 0 compute processes
 ######## a UUID no card has
+
 scrub: dirty: before: nvidia-smi could not look the card up
 exit=1
 ######## a card index instead of a UUID
+
 scrub: dirty: usage: native_gpu_scrub.sh <card UUID>
 exit=1
 ######## the command is killed 5 s after its start
@@ -12244,12 +12253,13 @@ exit=137, bytes the killed command had printed: 0
 3 s after the kill:
 card: 0 MiB in use, 0 compute processes
 ######## idle card again
-SCRUB total_mib=45539 free_before_mib=45105 covered_mib=45104 pieces=46 left_free_kib=1600 pattern_unset_pieces=0 init_ms=196 alloc_ms=10 pattern_ms=69 set_ms=68 read_ms=11692 total_ms=12035
+SCRUB total_mib=45539 free_before_mib=45105 covered_mib=45104 pieces=46 left_free_kib=1600 pattern_unset_pieces=0 init_ms=198 alloc_ms=10 pattern_ms=69 set_ms=69 read_ms=11857 total_ms=12202
 SCRUBBED mib=45104 words=5911871488 nonzero_words=0 marked_words=0 marked_4k=0 first_nonzero_offset=-1
-scrub: clean card=GPU-<uuid> covered_mib=45104 total_mib=45539 ecc_uncorrected=0 retirement_pending=[N/A] wall_ms=12485
+
+scrub: clean card=GPU-<uuid> covered_mib=45104 total_mib=45539 ecc_uncorrected=0 retirement_pending=[N/A] wall_ms=12692
 exit=0
 card: 0 MiB in use, 0 compute processes
-2026-12-02T21:07:53Z
+2026-12-02T21:35:29Z
 check: ok
 ```
 
@@ -12259,11 +12269,11 @@ check: ok
 <summary>Raw output of `cargo xtask test rvisor-warden-gpuio native_gpu` between two `date` lines, by the author's account verbatim except that the tree's absolute path is replaced by `<tree>`; the line before the closing timestamp is the invoking shell's echo of the exit status (click to expand)</summary>
 
 ```text
-2026-12-02T21:01:21Z
-    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.05s
+2026-12-02T21:22:04Z
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.04s
      Running `target/debug/xtask test rvisor-warden-gpuio native_gpu`
    Compiling rvisor-warden-gpuio v0.1.0 (<tree>/crates/rvisor-warden-gpuio)
-    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.36s
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.37s
      Running unittests src/lib.rs (target/debug/build/rvisor-warden-gpuio/af98ff03bebd0313/out/rvisor_warden_gpuio-af98ff03bebd0313)
 
 running 0 tests
@@ -12307,7 +12317,7 @@ test native_gpu_probe_script_parses ... ok
 test native_gpu_probe_self_test_passes ... ok
 test native_gpu_scrub_says_clean_only_for_the_answers_it_names ... ok
 
-test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.00s
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.86s
 
      Running tests/nv_interpose.rs (target/debug/build/rvisor-warden-gpuio/d23d2e1f57f0229c/out/nv_interpose-d23d2e1f57f0229c)
 
@@ -12322,7 +12332,7 @@ running 0 tests
 test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
 
 test exit=0
-2026-12-02T21:01:22Z
+2026-12-02T21:22:06Z
 ```
 
 </details>
