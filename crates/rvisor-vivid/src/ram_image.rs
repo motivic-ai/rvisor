@@ -6,7 +6,7 @@
 use core::fmt;
 use std::fs::File;
 use std::os::fd::BorrowedFd;
-use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard};
+use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, Weak};
 
 use rvisor_kernel_platform::{GuestRam, MissingWatch};
 
@@ -137,7 +137,8 @@ fn validate_piece_file(file: BorrowedFd<'_>, file_offset: u64, len: u64) -> Resu
 
 struct RamImageInner {
     layout: Vec<(GuestAddress, u64)>,
-    rams: Vec<Arc<GuestRam>>,
+    // Weak, so that a clone kept past the machine does not keep its RAM mapped.
+    rams: Vec<Weak<GuestRam>>,
     ram_bytes: u64,
     page_size: u64,
     missing: Vec<(u64, u64)>,
@@ -165,6 +166,14 @@ impl RamImageInner {
         *self.phase.write().unwrap_or_else(PoisonError::into_inner) = phase;
     }
 
+    /// The memory of a region, which is gone once the machine is.
+    fn ram(&self, region_index: usize) -> Result<Arc<GuestRam>, Error> {
+        self.rams
+            .get(region_index)
+            .and_then(Weak::upgrade)
+            .ok_or(Error::RamImageClosed)
+    }
+
     fn is_covered_by_missing(&self, start: u64, end: u64) -> bool {
         if start >= end {
             return true;
@@ -186,6 +195,8 @@ impl RamImageInner {
 /// when `prepare` fails or panics, while `restore_partial` sets up the watches, when
 /// `restore_partial` fails later, and from the moment the machine is torn down. A clone on
 /// another thread sees the same phase: a call in flight completes before the phase changes.
+/// A clone does not keep guest RAM: the memory is unmapped with the machine, whatever clones
+/// remain.
 #[derive(Clone)]
 pub struct RamImage {
     inner: Arc<RamImageInner>,
@@ -225,7 +236,10 @@ impl RamImage {
             .map(|(base, ram)| (*base, ram.len()))
             .collect();
         let ram_bytes = total_region_bytes(&layout)?;
-        let rams: Vec<Arc<GuestRam>> = region_rams.iter().map(|(_, ram)| Arc::clone(ram)).collect();
+        let rams = region_rams
+            .iter()
+            .map(|(_, ram)| Arc::downgrade(ram))
+            .collect();
         Ok(Self {
             inner: Arc::new(RamImageInner {
                 layout,
@@ -313,15 +327,7 @@ impl RamImage {
         let ranges = translate_image_range(&self.inner.layout, image_offset, len)?;
         let mut consumed = 0u64;
         for range in ranges {
-            let ram =
-                self.inner
-                    .rams
-                    .get(range.region_index)
-                    .ok_or(Error::RamPieceOutOfBounds {
-                        image_offset,
-                        len,
-                        ram_bytes: self.inner.ram_bytes,
-                    })?;
+            let ram = self.inner.ram(range.region_index)?;
             ram.map_piece(range.region_offset, file, file_offset + consumed, range.len)
                 .map_err(Error::Platform)?;
             consumed += range.len;
@@ -399,15 +405,7 @@ impl RamImage {
                         len,
                         ram_bytes: self.inner.ram_bytes,
                     })?;
-            let ram =
-                self.inner
-                    .rams
-                    .get(range.region_index)
-                    .ok_or(Error::RamPieceOutOfBounds {
-                        image_offset,
-                        len,
-                        ram_bytes: self.inner.ram_bytes,
-                    })?;
+            let ram = self.inner.ram(range.region_index)?;
             if missing_only {
                 ram.fill(range.region_offset, slice)
                     .map_err(Error::Platform)?;
@@ -1300,8 +1298,13 @@ mod tests {
         let file = make_sparse_file(&tmp, "piece.bin", ps);
         let new_handle = || {
             let ram = Arc::new(GuestRam::reserve(8 * ps).expect("reserve"));
-            RamImage::new(&[(GuestAddress(0), ram)], ps, vec![(2 * ps, 4 * ps)])
-                .expect("RamImage::new")
+            let handle = RamImage::new(
+                &[(GuestAddress(0), Arc::clone(&ram))],
+                ps,
+                vec![(2 * ps, 4 * ps)],
+            )
+            .expect("RamImage::new");
+            (ram, handle)
         };
         let assert_closed = |handle: &RamImage| {
             for off in [0, 2 * ps] {
@@ -1313,7 +1316,7 @@ mod tests {
             }
         };
 
-        let handle = new_handle();
+        let (ram, handle) = new_handle();
         let mut owner = WatchedImage::new(handle.clone());
         handle.fill(1, &[7]).expect("fill inside prepare");
         owner
@@ -1331,8 +1334,9 @@ mod tests {
         );
         drop(owner);
         assert_closed(&handle);
+        drop(ram);
 
-        let handle = new_handle();
+        let (_ram, handle) = new_handle();
         let mut owner = WatchedImage::new(handle.clone());
         assert_eq!(
             owner.watch(|| Err(Error::RamPieceEmpty)),
@@ -1342,8 +1346,65 @@ mod tests {
         drop(owner);
         assert_closed(&handle);
 
-        let handle = new_handle();
+        let (_ram, handle) = new_handle();
         drop(WatchedImage::new(handle.clone()));
         assert_closed(&handle);
+
+        // The handle does not keep the memory: with the memory gone a handle that was never
+        // closed places nothing either.
+        let (ram, handle) = new_handle();
+        drop(ram);
+        assert_closed(&handle);
+    }
+
+    /// The owner closes the handle before its watches end: what a resolver holds is dropped as
+    /// its watch ends, and a call made from there already finds the handle closed.
+    #[test]
+    fn the_owner_closes_the_handle_before_its_watches_end() {
+        use std::sync::Mutex;
+
+        use rvisor_kernel_core::PlatformError;
+        use rvisor_kernel_platform::dirty_page_bytes;
+
+        type Seen = Arc<Mutex<Option<Result<(), Error>>>>;
+        struct FillOnDrop(RamImage, u64, Seen);
+        impl Drop for FillOnDrop {
+            fn drop(&mut self) {
+                let page = vec![0x44u8; self.1 as usize];
+                *self.2.lock().expect("seen lock") = Some(self.0.fill(2 * self.1, &page));
+            }
+        }
+
+        let ps = dirty_page_bytes();
+        let ram = Arc::new(GuestRam::reserve(8 * ps).expect("reserve"));
+        let handle = RamImage::new(
+            &[(GuestAddress(0), Arc::clone(&ram))],
+            ps,
+            vec![(2 * ps, 4 * ps)],
+        )
+        .expect("RamImage::new");
+        let seen: Seen = Arc::new(Mutex::new(None));
+        let held = FillOnDrop(handle.clone(), ps, Arc::clone(&seen));
+        let mut owner = WatchedImage::new(handle);
+        let watched = owner.watch(|| {
+            let watch = ram
+                .watch_missing(&[(2 * ps, 2 * ps)], move |_, _| {
+                    let _held = &held;
+                    Ok(())
+                })
+                .map_err(Error::Platform)?;
+            Ok(vec![watch])
+        });
+        if watched == Err(Error::Platform(PlatformError::Unsupported)) {
+            eprintln!("skipping: userfaultfd unsupported");
+            return;
+        }
+        watched.expect("watch");
+        assert_eq!(*seen.lock().expect("seen lock"), None);
+        drop(owner);
+        assert_eq!(
+            *seen.lock().expect("seen lock"),
+            Some(Err(Error::RamImageClosed))
+        );
     }
 }

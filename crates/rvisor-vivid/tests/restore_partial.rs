@@ -1301,6 +1301,16 @@ fn assert_closed(handle: &RamImage, file: &File, what: &str) {
     );
 }
 
+/// How many of this process's mappings are of `file`.
+fn mappings_of(file: &Path) -> usize {
+    let file = file.to_str().expect("path");
+    fs::read_to_string("/proc/self/maps")
+        .expect("read /proc/self/maps")
+        .lines()
+        .filter(|line| line.ends_with(file))
+        .count()
+}
+
 /// Restores with one missing range: `prepare` maps the rest of the image, leaves a clone of the
 /// handle in `kept`, and the resolver fills the faulting page from the image.
 fn restore_all_but_one_range(
@@ -1329,9 +1339,9 @@ fn restore_all_but_one_range(
     })
 }
 
-/// A clone of the handle kept past the machine places nothing: after a prepared machine is
-/// dropped, and after a started one has run, been stopped and dropped. Guest RAM is gone by
-/// then, so the refusal is what can be checked.
+/// A clone of the handle kept past the machine places nothing and keeps none of guest RAM
+/// mapped: after a prepared machine is dropped, and after a started one has run, been stopped
+/// and dropped.
 #[test]
 fn restore_partial_handle_kept_past_the_machine_is_closed() {
     if !require_kvm() {
@@ -1362,6 +1372,7 @@ fn restore_partial_handle_kept_past_the_machine_is_closed() {
                 len: ps,
             })
         );
+        assert!(mappings_of(&img_path) > 0, "the image is not mapped");
 
         if started {
             let mut machine = StopOnDrop(prepared.start().expect("start"));
@@ -1375,6 +1386,11 @@ fn restore_partial_handle_kept_past_the_machine_is_closed() {
             drop(prepared);
         }
         assert_closed(&handle, &img, if started { "stopped" } else { "prepared" });
+        assert_eq!(
+            mappings_of(&img_path),
+            0,
+            "a kept handle keeps guest RAM mapped"
+        );
     }
 }
 
