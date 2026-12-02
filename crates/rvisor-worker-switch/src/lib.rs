@@ -42,8 +42,8 @@ pub use dns::{
     DNS_TYPE_HTTPS, DNS_TYPE_OPT, DNS_TYPE_SVCB, DnsError, DnsMessage, DnsProxy, DnsProxyOutcome,
     DnsQuestion, DnsRecord, EDNS0_UDP_PAYLOAD_SIZE, InMemoryAliasDirectory, MockUpstreamResolver,
     RCODE_FORMERR, RCODE_NOERROR, RCODE_NXDOMAIN, RCODE_REFUSED, RCODE_SERVFAIL, SVC_PARAM_KEY_ECH,
-    SystemUpstreamResolver, TcpDnsTable, UdpUpstreamResolver, UpstreamResolver, build_dns_query,
-    build_svcb_rdata, build_udp_dns_reply, encode_dns_name, parse_resolv_conf,
+    SystemUpstreamResolver, TcpDnsOutcome, TcpDnsTable, UdpUpstreamResolver, UpstreamResolver,
+    build_dns_query, build_svcb_rdata, build_udp_dns_reply, encode_dns_name, parse_resolv_conf,
     strip_ech_from_svcb_rdata, svcb_rdata_has_ech,
 };
 pub use gso::{
@@ -52,7 +52,7 @@ pub use gso::{
 };
 pub use location::{
     InMemoryLocationDirectory, LocationCache, LocationEntry, LocationLookup, MAX_MESH_MEMBERSHIPS,
-    MESH_ID_BIT, MeshSet, MeshSetError,
+    MESH_ID_BIT, MeshMemberships, MeshNames, MeshSet, MeshSetError,
 };
 pub use nic::{
     DEFAULT_RING_CAPACITY, InMemoryNicPort, MAX_NIC_PAYLOAD_LEN, MIN_NIC_PROTOCOL_VERSION,

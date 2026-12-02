@@ -1247,6 +1247,7 @@ impl MockHoldApi {
                                     r#"{{
                                         "routable": true,
                                         "hostname": "{}",
+                                        "directory_epoch": "0123456789abcdef",
                                         "directory_version": {ver},
                                         "tenant_id": {},
                                         "domain_kind": "custom",
@@ -1298,7 +1299,9 @@ impl MockHoldApi {
                                 } else {
                                     1u64
                                 };
-                                let body = format!(r#"{{"directory_version":{ver}}}"#);
+                                let body = format!(
+                                    r#"{{"directory_epoch":"0123456789abcdef","directory_version":{ver}}}"#
+                                );
                                 let resp = Response::builder()
                                     .status(StatusCode::ACCEPTED)
                                     .header("content-type", "application/json")
@@ -1339,7 +1342,9 @@ impl MockHoldApi {
                                         }
                                     }
                                 };
-                                let body = format!(r#"{{"directory_version":{ver}}}"#);
+                                let body = format!(
+                                    r#"{{"directory_epoch":"0123456789abcdef","directory_version":{ver}}}"#
+                                );
                                 let resp = Response::builder()
                                     .status(StatusCode::OK)
                                     .header("content-type", "application/json")
