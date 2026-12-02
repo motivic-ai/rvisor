@@ -3268,3 +3268,76 @@ fn futex_wake_op_ops_cmps_sign_ext_buckets_and_errors() {
 
     let _ = tasks.exit_task(root.owner, 0, &main_thread);
 }
+
+/// A waker that spins on `FUTEX_WAKE` until it has woken one waiter meets the
+/// waiter between queueing itself and going to sleep. A wake that is counted
+/// and then lost ends the round at the deadline, where the wait still reports
+/// the wake, so the test times each round.
+#[test]
+fn stress_futex_wake_is_not_lost_against_a_waiter_going_to_sleep() {
+    const ROUNDS: usize = 10_000;
+    const DEADLINE: Duration = Duration::from_secs(20);
+    let _host = common::test_host();
+    let domain = QuiescenceDomain::new();
+    let main_thread = domain.register();
+    let tasks = Arc::new(TaskTables::new(Arc::clone(&domain)).unwrap());
+    let mem = Arc::new(MockFutexMem::new());
+    let address_space = Handle::<AddressSpace>::from_raw_parts(10, 1);
+    let init = tasks
+        .spawn_init_process(
+            &main_thread,
+            TaskHandleSet {
+                address_space,
+                ..TaskHandleSet::default()
+            },
+        )
+        .unwrap();
+    let mut owner = init.owner;
+    let uaddr = 0x4000_1000u64;
+    let key = FutexKey::Private {
+        address_space,
+        uaddr,
+    };
+    mem.write_u32(uaddr, 42);
+
+    let t_tasks = Arc::clone(&tasks);
+    let t_domain = Arc::clone(&domain);
+    let t_mem = Arc::clone(&mem);
+    let waiter = thread::spawn(move || {
+        let mut reg = t_domain.register();
+        for round in 0..ROUNDS {
+            let began = Instant::now();
+            let deadline = t_tasks
+                .clock_rebase()
+                .deadline_after(ClockId::Monotonic, DEADLINE.as_nanos() as u64);
+            let res = t_tasks.futex_table().futex_wait(
+                &t_tasks,
+                &mut owner,
+                key,
+                42,
+                Some(deadline),
+                t_mem.as_ref(),
+                &mut reg,
+            );
+            assert_eq!(res, Ok(()), "round {round}");
+            assert!(began.elapsed() < DEADLINE, "round {round}: wake-up lost");
+        }
+        let _ = t_tasks.exit_task(owner, 0, &reg);
+    });
+
+    let mut woken = 0;
+    let mut spins = 0u32;
+    while woken < ROUNDS && !waiter.is_finished() {
+        if tasks.futex_table().futex_wake(&tasks, key, 1) == Ok(1) {
+            woken += 1;
+            continue;
+        }
+        spins += 1;
+        if spins.is_multiple_of(256) {
+            thread::yield_now();
+        }
+        core::hint::spin_loop();
+    }
+    waiter.join().unwrap();
+    assert_eq!(woken, ROUNDS, "a wait returned without a wake");
+}
