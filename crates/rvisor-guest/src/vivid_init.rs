@@ -1,14 +1,14 @@
 //! PID 1 for a Vivid guest booted from a disk or an external initramfs.
 
 use std::ffi::CString;
-use std::fs::{self, File};
-use std::io::{self, Write};
-use std::os::fd::AsFd;
+use std::fs;
+use std::io;
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::path::Path;
 use std::thread;
 use std::time::Duration;
 
-use rustix::fs::{FileType, Mode, OFlags, fstat, makedev, open};
+use rustix::fs::{FileType, Mode, OFlags, fcntl_getfl, fcntl_setfl, fstat, makedev, open};
 use rustix::io::Errno;
 use rustix::mount::{MountFlags, mount, mount_move};
 use rustix::process::{WaitOptions, chroot, wait};
@@ -26,7 +26,7 @@ struct Boot<'a> {
 
 /// The kernel's own rule for its command line: a space inside double quotes does not end a
 /// word, and the quotes around a word or its value are not part of it.
-fn words(cmdline: &str) -> impl Iterator<Item = (&str, &str)> {
+fn words(cmdline: &str) -> impl Iterator<Item = (&str, Option<&str>)> {
     let mut quoted = false;
     cmdline
         .strip_suffix('\n')
@@ -49,9 +49,9 @@ fn words(cmdline: &str) -> impl Iterator<Item = (&str, &str)> {
             match equals {
                 Some((i, _)) => {
                     let value = &word[i + 1..];
-                    (&word[..i], value.strip_prefix('"').unwrap_or(value))
+                    (&word[..i], Some(value.strip_prefix('"').unwrap_or(value)))
                 }
-                None => (word, ""),
+                None => (word, None),
             }
         })
 }
@@ -65,7 +65,9 @@ fn parse(cmdline: &str) -> Result<Boot<'_>, String> {
         overlay_opts: "",
         agent: "/dev/hvc1",
     };
-    for (key, value) in words(cmdline) {
+    // As in the kernel, what follows a bare `--` belongs to init and is not an option.
+    for (key, value) in words(cmdline).take_while(|&word| word != ("--", None)) {
+        let value = value.unwrap_or("");
         match key {
             "rvisor.lower" | "rvisor.upper" | "rvisor.agent" if value.is_empty() => {
                 return Err(format!("{key} needs a device"));
@@ -74,7 +76,17 @@ fn parse(cmdline: &str) -> Result<Boot<'_>, String> {
             "rvisor.upper" => upper = Some(value),
             "rvisor.agent" => boot.agent = value,
             "rvisor.lower_opts" => boot.lower_opts = value,
-            "rvisor.overlay_opts" => boot.overlay_opts = value,
+            "rvisor.overlay_opts" => {
+                let chooses = |option: &&str| {
+                    let key = option.split('=').next().unwrap_or(option);
+                    ["lowerdir", "upperdir", "workdir", "datadir"]
+                        .contains(&key.trim_end_matches('+'))
+                };
+                if let Some(option) = value.split(',').find(chooses) {
+                    return Err(format!("{key}: {option}: init chooses the directories"));
+                }
+                boot.overlay_opts = value;
+            }
             _ => {}
         }
     }
@@ -245,25 +257,36 @@ fn is_console(fd: impl AsFd) -> bool {
     })
 }
 
-fn open_console(path: &Path) -> Option<File> {
+fn open_console(path: &Path) -> Option<OwnedFd> {
     let fd = open(
         path,
         OFlags::WRONLY | OFlags::NONBLOCK | OFlags::NOCTTY | OFlags::CLOEXEC,
         Mode::empty(),
     )
     .ok()?;
-    is_console(&fd).then(|| File::from(fd))
+    is_console(&fd).then_some(fd)
+}
+
+// PID 1 must reach the power-off, so neither write may wait.
+fn report(stderr: BorrowedFd<'_>, console: &Path, line: &str) {
+    let logged = fcntl_getfl(stderr)
+        .and_then(|flags| fcntl_setfl(stderr, flags | OFlags::NONBLOCK))
+        .and_then(|()| rustix::io::write(stderr, line.as_bytes()))
+        .is_ok_and(|written| written == line.len());
+    if !(logged && is_console(stderr))
+        && let Some(console) = open_console(console)
+    {
+        let _ = rustix::io::write(&console, line.as_bytes());
+    }
 }
 
 fn power_off(error: Option<&str>) -> ! {
     if let Some(error) = error {
-        let line = format!("rvisor-init: {error}");
-        let logged = writeln!(io::stderr(), "{line}").is_ok();
-        if !(logged && is_console(io::stderr()))
-            && let Some(mut console) = open_console(Path::new("/dev/console"))
-        {
-            let _ = writeln!(console, "{line}");
-        }
+        report(
+            io::stderr().as_fd(),
+            Path::new("/dev/console"),
+            &format!("rvisor-init: {error}\n"),
+        );
     }
     rustix::fs::sync();
     let _ = reboot(RebootCommand::PowerOff);
@@ -364,7 +387,7 @@ mod tests {
     fn cmdline_equals_at_the_start_is_part_of_the_key() {
         assert_eq!(
             words("=a=b\x0b=x").collect::<Vec<_>>(),
-            [("=a", "b"), ("=x", "")]
+            [("=a", Some("b")), ("=x", None)]
         );
     }
 
@@ -374,6 +397,36 @@ mod tests {
             parse("rvisor.agent=\"/dev/a b \n").unwrap().agent,
             "/dev/a b "
         );
+    }
+
+    #[test]
+    fn cmdline_stops_at_the_bare_separator() {
+        for words in [
+            "rvisor.agent=/dev/a -- rvisor.agent=/dev/b rvisor.lower=/dev/c",
+            "rvisor.agent=/dev/a \"--\" rvisor.agent=/dev/b",
+        ] {
+            let boot = parse(words).unwrap();
+            assert_eq!((boot.agent, boot.disks), ("/dev/a", None), "{words}");
+        }
+        for words in ["--= rvisor.agent=/dev/b", "--x rvisor.agent=/dev/b"] {
+            assert_eq!(parse(words).unwrap().agent, "/dev/b", "{words}");
+        }
+    }
+
+    #[test]
+    fn cmdline_overlay_options_cannot_choose_a_directory() {
+        for option in [
+            "upperdir=/upper/alias",
+            "index=off,workdir=/x",
+            "lowerdir+=/x",
+            "datadir+=/x",
+            "lowerdir",
+        ] {
+            let error = parse(&format!("rvisor.overlay_opts={option}")).unwrap_err();
+            assert!(error.ends_with(": init chooses the directories"), "{error}");
+        }
+        let boot = parse("rvisor.overlay_opts=index=off,xino=off").unwrap();
+        assert_eq!(boot.overlay_opts, "index=off,xino=off");
     }
 
     #[test]
@@ -427,5 +480,29 @@ mod tests {
             writer.join().unwrap();
             assert_eq!(result, Ok(true));
         });
+    }
+
+    #[test]
+    fn report_does_not_wait_for_a_full_stderr() {
+        let tmp = TempDir::new("report");
+        let not_a_console = tmp.0.join("console");
+        fs::write(&not_a_console, "").unwrap();
+        let (mut reader, writer) = io::pipe().unwrap();
+        let blocking = fcntl_getfl(&writer).unwrap();
+        fcntl_setfl(&writer, blocking | OFlags::NONBLOCK).unwrap();
+        while rustix::io::write(&writer, &[0; 4096]).is_ok() {}
+        fcntl_setfl(&writer, blocking).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                report(writer.as_fd(), &not_a_console, "rvisor-init: late\n");
+                tx.send(()).unwrap();
+            });
+            let result = rx.recv_timeout(Duration::from_secs(2));
+            // Make room, so that a write that did wait ends before the scope joins it.
+            let _ = io::Read::read(&mut reader, &mut [0; 4096]);
+            assert_eq!(result, Ok(()));
+        });
+        assert_eq!(fs::read(&not_a_console).unwrap(), b"");
     }
 }

@@ -298,9 +298,9 @@ fn pid_one_mounts_its_root_and_reaps_orphans() {
 
 #[test]
 fn pid_one_serves_with_kernel_supplied_arguments() {
-    let Some((_tmp, mut machine, socket)) =
-        boot("init=/sbin/rvisor-vivid-agent rvisor.agent=/dev/hvc1 -- maintenance")
-    else {
+    let Some((_tmp, mut machine, socket)) = boot(
+        "init=/sbin/rvisor-vivid-agent rvisor.agent=/dev/hvc1 -- maintenance rvisor.agent=/dev/missing",
+    ) else {
         return;
     };
     let mut client = hello(&machine, socket);
