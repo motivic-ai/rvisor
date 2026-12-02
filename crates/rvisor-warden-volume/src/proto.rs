@@ -10,10 +10,10 @@ use rvisor_protocol::{BlobId, JobId, LeaderTerm, PlacementEpoch, TenantId, WireE
 pub const VOLUME_FRAME_MAGIC: [u8; 4] = *b"RVVM";
 
 /// Current volume wire protocol version.
-pub const VOLUME_PROTO_VERSION: u16 = 3;
+pub const VOLUME_PROTO_VERSION: u16 = 4;
 
 /// Oldest volume wire protocol version accepted by this build.
-pub const MIN_VOLUME_PROTO_VERSION: u16 = 3;
+pub const MIN_VOLUME_PROTO_VERSION: u16 = 4;
 
 /// Maximum permitted wire frame payload size (16 MiB).
 pub const MAX_VOLUME_FRAME_LEN: u32 = 16 * 1024 * 1024;
@@ -360,9 +360,15 @@ pub struct ExtentDelta {
     pub backing: ExtentBacking,
 }
 
+pub(crate) fn valid_symlink_target(target: &[u8]) -> bool {
+    (1..=4095).contains(&target.len()) && !target.contains(&0)
+}
+
 /// POSIX-like inode attributes returned by namespace operations.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct InodeAttr {
+    /// Raw pathname bytes, present only for symlinks.
+    pub symlink_target: Option<Vec<u8>>,
     pub inode: InodeId,
     pub parent: InodeId,
     pub kind: FileKind,
@@ -373,6 +379,20 @@ pub struct InodeAttr {
     pub mtime_unix_ms: u64,
     pub atime_unix_ms: u64,
     pub nlink: u32,
+}
+
+impl InodeAttr {
+    pub(crate) fn checked_target(&self) -> Result<Option<&[u8]>, WireError> {
+        match (self.kind, self.symlink_target.as_deref()) {
+            (FileKind::Symlink, Some(target))
+                if target.len() as u64 == self.size && valid_symlink_target(target) =>
+            {
+                Ok(Some(target))
+            }
+            (FileKind::Regular | FileKind::Directory, None) => Ok(None),
+            _ => Err(WireError::InvalidField("invalid symlink target")),
+        }
+    }
 }
 
 /// Single directory entry returned by [`VolumeRequest::Readdir`].
@@ -401,6 +421,16 @@ pub enum DirBatchOp {
         parent: InodeId,
         inode: InodeId,
         name: String,
+        mode: u32,
+        uid: u32,
+        gid: u32,
+        mtime_unix_ms: u64,
+    },
+    Symlink {
+        parent: InodeId,
+        inode: InodeId,
+        name: String,
+        target: Vec<u8>,
         mode: u32,
         uid: u32,
         gid: u32,
@@ -524,6 +554,14 @@ pub enum VolumeRequest {
     Mkdir {
         parent: InodeId,
         name: String,
+        mode: u32,
+        uid: u32,
+        gid: u32,
+    },
+    Symlink {
+        parent: InodeId,
+        name: String,
+        target: Vec<u8>,
         mode: u32,
         uid: u32,
         gid: u32,
@@ -1261,7 +1299,7 @@ fn decode_held_lease(r: &mut BinReader<'_>) -> Result<HeldLease, WireError> {
     }
 }
 
-pub(crate) fn encode_inode_attr(w: &mut BinWriter, attr: &InodeAttr) {
+pub(crate) fn encode_inode_attr(w: &mut BinWriter, attr: &InodeAttr) -> Result<(), WireError> {
     w.put_u64(attr.inode);
     w.put_u64(attr.parent);
     w.put_u8(attr.kind as u8);
@@ -1272,10 +1310,15 @@ pub(crate) fn encode_inode_attr(w: &mut BinWriter, attr: &InodeAttr) {
     w.put_u64(attr.mtime_unix_ms);
     w.put_u64(attr.atime_unix_ms);
     w.put_u32(attr.nlink);
+    if let Some(target) = attr.checked_target()? {
+        w.buf.extend_from_slice(target);
+    }
+    Ok(())
 }
 
 pub(crate) fn decode_inode_attr(r: &mut BinReader<'_>) -> Result<InodeAttr, WireError> {
-    Ok(InodeAttr {
+    let mut attr = InodeAttr {
+        symlink_target: None,
         inode: r.get_u64()?,
         parent: r.get_u64()?,
         kind: FileKind::from_u8(r.get_u8()?)?,
@@ -1286,7 +1329,18 @@ pub(crate) fn decode_inode_attr(r: &mut BinReader<'_>) -> Result<InodeAttr, Wire
         mtime_unix_ms: r.get_u64()?,
         atime_unix_ms: r.get_u64()?,
         nlink: r.get_u32()?,
-    })
+    };
+    if attr.kind == FileKind::Symlink {
+        if !(1..=4095).contains(&attr.size) {
+            return Err(WireError::InvalidField("invalid symlink size"));
+        }
+        let target = r.take(attr.size as usize)?;
+        if !valid_symlink_target(target) {
+            return Err(WireError::InvalidField("invalid symlink target"));
+        }
+        attr.symlink_target = Some(target.to_vec());
+    }
+    Ok(attr)
 }
 
 pub(crate) fn encode_byte_range_lock(w: &mut BinWriter, lock: &ByteRangeLock) {
@@ -1303,6 +1357,20 @@ pub(crate) fn decode_byte_range_lock(r: &mut BinReader<'_>) -> Result<ByteRangeL
         start: r.get_u64()?,
         len: r.get_u64()?,
     })
+}
+
+/// Account for the pager relay's 120 KiB complete-frame limit, including RVVM's
+/// header, session and sequence, request tag, directory, epoch and operation count.
+pub(crate) fn dir_batch_prefix_for_relay(ops: &[DirBatchOp]) -> Result<usize, WireError> {
+    const OP_BUDGET: usize = 120 * 1024 - VolumeFrameHeader::WIRE_LEN - (8 + 8 + 2 + 8 + 8 + 4);
+    let mut w = BinWriter::new();
+    for (index, op) in ops.iter().enumerate() {
+        encode_dir_batch_op(&mut w, op)?;
+        if w.buf.len() > OP_BUDGET {
+            return Ok(index.max(1));
+        }
+    }
+    Ok(ops.len())
 }
 
 pub(crate) fn encode_dir_batch_op(w: &mut BinWriter, op: &DirBatchOp) -> Result<(), WireError> {
@@ -1345,6 +1413,27 @@ pub(crate) fn encode_dir_batch_op(w: &mut BinWriter, op: &DirBatchOp) -> Result<
             w.put_u64(*parent);
             w.put_u64(*inode);
             w.put_str(name)?;
+            w.put_u32(*mode);
+            w.put_u32(*uid);
+            w.put_u32(*gid);
+            w.put_u64(*mtime_unix_ms);
+        }
+        DirBatchOp::Symlink {
+            parent,
+            inode,
+            name,
+            target,
+            mode,
+            uid,
+            gid,
+            mtime_unix_ms,
+        } => {
+            w.put_u8(5);
+            w.put_u64(*parent);
+            w.put_u64(*inode);
+            w.put_str(name)?;
+            w.put_len(target.len())?;
+            w.buf.extend_from_slice(target);
             w.put_u32(*mode);
             w.put_u32(*uid);
             w.put_u32(*gid);
@@ -1410,6 +1499,19 @@ pub(crate) fn decode_dir_batch_op(r: &mut BinReader<'_>) -> Result<DirBatchOp, W
             parent: r.get_u64()?,
             inode: r.get_u64()?,
             name: r.get_string()?,
+            mode: r.get_u32()?,
+            uid: r.get_u32()?,
+            gid: r.get_u32()?,
+            mtime_unix_ms: r.get_u64()?,
+        }),
+        5 => Ok(DirBatchOp::Symlink {
+            parent: r.get_u64()?,
+            inode: r.get_u64()?,
+            name: r.get_string()?,
+            target: {
+                let len = r.get_len(1)?;
+                r.take(len)?.to_vec()
+            },
             mode: r.get_u32()?,
             uid: r.get_u32()?,
             gid: r.get_u32()?,
@@ -1579,6 +1681,23 @@ fn encode_request(w: &mut BinWriter, req: &VolumeRequest) -> Result<(), WireErro
             w.put_u16(9);
             w.put_u64(*parent);
             w.put_str(name)?;
+            w.put_u32(*mode);
+            w.put_u32(*uid);
+            w.put_u32(*gid);
+        }
+        VolumeRequest::Symlink {
+            parent,
+            name,
+            target,
+            mode,
+            uid,
+            gid,
+        } => {
+            w.put_u16(31);
+            w.put_u64(*parent);
+            w.put_str(name)?;
+            w.put_len(target.len())?;
+            w.buf.extend_from_slice(target);
             w.put_u32(*mode);
             w.put_u32(*uid);
             w.put_u32(*gid);
@@ -1788,6 +1907,17 @@ fn decode_request(r: &mut BinReader<'_>) -> Result<VolumeRequest, WireError> {
             uid: r.get_u32()?,
             gid: r.get_u32()?,
         }),
+        31 => Ok(VolumeRequest::Symlink {
+            parent: r.get_u64()?,
+            name: r.get_string()?,
+            target: {
+                let len = r.get_len(1)?;
+                r.take(len)?.to_vec()
+            },
+            mode: r.get_u32()?,
+            uid: r.get_u32()?,
+            gid: r.get_u32()?,
+        }),
         10 => Ok(VolumeRequest::Unlink {
             parent: r.get_u64()?,
             name: r.get_string()?,
@@ -1924,11 +2054,11 @@ fn encode_response(w: &mut BinWriter, resp: &VolumeResponse) -> Result<(), WireE
         }
         VolumeResponse::Attr { attr } => {
             w.put_u16(5);
-            encode_inode_attr(w, attr);
+            encode_inode_attr(w, attr)?;
         }
         VolumeResponse::Getattr { attr, extents } => {
             w.put_u16(6);
-            encode_inode_attr(w, attr);
+            encode_inode_attr(w, attr)?;
             w.put_len(extents.len())?;
             for e in extents {
                 encode_extent(w, e)?;

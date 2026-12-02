@@ -135,6 +135,8 @@ pub enum LocalMutationOutcome {
     /// Pending batch reached `max_batch_ops` or `max_batch_age` and must be flushed before
     /// recording another operation.
     NeedsFlush { root_dir: InodeId },
+    /// An existing directory lease does not establish whether this name predates the lease.
+    CheckName { epoch: DirLeaseEpoch },
     /// Reserved inode range is exhausted; caller must flush, release, and re-acquire lease.
     NeedsInodeReplenish {
         root_dir: InodeId,
@@ -503,6 +505,21 @@ impl DirLeaseManager {
         gid: u32,
         now_unix_ms: u64,
     ) -> LocalMutationOutcome {
+        self.try_create_non_directory(parent, name, mode, uid, gid, now_unix_ms, None, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn try_create_non_directory(
+        &self,
+        parent: InodeId,
+        name: &str,
+        mode: u32,
+        uid: u32,
+        gid: u32,
+        now_unix_ms: u64,
+        target: Option<&[u8]>,
+        absent_at_epoch: Option<DirLeaseEpoch>,
+    ) -> LocalMutationOutcome {
         if let Err(err) = validate_entry_name(name) {
             return LocalMutationOutcome::Err(err);
         }
@@ -531,25 +548,41 @@ impl DirLeaseManager {
             };
         }
 
-        if let Some(LocalDirEntry::Present(_)) =
-            entry.local_entries.get(&parent).and_then(|m| m.get(name))
+        match entry
+            .local_entries
+            .get(&parent)
+            .and_then(|entries| entries.get(name))
         {
-            return LocalMutationOutcome::Err(VolumeClientError::AlreadyExists(format!(
-                "{parent}/{name}"
-            )));
+            Some(LocalDirEntry::Present(_)) => {
+                return LocalMutationOutcome::Err(VolumeClientError::AlreadyExists(format!(
+                    "{parent}/{name}"
+                )));
+            }
+            None if target.is_some()
+                && !entry.complete_dirs.contains(&parent)
+                && absent_at_epoch != Some(entry.epoch) =>
+            {
+                return LocalMutationOutcome::CheckName { epoch: entry.epoch };
+            }
+            _ => {}
         }
 
         let ino = entry.next_ino;
         entry.next_ino += 1;
 
         let attr = InodeAttr {
+            symlink_target: target.map(<[u8]>::to_vec),
             inode: ino,
             parent,
-            kind: FileKind::Regular,
+            kind: if target.is_some() {
+                FileKind::Symlink
+            } else {
+                FileKind::Regular
+            },
             mode,
             uid,
             gid,
-            size: 0,
+            size: target.map_or(0, |t| t.len() as u64),
             mtime_unix_ms: now_unix_ms,
             atime_unix_ms: now_unix_ms,
             nlink: 1,
@@ -558,16 +591,29 @@ impl DirLeaseManager {
         if entry.pending_ops.is_empty() {
             entry.batch_started_at = Some(now);
         }
-        entry.pending_ops.push(DirBatchOp::CreateFile {
-            parent,
-            inode: ino,
-            name: name.to_owned(),
-            mode,
-            uid,
-            gid,
-            extents: Vec::new(),
-            size: 0,
-            mtime_unix_ms: now_unix_ms,
+        entry.pending_ops.push(if let Some(target) = target {
+            DirBatchOp::Symlink {
+                parent,
+                inode: ino,
+                name: name.to_owned(),
+                target: target.to_vec(),
+                mode,
+                uid,
+                gid,
+                mtime_unix_ms: now_unix_ms,
+            }
+        } else {
+            DirBatchOp::CreateFile {
+                parent,
+                inode: ino,
+                name: name.to_owned(),
+                mode,
+                uid,
+                gid,
+                extents: Vec::new(),
+                size: 0,
+                mtime_unix_ms: now_unix_ms,
+            }
         });
         entry
             .local_entries
@@ -637,6 +683,7 @@ impl DirLeaseManager {
         entry.next_ino += 1;
 
         let attr = InodeAttr {
+            symlink_target: None,
             inode: ino,
             parent,
             kind: FileKind::Directory,
@@ -925,7 +972,14 @@ impl DirLeaseManager {
     /// `flushing_roots` flag + `Condvar` (never holding a mutex across RPCs and never
     /// waiting on a second directory while flushing a first).
     pub fn begin_flush_batch(&self, dir_inode: InodeId) -> Option<DrainedDirBatch<'_>> {
-        let max_ops = self.config.effective_max_batch_ops();
+        self.begin_flush_batch_limited(dir_inode, self.config.effective_max_batch_ops())
+    }
+
+    pub(crate) fn begin_flush_batch_limited(
+        &self,
+        dir_inode: InodeId,
+        max_ops: usize,
+    ) -> Option<DrainedDirBatch<'_>> {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let root_dir = st
             .dir_to_root
@@ -974,7 +1028,7 @@ impl DirLeaseManager {
         st.in_flight_flush_ops.remove(&root_dir);
         for op in flushed_ops {
             match op {
-                DirBatchOp::CreateFile { inode, .. } => {
+                DirBatchOp::CreateFile { inode, .. } | DirBatchOp::Symlink { inode, .. } => {
                     st.unpublished_files.remove(inode);
                 }
                 DirBatchOp::Mkdir { inode, .. } => {
@@ -1111,6 +1165,7 @@ impl DirLeaseManager {
                         local_entries.entry(*parent).or_default().insert(
                             name.clone(),
                             LocalDirEntry::Present(InodeAttr {
+                                symlink_target: None,
                                 inode: *inode,
                                 parent: *parent,
                                 kind: FileKind::Regular,
@@ -1137,6 +1192,7 @@ impl DirLeaseManager {
                         local_entries.entry(*parent).or_default().insert(
                             name.clone(),
                             LocalDirEntry::Present(InodeAttr {
+                                symlink_target: None,
                                 inode: *inode,
                                 parent: *parent,
                                 kind: FileKind::Directory,
@@ -1153,6 +1209,34 @@ impl DirLeaseManager {
                         nested_set.insert(*inode);
                         complete_dirs.insert(*inode);
                         st.unpublished_dirs.insert(*inode);
+                    }
+                    DirBatchOp::Symlink {
+                        parent,
+                        inode,
+                        name,
+                        target,
+                        mode,
+                        uid,
+                        gid,
+                        mtime_unix_ms,
+                    } => {
+                        local_entries.entry(*parent).or_default().insert(
+                            name.clone(),
+                            LocalDirEntry::Present(InodeAttr {
+                                symlink_target: Some(target.clone()),
+                                inode: *inode,
+                                parent: *parent,
+                                kind: FileKind::Symlink,
+                                mode: *mode,
+                                uid: *uid,
+                                gid: *gid,
+                                size: target.len() as u64,
+                                mtime_unix_ms: *mtime_unix_ms,
+                                atime_unix_ms: *mtime_unix_ms,
+                                nlink: 1,
+                            }),
+                        );
+                        st.unpublished_files.insert(*inode, snap.root_dir);
                     }
                     DirBatchOp::Unlink { parent, name, .. } => {
                         local_entries

@@ -255,6 +255,7 @@ impl BenchServiceState {
             ROOT_INODE,
             BenchInode {
                 attr: InodeAttr {
+                    symlink_target: None,
                     inode: ROOT_INODE,
                     parent: ROOT_INODE,
                     kind: FileKind::Directory,
@@ -473,6 +474,7 @@ impl BenchVolumeService {
                 let ino = st.next_ino;
                 st.next_ino += 1;
                 let attr = InodeAttr {
+                    symlink_target: None,
                     inode: ino,
                     parent,
                     kind: FileKind::Regular,
@@ -522,6 +524,7 @@ impl BenchVolumeService {
                 let ino = st.next_ino;
                 st.next_ino += 1;
                 let attr = InodeAttr {
+                    symlink_target: None,
                     inode: ino,
                     parent,
                     kind: FileKind::Directory,
@@ -770,6 +773,7 @@ impl BenchVolumeService {
                                 inode,
                                 BenchInode {
                                     attr: InodeAttr {
+                                        symlink_target: None,
                                         inode,
                                         parent,
                                         kind: FileKind::Regular,
@@ -806,6 +810,7 @@ impl BenchVolumeService {
                                 inode,
                                 BenchInode {
                                     attr: InodeAttr {
+                                        symlink_target: None,
                                         inode,
                                         parent,
                                         kind: FileKind::Directory,
@@ -829,6 +834,9 @@ impl BenchVolumeService {
                                 nested.insert(inode);
                             }
                             applied += 1;
+                        }
+                        DirBatchOp::Symlink { .. } => {
+                            unreachable!("benchmark does not create symlinks")
                         }
                         DirBatchOp::Unlink { parent, name, .. } => {
                             if let Some(ino) = st

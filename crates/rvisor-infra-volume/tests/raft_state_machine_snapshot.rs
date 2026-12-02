@@ -873,6 +873,21 @@ fn raft_node_restarts_cleanly_from_persisted_rvvr_snapshot_on_disk() {
         "persisted_before_compact.bin",
         &pre_data,
     );
+    seq += 1;
+    let link = svc1
+        .execute(VolumeRequestEnvelope {
+            session_id: sess,
+            seq,
+            request: VolumeRequest::Symlink {
+                parent: ROOT_INODE,
+                name: "link".into(),
+                target: b"persisted_before_compact.bin".to_vec(),
+                mode: 0o777,
+                uid: 0,
+                gid: 0,
+            },
+        })
+        .unwrap();
     let compact_idx = log1.last_index();
     log1.compact_up_to(compact_idx).unwrap();
 
@@ -919,6 +934,22 @@ fn raft_node_restarts_cleanly_from_persisted_rvvr_snapshot_on_disk() {
     assert_eq!(
         svc_restarted.read_file_bytes(vol_id, tail_ino).unwrap(),
         tail_data
+    );
+
+    seq += 1;
+    let restored_link = svc_restarted
+        .execute(VolumeRequestEnvelope {
+            session_id: sess,
+            seq,
+            request: VolumeRequest::Lookup {
+                parent: ROOT_INODE,
+                name: "link".into(),
+            },
+        })
+        .unwrap();
+    assert_eq!(
+        restored_link, link,
+        "symlink target after Raft snapshot reload"
     );
 
     // Continue writing cleanly on the restarted node.
@@ -1388,7 +1419,7 @@ fn raft_sm_undecodable_record_does_not_advance_applied_index_and_poisons_node() 
     // 2. A decodable command that returns a deterministic error (wrong-tenant OpenSession)
     //    must still advance last_applied_index and NOT poison the state machine.
     let mut bad_tenant_open = Vec::new();
-    bad_tenant_open.extend_from_slice(&3u16.to_le_bytes()); // LOG_CMD_VERSION = 3
+    bad_tenant_open.extend_from_slice(&4u16.to_le_bytes()); // LOG_CMD_VERSION = 4
     bad_tenant_open.push(2u8); // LogCommand::OpenSession tag
     bad_tenant_open.extend_from_slice(&700u64.to_le_bytes()); // volume_id
     bad_tenant_open.extend_from_slice(&8u64.to_le_bytes()); // wrong tenant_id
@@ -1501,8 +1532,9 @@ fn raft_sm_undecodable_record_does_not_advance_applied_index_and_poisons_node() 
     for (label, bad_bytes, expected_substr) in [
         ("v1", vec![1u8, 0u8, 1u8], "version 1"),
         ("v2", vec![2u8, 0u8, 1u8], "version 2"),
-        ("truncated", vec![3u8], "truncated"),
-        ("unknown tag", vec![3u8, 0u8, 255u8], "version 3"),
+        ("v3", vec![3u8, 0u8, 1u8], "version 3"),
+        ("truncated", vec![4u8], "truncated"),
+        ("unknown tag", vec![4u8, 0u8, 255u8], "version 4"),
     ] {
         let stop_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let mut sm = VolumeRaftStateMachine::new().with_stop_signal(Arc::clone(&stop_flag));
@@ -1567,15 +1599,15 @@ fn raft_sm_undecodable_record_does_not_advance_applied_index_and_poisons_node() 
 }
 
 #[test]
-fn snapshot_legacy_versions_refused_and_v3_validates_session_volume_and_tenant() {
+fn snapshot_legacy_versions_refused_and_v4_validates_session_volume_and_tenant() {
     assert_eq!(
-        VOLUME_RAFT_SNAPSHOT_VERSION, 3,
-        "RVVR snapshot version must be 3"
+        VOLUME_RAFT_SNAPSHOT_VERSION, 4,
+        "RVVR snapshot version must be 4"
     );
 
     // 1. Valid CRC32C v1 and v2 RVVR snapshots must be refused cleanly on restore_from_bytes,
     //    StateMachine::restore_snapshot (InstallSnapshot path), and RaftNode::spawn.
-    for legacy_ver in [1u16, 2u16] {
+    for legacy_ver in [1u16, 2u16, 3u16] {
         let legacy_snap = build_empty_legacy_rvvr_snapshot(legacy_ver, 5, 1);
         let mut sm = VolumeRaftStateMachine::new();
         let err = sm
@@ -1631,8 +1663,8 @@ fn snapshot_legacy_versions_refused_and_v3_validates_session_volume_and_tenant()
         );
     }
 
-    // 2. Produce a genuine v3 RVVR snapshot with volume 700 (tenant 7) and an active session for tenant 7.
-    let cluster = StatefulVolumeCluster::start("v3-snap-tenant", 1, WalDurability::InMemory);
+    // 2. Produce a genuine v4 RVVR snapshot with volume 700 (tenant 7) and an active session for tenant 7.
+    let cluster = StatefulVolumeCluster::start("v4-snap-tenant", 1, WalDurability::InMemory);
     let node = cluster.wait_for_leader(ELECTION_TIMEOUT, None).unwrap();
     let raft_log = Arc::new(RaftVolumeLog::from_node(Arc::clone(&node)));
     let svc = VolumeService::open(
@@ -1663,15 +1695,15 @@ fn snapshot_legacy_versions_refused_and_v3_validates_session_volume_and_tenant()
         .unwrap();
     assert!(sid > 0);
 
-    let snap_v3 = node
+    let snap_v4 = node
         .query_state(|sm| sm.encode_snapshot().unwrap())
         .unwrap();
-    assert_eq!(u16::from_le_bytes([snap_v3[4], snap_v3[5]]), 3);
+    assert_eq!(u16::from_le_bytes([snap_v4[4], snap_v4[5]]), 4);
 
     // Clean round-trip succeeds and preserves client_instance.
     let mut restored = VolumeRaftStateMachine::new();
-    restored.restore_from_bytes(&snap_v3).unwrap();
-    assert_eq!(restored.encode_to_bytes().unwrap(), snap_v3);
+    restored.restore_from_bytes(&snap_v4).unwrap();
+    assert_eq!(restored.encode_to_bytes().unwrap(), snap_v4);
     assert_eq!(
         restored.session_client_instance(700, JobId::new(1, 77)),
         Some(0xCAFE_BABE)
@@ -1689,38 +1721,38 @@ fn snapshot_legacy_versions_refused_and_v3_validates_session_volume_and_tenant()
     assert!(restored.fatal_error().is_none());
     assert_eq!(
         restored.encode_to_bytes().unwrap(),
-        snap_v3,
+        snap_v4,
         "failed v2 restore_snapshot must leave populated volumes and sessions intact"
     );
 
     // Locate the single active session record near the tail:
     // vol_id(8) + job_id(10) + session_id(8) + tenant_id(8) + placement_epoch(8)
     // + client_instance(8) + applied_seqs_len(4) + fenced_len(4) + pauses_len(4) + recalls_len(4) + crc(4) = 70 bytes.
-    let len = snap_v3.len();
+    let len = snap_v4.len();
     let vol_off = len - 70;
     let tenant_off = len - 44;
-    assert_eq!(&snap_v3[vol_off..vol_off + 8], &700u64.to_le_bytes());
-    assert_eq!(&snap_v3[tenant_off..tenant_off + 8], &7u64.to_le_bytes());
+    assert_eq!(&snap_v4[vol_off..vol_off + 8], &700u64.to_le_bytes());
+    assert_eq!(&snap_v4[tenant_off..tenant_off + 8], &7u64.to_le_bytes());
 
     // Mutate session tenant_id from 7 to 8 and re-sign CRC32C -> MUST fail with CorruptLog.
-    let mut wrong_tenant_snap = snap_v3.clone();
+    let mut wrong_tenant_snap = snap_v4.clone();
     wrong_tenant_snap[tenant_off..tenant_off + 8].copy_from_slice(&8u64.to_le_bytes());
     let wrong_tenant_snap = resign_rvvr_snapshot(wrong_tenant_snap);
     let err_tenant = VolumeRaftStateMachine::new()
         .restore_from_bytes(&wrong_tenant_snap)
-        .expect_err("v3 snapshot with mismatched session tenant must be refused");
+        .expect_err("v4 snapshot with mismatched session tenant must be refused");
     assert!(
         matches!(err_tenant, VolumeError::CorruptLog(_)),
         "expected CorruptLog for mismatched session tenant, got: {err_tenant:?}"
     );
 
     // Mutate session vol_id from 700 to missing volume 9999 and re-sign CRC32C -> MUST fail with CorruptLog.
-    let mut missing_vol_snap = snap_v3;
+    let mut missing_vol_snap = snap_v4;
     missing_vol_snap[vol_off..vol_off + 8].copy_from_slice(&9999u64.to_le_bytes());
     let missing_vol_snap = resign_rvvr_snapshot(missing_vol_snap);
     let err_missing = VolumeRaftStateMachine::new()
         .restore_from_bytes(&missing_vol_snap)
-        .expect_err("v3 snapshot with session referencing missing volume must be refused");
+        .expect_err("v4 snapshot with session referencing missing volume must be refused");
     assert!(
         matches!(err_missing, VolumeError::CorruptLog(_)),
         "expected CorruptLog for missing-volume session, got: {err_missing:?}"
@@ -1743,7 +1775,7 @@ where
 
 fn encode_v2_announce_pause(job_id: JobId, until_unix_ms: u64) -> Vec<u8> {
     let mut out = Vec::new();
-    out.extend_from_slice(&3u16.to_le_bytes()); // LOG_CMD_VERSION = 3
+    out.extend_from_slice(&4u16.to_le_bytes()); // LOG_CMD_VERSION = 4
     out.push(4u8); // LogCommand::AnnouncePause tag
     out.extend_from_slice(&job_id.to_le_bytes());
     out.extend_from_slice(&until_unix_ms.to_le_bytes());
@@ -1884,7 +1916,7 @@ fn raft_3node_poisoned_leader_and_follower_leave_consensus_and_refuse_restart() 
 
     // Part 2: Dedicated poisoned-follower test in a 3-node cluster.
     // Nodes 1 & 2 run `NoopStateMachine` (simulating newer-binary majority); Node 3 runs
-    // `VolumeRaftStateMachine` as follower. When a version-3 record commits on Nodes 1 & 2 and
+    // `VolumeRaftStateMachine` as follower. When a version-5 record commits on Nodes 1 & 2 and
     // replicates to Follower Node 3, Node 3 stops immediately, stops ACKing appends, cannot be
     // elected or grant votes, and refuses restart.
     {
@@ -1959,10 +1991,10 @@ fn raft_3node_poisoned_leader_and_follower_leave_consensus_and_refuse_restart() 
             "follower node 3 did not apply valid v2 entry"
         );
 
-        // Commit an undecodable v4 entry followed by another valid entry so leader_commit >= bad_idx
+        // Commit an undecodable v5 entry followed by another valid entry so leader_commit >= bad_idx
         // is guaranteed to reach follower Node 3.
-        let bad_v4 = vec![4u8, 0u8, 1u8];
-        let bad_receipt = leader.propose(bad_v4).unwrap();
+        let bad_v5 = vec![5u8, 0u8, 1u8];
+        let bad_receipt = leader.propose(bad_v5).unwrap();
         let _ = leader
             .propose(encode_v2_announce_pause(job(11), 6_000))
             .unwrap();
@@ -1983,8 +2015,8 @@ fn raft_3node_poisoned_leader_and_follower_leave_consensus_and_refuse_restart() 
             .fatal_error()
             .expect("poisoned follower must retain fatal_error after stopping");
         assert!(
-            n3_fatal.contains(&bad_receipt.index.to_string()) && n3_fatal.contains('4'),
-            "follower fatal_error must name index {} and version 4, got: {n3_fatal}",
+            n3_fatal.contains(&bad_receipt.index.to_string()) && n3_fatal.contains('5'),
+            "follower fatal_error must name index {} and version 5, got: {n3_fatal}",
             bad_receipt.index
         );
 
@@ -2062,12 +2094,12 @@ fn raft_3node_poisoned_leader_and_follower_leave_consensus_and_refuse_restart() 
         }
         n1.shutdown();
 
-        // Restart validation on Node 3's state dir must refuse the v4 record at startup.
+        // Restart validation on Node 3's state dir must refuse the v5 record at startup.
         let restart_err = validate_raft_state_dir(&dir3, WalDurability::Fdatasync)
             .expect_err("restarting poisoned follower node 3 must refuse at startup");
         assert!(
-            matches!(restart_err, VolumeError::CorruptLog(ref m) if m.contains("version 4")),
-            "expected CorruptLog naming version 4, got: {restart_err:?}"
+            matches!(restart_err, VolumeError::CorruptLog(ref m) if m.contains("version 5")),
+            "expected CorruptLog naming version 5, got: {restart_err:?}"
         );
     }
 }
@@ -2643,7 +2675,7 @@ fn three_node_raft_reopen_preserves_applied_seqs_across_dropped_reply_and_snapsh
         );
     }
 
-    // Kill follower C, compact leader 1 into an RVVR v3 snapshot, restart follower C so it
+    // Kill follower C, compact leader 1 into an RVVR v4 snapshot, restart follower C so it
     // catches up via InstallSnapshot, then transfer leadership to follower C and verify
     // reopening with the SAME client_instance & epoch still answers seq 1, 2, 3 from dedup!
     drop(followers);

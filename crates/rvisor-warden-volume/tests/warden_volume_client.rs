@@ -190,6 +190,7 @@ impl MockVolumeState {
             ROOT_INODE,
             ServerInode {
                 attr: InodeAttr {
+                    symlink_target: None,
                     inode: ROOT_INODE,
                     parent: ROOT_INODE,
                     kind: FileKind::Directory,
@@ -648,6 +649,10 @@ impl MockVolumeServer {
         job_id: JobId,
         req: VolumeRequest,
     ) -> Result<VolumeResponse, VolumeClientError> {
+        let target = match &req {
+            VolumeRequest::Symlink { target, .. } => Some(target.clone()),
+            _ => None,
+        };
         match req {
             VolumeRequest::OpenSession { .. } => unreachable!(),
             VolumeRequest::Lookup { parent, name } => {
@@ -769,6 +774,7 @@ impl MockVolumeServer {
                 let ino = st.next_inode;
                 st.next_inode += 1;
                 let attr = InodeAttr {
+                    symlink_target: None,
                     inode: ino,
                     parent,
                     kind: FileKind::Regular,
@@ -802,6 +808,14 @@ impl MockVolumeServer {
                 mode,
                 uid,
                 gid,
+            }
+            | VolumeRequest::Symlink {
+                parent,
+                name,
+                mode,
+                uid,
+                gid,
+                ..
             } => {
                 if let Some((root_dir, holder)) = st.conflicting_dir_lease(parent, job_id) {
                     st.issue_dir_recall(root_dir, RecallReason::DirMutation);
@@ -820,16 +834,21 @@ impl MockVolumeServer {
                 let ino = st.next_inode;
                 st.next_inode += 1;
                 let attr = InodeAttr {
+                    symlink_target: target.clone(),
                     inode: ino,
                     parent,
-                    kind: FileKind::Directory,
+                    kind: if target.is_some() {
+                        FileKind::Symlink
+                    } else {
+                        FileKind::Directory
+                    },
                     mode,
                     uid,
                     gid,
-                    size: 0,
+                    size: target.as_ref().map_or(0, |t| t.len() as u64),
                     mtime_unix_ms: 1,
                     atime_unix_ms: 1,
-                    nlink: 2,
+                    nlink: if target.is_some() { 1 } else { 2 },
                 };
                 st.inodes.insert(
                     ino,
@@ -1281,6 +1300,10 @@ impl MockVolumeServer {
                 };
                 let mut applied = 0u32;
                 for op in ops {
+                    let target = match &op {
+                        DirBatchOp::Symlink { target, .. } => Some(target.clone()),
+                        _ => None,
+                    };
                     match op {
                         DirBatchOp::CreateFile {
                             parent,
@@ -1302,6 +1325,7 @@ impl MockVolumeServer {
                                 MockVolumeState::apply_extent_delta(&mut ext_map, d);
                             }
                             let attr = InodeAttr {
+                                symlink_target: None,
                                 inode,
                                 parent,
                                 kind: FileKind::Regular,
@@ -1337,19 +1361,34 @@ impl MockVolumeServer {
                             uid,
                             gid,
                             mtime_unix_ms,
+                        }
+                        | DirBatchOp::Symlink {
+                            parent,
+                            inode,
+                            name,
+                            mode,
+                            uid,
+                            gid,
+                            mtime_unix_ms,
+                            ..
                         } => {
                             assert!(inode >= ino_start && inode < ino_end);
                             let attr = InodeAttr {
+                                symlink_target: target.clone(),
                                 inode,
                                 parent,
-                                kind: FileKind::Directory,
+                                kind: if target.is_some() {
+                                    FileKind::Symlink
+                                } else {
+                                    FileKind::Directory
+                                },
                                 mode,
                                 uid,
                                 gid,
-                                size: 0,
+                                size: target.as_ref().map_or(0, |t| t.len() as u64),
                                 mtime_unix_ms,
                                 atime_unix_ms: mtime_unix_ms,
-                                nlink: 2,
+                                nlink: if target.is_some() { 1 } else { 2 },
                             };
                             st.inodes.insert(
                                 inode,
@@ -1365,12 +1404,14 @@ impl MockVolumeServer {
                                 .unwrap()
                                 .children
                                 .insert(name, inode);
-                            st.dir_leases
-                                .get_mut(&dir_inode)
-                                .unwrap()
-                                .nested_dirs
-                                .insert(inode);
-                            st.dir_lease_owner_by_inode.insert(inode, dir_inode);
+                            if target.is_none() {
+                                st.dir_leases
+                                    .get_mut(&dir_inode)
+                                    .unwrap()
+                                    .nested_dirs
+                                    .insert(inode);
+                                st.dir_lease_owner_by_inode.insert(inode, dir_inode);
+                            }
                             applied += 1;
                         }
                         DirBatchOp::Unlink { parent, name, .. } => {
@@ -2005,9 +2046,17 @@ fn dir_lease_1000_creates_nested_subdirs_batch_cap_fsync_and_recall_v3() {
     )
     .unwrap();
 
+    mount_b.create(ROOT_INODE, "existing", 0o644, 0, 0).unwrap();
+
     // Acquire directory lease on ROOT_INODE.
     let dir_epoch = mount_a.acquire_dir_lease(ROOT_INODE).unwrap();
     assert_eq!(mount_a.dir_lease(ROOT_INODE), Some(dir_epoch));
+
+    assert!(matches!(
+        mount_a.symlink(ROOT_INODE, "existing", b"elsewhere", 0o777, 0, 0),
+        Err(VolumeClientError::AlreadyExists(_))
+    ));
+    assert_eq!(mount_a.pending_dir_ops(ROOT_INODE), 0);
 
     let log_start = srv.rpc_log().len();
 
@@ -2102,17 +2151,45 @@ fn dir_lease_1000_creates_nested_subdirs_batch_cap_fsync_and_recall_v3() {
         .unwrap();
     let _ = temp;
 
+    let before = srv.rpc_count();
+    for (name, target) in [
+        ("launcher", b"mod_0.rs".as_slice()),
+        ("dangling", b"../../x"),
+    ] {
+        mount_a
+            .symlink(subdirs[0], name, target, 0o777, 0, 0)
+            .unwrap();
+        assert_eq!(
+            mount_a
+                .lookup(subdirs[0], name)
+                .unwrap()
+                .symlink_target
+                .as_deref(),
+            Some(target)
+        );
+    }
+    assert_eq!(srv.rpc_count(), before);
+
     let recall_out = mount_a.handle_dir_recall(ROOT_INODE, dir_epoch).unwrap();
     assert_eq!(
         recall_out,
         DirRecallOutcome::Released {
             dir_inode: ROOT_INODE,
             epoch: dir_epoch,
-            ops_flushed: 3,
+            ops_flushed: 5,
         }
     );
     assert!(mount_a.dir_lease(ROOT_INODE).is_none());
     assert!(mount_a.dir_lease(subdirs[0]).is_none());
+
+    for (name, target) in [
+        ("launcher", b"mod_0.rs".as_slice()),
+        ("dangling", b"../../x"),
+    ] {
+        let attr = mount_b.lookup(subdirs[0], name).unwrap();
+        assert_eq!(attr.kind, FileKind::Symlink);
+        assert_eq!(attr.symlink_target.as_deref(), Some(target));
+    }
 
     // Mount B sees `sqlite-journal`, `final.txt`, sees `ephemeral.tmp` gone, and reads file #0!
     assert_eq!(
@@ -2131,6 +2208,53 @@ fn dir_lease_1000_creates_nested_subdirs_batch_cap_fsync_and_recall_v3() {
     let hf0 = mount_b.open(f0.inode, OpenFlags::READ_ONLY).unwrap();
     assert_eq!(mount_b.read(hf0, 0, 32).unwrap(), b"// file 0");
     mount_b.close(hf0).unwrap();
+}
+
+#[test]
+fn long_symlink_batches_fit_pager_frames_and_survive_recall() {
+    let server = MockVolumeServer::new(61);
+    let blobs = MockBlobStore::new();
+    let mount = SharedVolumeMount::mount(
+        MountConfig::new(61, JobId::new(0, 1), PlacementEpoch(1)),
+        server.clone(),
+        blobs.clone(),
+        blobs,
+    )
+    .unwrap();
+    let epoch = mount.acquire_dir_lease(ROOT_INODE).unwrap();
+    let dir = mount.mkdir(ROOT_INODE, "links", 0o755, 0, 0).unwrap().inode;
+    let target = vec![0xfe; 4095];
+    for n in 0..60 {
+        mount
+            .symlink(dir, &n.to_string(), &target, 0o777, 0, 0)
+            .unwrap();
+    }
+    mount.handle_dir_recall(ROOT_INODE, epoch).unwrap();
+    let mut links = 0;
+    for envelope in server.rpc_log() {
+        if let VolumeRequest::PublishDirBatch { ops, .. } = &envelope.request {
+            links += ops
+                .iter()
+                .filter(|op| matches!(op, DirBatchOp::Symlink { .. }))
+                .count();
+            assert!(
+                rvisor_warden_volume::VolumeMessage::Request(VolumeRequestEnvelope {
+                    session_id: envelope._session_id,
+                    seq: envelope.seq,
+                    request: envelope.request
+                })
+                .encode_frame(1)
+                .unwrap()
+                .len()
+                    <= 120 * 1024
+            );
+        }
+    }
+    assert_eq!(links, 60);
+    assert_eq!(
+        mount.lookup(dir, "59").unwrap().symlink_target,
+        Some(target)
+    );
 }
 
 #[test]
@@ -2583,14 +2707,32 @@ fn snapshot_resume_vs_clone_state_restore_a_f9_4() {
         .create(ROOT_INODE, "pending_dir_file.txt", 0o644, 0, 0)
         .unwrap();
 
+    parent
+        .symlink(
+            ROOT_INODE,
+            "pending-link",
+            b"pending_dir_file.txt",
+            0o777,
+            0,
+            0,
+        )
+        .unwrap();
+
     // Export mount state & verify deterministic binary manifest round-trip.
     let orig_instance = parent.session_info().client_instance;
     assert_ne!(orig_instance, 0);
     let snap = parent.export_mount_state();
-    assert_eq!(snap.version, 1);
+    assert_eq!(snap.version, 2);
     let encoded = snap.encode().unwrap();
     let decoded = VolumeMountSnapshot::decode(&encoded).unwrap();
     assert_eq!(decoded, snap);
+
+    let mut legacy = encoded;
+    legacy[4..6].copy_from_slice(&1u16.to_le_bytes());
+    assert!(matches!(
+        VolumeMountSnapshot::decode(&legacy),
+        Err(rvisor_protocol::WireError::UnsupportedVersion(1))
+    ));
 
     // 1. RESUME: keeps job_id, next_seq, held leases, local locks, dir lease, and dirty data at epoch 2,
     //    and opens a fresh client_instance!
@@ -2623,6 +2765,16 @@ fn snapshot_resume_vs_clone_state_restore_a_f9_4() {
         b"unpublished-delta-changed"
     );
 
+    assert_eq!(
+        resumed
+            .lookup(ROOT_INODE, "pending-link")
+            .unwrap()
+            .symlink_target
+            .as_deref(),
+        Some(b"pending_dir_file.txt".as_slice())
+    );
+    let pending = resumed.lookup(ROOT_INODE, "pending-link").unwrap();
+    assert_eq!(resumed.getattr(pending.inode).unwrap(), pending);
     // Resumed parent unlocks & closes `f_changed` (publishing version 2 on the service!),
     // releases `f_stable` without publishing (leaving `f_stable` at version 1 on the service!).
     resumed.unlock(f_changed.inode, 7, 0, 4096).unwrap();
@@ -2655,6 +2807,15 @@ fn snapshot_resume_vs_clone_state_restore_a_f9_4() {
         "restore_clone must allocate a fresh client_instance distinct from the resumed mount"
     );
     assert_eq!(clone.session_info().next_seq, 1);
+    assert_eq!(
+        clone
+            .lookup(ROOT_INODE, "pending-link")
+            .unwrap()
+            .symlink_target
+            .as_deref(),
+        Some(b"pending_dir_file.txt".as_slice())
+    );
+
     assert!(clone.file_lease(f_changed.inode).is_none());
     assert!(clone.file_lease(f_stable.inode).is_none());
     assert!(clone.dir_lease(ROOT_INODE).is_none());
@@ -2775,14 +2936,15 @@ fn wire_protocol_roundtrip_and_malformed_frame_rejection() {
         VolumeFrameHeader, VolumeMessage, WireVolumeError, negotiate_volume_version,
     };
 
-    assert_eq!(MIN_VOLUME_PROTO_VERSION, 3);
-    assert_eq!(VOLUME_PROTO_VERSION, 3);
+    assert_eq!(MIN_VOLUME_PROTO_VERSION, 4);
+    assert_eq!(VOLUME_PROTO_VERSION, 4);
     assert_eq!(
         negotiate_volume_version(MIN_VOLUME_PROTO_VERSION, VOLUME_PROTO_VERSION),
         Some(VOLUME_PROTO_VERSION)
     );
     assert_eq!(negotiate_volume_version(1, 1), None);
     assert_eq!(negotiate_volume_version(2, 2), None);
+    assert_eq!(negotiate_volume_version(3, 3), None);
     assert_eq!(negotiate_volume_version(5, 2), None);
     assert_eq!(negotiate_volume_version(99, 100), None);
 

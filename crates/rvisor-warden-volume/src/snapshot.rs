@@ -31,7 +31,7 @@ use crate::proto::{
 pub const VOLUME_SNAPSHOT_MAGIC: [u8; 4] = *b"RVVS";
 
 /// Current [`VolumeMountSnapshot`] binary schema version.
-pub const VOLUME_SNAPSHOT_VERSION: u16 = 1;
+pub const VOLUME_SNAPSHOT_VERSION: u16 = 2;
 
 /// Snapshot record of an active file lease held at checkpoint time.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -121,6 +121,9 @@ impl VolumeMountSnapshot {
         for b in VOLUME_SNAPSHOT_MAGIC {
             w.put_u8(b);
         }
+        if self.version != VOLUME_SNAPSHOT_VERSION {
+            return Err(WireError::UnsupportedVersion(self.version));
+        }
         w.put_u16(self.version);
         w.put_u64(self.volume_id);
         w.put_job_id(self.job_id);
@@ -155,7 +158,7 @@ impl VolumeMountSnapshot {
         w.put_len(self.dirty_inodes.len())?;
         for di in &self.dirty_inodes {
             w.put_u64(di.inode);
-            encode_inode_attr(&mut w, &di.attr);
+            encode_inode_attr(&mut w, &di.attr)?;
             w.put_u64(di.local_size);
             w.put_opt_u64(di.dirty_mtime_unix_ms);
             w.put_len(di.dirty_extents.len())?;
