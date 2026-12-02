@@ -29,13 +29,66 @@ use crate::proto::{
 /// Default per-RPC timeout on [`PagerClient`].
 const DEFAULT_CLIENT_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Pre-sleep spin budget applied to both ring halves of [`PagerClient`].
+/// Pre-sleep spin budget applied to both ring halves of [`PagerClient`] for cacheable and local
+/// daemon calls.
 pub const PAGER_CLIENT_SPIN_BUDGET: Duration = Duration::from_micros(20);
 
 fn apply_client_spin_budget(endpoint: &mut RingEndpoint) {
     let policy = SpinPolicy::Duration(PAGER_CLIENT_SPIN_BUDGET);
     endpoint.tx_mut().set_spin_policy(policy);
     endpoint.rx_mut().set_spin_policy(policy);
+}
+
+/// Returns `true` for request kinds that can be answered from the local pager cache or directly
+/// by the daemon in memory, and `false` for requests that always wait on the network, a backing
+/// store write, or an uncached peer copy.
+const fn request_uses_spin_budget(req: &PagerRequest) -> bool {
+    match req {
+        PagerRequest::Hello { .. }
+        | PagerRequest::ResolveBlob { .. }
+        | PagerRequest::ResolveExternal { .. }
+        | PagerRequest::UnpinBlob { .. }
+        | PagerRequest::RedeclarePins { .. }
+        | PagerRequest::Prefetch { .. }
+        | PagerRequest::PeerServe { .. }
+        | PagerRequest::PeerRelease { .. } => true,
+        PagerRequest::PutMemfd { .. }
+        | PagerRequest::PeerPull { .. }
+        | PagerRequest::VolumeRelay { .. } => false,
+    }
+}
+
+struct SpinPolicyGuard<'a> {
+    endpoint: &'a mut RingEndpoint,
+    saved: (SpinPolicy, SpinPolicy),
+}
+
+impl<'a> SpinPolicyGuard<'a> {
+    fn override_both(endpoint: &'a mut RingEndpoint, policy: SpinPolicy) -> Self {
+        let saved = (endpoint.tx().spin_policy(), endpoint.rx().spin_policy());
+        endpoint.tx_mut().set_spin_policy(policy);
+        endpoint.rx_mut().set_spin_policy(policy);
+        Self { endpoint, saved }
+    }
+}
+
+impl Drop for SpinPolicyGuard<'_> {
+    fn drop(&mut self) {
+        self.endpoint.tx_mut().set_spin_policy(self.saved.0);
+        self.endpoint.rx_mut().set_spin_policy(self.saved.1);
+    }
+}
+
+fn with_call_spin_policy<R>(
+    endpoint: &mut RingEndpoint,
+    req: &PagerRequest,
+    f: impl FnOnce(&mut RingEndpoint) -> R,
+) -> R {
+    if request_uses_spin_budget(req) {
+        return f(endpoint);
+    }
+    let guard = SpinPolicyGuard::override_both(endpoint, SpinPolicy::Iters(DEFAULT_SPIN_ITERS));
+    f(guard.endpoint)
 }
 
 /// Default [`RingPairConfig`] sized for pager IPC sessions (256 KiB rings, 128 KiB max frame).
@@ -151,9 +204,14 @@ impl PagerClient {
         )
     }
 
-    /// Override the pre-sleep [`SpinPolicy`] on both halves of this client's ring endpoint.
+    /// Override the pre-sleep [`SpinPolicy`] on both halves of this client's ring endpoint for
+    /// calls that use the client spin budget.
     ///
-    /// Reconnecting resets the new endpoint back to [`PAGER_CLIENT_SPIN_BUDGET`].
+    /// Calls that always wait on the network, a store write, or an uncached peer copy
+    /// ([`Self::volume_relay_call`], [`Self::put_fd`], [`Self::put_memfd`], [`Self::peer_pull`])
+    /// use [`SpinPolicy::Iters`]`(`[`DEFAULT_SPIN_ITERS`]`)` for the duration of the call and
+    /// restore this policy afterwards. Reconnecting resets the new endpoint back to
+    /// [`PAGER_CLIENT_SPIN_BUDGET`].
     pub fn set_spin_policy(&mut self, policy: SpinPolicy) {
         self.endpoint.tx_mut().set_spin_policy(policy);
         self.endpoint.rx_mut().set_spin_policy(policy);
@@ -500,41 +558,172 @@ impl PagerClient {
         self.next_req_id = self.next_req_id.wrapping_add(1).max(1);
 
         let encoded = encode_request(self.negotiated_version, req_id, req)?;
-        if let Some(fd) = send_fd {
-            self.endpoint.send_all_fds(&req_id.to_le_bytes(), &[fd])?;
-        }
-        self.endpoint.send_blocking(&encoded, self.io_timeout)?;
+        let io_timeout = self.io_timeout;
+        let rx_buf = &mut self.rx_buf;
 
-        self.rx_buf.clear();
-        let _ = self
-            .endpoint
-            .recv_blocking(&mut self.rx_buf, self.io_timeout)?;
-        let frame = decode_response(&self.rx_buf)?;
-        if frame.req_id != req_id {
-            return Err(PagerError::Protocol(format!(
-                "mismatched response req_id: expected {req_id}, got {}",
-                frame.req_id
-            )));
-        }
-
-        let recv_fd = if frame.response.expected_fd_count() > 0 {
-            let (tag, mut fds) = self.endpoint.recv_all_fds(8, 1)?;
-            if tag.as_slice() != req_id.to_le_bytes() {
-                return Err(PagerError::Protocol(
-                    "SCM_RIGHTS response correlation tag does not match req_id".into(),
-                ));
+        with_call_spin_policy(&mut self.endpoint, req, |endpoint| {
+            if let Some(fd) = send_fd {
+                endpoint.send_all_fds(&req_id.to_le_bytes(), &[fd])?;
             }
-            if fds.len() != 1 {
+            endpoint.send_blocking(&encoded, io_timeout)?;
+
+            rx_buf.clear();
+            let _ = endpoint.recv_blocking(rx_buf, io_timeout)?;
+            let frame = decode_response(rx_buf)?;
+            if frame.req_id != req_id {
                 return Err(PagerError::Protocol(format!(
-                    "expected 1 SCM_RIGHTS fd, received {}",
-                    fds.len()
+                    "mismatched response req_id: expected {req_id}, got {}",
+                    frame.req_id
                 )));
             }
-            fds.pop()
-        } else {
-            None
-        };
 
-        Ok((frame.response, recv_fd))
+            let recv_fd = if frame.response.expected_fd_count() > 0 {
+                let (tag, mut fds) = endpoint.recv_all_fds(8, 1)?;
+                if tag.as_slice() != req_id.to_le_bytes() {
+                    return Err(PagerError::Protocol(
+                        "SCM_RIGHTS response correlation tag does not match req_id".into(),
+                    ));
+                }
+                if fds.len() != 1 {
+                    return Err(PagerError::Protocol(format!(
+                        "expected 1 SCM_RIGHTS fd, received {}",
+                        fds.len()
+                    )));
+                }
+                fds.pop()
+            } else {
+                None
+            };
+
+            Ok((frame.response, recv_fd))
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rvisor_blob::hash_data;
+
+    use super::*;
+
+    #[test]
+    fn slow_requests_use_default_spin_and_restore_policy() {
+        let (mut ep, _peer) = RingPair::create(default_pager_ring_config()).unwrap();
+        apply_client_spin_budget(&mut ep);
+
+        let budget = (
+            SpinPolicy::Duration(PAGER_CLIENT_SPIN_BUDGET),
+            SpinPolicy::Duration(PAGER_CLIENT_SPIN_BUDGET),
+        );
+        let default_spin = (
+            SpinPolicy::Iters(DEFAULT_SPIN_ITERS),
+            SpinPolicy::Iters(DEFAULT_SPIN_ITERS),
+        );
+        let blob_id = hash_data(b"spin-policy-unit-test");
+
+        let budgeted_reqs = [
+            PagerRequest::Hello {
+                min_version: MIN_PAGER_PROTO_VERSION,
+                max_version: PAGER_PROTO_VERSION,
+                job_id: JobId::new(1, 1),
+            },
+            PagerRequest::ResolveBlob {
+                blob_id,
+                offset: 0,
+                len: 4096,
+            },
+            PagerRequest::ResolveExternal {
+                grant_id: 1,
+                key: "k".into(),
+                pin: ExternalPin::Etag("e".into()),
+                offset: 0,
+                len: 4096,
+            },
+            PagerRequest::UnpinBlob { blob_id },
+            PagerRequest::RedeclarePins {
+                blobs: vec![blob_id],
+            },
+            PagerRequest::Prefetch {
+                targets: vec![PrefetchRange {
+                    blob_id,
+                    offset: 0,
+                    len: 4096,
+                }],
+            },
+            PagerRequest::PeerServe {
+                transfer_key: "t".into(),
+                total_len: 4096,
+            },
+            PagerRequest::PeerRelease {
+                transfer_key: "t".into(),
+            },
+        ];
+
+        for req in &budgeted_reqs {
+            let observed = with_call_spin_policy(&mut ep, req, |ep| {
+                (ep.tx().spin_policy(), ep.rx().spin_policy())
+            });
+            assert_eq!(observed, budget, "expected budget during {req:?}");
+            assert_eq!((ep.tx().spin_policy(), ep.rx().spin_policy()), budget);
+        }
+
+        let slow_reqs = [
+            PagerRequest::PutMemfd {
+                class: BlobClass::Data,
+                offset: 0,
+                len: 4096,
+            },
+            PagerRequest::PeerPull {
+                transfer_key: "t".into(),
+                src_offset: 0,
+                dst_offset: 0,
+                len: 4096,
+            },
+            PagerRequest::VolumeRelay {
+                volume_id: 1,
+                seq: 1,
+                payload: vec![1, 2, 3],
+            },
+        ];
+
+        for req in &slow_reqs {
+            let observed = with_call_spin_policy(&mut ep, req, |ep| {
+                (ep.tx().spin_policy(), ep.rx().spin_policy())
+            });
+            assert_eq!(
+                observed, default_spin,
+                "expected ring default spin during {req:?}"
+            );
+            assert_eq!(
+                (ep.tx().spin_policy(), ep.rx().spin_policy()),
+                budget,
+                "expected budget restored after Ok {req:?}"
+            );
+
+            let res: Result<(), PagerError> = with_call_spin_policy(&mut ep, req, |ep| {
+                assert_eq!((ep.tx().spin_policy(), ep.rx().spin_policy()), default_spin);
+                Err(PagerError::Protocol("simulated error".into()))
+            });
+            assert!(res.is_err());
+            assert_eq!(
+                (ep.tx().spin_policy(), ep.rx().spin_policy()),
+                budget,
+                "expected budget restored after Err {req:?}"
+            );
+        }
+
+        // Restores a caller-overridden policy (not hardcoded to PAGER_CLIENT_SPIN_BUDGET).
+        let custom = SpinPolicy::Duration(Duration::from_micros(5));
+        ep.tx_mut().set_spin_policy(custom);
+        ep.rx_mut().set_spin_policy(custom);
+        let err: Result<(), PagerError> = with_call_spin_policy(&mut ep, &slow_reqs[2], |ep| {
+            assert_eq!((ep.tx().spin_policy(), ep.rx().spin_policy()), default_spin);
+            Err(PagerError::Protocol("simulated error".into()))
+        });
+        assert!(err.is_err());
+        assert_eq!(
+            (ep.tx().spin_policy(), ep.rx().spin_policy()),
+            (custom, custom)
+        );
     }
 }

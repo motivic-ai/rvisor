@@ -2515,18 +2515,26 @@ fn pager_client_applies_spin_budget_on_connect_and_reconnect() {
     let tmp = TempDir::new("client-spin-budget");
     let sock_path = tmp.path().join("pager.sock");
     let store = Arc::new(MemoryStore::new());
+    let relay_backend = Arc::new(RecordingRelayBackend::new());
     let daemon1 = PagerDaemon::new(
         PagerConfig::new(tmp.path().join("cache")),
         Arc::clone(&store) as Arc<dyn PagerBlobStore>,
     )
-    .unwrap();
+    .unwrap()
+    .with_volume_relay(Arc::clone(&relay_backend) as Arc<dyn VolumeRelayBackend>);
     daemon1.bind_unix(&sock_path).unwrap();
 
     let job_unix = JobId::new(14, 1);
     let job_unix_cfg = JobId::new(14, 2);
     let job_ep = JobId::new(14, 3);
     let job_accept = JobId::new(14, 4);
-    for job in [job_unix, job_unix_cfg, job_ep, job_accept] {
+    daemon1
+        .register_sandbox(
+            SandboxRegistration::new(job_unix, 1, PlacementEpoch(1))
+                .with_volume_allowlist(vec![1001]),
+        )
+        .unwrap();
+    for job in [job_unix_cfg, job_ep, job_accept] {
         daemon1
             .register_sandbox(SandboxRegistration::new(job, 1, PlacementEpoch(1)))
             .unwrap();
@@ -2534,6 +2542,29 @@ fn pager_client_applies_spin_budget_on_connect_and_reconnect() {
 
     // 1. `connect_unix`
     let mut c_unix = PagerClient::connect_unix(job_unix, &sock_path).unwrap();
+    assert_eq!(c_unix.spin_policy(), expected);
+
+    // Always-slow calls (`put_memfd`, `volume_relay_call`) temporarily use the ring default
+    // and restore the client's spin budget on both Ok and Err returns.
+    let upload_memfd = MemfdRegion::create("spin-budget-upload", 4096).unwrap();
+    upload_memfd
+        .write_at(0, &deterministic_bytes(4096, 0x5A))
+        .unwrap();
+    let _ = c_unix
+        .put_memfd(BlobClass::Data, &upload_memfd, 0, 4096)
+        .unwrap();
+    assert_eq!(c_unix.spin_policy(), expected);
+
+    let reply = c_unix
+        .volume_relay_call(1001, 1, b"spin-budget-check")
+        .unwrap();
+    assert_eq!(reply, b"ack:1:1:1001:1:spin-budget-check");
+    assert_eq!(c_unix.spin_policy(), expected);
+
+    let denied = c_unix
+        .volume_relay_call(9999, 2, b"spin-budget-denied")
+        .unwrap_err();
+    assert!(matches!(denied, PagerError::Unauthorized(_)));
     assert_eq!(c_unix.spin_policy(), expected);
 
     // 2. `connect_unix_with_config` with a custom RingPairConfig
