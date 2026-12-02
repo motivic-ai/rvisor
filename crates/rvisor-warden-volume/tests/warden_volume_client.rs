@@ -19,7 +19,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rvisor_protocol::{
     BlobClass, BlobId, BlobTag, HashAlgorithm, JobId, LeaderTerm, PlacementEpoch,
@@ -32,8 +32,8 @@ use rvisor_warden_volume::{
     LocalLockTable, LockKind, LockResult, MountConfig, OpenFlags, ROOT_INODE, RecallNotice,
     RecallOutcome, RecallReason, RingVolumePeer, RingVolumeTransport, SessionId,
     SharedMmapRecallPolicy, SharedVolumeMount, VolumeClientError, VolumeFsyncMode, VolumeId,
-    VolumeMountSnapshot, VolumeRequest, VolumeRequestEnvelope, VolumeResponse, VolumeTransport,
-    wire_code,
+    VolumeMountSnapshot, VolumeRequest, VolumeRequestEnvelope, VolumeResponse, VolumeSession,
+    VolumeTransport, wire_code,
 };
 
 // ---------------------------------------------------------------------------
@@ -151,9 +151,12 @@ struct ServerDirLease {
 #[derive(Clone, Debug)]
 struct ServerSession {
     job_id: JobId,
-    /// Per-session idempotency cache `seq -> VolumeResponse` (fresh empty table on every
-    /// `OpenSession`, matching `rvisor-infra-volume/src/service.rs:3242`).
-    applied_seqs: HashMap<u64, VolumeResponse>,
+    placement_epoch: PlacementEpoch,
+    client_instance: u64,
+    /// Per-session idempotency cache `seq -> VolumeResponse`, preserved across
+    /// same-instance, same-epoch `OpenSession` reopens and bounded by
+    /// `max_session_dedup_entries` (matching `rvisor-infra-volume/src/service.rs`).
+    applied_seqs: BTreeMap<u64, VolumeResponse>,
 }
 
 struct MockVolumeState {
@@ -162,6 +165,7 @@ struct MockVolumeState {
     next_session_id: SessionId,
     next_inode: InodeId,
     next_lease_epoch: LeaseEpoch,
+    max_session_dedup_entries: usize,
     sessions: HashMap<SessionId, ServerSession>,
     active_job_epoch: HashMap<JobId, (PlacementEpoch, SessionId)>,
     inodes: HashMap<InodeId, ServerInode>,
@@ -208,6 +212,7 @@ impl MockVolumeState {
             next_session_id: 1,
             next_inode: 10,
             next_lease_epoch: 1,
+            max_session_dedup_entries: 1024,
             sessions: HashMap::new(),
             active_job_epoch: HashMap::new(),
             inodes,
@@ -322,6 +327,16 @@ impl MockVolumeServer {
         self.state.lock().unwrap().disconnect_after_apply = n;
     }
 
+    fn set_max_session_dedup_entries(&self, max_entries: usize) {
+        let mut st = self.state.lock().unwrap();
+        st.max_session_dedup_entries = max_entries;
+        for sess in st.sessions.values_mut() {
+            while sess.applied_seqs.len() > max_entries {
+                sess.applied_seqs.pop_first();
+            }
+        }
+    }
+
     fn set_rename_delay(&self, delay: Option<Duration>) {
         self.state.lock().unwrap().rename_delay = delay;
     }
@@ -329,6 +344,15 @@ impl MockVolumeServer {
     fn bump_leader_term(&self) {
         let mut st = self.state.lock().unwrap();
         st.leader_term = LeaderTerm(st.leader_term.0 + 1);
+    }
+
+    fn active_session_id(&self, job_id: JobId) -> Option<SessionId> {
+        self.state
+            .lock()
+            .unwrap()
+            .active_job_epoch
+            .get(&job_id)
+            .map(|&(_, sid)| sid)
     }
 
     fn force_revoke_file_lease(&self, inode: InodeId, job_id: JobId) {
@@ -499,12 +523,14 @@ impl MockVolumeServer {
             tenant_id: _,
             job_id,
             placement_epoch,
+            client_instance,
             held_leases,
         } = env.request
         {
             if volume_id != st.volume_id {
                 return Err(VolumeClientError::NoSuchVolume(volume_id));
             }
+            let mut preserved_applied_seqs = BTreeMap::new();
             if let Some(&(cur_epoch, old_sid)) = st.active_job_epoch.get(&job_id) {
                 if placement_epoch < cur_epoch {
                     return Err(VolumeClientError::StalePlacementEpoch {
@@ -512,7 +538,13 @@ impl MockVolumeServer {
                         offered: placement_epoch,
                     });
                 }
-                st.sessions.remove(&old_sid);
+                if let Some(old_sess) = st.sessions.remove(&old_sid)
+                    && client_instance != 0
+                    && old_sess.client_instance == client_instance
+                    && old_sess.placement_epoch == placement_epoch
+                {
+                    preserved_applied_seqs = old_sess.applied_seqs;
+                }
             }
 
             let sid = st.next_session_id;
@@ -521,7 +553,9 @@ impl MockVolumeServer {
                 sid,
                 ServerSession {
                     job_id,
-                    applied_seqs: HashMap::new(),
+                    placement_epoch,
+                    client_instance,
+                    applied_seqs: preserved_applied_seqs,
                 },
             );
             st.active_job_epoch.insert(job_id, (placement_epoch, sid));
@@ -572,8 +606,8 @@ impl MockVolumeServer {
             .ok_or(VolumeClientError::StaleSession(env.session_id))?;
         let job_id = session.job_id;
 
-        // Per-session idempotent sequence replay deduplication (matches service.rs:2220-2225,
-        // 3242: a reopened session starts with an empty applied_seqs table).
+        // Per-session idempotent sequence replay deduplication (preserved across same-instance,
+        // same-epoch OpenSession reopens, matching service.rs).
         if env.seq > 0
             && let Some(cached) = session.applied_seqs.get(&env.seq).cloned()
         {
@@ -581,6 +615,7 @@ impl MockVolumeServer {
         }
 
         let res = Self::dispatch_locked(&mut st, job_id, env.request);
+        let max_dedup = st.max_session_dedup_entries;
         if let Ok(ref resp) = res
             && env.seq > 0
             && !matches!(
@@ -589,8 +624,12 @@ impl MockVolumeServer {
                     | VolumeResponse::DirLeasePendingRecall { .. }
             )
             && let Some(sess) = st.sessions.get_mut(&env.session_id)
+            && max_dedup > 0
         {
             sess.applied_seqs.insert(env.seq, resp.clone());
+            while sess.applied_seqs.len() > max_dedup {
+                sess.applied_seqs.pop_first();
+            }
         }
 
         // Fault injection AFTER applying request (proves exactly-once replay!).
@@ -2370,9 +2409,12 @@ fn session_reconnect_relay_restart_move_epoch_and_exactly_once_seq_replay() {
     let (_, leased_epoch) = mount.file_lease(seed.inode).unwrap();
     let old_sid = mount.session_info().session_id;
 
-    // Simulate leader failover + relay crash BEFORE the server applied `Create("once.txt")`.
+    // Simulate leader failover + relay crash AFTER the server applied `Create("once.txt")`.
+    // Reopening with the same client_instance and placement_epoch preserves `applied_seqs`,
+    // so replaying `Create("once.txt")` with the original seq returns the original `Attr`
+    // without `AlreadyExists`.
     srv.bump_leader_term();
-    srv.set_disconnect_before_apply(1);
+    srv.set_disconnect_after_apply(1);
     let created = mount.create(ROOT_INODE, "once.txt", 0o644, 0, 0).unwrap();
     assert_eq!(created.parent, ROOT_INODE);
 
@@ -2387,8 +2429,8 @@ fn session_reconnect_relay_restart_move_epoch_and_exactly_once_seq_replay() {
     );
 
     // Same-session sequence deduplication: replaying the same `(session_id, seq)` on the same
-    // session returns the cached `Attr` without `AlreadyExists` (while a reopened session starts
-    // with an empty `applied_seqs` table, matching `rvisor-infra-volume/src/service.rs:3242`).
+    // session returns the cached `Attr` without `AlreadyExists`, and same-instance same-epoch
+    // reopen preserves the table as well.
     let dedupe_seq = new_info.next_seq + 100;
     let first_resp = srv
         .send_request(VolumeRequestEnvelope {
@@ -2541,12 +2583,16 @@ fn snapshot_resume_vs_clone_state_restore_a_f9_4() {
         .unwrap();
 
     // Export mount state & verify deterministic binary manifest round-trip.
+    let orig_instance = parent.session_info().client_instance;
+    assert_ne!(orig_instance, 0);
     let snap = parent.export_mount_state();
+    assert_eq!(snap.version, 1);
     let encoded = snap.encode().unwrap();
     let decoded = VolumeMountSnapshot::decode(&encoded).unwrap();
     assert_eq!(decoded, snap);
 
-    // 1. RESUME: keeps job_id, held leases, local locks, dir lease, and dirty data at epoch 2!
+    // 1. RESUME: keeps job_id, next_seq, held leases, local locks, dir lease, and dirty data at epoch 2,
+    //    and opens a fresh client_instance!
     let (resumed, revoked) = SharedVolumeMount::restore_resume(
         &decoded,
         PlacementEpoch(2),
@@ -2558,6 +2604,13 @@ fn snapshot_resume_vs_clone_state_restore_a_f9_4() {
     assert!(revoked.is_empty());
     assert_eq!(resumed.session_info().job_id, JobId::new(0, 100));
     assert_eq!(resumed.session_info().placement_epoch, PlacementEpoch(2));
+    let resumed_instance = resumed.session_info().client_instance;
+    assert_ne!(resumed_instance, 0);
+    assert_ne!(
+        resumed_instance, orig_instance,
+        "restore_resume must allocate a fresh client_instance"
+    );
+    assert_eq!(resumed.session_info().next_seq, snap.next_seq);
     assert_eq!(
         resumed.file_lease(f_changed.inode),
         Some((LeaseMode::Exclusive, chg_epoch))
@@ -2590,6 +2643,17 @@ fn snapshot_resume_vs_clone_state_restore_a_f9_4() {
     )
     .unwrap();
     assert_eq!(clone.session_info().job_id, JobId::new(0, 200));
+    let clone_instance = clone.session_info().client_instance;
+    assert_ne!(clone_instance, 0);
+    assert_ne!(
+        clone_instance, orig_instance,
+        "restore_clone must allocate a fresh client_instance distinct from the original"
+    );
+    assert_ne!(
+        clone_instance, resumed_instance,
+        "restore_clone must allocate a fresh client_instance distinct from the resumed mount"
+    );
+    assert_eq!(clone.session_info().next_seq, 1);
     assert!(clone.file_lease(f_changed.inode).is_none());
     assert!(clone.file_lease(f_stable.inode).is_none());
     assert!(clone.dir_lease(ROOT_INODE).is_none());
@@ -2710,11 +2774,14 @@ fn wire_protocol_roundtrip_and_malformed_frame_rejection() {
         VolumeFrameHeader, VolumeMessage, WireVolumeError, negotiate_volume_version,
     };
 
+    assert_eq!(MIN_VOLUME_PROTO_VERSION, 3);
+    assert_eq!(VOLUME_PROTO_VERSION, 3);
     assert_eq!(
         negotiate_volume_version(MIN_VOLUME_PROTO_VERSION, VOLUME_PROTO_VERSION),
         Some(VOLUME_PROTO_VERSION)
     );
     assert_eq!(negotiate_volume_version(1, 1), None);
+    assert_eq!(negotiate_volume_version(2, 2), None);
     assert_eq!(negotiate_volume_version(5, 2), None);
     assert_eq!(negotiate_volume_version(99, 100), None);
 
@@ -2742,6 +2809,22 @@ fn wire_protocol_roundtrip_and_malformed_frame_rejection() {
             dir_inode: 1,
             epoch: 3,
             reason: RecallReason::DirLookup,
+        }),
+        VolumeMessage::Request(VolumeRequestEnvelope {
+            session_id: 0,
+            seq: 1,
+            request: VolumeRequest::OpenSession {
+                volume_id: 7,
+                tenant_id: 42,
+                job_id: JobId::new(1, 9),
+                placement_epoch: PlacementEpoch(3),
+                client_instance: 0x0123_4567_89AB_CDEF,
+                held_leases: vec![HeldLease::File {
+                    inode: 42,
+                    mode: LeaseMode::Exclusive,
+                    epoch: 9,
+                }],
+            },
         }),
         VolumeMessage::Request(VolumeRequestEnvelope {
             session_id: 11,
@@ -2894,6 +2977,11 @@ fn wire_protocol_roundtrip_and_malformed_frame_rejection() {
     assert!(matches!(
         VolumeMessage::decode_frame(&bad_ver),
         Err(WireError::UnsupportedVersion(99))
+    ));
+    bad_ver[4..6].copy_from_slice(&2u16.to_le_bytes());
+    assert!(matches!(
+        VolumeMessage::decode_frame(&bad_ver),
+        Err(WireError::UnsupportedVersion(2))
     ));
     bad_ver[4..6].copy_from_slice(&VOLUME_PROTO_VERSION.to_le_bytes());
     let mut with_trailing = VolumeMessage::Hello {
@@ -9378,6 +9466,10 @@ fn two_consecutive_uncertain_acquires_stale_middle_recall_keeps_possible_orphan_
 fn acquire_disconnected_after_apply_then_replayed_pending_recall_or_refusal_records_possible_orphan()
  {
     let srv = MockVolumeServer::new(327);
+    // Model a reopen where the original seq is no longer in the service's dedup table
+    // (evicted past `max_session_dedup_entries`), so the replay executes anew and may
+    // receive `*PendingRecall` or a refusal even though attempt 0 already granted the lease.
+    srv.set_max_session_dedup_entries(0);
     let blobs = MockBlobStore::new();
     let transport_a = FaultHookTransport::new(Arc::clone(&srv));
     let job_a = JobId::new(0, 1);
@@ -9588,6 +9680,96 @@ fn acquire_disconnected_after_apply_then_replayed_pending_recall_or_refusal_reco
     );
     assert_eq!(mount_a.debug_possible_orphan_count(), 0);
     assert!(!mount_a.may_hold_any_lease());
+}
+
+#[test]
+fn acquire_disconnected_after_apply_replayed_at_same_epoch_returns_grant_without_orphan() {
+    let srv = MockVolumeServer::new(330);
+    let blobs = MockBlobStore::new();
+    let transport_a = FaultHookTransport::new(Arc::clone(&srv));
+    let job_a = JobId::new(0, 1);
+
+    let mount_a = SharedVolumeMount::mount(
+        MountConfig::new(330, job_a, PlacementEpoch(1)),
+        Arc::clone(&transport_a),
+        Arc::clone(&blobs),
+        Arc::clone(&blobs),
+    )
+    .unwrap();
+
+    // 1. File AcquireLease: attempt 0 applies on server then disconnects before reply.
+    //    Same-instance same-epoch reopen preserves applied_seqs, so attempt 1 receives
+    //    the cached LeaseGranted with the original epoch, tracks the lease, and records
+    //    no possible_orphan.
+    let f1 = mount_a
+        .create(ROOT_INODE, "same_epoch_file.bin", 0o644, 0, 0)
+        .unwrap();
+    let sid_before_file = mount_a.session_info().session_id;
+    transport_a
+        .state
+        .lock()
+        .unwrap()
+        .acquire_file_faults
+        .push_back((
+            FaultMode::AfterApply,
+            VolumeClientError::Disconnected("lost file grant reply".into()),
+        ));
+
+    let h = mount_a
+        .open(f1.inode, OpenFlags::EXCLUSIVE_WRITE)
+        .expect("replayed file acquire at same epoch must return original grant from dedup table");
+    let srv_file_epoch = srv.file_lease_epoch(f1.inode, job_a).unwrap();
+    assert_ne!(
+        mount_a.session_info().session_id,
+        sid_before_file,
+        "disconnect must have triggered a session reopen"
+    );
+    assert_eq!(
+        mount_a.file_lease(f1.inode),
+        Some((LeaseMode::Exclusive, srv_file_epoch))
+    );
+    assert_eq!(
+        mount_a.debug_possible_orphan_count(),
+        0,
+        "replayed applied file acquire answered from dedup table must record no possible_orphan"
+    );
+    mount_a.close(h).unwrap();
+    assert_eq!(mount_a.file_lease(f1.inode), None);
+    assert!(!srv.has_file_lease(f1.inode, job_a));
+
+    // 2. Dir AcquireDirLease: attempt 0 applies then disconnects before reply.
+    //    Same-instance same-epoch reopen replays from applied_seqs, returns the original
+    //    DirLeaseGranted, tracks the dir lease, and records no possible_orphan.
+    let d1 = mount_a
+        .mkdir(ROOT_INODE, "same_epoch_dir", 0o755, 0, 0)
+        .unwrap();
+    let sid_before_dir = mount_a.session_info().session_id;
+    transport_a
+        .state
+        .lock()
+        .unwrap()
+        .acquire_dir_faults
+        .push_back((
+            FaultMode::AfterApply,
+            VolumeClientError::Disconnected("lost dir grant reply".into()),
+        ));
+
+    let granted_dir_epoch = mount_a
+        .acquire_dir_lease(d1.inode)
+        .expect("replayed dir acquire at same epoch must return original grant from dedup table");
+    let srv_dir_epoch = srv.dir_lease_epoch(d1.inode, job_a).unwrap();
+    assert_ne!(
+        mount_a.session_info().session_id,
+        sid_before_dir,
+        "disconnect must have triggered a session reopen"
+    );
+    assert_eq!(granted_dir_epoch, srv_dir_epoch);
+    assert_eq!(mount_a.dir_lease(d1.inode), Some(srv_dir_epoch));
+    assert_eq!(
+        mount_a.debug_possible_orphan_count(),
+        0,
+        "replayed applied dir acquire answered from dedup table must record no possible_orphan"
+    );
 }
 
 #[test]
@@ -9924,6 +10106,434 @@ fn acquire_blob_io_or_not_leader_after_apply_records_possible_orphan() {
         assert_eq!(mount_a.debug_possible_orphan_count(), 0);
         assert!(!mount_a.may_hold_any_lease());
     }
+}
+
+struct ReopenGateState {
+    /// Number of non-OpenSession requests to hold until `fail_gate_target` arrive, then fail all.
+    fail_gate_target: usize,
+    fail_gate_arrived: usize,
+    /// If true, pause the next `OpenSession` AFTER server execution until `release_open` is set.
+    pause_next_open: bool,
+    open_paused_count: usize,
+    release_open: bool,
+    open_calls: usize,
+    open_in_flight: usize,
+    open_max_concurrent: usize,
+}
+
+struct ReopenGateTransport {
+    srv: Arc<MockVolumeServer>,
+    state: Mutex<ReopenGateState>,
+    cv: std::sync::Condvar,
+}
+
+impl ReopenGateTransport {
+    fn new(srv: Arc<MockVolumeServer>) -> Arc<Self> {
+        Arc::new(Self {
+            srv,
+            state: Mutex::new(ReopenGateState {
+                fail_gate_target: 0,
+                fail_gate_arrived: 0,
+                pause_next_open: false,
+                open_paused_count: 0,
+                release_open: false,
+                open_calls: 0,
+                open_in_flight: 0,
+                open_max_concurrent: 0,
+            }),
+            cv: std::sync::Condvar::new(),
+        })
+    }
+
+    fn wait_cond(
+        &self,
+        timeout: Duration,
+        label: &str,
+        mut pred: impl FnMut(&ReopenGateState) -> bool,
+    ) {
+        let deadline = Instant::now() + timeout;
+        let mut st = self.state.lock().unwrap();
+        while !pred(&st) {
+            let now = Instant::now();
+            assert!(now < deadline, "timed out waiting for {label}");
+            let (guard, _) = self.cv.wait_timeout(st, deadline - now).unwrap();
+            st = guard;
+        }
+    }
+}
+
+impl VolumeTransport for ReopenGateTransport {
+    fn send_request(
+        &self,
+        env: VolumeRequestEnvelope,
+    ) -> Result<VolumeResponse, VolumeClientError> {
+        if matches!(env.request, VolumeRequest::OpenSession { .. }) {
+            let should_pause = {
+                let mut st = self.state.lock().unwrap();
+                st.open_calls += 1;
+                st.open_in_flight += 1;
+                if st.open_in_flight > st.open_max_concurrent {
+                    st.open_max_concurrent = st.open_in_flight;
+                }
+                let p = st.pause_next_open;
+                if p {
+                    st.pause_next_open = false;
+                }
+                self.cv.notify_all();
+                p
+            };
+
+            let res = self.srv.handle_envelope(env);
+
+            if should_pause {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                let mut st = self.state.lock().unwrap();
+                st.open_paused_count += 1;
+                self.cv.notify_all();
+                while !st.release_open {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        st.open_in_flight -= 1;
+                        self.cv.notify_all();
+                        panic!("timed out waiting for test to release paused OpenSession");
+                    }
+                    let (guard, _) = self.cv.wait_timeout(st, deadline - now).unwrap();
+                    st = guard;
+                }
+                st.open_in_flight -= 1;
+                self.cv.notify_all();
+            } else {
+                let mut st = self.state.lock().unwrap();
+                st.open_in_flight -= 1;
+                self.cv.notify_all();
+            }
+            return res;
+        }
+
+        // Non-OpenSession request: coordinate simultaneous disconnect failure if armed.
+        let fail_now = {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut st = self.state.lock().unwrap();
+            if st.fail_gate_target > 0 && st.fail_gate_arrived < st.fail_gate_target {
+                st.fail_gate_arrived += 1;
+                self.cv.notify_all();
+                while st.fail_gate_arrived < st.fail_gate_target {
+                    let now = Instant::now();
+                    assert!(
+                        now < deadline,
+                        "timed out waiting for peer thread at fail_gate"
+                    );
+                    let (guard, _) = self.cv.wait_timeout(st, deadline - now).unwrap();
+                    st = guard;
+                }
+                true
+            } else {
+                false
+            }
+        };
+        if fail_now {
+            return Err(VolumeClientError::Disconnected(
+                "synchronized disconnect on old session".into(),
+            ));
+        }
+
+        self.srv.handle_envelope(env)
+    }
+}
+
+fn join_with_timeout<T: Send + 'static>(
+    handle: thread::JoinHandle<T>,
+    timeout: Duration,
+    label: &str,
+) -> T {
+    let deadline = Instant::now() + timeout;
+    while !handle.is_finished() {
+        assert!(Instant::now() < deadline, "timed out joining {label}");
+        thread::sleep(Duration::from_millis(2));
+    }
+    handle.join().unwrap_or_else(|_| panic!("{label} panicked"))
+}
+
+#[test]
+fn concurrent_reopen_if_unchanged_sends_single_open_session_and_stores_current_id() {
+    let srv = MockVolumeServer::new(340);
+    let transport = ReopenGateTransport::new(Arc::clone(&srv));
+    let job = JobId::new(0, 40);
+
+    let (session, _) = VolumeSession::open(
+        340,
+        job,
+        PlacementEpoch(1),
+        Vec::new(),
+        Arc::clone(&transport),
+    )
+    .unwrap();
+    let session = Arc::new(session);
+    let initial_sid = session.info().session_id;
+    assert_eq!(srv.active_session_id(job), Some(initial_sid));
+
+    // Arm gate so both worker threads fail on `initial_sid` simultaneously, and pause the
+    // first OpenSession after server execution so the second thread reaches reopen_lock
+    // while the first OpenSession is in flight.
+    {
+        let mut st = transport.state.lock().unwrap();
+        st.fail_gate_target = 2;
+        st.fail_gate_arrived = 0;
+        st.pause_next_open = true;
+        st.release_open = false;
+        st.open_calls = 0;
+        st.open_max_concurrent = 0;
+    }
+
+    let s1 = Arc::clone(&session);
+    let t1 = thread::spawn(move || s1.call(VolumeRequest::Getattr { inode: ROOT_INODE }));
+    let s2 = Arc::clone(&session);
+    let t2 = thread::spawn(move || s2.call(VolumeRequest::Getattr { inode: ROOT_INODE }));
+
+    // Wait until the winning thread's OpenSession has executed on the mock and paused.
+    transport.wait_cond(Duration::from_secs(5), "first reopen paused", |st| {
+        st.open_paused_count == 1
+    });
+    // Give the losing thread time to reach `reopen_if_unchanged` and block on `reopen_lock`.
+    thread::sleep(Duration::from_millis(50));
+    {
+        let mut st = transport.state.lock().unwrap();
+        assert_eq!(
+            st.open_calls, 1,
+            "second thread must wait on reopen_lock and not send a concurrent OpenSession"
+        );
+        assert_eq!(st.open_max_concurrent, 1);
+        st.release_open = true;
+        transport.cv.notify_all();
+    }
+
+    let r1 = join_with_timeout(t1, Duration::from_secs(5), "worker t1").unwrap();
+    let r2 = join_with_timeout(t2, Duration::from_secs(5), "worker t2").unwrap();
+    assert!(matches!(r1, VolumeResponse::Getattr { .. }));
+    assert!(matches!(r2, VolumeResponse::Getattr { .. }));
+
+    let st = transport.state.lock().unwrap();
+    assert_eq!(
+        st.open_calls, 1,
+        "exactly one OpenSession must be sent when two threads fail on the same session"
+    );
+    assert_eq!(st.open_max_concurrent, 1);
+    drop(st);
+
+    let stored_sid = session.info().session_id;
+    assert_ne!(stored_sid, initial_sid);
+    assert_eq!(
+        Some(stored_sid),
+        srv.active_session_id(job),
+        "stored session_id must match the service's current active session"
+    );
+
+    // Subsequent call succeeds without another OpenSession.
+    assert!(matches!(
+        session
+            .call(VolumeRequest::Getattr { inode: ROOT_INODE })
+            .unwrap(),
+        VolumeResponse::Getattr { .. }
+    ));
+    assert_eq!(transport.state.lock().unwrap().open_calls, 1);
+}
+
+#[test]
+fn reconnect_racing_reopen_serializes_open_session_and_stores_servers_current_id() {
+    let srv = MockVolumeServer::new(341);
+    let transport = ReopenGateTransport::new(Arc::clone(&srv));
+    let job = JobId::new(0, 41);
+
+    let (session, _) = VolumeSession::open(
+        341,
+        job,
+        PlacementEpoch(1),
+        Vec::new(),
+        Arc::clone(&transport),
+    )
+    .unwrap();
+    let session = Arc::new(session);
+    let sid1 = session.info().session_id;
+
+    // Ordering A: `reconnect(PlacementEpoch(2))` holds `reopen_lock` while a failing `call`
+    // enters `reopen_if_unchanged(sid1)`. Only ONE OpenSession (from reconnect) must be sent.
+    {
+        let mut st = transport.state.lock().unwrap();
+        st.fail_gate_target = 1;
+        st.fail_gate_arrived = 0;
+        st.pause_next_open = true;
+        st.open_paused_count = 0;
+        st.release_open = false;
+        st.open_calls = 0;
+        st.open_max_concurrent = 0;
+    }
+
+    let s_rec = Arc::clone(&session);
+    let t_rec = thread::spawn(move || s_rec.reconnect(PlacementEpoch(2)));
+    transport.wait_cond(
+        Duration::from_secs(5),
+        "reconnect OpenSession paused",
+        |st| st.open_paused_count == 1,
+    );
+
+    // Launch a call that fails on `sid1` while `reconnect` is still inside `OpenSession`.
+    let s_call = Arc::clone(&session);
+    let t_call = thread::spawn(move || s_call.call(VolumeRequest::Getattr { inode: ROOT_INODE }));
+    transport.wait_cond(Duration::from_secs(5), "call failed on sid1", |st| {
+        st.fail_gate_arrived == 1
+    });
+    thread::sleep(Duration::from_millis(50));
+    {
+        let mut st = transport.state.lock().unwrap();
+        assert_eq!(
+            st.open_calls, 1,
+            "reopen_if_unchanged must wait on reopen_lock while reconnect is opening"
+        );
+        st.release_open = true;
+        transport.cv.notify_all();
+    }
+
+    let rec_out = join_with_timeout(t_rec, Duration::from_secs(5), "reconnect A").unwrap();
+    let call_out = join_with_timeout(t_call, Duration::from_secs(5), "call A").unwrap();
+    assert!(matches!(call_out, VolumeResponse::Getattr { .. }));
+    assert_ne!(rec_out.session_id, sid1);
+    assert_eq!(session.info().session_id, rec_out.session_id);
+    assert_eq!(session.info().placement_epoch, PlacementEpoch(2));
+    assert_eq!(srv.active_session_id(job), Some(rec_out.session_id));
+    {
+        let st = transport.state.lock().unwrap();
+        assert_eq!(
+            st.open_calls, 1,
+            "after reconnect stores the new session id, waiting reopen_if_unchanged must not open again"
+        );
+        assert_eq!(st.open_max_concurrent, 1);
+    }
+
+    // Ordering B: `reopen_if_unchanged` acquires `reopen_lock` first and pauses AFTER the server
+    // allocates S3 (evicting S2), while `reconnect(PlacementEpoch(2))` races it.
+    // Without `reopen_lock`, reconnect could allocate S4 (evicting S3), store S4, and then
+    // `reopen_if_unchanged` would overwrite `st.session_id` with the evicted S3!
+    {
+        let mut st = transport.state.lock().unwrap();
+        st.fail_gate_target = 1;
+        st.fail_gate_arrived = 0;
+        st.pause_next_open = true;
+        st.open_paused_count = 0;
+        st.release_open = false;
+        st.open_calls = 0;
+        st.open_max_concurrent = 0;
+    }
+
+    let s_call2 = Arc::clone(&session);
+    let t_call2 = thread::spawn(move || s_call2.call(VolumeRequest::Getattr { inode: ROOT_INODE }));
+    transport.wait_cond(Duration::from_secs(5), "reopen OpenSession paused", |st| {
+        st.open_paused_count == 1
+    });
+
+    let s_rec2 = Arc::clone(&session);
+    let t_rec2 = thread::spawn(move || s_rec2.reconnect(PlacementEpoch(2)));
+    thread::sleep(Duration::from_millis(50));
+    {
+        let mut st = transport.state.lock().unwrap();
+        assert_eq!(
+            st.open_calls, 1,
+            "reconnect must block on reopen_lock until in-flight reopen finishes storing its session id"
+        );
+        assert_eq!(st.open_max_concurrent, 1);
+        st.release_open = true;
+        transport.cv.notify_all();
+    }
+
+    let rec_out2 = join_with_timeout(t_rec2, Duration::from_secs(5), "reconnect B").unwrap();
+    let call_out2 = join_with_timeout(t_call2, Duration::from_secs(5), "call B").unwrap();
+    assert!(matches!(call_out2, VolumeResponse::Getattr { .. }));
+    assert_eq!(
+        session.info().session_id,
+        srv.active_session_id(job).unwrap(),
+        "stored session_id must match the service's current active session (never an evicted id)"
+    );
+    assert_eq!(session.info().session_id, rec_out2.session_id);
+    assert_eq!(transport.state.lock().unwrap().open_max_concurrent, 1);
+
+    // Subsequent call must succeed immediately with zero extra OpenSession RPCs.
+    let opens_before = transport.state.lock().unwrap().open_calls;
+    assert!(matches!(
+        session
+            .call(VolumeRequest::Getattr { inode: ROOT_INODE })
+            .unwrap(),
+        VolumeResponse::Getattr { .. }
+    ));
+    assert_eq!(transport.state.lock().unwrap().open_calls, opens_before);
+}
+
+#[test]
+fn restore_resume_same_epoch_from_older_snapshot_does_not_replay_cached_reply_of_different_request()
+{
+    let srv = MockVolumeServer::new(342);
+    let blobs = MockBlobStore::new();
+    let job = JobId::new(0, 42);
+
+    let orig = SharedVolumeMount::mount(
+        MountConfig::new(342, job, PlacementEpoch(1)),
+        Arc::clone(&srv),
+        Arc::clone(&blobs),
+        Arc::clone(&blobs),
+    )
+    .unwrap();
+    let orig_instance = orig.session_info().client_instance;
+    assert_ne!(orig_instance, 0);
+
+    // Take a mount snapshot before the original mount issues another mutating request.
+    let snap = orig.export_mount_state();
+    let encoded = snap.encode().unwrap();
+    let decoded = VolumeMountSnapshot::decode(&encoded).unwrap();
+    let shared_seq = decoded.next_seq;
+
+    // Original mount keeps running after the snapshot and creates "file_a.txt" under `shared_seq`.
+    let attr_a = orig.create(ROOT_INODE, "file_a.txt", 0o644, 0, 0).unwrap();
+    assert_eq!(
+        srv.lookup_child(ROOT_INODE, "file_a.txt"),
+        Some(attr_a.inode)
+    );
+
+    // Restore-resume from the older snapshot at the SAME placement epoch.
+    let (resumed, revoked) = SharedVolumeMount::restore_resume(
+        &decoded,
+        PlacementEpoch(1),
+        Arc::clone(&srv),
+        Arc::clone(&blobs),
+        Arc::clone(&blobs),
+    )
+    .unwrap();
+    assert!(revoked.is_empty());
+    assert_eq!(resumed.session_info().next_seq, shared_seq);
+
+    // Run a different mutating request (`Create` of "file_b.txt") on the restored mount; it
+    // carries the exact same sequence number `shared_seq`.
+    let attr_b = resumed
+        .create(ROOT_INODE, "file_b.txt", 0o644, 0, 0)
+        .unwrap();
+
+    // Assert that "file_b.txt" exists on the service with its own inode and the reply is B's, not A's.
+    assert_ne!(
+        attr_b.inode, attr_a.inode,
+        "restored mount's Create(file_b.txt) must not receive cached Create(file_a.txt) reply"
+    );
+    assert_eq!(
+        srv.lookup_child(ROOT_INODE, "file_b.txt"),
+        Some(attr_b.inode),
+        "file_b.txt must exist on the service with the returned inode"
+    );
+    assert_eq!(
+        srv.lookup_child(ROOT_INODE, "file_a.txt"),
+        Some(attr_a.inode),
+        "file_a.txt must remain on the service with its own inode"
+    );
+    assert_ne!(
+        resumed.session_info().client_instance,
+        orig_instance,
+        "restore_resume must allocate a fresh client_instance"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -10722,6 +11332,86 @@ fn sync_mount_handles_transport_pushed_recall_without_polling() {
     assert_eq!(mount_b.read(hb, 0, 64).unwrap(), b"pushed-recall-payload");
     mount_b.close(hb).unwrap();
     mount_a.close(h).unwrap();
+}
+
+#[test]
+fn announce_pause_not_replayed_after_lost_reply_and_reconnect() {
+    let srv = MockVolumeServer::new(335);
+    let job_a = JobId::new(0, 1);
+    let (session, revoked) = VolumeSession::open_with_retries(
+        335,
+        job_a,
+        PlacementEpoch(1),
+        vec![],
+        Arc::clone(&srv),
+        0,
+    )
+    .unwrap();
+    assert!(revoked.is_empty());
+    let t_pause = 9_999_999_999u64;
+
+    // Attempt 0 applies AnnouncePause at epoch 1 and loses its reply, exhausting retries (0).
+    srv.set_disconnect_after_apply(1);
+    let err = session.announce_pause(t_pause).unwrap_err();
+    assert!(
+        err.is_transient_disconnect(),
+        "expected transient disconnect, got {err:?}"
+    );
+    assert_eq!(session.info().placement_epoch, PlacementEpoch(1));
+    assert!(
+        session.pending_unacked_seqs().is_empty(),
+        "failed announce_pause must not leave an entry in pending_unacked"
+    );
+
+    let pause_rpcs: Vec<_> = srv
+        .rpc_log()
+        .into_iter()
+        .filter(|r| matches!(r.request, VolumeRequest::AnnouncePause { .. }))
+        .collect();
+    assert_eq!(pause_rpcs.len(), 1);
+    assert!(
+        pause_rpcs.iter().all(|r| r.seq == 0),
+        "untracked AnnouncePause must use seq=0: {pause_rpcs:?}"
+    );
+
+    // Explicit reconnect at a newer epoch must NOT replay the prior-epoch AnnouncePause.
+    let log_start = srv.rpc_log().len();
+    let outcome = session.reconnect(PlacementEpoch(2)).unwrap();
+    assert!(
+        outcome.replayed.is_empty(),
+        "reconnect(E+1) must not replay prior-epoch AnnouncePause: {:?}",
+        outcome.replayed
+    );
+    let sent_on_new_session = &srv.rpc_log()[log_start..];
+    assert!(
+        !sent_on_new_session
+            .iter()
+            .any(|r| matches!(r.request, VolumeRequest::AnnouncePause { .. })),
+        "no AnnouncePause may be sent on the new session after reconnect: {sent_on_new_session:?}"
+    );
+
+    // A transient disconnect within the same epoch still auto-retries and succeeds when
+    // max_reconnect_retries > 0.
+    let job_b = JobId::new(0, 2);
+    let (retry_session, _) = VolumeSession::open_with_retries(
+        335,
+        job_b,
+        PlacementEpoch(1),
+        vec![],
+        Arc::clone(&srv),
+        1,
+    )
+    .unwrap();
+    let sid_b1 = retry_session.info().session_id;
+    srv.set_disconnect_after_apply(1);
+    retry_session.announce_pause(t_pause + 1_000).unwrap();
+    assert_ne!(
+        retry_session.info().session_id,
+        sid_b1,
+        "transient disconnect during announce_pause must reopen and retry within the same epoch"
+    );
+    assert_eq!(retry_session.info().placement_epoch, PlacementEpoch(1));
+    assert!(retry_session.pending_unacked_seqs().is_empty());
 }
 
 // ---------------------------------------------------------------------------

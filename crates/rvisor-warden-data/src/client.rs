@@ -11,6 +11,7 @@ use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::time::Duration;
 
+use rvisor_protocol::JobId;
 use rvisor_ring::{RingEndpoint, RingPair};
 
 use super::error::WardenDataError;
@@ -92,7 +93,7 @@ pub struct QueuePutAck {
 /// Shared-memory IPC client connecting a warden sandbox to its local `WorkerDataDaemon`.
 #[derive(Debug)]
 pub struct WardenDataClient {
-    sandbox_id: u64,
+    job_id: JobId,
     endpoint: RingEndpoint,
     negotiated_version: u16,
     hello_done: bool,
@@ -119,11 +120,11 @@ impl WardenDataClient {
     /// `rvisor_ring::RingPair` transferred over `SCM_RIGHTS`, and negotiate the `RVDR` version.
     pub fn connect_unix(
         socket_path: impl AsRef<Path>,
-        sandbox_id: u64,
+        job_id: JobId,
     ) -> Result<Self, WardenDataError> {
         Self::connect_unix_with_config(
             socket_path,
-            sandbox_id,
+            job_id,
             DEFAULT_WARDEN_SPIN_ITERS,
             Some(DEFAULT_RPC_TIMEOUT),
         )
@@ -133,7 +134,7 @@ impl WardenDataClient {
     /// RPC timeout.
     pub fn connect_unix_with_config(
         socket_path: impl AsRef<Path>,
-        sandbox_id: u64,
+        job_id: JobId,
         spin_iters: u32,
         timeout: Option<Duration>,
     ) -> Result<Self, WardenDataError> {
@@ -145,27 +146,27 @@ impl WardenDataClient {
         let _ = stream.set_read_timeout(None);
         let _ = stream.set_write_timeout(None);
         drop(stream);
-        Self::connect_endpoint_with_timeout(endpoint, sandbox_id, timeout)
+        Self::connect_endpoint_with_timeout(endpoint, job_id, timeout)
     }
 
     /// Wrap an already-established [`RingEndpoint`] (e.g. from [`RingPair::create`]) and run the
     /// `Hello` / `HelloAck` handshake.
     pub fn connect_endpoint(
         endpoint: RingEndpoint,
-        sandbox_id: u64,
+        job_id: JobId,
     ) -> Result<Self, WardenDataError> {
-        Self::connect_endpoint_with_timeout(endpoint, sandbox_id, Some(DEFAULT_RPC_TIMEOUT))
+        Self::connect_endpoint_with_timeout(endpoint, job_id, Some(DEFAULT_RPC_TIMEOUT))
     }
 
     /// Wrap an already-established [`RingEndpoint`] with an explicit per-RPC timeout.
     pub fn connect_endpoint_with_timeout(
         endpoint: RingEndpoint,
-        sandbox_id: u64,
+        job_id: JobId,
         timeout: Option<Duration>,
     ) -> Result<Self, WardenDataError> {
         let prealloc = (endpoint.tx().max_msg_len() as usize).min(64 * 1024);
         let mut client = Self {
-            sandbox_id,
+            job_id,
             endpoint,
             negotiated_version: WORKER_DATA_PROTO_VERSION,
             hello_done: false,
@@ -188,9 +189,9 @@ impl WardenDataClient {
         self.timeout = timeout;
     }
 
-    /// Return this client's sandbox identifier.
-    pub const fn sandbox_id(&self) -> u64 {
-        self.sandbox_id
+    /// Return this client's job identifier.
+    pub const fn job_id(&self) -> JobId {
+        self.job_id
     }
 
     /// Return the negotiated `RVDR` wire protocol version.
@@ -744,7 +745,7 @@ impl WardenDataClient {
             req_id,
             MIN_WORKER_DATA_PROTO_VERSION,
             WORKER_DATA_PROTO_VERSION,
-            self.sandbox_id,
+            self.job_id,
         )?;
         let (op, header_version) = self.exchange(req_id)?;
         match op {
