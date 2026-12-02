@@ -36,6 +36,8 @@ pub mod maintenance;
 pub mod meta;
 pub mod signal;
 pub mod transaction;
+#[cfg(target_os = "linux")]
+pub mod vivid_init;
 
 use std::collections::BTreeMap;
 use std::env;

@@ -16,7 +16,7 @@
 //!   `snapshot_runsc_bench` (snapshot), and `v7_workload_bench` (shared-volume V7) harnesses
 //! - `local-stack [args...]`: runs the one-command local stack (`rvisor local up`)
 //! - `e2e [args...]`: runs the Python SDK and bench workload unit tests and `e2e/run_e2e.py`
-//! - `fixtures [--arch arm64|x86_64|all] [--ubuntu] [--vivid] [--vivid-agent <path|built>]`: builds the
+//! - `fixtures [--arch arm64|x86_64|all] [--ubuntu] [--vivid] [--vivid-agent <path|built>] [--vivid-initrd]`: builds the
 //!   musl-static gate test binaries under `target/fixtures/` and fetches a pinned static musl
 //!   `busybox`; `--ubuntu` also fetches and unpacks a pinned Ubuntu 24.04 root filesystem;
 //!   `--vivid` builds the x86-64 and/or arm64 Vivid guest kernel (`vmlinux`/`bzImage` on x86-64,
@@ -25,6 +25,7 @@
 //!   `target/fixtures/arm64-vivid/` (choices and costs in `BENCHMARKS.md`)
 //! - `-V`, `--version`, `version`: prints the `vN` binary version tag (`xtask v1`)
 
+mod newc;
 mod untar;
 mod vivid_fixture;
 
@@ -139,7 +140,7 @@ fn print_usage() {
          \x20 local-stack [up|smoke] [--no-build] [--release] [args...]\n\
          \x20                                        Build fresh binaries and run `rvisor local <up|smoke>`\n\
          \x20 e2e [--no-build] [args...]             Run Python SDK unit tests and `e2e/run_e2e.py`\n\
-         \x20 fixtures [--arch arm64|x86_64|all] [--ubuntu] [--vivid] [--vivid-agent <path|built>]\n\
+         \x20 fixtures [--arch arm64|x86_64|all] [--ubuntu] [--vivid] [--vivid-agent <path|built>] [--vivid-initrd]\n\
          \x20                                        Build musl-static gate test fixtures; with --ubuntu, also\n\
          \x20                                        fetch and unpack the pinned Ubuntu 24.04 root filesystem;\n\
          \x20                                        with --vivid, build the x86-64 and/or arm64 Vivid guest kernel\n\
@@ -844,12 +845,14 @@ struct FixtureArgs {
     ubuntu: bool,
     vivid: bool,
     vivid_agent: Option<PathBuf>,
+    vivid_initrd: bool,
 }
 
 fn parse_fixture_args(args: &[String]) -> Result<FixtureArgs, String> {
     let mut arch = FixtureArch::Auto;
     let mut ubuntu = false;
     let mut vivid = false;
+    let mut vivid_initrd = false;
     let mut vivid_agent: Option<PathBuf> = None;
     let mut i = 0;
     while i < args.len() {
@@ -881,6 +884,7 @@ fn parse_fixture_args(args: &[String]) -> Result<FixtureArgs, String> {
             }
             "--ubuntu" => ubuntu = true,
             "--vivid" => vivid = true,
+            "--vivid-initrd" => vivid_initrd = true,
             "--vivid-agent" => {
                 i += 1;
                 let Some(val) = args.get(i).map(String::as_str) else {
@@ -895,11 +899,14 @@ fn parse_fixture_args(args: &[String]) -> Result<FixtureArgs, String> {
             }
             other => {
                 return Err(format!(
-                    "unknown `fixtures` argument `{other}` (usage: cargo xtask fixtures [--arch arm64|x86_64|all] [--ubuntu] [--vivid] [--vivid-agent <path|built>])"
+                    "unknown `fixtures` argument `{other}` (usage: cargo xtask fixtures [--arch arm64|x86_64|all] [--ubuntu] [--vivid] [--vivid-agent <path|built>] [--vivid-initrd])"
                 ));
             }
         }
         i += 1;
+    }
+    if vivid_initrd && !vivid {
+        return Err("`--vivid-initrd` requires `--vivid`".into());
     }
     if vivid_agent.is_some() && !vivid {
         return Err("`--vivid-agent` requires `--vivid`".into());
@@ -919,6 +926,7 @@ fn parse_fixture_args(args: &[String]) -> Result<FixtureArgs, String> {
         ubuntu,
         vivid,
         vivid_agent,
+        vivid_initrd,
     })
 }
 
@@ -1052,18 +1060,18 @@ fn cmd_fixtures(root: &Path, args: &[String]) -> Result<(), String> {
             vivid_fixture::VividArch::X86_64 => x86_64_dir.as_deref(),
         };
         let busybox_path = ensure_vivid_busybox(root, existing_dir, vivid_arch)?;
-        let agent = match parsed.vivid_agent.as_deref() {
-            Some(path) if path == Path::new("built") => Some(build_vivid_agent(root, vivid_arch)?),
-            path => path.map(Path::to_owned),
+        let disk_agent = parsed.vivid_agent.as_deref();
+        let build_agent = disk_agent == Some(Path::new("built"));
+        let built = (parsed.vivid_initrd || build_agent)
+            .then(|| build_vivid_agent(root, vivid_arch))
+            .transpose()?;
+        let agent = if build_agent {
+            built.as_deref()
+        } else {
+            disk_agent
         };
-        let outcome = match vivid_arch {
-            vivid_fixture::VividArch::Arm64 => {
-                vivid_fixture::build_arm64(root, &busybox_path, agent.as_deref())?
-            }
-            vivid_fixture::VividArch::X86_64 => {
-                vivid_fixture::build_x86_64(root, &busybox_path, agent.as_deref())?
-            }
-        };
+        let init = built.as_deref().filter(|_| parsed.vivid_initrd);
+        let outcome = vivid_fixture::build_vivid(vivid_arch, root, &busybox_path, agent, init)?;
         if outcome.reused {
             println!(
                 "==> Reusing cached {} Vivid fixture in {} (stamp and artifact digests verified)",
@@ -1075,7 +1083,12 @@ fn cmd_fixtures(root: &Path, args: &[String]) -> Result<(), String> {
                 "==> Built {} Vivid fixture (Linux {}, {}) in {}",
                 vivid_arch.name(),
                 vivid_fixture::VIVID_KERNEL_VERSION,
-                vivid_arch.artifact_names().join(", "),
+                vivid_arch.artifact_names().join(", ")
+                    + if parsed.vivid_initrd {
+                        ", initrd.cpio"
+                    } else {
+                        ""
+                    },
                 outcome.out_dir.display()
             );
         }
@@ -2904,6 +2917,7 @@ mod tests {
                 arch: FixtureArch::Auto,
                 ubuntu: false,
                 vivid: false,
+                vivid_initrd: false,
                 vivid_agent: None,
             }
         );
@@ -2913,6 +2927,7 @@ mod tests {
                 arch: FixtureArch::Arm64,
                 ubuntu: false,
                 vivid: false,
+                vivid_initrd: false,
                 vivid_agent: None,
             }
         );
@@ -2922,6 +2937,7 @@ mod tests {
                 arch: FixtureArch::X86_64,
                 ubuntu: false,
                 vivid: false,
+                vivid_initrd: false,
                 vivid_agent: None,
             }
         );
@@ -2931,6 +2947,7 @@ mod tests {
                 arch: FixtureArch::All,
                 ubuntu: true,
                 vivid: false,
+                vivid_initrd: false,
                 vivid_agent: None,
             }
         );
@@ -2940,6 +2957,7 @@ mod tests {
                 arch: FixtureArch::Auto,
                 ubuntu: true,
                 vivid: false,
+                vivid_initrd: false,
                 vivid_agent: None,
             }
         );
@@ -2949,6 +2967,7 @@ mod tests {
                 arch: FixtureArch::X86_64,
                 ubuntu: false,
                 vivid: true,
+                vivid_initrd: false,
                 vivid_agent: None,
             }
         );
@@ -2958,6 +2977,7 @@ mod tests {
                 arch: FixtureArch::Arm64,
                 ubuntu: false,
                 vivid: true,
+                vivid_initrd: false,
                 vivid_agent: None,
             }
         );
@@ -2967,6 +2987,7 @@ mod tests {
                 arch: FixtureArch::All,
                 ubuntu: false,
                 vivid: true,
+                vivid_initrd: false,
                 vivid_agent: None,
             }
         );
@@ -2984,6 +3005,7 @@ mod tests {
                 arch: FixtureArch::X86_64,
                 ubuntu: true,
                 vivid: true,
+                vivid_initrd: false,
                 vivid_agent: Some(PathBuf::from("/tmp/agent")),
             }
         );
@@ -2993,10 +3015,13 @@ mod tests {
                 arch: FixtureArch::Auto,
                 ubuntu: false,
                 vivid: true,
+                vivid_initrd: false,
                 vivid_agent: Some(PathBuf::from("/tmp/agent2")),
             }
         );
         assert!(parse(&["--vivid", "--arch", "all", "--vivid-agent", "built"]).is_ok());
+        assert!(parse(&["--vivid", "--vivid-initrd"]).unwrap().vivid_initrd);
+        assert!(parse(&["--vivid-initrd"]).is_err());
         assert!(parse(&["--vivid-agent", "/tmp/agent"]).is_err());
         assert!(parse(&["--vivid", "--vivid-agent"]).is_err());
         assert!(parse(&["--vivid", "--vivid-agent="]).is_err());

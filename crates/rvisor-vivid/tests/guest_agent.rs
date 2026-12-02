@@ -6,6 +6,7 @@
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -71,8 +72,7 @@ fn all_bytes<R: Read, W: Write>(client: &mut Client<R, W>) {
     assert_eq!(client.exec(req).unwrap(), exited(0, &bytes, b""));
 }
 
-#[test]
-fn guest_agent_serves_on_the_second_console() {
+fn boot(cmdline: &str) -> Option<(TempDir, X86_64Machine, UnixStream)> {
     match OpenOptions::new().read(true).write(true).open("/dev/kvm") {
         Err(err)
             if matches!(
@@ -81,7 +81,7 @@ fn guest_agent_serves_on_the_second_console() {
             ) =>
         {
             eprintln!("skipping guest agent test: /dev/kvm: {err}");
-            return;
+            return None;
         }
         result => drop(result.expect("open /dev/kvm")),
     }
@@ -92,7 +92,7 @@ fn guest_agent_serves_on_the_second_console() {
     let manifest = match fs::read_to_string(fixture.join("MANIFEST")) {
         Err(err) if err.kind() == io::ErrorKind::NotFound && named.is_none() => {
             eprintln!("skipping guest agent test: no fixture has been built");
-            return;
+            return None;
         }
         result => result.expect("read fixture MANIFEST"),
     };
@@ -103,7 +103,7 @@ fn guest_agent_serves_on_the_second_console() {
         // Only the default location may skip: a fixture named on purpose is one to test.
         assert!(named.is_none(), "{} has no agent", fixture.display());
         eprintln!("skipping guest agent test: fixture has no agent");
-        return;
+        return None;
     }
 
     let tmp = TempDir::new();
@@ -118,14 +118,14 @@ fn guest_agent_serves_on_the_second_console() {
     let config = MachineConfig {
         ram_bytes: 256 << 20,
         vcpus: 1,
-        extra_cmdline: "init=/sbin/vivid-init rvisor.agent=/dev/hvc1".into(),
+        extra_cmdline: cmdline.into(),
         console: ConsoleConfig {
             output_capacity: 64 << 10,
             input_capacity: 4096,
             input_queue_size: rvisor_vivid::console::DEFAULT_INPUT_QUEUE_SIZE,
         },
         root_disk: Some(Block::new(backend, false, 256).unwrap()),
-        output_capacity: 0,
+        output_capacity: 64 << 10,
         agent_channel: Some(Default::default()),
         extra: Default::default(),
     };
@@ -134,7 +134,10 @@ fn guest_agent_serves_on_the_second_console() {
     let socket = prepared.take_agent_channel().unwrap();
     socket.set_read_timeout(Some(WAIT)).unwrap();
     socket.set_write_timeout(Some(WAIT)).unwrap();
-    let mut machine = prepared.start().unwrap();
+    Some((tmp, prepared.start().unwrap(), socket))
+}
+
+fn hello(machine: &X86_64Machine, socket: UnixStream) -> Client<UnixStream, UnixStream> {
     assert!(
         machine.wait_console(
             b"serving on /dev/hvc1",
@@ -143,7 +146,16 @@ fn guest_agent_serves_on_the_second_console() {
         "{}",
         String::from_utf8_lossy(&machine.console_output().snapshot())
     );
-    let mut client = Client::hello(socket.try_clone().unwrap(), socket).unwrap();
+    Client::hello(socket.try_clone().unwrap(), socket).unwrap()
+}
+
+#[test]
+fn guest_agent_serves_on_the_second_console() {
+    let Some((_tmp, mut machine, socket)) = boot("init=/sbin/vivid-init rvisor.agent=/dev/hvc1")
+    else {
+        return;
+    };
+    let mut client = hello(&machine, socket);
     assert_eq!(
         client.exec(command(&["/bin/echo", "hello"])).unwrap(),
         exited(0, b"hello\n", b"")
@@ -224,6 +236,90 @@ fn guest_agent_serves_on_the_second_console() {
             .exec(command(&["/bin/cat", "/run/rvisor/events"]))
             .unwrap(),
         exited(0, b"cloned 0\nresumed 1\n", b"")
+    );
+    assert_eq!(machine.stop(), MachineExit::Stopped);
+}
+
+#[test]
+fn pid_one_mounts_its_root_and_reaps_orphans() {
+    let Some((_tmp, mut machine, socket)) =
+        boot("init=/sbin/rvisor-vivid-agent rvisor.agent=/dev/hvc1")
+    else {
+        return;
+    };
+    let mut client = hello(&machine, socket);
+    let mounts = r#"set -e
+        test "$(/bin/busybox readlink /proc/1/exe)" = /sbin/rvisor-vivid-agent
+        for pair in '/proc proc' '/sys sysfs' '/dev devtmpfs' '/run tmpfs'; do
+            set -- $pair
+            grep -q " $1 $2 " /proc/mounts
+        done
+        exit 19"#;
+    assert_eq!(
+        client.exec(command(&["/bin/sh", "-c", mounts])).unwrap(),
+        exited(19, b"", b"")
+    );
+
+    // Keep the adopted child alive until the second exec has checked its parent.
+    let spawn =
+        r#"(while [ ! -e /run/release ]; do sleep 0.1; done) </dev/null >/dev/null 2>&1 & echo $!"#;
+    let result = client.exec(command(&["/bin/sh", "-c", spawn])).unwrap();
+    let WardenExecResult::Exited {
+        exit_code: 0,
+        stdout,
+        stderr,
+    } = result
+    else {
+        panic!("could not start child: {result:?}")
+    };
+    assert!(stderr.is_empty());
+    let pid: u32 = std::str::from_utf8(&stdout)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let check = r#"set -e
+        grep -q '^PPid:[[:space:]]*1$' "/proc/$1/status"
+        touch /run/release
+        for i in $(/bin/busybox seq 50); do
+            [ -d "/proc/$1" ] || exit 0
+            sleep 0.1
+        done
+        cat "/proc/$1/status"
+        exit 1"#;
+    assert_eq!(
+        client
+            .exec(command(&["/bin/sh", "-c", check, "sh", &pid.to_string()]))
+            .unwrap(),
+        exited(0, b"", b"")
+    );
+    assert_eq!(machine.stop(), MachineExit::Stopped);
+}
+
+#[test]
+fn pid_one_reports_the_failed_mount_and_halts() {
+    let Some((_tmp, mut machine, _socket)) = boot(
+        "console=ttyS0 console=hvc0 init=/sbin/rvisor-vivid-agent rvisor.lower=/dev/does-not-exist rvisor.upper=/dev/vda",
+    ) else {
+        return;
+    };
+    assert!(
+        machine.wait_console(
+            b"rvisor-init: mount lower: /dev/does-not-exist:",
+            Instant::now() + WAIT
+        ),
+        "{}",
+        String::from_utf8_lossy(&machine.console_output().snapshot())
+    );
+    assert!(
+        machine.wait_serial(b"System halted", Instant::now() + WAIT),
+        "{}",
+        String::from_utf8_lossy(&machine.serial_output().snapshot())
+    );
+    // Without ACPI this kernel halts in the guest. Only the embedder ends the machine.
+    assert_eq!(
+        machine.wait_exit(Instant::now() + Duration::from_millis(250)),
+        None
     );
     assert_eq!(machine.stop(), MachineExit::Stopped);
 }
