@@ -2617,4 +2617,306 @@ mod group_commit_tests {
             assert!(reopened.query_job(job_id).placement.is_some());
         }
     }
+
+    #[test]
+    fn same_batch_conflicting_placements_reject_second_with_stale_epoch() {
+        let dir = TempWalDir::new("overlay-conflict-place");
+        let shared = SharedShardLog::new(open_durable_shard_log(&dir));
+
+        let job_id = shared
+            .append_create(Some(LeaderTerm(1)), make_create(1), 100)
+            .expect("seed job")
+            .job_id;
+
+        let enter = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let enter_hook = Arc::clone(&enter);
+        let release_hook = Arc::clone(&release);
+        let sync_calls = Arc::new(AtomicUsize::new(0));
+        let sync_calls_hook = Arc::clone(&sync_calls);
+
+        shared.set_wal_sync_hook(Some(Arc::new(move || {
+            if sync_calls_hook.fetch_add(1, Ordering::SeqCst) == 0 {
+                enter_hook.wait();
+                release_hook.wait();
+            }
+            Ok(())
+        })));
+
+        let leader_log = shared.clone();
+        let leader = std::thread::spawn(move || {
+            leader_log
+                .append_create(Some(LeaderTerm(1)), make_create(10), 200)
+                .expect("leader create")
+        });
+        enter.wait();
+
+        let p1 = PlacementRecord::assigned(job_id, 1, Attempt(1), PlacementEpoch(1), 1, 1);
+        let p2 = PlacementRecord::assigned(job_id, 2, Attempt(1), PlacementEpoch(1), 1, 1);
+
+        let log1 = shared.clone();
+        let h1 = std::thread::spawn(move || log1.append_placement(LeaderTerm(1), p1));
+        shared.wait_for_queued_writes(1);
+
+        let log2 = shared.clone();
+        let h2 = std::thread::spawn(move || log2.append_placement(LeaderTerm(1), p2));
+        shared.wait_for_queued_writes(2);
+
+        release.wait();
+
+        let _ = leader.join().expect("leader join");
+        let out1 = h1.join().expect("first placement join");
+        let out2 = h2.join().expect("second placement join");
+
+        assert_eq!(sync_calls.load(Ordering::SeqCst), 2);
+        let committed = out1.expect("first placement must commit");
+        assert_eq!(committed.record.worker_id, 1);
+        assert_eq!(committed.next_epoch, PlacementEpoch(2));
+        assert!(
+            matches!(
+                out2,
+                Err(LogError::StalePlacementEpoch {
+                    job_id: got_job,
+                    expected_min: PlacementEpoch(2),
+                    got: PlacementEpoch(1),
+                }) if got_job == job_id
+            ),
+            "second conflicting placement must fail with StalePlacementEpoch, got {out2:?}"
+        );
+
+        let status = shared.query_job(job_id);
+        assert_eq!(status.placement, Some(p1));
+
+        drop(shared);
+        let reopened = SharedShardLog::new(open_durable_shard_log(&dir));
+        assert_eq!(reopened.query_job(job_id).placement, Some(p1));
+    }
+
+    #[test]
+    fn same_batch_placement_and_exit_match_separate_batches() {
+        let dir_batched = TempWalDir::new("overlay-place-exit-batched");
+        let batched = SharedShardLog::new(open_durable_shard_log(&dir_batched));
+        let dir_sep = TempWalDir::new("overlay-place-exit-separate");
+        let separate = SharedShardLog::new(open_durable_shard_log(&dir_sep));
+
+        let job_batched = batched
+            .append_create(Some(LeaderTerm(1)), make_create(1), 100)
+            .expect("seed batched")
+            .job_id;
+        let job_sep = separate
+            .append_create(Some(LeaderTerm(1)), make_create(1), 100)
+            .expect("seed separate")
+            .job_id;
+        assert_eq!(job_batched, job_sep);
+
+        let placement =
+            PlacementRecord::assigned(job_batched, 7, Attempt(1), PlacementEpoch(1), 1, 1);
+        let exit = ExitRecord {
+            record_version: RECORD_VERSION,
+            job_id: job_batched,
+            reason: ExitReason::Exited,
+            worker_id: 7,
+            epoch: PlacementEpoch(1),
+            attempt: Attempt(1),
+            exit_code: 0,
+            exited_at_unix_ms: 300,
+        };
+
+        let enter = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let enter_hook = Arc::clone(&enter);
+        let release_hook = Arc::clone(&release);
+        let sync_calls = Arc::new(AtomicUsize::new(0));
+        let sync_calls_hook = Arc::clone(&sync_calls);
+
+        batched.set_wal_sync_hook(Some(Arc::new(move || {
+            if sync_calls_hook.fetch_add(1, Ordering::SeqCst) == 0 {
+                enter_hook.wait();
+                release_hook.wait();
+            }
+            Ok(())
+        })));
+
+        let leader_log = batched.clone();
+        let leader = std::thread::spawn(move || {
+            leader_log
+                .append_create(Some(LeaderTerm(1)), make_create(10), 200)
+                .expect("leader create")
+        });
+        enter.wait();
+
+        let place_log = batched.clone();
+        let h_place =
+            std::thread::spawn(move || place_log.append_placement(LeaderTerm(1), placement));
+        batched.wait_for_queued_writes(1);
+
+        let exit_log = batched.clone();
+        let h_exit =
+            std::thread::spawn(move || exit_log.append_exit_with_result(LeaderTerm(1), exit, None));
+        batched.wait_for_queued_writes(2);
+
+        release.wait();
+
+        let _ = leader.join().expect("leader join");
+        let place_out = h_place.join().expect("place join").expect("place commits");
+        let exit_out = h_exit.join().expect("exit join").expect("exit commits");
+
+        assert_eq!(sync_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(place_out.record, placement);
+        assert!(matches!(
+            exit_out,
+            ExitOutcome::Recorded { exit_count: 1, .. }
+        ));
+
+        // Run the identical sequence in separate batches on the reference log.
+        separate
+            .append_create(Some(LeaderTerm(1)), make_create(10), 200)
+            .expect("separate leader create");
+        separate
+            .append_placement(LeaderTerm(1), placement)
+            .expect("separate placement");
+        separate
+            .append_exit_with_result(LeaderTerm(1), exit, None)
+            .expect("separate exit");
+
+        assert_eq!(batched.ping(), separate.ping());
+        assert_eq!(batched.query_job(job_batched), separate.query_job(job_sep));
+        assert_eq!(batched.list_jobs(), separate.list_jobs());
+
+        drop(batched);
+        let reopened = SharedShardLog::new(open_durable_shard_log(&dir_batched));
+        assert_eq!(reopened.query_job(job_batched), separate.query_job(job_sep));
+    }
+
+    #[test]
+    fn same_batch_resume_conflict_and_placement_use_job_overlay() {
+        // Fresh `CreateMode::Create` + placement cannot occur through the public API because
+        // `JobId` is assigned by `ShardLog` during staging and returned only after Phase 3 commits.
+        // `CreateMode::Resume`, however, targets an already-known exited `JobId`, so a resume, a
+        // conflicting second resume, and a placement for the resumed job can all share one batch.
+        let dir_batched = TempWalDir::new("overlay-resume-batched");
+        let batched = SharedShardLog::new(open_durable_shard_log(&dir_batched));
+        let dir_sep = TempWalDir::new("overlay-resume-separate");
+        let separate = SharedShardLog::new(open_durable_shard_log(&dir_sep));
+
+        let seed = |log: &SharedShardLog| {
+            let job_id = log
+                .append_create(Some(LeaderTerm(1)), make_create(1), 100)
+                .expect("create")
+                .job_id;
+            log.append_placement(
+                LeaderTerm(1),
+                PlacementRecord::assigned(job_id, 1, Attempt(1), PlacementEpoch(1), 1, 1),
+            )
+            .expect("initial placement");
+            log.append_exit(
+                LeaderTerm(1),
+                ExitRecord {
+                    record_version: RECORD_VERSION,
+                    job_id,
+                    reason: ExitReason::Exited,
+                    worker_id: 1,
+                    epoch: PlacementEpoch(1),
+                    attempt: Attempt(1),
+                    exit_code: 0,
+                    exited_at_unix_ms: 150,
+                },
+            )
+            .expect("initial exit");
+            job_id
+        };
+
+        let job_id = seed(&batched);
+        assert_eq!(seed(&separate), job_id);
+
+        let make_resume = |req_byte: u8| JobCreateRequest {
+            request_id: [req_byte; 16],
+            flags: CreateFlags::new(
+                CreateMode::Resume,
+                JobTier::OnDemand,
+                PreemptionOutcome::Stop,
+                false,
+            ),
+            job_id,
+            ..make_create(req_byte)
+        };
+        let resume_1 = make_resume(20);
+        let resume_2 = make_resume(21);
+        let placement_2 = PlacementRecord::assigned(job_id, 2, Attempt(2), PlacementEpoch(2), 1, 1);
+
+        let enter = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let enter_hook = Arc::clone(&enter);
+        let release_hook = Arc::clone(&release);
+        let sync_calls = Arc::new(AtomicUsize::new(0));
+        let sync_calls_hook = Arc::clone(&sync_calls);
+
+        batched.set_wal_sync_hook(Some(Arc::new(move || {
+            if sync_calls_hook.fetch_add(1, Ordering::SeqCst) == 0 {
+                enter_hook.wait();
+                release_hook.wait();
+            }
+            Ok(())
+        })));
+
+        let leader_log = batched.clone();
+        let leader = std::thread::spawn(move || {
+            leader_log
+                .append_create(Some(LeaderTerm(1)), make_create(10), 200)
+                .expect("leader create")
+        });
+        enter.wait();
+
+        let log_r1 = batched.clone();
+        let h_r1 =
+            std::thread::spawn(move || log_r1.append_create(Some(LeaderTerm(1)), resume_1, 201));
+        batched.wait_for_queued_writes(1);
+
+        let log_r2 = batched.clone();
+        let h_r2 =
+            std::thread::spawn(move || log_r2.append_create(Some(LeaderTerm(1)), resume_2, 202));
+        batched.wait_for_queued_writes(2);
+
+        let log_p2 = batched.clone();
+        let h_p2 = std::thread::spawn(move || log_p2.append_placement(LeaderTerm(1), placement_2));
+        batched.wait_for_queued_writes(3);
+
+        release.wait();
+
+        let _ = leader.join().expect("leader join");
+        let out_r1 = h_r1.join().expect("resume 1 join");
+        let out_r2 = h_r2.join().expect("resume 2 join");
+        let out_p2 = h_p2.join().expect("placement 2 join");
+
+        assert_eq!(sync_calls.load(Ordering::SeqCst), 2);
+        let r1 = out_r1.expect("first resume must commit");
+        assert_eq!(r1.job_id, job_id);
+        assert!(!r1.deduplicated);
+        assert!(
+            matches!(out_r2, Err(LogError::JobAlreadyLive(got)) if got == job_id),
+            "second resume in same batch must fail with JobAlreadyLive, got {out_r2:?}"
+        );
+        let p2 = out_p2.expect("placement of resumed job in same batch must commit");
+        assert_eq!(p2.record, placement_2);
+        assert_eq!(p2.next_epoch, PlacementEpoch(3));
+
+        // Compare against running the same accepted operations in separate batches.
+        separate
+            .append_create(Some(LeaderTerm(1)), make_create(10), 200)
+            .expect("separate leader create");
+        separate
+            .append_create(Some(LeaderTerm(1)), resume_1, 201)
+            .expect("separate resume");
+        separate
+            .append_placement(LeaderTerm(1), placement_2)
+            .expect("separate placement");
+
+        assert_eq!(batched.ping(), separate.ping());
+        assert_eq!(batched.query_job(job_id), separate.query_job(job_id));
+        assert_eq!(batched.query_job(job_id).incarnation, 2);
+
+        drop(batched);
+        let reopened = SharedShardLog::new(open_durable_shard_log(&dir_batched));
+        assert_eq!(reopened.query_job(job_id), separate.query_job(job_id));
+    }
 }
