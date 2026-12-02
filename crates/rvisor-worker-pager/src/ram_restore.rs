@@ -17,6 +17,7 @@
 //!    concurrent faults to the same unit, and tracking [`RamRestoreCounters`] and bounded
 //!    first-touch order.
 
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::io;
@@ -1408,11 +1409,18 @@ struct PlanBuilder {
 }
 
 impl PlanBuilder {
-    /// One descriptor per cache file: a later answer for the same file is closed here.
+    /// One descriptor per cache file: a later answer for the same file is closed here, after the
+    /// kept descriptor has taken the shared lock that answer may hold.
     fn shared_file(&mut self, file: File, key: Option<(BlobId, (u64, u64))>) -> Arc<File> {
-        match key {
-            Some(key) => Arc::clone(self.files.entry(key).or_insert_with(|| Arc::new(file))),
-            None => Arc::new(file),
+        let Some(key) = key else {
+            return Arc::new(file);
+        };
+        match self.files.entry(key) {
+            Entry::Occupied(kept) => {
+                let _ = kept.get().try_lock_shared();
+                Arc::clone(kept.get())
+            }
+            Entry::Vacant(slot) => Arc::clone(slot.insert(Arc::new(file))),
         }
     }
 
@@ -2849,6 +2857,110 @@ mod tests {
             .on_missing(96 * 1024 + 8192, EXTENT_PAGE_SIZE)
             .unwrap();
         assert_eq!(cold_region.image(), expected);
+    }
+
+    /// Answers each query with the next scripted file, with or without the shared lock.
+    struct ScriptedSource(std::vec::IntoIter<(PathBuf, bool)>);
+
+    impl BlobRangeSource for ScriptedSource {
+        fn query_present(
+            &mut self,
+            _: BlobId,
+            _: u64,
+            _: u64,
+        ) -> Result<Option<ResolvedRange>, PagerError> {
+            let (path, lock) = self.0.next().expect("scripted answer");
+            let file = File::open(path)?;
+            if lock {
+                file.try_lock_shared().expect("shared lock");
+            }
+            Ok(Some(ResolvedRange {
+                file,
+                present_offset: 0,
+                present_len: EXTENT_PAGE_SIZE,
+                total_len: EXTENT_PAGE_SIZE,
+            }))
+        }
+
+        fn resolve_range(
+            &mut self,
+            _: BlobId,
+            _: u64,
+            _: u64,
+        ) -> Result<ResolvedRange, PagerError> {
+            unreachable!()
+        }
+    }
+
+    #[test]
+    fn pieces_of_one_cache_file_share_a_locked_descriptor_and_a_replacement_gets_its_own() {
+        let dir = TempDir::new("shared-fd");
+        let page = EXTENT_PAGE_SIZE as usize;
+        let cache_file = |name: &str, seed| {
+            let path = dir.0.join(name);
+            fs::write(&path, pattern_bytes(page, seed)).unwrap();
+            path
+        };
+        let first = cache_file("first", 1);
+        let other = cache_file("other", 2);
+        let replacement = cache_file("replacement", 3);
+
+        let store = MemoryStore::new();
+        let (blob, _) = store.put_data(&pattern_bytes(page, 1)).unwrap();
+        let (other_blob, _) = store.put_data(&pattern_bytes(page, 2)).unwrap();
+        let runs = [blob, other_blob, blob, blob]
+            .into_iter()
+            .enumerate()
+            .map(|(i, blob_id)| ExtentRun {
+                guest_offset: (i * page) as u64,
+                len: page as u64,
+                source: ExtentSource::Blob {
+                    blob_id,
+                    blob_offset: 0,
+                },
+            })
+            .collect();
+        let leaf = ExtentTreeNode::Leaf {
+            bucket_index: 0,
+            runs,
+        };
+        let (root, _) = store.put_index(&leaf.to_envelope().unwrap()).unwrap();
+        let ram_len = 4 * page;
+        let tree = ExtentTree::load(&store, root, ram_len as u64).unwrap();
+
+        // `blob` is answered from `first` without the lock, from `first` again with it, and then
+        // from the file that replaced it.
+        let mut source = ScriptedSource(
+            vec![
+                (first.clone(), false),
+                (other, true),
+                (first.clone(), true),
+                (replacement, true),
+            ]
+            .into_iter(),
+        );
+        let mut plan = RamRestorePlan::build(&tree, ram_len as u64, &mut source).unwrap();
+        let files: Vec<&Arc<File>> = plan
+            .pieces()
+            .iter()
+            .map(|piece| match piece {
+                RamPiece::Resident { file, .. } => file,
+                _ => panic!("expected a resident piece"),
+            })
+            .collect();
+        assert_eq!(files.len(), 4);
+        assert!(Arc::ptr_eq(files[0], files[2]));
+        assert!(!Arc::ptr_eq(files[0], files[1]));
+        assert!(!Arc::ptr_eq(files[0], files[3]));
+        assert!(matches!(
+            File::open(&first).unwrap().try_lock(),
+            Err(fs::TryLockError::WouldBlock)
+        ));
+
+        let region = Arc::new(MemoryRamRegion::new(ram_len, EXTENT_PAGE_SIZE));
+        plan.apply_resident(&region).unwrap();
+        let expected = [1, 2, 1, 3].map(|seed| pattern_bytes(page, seed)).concat();
+        assert_eq!(region.image(), expected);
     }
 
     #[test]
