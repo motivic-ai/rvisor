@@ -1086,3 +1086,99 @@ fn r3_ptrace_reset_vcpu_fp_isolation_and_destroyed_space() {
     host.release_region(code_b.id).expect("release code B");
     host.release_region(code_a.id).expect("release code A");
 }
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+#[test]
+fn r3_ptrace_set_fp_state_cross_space_return_without_reset() {
+    use rvisor_kernel_arch::Regs;
+    use rvisor_kernel_arch::arm64::FpState;
+    use rvisor_kernel_core::{Exit, Host, Platform, VcpuConfig, VcpuId};
+    use rvisor_kernel_platform::{LinuxHost, PtracePlatform};
+
+    let host = LinuxHost::new();
+    let platform = PtracePlatform::new().expect("PtracePlatform::new");
+    let space_a = platform.new_address_space().expect("space A");
+    let space_b = platform.new_address_space().expect("space B");
+    let vcpu = platform
+        .new_vcpu(&VcpuConfig {
+            id: VcpuId(104),
+            cpu_features: Default::default(),
+        })
+        .expect("new_vcpu");
+
+    let code_addr = 0x0000_0000_0041_0000u64;
+    // `add v0.2d, v0.2d, v1.2d; add v2.2d, v0.2d, v1.2d; svc #0`
+    let insns = [
+        arm64_helpers::INSN_ADD_V0_V0_V1_2D,
+        arm64_helpers::INSN_ADD_V2_V0_V1_2D,
+        arm64_helpers::INSN_SVC0,
+    ];
+    let code_a = arm64_helpers::map_code_page(&host, &platform, space_a, code_addr, &insns);
+    let code_b = arm64_helpers::map_code_page(&host, &platform, space_b, code_addr, &insns);
+
+    let make_fp = |base: u64, v0: [u64; 2], v1: [u64; 2], fpsr: u32, fpcr: u32| {
+        let mut fp = FpState::default();
+        for (i, slot) in fp.vregs.iter_mut().enumerate() {
+            *slot = [
+                base.wrapping_add((i as u64) * 3 + 1),
+                base.wrapping_add((i as u64) * 5 + 2),
+            ];
+        }
+        fp.vregs[0] = v0;
+        fp.vregs[1] = v1;
+        fp.fpsr = fpsr;
+        fp.fpcr = fpcr;
+        fp
+    };
+
+    let mut regs = Regs::default();
+    regs.pt.x[8] = rvisor_kernel_arch::arm64::syscall::SYS_GETPID;
+
+    // 1. Set X and run in A, leaving X' live on A's runner.
+    let fp_x = make_fp(
+        0xAAAA_0000,
+        [100, 200],
+        [300, 400],
+        0x0800_0010,
+        0x01C0_0000,
+    );
+    platform
+        .set_fp_state(vcpu, &fp_x.to_le_bytes())
+        .expect("set fp X");
+    regs.pt.pc = code_addr;
+    assert_eq!(platform.run(vcpu, space_a, &mut regs), Ok(Exit::Syscall));
+
+    // 2. Without reset_vcpu or get_fp_state, set Y, run in B (Y -> Y'), then run directly
+    //    in A (must continue from Y' -> Y'', not reuse X' or skip evicting B).
+    let fp_y = make_fp(0xBBBB_0000, [10, 20], [30, 40], 0x0800_0000, 0x0180_0000);
+    platform
+        .set_fp_state(vcpu, &fp_y.to_le_bytes())
+        .expect("set fp Y");
+    regs.pt.pc = code_addr;
+    assert_eq!(platform.run(vcpu, space_b, &mut regs), Ok(Exit::Syscall));
+    regs.pt.pc = code_addr;
+    assert_eq!(platform.run(vcpu, space_a, &mut regs), Ok(Exit::Syscall));
+
+    let mut out = [0u8; FpState::SIZE];
+    platform
+        .get_fp_state(vcpu, &mut out)
+        .expect("get fp after A->set_fp->B->A");
+    let got = FpState::from_le_bytes(&out);
+    assert_eq!(got.vregs[0], [70, 100]);
+    assert_eq!(got.vregs[2], [100, 140]);
+    for i in [1usize].into_iter().chain(3..32) {
+        assert_eq!(got.vregs[i], fp_y.vregs[i], "v{i} mismatch after B->A");
+    }
+    assert_eq!(got.fpsr, fp_y.fpsr);
+    assert_eq!(got.fpcr, fp_y.fpcr);
+
+    platform.destroy_vcpu(vcpu).expect("destroy_vcpu");
+    platform
+        .destroy_address_space(space_b)
+        .expect("destroy space B");
+    platform
+        .destroy_address_space(space_a)
+        .expect("destroy space A");
+    host.release_region(code_b.id).expect("release code B");
+    host.release_region(code_a.id).expect("release code A");
+}

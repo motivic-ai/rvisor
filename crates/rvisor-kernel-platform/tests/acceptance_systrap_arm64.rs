@@ -4756,12 +4756,22 @@ fn systrap_arm64_reset_vcpu_unknown_never_ran_reuse_and_slot_release() {
         .expect("vcpu2 bound in A");
     assert_eq!(slot_a_vcpu2.index, slot_a_before.index);
     assert_eq!(slot_a_vcpu2.tid, slot_a_before.tid);
+
+    // While vcpu2 still holds vcpu's old slot in A, run vcpu directly in A as its first run
+    // after reset; it must bind a different slot rather than hitting a stale per-vCPU cache.
+    run_basic(space_a, 2);
+    let slot_a_after = plat
+        .debug_vcpu_slot(space_a, vcpu)
+        .expect("vcpu bound in A after reset");
+    assert_ne!(slot_a_after.index, slot_a_vcpu2.index);
+    assert_ne!(slot_a_after.tid, slot_a_vcpu2.tid);
+
     plat.reset_vcpu(vcpu2).expect("reset vcpu2");
     assert!(plat.debug_vcpu_slot(space_a, vcpu2).is_none());
 
     // Now the original reset vCPU runs cleanly in B, then again in A.
-    run_basic(space_b, 2);
-    run_basic(space_a, 3);
+    run_basic(space_b, 3);
+    run_basic(space_a, 4);
 
     plat.destroy_vcpu(vcpu2).expect("destroy vcpu2");
     plat.destroy_vcpu(vcpu).expect("destroy vcpu");
@@ -5038,7 +5048,7 @@ fn systrap_arm64_reset_vcpu_concurrent_shared_private_and_space_churn() {
     let churn_handle = std::thread::spawn(move || {
         churn_barrier.wait();
         let mut created = 0u64;
-        while !churn_done.load(Ordering::Acquire) {
+        loop {
             assert!(
                 Instant::now() < deadline,
                 "space churn thread exceeded {DEADLINE_SECS}s deadline after {created} spaces"
@@ -5050,9 +5060,51 @@ fn systrap_arm64_reset_vcpu_concurrent_shared_private_and_space_churn() {
                 .destroy_address_space(s)
                 .expect("churn destroy_address_space");
             created += 1;
+            if churn_done.load(Ordering::Acquire) {
+                break;
+            }
         }
         created
     });
+
+    struct ChurnGuard {
+        done: Arc<AtomicBool>,
+        handle: Option<std::thread::JoinHandle<u64>>,
+        deadline_secs: u64,
+    }
+
+    impl ChurnGuard {
+        fn stop_and_join(mut self) -> u64 {
+            self.done.store(true, Ordering::Release);
+            let handle = self.handle.take().expect("churn handle present");
+            join_within(handle, self.deadline_secs, "space churn thread")
+        }
+    }
+
+    impl Drop for ChurnGuard {
+        fn drop(&mut self) {
+            self.done.store(true, Ordering::Release);
+            if let Some(handle) = self.handle.take() {
+                if std::thread::panicking() {
+                    let deadline = Instant::now() + Duration::from_secs(self.deadline_secs);
+                    while !handle.is_finished() && Instant::now() < deadline {
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                    if handle.is_finished() {
+                        let _ = handle.join();
+                    }
+                } else {
+                    let _ = join_within(handle, self.deadline_secs, "space churn thread");
+                }
+            }
+        }
+    }
+
+    let churn_guard = ChurnGuard {
+        done: Arc::clone(&done),
+        handle: Some(churn_handle),
+        deadline_secs: DEADLINE_SECS,
+    };
 
     let mut worker_handles = Vec::with_capacity(WORKERS);
     for worker_idx in 0..WORKERS {
@@ -5091,8 +5143,7 @@ fn systrap_arm64_reset_vcpu_concurrent_shared_private_and_space_churn() {
     for (idx, h) in worker_handles.into_iter().enumerate() {
         join_within(h, DEADLINE_SECS, &format!("reset_vcpu worker {idx}"));
     }
-    done.store(true, Ordering::Release);
-    let churned = join_within(churn_handle, DEADLINE_SECS, "space churn thread");
+    let churned = churn_guard.stop_and_join();
     assert!(churned > 0, "churn thread should create at least one space");
 
     for vcpu in vcpus {

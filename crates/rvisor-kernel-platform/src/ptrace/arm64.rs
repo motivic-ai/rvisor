@@ -1963,17 +1963,15 @@ impl ExecRunner {
     }
 
     /// Flush live FPSIMD state from this runner back into `target_state` if this runner
-    /// currently owns `target_vcpu` and has not shut down.
+    /// currently owns `target_vcpu` (`target_state`) and has not shut down.
     fn evict_if_owner(&self, target_vcpu: VcpuId, target_state: &PtraceVcpuState) {
         let mut call = self.call_lock.lock().unwrap_or_else(|e| e.into_inner());
         if call.shut_down {
             return;
         }
-        if !call
-            .owner
-            .as_ref()
-            .is_some_and(|(id, _)| *id == target_vcpu)
-        {
+        if !call.owner.as_ref().is_some_and(|(id, weak)| {
+            *id == target_vcpu && core::ptr::eq(weak.as_ptr(), target_state)
+        }) {
             return;
         }
         if let Ok(pulled) = self.send_pull_fp_locked(&mut call) {
@@ -2534,7 +2532,9 @@ impl PtracePlatform {
         // Fast path: same vCPU back on the same runner with no intervening `set_fp_state`
         // or `reset_vcpu`. Skips `vcpu.fp` locking and both `PTRACE_{GET,SET}REGSET(NT_PRFPREG)`.
         if !call.shut_down
-            && call.owner.as_ref().is_some_and(|(id, _)| *id == vcpu)
+            && call.owner.as_ref().is_some_and(|(id, weak)| {
+                *id == vcpu && core::ptr::eq(weak.as_ptr(), Arc::as_ptr(&vcpu_state))
+            })
             && vcpu_state.live_runner_id.load(Ordering::Acquire) == runner.id
             && !vcpu_state.fp_dirty.load(Ordering::Acquire)
         {
@@ -2552,7 +2552,9 @@ impl PtracePlatform {
                 return Err(PlatformError::Backend(Errno::ESRCH.raw()));
             }
             if let Some((other_id, other_weak)) = call.owner.as_ref() {
-                if *other_id != vcpu {
+                if *other_id != vcpu
+                    || !core::ptr::eq(other_weak.as_ptr(), Arc::as_ptr(&vcpu_state))
+                {
                     let other_weak = Weak::clone(other_weak);
                     if let Some(other_state) = other_weak.upgrade()
                         && let Ok(pulled) = runner.send_pull_fp_locked(&mut call)
@@ -2566,8 +2568,8 @@ impl PtracePlatform {
                     }
                     call.owner = None;
                 } else if vcpu_state.live_runner_id.load(Ordering::Acquire) != runner.id {
-                    // Stale ownership left on this runner from before `reset_vcpu`, `set_fp_state`,
-                    // or `VcpuId` reuse; drop it so `prev_runner` eviction below still runs.
+                    // Stale ownership left on this runner from before `set_fp_state`;
+                    // drop it so `prev_runner` eviction below still runs.
                     call.owner = None;
                 }
             }

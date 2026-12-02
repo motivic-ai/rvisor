@@ -172,7 +172,8 @@ const STUB_BASE_SLOT_MASK: u64 = STUB_BASE_SLOTS - 1;
 /// Probe every 256 MiB slot before giving up.
 const STUB_BASE_PROBES: u64 = STUB_BASE_SLOTS;
 
-/// Maximum vCPU threads (slots) per stub; a slot is bound to one vCPU until `destroy_vcpu`.
+/// Maximum vCPU threads (slots) per stub; a slot is bound to one vCPU until `destroy_vcpu` or
+/// `reset_vcpu`.
 const MAX_VCPU_SLOTS: u64 = 1024;
 
 /// Sealed read+exec PIC stub code mapping (`+0x00000..+0x04000`, 16 KiB).
@@ -8411,8 +8412,8 @@ impl SeccompTrapPlatform {
             return Ok(());
         }
 
-        // A slot is rebound only after its previous vCPU was destroyed, so a foreign owner's
-        // state is discarded; `vcpu`'s state is pushed cleanly over `__reserved`.
+        // A slot is rebound only after its previous vCPU had `destroy_vcpu` or `reset_vcpu`, so a
+        // foreign owner's state is discarded; `vcpu`'s state is pushed cleanly over `__reserved`.
         stub.rpc_set_fp_locked(index, run, &fp_to_load)?;
         run.fp_owner = Some(vcpu);
         let mut vi = vcpu_state
@@ -11216,6 +11217,10 @@ mod tests {
                 plat.run(vcpu, space, &mut r),
                 Ok(Exit::Syscall),
                 "run failed at iter {iter}"
+            );
+            assert!(
+                plat.debug_vcpu_slot(space, vcpu).is_some(),
+                "vcpu must be bound in space after run at iter {iter}"
             );
             assert_eq!(r.pt.x[8], SYS_GETPID);
             assert_eq!(r.pt.x[0], iter);
