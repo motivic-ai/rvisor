@@ -1428,6 +1428,8 @@ dependencies = [
 name = "rvisor-vivid"
 version = "0.1.0"
 dependencies = [
+ "rvisor-blob",
+ "rvisor-image",
  "rvisor-kernel-core",
  "rvisor-kernel-platform",
  "rvisor-protocol",

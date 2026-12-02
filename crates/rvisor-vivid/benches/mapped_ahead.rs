@@ -1,16 +1,18 @@
 //! Benchmark: a Linux guest whose root filesystem is fetched as it is first read, by how much
-//! one fetch brings, on mapped memory and on a virtio-blk disk. One vCPU.
+//! one fetch brings, on mapped memory and on a virtio-blk disk. The image holds either an ext4
+//! root or the EROFS lower of an overlayfs root with a private writable ext4 upper. One vCPU.
 //!
 //! Every fetch is held back for the same delay, and with `RVISOR_VIVID_ORIGIN_MBIT` set, for
 //! its bytes at that rate as well. A fetch brings the aligned window around what was asked
 //! for: one page (nothing supplied ahead), 64 KiB, 2 MiB, or 8 MiB. On mapped memory the
-//! root is `/dev/pmem0` mounted with `dax` and a fetch is a call to the device's resolver; on
-//! the disk the root is `/dev/vda` and a fetch is a read that reaches a window for the first
-//! time. Two more arms hold nothing back: a plain mapped file and a plain disk. Two mapped arms
-//! also fetch ahead of the guest, with aligned windows of 2 MiB and 8 MiB. Each learns its own
-//! window order in a run before the trials. From the moment the machine is built, one host
-//! thread fetches windows in that order and maps them through `PreparedMachine::mapped_memory`. The
-//! order of the arms rotates by one each trial.
+//! image is mounted with DAX and a fetch is a call to the device's resolver. On virtio-blk a
+//! fetch is a read that reaches a window for the first time. Each root also runs with nothing
+//! held back. The overlay boots from a local read-only disk, mounts its lower, upper and
+//! overlay, then pivots and runs the fixture's init. Two more arms on the mapped ext4 root
+//! fetch ahead of the guest in windows of 2 MiB and 8 MiB. Each learns its own window order
+//! in a run before the trials. From the moment the machine is built, one host thread fetches
+//! windows in that order and maps them through `PreparedMachine::mapped_memory`. The order of
+//! the arms rotates by one each trial.
 //!
 //! Each run boots, runs a first command, and then four pieces of work beside a shell loop that
 //! notes its own longest pause: programs it has not run, a walk of a directory tree, the small
@@ -19,8 +21,10 @@
 //! Run in an optimised build with:
 //! `cargo bench -p rvisor-vivid --bench mapped_ahead`
 //!
-//! The fixture's kernel needs `CONFIG_VIRTIO_PMEM`, as `cargo xtask fixtures --vivid --arch
-//! x86_64` builds it; a fixture whose `kernel.config` lacks it is refused.
+//! `RVISOR_VIVID_ROOTS` selects a comma-separated list of blk, mapped, overlay-blk and
+//! overlay-mapped (default: all four). `RVISOR_VIVID_OVERLAY_OPTS` adds overlayfs mount options.
+//! The mapped roots need virtio-pmem and the overlay roots need EROFS and overlayfs in the
+//! fixture's kernel, as `cargo xtask fixtures --vivid --arch x86_64` builds it.
 
 #![forbid(unsafe_code)]
 
@@ -46,6 +50,8 @@ mod bench {
     use std::thread;
     use std::time::{Duration, Instant};
 
+    use rvisor_blob::LocalDirStore;
+    use rvisor_image::{build_root_lower, build_root_upper, ingest_rootfs_tar};
     use rvisor_kernel_core::PlatformError;
     use rvisor_kernel_platform::Kvm;
     use rvisor_vivid::block::{Block, BlockBackend, FileBlockBackend};
@@ -58,6 +64,9 @@ mod bench {
     const TRIALS_ENV: &str = "RVISOR_VIVID_TRIALS";
     const DELAY_ENV: &str = "RVISOR_VIVID_ORIGIN_DELAY_MS";
     const RATE_ENV: &str = "RVISOR_VIVID_ORIGIN_MBIT";
+    const ROOTS_ENV: &str = "RVISOR_VIVID_ROOTS";
+    const OPTS_ENV: &str = "RVISOR_VIVID_OVERLAY_OPTS";
+    const DEFAULT_ROOTS: &str = "blk,mapped,overlay-blk,overlay-mapped";
     const DEFAULT_TRIALS: usize = 3;
     const DEFAULT_DELAY_MS: u64 = 20;
     const GUEST_RAM_BYTES: u64 = 256 * 1024 * 1024;
@@ -76,6 +85,33 @@ mod bench {
     /// The small files read are those of every eighth directory.
     const FILES_EVERY: u64 = 8;
     const MAPPED_ROOT: &str = "root=/dev/pmem0 rootflags=dax rw rootwait init=/sbin/vivid-init";
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum Root {
+        Blk,
+        Mapped,
+        OverlayBlk,
+        OverlayMapped,
+    }
+
+    impl Root {
+        fn name(self) -> &'static str {
+            match self {
+                Self::Blk => "blk",
+                Self::Mapped => "mapped",
+                Self::OverlayBlk => "overlay-blk",
+                Self::OverlayMapped => "overlay-mapped",
+            }
+        }
+
+        fn mapped(self) -> bool {
+            matches!(self, Self::Mapped | Self::OverlayMapped)
+        }
+
+        fn overlay(self) -> bool {
+            matches!(self, Self::OverlayBlk | Self::OverlayMapped)
+        }
+    }
 
     static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -230,6 +266,7 @@ mod bench {
     #[derive(Default)]
     struct Run {
         ready_ms: f64,
+        overlay_setup_ms: Option<f64>,
         first_ms: f64,
         requests_ready: f64,
         kib_ready: f64,
@@ -268,12 +305,20 @@ mod bench {
             .expect("open file")
     }
 
-    fn disk(backend: impl BlockBackend + 'static) -> Block<Box<dyn BlockBackend>> {
-        Block::new(Box::new(backend) as Box<dyn BlockBackend>, false, 256).expect("Block::new")
-    }
-
-    fn file_disk(path: &Path) -> FileBlockBackend {
-        FileBlockBackend::new(open(path, true)).expect("disk backend")
+    fn disk(
+        path: &Path,
+        read_only: bool,
+        origin: Option<&Arc<Origin>>,
+    ) -> Block<Box<dyn BlockBackend>> {
+        let inner = FileBlockBackend::new(open(path, !read_only)).expect("disk backend");
+        let backend: Box<dyn BlockBackend> = match origin {
+            None => Box::new(inner),
+            Some(origin) => Box::new(OriginDisk {
+                inner,
+                origin: Arc::clone(origin),
+            }),
+        };
+        Block::new(backend, read_only, 256).expect("Block::new")
     }
 
     fn config(
@@ -367,18 +412,63 @@ mod bench {
         )
     }
 
-    /// Fills the image with a tree to read: 160 directories of small files and one 2 MiB file.
-    /// The guest does it, on the image as a second disk, so the host needs no file-system tool.
-    fn add_corpus(vmlinux: &Path, rootfs: &Path, image: &Path) -> String {
+    const OVERLAY_INIT: &str = r#"#!/bin/sh
+set -e
+export PATH=/sbin:/bin
+trap 'echo "VIVID-OVERLAY-FAILED $step"; while :; do sleep 60; done' EXIT
+
+step=proc
+[ -e /proc/mounts ] || mount -t proc proc /proc
+step=dev
+grep -q ' /dev ' /proc/mounts || mount -t devtmpfs devtmpfs /dev
+step=cmdline
+read -r cmdline < /proc/cmdline
+for word in $cmdline; do
+    case "$word" in
+        rvisor.lower=*) lower=${word#*=} ;;
+        rvisor.upper=*) upper=${word#*=} ;;
+        rvisor.lower_opts=*) lower_opts=${word#*=} ;;
+        rvisor.overlay_opts=*) overlay_opts=${word#*=} ;;
+    esac
+done
+uptime_cs() {
+    read -r u rest < /proc/uptime
+    echo $((${u%.*} * 100 + 1${u#*.} - 100))
+}
+start=$(uptime_cs)
+step=lower
+mount -t erofs -o "ro${lower_opts:+,$lower_opts}" "$lower" /lower
+step=upper
+mount -t ext4 "$upper" /upper
+step=overlay
+mount -t overlay -o "lowerdir=/lower,upperdir=/upper/upper,workdir=/upper/work${overlay_opts:+,$overlay_opts}" overlay /newroot
+end=$(uptime_cs)
+echo "VIVID-OVERLAY setup_cs=$((end-start))"
+step=pivot
+cd /newroot
+/bin/busybox pivot_root . mnt
+step=detach
+umount -l /mnt
+step=init
+exec /sbin/vivid-init
+"#;
+
+    /// Fills the fixture's root with the corpus and exports the underlying tree for EROFS.
+    fn add_corpus(vmlinux: &Path, image: &Path, tar: Option<&Path>) -> String {
+        let mut extra = ExtraDevices::default();
+        if let Some(tar) = tar {
+            File::create(tar)
+                .expect("create tar disk")
+                .set_len(2 * fs::metadata(image).expect("image").len())
+                .expect("size tar disk");
+            extra.disks.push(disk(tar, false, None));
+        }
         let mut kernel = File::open(vmlinux).expect("open vmlinux");
         let machine = StopOnDrop(
             X86_64Machine::start(
                 config(
-                    Some(disk(file_disk(rootfs))),
-                    ExtraDevices {
-                        disks: vec![disk(file_disk(image))],
-                        ..Default::default()
-                    },
+                    Some(disk(image, false, None)),
+                    extra,
                     "init=/sbin/vivid-init",
                 ),
                 &mut kernel,
@@ -390,41 +480,72 @@ mod bench {
         type_line(
             m,
             &format!(
-                "mkdir /tmp/img; mount -t ext4 /dev/vdb /tmp/img; mkdir /tmp/img/corpus; d=0; \
-                 while [ $d -lt {CORPUS_DIRS} ]; do mkdir /tmp/img/corpus/d$d; \
+                "mkdir /corpus; d=0; \
+                 while [ $d -lt {CORPUS_DIRS} ]; do mkdir /corpus/d$d || break; \
                  /bin/busybox seq 1 40000 | \
-                 /bin/busybox split -b 4096 -a 3 - /tmp/img/corpus/d$d/f; d=$((d+1)); done; \
-                 dd if=/dev/zero of=/tmp/img/corpus/big bs=65536 count=32 2>/dev/null; \
-                 n=$(ls /tmp/img/corpus/d$((d-1)) | wc -l); \
-                 k=$(df -k /tmp/img | while read fs blocks used rest; do \
-                 [ \"$fs\" = /dev/vdb ] && echo $used; done); \
-                 sync; umount /tmp/img; echo \"COR\"\"PUS dirs={CORPUS_DIRS} files_a_dir=$n \
-                 image_used_kib=$k umount=$?\""
+                 /bin/busybox split -b 4096 -a 3 - /corpus/d$d/f || break; d=$((d+1)); done; \
+                 dd if=/dev/zero of=/corpus/big bs=65536 count=32 2>/dev/null && \
+                 mkdir -p /lower /upper /newroot /mnt; rc=$?; \
+                 n=$(ls /corpus/d$((d-1)) | wc -l); \
+                 k=$(df -k / | tail -1 | while read fs blocks used rest; do echo $used; done); \
+                 echo \"COR\"\"PUS dirs=$d files_a_dir=$n image_used_kib=$k rc=$rc\""
             ),
         );
         let line = wait_line(m, "CORPUS dirs=");
         assert!(
-            field(&line, "files_a_dir") > 0.0 && field(&line, "umount") == 0.0,
+            field(&line, "dirs") == CORPUS_DIRS as f64
+                && field(&line, "files_a_dir") > 0.0
+                && field(&line, "rc") == 0.0,
             "{line}"
         );
+        type_line(
+            m,
+            &format!("cat > /sbin/vivid-overlay-init <<'EOF'\n{OVERLAY_INIT}EOF"),
+        );
+        let export = if tar.is_some() {
+            " && mount -t ext4 -o ro /dev/vda /mnt && /bin/busybox tar -cf /dev/vdb -C /mnt . && sync"
+        } else {
+            ""
+        };
+        type_line(
+            m,
+            &format!(
+                "chmod 0755 /sbin/vivid-overlay-init && sync && mount -o remount,ro /{export}; echo EX\"\"PORTED rc=$?"
+            ),
+        );
+        let exported = wait_line(m, "EXPORTED rc=");
+        assert_eq!(field(&exported, "rc"), 0.0, "{exported}");
         line
+    }
+
+    struct Images {
+        ext4: PathBuf,
+        lower: PathBuf,
+        upper: PathBuf,
+        scratch: PathBuf,
     }
 
     /// One boot of one arm, from a cold start to the end of the four pieces of work. With
     /// `ahead`, a host thread also fetches those windows in that order and maps each.
     fn run_one(
         vmlinux: &Path,
-        image: &Path,
-        mapped: bool,
+        images: &Images,
+        root: Root,
         window: Option<u64>,
         ahead: Option<&[u64]>,
         cost: Cost,
-        scratch: &Path,
+        overlay_opts: &str,
     ) -> Option<Run> {
+        let image = if root.overlay() {
+            &images.lower
+        } else {
+            &images.ext4
+        };
         let image_len = fs::metadata(image).expect("image").len();
         let origin = window.map(|window| Origin::new(window, image_len, cost));
-        let (root_disk, extra, cmdline) = if mapped {
-            let device = match &origin {
+        let mut extra = ExtraDevices::default();
+        if root.mapped() {
+            extra.mapped.push(match &origin {
                 None => Mapped::from(open(image, false)),
                 Some(origin) => {
                     let (origin, file) = (Arc::clone(origin), open(image, false));
@@ -440,30 +561,40 @@ mod bench {
                         }),
                     })
                 }
-            };
-            let extra = ExtraDevices {
-                mapped: vec![device],
-                ..Default::default()
-            };
-            (None, extra, MAPPED_ROOT)
-        } else {
-            // The guest writes to its disk, so each run gets its own copy.
-            fs::copy(image, scratch).expect("copy the image");
-            let backend: Box<dyn BlockBackend> = match &origin {
-                None => Box::new(file_disk(scratch)),
-                Some(origin) => Box::new(OriginDisk {
-                    inner: file_disk(scratch),
-                    origin: Arc::clone(origin),
-                }),
-            };
-            let root = Block::new(backend, false, 256).expect("Block::new");
-            (Some(root), ExtraDevices::default(), "init=/sbin/vivid-init")
+            });
+        }
+        let (root_disk, mut cmdline) = match root {
+            Root::Mapped => (None, String::from(MAPPED_ROOT)),
+            Root::Blk => {
+                fs::copy(image, &images.scratch).expect("copy the image");
+                (
+                    Some(disk(&images.scratch, false, origin.as_ref())),
+                    String::from("init=/sbin/vivid-init"),
+                )
+            }
+            Root::OverlayBlk | Root::OverlayMapped => {
+                let devices = if root.mapped() {
+                    "rvisor.lower=/dev/pmem0 rvisor.lower_opts=dax=always rvisor.upper=/dev/vdb"
+                } else {
+                    extra.disks.push(disk(image, true, origin.as_ref()));
+                    "rvisor.lower=/dev/vdb rvisor.upper=/dev/vdc"
+                };
+                fs::copy(&images.upper, &images.scratch).expect("copy the upper");
+                extra.disks.push(disk(&images.scratch, false, None));
+                (
+                    Some(disk(&images.ext4, true, None)),
+                    format!("init=/sbin/vivid-overlay-init {devices}"),
+                )
+            }
         };
+        if root.overlay() && !overlay_opts.is_empty() {
+            cmdline.push_str(&format!(" rvisor.overlay_opts={overlay_opts}"));
+        }
         let counts = || origin.as_ref().map_or((0, 0), |origin| origin.counts());
 
         let mut kernel = File::open(vmlinux).expect("open vmlinux");
         let t0 = Instant::now();
-        let prepared = match X86_64Machine::build(config(root_disk, extra, cmdline), &mut kernel) {
+        let prepared = match X86_64Machine::build(config(root_disk, extra, &cmdline), &mut kernel) {
             Ok(prepared) => prepared,
             Err(rvisor_vivid::Error::Platform(PlatformError::Unsupported)) => return None,
             Err(err) => panic!("X86_64Machine::build: {err:?}"),
@@ -487,7 +618,24 @@ mod bench {
         });
         let mut machine = StopOnDrop(prepared.start().expect("PreparedMachine::start"));
         let mut run = Run::default();
-        wait_for(&machine.0, "VIVID-FIXTURE-READY");
+        if root.overlay() {
+            let deadline = Instant::now() + DEADLINE;
+            while !machine.0.wait_console(
+                b"VIVID-FIXTURE-READY",
+                Instant::now() + Duration::from_millis(20),
+            ) {
+                let text = console_text(&machine.0);
+                if text.contains("VIVID-OVERLAY-FAILED ") {
+                    panic!("{}", wait_line(&machine.0, "VIVID-OVERLAY-FAILED "));
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "overlay root never ready\n{text}"
+                );
+            }
+        } else {
+            wait_for(&machine.0, "VIVID-FIXTURE-READY");
+        }
         run.ready_ms = t0.elapsed().as_secs_f64() * 1000.0;
         let (requests, bytes) = counts();
         (run.requests_ready, run.kib_ready) = (requests as f64, bytes as f64 / 1024.0);
@@ -495,6 +643,15 @@ mod bench {
         type_line(&machine.0, "echo FIR\"\"ST-DONE");
         wait_for(&machine.0, "FIRST-DONE");
         run.first_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        if root.overlay() {
+            run.overlay_setup_ms = Some(
+                10.0 * field(
+                    &wait_line(&machine.0, "VIVID-OVERLAY setup_cs="),
+                    "setup_cs",
+                ),
+            );
+        }
 
         let private_kib = |machine: &mut X86_64Machine| {
             let mut bytes = 0u64;
@@ -508,7 +665,7 @@ mod bench {
             machine.resume();
             bytes as f64 / 1024.0
         };
-        if mapped {
+        if root.mapped() {
             run.private_kib_ready = Some(private_kib(&mut machine.0));
         }
 
@@ -562,7 +719,7 @@ mod bench {
                 kib: (after.1 - before.1) as f64 / 1024.0,
             };
         }
-        if mapped {
+        if root.mapped() {
             run.private_kib_end = Some(private_kib(&mut machine.0));
         }
         drop(machine);
@@ -574,6 +731,28 @@ mod bench {
     }
 
     pub fn run() {
+        let selection = std::env::var(ROOTS_ENV).unwrap_or_else(|_| DEFAULT_ROOTS.to_owned());
+        let mut roots = Vec::new();
+        for name in selection.split(',') {
+            let root = [
+                Root::Blk,
+                Root::Mapped,
+                Root::OverlayBlk,
+                Root::OverlayMapped,
+            ]
+            .into_iter()
+            .find(|r| r.name() == name)
+            .unwrap_or_else(|| panic!("unknown root in {ROOTS_ENV}: {name:?}"));
+            if !roots.contains(&root) {
+                roots.push(root);
+            }
+        }
+        let overlay_opts = std::env::var(OPTS_ENV).unwrap_or_default();
+        assert!(
+            !overlay_opts.contains(char::is_whitespace),
+            "{OPTS_ENV} must be one command line word"
+        );
+        println!("{ROOTS_ENV}={selection} {OPTS_ENV}={overlay_opts}");
         let trials = env_number(TRIALS_ENV, DEFAULT_TRIALS as u64, 20) as usize;
         let cost = Cost {
             delay: Duration::from_millis(env_number(DELAY_ENV, DEFAULT_DELAY_MS, 1000)),
@@ -593,7 +772,9 @@ mod bench {
         };
         // Without the driver the mapped arms stop at boot, waiting for a root that never appears.
         let config = vmlinux.with_file_name("kernel.config");
-        if fs::read_to_string(&config).is_ok_and(|c| !c.contains("CONFIG_VIRTIO_PMEM=y")) {
+        if roots.iter().any(|r| r.mapped())
+            && fs::read_to_string(&config).is_ok_and(|c| !c.contains("CONFIG_VIRTIO_PMEM=y"))
+        {
             println!(
                 "mapped_ahead: the fixture's kernel has no CONFIG_VIRTIO_PMEM \
                  (rebuild it with `cargo xtask fixtures --vivid --arch x86_64`)"
@@ -614,19 +795,36 @@ mod bench {
         assert_eq!(cut.counts(), (1, 2 << 20), "the last window's bytes");
 
         let tmp = TempDir::new();
-        let (root, image, scratch) = (
-            tmp.0.join("rootfs.ext4"),
-            tmp.0.join("image.ext4"),
-            tmp.0.join("disk.ext4"),
-        );
-        fs::copy(&rootfs, &root).expect("copy the root image");
-        fs::copy(&rootfs, &image).expect("copy the image");
-        let image_len = fs::metadata(&image).expect("image").len();
+        let images = Images {
+            ext4: tmp.0.join("image.ext4"),
+            lower: tmp.0.join("lower.erofs"),
+            upper: tmp.0.join("upper.ext4"),
+            scratch: tmp.0.join("disk.ext4"),
+        };
+        let image_len = fs::copy(&rootfs, &images.ext4).expect("copy the image");
         assert!(
             image_len.is_multiple_of(PMEM_ALIGN),
             "image is {image_len} bytes"
         );
-        let corpus = add_corpus(&vmlinux, &root, &image);
+        let tar = roots
+            .iter()
+            .any(|r| r.overlay())
+            .then(|| tmp.0.join("root.tar"));
+        let corpus = add_corpus(&vmlinux, &images.ext4, tar.as_deref());
+        if let Some(tar) = tar {
+            let store = LocalDirStore::open(tmp.0.join("store")).expect("open image store");
+            let ingested = ingest_rootfs_tar(
+                &store,
+                io::BufReader::new(open(&tar, false)),
+                Default::default(),
+                &Default::default(),
+            )
+            .expect("ingest root tar");
+            let lower = build_root_lower(&store, &ingested.image_id, &[], &images.lower)
+                .expect("build lower");
+            build_root_upper(64 << 20, &images.upper).expect("build upper");
+            println!("overlay: lower_mib={} upper_mib=64", lower.size_bytes >> 20);
+        }
 
         println!(
             "mapped_ahead: trials={trials} origin_delay_ms={} origin_mbit={} ram_mib={} \
@@ -644,36 +842,48 @@ mod bench {
         println!("image: the fixture's root file system and {corpus}");
 
         let unsupported = || println!("mapped_ahead: no kernel-mode userfaultfd on this host");
-        let mut arms: Vec<_> = [false, true]
-            .into_iter()
-            .flat_map(|mapped| WINDOWS.map(|(label, window)| (mapped, label, window, None)))
+        let mut arms: Vec<_> = roots
+            .iter()
+            .copied()
+            .flat_map(|root| WINDOWS.map(|(label, window)| (root, label, window, None)))
             .collect();
-        for (label, mib) in [("2Mahead", 2), ("8Mahead", 8)] {
-            let window = Some(mib << 20);
-            let Some(asked) = run_one(&vmlinux, &image, true, window, None, cost, &scratch) else {
-                return unsupported();
-            };
-            println!(
-                "{label}: supplies {} windows of {mib} MiB, in the order a run before the trials asked",
-                asked.order.len()
-            );
-            arms.push((true, label, window, Some(asked.order)));
+        if roots.contains(&Root::Mapped) {
+            for (label, mib) in [("2Mahead", 2), ("8Mahead", 8)] {
+                let window = Some(mib << 20);
+                let Some(asked) = run_one(
+                    &vmlinux,
+                    &images,
+                    Root::Mapped,
+                    window,
+                    None,
+                    cost,
+                    &overlay_opts,
+                ) else {
+                    return unsupported();
+                };
+                println!(
+                    "{label}: supplies {} windows of {mib} MiB, in the order a run before the trials asked",
+                    asked.order.len()
+                );
+                arms.push((Root::Mapped, label, window, Some(asked.order)));
+            }
         }
         let mut runs: Vec<Vec<Run>> = arms.iter().map(|_| Vec::new()).collect();
         for trial in 0..trials {
             for step in 0..arms.len() {
                 let index = (trial + step) % arms.len();
-                let (mapped, label, window, ref order) = arms[index];
+                let (root, label, window, ref order) = arms[index];
                 let ahead = order.as_deref();
-                let Some(run) = run_one(&vmlinux, &image, mapped, window, ahead, cost, &scratch)
+                let Some(run) =
+                    run_one(&vmlinux, &images, root, window, ahead, cost, &overlay_opts)
                 else {
                     return unsupported();
                 };
-                let root = if mapped { "mapped" } else { "blk" };
+                let root = root.name();
                 println!(
                     "run root={root} fetch={label} trial={trial} ready_ms={:.0} first_ms={:.0} \
                      requests_ready={:.0} kib_ready={:.0} async_ready_boot={:.0} \
-                     private_kib_ready={} private_kib_end={}",
+                     private_kib_ready={} private_kib_end={} overlay_setup_ms={}",
                     run.ready_ms,
                     run.first_ms,
                     run.requests_ready,
@@ -683,6 +893,8 @@ mod bench {
                         .map_or(String::from("-"), |k| format!("{k:.0}")),
                     run.private_kib_end
                         .map_or(String::from("-"), |k| format!("{k:.0}")),
+                    run.overlay_setup_ms
+                        .map_or(String::from("-"), |ms| format!("{ms:.0}")),
                 );
                 for (phase, name) in run.phases.iter().zip(PHASES) {
                     println!(
@@ -696,11 +908,11 @@ mod bench {
         }
 
         println!("summary: median (min..max) over {trials} runs");
-        for (&(mapped, label, _, _), runs) in arms.iter().zip(&runs) {
-            let root = if mapped { "mapped" } else { "blk" };
-            let private = |of: fn(&Run) -> Option<f64>| {
-                if mapped {
-                    spread(runs, |r| of(r).unwrap_or(0.0))
+        for (&(root, label, _, _), runs) in arms.iter().zip(&runs) {
+            let root = root.name();
+            let optional = |of: fn(&Run) -> Option<f64>| {
+                if of(&runs[0]).is_some() {
+                    spread(runs, |r| of(r).unwrap())
                 } else {
                     String::from("-")
                 }
@@ -708,14 +920,15 @@ mod bench {
             println!(
                 "root={root:<6} fetch={label:<7} | ready_ms={} | first_command_ms={} | \
                  requests_to_ready={} | kib_to_ready={} | async_ready_at_first_command={} | \
-                 private_kib_at_ready={} | private_kib_at_end={}",
+                 private_kib_at_ready={} | private_kib_at_end={} | overlay_setup_ms={}",
                 spread(runs, |r| r.ready_ms),
                 spread(runs, |r| r.first_ms),
                 spread(runs, |r| r.requests_ready),
                 spread(runs, |r| r.kib_ready),
                 spread(runs, |r| r.async_ready_boot),
-                private(|r| r.private_kib_ready),
-                private(|r| r.private_kib_end),
+                optional(|r| r.private_kib_ready),
+                optional(|r| r.private_kib_end),
+                optional(|r| r.overlay_setup_ms),
             );
             for (index, name) in PHASES.iter().enumerate() {
                 println!(
