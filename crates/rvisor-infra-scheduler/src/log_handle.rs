@@ -217,9 +217,17 @@ impl LogHandle {
         }
     }
 
+    /// The timer this handle was built with, made to report every call to `sink`.
     #[cfg(test)]
-    fn with_slow_timer(mut self, slow: SlowWriteTimer) -> Self {
-        self.slow = slow;
+    fn reporting_every_write_to(mut self, sink: rvisor_infra_log::SlowWriteSink) -> Self {
+        assert_eq!(self.slow.bound(), Duration::from_millis(250));
+        self.slow = self
+            .slow
+            .with_gate(rvisor_infra_log::SlowWriteGate::with_interval(
+                Duration::ZERO,
+                Duration::ZERO,
+            ))
+            .with_sink(sink);
         self
     }
 
@@ -610,18 +618,16 @@ mod tests {
     /// every call that takes any time at all, and a call is repeated until its line shows.
     #[test]
     fn every_wrapped_write_is_timed_under_its_name() {
-        use rvisor_infra_log::{ShardLog, SlowWriteGate};
+        use rvisor_infra_log::ShardLog;
         use rvisor_protocol::{Attempt, ExitReason, HostArch, LeaseTerm, RECORD_VERSION};
 
         let lines = Arc::new(Mutex::new(Vec::<String>::new()));
         let sink_lines = Arc::clone(&lines);
         let handle =
             LogHandle::embedded_log(SharedShardLog::new(ShardLog::in_memory(0, LeaderTerm(1))))
-                .with_slow_timer(SlowWriteTimer::with_sink(
-                    SLOW_LOG_PREFIX,
-                    SlowWriteGate::with_interval(Duration::ZERO, Duration::ZERO),
-                    Arc::new(move |line: &str| sink_lines.lock().unwrap().push(line.to_owned())),
-                ));
+                .reporting_every_write_to(Arc::new(move |line: &str| {
+                    sink_lines.lock().unwrap().push(line.to_owned())
+                }));
         let job_id = JobId::new(0, 1);
         let calls: [(&str, &dyn Fn()); 5] = [
             ("append_placements", &|| {
@@ -679,7 +685,7 @@ mod tests {
             }),
         ];
         for (name, call) in calls {
-            let expected = format!("{SLOW_LOG_PREFIX}: slow log write {name}: ");
+            let expected = format!("rvisor-infra-scheduler: slow log write {name}: ");
             let seen = (0..1_000).any(|_| {
                 call();
                 let lines = lines.lock().unwrap();
@@ -693,7 +699,7 @@ mod tests {
     /// records give three lines, none for the batch.
     #[test]
     fn remote_placements_are_timed_one_rpc_at_a_time() {
-        use rvisor_infra_log::{LogServer, ShardLog, SlowWriteGate};
+        use rvisor_infra_log::{LogServer, ShardLog};
         use rvisor_protocol::Attempt;
 
         let server = LogServer::bind(
@@ -704,11 +710,10 @@ mod tests {
         let (remote, _) = RemoteLogHandle::connect(&server.local_addr().to_string()).unwrap();
         let lines = Arc::new(Mutex::new(Vec::<String>::new()));
         let sink_lines = Arc::clone(&lines);
-        let handle = LogHandle::remote(remote).with_slow_timer(SlowWriteTimer::with_sink(
-            SLOW_LOG_PREFIX,
-            SlowWriteGate::with_interval(Duration::ZERO, Duration::ZERO),
-            Arc::new(move |line: &str| sink_lines.lock().unwrap().push(line.to_owned())),
-        ));
+        let handle =
+            LogHandle::remote(remote).reporting_every_write_to(Arc::new(move |line: &str| {
+                sink_lines.lock().unwrap().push(line.to_owned())
+            }));
         let items = (1..=3)
             .map(|seq| {
                 let record = PlacementRecord::assigned(

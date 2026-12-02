@@ -221,6 +221,13 @@ pub(crate) struct UnixEndpoint {
     pub recv_queue: VecDeque<UnixMessage>,
     pub recv_bytes: usize,
     pub options: SocketOptions,
+    /// Backing `FileDescription` `(index, generation)` when created through the VFS seam
+    /// (`None` for unaccepted embryos in a listener's `accept_queue` and standalone table tests).
+    pub file_desc: Option<(u32, u32)>,
+    /// `(collection_id, graph_gen)` recorded when a VFS GC pass rescues this candidate,
+    /// allowing the trigger filter to skip redundant scans when no graph edge has changed
+    /// and no newer collection has run.
+    pub gc_rescue_stamp: Option<(u64, u64)>,
     /// Single-slot recycled buffer for zero-allocation steady-state `SOCK_STREAM` I/O.
     pub recycled_buf: Option<Vec<u8>>,
 }
@@ -247,6 +254,8 @@ impl UnixEndpoint {
             recv_queue: VecDeque::new(),
             recv_bytes: 0,
             options: SocketOptions::default(),
+            file_desc: None,
+            gc_rescue_stamp: None,
             recycled_buf: None,
         }
     }

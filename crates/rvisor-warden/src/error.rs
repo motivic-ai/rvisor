@@ -30,6 +30,8 @@ pub mod warden_error_codes {
     pub const INTERNAL_ERROR: i32 = -15;
     /// Live snapshot capture or restore failure (`rvisor-warden-snapshot`).
     pub const SNAPSHOT_FAILED: i32 = -16;
+    /// The GPUs given to a start from a manifest do not match the snapshot's.
+    pub const GPU_HARDWARE_MISMATCH: i32 = -17;
 }
 
 /// Errors produced by `rvisor-warden` CLI parsing, blob/image resolution, and guest execution.
@@ -78,6 +80,8 @@ pub enum WardenError {
     Internal(String),
     /// The sandbox's GPUs could not be set up; the guest was not started.
     Gpu(String),
+    /// The GPUs given to a start from a manifest do not match the snapshot's.
+    GpuHardwareMismatch(String),
     /// Host nested cgroup v2 discovery or snapshot error.
     Cgroup(CgroupError),
     /// Shared volume mount, relay, or final publish error.
@@ -110,6 +114,7 @@ impl WardenError {
             | Self::RunLoop(_)
             | Self::ThreadSpawn(_)
             | Self::Internal(_) => warden_error_codes::INTERNAL_ERROR,
+            Self::GpuHardwareMismatch(_) => warden_error_codes::GPU_HARDWARE_MISMATCH,
         }
     }
 }
@@ -140,6 +145,7 @@ impl fmt::Display for WardenError {
             Self::ThreadSpawn(err) => write!(f, "failed to spawn thread: {err}"),
             Self::Internal(msg) => write!(f, "internal error: {msg}"),
             Self::Gpu(msg) => write!(f, "GPU setup failed: {msg}"),
+            Self::GpuHardwareMismatch(msg) => write!(f, "GPU hardware mismatch: {msg}"),
             Self::Cgroup(err) => write!(f, "host cgroup setup failed: {err}"),
             Self::Volume(msg) => write!(f, "shared volume error: {msg}"),
         }
@@ -168,6 +174,7 @@ impl std::error::Error for WardenError {
             | Self::SandboxExited
             | Self::Internal(_)
             | Self::Gpu(_)
+            | Self::GpuHardwareMismatch(_)
             | Self::Volume(_) => None,
         }
     }

@@ -121,14 +121,24 @@ impl SlowWriteTimer {
         }
     }
 
-    /// A timer with its own gate whose lines go to `sink`.
-    pub fn with_sink(prefix: &'static str, gate: SlowWriteGate, sink: SlowWriteSink) -> Self {
-        Self {
-            prefix,
-            bound: gate.bound(),
-            gate: Mutex::new(gate),
-            sink: Some(sink),
-        }
+    /// This timer with its lines going to `sink` instead of stderr.
+    #[must_use]
+    pub fn with_sink(mut self, sink: SlowWriteSink) -> Self {
+        self.sink = Some(sink);
+        self
+    }
+
+    /// This timer reporting through `gate`, whose bound becomes the timer's.
+    #[must_use]
+    pub fn with_gate(mut self, gate: SlowWriteGate) -> Self {
+        self.bound = gate.bound();
+        self.gate = Mutex::new(gate);
+        self
+    }
+
+    /// The duration above which a write is reported.
+    pub const fn bound(&self) -> Duration {
+        self.bound
     }
 
     /// Run `f` as the write named `call`.
@@ -465,11 +475,9 @@ mod tests {
             let lines = Arc::clone(lines);
             Arc::new(move |line: &str| lines.lock().unwrap().push(line.to_owned()))
         };
-        let timer = SlowWriteTimer::with_sink(
-            "rvisor-infra-api",
-            SlowWriteGate::new(Duration::from_millis(250)),
-            sink(&lines),
-        );
+        let timer = SlowWriteTimer::new("rvisor-infra-api", Duration::from_millis(250))
+            .with_sink(sink(&lines));
+        assert_eq!(timer.bound(), Duration::from_millis(250));
         let t0 = Instant::now();
         timer.record("append_create", Duration::from_millis(250), t0);
         timer.record("append_create", Duration::from_millis(310), t0);
@@ -480,6 +488,11 @@ mod tests {
         );
         timer.record(
             "append_exit",
+            Duration::from_millis(401),
+            t0 + Duration::from_millis(999),
+        );
+        timer.record(
+            "append_exit",
             Duration::from_millis(405),
             t0 + Duration::from_secs(1),
         );
@@ -487,27 +500,25 @@ mod tests {
             *lines.lock().unwrap(),
             [
                 "rvisor-infra-api: slow log write append_create: 310 ms",
-                "rvisor-infra-api: slow log write append_exit: 405 ms (suppressed=1)",
+                "rvisor-infra-api: slow log write append_exit: 405 ms (suppressed=2)",
             ]
         );
 
         lines.lock().unwrap().clear();
-        let every_call = SlowWriteTimer::with_sink(
-            "client",
-            SlowWriteGate::with_interval(Duration::ZERO, Duration::ZERO),
-            sink(&lines),
-        );
-        let out = every_call.time("write", || {
-            std::thread::sleep(Duration::from_millis(2));
+        let no_bound = SlowWriteTimer::new("client", Duration::ZERO).with_sink(sink(&lines));
+        let out = no_bound.time("write", || {
+            std::thread::sleep(Duration::from_millis(20));
             7
         });
         assert_eq!(out, 7);
         let lines = lines.lock().unwrap();
         assert_eq!(lines.len(), 1, "{lines:?}");
-        assert!(
-            lines[0].starts_with("client: slow log write write: ") && lines[0].ends_with(" ms"),
-            "{lines:?}"
-        );
+        // The line reports the time the call took, which the sleep bounds from below.
+        let ms = lines[0]
+            .strip_prefix("client: slow log write write: ")
+            .and_then(|rest| rest.strip_suffix(" ms"))
+            .and_then(|ms| ms.parse::<u64>().ok());
+        assert!(ms.is_some_and(|ms| ms >= 20), "{lines:?}");
     }
 
     #[test]
