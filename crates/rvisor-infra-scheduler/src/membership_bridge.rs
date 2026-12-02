@@ -1672,6 +1672,7 @@ mod tests {
             worker_id,
             identity: format!("worker-{worker_id}"),
             listen_addr: format!("127.0.0.1:{}", 20_000 + worker_id),
+            tunnel_addr: String::new(),
             probe: HostProbe {
                 arch: HostArch::X86_64,
                 cpu_feature_fingerprint: [0x11; 32],
@@ -2130,6 +2131,7 @@ mod tests {
             max_protocol_version: PROTOCOL_VERSION,
             identity: id.into(),
             listen_addr: format!("127.0.0.1:{port}"),
+            tunnel_addr: String::new(),
             probe: HostProbe {
                 arch: HostArch::X86_64,
                 cpu_feature_fingerprint: [0x11; 32],

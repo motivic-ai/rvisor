@@ -225,6 +225,8 @@ fn m5_warden_helper_mode() {
                     attempt: start.attempt,
                     exit_code,
                     exited_at_unix_ms: now_unix_ms(),
+                    cpu_usec_total: 0,
+                    mem_byte_ms_total: 0,
                 };
                 write_exit_journal_atomic(&exit_journal, &rec);
                 let _ = server.notify_exited(rec);
@@ -358,6 +360,8 @@ fn run_v1_only_reattach_helper(sock_path: &str, blob_dir: &Path, exit_journal: &
                                     attempt: s.attempt,
                                     exit_code: 0,
                                     exited_at_unix_ms: now_unix_ms(),
+                                    cpu_usec_total: 0,
+                                    mem_byte_ms_total: 0,
                                 };
                                 write_exit_journal_atomic(exit_journal, &rec);
                                 let frame = WardenControlMessage::Exited(rec)
@@ -491,6 +495,8 @@ fn make_item(req_byte: u8, shard: u16, seq: u64, cpu_millis: u32, memory_mib: u3
         },
         deadline_unix_ms: 4_000_000_000_000,
         tenant_id: 0,
+        environment_id: 0,
+        mesh_ids: [0; 4],
     }
 }
 
@@ -562,8 +568,8 @@ fn wait_for_pid_exit(pid: u32, timeout: Duration) -> bool {
 }
 
 #[test]
-fn v1_protocol_negotiation_emits_zero_v2_frames() {
-    let tmp = TempDir::new("rvisor-m5-v1-compat");
+fn older_protocol_join_response_is_refused_by_worker() {
+    let tmp = TempDir::new("rvisor-m5-old-proto-refuse");
     let blob_dir = tmp.0.join("blobs");
     let journal_dir = tmp.0.join("journal");
     fs::create_dir_all(&blob_dir).unwrap();
@@ -573,95 +579,60 @@ fn v1_protocol_negotiation_emits_zero_v2_frames() {
     let cp = TcpListener::bind("127.0.0.1:0").unwrap();
     let cp_addr = cp.local_addr().unwrap();
 
-    let mut worker = spawn_worker_with_args(cp_addr, &blob_dir, &journal_dir, &warden_bin, &[]);
-    let mut conn = accept_with_timeout(&cp, Duration::from_secs(3));
-
-    let (hdr, msg) = read_frame_raw(&mut conn).unwrap();
-    assert_eq!(
-        hdr.version, MIN_SUPPORTED_PROTOCOL_VERSION,
-        "JoinRequest MUST be framed with v1 header so real v1 control planes accept it"
-    );
-    match msg {
-        WorkerMessage::JoinRequest(req) => {
-            assert_eq!(req.min_protocol_version, MIN_SUPPORTED_PROTOCOL_VERSION);
-            assert_eq!(req.max_protocol_version, PROTOCOL_VERSION);
+    // 1. A JoinResponse framed with an older header version (v4) is refused at header decode.
+    {
+        let mut worker = spawn_worker_with_args(cp_addr, &blob_dir, &journal_dir, &warden_bin, &[]);
+        let mut conn = accept_with_timeout(&cp, Duration::from_secs(3));
+        let (hdr, msg) = read_frame_raw(&mut conn).unwrap();
+        assert_eq!(hdr.version, PROTOCOL_VERSION);
+        match msg {
+            WorkerMessage::JoinRequest(req) => {
+                assert_eq!(req.min_protocol_version, MIN_SUPPORTED_PROTOCOL_VERSION);
+                assert_eq!(req.max_protocol_version, PROTOCOL_VERSION);
+            }
+            other => panic!("expected JoinRequest, got {other:?}"),
         }
-        other => panic!("expected JoinRequest, got {other:?}"),
-    }
-
-    // Negotiate v1 with fast telemetry_interval_ms=40 and short lease=600ms/100ms.
-    let join_resp = WorkerMessage::JoinResponse(JoinResponse {
-        negotiated_protocol_version: 1,
-        worker_id: 101,
-        lease_term: LeaseTerm(1),
-        lease_duration_ms: 800,
-        fence_margin_ms: 100,
-        tunnel_key: [0x11; 32],
-        telemetry_interval_ms: 40,
-    });
-    write_msg_ver(&mut conn, 1, &join_resp, hdr.correlation_id);
-
-    // Spawn a job under v1 and wait past multiple telemetry intervals and past 50% lease.
-    write_msg_ver(
-        &mut conn,
-        1,
-        &WorkerMessage::SpawnBatch(SpawnBatch {
-            leader_term: LeaderTerm(1),
+        let mut raw = WorkerMessage::JoinResponse(JoinResponse {
+            negotiated_protocol_version: PROTOCOL_VERSION,
+            worker_id: 101,
             lease_term: LeaseTerm(1),
-            items: vec![make_item(0x11, 1, 1, 100, 32)],
-        }),
-        10,
-    );
-
-    let (h1, m1) = read_frame_raw(&mut conn).unwrap();
-    assert_eq!(h1.version, 1);
-    assert!(matches!(
-        m1,
-        WorkerMessage::SpawnAdmitReply(r) if r.decision == AdmitDecision::Admitted
-    ));
-    let (h2, m2) = read_frame_raw(&mut conn).unwrap();
-    assert_eq!(h2.version, 1);
-    assert!(matches!(
-        m2,
-        WorkerMessage::SpawnReadyEvent(ev) if matches!(ev.outcome, ReadyOutcome::Ready { .. })
-    ));
-
-    // Sleep 400ms (> 8x telemetry_interval_ms and > 50% of fenced window 700ms):
-    // a v1 connection must receive ZERO v2 frames (no TelemetryBatch, no LeaseRenewRequest).
-    conn.set_read_timeout(Some(Duration::from_millis(400)))
+            lease_duration_ms: 800,
+            fence_margin_ms: 100,
+            tunnel_key: [0x11; 32],
+            telemetry_interval_ms: 40,
+        })
+        .encode_frame_with_version(PROTOCOL_VERSION, hdr.correlation_id)
         .unwrap();
-    match read_frame_raw(&mut conn) {
-        Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
-        Ok((_, unexpected)) => panic!("v1 control plane received unexpected frame: {unexpected:?}"),
-        Err(e) => panic!("unexpected socket error on v1 connection: {e}"),
+        raw[4..6].copy_from_slice(&4u16.to_le_bytes());
+        conn.write_all(&raw).unwrap();
+        let status = worker.0.take().unwrap().wait().unwrap();
+        assert!(
+            !status.success(),
+            "worker must exit with error on v4 JoinResponse header"
+        );
     }
 
-    // Cleanly terminate sandbox.
-    conn.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
-    write_msg_ver(
-        &mut conn,
-        1,
-        &WorkerMessage::TerminateRequest(TerminateRequest {
-            leader_term: LeaderTerm(1),
+    // 2. A v5-framed JoinResponse claiming negotiated_protocol_version = 1 is also refused.
+    {
+        let mut worker = spawn_worker_with_args(cp_addr, &blob_dir, &journal_dir, &warden_bin, &[]);
+        let mut conn = accept_with_timeout(&cp, Duration::from_secs(3));
+        let (hdr, _) = read_frame_raw(&mut conn).unwrap();
+        let join_resp = WorkerMessage::JoinResponse(JoinResponse {
+            negotiated_protocol_version: 1,
+            worker_id: 101,
             lease_term: LeaseTerm(1),
-            job_id: JobId::new(1, 1),
-            epoch: PlacementEpoch(1),
-            grace_ms: 1_000,
-        }),
-        11,
-    );
-    let (h3, m3) = read_frame_raw(&mut conn).unwrap();
-    assert_eq!(h3.version, 1);
-    assert!(matches!(
-        m3,
-        WorkerMessage::TerminateResponse(r) if r.status == TerminateStatus::Delivered
-    ));
-    let (h4, m4) = read_frame_raw(&mut conn).unwrap();
-    assert_eq!(h4.version, 1);
-    assert!(matches!(m4, WorkerMessage::ExitReport(_)));
-
-    drop(conn);
-    worker.kill_and_reap();
+            lease_duration_ms: 800,
+            fence_margin_ms: 100,
+            tunnel_key: [0x11; 32],
+            telemetry_interval_ms: 40,
+        });
+        write_msg_ver(&mut conn, PROTOCOL_VERSION, &join_resp, hdr.correlation_id);
+        let status = worker.0.take().unwrap().wait().unwrap();
+        assert!(
+            !status.success(),
+            "worker must exit with error on unsupported negotiated_protocol_version"
+        );
+    }
 }
 
 #[test]
@@ -694,9 +665,9 @@ fn v2_telemetry_watermarks_reflect_only_admitted_placements_and_locality() {
     };
     write_msg_ver(
         &mut conn,
-        2,
+        PROTOCOL_VERSION,
         &WorkerMessage::JoinResponse(JoinResponse {
-            negotiated_protocol_version: 2,
+            negotiated_protocol_version: PROTOCOL_VERSION,
             worker_id: 202,
             lease_term: LeaseTerm(3),
             lease_duration_ms: 30_000,
@@ -711,7 +682,7 @@ fn v2_telemetry_watermarks_reflect_only_admitted_placements_and_locality() {
     //    its sequence (999) must NEVER advance shard 3's watermark!
     write_msg_ver(
         &mut conn,
-        2,
+        PROTOCOL_VERSION,
         &WorkerMessage::SpawnBatch(SpawnBatch {
             leader_term: LeaderTerm(1),
             lease_term: LeaseTerm(3),
@@ -738,7 +709,7 @@ fn v2_telemetry_watermarks_reflect_only_admitted_placements_and_locality() {
     //    must be refused and must NOT appear in watermarks.
     write_msg_ver(
         &mut conn,
-        2,
+        PROTOCOL_VERSION,
         &WorkerMessage::CancelRequest(CancelRequest {
             leader_term: LeaderTerm(1),
             lease_term: LeaseTerm(3),
@@ -757,7 +728,7 @@ fn v2_telemetry_watermarks_reflect_only_admitted_placements_and_locality() {
     }
     write_msg_ver(
         &mut conn,
-        2,
+        PROTOCOL_VERSION,
         &WorkerMessage::SpawnBatch(SpawnBatch {
             leader_term: LeaderTerm(1),
             lease_term: LeaseTerm(3),
@@ -779,7 +750,7 @@ fn v2_telemetry_watermarks_reflect_only_admitted_placements_and_locality() {
     // 3. Admit valid placements across shard 3 (seq 10, then out-of-order seq 7) and shard 1 (seq 5).
     write_msg_ver(
         &mut conn,
-        2,
+        PROTOCOL_VERSION,
         &WorkerMessage::SpawnBatch(SpawnBatch {
             leader_term: LeaderTerm(1),
             lease_term: LeaseTerm(3),
@@ -842,7 +813,7 @@ fn v2_telemetry_watermarks_reflect_only_admitted_placements_and_locality() {
     for (shard, seq) in [(3, 10), (1, 5), (3, 7)] {
         write_msg_ver(
             &mut conn,
-            2,
+            PROTOCOL_VERSION,
             &WorkerMessage::TerminateRequest(TerminateRequest {
                 leader_term: LeaderTerm(1),
                 lease_term: LeaseTerm(3),
@@ -859,7 +830,7 @@ fn v2_telemetry_watermarks_reflect_only_admitted_placements_and_locality() {
         if let WorkerMessage::ExitReport(rep) = m {
             write_msg_ver(
                 &mut conn,
-                2,
+                PROTOCOL_VERSION,
                 &WorkerMessage::ExitAck {
                     job_id: rep.record.job_id,
                     attempt: rep.record.attempt,
@@ -912,9 +883,9 @@ fn lease_renewal_case(slow_start: bool) {
     let join_time = Instant::now();
     write_msg_ver(
         &mut conn,
-        2,
+        PROTOCOL_VERSION,
         &WorkerMessage::JoinResponse(JoinResponse {
-            negotiated_protocol_version: 2,
+            negotiated_protocol_version: PROTOCOL_VERSION,
             worker_id: 303,
             lease_term: LeaseTerm(1),
             lease_duration_ms: LEASE_MS,
@@ -928,7 +899,7 @@ fn lease_renewal_case(slow_start: bool) {
     // Spawn a live warden backed by real `WardenControlServer`.
     write_msg_ver(
         &mut conn,
-        2,
+        PROTOCOL_VERSION,
         &WorkerMessage::SpawnBatch(SpawnBatch {
             leader_term: LeaderTerm(1),
             lease_term: LeaseTerm(1),
@@ -939,7 +910,7 @@ fn lease_renewal_case(slow_start: bool) {
     let renew = |conn: &mut TcpStream, corr: u64, term: u64, duration_ms: u64, margin_ms: u64| {
         write_msg_ver(
             conn,
-            2,
+            PROTOCOL_VERSION,
             &WorkerMessage::LeaseRenewResponse(LeaseRenewResponse {
                 worker_id: 303,
                 lease_term: LeaseTerm(term),
@@ -1015,7 +986,7 @@ fn lease_renewal_case(slow_start: bool) {
     // Terminate at the new LeaseTerm(2) and verify clean delivery + exit.
     write_msg_ver(
         &mut conn,
-        2,
+        PROTOCOL_VERSION,
         &WorkerMessage::TerminateRequest(TerminateRequest {
             leader_term: LeaderTerm(1),
             lease_term: LeaseTerm(2),
@@ -1067,9 +1038,9 @@ fn self_fence_kills_live_wardens_on_renewal_refusal_and_partition_expiry() {
         let (hdr, _) = read_frame_raw(&mut conn).unwrap();
         write_msg_ver(
             &mut conn,
-            2,
+            PROTOCOL_VERSION,
             &WorkerMessage::JoinResponse(JoinResponse {
-                negotiated_protocol_version: 2,
+                negotiated_protocol_version: PROTOCOL_VERSION,
                 worker_id: 401,
                 lease_term: LeaseTerm(1),
                 lease_duration_ms: 600,
@@ -1082,7 +1053,7 @@ fn self_fence_kills_live_wardens_on_renewal_refusal_and_partition_expiry() {
 
         write_msg_ver(
             &mut conn,
-            2,
+            PROTOCOL_VERSION,
             &WorkerMessage::SpawnBatch(SpawnBatch {
                 leader_term: LeaderTerm(1),
                 lease_term: LeaseTerm(1),
@@ -1109,7 +1080,7 @@ fn self_fence_kills_live_wardens_on_renewal_refusal_and_partition_expiry() {
             if let WorkerMessage::LeaseRenewRequest(_) = m {
                 write_msg_ver(
                     &mut conn,
-                    2,
+                    PROTOCOL_VERSION,
                     &WorkerMessage::LeaseRenewResponse(LeaseRenewResponse {
                         worker_id: 401,
                         lease_term: LeaseTerm(1),
@@ -1132,7 +1103,7 @@ fn self_fence_kills_live_wardens_on_renewal_refusal_and_partition_expiry() {
         // Subsequent SpawnBatch on the fenced session must be refused with StaleLeaseTerm.
         write_msg_ver(
             &mut conn,
-            2,
+            PROTOCOL_VERSION,
             &WorkerMessage::SpawnBatch(SpawnBatch {
                 leader_term: LeaderTerm(1),
                 lease_term: LeaseTerm(1),
@@ -1170,9 +1141,9 @@ fn self_fence_kills_live_wardens_on_renewal_refusal_and_partition_expiry() {
         // 800ms lease, 300ms fence margin -> worker must self-fence at ~500ms, strictly < 800ms!
         write_msg_ver(
             &mut conn,
-            2,
+            PROTOCOL_VERSION,
             &WorkerMessage::JoinResponse(JoinResponse {
-                negotiated_protocol_version: 2,
+                negotiated_protocol_version: PROTOCOL_VERSION,
                 worker_id: 402,
                 lease_term: LeaseTerm(1),
                 lease_duration_ms: 800,
@@ -1185,7 +1156,7 @@ fn self_fence_kills_live_wardens_on_renewal_refusal_and_partition_expiry() {
 
         write_msg_ver(
             &mut conn,
-            2,
+            PROTOCOL_VERSION,
             &WorkerMessage::SpawnBatch(SpawnBatch {
                 leader_term: LeaderTerm(1),
                 lease_term: LeaseTerm(1),
@@ -1227,7 +1198,7 @@ fn self_fence_kills_live_wardens_on_renewal_refusal_and_partition_expiry() {
         // New spawns must be refused with StaleLeaseTerm until a fresh join.
         write_msg_ver(
             &mut conn,
-            2,
+            PROTOCOL_VERSION,
             &WorkerMessage::SpawnBatch(SpawnBatch {
                 leader_term: LeaderTerm(1),
                 lease_term: LeaseTerm(1),
@@ -1256,9 +1227,9 @@ fn self_fence_kills_live_wardens_on_renewal_refusal_and_partition_expiry() {
         let (hdr_fresh, _) = read_frame_raw(&mut conn_fresh).unwrap();
         write_msg_ver(
             &mut conn_fresh,
-            2,
+            PROTOCOL_VERSION,
             &WorkerMessage::JoinResponse(JoinResponse {
-                negotiated_protocol_version: 2,
+                negotiated_protocol_version: PROTOCOL_VERSION,
                 worker_id: 402,
                 lease_term: LeaseTerm(2),
                 lease_duration_ms: 30_000,
@@ -1270,7 +1241,7 @@ fn self_fence_kills_live_wardens_on_renewal_refusal_and_partition_expiry() {
         );
         write_msg_ver(
             &mut conn_fresh,
-            2,
+            PROTOCOL_VERSION,
             &WorkerMessage::SpawnBatch(SpawnBatch {
                 leader_term: LeaderTerm(1),
                 lease_term: LeaseTerm(2),
@@ -1297,7 +1268,7 @@ fn self_fence_kills_live_wardens_on_renewal_refusal_and_partition_expiry() {
         // Cleanly terminate and force-reap the fresh warden before exiting the test.
         write_msg_ver(
             &mut conn_fresh,
-            2,
+            PROTOCOL_VERSION,
             &WorkerMessage::TerminateRequest(TerminateRequest {
                 leader_term: LeaderTerm(1),
                 lease_term: LeaseTerm(2),
@@ -1348,9 +1319,9 @@ fn exposure_budget_enforcement_and_snapshot_rpc_fencing() {
     let (hdr, _) = read_frame_raw(&mut conn).unwrap();
     write_msg_ver(
         &mut conn,
-        2,
+        PROTOCOL_VERSION,
         &WorkerMessage::JoinResponse(JoinResponse {
-            negotiated_protocol_version: 2,
+            negotiated_protocol_version: PROTOCOL_VERSION,
             worker_id: 505,
             lease_term: LeaseTerm(2),
             lease_duration_ms: 30_000,
@@ -1364,7 +1335,7 @@ fn exposure_budget_enforcement_and_snapshot_rpc_fencing() {
     // 1. Admit Job 1 (64 MiB <= 80 MiB budget).
     write_msg_ver(
         &mut conn,
-        2,
+        PROTOCOL_VERSION,
         &WorkerMessage::SpawnBatch(SpawnBatch {
             leader_term: LeaderTerm(3),
             lease_term: LeaseTerm(2),
@@ -1384,7 +1355,7 @@ fn exposure_budget_enforcement_and_snapshot_rpc_fencing() {
     // 2. Job 2 (32 MiB -> 64 + 32 = 96 MiB > 80 MiB) must be refused with NoCapacity!
     write_msg_ver(
         &mut conn,
-        2,
+        PROTOCOL_VERSION,
         &WorkerMessage::SpawnBatch(SpawnBatch {
             leader_term: LeaderTerm(3),
             lease_term: LeaseTerm(2),
@@ -1455,7 +1426,12 @@ fn exposure_budget_enforcement_and_snapshot_rpc_fencing() {
         ),
     ];
     for (corr, req, expected) in fencing_cases {
-        write_msg_ver(&mut conn, 2, &WorkerMessage::SnapshotRequest(req), corr);
+        write_msg_ver(
+            &mut conn,
+            PROTOCOL_VERSION,
+            &WorkerMessage::SnapshotRequest(req),
+            corr,
+        );
         loop {
             let (_, m) = read_frame_raw(&mut conn).unwrap();
             if let WorkerMessage::SnapshotResponse(r) = m {
@@ -1470,7 +1446,7 @@ fn exposure_budget_enforcement_and_snapshot_rpc_fencing() {
     // 4. Commit a Pass snapshot on Job 1 -> writes valid RVIX manifest blob and resets Job 1 exposure to 0!
     write_msg_ver(
         &mut conn,
-        2,
+        PROTOCOL_VERSION,
         &WorkerMessage::SnapshotRequest(SnapshotRequest {
             leader_term: LeaderTerm(3),
             lease_term: LeaseTerm(2),
@@ -1514,7 +1490,7 @@ fn exposure_budget_enforcement_and_snapshot_rpc_fencing() {
     // 5. With Job 1's exposure reset to 0, Job 2 (32 MiB) is now admitted!
     write_msg_ver(
         &mut conn,
-        2,
+        PROTOCOL_VERSION,
         &WorkerMessage::SpawnBatch(SpawnBatch {
             leader_term: LeaderTerm(3),
             lease_term: LeaseTerm(2),
@@ -1542,7 +1518,7 @@ fn exposure_budget_enforcement_and_snapshot_rpc_fencing() {
     // 6. SnapshotMode::Stop on Job 2 commits a manifest and kills Job 2; its exit reads Moved.
     write_msg_ver(
         &mut conn,
-        2,
+        PROTOCOL_VERSION,
         &WorkerMessage::SnapshotRequest(SnapshotRequest {
             leader_term: LeaderTerm(3),
             lease_term: LeaseTerm(2),
@@ -1575,7 +1551,7 @@ fn exposure_budget_enforcement_and_snapshot_rpc_fencing() {
     // Cleanly terminate Job 1.
     write_msg_ver(
         &mut conn,
-        2,
+        PROTOCOL_VERSION,
         &WorkerMessage::TerminateRequest(TerminateRequest {
             leader_term: LeaderTerm(3),
             lease_term: LeaseTerm(2),
@@ -1717,9 +1693,9 @@ fn imds_rebalance_cordons_and_reclaim_pushes_immediate_telemetry() {
     // Long 60s periodic telemetry interval so ONLY immediate out-of-band push can arrive in < 1s!
     write_msg_ver(
         &mut conn,
-        2,
+        PROTOCOL_VERSION,
         &WorkerMessage::JoinResponse(JoinResponse {
-            negotiated_protocol_version: 2,
+            negotiated_protocol_version: PROTOCOL_VERSION,
             worker_id: 606,
             lease_term: LeaseTerm(1),
             lease_duration_ms: 30_000,
@@ -1734,7 +1710,7 @@ fn imds_rebalance_cordons_and_reclaim_pushes_immediate_telemetry() {
     //    `exit_outbox` holds 1 pending exit when reclaim arrives).
     write_msg_ver(
         &mut conn,
-        2,
+        PROTOCOL_VERSION,
         &WorkerMessage::SpawnBatch(SpawnBatch {
             leader_term: LeaderTerm(1),
             lease_term: LeaseTerm(1),
@@ -1755,7 +1731,7 @@ fn imds_rebalance_cordons_and_reclaim_pushes_immediate_telemetry() {
     }
     write_msg_ver(
         &mut conn,
-        2,
+        PROTOCOL_VERSION,
         &WorkerMessage::TerminateRequest(TerminateRequest {
             leader_term: LeaderTerm(1),
             lease_term: LeaseTerm(1),
@@ -1798,7 +1774,7 @@ fn imds_rebalance_cordons_and_reclaim_pushes_immediate_telemetry() {
     // New spawn must now be refused with Draining.
     write_msg_ver(
         &mut conn,
-        2,
+        PROTOCOL_VERSION,
         &WorkerMessage::SpawnBatch(SpawnBatch {
             leader_term: LeaderTerm(1),
             lease_term: LeaseTerm(1),
@@ -1861,7 +1837,7 @@ fn imds_rebalance_cordons_and_reclaim_pushes_immediate_telemetry() {
     // Cleanly terminate Job 1 (proving Job 1 survived rebalance & reclaim notice until stopped).
     write_msg_ver(
         &mut conn,
-        2,
+        PROTOCOL_VERSION,
         &WorkerMessage::TerminateRequest(TerminateRequest {
             leader_term: LeaderTerm(1),
             lease_term: LeaseTerm(1),
@@ -1971,9 +1947,9 @@ fn warden_pool_replenishes_serves_spawns_and_reaps_zero_leaks() {
         let (hdr, _) = read_frame_raw(&mut conn).unwrap();
         write_msg_ver(
             &mut conn,
-            2,
+            PROTOCOL_VERSION,
             &WorkerMessage::JoinResponse(JoinResponse {
-                negotiated_protocol_version: 2,
+                negotiated_protocol_version: PROTOCOL_VERSION,
                 worker_id: 707,
                 lease_term: LeaseTerm(1),
                 lease_duration_ms: 30_000,
@@ -2004,7 +1980,7 @@ fn warden_pool_replenishes_serves_spawns_and_reaps_zero_leaks() {
         // Spawn 2 sandboxes and confirm both serve from pre-started `p-*.sock` sockets.
         write_msg_ver(
             &mut conn,
-            2,
+            PROTOCOL_VERSION,
             &WorkerMessage::SpawnBatch(SpawnBatch {
                 leader_term: LeaderTerm(1),
                 lease_term: LeaseTerm(1),
@@ -2044,7 +2020,7 @@ fn warden_pool_replenishes_serves_spawns_and_reaps_zero_leaks() {
         for seq in [1, 2] {
             write_msg_ver(
                 &mut conn,
-                2,
+                PROTOCOL_VERSION,
                 &WorkerMessage::TerminateRequest(TerminateRequest {
                     leader_term: LeaderTerm(1),
                     lease_term: LeaseTerm(1),
@@ -2061,7 +2037,7 @@ fn warden_pool_replenishes_serves_spawns_and_reaps_zero_leaks() {
             if let WorkerMessage::ExitReport(rep) = m {
                 write_msg_ver(
                     &mut conn,
-                    2,
+                    PROTOCOL_VERSION,
                     &WorkerMessage::ExitAck {
                         job_id: rep.record.job_id,
                         attempt: rep.record.attempt,
@@ -2122,9 +2098,9 @@ fn lease_renew_rejects_inbound_peers_wrong_worker_unknown_corr_and_anchors_per_r
     let join_start = Instant::now();
     write_msg_ver(
         &mut conn,
-        2,
+        PROTOCOL_VERSION,
         &WorkerMessage::JoinResponse(JoinResponse {
-            negotiated_protocol_version: 2,
+            negotiated_protocol_version: PROTOCOL_VERSION,
             worker_id: 801,
             lease_term: LeaseTerm(1),
             lease_duration_ms: 1_600,
@@ -2138,7 +2114,7 @@ fn lease_renew_rejects_inbound_peers_wrong_worker_unknown_corr_and_anchors_per_r
     // Spawn Job 1 (unresponsive to Terminate, so only worker self-fence kills it).
     write_msg_ver(
         &mut conn,
-        2,
+        PROTOCOL_VERSION,
         &WorkerMessage::SpawnBatch(SpawnBatch {
             leader_term: LeaderTerm(1),
             lease_term: LeaseTerm(1),
@@ -2172,7 +2148,7 @@ fn lease_renew_rejects_inbound_peers_wrong_worker_unknown_corr_and_anchors_per_r
         peer.set_nodelay(true).unwrap();
         write_msg_ver(
             &mut peer,
-            2,
+            PROTOCOL_VERSION,
             &WorkerMessage::LeaseRenewResponse(LeaseRenewResponse {
                 worker_id: 801,
                 lease_term: LeaseTerm(1),
@@ -2184,7 +2160,7 @@ fn lease_renew_rejects_inbound_peers_wrong_worker_unknown_corr_and_anchors_per_r
         );
         write_msg_ver(
             &mut peer,
-            2,
+            PROTOCOL_VERSION,
             &WorkerMessage::LeaseRenewResponse(LeaseRenewResponse {
                 worker_id: 801,
                 lease_term: LeaseTerm(99),
@@ -2206,7 +2182,7 @@ fn lease_renew_rejects_inbound_peers_wrong_worker_unknown_corr_and_anchors_per_r
     };
     write_msg_ver(
         &mut conn,
-        2,
+        PROTOCOL_VERSION,
         &WorkerMessage::LeaseRenewResponse(LeaseRenewResponse {
             worker_id: 999, // wrong worker_id with valid corr1
             lease_term: LeaseTerm(1),
@@ -2218,7 +2194,7 @@ fn lease_renew_rejects_inbound_peers_wrong_worker_unknown_corr_and_anchors_per_r
     );
     write_msg_ver(
         &mut conn,
-        2,
+        PROTOCOL_VERSION,
         &WorkerMessage::LeaseRenewResponse(LeaseRenewResponse {
             worker_id: 801,
             lease_term: LeaseTerm(2),
@@ -2251,7 +2227,7 @@ fn lease_renew_rejects_inbound_peers_wrong_worker_unknown_corr_and_anchors_per_r
     let reply_sent = Instant::now();
     write_msg_ver(
         &mut conn,
-        2,
+        PROTOCOL_VERSION,
         &WorkerMessage::LeaseRenewResponse(LeaseRenewResponse {
             worker_id: 801,
             lease_term: LeaseTerm(2),
@@ -2274,7 +2250,7 @@ fn lease_renew_rejects_inbound_peers_wrong_worker_unknown_corr_and_anchors_per_r
 
     write_msg_ver(
         &mut conn,
-        2,
+        PROTOCOL_VERSION,
         &WorkerMessage::SpawnBatch(SpawnBatch {
             leader_term: LeaderTerm(1),
             lease_term: LeaseTerm(2),
@@ -2317,9 +2293,9 @@ fn self_fence_aborts_in_flight_spawn_and_kills_multiple_wardens_in_parallel() {
         // Renewal fires at ~150ms while `slow_ready` warden sleeps 350ms before Ready!
         write_msg_ver(
             &mut conn,
-            2,
+            PROTOCOL_VERSION,
             &WorkerMessage::JoinResponse(JoinResponse {
-                negotiated_protocol_version: 2,
+                negotiated_protocol_version: PROTOCOL_VERSION,
                 worker_id: 811,
                 lease_term: LeaseTerm(1),
                 lease_duration_ms: 450,
@@ -2332,7 +2308,7 @@ fn self_fence_aborts_in_flight_spawn_and_kills_multiple_wardens_in_parallel() {
 
         write_msg_ver(
             &mut conn,
-            2,
+            PROTOCOL_VERSION,
             &WorkerMessage::SpawnBatch(SpawnBatch {
                 leader_term: LeaderTerm(1),
                 lease_term: LeaseTerm(1),
@@ -2355,7 +2331,7 @@ fn self_fence_aborts_in_flight_spawn_and_kills_multiple_wardens_in_parallel() {
                     refused_renew = true;
                     write_msg_ver(
                         &mut conn,
-                        2,
+                        PROTOCOL_VERSION,
                         &WorkerMessage::LeaseRenewResponse(LeaseRenewResponse {
                             worker_id: 811,
                             lease_term: LeaseTerm(1),
@@ -2404,9 +2380,9 @@ fn self_fence_aborts_in_flight_spawn_and_kills_multiple_wardens_in_parallel() {
         let (hdr, _) = read_frame_raw(&mut conn).unwrap();
         write_msg_ver(
             &mut conn,
-            2,
+            PROTOCOL_VERSION,
             &WorkerMessage::JoinResponse(JoinResponse {
-                negotiated_protocol_version: 2,
+                negotiated_protocol_version: PROTOCOL_VERSION,
                 worker_id: 812,
                 lease_term: LeaseTerm(1),
                 lease_duration_ms: 800,
@@ -2422,7 +2398,7 @@ fn self_fence_aborts_in_flight_spawn_and_kills_multiple_wardens_in_parallel() {
             .collect();
         write_msg_ver(
             &mut conn,
-            2,
+            PROTOCOL_VERSION,
             &WorkerMessage::SpawnBatch(SpawnBatch {
                 leader_term: LeaderTerm(1),
                 lease_term: LeaseTerm(1),
@@ -2468,7 +2444,7 @@ fn self_fence_aborts_in_flight_spawn_and_kills_multiple_wardens_in_parallel() {
         let fence_start = Instant::now();
         write_msg_ver(
             &mut conn,
-            2,
+            PROTOCOL_VERSION,
             &WorkerMessage::LeaseRenewResponse(LeaseRenewResponse {
                 worker_id: 812,
                 lease_term: LeaseTerm(1),
@@ -2514,9 +2490,9 @@ fn reattach_on_expired_join_fences_surviving_warden() {
     let (hdr1, _) = read_frame_raw(&mut conn1).unwrap();
     write_msg_ver(
         &mut conn1,
-        2,
+        PROTOCOL_VERSION,
         &WorkerMessage::JoinResponse(JoinResponse {
-            negotiated_protocol_version: 2,
+            negotiated_protocol_version: PROTOCOL_VERSION,
             worker_id: 821,
             lease_term: LeaseTerm(1),
             lease_duration_ms: 30_000,
@@ -2528,7 +2504,7 @@ fn reattach_on_expired_join_fences_surviving_warden() {
     );
     write_msg_ver(
         &mut conn1,
-        2,
+        PROTOCOL_VERSION,
         &WorkerMessage::SpawnBatch(SpawnBatch {
             leader_term: LeaderTerm(1),
             lease_term: LeaseTerm(1),
@@ -2564,9 +2540,9 @@ fn reattach_on_expired_join_fences_surviving_warden() {
     let (hdr2, _) = read_frame_raw(&mut conn2).unwrap();
     write_msg_ver(
         &mut conn2,
-        2,
+        PROTOCOL_VERSION,
         &WorkerMessage::JoinResponse(JoinResponse {
-            negotiated_protocol_version: 2,
+            negotiated_protocol_version: PROTOCOL_VERSION,
             worker_id: 821,
             lease_term: LeaseTerm(2),
             lease_duration_ms: 100,
@@ -2585,7 +2561,7 @@ fn reattach_on_expired_join_fences_surviving_warden() {
     // New spawns must also be refused with StaleLeaseTerm.
     write_msg_ver(
         &mut conn2,
-        2,
+        PROTOCOL_VERSION,
         &WorkerMessage::SpawnBatch(SpawnBatch {
             leader_term: LeaderTerm(1),
             lease_term: LeaseTerm(2),
@@ -2609,15 +2585,15 @@ fn reattach_on_expired_join_fences_surviving_warden() {
 }
 
 #[test]
-fn reattach_negotiates_v2_only_with_v2_warden_and_keeps_v1_warden_at_v1() {
+fn reattach_renews_lease_with_surviving_warden() {
     let tmp = TempDir::new("rvisor-m5-reattach-proto");
     let cp = TcpListener::bind("127.0.0.1:0").unwrap();
     let cp_addr = cp.local_addr().unwrap();
 
-    // --- Part A: Real v2 WardenControlServer upgrades via Hello/HelloAck and receives RenewLease ---
+    // Real WardenControlServer survives worker restart, re-attaches, and receives RenewLease.
     {
-        let blob_dir = tmp.0.join("blobs-v2");
-        let journal_dir = tmp.0.join("journal-v2");
+        let blob_dir = tmp.0.join("blobs-v5");
+        let journal_dir = tmp.0.join("journal-v5");
         fs::create_dir_all(&blob_dir).unwrap();
         fs::create_dir_all(&journal_dir).unwrap();
         let warden_bin = write_m5_warden_launcher(&tmp.0, "standard");
@@ -2628,9 +2604,9 @@ fn reattach_negotiates_v2_only_with_v2_warden_and_keeps_v1_warden_at_v1() {
         let (hdr1, _) = read_frame_raw(&mut conn1).unwrap();
         write_msg_ver(
             &mut conn1,
-            2,
+            PROTOCOL_VERSION,
             &WorkerMessage::JoinResponse(JoinResponse {
-                negotiated_protocol_version: 2,
+                negotiated_protocol_version: PROTOCOL_VERSION,
                 worker_id: 831,
                 lease_term: LeaseTerm(1),
                 lease_duration_ms: 15_000,
@@ -2642,7 +2618,7 @@ fn reattach_negotiates_v2_only_with_v2_warden_and_keeps_v1_warden_at_v1() {
         );
         write_msg_ver(
             &mut conn1,
-            2,
+            PROTOCOL_VERSION,
             &WorkerMessage::SpawnBatch(SpawnBatch {
                 leader_term: LeaderTerm(1),
                 lease_term: LeaseTerm(1),
@@ -2660,17 +2636,16 @@ fn reattach_negotiates_v2_only_with_v2_warden_and_keeps_v1_warden_at_v1() {
         drop(conn1);
         assert!(worker1.0.take().unwrap().wait().unwrap().success());
 
-        // Restart Worker #2 with a short lease that renews to 30s -> must negotiate v2
-        // with the re-attached v2 warden and extend its LeaseFence!
+        // Restart Worker #2 with a short lease that renews to 30s -> must extend LeaseFence!
         let mut worker2 =
             spawn_worker_with_args(cp_addr, &blob_dir, &journal_dir, &warden_bin, &[]);
         let mut conn2 = accept_with_timeout(&cp, Duration::from_secs(3));
         let (hdr2, _) = read_frame_raw(&mut conn2).unwrap();
         write_msg_ver(
             &mut conn2,
-            2,
+            PROTOCOL_VERSION,
             &WorkerMessage::JoinResponse(JoinResponse {
-                negotiated_protocol_version: 2,
+                negotiated_protocol_version: PROTOCOL_VERSION,
                 worker_id: 831,
                 lease_term: LeaseTerm(2),
                 lease_duration_ms: 600,
@@ -2685,7 +2660,7 @@ fn reattach_negotiates_v2_only_with_v2_warden_and_keeps_v1_warden_at_v1() {
             if matches!(m, WorkerMessage::LeaseRenewRequest(_)) {
                 write_msg_ver(
                     &mut conn2,
-                    2,
+                    PROTOCOL_VERSION,
                     &WorkerMessage::LeaseRenewResponse(LeaseRenewResponse {
                         worker_id: 831,
                         lease_term: LeaseTerm(3),
@@ -2700,12 +2675,12 @@ fn reattach_negotiates_v2_only_with_v2_warden_and_keeps_v1_warden_at_v1() {
         }
         assert!(
             wait_for_file(&blob_dir.join("renewed-1-1.txt"), Duration::from_secs(2)),
-            "re-attached real v2 warden must upgrade via Hello/HelloAck and receive RenewLease"
+            "re-attached warden must receive RenewLease"
         );
 
         write_msg_ver(
             &mut conn2,
-            2,
+            PROTOCOL_VERSION,
             &WorkerMessage::TerminateRequest(TerminateRequest {
                 leader_term: LeaderTerm(1),
                 lease_term: LeaseTerm(3),
@@ -2723,125 +2698,6 @@ fn reattach_negotiates_v2_only_with_v2_warden_and_keeps_v1_warden_at_v1() {
                 break;
             }
         }
-        drop(conn2);
-        worker2.kill_and_reap();
-    }
-
-    // --- Part B: Legacy v1-only warden stays at v1 and NEVER receives a v2 RenewLease frame ---
-    {
-        let blob_dir = tmp.0.join("blobs-v1");
-        let journal_dir = tmp.0.join("journal-v1");
-        fs::create_dir_all(&blob_dir).unwrap();
-        fs::create_dir_all(&journal_dir).unwrap();
-        let warden_bin = write_m5_warden_launcher(&tmp.0, "v1_only_reattach");
-
-        // Start Worker #1 under v1 so the initial cold boot is pure v1.
-        let mut worker1 =
-            spawn_worker_with_args(cp_addr, &blob_dir, &journal_dir, &warden_bin, &[]);
-        let mut conn1 = accept_with_timeout(&cp, Duration::from_secs(3));
-        let (hdr1, _) = read_frame_raw(&mut conn1).unwrap();
-        write_msg_ver(
-            &mut conn1,
-            1,
-            &WorkerMessage::JoinResponse(JoinResponse {
-                negotiated_protocol_version: 1,
-                worker_id: 832,
-                lease_term: LeaseTerm(1),
-                lease_duration_ms: 30_000,
-                fence_margin_ms: 5_000,
-                tunnel_key: [0x89; 32],
-                telemetry_interval_ms: 5_000,
-            }),
-            hdr1.correlation_id,
-        );
-        write_msg_ver(
-            &mut conn1,
-            1,
-            &WorkerMessage::SpawnBatch(SpawnBatch {
-                leader_term: LeaderTerm(1),
-                lease_term: LeaseTerm(1),
-                items: vec![make_item(0x92, 1, 2, 100, 32)],
-            }),
-            750,
-        );
-        loop {
-            let (_, m) = read_frame_raw(&mut conn1).unwrap();
-            if let WorkerMessage::SpawnReadyEvent(ev) = m {
-                assert!(matches!(ev.outcome, ReadyOutcome::Ready { .. }));
-                break;
-            }
-        }
-        drop(conn1);
-        assert!(worker1.0.take().unwrap().wait().unwrap().success());
-
-        // Rolling upgrade: Worker #2 joins a v2 control plane, re-attaches the surviving v1
-        // warden, renews its lease, and terminates cleanly — the v1 warden must NEVER see a v2 frame!
-        let mut worker2 =
-            spawn_worker_with_args(cp_addr, &blob_dir, &journal_dir, &warden_bin, &[]);
-        let mut conn2 = accept_with_timeout(&cp, Duration::from_secs(3));
-        let (hdr2, _) = read_frame_raw(&mut conn2).unwrap();
-        write_msg_ver(
-            &mut conn2,
-            2,
-            &WorkerMessage::JoinResponse(JoinResponse {
-                negotiated_protocol_version: 2,
-                worker_id: 832,
-                lease_term: LeaseTerm(2),
-                lease_duration_ms: 600,
-                fence_margin_ms: 200,
-                tunnel_key: [0x8A; 32],
-                telemetry_interval_ms: 5_000,
-            }),
-            hdr2.correlation_id,
-        );
-        loop {
-            let (rhdr, m) = read_frame_raw(&mut conn2).unwrap();
-            if matches!(m, WorkerMessage::LeaseRenewRequest(_)) {
-                write_msg_ver(
-                    &mut conn2,
-                    2,
-                    &WorkerMessage::LeaseRenewResponse(LeaseRenewResponse {
-                        worker_id: 832,
-                        lease_term: LeaseTerm(3),
-                        lease_duration_ms: 30_000,
-                        fence_margin_ms: 5_000,
-                        accepted: true,
-                    }),
-                    rhdr.correlation_id,
-                );
-                break;
-            }
-        }
-        // Wait past renewal fan-out before cleanly terminating.
-        thread::sleep(Duration::from_millis(120));
-        write_msg_ver(
-            &mut conn2,
-            2,
-            &WorkerMessage::TerminateRequest(TerminateRequest {
-                leader_term: LeaderTerm(1),
-                lease_term: LeaseTerm(3),
-                job_id: JobId::new(1, 2),
-                epoch: PlacementEpoch(1),
-                grace_ms: 1_000,
-            }),
-            751,
-        );
-        loop {
-            let (_, m) = read_frame_raw(&mut conn2).unwrap();
-            if let WorkerMessage::ExitReport(rep) = m
-                && rep.record.job_id == JobId::new(1, 2)
-            {
-                break;
-            }
-        }
-
-        let unexpected_v2 = blob_dir.join("v1-unexpected-v2.txt");
-        assert!(
-            !unexpected_v2.exists(),
-            "re-attached v1-only warden must NEVER receive a v2 frame: {:?}",
-            fs::read_to_string(&unexpected_v2)
-        );
-
         drop(conn2);
         worker2.kill_and_reap();
     }
@@ -2947,9 +2803,9 @@ fn spec_validator_refuses_image_build_spec_before_warden_spawn_and_admits_sandbo
     };
     write_msg_ver(
         &mut conn,
-        2,
+        PROTOCOL_VERSION,
         &WorkerMessage::JoinResponse(JoinResponse {
-            negotiated_protocol_version: 2,
+            negotiated_protocol_version: PROTOCOL_VERSION,
             worker_id: 901,
             lease_term: LeaseTerm(1),
             lease_duration_ms: 30_000,
@@ -2968,7 +2824,7 @@ fn spec_validator_refuses_image_build_spec_before_warden_spawn_and_admits_sandbo
 
     write_msg_ver(
         &mut conn,
-        2,
+        PROTOCOL_VERSION,
         &WorkerMessage::SpawnBatch(SpawnBatch {
             leader_term: LeaderTerm(1),
             lease_term: LeaseTerm(1),
@@ -3043,7 +2899,7 @@ fn spec_validator_refuses_image_build_spec_before_warden_spawn_and_admits_sandbo
     // Cleanly terminate the valid sandbox and shut down the in-process worker.
     write_msg_ver(
         &mut conn,
-        2,
+        PROTOCOL_VERSION,
         &WorkerMessage::TerminateRequest(TerminateRequest {
             leader_term: LeaderTerm(1),
             lease_term: LeaseTerm(1),
@@ -3060,7 +2916,7 @@ fn spec_validator_refuses_image_build_spec_before_warden_spawn_and_admits_sandbo
         {
             write_msg_ver(
                 &mut conn,
-                2,
+                PROTOCOL_VERSION,
                 &WorkerMessage::ExitAck {
                     job_id: rep.record.job_id,
                     attempt: rep.record.attempt,
@@ -3100,9 +2956,9 @@ fn spec_validator_refuses_image_build_spec_before_warden_spawn_and_admits_sandbo
     let (hdr_d, _) = read_frame_raw(&mut conn_d).unwrap();
     write_msg_ver(
         &mut conn_d,
-        2,
+        PROTOCOL_VERSION,
         &WorkerMessage::JoinResponse(JoinResponse {
-            negotiated_protocol_version: 2,
+            negotiated_protocol_version: PROTOCOL_VERSION,
             worker_id: 902,
             lease_term: LeaseTerm(1),
             lease_duration_ms: 30_000,
@@ -3116,7 +2972,7 @@ fn spec_validator_refuses_image_build_spec_before_warden_spawn_and_admits_sandbo
     disk_rvbs_item.source = SpawnSource::ColdBoot { spec: disk_rvbs_id };
     write_msg_ver(
         &mut conn_d,
-        2,
+        PROTOCOL_VERSION,
         &WorkerMessage::SpawnBatch(SpawnBatch {
             leader_term: LeaderTerm(1),
             lease_term: LeaseTerm(1),
@@ -3177,9 +3033,9 @@ fn snapshot_committed_hook_fires_only_on_committed_snapshots() {
     let (hdr, _) = read_frame_raw(&mut conn).unwrap();
     write_msg_ver(
         &mut conn,
-        2,
+        PROTOCOL_VERSION,
         &WorkerMessage::JoinResponse(JoinResponse {
-            negotiated_protocol_version: 2,
+            negotiated_protocol_version: PROTOCOL_VERSION,
             worker_id: 905,
             lease_term: LeaseTerm(2),
             lease_duration_ms: 30_000,
@@ -3194,7 +3050,7 @@ fn snapshot_committed_hook_fires_only_on_committed_snapshots() {
     let job_id = JobId::new(1, 1);
     write_msg_ver(
         &mut conn,
-        2,
+        PROTOCOL_VERSION,
         &WorkerMessage::SpawnBatch(SpawnBatch {
             leader_term: LeaderTerm(3),
             lease_term: LeaseTerm(2),
@@ -3213,7 +3069,7 @@ fn snapshot_committed_hook_fires_only_on_committed_snapshots() {
     // 2. Non-committed requests (NotFound and StaleTerm) must NEVER trigger the hook.
     write_msg_ver(
         &mut conn,
-        2,
+        PROTOCOL_VERSION,
         &WorkerMessage::SnapshotRequest(SnapshotRequest {
             leader_term: LeaderTerm(3),
             lease_term: LeaseTerm(2),
@@ -3234,7 +3090,7 @@ fn snapshot_committed_hook_fires_only_on_committed_snapshots() {
 
     write_msg_ver(
         &mut conn,
-        2,
+        PROTOCOL_VERSION,
         &WorkerMessage::SnapshotRequest(SnapshotRequest {
             leader_term: LeaderTerm(3),
             lease_term: LeaseTerm(99), // stale/wrong lease term -> StaleTerm
@@ -3262,7 +3118,7 @@ fn snapshot_committed_hook_fires_only_on_committed_snapshots() {
     let expected_parts = SnapshotParts::FILESYSTEM.union(SnapshotParts::MEMORY);
     write_msg_ver(
         &mut conn,
-        2,
+        PROTOCOL_VERSION,
         &WorkerMessage::SnapshotRequest(SnapshotRequest {
             leader_term: LeaderTerm(3),
             lease_term: LeaseTerm(2),
@@ -3310,7 +3166,7 @@ fn snapshot_committed_hook_fires_only_on_committed_snapshots() {
     // snapshot_id=2 independent of caller correlation_id (even reusing correlation_id=9003).
     write_msg_ver(
         &mut conn,
-        2,
+        PROTOCOL_VERSION,
         &WorkerMessage::SnapshotRequest(SnapshotRequest {
             leader_term: LeaderTerm(3),
             lease_term: LeaseTerm(2),
@@ -3350,7 +3206,7 @@ fn snapshot_committed_hook_fires_only_on_committed_snapshots() {
     // Cleanly terminate sandbox and shut down worker.
     write_msg_ver(
         &mut conn,
-        2,
+        PROTOCOL_VERSION,
         &WorkerMessage::TerminateRequest(TerminateRequest {
             leader_term: LeaderTerm(3),
             lease_term: LeaseTerm(2),
@@ -3367,7 +3223,7 @@ fn snapshot_committed_hook_fires_only_on_committed_snapshots() {
         {
             write_msg_ver(
                 &mut conn,
-                2,
+                PROTOCOL_VERSION,
                 &WorkerMessage::ExitAck {
                     job_id: rep.record.job_id,
                     attempt: rep.record.attempt,
@@ -3382,7 +3238,7 @@ fn snapshot_committed_hook_fires_only_on_committed_snapshots() {
     // 4. SnapshotRequest after sandbox exit returns AlreadyExited and must NOT invoke the hook.
     write_msg_ver(
         &mut conn,
-        2,
+        PROTOCOL_VERSION,
         &WorkerMessage::SnapshotRequest(SnapshotRequest {
             leader_term: LeaderTerm(3),
             lease_term: LeaseTerm(2),

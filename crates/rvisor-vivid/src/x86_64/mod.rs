@@ -10,5 +10,5 @@ pub use layout::ram_regions;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub use machine::{
     AgentChannelConfig, ConsoleConfig, ConsoleOutput, DEFAULT_OUTPUT_CAPACITY, ExitCounters,
-    FatalExit, MachineConfig, MachineExit, PreparedMachine, X86_64Machine,
+    ExtraDevices, FatalExit, MachineConfig, MachineExit, PreparedMachine, X86_64Machine,
 };

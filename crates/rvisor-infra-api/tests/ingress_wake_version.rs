@@ -2044,6 +2044,7 @@ fn tenant_cannot_inherit_foreign_network_or_replica_on_replica_pool_upsert() {
                 PlacementEpoch(1),
                 2002,
                 0,
+                1_000,
             ),
         )
         .unwrap();
@@ -2542,6 +2543,7 @@ fn cross_tenant_service_id_patch_returns_ownership_refusal_without_leaking_owner
                 PlacementEpoch(1),
                 1001,
                 0,
+                1_000,
             ),
         )
         .unwrap();
