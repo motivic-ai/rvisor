@@ -25,16 +25,71 @@ use std::os::fd::{AsFd, BorrowedFd};
 use std::os::unix::fs::{FileExt, MetadataExt};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::thread;
 use std::time::{Duration, Instant};
 
-use rvisor_blob::{BlobId, ExtentRun, ExtentSource, ExtentTree};
+use rvisor_blob::{BlobError, BlobId, ExtentRun, ExtentSource, ExtentTree, hex_encode};
+use rvisor_ring::RingError;
 
 use crate::client::{PagerClient, ResolvedRange};
-use crate::error::PagerError;
+use crate::error::{ErrorCode, PagerError};
 
 /// Maximum bytes read into a temporary buffer per [`RamRegion::fill`] call when a piece is not
 /// host-page-mappable (multiple of both 4 KiB and 16 KiB host pages).
 const MAX_FILL_CHUNK_BYTES: usize = 4 * 1024 * 1024;
+
+/// Default total time bound for retrying a single missing-range fetch or pager reconnect in
+/// [`RamRestoreResolver::on_missing`].
+///
+/// Sized to the same order of magnitude as `rvisor-warden`'s `WardenPagerReconnectConfig`
+/// default (~2.8 s across 32 backoff steps up to 100 ms) plus `PagerCache`'s 2 s cache-dir
+/// lock wait across a pager restart.
+pub const DEFAULT_RESOLVE_RETRY_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Default initial delay before retrying a failed fetch (and fixed delay between transport
+/// reconnect attempts) in [`RamRestoreResolver::on_missing`].
+pub const DEFAULT_RESOLVE_RETRY_DELAY: Duration = Duration::from_millis(50);
+
+/// Default maximum delay between consecutive retries of a failed fetch in
+/// [`RamRestoreResolver::on_missing`].
+///
+/// Equals the 1 s refill period of `PagerCache`'s per-job failed-resolve rate limiter
+/// (`FailureLimiter`: burst of 8 tokens, refilling at 1 token/s), so doubling from
+/// [`DEFAULT_RESOLVE_RETRY_DELAY`] stays below the burst across [`DEFAULT_RESOLVE_RETRY_TIMEOUT`]
+/// without tripping [`PagerError::QuotaExceeded`].
+pub const DEFAULT_RESOLVE_MAX_RETRY_DELAY: Duration = Duration::from_secs(1);
+
+/// Retry policy for transient pager transport and backing-store fetch errors in
+/// [`RamRestoreResolver::on_missing`].
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct RamRestoreRetryPolicy {
+    /// Maximum wall-clock duration spent retrying one `resolve_range` call (including pager
+    /// reconnect attempts) before returning an error. `Duration::ZERO` disables retries.
+    pub max_elapsed: Duration,
+    /// Initial delay before retrying a failed fetch, and fixed delay between reconnect attempts
+    /// after a transport failure.
+    pub retry_delay: Duration,
+    /// Cap on the exponentially doubling delay (starting from `retry_delay`) between retries of a
+    /// failed fetch.
+    ///
+    /// Defaults to [`DEFAULT_RESOLVE_MAX_RETRY_DELAY`] (1 s), matching the 1 s refill period of
+    /// `PagerCache`'s per-job failed-resolve rate limiter (`FailureLimiter`: burst 8, refill
+    /// 1 token/s). Capping at the refill period keeps the retries of one fault within the default
+    /// `max_elapsed` bound below the burst so a backing-store outage is bounded by `max_elapsed`
+    /// rather than tripping [`PagerError::QuotaExceeded`]. Transport reconnect attempts are not
+    /// subject to this backoff and remain paced by `retry_delay`.
+    pub max_retry_delay: Duration,
+}
+
+impl Default for RamRestoreRetryPolicy {
+    fn default() -> Self {
+        Self {
+            max_elapsed: DEFAULT_RESOLVE_RETRY_TIMEOUT,
+            retry_delay: DEFAULT_RESOLVE_RETRY_DELAY,
+            max_retry_delay: DEFAULT_RESOLVE_MAX_RETRY_DELAY,
+        }
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Public traits
@@ -137,6 +192,17 @@ pub trait BlobRangeSource: Send {
         offset: u64,
         len: u64,
     ) -> Result<ResolvedRange, PagerError>;
+
+    /// Re-establish the transport to the pager and re-declare held pins after a transport
+    /// failure (for example, a pager daemon restart).
+    ///
+    /// The default implementation returns [`PagerError::InvalidConfig`], meaning this source
+    /// cannot reconnect.
+    fn reconnect(&mut self) -> Result<(), PagerError> {
+        Err(PagerError::InvalidConfig(
+            "blob range source cannot reconnect".into(),
+        ))
+    }
 }
 
 impl BlobRangeSource for PagerClient {
@@ -157,6 +223,10 @@ impl BlobRangeSource for PagerClient {
     ) -> Result<ResolvedRange, PagerError> {
         self.resolve_blob(blob_id, offset, len)
     }
+
+    fn reconnect(&mut self) -> Result<(), PagerError> {
+        self.reconnect_and_redeclare()
+    }
 }
 
 impl<S: BlobRangeSource + ?Sized> BlobRangeSource for &mut S {
@@ -176,6 +246,10 @@ impl<S: BlobRangeSource + ?Sized> BlobRangeSource for &mut S {
         len: u64,
     ) -> Result<ResolvedRange, PagerError> {
         (**self).resolve_range(blob_id, offset, len)
+    }
+
+    fn reconnect(&mut self) -> Result<(), PagerError> {
+        (**self).reconnect()
     }
 }
 
@@ -256,6 +330,9 @@ pub struct RamRestoreCounters {
     pub bytes_fetched_by_faults: u64,
     /// Total requests sent to [`BlobRangeSource`] (plan presence queries plus fault resolves).
     pub pager_requests: u64,
+    /// Number of retry attempts performed during [`RamRestoreResolver::on_missing`] after
+    /// transient pager transport or backing-store fetch errors.
+    pub retries: u64,
     /// Cumulative time spent blocked in [`RamRestoreResolver::on_missing`].
     pub total_blocked: Duration,
 }
@@ -489,6 +566,7 @@ impl RamRestorePlan {
             faults_resolved: 0,
             bytes_fetched_by_faults: 0,
             pager_requests: self.pager_requests,
+            retries: 0,
             total_blocked: Duration::ZERO,
         }
     }
@@ -556,6 +634,7 @@ struct AtomicCounters {
     faults_resolved: AtomicU64,
     bytes_fetched_by_faults: AtomicU64,
     pager_requests: AtomicU64,
+    retries: AtomicU64,
     total_blocked_ns: AtomicU64,
 }
 
@@ -569,6 +648,7 @@ impl AtomicCounters {
             faults_resolved: AtomicU64::new(0),
             bytes_fetched_by_faults: AtomicU64::new(0),
             pager_requests: AtomicU64::new(plan.pager_requests),
+            retries: AtomicU64::new(0),
             total_blocked_ns: AtomicU64::new(0),
         }
     }
@@ -582,6 +662,7 @@ impl AtomicCounters {
             faults_resolved: self.faults_resolved.load(Ordering::Relaxed),
             bytes_fetched_by_faults: self.bytes_fetched_by_faults.load(Ordering::Relaxed),
             pager_requests: self.pager_requests.load(Ordering::Relaxed),
+            retries: self.retries.load(Ordering::Relaxed),
             total_blocked: Duration::from_nanos(self.total_blocked_ns.load(Ordering::Relaxed)),
         }
     }
@@ -620,6 +701,7 @@ pub struct RamRestoreResolver<S, R> {
     state: Mutex<ResolverState>,
     counters: AtomicCounters,
     max_first_touch: usize,
+    retry_policy: RamRestoreRetryPolicy,
 }
 
 impl<S, R> RamRestoreResolver<S, R>
@@ -696,7 +778,20 @@ where
             }),
             counters,
             max_first_touch,
+            retry_policy: RamRestoreRetryPolicy::default(),
         })
+    }
+
+    /// Override the [`RamRestoreRetryPolicy`] used by [`Self::on_missing`] for transient pager
+    /// transport and backing-store fetch errors.
+    pub fn with_retry_policy(mut self, policy: RamRestoreRetryPolicy) -> Self {
+        self.retry_policy = policy;
+        self
+    }
+
+    /// Return the active [`RamRestoreRetryPolicy`].
+    pub const fn retry_policy(&self) -> RamRestoreRetryPolicy {
+        self.retry_policy
     }
 
     /// Convenience helper that builds a [`RamRestorePlan`], applies all resident pieces to a
@@ -841,9 +936,13 @@ where
                         let req_blob_len = req_img_end - req_img_start;
                         let req_blob_end = req_blob_start + req_blob_len;
 
-                        self.counters.pager_requests.fetch_add(1, Ordering::Relaxed);
-                        let resolved =
-                            source.resolve_range(blob_id, req_blob_start, req_blob_len)?;
+                        let resolved = self.resolve_range_with_retry(
+                            &mut source,
+                            blob_id,
+                            req_blob_start,
+                            req_blob_len,
+                            req_img_start,
+                        )?;
 
                         let span_start = resolved.present_offset;
                         let span_end = resolved
@@ -992,11 +1091,229 @@ where
             .get(idx)
             .map_or(self.tree.total_size(), |r| r.guest_offset)
     }
+
+    /// Call `source.resolve_range` with bounded retry on transient pager transport and upstream
+    /// fetch errors.
+    ///
+    /// Caller MUST hold `self.source` and MUST NOT hold `self.state`.
+    fn resolve_range_with_retry(
+        &self,
+        source: &mut S,
+        blob_id: BlobId,
+        blob_offset: u64,
+        len: u64,
+        image_offset: u64,
+    ) -> Result<ResolvedRange, PagerError> {
+        let policy = self.retry_policy;
+        let max_fetch_delay = policy.max_retry_delay.max(policy.retry_delay);
+        let mut fetch_delay = policy.retry_delay;
+        let started = Instant::now();
+        let mut local_retries: u64 = 0;
+
+        loop {
+            self.counters.pager_requests.fetch_add(1, Ordering::Relaxed);
+            match source.resolve_range(blob_id, blob_offset, len) {
+                Ok(resolved) => return Ok(resolved),
+                Err(err) => match classify_resolve_error(&err) {
+                    ResolveFailureKind::Permanent => return Err(err),
+                    ResolveFailureKind::RetryableFetch => {
+                        let elapsed = started.elapsed();
+                        if elapsed >= policy.max_elapsed {
+                            return Err(enrich_resolve_error(
+                                blob_id,
+                                blob_offset,
+                                len,
+                                image_offset,
+                                local_retries,
+                                elapsed,
+                                err,
+                            ));
+                        }
+                        let sleep_for = fetch_delay.min(policy.max_elapsed.saturating_sub(elapsed));
+                        if !sleep_for.is_zero() {
+                            thread::sleep(sleep_for);
+                        }
+                        fetch_delay = fetch_delay.saturating_mul(2).min(max_fetch_delay);
+                        local_retries = local_retries.saturating_add(1);
+                        self.counters.retries.fetch_add(1, Ordering::Relaxed);
+                    }
+                    ResolveFailureKind::Transport => {
+                        let elapsed = started.elapsed();
+                        if elapsed >= policy.max_elapsed {
+                            return Err(enrich_resolve_error(
+                                blob_id,
+                                blob_offset,
+                                len,
+                                image_offset,
+                                local_retries,
+                                elapsed,
+                                err,
+                            ));
+                        }
+                        // Pace repeated transport failures after an initial reconnect attempt so a
+                        // peer that accepts and immediately closes connections does not busy-spin.
+                        if local_retries > 0 {
+                            let sleep_for = policy
+                                .retry_delay
+                                .min(policy.max_elapsed.saturating_sub(elapsed));
+                            if !sleep_for.is_zero() {
+                                thread::sleep(sleep_for);
+                            }
+                        }
+                        match self.reconnect_with_retry(source, started, policy, &mut local_retries)
+                        {
+                            Ok(()) => {
+                                local_retries = local_retries.saturating_add(1);
+                                self.counters.retries.fetch_add(1, Ordering::Relaxed);
+                            }
+                            Err(ReconnectStop::Unsupported) => {
+                                return Err(enrich_resolve_error(
+                                    blob_id,
+                                    blob_offset,
+                                    len,
+                                    image_offset,
+                                    local_retries,
+                                    started.elapsed(),
+                                    err,
+                                ));
+                            }
+                            Err(ReconnectStop::Permanent(reconn_err)) => return Err(reconn_err),
+                            Err(ReconnectStop::TimedOut(reconn_err)) => {
+                                return Err(enrich_resolve_error(
+                                    blob_id,
+                                    blob_offset,
+                                    len,
+                                    image_offset,
+                                    local_retries,
+                                    started.elapsed(),
+                                    reconn_err,
+                                ));
+                            }
+                        }
+                    }
+                },
+            }
+        }
+    }
+
+    fn reconnect_with_retry(
+        &self,
+        source: &mut S,
+        started: Instant,
+        policy: RamRestoreRetryPolicy,
+        local_retries: &mut u64,
+    ) -> Result<(), ReconnectStop> {
+        loop {
+            match source.reconnect() {
+                Ok(()) => return Ok(()),
+                Err(PagerError::InvalidConfig(_)) => return Err(ReconnectStop::Unsupported),
+                Err(err) => match classify_resolve_error(&err) {
+                    ResolveFailureKind::Permanent => return Err(ReconnectStop::Permanent(err)),
+                    ResolveFailureKind::Transport | ResolveFailureKind::RetryableFetch => {
+                        let elapsed = started.elapsed();
+                        if elapsed >= policy.max_elapsed {
+                            return Err(ReconnectStop::TimedOut(err));
+                        }
+                        let sleep_for = policy
+                            .retry_delay
+                            .min(policy.max_elapsed.saturating_sub(elapsed));
+                        if !sleep_for.is_zero() {
+                            thread::sleep(sleep_for);
+                        }
+                        *local_retries = local_retries.saturating_add(1);
+                        self.counters.retries.fetch_add(1, Ordering::Relaxed);
+                    }
+                },
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
 // Internal helpers
 // ---------------------------------------------------------------------------
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+enum ResolveFailureKind {
+    Transport,
+    RetryableFetch,
+    Permanent,
+}
+
+enum ReconnectStop {
+    Unsupported,
+    Permanent(PagerError),
+    TimedOut(PagerError),
+}
+
+fn classify_resolve_error(err: &PagerError) -> ResolveFailureKind {
+    match err {
+        PagerError::Closed
+        | PagerError::Io(_)
+        | PagerError::Ring(RingError::Closed | RingError::TimedOut | RingError::Io(_)) => {
+            ResolveFailureKind::Transport
+        }
+        PagerError::Remote {
+            code: ErrorCode::Io | ErrorCode::Internal,
+            ..
+        }
+        | PagerError::Blob(BlobError::Io(_)) => ResolveFailureKind::RetryableFetch,
+        PagerError::Blob(BlobError::HttpStatus { status, .. })
+            if *status == 408 || *status == 429 || *status >= 500 =>
+        {
+            ResolveFailureKind::RetryableFetch
+        }
+        // `QuotaExceeded` must remain permanent: `PagerCache` returns the same wire error code for
+        // `max_job_bytes` / `max_tenant_bytes` budget refusals as for its per-job failed-resolve
+        // rate limiter (`FailureLimiter`), and a budget refusal will never clear on retry. Staying
+        // below the rate limiter is handled by backing off failed-fetch retries up to
+        // `max_retry_delay`.
+        PagerError::NotFound(_)
+        | PagerError::OutOfBounds { .. }
+        | PagerError::InvalidRequest(_)
+        | PagerError::InvalidConfig(_)
+        | PagerError::QuotaExceeded(_)
+        | PagerError::Unauthorized(_)
+        | PagerError::UnsupportedVersion { .. }
+        | PagerError::Protocol(_)
+        | PagerError::VerificationFailed(_)
+        | PagerError::ExternalContentChanged(_)
+        | PagerError::Remote { .. }
+        | PagerError::Ring(_)
+        | PagerError::Blob(_) => ResolveFailureKind::Permanent,
+    }
+}
+
+fn format_blob_id(blob_id: &BlobId) -> String {
+    format!(
+        "{}/{}",
+        blob_id.tag.class().key_prefix(),
+        hex_encode(&blob_id.digest)
+    )
+}
+
+fn enrich_resolve_error(
+    blob_id: BlobId,
+    blob_offset: u64,
+    len: u64,
+    image_offset: u64,
+    retries: u64,
+    elapsed: Duration,
+    last_err: PagerError,
+) -> PagerError {
+    let blob_end = blob_offset.saturating_add(len);
+    let img_end = image_offset.saturating_add(len);
+    let blob_str = format_blob_id(&blob_id);
+    let elapsed_ms = elapsed.as_millis();
+    let msg = format!(
+        "failed to resolve blob {blob_str} range [{blob_offset}..{blob_end}) (image [{image_offset}..{img_end}), len {len}) after {retries} retries over {elapsed_ms}ms: {last_err}"
+    );
+    match last_err {
+        PagerError::Remote { code, .. } => PagerError::Remote { code, message: msg },
+        PagerError::Io(ref io_err) => PagerError::Io(io::Error::new(io_err.kind(), msg)),
+        _ => PagerError::Io(io::Error::other(msg)),
+    }
+}
 
 fn validate_no_peer_runs(runs: &[ExtentRun]) -> Result<(), PagerError> {
     for run in runs {
@@ -2750,9 +3067,33 @@ mod tests {
                 .unwrap();
         reg_c.fail_after(0);
         assert!(matches!(res_c.on_missing(0, 4096), Err(PagerError::Io(_))));
+        assert_eq!(res_c.counters().retries, 0);
         assert!(reg_c.image().iter().all(|&b| b == 0));
         res_c.on_missing(0, 4096).unwrap();
         assert_eq!(&reg_c.image()[0..unit], &ram[0..unit]);
+
+        // --- Subcase D: Region `fill` fails (unaligned on 16 KiB host page): NOT retried ---
+        let fill_ram = pattern_bytes(12 * 1024, 65);
+        let (fill_tree, _) =
+            ExtentTree::write_full(store.as_ref(), &fill_ram, 64 * 1024, &[]).unwrap();
+        let src_d = InMemorySource::new("fill-reg-err", Arc::clone(&store), unit as u64);
+        let resolve_calls_d = Arc::clone(&src_d.resolve_calls);
+        let reg_d = Arc::new(MemoryRamRegion::new(fill_ram.len(), 16 * 1024));
+        let (_plan_d, res_d) = RamRestoreResolver::prepare(
+            fill_tree,
+            fill_ram.len() as u64,
+            src_d,
+            Arc::clone(&reg_d),
+            8,
+        )
+        .unwrap();
+        reg_d.fail_after(0);
+        assert!(matches!(res_d.on_missing(0, 4096), Err(PagerError::Io(_))));
+        assert_eq!(res_d.counters().retries, 0);
+        assert_eq!(resolve_calls_d.load(Ordering::Relaxed), 1);
+        assert!(reg_d.image().iter().all(|&b| b == 0));
+        res_d.on_missing(0, 4096).unwrap();
+        assert_eq!(reg_d.image(), fill_ram);
     }
 
     #[test]
@@ -3012,5 +3353,629 @@ mod tests {
             resolver.on_missing(0, 4096),
             Err(PagerError::Protocol(_))
         ));
+    }
+
+    #[test]
+    fn retryable_fetch_error_recovers_after_n_failures() {
+        let unit = 64 * 1024usize;
+        let ram = pattern_bytes(2 * unit, 101);
+        let store = Arc::new(MemoryStore::new());
+        let (tree, _) = ExtentTree::write_full(store.as_ref(), &ram, 4 * 1024 * 1024, &[]).unwrap();
+
+        struct FailNTimesSource {
+            inner: InMemorySource,
+            remaining_failures: usize,
+            resolve_attempts: Arc<AtomicU64>,
+            reconnect_calls: Arc<AtomicU64>,
+            closed_mode: bool,
+        }
+        impl BlobRangeSource for FailNTimesSource {
+            fn query_present(
+                &mut self,
+                blob_id: BlobId,
+                offset: u64,
+                len: u64,
+            ) -> Result<Option<ResolvedRange>, PagerError> {
+                self.inner.query_present(blob_id, offset, len)
+            }
+            fn resolve_range(
+                &mut self,
+                blob_id: BlobId,
+                offset: u64,
+                len: u64,
+            ) -> Result<ResolvedRange, PagerError> {
+                self.resolve_attempts.fetch_add(1, Ordering::Relaxed);
+                if self.remaining_failures > 0 {
+                    self.remaining_failures -= 1;
+                    if self.closed_mode {
+                        return Err(PagerError::Closed);
+                    }
+                    return Err(PagerError::Remote {
+                        code: ErrorCode::Io,
+                        message: "transient upstream store 503".into(),
+                    });
+                }
+                self.inner.resolve_range(blob_id, offset, len)
+            }
+            fn reconnect(&mut self) -> Result<(), PagerError> {
+                self.reconnect_calls.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            }
+        }
+
+        // Case 1: Retryable fetch error fails N = 3 times then succeeds without reconnecting.
+        let attempts = Arc::new(AtomicU64::new(0));
+        let reconnects = Arc::new(AtomicU64::new(0));
+        let source = FailNTimesSource {
+            inner: InMemorySource::new("retry-n", Arc::clone(&store), unit as u64),
+            remaining_failures: 3,
+            resolve_attempts: Arc::clone(&attempts),
+            reconnect_calls: Arc::clone(&reconnects),
+            closed_mode: false,
+        };
+        let region = Arc::new(MemoryRamRegion::new(ram.len(), EXTENT_PAGE_SIZE));
+        let (plan, resolver) = RamRestoreResolver::prepare(
+            tree.clone(),
+            ram.len() as u64,
+            source,
+            Arc::clone(&region),
+            8,
+        )
+        .unwrap();
+        let resolver = resolver.with_retry_policy(RamRestoreRetryPolicy {
+            max_elapsed: Duration::from_secs(2),
+            retry_delay: Duration::from_millis(5),
+            ..RamRestoreRetryPolicy::default()
+        });
+
+        resolver.on_missing(0, EXTENT_PAGE_SIZE).unwrap();
+        assert_eq!(&region.image()[0..unit], &ram[0..unit]);
+        assert_eq!(attempts.load(Ordering::Relaxed), 4);
+        assert_eq!(reconnects.load(Ordering::Relaxed), 0);
+        let c = resolver.counters();
+        assert_eq!(c.retries, 3);
+        assert_eq!(c.pager_requests, plan.pager_requests() + 4);
+        assert_eq!(c.faults_resolved, 1);
+        assert!(c.total_blocked >= Duration::from_millis(10));
+
+        // Case 2: Transport error fails N = 2 times, reconnects each time, then succeeds.
+        let attempts2 = Arc::new(AtomicU64::new(0));
+        let reconnects2 = Arc::new(AtomicU64::new(0));
+        let source2 = FailNTimesSource {
+            inner: InMemorySource::new("retry-transport", Arc::clone(&store), unit as u64),
+            remaining_failures: 2,
+            resolve_attempts: Arc::clone(&attempts2),
+            reconnect_calls: Arc::clone(&reconnects2),
+            closed_mode: true,
+        };
+        let region2 = Arc::new(MemoryRamRegion::new(ram.len(), EXTENT_PAGE_SIZE));
+        let (_plan2, resolver2) =
+            RamRestoreResolver::prepare(tree, ram.len() as u64, source2, Arc::clone(&region2), 8)
+                .unwrap();
+        let resolver2 = resolver2.with_retry_policy(RamRestoreRetryPolicy {
+            max_elapsed: Duration::from_secs(2),
+            retry_delay: Duration::from_millis(5),
+            ..RamRestoreRetryPolicy::default()
+        });
+        resolver2.on_missing(0, EXTENT_PAGE_SIZE).unwrap();
+        assert_eq!(&region2.image()[0..unit], &ram[0..unit]);
+        assert_eq!(attempts2.load(Ordering::Relaxed), 3);
+        assert_eq!(reconnects2.load(Ordering::Relaxed), 2);
+        assert_eq!(resolver2.counters().retries, 2);
+    }
+
+    #[test]
+    fn non_retryable_errors_returned_at_once_without_retry() {
+        let unit = 64 * 1024usize;
+        let ram = pattern_bytes(unit, 102);
+        let store = Arc::new(MemoryStore::new());
+        let (tree, _) = ExtentTree::write_full(store.as_ref(), &ram, 4 * 1024 * 1024, &[]).unwrap();
+
+        struct FixedErrSource {
+            err: Option<PagerError>,
+            calls: Arc<AtomicU64>,
+            reconnects: Arc<AtomicU64>,
+        }
+        impl BlobRangeSource for FixedErrSource {
+            fn query_present(
+                &mut self,
+                _blob_id: BlobId,
+                _offset: u64,
+                _len: u64,
+            ) -> Result<Option<ResolvedRange>, PagerError> {
+                Ok(None)
+            }
+            fn resolve_range(
+                &mut self,
+                _blob_id: BlobId,
+                _offset: u64,
+                _len: u64,
+            ) -> Result<ResolvedRange, PagerError> {
+                self.calls.fetch_add(1, Ordering::Relaxed);
+                Err(self.err.take().expect("must not be called more than once"))
+            }
+            fn reconnect(&mut self) -> Result<(), PagerError> {
+                self.reconnects.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            }
+        }
+
+        let cases: Vec<(&str, PagerError)> = vec![
+            ("not_found", PagerError::NotFound("missing".into())),
+            (
+                "oob_local",
+                PagerError::OutOfBounds {
+                    offset: 0,
+                    len: 4096,
+                    total: 0,
+                },
+            ),
+            (
+                "oob_remote",
+                PagerError::Remote {
+                    code: ErrorCode::OutOfBounds,
+                    message: "past end".into(),
+                },
+            ),
+            (
+                "invalid_request",
+                PagerError::InvalidRequest("bad tag".into()),
+            ),
+            (
+                "invalid_config",
+                PagerError::InvalidConfig("bad cfg".into()),
+            ),
+            (
+                "quota_exceeded",
+                PagerError::QuotaExceeded("budget exhausted".into()),
+            ),
+            ("unauthorized", PagerError::Unauthorized("revoked".into())),
+            (
+                "unsupported_version_local",
+                PagerError::UnsupportedVersion {
+                    found: 1,
+                    min: 2,
+                    max: 2,
+                },
+            ),
+            (
+                "unsupported_version_remote",
+                PagerError::Remote {
+                    code: ErrorCode::UnsupportedVersion,
+                    message: "v1".into(),
+                },
+            ),
+            ("protocol", PagerError::Protocol("bad frame".into())),
+            (
+                "verification_failed",
+                PagerError::VerificationFailed("digest mismatch".into()),
+            ),
+            (
+                "external_changed",
+                PagerError::ExternalContentChanged("etag changed".into()),
+            ),
+            (
+                "http_400",
+                PagerError::Blob(BlobError::HttpStatus {
+                    status: 400,
+                    message: "bad request".into(),
+                }),
+            ),
+        ];
+
+        for (label, err) in cases {
+            let calls = Arc::new(AtomicU64::new(0));
+            let reconnects = Arc::new(AtomicU64::new(0));
+            let source = FixedErrSource {
+                err: Some(err),
+                calls: Arc::clone(&calls),
+                reconnects: Arc::clone(&reconnects),
+            };
+            let region = Arc::new(MemoryRamRegion::new(ram.len(), EXTENT_PAGE_SIZE));
+            let (_plan, resolver) = RamRestoreResolver::prepare(
+                tree.clone(),
+                ram.len() as u64,
+                source,
+                Arc::clone(&region),
+                8,
+            )
+            .unwrap();
+            let resolver = resolver.with_retry_policy(RamRestoreRetryPolicy {
+                max_elapsed: Duration::from_secs(5),
+                retry_delay: Duration::from_millis(50),
+                ..RamRestoreRetryPolicy::default()
+            });
+            let t0 = Instant::now();
+            assert!(
+                resolver.on_missing(0, EXTENT_PAGE_SIZE).is_err(),
+                "case {label} should fail"
+            );
+            assert_eq!(
+                calls.load(Ordering::Relaxed),
+                1,
+                "case {label} must not be retried"
+            );
+            assert_eq!(
+                reconnects.load(Ordering::Relaxed),
+                0,
+                "case {label} must not reconnect"
+            );
+            assert_eq!(
+                resolver.counters().retries,
+                0,
+                "case {label} retries counter must be 0"
+            );
+            assert!(
+                t0.elapsed() < Duration::from_millis(50),
+                "case {label} must return immediately"
+            );
+            assert!(region.image().iter().all(|&b| b == 0));
+        }
+    }
+
+    #[test]
+    fn unrecovered_error_names_blob_range_and_retries_then_later_fault_succeeds() {
+        let unit = 64 * 1024usize;
+        let mut ram = vec![0u8; 3 * unit];
+        // [0..unit): zero (for fast-path concurrency check while another thread sleeps in retry)
+        // [unit..3*unit): 2-unit data run
+        ram[unit..3 * unit].copy_from_slice(&pattern_bytes(2 * unit, 103));
+        let store = Arc::new(MemoryStore::new());
+        let (tree, _) = ExtentTree::write_full(store.as_ref(), &ram, 4 * 1024 * 1024, &[]).unwrap();
+        let ExtentSource::Blob { blob_id, .. } = tree.all_runs()[0].source else {
+            panic!("expected Blob run");
+        };
+
+        struct ToggleFailSource {
+            inner: InMemorySource,
+            fail: Arc<std::sync::atomic::AtomicBool>,
+            calls: Arc<AtomicU64>,
+        }
+        impl BlobRangeSource for ToggleFailSource {
+            fn query_present(
+                &mut self,
+                blob_id: BlobId,
+                offset: u64,
+                len: u64,
+            ) -> Result<Option<ResolvedRange>, PagerError> {
+                self.inner.query_present(blob_id, offset, len)
+            }
+            fn resolve_range(
+                &mut self,
+                blob_id: BlobId,
+                offset: u64,
+                len: u64,
+            ) -> Result<ResolvedRange, PagerError> {
+                self.calls.fetch_add(1, Ordering::Relaxed);
+                if self.fail.load(Ordering::Acquire) {
+                    return Err(PagerError::Remote {
+                        code: ErrorCode::Io,
+                        message: "persistent upstream outage".into(),
+                    });
+                }
+                self.inner.resolve_range(blob_id, offset, len)
+            }
+        }
+
+        let fail = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let calls = Arc::new(AtomicU64::new(0));
+        let source = ToggleFailSource {
+            inner: InMemorySource::new("never-recovers", Arc::clone(&store), unit as u64),
+            fail: Arc::clone(&fail),
+            calls: Arc::clone(&calls),
+        };
+        let region = Arc::new(MemoryRamRegion::new(ram.len(), EXTENT_PAGE_SIZE));
+        let (_plan, resolver) =
+            RamRestoreResolver::prepare(tree, ram.len() as u64, source, Arc::clone(&region), 8)
+                .unwrap();
+        let policy = RamRestoreRetryPolicy {
+            max_elapsed: Duration::from_millis(80),
+            retry_delay: Duration::from_millis(15),
+            ..RamRestoreRetryPolicy::default()
+        };
+        let resolver = Arc::new(resolver.with_retry_policy(policy));
+        assert_eq!(resolver.retry_policy(), policy);
+
+        // Spawn a concurrent reader on the zero range while the main thread sleeps in retries:
+        // proves `self.state` is not held across retry sleeps.
+        let res_bg = Arc::clone(&resolver);
+        let calls_bg = Arc::clone(&calls);
+        let fast_path_thread = thread::spawn(move || {
+            while calls_bg.load(Ordering::Relaxed) == 0 {
+                thread::yield_now();
+            }
+            let t0 = Instant::now();
+            res_bg.on_missing(0, EXTENT_PAGE_SIZE).unwrap();
+            let _ = res_bg.first_touch_order();
+            let _ = res_bg.counters();
+            t0.elapsed()
+        });
+
+        let t0 = Instant::now();
+        let err = resolver
+            .on_missing((2 * unit) as u64, EXTENT_PAGE_SIZE)
+            .unwrap_err();
+        let elapsed = t0.elapsed();
+        let fast_elapsed = fast_path_thread.join().expect("fast-path thread");
+        assert!(
+            fast_elapsed < Duration::from_millis(40),
+            "fast-path on_missing/state access blocked during retry sleep ({fast_elapsed:?})"
+        );
+        assert!(
+            elapsed >= Duration::from_millis(75),
+            "expected retry bound ~80ms, returned after {elapsed:?}"
+        );
+
+        let retries = resolver.counters().retries;
+        assert!(retries >= 2, "expected >= 2 retries, got {retries}");
+        assert_eq!(calls.load(Ordering::Relaxed), retries + 1);
+        assert_eq!(resolver.counters().faults_resolved, 0);
+        assert!(region.image().iter().all(|&b| b == 0));
+
+        let msg = err.to_string();
+        let expected_blob = format_blob_id(&blob_id);
+        let blob_range = format!("[{unit}..{})", unit as u64 + EXTENT_PAGE_SIZE);
+        let img_range = format!("[{}..{})", 2 * unit, (2 * unit) as u64 + EXTENT_PAGE_SIZE);
+        assert!(
+            msg.contains(&expected_blob),
+            "error must name blob {expected_blob}: {msg}"
+        );
+        assert!(
+            msg.contains(&blob_range) && msg.contains(&img_range),
+            "error must name blob range {blob_range} and image range {img_range}: {msg}"
+        );
+        assert!(
+            msg.contains(&format!("{retries} retries")) && msg.contains("ms"),
+            "error must name retry count ({retries}) and duration: {msg}"
+        );
+
+        // A later on_missing for the same range starts fresh and succeeds once recovered.
+        fail.store(false, Ordering::Release);
+        resolver
+            .on_missing((2 * unit) as u64, EXTENT_PAGE_SIZE)
+            .unwrap();
+        assert_eq!(
+            &region.image()[2 * unit..3 * unit],
+            &ram[2 * unit..3 * unit]
+        );
+        assert_eq!(resolver.counters().faults_resolved, 1);
+        assert_eq!(resolver.counters().retries, retries);
+
+        // Also check transport reconnect exhaustion names blob, range, retries, and elapsed.
+        struct AlwaysDownTransport {
+            reconnect_attempts: Arc<AtomicU64>,
+        }
+        impl BlobRangeSource for AlwaysDownTransport {
+            fn query_present(
+                &mut self,
+                _blob_id: BlobId,
+                _offset: u64,
+                _len: u64,
+            ) -> Result<Option<ResolvedRange>, PagerError> {
+                Ok(None)
+            }
+            fn resolve_range(
+                &mut self,
+                _blob_id: BlobId,
+                _offset: u64,
+                _len: u64,
+            ) -> Result<ResolvedRange, PagerError> {
+                Err(PagerError::Closed)
+            }
+            fn reconnect(&mut self) -> Result<(), PagerError> {
+                self.reconnect_attempts.fetch_add(1, Ordering::Relaxed);
+                Err(PagerError::Io(io::Error::new(
+                    io::ErrorKind::ConnectionRefused,
+                    "pager socket refused",
+                )))
+            }
+        }
+
+        let reconn_attempts = Arc::new(AtomicU64::new(0));
+        let down_src = AlwaysDownTransport {
+            reconnect_attempts: Arc::clone(&reconn_attempts),
+        };
+        let down_reg = Arc::new(MemoryRamRegion::new(ram.len(), EXTENT_PAGE_SIZE));
+        let (_plan2, down_res) = RamRestoreResolver::prepare(
+            resolver.tree().clone(),
+            ram.len() as u64,
+            down_src,
+            down_reg,
+            8,
+        )
+        .unwrap();
+        let down_res = down_res.with_retry_policy(RamRestoreRetryPolicy {
+            max_elapsed: Duration::from_millis(60),
+            retry_delay: Duration::from_millis(15),
+            ..RamRestoreRetryPolicy::default()
+        });
+        let err2 = down_res
+            .on_missing((2 * unit) as u64, EXTENT_PAGE_SIZE)
+            .unwrap_err();
+        let msg2 = err2.to_string();
+        let down_retries = down_res.counters().retries;
+        assert!(
+            down_retries >= 2,
+            "expected >= 2 reconnect retries, got {down_retries}"
+        );
+        assert_eq!(reconn_attempts.load(Ordering::Relaxed), down_retries + 1);
+        assert!(msg2.contains(&expected_blob), "missing blob: {msg2}");
+        assert!(
+            msg2.contains(&blob_range) && msg2.contains(&img_range),
+            "missing range: {msg2}"
+        );
+        assert!(
+            msg2.contains(&format!("{down_retries} retries")) && msg2.contains("ms"),
+            "missing retry details: {msg2}"
+        );
+    }
+
+    #[test]
+    fn fetch_retry_backoff_doubles_to_cap_while_reconnect_stays_fixed() {
+        assert_eq!(
+            RamRestoreRetryPolicy::default().max_retry_delay,
+            Duration::from_secs(1)
+        );
+        assert_eq!(DEFAULT_RESOLVE_MAX_RETRY_DELAY, Duration::from_secs(1));
+
+        let unit = 64 * 1024usize;
+        let ram = pattern_bytes(unit, 104);
+        let store = Arc::new(MemoryStore::new());
+        let (tree, _) = ExtentTree::write_full(store.as_ref(), &ram, 4 * 1024 * 1024, &[]).unwrap();
+
+        // Case 1: Retryable fetch failures double from 20ms -> 40ms -> 40ms (capped at 40ms).
+        // Six failures sleep 20 + 40*5 = 220ms; uncapped doubling would sleep 1260ms.
+        struct RecordingFetchSource {
+            inner: InMemorySource,
+            remaining_failures: usize,
+            timestamps: Arc<Mutex<Vec<Instant>>>,
+        }
+        impl BlobRangeSource for RecordingFetchSource {
+            fn query_present(
+                &mut self,
+                blob_id: BlobId,
+                offset: u64,
+                len: u64,
+            ) -> Result<Option<ResolvedRange>, PagerError> {
+                self.inner.query_present(blob_id, offset, len)
+            }
+            fn resolve_range(
+                &mut self,
+                blob_id: BlobId,
+                offset: u64,
+                len: u64,
+            ) -> Result<ResolvedRange, PagerError> {
+                self.timestamps.lock().unwrap().push(Instant::now());
+                if self.remaining_failures > 0 {
+                    self.remaining_failures -= 1;
+                    return Err(PagerError::Remote {
+                        code: ErrorCode::Io,
+                        message: "transient store failure".into(),
+                    });
+                }
+                self.inner.resolve_range(blob_id, offset, len)
+            }
+        }
+
+        let timestamps = Arc::new(Mutex::new(Vec::new()));
+        let src = RecordingFetchSource {
+            inner: InMemorySource::new("backoff-cap", Arc::clone(&store), unit as u64),
+            remaining_failures: 6,
+            timestamps: Arc::clone(&timestamps),
+        };
+        let region = Arc::new(MemoryRamRegion::new(ram.len(), EXTENT_PAGE_SIZE));
+        let (_plan, resolver) = RamRestoreResolver::prepare(
+            tree.clone(),
+            ram.len() as u64,
+            src,
+            Arc::clone(&region),
+            8,
+        )
+        .unwrap();
+        let resolver = resolver.with_retry_policy(RamRestoreRetryPolicy {
+            max_elapsed: Duration::from_secs(5),
+            retry_delay: Duration::from_millis(20),
+            max_retry_delay: Duration::from_millis(40),
+        });
+
+        let t0 = Instant::now();
+        resolver.on_missing(0, EXTENT_PAGE_SIZE).unwrap();
+        let elapsed = t0.elapsed();
+        assert_eq!(region.image(), ram);
+        assert_eq!(resolver.counters().retries, 6);
+
+        let ts = timestamps.lock().unwrap();
+        assert_eq!(ts.len(), 7);
+        let gaps: Vec<Duration> = ts
+            .windows(2)
+            .map(|w| w[1].saturating_duration_since(w[0]))
+            .collect();
+        // Gap 0 >= ~20ms; gaps 1..=5 >= ~40ms (doubled and then held at cap).
+        assert!(
+            gaps[0] >= Duration::from_millis(15),
+            "first gap should be >= ~20ms: {gaps:?}"
+        );
+        for (i, gap) in gaps.iter().enumerate().skip(1) {
+            assert!(
+                *gap >= Duration::from_millis(32),
+                "gap[{i}] should reflect doubled/capped 40ms backoff: {gaps:?}"
+            );
+        }
+        // Uncapped doubling (20+40+80+160+320+640 = 1260ms) would far exceed 800ms.
+        assert!(
+            elapsed < Duration::from_millis(800),
+            "backoff should cap at 40ms (~220ms total), took {elapsed:?} ({gaps:?})"
+        );
+
+        // Case 2: Transport reconnect pacing stays fixed at retry_delay (10ms), unaffected by
+        // max_retry_delay (1s). Six reconnect failures sleep ~60ms; doubling would take 630ms.
+        struct RecordingReconnectSource {
+            inner: InMemorySource,
+            closed_once: bool,
+            remaining_reconnect_failures: usize,
+            reconnect_calls: Arc<AtomicU64>,
+        }
+        impl BlobRangeSource for RecordingReconnectSource {
+            fn query_present(
+                &mut self,
+                blob_id: BlobId,
+                offset: u64,
+                len: u64,
+            ) -> Result<Option<ResolvedRange>, PagerError> {
+                self.inner.query_present(blob_id, offset, len)
+            }
+            fn resolve_range(
+                &mut self,
+                blob_id: BlobId,
+                offset: u64,
+                len: u64,
+            ) -> Result<ResolvedRange, PagerError> {
+                if !self.closed_once {
+                    self.closed_once = true;
+                    return Err(PagerError::Closed);
+                }
+                self.inner.resolve_range(blob_id, offset, len)
+            }
+            fn reconnect(&mut self) -> Result<(), PagerError> {
+                self.reconnect_calls.fetch_add(1, Ordering::Relaxed);
+                if self.remaining_reconnect_failures > 0 {
+                    self.remaining_reconnect_failures -= 1;
+                    return Err(PagerError::Io(io::Error::new(
+                        io::ErrorKind::ConnectionRefused,
+                        "daemon restarting",
+                    )));
+                }
+                Ok(())
+            }
+        }
+
+        let reconn_calls = Arc::new(AtomicU64::new(0));
+        let src2 = RecordingReconnectSource {
+            inner: InMemorySource::new("reconn-fixed", Arc::clone(&store), unit as u64),
+            closed_once: false,
+            remaining_reconnect_failures: 6,
+            reconnect_calls: Arc::clone(&reconn_calls),
+        };
+        let region2 = Arc::new(MemoryRamRegion::new(ram.len(), EXTENT_PAGE_SIZE));
+        let (_plan2, resolver2) =
+            RamRestoreResolver::prepare(tree, ram.len() as u64, src2, Arc::clone(&region2), 8)
+                .unwrap();
+        let resolver2 = resolver2.with_retry_policy(RamRestoreRetryPolicy {
+            max_elapsed: Duration::from_secs(5),
+            retry_delay: Duration::from_millis(10),
+            max_retry_delay: Duration::from_secs(1),
+        });
+
+        let t1 = Instant::now();
+        resolver2.on_missing(0, EXTENT_PAGE_SIZE).unwrap();
+        let elapsed2 = t1.elapsed();
+        assert_eq!(region2.image(), ram);
+        assert_eq!(reconn_calls.load(Ordering::Relaxed), 7);
+        // 6 failed reconnects + 1 resolve retry after successful reconnect = 7 retries.
+        assert_eq!(resolver2.counters().retries, 7);
+        assert!(
+            elapsed2 >= Duration::from_millis(50) && elapsed2 < Duration::from_millis(450),
+            "transport reconnects must stay at fixed 10ms pacing (~60ms), took {elapsed2:?}"
+        );
     }
 }
