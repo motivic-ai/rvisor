@@ -898,8 +898,9 @@ impl Switch {
     ///
     /// Membership changes are enforced on the next frame this switch processes; frames already
     /// accepted are delivered. This switch's destination check and its own DNS answers change at
-    /// once. Another switch's source check and DNS answers follow within its location TTL, and
-    /// until then its frames are dropped here.
+    /// once. Another switch's source check and DNS answers follow within its location TTL of its
+    /// last directory lookup or `Moved` notice for the sandbox, and until then its frames are
+    /// dropped here.
     pub fn set_mesh_memberships(
         &self,
         job_id: JobId,
@@ -1920,7 +1921,9 @@ impl Switch {
             if let Some(sb) = st.sandboxes.get(&id) {
                 return Some((sb.tenant_id, sb.environment_id, sb.network_id, sb.mesh_ids));
             }
-            if let Some(m) = st.moving_out.get(&id) {
+            if let Some(m) = st.moving_out.get(&id)
+                && now < m.grace_until_ms
+            {
                 return Some((m.tenant_id, m.environment_id, m.network_id, m.mesh_ids));
             }
             if let Some(cached) = st.location_cache.get(id, now) {

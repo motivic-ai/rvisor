@@ -3058,7 +3058,7 @@ fn extract_tcp_payload(frame: &NicFrame) -> Vec<u8> {
 // - `src/switch.rs` (local `forward_sandbox_to_sandbox` checks shared mesh on
 //   every packet before `LocalDeliver`, with no cached flow-level bypass for established TCP or
 //   GSO frames).
-// Removing the check at `src/switch.rs` / `2007-2009` would deliver the post-removal
+// Removing the mesh check in `forward_sandbox_to_sandbox` (`src/switch.rs`) would deliver the post-removal
 // data segment, GSO frame, ACK, and FIN instead of incrementing `cross_tenant_drops`.
 #[test]
 fn established_tcp_flow_across_mesh_removal_same_switch() {
