@@ -16,6 +16,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import posixpath
 import random
 import sys
 import time
@@ -75,8 +76,8 @@ def parse_state(text: str) -> dict[str, dict]:
             mode, uid, gid, size, nlink, mtime, inode = rest[1].split(" ")
             out[path] = {"kind": "file", "sha256": rest[0], "mode": int(mode, 8), "uid": int(uid), "gid": int(gid),
                          "size": int(size), "nlink": int(nlink), "mtime": int(mtime), "inode": int(inode)}
-        elif kind == "L" and len(rest) == 1:
-            out[path] = {"kind": "symlink", "target": rest[0]}
+        elif kind == "L" and len(rest) == 2:
+            out[path] = {"kind": "symlink", "target": rest[0], "resolves_to": rest[1]}
         elif kind in ("M", "O") and not rest:
             out[path] = {"kind": "missing" if kind == "M" else "other"}
         else:
@@ -95,16 +96,28 @@ def _file(rec: dict) -> dict:
     return {"kind": "file", **{k: rec[k] for k in CHECKED_FIELDS}}
 
 
+def symlink_leads_to(manifest: dict) -> dict | None:
+    """The described file the manifest's symlink leads to, if it is one of them."""
+    link = manifest.get("symlink")
+    if not link:
+        return None
+    path = posixpath.normpath(posixpath.join(posixpath.dirname(link["path"]), link["target"]))
+    return next((r for r in records(manifest) if path in (r["path"], r.get("link_name"))), None)
+
+
 def expected_from_manifest(manifest: dict) -> dict[str, dict]:
     """What `state` must print on an untouched root: every described file under each of its names,
-    and the symlink the manifest names."""
+    and the symlink the manifest names, with the content read through it when the manifest has it."""
     out = {}
     for rec in records(manifest):
         out["/" + rec["path"]] = _file(rec)
         if rec.get("link_name"):
             out["/" + rec["link_name"]] = _file(rec)
     if manifest.get("symlink"):
-        out["/" + manifest["symlink"]["path"]] = {"kind": "symlink", "target": manifest["symlink"]["target"]}
+        link = {"kind": "symlink", "target": manifest["symlink"]["target"]}
+        if led_to := symlink_leads_to(manifest):
+            link["resolves_to"] = led_to["sha256"]
+        out["/" + manifest["symlink"]["path"]] = link
     return out
 
 
@@ -119,6 +132,7 @@ class Mutation:
     after: dict[str, dict]  # and as it must be; the overwritten file's digest is filled in by `mutate`
     used: set[str]
     overwritten: str
+    pair: tuple[str, str]  # the two names the hardlink step leaves on one inode
 
 
 def mutation(manifest: dict, tag: str, skip: set[str]) -> Mutation:
@@ -127,10 +141,11 @@ def mutation(manifest: dict, tag: str, skip: set[str]) -> Mutation:
     Expected values come from the manifest, not from the guest, except the digest of the partly
     overwritten file. A field the change makes unpredictable (the time of a write) is left out.
     """
+    led_to = symlink_leads_to(manifest)
     plain = [
         r for r in records(manifest)
         if r["nlink"] == 1 and r["size"] >= 64 and r["mode"] & 0o7200 == 0o200
-        and not r["path"].startswith(KEPT_AS_THEY_ARE) and r["path"] not in skip
+        and not r["path"].startswith(KEPT_AS_THEY_ARE) and r["path"] not in skip and r is not led_to
     ]
     if len(plain) < 5:
         raise RuntimeError("the manifest describes too few plain files to change")
@@ -152,7 +167,8 @@ def mutation(manifest: dict, tag: str, skip: set[str]) -> Mutation:
         new_path: {"kind": "file", "sha256": hashlib.sha256(new).hexdigest(), "size": len(new), "nlink": 1},
     }
     before = {path: {"kind": "missing"} for path in after} | {"/" + r["path"]: _file(r) for r in picks}
-    return Mutation([tag, new_path, *paths], before, after, {r["path"] for r in picks}, paths[2])
+    return Mutation([tag, new_path, *paths], before, after, {r["path"] for r in picks}, paths[2],
+                    (paths[3], paths[3] + ".link"))
 
 
 def mutate(sandbox, change: Mutation) -> None:
@@ -218,6 +234,8 @@ def lifecycle(opts: dict, manifest: dict, rows: Rows) -> None:
     rows.emit("unavailable", what="xattr_check", reason="the guest's busybox has no getfattr")
     if not manifest.get("symlink"):
         rows.emit("unavailable", what="symlink_check", reason="the corpus manifest names no symlink")
+    elif not symlink_leads_to(manifest):
+        rows.emit("unavailable", what="symlink_content_check", reason="the symlink leads to no file the corpus manifest describes")
     if not same_inode(manifest):
         rows.emit("unavailable", what="hard_link_check", reason="the corpus manifest names no second name of a file")
 
@@ -246,8 +264,8 @@ def lifecycle(opts: dict, manifest: dict, rows: Rows) -> None:
         with rows.phase("mutate"):
             mutate(parent, first)
         changed = first.after
-        check(rows, "parent_has_its_changes", parent, changed, who="parent")
-        tree = untouched | changed
+        check(rows, "parent_has_its_changes", parent, changed, [first.pair], who="parent")
+        tree, one_inode = untouched | changed, [*same_inode(manifest), first.pair]
         injected = {"parent": injected_files(parent)}
 
         with rows.phase("snapshot_fork"):
@@ -260,16 +278,16 @@ def lifecycle(opts: dict, manifest: dict, rows: Rows) -> None:
                     sandboxes[who] = clone = Sandbox.clone(fork, client=client, wait_ready=True)
                 probe(clone, "ping")
             rows.emit("object", role=who, id=clone.id)
-            check(rows, "clone_has_parent_tree", clone, tree, same_inode(manifest), who=who)
+            check(rows, "clone_has_parent_tree", clone, tree, one_inode, who=who)
             write_check(rows, clone, who)
             injected[who] = injected_files(clone)
         rows.emit("injected", files=injected, same_everywhere=all(v == injected["parent"] for v in injected.values()))
 
         second = mutation(manifest, "a" + uuid.uuid4().hex[:8], first.used)
         mutate(sandboxes["clone_a"], second)
-        check(rows, "clone_a_has_its_changes", sandboxes["clone_a"], second.after, who="clone_a")
+        check(rows, "clone_a_has_its_changes", sandboxes["clone_a"], second.after, [second.pair], who="clone_a")
         for who in ("parent", "clone_b"):
-            check(rows, "unchanged_by_sibling_writes", sandboxes[who], tree | second.before, who=who)
+            check(rows, "unchanged_by_sibling_writes", sandboxes[who], tree | second.before, one_inode, who=who)
 
         with rows.phase("snapshot_stop"):
             stop = parent.snapshot(mode="stop")
@@ -280,7 +298,7 @@ def lifecycle(opts: dict, manifest: dict, rows: Rows) -> None:
                 sandboxes["from_stop"] = restored = Sandbox.clone(stop, client=client, wait_ready=True)
             probe(restored, "ping")
         rows.emit("object", role="from_stop", id=restored.id)
-        check(rows, "stop_restore_has_parent_tree", restored, tree | second.before, who="from_stop")
+        check(rows, "stop_restore_has_parent_tree", restored, tree | second.before, one_inode, who="from_stop")
         write_check(rows, restored, "from_stop")
     finally:
         errors = []

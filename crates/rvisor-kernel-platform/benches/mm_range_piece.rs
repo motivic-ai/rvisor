@@ -728,6 +728,8 @@ mod bench {
         let spin_code = arch::spin_loop(SPIN_ITERS);
         assert!(touch_code.len() <= host_page_bytes as usize);
         assert!(spin_code.len() <= host_page_bytes as usize);
+        // SAFETY: `code_region` is two writable host pages that nothing else refers to yet, each
+        // loop fits in one page (asserted above), and the sources are local buffers.
         unsafe {
             core::ptr::copy_nonoverlapping(
                 touch_code.as_ptr(),

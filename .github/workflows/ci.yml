@@ -268,6 +268,10 @@ jobs:
           else
             echo "/dev/kvm: present, not readable and writable by $(id -un) ($(ls -ld /dev/kvm))"
           fi
+          # The same for memory a test watches for first touches: a Vivid test that needs
+          # kernel-mode userfaultfd skips, and so passes, when the runner's user may not have it.
+          sudo sysctl -w vm.unprivileged_userfaultfd=1 || true
+          echo "vm.unprivileged_userfaultfd: $(cat /proc/sys/vm/unprivileged_userfaultfd 2> /dev/null || echo absent)"
 
       - name: Run default workspace tests (main stays green)
         if: steps.shards.outputs.covered != 'true' && (steps.plan.outputs.tests != 'none')
