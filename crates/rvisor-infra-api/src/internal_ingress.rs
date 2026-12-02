@@ -1214,9 +1214,9 @@ impl InternalSignerAuth {
 /// `/v1/internal/ingress/version`, `/v1/internal/locations/<job_id>`).
 ///
 /// Strictly requires EITHER a constant-time match against `ingress_signer_token` (when
-/// configured), `AuthIdentity::Admin`, or (for `service-auth` snapshot, `sign`, and `version`
-/// only) a scoped service router credential. Never permits tenant API keys (`403`) or
-/// unauthenticated callers (`401`).
+/// configured), `AuthIdentity::Admin`, or (for `service-auth` snapshot, `sign`, `version`, and
+/// the location of a job in its own pool only) a scoped service router credential. Never permits
+/// tenant API keys (`403`) or unauthenticated callers (`401`).
 pub(crate) fn dispatch_internal_signer(req: &HttpRequest, state: &ApiState) -> HttpResponse {
     let signer_auth = match authenticate_ingress_signer(req, state) {
         Ok(auth) => auth,
@@ -1224,10 +1224,12 @@ pub(crate) fn dispatch_internal_signer(req: &HttpRequest, state: &ApiState) -> H
     };
 
     if let Some(job_id) = req.path.strip_prefix(LOCATIONS_PREFIX) {
-        if signer_auth.router_scope().is_some() {
-            return router_scope_forbidden(None);
-        }
-        return crate::locations::handle_internal_location(req, job_id, state);
+        return crate::locations::handle_internal_location(
+            req,
+            job_id,
+            state,
+            signer_auth.router_scope(),
+        );
     }
 
     if req.path == SERVICE_AUTH_SNAPSHOT_PATH {
