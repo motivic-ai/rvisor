@@ -5861,7 +5861,7 @@ mod x86_64_machine_tests {
               sleep 1\n\
               read -r U2B _ < /proc/uptime\n\
               CS2=$(cat /sys/devices/system/clocksource/clocksource0/current_clocksource)\n\
-              W=$(dmesg | grep -ciE 'marking .*unstable|soft lockup|hard lockup|rcu_.*stall|BUG:|Call Trace:')\n\
+              W=$(dmesg | grep -ciE 'marking .*unstable|soft lockup|hard lockup|rcu_.*stall|(^|[^a-z])BUG:|Call Trace:')\n\
               echo \"CH\"\"K2:V=$MEM_VAL:V2=$MEM_VAL2:F=$P3:U2I=$U2I:U2A=$U2A:U2B=$U2B:D1=$D1:D2=$D2:CS2=$CS2:W=$W:END\"\n",
             r2_deadline,
             "restore 2 checks",
