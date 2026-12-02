@@ -10002,3 +10002,67 @@ round=6 bin=A load=11.85 | (a) no waits          SR put+get (64B, B=256):    225
 round=6 bin=A load=11.85 | (b) unexpired waits   SR put+get (64B, B=256):    2703452 msgs/s (1.199x) | MR put+get+ack:    1770710 msgs/s (1.113x)
 round=6 bin=A load=11.85 | (c) deep 75%-expiring (128-msg interleaved batches, +10ms/get across 100 gets) put=   2629291 msgs/s | drain(put_total)=   2441124 msgs/s | drain(live)=    610281 msgs/s (live=25600, expired=76800)
 ```
+
+## Follower queue counts and deposed-leader `in_flight` replay cleanup (#1584)
+
+No existing benchmark row under `crates/rvisor-infra-data/benches/` drives Raft state-machine apply of `WAL_CMD_QUEUE_ACK_SEQS` or `WAL_CMD_QUEUE_EXPIRE_SEQS` (`replay_ack_seqs` / `replay_expire_seqs`): the Raft benches (`replication`, `multiraft`, `raft_peer_mtls`, `raft_rss`, `shutdown`, `multihost`) exercise `Counter`, `Dict`, and `Ring`, while the queue benches (`loopback`, `queue_peek`, `comparator`) run standalone non-durable queues. On the empty-`in_flight` path (every pure follower, `DataRaftStateMachine`, and start-up WAL replay), `replay_ack_seqs` removes its former `accounted` `HashSet` allocation, exits the `ready` scan early once `seq_set.is_empty()`, and gates the `in_flight` sweep behind `if !seq_set.is_empty() && !g.in_flight.is_empty()`.
+
+Measured instead: `bench_queue_max_wait` in `benches/loopback.rs` (standalone TCP loopback queue put/get/ack/stats with `max_wait_ms` and 75%-expiring deep drain) to check for unintended regression in `QueueObject`.
+
+- **Command:**
+  ```sh
+  cargo bench -p rvisor-infra-data --bench loopback -- bench_queue_max_wait
+  ```
+- **Commits:** `bf67ce73` (base) vs. `this change`, compiled in the same target directory (old binary copied aside before building the new binary) and run back to back in three alternating pairs (`old, new, old, new, old, new`) in one sitting.
+- **Toolchain / profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, Cargo `bench` profile (`opt-level = 3`, default workspace settings).
+- **Machine:** x86_64 Intel Xeon Platinum 8488C (1 socket, 32 cores / 64 threads), Linux `7.0.0-1014-aws`. Shared host; 1-minute load average `6.89–7.31` across the run (15-minute `6.84–6.87`).
+
+### Summary (3 alternating runs each, msgs/s)
+
+| Row | `bf67ce73` (min–max, median) | `this change` (min–max, median) | Reading |
+|---|---:|---:|---|
+| (a) no waits SR put+get | 2,849,313–3,031,835 (2,998,848) | 1,941,747–3,077,578 (3,050,745) | ranges overlap (shared-host spread) |
+| (a) no waits MR put+get+ack | 1,731,229–1,885,516 (1,869,557) | 1,881,631–1,920,043 (1,917,833) | ranges overlap |
+| (b) unexpired waits SR put+get | 2,741,477–2,768,028 (2,756,398) | 1,776,657–2,757,276 (2,694,664) | ranges overlap (shared-host spread) |
+| (b) unexpired waits MR put+get+ack | 1,357,985–1,753,531 (1,404,715) | 1,575,567–1,789,934 (1,759,700) | ranges overlap |
+| (c) deep 75%-expiring put | 1,324,876–2,685,409 (1,729,217) | 2,662,002–2,715,939 (2,694,917) | ranges overlap |
+| (c) deep 75%-expiring drain(put_total) | 2,632,230–2,691,109 (2,682,525) | 2,585,736–2,608,330 (2,590,023) | new below old in all three pairs (ranges 0.9% apart, medians 3.5%); see below |
+
+**Decision:** none rests on these rows. They do not run the functions this change edits (`replay_ack_seqs`, `replay_expire_seqs`, the read-only counts), and nothing covers Raft apply of queue acks or expiries, so their cost is unmeasured; in the case every follower and start-up replay hits, the change removes one `HashSet` allocation per call and stops the scan of `ready` early. The rows are kept as a check that put, get and ack did not move: five of six overlap. `(c) drain` is 1 to 4% lower on the new binary in each of the three pairs; `put_batch` and `get_into_writer` are not edited by this change, `QueueEntry` is still 64 bytes, and three pairs on a shared host cannot say whether that is code placement or chance. Not explained.
+
+### Raw output (`bf67ce73` vs. `this change`, 3 alternating pairs)
+
+```text
+load before: 7.17, 6.74, 6.86
+--- pair 1: OLD (bf67ce73), load 7.17, 6.74, 6.86 ---
+QueueEntry size: 64 bytes (clock: ManualClock)
+(a) no waits          SR put+get (64B, B=256):    2849313 msgs/s | MR put+get+ack:    1869557 msgs/s
+(b) unexpired waits   SR put+get (64B, B=256):    2756398 msgs/s (0.967x) | MR put+get+ack:    1404715 msgs/s (0.751x)
+(c) deep 75%-expiring (128-msg interleaved batches, +10ms/get across 100 gets) put=   1729217 msgs/s | drain(put_total)=   2632230 msgs/s | drain(live)=    658058 msgs/s (live=25600, expired=76800)
+--- pair 1: NEW (this change), load 7.31, 6.78, 6.87 ---
+QueueEntry size: 64 bytes (clock: ManualClock)
+(a) no waits          SR put+get (64B, B=256):    1941747 msgs/s | MR put+get+ack:    1881631 msgs/s
+(b) unexpired waits   SR put+get (64B, B=256):    2757276 msgs/s (1.420x) | MR put+get+ack:    1789934 msgs/s (0.951x)
+(c) deep 75%-expiring (128-msg interleaved batches, +10ms/get across 100 gets) put=   2694917 msgs/s | drain(put_total)=   2608330 msgs/s | drain(live)=    652082 msgs/s (live=25600, expired=76800)
+--- pair 2: OLD (bf67ce73), load 7.31, 6.78, 6.87 ---
+QueueEntry size: 64 bytes (clock: ManualClock)
+(a) no waits          SR put+get (64B, B=256):    3031835 msgs/s | MR put+get+ack:    1885516 msgs/s
+(b) unexpired waits   SR put+get (64B, B=256):    2768028 msgs/s (0.913x) | MR put+get+ack:    1357985 msgs/s (0.720x)
+(c) deep 75%-expiring (128-msg interleaved batches, +10ms/get across 100 gets) put=   1324876 msgs/s | drain(put_total)=   2682525 msgs/s | drain(live)=    670631 msgs/s (live=25600, expired=76800)
+--- pair 2: NEW (this change), load 7.31, 6.78, 6.87 ---
+QueueEntry size: 64 bytes (clock: ManualClock)
+(a) no waits          SR put+get (64B, B=256):    3050745 msgs/s | MR put+get+ack:    1920043 msgs/s
+(b) unexpired waits   SR put+get (64B, B=256):    2694664 msgs/s (0.883x) | MR put+get+ack:    1575567 msgs/s (0.821x)
+(c) deep 75%-expiring (128-msg interleaved batches, +10ms/get across 100 gets) put=   2662002 msgs/s | drain(put_total)=   2585736 msgs/s | drain(live)=    646434 msgs/s (live=25600, expired=76800)
+--- pair 3: OLD (bf67ce73), load 7.31, 6.78, 6.87 ---
+QueueEntry size: 64 bytes (clock: ManualClock)
+(a) no waits          SR put+get (64B, B=256):    2998848 msgs/s | MR put+get+ack:    1731229 msgs/s
+(b) unexpired waits   SR put+get (64B, B=256):    2741477 msgs/s (0.914x) | MR put+get+ack:    1753531 msgs/s (1.013x)
+(c) deep 75%-expiring (128-msg interleaved batches, +10ms/get across 100 gets) put=   2685409 msgs/s | drain(put_total)=   2691109 msgs/s | drain(live)=    672777 msgs/s (live=25600, expired=76800)
+--- pair 3: NEW (this change), load 7.31, 6.78, 6.87 ---
+QueueEntry size: 64 bytes (clock: ManualClock)
+(a) no waits          SR put+get (64B, B=256):    3077578 msgs/s | MR put+get+ack:    1917833 msgs/s
+(b) unexpired waits   SR put+get (64B, B=256):    1776657 msgs/s (0.577x) | MR put+get+ack:    1759700 msgs/s (0.918x)
+(c) deep 75%-expiring (128-msg interleaved batches, +10ms/get across 100 gets) put=   2715939 msgs/s | drain(put_total)=   2590023 msgs/s | drain(live)=    647506 msgs/s (live=25600, expired=76800)
+load after: 6.89, 6.70, 6.84
+```

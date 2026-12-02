@@ -66,6 +66,7 @@ struct RaftDataReplica {
     node_id: NodeId,
     raft: Arc<RaftNode<DataRaftStateMachine>>,
     raft_log: Arc<RaftDataLog<RaftNode<DataRaftStateMachine>>>,
+    service: Arc<DataService>,
     server: Option<DataServerHandle>,
     client_addr: String,
     raft_addr: SocketAddr,
@@ -164,6 +165,33 @@ impl RaftDataCluster {
         max_snapshot_bytes: u64,
         configure: impl Fn(&mut RaftConfig) + 'static,
     ) -> Self {
+        Self::start_3node_with_mode(
+            label,
+            durability,
+            start_ms,
+            compact_bytes,
+            compact_entries,
+            compact_trailing_entries,
+            max_snapshot_bytes,
+            true,
+            true,
+            configure,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn start_3node_with_mode(
+        label: &str,
+        durability: WalDurability,
+        start_ms: u64,
+        compact_bytes: u64,
+        compact_entries: u64,
+        compact_trailing_entries: u64,
+        max_snapshot_bytes: u64,
+        reaper_enabled: bool,
+        with_snapshot_provider: bool,
+        configure: impl Fn(&mut RaftConfig) + 'static,
+    ) -> Self {
         let temp_dir = TempDirGuard::new(label);
         let clock = Arc::new(ManualClock::new(start_ms));
         let ids: [NodeId; 3] = [1, 2, 3];
@@ -202,7 +230,11 @@ impl RaftDataCluster {
         let mut peer_addrs: HashMap<NodeId, String> = HashMap::new();
         for (id, raft) in nodes {
             let raft_addr = raft.local_addr();
-            let raft_log = Arc::new(RaftDataLog::from_node(Arc::clone(&raft)));
+            let raft_log = Arc::new(if with_snapshot_provider {
+                RaftDataLog::from_node(Arc::clone(&raft))
+            } else {
+                RaftDataLog::new(Arc::clone(&raft))
+            });
             let svc_cfg = DataServiceConfig {
                 region_name: "us-east".into(),
                 region_id: 1,
@@ -221,9 +253,11 @@ impl RaftDataCluster {
                 )
                 .expect("open DataService with RaftDataLog"),
             );
-            let server = DataServer::bind(ListenEndpoint::Tcp("127.0.0.1:0".into()), svc)
-                .expect("bind DataServer")
-                .spawn();
+            let server =
+                DataServer::bind(ListenEndpoint::Tcp("127.0.0.1:0".into()), Arc::clone(&svc))
+                    .expect("bind DataServer")
+                    .with_reaper(reaper_enabled)
+                    .spawn();
             let client_addr = server.bound_addr().to_string();
             peer_addrs.insert(id, client_addr.clone());
             replicas.insert(
@@ -232,6 +266,7 @@ impl RaftDataCluster {
                     node_id: id,
                     raft,
                     raft_log,
+                    service: svc,
                     server: Some(server),
                     client_addr,
                     raft_addr,
@@ -375,7 +410,7 @@ impl RaftDataCluster {
             )
             .expect("reopen DataService with RaftDataLog"),
         );
-        let server = DataServer::bind(ListenEndpoint::Tcp("127.0.0.1:0".into()), svc)
+        let server = DataServer::bind(ListenEndpoint::Tcp("127.0.0.1:0".into()), Arc::clone(&svc))
             .expect("bind restarted DataServer")
             .spawn();
         let client_addr = server.bound_addr().to_string();
@@ -392,6 +427,7 @@ impl RaftDataCluster {
                 node_id: id,
                 raft,
                 raft_log,
+                service: svc,
                 server: Some(server),
                 client_addr,
                 raft_addr,
@@ -445,7 +481,7 @@ impl RaftDataCluster {
             )
             .expect("open learner DataService"),
         );
-        let server = DataServer::bind(ListenEndpoint::Tcp("127.0.0.1:0".into()), svc)
+        let server = DataServer::bind(ListenEndpoint::Tcp("127.0.0.1:0".into()), Arc::clone(&svc))
             .expect("bind learner DataServer")
             .spawn();
         let client_addr = server.bound_addr().to_string();
@@ -463,6 +499,7 @@ impl RaftDataCluster {
                 node_id: new_id,
                 raft,
                 raft_log,
+                service: svc,
                 server: Some(server),
                 client_addr,
                 raft_addr: learner_raft_addr,
@@ -4177,5 +4214,354 @@ fn raft_3node_queue_peek_leader_follower_stale_and_failover() {
         assert_eq!(e.seq, i as u64);
         assert_eq!(e.state, QueuePeekState::Waiting);
         assert_eq!(e.preview, payloads[i]);
+    }
+}
+
+fn run_follower_queue_counts_scenario(with_snapshot_provider: bool) {
+    let mode_label = if with_snapshot_provider {
+        "snapshot"
+    } else {
+        "incremental"
+    };
+    let def = DataServiceConfig::default();
+    let cluster = RaftDataCluster::start_3node_with_mode(
+        &format!("follower-queue-counts-{mode_label}"),
+        WalDurability::InMemory,
+        50_000,
+        def.raft_compact_bytes,
+        def.raft_compact_entries,
+        def.raft_compact_trailing_entries,
+        def.raft_max_snapshot_bytes,
+        false,
+        with_snapshot_provider,
+        |_| {},
+    );
+    let leader_id = cluster
+        .wait_for_leader(Duration::from_secs(10), None)
+        .expect("initial leader");
+    let follower_id = *cluster
+        .replicas
+        .keys()
+        .find(|&&id| id != leader_id)
+        .unwrap();
+
+    let mut lcli = cluster.replicas[&leader_id].client();
+    let mut fcli = cluster.replicas[&follower_id].client();
+
+    let assert_follower_consistent =
+        |fcli: &mut DataClient, ns: &str, name: &str, qid: u64, prev: Option<&QueueStatsResp>| {
+            let st = stale_queue_stats(fcli, qid);
+            assert_eq!(
+                st.total_enqueued,
+                st.queued + st.in_flight + st.total_acked + st.total_expired,
+                "[{mode_label}/{name}] conservation violated: {st:?}"
+            );
+            if let Some(p) = prev {
+                assert!(
+                    st.total_acked >= p.total_acked,
+                    "[{mode_label}/{name}] total_acked decreased: prev={p:?} now={st:?}"
+                );
+                assert!(
+                    st.total_expired >= p.total_expired,
+                    "[{mode_label}/{name}] total_expired decreased: prev={p:?} now={st:?}"
+                );
+            }
+            let peek = fcli.queue_peek(qid, None, 50, 64, true).unwrap();
+            assert!(peek.done);
+            assert_eq!(
+                (peek.queued, peek.in_flight),
+                (st.queued, st.in_flight),
+                "[{mode_label}/{name}] QueuePeek counts disagree with QueueStatsV2: peek=({}, {}) stats={st:?}",
+                peek.queued,
+                peek.in_flight
+            );
+            assert_eq!(
+                peek.entries.len() as u64,
+                st.queued + st.in_flight,
+                "[{mode_label}/{name}] QueuePeek entries disagree with QueueStatsV2"
+            );
+            let scan = fcli
+                .object_scan_with_flags(ns, Some(ObjectKind::Queue), name, None, 10, FLAG_STALE_OK)
+                .unwrap();
+            let row = scan
+                .entries
+                .iter()
+                .find(|e| e.name == name)
+                .expect("queue present in ObjectScan");
+            assert_eq!(
+                row.count,
+                st.queued + st.in_flight,
+                "[{mode_label}/{name}] ObjectScan count {} disagrees with QueueStatsV2 {st:?}",
+                row.count
+            );
+            st
+        };
+
+    // Variant 1: put with max_wait_ms, deliver on leader inside wait, advance clock past
+    // wait, read follower stats/peek/scan, ack on leader, wait for follower to apply, read
+    // follower again.
+    let q_ack = lcli
+        .create_or_open(&CreateOrOpenReq::named(ObjectKind::Queue, "fc-ns", "q-ack"))
+        .unwrap()
+        .object_id;
+    lcli.queue_put_batch_with_max_wait(q_ack, &[b"deliver-then-ack".as_slice()], 500, true)
+        .unwrap();
+    let put_idx = cluster.replicas[&leader_id].raft.commit_index();
+    cluster.wait_all_applied(put_idx, Duration::from_secs(5));
+
+    let delivered = lcli.queue_get(q_ack, "c1", 1, 0, 30_000, false).unwrap();
+    assert_eq!(delivered.len(), 1);
+
+    // Advance past max_wait_ms (500) while delivery is in flight on the leader.
+    cluster.clock.advance_ms(600);
+    let fst1 = assert_follower_consistent(&mut fcli, "fc-ns", "q-ack", q_ack, None);
+
+    // Leader acks the in-flight delivery and commits WAL_CMD_QUEUE_ACK_SEQS.
+    let acked = lcli
+        .queue_ack(q_ack, &[delivered[0].delivery_id], true)
+        .unwrap();
+    assert_eq!(acked, 1);
+    let ack_idx = cluster.replicas[&leader_id].raft.commit_index();
+    cluster.wait_all_applied(ack_idx, Duration::from_secs(5));
+
+    let fst2 = assert_follower_consistent(&mut fcli, "fc-ns", "q-ack", q_ack, Some(&fst1));
+    assert_eq!(
+        (
+            fst1.queued,
+            fst1.in_flight,
+            fst1.total_enqueued,
+            fst1.total_acked,
+            fst1.total_expired
+        ),
+        (1, 0, 1, 0, 0),
+        "[{mode_label}/q-ack] follower must not locally expire waiting entry: {fst1:?}"
+    );
+    assert!(fst1.oldest_queued_age.is_some());
+    assert_eq!(
+        (
+            fst2.queued,
+            fst2.in_flight,
+            fst2.total_enqueued,
+            fst2.total_acked,
+            fst2.total_expired
+        ),
+        (0, 0, 1, 1, 0),
+        "[{mode_label}/q-ack] unexpected counts after ack applied: {fst2:?}"
+    );
+    assert_eq!(fst2.oldest_queued_age, None);
+
+    // Variant 2: undelivered message with max_wait_ms; clock passes wait; follower reads
+    // before leader ticks; leader ticks and commits WAL_CMD_QUEUE_EXPIRE_SEQS; follower
+    // applies and reads again (never double-counted, monotonic, consistent).
+    let q_exp = lcli
+        .create_or_open(&CreateOrOpenReq::named(ObjectKind::Queue, "fc-ns", "q-exp"))
+        .unwrap()
+        .object_id;
+    lcli.queue_put_batch_with_max_wait(q_exp, &[b"expire-me".as_slice()], 500, true)
+        .unwrap();
+    let put_exp_idx = cluster.replicas[&leader_id].raft.commit_index();
+    cluster.wait_all_applied(put_exp_idx, Duration::from_secs(5));
+
+    cluster.clock.advance_ms(600);
+    let est1 = assert_follower_consistent(&mut fcli, "fc-ns", "q-exp", q_exp, None);
+
+    // Leader ticks and commits WAL_CMD_QUEUE_EXPIRE_SEQS.
+    cluster.replicas[&leader_id].service.tick_reaper();
+    let exp_idx = cluster.replicas[&leader_id].raft.commit_index();
+    assert!(
+        exp_idx > put_exp_idx,
+        "leader tick must commit expire record"
+    );
+    cluster.wait_all_applied(exp_idx, Duration::from_secs(5));
+
+    let est2 = assert_follower_consistent(&mut fcli, "fc-ns", "q-exp", q_exp, Some(&est1));
+    assert_eq!(
+        (
+            est1.queued,
+            est1.in_flight,
+            est1.total_enqueued,
+            est1.total_acked,
+            est1.total_expired
+        ),
+        (1, 0, 1, 0, 0),
+        "[{mode_label}/q-exp] follower must report queued until leader expire arrives: {est1:?}"
+    );
+    assert!(est1.oldest_queued_age.is_some());
+    assert_eq!(
+        (
+            est2.queued,
+            est2.in_flight,
+            est2.total_enqueued,
+            est2.total_acked,
+            est2.total_expired
+        ),
+        (0, 0, 1, 0, 1),
+        "[{mode_label}/q-exp] unexpected counts after expire applied: {est2:?}"
+    );
+    assert_eq!(est2.oldest_queued_age, None);
+}
+
+#[test]
+fn raft_3node_follower_queue_counts_consistent_and_monotonic_across_ack_and_expiry() {
+    run_follower_queue_counts_scenario(true);
+}
+
+#[test]
+fn raft_3node_follower_queue_counts_incremental_replay_consistent_and_monotonic() {
+    run_follower_queue_counts_scenario(false);
+}
+
+#[test]
+fn raft_3node_deposed_leader_in_flight_removed_on_ack_and_expire_replay() {
+    let def = DataServiceConfig::default();
+    // Use RaftDataLog::new (no snapshot provider) so sync_from_log applies new leader records
+    // incrementally via replay_from onto the deposed leader's live queues without snapshot
+    // replacement, and disable the background reaper for deterministic timing.
+    let cluster = RaftDataCluster::start_3node_with_mode(
+        "deposed-leader-inflight",
+        WalDurability::InMemory,
+        80_000,
+        def.raft_compact_bytes,
+        def.raft_compact_entries,
+        def.raft_compact_trailing_entries,
+        def.raft_max_snapshot_bytes,
+        false,
+        false,
+        |_| {},
+    );
+    let old_leader_id = cluster
+        .wait_for_leader(Duration::from_secs(10), None)
+        .expect("initial leader");
+    let target_leader_id = *cluster
+        .replicas
+        .keys()
+        .find(|&&id| id != old_leader_id)
+        .unwrap();
+
+    let mut old_cli = cluster.replicas[&old_leader_id].client();
+    let q_ack = old_cli
+        .create_or_open(&CreateOrOpenReq::named(
+            ObjectKind::Queue,
+            "dep-ns",
+            "q-ack",
+        ))
+        .unwrap()
+        .object_id;
+    let q_exp = old_cli
+        .create_or_open(&CreateOrOpenReq::named(
+            ObjectKind::Queue,
+            "dep-ns",
+            "q-exp",
+        ))
+        .unwrap()
+        .object_id;
+
+    // Put one expiring-wait and one unlimited-wait message into q_ack, and one expiring-wait
+    // message into q_exp, then claim all of them into in_flight on the old leader with a 1_000ms
+    // visibility lease.
+    old_cli
+        .queue_put_batch_with_max_wait(q_ack, &[b"ack-wait".as_slice()], 500, true)
+        .unwrap();
+    old_cli
+        .queue_put_batch_with_max_wait(q_ack, &[b"ack-nolimit".as_slice()], 0, true)
+        .unwrap();
+    old_cli
+        .queue_put_batch_with_max_wait(q_exp, &[b"exp-wait".as_slice()], 500, true)
+        .unwrap();
+    let old_ack_del = old_cli
+        .queue_get(q_ack, "old-c", 2, 0, 1_000, false)
+        .unwrap();
+    assert_eq!(old_ack_del.len(), 2);
+    let old_exp_del = old_cli
+        .queue_get(q_exp, "old-c", 1, 0, 1_000, false)
+        .unwrap();
+    assert_eq!(old_exp_del.len(), 1);
+
+    let pre_idx = cluster.replicas[&old_leader_id].raft.commit_index();
+    cluster.wait_all_applied(pre_idx, Duration::from_secs(5));
+
+    // Depose the old leader without restarting via planned leadership transfer.
+    let new_leader_id = cluster.replicas[&old_leader_id]
+        .raft_log
+        .transfer_leadership(Some(target_leader_id), Duration::from_secs(5))
+        .expect("transfer leadership");
+    assert_ne!(new_leader_id, old_leader_id);
+    let elected = cluster
+        .wait_for_leader(Duration::from_secs(5), Some(old_leader_id))
+        .expect("new leader ready");
+    assert_eq!(elected, new_leader_id);
+
+    // New leader delivers & acks both messages in q_ack.
+    let mut new_cli = cluster.replicas[&new_leader_id].client();
+    let new_got = new_cli
+        .queue_get(q_ack, "new-c", 2, 0, 5_000, false)
+        .unwrap();
+    assert_eq!(new_got.len(), 2);
+    let new_dids: Vec<u64> = new_got.iter().map(|d| d.delivery_id).collect();
+    assert_eq!(new_cli.queue_ack(q_ack, &new_dids, true).unwrap(), 2);
+
+    // Advance past max_wait_ms (500) while still inside old leader's 1_000ms visibility lease,
+    // and let the new leader expire q_exp's message and replicate WAL_CMD_QUEUE_EXPIRE_SEQS.
+    cluster.clock.advance_ms(600);
+    cluster.replicas[&new_leader_id].service.tick_reaper();
+    let new_exp_st = new_cli.queue_stats(q_exp).unwrap();
+    assert_eq!((new_exp_st.queued, new_exp_st.total_expired), (0, 1));
+
+    let post_idx = cluster.replicas[&new_leader_id].raft.commit_index();
+    cluster.wait_all_applied(post_idx, Duration::from_secs(5));
+
+    // Advance past the deposed leader's old 1_000ms visibility lease deadline.
+    cluster.clock.advance_ms(600);
+
+    // Query the deposed leader under FLAG_STALE_OK for stats, peek, and object scan.
+    let dep_ack_st = stale_queue_stats(&mut old_cli, q_ack);
+    assert_eq!(
+        (
+            dep_ack_st.queued,
+            dep_ack_st.in_flight,
+            dep_ack_st.total_enqueued,
+            dep_ack_st.total_acked,
+            dep_ack_st.total_expired,
+            dep_ack_st.total_redelivered,
+        ),
+        (0, 0, 2, 2, 0, 0),
+        "deposed leader must remove acked in-flight entries instead of requeuing or expiring them: {dep_ack_st:?}"
+    );
+    let dep_ack_peek = old_cli.queue_peek(q_ack, None, 10, 64, true).unwrap();
+    assert!(dep_ack_peek.done);
+    assert_eq!((dep_ack_peek.queued, dep_ack_peek.in_flight), (0, 0));
+    assert!(dep_ack_peek.entries.is_empty());
+
+    let dep_exp_st = stale_queue_stats(&mut old_cli, q_exp);
+    assert_eq!(
+        (
+            dep_exp_st.queued,
+            dep_exp_st.in_flight,
+            dep_exp_st.total_enqueued,
+            dep_exp_st.total_acked,
+            dep_exp_st.total_expired,
+            dep_exp_st.total_redelivered,
+        ),
+        (0, 0, 1, 0, 1, 0),
+        "deposed leader must remove expired in-flight entry once without requeuing or double-counting: {dep_exp_st:?}"
+    );
+    let dep_exp_peek = old_cli.queue_peek(q_exp, None, 10, 64, true).unwrap();
+    assert!(dep_exp_peek.done);
+    assert_eq!((dep_exp_peek.queued, dep_exp_peek.in_flight), (0, 0));
+    assert!(dep_exp_peek.entries.is_empty());
+
+    let dep_scan = old_cli
+        .object_scan_with_flags(
+            "dep-ns",
+            Some(ObjectKind::Queue),
+            "",
+            None,
+            10,
+            FLAG_STALE_OK,
+        )
+        .unwrap();
+    assert_eq!(dep_scan.entries.len(), 2);
+    for row in &dep_scan.entries {
+        assert_eq!(row.count, 0, "deposed leader ObjectScan row {row:?}");
     }
 }
