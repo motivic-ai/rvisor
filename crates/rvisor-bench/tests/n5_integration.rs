@@ -13,9 +13,9 @@ use std::time::{Duration, Instant};
 
 use rvisor_protocol::{
     AdmitDecision, Attempt, BlobId, CancelRequest, CancelStatus, DrainRequest, FrameHeader, JobId,
-    JobLimits, JoinResponse, LeaderTerm, LeaseTerm, PlacementEpoch, ReadyOutcome, RefusalReason,
-    SpawnBatch, SpawnItem, SpawnMode, SpawnSource, TerminateRequest, TerminateStatus,
-    WorkerMessage,
+    JobLimits, JobRuntime, JoinResponse, LeaderTerm, LeaseTerm, PlacementEpoch, ReadyOutcome,
+    RefusalReason, SpawnBatch, SpawnItem, SpawnMode, SpawnSource, TerminateRequest,
+    TerminateStatus, WorkerMessage,
 };
 
 struct ChildGuard(Option<Child>);
@@ -103,6 +103,7 @@ fn make_item(req_byte: u8, seq: u64, attempt: u32, cpu_millis: u32, memory_mib: 
             spec: BlobId::ZERO,
         },
         mode: SpawnMode::Clone,
+        runtime: JobRuntime::Rvisor,
         limits: JobLimits {
             cpu_millis,
             memory_mib,
@@ -775,6 +776,7 @@ fn null_worker_handles_direct_terminate_on_listen_port() {
                 spec: BlobId::from_bytes([0x44; 33]),
             },
             mode: SpawnMode::Resume,
+            runtime: JobRuntime::Rvisor,
             limits: JobLimits {
                 cpu_millis: 100,
                 memory_mib: 64,

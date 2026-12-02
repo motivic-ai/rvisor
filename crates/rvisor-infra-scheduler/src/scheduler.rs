@@ -4803,6 +4803,7 @@ pub fn build_spawn_item(
         epoch,
         source,
         mode,
+        runtime: req.runtime,
         limits: JobLimits {
             cpu_millis: req.cpu_millis,
             memory_mib: req.memory_mib,
@@ -4909,6 +4910,7 @@ mod tests {
         )
         .expect("JobKind::Sandbox should build SpawnItem");
         assert_eq!(item.job_id, JobId::new(0, 1));
+        assert_eq!(item.runtime, JobRuntime::Rvisor);
         assert_eq!(item.environment_id, 42);
         assert_eq!(item.mesh_ids, [1u64 << 63 | 10, 1u64 << 63 | 20, 0, 0]);
 
@@ -4940,6 +4942,7 @@ mod tests {
             }
         );
         assert_eq!(build_item.mode, SpawnMode::Clone);
+        assert_eq!(build_item.runtime, build_req.runtime);
 
         // Missing spec_digest fails closed with a named error.
         let missing_spec = JobCreateRequest {
@@ -5111,6 +5114,8 @@ mod tests {
                 reclaim_notice_ms: 0,
                 gpu_count: 0,
                 has_kvm: false,
+                vivid: false,
+                vivid_partial_restore: false,
                 kernel_major: 6,
                 kernel_minor: 10,
                 page_size_bytes: 4096,
@@ -5344,6 +5349,8 @@ mod tests {
                 reclaim_notice_ms: 0,
                 gpu_count: 0,
                 has_kvm: false,
+                vivid: false,
+                vivid_partial_restore: false,
                 kernel_major: 6,
                 kernel_minor: 10,
                 page_size_bytes: 4096,
