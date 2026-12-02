@@ -4,16 +4,16 @@
 //! version negotiation across `[MIN_VOLUME_PROTO_VERSION, VOLUME_PROTO_VERSION]`),
 //! self-contained with zero dependencies beyond `rvisor-protocol`.
 
-use rvisor_protocol::{BlobId, JobId, LeaderTerm, PlacementEpoch, WireError};
+use rvisor_protocol::{BlobId, JobId, LeaderTerm, PlacementEpoch, TenantId, WireError};
 
 /// Fixed 4-byte wire frame magic for volume metadata RPCs (`"RVVM"`).
 pub const VOLUME_FRAME_MAGIC: [u8; 4] = *b"RVVM";
 
 /// Current volume wire protocol version.
-pub const VOLUME_PROTO_VERSION: u16 = 1;
+pub const VOLUME_PROTO_VERSION: u16 = 3;
 
-/// Oldest volume wire protocol version accepted by this build (supports `N` and `N - 1`).
-pub const MIN_VOLUME_PROTO_VERSION: u16 = 1;
+/// Oldest volume wire protocol version accepted by this build.
+pub const MIN_VOLUME_PROTO_VERSION: u16 = 3;
 
 /// Maximum permitted wire frame payload size (16 MiB).
 pub const MAX_VOLUME_FRAME_LEN: u32 = 16 * 1024 * 1024;
@@ -488,8 +488,10 @@ pub struct VolumeRequestEnvelope {
 pub enum VolumeRequest {
     OpenSession {
         volume_id: VolumeId,
+        tenant_id: TenantId,
         job_id: JobId,
         placement_epoch: PlacementEpoch,
+        client_instance: u64,
         held_leases: Vec<HeldLease>,
     },
     Lookup {
@@ -1503,14 +1505,18 @@ fn encode_request(w: &mut BinWriter, req: &VolumeRequest) -> Result<(), WireErro
     match req {
         VolumeRequest::OpenSession {
             volume_id,
+            tenant_id,
             job_id,
             placement_epoch,
+            client_instance,
             held_leases,
         } => {
             w.put_u16(3);
             w.put_u64(*volume_id);
+            w.put_u64(*tenant_id);
             w.put_job_id(*job_id);
             w.put_u64(placement_epoch.0);
+            w.put_u64(*client_instance);
             w.put_len(held_leases.len())?;
             for l in held_leases {
                 encode_held_lease(w, l);
@@ -1732,8 +1738,10 @@ fn decode_request(r: &mut BinReader<'_>) -> Result<VolumeRequest, WireError> {
     match r.get_u16()? {
         3 => {
             let volume_id = r.get_u64()?;
+            let tenant_id = r.get_u64()?;
             let job_id = r.get_job_id()?;
             let placement_epoch = PlacementEpoch(r.get_u64()?);
+            let client_instance = r.get_u64()?;
             let n = r.get_len(17)?;
             let mut held_leases = Vec::with_capacity(n);
             for _ in 0..n {
@@ -1741,8 +1749,10 @@ fn decode_request(r: &mut BinReader<'_>) -> Result<VolumeRequest, WireError> {
             }
             Ok(VolumeRequest::OpenSession {
                 volume_id,
+                tenant_id,
                 job_id,
                 placement_epoch,
+                client_instance,
                 held_leases,
             })
         }

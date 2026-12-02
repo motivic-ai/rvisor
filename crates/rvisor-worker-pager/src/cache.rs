@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 #[cfg(not(unix))]
 use std::io::{Seek, SeekFrom, Write};
@@ -1387,6 +1387,119 @@ impl PagerCache {
         len: u64,
     ) -> Result<ResolvedBlobRange, PagerError> {
         self.resolve_internal(Some(job_id), blob_id, offset, len)
+    }
+
+    /// Query the first contiguous present fetch-unit span of `blob_id` intersecting
+    /// `[offset, offset + len)` WITHOUT triggering any upstream metadata or data fetch.
+    ///
+    /// Returns `Ok(None)` if `blob_id` is not cached or has no present unit in
+    /// `[offset, offset + len)` (without pinning `blob_id` or charging budgets). When at least
+    /// one unit is present, pins `blob_id` for `job_id`, enforces per-job and per-tenant budgets,
+    /// and returns a shared read-only descriptor to the sparse cache file.
+    pub fn query_present(
+        &self,
+        job_id: JobId,
+        blob_id: BlobId,
+        offset: u64,
+        len: u64,
+    ) -> Result<Option<ResolvedBlobRange>, PagerError> {
+        let _alg = blob_id
+            .tag
+            .algorithm()
+            .map_err(|e| PagerError::InvalidRequest(format!("invalid BlobId tag: {e}")))?;
+        let unit_bytes = self.config.fetch_unit_bytes as u64;
+
+        for _attempt in 0..MAX_RESOLVE_RETRIES {
+            let hit = {
+                let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                let Some(entry) = guard.entries.get(&blob_id) else {
+                    return Ok(None);
+                };
+                let total_len = entry.presence.total_len;
+                let Some((first, last)) = compute_unit_range(offset, len, total_len, unit_bytes)?
+                else {
+                    return Ok(None);
+                };
+                let Some(start_u) = (first..=last).find(|&u| entry.presence.is_present(u)) else {
+                    return Ok(None);
+                };
+                let mut end_u = start_u;
+                while end_u < last && entry.presence.is_present(end_u + 1) {
+                    end_u += 1;
+                }
+                let present_bytes = entry.presence.committed_bytes();
+                let (job_cost, tenant_cost) = self.compute_costs(total_len, present_bytes);
+                if let Err(denial) = guard.check_budgets(
+                    job_id,
+                    &blob_id,
+                    Some(entry.generation),
+                    job_cost,
+                    tenant_cost,
+                    self.config.job_limit(),
+                    self.config.max_tenant_bytes,
+                ) {
+                    return Err(self.budget_denial_error(job_id, denial));
+                }
+                (
+                    total_len,
+                    (start_u, end_u),
+                    entry.path.clone(),
+                    entry.generation,
+                )
+            };
+
+            let (total_len, span_units, path, generation) = hit;
+            let opened = open_shared(&path);
+            self.step(Step::Opened);
+            if let Err(ref err) = opened
+                && err.kind() == ErrorKind::WouldBlock
+            {
+                self.detach_leased_file(&blob_id, Some(generation));
+                continue;
+            }
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(present_bytes) = guard
+                .entries
+                .get(&blob_id)
+                .filter(|e| e.generation == generation)
+                .map(|e| e.presence.committed_bytes())
+            else {
+                continue;
+            };
+            let (file, locked) = opened?;
+            let (job_cost, tenant_cost) = self.compute_costs(total_len, present_bytes);
+            self.charge_job_and_tenant(
+                &mut guard,
+                job_id,
+                blob_id,
+                generation,
+                job_cost,
+                tenant_cost,
+            )?;
+            guard.pin_blob(job_id, blob_id);
+            let tick = guard.next_tick();
+            if let Some(entry) = guard.entries.get_mut(&blob_id) {
+                entry.last_access = tick;
+            }
+            if !locked {
+                guard.note_unlocked(Some(job_id), blob_id);
+            }
+            drop(guard);
+
+            self.cache_hits.fetch_add(1, Ordering::Relaxed);
+            let (present_offset, present_len) =
+                compute_present_span(Some(span_units), unit_bytes, total_len);
+            return Ok(Some(ResolvedBlobRange {
+                file,
+                present_offset,
+                present_len,
+                total_len,
+            }));
+        }
+
+        Err(PagerError::Io(std::io::Error::other(
+            "cache file was replaced repeatedly during query_present",
+        )))
     }
 
     /// Prefetch `[offset, offset + len)` of `blob_id` into the cache without permanently pinning
@@ -3042,21 +3155,37 @@ fn open_shared(path: &Path) -> std::io::Result<(File, bool)> {
     Ok((file, locked))
 }
 
+/// How long [`lock_cache_dir`] waits for a held lock before it reports the directory in use.
+const CACHE_DIR_LOCK_WAIT: Duration = Duration::from_secs(2);
+
 /// Take an exclusive `flock` on `<cache_dir>/.lock` for the cache's lifetime, so a second pager
 /// on the same directory fails instead of deleting the first one's in-flight files in recovery.
+///
+/// The lock belongs to the open file description, so it can outlive the pager that took it for
+/// a moment: a child forked by another thread holds a copy of the descriptor until it execs. A
+/// pager restarted on the same directory would otherwise be refused now and then, so a held lock
+/// is retried for [`CACHE_DIR_LOCK_WAIT`].
 fn lock_cache_dir(cache_dir: &Path) -> Result<File, PagerError> {
     let file = OpenOptions::new()
         .create(true)
         .truncate(false)
         .write(true)
         .open(cache_dir.join(".lock"))?;
-    match file.try_lock() {
-        Ok(()) => Ok(file),
-        Err(std::fs::TryLockError::WouldBlock) => Err(PagerError::InvalidConfig(format!(
-            "cache dir {} is in use by another pager",
-            cache_dir.display()
-        ))),
-        Err(std::fs::TryLockError::Error(e)) => Err(PagerError::Io(e)),
+    let deadline = Instant::now() + CACHE_DIR_LOCK_WAIT;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(std::fs::TryLockError::WouldBlock) if Instant::now() < deadline => {
+                thread::sleep(Duration::from_millis(5));
+            }
+            Err(std::fs::TryLockError::WouldBlock) => {
+                return Err(PagerError::InvalidConfig(format!(
+                    "cache dir {} is in use by another pager",
+                    cache_dir.display()
+                )));
+            }
+            Err(std::fs::TryLockError::Error(e)) => return Err(PagerError::Io(e)),
+        }
     }
 }
 

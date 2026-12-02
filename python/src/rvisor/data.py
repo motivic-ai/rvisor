@@ -1,4 +1,4 @@
-"""Modal-style Python SDK data primitives over binary `RVDT` v1.
+"""Modal-style Python SDK data primitives over binary `RVDT` v2.
 
 Primitives:
 - `Ring`: bounded append-log ring buffer with per-reader cursors & lag detection.
@@ -50,7 +50,6 @@ from .data_client import (
 )
 from .errors import (
     DataError,
-    DataTimeoutError,
     FutureError,
     LockContendedError,
     LockExpiredError,
@@ -1516,9 +1515,7 @@ def _acquire_with_timeout(
             chunk_ms = MAX_LONG_POLL_WAIT_MS
         else:
             rem_s = deadline - time.monotonic()
-            if rem_s <= 0.0:
-                raise DataTimeoutError(f"timed out after {timeout}s waiting to acquire lock")
-            chunk_ms = min(MAX_LONG_POLL_WAIT_MS, max(1, int(math.ceil(rem_s * 1000.0))))
+            chunk_ms = min(MAX_LONG_POLL_WAIT_MS, max(0, int(math.ceil(rem_s * 1000.0))))
         try:
             res = client.lock_acquire(
                 object_id,
@@ -1528,15 +1525,15 @@ def _acquire_with_timeout(
                 wait_ms=chunk_ms,
             )
             return res.fencing_token, res.expires_at_ms, res.reentrant_depth
-        except DataTimeoutError:
-            if deadline is None:
-                continue
-            if time.monotonic() >= deadline:
-                raise
         except LockContendedError:
+            # A server that answers before the wait is over must not make this a busy loop,
+            # and no request is started once the deadline has passed.
+            pause_s = 0.005 if deadline is None else min(0.005, deadline - time.monotonic())
+            if pause_s <= 0.0:
+                raise
+            time.sleep(pause_s)
             if deadline is not None and time.monotonic() >= deadline:
                 raise
-            time.sleep(0.005)
 
 
 class _LockLeaseState:
@@ -1705,7 +1702,30 @@ class Lock(_DataObject):
         timeout: float | None = None,
         ttl: float | None = None,
     ) -> LeaseHandle:
-        """Acquire the lock, returning a `LeaseHandle` with a monotonic `fencing_token`."""
+        """Acquire the lock, returning a `LeaseHandle` with a monotonic `fencing_token`.
+
+        `timeout=None` waits until the lock is granted, `0` does not wait, a positive
+        `timeout` waits that many seconds.
+
+        `LockContendedError`: the lock was not acquired. It carries the `current_token` and
+        `expires_at_ms` of the grant in the way; with a `timeout` it is raised when the wait
+        runs out.
+
+        `DataTimeoutError`: the outcome is unknown. The lock may have been granted to this
+        holder although no handle was returned; do not enter the protected section on the
+        strength of this call. Such a grant is not renewed and ends `ttl` after it was made,
+        by the clocks of the service's members, which can differ, unless this holder acquires
+        the lock again while it lasts:
+
+        - `Lock`: acquiring again is refused with `LockContendedError`, for this holder like
+          any other, until the unknown grant has ended.
+        - `RLock`: the same holder is let in again, one level deeper, and the grant then
+          lasts until the later of the two expiries. A handle's `release` gives up one level
+          and cannot be called twice; when `reentrant_depth` on a handle is higher than this
+          holder's own acquires account for, call `release` on the lock itself until it
+          returns 0. The same applies when the call that failed was nested inside a handle
+          this holder still has.
+        """
         ttl_ms = (
             self._ttl_ms
             if ttl is None
@@ -1723,7 +1743,10 @@ class Lock(_DataObject):
         return self._make_handle(state, token, exp_ms, depth)
 
     def try_acquire(self, ttl: float | None = None) -> LeaseHandle | None:
-        """Attempt an immediate non-blocking acquire; return `None` if contended."""
+        """Attempt an immediate non-blocking acquire; return `None` if contended.
+
+        `DataTimeoutError` (outcome unknown, see `acquire`) is raised, not turned into `None`.
+        """
         ttl_ms = (
             self._ttl_ms
             if ttl is None
@@ -1738,7 +1761,7 @@ class Lock(_DataObject):
                 ttl_ms=ttl_ms,
                 wait_ms=0,
             )
-        except (LockContendedError, DataTimeoutError):
+        except LockContendedError:
             return None
         return self._make_handle(
             state, res.fencing_token, res.expires_at_ms, res.reentrant_depth
@@ -2052,7 +2075,7 @@ class RWLock(_DataObject):
                 ttl_ms=ttl_ms,
                 wait_ms=0,
             )
-        except (LockContendedError, DataTimeoutError):
+        except LockContendedError:
             return None
         return self._make_rw_handle(
             holder_id=hid,
@@ -2069,7 +2092,16 @@ class RWLock(_DataObject):
         *,
         holder_id: str | None = None,
     ) -> LeaseHandle:
-        """Acquire a shared read lock."""
+        """Acquire a shared read lock.
+
+        `timeout`, `LockContendedError` (not acquired) and `DataTimeoutError` (outcome unknown)
+        as for `Lock.acquire`. After `DataTimeoutError` a read grant may exist with no handle;
+        it keeps writers out until it ends. Without `holder_id` every call uses a new holder,
+        so acquiring again is a separate grant. With `holder_id`, acquiring again while the
+        unknown grant lasts goes one level deeper into it and extends it (or is refused while
+        a writer waits), and a handle gives up one level only: use another `holder_id`, or
+        wait for the grant to end, rather than acquire again with the same one.
+        """
         return self._acquire_mode(
             LockMode.SHARED, timeout=timeout, ttl=ttl, holder_id=holder_id
         )
@@ -2080,7 +2112,10 @@ class RWLock(_DataObject):
         *,
         holder_id: str | None = None,
     ) -> LeaseHandle | None:
-        """Attempt an immediate non-blocking shared read lock acquire."""
+        """Attempt an immediate non-blocking shared read lock acquire; `None` if contended.
+
+        `DataTimeoutError` (outcome unknown) is raised, not turned into `None`.
+        """
         return self._try_acquire_mode(LockMode.SHARED, ttl=ttl, holder_id=holder_id)
 
     def acquire_write(
@@ -2090,7 +2125,13 @@ class RWLock(_DataObject):
         *,
         holder_id: str | None = None,
     ) -> LeaseHandle:
-        """Acquire an exclusive write lock."""
+        """Acquire an exclusive write lock.
+
+        `timeout`, `LockContendedError` (not acquired) and `DataTimeoutError` (outcome unknown)
+        as for `Lock.acquire`. After `DataTimeoutError` a write grant may exist with no handle;
+        it keeps everyone out until its `ttl` ends, and acquiring again is refused until then,
+        with the same `holder_id` too.
+        """
         return self._acquire_mode(
             LockMode.EXCLUSIVE, timeout=timeout, ttl=ttl, holder_id=holder_id
         )
@@ -2101,7 +2142,10 @@ class RWLock(_DataObject):
         *,
         holder_id: str | None = None,
     ) -> LeaseHandle | None:
-        """Attempt an immediate non-blocking exclusive write lock acquire."""
+        """Attempt an immediate non-blocking exclusive write lock acquire; `None` if contended.
+
+        `DataTimeoutError` (outcome unknown) is raised, not turned into `None`.
+        """
         return self._try_acquire_mode(LockMode.EXCLUSIVE, ttl=ttl, holder_id=holder_id)
 
     def read_lock(

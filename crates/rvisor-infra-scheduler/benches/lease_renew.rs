@@ -20,7 +20,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rvisor_infra_scheduler::{SchedulerConfig, SchedulerServer};
 use rvisor_protocol::{
-    AdmitDecision, AffinityHint, BlobClass, BlobTag, CreateFlags, CreateMode, ExitReason,
+    AdmitDecision, AffinityHint, BlobClass, BlobId, BlobTag, CreateFlags, CreateMode, ExitReason,
     ExitRecord, ExitReport, FrameHeader, HashAlgorithm, HostArch, HostProbe, JobCreateRequest,
     JobId, JobKind, JobRuntime, JobTier, JoinRequest, LeaseRenewRequest, PreemptionOutcome,
     RECORD_VERSION, ReadyOutcome, SpawnAdmitReply, SpawnReadyEvent, WorkerMessage,
@@ -200,6 +200,7 @@ fn run(arm: Arm, trial: usize) -> (Vec<Duration>, Duration) {
                                 let report = ExitReport {
                                     lease_term: joined.lease_term,
                                     record,
+                                    result: BlobId::ZERO,
                                 };
                                 send(&writer, &WorkerMessage::ExitReport(report), corr);
                             }

@@ -8,7 +8,9 @@
 //! (`rvisor shell`). Owned by the `control` swath.
 
 pub mod attest;
+pub mod base64url;
 pub mod ca;
+pub mod data_grant;
 pub mod gcp_attest;
 pub mod identity;
 pub mod pem;
@@ -22,10 +24,15 @@ pub use attest::{
     AttestationError, AttestorRegistry, AwsIidAttestor, AwsIidConfig, AwsIidEvidence,
     AwsIidTrustKey, BareMetalEvidence, BareMetalKeyAttestor, NodeAttestor, StaticTokenAttestor,
 };
+pub use base64url::Base64UrlError;
 pub use ca::{
     DEFAULT_INTERMEDIATE_TTL_SECS, DEFAULT_LEAF_TTL_SECS, DEFAULT_ROOT_TTL_SECS,
     Ed25519KeyMaterial, IntermediateCa, LeafSvid, RootCa, TrustBundle, TrustBundleStore,
     TwoLoopAuthority, now_unix_secs,
+};
+pub use data_grant::{
+    DataGrantError, DataGrantIssuer, DataGrantKeyPair, DataGrantPublicKey, DataGrantVerifier,
+    parse_data_grant_key_file,
 };
 pub use gcp_attest::{
     DEFAULT_GCP_ISSUER, DEFAULT_GCP_MAX_CLOCK_SKEW_SECS, GcpIdTokenAttestor, GcpIdTokenConfig,
@@ -33,11 +40,13 @@ pub use gcp_attest::{
 };
 pub use identity::{AllowedPeers, PeerPolicy, SvidError, SvidId, SvidRole, SvidRoleKind};
 pub use pem::{
-    LoadedSvidPem, PemSvidError, PemSvidReloader, SvidPemPaths, encode_pem_block,
-    load_svid_from_pem_files, load_svid_from_pem_files_at, write_svid_pem_files,
+    LoadedSvidPem, PemReloadOutcome, PemReloadTrigger, PemSvidError, PemSvidReloader, SvidPemPaths,
+    encode_pem_block, load_svid_from_pem_files, load_svid_from_pem_files_at, write_svid_pem_files,
 };
 #[cfg(unix)]
-pub use pem::{PemSvidReloadHandle, spawn_sighup_reloader, spawn_sighup_reloader_with_hook};
+pub use pem::{
+    PemSvidReloadHandle, spawn_pem_reloader, spawn_sighup_reloader, spawn_sighup_reloader_with_hook,
+};
 pub use revocation::{
     FederatedTrustBundle, REVOCATION_LIST_DOMAIN_SEPARATOR, RevocationEntry, RevocationError,
     RevocationReason, RevocationStore, RevocationTarget, SignedRevocationList,

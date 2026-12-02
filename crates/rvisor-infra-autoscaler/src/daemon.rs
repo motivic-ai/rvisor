@@ -42,6 +42,11 @@ use crate::fleet_cloud::{
     SimulatedCloudDriver, SystemClock,
 };
 use crate::fleet_core::{AutoscalerCore, AutoscalerCoreConfig, FleetDemandSnapshot, LeaseToken};
+use crate::function_actuator::{
+    DEFAULT_FUNCTION_INTERVAL_MS, FunctionPoolActuator, FunctionPoolsStatusSnapshot,
+    HttpFunctionApiClient,
+};
+use crate::function_discovery::FunctionDiscoveryConfig;
 use crate::gcp_spot::{
     GcpCredentials, GcpSpotConfig, GcpSpotDriver, parse_azure_scheduled_events,
     parse_gcp_preempted_metadata,
@@ -50,6 +55,7 @@ use crate::host::AutoscalerHost;
 use crate::json::{JsonValue, json_quote, parse_json};
 use crate::membership_adapter::{MembershipAutoscalerClient, MembershipAutoscalerConfig};
 use crate::policy::TargetBandScalePolicy;
+use crate::pool_scaler::QueueSignalPoller;
 use crate::reconcile::{CloudReconciler, MembershipWorkerView, ReconcileConfig, SpotNoticeHub};
 use crate::shadow::ShadowPolicyRunner;
 use crate::signals::FleetSignals;
@@ -141,7 +147,7 @@ impl fmt::Display for DriverKind {
 pub enum CliAction {
     Help,
     Version,
-    Run(AutoscalerCliConfig),
+    Run(Box<AutoscalerCliConfig>),
 }
 
 /// Parsed and validated CLI configuration for `rvisor-infra-autoscaler`.
@@ -157,6 +163,10 @@ pub struct AutoscalerCliConfig {
     pub tick_interval_ms: u64,
     pub reconcile_interval_ms: u64,
     pub membership_addrs: Vec<SocketAddr>,
+    pub api_addr: Option<SocketAddr>,
+    pub api_key_file: Option<PathBuf>,
+    pub data_addr: Option<String>,
+    pub function_interval_ms: u64,
     pub max_ticks: Option<u64>,
 }
 
@@ -173,6 +183,10 @@ impl Default for AutoscalerCliConfig {
             tick_interval_ms: DEFAULT_TICK_INTERVAL_MS,
             reconcile_interval_ms: DEFAULT_RECONCILE_INTERVAL_MS,
             membership_addrs: Vec::new(),
+            api_addr: None,
+            api_key_file: None,
+            data_addr: None,
+            function_interval_ms: DEFAULT_FUNCTION_INTERVAL_MS,
             max_ticks: None,
         }
     }
@@ -196,10 +210,44 @@ impl AutoscalerCliConfig {
                 "--reconcile-interval-ms must be > 0".to_owned(),
             ));
         }
+        if self.function_interval_ms == 0 {
+            return Err(AutoscalerError::InvalidInput(
+                "--function-interval-ms must be > 0".to_owned(),
+            ));
+        }
         if let Some(0) = self.max_ticks {
             return Err(AutoscalerError::InvalidInput(
                 "--max-ticks must be > 0".to_owned(),
             ));
+        }
+        if self.api_addr.is_some() && self.data_addr.is_none() {
+            return Err(AutoscalerError::InvalidInput(
+                "--api-addr requires --data-addr".to_owned(),
+            ));
+        }
+        if let Some(ref addr) = self.data_addr {
+            if self.api_addr.is_none() {
+                return Err(AutoscalerError::InvalidInput(
+                    "--data-addr requires --api-addr".to_owned(),
+                ));
+            }
+            if addr.trim().is_empty() {
+                return Err(AutoscalerError::InvalidInput(
+                    "--data-addr must be non-empty".to_owned(),
+                ));
+            }
+        }
+        if let Some(ref path) = self.api_key_file {
+            if self.api_addr.is_none() {
+                return Err(AutoscalerError::InvalidInput(
+                    "--api-key-file requires --api-addr".to_owned(),
+                ));
+            }
+            if path.as_os_str().is_empty() {
+                return Err(AutoscalerError::InvalidInput(
+                    "--api-key-file must be non-empty".to_owned(),
+                ));
+            }
         }
         if let Some(ref path) = self.addr_file {
             if self.status_listen.is_none() {
@@ -246,6 +294,11 @@ pub fn usage_text() -> &'static str {
        --tick-interval-ms <ms>       Main loop tick interval in ms (default: 1000)\n\
        --reconcile-interval-ms <ms>  Cloud reconciliation interval in ms (default: 5000)\n\
        --membership-addr <addr>      C0 membership server addr (repeatable or comma-separated)\n\
+       --api-addr <host:port>        Control-plane API address (enables Function pool loop).\n\
+                                     Run only one autoscaler per API, or two will post conflicting decisions.\n\
+       --api-key-file <path>         File holding the admin Bearer API key (requires --api-addr)\n\
+       --data-addr <endpoint>        Data service endpoint for queue stats (requires --api-addr)\n\
+       --function-interval-ms <ms>   Function pool loop interval in ms (default: 1000)\n\
        --max-ticks <n>               Exit cleanly after <n> ticks (default: run until signal)\n\
        --once                        Shorthand for --max-ticks 1\n\
        -V, --version                 Print version and exit\n\
@@ -381,6 +434,41 @@ where
                     ));
                 }
             }
+            "--api-addr" => {
+                let val = next_value(&mut i, inline_val, "--api-addr")?;
+                let addr: SocketAddr = val.parse().map_err(|e| {
+                    AutoscalerError::InvalidInput(format!("invalid --api-addr `{val}`: {e}"))
+                })?;
+                config.api_addr = Some(addr);
+            }
+            "--api-key-file" => {
+                let val = next_value(&mut i, inline_val, "--api-key-file")?;
+                if val.trim().is_empty() {
+                    return Err(AutoscalerError::InvalidInput(
+                        "--api-key-file must be non-empty".to_owned(),
+                    ));
+                }
+                config.api_key_file = Some(PathBuf::from(val));
+            }
+            "--data-addr" => {
+                let val = next_value(&mut i, inline_val, "--data-addr")?;
+                let trimmed = val.trim();
+                if trimmed.is_empty() {
+                    return Err(AutoscalerError::InvalidInput(
+                        "--data-addr must be non-empty".to_owned(),
+                    ));
+                }
+                config.data_addr = Some(trimmed.to_owned());
+            }
+            "--function-interval-ms" => {
+                let val = next_value(&mut i, inline_val, "--function-interval-ms")?;
+                let ms: u64 = val.parse().map_err(|e| {
+                    AutoscalerError::InvalidInput(format!(
+                        "invalid --function-interval-ms `{val}`: {e}"
+                    ))
+                })?;
+                config.function_interval_ms = ms;
+            }
             "--max-ticks" => {
                 let val = next_value(&mut i, inline_val, "--max-ticks")?;
                 let n: u64 = val.parse().map_err(|e| {
@@ -406,7 +494,7 @@ where
     }
 
     config.validate()?;
-    Ok(CliAction::Run(config))
+    Ok(CliAction::Run(Box::new(config)))
 }
 
 // ============================================================================
@@ -426,6 +514,7 @@ pub struct DaemonStatusSnapshot {
     pub shadow_divergences: u64,
     pub tracked_workers: usize,
     pub active_drains: usize,
+    pub function_pools: Option<FunctionPoolsStatusSnapshot>,
 }
 
 impl DaemonStatusSnapshot {
@@ -442,8 +531,12 @@ impl DaemonStatusSnapshot {
 
     /// Encode `GET /status` JSON response body.
     pub fn to_status_json(&self) -> String {
+        let fn_field = match &self.function_pools {
+            Some(fp) => format!(",\"function_pools\":{}", fp.to_json()),
+            None => String::new(),
+        };
         format!(
-            "{{\"driver\":{},\"region\":{},\"shadow\":{},\"ticks\":{},\"reconcile_runs\":{},\"spot_notices_ingested\":{},\"last_tick_unix_ms\":{},\"shadow_divergences\":{},\"tracked_workers\":{},\"active_drains\":{}}}",
+            "{{\"driver\":{},\"region\":{},\"shadow\":{},\"ticks\":{},\"reconcile_runs\":{},\"spot_notices_ingested\":{},\"last_tick_unix_ms\":{},\"shadow_divergences\":{},\"tracked_workers\":{},\"active_drains\":{}{}}}",
             json_quote(&self.driver),
             json_quote(&self.region),
             self.shadow,
@@ -453,7 +546,8 @@ impl DaemonStatusSnapshot {
             self.last_tick_unix_ms,
             self.shadow_divergences,
             self.tracked_workers,
-            self.active_drains
+            self.active_drains,
+            fn_field
         )
     }
 }
@@ -469,10 +563,14 @@ struct DaemonMetrics {
     shadow_divergences: AtomicU64,
     tracked_workers: AtomicUsize,
     active_drains: AtomicUsize,
+    function_pools: Mutex<Option<FunctionPoolsStatusSnapshot>>,
 }
 
 impl DaemonMetrics {
     fn new(config: &AutoscalerCliConfig) -> Self {
+        let initial_fn_pools = config
+            .api_addr
+            .map(|_| FunctionPoolsStatusSnapshot::default());
         Self {
             driver: config.driver.as_str().to_owned(),
             region: config.region.clone(),
@@ -484,10 +582,24 @@ impl DaemonMetrics {
             shadow_divergences: AtomicU64::new(0),
             tracked_workers: AtomicUsize::new(0),
             active_drains: AtomicUsize::new(0),
+            function_pools: Mutex::new(initial_fn_pools),
         }
     }
 
+    fn set_function_pools(&self, snap: FunctionPoolsStatusSnapshot) {
+        let mut guard = self
+            .function_pools
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = Some(snap);
+    }
+
     fn snapshot(&self) -> DaemonStatusSnapshot {
+        let function_pools = self
+            .function_pools
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
         DaemonStatusSnapshot {
             driver: self.driver.clone(),
             region: self.region.clone(),
@@ -499,6 +611,7 @@ impl DaemonMetrics {
             shadow_divergences: self.shadow_divergences.load(Ordering::Acquire),
             tracked_workers: self.tracked_workers.load(Ordering::Acquire),
             active_drains: self.active_drains.load(Ordering::Acquire),
+            function_pools,
         }
     }
 }
@@ -940,6 +1053,7 @@ pub struct AutoscalerDaemonHandle {
     status_addr: Option<SocketAddr>,
     spot_notice_addr: Option<SocketAddr>,
     tick_thread: Option<JoinHandle<()>>,
+    function_thread: Option<JoinHandle<()>>,
     status_thread: Option<JoinHandle<()>>,
     spot_notice_thread: Option<JoinHandle<()>>,
 }
@@ -956,6 +1070,14 @@ impl AutoscalerDaemonHandle {
         config: AutoscalerCliConfig,
         stop: Arc<AtomicBool>,
     ) -> Result<Self, AutoscalerError> {
+        Self::start_inner(config, stop, None)
+    }
+
+    fn start_inner(
+        config: AutoscalerCliConfig,
+        stop: Arc<AtomicBool>,
+        fn_timeout_override: Option<Duration>,
+    ) -> Result<Self, AutoscalerError> {
         config.validate()?;
 
         let clock: Arc<dyn Clock> = Arc::new(SystemClock);
@@ -968,6 +1090,40 @@ impl AutoscalerDaemonHandle {
                 .with_rpc_timeout(Duration::from_millis(500))
                 .with_max_leader_attempts(1);
             Some(MembershipAutoscalerClient::with_config(mcfg)?)
+        };
+
+        let function_loop_setup = if let Some(api_addr) = config.api_addr {
+            let admin_token = config
+                .api_key_file
+                .as_deref()
+                .map(read_api_key_file)
+                .transpose()?;
+            let mut disc_cfg = FunctionDiscoveryConfig::new(api_addr);
+            disc_cfg.admin_token = admin_token;
+            if let Some(timeout) = fn_timeout_override {
+                disc_cfg.connect_timeout = timeout;
+                disc_cfg.io_timeout = timeout;
+            }
+            let mut api_client = HttpFunctionApiClient::new(disc_cfg)?;
+            if let Some(timeout) = fn_timeout_override {
+                api_client = api_client.with_api_timeout(timeout)?;
+            }
+            let data_addr = config.data_addr.clone().ok_or_else(|| {
+                AutoscalerError::InvalidInput("--api-addr requires --data-addr".to_owned())
+            })?;
+            let mut queue_poller = QueueSignalPoller::new(data_addr);
+            if let Some(timeout) = fn_timeout_override {
+                queue_poller = queue_poller.with_timeout(Some(timeout));
+            }
+            Some((
+                api_client,
+                queue_poller,
+                config.shadow,
+                Duration::from_millis(config.function_interval_ms),
+                config.max_ticks,
+            ))
+        } else {
+            None
         };
 
         let metrics = Arc::new(DaemonMetrics::new(&config));
@@ -1024,6 +1180,28 @@ impl AutoscalerDaemonHandle {
                 .expect("spawn autoscaler-spot-http thread")
         });
 
+        let function_thread =
+            function_loop_setup.map(|(api_client, queue_poller, shadow, interval, max_rounds)| {
+                let stop_flag = Arc::clone(&stop);
+                let metrics_ref = Arc::clone(&metrics);
+                let clock_ref = Arc::clone(&clock);
+                thread::Builder::new()
+                    .name("autoscaler-function-loop".to_owned())
+                    .spawn(move || {
+                        run_function_loop(
+                            api_client,
+                            queue_poller,
+                            shadow,
+                            interval,
+                            max_rounds,
+                            clock_ref,
+                            stop_flag,
+                            metrics_ref,
+                        )
+                    })
+                    .expect("spawn autoscaler-function-loop thread")
+            });
+
         let tick_thread = {
             let stop_flag = Arc::clone(&stop);
             let metrics_ref = Arc::clone(&metrics);
@@ -1051,6 +1229,7 @@ impl AutoscalerDaemonHandle {
             status_addr,
             spot_notice_addr,
             tick_thread: Some(tick_thread),
+            function_thread,
             status_thread,
             spot_notice_thread,
         })
@@ -1076,14 +1255,17 @@ impl AutoscalerDaemonHandle {
         self.stop.store(true, Ordering::Release);
     }
 
-    /// Wait for the main tick loop to finish (either via `--max-ticks`, `/v1/shutdown`,
-    /// `shutdown()`, or OS signal), then stop and join HTTP server threads and return the
-    /// final [`DaemonStatusSnapshot`].
+    /// Wait for the main tick loop and optional function loop to finish (either via
+    /// `--max-ticks`, `/v1/shutdown`, `shutdown()`, or OS signal), then stop and join HTTP
+    /// server threads and return the final [`DaemonStatusSnapshot`].
     pub fn join(mut self) -> Result<DaemonStatusSnapshot, AutoscalerError> {
         if let Some(handle) = self.tick_thread.take() {
             let _ = handle.join();
         }
-        // Once the main tick loop exits (e.g. --max-ticks reached), stop HTTP listeners too.
+        if let Some(handle) = self.function_thread.take() {
+            let _ = handle.join();
+        }
+        // Once the main loops exit (e.g. --max-ticks reached), stop HTTP listeners too.
         self.stop.store(true, Ordering::Release);
         self.join_http_threads();
         Ok(self.metrics.snapshot())
@@ -1105,7 +1287,68 @@ impl Drop for AutoscalerDaemonHandle {
         if let Some(handle) = self.tick_thread.take() {
             let _ = handle.join();
         }
+        if let Some(handle) = self.function_thread.take() {
+            let _ = handle.join();
+        }
         self.join_http_threads();
+    }
+}
+
+fn read_api_key_file(path: &Path) -> Result<String, AutoscalerError> {
+    let raw = fs::read_to_string(path).map_err(|err| {
+        AutoscalerError::InvalidInput(format!(
+            "cannot read --api-key-file `{}`: {err}",
+            path.display()
+        ))
+    })?;
+    let key = raw.trim();
+    if key.is_empty()
+        || key.contains(char::is_whitespace)
+        || key.bytes().any(|b| b < 0x20 || b == 0x7f)
+    {
+        return Err(AutoscalerError::InvalidInput(
+            "--api-key-file must hold one key without whitespace".to_owned(),
+        ));
+    }
+    Ok(key.to_owned())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_function_loop(
+    mut api_client: HttpFunctionApiClient,
+    mut queue_poller: QueueSignalPoller,
+    shadow: bool,
+    interval: Duration,
+    max_rounds: Option<u64>,
+    clock: Arc<dyn Clock>,
+    stop: Arc<AtomicBool>,
+    metrics: Arc<DaemonMetrics>,
+) {
+    let mut actuator = FunctionPoolActuator::new(shadow);
+    let mut round_count: u64 = 0;
+
+    while !stop.load(Ordering::Acquire) {
+        let now = Instant::now();
+        let now_unix_ms = clock.now_unix_ms();
+        let mut fleet = FleetSignals::new(now_unix_ms);
+        let _ = actuator.run_round(
+            &mut api_client,
+            &mut queue_poller,
+            now,
+            now_unix_ms,
+            &mut fleet,
+            || stop.load(Ordering::Acquire),
+        );
+        metrics.set_function_pools(actuator.status_snapshot());
+
+        round_count = round_count.saturating_add(1);
+        if let Some(limit) = max_rounds
+            && round_count >= limit
+        {
+            break;
+        }
+
+        sleep_interruptible(interval, &stop);
     }
 }
 
@@ -1716,4 +1959,162 @@ fn parse_auto_notice_payload(body: &str, now_ms: u64) -> Result<Vec<CloudEvent>,
         return parse_gcp_json_object(&doc, now_ms);
     }
     Err("unrecognized spot notice payload")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+
+    struct StallingStatusApi {
+        addr: SocketAddr,
+        status_calls: Arc<AtomicUsize>,
+        release_first: Arc<AtomicBool>,
+        stop: Arc<AtomicBool>,
+        handle: Option<JoinHandle<()>>,
+    }
+
+    impl StallingStatusApi {
+        fn start(pool_count: usize) -> (Self, mpsc::Receiver<()>) {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind stalling api");
+            let addr = listener.local_addr().unwrap();
+            let status_calls = Arc::new(AtomicUsize::new(0));
+            let release_first = Arc::new(AtomicBool::new(false));
+            let stop = Arc::new(AtomicBool::new(false));
+            let (first_status_tx, first_status_rx) = mpsc::channel();
+
+            let mut entries = Vec::with_capacity(pool_count);
+            for i in 0..pool_count {
+                let qid = 5_000 + i as u64;
+                entries.push(format!(
+                    r#"{{"name":"fn-{i}","tenant_id":1,"revision":1,"current":true,"spec_digest":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","queue_object_id":{qid},"shape_class":1,"cpu_millis":1000,"memory_mib":512,"tier":"spot","runtime":"rvisor","target_concurrency":1,"max_concurrency":2,"min_replicas":0,"max_replicas":4,"buffer_replicas":0,"scaleup_window_ms":0,"scaledown_window_ms":0,"stale_after_ms":30000,"created_at_unix_ms":1700000000000,"updated_at_unix_ms":1700000000000}}"#
+                ));
+            }
+            let list_body = format!("{{\"functions\":[{}]}}", entries.join(","));
+
+            let calls_c = Arc::clone(&status_calls);
+            let release_c = Arc::clone(&release_first);
+            let stop_c = Arc::clone(&stop);
+
+            let handle = thread::spawn(move || {
+                while let Ok((mut stream, _)) = listener.accept() {
+                    if stop_c.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+                    let Ok(req) = read_http_request(&mut stream) else {
+                        continue;
+                    };
+                    if req.method == "GET" && req.path == "/v1/internal/functions" {
+                        write_json_response(&mut stream, 200, "OK", &list_body);
+                    } else if req.method == "GET" && req.path.ends_with("/status") {
+                        let prev = calls_c.fetch_add(1, Ordering::AcqRel);
+                        if prev == 0 {
+                            let _ = first_status_tx.send(());
+                        }
+                        // Hold the connection open without writing. The first call ends when the
+                        // test releases it; any later call ends only at the client's timeout.
+                        let _ = stream.set_read_timeout(Some(Duration::from_millis(25)));
+                        let mut scratch = [0u8; 64];
+                        while !stop_c.load(Ordering::Acquire)
+                            && !(prev == 0 && release_c.load(Ordering::Acquire))
+                        {
+                            match stream.read(&mut scratch) {
+                                Ok(0) => break,
+                                Ok(_) => {}
+                                Err(err)
+                                    if matches!(
+                                        err.kind(),
+                                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                                    ) => {}
+                                Err(_) => break,
+                            }
+                        }
+                    } else {
+                        write_json_response(
+                            &mut stream,
+                            404,
+                            "Not Found",
+                            r#"{"error":"not_found"}"#,
+                        );
+                    }
+                }
+            });
+
+            (
+                Self {
+                    addr,
+                    status_calls,
+                    release_first,
+                    stop,
+                    handle: Some(handle),
+                },
+                first_status_rx,
+            )
+        }
+
+        fn status_calls(&self) -> usize {
+            self.status_calls.load(Ordering::Acquire)
+        }
+
+        fn release_first_status(&self) {
+            self.release_first.store(true, Ordering::Release);
+        }
+    }
+
+    impl Drop for StallingStatusApi {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Release);
+            let _ = TcpStream::connect_timeout(&self.addr, Duration::from_millis(200));
+            if let Some(h) = self.handle.take() {
+                let _ = h.join();
+            }
+        }
+    }
+
+    #[test]
+    fn daemon_shutdown_aborts_function_round_before_remaining_pools() {
+        let pool_count = 10;
+        let per_call_timeout = Duration::from_secs(2);
+        // The first status call is held until the stop flag is set and then released, so no
+        // timeout is involved when the round stops between pools. Without that check every
+        // remaining pool's call would run to `per_call_timeout`.
+        let shutdown_bound = per_call_timeout;
+
+        let (api, first_status_rx) = StallingStatusApi::start(pool_count);
+        let cfg = AutoscalerCliConfig {
+            driver: DriverKind::Static,
+            tick_interval_ms: 25,
+            reconcile_interval_ms: 100,
+            api_addr: Some(api.addr),
+            data_addr: Some("127.0.0.1:1".to_owned()),
+            function_interval_ms: 25,
+            ..AutoscalerCliConfig::default()
+        };
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let handle = AutoscalerDaemonHandle::start_inner(cfg, stop, Some(per_call_timeout))
+            .expect("start daemon with short function API timeout");
+
+        first_status_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("function loop did not issue initial status request");
+
+        let shutdown_started = Instant::now();
+        handle.shutdown();
+        api.release_first_status();
+        let _ = handle.join().expect("daemon join");
+        let elapsed = shutdown_started.elapsed();
+
+        assert!(
+            elapsed < shutdown_bound,
+            "shutdown took {elapsed:?}, expected < {shutdown_bound:?}"
+        );
+        assert_eq!(
+            api.status_calls(),
+            1,
+            "expected no further pool status calls after shutdown"
+        );
+    }
 }

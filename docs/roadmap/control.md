@@ -1,7 +1,7 @@
 # Control Swath Roadmap (`docs/roadmap/control.md`)
 
 **Swath crates:** `rvisor-protocol` (shared contract: `[contract]` PRs, merged by the orchestrator), `rvisor-infra-log`, `rvisor-infra-membership`, `rvisor-infra-scheduler`, `rvisor-infra-api`, `rvisor-infra-autoscaler`, `rvisor-infra-svid`, `rvisor-infra-ami`, `rvisor-worker`.
-**Refreshed at:** `origin/main` `83f82355` (2026-12-01). `docs/swaths/control.md` is the handbook other swaths read.
+**Refreshed at:** `origin/main` `6e20c24f` (2026-12-01). `docs/swaths/control.md` is the handbook other swaths read.
 
 ---
 
@@ -9,7 +9,9 @@
 
 Every pre-Phase-2 control PR (`#409`, `#657`, `#665`, `#683`, `#705`, `#729`), every Phase 2 control PR (`#687`, `#794`, `#400`, `#419`, `#402` control halves, `#522`, `#976`, `#1041` live-AWS fixes, `#1092`), AND every Phase 3A cross-swath integration PR (`#1129`, `#469` control items 1–2, `#1149`, `#1178`, `#1180`, `#1193`, `#1245`) has landed on `main`.
 
-### Completed & Merged on `main` (`83f82355`)
+### Completed & Merged on `main` up to `83f82355`
+
+What merged after that commit is listed under Phase 3B and in the table of work after the scrum, below.
 
 - **Protocol (`rvisor-protocol`, `[contract][control]`):**
   - `#848` (`b3065fb0`, Closes `#695`): `WardenControlMessage::ConsoleResize` forwarding through `rvisor-worker` to `rvisor-warden`.
@@ -84,26 +86,44 @@ Verified live AWS EC2 `CreateFleet`, `DescribeInstances`, `TerminateInstances`, 
 
 ---
 
-## Next Phase 3B Steps (Production Binary & SVID mTLS Mesh Wiring)
+## Phase 3B: production binaries and the SVID mTLS mesh
 
-Every Phase 2 library primitive and Phase 3A cross-swath integration is on `main`. Phase 3B wires the remaining Phase 2 library machinery into the runnable control-plane binaries so operators and end-to-end suites can run the full mTLS 1.3 mesh and fleet autoscaler directly via CLI flags:
+Phase 3B wires the library machinery into the runnable binaries. Done on `main`:
 
-1. **Shared `rvisor-infra-svid::pem` PEM-file SVID loader & SIGHUP hot-reload (`rvisor-infra-svid`):**
-   - Provide canonical `SvidPemPaths`, `LoadedSvidPem`, `load_svid_from_pem_files`, `PemSvidReloader`, and Unix `spawn_sighup_reloader` (using `signal-hook`) in `rvisor-infra-svid` with fail-closed key-to-leaf binding, SPIFFE URI/trust-domain validation, and atomic leaf + trust-bundle reload on `SIGHUP`.
-   - Eliminates duplicated PEM loaders across control-plane (and optionally storage/data) binaries.
-   - Verify: `cargo xtask test rvisor-infra-svid`.
-2. **`rvisor-infra-autoscaler` production daemon CLI (`rvisor-infra-autoscaler`):**
-   - Replace the minimal `src/main.rs` stub with a real runnable daemon CLI (`--driver static|aws-fleet|gcp|azure|burst`, `--region`, `--shadow`, `--tick-interval-ms`, `--reconcile-interval-ms`, `--spot-notice-listen`, `--status-listen`, `--addr-file`, `--max-ticks`) wiring `AutoscalerCore`, `CloudReconciler`, `SpotNoticeHub`, `ShadowPolicyRunner`, `AwsEc2FleetDriver`, `GcpSpotDriver`, `AzureSpotDriver`, `BurstingCloudRouter`, and `RegionBlackoutScaler`.
-   - Verify: `cargo xtask test rvisor-infra-autoscaler` (including black-box binary CLI tests over ephemeral ports).
-3. **`rvisor-infra-log` binary SVID mTLS 1.3 + SIGHUP hot rotation + multi-node Raft CLI (`rvisor-infra-log`):**
-   - Wire `--tls-cert`, `--tls-key`, `--tls-trust-bundle`, `--tls-trust-domain`, `--tls-region` + `SIGHUP` reload into `LogServer` (`LogServer::bind_with_mtls`), `LogClient::connect_with_mtls`, and multi-node Raft (`--raft-node-id`, `--raft-listen`, `--raft-peer` using `RaftPeerMtlsConfig`), matching the fleet-wide CLI flag convention used by `rvisor-infra-volume`, `rvisor-infra-registry`, and `rvisor-infra-data`.
-   - Verify: `cargo xtask test rvisor-infra-log`.
-4. **`rvisor-infra-scheduler` & `rvisor-worker` binary SVID mTLS 1.3 + SIGHUP rotation + live-upgrade CLI (`rvisor-infra-scheduler`, `rvisor-worker`):**
-   - Wire `--tls-*` + `SIGHUP` hot leaf rotation into `SchedulerServer` (`SchedulerMtlsListener` + remote `--log` `LogClient::connect_with_mtls`) and `rvisor-worker` (`WorkerMtlsConnector` + `WorkerMtlsListener`), plus `--upgrade-handover-sock` for side-by-side live worker upgrades.
-   - Verify: `cargo xtask test rvisor-infra-scheduler` and `cargo xtask test rvisor-worker` (including live binary mTLS `log <-> scheduler <-> worker` + `SIGHUP` rotation integration tests).
-5. **`rvisor-infra-api` internal SVID mTLS 1.3 CLI (`rvisor-infra-api`):**
-   - Wire `--tls-*` + `SIGHUP` hot leaf rotation into `rvisor-infra-api` (`ApiMtlsConnector` for log shards and worker terminate/snapshot/console RPCs), completing end-to-end SVID mTLS 1.3 across all four runnable control-plane binaries (`log`, `scheduler`, `api`, `worker`).
-   - Verify: `cargo xtask test rvisor-infra-api`.
+- **3B.1** `rvisor-infra-svid::pem` (`#1314`): `load_svid_from_pem_files`, `PemSvidReloader`, an atomic writer, Unix `spawn_sighup_reloader[_with_hook]`.
+- **3B.2** `rvisor-infra-autoscaler` daemon CLI (`#1318`): `--driver static|aws-fleet|gcp|azure|burst`, `--shadow`, status and spot-notice listeners, `--max-ticks`.
+- **3B.3, TLS half** (`#1327`, `#1328`): `rvisor-infra-membership` and `rvisor-infra-log` binaries take `--tls-cert`, `--tls-key`, `--tls-trust-bundle`, `--tls-trust-domain`, `--tls-region` (the log also accepts an optional `--tls-shard`), fail closed on a partial set of the five, and rotate on `SIGHUP`.
+- **`PemSvidReloader` hardening** (`#1493`, closes `#1414`): reloads are serialized, a reload happens only on change, one spawner serves `SIGHUP` and the interval, and a validation callback runs before either store is touched.
+
+Still to do, one pull request each:
+
+1. **`rvisor-infra-log` multi-node Raft flags** (`--raft-node-id`, `--raft-listen`, repeatable `--raft-peer`) over `BoundRaftNode::bind_with_mtls`, sharing the rotating SVID and trust-bundle stores with the RPC listener, with a black-box three-process leader-kill test. Verify: `cargo xtask test rvisor-infra-log`.
+2. **3B.4 scheduler**: `--tls-*` and `SIGHUP` into `SchedulerMtlsListener`, and `LogClient::connect_with_mtls` for a remote `--log`. Verify: `cargo xtask test rvisor-infra-scheduler`.
+3. **3B.4 worker**: `--tls-*` and `SIGHUP` into `WorkerMtlsConnector` and `WorkerMtlsListener`, plus `--upgrade-handover-sock`, with a live `log <-> scheduler <-> worker` rotation test. Verify: `cargo xtask test rvisor-worker`.
+4. **3B.5 API**: `--tls-*` and `SIGHUP` for `ApiMtlsConnector` to the log shards and the worker RPCs. These flags are the SVID mesh and must not reuse `--rpc-tls-*`, which is the public `RVRP` edge. Verify: `cargo xtask test rvisor-infra-api`.
+
+Until 3B.4 and 3B.5 land, a worker's `--listen` port is protected only by the `peer_auth` MAC.
+
+---
+
+## Work after the #1362 scrum
+
+The owner's standing rule for this period (root `AGENTS.md`, `#1430`): one current encoding per protocol and stored format, both ends updated together, no compatibility path without a named consumer.
+
+| Lane | What control owes | Where |
+|---|---|---|
+| Image build admission | Merged: `SpawnSource::ImageBuild` and a result blob on `ExitReport` (`#1405`); the result kept with the exit and exposed as a GC root in the shard log (`#1464`); scheduler admission and worker dispatch to `ImageBuildJobRunner` reporting storage's build receipt (`#1599`). Not started: wiring storage's step sandbox (`#1454`) so `RUN` steps run. Approved by the owner and not started: structured submission on `POST /v1/image-builds` and polling by job id. Project and environment checks on context and named cache follow `#1379`; transport and cache defaults follow the comparison storage and devex own | `#1366`, `#1477` |
+| Function pools | Merged: one queue per revision with rollback (`#1408`); replicas as `JobKind::Function` jobs with a scale route, pool status and `max_concurrency` (`#1505`); the autoscaler daemon posts decisions and retires drained revisions (`#1574`). Not started: cold admission (`POST /v1/functions/<name>/admissions`), Function definitions in the data service so they survive an API restart and are shared by two API processes (`#1555`), Server pools on the same pool record (`#1375`) | `#1384`, `#1369`, `#1555` |
+| Access | Organization, project, environment; "tenant" retired; grants per user, environment, resource and action; `environment_id` in the create record's reserved bytes; the rename series | `#1379` |
+| Dashboard reads | Merged: cursor and watermark paging of the job list (`#1442`). Not started: the range read pushed into the shard log (a page still reads every job), retention for exited jobs, group commit in the single-node log so reads do not wait on per-record sync (`#1588`), a CPU and memory series per job attempt in the worker (`#1543`), then project-scoped routes | `#1364`, `#1379`, `#1543`, `#1588` |
+| Network | Merged: `"wait": false` on the ingress wake, a long-poll on the directory version and hold settings (`#1530`). In progress: tunnels owned by a job (`#1478`). Not started: bounded read of the spec's `net_policy` section in the worker before NIC attach (after storage's `#1447`), mesh ids in the create record (`#1479`) | `#1374`, `#1375`, `#1378`, `#1478`, `#1479` |
+| Cross-host dataplane | Merged: one tunnel key per scheduler (`#1519`). Not started: `tunnel_addr` in `JoinRequest`; `GET /v1/internal/locations/<job_id>` | `#1421`, `#1557` |
+| Worker frame codec | One layout: remove the per-feature version constants, the version range and every branch on a negotiated version (about 400 uses in 13 crates) | `#1430`, `#1405` |
+| Live exec | Reviewed and approved by control at `7d2911b4` (replay guard, API and per-job slot caps, exec under `PROTOCOL_VERSION`). Control's follow-ups after it merges: one shared budget for long-held API requests, and the replay cache's share per job | `#1350` |
+| Usage metering | Proposal stage: attribution record, cumulative usage points from the worker with a local spool, attempt totals in the exit record, allocation intervals written by the log, and a benchmark with failure runs before any rollup code | `#1571` |
+| Vivid | Review the runtime byte when platform-x86 proposes it; worker dispatch for the new runtime | `#1381` |
+
+The flaky `placed_job_terminal::terminate_right_after_a_failing_create_ends_in_one_exit_record` (`#1409`) was fixed in `#1492`; control knows of no flaky test of its own at `6e20c24f`.
 
 ---
 
@@ -112,6 +132,6 @@ Every Phase 2 library primitive and Phase 3A cross-swath integration is on `main
 - **devex (`#794`, `#216`, `#1181`):** All `#794` wire schemas and API/worker/scheduler endpoints are on `main`; notified devex on `#1181` that `#1294` (`#1180`) landed `rvisor-worker --data-socket` / `--data-worker-socket`.
 - **network (`#12`, `#799`):** All control-side `#799` items are on `main`.
 - **platform (`#976`, `#1129`):** Both arm64 (`#1053`) and x86-64 (`#1186`) `Hello` bit-locks are closed on `main`.
-- **storage (`#161`, `#402`, `#469`):** `#402` complete; `#469` Items 1–2 (`PagerLifecycleHook` + `SO_PEERCRED`) landed in `#1188`; `#469` remains open waiting on storage/kernel to add the warden pager ring-socket CLI flag (Item 3).
+- **storage (`#161`, `#402`, `#469`, `#1378`):** `#402` complete; the cold-boot spec options carrier (`#1390`) is on `main`; `#469` Items 1–2 (`PagerLifecycleHook` + `SO_PEERCRED`) landed in `#1188`; `#469` remains open waiting on storage/kernel to add the warden pager ring-socket CLI flag (Item 3).
 - **gpu (`#331`, `#70`, `#1149`, `#1178`):** Step 11 (`#1198` + `#1251`) and Step 13 (`#1278`) are both closed on `main`.
 - **data (`#113`, `#1180`, `#1193`):** `#1193` (`#1216`) and both items of `#1180` (`#1225` Raft peer mTLS + `#1294` worker data-socket/namespace wiring) are closed on `main`.

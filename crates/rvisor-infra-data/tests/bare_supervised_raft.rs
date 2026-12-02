@@ -203,7 +203,7 @@ impl Drop for BareRaftStack {
         // Kill the worker's process group (exact tracked PID) and reap the worker child.
         if let Some(mut worker) = self.worker.take() {
             let _ = Command::new("kill")
-                .args(["-KILL", &format!("-{}", worker.id())])
+                .args(["-KILL", "--", &format!("-{}", worker.id())])
                 .stderr(Stdio::null())
                 .status();
             let _ = worker.kill();
@@ -330,6 +330,7 @@ impl BareRaftStack {
                 argv,
                 env: Vec::new(),
                 tty: false,
+                options: Default::default(),
             })
             .expect("put cold boot spec")
             .0

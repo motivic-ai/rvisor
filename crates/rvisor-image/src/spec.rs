@@ -20,7 +20,7 @@ use crate::registry::TargetPlatform;
 /// 4-byte payload magic identifying an [`ImageBuildSpec`] inside [`IndexKind::Spec`] (`"RVBS"`).
 ///
 /// Unambiguously distinguished from `rvisor_blob::ColdBootSpec` (which begins with
-/// `COLD_BOOT_SPEC_VERSION = 1u16` -> `[0x01, 0x00, ...]`).
+/// `COLD_BOOT_SPEC_VERSION = 3u16` -> `[0x03, 0x00, ...]`).
 pub const IMAGE_BUILD_SPEC_MAGIC: [u8; 4] = *b"RVBS";
 
 /// Current [`ImageBuildSpec`] binary payload format version.

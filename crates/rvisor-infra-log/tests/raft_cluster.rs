@@ -21,11 +21,13 @@ use rvisor_infra_log::raft::{
     NoopStateMachine, RaftConfig, RaftError, RaftNode, RaftRpc, ReplicatedLog, ReplicatedShardLog,
     ShardStateMachine, StateMachine, WalDurability, read_raft_frame, write_raft_frame,
 };
-use rvisor_infra_log::{ExitOutcome, JobState, SHARD_SM_VERSION_V1, SHARD_SM_VERSION_V2};
+use rvisor_infra_log::{
+    ExitOutcome, JobState, LiveJobRoot, SHARD_SM_VERSION_V1, SHARD_SM_VERSION_V2,
+};
 use rvisor_protocol::{
-    AffinityHint, Attempt, BlobClass, BlobTag, CreateFlags, CreateMode, ExitReason, ExitRecord,
-    HashAlgorithm, JobCreateRequest, JobId, JobKind, JobTier, LeaderTerm, PlacementEpoch,
-    PlacementRecord, PreemptionOutcome, RECORD_VERSION, RequestId, ShardId,
+    AffinityHint, Attempt, BlobClass, BlobId, BlobTag, CreateFlags, CreateMode, ExitReason,
+    ExitRecord, HashAlgorithm, JobCreateRequest, JobId, JobKind, JobTier, LeaderTerm,
+    PlacementEpoch, PlacementRecord, PreemptionOutcome, RECORD_VERSION, RequestId, ShardId,
 };
 
 // --- Isolation helpers ---
@@ -1941,5 +1943,416 @@ fn homogeneous_v2_raft_shard_auto_discovers_capabilities_and_survives_leader_fai
 
     for (_, n) in nodes {
         n.shutdown();
+    }
+}
+
+#[test]
+fn cluster_append_exit_with_result_replicates_to_followers_and_rejects_stale() {
+    let cluster = ShardCluster::start_3node("exit-result", 2, WalDurability::Fdatasync);
+    let leader = cluster
+        .wait_for_leader(Duration::from_secs(5), None)
+        .expect("leader");
+    let now_ms = now_unix_ms();
+    let tag = BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index);
+    let r_stale = BlobId::new(tag, [0xA1; 32]);
+    let r_cur = BlobId::new(tag, [0xA2; 32]);
+
+    let mut req = make_request(2, 1, now_ms + 120_000, 0xAB);
+    req.kind = JobKind::ImageBuild;
+    let res = leader.append_creates(now_ms, vec![req]).expect("create");
+    assert_eq!(res.created_count, 1);
+    let job_id = JobId::new(2, 1);
+
+    leader
+        .append_placement(PlacementRecord::assigned(
+            job_id,
+            101,
+            Attempt(2),
+            PlacementEpoch(2),
+            1,
+            100,
+        ))
+        .expect("place");
+
+    // Stale exit with result is rejected and leaves no result.
+    let stale_exit = ExitRecord {
+        record_version: RECORD_VERSION,
+        job_id,
+        reason: ExitReason::Exited,
+        worker_id: 100,
+        epoch: PlacementEpoch(1),
+        attempt: Attempt(1),
+        exit_code: 0,
+        exited_at_unix_ms: now_ms + 5,
+    };
+    assert!(
+        leader
+            .append_exit_with_result(stale_exit, Some(r_stale))
+            .is_err()
+    );
+    assert_eq!(leader.read_job(job_id).unwrap().unwrap().result, None);
+
+    // Current placement exit replicates its result to all followers.
+    let cur_exit = ExitRecord {
+        worker_id: 101,
+        epoch: PlacementEpoch(2),
+        attempt: Attempt(2),
+        exited_at_unix_ms: now_ms + 10,
+        ..stale_exit
+    };
+    assert!(matches!(
+        leader
+            .append_exit_with_result(cur_exit, Some(r_cur))
+            .expect("exit with result"),
+        ExitOutcome::Recorded { .. }
+    ));
+
+    let target_idx = leader.commit_index();
+    cluster.wait_all_applied(&[1, 2, 3], target_idx, Duration::from_secs(5));
+
+    let expected_root = LiveJobRoot {
+        job_id,
+        manifest_blob: None,
+        spec_blob: None,
+        result_blob: Some(r_cur),
+    };
+    for id in [1u64, 2, 3] {
+        let sm = cluster.nodes[&id].snapshot_state().expect("node snapshot");
+        let entry = sm.job(job_id).expect("job replicated");
+        assert_eq!(entry.state, JobState::Exited);
+        assert_eq!(entry.result, Some(r_cur));
+        assert_eq!(sm.live_job_roots(), vec![expected_root]);
+    }
+}
+
+#[test]
+fn cluster_sandbox_moved_exit_with_manifest_replicates_to_followers_and_deduplicates_repeats() {
+    let cluster = ShardCluster::start_3node("stop-manifest-exit", 4, WalDurability::Fdatasync);
+    let leader = cluster
+        .wait_for_leader(Duration::from_secs(5), None)
+        .expect("leader");
+    let now_ms = now_unix_ms();
+    let tag = BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index);
+    let m1 = [0xB1; 32];
+    let m2 = BlobId::new(tag, [0xB2; 32]);
+    let m3 = BlobId::new(tag, [0xB3; 32]);
+    let m_stale = BlobId::new(tag, [0xB4; 32]);
+    let m_late = [0xB5; 32];
+
+    let req = make_request(4, 1, now_ms + 120_000, 0xAC);
+    let tenant_id = req.tenant_id;
+    let res = leader.append_creates(now_ms, vec![req]).expect("create");
+    assert_eq!(res.created_count, 1);
+    let job_id = JobId::new(4, 1);
+
+    leader
+        .append_placement(PlacementRecord::assigned(
+            job_id,
+            101,
+            Attempt(1),
+            PlacementEpoch(1),
+            1,
+            100,
+        ))
+        .expect("place epoch 1");
+    leader
+        .append_placement(PlacementRecord::assigned(
+            job_id,
+            101,
+            Attempt(2),
+            PlacementEpoch(2),
+            1,
+            100,
+        ))
+        .expect("place epoch 2");
+
+    // Earlier live snapshot M1 recorded by API.
+    leader
+        .record_manifest_owner(job_id, m1)
+        .expect("record live snapshot m1");
+
+    // Stale epoch-1 Moved exit carrying a manifest is refused and does not record m_stale.
+    let stale_exit = ExitRecord {
+        record_version: RECORD_VERSION,
+        job_id,
+        reason: ExitReason::Moved,
+        worker_id: 101,
+        epoch: PlacementEpoch(1),
+        attempt: Attempt(1),
+        exit_code: 0,
+        exited_at_unix_ms: now_ms + 4,
+    };
+    assert!(
+        leader
+            .append_exit_with_result(stale_exit, Some(m_stale))
+            .is_err()
+    );
+
+    // Non-Moved exit with non-zero result on sandbox is refused.
+    let bad_exit = ExitRecord {
+        record_version: RECORD_VERSION,
+        job_id,
+        reason: ExitReason::Exited,
+        worker_id: 101,
+        epoch: PlacementEpoch(2),
+        attempt: Attempt(2),
+        exit_code: 0,
+        exited_at_unix_ms: now_ms + 5,
+    };
+    assert!(leader.append_exit_with_result(bad_exit, Some(m2)).is_err());
+
+    // Moved exit with stop manifest M2 atomically sets owner, last_snapshot, and exit.
+    let stop_exit = ExitRecord {
+        reason: ExitReason::Moved,
+        exited_at_unix_ms: now_ms + 10,
+        ..bad_exit
+    };
+    assert!(matches!(
+        leader
+            .append_exit_with_result(stop_exit, Some(m2))
+            .expect("stop exit with manifest"),
+        ExitOutcome::Recorded { .. }
+    ));
+
+    // Repeats (same manifest or different manifest) deduplicate and leave state unchanged.
+    assert!(matches!(
+        leader
+            .append_exit_with_result(stop_exit, Some(m2))
+            .expect("duplicate stop exit with same manifest"),
+        ExitOutcome::Deduplicated { .. }
+    ));
+    assert!(matches!(
+        leader
+            .append_exit_with_result(stop_exit, Some(m3))
+            .expect("duplicate stop exit with different manifest"),
+        ExitOutcome::Deduplicated { .. }
+    ));
+
+    // A late live-snapshot owner record after exit records ownership without moving last_snapshot.
+    leader
+        .record_manifest_owner(job_id, m_late)
+        .expect("late record_manifest_owner after exit");
+
+    let target_idx = leader.commit_index();
+    cluster.wait_all_applied(&[1, 2, 3], target_idx, Duration::from_secs(5));
+
+    for id in [1u64, 2, 3] {
+        let sm = cluster.nodes[&id].snapshot_state().expect("node snapshot");
+        let entry = sm.job(job_id).expect("job replicated");
+        assert_eq!(entry.state, JobState::Exited);
+        assert_eq!(entry.last_exit, Some(stop_exit));
+        assert_eq!(entry.last_snapshot, Some(m2.digest));
+        assert_eq!(entry.last_snapshot_incarnation, 1);
+        assert_eq!(entry.result, None);
+        assert!(sm.manifest_owned(tenant_id, &m1));
+        assert!(sm.manifest_owned(tenant_id, &m2.digest));
+        assert!(sm.manifest_owned(tenant_id, &m_late));
+        assert!(!sm.manifest_owned(tenant_id, &m3.digest));
+        assert!(!sm.manifest_owned(tenant_id, &m_stale.digest));
+        assert!(
+            sm.live_job_roots().iter().any(|r| r.job_id == job_id
+                && r.manifest_blob == Some(m2)
+                && r.result_blob.is_none()),
+            "node {id} must pin stop manifest M2 as manifest_blob"
+        );
+        assert!(
+            !sm.live_job_roots()
+                .iter()
+                .any(|r| r.manifest_blob == Some(m3) || r.result_blob == Some(m3)),
+            "node {id} must not pin repeat manifest M3"
+        );
+    }
+}
+
+#[test]
+fn cluster_last_snapshot_incarnation_replicates_to_followers_and_survives_snapshot() {
+    let cluster = ShardCluster::start_3node("snap-incarnation", 3, WalDurability::Fdatasync);
+    let leader = cluster
+        .wait_for_leader(Duration::from_secs(5), None)
+        .expect("leader");
+    let now_ms = now_unix_ms();
+    let m1 = [0xC1; 32];
+    let m2 = [0xC2; 32];
+
+    // Incarnation 1: create, place, record m1, stop.
+    let res = leader
+        .append_creates(now_ms, vec![make_request(3, 1, now_ms + 120_000, 0xAC)])
+        .expect("create");
+    assert_eq!(res.created_count, 1);
+    let job_id = JobId::new(3, 1);
+
+    leader
+        .append_placement(PlacementRecord::assigned(
+            job_id,
+            101,
+            Attempt(1),
+            PlacementEpoch(1),
+            1,
+            100,
+        ))
+        .expect("place inc 1");
+    leader.record_manifest_owner(job_id, m1).expect("record m1");
+    leader
+        .append_exit(ExitRecord {
+            record_version: RECORD_VERSION,
+            job_id,
+            reason: ExitReason::Moved,
+            worker_id: 101,
+            epoch: PlacementEpoch(1),
+            attempt: Attempt(1),
+            exit_code: 0,
+            exited_at_unix_ms: now_ms + 10,
+        })
+        .expect("stop inc 1");
+
+    // Resume into incarnation 2: last_snapshot stays m1 with tag 1 < incarnation 2.
+    let mut resume_req = make_request(3, 2, now_ms + 120_000, 0xAD);
+    resume_req.flags = rvisor_protocol::CreateFlags::new(
+        rvisor_protocol::CreateMode::Resume,
+        rvisor_protocol::JobTier::OnDemand,
+        rvisor_protocol::PreemptionOutcome::Move,
+        false,
+    );
+    resume_req.job_id = job_id;
+    resume_req.manifest_digest = m1;
+    let res2 = leader
+        .append_creates(now_ms + 20, vec![resume_req])
+        .expect("resume");
+    assert_eq!(res2.created_count, 1);
+
+    let idx_resumed = leader.commit_index();
+    cluster.wait_all_applied(&[1, 2, 3], idx_resumed, Duration::from_secs(5));
+    for id in [1u64, 2, 3] {
+        let sm = cluster.nodes[&id].snapshot_state().expect("node snapshot");
+        let entry = sm.job(job_id).expect("job replicated");
+        assert_eq!(
+            (
+                entry.incarnation,
+                entry.last_snapshot,
+                entry.last_snapshot_incarnation
+            ),
+            (2, Some(m1), 1),
+            "node {id} after resume"
+        );
+    }
+
+    // Incarnation 2: place, record m2 -> tag becomes 2; compact and verify followers + snapshot restore.
+    leader
+        .append_placement(PlacementRecord::assigned(
+            job_id,
+            101,
+            Attempt(1),
+            PlacementEpoch(2),
+            1,
+            100,
+        ))
+        .expect("place inc 2");
+    leader.record_manifest_owner(job_id, m2).expect("record m2");
+    leader.compact(now_ms + 30).expect("compact");
+
+    let idx_snap2 = leader.commit_index();
+    cluster.wait_all_applied(&[1, 2, 3], idx_snap2, Duration::from_secs(5));
+    for id in [1u64, 2, 3] {
+        let sm = cluster.nodes[&id].snapshot_state().expect("node snapshot");
+        let entry = sm.job(job_id).expect("job replicated");
+        assert_eq!(
+            (
+                entry.incarnation,
+                entry.last_snapshot,
+                entry.last_snapshot_incarnation
+            ),
+            (2, Some(m2), 2),
+            "node {id} after inc 2 snapshot"
+        );
+    }
+}
+
+#[test]
+fn cluster_repeat_exit_with_unusable_result_deduplicates_without_state_change() {
+    let cluster = ShardCluster::start_3node("repeat-exit-unusable", 5, WalDurability::Fdatasync);
+    let leader = cluster
+        .wait_for_leader(Duration::from_secs(5), None)
+        .expect("leader");
+    let now_ms = now_unix_ms();
+
+    let mut req = make_request(5, 1, now_ms + 120_000, 0xD1);
+    req.kind = JobKind::ImageBuild;
+    let res = leader.append_creates(now_ms, vec![req]).expect("create");
+    assert_eq!(res.created_count, 1);
+    let job_id = JobId::new(5, 1);
+
+    leader
+        .append_placement(PlacementRecord::assigned(
+            job_id,
+            101,
+            Attempt(1),
+            PlacementEpoch(1),
+            1,
+            100,
+        ))
+        .expect("place");
+
+    let killed = ExitRecord {
+        record_version: RECORD_VERSION,
+        job_id,
+        reason: ExitReason::Killed,
+        worker_id: 101,
+        epoch: PlacementEpoch(1),
+        attempt: Attempt(1),
+        exit_code: -9,
+        exited_at_unix_ms: now_ms + 10,
+    };
+    assert!(matches!(
+        leader
+            .append_exit_with_result(killed, None)
+            .expect("record killed"),
+        ExitOutcome::Recorded { .. }
+    ));
+
+    let idx_after_killed = leader.commit_index();
+    cluster.wait_all_applied(&[1, 2, 3], idx_after_killed, Duration::from_secs(5));
+    let log_index_before = leader.snapshot_state().expect("snap").log_index();
+
+    let wrong_class = BlobId::new(
+        BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Data),
+        [0xD2; 32],
+    );
+    let zero_digest = BlobId::new(
+        BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
+        [0u8; 32],
+    );
+
+    for (label, bad_result) in [("wrong class", wrong_class), ("zero digest", zero_digest)] {
+        let repeat = ExitRecord {
+            reason: ExitReason::Exited,
+            exit_code: 0,
+            exited_at_unix_ms: now_ms + 20,
+            ..killed
+        };
+        assert_eq!(
+            leader
+                .append_exit_with_result(repeat, Some(bad_result))
+                .unwrap_or_else(|e| panic!("raft repeat with {label} must deduplicate: {e:?}")),
+            ExitOutcome::Deduplicated {
+                record: killed,
+                exit_count: 1,
+            },
+            "raft repeat with {label}"
+        );
+    }
+
+    let target_idx = leader.commit_index();
+    cluster.wait_all_applied(&[1, 2, 3], target_idx, Duration::from_secs(5));
+    for id in [1u64, 2, 3] {
+        let sm = cluster.nodes[&id].snapshot_state().expect("node snapshot");
+        assert_eq!(
+            sm.log_index(),
+            log_index_before,
+            "node {id}: deduplicated repeats must not advance shard log_index"
+        );
+        let entry = sm.job(job_id).expect("job replicated");
+        assert_eq!(entry.state, JobState::Exited);
+        assert_eq!(entry.last_exit, Some(killed));
+        assert_eq!(entry.result, None);
     }
 }

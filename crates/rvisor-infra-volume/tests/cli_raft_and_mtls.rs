@@ -16,8 +16,9 @@ use std::time::{Duration, Instant};
 use rustls_pki_types::ServerName;
 use rvisor_blob::{BlobSlice, BlobStore, LocalDirStore};
 use rvisor_infra_log::raft::{
-    BoundRaftNode, ClusterConfig, DEFAULT_RAFT_TLS_SERVER_NAME, NodeId, RaftConfig, RaftNode,
-    ReplicatedLog, WalDurability,
+    BoundRaftNode, ClusterConfig, DEFAULT_RAFT_TLS_SERVER_NAME, EntryKind, HardState,
+    LogEntry as RaftLogEntry, NodeId, PersistRequest, RaftConfig, RaftNode, RaftWal, ReplicatedLog,
+    WalDurability,
 };
 use rvisor_infra_svid::{
     DEFAULT_INTERMEDIATE_TTL_SECS, DEFAULT_LEAF_TTL_SECS, DEFAULT_ROOT_TTL_SECS, LeafSvid,
@@ -408,18 +409,27 @@ fn raft_peer_mtls_cluster_compaction_install_snapshot_failover_and_rogue_rejecti
             config: VolumeConfig::default(),
         },
     ] {
-        let err = svcs[&follower_a_id]
-            .execute(VolumeRequestEnvelope {
+        let hint_deadline = Instant::now() + ELECTION_TIMEOUT;
+        loop {
+            match svcs[&follower_a_id].execute(VolumeRequestEnvelope {
                 session_id: 0,
                 seq: 1,
-                request: req,
-            })
-            .unwrap_err();
-        match err {
-            VolumeError::NotLeader { leader_hint, .. } => {
-                assert_eq!(leader_hint.as_deref(), Some(want_hint.as_str()));
+                request: req.clone(),
+            }) {
+                Err(VolumeError::NotLeader {
+                    leader_hint: Some(hint),
+                    ..
+                }) => {
+                    assert_eq!(hint, want_hint);
+                    break;
+                }
+                Err(VolumeError::NotLeader {
+                    leader_hint: None, ..
+                }) if Instant::now() < hint_deadline => {
+                    thread::sleep(Duration::from_millis(25));
+                }
+                other => panic!("expected NotLeader with hint {want_hint}, got {other:?}"),
             }
-            other => panic!("expected NotLeader with hint {want_hint}, got {other:?}"),
         }
     }
 
@@ -438,7 +448,7 @@ fn raft_peer_mtls_cluster_compaction_install_snapshot_failover_and_rogue_rejecti
         .create_volume(vol_id, VolumeConfig::default())
         .unwrap();
     let (sess, _, _) = svcs[&leader1_id]
-        .open_session(vol_id, job(1), PlacementEpoch(1), vec![])
+        .open_session(vol_id, 0, job(1), PlacementEpoch(1), vec![])
         .unwrap();
 
     // Stop Follower B, write 6 files, and compact the Raft log on Leader 1 so Follower B
@@ -799,8 +809,10 @@ fn cli_three_node_raft_cluster_compaction_leader_failover_and_restart() {
             seq: 2,
             request: VolumeRequest::OpenSession {
                 volume_id: vol_id,
+                tenant_id: 0,
                 job_id: job(10),
                 placement_epoch: PlacementEpoch(1),
+                client_instance: 0,
                 held_leases: vec![],
             },
         },
@@ -1170,8 +1182,10 @@ fn cli_three_node_raft_cluster_with_end_to_end_svid_mtls() {
             seq: 2,
             request: VolumeRequest::OpenSession {
                 volume_id: vol_id,
+                tenant_id: 0,
                 job_id: job(88),
                 placement_epoch: PlacementEpoch(1),
+                client_instance: 0,
                 held_leases: vec![],
             },
         },
@@ -1599,5 +1613,543 @@ fn cli_mtls_live_pem_hot_reload_survives_bad_write_and_full_root_rotation() {
     assert!(
         g1_rejected.is_err(),
         "retired G1 client must be rejected after G2 trust-bundle hot-reload"
+    );
+}
+
+#[cfg(unix)]
+fn atomic_write_file(path: &Path, content: &str) {
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_extension(format!("tmp-{}-{seq}", std::process::id()));
+    fs::write(&tmp, content).expect("write temp pem file");
+    fs::rename(&tmp, path).expect("atomic rename pem file");
+}
+
+#[cfg(unix)]
+fn write_leaf_pem_files_atomic(
+    cert_path: &Path,
+    key_path: &Path,
+    bundle_path: &Path,
+    leaf: &LeafSvid,
+    authority: &TwoLoopAuthority,
+) {
+    let mut cert_pem = String::new();
+    for cert in &leaf.cert_chain_der {
+        cert_pem.push_str(&encode_pem("CERTIFICATE", cert.as_ref()));
+    }
+    atomic_write_file(cert_path, &cert_pem);
+    atomic_write_file(
+        key_path,
+        &encode_pem("PRIVATE KEY", &leaf.private_key_pkcs8_der),
+    );
+    let mut bundle_pem = String::new();
+    let bundle = authority.trust_bundle_store().current();
+    for anchor in bundle.anchors() {
+        bundle_pem.push_str(&encode_pem("CERTIFICATE", &anchor.raw_der));
+    }
+    atomic_write_file(bundle_path, &bundle_pem);
+}
+
+#[cfg(unix)]
+fn send_sighup(child: &Child) {
+    let status = Command::new("kill")
+        .args(["-HUP", &child.id().to_string()])
+        .status()
+        .expect("invoke kill -HUP");
+    assert!(status.success(), "kill -HUP failed: {status}");
+}
+
+#[cfg(unix)]
+fn wait_stderr_occurrences(stderr_path: &Path, needle: &str, min_count: usize, timeout: Duration) {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let content = fs::read_to_string(stderr_path).unwrap_or_default();
+        if content.matches(needle).count() >= min_count {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for {min_count} occurrence(s) of {needle:?} in {}; stderr:\n{content}",
+            stderr_path.display()
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn cli_three_node_mtls_raft_sighup_rotation_and_fail_safe() {
+    let dir = TempDir::new("cli-3node-sighup");
+    let blob_dir = dir.path().join("blobs");
+    fs::create_dir_all(&blob_dir).unwrap();
+    let bin = env!("CARGO_BIN_EXE_rvisor-infra-volume");
+    let now = now_unix_secs();
+    let mut authority = new_authority(now);
+
+    let cluster_name = "vol-sighup";
+    let node_svids: Vec<SvidId> = (1..=3)
+        .map(|i| {
+            SvidId::from_role(
+                TRUST_DOMAIN,
+                &SvidRole::log(REGION, cluster_name, format!("node-{i}")),
+            )
+            .unwrap()
+        })
+        .collect();
+    let worker_id = SvidId::from_role(TRUST_DOMAIN, &SvidRole::worker(REGION, "w-sighup")).unwrap();
+    let wrong_id =
+        SvidId::from_role(TRUST_DOMAIN, &SvidRole::log(REGION, "vol-other", "node-99")).unwrap();
+
+    // Generation 1 PEM files for all 3 Raft nodes.
+    let mut pem_triples: Vec<(PathBuf, PathBuf, PathBuf)> = Vec::with_capacity(3);
+    for (idx, svid) in node_svids.iter().enumerate() {
+        let leaf = authority
+            .issue_leaf(svid, now, DEFAULT_LEAF_TTL_SECS)
+            .unwrap();
+        pem_triples.push(write_leaf_pem_files(
+            dir.path(),
+            &format!("node-{}", idx + 1),
+            &leaf,
+            &authority,
+        ));
+    }
+
+    let worker_leaf_g1 = authority
+        .issue_leaf(&worker_id, now, DEFAULT_LEAF_TTL_SECS)
+        .unwrap();
+    let g1_bundle = authority.trust_bundle_store().current();
+    let g1_cluster_tls = build_mtls_client_config(
+        Arc::new(RotatingSvidStore::new(&worker_leaf_g1).unwrap()),
+        TrustBundleStore::new((*g1_bundle).clone()),
+        PeerPolicy::roles_in_region(TRUST_DOMAIN, REGION, [SvidRoleKind::Log]),
+    )
+    .unwrap();
+
+    let raft_files: Vec<PathBuf> = (1..=3)
+        .map(|i| dir.path().join(format!("raft-{i}.addr")))
+        .collect();
+    let client_files: Vec<PathBuf> = (1..=3)
+        .map(|i| dir.path().join(format!("client-{i}.addr")))
+        .collect();
+    let state_dirs: Vec<PathBuf> = (1..=3)
+        .map(|i| dir.path().join(format!("state-{i}")))
+        .collect();
+    let stderr_files: Vec<PathBuf> = (1..=3)
+        .map(|i| dir.path().join(format!("node-{i}.stderr")))
+        .collect();
+
+    // Spawn 3-node mTLS Raft cluster with `--tls-reload-interval-ms 0` (polling disabled!).
+    let mut procs: Vec<ChildGuard> = (0..3)
+        .map(|idx| {
+            let id = (idx + 1) as u64;
+            let (ref cert_p, ref key_p, ref bundle_p) = pem_triples[idx];
+            let stderr_file = fs::File::create(&stderr_files[idx]).expect("create stderr file");
+            let mut cmd = Command::new(bin);
+            cmd.arg("--blob-dir")
+                .arg(&blob_dir)
+                .arg("--state-dir")
+                .arg(&state_dirs[idx])
+                .arg("--listen")
+                .arg("127.0.0.1:0")
+                .arg("--addr-file")
+                .arg(&client_files[idx])
+                .arg("--node-id")
+                .arg(id.to_string())
+                .arg("--raft-listen")
+                .arg("127.0.0.1:0")
+                .arg("--raft-addr-file")
+                .arg(&raft_files[idx])
+                .arg("--durability")
+                .arg("buffered")
+                .arg("--tls-cert")
+                .arg(cert_p)
+                .arg("--tls-key")
+                .arg(key_p)
+                .arg("--tls-trust-bundle")
+                .arg(bundle_p)
+                .arg("--tls-trust-domain")
+                .arg(TRUST_DOMAIN)
+                .arg("--tls-region")
+                .arg(REGION)
+                .arg("--tls-cluster")
+                .arg(cluster_name)
+                .arg("--tls-reload-interval-ms")
+                .arg("0")
+                .stdout(Stdio::null())
+                .stderr(Stdio::from(stderr_file));
+            for other in 0..3 {
+                if other == idx {
+                    continue;
+                }
+                cmd.arg("--raft-peer").arg(format!(
+                    "{}=@{}=@{}",
+                    other + 1,
+                    raft_files[other].display(),
+                    client_files[other].display()
+                ));
+            }
+            ChildGuard::new(cmd.spawn().expect("spawn mTLS rvisor-infra-volume node"))
+        })
+        .collect();
+
+    for p in &raft_files {
+        let _ = wait_addr_file(p, ELECTION_TIMEOUT);
+    }
+    let client_addrs: Vec<SocketAddr> = client_files
+        .iter()
+        .map(|p| wait_addr_file(p, ELECTION_TIMEOUT))
+        .collect();
+    let sni = ServerName::try_from(DEFAULT_RAFT_TLS_SERVER_NAME).unwrap();
+
+    // 1. Verify G1 works across Raft quorum and exact leader SPIFFE identity.
+    let (leader_addr, resp) = call_any_leader(
+        &client_addrs,
+        Some((&sni, &g1_cluster_tls)),
+        VolumeRequestEnvelope {
+            session_id: 0,
+            seq: 1,
+            request: VolumeRequest::CreateVolume {
+                volume_id: 801,
+                config: VolumeConfig::default(),
+            },
+        },
+        ELECTION_TIMEOUT,
+    );
+    assert!(matches!(
+        resp,
+        VolumeResponse::VolumeCreated { volume_id: 801, .. }
+    ));
+    let leader_idx = client_addrs
+        .iter()
+        .position(|&a| a == leader_addr)
+        .expect("leader in client_addrs");
+
+    let g1_exact_leader_tls = build_mtls_client_config(
+        Arc::new(RotatingSvidStore::new(&worker_leaf_g1).unwrap()),
+        TrustBundleStore::new((*g1_bundle).clone()),
+        PeerPolicy::exact(node_svids[leader_idx].clone()),
+    )
+    .unwrap();
+    let mut c_g1 = VolumeClient::connect_tcp_tls_timeout(
+        leader_addr,
+        IO_TIMEOUT,
+        sni.clone(),
+        Arc::clone(&g1_exact_leader_tls),
+    )
+    .expect("G1 exact-policy connect to leader");
+    assert!(matches!(
+        c_g1.call(0, 2, VolumeRequest::GetVolumeInfo { volume_id: 801 })
+            .expect("G1 GetVolumeInfo"),
+        VolumeResponse::VolumeInfo { volume_id: 801, .. }
+    ));
+    drop(c_g1);
+
+    // 2. Full Loop 1 Root CA rotation + Loop 2 leaf renewal + G1 retirement on all 3 nodes.
+    authority
+        .rotate_root(now, DEFAULT_ROOT_TTL_SECS, DEFAULT_INTERMEDIATE_TTL_SECS)
+        .unwrap();
+    let mut g2_node_leaves = Vec::with_capacity(3);
+    for svid in &node_svids {
+        g2_node_leaves.push(
+            authority
+                .issue_leaf(svid, now, DEFAULT_LEAF_TTL_SECS)
+                .unwrap(),
+        );
+    }
+    let worker_leaf_g2 = authority
+        .issue_leaf(&worker_id, now, DEFAULT_LEAF_TTL_SECS)
+        .unwrap();
+    authority.retire_previous_root();
+
+    let g2_bundle = authority.trust_bundle_store().current();
+    assert_eq!(g2_bundle.anchors().len(), 1, "only G2 root remains");
+
+    for idx in 0..3 {
+        let (ref cert_p, ref key_p, ref bundle_p) = pem_triples[idx];
+        write_leaf_pem_files_atomic(cert_p, key_p, bundle_p, &g2_node_leaves[idx], &authority);
+    }
+
+    // Send SIGHUP to all 3 nodes and wait for every node to log successful reload.
+    for guard in &procs {
+        send_sighup(guard.0.as_ref().expect("running node"));
+    }
+    for stderr_path in &stderr_files {
+        wait_stderr_occurrences(
+            stderr_path,
+            "reloaded SVID PEM on SIGHUP",
+            1,
+            Duration::from_secs(5),
+        );
+    }
+    for (idx, guard) in procs.iter_mut().enumerate() {
+        assert!(
+            guard
+                .0
+                .as_mut()
+                .expect("child")
+                .try_wait()
+                .expect("try_wait")
+                .is_none(),
+            "node {} must stay alive after SIGHUP",
+            idx + 1
+        );
+    }
+
+    // Verify G2 works on both RVVM (PeerPolicy::exact) and Raft peer links (committed write).
+    let g2_cluster_tls = build_mtls_client_config(
+        Arc::new(RotatingSvidStore::new(&worker_leaf_g2).unwrap()),
+        TrustBundleStore::new((*g2_bundle).clone()),
+        PeerPolicy::roles_in_region(TRUST_DOMAIN, REGION, [SvidRoleKind::Log]),
+    )
+    .unwrap();
+    let (g2_leader_addr, resp2) = call_any_leader(
+        &client_addrs,
+        Some((&sni, &g2_cluster_tls)),
+        VolumeRequestEnvelope {
+            session_id: 0,
+            seq: 3,
+            request: VolumeRequest::CreateVolume {
+                volume_id: 802,
+                config: VolumeConfig::default(),
+            },
+        },
+        ELECTION_TIMEOUT,
+    );
+    assert!(matches!(
+        resp2,
+        VolumeResponse::VolumeCreated { volume_id: 802, .. }
+    ));
+    let g2_leader_idx = client_addrs
+        .iter()
+        .position(|&a| a == g2_leader_addr)
+        .expect("g2 leader in client_addrs");
+
+    let g2_exact_leader_tls = build_mtls_client_config(
+        Arc::new(RotatingSvidStore::new(&worker_leaf_g2).unwrap()),
+        TrustBundleStore::new((*g2_bundle).clone()),
+        PeerPolicy::exact(node_svids[g2_leader_idx].clone()),
+    )
+    .unwrap();
+    let mut c_g2 = VolumeClient::connect_tcp_tls_timeout(
+        g2_leader_addr,
+        IO_TIMEOUT,
+        sni.clone(),
+        Arc::clone(&g2_exact_leader_tls),
+    )
+    .expect("G2 exact-policy connect to leader");
+    assert!(matches!(
+        c_g2.call(
+            0,
+            4,
+            VolumeRequest::CreateVolume {
+                volume_id: 803,
+                config: VolumeConfig::default(),
+            },
+        )
+        .expect("G2 committed CreateVolume"),
+        VolumeResponse::VolumeCreated { volume_id: 803, .. }
+    ));
+    drop(c_g2);
+
+    // Retired G1 client must now be rejected.
+    assert!(
+        VolumeClient::connect_tcp_tls_timeout(
+            g2_leader_addr,
+            Duration::from_secs(2),
+            sni.clone(),
+            g1_exact_leader_tls,
+        )
+        .is_err(),
+        "retired G1 client must be rejected after SIGHUP rotation to G2"
+    );
+
+    // 3. Corrupt PEM on leader + SIGHUP -> stays alive, logs failure, keeps serving G2.
+    let (ref l_cert, ref l_key, ref l_bundle) = pem_triples[g2_leader_idx];
+    let saved_g2_key = fs::read_to_string(l_key).unwrap();
+    atomic_write_file(
+        l_key,
+        "-----BEGIN PRIVATE KEY-----\ncorrupt-key\n-----END PRIVATE KEY-----\n",
+    );
+    send_sighup(procs[g2_leader_idx].0.as_ref().expect("leader child"));
+    wait_stderr_occurrences(
+        &stderr_files[g2_leader_idx],
+        "SIGHUP SVID PEM reload failed",
+        1,
+        Duration::from_secs(5),
+    );
+    assert!(
+        procs[g2_leader_idx]
+            .0
+            .as_mut()
+            .expect("leader child")
+            .try_wait()
+            .expect("try_wait")
+            .is_none(),
+        "leader must stay alive after corrupt PEM SIGHUP"
+    );
+    let mut c_after_corrupt = VolumeClient::connect_tcp_tls_timeout(
+        g2_leader_addr,
+        IO_TIMEOUT,
+        sni.clone(),
+        Arc::clone(&g2_exact_leader_tls),
+    )
+    .expect("leader keeps serving G2 after corrupt PEM SIGHUP");
+    assert!(matches!(
+        c_after_corrupt
+            .call(
+                0,
+                5,
+                VolumeRequest::CreateVolume {
+                    volume_id: 804,
+                    config: VolumeConfig::default(),
+                },
+            )
+            .expect("committed write after corrupt PEM SIGHUP"),
+        VolumeResponse::VolumeCreated { volume_id: 804, .. }
+    ));
+    drop(c_after_corrupt);
+    atomic_write_file(l_key, &saved_g2_key);
+
+    // 4. Valid G2-signed PEM with WRONG SPIFFE ID on leader + SIGHUP -> rejected, keeps G2.
+    let wrong_leaf_g2 = authority
+        .issue_leaf(&wrong_id, now, DEFAULT_LEAF_TTL_SECS)
+        .unwrap();
+    write_leaf_pem_files_atomic(l_cert, l_key, l_bundle, &wrong_leaf_g2, &authority);
+    send_sighup(procs[g2_leader_idx].0.as_ref().expect("leader child"));
+    wait_stderr_occurrences(
+        &stderr_files[g2_leader_idx],
+        "SIGHUP SVID PEM reload failed",
+        2,
+        Duration::from_secs(5),
+    );
+    assert!(
+        procs[g2_leader_idx]
+            .0
+            .as_mut()
+            .expect("leader child")
+            .try_wait()
+            .expect("try_wait")
+            .is_none(),
+        "leader must stay alive after wrong-SPIFFE-ID SIGHUP"
+    );
+    let mut c_after_wrong =
+        VolumeClient::connect_tcp_tls_timeout(g2_leader_addr, IO_TIMEOUT, sni, g2_exact_leader_tls)
+            .expect("leader keeps serving exact G2 identity after wrong-SPIFFE-ID SIGHUP");
+    assert!(matches!(
+        c_after_wrong
+            .call(
+                0,
+                6,
+                VolumeRequest::CreateVolume {
+                    volume_id: 805,
+                    config: VolumeConfig::default(),
+                },
+            )
+            .expect("committed write after wrong-SPIFFE-ID SIGHUP"),
+        VolumeResponse::VolumeCreated { volume_id: 805, .. }
+    ));
+}
+
+#[test]
+fn raft_cli_refuses_v1_wal_state_dir_at_startup_before_listening() {
+    let tmp = TempDir::new("raft-v1-wal-refuse");
+    let blob_dir = tmp.path().join("blobs");
+    let state_dir = tmp.path().join("state");
+    let raft_dir = state_dir.join("raft");
+    fs::create_dir_all(&blob_dir).unwrap();
+
+    // Seed a Raft WAL containing a legacy LOG_CMD_VERSION == 1 Normal entry at index 1.
+    let mut v1_payload = Vec::new();
+    v1_payload.extend_from_slice(&1u16.to_le_bytes()); // unsupported LOG_CMD_VERSION == 1
+    v1_payload.push(1u8); // CreateVolume tag
+    v1_payload.extend_from_slice(&42u64.to_le_bytes());
+    {
+        let (mut wal, _) = RaftWal::open_and_recover(&raft_dir, WalDurability::Fdatasync).unwrap();
+        let req = PersistRequest {
+            persist_id: 1,
+            hard_state: Some(HardState {
+                term: rvisor_protocol::LeaderTerm(1),
+                voted_for: Some(1),
+            }),
+            truncate_after: None,
+            entries: vec![RaftLogEntry {
+                index: 1,
+                term: rvisor_protocol::LeaderTerm(1),
+                kind: EntryKind::Normal,
+                payload: v1_payload,
+            }],
+            snapshot: None,
+            snapshot_suffix: Vec::new(),
+        };
+        wal.apply_persist_group(&[req]).unwrap();
+    }
+
+    let vol_bin = env!("CARGO_BIN_EXE_rvisor-infra-volume");
+    let mut child_guard = ChildGuard(Some(
+        Command::new(vol_bin)
+            .arg("--blob-dir")
+            .arg(&blob_dir)
+            .arg("--state-dir")
+            .arg(&state_dir)
+            .arg("--node-id")
+            .arg("1")
+            .arg("--listen")
+            .arg("127.0.0.1:0")
+            .arg("--raft-listen")
+            .arg("127.0.0.1:0")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn rvisor-infra-volume binary"),
+    ));
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let exited = loop {
+        if let Some(status) = child_guard
+            .0
+            .as_mut()
+            .expect("child")
+            .try_wait()
+            .expect("try_wait")
+        {
+            break Some(status);
+        }
+        if Instant::now() >= deadline {
+            break None;
+        }
+        thread::sleep(Duration::from_millis(20));
+    };
+
+    if exited.is_none() {
+        let mut child = child_guard.0.take().expect("child");
+        let _ = child.kill();
+        let out = child.wait_with_output().unwrap();
+        panic!(
+            "rvisor-infra-volume did not refuse v1 Raft WAL at startup! stdout={:?} stderr={:?}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    let out = child_guard
+        .0
+        .take()
+        .expect("child")
+        .wait_with_output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success(),
+        "expected non-zero exit for v1 Raft WAL, got status {:?}, stdout={stdout:?}, stderr={stderr:?}",
+        out.status
+    );
+    assert!(
+        !stdout.contains("listening="),
+        "must refuse before printing listening=, got stdout={stdout:?}"
+    );
+    assert!(
+        stderr.contains("index 1") && stderr.contains("version 1"),
+        "stderr must name index 1 and version 1, got: {stderr:?}"
     );
 }

@@ -77,6 +77,9 @@ struct DirLeaseEntry {
     pending_ops: Vec<DirBatchOp>,
     batch_started_at: Option<Instant>,
     local_entries: HashMap<InodeId, BTreeMap<String, LocalDirEntry>>,
+    /// Non-zero while a recall or inode-range replenishment is draining `pending_ops` before
+    /// releasing this lease; blocks new local mutations so none are buffered after the flush.
+    draining: usize,
 }
 
 impl DirLeaseEntry {
@@ -127,6 +130,8 @@ impl DirLeaseEntry {
 pub enum LocalMutationOutcome {
     /// Parent directory is not covered by any active directory lease.
     NotLeased,
+    /// Covering directory lease is currently draining for recall or replenishment.
+    Draining { root_dir: InodeId },
     /// Pending batch reached `max_batch_ops` or `max_batch_age` and must be flushed before
     /// recording another operation.
     NeedsFlush { root_dir: InodeId },
@@ -150,6 +155,8 @@ pub enum LocalMutationOutcome {
 pub enum LocalUnlinkOutcome {
     /// Parent directory is not covered by any active directory lease.
     NotLeased,
+    /// Covering directory lease is currently draining for recall or replenishment.
+    Draining { root_dir: InodeId },
     /// Pending batch reached `max_batch_ops` or `max_batch_age` and must be flushed first.
     NeedsFlush { root_dir: InodeId },
     /// Unlink queued locally with zero RPCs.
@@ -180,6 +187,25 @@ pub struct DrainedDirBatch<'a> {
     _flush_guard: FlushRootGuard<'a>,
 }
 
+/// RAII guard marking a directory lease epoch as draining so concurrent local mutations cannot
+/// queue new ops between `flush_dir_batch` and `remove_lease_if_epoch`.
+pub struct DirDrainGuard<'a> {
+    state: &'a Mutex<DirLeaseState>,
+    root_dir: InodeId,
+    epoch: DirLeaseEpoch,
+}
+
+impl Drop for DirDrainGuard<'_> {
+    fn drop(&mut self) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = st.leases.get_mut(&self.root_dir)
+            && entry.epoch == self.epoch
+        {
+            entry.draining = entry.draining.saturating_sub(1);
+        }
+    }
+}
+
 /// RAII guard clearing `flushing_roots` and notifying waiters on drop (even on error/panic).
 struct FlushRootGuard<'a> {
     state: &'a Mutex<DirLeaseState>,
@@ -190,6 +216,9 @@ struct FlushRootGuard<'a> {
 impl Drop for FlushRootGuard<'_> {
     fn drop(&mut self) {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(unaccounted_ops) = st.in_flight_flush_ops.remove(&self.root_dir) {
+            DirLeaseManager::record_discarded(&mut st, self.root_dir, unaccounted_ops);
+        }
         st.flushing_roots.remove(&self.root_dir);
         self.cv.notify_all();
     }
@@ -202,6 +231,10 @@ struct DirLeaseState {
     unpublished_files: HashMap<InodeId, InodeId>,
     unpublished_dirs: HashSet<InodeId>,
     flushing_roots: HashSet<InodeId>,
+    in_flight_flush_ops: HashMap<InodeId, usize>,
+    discarded_ops_total: usize,
+    unreported_discarded_ops: usize,
+    unreported_discarded_roots: Vec<InodeId>,
 }
 
 /// Thread-safe client directory lease manager.
@@ -242,11 +275,37 @@ impl DirLeaseManager {
         st.leases.get(&root).map(|e| e.epoch)
     }
 
+    /// Returns `true` if any directory lease is currently held locally.
+    pub fn has_any_lease(&self) -> bool {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        !st.leases.is_empty()
+    }
+
     /// If `file_inode` was created locally under a directory lease and has not yet been
     /// published to the service, returns the root leased directory inode that owns its batch.
     pub fn unpublished_file_root(&self, file_inode: InodeId) -> Option<InodeId> {
         let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         st.unpublished_files.get(&file_inode).copied()
+    }
+
+    /// If `file_inode` is an unpublished file under a directory lease, wait until any in-flight
+    /// batch flush for its root directory completes, then re-check whether `file_inode` is still
+    /// unpublished. If it is, run `f(root_dir)` while preventing any new flush of `root_dir` from
+    /// starting until `f` returns; otherwise return `None`.
+    pub fn with_unpublished_file_unflushed<R>(
+        &self,
+        file_inode: InodeId,
+        f: impl FnOnce(InodeId) -> R,
+    ) -> Option<R> {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            let root_dir = *st.unpublished_files.get(&file_inode)?;
+            if st.flushing_roots.contains(&root_dir) {
+                st = self.flush_cv.wait(st).unwrap_or_else(|e| e.into_inner());
+                continue;
+            }
+            return Some(f(root_dir));
+        }
     }
 
     /// Returns `true` if `dir_inode` was created locally under a directory lease and has not
@@ -268,8 +327,92 @@ impl DirLeaseManager {
             .unwrap_or(0)
     }
 
+    /// Return canonically sorted root directory inodes that currently hold pending batched ops
+    /// or have a batch flush in flight.
+    pub fn pending_batch_roots(&self) -> Vec<InodeId> {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut roots: Vec<InodeId> = st
+            .leases
+            .values()
+            .filter(|e| !e.pending_ops.is_empty())
+            .map(|e| e.root_dir)
+            .chain(st.flushing_roots.iter().copied())
+            .collect();
+        roots.sort_unstable();
+        roots.dedup();
+        roots
+    }
+
+    /// Total pending batched operations queued across all active directory leases, including
+    /// operations currently in flight inside a batch flush.
+    pub fn total_pending_ops(&self) -> usize {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let queued: usize = st.leases.values().map(|e| e.pending_ops.len()).sum();
+        let in_flight: usize = st.in_flight_flush_ops.values().copied().sum();
+        queued.saturating_add(in_flight)
+    }
+
+    /// Monotonic total of unpublished batched directory operations discarded so far.
+    pub fn discarded_ops_total(&self) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .discarded_ops_total
+    }
+
+    /// Return an error describing unpublished directory-batch operations discarded since
+    /// the last [`Self::take_discarded_error`], if any.
+    pub fn discarded_error(&self) -> Option<VolumeClientError> {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        format_discarded_dir_ops_error(st.unreported_discarded_ops, &st.unreported_discarded_roots)
+    }
+
+    /// Return and clear any error describing discarded unpublished directory-batch operations.
+    pub fn take_discarded_error(&self) -> Option<VolumeClientError> {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let ops = core::mem::take(&mut st.unreported_discarded_ops);
+        let roots = core::mem::take(&mut st.unreported_discarded_roots);
+        format_discarded_dir_ops_error(ops, &roots)
+    }
+
+    fn record_discarded(st: &mut DirLeaseState, root_dir: InodeId, op_count: usize) {
+        if op_count == 0 {
+            return;
+        }
+        st.discarded_ops_total = st.discarded_ops_total.saturating_add(op_count);
+        st.unreported_discarded_ops = st.unreported_discarded_ops.saturating_add(op_count);
+        if !st.unreported_discarded_roots.contains(&root_dir) {
+            st.unreported_discarded_roots.push(root_dir);
+            st.unreported_discarded_roots.sort_unstable();
+        }
+    }
+
+    /// Mark the directory lease for `(dir_inode, epoch)` as draining so no new local mutations
+    /// can be buffered while its pending batch is flushed and the lease is released.
+    pub fn begin_drain(
+        &self,
+        dir_inode: InodeId,
+        epoch: DirLeaseEpoch,
+    ) -> Option<DirDrainGuard<'_>> {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let root_dir = st.dir_to_root.get(&dir_inode).copied()?;
+        let entry = st.leases.get_mut(&root_dir)?;
+        if entry.epoch != epoch {
+            return None;
+        }
+        entry.draining += 1;
+        Some(DirDrainGuard {
+            state: &self.state,
+            root_dir,
+            epoch,
+        })
+    }
+
     /// Install a freshly granted directory lease carrying reserved inode range
     /// `[ino_start .. ino_start + ino_count)`.
+    ///
+    /// Ignores duplicate or stale installs whose epoch is `<=` an already-installed lease on
+    /// `root_dir` so concurrent idempotent `AcquireDirLease` replies never wipe out buffered ops.
     pub fn install_lease(
         &self,
         root_dir: InodeId,
@@ -278,6 +421,16 @@ impl DirLeaseManager {
         ino_count: u32,
     ) {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st
+            .leases
+            .get(&root_dir)
+            .is_some_and(|existing| existing.epoch >= epoch)
+        {
+            return;
+        }
+        if st.leases.contains_key(&root_dir) {
+            let _ = Self::remove_lease_locked(&mut st, root_dir);
+        }
         let ino_end = ino_start.saturating_add(u64::from(ino_count));
         st.leases.insert(
             root_dir,
@@ -291,6 +444,7 @@ impl DirLeaseManager {
                 pending_ops: Vec::new(),
                 batch_started_at: None,
                 local_entries: HashMap::new(),
+                draining: 0,
             },
         );
         st.dir_to_root.insert(root_dir, root_dir);
@@ -319,6 +473,9 @@ impl DirLeaseManager {
         let Some(entry) = st.leases.get_mut(&root_dir) else {
             return LocalMutationOutcome::NotLeased;
         };
+        if entry.draining > 0 {
+            return LocalMutationOutcome::Draining { root_dir };
+        }
 
         if entry.pending_ops.len() >= max_ops || entry.batch_expired(self.config.max_batch_age, now)
         {
@@ -410,6 +567,9 @@ impl DirLeaseManager {
         let Some(entry) = st.leases.get_mut(&root_dir) else {
             return LocalMutationOutcome::NotLeased;
         };
+        if entry.draining > 0 {
+            return LocalMutationOutcome::Draining { root_dir };
+        }
 
         if entry.pending_ops.len() >= max_ops || entry.batch_expired(self.config.max_batch_age, now)
         {
@@ -499,6 +659,9 @@ impl DirLeaseManager {
         let Some(entry) = st.leases.get_mut(&root_dir) else {
             return LocalUnlinkOutcome::NotLeased;
         };
+        if entry.draining > 0 {
+            return LocalUnlinkOutcome::Draining { root_dir };
+        }
         let parent_is_complete = parent_is_unpublished || entry.complete_dirs.contains(&parent);
 
         if entry.pending_ops.len() >= max_ops || entry.batch_expired(self.config.max_batch_age, now)
@@ -721,7 +884,11 @@ impl DirLeaseManager {
     pub fn begin_flush_batch(&self, dir_inode: InodeId) -> Option<DrainedDirBatch<'_>> {
         let max_ops = self.config.effective_max_batch_ops();
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let root_dir = st.dir_to_root.get(&dir_inode).copied()?;
+        let root_dir = st
+            .dir_to_root
+            .get(&dir_inode)
+            .copied()
+            .or_else(|| st.flushing_roots.contains(&dir_inode).then_some(dir_inode))?;
 
         while st.flushing_roots.contains(&root_dir) {
             st = self.flush_cv.wait(st).unwrap_or_else(|e| e.into_inner());
@@ -741,6 +908,7 @@ impl DirLeaseManager {
         let epoch = entry.epoch;
 
         st.flushing_roots.insert(root_dir);
+        st.in_flight_flush_ops.insert(root_dir, ops.len());
         drop(st);
 
         Some(DrainedDirBatch {
@@ -758,8 +926,9 @@ impl DirLeaseManager {
 
     /// Record that `flushed_ops` were committed by `PublishDirBatch`, clearing unpublished
     /// markers for those files and nested directories.
-    pub fn complete_flush_batch(&self, _root_dir: InodeId, flushed_ops: &[DirBatchOp]) {
+    pub fn complete_flush_batch(&self, root_dir: InodeId, flushed_ops: &[DirBatchOp]) {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.in_flight_flush_ops.remove(&root_dir);
         for op in flushed_ops {
             match op {
                 DirBatchOp::CreateFile { inode, .. } => {
@@ -776,12 +945,15 @@ impl DirLeaseManager {
     /// Re-queue `ops` at the front of `root_dir`'s pending queue if a flush failed transiently.
     pub fn restore_failed_batch(&self, root_dir: InodeId, mut ops: Vec<DirBatchOp>) {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.in_flight_flush_ops.remove(&root_dir);
         if let Some(entry) = st.leases.get_mut(&root_dir) {
             ops.append(&mut entry.pending_ops);
             entry.pending_ops = ops;
             if entry.batch_started_at.is_none() {
                 entry.batch_started_at = Some(Instant::now());
             }
+        } else {
+            Self::record_discarded(&mut st, root_dir, ops.len());
         }
     }
 
@@ -789,7 +961,24 @@ impl DirLeaseManager {
     /// that were still marked unpublished under it.
     pub fn remove_lease(&self, root_dir: InodeId) -> Vec<InodeId> {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        Self::remove_lease_locked(&mut st, root_dir)
+    }
+
+    /// Remove a directory lease if its currently held epoch is at most `epoch`, returning
+    /// all file inodes that were still marked unpublished under it.
+    pub fn remove_lease_if_epoch(&self, root_dir: InodeId, epoch: DirLeaseEpoch) -> Vec<InodeId> {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !st.leases.get(&root_dir).is_some_and(|e| e.epoch <= epoch) {
+            return Vec::new();
+        }
+        Self::remove_lease_locked(&mut st, root_dir)
+    }
+
+    fn remove_lease_locked(st: &mut DirLeaseState, root_dir: InodeId) -> Vec<InodeId> {
         if let Some(entry) = st.leases.remove(&root_dir) {
+            if !entry.pending_ops.is_empty() {
+                Self::record_discarded(st, root_dir, entry.pending_ops.len());
+            }
             st.dir_to_root.remove(&root_dir);
             for nested in entry.nested_dirs {
                 st.dir_to_root.remove(&nested);
@@ -853,6 +1042,9 @@ impl DirLeaseManager {
         let now = Instant::now();
         for snap in leases {
             if revoked_dirs.contains(&snap.root_dir) {
+                if !snap.pending_ops.is_empty() {
+                    Self::record_discarded(&mut st, snap.root_dir, snap.pending_ops.len());
+                }
                 continue;
             }
             let mut local_entries: HashMap<InodeId, BTreeMap<String, LocalDirEntry>> =
@@ -950,10 +1142,20 @@ impl DirLeaseManager {
                         Some(now)
                     },
                     local_entries,
+                    draining: 0,
                 },
             );
         }
     }
+}
+
+fn format_discarded_dir_ops_error(ops: usize, roots: &[InodeId]) -> Option<VolumeClientError> {
+    if ops == 0 {
+        return None;
+    }
+    Some(VolumeClientError::InconsistentState(format!(
+        "discarded {ops} unpublished batched directory op(s) on dir inode(s) {roots:?} after directory lease loss"
+    )))
 }
 
 fn validate_entry_name(name: &str) -> Result<(), VolumeClientError> {

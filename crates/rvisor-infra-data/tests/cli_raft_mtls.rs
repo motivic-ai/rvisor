@@ -109,6 +109,32 @@ impl ChildGuard {
         );
     }
 
+    #[cfg(unix)]
+    fn send_sigterm_and_wait(&mut self, timeout: Duration) -> ExitStatus {
+        let status = Command::new("kill")
+            .arg("-TERM")
+            .arg(self.pid().to_string())
+            .status()
+            .expect("send SIGTERM to tracked child pid");
+        assert!(
+            status.success(),
+            "kill -TERM {} failed: {status}",
+            self.pid()
+        );
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if let Some(exit) = self.try_exited() {
+                return exit;
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+        panic!(
+            "child {} did not exit within {timeout:?} after SIGTERM;\nstderr:\n{}",
+            self.pid(),
+            self.stderr_contents()
+        );
+    }
+
     fn stderr_contents(&self) -> String {
         fs::read_to_string(&self.stderr_path).unwrap_or_default()
     }
@@ -817,6 +843,9 @@ fn cli_sighup_zero_downtime_svid_rotation_on_live_raft_cluster() {
         let raft_der = probe_leaf_der(&probe, leader_raft_addr).ok();
         if rvdt_der.as_deref() == Some(expected_new_der.as_slice())
             && raft_der.as_deref() == Some(expected_new_der.as_slice())
+            && cluster.procs[leader_idx]
+                .stderr_contents()
+                .contains("on SIGHUP")
         {
             rotated_both = true;
             break;
@@ -987,4 +1016,307 @@ fn cli_two_region_remote_region_mtls() {
         );
         thread::sleep(Duration::from_millis(50));
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn cli_interval_reload_and_wrong_shard_or_region_refused() {
+    let dir = TempDir::new("interval-reload-refuse");
+    let authority = new_authority(TRUST_DOMAIN);
+    let bundle = authority.trust_bundle_store().current();
+
+    let initial_leaf = issue_leaf(
+        &authority,
+        &SvidRole::log(REGION_US, DEFAULT_DATA_SVID_SHARD, "node-1"),
+    );
+    let initial_der = initial_leaf.cert_chain_der[0].as_ref().to_vec();
+    let pems = write_pem_files(dir.path(), "node-1", &initial_leaf, &bundle);
+
+    let client_addr_file = dir.path().join("node-1.client.addr");
+    let raft_addr_file = dir.path().join("node-1.raft.addr");
+    let state_dir = dir.path().join("state-1");
+
+    let mut cmd = Command::new(BIN);
+    cmd.arg("--listen")
+        .arg("127.0.0.1:0")
+        .arg("--state-dir")
+        .arg(&state_dir)
+        .arg("--durability")
+        .arg("buffered")
+        .arg("--region")
+        .arg(REGION_US)
+        .arg("--region-id")
+        .arg("1")
+        .arg("--addr-file")
+        .arg(&client_addr_file)
+        .arg("--node-id")
+        .arg("1")
+        .arg("--raft-listen")
+        .arg("127.0.0.1:0")
+        .arg("--raft-addr-file")
+        .arg(&raft_addr_file)
+        .arg("--tls-cert")
+        .arg(&pems.cert_path)
+        .arg("--tls-key")
+        .arg(&pems.key_path)
+        .arg("--tls-trust-bundle")
+        .arg(&pems.ca_path)
+        .arg("--tls-trust-domain")
+        .arg(TRUST_DOMAIN)
+        .arg("--tls-reload-interval-ms")
+        .arg("50");
+
+    let mut procs = vec![ChildGuard::spawn(cmd, dir.path().join("node-1.stderr"))];
+    let raft_addr = wait_addr_file(&raft_addr_file, Duration::from_secs(20), &mut procs);
+    let client_addr = wait_addr_file(&client_addr_file, Duration::from_secs(20), &mut procs);
+
+    let worker_tls = build_client_tls(&authority, &SvidRole::worker(REGION_US, "w-int"), None);
+    let (_, dict_id) = discover_leader_and_dict(
+        &[client_addr],
+        &[true],
+        &worker_tls,
+        "interval-rot",
+        "d1",
+        Duration::from_secs(20),
+    );
+
+    let probe_tls = build_client_tls(
+        &authority,
+        &SvidRole::log(REGION_US, DEFAULT_DATA_SVID_SHARD, "probe-int"),
+        None,
+    );
+    let probe = MtlsTcpConnector::new(probe_tls)
+        .with_connect_timeout(Duration::from_secs(3))
+        .with_handshake_timeout(Duration::from_secs(3));
+
+    assert_eq!(
+        probe_leaf_der(&probe, client_addr).expect("initial RVDT leaf probe"),
+        initial_der
+    );
+    assert_eq!(
+        probe_leaf_der(&probe, raft_addr).expect("initial Raft leaf probe"),
+        initial_der
+    );
+
+    let mut client = DataClient::connect_tcp_tls_default_name(client_addr, Arc::clone(&worker_tls))
+        .expect("connect leader");
+    client
+        .dict_put(dict_id, &[("phase", "initial")], false)
+        .expect("initial write");
+
+    thread::sleep(Duration::from_millis(400));
+    assert!(
+        !procs[0].stderr_contents().contains("reloaded TLS SVID"),
+        "ticks over unchanged files must not reload;\nstderr:\n{}",
+        procs[0].stderr_contents()
+    );
+
+    let rotated_leaf = issue_leaf(
+        &authority,
+        &SvidRole::log(REGION_US, DEFAULT_DATA_SVID_SHARD, "node-1"),
+    );
+    let rotated_der = rotated_leaf.cert_chain_der[0].as_ref().to_vec();
+    assert_ne!(rotated_der, initial_der);
+    let _ = write_pem_files(dir.path(), "node-1", &rotated_leaf, &bundle);
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut rotated_both = false;
+    while Instant::now() < deadline {
+        let rvdt = probe_leaf_der(&probe, client_addr).ok();
+        let raft = probe_leaf_der(&probe, raft_addr).ok();
+        if rvdt.as_deref() == Some(rotated_der.as_slice())
+            && raft.as_deref() == Some(rotated_der.as_slice())
+        {
+            rotated_both = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    assert!(
+        rotated_both,
+        "timed out waiting for interval-driven reload without SIGHUP;\nstderr:\n{}",
+        procs[0].stderr_contents()
+    );
+    client
+        .dict_put(dict_id, &[("phase", "after-interval")], false)
+        .expect("write after interval reload");
+    let count = |proc: &ChildGuard, needle: &str| proc.stderr_contents().matches(needle).count();
+    thread::sleep(Duration::from_millis(400));
+    let reloads = count(&procs[0], "reloaded TLS SVID");
+    thread::sleep(Duration::from_millis(400));
+    assert!(
+        reloads >= 1 && count(&procs[0], "reloaded TLS SVID") == reloads,
+        "a rotation must stop reloading once the files are unchanged;\nstderr:\n{}",
+        procs[0].stderr_contents()
+    );
+
+    let wrong_shard_leaf = issue_leaf(&authority, &SvidRole::log(REGION_US, "0", "node-1"));
+    let _ = write_pem_files(dir.path(), "node-1", &wrong_shard_leaf, &bundle);
+    let shard_deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < shard_deadline {
+        if procs[0].stderr_contents().contains("unexpected log shard") {
+            break;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    assert!(
+        procs[0].stderr_contents().contains("unexpected log shard"),
+        "expected wrong-shard reload refusal in stderr;\nstderr:\n{}",
+        procs[0].stderr_contents()
+    );
+    assert!(procs[0].try_exited().is_none());
+    thread::sleep(Duration::from_millis(400));
+    let refusals = count(&procs[0], "unexpected log shard");
+    thread::sleep(Duration::from_millis(400));
+    assert_eq!(
+        count(&procs[0], "unexpected log shard"),
+        refusals,
+        "a repeated periodic failure must not be logged on every tick;\nstderr:\n{}",
+        procs[0].stderr_contents()
+    );
+    assert_eq!(
+        probe_leaf_der(&probe, client_addr).expect("RVDT probe after wrong-shard reload"),
+        rotated_der
+    );
+    assert_eq!(
+        probe_leaf_der(&probe, raft_addr).expect("Raft probe after wrong-shard reload"),
+        rotated_der
+    );
+
+    let wrong_region_leaf = issue_leaf(
+        &authority,
+        &SvidRole::log(REGION_EU, DEFAULT_DATA_SVID_SHARD, "node-1"),
+    );
+    let _ = write_pem_files(dir.path(), "node-1", &wrong_region_leaf, &bundle);
+    let region_deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < region_deadline {
+        if procs[0].stderr_contents().contains("unexpected region") {
+            break;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    assert!(
+        procs[0].stderr_contents().contains("unexpected region"),
+        "expected wrong-region reload refusal in stderr;\nstderr:\n{}",
+        procs[0].stderr_contents()
+    );
+    assert!(procs[0].try_exited().is_none());
+    assert_eq!(
+        probe_leaf_der(&probe, client_addr).expect("RVDT probe after wrong-region reload"),
+        rotated_der
+    );
+    assert_eq!(
+        probe_leaf_der(&probe, raft_addr).expect("Raft probe after wrong-region reload"),
+        rotated_der
+    );
+
+    client
+        .dict_put(dict_id, &[("phase", "after-refused")], false)
+        .expect("write after refused reloads");
+}
+
+#[cfg(unix)]
+#[test]
+fn cli_sighup_unchanged_zero_interval_and_prompt_sigterm_shutdown() {
+    let dir = TempDir::new("sighup-zero-interval-shutdown");
+    let authority = new_authority(TRUST_DOMAIN);
+    let bundle = authority.trust_bundle_store().current();
+
+    let leaf_1 = issue_leaf(
+        &authority,
+        &SvidRole::log(REGION_US, DEFAULT_DATA_SVID_SHARD, "node-1"),
+    );
+    let leaf_1_der = leaf_1.cert_chain_der[0].as_ref().to_vec();
+    let pems = write_pem_files(dir.path(), "node-1", &leaf_1, &bundle);
+
+    let probe_tls = build_client_tls(
+        &authority,
+        &SvidRole::log(REGION_US, DEFAULT_DATA_SVID_SHARD, "probe-z"),
+        None,
+    );
+    let probe = MtlsTcpConnector::new(probe_tls)
+        .with_connect_timeout(Duration::from_secs(3))
+        .with_handshake_timeout(Duration::from_secs(3));
+
+    let spawn_single = |label: &str, interval_ms: &str| {
+        let addr_file = dir.path().join(format!("{label}.addr"));
+        let mut cmd = Command::new(BIN);
+        cmd.args(["--listen", "127.0.0.1:0", "--region", REGION_US])
+            .arg("--addr-file")
+            .arg(&addr_file)
+            .arg("--tls-cert")
+            .arg(&pems.cert_path)
+            .arg("--tls-key")
+            .arg(&pems.key_path)
+            .arg("--tls-trust-bundle")
+            .arg(&pems.ca_path)
+            .args([
+                "--tls-trust-domain",
+                TRUST_DOMAIN,
+                "--tls-reload-interval-ms",
+                interval_ms,
+            ]);
+        let mut procs = vec![ChildGuard::spawn(
+            cmd,
+            dir.path().join(format!("{label}.stderr")),
+        )];
+        let addr = wait_addr_file(&addr_file, Duration::from_secs(15), &mut procs);
+        (procs.pop().unwrap(), addr)
+    };
+
+    // 1. Long interval (60s): SIGHUP reloads unchanged files, and SIGTERM exits 0 promptly.
+    let (mut long_proc, _) = spawn_single("long", "60000");
+    long_proc.send_sighup();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline && !long_proc.stderr_contents().contains("on SIGHUP") {
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        long_proc.stderr_contents().contains("on SIGHUP"),
+        "SIGHUP on unchanged files must still attempt reload;\nstderr:\n{}",
+        long_proc.stderr_contents()
+    );
+    let exit = long_proc.send_sigterm_and_wait(Duration::from_secs(10));
+    assert!(exit.success(), "expected clean SIGTERM exit, got {exit}");
+
+    // 2. Interval disabled (0): replacing files does not trigger periodic reload; SIGHUP does.
+    let (mut zero_proc, zero_addr) = spawn_single("zero", "0");
+    assert_eq!(
+        probe_leaf_der(&probe, zero_addr).expect("initial leaf"),
+        leaf_1_der
+    );
+    let leaf_2 = issue_leaf(
+        &authority,
+        &SvidRole::log(REGION_US, DEFAULT_DATA_SVID_SHARD, "node-1"),
+    );
+    let leaf_2_der = leaf_2.cert_chain_der[0].as_ref().to_vec();
+    assert_ne!(leaf_2_der, leaf_1_der);
+    let _ = write_pem_files(dir.path(), "node-1", &leaf_2, &bundle);
+
+    thread::sleep(Duration::from_millis(300));
+    assert_eq!(
+        probe_leaf_der(&probe, zero_addr).expect("still leaf 1 without SIGHUP"),
+        leaf_1_der
+    );
+    assert!(!zero_proc.stderr_contents().contains("reloaded TLS SVID"));
+
+    zero_proc.send_sighup();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut saw_leaf_2 = false;
+    while Instant::now() < deadline {
+        if probe_leaf_der(&probe, zero_addr).ok().as_deref() == Some(leaf_2_der.as_slice())
+            && zero_proc.stderr_contents().contains("on SIGHUP")
+        {
+            saw_leaf_2 = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        saw_leaf_2,
+        "SIGHUP must rotate even when --tls-reload-interval-ms=0;\nstderr:\n{}",
+        zero_proc.stderr_contents()
+    );
+    let exit = zero_proc.send_sigterm_and_wait(Duration::from_secs(10));
+    assert!(exit.success(), "expected clean SIGTERM exit, got {exit}");
 }

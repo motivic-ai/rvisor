@@ -7,13 +7,14 @@ use std::time::Duration;
 
 use rvisor_bench::workloads::{WorkloadBenchConfig, run_workloads};
 use rvisor_bench::{
-    CreateBenchConfig, CutoverBenchConfig, DrainConfig, DrainWorkerKind, GpuBenchConfig,
-    GpuScoreboardReport, GpuSnapshotConfig, GpuSnapshotReport, GpuWorkload, JoinReport, JoinTarget,
-    LoadgenConfig, LoadgenTier, NullWorkerConfig, RuntimeBenchConfig, SnapshotBenchConfig,
-    compare_gpu_reports, compare_gpu_snapshot_reports, parse_byte_size, run_create_scoreboard,
-    run_cutover_benchmark, run_drain_scoreboard, run_exec_blue_helper, run_exec_green_helper,
-    run_gpu_scoreboard, run_gpu_snapshot_scoreboard, run_loadgen, run_null_worker,
-    run_runtime_scoreboard, run_scm_green_helper, run_snapshot_scoreboard,
+    ChatterBody, ChatterConfig, CreateBenchConfig, CutoverBenchConfig, DrainConfig,
+    DrainWorkerKind, GpuBenchConfig, GpuScoreboardReport, GpuSnapshotConfig, GpuSnapshotReport,
+    GpuWorkload, JoinReport, JoinTarget, LoadgenConfig, LoadgenTier, NullWorkerConfig,
+    RuntimeBenchConfig, SnapshotBenchConfig, compare_gpu_reports, compare_gpu_snapshot_reports,
+    parse_byte_size, run_chatter, run_create_scoreboard, run_cutover_benchmark,
+    run_drain_scoreboard, run_exec_blue_helper, run_exec_green_helper, run_gpu_scoreboard,
+    run_gpu_snapshot_scoreboard, run_loadgen, run_null_worker, run_runtime_scoreboard,
+    run_scm_green_helper, run_snapshot_scoreboard,
 };
 
 fn print_usage() {
@@ -32,7 +33,8 @@ fn print_usage() {
          \x20 snapshot [options]        Run the 3-column snapshot size-scaling and multi-clone PSS density scoreboard\n\
          \x20 cutover [options]         Run the hermetic live-worker upgrade cutover benchmark (SCM_RIGHTS vs execve+memfd)\n\
          \x20 null-worker [options]     Run the protocol null worker (package N5)\n\
-         \x20 loadgen [options]         Run the control-plane load generator (package N5)"
+         \x20 loadgen [options]         Run the control-plane load generator (package N5)\n\
+         \x20 chatter [options]         Emit a paced, self-describing log stream to stdout"
     );
 }
 
@@ -179,6 +181,20 @@ fn print_loadgen_usage() {
          \x20 --terminate                  Also terminate each created sandbox\n\
          \x20 --tier <on-demand|spot>      Job tier (default: on-demand)\n\
          \x20 --json                       Emit compact JSON report"
+    );
+}
+
+fn print_chatter_usage() {
+    eprintln!(
+        "Usage: rvisor-bench chatter --bytes-per-sec <R> [options]\n\n\
+         Options:\n\
+         \x20 --bytes-per-sec <R>                  Target output rate in bytes/sec (required, > 0)\n\
+         \x20 --seconds <T>                        Stop after T seconds (optional)\n\
+         \x20 --bytes <N>                          Stop after writing at least N bytes (optional)\n\
+         \x20 --body <build|traceback|json|progress|mixed>\n\
+         \x20                                      Body generator kind (default: mixed)\n\
+         \x20 --seed <S>                           Deterministic generator seed (default: 1)\n\n\
+         When stdout is blocked, the summary is written once the pipe drains or closes."
     );
 }
 
@@ -898,6 +914,95 @@ fn cmd_loadgen(args: &[String]) {
     }
 }
 
+#[derive(Debug, PartialEq)]
+enum ChatterCliAction {
+    Help,
+    Run(ChatterConfig),
+}
+
+fn parse_chatter_args(args: &[String]) -> Result<ChatterCliAction, String> {
+    let mut cfg = ChatterConfig::default();
+    let mut has_rate = false;
+    let mut i = 1;
+
+    let take_val = |args: &[String], i: &mut usize, flag: &str| -> Result<String, String> {
+        *i += 1;
+        args.get(*i)
+            .cloned()
+            .ok_or_else(|| format!("{flag} requires an argument"))
+    };
+
+    while i < args.len() {
+        match args[i].as_str() {
+            "-h" | "--help" => return Ok(ChatterCliAction::Help),
+            "--bytes-per-sec" => {
+                let raw = take_val(args, &mut i, "--bytes-per-sec")?;
+                cfg.bytes_per_sec = raw
+                    .parse::<u64>()
+                    .map_err(|e| format!("invalid --bytes-per-sec `{raw}`: {e}"))?;
+                has_rate = true;
+            }
+            "--seconds" => {
+                let raw = take_val(args, &mut i, "--seconds")?;
+                let secs = raw
+                    .parse::<f64>()
+                    .map_err(|e| format!("invalid --seconds `{raw}`: {e}"))?;
+                cfg.seconds = Some(secs);
+            }
+            "--bytes" => {
+                let raw = take_val(args, &mut i, "--bytes")?;
+                let n = raw
+                    .parse::<u64>()
+                    .map_err(|e| format!("invalid --bytes `{raw}`: {e}"))?;
+                cfg.bytes = Some(n);
+            }
+            "--body" => {
+                let raw = take_val(args, &mut i, "--body")?;
+                cfg.body = ChatterBody::parse(&raw)?;
+            }
+            "--seed" => {
+                let raw = take_val(args, &mut i, "--seed")?;
+                cfg.seed = raw
+                    .parse::<u64>()
+                    .map_err(|e| format!("invalid --seed `{raw}`: {e}"))?;
+            }
+            other => return Err(format!("unknown `chatter` option: {other}")),
+        }
+        i += 1;
+    }
+
+    if !has_rate {
+        return Err("`chatter` requires --bytes-per-sec <R>".to_owned());
+    }
+    cfg.validate()?;
+    Ok(ChatterCliAction::Run(cfg))
+}
+
+fn cmd_chatter(args: &[String]) {
+    let cfg = match parse_chatter_args(args) {
+        Ok(ChatterCliAction::Help) => {
+            print_chatter_usage();
+            return;
+        }
+        Ok(ChatterCliAction::Run(cfg)) => cfg,
+        Err(e) => {
+            eprintln!("error: {e}");
+            print_chatter_usage();
+            process::exit(2);
+        }
+    };
+
+    match run_chatter(&cfg) {
+        Ok(summary) => {
+            eprintln!("{}", summary.format_json());
+        }
+        Err(e) => {
+            eprintln!("rvisor-bench chatter error: {e}");
+            process::exit(1);
+        }
+    }
+}
+
 fn print_cutover_usage() {
     eprintln!(
         "Usage: rvisor-bench cutover [options]\n\n\
@@ -982,19 +1087,19 @@ fn print_gpu_usage() {
          Options:\n\
          \x20 --iters <n>                 Measured runs per workload/column (default: 3, must be >= 1)\n\
          \x20 --warmup <n>                Unmeasured warm-up runs per workload/column (default: 1)\n\
-         \x20 --workloads <csv>           Comma-separated workloads: nvidia-smi,cuda_plain,cuda_uvm,torch\n\
+         \x20 --workloads <csv>           Comma-separated workloads: nvidia-smi,cuda_plain,cuda_uvm,torch,ckpt_cycle\n\
          \x20 --runsc-bin <path>          Path to runsc binary (auto-detected from PATH)\n\
          \x20 --runsc-platform <name>     runsc --platform value (default: systrap)\n\
          \x20 --skip-runsc                Skip runsc --nvproxy column\n\
          \x20 --warden-bin <path>         Path to rvisor-warden binary (default: sibling of current exe)\n\
          \x20 --broker-bin <path>         Path to rvisor-warden-gpuio binary (default: sibling of current exe)\n\
          \x20 --rvisor-platform <name>    rvisor-warden --platform value (default: systrap on x86_64, ptrace on arm64)\n\
-         \x20 --image <blob-id>           RVIM image blob ID hex (requires --blob-dir)\n\
+         \x20 --image <blob-id>           RVIM image blob ID hex (requires --blob-dir; assembled automatically if omitted)\n\
          \x20 --blob-dir <dir>            Blob directory for --image\n\
          \x20 --rootfs <dir>              Rootfs directory for rvisor-warden --rootfs\n\
-         \x20 --driver-layer <dir>        Host NVIDIA userspace layer for --nvidia-driver-layer (requires #1109+ warden)\n\
-         \x20 --guest-uuid <uuid|none>    Virtual GPU UUID inside sandbox via guest-uuid= (default: none; requires #1109+ warden)\n\
-         \x20 --guest-pci <addr|none>     Virtual PCI bus address dddd:bb:ss.f via guest-pci= (default: none; requires #1109+ warden)\n\
+         \x20 --driver-layer <dir>        Host NVIDIA userspace layer for --nvidia-driver-layer\n\
+         \x20 --guest-uuid <uuid|none>    Virtual GPU UUID inside sandbox via guest-uuid= (default: GPU-11111111-2222-3333-4444-555555555555)\n\
+         \x20 --guest-pci <addr|none>     Virtual PCI bus address dddd:bb:ss.f via guest-pci= (default: 0000:00:00.0)\n\
          \x20 --torch-python <path>       Python with CUDA-enabled PyTorch (or TORCH_PYTHON env)\n\
          \x20 --cold                      Do not hold /dev/nvidia0 open during the run\n\
          \x20 --require-gpu               Exit non-zero if no /dev/nvidiactl or nvidia module is present\n\
@@ -1016,6 +1121,36 @@ enum GpuCliAction {
     },
 }
 
+fn split_long_flag(arg: &str) -> (&str, Option<&str>) {
+    match arg.split_once('=') {
+        Some((k, v)) if k.starts_with("--") => (k, Some(v)),
+        _ => (arg, None),
+    }
+}
+
+fn take_flag_val(
+    args: &[String],
+    i: &mut usize,
+    flag: &str,
+    inline: Option<&str>,
+) -> Result<String, String> {
+    if let Some(v) = inline {
+        return Ok(v.to_owned());
+    }
+    *i += 1;
+    args.get(*i)
+        .cloned()
+        .ok_or_else(|| format!("{flag} requires an argument"))
+}
+
+fn reject_inline_val(flag: &str, inline: Option<&str>) -> Result<(), String> {
+    if inline.is_some() {
+        Err(format!("{flag} does not take a value"))
+    } else {
+        Ok(())
+    }
+}
+
 fn parse_gpu_args(args: &[String], torch_env: Option<PathBuf>) -> Result<GpuCliAction, String> {
     let mut cfg = GpuBenchConfig::default();
     let mut json = false;
@@ -1023,30 +1158,34 @@ fn parse_gpu_args(args: &[String], torch_env: Option<PathBuf>) -> Result<GpuCliA
     let mut compare: Option<PathBuf> = None;
     let mut i = 1;
 
-    let take_val = |args: &[String], i: &mut usize, flag: &str| -> Result<String, String> {
-        *i += 1;
-        args.get(*i)
-            .cloned()
-            .ok_or_else(|| format!("{flag} requires an argument"))
-    };
-
     while i < args.len() {
-        match args[i].as_str() {
-            "-h" | "--help" => return Ok(GpuCliAction::Help),
+        let raw_arg = args[i].as_str();
+        let (flag, inline) = split_long_flag(raw_arg);
+        let mut val = || take_flag_val(args, &mut i, flag, inline);
+        let set_flag = |slot: &mut bool| {
+            reject_inline_val(flag, inline)?;
+            *slot = true;
+            Ok::<(), String>(())
+        };
+        match flag {
+            "-h" | "--help" => {
+                reject_inline_val(flag, inline)?;
+                return Ok(GpuCliAction::Help);
+            }
             "--iters" => {
-                let raw = take_val(args, &mut i, "--iters")?;
+                let raw = val()?;
                 cfg.iters = raw
                     .parse::<usize>()
                     .map_err(|e| format!("invalid --iters `{raw}`: {e}"))?;
             }
             "--warmup" => {
-                let raw = take_val(args, &mut i, "--warmup")?;
+                let raw = val()?;
                 cfg.warmup = raw
                     .parse::<usize>()
                     .map_err(|e| format!("invalid --warmup `{raw}`: {e}"))?;
             }
             "--workloads" => {
-                let raw = take_val(args, &mut i, "--workloads")?;
+                let raw = val()?;
                 let mut list = Vec::new();
                 for tok in raw.split(',') {
                     let tok = tok.trim();
@@ -1063,62 +1202,33 @@ fn parse_gpu_args(args: &[String], torch_env: Option<PathBuf>) -> Result<GpuCliA
                 }
                 cfg.workloads = list;
             }
-            "--runsc-bin" => {
-                cfg.runsc_bin = Some(PathBuf::from(take_val(args, &mut i, "--runsc-bin")?));
-            }
-            "--runsc-platform" => {
-                cfg.runsc_platform = take_val(args, &mut i, "--runsc-platform")?;
-            }
-            "--skip-runsc" => cfg.skip_runsc = true,
-            "--warden-bin" => {
-                cfg.warden_bin = Some(PathBuf::from(take_val(args, &mut i, "--warden-bin")?));
-            }
-            "--broker-bin" => {
-                cfg.broker_bin = Some(PathBuf::from(take_val(args, &mut i, "--broker-bin")?));
-            }
-            "--rvisor-platform" | "--platform" => {
-                let flag = args[i].as_str();
-                cfg.rvisor_platform = take_val(args, &mut i, flag)?;
-            }
-            "--image" => {
-                cfg.image = Some(take_val(args, &mut i, "--image")?);
-            }
-            "--blob-dir" => {
-                cfg.blob_dir = Some(PathBuf::from(take_val(args, &mut i, "--blob-dir")?));
-            }
-            "--rootfs" => {
-                cfg.rootfs = Some(PathBuf::from(take_val(args, &mut i, "--rootfs")?));
-            }
-            "--driver-layer" | "--nvidia-driver-layer" => {
-                let flag = args[i].as_str();
-                cfg.driver_layer = Some(PathBuf::from(take_val(args, &mut i, flag)?));
-            }
+            "--runsc-bin" => cfg.runsc_bin = Some(val()?.into()),
+            "--runsc-platform" => cfg.runsc_platform = val()?,
+            "--skip-runsc" => set_flag(&mut cfg.skip_runsc)?,
+            "--warden-bin" => cfg.warden_bin = Some(val()?.into()),
+            "--broker-bin" => cfg.broker_bin = Some(val()?.into()),
+            "--rvisor-platform" | "--platform" => cfg.rvisor_platform = val()?,
+            "--image" => cfg.image = Some(val()?),
+            "--blob-dir" => cfg.blob_dir = Some(val()?.into()),
+            "--rootfs" => cfg.rootfs = Some(val()?.into()),
+            "--driver-layer" | "--nvidia-driver-layer" => cfg.driver_layer = Some(val()?.into()),
             "--guest-uuid" => {
-                let raw = take_val(args, &mut i, "--guest-uuid")?;
-                if raw.eq_ignore_ascii_case("none") {
-                    cfg.guest_uuid = None;
-                } else {
-                    cfg.guest_uuid = Some(raw);
-                }
+                let raw = val()?;
+                cfg.guest_uuid = (!raw.eq_ignore_ascii_case("none")).then_some(raw);
             }
             "--guest-pci" => {
-                let raw = take_val(args, &mut i, "--guest-pci")?;
-                if raw.eq_ignore_ascii_case("none") || raw.is_empty() {
-                    cfg.guest_pci = None;
-                } else {
-                    cfg.guest_pci = Some(raw);
-                }
+                let raw = val()?;
+                cfg.guest_pci =
+                    (!raw.eq_ignore_ascii_case("none") && !raw.is_empty()).then_some(raw);
             }
-            "--torch-python" => {
-                cfg.torch_python = Some(PathBuf::from(take_val(args, &mut i, "--torch-python")?));
-            }
-            "--cold" => cfg.cold = true,
-            "--require-gpu" => cfg.require_gpu = true,
-            "--self-test" => cfg.self_test = true,
-            "--json" => json = true,
-            "--save" => save = Some(PathBuf::from(take_val(args, &mut i, "--save")?)),
-            "--compare" => compare = Some(PathBuf::from(take_val(args, &mut i, "--compare")?)),
-            other => return Err(format!("unknown `gpu` option: {other}")),
+            "--torch-python" => cfg.torch_python = Some(val()?.into()),
+            "--cold" => set_flag(&mut cfg.cold)?,
+            "--require-gpu" => set_flag(&mut cfg.require_gpu)?,
+            "--self-test" => set_flag(&mut cfg.self_test)?,
+            "--json" => set_flag(&mut json)?,
+            "--save" => save = Some(val()?.into()),
+            "--compare" => compare = Some(val()?.into()),
+            _ => return Err(format!("unknown `gpu` option: {raw_arg}")),
         }
         i += 1;
     }
@@ -1247,42 +1357,33 @@ fn parse_gpu_snapshot_args(args: &[String]) -> Result<GpuSnapshotCliAction, Stri
     let mut compare: Option<PathBuf> = None;
     let mut i = 1;
 
-    let take_val = |args: &[String], i: &mut usize, flag: &str| -> Result<String, String> {
-        *i += 1;
-        args.get(*i)
-            .cloned()
-            .ok_or_else(|| format!("{flag} requires an argument"))
-    };
-
     while i < args.len() {
-        match args[i].as_str() {
-            "-h" | "--help" => return Ok(GpuSnapshotCliAction::Help),
-            "--vram-sizes" => {
-                let raw = take_val(args, &mut i, "--vram-sizes")?;
-                cfg.vram_sizes = GpuSnapshotConfig::parse_vram_sizes(&raw)?;
+        let raw_arg = args[i].as_str();
+        let (flag, inline) = split_long_flag(raw_arg);
+        let mut val = || take_flag_val(args, &mut i, flag, inline);
+        let set_flag = |slot: &mut bool, v: bool| {
+            reject_inline_val(flag, inline)?;
+            *slot = v;
+            Ok::<(), String>(())
+        };
+        match flag {
+            "-h" | "--help" => {
+                reject_inline_val(flag, inline)?;
+                return Ok(GpuSnapshotCliAction::Help);
             }
+            "--vram-sizes" => cfg.vram_sizes = GpuSnapshotConfig::parse_vram_sizes(&val()?)?,
             "--runs" => {
-                let raw = take_val(args, &mut i, "--runs")?;
+                let raw = val()?;
                 cfg.runs = raw
                     .parse::<usize>()
                     .map_err(|e| format!("invalid --runs `{raw}`: {e}"))?;
             }
-            "--warden" | "--warden-bin" => {
-                let flag = args[i].as_str();
-                cfg.warden = Some(PathBuf::from(take_val(args, &mut i, flag)?));
-            }
-            "--gpuio-broker" | "--broker-bin" => {
-                let flag = args[i].as_str();
-                cfg.gpuio_broker = Some(PathBuf::from(take_val(args, &mut i, flag)?));
-            }
-            "--cuda-probe" => {
-                cfg.cuda_probe = Some(PathBuf::from(take_val(args, &mut i, "--cuda-probe")?));
-            }
-            "--uvm-probe" => {
-                cfg.uvm_probe = Some(PathBuf::from(take_val(args, &mut i, "--uvm-probe")?));
-            }
+            "--warden" | "--warden-bin" => cfg.warden = Some(val()?.into()),
+            "--gpuio-broker" | "--broker-bin" => cfg.gpuio_broker = Some(val()?.into()),
+            "--cuda-probe" => cfg.cuda_probe = Some(val()?.into()),
+            "--uvm-probe" => cfg.uvm_probe = Some(val()?.into()),
             "--gpu-uuids" => {
-                let raw = take_val(args, &mut i, "--gpu-uuids")?;
+                let raw = val()?;
                 let uuids: Vec<String> = raw
                     .split(',')
                     .map(|s| s.trim().to_owned())
@@ -1294,7 +1395,12 @@ fn parse_gpu_snapshot_args(args: &[String]) -> Result<GpuSnapshotCliAction, Stri
                 cfg.gpu_uuids = uuids;
             }
             "--json" => {
-                if let Some(next) = args.get(i + 1)
+                if let Some(v) = inline {
+                    if v.is_empty() {
+                        return Err("--json requires a non-empty path".to_owned());
+                    }
+                    json_path = Some(PathBuf::from(v));
+                } else if let Some(next) = args.get(i + 1)
                     && !next.starts_with('-')
                 {
                     i += 1;
@@ -1303,22 +1409,18 @@ fn parse_gpu_snapshot_args(args: &[String]) -> Result<GpuSnapshotCliAction, Stri
                     json_stdout = true;
                 }
             }
-            "--save" => {
-                json_path = Some(PathBuf::from(take_val(args, &mut i, "--save")?));
-            }
-            "--compare" => {
-                compare = Some(PathBuf::from(take_val(args, &mut i, "--compare")?));
-            }
+            "--save" => json_path = Some(val()?.into()),
+            "--compare" => compare = Some(val()?.into()),
             "--max-regression-pct" => {
-                let raw = take_val(args, &mut i, "--max-regression-pct")?;
+                let raw = val()?;
                 cfg.max_regression_pct = raw
                     .parse::<f64>()
                     .map_err(|e| format!("invalid --max-regression-pct `{raw}`: {e}"))?;
             }
-            "--allow-unavailable" => cfg.allow_unavailable = true,
-            "--require-native" => cfg.allow_unavailable = false,
-            "--self-test" => cfg.self_test = true,
-            other => return Err(format!("unknown `gpu-snapshot` option: {other}")),
+            "--allow-unavailable" => set_flag(&mut cfg.allow_unavailable, true)?,
+            "--require-native" => set_flag(&mut cfg.allow_unavailable, false)?,
+            "--self-test" => set_flag(&mut cfg.self_test, true)?,
+            _ => return Err(format!("unknown `gpu-snapshot` option: {raw_arg}")),
         }
         i += 1;
     }
@@ -1478,6 +1580,9 @@ fn main() {
             );
             println!("null-worker  Protocol null worker speaking rvisor-protocol (package N5)");
             println!("loadgen      Concurrent control-plane load generator (package N5)");
+            println!(
+                "chatter      Paced self-describing log stream generator for log-collection tests"
+            );
         }
         "join" => cmd_join(&args),
         "drain" => cmd_drain(&args),
@@ -1508,6 +1613,7 @@ fn main() {
         }
         "null-worker" => cmd_null_worker(&args),
         "loadgen" => cmd_loadgen(&args),
+        "chatter" => cmd_chatter(&args),
         "-V" | "--version" => println!("{}", rvisor_bench::version_string()),
         "-h" | "--help" | "help" => print_usage(),
         other => {
@@ -1540,8 +1646,14 @@ mod tests {
         };
         assert_eq!(config.iters, 3);
         assert_eq!(config.warmup, 1);
-        assert!(config.guest_uuid.is_none());
-        assert!(config.guest_pci.is_none());
+        assert_eq!(
+            config.guest_uuid.as_deref(),
+            Some(rvisor_bench::gpu::DEFAULT_GUEST_UUID)
+        );
+        assert_eq!(
+            config.guest_pci.as_deref(),
+            Some(rvisor_bench::gpu::DEFAULT_GUEST_PCI)
+        );
         assert!(!config.self_test);
         assert!(!json);
         assert!(save.is_none());
@@ -1624,10 +1736,66 @@ mod tests {
         assert!(parse_gpu_args(&s(&["gpu", "--workloads", "nope"]), None).is_err());
         assert!(parse_gpu_args(&s(&["gpu", "--image", "deadbeef"]), None).is_err());
         assert!(parse_gpu_args(&s(&["gpu", "--unknown-flag"]), None).is_err());
+        assert!(parse_gpu_args(&s(&["gpu", "--self-test=1"]), None).is_err());
+        assert!(parse_gpu_args(&s(&["gpu", "--skip-runsc=true"]), None).is_err());
         assert_eq!(
             parse_gpu_args(&s(&["gpu", "--help"]), None).unwrap(),
             GpuCliAction::Help
         );
+    }
+
+    #[test]
+    fn gpu_cli_accepts_equals_spelling() {
+        let both = |sub: &str, pairs: &[(&str, &str)]| {
+            let mut eq = vec![sub.to_owned()];
+            let mut sp = vec![sub.to_owned()];
+            for &(k, v) in pairs {
+                eq.push(format!("{k}={v}"));
+                sp.push(k.to_owned());
+                sp.push(v.to_owned());
+            }
+            (eq, sp)
+        };
+        let (eq, sp) = both(
+            "gpu",
+            &[
+                ("--iters", "5"),
+                ("--warmup", "2"),
+                ("--workloads", "nvidia-smi,ckpt_cycle"),
+                ("--runsc-bin", "/opt/runsc"),
+                ("--runsc-platform", "kvm"),
+                ("--warden-bin", "/opt/warden"),
+                ("--broker-bin", "/opt/broker"),
+                ("--rvisor-platform", "ptrace"),
+                ("--image", "abc123"),
+                ("--blob-dir", "/tmp/blobs"),
+                ("--driver-layer", "/tmp/layer"),
+                ("--guest-uuid", "none"),
+                ("--guest-pci", "none"),
+                ("--save", "/tmp/out.json"),
+                ("--compare", "/tmp/base.json"),
+            ],
+        );
+        assert_eq!(
+            parse_gpu_args(&eq, None).unwrap(),
+            parse_gpu_args(&sp, None).unwrap()
+        );
+
+        let (eq, sp) = both(
+            "gpu-snapshot",
+            &[
+                ("--vram-sizes", "64MiB,512MiB"),
+                ("--runs", "4"),
+                ("--warden", "/opt/w"),
+                ("--gpuio-broker", "/opt/b"),
+                ("--json", "/tmp/s.json"),
+            ],
+        );
+        assert_eq!(
+            parse_gpu_snapshot_args(&eq).unwrap(),
+            parse_gpu_snapshot_args(&sp).unwrap()
+        );
+        assert!(parse_gpu_snapshot_args(&s(&["gpu-snapshot", "--self-test=1"])).is_err());
     }
 
     #[test]
@@ -1745,5 +1913,89 @@ mod tests {
         let (code_err, msgs) = evaluate_gpu_snapshot_exit_code(&report, &cfg, true);
         assert_eq!(code_err, 1);
         assert!(msgs.iter().any(|m| m.contains("invariant check failed")));
+    }
+
+    #[test]
+    fn chatter_cli_parses_and_rejects_invalid_args() {
+        let act = parse_chatter_args(&s(&["chatter", "--bytes-per-sec", "1000"])).unwrap();
+        let ChatterCliAction::Run(cfg) = act else {
+            panic!("expected Run");
+        };
+        assert_eq!(cfg.bytes_per_sec, 1000);
+        assert_eq!(cfg.seconds, None);
+        assert_eq!(cfg.bytes, None);
+        assert_eq!(cfg.body, ChatterBody::Mixed);
+        assert_eq!(cfg.seed, 1);
+
+        let act = parse_chatter_args(&s(&[
+            "chatter",
+            "--bytes-per-sec",
+            "50000",
+            "--seconds",
+            "2.5",
+            "--bytes",
+            "4096",
+            "--body",
+            "traceback",
+            "--seed",
+            "99",
+        ]))
+        .unwrap();
+        let ChatterCliAction::Run(cfg) = act else {
+            panic!("expected Run");
+        };
+        assert_eq!(cfg.bytes_per_sec, 50_000);
+        assert_eq!(cfg.seconds, Some(2.5));
+        assert_eq!(cfg.bytes, Some(4096));
+        assert_eq!(cfg.body, ChatterBody::Traceback);
+        assert_eq!(cfg.seed, 99);
+
+        assert_eq!(
+            parse_chatter_args(&s(&["chatter", "--help"])).unwrap(),
+            ChatterCliAction::Help
+        );
+        assert!(parse_chatter_args(&s(&["chatter"])).is_err());
+        assert!(parse_chatter_args(&s(&["chatter", "--bytes-per-sec", "0"])).is_err());
+        assert!(
+            parse_chatter_args(&s(&["chatter", "--bytes-per-sec", "100", "--seconds", "0"]))
+                .is_err()
+        );
+        assert!(
+            parse_chatter_args(&s(&[
+                "chatter",
+                "--bytes-per-sec",
+                "100",
+                "--seconds",
+                "1e20"
+            ]))
+            .is_err()
+        );
+        assert!(
+            parse_chatter_args(&s(&[
+                "chatter",
+                "--bytes-per-sec",
+                "100",
+                "--seconds",
+                "inf"
+            ]))
+            .is_err()
+        );
+        assert!(
+            parse_chatter_args(&s(&[
+                "chatter",
+                "--bytes-per-sec",
+                "100",
+                "--seconds",
+                "NaN"
+            ]))
+            .is_err()
+        );
+        assert!(
+            parse_chatter_args(&s(&["chatter", "--bytes-per-sec", "100", "--bytes", "0"])).is_err()
+        );
+        assert!(
+            parse_chatter_args(&s(&["chatter", "--bytes-per-sec", "100", "--body", "nope"]))
+                .is_err()
+        );
     }
 }

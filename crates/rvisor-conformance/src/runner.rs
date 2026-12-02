@@ -1354,6 +1354,7 @@ fn run_rvisor_control_socket(
             argv,
             env,
             tty: false,
+            options: Default::default(),
         };
         let (spec_blob, _) = store
             .put_cold_boot_spec(&spec)
@@ -1479,15 +1480,20 @@ fn run_rvisor_control_socket(
         let exit_record = match first {
             Some(WardenControlMessage::Ready) => {
                 // 4. Wait for Exited (or Error) until deadline.
-                match read_warden_frame_until(&mut stream, deadline)? {
-                    Some(WardenControlMessage::Exited(rec)) => Some(rec),
-                    Some(WardenControlMessage::Error { code, message }) => {
-                        return Err(format!("warden returned Error({code}): {message}"));
+                loop {
+                    match read_warden_frame_until(&mut stream, deadline)? {
+                        Some(WardenControlMessage::GuestReady) => continue,
+                        Some(WardenControlMessage::Exited(rec)) => break Some(rec),
+                        Some(WardenControlMessage::Error { code, message }) => {
+                            return Err(format!("warden returned Error({code}): {message}"));
+                        }
+                        Some(other) => {
+                            return Err(format!(
+                                "unexpected warden message after Ready: {other:?}"
+                            ));
+                        }
+                        None => break None,
                     }
-                    Some(other) => {
-                        return Err(format!("unexpected warden message after Ready: {other:?}"));
-                    }
-                    None => None,
                 }
             }
             Some(WardenControlMessage::Exited(rec)) => Some(rec),

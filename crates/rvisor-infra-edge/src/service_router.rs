@@ -557,7 +557,10 @@ pub struct ServiceRouterConfig {
     /// dispatch require the directory to resolve the hostname to this `service_id` and
     /// `tenant_id`, and fail closed on unknown, unverified and revoked hosts. In production
     /// this is [`crate::api_client::ApiIngressDirectory`], so the router's view is the API's
-    /// `/v1/ingress/lookup` answer and cannot disagree with it.
+    /// `/v1/ingress/lookup` answer and cannot disagree with it. When the router's pool was
+    /// adopted by [`crate::api_client::ApiIngressDirectory::adopt_service_pool`], lookups
+    /// reconcile that same pool directly; if a separate pool was passed, hold settings are
+    /// copied onto it on every request.
     pub service_hosts: Option<Arc<dyn IngressDirectory>>,
     /// Default graceful drain timeout for replica scale-down and router shutdown (default: 30s).
     pub drain_timeout: Duration,
@@ -569,6 +572,8 @@ pub struct ServiceRouterConfig {
     pub upstream_h2_prior_knowledge: bool,
     /// Optional per-request/per-stream scale-from-zero hold coordinator and wakeup hook.
     pub scale_from_zero: Option<(Arc<ScaleFromZeroCoordinator>, Arc<dyn ReplicaWakeup>)>,
+    /// Optional periodic load reporter stopped and joined when the router shuts down or drops.
+    pub load_reporter: Option<Arc<crate::load_report::LoadReporter>>,
     /// Freshness TTL for [`BalancingPolicy::LeastLoadedReported`] scores before falling back
     /// to [`BalancingPolicy::LeastInFlight`] (default: 30s).
     pub load_ttl: Duration,
@@ -636,6 +641,7 @@ impl Default for ServiceRouterConfig {
             upstream_connect_timeout: Duration::from_secs(3),
             upstream_h2_prior_knowledge: false,
             scale_from_zero: None,
+            load_reporter: None,
             load_ttl: Duration::from_secs(30),
             host_lookups_per_sec: 50,
             known_hosts: Vec::new(),
@@ -662,6 +668,7 @@ impl fmt::Debug for ServiceRouterConfig {
                 &self.upstream_h2_prior_knowledge,
             )
             .field("scale_from_zero_enabled", &self.scale_from_zero.is_some())
+            .field("load_reporter_enabled", &self.load_reporter.is_some())
             .field("load_ttl", &self.load_ttl)
             .field("host_lookups_per_sec", &self.host_lookups_per_sec)
             .field("known_hosts", &self.known_hosts)
@@ -675,6 +682,13 @@ pub struct ServiceAutoscalerSignals {
     pub service_id: String,
     pub in_flight_requests: u64,
     pub held_requests: u64,
+    pub held_total: u64,
+    pub held_served: u64,
+    pub held_timed_out: u64,
+    pub held_rejected: u64,
+    pub held_wake_failed: u64,
+    /// Dropped while held, before any of the outcomes above (client went away).
+    pub held_abandoned: u64,
     pub active_connections: u64,
     pub ready_replicas: usize,
     pub draining_replicas: usize,
@@ -1691,6 +1705,12 @@ impl Body for RouterBody {
 struct RouterCounters {
     active_connections: AtomicU64,
     held_requests: AtomicU64,
+    held_total: AtomicU64,
+    held_served: AtomicU64,
+    held_timed_out: AtomicU64,
+    held_rejected: AtomicU64,
+    held_wake_failed: AtomicU64,
+    held_abandoned: AtomicU64,
     total_requests: AtomicU64,
     rejected_auth: AtomicU64,
     rejected_503: AtomicU64,
@@ -1702,6 +1722,12 @@ impl RouterCounters {
         Self {
             active_connections: AtomicU64::new(0),
             held_requests: AtomicU64::new(0),
+            held_total: AtomicU64::new(0),
+            held_served: AtomicU64::new(0),
+            held_timed_out: AtomicU64::new(0),
+            held_rejected: AtomicU64::new(0),
+            held_wake_failed: AtomicU64::new(0),
+            held_abandoned: AtomicU64::new(0),
             total_requests: AtomicU64::new(0),
             rejected_auth: AtomicU64::new(0),
             rejected_503: AtomicU64::new(0),
@@ -1741,10 +1767,12 @@ impl Drop for ActiveConnGuard {
 
 struct HeldRequestGuard<'a> {
     counter: &'a AtomicU64,
+    outcome: &'a AtomicU64,
 }
 
 impl Drop for HeldRequestGuard<'_> {
     fn drop(&mut self) {
+        self.outcome.fetch_add(1, Ordering::AcqRel);
         self.counter.fetch_sub(1, Ordering::AcqRel);
     }
 }
@@ -1761,24 +1789,33 @@ impl RouterCore {
 
         // 0. Host check FIRST: `404` on unknown, unverified or revoked hosts, `503` when no
         //    lookup can answer now, BEFORE auth, pool lookup, or wakeup.
-        if let Some(ref hosts) = self.config.service_hosts
-            && let Err(err) = check_request_domain(hosts.as_ref(), &self.config, &req, &meta)
-        {
-            let reason = match err {
-                IngressResolveError::Unavailable => {
-                    return build_error_response(
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        Some(1),
-                        "host lookup unavailable",
-                    );
+        if let Some(ref hosts) = self.config.service_hosts {
+            match check_request_domain(hosts.as_ref(), &self.config, &req, &meta) {
+                Ok(resolved) => {
+                    if !Arc::ptr_eq(&resolved.pool, &self.pool) {
+                        self.pool.set_hold_settings(
+                            resolved.pool.hold_timeout(),
+                            resolved.pool.max_held(),
+                        );
+                    }
                 }
-                IngressResolveError::CustomDomainRevoked => "custom domain revoked",
-                IngressResolveError::CustomDomainUnverified => "custom domain not verified",
-                IngressResolveError::NotFound | IngressResolveError::ReservedPlatformDomain => {
-                    "unknown service host"
+                Err(err) => {
+                    let reason = match err {
+                        IngressResolveError::Unavailable => {
+                            return build_error_response(
+                                StatusCode::SERVICE_UNAVAILABLE,
+                                Some(1),
+                                "host lookup unavailable",
+                            );
+                        }
+                        IngressResolveError::CustomDomainRevoked => "custom domain revoked",
+                        IngressResolveError::CustomDomainUnverified => "custom domain not verified",
+                        IngressResolveError::NotFound
+                        | IngressResolveError::ReservedPlatformDomain => "unknown service host",
+                    };
+                    return build_error_response(StatusCode::NOT_FOUND, None, reason);
                 }
-            };
-            return build_error_response(StatusCode::NOT_FOUND, None, reason);
+            }
         }
 
         // 1. Authentication gate — BEFORE touching the pool or triggering scale-from-zero!
@@ -1883,8 +1920,10 @@ impl RouterCore {
         }
 
         self.counters.held_requests.fetch_add(1, Ordering::AcqRel);
-        let _held_guard = HeldRequestGuard {
+        self.counters.held_total.fetch_add(1, Ordering::Relaxed);
+        let mut held = HeldRequestGuard {
             counter: &self.counters.held_requests,
+            outcome: &self.counters.held_abandoned,
         };
         let head_bytes = estimate_request_head_bytes(req);
 
@@ -1892,27 +1931,42 @@ impl RouterCore {
             .acquire_or_hold_async(&self.pool, head_bytes, ctx, load_ttl, Some(wakeup))
             .await
         {
-            Ok(lease) => Ok(lease),
-            Err(ScaleFromZeroError::ColdStartTimeout) => Err((
-                StatusCode::SERVICE_UNAVAILABLE,
-                Some(1),
-                "scale-from-zero cold start timed out",
-            )),
-            Err(ScaleFromZeroError::HoldLimitExceeded) => Err((
-                StatusCode::SERVICE_UNAVAILABLE,
-                Some(2),
-                "scale-from-zero hold limit exceeded",
-            )),
-            Err(ScaleFromZeroError::NoReadyReplicas) => Err((
-                StatusCode::SERVICE_UNAVAILABLE,
-                Some(1),
-                "no ready replicas",
-            )),
-            Err(ScaleFromZeroError::WakeupFailed(_)) => Err((
-                StatusCode::SERVICE_UNAVAILABLE,
-                Some(2),
-                "scale-from-zero replica wakeup failed",
-            )),
+            Ok(lease) => {
+                held.outcome = &self.counters.held_served;
+                Ok(lease)
+            }
+            Err(ScaleFromZeroError::ColdStartTimeout) => {
+                held.outcome = &self.counters.held_timed_out;
+                Err((
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Some(1),
+                    "scale-from-zero cold start timed out",
+                ))
+            }
+            Err(ScaleFromZeroError::HoldLimitExceeded) => {
+                held.outcome = &self.counters.held_rejected;
+                Err((
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Some(2),
+                    "scale-from-zero hold limit exceeded",
+                ))
+            }
+            Err(ScaleFromZeroError::NoReadyReplicas) => {
+                held.outcome = &self.counters.held_rejected;
+                Err((
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Some(1),
+                    "no ready replicas",
+                ))
+            }
+            Err(ScaleFromZeroError::WakeupFailed(_)) => {
+                held.outcome = &self.counters.held_wake_failed;
+                Err((
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Some(2),
+                    "scale-from-zero replica wakeup failed",
+                ))
+            }
         }
     }
 
@@ -2351,7 +2405,7 @@ fn check_request_domain(
     config: &ServiceRouterConfig,
     req: &Request<Incoming>,
     meta: &ConnMeta,
-) -> Result<(), IngressResolveError> {
+) -> Result<ResolvedService, IngressResolveError> {
     if req.headers().get_all(header::HOST).iter().count() > 1 {
         return Err(IngressResolveError::NotFound);
     }
@@ -2381,8 +2435,7 @@ fn check_request_domain(
 
     // Only a valid DNS name of at most 253 bytes is worth a directory lookup.
     let host = normalize_dns_hostname(effective).map_err(|_| IngressResolveError::NotFound)?;
-    resolve_service_host(hosts, &config.service_id, config.tenant_id, &host)?;
-    Ok(())
+    resolve_service_host(hosts, &config.service_id, config.tenant_id, &host)
 }
 
 /// Resolve `host` and require it to be `service_id`'s, owned by `tenant_id`. A cache miss on
@@ -3097,6 +3150,12 @@ impl ServiceRouter {
             service_id: self.core.config.service_id.clone(),
             in_flight_requests: self.core.pool.total_in_flight(),
             held_requests: self.core.counters.held_requests.load(Ordering::Acquire),
+            held_total: self.core.counters.held_total.load(Ordering::Acquire),
+            held_served: self.core.counters.held_served.load(Ordering::Acquire),
+            held_timed_out: self.core.counters.held_timed_out.load(Ordering::Acquire),
+            held_rejected: self.core.counters.held_rejected.load(Ordering::Acquire),
+            held_wake_failed: self.core.counters.held_wake_failed.load(Ordering::Acquire),
+            held_abandoned: self.core.counters.held_abandoned.load(Ordering::Acquire),
             active_connections: self
                 .core
                 .counters
@@ -3269,6 +3328,9 @@ impl ServiceRouter {
         if let Some(h) = self.runtime_thread.take() {
             let _ = h.join();
         }
+        if let Some(ref reporter) = self.core.config.load_reporter {
+            reporter.stop();
+        }
         report
     }
 
@@ -3300,6 +3362,9 @@ impl ServiceRouter {
         if let Some(h) = self.runtime_thread.take() {
             let _ = tokio::task::spawn_blocking(move || h.join()).await;
         }
+        if let Some(reporter) = self.core.config.load_reporter.clone() {
+            let _ = tokio::task::spawn_blocking(move || reporter.stop()).await;
+        }
         report
     }
 }
@@ -3315,6 +3380,9 @@ impl Drop for ServiceRouter {
         }
         if let Some(h) = self.runtime_thread.take() {
             let _ = h.join();
+        }
+        if let Some(ref reporter) = self.core.config.load_reporter {
+            reporter.stop();
         }
     }
 }

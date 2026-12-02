@@ -45,7 +45,9 @@ pub use cron::{
 pub use error::{Error, Result};
 pub use functions::{
     CreateFunctionPoolRequest, DeleteFunctionPoolResponse, FunctionPool, FunctionPoolList,
-    MAX_FUNCTION_NAME_LEN, MAX_SCALE_WINDOW_MS, UpdateFunctionPoolRequest, validate_function_name,
+    FunctionQueueSample, FunctionRevision, FunctionRevisionStatus, FunctionStatus,
+    MAX_FUNCTION_NAME_LEN, MAX_SCALE_WINDOW_MS, RetireFunctionRevisionResponse,
+    ScaleFunctionRequest, ScaleFunctionResponse, UpdateFunctionPoolRequest, validate_function_name,
 };
 pub use ingress_certs::{
     AcmeChallengeRecord, CertificateList, CertificateMetadata, StoreCertificateRequest,
@@ -59,8 +61,9 @@ pub use rvisor_protocol::constraints::{
     VERSION_ENDPOINT_PATH, X_RVISOR_BINARY_VERSION_HEADER,
 };
 pub use rvisor_protocol::{
-    Attempt, BINARY_VERSION, BINARY_VERSION_TAG, Digest, ExitReason, JobId, JobRuntime, JobTier,
-    PlacementEpoch, PreemptionOutcome, RequestId, ShapeClassId, WorkerId,
+    Attempt, BINARY_VERSION, BINARY_VERSION_TAG, DEFAULT_EXEC_TIMEOUT_MS, Digest, ExitReason,
+    JobId, JobRuntime, JobTier, MAX_EXEC_TIMEOUT_MS, PlacementEpoch, PreemptionOutcome, RequestId,
+    ShapeClassId, WorkerId,
 };
 pub use rvisor_rpc::edge::{ExecStreamChunk, ExecStreamRequest};
 pub use types::{

@@ -17,7 +17,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rvisor_infra_log::{JobState, LogClient};
 use rvisor_protocol::{
-    AdmitDecision, AffinityHint, BlobClass, BlobTag, CreateFlags, CreateMode, ExitReason,
+    AdmitDecision, AffinityHint, BlobClass, BlobId, BlobTag, CreateFlags, CreateMode, ExitReason,
     ExitRecord, ExitReport, FrameHeader, HashAlgorithm, HostArch, HostProbe, JobCreateRequest,
     JobId, JobKind, JobTier, JoinRequest, JoinResponse, PreemptionOutcome, RECORD_VERSION,
     ReadyOutcome, RefusalReason, RequestId, SpawnAdmitReply, SpawnReadyEvent, SpawnSource,
@@ -464,6 +464,7 @@ fn n3_placement_refusal_retry_and_on_demand_tier_excludes_reclaimable_workers() 
                 exit_code: 0,
                 exited_at_unix_ms: now + 100,
             },
+            result: BlobId::ZERO,
         }),
         22,
     );
@@ -590,6 +591,7 @@ fn n3_placement_refusal_retry_and_on_demand_tier_excludes_reclaimable_workers() 
             exit_code: 0,
             exited_at_unix_ms: now + 250,
         },
+        result: BlobId::ZERO,
     });
     let expected_ack = WorkerMessage::ExitAck {
         job_id: second_attempt.job_id,

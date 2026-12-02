@@ -333,8 +333,10 @@ fn populate_volume_with_live_roots(
             seq: 0,
             request: VolumeRequest::OpenSession {
                 volume_id: vol_id,
+                tenant_id: 77,
                 job_id,
                 placement_epoch: PlacementEpoch(1),
+                client_instance: 0,
                 held_leases: Vec::new(),
             },
         })
@@ -1045,5 +1047,354 @@ fn cli_registry_mtls_live_pem_hot_reload_survives_bad_write_and_full_root_rotati
     assert!(
         g1_client.request("GET", "/healthz", &[]).is_err(),
         "retired G1 client must be rejected after G2 trust-bundle hot-reload"
+    );
+}
+
+#[cfg(unix)]
+fn atomic_write_pem(path: &Path, content: &str) {
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_extension(format!("tmp-{}-{seq}", std::process::id()));
+    fs::write(&tmp, content).expect("write temp pem file");
+    fs::rename(&tmp, path).expect("atomic rename pem file");
+}
+
+#[cfg(unix)]
+fn write_svid_pems_atomic(
+    cert_path: &Path,
+    key_path: &Path,
+    bundle_path: &Path,
+    leaf: &LeafSvid,
+    authority: &TwoLoopAuthority,
+) {
+    let mut cert_pem = String::new();
+    for c in &leaf.cert_chain_der {
+        cert_pem.push_str(&encode_pem("CERTIFICATE", c.as_ref()));
+    }
+    atomic_write_pem(cert_path, &cert_pem);
+    atomic_write_pem(
+        key_path,
+        &encode_pem("PRIVATE KEY", &leaf.private_key_pkcs8_der),
+    );
+    let mut bundle_pem = String::new();
+    for anchor in authority.trust_bundle_store().current().anchors() {
+        bundle_pem.push_str(&encode_pem("CERTIFICATE", &anchor.raw_der));
+    }
+    atomic_write_pem(bundle_path, &bundle_pem);
+}
+
+#[cfg(unix)]
+fn send_sighup(child: &Child) {
+    let status = Command::new("kill")
+        .args(["-HUP", &child.id().to_string()])
+        .status()
+        .expect("invoke kill -HUP");
+    assert!(status.success(), "kill -HUP failed: {status}");
+}
+
+#[cfg(unix)]
+fn wait_stderr_occurrences(stderr_path: &Path, needle: &str, min_count: usize, timeout: Duration) {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let content = fs::read_to_string(stderr_path).unwrap_or_default();
+        if content.matches(needle).count() >= min_count {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for {min_count} occurrence(s) of {needle:?} in {}; stderr:\n{content}",
+            stderr_path.display()
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn cli_registry_mtls_sighup_rotation_inbound_and_outbound_volume() {
+    let dir = TempDir::new("cli-sighup-rot");
+    let now = now_unix_secs();
+    let mut authority = new_authority(now);
+
+    let blob_dir = dir.join("blobs");
+    let state_dir = dir.join("state");
+    let addr_file = dir.join("reg.addr");
+    let stderr_file = dir.join("reg.stderr");
+    let store = Arc::new(LocalDirStore::open(&blob_dir).unwrap());
+
+    let reg_svid =
+        SvidId::from_role(TRUST_DOMAIN, &SvidRole::api(REGION, "registry-sighup")).unwrap();
+    let worker_svid =
+        SvidId::from_role(TRUST_DOMAIN, &SvidRole::worker(REGION, "worker-sighup")).unwrap();
+    let vol_svid =
+        SvidId::from_role(TRUST_DOMAIN, &SvidRole::log(REGION, "vol-sighup", "node-1")).unwrap();
+    let wrong_svid =
+        SvidId::from_role(TRUST_DOMAIN, &SvidRole::api(REGION, "registry-wrong")).unwrap();
+
+    // Generation 1 credentials for volume server, registry, and worker client.
+    let vol_leaf_g1 = authority
+        .issue_leaf(&vol_svid, now, DEFAULT_LEAF_TTL_SECS)
+        .unwrap();
+    let (vol_cert, vol_key, vol_bundle) =
+        write_svid_pems(dir.path(), "vol", &vol_leaf_g1, &authority);
+    let vol_mat = rvisor_infra_volume::load_svid_from_pem_files(
+        &vol_cert,
+        &vol_key,
+        &vol_bundle,
+        TRUST_DOMAIN,
+    )
+    .expect("load volume SVID material");
+    let vol_server_tls = rvisor_infra_volume::VolumeRaftMtlsConfig::new(
+        Arc::clone(&vol_mat.resolver),
+        vol_mat.trust_bundle.clone(),
+        TRUST_DOMAIN,
+        REGION,
+    )
+    .with_cluster("vol-sighup")
+    .build_rvvm_server_tls([SvidRoleKind::Api, SvidRoleKind::Worker])
+    .expect("build volume server TLS");
+    let (svc, _srv, vol_addr) = start_real_volume_leader(
+        dir.join("vol-wal"),
+        Arc::clone(&store) as Arc<dyn BlobStore>,
+        Some(vol_server_tls),
+    );
+    let (tree_root, tail_blob) =
+        populate_volume_with_live_roots(&svc, &store, 200, b"sighup-live-volume-data");
+    let (orphan_g1, _) = store.put_data(b"sighup-orphan-g1").unwrap();
+    thread::sleep(Duration::from_millis(20));
+
+    let reg_leaf_g1 = authority
+        .issue_leaf(&reg_svid, now, DEFAULT_LEAF_TTL_SECS)
+        .unwrap();
+    let worker_leaf_g1 = authority
+        .issue_leaf(&worker_svid, now, DEFAULT_LEAF_TTL_SECS)
+        .unwrap();
+    let g1_bundle = authority.trust_bundle_store().current();
+    let g1_client_tls = build_mtls_client_config(
+        Arc::new(RotatingSvidStore::new(&worker_leaf_g1).unwrap()),
+        TrustBundleStore::new((*g1_bundle).clone()),
+        PeerPolicy::exact(reg_svid.clone()),
+    )
+    .unwrap();
+    let (cert_path, key_path, bundle_path) =
+        write_svid_pems(dir.path(), "reg", &reg_leaf_g1, &authority);
+
+    let stderr_handle = fs::File::create(&stderr_file).expect("create stderr file");
+    let child = Command::new(env!("CARGO_BIN_EXE_rvisor-infra-registry"))
+        .args([
+            "--listen",
+            "127.0.0.1:0",
+            "--blob-dir",
+            blob_dir.to_str().unwrap(),
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "--addr-file",
+            addr_file.to_str().unwrap(),
+            "--volume-addr",
+            &vol_addr,
+            "--freshness-ms",
+            "0",
+            "--max-commit-ms",
+            "0",
+            "--clock-slack-ms",
+            "0",
+            "--grace-ms",
+            "1",
+            "--tls-cert",
+            cert_path.to_str().unwrap(),
+            "--tls-key",
+            key_path.to_str().unwrap(),
+            "--tls-trust-bundle",
+            bundle_path.to_str().unwrap(),
+            "--tls-trust-domain",
+            TRUST_DOMAIN,
+            "--tls-region",
+            REGION,
+            "--tls-client-roles",
+            "worker,api",
+            "--tls-volume-cluster",
+            "vol-sighup",
+            "--tls-reload-interval-ms",
+            "0",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::from(stderr_handle))
+        .spawn()
+        .expect("spawn rvisor-infra-registry with --tls-reload-interval-ms 0");
+    let mut child_guard = ChildGuard(Some(child));
+
+    let bound_addr = wait_addr_file(&addr_file, Duration::from_secs(10));
+    let reg_sni = parse_server_name("registry.rvisor.internal").unwrap();
+    let g1_client = RegistryMtlsClient::new(
+        bound_addr,
+        reg_sni.clone(),
+        g1_client_tls,
+        Duration::from_secs(5),
+    )
+    .unwrap();
+
+    // 1. G1 inbound HTTPS + outbound volume GC walk both succeed.
+    assert_eq!(
+        g1_client.request("GET", "/healthz", &[]).unwrap().status,
+        200
+    );
+    let gc1 = g1_client.request("POST", "/v1/gc/run", &[]).unwrap();
+    assert_eq!(gc1.status, 200);
+    assert!(store.head(&tree_root).unwrap().is_some());
+    assert!(store.head(&tail_blob).unwrap().is_some());
+    assert!(store.head(&orphan_g1).unwrap().is_none());
+
+    // 2. Rotate Root CA + issue G2 leaves + retire G1 root.
+    authority
+        .rotate_root(now, DEFAULT_ROOT_TTL_SECS, DEFAULT_INTERMEDIATE_TTL_SECS)
+        .unwrap();
+    let vol_leaf_g2 = authority
+        .issue_leaf(&vol_svid, now, DEFAULT_LEAF_TTL_SECS)
+        .unwrap();
+    let reg_leaf_g2 = authority
+        .issue_leaf(&reg_svid, now, DEFAULT_LEAF_TTL_SECS)
+        .unwrap();
+    let worker_leaf_g2 = authority
+        .issue_leaf(&worker_svid, now, DEFAULT_LEAF_TTL_SECS)
+        .unwrap();
+    authority.retire_previous_root();
+
+    let g2_bundle = authority.trust_bundle_store().current();
+    assert_eq!(g2_bundle.anchors().len(), 1, "only G2 root remains");
+
+    // Hot-reload volume server to G2-only, then atomically replace registry PEMs and SIGHUP.
+    write_svid_pems_atomic(&vol_cert, &vol_key, &vol_bundle, &vol_leaf_g2, &authority);
+    vol_mat
+        .reload_from_pem_files(&vol_cert, &vol_key, &vol_bundle)
+        .expect("reload volume server to G2");
+    write_svid_pems_atomic(
+        &cert_path,
+        &key_path,
+        &bundle_path,
+        &reg_leaf_g2,
+        &authority,
+    );
+
+    send_sighup(child_guard.0.as_ref().expect("registry child"));
+    wait_stderr_occurrences(
+        &stderr_file,
+        "reloaded SVID PEM on SIGHUP",
+        1,
+        Duration::from_secs(5),
+    );
+    assert!(
+        child_guard
+            .0
+            .as_mut()
+            .expect("child")
+            .try_wait()
+            .expect("try_wait")
+            .is_none(),
+        "registry must stay alive after SIGHUP"
+    );
+
+    let g2_client_tls = build_mtls_client_config(
+        Arc::new(RotatingSvidStore::new(&worker_leaf_g2).unwrap()),
+        TrustBundleStore::new((*g2_bundle).clone()),
+        PeerPolicy::exact(reg_svid),
+    )
+    .unwrap();
+    let g2_client =
+        RegistryMtlsClient::new(bound_addr, reg_sni, g2_client_tls, Duration::from_secs(5))
+            .unwrap();
+
+    // Put a second orphan blob and verify G2 inbound HTTPS + G2 outbound volume GC walk succeed!
+    let (orphan_g2, _) = store.put_data(b"sighup-orphan-g2").unwrap();
+    thread::sleep(Duration::from_millis(20));
+
+    assert_eq!(
+        g2_client.request("GET", "/healthz", &[]).unwrap().status,
+        200
+    );
+    let gc2 = g2_client.request("POST", "/v1/gc/run", &[]).unwrap();
+    assert_eq!(
+        gc2.status,
+        200,
+        "G2 outbound volume GC must succeed after SIGHUP: {}",
+        String::from_utf8_lossy(&gc2.body)
+    );
+    assert!(store.head(&tree_root).unwrap().is_some());
+    assert!(store.head(&tail_blob).unwrap().is_some());
+    assert!(store.head(&orphan_g2).unwrap().is_none());
+
+    // Retired G1 client must now be rejected.
+    assert!(
+        g1_client.request("GET", "/healthz", &[]).is_err(),
+        "retired G1 client must be rejected after SIGHUP rotation to G2"
+    );
+
+    // 3. Corrupt PEM + SIGHUP -> stays alive, logs failure, keeps G2 active.
+    let saved_g2_key = fs::read_to_string(&key_path).unwrap();
+    atomic_write_pem(
+        &key_path,
+        "-----BEGIN PRIVATE KEY-----\ncorrupt-key\n-----END PRIVATE KEY-----\n",
+    );
+    send_sighup(child_guard.0.as_ref().expect("registry child"));
+    wait_stderr_occurrences(
+        &stderr_file,
+        "SIGHUP SVID PEM reload failed",
+        1,
+        Duration::from_secs(5),
+    );
+    assert!(
+        child_guard
+            .0
+            .as_mut()
+            .expect("child")
+            .try_wait()
+            .expect("try_wait")
+            .is_none(),
+        "registry must stay alive after corrupt PEM SIGHUP"
+    );
+    assert_eq!(
+        g2_client.request("GET", "/healthz", &[]).unwrap().status,
+        200
+    );
+    assert_eq!(
+        g2_client.request("POST", "/v1/gc/run", &[]).unwrap().status,
+        200
+    );
+    atomic_write_pem(&key_path, &saved_g2_key);
+
+    // 4. Valid G2-signed PEM with WRONG SPIFFE ID + SIGHUP -> rejected, keeps G2 active.
+    let wrong_leaf_g2 = authority
+        .issue_leaf(&wrong_svid, now, DEFAULT_LEAF_TTL_SECS)
+        .unwrap();
+    write_svid_pems_atomic(
+        &cert_path,
+        &key_path,
+        &bundle_path,
+        &wrong_leaf_g2,
+        &authority,
+    );
+    send_sighup(child_guard.0.as_ref().expect("registry child"));
+    wait_stderr_occurrences(
+        &stderr_file,
+        "SIGHUP SVID PEM reload failed",
+        2,
+        Duration::from_secs(5),
+    );
+    assert!(
+        child_guard
+            .0
+            .as_mut()
+            .expect("child")
+            .try_wait()
+            .expect("try_wait")
+            .is_none(),
+        "registry must stay alive after wrong-SPIFFE-ID SIGHUP"
+    );
+    assert_eq!(
+        g2_client.request("GET", "/healthz", &[]).unwrap().status,
+        200
+    );
+    assert_eq!(
+        g2_client.request("POST", "/v1/gc/run", &[]).unwrap().status,
+        200
     );
 }

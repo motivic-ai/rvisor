@@ -1,10 +1,13 @@
 //! Bounded guest exec messages shared by the API, worker, and warden.
 use crate::peer_auth::PeerAuth;
 use crate::worker::{Cursor, put_str, put_u16, put_u32, put_u64};
-use crate::{JobId, LeaderTerm, LeaseTerm, PlacementEpoch, WireError};
+use crate::{JobId, LeaderTerm, LeaseTerm, PlacementEpoch, RequestId, WireError};
 
 pub const MAX_EXEC_OUTPUT_BYTES: usize = 1024 * 1024;
-const MAX_ENTRIES: usize = 4096;
+pub const MAX_EXEC_ENTRIES: usize = 4096;
+pub const DEFAULT_EXEC_TIMEOUT_MS: u64 = 60_000;
+pub const MAX_EXEC_TIMEOUT_MS: u64 = 3_600_000;
+pub const EXEC_REQUEST_WINDOW_MS: u64 = 60_000;
 const MAX_INPUT_BYTES: usize = 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -12,20 +15,20 @@ pub struct WardenExec {
     pub argv: Vec<String>,
     pub env: Vec<(String, String)>,
     pub workdir: Option<String>,
-    pub timeout_ms: Option<u64>,
+    pub timeout_ms: u64,
 }
 
 impl WardenExec {
     pub fn validate(&self) -> Result<(), WireError> {
         if self.argv.is_empty()
             || self.argv[0].is_empty()
-            || self.argv.len() > MAX_ENTRIES
-            || self.env.len() > MAX_ENTRIES
+            || self.argv.len() > MAX_EXEC_ENTRIES
+            || self.env.len() > MAX_EXEC_ENTRIES
             || self
                 .env
                 .iter()
                 .any(|(k, _)| k.is_empty() || k.contains('='))
-            || self.timeout_ms == Some(0)
+            || !(1..=MAX_EXEC_TIMEOUT_MS).contains(&self.timeout_ms)
             || self.workdir.as_deref() == Some("")
         {
             return Err(WireError::InvalidField("exec arguments"));
@@ -59,7 +62,7 @@ impl WardenExec {
             put_str(out, v)?;
         }
         put_str(out, self.workdir.as_deref().unwrap_or(""))?;
-        put_u64(out, self.timeout_ms.unwrap_or(0));
+        put_u64(out, self.timeout_ms);
         Ok(())
     }
     pub(crate) fn decode(c: &mut Cursor<'_>) -> Result<Self, WireError> {
@@ -67,26 +70,26 @@ impl WardenExec {
             return Err(WireError::InvalidField("exec argument bytes"));
         }
         let argc = usize::from(c.get_u16()?);
-        if argc == 0 || argc > MAX_ENTRIES {
+        if argc == 0 || argc > MAX_EXEC_ENTRIES {
             return Err(WireError::InvalidField("exec argc"));
         }
         let argv = (0..argc)
             .map(|_| c.get_str("exec argv"))
             .collect::<Result<Vec<_>, _>>()?;
         let envc = usize::from(c.get_u16()?);
-        if envc > MAX_ENTRIES {
+        if envc > MAX_EXEC_ENTRIES {
             return Err(WireError::InvalidField("exec environment"));
         }
         let env = (0..envc)
             .map(|_| Ok((c.get_str("exec env key")?, c.get_str("exec env value")?)))
             .collect::<Result<Vec<_>, WireError>>()?;
         let dir = c.get_str("exec workdir")?;
-        let ms = c.get_u64()?;
+        let timeout_ms = c.get_u64()?;
         let req = Self {
             argv,
             env,
             workdir: (!dir.is_empty()).then_some(dir),
-            timeout_ms: (ms != 0).then_some(ms),
+            timeout_ms,
         };
         req.validate()?;
         Ok(req)
@@ -164,6 +167,8 @@ pub struct WorkerExecRequest {
     pub lease_term: LeaseTerm,
     pub job_id: JobId,
     pub epoch: PlacementEpoch,
+    pub request_id: RequestId,
+    pub issued_unix_ms: u64,
     pub exec: WardenExec,
     pub auth: PeerAuth,
 }

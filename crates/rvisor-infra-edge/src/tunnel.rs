@@ -106,6 +106,8 @@ impl TunnelFlags {
     pub const ENCRYPTED: Self = Self(1 << 6);
     /// Header + payload are authenticated with a 32-byte intra-region HMAC-SHA256 trailer.
     pub const AUTHENTICATED: Self = Self(1 << 7);
+    /// Edge-initiated ingress packet (edge -> switch) or its reply (switch -> edge).
+    pub const EDGE_INGRESS: Self = Self(1 << 8);
 
     #[inline]
     pub const fn union(self, other: Self) -> Self {
@@ -139,6 +141,8 @@ pub const TUNNEL_FLAG_EGRESS_OUTBOUND: u16 = TunnelFlags::EGRESS_OUTBOUND.0;
 pub const TUNNEL_FLAG_ENCRYPTED: u16 = TunnelFlags::ENCRYPTED.0;
 /// Header + payload carry a 32-byte intra-region HMAC-SHA256 trailer (`1 << 7`).
 pub const TUNNEL_FLAG_AUTHENTICATED: u16 = TunnelFlags::AUTHENTICATED.0;
+/// Edge-initiated ingress packet or its reply (`1 << 8`).
+pub const TUNNEL_FLAG_EDGE_INGRESS: u16 = TunnelFlags::EDGE_INGRESS.0;
 
 /// Discriminant for canonical UDP tunnel frames (`TunnelHeader` byte 5).
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]

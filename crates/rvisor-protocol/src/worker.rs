@@ -9,8 +9,8 @@ use crate::peer_auth::{PEER_AUTH_LEN, PeerAuth};
 use crate::records::ExitRecord;
 use crate::{
     CONSOLE_PROTOCOL_VERSION, DEFAULT_FRAME_VERSION, FRAME_MAGIC, JOIN_GPU_CLASSES_VERSION,
-    MAX_FRAME_PAYLOAD_LEN, SPAWN_BARE_PROTOCOL_VERSION, SPAWN_TENANT_PROTOCOL_VERSION, WireError,
-    is_supported_version,
+    MAX_FRAME_PAYLOAD_LEN, PROTOCOL_VERSION, SPAWN_BARE_PROTOCOL_VERSION,
+    SPAWN_TENANT_PROTOCOL_VERSION, WireError, is_supported_version,
 };
 
 /// A session version, or a `JoinRequest` at [`JOIN_GPU_CLASSES_VERSION`].
@@ -196,6 +196,9 @@ pub enum SpawnSource {
     /// is a data blob holding the executable, started directly by the worker with no warden.
     /// On the wire from [`SPAWN_BARE_PROTOCOL_VERSION`]; an older frame cannot carry it.
     Bare { spec: BlobId },
+    /// Run a [`crate::JobKind::ImageBuild`] job: the spec index blob is an `ImageBuildSpec`
+    /// (`RVBS`), executed by the worker's build runner with no sandbox.
+    ImageBuild { spec: BlobId },
 }
 
 /// Resource limits for a spawned job.
@@ -374,6 +377,9 @@ pub struct DrainResponse {
 pub struct ExitReport {
     pub lease_term: LeaseTerm,
     pub record: ExitRecord,
+    /// The job's result blob, [`BlobId::ZERO`] when the job has none; for an image build it is
+    /// the build result index, whose references are the final image and then the build index.
+    pub result: BlobId,
 }
 
 /// Per-shard placement watermark included in [`TelemetryBatch`] so a scheduler
@@ -805,6 +811,10 @@ impl WorkerMessage {
                             payload.push(2);
                             payload.extend_from_slice(&spec.to_bytes());
                         }
+                        SpawnSource::ImageBuild { spec } => {
+                            payload.push(3);
+                            payload.extend_from_slice(&spec.to_bytes());
+                        }
                     }
                     payload.push(item.mode as u8);
                     put_u32(&mut payload, item.limits.cpu_millis);
@@ -892,6 +902,7 @@ impl WorkerMessage {
             Self::ExitReport(m) => {
                 put_u64(&mut payload, m.lease_term.0);
                 payload.extend_from_slice(&m.record.encode()?);
+                payload.extend_from_slice(&m.result.to_bytes());
                 Self::MSG_EXIT_REPORT
             }
             Self::ExitAck {
@@ -989,19 +1000,21 @@ impl WorkerMessage {
                 return Err(WireError::UnsupportedVersion(version));
             }
             Self::ExecRequest(m) => {
-                if version < crate::EXEC_PROTOCOL_VERSION {
+                if version < PROTOCOL_VERSION {
                     return Err(WireError::UnsupportedVersion(version));
                 }
                 put_u64(&mut payload, m.leader_term.0);
                 put_u64(&mut payload, m.lease_term.0);
                 payload.extend_from_slice(&m.job_id.to_le_bytes());
                 put_u64(&mut payload, m.epoch.0);
+                payload.extend_from_slice(&m.request_id);
+                put_u64(&mut payload, m.issued_unix_ms);
                 m.exec.encode(&mut payload)?;
                 payload.extend_from_slice(&m.auth);
                 Self::MSG_EXEC_REQ
             }
             Self::ExecResponse(m) => {
-                if version < crate::EXEC_PROTOCOL_VERSION {
+                if version < PROTOCOL_VERSION {
                     return Err(WireError::UnsupportedVersion(version));
                 }
                 payload.extend_from_slice(&m.job_id.to_le_bytes());
@@ -1215,6 +1228,10 @@ impl WorkerMessage {
                             let spec = BlobId::from_bytes(cur.get_array::<33>()?);
                             SpawnSource::Bare { spec }
                         }
+                        3 => {
+                            let spec = BlobId::from_bytes(cur.get_array::<33>()?);
+                            SpawnSource::ImageBuild { spec }
+                        }
                         v => {
                             return Err(WireError::InvalidDiscriminant {
                                 field: "spawn_item.source",
@@ -1397,7 +1414,12 @@ impl WorkerMessage {
                 let lease_term = LeaseTerm(cur.get_u64()?);
                 let rec_bytes = cur.get_array::<{ ExitRecord::WIRE_LEN }>()?;
                 let record = ExitRecord::decode(&rec_bytes)?;
-                Self::ExitReport(ExitReport { lease_term, record })
+                let result = BlobId::from_bytes(cur.get_array::<{ BlobId::WIRE_LEN }>()?);
+                Self::ExitReport(ExitReport {
+                    lease_term,
+                    record,
+                    result,
+                })
             }
             Self::MSG_EXIT_ACK => Self::ExitAck {
                 job_id: JobId::from_le_bytes(cur.get_array::<10>()?),
@@ -1541,17 +1563,19 @@ impl WorkerMessage {
                     message,
                 })
             }
-            Self::MSG_EXEC_REQ if version >= crate::EXEC_PROTOCOL_VERSION => {
+            Self::MSG_EXEC_REQ if version >= PROTOCOL_VERSION => {
                 Self::ExecRequest(crate::WorkerExecRequest {
                     leader_term: LeaderTerm(cur.get_u64()?),
                     lease_term: LeaseTerm(cur.get_u64()?),
                     job_id: JobId::from_le_bytes(cur.get_array::<10>()?),
                     epoch: PlacementEpoch(cur.get_u64()?),
+                    request_id: cur.get_array::<16>()?,
+                    issued_unix_ms: cur.get_u64()?,
                     exec: crate::WardenExec::decode(&mut cur)?,
                     auth: cur.get_array::<PEER_AUTH_LEN>()?,
                 })
             }
-            Self::MSG_EXEC_RESP if version >= crate::EXEC_PROTOCOL_VERSION => {
+            Self::MSG_EXEC_RESP if version >= PROTOCOL_VERSION => {
                 Self::ExecResponse(crate::WorkerExecResponse {
                     job_id: JobId::from_le_bytes(cur.get_array::<10>()?),
                     result: crate::WardenExecResult::decode(&mut cur)?,

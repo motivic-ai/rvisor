@@ -30,8 +30,7 @@ use rvisor_warden_gpu::snapshot::{
     SnapshotError as GpuSnapshotError, TaskInfo,
 };
 use rvisor_warden_snapshot::{
-    GpuSnapshotMeta, SNAPSHOT_MANIFEST_VERSION, SavedClocks, SnapshotManifest, SnapshotMode,
-    SnapshotParts,
+    GpuSnapshotMeta, SavedClocks, SnapshotManifest, SnapshotMode, SnapshotParts,
 };
 
 static TEMP_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -113,7 +112,7 @@ fn seed_checkpointable_vram(proxy: &NvidiaProxy<MockNvidiaBroker>, client: u32, 
 
 fn build_manifest(parts: SnapshotParts, gpu_meta: Option<GpuSnapshotMeta>) -> SnapshotManifest {
     SnapshotManifest {
-        format_version: SNAPSHOT_MANIFEST_VERSION,
+        format_version: 3,
         schema_epoch: 1,
         min_build: 1,
         arch: HostArch::X86_64,
@@ -135,6 +134,7 @@ fn build_manifest(parts: SnapshotParts, gpu_meta: Option<GpuSnapshotMeta>) -> Sn
         live_tasks: Vec::new(),
         guest_cpu: None,
         guestfs_state: None,
+        volume_mounts: Vec::new(),
     }
 }
 
@@ -1075,6 +1075,8 @@ fn capture_pack_failure_resumes_source_or_surfaces_rollback_failed() {
             matches!(err, GpuSnapshotBridgeError::RollbackFailed { .. }),
             "expected RollbackFailed when resume_source fails after store error, got {err:?}"
         );
+        assert_eq!(proxy.gate().state(), GateState::Armed);
+        assert!(ctrl.is_world_stopped());
     }
 }
 
@@ -1818,6 +1820,7 @@ mod linux_x86_64_control_socket_tests {
                 argv: vec!["/gpu_probe".into(), "nvidia-hold".into()],
                 env: vec![],
                 tty: false,
+                options: Default::default(),
             })
             .unwrap();
 

@@ -15,10 +15,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
 use rvisor_blob::{BlobId, BlobStore, DEFAULT_FETCH_UNIT};
-use rvisor_kernel_abi::mm::{MAP_FIXED, MAP_PRIVATE, MAP_SHARED};
+use rvisor_kernel_abi::mm::{MAP_ANONYMOUS, MAP_FIXED, MAP_PRIVATE, MAP_SHARED, MAP_STACK};
 use rvisor_kernel_core::kind::{AddressSpace, FileContent};
 use rvisor_kernel_core::{ObjectKind, Platform, Prot, host};
-use rvisor_kernel_frames::{ExtentPool, PAGE_SIZE};
+use rvisor_kernel_frames::{ExtentPool, ExtentSlice, PAGE_SIZE};
 use rvisor_kernel_mm::{FileBacking, MappingFlags, MmError, MmManager, PageInExtent};
 use rvisor_kernel_table::{
     DeferredList, Handle, PersistError, RegisteredThread, Table, TableSchemaDescriptor,
@@ -34,7 +34,7 @@ use crate::error::SnapshotError;
 use crate::extent_tree::{
     ExtentBacking, ExtentTreeReader, is_shared_anon_object_id, shared_anon_raw_id,
 };
-use crate::manifest::{SnapshotManifest, SnapshotParts, TableImageIndex};
+use crate::manifest::{SnapshotManifest, SnapshotParts, TableImageIndex, VmaSnapshotDesc};
 use crate::profile::{BlobProfile, BlobProfileRecorder};
 use crate::schema::SchemaRegistry;
 
@@ -739,6 +739,103 @@ pub struct RestoreResult {
     pub clone_waiter_deferred_wakes: usize,
 }
 
+/// Clean pages fault from the mounted image. Restore only private CoW pages
+/// present in the address-space tree, including all-zero overrides.
+#[allow(clippy::too_many_arguments)]
+fn restore_image_mapping<P: Platform>(
+    mm: &MmManager<P>,
+    thread: &RegisteredThread,
+    space: Handle<AddressSpace>,
+    vma: &VmaSnapshotDesc,
+    fc: Handle<FileContent>,
+    oid: u64,
+    tree: &ExtentTreeReader,
+    store: &dyn BlobStore,
+    lineage: &mut SnapshotLineage,
+) -> Result<(), SnapshotError> {
+    let flags = MappingFlags(vma.flags);
+    let prot = Prot(vma.prot);
+    let mut pages = Vec::new();
+    if !flags.is_shared() {
+        let count = u32::try_from(vma.len.div_ceil(PAGE_SIZE_U64))
+            .map_err(|_| SnapshotError::InvalidManifest("image mapping too large".into()))?;
+        pages = tree.lookup_range(oid, vma.start / PAGE_SIZE_U64, count)?;
+    }
+    let install = if pages.is_empty() {
+        prot
+    } else {
+        Prot::READ.union(Prot::WRITE)
+    };
+    mm.mmap_file_ext(
+        thread,
+        space,
+        vma.start,
+        vma.len,
+        install,
+        MAP_FIXED
+            | if flags.contains(MappingFlags::STACK) {
+                MAP_STACK
+            } else {
+                0
+            }
+            | if flags.is_shared() {
+                MAP_SHARED
+            } else {
+                MAP_PRIVATE
+            },
+        fc,
+        vma.file_offset,
+        MappingFlags(flags.0 & MappingFlags::NO_MAYWRITE.0),
+    )?;
+    for run in pages {
+        let start = run.page_start * PAGE_SIZE_U64;
+        // The packer bounds data blobs. Explicit zero runs can be much larger,
+        // so install them a page at a time.
+        match run.backing {
+            ExtentBacking::Zero { .. } => {
+                for n in 0..run.page_count {
+                    mm.copy_out(space, start + u64::from(n) * PAGE_SIZE_U64, &[0; PAGE_SIZE])?;
+                }
+            }
+            ExtentBacking::Blob {
+                blob_id,
+                blob_offset,
+                len,
+            } => {
+                let bytes = store.get_range(&blob_id, u64::from(blob_offset), len as usize)?;
+                if bytes.len() != run.page_count as usize * PAGE_SIZE {
+                    return Err(SnapshotError::InvalidExtentTree(
+                        "short private image page run".into(),
+                    ));
+                }
+                mm.copy_out(space, start, &bytes)?;
+            }
+            ExtentBacking::Peer { .. } => {
+                return Err(SnapshotError::InvalidManifest(
+                    "private image page references a peer".into(),
+                ));
+            }
+        }
+        // A later incremental checkpoint must remove a restored CoW page if
+        // the guest unmaps it or drops it with madvise before that checkpoint.
+        let records = lineage.clean_pages.entry(oid).or_default();
+        for p in 0..run.page_count {
+            records.insert(
+                run.page_start + u64::from(p),
+                crate::capture::CleanPageRecord {
+                    extent_id: None,
+                    extent_page: 0,
+                    backing: run.backing.subslice_pages(p, 1)?,
+                },
+            );
+        }
+    }
+    if install != prot {
+        mm.mprotect(thread, space, vma.start, vma.len, prot)?;
+    }
+    Ok(())
+}
+
 impl SnapshotEngine {
     /// Restore a sandbox lazily from `manifest_id` in `store` (supporting both
     /// S5a `Resume` and S5b `Clone`, single/multi-hop schema upgrades, and
@@ -753,6 +850,26 @@ impl SnapshotEngine {
     ) -> Result<RestoreResult, SnapshotError> {
         // 1. Load & validate ONLY this snapshot's manifest (NEVER read parent_manifest!).
         let manifest = SnapshotManifest::load(store.as_ref(), manifest_id)?;
+        Self::restore_with_image_files(store, manifest_id, manifest, options, input, |_, _| {
+            Err(SnapshotError::InvalidManifest(
+                "image mapping requires a mounted image root".into(),
+            ))
+        })
+    }
+
+    /// Restore from a verified manifest, resolving image mappings through the same
+    /// file cache used by the guest's descriptors and pathname lookups.
+    pub fn restore_with_image_files<P: Platform>(
+        store: &Arc<dyn BlobStore>,
+        manifest_id: &BlobId,
+        manifest: SnapshotManifest,
+        options: RestoreOptions,
+        input: &mut RestoreInput<'_, P>,
+        mut with_image_file: impl FnMut(
+            u32,
+            &mut dyn FnMut(Handle<FileContent>) -> Result<(), SnapshotError>,
+        ) -> Result<(), SnapshotError>,
+    ) -> Result<RestoreResult, SnapshotError> {
         SchemaRegistry::check_build_compat(manifest.min_build, options.current_build)?;
 
         if let Some(mm) = input.mm {
@@ -875,17 +992,62 @@ impl SnapshotEngine {
                     )
                 })?;
 
-                // Recreate FileContents (and shared-anonymous backing objects) with lazy
-                // SnapshotExtentBacking. Each shared-anonymous object is restored ONCE and
-                // tracked in `lazy_backing_files` + `lineage.shared_anon_fcs` so every
-                // address space referencing it shares the exact same `Handle<FileContent>`.
-                let mut fc_by_oid: HashMap<u64, (Handle<FileContent>, u64)> = HashMap::new();
+                let mut fc_sizes: HashMap<u64, u64> =
+                    HashMap::with_capacity(manifest.file_contents.len());
                 for fc_desc in &manifest.file_contents {
-                    if fc_by_oid.contains_key(&fc_desc.object_id) {
+                    if fc_sizes.insert(fc_desc.object_id, fc_desc.size).is_some() {
                         return Err(SnapshotError::InvalidManifest(format!(
                             "duplicate FileContentDesc object_id {:#x}",
                             fc_desc.object_id
                         )));
+                    }
+                }
+
+                let shared_kinds = classify_shared_objects(&manifest, &fc_sizes)?;
+                let mut shared_slice_guard = SharedSliceReleaseGuard {
+                    pool: mm.pool(),
+                    slices: Vec::new(),
+                };
+                let mut shared_anon_slices: HashMap<u64, ExtentSlice> = HashMap::new();
+                let mut fc_by_oid: HashMap<u64, (Handle<FileContent>, u64)> = HashMap::new();
+                for fc_desc in &manifest.file_contents {
+                    if let Some(raw_shared_id) = shared_anon_raw_id(fc_desc.object_id) {
+                        lineage.next_shared_anon_id = lineage
+                            .next_shared_anon_id
+                            .max(raw_shared_id.saturating_add(1));
+                        match shared_kinds.get(&fc_desc.object_id).copied() {
+                            Some(SharedObjectKind::Anon) => {
+                                let total_pages = u32::try_from(fc_desc.size / PAGE_SIZE_U64)
+                                    .map_err(|_| {
+                                        SnapshotError::InvalidManifest(format!(
+                                            "shared_anon object_id {:#x} exceeds u32 pages",
+                                            fc_desc.object_id
+                                        ))
+                                    })?;
+                                let slice = restore_shared_anon_extent(
+                                    &mut shared_slice_guard,
+                                    store.as_ref(),
+                                    &tree,
+                                    &cache,
+                                    profile_recorder.as_deref(),
+                                    fc_desc.object_id,
+                                    total_pages,
+                                    &mut lineage,
+                                )?;
+                                shared_anon_slices.insert(fc_desc.object_id, slice);
+                                lineage
+                                    .shared_anon_extents
+                                    .insert(slice.extent, (fc_desc.object_id, 0));
+                                continue;
+                            }
+                            None => {
+                                return Err(SnapshotError::InvalidManifest(format!(
+                                    "shared_anon object_id {:#x} is not referenced by any VMA",
+                                    fc_desc.object_id
+                                )));
+                            }
+                            Some(SharedObjectKind::File) => {}
+                        }
                     }
                     let max_file_pages = fc_desc.size.div_ceil(PAGE_SIZE_U64);
                     let backing = Arc::new(
@@ -905,12 +1067,9 @@ impl SnapshotEngine {
                         fc_desc.size,
                         Arc::clone(&backing) as Arc<dyn FileBacking>,
                     )?;
-                    if let Some(raw_shared_id) = shared_anon_raw_id(fc_desc.object_id) {
+                    if is_shared_anon_object_id(fc_desc.object_id) {
                         mm_guard.lazy_files.push(fc_handle);
                         lineage.shared_anon_fcs.insert(fc_handle, fc_desc.object_id);
-                        lineage.next_shared_anon_id = lineage
-                            .next_shared_anon_id
-                            .max(raw_shared_id.saturating_add(1));
                     } else {
                         mm_guard.files.push((fc_desc.object_id, fc_handle));
                     }
@@ -945,7 +1104,6 @@ impl SnapshotEngine {
                     }
                 }
 
-                // Recreate AddressSpaces with lazy SnapshotExtentBacking VMAs.
                 for space_desc in &manifest.memory_spaces {
                     let as_handle = mm.create_address_space(thread)?;
                     mm_guard.spaces.push((space_desc.object_id, as_handle));
@@ -962,48 +1120,54 @@ impl SnapshotEngine {
                             continue;
                         }
                         let prot = Prot(vma.prot);
-                        if let Some(fid) = vma.file_object_id
-                            && is_shared_anon_object_id(fid)
+                        if let Some(inode) = vma
+                            .file_object_id
+                            .and_then(crate::extent_tree::image_file_inode)
                         {
-                            if !vma_flags.is_shared() {
-                                return Err(SnapshotError::InvalidManifest(format!(
-                                    "non-MAP_SHARED VMA [{:#x}..{:#x}) references shared_anon object_id {fid:#x}",
-                                    vma.start,
-                                    vma.start.saturating_add(vma.len),
-                                )));
-                            }
-                            let Some(&(_, fc_size)) = fc_by_oid.get(&fid) else {
-                                return Err(SnapshotError::InvalidManifest(format!(
-                                    "VMA [{:#x}..{:#x}) references missing shared_anon object_id {fid:#x}",
-                                    vma.start,
-                                    vma.start.saturating_add(vma.len),
-                                )));
-                            };
-                            let end = vma.file_offset.checked_add(vma.len).ok_or_else(|| {
-                                SnapshotError::InvalidManifest(format!(
-                                    "shared_anon VMA [{:#x}..{:#x}) file_offset {:#x} + len {:#x} overflows u64",
-                                    vma.start,
-                                    vma.start.saturating_add(vma.len),
-                                    vma.file_offset,
-                                    vma.len,
-                                ))
+                            with_image_file(inode, &mut |fc| {
+                                restore_image_mapping(
+                                    mm,
+                                    thread,
+                                    as_handle,
+                                    vma,
+                                    fc,
+                                    space_desc.object_id,
+                                    &tree,
+                                    store.as_ref(),
+                                    &mut lineage,
+                                )
                             })?;
-                            if end > fc_size {
-                                return Err(SnapshotError::InvalidManifest(format!(
-                                    "shared_anon VMA [{:#x}..{:#x}) range [{:#x}..{:#x}) exceeds FileContent size {fc_size:#x} for object_id {fid:#x}",
-                                    vma.start,
-                                    vma.start.saturating_add(vma.len),
-                                    vma.file_offset,
-                                    end,
-                                )));
+                            continue;
+                        }
+                        if vma_flags.is_shared() && vma_flags.is_anonymous() {
+                            let abi_flags = MAP_SHARED
+                                | MAP_ANONYMOUS
+                                | MAP_FIXED
+                                | if vma_flags.contains(MappingFlags::STACK) {
+                                    MAP_STACK
+                                } else {
+                                    0
+                                };
+                            if let Some(fid) = vma.file_object_id
+                                && let Some(&slice) = shared_anon_slices.get(&fid)
+                            {
+                                mm.mmap_anonymous(
+                                    thread, as_handle, vma.start, vma.len, prot, abi_flags,
+                                )?;
+                                let sub = slice.subrange(
+                                    (vma.file_offset / PAGE_SIZE_U64) as u32,
+                                    (vma.len / PAGE_SIZE_U64) as u32,
+                                )?;
+                                mm.map_shared_anon_slice(as_handle, vma.start, sub)?;
+                                continue;
+                            }
+                            if vma.file_object_id.is_none() {
+                                mm.mmap_anonymous(
+                                    thread, as_handle, vma.start, vma.len, prot, abi_flags,
+                                )?;
+                                continue;
                             }
                         }
-                        // MAP_SHARED file-backed and shared-anonymous VMAs bind directly to the
-                        // single restored `FileContent` so all sharing address spaces observe
-                        // each other's writes immediately.
-                        // MAP_PRIVATE file-backed VMAs may carry CoW-broken private pages under
-                        // `space_desc.object_id`, so they restore via SnapshotExtentBacking with
-                        // fallback to `fid` below.
                         if vma_flags.is_shared()
                             && let Some(fid) = vma.file_object_id
                             && let Some(&(fc_handle, _)) = fc_by_oid.get(&fid)
@@ -1276,6 +1440,237 @@ impl<P: Platform> Drop for RestoreMmCleanupGuard<'_, P> {
     }
 }
 
+struct SharedSliceReleaseGuard<'a> {
+    pool: &'a ExtentPool,
+    slices: Vec<ExtentSlice>,
+}
+
+impl Drop for SharedSliceReleaseGuard<'_> {
+    fn drop(&mut self) {
+        for slice in self.slices.drain(..) {
+            let _ = self.pool.release_range(slice);
+        }
+    }
+}
+
+#[derive(Copy, Clone, Eq, PartialEq)]
+enum SharedObjectKind {
+    Anon,
+    File,
+}
+
+fn classify_shared_objects(
+    manifest: &SnapshotManifest,
+    fc_sizes: &HashMap<u64, u64>,
+) -> Result<HashMap<u64, SharedObjectKind>, SnapshotError> {
+    let mut kinds: HashMap<u64, SharedObjectKind> = HashMap::new();
+    for space_desc in &manifest.memory_spaces {
+        for vma in &space_desc.vmas {
+            let vma_flags = MappingFlags(vma.flags);
+            if vma_flags.is_immutable() {
+                continue;
+            }
+            let Some(fid) = vma.file_object_id else {
+                continue;
+            };
+            if !is_shared_anon_object_id(fid) {
+                continue;
+            }
+            if !vma_flags.is_shared() {
+                return Err(SnapshotError::InvalidManifest(format!(
+                    "non-MAP_SHARED VMA [{:#x}..{:#x}) references shared_anon object_id {fid:#x}",
+                    vma.start,
+                    vma.start.saturating_add(vma.len),
+                )));
+            }
+            let Some(&fc_size) = fc_sizes.get(&fid) else {
+                return Err(SnapshotError::InvalidManifest(format!(
+                    "VMA [{:#x}..{:#x}) references missing shared_anon object_id {fid:#x}",
+                    vma.start,
+                    vma.start.saturating_add(vma.len),
+                )));
+            };
+            let end = vma.file_offset.checked_add(vma.len).ok_or_else(|| {
+                SnapshotError::InvalidManifest(format!(
+                    "shared_anon VMA [{:#x}..{:#x}) file_offset {:#x} + len {:#x} overflows u64",
+                    vma.start,
+                    vma.start.saturating_add(vma.len),
+                    vma.file_offset,
+                    vma.len,
+                ))
+            })?;
+            if end.div_ceil(PAGE_SIZE_U64) > fc_size.div_ceil(PAGE_SIZE_U64) {
+                return Err(SnapshotError::InvalidManifest(format!(
+                    "shared_anon VMA [{:#x}..{:#x}) range [{:#x}..{:#x}) exceeds FileContent size {fc_size:#x} for object_id {fid:#x}",
+                    vma.start,
+                    vma.start.saturating_add(vma.len),
+                    vma.file_offset,
+                    end,
+                )));
+            }
+            let kind = if vma_flags.is_anonymous() {
+                if vma.len == 0
+                    || !vma.file_offset.is_multiple_of(PAGE_SIZE_U64)
+                    || !vma.len.is_multiple_of(PAGE_SIZE_U64)
+                    || !fc_size.is_multiple_of(PAGE_SIZE_U64)
+                {
+                    return Err(SnapshotError::InvalidManifest(format!(
+                        "shared_anon VMA [{:#x}..{:#x}) has unaligned range [{:#x}..{:#x}) for size {fc_size:#x} (object_id {fid:#x})",
+                        vma.start,
+                        vma.start.saturating_add(vma.len),
+                        vma.file_offset,
+                        end,
+                    )));
+                }
+                SharedObjectKind::Anon
+            } else {
+                SharedObjectKind::File
+            };
+            if let Some(prev) = kinds.insert(fid, kind)
+                && prev != kind
+            {
+                return Err(SnapshotError::InvalidManifest(format!(
+                    "shared_anon object_id {fid:#x} referenced by both anonymous and file VMAs"
+                )));
+            }
+        }
+    }
+    Ok(kinds)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn restore_shared_anon_extent(
+    guard: &mut SharedSliceReleaseGuard<'_>,
+    store: &dyn BlobStore,
+    tree: &ExtentTreeReader,
+    cache: &WarmPageCache,
+    recorder: Option<&BlobProfileRecorder>,
+    oid: u64,
+    total_pages: u32,
+    lineage: &mut SnapshotLineage,
+) -> Result<ExtentSlice, SnapshotError> {
+    let pool = guard.pool;
+    let slice = pool.alloc_extent(total_pages)?;
+    guard.slices.push(slice);
+
+    let warm_runs = cache.take_contiguous_runs_in_range(oid, 0, u64::from(total_pages));
+    let mut warm_intervals: Vec<(u64, u64)> = Vec::with_capacity(warm_runs.len());
+    for (run_start, slices) in warm_runs {
+        copy_warm_slices_to_extent(pool, slice.extent, run_start, &slices)?;
+        let count = slices.len() as u32;
+        if let Some(rec) = recorder {
+            rec.record(oid, run_start, count);
+        }
+        warm_intervals.push((run_start, run_start + u64::from(count)));
+    }
+
+    for entry in tree.lookup_range(oid, 0, total_pages)? {
+        let records = lineage.clean_pages.entry(oid).or_default();
+        for p in 0..entry.page_count {
+            records.insert(
+                entry.page_start + u64::from(p),
+                crate::capture::CleanPageRecord {
+                    extent_id: None,
+                    extent_page: 0,
+                    backing: entry.backing.subslice_pages(p, 1)?,
+                },
+            );
+        }
+        match entry.backing {
+            ExtentBacking::Zero { .. } => {}
+            ExtentBacking::Peer { .. } => {
+                return Err(SnapshotError::InvalidExtentTree(
+                    "shared_anon extent references a peer".into(),
+                ));
+            }
+            ExtentBacking::Blob { .. } => {
+                let entry_end = entry.page_start + u64::from(entry.page_count);
+                let mut cur = entry.page_start;
+                let mut wi = warm_intervals.partition_point(|&(_, we)| we <= cur);
+                while cur < entry_end {
+                    let seg_end = if let Some(&(ws, we)) = warm_intervals.get(wi) {
+                        if ws <= cur {
+                            cur = we.min(entry_end);
+                            wi += 1;
+                            continue;
+                        }
+                        ws.min(entry_end)
+                    } else {
+                        entry_end
+                    };
+                    let rel = (cur - entry.page_start) as u32;
+                    let cnt = (seg_end - cur) as u32;
+                    let ExtentBacking::Blob {
+                        blob_id,
+                        blob_offset,
+                        len,
+                    } = entry.backing.subslice_pages(rel, cnt)?
+                    else {
+                        unreachable!()
+                    };
+                    if len > 0 {
+                        let bytes =
+                            store.get_range(&blob_id, u64::from(blob_offset), len as usize)?;
+                        if bytes.len() != len as usize {
+                            return Err(SnapshotError::InvalidExtentTree(
+                                "short shared_anon blob read".into(),
+                            ));
+                        }
+                        pool.copy_to_guest(slice.extent, cur * PAGE_SIZE_U64, &bytes)
+                            .map_err(|_| SnapshotError::Mm(MmError::BackingIo))?;
+                    }
+                    if let Some(rec) = recorder {
+                        rec.record(oid, cur, cnt);
+                    }
+                    cur = seg_end;
+                }
+            }
+        }
+    }
+
+    Ok(slice)
+}
+
+fn copy_warm_slices_to_extent(
+    pool: &ExtentPool,
+    extent: rvisor_kernel_frames::ExtentId,
+    dst_page_offset: u64,
+    chunk: &[WarmPageSlice],
+) -> Result<(), SnapshotError> {
+    let mut idx = 0usize;
+    while idx < chunk.len() {
+        let first = &chunk[idx];
+        if first.len == 0 {
+            idx += 1;
+            continue;
+        }
+        let start_idx = idx;
+        let buf_start = first.offset;
+        let mut buf_end = first.offset + first.len;
+        idx += 1;
+        if first.len == PAGE_SIZE {
+            while idx < chunk.len() {
+                let next = &chunk[idx];
+                if next.len == 0 || !Arc::ptr_eq(&first.buf, &next.buf) || next.offset != buf_end {
+                    break;
+                }
+                buf_end += next.len;
+                idx += 1;
+                if next.len != PAGE_SIZE {
+                    break;
+                }
+            }
+        }
+        let dst_off = dst_page_offset
+            .checked_add(start_idx as u64)
+            .and_then(|p| p.checked_mul(PAGE_SIZE_U64))
+            .ok_or_else(|| SnapshotError::InvalidManifest("warm slice offset overflow".into()))?;
+        pool.copy_to_guest(extent, dst_off, &first.buf[buf_start..buf_end])
+            .map_err(|_| SnapshotError::Mm(MmError::BackingIo))?;
+    }
+    Ok(())
+}
+
 const MAX_BULK_EXTENT_PAGES: usize = 16 * 1024; // 64 MiB cap per ExtentPool allocation
 
 fn populate_fc_from_warm_runs<P: Platform>(
@@ -1303,44 +1698,9 @@ fn populate_fc_from_warm_runs<P: Platform>(
                 })?;
 
             let ext_slice = pool.alloc_extent(chunk_pages)?;
-
-            // Coalesce consecutive pages that sit contiguously inside the same preload
-            // batch `Arc<[u8]>` so a 1 MiB batch copies in one `copy_to_guest` call.
-            let mut idx = 0usize;
-            while idx < chunk.len() {
-                let first = &chunk[idx];
-                if first.len == 0 {
-                    idx += 1;
-                    continue;
-                }
-                let start_idx = idx;
-                let buf_start = first.offset;
-                let mut buf_end = first.offset + first.len;
-                idx += 1;
-                if first.len == PAGE_SIZE {
-                    while idx < chunk.len() {
-                        let next = &chunk[idx];
-                        if next.len == 0
-                            || !Arc::ptr_eq(&first.buf, &next.buf)
-                            || next.offset != buf_end
-                        {
-                            break;
-                        }
-                        buf_end += next.len;
-                        idx += 1;
-                        if next.len != PAGE_SIZE {
-                            break;
-                        }
-                    }
-                }
-                let dst_off = (start_idx as u64) * PAGE_SIZE_U64;
-                if pool
-                    .copy_to_guest(ext_slice.extent, dst_off, &first.buf[buf_start..buf_end])
-                    .is_err()
-                {
-                    let _ = pool.release_range(ext_slice);
-                    return Err(SnapshotError::Mm(MmError::BackingIo));
-                }
+            if let Err(err) = copy_warm_slices_to_extent(pool, ext_slice.extent, 0, chunk) {
+                let _ = pool.release_range(ext_slice);
+                return Err(err);
             }
 
             mm.insert_file_content_extent(fc, file_page_start, ext_slice, true)?;

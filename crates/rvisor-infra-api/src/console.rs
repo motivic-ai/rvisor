@@ -356,6 +356,52 @@ pub(crate) fn handle_output(
     }
 }
 
+pub(crate) fn console_upgrade_requested(req: &HttpRequest) -> bool {
+    has_token(req, "upgrade", CONSOLE_UPGRADE_PROTOCOL) && has_token(req, "connection", "upgrade")
+}
+
+pub(crate) fn attach_options(
+    req: &HttpRequest,
+    wants_json: bool,
+) -> Result<(u64, bool), HttpResponse> {
+    if !console_upgrade_requested(req) {
+        return Err(error(
+            wants_json,
+            400,
+            "Bad Request",
+            "upgrade_required",
+            "attach needs `Connection: Upgrade` and `Upgrade: rvisor-console/1`",
+        )
+        .with_header("Upgrade", CONSOLE_UPGRADE_PROTOCOL));
+    }
+    let offset = match parse_offset(req) {
+        Ok(o) => o,
+        Err(msg) => {
+            return Err(error(
+                wants_json,
+                400,
+                "Bad Request",
+                "invalid_request",
+                &msg,
+            ));
+        }
+    };
+    let kill_on_close = match req.query_param("kill_on_close") {
+        None | Some("0") => false,
+        Some("1") => true,
+        Some(v) => {
+            return Err(error(
+                wants_json,
+                400,
+                "Bad Request",
+                "invalid_request",
+                &format!("invalid kill_on_close `{v}`: expected 0 or 1"),
+            ));
+        }
+    };
+    Ok((offset, kill_on_close))
+}
+
 pub(crate) fn handle_attach(
     id_str: &str,
     req: &HttpRequest,
@@ -363,38 +409,13 @@ pub(crate) fn handle_attach(
     state: &ApiState,
     wants_json: bool,
 ) -> HttpResponse {
-    if !has_token(req, "upgrade", CONSOLE_UPGRADE_PROTOCOL)
-        || !has_token(req, "connection", "upgrade")
-    {
-        return error(
-            wants_json,
-            400,
-            "Bad Request",
-            "upgrade_required",
-            "attach needs `Connection: Upgrade` and `Upgrade: rvisor-console/1`",
-        )
-        .with_header("Upgrade", CONSOLE_UPGRADE_PROTOCOL);
-    }
+    let (offset, kill_on_close) = match attach_options(req, wants_json) {
+        Ok(options) => options,
+        Err(error) => return error,
+    };
     let job_id = match parse_job_id(id_str) {
         Ok(id) => id,
         Err(msg) => return error(wants_json, 400, "Bad Request", "invalid_job_id", &msg),
-    };
-    let offset = match parse_offset(req) {
-        Ok(o) => o,
-        Err(msg) => return error(wants_json, 400, "Bad Request", "invalid_request", &msg),
-    };
-    let kill_on_close = match req.query_param("kill_on_close") {
-        None | Some("0") => false,
-        Some("1") => true,
-        Some(v) => {
-            return error(
-                wants_json,
-                400,
-                "Bad Request",
-                "invalid_request",
-                &format!("invalid kill_on_close `{v}`: expected 0 or 1"),
-            );
-        }
     };
     let target = match locate(job_id, auth, state, wants_json) {
         Ok(t) => t,

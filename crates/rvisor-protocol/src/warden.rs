@@ -10,8 +10,8 @@ use crate::worker::{
     Cursor, FrameHeader, SnapshotMode, SnapshotParts, SpawnMode, put_str, put_u16, put_u32, put_u64,
 };
 use crate::{
-    CONSOLE_PROTOCOL_VERSION, DEFAULT_FRAME_VERSION, MAX_FRAME_PAYLOAD_LEN, WireError,
-    is_supported_version,
+    CONSOLE_PROTOCOL_VERSION, DEFAULT_FRAME_VERSION, MAX_FRAME_PAYLOAD_LEN, PROTOCOL_VERSION,
+    WireError, is_supported_version,
 };
 use crate::{WardenExec, WardenExecResult};
 
@@ -122,6 +122,13 @@ pub enum WardenControlMessage {
         rows: u16,
         cols: u16,
     },
+    /// Added in wire protocol v2: unsolicited server-to-client notification sent once
+    /// when the guest first declares application readiness via `/run/rvisor/ready`.
+    ///
+    /// Sent with `correlation_id = 0` to every connected client (version >= 2) and
+    /// replayed once to clients that connect later (after `HelloAck` or `Status(Running)`).
+    /// Always ordered after `Ready` and never sent after `Exited`.
+    GuestReady,
 }
 
 impl WardenControlMessage {
@@ -142,6 +149,7 @@ impl WardenControlMessage {
     const MSG_SNAPSHOT: u16 = 112;
     const MSG_SNAPSHOT_COMMITTED: u16 = 113;
     const MSG_CONSOLE_RESIZE: u16 = 114;
+    const MSG_GUEST_READY: u16 = 117;
 
     /// Encode this message at [`DEFAULT_FRAME_VERSION`].
     pub fn encode_frame(&self, correlation_id: u64) -> Result<Vec<u8>, WireError> {
@@ -251,14 +259,14 @@ impl WardenControlMessage {
                 Self::MSG_SNAPSHOT_COMMITTED
             }
             Self::Exec(cmd) => {
-                if version < crate::EXEC_PROTOCOL_VERSION {
+                if version < PROTOCOL_VERSION {
                     return Err(WireError::UnsupportedVersion(version));
                 }
                 cmd.encode(&mut payload)?;
                 Self::MSG_EXEC
             }
             Self::ExecResult(r) => {
-                if version < crate::EXEC_PROTOCOL_VERSION {
+                if version < PROTOCOL_VERSION {
                     return Err(WireError::UnsupportedVersion(version));
                 }
                 r.encode(&mut payload)?;
@@ -271,6 +279,12 @@ impl WardenControlMessage {
                 put_u16(&mut payload, *rows);
                 put_u16(&mut payload, *cols);
                 Self::MSG_CONSOLE_RESIZE
+            }
+            Self::GuestReady => {
+                if version < 2 {
+                    return Err(WireError::UnsupportedVersion(version));
+                }
+                Self::MSG_GUEST_READY
             }
         };
 
@@ -428,10 +442,10 @@ impl WardenControlMessage {
                     bytes_written: cur.get_u64()?,
                 })
             }
-            Self::MSG_EXEC if version >= crate::EXEC_PROTOCOL_VERSION => {
+            Self::MSG_EXEC if version >= PROTOCOL_VERSION => {
                 Self::Exec(WardenExec::decode(&mut cur)?)
             }
-            Self::MSG_EXEC_RESULT if version >= crate::EXEC_PROTOCOL_VERSION => {
+            Self::MSG_EXEC_RESULT if version >= PROTOCOL_VERSION => {
                 Self::ExecResult(WardenExecResult::decode(&mut cur)?)
             }
             Self::MSG_CONSOLE_RESIZE => {
@@ -442,6 +456,12 @@ impl WardenControlMessage {
                     rows: cur.get_u16()?,
                     cols: cur.get_u16()?,
                 }
+            }
+            Self::MSG_GUEST_READY => {
+                if version < 2 {
+                    return Err(WireError::UnsupportedVersion(version));
+                }
+                Self::GuestReady
             }
             v => {
                 return Err(WireError::InvalidDiscriminant {

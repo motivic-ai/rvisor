@@ -26,6 +26,7 @@ use rvisor_warden_control::{
     WardenControlServer, WardenTerminate, check_minimum_warden_build,
 };
 use rvisor_warden_gpu::sandbox::InstalledSandboxGpus;
+use rvisor_warden_guestfs::GuestReadySink;
 use rvisor_warden_snapshot::{
     CaptureOptions, CommittedSnapshot, RestoreOptions, SnapshotError, SnapshotManifest,
 };
@@ -33,7 +34,7 @@ use rvisor_warden_snapshot::{
 use crate::cgroup::HostCgroupBridge;
 use crate::cli::ControlSocketArgs;
 use crate::error::{WardenError, warden_error_codes};
-use crate::fs_mount::SandboxFsConfig;
+use crate::fs_mount::{ConsoleOutputPump, SandboxFsConfig};
 use crate::image::{ResolvedColdBoot, resolve_cold_boot_from_store};
 use crate::runtime::{
     LiveSnapshotter, RunningSandbox, SandboxCompletion, ensure_host_initialized, monotonic_nanos,
@@ -42,6 +43,7 @@ use crate::runtime::{
 use crate::services::NicSource;
 use crate::snapshot::connect_pager_blob_store;
 use crate::tty::TtySize;
+use crate::volume::connect_volume_pager;
 
 /// Upper bound on how long the monitor loop sleeps between checking dynamic
 /// `LeaseFence` renewals and host termination signals.
@@ -63,6 +65,9 @@ const MAX_WIRE_ERROR_BYTES: usize = 4_096;
 /// How long a `Stop`/`Move` snapshot keeps the stopped guest after replying, waiting
 /// for the worker's `Terminate`, before the warden ends the sandbox on its own.
 const STOP_HOLD: Duration = Duration::from_secs(5);
+
+/// Upper bound on draining buffered console output when a `Stop`/`Move` snapshot ends the sandbox.
+const STOP_DRAIN_LIMIT: Duration = Duration::from_secs(2);
 
 /// Warden build number written into captured manifests and checked on restore.
 const SNAPSHOT_BUILD: u32 = WARDEN_BINARY_VERSION as u32;
@@ -167,6 +172,15 @@ where
     {
         std::fs::create_dir_all(parent).map_err(ControlError::Io)?;
     }
+    if let Some(ref path) = args.export_root {
+        if args.export_root_from_job_dir
+            && let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent).map_err(ControlError::Io)?;
+        }
+        crate::rootfs::remove_stale_export_file(path)?;
+    }
     let server = Arc::new(WardenControlServer::bind(&args.control_socket)?);
     let mut cleanup = ControlCleanupGuard::new(Arc::clone(&server));
     let _ = ensure_host_initialized();
@@ -238,7 +252,8 @@ where
     let guest_done_rx = sandbox
         .take_completion_rx()
         .expect("fresh RunningSandbox owns completion receiver");
-    let guest_tx = event_tx.clone();
+    let guest_tx = Arc::new(Mutex::new(event_tx.clone()));
+    let ready_tx = Arc::downgrade(&guest_tx);
     match thread::Builder::new()
         .name("warden-guest-watch".into())
         .spawn(move || {
@@ -248,8 +263,13 @@ where
                 )),
                 stats: None,
                 live_frames_after_teardown: 0,
+                root_export: None,
+                volume_sync_error: None,
             });
-            let _ = guest_tx.send(MonitorEvent::GuestDone(comp));
+            let _ = guest_tx
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .send(MonitorEvent::GuestDone(comp));
         }) {
         Ok(h) => cleanup.guest_bridge = Some(h),
         Err(err) => {
@@ -291,13 +311,21 @@ where
     }
 
     // Phase 2: Transition control server to `Running` and reply `Ready` BEFORE
-    // polling guest completion so `Ready` can never be overtaken by `Exited` even
-    // for an instantaneous guest binary.
+    // polling guest completion or installing the readiness sink so `Ready` can
+    // never be overtaken by `GuestReady` or `Exited`.
     if let Err(err) = server.notify_ready() {
         let _ = sandbox.send_sigkill();
         drop(sandbox);
         cleanup.shutdown_and_join();
         return Err(WardenError::Control(err));
+    }
+
+    let mut guest_ready_sent = false;
+    let ready_sink = Arc::new(ControlReadySink { tx: ready_tx });
+    if sandbox.guestfs().set_ready_sink(Some(ready_sink)) {
+        sandbox.guestfs().set_ready_sink(None);
+        guest_ready_sent = true;
+        let _ = server.notify_guest_ready();
     }
 
     // Phase 3: Supervise the running guest on a unified event channel driven by
@@ -313,6 +341,7 @@ where
         gpus: args.gpus.is_some(),
         installed_gpus: sandbox.installed_gpus_weak(),
         ending: Arc::clone(&term_state.ending),
+        console_output: sandbox.console_output(),
         busy: Arc::new(AtomicBool::new(false)),
         thread: None,
     };
@@ -329,6 +358,9 @@ where
                 MonitorEvent::GuestDone(comp) => {
                     drained_done = Some(comp);
                     break;
+                }
+                MonitorEvent::GuestReady => {
+                    on_guest_ready(&server, &sandbox, &term_state, &mut guest_ready_sent);
                 }
                 MonitorEvent::Command(cmd) => {
                     on_running_command(cmd, &sandbox, &mut term_state, &mut snapshots, &mut execs);
@@ -349,7 +381,9 @@ where
         {
             lease_expired = true;
             term_state.ending.request();
+            sandbox.guestfs().set_ready_sink(None);
             term_state.forced_kill = true;
+            sandbox.discard_console_output();
             let _ = sandbox.send_sigkill();
         }
 
@@ -370,6 +404,9 @@ where
         let wait = compute_next_wait(&term_state, active_fence);
         match event_rx.recv_timeout(wait) {
             Ok(MonitorEvent::GuestDone(comp)) => break comp,
+            Ok(MonitorEvent::GuestReady) => {
+                on_guest_ready(&server, &sandbox, &term_state, &mut guest_ready_sent);
+            }
             Ok(MonitorEvent::Command(cmd)) => {
                 on_running_command(cmd, &sandbox, &mut term_state, &mut snapshots, &mut execs);
             }
@@ -381,6 +418,8 @@ where
                     )),
                     stats: None,
                     live_frames_after_teardown: 0,
+                    root_export: None,
+                    volume_sync_error: None,
                 };
             }
         }
@@ -406,6 +445,25 @@ where
         lease_expired,
         term_state.ending.moved(),
     );
+
+    // Write `--export-root` atomically BEFORE persisting `--exit-journal` or
+    // broadcasting `Exited`, so any observer of either can read the exported id.
+    if let Some(ref path) = args.export_root {
+        match completion.root_export {
+            Some(Ok(image_id)) => {
+                if let Err(err) = crate::rootfs::write_export_id_atomic(path, &image_id) {
+                    eprintln!(
+                        "rvisor-warden: failed to write root export {}: {err}",
+                        path.display()
+                    );
+                }
+            }
+            Some(Err(ref err)) => {
+                eprintln!("rvisor-warden: failed to export root filesystem: {err}");
+            }
+            None => {}
+        }
+    }
 
     // Atomically persist exit journal BEFORE emitting `Exited` so any client or
     // restarting worker inspecting `--exit-journal` upon seeing `Exited` never
@@ -478,9 +536,29 @@ fn start_sandbox_from_manifest(
             "lease fence expired before restore".into(),
         ));
     }
-    let store: Arc<dyn BlobStore> = Arc::new(LocalDirStore::open(&args.blob_dir)?);
+    let base_store: Arc<dyn BlobStore> = Arc::new(LocalDirStore::open(&args.blob_dir)?);
+    let store = crate::rootfs::layer_export_store(base_store, args.export_blob_dir.as_deref())?;
     let manifest = SnapshotManifest::load(store.as_ref(), &req.manifest)?;
     check_minimum_warden_build(u64::from(manifest.min_build), WARDEN_BINARY_VERSION)?;
+    if req.mode == SpawnMode::Clone
+        && (!manifest.volume_mounts.is_empty() || !args.volumes.is_empty())
+    {
+        return Err(WardenError::Snapshot(SnapshotError::InvalidArgument(
+            "cloning a sandbox with mounted shared volumes is not supported".into(),
+        )));
+    }
+    crate::volume::check_volume_mounts_match(&manifest.volume_mounts, &args.volumes)
+        .map_err(|msg| WardenError::Snapshot(SnapshotError::InvalidArgument(msg)))?;
+    let volume_pager = if !manifest.volume_mounts.is_empty() {
+        let Some(ref socket) = args.pager_socket else {
+            return Err(WardenError::Volume(
+                "--volume requires --pager-socket".into(),
+            ));
+        };
+        Some(connect_volume_pager(req.job_id, socket)?)
+    } else {
+        None
+    };
     let gpu_manifest_validated = crate::gpu_snapshot::validate_gpu_manifest_for_restore(
         &manifest,
         args.gpus.as_ref(),
@@ -509,6 +587,9 @@ fn start_sandbox_from_manifest(
         data_worker_socket: args.data_worker_socket.clone(),
         data_namespace: args.data_namespace.clone(),
         guest_cgroup_dir: HostCgroupBridge::discover_guest_dir(args.guest_cgroup.as_deref()),
+        volume_mounts: args.volumes.clone(),
+        volume_pager,
+        volume_placement_epoch: req.epoch,
         ..SandboxFsConfig::default()
     };
     let (sandbox, _info) = RunningSandbox::restore_on_backend_with_fs(
@@ -530,17 +611,40 @@ fn start_sandbox_from_blob_dir<F>(
 where
     F: FnMut(ResolvedColdBoot, SandboxFsConfig) -> Result<RunningSandbox, WardenError>,
 {
-    let store: Arc<dyn BlobStore> = match &args.pager_socket {
-        Some(socket) => connect_pager_blob_store(req.job_id, socket)?,
-        None => Arc::new(LocalDirStore::open(&args.blob_dir)?),
+    let volume_pager = match &args.pager_socket {
+        Some(socket) if !args.volumes.is_empty() => Some(connect_volume_pager(req.job_id, socket)?),
+        _ => None,
     };
-    let boot = resolve_cold_boot_from_store(&store, &req.spec_blob)?;
+    let base_store: Arc<dyn BlobStore> = match (&volume_pager, &args.pager_socket) {
+        (Some(pager), _) => pager.clone(),
+        (None, Some(socket)) => connect_pager_blob_store(req.job_id, socket)?,
+        (None, None) => Arc::new(LocalDirStore::open(&args.blob_dir)?),
+    };
+    let store = crate::rootfs::layer_export_store(base_store, args.export_blob_dir.as_deref())?;
+    let (boot, options) = resolve_cold_boot_from_store(&store, &req.spec_blob)?;
+    if options.export_root && !args.volumes.is_empty() {
+        return Err(WardenError::Cli(
+            "the cold-boot spec asks for a root export, which cannot be combined with `--volume`"
+                .into(),
+        ));
+    }
+    if options.export_root && args.export_root.is_none() {
+        return Err(WardenError::Cli(
+            "the cold-boot spec asks for a root export; start the warden with `--job-dir` or `--export-root <file>`"
+                .into(),
+        ));
+    }
     let fs = SandboxFsConfig {
         nic: nic.clone(),
         data_socket: args.data_socket.clone(),
         data_worker_socket: args.data_worker_socket.clone(),
         data_namespace: args.data_namespace.clone(),
         guest_cgroup_dir: HostCgroupBridge::discover_guest_dir(args.guest_cgroup.as_deref()),
+        export_root_at_exit: options.export_root,
+        cwd: options.cwd,
+        volume_mounts: args.volumes.clone(),
+        volume_pager,
+        volume_placement_epoch: req.epoch,
         ..SandboxFsConfig::for_job(req.job_id).with_tty(boot.tty)
     };
     launcher(boot, fs)
@@ -642,6 +746,7 @@ struct SnapshotRunner {
     gpus: bool,
     installed_gpus: Option<Weak<InstalledSandboxGpus>>,
     ending: Arc<SandboxEnding>,
+    console_output: Arc<ConsoleOutputPump>,
     busy: Arc<AtomicBool>,
     thread: Option<thread::JoinHandle<()>>,
 }
@@ -684,6 +789,7 @@ impl SnapshotRunner {
         let has_gpus = self.gpus;
         let busy = Arc::clone(&self.busy);
         let ending = Arc::clone(&self.ending);
+        let console_output = Arc::clone(&self.console_output);
         let job_id = self.identity.job_id;
         let holds = matches!(request.mode, SnapshotMode::Stop | SnapshotMode::Move);
         let spawned = thread::Builder::new()
@@ -696,6 +802,7 @@ impl SnapshotRunner {
                     job_id,
                     request,
                     &ending,
+                    &console_output,
                     &mut |result| {
                         if !holds {
                             busy.store(false, Ordering::Release);
@@ -733,6 +840,7 @@ type SnapshotReply = Result<WardenSnapshotCommitted, (i32, String)>;
 /// replies with the world still stopped, then holds it until the sandbox is told to
 /// end (the worker's `Terminate`) or [`STOP_HOLD`] passes, and kills the guest before
 /// it can run past the captured point; its exit is then recorded as `Moved`.
+#[allow(clippy::too_many_arguments)]
 fn take_snapshot(
     blob_dir: &Path,
     snapshotter: &LiveSnapshotter,
@@ -740,6 +848,7 @@ fn take_snapshot(
     job_id: JobId,
     request: WardenSnapshot,
     ending: &SandboxEnding,
+    console_output: &ConsoleOutputPump,
     reply: &mut dyn FnMut(SnapshotReply),
 ) {
     if has_gpus {
@@ -766,6 +875,9 @@ fn take_snapshot(
             replied = true;
             if moved {
                 ending.wait_requested(STOP_HOLD);
+            }
+            if end {
+                console_output.drain_within(STOP_DRAIN_LIMIT);
             }
             end
         });
@@ -834,6 +946,10 @@ impl SandboxEnding {
         self.changed.notify_all();
     }
 
+    fn is_requested(&self) -> bool {
+        self.lock().requested
+    }
+
     /// Claim the coming exit for a committed snapshot, unless the sandbox was
     /// already being ended for another reason.
     fn claim_moved(&self) -> bool {
@@ -854,8 +970,38 @@ impl SandboxEnding {
     }
 }
 
+struct ControlReadySink {
+    tx: Weak<Mutex<mpsc::Sender<MonitorEvent>>>,
+}
+
+impl GuestReadySink for ControlReadySink {
+    fn on_ready(&self) {
+        if let Some(tx) = self.tx.upgrade() {
+            let _ = tx
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .send(MonitorEvent::GuestReady);
+        }
+    }
+}
+
+fn on_guest_ready(
+    server: &WardenControlServer,
+    sandbox: &RunningSandbox,
+    term_state: &TerminationState,
+    guest_ready_sent: &mut bool,
+) {
+    sandbox.guestfs().set_ready_sink(None);
+    if *guest_ready_sent || term_state.ending.is_requested() {
+        return;
+    }
+    *guest_ready_sent = true;
+    let _ = server.notify_guest_ready();
+}
+
 enum MonitorEvent {
     GuestDone(SandboxCompletion),
+    GuestReady,
     Command(ControlCommand),
 }
 
@@ -870,12 +1016,17 @@ struct TerminationState {
 impl TerminationState {
     fn apply_terminate(&mut self, sandbox: &RunningSandbox, grace_ms: u32) {
         self.ending.request();
+        sandbox.guestfs().set_ready_sink(None);
         if self.forced_kill {
             return;
         }
         if grace_ms == 0 {
             self.forced_kill = true;
             self.kill_deadline_ns = None;
+            // On a committed `Stop`/`Move` snapshot, let `take_snapshot`'s bounded drain flush buffered output.
+            if !self.ending.moved() {
+                sandbox.discard_console_output();
+            }
             let _ = sandbox.send_sigkill();
             return;
         }
@@ -904,6 +1055,7 @@ impl TerminationState {
         {
             self.forced_kill = true;
             self.kill_deadline_ns = None;
+            sandbox.discard_console_output();
             let _ = sandbox.send_sigkill();
         }
     }
@@ -947,7 +1099,13 @@ fn build_exit_record(
 ) -> ExitRecord {
     let (reason, exit_code) = match completion.result {
         _ if moved => (ExitReason::Moved, 0),
-        Ok(TaskExit::Exited(code) | TaskExit::GroupExited(code)) => (ExitReason::Exited, code),
+        Ok(TaskExit::Exited(code) | TaskExit::GroupExited(code)) => {
+            if completion.volume_sync_error.is_some() {
+                (ExitReason::Failed, -1)
+            } else {
+                (ExitReason::Exited, code)
+            }
+        }
         Ok(TaskExit::Signaled { signo, .. }) => {
             if lease_expired && signo == SIGKILL {
                 (ExitReason::Failed, -1)
@@ -1014,6 +1172,107 @@ impl Drop for HostStopSignals {
         #[cfg(unix)]
         for id in self.ids.drain(..) {
             signal_hook::low_level::unregister(id);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rvisor_kernel_abi::signal::SIGTERM;
+    use rvisor_kernel_core::PlatformError;
+    use rvisor_kernel_sys::RunLoopError;
+
+    #[test]
+    fn a_failed_volume_publish_turns_a_normal_exit_into_failed_and_changes_nothing_else() {
+        use ExitReason::{Exited, Failed, Killed, Moved, Signaled};
+        type Outcome = fn() -> Result<TaskExit, RunLoopError>;
+        type Want = (ExitReason, i32);
+        // Outcome, [forced_kill, lease_expired, moved], clean, with a failed publish.
+        struct Case(Outcome, [bool; 3], Want, Want);
+        fn signaled(signo: i32) -> TaskExit {
+            TaskExit::Signaled {
+                signo,
+                core_dump: false,
+            }
+        }
+        let exit0: Outcome = || Ok(TaskExit::Exited(0));
+        let term: Outcome = || Ok(signaled(SIGTERM));
+        let kill: Outcome = || Ok(signaled(SIGKILL));
+        let error: Outcome = || Err(RunLoopError::Platform(PlatformError::Backend(-1)));
+        let no = [false, false, false];
+        let cases = [
+            Case(exit0, no, (Exited, 0), (Failed, -1)),
+            Case(|| Ok(TaskExit::Exited(7)), no, (Exited, 7), (Failed, -1)),
+            Case(
+                || Ok(TaskExit::GroupExited(0)),
+                no,
+                (Exited, 0),
+                (Failed, -1),
+            ),
+            Case(
+                || Ok(TaskExit::GroupExited(9)),
+                no,
+                (Exited, 9),
+                (Failed, -1),
+            ),
+            Case(term, no, (Signaled, SIGTERM), (Signaled, SIGTERM)),
+            Case(
+                term,
+                [true, false, false],
+                (Signaled, SIGTERM),
+                (Signaled, SIGTERM),
+            ),
+            Case(
+                term,
+                [false, true, false],
+                (Signaled, SIGTERM),
+                (Signaled, SIGTERM),
+            ),
+            Case(term, [false, false, true], (Moved, 0), (Moved, 0)),
+            Case(kill, no, (Signaled, SIGKILL), (Signaled, SIGKILL)),
+            Case(
+                kill,
+                [true, false, false],
+                (Killed, SIGKILL),
+                (Killed, SIGKILL),
+            ),
+            Case(kill, [false, true, false], (Failed, -1), (Failed, -1)),
+            Case(kill, [true, true, false], (Failed, -1), (Failed, -1)),
+            Case(exit0, [true, false, false], (Exited, 0), (Failed, -1)),
+            Case(exit0, [false, true, false], (Exited, 0), (Failed, -1)),
+            Case(error, no, (Failed, -1), (Failed, -1)),
+            Case(exit0, [false, false, true], (Moved, 0), (Moved, 0)),
+            Case(kill, [true, false, true], (Moved, 0), (Moved, 0)),
+        ];
+        let id = StartIdentity {
+            job_id: JobId::new(3, 42),
+            worker_id: 7,
+            attempt: Attempt(2),
+            epoch: PlacementEpoch(5),
+        };
+        for (n, Case(outcome, [forced_kill, lease_expired, moved], clean, failed_publish)) in
+            cases.into_iter().enumerate()
+        {
+            for (volume_sync_error, want) in [
+                (None, clean),
+                (Some("sync_mount failed".to_owned()), failed_publish),
+            ] {
+                let completion = SandboxCompletion {
+                    result: outcome(),
+                    stats: None,
+                    live_frames_after_teardown: 0,
+                    root_export: None,
+                    volume_sync_error,
+                };
+                let rec = build_exit_record(&id, &completion, forced_kill, lease_expired, moved);
+                assert_eq!((rec.reason, rec.exit_code), want, "case {n}");
+                assert_eq!(
+                    (rec.job_id, rec.worker_id, rec.attempt, rec.epoch),
+                    (id.job_id, id.worker_id, id.attempt, id.epoch),
+                    "case {n}"
+                );
+            }
         }
     }
 }

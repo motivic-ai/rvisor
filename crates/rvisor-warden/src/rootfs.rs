@@ -5,10 +5,14 @@
 //! [`export_image_root`] turns what the guest wrote there back into an image.
 
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::fmt;
+use std::fs;
+use std::io::{self, Write};
+use std::path::Path;
 use std::sync::Arc;
 
-use rvisor_blob::{BlobId, BlobStore};
+use rvisor_blob::{BlobClass, BlobError, BlobId, BlobMeta, BlobStore, LocalDirStore};
 use rvisor_image::{
     DeltaContent, DeltaInode, DeltaNode, ImageDelta, ImageError, ImageInodeId, ImageReader,
     IngestOptions, InodeKind, OverlayCommitResult, OverlayExtentPatch, OverlayNodeMeta,
@@ -23,6 +27,7 @@ use rvisor_kernel_fs::{
     ExtentInodeChange, ImageBlobId, ImageDirEntry, ImageExtentDesc, ImageInodeInfo,
 };
 use rvisor_kernel_table::RegisteredThread;
+use rvisor_warden_snapshot::ImageFileInodes;
 
 use crate::error::WardenError;
 use crate::fs_mount::MOUNTPOINTS;
@@ -50,6 +55,10 @@ impl RvimExtentImageSource {
 
     pub fn reader(&self) -> &ImageReader {
         &self.reader
+    }
+
+    pub fn store(&self) -> &Arc<dyn BlobStore> {
+        &self.store
     }
 
     /// Resolve an `ImageBlobId` handed out by [`ExtentImageSource::file_extents`].
@@ -210,6 +219,71 @@ pub fn image_delta(
     base: &ImageReader,
     scaffold: &[&[u8]],
 ) -> Result<ImageDelta, WardenError> {
+    Ok(prepare_image_delta(efs, thread, base, scaffold, false)?.0)
+}
+
+/// Export files visible by pathname and the resulting image IDs of open or mapped
+/// inodes. An orphaned inode has no representation in this root.
+pub(crate) fn checkpoint_image_root(
+    efs: &ExtentFs,
+    thread: &RegisteredThread,
+    base: &RvimExtentImageSource,
+    store: &Arc<dyn BlobStore>,
+    scaffold: &[&[u8]],
+) -> Result<(BlobId, ImageFileInodes), WardenError> {
+    let (delta, ids) = prepare_image_delta(efs, thread, base.reader(), scaffold, true)?;
+    let (export, inode_map) = rvisor_image::commit_delta_with_inode_map(
+        store.as_ref(),
+        base.reader(),
+        &delta,
+        &IngestOptions::default(),
+    )?;
+    if !Arc::ptr_eq(&base.store, store) {
+        // The destination may already hold a deduplicated index but only some
+        // of its children. Publish a snapshot only once its entire root is available.
+        for id in export
+            .reader
+            .refs()
+            .iter()
+            .chain(std::iter::once(&export.image_id))
+        {
+            if store.head(id)?.is_none() {
+                store.put(id, &base.store.get_verified(id)?)?;
+            }
+        }
+    }
+    let mut files = ImageFileInodes::new();
+    for (fc, ino) in efs.snapshot_file_inodes() {
+        let id = ino
+            .and_then(|ino| {
+                if ExtentFs::is_base_ino(ino) {
+                    u32::try_from(ino)
+                        .ok()
+                        .map(|i| DeltaNode::Base(ImageInodeId(i)))
+                } else {
+                    ids.get(&ino).copied().map(DeltaNode::New)
+                }
+            })
+            .and_then(|node| inode_map.lookup(node))
+            .filter(|id| {
+                export
+                    .reader
+                    .getattr(*id)
+                    .is_ok_and(|i| i.nlink > 0 && i.kind == InodeKind::Regular)
+            })
+            .map(|i| i.0);
+        files.insert(fc, id);
+    }
+    Ok((export.image_id, files))
+}
+
+fn prepare_image_delta(
+    efs: &ExtentFs,
+    thread: &RegisteredThread,
+    base: &ImageReader,
+    scaffold: &[&[u8]],
+    strict: bool,
+) -> Result<(ImageDelta, BTreeMap<u64, u32>), WardenError> {
     let changes = efs.overlay_changes(thread).map_err(export_err)?;
     let inodes: BTreeMap<u64, ExtentInodeChange> =
         changes.inodes.into_iter().map(|i| (i.ino, i)).collect();
@@ -227,6 +301,9 @@ pub fn image_delta(
             }
             keep
         });
+        if strict && !skipped.is_empty() {
+            return Err(export_err(Errno::EOPNOTSUPP));
+        }
         d.removed.extend(skipped);
     }
 
@@ -346,7 +423,7 @@ pub fn image_delta(
         }
         delta.set_inode(n, DeltaInode { meta, content });
     }
-    Ok(delta)
+    Ok((delta, new_ids))
 }
 
 fn export_err(errno: Errno) -> WardenError {
@@ -409,4 +486,153 @@ fn overlay_patches(
         patches.push(OverlayExtentPatch::bytes(start, buf));
     }
     Ok(patches)
+}
+
+/// Layered `BlobStore`: reads try `upper` then `lower` without promotion; writes go only to `upper`.
+pub struct LayeredBlobStore {
+    upper: Arc<dyn BlobStore>,
+    lower: Arc<dyn BlobStore>,
+}
+
+impl LayeredBlobStore {
+    /// Wrap `upper` (writes and first read lookup) over `lower` (read-only fallback).
+    pub fn new(upper: Arc<dyn BlobStore>, lower: Arc<dyn BlobStore>) -> Self {
+        Self { upper, lower }
+    }
+}
+
+impl BlobStore for LayeredBlobStore {
+    fn put(&self, id: &BlobId, data: &[u8]) -> Result<BlobMeta, BlobError> {
+        self.upper.put(id, data)
+    }
+
+    fn get(&self, id: &BlobId) -> Result<Vec<u8>, BlobError> {
+        match self.upper.get(id) {
+            Ok(bytes) => Ok(bytes),
+            Err(BlobError::NotFound(_)) => self.lower.get(id),
+            Err(err) => Err(err),
+        }
+    }
+
+    fn get_range(&self, id: &BlobId, offset: u64, len: usize) -> Result<Vec<u8>, BlobError> {
+        match self.upper.get_range(id, offset, len) {
+            Ok(bytes) => Ok(bytes),
+            Err(BlobError::NotFound(_)) => self.lower.get_range(id, offset, len),
+            Err(err) => Err(err),
+        }
+    }
+
+    fn get_range_into(&self, id: &BlobId, offset: u64, dst: &mut [u8]) -> Result<(), BlobError> {
+        match self.upper.get_range_into(id, offset, dst) {
+            Ok(()) => Ok(()),
+            Err(BlobError::NotFound(_)) => self.lower.get_range_into(id, offset, dst),
+            Err(err) => Err(err),
+        }
+    }
+
+    fn ranges_are_local(&self) -> bool {
+        self.upper.ranges_are_local() && self.lower.ranges_are_local()
+    }
+
+    fn head(&self, id: &BlobId) -> Result<Option<BlobMeta>, BlobError> {
+        if let Some(meta) = self.upper.head(id)? {
+            return Ok(Some(meta));
+        }
+        self.lower.head(id)
+    }
+
+    fn delete(&self, id: &BlobId, expected_version: Option<&str>) -> Result<bool, BlobError> {
+        self.upper.delete(id, expected_version)
+    }
+
+    fn list(&self, class: Option<BlobClass>) -> Result<Vec<(BlobId, BlobMeta)>, BlobError> {
+        let mut merged: BTreeMap<BlobId, BlobMeta> = BTreeMap::new();
+        for (id, meta) in self.lower.list(class)? {
+            merged.insert(id, meta);
+        }
+        for (id, meta) in self.upper.list(class)? {
+            merged.insert(id, meta);
+        }
+        Ok(merged.into_iter().collect())
+    }
+}
+
+/// Layer `export_dir` over `base` when set, otherwise return `base` unchanged.
+pub(crate) fn layer_export_store(
+    base: Arc<dyn BlobStore>,
+    export_dir: Option<&Path>,
+) -> Result<Arc<dyn BlobStore>, WardenError> {
+    match export_dir {
+        Some(dir) => {
+            let upper: Arc<dyn BlobStore> = Arc::new(LocalDirStore::open(dir)?);
+            Ok(Arc::new(LayeredBlobStore::new(upper, base)))
+        }
+        None => Ok(base),
+    }
+}
+
+/// Remove a stale `--export-root <file>` before launch and require its directory to exist.
+pub(crate) fn remove_stale_export_file(path: &Path) -> Result<(), WardenError> {
+    match fs::remove_file(path) {
+        Ok(()) => return Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(source) => {
+            return Err(WardenError::Io {
+                context: "remove stale root export file",
+                source,
+            });
+        }
+    }
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    if parent.is_dir() {
+        Ok(())
+    } else {
+        Err(WardenError::Cli(format!(
+            "`--export-root` directory `{}` does not exist",
+            parent.display()
+        )))
+    }
+}
+
+/// Atomically write `id` as `<66-hex>\n` to `path` via a same-directory temp file and rename.
+pub(crate) fn write_export_id_atomic(path: &Path, id: &BlobId) -> Result<(), WardenError> {
+    let file_name = path.file_name().ok_or_else(|| WardenError::Io {
+        context: "write root export file",
+        source: io::Error::new(io::ErrorKind::InvalidInput, "export path has no file name"),
+    })?;
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let mut tmp_name = OsString::from(".");
+    tmp_name.push(file_name);
+    tmp_name.push(format!(".{}.tmp", std::process::id()));
+    let tmp_path = parent.join(tmp_name);
+    let line = format!("{}\n", crate::guestfs_bridge::format_blob_id_hex(id));
+    let res = (|| -> io::Result<()> {
+        let mut tmp = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&tmp_path)?;
+        tmp.write_all(line.as_bytes())?;
+        tmp.sync_all()?;
+        drop(tmp);
+        fs::rename(&tmp_path, path)?;
+        if let Ok(dir) = fs::File::open(parent) {
+            let _ = dir.sync_all();
+        }
+        Ok(())
+    })();
+    if let Err(source) = res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(WardenError::Io {
+            context: "write root export file",
+            source,
+        });
+    }
+    Ok(())
 }

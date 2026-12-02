@@ -590,6 +590,11 @@ fn hot_leaf_rotation_via_worker_and_direct_keeps_open_stream_alive() {
         "connector worker must have rotated leaf"
     );
 
+    // Both workers have exercised rotation on the open stream. Join them before
+    // measuring the exact counter increment from each direct rotation.
+    server_worker.stop();
+    client_worker.stop();
+
     // Also exercise direct hot rotation on both listener and connector.
     let direct_server_leaf = auth.issue_leaf(&server_id, base - 10, 3600).unwrap();
     let before_srv = listener.leaf_rotations();
@@ -626,8 +631,6 @@ fn hot_leaf_rotation_via_worker_and_direct_keeps_open_stream_alive() {
     drop(live_client);
 
     server_handle.join().expect("server thread panicked");
-    server_worker.stop();
-    client_worker.stop();
 }
 
 // ============================================================================

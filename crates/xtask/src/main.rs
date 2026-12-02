@@ -16,12 +16,17 @@
 //!   `snapshot_runsc_bench` (snapshot), and `v7_workload_bench` (shared-volume V7) harnesses
 //! - `local-stack [args...]`: runs the one-command local stack (`rvisor local up`)
 //! - `e2e [args...]`: runs the Python SDK unit tests and unified `e2e/run_e2e.py` suite
-//! - `fixtures [--arch arm64|x86_64|all] [--ubuntu]`: builds the musl-static gate test binaries under
-//!   `target/fixtures/` and fetches a pinned static musl `busybox`; `--ubuntu` also fetches and unpacks
-//!   a pinned Ubuntu 24.04 root filesystem (choices and costs in `BENCHMARKS.md`)
+//! - `fixtures [--arch arm64|x86_64|all] [--ubuntu] [--vivid] [--vivid-agent <path>]`: builds the
+//!   musl-static gate test binaries under `target/fixtures/` and fetches a pinned static musl
+//!   `busybox`; `--ubuntu` also fetches and unpacks a pinned Ubuntu 24.04 root filesystem;
+//!   `--vivid` builds the x86-64 and/or arm64 Vivid guest kernel (`vmlinux`/`bzImage` on x86-64,
+//!   `Image` on arm64, plus `kernel.config`), 64 MiB ext4 root filesystem (`rootfs.ext4`, with
+//!   optional `--vivid-agent`), and `MANIFEST` under `target/fixtures/x86_64-vivid/` and
+//!   `target/fixtures/arm64-vivid/` (choices and costs in `BENCHMARKS.md`)
 //! - `-V`, `--version`, `version`: prints the `vN` binary version tag (`xtask v1`)
 
 mod untar;
+mod vivid_fixture;
 
 use std::env;
 use std::fs;
@@ -134,9 +139,11 @@ fn print_usage() {
          \x20 local-stack [up|smoke] [--no-build] [--release] [args...]\n\
          \x20                                        Build fresh binaries and run `rvisor local <up|smoke>`\n\
          \x20 e2e [--no-build] [args...]             Run Python SDK unit tests and `e2e/run_e2e.py`\n\
-         \x20 fixtures [--arch arm64|x86_64|all] [--ubuntu]\n\
+         \x20 fixtures [--arch arm64|x86_64|all] [--ubuntu] [--vivid] [--vivid-agent <path>]\n\
          \x20                                        Build musl-static gate test fixtures; with --ubuntu, also\n\
-         \x20                                        fetch and unpack the pinned Ubuntu 24.04 root filesystem\n\
+         \x20                                        fetch and unpack the pinned Ubuntu 24.04 root filesystem;\n\
+         \x20                                        with --vivid, build the x86-64 and/or arm64 Vivid guest kernel\n\
+         \x20                                        and rootfs (`target/fixtures/{{x86_64,arm64}}-vivid/`)\n\
          \x20 -V, --version, version                 Print the `vN` binary version tag"
     );
 }
@@ -163,7 +170,7 @@ fn cmd_check(root: &Path) -> Result<(), String> {
     )?;
 
     println!("==> Running clippy (cargo clippy --workspace --all-targets -- -D warnings)");
-    run_checked(
+    let clippy = run_checked(
         Command::new("cargo").current_dir(root).args([
             "clippy",
             "--workspace",
@@ -173,10 +180,50 @@ fn cmd_check(root: &Path) -> Result<(), String> {
             "warnings",
         ]),
         "cargo clippy",
-    )?;
+    );
+
+    // Clippy has resolved the workspace by now, so a stale lock file has been rewritten. This is
+    // reported beside a clippy failure, so that one does not hide the other.
+    let lockfile = if lockfile_behind_manifests(root) == Some(true) {
+        Err(
+            "Cargo.lock is behind the manifests: cargo rewrote it, and no Cargo.toml has an \
+             uncommitted change. Commit the Cargo.lock that is now in the tree."
+                .to_owned(),
+        )
+    } else {
+        Ok(())
+    };
+    match (clippy, lockfile) {
+        (Err(clippy), Err(lockfile)) => return Err(format!("{clippy}\n{lockfile}")),
+        (clippy, lockfile) => clippy.and(lockfile)?,
+    }
 
     println!("==> All checks passed.");
     Ok(())
+}
+
+/// Whether `Cargo.lock` has an uncommitted change while no `Cargo.toml` has one (changed, staged or
+/// new). With a manifest change pending, a changed lock file is work in progress. `None` when
+/// `root` is not the top of a git checkout.
+fn lockfile_behind_manifests(root: &Path) -> Option<bool> {
+    // Only a repository at `root` itself counts, whatever the directory sits inside and whatever
+    // repository the environment names (a git hook sets these).
+    let ceiling = fs::canonicalize(root).ok()?.parent()?.to_path_buf();
+    let changed = |pathspec: &str| {
+        let output = Command::new("git")
+            .current_dir(root)
+            .env("GIT_CEILING_DIRECTORIES", &ceiling)
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .args(["status", "--porcelain", "--untracked-files=all", "--"])
+            .arg(pathspec)
+            .stderr(Stdio::null())
+            .output()
+            .ok()?;
+        output.status.success().then_some(!output.stdout.is_empty())
+    };
+    Some(changed("Cargo.lock")? && !changed(":(glob)**/Cargo.toml")?)
 }
 
 fn build_cargo_test_args(root: &Path, crate_name: &str, filters: &[String]) -> Vec<String> {
@@ -439,6 +486,16 @@ fn cmd_bench(root: &Path, args: &[String]) -> Result<(), String> {
             "rvisor-warden",
         ]);
         run_checked(&mut build, "build drain-bench binaries (--release)")?;
+    } else if args[0] == "gpu" || args[0] == "gpu-snapshot" {
+        let pkgs = gpu_bench_packages(&args[0], &args[1..], host_has_nvidia_gpu());
+        if !pkgs.is_empty() {
+            let mut build = Command::new("cargo");
+            build.current_dir(root).args(["build", "--release"]);
+            for pkg in pkgs {
+                build.args(["-p", pkg]);
+            }
+            run_checked(&mut build, "build gpu-bench binaries (--release)")?;
+        }
     }
     let cargo_args = build_bench_cargo_args(args);
     let mut cmd = Command::new("cargo");
@@ -509,6 +566,54 @@ fn bench_storage(root: &Path, args: &[String]) -> Result<(), String> {
             failed.join(", ")
         ))
     }
+}
+
+fn host_has_nvidia_gpu() -> bool {
+    Path::new("/dev/nvidiactl").exists()
+        && fs::read_to_string("/sys/module/nvidia/version").is_ok_and(|s| !s.trim().is_empty())
+}
+
+fn gpu_bench_packages(subcmd: &str, args: &[String], has_nvidia_gpu: bool) -> Vec<&'static str> {
+    if args
+        .iter()
+        .any(|a| matches!(a.as_str(), "-h" | "--help" | "--self-test"))
+    {
+        return Vec::new();
+    }
+    let has_opt = |name: &str| flag_value(args, name).is_some();
+    let mut pkgs = Vec::new();
+    match subcmd {
+        "gpu" if !has_nvidia_gpu => {}
+        "gpu" => {
+            let wants_ckpt = flag_value(args, "--workloads").is_some_and(|w| {
+                w.split(',').any(|tok| {
+                    matches!(
+                        tok.trim().to_ascii_lowercase().as_str(),
+                        "ckpt_cycle" | "ckpt-cycle"
+                    )
+                })
+            });
+            if !has_opt("--warden-bin") {
+                pkgs.push("rvisor-warden");
+            }
+            if !has_opt("--broker-bin") || wants_ckpt {
+                pkgs.push("rvisor-warden-gpuio");
+            }
+            if !has_opt("--image") && !has_opt("--rootfs") {
+                pkgs.push("rvisor-image");
+            }
+        }
+        "gpu-snapshot" => {
+            if !has_opt("--warden") && !has_opt("--warden-bin") {
+                pkgs.push("rvisor-warden");
+            }
+            if !has_opt("--gpuio-broker") && !has_opt("--broker-bin") {
+                pkgs.push("rvisor-warden-gpuio");
+            }
+        }
+        _ => {}
+    }
+    pkgs
 }
 
 fn flag_value<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
@@ -698,19 +803,38 @@ struct FixtureDirs {
 }
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
-enum FixtureArch {
+pub(crate) enum FixtureArch {
     Arm64,
     X86_64,
     All,
     Auto,
 }
 
-fn parse_fixture_args(args: &[String]) -> Result<(FixtureArch, bool), String> {
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct FixtureArgs {
+    arch: FixtureArch,
+    ubuntu: bool,
+    vivid: bool,
+    vivid_agent: Option<PathBuf>,
+}
+
+fn parse_fixture_args(args: &[String]) -> Result<FixtureArgs, String> {
     let mut arch = FixtureArch::Auto;
     let mut ubuntu = false;
+    let mut vivid = false;
+    let mut vivid_agent: Option<PathBuf> = None;
     let mut i = 0;
     while i < args.len() {
-        match args[i].as_str() {
+        let arg = args[i].as_str();
+        if let Some(val) = arg.strip_prefix("--vivid-agent=") {
+            if val.is_empty() {
+                return Err("`--vivid-agent` requires a non-empty path".into());
+            }
+            vivid_agent = Some(PathBuf::from(val));
+            i += 1;
+            continue;
+        }
+        match arg {
             "--arch" => {
                 i += 1;
                 let Some(val) = args.get(i).map(String::as_str) else {
@@ -728,26 +852,85 @@ fn parse_fixture_args(args: &[String]) -> Result<(FixtureArch, bool), String> {
                 };
             }
             "--ubuntu" => ubuntu = true,
+            "--vivid" => vivid = true,
+            "--vivid-agent" => {
+                i += 1;
+                let Some(val) = args.get(i).map(String::as_str) else {
+                    return Err("`--vivid-agent` requires a path to a static executable".into());
+                };
+                if val.is_empty() {
+                    return Err("`--vivid-agent` requires a non-empty path".into());
+                }
+                vivid_agent = Some(PathBuf::from(val));
+            }
             other => {
                 return Err(format!(
-                    "unknown `fixtures` argument `{other}` (usage: cargo xtask fixtures [--arch arm64|x86_64|all] [--ubuntu])"
+                    "unknown `fixtures` argument `{other}` (usage: cargo xtask fixtures [--arch arm64|x86_64|all] [--ubuntu] [--vivid] [--vivid-agent <path>])"
                 ));
             }
         }
         i += 1;
     }
-    Ok((arch, ubuntu))
+    if vivid_agent.is_some() && !vivid {
+        return Err("`--vivid-agent` requires `--vivid`".into());
+    }
+    if vivid_agent.is_some() && arch == FixtureArch::All {
+        return Err(
+            "`--vivid-agent` is a single-architecture executable and cannot be combined with `--arch all` (pass `--arch x86_64` or `--arch arm64`)"
+                .into(),
+        );
+    }
+    Ok(FixtureArgs {
+        arch,
+        ubuntu,
+        vivid,
+        vivid_agent,
+    })
+}
+
+fn ensure_vivid_busybox(
+    root: &Path,
+    existing_dir: Option<&Path>,
+    arch: vivid_fixture::VividArch,
+) -> Result<PathBuf, String> {
+    if let Some(dir) = existing_dir {
+        return Ok(dir.join("busybox"));
+    }
+    let (dir_name, apk_arch, sha256, machine) = match arch {
+        vivid_fixture::VividArch::Arm64 => (
+            "aarch64-linux-musl",
+            "aarch64",
+            BUSYBOX_APK_SHA256_AARCH64,
+            EM_AARCH64,
+        ),
+        vivid_fixture::VividArch::X86_64 => (
+            "x86_64-linux-musl",
+            "x86_64",
+            BUSYBOX_APK_SHA256_X86_64,
+            EM_X86_64,
+        ),
+    };
+    let dir = root.join("target").join("fixtures").join(dir_name);
+    fs::create_dir_all(&dir).map_err(|e| format!("failed to create {}: {e}", dir.display()))?;
+    fetch_busybox(root, &dir, apk_arch, sha256, machine)?;
+    Ok(dir.join("busybox"))
 }
 
 fn cmd_fixtures(root: &Path, args: &[String]) -> Result<(), String> {
-    let (arch, ubuntu) = parse_fixture_args(args)?;
-    match arch {
+    let parsed = parse_fixture_args(args)?;
+    let vivid_arches = if parsed.vivid {
+        vivid_fixture::validate_vivid_arch(parsed.arch, env::consts::OS, env::consts::ARCH)?
+    } else {
+        &[]
+    };
+    let (arm64_dir, x86_64_dir) = match parsed.arch {
         FixtureArch::Arm64 => {
             let out_dir = build_arm64_fixtures(root)?;
             println!(
                 "==> Built musl-static arm64 fixtures in {}",
                 out_dir.display()
             );
+            (Some(out_dir), None)
         }
         FixtureArch::X86_64 => {
             let out_dir = build_x86_64_fixtures(root)?;
@@ -755,6 +938,7 @@ fn cmd_fixtures(root: &Path, args: &[String]) -> Result<(), String> {
                 "==> Built musl-static x86_64 fixtures in {}",
                 out_dir.display()
             );
+            (None, Some(out_dir))
         }
         FixtureArch::All => {
             let arm_dir = build_arm64_fixtures(root)?;
@@ -767,6 +951,7 @@ fn cmd_fixtures(root: &Path, args: &[String]) -> Result<(), String> {
                 "==> Built musl-static x86_64 fixtures in {}",
                 x86_dir.display()
             );
+            (Some(arm_dir), Some(x86_dir))
         }
         FixtureArch::Auto => {
             let dirs = build_fixtures(root)?;
@@ -774,7 +959,7 @@ fn cmd_fixtures(root: &Path, args: &[String]) -> Result<(), String> {
                 "==> Built musl-static arm64 fixtures in {}",
                 dirs.arm64.display()
             );
-            if let Some(x86_dir) = dirs.x86_64 {
+            if let Some(x86_dir) = &dirs.x86_64 {
                 println!(
                     "==> Built musl-static x86_64 fixtures in {}",
                     x86_dir.display()
@@ -784,10 +969,11 @@ fn cmd_fixtures(root: &Path, args: &[String]) -> Result<(), String> {
                     "==> Skipped x86_64 fixture (`{MUSL_X86_64_TARGET}` not installed; run `rustup target add {MUSL_X86_64_TARGET}` to enable)"
                 );
             }
+            (Some(dirs.arm64), dirs.x86_64)
         }
-    }
-    if ubuntu {
-        let arches: &[&str] = match arch {
+    };
+    if parsed.ubuntu {
+        let arches: &[&str] = match parsed.arch {
             FixtureArch::Arm64 => &["aarch64"],
             FixtureArch::X86_64 => &["x86_64"],
             FixtureArch::All => &["aarch64", "x86_64"],
@@ -799,6 +985,36 @@ fn cmd_fixtures(root: &Path, args: &[String]) -> Result<(), String> {
             println!(
                 "==> Ubuntu 24.04 {arch} `ubuntu-base.tar.gz` and `ubuntu-rootfs/` in {}",
                 dir.display()
+            );
+        }
+    }
+    for &vivid_arch in vivid_arches {
+        let existing_dir = match vivid_arch {
+            vivid_fixture::VividArch::Arm64 => arm64_dir.as_deref(),
+            vivid_fixture::VividArch::X86_64 => x86_64_dir.as_deref(),
+        };
+        let busybox_path = ensure_vivid_busybox(root, existing_dir, vivid_arch)?;
+        let outcome = match vivid_arch {
+            vivid_fixture::VividArch::Arm64 => {
+                vivid_fixture::build_arm64(root, &busybox_path, parsed.vivid_agent.as_deref())?
+            }
+            vivid_fixture::VividArch::X86_64 => {
+                vivid_fixture::build_x86_64(root, &busybox_path, parsed.vivid_agent.as_deref())?
+            }
+        };
+        if outcome.reused {
+            println!(
+                "==> Reusing cached {} Vivid fixture in {} (stamp and artifact digests verified)",
+                vivid_arch.name(),
+                outcome.out_dir.display()
+            );
+        } else {
+            println!(
+                "==> Built {} Vivid fixture (Linux {}, {}) in {}",
+                vivid_arch.name(),
+                vivid_fixture::VIVID_KERNEL_VERSION,
+                vivid_arch.artifact_names().join(", "),
+                outcome.out_dir.display()
             );
         }
     }
@@ -882,6 +1098,7 @@ fn build_arm64_fixtures_with_targets(root: &Path, installed: &[String]) -> Resul
         ),
         ("fixtures/vdso_clock.rs", "vdso-clock"),
         ("fixtures/proc_model.rs", "proc-model"),
+        ("fixtures/volume_io.rs", "volume-io"),
     ];
 
     if installed.iter().any(|t| t == MUSL_ARM64_TARGET) {
@@ -950,6 +1167,7 @@ fn build_x86_64_fixtures_with_targets(
         ),
         ("fixtures/vdso_clock.rs", "vdso-clock"),
         ("fixtures/proc_model.rs", "proc-model"),
+        ("fixtures/volume_io.rs", "volume-io"),
     ];
 
     if installed.iter().any(|t| t == MUSL_X86_64_TARGET) {
@@ -1327,6 +1545,34 @@ fn sha256_file(path: &Path) -> Result<String, String> {
     match text.split_whitespace().next() {
         Some(hex) if out.status.success() => Ok(hex.to_owned()),
         _ => Err(format!("failed to hash {}", path.display())),
+    }
+}
+
+fn sha256_bytes(bytes: &[u8]) -> Result<String, String> {
+    let run = |prog: &str, args: &[&str]| -> std::io::Result<std::process::Output> {
+        let mut child = Command::new(prog)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        let write_res = if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(bytes)
+        } else {
+            Ok(())
+        };
+        // Reap the child on every path, including when writing to stdin fails.
+        let output_res = child.wait_with_output();
+        write_res?;
+        output_res
+    };
+    let out = run("sha256sum", &[])
+        .or_else(|_| run("shasum", &["-a", "256"]))
+        .map_err(|e| format!("failed to spawn sha256sum or shasum: {e}"))?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    match text.split_whitespace().next() {
+        Some(hex) if out.status.success() => Ok(hex.to_owned()),
+        _ => Err("failed to hash input bytes".to_owned()),
     }
 }
 
@@ -2409,6 +2655,120 @@ mod tests {
         ));
     }
 
+    struct ScratchDir(PathBuf);
+
+    impl ScratchDir {
+        fn new(tag: &str) -> Self {
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            let dir = env::temp_dir().join(format!(
+                "xtask-{tag}-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for ScratchDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn lockfile_is_behind_only_when_it_alone_has_an_uncommitted_change() {
+        let scratch = ScratchDir::new("lockfile");
+        let dir = scratch.0.join("repo");
+        fs::create_dir_all(dir.join("crates/a")).unwrap();
+        fs::write(dir.join("Cargo.lock"), "version = 4\n").unwrap();
+        fs::write(dir.join("Cargo.toml"), "[workspace]\n").unwrap();
+        fs::write(dir.join("crates/a/Cargo.toml"), "[package]\n").unwrap();
+        assert_eq!(lockfile_behind_manifests(&dir), None, "not a checkout");
+
+        // The user's git configuration (hooks, templates, signing) must not reach these commands.
+        let git = |args: &[&str]| {
+            let status = Command::new("git")
+                .current_dir(&dir)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env_remove("GIT_DIR")
+                .env_remove("GIT_WORK_TREE")
+                .env_remove("GIT_INDEX_FILE")
+                .args([
+                    "-c",
+                    "user.name=xtask",
+                    "-c",
+                    "user.email=xtask@example.invalid",
+                ])
+                .args(args)
+                .stdout(Stdio::null())
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?}");
+        };
+        let commit = |message: &str| {
+            git(&["add", "."]);
+            git(&["commit", "-q", "-m", message]);
+        };
+        git(&["init", "-q"]);
+        // The user's configuration may hide untracked files; the check must still see them.
+        git(&["config", "status.showUntrackedFiles", "no"]);
+        assert_eq!(
+            lockfile_behind_manifests(&dir),
+            Some(false),
+            "all of it is new"
+        );
+        let below = dir.join("crates");
+        assert_eq!(lockfile_behind_manifests(&below), None, "not the top");
+        commit("base");
+        assert_eq!(lockfile_behind_manifests(&dir), Some(false));
+
+        let stale = "version = 4\n# an edge cargo added\n";
+        fs::write(dir.join("Cargo.lock"), stale).unwrap();
+        assert_eq!(lockfile_behind_manifests(&dir), Some(true));
+        git(&["add", "Cargo.lock"]);
+        assert_eq!(
+            lockfile_behind_manifests(&dir),
+            Some(true),
+            "staged is not committed"
+        );
+
+        let pending = "work in progress";
+        fs::write(
+            dir.join("crates/a/Cargo.toml"),
+            "[package]\n[dependencies]\n",
+        )
+        .unwrap();
+        assert_eq!(
+            lockfile_behind_manifests(&dir),
+            Some(false),
+            "{pending}: a crate"
+        );
+        git(&["checkout", "-q", "--", "crates/a/Cargo.toml"]);
+        assert_eq!(lockfile_behind_manifests(&dir), Some(true));
+
+        fs::write(dir.join("Cargo.toml"), "[workspace]\nresolver = \"3\"\n").unwrap();
+        assert_eq!(
+            lockfile_behind_manifests(&dir),
+            Some(false),
+            "{pending}: the root"
+        );
+        git(&["checkout", "-q", "--", "Cargo.toml"]);
+
+        fs::create_dir_all(dir.join("crates/b")).unwrap();
+        fs::write(dir.join("crates/b/Cargo.toml"), "[package]\n").unwrap();
+        assert_eq!(
+            lockfile_behind_manifests(&dir),
+            Some(false),
+            "{pending}: a new crate"
+        );
+
+        commit("dependency");
+        assert_eq!(lockfile_behind_manifests(&dir), Some(false));
+    }
+
     #[test]
     fn collect_crate_roots_discovers_subdir_main_and_skips_helpers() {
         let dir = env::temp_dir().join(format!("xtask-roots-test-{}", std::process::id()));
@@ -2476,21 +2836,126 @@ mod tests {
         let parse = |args: &[&str]| {
             parse_fixture_args(&args.iter().map(|a| (*a).to_owned()).collect::<Vec<_>>())
         };
-        assert_eq!(parse(&[]).unwrap(), (FixtureArch::Auto, false));
+        assert_eq!(
+            parse(&[]).unwrap(),
+            FixtureArgs {
+                arch: FixtureArch::Auto,
+                ubuntu: false,
+                vivid: false,
+                vivid_agent: None,
+            }
+        );
         assert_eq!(
             parse(&["--arch", "arm64"]).unwrap(),
-            (FixtureArch::Arm64, false)
+            FixtureArgs {
+                arch: FixtureArch::Arm64,
+                ubuntu: false,
+                vivid: false,
+                vivid_agent: None,
+            }
         );
         assert_eq!(
             parse(&["--arch", "x86_64"]).unwrap(),
-            (FixtureArch::X86_64, false)
+            FixtureArgs {
+                arch: FixtureArch::X86_64,
+                ubuntu: false,
+                vivid: false,
+                vivid_agent: None,
+            }
         );
         assert_eq!(
             parse(&["--ubuntu", "--arch", "all"]).unwrap(),
-            (FixtureArch::All, true)
+            FixtureArgs {
+                arch: FixtureArch::All,
+                ubuntu: true,
+                vivid: false,
+                vivid_agent: None,
+            }
         );
-        assert_eq!(parse(&["--ubuntu"]).unwrap(), (FixtureArch::Auto, true));
+        assert_eq!(
+            parse(&["--ubuntu"]).unwrap(),
+            FixtureArgs {
+                arch: FixtureArch::Auto,
+                ubuntu: true,
+                vivid: false,
+                vivid_agent: None,
+            }
+        );
+        assert_eq!(
+            parse(&["--vivid", "--arch", "x86_64"]).unwrap(),
+            FixtureArgs {
+                arch: FixtureArch::X86_64,
+                ubuntu: false,
+                vivid: true,
+                vivid_agent: None,
+            }
+        );
+        assert_eq!(
+            parse(&["--vivid", "--arch", "arm64"]).unwrap(),
+            FixtureArgs {
+                arch: FixtureArch::Arm64,
+                ubuntu: false,
+                vivid: true,
+                vivid_agent: None,
+            }
+        );
+        assert_eq!(
+            parse(&["--vivid", "--arch", "all"]).unwrap(),
+            FixtureArgs {
+                arch: FixtureArch::All,
+                ubuntu: false,
+                vivid: true,
+                vivid_agent: None,
+            }
+        );
+        assert_eq!(
+            parse(&[
+                "--vivid",
+                "--ubuntu",
+                "--arch",
+                "x86_64",
+                "--vivid-agent",
+                "/tmp/agent",
+            ])
+            .unwrap(),
+            FixtureArgs {
+                arch: FixtureArch::X86_64,
+                ubuntu: true,
+                vivid: true,
+                vivid_agent: Some(PathBuf::from("/tmp/agent")),
+            }
+        );
+        assert_eq!(
+            parse(&["--vivid", "--vivid-agent=/tmp/agent2"]).unwrap(),
+            FixtureArgs {
+                arch: FixtureArch::Auto,
+                ubuntu: false,
+                vivid: true,
+                vivid_agent: Some(PathBuf::from("/tmp/agent2")),
+            }
+        );
+        assert!(parse(&["--vivid-agent", "/tmp/agent"]).is_err());
+        assert!(parse(&["--vivid", "--vivid-agent"]).is_err());
+        assert!(parse(&["--vivid", "--vivid-agent="]).is_err());
+        let err_all_agent =
+            parse(&["--vivid", "--arch", "all", "--vivid-agent", "/tmp/agent"]).unwrap_err();
+        assert!(
+            err_all_agent.contains("--vivid-agent") && err_all_agent.contains("--arch all"),
+            "unexpected error: {err_all_agent}"
+        );
         assert!(parse(&["--arch", "riscv64"]).is_err());
+    }
+
+    #[test]
+    fn sha256_bytes_hashes_known_inputs() {
+        assert_eq!(
+            sha256_bytes(b"").unwrap(),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            sha256_bytes(b"hello\n").unwrap(),
+            "5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03"
+        );
     }
 
     #[test]
@@ -2723,5 +3188,102 @@ mod tests {
                 "--live"
             ]
         );
+    }
+
+    #[test]
+    fn gpu_bench_packages_builds_only_needed_binaries() {
+        let pkgs = |subcmd: &str, args: &[&str], has_gpu: bool| {
+            gpu_bench_packages(
+                subcmd,
+                &args.iter().map(|a| (*a).to_owned()).collect::<Vec<_>>(),
+                has_gpu,
+            )
+        };
+        assert!(pkgs("gpu", &[], false).is_empty());
+        assert!(pkgs("gpu", &["--require-gpu"], false).is_empty());
+        assert!(pkgs("gpu", &["--workloads=ckpt_cycle"], false).is_empty());
+
+        assert_eq!(
+            pkgs("gpu", &[], true),
+            vec!["rvisor-warden", "rvisor-warden-gpuio", "rvisor-image"]
+        );
+        assert_eq!(
+            pkgs("gpu", &["--require-gpu"], true),
+            vec!["rvisor-warden", "rvisor-warden-gpuio", "rvisor-image"]
+        );
+        assert!(pkgs("gpu", &["--self-test"], true).is_empty());
+        assert!(pkgs("gpu", &["--help"], true).is_empty());
+        assert_eq!(
+            pkgs("gpu", &["--rootfs", "/r"], true),
+            vec!["rvisor-warden", "rvisor-warden-gpuio"]
+        );
+        assert_eq!(
+            pkgs("gpu", &["--rootfs=/r"], true),
+            vec!["rvisor-warden", "rvisor-warden-gpuio"]
+        );
+        assert!(
+            pkgs(
+                "gpu",
+                &["--warden-bin", "/w", "--broker-bin", "/b", "--image", "abc"],
+                true,
+            )
+            .is_empty()
+        );
+        assert!(
+            pkgs(
+                "gpu",
+                &["--warden-bin=/w", "--broker-bin=/b", "--image=abc"],
+                true,
+            )
+            .is_empty()
+        );
+        assert_eq!(
+            pkgs("gpu", &["--warden-bin=/w", "--broker-bin=/b"], true),
+            vec!["rvisor-image"]
+        );
+        assert_eq!(
+            pkgs(
+                "gpu",
+                &[
+                    "--warden-bin",
+                    "/w",
+                    "--broker-bin",
+                    "/b",
+                    "--image",
+                    "abc",
+                    "--workloads",
+                    "ckpt_cycle",
+                ],
+                true,
+            ),
+            vec!["rvisor-warden-gpuio"]
+        );
+        assert_eq!(
+            pkgs(
+                "gpu",
+                &[
+                    "--warden-bin=/w",
+                    "--broker-bin=/b",
+                    "--image=abc",
+                    "--workloads=ckpt_cycle",
+                ],
+                true,
+            ),
+            vec!["rvisor-warden-gpuio"]
+        );
+        for has_gpu in [false, true] {
+            assert_eq!(
+                pkgs("gpu-snapshot", &[], has_gpu),
+                vec!["rvisor-warden", "rvisor-warden-gpuio"]
+            );
+            for args in [
+                &["--self-test"][..],
+                &["--warden", "/w", "--gpuio-broker", "/b"],
+                &["--warden=/w", "--gpuio-broker=/b"],
+                &["--warden-bin=/w", "--broker-bin=/b"],
+            ] {
+                assert!(pkgs("gpu-snapshot", args, has_gpu).is_empty());
+            }
+        }
     }
 }

@@ -16,6 +16,10 @@ rvisor-protocol = { workspace = true }
 sha2 = { workspace = true }
 webpki-roots = { workspace = true }
 
+[dev-dependencies]
+snap = { workspace = true }
+zstd = { workspace = true }
+
 [[bench]]
 name = "http_keepalive"
 harness = false

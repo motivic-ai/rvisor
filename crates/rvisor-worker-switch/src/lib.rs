@@ -12,8 +12,10 @@ pub mod crypto;
 pub mod dns;
 pub mod gso;
 pub mod location;
+pub mod location_resolver;
 pub mod nic;
 pub mod policy;
+pub mod policy_spec;
 pub mod ratelimit;
 pub mod shm_nic;
 pub mod switch;
@@ -22,12 +24,12 @@ pub mod upgrade;
 pub mod uplink;
 
 pub use address::{
-    AddressConfig, INTERNAL_DNS_SUFFIX, IPPROTO_ICMP, IPPROTO_ICMPV6, IPPROTO_TCP, IPPROTO_UDP,
-    ParsedIpPacket, TransportMeta, build_ipv4_tcp_packet, build_ipv4_udp_packet,
-    build_ipv6_tcp_packet, build_ipv6_udp_packet, format_sandbox_internal_name, internet_checksum,
-    ipv4_header_checksum, parse_ip_packet, parse_ip_packet_with_gso, parse_ipv6_prefix48,
-    parse_job_id_label, tcp_flags, transport_checksum_v4, transport_checksum_v6,
-    verify_ipv4_header_checksum, verify_tcp_checksum,
+    AddressConfig, DEFAULT_EDGE_INGRESS_PREFIX, INTERNAL_DNS_SUFFIX, IPPROTO_ICMP, IPPROTO_ICMPV6,
+    IPPROTO_TCP, IPPROTO_UDP, ParsedIpPacket, TransportMeta, build_ipv4_tcp_packet,
+    build_ipv4_udp_packet, build_ipv6_tcp_packet, build_ipv6_udp_packet,
+    format_sandbox_internal_name, internet_checksum, ipv4_header_checksum, parse_ip_packet,
+    parse_ip_packet_with_gso, parse_ipv6_prefix48, parse_job_id_label, tcp_flags,
+    transport_checksum_v4, transport_checksum_v6, verify_ipv4_header_checksum, verify_tcp_checksum,
 };
 pub use cli::run_cli;
 pub use crypto::{
@@ -38,18 +40,27 @@ pub use crypto::{
 };
 pub use dns::{
     AliasDirectory, DNS_CLASS_IN, DNS_TYPE_A, DNS_TYPE_AAAA, DNS_TYPE_ANY, DNS_TYPE_CNAME,
-    DNS_TYPE_HTTPS, DNS_TYPE_OPT, DNS_TYPE_SVCB, DnsError, DnsMessage, DnsProxy, DnsProxyOutcome,
+    DNS_TYPE_DNAME, DNS_TYPE_HTTPS, DNS_TYPE_MX, DNS_TYPE_NS, DNS_TYPE_OPT, DNS_TYPE_PTR,
+    DNS_TYPE_SOA, DNS_TYPE_SRV, DNS_TYPE_SVCB, DnsError, DnsMessage, DnsProxy, DnsProxyOutcome,
     DnsQuestion, DnsRecord, EDNS0_UDP_PAYLOAD_SIZE, InMemoryAliasDirectory, MockUpstreamResolver,
-    RCODE_FORMERR, RCODE_NOERROR, RCODE_NXDOMAIN, RCODE_REFUSED, RCODE_SERVFAIL, SVC_PARAM_KEY_ECH,
-    SystemUpstreamResolver, TcpDnsTable, UdpUpstreamResolver, UpstreamResolver, build_dns_query,
-    build_svcb_rdata, build_udp_dns_reply, encode_dns_name, parse_resolv_conf,
-    strip_ech_from_svcb_rdata, svcb_rdata_has_ech,
+    RCODE_FORMERR, RCODE_NOERROR, RCODE_NOTIMP, RCODE_NXDOMAIN, RCODE_REFUSED, RCODE_SERVFAIL,
+    SVC_PARAM_KEY_ECH, SystemUpstreamResolver, TcpDnsOutcome, TcpDnsTable, UdpUpstreamResolver,
+    UpstreamResolver, build_dns_query, build_svcb_rdata, build_udp_dns_reply, encode_dns_name,
+    parse_resolv_conf, strip_ech_from_svcb_rdata, svcb_rdata_has_ech,
 };
 pub use gso::{
     DEFAULT_IPV4_MSS, DEFAULT_IPV6_MSS, GroTable, MAX_GRO_IPV4_TOTAL, MAX_GRO_IPV6_PAYLOAD,
     segment_tcp_gso, segment_tcp_packet,
 };
-pub use location::{InMemoryLocationDirectory, LocationCache, LocationEntry, LocationLookup};
+pub use location::{
+    InMemoryLocationDirectory, LocationCache, LocationEntry, LocationLookup, MAX_MESH_MEMBERSHIPS,
+    MESH_ID_BIT, MeshMemberships, MeshNames, MeshSet, MeshSetError,
+};
+pub use location_resolver::{
+    DEFAULT_ERROR_BACKOFF, DEFAULT_MAX_ENTRIES, DEFAULT_MAX_PENDING, DEFAULT_MAX_STALE,
+    DEFAULT_NEGATIVE_TTL, DEFAULT_REFRESH_AFTER, DEFAULT_WORKERS, LocationFetch,
+    LocationFetchError, LocationResolverConfig, LocationResolverStats, ResolvingLocationDirectory,
+};
 pub use nic::{
     DEFAULT_RING_CAPACITY, InMemoryNicPort, MAX_NIC_PAYLOAD_LEN, MIN_NIC_PROTOCOL_VERSION,
     NIC_FRAME_MAGIC, NIC_HELLO_MAGIC, NIC_PROTOCOL_VERSION, NicError, NicFrame, NicFrameFlags,
@@ -60,10 +71,15 @@ pub use policy::{
     CidrProto, CidrRule, DedicatedIngressIp, DeniedDestination, DomainPattern, DomainRule,
     EgressBlock, EgressDecision, EgressPolicy, ExportedFlowVerdict, ExportedSandboxState,
     ExportedVerdict, FlowKey, IpCidr, LearnedAllowance, MAX_FIRST_FLIGHT_BYTES,
-    MAX_FIRST_FLIGHT_PACKETS, ParseOutcome, PolicyDropReason, RuleAction, STATE_TOKEN_MAGIC,
-    STATE_TOKEN_VERSION, SandboxPolicyEngine, StateTokenError, build_tls_client_hello,
-    extract_http_host, extract_tls_sni, is_special_protected_ip, normalize_domain,
-    seal_sandbox_state, unseal_sandbox_state, validate_egress_source,
+    MAX_FIRST_FLIGHT_PACKETS, ParseOutcome, PolicyDropReason, PortRange, RuleAction,
+    STATE_TOKEN_MAGIC, STATE_TOKEN_VERSION, SandboxPolicyEngine, StateTokenError,
+    build_tls_client_hello, extract_http_host, extract_tls_sni, is_special_protected_ip,
+    normalize_domain, seal_sandbox_state, unseal_sandbox_state, validate_egress_source,
+};
+pub use policy_spec::{
+    MAX_NET_POLICY_CIDR_RULES, MAX_NET_POLICY_DOMAIN_LEN, MAX_NET_POLICY_DOMAIN_RULES,
+    MAX_NET_POLICY_SPEC_BYTES, NET_POLICY_SPEC_MAGIC, NET_POLICY_SPEC_VERSION, NetPolicySpec,
+    NetPolicySpecError, decode_and_compile,
 };
 pub use ratelimit::{RateLimits, SandboxRateLimiter};
 pub use shm_nic::{
@@ -78,8 +94,9 @@ pub use shm_nic::{
 };
 pub use switch::{
     CaptureEgressSink, EgressPacket, EgressRefusal, EgressReturn, EgressSink, EgressUplink,
-    ImportedSandboxState, ManualClock, MonotonicClock, MoveInSummary, MoveOutSummary, ReturnError,
-    SandboxRegistration, Switch, SwitchConfig, SwitchError, SwitchStats, SystemMonotonicClock,
+    ImportedSandboxState, MAX_EDGE_INGRESS_PEERS, ManualClock, MonotonicClock, MoveInSummary,
+    MoveOutSummary, ReturnError, SandboxRegistration, Switch, SwitchConfig, SwitchError,
+    SwitchStats, SystemMonotonicClock,
 };
 pub use tunnel::{
     AEAD_ENVELOPE_OVERHEAD, AEAD_ENVELOPE_PREFIX_LEN, AeadEnvelopePrefix,

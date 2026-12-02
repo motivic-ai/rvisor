@@ -19,7 +19,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rvisor_protocol::{
-    AdmitDecision, Attempt, CancelRequest, CancelResponse, CancelStatus, DrainRequest,
+    AdmitDecision, Attempt, BlobId, CancelRequest, CancelResponse, CancelStatus, DrainRequest,
     DrainResponse, ExitReason, ExitRecord, ExitReport, FrameHeader, HostArch, HostProbe, JobId,
     JobLimits, JoinRequest, JoinResponse, LeaderTerm, LeaseRenewRequest, LeaseRenewResponse,
     LeaseTerm, MAX_FRAME_PAYLOAD_LEN, PlacementEpoch, RECORD_VERSION, ReadyOutcome, RefusalReason,
@@ -1037,6 +1037,7 @@ impl NullWorkerState {
                     exit_code,
                     exited_at_unix_ms: now_ms,
                 },
+                result: BlobId::ZERO,
             };
             let report_corr = self.alloc_worker_corr_id();
             let next_retry = now + self.config.exit_retry_interval;
@@ -1525,7 +1526,7 @@ pub fn read_frame_or_eof(
         }
     }
 
-    let hdr = FrameHeader::decode(&hdr_buf)
+    let hdr = FrameHeader::decode_worker(&hdr_buf)
         .map_err(|e| io::Error::new(ErrorKind::InvalidData, e.to_string()))?;
     let payload_len = hdr.payload_len as usize;
     let max_payload = MAX_FRAME_PAYLOAD_LEN as usize;

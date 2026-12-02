@@ -12,7 +12,7 @@ the current tip of its base_ref (main, fetched) with its head_sha: everything th
 to main, every pull request batched in it or queued ahead of it and not yet merged, whatever the
 event's base_sha means. Any other event (a push to main) runs everything.
 
-Prints six lines in $GITHUB_OUTPUT form:
+Prints seven lines in $GITHUB_OUTPUT form:
   check        true unless the run changes only Markdown and docs/: the toolchain checks run
   tests        arguments for `cargo nextest` / `cargo test`: `--workspace` or `none`
   test_filter  `cargo nextest -E` filter expression (`package(a) | package(b) | ...`) when a
@@ -21,6 +21,7 @@ Prints six lines in $GITHUB_OUTPUT form:
   stack        true when the control-plane steps run (join scoreboard, Python SDK, local stack smoke)
   warden       true when the sandbox steps run (gate fixtures, Gate G1 suite, runtime scoreboard)
   gpu          true when the GPU E2E step runs (scripted driver & broker verification)
+  vivid        true when the x86-64 Vivid guest fixture step runs
 
 Whenever any workspace crate is selected, `tests` stays `--workspace` and `test_filter` narrows
 which tests nextest executes via `-E`. Keeping `--workspace` preserves Cargo's unified workspace
@@ -32,10 +33,10 @@ A changed crate selects itself and every workspace crate that depends on it, dir
 others, dev- and build-dependencies included. Cargo does not know about a test that builds or
 starts another crate's binary, or includes another crate's source: RUNS lists those, and a crate
 there is selected when one of the crates it runs is. A step runs when a crate it builds or starts
-is selected: STACK, WARDEN, and GPU list those.
+is selected: STACK, WARDEN, GPU, and VIVID list those.
 
 When you add such a test, add it to RUNS. When you add a workflow step, give it an `if:` on
-`stack`, `warden`, or `gpu` and add the crates it builds or starts to that set. Markdown and docs/ select
+`stack`, `warden`, `gpu`, or `vivid` and add the crates it builds or starts to that set. Markdown and docs/ select
 nothing. A path this script does not recognise selects everything.
 """
 
@@ -52,7 +53,7 @@ RUNS = {
     "rvisor": {"rvisor-bench", "rvisor-infra-api", "rvisor-infra-data", "rvisor-infra-scheduler", "rvisor-warden", "rvisor-worker"},
     "rvisor-bench": {"rvisor-infra-scheduler", "rvisor-warden-gpuio"},
     "rvisor-conformance": {"rvisor-infra-api", "rvisor-infra-scheduler", "rvisor-warden", "rvisor-worker"},
-    "rvisor-infra-api": {"rvisor-infra-scheduler", "rvisor-warden", "rvisor-worker"},
+    "rvisor-infra-api": {"rvisor-infra-data", "rvisor-infra-scheduler", "rvisor-warden", "rvisor-worker"},
     "rvisor-infra-autoscaler": {"rvisor-infra-api"},
     "rvisor-infra-data": {"rvisor-worker"},
     "rvisor-infra-edge": {"rvisor-infra-api"},
@@ -64,7 +65,8 @@ RUNS = {
 STACK = {"rvisor", "rvisor-bench", "rvisor-infra-api", "rvisor-infra-scheduler", "rvisor-infra-data"}
 WARDEN = {"rvisor-warden", "rvisor-conformance", "rvisor-bench", "rvisor-worker", "rvisor-infra-api", "rvisor-infra-scheduler"}
 GPU = {"rvisor-warden-gpu", "rvisor-warden-gpuio", "rvisor-warden", "rvisor-bench"}
-ALL = (True, "--workspace", "", True, True, True)
+VIVID = {"rvisor-vivid"}
+ALL = (True, "--workspace", "", True, True, True, True)
 
 
 def workspace():
@@ -82,7 +84,7 @@ def workspace():
 def plan(files):
     files = [f for f in files if not (f.endswith(".md") or f.startswith(NOTHING))]
     if not files:
-        return False, "none", "", False, False, False
+        return False, "none", "", False, False, False, False
     dirs, users = workspace()
     python, gpu_e2e, todo = False, False, []
     for f in files:
@@ -118,6 +120,7 @@ def plan(files):
         python or bool(selected & STACK),
         bool(selected & WARDEN),
         gpu_e2e or bool(selected & GPU),
+        bool(selected & VIVID),
     )
 
 
@@ -156,14 +159,15 @@ def main(argv):
         result = plan(argv[1:])
     else:
         result = plan(changed(argv[0], argv[1]))
-    check, tests, test_filter, stack, warden, gpu = result
+    check, tests, test_filter, stack, warden, gpu, vivid = result
     print(
         f"check={str(check).lower()}\n"
         f"tests={tests}\n"
         f"test_filter={test_filter}\n"
         f"stack={str(stack).lower()}\n"
         f"warden={str(warden).lower()}\n"
-        f"gpu={str(gpu).lower()}"
+        f"gpu={str(gpu).lower()}\n"
+        f"vivid={str(vivid).lower()}"
     )
 
 

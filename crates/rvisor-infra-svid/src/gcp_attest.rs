@@ -14,6 +14,7 @@ use ring::digest::{SHA256, digest};
 use ring::signature::{ED25519, Ed25519KeyPair, RSA_PKCS1_2048_8192_SHA256, UnparsedPublicKey};
 
 use crate::attest::{AttestationError, NodeAttestor};
+use crate::base64url;
 use crate::ca::now_unix_secs;
 use crate::identity::{SvidId, SvidRole, SvidRoleKind, validate_segment, validate_trust_domain};
 
@@ -327,7 +328,8 @@ impl NodeAttestor for GcpIdTokenAttestor {
         }
 
         // Decode and parse JWT header
-        let header_bytes = base64url_decode(b64_header)?;
+        let header_bytes = base64url::decode(b64_header)
+            .map_err(|e| AttestationError::InvalidEvidence(e.to_string()))?;
         let header_str = std::str::from_utf8(&header_bytes).map_err(|_| {
             AttestationError::InvalidEvidence("GCP JWT header is not valid UTF-8".into())
         })?;
@@ -351,12 +353,14 @@ impl NodeAttestor for GcpIdTokenAttestor {
             })?;
 
         // Verify signature over raw ASCII "<b64_header>.<b64_payload>"
-        let sig_bytes = base64url_decode(b64_sig)?;
+        let sig_bytes = base64url::decode(b64_sig)
+            .map_err(|e| AttestationError::InvalidEvidence(e.to_string()))?;
         let signing_input_len = b64_header.len() + 1 + b64_payload.len();
         self.verify_signature(trust_key, &evidence[..signing_input_len], &sig_bytes)?;
 
         // Decode and parse JWT payload
-        let payload_bytes = base64url_decode(b64_payload)?;
+        let payload_bytes = base64url::decode(b64_payload)
+            .map_err(|e| AttestationError::InvalidEvidence(e.to_string()))?;
         let payload_str = std::str::from_utf8(&payload_bytes).map_err(|_| {
             AttestationError::InvalidEvidence("GCP JWT payload is not valid UTF-8".into())
         })?;
@@ -473,11 +477,11 @@ impl NodeAttestor for GcpIdTokenAttestor {
 /// (`"alg": "EdDSA"`), intended for deterministic tests and local dev fixtures.
 pub fn sign_gcp_jwt_eddsa(kid: &str, payload_json: &str, key: &Ed25519KeyPair) -> String {
     let header_json = format!(r#"{{"alg":"EdDSA","kid":"{kid}","typ":"JWT"}}"#);
-    let b64_header = base64url_encode(header_json.as_bytes());
-    let b64_payload = base64url_encode(payload_json.as_bytes());
+    let b64_header = base64url::encode(header_json.as_bytes());
+    let b64_payload = base64url::encode(payload_json.as_bytes());
     let signing_input = format!("{b64_header}.{b64_payload}");
     let sig = key.sign(signing_input.as_bytes());
-    let b64_sig = base64url_encode(sig.as_ref());
+    let b64_sig = base64url::encode(sig.as_ref());
     format!("{signing_input}.{b64_sig}")
 }
 
@@ -573,80 +577,6 @@ fn extract_instance_id(gce_obj: &HashMap<String, JsonValue>) -> Result<String, A
         None => Err(AttestationError::InvalidEvidence(
             "GCP JWT missing required claim google.compute_engine.instance_id".into(),
         )),
-    }
-}
-
-// ============================================================================
-// RFC 4648 URL-safe base64 (no padding)
-// ============================================================================
-
-const B64URL_ALPHABET: &[u8; 64] =
-    b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-
-fn base64url_encode(input: &[u8]) -> String {
-    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
-    for chunk in input.chunks(3) {
-        let b0 = chunk[0];
-        let b1 = if chunk.len() > 1 { chunk[1] } else { 0 };
-        let b2 = if chunk.len() > 2 { chunk[2] } else { 0 };
-
-        out.push(B64URL_ALPHABET[(b0 >> 2) as usize] as char);
-        out.push(B64URL_ALPHABET[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
-        if chunk.len() > 1 {
-            out.push(B64URL_ALPHABET[(((b1 & 0x0f) << 2) | (b2 >> 6)) as usize] as char);
-        }
-        if chunk.len() > 2 {
-            out.push(B64URL_ALPHABET[(b2 & 0x3f) as usize] as char);
-        }
-    }
-    out
-}
-
-fn base64url_decode(input: &str) -> Result<Vec<u8>, AttestationError> {
-    let bytes = input.as_bytes();
-    if bytes.len() % 4 == 1 {
-        return Err(AttestationError::InvalidEvidence(
-            "invalid base64url length (mod 4 == 1)".into(),
-        ));
-    }
-    let mut out = Vec::with_capacity((bytes.len() * 3) / 4);
-    for chunk in bytes.chunks(4) {
-        let mut vals = [0u8; 4];
-        for (i, &b) in chunk.iter().enumerate() {
-            vals[i] = decode_b64url_char(b)?;
-        }
-        out.push((vals[0] << 2) | (vals[1] >> 4));
-        if chunk.len() == 2 {
-            if vals[1] & 0x0f != 0 {
-                return Err(AttestationError::InvalidEvidence(
-                    "non-canonical base64url trailing bits".into(),
-                ));
-            }
-        } else if chunk.len() == 3 {
-            if vals[2] & 0x03 != 0 {
-                return Err(AttestationError::InvalidEvidence(
-                    "non-canonical base64url trailing bits".into(),
-                ));
-            }
-            out.push((vals[1] << 4) | (vals[2] >> 2));
-        } else {
-            out.push((vals[1] << 4) | (vals[2] >> 2));
-            out.push((vals[2] << 6) | vals[3]);
-        }
-    }
-    Ok(out)
-}
-
-fn decode_b64url_char(b: u8) -> Result<u8, AttestationError> {
-    match b {
-        b'A'..=b'Z' => Ok(b - b'A'),
-        b'a'..=b'z' => Ok(b - b'a' + 26),
-        b'0'..=b'9' => Ok(b - b'0' + 52),
-        b'-' => Ok(62),
-        b'_' => Ok(63),
-        _ => Err(AttestationError::InvalidEvidence(format!(
-            "invalid base64url byte 0x{b:02x}"
-        ))),
     }
 }
 

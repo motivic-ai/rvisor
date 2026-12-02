@@ -217,6 +217,7 @@ pub enum ControlMessage {
     AppendExit {
         leader_term: LeaderTerm,
         record: ExitRecord,
+        result: Option<BlobId>,
     },
     AppendExitReply {
         outcome: Option<ExitOutcome>,
@@ -272,7 +273,9 @@ pub enum ControlMessage {
         exit: Option<ExitRecord>,
         exit_count: u64,
         last_snapshot: Option<Digest>,
+        last_snapshot_incarnation: u64,
         incarnation: u64,
+        result: Option<BlobId>,
     },
     ListJobs,
     ListJobsReply {
@@ -445,9 +448,11 @@ impl ControlMessage {
             Self::AppendExit {
                 leader_term,
                 record,
+                result,
             } => {
                 put_u64(&mut payload, leader_term.0);
                 payload.extend_from_slice(&record.encode()?);
+                put_opt_blob_id(&mut payload, *result);
                 Self::MSG_APPEND_EXIT
             }
             Self::AppendExitReply { outcome, error } => {
@@ -579,7 +584,9 @@ impl ControlMessage {
                 exit,
                 exit_count,
                 last_snapshot,
+                last_snapshot_incarnation,
                 incarnation,
+                result,
             } => {
                 payload.push(u8::from(*found));
                 payload.extend_from_slice(&job_id.to_le_bytes());
@@ -610,20 +617,30 @@ impl ControlMessage {
                     }
                 }
                 put_u64(&mut payload, *exit_count);
-                // Optional trailing fields: omitted when `None`/`0` so older decoders accept them.
-                if *incarnation != 0 {
-                    match last_snapshot {
-                        None => payload.push(0),
-                        Some(digest) => {
-                            payload.push(1);
-                            payload.extend_from_slice(digest);
+                match last_snapshot {
+                    None => {
+                        if *last_snapshot_incarnation != 0 {
+                            return Err(WireError::InvalidField(
+                                "query_job_reply.last_snapshot_incarnation",
+                            ));
                         }
+                        payload.push(0);
                     }
-                    put_u64(&mut payload, *incarnation);
-                } else if let Some(digest) = last_snapshot {
-                    payload.push(1);
-                    payload.extend_from_slice(digest);
+                    Some(digest) => {
+                        if *last_snapshot_incarnation == 0
+                            || *last_snapshot_incarnation > *incarnation
+                        {
+                            return Err(WireError::InvalidField(
+                                "query_job_reply.last_snapshot_incarnation",
+                            ));
+                        }
+                        payload.push(1);
+                        payload.extend_from_slice(digest);
+                        put_u64(&mut payload, *last_snapshot_incarnation);
+                    }
                 }
+                put_u64(&mut payload, *incarnation);
+                put_opt_blob_id(&mut payload, *result);
                 Self::MSG_QUERY_JOB_REPLY
             }
             Self::ListJobs => Self::MSG_LIST_JOBS,
@@ -686,6 +703,7 @@ impl ControlMessage {
                     payload.extend_from_slice(&r.job_id.to_le_bytes());
                     put_opt_blob_id(&mut payload, r.manifest_blob);
                     put_opt_blob_id(&mut payload, r.spec_blob);
+                    put_opt_blob_id(&mut payload, r.result_blob);
                     check_frame_cap(&payload)?;
                 }
                 Self::MSG_LIVE_JOB_ROOTS_REPLY
@@ -868,9 +886,11 @@ impl ControlMessage {
                 let leader_term = LeaderTerm(cur.get_u64()?);
                 let e_bytes = cur.get_array::<{ ExitRecord::WIRE_LEN }>()?;
                 let record = ExitRecord::decode(&e_bytes)?;
+                let result = cur.get_opt_blob_id("append_exit.result_present")?;
                 Self::AppendExit {
                     leader_term,
                     record,
+                    result,
                 }
             }
             Self::MSG_APPEND_EXIT_REPLY => {
@@ -1058,25 +1078,25 @@ impl ControlMessage {
                     }
                 };
                 let exit_count = cur.get_u64()?;
-                let last_snapshot = if cur.remaining() == 0 {
-                    None
-                } else {
-                    match cur.get_u8()? {
-                        0 => None,
-                        1 => Some(cur.get_array::<32>()?),
-                        v => {
-                            return Err(WireError::InvalidDiscriminant {
-                                field: "query_job_reply.last_snapshot_present",
-                                value: v as u64,
-                            });
-                        }
+                let (last_snapshot, last_snapshot_incarnation) = match cur.get_u8()? {
+                    0 => (None, 0),
+                    1 => (Some(cur.get_array::<32>()?), cur.get_u64()?),
+                    v => {
+                        return Err(WireError::InvalidDiscriminant {
+                            field: "query_job_reply.last_snapshot_present",
+                            value: v as u64,
+                        });
                     }
                 };
-                let incarnation = if cur.remaining() == 0 {
-                    0
-                } else {
-                    cur.get_u64()?
-                };
+                let incarnation = cur.get_u64()?;
+                if last_snapshot.is_some()
+                    && (last_snapshot_incarnation == 0 || last_snapshot_incarnation > incarnation)
+                {
+                    return Err(WireError::InvalidField(
+                        "query_job_reply.last_snapshot_incarnation",
+                    ));
+                }
+                let result = cur.get_opt_blob_id("query_job_reply.result_present")?;
                 Self::QueryJobReply {
                     found,
                     job_id,
@@ -1090,7 +1110,9 @@ impl ControlMessage {
                     exit,
                     exit_count,
                     last_snapshot,
+                    last_snapshot_incarnation,
                     incarnation,
+                    result,
                 }
             }
             Self::MSG_LIST_JOBS => Self::ListJobs,
@@ -1165,10 +1187,12 @@ impl ControlMessage {
                     let manifest_blob =
                         cur.get_opt_blob_id("live_job_root.manifest_blob_present")?;
                     let spec_blob = cur.get_opt_blob_id("live_job_root.spec_blob_present")?;
+                    let result_blob = cur.get_opt_blob_id("live_job_root.result_blob_present")?;
                     roots.push(LiveJobRoot {
                         job_id,
                         manifest_blob,
                         spec_blob,
+                        result_blob,
                     });
                 }
                 Self::LiveJobRootsReply { roots }

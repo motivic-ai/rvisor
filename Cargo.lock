@@ -104,6 +104,8 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "95e45cf2980b2d467be49a9ed942c9179b701063a7ca3d037de7ee9bd67f8d66"
 dependencies = [
  "find-msvc-tools",
+ "jobserver",
+ "libc",
  "shlex",
 ]
 
@@ -524,6 +526,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "getrandom"
+version = "0.4.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "300e883d756b2e4ec94e02791f39b04b522276138852cfc41d9fb7e904106099"
+dependencies = [
+ "cfg-if",
+ "libc",
+ "r-efi",
+]
+
+[[package]]
 name = "gimli"
 version = "0.33.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -702,6 +715,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
+name = "jobserver"
+version = "0.1.35"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1c00acbd29eabad4a2392fa0e921c874934dbbf4194312ad20f04a0ed67a3cb3"
+dependencies = [
+ "getrandom 0.4.3",
+ "libc",
+]
+
+[[package]]
 name = "leb128fmt"
 version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -827,6 +850,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c938015719552d665fd0553b90d96cd7ff58e83e4c061ca99e6bb78865a72752"
 
 [[package]]
+name = "pkg-config"
+version = "0.3.34"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
+
+[[package]]
 name = "postcard"
 version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -880,6 +909,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "r-efi"
+version = "6.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f8dcc9c7d52a811697d2151c701e0d08956f92b0e24136cf4cf27b57a6a0d9bf"
+
+[[package]]
 name = "regalloc2"
 version = "0.15.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -902,7 +937,7 @@ checksum = "a4689e6c2294d81e88dc6261c768b63bc4fcdb852be6d1352498b114f61383b7"
 dependencies = [
  "cc",
  "cfg-if",
- "getrandom",
+ "getrandom 0.2.17",
  "libc",
  "untrusted",
  "windows-sys 0.52.0",
@@ -1006,6 +1041,8 @@ dependencies = [
  "rvisor-blob",
  "rvisor-protocol",
  "rvisor-ring",
+ "rvisor-warden-gpu",
+ "signal-hook",
 ]
 
 [[package]]
@@ -1018,7 +1055,9 @@ dependencies = [
  "rustls",
  "rvisor-protocol",
  "sha2 0.11.2",
+ "snap",
  "webpki-roots",
+ "zstd",
 ]
 
 [[package]]
@@ -1046,6 +1085,7 @@ name = "rvisor-image"
 version = "0.1.0"
 dependencies = [
  "flate2",
+ "rustix",
  "rustls",
  "rvisor-blob",
  "rvisor-protocol",
@@ -1053,6 +1093,7 @@ dependencies = [
  "sha2 0.11.2",
  "tar",
  "webpki-roots",
+ "zstd",
 ]
 
 [[package]]
@@ -1070,6 +1111,7 @@ version = "0.1.0"
 dependencies = [
  "ring",
  "rvisor-blob",
+ "rvisor-infra-data",
  "rvisor-infra-log",
  "rvisor-infra-membership",
  "rvisor-infra-svid",
@@ -1178,6 +1220,7 @@ dependencies = [
  "rvisor-infra-svid",
  "rvisor-infra-volume",
  "rvisor-protocol",
+ "signal-hook",
 ]
 
 [[package]]
@@ -1380,6 +1423,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "rvisor-vivid"
+version = "0.1.0"
+dependencies = [
+ "rvisor-kernel-core",
+ "rvisor-kernel-platform",
+]
+
+[[package]]
 name = "rvisor-warden"
 version = "0.1.0"
 dependencies = [
@@ -1390,6 +1441,7 @@ dependencies = [
  "rvisor-blob",
  "rvisor-image",
  "rvisor-infra-data",
+ "rvisor-infra-volume",
  "rvisor-kernel-abi",
  "rvisor-kernel-arch",
  "rvisor-kernel-core",
@@ -1409,6 +1461,7 @@ dependencies = [
  "rvisor-warden-gpuio",
  "rvisor-warden-guestfs",
  "rvisor-warden-snapshot",
+ "rvisor-warden-volume",
  "rvisor-worker",
  "rvisor-worker-data",
  "rvisor-worker-pager",
@@ -1476,6 +1529,7 @@ dependencies = [
  "rvisor-kernel-core",
  "rvisor-protocol",
  "rvisor-warden-gpu",
+ "signal-hook",
 ]
 
 [[package]]
@@ -1580,6 +1634,7 @@ dependencies = [
  "rvisor-protocol",
  "rvisor-ring",
  "rvisor-warden-volume",
+ "signal-hook",
 ]
 
 [[package]]
@@ -1703,6 +1758,12 @@ checksum = "3244542535d5de959d90ec55d1b5ff0fd2bb7b1310223907d5f11932847f7b59"
 dependencies = [
  "serde",
 ]
+
+[[package]]
+name = "snap"
+version = "1.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "199905e6153d6405f9728fe44daace35f8f837bbf830bb6e85fbd5828709a886"
 
 [[package]]
 name = "socket2"
@@ -2238,3 +2299,31 @@ name = "zeroize"
 version = "1.9.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "85ccff8a4805aba1eaa4cd4afcd49f7557dd2cf5fd79ffc37f8959466effc5aa"
+
+[[package]]
+name = "zstd"
+version = "0.14.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "465cb081cac3a28a84ef547702dba1fe0f4a9f22e4e57a0b675ceee028c2af80"
+dependencies = [
+ "zstd-safe",
+]
+
+[[package]]
+name = "zstd-safe"
+version = "8.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9b09bddd92c53b91833f4df03e0ea07e02d8367cfcd15a3b9acda94fc273f793"
+dependencies = [
+ "zstd-sys",
+]
+
+[[package]]
+name = "zstd-sys"
+version = "2.2.0+zstd.1.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c3f4089cda6dda4dc43c43dd9f8964140064fd2f752f3da46c3a483c3c175160"
+dependencies = [
+ "cc",
+ "pkg-config",
+]

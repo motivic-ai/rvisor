@@ -10,6 +10,8 @@ A **job** is the unit the control plane deals in: the API creates one, the log a
 
 Implementation choices are decided by **benchmark performance and simplicity**, not rigid specification. Fewer clock cycles and simpler code win unless a concrete correctness edge case demands more complexity. Where a package brief notes alternative mechanisms, measure and pick.
 
+Before the first release, breaking changes to rvisor-owned protocols and stored formats are expected. Update producers, consumers, fixtures, and tests together. Keep one current encoding and reject unsupported versions. Retain an older format only for a concrete consumer or rollout the owner has asked to support. Apply this rule when reviewing changes to existing formats as well as new ones.
+
 ## Build, Check, and Test Commands
 
 Use `cargo xtask` for every repository check:
@@ -19,7 +21,7 @@ Use `cargo xtask` for every repository check:
 | `cargo xtask check` | Verifies repo rules (`#![forbid(unsafe_code)]` allowlist across crate roots, Rule 1/H1 dependency graph, Rule 5 workspace deps, toolchain alignment), runs `rustfmt --check`, `cargo check --workspace --all-targets`, and `cargo clippy --workspace --all-targets -- -D warnings`. |
 | `cargo xtask test <crate> [filter...]` | Runs `<crate>`'s unit tests **and** acceptance tests (`-- --include-ignored`). Builds gate fixtures automatically when needed. |
 | `cargo xtask linux-test <crate> [filter...]` | Runs `<crate>`'s tests (including acceptance tests) on Linux: natively on Linux hosts, or inside the `rvisor-dev:arm64` Docker container on macOS (`docker/dev.Dockerfile`, see `docker/README.md`). Pass `--unconfined` only when testing syscalls blocked by default Docker seccomp (`unshare`, `personality(ADDR_NO_RANDOMIZE)`). |
-| `cargo xtask fixtures [--arch arm64\|x86_64\|all]` | Builds the musl-static gate test binaries under `target/fixtures/<arch>-linux-musl/`. |
+| `cargo xtask fixtures [--arch arm64\|x86_64\|all] [--ubuntu] [--vivid] [--vivid-agent <path>]` | Builds the musl-static gate test binaries under `target/fixtures/<arch>-linux-musl/`. `--ubuntu` also fetches and unpacks a pinned Ubuntu 24.04 root filesystem. `--vivid` also builds the Vivid guest kernel and root filesystem under `target/fixtures/x86_64-vivid/` and `target/fixtures/arm64-vivid/`, with the guest agent binary at `<path>` in the root filesystem when `--vivid-agent` is given; no other command builds them, and the tests that boot one skip when it is absent. |
 | `cargo xtask conform [args...]` | Runs the conformance harness (`rvisor-conformance`). |
 | `cargo xtask bench <name> [args...]` | Runs benchmarks and scoreboards (`rvisor-bench`) in `--release` mode, e.g. `cargo xtask bench join`. |
 
@@ -101,7 +103,7 @@ it, carves it into pieces as it sees fit, and may start further agents for those
 | swath | crates and directories |
 |---|---|
 | kernel | `rvisor-kernel-table`, `-frames`, `-task`, `-mm`, `-fs`, `-sys`, `rvisor-warden`, `rvisor-warden-control`, `-guestfs`, `-snapshot` |
-| platform | `rvisor-kernel-arch`, `rvisor-kernel-platform` (one lead per architecture) |
+| platform | `rvisor-kernel-arch`, `rvisor-kernel-platform`, `rvisor-vivid` (one lead per architecture) |
 | storage | `rvisor-blob`, `rvisor-ring`, `rvisor-worker-pager`, `rvisor-infra-registry`, `rvisor-image`, `rvisor-warden-volume`, `rvisor-infra-volume` |
 | control | `rvisor-protocol`, `rvisor-infra-log`, `-api`, `-membership`, `-scheduler`, `-autoscaler`, `-svid`, `-ami`, `rvisor-worker` |
 | network | `rvisor-kernel-net`, `rvisor-worker-switch`, `rvisor-infra-edge` |

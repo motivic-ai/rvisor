@@ -1345,7 +1345,16 @@ fn live_x86_64_snapshot_and_end_keeps_the_guest_stopped_through_commit() {
     let mut seen = None;
     let snap = sb
         .snapshot_and_end(&store, options(), &mut |_| {
-            let at_commit = ticks();
+            let settle_deadline = Instant::now() + Duration::from_secs(1);
+            let mut at_commit = ticks();
+            while Instant::now() < settle_deadline {
+                std::thread::sleep(Duration::from_millis(20));
+                let next = ticks();
+                if next == at_commit {
+                    break;
+                }
+                at_commit = next;
+            }
             std::thread::sleep(Duration::from_millis(100));
             seen = Some((at_commit, ticks()));
             true
@@ -2003,4 +2012,179 @@ fn live_x86_64_snapshot_restore_preserves_guest_cpu_and_rejects_incompatible() {
         ),
         "expected cross-arch restore rejection, got {err:?}"
     );
+}
+
+fn build_unix_listener_guest_elf(sleep_ms: u64) -> Vec<u8> {
+    let mut a = X86Asm::new();
+    let fail_sock = a.new_label();
+    let fail_bind = a.new_label();
+    let fail_listen = a.new_label();
+    let fail_client = a.new_label();
+    let fail_connect = a.new_label();
+    let fail_accept = a.new_label();
+    let fail_io = a.new_label();
+
+    let mut sockaddr = Vec::new();
+    sockaddr.extend_from_slice(&1u16.to_le_bytes()); // AF_UNIX
+    sockaddr.push(0); // abstract namespace leading NUL
+    sockaddr.extend_from_slice(b"rvisor\0live-sock");
+    let addr_len = sockaddr.len() as u64;
+    let addr_off = a.add_rodata_bytes(&sockaddr);
+    let ping_off = a.add_rodata_bytes(b"PING");
+
+    // listener = socket(AF_UNIX=1, SOCK_SEQPACKET=5, 0)
+    a.mov_r64_imm64(0, 41);
+    a.mov_r64_imm64(7, 1);
+    a.mov_r64_imm64(6, 5);
+    a.mov_r64_imm64(2, 0);
+    a.syscall();
+    a.emit(&[0x48, 0x85, 0xC0]);
+    a.jcc_rel32(0x88, fail_sock);
+    a.emit(&[0x49, 0x89, 0xC4]); // mov r12, rax
+
+    // bind(listener, &sockaddr, addr_len)
+    a.mov_r64_imm64(0, 49);
+    a.emit(&[0x4C, 0x89, 0xE7]); // mov rdi, r12
+    a.lea_rsi_rodata(addr_off);
+    a.mov_r64_imm64(2, addr_len);
+    a.syscall();
+    a.emit(&[0x48, 0x85, 0xC0]);
+    a.jcc_rel32(0x88, fail_bind);
+
+    // listen(listener, 4)
+    a.mov_r64_imm64(0, 50);
+    a.emit(&[0x4C, 0x89, 0xE7]); // mov rdi, r12
+    a.mov_r64_imm64(6, 4);
+    a.syscall();
+    a.emit(&[0x48, 0x85, 0xC0]);
+    a.jcc_rel32(0x88, fail_listen);
+
+    a.emit_write_stdout(b"READY\n");
+    a.emit_nanosleep_ms(sleep_ms);
+
+    // After restore: client = socket(AF_UNIX=1, SOCK_SEQPACKET=5, 0)
+    a.mov_r64_imm64(0, 41);
+    a.mov_r64_imm64(7, 1);
+    a.mov_r64_imm64(6, 5);
+    a.mov_r64_imm64(2, 0);
+    a.syscall();
+    a.emit(&[0x48, 0x85, 0xC0]);
+    a.jcc_rel32(0x88, fail_client);
+    a.emit(&[0x49, 0x89, 0xC5]); // mov r13, rax
+
+    // connect(client, &sockaddr, addr_len)
+    a.mov_r64_imm64(0, 42);
+    a.emit(&[0x4C, 0x89, 0xEF]); // mov rdi, r13
+    a.lea_rsi_rodata(addr_off);
+    a.mov_r64_imm64(2, addr_len);
+    a.syscall();
+    a.emit(&[0x48, 0x85, 0xC0]);
+    a.jcc_rel32(0x88, fail_connect);
+
+    // accepted = accept4(listener, NULL, NULL, 0)
+    a.mov_r64_imm64(0, 288);
+    a.emit(&[0x4C, 0x89, 0xE7]); // mov rdi, r12
+    a.mov_r64_imm64(6, 0);
+    a.mov_r64_imm64(2, 0);
+    a.mov_r64_imm64(10, 0);
+    a.syscall();
+    a.emit(&[0x48, 0x85, 0xC0]);
+    a.jcc_rel32(0x88, fail_accept);
+    a.emit(&[0x49, 0x89, 0xC6]); // mov r14, rax
+
+    // write(client, "PING", 4)
+    a.mov_r64_imm64(0, 1);
+    a.emit(&[0x4C, 0x89, 0xEF]); // mov rdi, r13
+    a.lea_rsi_rodata(ping_off);
+    a.mov_r64_imm64(2, 4);
+    a.syscall();
+    a.emit(&[0x48, 0x83, 0xF8, 0x04]); // cmp rax, 4
+    a.jcc_rel32(0x85, fail_io);
+
+    // read(accepted, rsp_buf, 4) and verify "PING"
+    a.emit(&[0x48, 0x83, 0xEC, 0x10]); // sub rsp, 16
+    a.mov_r64_imm64(0, 0);
+    a.emit(&[0x4C, 0x89, 0xF7]); // mov rdi, r14
+    a.emit(&[0x48, 0x89, 0xE6]); // mov rsi, rsp
+    a.mov_r64_imm64(2, 4);
+    a.syscall();
+    a.emit(&[0x48, 0x83, 0xF8, 0x04]); // cmp rax, 4
+    a.jcc_rel32(0x85, fail_io);
+    a.emit(&[0x8B, 0x04, 0x24]); // mov eax, [rsp]
+    a.mov_r64_imm64(2, u32::from_le_bytes(*b"PING") as u64);
+    a.emit(&[0x48, 0x39, 0xD0]); // cmp rax, rdx
+    a.jcc_rel32(0x85, fail_io);
+    a.emit(&[0x48, 0x83, 0xC4, 0x10]); // add rsp, 16
+
+    a.emit_write_stdout(b"UNIX_OK\n");
+    a.emit_exit_group(0);
+
+    a.bind_label(fail_sock);
+    a.emit_exit_group(11);
+    a.bind_label(fail_bind);
+    a.emit_exit_group(12);
+    a.bind_label(fail_listen);
+    a.emit_exit_group(13);
+    a.bind_label(fail_client);
+    a.emit_exit_group(14);
+    a.bind_label(fail_connect);
+    a.emit_exit_group(15);
+    a.bind_label(fail_accept);
+    a.emit_exit_group(16);
+    a.bind_label(fail_io);
+    a.emit_exit_group(17);
+
+    a.build_elf64()
+}
+
+#[test]
+fn live_snapshot_restore_abstract_unix_listener() {
+    let console = ConsoleTestGuard::install();
+    let dir = TempDirGuard::new("rvisor-live-snap-unix-listener");
+    let store: Arc<dyn BlobStore> = Arc::new(LocalDirStore::open(dir.path()).expect("open store"));
+
+    let elf = build_unix_listener_guest_elf(400);
+    let mut orig = RunningSandbox::launch_native(boot_from_elf(elf)).expect("launch guest");
+
+    if !console.capture.wait_for("READY\n", Duration::from_secs(2)) {
+        let comp = orig.recv_completion_timeout(Duration::from_millis(500));
+        panic!(
+            "guest never emitted READY; console={:?}; comp={comp:?}",
+            console.capture.text()
+        );
+    }
+
+    let snap = orig
+        .snapshot_live(
+            &store,
+            CaptureOptions::durable_full(JobId::new(9, 1), HostArch::X86_64),
+        )
+        .expect("live snapshot with listening abstract Unix socket");
+
+    let _ = orig.send_sigkill();
+    let orig_comp = orig
+        .recv_completion_timeout(Duration::from_secs(5))
+        .expect("original exits");
+    assert_eq!(orig_comp.live_frames_after_teardown, 0);
+    drop(orig);
+    console.capture.clear();
+
+    let (mut restored, _) =
+        RunningSandbox::restore_native(&store, &snap.manifest_id, RestoreOptions::resume(1))
+            .expect("restore sandbox with listening abstract Unix socket");
+    let comp = restored
+        .recv_completion_timeout(Duration::from_secs(5))
+        .expect("restored guest exits");
+    assert_eq!(
+        comp.result,
+        Ok(TaskExit::GroupExited(0)),
+        "restored guest failed; console={:?}",
+        console.capture.text()
+    );
+    assert!(
+        console.capture.text().contains("UNIX_OK\n"),
+        "expected UNIX_OK, got {:?}",
+        console.capture.text()
+    );
+    assert_eq!(comp.live_frames_after_teardown, 0);
 }

@@ -1,0 +1,3663 @@
+{
+  "binary_version": "v1",
+  "runners": {
+    "native": {
+      "available": true,
+      "matrix": {
+        "binary_version": "v1",
+        "host": {
+          "arch": "x86_64",
+          "cpu_threads": 32,
+          "kernel": "6.18.58.1-microsoft-standard-WSL2",
+          "os": "linux",
+          "runner": "native",
+          "runner_platform": "host",
+          "unix_timestamp_secs": 1796090584
+        },
+        "results": [
+          {
+            "categories": [
+              "mm"
+            ],
+            "crashed": 0,
+            "duration_ms": 28,
+            "exit_code": 0,
+            "failed": 0,
+            "name": "brk_test",
+            "not_run": 0,
+            "parser_source": "case_markers",
+            "passed": 1,
+            "skipped": 0,
+            "status": "passed",
+            "subtests": [
+              {
+                "duration_ms": 0,
+                "name": "BrkTest.BrkSyscallReturnsOldBrkOnFailure",
+                "status": "passed"
+              }
+            ],
+            "tier": "g1-adjacent",
+            "timed_out": false
+          },
+          {
+            "categories": [
+              "time"
+            ],
+            "crashed": 0,
+            "duration_ms": 27,
+            "exit_code": 0,
+            "failed": 0,
+            "name": "clock_getres_test",
+            "not_run": 0,
+            "parser_source": "case_markers",
+            "passed": 1,
+            "skipped": 0,
+            "status": "passed",
+            "subtests": [
+              {
+                "duration_ms": 0,
+                "name": "ClockGetres.Timespec",
+                "status": "passed"
+              }
+            ],
+            "tier": "g1-adjacent",
+            "timed_out": false
+          },
+          {
+            "categories": [
+              "time"
+            ],
+            "crashed": 0,
+            "duration_ms": 21023,
+            "exit_code": 0,
+            "failed": 0,
+            "name": "clock_gettime_test",
+            "not_run": 0,
+            "parser_source": "case_markers",
+            "passed": 9,
+            "skipped": 1,
+            "status": "passed",
+            "subtests": [
+              {
+                "duration_ms": 1001,
+                "name": "ClockGettime.CputimeId",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "ClockGettime.JavaThreadTime",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "ClockGettime.RealtimeWorks",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "ClockGettime.BoottimeIsAtLeastMonotonic",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "message": "<gvisor-checkout>/test/syscalls/linux/clock_gettime.cc:163: Skipped\n!IsRunningOnGvisor()",
+                "name": "ClockGettime.UnimplementedReturnsEINVAL",
+                "status": "skipped"
+              },
+              {
+                "duration_ms": 0,
+                "name": "ClockGettime.InvalidClockIDReturnsEINVAL",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 5000,
+                "name": "ClockGettime/MonotonicClockTest.IsMonotonic/CLOCK_MONOTONIC",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 5000,
+                "name": "ClockGettime/MonotonicClockTest.IsMonotonic/CLOCK_MONOTONIC_COARSE",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 5000,
+                "name": "ClockGettime/MonotonicClockTest.IsMonotonic/CLOCK_MONOTONIC_RAW",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 5000,
+                "name": "ClockGettime/MonotonicClockTest.IsMonotonic/CLOCK_BOOTTIME",
+                "status": "passed"
+              }
+            ],
+            "tier": "threaded",
+            "timed_out": false
+          },
+          {
+            "categories": [
+              "signal",
+              "time"
+            ],
+            "crashed": 0,
+            "duration_ms": 19047,
+            "exit_code": 0,
+            "failed": 0,
+            "name": "clock_nanosleep_test",
+            "not_run": 0,
+            "parser_source": "case_markers",
+            "passed": 14,
+            "skipped": 0,
+            "status": "passed",
+            "subtests": [
+              {
+                "duration_ms": 5003,
+                "name": "ClockNanosleepProcessTest.SleepFiveSeconds",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "Sleepers/WallClockNanosleepTest.InvalidValues/0",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "Sleepers/WallClockNanosleepTest.InvalidValues/1",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 1000,
+                "name": "Sleepers/WallClockNanosleepTest.SleepOneSecond/0",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 1000,
+                "name": "Sleepers/WallClockNanosleepTest.SleepOneSecond/1",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 1000,
+                "name": "Sleepers/WallClockNanosleepTest.InterruptedNanosleep/0",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 1000,
+                "name": "Sleepers/WallClockNanosleepTest.InterruptedNanosleep/1",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 10,
+                "name": "Sleepers/WallClockNanosleepTest.UninterruptedNanosleep/0",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 10,
+                "name": "Sleepers/WallClockNanosleepTest.UninterruptedNanosleep/1",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 2000,
+                "name": "Sleepers/WallClockNanosleepTest.SleepUntil/0",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 2000,
+                "name": "Sleepers/WallClockNanosleepTest.SleepUntil/1",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 2000,
+                "name": "Sleepers/RelativeNanosleepTest.SleepsRequestedDurationAcrossSave/CLOCK_REALTIME",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 2000,
+                "name": "Sleepers/RelativeNanosleepTest.SleepsRequestedDurationAcrossSave/CLOCK_MONOTONIC",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 2000,
+                "name": "Sleepers/RelativeNanosleepTest.SleepsRequestedDurationAcrossSave/CLOCK_BOOTTIME",
+                "status": "passed"
+              }
+            ],
+            "tier": "threaded",
+            "timed_out": false
+          },
+          {
+            "categories": [
+              "fs",
+              "mm",
+              "process"
+            ],
+            "crashed": 0,
+            "duration_ms": 148,
+            "exit_code": 0,
+            "failed": 0,
+            "name": "mmap_test",
+            "not_run": 0,
+            "parser_source": "case_markers",
+            "passed": 119,
+            "skipped": 0,
+            "status": "passed",
+            "subtests": [
+              {
+                "duration_ms": 4,
+                "name": "MMapDeathTest.TruncateAfterCOWBreak",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapTest.MapPipe",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapTest.MapDevZeroShared",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapTest.MapDevZeroPrivate",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapTest.MapDevZeroNoPersistence",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapTest.MapDevZeroSharedMultiplePages",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapTest.MapDevZeroSharedFdNoPersistence",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 4,
+                "name": "MMapTest.MapDevZeroSegfaultAfterUnmap",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapTest.MapDevZeroUnaligned",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapTest.MapCharDevice",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapTest.MapDirectory",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapTest.MapAnything",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapTest.SmallMap",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapTest.HintAddress",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapTest.MapFixed",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapTest.MapFixed64",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapTest.MapFixedNoReplaceEmpty",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapTest.MapFixedNoReplaceExisting",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapTest.MapFixedNoReplacePartialOverlap",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapTest.MapFixedNoReplaceWithMapFixed",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapTest.MapFixedNoReplaceAlignment",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapTest.MapStack",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapTest.MapLocked",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapTest.NotPrivateOrShared",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapTest.PrivateAndShared",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapTest.FixedAlignment",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapTest.NonFixedAlignment",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapTest.InvalidLength",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapTest.BadFd",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapTest.ProtWrite",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapTest.ProtWriteOnly",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapTest.ProtWriteOnlyReadable",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapTest.ProtectProtWrite",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 17,
+                "name": "MMapTest.ProtNoneDeath",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 3,
+                "name": "MMapTest.ReadOnlyDeath",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 4,
+                "name": "MMapTest.MprotectReadOnlyDeath",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapTest.MprotectNotPageAligned",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapTest.MprotectProtNone",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapTest.MprotectHugeLength",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapTest.ProtExec",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 4,
+                "name": "MMapTest.NoProtExecDeath",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapTest.NoExceedLimitData",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapTest.ExceedLimitData",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapTest.ExceedLimitDataPrlimit",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapTest.ExceedLimitDataPrlimitPID",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapTest.NoExceedLimitAS",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapTest.ExceedLimitAS",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapTest.SettingProtNoneDoesntFreeMemory",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapTest.HugeLength",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapTest.AccessCOWInvalidatesCachedSegments",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 10,
+                "name": "MMapTest.NoReserve",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapFileTest.Read",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapFileTest.MapOffset",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 4,
+                "name": "MMapFileTest.MapOffsetBeyondEnd",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapFileTest.MapSecondToLastPositivePage",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapFileTest.MapLastPositivePage",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapFileTest.MapFirstNegativePage",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapFileTest.MapSecondToLastNegativePage",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapFileTest.MapLastNegativePage",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapFileTest.WritePrivateOnReadOnlyFd",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapFileTest.WriteSharedOnReadOnlyFd",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapFileTest.MmapFileWithOpath",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapFileTest.ReadSharedConsistentWithOverwrite",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapFileTest.ReadSharedConsistentWithPartialOverwrite",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapFileTest.ReadSharedConsistentWithWriteAndFile",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapFileTest.WriteShared",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapFileTest.WriteSharedBeyondEnd",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapFileTest.WriteSharedTruncateUp",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 2,
+                "name": "MMapFileTest.ReadSharedTruncateDownThenUp",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapFileTest.WriteSharedTruncateDownThenUp",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 4,
+                "name": "MMapFileTest.ReadSharedTruncateSIGBUS",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 28,
+                "name": "MMapFileTest.WriteSharedTruncateSIGBUS",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapFileTest.ReadSharedTruncatePartialPage",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapFileTest.WriteSharedTruncatePartialPage",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapFileTest.WritePrivate",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapFileTest.ReadingWritableSharedFilePageSucceeds",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapFileTest.InternalSigBus",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapFileTest.InternalSigBusZeroing",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 8,
+                "name": "MMapFileTest.Bug38498194",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapFileTest.SelfRead",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapFileTest.SelfWrite",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapNoFixtureTest.MapReadOnlyAfterCreateWriteOnly",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapNoFixtureTest.Map32Bit",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "ReadWriteSharedPrivate/MMapFileParamTest.MapPopulate/0",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "ReadWriteSharedPrivate/MMapFileParamTest.MapPopulate/1",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "ReadWriteSharedPrivate/MMapFileParamTest.MapPopulate/2",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "ReadWriteSharedPrivate/MMapFileParamTest.MapPopulate/3",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "ReadWriteSharedPrivate/MMapFileParamTest.MapPopulate/4",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "ReadWriteSharedPrivate/MMapFileParamTest.MapPopulate/5",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "ReadWriteSharedPrivate/MMapFileParamTest.MapPopulateShort/0",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "ReadWriteSharedPrivate/MMapFileParamTest.MapPopulateShort/1",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "ReadWriteSharedPrivate/MMapFileParamTest.MapPopulateShort/2",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "ReadWriteSharedPrivate/MMapFileParamTest.MapPopulateShort/3",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "ReadWriteSharedPrivate/MMapFileParamTest.MapPopulateShort/4",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "ReadWriteSharedPrivate/MMapFileParamTest.MapPopulateShort/5",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "ReadWriteSharedPrivate/MMapFileParamTest.WriteOnlyFd/0",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "ReadWriteSharedPrivate/MMapFileParamTest.WriteOnlyFd/1",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "ReadWriteSharedPrivate/MMapFileParamTest.WriteOnlyFd/2",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "ReadWriteSharedPrivate/MMapFileParamTest.WriteOnlyFd/3",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "ReadWriteSharedPrivate/MMapFileParamTest.WriteOnlyFd/4",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "ReadWriteSharedPrivate/MMapFileParamTest.WriteOnlyFd/5",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 4,
+                "name": "ReadWriteSharedPrivate/MMapFileParamTest.SigBusDeath/0",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 3,
+                "name": "ReadWriteSharedPrivate/MMapFileParamTest.SigBusDeath/1",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 4,
+                "name": "ReadWriteSharedPrivate/MMapFileParamTest.SigBusDeath/2",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 3,
+                "name": "ReadWriteSharedPrivate/MMapFileParamTest.SigBusDeath/3",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 3,
+                "name": "ReadWriteSharedPrivate/MMapFileParamTest.SigBusDeath/4",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 3,
+                "name": "ReadWriteSharedPrivate/MMapFileParamTest.SigBusDeath/5",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "ReadWriteSharedPrivate/MMapFileParamTest.NoSigBusOnPagesBeforeEOF/0",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "ReadWriteSharedPrivate/MMapFileParamTest.NoSigBusOnPagesBeforeEOF/1",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "ReadWriteSharedPrivate/MMapFileParamTest.NoSigBusOnPagesBeforeEOF/2",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "ReadWriteSharedPrivate/MMapFileParamTest.NoSigBusOnPagesBeforeEOF/3",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "ReadWriteSharedPrivate/MMapFileParamTest.NoSigBusOnPagesBeforeEOF/4",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "ReadWriteSharedPrivate/MMapFileParamTest.NoSigBusOnPagesBeforeEOF/5",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "ReadWriteSharedPrivate/MMapFileParamTest.NoSigBusOnPageContainingEOF/0",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "ReadWriteSharedPrivate/MMapFileParamTest.NoSigBusOnPageContainingEOF/1",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "ReadWriteSharedPrivate/MMapFileParamTest.NoSigBusOnPageContainingEOF/2",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "ReadWriteSharedPrivate/MMapFileParamTest.NoSigBusOnPageContainingEOF/3",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "ReadWriteSharedPrivate/MMapFileParamTest.NoSigBusOnPageContainingEOF/4",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "ReadWriteSharedPrivate/MMapFileParamTest.NoSigBusOnPageContainingEOF/5",
+                "status": "passed"
+              }
+            ],
+            "tier": "g1-adjacent",
+            "timed_out": false
+          },
+          {
+            "categories": [
+              "signal"
+            ],
+            "crashed": 0,
+            "duration_ms": 26,
+            "exit_code": 0,
+            "failed": 0,
+            "name": "sigaction_test",
+            "not_run": 0,
+            "parser_source": "case_markers",
+            "passed": 7,
+            "skipped": 0,
+            "status": "passed",
+            "subtests": [
+              {
+                "duration_ms": 0,
+                "name": "SigactionTest.GetLessThanOrEqualToZeroFails",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "SigactionTest.SetLessThanOrEqualToZeroFails",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "SigactionTest.GetGreaterThanMaxFails",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "SigactionTest.SetGreaterThanMaxFails",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "SigactionTest.SetSigkillFails",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "SigactionTest.SetSigstopFails",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "SigactionTest.BadSigsetFails",
+                "status": "passed"
+              }
+            ],
+            "tier": "g1-adjacent",
+            "timed_out": false
+          },
+          {
+            "categories": [
+              "fs",
+              "signal",
+              "process",
+              "needs-helpers"
+            ],
+            "crashed": 0,
+            "duration_ms": 25,
+            "exit_code": 0,
+            "failed": 0,
+            "name": "sigaltstack_test",
+            "not_run": 0,
+            "parser_source": "case_markers",
+            "passed": 5,
+            "skipped": 0,
+            "status": "passed",
+            "subtests": [
+              {
+                "duration_ms": 0,
+                "name": "SigaltstackTest.Success",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "SigaltstackTest.ResetByExecve",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 6,
+                "name": "SigaltstackTest.WalksOffBottom",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "SigaltstackTest.SetWhileOnStack",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "SigaltstackTest.SetCurrentStack",
+                "status": "passed"
+              }
+            ],
+            "tier": "threaded",
+            "timed_out": false
+          },
+          {
+            "categories": [
+              "signal"
+            ],
+            "crashed": 0,
+            "duration_ms": 25,
+            "exit_code": 0,
+            "failed": 0,
+            "name": "sigprocmask_test",
+            "not_run": 0,
+            "parser_source": "case_markers",
+            "passed": 8,
+            "skipped": 0,
+            "status": "passed",
+            "subtests": [
+              {
+                "duration_ms": 0,
+                "name": "SigProcMaskTest.NullAddress",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "SigProcMaskTest.BadAddress",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "SigProcMaskTest.BadParameter",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "SigProcMaskTest.GetMask",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "SigProcMaskTest.SetMask",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "SigProcMaskTest.BlockUnblock",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "SigProcMaskTest.SignalHandler",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "SigProcMaskTest.AliasedSets",
+                "status": "passed"
+              }
+            ],
+            "tier": "g1-adjacent",
+            "timed_out": false
+          },
+          {
+            "categories": [
+              "fs"
+            ],
+            "crashed": 0,
+            "duration_ms": 23,
+            "exit_code": 0,
+            "failed": 0,
+            "name": "write_test",
+            "not_run": 0,
+            "parser_source": "case_markers",
+            "passed": 36,
+            "skipped": 0,
+            "status": "passed",
+            "subtests": [
+              {
+                "duration_ms": 0,
+                "name": "WriteTest.WriteNoExceedsRLimit",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "WriteTest.WriteExceedsRLimit",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "WriteTest.WriteIncrementOffset",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "WriteTest.WriteIncrementOffsetSeek",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "WriteTest.WriteIncrementOffsetAppend",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "WriteTest.WriteIncrementOffsetEOF",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "WriteTest.PwriteNoChangeOffset",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "WriteTest.WriteWithOpath",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "WriteTest.WritevWithOpath",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "WriteTest.PwriteWithOpath",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "WriteTest.PartialWriteSIGSEGV",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "WriteTest.PartialWriteSIGBUS",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "WriteTest.WriteNullBuffer",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "WriteTest.PwriteNullBuffer",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "WriteTest.WritevBadBuffer",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "WriteTest.WriteZeroLengthNullBuffer",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "WriteTest.WriteClosedFd",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "WriteTest.PwriteClosedFd",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "WriteTest.WriteNegativeFd",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "WriteTest.PwriteNegativeFd",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "WriteTest.WriteReadOnlyFd",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "WriteTest.PwriteReadOnlyFd",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "WriteTest.PwriteNegativeOffset",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "WriteTest.WriteToPipe",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "WriteTest.PwriteToPipe",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "WriteTest.WriteToReadEndOfPipe",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "WriteTest.WriteToSymlink",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "WriteTest.WriteToSymlinkNoFollow",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "WriteTest.WriteToDevNull",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "WriteTest.WriteLargeToDevNull",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "WriteTest.PwriteToDevNull",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "WriteTest.WriteToDevZero",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "WriteTest.WritevEmptyIovec",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "WriteTest.WritevZeroLengthEntries",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "WriteTest.WriteExtendsPastEOF",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "WriteTest.PwriteBeyondEOFCreatesHole",
+                "status": "passed"
+              }
+            ],
+            "tier": "single-thread",
+            "timed_out": false
+          }
+        ],
+        "schema_version": 1,
+        "summary": {
+          "binaries_crashed": 0,
+          "binaries_error": 0,
+          "binaries_failed": 0,
+          "binaries_passed": 9,
+          "binaries_skipped": 0,
+          "binaries_timed_out": 0,
+          "binaries_total": 9,
+          "subtests_crashed": 0,
+          "subtests_failed": 0,
+          "subtests_not_run": 0,
+          "subtests_passed": 200,
+          "subtests_skipped": 1,
+          "subtests_total": 201
+        },
+        "wall_elapsed_ms": 21024
+      }
+    },
+    "runsc": {
+      "available": true,
+      "matrix": {
+        "binary_version": "v1",
+        "host": {
+          "arch": "x86_64",
+          "cpu_threads": 32,
+          "kernel": "6.18.58.1-microsoft-standard-WSL2",
+          "os": "linux",
+          "runner": "runsc",
+          "runner_platform": "systrap",
+          "runner_version": "runsc version release-20261123.2",
+          "unix_timestamp_secs": 1796090605
+        },
+        "results": [
+          {
+            "categories": [
+              "mm"
+            ],
+            "crashed": 0,
+            "duration_ms": 102,
+            "exit_code": 0,
+            "failed": 0,
+            "name": "brk_test",
+            "not_run": 0,
+            "parser_source": "case_markers",
+            "passed": 1,
+            "skipped": 0,
+            "status": "passed",
+            "subtests": [
+              {
+                "duration_ms": 1,
+                "name": "BrkTest.BrkSyscallReturnsOldBrkOnFailure",
+                "status": "passed"
+              }
+            ],
+            "tier": "g1-adjacent",
+            "timed_out": false
+          },
+          {
+            "categories": [
+              "time"
+            ],
+            "crashed": 0,
+            "duration_ms": 99,
+            "exit_code": 0,
+            "failed": 0,
+            "name": "clock_getres_test",
+            "not_run": 0,
+            "parser_source": "case_markers",
+            "passed": 1,
+            "skipped": 0,
+            "status": "passed",
+            "subtests": [
+              {
+                "duration_ms": 0,
+                "name": "ClockGetres.Timespec",
+                "status": "passed"
+              }
+            ],
+            "tier": "g1-adjacent",
+            "timed_out": false
+          },
+          {
+            "categories": [
+              "time"
+            ],
+            "crashed": 0,
+            "duration_ms": 21164,
+            "exit_code": 0,
+            "failed": 0,
+            "name": "clock_gettime_test",
+            "not_run": 0,
+            "parser_source": "case_markers",
+            "passed": 9,
+            "skipped": 1,
+            "status": "passed",
+            "subtests": [
+              {
+                "duration_ms": 1058,
+                "name": "ClockGettime.CputimeId",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 2,
+                "name": "ClockGettime.JavaThreadTime",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "ClockGettime.RealtimeWorks",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "ClockGettime.BoottimeIsAtLeastMonotonic",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "message": "<gvisor-checkout>/test/syscalls/linux/clock_gettime.cc:163: Skipped\n!IsRunningOnGvisor()",
+                "name": "ClockGettime.UnimplementedReturnsEINVAL",
+                "status": "skipped"
+              },
+              {
+                "duration_ms": 0,
+                "name": "ClockGettime.InvalidClockIDReturnsEINVAL",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 5000,
+                "name": "ClockGettime/MonotonicClockTest.IsMonotonic/CLOCK_MONOTONIC",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 5000,
+                "name": "ClockGettime/MonotonicClockTest.IsMonotonic/CLOCK_MONOTONIC_COARSE",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 5000,
+                "name": "ClockGettime/MonotonicClockTest.IsMonotonic/CLOCK_MONOTONIC_RAW",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 5000,
+                "name": "ClockGettime/MonotonicClockTest.IsMonotonic/CLOCK_BOOTTIME",
+                "status": "passed"
+              }
+            ],
+            "tier": "threaded",
+            "timed_out": false
+          },
+          {
+            "categories": [
+              "signal",
+              "time"
+            ],
+            "crashed": 0,
+            "duration_ms": 19286,
+            "exit_code": 0,
+            "failed": 0,
+            "name": "clock_nanosleep_test",
+            "not_run": 0,
+            "parser_source": "case_markers",
+            "passed": 14,
+            "skipped": 0,
+            "status": "passed",
+            "subtests": [
+              {
+                "duration_ms": 5136,
+                "name": "ClockNanosleepProcessTest.SleepFiveSeconds",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "Sleepers/WallClockNanosleepTest.InvalidValues/0",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "Sleepers/WallClockNanosleepTest.InvalidValues/1",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 1000,
+                "name": "Sleepers/WallClockNanosleepTest.SleepOneSecond/0",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 1001,
+                "name": "Sleepers/WallClockNanosleepTest.SleepOneSecond/1",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 1001,
+                "name": "Sleepers/WallClockNanosleepTest.InterruptedNanosleep/0",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 1001,
+                "name": "Sleepers/WallClockNanosleepTest.InterruptedNanosleep/1",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 10,
+                "name": "Sleepers/WallClockNanosleepTest.UninterruptedNanosleep/0",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 11,
+                "name": "Sleepers/WallClockNanosleepTest.UninterruptedNanosleep/1",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 2000,
+                "name": "Sleepers/WallClockNanosleepTest.SleepUntil/0",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 2000,
+                "name": "Sleepers/WallClockNanosleepTest.SleepUntil/1",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 2000,
+                "name": "Sleepers/RelativeNanosleepTest.SleepsRequestedDurationAcrossSave/CLOCK_REALTIME",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 2000,
+                "name": "Sleepers/RelativeNanosleepTest.SleepsRequestedDurationAcrossSave/CLOCK_MONOTONIC",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 2001,
+                "name": "Sleepers/RelativeNanosleepTest.SleepsRequestedDurationAcrossSave/CLOCK_BOOTTIME",
+                "status": "passed"
+              }
+            ],
+            "tier": "threaded",
+            "timed_out": false
+          },
+          {
+            "categories": [
+              "fs",
+              "mm",
+              "process"
+            ],
+            "crashed": 0,
+            "duration_ms": 314,
+            "exit_code": 0,
+            "failed": 0,
+            "name": "mmap_test",
+            "not_run": 0,
+            "parser_source": "case_markers",
+            "passed": 119,
+            "skipped": 0,
+            "status": "passed",
+            "subtests": [
+              {
+                "duration_ms": 8,
+                "name": "MMapDeathTest.TruncateAfterCOWBreak",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapTest.MapPipe",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapTest.MapDevZeroShared",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapTest.MapDevZeroPrivate",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapTest.MapDevZeroNoPersistence",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapTest.MapDevZeroSharedMultiplePages",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapTest.MapDevZeroSharedFdNoPersistence",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 3,
+                "name": "MMapTest.MapDevZeroSegfaultAfterUnmap",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapTest.MapDevZeroUnaligned",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapTest.MapCharDevice",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapTest.MapDirectory",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapTest.MapAnything",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapTest.SmallMap",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapTest.HintAddress",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapTest.MapFixed",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapTest.MapFixed64",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapTest.MapFixedNoReplaceEmpty",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapTest.MapFixedNoReplaceExisting",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapTest.MapFixedNoReplacePartialOverlap",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapTest.MapFixedNoReplaceWithMapFixed",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapTest.MapFixedNoReplaceAlignment",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapTest.MapStack",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapTest.MapLocked",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapTest.NotPrivateOrShared",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapTest.PrivateAndShared",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapTest.FixedAlignment",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapTest.NonFixedAlignment",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapTest.InvalidLength",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapTest.BadFd",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapTest.ProtWrite",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapTest.ProtWriteOnly",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapTest.ProtWriteOnlyReadable",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapTest.ProtectProtWrite",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 3,
+                "name": "MMapTest.ProtNoneDeath",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 4,
+                "name": "MMapTest.ReadOnlyDeath",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 2,
+                "name": "MMapTest.MprotectReadOnlyDeath",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapTest.MprotectNotPageAligned",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 3,
+                "name": "MMapTest.MprotectProtNone",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapTest.MprotectHugeLength",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapTest.ProtExec",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 6,
+                "name": "MMapTest.NoProtExecDeath",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapTest.NoExceedLimitData",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapTest.ExceedLimitData",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapTest.ExceedLimitDataPrlimit",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapTest.ExceedLimitDataPrlimitPID",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapTest.NoExceedLimitAS",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapTest.ExceedLimitAS",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapTest.SettingProtNoneDoesntFreeMemory",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapTest.HugeLength",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 4,
+                "name": "MMapTest.AccessCOWInvalidatesCachedSegments",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 18,
+                "name": "MMapTest.NoReserve",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 1,
+                "name": "MMapFileTest.Read",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 5,
+                "name": "MMapFileTest.MapOffset",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 5,
+                "name": "MMapFileTest.MapOffsetBeyondEnd",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapFileTest.MapSecondToLastPositivePage",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapFileTest.MapLastPositivePage",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapFileTest.MapFirstNegativePage",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapFileTest.MapSecondToLastNegativePage",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapFileTest.MapLastNegativePage",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapFileTest.WritePrivateOnReadOnlyFd",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapFileTest.WriteSharedOnReadOnlyFd",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapFileTest.MmapFileWithOpath",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapFileTest.ReadSharedConsistentWithOverwrite",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapFileTest.ReadSharedConsistentWithPartialOverwrite",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 1,
+                "name": "MMapFileTest.ReadSharedConsistentWithWriteAndFile",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapFileTest.WriteShared",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 3,
+                "name": "MMapFileTest.WriteSharedBeyondEnd",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapFileTest.WriteSharedTruncateUp",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapFileTest.ReadSharedTruncateDownThenUp",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapFileTest.WriteSharedTruncateDownThenUp",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 8,
+                "name": "MMapFileTest.ReadSharedTruncateSIGBUS",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 3,
+                "name": "MMapFileTest.WriteSharedTruncateSIGBUS",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapFileTest.ReadSharedTruncatePartialPage",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapFileTest.WriteSharedTruncatePartialPage",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapFileTest.WritePrivate",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapFileTest.ReadingWritableSharedFilePageSucceeds",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapFileTest.InternalSigBus",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapFileTest.InternalSigBusZeroing",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 21,
+                "name": "MMapFileTest.Bug38498194",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapFileTest.SelfRead",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapFileTest.SelfWrite",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 1,
+                "name": "MMapNoFixtureTest.MapReadOnlyAfterCreateWriteOnly",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapNoFixtureTest.Map32Bit",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 1,
+                "name": "ReadWriteSharedPrivate/MMapFileParamTest.MapPopulate/0",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 1,
+                "name": "ReadWriteSharedPrivate/MMapFileParamTest.MapPopulate/1",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 1,
+                "name": "ReadWriteSharedPrivate/MMapFileParamTest.MapPopulate/2",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "ReadWriteSharedPrivate/MMapFileParamTest.MapPopulate/3",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "ReadWriteSharedPrivate/MMapFileParamTest.MapPopulate/4",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "ReadWriteSharedPrivate/MMapFileParamTest.MapPopulate/5",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "ReadWriteSharedPrivate/MMapFileParamTest.MapPopulateShort/0",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "ReadWriteSharedPrivate/MMapFileParamTest.MapPopulateShort/1",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "ReadWriteSharedPrivate/MMapFileParamTest.MapPopulateShort/2",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 1,
+                "name": "ReadWriteSharedPrivate/MMapFileParamTest.MapPopulateShort/3",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "ReadWriteSharedPrivate/MMapFileParamTest.MapPopulateShort/4",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 1,
+                "name": "ReadWriteSharedPrivate/MMapFileParamTest.MapPopulateShort/5",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "ReadWriteSharedPrivate/MMapFileParamTest.WriteOnlyFd/0",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "ReadWriteSharedPrivate/MMapFileParamTest.WriteOnlyFd/1",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 1,
+                "name": "ReadWriteSharedPrivate/MMapFileParamTest.WriteOnlyFd/2",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 1,
+                "name": "ReadWriteSharedPrivate/MMapFileParamTest.WriteOnlyFd/3",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "ReadWriteSharedPrivate/MMapFileParamTest.WriteOnlyFd/4",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "ReadWriteSharedPrivate/MMapFileParamTest.WriteOnlyFd/5",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 4,
+                "name": "ReadWriteSharedPrivate/MMapFileParamTest.SigBusDeath/0",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 3,
+                "name": "ReadWriteSharedPrivate/MMapFileParamTest.SigBusDeath/1",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 3,
+                "name": "ReadWriteSharedPrivate/MMapFileParamTest.SigBusDeath/2",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 3,
+                "name": "ReadWriteSharedPrivate/MMapFileParamTest.SigBusDeath/3",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 4,
+                "name": "ReadWriteSharedPrivate/MMapFileParamTest.SigBusDeath/4",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 9,
+                "name": "ReadWriteSharedPrivate/MMapFileParamTest.SigBusDeath/5",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "ReadWriteSharedPrivate/MMapFileParamTest.NoSigBusOnPagesBeforeEOF/0",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "ReadWriteSharedPrivate/MMapFileParamTest.NoSigBusOnPagesBeforeEOF/1",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "ReadWriteSharedPrivate/MMapFileParamTest.NoSigBusOnPagesBeforeEOF/2",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "ReadWriteSharedPrivate/MMapFileParamTest.NoSigBusOnPagesBeforeEOF/3",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "ReadWriteSharedPrivate/MMapFileParamTest.NoSigBusOnPagesBeforeEOF/4",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "ReadWriteSharedPrivate/MMapFileParamTest.NoSigBusOnPagesBeforeEOF/5",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "ReadWriteSharedPrivate/MMapFileParamTest.NoSigBusOnPageContainingEOF/0",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "ReadWriteSharedPrivate/MMapFileParamTest.NoSigBusOnPageContainingEOF/1",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "ReadWriteSharedPrivate/MMapFileParamTest.NoSigBusOnPageContainingEOF/2",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "ReadWriteSharedPrivate/MMapFileParamTest.NoSigBusOnPageContainingEOF/3",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 1,
+                "name": "ReadWriteSharedPrivate/MMapFileParamTest.NoSigBusOnPageContainingEOF/4",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "ReadWriteSharedPrivate/MMapFileParamTest.NoSigBusOnPageContainingEOF/5",
+                "status": "passed"
+              }
+            ],
+            "tier": "g1-adjacent",
+            "timed_out": false
+          },
+          {
+            "categories": [
+              "signal"
+            ],
+            "crashed": 0,
+            "duration_ms": 118,
+            "exit_code": 0,
+            "failed": 0,
+            "name": "sigaction_test",
+            "not_run": 0,
+            "parser_source": "case_markers",
+            "passed": 7,
+            "skipped": 0,
+            "status": "passed",
+            "subtests": [
+              {
+                "duration_ms": 0,
+                "name": "SigactionTest.GetLessThanOrEqualToZeroFails",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "SigactionTest.SetLessThanOrEqualToZeroFails",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "SigactionTest.GetGreaterThanMaxFails",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "SigactionTest.SetGreaterThanMaxFails",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "SigactionTest.SetSigkillFails",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "SigactionTest.SetSigstopFails",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "SigactionTest.BadSigsetFails",
+                "status": "passed"
+              }
+            ],
+            "tier": "g1-adjacent",
+            "timed_out": false
+          },
+          {
+            "categories": [
+              "fs",
+              "signal",
+              "process",
+              "needs-helpers"
+            ],
+            "crashed": 0,
+            "duration_ms": 139,
+            "exit_code": 0,
+            "failed": 0,
+            "name": "sigaltstack_test",
+            "not_run": 0,
+            "parser_source": "case_markers",
+            "passed": 5,
+            "skipped": 0,
+            "status": "passed",
+            "subtests": [
+              {
+                "duration_ms": 0,
+                "name": "SigaltstackTest.Success",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 10,
+                "name": "SigaltstackTest.ResetByExecve",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 5,
+                "name": "SigaltstackTest.WalksOffBottom",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "SigaltstackTest.SetWhileOnStack",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 9,
+                "name": "SigaltstackTest.SetCurrentStack",
+                "status": "passed"
+              }
+            ],
+            "tier": "threaded",
+            "timed_out": false
+          },
+          {
+            "categories": [
+              "signal"
+            ],
+            "crashed": 0,
+            "duration_ms": 120,
+            "exit_code": 0,
+            "failed": 0,
+            "name": "sigprocmask_test",
+            "not_run": 0,
+            "parser_source": "case_markers",
+            "passed": 8,
+            "skipped": 0,
+            "status": "passed",
+            "subtests": [
+              {
+                "duration_ms": 0,
+                "name": "SigProcMaskTest.NullAddress",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "SigProcMaskTest.BadAddress",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "SigProcMaskTest.BadParameter",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "SigProcMaskTest.GetMask",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "SigProcMaskTest.SetMask",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "SigProcMaskTest.BlockUnblock",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "SigProcMaskTest.SignalHandler",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "SigProcMaskTest.AliasedSets",
+                "status": "passed"
+              }
+            ],
+            "tier": "g1-adjacent",
+            "timed_out": false
+          },
+          {
+            "categories": [
+              "fs"
+            ],
+            "crashed": 0,
+            "duration_ms": 115,
+            "exit_code": 0,
+            "failed": 0,
+            "name": "write_test",
+            "not_run": 0,
+            "parser_source": "case_markers",
+            "passed": 36,
+            "skipped": 0,
+            "status": "passed",
+            "subtests": [
+              {
+                "duration_ms": 0,
+                "name": "WriteTest.WriteNoExceedsRLimit",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "WriteTest.WriteExceedsRLimit",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "WriteTest.WriteIncrementOffset",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "WriteTest.WriteIncrementOffsetSeek",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "WriteTest.WriteIncrementOffsetAppend",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "WriteTest.WriteIncrementOffsetEOF",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "WriteTest.PwriteNoChangeOffset",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "WriteTest.WriteWithOpath",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "WriteTest.WritevWithOpath",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "WriteTest.PwriteWithOpath",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "WriteTest.PartialWriteSIGSEGV",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 1,
+                "name": "WriteTest.PartialWriteSIGBUS",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "WriteTest.WriteNullBuffer",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "WriteTest.PwriteNullBuffer",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "WriteTest.WritevBadBuffer",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "WriteTest.WriteZeroLengthNullBuffer",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "WriteTest.WriteClosedFd",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "WriteTest.PwriteClosedFd",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "WriteTest.WriteNegativeFd",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "WriteTest.PwriteNegativeFd",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "WriteTest.WriteReadOnlyFd",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "WriteTest.PwriteReadOnlyFd",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "WriteTest.PwriteNegativeOffset",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "WriteTest.WriteToPipe",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "WriteTest.PwriteToPipe",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "WriteTest.WriteToReadEndOfPipe",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "WriteTest.WriteToSymlink",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "WriteTest.WriteToSymlinkNoFollow",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "WriteTest.WriteToDevNull",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 1,
+                "name": "WriteTest.WriteLargeToDevNull",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "WriteTest.PwriteToDevNull",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "WriteTest.WriteToDevZero",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "WriteTest.WritevEmptyIovec",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "WriteTest.WritevZeroLengthEntries",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "WriteTest.WriteExtendsPastEOF",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "WriteTest.PwriteBeyondEOFCreatesHole",
+                "status": "passed"
+              }
+            ],
+            "tier": "single-thread",
+            "timed_out": false
+          }
+        ],
+        "schema_version": 1,
+        "summary": {
+          "binaries_crashed": 0,
+          "binaries_error": 0,
+          "binaries_failed": 0,
+          "binaries_passed": 9,
+          "binaries_skipped": 0,
+          "binaries_timed_out": 0,
+          "binaries_total": 9,
+          "subtests_crashed": 0,
+          "subtests_failed": 0,
+          "subtests_not_run": 0,
+          "subtests_passed": 200,
+          "subtests_skipped": 1,
+          "subtests_total": 201
+        },
+        "wall_elapsed_ms": 21164
+      }
+    },
+    "rvisor": {
+      "available": true,
+      "matrix": {
+        "binary_version": "v1",
+        "host": {
+          "arch": "x86_64",
+          "cpu_threads": 32,
+          "kernel": "6.18.58.1-microsoft-standard-WSL2",
+          "os": "linux",
+          "runner": "rvisor",
+          "runner_platform": "systrap, warden-mode=direct",
+          "runner_version": "rvisor-warden v1",
+          "unix_timestamp_secs": 1796090626
+        },
+        "results": [
+          {
+            "categories": [
+              "mm"
+            ],
+            "crashed": 0,
+            "duration_ms": 55,
+            "exit_code": 0,
+            "failed": 0,
+            "name": "brk_test",
+            "not_run": 0,
+            "parser_source": "case_markers",
+            "passed": 1,
+            "skipped": 0,
+            "status": "passed",
+            "subtests": [
+              {
+                "duration_ms": 0,
+                "name": "BrkTest.BrkSyscallReturnsOldBrkOnFailure",
+                "status": "passed"
+              }
+            ],
+            "tier": "g1-adjacent",
+            "timed_out": false
+          },
+          {
+            "categories": [
+              "time"
+            ],
+            "crashed": 0,
+            "duration_ms": 54,
+            "exit_code": 0,
+            "failed": 0,
+            "name": "clock_getres_test",
+            "not_run": 0,
+            "parser_source": "case_markers",
+            "passed": 1,
+            "skipped": 0,
+            "status": "passed",
+            "subtests": [
+              {
+                "duration_ms": 0,
+                "name": "ClockGetres.Timespec",
+                "status": "passed"
+              }
+            ],
+            "tier": "g1-adjacent",
+            "timed_out": false
+          },
+          {
+            "categories": [
+              "time"
+            ],
+            "crashed": 0,
+            "duration_ms": 21060,
+            "exit_code": 0,
+            "failed": 0,
+            "name": "clock_gettime_test",
+            "not_run": 0,
+            "parser_source": "case_markers",
+            "passed": 9,
+            "skipped": 1,
+            "status": "passed",
+            "subtests": [
+              {
+                "duration_ms": 1007,
+                "name": "ClockGettime.CputimeId",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "ClockGettime.JavaThreadTime",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "ClockGettime.RealtimeWorks",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "ClockGettime.BoottimeIsAtLeastMonotonic",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "message": "<gvisor-checkout>/test/syscalls/linux/clock_gettime.cc:163: Skipped\n!IsRunningOnGvisor()",
+                "name": "ClockGettime.UnimplementedReturnsEINVAL",
+                "status": "skipped"
+              },
+              {
+                "duration_ms": 0,
+                "name": "ClockGettime.InvalidClockIDReturnsEINVAL",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 5000,
+                "name": "ClockGettime/MonotonicClockTest.IsMonotonic/CLOCK_MONOTONIC",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 5000,
+                "name": "ClockGettime/MonotonicClockTest.IsMonotonic/CLOCK_MONOTONIC_COARSE",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 5000,
+                "name": "ClockGettime/MonotonicClockTest.IsMonotonic/CLOCK_MONOTONIC_RAW",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 5000,
+                "name": "ClockGettime/MonotonicClockTest.IsMonotonic/CLOCK_BOOTTIME",
+                "status": "passed"
+              }
+            ],
+            "tier": "threaded",
+            "timed_out": false
+          },
+          {
+            "categories": [
+              "signal",
+              "time"
+            ],
+            "crashed": 0,
+            "duration_ms": 19081,
+            "exit_code": 0,
+            "failed": 0,
+            "name": "clock_nanosleep_test",
+            "not_run": 0,
+            "parser_source": "case_markers",
+            "passed": 14,
+            "skipped": 0,
+            "status": "passed",
+            "subtests": [
+              {
+                "duration_ms": 5000,
+                "name": "ClockNanosleepProcessTest.SleepFiveSeconds",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "Sleepers/WallClockNanosleepTest.InvalidValues/0",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "Sleepers/WallClockNanosleepTest.InvalidValues/1",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 1000,
+                "name": "Sleepers/WallClockNanosleepTest.SleepOneSecond/0",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 1000,
+                "name": "Sleepers/WallClockNanosleepTest.SleepOneSecond/1",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 1000,
+                "name": "Sleepers/WallClockNanosleepTest.InterruptedNanosleep/0",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 1000,
+                "name": "Sleepers/WallClockNanosleepTest.InterruptedNanosleep/1",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 10,
+                "name": "Sleepers/WallClockNanosleepTest.UninterruptedNanosleep/0",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 10,
+                "name": "Sleepers/WallClockNanosleepTest.UninterruptedNanosleep/1",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 2000,
+                "name": "Sleepers/WallClockNanosleepTest.SleepUntil/0",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 2000,
+                "name": "Sleepers/WallClockNanosleepTest.SleepUntil/1",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 2000,
+                "name": "Sleepers/RelativeNanosleepTest.SleepsRequestedDurationAcrossSave/CLOCK_REALTIME",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 2000,
+                "name": "Sleepers/RelativeNanosleepTest.SleepsRequestedDurationAcrossSave/CLOCK_MONOTONIC",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 2000,
+                "name": "Sleepers/RelativeNanosleepTest.SleepsRequestedDurationAcrossSave/CLOCK_BOOTTIME",
+                "status": "passed"
+              }
+            ],
+            "tier": "threaded",
+            "timed_out": false
+          },
+          {
+            "categories": [
+              "fs",
+              "mm",
+              "process"
+            ],
+            "crashed": 0,
+            "diagnostics": "exit_code=1; failed_subtests=[MMapTest.ExceedLimitAS]",
+            "duration_ms": 209,
+            "exit_code": 1,
+            "failed": 1,
+            "name": "mmap_test",
+            "not_run": 0,
+            "parser_source": "case_markers",
+            "passed": 118,
+            "skipped": 0,
+            "status": "failed",
+            "subtests": [
+              {
+                "duration_ms": 4,
+                "name": "MMapDeathTest.TruncateAfterCOWBreak",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapTest.MapPipe",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapTest.MapDevZeroShared",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapTest.MapDevZeroPrivate",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapTest.MapDevZeroNoPersistence",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapTest.MapDevZeroSharedMultiplePages",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapTest.MapDevZeroSharedFdNoPersistence",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 3,
+                "name": "MMapTest.MapDevZeroSegfaultAfterUnmap",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 1,
+                "name": "MMapTest.MapDevZeroUnaligned",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapTest.MapCharDevice",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapTest.MapDirectory",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapTest.MapAnything",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapTest.SmallMap",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapTest.HintAddress",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapTest.MapFixed",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapTest.MapFixed64",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapTest.MapFixedNoReplaceEmpty",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapTest.MapFixedNoReplaceExisting",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapTest.MapFixedNoReplacePartialOverlap",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapTest.MapFixedNoReplaceWithMapFixed",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapTest.MapFixedNoReplaceAlignment",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapTest.MapStack",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapTest.MapLocked",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapTest.NotPrivateOrShared",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapTest.PrivateAndShared",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapTest.FixedAlignment",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapTest.NonFixedAlignment",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapTest.InvalidLength",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapTest.BadFd",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapTest.ProtWrite",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapTest.ProtWriteOnly",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapTest.ProtWriteOnlyReadable",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapTest.ProtectProtWrite",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 5,
+                "name": "MMapTest.ProtNoneDeath",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 7,
+                "name": "MMapTest.ReadOnlyDeath",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 5,
+                "name": "MMapTest.MprotectReadOnlyDeath",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapTest.MprotectNotPageAligned",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 5,
+                "name": "MMapTest.MprotectProtNone",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapTest.MprotectHugeLength",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapTest.ProtExec",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 6,
+                "name": "MMapTest.NoProtExecDeath",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapTest.NoExceedLimitData",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapTest.ExceedLimitData",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapTest.ExceedLimitDataPrlimit",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapTest.ExceedLimitDataPrlimitPID",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapTest.NoExceedLimitAS",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "message": "<gvisor-checkout>/test/syscalls/linux/mmap.cc:876: Failure\nValue of: Map(0, kAllocBytes, 0x0, 0x02 | 0x20, -1, 0)\nExpected: -1 (failure), with errno PosixError(errno=12 Cannot allocate memory)\n  Actual: 139628967247872 (of type unsigned long)",
+                "name": "MMapTest.ExceedLimitAS",
+                "status": "failed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapTest.SettingProtNoneDoesntFreeMemory",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapTest.HugeLength",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 4,
+                "name": "MMapTest.AccessCOWInvalidatesCachedSegments",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 9,
+                "name": "MMapTest.NoReserve",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 2,
+                "name": "MMapFileTest.Read",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapFileTest.MapOffset",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 7,
+                "name": "MMapFileTest.MapOffsetBeyondEnd",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapFileTest.MapSecondToLastPositivePage",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapFileTest.MapLastPositivePage",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapFileTest.MapFirstNegativePage",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapFileTest.MapSecondToLastNegativePage",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapFileTest.MapLastNegativePage",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapFileTest.WritePrivateOnReadOnlyFd",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapFileTest.WriteSharedOnReadOnlyFd",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapFileTest.MmapFileWithOpath",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapFileTest.ReadSharedConsistentWithOverwrite",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapFileTest.ReadSharedConsistentWithPartialOverwrite",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapFileTest.ReadSharedConsistentWithWriteAndFile",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapFileTest.WriteShared",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapFileTest.WriteSharedBeyondEnd",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapFileTest.WriteSharedTruncateUp",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapFileTest.ReadSharedTruncateDownThenUp",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapFileTest.WriteSharedTruncateDownThenUp",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 4,
+                "name": "MMapFileTest.ReadSharedTruncateSIGBUS",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 4,
+                "name": "MMapFileTest.WriteSharedTruncateSIGBUS",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapFileTest.ReadSharedTruncatePartialPage",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapFileTest.WriteSharedTruncatePartialPage",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapFileTest.WritePrivate",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapFileTest.ReadingWritableSharedFilePageSucceeds",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapFileTest.InternalSigBus",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapFileTest.InternalSigBusZeroing",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 32,
+                "name": "MMapFileTest.Bug38498194",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 2,
+                "name": "MMapFileTest.SelfRead",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapFileTest.SelfWrite",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapNoFixtureTest.MapReadOnlyAfterCreateWriteOnly",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "MMapNoFixtureTest.Map32Bit",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "ReadWriteSharedPrivate/MMapFileParamTest.MapPopulate/0",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "ReadWriteSharedPrivate/MMapFileParamTest.MapPopulate/1",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "ReadWriteSharedPrivate/MMapFileParamTest.MapPopulate/2",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "ReadWriteSharedPrivate/MMapFileParamTest.MapPopulate/3",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "ReadWriteSharedPrivate/MMapFileParamTest.MapPopulate/4",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "ReadWriteSharedPrivate/MMapFileParamTest.MapPopulate/5",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "ReadWriteSharedPrivate/MMapFileParamTest.MapPopulateShort/0",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "ReadWriteSharedPrivate/MMapFileParamTest.MapPopulateShort/1",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "ReadWriteSharedPrivate/MMapFileParamTest.MapPopulateShort/2",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "ReadWriteSharedPrivate/MMapFileParamTest.MapPopulateShort/3",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "ReadWriteSharedPrivate/MMapFileParamTest.MapPopulateShort/4",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "ReadWriteSharedPrivate/MMapFileParamTest.MapPopulateShort/5",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "ReadWriteSharedPrivate/MMapFileParamTest.WriteOnlyFd/0",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "ReadWriteSharedPrivate/MMapFileParamTest.WriteOnlyFd/1",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "ReadWriteSharedPrivate/MMapFileParamTest.WriteOnlyFd/2",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "ReadWriteSharedPrivate/MMapFileParamTest.WriteOnlyFd/3",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "ReadWriteSharedPrivate/MMapFileParamTest.WriteOnlyFd/4",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "ReadWriteSharedPrivate/MMapFileParamTest.WriteOnlyFd/5",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 5,
+                "name": "ReadWriteSharedPrivate/MMapFileParamTest.SigBusDeath/0",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 4,
+                "name": "ReadWriteSharedPrivate/MMapFileParamTest.SigBusDeath/1",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 3,
+                "name": "ReadWriteSharedPrivate/MMapFileParamTest.SigBusDeath/2",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 3,
+                "name": "ReadWriteSharedPrivate/MMapFileParamTest.SigBusDeath/3",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 4,
+                "name": "ReadWriteSharedPrivate/MMapFileParamTest.SigBusDeath/4",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 3,
+                "name": "ReadWriteSharedPrivate/MMapFileParamTest.SigBusDeath/5",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "ReadWriteSharedPrivate/MMapFileParamTest.NoSigBusOnPagesBeforeEOF/0",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "ReadWriteSharedPrivate/MMapFileParamTest.NoSigBusOnPagesBeforeEOF/1",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "ReadWriteSharedPrivate/MMapFileParamTest.NoSigBusOnPagesBeforeEOF/2",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "ReadWriteSharedPrivate/MMapFileParamTest.NoSigBusOnPagesBeforeEOF/3",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "ReadWriteSharedPrivate/MMapFileParamTest.NoSigBusOnPagesBeforeEOF/4",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "ReadWriteSharedPrivate/MMapFileParamTest.NoSigBusOnPagesBeforeEOF/5",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "ReadWriteSharedPrivate/MMapFileParamTest.NoSigBusOnPageContainingEOF/0",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "ReadWriteSharedPrivate/MMapFileParamTest.NoSigBusOnPageContainingEOF/1",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "ReadWriteSharedPrivate/MMapFileParamTest.NoSigBusOnPageContainingEOF/2",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "ReadWriteSharedPrivate/MMapFileParamTest.NoSigBusOnPageContainingEOF/3",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "ReadWriteSharedPrivate/MMapFileParamTest.NoSigBusOnPageContainingEOF/4",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "ReadWriteSharedPrivate/MMapFileParamTest.NoSigBusOnPageContainingEOF/5",
+                "status": "passed"
+              }
+            ],
+            "tier": "g1-adjacent",
+            "timed_out": false
+          },
+          {
+            "categories": [
+              "signal"
+            ],
+            "crashed": 0,
+            "duration_ms": 56,
+            "exit_code": 0,
+            "failed": 0,
+            "name": "sigaction_test",
+            "not_run": 0,
+            "parser_source": "case_markers",
+            "passed": 7,
+            "skipped": 0,
+            "status": "passed",
+            "subtests": [
+              {
+                "duration_ms": 0,
+                "name": "SigactionTest.GetLessThanOrEqualToZeroFails",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "SigactionTest.SetLessThanOrEqualToZeroFails",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "SigactionTest.GetGreaterThanMaxFails",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "SigactionTest.SetGreaterThanMaxFails",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "SigactionTest.SetSigkillFails",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "SigactionTest.SetSigstopFails",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "SigactionTest.BadSigsetFails",
+                "status": "passed"
+              }
+            ],
+            "tier": "g1-adjacent",
+            "timed_out": false
+          },
+          {
+            "categories": [
+              "fs",
+              "signal",
+              "process",
+              "needs-helpers"
+            ],
+            "crashed": 0,
+            "duration_ms": 97,
+            "exit_code": 0,
+            "failed": 0,
+            "name": "sigaltstack_test",
+            "not_run": 0,
+            "parser_source": "case_markers",
+            "passed": 5,
+            "skipped": 0,
+            "status": "passed",
+            "subtests": [
+              {
+                "duration_ms": 0,
+                "name": "SigaltstackTest.Success",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 11,
+                "name": "SigaltstackTest.ResetByExecve",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 9,
+                "name": "SigaltstackTest.WalksOffBottom",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "SigaltstackTest.SetWhileOnStack",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 6,
+                "name": "SigaltstackTest.SetCurrentStack",
+                "status": "passed"
+              }
+            ],
+            "tier": "threaded",
+            "timed_out": false
+          },
+          {
+            "categories": [
+              "signal"
+            ],
+            "crashed": 0,
+            "duration_ms": 57,
+            "exit_code": 0,
+            "failed": 0,
+            "name": "sigprocmask_test",
+            "not_run": 0,
+            "parser_source": "case_markers",
+            "passed": 8,
+            "skipped": 0,
+            "status": "passed",
+            "subtests": [
+              {
+                "duration_ms": 0,
+                "name": "SigProcMaskTest.NullAddress",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "SigProcMaskTest.BadAddress",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "SigProcMaskTest.BadParameter",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "SigProcMaskTest.GetMask",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "SigProcMaskTest.SetMask",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "SigProcMaskTest.BlockUnblock",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "SigProcMaskTest.SignalHandler",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "SigProcMaskTest.AliasedSets",
+                "status": "passed"
+              }
+            ],
+            "tier": "g1-adjacent",
+            "timed_out": false
+          },
+          {
+            "categories": [
+              "fs"
+            ],
+            "crashed": 0,
+            "diagnostics": "exit_code=1; failed_subtests=[WriteTest.WriteExceedsRLimit]",
+            "duration_ms": 66,
+            "exit_code": 1,
+            "failed": 1,
+            "name": "write_test",
+            "not_run": 0,
+            "parser_source": "case_markers",
+            "passed": 35,
+            "skipped": 0,
+            "status": "failed",
+            "subtests": [
+              {
+                "duration_ms": 0,
+                "name": "WriteTest.WriteNoExceedsRLimit",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "message": "<gvisor-checkout>/test/syscalls/linux/write.cc:119: Failure\nExpected equality of these values:\n  info._sifields._kill.si_pid\n    Which is: 0\n  getpid()\n    Which is: 1\n\n<gvisor-checkout>/test/syscalls/linux/write.cc:129: Failure\nExpected equality of these values:\n  info._sifields._kill.si_pid\n    Which is: 0\n  getpid()",
+                "name": "WriteTest.WriteExceedsRLimit",
+                "status": "failed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "WriteTest.WriteIncrementOffset",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "WriteTest.WriteIncrementOffsetSeek",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "WriteTest.WriteIncrementOffsetAppend",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "WriteTest.WriteIncrementOffsetEOF",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "WriteTest.PwriteNoChangeOffset",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "WriteTest.WriteWithOpath",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "WriteTest.WritevWithOpath",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "WriteTest.PwriteWithOpath",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "WriteTest.PartialWriteSIGSEGV",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "WriteTest.PartialWriteSIGBUS",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "WriteTest.WriteNullBuffer",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "WriteTest.PwriteNullBuffer",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "WriteTest.WritevBadBuffer",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "WriteTest.WriteZeroLengthNullBuffer",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "WriteTest.WriteClosedFd",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "WriteTest.PwriteClosedFd",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "WriteTest.WriteNegativeFd",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "WriteTest.PwriteNegativeFd",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "WriteTest.WriteReadOnlyFd",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "WriteTest.PwriteReadOnlyFd",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "WriteTest.PwriteNegativeOffset",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "WriteTest.WriteToPipe",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "WriteTest.PwriteToPipe",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "WriteTest.WriteToReadEndOfPipe",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "WriteTest.WriteToSymlink",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "WriteTest.WriteToSymlinkNoFollow",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "WriteTest.WriteToDevNull",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 2,
+                "name": "WriteTest.WriteLargeToDevNull",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "WriteTest.PwriteToDevNull",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "WriteTest.WriteToDevZero",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "WriteTest.WritevEmptyIovec",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "WriteTest.WritevZeroLengthEntries",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "WriteTest.WriteExtendsPastEOF",
+                "status": "passed"
+              },
+              {
+                "duration_ms": 0,
+                "name": "WriteTest.PwriteBeyondEOFCreatesHole",
+                "status": "passed"
+              }
+            ],
+            "tier": "single-thread",
+            "timed_out": false
+          }
+        ],
+        "schema_version": 1,
+        "summary": {
+          "binaries_crashed": 0,
+          "binaries_error": 0,
+          "binaries_failed": 2,
+          "binaries_passed": 7,
+          "binaries_skipped": 0,
+          "binaries_timed_out": 0,
+          "binaries_total": 9,
+          "subtests_crashed": 0,
+          "subtests_failed": 2,
+          "subtests_not_run": 0,
+          "subtests_passed": 198,
+          "subtests_skipped": 1,
+          "subtests_total": 201
+        },
+        "wall_elapsed_ms": 21061
+      }
+    }
+  },
+  "schema_version": 1
+}

@@ -23,7 +23,7 @@ use rvisor_infra_scheduler::{
     WorkerTelemetryBatch,
 };
 use rvisor_protocol::{
-    AdmitDecision, AffinityHint, BlobClass, BlobTag, CreateFlags, CreateMode, ExitReason,
+    AdmitDecision, AffinityHint, BlobClass, BlobId, BlobTag, CreateFlags, CreateMode, ExitReason,
     ExitRecord, ExitReport, FrameHeader, HashAlgorithm, HostArch, HostProbe, JobCreateRequest,
     JobId, JobKind, JobTier, JoinRequest, JoinResponse, PreemptionOutcome, RECORD_VERSION,
     RefusalReason, SpawnAdmitReply, SpawnItem, WorkerMessage,
@@ -252,6 +252,7 @@ fn exit(stream: &mut TcpStream, join: &JoinResponse, item: &SpawnItem, corr: u64
                 exit_code: 0,
                 exited_at_unix_ms: now_unix_ms(),
             },
+            result: BlobId::ZERO,
         }),
         corr + 1,
     );

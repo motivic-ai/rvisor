@@ -9,13 +9,13 @@ use std::os::unix::net::UnixStream;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use rvisor_protocol::{
-    CONSOLE_PROTOCOL_VERSION, DEFAULT_FRAME_VERSION, ExitReason, ExitRecord, JobRuntime,
+    BlobId, CONSOLE_PROTOCOL_VERSION, DEFAULT_FRAME_VERSION, ExitReason, ExitRecord, JobRuntime,
     MIN_SUPPORTED_PROTOCOL_VERSION, PROTOCOL_VERSION, RECORD_VERSION, ReadyOutcome, SpawnItem,
     SpawnReadyEvent, SpawnSource, WorkerId, WorkerMessage, is_supported_version,
 };
@@ -40,7 +40,7 @@ const RENEW_WRITE_TIMEOUT: Duration = Duration::from_millis(100);
 const RESIZE_WRITE_TIMEOUT: Duration = Duration::from_millis(100);
 const REATTACH_PROBE_TIMEOUT: Duration = Duration::from_millis(500);
 const EXITED_FOLLOWUP_TIMEOUT: Duration = Duration::from_millis(200);
-const EXIT_JOURNAL_GRACE_WAIT: Duration = Duration::from_millis(200);
+pub(crate) const EXIT_JOURNAL_GRACE_WAIT: Duration = Duration::from_millis(200);
 const EXIT_JOURNAL_POLL_STEP: Duration = Duration::from_millis(10);
 const MONITOR_IDLE_POLL: Duration = Duration::from_millis(25);
 const MONITOR_TERMINATING_POLL: Duration = Duration::from_millis(20);
@@ -87,7 +87,7 @@ struct SandboxControlInner {
     terminate_deadline: Option<Instant>,
     terminated: bool,
     closed: bool,
-    stop_after_snapshot: bool,
+    stop_manifest: Option<BlobId>,
     exit_finalized: bool,
     exit_reason: Option<ExitReason>,
 }
@@ -108,6 +108,7 @@ pub struct SandboxControl {
     /// or `0` when none is pending. Written lock-free from the console thread and flushed
     /// on the sandbox's own supervisor thread once the warden session negotiates >= v3.
     pending_resize: AtomicU32,
+    in_flight_execs: AtomicUsize,
 }
 
 impl Default for SandboxControl {
@@ -132,6 +133,7 @@ impl SandboxControl {
             ready: AtomicBool::new(false),
             next_corr_id: AtomicU64::new(10),
             pending_resize: AtomicU32::new(0),
+            in_flight_execs: AtomicUsize::new(0),
         }
     }
 
@@ -153,6 +155,7 @@ impl SandboxControl {
             ready: AtomicBool::new(false),
             next_corr_id: AtomicU64::new(10),
             pending_resize: AtomicU32::new(0),
+            in_flight_execs: AtomicUsize::new(0),
         }
     }
 
@@ -225,7 +228,7 @@ impl SandboxControl {
     pub fn request_terminate(&self, grace_ms: u32) -> TerminateDelivery {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if !guard.exit_finalized {
-            guard.stop_after_snapshot = false;
+            guard.stop_manifest = None;
         }
         if guard.closed || guard.exit_finalized {
             return TerminateDelivery::AlreadyGone;
@@ -273,7 +276,7 @@ impl SandboxControl {
         self.force_fence_killed.store(true, Ordering::Release);
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if !guard.exit_finalized {
-            guard.stop_after_snapshot = false;
+            guard.stop_manifest = None;
         }
         if guard.closed || guard.exit_finalized {
             return;
@@ -399,16 +402,17 @@ impl SandboxControl {
         self.changed.notify_all();
     }
 
-    /// Kill the sandbox right after a `Stop`/`Move` snapshot (grace 0) and mark its
-    /// coming forced exit as [`ExitReason::Moved`]: the job continues from the manifest.
+    /// Kill the sandbox right after a `Stop`/`Move` snapshot (grace 0), attach `manifest`
+    /// to be carried on the resulting [`ExitReason::Moved`] report, and mark its coming
+    /// forced exit as [`ExitReason::Moved`]: the job continues from the manifest.
     /// Returns `false`, changing nothing, if the sandbox is already being terminated
     /// or is gone: that exit is someone else's and must not be rewritten.
-    pub fn stop_after_snapshot(&self) -> bool {
+    pub fn stop_after_snapshot(&self, manifest: BlobId) -> bool {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if guard.closed || guard.terminated {
             return false;
         }
-        guard.stop_after_snapshot = true;
+        guard.stop_manifest = Some(manifest);
         self.terminate_locked(&mut guard, 0);
         true
     }
@@ -419,7 +423,7 @@ impl SandboxControl {
     pub fn abandon_stop(&self, finish_wait: Duration) -> Option<ExitReason> {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if !guard.exit_finalized {
-            guard.stop_after_snapshot = false;
+            guard.stop_manifest = None;
             return None;
         }
         let (guard, _) = self
@@ -429,16 +433,22 @@ impl SandboxControl {
         guard.exit_reason
     }
 
-    /// Apply the snapshot-stop rewrite to the final exit record, then publish it
-    /// to [`Self::wait_exited`] waiters. Call after the worker recorded the exit.
-    pub(crate) fn finalize_exit(&self, record: &mut ExitRecord) {
+    /// Apply the snapshot-stop rewrite to the final exit record, returning the
+    /// committed stop/move snapshot manifest when this exit is rewritten to (or
+    /// already is) [`ExitReason::Moved`] with a non-zero manifest attached.
+    pub(crate) fn finalize_exit(&self, record: &mut ExitRecord) -> Option<BlobId> {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.exit_finalized = true;
-        if guard.stop_after_snapshot
-            && matches!(record.reason, ExitReason::Killed | ExitReason::Signaled)
+        if let Some(manifest) = guard.stop_manifest
+            && matches!(
+                record.reason,
+                ExitReason::Killed | ExitReason::Signaled | ExitReason::Moved
+            )
         {
             record.reason = ExitReason::Moved;
+            return (!manifest.is_zero()).then_some(manifest);
         }
+        None
     }
 
     pub(crate) fn mark_exited(&self, reason: ExitReason) {
@@ -459,6 +469,10 @@ impl SandboxControl {
 
     pub(crate) fn can_exec(&self) -> bool {
         self.ready.load(Ordering::Acquire) && self.is_alive()
+    }
+
+    pub(crate) fn in_flight_execs(&self) -> &AtomicUsize {
+        &self.in_flight_execs
     }
 
     /// Record that the warden reported (or was re-attached in) `Running`.
@@ -630,91 +644,111 @@ pub fn probe_and_reattach_with_version(
         )
         .is_ok()
         {
-            match reader.read_next(&mut stream) {
-                Ok(FrameRead::Frame(_, WardenControlMessage::Status(WardenStatus::Running))) => {
-                    if let Ok(write_stream) = stream.try_clone() {
-                        let _ = write_stream.set_write_timeout(Some(WARDEN_WRITE_TIMEOUT));
-                        let control = Arc::new(SandboxControl::with_stream_and_version(
-                            write_stream,
+            let probe_deadline = Instant::now() + REATTACH_PROBE_TIMEOUT;
+            loop {
+                let rem = probe_deadline.saturating_duration_since(Instant::now());
+                if rem.is_zero() {
+                    break;
+                }
+                let _ = stream.set_read_timeout(Some(rem));
+                match reader.read_next(&mut stream) {
+                    Ok(FrameRead::Frame(_, WardenControlMessage::GuestReady)) => continue,
+                    Ok(FrameRead::Frame(
+                        _,
+                        WardenControlMessage::Status(WardenStatus::Running),
+                    )) => {
+                        if let Ok(write_stream) = stream.try_clone() {
+                            let _ = write_stream.set_write_timeout(Some(WARDEN_WRITE_TIMEOUT));
+                            let control = Arc::new(SandboxControl::with_stream_and_version(
+                                write_stream,
+                                warden_protocol_version,
+                            ));
+                            control.mark_ready();
+                            return RecoveryOutcome::StillAlive(ReattachedWarden {
+                                record: active.clone(),
+                                read_stream: stream,
+                                reader,
+                                control,
+                            });
+                        }
+                        break;
+                    }
+                    Ok(FrameRead::Frame(_, WardenControlMessage::Status(WardenStatus::Idle))) => {
+                        // A warden reporting `Idle` either never started or reset to `Idle`
+                        // after a failed cold boot. Never mark it `Running`; ask it to
+                        // terminate cleanly and recover any exit record or synthesize `Failed`.
+                        let _ = write_warden_frame_with_version(
+                            &mut stream,
                             warden_protocol_version,
-                        ));
-                        control.mark_ready();
-                        return RecoveryOutcome::StillAlive(ReattachedWarden {
-                            record: active.clone(),
-                            read_stream: stream,
-                            reader,
-                            control,
-                        });
+                            &WardenControlMessage::Terminate(WardenTerminate { grace_ms: 0 }),
+                            2,
+                        );
+                        if let Some(rec) = try_read_followup_exited(
+                            &mut stream,
+                            &mut reader,
+                            EXITED_FOLLOWUP_TIMEOUT,
+                        ) {
+                            return RecoveryOutcome::RecoveredExit {
+                                record: rec,
+                                consume_exit_journal: true,
+                            };
+                        }
+                        if let Some(rec) = wait_for_exit_journal(
+                            &active.exit_journal_path,
+                            EXIT_JOURNAL_GRACE_WAIT,
+                        ) {
+                            return RecoveryOutcome::RecoveredExit {
+                                record: rec,
+                                consume_exit_journal: true,
+                            };
+                        }
+                        return RecoveryOutcome::RecoveredExit {
+                            record: synthesized_exit(active, ExitReason::Failed, -1),
+                            consume_exit_journal: true,
+                        };
                     }
-                }
-                Ok(FrameRead::Frame(_, WardenControlMessage::Status(WardenStatus::Idle))) => {
-                    // A warden reporting `Idle` either never started or reset to `Idle`
-                    // after a failed cold boot. Never mark it `Running`; ask it to
-                    // terminate cleanly and recover any exit record or synthesize `Failed`.
-                    let _ = write_warden_frame_with_version(
-                        &mut stream,
-                        warden_protocol_version,
-                        &WardenControlMessage::Terminate(WardenTerminate { grace_ms: 0 }),
-                        2,
-                    );
-                    if let Some(rec) =
-                        try_read_followup_exited(&mut stream, &mut reader, EXITED_FOLLOWUP_TIMEOUT)
-                    {
+                    Ok(FrameRead::Frame(_, WardenControlMessage::Exited(rec))) => {
                         return RecoveryOutcome::RecoveredExit {
                             record: rec,
                             consume_exit_journal: true,
                         };
                     }
-                    if let Some(rec) =
-                        wait_for_exit_journal(&active.exit_journal_path, EXIT_JOURNAL_GRACE_WAIT)
-                    {
+                    Ok(FrameRead::Frame(_, WardenControlMessage::Status(WardenStatus::Exited))) => {
+                        // Real `rvisor-warden-control` immediately sends a follow-up
+                        // `Exited(ExitRecord)` frame right after `Status(Exited)`.
+                        if let Some(rec) = try_read_followup_exited(
+                            &mut stream,
+                            &mut reader,
+                            EXITED_FOLLOWUP_TIMEOUT,
+                        ) {
+                            return RecoveryOutcome::RecoveredExit {
+                                record: rec,
+                                consume_exit_journal: true,
+                            };
+                        }
+                        // Fall back to waiting briefly for the warden's atomic exit-journal rename.
+                        if let Some(rec) = wait_for_exit_journal(
+                            &active.exit_journal_path,
+                            EXIT_JOURNAL_GRACE_WAIT,
+                        ) {
+                            return RecoveryOutcome::RecoveredExit {
+                                record: rec,
+                                consume_exit_journal: true,
+                            };
+                        }
+                        // Never fabricate a clean `ExitReason::Exited, exit_code: 0` when no
+                        // real `ExitRecord` was obtained.
                         return RecoveryOutcome::RecoveredExit {
-                            record: rec,
-                            consume_exit_journal: true,
+                            record: synthesized_exit(active, ExitReason::Failed, -1),
+                            consume_exit_journal: false,
                         };
                     }
-                    return RecoveryOutcome::RecoveredExit {
-                        record: synthesized_exit(active, ExitReason::Failed, -1),
-                        consume_exit_journal: true,
-                    };
-                }
-                Ok(FrameRead::Frame(_, WardenControlMessage::Exited(rec))) => {
-                    return RecoveryOutcome::RecoveredExit {
-                        record: rec,
-                        consume_exit_journal: true,
-                    };
-                }
-                Ok(FrameRead::Frame(_, WardenControlMessage::Status(WardenStatus::Exited))) => {
-                    // Real `rvisor-warden-control` immediately sends a follow-up
-                    // `Exited(ExitRecord)` frame right after `Status(Exited)`.
-                    if let Some(rec) =
-                        try_read_followup_exited(&mut stream, &mut reader, EXITED_FOLLOWUP_TIMEOUT)
-                    {
-                        return RecoveryOutcome::RecoveredExit {
-                            record: rec,
-                            consume_exit_journal: true,
-                        };
+                    Ok(FrameRead::Eof) => {
+                        saw_socket_eof = true;
+                        break;
                     }
-                    // Fall back to waiting briefly for the warden's atomic exit-journal rename.
-                    if let Some(rec) =
-                        wait_for_exit_journal(&active.exit_journal_path, EXIT_JOURNAL_GRACE_WAIT)
-                    {
-                        return RecoveryOutcome::RecoveredExit {
-                            record: rec,
-                            consume_exit_journal: true,
-                        };
-                    }
-                    // Never fabricate a clean `ExitReason::Exited, exit_code: 0` when no
-                    // real `ExitRecord` was obtained.
-                    return RecoveryOutcome::RecoveredExit {
-                        record: synthesized_exit(active, ExitReason::Failed, -1),
-                        consume_exit_journal: false,
-                    };
+                    _ => break,
                 }
-                Ok(FrameRead::Eof) => {
-                    saw_socket_eof = true;
-                }
-                _ => {}
             }
         }
     }
@@ -749,8 +783,9 @@ pub struct FreshLaunchSpec {
     pub socket_path: PathBuf,
     pub exit_journal_path: PathBuf,
     pub warden_bin: PathBuf,
-    /// Job directory of a bare job; `warden_bin` is then this binary, run as `--personality bare`.
-    pub bare_job_dir: Option<PathBuf>,
+    /// Job directory of a self-supervised job (`bare` or `image-build`); `warden_bin` is
+    /// then this binary, run under `--personality bare` or `--personality image-build`.
+    pub job_dir: Option<PathBuf>,
     pub inherit_warden_stdout: bool,
     pub blob_dir: PathBuf,
     pub correlation_id: u64,
@@ -842,9 +877,11 @@ pub fn spawn_reattached_supervisor(
     reattached: ReattachedWarden,
 ) -> io::Result<thread::JoinHandle<()>> {
     let job_id = reattached.record.job_id;
+    let attempt = reattached.record.attempt;
     let control = Arc::clone(&reattached.control);
     let shared_rollback = Arc::clone(&shared);
     let name = format!("reattach-{}-{}", job_id.shard, job_id.sequence);
+    shared.register_reattached_job_series(&reattached.record);
     match thread::Builder::new().name(name).spawn(move || {
         monitor_warden_until_exit(
             shared,
@@ -859,6 +896,7 @@ pub fn spawn_reattached_supervisor(
         Err(err) => {
             control.mark_closed();
             shared_rollback.rollback_reattached_in_memory(job_id);
+            shared_rollback.discard_job_series(job_id, attempt);
             Err(err)
         }
     }
@@ -891,7 +929,7 @@ fn run_fresh_supervisor(shared: Arc<WorkerShared>, mut spec: FreshLaunchSpec) {
     // The create deadline, read once and kept on the monotonic clock: it bounds start-up.
     let start_deadline = Instant::now()
         + Duration::from_millis(spec.item.deadline_unix_ms.saturating_sub(now_unix_ms()));
-    let runtime = if spec.bare_job_dir.is_some() {
+    let runtime = if spec.job_dir.is_some() {
         JobRuntime::Bare
     } else {
         JobRuntime::Rvisor
@@ -918,7 +956,7 @@ fn run_fresh_supervisor(shared: Arc<WorkerShared>, mut spec: FreshLaunchSpec) {
         );
         return;
     }
-    if spec.bare_job_dir.is_none()
+    if spec.job_dir.is_none()
         && matches!(spec.item.source, SpawnSource::ColdBoot { spec: s } if s.is_zero())
     {
         drop(spec.prestarted.take());
@@ -1018,6 +1056,7 @@ fn run_fresh_supervisor(shared: Arc<WorkerShared>, mut spec: FreshLaunchSpec) {
                     let _ = fs::remove_file(net::nic_socket_path(&spec.socket_path));
                     let _ = fs::remove_file(&spec.exit_journal_path);
                     if after_spawn_ran {
+                        shared.discard_job_series(spec.item.job_id, spec.item.attempt);
                         shared.run_on_exit_committed_hooks(
                             spec.item.job_id,
                             spec.item.attempt.0,
@@ -1102,6 +1141,7 @@ fn run_fresh_supervisor(shared: Arc<WorkerShared>, mut spec: FreshLaunchSpec) {
         control_socket_path: spec.socket_path,
         exit_journal_path: spec.exit_journal_path,
         runtime,
+        is_image_build: matches!(spec.item.source, SpawnSource::ImageBuild { .. }),
     };
 
     // Upgrade fresh rvisor wardens above DEFAULT_FRAME_VERSION (e.g. v2 -> v3 for
@@ -1141,8 +1181,14 @@ fn try_launch_warden_until_ready(
             let _ = fs::remove_file(&spec.exit_journal_path);
 
             let mut cmd = Command::new(&spec.warden_bin);
-            if let Some(ref dir) = spec.bare_job_dir {
-                cmd.args(["--personality", "bare", "--job-dir"]).arg(dir);
+            if let Some(ref dir) = spec.job_dir {
+                let personality = if matches!(spec.item.source, SpawnSource::ImageBuild { .. }) {
+                    "image-build"
+                } else {
+                    "bare"
+                };
+                cmd.args(["--personality", personality, "--job-dir"])
+                    .arg(dir);
             }
             let console_hub = shared.consoles().filter(|_| spec.console.is_some());
             let mut child = match cmd
@@ -1228,6 +1274,7 @@ fn try_launch_warden_until_ready(
             lease,
             &nic_socket,
             child.id(),
+            None,
         ) {
             return LaunchAttemptOutcome::TerminalFailure {
                 child: Some(child),
@@ -1263,7 +1310,9 @@ fn try_launch_warden_until_ready(
     }
 
     let start_msg = match spec.item.source {
-        SpawnSource::ColdBoot { spec: spec_blob } | SpawnSource::Bare { spec: spec_blob } => {
+        SpawnSource::ColdBoot { spec: spec_blob }
+        | SpawnSource::Bare { spec: spec_blob }
+        | SpawnSource::ImageBuild { spec: spec_blob } => {
             WardenControlMessage::StartColdBoot(WardenStartColdBoot {
                 job_id: spec.item.job_id,
                 worker_id: spec.worker_id,
@@ -1486,9 +1535,9 @@ fn connect_warden_socket(
     }
 }
 
-/// The worker's switch, for a job that gets a NIC: every warden job, no bare job.
+/// The worker's switch, for a job that gets a NIC: every warden job, no bare or image-build job.
 fn job_net<'a>(shared: &'a WorkerShared, spec: &FreshLaunchSpec) -> Option<&'a net::WorkerNet> {
-    shared.net().filter(|_| spec.bare_job_dir.is_none())
+    shared.net().filter(|_| spec.job_dir.is_none())
 }
 
 fn fail_startup(
@@ -1498,7 +1547,7 @@ fn fail_startup(
     code: i32,
     message: String,
 ) {
-    let runtime = if spec.bare_job_dir.is_some() {
+    let runtime = if spec.job_dir.is_some() {
         JobRuntime::Bare
     } else {
         JobRuntime::Rvisor
@@ -1508,7 +1557,7 @@ fn fail_startup(
     let _ = fs::remove_file(&spec.socket_path);
     let _ = fs::remove_file(net::nic_socket_path(&spec.socket_path));
     let _ = fs::remove_file(&spec.exit_journal_path);
-    if let Some(ref dir) = spec.bare_job_dir {
+    if let Some(ref dir) = spec.job_dir {
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -1812,6 +1861,7 @@ mod tests {
             control_socket_path: dir.join(format!("s-1-{seq:x}-3.sock")),
             exit_journal_path: dir.join(format!("s-1-{seq:x}-3.exit")),
             runtime: JobRuntime::Rvisor,
+            is_image_build: false,
         }
     }
 
@@ -1973,67 +2023,78 @@ mod tests {
         }
     }
 
+    fn sample_stop_manifest() -> BlobId {
+        BlobId::new(
+            rvisor_protocol::BlobTag::new(
+                rvisor_protocol::HashAlgorithm::Sha256Leaf,
+                rvisor_protocol::BlobClass::Index,
+            ),
+            [0x5A; 32],
+        )
+    }
+
     #[test]
     fn stop_after_snapshot_leaves_an_earlier_terminate_alone() {
         let control = SandboxControl::new();
         let _ = control.request_terminate(5_000);
-        assert!(!control.stop_after_snapshot());
+        assert!(!control.stop_after_snapshot(sample_stop_manifest()));
         let mut rec = killed_record();
-        control.finalize_exit(&mut rec);
+        assert_eq!(control.finalize_exit(&mut rec), None);
         assert_eq!(rec.reason, ExitReason::Killed);
     }
 
     #[test]
     fn terminate_after_stop_after_snapshot_clears_moved_rewrite() {
         let control = SandboxControl::new();
-        assert!(control.stop_after_snapshot());
+        assert!(control.stop_after_snapshot(sample_stop_manifest()));
         assert_eq!(
             control.request_terminate(1_000),
             TerminateDelivery::Delivered
         );
         let mut rec = killed_record();
-        control.finalize_exit(&mut rec);
+        assert_eq!(control.finalize_exit(&mut rec), None);
         assert_eq!(rec.reason, ExitReason::Killed);
     }
 
     #[test]
     fn terminate_after_close_before_finalize_clears_moved_rewrite() {
         let control = SandboxControl::new();
-        assert!(control.stop_after_snapshot());
+        assert!(control.stop_after_snapshot(sample_stop_manifest()));
         control.mark_closed();
         assert_eq!(
             control.request_terminate(1_000),
             TerminateDelivery::AlreadyGone
         );
         let mut rec = killed_record();
-        control.finalize_exit(&mut rec);
+        assert_eq!(control.finalize_exit(&mut rec), None);
         assert_eq!(rec.reason, ExitReason::Killed);
     }
 
     #[test]
     fn force_fence_kill_after_stop_after_snapshot_clears_moved_rewrite() {
         let control = SandboxControl::new();
-        assert!(control.stop_after_snapshot());
+        assert!(control.stop_after_snapshot(sample_stop_manifest()));
         control.mark_force_fence_killed();
         let mut rec = killed_record();
-        control.finalize_exit(&mut rec);
+        assert_eq!(control.finalize_exit(&mut rec), None);
         assert_eq!(rec.reason, ExitReason::Killed);
 
         let control = SandboxControl::new();
-        assert!(control.stop_after_snapshot());
+        assert!(control.stop_after_snapshot(sample_stop_manifest()));
         control.mark_closed();
         control.mark_force_fence_killed();
         let mut rec = killed_record();
-        control.finalize_exit(&mut rec);
+        assert_eq!(control.finalize_exit(&mut rec), None);
         assert_eq!(rec.reason, ExitReason::Killed);
     }
 
     #[test]
     fn terminate_after_finalize_returns_already_gone() {
+        let manifest = sample_stop_manifest();
         let control = SandboxControl::new();
-        assert!(control.stop_after_snapshot());
+        assert!(control.stop_after_snapshot(manifest));
         let mut rec = killed_record();
-        control.finalize_exit(&mut rec);
+        assert_eq!(control.finalize_exit(&mut rec), Some(manifest));
         assert_eq!(rec.reason, ExitReason::Moved);
         assert_eq!(
             control.request_terminate(1_000),
@@ -2043,21 +2104,44 @@ mod tests {
 
     #[test]
     fn abandoned_stop_records_the_late_exit_as_killed() {
+        let manifest = sample_stop_manifest();
         let control = SandboxControl::new();
-        assert!(control.stop_after_snapshot());
+        assert!(control.stop_after_snapshot(manifest));
         assert_eq!(control.abandon_stop(Duration::from_millis(1)), None);
         let mut rec = killed_record();
-        control.finalize_exit(&mut rec);
+        assert_eq!(control.finalize_exit(&mut rec), None);
         assert_eq!(rec.reason, ExitReason::Killed);
 
         let control = SandboxControl::new();
-        assert!(control.stop_after_snapshot());
+        assert!(control.stop_after_snapshot(manifest));
         let mut rec = killed_record();
-        control.finalize_exit(&mut rec);
+        assert_eq!(control.finalize_exit(&mut rec), Some(manifest));
         control.mark_exited(rec.reason);
         assert_eq!(
             control.abandon_stop(Duration::from_millis(1)),
             Some(ExitReason::Moved)
         );
+    }
+
+    #[test]
+    fn moved_exit_without_committed_stop_carries_no_manifest() {
+        let control = SandboxControl::new();
+        let mut rec = ExitRecord {
+            reason: ExitReason::Moved,
+            ..killed_record()
+        };
+        assert_eq!(control.finalize_exit(&mut rec), None);
+        assert_eq!(rec.reason, ExitReason::Moved);
+
+        // Non-kill exit (e.g. guest Exited on its own during stop) does not get manifest.
+        let control = SandboxControl::new();
+        assert!(control.stop_after_snapshot(sample_stop_manifest()));
+        let mut rec = ExitRecord {
+            reason: ExitReason::Exited,
+            exit_code: 0,
+            ..killed_record()
+        };
+        assert_eq!(control.finalize_exit(&mut rec), None);
+        assert_eq!(rec.reason, ExitReason::Exited);
     }
 }

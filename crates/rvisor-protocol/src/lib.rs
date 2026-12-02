@@ -9,6 +9,7 @@
 
 pub mod console;
 pub mod constraints;
+pub mod data_grant;
 pub mod exec;
 pub mod ids;
 pub mod peer_auth;
@@ -23,9 +24,19 @@ pub use constraints::{
     ResourceRange, SANDBOXES_PATH_PREFIX, VERSION_ENDPOINT_PATH, VersionInfo,
     X_RVISOR_BINARY_VERSION_HEADER, from_f32_score, validate_region_name, vcpus_f32_to_millis,
 };
+pub use data_grant::{
+    DATA_GRANT_DOMAIN, DATA_GRANT_ENTRY_WIRE_LEN, DATA_GRANT_EPHEMERAL_KINDS_MASK,
+    DATA_GRANT_FIXED_HEADER_LEN, DATA_GRANT_KIND_RANGE, DATA_GRANT_MAGIC, DATA_GRANT_OP_BIT0,
+    DATA_GRANT_OP_BIT1, DATA_GRANT_OP_DELETE, DATA_GRANT_OPS_MASK, DATA_GRANT_SIGNATURE_LEN,
+    DATA_GRANT_VERSION, DataGrant, DataGrantEntry, MAX_DATA_GRANT_AUDIENCE_LEN,
+    MAX_DATA_GRANT_ENTRIES, MAX_DATA_GRANT_LEN, MAX_DATA_GRANT_NAMESPACE_LEN,
+    MAX_DATA_GRANT_SIGNED_LEN, MAX_DATA_OBJECT_KIND, MIN_DATA_OBJECT_KIND,
+    is_valid_data_object_kind,
+};
 
 pub use exec::{
-    MAX_EXEC_OUTPUT_BYTES, WardenExec, WardenExecResult, WorkerExecRequest, WorkerExecResponse,
+    DEFAULT_EXEC_TIMEOUT_MS, EXEC_REQUEST_WINDOW_MS, MAX_EXEC_ENTRIES, MAX_EXEC_OUTPUT_BYTES,
+    MAX_EXEC_TIMEOUT_MS, WardenExec, WardenExecResult, WorkerExecRequest, WorkerExecResponse,
 };
 pub use ids::{
     Attempt, BlobClass, BlobId, BlobTag, CRON_FIRING_ID_DOMAIN, Digest, HashAlgorithm,
@@ -86,6 +97,13 @@ pub const DEFAULT_ATTACH_TICKET_TTL_MS: u64 = 60_000;
 /// layout. `tenant_id` and the console messages joined version 3 before any release; a build
 /// from between #327 and them does not interoperate at version 3 with a build that has them.
 ///
+/// [`SpawnSource::ImageBuild`] (source tag 3) and [`ExitReport::result`] are part of the current
+/// layout with no version of their own; worker and control plane are updated together.
+///
+/// Guest exec messages (`WorkerMessage::Exec*` and `WardenControlMessage::Exec*`) travel under
+/// `PROTOCOL_VERSION`: API, workers and wardens deploy together; there is no gate for a warden
+/// that predates exec.
+///
 /// The rule for anything new: it is a new version, encoded and decoded only in a frame of that
 /// version or above. On a session (worker to control plane, worker to warden) its sender uses it
 /// only once both ends negotiated that version. A one-request connection that negotiates nothing
@@ -113,9 +131,6 @@ pub const SPAWN_TENANT_PROTOCOL_VERSION: u16 = 3;
 /// First version that carries the console messages ([`ConsoleAttachRequest`],
 /// [`WardenControlMessage::ConsoleResize`], and the rest).
 pub const CONSOLE_PROTOCOL_VERSION: u16 = 3;
-
-/// Feature-specific messages on dedicated exec connections. Older peers close the connection.
-pub const EXEC_PROTOCOL_VERSION: u16 = 3;
 
 /// Oldest wire protocol version accepted by this build (supports `N` and `N - 1`).
 pub const MIN_SUPPORTED_PROTOCOL_VERSION: u16 = 1;

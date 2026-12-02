@@ -16,7 +16,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use rvisor_infra_log::rpc::{CONTROL_FRAME_MAGIC, WorkerSummary};
 use rvisor_infra_log::{
     ReadyReport, ShardLog, ShardLogConfig, SharedShardLog, SyncMode, handle_control_stream,
-    stage_trace,
+    stage_trace, validate_exit_result_for,
 };
 use rvisor_protocol::{
     AdmitDecision, Attempt, BlobId, CancelRequest, CancelResponse, CancelStatus, CreateMode,
@@ -152,7 +152,7 @@ impl fmt::Debug for LogMode {
 }
 
 /// Configuration for [`SchedulerServer::start`].
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct SchedulerConfig {
     /// TCP bind address (`host:port`, supports `127.0.0.1:0` for ephemeral port).
     pub listen: String,
@@ -179,6 +179,34 @@ pub struct SchedulerConfig {
     /// Upper bound in milliseconds on how long a job may wait while every live worker is
     /// excluded before failing cleanly with an exit record.
     pub all_excluded_timeout_ms: u64,
+    /// Cluster dataplane tunnel key issued to every joining worker (`None` draws a fresh
+    /// 32-byte key from `/dev/urandom` at startup; must not be all zeros).
+    pub tunnel_key: Option<[u8; 32]>,
+}
+
+impl fmt::Debug for SchedulerConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SchedulerConfig")
+            .field("listen", &self.listen)
+            .field("log_mode", &self.log_mode)
+            .field("lease_duration_ms", &self.lease_duration_ms)
+            .field("fence_margin_ms", &self.fence_margin_ms)
+            .field("telemetry_interval_ms", &self.telemetry_interval_ms)
+            .field("max_connections", &self.max_connections)
+            .field("batch_room_shards", &self.batch_room_shards)
+            .field("membership_addrs", &self.membership_addrs)
+            .field(
+                "exclusion_initial_backoff_ms",
+                &self.exclusion_initial_backoff_ms,
+            )
+            .field("exclusion_max_backoff_ms", &self.exclusion_max_backoff_ms)
+            .field("all_excluded_timeout_ms", &self.all_excluded_timeout_ms)
+            .field(
+                "tunnel_key",
+                &self.tunnel_key.as_ref().map(|_| "<redacted>"),
+            )
+            .finish()
+    }
 }
 
 impl SchedulerConfig {
@@ -201,6 +229,7 @@ impl SchedulerConfig {
             exclusion_initial_backoff_ms: DEFAULT_EXCLUSION_INITIAL_BACKOFF_MS,
             exclusion_max_backoff_ms: DEFAULT_EXCLUSION_MAX_BACKOFF_MS,
             all_excluded_timeout_ms: DEFAULT_ALL_EXCLUDED_TIMEOUT_MS,
+            tunnel_key: None,
         }
     }
 
@@ -221,6 +250,7 @@ impl SchedulerConfig {
             exclusion_initial_backoff_ms: DEFAULT_EXCLUSION_INITIAL_BACKOFF_MS,
             exclusion_max_backoff_ms: DEFAULT_EXCLUSION_MAX_BACKOFF_MS,
             all_excluded_timeout_ms: DEFAULT_ALL_EXCLUDED_TIMEOUT_MS,
+            tunnel_key: None,
         }
     }
 
@@ -240,6 +270,7 @@ impl SchedulerConfig {
             exclusion_initial_backoff_ms: DEFAULT_EXCLUSION_INITIAL_BACKOFF_MS,
             exclusion_max_backoff_ms: DEFAULT_EXCLUSION_MAX_BACKOFF_MS,
             all_excluded_timeout_ms: DEFAULT_ALL_EXCLUDED_TIMEOUT_MS,
+            tunnel_key: None,
         }
     }
 
@@ -300,6 +331,12 @@ impl SchedulerConfig {
                 "all_excluded_timeout_ms must be > 0",
             ));
         }
+        if self.tunnel_key == Some([0u8; 32]) {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                "tunnel_key must not be all zeros",
+            ));
+        }
         Ok(())
     }
 }
@@ -332,7 +369,7 @@ impl fmt::Display for UnsupportedJobKind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "unsupported job kind {}: scheduler only places JobKind::Sandbox",
+            "unsupported job kind {}: scheduler only places JobKind::Sandbox, JobKind::Function, and JobKind::ImageBuild",
             self.kind_name()
         )
     }
@@ -340,17 +377,67 @@ impl fmt::Display for UnsupportedJobKind {
 
 impl std::error::Error for UnsupportedJobKind {}
 
+/// Named error returned when a [`JobCreateRequest`] cannot be converted into a
+/// worker [`SpawnItem`].
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
+pub enum SpawnBuildError {
+    /// Job carried a [`JobKind`] that this scheduler refuses to place.
+    UnsupportedJobKind(UnsupportedJobKind),
+    /// `JobKind::ImageBuild` create record carried no spec digest (`[0; 32]`).
+    ImageBuildMissingSpec,
+    /// `JobKind::ImageBuild` create record requested a mode other than `CreateMode::Create`.
+    ImageBuildNonFreshMode(CreateMode),
+    /// `JobKind::ImageBuild` create record carried a non-zero `manifest_digest`.
+    ImageBuildManifestNotAllowed,
+}
+
+impl fmt::Display for SpawnBuildError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UnsupportedJobKind(err) => write!(f, "{err}"),
+            Self::ImageBuildMissingSpec => {
+                write!(f, "JobKind::ImageBuild requires a non-zero spec_digest")
+            }
+            Self::ImageBuildNonFreshMode(mode) => write!(
+                f,
+                "JobKind::ImageBuild requires CreateMode::Create (fresh start), got {mode:?}"
+            ),
+            Self::ImageBuildManifestNotAllowed => {
+                write!(
+                    f,
+                    "JobKind::ImageBuild cannot carry a manifest_digest (builds are never resumed or moved)"
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for SpawnBuildError {}
+
 /// Permanent refusal reason recorded for a job ingested by [`SchedulerServer`].
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
 pub enum RefusalKind {
-    /// Job carried a [`JobKind`] that this scheduler refuses to place (e.g., `JobKind::ImageBuild`).
+    /// Job carried a [`JobKind`] that this scheduler refuses to place (e.g., `JobKind::Workflow`).
     UnsupportedJobKind(JobKind),
+    /// Job create request violated placement invariants for its [`JobKind`].
+    InvalidJobRequest(SpawnBuildError),
+}
+
+impl RefusalKind {
+    /// Map a [`SpawnBuildError`] into its corresponding [`RefusalKind`].
+    pub const fn from_spawn_error(err: SpawnBuildError) -> Self {
+        match err {
+            SpawnBuildError::UnsupportedJobKind(u) => Self::UnsupportedJobKind(u.kind),
+            other => Self::InvalidJobRequest(other),
+        }
+    }
 }
 
 impl fmt::Display for RefusalKind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::UnsupportedJobKind(kind) => write!(f, "{}", UnsupportedJobKind::new(*kind)),
+            Self::InvalidJobRequest(err) => write!(f, "{err}"),
         }
     }
 }
@@ -361,11 +448,26 @@ impl fmt::Display for RefusalKind {
 /// [`JobKind`] variant fails to compile until explicitly handled.
 pub const fn validate_schedulable_kind(kind: JobKind) -> Result<(), UnsupportedJobKind> {
     match kind {
-        JobKind::Sandbox => Ok(()),
-        JobKind::ImageBuild | JobKind::Function | JobKind::Workflow => {
-            Err(UnsupportedJobKind::new(kind))
+        JobKind::Sandbox | JobKind::Function | JobKind::ImageBuild => Ok(()),
+        JobKind::Workflow => Err(UnsupportedJobKind::new(kind)),
+    }
+}
+
+/// Validate that `req` can be scheduled and converted into a worker [`SpawnItem`].
+fn validate_create_request_for_placement(req: &JobCreateRequest) -> Result<(), SpawnBuildError> {
+    validate_schedulable_kind(req.kind).map_err(SpawnBuildError::UnsupportedJobKind)?;
+    if req.kind == JobKind::ImageBuild {
+        if req.spec_digest == [0u8; 32] {
+            return Err(SpawnBuildError::ImageBuildMissingSpec);
+        }
+        if req.flags.mode() != CreateMode::Create {
+            return Err(SpawnBuildError::ImageBuildNonFreshMode(req.flags.mode()));
+        }
+        if req.manifest_digest != [0u8; 32] {
+            return Err(SpawnBuildError::ImageBuildManifestNotAllowed);
         }
     }
+    Ok(())
 }
 
 /// Outcome of [`SchedulerServer::cancel_placement`].
@@ -868,7 +970,7 @@ impl SchedulerState {
             .filter_map(|(&wid, entry)| entry.is_active(now).then_some(wid))
             .collect();
         // A worker whose session predates `SpawnSource::Bare` cannot be sent one.
-        if job.request.runtime == JobRuntime::Bare {
+        if job.request.kind != JobKind::ImageBuild && job.request.runtime == JobRuntime::Bare {
             excluded.extend(
                 self.workers
                     .values()
@@ -1045,21 +1147,25 @@ impl SchedulerState {
                 }
                 continue;
             };
-            let (kind, retry_after) = (job.request.kind, job.retry_after);
+            let (req_validation, retry_after) = (
+                validate_create_request_for_placement(&job.request),
+                job.retry_after,
+            );
 
-            // Defense-in-depth exhaustive JobKind check before batch placement.
-            if let Err(unsupported) = validate_schedulable_kind(kind) {
+            // Defense-in-depth exhaustive JobKind + create-request check before batch placement.
+            if let Err(err) = req_validation {
                 let create_log_index = self.jobs.remove(&job_id).map_or(0, |j| j.create_log_index);
-                if self.record_refused_job(
-                    job_id,
-                    create_log_index,
-                    RefusalKind::UnsupportedJobKind(unsupported.kind),
-                ) {
-                    let count = unsupported_kind_refusals
-                        .fetch_add(1, Ordering::Relaxed)
-                        .saturating_add(1);
+                let refusal = RefusalKind::from_spawn_error(err);
+                if self.record_refused_job(job_id, create_log_index, refusal) {
+                    let count = if matches!(err, SpawnBuildError::UnsupportedJobKind(_)) {
+                        unsupported_kind_refusals
+                            .fetch_add(1, Ordering::Relaxed)
+                            .saturating_add(1)
+                    } else {
+                        unsupported_kind_refusals.load(Ordering::Relaxed)
+                    };
                     eprintln!(
-                        "rvisor-infra-scheduler: refusing job {}:{} in placement queue: {unsupported} (total_refusals={count})",
+                        "rvisor-infra-scheduler: refusing job {}:{} in placement queue: {err} (total_unsupported_kind_refusals={count})",
                         job_id.shard, job_id.sequence
                     );
                 }
@@ -1238,24 +1344,25 @@ impl SchedulerState {
             let attempt = Attempt(cand.next_attempt);
             let epoch = cand.next_epoch;
             // Construct and validate SpawnItem BEFORE recording any worker reservation
-            // or mutating job state so unsupported JobKinds never reserve capacity.
+            // or mutating job state so unsupported/invalid requests never reserve capacity.
             let spawn_item = match build_spawn_item(cand.job_id, &cand.request, attempt, epoch) {
                 Ok(item) => item,
-                Err(unsupported) => {
+                Err(err) => {
                     let create_log_index = self
                         .jobs
                         .remove(&cand.job_id)
                         .map_or(0, |j| j.create_log_index);
-                    if self.record_refused_job(
-                        cand.job_id,
-                        create_log_index,
-                        RefusalKind::UnsupportedJobKind(unsupported.kind),
-                    ) {
-                        let count = unsupported_kind_refusals
-                            .fetch_add(1, Ordering::Relaxed)
-                            .saturating_add(1);
+                    let refusal = RefusalKind::from_spawn_error(err);
+                    if self.record_refused_job(cand.job_id, create_log_index, refusal) {
+                        let count = if matches!(err, SpawnBuildError::UnsupportedJobKind(_)) {
+                            unsupported_kind_refusals
+                                .fetch_add(1, Ordering::Relaxed)
+                                .saturating_add(1)
+                        } else {
+                            unsupported_kind_refusals.load(Ordering::Relaxed)
+                        };
                         eprintln!(
-                            "rvisor-infra-scheduler: refusing job {}:{} in dispatch build: {unsupported} (total_refusals={count})",
+                            "rvisor-infra-scheduler: refusing job {}:{} in dispatch build: {err} (total_unsupported_kind_refusals={count})",
                             cand.job_id.shard, cand.job_id.sequence
                         );
                     }
@@ -1342,6 +1449,7 @@ struct SchedulerShared {
     fence_margin_ms: u64,
     telemetry_interval_ms: u32,
     max_connections: usize,
+    tunnel_key: [u8; 32],
     log: LogHandle,
     plugin_host: PluginHost,
     state: Mutex<SchedulerState>,
@@ -1385,15 +1493,17 @@ impl SchedulerShared {
         let mut batches: Vec<WorkerBatch> = Vec::new();
         let mut updated_workers: HashSet<WorkerId> = HashSet::new();
 
-        for dispatch in dispatches {
-            let attempt = dispatch.placement_record.attempt;
-            let epoch = dispatch.placement_record.epoch;
-
-            // Pre-commit re-validation: verify under state mutex that this dispatch is
-            // still the active committing placement and the target worker's lease is live.
-            let pre_valid = {
-                let mut state = self.lock_state();
-                let now = Instant::now();
+        // Pre-commit re-validation: verify under one state lock pass that each dispatch is
+        // still the active committing placement and the target worker's lease is live.
+        let mut valid_dispatches: Vec<DispatchItem> = Vec::with_capacity(dispatches.len());
+        let mut rollback_summaries: Vec<WorkerSummary> = Vec::new();
+        {
+            let mut state = self.lock_state();
+            let now = Instant::now();
+            let mut any_rolled_back = false;
+            for dispatch in dispatches {
+                let attempt = dispatch.placement_record.attempt;
+                let epoch = dispatch.placement_record.epoch;
                 let ok = !state.shutdown
                     && state.jobs.get(&dispatch.job_id).is_some_and(|j| {
                         j.active_placement.as_ref().is_some_and(|a| {
@@ -1409,8 +1519,10 @@ impl SchedulerShared {
                             && !w.draining
                             && now < w.lease_expires_at
                     });
-                if !ok {
-                    let summary = rollback_failed_commit_locked(
+                if ok {
+                    valid_dispatches.push(dispatch);
+                } else {
+                    if let Some(s) = rollback_failed_commit_locked(
                         &mut state,
                         dispatch.job_id,
                         dispatch.worker_id,
@@ -1418,28 +1530,40 @@ impl SchedulerShared {
                         attempt,
                         epoch,
                         RollbackAction::RestoreWithoutBackoff,
-                    );
-                    self.commit_cv.notify_all();
-                    if !state.shutdown {
-                        self.placement_cv.notify_all();
+                    ) {
+                        rollback_summaries.push(s);
                     }
-                    drop(state);
-                    if let Some(s) = summary {
-                        let _ = self.log.register_worker(s);
-                    }
-                    false
-                } else {
-                    true
+                    any_rolled_back = true;
                 }
-            };
-            if !pre_valid {
-                continue;
             }
+            if any_rolled_back {
+                self.commit_cv.notify_all();
+                if !state.shutdown {
+                    self.placement_cv.notify_all();
+                }
+            }
+        }
+        for s in rollback_summaries {
+            let _ = self.log.register_worker(s);
+        }
+        if valid_dispatches.is_empty() {
+            return;
+        }
 
-            match self
-                .log
-                .append_placement(dispatch.leader_term, dispatch.placement_record)
-            {
+        let placement_inputs: Vec<(LeaderTerm, PlacementRecord)> = valid_dispatches
+            .iter()
+            .map(|d| (d.leader_term, d.placement_record))
+            .collect();
+        let mut placement_results = self.log.append_placements(placement_inputs).into_iter();
+
+        for dispatch in valid_dispatches {
+            let append_res = placement_results.next().unwrap_or_else(|| {
+                PlacementAppendResult::Error("missing placement append result".into())
+            });
+            let attempt = dispatch.placement_record.attempt;
+            let epoch = dispatch.placement_record.epoch;
+
+            match append_res {
                 PlacementAppendResult::Committed(outcome) => {
                     stage_trace::emit("placed", dispatch.job_id);
                     let should_send = {
@@ -1860,6 +1984,10 @@ impl SchedulerServer {
     /// log-poller, and placement threads.
     pub fn start(config: SchedulerConfig) -> io::Result<Self> {
         config.validate()?;
+        let tunnel_key = match config.tunnel_key {
+            Some(key) => key,
+            None => generate_tunnel_key()?,
+        };
 
         let (log_handle, shard_id, initial_leader_term) = match config.log_mode {
             LogMode::Embedded {
@@ -1944,7 +2072,7 @@ impl SchedulerServer {
         }
         if let Ok(placed_jobs) = log_handle.list_placed_jobs() {
             for snap in placed_jobs {
-                if validate_schedulable_kind(snap.request.kind).is_err() {
+                if validate_create_request_for_placement(&snap.request).is_err() {
                     continue;
                 }
                 let p = snap.placement;
@@ -1993,6 +2121,7 @@ impl SchedulerServer {
             fence_margin_ms: config.fence_margin_ms,
             telemetry_interval_ms: config.telemetry_interval_ms,
             max_connections: config.max_connections,
+            tunnel_key,
             log: log_handle,
             plugin_host,
             state: Mutex::new(initial_state),
@@ -3111,12 +3240,7 @@ fn handle_worker_connection(
         return;
     };
 
-    // 3. Fail closed if OS cryptographic entropy (`/dev/urandom`) is unavailable.
-    let Ok(tunnel_key) = generate_tunnel_key() else {
-        return;
-    };
-
-    // 4. Check shutdown & assign unique non-zero WorkerId + strictly monotonic LeaseTerm
+    // 3. Check shutdown & assign unique non-zero WorkerId + strictly monotonic LeaseTerm
     //    WITHOUT publishing to `state.workers` or evicting any older connection yet.
     let (worker_id, lease_term, lease_expires_at) = {
         let mut state = shared.lock_state();
@@ -3152,7 +3276,7 @@ fn handle_worker_connection(
         lease_term,
         lease_duration_ms: shared.lease_duration_ms,
         fence_margin_ms: shared.fence_margin_ms,
-        tunnel_key,
+        tunnel_key: shared.tunnel_key,
         telemetry_interval_ms: shared.telemetry_interval_ms,
     });
 
@@ -3894,7 +4018,7 @@ fn handle_exit_report(
     correlation_id: u64,
     report: ExitReport,
 ) {
-    let rec = report.record;
+    let mut rec = report.record;
 
     // Authenticate `ExitReport.record.worker_id` against the authenticated session
     // `worker_id` to prevent cross-worker exit spoofing.
@@ -3902,7 +4026,28 @@ fn handle_exit_report(
         return;
     }
 
-    if commit_exit(shared, rec) {
+    let mut result = (!report.result.is_zero()).then_some(report.result);
+
+    // Image builds are never moved; record a `Moved` report for one as `Failed`
+    // with exit code `-1` and no result so it commits, releases capacity, and acks.
+    if rec.reason == ExitReason::Moved {
+        let is_image_build = shared
+            .lock_state()
+            .jobs
+            .get(&rec.job_id)
+            .is_some_and(|j| j.request.kind == JobKind::ImageBuild);
+        if is_image_build {
+            eprintln!(
+                "rvisor-infra-scheduler: recording ExitReason::Moved as Failed for JobKind::ImageBuild {}:{} from worker {}",
+                rec.job_id.shard, rec.job_id.sequence, session_worker_id
+            );
+            rec.reason = ExitReason::Failed;
+            rec.exit_code = -1;
+            result = None;
+        }
+    }
+
+    if commit_exit(shared, rec, result) {
         let ack = WorkerMessage::ExitAck {
             job_id: rec.job_id,
             attempt: rec.attempt,
@@ -3912,12 +4057,39 @@ fn handle_exit_report(
     }
 }
 
-/// Append `rec` to the log and stop tracking the job once its exit is recorded. Returns whether
-/// the worker may retire the exit from its outbox.
-fn commit_exit(shared: &SchedulerShared, rec: ExitRecord) -> bool {
-    let leader_term = shared.lock_state().leader_term;
+/// Append `rec` (and optional `result`) to the log and stop tracking the job once its exit is
+/// recorded. Returns whether the worker may retire the exit from its outbox.
+fn commit_exit(shared: &SchedulerShared, rec: ExitRecord, result: Option<BlobId>) -> bool {
+    let (leader_term, kind) = {
+        let state = shared.lock_state();
+        let kind = state.jobs.get(&rec.job_id).map(|j| j.request.kind);
+        (state.leader_term, kind)
+    };
 
-    let (should_ack, updated_summary) = match shared.log.append_exit(leader_term, rec) {
+    let result = if let Some(kind) = kind
+        && kind != JobKind::ImageBuild
+    {
+        match validate_exit_result_for(kind, rec.reason, result) {
+            Ok(()) => result,
+            Err(reason) => {
+                eprintln!(
+                    "rvisor-infra-scheduler: dropping unusable exit result for {}:{} ({}): appending exit without result",
+                    rec.job_id.shard, rec.job_id.sequence, reason
+                );
+                None
+            }
+        }
+    } else {
+        result
+    };
+
+    let append_res = match result {
+        Some(blob) => shared
+            .log
+            .append_exit_with_result(leader_term, rec, Some(blob)),
+        None => shared.log.append_exit(leader_term, rec),
+    };
+    let (should_ack, updated_summary) = match append_res {
         ExitAppendResult::Recorded { log_index, .. } => {
             stage_trace::emit("exit_committed", rec.job_id);
             let summary = {
@@ -4090,7 +4262,7 @@ fn submit_scheduler_exit(
         true
     };
 
-    if !commit_exit(shared, rec) && !shared.is_shutdown() {
+    if !commit_exit(shared, rec, None) && !shared.is_shutdown() {
         let mut state = shared.lock_state();
         state.enqueue_pending_exit(rec, ready_failure_message, ready_reported, Instant::now());
     }
@@ -4151,7 +4323,7 @@ fn retry_pending_exits(shared: &SchedulerShared) {
                 entry.ready_reported = true;
             }
         }
-        if !commit_exit(shared, entry.record) && !shared.is_shutdown() {
+        if !commit_exit(shared, entry.record, None) && !shared.is_shutdown() {
             let mut state = shared.lock_state();
             state.enqueue_pending_exit(
                 entry.record,
@@ -4401,41 +4573,55 @@ fn run_log_poller(shared: Arc<SchedulerShared>) {
                         // Exhaustive match on `JobKind` (no wildcard arm): future variants
                         // fail to compile until explicitly handled.
                         match item.request.kind {
-                            JobKind::Sandbox => {
-                                stage_trace::emit("sched_seen", item.job_id);
-                                let batch_promote_at = match item.request.flags.tier() {
-                                    Ok(JobTier::Batch) => Some(batch_promote_at(
-                                        item.request.batch_start_deadline_unix_ms,
-                                        now_unix_ms,
-                                        now,
-                                    )),
-                                    Ok(JobTier::OnDemand | JobTier::Spot) | Err(_) => None,
-                                };
-                                state.refused_jobs.remove(&item.job_id);
-                                state.jobs.insert(
-                                    item.job_id,
-                                    TrackedJob {
-                                        create_log_index: item.log_index,
-                                        request: item.request,
-                                        next_attempt: 1,
-                                        next_epoch,
-                                        excluded_workers: HashMap::new(),
-                                        all_excluded_since: None,
-                                        last_committed_placement: None,
-                                        phase: JobPhase::Pending,
-                                        queued: false,
-                                        exiting: false,
-                                        retry_after: None,
-                                        consecutive_failures: 0,
-                                        active_placement: None,
-                                        batch_promote_at,
-                                    },
-                                );
-                                state.enqueue_pending_back(item.job_id);
-                                woke = true;
+                            JobKind::Sandbox | JobKind::Function | JobKind::ImageBuild => {
+                                if let Err(err) =
+                                    validate_create_request_for_placement(&item.request)
+                                {
+                                    if state.record_refused_job(
+                                        item.job_id,
+                                        item.log_index,
+                                        RefusalKind::from_spawn_error(err),
+                                    ) {
+                                        eprintln!(
+                                            "rvisor-infra-scheduler: refusing job {}:{} at log_index {}: {err}",
+                                            item.job_id.shard, item.job_id.sequence, item.log_index
+                                        );
+                                    }
+                                } else {
+                                    stage_trace::emit("sched_seen", item.job_id);
+                                    let batch_promote_at = match item.request.flags.tier() {
+                                        Ok(JobTier::Batch) => Some(batch_promote_at(
+                                            item.request.batch_start_deadline_unix_ms,
+                                            now_unix_ms,
+                                            now,
+                                        )),
+                                        Ok(JobTier::OnDemand | JobTier::Spot) | Err(_) => None,
+                                    };
+                                    state.refused_jobs.remove(&item.job_id);
+                                    state.jobs.insert(
+                                        item.job_id,
+                                        TrackedJob {
+                                            create_log_index: item.log_index,
+                                            request: item.request,
+                                            next_attempt: 1,
+                                            next_epoch,
+                                            excluded_workers: HashMap::new(),
+                                            all_excluded_since: None,
+                                            last_committed_placement: None,
+                                            phase: JobPhase::Pending,
+                                            queued: false,
+                                            exiting: false,
+                                            retry_after: None,
+                                            consecutive_failures: 0,
+                                            active_placement: None,
+                                            batch_promote_at,
+                                        },
+                                    );
+                                    state.enqueue_pending_back(item.job_id);
+                                    woke = true;
+                                }
                             }
-                            kind
-                            @ (JobKind::ImageBuild | JobKind::Function | JobKind::Workflow) => {
+                            kind @ JobKind::Workflow => {
                                 let err = UnsupportedJobKind::new(kind);
                                 if state.record_refused_job(
                                     item.job_id,
@@ -4531,32 +4717,47 @@ fn run_placement_loop(shared: Arc<SchedulerShared>) {
 }
 
 /// Build a worker [`SpawnItem`] from a [`JobCreateRequest`], refusing any
-/// unsupported [`JobKind`] by name before dispatch.
+/// unsupported [`JobKind`] or malformed image build request by name before dispatch.
 pub fn build_spawn_item(
     job_id: JobId,
     req: &JobCreateRequest,
     attempt: Attempt,
     epoch: PlacementEpoch,
-) -> Result<SpawnItem, UnsupportedJobKind> {
-    // Exhaustive match on `JobKind` (no wildcard arm).
-    validate_schedulable_kind(req.kind)?;
+) -> Result<SpawnItem, SpawnBuildError> {
+    validate_create_request_for_placement(req)?;
 
-    let spec_blob = if req.spec_digest != [0u8; 32] {
-        BlobId::new(req.blob_tag, req.spec_digest)
-    } else {
-        BlobId::ZERO
-    };
-    let source = match req.runtime {
-        JobRuntime::Bare => SpawnSource::Bare { spec: spec_blob },
-        JobRuntime::Rvisor if req.manifest_digest != [0u8; 32] => SpawnSource::Manifest {
-            manifest: BlobId::new(req.blob_tag, req.manifest_digest),
-            spec: spec_blob,
-        },
-        JobRuntime::Rvisor => SpawnSource::ColdBoot { spec: spec_blob },
-    };
-    let mode = match req.flags.mode() {
-        CreateMode::Create => SpawnMode::Clone,
-        CreateMode::Resume => SpawnMode::Resume,
+    let (source, mode) = match req.kind {
+        JobKind::ImageBuild => (
+            SpawnSource::ImageBuild {
+                spec: BlobId::new(req.blob_tag, req.spec_digest),
+            },
+            SpawnMode::Clone,
+        ),
+        JobKind::Sandbox | JobKind::Function => {
+            let spec_blob = if req.spec_digest != [0u8; 32] {
+                BlobId::new(req.blob_tag, req.spec_digest)
+            } else {
+                BlobId::ZERO
+            };
+            let source = match req.runtime {
+                JobRuntime::Bare => SpawnSource::Bare { spec: spec_blob },
+                JobRuntime::Rvisor if req.manifest_digest != [0u8; 32] => SpawnSource::Manifest {
+                    manifest: BlobId::new(req.blob_tag, req.manifest_digest),
+                    spec: spec_blob,
+                },
+                JobRuntime::Rvisor => SpawnSource::ColdBoot { spec: spec_blob },
+            };
+            let mode = match req.flags.mode() {
+                CreateMode::Create => SpawnMode::Clone,
+                CreateMode::Resume => SpawnMode::Resume,
+            };
+            (source, mode)
+        }
+        kind @ JobKind::Workflow => {
+            return Err(SpawnBuildError::UnsupportedJobKind(
+                UnsupportedJobKind::new(kind),
+            ));
+        }
     };
 
     Ok(SpawnItem {
@@ -4590,11 +4791,16 @@ fn bind_tcp_fast(addr: &str) -> io::Result<TcpListener> {
 }
 
 /// Read 32 bytes of cryptographic entropy from `/dev/urandom`, failing closed
-/// if the OS entropy source cannot be opened or read.
+/// if the OS entropy source cannot be opened, read, or returns all zeros.
 fn generate_tunnel_key() -> io::Result<[u8; 32]> {
     let mut key = [0u8; 32];
     let mut urandom = File::open("/dev/urandom")?;
     urandom.read_exact(&mut key)?;
+    if key == [0u8; 32] {
+        return Err(io::Error::other(
+            "OS entropy source returned an all-zero tunnel key",
+        ));
+    }
     Ok(key)
 }
 
@@ -4646,16 +4852,10 @@ mod tests {
     }
 
     #[test]
-    fn validate_schedulable_kind_and_build_spawn_item_refuse_image_build_by_name() {
+    fn validate_schedulable_kind_and_build_spawn_item_admit_image_build_and_refuse_invalid() {
         assert_eq!(validate_schedulable_kind(JobKind::Sandbox), Ok(()));
-        let err = validate_schedulable_kind(JobKind::ImageBuild).unwrap_err();
-        assert_eq!(err, UnsupportedJobKind::new(JobKind::ImageBuild));
-        assert_eq!(err.kind_name(), "JobKind::ImageBuild");
-        let rendered = err.to_string();
-        assert!(
-            rendered.contains("JobKind::ImageBuild"),
-            "error message must name JobKind::ImageBuild, got: {rendered}"
-        );
+        assert_eq!(validate_schedulable_kind(JobKind::Function), Ok(()));
+        assert_eq!(validate_schedulable_kind(JobKind::ImageBuild), Ok(()));
 
         let sandbox_req = sample_create_request(JobKind::Sandbox);
         let item = build_spawn_item(
@@ -4667,38 +4867,104 @@ mod tests {
         .expect("JobKind::Sandbox should build SpawnItem");
         assert_eq!(item.job_id, JobId::new(0, 1));
 
-        let build_req = sample_create_request(JobKind::ImageBuild);
-        let build_err =
-            build_spawn_item(JobId::new(0, 2), &build_req, Attempt(1), PlacementEpoch(1))
-                .expect_err("JobKind::ImageBuild must fail closed in build_spawn_item");
-        assert_eq!(build_err.kind, JobKind::ImageBuild);
-        assert!(
-            build_err.to_string().contains("ImageBuild"),
-            "build_spawn_item error must name ImageBuild, got: {build_err}"
+        let fn_req = JobCreateRequest {
+            tenant_id: 99,
+            spec_digest: [0x55; 32],
+            ..sample_create_request(JobKind::Function)
+        };
+        let fn_item = build_spawn_item(JobId::new(0, 4), &fn_req, Attempt(1), PlacementEpoch(1))
+            .expect("JobKind::Function should build SpawnItem");
+        assert_eq!(fn_item.job_id, JobId::new(0, 4));
+        assert_eq!(fn_item.tenant_id, 99);
+        assert_eq!(
+            fn_item.source,
+            SpawnSource::ColdBoot {
+                spec: BlobId::new(fn_req.blob_tag, [0x55; 32]),
+            }
         );
 
-        let refusal = RefusalKind::UnsupportedJobKind(JobKind::ImageBuild);
-        assert!(refusal.to_string().contains("JobKind::ImageBuild"));
+        // Valid fresh ImageBuild with spec_digest produces SpawnSource::ImageBuild + Clone.
+        let build_req = sample_create_request(JobKind::ImageBuild);
+        let build_item =
+            build_spawn_item(JobId::new(0, 2), &build_req, Attempt(1), PlacementEpoch(1))
+                .expect("valid JobKind::ImageBuild should build SpawnItem");
+        assert_eq!(
+            build_item.source,
+            SpawnSource::ImageBuild {
+                spec: BlobId::new(build_req.blob_tag, build_req.spec_digest),
+            }
+        );
+        assert_eq!(build_item.mode, SpawnMode::Clone);
 
-        for (kind, name) in [
-            (JobKind::Function, "JobKind::Function"),
-            (JobKind::Workflow, "JobKind::Workflow"),
-        ] {
-            let err = validate_schedulable_kind(kind).unwrap_err();
-            assert_eq!(err.kind_name(), name);
-            assert!(err.to_string().contains(name));
-            let req = sample_create_request(kind);
-            assert_eq!(
-                build_spawn_item(JobId::new(0, 3), &req, Attempt(1), PlacementEpoch(1)),
-                Err(UnsupportedJobKind::new(kind))
-            );
-        }
+        // Missing spec_digest fails closed with a named error.
+        let missing_spec = JobCreateRequest {
+            spec_digest: [0u8; 32],
+            ..build_req
+        };
+        let err = build_spawn_item(
+            JobId::new(0, 5),
+            &missing_spec,
+            Attempt(1),
+            PlacementEpoch(1),
+        )
+        .unwrap_err();
+        assert_eq!(err, SpawnBuildError::ImageBuildMissingSpec);
+        assert!(err.to_string().contains("spec_digest"));
+
+        // Resume mode fails closed with a named error.
+        let resume_build = JobCreateRequest {
+            flags: CreateFlags::new(
+                CreateMode::Resume,
+                JobTier::OnDemand,
+                PreemptionOutcome::Terminate,
+                false,
+            ),
+            ..build_req
+        };
+        let err = build_spawn_item(
+            JobId::new(0, 6),
+            &resume_build,
+            Attempt(1),
+            PlacementEpoch(1),
+        )
+        .unwrap_err();
+        assert_eq!(
+            err,
+            SpawnBuildError::ImageBuildNonFreshMode(CreateMode::Resume)
+        );
+        assert!(err.to_string().contains("Resume"));
+
+        // Non-zero manifest_digest fails closed with a named error.
+        let manifest_build = JobCreateRequest {
+            manifest_digest: [0x99; 32],
+            ..build_req
+        };
+        let err = build_spawn_item(
+            JobId::new(0, 7),
+            &manifest_build,
+            Attempt(1),
+            PlacementEpoch(1),
+        )
+        .unwrap_err();
+        assert_eq!(err, SpawnBuildError::ImageBuildManifestNotAllowed);
+        assert!(err.to_string().contains("manifest_digest"));
+
+        let wf_err = validate_schedulable_kind(JobKind::Workflow).unwrap_err();
+        assert_eq!(wf_err.kind_name(), "JobKind::Workflow");
+        assert!(wf_err.to_string().contains("JobKind::Workflow"));
+        let wf_req = sample_create_request(JobKind::Workflow);
+        assert_eq!(
+            build_spawn_item(JobId::new(0, 3), &wf_req, Attempt(1), PlacementEpoch(1)),
+            Err(SpawnBuildError::UnsupportedJobKind(
+                UnsupportedJobKind::new(JobKind::Workflow)
+            ))
+        );
     }
 
     #[test]
     fn scheduler_state_refused_jobs_history_is_bounded_and_deduplicates() {
         let mut state = SchedulerState::new(0, LeaderTerm(1));
-        let reason = RefusalKind::UnsupportedJobKind(JobKind::ImageBuild);
+        let reason = RefusalKind::UnsupportedJobKind(JobKind::Workflow);
 
         // First refusal recorded; duplicate at same or lower log_index deduplicated.
         assert!(state.record_refused_job(JobId::new(0, 1), 10, reason));
@@ -4728,5 +4994,359 @@ mod tests {
                 .copied(),
             Some(((MAX_REFUSED_JOBS_HISTORY + extra) as u64 + 10, reason))
         );
+    }
+
+    #[test]
+    fn scheduler_config_debug_redacts_tunnel_key_and_rejects_all_zeros() {
+        let mut cfg = SchedulerConfig::embedded_in_memory("127.0.0.1:0");
+        cfg.tunnel_key = Some([0xab; 32]);
+        let rendered = format!("{cfg:?}");
+        assert!(
+            rendered.contains("tunnel_key: Some(\"<redacted>\")"),
+            "{rendered}"
+        );
+        assert!(!rendered.contains("171"), "{rendered}");
+        assert!(!rendered.contains("ab"), "{rendered}");
+        assert!(cfg.validate().is_ok());
+
+        cfg.tunnel_key = Some([0u8; 32]);
+        let err = cfg.validate().expect_err("all-zero tunnel_key must fail");
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn execute_dispatches_rolls_back_missing_tail_results() {
+        use rvisor_protocol::{HostArch, PROTOCOL_VERSION};
+
+        let run_case = |max_results: usize| {
+            let log = SharedShardLog::new(ShardLog::in_memory(0, LeaderTerm(1)));
+            let mut job_ids = Vec::new();
+            for i in 1u8..=3 {
+                let req = JobCreateRequest {
+                    request_id: [i; 16],
+                    cpu_millis: 500,
+                    memory_mib: 256,
+                    ..sample_create_request(JobKind::Sandbox)
+                };
+                let outcome = log
+                    .append_create(Some(LeaderTerm(1)), req, 100)
+                    .expect("append_create");
+                job_ids.push((outcome.job_id, outcome.log_index, req));
+            }
+
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral loopback");
+            let addr = listener.local_addr().expect("local_addr");
+            let client = TcpStream::connect(addr).expect("connect loopback");
+            let (_server, _) = listener.accept().expect("accept loopback");
+            let (outbound, writer_handle) =
+                WorkerOutbound::spawn(client, PROTOCOL_VERSION).expect("spawn outbound");
+
+            let worker_id: WorkerId = 1;
+            let lease_term = LeaseTerm(1);
+            let now = Instant::now();
+            let lease_expires_at = now + Duration::from_secs(60);
+            let probe = HostProbe {
+                arch: HostArch::Arm64,
+                total_cpu_millis: 4000,
+                total_memory_mib: 4096,
+                reclaimable: false,
+                reclaim_notice_ms: 0,
+                gpu_count: 0,
+                has_kvm: false,
+                kernel_major: 6,
+                kernel_minor: 10,
+                page_size_bytes: 4096,
+                user_va_bits: 48,
+                cpu_feature_fingerprint: [0x22; 32],
+                warden_build_digest: [0x11; 32],
+                gpu_classes: Vec::new(),
+            };
+
+            let mut state = SchedulerState::new(0, LeaderTerm(1));
+            let row = WorkerRow::from_probe(
+                worker_id,
+                lease_term,
+                DEFAULT_JOIN_SHAPE_CLASS,
+                WorkerLocality::default(),
+                &probe,
+            );
+            state
+                .worker_table
+                .upsert(row, WorkerHostMeta::from_probe(&probe, lease_expires_at));
+            state.reservations.advance_lease_term(worker_id, lease_term);
+            state.extend_session_lease(worker_id, lease_term, lease_expires_at);
+            state.workers.insert(
+                worker_id,
+                WorkerEntry {
+                    worker_id,
+                    identity: "w1".into(),
+                    listen_addr: addr.to_string(),
+                    probe,
+                    shape_class: DEFAULT_JOIN_SHAPE_CLASS,
+                    locality: WorkerLocality::default(),
+                    lease_term,
+                    lease_expires_at,
+                    draining: false,
+                    outbound: Arc::clone(&outbound),
+                },
+            );
+
+            for &(job_id, create_log_index, request) in &job_ids {
+                state.jobs.insert(
+                    job_id,
+                    TrackedJob {
+                        create_log_index,
+                        request,
+                        next_attempt: 1,
+                        next_epoch: PlacementEpoch(1),
+                        excluded_workers: HashMap::new(),
+                        all_excluded_since: None,
+                        last_committed_placement: None,
+                        phase: JobPhase::Pending,
+                        queued: false,
+                        exiting: false,
+                        retry_after: None,
+                        consecutive_failures: 0,
+                        active_placement: None,
+                        batch_promote_at: None,
+                    },
+                );
+                state.enqueue_pending_back(job_id);
+            }
+
+            let plugin_host =
+                PluginHost::with_builtin_spread(PluginHostConfig::default()).expect("plugin host");
+            let shared = SchedulerShared {
+                lease_duration_ms: 60_000,
+                fence_margin_ms: 5_000,
+                telemetry_interval_ms: 1_000,
+                max_connections: 16,
+                tunnel_key: [0x55; 32],
+                log: LogHandle::ShortPlacementBatch {
+                    inner: log,
+                    max_results,
+                },
+                plugin_host,
+                state: Mutex::new(state),
+                placement_cv: Condvar::new(),
+                commit_cv: Condvar::new(),
+                stop: AtomicBool::new(false),
+                next_worker_id: AtomicU64::new(2),
+                next_lease_term: AtomicU64::new(2),
+                next_corr_id: AtomicU64::new(1),
+                next_sock_id: AtomicU64::new(1),
+                unsupported_kind_refusals: AtomicU64::new(0),
+                membership_shard_count: AtomicU16::new(1),
+                open_sockets: Mutex::new(HashMap::new()),
+                active_connections: Arc::new((Mutex::new(0usize), Condvar::new())),
+            };
+
+            let (dispatches, _, _) = {
+                let mut guard = shared.lock_state();
+                guard.prepare_dispatches(
+                    &shared.plugin_host,
+                    &shared.unsupported_kind_refusals,
+                    1,
+                    now,
+                )
+            };
+            assert_eq!(dispatches.len(), 3);
+            let ordered_ids: Vec<JobId> = dispatches.iter().map(|d| d.job_id).collect();
+
+            // Pre-check: all 3 dispatches reserved capacity and are committing.
+            {
+                let guard = shared.lock_state();
+                assert_eq!(
+                    guard
+                        .reservations
+                        .apply_to_capacity(worker_id, 4000, 4096, 0),
+                    (2500, 3328, 3)
+                );
+                for &jid in &ordered_ids {
+                    let active = guard.jobs[&jid].active_placement.as_ref().unwrap();
+                    assert!(active.committing);
+                }
+            }
+
+            shared.execute_dispatches(dispatches);
+
+            {
+                let guard = shared.lock_state();
+                let committed = max_results.min(ordered_ids.len());
+                let expected_cpu = 4000 - (committed as u32) * 500;
+                let expected_mem = 4096 - (committed as u32) * 256;
+                assert_eq!(
+                    guard
+                        .reservations
+                        .apply_to_capacity(worker_id, 4000, 4096, 0),
+                    (expected_cpu, expected_mem, committed as u32),
+                    "missing results must release reserved worker capacity (max_results={max_results})"
+                );
+
+                for (idx, &jid) in ordered_ids.iter().enumerate() {
+                    let job = &guard.jobs[&jid];
+                    if idx < committed {
+                        assert_eq!(job.phase, JobPhase::Placed);
+                        let active = job
+                            .active_placement
+                            .as_ref()
+                            .expect("committed job keeps active placement");
+                        assert!(!active.committing);
+                    } else {
+                        assert_eq!(job.phase, JobPhase::Pending);
+                        assert!(
+                            job.active_placement.is_none(),
+                            "rolled-back job {jid:?} must not remain committing"
+                        );
+                        assert!(job.queued);
+                        assert_eq!(job.consecutive_failures, 1);
+                        assert!(job.retry_after.is_some());
+                    }
+                }
+            }
+
+            outbound.shutdown();
+            writer_handle.join().expect("join outbound writer");
+        };
+
+        // Empty result vector (0 of 3) and truncated result vector (1 of 3).
+        run_case(0);
+        run_case(1);
+    }
+
+    #[test]
+    fn untracked_image_build_exit_report_preserves_receipt_embedded() {
+        use rvisor_protocol::{
+            BlobClass, BlobId, BlobTag, ExitReason, ExitRecord, ExitReport, FrameHeader,
+            HashAlgorithm, HostArch, JoinRequest, PROTOCOL_VERSION,
+        };
+        use std::io::{Read as _, Write as _};
+
+        let read_msg = |stream: &mut TcpStream| -> WorkerMessage {
+            let mut hdr_buf = [0u8; FrameHeader::WIRE_LEN];
+            stream.read_exact(&mut hdr_buf).expect("read header");
+            let hdr = FrameHeader::decode(&hdr_buf).expect("decode header");
+            let mut full = Vec::with_capacity(FrameHeader::WIRE_LEN + hdr.payload_len as usize);
+            full.extend_from_slice(&hdr_buf);
+            let mut payload = vec![0u8; hdr.payload_len as usize];
+            stream.read_exact(&mut payload).expect("read payload");
+            full.extend_from_slice(&payload);
+            WorkerMessage::decode_frame(&full)
+                .expect("decode WorkerMessage")
+                .1
+        };
+
+        let sched = SchedulerServer::start(SchedulerConfig::embedded_in_memory("127.0.0.1:0"))
+            .expect("start embedded scheduler");
+        let shared_log = sched.shared_log().expect("embedded log").clone();
+
+        let mut worker = TcpStream::connect(sched.local_addr()).expect("connect worker");
+        worker
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("set read timeout");
+        worker
+            .set_write_timeout(Some(Duration::from_secs(2)))
+            .expect("set write timeout");
+
+        let join_req = JoinRequest {
+            min_protocol_version: PROTOCOL_VERSION,
+            max_protocol_version: PROTOCOL_VERSION,
+            identity: "embedded-untracked-build".to_string(),
+            listen_addr: "127.0.0.1:0".to_string(),
+            probe: HostProbe {
+                arch: HostArch::Arm64,
+                total_cpu_millis: 4000,
+                total_memory_mib: 4096,
+                reclaimable: false,
+                reclaim_notice_ms: 0,
+                gpu_count: 0,
+                has_kvm: false,
+                kernel_major: 6,
+                kernel_minor: 10,
+                page_size_bytes: 4096,
+                user_va_bits: 48,
+                cpu_feature_fingerprint: [0x22; 32],
+                warden_build_digest: [0x11; 32],
+                gpu_classes: Vec::new(),
+            },
+        };
+        worker
+            .write_all(
+                &WorkerMessage::JoinRequest(join_req)
+                    .encode_frame(1)
+                    .expect("encode join"),
+            )
+            .expect("write join");
+        let join = match read_msg(&mut worker) {
+            WorkerMessage::JoinResponse(r) => r,
+            other => panic!("expected JoinResponse, got {other:?}"),
+        };
+
+        let now = unix_now_ms();
+        let req = JobCreateRequest {
+            request_id: [0xC8; 16],
+            deadline_unix_ms: now + 60_000,
+            manifest_digest: [0u8; 32],
+            spec_digest: [0x42; 32],
+            ..sample_create_request(JobKind::ImageBuild)
+        };
+        let job_id = shared_log
+            .append_create(None, req, now)
+            .expect("create image build")
+            .job_id;
+
+        let item = match read_msg(&mut worker) {
+            WorkerMessage::SpawnBatch(b) => b.items[0],
+            other => panic!("expected SpawnBatch, got {other:?}"),
+        };
+        assert_eq!(item.job_id, job_id);
+
+        // Simulate the scheduler no longer tracking the live job in its table.
+        assert!(sched.shared.lock_state().jobs.remove(&job_id).is_some());
+
+        let receipt = BlobId::new(
+            BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
+            [0xC8; 32],
+        );
+        worker
+            .write_all(
+                &WorkerMessage::ExitReport(ExitReport {
+                    record: ExitRecord {
+                        record_version: RECORD_VERSION,
+                        job_id,
+                        worker_id: join.worker_id,
+                        epoch: item.epoch,
+                        attempt: item.attempt,
+                        exit_code: 0,
+                        reason: ExitReason::Exited,
+                        exited_at_unix_ms: now + 100,
+                    },
+                    lease_term: join.lease_term,
+                    result: receipt,
+                })
+                .encode_frame(2)
+                .expect("encode exit report"),
+            )
+            .expect("write exit report");
+
+        assert_eq!(
+            read_msg(&mut worker),
+            WorkerMessage::ExitAck {
+                job_id,
+                attempt: item.attempt,
+                epoch: item.epoch,
+            }
+        );
+
+        let q = shared_log.query_job(job_id);
+        assert_eq!(q.state, rvisor_infra_log::JobState::Exited);
+        assert_eq!(
+            q.result,
+            Some(receipt),
+            "embedded untracked image-build exit must preserve its receipt"
+        );
+
+        drop(worker);
+        drop(sched);
     }
 }

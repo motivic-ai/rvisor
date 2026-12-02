@@ -12,7 +12,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use rvisor_blob::{BlobSlice, BlobStore, DEFAULT_BLOB_CAP, MemoryStore};
-use rvisor_protocol::{BlobId, JobId, LeaderTerm, PlacementEpoch, WireError};
+use rvisor_protocol::{BlobId, JobId, LeaderTerm, PlacementEpoch, TenantId, WireError};
 
 use crate::bucket::ExternalObjectStore;
 use crate::clock::{Clock, SystemClock};
@@ -32,7 +32,7 @@ use crate::proto::{
 };
 use crate::tree::{CowVolumeTree, TreeInode, VolumeTreeSnapshot, shard_for_inode};
 
-const LOG_CMD_VERSION: u16 = 1;
+const LOG_CMD_VERSION: u16 = 3;
 const DEFAULT_FLUSH_THRESHOLD_OPS: u32 = 64;
 
 /// Tunable policy parameters for [`VolumeService`].
@@ -108,7 +108,9 @@ struct LockedInterval {
 #[derive(Clone, Debug)]
 struct SessionState {
     session_id: SessionId,
+    tenant_id: TenantId,
     placement_epoch: PlacementEpoch,
+    client_instance: u64,
     applied_seqs: BTreeMap<u64, VolumeResponse>,
 }
 
@@ -295,6 +297,12 @@ struct RecallExpiryEntry {
     target: RecallExpiryTarget,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PauseState {
+    until_unix_ms: u64,
+    announced_epoch: PlacementEpoch,
+}
+
 #[derive(Clone, Default)]
 struct ServiceState {
     last_applied_index: u64,
@@ -303,7 +311,7 @@ struct ServiceState {
     active_sessions: BTreeMap<(VolumeId, JobId), SessionState>,
     session_to_key: BTreeMap<SessionId, (VolumeId, JobId)>,
     fenced_sessions: BTreeSet<SessionId>,
-    pauses: BTreeMap<JobId, u64>,
+    pauses: BTreeMap<JobId, PauseState>,
     leader_grace_until_ms: u64,
     recall_queues: BTreeMap<(VolumeId, JobId), Vec<RecallNotice>>,
     /// Recall-only min-heap keyed by conservative lower-bound deadline (`deadline_ms <= effective_deadline`).
@@ -345,6 +353,60 @@ impl ServiceState {
         }));
         if self.recall_heap.len() >= self.recall_heap_compact_at {
             self.compact_recall_heap();
+        }
+    }
+
+    /// Reschedule every pending file and directory recall held by `job_id` across all
+    /// volumes at its current [`effective_recall_deadline`]. When `min_silence_deadline_ms`
+    /// is `Some(floor)`, each recall's `silence_deadline_ms` is raised to at least `floor`
+    /// before computing the effective deadline.
+    fn reschedule_job_recalls(&mut self, job_id: JobId, min_silence_deadline_ms: Option<u64>) {
+        let pauses = &self.pauses;
+        let leader_grace_until_ms = self.leader_grace_until_ms;
+        let mut rescheduled = Vec::new();
+        for (&vid, v) in &mut self.volumes {
+            for (&inode, holders) in &mut v.file_leases {
+                if let Some(lease) = holders.get_mut(&job_id)
+                    && let Some(recall) = &mut lease.recall
+                {
+                    if let Some(floor) = min_silence_deadline_ms {
+                        recall.silence_deadline_ms = recall.silence_deadline_ms.max(floor);
+                    }
+                    let eff_deadline =
+                        effective_recall_deadline(recall, job_id, pauses, leader_grace_until_ms);
+                    rescheduled.push((
+                        eff_deadline,
+                        vid,
+                        RecallExpiryTarget::File {
+                            inode,
+                            job_id,
+                            epoch: lease.epoch,
+                        },
+                    ));
+                }
+            }
+            for (&dir_inode, dl) in &mut v.dir_leases {
+                if dl.job_id == job_id
+                    && let Some(recall) = &mut dl.recall
+                {
+                    if let Some(floor) = min_silence_deadline_ms {
+                        recall.silence_deadline_ms = recall.silence_deadline_ms.max(floor);
+                    }
+                    let eff_deadline =
+                        effective_recall_deadline(recall, job_id, pauses, leader_grace_until_ms);
+                    rescheduled.push((
+                        eff_deadline,
+                        vid,
+                        RecallExpiryTarget::Dir {
+                            dir_inode,
+                            epoch: dl.epoch,
+                        },
+                    ));
+                }
+            }
+        }
+        for (deadline, vid, target) in rescheduled {
+            self.schedule_recall_expiry(deadline, vid, target);
         }
     }
 
@@ -428,8 +490,11 @@ enum LogCommand {
     },
     OpenSession {
         volume_id: VolumeId,
+        tenant_id: TenantId,
         job_id: JobId,
         placement_epoch: PlacementEpoch,
+        client_instance: u64,
+        now_unix_ms: u64,
         held_leases: Vec<HeldLease>,
     },
     SessionOp {
@@ -441,6 +506,7 @@ enum LogCommand {
     AnnouncePause {
         job_id: JobId,
         until_unix_ms: u64,
+        announced_epoch: PlacementEpoch,
     },
     IssueFileRecall {
         volume_id: VolumeId,
@@ -499,6 +565,9 @@ enum LogCommand {
         rewritten_snapshots: Vec<(VolumeId, SnapshotId, BlobId)>,
         materialized_extents: Vec<MaterializedLiveExtent>,
     },
+    PruneExpiredPauses {
+        now_unix_ms: u64,
+    },
 }
 
 impl LogCommand {
@@ -520,14 +589,20 @@ impl LogCommand {
             }
             Self::OpenSession {
                 volume_id,
+                tenant_id,
                 job_id,
                 placement_epoch,
+                client_instance,
+                now_unix_ms,
                 held_leases,
             } => {
                 w.put_u8(2);
                 w.put_u64(*volume_id);
+                w.put_u64(*tenant_id);
                 w.put_job_id(*job_id);
                 w.put_u64(placement_epoch.0);
+                w.put_u64(*client_instance);
+                w.put_u64(*now_unix_ms);
                 w.put_len(held_leases.len())?;
                 for l in held_leases {
                     encode_held_lease(&mut w, l);
@@ -548,10 +623,12 @@ impl LogCommand {
             Self::AnnouncePause {
                 job_id,
                 until_unix_ms,
+                announced_epoch,
             } => {
                 w.put_u8(4);
                 w.put_job_id(*job_id);
                 w.put_u64(*until_unix_ms);
+                w.put_u64(announced_epoch.0);
             }
             Self::IssueFileRecall {
                 volume_id,
@@ -693,6 +770,10 @@ impl LogCommand {
                     encode_extent_backing(&mut w, &m.new_backing)?;
                 }
             }
+            Self::PruneExpiredPauses { now_unix_ms } => {
+                w.put_u8(15);
+                w.put_u64(*now_unix_ms);
+            }
         }
         Ok(w.into_vec())
     }
@@ -712,8 +793,11 @@ impl LogCommand {
             },
             2 => {
                 let volume_id = r.get_u64()?;
+                let tenant_id = r.get_u64()?;
                 let job_id = r.get_job_id()?;
                 let placement_epoch = PlacementEpoch(r.get_u64()?);
+                let client_instance = r.get_u64()?;
+                let now_unix_ms = r.get_u64()?;
                 let n = r.get_len(17)?;
                 let mut held_leases = Vec::with_capacity(n);
                 for _ in 0..n {
@@ -721,8 +805,11 @@ impl LogCommand {
                 }
                 Self::OpenSession {
                     volume_id,
+                    tenant_id,
                     job_id,
                     placement_epoch,
+                    client_instance,
+                    now_unix_ms,
                     held_leases,
                 }
             }
@@ -735,6 +822,7 @@ impl LogCommand {
             4 => Self::AnnouncePause {
                 job_id: r.get_job_id()?,
                 until_unix_ms: r.get_u64()?,
+                announced_epoch: PlacementEpoch(r.get_u64()?),
             },
             5 => {
                 let volume_id = r.get_u64()?;
@@ -849,6 +937,9 @@ impl LogCommand {
                     materialized_extents,
                 }
             }
+            15 => Self::PruneExpiredPauses {
+                now_unix_ms: r.get_u64()?,
+            },
             other => {
                 return Err(VolumeError::Wire(WireError::InvalidDiscriminant {
                     field: "log_command",
@@ -1132,10 +1223,10 @@ fn truncate_extents(extents: &mut BTreeMap<u64, Extent>, new_size: u64) -> Resul
 fn effective_recall_deadline(
     recall: &RecallState,
     job_id: JobId,
-    pauses: &BTreeMap<JobId, u64>,
+    pauses: &BTreeMap<JobId, PauseState>,
     leader_grace_until_ms: u64,
 ) -> u64 {
-    let pause_until = pauses.get(&job_id).copied().unwrap_or(0);
+    let pause_until = pauses.get(&job_id).map_or(0, |p| p.until_unix_ms);
     recall
         .silence_deadline_ms
         .max(pause_until)
@@ -1212,7 +1303,13 @@ impl VolumeService {
         external_store: Option<Arc<dyn ExternalObjectStore>>,
         config: VolumeServiceConfig,
     ) -> Result<Self, VolumeError> {
+        if let Some(msg) = log.fatal_error() {
+            return Err(VolumeError::CorruptLog(msg));
+        }
         let state = load_service_state_from_log(&*store, &*log, &config)?;
+        if let Some(msg) = log.fatal_error() {
+            return Err(VolumeError::CorruptLog(msg));
+        }
         let initial_applied = state.last_applied_index;
         Ok(Self {
             store,
@@ -1225,6 +1322,19 @@ impl VolumeService {
             last_synced_log_index: AtomicU64::new(initial_applied),
             last_synced_term: AtomicU64::new(0),
         })
+    }
+
+    /// Return any fatal state-machine error reported by the underlying log (such as an
+    /// undecodable committed Raft record).
+    pub fn fatal_error(&self) -> Option<String> {
+        self.log.fatal_error()
+    }
+
+    fn check_not_fatal(&self) -> Result<(), VolumeError> {
+        if let Some(msg) = self.log.fatal_error() {
+            return Err(VolumeError::CorruptLog(msg));
+        }
+        Ok(())
     }
 
     /// Return the highest committed log index applied to this [`VolumeService`] instance.
@@ -1241,7 +1351,9 @@ impl VolumeService {
     /// concurrent compaction cannot silently skip compacted entries. Returns the new
     /// [`Self::last_applied_index`].
     pub fn sync_from_log(&self) -> Result<u64, VolumeError> {
+        self.check_not_fatal()?;
         for _attempt in 0..MAX_SNAPSHOT_SYNC_RETRIES {
+            self.check_not_fatal()?;
             let current_idx = self.last_applied_index();
             if let Some((snap_idx, snap_bytes)) = self.log.state_snapshot()?
                 && snap_idx > current_idx
@@ -1254,7 +1366,9 @@ impl VolumeService {
                 }
                 hydrate_cow_trees_from_store(&mut restored, &*self.store);
                 let tail = self.log.replay_from(snap_idx.saturating_add(1))?;
-                if self.log.compacted_up_to() > snap_idx {
+                let compacted_after = self.log.compacted_up_to();
+                self.check_not_fatal()?;
+                if compacted_after > snap_idx {
                     // Compaction raced ahead of our snapshot before `replay_from` ran; retry from
                     // a newer snapshot so no entries in `(snap_idx, compacted_up_to]` are skipped.
                     continue;
@@ -1275,6 +1389,7 @@ impl VolumeService {
                     restored.last_applied_index = entry.index;
                 }
                 let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                self.check_not_fatal()?;
                 if restored.last_applied_index > guard.last_applied_index {
                     *guard = restored;
                     self.condvar.notify_all();
@@ -1286,15 +1401,18 @@ impl VolumeService {
 
             let entries = self.log.replay_from(current_idx.saturating_add(1))?;
             let compacted_after = self.log.compacted_up_to();
+            self.check_not_fatal()?;
             if compacted_after > current_idx {
                 // Log compacted past our local state before `replay_from` ran; loop to pick up
                 // a covering snapshot (or fail closed if none exists).
                 continue;
             }
             if entries.is_empty() {
+                self.check_not_fatal()?;
                 return Ok(self.last_applied_index());
             }
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            self.check_not_fatal()?;
             let mut advanced = false;
             for entry in entries {
                 if entry.index <= guard.last_applied_index {
@@ -1317,9 +1435,11 @@ impl VolumeService {
             }
             self.last_synced_log_index
                 .fetch_max(guard.last_applied_index, Ordering::Release);
+            self.check_not_fatal()?;
             return Ok(guard.last_applied_index);
         }
 
+        self.check_not_fatal()?;
         let current_idx = self.last_applied_index();
         let compacted = self.log.compacted_up_to();
         Err(VolumeError::CorruptLog(format!(
@@ -1384,12 +1504,36 @@ impl VolumeService {
         }
     }
 
-    /// Open a fenced, deduplicated metadata session for `(volume_id, job_id, placement_epoch)`.
+    /// Open a fenced, deduplicated metadata session for `(volume_id, tenant_id, job_id, placement_epoch)`
+    /// with no client instance identity (`client_instance == 0`, so reopening starts an empty dedup table).
     pub fn open_session(
         &self,
         volume_id: VolumeId,
+        tenant_id: TenantId,
         job_id: JobId,
         placement_epoch: PlacementEpoch,
+        held_leases: Vec<HeldLease>,
+    ) -> Result<(SessionId, LeaderTerm, Vec<HeldLease>), VolumeError> {
+        self.open_session_with_instance(
+            volume_id,
+            tenant_id,
+            job_id,
+            placement_epoch,
+            0,
+            held_leases,
+        )
+    }
+
+    /// Open a fenced, deduplicated metadata session carrying an explicit `client_instance`.
+    /// Reopening with the same non-zero `client_instance` and `placement_epoch` retains the
+    /// session's applied-sequence deduplication table.
+    pub fn open_session_with_instance(
+        &self,
+        volume_id: VolumeId,
+        tenant_id: TenantId,
+        job_id: JobId,
+        placement_epoch: PlacementEpoch,
+        client_instance: u64,
         held_leases: Vec<HeldLease>,
     ) -> Result<(SessionId, LeaderTerm, Vec<HeldLease>), VolumeError> {
         match self.execute(VolumeRequestEnvelope {
@@ -1397,8 +1541,10 @@ impl VolumeService {
             seq: 0,
             request: VolumeRequest::OpenSession {
                 volume_id,
+                tenant_id,
                 job_id,
                 placement_epoch,
+                client_instance,
                 held_leases,
             },
         })? {
@@ -1418,18 +1564,61 @@ impl VolumeService {
     pub fn tick_timeouts(&self) -> Result<usize, VolumeError> {
         self.ensure_leader_synced()?;
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        self.check_not_fatal()?;
         let revoked = self.tick_timeouts_locked(&mut guard)?;
         if revoked > 0 {
             self.condvar.notify_all();
         }
+        self.check_not_fatal()?;
         Ok(revoked)
     }
 
+    /// Return the currently recorded pause `(until_unix_ms, announced_epoch)` for `job_id`, if any.
+    pub fn pause_entry(&self, job_id: JobId) -> Option<(u64, PlacementEpoch)> {
+        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .pauses
+            .get(&job_id)
+            .map(|p| (p.until_unix_ms, p.announced_epoch))
+    }
+
+    /// Return the number of pause entries currently held in the state machine.
+    pub fn pause_count(&self) -> usize {
+        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.pauses.len()
+    }
+
+    /// Return the pending recall's `silence_deadline_ms` for `(volume_id, inode, job_id)`, if any.
+    pub fn file_recall_silence_deadline(
+        &self,
+        volume_id: VolumeId,
+        inode: InodeId,
+        job_id: JobId,
+    ) -> Option<u64> {
+        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .volumes
+            .get(&volume_id)
+            .and_then(|v| v.file_leases.get(&inode))
+            .and_then(|holders| holders.get(&job_id))
+            .and_then(|l| l.recall.as_ref())
+            .map(|r| r.silence_deadline_ms)
+    }
+
     fn tick_timeouts_locked(&self, state: &mut ServiceState) -> Result<usize, VolumeError> {
-        if state.recall_heap.is_empty() {
+        if state.recall_heap.is_empty() && state.pauses.is_empty() {
             return Ok(0);
         }
         let now = self.clock.now_unix_ms();
+        if state.pauses.values().any(|p| now >= p.until_unix_ms) {
+            self.append_and_apply_locked(
+                state,
+                LogCommand::PruneExpiredPauses { now_unix_ms: now },
+            )?;
+        }
+        if state.recall_heap.is_empty() {
+            return Ok(0);
+        }
         if now < state.leader_grace_until_ms {
             return Ok(0);
         }
@@ -1578,6 +1767,7 @@ impl VolumeService {
             .now_unix_ms()
             .saturating_add(self.config.leader_grace_ms);
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        self.check_not_fatal()?;
         self.append_and_apply_locked(
             &mut guard,
             LogCommand::LeaderChange {
@@ -1585,6 +1775,7 @@ impl VolumeService {
                 grace_until_ms,
             },
         )?;
+        self.check_not_fatal()?;
         Ok(term)
     }
 
@@ -1648,6 +1839,7 @@ impl VolumeService {
     /// read-only RPCs nor non-appending mutating paths (idempotency cache hits, pre-flight
     /// validation errors, pending recalls) can serve stale responses from a partitioned leader.
     fn ensure_leader_synced(&self) -> Result<(), VolumeError> {
+        self.check_not_fatal()?;
         if self.log.leader_status_hint().is_none() {
             return Ok(());
         }
@@ -1670,6 +1862,7 @@ impl VolumeService {
                 self.last_synced_term.store(term_after, Ordering::Release);
             }
         }
+        self.check_not_fatal()?;
         Ok(())
     }
 
@@ -1678,6 +1871,7 @@ impl VolumeService {
     pub fn flush_volume(&self, volume_id: VolumeId) -> Result<BlobId, VolumeError> {
         self.ensure_leader_synced()?;
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        self.check_not_fatal()?;
         let log_index = guard.last_applied_index;
         let root_blob = {
             let vol = guard
@@ -1701,6 +1895,7 @@ impl VolumeService {
                 log_index,
             },
         )?;
+        self.check_not_fatal()?;
         Ok(root_blob)
     }
 
@@ -1775,16 +1970,20 @@ impl VolumeService {
         volume_id: VolumeId,
         snapshot_id: SnapshotId,
     ) -> Result<BlobId, VolumeError> {
+        self.check_not_fatal()?;
         let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let vol = guard
             .volumes
             .get(&volume_id)
             .ok_or(VolumeError::NoSuchVolume(volume_id))?;
-        vol.snapshots
+        let root = vol
+            .snapshots
             .iter()
             .find(|s| s.snapshot_id == snapshot_id)
             .map(|s| s.root_blob)
-            .ok_or_else(|| VolumeError::NotFound(format!("snapshot {snapshot_id}")))
+            .ok_or_else(|| VolumeError::NotFound(format!("snapshot {snapshot_id}")))?;
+        self.check_not_fatal()?;
+        Ok(root)
     }
 
     /// Read full logical bytes of regular file `inode` from `volume_id` using local in-memory
@@ -1795,6 +1994,7 @@ impl VolumeService {
         volume_id: VolumeId,
         inode: InodeId,
     ) -> Result<Vec<u8>, VolumeError> {
+        self.check_not_fatal()?;
         let node = {
             let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let vol = guard
@@ -1806,7 +2006,9 @@ impl VolumeService {
                 .cloned()
                 .ok_or_else(|| VolumeError::NotFound(format!("inode {inode}")))?
         };
-        read_inode_bytes(&*self.store, self.external_store.as_deref(), &node)
+        let bytes = read_inode_bytes(&*self.store, self.external_store.as_deref(), &node)?;
+        self.check_not_fatal()?;
+        Ok(bytes)
     }
 
     /// Read full logical bytes of regular file `inode` from an immutable snapshot `root_blob`.
@@ -1831,6 +2033,7 @@ impl VolumeService {
         volume_id: VolumeId,
         inode: InodeId,
     ) -> Result<Vec<(JobId, ByteRangeLock)>, VolumeError> {
+        self.check_not_fatal()?;
         let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let vol = guard
             .volumes
@@ -1857,6 +2060,7 @@ impl VolumeService {
                 }
             }
         }
+        self.check_not_fatal()?;
         Ok(out)
     }
 
@@ -1864,6 +2068,7 @@ impl VolumeService {
     pub fn execute(&self, env: VolumeRequestEnvelope) -> Result<VolumeResponse, VolumeError> {
         self.ensure_leader_synced()?;
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        self.check_not_fatal()?;
         let _ = self.tick_timeouts_locked(&mut guard)?;
 
         let result = match env.request {
@@ -1887,25 +2092,52 @@ impl VolumeService {
             }
             VolumeRequest::OpenSession {
                 volume_id,
+                tenant_id,
                 job_id,
                 placement_epoch,
+                client_instance,
                 held_leases,
             } => self.handle_open_session(
                 &mut guard,
                 volume_id,
+                tenant_id,
                 job_id,
                 placement_epoch,
+                client_instance,
                 held_leases,
             ),
             VolumeRequest::AnnouncePause {
                 job_id,
                 until_unix_ms,
             } => {
+                let announced_epoch = if env.session_id != 0 {
+                    let (sess_vol, sess_job) = guard.resolve_session(env.session_id)?;
+                    if sess_job != job_id {
+                        return Err(VolumeError::PermissionDenied(format!(
+                            "session {} belongs to job {sess_job:?}, not {job_id:?}",
+                            env.session_id
+                        )));
+                    }
+                    guard
+                        .active_sessions
+                        .get(&(sess_vol, sess_job))
+                        .map(|s| s.placement_epoch)
+                        .unwrap_or(PlacementEpoch(0))
+                } else {
+                    guard
+                        .active_sessions
+                        .iter()
+                        .filter(|&(&(_, j), _)| j == job_id)
+                        .map(|(_, s)| s.placement_epoch)
+                        .max()
+                        .unwrap_or(PlacementEpoch(0))
+                };
                 self.append_and_apply_locked(
                     &mut guard,
                     LogCommand::AnnouncePause {
                         job_id,
                         until_unix_ms,
+                        announced_epoch,
                     },
                 )?;
                 Ok(VolumeResponse::Unit)
@@ -1969,6 +2201,15 @@ impl VolumeService {
                 })
             }
             VolumeRequest::PollRecalls { volume_id, job_id } => {
+                if env.session_id != 0 {
+                    let (sess_vol, sess_job) = guard.resolve_session(env.session_id)?;
+                    if sess_vol != volume_id || sess_job != job_id {
+                        return Err(VolumeError::PermissionDenied(format!(
+                            "session {} belongs to (vol={sess_vol}, job={sess_job:?}), not (vol={volume_id}, job={job_id:?})",
+                            env.session_id
+                        )));
+                    }
+                }
                 let notices = guard
                     .recall_queues
                     .remove(&(volume_id, job_id))
@@ -1999,6 +2240,7 @@ impl VolumeService {
             }
         };
 
+        self.check_not_fatal()?;
         if result.is_ok() {
             self.condvar.notify_all();
         }
@@ -2010,8 +2252,10 @@ impl VolumeService {
         state: &mut ServiceState,
         cmd: LogCommand,
     ) -> Result<(u64, VolumeResponse), VolumeError> {
+        self.check_not_fatal()?;
         let encoded = cmd.encode()?;
         let idx = self.log.append(&encoded)?;
+        self.check_not_fatal()?;
         let resp = apply_log_command(state, &*self.store, &self.config, idx, cmd, false)?;
         state.last_applied_index = idx;
         self.last_synced_log_index.fetch_max(idx, Ordering::Release);
@@ -2109,16 +2353,27 @@ impl VolumeService {
         Ok(resp)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn handle_open_session(
         &self,
         state: &mut ServiceState,
         volume_id: VolumeId,
+        tenant_id: TenantId,
         job_id: JobId,
         placement_epoch: PlacementEpoch,
+        client_instance: u64,
         held_leases: Vec<HeldLease>,
     ) -> Result<VolumeResponse, VolumeError> {
-        if !state.volumes.contains_key(&volume_id) {
-            return Err(VolumeError::NoSuchVolume(volume_id));
+        match state.volumes.get(&volume_id) {
+            Some(vol) if vol.config.tenant_id == tenant_id => {}
+            Some(_) => {
+                eprintln!(
+                    "rvisor-infra-volume: OpenSession rejected: volume={volume_id} caller_tenant={tenant_id} job=({},{})",
+                    job_id.shard, job_id.sequence
+                );
+                return Err(VolumeError::NoSuchVolume(volume_id));
+            }
+            None => return Err(VolumeError::NoSuchVolume(volume_id)),
         }
         if let Some(existing) = state.active_sessions.get(&(volume_id, job_id))
             && placement_epoch < existing.placement_epoch
@@ -2129,12 +2384,16 @@ impl VolumeService {
             });
         }
 
+        let now_unix_ms = self.clock.now_unix_ms();
         let (_, mut resp) = self.append_and_apply_locked(
             state,
             LogCommand::OpenSession {
                 volume_id,
+                tenant_id,
                 job_id,
                 placement_epoch,
+                client_instance,
+                now_unix_ms,
                 held_leases,
             },
         )?;
@@ -3200,14 +3459,24 @@ fn apply_log_command(
         }
         LogCommand::OpenSession {
             volume_id,
+            tenant_id,
             job_id,
             placement_epoch,
+            client_instance,
+            now_unix_ms,
             held_leases,
         } => {
-            let vol = state
-                .volumes
-                .get(&volume_id)
-                .ok_or(VolumeError::NoSuchVolume(volume_id))?;
+            let vol = match state.volumes.get(&volume_id) {
+                Some(vol) if vol.config.tenant_id == tenant_id => vol,
+                Some(_) => {
+                    eprintln!(
+                        "rvisor-infra-volume: OpenSession rejected on apply: volume={volume_id} caller_tenant={tenant_id} job=({},{})",
+                        job_id.shard, job_id.sequence
+                    );
+                    return Err(VolumeError::NoSuchVolume(volume_id));
+                }
+                None => return Err(VolumeError::NoSuchVolume(volume_id)),
+            };
 
             let mut revoked_leases = Vec::new();
             for held in &held_leases {
@@ -3227,10 +3496,21 @@ fn apply_log_command(
                 }
             }
 
-            if let Some(old) = state.active_sessions.remove(&(volume_id, job_id)) {
+            let applied_seqs = if let Some(old) = state.active_sessions.remove(&(volume_id, job_id))
+            {
                 state.session_to_key.remove(&old.session_id);
                 state.fenced_sessions.insert(old.session_id);
-            }
+                if client_instance != 0
+                    && old.client_instance == client_instance
+                    && old.placement_epoch == placement_epoch
+                {
+                    old.applied_seqs
+                } else {
+                    BTreeMap::new()
+                }
+            } else {
+                BTreeMap::new()
+            };
 
             let session_id = state.next_session_id;
             state.next_session_id = state.next_session_id.saturating_add(1);
@@ -3238,11 +3518,27 @@ fn apply_log_command(
                 (volume_id, job_id),
                 SessionState {
                     session_id,
+                    tenant_id,
                     placement_epoch,
-                    applied_seqs: BTreeMap::new(),
+                    client_instance,
+                    applied_seqs,
                 },
             );
             state.session_to_key.insert(session_id, (volume_id, job_id));
+
+            // A job resuming at a placement epoch strictly newer than the one its pause was
+            // announced under ends that pause; reopen at the same epoch keeps the pause.
+            // Opening a session is hearing from the job, so every pending recall on a lease
+            // it still holds gets one normal recall interval from the resume time.
+            if state
+                .pauses
+                .get(&job_id)
+                .is_some_and(|p| placement_epoch > p.announced_epoch)
+            {
+                state.pauses.remove(&job_id);
+                let resumed_deadline = now_unix_ms.saturating_add(config.recall_silence_ms);
+                state.reschedule_job_recalls(job_id, Some(resumed_deadline));
+            }
 
             Ok(VolumeResponse::SessionOpened {
                 session_id,
@@ -3297,9 +3593,36 @@ fn apply_log_command(
         LogCommand::AnnouncePause {
             job_id,
             until_unix_ms,
+            announced_epoch,
         } => {
-            let entry = state.pauses.entry(job_id).or_insert(0);
-            *entry = (*entry).max(until_unix_ms);
+            let mut pause_lowered = false;
+            match state.pauses.get_mut(&job_id) {
+                Some(existing) if announced_epoch > existing.announced_epoch => {
+                    pause_lowered = until_unix_ms < existing.until_unix_ms;
+                    *existing = PauseState {
+                        until_unix_ms,
+                        announced_epoch,
+                    };
+                }
+                Some(existing) if announced_epoch == existing.announced_epoch => {
+                    existing.until_unix_ms = existing.until_unix_ms.max(until_unix_ms);
+                }
+                Some(_) => {
+                    // Ignore stale pause announcement from an older placement epoch.
+                }
+                None => {
+                    state.pauses.insert(
+                        job_id,
+                        PauseState {
+                            until_unix_ms,
+                            announced_epoch,
+                        },
+                    );
+                }
+            }
+            if pause_lowered {
+                state.reschedule_job_recalls(job_id, None);
+            }
             Ok(VolumeResponse::Unit)
         }
         LogCommand::IssueFileRecall {
@@ -3775,6 +4098,10 @@ fn apply_log_command(
             }
             Ok(VolumeResponse::Unit)
         }
+        LogCommand::PruneExpiredPauses { now_unix_ms } => {
+            state.pauses.retain(|_, p| p.until_unix_ms > now_unix_ms);
+            Ok(VolumeResponse::Unit)
+        }
     }
 }
 
@@ -3988,11 +4315,14 @@ fn apply_volume_mutation(
                 np.entries.get(new_name).copied()
             };
 
-            if old_parent == new_parent && old_name == new_name {
-                return Ok(VolumeResponse::Unit);
-            }
-            if dst_existing == Some(src_ino) {
-                return Ok(VolumeResponse::Unit);
+            if (old_parent == new_parent && old_name == new_name) || dst_existing == Some(src_ino) {
+                let attr = vol
+                    .inodes
+                    .get(&src_ino)
+                    .ok_or_else(|| VolumeError::NotFound(format!("inode {src_ino}")))?
+                    .attr
+                    .clone();
+                return Ok(VolumeResponse::Attr { attr });
             }
 
             let src_kind = vol
@@ -4071,14 +4401,19 @@ fn apply_volume_mutation(
                 }
                 np.attr.mtime_unix_ms = now_ms;
             }
-            if let Some(src) = vol.inodes.get_mut(&src_ino) {
+            let attr = {
+                let src = vol
+                    .inodes
+                    .get_mut(&src_ino)
+                    .ok_or_else(|| VolumeError::NotFound(format!("inode {src_ino}")))?;
                 src.attr.parent = *new_parent;
-            }
+                src.attr.clone()
+            };
 
             vol.mark_dirty_inode(*old_parent);
             vol.mark_dirty_inode(*new_parent);
             vol.mark_dirty_inode(src_ino);
-            Ok(VolumeResponse::Unit)
+            Ok(VolumeResponse::Attr { attr })
         }
         VolumeRequest::Setattr {
             inode,
@@ -4982,7 +5317,7 @@ fn apply_volume_mutation(
 pub const VOLUME_RAFT_SNAPSHOT_MAGIC: [u8; 4] = *b"RVVR";
 
 /// Current wire version for [`VOLUME_RAFT_SNAPSHOT_MAGIC`] state-machine snapshots.
-pub const VOLUME_RAFT_SNAPSHOT_VERSION: u16 = 1;
+pub const VOLUME_RAFT_SNAPSHOT_VERSION: u16 = 3;
 
 const SNAPSHOT_MIN_BYTES: usize = 4 + 2 + 8 + 8 + 4;
 const MAX_SNAPSHOT_SYNC_RETRIES: usize = 8;
@@ -5016,6 +5351,9 @@ fn load_service_state_from_log(
 ) -> Result<ServiceState, VolumeError> {
     let mut last_base_idx = 0u64;
     for _attempt in 0..MAX_SNAPSHOT_SYNC_RETRIES {
+        if let Some(msg) = log.fatal_error() {
+            return Err(VolumeError::CorruptLog(msg));
+        }
         let (mut state, base_idx) = match log.state_snapshot()? {
             Some((snap_idx, snap_bytes)) if snap_idx > 0 => {
                 let (decoded_idx, _term, mut restored) = decode_service_snapshot(&snap_bytes)?;
@@ -5032,7 +5370,11 @@ fn load_service_state_from_log(
         last_base_idx = base_idx;
 
         let entries = log.replay_from(base_idx.saturating_add(1))?;
-        if log.compacted_up_to() > base_idx {
+        let compacted = log.compacted_up_to();
+        if let Some(msg) = log.fatal_error() {
+            return Err(VolumeError::CorruptLog(msg));
+        }
+        if compacted > base_idx {
             // Compaction raced ahead of `base_idx` before `replay_from` completed; retry from
             // a fresher snapshot (or fail closed if stateless).
             continue;
@@ -5045,9 +5387,15 @@ fn load_service_state_from_log(
             apply_log_command(&mut state, store, config, entry.index, cmd, true)?;
             state.last_applied_index = entry.index;
         }
+        if let Some(msg) = log.fatal_error() {
+            return Err(VolumeError::CorruptLog(msg));
+        }
         return Ok(state);
     }
 
+    if let Some(msg) = log.fatal_error() {
+        return Err(VolumeError::CorruptLog(msg));
+    }
     let compacted = log.compacted_up_to();
     Err(VolumeError::CorruptLog(format!(
         "volume log compacted up to {compacted} past base index {last_base_idx} without a covering state snapshot"
@@ -5207,7 +5555,9 @@ fn encode_service_snapshot(
         w.put_u64(vol_id);
         w.put_job_id(job_id);
         w.put_u64(sess.session_id);
+        w.put_u64(sess.tenant_id);
         w.put_u64(sess.placement_epoch.0);
+        w.put_u64(sess.client_instance);
         w.put_len(sess.applied_seqs.len())?;
         for (&seq, resp) in &sess.applied_seqs {
             w.put_u64(seq);
@@ -5221,9 +5571,10 @@ fn encode_service_snapshot(
     }
 
     w.put_len(state.pauses.len())?;
-    for (&job_id, &until_ms) in &state.pauses {
+    for (&job_id, &pause) in &state.pauses {
         w.put_job_id(job_id);
-        w.put_u64(until_ms);
+        w.put_u64(pause.until_unix_ms);
+        w.put_u64(pause.announced_epoch.0);
     }
 
     w.put_len(state.recall_queues.len())?;
@@ -5527,18 +5878,30 @@ fn decode_service_snapshot(bytes: &[u8]) -> Result<(u64, LeaderTerm, ServiceStat
         }
     }
 
-    let sess_count = r.get_len(JobId::WIRE_LEN + 28)?;
+    let sess_count = r.get_len(JobId::WIRE_LEN + 44)?;
     for _ in 0..sess_count {
         let vol_id = r.get_u64()?;
         let job_id = r.get_job_id()?;
         let session_id = r.get_u64()?;
+        let tenant_id = r.get_u64()?;
         let placement_epoch = PlacementEpoch(r.get_u64()?);
+        let client_instance = r.get_u64()?;
         let seq_count = r.get_len(9)?;
         let mut applied_seqs = BTreeMap::new();
         for _ in 0..seq_count {
             let seq = r.get_u64()?;
             let resp = decode_response(&mut r)?;
             applied_seqs.insert(seq, resp);
+        }
+        let vol = state.volumes.get(&vol_id).ok_or_else(|| {
+            VolumeError::CorruptLog(format!(
+                "volume snapshot active session {session_id} references missing volume {vol_id}"
+            ))
+        })?;
+        if vol.config.tenant_id != tenant_id {
+            return Err(VolumeError::CorruptLog(format!(
+                "volume snapshot active session {session_id} tenant {tenant_id} does not match volume {vol_id}"
+            )));
         }
         if state
             .session_to_key
@@ -5555,7 +5918,9 @@ fn decode_service_snapshot(bytes: &[u8]) -> Result<(u64, LeaderTerm, ServiceStat
                 (vol_id, job_id),
                 SessionState {
                     session_id,
+                    tenant_id,
                     placement_epoch,
+                    client_instance,
                     applied_seqs,
                 },
             )
@@ -5572,11 +5937,18 @@ fn decode_service_snapshot(bytes: &[u8]) -> Result<(u64, LeaderTerm, ServiceStat
         state.fenced_sessions.insert(r.get_u64()?);
     }
 
-    let pause_count = r.get_len(JobId::WIRE_LEN + 8)?;
+    let pause_count = r.get_len(JobId::WIRE_LEN + 16)?;
     for _ in 0..pause_count {
         let job_id = r.get_job_id()?;
-        let until_ms = r.get_u64()?;
-        state.pauses.insert(job_id, until_ms);
+        let until_unix_ms = r.get_u64()?;
+        let announced_epoch = PlacementEpoch(r.get_u64()?);
+        state.pauses.insert(
+            job_id,
+            PauseState {
+                until_unix_ms,
+                announced_epoch,
+            },
+        );
     }
 
     let recall_q_count = r.get_len(JobId::WIRE_LEN + 12)?;
@@ -5691,6 +6063,52 @@ impl FrozenVolumeSnapshot {
     }
 }
 
+/// Outcome of applying one committed Raft log record to [`VolumeStateMachineCore`].
+pub(crate) enum ApplyError {
+    /// Record could not be decoded (unsupported `LOG_CMD_VERSION`, truncated, unknown tag).
+    /// Fatal: `last_applied_index` is NOT advanced and the node must halt serving.
+    FatalDecode { message: String },
+    /// Record decoded cleanly and deterministic command execution returned an error.
+    /// `last_applied_index` advances normally.
+    Command(VolumeError),
+}
+
+fn format_log_cmd_decode_error(
+    context: &str,
+    index: u64,
+    payload: &[u8],
+    err: &VolumeError,
+) -> String {
+    if let VolumeError::Wire(WireError::UnsupportedVersion(found)) = err {
+        format!(
+            "{context} at index {index} has unsupported command version {found} (expected {LOG_CMD_VERSION})"
+        )
+    } else if payload.len() >= 2 {
+        let found = u16::from_le_bytes([payload[0], payload[1]]);
+        format!("{context} at index {index} (command version {found}) failed to decode: {err}")
+    } else {
+        format!(
+            "{context} at index {index} (truncated, {} bytes) failed to decode: {err}",
+            payload.len()
+        )
+    }
+}
+
+pub(crate) fn validate_log_command_payload(index: u64, payload: &[u8]) -> Result<(), VolumeError> {
+    LogCommand::decode(payload).map(|_| ()).map_err(|err| {
+        VolumeError::CorruptLog(format_log_cmd_decode_error(
+            "recovered Raft log record",
+            index,
+            payload,
+            &err,
+        ))
+    })
+}
+
+pub(crate) fn validate_snapshot_bytes(bytes: &[u8]) -> Result<(), VolumeError> {
+    decode_service_snapshot(bytes).map(|_| ())
+}
+
 /// Internal deterministic volume state-machine core driven by [`crate::VolumeRaftStateMachine`].
 pub(crate) struct VolumeStateMachineCore {
     config: VolumeServiceConfig,
@@ -5723,30 +6141,83 @@ impl VolumeStateMachineCore {
         self.state.volumes.len()
     }
 
+    pub(crate) fn session_client_instance(
+        &self,
+        volume_id: VolumeId,
+        job_id: JobId,
+    ) -> Option<u64> {
+        self.state
+            .active_sessions
+            .get(&(volume_id, job_id))
+            .map(|s| s.client_instance)
+    }
+
+    pub(crate) fn session_applied_seq_count(
+        &self,
+        volume_id: VolumeId,
+        job_id: JobId,
+    ) -> Option<usize> {
+        self.state
+            .active_sessions
+            .get(&(volume_id, job_id))
+            .map(|s| s.applied_seqs.len())
+    }
+
+    pub(crate) fn pause_entry(&self, job_id: JobId) -> Option<(u64, PlacementEpoch)> {
+        self.state
+            .pauses
+            .get(&job_id)
+            .map(|p| (p.until_unix_ms, p.announced_epoch))
+    }
+
+    pub(crate) fn pause_count(&self) -> usize {
+        self.state.pauses.len()
+    }
+
+    pub(crate) fn file_recall_silence_deadline(
+        &self,
+        volume_id: VolumeId,
+        inode: InodeId,
+        job_id: JobId,
+    ) -> Option<u64> {
+        self.state
+            .volumes
+            .get(&volume_id)
+            .and_then(|v| v.file_leases.get(&inode))
+            .and_then(|holders| holders.get(&job_id))
+            .and_then(|l| l.recall.as_ref())
+            .map(|r| r.silence_deadline_ms)
+    }
+
     pub(crate) fn apply_committed(
         &mut self,
         index: u64,
         term: LeaderTerm,
         payload: &[u8],
-    ) -> Result<(), VolumeError> {
+    ) -> Result<(), ApplyError> {
         if index <= self.last_applied_index {
             return Ok(());
         }
-        self.last_applied_index = index;
-        self.state.last_applied_index = index;
-        if term > self.last_applied_term {
-            self.last_applied_term = term;
-        }
-        let cmd = LogCommand::decode(payload)?;
-        apply_log_command(
+        let cmd = LogCommand::decode(payload).map_err(|err| ApplyError::FatalDecode {
+            message: format_log_cmd_decode_error("committed Raft log record", index, payload, &err),
+        })?;
+        let res = apply_log_command(
             &mut self.state,
             &self.noop_store,
             &self.config,
             index,
             cmd,
             true,
-        )?;
-        Ok(())
+        );
+        self.last_applied_index = index;
+        self.state.last_applied_index = index;
+        if term > self.last_applied_term {
+            self.last_applied_term = term;
+        }
+        match res {
+            Ok(_) => Ok(()),
+            Err(err) => Err(ApplyError::Command(err)),
+        }
     }
 
     pub(crate) fn on_leader_noop(&mut self, term: LeaderTerm) {
@@ -5844,10 +6315,10 @@ mod tests {
                 .unwrap();
         svc1.create_volume(1, VolumeConfig::default()).unwrap();
         let (sa, _, _) = svc1
-            .open_session(1, JobId::new(1, 1), PlacementEpoch(1), vec![])
+            .open_session(1, 0, JobId::new(1, 1), PlacementEpoch(1), vec![])
             .unwrap();
         let (sb, _, _) = svc1
-            .open_session(1, JobId::new(1, 2), PlacementEpoch(1), vec![])
+            .open_session(1, 0, JobId::new(1, 2), PlacementEpoch(1), vec![])
             .unwrap();
 
         // Create file + directory, acquire leases under job 1.
@@ -5984,10 +6455,10 @@ mod tests {
         .unwrap();
         svc.create_volume(1, VolumeConfig::default()).unwrap();
         let (sa, _, _) = svc
-            .open_session(1, JobId::new(1, 1), PlacementEpoch(1), vec![])
+            .open_session(1, 0, JobId::new(1, 1), PlacementEpoch(1), vec![])
             .unwrap();
         let (sb, _, _) = svc
-            .open_session(1, JobId::new(1, 2), PlacementEpoch(1), vec![])
+            .open_session(1, 0, JobId::new(1, 2), PlacementEpoch(1), vec![])
             .unwrap();
         let VolumeResponse::Attr { attr } = svc
             .execute(VolumeRequestEnvelope {
@@ -6082,5 +6553,58 @@ mod tests {
             "expected recall_heap compaction to prune released entries, got {}",
             guard.recall_heap.len()
         );
+    }
+
+    #[test]
+    fn rename_noop_same_inode_destination_returns_attr() {
+        let mut vol = VolumeState::new(VolumeConfig::default(), 1_000, CowVolumeTree::default());
+        let cfg = VolumeServiceConfig::default();
+        let job = JobId::new(1, 1);
+
+        let created = match apply_volume_mutation(
+            &mut vol,
+            &cfg,
+            job,
+            1_000,
+            &VolumeRequest::Create {
+                parent: ROOT_INODE,
+                name: "orig".into(),
+                mode: 0o644,
+                uid: 0,
+                gid: 0,
+                exclusive: true,
+            },
+        )
+        .unwrap()
+        {
+            VolumeResponse::Attr { attr } => attr,
+            other => panic!("expected Attr, got {other:?}"),
+        };
+
+        // Inject a second directory entry pointing to the same inode to exercise the
+        // `dst_existing == Some(src_ino)` no-op path directly.
+        vol.inodes
+            .get_mut(&ROOT_INODE)
+            .unwrap()
+            .entries
+            .insert("alias".into(), created.inode);
+
+        let resp = apply_volume_mutation(
+            &mut vol,
+            &cfg,
+            job,
+            2_000,
+            &VolumeRequest::Rename {
+                old_parent: ROOT_INODE,
+                old_name: "orig".into(),
+                new_parent: ROOT_INODE,
+                new_name: "alias".into(),
+            },
+        )
+        .unwrap();
+        match resp {
+            VolumeResponse::Attr { attr } => assert_eq!(attr, created),
+            other => panic!("expected Attr on same-inode no-op rename, got {other:?}"),
+        }
     }
 }

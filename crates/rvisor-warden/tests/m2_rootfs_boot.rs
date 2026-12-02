@@ -293,7 +293,7 @@ fn rootfs_missing_executable_fails_cleanly() {
         warden(&["--rootfs", tmp.0.to_str().unwrap(), "--run", "/bin/absent"]),
         b"",
     );
-    assert_eq!(status.code(), Some(1), "stdout:\n{out}\nstderr:\n{err}");
+    assert_eq!(status.code(), Some(125), "stdout:\n{out}\nstderr:\n{err}");
     assert!(err.contains("/bin/absent"), "{err}");
 }
 
@@ -472,6 +472,7 @@ impl ControlWarden {
                 argv,
                 env: vec![],
                 tty: false,
+                options: Default::default(),
             })
             .unwrap();
 

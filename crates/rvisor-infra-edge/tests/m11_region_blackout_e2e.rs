@@ -58,9 +58,10 @@ use rvisor_protocol::{JobId, PlacementEpoch, RequestId};
 use rvisor_ring::NicFrameMeta as RingNicMeta;
 use rvisor_worker_switch::{
     AliasDirectory, EgressBlock as SwitchEgressBlock, EgressPolicy, InMemoryAliasDirectory,
-    InMemoryLocationDirectory, IpCidr, LocationEntry, LocationLookup, ManualClock, MonotonicClock,
-    NicFrame, NicFrameFlags, NicPort, RateLimits, SandboxRegistration, SharedMemNicPort, Switch,
-    SwitchConfig, UdpTunnelTransport, UpstreamResolver, WardenShmNicHandle,
+    InMemoryLocationDirectory, IpCidr, LocationEntry, LocationLookup, ManualClock, MeshSet,
+    MonotonicClock, NicFrame, NicFrameFlags, NicPort, RateLimits, SandboxRegistration,
+    SharedMemNicPort, Switch, SwitchConfig, UdpTunnelTransport, UpstreamResolver,
+    WardenShmNicHandle,
 };
 
 const LINUX_EAGAIN: i32 = 11;
@@ -1014,7 +1015,10 @@ fn m11_rescheduled_spot_job_cuts_over_to_healthy_region_and_drains_blackout_ip_p
         worker_addr: sw_b.local_tunnel_addr(),
         region_id: region_b,
         epoch: PlacementEpoch(2),
+        tenant_id,
+        environment_id: 0,
         network_id,
+        mesh_ids: MeshSet::EMPTY,
     });
     assert!(edge_b.update_location_cache(new_loc_b.clone()));
 

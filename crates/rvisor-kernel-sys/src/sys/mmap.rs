@@ -6,6 +6,8 @@
 //! (devices) answer through `FileOps::mmap` with a host descriptor the platform maps
 //! `MAP_SHARED` at the guest address.
 
+use std::sync::Arc;
+
 use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_abi::mm::{
     MAP_ANONYMOUS, MAP_FIXED, MAP_FIXED_NOREPLACE, MAP_PRIVATE, MAP_SHARED, MAP_STACK, PROT_WRITE,
@@ -184,15 +186,21 @@ fn mmap_fd(
         }
         FileKind::REGULAR | FileKind::EXTENT_FILE | FileKind::MEMFD => {}
         FileKind::CHAR_DEV if info.meta.backend_id == CHAR_DEV_ZERO => {
+            let origin = vfs
+                .vma_origin_for_fd(ctx.thread, fd_table, fd, shared, None)
+                .ok()
+                .flatten()
+                .map(Arc::new);
             return ctx
                 .mm
-                .mmap_anonymous_abi(
+                .mmap_anonymous_abi_with_origin(
                     ctx.thread,
                     ctx.address_space,
                     addr,
                     len,
                     prot,
                     flags | MAP_ANONYMOUS,
+                    origin,
                 )
                 .map_err(|e| e.to_errno())
                 .into();
@@ -207,9 +215,14 @@ fn mmap_fd(
                 page_size: ctx.mm.layout().page_size,
             };
             let map = tri!(vfs.mmap_device(ctx.thread, fd_table, fd, &req));
+            let origin = vfs
+                .vma_origin_for_fd(ctx.thread, fd_table, fd, shared, map.path.as_deref())
+                .ok()
+                .flatten()
+                .map(Arc::new);
             return ctx
                 .mm
-                .mmap_device_abi(
+                .mmap_device_abi_with_origin(
                     ctx.thread,
                     ctx.address_space,
                     addr,
@@ -218,6 +231,7 @@ fn mmap_fd(
                     flags,
                     info.flags.is_writable(),
                     map,
+                    origin,
                 )
                 .map_err(|e| e.to_errno())
                 .into();
@@ -228,8 +242,13 @@ fn mmap_fd(
     let Some(fc) = tri!(vfs.file_content_for_fd(ctx.thread, fd_table, fd)) else {
         return Errno::ENODEV.into();
     };
+    let origin = vfs
+        .vma_origin_for_fd(ctx.thread, fd_table, fd, shared, None)
+        .ok()
+        .flatten()
+        .map(Arc::new);
     ctx.mm
-        .mmap_file_abi(
+        .mmap_file_abi_with_origin(
             ctx.thread,
             ctx.address_space,
             addr,
@@ -239,6 +258,7 @@ fn mmap_fd(
             fc,
             offset,
             !shared || info.flags.is_writable(),
+            origin,
         )
         .map_err(|e| e.to_errno())
         .into()
