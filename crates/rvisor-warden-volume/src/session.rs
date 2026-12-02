@@ -390,15 +390,19 @@ impl<T: VolumeTransport> VolumeSession<T> {
 
     /// Issue a request using an explicit sequence number (internal helper for idempotent retry).
     ///
+    /// When `seq > 0`, records `(seq, request)` in `pending_unacked` across transient disconnects
+    /// for replay on `reconnect`. When `seq == 0`, sends untracked (still retrying transient
+    /// disconnects within the current epoch, never kept in `pending_unacked` for replay).
+    ///
     /// Returns `(result, dropped_after_disconnect)` where `dropped_after_disconnect` is `true`
-    /// iff `seq` was removed from `pending_unacked` after at least one prior attempt failed with
-    /// a transient disconnect.
+    /// iff `seq` was removed from `pending_unacked` (or an untracked call finished) after at
+    /// least one prior attempt failed with a transient disconnect.
     fn call_with_seq(
         &self,
         seq: u64,
         request: VolumeRequest,
     ) -> (Result<VolumeResponse, VolumeClientError>, bool) {
-        {
+        if seq > 0 {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             st.pending_unacked.insert(seq, request.clone());
         }
@@ -418,14 +422,16 @@ impl<T: VolumeTransport> VolumeSession<T> {
 
             match res {
                 Ok(resp) => {
-                    let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                    st.pending_unacked.remove(&seq);
+                    if seq > 0 {
+                        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                        st.pending_unacked.remove(&seq);
+                    }
                     return (Ok(resp), attempt > 0);
                 }
                 Err(err) if err.is_transient_disconnect() => {
                     if attempt >= self.max_reconnect_retries {
-                        // Leave `(seq, request)` in `pending_unacked` so a subsequent explicit
-                        // `reconnect(new_epoch)` can replay it with the same `seq`.
+                        // When `seq > 0`, leave `(seq, request)` in `pending_unacked` so a
+                        // subsequent explicit `reconnect(new_epoch)` can replay it with the same `seq`.
                         return (Err(err), false);
                     }
                     attempt += 1;
@@ -438,8 +444,10 @@ impl<T: VolumeTransport> VolumeSession<T> {
                     }
                 }
                 Err(err) => {
-                    let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                    st.pending_unacked.remove(&seq);
+                    if seq > 0 {
+                        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                        st.pending_unacked.remove(&seq);
+                    }
                     return (Err(err), attempt > 0);
                 }
             }
@@ -682,11 +690,19 @@ impl<T: VolumeTransport> VolumeSession<T> {
 
     /// Announce a planned pause (e.g. snapshot or live migration freeze) so the volume
     /// service excuses silence until `until_unix_ms`.
+    ///
+    /// Sent untracked (`seq = 0`, active `session_id`) so it is never kept in `pending_unacked`
+    /// for replay after a newer-epoch `reconnect` ends the pause.
     pub fn announce_pause(&self, until_unix_ms: u64) -> Result<(), VolumeClientError> {
-        let resp = self.call(VolumeRequest::AnnouncePause {
-            job_id: self.job_id,
-            until_unix_ms,
-        })?;
+        let resp = self
+            .call_with_seq(
+                0,
+                VolumeRequest::AnnouncePause {
+                    job_id: self.job_id,
+                    until_unix_ms,
+                },
+            )
+            .0?;
         match resp {
             VolumeResponse::Unit => Ok(()),
             _ => Err(VolumeClientError::UnexpectedResponse("Unit")),

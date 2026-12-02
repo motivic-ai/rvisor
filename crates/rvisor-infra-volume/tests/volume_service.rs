@@ -4994,3 +4994,455 @@ fn resumed_paused_job_gets_one_recall_interval_from_resume() {
         "dir lease recall must expire at resume + recall_silence_ms"
     );
 }
+
+struct DropAfterApplyServiceTransport {
+    svc: Arc<VolumeService>,
+    state: std::sync::Mutex<DropAfterApplyState>,
+}
+
+struct DropAfterApplyState {
+    drop_after_apply_pause: usize,
+    sent: Vec<rvisor_warden_volume::VolumeRequestEnvelope>,
+}
+
+impl DropAfterApplyServiceTransport {
+    fn new(svc: Arc<VolumeService>) -> Self {
+        Self {
+            svc,
+            state: std::sync::Mutex::new(DropAfterApplyState {
+                drop_after_apply_pause: 0,
+                sent: Vec::new(),
+            }),
+        }
+    }
+
+    fn set_drop_after_apply_pause(&self, n: usize) {
+        self.state.lock().unwrap().drop_after_apply_pause = n;
+    }
+
+    fn sent_len(&self) -> usize {
+        self.state.lock().unwrap().sent.len()
+    }
+
+    fn sent_since(&self, start: usize) -> Vec<rvisor_warden_volume::VolumeRequestEnvelope> {
+        self.state.lock().unwrap().sent[start..].to_vec()
+    }
+}
+
+impl rvisor_warden_volume::VolumeTransport for DropAfterApplyServiceTransport {
+    fn send_request(
+        &self,
+        envelope: rvisor_warden_volume::VolumeRequestEnvelope,
+    ) -> Result<rvisor_warden_volume::VolumeResponse, rvisor_warden_volume::VolumeClientError> {
+        let is_pause = matches!(
+            envelope.request,
+            rvisor_warden_volume::VolumeRequest::AnnouncePause { .. }
+        );
+        self.state.lock().unwrap().sent.push(envelope.clone());
+
+        let frame = rvisor_warden_volume::VolumeMessage::Request(envelope)
+            .encode_frame(1)
+            .unwrap();
+        let (_, srv_msg) = VolumeMessage::decode_frame(&frame).unwrap();
+        let srv_env = match srv_msg {
+            VolumeMessage::Request(env) => env,
+            other => panic!("expected Request, got {other:?}"),
+        };
+        let srv_res = self
+            .svc
+            .execute(srv_env)
+            .map_err(|e| WireVolumeError::from(&e));
+
+        if is_pause {
+            let mut st = self.state.lock().unwrap();
+            if st.drop_after_apply_pause > 0 {
+                st.drop_after_apply_pause -= 1;
+                return Err(rvisor_warden_volume::VolumeClientError::Disconnected(
+                    "injected lost AnnouncePause reply after service apply".into(),
+                ));
+            }
+        }
+
+        let resp_frame = VolumeMessage::Response(srv_res).encode_frame(1).unwrap();
+        let (_, cli_msg) = rvisor_warden_volume::VolumeMessage::decode_frame(&resp_frame).unwrap();
+        match cli_msg {
+            rvisor_warden_volume::VolumeMessage::Response(Ok(resp)) => Ok(resp),
+            rvisor_warden_volume::VolumeMessage::Response(Err(err)) => Err(
+                rvisor_warden_volume::VolumeClientError::from_wire_error(err),
+            ),
+            other => panic!("expected Response, got {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn announce_pause_lost_reply_not_replayed_on_newer_epoch_reconnect() {
+    use rvisor_infra_volume::Clock;
+
+    let dir = TempDir::new("announce-pause-no-replay");
+    let clock = Arc::new(ManualClock::new(10_000));
+    let cfg = VolumeServiceConfig::default();
+    let silence_ms = cfg.recall_silence_ms;
+    let (_store, _log, svc) = make_service(&dir, clock.clone(), None, cfg);
+
+    let vol_id = 401;
+    svc.create_volume(vol_id, VolumeConfig::default()).unwrap();
+
+    let job_a = job(1);
+    let job_b = job(2);
+    let transport = Arc::new(DropAfterApplyServiceTransport::new(svc.clone()));
+
+    let (session, revoked) = rvisor_warden_volume::VolumeSession::open_with_retries(
+        vol_id,
+        job_a,
+        PlacementEpoch(1),
+        vec![],
+        Arc::clone(&transport),
+        1,
+    )
+    .unwrap();
+    assert!(revoked.is_empty());
+
+    let (sess_b, _, _) = svc
+        .open_session(vol_id, 0, job_b, PlacementEpoch(1), vec![])
+        .unwrap();
+
+    // Job A creates a file and acquires an Exclusive lease; Job B triggers a recall.
+    let f1 = match session
+        .call(rvisor_warden_volume::VolumeRequest::Create {
+            parent: ROOT_INODE,
+            name: "pause_no_replay.bin".into(),
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            exclusive: false,
+        })
+        .unwrap()
+    {
+        rvisor_warden_volume::VolumeResponse::Attr { attr } => attr.inode,
+        other => panic!("expected Attr, got {other:?}"),
+    };
+    let lease_epoch = match session
+        .call(rvisor_warden_volume::VolumeRequest::AcquireLease {
+            inode: f1,
+            mode: rvisor_warden_volume::LeaseMode::Exclusive,
+        })
+        .unwrap()
+    {
+        rvisor_warden_volume::VolumeResponse::LeaseGranted { epoch, .. } => epoch,
+        other => panic!("expected LeaseGranted, got {other:?}"),
+    };
+    session.track_file_lease(f1, rvisor_warden_volume::LeaseMode::Exclusive, lease_epoch);
+
+    assert!(matches!(
+        call(
+            &svc,
+            sess_b,
+            1,
+            VolumeRequest::AcquireLease {
+                inode: f1,
+                mode: LeaseMode::Exclusive,
+            },
+        )
+        .unwrap(),
+        VolumeResponse::LeasePendingRecall { holder_job_id } if holder_job_id == job_a
+    ));
+
+    // AnnouncePause(T) is applied at epoch 1, but replies are lost until retries are exhausted.
+    let t_pause = clock.now_unix_ms() + silence_ms + 60_000;
+    transport.set_drop_after_apply_pause(2);
+    let err = session.announce_pause(t_pause).unwrap_err();
+    assert!(
+        err.is_transient_disconnect(),
+        "expected transient disconnect, got {err:?}"
+    );
+    assert_eq!(
+        svc.pause_entry(job_a),
+        Some((t_pause, PlacementEpoch(1))),
+        "service must have applied the epoch-1 pause before the reply was lost"
+    );
+    assert!(
+        session.pending_unacked_seqs().is_empty(),
+        "failed announce_pause must not stay in pending_unacked"
+    );
+
+    // While still paused at epoch 1, silence is excused past normal recall_silence_ms.
+    clock.advance_ms(silence_ms + 5_000);
+    assert_eq!(svc.tick_timeouts().unwrap(), 0);
+
+    // Reconnect at epoch 2 opens a new session (ending the pause) and must NOT replay AnnouncePause.
+    let sent_before_reconnect = transport.sent_len();
+    let outcome = session.reconnect(PlacementEpoch(2)).unwrap();
+    assert!(
+        outcome.replayed.is_empty(),
+        "reconnect(E+1) must not replay AnnouncePause: {:?}",
+        outcome.replayed
+    );
+    let sent_after = transport.sent_since(sent_before_reconnect);
+    assert!(
+        !sent_after.iter().any(|env| matches!(
+            env.request,
+            rvisor_warden_volume::VolumeRequest::AnnouncePause { .. }
+        )),
+        "no AnnouncePause may be sent on the new session after reconnect: {sent_after:?}"
+    );
+    assert_eq!(
+        svc.pause_entry(job_a),
+        None,
+        "service must have no pause for job_a after reconnect(E+1)"
+    );
+
+    // The recalled lease now expires at resume + recall_silence_ms, not at t_pause.
+    assert_eq!(svc.tick_timeouts().unwrap(), 0);
+    clock.advance_ms(silence_ms - 1);
+    assert_eq!(svc.tick_timeouts().unwrap(), 0);
+    clock.advance_ms(1);
+    assert_eq!(
+        svc.tick_timeouts().unwrap(),
+        1,
+        "recalled lease must expire at resume + recall_silence_ms once pause is cleared"
+    );
+}
+
+#[test]
+fn announce_pause_lowering_deadline_reschedules_pending_recalls() {
+    use rvisor_infra_volume::Clock;
+
+    let dir = TempDir::new("announce-pause-lower-deadline");
+    let clock = Arc::new(ManualClock::new(10_000));
+    let cfg = VolumeServiceConfig::default();
+    let silence_ms = cfg.recall_silence_ms;
+    let (_store, _log, svc) = make_service(&dir, clock.clone(), None, cfg);
+
+    let vol1 = 501;
+    let vol2 = 502;
+    svc.create_volume(vol1, VolumeConfig::default()).unwrap();
+    svc.create_volume(vol2, VolumeConfig::default()).unwrap();
+
+    let job_a = job(1);
+    let job_b = job(2);
+
+    // Multi-volume resume transition: vol1 moves to epoch 2 while vol2 still has an active
+    // session at epoch 1.
+    let (_sess_a_v1_e1, _, _) = svc
+        .open_session(vol1, 0, job_a, PlacementEpoch(1), vec![])
+        .unwrap();
+    let (sess_a_v2_e1, _, _) = svc
+        .open_session(vol2, 0, job_a, PlacementEpoch(1), vec![])
+        .unwrap();
+    let (sess_a_v1_e2, _, _) = svc
+        .open_session(vol1, 0, job_a, PlacementEpoch(2), vec![])
+        .unwrap();
+    let (sess_b_v1, _, _) = svc
+        .open_session(vol1, 0, job_b, PlacementEpoch(1), vec![])
+        .unwrap();
+
+    // Job A acquires both a file lease and a directory lease on vol1.
+    let f1 = match call(
+        &svc,
+        sess_a_v1_e2,
+        1,
+        VolumeRequest::Create {
+            parent: ROOT_INODE,
+            name: "lowered_pause.bin".into(),
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            exclusive: false,
+        },
+    )
+    .unwrap()
+    {
+        VolumeResponse::Attr { attr } => attr.inode,
+        other => panic!("expected Attr, got {other:?}"),
+    };
+    let d1 = match call(
+        &svc,
+        sess_a_v1_e2,
+        2,
+        VolumeRequest::Mkdir {
+            parent: ROOT_INODE,
+            name: "lowered_pause_dir".into(),
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+        },
+    )
+    .unwrap()
+    {
+        VolumeResponse::Attr { attr } => attr.inode,
+        other => panic!("expected Attr, got {other:?}"),
+    };
+    assert!(matches!(
+        call(
+            &svc,
+            sess_a_v1_e2,
+            3,
+            VolumeRequest::AcquireLease {
+                inode: f1,
+                mode: LeaseMode::Exclusive,
+            },
+        )
+        .unwrap(),
+        VolumeResponse::LeaseGranted { .. }
+    ));
+    assert!(matches!(
+        call(
+            &svc,
+            sess_a_v1_e2,
+            4,
+            VolumeRequest::AcquireDirLease {
+                dir_inode: d1,
+                reserved_ino_count: 8,
+            },
+        )
+        .unwrap(),
+        VolumeResponse::DirLeaseGranted { .. }
+    ));
+
+    // Epoch-1 session on vol2 announces a long pause T_long, then Job B triggers recalls on
+    // vol1 so both recall expiries enter recall_heap at T_long.
+    let t0 = clock.now_unix_ms();
+    let t_long = t0 + silence_ms + 60_000;
+    let t_short = t0 + silence_ms + 5_000;
+
+    call(
+        &svc,
+        sess_a_v2_e1,
+        0,
+        VolumeRequest::AnnouncePause {
+            job_id: job_a,
+            until_unix_ms: t_long,
+        },
+    )
+    .unwrap();
+    assert_eq!(svc.pause_entry(job_a), Some((t_long, PlacementEpoch(1))));
+
+    assert!(matches!(
+        call(
+            &svc,
+            sess_b_v1,
+            1,
+            VolumeRequest::AcquireLease {
+                inode: f1,
+                mode: LeaseMode::Exclusive,
+            },
+        )
+        .unwrap(),
+        VolumeResponse::LeasePendingRecall { holder_job_id } if holder_job_id == job_a
+    ));
+    assert!(matches!(
+        call(
+            &svc,
+            sess_b_v1,
+            2,
+            VolumeRequest::AcquireDirLease {
+                dir_inode: d1,
+                reserved_ino_count: 8,
+            },
+        )
+        .unwrap(),
+        VolumeResponse::DirLeasePendingRecall { holder_job_id } if holder_job_id == job_a
+    ));
+
+    // Past the base silence deadline, T_long excuses both recalls.
+    clock.advance_ms(silence_ms + 1_000);
+    assert_eq!(svc.tick_timeouts().unwrap(), 0);
+
+    // Epoch-2 session on vol1 announces a shorter pause T_short < T_long.
+    call(
+        &svc,
+        sess_a_v1_e2,
+        0,
+        VolumeRequest::AnnouncePause {
+            job_id: job_a,
+            until_unix_ms: t_short,
+        },
+    )
+    .unwrap();
+    assert_eq!(svc.pause_entry(job_a), Some((t_short, PlacementEpoch(2))));
+
+    // An older-epoch announcement (epoch 1 < epoch 2) is ignored.
+    call(
+        &svc,
+        sess_a_v2_e1,
+        0,
+        VolumeRequest::AnnouncePause {
+            job_id: job_a,
+            until_unix_ms: t_long + 10_000,
+        },
+    )
+    .unwrap();
+    assert_eq!(svc.pause_entry(job_a), Some((t_short, PlacementEpoch(2))));
+
+    // Both recalls must now expire at T_short (not wait until T_long).
+    let to_before_short = (t_short - 1) - clock.now_unix_ms();
+    clock.advance_ms(to_before_short);
+    assert_eq!(svc.tick_timeouts().unwrap(), 0);
+
+    clock.advance_ms(1);
+    assert_eq!(clock.now_unix_ms(), t_short);
+    assert_eq!(
+        svc.tick_timeouts().unwrap(),
+        2,
+        "lowering pause via newer-epoch AnnouncePause must reschedule pending file and dir recalls to T_short"
+    );
+
+    // Raising a pause at the same epoch keeps the later deadline without premature revocation.
+    assert!(matches!(
+        call(
+            &svc,
+            sess_a_v1_e2,
+            5,
+            VolumeRequest::AcquireLease {
+                inode: f1,
+                mode: LeaseMode::Exclusive,
+            },
+        )
+        .unwrap(),
+        VolumeResponse::LeaseGranted { .. }
+    ));
+    let t_base = clock.now_unix_ms();
+    let t_mid = t_base + silence_ms + 5_000;
+    let t_far = t_base + silence_ms + 20_000;
+    call(
+        &svc,
+        sess_a_v1_e2,
+        0,
+        VolumeRequest::AnnouncePause {
+            job_id: job_a,
+            until_unix_ms: t_mid,
+        },
+    )
+    .unwrap();
+    assert!(matches!(
+        call(
+            &svc,
+            sess_b_v1,
+            3,
+            VolumeRequest::AcquireLease {
+                inode: f1,
+                mode: LeaseMode::Exclusive,
+            },
+        )
+        .unwrap(),
+        VolumeResponse::LeasePendingRecall { holder_job_id } if holder_job_id == job_a
+    ));
+    call(
+        &svc,
+        sess_a_v1_e2,
+        0,
+        VolumeRequest::AnnouncePause {
+            job_id: job_a,
+            until_unix_ms: t_far,
+        },
+    )
+    .unwrap();
+    assert_eq!(svc.pause_entry(job_a), Some((t_far, PlacementEpoch(2))));
+    clock.advance_ms(t_mid - clock.now_unix_ms());
+    assert_eq!(svc.tick_timeouts().unwrap(), 0);
+    clock.advance_ms((t_far - 1) - clock.now_unix_ms());
+    assert_eq!(svc.tick_timeouts().unwrap(), 0);
+    clock.advance_ms(1);
+    assert_eq!(svc.tick_timeouts().unwrap(), 1);
+}

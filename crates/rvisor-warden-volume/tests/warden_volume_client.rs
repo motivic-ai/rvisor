@@ -11124,3 +11124,83 @@ fn sync_mount_handles_transport_pushed_recall_without_polling() {
     mount_b.close(hb).unwrap();
     mount_a.close(h).unwrap();
 }
+
+#[test]
+fn announce_pause_not_replayed_after_lost_reply_and_reconnect() {
+    let srv = MockVolumeServer::new(335);
+    let job_a = JobId::new(0, 1);
+    let (session, revoked) = VolumeSession::open_with_retries(
+        335,
+        job_a,
+        PlacementEpoch(1),
+        vec![],
+        Arc::clone(&srv),
+        0,
+    )
+    .unwrap();
+    assert!(revoked.is_empty());
+    let t_pause = 9_999_999_999u64;
+
+    // Attempt 0 applies AnnouncePause at epoch 1 and loses its reply, exhausting retries (0).
+    srv.set_disconnect_after_apply(1);
+    let err = session.announce_pause(t_pause).unwrap_err();
+    assert!(
+        err.is_transient_disconnect(),
+        "expected transient disconnect, got {err:?}"
+    );
+    assert_eq!(session.info().placement_epoch, PlacementEpoch(1));
+    assert!(
+        session.pending_unacked_seqs().is_empty(),
+        "failed announce_pause must not leave an entry in pending_unacked"
+    );
+
+    let pause_rpcs: Vec<_> = srv
+        .rpc_log()
+        .into_iter()
+        .filter(|r| matches!(r.request, VolumeRequest::AnnouncePause { .. }))
+        .collect();
+    assert_eq!(pause_rpcs.len(), 1);
+    assert!(
+        pause_rpcs.iter().all(|r| r.seq == 0),
+        "untracked AnnouncePause must use seq=0: {pause_rpcs:?}"
+    );
+
+    // Explicit reconnect at a newer epoch must NOT replay the prior-epoch AnnouncePause.
+    let log_start = srv.rpc_log().len();
+    let outcome = session.reconnect(PlacementEpoch(2)).unwrap();
+    assert!(
+        outcome.replayed.is_empty(),
+        "reconnect(E+1) must not replay prior-epoch AnnouncePause: {:?}",
+        outcome.replayed
+    );
+    let sent_on_new_session = &srv.rpc_log()[log_start..];
+    assert!(
+        !sent_on_new_session
+            .iter()
+            .any(|r| matches!(r.request, VolumeRequest::AnnouncePause { .. })),
+        "no AnnouncePause may be sent on the new session after reconnect: {sent_on_new_session:?}"
+    );
+
+    // A transient disconnect within the same epoch still auto-retries and succeeds when
+    // max_reconnect_retries > 0.
+    let job_b = JobId::new(0, 2);
+    let (retry_session, _) = VolumeSession::open_with_retries(
+        335,
+        job_b,
+        PlacementEpoch(1),
+        vec![],
+        Arc::clone(&srv),
+        1,
+    )
+    .unwrap();
+    let sid_b1 = retry_session.info().session_id;
+    srv.set_disconnect_after_apply(1);
+    retry_session.announce_pause(t_pause + 1_000).unwrap();
+    assert_ne!(
+        retry_session.info().session_id,
+        sid_b1,
+        "transient disconnect during announce_pause must reopen and retry within the same epoch"
+    );
+    assert_eq!(retry_session.info().placement_epoch, PlacementEpoch(1));
+    assert!(retry_session.pending_unacked_seqs().is_empty());
+}

@@ -356,6 +356,60 @@ impl ServiceState {
         }
     }
 
+    /// Reschedule every pending file and directory recall held by `job_id` across all
+    /// volumes at its current [`effective_recall_deadline`]. When `min_silence_deadline_ms`
+    /// is `Some(floor)`, each recall's `silence_deadline_ms` is raised to at least `floor`
+    /// before computing the effective deadline.
+    fn reschedule_job_recalls(&mut self, job_id: JobId, min_silence_deadline_ms: Option<u64>) {
+        let pauses = &self.pauses;
+        let leader_grace_until_ms = self.leader_grace_until_ms;
+        let mut rescheduled = Vec::new();
+        for (&vid, v) in &mut self.volumes {
+            for (&inode, holders) in &mut v.file_leases {
+                if let Some(lease) = holders.get_mut(&job_id)
+                    && let Some(recall) = &mut lease.recall
+                {
+                    if let Some(floor) = min_silence_deadline_ms {
+                        recall.silence_deadline_ms = recall.silence_deadline_ms.max(floor);
+                    }
+                    let eff_deadline =
+                        effective_recall_deadline(recall, job_id, pauses, leader_grace_until_ms);
+                    rescheduled.push((
+                        eff_deadline,
+                        vid,
+                        RecallExpiryTarget::File {
+                            inode,
+                            job_id,
+                            epoch: lease.epoch,
+                        },
+                    ));
+                }
+            }
+            for (&dir_inode, dl) in &mut v.dir_leases {
+                if dl.job_id == job_id
+                    && let Some(recall) = &mut dl.recall
+                {
+                    if let Some(floor) = min_silence_deadline_ms {
+                        recall.silence_deadline_ms = recall.silence_deadline_ms.max(floor);
+                    }
+                    let eff_deadline =
+                        effective_recall_deadline(recall, job_id, pauses, leader_grace_until_ms);
+                    rescheduled.push((
+                        eff_deadline,
+                        vid,
+                        RecallExpiryTarget::Dir {
+                            dir_inode,
+                            epoch: dl.epoch,
+                        },
+                    ));
+                }
+            }
+        }
+        for (deadline, vid, target) in rescheduled {
+            self.schedule_recall_expiry(deadline, vid, target);
+        }
+    }
+
     fn compact_recall_heap(&mut self) {
         let volumes = &self.volumes;
         self.recall_heap.retain(|Reverse(entry)| {
@@ -3483,59 +3537,7 @@ fn apply_log_command(
             {
                 state.pauses.remove(&job_id);
                 let resumed_deadline = now_unix_ms.saturating_add(config.recall_silence_ms);
-                let pauses = &state.pauses;
-                let leader_grace_until_ms = state.leader_grace_until_ms;
-                let mut rescheduled = Vec::new();
-                for (&vid, v) in &mut state.volumes {
-                    for (&inode, holders) in &mut v.file_leases {
-                        if let Some(lease) = holders.get_mut(&job_id)
-                            && let Some(recall) = &mut lease.recall
-                        {
-                            recall.silence_deadline_ms =
-                                recall.silence_deadline_ms.max(resumed_deadline);
-                            let eff_deadline = effective_recall_deadline(
-                                recall,
-                                job_id,
-                                pauses,
-                                leader_grace_until_ms,
-                            );
-                            rescheduled.push((
-                                eff_deadline,
-                                vid,
-                                RecallExpiryTarget::File {
-                                    inode,
-                                    job_id,
-                                    epoch: lease.epoch,
-                                },
-                            ));
-                        }
-                    }
-                    for (&dir_inode, dl) in &mut v.dir_leases {
-                        if dl.job_id == job_id
-                            && let Some(recall) = &mut dl.recall
-                        {
-                            recall.silence_deadline_ms =
-                                recall.silence_deadline_ms.max(resumed_deadline);
-                            let eff_deadline = effective_recall_deadline(
-                                recall,
-                                job_id,
-                                pauses,
-                                leader_grace_until_ms,
-                            );
-                            rescheduled.push((
-                                eff_deadline,
-                                vid,
-                                RecallExpiryTarget::Dir {
-                                    dir_inode,
-                                    epoch: dl.epoch,
-                                },
-                            ));
-                        }
-                    }
-                }
-                for (deadline, vid, target) in rescheduled {
-                    state.schedule_recall_expiry(deadline, vid, target);
-                }
+                state.reschedule_job_recalls(job_id, Some(resumed_deadline));
             }
 
             Ok(VolumeResponse::SessionOpened {
@@ -3593,8 +3595,10 @@ fn apply_log_command(
             until_unix_ms,
             announced_epoch,
         } => {
+            let mut pause_lowered = false;
             match state.pauses.get_mut(&job_id) {
                 Some(existing) if announced_epoch > existing.announced_epoch => {
+                    pause_lowered = until_unix_ms < existing.until_unix_ms;
                     *existing = PauseState {
                         until_unix_ms,
                         announced_epoch,
@@ -3615,6 +3619,9 @@ fn apply_log_command(
                         },
                     );
                 }
+            }
+            if pause_lowered {
+                state.reschedule_job_recalls(job_id, None);
             }
             Ok(VolumeResponse::Unit)
         }
