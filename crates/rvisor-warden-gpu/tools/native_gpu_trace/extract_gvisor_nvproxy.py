@@ -175,7 +175,7 @@ def parse_caps(expr: str, path: Path, text: str, offset: int) -> str:
 
 
 def clean_handler(expr: str) -> str:
-    return expr.strip().replace("nvgpu.", "")
+    return " ".join(expr.split()).replace("nvgpu.", "")
 
 
 def skip_go_literal(text: str, pos: int, end: int) -> int:
@@ -775,6 +775,32 @@ def run_self_test() -> int:
             4,
             "unattributable switch case",
         )
+
+        # 6. Multi-line handler expression collapses whitespace so it cannot split a TSV row.
+        ml_ver = nvproxy / "multiline_handler.go"
+        ml_ver.write_text(
+            "package nvproxy\n"
+            "func init() {\n"
+            "\tabisOnce.Do(func() {\n"
+            "\t\tv535 := addUnsupportedDriverABI(535, 1, 0, func() *driverABI {\n"
+            "\t\t\treturn &driverABI{}\n"
+            "\t\t})\n"
+            "\t\t_ = addUnsupportedDriverABI(580, 1, 0, func() *driverABI {\n"
+            "\t\t\tabi := v535()\n"
+            "\t\t\tabi.controlCmd[nvgpu.CMD_A] = ctrlHandler(\n"
+            "\t\t\t\trmControlWithType[\n"
+            "\t\t\t\t\tnvgpu.CMD_A,\n"
+            "\t\t\t\t],\n"
+            "\t\t\t\tcompUtil,\n"
+            "\t\t\t)\n"
+            "\t\t\treturn abi\n"
+            "\t\t})\n"
+            "\t})\n"
+            "}\n"
+        )
+        ml_vars, ml_vers = parse_version_go(ml_ver)
+        ml_abi = resolve_driver_abi("580.01.00", ml_vars, ml_vers)
+        assert ml_abi["controlCmd"]["CMD_A"] == ("rmControlWithType[ CMD_A, ]", "compute|utility"), ml_abi["controlCmd"]
 
     print("extract_gvisor_nvproxy.py --self-test: PASS")
     return 0
