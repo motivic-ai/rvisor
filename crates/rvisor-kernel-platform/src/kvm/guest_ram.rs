@@ -1,7 +1,7 @@
 //! Owned host mapping of one guest RAM backing region.
 
 use core::sync::atomic::{AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering};
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, BorrowedFd};
 use std::sync::Arc;
 
 use rvisor_kernel_core::{PlatformError, RegionId};
@@ -9,13 +9,15 @@ use rvisor_kernel_core::{PlatformError, RegionId};
 use crate::host::BackingRegistry;
 
 use super::sys::{
-    MAP_FAILED, MAP_SHARED, PROT_READ, PROT_WRITE, errno_to_platform_error, last_errno, mmap,
-    unmap_ram,
+    EEXIST, MADV_POPULATE_READ, MAP_ANONYMOUS, MAP_FAILED, MAP_FIXED, MAP_FIXED_NOREPLACE,
+    MAP_PRIVATE, MAP_SHARED, PROT_READ, PROT_WRITE, alloc_anon_ram, errno_to_platform_error,
+    last_errno, mmap, unmap_ram,
 };
 
 pub(super) struct RamMapping {
     base: *mut u8,
     len: usize,
+    reserved: bool,
     written: Box<[AtomicU64]>,
 }
 
@@ -52,17 +54,26 @@ impl Drop for RamMapping {
     }
 }
 
-// SAFETY: `base` points to a `MAP_SHARED` mapping of `len` bytes that stays
-// mapped for the lifetime of `Arc<RamMapping>`; it has no thread-local state.
-// See `GuestRam` for the concurrent-access invariant.
+// SAFETY: `base` points to a readable and writable mapping (`MAP_SHARED` memfd
+// or `MAP_PRIVATE` reservation with optional `MAP_PRIVATE | MAP_FIXED` file
+// pieces) of `len` bytes that stays mapped for the lifetime of
+// `Arc<RamMapping>`; it has no thread-local state. See `GuestRam` for the
+// concurrent-access invariant.
 unsafe impl Send for RamMapping {}
-// SAFETY: `base` points to a `MAP_SHARED` mapping of `len` bytes that stays
-// mapped for the lifetime of `Arc<RamMapping>`, and every accessor checks
-// bounds and alignment and forms only atomic references into guest memory,
-// never `&u8` or `&mut`. See `GuestRam` for the concurrent-access invariant.
+// SAFETY: `base` points to a readable and writable mapping (`MAP_SHARED` memfd
+// or `MAP_PRIVATE` reservation with optional `MAP_PRIVATE | MAP_FIXED` file
+// pieces) of `len` bytes that stays mapped for the lifetime of
+// `Arc<RamMapping>`, and every accessor checks bounds and alignment and forms
+// only atomic references into guest memory, never `&u8` or `&mut`. See
+// `GuestRam` for the concurrent-access invariant.
 unsafe impl Sync for RamMapping {}
 
 /// One region of guest RAM, mapped into this process.
+///
+/// Backed either by a shared memfd ([`GuestRam::map`], `MAP_SHARED`) or by a
+/// private anonymous reservation ([`GuestRam::reserve`], `MAP_PRIVATE |
+/// MAP_ANONYMOUS`) into which page-aligned file ranges may be mapped privately
+/// via [`GuestRam::map_piece`] (`MAP_PRIVATE | MAP_FIXED`).
 ///
 /// [`read`](Self::read)/[`write`](Self::write) (which copy aligned 8-byte words
 /// with 1-byte head and tail accesses, all relaxed) and the aligned 2-, 4-, and
@@ -164,9 +175,191 @@ impl GuestRam {
             mapping: Arc::new(RamMapping {
                 base: ptr.cast::<u8>(),
                 len,
+                reserved: false,
                 written,
             }),
         })
+    }
+
+    /// Reserves `len` bytes of private anonymous zero memory (`MAP_PRIVATE |
+    /// MAP_ANONYMOUS`), readable and writable, page-aligned, and not backed by a
+    /// memfd.
+    ///
+    /// Individual page-aligned ranges may then be backed by private file
+    /// mappings via [`Self::map_piece`]. Uncovered ranges read as zero.
+    pub fn reserve(len: u64) -> Result<Self, PlatformError> {
+        let page_size = crate::sys::host_page_size();
+        let len_usize = usize::try_from(len).map_err(|_| PlatformError::InvalidArgument)?;
+        if len_usize == 0
+            || !len_usize.is_multiple_of(page_size)
+            || isize::try_from(len_usize).is_err()
+        {
+            return Err(PlatformError::InvalidArgument);
+        }
+
+        let base = alloc_anon_ram(len_usize)?;
+        let num_pages = len_usize / page_size;
+        let num_words = num_pages.div_ceil(64);
+        let written: Box<[AtomicU64]> = (0..num_words).map(|_| AtomicU64::new(0)).collect();
+
+        Ok(Self {
+            mapping: Arc::new(RamMapping {
+                base: base as *mut u8,
+                len: len_usize,
+                reserved: true,
+                written,
+            }),
+        })
+    }
+
+    /// Replaces `[offset, offset + len)` of a reserved region with a private
+    /// (`MAP_PRIVATE | MAP_FIXED`) readable and writable mapping of
+    /// `[file_offset, file_offset + len)` in `file`.
+    ///
+    /// Refuses, without mapping anything: a region not built by
+    /// [`Self::reserve`]; a zero `len`; an `offset`, `file_offset`, or `len`
+    /// that is not a multiple of the host page size; a range outside the
+    /// region; a non-regular file; or a file shorter
+    /// than `file_offset + len`. Calling this again for the same range leaves
+    /// the same file contents mapped.
+    ///
+    /// This function is safe for callers without `unsafe`, including
+    /// concurrently with accessors or running vCPUs (the kernel serialises VMA
+    /// replacement under the process address-space lock and invalidates KVM
+    /// mappings via `mmu_notifier`):
+    ///
+    /// - All [`GuestRam`] accessors form only atomic references
+    ///   (`AtomicU8`/`AtomicU16`/`AtomicU32`/`AtomicU64`) inside `[base, base + len)`.
+    /// - If another process or descriptor writes to `file` while mapped, pages
+    ///   not yet copied-on-write here may expose updated bytes across atomic
+    ///   accesses, which is not undefined behaviour under this type's
+    ///   concurrent-access model.
+    /// - If `file` is truncated below `file_offset + len` while mapped, a host
+    ///   access to an uncopied page past EOF delivers `SIGBUS` (ending the
+    ///   process) and a KVM guest access fails with `EFAULT`, neither of which
+    ///   is undefined behaviour.
+    /// - If `mmap(MAP_FIXED)` fails after removing the prior VMA on a kernel
+    ///   that does not roll back VMA teardown, the gap is refilled with private
+    ///   anonymous memory via `MAP_FIXED_NOREPLACE` (or the process aborts) so
+    ///   no unrelated allocation can claim addresses inside this region.
+    ///
+    /// For the guest to observe a stable image, the caller must ensure `file`
+    /// is neither modified nor truncated while this region or any KVM VM
+    /// referencing it remains alive.
+    pub fn map_piece(
+        &self,
+        offset: u64,
+        file: BorrowedFd<'_>,
+        file_offset: u64,
+        len: u64,
+    ) -> Result<(), PlatformError> {
+        if !self.mapping.reserved {
+            return Err(PlatformError::InvalidArgument);
+        }
+        let page_size = crate::sys::host_page_size() as u64;
+        if len == 0
+            || !offset.is_multiple_of(page_size)
+            || !file_offset.is_multiple_of(page_size)
+            || !len.is_multiple_of(page_size)
+        {
+            return Err(PlatformError::InvalidArgument);
+        }
+        let end = offset
+            .checked_add(len)
+            .ok_or(PlatformError::InvalidArgument)?;
+        if end > self.len() {
+            return Err(PlatformError::InvalidArgument);
+        }
+        let off_usize = usize::try_from(offset).map_err(|_| PlatformError::InvalidArgument)?;
+        let len_usize = usize::try_from(len).map_err(|_| PlatformError::InvalidArgument)?;
+        let file_off = i64::try_from(file_offset).map_err(|_| PlatformError::InvalidArgument)?;
+        let file_end = file_offset
+            .checked_add(len)
+            .ok_or(PlatformError::InvalidArgument)?;
+        i64::try_from(file_end).map_err(|_| PlatformError::InvalidArgument)?;
+
+        let os_error = |e: std::io::Error| {
+            e.raw_os_error()
+                .map_or(PlatformError::InvalidArgument, errno_to_platform_error)
+        };
+        let meta = std::fs::File::from(file.try_clone_to_owned().map_err(os_error)?)
+            .metadata()
+            .map_err(os_error)?;
+        if !meta.is_file() || meta.len() < file_end {
+            return Err(PlatformError::InvalidArgument);
+        }
+
+        // SAFETY: `self.mapping.reserved` is true and `off_usize + len_usize <= self.mapping.len`,
+        // so `[addr, addr + len_usize)` lies wholly within our owned reservation; all addresses,
+        // offsets, and lengths are page-aligned, `file` is a readable regular file of at least
+        // `file_offset + len` bytes, and `MAP_PRIVATE | MAP_FIXED` replaces only that subrange.
+        let addr = unsafe { self.mapping.base.add(off_usize) }.cast::<core::ffi::c_void>();
+        let ptr = unsafe {
+            mmap(
+                addr,
+                len_usize,
+                PROT_READ | PROT_WRITE,
+                MAP_PRIVATE | MAP_FIXED,
+                file.as_raw_fd(),
+                file_off,
+            )
+        };
+        if ptr == MAP_FAILED {
+            let err = last_errno();
+            // Refill any gap left if the kernel tore down the old VMA before failing;
+            // `MAP_FIXED_NOREPLACE` fails with `EEXIST` without disturbing a surviving VMA.
+            // SAFETY: `[addr, addr + len_usize)` is within our owned reservation and
+            // `MAP_FIXED_NOREPLACE` never overwrites an existing mapping.
+            let refill = unsafe {
+                mmap(
+                    addr,
+                    len_usize,
+                    PROT_READ | PROT_WRITE,
+                    MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE,
+                    -1,
+                    0,
+                )
+            };
+            if refill == MAP_FAILED && last_errno() != EEXIST {
+                std::process::abort();
+            }
+            return Err(errno_to_platform_error(err));
+        }
+        debug_assert_eq!(ptr, addr);
+        Ok(())
+    }
+
+    /// Populates host page-table entries for `[offset, offset + len)` for read
+    /// access via `madvise(MADV_POPULATE_READ)` without triggering
+    /// copy-on-write on private file mappings.
+    ///
+    /// Refuses an `offset` or `len` that is not a multiple of the host page
+    /// size or a range outside the region. A zero `len` at a valid page-aligned
+    /// offset is a no-op.
+    pub fn populate_read(&self, offset: u64, len: u64) -> Result<(), PlatformError> {
+        let page_size = crate::sys::host_page_size() as u64;
+        if !offset.is_multiple_of(page_size) || !len.is_multiple_of(page_size) {
+            return Err(PlatformError::InvalidArgument);
+        }
+        let end = offset
+            .checked_add(len)
+            .ok_or(PlatformError::InvalidArgument)?;
+        if end > self.len() {
+            return Err(PlatformError::InvalidArgument);
+        }
+        if len == 0 {
+            return Ok(());
+        }
+        let off_usize = usize::try_from(offset).map_err(|_| PlatformError::InvalidArgument)?;
+        let len_usize = usize::try_from(len).map_err(|_| PlatformError::InvalidArgument)?;
+        let addr = (self.mapping.base as usize)
+            .checked_add(off_usize)
+            .ok_or(PlatformError::InvalidArgument)?;
+        // SAFETY: `[addr, addr + len_usize)` lies wholly within `self.mapping`,
+        // which stays mapped for `&self`'s lifetime, and `MADV_POPULATE_READ`
+        // populates host PTEs for reading without mutating memory.
+        unsafe { crate::sys::madvise(addr, len_usize, MADV_POPULATE_READ) }
+            .map_err(errno_to_platform_error)
     }
 
     /// Returns the mapped length in bytes.
@@ -198,7 +391,7 @@ impl GuestRam {
     /// `off + out.len() <= self.mapping.len`.
     #[inline]
     unsafe fn load_bytes(&self, off: usize, out: &mut [u8]) {
-        // SAFETY: `self.mapping.base` points to a `MAP_SHARED` mapping of
+        // SAFETY: `self.mapping.base` points to a readable mapping of
         // `self.mapping.len` bytes kept mapped for the lifetime of
         // `self.mapping`, and the caller keeps `off + out.len()` within it.
         // `AtomicU8` has size and alignment 1, so each byte pointer is in
@@ -216,7 +409,7 @@ impl GuestRam {
     /// `off + data.len() <= self.mapping.len`.
     #[inline]
     unsafe fn store_bytes(&self, off: usize, data: &[u8]) {
-        // SAFETY: `self.mapping.base` points to a writable `MAP_SHARED` mapping
+        // SAFETY: `self.mapping.base` points to a writable mapping
         // of `self.mapping.len` bytes kept mapped for the lifetime of
         // `self.mapping`, and the caller keeps `off + data.len()` within it.
         // `AtomicU8` has size and alignment 1, so each byte pointer is in
@@ -257,8 +450,8 @@ impl GuestRam {
     /// unless `data` is empty.
     #[inline]
     unsafe fn store_words(&self, off: usize, data: &[[u8; 8]]) {
-        // SAFETY: `self.mapping.base` is a writable page-aligned `MAP_SHARED`
-        // mapping kept mapped for the lifetime of `self.mapping`. The caller
+        // SAFETY: `self.mapping.base` is a writable page-aligned mapping
+        // kept mapped for the lifetime of `self.mapping`. The caller
         // keeps every word within `self.mapping.len`, and where a word is
         // stored `off` is a multiple of 8, so
         // `base.add(off).cast::<u64>().add(i)` is in bounds and 8-byte
@@ -399,7 +592,7 @@ impl GuestRam {
     pub fn store_u16(&self, offset: u64, value: u16, order: Ordering) -> Result<(), PlatformError> {
         check_store_ordering(order)?;
         let off = self.checked_aligned_offset(offset, 2)?;
-        // SAFETY: `self.mapping.base` is a writable page-aligned `MAP_SHARED`
+        // SAFETY: `self.mapping.base` is a writable page-aligned
         // mapping kept mapped for the lifetime of `self.mapping`. `off` is a
         // multiple of 2 and `off + 2 <= self.mapping.len`, so
         // `base.add(off).cast::<u16>()` is in bounds and 2-byte aligned,
@@ -437,7 +630,7 @@ impl GuestRam {
     pub fn store_u32(&self, offset: u64, value: u32, order: Ordering) -> Result<(), PlatformError> {
         check_store_ordering(order)?;
         let off = self.checked_aligned_offset(offset, 4)?;
-        // SAFETY: `self.mapping.base` is a writable page-aligned `MAP_SHARED`
+        // SAFETY: `self.mapping.base` is a writable page-aligned
         // mapping kept mapped for the lifetime of `self.mapping`. `off` is a
         // multiple of 4 and `off + 4 <= self.mapping.len`, so
         // `base.add(off).cast::<u32>()` is in bounds and 4-byte aligned,
@@ -475,7 +668,7 @@ impl GuestRam {
     pub fn store_u64(&self, offset: u64, value: u64, order: Ordering) -> Result<(), PlatformError> {
         check_store_ordering(order)?;
         let off = self.checked_aligned_offset(offset, 8)?;
-        // SAFETY: `self.mapping.base` is a writable page-aligned `MAP_SHARED`
+        // SAFETY: `self.mapping.base` is a writable page-aligned
         // mapping kept mapped for the lifetime of `self.mapping`. `off` is a
         // multiple of 8 and `off + 8 <= self.mapping.len`, so
         // `base.add(off).cast::<u64>()` is in bounds and 8-byte aligned,
@@ -988,6 +1181,302 @@ mod tests {
         assert!(drain(&ram).is_empty());
 
         drop(ram);
+        host.release_region(region.id).expect("release_region");
+    }
+
+    struct TempDir(std::path::PathBuf);
+
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            static SEQ: AtomicU64 = AtomicU64::new(0);
+            let id = SEQ.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "rvisor-guest-ram-{tag}-{}-{id}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&path).expect("create temp dir");
+            Self(path)
+        }
+
+        fn path(&self) -> &std::path::Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn write_pattern_file(
+        dir: &TempDir,
+        name: &str,
+        pages: usize,
+    ) -> (std::path::PathBuf, Vec<u8>) {
+        let ps = crate::sys::host_page_size();
+        let mut data = vec![0u8; pages * ps];
+        for p in 0..pages {
+            let fill = 0x30u8.wrapping_add(p as u8);
+            data[p * ps..(p + 1) * ps].fill(fill);
+            data[p * ps..p * ps + 8]
+                .copy_from_slice(&(0x1122_3344_5566_7700u64 + p as u64).to_le_bytes());
+        }
+        let path = dir.path().join(name);
+        std::fs::write(&path, &data).expect("write pattern file");
+        (path, data)
+    }
+
+    #[test]
+    fn reserve_map_piece_reads_isolates_siblings_and_leaves_uncovered_zero() {
+        use std::os::fd::AsFd;
+
+        let ps = crate::sys::host_page_size() as u64;
+        let tmp = TempDir::new("map-piece-iso");
+        let (path, original) = write_pattern_file(&tmp, "img.bin", 4);
+        let file = std::fs::File::open(&path).expect("open image");
+
+        let ram_a = GuestRam::reserve(6 * ps).expect("reserve a");
+        let ram_b = GuestRam::reserve(6 * ps).expect("reserve b");
+
+        // Map file pages 1..3 (2 pages) into region pages 2..4.
+        ram_a
+            .map_piece(2 * ps, file.as_fd(), ps, 2 * ps)
+            .expect("map_piece a");
+        ram_b
+            .map_piece(2 * ps, file.as_fd(), ps, 2 * ps)
+            .expect("map_piece b");
+
+        // Uncovered prefix (pages 0..2) and suffix (pages 4..6) read as zero.
+        let mut zeros = vec![0xffu8; (2 * ps) as usize];
+        ram_a.read(0, &mut zeros).expect("read prefix");
+        assert!(zeros.iter().all(|&b| b == 0));
+        ram_a.read(4 * ps, &mut zeros).expect("read suffix");
+        assert!(zeros.iter().all(|&b| b == 0));
+
+        // Mapped piece reads back through byte and wide atomic accessors.
+        let mut mapped = vec![0u8; (2 * ps) as usize];
+        ram_a.read(2 * ps, &mut mapped).expect("read mapped a");
+        assert_eq!(mapped.as_slice(), &original[ps as usize..(3 * ps) as usize]);
+        assert_eq!(
+            ram_a.load_u64(2 * ps, Ordering::Acquire),
+            Ok(0x1122_3344_5566_7701)
+        );
+        assert_eq!(ram_a.load_u32(2 * ps, Ordering::Acquire), Ok(0x5566_7701));
+        assert_eq!(ram_a.load_u16(2 * ps, Ordering::Acquire), Ok(0x7701));
+        assert_eq!(
+            ram_a.load_u64(3 * ps, Ordering::Acquire),
+            Ok(0x1122_3344_5566_7702)
+        );
+
+        // Calling map_piece twice for the same range leaves the same contents.
+        ram_a
+            .map_piece(2 * ps, file.as_fd(), ps, 2 * ps)
+            .expect("second map_piece a");
+        let mut mapped_again = vec![0u8; (2 * ps) as usize];
+        ram_a
+            .read(2 * ps, &mut mapped_again)
+            .expect("read mapped a again");
+        assert_eq!(mapped_again, mapped);
+
+        // Writes through A do not affect B or the backing file.
+        ram_a.write(2 * ps + 16, b"from-ram-a").expect("write a");
+        ram_a
+            .store_u64(3 * ps, 0xdead_beef_cafe_0001, Ordering::Release)
+            .expect("store_u64 a");
+
+        let mut buf_a = [0u8; 10];
+        ram_a.read(2 * ps + 16, &mut buf_a).expect("read back a");
+        assert_eq!(&buf_a, b"from-ram-a");
+        assert_eq!(
+            ram_a.load_u64(3 * ps, Ordering::Acquire),
+            Ok(0xdead_beef_cafe_0001)
+        );
+
+        // B still sees original bytes.
+        let mut buf_b = [0u8; 10];
+        ram_b.read(2 * ps + 16, &mut buf_b).expect("read b");
+        assert_eq!(&buf_b, &[0x31u8; 10]);
+        assert_eq!(
+            ram_b.load_u64(3 * ps, Ordering::Acquire),
+            Ok(0x1122_3344_5566_7702)
+        );
+
+        // Writes through B do not affect A or the backing file.
+        ram_b.write(2 * ps + 16, b"from-ram-b").expect("write b");
+        ram_b
+            .store_u32(3 * ps, 0xaaaa_bbbb, Ordering::Release)
+            .expect("store_u32 b");
+        ram_b.read(2 * ps + 16, &mut buf_b).expect("read back b");
+        assert_eq!(&buf_b, b"from-ram-b");
+        assert_eq!(ram_b.load_u32(3 * ps, Ordering::Acquire), Ok(0xaaaa_bbbb));
+
+        ram_a.read(2 * ps + 16, &mut buf_a).expect("re-read a");
+        assert_eq!(&buf_a, b"from-ram-a");
+        assert_eq!(
+            ram_a.load_u64(3 * ps, Ordering::Acquire),
+            Ok(0xdead_beef_cafe_0001)
+        );
+
+        // Backing file on disk is completely unchanged.
+        assert_eq!(std::fs::read(&path).expect("read file"), original);
+    }
+
+    #[test]
+    fn reserve_map_piece_written_bitmap_and_populate_read() {
+        use std::os::fd::AsFd;
+
+        let ps = crate::sys::host_page_size() as u64;
+        let tmp = TempDir::new("map-piece-written");
+        let (path, _) = write_pattern_file(&tmp, "img.bin", 4);
+        let file = std::fs::File::open(&path).expect("open image");
+
+        let ram = GuestRam::reserve(6 * ps).expect("reserve");
+        ram.map_piece(ps, file.as_fd(), 0, 4 * ps)
+            .expect("map_piece");
+        assert!(
+            drain(&ram).is_empty(),
+            "map_piece must not mark pages written"
+        );
+
+        ram.populate_read(0, 6 * ps).expect("populate_read whole");
+        ram.populate_read(ps, 0).expect("populate_read zero len");
+        assert!(
+            drain(&ram).is_empty(),
+            "populate_read must not mark pages written"
+        );
+
+        let mut buf = [0u8; 16];
+        ram.read(ps, &mut buf).expect("read mapped");
+        assert!(drain(&ram).is_empty(), "read must not mark pages written");
+
+        ram.write(ps + 4, b"hi").expect("write mapped page 1");
+        ram.store_u64(4 * ps, 42, Ordering::Release)
+            .expect("store_u64 mapped page 4");
+        ram.write(5 * ps, b"z").expect("write uncovered page 5");
+        assert_eq!(drain(&ram), vec![1, 4, 5]);
+        assert!(drain(&ram).is_empty());
+
+        // populate_read refusals.
+        assert_eq!(
+            ram.populate_read(1, ps),
+            Err(PlatformError::InvalidArgument)
+        );
+        assert_eq!(ram.populate_read(0, 1), Err(PlatformError::InvalidArgument));
+        assert_eq!(
+            ram.populate_read(6 * ps, ps),
+            Err(PlatformError::InvalidArgument)
+        );
+        assert_eq!(
+            ram.populate_read(u64::MAX - ps + 1, ps),
+            Err(PlatformError::InvalidArgument)
+        );
+    }
+
+    #[test]
+    fn reserve_and_map_piece_refusals_leave_mapping_untouched() {
+        use std::os::fd::AsFd;
+
+        let ps = crate::sys::host_page_size() as u64;
+        assert_eq!(
+            GuestRam::reserve(0).err(),
+            Some(PlatformError::InvalidArgument)
+        );
+        assert_eq!(
+            GuestRam::reserve(ps + 1).err(),
+            Some(PlatformError::InvalidArgument)
+        );
+
+        let tmp = TempDir::new("map-piece-refusals");
+        let (path, _) = write_pattern_file(&tmp, "img.bin", 2);
+        let file = std::fs::File::open(&path).expect("open image");
+
+        let ram = GuestRam::reserve(4 * ps).expect("reserve");
+        let sentinel = [0x5au8; 16];
+        ram.write(0, &sentinel).expect("write sentinel");
+
+        // Unaligned offset, file_offset, len.
+        assert_eq!(
+            ram.map_piece(1, file.as_fd(), 0, ps),
+            Err(PlatformError::InvalidArgument)
+        );
+        assert_eq!(
+            ram.map_piece(0, file.as_fd(), 1, ps),
+            Err(PlatformError::InvalidArgument)
+        );
+        assert_eq!(
+            ram.map_piece(0, file.as_fd(), 0, ps + 1),
+            Err(PlatformError::InvalidArgument)
+        );
+        // Zero length.
+        assert_eq!(
+            ram.map_piece(0, file.as_fd(), 0, 0),
+            Err(PlatformError::InvalidArgument)
+        );
+        // Outside region (past end and overflow).
+        assert_eq!(
+            ram.map_piece(3 * ps, file.as_fd(), 0, 2 * ps),
+            Err(PlatformError::InvalidArgument)
+        );
+        assert_eq!(
+            ram.map_piece(4 * ps, file.as_fd(), 0, ps),
+            Err(PlatformError::InvalidArgument)
+        );
+        assert_eq!(
+            ram.map_piece(u64::MAX - ps + 1, file.as_fd(), 0, ps),
+            Err(PlatformError::InvalidArgument)
+        );
+        // File shorter than file_offset + len (including overflow).
+        assert_eq!(
+            ram.map_piece(0, file.as_fd(), ps, 2 * ps),
+            Err(PlatformError::InvalidArgument)
+        );
+        assert_eq!(
+            ram.map_piece(0, file.as_fd(), 2 * ps, ps),
+            Err(PlatformError::InvalidArgument)
+        );
+        assert_eq!(
+            ram.map_piece(0, file.as_fd(), u64::MAX - ps + 1, ps),
+            Err(PlatformError::InvalidArgument)
+        );
+        // Non-regular file (directory).
+        let dir_fd = std::fs::File::open(tmp.path()).expect("open dir");
+        assert_eq!(
+            ram.map_piece(0, dir_fd.as_fd(), 0, ps),
+            Err(PlatformError::InvalidArgument)
+        );
+        // A write-only file passes the checks and `mmap` itself refuses it (`EACCES`).
+        let wo_path = tmp.path().join("writeonly.bin");
+        std::fs::write(&wo_path, vec![0u8; (2 * ps) as usize]).expect("write wo file");
+        let wo_file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&wo_path)
+            .expect("open write-only");
+        assert_eq!(
+            ram.map_piece(0, wo_file.as_fd(), 0, ps),
+            Err(PlatformError::Backend(13))
+        );
+
+        // None of the refused calls altered the reservation.
+        let mut check = [0u8; 16];
+        ram.read(0, &mut check).expect("read sentinel");
+        assert_eq!(check, sentinel);
+
+        // Non-reserved (memfd-backed) GuestRam refuses map_piece.
+        let (host, region, shared_ram) = alloc_ram(4);
+        shared_ram
+            .write(0, &sentinel)
+            .expect("write shared sentinel");
+        assert_eq!(
+            shared_ram.map_piece(0, file.as_fd(), 0, ps),
+            Err(PlatformError::InvalidArgument)
+        );
+        shared_ram
+            .read(0, &mut check)
+            .expect("read shared sentinel");
+        assert_eq!(check, sentinel);
+
+        drop(shared_ram);
         host.release_region(region.id).expect("release_region");
     }
 }

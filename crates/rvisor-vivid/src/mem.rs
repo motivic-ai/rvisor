@@ -203,6 +203,45 @@ impl GuestMemory {
             .map_err(Error::Platform)
     }
 
+    /// Populates host page-table entries for `[image_offset, image_offset + len)`
+    /// in raw image order for read access without triggering copy-on-write.
+    pub(crate) fn populate_image_range(
+        &self,
+        image_offset: u64,
+        len: u64,
+        page_size: u64,
+    ) -> Result<(), Error> {
+        if page_size == 0 || !image_offset.is_multiple_of(page_size) {
+            return Err(Error::RamPieceNotAligned {
+                field: "image_offset",
+                value: image_offset,
+                align: page_size,
+            });
+        }
+        if !len.is_multiple_of(page_size) {
+            return Err(Error::RamPieceNotAligned {
+                field: "len",
+                value: len,
+                align: page_size,
+            });
+        }
+        let layout: Vec<(GuestAddress, u64)> = self
+            .regions
+            .iter()
+            .map(|r| (GuestAddress(r.base), r.end - r.base))
+            .collect();
+        let ranges = crate::ram_image::translate_image_range(&layout, image_offset, len)?;
+        for range in ranges {
+            if let Some(region) = self.regions.get(range.region_index) {
+                region
+                    .ram
+                    .populate_read(range.region_offset, range.len)
+                    .map_err(Error::Platform)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Streams every byte of every region to `out` in ascending guest physical address order.
     #[cfg(target_arch = "x86_64")]
     pub(crate) fn copy_all_to(&self, out: &mut dyn Write) -> Result<(), Error> {
