@@ -25,17 +25,21 @@
 //!   When full, new misses are dropped and counted rather than growing the queue unboundedly.
 //! - **`max_pending_per_requester` (default 32):** caps the outstanding fetches one requester
 //!   caused to be enqueued, for lookups made through
-//!   [`LocationLookup::lookup_or_pending_for`]. A fetch is charged to the requester whose miss
+//!   [`LocationLookup::lookup_or_pending_for`]: fetches for IDs it missed and refreshes of
+//!   entries it is being served, together. A fetch is charged to the requester whose lookup
 //!   enqueued it, until it leaves the outstanding set. A requester at its bound gets `Absent`
-//!   for a further unknown ID (counted in `misses_dropped_requester`) and nothing is enqueued.
-//!   A lookup for an ID that is already queued or in flight shares that fetch and is never
-//!   charged or refused; the refresh of an entry that is being served is not charged either
-//!   (the table bounds how many of those exist). So a sandbox scanning unknown IDs occupies at
-//!   most this many queue slots, and another sandbox's fetch waits behind at most this many
-//!   per scanning sandbox instead of finding the whole queue taken. The queue itself stays
-//!   first-in first-out. A requester may be unregistered while its fetches are outstanding:
-//!   each charge is released when its fetch settles, and a sandbox registered again under the
-//!   same job ID meanwhile inherits what is still outstanding.
+//!   for a further unknown ID (counted in `misses_dropped_requester`) and nothing is
+//!   enqueued; for an entry that is due a refresh it still gets the held entry at once, and
+//!   the refresh is left for a later lookup (counted in `refreshes_skipped_requester`). A
+//!   lookup for an ID that is already queued or in flight shares that fetch and is never
+//!   charged or refused. So a sandbox, whether it scans unknown IDs or talks to many known
+//!   peers while the directory is slow, occupies at most this many queue slots, and another
+//!   sandbox's fetch waits behind at most this many per such sandbox instead of finding the
+//!   whole queue taken. The queue itself stays first-in first-out. A requester whose
+//!   refreshes are skipped for longer than `max_stale` loses those entries like any that
+//!   could not be refreshed. A requester may be unregistered while its fetches are
+//!   outstanding: each charge is released when its fetch settles, and a sandbox registered
+//!   again under the same job ID meanwhile inherits what is still outstanding.
 //! - **`max_entries` (default 65 536):** caps total entries in the table (positive, negative,
 //!   and error marks). Entries live in a slab indexed by `HashMap<JobId, usize>` and linked into
 //!   two intrusive doubly linked lists ordered from oldest-stored (front) to most-recently-stored
@@ -164,9 +168,9 @@ pub struct LocationResolverConfig {
     pub error_backoff: Duration,
     /// Maximum number of distinct job IDs queued or in flight simultaneously, whoever asked.
     pub max_pending: usize,
-    /// Maximum number of those that one requester's misses may have enqueued (see
-    /// [`LocationLookup::lookup_or_pending_for`]). 0 is treated as 1; a value above
-    /// `max_pending` as `max_pending`.
+    /// Maximum number of those that one requester's lookups may have enqueued, misses and
+    /// refreshes together (see [`LocationLookup::lookup_or_pending_for`]). 0 is treated as 1;
+    /// a value above `max_pending` as `max_pending`.
     pub max_pending_per_requester: usize,
     /// Maximum total entries (positive, negative, and error marks) kept in memory.
     pub max_entries: usize,
@@ -203,6 +207,9 @@ pub struct LocationResolverStats {
     /// Lookups that wanted to enqueue a fetch but were dropped because their requester already
     /// had `max_pending_per_requester` fetches outstanding.
     pub misses_dropped_requester: u64,
+    /// Refreshes of a served entry not enqueued because the requester already had
+    /// `max_pending_per_requester` fetches outstanding. The lookup was answered from the entry.
+    pub refreshes_skipped_requester: u64,
     /// Lookups suppressed by an active negative (`Ok(None)`) or error-backoff (`Err`) mark.
     pub negative_hits: u64,
     /// Background fetches that completed with `Ok(Some(_))`.
@@ -592,9 +599,9 @@ impl Inner {
 
     /// Try to enqueue `job_id` for background resolution.
     ///
-    /// `missing` is false for the refresh of an entry that is being served. A miss made on
-    /// behalf of `requester` is charged to it and refused at its bound; an ID that is already
-    /// outstanding is shared, with no charge.
+    /// `missing` is false for the refresh of an entry that is being served. A fetch enqueued
+    /// on behalf of `requester` is charged to it and refused at its bound, miss or refresh;
+    /// an ID that is already outstanding is shared, with no charge.
     ///
     /// Returns `(is_pending, notify_worker)`:
     /// - `is_pending`: `true` if the directory is not stopped and `job_id` is now queued or in
@@ -626,11 +633,15 @@ impl Inner {
             }
             return (true, false);
         }
-        let charged_to = if missing { requester } else { None };
+        let charged_to = requester;
         if let Some(r) = charged_to
             && self.charges.get(&r).copied().unwrap_or(0) >= cfg.max_pending_per_requester
         {
-            self.stats.misses_dropped_requester += 1;
+            if missing {
+                self.stats.misses_dropped_requester += 1;
+            } else {
+                self.stats.refreshes_skipped_requester += 1;
+            }
             return (false, false);
         }
         if self.outstanding.len() >= cfg.max_pending {

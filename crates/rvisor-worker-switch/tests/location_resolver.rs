@@ -1917,7 +1917,7 @@ fn an_outstanding_fetch_is_shared_without_a_charge() {
 }
 
 #[test]
-fn a_refresh_is_not_charged_and_not_refused_at_the_requester_bound() {
+fn a_refresh_is_charged_and_skipped_at_the_requester_bound_while_the_entry_is_served() {
     let fake = FakeLocationFetch::new_all_blocked();
     let clock = Arc::new(ManualClock::new(1_000));
     let dir = gated_directory(
@@ -1932,30 +1932,117 @@ fn a_refresh_is_not_charged_and_not_refused_at_the_requester_bound() {
     let _guard = fake.release_on_drop();
 
     let requester = JobId::new(1, 9_300);
-    let served = JobId::new(1, 43_000);
-    let held = entry(served, 10, 7_300, 1);
-    assert!(dir.insert(held));
+    let other = JobId::new(1, 9_301);
+    let first = entry(JobId::new(1, 43_000), 10, 7_300, 1);
+    let second = entry(JobId::new(1, 43_001), 10, 7_301, 1);
+    assert!(dir.insert(first));
+    assert!(dir.insert(second));
+    clock.set_ms(1_000 + 11_000);
 
+    // The first refresh takes the requester's one slot.
     assert_eq!(
-        dir.lookup_or_pending_for(JobId::new(1, 43_001), requester),
-        LocationAnswer::Pending
+        dir.lookup_or_pending_for(first.job_id, requester),
+        LocationAnswer::Found(first)
     );
+    let st = dir.stats();
+    assert_eq!((st.stale_hits, st.misses_enqueued, st.pending), (1, 1, 1));
+    assert_eq!(st.requesters_charged, 1);
+
+    // At the bound: the entry is still served at once, its refresh is left for later.
+    assert_eq!(
+        dir.lookup_or_pending_for(second.job_id, requester),
+        LocationAnswer::Found(second)
+    );
+    let st = dir.stats();
+    assert_eq!((st.stale_hits, st.misses_enqueued, st.pending), (2, 1, 1));
+    assert_eq!(st.refreshes_skipped_requester, 1);
+    assert_eq!(st.misses_dropped_requester, 0);
+
+    // A miss at the bound is refused as before.
     assert_eq!(
         dir.lookup_or_pending_for(JobId::new(1, 43_002), requester),
         LocationAnswer::Absent
     );
+    assert_eq!(dir.stats().misses_dropped_requester, 1);
 
-    clock.set_ms(1_000 + 11_000);
+    // Its own outstanding refresh is shared, not counted again.
     assert_eq!(
-        dir.lookup_or_pending_for(served, requester),
-        LocationAnswer::Found(held)
+        dir.lookup_or_pending_for(first.job_id, requester),
+        LocationAnswer::Found(first)
+    );
+    assert_eq!(dir.stats().refreshes_skipped_requester, 1);
+
+    // Another requester's lookup of the skipped entry enqueues its refresh on its own budget,
+    // and the first requester then shares it.
+    assert_eq!(
+        dir.lookup_or_pending_for(second.job_id, other),
+        LocationAnswer::Found(second)
     );
     let st = dir.stats();
-    assert_eq!(st.stale_hits, 1);
-    assert_eq!(st.misses_enqueued, 2);
-    assert_eq!(st.misses_dropped_requester, 1);
-    assert_eq!(st.pending, 2);
+    assert_eq!(
+        (st.misses_enqueued, st.pending, st.requesters_charged),
+        (2, 2, 2)
+    );
+    assert_eq!(
+        dir.lookup_or_pending_for(second.job_id, requester),
+        LocationAnswer::Found(second)
+    );
+    assert_eq!(dir.stats().refreshes_skipped_requester, 1);
+
+    // A lookup with no requester is not bounded.
+    let third = entry(JobId::new(1, 43_003), 10, 7_303, 1);
+    assert!(dir.insert(third));
+    clock.set_ms(1_000 + 22_000);
+    assert_eq!(
+        dir.lookup_or_pending(third.job_id),
+        LocationAnswer::Found(third)
+    );
+    assert_eq!(dir.stats().pending, 3);
+}
+
+#[test]
+fn refreshes_from_one_requester_cannot_fill_the_queue() {
+    // One sandbox that talks to many known peers while the directory is slow: every entry it
+    // uses is due a refresh and no fetch returns.
+    let fake = FakeLocationFetch::new_all_blocked();
+    let clock = Arc::new(ManualClock::new(1_000));
+    let dir = gated_directory(&fake, &clock, LocationResolverConfig::default());
+    let _guard = fake.release_on_drop();
+
+    let busy = JobId::new(1, 9_350);
+    let other = JobId::new(1, 9_351);
+    let known: Vec<LocationEntry> = (0..1_024u64)
+        .map(|n| entry(JobId::new(1, 90_000 + n), 10, 7_400, 1))
+        .collect();
+    for e in &known {
+        assert!(dir.insert(*e));
+    }
+    clock.set_ms(1_000 + 11_000);
+
+    for e in &known {
+        assert_eq!(
+            dir.lookup_or_pending_for(e.job_id, busy),
+            LocationAnswer::Found(*e)
+        );
+    }
+    let st = dir.stats();
+    assert_eq!(st.stale_hits, 1_024);
+    assert_eq!(st.pending, DEFAULT_MAX_PENDING_PER_REQUESTER);
     assert_eq!(st.requesters_charged, 1);
+    assert_eq!(
+        st.refreshes_skipped_requester as usize,
+        1_024 - DEFAULT_MAX_PENDING_PER_REQUESTER
+    );
+
+    // Another sandbox's first lookup of a new peer still gets a fetch.
+    assert_eq!(
+        dir.lookup_or_pending_for(JobId::new(1, 95_000), other),
+        LocationAnswer::Pending
+    );
+    let st = dir.stats();
+    assert_eq!(st.misses_dropped_full, 0);
+    assert_eq!(st.pending, DEFAULT_MAX_PENDING_PER_REQUESTER + 1);
+    assert_eq!(st.requesters_charged, 2);
 }
 
 #[test]
