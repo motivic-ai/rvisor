@@ -26,6 +26,7 @@ use rvisor_warden_control::{
     WardenControlServer, WardenTerminate, check_minimum_warden_build,
 };
 use rvisor_warden_gpu::sandbox::InstalledSandboxGpus;
+use rvisor_warden_guestfs::GuestReadySink;
 use rvisor_warden_snapshot::{
     CaptureOptions, CommittedSnapshot, RestoreOptions, SnapshotError, SnapshotManifest,
 };
@@ -247,7 +248,8 @@ where
     let guest_done_rx = sandbox
         .take_completion_rx()
         .expect("fresh RunningSandbox owns completion receiver");
-    let guest_tx = event_tx.clone();
+    let guest_tx = Arc::new(Mutex::new(event_tx.clone()));
+    let ready_tx = Arc::downgrade(&guest_tx);
     match thread::Builder::new()
         .name("warden-guest-watch".into())
         .spawn(move || {
@@ -260,7 +262,10 @@ where
                 root_export: None,
                 volume_sync_error: None,
             });
-            let _ = guest_tx.send(MonitorEvent::GuestDone(comp));
+            let _ = guest_tx
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .send(MonitorEvent::GuestDone(comp));
         }) {
         Ok(h) => cleanup.guest_bridge = Some(h),
         Err(err) => {
@@ -302,13 +307,21 @@ where
     }
 
     // Phase 2: Transition control server to `Running` and reply `Ready` BEFORE
-    // polling guest completion so `Ready` can never be overtaken by `Exited` even
-    // for an instantaneous guest binary.
+    // polling guest completion or installing the readiness sink so `Ready` can
+    // never be overtaken by `GuestReady` or `Exited`.
     if let Err(err) = server.notify_ready() {
         let _ = sandbox.send_sigkill();
         drop(sandbox);
         cleanup.shutdown_and_join();
         return Err(WardenError::Control(err));
+    }
+
+    let mut guest_ready_sent = false;
+    let ready_sink = Arc::new(ControlReadySink { tx: ready_tx });
+    if sandbox.guestfs().set_ready_sink(Some(ready_sink)) {
+        sandbox.guestfs().set_ready_sink(None);
+        guest_ready_sent = true;
+        let _ = server.notify_guest_ready();
     }
 
     // Phase 3: Supervise the running guest on a unified event channel driven by
@@ -340,6 +353,9 @@ where
                     drained_done = Some(comp);
                     break;
                 }
+                MonitorEvent::GuestReady => {
+                    on_guest_ready(&server, &sandbox, &term_state, &mut guest_ready_sent);
+                }
                 MonitorEvent::Command(cmd) => {
                     on_running_command(cmd, &sandbox, &mut term_state, &mut snapshots);
                 }
@@ -359,6 +375,7 @@ where
         {
             lease_expired = true;
             term_state.ending.request();
+            sandbox.guestfs().set_ready_sink(None);
             term_state.forced_kill = true;
             let _ = sandbox.send_sigkill();
         }
@@ -380,6 +397,9 @@ where
         let wait = compute_next_wait(&term_state, active_fence);
         match event_rx.recv_timeout(wait) {
             Ok(MonitorEvent::GuestDone(comp)) => break comp,
+            Ok(MonitorEvent::GuestReady) => {
+                on_guest_ready(&server, &sandbox, &term_state, &mut guest_ready_sent);
+            }
             Ok(MonitorEvent::Command(cmd)) => {
                 on_running_command(cmd, &sandbox, &mut term_state, &mut snapshots);
             }
@@ -858,6 +878,10 @@ impl SandboxEnding {
         self.changed.notify_all();
     }
 
+    fn is_requested(&self) -> bool {
+        self.lock().requested
+    }
+
     /// Claim the coming exit for a committed snapshot, unless the sandbox was
     /// already being ended for another reason.
     fn claim_moved(&self) -> bool {
@@ -878,8 +902,38 @@ impl SandboxEnding {
     }
 }
 
+struct ControlReadySink {
+    tx: Weak<Mutex<mpsc::Sender<MonitorEvent>>>,
+}
+
+impl GuestReadySink for ControlReadySink {
+    fn on_ready(&self) {
+        if let Some(tx) = self.tx.upgrade() {
+            let _ = tx
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .send(MonitorEvent::GuestReady);
+        }
+    }
+}
+
+fn on_guest_ready(
+    server: &WardenControlServer,
+    sandbox: &RunningSandbox,
+    term_state: &TerminationState,
+    guest_ready_sent: &mut bool,
+) {
+    sandbox.guestfs().set_ready_sink(None);
+    if *guest_ready_sent || term_state.ending.is_requested() {
+        return;
+    }
+    *guest_ready_sent = true;
+    let _ = server.notify_guest_ready();
+}
+
 enum MonitorEvent {
     GuestDone(SandboxCompletion),
+    GuestReady,
     Command(ControlCommand),
 }
 
@@ -894,6 +948,7 @@ struct TerminationState {
 impl TerminationState {
     fn apply_terminate(&mut self, sandbox: &RunningSandbox, grace_ms: u32) {
         self.ending.request();
+        sandbox.guestfs().set_ready_sink(None);
         if self.forced_kill {
             return;
         }
