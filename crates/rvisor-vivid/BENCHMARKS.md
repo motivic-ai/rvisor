@@ -2271,7 +2271,23 @@ No cell is more than 20 ms from the volume's range and the arms keep their order
 
 A first attempt at the 20 ms memory invocation passed an empty rate, which the benchmark refuses; it is not in the raw output.
 
-Not measured, beyond the lists above: more than one thread supplying, or fetches that overlap; an order recorded from another image, or a start that leaves the recorded order; supplying only what start-up asked for; 8 MiB windows supplied ahead; the page cache's state for the volume runs, and a second memory invocation of each command, which the 9 to 18 ms above would need; arm64.
+**Settled by a second run.** At `8b411b04` (the same benchmark with the review's correction of #2068, which changes nothing for this image): the 20 ms command four times with one binary, alternating volume, memory, volume, memory; `/proc/loadavg` 4.0 to 12.3 at the starts. Medians of each invocation, ms, in the order they ran:
+
+| | volume | memory | volume | memory |
+|---|---|---|---|---|
+| mapped, nothing held back: to ready | 136 | 138 | 141 | 141 |
+| mapped, nothing held back: first command | 139 | 141 | 144 | 145 |
+| mapped, 2 MiB and ahead: to ready | 134 | 144 | 137 | 139 |
+| mapped, 2 MiB and ahead: first command | 136 | 147 | 139 | 142 |
+| mapped, 2 MiB: first command | 231 | 235 | 237 | 240 |
+| disk, nothing held back: first command | 133 | 138 | 140 | 133 |
+| disk, 2 MiB: first command | 203 | 202 | 205 | 199 |
+| mapped, nothing held back: walk and small files together | 350 | 340 | 350 | 350 |
+| mapped, 2 MiB and ahead: walk and small files together | 330 | 360 | 350 | 350 |
+
+The memory invocations are not below the volume's. A mapped start is 0 to 11 ms later in memory than in the volume invocation before it, and the disk's moves by up to 7 ms in either direction. So the 9 to 18 ms of the single memory invocation above was the spread between invocations, and where the files are moves nothing this benchmark can see. The raw output of the four is the second block below.
+
+Not measured, beyond the lists above: more than one thread supplying, or fetches that overlap; an order recorded from another image, or a start that leaves the recorded order; supplying only what start-up asked for; 8 MiB windows supplied ahead; the page cache's state for the volume runs, which was never sampled; the 1 Gbit/s command in the alternating run; arm64.
 
 <details><summary>6 invocations, 990 `run` lines and their summaries</summary>
 
@@ -3632,6 +3648,917 @@ root=mapped fetch=2Mahead work=exec  | wait_ms=40 (30..40) | loop_longest_pause_
 root=mapped fetch=2Mahead work=meta  | wait_ms=250 (240..250) | loop_longest_pause_ms=10 (10..10) | requests=11 (11..11) | kib=22528 (22528..22528) | async_ready=0 (0..0)
 root=mapped fetch=2Mahead work=files | wait_ms=90 (80..90) | loop_longest_pause_ms=10 (10..10) | requests=0 (0..0) | kib=0 (0..0) | async_ready=0 (0..0)
 root=mapped fetch=2Mahead work=read  | wait_ms=20 (20..20) | loop_longest_pause_ms=10 (10..10) | requests=0 (0..0) | kib=0 (0..0) | async_ready=0 (0..0)
+bench exit 0
+```
+
+</details>
+
+<details><summary>the second run: 4 invocations, 660 `run` lines and their summaries</summary>
+
+```text
+=== volume invocation 1 mbit=unset 2026-12-02T12:28:36Z load 3.99 4.91 6.35
+mapped_ahead: trials=3 origin_delay_ms=20 origin_mbit=unlimited ram_mib=256 image_mib=64 vcpus=1 (override with RVISOR_VIVID_TRIALS=<n>, RVISOR_VIVID_ORIGIN_DELAY_MS=<n>, RVISOR_VIVID_ORIGIN_MBIT=<n>)
+image: the fixture's root file system and CORPUS dirs=160 files_a_dir=56 image_used_kib=39608 umount=0
+2Mahead: supplies 22 windows of 2 MiB, in the order a run before the trials asked
+run root=blk fetch=4K trial=0 ready_ms=755 first_ms=797 requests_ready=30 kib_ready=996 async_ready_boot=1 private_kib_ready=- private_kib_end=-
+run root=blk fetch=4K trial=0 work=exec wait_ms=140 loop_longest_pause_ms=10 requests=5 kib=176 async_ready=0
+run root=blk fetch=4K trial=0 work=meta wait_ms=4450 loop_longest_pause_ms=20 requests=211 kib=2784 async_ready=0
+run root=blk fetch=4K trial=0 work=files wait_ms=22830 loop_longest_pause_ms=10 requests=1120 kib=4480 async_ready=0
+run root=blk fetch=4K trial=0 work=read wait_ms=660 loop_longest_pause_ms=10 requests=32 kib=2048 async_ready=0
+run root=blk fetch=64K trial=0 ready_ms=417 first_ms=459 requests_ready=14 kib_ready=1216 async_ready_boot=1 private_kib_ready=- private_kib_end=-
+run root=blk fetch=64K trial=0 work=exec wait_ms=80 loop_longest_pause_ms=10 requests=2 kib=128 async_ready=0
+run root=blk fetch=64K trial=0 work=meta wait_ms=1220 loop_longest_pause_ms=10 requests=49 kib=3136 async_ready=0
+run root=blk fetch=64K trial=0 work=files wait_ms=2140 loop_longest_pause_ms=10 requests=97 kib=6208 async_ready=0
+run root=blk fetch=64K trial=0 work=read wait_ms=650 loop_longest_pause_ms=10 requests=32 kib=2112 async_ready=0
+run root=blk fetch=2M trial=0 ready_ms=181 first_ms=203 requests_ready=2 kib_ready=4096 async_ready_boot=1 private_kib_ready=- private_kib_end=-
+run root=blk fetch=2M trial=0 work=exec wait_ms=50 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=blk fetch=2M trial=0 work=meta wait_ms=380 loop_longest_pause_ms=10 requests=6 kib=12288 async_ready=0
+run root=blk fetch=2M trial=0 work=files wait_ms=390 loop_longest_pause_ms=10 requests=11 kib=22528 async_ready=0
+run root=blk fetch=2M trial=0 work=read wait_ms=60 loop_longest_pause_ms=10 requests=2 kib=4096 async_ready=0
+run root=blk fetch=8M trial=0 ready_ms=170 first_ms=174 requests_ready=2 kib_ready=16384 async_ready_boot=1 private_kib_ready=- private_kib_end=-
+run root=blk fetch=8M trial=0 work=exec wait_ms=40 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=blk fetch=8M trial=0 work=meta wait_ms=280 loop_longest_pause_ms=10 requests=2 kib=16384 async_ready=0
+run root=blk fetch=8M trial=0 work=files wait_ms=210 loop_longest_pause_ms=10 requests=2 kib=16384 async_ready=0
+run root=blk fetch=8M trial=0 work=read wait_ms=20 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=blk fetch=all trial=0 ready_ms=130 first_ms=133 requests_ready=0 kib_ready=0 async_ready_boot=1 private_kib_ready=- private_kib_end=-
+run root=blk fetch=all trial=0 work=exec wait_ms=40 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=blk fetch=all trial=0 work=meta wait_ms=250 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=blk fetch=all trial=0 work=files wait_ms=190 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=blk fetch=all trial=0 work=read wait_ms=20 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=mapped fetch=4K trial=0 ready_ms=2567 first_ms=3061 requests_ready=119 kib_ready=476 async_ready_boot=90 private_kib_ready=572 private_kib_end=11244
+run root=mapped fetch=4K trial=0 work=exec wait_ms=900 loop_longest_pause_ms=80 requests=43 kib=172 async_ready=39
+run root=mapped fetch=4K trial=0 work=meta wait_ms=31300 loop_longest_pause_ms=2520 requests=831 kib=3324 async_ready=1
+run root=mapped fetch=4K trial=0 work=files wait_ms=48700 loop_longest_pause_ms=980 requests=1271 kib=5084 async_ready=0
+run root=mapped fetch=4K trial=0 work=read wait_ms=21110 loop_longest_pause_ms=490 requests=522 kib=2088 async_ready=1
+run root=mapped fetch=64K trial=0 ready_ms=514 first_ms=578 requests_ready=18 kib_ready=1152 async_ready_boot=12 private_kib_ready=88 private_kib_end=1612
+run root=mapped fetch=64K trial=0 work=exec wait_ms=80 loop_longest_pause_ms=10 requests=2 kib=128 async_ready=2
+run root=mapped fetch=64K trial=0 work=meta wait_ms=2210 loop_longest_pause_ms=70 requests=49 kib=3136 async_ready=0
+run root=mapped fetch=64K trial=0 work=files wait_ms=4260 loop_longest_pause_ms=270 requests=109 kib=6976 async_ready=0
+run root=mapped fetch=64K trial=0 work=read wait_ms=1310 loop_longest_pause_ms=40 requests=32 kib=2048 async_ready=0
+run root=mapped fetch=2M trial=0 ready_ms=181 first_ms=224 requests_ready=2 kib_ready=4096 async_ready_boot=1 private_kib_ready=20 private_kib_end=92
+run root=mapped fetch=2M trial=0 work=exec wait_ms=30 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=mapped fetch=2M trial=0 work=meta wait_ms=500 loop_longest_pause_ms=30 requests=6 kib=12288 async_ready=0
+run root=mapped fetch=2M trial=0 work=files wait_ms=530 loop_longest_pause_ms=30 requests=11 kib=22528 async_ready=0
+run root=mapped fetch=2M trial=0 work=read wait_ms=50 loop_longest_pause_ms=20 requests=1 kib=2048 async_ready=0
+run root=mapped fetch=8M trial=0 ready_ms=178 first_ms=202 requests_ready=2 kib_ready=16384 async_ready_boot=1 private_kib_ready=16 private_kib_end=28
+run root=mapped fetch=8M trial=0 work=exec wait_ms=40 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=mapped fetch=8M trial=0 work=meta wait_ms=340 loop_longest_pause_ms=30 requests=2 kib=16384 async_ready=0
+run root=mapped fetch=8M trial=0 work=files wait_ms=120 loop_longest_pause_ms=20 requests=1 kib=8192 async_ready=0
+run root=mapped fetch=8M trial=0 work=read wait_ms=10 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=mapped fetch=all trial=0 ready_ms=133 first_ms=137 requests_ready=0 kib_ready=0 async_ready_boot=1 private_kib_ready=8 private_kib_end=8
+run root=mapped fetch=all trial=0 work=exec wait_ms=30 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=mapped fetch=all trial=0 work=meta wait_ms=260 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=mapped fetch=all trial=0 work=files wait_ms=90 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=mapped fetch=all trial=0 work=read wait_ms=10 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=mapped fetch=2Mahead trial=0 ready_ms=134 first_ms=137 requests_ready=7 kib_ready=14336 async_ready_boot=1 private_kib_ready=8 private_kib_end=8
+run root=mapped fetch=2Mahead trial=0 work=exec wait_ms=30 loop_longest_pause_ms=10 requests=3 kib=6144 async_ready=0
+run root=mapped fetch=2Mahead trial=0 work=meta wait_ms=250 loop_longest_pause_ms=10 requests=11 kib=22528 async_ready=0
+run root=mapped fetch=2Mahead trial=0 work=files wait_ms=80 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=mapped fetch=2Mahead trial=0 work=read wait_ms=10 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=blk fetch=64K trial=1 ready_ms=417 first_ms=459 requests_ready=14 kib_ready=1216 async_ready_boot=1 private_kib_ready=- private_kib_end=-
+run root=blk fetch=64K trial=1 work=exec wait_ms=80 loop_longest_pause_ms=10 requests=2 kib=128 async_ready=0
+run root=blk fetch=64K trial=1 work=meta wait_ms=1220 loop_longest_pause_ms=10 requests=49 kib=3136 async_ready=0
+run root=blk fetch=64K trial=1 work=files wait_ms=2120 loop_longest_pause_ms=10 requests=97 kib=6208 async_ready=0
+run root=blk fetch=64K trial=1 work=read wait_ms=660 loop_longest_pause_ms=10 requests=32 kib=2112 async_ready=0
+run root=blk fetch=2M trial=1 ready_ms=182 first_ms=204 requests_ready=2 kib_ready=4096 async_ready_boot=1 private_kib_ready=- private_kib_end=-
+run root=blk fetch=2M trial=1 work=exec wait_ms=40 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=blk fetch=2M trial=1 work=meta wait_ms=400 loop_longest_pause_ms=10 requests=6 kib=12288 async_ready=0
+run root=blk fetch=2M trial=1 work=files wait_ms=420 loop_longest_pause_ms=20 requests=11 kib=22528 async_ready=0
+run root=blk fetch=2M trial=1 work=read wait_ms=70 loop_longest_pause_ms=10 requests=2 kib=4096 async_ready=0
+run root=blk fetch=8M trial=1 ready_ms=200 first_ms=201 requests_ready=2 kib_ready=16384 async_ready_boot=1 private_kib_ready=- private_kib_end=-
+run root=blk fetch=8M trial=1 work=exec wait_ms=40 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=blk fetch=8M trial=1 work=meta wait_ms=320 loop_longest_pause_ms=10 requests=2 kib=16384 async_ready=0
+run root=blk fetch=8M trial=1 work=files wait_ms=210 loop_longest_pause_ms=10 requests=2 kib=16384 async_ready=0
+run root=blk fetch=8M trial=1 work=read wait_ms=30 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=blk fetch=all trial=1 ready_ms=150 first_ms=152 requests_ready=0 kib_ready=0 async_ready_boot=1 private_kib_ready=- private_kib_end=-
+run root=blk fetch=all trial=1 work=exec wait_ms=40 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=blk fetch=all trial=1 work=meta wait_ms=280 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=blk fetch=all trial=1 work=files wait_ms=180 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=blk fetch=all trial=1 work=read wait_ms=30 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=mapped fetch=4K trial=1 ready_ms=2585 first_ms=3081 requests_ready=119 kib_ready=476 async_ready_boot=91 private_kib_ready=572 private_kib_end=11244
+run root=mapped fetch=4K trial=1 work=exec wait_ms=890 loop_longest_pause_ms=80 requests=42 kib=168 async_ready=38
+run root=mapped fetch=4K trial=1 work=meta wait_ms=31350 loop_longest_pause_ms=2520 requests=831 kib=3324 async_ready=1
+run root=mapped fetch=4K trial=1 work=files wait_ms=48860 loop_longest_pause_ms=990 requests=1271 kib=5084 async_ready=0
+run root=mapped fetch=4K trial=1 work=read wait_ms=21100 loop_longest_pause_ms=330 requests=522 kib=2088 async_ready=1
+run root=mapped fetch=64K trial=1 ready_ms=515 first_ms=579 requests_ready=18 kib_ready=1152 async_ready_boot=12 private_kib_ready=88 private_kib_end=1612
+run root=mapped fetch=64K trial=1 work=exec wait_ms=80 loop_longest_pause_ms=10 requests=2 kib=128 async_ready=2
+run root=mapped fetch=64K trial=1 work=meta wait_ms=2230 loop_longest_pause_ms=70 requests=49 kib=3136 async_ready=0
+run root=mapped fetch=64K trial=1 work=files wait_ms=4280 loop_longest_pause_ms=280 requests=109 kib=6976 async_ready=0
+run root=mapped fetch=64K trial=1 work=read wait_ms=1320 loop_longest_pause_ms=40 requests=32 kib=2048 async_ready=0
+run root=mapped fetch=2M trial=1 ready_ms=188 first_ms=233 requests_ready=2 kib_ready=4096 async_ready_boot=1 private_kib_ready=20 private_kib_end=92
+run root=mapped fetch=2M trial=1 work=exec wait_ms=40 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=mapped fetch=2M trial=1 work=meta wait_ms=510 loop_longest_pause_ms=20 requests=6 kib=12288 async_ready=0
+run root=mapped fetch=2M trial=1 work=files wait_ms=530 loop_longest_pause_ms=30 requests=11 kib=22528 async_ready=0
+run root=mapped fetch=2M trial=1 work=read wait_ms=50 loop_longest_pause_ms=20 requests=1 kib=2048 async_ready=0
+run root=mapped fetch=8M trial=1 ready_ms=185 first_ms=208 requests_ready=2 kib_ready=16384 async_ready_boot=1 private_kib_ready=16 private_kib_end=28
+run root=mapped fetch=8M trial=1 work=exec wait_ms=30 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=mapped fetch=8M trial=1 work=meta wait_ms=350 loop_longest_pause_ms=30 requests=2 kib=16384 async_ready=0
+run root=mapped fetch=8M trial=1 work=files wait_ms=130 loop_longest_pause_ms=20 requests=1 kib=8192 async_ready=0
+run root=mapped fetch=8M trial=1 work=read wait_ms=20 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=mapped fetch=all trial=1 ready_ms=136 first_ms=139 requests_ready=0 kib_ready=0 async_ready_boot=1 private_kib_ready=8 private_kib_end=8
+run root=mapped fetch=all trial=1 work=exec wait_ms=40 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=mapped fetch=all trial=1 work=meta wait_ms=250 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=mapped fetch=all trial=1 work=files wait_ms=90 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=mapped fetch=all trial=1 work=read wait_ms=20 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=mapped fetch=2Mahead trial=1 ready_ms=131 first_ms=134 requests_ready=7 kib_ready=14336 async_ready_boot=1 private_kib_ready=8 private_kib_end=8
+run root=mapped fetch=2Mahead trial=1 work=exec wait_ms=40 loop_longest_pause_ms=10 requests=3 kib=6144 async_ready=0
+run root=mapped fetch=2Mahead trial=1 work=meta wait_ms=260 loop_longest_pause_ms=10 requests=11 kib=22528 async_ready=0
+run root=mapped fetch=2Mahead trial=1 work=files wait_ms=80 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=mapped fetch=2Mahead trial=1 work=read wait_ms=20 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=blk fetch=4K trial=1 ready_ms=745 first_ms=788 requests_ready=30 kib_ready=996 async_ready_boot=1 private_kib_ready=- private_kib_end=-
+run root=blk fetch=4K trial=1 work=exec wait_ms=140 loop_longest_pause_ms=10 requests=5 kib=176 async_ready=0
+run root=blk fetch=4K trial=1 work=meta wait_ms=4400 loop_longest_pause_ms=10 requests=211 kib=2784 async_ready=0
+run root=blk fetch=4K trial=1 work=files wait_ms=22830 loop_longest_pause_ms=10 requests=1120 kib=4480 async_ready=0
+run root=blk fetch=4K trial=1 work=read wait_ms=660 loop_longest_pause_ms=10 requests=32 kib=2048 async_ready=0
+run root=blk fetch=2M trial=2 ready_ms=178 first_ms=200 requests_ready=2 kib_ready=4096 async_ready_boot=1 private_kib_ready=- private_kib_end=-
+run root=blk fetch=2M trial=2 work=exec wait_ms=40 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=blk fetch=2M trial=2 work=meta wait_ms=370 loop_longest_pause_ms=10 requests=6 kib=12288 async_ready=0
+run root=blk fetch=2M trial=2 work=files wait_ms=420 loop_longest_pause_ms=10 requests=11 kib=22528 async_ready=0
+run root=blk fetch=2M trial=2 work=read wait_ms=60 loop_longest_pause_ms=10 requests=2 kib=4096 async_ready=0
+run root=blk fetch=8M trial=2 ready_ms=171 first_ms=173 requests_ready=2 kib_ready=16384 async_ready_boot=1 private_kib_ready=- private_kib_end=-
+run root=blk fetch=8M trial=2 work=exec wait_ms=40 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=blk fetch=8M trial=2 work=meta wait_ms=290 loop_longest_pause_ms=10 requests=2 kib=16384 async_ready=0
+run root=blk fetch=8M trial=2 work=files wait_ms=220 loop_longest_pause_ms=10 requests=2 kib=16384 async_ready=0
+run root=blk fetch=8M trial=2 work=read wait_ms=30 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=blk fetch=all trial=2 ready_ms=130 first_ms=133 requests_ready=0 kib_ready=0 async_ready_boot=1 private_kib_ready=- private_kib_end=-
+run root=blk fetch=all trial=2 work=exec wait_ms=40 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=blk fetch=all trial=2 work=meta wait_ms=260 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=blk fetch=all trial=2 work=files wait_ms=180 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=blk fetch=all trial=2 work=read wait_ms=20 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=mapped fetch=4K trial=2 ready_ms=2570 first_ms=3067 requests_ready=119 kib_ready=476 async_ready_boot=90 private_kib_ready=572 private_kib_end=11244
+run root=mapped fetch=4K trial=2 work=exec wait_ms=930 loop_longest_pause_ms=80 requests=43 kib=172 async_ready=39
+run root=mapped fetch=4K trial=2 work=meta wait_ms=31410 loop_longest_pause_ms=2510 requests=831 kib=3324 async_ready=1
+run root=mapped fetch=4K trial=2 work=files wait_ms=48730 loop_longest_pause_ms=970 requests=1272 kib=5088 async_ready=0
+run root=mapped fetch=4K trial=2 work=read wait_ms=21120 loop_longest_pause_ms=330 requests=522 kib=2088 async_ready=1
+run root=mapped fetch=64K trial=2 ready_ms=512 first_ms=576 requests_ready=18 kib_ready=1152 async_ready_boot=12 private_kib_ready=88 private_kib_end=1616
+run root=mapped fetch=64K trial=2 work=exec wait_ms=80 loop_longest_pause_ms=10 requests=2 kib=128 async_ready=2
+run root=mapped fetch=64K trial=2 work=meta wait_ms=2210 loop_longest_pause_ms=60 requests=49 kib=3136 async_ready=0
+run root=mapped fetch=64K trial=2 work=files wait_ms=4260 loop_longest_pause_ms=270 requests=109 kib=6976 async_ready=0
+run root=mapped fetch=64K trial=2 work=read wait_ms=1310 loop_longest_pause_ms=40 requests=32 kib=2048 async_ready=0
+run root=mapped fetch=2M trial=2 ready_ms=187 first_ms=231 requests_ready=2 kib_ready=4096 async_ready_boot=1 private_kib_ready=20 private_kib_end=92
+run root=mapped fetch=2M trial=2 work=exec wait_ms=40 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=mapped fetch=2M trial=2 work=meta wait_ms=500 loop_longest_pause_ms=30 requests=6 kib=12288 async_ready=0
+run root=mapped fetch=2M trial=2 work=files wait_ms=530 loop_longest_pause_ms=30 requests=11 kib=22528 async_ready=0
+run root=mapped fetch=2M trial=2 work=read wait_ms=60 loop_longest_pause_ms=20 requests=1 kib=2048 async_ready=0
+run root=mapped fetch=8M trial=2 ready_ms=183 first_ms=206 requests_ready=2 kib_ready=16384 async_ready_boot=1 private_kib_ready=16 private_kib_end=28
+run root=mapped fetch=8M trial=2 work=exec wait_ms=40 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=mapped fetch=8M trial=2 work=meta wait_ms=350 loop_longest_pause_ms=30 requests=2 kib=16384 async_ready=0
+run root=mapped fetch=8M trial=2 work=files wait_ms=130 loop_longest_pause_ms=30 requests=1 kib=8192 async_ready=0
+run root=mapped fetch=8M trial=2 work=read wait_ms=20 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=mapped fetch=all trial=2 ready_ms=138 first_ms=141 requests_ready=0 kib_ready=0 async_ready_boot=1 private_kib_ready=8 private_kib_end=8
+run root=mapped fetch=all trial=2 work=exec wait_ms=40 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=mapped fetch=all trial=2 work=meta wait_ms=260 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=mapped fetch=all trial=2 work=files wait_ms=80 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=mapped fetch=all trial=2 work=read wait_ms=20 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=mapped fetch=2Mahead trial=2 ready_ms=134 first_ms=136 requests_ready=7 kib_ready=14336 async_ready_boot=1 private_kib_ready=8 private_kib_end=8
+run root=mapped fetch=2Mahead trial=2 work=exec wait_ms=40 loop_longest_pause_ms=10 requests=3 kib=6144 async_ready=0
+run root=mapped fetch=2Mahead trial=2 work=meta wait_ms=250 loop_longest_pause_ms=10 requests=11 kib=22528 async_ready=0
+run root=mapped fetch=2Mahead trial=2 work=files wait_ms=80 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=mapped fetch=2Mahead trial=2 work=read wait_ms=20 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=blk fetch=4K trial=2 ready_ms=754 first_ms=797 requests_ready=31 kib_ready=1000 async_ready_boot=1 private_kib_ready=- private_kib_end=-
+run root=blk fetch=4K trial=2 work=exec wait_ms=140 loop_longest_pause_ms=10 requests=5 kib=176 async_ready=0
+run root=blk fetch=4K trial=2 work=meta wait_ms=4430 loop_longest_pause_ms=20 requests=210 kib=2780 async_ready=0
+run root=blk fetch=4K trial=2 work=files wait_ms=22820 loop_longest_pause_ms=10 requests=1120 kib=4480 async_ready=0
+run root=blk fetch=4K trial=2 work=read wait_ms=660 loop_longest_pause_ms=10 requests=32 kib=2048 async_ready=0
+run root=blk fetch=64K trial=2 ready_ms=422 first_ms=465 requests_ready=14 kib_ready=1216 async_ready_boot=1 private_kib_ready=- private_kib_end=-
+run root=blk fetch=64K trial=2 work=exec wait_ms=80 loop_longest_pause_ms=10 requests=2 kib=128 async_ready=0
+run root=blk fetch=64K trial=2 work=meta wait_ms=1210 loop_longest_pause_ms=10 requests=49 kib=3136 async_ready=0
+run root=blk fetch=64K trial=2 work=files wait_ms=2140 loop_longest_pause_ms=10 requests=97 kib=6208 async_ready=0
+run root=blk fetch=64K trial=2 work=read wait_ms=650 loop_longest_pause_ms=10 requests=32 kib=2112 async_ready=0
+summary: median (min..max) over 3 runs
+root=blk    fetch=4K      | ready_ms=754 (745..755) | first_command_ms=797 (788..797) | requests_to_ready=30 (30..31) | kib_to_ready=996 (996..1000) | async_ready_at_first_command=1 (1..1) | private_kib_at_ready=- | private_kib_at_end=-
+root=blk    fetch=4K      work=exec  | wait_ms=140 (140..140) | loop_longest_pause_ms=10 (10..10) | requests=5 (5..5) | kib=176 (176..176) | async_ready=0 (0..0)
+root=blk    fetch=4K      work=meta  | wait_ms=4430 (4400..4450) | loop_longest_pause_ms=20 (10..20) | requests=211 (210..211) | kib=2784 (2780..2784) | async_ready=0 (0..0)
+root=blk    fetch=4K      work=files | wait_ms=22830 (22820..22830) | loop_longest_pause_ms=10 (10..10) | requests=1120 (1120..1120) | kib=4480 (4480..4480) | async_ready=0 (0..0)
+root=blk    fetch=4K      work=read  | wait_ms=660 (660..660) | loop_longest_pause_ms=10 (10..10) | requests=32 (32..32) | kib=2048 (2048..2048) | async_ready=0 (0..0)
+root=blk    fetch=64K     | ready_ms=417 (417..422) | first_command_ms=459 (459..465) | requests_to_ready=14 (14..14) | kib_to_ready=1216 (1216..1216) | async_ready_at_first_command=1 (1..1) | private_kib_at_ready=- | private_kib_at_end=-
+root=blk    fetch=64K     work=exec  | wait_ms=80 (80..80) | loop_longest_pause_ms=10 (10..10) | requests=2 (2..2) | kib=128 (128..128) | async_ready=0 (0..0)
+root=blk    fetch=64K     work=meta  | wait_ms=1220 (1210..1220) | loop_longest_pause_ms=10 (10..10) | requests=49 (49..49) | kib=3136 (3136..3136) | async_ready=0 (0..0)
+root=blk    fetch=64K     work=files | wait_ms=2140 (2120..2140) | loop_longest_pause_ms=10 (10..10) | requests=97 (97..97) | kib=6208 (6208..6208) | async_ready=0 (0..0)
+root=blk    fetch=64K     work=read  | wait_ms=650 (650..660) | loop_longest_pause_ms=10 (10..10) | requests=32 (32..32) | kib=2112 (2112..2112) | async_ready=0 (0..0)
+root=blk    fetch=2M      | ready_ms=181 (178..182) | first_command_ms=203 (200..204) | requests_to_ready=2 (2..2) | kib_to_ready=4096 (4096..4096) | async_ready_at_first_command=1 (1..1) | private_kib_at_ready=- | private_kib_at_end=-
+root=blk    fetch=2M      work=exec  | wait_ms=40 (40..50) | loop_longest_pause_ms=10 (10..10) | requests=0 (0..0) | kib=0 (0..0) | async_ready=0 (0..0)
+root=blk    fetch=2M      work=meta  | wait_ms=380 (370..400) | loop_longest_pause_ms=10 (10..10) | requests=6 (6..6) | kib=12288 (12288..12288) | async_ready=0 (0..0)
+root=blk    fetch=2M      work=files | wait_ms=420 (390..420) | loop_longest_pause_ms=10 (10..20) | requests=11 (11..11) | kib=22528 (22528..22528) | async_ready=0 (0..0)
+root=blk    fetch=2M      work=read  | wait_ms=60 (60..70) | loop_longest_pause_ms=10 (10..10) | requests=2 (2..2) | kib=4096 (4096..4096) | async_ready=0 (0..0)
+root=blk    fetch=8M      | ready_ms=171 (170..200) | first_command_ms=174 (173..201) | requests_to_ready=2 (2..2) | kib_to_ready=16384 (16384..16384) | async_ready_at_first_command=1 (1..1) | private_kib_at_ready=- | private_kib_at_end=-
+root=blk    fetch=8M      work=exec  | wait_ms=40 (40..40) | loop_longest_pause_ms=10 (10..10) | requests=0 (0..0) | kib=0 (0..0) | async_ready=0 (0..0)
+root=blk    fetch=8M      work=meta  | wait_ms=290 (280..320) | loop_longest_pause_ms=10 (10..10) | requests=2 (2..2) | kib=16384 (16384..16384) | async_ready=0 (0..0)
+root=blk    fetch=8M      work=files | wait_ms=210 (210..220) | loop_longest_pause_ms=10 (10..10) | requests=2 (2..2) | kib=16384 (16384..16384) | async_ready=0 (0..0)
+root=blk    fetch=8M      work=read  | wait_ms=30 (20..30) | loop_longest_pause_ms=10 (10..10) | requests=0 (0..0) | kib=0 (0..0) | async_ready=0 (0..0)
+root=blk    fetch=all     | ready_ms=130 (130..150) | first_command_ms=133 (133..152) | requests_to_ready=0 (0..0) | kib_to_ready=0 (0..0) | async_ready_at_first_command=1 (1..1) | private_kib_at_ready=- | private_kib_at_end=-
+root=blk    fetch=all     work=exec  | wait_ms=40 (40..40) | loop_longest_pause_ms=10 (10..10) | requests=0 (0..0) | kib=0 (0..0) | async_ready=0 (0..0)
+root=blk    fetch=all     work=meta  | wait_ms=260 (250..280) | loop_longest_pause_ms=10 (10..10) | requests=0 (0..0) | kib=0 (0..0) | async_ready=0 (0..0)
+root=blk    fetch=all     work=files | wait_ms=180 (180..190) | loop_longest_pause_ms=10 (10..10) | requests=0 (0..0) | kib=0 (0..0) | async_ready=0 (0..0)
+root=blk    fetch=all     work=read  | wait_ms=20 (20..30) | loop_longest_pause_ms=10 (10..10) | requests=0 (0..0) | kib=0 (0..0) | async_ready=0 (0..0)
+root=mapped fetch=4K      | ready_ms=2570 (2567..2585) | first_command_ms=3067 (3061..3081) | requests_to_ready=119 (119..119) | kib_to_ready=476 (476..476) | async_ready_at_first_command=90 (90..91) | private_kib_at_ready=572 (572..572) | private_kib_at_end=11244 (11244..11244)
+root=mapped fetch=4K      work=exec  | wait_ms=900 (890..930) | loop_longest_pause_ms=80 (80..80) | requests=43 (42..43) | kib=172 (168..172) | async_ready=39 (38..39)
+root=mapped fetch=4K      work=meta  | wait_ms=31350 (31300..31410) | loop_longest_pause_ms=2520 (2510..2520) | requests=831 (831..831) | kib=3324 (3324..3324) | async_ready=1 (1..1)
+root=mapped fetch=4K      work=files | wait_ms=48730 (48700..48860) | loop_longest_pause_ms=980 (970..990) | requests=1271 (1271..1272) | kib=5084 (5084..5088) | async_ready=0 (0..0)
+root=mapped fetch=4K      work=read  | wait_ms=21110 (21100..21120) | loop_longest_pause_ms=330 (330..490) | requests=522 (522..522) | kib=2088 (2088..2088) | async_ready=1 (1..1)
+root=mapped fetch=64K     | ready_ms=514 (512..515) | first_command_ms=578 (576..579) | requests_to_ready=18 (18..18) | kib_to_ready=1152 (1152..1152) | async_ready_at_first_command=12 (12..12) | private_kib_at_ready=88 (88..88) | private_kib_at_end=1612 (1612..1616)
+root=mapped fetch=64K     work=exec  | wait_ms=80 (80..80) | loop_longest_pause_ms=10 (10..10) | requests=2 (2..2) | kib=128 (128..128) | async_ready=2 (2..2)
+root=mapped fetch=64K     work=meta  | wait_ms=2210 (2210..2230) | loop_longest_pause_ms=70 (60..70) | requests=49 (49..49) | kib=3136 (3136..3136) | async_ready=0 (0..0)
+root=mapped fetch=64K     work=files | wait_ms=4260 (4260..4280) | loop_longest_pause_ms=270 (270..280) | requests=109 (109..109) | kib=6976 (6976..6976) | async_ready=0 (0..0)
+root=mapped fetch=64K     work=read  | wait_ms=1310 (1310..1320) | loop_longest_pause_ms=40 (40..40) | requests=32 (32..32) | kib=2048 (2048..2048) | async_ready=0 (0..0)
+root=mapped fetch=2M      | ready_ms=187 (181..188) | first_command_ms=231 (224..233) | requests_to_ready=2 (2..2) | kib_to_ready=4096 (4096..4096) | async_ready_at_first_command=1 (1..1) | private_kib_at_ready=20 (20..20) | private_kib_at_end=92 (92..92)
+root=mapped fetch=2M      work=exec  | wait_ms=40 (30..40) | loop_longest_pause_ms=10 (10..10) | requests=0 (0..0) | kib=0 (0..0) | async_ready=0 (0..0)
+root=mapped fetch=2M      work=meta  | wait_ms=500 (500..510) | loop_longest_pause_ms=30 (20..30) | requests=6 (6..6) | kib=12288 (12288..12288) | async_ready=0 (0..0)
+root=mapped fetch=2M      work=files | wait_ms=530 (530..530) | loop_longest_pause_ms=30 (30..30) | requests=11 (11..11) | kib=22528 (22528..22528) | async_ready=0 (0..0)
+root=mapped fetch=2M      work=read  | wait_ms=50 (50..60) | loop_longest_pause_ms=20 (20..20) | requests=1 (1..1) | kib=2048 (2048..2048) | async_ready=0 (0..0)
+root=mapped fetch=8M      | ready_ms=183 (178..185) | first_command_ms=206 (202..208) | requests_to_ready=2 (2..2) | kib_to_ready=16384 (16384..16384) | async_ready_at_first_command=1 (1..1) | private_kib_at_ready=16 (16..16) | private_kib_at_end=28 (28..28)
+root=mapped fetch=8M      work=exec  | wait_ms=40 (30..40) | loop_longest_pause_ms=10 (10..10) | requests=0 (0..0) | kib=0 (0..0) | async_ready=0 (0..0)
+root=mapped fetch=8M      work=meta  | wait_ms=350 (340..350) | loop_longest_pause_ms=30 (30..30) | requests=2 (2..2) | kib=16384 (16384..16384) | async_ready=0 (0..0)
+root=mapped fetch=8M      work=files | wait_ms=130 (120..130) | loop_longest_pause_ms=20 (20..30) | requests=1 (1..1) | kib=8192 (8192..8192) | async_ready=0 (0..0)
+root=mapped fetch=8M      work=read  | wait_ms=20 (10..20) | loop_longest_pause_ms=10 (10..10) | requests=0 (0..0) | kib=0 (0..0) | async_ready=0 (0..0)
+root=mapped fetch=all     | ready_ms=136 (133..138) | first_command_ms=139 (137..141) | requests_to_ready=0 (0..0) | kib_to_ready=0 (0..0) | async_ready_at_first_command=1 (1..1) | private_kib_at_ready=8 (8..8) | private_kib_at_end=8 (8..8)
+root=mapped fetch=all     work=exec  | wait_ms=40 (30..40) | loop_longest_pause_ms=10 (10..10) | requests=0 (0..0) | kib=0 (0..0) | async_ready=0 (0..0)
+root=mapped fetch=all     work=meta  | wait_ms=260 (250..260) | loop_longest_pause_ms=10 (10..10) | requests=0 (0..0) | kib=0 (0..0) | async_ready=0 (0..0)
+root=mapped fetch=all     work=files | wait_ms=90 (80..90) | loop_longest_pause_ms=10 (10..10) | requests=0 (0..0) | kib=0 (0..0) | async_ready=0 (0..0)
+root=mapped fetch=all     work=read  | wait_ms=20 (10..20) | loop_longest_pause_ms=10 (10..10) | requests=0 (0..0) | kib=0 (0..0) | async_ready=0 (0..0)
+root=mapped fetch=2Mahead | ready_ms=134 (131..134) | first_command_ms=136 (134..137) | requests_to_ready=7 (7..7) | kib_to_ready=14336 (14336..14336) | async_ready_at_first_command=1 (1..1) | private_kib_at_ready=8 (8..8) | private_kib_at_end=8 (8..8)
+root=mapped fetch=2Mahead work=exec  | wait_ms=40 (30..40) | loop_longest_pause_ms=10 (10..10) | requests=3 (3..3) | kib=6144 (6144..6144) | async_ready=0 (0..0)
+root=mapped fetch=2Mahead work=meta  | wait_ms=250 (250..260) | loop_longest_pause_ms=10 (10..10) | requests=11 (11..11) | kib=22528 (22528..22528) | async_ready=0 (0..0)
+root=mapped fetch=2Mahead work=files | wait_ms=80 (80..80) | loop_longest_pause_ms=10 (10..10) | requests=0 (0..0) | kib=0 (0..0) | async_ready=0 (0..0)
+root=mapped fetch=2Mahead work=read  | wait_ms=20 (10..20) | loop_longest_pause_ms=10 (10..10) | requests=0 (0..0) | kib=0 (0..0) | async_ready=0 (0..0)
+bench exit 0
+=== tmpfs invocation 1 mbit=unset 2026-12-02T12:36:24Z load 6.56 6.52 6.59
+mapped_ahead: trials=3 origin_delay_ms=20 origin_mbit=unlimited ram_mib=256 image_mib=64 vcpus=1 (override with RVISOR_VIVID_TRIALS=<n>, RVISOR_VIVID_ORIGIN_DELAY_MS=<n>, RVISOR_VIVID_ORIGIN_MBIT=<n>)
+image: the fixture's root file system and CORPUS dirs=160 files_a_dir=56 image_used_kib=39608 umount=0
+2Mahead: supplies 22 windows of 2 MiB, in the order a run before the trials asked
+run root=blk fetch=4K trial=0 ready_ms=748 first_ms=792 requests_ready=30 kib_ready=996 async_ready_boot=1 private_kib_ready=- private_kib_end=-
+run root=blk fetch=4K trial=0 work=exec wait_ms=140 loop_longest_pause_ms=10 requests=5 kib=176 async_ready=0
+run root=blk fetch=4K trial=0 work=meta wait_ms=4460 loop_longest_pause_ms=20 requests=211 kib=2784 async_ready=0
+run root=blk fetch=4K trial=0 work=files wait_ms=22830 loop_longest_pause_ms=20 requests=1120 kib=4480 async_ready=0
+run root=blk fetch=4K trial=0 work=read wait_ms=670 loop_longest_pause_ms=10 requests=32 kib=2048 async_ready=0
+run root=blk fetch=64K trial=0 ready_ms=430 first_ms=472 requests_ready=14 kib_ready=1216 async_ready_boot=1 private_kib_ready=- private_kib_end=-
+run root=blk fetch=64K trial=0 work=exec wait_ms=80 loop_longest_pause_ms=10 requests=2 kib=128 async_ready=0
+run root=blk fetch=64K trial=0 work=meta wait_ms=1190 loop_longest_pause_ms=10 requests=47 kib=3008 async_ready=0
+run root=blk fetch=64K trial=0 work=files wait_ms=2150 loop_longest_pause_ms=10 requests=98 kib=6272 async_ready=0
+run root=blk fetch=64K trial=0 work=read wait_ms=660 loop_longest_pause_ms=10 requests=32 kib=2112 async_ready=0
+run root=blk fetch=2M trial=0 ready_ms=190 first_ms=212 requests_ready=2 kib_ready=4096 async_ready_boot=1 private_kib_ready=- private_kib_end=-
+run root=blk fetch=2M trial=0 work=exec wait_ms=40 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=blk fetch=2M trial=0 work=meta wait_ms=350 loop_longest_pause_ms=10 requests=4 kib=8192 async_ready=0
+run root=blk fetch=2M trial=0 work=files wait_ms=450 loop_longest_pause_ms=10 requests=13 kib=26624 async_ready=0
+run root=blk fetch=2M trial=0 work=read wait_ms=70 loop_longest_pause_ms=10 requests=2 kib=4096 async_ready=0
+run root=blk fetch=8M trial=0 ready_ms=190 first_ms=193 requests_ready=2 kib_ready=16384 async_ready_boot=1 private_kib_ready=- private_kib_end=-
+run root=blk fetch=8M trial=0 work=exec wait_ms=40 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=blk fetch=8M trial=0 work=meta wait_ms=310 loop_longest_pause_ms=10 requests=2 kib=16384 async_ready=0
+run root=blk fetch=8M trial=0 work=files wait_ms=220 loop_longest_pause_ms=10 requests=2 kib=16384 async_ready=0
+run root=blk fetch=8M trial=0 work=read wait_ms=20 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=blk fetch=all trial=0 ready_ms=145 first_ms=147 requests_ready=0 kib_ready=0 async_ready_boot=1 private_kib_ready=- private_kib_end=-
+run root=blk fetch=all trial=0 work=exec wait_ms=40 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=blk fetch=all trial=0 work=meta wait_ms=280 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=blk fetch=all trial=0 work=files wait_ms=180 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=blk fetch=all trial=0 work=read wait_ms=20 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=mapped fetch=4K trial=0 ready_ms=2591 first_ms=3086 requests_ready=119 kib_ready=476 async_ready_boot=91 private_kib_ready=572 private_kib_end=11248
+run root=mapped fetch=4K trial=0 work=exec wait_ms=880 loop_longest_pause_ms=80 requests=42 kib=168 async_ready=38
+run root=mapped fetch=4K trial=0 work=meta wait_ms=31440 loop_longest_pause_ms=2520 requests=831 kib=3324 async_ready=1
+run root=mapped fetch=4K trial=0 work=files wait_ms=48790 loop_longest_pause_ms=990 requests=1273 kib=5092 async_ready=0
+run root=mapped fetch=4K trial=0 work=read wait_ms=21140 loop_longest_pause_ms=340 requests=522 kib=2088 async_ready=1
+run root=mapped fetch=64K trial=0 ready_ms=521 first_ms=585 requests_ready=18 kib_ready=1152 async_ready_boot=12 private_kib_ready=88 private_kib_end=1612
+run root=mapped fetch=64K trial=0 work=exec wait_ms=80 loop_longest_pause_ms=10 requests=2 kib=128 async_ready=2
+run root=mapped fetch=64K trial=0 work=meta wait_ms=2150 loop_longest_pause_ms=70 requests=47 kib=3008 async_ready=0
+run root=mapped fetch=64K trial=0 work=files wait_ms=4340 loop_longest_pause_ms=280 requests=110 kib=7040 async_ready=0
+run root=mapped fetch=64K trial=0 work=read wait_ms=1330 loop_longest_pause_ms=40 requests=32 kib=2048 async_ready=0
+run root=mapped fetch=2M trial=0 ready_ms=187 first_ms=231 requests_ready=2 kib_ready=4096 async_ready_boot=1 private_kib_ready=20 private_kib_end=92
+run root=mapped fetch=2M trial=0 work=exec wait_ms=40 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=mapped fetch=2M trial=0 work=meta wait_ms=420 loop_longest_pause_ms=30 requests=4 kib=8192 async_ready=0
+run root=mapped fetch=2M trial=0 work=files wait_ms=610 loop_longest_pause_ms=30 requests=13 kib=26624 async_ready=0
+run root=mapped fetch=2M trial=0 work=read wait_ms=50 loop_longest_pause_ms=20 requests=1 kib=2048 async_ready=0
+run root=mapped fetch=8M trial=0 ready_ms=186 first_ms=210 requests_ready=2 kib_ready=16384 async_ready_boot=1 private_kib_ready=16 private_kib_end=28
+run root=mapped fetch=8M trial=0 work=exec wait_ms=30 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=mapped fetch=8M trial=0 work=meta wait_ms=340 loop_longest_pause_ms=30 requests=2 kib=16384 async_ready=0
+run root=mapped fetch=8M trial=0 work=files wait_ms=120 loop_longest_pause_ms=20 requests=1 kib=8192 async_ready=0
+run root=mapped fetch=8M trial=0 work=read wait_ms=10 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=mapped fetch=all trial=0 ready_ms=136 first_ms=139 requests_ready=0 kib_ready=0 async_ready_boot=1 private_kib_ready=8 private_kib_end=8
+run root=mapped fetch=all trial=0 work=exec wait_ms=40 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=mapped fetch=all trial=0 work=meta wait_ms=260 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=mapped fetch=all trial=0 work=files wait_ms=80 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=mapped fetch=all trial=0 work=read wait_ms=20 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=mapped fetch=2Mahead trial=0 ready_ms=139 first_ms=142 requests_ready=7 kib_ready=14336 async_ready_boot=1 private_kib_ready=8 private_kib_end=8
+run root=mapped fetch=2Mahead trial=0 work=exec wait_ms=40 loop_longest_pause_ms=10 requests=3 kib=6144 async_ready=0
+run root=mapped fetch=2Mahead trial=0 work=meta wait_ms=260 loop_longest_pause_ms=10 requests=11 kib=22528 async_ready=0
+run root=mapped fetch=2Mahead trial=0 work=files wait_ms=80 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=mapped fetch=2Mahead trial=0 work=read wait_ms=20 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=blk fetch=64K trial=1 ready_ms=417 first_ms=460 requests_ready=14 kib_ready=1216 async_ready_boot=1 private_kib_ready=- private_kib_end=-
+run root=blk fetch=64K trial=1 work=exec wait_ms=80 loop_longest_pause_ms=10 requests=2 kib=128 async_ready=0
+run root=blk fetch=64K trial=1 work=meta wait_ms=1230 loop_longest_pause_ms=10 requests=47 kib=3008 async_ready=0
+run root=blk fetch=64K trial=1 work=files wait_ms=2170 loop_longest_pause_ms=10 requests=98 kib=6272 async_ready=0
+run root=blk fetch=64K trial=1 work=read wait_ms=650 loop_longest_pause_ms=10 requests=32 kib=2112 async_ready=0
+run root=blk fetch=2M trial=1 ready_ms=177 first_ms=199 requests_ready=2 kib_ready=4096 async_ready_boot=1 private_kib_ready=- private_kib_end=-
+run root=blk fetch=2M trial=1 work=exec wait_ms=40 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=blk fetch=2M trial=1 work=meta wait_ms=340 loop_longest_pause_ms=10 requests=4 kib=8192 async_ready=0
+run root=blk fetch=2M trial=1 work=files wait_ms=450 loop_longest_pause_ms=10 requests=13 kib=26624 async_ready=0
+run root=blk fetch=2M trial=1 work=read wait_ms=60 loop_longest_pause_ms=10 requests=2 kib=4096 async_ready=0
+run root=blk fetch=8M trial=1 ready_ms=178 first_ms=180 requests_ready=2 kib_ready=16384 async_ready_boot=1 private_kib_ready=- private_kib_end=-
+run root=blk fetch=8M trial=1 work=exec wait_ms=40 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=blk fetch=8M trial=1 work=meta wait_ms=300 loop_longest_pause_ms=10 requests=2 kib=16384 async_ready=0
+run root=blk fetch=8M trial=1 work=files wait_ms=220 loop_longest_pause_ms=10 requests=2 kib=16384 async_ready=0
+run root=blk fetch=8M trial=1 work=read wait_ms=20 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=blk fetch=all trial=1 ready_ms=137 first_ms=138 requests_ready=0 kib_ready=0 async_ready_boot=1 private_kib_ready=- private_kib_end=-
+run root=blk fetch=all trial=1 work=exec wait_ms=40 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=blk fetch=all trial=1 work=meta wait_ms=260 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=blk fetch=all trial=1 work=files wait_ms=200 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=blk fetch=all trial=1 work=read wait_ms=30 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=mapped fetch=4K trial=1 ready_ms=2591 first_ms=3089 requests_ready=119 kib_ready=476 async_ready_boot=90 private_kib_ready=572 private_kib_end=11248
+run root=mapped fetch=4K trial=1 work=exec wait_ms=920 loop_longest_pause_ms=80 requests=43 kib=172 async_ready=39
+run root=mapped fetch=4K trial=1 work=meta wait_ms=31470 loop_longest_pause_ms=2530 requests=832 kib=3328 async_ready=1
+run root=mapped fetch=4K trial=1 work=files wait_ms=48770 loop_longest_pause_ms=980 requests=1272 kib=5088 async_ready=0
+run root=mapped fetch=4K trial=1 work=read wait_ms=21130 loop_longest_pause_ms=330 requests=522 kib=2088 async_ready=1
+run root=mapped fetch=64K trial=1 ready_ms=521 first_ms=585 requests_ready=18 kib_ready=1152 async_ready_boot=12 private_kib_ready=88 private_kib_end=1612
+run root=mapped fetch=64K trial=1 work=exec wait_ms=80 loop_longest_pause_ms=10 requests=2 kib=128 async_ready=2
+run root=mapped fetch=64K trial=1 work=meta wait_ms=2140 loop_longest_pause_ms=70 requests=47 kib=3008 async_ready=0
+run root=mapped fetch=64K trial=1 work=files wait_ms=4300 loop_longest_pause_ms=280 requests=110 kib=7040 async_ready=0
+run root=mapped fetch=64K trial=1 work=read wait_ms=1310 loop_longest_pause_ms=40 requests=32 kib=2048 async_ready=0
+run root=mapped fetch=2M trial=1 ready_ms=194 first_ms=238 requests_ready=2 kib_ready=4096 async_ready_boot=1 private_kib_ready=20 private_kib_end=92
+run root=mapped fetch=2M trial=1 work=exec wait_ms=40 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=mapped fetch=2M trial=1 work=meta wait_ms=450 loop_longest_pause_ms=30 requests=4 kib=8192 async_ready=0
+run root=mapped fetch=2M trial=1 work=files wait_ms=620 loop_longest_pause_ms=30 requests=13 kib=26624 async_ready=0
+run root=mapped fetch=2M trial=1 work=read wait_ms=70 loop_longest_pause_ms=20 requests=1 kib=2048 async_ready=0
+run root=mapped fetch=8M trial=1 ready_ms=194 first_ms=217 requests_ready=2 kib_ready=16384 async_ready_boot=1 private_kib_ready=16 private_kib_end=28
+run root=mapped fetch=8M trial=1 work=exec wait_ms=40 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=mapped fetch=8M trial=1 work=meta wait_ms=350 loop_longest_pause_ms=30 requests=2 kib=16384 async_ready=0
+run root=mapped fetch=8M trial=1 work=files wait_ms=120 loop_longest_pause_ms=20 requests=1 kib=8192 async_ready=0
+run root=mapped fetch=8M trial=1 work=read wait_ms=10 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=mapped fetch=all trial=1 ready_ms=138 first_ms=141 requests_ready=0 kib_ready=0 async_ready_boot=1 private_kib_ready=8 private_kib_end=8
+run root=mapped fetch=all trial=1 work=exec wait_ms=40 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=mapped fetch=all trial=1 work=meta wait_ms=260 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=mapped fetch=all trial=1 work=files wait_ms=80 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=mapped fetch=all trial=1 work=read wait_ms=20 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=mapped fetch=2Mahead trial=1 ready_ms=144 first_ms=147 requests_ready=7 kib_ready=14336 async_ready_boot=1 private_kib_ready=8 private_kib_end=8
+run root=mapped fetch=2Mahead trial=1 work=exec wait_ms=40 loop_longest_pause_ms=10 requests=3 kib=6144 async_ready=0
+run root=mapped fetch=2Mahead trial=1 work=meta wait_ms=270 loop_longest_pause_ms=10 requests=11 kib=22528 async_ready=0
+run root=mapped fetch=2Mahead trial=1 work=files wait_ms=90 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=mapped fetch=2Mahead trial=1 work=read wait_ms=20 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=blk fetch=4K trial=1 ready_ms=746 first_ms=788 requests_ready=30 kib_ready=996 async_ready_boot=1 private_kib_ready=- private_kib_end=-
+run root=blk fetch=4K trial=1 work=exec wait_ms=140 loop_longest_pause_ms=10 requests=5 kib=176 async_ready=0
+run root=blk fetch=4K trial=1 work=meta wait_ms=4420 loop_longest_pause_ms=10 requests=211 kib=2784 async_ready=0
+run root=blk fetch=4K trial=1 work=files wait_ms=22800 loop_longest_pause_ms=20 requests=1120 kib=4480 async_ready=0
+run root=blk fetch=4K trial=1 work=read wait_ms=680 loop_longest_pause_ms=10 requests=32 kib=2048 async_ready=0
+run root=blk fetch=2M trial=2 ready_ms=180 first_ms=202 requests_ready=2 kib_ready=4096 async_ready_boot=1 private_kib_ready=- private_kib_end=-
+run root=blk fetch=2M trial=2 work=exec wait_ms=40 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=blk fetch=2M trial=2 work=meta wait_ms=330 loop_longest_pause_ms=10 requests=4 kib=8192 async_ready=0
+run root=blk fetch=2M trial=2 work=files wait_ms=440 loop_longest_pause_ms=10 requests=13 kib=26624 async_ready=0
+run root=blk fetch=2M trial=2 work=read wait_ms=60 loop_longest_pause_ms=10 requests=2 kib=4096 async_ready=0
+run root=blk fetch=8M trial=2 ready_ms=178 first_ms=179 requests_ready=2 kib_ready=16384 async_ready_boot=1 private_kib_ready=- private_kib_end=-
+run root=blk fetch=8M trial=2 work=exec wait_ms=40 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=blk fetch=8M trial=2 work=meta wait_ms=300 loop_longest_pause_ms=10 requests=2 kib=16384 async_ready=0
+run root=blk fetch=8M trial=2 work=files wait_ms=210 loop_longest_pause_ms=10 requests=2 kib=16384 async_ready=0
+run root=blk fetch=8M trial=2 work=read wait_ms=20 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=blk fetch=all trial=2 ready_ms=133 first_ms=135 requests_ready=0 kib_ready=0 async_ready_boot=1 private_kib_ready=- private_kib_end=-
+run root=blk fetch=all trial=2 work=exec wait_ms=40 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=blk fetch=all trial=2 work=meta wait_ms=250 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=blk fetch=all trial=2 work=files wait_ms=170 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=blk fetch=all trial=2 work=read wait_ms=20 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=mapped fetch=4K trial=2 ready_ms=2582 first_ms=3078 requests_ready=119 kib_ready=476 async_ready_boot=91 private_kib_ready=572 private_kib_end=11244
+run root=mapped fetch=4K trial=2 work=exec wait_ms=900 loop_longest_pause_ms=80 requests=42 kib=168 async_ready=38
+run root=mapped fetch=4K trial=2 work=meta wait_ms=31400 loop_longest_pause_ms=2520 requests=832 kib=3328 async_ready=1
+run root=mapped fetch=4K trial=2 work=files wait_ms=48780 loop_longest_pause_ms=980 requests=1271 kib=5084 async_ready=0
+run root=mapped fetch=4K trial=2 work=read wait_ms=21170 loop_longest_pause_ms=340 requests=522 kib=2088 async_ready=1
+run root=mapped fetch=64K trial=2 ready_ms=524 first_ms=588 requests_ready=18 kib_ready=1152 async_ready_boot=12 private_kib_ready=88 private_kib_end=1612
+run root=mapped fetch=64K trial=2 work=exec wait_ms=90 loop_longest_pause_ms=10 requests=2 kib=128 async_ready=2
+run root=mapped fetch=64K trial=2 work=meta wait_ms=2150 loop_longest_pause_ms=70 requests=47 kib=3008 async_ready=0
+run root=mapped fetch=64K trial=2 work=files wait_ms=4310 loop_longest_pause_ms=270 requests=110 kib=7040 async_ready=0
+run root=mapped fetch=64K trial=2 work=read wait_ms=1330 loop_longest_pause_ms=50 requests=32 kib=2048 async_ready=0
+run root=mapped fetch=2M trial=2 ready_ms=191 first_ms=235 requests_ready=2 kib_ready=4096 async_ready_boot=1 private_kib_ready=20 private_kib_end=92
+run root=mapped fetch=2M trial=2 work=exec wait_ms=40 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=mapped fetch=2M trial=2 work=meta wait_ms=440 loop_longest_pause_ms=30 requests=4 kib=8192 async_ready=0
+run root=mapped fetch=2M trial=2 work=files wait_ms=610 loop_longest_pause_ms=30 requests=13 kib=26624 async_ready=0
+run root=mapped fetch=2M trial=2 work=read wait_ms=60 loop_longest_pause_ms=20 requests=1 kib=2048 async_ready=0
+run root=mapped fetch=8M trial=2 ready_ms=193 first_ms=216 requests_ready=2 kib_ready=16384 async_ready_boot=1 private_kib_ready=16 private_kib_end=28
+run root=mapped fetch=8M trial=2 work=exec wait_ms=40 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=mapped fetch=8M trial=2 work=meta wait_ms=360 loop_longest_pause_ms=20 requests=2 kib=16384 async_ready=0
+run root=mapped fetch=8M trial=2 work=files wait_ms=130 loop_longest_pause_ms=20 requests=1 kib=8192 async_ready=0
+run root=mapped fetch=8M trial=2 work=read wait_ms=20 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=mapped fetch=all trial=2 ready_ms=151 first_ms=154 requests_ready=0 kib_ready=0 async_ready_boot=1 private_kib_ready=8 private_kib_end=8
+run root=mapped fetch=all trial=2 work=exec wait_ms=40 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=mapped fetch=all trial=2 work=meta wait_ms=270 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=mapped fetch=all trial=2 work=files wait_ms=80 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=mapped fetch=all trial=2 work=read wait_ms=10 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=mapped fetch=2Mahead trial=2 ready_ms=145 first_ms=147 requests_ready=7 kib_ready=14336 async_ready_boot=1 private_kib_ready=8 private_kib_end=8
+run root=mapped fetch=2Mahead trial=2 work=exec wait_ms=40 loop_longest_pause_ms=10 requests=2 kib=4096 async_ready=0
+run root=mapped fetch=2Mahead trial=2 work=meta wait_ms=270 loop_longest_pause_ms=10 requests=11 kib=22528 async_ready=0
+run root=mapped fetch=2Mahead trial=2 work=files wait_ms=90 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=mapped fetch=2Mahead trial=2 work=read wait_ms=20 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=blk fetch=4K trial=2 ready_ms=747 first_ms=789 requests_ready=30 kib_ready=996 async_ready_boot=1 private_kib_ready=- private_kib_end=-
+run root=blk fetch=4K trial=2 work=exec wait_ms=140 loop_longest_pause_ms=10 requests=5 kib=176 async_ready=0
+run root=blk fetch=4K trial=2 work=meta wait_ms=4420 loop_longest_pause_ms=10 requests=211 kib=2784 async_ready=0
+run root=blk fetch=4K trial=2 work=files wait_ms=22820 loop_longest_pause_ms=20 requests=1120 kib=4480 async_ready=0
+run root=blk fetch=4K trial=2 work=read wait_ms=670 loop_longest_pause_ms=10 requests=32 kib=2048 async_ready=0
+run root=blk fetch=64K trial=2 ready_ms=427 first_ms=469 requests_ready=14 kib_ready=1216 async_ready_boot=1 private_kib_ready=- private_kib_end=-
+run root=blk fetch=64K trial=2 work=exec wait_ms=80 loop_longest_pause_ms=10 requests=2 kib=128 async_ready=0
+run root=blk fetch=64K trial=2 work=meta wait_ms=1190 loop_longest_pause_ms=10 requests=47 kib=3008 async_ready=0
+run root=blk fetch=64K trial=2 work=files wait_ms=2170 loop_longest_pause_ms=10 requests=98 kib=6272 async_ready=0
+run root=blk fetch=64K trial=2 work=read wait_ms=650 loop_longest_pause_ms=10 requests=32 kib=2112 async_ready=0
+summary: median (min..max) over 3 runs
+root=blk    fetch=4K      | ready_ms=747 (746..748) | first_command_ms=789 (788..792) | requests_to_ready=30 (30..30) | kib_to_ready=996 (996..996) | async_ready_at_first_command=1 (1..1) | private_kib_at_ready=- | private_kib_at_end=-
+root=blk    fetch=4K      work=exec  | wait_ms=140 (140..140) | loop_longest_pause_ms=10 (10..10) | requests=5 (5..5) | kib=176 (176..176) | async_ready=0 (0..0)
+root=blk    fetch=4K      work=meta  | wait_ms=4420 (4420..4460) | loop_longest_pause_ms=10 (10..20) | requests=211 (211..211) | kib=2784 (2784..2784) | async_ready=0 (0..0)
+root=blk    fetch=4K      work=files | wait_ms=22820 (22800..22830) | loop_longest_pause_ms=20 (20..20) | requests=1120 (1120..1120) | kib=4480 (4480..4480) | async_ready=0 (0..0)
+root=blk    fetch=4K      work=read  | wait_ms=670 (670..680) | loop_longest_pause_ms=10 (10..10) | requests=32 (32..32) | kib=2048 (2048..2048) | async_ready=0 (0..0)
+root=blk    fetch=64K     | ready_ms=427 (417..430) | first_command_ms=469 (460..472) | requests_to_ready=14 (14..14) | kib_to_ready=1216 (1216..1216) | async_ready_at_first_command=1 (1..1) | private_kib_at_ready=- | private_kib_at_end=-
+root=blk    fetch=64K     work=exec  | wait_ms=80 (80..80) | loop_longest_pause_ms=10 (10..10) | requests=2 (2..2) | kib=128 (128..128) | async_ready=0 (0..0)
+root=blk    fetch=64K     work=meta  | wait_ms=1190 (1190..1230) | loop_longest_pause_ms=10 (10..10) | requests=47 (47..47) | kib=3008 (3008..3008) | async_ready=0 (0..0)
+root=blk    fetch=64K     work=files | wait_ms=2170 (2150..2170) | loop_longest_pause_ms=10 (10..10) | requests=98 (98..98) | kib=6272 (6272..6272) | async_ready=0 (0..0)
+root=blk    fetch=64K     work=read  | wait_ms=650 (650..660) | loop_longest_pause_ms=10 (10..10) | requests=32 (32..32) | kib=2112 (2112..2112) | async_ready=0 (0..0)
+root=blk    fetch=2M      | ready_ms=180 (177..190) | first_command_ms=202 (199..212) | requests_to_ready=2 (2..2) | kib_to_ready=4096 (4096..4096) | async_ready_at_first_command=1 (1..1) | private_kib_at_ready=- | private_kib_at_end=-
+root=blk    fetch=2M      work=exec  | wait_ms=40 (40..40) | loop_longest_pause_ms=10 (10..10) | requests=0 (0..0) | kib=0 (0..0) | async_ready=0 (0..0)
+root=blk    fetch=2M      work=meta  | wait_ms=340 (330..350) | loop_longest_pause_ms=10 (10..10) | requests=4 (4..4) | kib=8192 (8192..8192) | async_ready=0 (0..0)
+root=blk    fetch=2M      work=files | wait_ms=450 (440..450) | loop_longest_pause_ms=10 (10..10) | requests=13 (13..13) | kib=26624 (26624..26624) | async_ready=0 (0..0)
+root=blk    fetch=2M      work=read  | wait_ms=60 (60..70) | loop_longest_pause_ms=10 (10..10) | requests=2 (2..2) | kib=4096 (4096..4096) | async_ready=0 (0..0)
+root=blk    fetch=8M      | ready_ms=178 (178..190) | first_command_ms=180 (179..193) | requests_to_ready=2 (2..2) | kib_to_ready=16384 (16384..16384) | async_ready_at_first_command=1 (1..1) | private_kib_at_ready=- | private_kib_at_end=-
+root=blk    fetch=8M      work=exec  | wait_ms=40 (40..40) | loop_longest_pause_ms=10 (10..10) | requests=0 (0..0) | kib=0 (0..0) | async_ready=0 (0..0)
+root=blk    fetch=8M      work=meta  | wait_ms=300 (300..310) | loop_longest_pause_ms=10 (10..10) | requests=2 (2..2) | kib=16384 (16384..16384) | async_ready=0 (0..0)
+root=blk    fetch=8M      work=files | wait_ms=220 (210..220) | loop_longest_pause_ms=10 (10..10) | requests=2 (2..2) | kib=16384 (16384..16384) | async_ready=0 (0..0)
+root=blk    fetch=8M      work=read  | wait_ms=20 (20..20) | loop_longest_pause_ms=10 (10..10) | requests=0 (0..0) | kib=0 (0..0) | async_ready=0 (0..0)
+root=blk    fetch=all     | ready_ms=137 (133..145) | first_command_ms=138 (135..147) | requests_to_ready=0 (0..0) | kib_to_ready=0 (0..0) | async_ready_at_first_command=1 (1..1) | private_kib_at_ready=- | private_kib_at_end=-
+root=blk    fetch=all     work=exec  | wait_ms=40 (40..40) | loop_longest_pause_ms=10 (10..10) | requests=0 (0..0) | kib=0 (0..0) | async_ready=0 (0..0)
+root=blk    fetch=all     work=meta  | wait_ms=260 (250..280) | loop_longest_pause_ms=10 (10..10) | requests=0 (0..0) | kib=0 (0..0) | async_ready=0 (0..0)
+root=blk    fetch=all     work=files | wait_ms=180 (170..200) | loop_longest_pause_ms=10 (10..10) | requests=0 (0..0) | kib=0 (0..0) | async_ready=0 (0..0)
+root=blk    fetch=all     work=read  | wait_ms=20 (20..30) | loop_longest_pause_ms=10 (10..10) | requests=0 (0..0) | kib=0 (0..0) | async_ready=0 (0..0)
+root=mapped fetch=4K      | ready_ms=2591 (2582..2591) | first_command_ms=3086 (3078..3089) | requests_to_ready=119 (119..119) | kib_to_ready=476 (476..476) | async_ready_at_first_command=91 (90..91) | private_kib_at_ready=572 (572..572) | private_kib_at_end=11248 (11244..11248)
+root=mapped fetch=4K      work=exec  | wait_ms=900 (880..920) | loop_longest_pause_ms=80 (80..80) | requests=42 (42..43) | kib=168 (168..172) | async_ready=38 (38..39)
+root=mapped fetch=4K      work=meta  | wait_ms=31440 (31400..31470) | loop_longest_pause_ms=2520 (2520..2530) | requests=832 (831..832) | kib=3328 (3324..3328) | async_ready=1 (1..1)
+root=mapped fetch=4K      work=files | wait_ms=48780 (48770..48790) | loop_longest_pause_ms=980 (980..990) | requests=1272 (1271..1273) | kib=5088 (5084..5092) | async_ready=0 (0..0)
+root=mapped fetch=4K      work=read  | wait_ms=21140 (21130..21170) | loop_longest_pause_ms=340 (330..340) | requests=522 (522..522) | kib=2088 (2088..2088) | async_ready=1 (1..1)
+root=mapped fetch=64K     | ready_ms=521 (521..524) | first_command_ms=585 (585..588) | requests_to_ready=18 (18..18) | kib_to_ready=1152 (1152..1152) | async_ready_at_first_command=12 (12..12) | private_kib_at_ready=88 (88..88) | private_kib_at_end=1612 (1612..1612)
+root=mapped fetch=64K     work=exec  | wait_ms=80 (80..90) | loop_longest_pause_ms=10 (10..10) | requests=2 (2..2) | kib=128 (128..128) | async_ready=2 (2..2)
+root=mapped fetch=64K     work=meta  | wait_ms=2150 (2140..2150) | loop_longest_pause_ms=70 (70..70) | requests=47 (47..47) | kib=3008 (3008..3008) | async_ready=0 (0..0)
+root=mapped fetch=64K     work=files | wait_ms=4310 (4300..4340) | loop_longest_pause_ms=280 (270..280) | requests=110 (110..110) | kib=7040 (7040..7040) | async_ready=0 (0..0)
+root=mapped fetch=64K     work=read  | wait_ms=1330 (1310..1330) | loop_longest_pause_ms=40 (40..50) | requests=32 (32..32) | kib=2048 (2048..2048) | async_ready=0 (0..0)
+root=mapped fetch=2M      | ready_ms=191 (187..194) | first_command_ms=235 (231..238) | requests_to_ready=2 (2..2) | kib_to_ready=4096 (4096..4096) | async_ready_at_first_command=1 (1..1) | private_kib_at_ready=20 (20..20) | private_kib_at_end=92 (92..92)
+root=mapped fetch=2M      work=exec  | wait_ms=40 (40..40) | loop_longest_pause_ms=10 (10..10) | requests=0 (0..0) | kib=0 (0..0) | async_ready=0 (0..0)
+root=mapped fetch=2M      work=meta  | wait_ms=440 (420..450) | loop_longest_pause_ms=30 (30..30) | requests=4 (4..4) | kib=8192 (8192..8192) | async_ready=0 (0..0)
+root=mapped fetch=2M      work=files | wait_ms=610 (610..620) | loop_longest_pause_ms=30 (30..30) | requests=13 (13..13) | kib=26624 (26624..26624) | async_ready=0 (0..0)
+root=mapped fetch=2M      work=read  | wait_ms=60 (50..70) | loop_longest_pause_ms=20 (20..20) | requests=1 (1..1) | kib=2048 (2048..2048) | async_ready=0 (0..0)
+root=mapped fetch=8M      | ready_ms=193 (186..194) | first_command_ms=216 (210..217) | requests_to_ready=2 (2..2) | kib_to_ready=16384 (16384..16384) | async_ready_at_first_command=1 (1..1) | private_kib_at_ready=16 (16..16) | private_kib_at_end=28 (28..28)
+root=mapped fetch=8M      work=exec  | wait_ms=40 (30..40) | loop_longest_pause_ms=10 (10..10) | requests=0 (0..0) | kib=0 (0..0) | async_ready=0 (0..0)
+root=mapped fetch=8M      work=meta  | wait_ms=350 (340..360) | loop_longest_pause_ms=30 (20..30) | requests=2 (2..2) | kib=16384 (16384..16384) | async_ready=0 (0..0)
+root=mapped fetch=8M      work=files | wait_ms=120 (120..130) | loop_longest_pause_ms=20 (20..20) | requests=1 (1..1) | kib=8192 (8192..8192) | async_ready=0 (0..0)
+root=mapped fetch=8M      work=read  | wait_ms=10 (10..20) | loop_longest_pause_ms=10 (10..10) | requests=0 (0..0) | kib=0 (0..0) | async_ready=0 (0..0)
+root=mapped fetch=all     | ready_ms=138 (136..151) | first_command_ms=141 (139..154) | requests_to_ready=0 (0..0) | kib_to_ready=0 (0..0) | async_ready_at_first_command=1 (1..1) | private_kib_at_ready=8 (8..8) | private_kib_at_end=8 (8..8)
+root=mapped fetch=all     work=exec  | wait_ms=40 (40..40) | loop_longest_pause_ms=10 (10..10) | requests=0 (0..0) | kib=0 (0..0) | async_ready=0 (0..0)
+root=mapped fetch=all     work=meta  | wait_ms=260 (260..270) | loop_longest_pause_ms=10 (10..10) | requests=0 (0..0) | kib=0 (0..0) | async_ready=0 (0..0)
+root=mapped fetch=all     work=files | wait_ms=80 (80..80) | loop_longest_pause_ms=10 (10..10) | requests=0 (0..0) | kib=0 (0..0) | async_ready=0 (0..0)
+root=mapped fetch=all     work=read  | wait_ms=20 (10..20) | loop_longest_pause_ms=10 (10..10) | requests=0 (0..0) | kib=0 (0..0) | async_ready=0 (0..0)
+root=mapped fetch=2Mahead | ready_ms=144 (139..145) | first_command_ms=147 (142..147) | requests_to_ready=7 (7..7) | kib_to_ready=14336 (14336..14336) | async_ready_at_first_command=1 (1..1) | private_kib_at_ready=8 (8..8) | private_kib_at_end=8 (8..8)
+root=mapped fetch=2Mahead work=exec  | wait_ms=40 (40..40) | loop_longest_pause_ms=10 (10..10) | requests=3 (2..3) | kib=6144 (4096..6144) | async_ready=0 (0..0)
+root=mapped fetch=2Mahead work=meta  | wait_ms=270 (260..270) | loop_longest_pause_ms=10 (10..10) | requests=11 (11..11) | kib=22528 (22528..22528) | async_ready=0 (0..0)
+root=mapped fetch=2Mahead work=files | wait_ms=90 (80..90) | loop_longest_pause_ms=10 (10..10) | requests=0 (0..0) | kib=0 (0..0) | async_ready=0 (0..0)
+root=mapped fetch=2Mahead work=read  | wait_ms=20 (20..20) | loop_longest_pause_ms=10 (10..10) | requests=0 (0..0) | kib=0 (0..0) | async_ready=0 (0..0)
+bench exit 0
+=== volume invocation 2 mbit=unset 2026-12-02T12:44:13Z load 12.26 10.96 9.07
+mapped_ahead: trials=3 origin_delay_ms=20 origin_mbit=unlimited ram_mib=256 image_mib=64 vcpus=1 (override with RVISOR_VIVID_TRIALS=<n>, RVISOR_VIVID_ORIGIN_DELAY_MS=<n>, RVISOR_VIVID_ORIGIN_MBIT=<n>)
+image: the fixture's root file system and CORPUS dirs=160 files_a_dir=56 image_used_kib=39608 umount=0
+2Mahead: supplies 22 windows of 2 MiB, in the order a run before the trials asked
+run root=blk fetch=4K trial=0 ready_ms=765 first_ms=808 requests_ready=30 kib_ready=996 async_ready_boot=1 private_kib_ready=- private_kib_end=-
+run root=blk fetch=4K trial=0 work=exec wait_ms=140 loop_longest_pause_ms=10 requests=5 kib=176 async_ready=0
+run root=blk fetch=4K trial=0 work=meta wait_ms=4470 loop_longest_pause_ms=20 requests=211 kib=2784 async_ready=0
+run root=blk fetch=4K trial=0 work=files wait_ms=22840 loop_longest_pause_ms=20 requests=1120 kib=4480 async_ready=0
+run root=blk fetch=4K trial=0 work=read wait_ms=670 loop_longest_pause_ms=10 requests=32 kib=2048 async_ready=0
+run root=blk fetch=64K trial=0 ready_ms=425 first_ms=467 requests_ready=14 kib_ready=1216 async_ready_boot=1 private_kib_ready=- private_kib_end=-
+run root=blk fetch=64K trial=0 work=exec wait_ms=80 loop_longest_pause_ms=10 requests=2 kib=128 async_ready=0
+run root=blk fetch=64K trial=0 work=meta wait_ms=1220 loop_longest_pause_ms=10 requests=48 kib=3072 async_ready=0
+run root=blk fetch=64K trial=0 work=files wait_ms=2140 loop_longest_pause_ms=10 requests=98 kib=6272 async_ready=0
+run root=blk fetch=64K trial=0 work=read wait_ms=660 loop_longest_pause_ms=10 requests=32 kib=2112 async_ready=0
+run root=blk fetch=2M trial=0 ready_ms=183 first_ms=205 requests_ready=2 kib_ready=4096 async_ready_boot=1 private_kib_ready=- private_kib_end=-
+run root=blk fetch=2M trial=0 work=exec wait_ms=40 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=blk fetch=2M trial=0 work=meta wait_ms=360 loop_longest_pause_ms=10 requests=5 kib=10240 async_ready=0
+run root=blk fetch=2M trial=0 work=files wait_ms=410 loop_longest_pause_ms=10 requests=12 kib=24576 async_ready=0
+run root=blk fetch=2M trial=0 work=read wait_ms=60 loop_longest_pause_ms=10 requests=2 kib=4096 async_ready=0
+run root=blk fetch=8M trial=0 ready_ms=177 first_ms=178 requests_ready=2 kib_ready=16384 async_ready_boot=1 private_kib_ready=- private_kib_end=-
+run root=blk fetch=8M trial=0 work=exec wait_ms=40 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=blk fetch=8M trial=0 work=meta wait_ms=310 loop_longest_pause_ms=10 requests=2 kib=16384 async_ready=0
+run root=blk fetch=8M trial=0 work=files wait_ms=240 loop_longest_pause_ms=10 requests=2 kib=16384 async_ready=0
+run root=blk fetch=8M trial=0 work=read wait_ms=20 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=blk fetch=all trial=0 ready_ms=138 first_ms=139 requests_ready=0 kib_ready=0 async_ready_boot=1 private_kib_ready=- private_kib_end=-
+run root=blk fetch=all trial=0 work=exec wait_ms=40 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=blk fetch=all trial=0 work=meta wait_ms=270 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=blk fetch=all trial=0 work=files wait_ms=190 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=blk fetch=all trial=0 work=read wait_ms=20 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=mapped fetch=4K trial=0 ready_ms=2555 first_ms=3070 requests_ready=118 kib_ready=472 async_ready_boot=90 private_kib_ready=572 private_kib_end=11244
+run root=mapped fetch=4K trial=0 work=exec wait_ms=910 loop_longest_pause_ms=80 requests=43 kib=172 async_ready=39
+run root=mapped fetch=4K trial=0 work=meta wait_ms=31340 loop_longest_pause_ms=2530 requests=832 kib=3328 async_ready=1
+run root=mapped fetch=4K trial=0 work=files wait_ms=48810 loop_longest_pause_ms=1000 requests=1271 kib=5084 async_ready=0
+run root=mapped fetch=4K trial=0 work=read wait_ms=21150 loop_longest_pause_ms=330 requests=522 kib=2088 async_ready=1
+run root=mapped fetch=64K trial=0 ready_ms=524 first_ms=589 requests_ready=18 kib_ready=1152 async_ready_boot=12 private_kib_ready=88 private_kib_end=1616
+run root=mapped fetch=64K trial=0 work=exec wait_ms=80 loop_longest_pause_ms=10 requests=2 kib=128 async_ready=2
+run root=mapped fetch=64K trial=0 work=meta wait_ms=2190 loop_longest_pause_ms=70 requests=48 kib=3072 async_ready=0
+run root=mapped fetch=64K trial=0 work=files wait_ms=4320 loop_longest_pause_ms=270 requests=110 kib=7040 async_ready=0
+run root=mapped fetch=64K trial=0 work=read wait_ms=1310 loop_longest_pause_ms=40 requests=32 kib=2048 async_ready=0
+run root=mapped fetch=2M trial=0 ready_ms=190 first_ms=234 requests_ready=2 kib_ready=4096 async_ready_boot=1 private_kib_ready=20 private_kib_end=92
+run root=mapped fetch=2M trial=0 work=exec wait_ms=40 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=mapped fetch=2M trial=0 work=meta wait_ms=470 loop_longest_pause_ms=30 requests=5 kib=10240 async_ready=0
+run root=mapped fetch=2M trial=0 work=files wait_ms=570 loop_longest_pause_ms=30 requests=12 kib=24576 async_ready=0
+run root=mapped fetch=2M trial=0 work=read wait_ms=50 loop_longest_pause_ms=20 requests=1 kib=2048 async_ready=0
+run root=mapped fetch=8M trial=0 ready_ms=184 first_ms=208 requests_ready=2 kib_ready=16384 async_ready_boot=1 private_kib_ready=16 private_kib_end=28
+run root=mapped fetch=8M trial=0 work=exec wait_ms=30 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=mapped fetch=8M trial=0 work=meta wait_ms=360 loop_longest_pause_ms=20 requests=2 kib=16384 async_ready=0
+run root=mapped fetch=8M trial=0 work=files wait_ms=130 loop_longest_pause_ms=20 requests=1 kib=8192 async_ready=0
+run root=mapped fetch=8M trial=0 work=read wait_ms=10 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=mapped fetch=all trial=0 ready_ms=141 first_ms=144 requests_ready=0 kib_ready=0 async_ready_boot=1 private_kib_ready=8 private_kib_end=8
+run root=mapped fetch=all trial=0 work=exec wait_ms=40 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=mapped fetch=all trial=0 work=meta wait_ms=260 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=mapped fetch=all trial=0 work=files wait_ms=90 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=mapped fetch=all trial=0 work=read wait_ms=10 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=mapped fetch=2Mahead trial=0 ready_ms=136 first_ms=139 requests_ready=7 kib_ready=14336 async_ready_boot=1 private_kib_ready=8 private_kib_end=8
+run root=mapped fetch=2Mahead trial=0 work=exec wait_ms=40 loop_longest_pause_ms=10 requests=3 kib=6144 async_ready=0
+run root=mapped fetch=2Mahead trial=0 work=meta wait_ms=260 loop_longest_pause_ms=10 requests=11 kib=22528 async_ready=0
+run root=mapped fetch=2Mahead trial=0 work=files wait_ms=80 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=mapped fetch=2Mahead trial=0 work=read wait_ms=10 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=blk fetch=64K trial=1 ready_ms=414 first_ms=457 requests_ready=14 kib_ready=1216 async_ready_boot=1 private_kib_ready=- private_kib_end=-
+run root=blk fetch=64K trial=1 work=exec wait_ms=80 loop_longest_pause_ms=10 requests=2 kib=128 async_ready=0
+run root=blk fetch=64K trial=1 work=meta wait_ms=1210 loop_longest_pause_ms=10 requests=48 kib=3072 async_ready=0
+run root=blk fetch=64K trial=1 work=files wait_ms=2140 loop_longest_pause_ms=10 requests=98 kib=6272 async_ready=0
+run root=blk fetch=64K trial=1 work=read wait_ms=650 loop_longest_pause_ms=10 requests=32 kib=2112 async_ready=0
+run root=blk fetch=2M trial=1 ready_ms=177 first_ms=199 requests_ready=2 kib_ready=4096 async_ready_boot=1 private_kib_ready=- private_kib_end=-
+run root=blk fetch=2M trial=1 work=exec wait_ms=40 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=blk fetch=2M trial=1 work=meta wait_ms=360 loop_longest_pause_ms=10 requests=5 kib=10240 async_ready=0
+run root=blk fetch=2M trial=1 work=files wait_ms=410 loop_longest_pause_ms=10 requests=12 kib=24576 async_ready=0
+run root=blk fetch=2M trial=1 work=read wait_ms=60 loop_longest_pause_ms=20 requests=2 kib=4096 async_ready=0
+run root=blk fetch=8M trial=1 ready_ms=177 first_ms=178 requests_ready=2 kib_ready=16384 async_ready_boot=1 private_kib_ready=- private_kib_end=-
+run root=blk fetch=8M trial=1 work=exec wait_ms=40 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=blk fetch=8M trial=1 work=meta wait_ms=300 loop_longest_pause_ms=10 requests=2 kib=16384 async_ready=0
+run root=blk fetch=8M trial=1 work=files wait_ms=240 loop_longest_pause_ms=10 requests=2 kib=16384 async_ready=0
+run root=blk fetch=8M trial=1 work=read wait_ms=20 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=blk fetch=all trial=1 ready_ms=138 first_ms=140 requests_ready=0 kib_ready=0 async_ready_boot=1 private_kib_ready=- private_kib_end=-
+run root=blk fetch=all trial=1 work=exec wait_ms=40 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=blk fetch=all trial=1 work=meta wait_ms=260 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=blk fetch=all trial=1 work=files wait_ms=180 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=blk fetch=all trial=1 work=read wait_ms=20 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=mapped fetch=4K trial=1 ready_ms=2549 first_ms=3062 requests_ready=118 kib_ready=472 async_ready_boot=90 private_kib_ready=572 private_kib_end=11248
+run root=mapped fetch=4K trial=1 work=exec wait_ms=880 loop_longest_pause_ms=80 requests=43 kib=172 async_ready=39
+run root=mapped fetch=4K trial=1 work=meta wait_ms=31440 loop_longest_pause_ms=2510 requests=831 kib=3324 async_ready=1
+run root=mapped fetch=4K trial=1 work=files wait_ms=48810 loop_longest_pause_ms=960 requests=1273 kib=5092 async_ready=0
+run root=mapped fetch=4K trial=1 work=read wait_ms=21160 loop_longest_pause_ms=330 requests=522 kib=2088 async_ready=1
+run root=mapped fetch=64K trial=1 ready_ms=511 first_ms=577 requests_ready=18 kib_ready=1152 async_ready_boot=12 private_kib_ready=88 private_kib_end=1612
+run root=mapped fetch=64K trial=1 work=exec wait_ms=90 loop_longest_pause_ms=10 requests=2 kib=128 async_ready=2
+run root=mapped fetch=64K trial=1 work=meta wait_ms=2190 loop_longest_pause_ms=70 requests=48 kib=3072 async_ready=0
+run root=mapped fetch=64K trial=1 work=files wait_ms=4330 loop_longest_pause_ms=270 requests=110 kib=7040 async_ready=0
+run root=mapped fetch=64K trial=1 work=read wait_ms=1310 loop_longest_pause_ms=40 requests=32 kib=2048 async_ready=0
+run root=mapped fetch=2M trial=1 ready_ms=192 first_ms=237 requests_ready=2 kib_ready=4096 async_ready_boot=1 private_kib_ready=20 private_kib_end=92
+run root=mapped fetch=2M trial=1 work=exec wait_ms=40 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=mapped fetch=2M trial=1 work=meta wait_ms=480 loop_longest_pause_ms=30 requests=5 kib=10240 async_ready=0
+run root=mapped fetch=2M trial=1 work=files wait_ms=570 loop_longest_pause_ms=30 requests=12 kib=24576 async_ready=0
+run root=mapped fetch=2M trial=1 work=read wait_ms=60 loop_longest_pause_ms=20 requests=1 kib=2048 async_ready=0
+run root=mapped fetch=8M trial=1 ready_ms=193 first_ms=216 requests_ready=2 kib_ready=16384 async_ready_boot=1 private_kib_ready=16 private_kib_end=28
+run root=mapped fetch=8M trial=1 work=exec wait_ms=40 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=mapped fetch=8M trial=1 work=meta wait_ms=340 loop_longest_pause_ms=30 requests=2 kib=16384 async_ready=0
+run root=mapped fetch=8M trial=1 work=files wait_ms=130 loop_longest_pause_ms=20 requests=1 kib=8192 async_ready=0
+run root=mapped fetch=8M trial=1 work=read wait_ms=20 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=mapped fetch=all trial=1 ready_ms=135 first_ms=138 requests_ready=0 kib_ready=0 async_ready_boot=1 private_kib_ready=8 private_kib_end=8
+run root=mapped fetch=all trial=1 work=exec wait_ms=30 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=mapped fetch=all trial=1 work=meta wait_ms=260 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=mapped fetch=all trial=1 work=files wait_ms=90 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=mapped fetch=all trial=1 work=read wait_ms=10 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=mapped fetch=2Mahead trial=1 ready_ms=137 first_ms=139 requests_ready=7 kib_ready=14336 async_ready_boot=1 private_kib_ready=8 private_kib_end=8
+run root=mapped fetch=2Mahead trial=1 work=exec wait_ms=30 loop_longest_pause_ms=10 requests=3 kib=6144 async_ready=0
+run root=mapped fetch=2Mahead trial=1 work=meta wait_ms=260 loop_longest_pause_ms=10 requests=11 kib=22528 async_ready=0
+run root=mapped fetch=2Mahead trial=1 work=files wait_ms=90 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=mapped fetch=2Mahead trial=1 work=read wait_ms=10 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=blk fetch=4K trial=1 ready_ms=744 first_ms=787 requests_ready=30 kib_ready=996 async_ready_boot=1 private_kib_ready=- private_kib_end=-
+run root=blk fetch=4K trial=1 work=exec wait_ms=140 loop_longest_pause_ms=10 requests=5 kib=176 async_ready=0
+run root=blk fetch=4K trial=1 work=meta wait_ms=4410 loop_longest_pause_ms=10 requests=211 kib=2784 async_ready=0
+run root=blk fetch=4K trial=1 work=files wait_ms=22820 loop_longest_pause_ms=10 requests=1120 kib=4480 async_ready=0
+run root=blk fetch=4K trial=1 work=read wait_ms=660 loop_longest_pause_ms=10 requests=32 kib=2048 async_ready=0
+run root=blk fetch=2M trial=2 ready_ms=186 first_ms=209 requests_ready=2 kib_ready=4096 async_ready_boot=1 private_kib_ready=- private_kib_end=-
+run root=blk fetch=2M trial=2 work=exec wait_ms=40 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=blk fetch=2M trial=2 work=meta wait_ms=360 loop_longest_pause_ms=10 requests=5 kib=10240 async_ready=0
+run root=blk fetch=2M trial=2 work=files wait_ms=410 loop_longest_pause_ms=10 requests=12 kib=24576 async_ready=0
+run root=blk fetch=2M trial=2 work=read wait_ms=60 loop_longest_pause_ms=10 requests=2 kib=4096 async_ready=0
+run root=blk fetch=8M trial=2 ready_ms=182 first_ms=184 requests_ready=2 kib_ready=16384 async_ready_boot=1 private_kib_ready=- private_kib_end=-
+run root=blk fetch=8M trial=2 work=exec wait_ms=40 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=blk fetch=8M trial=2 work=meta wait_ms=300 loop_longest_pause_ms=10 requests=2 kib=16384 async_ready=0
+run root=blk fetch=8M trial=2 work=files wait_ms=220 loop_longest_pause_ms=10 requests=2 kib=16384 async_ready=0
+run root=blk fetch=8M trial=2 work=read wait_ms=30 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=blk fetch=all trial=2 ready_ms=146 first_ms=148 requests_ready=0 kib_ready=0 async_ready_boot=1 private_kib_ready=- private_kib_end=-
+run root=blk fetch=all trial=2 work=exec wait_ms=40 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=blk fetch=all trial=2 work=meta wait_ms=260 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=blk fetch=all trial=2 work=files wait_ms=170 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=blk fetch=all trial=2 work=read wait_ms=30 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=mapped fetch=4K trial=2 ready_ms=2559 first_ms=3073 requests_ready=118 kib_ready=472 async_ready_boot=90 private_kib_ready=572 private_kib_end=11244
+run root=mapped fetch=4K trial=2 work=exec wait_ms=920 loop_longest_pause_ms=90 requests=43 kib=172 async_ready=39
+run root=mapped fetch=4K trial=2 work=meta wait_ms=31420 loop_longest_pause_ms=2520 requests=832 kib=3328 async_ready=1
+run root=mapped fetch=4K trial=2 work=files wait_ms=48840 loop_longest_pause_ms=990 requests=1271 kib=5084 async_ready=0
+run root=mapped fetch=4K trial=2 work=read wait_ms=21220 loop_longest_pause_ms=340 requests=522 kib=2088 async_ready=1
+run root=mapped fetch=64K trial=2 ready_ms=525 first_ms=589 requests_ready=18 kib_ready=1152 async_ready_boot=12 private_kib_ready=88 private_kib_end=1612
+run root=mapped fetch=64K trial=2 work=exec wait_ms=80 loop_longest_pause_ms=10 requests=2 kib=128 async_ready=2
+run root=mapped fetch=64K trial=2 work=meta wait_ms=2190 loop_longest_pause_ms=70 requests=48 kib=3072 async_ready=0
+run root=mapped fetch=64K trial=2 work=files wait_ms=4310 loop_longest_pause_ms=270 requests=110 kib=7040 async_ready=0
+run root=mapped fetch=64K trial=2 work=read wait_ms=1310 loop_longest_pause_ms=40 requests=32 kib=2048 async_ready=0
+run root=mapped fetch=2M trial=2 ready_ms=193 first_ms=237 requests_ready=2 kib_ready=4096 async_ready_boot=1 private_kib_ready=20 private_kib_end=92
+run root=mapped fetch=2M trial=2 work=exec wait_ms=30 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=mapped fetch=2M trial=2 work=meta wait_ms=490 loop_longest_pause_ms=20 requests=5 kib=10240 async_ready=0
+run root=mapped fetch=2M trial=2 work=files wait_ms=570 loop_longest_pause_ms=30 requests=12 kib=24576 async_ready=0
+run root=mapped fetch=2M trial=2 work=read wait_ms=70 loop_longest_pause_ms=30 requests=1 kib=2048 async_ready=0
+run root=mapped fetch=8M trial=2 ready_ms=192 first_ms=216 requests_ready=2 kib_ready=16384 async_ready_boot=1 private_kib_ready=16 private_kib_end=28
+run root=mapped fetch=8M trial=2 work=exec wait_ms=40 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=mapped fetch=8M trial=2 work=meta wait_ms=360 loop_longest_pause_ms=30 requests=2 kib=16384 async_ready=0
+run root=mapped fetch=8M trial=2 work=files wait_ms=130 loop_longest_pause_ms=20 requests=1 kib=8192 async_ready=0
+run root=mapped fetch=8M trial=2 work=read wait_ms=20 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=mapped fetch=all trial=2 ready_ms=161 first_ms=163 requests_ready=0 kib_ready=0 async_ready_boot=1 private_kib_ready=8 private_kib_end=8
+run root=mapped fetch=all trial=2 work=exec wait_ms=40 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=mapped fetch=all trial=2 work=meta wait_ms=290 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=mapped fetch=all trial=2 work=files wait_ms=90 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=mapped fetch=all trial=2 work=read wait_ms=10 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=mapped fetch=2Mahead trial=2 ready_ms=145 first_ms=148 requests_ready=7 kib_ready=14336 async_ready_boot=1 private_kib_ready=8 private_kib_end=8
+run root=mapped fetch=2Mahead trial=2 work=exec wait_ms=30 loop_longest_pause_ms=10 requests=2 kib=4096 async_ready=0
+run root=mapped fetch=2Mahead trial=2 work=meta wait_ms=270 loop_longest_pause_ms=10 requests=11 kib=22528 async_ready=0
+run root=mapped fetch=2Mahead trial=2 work=files wait_ms=90 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=mapped fetch=2Mahead trial=2 work=read wait_ms=20 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=blk fetch=4K trial=2 ready_ms=747 first_ms=789 requests_ready=30 kib_ready=996 async_ready_boot=1 private_kib_ready=- private_kib_end=-
+run root=blk fetch=4K trial=2 work=exec wait_ms=140 loop_longest_pause_ms=10 requests=5 kib=176 async_ready=0
+run root=blk fetch=4K trial=2 work=meta wait_ms=4410 loop_longest_pause_ms=10 requests=211 kib=2784 async_ready=0
+run root=blk fetch=4K trial=2 work=files wait_ms=22890 loop_longest_pause_ms=10 requests=1120 kib=4480 async_ready=0
+run root=blk fetch=4K trial=2 work=read wait_ms=660 loop_longest_pause_ms=10 requests=32 kib=2048 async_ready=0
+run root=blk fetch=64K trial=2 ready_ms=423 first_ms=465 requests_ready=14 kib_ready=1216 async_ready_boot=1 private_kib_ready=- private_kib_end=-
+run root=blk fetch=64K trial=2 work=exec wait_ms=80 loop_longest_pause_ms=10 requests=2 kib=128 async_ready=0
+run root=blk fetch=64K trial=2 work=meta wait_ms=1200 loop_longest_pause_ms=10 requests=48 kib=3072 async_ready=0
+run root=blk fetch=64K trial=2 work=files wait_ms=2170 loop_longest_pause_ms=10 requests=98 kib=6272 async_ready=0
+run root=blk fetch=64K trial=2 work=read wait_ms=660 loop_longest_pause_ms=10 requests=32 kib=2112 async_ready=0
+summary: median (min..max) over 3 runs
+root=blk    fetch=4K      | ready_ms=747 (744..765) | first_command_ms=789 (787..808) | requests_to_ready=30 (30..30) | kib_to_ready=996 (996..996) | async_ready_at_first_command=1 (1..1) | private_kib_at_ready=- | private_kib_at_end=-
+root=blk    fetch=4K      work=exec  | wait_ms=140 (140..140) | loop_longest_pause_ms=10 (10..10) | requests=5 (5..5) | kib=176 (176..176) | async_ready=0 (0..0)
+root=blk    fetch=4K      work=meta  | wait_ms=4410 (4410..4470) | loop_longest_pause_ms=10 (10..20) | requests=211 (211..211) | kib=2784 (2784..2784) | async_ready=0 (0..0)
+root=blk    fetch=4K      work=files | wait_ms=22840 (22820..22890) | loop_longest_pause_ms=10 (10..20) | requests=1120 (1120..1120) | kib=4480 (4480..4480) | async_ready=0 (0..0)
+root=blk    fetch=4K      work=read  | wait_ms=660 (660..670) | loop_longest_pause_ms=10 (10..10) | requests=32 (32..32) | kib=2048 (2048..2048) | async_ready=0 (0..0)
+root=blk    fetch=64K     | ready_ms=423 (414..425) | first_command_ms=465 (457..467) | requests_to_ready=14 (14..14) | kib_to_ready=1216 (1216..1216) | async_ready_at_first_command=1 (1..1) | private_kib_at_ready=- | private_kib_at_end=-
+root=blk    fetch=64K     work=exec  | wait_ms=80 (80..80) | loop_longest_pause_ms=10 (10..10) | requests=2 (2..2) | kib=128 (128..128) | async_ready=0 (0..0)
+root=blk    fetch=64K     work=meta  | wait_ms=1210 (1200..1220) | loop_longest_pause_ms=10 (10..10) | requests=48 (48..48) | kib=3072 (3072..3072) | async_ready=0 (0..0)
+root=blk    fetch=64K     work=files | wait_ms=2140 (2140..2170) | loop_longest_pause_ms=10 (10..10) | requests=98 (98..98) | kib=6272 (6272..6272) | async_ready=0 (0..0)
+root=blk    fetch=64K     work=read  | wait_ms=660 (650..660) | loop_longest_pause_ms=10 (10..10) | requests=32 (32..32) | kib=2112 (2112..2112) | async_ready=0 (0..0)
+root=blk    fetch=2M      | ready_ms=183 (177..186) | first_command_ms=205 (199..209) | requests_to_ready=2 (2..2) | kib_to_ready=4096 (4096..4096) | async_ready_at_first_command=1 (1..1) | private_kib_at_ready=- | private_kib_at_end=-
+root=blk    fetch=2M      work=exec  | wait_ms=40 (40..40) | loop_longest_pause_ms=10 (10..10) | requests=0 (0..0) | kib=0 (0..0) | async_ready=0 (0..0)
+root=blk    fetch=2M      work=meta  | wait_ms=360 (360..360) | loop_longest_pause_ms=10 (10..10) | requests=5 (5..5) | kib=10240 (10240..10240) | async_ready=0 (0..0)
+root=blk    fetch=2M      work=files | wait_ms=410 (410..410) | loop_longest_pause_ms=10 (10..10) | requests=12 (12..12) | kib=24576 (24576..24576) | async_ready=0 (0..0)
+root=blk    fetch=2M      work=read  | wait_ms=60 (60..60) | loop_longest_pause_ms=10 (10..20) | requests=2 (2..2) | kib=4096 (4096..4096) | async_ready=0 (0..0)
+root=blk    fetch=8M      | ready_ms=177 (177..182) | first_command_ms=178 (178..184) | requests_to_ready=2 (2..2) | kib_to_ready=16384 (16384..16384) | async_ready_at_first_command=1 (1..1) | private_kib_at_ready=- | private_kib_at_end=-
+root=blk    fetch=8M      work=exec  | wait_ms=40 (40..40) | loop_longest_pause_ms=10 (10..10) | requests=0 (0..0) | kib=0 (0..0) | async_ready=0 (0..0)
+root=blk    fetch=8M      work=meta  | wait_ms=300 (300..310) | loop_longest_pause_ms=10 (10..10) | requests=2 (2..2) | kib=16384 (16384..16384) | async_ready=0 (0..0)
+root=blk    fetch=8M      work=files | wait_ms=240 (220..240) | loop_longest_pause_ms=10 (10..10) | requests=2 (2..2) | kib=16384 (16384..16384) | async_ready=0 (0..0)
+root=blk    fetch=8M      work=read  | wait_ms=20 (20..30) | loop_longest_pause_ms=10 (10..10) | requests=0 (0..0) | kib=0 (0..0) | async_ready=0 (0..0)
+root=blk    fetch=all     | ready_ms=138 (138..146) | first_command_ms=140 (139..148) | requests_to_ready=0 (0..0) | kib_to_ready=0 (0..0) | async_ready_at_first_command=1 (1..1) | private_kib_at_ready=- | private_kib_at_end=-
+root=blk    fetch=all     work=exec  | wait_ms=40 (40..40) | loop_longest_pause_ms=10 (10..10) | requests=0 (0..0) | kib=0 (0..0) | async_ready=0 (0..0)
+root=blk    fetch=all     work=meta  | wait_ms=260 (260..270) | loop_longest_pause_ms=10 (10..10) | requests=0 (0..0) | kib=0 (0..0) | async_ready=0 (0..0)
+root=blk    fetch=all     work=files | wait_ms=180 (170..190) | loop_longest_pause_ms=10 (10..10) | requests=0 (0..0) | kib=0 (0..0) | async_ready=0 (0..0)
+root=blk    fetch=all     work=read  | wait_ms=20 (20..30) | loop_longest_pause_ms=10 (10..10) | requests=0 (0..0) | kib=0 (0..0) | async_ready=0 (0..0)
+root=mapped fetch=4K      | ready_ms=2555 (2549..2559) | first_command_ms=3070 (3062..3073) | requests_to_ready=118 (118..118) | kib_to_ready=472 (472..472) | async_ready_at_first_command=90 (90..90) | private_kib_at_ready=572 (572..572) | private_kib_at_end=11244 (11244..11248)
+root=mapped fetch=4K      work=exec  | wait_ms=910 (880..920) | loop_longest_pause_ms=80 (80..90) | requests=43 (43..43) | kib=172 (172..172) | async_ready=39 (39..39)
+root=mapped fetch=4K      work=meta  | wait_ms=31420 (31340..31440) | loop_longest_pause_ms=2520 (2510..2530) | requests=832 (831..832) | kib=3328 (3324..3328) | async_ready=1 (1..1)
+root=mapped fetch=4K      work=files | wait_ms=48810 (48810..48840) | loop_longest_pause_ms=990 (960..1000) | requests=1271 (1271..1273) | kib=5084 (5084..5092) | async_ready=0 (0..0)
+root=mapped fetch=4K      work=read  | wait_ms=21160 (21150..21220) | loop_longest_pause_ms=330 (330..340) | requests=522 (522..522) | kib=2088 (2088..2088) | async_ready=1 (1..1)
+root=mapped fetch=64K     | ready_ms=524 (511..525) | first_command_ms=589 (577..589) | requests_to_ready=18 (18..18) | kib_to_ready=1152 (1152..1152) | async_ready_at_first_command=12 (12..12) | private_kib_at_ready=88 (88..88) | private_kib_at_end=1612 (1612..1616)
+root=mapped fetch=64K     work=exec  | wait_ms=80 (80..90) | loop_longest_pause_ms=10 (10..10) | requests=2 (2..2) | kib=128 (128..128) | async_ready=2 (2..2)
+root=mapped fetch=64K     work=meta  | wait_ms=2190 (2190..2190) | loop_longest_pause_ms=70 (70..70) | requests=48 (48..48) | kib=3072 (3072..3072) | async_ready=0 (0..0)
+root=mapped fetch=64K     work=files | wait_ms=4320 (4310..4330) | loop_longest_pause_ms=270 (270..270) | requests=110 (110..110) | kib=7040 (7040..7040) | async_ready=0 (0..0)
+root=mapped fetch=64K     work=read  | wait_ms=1310 (1310..1310) | loop_longest_pause_ms=40 (40..40) | requests=32 (32..32) | kib=2048 (2048..2048) | async_ready=0 (0..0)
+root=mapped fetch=2M      | ready_ms=192 (190..193) | first_command_ms=237 (234..237) | requests_to_ready=2 (2..2) | kib_to_ready=4096 (4096..4096) | async_ready_at_first_command=1 (1..1) | private_kib_at_ready=20 (20..20) | private_kib_at_end=92 (92..92)
+root=mapped fetch=2M      work=exec  | wait_ms=40 (30..40) | loop_longest_pause_ms=10 (10..10) | requests=0 (0..0) | kib=0 (0..0) | async_ready=0 (0..0)
+root=mapped fetch=2M      work=meta  | wait_ms=480 (470..490) | loop_longest_pause_ms=30 (20..30) | requests=5 (5..5) | kib=10240 (10240..10240) | async_ready=0 (0..0)
+root=mapped fetch=2M      work=files | wait_ms=570 (570..570) | loop_longest_pause_ms=30 (30..30) | requests=12 (12..12) | kib=24576 (24576..24576) | async_ready=0 (0..0)
+root=mapped fetch=2M      work=read  | wait_ms=60 (50..70) | loop_longest_pause_ms=20 (20..30) | requests=1 (1..1) | kib=2048 (2048..2048) | async_ready=0 (0..0)
+root=mapped fetch=8M      | ready_ms=192 (184..193) | first_command_ms=216 (208..216) | requests_to_ready=2 (2..2) | kib_to_ready=16384 (16384..16384) | async_ready_at_first_command=1 (1..1) | private_kib_at_ready=16 (16..16) | private_kib_at_end=28 (28..28)
+root=mapped fetch=8M      work=exec  | wait_ms=40 (30..40) | loop_longest_pause_ms=10 (10..10) | requests=0 (0..0) | kib=0 (0..0) | async_ready=0 (0..0)
+root=mapped fetch=8M      work=meta  | wait_ms=360 (340..360) | loop_longest_pause_ms=30 (20..30) | requests=2 (2..2) | kib=16384 (16384..16384) | async_ready=0 (0..0)
+root=mapped fetch=8M      work=files | wait_ms=130 (130..130) | loop_longest_pause_ms=20 (20..20) | requests=1 (1..1) | kib=8192 (8192..8192) | async_ready=0 (0..0)
+root=mapped fetch=8M      work=read  | wait_ms=20 (10..20) | loop_longest_pause_ms=10 (10..10) | requests=0 (0..0) | kib=0 (0..0) | async_ready=0 (0..0)
+root=mapped fetch=all     | ready_ms=141 (135..161) | first_command_ms=144 (138..163) | requests_to_ready=0 (0..0) | kib_to_ready=0 (0..0) | async_ready_at_first_command=1 (1..1) | private_kib_at_ready=8 (8..8) | private_kib_at_end=8 (8..8)
+root=mapped fetch=all     work=exec  | wait_ms=40 (30..40) | loop_longest_pause_ms=10 (10..10) | requests=0 (0..0) | kib=0 (0..0) | async_ready=0 (0..0)
+root=mapped fetch=all     work=meta  | wait_ms=260 (260..290) | loop_longest_pause_ms=10 (10..10) | requests=0 (0..0) | kib=0 (0..0) | async_ready=0 (0..0)
+root=mapped fetch=all     work=files | wait_ms=90 (90..90) | loop_longest_pause_ms=10 (10..10) | requests=0 (0..0) | kib=0 (0..0) | async_ready=0 (0..0)
+root=mapped fetch=all     work=read  | wait_ms=10 (10..10) | loop_longest_pause_ms=10 (10..10) | requests=0 (0..0) | kib=0 (0..0) | async_ready=0 (0..0)
+root=mapped fetch=2Mahead | ready_ms=137 (136..145) | first_command_ms=139 (139..148) | requests_to_ready=7 (7..7) | kib_to_ready=14336 (14336..14336) | async_ready_at_first_command=1 (1..1) | private_kib_at_ready=8 (8..8) | private_kib_at_end=8 (8..8)
+root=mapped fetch=2Mahead work=exec  | wait_ms=30 (30..40) | loop_longest_pause_ms=10 (10..10) | requests=3 (2..3) | kib=6144 (4096..6144) | async_ready=0 (0..0)
+root=mapped fetch=2Mahead work=meta  | wait_ms=260 (260..270) | loop_longest_pause_ms=10 (10..10) | requests=11 (11..11) | kib=22528 (22528..22528) | async_ready=0 (0..0)
+root=mapped fetch=2Mahead work=files | wait_ms=90 (80..90) | loop_longest_pause_ms=10 (10..10) | requests=0 (0..0) | kib=0 (0..0) | async_ready=0 (0..0)
+root=mapped fetch=2Mahead work=read  | wait_ms=10 (10..20) | loop_longest_pause_ms=10 (10..10) | requests=0 (0..0) | kib=0 (0..0) | async_ready=0 (0..0)
+bench exit 0
+=== tmpfs invocation 2 mbit=unset 2026-12-02T12:52:02Z load 9.37 9.00 8.73
+mapped_ahead: trials=3 origin_delay_ms=20 origin_mbit=unlimited ram_mib=256 image_mib=64 vcpus=1 (override with RVISOR_VIVID_TRIALS=<n>, RVISOR_VIVID_ORIGIN_DELAY_MS=<n>, RVISOR_VIVID_ORIGIN_MBIT=<n>)
+image: the fixture's root file system and CORPUS dirs=160 files_a_dir=56 image_used_kib=39608 umount=0
+2Mahead: supplies 22 windows of 2 MiB, in the order a run before the trials asked
+run root=blk fetch=4K trial=0 ready_ms=763 first_ms=806 requests_ready=31 kib_ready=1000 async_ready_boot=1 private_kib_ready=- private_kib_end=-
+run root=blk fetch=4K trial=0 work=exec wait_ms=150 loop_longest_pause_ms=10 requests=5 kib=176 async_ready=0
+run root=blk fetch=4K trial=0 work=meta wait_ms=4440 loop_longest_pause_ms=10 requests=210 kib=2780 async_ready=0
+run root=blk fetch=4K trial=0 work=files wait_ms=22840 loop_longest_pause_ms=20 requests=1120 kib=4480 async_ready=0
+run root=blk fetch=4K trial=0 work=read wait_ms=660 loop_longest_pause_ms=10 requests=32 kib=2048 async_ready=0
+run root=blk fetch=64K trial=0 ready_ms=426 first_ms=468 requests_ready=14 kib_ready=1216 async_ready_boot=1 private_kib_ready=- private_kib_end=-
+run root=blk fetch=64K trial=0 work=exec wait_ms=80 loop_longest_pause_ms=10 requests=2 kib=128 async_ready=0
+run root=blk fetch=64K trial=0 work=meta wait_ms=1160 loop_longest_pause_ms=10 requests=46 kib=2944 async_ready=0
+run root=blk fetch=64K trial=0 work=files wait_ms=2140 loop_longest_pause_ms=10 requests=98 kib=6272 async_ready=0
+run root=blk fetch=64K trial=0 work=read wait_ms=650 loop_longest_pause_ms=10 requests=32 kib=2112 async_ready=0
+run root=blk fetch=2M trial=0 ready_ms=176 first_ms=199 requests_ready=2 kib_ready=4096 async_ready_boot=1 private_kib_ready=- private_kib_end=-
+run root=blk fetch=2M trial=0 work=exec wait_ms=50 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=blk fetch=2M trial=0 work=meta wait_ms=320 loop_longest_pause_ms=10 requests=3 kib=6144 async_ready=0
+run root=blk fetch=2M trial=0 work=files wait_ms=450 loop_longest_pause_ms=10 requests=14 kib=28672 async_ready=0
+run root=blk fetch=2M trial=0 work=read wait_ms=70 loop_longest_pause_ms=10 requests=2 kib=4096 async_ready=0
+run root=blk fetch=8M trial=0 ready_ms=175 first_ms=178 requests_ready=2 kib_ready=16384 async_ready_boot=1 private_kib_ready=- private_kib_end=-
+run root=blk fetch=8M trial=0 work=exec wait_ms=40 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=blk fetch=8M trial=0 work=meta wait_ms=300 loop_longest_pause_ms=10 requests=2 kib=16384 async_ready=0
+run root=blk fetch=8M trial=0 work=files wait_ms=210 loop_longest_pause_ms=10 requests=2 kib=16384 async_ready=0
+run root=blk fetch=8M trial=0 work=read wait_ms=20 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=blk fetch=all trial=0 ready_ms=130 first_ms=132 requests_ready=0 kib_ready=0 async_ready_boot=1 private_kib_ready=- private_kib_end=-
+run root=blk fetch=all trial=0 work=exec wait_ms=40 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=blk fetch=all trial=0 work=meta wait_ms=260 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=blk fetch=all trial=0 work=files wait_ms=210 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=blk fetch=all trial=0 work=read wait_ms=20 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=mapped fetch=4K trial=0 ready_ms=2561 first_ms=3078 requests_ready=118 kib_ready=472 async_ready_boot=90 private_kib_ready=572 private_kib_end=11240
+run root=mapped fetch=4K trial=0 work=exec wait_ms=920 loop_longest_pause_ms=80 requests=43 kib=172 async_ready=39
+run root=mapped fetch=4K trial=0 work=meta wait_ms=31450 loop_longest_pause_ms=2520 requests=831 kib=3324 async_ready=1
+run root=mapped fetch=4K trial=0 work=files wait_ms=48760 loop_longest_pause_ms=980 requests=1271 kib=5084 async_ready=0
+run root=mapped fetch=4K trial=0 work=read wait_ms=21180 loop_longest_pause_ms=330 requests=522 kib=2088 async_ready=1
+run root=mapped fetch=64K trial=0 ready_ms=517 first_ms=581 requests_ready=18 kib_ready=1152 async_ready_boot=12 private_kib_ready=88 private_kib_end=1608
+run root=mapped fetch=64K trial=0 work=exec wait_ms=90 loop_longest_pause_ms=10 requests=2 kib=128 async_ready=2
+run root=mapped fetch=64K trial=0 work=meta wait_ms=2100 loop_longest_pause_ms=70 requests=46 kib=2944 async_ready=0
+run root=mapped fetch=64K trial=0 work=files wait_ms=4310 loop_longest_pause_ms=250 requests=110 kib=7040 async_ready=0
+run root=mapped fetch=64K trial=0 work=read wait_ms=1320 loop_longest_pause_ms=40 requests=32 kib=2048 async_ready=0
+run root=mapped fetch=2M trial=0 ready_ms=187 first_ms=232 requests_ready=2 kib_ready=4096 async_ready_boot=1 private_kib_ready=20 private_kib_end=92
+run root=mapped fetch=2M trial=0 work=exec wait_ms=40 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=mapped fetch=2M trial=0 work=meta wait_ms=380 loop_longest_pause_ms=30 requests=3 kib=6144 async_ready=0
+run root=mapped fetch=2M trial=0 work=files wait_ms=650 loop_longest_pause_ms=30 requests=14 kib=28672 async_ready=0
+run root=mapped fetch=2M trial=0 work=read wait_ms=50 loop_longest_pause_ms=20 requests=1 kib=2048 async_ready=0
+run root=mapped fetch=8M trial=0 ready_ms=186 first_ms=209 requests_ready=2 kib_ready=16384 async_ready_boot=1 private_kib_ready=16 private_kib_end=28
+run root=mapped fetch=8M trial=0 work=exec wait_ms=40 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=mapped fetch=8M trial=0 work=meta wait_ms=350 loop_longest_pause_ms=30 requests=2 kib=16384 async_ready=0
+run root=mapped fetch=8M trial=0 work=files wait_ms=130 loop_longest_pause_ms=30 requests=1 kib=8192 async_ready=0
+run root=mapped fetch=8M trial=0 work=read wait_ms=20 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=mapped fetch=all trial=0 ready_ms=141 first_ms=145 requests_ready=0 kib_ready=0 async_ready_boot=1 private_kib_ready=8 private_kib_end=8
+run root=mapped fetch=all trial=0 work=exec wait_ms=40 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=mapped fetch=all trial=0 work=meta wait_ms=260 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=mapped fetch=all trial=0 work=files wait_ms=90 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=mapped fetch=all trial=0 work=read wait_ms=20 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=mapped fetch=2Mahead trial=0 ready_ms=140 first_ms=143 requests_ready=7 kib_ready=14336 async_ready_boot=1 private_kib_ready=8 private_kib_end=8
+run root=mapped fetch=2Mahead trial=0 work=exec wait_ms=30 loop_longest_pause_ms=10 requests=3 kib=6144 async_ready=0
+run root=mapped fetch=2Mahead trial=0 work=meta wait_ms=260 loop_longest_pause_ms=10 requests=11 kib=22528 async_ready=0
+run root=mapped fetch=2Mahead trial=0 work=files wait_ms=80 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=mapped fetch=2Mahead trial=0 work=read wait_ms=20 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=blk fetch=64K trial=1 ready_ms=416 first_ms=458 requests_ready=14 kib_ready=1216 async_ready_boot=1 private_kib_ready=- private_kib_end=-
+run root=blk fetch=64K trial=1 work=exec wait_ms=80 loop_longest_pause_ms=10 requests=2 kib=128 async_ready=0
+run root=blk fetch=64K trial=1 work=meta wait_ms=1210 loop_longest_pause_ms=10 requests=46 kib=2944 async_ready=0
+run root=blk fetch=64K trial=1 work=files wait_ms=2200 loop_longest_pause_ms=20 requests=98 kib=6272 async_ready=0
+run root=blk fetch=64K trial=1 work=read wait_ms=660 loop_longest_pause_ms=10 requests=32 kib=2112 async_ready=0
+run root=blk fetch=2M trial=1 ready_ms=172 first_ms=195 requests_ready=2 kib_ready=4096 async_ready_boot=1 private_kib_ready=- private_kib_end=-
+run root=blk fetch=2M trial=1 work=exec wait_ms=40 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=blk fetch=2M trial=1 work=meta wait_ms=300 loop_longest_pause_ms=10 requests=3 kib=6144 async_ready=0
+run root=blk fetch=2M trial=1 work=files wait_ms=460 loop_longest_pause_ms=10 requests=14 kib=28672 async_ready=0
+run root=blk fetch=2M trial=1 work=read wait_ms=60 loop_longest_pause_ms=10 requests=2 kib=4096 async_ready=0
+run root=blk fetch=8M trial=1 ready_ms=175 first_ms=176 requests_ready=2 kib_ready=16384 async_ready_boot=1 private_kib_ready=- private_kib_end=-
+run root=blk fetch=8M trial=1 work=exec wait_ms=40 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=blk fetch=8M trial=1 work=meta wait_ms=300 loop_longest_pause_ms=10 requests=2 kib=16384 async_ready=0
+run root=blk fetch=8M trial=1 work=files wait_ms=240 loop_longest_pause_ms=10 requests=2 kib=16384 async_ready=0
+run root=blk fetch=8M trial=1 work=read wait_ms=20 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=blk fetch=all trial=1 ready_ms=132 first_ms=135 requests_ready=0 kib_ready=0 async_ready_boot=1 private_kib_ready=- private_kib_end=-
+run root=blk fetch=all trial=1 work=exec wait_ms=40 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=blk fetch=all trial=1 work=meta wait_ms=250 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=blk fetch=all trial=1 work=files wait_ms=200 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=blk fetch=all trial=1 work=read wait_ms=20 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=mapped fetch=4K trial=1 ready_ms=2563 first_ms=3081 requests_ready=118 kib_ready=472 async_ready_boot=91 private_kib_ready=572 private_kib_end=11248
+run root=mapped fetch=4K trial=1 work=exec wait_ms=900 loop_longest_pause_ms=80 requests=42 kib=168 async_ready=38
+run root=mapped fetch=4K trial=1 work=meta wait_ms=31410 loop_longest_pause_ms=2520 requests=832 kib=3328 async_ready=1
+run root=mapped fetch=4K trial=1 work=files wait_ms=48780 loop_longest_pause_ms=990 requests=1272 kib=5088 async_ready=0
+run root=mapped fetch=4K trial=1 work=read wait_ms=21110 loop_longest_pause_ms=330 requests=522 kib=2088 async_ready=1
+run root=mapped fetch=64K trial=1 ready_ms=518 first_ms=583 requests_ready=18 kib_ready=1152 async_ready_boot=12 private_kib_ready=88 private_kib_end=1608
+run root=mapped fetch=64K trial=1 work=exec wait_ms=80 loop_longest_pause_ms=10 requests=2 kib=128 async_ready=2
+run root=mapped fetch=64K trial=1 work=meta wait_ms=2100 loop_longest_pause_ms=60 requests=46 kib=2944 async_ready=0
+run root=mapped fetch=64K trial=1 work=files wait_ms=4310 loop_longest_pause_ms=280 requests=110 kib=7040 async_ready=0
+run root=mapped fetch=64K trial=1 work=read wait_ms=1310 loop_longest_pause_ms=50 requests=32 kib=2048 async_ready=0
+run root=mapped fetch=2M trial=1 ready_ms=196 first_ms=240 requests_ready=2 kib_ready=4096 async_ready_boot=1 private_kib_ready=20 private_kib_end=92
+run root=mapped fetch=2M trial=1 work=exec wait_ms=40 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=mapped fetch=2M trial=1 work=meta wait_ms=390 loop_longest_pause_ms=30 requests=3 kib=6144 async_ready=0
+run root=mapped fetch=2M trial=1 work=files wait_ms=660 loop_longest_pause_ms=30 requests=14 kib=28672 async_ready=0
+run root=mapped fetch=2M trial=1 work=read wait_ms=70 loop_longest_pause_ms=20 requests=1 kib=2048 async_ready=0
+run root=mapped fetch=8M trial=1 ready_ms=190 first_ms=214 requests_ready=2 kib_ready=16384 async_ready_boot=1 private_kib_ready=16 private_kib_end=28
+run root=mapped fetch=8M trial=1 work=exec wait_ms=30 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=mapped fetch=8M trial=1 work=meta wait_ms=340 loop_longest_pause_ms=30 requests=2 kib=16384 async_ready=0
+run root=mapped fetch=8M trial=1 work=files wait_ms=130 loop_longest_pause_ms=20 requests=1 kib=8192 async_ready=0
+run root=mapped fetch=8M trial=1 work=read wait_ms=20 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=mapped fetch=all trial=1 ready_ms=153 first_ms=155 requests_ready=0 kib_ready=0 async_ready_boot=1 private_kib_ready=8 private_kib_end=8
+run root=mapped fetch=all trial=1 work=exec wait_ms=40 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=mapped fetch=all trial=1 work=meta wait_ms=260 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=mapped fetch=all trial=1 work=files wait_ms=90 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=mapped fetch=all trial=1 work=read wait_ms=20 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=mapped fetch=2Mahead trial=1 ready_ms=135 first_ms=138 requests_ready=7 kib_ready=14336 async_ready_boot=1 private_kib_ready=8 private_kib_end=8
+run root=mapped fetch=2Mahead trial=1 work=exec wait_ms=30 loop_longest_pause_ms=10 requests=3 kib=6144 async_ready=0
+run root=mapped fetch=2Mahead trial=1 work=meta wait_ms=260 loop_longest_pause_ms=10 requests=11 kib=22528 async_ready=0
+run root=mapped fetch=2Mahead trial=1 work=files wait_ms=90 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=mapped fetch=2Mahead trial=1 work=read wait_ms=10 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=blk fetch=4K trial=1 ready_ms=737 first_ms=780 requests_ready=30 kib_ready=996 async_ready_boot=1 private_kib_ready=- private_kib_end=-
+run root=blk fetch=4K trial=1 work=exec wait_ms=160 loop_longest_pause_ms=10 requests=6 kib=180 async_ready=0
+run root=blk fetch=4K trial=1 work=meta wait_ms=4390 loop_longest_pause_ms=10 requests=210 kib=2780 async_ready=0
+run root=blk fetch=4K trial=1 work=files wait_ms=22830 loop_longest_pause_ms=20 requests=1120 kib=4480 async_ready=0
+run root=blk fetch=4K trial=1 work=read wait_ms=660 loop_longest_pause_ms=10 requests=32 kib=2048 async_ready=0
+run root=blk fetch=2M trial=2 ready_ms=179 first_ms=200 requests_ready=2 kib_ready=4096 async_ready_boot=1 private_kib_ready=- private_kib_end=-
+run root=blk fetch=2M trial=2 work=exec wait_ms=40 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=blk fetch=2M trial=2 work=meta wait_ms=320 loop_longest_pause_ms=10 requests=3 kib=6144 async_ready=0
+run root=blk fetch=2M trial=2 work=files wait_ms=470 loop_longest_pause_ms=10 requests=14 kib=28672 async_ready=0
+run root=blk fetch=2M trial=2 work=read wait_ms=60 loop_longest_pause_ms=10 requests=2 kib=4096 async_ready=0
+run root=blk fetch=8M trial=2 ready_ms=176 first_ms=177 requests_ready=2 kib_ready=16384 async_ready_boot=1 private_kib_ready=- private_kib_end=-
+run root=blk fetch=8M trial=2 work=exec wait_ms=40 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=blk fetch=8M trial=2 work=meta wait_ms=290 loop_longest_pause_ms=10 requests=2 kib=16384 async_ready=0
+run root=blk fetch=8M trial=2 work=files wait_ms=220 loop_longest_pause_ms=10 requests=2 kib=16384 async_ready=0
+run root=blk fetch=8M trial=2 work=read wait_ms=20 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=blk fetch=all trial=2 ready_ms=131 first_ms=133 requests_ready=0 kib_ready=0 async_ready_boot=1 private_kib_ready=- private_kib_end=-
+run root=blk fetch=all trial=2 work=exec wait_ms=40 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=blk fetch=all trial=2 work=meta wait_ms=250 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=blk fetch=all trial=2 work=files wait_ms=190 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=blk fetch=all trial=2 work=read wait_ms=20 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=mapped fetch=4K trial=2 ready_ms=2587 first_ms=3082 requests_ready=120 kib_ready=480 async_ready_boot=91 private_kib_ready=572 private_kib_end=11248
+run root=mapped fetch=4K trial=2 work=exec wait_ms=910 loop_longest_pause_ms=80 requests=42 kib=168 async_ready=38
+run root=mapped fetch=4K trial=2 work=meta wait_ms=31500 loop_longest_pause_ms=2530 requests=831 kib=3324 async_ready=1
+run root=mapped fetch=4K trial=2 work=files wait_ms=48770 loop_longest_pause_ms=980 requests=1273 kib=5092 async_ready=0
+run root=mapped fetch=4K trial=2 work=read wait_ms=21130 loop_longest_pause_ms=490 requests=522 kib=2088 async_ready=1
+run root=mapped fetch=64K trial=2 ready_ms=520 first_ms=585 requests_ready=18 kib_ready=1152 async_ready_boot=12 private_kib_ready=88 private_kib_end=1608
+run root=mapped fetch=64K trial=2 work=exec wait_ms=80 loop_longest_pause_ms=10 requests=2 kib=128 async_ready=2
+run root=mapped fetch=64K trial=2 work=meta wait_ms=2100 loop_longest_pause_ms=60 requests=46 kib=2944 async_ready=0
+run root=mapped fetch=64K trial=2 work=files wait_ms=4320 loop_longest_pause_ms=280 requests=110 kib=7040 async_ready=0
+run root=mapped fetch=64K trial=2 work=read wait_ms=1310 loop_longest_pause_ms=40 requests=32 kib=2048 async_ready=0
+run root=mapped fetch=2M trial=2 ready_ms=196 first_ms=241 requests_ready=2 kib_ready=4096 async_ready_boot=1 private_kib_ready=20 private_kib_end=92
+run root=mapped fetch=2M trial=2 work=exec wait_ms=30 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=mapped fetch=2M trial=2 work=meta wait_ms=390 loop_longest_pause_ms=30 requests=3 kib=6144 async_ready=0
+run root=mapped fetch=2M trial=2 work=files wait_ms=650 loop_longest_pause_ms=30 requests=14 kib=28672 async_ready=0
+run root=mapped fetch=2M trial=2 work=read wait_ms=60 loop_longest_pause_ms=20 requests=1 kib=2048 async_ready=0
+run root=mapped fetch=8M trial=2 ready_ms=189 first_ms=213 requests_ready=2 kib_ready=16384 async_ready_boot=1 private_kib_ready=16 private_kib_end=28
+run root=mapped fetch=8M trial=2 work=exec wait_ms=40 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=mapped fetch=8M trial=2 work=meta wait_ms=350 loop_longest_pause_ms=30 requests=2 kib=16384 async_ready=0
+run root=mapped fetch=8M trial=2 work=files wait_ms=130 loop_longest_pause_ms=20 requests=1 kib=8192 async_ready=0
+run root=mapped fetch=8M trial=2 work=read wait_ms=20 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=mapped fetch=all trial=2 ready_ms=141 first_ms=145 requests_ready=0 kib_ready=0 async_ready_boot=1 private_kib_ready=8 private_kib_end=8
+run root=mapped fetch=all trial=2 work=exec wait_ms=40 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=mapped fetch=all trial=2 work=meta wait_ms=320 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=mapped fetch=all trial=2 work=files wait_ms=80 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=mapped fetch=all trial=2 work=read wait_ms=10 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=mapped fetch=2Mahead trial=2 ready_ms=139 first_ms=142 requests_ready=7 kib_ready=14336 async_ready_boot=1 private_kib_ready=8 private_kib_end=8
+run root=mapped fetch=2Mahead trial=2 work=exec wait_ms=40 loop_longest_pause_ms=10 requests=4 kib=8192 async_ready=0
+run root=mapped fetch=2Mahead trial=2 work=meta wait_ms=270 loop_longest_pause_ms=10 requests=10 kib=20480 async_ready=0
+run root=mapped fetch=2Mahead trial=2 work=files wait_ms=90 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=mapped fetch=2Mahead trial=2 work=read wait_ms=20 loop_longest_pause_ms=10 requests=0 kib=0 async_ready=0
+run root=blk fetch=4K trial=2 ready_ms=742 first_ms=786 requests_ready=30 kib_ready=996 async_ready_boot=1 private_kib_ready=- private_kib_end=-
+run root=blk fetch=4K trial=2 work=exec wait_ms=140 loop_longest_pause_ms=10 requests=5 kib=176 async_ready=0
+run root=blk fetch=4K trial=2 work=meta wait_ms=4460 loop_longest_pause_ms=10 requests=211 kib=2784 async_ready=0
+run root=blk fetch=4K trial=2 work=files wait_ms=22860 loop_longest_pause_ms=20 requests=1120 kib=4480 async_ready=0
+run root=blk fetch=4K trial=2 work=read wait_ms=660 loop_longest_pause_ms=10 requests=32 kib=2048 async_ready=0
+run root=blk fetch=64K trial=2 ready_ms=423 first_ms=466 requests_ready=14 kib_ready=1216 async_ready_boot=1 private_kib_ready=- private_kib_end=-
+run root=blk fetch=64K trial=2 work=exec wait_ms=80 loop_longest_pause_ms=10 requests=2 kib=128 async_ready=0
+run root=blk fetch=64K trial=2 work=meta wait_ms=1170 loop_longest_pause_ms=10 requests=46 kib=2944 async_ready=0
+run root=blk fetch=64K trial=2 work=files wait_ms=2150 loop_longest_pause_ms=10 requests=98 kib=6272 async_ready=0
+run root=blk fetch=64K trial=2 work=read wait_ms=660 loop_longest_pause_ms=20 requests=32 kib=2112 async_ready=0
+summary: median (min..max) over 3 runs
+root=blk    fetch=4K      | ready_ms=742 (737..763) | first_command_ms=786 (780..806) | requests_to_ready=30 (30..31) | kib_to_ready=996 (996..1000) | async_ready_at_first_command=1 (1..1) | private_kib_at_ready=- | private_kib_at_end=-
+root=blk    fetch=4K      work=exec  | wait_ms=150 (140..160) | loop_longest_pause_ms=10 (10..10) | requests=5 (5..6) | kib=176 (176..180) | async_ready=0 (0..0)
+root=blk    fetch=4K      work=meta  | wait_ms=4440 (4390..4460) | loop_longest_pause_ms=10 (10..10) | requests=210 (210..211) | kib=2780 (2780..2784) | async_ready=0 (0..0)
+root=blk    fetch=4K      work=files | wait_ms=22840 (22830..22860) | loop_longest_pause_ms=20 (20..20) | requests=1120 (1120..1120) | kib=4480 (4480..4480) | async_ready=0 (0..0)
+root=blk    fetch=4K      work=read  | wait_ms=660 (660..660) | loop_longest_pause_ms=10 (10..10) | requests=32 (32..32) | kib=2048 (2048..2048) | async_ready=0 (0..0)
+root=blk    fetch=64K     | ready_ms=423 (416..426) | first_command_ms=466 (458..468) | requests_to_ready=14 (14..14) | kib_to_ready=1216 (1216..1216) | async_ready_at_first_command=1 (1..1) | private_kib_at_ready=- | private_kib_at_end=-
+root=blk    fetch=64K     work=exec  | wait_ms=80 (80..80) | loop_longest_pause_ms=10 (10..10) | requests=2 (2..2) | kib=128 (128..128) | async_ready=0 (0..0)
+root=blk    fetch=64K     work=meta  | wait_ms=1170 (1160..1210) | loop_longest_pause_ms=10 (10..10) | requests=46 (46..46) | kib=2944 (2944..2944) | async_ready=0 (0..0)
+root=blk    fetch=64K     work=files | wait_ms=2150 (2140..2200) | loop_longest_pause_ms=10 (10..20) | requests=98 (98..98) | kib=6272 (6272..6272) | async_ready=0 (0..0)
+root=blk    fetch=64K     work=read  | wait_ms=660 (650..660) | loop_longest_pause_ms=10 (10..20) | requests=32 (32..32) | kib=2112 (2112..2112) | async_ready=0 (0..0)
+root=blk    fetch=2M      | ready_ms=176 (172..179) | first_command_ms=199 (195..200) | requests_to_ready=2 (2..2) | kib_to_ready=4096 (4096..4096) | async_ready_at_first_command=1 (1..1) | private_kib_at_ready=- | private_kib_at_end=-
+root=blk    fetch=2M      work=exec  | wait_ms=40 (40..50) | loop_longest_pause_ms=10 (10..10) | requests=0 (0..0) | kib=0 (0..0) | async_ready=0 (0..0)
+root=blk    fetch=2M      work=meta  | wait_ms=320 (300..320) | loop_longest_pause_ms=10 (10..10) | requests=3 (3..3) | kib=6144 (6144..6144) | async_ready=0 (0..0)
+root=blk    fetch=2M      work=files | wait_ms=460 (450..470) | loop_longest_pause_ms=10 (10..10) | requests=14 (14..14) | kib=28672 (28672..28672) | async_ready=0 (0..0)
+root=blk    fetch=2M      work=read  | wait_ms=60 (60..70) | loop_longest_pause_ms=10 (10..10) | requests=2 (2..2) | kib=4096 (4096..4096) | async_ready=0 (0..0)
+root=blk    fetch=8M      | ready_ms=175 (175..176) | first_command_ms=177 (176..178) | requests_to_ready=2 (2..2) | kib_to_ready=16384 (16384..16384) | async_ready_at_first_command=1 (1..1) | private_kib_at_ready=- | private_kib_at_end=-
+root=blk    fetch=8M      work=exec  | wait_ms=40 (40..40) | loop_longest_pause_ms=10 (10..10) | requests=0 (0..0) | kib=0 (0..0) | async_ready=0 (0..0)
+root=blk    fetch=8M      work=meta  | wait_ms=300 (290..300) | loop_longest_pause_ms=10 (10..10) | requests=2 (2..2) | kib=16384 (16384..16384) | async_ready=0 (0..0)
+root=blk    fetch=8M      work=files | wait_ms=220 (210..240) | loop_longest_pause_ms=10 (10..10) | requests=2 (2..2) | kib=16384 (16384..16384) | async_ready=0 (0..0)
+root=blk    fetch=8M      work=read  | wait_ms=20 (20..20) | loop_longest_pause_ms=10 (10..10) | requests=0 (0..0) | kib=0 (0..0) | async_ready=0 (0..0)
+root=blk    fetch=all     | ready_ms=131 (130..132) | first_command_ms=133 (132..135) | requests_to_ready=0 (0..0) | kib_to_ready=0 (0..0) | async_ready_at_first_command=1 (1..1) | private_kib_at_ready=- | private_kib_at_end=-
+root=blk    fetch=all     work=exec  | wait_ms=40 (40..40) | loop_longest_pause_ms=10 (10..10) | requests=0 (0..0) | kib=0 (0..0) | async_ready=0 (0..0)
+root=blk    fetch=all     work=meta  | wait_ms=250 (250..260) | loop_longest_pause_ms=10 (10..10) | requests=0 (0..0) | kib=0 (0..0) | async_ready=0 (0..0)
+root=blk    fetch=all     work=files | wait_ms=200 (190..210) | loop_longest_pause_ms=10 (10..10) | requests=0 (0..0) | kib=0 (0..0) | async_ready=0 (0..0)
+root=blk    fetch=all     work=read  | wait_ms=20 (20..20) | loop_longest_pause_ms=10 (10..10) | requests=0 (0..0) | kib=0 (0..0) | async_ready=0 (0..0)
+root=mapped fetch=4K      | ready_ms=2563 (2561..2587) | first_command_ms=3081 (3078..3082) | requests_to_ready=118 (118..120) | kib_to_ready=472 (472..480) | async_ready_at_first_command=91 (90..91) | private_kib_at_ready=572 (572..572) | private_kib_at_end=11248 (11240..11248)
+root=mapped fetch=4K      work=exec  | wait_ms=910 (900..920) | loop_longest_pause_ms=80 (80..80) | requests=42 (42..43) | kib=168 (168..172) | async_ready=38 (38..39)
+root=mapped fetch=4K      work=meta  | wait_ms=31450 (31410..31500) | loop_longest_pause_ms=2520 (2520..2530) | requests=831 (831..832) | kib=3324 (3324..3328) | async_ready=1 (1..1)
+root=mapped fetch=4K      work=files | wait_ms=48770 (48760..48780) | loop_longest_pause_ms=980 (980..990) | requests=1272 (1271..1273) | kib=5088 (5084..5092) | async_ready=0 (0..0)
+root=mapped fetch=4K      work=read  | wait_ms=21130 (21110..21180) | loop_longest_pause_ms=330 (330..490) | requests=522 (522..522) | kib=2088 (2088..2088) | async_ready=1 (1..1)
+root=mapped fetch=64K     | ready_ms=518 (517..520) | first_command_ms=583 (581..585) | requests_to_ready=18 (18..18) | kib_to_ready=1152 (1152..1152) | async_ready_at_first_command=12 (12..12) | private_kib_at_ready=88 (88..88) | private_kib_at_end=1608 (1608..1608)
+root=mapped fetch=64K     work=exec  | wait_ms=80 (80..90) | loop_longest_pause_ms=10 (10..10) | requests=2 (2..2) | kib=128 (128..128) | async_ready=2 (2..2)
+root=mapped fetch=64K     work=meta  | wait_ms=2100 (2100..2100) | loop_longest_pause_ms=60 (60..70) | requests=46 (46..46) | kib=2944 (2944..2944) | async_ready=0 (0..0)
+root=mapped fetch=64K     work=files | wait_ms=4310 (4310..4320) | loop_longest_pause_ms=280 (250..280) | requests=110 (110..110) | kib=7040 (7040..7040) | async_ready=0 (0..0)
+root=mapped fetch=64K     work=read  | wait_ms=1310 (1310..1320) | loop_longest_pause_ms=40 (40..50) | requests=32 (32..32) | kib=2048 (2048..2048) | async_ready=0 (0..0)
+root=mapped fetch=2M      | ready_ms=196 (187..196) | first_command_ms=240 (232..241) | requests_to_ready=2 (2..2) | kib_to_ready=4096 (4096..4096) | async_ready_at_first_command=1 (1..1) | private_kib_at_ready=20 (20..20) | private_kib_at_end=92 (92..92)
+root=mapped fetch=2M      work=exec  | wait_ms=40 (30..40) | loop_longest_pause_ms=10 (10..10) | requests=0 (0..0) | kib=0 (0..0) | async_ready=0 (0..0)
+root=mapped fetch=2M      work=meta  | wait_ms=390 (380..390) | loop_longest_pause_ms=30 (30..30) | requests=3 (3..3) | kib=6144 (6144..6144) | async_ready=0 (0..0)
+root=mapped fetch=2M      work=files | wait_ms=650 (650..660) | loop_longest_pause_ms=30 (30..30) | requests=14 (14..14) | kib=28672 (28672..28672) | async_ready=0 (0..0)
+root=mapped fetch=2M      work=read  | wait_ms=60 (50..70) | loop_longest_pause_ms=20 (20..20) | requests=1 (1..1) | kib=2048 (2048..2048) | async_ready=0 (0..0)
+root=mapped fetch=8M      | ready_ms=189 (186..190) | first_command_ms=213 (209..214) | requests_to_ready=2 (2..2) | kib_to_ready=16384 (16384..16384) | async_ready_at_first_command=1 (1..1) | private_kib_at_ready=16 (16..16) | private_kib_at_end=28 (28..28)
+root=mapped fetch=8M      work=exec  | wait_ms=40 (30..40) | loop_longest_pause_ms=10 (10..10) | requests=0 (0..0) | kib=0 (0..0) | async_ready=0 (0..0)
+root=mapped fetch=8M      work=meta  | wait_ms=350 (340..350) | loop_longest_pause_ms=30 (30..30) | requests=2 (2..2) | kib=16384 (16384..16384) | async_ready=0 (0..0)
+root=mapped fetch=8M      work=files | wait_ms=130 (130..130) | loop_longest_pause_ms=20 (20..30) | requests=1 (1..1) | kib=8192 (8192..8192) | async_ready=0 (0..0)
+root=mapped fetch=8M      work=read  | wait_ms=20 (20..20) | loop_longest_pause_ms=10 (10..10) | requests=0 (0..0) | kib=0 (0..0) | async_ready=0 (0..0)
+root=mapped fetch=all     | ready_ms=141 (141..153) | first_command_ms=145 (145..155) | requests_to_ready=0 (0..0) | kib_to_ready=0 (0..0) | async_ready_at_first_command=1 (1..1) | private_kib_at_ready=8 (8..8) | private_kib_at_end=8 (8..8)
+root=mapped fetch=all     work=exec  | wait_ms=40 (40..40) | loop_longest_pause_ms=10 (10..10) | requests=0 (0..0) | kib=0 (0..0) | async_ready=0 (0..0)
+root=mapped fetch=all     work=meta  | wait_ms=260 (260..320) | loop_longest_pause_ms=10 (10..10) | requests=0 (0..0) | kib=0 (0..0) | async_ready=0 (0..0)
+root=mapped fetch=all     work=files | wait_ms=90 (80..90) | loop_longest_pause_ms=10 (10..10) | requests=0 (0..0) | kib=0 (0..0) | async_ready=0 (0..0)
+root=mapped fetch=all     work=read  | wait_ms=20 (10..20) | loop_longest_pause_ms=10 (10..10) | requests=0 (0..0) | kib=0 (0..0) | async_ready=0 (0..0)
+root=mapped fetch=2Mahead | ready_ms=139 (135..140) | first_command_ms=142 (138..143) | requests_to_ready=7 (7..7) | kib_to_ready=14336 (14336..14336) | async_ready_at_first_command=1 (1..1) | private_kib_at_ready=8 (8..8) | private_kib_at_end=8 (8..8)
+root=mapped fetch=2Mahead work=exec  | wait_ms=30 (30..40) | loop_longest_pause_ms=10 (10..10) | requests=3 (3..4) | kib=6144 (6144..8192) | async_ready=0 (0..0)
+root=mapped fetch=2Mahead work=meta  | wait_ms=260 (260..270) | loop_longest_pause_ms=10 (10..10) | requests=11 (10..11) | kib=22528 (20480..22528) | async_ready=0 (0..0)
+root=mapped fetch=2Mahead work=files | wait_ms=90 (80..90) | loop_longest_pause_ms=10 (10..10) | requests=0 (0..0) | kib=0 (0..0) | async_ready=0 (0..0)
+root=mapped fetch=2Mahead work=read  | wait_ms=20 (10..20) | loop_longest_pause_ms=10 (10..10) | requests=0 (0..0) | kib=0 (0..0) | async_ready=0 (0..0)
 bench exit 0
 ```
 
