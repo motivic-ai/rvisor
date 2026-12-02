@@ -1400,7 +1400,8 @@ impl PagerCache {
     /// Returns `Ok(None)` if `blob_id` is not cached or has no present unit in
     /// `[offset, offset + len)` (without pinning `blob_id` or charging budgets). When at least
     /// one unit is present, pins `blob_id` for `job_id`, enforces per-job and per-tenant budgets,
-    /// and returns a shared read-only descriptor to the sparse cache file.
+    /// and returns a shared read-only descriptor to the sparse cache file. An empty range names
+    /// the unit at its offset and, at the end of the blob, the last unit, as in a resolve.
     pub fn query_present(
         &self,
         job_id: JobId,
@@ -3309,6 +3310,24 @@ mod tests {
     }
 
     #[test]
+    fn detach_leased_file_with_none_does_not_evict_committed_entry() {
+        let dir = TempDir::new("detach-none");
+        let (cache, blob, _) = cache_with_blob(&dir, 1);
+        let job = JobId::new(1, 3);
+        let first = cache.resolve(job, blob, 0, 4096).unwrap();
+        let ino = first.file.metadata().unwrap().ino();
+
+        // A stale caller that observed `expected_gen = None` must not evict or unlink a
+        // newly committed entry.
+        cache.detach_leased_file(&blob, None);
+        assert!(cache.contains_blob(&blob));
+        let path = cache.blob_file_path(&blob).unwrap();
+        assert_eq!(fs::metadata(path).unwrap().ino(), ino);
+        let second = cache.resolve(job, blob, 0, 4096).unwrap();
+        assert_eq!(second.file.metadata().unwrap().ino(), ino);
+    }
+
+    #[test]
     fn an_empty_request_at_the_end_of_a_blob_resolves_its_last_unit() {
         let dir = TempDir::new("empty-at-end");
         let (cache, blob, data) = cache_with_blob(&dir, 2);
@@ -3330,24 +3349,22 @@ mod tests {
             cache.resolve(job, blob, 2 * UNIT + 1, 0),
             Err(PagerError::OutOfBounds { .. })
         ));
-    }
 
-    #[test]
-    fn detach_leased_file_with_none_does_not_evict_committed_entry() {
-        let dir = TempDir::new("detach-none");
-        let (cache, blob, _) = cache_with_blob(&dir, 1);
-        let job = JobId::new(1, 3);
-        let first = cache.resolve(job, blob, 0, 4096).unwrap();
-        let ino = first.file.metadata().unwrap().ino();
-
-        // A stale caller that observed `expected_gen = None` must not evict or unlink a
-        // newly committed entry.
-        cache.detach_leased_file(&blob, None);
-        assert!(cache.contains_blob(&blob));
-        let path = cache.blob_file_path(&blob).unwrap();
-        assert_eq!(fs::metadata(path).unwrap().ino(), ino);
-        let second = cache.resolve(job, blob, 0, 4096).unwrap();
-        assert_eq!(second.file.metadata().unwrap().ino(), ino);
+        // The presence question names the same unit: there with unit 1, not there without it.
+        let present = cache
+            .query_present(job, blob, 2 * UNIT, 0)
+            .unwrap()
+            .unwrap();
+        assert_eq!((present.present_offset, present.present_len), (UNIT, UNIT));
+        let other_dir = TempDir::new("empty-at-end-unit-0");
+        let (other, blob, _) = cache_with_blob(&other_dir, 2);
+        drop(other.resolve(job, blob, 0, 4096).unwrap());
+        assert!(
+            other
+                .query_present(job, blob, 2 * UNIT, 0)
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]
