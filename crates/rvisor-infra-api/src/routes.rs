@@ -4162,8 +4162,10 @@ mod tests {
         let live_job = map_log_create_error("job job-0000000000000003 is already live", true);
         assert_eq!(live_job.status, 409);
 
-        let req_conflict =
-            map_log_create_error("request_id conflict: existing=0:1, requested=0:2", true);
+        let req_conflict = map_log_create_error(
+            "request_id conflict: existing=job-0000000000000001, requested=job-0000000000000002",
+            true,
+        );
         assert_eq!(req_conflict.status, 409);
 
         let expired = map_log_create_error("request expired: now=200 > deadline=100", true);

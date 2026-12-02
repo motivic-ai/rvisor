@@ -580,7 +580,7 @@ fn classify_remote_placement_error(msg: String) -> PlacementAppendResult {
 
 fn parse_expected_min_epoch(msg: &str) -> Option<PlacementEpoch> {
     // Matches `LogError::StalePlacementEpoch` display format:
-    // "stale placement epoch for <shard>:<seq>: expected >= <min>, got <got>"
+    // "stale placement epoch for <job id>: expected >= <min>, got <got>"
     let (_, after) = msg.split_once("expected >= ")?;
     let num_str = after.split([',', ' ']).next()?;
     num_str.parse::<u64>().ok().map(PlacementEpoch)

@@ -330,3 +330,122 @@ impl From<std::io::Error> for LogError {
         Self::Io(err)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every message that names a job, whole. The API and the scheduler classify a remote log
+    /// error by the words around the id (`job … not found`, `request_id conflict:`,
+    /// `expected >= `), so those words are part of what this pins.
+    #[test]
+    fn messages_that_name_a_job_print_its_text_form() {
+        let id = JobId::new(3, 5);
+        let got = (9, Attempt(2), PlacementEpoch(4));
+        let table = [
+            (
+                LogError::RequestIdConflict {
+                    request_id: [0; 16],
+                    existing_job_id: id,
+                    requested_job_id: JobId::new(3, 6),
+                },
+                "request_id conflict: existing=job-001g000000000005, requested=job-001g000000000006",
+            ),
+            (
+                LogError::JobAlreadyLive(id),
+                "job job-001g000000000005 is already live",
+            ),
+            (
+                LogError::JobKindMismatch {
+                    job_id: id,
+                    expected: JobKind::Sandbox,
+                    got: JobKind::ImageBuild,
+                },
+                "job kind mismatch for job-001g000000000005: expected=Sandbox, got=ImageBuild",
+            ),
+            (
+                LogError::JobRuntimeMismatch {
+                    job_id: id,
+                    expected: JobRuntime::Rvisor,
+                    got: JobRuntime::Bare,
+                },
+                "job runtime mismatch for job-001g000000000005: expected=Rvisor, got=Bare",
+            ),
+            (
+                LogError::ResumePreconditionFailed {
+                    job_id: id,
+                    expected_incarnation: 2,
+                    actual_incarnation: 3,
+                    last_exit_reason: Some(ExitReason::Moved),
+                },
+                "resume precondition failed for job-001g000000000005: expected_incarnation=2, actual_incarnation=3, last_exit_reason=Some(Moved)",
+            ),
+            (
+                LogError::InvalidJobId(id),
+                "invalid job_id job-001g000000000005",
+            ),
+            (
+                LogError::JobNotFound(id),
+                "job job-001g000000000005 not found",
+            ),
+            (
+                LogError::JobNotLive(id),
+                "job job-001g000000000005 is not live",
+            ),
+            (
+                LogError::JobNotPlaced(id),
+                "job job-001g000000000005 has no active placement",
+            ),
+            (
+                LogError::StalePlacementEpoch {
+                    job_id: id,
+                    expected_min: PlacementEpoch(7),
+                    got: PlacementEpoch(3),
+                },
+                "stale placement epoch for job-001g000000000005: expected >= 7, got 3",
+            ),
+            (
+                LogError::MoveIntentAlreadyOpen {
+                    job_id: id,
+                    open_epoch: PlacementEpoch(4),
+                },
+                "move intent already open for job-001g000000000005 at epoch 4",
+            ),
+            (
+                LogError::MoveIntentMismatch {
+                    job_id: id,
+                    expected_worker: 8,
+                    expected_attempt: Attempt(1),
+                    expected_epoch: PlacementEpoch(3),
+                    got_worker: 9,
+                    got_attempt: Attempt(2),
+                    got_epoch: PlacementEpoch(4),
+                },
+                "move intent mismatch for job-001g000000000005: expected (worker=8, attempt=1, epoch=3), got (worker=9, attempt=2, epoch=4)",
+            ),
+            (
+                LogError::NoOpenMoveIntent(id),
+                "no open move intent for job-001g000000000005",
+            ),
+            (
+                LogError::StaleExit {
+                    job_id: id,
+                    expected: None,
+                    got,
+                },
+                "stale exit for job-001g000000000005: expected=None, got=(worker=9, attempt=2, epoch=4)",
+            ),
+            (
+                LogError::UnexpectedExitResult {
+                    job_id: id,
+                    kind: JobKind::Sandbox,
+                    reason: ExitReason::Exited,
+                },
+                "unexpected exit result for Sandbox job job-001g000000000005 with reason Exited",
+            ),
+        ];
+        for (err, text) in table {
+            assert_eq!(err.to_string(), text);
+        }
+    }
+}
