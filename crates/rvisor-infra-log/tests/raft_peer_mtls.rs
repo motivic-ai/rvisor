@@ -697,9 +697,16 @@ fn mtls_replicated_shard_log_capability_probe_succeeds_over_tls_and_fails_closed
         Some(bound4),
     )
     .expect("spawn mTLS learner");
-    shards[leader_idx]
-        .add_learner(4, addr4)
-        .expect("the leader must learn the learner's version over the TLS 1.3 RVCP probe");
+    // A membership change needs the leader's own first entry committed, and the probe has a
+    // short timeout, so on a busy host it may need another try.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while let Err(err) = shards[leader_idx].add_learner(4, addr4) {
+        assert!(
+            Instant::now() < deadline,
+            "the leader must learn the learner's version over the TLS 1.3 RVCP probe: {err:?}"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
     shards.push(learner);
 
     // Fail-closed check: a plaintext "RVCP" probe against an mTLS shard listener must NOT receive

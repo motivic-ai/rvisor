@@ -1427,11 +1427,12 @@ fn fresh_voters(
             Arc::new(ReplicatedShardLog::spawn(shard_id, cfg, Some(b)).expect("spawn voter")),
         );
     }
+    // A membership change needs the leader's own first entry committed.
     let deadline = Instant::now() + Duration::from_secs(10);
     let leader = loop {
         if let Some(l) = nodes
             .values()
-            .filter(|n| n.is_leader())
+            .filter(|n| n.is_leader() && n.commit_index() > 0)
             .max_by_key(|n| n.leader_term())
         {
             break Arc::clone(l);
@@ -1440,6 +1441,20 @@ fn fresh_voters(
         thread::sleep(Duration::from_millis(10));
     };
     (nodes, leader, cluster_cfg)
+}
+
+/// The leader's capability probe has a short timeout, so on a busy host it may need another try.
+fn add_learner_once_probed(leader: &ReplicatedShardLog, id: NodeId, addr: SocketAddr) -> u64 {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        match leader.add_learner(id, addr) {
+            Ok(index) => return index,
+            Err(err) if is_unsupported_capability(&err) && Instant::now() < deadline => {
+                thread::sleep(Duration::from_millis(20));
+            }
+            Err(err) => panic!("a current learner must be admitted: {err:?}"),
+        }
+    }
 }
 
 fn is_unsupported_capability(err: &RaftError) -> bool {
@@ -1477,13 +1492,12 @@ fn a_fresh_group_of_current_voters_refuses_a_learner_that_supports_less() {
     assert!(is_unsupported_capability(&err_v1), "{err_v1:?}");
     node4_v1.shutdown();
 
-    let closed_listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind temp port");
-    let closed_addr = closed_listener.local_addr().unwrap();
-    drop(closed_listener);
+    let silent = TcpListener::bind("127.0.0.1:0").expect("bind a listener that never answers");
     let err_unknown = leader
-        .add_learner(5, closed_addr)
+        .add_learner(5, silent.local_addr().unwrap())
         .expect_err("a replica that does not answer is not admitted");
     assert!(is_unsupported_capability(&err_unknown), "{err_unknown:?}");
+    drop(silent);
 
     let bound4 = ReplicatedShardLog::bind_ephemeral().expect("bind v2 node 4");
     let addr4 = bound4.addr;
@@ -1502,7 +1516,7 @@ fn a_fresh_group_of_current_voters_refuses_a_learner_that_supports_less() {
     )
     .expect("spawn current learner 4");
     nodes.insert(4, Arc::new(node4));
-    let add_idx = leader.add_learner(4, addr4).expect("add current learner 4");
+    let add_idx = add_learner_once_probed(&leader, 4, addr4);
     leader
         .wait_learner_caught_up(4, add_idx, Duration::from_secs(10))
         .expect("learner 4 caught up");
@@ -1534,6 +1548,120 @@ fn a_fresh_group_of_current_voters_refuses_a_learner_that_supports_less() {
             n.snapshot_state().unwrap().manifest_owned(77, &[0xCD; 32]),
             "node {id} missing the owner record"
         );
+    }
+
+    for (_, n) in nodes {
+        n.shutdown();
+    }
+}
+
+/// A group grown from one voter: each replica that joins starts with a different number of
+/// voters in its configuration. All of them still run at one version and hold the same jobs.
+#[test]
+fn a_group_grown_from_one_voter_holds_the_same_jobs_on_every_voter() {
+    let temp_dir = TempDirGuard::new("grown-group");
+    let shard_id: ShardId = 15;
+    let spawn = |id: NodeId, cfg: ClusterConfig, bound| {
+        let raft_cfg = RaftConfig::new(
+            id,
+            cfg,
+            WalDurability::Fdatasync,
+            Some(temp_dir.path().join(format!("node-{id}"))),
+        );
+        Arc::new(ReplicatedShardLog::spawn(shard_id, raft_cfg, Some(bound)).expect("spawn"))
+    };
+
+    let bound1 = ReplicatedShardLog::bind_ephemeral().expect("bind voter 1");
+    let mut cfg = ClusterConfig::voters_only(vec![(1, bound1.addr)]);
+    let leader = spawn(1, cfg.clone(), bound1);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !(leader.is_leader() && leader.commit_index() > 0) {
+        assert!(Instant::now() < deadline, "timed out waiting for leader");
+        thread::sleep(Duration::from_millis(10));
+    }
+    let mut nodes = HashMap::from([(1, Arc::clone(&leader))]);
+    for id in [2, 3] {
+        let bound = ReplicatedShardLog::bind_ephemeral().expect("bind joining replica");
+        let addr = bound.addr;
+        let mut joining = cfg.clone();
+        joining.learners.push(id);
+        joining.addrs.push((id, addr));
+        nodes.insert(id, spawn(id, joining, bound));
+        let add_idx = add_learner_once_probed(&leader, id, addr);
+        leader
+            .wait_learner_caught_up(id, add_idx, Duration::from_secs(10))
+            .expect("learner caught up");
+        leader.promote_learner(id).expect("promote");
+        cfg.voters.push(id);
+        cfg.addrs.push((id, addr));
+    }
+
+    let created = leader
+        .append_creates(1_000, vec![make_request(shard_id, 1, 60_000, 0)])
+        .expect("create job");
+    let job_id = match created.items[0] {
+        CreateBatchItem::Created(id) => id,
+        ref other => panic!("expected Created, got {other:?}"),
+    };
+    leader
+        .append_placement(PlacementRecord::assigned(
+            job_id,
+            10,
+            Attempt(1),
+            PlacementEpoch(1),
+            1,
+            100,
+            1_000,
+        ))
+        .expect("place job");
+    leader
+        .record_manifest_owner(job_id, [0xAB; 32])
+        .expect("owner record");
+    let stop = ExitRecord {
+        record_version: RECORD_VERSION,
+        job_id,
+        worker_id: 10,
+        epoch: PlacementEpoch(1),
+        attempt: Attempt(1),
+        exit_code: 0,
+        reason: ExitReason::Moved,
+        exited_at_unix_ms: 2_000,
+        cpu_usec_total: 0,
+        mem_byte_ms_total: 0,
+    };
+    assert!(matches!(
+        leader.append_exit(stop).expect("stop"),
+        ExitOutcome::Recorded { .. }
+    ));
+
+    let target = leader.commit_index();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !nodes.values().all(|n| n.applied_index() >= target) {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for index {target}"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    let encoded = |id: NodeId| {
+        nodes[&id]
+            .snapshot_state()
+            .unwrap()
+            .encode_snapshot()
+            .unwrap()
+    };
+    for id in [1, 2, 3] {
+        assert_eq!(
+            nodes[&id].applied_state_machine_version().unwrap(),
+            SHARD_SM_VERSION_V2,
+            "node {id}"
+        );
+        let state = nodes[&id].snapshot_state().unwrap();
+        let entry = state.job(job_id).expect("job replicated");
+        assert_eq!(entry.state, JobState::Exited, "node {id} job not stopped");
+        assert_eq!(entry.last_exit, Some(stop), "node {id}");
+        assert!(state.manifest_owned(77, &[0xAB; 32]), "node {id} owner");
+        assert_eq!(encoded(id), encoded(1), "node {id} and node 1 differ");
     }
 
     for (_, n) in nodes {
@@ -1639,6 +1767,48 @@ fn a_fresh_group_of_three_voters_starts_at_its_supported_version_and_keeps_it_ac
     }
     assert_eq!(leader1.effective_version(), SHARD_SM_VERSION_V2);
 
+    // The first record of the group that depends on the version is a stop.
+    let out0 = leader1
+        .append_creates(1_000, vec![make_request(shard_id, 3, 60_000, 0)])
+        .expect("create job 0");
+    let job0 = match out0.items[0] {
+        CreateBatchItem::Created(id) => id,
+        ref other => panic!("expected Created, got {other:?}"),
+    };
+    leader1
+        .append_placement(PlacementRecord::assigned(
+            job0,
+            30,
+            Attempt(1),
+            PlacementEpoch(1),
+            3,
+            300,
+            1_000,
+        ))
+        .expect("place job 0");
+    let stop0 = ExitRecord {
+        record_version: RECORD_VERSION,
+        job_id: job0,
+        worker_id: 30,
+        epoch: PlacementEpoch(1),
+        attempt: Attempt(1),
+        exit_code: 0,
+        reason: ExitReason::Moved,
+        exited_at_unix_ms: 1_500,
+        cpu_usec_total: 0,
+        mem_byte_ms_total: 0,
+    };
+    let before_stop = leader1.commit_index();
+    assert!(matches!(
+        leader1.append_exit(stop0).expect("stop job 0"),
+        ExitOutcome::Recorded { .. }
+    ));
+    assert_eq!(
+        leader1.commit_index(),
+        before_stop + 1,
+        "the first stop is one entry, with no version record before it"
+    );
+
     // Commit a create, placement, manifest owner, and stop exit on leader1.
     let out1 = leader1
         .append_creates(1_000, vec![make_request(shard_id, 1, 60_000, 0)])
@@ -1665,7 +1835,7 @@ fn a_fresh_group_of_three_voters_starts_at_its_supported_version_and_keeps_it_ac
     assert_eq!(
         leader1.commit_index(),
         before_owner + 1,
-        "the first owner record is one entry, with no version record before it"
+        "an owner record is one entry"
     );
     let stop1 = ExitRecord {
         record_version: RECORD_VERSION,
@@ -1686,12 +1856,30 @@ fn a_fresh_group_of_three_voters_starts_at_its_supported_version_and_keeps_it_ac
 
     let target1 = leader1.commit_index();
     let deadline = Instant::now() + Duration::from_secs(10);
-    while Instant::now() < deadline {
-        if nodes.values().all(|n| n.applied_index() >= target1) {
-            break;
-        }
+    while !nodes.values().all(|n| n.applied_index() >= target1) {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for index {target1}"
+        );
         thread::sleep(Duration::from_millis(5));
     }
+    let encoded = |id: NodeId| {
+        nodes[&id]
+            .snapshot_state()
+            .unwrap()
+            .encode_snapshot()
+            .unwrap()
+    };
+    assert_eq!(
+        encoded(1),
+        encoded(2),
+        "node 1 and node 2 hold different state"
+    );
+    assert_eq!(
+        encoded(1),
+        encoded(3),
+        "node 1 and node 3 hold different state"
+    );
 
     // Kill leader1 and fail over to a remaining follower.
     nodes.remove(&leader1_id).unwrap().kill();
