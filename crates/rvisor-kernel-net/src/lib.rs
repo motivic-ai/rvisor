@@ -4,7 +4,7 @@
 //!
 //! Modular layout:
 //! - [`abi`]: Linux socket constants, errnos, and narrow kernel-seam types.
-//! - [`addr`]: 80-bit `JobId`/`SandboxId`, bijective `/48` IPv6 derivation, and MAC/IPv4 addressing.
+//! - [`addr`]: 80-bit `JobId`, bijective `/48` IPv6 derivation, and MAC/IPv4 addressing.
 //! - [`buf`]: 4 KiB CoW extent-backed socket buffers and 4 KiB-page-aligned columnar tables.
 //! - [`icmp`]: ICMPv4 and ICMPv6 ping sockets and error propagation.
 //! - [`iface`]: Per-sandbox interface (`lo`, `eth0`) and IPv4/IPv6 routing table with clone renumbering.

@@ -1815,3 +1815,98 @@ EXIT=0
 - Warm-cache restores (`BlobProfile` preload), multi-step delta chains beyond the first delta after restore, and `filter_false_dirty = false`.
 - An unloaded or dedicated bare-metal Linux host (all six runs ran on a shared KVM guest under load `4.50`–`14.65`), `arm64` Linux, or any comparator (`runsc` / native Linux).
 
+
+
+## Bulk fetch size and sparse page-in on a full snapshot
+
+Three consecutive optimized runs at `3127044c` on a shared Intel Xeon 6975P-C,
+x86-64 Linux 7.0.0-1017-aws, Ubuntu 24.04.5, rustc 1.100.0. Run
+`cargo bench -p rvisor-warden-snapshot --bench snapshot_s3_nvme_sweep` with
+`RVISOR_BENCH_NVME_DIR` pointing at the local SSD and the default 64 MiB working set.
+Each restore starts with a fresh guest address space. The local filesystem page
+cache can be warm. MockS3 runs on loopback. This harness uses a stand-in
+platform. AWS S3, the worker pager, a real guest, and GPU restore were outside
+these runs.
+
+A 16 MiB sequential scan took 64, 4, and 2 blob range reads at 256 KiB, 4 MiB,
+and 8 MiB respectively, always fetching exactly the bytes touched. The 4 MiB
+and 8 MiB MockS3 times overlap across runs. On local SSD the 256 KiB row was
+the fastest of those three in each run.
+
+The scattered workload made 256 reads of 4 KiB across 48 MiB, touching 248
+distinct pages (992 KiB). The maximum 8 MiB page-in batch fetched 179.25 times
+the distinct touched bytes and its local p95 was 2.55–2.72 ms. With a 256 KiB
+batch the same requests cost 37.85 times the touched bytes and 84–95 µs at p95.
+These counters measure bytes returned to Warden by the blob store. A fault
+starts a forward read in its extent, so a later miss can read overlapping data.
+A shared, blob-aligned fetch into the worker cache could have different costs.
+Use the dense results for bulk batching and measure that cache behavior
+independently of guest population before choosing a fault policy.
+
+Raw output for the fetch-size sweep follows, in run order.
+
+```text
+--- Suite 2a: fetch_unit sequential 16.0 MiB cold fault (8 MiB blob_cap Full; BlobReads/ReadAmp from LocalDirStore) ---
+fetch_unit      | BlobReads | ReadAmp |    LocalDirStore |           MockS3 |           AWS S3
+----------------+-----------+---------+------------------+------------------+-----------------
+64 KiB / 16p    |       256 |   1.00x |          6.58 ms |         63.40 ms |                —
+256 KiB / 64p   |        64 |   1.00x |          5.76 ms |         23.48 ms |                —
+512 KiB / 128p  |        32 |   1.00x |          4.74 ms |         20.44 ms |                —
+1 MiB / 256p    |        16 |   1.00x |          5.29 ms |         18.29 ms |                —
+4 MiB / 1024p   |         4 |   1.00x |          6.58 ms |         15.87 ms |                —
+8 MiB / 2048p   |         2 |   1.00x |          7.57 ms |         25.06 ms |                —
+
+--- Suite 2b: fetch_unit random 256-page cold fault p50 / p95 per 4 KiB fault (BlobReads and fetched / distinct touched bytes from LocalDirStore) ---
+fetch_unit      | BlobReads | ReadAmp | LocalDirStore        | MockS3               | AWS S3
+----------------+-----------+---------+----------------------+----------------------+---------------------
+64 KiB / 16p    |       219 |  14.10x |    20.2 /    23.8 us |   214.1 /   303.5 us | —
+256 KiB / 64p   |       149 |  37.85x |    55.2 /    83.9 us |   325.8 /   545.6 us | —
+512 KiB / 128p  |       109 |  54.77x |     5.0 /   172.9 us |     5.9 /   847.2 us | —
+1 MiB / 256p    |        78 |  75.44x |     4.9 /   352.5 us |     5.3 /  1518.0 us | —
+4 MiB / 1024p   |        40 | 125.04x |     4.5 /  1431.1 us |     4.7 /  3725.8 us | —
+8 MiB / 2048p   |        28 | 179.25x |     4.5 /  2550.2 us |     4.6 /  4864.5 us | —
+```
+
+```text
+--- Suite 2a: fetch_unit sequential 16.0 MiB cold fault (8 MiB blob_cap Full; BlobReads/ReadAmp from LocalDirStore) ---
+fetch_unit      | BlobReads | ReadAmp |    LocalDirStore |           MockS3 |           AWS S3
+----------------+-----------+---------+------------------+------------------+-----------------
+64 KiB / 16p    |       256 |   1.00x |          6.57 ms |         64.02 ms |                —
+256 KiB / 64p   |        64 |   1.00x |          5.51 ms |         21.42 ms |                —
+512 KiB / 128p  |        32 |   1.00x |          5.98 ms |         18.24 ms |                —
+1 MiB / 256p    |        16 |   1.00x |          6.02 ms |         17.00 ms |                —
+4 MiB / 1024p   |         4 |   1.00x |          6.46 ms |         15.90 ms |                —
+8 MiB / 2048p   |         2 |   1.00x |          7.36 ms |         15.80 ms |                —
+
+--- Suite 2b: fetch_unit random 256-page cold fault p50 / p95 per 4 KiB fault (BlobReads and fetched / distinct touched bytes from LocalDirStore) ---
+fetch_unit      | BlobReads | ReadAmp | LocalDirStore        | MockS3               | AWS S3
+----------------+-----------+---------+----------------------+----------------------+---------------------
+64 KiB / 16p    |       219 |  14.10x |    21.6 /    25.5 us |   164.7 /   247.4 us | —
+256 KiB / 64p   |       149 |  37.85x |    55.8 /    93.4 us |   294.8 /   586.5 us | —
+512 KiB / 128p  |       109 |  54.77x |     5.1 /   178.1 us |     5.8 /   550.5 us | —
+1 MiB / 256p    |        78 |  75.44x |     4.7 /   360.7 us |     5.2 /  1223.8 us | —
+4 MiB / 1024p   |        40 | 125.04x |     4.4 /  1535.8 us |     4.8 /  3444.2 us | —
+8 MiB / 2048p   |        28 | 179.25x |     4.5 /  2605.7 us |     4.6 /  5063.4 us | —
+```
+
+```text
+--- Suite 2a: fetch_unit sequential 16.0 MiB cold fault (8 MiB blob_cap Full; BlobReads/ReadAmp from LocalDirStore) ---
+fetch_unit      | BlobReads | ReadAmp |    LocalDirStore |           MockS3 |           AWS S3
+----------------+-----------+---------+------------------+------------------+-----------------
+64 KiB / 16p    |       256 |   1.00x |          6.72 ms |         46.94 ms |                —
+256 KiB / 64p   |        64 |   1.00x |          6.11 ms |         23.72 ms |                —
+512 KiB / 128p  |        32 |   1.00x |          5.19 ms |         16.65 ms |                —
+1 MiB / 256p    |        16 |   1.00x |          5.77 ms |         15.53 ms |                —
+4 MiB / 1024p   |         4 |   1.00x |          6.65 ms |         15.26 ms |                —
+8 MiB / 2048p   |         2 |   1.00x |          7.87 ms |         14.09 ms |                —
+
+--- Suite 2b: fetch_unit random 256-page cold fault p50 / p95 per 4 KiB fault (BlobReads and fetched / distinct touched bytes from LocalDirStore) ---
+fetch_unit      | BlobReads | ReadAmp | LocalDirStore        | MockS3               | AWS S3
+----------------+-----------+---------+----------------------+----------------------+---------------------
+64 KiB / 16p    |       219 |  14.10x |    21.5 /    26.3 us |   161.8 /   186.9 us | —
+256 KiB / 64p   |       149 |  37.85x |    66.2 /    95.1 us |   281.4 /   546.0 us | —
+512 KiB / 128p  |       109 |  54.77x |     5.2 /   180.3 us |     5.5 /   525.7 us | —
+1 MiB / 256p    |        78 |  75.44x |     4.9 /   367.0 us |     5.1 /  1198.6 us | —
+4 MiB / 1024p   |        40 | 125.04x |     4.5 /  1511.1 us |     4.6 /  3464.8 us | —
+8 MiB / 2048p   |        28 | 179.25x |     4.6 /  2721.3 us |     4.5 /  5164.7 us | —
+```
