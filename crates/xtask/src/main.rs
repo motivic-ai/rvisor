@@ -603,11 +603,13 @@ fn gpu_bench_packages(subcmd: &str, args: &[String], has_nvidia_gpu: bool) -> Ve
                 pkgs.push("rvisor-image");
             }
         }
+        "gpu-snapshot" if !has_nvidia_gpu => {}
         "gpu-snapshot" => {
+            let uses_builtin_control = !has_opt("--cuda-probe") || !has_opt("--uvm-probe");
             if !has_opt("--warden") && !has_opt("--warden-bin") {
                 pkgs.push("rvisor-warden");
             }
-            if !has_opt("--gpuio-broker") && !has_opt("--broker-bin") {
+            if (!has_opt("--gpuio-broker") && !has_opt("--broker-bin")) || uses_builtin_control {
                 pkgs.push("rvisor-warden-gpuio");
             }
             pkgs.push("rvisor-image");
@@ -3272,19 +3274,75 @@ mod tests {
             ),
             vec!["rvisor-warden-gpuio"]
         );
-        for has_gpu in [false, true] {
+        assert_eq!(
+            pkgs("gpu-snapshot", &[], true),
+            vec!["rvisor-warden", "rvisor-warden-gpuio", "rvisor-image"]
+        );
+        assert!(pkgs("gpu-snapshot", &["--self-test"], true).is_empty());
+        for args in [
+            &[
+                "--warden",
+                "/w",
+                "--gpuio-broker",
+                "/b",
+                "--cuda-probe",
+                "/c",
+                "--uvm-probe",
+                "/u",
+            ][..],
+            &[
+                "--warden=/w",
+                "--gpuio-broker=/b",
+                "--cuda-probe=/c",
+                "--uvm-probe=/u",
+            ],
+            &[
+                "--warden-bin=/w",
+                "--broker-bin=/b",
+                "--cuda-probe=/c",
+                "--uvm-probe=/u",
+            ],
+        ] {
+            assert_eq!(pkgs("gpu-snapshot", args, true), vec!["rvisor-image"]);
+        }
+    }
+
+    #[test]
+    fn gpu_snapshot_packages_gated_on_nvidia_gpu() {
+        let pkgs = |args: &[&str], has_gpu: bool| {
+            gpu_bench_packages(
+                "gpu-snapshot",
+                &args.iter().map(|a| (*a).to_owned()).collect::<Vec<_>>(),
+                has_gpu,
+            )
+        };
+        assert!(pkgs(&[], false).is_empty());
+        assert!(pkgs(&["--allow-unavailable"], false).is_empty());
+        assert!(pkgs(&["--warden", "/w", "--gpuio-broker", "/b"], false).is_empty());
+        assert!(!pkgs(&[], true).is_empty());
+    }
+
+    #[test]
+    fn gpu_snapshot_packages_builds_gpuio_for_builtin_control_even_with_broker_flag() {
+        let pkgs = |args: &[&str]| {
+            gpu_bench_packages(
+                "gpu-snapshot",
+                &args.iter().map(|a| (*a).to_owned()).collect::<Vec<_>>(),
+                true,
+            )
+        };
+        for args in [
+            &["--warden", "/w", "--gpuio-broker", "/b"][..],
+            &["--warden=/w", "--gpuio-broker=/b"],
+            &["--warden-bin=/w", "--broker-bin=/b"],
+            &["--warden=/w", "--gpuio-broker=/b", "--cuda-probe=/c"],
+            &["--warden=/w", "--gpuio-broker=/b", "--uvm-probe=/u"],
+        ] {
             assert_eq!(
-                pkgs("gpu-snapshot", &[], has_gpu),
-                vec!["rvisor-warden", "rvisor-warden-gpuio", "rvisor-image"]
+                pkgs(args),
+                vec!["rvisor-warden-gpuio", "rvisor-image"],
+                "args={args:?}"
             );
-            assert!(pkgs("gpu-snapshot", &["--self-test"], has_gpu).is_empty());
-            for args in [
-                &["--warden", "/w", "--gpuio-broker", "/b"][..],
-                &["--warden=/w", "--gpuio-broker=/b"],
-                &["--warden-bin=/w", "--broker-bin=/b"],
-            ] {
-                assert_eq!(pkgs("gpu-snapshot", args, has_gpu), vec!["rvisor-image"]);
-            }
         }
     }
 }

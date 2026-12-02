@@ -1731,7 +1731,7 @@ fn read_nvidia_driver_version() -> Option<String> {
     (!trimmed.is_empty()).then(|| trimmed.to_owned())
 }
 
-pub(crate) fn discover_host_gpu0() -> Result<DiscoveredGpu, String> {
+pub(crate) fn discover_host_gpus() -> Result<Vec<DiscoveredGpu>, String> {
     let gpus_dir = Path::new("/proc/driver/nvidia/gpus");
     let mut entries: Vec<PathBuf> = fs::read_dir(gpus_dir)
         .map_err(|e| format!("failed to read {}: {e}", gpus_dir.display()))?
@@ -1739,7 +1739,7 @@ pub(crate) fn discover_host_gpu0() -> Result<DiscoveredGpu, String> {
         .collect();
     entries.sort();
 
-    let mut best: Option<DiscoveredGpu> = None;
+    let mut found = Vec::new();
     for dir in entries {
         let info_path = dir.join("information");
         let Ok(info) = fs::read_to_string(&info_path) else {
@@ -1766,7 +1766,7 @@ pub(crate) fn discover_host_gpu0() -> Result<DiscoveredGpu, String> {
         let pci_vendor_id = read_hex_u16(&pci_dir.join("vendor"));
         let pci_device_id = read_hex_u16(&pci_dir.join("device"));
 
-        let cand = DiscoveredGpu {
+        found.push(DiscoveredGpu {
             minor,
             host_gpu_id,
             host_uuid,
@@ -1774,13 +1774,21 @@ pub(crate) fn discover_host_gpu0() -> Result<DiscoveredGpu, String> {
             pci_vendor_id,
             pci_device_id,
             model,
-        };
-        if best.as_ref().is_none_or(|b| cand.minor < b.minor) {
-            best = Some(cand);
-        }
+        });
     }
 
-    best.ok_or_else(|| "no readable GPU under /proc/driver/nvidia/gpus".to_owned())
+    found.sort_by_key(|g| g.minor);
+    if found.is_empty() {
+        return Err("no readable GPU under /proc/driver/nvidia/gpus".to_owned());
+    }
+    Ok(found)
+}
+
+pub(crate) fn discover_host_gpu0() -> Result<DiscoveredGpu, String> {
+    discover_host_gpus()?
+        .into_iter()
+        .next()
+        .ok_or_else(|| "no readable GPU under /proc/driver/nvidia/gpus".to_owned())
 }
 
 fn proc_field(text: &str, key: &str) -> Option<String> {

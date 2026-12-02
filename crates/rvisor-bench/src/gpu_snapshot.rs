@@ -24,18 +24,19 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use rvisor_blob::{BlobId, BlobStore, ColdBootSpec, LocalDirStore};
+use rvisor_blob::{BlobClass, BlobId, BlobStore, ColdBootSpec, IndexKind, LocalDirStore};
 use rvisor_protocol::{
     Attempt, ExitReason, ExitRecord, FrameHeader, JobId, MIN_SUPPORTED_PROTOCOL_VERSION,
     PROTOCOL_VERSION, PlacementEpoch, SnapshotMode, SnapshotParts as ProtoParts, SpawnMode,
-    WardenControlMessage, WardenExec, WardenExecResult, WardenSnapshot, WardenStartColdBoot,
-    WardenStartFromManifest, WardenTerminate,
+    WardenControlMessage, WardenExec, WardenExecResult, WardenSnapshot, WardenSnapshotCommitted,
+    WardenStartColdBoot, WardenStartFromManifest, WardenTerminate,
 };
+use rvisor_warden_gpu::snapshot::{GPU_SNAPSHOT_MAGIC, GpuSnapshotImage};
 
 use crate::drain::{ChildGuard, escape_json, percentile, write_atomic};
 use crate::gpu::{
-    AssembledGuestImage, JsonParser, JsonVal, assemble_ckpt_guest_image, build_ckpt_probe,
-    build_ckpt_ptx, discover_host_gpu0, json_opt_str, resolve_probe_src_dir,
+    AssembledGuestImage, DiscoveredGpu, JsonObj, JsonParser, JsonVal, assemble_ckpt_guest_image,
+    build_ckpt_probe, build_ckpt_ptx, discover_host_gpus, json_opt_str, resolve_probe_src_dir,
 };
 use crate::snapshot::{format_byte_size, parse_byte_size};
 
@@ -389,6 +390,11 @@ impl GpuSnapshotReport {
                     "stop_and_restore ({sz}): verified_mismatches_zero must be true"
                 ));
             }
+            if !row.ptx_kernel_verified {
+                errors.push(format!(
+                    "stop_and_restore ({sz}): ptx_kernel_verified must be true"
+                ));
+            }
         }
 
         for row in &self.uuid_remap_clone {
@@ -557,7 +563,11 @@ impl GpuSnapshotReport {
             } else {
                 let stop_lat = format_percentile_cell(row.stop_snapshot_ms.as_ref());
                 let res_lat = format_percentile_cell(row.restore_ms.as_ref());
-                let status = if row.verified_mismatches_zero {
+                let status = if row.stop_snapshot_ms.is_some()
+                    && row.restore_ms.is_some()
+                    && row.verified_mismatches_zero
+                    && row.ptx_kernel_verified
+                {
                     "PASS"
                 } else {
                     "FAIL"
@@ -807,6 +817,27 @@ impl GpuSnapshotReport {
     pub fn from_json(s: &str) -> Result<Self, String> {
         let root = JsonParser::new(s).parse_root()?;
         let obj = root.as_object("gpu-snapshot report")?;
+        reject_unknown_fields(
+            obj,
+            "gpu-snapshot report",
+            &[
+                "scoreboard",
+                "mode",
+                "host_os",
+                "host_arch",
+                "kernel",
+                "driver_version",
+                "gpu_count",
+                "runs",
+                "invariants_passed",
+                "missing_prerequisites",
+                "live_snapshot_resume",
+                "stop_and_restore",
+                "uuid_remap_clone",
+                "uvm_pre_lock_refusal",
+                "zero_checkpoint_handover",
+            ],
+        )?;
 
         let mode = obj.req_string("mode")?;
         let host_os = obj.req_string("host_os")?;
@@ -828,6 +859,18 @@ impl GpuSnapshotReport {
         let mut live_snapshot_resume = Vec::new();
         for item in obj.req_array("live_snapshot_resume")? {
             let row = item.as_object("live_snapshot_resume row")?;
+            reject_unknown_fields(
+                row,
+                "live_snapshot_resume row",
+                &[
+                    "vram_bytes",
+                    "snapshot_pause_ms",
+                    "source_kept_running",
+                    "checkpoint_count",
+                    "unavailable_reason",
+                    "error",
+                ],
+            )?;
             live_snapshot_resume.push(LiveSnapshotResumeRow {
                 vram_bytes: row.req_u64("vram_bytes")?,
                 snapshot_pause_ms: opt_percentile_from_json(row.0.get("snapshot_pause_ms"))?,
@@ -839,28 +882,48 @@ impl GpuSnapshotReport {
         }
 
         let mut stop_and_restore = Vec::new();
-        if let Some(items) = obj.0.get("stop_and_restore") {
-            let arr = match items {
-                JsonVal::Arr(a) => a,
-                _ => return Err("expected array for `stop_and_restore`".to_owned()),
-            };
-            for item in arr {
-                let row = item.as_object("stop_and_restore row")?;
-                stop_and_restore.push(StopRestoreRow {
-                    vram_bytes: row.req_u64("vram_bytes")?,
-                    stop_snapshot_ms: opt_percentile_from_json(row.0.get("stop_snapshot_ms"))?,
-                    restore_ms: opt_percentile_from_json(row.0.get("restore_ms"))?,
-                    verified_mismatches_zero: row.req_bool("verified_mismatches_zero")?,
-                    ptx_kernel_verified: row.req_bool("ptx_kernel_verified")?,
-                    unavailable_reason: row.opt_string("unavailable_reason")?,
-                    error: row.opt_string("error")?,
-                });
-            }
+        for item in obj.req_array("stop_and_restore")? {
+            let row = item.as_object("stop_and_restore row")?;
+            reject_unknown_fields(
+                row,
+                "stop_and_restore row",
+                &[
+                    "vram_bytes",
+                    "stop_snapshot_ms",
+                    "restore_ms",
+                    "verified_mismatches_zero",
+                    "ptx_kernel_verified",
+                    "unavailable_reason",
+                    "error",
+                ],
+            )?;
+            stop_and_restore.push(StopRestoreRow {
+                vram_bytes: row.req_u64("vram_bytes")?,
+                stop_snapshot_ms: opt_percentile_from_json(row.0.get("stop_snapshot_ms"))?,
+                restore_ms: opt_percentile_from_json(row.0.get("restore_ms"))?,
+                verified_mismatches_zero: row.req_bool("verified_mismatches_zero")?,
+                ptx_kernel_verified: row.req_bool("ptx_kernel_verified")?,
+                unavailable_reason: row.opt_string("unavailable_reason")?,
+                error: row.opt_string("error")?,
+            });
         }
 
         let mut uuid_remap_clone = Vec::new();
         for item in obj.req_array("uuid_remap_clone")? {
             let row = item.as_object("uuid_remap_clone row")?;
+            reject_unknown_fields(
+                row,
+                "uuid_remap_clone row",
+                &[
+                    "vram_bytes",
+                    "clone_start_and_serve_ms",
+                    "source_gpu_uuid",
+                    "target_gpu_uuid",
+                    "uuid_remapped",
+                    "unavailable_reason",
+                    "error",
+                ],
+            )?;
             uuid_remap_clone.push(UuidRemapCloneRow {
                 vram_bytes: row.req_u64("vram_bytes")?,
                 clone_start_and_serve_ms: opt_percentile_from_json(
@@ -877,6 +940,18 @@ impl GpuSnapshotReport {
         let uvm_obj = obj
             .req_value("uvm_pre_lock_refusal")?
             .as_object("uvm_pre_lock_refusal")?;
+        reject_unknown_fields(
+            uvm_obj,
+            "uvm_pre_lock_refusal",
+            &[
+                "refused",
+                "refusal_latency_ms",
+                "sandbox_unaffected",
+                "refusal_reason",
+                "unavailable_reason",
+                "error",
+            ],
+        )?;
         let uvm_pre_lock_refusal = UvmPreLockRefusalResult {
             refused: uvm_obj.req_bool("refused")?,
             refusal_latency_ms: uvm_obj.opt_f64("refusal_latency_ms")?,
@@ -889,6 +964,20 @@ impl GpuSnapshotReport {
         let ho_obj = obj
             .req_value("zero_checkpoint_handover")?
             .as_object("zero_checkpoint_handover")?;
+        reject_unknown_fields(
+            ho_obj,
+            "zero_checkpoint_handover",
+            &[
+                "handover_pause_ms",
+                "checkpoint_count",
+                "broker_epoch_before",
+                "broker_epoch_after",
+                "uvm_active",
+                "guest_kept_running",
+                "unavailable_reason",
+                "error",
+            ],
+        )?;
         let zero_checkpoint_handover = ZeroCheckpointHandoverResult {
             handover_pause_ms: opt_percentile_from_json(ho_obj.0.get("handover_pause_ms"))?,
             checkpoint_count: ho_obj.req_u64("checkpoint_count")?,
@@ -964,7 +1053,33 @@ pub fn compare_gpu_snapshot_reports(
         };
     }
 
-    let mut check_metric = |label: &str, cur_ms: f64, base_ms: f64| {
+    let baseline_has_rows = !baseline.live_snapshot_resume.is_empty()
+        || !baseline.stop_and_restore.is_empty()
+        || !baseline.uuid_remap_clone.is_empty()
+        || baseline
+            .zero_checkpoint_handover
+            .handover_pause_ms
+            .is_some();
+
+    let mut check_opt_metric = |label: &str,
+                                cur: Option<&PercentileSummary>,
+                                row_present: bool,
+                                base: &PercentileSummary| {
+        let Some(cur_lat) = cur else {
+            let reason = if row_present {
+                "not measured (N/A) in current report"
+            } else {
+                "missing in current report"
+            };
+            out.push_str(&format!(
+                "  {label:<38} : N/A vs {:.3} ms ({reason}) [REGRESSION]\n",
+                base.p50
+            ));
+            regressions.push(format!("{label}: {reason} (baseline {:.3} ms)", base.p50));
+            return;
+        };
+        let cur_ms = cur_lat.p50;
+        let base_ms = base.p50;
         compared_metrics += 1;
         if !cur_ms.is_finite() || !base_ms.is_finite() {
             out.push_str(&format!(
@@ -1013,75 +1128,90 @@ pub fn compare_gpu_snapshot_reports(
         }
     };
 
-    for cur_row in &current.live_snapshot_resume {
-        if let (Some(cur_lat), Some(base_row)) = (
-            &cur_row.snapshot_pause_ms,
-            baseline
-                .live_snapshot_resume
-                .iter()
-                .find(|b| b.vram_bytes == cur_row.vram_bytes),
-        ) && let Some(base_lat) = &base_row.snapshot_pause_ms
-        {
-            let label = format!(
-                "live_snapshot_resume[{}].p50",
-                format_byte_size(cur_row.vram_bytes)
-            );
-            check_metric(&label, cur_lat.p50, base_lat.p50);
-        }
+    for base_row in &baseline.live_snapshot_resume {
+        let Some(base_lat) = &base_row.snapshot_pause_ms else {
+            continue;
+        };
+        let label = format!(
+            "live_snapshot_resume[{}].p50",
+            format_byte_size(base_row.vram_bytes)
+        );
+        let cur_row = current
+            .live_snapshot_resume
+            .iter()
+            .find(|c| c.vram_bytes == base_row.vram_bytes);
+        check_opt_metric(
+            &label,
+            cur_row.and_then(|c| c.snapshot_pause_ms.as_ref()),
+            cur_row.is_some(),
+            base_lat,
+        );
     }
 
-    for cur_row in &current.stop_and_restore {
-        if let Some(base_row) = baseline
+    for base_row in &baseline.stop_and_restore {
+        let sz = format_byte_size(base_row.vram_bytes);
+        let cur_row = current
             .stop_and_restore
             .iter()
-            .find(|b| b.vram_bytes == cur_row.vram_bytes)
-        {
-            let sz = format_byte_size(cur_row.vram_bytes);
-            if let (Some(cur_lat), Some(base_lat)) =
-                (&cur_row.stop_snapshot_ms, &base_row.stop_snapshot_ms)
-            {
-                check_metric(
-                    &format!("stop_and_restore[{sz}].stop.p50"),
-                    cur_lat.p50,
-                    base_lat.p50,
-                );
-            }
-            if let (Some(cur_lat), Some(base_lat)) = (&cur_row.restore_ms, &base_row.restore_ms) {
-                check_metric(
-                    &format!("stop_and_restore[{sz}].restore.p50"),
-                    cur_lat.p50,
-                    base_lat.p50,
-                );
-            }
-        }
-    }
-
-    for cur_row in &current.uuid_remap_clone {
-        if let (Some(cur_lat), Some(base_row)) = (
-            &cur_row.clone_start_and_serve_ms,
-            baseline
-                .uuid_remap_clone
-                .iter()
-                .find(|b| b.vram_bytes == cur_row.vram_bytes),
-        ) && let Some(base_lat) = &base_row.clone_start_and_serve_ms
-        {
-            let label = format!(
-                "uuid_remap_clone[{}].p50",
-                format_byte_size(cur_row.vram_bytes)
+            .find(|c| c.vram_bytes == base_row.vram_bytes);
+        if let Some(base_lat) = &base_row.stop_snapshot_ms {
+            check_opt_metric(
+                &format!("stop_and_restore[{sz}].stop.p50"),
+                cur_row.and_then(|c| c.stop_snapshot_ms.as_ref()),
+                cur_row.is_some(),
+                base_lat,
             );
-            check_metric(&label, cur_lat.p50, base_lat.p50);
+        }
+        if let Some(base_lat) = &base_row.restore_ms {
+            check_opt_metric(
+                &format!("stop_and_restore[{sz}].restore.p50"),
+                cur_row.and_then(|c| c.restore_ms.as_ref()),
+                cur_row.is_some(),
+                base_lat,
+            );
         }
     }
 
-    if let (Some(cur_ho), Some(base_ho)) = (
-        &current.zero_checkpoint_handover.handover_pause_ms,
-        &baseline.zero_checkpoint_handover.handover_pause_ms,
-    ) {
-        check_metric("zero_checkpoint_handover.p50", cur_ho.p50, base_ho.p50);
+    for base_row in &baseline.uuid_remap_clone {
+        let Some(base_lat) = &base_row.clone_start_and_serve_ms else {
+            continue;
+        };
+        let label = format!(
+            "uuid_remap_clone[{}].p50",
+            format_byte_size(base_row.vram_bytes)
+        );
+        let cur_row = current
+            .uuid_remap_clone
+            .iter()
+            .find(|c| c.vram_bytes == base_row.vram_bytes);
+        check_opt_metric(
+            &label,
+            cur_row.and_then(|c| c.clone_start_and_serve_ms.as_ref()),
+            cur_row.is_some(),
+            base_lat,
+        );
+    }
+
+    if let Some(base_ho) = &baseline.zero_checkpoint_handover.handover_pause_ms {
+        check_opt_metric(
+            "zero_checkpoint_handover.p50",
+            current.zero_checkpoint_handover.handover_pause_ms.as_ref(),
+            true,
+            base_ho,
+        );
     }
 
     if compared_metrics == 0 {
-        out.push_str("  (no overlapping measured metrics between current report and baseline)\n");
+        if baseline_has_rows {
+            let msg =
+                "no overlapping measured metrics between current report and non-empty baseline";
+            out.push_str(&format!("  [REGRESSION] {msg}\n"));
+            regressions.push(msg.to_owned());
+        } else {
+            out.push_str(
+                "  (no overlapping measured metrics between current report and baseline)\n",
+            );
+        }
     }
 
     GpuSnapshotComparison {
@@ -1502,9 +1632,58 @@ pub fn probe_host_gpu_prerequisites(config: &GpuSnapshotConfig) -> HostGpuProbe 
     }
 }
 
+fn select_host_gpu<'a>(
+    gpus: &'a [DiscoveredGpu],
+    requested_uuid: Option<&str>,
+) -> Result<&'a DiscoveredGpu, String> {
+    if gpus.is_empty() {
+        return Err("no NVIDIA GPUs discovered on host".to_owned());
+    }
+    match requested_uuid {
+        None => Ok(&gpus[0]),
+        Some(uuid) => gpus.iter().find(|g| g.host_uuid == uuid).ok_or_else(|| {
+            let found: Vec<&str> = gpus
+                .iter()
+                .map(|g| g.host_uuid.as_str())
+                .filter(|u| !u.is_empty())
+                .collect();
+            let found_str = if found.is_empty() {
+                "(none)".to_owned()
+            } else {
+                found.join(", ")
+            };
+            format!("requested GPU UUID `{uuid}` not found among host GPUs (found: {found_str})")
+        }),
+    }
+}
+
+fn build_ckpt_probe_and_ptx<F1, F2>(
+    build_probe: F1,
+    build_ptx: F2,
+) -> Result<(PathBuf, PathBuf), AssembledCtxError>
+where
+    F1: FnOnce() -> Result<PathBuf, String>,
+    F2: FnOnce() -> Result<PathBuf, String>,
+{
+    let ckpt_bin = build_probe().map_err(AssembledCtxError::BuildError)?;
+    let ptx_bin = build_ptx().map_err(AssembledCtxError::BuildError)?;
+    Ok((ckpt_bin, ptx_bin))
+}
+
 fn run_native_gpu_snapshot(config: &GpuSnapshotConfig) -> Result<GpuSnapshotReport, String> {
     let probe = probe_host_gpu_prerequisites(config);
     let kernel = read_kernel_release();
+
+    if !probe.gpus.is_empty()
+        && let Some(req_uuid) = config.gpu_uuids.first()
+        && probe.find_gpu_by_uuid(req_uuid).is_none()
+    {
+        let found: Vec<&str> = probe.gpus.iter().map(|g| g.uuid.as_str()).collect();
+        return Err(format!(
+            "requested GPU UUID `{req_uuid}` not found among host GPUs (found: {})",
+            found.join(", ")
+        ));
+    }
 
     let primary_gpu = probe.primary_gpu(&config.gpu_uuids);
     let clone_pair = probe.identical_gpu_pair_probed(&config.gpu_uuids);
@@ -1553,51 +1732,39 @@ fn run_native_gpu_snapshot(config: &GpuSnapshotConfig) -> Result<GpuSnapshotRepo
     // Assemble the ckpt + rvisor-gpu-checkpoint guest image once (reusing gpu.rs)
     // whenever the host can run CUDA checkpoint scenarios.
     let mut assembled_tmp: Option<TempDirGuard> = None;
-    let assembled_ctx: Result<(AssembledGuestImage, String, bool), AssembledCtxError> =
+    let assembled_ctx: Result<(AssembledGuestImage, String), AssembledCtxError> =
         if let Some(ref reason) = checkpoint_err {
             Err(AssembledCtxError::Unavailable(reason.clone()))
         } else if let Some(ref helper) = helper_bin {
             let driver = driver_version.expect("checked above");
+            let requested_uuid = config.gpu_uuids.first().map(String::as_str);
             match TempDirGuard::new("rvisor-gpu-snap-img") {
                 Ok(tmp) => {
                     let stop = AtomicBool::new(false);
                     let src_dir = resolve_probe_src_dir();
                     let ckpt_host = tmp.path().join("ckpt");
                     let ptx_host = tmp.path().join("ckpt_kernel.ptx");
-                    let gpu_spec = discover_host_gpu0()
-                        .map(|g| g.to_warden_gpu_spec())
-                        .or_else(|_| {
-                            primary_gpu_spec
-                                .as_ref()
-                                .expect("checked above")
-                                .as_ref()
-                                .cloned()
-                                .map_err(|e| e.clone())
-                        });
-                    let res = match (build_ckpt_probe(&src_dir, &ckpt_host, &stop), gpu_spec) {
-                        (Ok(ckpt_bin), Ok(spec)) => {
-                            let ptx_opt = match build_ckpt_ptx(&src_dir, &ptx_host, &stop) {
-                                Ok(path) => Some(path),
-                                Err(err) => {
-                                    eprintln!(
-                                        "gpu-snapshot [warning]: PTX kernel build failed ({err}); post-restore PTX kernel verification disabled (ptx_kernel_verified=false)"
-                                    );
-                                    None
-                                }
-                            };
-                            let has_ptx = ptx_opt.is_some();
-                            assemble_ckpt_guest_image(
-                                tmp.path(),
-                                driver,
-                                &ckpt_bin,
-                                helper,
-                                ptx_opt.as_deref(),
-                                &stop,
-                            )
-                            .map(|img| (img, spec, has_ptx))
-                            .map_err(AssembledCtxError::BuildError)
-                        }
-                        (Err(e), _) => Err(AssembledCtxError::BuildError(e)),
+                    let gpu_spec = discover_host_gpus().and_then(|gpus| {
+                        select_host_gpu(&gpus, requested_uuid).map(|g| g.to_warden_gpu_spec())
+                    });
+                    let res = match (
+                        build_ckpt_probe_and_ptx(
+                            || build_ckpt_probe(&src_dir, &ckpt_host, &stop),
+                            || build_ckpt_ptx(&src_dir, &ptx_host, &stop),
+                        ),
+                        gpu_spec,
+                    ) {
+                        (Ok((ckpt_bin, ptx_bin)), Ok(spec)) => assemble_ckpt_guest_image(
+                            tmp.path(),
+                            driver,
+                            &ckpt_bin,
+                            helper,
+                            Some(&ptx_bin),
+                            &stop,
+                        )
+                        .map(|img| (img, spec))
+                        .map_err(AssembledCtxError::BuildError),
+                        (Err(e), _) => Err(e),
                         (_, Err(e)) => Err(AssembledCtxError::BuildError(e)),
                     };
                     assembled_tmp = Some(tmp);
@@ -1696,7 +1863,7 @@ fn run_native_gpu_snapshot(config: &GpuSnapshotConfig) -> Result<GpuSnapshotRepo
         }
     } else {
         match &assembled_ctx {
-            Ok((image, gpu_spec, has_ptx)) => {
+            Ok((image, gpu_spec)) => {
                 let warden = probe.warden_bin.as_deref().expect("checked above");
                 let broker = probe.gpuio_broker_bin.as_deref().expect("checked above");
                 let driver = driver_version.expect("checked above");
@@ -1707,7 +1874,6 @@ fn run_native_gpu_snapshot(config: &GpuSnapshotConfig) -> Result<GpuSnapshotRepo
                         image,
                         driver,
                         gpu_spec,
-                        *has_ptx,
                         vram_bytes,
                         config.runs,
                     ));
@@ -1717,7 +1883,6 @@ fn run_native_gpu_snapshot(config: &GpuSnapshotConfig) -> Result<GpuSnapshotRepo
                         image,
                         driver,
                         gpu_spec,
-                        *has_ptx,
                         vram_bytes,
                         config.runs,
                     ));
@@ -1788,7 +1953,7 @@ fn run_native_gpu_snapshot(config: &GpuSnapshotConfig) -> Result<GpuSnapshotRepo
         run_native_uvm_refusal(warden, broker, uvm_probe, driver, gpu_spec)
     } else {
         match &assembled_ctx {
-            Ok((image, gpu_spec, _)) => {
+            Ok((image, gpu_spec)) => {
                 let warden = probe.warden_bin.as_deref().expect("checked above");
                 let broker = probe.gpuio_broker_bin.as_deref().expect("checked above");
                 let driver = driver_version.expect("checked above");
@@ -2313,6 +2478,72 @@ fn check_guest_state_running(
     }
 }
 
+/// Verify that a committed GPU snapshot manifest exists in `store`, reported
+/// `bytes_written > 0`, carries `SnapshotParts::GPU`, has `IndexKind::Manifest`,
+/// and references a valid `GpuSnapshotImage` data blob.
+fn verify_committed_gpu_manifest(
+    store: &dyn BlobStore,
+    committed: &WardenSnapshotCommitted,
+) -> Result<(), String> {
+    if committed.bytes_written == 0 {
+        return Err("committed GPU snapshot reported bytes_written == 0".to_owned());
+    }
+    if !committed.captured_parts.contains(ProtoParts::GPU) {
+        return Err(format!(
+            "committed snapshot manifest {:?} does not include SnapshotParts::GPU (captured_parts={:#x})",
+            committed.manifest, committed.captured_parts.0
+        ));
+    }
+    let env = store.get_index(&committed.manifest).map_err(|e| {
+        format!(
+            "failed to load committed manifest {:?}: {e}",
+            committed.manifest
+        )
+    })?;
+    if env.kind != IndexKind::Manifest {
+        return Err(format!(
+            "committed manifest {:?} has kind {:?}, expected IndexKind::Manifest",
+            committed.manifest, env.kind
+        ));
+    }
+    let mut last_gpu_decode_err: Option<String> = None;
+    for blob_id in &env.refs {
+        if blob_id.tag.class() != BlobClass::Data {
+            continue;
+        }
+        let bytes = store
+            .get_verified(blob_id)
+            .map_err(|e| format!("failed to verify manifest data blob {blob_id:?}: {e}"))?;
+        match GpuSnapshotImage::from_bytes(&bytes) {
+            Ok(image) => {
+                if image.hardware.gpu_uuids.is_empty() {
+                    return Err(format!(
+                        "committed manifest {:?} GPU image blob {blob_id:?} has zero gpu_uuids",
+                        committed.manifest
+                    ));
+                }
+                return Ok(());
+            }
+            Err(err) => {
+                if bytes.starts_with(&GPU_SNAPSHOT_MAGIC) {
+                    last_gpu_decode_err = Some(format!("{blob_id:?}: {err}"));
+                }
+            }
+        }
+    }
+    if let Some(err) = last_gpu_decode_err {
+        Err(format!(
+            "committed manifest {:?} has corrupt GPU snapshot image ({err})",
+            committed.manifest
+        ))
+    } else {
+        Err(format!(
+            "committed manifest {:?} carries no GPU snapshot image",
+            committed.manifest
+        ))
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_control_live_snapshot_row(
     warden: &Path,
@@ -2320,21 +2551,12 @@ fn run_control_live_snapshot_row(
     image: &AssembledGuestImage,
     driver_version: &str,
     gpu_spec: &str,
-    has_ptx: bool,
     vram_bytes: u64,
     runs: usize,
 ) -> LiveSnapshotResumeRow {
     #[cfg(not(unix))]
     {
-        let _ = (
-            warden,
-            broker,
-            image,
-            driver_version,
-            gpu_spec,
-            has_ptx,
-            runs,
-        );
+        let _ = (warden, broker, image, driver_version, gpu_spec, runs);
         return LiveSnapshotResumeRow {
             vram_bytes,
             snapshot_pause_ms: None,
@@ -2375,10 +2597,10 @@ fn run_control_live_snapshot_row(
 
                 let store = LocalDirStore::open(&image.blob_dir)
                     .map_err(|e| format!("open blob dir: {e}"))?;
-                let mut env_vars = vec!["PATH=/bench:/usr/local/bin:/usr/bin:/bin".to_owned()];
-                if has_ptx {
-                    env_vars.push("CKPT_PTX=/bench/ckpt_kernel.ptx".to_owned());
-                }
+                let env_vars = vec![
+                    "PATH=/bench:/usr/local/bin:/usr/bin:/bin".to_owned(),
+                    "CKPT_PTX=/bench/ckpt_kernel.ptx".to_owned(),
+                ];
                 let (spec_blob, _) = store
                     .put_cold_boot_spec(&ColdBootSpec {
                         image: image_blob,
@@ -2460,6 +2682,7 @@ fn run_control_live_snapshot_row(
                     other => return Err(format!("unexpected snapshot reply: {other:?}")),
                 };
                 let pause_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                verify_committed_gpu_manifest(&store, &committed)?;
 
                 let state_line = check_guest_state_running(&mut session, 3, target_pid)?;
                 session.write_stdin_line()?;
@@ -2522,21 +2745,12 @@ fn run_control_stop_restore_row(
     image: &AssembledGuestImage,
     driver_version: &str,
     gpu_spec: &str,
-    has_ptx: bool,
     vram_bytes: u64,
     runs: usize,
 ) -> StopRestoreRow {
     #[cfg(not(unix))]
     {
-        let _ = (
-            warden,
-            broker,
-            image,
-            driver_version,
-            gpu_spec,
-            has_ptx,
-            runs,
-        );
+        let _ = (warden, broker, image, driver_version, gpu_spec, runs);
         return StopRestoreRow {
             vram_bytes,
             stop_snapshot_ms: None,
@@ -2579,10 +2793,10 @@ fn run_control_stop_restore_row(
 
                 let store = LocalDirStore::open(&image.blob_dir)
                     .map_err(|e| format!("open blob dir: {e}"))?;
-                let mut env_vars = vec!["PATH=/bench:/usr/local/bin:/usr/bin:/bin".to_owned()];
-                if has_ptx {
-                    env_vars.push("CKPT_PTX=/bench/ckpt_kernel.ptx".to_owned());
-                }
+                let env_vars = vec![
+                    "PATH=/bench:/usr/local/bin:/usr/bin:/bin".to_owned(),
+                    "CKPT_PTX=/bench/ckpt_kernel.ptx".to_owned(),
+                ];
                 let (spec_blob, _) = store
                     .put_cold_boot_spec(&ColdBootSpec {
                         image: image_blob,
@@ -2649,6 +2863,7 @@ fn run_control_stop_restore_row(
                         other => return Err(format!("unexpected Stop snapshot reply: {other:?}")),
                     };
                     let stop_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                    verify_committed_gpu_manifest(&store, &committed)?;
 
                     s1.send(
                         &WardenControlMessage::Terminate(WardenTerminate { grace_ms: 0 }),
@@ -2735,7 +2950,7 @@ fn run_control_stop_restore_row(
                 s2.finish()?;
                 broker2.kill_and_wait();
                 eprintln!(
-                    "gpu-snapshot [restore {mib}MiB run={run_idx}]: restore_ms={restore_ms:.2} | {state_line} | ptx={has_ptx} | {verify_line}"
+                    "gpu-snapshot [restore {mib}MiB run={run_idx}]: restore_ms={restore_ms:.2} | {state_line} | ptx=true | {verify_line}"
                 );
                 Ok((stop_ms, restore_ms))
             })();
@@ -2764,7 +2979,7 @@ fn run_control_stop_restore_row(
             stop_snapshot_ms: PercentileSummary::from_samples(&stop_samples),
             restore_ms: PercentileSummary::from_samples(&restore_samples),
             verified_mismatches_zero: true,
-            ptx_kernel_verified: has_ptx,
+            ptx_kernel_verified: true,
             unavailable_reason: None,
             error: None,
         }
@@ -3511,11 +3726,21 @@ fn opt_percentile_to_json(p: Option<&PercentileSummary>) -> String {
     }
 }
 
+fn reject_unknown_fields(obj: &JsonObj, ctx: &str, allowed: &[&str]) -> Result<(), String> {
+    for key in obj.0.keys() {
+        if !allowed.contains(&key.as_str()) {
+            return Err(format!("unknown JSON field `{key}` in {ctx}"));
+        }
+    }
+    Ok(())
+}
+
 fn opt_percentile_from_json(val: Option<&JsonVal>) -> Result<Option<PercentileSummary>, String> {
     match val {
         None | Some(JsonVal::Null) => Ok(None),
         Some(v) => {
             let obj = v.as_object("percentile summary")?;
+            reject_unknown_fields(obj, "percentile summary", &["p50", "p95", "max", "samples"])?;
             let p50 = obj.req_f64("p50")?;
             let p95 = obj.req_f64("p95")?;
             let max = obj.req_f64("max")?;
@@ -4088,5 +4313,357 @@ mod tests {
         let json = report.to_json();
         let roundtrip = GpuSnapshotReport::from_json(&json).expect("roundtrip unavailable json");
         assert!(roundtrip.has_unavailable());
+    }
+
+    #[test]
+    fn stop_restore_ptx_and_timing_invariants_and_ptx_build_error() {
+        let ptx_err = build_ckpt_probe_and_ptx(
+            || Ok(PathBuf::from("/tmp/ckpt")),
+            || Err("nvcc not found".to_owned()),
+        )
+        .unwrap_err();
+        assert_eq!(
+            ptx_err,
+            AssembledCtxError::BuildError("nvcc not found".to_owned())
+        );
+
+        let cfg = GpuSnapshotConfig {
+            self_test: true,
+            vram_sizes: vec![64 * 1024 * 1024],
+            runs: 1,
+            ..GpuSnapshotConfig::default()
+        };
+        let base = run_gpu_snapshot_scoreboard(&cfg).expect("self-test report");
+
+        let stop_row_line = |report: &GpuSnapshotReport| -> String {
+            report
+                .render_table()
+                .lines()
+                .find(|l| l.starts_with("| 64 MiB |") && l.matches('|').count() == 7)
+                .expect("stop_and_restore 64 MiB row")
+                .to_owned()
+        };
+        assert!(stop_row_line(&base).ends_with("| PASS |"));
+
+        let mut no_ptx = base.clone();
+        no_ptx.stop_and_restore[0].ptx_kernel_verified = false;
+        let errs = no_ptx.validate_invariants().unwrap_err();
+        assert!(
+            errs.iter().any(|e| e.contains("ptx_kernel_verified")),
+            "got: {errs:?}"
+        );
+        let line = stop_row_line(&no_ptx);
+        assert!(!line.contains("PASS"), "row must not render PASS: {line}");
+        assert!(line.ends_with("| FAIL |"), "row must render FAIL: {line}");
+
+        let mut no_stop_ms = base.clone();
+        no_stop_ms.stop_and_restore[0].stop_snapshot_ms = None;
+        let errs = no_stop_ms.validate_invariants().unwrap_err();
+        assert!(
+            errs.iter().any(|e| e.contains("stop_snapshot_ms")),
+            "got: {errs:?}"
+        );
+        let line = stop_row_line(&no_stop_ms);
+        assert!(!line.contains("PASS"), "row must not render PASS: {line}");
+
+        let mut no_restore_ms = base;
+        no_restore_ms.stop_and_restore[0].restore_ms = None;
+        let errs = no_restore_ms.validate_invariants().unwrap_err();
+        assert!(
+            errs.iter().any(|e| e.contains("restore_ms")),
+            "got: {errs:?}"
+        );
+        let line = stop_row_line(&no_restore_ms);
+        assert!(!line.contains("PASS"), "row must not render PASS: {line}");
+    }
+
+    #[test]
+    fn verify_committed_gpu_manifest_checks_gpu_image_and_bytes_written() {
+        use rvisor_blob::{IndexEnvelope, MemoryStore};
+        use rvisor_warden_gpu::nvidia::GpuUuid;
+        use rvisor_warden_gpu::object_tree::RmObjectTreeSnapshot;
+        use rvisor_warden_gpu::snapshot::{
+            CheckpointStorageMode, GpuHardwareSpec, GpuSnapshotState,
+        };
+
+        let store = MemoryStore::new();
+        let image = GpuSnapshotImage {
+            hardware: GpuHardwareSpec {
+                model_name: "NVIDIA L40S".to_owned(),
+                pci_vendor_id: 0x10DE,
+                pci_device_id: 0x26B9,
+                driver_version: "580.95.05".to_owned(),
+                slice_profile: None,
+                gpu_uuids: vec![GpuUuid([0x11; 16])],
+            },
+            state: GpuSnapshotState {
+                headroom_bytes: 0,
+                tracked_vram_bytes: 0,
+                guest_ram_checkpoint_bytes: 0,
+                spilled_bytes: 0,
+                spill_window_bytes: None,
+                storage_mode: CheckpointStorageMode::GuestRam,
+                gate_armed: false,
+                parked_tasks: Vec::new(),
+                object_tree: RmObjectTreeSnapshot::default(),
+            },
+            cuda_processes: Vec::new(),
+            pinned_extents: Vec::new(),
+            custom_storage_extents: Vec::new(),
+        };
+        let (gpu_blob, _) = store.put_data(&image.to_bytes()).unwrap();
+        let (manifest_id, _) = store
+            .put_index(&IndexEnvelope::new(
+                IndexKind::Manifest,
+                vec![gpu_blob],
+                b"manifest-payload".to_vec(),
+            ))
+            .unwrap();
+
+        let gpu_parts = ProtoParts(ProtoParts::FS_AND_MEMORY.0 | ProtoParts::GPU.0);
+        let ok_committed = WardenSnapshotCommitted {
+            manifest: manifest_id,
+            captured_parts: gpu_parts,
+            bytes_written: 4096,
+        };
+        verify_committed_gpu_manifest(&store, &ok_committed).unwrap();
+
+        // Manifest without a GPU snapshot image blob must fail.
+        let (other_blob, _) = store.put_data(b"not-a-gpu-image").unwrap();
+        let (no_gpu_manifest, _) = store
+            .put_index(&IndexEnvelope::new(
+                IndexKind::Manifest,
+                vec![other_blob],
+                b"manifest-payload".to_vec(),
+            ))
+            .unwrap();
+        let err = verify_committed_gpu_manifest(
+            &store,
+            &WardenSnapshotCommitted {
+                manifest: no_gpu_manifest,
+                captured_parts: gpu_parts,
+                bytes_written: 4096,
+            },
+        )
+        .unwrap_err();
+        assert!(err.contains("no GPU snapshot image"), "got: {err}");
+
+        // bytes_written == 0 must fail.
+        let err = verify_committed_gpu_manifest(
+            &store,
+            &WardenSnapshotCommitted {
+                manifest: manifest_id,
+                captured_parts: gpu_parts,
+                bytes_written: 0,
+            },
+        )
+        .unwrap_err();
+        assert!(err.contains("bytes_written == 0"), "got: {err}");
+
+        // Missing SnapshotParts::GPU must fail.
+        let err = verify_committed_gpu_manifest(
+            &store,
+            &WardenSnapshotCommitted {
+                manifest: manifest_id,
+                captured_parts: ProtoParts::FS_AND_MEMORY,
+                bytes_written: 4096,
+            },
+        )
+        .unwrap_err();
+        assert!(err.contains("SnapshotParts::GPU"), "got: {err}");
+
+        // Non-Manifest index kind must fail.
+        let (spec_id, _) = store
+            .put_index(&IndexEnvelope::new(
+                IndexKind::Spec,
+                vec![gpu_blob],
+                b"spec".to_vec(),
+            ))
+            .unwrap();
+        let err = verify_committed_gpu_manifest(
+            &store,
+            &WardenSnapshotCommitted {
+                manifest: spec_id,
+                captured_parts: gpu_parts,
+                bytes_written: 4096,
+            },
+        )
+        .unwrap_err();
+        assert!(err.contains("IndexKind::Manifest"), "got: {err}");
+
+        // Corrupt RVGS blob must fail.
+        let (corrupt_blob, _) = store.put_data(b"RVGS\xff\xff").unwrap();
+        let (corrupt_manifest, _) = store
+            .put_index(&IndexEnvelope::new(
+                IndexKind::Manifest,
+                vec![corrupt_blob],
+                b"manifest".to_vec(),
+            ))
+            .unwrap();
+        let err = verify_committed_gpu_manifest(
+            &store,
+            &WardenSnapshotCommitted {
+                manifest: corrupt_manifest,
+                captured_parts: gpu_parts,
+                bytes_written: 4096,
+            },
+        )
+        .unwrap_err();
+        assert!(err.contains("corrupt GPU snapshot image"), "got: {err}");
+    }
+
+    #[test]
+    fn compare_fails_on_missing_row_na_row_and_zero_overlap() {
+        let cfg = GpuSnapshotConfig {
+            self_test: true,
+            vram_sizes: vec![64 * 1024 * 1024, 256 * 1024 * 1024],
+            runs: 2,
+            ..GpuSnapshotConfig::default()
+        };
+        let baseline = run_gpu_snapshot_scoreboard(&cfg).expect("baseline");
+
+        // 1. Missing row in current report must fail.
+        let mut missing_row = baseline.clone();
+        missing_row.stop_and_restore.pop();
+        let cmp_missing = compare_gpu_snapshot_reports(&missing_row, &baseline, 15.0);
+        assert!(!cmp_missing.passed());
+        assert!(
+            cmp_missing
+                .regressions
+                .iter()
+                .any(|r| r.contains("stop_and_restore[256 MiB]") && r.contains("missing")),
+            "got: {:?}",
+            cmp_missing.regressions
+        );
+
+        // 2. N/A row in current report where baseline was measured must fail.
+        let mut na_row = baseline.clone();
+        na_row.live_snapshot_resume[1].snapshot_pause_ms = None;
+        na_row.live_snapshot_resume[1].unavailable_reason = Some("unavailable".to_owned());
+        let cmp_na = compare_gpu_snapshot_reports(&na_row, &baseline, 15.0);
+        assert!(!cmp_na.passed());
+        assert!(
+            cmp_na
+                .regressions
+                .iter()
+                .any(|r| r.contains("live_snapshot_resume[256 MiB]") && r.contains("N/A")),
+            "got: {:?}",
+            cmp_na.regressions
+        );
+
+        // 3. Zero overlap between non-empty baseline and current must fail.
+        let cfg_64 = GpuSnapshotConfig {
+            self_test: true,
+            vram_sizes: vec![64 * 1024 * 1024],
+            runs: 2,
+            ..GpuSnapshotConfig::default()
+        };
+        let cfg_256 = GpuSnapshotConfig {
+            self_test: true,
+            vram_sizes: vec![256 * 1024 * 1024],
+            runs: 2,
+            ..GpuSnapshotConfig::default()
+        };
+        let mut base_64 = run_gpu_snapshot_scoreboard(&cfg_64).expect("base 64");
+        base_64.zero_checkpoint_handover.handover_pause_ms = None;
+        let mut cur_256 = run_gpu_snapshot_scoreboard(&cfg_256).expect("cur 256");
+        cur_256.zero_checkpoint_handover.handover_pause_ms = None;
+        let cmp_zero = compare_gpu_snapshot_reports(&cur_256, &base_64, 15.0);
+        assert_eq!(cmp_zero.compared_metrics, 0);
+        assert!(!cmp_zero.passed());
+        assert!(
+            cmp_zero
+                .regressions
+                .iter()
+                .any(|r| r.contains("no overlapping")),
+            "got: {:?}",
+            cmp_zero.regressions
+        );
+
+        // 4. All-N/A non-empty baseline vs all-N/A current must also fail (no vacuous pass).
+        let mut all_na = base_64;
+        all_na.live_snapshot_resume[0].snapshot_pause_ms = None;
+        all_na.stop_and_restore[0].stop_snapshot_ms = None;
+        all_na.stop_and_restore[0].restore_ms = None;
+        all_na.uuid_remap_clone[0].clone_start_and_serve_ms = None;
+        let cmp_all_na = compare_gpu_snapshot_reports(&all_na, &all_na, 15.0);
+        assert_eq!(cmp_all_na.compared_metrics, 0);
+        assert!(!cmp_all_na.passed());
+    }
+
+    #[test]
+    fn from_json_rejects_legacy_lock_call_count_and_missing_stop_and_restore() {
+        let cfg = GpuSnapshotConfig {
+            self_test: true,
+            vram_sizes: vec![64 * 1024 * 1024],
+            runs: 1,
+            ..GpuSnapshotConfig::default()
+        };
+        let json = run_gpu_snapshot_scoreboard(&cfg)
+            .expect("self-test")
+            .to_json();
+
+        // Legacy `lock_call_count` inside `uvm_pre_lock_refusal` must be rejected.
+        let with_lock_count = json.replacen(
+            "\"uvm_pre_lock_refusal\":{",
+            "\"uvm_pre_lock_refusal\":{\"lock_call_count\":0,",
+            1,
+        );
+        assert_ne!(with_lock_count, json);
+        let err = GpuSnapshotReport::from_json(&with_lock_count).unwrap_err();
+        assert!(err.contains("lock_call_count"), "got: {err}");
+
+        // Legacy baseline omitting `stop_and_restore` must be rejected.
+        let start = json.find("\"stop_and_restore\":").unwrap();
+        let next = json[start..].find(",\"uuid_remap_clone\":").unwrap() + start + 1;
+        let without_stop = format!("{}{}", &json[..start], &json[next..]);
+        let err = GpuSnapshotReport::from_json(&without_stop).unwrap_err();
+        assert!(err.contains("stop_and_restore"), "got: {err}");
+    }
+
+    #[test]
+    fn select_host_gpu_defaults_to_first_selects_named_and_errors_on_unknown_uuid() {
+        let gpus = vec![
+            DiscoveredGpu {
+                minor: 0,
+                host_gpu_id: 0x100,
+                host_uuid: "GPU-11111111-2222-3333-4444-555555555555".to_owned(),
+                pci: "0000:01:00.0".to_owned(),
+                pci_vendor_id: Some(0x10de),
+                pci_device_id: Some(0x2330),
+                model: "NVIDIA H100 80GB HBM3".to_owned(),
+            },
+            DiscoveredGpu {
+                minor: 1,
+                host_gpu_id: 0x200,
+                host_uuid: "GPU-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee".to_owned(),
+                pci: "0000:02:00.0".to_owned(),
+                pci_vendor_id: Some(0x10de),
+                pci_device_id: Some(0x26b9),
+                model: "NVIDIA L40S".to_owned(),
+            },
+        ];
+
+        // Default selects first GPU with its pci-id.
+        let first = select_host_gpu(&gpus, None).expect("default gpu");
+        assert_eq!(first.minor, 0);
+        let first_spec = first.to_warden_gpu_spec();
+        assert!(first_spec.contains("uuid=GPU-11111111-2222-3333-4444-555555555555"));
+        assert!(first_spec.contains("pci-id=10de:2330"));
+
+        // Named UUID selects the matching GPU with its pci-id.
+        let second =
+            select_host_gpu(&gpus, Some("GPU-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee")).unwrap();
+        assert_eq!(second.minor, 1);
+        let second_spec = second.to_warden_gpu_spec();
+        assert!(second_spec.contains("uuid=GPU-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"));
+        assert!(second_spec.contains("pci-id=10de:26b9"));
+
+        // Unknown UUID returns an error naming the requested UUID and every discovered UUID.
+        let err =
+            select_host_gpu(&gpus, Some("GPU-deadbeef-0000-0000-0000-000000000000")).unwrap_err();
+        assert!(err.contains("GPU-deadbeef-0000-0000-0000-000000000000"));
+        assert!(err.contains("GPU-11111111-2222-3333-4444-555555555555"));
+        assert!(err.contains("GPU-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"));
     }
 }
