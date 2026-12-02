@@ -1330,8 +1330,8 @@ impl MultiShardBackend {
     ) -> CreateReply {
         let Some(handle) = self.shards.get(&shard_id) else {
             return Ok(Err(format!(
-                "job {}:{} not found",
-                shard_id, request.job_id.sequence
+                "job {} not found",
+                JobId::new(shard_id, request.job_id.sequence)
             )));
         };
         handle.batcher.submit(request, now_unix_ms)
@@ -1666,6 +1666,9 @@ mod tests {
             job_id: JobId::ZERO,
             batch_start_deadline_unix_ms: 0,
             expected_incarnation: 0,
+            environment_id: 0,
+            mesh_ids: [0; 4],
+            attribution_id: [0; 16],
         }
     }
 

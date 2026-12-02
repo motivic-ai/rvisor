@@ -26,7 +26,7 @@ All package versions in `package.json` are pinned without ranges. React tracks t
 The browser page issues same-origin relative `GET` requests only:
 
 - `GET /v1/frontend/sandboxes` — sandbox inventory and summary counts
-- `GET /v1/frontend/sandboxes/<shard>:<sequence>` — full detail for one sandbox
+- `GET /v1/frontend/sandboxes/<job_id>` — full detail for one sandbox
 - `GET /v1/frontend/workers` — cluster worker list (returns `403` for tenant keys, rendered as "Not permitted")
 - `GET /v1/frontend/quotas` — tenant tier quota configuration and active usage
 
@@ -108,7 +108,7 @@ All view state lives in the URL query string (nothing is stored in `localStorage
 | `q` | empty | Case-insensitive substring filter matching `job_id` or `state` |
 | `states` | all enabled | Comma-separated subset of `running,pending,placed,stopped,exited`, or `none` |
 | `sort` | `id:asc` | `id:asc`, `id:desc`, `state:asc`, `state:desc` |
-| `id` | none | Selected sandbox `job_id` (`<shard>:<sequence>`) shown in the detail pane |
+| `id` | none | Selected sandbox `job_id` (`job-` and 16 characters) shown in the detail pane |
 | `t0`, `t1` | none | Absolute RFC 3339 UTC timestamps (e.g. `2026-12-01T10:00:00Z`) carried and displayed in the detail pane as a time-range placeholder |
 
 Example:

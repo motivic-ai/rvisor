@@ -239,7 +239,7 @@ pub fn warden_via_pager(
         .arg("--pager-socket")
         .arg(sock)
         .arg("--job-id")
-        .arg(format!("{}:{}", job.shard, job.sequence))
+        .arg(job.to_string())
         .arg("--")
         .args(argv)
         .env_remove("RVISOR_PLATFORM");

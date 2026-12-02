@@ -2724,6 +2724,9 @@ mod tests {
                     JobTier::OnDemand | JobTier::Spot => 0,
                 },
                 expected_incarnation: 0,
+                environment_id: 0,
+                mesh_ids: [0; 4],
+                attribution_id: [0; 16],
             },
         )
     }

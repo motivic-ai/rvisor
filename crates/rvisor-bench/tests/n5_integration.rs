@@ -109,6 +109,8 @@ fn make_item(req_byte: u8, seq: u64, attempt: u32, cpu_millis: u32, memory_mib: 
         },
         deadline_unix_ms: 4_000_000_000_000,
         tenant_id: 0,
+        environment_id: 0,
+        mesh_ids: [0; 4],
     }
 }
 
@@ -510,7 +512,7 @@ fn loadgen_cli_detects_broken_server_duplicates_and_losses() {
             let resp = if i % 4 == 3 {
                 "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 5\r\nConnection: close\r\n\r\nerror".to_owned()
             } else {
-                let body = "job_id=0:1\n";
+                let body = "job_id=job-0000000000000001\n";
                 format!(
                     "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                     body.len()
@@ -779,6 +781,8 @@ fn null_worker_handles_direct_terminate_on_listen_port() {
             },
             deadline_unix_ms: 0,
             tenant_id: 0,
+            environment_id: 0,
+            mesh_ids: [0; 4],
         }],
     });
     cp_stream

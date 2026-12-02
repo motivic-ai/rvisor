@@ -770,6 +770,7 @@ mod tests {
             max_protocol_version: PROTOCOL_VERSION,
             identity: identity.into(),
             listen_addr: format!("127.0.0.1:{port}"),
+            tunnel_addr: String::new(),
             probe: HostProbe {
                 arch: HostArch::X86_64,
                 cpu_feature_fingerprint: [1; 32],
@@ -1062,6 +1063,7 @@ mod tests {
             worker_id: 77,
             identity: "ops-cordoned-spot".into(),
             listen_addr: "127.0.0.1:41077".into(),
+            tunnel_addr: String::new(),
             probe: sample_join_req("ops-cordoned-spot", 41077, true).probe,
             locality: MembershipLocality::new("us-east-1", "us-east-1a", "vpc-1"),
             lease_term: LeaseTerm(4),
@@ -1108,6 +1110,7 @@ mod tests {
             worker_id: 80,
             identity: "gpu-a100".into(),
             listen_addr: "127.0.0.1:41080".into(),
+            tunnel_addr: String::new(),
             probe: probe_a100,
             locality: MembershipLocality::new("us-west-2", "us-west-2a", "vpc-gpu"),
             lease_term: LeaseTerm(1),

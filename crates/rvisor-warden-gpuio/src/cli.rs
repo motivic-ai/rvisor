@@ -68,7 +68,7 @@ Usage: rvisor-warden-gpuio --socket <path> [options]
 
 Options:
   --socket <path>            Unix domain socket path to bind and listen on (required)
-  --job-id <shard:seq>       Owning JobId (e.g. 1:42, default: 0:0)
+  --job-id <job_id>          Owning JobId (job-..., default: the zero id)
   --arena-size <bytes>       Shared parameter arena size in bytes (default: 16777216)
   --arena-base <addr>        Fixed virtual address for arena, hex 0x... or dec (default: 0x300000000000)
   --workers <n>              Bounded blocking-ioctl worker threads (default: 8)
@@ -108,8 +108,9 @@ where
                 let val = iter
                     .next()
                     .ok_or_else(|| "missing value for --job-id".to_owned())?;
-                job_id =
-                    parse_job_id(&val).map_err(|e| format!("invalid --job-id `{val}`: {e}"))?;
+                job_id = val
+                    .parse::<JobId>()
+                    .map_err(|e| format!("invalid --job-id `{val}`: {e}"))?;
             }
             "--arena-size" => {
                 let val = iter
@@ -186,19 +187,6 @@ where
         },
         ready_fd,
     }))
-}
-
-fn parse_job_id(s: &str) -> std::result::Result<JobId, String> {
-    let (shard_str, seq_str) = s
-        .split_once(':')
-        .ok_or_else(|| "expected `<shard>:<sequence>`".to_owned())?;
-    let shard = shard_str
-        .parse::<u16>()
-        .map_err(|e| format!("invalid shard: {e}"))?;
-    let seq = seq_str
-        .parse::<u64>()
-        .map_err(|e| format!("invalid sequence: {e}"))?;
-    Ok(JobId::new(shard, seq))
 }
 
 fn parse_u64_flexible(s: &str) -> std::result::Result<u64, String> {

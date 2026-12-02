@@ -39,8 +39,8 @@ use rvisor_kernel_task::{TaskHandleSet, TaskTables};
 use rvisor_protocol::{JobId, JobTier};
 use rvisor_warden_guestfs::{
     DEFAULT_MOUNT_PATH, EventKey, FnTxBackend, GuestFs, GuestFsConfig, GuestSignalSink, Lifetime,
-    MaintenanceKind, TxOutcome, TxRequest, TxResponse, TxSubmission, format_job_id,
-    format_job_tier, with_calling_thread_group, with_calling_uid,
+    MaintenanceKind, TxOutcome, TxRequest, TxResponse, TxSubmission, format_job_tier,
+    with_calling_thread_group, with_calling_uid,
 };
 
 // ---------------------------------------------------------------------------
@@ -797,7 +797,7 @@ fn meta_files_wire_compatibility_and_atomic_clone_identity_rewrite() {
     .unwrap();
     let info = GuestSandboxInfo::new(meta_map, events, maintenance);
 
-    assert_eq!(info.job_id.as_deref(), Some("7:42"));
+    assert_eq!(info.job_id.as_deref(), Some("job-003g00000000001a"));
     assert_eq!(info.parsed_job_id(), Some(orig_job));
     assert_eq!(info.template.as_deref(), Some("ubuntu-slim"));
     assert_eq!(info.region.as_deref(), Some("us-east-1"));
@@ -817,7 +817,7 @@ fn meta_files_wire_compatibility_and_atomic_clone_identity_rewrite() {
             0,
         )
         .unwrap();
-    assert_eq!(fx.read_all_fd(job_fd), "7:42\n");
+    assert_eq!(fx.read_all_fd(job_fd), "job-003g00000000001a\n");
 
     let cloned_job = JobId::new(11, 9001);
     fx.guestfs
@@ -827,7 +827,7 @@ fn meta_files_wire_compatibility_and_atomic_clone_identity_rewrite() {
         .lseek(&fx.thread, &fx.fds, job_fd, SeekFrom::Start(0))
         .unwrap();
     let new_job_raw = fx.read_all_fd(job_fd);
-    assert_eq!(new_job_raw, "11:9001\n");
+    assert_eq!(new_job_raw, "job-005g0000000008s9\n");
     assert_eq!(guest_parse_job_id(new_job_raw.trim()), Some(cloned_job));
     fx.vfs.close(&fx.thread, &fx.fds, job_fd).unwrap();
 
@@ -1091,7 +1091,7 @@ fn snapshot_and_fork_transactions_ebusy_and_parent_vs_clone_resolution() {
     assert_eq!(parsed_p.snapshot_id.as_deref(), Some("fork-snap-9"));
     assert_eq!(
         parsed_p.extra.get("job_id").map(String::as_str),
-        Some(format_job_id(parent_job).as_str())
+        Some(parent_job.to_string().as_str())
     );
     fx_parent
         .vfs
@@ -1196,7 +1196,7 @@ fn snapshot_and_fork_transactions_ebusy_and_parent_vs_clone_resolution() {
     // `meta/job_id` was atomically updated to `clone_job` too!
     assert_eq!(
         fx_clone.read_path(b"/run/rvisor/meta/job_id"),
-        format!("{}\n", format_job_id(clone_job))
+        format!("{}\n", clone_job)
     );
     fx_clone
         .vfs
@@ -1491,7 +1491,10 @@ fn lifetime_attribute_and_permissions_enforcement() {
 
     // Non-root CAN read `0o444` files (`events`, `maintenance`, `meta/*`) and open `signal`.
     with_calling_uid(1000, || {
-        assert_eq!(fx.read_path(b"/run/rvisor/meta/job_id"), "9:12\n");
+        assert_eq!(
+            fx.read_path(b"/run/rvisor/meta/job_id"),
+            "job-004g00000000000c\n"
+        );
         assert_eq!(
             fx.read_path(b"/run/rvisor/events"),
             "cloned 0\nresumed 0\nmaintenance 0\n"
