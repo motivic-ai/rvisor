@@ -593,6 +593,8 @@ The image is the fixture's 64 MiB root file system with a tree added by a guest 
 RVISOR_VIVID_FIXTURE=<fixture directory> cargo bench -p rvisor-vivid --bench mapped_ahead
 ```
 
+The fixture's kernel needs `CONFIG_VIRTIO_PMEM`, which `fixtures/vivid/x86_64.config` has; with a fixture built before it did, the mapped arms stop at boot, and the benchmark now refuses a fixture whose `kernel.config` lacks the option.
+
 Three invocations back to back with one binary. Each prepares the image once and then runs three rounds of the eight arms in turn, a fresh machine for every run.
 
 ### Result
@@ -1298,6 +1300,8 @@ What the numbers say:
 Decision: nothing in the crate changes. The size of a window is the embedder's choice and depends on what a fetch's bytes cost; these numbers are for that choice in #1971. A fixed window cannot be right for both start-up and bulk reading when bytes cost, which is the case for supplying what a start is known to need ahead of the guest, in its order.
 
 Not measured, beyond the list above: a rate other than 1 Gbit/s; a link shared between fetches (each fetch here has the whole rate to itself); windows between 2 and 8 MiB or above 8 MiB.
+
+Corrected after this record, from the review of #2068: a fetch was charged a whole window for a last window that the image's end cuts short. It is now charged the bytes that window holds, on both roots, and the benchmark checks that at its start. The 64 MiB image divides by every window measured, so no number above changes.
 
 <details><summary>four invocations, 600 `run` lines and four summaries</summary>
 

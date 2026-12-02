@@ -18,6 +18,9 @@
 //!
 //! Run in an optimised build with:
 //! `cargo bench -p rvisor-vivid --bench mapped_ahead`
+//!
+//! The fixture's kernel needs `CONFIG_VIRTIO_PMEM`, as `cargo xtask fixtures --vivid --arch
+//! x86_64` builds it; a fixture whose `kernel.config` lacks it is refused.
 
 #![forbid(unsafe_code)]
 
@@ -123,6 +126,8 @@ mod bench {
     /// Where the image comes from: each window is fetched once, and a fetch takes its `cost`.
     struct Origin {
         window: u64,
+        /// The image's length: its last window may be shorter than the others.
+        len: u64,
         cost: Cost,
         /// When each window asked for is there, and the windows in the order asked for.
         asked: Mutex<(BTreeMap<u64, Instant>, Vec<u64>)>,
@@ -131,9 +136,10 @@ mod bench {
     }
 
     impl Origin {
-        fn new(window: u64, cost: Cost) -> Arc<Self> {
+        fn new(window: u64, len: u64, cost: Cost) -> Arc<Self> {
             Arc::new(Self {
                 window,
+                len,
                 cost,
                 asked: Mutex::default(),
                 requests: AtomicU64::new(0),
@@ -152,7 +158,7 @@ mod bench {
                     .filter(|unit| !ready.contains_key(unit))
                     .collect();
                 if !new.is_empty() {
-                    let bytes = new.len() as u64 * self.window;
+                    let bytes: u64 = new.iter().map(|unit| self.holds(*unit)).sum();
                     self.requests.fetch_add(1, Ordering::AcqRel);
                     self.bytes.fetch_add(bytes, Ordering::AcqRel);
                     let at = Instant::now() + self.cost.of(bytes);
@@ -175,6 +181,11 @@ mod bench {
         /// The windows in the order they were first asked for.
         fn order(&self) -> Vec<u64> {
             self.asked.lock().expect("asked").1.clone()
+        }
+
+        /// The bytes of the image in one window: fewer in a last window the image's end cuts.
+        fn holds(&self, unit: u64) -> u64 {
+            self.window.min(self.len.saturating_sub(unit * self.window))
         }
 
         fn counts(&self) -> (u64, u64) {
@@ -412,8 +423,8 @@ mod bench {
         cost: Cost,
         scratch: &Path,
     ) -> Option<Run> {
-        let origin = window.map(|window| Origin::new(window, cost));
         let image_len = fs::metadata(image).expect("image").len();
+        let origin = window.map(|window| Origin::new(window, image_len, cost));
         let (root_disk, extra, cmdline) = if mapped {
             let device = match &origin {
                 None => Mapped::from(open(image, false)),
@@ -422,10 +433,10 @@ mod bench {
                     Mapped::Lazy(LazyMapped {
                         len: image_len,
                         resolve: Box::new(move |memory: &MappedMemory, offset: u64, _: u64| {
-                            let unit = offset - offset % origin.window;
+                            let unit = offset / origin.window;
                             origin.fetch(offset, PAGE);
-                            let len = origin.window.min(image_len - unit);
-                            memory.map_piece(unit, file.as_fd(), unit, len)
+                            let at = unit * origin.window;
+                            memory.map_piece(at, file.as_fd(), at, origin.holds(unit))
                         }),
                     })
                 }
@@ -464,9 +475,11 @@ mod bench {
                 for unit in order {
                     let at = unit * origin.window;
                     origin.fetch(at, PAGE);
-                    let len = origin.window.min(image_len - at);
                     // Refused once the machine is gone.
-                    if memory.map_piece(at, file.as_fd(), at, len).is_err() {
+                    if memory
+                        .map_piece(at, file.as_fd(), at, origin.holds(unit))
+                        .is_err()
+                    {
                         break;
                     }
                 }
@@ -578,6 +591,27 @@ mod bench {
             println!("mapped_ahead: no guest fixture (set RVISOR_VIVID_FIXTURE)");
             return;
         };
+        // Without the driver the mapped arms stop at boot, waiting for a root that never appears.
+        let config = vmlinux.with_file_name("kernel.config");
+        if fs::read_to_string(&config).is_ok_and(|c| !c.contains("CONFIG_VIRTIO_PMEM=y")) {
+            println!(
+                "mapped_ahead: the fixture's kernel has no CONFIG_VIRTIO_PMEM \
+                 (rebuild it with `cargo xtask fixtures --vivid --arch x86_64`)"
+            );
+            return;
+        }
+        // A window that the image's end cuts short is charged for what it holds.
+        let cut = Origin::new(
+            8 << 20,
+            66 << 20,
+            Cost {
+                delay: Duration::ZERO,
+                mbit: 0,
+            },
+        );
+        cut.fetch((66 << 20) - PAGE, PAGE);
+        cut.fetch((66 << 20) - PAGE, PAGE);
+        assert_eq!(cut.counts(), (1, 2 << 20), "the last window's bytes");
 
         let tmp = TempDir::new();
         let (root, image, scratch) = (
