@@ -40,6 +40,7 @@ _ERROR_CODE_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$", re.ASCII)
 _AUTH_SCHEME_RE = re.compile(r"(?i)\b(Bearer|Basic)\s+\S+")
 _CTRL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 _REDACTED = "[redacted]"
+_MIN_KEY_REDACT_LEN = 8
 
 
 def _import_rvisor() -> tuple[Any, Any, Any, Any, Any, Any]:
@@ -129,10 +130,9 @@ def _filter_message(
     *,
     max_chars: int = _MAX_ERROR_MSG_CHARS,
 ) -> str:
-    cleaned = text
-    if api_key:
+    cleaned = _AUTH_SCHEME_RE.sub(rf"\1 {_REDACTED}", text)
+    if api_key and len(api_key) >= _MIN_KEY_REDACT_LEN:
         cleaned = cleaned.replace(api_key, _REDACTED)
-    cleaned = _AUTH_SCHEME_RE.sub(rf"\1 {_REDACTED}", cleaned)
     cleaned = _CTRL_RE.sub(" ", cleaned)
     if len(cleaned) > max_chars:
         cut = max_chars
@@ -170,7 +170,12 @@ def _parse_http_error(
     else:
         raw_code = err_val
         raw_msg = payload.get("message")
-    if isinstance(raw_code, str) and _ERROR_CODE_RE.fullmatch(raw_code) and raw_code != api_key:
+    if (
+        isinstance(raw_code, str)
+        and _ERROR_CODE_RE.fullmatch(raw_code)
+        and raw_code != api_key
+        and not (api_key and len(api_key) >= _MIN_KEY_REDACT_LEN and api_key in raw_code)
+    ):
         code = raw_code
     else:
         code = "(other)"

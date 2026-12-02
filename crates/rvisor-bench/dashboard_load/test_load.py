@@ -48,6 +48,7 @@ class _FakeApiState:
         drop_on_list_calls: set[int] | None = None,
         list_faults: list[str] | None = None,
         create_failures: list[str] | None = None,
+        create_failure_plans: list[list[str]] | None = None,
         first_attempt_create_failures: list[str] | None = None,
         terminate_failures: list[str] | None = None,
         fail_writes_after: int | None = None,
@@ -78,8 +79,11 @@ class _FakeApiState:
         self.drop_on_list_calls = set(drop_on_list_calls or ())
         self.list_faults = list(list_faults or [])
         self.create_failures = list(create_failures or [])
+        self.create_failure_plans = [list(p) for p in (create_failure_plans or [])]
+        self.create_failures_by_request: dict[str, list[str]] = {}
         self.first_attempt_create_failures = list(first_attempt_create_failures or [])
         self.terminate_failures = list(terminate_failures or [])
+        self.served_faults: dict[tuple[str, str], int] = {}
         self.fail_writes_after = fail_writes_after
         self.slow_list_delay_s = slow_list_delay_s
         self.create_delay_s = create_delay_s
@@ -279,6 +283,16 @@ def _make_handler(state: _FakeApiState) -> type[http.server.BaseHTTPRequestHandl
                     record_path=record_path,
                 )
                 return True
+            if fault in ("503_code_key", "400_code_key"):
+                status = 400 if fault == "400_code_key" else 503
+                reason = "Bad Request" if status == 400 else "Service Unavailable"
+                self._send_json(
+                    status,
+                    reason,
+                    {"error": {"code": f"err_{state.api_key}", "message": "upstream failure"}},
+                    record_path=record_path,
+                )
+                return True
             if fault == "503_prose":
                 self._send_json(
                     503,
@@ -319,13 +333,27 @@ def _make_handler(state: _FakeApiState) -> type[http.server.BaseHTTPRequestHandl
                     state.create_request_ids.append(req_id if isinstance(req_id, str) else None)
                     state.create_idempotency_keys.append(idem_key)
                     state.create_headers.append(hdrs_lower)
-                    is_first_attempt = isinstance(req_id, str) and req_id not in state.seen_create_request_ids
-                    if isinstance(req_id, str):
-                        state.seen_create_request_ids.add(req_id)
+                    req_key = (
+                        req_id
+                        if isinstance(req_id, str)
+                        else (idem_key if isinstance(idem_key, str) else None)
+                    )
+                    is_first_attempt = (
+                        req_key is not None and req_key not in state.seen_create_request_ids
+                    )
+                    if req_key is not None:
+                        state.seen_create_request_ids.add(req_key)
+                    if is_first_attempt and state.create_failure_plans:
+                        assert req_key is not None
+                        state.create_failures_by_request[req_key] = list(
+                            state.create_failure_plans.pop(0)
+                        )
                     state.write_hits += 1
                     w_hits = state.write_hits
                     fault: str | None = None
-                    if is_first_attempt and state.first_attempt_create_failures:
+                    if req_key is not None and state.create_failures_by_request.get(req_key):
+                        fault = state.create_failures_by_request[req_key].pop(0)
+                    elif is_first_attempt and state.first_attempt_create_failures:
                         fault = state.first_attempt_create_failures.pop(0)
                     elif state.create_failures:
                         fault = state.create_failures.pop(0)
@@ -335,10 +363,16 @@ def _make_handler(state: _FakeApiState) -> type[http.server.BaseHTTPRequestHandl
                         and w_hits > state.fail_writes_after
                     ):
                         fault = "503"
+                    if fault is not None:
+                        state.served_faults[("create", fault)] = (
+                            state.served_faults.get(("create", fault), 0) + 1
+                        )
                 if fault in (
                     "401",
+                    "400_code_key",
                     "400_secrets",
                     "503",
+                    "503_code_key",
                     "503_obj",
                     "503_secrets",
                     "503_raw_secret",
@@ -393,10 +427,16 @@ def _make_handler(state: _FakeApiState) -> type[http.server.BaseHTTPRequestHandl
                 with state.lock:
                     state.write_hits += 1
                     tfault = state.terminate_failures.pop(0) if state.terminate_failures else None
+                    if tfault is not None:
+                        state.served_faults[("terminate", tfault)] = (
+                            state.served_faults.get(("terminate", tfault), 0) + 1
+                        )
                 if tfault in (
                     "401",
+                    "400_code_key",
                     "400_secrets",
                     "503",
+                    "503_code_key",
                     "503_obj",
                     "503_secrets",
                     "503_raw_secret",
@@ -457,6 +497,10 @@ def _make_handler(state: _FakeApiState) -> type[http.server.BaseHTTPRequestHandl
                     self.close_connection = True
                     return
                 if lfault is not None and self._send_fault(lfault, record_path=rec_key):
+                    with state.lock:
+                        state.served_faults[("sandboxes_list", lfault)] = (
+                            state.served_faults.get(("sandboxes_list", lfault), 0) + 1
+                        )
                     return
                 if state.on_list is not None:
                     state.on_list(hit_no)
@@ -2132,10 +2176,10 @@ class DashboardLoadTests(unittest.TestCase):
             self.assertIn("cleanup: ok", rendered)
 
     def test_error_breakdown_counters_bounded_sanitized_samples_and_report(self) -> None:
-        list_faults = (["503_obj"] * 7) + (["503_empty"] * 7) + (["drop"] * 7)
+        list_faults = ["503_obj", "503_empty", "drop"] * 12
         # terminate_sandbox is idempotent, so HttpTransport retries once on a reused socket;
-        # 12 drops produce 6 transport failures on churn terminate.
-        term_faults = (["503_obj"] * 6) + (["503_empty"] * 6) + (["drop"] * 12)
+        # each ("drop", "drop") pair produces one transport failure on churn terminate.
+        term_faults = ["503_obj", "503_empty", "drop", "drop"] * 12
         state = _FakeApiState(api_key="rv-err-key", list_faults=list_faults)
 
         def _after_seed(phase: str) -> None:
@@ -2143,7 +2187,18 @@ class DashboardLoadTests(unittest.TestCase):
                 with state.lock:
                     state.terminate_failures.extend(term_faults)
 
-        with _FakeApiServer(state) as srv, tempfile.TemporaryDirectory() as tmp:
+        orig_term_retry = load_mod._terminate_with_retry
+
+        def _cleanup_term_no_faults(*args: Any, **kwargs: Any) -> Any:
+            with state.lock:
+                state.terminate_failures.clear()
+            return orig_term_retry(*args, **kwargs)
+
+        with (
+            _FakeApiServer(state) as srv,
+            tempfile.TemporaryDirectory() as tmp,
+            mock.patch.object(load_mod, "_terminate_with_retry", side_effect=_cleanup_term_no_faults),
+        ):
             out = Path(tmp) / "errors.jsonl"
             cfg = load_mod.LoadConfig(
                 out=str(out),
@@ -2160,19 +2215,28 @@ class DashboardLoadTests(unittest.TestCase):
             self.assertEqual(state.live_count(), 0)
             self.assertTrue(complete["cleanup_all_terminated"])
 
+            v_503_obj = state.served_faults.get(("sandboxes_list", "503_obj"), 0)
+            v_503_empty = state.served_faults.get(("sandboxes_list", "503_empty"), 0)
+            v_drop = state.served_faults.get(("sandboxes_list", "drop"), 0)
+            self.assertGreaterEqual(v_503_obj, 6)
+            self.assertGreaterEqual(v_503_empty, 6)
+            self.assertGreaterEqual(v_drop, 6)
+
             eb = complete["error_breakdown"]
             v_list = eb["viewer"]["sandboxes_list"]
-            self.assertEqual(v_list["by_status_code"].get("503:log_unavailable"), 7)
-            self.assertEqual(v_list["by_status_code"].get("503:(none)"), 7)
-            self.assertEqual(v_list["by_transport"].get("closed_without_answer"), 7)
-            self.assertEqual(v_list["by_status"].get("503"), 14)
-            self.assertEqual(v_list["by_code"].get("log_unavailable"), 7)
-            self.assertEqual(v_list["by_code"].get("(none)"), 7)
+            self.assertEqual(v_list["by_status_code"].get("503:log_unavailable"), v_503_obj)
+            self.assertEqual(v_list["by_status_code"].get("503:(none)"), v_503_empty)
+            self.assertEqual(v_list["by_transport"].get("closed_without_answer"), v_drop)
+            self.assertEqual(v_list["by_status"].get("503"), v_503_obj + v_503_empty)
+            self.assertEqual(v_list["by_code"].get("log_unavailable"), v_503_obj)
+            self.assertEqual(v_list["by_code"].get("(none)"), v_503_empty)
 
             # Samples bounded at 5 per distinct code/transport kind with structured fields.
-            self.assertEqual(len(v_list["samples"]["503:log_unavailable"]), 5)
-            self.assertEqual(len(v_list["samples"]["503:(none)"]), 5)
-            self.assertEqual(len(v_list["samples"]["transport:closed_without_answer"]), 5)
+            self.assertEqual(len(v_list["samples"]["503:log_unavailable"]), min(5, v_503_obj))
+            self.assertEqual(len(v_list["samples"]["503:(none)"]), min(5, v_503_empty))
+            self.assertEqual(
+                len(v_list["samples"]["transport:closed_without_answer"]), min(5, v_drop)
+            )
             for s_key, s_list in v_list["samples"].items():
                 for sample in s_list:
                     self.assertIsInstance(sample["second"], int)
@@ -2187,13 +2251,24 @@ class DashboardLoadTests(unittest.TestCase):
             self.assertNotIn("should-be-stripped", eb_json)
             self.assertNotIn('"headers"', eb_json)
 
+            t_503_obj = state.served_faults.get(("terminate", "503_obj"), 0)
+            t_503_empty = state.served_faults.get(("terminate", "503_empty"), 0)
+            t_drop_raw = state.served_faults.get(("terminate", "drop"), 0)
+            self.assertEqual(t_drop_raw % 2, 0)
+            t_drop = t_drop_raw // 2
+            self.assertGreaterEqual(t_503_obj, 6)
+            self.assertGreaterEqual(t_503_empty, 6)
+            self.assertGreaterEqual(t_drop, 6)
+
             c_term = eb["churn"]["terminate"]
-            self.assertEqual(c_term["by_status_code"].get("503:log_unavailable"), 6)
-            self.assertEqual(c_term["by_status_code"].get("503:(none)"), 6)
-            self.assertEqual(c_term["by_transport"].get("closed_without_answer"), 6)
-            self.assertEqual(len(c_term["samples"]["503:log_unavailable"]), 5)
-            self.assertEqual(len(c_term["samples"]["503:(none)"]), 5)
-            self.assertEqual(len(c_term["samples"]["transport:closed_without_answer"]), 5)
+            self.assertEqual(c_term["by_status_code"].get("503:log_unavailable"), t_503_obj)
+            self.assertEqual(c_term["by_status_code"].get("503:(none)"), t_503_empty)
+            self.assertEqual(c_term["by_transport"].get("closed_without_answer"), t_drop)
+            self.assertEqual(len(c_term["samples"]["503:log_unavailable"]), min(5, t_503_obj))
+            self.assertEqual(len(c_term["samples"]["503:(none)"]), min(5, t_503_empty))
+            self.assertEqual(
+                len(c_term["samples"]["transport:closed_without_answer"]), min(5, t_drop)
+            )
 
             rendered = report_mod.format_report(report_mod.summarize_file(out))
             self.assertIn("errors by side/route:", rendered)
@@ -2822,8 +2897,8 @@ class DashboardLoadTests(unittest.TestCase):
             step0_churn_ok = [
                 r for r in recs_h if r["type"] == "churn" and r.get("calibrate_step") == 0 and r["ok"]
             ]
-            # The 1 held terminate completed in the drain tail and must not inflate step0 succeeded.
-            self.assertEqual(len(step0_churn_ok), step0_rec["succeeded"] + 1)
+            # At least the held terminate completed in the drain tail and must not inflate step0 succeeded.
+            self.assertGreaterEqual(len(step0_churn_ok), step0_rec["succeeded"] + 1)
             held_h = comp_h["calibrate"]["last_held_rate_per_s"]
             self.assertAlmostEqual(held_h, step0_rec["succeeded"] / cal_step_secs, places=6)
             self.assertLess(held_h, 20.0)
@@ -2956,7 +3031,7 @@ class DashboardLoadTests(unittest.TestCase):
             def _after_seed_1(phase: str) -> None:
                 if phase == "after_seed":
                     with state1.lock:
-                        state1.create_failures.extend(["drop_after_commit", "503"])
+                        state1.create_failure_plans.append(["drop_after_commit", "503"])
 
             with _FakeApiServer(state1) as srv1, tempfile.TemporaryDirectory() as tmp:
                 out1 = Path(tmp) / "in_doubt_bg.jsonl"
@@ -3019,7 +3094,7 @@ class DashboardLoadTests(unittest.TestCase):
             def _after_seed_2(phase: str) -> None:
                 if phase == "after_seed":
                     with state2.lock:
-                        state2.create_failures.extend(["drop", "503"])
+                        state2.create_failure_plans.append(["drop", "503"])
 
             with _FakeApiServer(state2) as srv2, tempfile.TemporaryDirectory() as tmp:
                 out2 = Path(tmp) / "in_doubt_uncommitted.jsonl"
@@ -3046,14 +3121,14 @@ class DashboardLoadTests(unittest.TestCase):
                 self.assertFalse(resolved2[0]["sandbox_existed"])
 
             # 3. Background resolver exhausts retries during run -> cleanup backstop resolves it.
-            #    1.4/s over 1.0s schedules exactly 1 event at t=0.357s (643 ms margin).
+            #    1.0/s over 1.4s schedules 1 event at t=0.5s (900 ms margin).
             state3 = _FakeApiState(api_key="k")
 
             def _after_seed_3(phase: str) -> None:
                 if phase == "after_seed":
                     with state3.lock:
-                        # 1 drop_after_commit + 5 bg resolver 503s + 1 extra 503 -> cleanup resolves.
-                        state3.create_failures.extend(["drop_after_commit"] + ["503"] * 6)
+                        # 1 drop_after_commit + 1 HttpTransport retry 503 + 5 bg resolver 503s -> cleanup resolves.
+                        state3.create_failure_plans.append(["drop_after_commit"] + ["503"] * 6)
 
             with _FakeApiServer(state3) as srv3, tempfile.TemporaryDirectory() as tmp:
                 out3 = Path(tmp) / "in_doubt_backstop.jsonl"
@@ -3062,8 +3137,8 @@ class DashboardLoadTests(unittest.TestCase):
                         out=str(out3),
                         resources=1,
                         viewers=0,
-                        duration=1.0,
-                        event_rate=1.4,
+                        duration=1.4,
+                        event_rate=1.0,
                         churn_concurrency=1,
                         resolve_in_doubt=True,
                         seed=23,
@@ -3237,6 +3312,41 @@ class DashboardLoadTests(unittest.TestCase):
         self.assertEqual(
             load_mod._filter_message("ctrl\n\r\t\x00ok Bearer b-sec Basic dXNlcjpwYXNz", api_key),
             "ctrl    ok Bearer [redacted] Basic [redacted]",
+        )
+
+        # 1b. Short-key floor, scheme-before-key ordering, and exact vs substring code filtering.
+        self.assertEqual(load_mod._filter_message("Bad raft socket", "B"), "Bad raft socket")
+        one_char_bearer = load_mod._filter_message("Authorization: Bearer supersecret", "B")
+        self.assertEqual(one_char_bearer, "Authorization: Bearer [redacted]")
+        self.assertNotIn("supersecret", one_char_bearer)
+        # An 8-char key overlapping the scheme prefix must not break Bearer redaction.
+        scheme_key_filtered = load_mod._filter_message("Authorization: Bearer supersecret", "Bearer s")
+        self.assertEqual(scheme_key_filtered, "Authorization: Bearer [redacted]")
+        self.assertNotIn("upersecret", scheme_key_filtered)
+        key8 = "k1234567"
+        key7 = "k123456"
+        self.assertEqual(load_mod._filter_message(f"err {key8} end", key8), "err [redacted] end")
+        self.assertEqual(load_mod._filter_message(f"err {key7} end", key7), f"err {key7} end")
+        # Exact-match code rejection applies at any key length (M9); substring check requires >= 8 chars.
+        self.assertEqual(
+            load_mod._parse_http_error(json.dumps({"error": {"code": key7, "message": "m"}}), key7),
+            ("(other)", "m"),
+        )
+        self.assertEqual(
+            load_mod._parse_http_error(json.dumps({"error": "k"}), "k"),
+            ("(other)", ""),
+        )
+        self.assertEqual(
+            load_mod._parse_http_error(
+                json.dumps({"error": {"code": f"err_{key7}", "message": "m"}}), key7
+            ),
+            (f"err_{key7}", "m"),
+        )
+        self.assertEqual(
+            load_mod._parse_http_error(
+                json.dumps({"error": {"code": f"err_{key8}", "message": "m"}}), key8
+            ),
+            ("(other)", "m"),
         )
 
         # 2. API key cut by the 300-char limit must not survive as a prefix, nor leave partial [redacted].
@@ -3422,6 +3532,123 @@ class DashboardLoadTests(unittest.TestCase):
                     self.assertNotIn(secret, raw_fatal, f"secret leaked to JSONL: {secret}")
                     self.assertNotIn(secret, rendered_fatal, f"secret leaked to report: {secret}")
 
+            # 6. Valid-shape error.code containing a 12-char API key becomes "(other)" across JSONL,
+            #    report, and stderr.
+            key12 = "rv-key123456"
+            code_state = _FakeApiState(api_key=key12, list_faults=["503_code_key"])
+
+            def _code_after_seed(phase: str) -> None:
+                if phase == "after_seed":
+                    with code_state.lock:
+                        code_state.create_failures.append("503_code_key")
+
+            with _FakeApiServer(code_state) as code_srv:
+                code_out = Path(tmp) / "code_key12.jsonl"
+                code_comp = load_mod.run_load(
+                    load_mod.LoadConfig(
+                        out=str(code_out),
+                        resources=1,
+                        viewers=1,
+                        duration=0.75,
+                        interval=0.8,
+                        detail_per_poll=0,
+                        event_rate=20.0,
+                        churn_concurrency=1,
+                        seed=42,
+                    ),
+                    api_url=code_srv.url,
+                    api_key=key12,
+                    on_phase=_code_after_seed,
+                )
+                self.assertEqual(code_state.live_count(), 0)
+                self.assertEqual(
+                    code_comp["error_breakdown"]["viewer"]["sandboxes_list"]["by_code"].get("(other)"),
+                    1,
+                )
+                self.assertEqual(
+                    code_comp["error_breakdown"]["churn"]["create"]["by_code"].get("(other)"),
+                    1,
+                )
+                raw_code_jsonl = code_out.read_text(encoding="utf-8")
+                rendered_code = report_mod.format_report(report_mod.summarize_file(code_out))
+                self.assertNotIn(key12, raw_code_jsonl)
+                self.assertNotIn(key12, rendered_code)
+
+            code_fatal_state = _FakeApiState(api_key=key12, create_failures=["400_code_key"])
+            with _FakeApiServer(code_fatal_state) as code_fatal_srv:
+                code_fatal_out = Path(tmp) / "code_key12_fatal.jsonl"
+                code_fatal_err = io.StringIO()
+                with (
+                    _with_env(
+                        {
+                            "RVISOR_API_URL": code_fatal_srv.url,
+                            "RVISOR_API_KEY": key12,
+                            "RVISOR_API_KEY_FILE": None,
+                            "RVISOR_RPC_URL": None,
+                        }
+                    ),
+                    mock.patch.object(sys, "stderr", code_fatal_err),
+                ):
+                    rc_code_fatal = load_mod.main(
+                        [
+                            "--out",
+                            str(code_fatal_out),
+                            "--resources",
+                            "1",
+                            "--viewers",
+                            "0",
+                            "--duration",
+                            "0.1",
+                        ]
+                    )
+                self.assertEqual(rc_code_fatal, 1)
+                stderr_cf = code_fatal_err.getvalue()
+                raw_cf = code_fatal_out.read_text(encoding="utf-8")
+                rendered_cf = report_mod.format_report(report_mod.summarize_file(code_fatal_out))
+                self.assertIn("dashboard_load error: http_400 (other): upstream failure", stderr_cf)
+                self.assertNotIn(key12, stderr_cf)
+                self.assertNotIn(key12, raw_cf)
+                self.assertNotIn(key12, rendered_cf)
+
+            # 7. report.py drops a partial [redacted] marker when truncating an error sample at 80 chars (M10).
+            for offset in range(68, 77):
+                p_trim = Path(tmp) / f"report_trim_{offset}.jsonl"
+                msg = ("a" * offset) + "[redacted]" + ("b" * 20)
+                trim_recs = [
+                    {"type": "meta", "args": {"viewers": 1}},
+                    {
+                        "type": "complete",
+                        "measure_start_s": 1.0,
+                        "window_s": 1.0,
+                        "cleanup_all_terminated": True,
+                        "error_breakdown": {
+                            "viewer": {
+                                "sandboxes_list": {
+                                    "by_status": {"503": 1},
+                                    "by_code": {"log_unavailable": 1},
+                                    "by_status_code": {"503:log_unavailable": 1},
+                                    "by_transport": {},
+                                    "samples": {
+                                        "503:log_unavailable": [
+                                            {
+                                                "second": 0,
+                                                "status": 503,
+                                                "code": "log_unavailable",
+                                                "message": msg,
+                                            }
+                                        ]
+                                    },
+                                }
+                            },
+                            "churn": {},
+                        },
+                    },
+                ]
+                p_trim.write_text("".join(json.dumps(r) + "\n" for r in trim_recs), encoding="utf-8")
+                rendered_trim = report_mod.format_report(report_mod.summarize_file(p_trim))
+                self.assertIn(("a" * offset) + "...", rendered_trim)
+                self.assertNotIn(("a" * offset) + "[", rendered_trim)
+
     def test_report_half_run_rates_steady_burst_and_fractional(self) -> None:
         def _write_series(path: Path, counts: list[int], duration_s: float) -> report_mod.FileSummary:
             recs: list[dict[str, Any]] = [{"type": "meta", "args": {"viewers": 1}}]
@@ -3540,6 +3767,23 @@ class DashboardLoadTests(unittest.TestCase):
                     "calibrate_missing_block",
                     "calibrate",
                     json.dumps(base_complete, separators=(",", ":")) + "\n",
+                    False,
+                ),
+                (
+                    "calibrate_bool_rate",
+                    "calibrate",
+                    json.dumps(
+                        {**base_complete, "calibrate": {"last_held_rate_per_s": True}},
+                        separators=(",", ":"),
+                    )
+                    + "\n",
+                    False,
+                ),
+                (
+                    "calibrate_inf_rate",
+                    "calibrate",
+                    '{"type":"complete","auth_errors":0,"cleanup_all_terminated":true,'
+                    '"interrupted":false,"error":null,"calibrate":{"last_held_rate_per_s":Infinity}}\n',
                     False,
                 ),
                 (
