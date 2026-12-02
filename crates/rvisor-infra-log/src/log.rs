@@ -1082,8 +1082,9 @@ impl ShardLog {
     /// - Refuses requests (including retries) when `now_unix_ms > deadline_unix_ms`.
     /// - For `CreateMode::Create`, allocates a monotonic shard-local `JobId { shard, sequence }`
     ///   independent of `log_index`.
-    /// - For `CreateMode::Resume`, rejects shard mismatches and already-live jobs, and
-    ///   re-activates stopped/exited jobs while preserving `JobId` and `next_epoch`.
+    /// - For `CreateMode::Resume`, rejects shard mismatches, already-live jobs and jobs whose
+    ///   last exit is not a stop, and re-activates a stopped job while preserving `JobId` and
+    ///   `next_epoch`.
     pub fn append_create(
         &mut self,
         leader_term: LeaderTerm,
@@ -2475,7 +2476,9 @@ where
                     last_exit_reason: existing.last_exit.map(|e| e.reason),
                 });
             }
-            if request.flags.resume_require_stopped()
+            // Only a stop is resumed: any other exit is final for this id, and its snapshots
+            // start new jobs. A state machine that predates stops keeps resume as restart.
+            if state_machine_version >= SHARD_SM_VERSION_V2
                 && !existing
                     .last_exit
                     .is_some_and(|e| e.reason == ExitReason::Moved)
