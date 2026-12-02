@@ -507,6 +507,9 @@ pub struct StagedRanges {
 /// shared parameter arena at a fixed address, creates transient extent mirrors
 /// for pinning ioctls, and latches edge-triggered poll readiness.
 pub trait BrokerTransport: Send + Sync {
+    /// Permanently abandon this connection and interrupt outstanding broker calls.
+    fn abandon_broker(&self) {}
+
     /// Open a host device node inside the broker process.
     fn open_device(&self, path: &str, flags: u32) -> Result<BrokerFdId, PassthroughError>;
 
@@ -1183,6 +1186,11 @@ impl<B: BrokerTransport> PassthroughDevice<B> {
     /// Access the underlying broker transport.
     pub fn broker(&self) -> &B {
         &self.broker
+    }
+
+    /// Abandon this device's broker connection.
+    pub fn abandon_broker(&self) {
+        self.broker.abandon_broker();
     }
 
     /// Maximum parameter block length accepted by this device.

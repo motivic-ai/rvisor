@@ -4,10 +4,11 @@
 //! FD passing, plus the per-epoch lock-free Vyukov SHM futex ring for hot-path `Ioctl` calls.
 
 use std::collections::HashMap;
+use std::net::Shutdown;
 use std::os::fd::{AsRawFd, BorrowedFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use crate::arena::{ArenaLease, SharedArena};
@@ -29,9 +30,9 @@ struct DemuxState {
 
 /// Safe, `Send + Sync` client handle to a running [`crate::BrokerServer`].
 pub struct BrokerClient {
-    writer: Mutex<UnixStream>,
-    /// `writer`'s descriptor, polled without its lock (valid while `writer` lives).
-    sock_fd: RawFd,
+    stream: UnixStream,
+    writer: Mutex<()>,
+    abandoned: AtomicBool,
     demux: Mutex<DemuxState>,
     demux_cv: Condvar,
     next_corr: AtomicU64,
@@ -104,8 +105,9 @@ impl BrokerClient {
         }
 
         Ok(Self {
-            writer: Mutex::new(stream),
-            sock_fd,
+            stream,
+            writer: Mutex::new(()),
+            abandoned: AtomicBool::new(false),
             demux: Mutex::new(DemuxState {
                 reader: Some(reader),
                 completed: HashMap::new(),
@@ -119,6 +121,25 @@ impl BrokerClient {
             epoch: AtomicU64::new(attach.epoch),
             role: AtomicU8::new(attach.role as u8),
         })
+    }
+
+    /// Permanently abandons this connection when tearing down a lost sandbox.
+    /// An outstanding ioctl may still execute in the broker.
+    pub fn abandon(&self) {
+        self.abandoned.store(true, Ordering::Release);
+        if let Some(ring) = self.ring.get() {
+            ring.close_client();
+        }
+        // A sender can hold the writer lock indefinitely on a full socket.
+        let _ = self.stream.shutdown(Shutdown::Both);
+    }
+
+    fn check_abandoned(&self) -> Result<()> {
+        if self.abandoned.load(Ordering::Acquire) {
+            Err(BrokerError::Closed)
+        } else {
+            Ok(())
+        }
     }
 
     /// Returns a reference to the fixed-address shared parameter arena.
@@ -218,13 +239,7 @@ impl BrokerClient {
         arena_offset: u64,
         arena_len: u32,
     ) -> Result<IoctlResult> {
-        if let Some(ring) = self.ring.get() {
-            return ring.submit_and_wait_while(
-                IoctlJobRequest::plain(fd, request, arena_offset, arena_len),
-                || self.broker_connected(),
-            );
-        }
-        self.ioctl_via_uds(fd, request, arena_offset, arena_len)
+        self.submit_ioctl(IoctlJobRequest::plain(fd, request, arena_offset, arena_len))
     }
 
     /// Like [`Self::ioctl`], but the broker runs the ioctl on a private copy of the block with
@@ -237,9 +252,21 @@ impl BrokerClient {
         arena_len: u32,
         patches: [IoctlPatch; MAX_IOCTL_PATCHES],
     ) -> Result<IoctlResult> {
-        let req = patched_request(fd, request, arena_offset, arena_len, patches);
+        self.submit_ioctl(patched_request(
+            fd,
+            request,
+            arena_offset,
+            arena_len,
+            patches,
+        ))
+    }
+
+    fn submit_ioctl(&self, req: IoctlJobRequest) -> Result<IoctlResult> {
         if let Some(ring) = self.ring.get() {
-            return ring.submit_and_wait_while(req, || self.broker_connected());
+            self.check_abandoned()?;
+            let res = ring.submit_and_wait_while(req, || self.broker_connected());
+            self.check_abandoned()?;
+            return res;
         }
         self.uds_ioctl(req)
     }
@@ -262,11 +289,12 @@ impl BrokerClient {
         ))
     }
 
-    /// Whether the broker still holds its end of the control socket (it closes on broker exit).
+    /// Whether this client still accepts replies and the broker holds its end of the socket.
     fn broker_connected(&self) -> bool {
         let gone = libc::POLLHUP | libc::POLLERR | libc::POLLRDHUP;
-        !sys::poll_once_nonblocking(self.sock_fd, libc::POLLRDHUP)
-            .is_ok_and(|revents| revents & gone != 0)
+        !self.abandoned.load(Ordering::Acquire)
+            && !sys::poll_once_nonblocking(self.stream.as_raw_fd(), libc::POLLRDHUP)
+                .is_ok_and(|revents| revents & gone != 0)
     }
 
     /// Issues an ioctl referencing the exact offset and length of `lease`.
@@ -476,16 +504,18 @@ impl BrokerClient {
 
     /// Leader-follower multiplexed control RPC over the UDS connection.
     fn call_uds(&self, req: &Request, fds: &[RawFd]) -> Result<(Response, Vec<OwnedFd>)> {
+        self.check_abandoned()?;
         let corr = self.next_corr.fetch_add(1, Ordering::Relaxed);
         let (hdr, payload) = req.encode(corr)?;
         {
-            let writer = self.writer.lock().unwrap_or_else(|e| e.into_inner());
-            send_frame(writer.as_raw_fd(), &hdr, &payload, fds)?;
+            let _writer = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+            send_frame(self.stream.as_raw_fd(), &hdr, &payload, fds)?;
         }
 
         let mut st = self.demux.lock().unwrap_or_else(|e| e.into_inner());
         loop {
             if let Some(res) = st.completed.remove(&corr) {
+                self.check_abandoned()?;
                 return Self::unwrap_response(res);
             }
             if let Some(err) = &st.closed_err {
@@ -496,7 +526,7 @@ impl BrokerClient {
                 let frame_res = reader.recv_frame();
                 st = self.demux.lock().unwrap_or_else(|e| e.into_inner());
                 st.reader = Some(reader);
-                match frame_res {
+                match self.check_abandoned().and(frame_res) {
                     Ok((rhdr, rpayload, rfds)) => {
                         let parsed = Response::decode(&rhdr, &rpayload).map(|r| (r, rfds));
                         if rhdr.correlation_id == corr {

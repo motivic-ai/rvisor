@@ -1225,6 +1225,35 @@ mod linux_broker {
     }
 
     #[test]
+    fn abandon_broker_fences_proxy_and_permanently_closes_transport() {
+        use rvisor_warden_gpu::nvidia::GateState;
+        use rvisor_warden_gpuio::BrokerError;
+
+        let dir = TempDir::new("abandon");
+        let broker = InProcessBroker::start(&dir, "/dev");
+        let transport = GpuioBrokerTransport::attach_active(&broker.socket_path).unwrap();
+        let proxy = NvidiaProxy::new(transport, vec![], CapabilityMask::DEFAULT_COMPUTE);
+        let client = proxy.passthrough().broker().client();
+        assert_eq!(client.ping(1), Ok(1));
+
+        proxy.abandon_broker();
+        assert_eq!(proxy.gate().state(), GateState::Fenced);
+        assert!(proxy.passthrough().in_flight_tracker().is_lease_fenced());
+        proxy.clear_lease_fence();
+        assert_eq!(proxy.gate().state(), GateState::Open);
+        assert_eq!(client.ping(2), Err(BrokerError::Closed));
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !broker.thread.as_ref().unwrap().is_finished() {
+            assert!(
+                Instant::now() < deadline,
+                "broker never observed disconnect"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
     fn real_gpuio_broker_preserves_transient_mapping_across_blue_green_handover() {
         let dir = TempDir::new("real-broker");
         let broker = InProcessBroker::start(&dir, "/dev");

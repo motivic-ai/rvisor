@@ -1502,6 +1502,12 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
         self.passthrough.in_flight_tracker().trigger_lease_fence();
     }
 
+    /// Fence the lost sandbox and permanently abandon its broker connection.
+    pub fn abandon_broker(&self) {
+        self.trigger_lease_fence();
+        self.passthrough.abandon_broker();
+    }
+
     /// Explicitly clear a previous lease-deadline fence after control-plane confirmation.
     pub fn clear_lease_fence(&self) {
         self.passthrough.in_flight_tracker().clear_fence();
