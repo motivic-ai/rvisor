@@ -2,7 +2,7 @@ use std::fs;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command};
+use std::process::{Child, Command, Stdio};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
@@ -40,7 +40,8 @@ impl Drop for ChildGuard {
     }
 }
 
-/// Always builds: a binary left in the target directory by another checkout would be run as is.
+/// Always builds, and runs the executable Cargo names: a binary left in a target directory by
+/// another checkout, or in one Cargo is not using, would be run as is.
 fn build_rvisor_infra_api() -> &'static Path {
     static BINARY: OnceLock<PathBuf> = OnceLock::new();
     BINARY.get_or_init(|| {
@@ -49,33 +50,32 @@ fn build_rvisor_infra_api() -> &'static Path {
             .nth(2)
             .unwrap();
         let exe = std::env::current_exe().unwrap();
-        let release = exe.ancestors().any(|dir| dir.ends_with("release"));
-        let target = std::env::var_os("CARGO_TARGET_DIR")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| workspace.join("target"));
-        let profile = if release { "release" } else { "debug" };
-        let binary = target
-            .join(profile)
-            .join(format!("rvisor-infra-api{}", std::env::consts::EXE_SUFFIX));
         let mut cmd = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
-        cmd.current_dir(workspace).args([
+        cmd.current_dir(workspace).stderr(Stdio::inherit()).args([
             "build",
             "-q",
             "-p",
             "rvisor-infra-api",
             "--bin",
             "rvisor-infra-api",
+            "--message-format=json",
         ]);
-        if release {
+        if exe.ancestors().any(|dir| dir.ends_with("release")) {
             cmd.arg("--release");
         }
-        assert!(cmd.status().expect("build rvisor-infra-api").success());
+        let out = cmd.output().expect("build rvisor-infra-api");
         assert!(
-            binary.is_file(),
-            "missing API binary at {}",
-            binary.display()
+            out.status.success(),
+            "build rvisor-infra-api: {}",
+            out.status
         );
-        binary
+        let name = format!("rvisor-infra-api{}", std::env::consts::EXE_SUFFIX);
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter_map(|l| l.split("\"executable\":\"").nth(1)?.split('"').next())
+            .map(PathBuf::from)
+            .find(|p| p.file_name().is_some_and(|n| n == name.as_str()))
+            .expect("cargo reported no rvisor-infra-api executable")
     })
 }
 
