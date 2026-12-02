@@ -1,8 +1,9 @@
 # Data-Primitive Parity Harness
 
-Open-loop multi-process fleet driver and Modal comparator adapter for running
-comparable data-primitive workloads (`dict_rw`, `queue_mpmc`, `queue_revisions`)
-against `memory-shared` (test-only local reference), `modal`, and `rvisor`.
+Open-loop multi-process fleet driver, paired sweep runner, and Modal comparator
+adapter for running comparable data-primitive workloads (`dict_rw`, `dict_hot`,
+`queue_mpmc`, `queue_revisions`) against `memory-shared` (test-only local
+reference), `modal`, and `rvisor`.
 
 ## Split with `crates/rvisor-infra-data/workloads`
 
@@ -21,8 +22,13 @@ against `memory-shared` (test-only local reference), `modal`, and `rvisor`.
     spot-loss injection, and `RESULT` summary output).
   - `shared_memory_adapter.py`: test-only linearizable Unix-socket Dict/Queue
     adapter for unit tests and local dry runs without external services.
-  - `test_parity.py`: unit tests against an in-memory fake `modal` module and
-    end-to-end driver tests against `memory-shared`.
+  - `sweep.py`: paired sweep runner that invokes `driver.py` as a child process
+    once per `(scenario, rung, repeat, provider)`, alternates provider order
+    across repeats, climbs offered-load ladders, and writes `runs.jsonl` and
+    `table.md`.
+  - `test_parity.py`, `test_sweep.py`: unit tests against an in-memory fake
+    `modal` module, end-to-end driver tests, and sweep tests against
+    `memory-shared`.
 
 ## Commands
 
@@ -47,7 +53,72 @@ PYTHONDONTWRITEBYTECODE=1 python3 crates/rvisor-bench/parity/driver.py \
 PYTHONDONTWRITEBYTECODE=1 python3 crates/rvisor-bench/parity/driver.py \
   --adapter rvisor --urls 127.0.0.1:4001,127.0.0.1:4002,127.0.0.1:4003 \
   --workload queue_mpmc --clients 4 --rate 50 --duration 10 --out ./parity-rvisor-out
+
+# Paired sweep dry run against two memory-shared providers
+PYTHONDONTWRITEBYTECODE=1 python3 -B crates/rvisor-bench/parity/sweep.py \
+  --provider mem-a=memory-shared \
+  --provider mem-b=memory-shared \
+  --scenarios D1,Q1 --repeats 3 --duration 1 --out ./parity-sweep-dry
+
+# Paired sweep against live rvisor and hosted Modal
+PYTHONDONTWRITEBYTECODE=1 python3 -B crates/rvisor-bench/parity/sweep.py \
+  --provider rvisor:--urls=127.0.0.1:4001,127.0.0.1:4002,127.0.0.1:4003 \
+  --provider modal:--modal-environment=main \
+  --scenarios D1,D2,D3,D4,Q1,Q2,Q5 --repeats 3 --duration 8 --out ./parity-sweep-live
 ```
+
+## Paired Sweep (`sweep.py`)
+
+`sweep.py` runs `driver.py` as a child process for each `(scenario, rung,
+repeat, provider)` without importing any provider code itself.
+
+### Provider Specification
+
+Pass `--provider` twice using `[NAME=]ADAPTER[:--FLAG[=VAL]...]`. Arguments are
+split only on `:` immediately followed by `--`, so colons inside `host:port` or
+`rvdt://host:port` and commas inside `--urls=a:1,b:2,c:3` stay intact, and the
+whole token survives `sh`, `bash`, and `zsh` without quoting.
+
+### Scenarios and Stop Rule
+
+The declarative scenario table in `sweep.py` covers `D1`–`D4`, `Q1`, `Q2`, and
+`Q5` from issue #1874 (`Q1` and `Q2` run both `--queue-ack explicit` and
+`--queue-ack auto` on `rvisor`, while single-mode providers such as `modal` and
+`memory-shared` run once in their native `auto` / `one_call` mode). `Q3` and
+`Q4` are not yet expressible by `driver.py` / `sweep.py` and are always listed
+under `## Not Run` in `table.md`.
+
+For each rung, all repeats (`seeds 1..N`) finish before the next rung starts,
+and which provider runs first alternates from repeat to repeat. For ladder
+scenarios (`D2`, `D4`, `Q2`), per-client rate doubles on each rung up to
+`--max-rungs` (default `8`) and stops after the first rung at which either
+provider's:
+
+1. median achieved steps/s across clean repeats is below **95%** of offered
+   steps/s (`clients * rate`), **or**
+2. median scheduled-step p99 (`intended_latency_p99_ms`) exceeds one client's
+   arrival interval (`1000 / rate_per_client` ms), **or**
+3. zero clean (`exit=0`) repeats completed.
+
+That stopping rung is marked as `first not sustained` and the prior rung as
+`last sustained`.
+
+### `table.md` Columns and Exit Statuses
+
+- **Rung**: 1-based rung number (or `rung (rep R, seed S)` for individual non-zero runs).
+- **Provider**: provider name, with queue removal mode `(explicit/claim_ack)` or `(auto/one_call)` on queue scenarios.
+- **Offered steps/s**: total offered rate `clients * rate` with `clients×rate`.
+- **Achieved steps/s (med, min–max)**: median and min–max range of `achieved_rate` across clean (`exit=0`) repeats.
+- **Sched p99 / interval ms**: median scheduled-step p99 (`intended_latency_p99_ms`) beside one client's arrival interval (`1000 / rate` ms).
+- **Op latency ms (p50/p99/max)**: per-operation latency (`p50` median, `p99` median, and `max` across clean repeats) where reported by the driver.
+- **Rejected / Ambiguous**: total rejected and ambiguous operations across clean repeats.
+- **Checker (labels)**: total checker `violations` with `consistency` and `durability` labels beside it (plus `excused_missing` on queue scenarios when reported).
+- **Repeats**: clean repeats over total repeats (`k/N`); non-zero runs appear on their own rows with their exit status and are never dropped or averaged into clean repeats.
+- **Status**: `sustained`, `first not sustained (...)` / `not sustained (...)`, or the non-zero exit status.
+
+`sweep.py` exits `0` only when every driver run exited `0` with zero violations,
+`1` on any non-zero driver exit, violation, timeout, or signal interruption, and
+`2` on bad arguments or a non-empty `--out` directory.
 
 Optional spot-loss testing kills one client process mid-run with `SIGKILL`:
 
@@ -69,15 +140,24 @@ Because the provider documents no linearizable read guarantee we can cite,
 `consistency=eventual` is intentionally outside the checker's linearizable label
 set (`linearizable`, `strong`, `serializable`). In `data_workloads.checker`:
 
-- **`dict_rw`**: `dict_phantom_value` (no unwritten values ever returned) is
-  still enforced; `dict_non_monotonic_read` and `dict_stale_final_read` are
-  skipped.
+- **`dict_rw`** and **`dict_hot`**: under `consistency=eventual` (Modal), only
+  `dict_phantom_value` (every value read was one written to that key) is
+  enforced; ordering, freshness, lost acknowledged writes, write-order
+  acyclicity (`dict_write_order_cycle`), and final-read agreement/freshness
+  (`dict_non_monotonic_read`, `dict_final_read_disagreement`,
+  `dict_stale_final_read`) are skipped and checked only under linearizable
+  labels (such as `rvisor`). In a paired table, a green `eventual` row and a
+  green `linearizable` row are not the same claim (see
+  `crates/rvisor-infra-data/workloads/README.md`, "What a green `dict_hot` row
+  means, by label").
 - **`queue_mpmc`** and **`queue_revisions`**: all queue invariants still apply
   (at-most-once / no duplicate delivery, no phantom delivery, no cross-queue
   delivery, and no dropped acknowledged puts beyond the ambiguous-get budget).
   Because `modal.Queue.get`/`get_many` remove items immediately without a
   claim/visibility-timeout phase, `visibility_timeout_s` is reported as `0.0`
-  and any post-send failure maps to `Ambiguous(..., items=None)`.
+  and any post-send failure maps to `Ambiguous(..., items=None)`. A green
+  one-call queue row (`auto` / `one_call`) is green only up to `excused_missing`
+  items (reported alongside the row when present).
 
 ## Modal Provider Objects, Teardown, and `SIGKILL` Recovery
 
@@ -92,6 +172,7 @@ characters):
 | `--workload` | Provider objects created |
 |---|---|
 | `dict_rw` | 1 `modal.Dict` for `parity:dict_rw` |
+| `dict_hot` | 1 `modal.Dict` for `parity:dict_hot` |
 | `queue_mpmc` | 1 `modal.Queue` for `parity:queue_mpmc` |
 | `queue_revisions` | 2 `modal.Queue` objects for `fnq:parity@1` and `fnq:parity@2` |
 
