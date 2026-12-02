@@ -19,7 +19,7 @@ use rvisor_warden_control::{ControlCommand, ControlError, ExitJournal, WardenCon
 use crate::block::{Block, BlockBackend, FileBlockBackend};
 use crate::console;
 use crate::error::Error;
-use crate::machine::{ConsoleConfig, MachineConfig, MachineExit};
+use crate::machine::{ConsoleConfig, ExtraDevices, MachineConfig, MachineExit};
 use crate::x86_64::X86_64Machine;
 
 /// Default vCPU count when `--vcpus` is omitted.
@@ -311,6 +311,8 @@ pub fn run_monitor(config: &MonitorConfig) -> Result<MonitorOutcome, MonitorErro
         attempt: start_req.attempt,
         exit_code,
         exited_at_unix_ms: now_unix_ms(),
+        cpu_usec_total: 0,
+        mem_byte_ms_total: 0,
     };
 
     // Persist exit journal atomically before emitting `Exited` so observers never race the rename.
@@ -377,6 +379,7 @@ fn open_and_start_machine(config: &MonitorConfig) -> Result<X86_64Machine, Start
         root_disk,
         output_capacity: CAPTURED_OUTPUT_BYTES,
         agent_channel: None,
+        extra: ExtraDevices::default(),
     };
 
     let prepared =

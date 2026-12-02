@@ -985,4 +985,91 @@ mod x86_64_linux {
         assert!(stdout.is_empty(), "unexpected stdout: {stdout:?}");
         assert_dir_entries(dir.path(), &["exit.journal", "rootfs.ext4"]);
     }
+
+    #[test]
+    fn monitor_renewed_lease_outlives_its_first_deadline() {
+        let Some((vmlinux, fixture_rootfs)) = kvm_and_fixture() else {
+            return;
+        };
+        let dir = TempDir::new("lease-renew");
+        let rootfs = copy_rootfs_into(&fixture_rootfs, dir.path());
+        let (mut child, sock_path, _journal_path) =
+            spawn_fixture_monitor(dir.path(), &vmlinux, &rootfs, "init=/sbin/vivid-init");
+
+        let mut client =
+            connect_with_deadline(&sock_path, &mut child, Instant::now() + CONNECT_DEADLINE);
+        send_msg(
+            &mut client,
+            1,
+            &WardenControlMessage::StartColdBoot(sample_cold_boot(909, 3_000)),
+        );
+        let (_, msg) = recv_msg(&mut client, CONTROL_TIMEOUT);
+        assert_eq!(msg, WardenControlMessage::Ready);
+
+        send_msg_versioned(
+            &mut client,
+            PROTOCOL_VERSION,
+            2,
+            &WardenControlMessage::RenewLease {
+                lease_deadline_ms: 60_000,
+            },
+        );
+        let (hdr, msg) = recv_msg(&mut client, CONTROL_TIMEOUT);
+        assert_eq!(hdr.correlation_id, 2);
+        assert_eq!(msg, WardenControlMessage::RenewLeaseAck);
+
+        // Past the first deadline of 3 s.
+        thread::sleep(Duration::from_millis(4_000));
+        send_msg(&mut client, 3, &WardenControlMessage::QueryStatus);
+        let (_, msg) = recv_msg(&mut client, CONTROL_TIMEOUT);
+        assert_eq!(msg, WardenControlMessage::Status(WardenStatus::Running));
+
+        send_msg(
+            &mut client,
+            4,
+            &WardenControlMessage::Terminate(WardenTerminate { grace_ms: 0 }),
+        );
+        let (_, msg) = recv_msg(&mut client, CONTROL_TIMEOUT);
+        let WardenControlMessage::Exited(record) = msg else {
+            panic!("expected Exited after Terminate, got {msg:?}");
+        };
+        assert_eq!(record.reason, ExitReason::Killed);
+        drop(client);
+
+        let (status, _, stderr) = child.wait_with_deadline(Instant::now() + EXIT_WAIT_DEADLINE);
+        assert_eq!(status.code(), Some(0), "stderr: {stderr}");
+    }
+
+    #[test]
+    fn monitor_terminate_while_idle_ends_the_process_without_a_journal() {
+        let dir = TempDir::new("idle-terminate");
+        let sock_path = dir.path().join("warden.sock");
+        let journal_path = dir.path().join("exit.journal");
+        let kernel = dir.path().join("no-such-vmlinux");
+        let mut child = ChildGuard::spawn(&[
+            "--control-socket",
+            sock_path.to_str().unwrap(),
+            "--exit-journal",
+            journal_path.to_str().unwrap(),
+            "--kernel",
+            kernel.to_str().unwrap(),
+        ]);
+
+        let mut client =
+            connect_with_deadline(&sock_path, &mut child, Instant::now() + CONNECT_DEADLINE);
+        send_msg(&mut client, 1, &WardenControlMessage::QueryStatus);
+        let (_, msg) = recv_msg(&mut client, CONTROL_TIMEOUT);
+        assert_eq!(msg, WardenControlMessage::Status(WardenStatus::Idle));
+
+        send_msg(
+            &mut client,
+            2,
+            &WardenControlMessage::Terminate(WardenTerminate { grace_ms: 0 }),
+        );
+        let (status, stdout, stderr) =
+            child.wait_with_deadline(Instant::now() + EXIT_WAIT_DEADLINE);
+        assert_eq!(status.code(), Some(0), "stderr: {stderr}");
+        assert!(stdout.is_empty(), "unexpected stdout: {stdout:?}");
+        assert_dir_entries(dir.path(), &[]);
+    }
 }
