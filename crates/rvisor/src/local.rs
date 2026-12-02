@@ -498,10 +498,20 @@ impl Drop for ChildGuard {
     }
 }
 
+fn check_log_dir(dir: &Path) -> Result<(), String> {
+    fs::create_dir_all(dir)
+        .map_err(|e| format!("failed to create log directory `{}`: {e}", dir.display()))?;
+    let probe = dir.join(format!(".probe.{}", std::process::id()));
+    fs::File::create(&probe)
+        .map_err(|e| format!("log directory `{}` is not writable: {e}", dir.display()))?;
+    let _ = fs::remove_file(&probe);
+    Ok(())
+}
+
 fn open_child_logs(dir: &Path, label: &str) -> Result<(fs::File, fs::File), String> {
     fs::create_dir_all(dir)
         .map_err(|e| format!("failed to create log directory `{}`: {e}", dir.display()))?;
-    let name: String = label
+    let mut name: String = label
         .chars()
         .map(|c| {
             if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
@@ -511,6 +521,9 @@ fn open_child_logs(dir: &Path, label: &str) -> Result<(fs::File, fs::File), Stri
             }
         })
         .collect();
+    if name.chars().all(|c| c == '.') {
+        name = "child".to_owned();
+    }
     let open = |ext: &str| {
         let path = dir.join(format!("{name}.{ext}"));
         std::os::unix::fs::OpenOptionsExt::mode(
@@ -525,15 +538,16 @@ fn open_child_logs(dir: &Path, label: &str) -> Result<(fs::File, fs::File), Stri
 
 fn drain_pipe<R: Read>(pipe: R, sink: Arc<Mutex<String>>, mut log: Option<fs::File>) {
     let mut reader = BufReader::new(pipe);
-    let mut line = String::new();
+    let mut raw = Vec::new();
     loop {
-        line.clear();
-        match reader.read_line(&mut line) {
+        raw.clear();
+        match reader.read_until(b'\n', &mut raw) {
             Ok(0) | Err(_) => break,
             Ok(_) => {
                 if let Some(file) = log.as_mut() {
-                    let _ = file.write_all(line.as_bytes());
+                    let _ = file.write_all(&raw);
                 }
+                let line = String::from_utf8_lossy(&raw);
                 let mut guard = sink.lock().unwrap_or_else(|e| e.into_inner());
                 if guard.len() > 32 * 1024 {
                     let cut = guard.ceil_char_boundary(guard.len() - 16 * 1024);
@@ -758,6 +772,10 @@ impl LocalStack {
                 (path, Some(guard))
             }
         };
+
+        if let Some(dir) = &opts.log_dir {
+            check_log_dir(dir)?;
+        }
 
         let mut stack = match opts.mode {
             LocalMode::Sim => Self::start_sim(opts, state_dir, owned_temp_dir)?,
@@ -2387,6 +2405,10 @@ fn start_data_service(
         .arg("--addr-file")
         .arg(&data_addr_file);
 
+    // A log file that cannot be opened is an error even when the data service is optional.
+    if let Some(dir) = opts.log_dir.as_deref() {
+        open_child_logs(dir, "rvisor-infra-data")?;
+    }
     let mut child = match ChildGuard::spawn(&mut cmd, "rvisor-infra-data", opts.log_dir.as_deref())
     {
         Ok(c) => c,
@@ -3336,26 +3358,80 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn child_output_is_appended_to_the_log_directory() {
+        use std::os::unix::fs::PermissionsExt;
+
         let tmp = TempDirGuard::new("rvisor-log-dir-test").expect("temp dir");
         let logs = tmp.path().join("logs");
-        let mut cmd = Command::new("sh");
-        cmd.args(["-c", "echo to-stdout; echo to-stderr >&2"]);
-        let _child = ChildGuard::spawn(&mut cmd, "odd label:1", Some(&logs)).expect("spawn");
-        let read = |name: &str| fs::read_to_string(logs.join(name)).unwrap_or_default();
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while (read("odd-label-1.out").is_empty() || read("odd-label-1.err").is_empty())
-            && Instant::now() < deadline
-        {
-            thread::sleep(Duration::from_millis(20));
+        let read = |name: &str| fs::read(logs.join(name)).unwrap_or_default();
+        let wait_for = |name: &str, want: &[u8]| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while read(name) != want && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(20));
+            }
+            assert_eq!(read(name), want, "{name}");
+        };
+        let spawn = |script: &str, label: &str| {
+            let mut cmd = Command::new("sh");
+            cmd.args(["-c", script]);
+            ChildGuard::spawn(&mut cmd, label, Some(&logs)).expect("spawn")
+        };
+
+        let first = spawn("echo to-stdout; echo to-stderr >&2", "odd label:1");
+        wait_for("odd-label-1.out", b"to-stdout\n");
+        wait_for("odd-label-1.err", b"to-stderr\n");
+        // The in-memory tail is filled just after the file, so it is waited for as well.
+        let wait_tail = |tail: &dyn Fn() -> String, want: &str| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while tail() != want && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(20));
+            }
+            assert_eq!(tail(), want);
+        };
+        wait_tail(&|| first.stdout_snapshot(), "to-stdout\n");
+        wait_tail(&|| first.stderr_snapshot(), "to-stderr\n");
+        for name in ["odd-label-1.out", "odd-label-1.err"] {
+            let mode = fs::metadata(logs.join(name))
+                .expect("metadata")
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600, "{name}");
         }
-        assert_eq!(read("odd-label-1.out"), "to-stdout\n");
-        assert_eq!(read("odd-label-1.err"), "to-stderr\n");
+
+        // A second process with the same name appends; bytes that are not UTF-8 reach the file as they are
+        // and do not end the reading of what follows.
+        let second = spawn(r"printf 'a\377b\nafter\n'", "odd label:1");
+        wait_for("odd-label-1.out", b"to-stdout\na\xffb\nafter\n");
+        wait_tail(&|| second.stdout_snapshot(), "a\u{fffd}b\nafter\n");
+
+        let _dots = spawn("echo x", "..");
+        wait_for("child.out", b"x\n");
 
         let not_a_dir = tmp.path().join("file");
         fs::write(&not_a_dir, "x").expect("write file");
         let mut cmd = Command::new("sh");
         cmd.args(["-c", "true"]);
         assert!(ChildGuard::spawn(&mut cmd, "child", Some(&not_a_dir)).is_err());
+    }
+
+    #[test]
+    fn local_stack_refuses_a_log_dir_it_cannot_write_in_every_mode() {
+        let tmp = TempDirGuard::new("rvisor-log-dir-modes").expect("temp dir");
+        let not_a_dir = tmp.path().join("file");
+        fs::write(&not_a_dir, "x").expect("write file");
+        for mode in [LocalMode::Auto, LocalMode::Sim, LocalMode::Real] {
+            let opts = LocalUpOptions {
+                mode,
+                bin_dir: Some(tmp.path().join("empty-bin")),
+                log_dir: Some(not_a_dir.clone()),
+                startup_timeout: Duration::from_secs(2),
+                ..LocalUpOptions::default()
+            };
+            let err = match LocalStack::start(&opts) {
+                Ok(_) => panic!("{mode:?}: started with a log directory that is a file"),
+                Err(e) => e,
+            };
+            assert!(err.contains("log directory"), "{mode:?}: {err}");
+        }
     }
 
     #[test]
