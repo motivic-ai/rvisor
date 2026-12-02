@@ -12,7 +12,7 @@
 use std::collections::HashMap;
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -171,6 +171,7 @@ struct WriteCoord {
 struct SharedInner {
     state: Mutex<LogState>,
     wal: Mutex<Option<WalStorage>>,
+    wal_sync_count: Option<Arc<AtomicU64>>,
     write_coord: Mutex<WriteCoord>,
     write_cv: Condvar,
     pending_cv: Condvar,
@@ -275,6 +276,7 @@ impl SharedShardLog {
     /// Wrap a [`ShardLog`] for concurrent access and RPC serving.
     pub fn new(mut log: ShardLog) -> Self {
         let wal = log.take_wal();
+        let wal_sync_count = wal.as_ref().map(WalStorage::sync_counter);
         Self {
             inner: Arc::new(SharedInner {
                 state: Mutex::new(LogState {
@@ -284,6 +286,7 @@ impl SharedShardLog {
                     shutdown: false,
                 }),
                 wal: Mutex::new(wal),
+                wal_sync_count,
                 write_coord: Mutex::new(WriteCoord {
                     leader_active: false,
                     next_id: 1,
@@ -295,6 +298,14 @@ impl SharedShardLog {
                 ready_cv: Condvar::new(),
             }),
         }
+    }
+
+    #[doc(hidden)]
+    pub fn wal_sync_count(&self) -> u64 {
+        self.inner
+            .wal_sync_count
+            .as_ref()
+            .map_or(0, |count| count.load(Ordering::Relaxed))
     }
 
     #[cfg(test)]

@@ -12,8 +12,8 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-#[cfg(test)]
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use rvisor_protocol::{
     BlobId, Digest, ExitRecord, JobCreateRequest, JobId, LeaderTerm, PlacementRecord, ShardId,
@@ -141,6 +141,7 @@ pub(crate) struct WalStorage<F: WalSink = File> {
     buf: Vec<u8>,
     file: F,
     committed_file_len: u64,
+    sync_count: Arc<AtomicU64>,
     #[cfg(test)]
     sync_hook: Option<SyncHook>,
 }
@@ -199,6 +200,7 @@ impl WalStorage<File> {
                 buf: Vec::with_capacity(buf_cap),
                 file,
                 committed_file_len,
+                sync_count: Arc::new(AtomicU64::new(0)),
                 #[cfg(test)]
                 sync_hook: None,
             },
@@ -245,6 +247,10 @@ impl WalStorage<File> {
 }
 
 impl<F: WalSink> WalStorage<F> {
+    pub(crate) fn sync_counter(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.sync_count)
+    }
+
     #[cfg(test)]
     pub(crate) fn set_sync_hook(&mut self, hook: Option<SyncHook>) {
         self.sync_hook = hook;
@@ -255,7 +261,9 @@ impl<F: WalSink> WalStorage<F> {
         if let Some(hook) = self.sync_hook.as_ref() {
             hook()?;
         }
-        self.file.sink_sync_data()
+        self.file.sink_sync_data()?;
+        self.sync_count.fetch_add(1, Ordering::Relaxed);
+        Ok(())
     }
 
     fn rollback_to_committed(&mut self) {
@@ -836,6 +844,7 @@ mod tests {
             buf: Vec::new(),
             file: FaultFile::new(file),
             committed_file_len: WAL_HEADER_LEN as u64,
+            sync_count: Arc::new(AtomicU64::new(0)),
             sync_hook: None,
         };
 
@@ -890,6 +899,7 @@ mod tests {
             buf: Vec::with_capacity(48),
             file: FaultFile::new(file),
             committed_file_len: WAL_HEADER_LEN as u64,
+            sync_count: Arc::new(AtomicU64::new(0)),
             sync_hook: None,
         };
 
