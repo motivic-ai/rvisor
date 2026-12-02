@@ -129,6 +129,10 @@ mod x86_64_linux {
         }
     }
 
+    fn digest_hex(digest: &[u8; 32]) -> String {
+        digest.iter().map(|byte| format!("{byte:02x}")).collect()
+    }
+
     /// The binary's line says what the two library probes say in this process.
     #[test]
     fn probe_reports_host_capabilities() {
@@ -140,9 +144,12 @@ mod x86_64_linux {
         assert_eq!(
             stdout,
             format!(
-                "kvm={} userfaultfd={} arch=x86_64\n",
+                "kvm={} userfaultfd={} arch=x86_64{}\n",
                 u8::from(kvm.is_ok()),
-                u8::from(userfaultfd.is_ok())
+                u8::from(userfaultfd.is_ok()),
+                kvm.as_ref()
+                    .map(|v| format!(" view={}", digest_hex(v)))
+                    .unwrap_or_default()
             ),
             "{stderr}"
         );
@@ -165,10 +172,13 @@ mod x86_64_linux {
     /// `userfaultfd` by either route and too few for a VM with a vCPU.
     #[test]
     fn probe_says_kvm_0_when_it_runs_out_of_descriptors() {
-        if let Err(err) = probe_kvm() {
-            eprintln!("skipping the descriptor limits: this host builds no machine ({err})");
-            return;
-        }
+        let view = match probe_kvm() {
+            Ok(digest) => digest_hex(&digest),
+            Err(err) => {
+                eprintln!("skipping the descriptor limits: this host builds no machine ({err})");
+                return;
+            }
+        };
         let userfaultfd = u8::from(probe_userfaultfd().is_ok());
         for limit in 4..=16 {
             let child = Command::new("sh")
@@ -183,7 +193,7 @@ mod x86_64_linux {
             let (status, stdout, stderr) = ChildGuard { child: Some(child) }
                 .wait_with_deadline(Instant::now() + EXIT_WAIT_DEADLINE);
             assert_eq!(status.code(), Some(0), "limit {limit}: {stderr}");
-            if stdout == format!("kvm=1 userfaultfd={userfaultfd} arch=x86_64\n") {
+            if stdout == format!("kvm=1 userfaultfd={userfaultfd} arch=x86_64 view={view}\n") {
                 assert!(limit > 5 && stderr.is_empty(), "limit {limit}: {stderr}");
                 continue;
             }

@@ -21,6 +21,7 @@ fn main() -> ExitCode {
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod x86_64_linux {
     use std::ffi::OsString;
+    use std::fmt::Write;
     use std::path::PathBuf;
     use std::process::ExitCode;
 
@@ -71,7 +72,7 @@ mod x86_64_linux {
                         "rvisor-vivid-monitor: userfaultfd: could not open kernel-mode userfaultfd: {err}"
                     );
                 }
-                print!("{}", probe_line(kvm.is_ok(), userfaultfd.is_ok()));
+                print!("{}", probe_line(kvm.ok(), userfaultfd.is_ok()));
                 ExitCode::SUCCESS
             }
             Ok(Action::Run(config)) => match run_monitor(&config) {
@@ -88,12 +89,20 @@ mod x86_64_linux {
         }
     }
 
-    fn probe_line(kvm: bool, userfaultfd: bool) -> String {
-        format!(
-            "kvm={} userfaultfd={} arch=x86_64\n",
-            u8::from(kvm),
+    fn probe_line(view: Option<[u8; 32]>, userfaultfd: bool) -> String {
+        let mut line = format!(
+            "kvm={} userfaultfd={} arch=x86_64",
+            u8::from(view.is_some()),
             u8::from(userfaultfd)
-        )
+        );
+        if let Some(digest) = view {
+            line.push_str(" view=");
+            for byte in digest {
+                write!(line, "{byte:02x}").expect("write to string");
+            }
+        }
+        line.push('\n');
+        line
     }
 
     fn usage_text() -> &'static str {
@@ -317,13 +326,18 @@ Optional:
 
         #[test]
         fn probe_formats_each_capability_independently() {
-            for (kvm, userfaultfd, line) in [
-                (false, false, "kvm=0 userfaultfd=0 arch=x86_64\n"),
-                (false, true, "kvm=0 userfaultfd=1 arch=x86_64\n"),
-                (true, false, "kvm=1 userfaultfd=0 arch=x86_64\n"),
-                (true, true, "kvm=1 userfaultfd=1 arch=x86_64\n"),
-            ] {
-                assert_eq!(probe_line(kvm, userfaultfd), line);
+            let digest = std::array::from_fn(|i| i as u8);
+            let hex = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
+            for userfaultfd in [false, true] {
+                let uffd = u8::from(userfaultfd);
+                assert_eq!(
+                    probe_line(None, userfaultfd),
+                    format!("kvm=0 userfaultfd={uffd} arch=x86_64\n")
+                );
+                assert_eq!(
+                    probe_line(Some(digest), userfaultfd),
+                    format!("kvm=1 userfaultfd={uffd} arch=x86_64 view={hex}\n")
+                );
             }
         }
 

@@ -10,6 +10,7 @@ readme.workspace = true
 [dependencies]
 rvisor-kernel-core = { workspace = true }
 rvisor-kernel-platform = { workspace = true }
+sha2 = { workspace = true }
 
 [target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dependencies]
 rvisor-protocol = { workspace = true }

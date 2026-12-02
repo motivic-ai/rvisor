@@ -8024,8 +8024,8 @@ mod x86_64_machine_tests {
     }
 
     fn snapshot_section_bounds(blob: &[u8]) -> [(usize, usize); 5] {
-        assert!(blob.len() >= 12, "snapshot header too short");
-        let mut pos = 12usize;
+        assert!(blob.len() >= 44, "snapshot header too short");
+        let mut pos = 44usize;
         let mut bounds = [(0usize, 0usize); 5];
         for slot in &mut bounds {
             let len = u32::from_le_bytes(blob[pos..pos + 4].try_into().expect("u32")) as usize;
@@ -8584,14 +8584,8 @@ mod x86_64_machine_tests {
         .expect("Block::new")
     }
 
-    #[test]
-    fn restore_checks_machine_view_before_ram_and_restores_tsc_frequency() {
-        use rvisor_kernel_platform::kvm::machine::MachineMismatch;
-
-        if query_irq_line(0).is_none() {
-            return;
-        }
-        let config = || MachineConfig {
+    fn spinner_config() -> MachineConfig {
+        MachineConfig {
             ram_bytes: MIN_RAM_BYTES,
             vcpus: 2,
             extra_cmdline: String::new(),
@@ -8604,9 +8598,32 @@ mod x86_64_machine_tests {
             output_capacity: 0,
             agent_channel: None,
             extra: Default::default(),
-        };
+        }
+    }
+
+    #[test]
+    fn saved_machine_view_digest_matches_host_probe() {
+        if !kvm_available() {
+            return;
+        }
         let elf = build_two_vcpu_spinner_elf(0x20_5000, 0x1_0000);
-        let mut machine = X86_64Machine::start(config(), &mut Cursor::new(elf)).unwrap();
+        let mut machine = X86_64Machine::start(spinner_config(), &mut Cursor::new(elf)).unwrap();
+        machine.pause().unwrap();
+        let state = machine.save_state().unwrap();
+        assert_eq!(machine.stop(), MachineExit::Stopped);
+        assert_eq!(&state[12..44], rvisor_vivid::monitor::probe_kvm().unwrap());
+    }
+
+    #[test]
+    fn restore_checks_machine_view_before_ram_and_restores_tsc_frequency() {
+        use rvisor_kernel_platform::kvm::machine::MachineMismatch;
+        use sha2::Digest;
+
+        if query_irq_line(0).is_none() {
+            return;
+        }
+        let elf = build_two_vcpu_spinner_elf(0x20_5000, 0x1_0000);
+        let mut machine = X86_64Machine::start(spinner_config(), &mut Cursor::new(elf)).unwrap();
         machine.pause().unwrap();
         let state = machine.save_state().unwrap();
         let mut ram = Vec::new();
@@ -8615,7 +8632,7 @@ mod x86_64_machine_tests {
         drop(machine);
 
         let sections = snapshot_section_bounds(&state);
-        let view = sections[4].0;
+        let (view, view_end) = sections[4];
         let first_leaf = view + 8;
         let word = |buf: &[u8], i: usize| u32::from_le_bytes(buf[i..i + 4].try_into().unwrap());
         let eax = first_leaf + 12;
@@ -8641,10 +8658,10 @@ mod x86_64_machine_tests {
         }];
         let assert_refused = |state: &[u8], expected| {
             let mut reader = Cursor::new(&ram);
-            let streaming = X86_64Machine::restore(config(), state, &mut reader).err();
-            let mapped = X86_64Machine::restore_mapped(config(), state, &pieces).err();
+            let streaming = X86_64Machine::restore(spinner_config(), state, &mut reader).err();
+            let mapped = X86_64Machine::restore_mapped(spinner_config(), state, &pieces).err();
             let mut prepared = false;
-            let partial = X86_64Machine::restore_partial(config(), state, &[], |_| {
+            let partial = X86_64Machine::restore_partial(spinner_config(), state, &[], |_| {
                 prepared = true;
                 Ok(|_, _| Ok(()))
             })
@@ -8653,6 +8670,12 @@ mod x86_64_machine_tests {
             assert_eq!(reader.position(), 0);
             assert!(!prepared);
         };
+        assert_refused(
+            &changed,
+            Error::SnapshotMalformed("machine view digest mismatch"),
+        );
+        let digest = sha2::Sha256::digest([&state[..8], &changed[view..view_end]].concat());
+        changed[12..44].copy_from_slice(&digest);
         assert_refused(&changed, expected);
 
         let tsc_end = sections[2].1;
@@ -8669,7 +8692,7 @@ mod x86_64_machine_tests {
         changed[last_msr] ^= 1;
         assert_refused(&changed, Error::Platform(PlatformError::InvalidArgument));
 
-        let mut restored = X86_64Machine::restore(config(), &state, &mut Cursor::new(&ram))
+        let mut restored = X86_64Machine::restore(spinner_config(), &state, &mut Cursor::new(&ram))
             .unwrap()
             .start()
             .unwrap();
@@ -9017,7 +9040,7 @@ mod x86_64_machine_tests {
         }
 
         // 2b. Unknown versions, bad magic, trailing byte, and truncated RAM stream are refused.
-        for ver in [0u32, 1, 3, 99, u32::MAX] {
+        for ver in [0u32, 1, 2, 4, 99, u32::MAX] {
             let mut bad_ver = state.clone();
             bad_ver[8..12].copy_from_slice(&ver.to_le_bytes());
             assert!(matches!(
