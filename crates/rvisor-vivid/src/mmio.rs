@@ -2,6 +2,8 @@
 
 use core::sync::atomic::{AtomicU32, Ordering};
 
+use rvisor_kernel_core::PlatformError;
+
 use crate::device::{Interrupt, VirtioDevice};
 use crate::error::Error;
 use crate::mem::{GuestAddress, GuestMemory};
@@ -138,6 +140,7 @@ pub struct MmioTransport {
     queue_sel: u32,
     interrupt_status: AtomicU32,
     activated: bool,
+    host_error: Option<PlatformError>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -311,6 +314,7 @@ impl MmioTransport {
             queue_sel: 0,
             interrupt_status: AtomicU32::new(0),
             activated: false,
+            host_error: None,
         })
     }
 
@@ -521,6 +525,9 @@ impl MmioTransport {
             inner: irq,
         };
         let res = f(self.device.as_mut(), &mut self.queues, mem, &proxy);
+        if let Err(Error::Platform(err)) = res {
+            self.host_error.get_or_insert(err);
+        }
         if res.is_err() || self.queues.iter().any(Queue::is_faulted) {
             self.status |= STATUS_DEVICE_NEEDS_RESET;
             self.activated = false;
@@ -528,6 +535,15 @@ impl MmioTransport {
             return false;
         }
         res.unwrap_or(false)
+    }
+
+    /// Takes the first platform error a device event returned since the last call.
+    ///
+    /// A device gets one only from guest memory, for a page the host could not supply; the
+    /// errors a guest can cause by what it puts in a queue are not platform errors. The
+    /// device is halted like after any failed event, and the caller ends the machine.
+    pub fn take_host_error(&mut self) -> Option<PlatformError> {
+        self.host_error.take()
     }
 
     fn reset(&mut self) {
@@ -985,7 +1001,7 @@ mod tests {
         struct HostEventDevice {
             max_sizes: [u16; 1],
             calls: usize,
-            fail_next: bool,
+            fail_next: Option<Error>,
         }
 
         impl VirtioDevice for HostEventDevice {
@@ -1028,15 +1044,15 @@ mod tests {
                 irq: &dyn Interrupt,
             ) -> Result<bool, Error> {
                 self.calls += 1;
-                if self.fail_next {
-                    return Err(Error::Device("host_event fault"));
+                if let Some(err) = self.fail_next {
+                    return Err(err);
                 }
                 irq.signal_used_queue();
                 Ok(false)
             }
 
             fn reset(&mut self) {
-                self.fail_next = false;
+                self.fail_next = None;
             }
         }
 
@@ -1045,7 +1061,7 @@ mod tests {
         let dev = HostEventDevice {
             max_sizes: [16],
             calls: 0,
-            fail_next: false,
+            fail_next: None,
         };
         let mut t = MmioTransport::new(Box::new(dev)).expect("new");
 
@@ -1110,63 +1126,61 @@ mod tests {
         assert_eq!(t.interrupt_status(), INTERRUPT_VRING);
 
         // Fault during host_event sets DEVICE_NEEDS_RESET, deactivates, and raises config IRQ.
-        let mut t2 = MmioTransport::new(Box::new(HostEventDevice {
-            max_sizes: [16],
-            calls: 0,
-            fail_next: true,
-        }))
-        .expect("new");
-        write_u32(&mut t2, REG_STATUS, STATUS_ACKNOWLEDGE, &mem, &irq);
-        write_u32(
-            &mut t2,
-            REG_STATUS,
-            STATUS_ACKNOWLEDGE | STATUS_DRIVER,
-            &mem,
-            &irq,
-        );
-        write_u32(&mut t2, REG_DRIVER_FEATURES_SEL, 1, &mem, &irq);
-        write_u32(&mut t2, REG_DRIVER_FEATURES, 1, &mem, &irq);
-        write_u32(
-            &mut t2,
-            REG_STATUS,
-            STATUS_ACKNOWLEDGE | STATUS_DRIVER | STATUS_FEATURES_OK,
-            &mem,
-            &irq,
-        );
-        write_u32(&mut t2, REG_QUEUE_SEL, 0, &mem, &irq);
-        write_u32(&mut t2, REG_QUEUE_NUM, 16, &mem, &irq);
-        write_u32(&mut t2, REG_QUEUE_DESC_LOW, desc as u32, &mem, &irq);
-        write_u32(
-            &mut t2,
-            REG_QUEUE_DESC_HIGH,
-            (desc >> 32) as u32,
-            &mem,
-            &irq,
-        );
-        write_u32(&mut t2, REG_QUEUE_DRIVER_LOW, avail as u32, &mem, &irq);
-        write_u32(
-            &mut t2,
-            REG_QUEUE_DRIVER_HIGH,
-            (avail >> 32) as u32,
-            &mem,
-            &irq,
-        );
-        write_u32(&mut t2, REG_QUEUE_DEVICE_LOW, used as u32, &mem, &irq);
-        write_u32(
-            &mut t2,
-            REG_QUEUE_DEVICE_HIGH,
-            (used >> 32) as u32,
-            &mem,
-            &irq,
-        );
-        write_u32(&mut t2, REG_QUEUE_READY, 1, &mem, &irq);
-        write_u32(
-            &mut t2,
-            REG_STATUS,
-            STATUS_ACKNOWLEDGE | STATUS_DRIVER | STATUS_FEATURES_OK | STATUS_DRIVER_OK,
-            &mem,
-            &irq,
-        );
+        let failing = |err: Error| {
+            let mut t = MmioTransport::new(Box::new(HostEventDevice {
+                max_sizes: [16],
+                calls: 0,
+                fail_next: Some(err),
+            }))
+            .expect("new");
+            write_u32(&mut t, REG_STATUS, STATUS_ACKNOWLEDGE, &mem, &irq);
+            write_u32(
+                &mut t,
+                REG_STATUS,
+                STATUS_ACKNOWLEDGE | STATUS_DRIVER,
+                &mem,
+                &irq,
+            );
+            write_u32(&mut t, REG_DRIVER_FEATURES_SEL, 1, &mem, &irq);
+            write_u32(&mut t, REG_DRIVER_FEATURES, 1, &mem, &irq);
+            write_u32(
+                &mut t,
+                REG_STATUS,
+                STATUS_ACKNOWLEDGE | STATUS_DRIVER | STATUS_FEATURES_OK,
+                &mem,
+                &irq,
+            );
+            write_u32(&mut t, REG_QUEUE_SEL, 0, &mem, &irq);
+            write_u32(&mut t, REG_QUEUE_NUM, 16, &mem, &irq);
+            write_u32(&mut t, REG_QUEUE_DESC_LOW, desc as u32, &mem, &irq);
+            write_u32(&mut t, REG_QUEUE_DESC_HIGH, (desc >> 32) as u32, &mem, &irq);
+            write_u32(&mut t, REG_QUEUE_DRIVER_LOW, avail as u32, &mem, &irq);
+            write_u32(
+                &mut t,
+                REG_QUEUE_DRIVER_HIGH,
+                (avail >> 32) as u32,
+                &mem,
+                &irq,
+            );
+            write_u32(&mut t, REG_QUEUE_DEVICE_LOW, used as u32, &mem, &irq);
+            write_u32(
+                &mut t,
+                REG_QUEUE_DEVICE_HIGH,
+                (used >> 32) as u32,
+                &mem,
+                &irq,
+            );
+            write_u32(&mut t, REG_QUEUE_READY, 1, &mem, &irq);
+            write_u32(
+                &mut t,
+                REG_STATUS,
+                STATUS_ACKNOWLEDGE | STATUS_DRIVER | STATUS_FEATURES_OK | STATUS_DRIVER_OK,
+                &mem,
+                &irq,
+            );
+            t
+        };
+        let mut t2 = failing(Error::Device("host_event fault"));
 
         let before_cfg = irq.config.load(Ordering::Relaxed);
         t2.host_event(&mem, &irq);
@@ -1178,6 +1192,14 @@ mod tests {
         // Subsequent host_event while halted is ignored.
         assert!(!t2.host_event(&mem, &irq));
         assert_eq!(irq.config.load(Ordering::Relaxed), before_cfg + 1);
+
+        // An error the guest can cause is not the host's; a platform error is, and is taken once.
+        assert_eq!(t2.take_host_error(), None);
+        let mut t3 = failing(Error::Platform(PlatformError::Backend(14)));
+        t3.host_event(&mem, &irq);
+        assert_ne!(t3.status() & STATUS_DEVICE_NEEDS_RESET, 0);
+        assert_eq!(t3.take_host_error(), Some(PlatformError::Backend(14)));
+        assert_eq!(t3.take_host_error(), None);
     }
 
     #[test]
