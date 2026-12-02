@@ -804,7 +804,7 @@ class _MockRvdtServer:
                 w.write_u32(requeued)
                 return int(StatusCode.OK), w.to_bytes()
 
-            if opcode == Opcode.QUEUE_STATS_V2:
+            if opcode == Opcode.QUEUE_STATS:
                 if obj.kind != ObjectKind.QUEUE:
                     return self._err_str(StatusCode.KIND_MISMATCH, "not a Queue")
                 qs = obj.state
@@ -3161,10 +3161,10 @@ class TestDataClientDraining(unittest.TestCase):
             srv.close()
 
 
-class TestQueueStatsV2AndCharDevTransport(unittest.TestCase):
-    """Issues #616 (QueueStatsV2 oldest_queued_age_ms) and #618 (file:// chardev transport)."""
+class TestQueueStatsAndCharDevTransport(unittest.TestCase):
+    """Issues #616 (QueueStats oldest_queued_age_ms) and #618 (file:// chardev transport)."""
 
-    def test_opt_u64_codec_and_queue_stats_v2_empty_nonempty_and_invalid_wire(self) -> None:
+    def test_opt_u64_codec_and_queue_stats_empty_nonempty_and_invalid_wire(self) -> None:
         # Wire-codec round-trip for opt_u64.
         for val in (None, 0, 42, (1 << 64) - 1):
             w = BufWriter()
@@ -3184,11 +3184,10 @@ class TestQueueStatsV2AndCharDevTransport(unittest.TestCase):
         srv = _MockRvdtServer()
         try:
             with DataClient(url=srv.url) as dc:
-                q = rvisor.Queue("stats-v2-q", data_client=dc)
+                q = rvisor.Queue("stats-q", data_client=dc)
                 st_empty = q.stats()
                 self.assertEqual((st_empty.queued, st_empty.in_flight), (0, 0))
                 self.assertIsNone(st_empty.oldest_queued_age_ms)
-                self.assertEqual(dc.queue_stats_v2(q.object_id), st_empty)
 
                 q.put("item-1")
                 st_one = q.stats()
@@ -3198,7 +3197,7 @@ class TestQueueStatsV2AndCharDevTransport(unittest.TestCase):
                 self.assertGreaterEqual(st_one.oldest_queued_age_ms, 0)
 
                 time.sleep(0.025)
-                st_aged = dc.queue_stats_v2(q.object_id)
+                st_aged = dc.queue_stats(q.object_id)
                 self.assertIsNotNone(st_aged.oldest_queued_age_ms)
                 assert st_aged.oldest_queued_age_ms is not None
                 self.assertGreaterEqual(st_aged.oldest_queued_age_ms, 15)
@@ -3219,14 +3218,14 @@ class TestQueueStatsV2AndCharDevTransport(unittest.TestCase):
         finally:
             srv.close()
 
-        # Corrupt QueueStatsV2 wire payloads (invalid tag / missing total_expired / trailing bytes)
+        # Corrupt QueueStats wire payloads (invalid tag / missing total_expired / trailing bytes)
         # raise TransportError.
         for bad_tail in (b"\x02", b"\x00", b"\x00" + b"\x00" * 8 + b"\xff"):
             def handler(conn: socket.socket, _idx: int, tail: bytes = bad_tail) -> None:
                 _, op, sid, _ = _recv_rvdt_frame(conn)
                 conn.sendall(_pack_rvdt_frame(op, int(StatusCode.OK), sid, _hello_ok_payload()))
                 _, op2, sid2, _ = _recv_rvdt_frame(conn)
-                self.assertEqual(op2, int(Opcode.QUEUE_STATS_V2))
+                self.assertEqual(op2, int(Opcode.QUEUE_STATS))
                 w = BufWriter()
                 for _ in range(5):
                     w.write_u64(0)
@@ -3239,7 +3238,7 @@ class TestQueueStatsV2AndCharDevTransport(unittest.TestCase):
             try:
                 with DataClient(url=raw_srv.url) as dc:
                     with self.assertRaises(rvisor.TransportError):
-                        dc.queue_stats_v2(1)
+                        dc.queue_stats(1)
             finally:
                 raw_srv.close()
 

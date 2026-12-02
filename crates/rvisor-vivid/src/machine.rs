@@ -3,19 +3,23 @@
 use core::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::io::{Read, Seek, Write};
 use std::os::fd::AsFd;
+use std::os::unix::net::UnixStream;
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
 use rvisor_kernel_core::{Host, PlatformError};
 use rvisor_kernel_platform::{
-    BackingRegistry, EventFd, GuestRam, Kvm, LinuxHost, Machine as KvmMachine, MachineArch, VcpuFd,
-    VmExit, dirty_page_bytes,
+    BackingRegistry, EventFd, GuestRam, Kvm, LinuxHost, Machine as KvmMachine, MachineArch, POLLIN,
+    POLLOUT, PollFd, VcpuFd, VmExit, dirty_page_bytes, poll_fds,
 };
 
+use crate::agent_channel::{AgentChannel, AgentSocket};
 use crate::block::{Block, BlockBackend, VIRTIO_BLK_F_RO};
-use crate::console::{Console, ConsoleHandle};
+use crate::console::{Console, ConsoleHandle, RX_QUEUE, TX_QUEUE};
 use crate::device::{Interrupt, VirtioDevice};
+
+pub use crate::agent_channel::AgentChannelConfig;
 use crate::error::Error;
 use crate::mem::{GuestAddress, GuestMemory};
 use crate::mmio::{MmioTransport, REG_QUEUE_NOTIFY, validate_transport_state_against_regions};
@@ -100,6 +104,12 @@ pub struct MachineConfig {
     ///
     /// A value of `0` selects [`DEFAULT_OUTPUT_CAPACITY`] (256 KiB).
     pub output_capacity: usize,
+    /// Optional second virtio console (`/dev/hvc1`) carrying bytes between the guest and the
+    /// embedder's Unix stream socket, the device after the console and the root disk.
+    ///
+    /// The embedder has to take the socket and read it: guest output waits in the socket, and
+    /// the guest's writes block once it is full.
+    pub agent_channel: Option<AgentChannelConfig>,
 }
 
 struct IrqFdInterrupt {
@@ -131,6 +141,7 @@ struct BuiltConfig {
     console_input_capacity: usize,
     console_input_queue_size: u16,
     root_disk: Option<BuiltRootDisk>,
+    agent_channel: Option<AgentChannelConfig>,
 }
 
 struct MmioDeviceSlot {
@@ -140,6 +151,7 @@ struct MmioDeviceSlot {
     irq: IrqFdInterrupt,
     notify: EventFd,
     console_handle: Option<ConsoleHandle>,
+    agent_socket: Option<Arc<AgentSocket>>,
 }
 
 impl MmioDeviceSlot {
@@ -318,6 +330,7 @@ impl RunControl {
 mod private {
     use core::sync::atomic::AtomicU64;
     use std::io::{Read, Seek};
+    use std::os::unix::net::UnixStream;
     use std::sync::Mutex;
 
     use rvisor_kernel_core::PlatformError;
@@ -340,6 +353,7 @@ mod private {
         pub(super) console_output: ConsoleOutput,
         pub serial_output: ConsoleOutput,
         pub serial: Mutex<Serial8250>,
+        pub(super) agent_channel_peer: Mutex<Option<UnixStream>>,
         pub(super) devices: Vec<MmioDeviceSlot>,
         // `kickers` precedes `machine` so kickers drop their `RunPage` references before `machine`.
         pub(super) kickers: Vec<Kicker>,
@@ -414,8 +428,12 @@ impl<A: MachineArch> SharedState<A> {
                 kicker.kick();
             }
             for dev in &self.devices {
+                if let Some(sock) = &dev.agent_socket {
+                    sock.shutdown();
+                }
                 let _ = dev.notify.signal();
             }
+            let _ = lock_unpoison(&self.agent_channel_peer).take();
             self.console_output.notify_closed();
             self.serial_output.notify_closed();
         }
@@ -529,11 +547,109 @@ fn run_device_loop(
     }
 }
 
+fn agent_channel_poll_state(
+    dev: &MmioDeviceSlot,
+    agent_sock: &AgentSocket,
+    mem: &GuestMemory,
+) -> (bool, i16) {
+    let transport = lock_unpoison(&dev.transport);
+    if !transport.is_active() {
+        return (false, 0);
+    }
+    let rx_avail = transport
+        .queues()
+        .get(RX_QUEUE)
+        .is_some_and(|q| q.is_ready() && q.has_available(mem) == Ok(true));
+    if agent_sock.rx_staged() && rx_avail {
+        return (true, 0);
+    }
+    let mut events: i16 = 0;
+    if rx_avail && !agent_sock.peer_read_eof() {
+        events |= POLLIN;
+    }
+    if !agent_sock.peer_write_closed() {
+        let tx_ready = transport.queues().get(TX_QUEUE).is_some_and(|q| {
+            q.is_ready() && (agent_sock.tx_pending() || q.has_available(mem) == Ok(true))
+        });
+        if tx_ready {
+            events |= POLLOUT;
+        }
+    }
+    (false, events)
+}
+
+fn run_agent_channel_loop(
+    dev: &MmioDeviceSlot,
+    agent_sock: &AgentSocket,
+    control: &RunControl,
+    mem: &GuestMemory,
+) {
+    loop {
+        match control.lifecycle() {
+            Lifecycle::Ended => break,
+            Lifecycle::Paused => {
+                if !control.park_until_resumed_or_ended() {
+                    break;
+                }
+                continue;
+            }
+            Lifecycle::Running => {}
+        }
+
+        let (staged_ready, sock_events) = agent_channel_poll_state(dev, agent_sock, mem);
+        let notify_ready = if staged_ready {
+            false
+        } else if sock_events != 0 {
+            let mut fds = [
+                PollFd::new(dev.notify.as_fd(), POLLIN),
+                PollFd::new(agent_sock.as_fd(), sock_events),
+            ];
+            if poll_fds(&mut fds).is_err() {
+                break;
+            }
+            fds[0].revents() != 0
+        } else {
+            let mut fds = [PollFd::new(dev.notify.as_fd(), POLLIN)];
+            if poll_fds(&mut fds).is_err() {
+                break;
+            }
+            fds[0].revents() != 0
+        };
+
+        if notify_ready && dev.notify.wait().is_err() {
+            break;
+        }
+        match control.lifecycle() {
+            Lifecycle::Ended => break,
+            Lifecycle::Paused => {
+                // Preserve any guest notification that coalesced into `wait()`.
+                if notify_ready {
+                    let _ = dev.notify.signal();
+                }
+                continue;
+            }
+            Lifecycle::Running => {}
+        }
+
+        let more = {
+            let mut transport = lock_unpoison(&dev.transport);
+            transport.host_event(mem, &dev.irq)
+        };
+        if more && control.lifecycle() != Lifecycle::Ended {
+            let _ = dev.notify.signal();
+        }
+    }
+}
+
 fn device_loop<A: VividArch>(shared: Arc<SharedState<A>>, slot_idx: usize) {
     let Some(dev) = shared.devices.get(slot_idx) else {
         return;
     };
-    run_device_loop(dev, &shared.control, &shared.mem, &shared.console_output);
+    if let Some(agent_sock) = &dev.agent_socket {
+        run_agent_channel_loop(dev, agent_sock, &shared.control, &shared.mem);
+    } else {
+        run_device_loop(dev, &shared.control, &shared.mem, &shared.console_output);
+    }
 }
 
 fn handle_mmio<A: MachineArch>(
@@ -561,8 +677,14 @@ fn handle_mmio<A: MachineArch>(
         }
         let mut transport = lock_unpoison(&dev.transport);
         if write {
+            let was_active = transport.is_active();
             if let Some(slice) = data.get(..access_len) {
                 transport.write(offset, slice, &shared.mem, &dev.irq);
+            }
+            let activated = !was_active && transport.is_active();
+            drop(transport);
+            if activated {
+                let _ = dev.notify.signal();
             }
         } else {
             let mut out = [0u8; 8];
@@ -720,6 +842,7 @@ fn vcpu_loop<A: VividArch>(shared: Arc<SharedState<A>>, vcpu_idx: usize) {
 struct UnbootedMachine<A: private::VividArch> {
     built_config: BuiltConfig,
     output_cap: usize,
+    agent_channel_peer: Option<UnixStream>,
     devices: Vec<MmioDeviceSlot>,
     machine: KvmMachine<A>,
     mem: GuestMemory,
@@ -732,6 +855,7 @@ fn build_unbooted<A: private::VividArch>(
     config: MachineConfig,
     console_dev: Console,
     console_handle: ConsoleHandle,
+    agent_channel: Option<(AgentChannel, UnixStream)>,
     regions: &[(GuestAddress, u64)],
     machine: KvmMachine<A>,
     mapped_pieces: Option<&[RegionPiece<'_>]>,
@@ -747,6 +871,7 @@ fn build_unbooted<A: private::VividArch>(
             read_only: blk.is_read_only(),
             queue_size: blk.queue_size(),
         }),
+        agent_channel: config.agent_channel,
     };
 
     let registry = Arc::new(BackingRegistry::new());
@@ -790,8 +915,8 @@ fn build_unbooted<A: private::VividArch>(
 
     let mem = GuestMemory::new(mem_regions)?;
 
-    let mut devices = Vec::with_capacity(2);
-    let mut mmio_specs: Vec<(u64, u32)> = Vec::with_capacity(2);
+    let mut devices = Vec::with_capacity(3);
+    let mut mmio_specs: Vec<(u64, u32)> = Vec::with_capacity(3);
 
     let console_base = A::virtio_mmio_addr(0)
         .ok_or(Error::Device(
@@ -824,6 +949,7 @@ fn build_unbooted<A: private::VividArch>(
         irq: IrqFdInterrupt { fd: console_irq_fd },
         notify: console_notify_fd,
         console_handle: Some(console_handle),
+        agent_socket: None,
     });
     mmio_specs.push((console_base, console_irq_line));
 
@@ -858,11 +984,59 @@ fn build_unbooted<A: private::VividArch>(
             irq: IrqFdInterrupt { fd: blk_irq_fd },
             notify: blk_notify_fd,
             console_handle: None,
+            agent_socket: None,
         });
         mmio_specs.push((blk_base, blk_irq_line));
         (true, ro)
     } else {
         (false, false)
+    };
+
+    // Device slot order is fixed: console (`hvc0`), optional root disk (`vda`), optional agent
+    // channel (`hvc1`).
+    let agent_channel_peer = if let Some((agent_dev, peer)) = agent_channel {
+        let slot_idx = u32::try_from(devices.len())
+            .map_err(|_| Error::Device("virtio-mmio agent channel slot overflow"))?;
+        let agent_base = A::virtio_mmio_addr(slot_idx)
+            .ok_or(Error::Device(
+                "no virtio-mmio address available for agent channel",
+            ))?
+            .raw();
+        let agent_end = agent_base
+            .checked_add(A::VIRTIO_MMIO_SIZE)
+            .ok_or(Error::Device("virtio-mmio agent channel window overflow"))?;
+        let agent_irq_line = A::virtio_irq_line(&machine.irqchip, slot_idx)
+            .ok_or(Error::Device("no IRQ line available for agent channel"))?;
+        let agent_irq_fd = EventFd::new().map_err(Error::Platform)?;
+        machine
+            .vm
+            .irqfd(agent_irq_line, agent_irq_fd.as_fd())
+            .map_err(Error::Platform)?;
+        let agent_notify_fd = EventFd::new().map_err(Error::Platform)?;
+        let agent_notify_addr = agent_base
+            .checked_add(REG_QUEUE_NOTIFY)
+            .ok_or(Error::Device(
+                "virtio-mmio agent channel notify address overflow",
+            ))?;
+        machine
+            .vm
+            .ioeventfd(agent_notify_addr, 4, agent_notify_fd.as_fd())
+            .map_err(Error::Platform)?;
+        let agent_socket = agent_dev.socket();
+        let agent_transport = MmioTransport::new(Box::new(agent_dev))?;
+        devices.push(MmioDeviceSlot {
+            base: agent_base,
+            end: agent_end,
+            transport: Mutex::new(agent_transport),
+            irq: IrqFdInterrupt { fd: agent_irq_fd },
+            notify: agent_notify_fd,
+            console_handle: None,
+            agent_socket: Some(agent_socket),
+        });
+        mmio_specs.push((agent_base, agent_irq_line));
+        Some(peer)
+    } else {
+        None
     };
 
     let output_cap = if config.output_capacity == 0 {
@@ -874,6 +1048,7 @@ fn build_unbooted<A: private::VividArch>(
     Ok(UnbootedMachine {
         built_config,
         output_cap,
+        agent_channel_peer,
         devices,
         machine,
         mem,
@@ -898,6 +1073,7 @@ fn finish_shared<A: private::VividArch>(
         console_output: ConsoleOutput::new(unbooted.output_cap),
         serial_output: ConsoleOutput::new(unbooted.output_cap),
         serial: Mutex::new(Serial8250::new()),
+        agent_channel_peer: Mutex::new(unbooted.agent_channel_peer),
         devices: unbooted.devices,
         kickers,
         machine: unbooted.machine,
@@ -917,6 +1093,7 @@ fn snapshot_config_from(config: &MachineConfig) -> MachineSnapshotConfig {
             read_only: blk.is_read_only(),
             queue_size: blk.queue_size(),
         }),
+        agent_channel: config.agent_channel,
     }
 }
 
@@ -932,6 +1109,7 @@ fn snapshot_config_from_built(config: &BuiltConfig) -> MachineSnapshotConfig {
             read_only: blk.read_only,
             queue_size: blk.queue_size,
         }),
+        agent_channel: config.agent_channel,
     }
 }
 
@@ -939,6 +1117,7 @@ struct ValidatedRestore<'a, A: private::VividArch> {
     regions: Vec<(GuestAddress, u64)>,
     console_dev: Console,
     console_handle: ConsoleHandle,
+    agent_channel: Option<(AgentChannel, UnixStream)>,
     decoded: DecodedSnapshot<'a>,
     vm_cfg: A::VmConfig,
     vcpu_cfgs: Vec<A::VcpuConfig>,
@@ -957,6 +1136,9 @@ fn validate_restore_inputs<'a, A: private::VividArch>(
         config.console.input_capacity,
         config.console.input_queue_size,
     )?;
+    if let Some(ac) = config.agent_channel {
+        ac.validate()?;
+    }
     let target_cfg = snapshot_config_from(config);
 
     let decoded = decode_snapshot(A::SNAPSHOT_MAGIC, A::MAX_VCPUS, state)?;
@@ -985,8 +1167,9 @@ fn validate_restore_inputs<'a, A: private::VividArch>(
         console_state,
         &regions,
     )?;
+    let mut next_transport = 1;
     if let Some(block_dev) = config.root_disk.as_ref() {
-        let Some(block_state) = decoded.devices.transports.get(1) else {
+        let Some(block_state) = decoded.devices.transports.get(next_transport) else {
             return Err(Error::SnapshotMalformed("missing block transport state"));
         };
         validate_transport_state_against_regions(
@@ -997,12 +1180,34 @@ fn validate_restore_inputs<'a, A: private::VividArch>(
             block_state,
             &regions,
         )?;
+        next_transport += 1;
     }
+    let agent_channel = match config.agent_channel {
+        Some(ac) => {
+            let Some(agent_state) = decoded.devices.transports.get(next_transport) else {
+                return Err(Error::SnapshotMalformed(
+                    "missing agent channel transport state",
+                ));
+            };
+            let (agent_dev, peer) = AgentChannel::pair(ac.input_queue_size)?;
+            validate_transport_state_against_regions(
+                agent_dev.device_type(),
+                agent_dev.features(),
+                agent_dev.config_generation(),
+                agent_dev.queue_max_sizes(),
+                agent_state,
+                &regions,
+            )?;
+            Some((agent_dev, peer))
+        }
+        None => None,
+    };
 
     Ok(ValidatedRestore {
         regions,
         console_dev,
         console_handle,
+        agent_channel,
         decoded,
         vm_cfg,
         vcpu_cfgs,
@@ -1056,6 +1261,16 @@ impl<A: private::VividArch> PreparedMachine<A> {
         self.shared
             .mem
             .populate_image_range(image_offset, len, dirty_page_bytes())
+    }
+
+    /// Takes the embedder's Unix stream socket for the agent channel (`/dev/hvc1`).
+    ///
+    /// Returns `Some` at most once when the machine was configured with an agent channel, and
+    /// `None` otherwise or after it has already been taken. Until it is taken the machine holds
+    /// the socket open and nothing reads it. Closing it ends the channel for the guest: unread
+    /// guest output is lost and later output is discarded.
+    pub fn take_agent_channel(&self) -> Option<UnixStream> {
+        lock_unpoison(&self.shared.agent_channel_peer).take()
     }
 
     /// Spawns one host thread per device and one per vCPU, and starts executing the guest.
@@ -1117,14 +1332,25 @@ impl<A: private::VividArch> Machine<A> {
             config.console.input_capacity,
             config.console.input_queue_size,
         )?;
+        let agent_channel = config
+            .agent_channel
+            .map(|ac| AgentChannel::pair(ac.input_queue_size))
+            .transpose()?;
         let ram_bytes = config.ram_bytes;
         let vcpus = config.vcpus;
         let extra_cmdline = core::mem::take(&mut config.extra_cmdline);
 
         let kvm = Kvm::open().map_err(Error::Platform)?;
         let machine = A::build_kvm(&kvm, vcpus).map_err(Error::Platform)?;
-        let unbooted =
-            build_unbooted(config, console_dev, console_handle, &regions, machine, None)?;
+        let unbooted = build_unbooted(
+            config,
+            console_dev,
+            console_handle,
+            agent_channel,
+            &regions,
+            machine,
+            None,
+        )?;
 
         let kernel = A::load_kernel(&unbooted.mem, kernel_image)?;
         let cmdline = A::boot(
@@ -1176,6 +1402,7 @@ impl<A: private::VividArch> Machine<A> {
             config,
             validated.console_dev,
             validated.console_handle,
+            validated.agent_channel,
             &validated.regions,
             kvm_machine,
             None,
@@ -1207,6 +1434,7 @@ impl<A: private::VividArch> Machine<A> {
             config,
             validated.console_dev,
             validated.console_handle,
+            validated.agent_channel,
             &validated.regions,
             kvm_machine,
             Some(&planned),
@@ -1214,6 +1442,16 @@ impl<A: private::VividArch> Machine<A> {
         let shared = finish_shared(unbooted, String::new());
         restore_into_shared(&shared, &validated.decoded, None)?;
         Ok(PreparedMachine { shared })
+    }
+
+    /// Takes the embedder's Unix stream socket for the agent channel (`/dev/hvc1`).
+    ///
+    /// Returns `Some` at most once when the machine was configured with an agent channel, and
+    /// `None` otherwise or after it has already been taken (including from [`PreparedMachine`]).
+    /// Until it is taken the machine holds the socket open and nothing reads it. Closing it ends
+    /// the channel for the guest: unread guest output is lost and later output is discarded.
+    pub fn take_agent_channel(&self) -> Option<UnixStream> {
+        lock_unpoison(&self.shared.agent_channel_peer).take()
     }
 
     /// Returns the kernel command line `build` wrote into guest memory. Empty on a restored
@@ -1851,6 +2089,7 @@ mod tests {
             irq,
             notify: EventFd::new().expect("notify EventFd"),
             console_handle: Some(handle.clone()),
+            agent_socket: None,
         });
         ConsoleLoopFixture {
             mem,

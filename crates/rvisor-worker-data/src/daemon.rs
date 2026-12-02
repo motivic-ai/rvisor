@@ -19,6 +19,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use rvisor_protocol::JobId;
 use rvisor_ring::{
     PeerCred, RingConfig, RingEndpoint, RingError, RingPair, RingPairConfig, peer_cred,
 };
@@ -65,7 +66,7 @@ pub const DEFAULT_MAX_QUEUES: usize = 1024;
 /// Default maximum number of concurrent client sessions per daemon.
 pub const DEFAULT_MAX_SESSIONS: usize = 1024;
 
-/// Default maximum number of distinct `(sandbox_id, reader_id)` cursors tracked per Ring.
+/// Default maximum number of distinct `(job_id, reader_id)` cursors tracked per Ring.
 pub const DEFAULT_MAX_READERS_PER_RING: usize = 1024;
 
 /// Default maximum time a newly attached session has to send its initial `Hello` frame.
@@ -74,10 +75,10 @@ pub const DEFAULT_HELLO_TIMEOUT: Duration = Duration::from_secs(5);
 /// Optional upstream forwarding hook installed on [`WorkerDataDaemon`] for remote data objects
 /// (e.g. forwarding `RVDT` payloads to `rvisor-infra-data` across the cluster).
 pub trait UpstreamDataRelay: Send + Sync {
-    /// Forward an opaque binary payload for `object_id` on behalf of `sandbox_id`.
+    /// Forward an opaque binary payload for `object_id` on behalf of `job_id`.
     fn forward(
         &self,
-        sandbox_id: u64,
+        job_id: JobId,
         object_id: u64,
         payload: &[u8],
     ) -> Result<Vec<u8>, WorkerDataError>;
@@ -105,7 +106,7 @@ pub struct WorkerDataConfig {
     pub max_queues: usize,
     /// Maximum number of concurrent client sessions accepted by the daemon.
     pub max_sessions: usize,
-    /// Maximum number of distinct `(sandbox_id, reader_id)` cursors tracked per Ring.
+    /// Maximum number of distinct `(job_id, reader_id)` cursors tracked per Ring.
     pub max_readers_per_ring: usize,
     /// Default visibility timeout for newly created local Queues when caller passes `0`.
     pub default_visibility_timeout: Duration,
@@ -1134,7 +1135,7 @@ fn serve_session(shared: Arc<DaemonShared>, mut endpoint: RingEndpoint, _permit:
 
     // Phase 1: Version-negotiating `Hello` handshake (bounded by `hello_timeout`).
     let hello_deadline = Instant::now().checked_add(shared.config.hello_timeout);
-    let (sandbox_id, negotiated_version) = loop {
+    let (job_id, negotiated_version) = loop {
         if shared.shutdown.load(Ordering::Acquire) {
             endpoint.close();
             return;
@@ -1190,7 +1191,7 @@ fn serve_session(shared: Arc<DaemonShared>, mut endpoint: RingEndpoint, _permit:
         let RequestView::Hello {
             min_version,
             max_version,
-            sandbox_id,
+            job_id,
         } = frame.request
         else {
             if encode_error_fitting_frame(
@@ -1215,31 +1216,10 @@ fn serve_session(shared: Arc<DaemonShared>, mut endpoint: RingEndpoint, _permit:
             return;
         };
 
-        let negotiated = match negotiate_version(min_version, max_version) {
-            Ok(v) => v,
-            Err(err) => {
-                let (code, msg) = err.to_wire();
-                if encode_error_fitting_frame(
-                    &mut tx_buf,
-                    WORKER_DATA_PROTO_VERSION,
-                    frame.header.req_id,
-                    code,
-                    &msg,
-                    max_frame_bytes,
-                )
-                .is_ok()
-                {
-                    let _ = send_with_shutdown(
-                        &mut endpoint,
-                        &tx_buf,
-                        &shared.shutdown,
-                        poll_interval,
-                        Duration::from_secs(5),
-                    );
-                }
-                endpoint.close();
-                return;
-            }
+        // decode_request_view has already refused a range without a common version.
+        let Ok(negotiated) = negotiate_version(min_version, max_version) else {
+            endpoint.close();
+            return;
         };
 
         if encode_hello_ack_into(
@@ -1262,7 +1242,7 @@ fn serve_session(shared: Arc<DaemonShared>, mut endpoint: RingEndpoint, _permit:
             endpoint.close();
             return;
         }
-        break (sandbox_id, negotiated);
+        break (job_id, negotiated);
     };
 
     // Phase 2: Main shared-memory request/response loop.
@@ -1336,7 +1316,7 @@ fn serve_session(shared: Arc<DaemonShared>, mut endpoint: RingEndpoint, _permit:
 
         let encode_res = handle_request(
             &shared,
-            sandbox_id,
+            job_id,
             negotiated_version,
             req_id,
             frame.request,
@@ -1438,7 +1418,7 @@ fn send_with_shutdown(
 #[allow(clippy::too_many_arguments)]
 fn handle_request(
     shared: &DaemonShared,
-    sandbox_id: u64,
+    job_id: JobId,
     version: u16,
     req_id: u64,
     req: RequestView<'_>,
@@ -1480,7 +1460,7 @@ fn handle_request(
                 tx_buf,
                 version,
                 req_id,
-                sandbox_id,
+                job_id,
                 reader_id,
                 max_items,
                 max_bytes,
@@ -1493,7 +1473,7 @@ fn handle_request(
             target,
         } => {
             let ring = shared.get_ring(ring_id)?;
-            match ring.seek_scoped(sandbox_id, reader_id, target) {
+            match ring.seek_scoped(job_id, reader_id, target) {
                 Ok((cursor, earliest_seq, tail_seq)) => {
                     encode_ring_seeked_into(tx_buf, version, req_id, cursor, earliest_seq, tail_seq)
                 }
@@ -1579,7 +1559,7 @@ fn handle_request(
                     "no upstream data relay backend is configured".into(),
                 )
             })?;
-            let reply = relay.forward(sandbox_id, object_id, payload)?;
+            let reply = relay.forward(job_id, object_id, payload)?;
             encode_upstream_reply_into(tx_buf, version, req_id, &reply)
         }
     }

@@ -58,11 +58,11 @@ pub struct DataCloneHygieneOutcome {
 pub fn restore_data_session_for_clone(
     parent_data: Option<&WardenDataFile>,
     snapshot: &DataSessionSnapshot,
-    new_sandbox_id: u64,
+    new_job_id: JobId,
     clone_guardian: &LeaseGuardian,
 ) -> DataCloneHygieneOutcome {
     let detached_parent_connections = parent_data.map_or(0, WardenDataFile::detach_for_clone);
-    let restored_session = snapshot.restore_clone(new_sandbox_id, clone_guardian);
+    let restored_session = snapshot.restore_clone(new_job_id, clone_guardian);
     DataCloneHygieneOutcome {
         detached_parent_connections,
         restored_session,

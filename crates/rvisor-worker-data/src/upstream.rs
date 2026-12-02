@@ -27,6 +27,8 @@ use std::time::{Duration, Instant};
 use rustls::{ClientConfig, ClientConnection, StreamOwned};
 use rustls_pki_types::ServerName;
 
+use rvisor_protocol::JobId;
+
 use crate::daemon::UpstreamDataRelay;
 use crate::error::WorkerDataError;
 
@@ -85,7 +87,7 @@ pub const fn is_idempotent_read_opcode(opcode: u16) -> bool {
             | 0x0008 // ListObjects
             | 0x000A // BlobRoots
             | 0x0104 // RingStats
-            | 0x0206 // QueueStatsV2
+            | 0x0206 // QueueStats
             | 0x0301 // DictGet
             | 0x0305 // DictKeys
             | 0x0307 // DictLen
@@ -519,7 +521,7 @@ impl SocketDataUpstreamRelay {
 impl UpstreamDataRelay for SocketDataUpstreamRelay {
     fn forward(
         &self,
-        _sandbox_id: u64,
+        _job_id: JobId,
         _object_id: u64,
         payload: &[u8],
     ) -> Result<Vec<u8>, WorkerDataError> {

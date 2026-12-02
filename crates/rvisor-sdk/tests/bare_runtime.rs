@@ -123,6 +123,9 @@ fn parse_and_format_job_runtime() {
     assert_eq!(parse_job_runtime("rvisor").unwrap(), JobRuntime::Rvisor);
     assert_eq!(parse_job_runtime("RVISOR").unwrap(), JobRuntime::Rvisor);
     assert_eq!(parse_job_runtime(" bare ").unwrap(), JobRuntime::Bare);
+    assert_eq!(job_runtime_str(JobRuntime::Vivid), "vivid");
+    let reserved = parse_job_runtime("vivid").unwrap_err().to_string();
+    assert!(reserved.contains("`vivid` is reserved"), "{reserved}");
     for bad in ["", "vm", "docker", "container"] {
         assert!(
             parse_job_runtime(bad).is_err(),
