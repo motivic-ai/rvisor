@@ -4,6 +4,8 @@
 
 #![allow(dead_code)]
 
+mod fd_limit;
+
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -336,6 +338,7 @@ impl World {
         uplink: HostUplinkConfig,
         upstream: Arc<dyn UpstreamResolver>,
     ) -> Self {
+        fd_limit::raise_open_file_limit();
         let transport = Arc::new(UdpTunnelTransport::bind("127.0.0.1:0".parse().unwrap()).unwrap());
         let switch = Arc::new(
             Switch::new(

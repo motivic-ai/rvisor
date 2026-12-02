@@ -1703,7 +1703,6 @@ fn volume_stop_refuses_each_held_resource_and_succeeds_after_release() {
         ("dir", "open directory", 2u64),
         ("cwd", "current working directory", 3u64),
         ("lock", "advisory lock", 4u64),
-        ("symlink", "local symlink", 5u64),
     ];
 
     for (kind, expected_reason, seq) in cases {
@@ -1766,6 +1765,28 @@ fn volume_stop_refuses_each_held_resource_and_succeeds_after_release() {
         let (st2, _out2, err2) = resumed.finish();
         assert!(st2.success(), "kind={kind}: resumed exit failed: {err2:?}");
     }
+}
+
+#[test]
+fn volume_stop_commits_with_a_symlink() {
+    let cluster = TestCluster::start("stop-symlink", 73);
+    let job = JobId::new(10, 5);
+    cluster.register_job_at_epoch(job, PlacementEpoch(1), true);
+    let boot = cluster.put_spec(&["hold-and-release", "symlink", "/mnt/vol/case-symlink"]);
+    let spec = format!("{},/mnt/vol", cluster.volume_id);
+    let mut warden = ControlWarden::spawn(&cluster, "symlink", &spec);
+    warden.start_cold_boot(job, boot, 1);
+    warden.wait_guest_ready_line();
+    let result = warden.snapshot(PlacementEpoch(1), SnapshotMode::Stop, 2);
+    assert!(
+        matches!(result, WardenControlMessage::SnapshotCommitted(_)),
+        "{result:?}"
+    );
+    warden.terminate(3);
+    let rec = warden.recv_exited_and_verify_journal();
+    assert_eq!((rec.reason, rec.exit_code), (ExitReason::Moved, 0));
+    let (status, _, stderr) = warden.finish();
+    assert!(status.success(), "{stderr}");
 }
 
 #[test]

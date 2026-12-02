@@ -1,4 +1,8 @@
 #![forbid(unsafe_code)]
+#![cfg_attr(
+    not(test),
+    deny(clippy::print_stderr, clippy::print_stdout, clippy::dbg_macro)
+)]
 
 //! Scheduler host, Repo Rule 6 generated built-in filter stages, 64-byte/worker columnar SoA
 //! table, per-shard watermark-reconciled reservations, sticky restore affinity,
@@ -16,6 +20,7 @@ pub mod batch;
 pub mod blackout;
 pub mod bursting;
 pub mod constraint_hooks;
+mod diagnostics;
 pub mod filter;
 pub mod gpu_class;
 pub mod hook_chain;

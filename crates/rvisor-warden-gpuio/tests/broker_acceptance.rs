@@ -120,20 +120,35 @@ impl BrokerChild {
 
         let mut child = cmd.spawn().expect("spawn rvisor-warden-gpuio binary");
         let stdout = child.stdout.take().expect("piped stdout");
-        let mut reader = BufReader::new(stdout);
-        let mut ready_line = String::new();
-        reader
-            .read_line(&mut ready_line)
-            .expect("read broker readiness line");
-        assert!(
-            ready_line.starts_with("READY "),
-            "expected READY line from broker, got: `{ready_line}`"
-        );
-
-        Self {
+        let mut broker = Self {
             child: Some(child),
             socket_path,
-            ready_line,
+            ready_line: String::new(),
+        };
+        BufReader::new(stdout)
+            .read_line(&mut broker.ready_line)
+            .expect("read broker readiness line");
+        assert!(
+            broker.ready_line.starts_with("READY "),
+            "expected READY line from broker, got: `{}`",
+            broker.ready_line
+        );
+        broker
+    }
+
+    /// The broker's connection threads: one for each connection whose handler has not returned.
+    fn conn_threads(&self) -> usize {
+        let pid = self.child.as_ref().expect("child still tracked").id();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            if let Some(count) = scan_conn_threads(pid) {
+                return count;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the broker's threads kept changing"
+            );
+            thread::sleep(Duration::from_millis(1));
         }
     }
 
@@ -170,6 +185,26 @@ impl Drop for BrokerChild {
             let _ = child.wait();
         }
     }
+}
+
+/// `None` when a thread's name could not be read because the thread was gone: the listing is
+/// then not a count of anything.
+fn scan_conn_threads(pid: u32) -> Option<usize> {
+    let mut count = 0;
+    for task in fs::read_dir(format!("/proc/{pid}/task")).expect("list broker threads") {
+        let comm = task.expect("broker thread entry").path().join("comm");
+        match fs::read_to_string(comm) {
+            Ok(comm) => count += usize::from(comm.starts_with("gpuio-conn-")),
+            Err(e)
+                if e.kind() == std::io::ErrorKind::NotFound
+                    || e.raw_os_error() == Some(libc::ESRCH) =>
+            {
+                return None;
+            }
+            Err(e) => panic!("read broker thread name: {e}"),
+        }
+    }
+    Some(count)
 }
 
 fn create_pipe() -> (OwnedFd, OwnedFd) {
@@ -1212,6 +1247,102 @@ fn crash_of_active_warden_with_standby_present_keeps_broker_alive_for_commit() {
 }
 
 #[test]
+fn abandon_by_a_demoted_warden_leaves_the_new_actives_descriptors() {
+    let dir = TempDir::new("abandon-demoted");
+    let arena_base = next_test_arena_base();
+    let mut broker = BrokerChild::spawn(&dir, arena_base, 2 * 1024 * 1024, 2, &[]);
+
+    let (pipe_r, pipe_w) = create_pipe();
+    write_all_fd(pipe_w.as_raw_fd(), b"kept-by-green"); // 13 bytes
+
+    let warden_a = BrokerClient::connect(broker.socket_path()).unwrap();
+    let notifier_a = warden_a.poll_notifier().unwrap();
+    assert!(notified_within(&notifier_a, 2000).is_some_and(|n| n > 0));
+    let pipe_bfd = warden_a.import_fd(pipe_r.as_fd()).unwrap();
+    let warden_b = BrokerClient::attach_standby(broker.socket_path()).unwrap();
+    warden_b.commit_active().unwrap();
+    assert_eq!(warden_a.get_state().unwrap().your_role, WardenRole::Demoted);
+    assert_eq!(broker.conn_threads(), 2);
+
+    warden_a.abandon();
+    assert_eq!(warden_a.close_fd(pipe_bfd), Err(BrokerError::Closed));
+    assert_eq!(
+        notified_within(&notifier_a, 2000),
+        Some(0),
+        "EOF once the broker has seen the abandoned connection end"
+    );
+    // The handler drops its notifier before it detaches the connection, so wait for it to return.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while broker.conn_threads() != 1 {
+        assert!(
+            Instant::now() < deadline,
+            "the abandoned connection's handler did not return"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+
+    let st = warden_b.get_state().unwrap();
+    assert!(st.has_active);
+    assert_eq!(st.your_role, WardenRole::Active);
+    assert_eq!(st.fds.len(), 1);
+    assert!(broker.is_running());
+    let lease = warden_b.arena().alloc(4).unwrap();
+    let res = warden_b
+        .ioctl_with_lease(pipe_bfd, IOCTL_FIONREAD, &lease)
+        .unwrap();
+    assert_eq!(res.ret, 0);
+    assert_eq!(lease.read_i32(0).unwrap(), 13);
+    drop(lease);
+
+    // The last attached warden abandons: the broker tears down as for any other end.
+    warden_b.abandon();
+    assert!(broker.wait_exit_within(Duration::from_secs(5)).success());
+}
+
+#[test]
+fn abandon_by_the_active_warden_keeps_descriptors_for_a_standby_to_commit() {
+    let dir = TempDir::new("abandon-active");
+    let arena_base = next_test_arena_base();
+    let mut broker = BrokerChild::spawn(&dir, arena_base, 2 * 1024 * 1024, 2, &[]);
+
+    let (pipe_r, pipe_w) = create_pipe();
+    write_all_fd(pipe_w.as_raw_fd(), b"kept-for-commit"); // 15 bytes
+
+    let warden_a = BrokerClient::connect(broker.socket_path()).unwrap();
+    let pipe_bfd = warden_a.import_fd(pipe_r.as_fd()).unwrap();
+    let warden_b = BrokerClient::attach_standby(broker.socket_path()).unwrap();
+
+    warden_a.abandon();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let st = warden_b.get_state().unwrap();
+        if !st.has_active {
+            assert!(st.has_standby);
+            assert_eq!(st.fds.len(), 1);
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "broker did not see the abandoned active connection end"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(broker.is_running());
+
+    assert_eq!(warden_b.commit_active().unwrap(), 2);
+    let lease = warden_b.arena().alloc(4).unwrap();
+    let res = warden_b
+        .ioctl_with_lease(pipe_bfd, IOCTL_FIONREAD, &lease)
+        .unwrap();
+    assert_eq!(res.ret, 0);
+    assert_eq!(lease.read_i32(0).unwrap(), 15);
+    drop(lease);
+
+    drop(warden_b);
+    assert!(broker.wait_exit_within(Duration::from_secs(5)).success());
+}
+
+#[test]
 fn standby_crash_before_commit_leaves_active_intact_and_allows_replacement_standby() {
     let dir = TempDir::new("standby-crash");
     let arena_base = next_test_arena_base();
@@ -1378,7 +1509,7 @@ fn subproc_warden_helper() {
                 .parse()
                 .unwrap();
             cfg.arena_size = 2 * 1024 * 1024;
-            cfg.workers = 1;
+            cfg.workers = 3;
             let exec = Arc::new(MarkThenHangExecutor { marker });
             let server = BrokerServer::bind_with_executor(cfg, exec).expect("bind helper broker");
             fs::write(&gate, "bound").unwrap();
@@ -1388,7 +1519,7 @@ fn subproc_warden_helper() {
     }
 }
 
-/// Writes `marker` when a worker enters the ioctl, then never returns.
+/// Marks each request when a worker enters the ioctl, then never returns.
 struct MarkThenHangExecutor {
     marker: PathBuf,
 }
@@ -1397,25 +1528,23 @@ impl IoctlExecutor for MarkThenHangExecutor {
     unsafe fn execute(
         &self,
         _raw_fd: RawFd,
-        _request: u64,
+        request: u64,
         _arg: *mut libc::c_void,
         _arena_len: u32,
     ) -> rvisor_warden_gpuio::Result<i32> {
-        fs::write(&self.marker, "entered").unwrap();
+        fs::write(self.marker.with_extension(request.to_string()), "entered").unwrap();
         loop {
             thread::sleep(Duration::from_secs(60));
         }
     }
 }
 
-#[test]
-fn ring_ioctl_fails_when_broker_process_is_killed_mid_call() {
-    let dir = TempDir::new("broker-killed-mid-ioctl");
+fn spawn_blocking_broker(dir: &TempDir) -> ChildGuard {
     let sock = dir.join("broker.sock");
     let entered = dir.join("ioctl_entered");
     let bound = dir.join("bound");
 
-    let mut broker = ChildGuard::new(
+    let broker = ChildGuard::new(
         Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "subproc_warden_helper", "--nocapture"])
             .env("RVISOR_GPUIO_HELPER_ROLE", "blocking_broker")
@@ -1434,8 +1563,14 @@ fn ring_ioctl_fails_when_broker_process_is_killed_mid_call() {
         assert!(Instant::now() < deadline, "helper broker never bound");
         thread::sleep(Duration::from_millis(5));
     }
+    broker
+}
 
-    let client = Arc::new(BrokerClient::connect(&sock).unwrap());
+#[test]
+fn ring_ioctl_fails_when_broker_process_is_killed_mid_call() {
+    let dir = TempDir::new("broker-killed-mid-ioctl");
+    let mut broker = spawn_blocking_broker(&dir);
+    let client = Arc::new(BrokerClient::connect(dir.join("broker.sock")).unwrap());
     let null_fd = client.open_device("/dev/null", libc::O_RDONLY).unwrap();
 
     let (tx, rx) = mpsc::channel();
@@ -1444,7 +1579,8 @@ fn ring_ioctl_fails_when_broker_process_is_killed_mid_call() {
         let lease = c.arena().alloc(64).unwrap();
         let _ = tx.send(c.ioctl_with_lease(null_fd, 1, &lease));
     });
-    while !entered.exists() {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !dir.join("ioctl_entered.1").exists() {
         assert!(Instant::now() < deadline, "ioctl never reached the broker");
         thread::sleep(Duration::from_millis(5));
     }
@@ -1461,6 +1597,75 @@ fn ring_ioctl_fails_when_broker_process_is_killed_mid_call() {
         client.ioctl_with_lease(null_fd, 2, &lease),
         Err(BrokerError::Closed)
     );
+}
+
+#[test]
+fn abandon_releases_control_and_ring_waiters_with_a_stopped_broker() {
+    use rvisor_warden_gpuio::{IoctlPatch, MAX_IOCTL_PATCHES};
+
+    let dir = TempDir::new("broker-abandon");
+    let broker = spawn_blocking_broker(&dir);
+    let client = Arc::new(BrokerClient::connect(dir.join("broker.sock")).unwrap());
+    let fd = client.open_device("/dev/null", libc::O_RDONLY).unwrap();
+    let mut waiters = Vec::new();
+    for request in 1..=3 {
+        let c = Arc::clone(&client);
+        waiters.push(thread::spawn(move || {
+            if request == 1 {
+                c.ioctl(fd, request, 0, 0)
+            } else {
+                c.ioctl_via_uds(fd, request, 0, 0)
+            }
+        }));
+    }
+    let deadline = Instant::now() + Duration::from_secs(10);
+    for request in 1..=3 {
+        let entered = dir.join(&format!("ioctl_entered.{request}"));
+        while !entered.exists() {
+            assert!(Instant::now() < deadline, "ioctl {request} never entered");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+    assert!(waiters.iter().all(|w| !w.is_finished()));
+    let pid = broker.0.as_ref().unwrap().id() as libc::pid_t;
+    // SAFETY: the guard owns this unreaped child, so its PID cannot be reused.
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGSTOP) }, 0);
+    let stat_path = format!("/proc/{pid}/stat");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let stat = fs::read_to_string(&stat_path).expect("read helper broker state");
+        let (_, fields) = stat.rsplit_once(')').expect("helper broker stat comm");
+        if fields.split_ascii_whitespace().next() == Some("T") {
+            break;
+        }
+        assert!(Instant::now() < deadline, "helper broker never stopped");
+        thread::sleep(Duration::from_millis(5));
+    }
+
+    let (done, finished) = mpsc::channel();
+    let abandon = thread::spawn(move || {
+        client.abandon();
+        assert!(matches!(client.arena().alloc(64), Err(BrokerError::Closed)));
+        for waiter in waiters {
+            assert_eq!(waiter.join().unwrap(), Err(BrokerError::Closed));
+        }
+        client.abandon();
+        assert_eq!(client.close_fd(fd), Err(BrokerError::Closed));
+        let patches = [IoctlPatch::NONE; MAX_IOCTL_PATCHES];
+        assert_eq!(
+            client.ioctl_patched(fd, 4, 0, 8, patches),
+            Err(BrokerError::Closed)
+        );
+        assert_eq!(
+            Arc::into_inner(client).unwrap().detach(),
+            Err(BrokerError::Closed)
+        );
+        done.send(()).unwrap();
+    });
+    finished
+        .recv_timeout(Duration::from_secs(10))
+        .expect("still waiting after abandon");
+    abandon.join().unwrap();
 }
 
 #[test]

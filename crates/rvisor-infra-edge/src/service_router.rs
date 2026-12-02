@@ -3794,7 +3794,6 @@ mod tests {
         Ok(ResolvedService {
             service_id: service_id.into(),
             tenant_id: 10,
-            network_id: 1,
             exposure: crate::proxy_tier::ExposureMode::SharedProxy,
             matched_hostname: String::new(),
             is_custom_domain: false,
@@ -3802,7 +3801,6 @@ mod tests {
             pool: Arc::new(ServicePool::new(
                 service_id.into(),
                 10,
-                1,
                 BalancingPolicy::LeastInFlight,
                 false,
             )),

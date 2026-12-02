@@ -290,13 +290,22 @@ impl fmt::Debug for LocalDirStore {
 }
 
 impl LocalDirStore {
+    /// Return the directories that [`Self::open`] creates for blob and lock files.
+    pub fn write_dirs(root: &Path) -> [PathBuf; 3] {
+        [
+            root.join(BlobClass::Data.key_prefix()),
+            root.join(BlobClass::Index.key_prefix()),
+            root.join(LOCK_DIR),
+        ]
+    }
+
     /// Open (or initialize) a local directory blob store at `root`, creating `<root>/d`,
     /// `<root>/i`, and `<root>/locks`.
     pub fn open(root: impl AsRef<Path>) -> Result<Self, BlobError> {
         let root = root.as_ref().to_path_buf();
-        fs::create_dir_all(root.join(BlobClass::Data.key_prefix()))?;
-        fs::create_dir_all(root.join(BlobClass::Index.key_prefix()))?;
-        fs::create_dir_all(root.join(LOCK_DIR))?;
+        for dir in Self::write_dirs(&root) {
+            fs::create_dir_all(dir)?;
+        }
         Ok(Self {
             root,
             open_files: RwLock::default(),
@@ -426,6 +435,13 @@ impl LocalDirStore {
 }
 
 fn acquire_stripe_lock(path: &Path) -> Result<File, BlobError> {
+    // The store never makes a link here, and creating through one writes outside the store.
+    if fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink()) {
+        return Err(BlobError::Io(io::Error::new(
+            ErrorKind::InvalidInput,
+            format!("stripe lock {} is a symbolic link", path.display()),
+        )));
+    }
     let file = OpenOptions::new()
         .write(true)
         .create(true)

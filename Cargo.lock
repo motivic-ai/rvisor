@@ -1085,6 +1085,7 @@ dependencies = [
 name = "rvisor-image"
 version = "0.1.0"
 dependencies = [
+ "crc32c",
  "flate2",
  "rustix",
  "rustls",
@@ -1427,10 +1428,14 @@ dependencies = [
 name = "rvisor-vivid"
 version = "0.1.0"
 dependencies = [
+ "rvisor-blob",
+ "rvisor-guest",
+ "rvisor-image",
  "rvisor-kernel-core",
  "rvisor-kernel-platform",
  "rvisor-protocol",
  "rvisor-warden-control",
+ "sha2 0.11.2",
 ]
 
 [[package]]
@@ -1650,6 +1655,7 @@ dependencies = [
  "mio",
  "nix",
  "ring",
+ "rustix",
  "rvisor-kernel-net",
  "rvisor-protocol",
  "rvisor-ring",

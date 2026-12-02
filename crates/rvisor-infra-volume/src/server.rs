@@ -824,7 +824,14 @@ impl VolumeClient {
             )));
         }
         match msg {
-            VolumeMessage::HelloAck { negotiated_version } => Ok(negotiated_version),
+            VolumeMessage::HelloAck { negotiated_version }
+                if crate::proto::is_supported_volume_version(negotiated_version) =>
+            {
+                Ok(negotiated_version)
+            }
+            VolumeMessage::HelloAck { negotiated_version } => Err(VolumeError::Wire(
+                rvisor_protocol::WireError::UnsupportedVersion(negotiated_version),
+            )),
             VolumeMessage::Response(Err(err)) => Err(err.into()),
             other => Err(VolumeError::InvalidArgument(format!(
                 "unexpected handshake response: {other:?}"

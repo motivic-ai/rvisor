@@ -376,6 +376,8 @@ pub struct MachineConfig {
     pub ram_bytes: u64,
     /// Number of vCPUs (`1..=MAX_VCPUS` for the target architecture).
     pub vcpus: u8,
+    /// Optional initial RAM disk supplied at boot.
+    pub initrd: Option<Vec<u8>>,
     /// Extra kernel command-line arguments appended after the machine's own arguments.
     pub extra_cmdline: String,
     /// Configuration for the primary virtio console device (`hvc0`).
@@ -662,6 +664,7 @@ mod private {
         pub has_root_disk: bool,
         pub root_read_only: bool,
         pub mmio_devices: &'a [(u64, u32)],
+        pub initrd: Option<&'a [u8]>,
         pub extra_cmdline: &'a str,
     }
 
@@ -1159,7 +1162,7 @@ fn vcpu_loop<A: VividArch>(shared: Arc<SharedState<A>>, vcpu_idx: usize) {
     }
 }
 
-struct UnbootedMachine<A: private::VividArch> {
+pub(crate) struct UnbootedMachine<A: private::VividArch> {
     built_config: BuiltConfig,
     output_cap: usize,
     agent_channel_peer: Option<UnixStream>,
@@ -1170,6 +1173,41 @@ struct UnbootedMachine<A: private::VividArch> {
     mmio_specs: Vec<(u64, u32)>,
     has_root_disk: bool,
     root_read_only: bool,
+}
+
+impl<A: private::VividArch> UnbootedMachine<A> {
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) fn view_digest(&self) -> [u8; 32] {
+        crate::snapshot::view_digest(A::SNAPSHOT_MAGIC, A::machine_view(&self.machine))
+    }
+
+    pub(crate) fn new(config: MachineConfig) -> Result<Self, Error> {
+        if config.vcpus == 0 || config.vcpus > A::MAX_VCPUS {
+            return Err(Error::InvalidVcpuCount);
+        }
+        let regions = A::ram_regions(config.ram_bytes)?;
+        let (console_dev, console_handle) = Console::new(
+            config.console.output_capacity,
+            config.console.input_capacity,
+            config.console.input_queue_size,
+        )?;
+        let agent_channel = config
+            .agent_channel
+            .map(|ac| AgentChannel::pair(ac.input_queue_size))
+            .transpose()?;
+
+        let kvm = Kvm::open().map_err(Error::Platform)?;
+        let machine = A::build_kvm(&kvm, config.vcpus).map_err(Error::Platform)?;
+        build_unbooted(
+            config,
+            console_dev,
+            console_handle,
+            agent_channel,
+            &regions,
+            machine,
+            None,
+        )
+    }
 }
 
 fn build_unbooted<A: private::VividArch>(
@@ -1612,6 +1650,15 @@ struct ValidatedRestore<'a, A: private::VividArch> {
     vcpu_cfgs: Vec<A::VcpuConfig>,
 }
 
+impl<A: private::VividArch> ValidatedRestore<'_, A> {
+    fn build_machine(&self) -> Result<KvmMachine<A>, Error> {
+        let kvm = Kvm::open().map_err(Error::Platform)?;
+        let machine = A::build(&kvm, &self.vm_cfg, &self.vcpu_cfgs).map_err(Error::Platform)?;
+        A::prepare_restore(&machine, self.decoded.machine_view, self.decoded.isa_state)?;
+        Ok(machine)
+    }
+}
+
 fn validate_restore_inputs<'a, A: private::VividArch>(
     config: &MachineConfig,
     state: &'a [u8],
@@ -1750,7 +1797,7 @@ fn restore_into_shared<A: private::VividArch>(
     if let Some(ram) = ram {
         shared.mem.fill_all_from(ram, true)?;
     }
-    A::restore(&shared.machine, decoded.isa_state).map_err(Error::Platform)?;
+    A::restore_state(&shared.machine, decoded.isa_state).map_err(Error::Platform)?;
     lock_unpoison(&shared.serial).restore(decoded.devices.serial)?;
 
     for (dev, state) in shared.devices.iter().zip(&decoded.devices.transports) {
@@ -1868,46 +1915,21 @@ impl<A: private::VividArch> Machine<A> {
     where
         R: Read + Seek,
     {
-        if config.vcpus == 0 || config.vcpus > A::MAX_VCPUS {
-            return Err(Error::InvalidVcpuCount);
-        }
-        let regions = A::ram_regions(config.ram_bytes)?;
-        let (console_dev, console_handle) = Console::new(
-            config.console.output_capacity,
-            config.console.input_capacity,
-            config.console.input_queue_size,
-        )?;
-        let agent_channel = config
-            .agent_channel
-            .map(|ac| AgentChannel::pair(ac.input_queue_size))
-            .transpose()?;
-        let ram_bytes = config.ram_bytes;
-        let vcpus = config.vcpus;
+        let initrd = config.initrd.take();
         let extra_cmdline = core::mem::take(&mut config.extra_cmdline);
-
-        let kvm = Kvm::open().map_err(Error::Platform)?;
-        let machine = A::build_kvm(&kvm, vcpus).map_err(Error::Platform)?;
-        let unbooted = build_unbooted(
-            config,
-            console_dev,
-            console_handle,
-            agent_channel,
-            &regions,
-            machine,
-            None,
-        )?;
-
+        let unbooted = UnbootedMachine::<A>::new(config)?;
         let kernel = A::load_kernel(&unbooted.mem, kernel_image)?;
         let cmdline = A::boot(
             &unbooted.machine,
             &unbooted.mem,
             kernel,
             &BootParams {
-                ram_bytes,
-                vcpus,
+                ram_bytes: unbooted.built_config.ram_bytes,
+                vcpus: unbooted.built_config.vcpus,
                 has_root_disk: unbooted.has_root_disk,
                 root_read_only: unbooted.root_read_only,
                 mmio_devices: &unbooted.mmio_specs,
+                initrd: initrd.as_deref(),
                 extra_cmdline: &extra_cmdline,
             },
         )?;
@@ -1931,8 +1953,11 @@ impl<A: private::VividArch> Machine<A> {
     /// execution from the saved point.
     ///
     /// Refuses any configuration mismatch (reporting the differing field) before opening KVM,
-    /// allocating RAM, or reading from `ram`. `extra_cmdline` and `output_capacity` need not match
-    /// the saved machine.
+    /// allocating RAM, or reading from `ram`. `initrd`, `extra_cmdline` and `output_capacity` need
+    /// not match the saved machine. On x86-64 a state from another machine view, an ISA state of
+    /// the wrong structure and a TSC frequency KVM will not set are refused on the fresh KVM
+    /// machine, before RAM is allocated or `ram` is read; a register value KVM rejects is found
+    /// after.
     pub fn restore(
         config: MachineConfig,
         state: &[u8],
@@ -1940,9 +1965,7 @@ impl<A: private::VividArch> Machine<A> {
     ) -> Result<PreparedMachine<A>, Error> {
         let validated = validate_restore_inputs::<A>(&config, state)?;
 
-        let kvm = Kvm::open().map_err(Error::Platform)?;
-        let kvm_machine =
-            A::build(&kvm, &validated.vm_cfg, &validated.vcpu_cfgs).map_err(Error::Platform)?;
+        let kvm_machine = validated.build_machine()?;
         let unbooted = build_unbooted(
             config,
             validated.console_dev,
@@ -1960,7 +1983,9 @@ impl<A: private::VividArch> Machine<A> {
     /// Rebuilds an unbooted Vivid machine from `config`, validates `state` and `pieces` before
     /// opening KVM or reserving memory, maps each piece privately (`MAP_PRIVATE`) into a reserved
     /// guest RAM region without copying bytes, restores ISA and device state, and returns a
-    /// [`PreparedMachine`] ready to resume execution from the saved point.
+    /// [`PreparedMachine`] ready to resume execution from the saved point. On x86-64 the machine
+    /// view, the ISA state's structure and the TSC frequency are checked on the fresh KVM machine
+    /// before a piece is mapped.
     ///
     /// Image ranges not covered by any piece read as zero. Guest and monitor writes go to private
     /// pages and never modify any backing file or sibling machine restored from the same files.
@@ -1972,9 +1997,7 @@ impl<A: private::VividArch> Machine<A> {
         let validated = validate_restore_inputs::<A>(&config, state)?;
         let planned = plan_ram_pieces(&validated.regions, pieces, dirty_page_bytes())?;
 
-        let kvm = Kvm::open().map_err(Error::Platform)?;
-        let kvm_machine =
-            A::build(&kvm, &validated.vm_cfg, &validated.vcpu_cfgs).map_err(Error::Platform)?;
+        let kvm_machine = validated.build_machine()?;
         let unbooted = build_unbooted(
             config,
             validated.console_dev,
@@ -1997,7 +2020,10 @@ impl<A: private::VividArch> Machine<A> {
     /// to missing-only mode and watches `missing` via `userfaultfd` before restoring ISA and
     /// device state. When `missing` is empty no watch is created and `userfaultfd` is not needed;
     /// when `missing` is non-empty and the host refuses `userfaultfd`, returns
-    /// [`Error::Platform`]`(`[`PlatformError::Unsupported`]`)` before any guest state is restored.
+    /// [`Error::Platform`]`(`[`PlatformError::Unsupported`]`)` before the remaining ISA and device
+    /// state is applied. On x86-64 the machine view, the ISA state's structure and the TSC
+    /// frequency are checked on the fresh KVM machine, and the frequency set there, before
+    /// `prepare` is called.
     ///
     /// `handle` and its clones place anywhere only until `prepare` returns. If `prepare` fails
     /// or panics they are closed for good. Otherwise they are closed while the watches are set
@@ -2028,9 +2054,7 @@ impl<A: private::VividArch> Machine<A> {
         let page_size = dirty_page_bytes();
         let planned_missing = plan_missing_ranges(&validated.regions, missing, page_size)?;
 
-        let kvm = Kvm::open().map_err(Error::Platform)?;
-        let kvm_machine =
-            A::build(&kvm, &validated.vm_cfg, &validated.vcpu_cfgs).map_err(Error::Platform)?;
+        let kvm_machine = validated.build_machine()?;
         let unbooted = build_unbooted(
             config,
             validated.console_dev,
@@ -2245,6 +2269,7 @@ impl<A: private::VividArch> Machine<A> {
             &platform_config,
             &isa_state,
             &devices,
+            A::machine_view(&self.shared.machine),
         )
     }
 

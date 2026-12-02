@@ -4,6 +4,7 @@ use core::fmt;
 use std::io;
 
 use rvisor_kernel_core::{HostError, PlatformError};
+use rvisor_kernel_platform::kvm::machine::{MachineMismatch, MachineRestoreError};
 
 /// Error returned by guest memory, split virtqueue, virtio device, kernel loader, and boot data
 /// operations.
@@ -182,6 +183,11 @@ pub enum Error {
     Io(io::ErrorKind),
     /// Requested vCPU count was zero or above the architecture's maximum.
     InvalidVcpuCount,
+    /// Initial RAM disk did not fit in low RAM beside the kernel. One that fits can still leave
+    /// the guest kernel too little memory to boot.
+    InitrdTooLarge,
+    /// Initial RAM disk boot is unsupported on arm64.
+    InitrdUnsupported,
     /// Kernel command line exceeded the maximum permitted byte length.
     CmdlineTooLong {
         /// Byte length of the supplied command line.
@@ -322,6 +328,8 @@ pub enum Error {
     SnapshotTruncated,
     /// Saved machine state failed structural or invariant validation.
     SnapshotMalformed(&'static str),
+    /// The target cannot reproduce a saved CPU property.
+    SnapshotMachineMismatch(MachineMismatch),
     /// Stored machine configuration differed from the target machine configuration.
     SnapshotConfigMismatch {
         /// Name of the configuration field that differed.
@@ -491,6 +499,8 @@ impl fmt::Display for Error {
             Self::CmdlineTooLong { len, max } => {
                 write!(f, "kernel command line length {len} exceeds maximum {max}")
             }
+            Self::InitrdTooLarge => write!(f, "initial RAM disk does not fit in low RAM"),
+            Self::InitrdUnsupported => write!(f, "initial RAM disk is not supported on arm64 yet"),
             Self::CmdlineNotAscii => write!(f, "kernel command line must be ASCII"),
             Self::CmdlineContainsNul => write!(f, "kernel command line must not contain NUL"),
             Self::InvalidKernelRange { start, end, entry } => write!(
@@ -585,6 +595,9 @@ impl fmt::Display for Error {
             }
             Self::SnapshotTruncated => write!(f, "saved machine state is truncated"),
             Self::SnapshotMalformed(msg) => write!(f, "malformed saved machine state: {msg}"),
+            Self::SnapshotMachineMismatch(mismatch) => {
+                write!(f, "snapshot machine mismatch: {mismatch}")
+            }
             Self::SnapshotConfigMismatch { field } => {
                 write!(f, "saved machine configuration mismatch in {field}")
             }
@@ -632,6 +645,15 @@ impl std::error::Error for Error {
             Self::Platform(err) => Some(err),
             Self::Host(err) => Some(err),
             _ => None,
+        }
+    }
+}
+
+impl From<MachineRestoreError> for Error {
+    fn from(err: MachineRestoreError) -> Self {
+        match err {
+            MachineRestoreError::Platform(err) => Self::Platform(err),
+            MachineRestoreError::Mismatch(mismatch) => Self::SnapshotMachineMismatch(mismatch),
         }
     }
 }

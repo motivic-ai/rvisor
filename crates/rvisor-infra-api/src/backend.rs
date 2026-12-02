@@ -173,6 +173,55 @@ fn is_retryable_stale_rpc(err: &RpcError) -> bool {
     )
 }
 
+pub(crate) type JobAndWorkers = (JobQueryStatus, Vec<WorkerSummary>);
+
+pub(crate) fn check_shard(serving: ShardId, expected: ShardId) -> io::Result<()> {
+    if serving == expected {
+        return Ok(());
+    }
+    Err(io::Error::new(
+        ErrorKind::InvalidData,
+        format!("log serves shard {serving}, not shard {expected}"),
+    ))
+}
+
+pub(crate) fn read_workers_for_shard(
+    c: &mut LogClient,
+    shard_id: ShardId,
+) -> Result<Vec<WorkerSummary>, RpcError> {
+    check_shard(c.ping()?.0, shard_id)?;
+    c.list_workers()
+}
+
+/// Both reads on one connection, once the log on it is known to serve the job's shard: a log
+/// answers "not found" for another shard's job, and a second connection may reach another log.
+/// The workers are listed only for a placed job.
+pub(crate) fn read_job_and_workers(
+    c: &mut LogClient,
+    job_id: JobId,
+) -> Result<JobAndWorkers, RpcError> {
+    check_shard(c.ping()?.0, job_id.shard)?;
+    let status = c.query_job(job_id)?;
+    let workers = match status.placement {
+        Some(_) => c.list_workers()?,
+        None => Vec::new(),
+    };
+    Ok((status, workers))
+}
+
+pub(crate) fn embedded_job_and_workers(
+    log: &SharedShardLog,
+    job_id: JobId,
+) -> Result<JobAndWorkers, BackendError> {
+    check_shard(log.ping().0, job_id.shard).map_err(|e| BackendError::new(e.to_string()))?;
+    let status = log.query_job(job_id);
+    let workers = match status.placement {
+        Some(_) => log.list_workers(),
+        None => Vec::new(),
+    };
+    Ok((status, workers))
+}
+
 /// Internal unified interface over single-shard and multi-shard request logs.
 pub(crate) struct LogBackend {
     inner: LogBackendInner,
@@ -314,16 +363,19 @@ impl LogBackend {
         &self,
         job_id: JobId,
         manifest: Digest,
+        capture_incarnation: u64,
     ) -> Result<Result<(), String>, BackendError> {
         self.slow
             .time("record_manifest_owner", || match &self.inner {
                 LogBackendInner::Remote(pool) => {
-                    pool.execute(|c| c.record_manifest_owner(job_id, manifest))
+                    pool.execute(|c| c.record_manifest_owner(job_id, manifest, capture_incarnation))
                 }
                 LogBackendInner::Embedded(shared) => Ok(shared
-                    .record_manifest_owner(job_id, manifest)
+                    .record_manifest_owner(job_id, manifest, capture_incarnation)
                     .map_err(|e| e.to_string())),
-                LogBackendInner::Multi(ms) => ms.record_manifest_owner(job_id, manifest),
+                LogBackendInner::Multi(ms) => {
+                    ms.record_manifest_owner(job_id, manifest, capture_incarnation)
+                }
             })
     }
 
@@ -425,6 +477,15 @@ impl LogBackend {
         }
     }
 
+    /// The job and its shard's workers, read from one log that serves the job's shard.
+    pub(crate) fn job_and_workers(&self, job_id: JobId) -> Result<JobAndWorkers, BackendError> {
+        match &self.inner {
+            LogBackendInner::Remote(pool) => pool.execute(|c| read_job_and_workers(c, job_id)),
+            LogBackendInner::Embedded(shared) => embedded_job_and_workers(shared, job_id),
+            LogBackendInner::Multi(ms) => ms.job_and_workers(job_id),
+        }
+    }
+
     pub(crate) fn list_jobs_for_shard(
         &self,
         shard_id: ShardId,
@@ -449,8 +510,12 @@ impl LogBackend {
         shard_id: ShardId,
     ) -> Result<Vec<WorkerSummary>, BackendError> {
         match &self.inner {
-            LogBackendInner::Remote(pool) => pool.execute(LogClient::list_workers),
-            LogBackendInner::Embedded(shared) => Ok(shared.list_workers()),
+            LogBackendInner::Remote(pool) => pool.execute(|c| read_workers_for_shard(c, shard_id)),
+            LogBackendInner::Embedded(shared) => {
+                check_shard(shared.ping().0, shard_id)
+                    .map_err(|e| BackendError::new(e.to_string()))?;
+                Ok(shared.list_workers())
+            }
             LogBackendInner::Multi(ms) => ms.list_workers_for_shard(shard_id),
         }
     }
@@ -489,6 +554,19 @@ fn is_ready_wait_terminal(st: &JobReadyStatus) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn embedded_worker_listing_rejects_another_shard() {
+        let log = SharedShardLog::new(rvisor_infra_log::ShardLog::in_memory(3, LeaderTerm(1)));
+        for config in [
+            ApiBackend::EmbeddedLog(log.clone()),
+            ApiBackend::EmbeddedMultiShard(vec![(2, log.clone())]),
+        ] {
+            let backend = LogBackend::from_config(config, Duration::from_secs(1)).unwrap();
+            let err = backend.list_workers_for_shard(2).unwrap_err();
+            assert_eq!(err.message, "log serves shard 3, not shard 2");
+        }
+    }
 
     /// Each write the backend wraps reaches the timer under its own name. The timer here reports
     /// every call that takes any time at all, and a call is repeated until its line shows.
@@ -547,6 +625,7 @@ mod tests {
                     environment_id: 0,
                     mesh_ids: [0; 4],
                     attribution_id: [0; 16],
+                    origin_request_id: [0; 16],
                 };
                 let _ = backend.append_create_to_shard(0, request, 1);
             }),
@@ -566,7 +645,7 @@ mod tests {
                 let _ = backend.append_exit(record);
             }),
             ("record_manifest_owner", &|| {
-                let _ = backend.record_manifest_owner(job_id, [7; 32]);
+                let _ = backend.record_manifest_owner(job_id, [7; 32], 1);
             }),
             ("remove_manifest_owner", &|| {
                 let _ = backend.remove_manifest_owner(1, [7; 32]);

@@ -11,9 +11,17 @@ readme.workspace = true
 rvisor-kernel-core = { workspace = true }
 rvisor-kernel-platform = { workspace = true }
 
+[target.'cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))'.dependencies]
+sha2 = { workspace = true }
+
 [target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dependencies]
 rvisor-protocol = { workspace = true }
 rvisor-warden-control = { workspace = true }
+
+[target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dev-dependencies]
+rvisor-blob = { workspace = true }
+rvisor-guest = { workspace = true }
+rvisor-image = { workspace = true }
 
 [lints]
 workspace = true
