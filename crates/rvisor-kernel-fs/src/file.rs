@@ -8,8 +8,10 @@
 //! **single** `AtomicU64` (`pin_word`) inside `CachePadded<FileDescHot>`:
 //! - Bits `0..31`: `external_pins` (FD table entries + active syscall/blocker pins,
 //!   including tasks blocked in `recvmsg` — Hazard O:D11.4).
-//! - Bit `31`: `FILE_DESC_DEAD` (set atomically when all three counts reach 0 or when
-//!   the `SCM_RIGHTS` collector confirms an unreachable cycle with `external_pins == 0`).
+//! - Bit `31`: `FILE_DESC_DEAD` (set atomically by the drop that leaves no external pin and
+//!   nothing in flight, with or without poll pins held, or when the `SCM_RIGHTS` collector
+//!   confirms an unreachable cycle with `external_pins == 0`). With a poll pin held the
+//!   last poll unpin releases; no poll pin is taken once the bit is set.
 //! - Bits `32..52`: `inflight_count` (references queued inside `AF_UNIX` `SCM_RIGHTS`
 //!   receive queues or accept queues).
 //! - Bits `52..64`: `poll_pins` (momentary pins of an `epoll` readiness check, taken through
