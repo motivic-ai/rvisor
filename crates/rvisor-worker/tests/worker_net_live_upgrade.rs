@@ -28,7 +28,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use rvisor_kernel_net::abi::{AF_INET6, Errno};
-use rvisor_kernel_net::addr::SandboxId;
+use rvisor_kernel_net::addr::JobId as NetJobId;
 use rvisor_kernel_net::stack::NetStack;
 use rvisor_kernel_net::tcp::{SocketAddr as NetSocketAddr, TcpSocketId, TcpState};
 use rvisor_kernel_net::wire::{CapturedFrame, NicFrameMeta as NetNicMeta, VecTxSink};
@@ -187,7 +187,7 @@ fn attach_live_sandbox(
     .expect("WorkerNet::attach");
     let handle = accept_thread.join().expect("join warden accept thread");
 
-    let stack = Arc::new(NetStack::new_default(SandboxId::new(
+    let stack = Arc::new(NetStack::new_default(NetJobId::new(
         job_id.shard,
         job_id.sequence,
     )));

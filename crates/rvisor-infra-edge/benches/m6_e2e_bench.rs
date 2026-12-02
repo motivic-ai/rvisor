@@ -25,8 +25,7 @@ use rvisor_infra_edge::router::{
 use rvisor_infra_edge::tunnel::decode_intra_region_frame;
 use rvisor_kernel_net::abi::{AF_INET, AF_INET6, IPPROTO_TCP, SandboxEpoch};
 use rvisor_kernel_net::addr::{
-    DEFAULT_CONTROL_PREFIX, DEFAULT_PRIVATE_PREFIX, JobId as NetJobId, SandboxId,
-    SandboxNetworkIdentity,
+    DEFAULT_CONTROL_PREFIX, DEFAULT_PRIVATE_PREFIX, JobId as NetJobId, SandboxNetworkIdentity,
 };
 use rvisor_kernel_net::nat::EgressPortBlock;
 use rvisor_kernel_net::stack::NetStack;
@@ -560,7 +559,7 @@ fn bench_nat_switch_edge_rtt_sync(warmup: usize, rounds: usize) {
 
     // Real external peer NetStack
     let peer_ident = SandboxNetworkIdentity::new(
-        SandboxId::new(99, 1),
+        NetJobId::new(99, 1),
         DEFAULT_PRIVATE_PREFIX,
         DEFAULT_CONTROL_PREFIX,
         peer_ip,
@@ -803,7 +802,7 @@ fn bench_nat_switch_edge_rtt_live_udp(warmup: usize, rounds: usize) {
 
     let peer_stack = NetStack::new(
         SandboxNetworkIdentity::new(
-            SandboxId::new(99, 2),
+            NetJobId::new(99, 2),
             DEFAULT_PRIVATE_PREFIX,
             DEFAULT_CONTROL_PREFIX,
             peer_ip,
@@ -936,7 +935,7 @@ fn bench_live_migration_cutover(
 ) {
     let tcp_cfg = TcpConfig::default();
     let stack = NetStack::new(
-        SandboxNetworkIdentity::new_default(SandboxId::new(1, 301)),
+        SandboxNetworkIdentity::new_default(NetJobId::new(1, 301)),
         4,
         tcp_cfg,
     );
