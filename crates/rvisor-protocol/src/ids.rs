@@ -58,12 +58,6 @@ pub struct WorkerIdText {
 }
 
 impl WorkerIdText {
-    /// Fixed byte length of the formatted worker id (`20`).
-    pub const LEN: usize = WORKER_ID_TEXT_LEN;
-
-    /// Required prefix of the formatted worker id (`"worker-"`).
-    pub const PREFIX: &str = WORKER_ID_TEXT_PREFIX;
-
     /// Return the formatted worker id as a string slice.
     pub const fn as_str(&self) -> &str {
         match core::str::from_utf8(&self.bytes) {
@@ -155,7 +149,8 @@ pub const fn parse_worker_id(s: &str) -> Result<WorkerId, IdTextError> {
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum IdTextError {
     /// Input began with the prefix of another known id kind (for example
-    /// `"worker-"` where a `"job-"` id was expected).
+    /// `"worker-"` where a `"job-"` id was expected); formats as
+    /// `"expected a job id (job-...), got a worker id"` (or its mirror).
     WrongKind {
         expected: &'static str,
         found: &'static str,
@@ -177,7 +172,7 @@ impl core::fmt::Display for IdTextError {
             Self::WrongKind { expected, found } => {
                 write!(
                     f,
-                    "expected a {expected} id ({expected}-\u{2026}), got a {found} id"
+                    "expected a {expected} id ({expected}-...), got a {found} id"
                 )
             }
             Self::MissingPrefix { expected } => {
