@@ -4,6 +4,9 @@
 //! - In-memory append ops/sec (creates, full lifecycles, idempotent dedup hits)
 //! - Buffered WAL append ops/sec
 //! - Group-committed fsync WAL ops/sec across batch sizes (1, 16, 64, 256, 1024, 4096)
+//! - `SharedShardLog` concurrent group-commit (`SyncMode::Always` on real files):
+//!   concurrent creates, full lifecycles, concurrent reader latency during writes,
+//!   and batched `append_placements` vs per-record `append_placement` loops
 //! - O(1) placement lookup latency (comparing `FastBuildHasher` compact map vs `RandomState`
 //!   and fat entry map across 1k, 10k, 100k live jobs)
 //! - Control-plane RPC frame encode/decode latency
@@ -14,13 +17,15 @@ use std::collections::HashMap;
 use std::collections::hash_map::RandomState;
 use std::fs;
 use std::hint::black_box;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Instant;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Barrier};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use rvisor_infra_log::rpc::ControlMessage;
 use rvisor_infra_log::{
-    CreateOutcome, FastBuildHasher, JobEntry, ShardLog, ShardLogConfig, SyncMode,
+    CreateOutcome, FastBuildHasher, JobEntry, ShardLog, ShardLogConfig, SharedShardLog, SyncMode,
 };
 use rvisor_protocol::{
     AffinityHint, Attempt, BlobClass, BlobTag, CreateFlags, CreateMode, ExitReason, ExitRecord,
@@ -345,10 +350,561 @@ fn bench_rpc() {
     );
 }
 
+fn unescape_mountinfo_field(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 3 < bytes.len() {
+            let d0 = bytes[i + 1];
+            let d1 = bytes[i + 2];
+            let d2 = bytes[i + 3];
+            if (b'0'..=b'7').contains(&d0)
+                && (b'0'..=b'7').contains(&d1)
+                && (b'0'..=b'7').contains(&d2)
+            {
+                let val = ((d0 - b'0') << 6) | ((d1 - b'0') << 3) | (d2 - b'0');
+                out.push(val as char);
+                i += 4;
+                continue;
+            }
+        }
+        let ch = s[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn detect_tempdir_filesystem(path: &Path) -> Option<String> {
+    let canonical = fs::canonicalize(path).ok()?;
+    let target = canonical.to_str()?;
+    let mountinfo = fs::read_to_string("/proc/self/mountinfo").ok()?;
+    let mut best: Option<(usize, String)> = None;
+    for line in mountinfo.lines() {
+        let Some((left, right)) = line.split_once(" - ") else {
+            continue;
+        };
+        let Some(mount_point_raw) = left.split_whitespace().nth(4) else {
+            continue;
+        };
+        let mount_point = unescape_mountinfo_field(mount_point_raw);
+        let matches = if mount_point == "/" {
+            target.starts_with('/')
+        } else {
+            target == mount_point
+                || (target.starts_with(&mount_point)
+                    && target.as_bytes().get(mount_point.len()) == Some(&b'/'))
+        };
+        if !matches {
+            continue;
+        }
+        let Some(fs_type) = right.split_whitespace().next() else {
+            continue;
+        };
+        let len = mount_point.len();
+        if best.as_ref().is_none_or(|(best_len, _)| len >= *best_len) {
+            best = Some((len, fs_type.to_string()));
+        }
+    }
+    best.map(|(_, fs_type)| fs_type)
+}
+
+fn percentiles_us(samples_ns: &mut [u64]) -> (f64, f64) {
+    if samples_ns.is_empty() {
+        return (0.0, 0.0);
+    }
+    samples_ns.sort_unstable();
+    let n = samples_ns.len();
+    let pct = |p: f64| -> f64 {
+        let idx = ((n as f64 - 1.0) * p).round() as usize;
+        samples_ns[idx.min(n - 1)] as f64 / 1_000.0
+    };
+    (pct(0.50), pct(0.99))
+}
+
+fn open_shared_always(dir: &Path, term: LeaderTerm) -> SharedShardLog {
+    let mut cfg = ShardLogConfig::persistent(dir, 0, term);
+    cfg.sync_mode = SyncMode::Always;
+    SharedShardLog::new(ShardLog::open_with_config(cfg).expect("open shared shard log"))
+}
+
+fn seed_jobs(dir: &Path, term: LeaderTerm, count: u64, place: bool) -> Vec<JobId> {
+    let mut cfg = ShardLogConfig::persistent(dir, 0, term);
+    cfg.sync_mode = SyncMode::Buffered;
+    let mut log = ShardLog::open_with_config(cfg).expect("open seed shard log");
+    let mut job_ids = Vec::with_capacity(count as usize);
+    for i in 0..count {
+        let jid = log
+            .append_create(term, make_create(i), 1_000)
+            .expect("seed create")
+            .job_id;
+        if place {
+            log.append_placement(
+                term,
+                PlacementRecord::assigned(jid, (i & 63) + 1, Attempt(1), PlacementEpoch(1), 1, i),
+            )
+            .expect("seed placement");
+        }
+        job_ids.push(jid);
+    }
+    log.sync().expect("sync seed log");
+    drop(log);
+    job_ids
+}
+
+fn print_shared_row(
+    label: &str,
+    ops_sec: f64,
+    syncs: u64,
+    rec_per_sync: Option<f64>,
+    p50_us: f64,
+    p99_us: f64,
+    note: &str,
+) {
+    match rec_per_sync {
+        Some(v) => println!(
+            "{label:<32} {:>10.0} {:>8} {:>8.2} {:>11.2} {:>11.2}  {note}",
+            ops_sec, syncs, v, p50_us, p99_us,
+        ),
+        None => println!(
+            "{label:<32} {:>10.0} {:>8}        - {:>11.2} {:>11.2}  {note}",
+            ops_sec, syncs, p50_us, p99_us,
+        ),
+    }
+}
+
+fn bench_shared_creates(term: LeaderTerm, writers: usize, ops_per_thread: u64) {
+    let tmp = TempDir::new("rvisor-bench-shared-create");
+    let shared = open_shared_always(&tmp.0, term);
+    let syncs_before = shared.wal_sync_count();
+    let barrier = Arc::new(Barrier::new(writers + 1));
+    let mut handles = Vec::with_capacity(writers);
+
+    for tid in 0..writers {
+        let log = shared.clone();
+        let b = Arc::clone(&barrier);
+        handles.push(thread::spawn(move || {
+            let mut lats = Vec::with_capacity(ops_per_thread as usize);
+            b.wait();
+            for i in 0..ops_per_thread {
+                let key = ((tid as u64) << 32) | i;
+                let t = Instant::now();
+                let out = log
+                    .append_create(Some(term), make_create(key), 1_000)
+                    .expect("shared append_create");
+                lats.push(t.elapsed().as_nanos() as u64);
+                assert!(!out.deduplicated);
+                black_box(out);
+            }
+            lats
+        }));
+    }
+
+    barrier.wait();
+    let t0 = Instant::now();
+    let mut all_lats = Vec::with_capacity(writers * ops_per_thread as usize);
+    for h in handles {
+        all_lats.extend(h.join().expect("create writer join"));
+    }
+    let dt = t0.elapsed();
+    let syncs = shared.wal_sync_count().saturating_sub(syncs_before);
+    let total_ops = (writers as u64) * ops_per_thread;
+    let (p50, p99) = percentiles_us(&mut all_lats);
+    let label = format!("shared create (W={writers:>2})");
+    let note = format!("N={total_ops}");
+    print_shared_row(
+        &label,
+        total_ops as f64 / dt.as_secs_f64(),
+        syncs,
+        Some(total_ops as f64 / syncs.max(1) as f64),
+        p50,
+        p99,
+        &note,
+    );
+}
+
+fn bench_shared_lifecycle(term: LeaderTerm, writers: usize, jobs_per_thread: u64) {
+    let tmp = TempDir::new("rvisor-bench-shared-lifecycle");
+    let shared = open_shared_always(&tmp.0, term);
+    let syncs_before = shared.wal_sync_count();
+    let barrier = Arc::new(Barrier::new(writers + 1));
+    let mut handles = Vec::with_capacity(writers);
+
+    for tid in 0..writers {
+        let log = shared.clone();
+        let b = Arc::clone(&barrier);
+        handles.push(thread::spawn(move || {
+            let mut lats = Vec::with_capacity((jobs_per_thread * 3) as usize);
+            let worker_id = (tid as u64) + 1;
+            b.wait();
+            for j in 0..jobs_per_thread {
+                let key = ((tid as u64) << 32) | j;
+                let t = Instant::now();
+                let out = log
+                    .append_create(Some(term), make_create(key), 1_000)
+                    .expect("lifecycle append_create");
+                lats.push(t.elapsed().as_nanos() as u64);
+                let jid = out.job_id;
+
+                let t = Instant::now();
+                let pout = log
+                    .append_placement(
+                        term,
+                        PlacementRecord::assigned(
+                            jid,
+                            worker_id,
+                            Attempt(1),
+                            PlacementEpoch(1),
+                            1,
+                            j,
+                        ),
+                    )
+                    .expect("lifecycle append_placement");
+                lats.push(t.elapsed().as_nanos() as u64);
+                black_box(pout);
+
+                let t = Instant::now();
+                let eout = log
+                    .append_exit(
+                        term,
+                        ExitRecord {
+                            record_version: RECORD_VERSION,
+                            job_id: jid,
+                            reason: ExitReason::Exited,
+                            worker_id,
+                            epoch: PlacementEpoch(1),
+                            attempt: Attempt(1),
+                            exit_code: 0,
+                            exited_at_unix_ms: 2_000,
+                        },
+                    )
+                    .expect("lifecycle append_exit");
+                lats.push(t.elapsed().as_nanos() as u64);
+                black_box(eout);
+            }
+            lats
+        }));
+    }
+
+    barrier.wait();
+    let t0 = Instant::now();
+    let mut all_lats = Vec::with_capacity(writers * (jobs_per_thread * 3) as usize);
+    for h in handles {
+        all_lats.extend(h.join().expect("lifecycle writer join"));
+    }
+    let dt = t0.elapsed();
+    let syncs = shared.wal_sync_count().saturating_sub(syncs_before);
+    let total_jobs = (writers as u64) * jobs_per_thread;
+    let total_records = total_jobs * 3;
+    let (p50, p99) = percentiles_us(&mut all_lats);
+    let label = format!("shared lifecycle 3x (W={writers:>2})");
+    let note = format!("N={total_records} ({total_jobs} jobs)");
+    print_shared_row(
+        &label,
+        total_records as f64 / dt.as_secs_f64(),
+        syncs,
+        Some(total_records as f64 / syncs.max(1) as f64),
+        p50,
+        p99,
+        &note,
+    );
+}
+
+fn bench_shared_readers(term: LeaderTerm) {
+    const SEED_JOBS: u64 = 1_000;
+    const READER_WINDOW: Duration = Duration::from_millis(500);
+    const BG_WRITERS: usize = 16;
+
+    let tmp = TempDir::new("rvisor-bench-shared-readers");
+    let seed_ids = seed_jobs(&tmp.0, term, SEED_JOBS, true);
+    let shared = open_shared_always(&tmp.0, term);
+
+    // 1. Baseline: 1 reader thread, 0 writers.
+    {
+        let mut lats = Vec::with_capacity(500_000);
+        let t0 = Instant::now();
+        let deadline = t0 + READER_WINDOW;
+        let mut idx = 0usize;
+        let mut found = 0u64;
+        loop {
+            let t = Instant::now();
+            if t >= deadline {
+                break;
+            }
+            let st = shared.query_job(seed_ids[idx]);
+            lats.push(t.elapsed().as_nanos() as u64);
+            found += u64::from(st.found);
+            black_box(st);
+            idx += 1;
+            if idx == seed_ids.len() {
+                idx = 0;
+            }
+        }
+        let dt = t0.elapsed();
+        let total = lats.len() as u64;
+        assert_eq!(found, total);
+        let (p50, p99) = percentiles_us(&mut lats);
+        let note = format!("N={total}");
+        print_shared_row(
+            "shared query_job (baseline)",
+            total as f64 / dt.as_secs_f64(),
+            0,
+            None,
+            p50,
+            p99,
+            &note,
+        );
+    }
+
+    // 2. Concurrent: 1 reader thread while W=16 writers continuously append_create.
+    {
+        let stop = Arc::new(AtomicBool::new(false));
+        let measuring = Arc::new(AtomicBool::new(false));
+        let writer_ops = Arc::new(AtomicU64::new(0));
+        let barrier = Arc::new(Barrier::new(BG_WRITERS + 1));
+        let mut handles = Vec::with_capacity(BG_WRITERS);
+
+        for tid in 0..BG_WRITERS {
+            let log = shared.clone();
+            let stop_flag = Arc::clone(&stop);
+            let meas_flag = Arc::clone(&measuring);
+            let wr_ops = Arc::clone(&writer_ops);
+            let b = Arc::clone(&barrier);
+            handles.push(thread::spawn(move || {
+                b.wait();
+                let mut iter = 0u64;
+                while !stop_flag.load(Ordering::Acquire) {
+                    let key = ((tid as u64 + 1) << 32) | iter;
+                    iter += 1;
+                    let out = log
+                        .append_create(Some(term), make_create(key), 1_000)
+                        .expect("bg writer append_create");
+                    black_box(out);
+                    if meas_flag.load(Ordering::Relaxed) {
+                        wr_ops.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            }));
+        }
+
+        let syncs_init = shared.wal_sync_count();
+        barrier.wait();
+        // Wait until background writers have completed several WAL syncs.
+        while shared.wal_sync_count() < syncs_init + 4 {
+            thread::yield_now();
+        }
+
+        let syncs_before = shared.wal_sync_count();
+        measuring.store(true, Ordering::Release);
+        let mut lats = Vec::with_capacity(500_000);
+        let t0 = Instant::now();
+        let deadline = t0 + READER_WINDOW;
+        let mut idx = 0usize;
+        let mut found = 0u64;
+        loop {
+            let t = Instant::now();
+            if t >= deadline {
+                break;
+            }
+            let st = shared.query_job(seed_ids[idx]);
+            lats.push(t.elapsed().as_nanos() as u64);
+            found += u64::from(st.found);
+            black_box(st);
+            idx += 1;
+            if idx == seed_ids.len() {
+                idx = 0;
+            }
+        }
+        let dt = t0.elapsed();
+        measuring.store(false, Ordering::Release);
+        let syncs_after = shared.wal_sync_count();
+
+        stop.store(true, Ordering::Release);
+        for h in handles {
+            h.join().expect("bg writer join");
+        }
+
+        let total = lats.len() as u64;
+        assert_eq!(found, total);
+        let window_syncs = syncs_after.saturating_sub(syncs_before);
+        let window_writes = writer_ops.load(Ordering::Relaxed);
+        let (p50, p99) = percentiles_us(&mut lats);
+        let note = format!("N={total} (wr={window_writes})");
+        print_shared_row(
+            "shared query_job (W=16 wr)",
+            total as f64 / dt.as_secs_f64(),
+            window_syncs,
+            Some(window_writes as f64 / window_syncs.max(1) as f64),
+            p50,
+            p99,
+            &note,
+        );
+    }
+}
+
+fn bench_shared_batched_placements(term: LeaderTerm) {
+    let configs: &[(usize, usize)] = &[(1, 128), (16, 16), (64, 8)];
+
+    for &(batch_size, batches) in configs {
+        let total_records = (batch_size * batches) as u64;
+
+        // Batched: append_placements of `batch_size` records per call.
+        {
+            let tmp = TempDir::new("rvisor-bench-shared-place-batch");
+            let job_ids = seed_jobs(&tmp.0, term, total_records, false);
+            let shared = open_shared_always(&tmp.0, term);
+            let syncs_before = shared.wal_sync_count();
+
+            let chunks: Vec<Vec<(LeaderTerm, PlacementRecord)>> = job_ids
+                .chunks(batch_size)
+                .enumerate()
+                .map(|(chunk_idx, chunk)| {
+                    chunk
+                        .iter()
+                        .enumerate()
+                        .map(|(i, &jid)| {
+                            let seq = (chunk_idx * batch_size + i) as u64;
+                            (
+                                term,
+                                PlacementRecord::assigned(
+                                    jid,
+                                    (seq & 63) + 1,
+                                    Attempt(1),
+                                    PlacementEpoch(1),
+                                    1,
+                                    seq,
+                                ),
+                            )
+                        })
+                        .collect()
+                })
+                .collect();
+
+            let mut lats = Vec::with_capacity(batches);
+            let t0 = Instant::now();
+            for chunk in chunks {
+                let t = Instant::now();
+                let outs = shared.append_placements(chunk);
+                lats.push(t.elapsed().as_nanos() as u64);
+                for out in outs {
+                    black_box(out.expect("append_placements"));
+                }
+            }
+            let dt = t0.elapsed();
+            let syncs = shared.wal_sync_count().saturating_sub(syncs_before);
+            let (p50, p99) = percentiles_us(&mut lats);
+            let label = format!("shared append_placements (B={batch_size:>2})");
+            let note = format!("N={total_records} ({batches}x{batch_size})");
+            print_shared_row(
+                &label,
+                total_records as f64 / dt.as_secs_f64(),
+                syncs,
+                Some(total_records as f64 / syncs.max(1) as f64),
+                p50,
+                p99,
+                &note,
+            );
+        }
+
+        // Loop: append_placement one record at a time for the same records.
+        {
+            let tmp = TempDir::new("rvisor-bench-shared-place-loop");
+            let job_ids = seed_jobs(&tmp.0, term, total_records, false);
+            let shared = open_shared_always(&tmp.0, term);
+            let syncs_before = shared.wal_sync_count();
+
+            let chunks: Vec<Vec<(LeaderTerm, PlacementRecord)>> = job_ids
+                .chunks(batch_size)
+                .enumerate()
+                .map(|(chunk_idx, chunk)| {
+                    chunk
+                        .iter()
+                        .enumerate()
+                        .map(|(i, &jid)| {
+                            let seq = (chunk_idx * batch_size + i) as u64;
+                            (
+                                term,
+                                PlacementRecord::assigned(
+                                    jid,
+                                    (seq & 63) + 1,
+                                    Attempt(1),
+                                    PlacementEpoch(1),
+                                    1,
+                                    seq,
+                                ),
+                            )
+                        })
+                        .collect()
+                })
+                .collect();
+
+            let mut lats = Vec::with_capacity(batches);
+            let t0 = Instant::now();
+            for chunk in chunks {
+                let t = Instant::now();
+                for (lt, rec) in chunk {
+                    let out = shared.append_placement(lt, rec).expect("append_placement");
+                    black_box(out);
+                }
+                lats.push(t.elapsed().as_nanos() as u64);
+            }
+            let dt = t0.elapsed();
+            let syncs = shared.wal_sync_count().saturating_sub(syncs_before);
+            let (p50, p99) = percentiles_us(&mut lats);
+            let label = format!("shared append_placement  (B={batch_size:>2})");
+            let note = format!("N={total_records} ({batches}x{batch_size})");
+            print_shared_row(
+                &label,
+                total_records as f64 / dt.as_secs_f64(),
+                syncs,
+                Some(total_records as f64 / syncs.max(1) as f64),
+                p50,
+                p99,
+                &note,
+            );
+        }
+    }
+}
+
+fn bench_shared_group_commit() {
+    let term = LeaderTerm(1);
+    let probe = TempDir::new("rvisor-bench-shared-fs");
+    let fs_desc =
+        detect_tempdir_filesystem(&probe.0).unwrap_or_else(|| "not determined".to_string());
+    drop(probe);
+
+    println!("--- SharedShardLog group-commit (SyncMode::Always, file-backed WAL) ---");
+    println!("tempdir filesystem: {fs_desc}");
+    println!(
+        "note: lifecycle counts 3 durable records/job as 3 ops (jobs/s = ops/s / 3); \
+         placement rows report per-batch latency for B records; \
+         reader rows run 1 thread over 1000 seeded jobs (syncs/rec/sync reflect background writers)"
+    );
+    println!(
+        "{:<32} {:>10} {:>8} {:>8} {:>11} {:>11}  notes",
+        "benchmark", "ops/s", "syncs", "rec/sync", "p50 us", "p99 us"
+    );
+
+    const CREATE_OPS_PER_THREAD: u64 = 200;
+    for &w in &[1usize, 4, 16, 64] {
+        bench_shared_creates(term, w, CREATE_OPS_PER_THREAD);
+    }
+
+    const LIFECYCLE_JOBS_PER_THREAD: u64 = 64;
+    for &w in &[1usize, 4, 16, 64] {
+        bench_shared_lifecycle(term, w, LIFECYCLE_JOBS_PER_THREAD);
+    }
+
+    bench_shared_readers(term);
+    bench_shared_batched_placements(term);
+}
+
 fn main() {
     println!("=== rvisor-infra-log release benchmarks ===");
     bench_in_memory();
     bench_wal_buffered_and_group_commit();
     bench_placement_lookups();
     bench_rpc();
+    bench_shared_group_commit();
 }
