@@ -1890,10 +1890,11 @@ impl<A: private::VividArch> Machine<A> {
     /// Hands `sink` what has to be kept of the `index`th mapped device's memory, as
     /// `(offset, bytes)` in ascending order and whole host pages: every page that belongs to
     /// this machine alone. Those are the pages the guest, a device or the monitor wrote, the
-    /// pages a resolver supplied by a copy, and a page whose first touch the machine had to
-    /// wait for, which the host hands over as the machine's own even when a resolver mapped a
-    /// file there. A page that is still a file's, or was never touched, is left out, and the
-    /// device's file or resolver supplies it again.
+    /// pages a resolver supplied by a copy, and, on an x86-64 host, a page whose first touch
+    /// the machine had to wait for: KVM brings such a page in writable there, so it is the
+    /// machine's own even when a resolver mapped a file and the guest only read. A page that
+    /// is still a file's, or was never touched, is left out, and the device's file or
+    /// resolver supplies it again.
     ///
     /// A restore takes mapped devices of the same lengths in [`ExtraDevices::mapped`] whose
     /// memory reads as it did here: what the device's file or resolver gave, with these pages

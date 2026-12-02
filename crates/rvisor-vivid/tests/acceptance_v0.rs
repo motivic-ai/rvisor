@@ -6528,8 +6528,8 @@ mod x86_64_machine_tests {
         refused(vec![image_file(), image_file()], "extra.mapped.len");
 
         // Each mapped device's saved transport is checked against the device it is restored
-        // into, before any RAM is read: with the root disk's record in its place, the first
-        // mapped device is handed the state of a block device.
+        // into, before any RAM is read: with the root disk's record in its place, each mapped
+        // device in turn is handed the state of a block device.
         let mut pos = snapshot_section_bounds(&state)[3].0 + 7 + 4;
         let mut records = Vec::new();
         for _ in 0..4 {
@@ -6537,20 +6537,22 @@ mod x86_64_machine_tests {
             records.push(pos + 4..pos + 4 + len);
             pos += 4 + len;
         }
-        assert_eq!(records[1].len(), records[2].len());
-        let mut replaced = state.clone();
-        replaced.copy_within(records[1].clone(), records[2].start);
-        let cfg = mapped_machine_cfg(
-            open_disk(&root_path, true),
-            vec![image_file(), small_file()],
-        );
-        let mut reader = CountingReader::new(&ram);
-        match X86_64Machine::restore(cfg, &replaced, &mut reader) {
-            Err(Error::SnapshotMalformed(_)) => {}
-            Err(err) => panic!("replaced mapped transport: unexpected error {err:?}"),
-            Ok(_) => panic!("restore with a block device's state for a mapped device was accepted"),
+        for mapped_record in &records[2..] {
+            assert_eq!(records[1].len(), mapped_record.len());
+            let mut replaced = state.clone();
+            replaced.copy_within(records[1].clone(), mapped_record.start);
+            let cfg = mapped_machine_cfg(
+                open_disk(&root_path, true),
+                vec![image_file(), small_file()],
+            );
+            let mut reader = CountingReader::new(&ram);
+            match X86_64Machine::restore(cfg, &replaced, &mut reader) {
+                Err(Error::SnapshotMalformed(_)) => {}
+                Err(err) => panic!("replaced mapped transport: unexpected error {err:?}"),
+                Ok(_) => panic!("a block device's state for a mapped device was accepted"),
+            }
+            assert_eq!(reader.bytes_read, 0);
         }
-        assert_eq!(reader.bytes_read, 0);
 
         // The restored machine's mapped memory starts empty. Each resolver supplies what its
         // file holds with the saved pages over it.
