@@ -20,7 +20,7 @@ use rvisor_protocol::{
 };
 
 const JOURNAL_MAGIC: [u8; 4] = *b"RVWJ";
-const JOURNAL_VERSION: u16 = 4;
+const JOURNAL_VERSION: u16 = 5;
 const JOURNAL_FILENAME: &str = "worker-journal.bin";
 
 /// Terminal outcome of a completed spawn request persisted until its request
@@ -586,6 +586,8 @@ mod tests {
                     attempt: Attempt(1),
                     exit_code: 0,
                     exited_at_unix_ms: 1_700_000_000_000,
+                    cpu_usec_total: 0,
+                    mem_byte_ms_total: 0,
                 },
                 result: BlobId::new(
                     BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
@@ -599,11 +601,18 @@ mod tests {
         let raw = fs::read(tmp.0.join(JOURNAL_FILENAME)).unwrap();
         assert_eq!(raw[4..6], JOURNAL_VERSION.to_le_bytes());
 
-        // Unsupported older journal versions are rejected cleanly.
-        let mut old_ver = raw.clone();
-        old_ver[4..6].copy_from_slice(&3u16.to_le_bytes());
-        fs::write(tmp.0.join(JOURNAL_FILENAME), &old_ver).unwrap();
-        assert!(store.load().is_err());
+        // Unsupported older journal versions (including v4) are rejected cleanly.
+        for bad_ver in [3u16, 4u16] {
+            let mut old_ver = raw.clone();
+            old_ver[4..6].copy_from_slice(&bad_ver.to_le_bytes());
+            fs::write(tmp.0.join(JOURNAL_FILENAME), &old_ver).unwrap();
+            let err = store.load().unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains(&format!("unsupported worker journal version {bad_ver}")),
+                "unexpected error for version {bad_ver}: {err}"
+            );
+        }
 
         // Corrupt a payload byte and confirm CRC detection rejects it.
         let mut raw = raw;
@@ -625,6 +634,8 @@ mod tests {
             attempt: Attempt(1),
             exit_code: 7,
             exited_at_unix_ms: 1_700_000_000_123,
+            cpu_usec_total: 0,
+            mem_byte_ms_total: 0,
         };
         let valid_bytes = rec.encode().unwrap();
 

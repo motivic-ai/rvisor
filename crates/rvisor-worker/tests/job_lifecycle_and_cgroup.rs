@@ -155,6 +155,8 @@ fn lifecycle_fake_warden_helper() {
                     attempt,
                     exit_code: 0,
                     exited_at_unix_ms: now_unix_ms(),
+                    cpu_usec_total: 0,
+                    mem_byte_ms_total: 0,
                 }),
                 2,
             );
@@ -175,6 +177,8 @@ fn lifecycle_fake_warden_helper() {
                             attempt,
                             exit_code: -15,
                             exited_at_unix_ms: now_unix_ms(),
+                            cpu_usec_total: 0,
+                            mem_byte_ms_total: 0,
                         }),
                         3,
                     );
@@ -318,6 +322,8 @@ fn make_spawn_item(job_id: JobId, tenant_id: u64, epoch: u64) -> SpawnItem {
         },
         deadline_unix_ms: now_unix_ms() + 60_000,
         tenant_id,
+        environment_id: 0,
+        mesh_ids: [0; 4],
     }
 }
 

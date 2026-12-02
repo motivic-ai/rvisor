@@ -230,6 +230,9 @@ impl ApiRpcHandler {
             job_id: req.job_id,
             batch_start_deadline_unix_ms: 0,
             expected_incarnation: 0,
+            environment_id: 0,
+            mesh_ids: [0; 4],
+            attribution_id: [0; 16],
         };
         if req.mode == CreateMode::Resume {
             let target = resume_target(&self.state, auth, req.job_id)

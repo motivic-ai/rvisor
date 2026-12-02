@@ -505,6 +505,7 @@ fn plaintext_crud_wait_ready_and_terminate_against_mock_worker() {
         worker_id: 77,
         identity: "worker-77".to_owned(),
         listen_addr: worker.addr.to_string(),
+        tunnel_addr: String::new(),
         arch: HostArch::X86_64,
         lease_term: LeaseTerm(9),
         total_cpu_millis: 8000,
@@ -571,6 +572,7 @@ fn plaintext_crud_wait_ready_and_terminate_against_mock_worker() {
                     PlacementEpoch(3),
                     1,
                     0,
+                    1_000,
                 );
                 log_bg
                     .append_placement(LeaderTerm(5), placement)
@@ -680,6 +682,8 @@ fn plaintext_crud_wait_ready_and_terminate_against_mock_worker() {
                 reason: ExitReason::Exited,
                 exit_code: 42,
                 exited_at_unix_ms: 1_700_000_005_000,
+                cpu_usec_total: 0,
+                mem_byte_ms_total: 0,
             },
         )
         .expect("append exit");
@@ -1903,6 +1907,7 @@ fn terminate_off_event_loop_prevents_hol_blocking_on_shared_conn() {
         worker_id: 88,
         identity: "worker-88".to_owned(),
         listen_addr: worker.addr.to_string(),
+        tunnel_addr: String::new(),
         arch: HostArch::X86_64,
         lease_term: LeaseTerm(4),
         total_cpu_millis: 8000,
@@ -1993,7 +1998,7 @@ fn terminate_off_event_loop_prevents_hol_blocking_on_shared_conn() {
     shared_log
         .append_placement(
             LeaderTerm(2),
-            PlacementRecord::assigned(job_placed, 88, Attempt(1), PlacementEpoch(1), 1, 0),
+            PlacementRecord::assigned(job_placed, 88, Attempt(1), PlacementEpoch(1), 1, 0, 1_000),
         )
         .unwrap();
     let mut sync_conn =

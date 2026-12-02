@@ -158,7 +158,7 @@ fn run_mock_warden(sock: &Path, journal: &Path) {
             };
             peer.write_all(&ready).unwrap();
             peer.write_all(
-                &ack.encode_frame_with_version(version, hello.correlation_id)
+                &ack.encode_frame_with_version(PROTOCOL_VERSION, hello.correlation_id)
                     .unwrap(),
             )
             .unwrap();
@@ -244,6 +244,8 @@ fn run_mock_warden(sock: &Path, journal: &Path) {
                         attempt: start.attempt,
                         exit_code: 0,
                         exited_at_unix_ms: 1_700_000_000_000,
+                        cpu_usec_total: 0,
+                        mem_byte_ms_total: 0,
                     };
                     let _ = fs::write(&journal_exit, rec.encode().unwrap());
                     std::process::exit(0);
@@ -277,7 +279,7 @@ fn run_mock_warden(sock: &Path, journal: &Path) {
             .unwrap();
         }
     });
-    let mut negotiated = 2u16;
+    let mut negotiated = PROTOCOL_VERSION;
     while let Some((hdr, msg)) = read_warden_frame(&mut conn) {
         match msg {
             WardenControlMessage::Hello {
@@ -326,6 +328,8 @@ fn run_mock_warden(sock: &Path, journal: &Path) {
                     attempt: start.attempt,
                     exit_code: -9,
                     exited_at_unix_ms: 1_700_000_000_000,
+                    cpu_usec_total: 0,
+                    mem_byte_ms_total: 0,
                 };
                 let _ = fs::write(journal, rec.encode().unwrap());
                 let exited = WardenControlMessage::Exited(rec);
@@ -478,6 +482,8 @@ impl Worker {
             },
             deadline_unix_ms: 4_000_000_000_000,
             tenant_id: 1,
+            environment_id: 0,
+            mesh_ids: [0; 4],
         };
         send_msg(
             &mut self.cp,
@@ -1283,6 +1289,7 @@ fn start_api(w: &Worker, log: SharedShardLog, peer_key: Option<&[u8]>) -> (ApiSe
         worker_id: WORKER_ID,
         identity: "w".into(),
         listen_addr: w.listen.to_string(),
+        tunnel_addr: String::new(),
         arch: HostArch::X86_64,
         lease_term: LEASE,
         total_cpu_millis: 8000,
@@ -1358,7 +1365,7 @@ fn api_with_peer_key_terminates_keyed_worker_and_wrong_key_cannot() {
     let job = JobId::new(0, 1);
     log.append_placement(
         LEADER,
-        PlacementRecord::assigned(job, WORKER_ID, Attempt(1), EPOCH, 0, 0),
+        PlacementRecord::assigned(job, WORKER_ID, Attempt(1), EPOCH, 0, 0, 1_000),
     )
     .unwrap();
     w.spawn(job);
