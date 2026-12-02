@@ -3629,7 +3629,6 @@ impl FileOps for UnixSocketFileOps {
 
     fn abort_open(&self, thread: &RegisteredThread, backend_id: u64, _backend_aux: u64) {
         let ep = decode_unix_endpoint(backend_id);
-        self.net.unix_files.lock().unwrap().remove(&ep);
         let mut deferred = DeferredActions::new();
         let _ = self.net.unix.close(ep, &mut deferred);
         self.net.execute_deferred(deferred, None, Some(thread));
