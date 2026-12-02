@@ -3080,9 +3080,9 @@ fn make_block(
     .expect("Block::new")
 }
 
-fn snapshot_section_bounds(blob: &[u8]) -> [(usize, usize); 4] {
+fn snapshot_section_bounds(blob: &[u8]) -> [(usize, usize); 5] {
     let mut pos = 12usize;
-    let mut bounds = [(0usize, 0usize); 4];
+    let mut bounds = [(0usize, 0usize); 5];
     for slot in &mut bounds {
         let len = u32::from_le_bytes(blob[pos..pos + 4].try_into().expect("section len")) as usize;
         let start = pos + 4;
@@ -4927,7 +4927,7 @@ fn save_is_refused_unless_paused_and_restore_refuses_a_mismatched_or_malformed_s
         "x86-64 magic on arm64",
     );
 
-    for ver in [0u32, 2, u32::MAX] {
+    for ver in [0u32, 1, 3, u32::MAX] {
         let mut bad_ver = state.clone();
         bad_ver[8..12].copy_from_slice(&ver.to_le_bytes());
         check_restore_err(
@@ -4937,7 +4937,7 @@ fn save_is_refused_unless_paused_and_restore_refuses_a_mismatched_or_malformed_s
         );
     }
 
-    // Corrupted section length prefix (each of the 4 top-level sections).
+    // Corrupted section length prefix (each of the 5 top-level sections).
     for (sec_idx, &(sec_start, _)) in bounds.iter().enumerate() {
         let mut bad_len = state.clone();
         bad_len[sec_start - 4..sec_start].copy_from_slice(&u32::MAX.to_le_bytes());
