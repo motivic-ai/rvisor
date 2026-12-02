@@ -176,6 +176,11 @@ impl FunctionPoolRecord {
     /// Validate all record invariants.
     pub fn validate(&self) -> Result<(), FunctionPoolError> {
         validate_function_name(&self.name)?;
+        if matches!(self.runtime, JobRuntime::Vivid) {
+            return Err(FunctionPoolError::InvalidInput(
+                "runtime `vivid` is reserved and not yet implemented".to_owned(),
+            ));
+        }
         if self.revision == 0 {
             return Err(FunctionPoolError::InvalidInput(
                 "`revision` must be >= 1".to_owned(),
@@ -3620,6 +3625,19 @@ mod tests {
         let reserved = parse_job_runtime("vivid").unwrap_err();
         assert!(reserved.contains("`vivid` is reserved"), "{reserved}");
         assert_eq!(job_runtime_as_str(JobRuntime::Vivid), "vivid");
+    }
+
+    #[test]
+    fn a_record_with_the_reserved_vivid_runtime_is_not_stored() {
+        let store = FunctionPoolStore::new();
+        let mut rec = FunctionPoolRecord::new(1, "infer", 42);
+        rec.image = Some("registry.local/infer:v1".into());
+        rec.runtime = JobRuntime::Vivid;
+        assert!(matches!(
+            store.create(rec),
+            Err(FunctionPoolError::InvalidInput(ref msg)) if msg.contains("`vivid` is reserved")
+        ));
+        assert!(store.list_all().is_empty());
     }
 
     #[test]
