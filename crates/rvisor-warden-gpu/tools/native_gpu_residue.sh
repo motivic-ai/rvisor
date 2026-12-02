@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
-# Does device memory written by one process come back to the next? Builds residue.c and runs,
-# on GPU 0 with nothing else on it: a scan of fresh memory, then fill-and-scan pairs in two
-# processes (the first exits without freeing, frees first, or is killed), then fill, free and
-# scan in one process. Prints one raw report to stdout.
+# Does device memory written by one process come back to the next, and what does overwriting
+# all of it cost? Builds residue.c and runs, on GPU 0 with nothing else on it: a scan of fresh
+# memory; fill-and-scan pairs in two processes (the first exits without freeing, frees first,
+# or is killed); fill, free and scan in one process; a fill followed by a scan of all that the
+# next process can allocate; and a fill followed by a scrub and that scan again. Prints one raw
+# report to stdout.
 #
 #   crates/rvisor-warden-gpu/tools/native_gpu_residue.sh [MiB|max] 2>&1 | tee native_gpu_residue.txt
 #
@@ -35,4 +37,10 @@ for end in exit free kill; do
     step "$R" scan "$SIZE"
 done
 step "$R" reuse "$SIZE"
+step "$R" fill "$SIZE" exit
+step "$R" sweep
+step "$R" fill "$SIZE" exit
+step "$R" scrub
+card
+step "$R" sweep
 card
