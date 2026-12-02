@@ -113,6 +113,7 @@ fn build_switch_config(
         tunnel_key,
         derive_subkey(&tunnel_key, b"rvisor-worker switch policy tokens"),
     );
+    config.tunnel_crypto.intra_region_key = Some(tunnel_key);
     if cfg.egress_uplink == EgressUplinkMode::Host {
         config.special_egress_allow = cfg.egress_uplink_allow.clone();
     }
@@ -673,9 +674,10 @@ mod tests {
     use std::time::Duration;
 
     use rvisor_worker_switch::{
-        CidrProto, CidrRule, NetPolicySpec, NicFrame, NonceGenerator, PortRange, RuleAction,
-        TunnelCrypto, TunnelHeader, WardenShmNicHandle, build_ipv4_udp_packet,
-        encode_tunnel_datagram,
+        CidrProto, CidrRule, InMemoryNicPort, MovedPayload, NetPolicySpec, NicFrame,
+        NonceGenerator, PortRange, RuleAction, TunnelCrypto, TunnelFlags, TunnelHeader,
+        TunnelMessageType, WardenShmNicHandle, build_ipv4_udp_packet, decode_tunnel_datagram,
+        encode_moved_frame, encode_tunnel_datagram,
     };
 
     use super::*;
@@ -1123,6 +1125,159 @@ mod tests {
         assert_eq!(net.switch().stats().crypto_auth_drops, 1);
 
         net.stop();
+    }
+
+    const REGION: u16 = 3;
+    const CLUSTER_KEY: [u8; 32] = [0x42; 32];
+    const TUNNEL_JOB: JobId = JobId::new(1, 99);
+
+    fn peer_crypto(intra_region_key: Option<[u8; 32]>) -> TunnelCrypto {
+        TunnelCrypto {
+            inter_region_key: [0; 32],
+            inter_region_key_id: 0,
+            intra_region_key,
+        }
+    }
+
+    fn tunnel_packet() -> Vec<u8> {
+        build_ipv4_udp_packet(
+            Ipv4Addr::LOCALHOST,
+            SANDBOX_LOCAL_IPV4,
+            4000,
+            5000,
+            b"hello",
+        )
+    }
+
+    fn send_peer_data(net: &WorkerNet, key: Option<[u8; 32]>) {
+        let payload = tunnel_packet();
+        let header = TunnelHeader::data(
+            TUNNEL_JOB,
+            0,
+            PlacementEpoch(1),
+            REGION,
+            REGION,
+            TunnelFlags::NONE,
+            payload.len() as u32,
+        );
+        let wire =
+            encode_tunnel_datagram(header, &payload, &peer_crypto(key), &NonceGenerator::new())
+                .unwrap();
+        let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
+        peer.send_to(&wire, net.tunnel_addr()).unwrap();
+    }
+
+    fn assert_tunnel_counts(net: &WorkerNet, received: u64, auth_drops: u64) {
+        assert!(wait_until(Duration::from_secs(5), || {
+            let stats = net.switch().stats();
+            stats.tunnel_rx_datagrams + stats.crypto_auth_drops > 0
+        }));
+        let stats = net.switch().stats();
+        assert_eq!(stats.tunnel_rx_datagrams, received);
+        assert_eq!(stats.crypto_auth_drops, auth_drops);
+    }
+
+    #[test]
+    fn same_region_unsigned_data_is_dropped() {
+        let net = WorkerNet::start(&NetConfig::default(), 1, REGION, CLUSTER_KEY).unwrap();
+        send_peer_data(&net, None);
+        assert_tunnel_counts(&net, 0, 1);
+    }
+
+    #[test]
+    fn same_region_data_signed_with_cluster_key_is_received() {
+        let net = WorkerNet::start(&NetConfig::default(), 1, REGION, CLUSTER_KEY).unwrap();
+        send_peer_data(&net, Some(CLUSTER_KEY));
+        assert_tunnel_counts(&net, 1, 0);
+    }
+
+    #[test]
+    fn same_region_data_signed_with_wrong_key_is_dropped() {
+        let net = WorkerNet::start(&NetConfig::default(), 1, REGION, CLUSTER_KEY).unwrap();
+        send_peer_data(&net, Some([0x43; 32]));
+        assert_tunnel_counts(&net, 0, 1);
+    }
+
+    fn move_job_with_queued_packet(
+        net: &WorkerNet,
+        job_id: JobId,
+        target: WorkerId,
+        addr: SocketAddr,
+    ) {
+        let (port, _) = InMemoryNicPort::pair(1);
+        port.rx_enqueue(NicFrame::new_ip(tunnel_packet())).unwrap();
+        net.switch()
+            .register_sandbox(SandboxRegistration {
+                job_id,
+                tenant_id: 0,
+                network_id: 0,
+                epoch: PlacementEpoch(1),
+                lease_deadline_ms: u64::MAX,
+                egress_blocks: vec![],
+                dedicated_ingress_ips: vec![],
+                egress_policy: EgressPolicy::deny_all(),
+                rate_limits: RateLimits::UNLIMITED,
+                nic: Arc::new(port),
+                imported_state: None,
+            })
+            .unwrap();
+        net.switch()
+            .begin_move_out(job_id, 0, target, addr, REGION, PlacementEpoch(2))
+            .unwrap();
+    }
+
+    #[test]
+    fn same_region_unsigned_moved_is_dropped_before_updating_cached_location() {
+        let net = WorkerNet::start(&NetConfig::default(), 1, REGION, CLUSTER_KEY).unwrap();
+        let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
+        move_job_with_queued_packet(&net, TUNNEL_JOB, 2, peer.local_addr().unwrap());
+        let original = net.switch().cached_location(TUNNEL_JOB).unwrap();
+        let moved = MovedPayload {
+            new_worker_id: 3,
+            new_epoch: PlacementEpoch(3),
+            new_region_id: REGION,
+            new_worker_addr: net.tunnel_addr(),
+        };
+        let wire = encode_moved_frame(TUNNEL_JOB, 0, REGION, REGION, &moved).unwrap();
+        peer.send_to(&wire, net.tunnel_addr()).unwrap();
+        assert_tunnel_counts(&net, 0, 1);
+        assert_eq!(net.switch().stats().moved_control_received, 0);
+        assert_eq!(net.switch().cached_location(TUNNEL_JOB), Some(original));
+    }
+
+    #[test]
+    fn same_region_workers_sign_outbound_data_and_receive_in_both_directions() {
+        let cfg = NetConfig::default();
+        let first = WorkerNet::start(&cfg, 1, REGION, CLUSTER_KEY).unwrap();
+        let socket = UdpSocket::bind(cfg.tunnel_bind).unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        move_job_with_queued_packet(&first, TUNNEL_JOB, 2, socket.local_addr().unwrap());
+
+        let mut buf = [0; 256];
+        let (len, source) = socket.peek_from(&mut buf).unwrap();
+        assert_eq!(source, first.tunnel_addr());
+        let wire = &buf[..len];
+        assert!(
+            TunnelHeader::decode(wire)
+                .unwrap()
+                .flags
+                .contains(TunnelFlags::AUTHENTICATED)
+        );
+        let (header, payload) =
+            decode_tunnel_datagram(wire, REGION, &peer_crypto(Some(CLUSTER_KEY))).unwrap();
+        assert_eq!(header.msg_type, TunnelMessageType::Data);
+        assert_eq!(header.job_id, TUNNEL_JOB);
+        assert_eq!(payload, tunnel_packet());
+
+        let bound = BoundWorkerNet {
+            transport: UdpTunnelTransport::from_socket(socket).unwrap(),
+        };
+        let second = bound.start(&cfg, 2, REGION, CLUSTER_KEY).unwrap();
+        assert_tunnel_counts(&second, 1, 0);
+        move_job_with_queued_packet(&second, JobId::new(1, 100), 1, first.tunnel_addr());
+        assert_tunnel_counts(&first, 1, 0);
     }
 
     #[test]
