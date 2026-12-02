@@ -151,9 +151,12 @@ struct ServerDirLease {
 #[derive(Clone, Debug)]
 struct ServerSession {
     job_id: JobId,
-    /// Per-session idempotency cache `seq -> VolumeResponse` (fresh empty table on every
-    /// `OpenSession`, matching `rvisor-infra-volume/src/service.rs:3242`).
-    applied_seqs: HashMap<u64, VolumeResponse>,
+    placement_epoch: PlacementEpoch,
+    client_instance: u64,
+    /// Per-session idempotency cache `seq -> VolumeResponse`, preserved across
+    /// same-instance, same-epoch `OpenSession` reopens and bounded by
+    /// `max_session_dedup_entries` (matching `rvisor-infra-volume/src/service.rs`).
+    applied_seqs: BTreeMap<u64, VolumeResponse>,
 }
 
 struct MockVolumeState {
@@ -162,6 +165,7 @@ struct MockVolumeState {
     next_session_id: SessionId,
     next_inode: InodeId,
     next_lease_epoch: LeaseEpoch,
+    max_session_dedup_entries: usize,
     sessions: HashMap<SessionId, ServerSession>,
     active_job_epoch: HashMap<JobId, (PlacementEpoch, SessionId)>,
     inodes: HashMap<InodeId, ServerInode>,
@@ -208,6 +212,7 @@ impl MockVolumeState {
             next_session_id: 1,
             next_inode: 10,
             next_lease_epoch: 1,
+            max_session_dedup_entries: 1024,
             sessions: HashMap::new(),
             active_job_epoch: HashMap::new(),
             inodes,
@@ -320,6 +325,16 @@ impl MockVolumeServer {
 
     fn set_disconnect_after_apply(&self, n: usize) {
         self.state.lock().unwrap().disconnect_after_apply = n;
+    }
+
+    fn set_max_session_dedup_entries(&self, max_entries: usize) {
+        let mut st = self.state.lock().unwrap();
+        st.max_session_dedup_entries = max_entries;
+        for sess in st.sessions.values_mut() {
+            while sess.applied_seqs.len() > max_entries {
+                sess.applied_seqs.pop_first();
+            }
+        }
     }
 
     fn set_rename_delay(&self, delay: Option<Duration>) {
@@ -499,12 +514,14 @@ impl MockVolumeServer {
             tenant_id: _,
             job_id,
             placement_epoch,
+            client_instance,
             held_leases,
         } = env.request
         {
             if volume_id != st.volume_id {
                 return Err(VolumeClientError::NoSuchVolume(volume_id));
             }
+            let mut preserved_applied_seqs = BTreeMap::new();
             if let Some(&(cur_epoch, old_sid)) = st.active_job_epoch.get(&job_id) {
                 if placement_epoch < cur_epoch {
                     return Err(VolumeClientError::StalePlacementEpoch {
@@ -512,7 +529,13 @@ impl MockVolumeServer {
                         offered: placement_epoch,
                     });
                 }
-                st.sessions.remove(&old_sid);
+                if let Some(old_sess) = st.sessions.remove(&old_sid)
+                    && client_instance != 0
+                    && old_sess.client_instance == client_instance
+                    && old_sess.placement_epoch == placement_epoch
+                {
+                    preserved_applied_seqs = old_sess.applied_seqs;
+                }
             }
 
             let sid = st.next_session_id;
@@ -521,7 +544,9 @@ impl MockVolumeServer {
                 sid,
                 ServerSession {
                     job_id,
-                    applied_seqs: HashMap::new(),
+                    placement_epoch,
+                    client_instance,
+                    applied_seqs: preserved_applied_seqs,
                 },
             );
             st.active_job_epoch.insert(job_id, (placement_epoch, sid));
@@ -572,8 +597,8 @@ impl MockVolumeServer {
             .ok_or(VolumeClientError::StaleSession(env.session_id))?;
         let job_id = session.job_id;
 
-        // Per-session idempotent sequence replay deduplication (matches service.rs:2220-2225,
-        // 3242: a reopened session starts with an empty applied_seqs table).
+        // Per-session idempotent sequence replay deduplication (preserved across same-instance,
+        // same-epoch OpenSession reopens, matching service.rs).
         if env.seq > 0
             && let Some(cached) = session.applied_seqs.get(&env.seq).cloned()
         {
@@ -581,6 +606,7 @@ impl MockVolumeServer {
         }
 
         let res = Self::dispatch_locked(&mut st, job_id, env.request);
+        let max_dedup = st.max_session_dedup_entries;
         if let Ok(ref resp) = res
             && env.seq > 0
             && !matches!(
@@ -589,8 +615,12 @@ impl MockVolumeServer {
                     | VolumeResponse::DirLeasePendingRecall { .. }
             )
             && let Some(sess) = st.sessions.get_mut(&env.session_id)
+            && max_dedup > 0
         {
             sess.applied_seqs.insert(env.seq, resp.clone());
+            while sess.applied_seqs.len() > max_dedup {
+                sess.applied_seqs.pop_first();
+            }
         }
 
         // Fault injection AFTER applying request (proves exactly-once replay!).
@@ -2338,9 +2368,12 @@ fn session_reconnect_relay_restart_move_epoch_and_exactly_once_seq_replay() {
     let (_, leased_epoch) = mount.file_lease(seed.inode).unwrap();
     let old_sid = mount.session_info().session_id;
 
-    // Simulate leader failover + relay crash BEFORE the server applied `Create("once.txt")`.
+    // Simulate leader failover + relay crash AFTER the server applied `Create("once.txt")`.
+    // Reopening with the same client_instance and placement_epoch preserves `applied_seqs`,
+    // so replaying `Create("once.txt")` with the original seq returns the original `Attr`
+    // without `AlreadyExists`.
     srv.bump_leader_term();
-    srv.set_disconnect_before_apply(1);
+    srv.set_disconnect_after_apply(1);
     let created = mount.create(ROOT_INODE, "once.txt", 0o644, 0, 0).unwrap();
     assert_eq!(created.parent, ROOT_INODE);
 
@@ -2355,8 +2388,8 @@ fn session_reconnect_relay_restart_move_epoch_and_exactly_once_seq_replay() {
     );
 
     // Same-session sequence deduplication: replaying the same `(session_id, seq)` on the same
-    // session returns the cached `Attr` without `AlreadyExists` (while a reopened session starts
-    // with an empty `applied_seqs` table, matching `rvisor-infra-volume/src/service.rs:3242`).
+    // session returns the cached `Attr` without `AlreadyExists`, and same-instance same-epoch
+    // reopen preserves the table as well.
     let dedupe_seq = new_info.next_seq + 100;
     let first_resp = srv
         .send_request(VolumeRequestEnvelope {
@@ -2510,11 +2543,23 @@ fn snapshot_resume_vs_clone_state_restore_a_f9_4() {
 
     // Export mount state & verify deterministic binary manifest round-trip.
     let snap = parent.export_mount_state();
+    assert_ne!(
+        snap.client_instance, 0,
+        "exported mount snapshot must carry non-zero client_instance"
+    );
     let encoded = snap.encode().unwrap();
     let decoded = VolumeMountSnapshot::decode(&encoded).unwrap();
     assert_eq!(decoded, snap);
 
-    // 1. RESUME: keeps job_id, held leases, local locks, dir lease, and dirty data at epoch 2!
+    // Legacy RVVS v1 snapshots are refused with UnsupportedVersion(1).
+    let mut legacy_v1 = encoded.clone();
+    legacy_v1[4..6].copy_from_slice(&1u16.to_le_bytes());
+    assert!(matches!(
+        VolumeMountSnapshot::decode(&legacy_v1),
+        Err(rvisor_protocol::WireError::UnsupportedVersion(1))
+    ));
+
+    // 1. RESUME: keeps job_id, client_instance, next_seq, held leases, local locks, dir lease, and dirty data at epoch 2!
     let (resumed, revoked) = SharedVolumeMount::restore_resume(
         &decoded,
         PlacementEpoch(2),
@@ -2526,6 +2571,12 @@ fn snapshot_resume_vs_clone_state_restore_a_f9_4() {
     assert!(revoked.is_empty());
     assert_eq!(resumed.session_info().job_id, JobId::new(0, 100));
     assert_eq!(resumed.session_info().placement_epoch, PlacementEpoch(2));
+    assert_eq!(
+        resumed.session_info().client_instance,
+        snap.client_instance,
+        "restore_resume must preserve client_instance alongside next_seq"
+    );
+    assert_eq!(resumed.session_info().next_seq, snap.next_seq);
     assert_eq!(
         resumed.file_lease(f_changed.inode),
         Some((LeaseMode::Exclusive, chg_epoch))
@@ -2558,6 +2609,13 @@ fn snapshot_resume_vs_clone_state_restore_a_f9_4() {
     )
     .unwrap();
     assert_eq!(clone.session_info().job_id, JobId::new(0, 200));
+    assert_ne!(
+        clone.session_info().client_instance,
+        snap.client_instance,
+        "restore_clone must allocate a fresh client_instance"
+    );
+    assert_ne!(clone.session_info().client_instance, 0);
+    assert_eq!(clone.session_info().next_seq, 1);
     assert!(clone.file_lease(f_changed.inode).is_none());
     assert!(clone.file_lease(f_stable.inode).is_none());
     assert!(clone.dir_lease(ROOT_INODE).is_none());
@@ -2678,11 +2736,14 @@ fn wire_protocol_roundtrip_and_malformed_frame_rejection() {
         VolumeFrameHeader, VolumeMessage, WireVolumeError, negotiate_volume_version,
     };
 
+    assert_eq!(MIN_VOLUME_PROTO_VERSION, 3);
+    assert_eq!(VOLUME_PROTO_VERSION, 3);
     assert_eq!(
         negotiate_volume_version(MIN_VOLUME_PROTO_VERSION, VOLUME_PROTO_VERSION),
         Some(VOLUME_PROTO_VERSION)
     );
     assert_eq!(negotiate_volume_version(1, 1), None);
+    assert_eq!(negotiate_volume_version(2, 2), None);
     assert_eq!(negotiate_volume_version(5, 2), None);
     assert_eq!(negotiate_volume_version(99, 100), None);
 
@@ -2710,6 +2771,22 @@ fn wire_protocol_roundtrip_and_malformed_frame_rejection() {
             dir_inode: 1,
             epoch: 3,
             reason: RecallReason::DirLookup,
+        }),
+        VolumeMessage::Request(VolumeRequestEnvelope {
+            session_id: 0,
+            seq: 1,
+            request: VolumeRequest::OpenSession {
+                volume_id: 7,
+                tenant_id: 42,
+                job_id: JobId::new(1, 9),
+                placement_epoch: PlacementEpoch(3),
+                client_instance: 0x0123_4567_89AB_CDEF,
+                held_leases: vec![HeldLease::File {
+                    inode: 42,
+                    mode: LeaseMode::Exclusive,
+                    epoch: 9,
+                }],
+            },
         }),
         VolumeMessage::Request(VolumeRequestEnvelope {
             session_id: 11,
@@ -2862,6 +2939,11 @@ fn wire_protocol_roundtrip_and_malformed_frame_rejection() {
     assert!(matches!(
         VolumeMessage::decode_frame(&bad_ver),
         Err(WireError::UnsupportedVersion(99))
+    ));
+    bad_ver[4..6].copy_from_slice(&2u16.to_le_bytes());
+    assert!(matches!(
+        VolumeMessage::decode_frame(&bad_ver),
+        Err(WireError::UnsupportedVersion(2))
     ));
     bad_ver[4..6].copy_from_slice(&VOLUME_PROTO_VERSION.to_le_bytes());
     let mut with_trailing = VolumeMessage::Hello {
@@ -9161,6 +9243,10 @@ fn two_consecutive_uncertain_acquires_stale_middle_recall_keeps_possible_orphan_
 fn acquire_disconnected_after_apply_then_replayed_pending_recall_or_refusal_records_possible_orphan()
  {
     let srv = MockVolumeServer::new(327);
+    // Model a reopen where the original seq is no longer in the service's dedup table
+    // (evicted past `max_session_dedup_entries`), so the replay executes anew and may
+    // receive `*PendingRecall` or a refusal even though attempt 0 already granted the lease.
+    srv.set_max_session_dedup_entries(0);
     let blobs = MockBlobStore::new();
     let transport_a = FaultHookTransport::new(Arc::clone(&srv));
     let job_a = JobId::new(0, 1);
@@ -9371,6 +9457,96 @@ fn acquire_disconnected_after_apply_then_replayed_pending_recall_or_refusal_reco
     );
     assert_eq!(mount_a.debug_possible_orphan_count(), 0);
     assert!(!mount_a.may_hold_any_lease());
+}
+
+#[test]
+fn acquire_disconnected_after_apply_replayed_at_same_epoch_returns_grant_without_orphan() {
+    let srv = MockVolumeServer::new(330);
+    let blobs = MockBlobStore::new();
+    let transport_a = FaultHookTransport::new(Arc::clone(&srv));
+    let job_a = JobId::new(0, 1);
+
+    let mount_a = SharedVolumeMount::mount(
+        MountConfig::new(330, job_a, PlacementEpoch(1)),
+        Arc::clone(&transport_a),
+        Arc::clone(&blobs),
+        Arc::clone(&blobs),
+    )
+    .unwrap();
+
+    // 1. File AcquireLease: attempt 0 applies on server then disconnects before reply.
+    //    Same-instance same-epoch reopen preserves applied_seqs, so attempt 1 receives
+    //    the cached LeaseGranted with the original epoch, tracks the lease, and records
+    //    no possible_orphan.
+    let f1 = mount_a
+        .create(ROOT_INODE, "same_epoch_file.bin", 0o644, 0, 0)
+        .unwrap();
+    let sid_before_file = mount_a.session_info().session_id;
+    transport_a
+        .state
+        .lock()
+        .unwrap()
+        .acquire_file_faults
+        .push_back((
+            FaultMode::AfterApply,
+            VolumeClientError::Disconnected("lost file grant reply".into()),
+        ));
+
+    let h = mount_a
+        .open(f1.inode, OpenFlags::EXCLUSIVE_WRITE)
+        .expect("replayed file acquire at same epoch must return original grant from dedup table");
+    let srv_file_epoch = srv.file_lease_epoch(f1.inode, job_a).unwrap();
+    assert_ne!(
+        mount_a.session_info().session_id,
+        sid_before_file,
+        "disconnect must have triggered a session reopen"
+    );
+    assert_eq!(
+        mount_a.file_lease(f1.inode),
+        Some((LeaseMode::Exclusive, srv_file_epoch))
+    );
+    assert_eq!(
+        mount_a.debug_possible_orphan_count(),
+        0,
+        "replayed applied file acquire answered from dedup table must record no possible_orphan"
+    );
+    mount_a.close(h).unwrap();
+    assert_eq!(mount_a.file_lease(f1.inode), None);
+    assert!(!srv.has_file_lease(f1.inode, job_a));
+
+    // 2. Dir AcquireDirLease: attempt 0 applies then disconnects before reply.
+    //    Same-instance same-epoch reopen replays from applied_seqs, returns the original
+    //    DirLeaseGranted, tracks the dir lease, and records no possible_orphan.
+    let d1 = mount_a
+        .mkdir(ROOT_INODE, "same_epoch_dir", 0o755, 0, 0)
+        .unwrap();
+    let sid_before_dir = mount_a.session_info().session_id;
+    transport_a
+        .state
+        .lock()
+        .unwrap()
+        .acquire_dir_faults
+        .push_back((
+            FaultMode::AfterApply,
+            VolumeClientError::Disconnected("lost dir grant reply".into()),
+        ));
+
+    let granted_dir_epoch = mount_a
+        .acquire_dir_lease(d1.inode)
+        .expect("replayed dir acquire at same epoch must return original grant from dedup table");
+    let srv_dir_epoch = srv.dir_lease_epoch(d1.inode, job_a).unwrap();
+    assert_ne!(
+        mount_a.session_info().session_id,
+        sid_before_dir,
+        "disconnect must have triggered a session reopen"
+    );
+    assert_eq!(granted_dir_epoch, srv_dir_epoch);
+    assert_eq!(mount_a.dir_lease(d1.inode), Some(srv_dir_epoch));
+    assert_eq!(
+        mount_a.debug_possible_orphan_count(),
+        0,
+        "replayed applied dir acquire answered from dedup table must record no possible_orphan"
+    );
 }
 
 #[test]

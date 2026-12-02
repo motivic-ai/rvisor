@@ -984,6 +984,7 @@ impl FailoverTcpClient {
                     tenant_id: 0,
                     job_id: self.job_id,
                     placement_epoch: PlacementEpoch(self.placement_epoch),
+                    client_instance: 0,
                     held_leases: vec![],
                 },
             ) {

@@ -276,6 +276,24 @@ impl VolumeRaftStateMachine {
         self.core.volume_count()
     }
 
+    /// Return the active session's `client_instance` for `(volume_id, job_id)`, if any.
+    pub fn session_client_instance(
+        &self,
+        volume_id: crate::VolumeId,
+        job_id: rvisor_protocol::JobId,
+    ) -> Option<u64> {
+        self.core.session_client_instance(volume_id, job_id)
+    }
+
+    /// Return the number of cached `applied_seqs` entries on the active session for `(volume_id, job_id)`.
+    pub fn session_applied_seq_count(
+        &self,
+        volume_id: crate::VolumeId,
+        job_id: rvisor_protocol::JobId,
+    ) -> Option<usize> {
+        self.core.session_applied_seq_count(volume_id, job_id)
+    }
+
     /// Monotonic counter of Raft log payload bytes applied to this state machine.
     pub fn applied_bytes_counter(&self) -> Arc<AtomicU64> {
         Arc::clone(&self.applied_bytes)

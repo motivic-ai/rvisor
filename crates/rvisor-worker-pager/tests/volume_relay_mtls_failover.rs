@@ -157,6 +157,7 @@ fn encode_open_session_with_tenant(
             tenant_id,
             job_id,
             placement_epoch,
+            client_instance: 0,
             held_leases: Vec::new(),
         },
     })

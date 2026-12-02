@@ -32,7 +32,7 @@ use crate::proto::{
 };
 use crate::tree::{CowVolumeTree, TreeInode, VolumeTreeSnapshot, shard_for_inode};
 
-const LOG_CMD_VERSION: u16 = 2;
+const LOG_CMD_VERSION: u16 = 3;
 const DEFAULT_FLUSH_THRESHOLD_OPS: u32 = 64;
 
 /// Tunable policy parameters for [`VolumeService`].
@@ -110,6 +110,7 @@ struct SessionState {
     session_id: SessionId,
     tenant_id: TenantId,
     placement_epoch: PlacementEpoch,
+    client_instance: u64,
     applied_seqs: BTreeMap<u64, VolumeResponse>,
 }
 
@@ -432,6 +433,7 @@ enum LogCommand {
         tenant_id: TenantId,
         job_id: JobId,
         placement_epoch: PlacementEpoch,
+        client_instance: u64,
         held_leases: Vec<HeldLease>,
     },
     SessionOp {
@@ -525,6 +527,7 @@ impl LogCommand {
                 tenant_id,
                 job_id,
                 placement_epoch,
+                client_instance,
                 held_leases,
             } => {
                 w.put_u8(2);
@@ -532,6 +535,7 @@ impl LogCommand {
                 w.put_u64(*tenant_id);
                 w.put_job_id(*job_id);
                 w.put_u64(placement_epoch.0);
+                w.put_u64(*client_instance);
                 w.put_len(held_leases.len())?;
                 for l in held_leases {
                     encode_held_lease(&mut w, l);
@@ -719,6 +723,7 @@ impl LogCommand {
                 let tenant_id = r.get_u64()?;
                 let job_id = r.get_job_id()?;
                 let placement_epoch = PlacementEpoch(r.get_u64()?);
+                let client_instance = r.get_u64()?;
                 let n = r.get_len(17)?;
                 let mut held_leases = Vec::with_capacity(n);
                 for _ in 0..n {
@@ -729,6 +734,7 @@ impl LogCommand {
                     tenant_id,
                     job_id,
                     placement_epoch,
+                    client_instance,
                     held_leases,
                 }
             }
@@ -1419,13 +1425,36 @@ impl VolumeService {
         }
     }
 
-    /// Open a fenced, deduplicated metadata session for `(volume_id, tenant_id, job_id, placement_epoch)`.
+    /// Open a fenced, deduplicated metadata session for `(volume_id, tenant_id, job_id, placement_epoch)`
+    /// with no client instance identity (`client_instance == 0`, so reopening starts an empty dedup table).
     pub fn open_session(
         &self,
         volume_id: VolumeId,
         tenant_id: TenantId,
         job_id: JobId,
         placement_epoch: PlacementEpoch,
+        held_leases: Vec<HeldLease>,
+    ) -> Result<(SessionId, LeaderTerm, Vec<HeldLease>), VolumeError> {
+        self.open_session_with_instance(
+            volume_id,
+            tenant_id,
+            job_id,
+            placement_epoch,
+            0,
+            held_leases,
+        )
+    }
+
+    /// Open a fenced, deduplicated metadata session carrying an explicit `client_instance`.
+    /// Reopening with the same non-zero `client_instance` and `placement_epoch` retains the
+    /// session's applied-sequence deduplication table.
+    pub fn open_session_with_instance(
+        &self,
+        volume_id: VolumeId,
+        tenant_id: TenantId,
+        job_id: JobId,
+        placement_epoch: PlacementEpoch,
+        client_instance: u64,
         held_leases: Vec<HeldLease>,
     ) -> Result<(SessionId, LeaderTerm, Vec<HeldLease>), VolumeError> {
         match self.execute(VolumeRequestEnvelope {
@@ -1436,6 +1465,7 @@ impl VolumeService {
                 tenant_id,
                 job_id,
                 placement_epoch,
+                client_instance,
                 held_leases,
             },
         })? {
@@ -1945,6 +1975,7 @@ impl VolumeService {
                 tenant_id,
                 job_id,
                 placement_epoch,
+                client_instance,
                 held_leases,
             } => self.handle_open_session(
                 &mut guard,
@@ -1952,6 +1983,7 @@ impl VolumeService {
                 tenant_id,
                 job_id,
                 placement_epoch,
+                client_instance,
                 held_leases,
             ),
             VolumeRequest::AnnouncePause {
@@ -2194,6 +2226,7 @@ impl VolumeService {
         tenant_id: TenantId,
         job_id: JobId,
         placement_epoch: PlacementEpoch,
+        client_instance: u64,
         held_leases: Vec<HeldLease>,
     ) -> Result<VolumeResponse, VolumeError> {
         match state.volumes.get(&volume_id) {
@@ -2223,6 +2256,7 @@ impl VolumeService {
                 tenant_id,
                 job_id,
                 placement_epoch,
+                client_instance,
                 held_leases,
             },
         )?;
@@ -3291,6 +3325,7 @@ fn apply_log_command(
             tenant_id,
             job_id,
             placement_epoch,
+            client_instance,
             held_leases,
         } => {
             let vol = match state.volumes.get(&volume_id) {
@@ -3323,10 +3358,21 @@ fn apply_log_command(
                 }
             }
 
-            if let Some(old) = state.active_sessions.remove(&(volume_id, job_id)) {
+            let applied_seqs = if let Some(old) = state.active_sessions.remove(&(volume_id, job_id))
+            {
                 state.session_to_key.remove(&old.session_id);
                 state.fenced_sessions.insert(old.session_id);
-            }
+                if client_instance != 0
+                    && old.client_instance == client_instance
+                    && old.placement_epoch == placement_epoch
+                {
+                    old.applied_seqs
+                } else {
+                    BTreeMap::new()
+                }
+            } else {
+                BTreeMap::new()
+            };
 
             let session_id = state.next_session_id;
             state.next_session_id = state.next_session_id.saturating_add(1);
@@ -3336,7 +3382,8 @@ fn apply_log_command(
                     session_id,
                     tenant_id,
                     placement_epoch,
-                    applied_seqs: BTreeMap::new(),
+                    client_instance,
+                    applied_seqs,
                 },
             );
             state.session_to_key.insert(session_id, (volume_id, job_id));
@@ -5087,7 +5134,7 @@ fn apply_volume_mutation(
 pub const VOLUME_RAFT_SNAPSHOT_MAGIC: [u8; 4] = *b"RVVR";
 
 /// Current wire version for [`VOLUME_RAFT_SNAPSHOT_MAGIC`] state-machine snapshots.
-pub const VOLUME_RAFT_SNAPSHOT_VERSION: u16 = 2;
+pub const VOLUME_RAFT_SNAPSHOT_VERSION: u16 = 3;
 
 const SNAPSHOT_MIN_BYTES: usize = 4 + 2 + 8 + 8 + 4;
 const MAX_SNAPSHOT_SYNC_RETRIES: usize = 8;
@@ -5327,6 +5374,7 @@ fn encode_service_snapshot(
         w.put_u64(sess.session_id);
         w.put_u64(sess.tenant_id);
         w.put_u64(sess.placement_epoch.0);
+        w.put_u64(sess.client_instance);
         w.put_len(sess.applied_seqs.len())?;
         for (&seq, resp) in &sess.applied_seqs {
             w.put_u64(seq);
@@ -5646,13 +5694,14 @@ fn decode_service_snapshot(bytes: &[u8]) -> Result<(u64, LeaderTerm, ServiceStat
         }
     }
 
-    let sess_count = r.get_len(JobId::WIRE_LEN + 36)?;
+    let sess_count = r.get_len(JobId::WIRE_LEN + 44)?;
     for _ in 0..sess_count {
         let vol_id = r.get_u64()?;
         let job_id = r.get_job_id()?;
         let session_id = r.get_u64()?;
         let tenant_id = r.get_u64()?;
         let placement_epoch = PlacementEpoch(r.get_u64()?);
+        let client_instance = r.get_u64()?;
         let seq_count = r.get_len(9)?;
         let mut applied_seqs = BTreeMap::new();
         for _ in 0..seq_count {
@@ -5687,6 +5736,7 @@ fn decode_service_snapshot(bytes: &[u8]) -> Result<(u64, LeaderTerm, ServiceStat
                     session_id,
                     tenant_id,
                     placement_epoch,
+                    client_instance,
                     applied_seqs,
                 },
             )
@@ -5898,6 +5948,28 @@ impl VolumeStateMachineCore {
 
     pub(crate) fn volume_count(&self) -> usize {
         self.state.volumes.len()
+    }
+
+    pub(crate) fn session_client_instance(
+        &self,
+        volume_id: VolumeId,
+        job_id: JobId,
+    ) -> Option<u64> {
+        self.state
+            .active_sessions
+            .get(&(volume_id, job_id))
+            .map(|s| s.client_instance)
+    }
+
+    pub(crate) fn session_applied_seq_count(
+        &self,
+        volume_id: VolumeId,
+        job_id: JobId,
+    ) -> Option<usize> {
+        self.state
+            .active_sessions
+            .get(&(volume_id, job_id))
+            .map(|s| s.applied_seqs.len())
     }
 
     pub(crate) fn apply_committed(

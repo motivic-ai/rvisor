@@ -2741,6 +2741,7 @@ fn tcp_and_unix_wire_server_roundtrip() {
                 tenant_id: 0,
                 job_id: job(42),
                 placement_epoch: PlacementEpoch(1),
+                client_instance: 0,
                 held_leases: vec![],
             },
         )
@@ -4059,4 +4060,309 @@ fn rename_returns_moved_inode_attr_across_normal_noop_dedupe_and_wal_replay() {
         other => panic!("expected cached Attr after WAL replay, got {other:?}"),
     };
     assert_eq!(replayed_dedupe, moved);
+}
+
+#[test]
+fn open_session_preserves_applied_seqs_only_for_same_instance_and_same_epoch() {
+    let store = Arc::new(rvisor_blob::MemoryStore::new());
+    let log = Arc::new(LocalWalVolumeLog::in_memory());
+    let clock = Arc::new(ManualClock::new(10_000));
+    let mut cfg = VolumeServiceConfig::default();
+    cfg.max_session_dedup_entries = 4;
+    let svc = VolumeService::open(store, log, clock, None, cfg).unwrap();
+
+    let vol_id = 777u64;
+    svc.create_volume(vol_id, VolumeConfig::default()).unwrap();
+    let j = job(42);
+    let inst_a = 0x1111_2222_3333_4444u64;
+    let inst_b = 0x5555_6666_7777_8888u64;
+
+    let (s1, _, _) = svc
+        .open_session_with_instance(vol_id, 0, j, PlacementEpoch(1), inst_a, vec![])
+        .unwrap();
+
+    // Commit Create (seq 1), Rename (seq 2), Unlink (seq 3).
+    let created = match call(
+        &svc,
+        s1,
+        1,
+        VolumeRequest::Create {
+            parent: ROOT_INODE,
+            name: "a.txt".into(),
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            exclusive: true,
+        },
+    )
+    .unwrap()
+    {
+        VolumeResponse::Attr { attr } => attr,
+        other => panic!("expected Attr, got {other:?}"),
+    };
+    let renamed = match call(
+        &svc,
+        s1,
+        2,
+        VolumeRequest::Rename {
+            old_parent: ROOT_INODE,
+            old_name: "a.txt".into(),
+            new_parent: ROOT_INODE,
+            new_name: "b.txt".into(),
+        },
+    )
+    .unwrap()
+    {
+        VolumeResponse::Attr { attr } => attr,
+        other => panic!("expected Attr, got {other:?}"),
+    };
+    assert_eq!(renamed.inode, created.inode);
+    assert!(matches!(
+        call(
+            &svc,
+            s1,
+            3,
+            VolumeRequest::Unlink {
+                parent: ROOT_INODE,
+                name: "b.txt".into(),
+                is_dir: false,
+            },
+        )
+        .unwrap(),
+        VolumeResponse::Unit
+    ));
+
+    // 1. Reopen with SAME client_instance and SAME placement_epoch -> keeps applied_seqs!
+    let (s2, _, _) = svc
+        .open_session_with_instance(vol_id, 0, j, PlacementEpoch(1), inst_a, vec![])
+        .unwrap();
+    assert_ne!(s2, s1);
+    assert_eq!(
+        call(
+            &svc,
+            s2,
+            1,
+            VolumeRequest::Create {
+                parent: ROOT_INODE,
+                name: "a.txt".into(),
+                mode: 0o644,
+                uid: 0,
+                gid: 0,
+                exclusive: true,
+            },
+        )
+        .unwrap(),
+        VolumeResponse::Attr {
+            attr: created.clone()
+        }
+    );
+    assert_eq!(
+        call(
+            &svc,
+            s2,
+            2,
+            VolumeRequest::Rename {
+                old_parent: ROOT_INODE,
+                old_name: "a.txt".into(),
+                new_parent: ROOT_INODE,
+                new_name: "b.txt".into(),
+            },
+        )
+        .unwrap(),
+        VolumeResponse::Attr {
+            attr: renamed.clone()
+        }
+    );
+    assert!(matches!(
+        call(
+            &svc,
+            s2,
+            3,
+            VolumeRequest::Unlink {
+                parent: ROOT_INODE,
+                name: "b.txt".into(),
+                is_dir: false,
+            },
+        )
+        .unwrap(),
+        VolumeResponse::Unit
+    ));
+
+    // 2. Eviction past max_session_dedup_entries (4): push seqs 4, 5 so seq 1 is evicted
+    //    while seqs 2..=5 stay cached across another same-instance same-epoch reopen.
+    let f4 = match call(
+        &svc,
+        s2,
+        4,
+        VolumeRequest::Create {
+            parent: ROOT_INODE,
+            name: "keep4.txt".into(),
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            exclusive: true,
+        },
+    )
+    .unwrap()
+    {
+        VolumeResponse::Attr { attr } => attr,
+        other => panic!("expected Attr, got {other:?}"),
+    };
+    let _ = call(
+        &svc,
+        s2,
+        5,
+        VolumeRequest::Create {
+            parent: ROOT_INODE,
+            name: "keep5.txt".into(),
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            exclusive: true,
+        },
+    )
+    .unwrap();
+    let (s3, _, _) = svc
+        .open_session_with_instance(vol_id, 0, j, PlacementEpoch(1), inst_a, vec![])
+        .unwrap();
+    // Seq 4 is still cached; seq 1 was evicted so replaying seq 1 re-executes and creates a new inode!
+    assert_eq!(
+        call(
+            &svc,
+            s3,
+            4,
+            VolumeRequest::Create {
+                parent: ROOT_INODE,
+                name: "keep4.txt".into(),
+                mode: 0o644,
+                uid: 0,
+                gid: 0,
+                exclusive: true,
+            },
+        )
+        .unwrap(),
+        VolumeResponse::Attr { attr: f4.clone() }
+    );
+    let evicted_reexec = match call(
+        &svc,
+        s3,
+        1,
+        VolumeRequest::Create {
+            parent: ROOT_INODE,
+            name: "a.txt".into(),
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            exclusive: true,
+        },
+    )
+    .unwrap()
+    {
+        VolumeResponse::Attr { attr } => attr,
+        other => panic!("expected Attr on evicted seq re-execution, got {other:?}"),
+    };
+    assert_ne!(
+        evicted_reexec.inode, created.inode,
+        "evicted seq must execute anew rather than returning stale cached reply"
+    );
+
+    // 3. Reopen with DIFFERENT client_instance at SAME placement_epoch -> starts empty!
+    let (s4, _, _) = svc
+        .open_session_with_instance(vol_id, 0, j, PlacementEpoch(1), inst_b, vec![])
+        .unwrap();
+    let err_diff_inst = call(
+        &svc,
+        s4,
+        4,
+        VolumeRequest::Create {
+            parent: ROOT_INODE,
+            name: "keep4.txt".into(),
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            exclusive: true,
+        },
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err_diff_inst, VolumeError::AlreadyExists(_)),
+        "different client_instance must start with empty applied_seqs, got {err_diff_inst:?}"
+    );
+
+    // 4. Reopen with SAME client_instance at NEWER placement_epoch -> starts empty!
+    let _ = call(
+        &svc,
+        s4,
+        10,
+        VolumeRequest::Create {
+            parent: ROOT_INODE,
+            name: "epoch1.txt".into(),
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            exclusive: true,
+        },
+    )
+    .unwrap();
+    let (s5, _, _) = svc
+        .open_session_with_instance(vol_id, 0, j, PlacementEpoch(2), inst_b, vec![])
+        .unwrap();
+    let err_new_epoch = call(
+        &svc,
+        s5,
+        10,
+        VolumeRequest::Create {
+            parent: ROOT_INODE,
+            name: "epoch1.txt".into(),
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            exclusive: true,
+        },
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err_new_epoch, VolumeError::AlreadyExists(_)),
+        "newer placement_epoch must start with empty applied_seqs, got {err_new_epoch:?}"
+    );
+
+    // 5. Reopen with client_instance == 0 never inherits applied_seqs even at same epoch.
+    let (s6, _, _) = svc
+        .open_session_with_instance(vol_id, 0, j, PlacementEpoch(2), 0, vec![])
+        .unwrap();
+    let _ = call(
+        &svc,
+        s6,
+        20,
+        VolumeRequest::Create {
+            parent: ROOT_INODE,
+            name: "zero_inst.txt".into(),
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            exclusive: true,
+        },
+    )
+    .unwrap();
+    let (s7, _, _) = svc
+        .open_session_with_instance(vol_id, 0, j, PlacementEpoch(2), 0, vec![])
+        .unwrap();
+    let err_zero_inst = call(
+        &svc,
+        s7,
+        20,
+        VolumeRequest::Create {
+            parent: ROOT_INODE,
+            name: "zero_inst.txt".into(),
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            exclusive: true,
+        },
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err_zero_inst, VolumeError::AlreadyExists(_)),
+        "client_instance == 0 must not inherit applied_seqs, got {err_zero_inst:?}"
+    );
 }
