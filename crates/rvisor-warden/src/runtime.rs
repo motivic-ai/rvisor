@@ -1739,7 +1739,7 @@ impl RunningSandbox {
         if let Some(ctx) = init_fs_ctx {
             let _ = tasks.swap_fs_context(owner.handle(), ctx);
         }
-        let fs_guard = fs.snapshot_guard();
+        let mut fs_guard = fs.snapshot_guard();
         let tty = fs.tty_handle();
         let console_output = fs.console_output();
         let installed_gpus = fs.installed_gpus().map(Arc::downgrade);
@@ -1764,6 +1764,13 @@ impl RunningSandbox {
             spawner: Arc::clone(&spawner) as Arc<dyn TaskSpawner>,
             guest_cpu,
         });
+        fs_guard.kernel = Arc::downgrade(&kernel);
+        kernel.adopt_task_files(owner.handle(), &init_files);
+        for task in &extra_tasks {
+            if let Some(files) = &task.files {
+                kernel.adopt_task_files(task.owner.handle(), files);
+            }
+        }
         kernel.watch_itimers(thread_group);
         for tg in extra_tgs {
             kernel.watch_itimers(tg);
@@ -1885,6 +1892,7 @@ impl RunningSandbox {
                             for extra in extra_tasks {
                                 kernel.discard_task(extra, &thread);
                             }
+                            kernel.release_task_files(owner.handle(), &thread);
                             drop(kernel);
                             drop(runner_vdso);
                             thread.while_offline(|| net.shutdown());
@@ -2665,6 +2673,9 @@ impl<P: Platform + 'static> Drop for PreSpawnCleanupGuard<P> {
             for extra in state.extra_tasks {
                 state.kernel.discard_task(extra, &thread);
             }
+            state
+                .kernel
+                .release_task_files(state.owner.handle(), &thread);
             drop(state.kernel);
             drop(state.spawner);
             state.net.shutdown();
