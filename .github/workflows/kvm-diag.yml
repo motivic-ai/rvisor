@@ -16,7 +16,7 @@ env:
 
 jobs:
   boot:
-    name: Vivid boot diagnostic of platform-x86/boot-diag (runner sample ${{ matrix.sample }})
+    name: Vivid boot diagnostic of platform-x86/boot-diag-hv (runner sample ${{ matrix.sample }})
     runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 40
     strategy:
@@ -25,17 +25,17 @@ jobs:
         sample: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30]
     steps:
       - id: cpu
-        name: Which CPU (only Intel hosts go on; the AMD ones are done)
+        name: Which CPU (Intel hosts go on, and sample 1 whatever it is, for one AMD result)
         run: |
           grep -m1 '^vendor_id' /proc/cpuinfo
           grep -m1 -E '^model[[:space:]]+:' /proc/cpuinfo
-          if grep -q GenuineIntel /proc/cpuinfo; then echo "intel=true" >> "$GITHUB_OUTPUT"; else echo "intel=false" >> "$GITHUB_OUTPUT"; fi
+          if grep -q GenuineIntel /proc/cpuinfo || [ "${{ matrix.sample }}" = 1 ]; then echo "intel=true" >> "$GITHUB_OUTPUT"; else echo "intel=false" >> "$GITHUB_OUTPUT"; fi
 
       - name: Checkout repository
         if: steps.cpu.outputs.intel == 'true'
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          ref: 8dce4706b2a585f6924042b181028c934cff411d
+          ref: a65c4ffd4f38842e1fc26289bd81eab9bcfa42a1
 
       - name: Read pinned Rust toolchain from rust-toolchain.toml
         if: steps.cpu.outputs.intel == 'true'
