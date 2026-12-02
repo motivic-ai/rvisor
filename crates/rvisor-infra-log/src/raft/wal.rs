@@ -45,10 +45,11 @@ const WAL_VERSION: u16 = 3;
 const WAL_HEADER_LEN: usize = 32;
 
 const REC_MAGIC: [u8; 4] = *b"RREC";
-/// `magic[4] + body_len[4] + crc32[4] + group_start[8]`. `group_start` is the file offset of
-/// the first record written by the same group commit. The checksum covers the file's salt,
-/// `group_start` and the body.
-const REC_PREFIX_LEN: usize = 20;
+/// `magic[4] + body_len[4] + body_crc32[4] + group_start[8] + prefix_crc32[4]`. `group_start` is
+/// the file offset of the first record written by the same group commit. Both checksums are
+/// seeded from the file's salt. The second covers the 20 bytes before it, so a prefix this
+/// file's writer wrote can be told from payload bytes without reading a body.
+const REC_PREFIX_LEN: usize = 24;
 
 /// Step by which the WAL file is grown under `fdatasync` durability.
 pub const WAL_EXTENT: u64 = 1 << 20;
@@ -105,10 +106,26 @@ impl WalGrowth {
     pub const DEFAULT: Self = Self::ZeroFill(WAL_EXTENT);
 }
 
-/// Checksum context of the records one group commit writes.
+/// Checksum seeds of one WAL file, taken from the two halves of its salt.
+#[derive(Copy, Clone)]
+struct Seeds {
+    body: u32,
+    prefix: u32,
+}
+
+impl Seeds {
+    fn from_salt(salt: &[u8]) -> Self {
+        Self {
+            body: crc32_ieee(&salt[0..4]),
+            prefix: crc32_ieee(&salt[4..8]),
+        }
+    }
+}
+
+/// What the records one group commit writes have in common.
 #[derive(Copy, Clone)]
 struct GroupCtx {
-    crc_seed: u32,
+    seeds: Seeds,
     group_start: u64,
 }
 
@@ -122,7 +139,7 @@ pub struct RaftWal {
     committed_len: u64,
     reserved_len: u64,
     growth: WalGrowth,
-    crc_seed: u32,
+    seeds: Seeds,
     stage: Vec<u8>,
     bytes_written: Arc<AtomicU64>,
     sync_count: Arc<AtomicU64>,
@@ -215,7 +232,7 @@ impl RaftWal {
             committed_len: open.len,
             reserved_len: open.reserved_len,
             growth,
-            crc_seed: open.crc_seed,
+            seeds: open.seeds,
             stage: Vec::with_capacity(1024 * 1024),
             bytes_written: Arc::new(AtomicU64::new(0)),
             sync_count: Arc::new(AtomicU64::new(0)),
@@ -242,7 +259,7 @@ impl RaftWal {
 
     fn group_ctx(&self) -> GroupCtx {
         GroupCtx {
-            crc_seed: self.crc_seed,
+            seeds: self.seeds,
             group_start: self.committed_len,
         }
     }
@@ -251,7 +268,7 @@ impl RaftWal {
         self.file = open.file;
         self.committed_len = open.len;
         self.reserved_len = open.reserved_len;
-        self.crc_seed = open.crc_seed;
+        self.seeds = open.seeds;
     }
 
     /// Make the file at least `end` bytes long, in whole extents, with zeros after the records.
@@ -769,12 +786,12 @@ struct OpenWal {
     file: File,
     len: u64,
     reserved_len: u64,
-    crc_seed: u32,
+    seeds: Seeds,
 }
 
-/// A header for a new WAL file and the checksum seed of its records. The salt is new for every
+/// A header for a new WAL file and the checksum seeds of its records. The salt is new for every
 /// file, so bytes that are not this file's records do not pass as its records.
-fn new_wal_header(base_index: u64, base_term: LeaderTerm) -> ([u8; WAL_HEADER_LEN], u32) {
+fn new_wal_header(base_index: u64, base_term: LeaderTerm) -> ([u8; WAL_HEADER_LEN], Seeds) {
     let salt = RandomState::new().build_hasher().finish().to_le_bytes();
     let mut hdr = [0u8; WAL_HEADER_LEN];
     hdr[0..4].copy_from_slice(&WAL_MAGIC);
@@ -783,7 +800,7 @@ fn new_wal_header(base_index: u64, base_term: LeaderTerm) -> ([u8; WAL_HEADER_LE
     hdr[8..16].copy_from_slice(&base_index.to_le_bytes());
     hdr[16..24].copy_from_slice(&base_term.0.to_le_bytes());
     hdr[24..32].copy_from_slice(&salt);
-    (hdr, crc32_ieee(&salt))
+    (hdr, Seeds::from_salt(&salt))
 }
 
 fn create_fresh_wal(
@@ -798,14 +815,14 @@ fn create_fresh_wal(
         .truncate(true)
         .open(path)
         .map_err(io_err)?;
-    let (hdr, crc_seed) = new_wal_header(base_index, base_term);
+    let (hdr, seeds) = new_wal_header(base_index, base_term);
     file.write_all(&hdr).map_err(io_err)?;
     file.sync_all().map_err(io_err)?;
     Ok(OpenWal {
         file,
         len: WAL_HEADER_LEN as u64,
         reserved_len: WAL_HEADER_LEN as u64,
-        crc_seed,
+        seeds,
     })
 }
 
@@ -817,10 +834,10 @@ fn rotate_wal_file(
     suffix: &[LogEntry],
 ) -> Result<OpenWal, RaftError> {
     let mut rotated_buf = Vec::with_capacity(WAL_HEADER_LEN + 64 + suffix.len() * 128);
-    let (hdr, crc_seed) = new_wal_header(snap.last_included_index, snap.last_included_term);
+    let (hdr, seeds) = new_wal_header(snap.last_included_index, snap.last_included_term);
     rotated_buf.extend_from_slice(&hdr);
     let ctx = GroupCtx {
-        crc_seed,
+        seeds,
         group_start: WAL_HEADER_LEN as u64,
     };
     encode_hard_state_record(&mut rotated_buf, ctx, hs);
@@ -859,7 +876,7 @@ fn rotate_wal_file(
         file,
         len,
         reserved_len: len,
-        crc_seed,
+        seeds,
     })
 }
 
@@ -884,23 +901,22 @@ fn merge_hard_state(wal_hs: HardState, snap_hs: HardState) -> Result<HardState, 
     }
 }
 
-fn record_crc(ctx: GroupCtx, body: &[u8]) -> u32 {
-    crc32_update(
-        crc32_update(ctx.crc_seed, &ctx.group_start.to_le_bytes()),
-        body,
-    )
+fn prefix_crc(seeds: Seeds, prefix: &[u8]) -> u32 {
+    crc32_update(seeds.prefix, &prefix[..20])
 }
 
-fn write_record_prefix(prefix: &mut [u8], ctx: GroupCtx, body_len: usize, crc: u32) {
+fn write_record_prefix(prefix: &mut [u8], ctx: GroupCtx, body: &[u8]) {
     prefix[0..4].copy_from_slice(&REC_MAGIC);
-    prefix[4..8].copy_from_slice(&(body_len as u32).to_le_bytes());
-    prefix[8..12].copy_from_slice(&crc.to_le_bytes());
+    prefix[4..8].copy_from_slice(&(body.len() as u32).to_le_bytes());
+    prefix[8..12].copy_from_slice(&crc32_update(ctx.seeds.body, body).to_le_bytes());
     prefix[12..20].copy_from_slice(&ctx.group_start.to_le_bytes());
+    let crc = prefix_crc(ctx.seeds, prefix);
+    prefix[20..24].copy_from_slice(&crc.to_le_bytes());
 }
 
 fn push_framed_record(buf: &mut Vec<u8>, ctx: GroupCtx, body: &[u8]) {
     let mut prefix = [0u8; REC_PREFIX_LEN];
-    write_record_prefix(&mut prefix, ctx, body.len(), record_crc(ctx, body));
+    write_record_prefix(&mut prefix, ctx, body);
     buf.extend_from_slice(&prefix);
     buf.extend_from_slice(body);
 }
@@ -935,7 +951,6 @@ fn encode_entry_record(
     }
     let start_prefix = buf.len();
     buf.resize(start_prefix + REC_PREFIX_LEN, 0);
-    let body_start = buf.len();
     buf.push(REC_KIND_ENTRY);
     buf.extend_from_slice(&entry.index.to_le_bytes());
     buf.extend_from_slice(&entry.term.0.to_le_bytes());
@@ -943,8 +958,8 @@ fn encode_entry_record(
     buf.extend_from_slice(&(entry.payload.len() as u32).to_le_bytes());
     buf.extend_from_slice(&entry.payload);
 
-    let crc = record_crc(ctx, &buf[body_start..]);
-    write_record_prefix(&mut buf[start_prefix..body_start], ctx, body_len, crc);
+    let (prefix, body) = buf[start_prefix..].split_at_mut(REC_PREFIX_LEN);
+    write_record_prefix(prefix, ctx, body);
     Ok(())
 }
 
@@ -958,18 +973,23 @@ fn record_end(raw: &[u8], offset: usize) -> Option<usize> {
     (body_len != 0 && body_len <= MAX_WAL_RECORD_BODY).then_some(offset + REC_PREFIX_LEN + body_len)
 }
 
+/// The group and the end of the record whose prefix is at `offset`, if this file's writer wrote
+/// that prefix. The body is not read.
+fn written_prefix(raw: &[u8], offset: usize, seeds: Seeds) -> Option<(u64, usize)> {
+    let end = record_end(raw, offset)?;
+    let prefix = &raw[offset..offset + REC_PREFIX_LEN];
+    let crc = u32::from_le_bytes(prefix[20..24].try_into().unwrap());
+    let group_start = u64::from_le_bytes(prefix[12..20].try_into().unwrap());
+    (prefix_crc(seeds, prefix) == crc).then_some((group_start, end))
+}
+
 /// The record at `offset`, if those bytes are one: its group's start, its body, and where the
 /// next record would begin.
-fn read_record(raw: &[u8], offset: usize, crc_seed: u32) -> Option<(u64, &[u8], usize)> {
-    let end = record_end(raw, offset)?;
+fn read_record(raw: &[u8], offset: usize, seeds: Seeds) -> Option<(u64, &[u8], usize)> {
+    let (group_start, end) = written_prefix(raw, offset, seeds)?;
     let body = raw.get(offset + REC_PREFIX_LEN..end)?;
     let crc = u32::from_le_bytes(raw[offset + 8..offset + 12].try_into().unwrap());
-    let group_start = u64::from_le_bytes(raw[offset + 12..offset + 20].try_into().unwrap());
-    let ctx = GroupCtx {
-        crc_seed,
-        group_start,
-    };
-    (record_crc(ctx, body) == crc).then_some((group_start, body, end))
+    (crc32_update(seeds.body, body) == crc).then_some((group_start, body, end))
 }
 
 /// Decide what the bytes from `end` on are, given that they are not all zero and do not begin
@@ -981,14 +1001,15 @@ fn read_record(raw: &[u8], offset: usize, crc_seed: u32) -> Option<(u64, &[u8], 
 /// were once durable.
 ///
 /// A record of a later group names a group that starts after `end` and not after the record
-/// itself. Only a prefix that names such an offset is checksummed, so what a payload holds does
-/// not decide the outcome unless it names offsets of this file.
+/// itself. The scan looks at every `RREC` in the tail but reads a body only behind a prefix
+/// that verifies under this file's salt and names such a group. The writer wrote those, and its
+/// records do not overlap, so the work is one pass over the tail plus each later record once,
+/// and no payload can add to it or decide the outcome.
 ///
 /// Damage to reserved space is judged by where it is: non-zero bytes where the next record's
 /// prefix would be are refused, and non-zero bytes further on, in a sector of their own, are
 /// cut off as a torn tail.
-fn check_unfinished_group(raw: &[u8], end: usize, crc_seed: u32) -> Result<(), RaftError> {
-    let mut checksummed = 0usize;
+fn check_unfinished_group(raw: &[u8], end: usize, seeds: Seeds) -> Result<(), RaftError> {
     let mut from = end + 1;
     while let Some(found) = raw[from.min(raw.len())..]
         .windows(REC_MAGIC.len())
@@ -996,21 +1017,13 @@ fn check_unfinished_group(raw: &[u8], end: usize, crc_seed: u32) -> Result<(), R
     {
         let at = from + found;
         from = at + 1;
-        let Some(record_end) = record_end(raw, at).filter(|&e| e <= raw.len()) else {
+        let Some((group_start, _)) = written_prefix(raw, at, seeds) else {
             continue;
         };
-        let group_start = u64::from_le_bytes(raw[at + 12..at + 20].try_into().unwrap());
-        if group_start <= end as u64 || group_start > at as u64 {
-            continue;
-        }
-        // Prefixes that pass must still not make recovery quadratic.
-        checksummed += record_end - at;
-        if checksummed > 4 * raw.len() {
-            return Err(RaftError::Corruption(format!(
-                "raft WAL tail after offset {end} holds too many record-like sequences"
-            )));
-        }
-        if read_record(raw, at, crc_seed).is_some() {
+        if group_start > end as u64
+            && group_start <= at as u64
+            && read_record(raw, at, seeds).is_some()
+        {
             return Err(RaftError::Corruption(format!(
                 "corrupt raft WAL record at offset {end}: the group commit at offset \
                  {group_start} was written after it"
@@ -1063,14 +1076,14 @@ fn recover_existing_wal(
 
     if raw.is_empty() {
         file.seek(SeekFrom::Start(0)).map_err(io_err)?;
-        let (hdr, crc_seed) = new_wal_header(snap_index, snap_term);
+        let (hdr, seeds) = new_wal_header(snap_index, snap_term);
         file.write_all(&hdr).map_err(io_err)?;
         file.sync_all().map_err(io_err)?;
         let open = OpenWal {
             file,
             len: WAL_HEADER_LEN as u64,
             reserved_len: WAL_HEADER_LEN as u64,
-            crc_seed,
+            seeds,
         };
         return Ok((open, HardState::default(), Vec::new(), false));
     }
@@ -1108,14 +1121,14 @@ fn recover_existing_wal(
             wal_base_term.0
         )));
     }
-    let crc_seed = crc32_ieee(&raw[24..32]);
+    let seeds = Seeds::from_salt(&raw[24..32]);
 
     let mut hard_state = HardState::default();
     let mut raw_entries: Vec<LogEntry> = Vec::new();
     let mut offset = WAL_HEADER_LEN;
     let mut group = offset;
 
-    while let Some((group_start, body, record_end)) = read_record(&raw, offset, crc_seed) {
+    while let Some((group_start, body, record_end)) = read_record(&raw, offset, seeds) {
         if group_start != offset as u64 && group_start != group as u64 {
             return Err(RaftError::Corruption(format!(
                 "raft WAL record at offset {offset} names a group commit at offset {group_start}"
@@ -1200,7 +1213,7 @@ fn recover_existing_wal(
     let valid_len = offset as u64;
     let mut reserved_len = raw.len() as u64;
     if raw[offset..].iter().any(|&b| b != 0) {
-        check_unfinished_group(&raw, offset, crc_seed)?;
+        check_unfinished_group(&raw, offset, seeds)?;
         file.set_len(valid_len).map_err(io_err)?;
         file.sync_all().map_err(io_err)?;
         reserved_len = valid_len;
@@ -1257,7 +1270,7 @@ fn recover_existing_wal(
         file,
         len: valid_len,
         reserved_len,
-        crc_seed,
+        seeds,
     };
     Ok((open, hard_state, entries, needs_rotation))
 }
@@ -2032,7 +2045,7 @@ mod tests {
 
     #[test]
     fn wal_recovers_from_an_interrupted_group_that_crosses_an_extent() {
-        // 32 + (20 + 22 + 3900) = 3974 bytes synced, so the next group crosses the 4096 extent.
+        // 32 + (24 + 22 + 3900) = 3978 bytes synced, so the next group crosses the 4096 extent.
         let groups: [&[usize]; 2] = [&[3900], &[100, 200, 300]];
         let (images, _) = committed_images(&groups);
         assert_eq!((images[1].len(), images[2].len()), (4096, 8192));
@@ -2040,9 +2053,9 @@ mod tests {
         // The same with the file still at its old length.
         assert!(assert_interrupted_group_recovers(&groups, true) >= 4);
 
-        // 32 + (20 + 22 + 4012) = 4086 bytes synced: the next group's first prefix straddles
+        // 32 + (24 + 22 + 4008) = 4086 bytes synced: the next group's first prefix straddles
         // the old end of the file, and the extension did not reach the disk.
-        let groups: [&[usize]; 2] = [&[4012], &[100, 200]];
+        let groups: [&[usize]; 2] = [&[4008], &[100, 200]];
         assert!(assert_interrupted_group_recovers(&groups, true) >= 2);
         let (images, entries) = committed_images(&groups);
         let mut image = images[2][..4096].to_vec();
@@ -2079,6 +2092,7 @@ mod tests {
                 ("body_len", 4),
                 ("crc", 8),
                 ("group_start", 12),
+                ("prefix_crc", 20),
                 ("body", REC_PREFIX_LEN + 3),
             ] {
                 let mut damaged = image.clone();
@@ -2100,7 +2114,7 @@ mod tests {
     fn wal_refuses_a_nonzero_mismatch_in_the_final_group() {
         let (images, _) = committed_images(&[&[60], &[70, 80]]);
         let last_group = images[1].iter().rposition(|&b| b != 0).unwrap() + 1;
-        for at in [0, 4, 8, 12, REC_PREFIX_LEN + 3] {
+        for at in [0, 4, 8, 12, 20, REC_PREFIX_LEN + 3] {
             let mut damaged = images[2].clone();
             damaged[last_group + at] ^= 0x10;
             let (_dir, opened) = recover_image(&damaged);
@@ -2110,8 +2124,8 @@ mod tests {
             );
         }
 
-        // The group a record names is under its checksum: the second record of the group made
-        // to name itself, which the walk would accept as the start of a group, is refused.
+        // The group a record names is under the prefix checksum: the second record of the group
+        // made to name itself, which the walk would accept as the start of a group, is refused.
         let second = last_group + REC_PREFIX_LEN + 22 + 70;
         let mut damaged = images[2].clone();
         assert_eq!(damaged[second..second + 4], REC_MAGIC);
@@ -2128,14 +2142,14 @@ mod tests {
     fn wal_refuses_a_valid_record_that_names_a_group_it_cannot_belong_to() {
         let (images, _) = committed_images(&[&[60], &[70]]);
         let image = &images[2];
-        let crc_seed = crc32_ieee(&image[24..32]);
+        let seeds = Seeds::from_salt(&image[24..32]);
         let second = images[1].iter().rposition(|&b| b != 0).unwrap() + 1;
         let end = image.iter().rposition(|&b| b != 0).unwrap() + 1;
         let body = image[second + REC_PREFIX_LEN..end].to_vec();
 
         for (names, refused) in [(second, false), (WAL_HEADER_LEN, false), (second - 1, true)] {
             let ctx = GroupCtx {
-                crc_seed,
+                seeds,
                 group_start: names as u64,
             };
             let mut rewritten = image[..second].to_vec();
@@ -2161,8 +2175,8 @@ mod tests {
     fn wal_keeps_reserved_space_across_reopen_and_fills_an_extent_exactly() {
         let dir = TempDir::new("reserved");
         let path = dir.0.join(WAL_FILE_NAME);
-        // 32 + (20 + 22 + 4022) = 4096: the record ends where the extent does.
-        let first = group_of(1, &[4022]);
+        // 32 + (24 + 22 + 4018) = 4096: the record ends where the extent does.
+        let first = group_of(1, &[4018]);
         let second = group_of(2, &[10]);
         {
             let (mut wal, _) = open_small(&dir.0).unwrap();
@@ -2360,11 +2374,11 @@ mod tests {
     }
 
     #[test]
-    fn wal_tail_scan_is_bounded_when_prefixes_name_offsets_of_this_file() {
+    fn wal_tail_scan_reads_no_body_behind_a_prefix_this_file_did_not_write() {
         // A torn group whose surviving sectors are packed with prefixes that each claim a large
-        // body and name an offset a later group could start at: the scan gives up instead of
-        // checksumming the tail once per prefix.
-        let (images, _) = committed_images(&[&[40]]);
+        // body and name an offset a later group could start at. None verifies under the file's
+        // salt, so no body is checksummed: the tail is read once and the log opens.
+        let (images, entries) = committed_images(&[&[40]]);
         let mut image = images[1].clone();
         let end = image.iter().rposition(|&b| b != 0).unwrap() + 1;
         image.resize(1 << 20, 0);
@@ -2375,14 +2389,39 @@ mod tests {
         }
         let begun = std::time::Instant::now();
         let (_dir, opened) = recover_image(&image);
-        match opened {
-            Err(RaftError::Corruption(msg)) => assert_eq!(
-                msg,
-                format!("raft WAL tail after offset {end} holds too many record-like sequences")
-            ),
-            Err(other) => panic!("{other:?}"),
-            Ok(_) => panic!("opened"),
-        }
+        assert_eq!(opened.unwrap().1.entries, entries);
         assert!(begun.elapsed() < std::time::Duration::from_secs(20));
+    }
+
+    /// The orchestrator's fixture from the review of #2025: the ordinary writer, one synced
+    /// group, then a group whose first sector is lost, with record-shaped bytes that name
+    /// offset 512 in the last entry's payload.
+    #[test]
+    fn recover_real_torn_group_with_embedded_range_headers() {
+        for candidates in [0usize, 4, 5, 8] {
+            let dir = TempDir::new("embedded-range-headers");
+            let path = dir.0.join(WAL_FILE_NAME);
+            let (mut wal, _) = RaftWal::open_and_recover(&dir.0, WalDurability::Fdatasync).unwrap();
+            let synced = group_of(1, &[40]);
+            let expected = synced.entries.clone();
+            wal.apply_persist_group(&[synced]).unwrap();
+            let before = fs::read(&path).unwrap();
+            let mut next = group_of(2, &[900, 200]);
+            let header = record_like(900_000, 512);
+            let (chunks, _) = next.entries[1].payload.as_chunks_mut::<REC_PREFIX_LEN>();
+            for bytes in chunks.iter_mut().take(candidates) {
+                *bytes = header;
+            }
+            wal.apply_persist_group(&[next]).unwrap();
+            drop(wal);
+            let mut after = fs::read(&path).unwrap();
+            assert_eq!(before.len(), WAL_EXTENT as usize);
+            assert_eq!(before.len(), after.len());
+            after[..SECTOR].copy_from_slice(&before[..SECTOR]);
+            fs::write(&path, after).unwrap();
+            let (_, recovered) = RaftWal::open_and_recover(&dir.0, WalDurability::Fdatasync)
+                .unwrap_or_else(|e| panic!("{candidates} embedded headers: {e:?}"));
+            assert_eq!(recovered.entries, expected);
+        }
     }
 }

@@ -928,7 +928,7 @@ fn cluster_wal_crash_restart_recovery_and_torn_tail_truncation() {
         let raw = fs::read(&wal_path).expect("read victim raft.wal");
         let mut end = 32;
         while raw.get(end..end + 4) == Some(&b"RREC"[..]) {
-            end += 20 + u32::from_le_bytes(raw[end + 4..end + 8].try_into().unwrap()) as usize;
+            end += 24 + u32::from_le_bytes(raw[end + 4..end + 8].try_into().unwrap()) as usize;
         }
         assert!(end > 32 && raw[end..].iter().all(|&b| b == 0));
         let mut torn = Vec::new();
