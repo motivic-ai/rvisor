@@ -5,7 +5,7 @@
 //! `VmRSS`, throughput, p50/p99 latency, and `NotLeader` redirect count.
 //!
 //! Run with:
-//! `cargo test --release -p rvisor-infra-data --test raft_rss_bench -- --ignored --nocapture --test-threads=1`
+//! `cargo bench -p rvisor-infra-data --bench raft_rss`
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -387,8 +387,6 @@ fn run_trial(trial: usize, durability: &str, duration: Duration) -> TrialResult 
     }
 }
 
-#[test]
-#[ignore = "benchmark: cargo test --release -p rvisor-infra-data --test raft_rss_bench -- --ignored --nocapture --test-threads=1"]
 fn bench_3node_raft_ring_append_rss_and_compaction() {
     let durability =
         std::env::var("RVISOR_RSS_BENCH_DURABILITY").unwrap_or_else(|_| "fdatasync".into());
@@ -448,4 +446,24 @@ fn bench_3node_raft_ring_append_rss_and_compaction() {
     println!(
         "SUMMARY: mib/s={min_mib_s:.1}-{max_mib_s:.1} p99_us={min_p99}-{max_p99} redirects={total_redirects} errors={total_errors} max_vmhwm_mib={min_hwm:.1}-{max_hwm:.1}"
     );
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args()
+        .skip(1)
+        .filter(|a| a != "--bench")
+        .collect();
+    match args.as_slice() {
+        [] => bench_3node_raft_ring_append_rss_and_compaction(),
+        [case] if case == "bench_3node_raft_ring_append_rss_and_compaction" => {
+            bench_3node_raft_ring_append_rss_and_compaction();
+        }
+        _ => {
+            eprintln!(
+                "unknown raft_rss bench argument: {}\nvalid cases: bench_3node_raft_ring_append_rss_and_compaction",
+                args.join(" ")
+            );
+            std::process::exit(1);
+        }
+    }
 }
