@@ -7926,9 +7926,11 @@ session backlog. No run here ran `res-100k` with that scheduler line, and none i
   many frames the reader had counted that the main loop had not yet taken, which can include one it has not
   queued yet. Both are a sample of one frame. A fence that a timer fires carries the sample of the last
   control-plane frame handled, however long ago that was, or the initial zeros; a fence inside a reply's handler
-  carries that reply's; both print `cause=lease_expired`, so the line does not say which it was. `sent_frames`
-  is cumulative: the frames handed to a flush towards the scheduler since the join, renewals included, counted
-  before the batch is encoded and written, and a line carries the count before the flush that follows it.
+  carries that reply's. A timer expiry and an accepted reply that had already expired when it arrived both print
+  `cause=lease_expired`, so that line does not say which of the two it was; a reply's handler that fences for
+  another reason prints `renewal_refused` or `invalid_window`. `sent_frames` is cumulative: the frames handed to
+  a flush towards the scheduler since the join, renewals included, counted before the batch is encoded and
+  written, and a line carries the count before the flush that follows it.
 - **The scheduler's fifth line** (#2394): one reader thread per worker takes frames off the socket in order,
   answers a renewal itself, and hands every other frame to that worker's session thread through a queue of 4,096
   frames, waiting when it is full. The reader sums the time it waited for room, and the frames it handed over that
@@ -7996,7 +7998,8 @@ to make the full backlog the first thing to remove, and not enough to say it is 
   it: each is the inbound sample printed at a fence, in whole milliseconds.
 - The order of events across processes. By the watcher's stamps the first line of each worker appeared 8 to 22 s
   after the fences; that compares two clocks and an uncommitted watcher, and the scheduler queues the line for a
-  separate writer after the renewal's handler has queued its reply.
+  separate writer after the renewal's handler has attempted to queue its reply (it does not look at whether the
+  reply was accepted).
 - The fifth line sums only the reader's waits for room. It does not time a renewal that is late with the backlog
   not full, the reply's way back, or one request.
 - "Frames divided by wait" (127 to 179 a second on the first lines) is a ratio on the reader's side: the frames it
