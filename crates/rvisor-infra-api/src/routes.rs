@@ -2444,7 +2444,7 @@ fn snapshot_job(
     if record_owner {
         state
             .backend
-            .record_manifest_owner(job_id, resp.manifest.digest)
+            .record_manifest_owner(job_id, resp.manifest.digest, q.incarnation)
             .and_then(|recorded| recorded.map_err(BackendError::new))
             .map_err(SnapshotOpError::BackendUnavailable)?;
     }
