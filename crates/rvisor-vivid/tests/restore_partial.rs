@@ -13,7 +13,7 @@ use std::io::{self, Cursor, Seek, SeekFrom, Write};
 use std::os::fd::AsFd;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -138,6 +138,7 @@ fn make_cfg(ram_bytes: u64) -> MachineConfig {
         },
         root_disk: None,
         output_capacity: 4096,
+        agent_channel: None,
     }
 }
 
@@ -727,6 +728,7 @@ fn restore_partial_whole_image_missing_linux_guest() {
             },
             root_disk: Some(block),
             output_capacity: 0,
+            agent_channel: None,
         }
     };
 
@@ -1262,4 +1264,495 @@ fn restore_partial_empty_missing_matches_mapped_and_spawns_no_watcher() {
         tasks_before,
         "threads leaked after empty-missing partial machine drop"
     );
+}
+
+type NoResolver = fn(u64, u64) -> io::Result<()>;
+
+struct SetOnDrop<'a>(&'a AtomicBool);
+
+impl Drop for SetOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
+/// A closed handle refuses every call, whatever its arguments.
+fn assert_closed(handle: &RamImage, file: &File, what: &str) {
+    let ps = dirty_page_bytes();
+    let page = vec![0xa5u8; ps as usize];
+    for off in [0, READ_BASE, FAIL_ADDR] {
+        assert_eq!(
+            handle.fill(off, &page),
+            Err(Error::RamImageClosed),
+            "{what}: fill at {off:#x}"
+        );
+        assert_eq!(
+            handle.map_piece(off, file.as_fd(), off, ps),
+            Err(Error::RamImageClosed),
+            "{what}: map_piece at {off:#x}"
+        );
+    }
+    assert_eq!(
+        handle.fill(1, &[1]),
+        Err(Error::RamImageClosed),
+        "{what}: unaligned fill"
+    );
+}
+
+/// Restores with one missing range: `prepare` maps the rest of the image, leaves a clone of the
+/// handle in `kept`, and the resolver fills the faulting page from the image.
+fn restore_all_but_one_range(
+    state: &[u8],
+    img: &Arc<File>,
+    missing: (u64, u64),
+    kept: &Arc<Mutex<Option<RamImage>>>,
+) -> Option<rvisor_vivid::x86_64::PreparedMachine> {
+    let img_p = Arc::clone(img);
+    let kept_p = Arc::clone(kept);
+    let (start, len) = missing;
+    restore_partial_or_skip(make_cfg(MIN_RAM_BYTES), state, &[missing], move |handle| {
+        handle
+            .map_piece(0, img_p.as_fd(), 0, start)
+            .map_err(io::Error::other)?;
+        let end = start + len;
+        handle
+            .map_piece(end, img_p.as_fd(), end, MIN_RAM_BYTES - end)
+            .map_err(io::Error::other)?;
+        *kept_p.lock().expect("kept lock") = Some(handle.clone());
+        Ok(move |image_offset: u64, len: u64| {
+            let mut buf = vec![0u8; len as usize];
+            img_p.read_exact_at(&mut buf, image_offset)?;
+            handle.fill(image_offset, &buf).map_err(io::Error::other)
+        })
+    })
+}
+
+/// A clone of the handle kept past the machine places nothing: after a prepared machine is
+/// dropped, and after a started one has run, been stopped and dropped. Guest RAM is gone by
+/// then, so the refusal is what can be checked.
+#[test]
+fn restore_partial_handle_kept_past_the_machine_is_closed() {
+    if !require_kvm() {
+        return;
+    }
+
+    let ps = dirty_page_bytes();
+    let tmp = TempDir::new("kept-handle");
+    let img_path = tmp.path().join("ram.img");
+    let state = boot_and_save_guest(&build_fail_touch_guest_elf(FAIL_ADDR), &img_path);
+    let img = Arc::new(File::open(&img_path).expect("open ram.img"));
+
+    for started in [false, true] {
+        let kept = Arc::new(Mutex::new(None::<RamImage>));
+        let Some(prepared) = restore_all_but_one_range(&state, &img, (FAIL_ADDR, ps), &kept) else {
+            return;
+        };
+        let handle = kept
+            .lock()
+            .expect("kept lock")
+            .take()
+            .expect("prepare kept a clone");
+        // While the machine lives the clone serves the missing range and nothing else.
+        assert_eq!(
+            handle.fill(0, &vec![0xa5u8; ps as usize]),
+            Err(Error::RamPieceOutsideMissing {
+                image_offset: 0,
+                len: ps,
+            })
+        );
+
+        if started {
+            let mut machine = StopOnDrop(prepared.start().expect("start"));
+            assert!(
+                machine.0.wait_serial(b"!", Instant::now() + DEADLINE),
+                "guest did not read the missing page"
+            );
+            let _ = machine.0.stop();
+            drop(machine);
+        } else {
+            drop(prepared);
+        }
+        assert_closed(&handle, &img, if started { "stopped" } else { "prepared" });
+    }
+}
+
+/// When `prepare` returns an error, a clone it kept places nothing afterwards.
+#[test]
+fn restore_partial_failed_prepare_closes_the_handle() {
+    if !require_kvm() {
+        return;
+    }
+
+    let ps = dirty_page_bytes();
+    let tmp = TempDir::new("failed-prepare");
+    let img_path = tmp.path().join("ram.img");
+    let state = boot_and_save_guest(&build_fail_touch_guest_elf(FAIL_ADDR), &img_path);
+    let img = File::open(&img_path).expect("open ram.img");
+
+    let kept = Arc::new(Mutex::new(None::<RamImage>));
+    let kept_p = Arc::clone(&kept);
+    let err = X86_64Machine::restore_partial(
+        make_cfg(MIN_RAM_BYTES),
+        &state,
+        &[(FAIL_ADDR, ps)],
+        move |handle| -> io::Result<NoResolver> {
+            handle.fill(1, &[1]).map_err(io::Error::other)?;
+            *kept_p.lock().expect("kept lock") = Some(handle);
+            Err(io::Error::new(io::ErrorKind::NotFound, "prepare fails"))
+        },
+    )
+    .err()
+    .expect("restore_partial must fail when prepare does");
+    assert_eq!(err, Error::Io(io::ErrorKind::NotFound));
+
+    let handle = kept
+        .lock()
+        .expect("kept lock")
+        .take()
+        .expect("prepare kept a clone");
+    assert_closed(&handle, &img, "failed prepare");
+}
+
+/// When `prepare` panics, the panic reaches the caller and a clone it kept places nothing
+/// afterwards.
+#[test]
+fn restore_partial_panicking_prepare_closes_the_handle() {
+    if !require_kvm() {
+        return;
+    }
+
+    let ps = dirty_page_bytes();
+    let tmp = TempDir::new("panicking-prepare");
+    let img_path = tmp.path().join("ram.img");
+    let state = boot_and_save_guest(&build_fail_touch_guest_elf(FAIL_ADDR), &img_path);
+    let img = File::open(&img_path).expect("open ram.img");
+
+    let kept = Arc::new(Mutex::new(None::<RamImage>));
+    let kept_p = Arc::clone(&kept);
+    let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        X86_64Machine::restore_partial(
+            make_cfg(MIN_RAM_BYTES),
+            &state,
+            &[(FAIL_ADDR, ps)],
+            move |handle| -> io::Result<NoResolver> {
+                *kept_p.lock().expect("kept lock") = Some(handle);
+                panic!("prepare panics, as this test intends");
+            },
+        )
+        .is_ok()
+    }));
+    assert!(
+        unwound.is_err(),
+        "the panic in prepare must reach the caller"
+    );
+
+    let handle = kept
+        .lock()
+        .expect("kept lock")
+        .take()
+        .expect("prepare kept a clone");
+    assert_closed(&handle, &img, "panicking prepare");
+}
+
+/// A clone used from another thread while the machine is restored and runs: a call outside the
+/// missing ranges that begins after `restore_partial` has returned never succeeds, and the
+/// guest finds the memory it was restored with. The page the clone writes is one the guest
+/// hashes; before the return it writes the page's own bytes, afterwards other bytes.
+#[test]
+fn restore_partial_clone_on_another_thread_places_nothing_once_restored() {
+    if !require_kvm() {
+        return;
+    }
+
+    let ps = dirty_page_bytes();
+    let tmp = TempDir::new("busy-clone");
+    let img_path = tmp.path().join("ram.img");
+    let state = boot_and_save_guest(&build_pattern_guest_elf(), &img_path);
+    let img = Arc::new(File::open(&img_path).expect("open ram.img"));
+    let mut true_page = vec![0u8; ps as usize];
+    img.read_exact_at(&mut true_page, READ_BASE)
+        .expect("read the page the clone writes");
+    let junk_page = vec![0xeeu8; ps as usize];
+    let missing = (0x28_0000u64, 2 * UNIT_BYTES);
+
+    let stop = AtomicBool::new(false);
+    let restored = AtomicBool::new(false);
+    let early_ok = AtomicUsize::new(0);
+    let late_ok = AtomicUsize::new(0);
+    let late_refused = AtomicUsize::new(0);
+    let unexpected = Mutex::new(Vec::<String>::new());
+    let (handle_tx, handle_rx) = mpsc::channel::<RamImage>();
+
+    thread::scope(|scope| {
+        let _stop = SetOnDrop(&stop);
+        let (stop, restored, unexpected) = (&stop, &restored, &unexpected);
+        let (early_ok, late_ok, late_refused) = (&early_ok, &late_ok, &late_refused);
+        let (junk_page, true_page) = (&junk_page, &true_page);
+        scope.spawn(move || {
+            let Ok(handle) = handle_rx.recv() else {
+                return;
+            };
+            while !stop.load(Ordering::SeqCst) {
+                let late = restored.load(Ordering::SeqCst);
+                let bytes = if late { junk_page } else { true_page };
+                match (late, handle.fill(READ_BASE, bytes)) {
+                    (false, Ok(())) => early_ok.fetch_add(1, Ordering::SeqCst),
+                    (true, Ok(())) => late_ok.fetch_add(1, Ordering::SeqCst),
+                    (true, Err(Error::RamPieceOutsideMissing { .. } | Error::RamImageClosed)) => {
+                        late_refused.fetch_add(1, Ordering::SeqCst)
+                    }
+                    (false, Err(Error::RamPieceOutsideMissing { .. } | Error::RamImageClosed)) => 0,
+                    (_, Err(other)) => {
+                        unexpected
+                            .lock()
+                            .expect("unexpected lock")
+                            .push(format!("{other:?}"));
+                        0
+                    }
+                };
+            }
+        });
+
+        let img_p = Arc::clone(&img);
+        let prepared = match X86_64Machine::restore_partial(
+            make_cfg(MIN_RAM_BYTES),
+            &state,
+            &[missing],
+            move |handle| {
+                let (start, len) = missing;
+                handle
+                    .map_piece(0, img_p.as_fd(), 0, start)
+                    .map_err(io::Error::other)?;
+                let end = start + len;
+                handle
+                    .map_piece(end, img_p.as_fd(), end, MIN_RAM_BYTES - end)
+                    .map_err(io::Error::other)?;
+                handle_tx
+                    .send(handle.clone())
+                    .map_err(|_| io::Error::other("the other thread is gone"))?;
+                let deadline = Instant::now() + DEADLINE;
+                while early_ok.load(Ordering::SeqCst) == 0 {
+                    if Instant::now() > deadline {
+                        return Err(io::Error::other("the clone never placed inside prepare"));
+                    }
+                    thread::yield_now();
+                }
+                Ok(move |image_offset: u64, len: u64| {
+                    let mut buf = vec![0u8; len as usize];
+                    img_p.read_exact_at(&mut buf, image_offset)?;
+                    handle.fill(image_offset, &buf).map_err(io::Error::other)
+                })
+            },
+        ) {
+            Ok(prepared) => prepared,
+            Err(Error::Platform(PlatformError::Unsupported)) => {
+                eprintln!("skipping restore_partial test: kernel-mode userfaultfd unavailable");
+                return;
+            }
+            Err(err) => panic!("unexpected restore_partial error: {err:?}"),
+        };
+        restored.store(true, Ordering::SeqCst);
+
+        let mut machine = StopOnDrop(prepared.start().expect("start"));
+        assert!(
+            machine.0.wait_serial(b"!", Instant::now() + DEADLINE),
+            "guest did not reply"
+        );
+        let deadline = Instant::now() + DEADLINE;
+        while late_refused.load(Ordering::SeqCst) < 1000 && Instant::now() < deadline {
+            thread::yield_now();
+        }
+        let reply = String::from_utf8(machine.0.serial_output().snapshot()).expect("utf8 reply");
+        assert_eq!(machine.0.stop(), MachineExit::Stopped);
+        drop(machine);
+
+        assert_eq!(
+            reply,
+            expected_pattern_reply(),
+            "the guest's memory changed"
+        );
+        assert_eq!(
+            late_ok.load(Ordering::SeqCst),
+            0,
+            "a call that began after restore_partial returned placed bytes"
+        );
+        assert!(
+            late_refused.load(Ordering::SeqCst) >= 1000,
+            "the clone was not exercised after the restore"
+        );
+    });
+    assert_eq!(
+        *unexpected.lock().expect("unexpected lock"),
+        Vec::<String>::new()
+    );
+}
+
+/// With nothing declared missing, the handle places nothing once `prepare` has returned.
+#[test]
+fn restore_partial_with_nothing_missing_places_nothing_after_prepare() {
+    if !require_kvm() {
+        return;
+    }
+
+    let ps = dirty_page_bytes();
+    let tmp = TempDir::new("nothing-missing");
+    let img_path = tmp.path().join("ram.img");
+    let state = boot_and_save_guest(&build_pattern_guest_elf(), &img_path);
+    let img = Arc::new(File::open(&img_path).expect("open ram.img"));
+
+    let kept = Arc::new(Mutex::new(None::<RamImage>));
+    let kept_p = Arc::clone(&kept);
+    let img_p = Arc::clone(&img);
+    let prepared = X86_64Machine::restore_partial(
+        make_cfg(MIN_RAM_BYTES),
+        &state,
+        &[],
+        move |handle| -> io::Result<NoResolver> {
+            handle
+                .map_piece(0, img_p.as_fd(), 0, MIN_RAM_BYTES)
+                .map_err(io::Error::other)?;
+            *kept_p.lock().expect("kept lock") = Some(handle);
+            Ok(|_, _| Err(io::Error::other("nothing is missing")))
+        },
+    )
+    .expect("restore_partial with nothing missing");
+    let handle = kept
+        .lock()
+        .expect("kept lock")
+        .take()
+        .expect("prepare kept a clone");
+
+    let junk_page = vec![0xeeu8; ps as usize];
+    let refused = Err(Error::RamPieceOutsideMissing {
+        image_offset: READ_BASE,
+        len: ps,
+    });
+    assert_eq!(handle.fill(READ_BASE, &junk_page), refused);
+    assert_eq!(handle.map_piece(READ_BASE, img.as_fd(), 0, ps), refused);
+
+    let mut machine = StopOnDrop(prepared.start().expect("start"));
+    assert_eq!(handle.fill(READ_BASE, &junk_page), refused);
+    assert!(
+        machine.0.wait_serial(b"!", Instant::now() + DEADLINE),
+        "guest did not reply"
+    );
+    let reply = String::from_utf8(machine.0.serial_output().snapshot()).expect("utf8 reply");
+    assert_eq!(reply, expected_pattern_reply());
+    assert_eq!(machine.0.stop(), MachineExit::Stopped);
+    drop(machine);
+    assert_closed(&handle, &img, "nothing missing");
+}
+
+/// Dropping a machine whose resolver is blocked in its own I/O, while another thread keeps
+/// calling a clone of the handle, returns once the resolver does.
+#[test]
+fn restore_partial_drop_with_a_blocked_resolver_and_a_busy_clone_returns() {
+    if !require_kvm() {
+        return;
+    }
+
+    let ps = dirty_page_bytes();
+    let tmp = TempDir::new("blocked-resolver");
+    let img_path = tmp.path().join("ram.img");
+    let state = boot_and_save_guest(&build_fail_touch_guest_elf(FAIL_ADDR), &img_path);
+    let img = Arc::new(File::open(&img_path).expect("open ram.img"));
+
+    let (entered_tx, entered_rx) = mpsc::channel::<()>();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let resolver_result = Arc::new(Mutex::new(None::<Result<(), Error>>));
+    let kept = Arc::new(Mutex::new(None::<RamImage>));
+
+    let img_p = Arc::clone(&img);
+    let kept_p = Arc::clone(&kept);
+    let result_p = Arc::clone(&resolver_result);
+    let Some(prepared) = restore_partial_or_skip(
+        make_cfg(MIN_RAM_BYTES),
+        &state,
+        &[(FAIL_ADDR, ps)],
+        move |handle| {
+            handle
+                .map_piece(0, img_p.as_fd(), 0, FAIL_ADDR)
+                .map_err(io::Error::other)?;
+            let end = FAIL_ADDR + ps;
+            handle
+                .map_piece(end, img_p.as_fd(), end, MIN_RAM_BYTES - end)
+                .map_err(io::Error::other)?;
+            *kept_p.lock().expect("kept lock") = Some(handle.clone());
+            Ok(move |image_offset: u64, len: u64| {
+                let mut buf = vec![0u8; len as usize];
+                img_p.read_exact_at(&mut buf, image_offset)?;
+                let _ = entered_tx.send(());
+                let _ = release_rx.recv();
+                let res = handle.fill(image_offset, &buf);
+                *result_p.lock().expect("result lock") = Some(res);
+                res.map_err(io::Error::other)
+            })
+        },
+    ) else {
+        return;
+    };
+    let handle = kept
+        .lock()
+        .expect("kept lock")
+        .take()
+        .expect("prepare kept a clone");
+
+    let machine = StopOnDrop(prepared.start().expect("start"));
+    entered_rx
+        .recv_timeout(DEADLINE)
+        .expect("the guest never touched the missing page");
+
+    let stop = AtomicBool::new(false);
+    let calls = AtomicUsize::new(0);
+    let unexpected = Mutex::new(Vec::<String>::new());
+    let page = vec![0xa5u8; ps as usize];
+    thread::scope(|scope| {
+        let _stop = SetOnDrop(&stop);
+        scope.spawn(|| {
+            while !stop.load(Ordering::SeqCst) {
+                match handle.fill(0, &page) {
+                    Err(Error::RamPieceOutsideMissing { .. } | Error::RamImageClosed) => {}
+                    other => unexpected
+                        .lock()
+                        .expect("unexpected lock")
+                        .push(format!("{other:?}")),
+                }
+                calls.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        let (done_tx, done_rx) = mpsc::channel::<()>();
+        scope.spawn(move || {
+            drop(machine);
+            let _ = done_tx.send(());
+        });
+
+        // Let the drop get as far as it can with the resolver still blocked.
+        let early = done_rx.recv_timeout(Duration::from_millis(300)).is_ok();
+        release_tx.send(()).expect("release the resolver");
+        if !early {
+            done_rx
+                .recv_timeout(DEADLINE)
+                .expect("the drop did not return after the resolver was released");
+        }
+        let before = calls.load(Ordering::SeqCst);
+        let deadline = Instant::now() + DEADLINE;
+        while calls.load(Ordering::SeqCst) < before + 100 && Instant::now() < deadline {
+            thread::yield_now();
+        }
+        assert!(
+            calls.load(Ordering::SeqCst) >= before + 100,
+            "the clone's thread is stuck after the drop"
+        );
+    });
+
+    assert_eq!(
+        *unexpected.lock().expect("unexpected lock"),
+        Vec::<String>::new()
+    );
+    let res = resolver_result.lock().expect("result lock").take();
+    assert!(
+        matches!(res, Some(Ok(()) | Err(Error::RamImageClosed))),
+        "the released resolver's fill returned {res:?}"
+    );
+    assert_closed(&handle, &img, "blocked resolver");
 }

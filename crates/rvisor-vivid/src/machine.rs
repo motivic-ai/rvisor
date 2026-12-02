@@ -24,7 +24,9 @@ use crate::error::Error;
 use crate::mem::{GuestAddress, GuestMemory};
 use crate::mmio::{MmioTransport, REG_QUEUE_NOTIFY, validate_transport_state_against_regions};
 use crate::output::{ConsoleOutput, DEFAULT_OUTPUT_CAPACITY, lock_unpoison};
-use crate::ram_image::{RamImage, RamPiece, RegionPiece, plan_missing_ranges, plan_ram_pieces};
+use crate::ram_image::{
+    RamImage, RamPiece, RegionPiece, WatchedImage, plan_missing_ranges, plan_ram_pieces,
+};
 use crate::serial::Serial8250;
 use crate::snapshot::{
     DecodedSnapshot, DeviceSnapshotState, MachineSnapshotConfig, RootDiskSnapshotConfig,
@@ -331,14 +333,13 @@ mod private {
     use std::sync::Mutex;
 
     use rvisor_kernel_core::PlatformError;
-    use rvisor_kernel_platform::{
-        Kicker, Kvm, Machine as KvmMachine, MachineArch, MissingWatch, VmExit,
-    };
+    use rvisor_kernel_platform::{Kicker, Kvm, Machine as KvmMachine, MachineArch, VmExit};
 
     use crate::error::Error;
     use crate::loader::LoadedKernel;
     use crate::mem::{GuestAddress, GuestMemory};
     use crate::output::ConsoleOutput;
+    use crate::ram_image::WatchedImage;
     use crate::serial::Serial8250;
 
     use super::{BuiltConfig, MachineExit, MmioDeviceSlot, RunControl};
@@ -357,8 +358,9 @@ mod private {
         // `kickers` precedes `machine` so kickers drop their `RunPage` references before `machine`.
         pub(super) kickers: Vec<Kicker>,
         pub machine: KvmMachine<A>,
-        // Dropped after `machine` (and after vCPU/device threads join) and before `mem`.
-        pub(super) _missing_watches: Vec<MissingWatch>,
+        // Dropped after `machine` (and after vCPU/device threads join) and before `mem`. Its
+        // own drop closes the `RamImage` handle before the watches end.
+        pub(super) _missing_watches: Option<WatchedImage>,
         pub(super) mem: GuestMemory,
     }
 
@@ -1062,7 +1064,7 @@ fn build_unbooted<A: private::VividArch>(
 fn finish_shared<A: private::VividArch>(
     unbooted: UnbootedMachine<A>,
     cmdline: String,
-    missing_watches: Vec<rvisor_kernel_platform::MissingWatch>,
+    missing_watches: Option<WatchedImage>,
 ) -> Arc<SharedState<A>> {
     let kickers = unbooted.machine.vcpus.iter().map(|v| v.kicker()).collect();
     let total_threads = unbooted.devices.len() + unbooted.machine.vcpus.len();
@@ -1381,7 +1383,7 @@ impl<A: private::VividArch> Machine<A> {
         )?;
 
         Ok(PreparedMachine {
-            shared: finish_shared(unbooted, cmdline, Vec::new()),
+            shared: finish_shared(unbooted, cmdline, None),
         })
     }
 
@@ -1420,7 +1422,7 @@ impl<A: private::VividArch> Machine<A> {
             kvm_machine,
             None,
         )?;
-        let shared = finish_shared(unbooted, String::new(), Vec::new());
+        let shared = finish_shared(unbooted, String::new(), None);
         restore_into_shared(&shared, &validated.decoded, Some(ram))?;
         Ok(PreparedMachine { shared })
     }
@@ -1452,7 +1454,7 @@ impl<A: private::VividArch> Machine<A> {
             kvm_machine,
             Some(&planned),
         )?;
-        let shared = finish_shared(unbooted, String::new(), Vec::new());
+        let shared = finish_shared(unbooted, String::new(), None);
         restore_into_shared(&shared, &validated.decoded, None)?;
         Ok(PreparedMachine { shared })
     }
@@ -1467,10 +1469,20 @@ impl<A: private::VividArch> Machine<A> {
     /// when `missing` is non-empty and the host refuses `userfaultfd`, returns
     /// [`Error::Platform`]`(`[`PlatformError::Unsupported`]`)` before any guest state is restored.
     ///
+    /// `handle` and its clones place anywhere only until `prepare` returns. If `prepare` fails
+    /// or panics they are closed for good. Otherwise they are closed while the watches are set
+    /// up, serve the missing ranges for the life of the machine, and are closed again before
+    /// the machine's watches end; see [`RamImage`].
+    ///
     /// If the resolver `R` returns an error (or returns `Ok(())` without supplying the faulting
     /// page), that page becomes inaccessible: a vCPU touching it ends the machine with
     /// [`MachineExit::Error`] carrying [`FatalExit::Platform`], while a monitor or device thread
     /// touching it takes `SIGSEGV`.
+    ///
+    /// The cause of a failure does not come back through this API: an error from `prepare` is
+    /// returned as [`Error::Io`] with its kind only, and an error from the resolver shows only
+    /// as the machine's fatal exit. A caller that needs the cause records it inside `prepare`
+    /// and the resolver.
     pub fn restore_partial<P, R>(
         config: MachineConfig,
         state: &[u8],
@@ -1492,6 +1504,7 @@ impl<A: private::VividArch> Machine<A> {
             config,
             validated.console_dev,
             validated.console_handle,
+            validated.agent_channel,
             &validated.regions,
             kvm_machine,
             Some(&[]),
@@ -1499,12 +1512,15 @@ impl<A: private::VividArch> Machine<A> {
 
         let region_rams = unbooted.mem.region_rams();
         let handle = RamImage::new(&region_rams, page_size, planned_missing.merged_image_ranges)?;
-        let prepare_res = prepare(handle.clone());
-        handle.enter_missing_only();
-        let resolver = prepare_res.map_err(|err| Error::Io(err.kind()))?;
+        // Dropped on every way out of here, a panic in `prepare` included; that closes the handle.
+        let mut watched = WatchedImage::new(handle.clone());
+        let resolver = prepare(handle).map_err(|err| Error::Io(err.kind()))?;
 
-        let mut watches = Vec::with_capacity(planned_missing.per_region.len());
-        if !planned_missing.per_region.is_empty() {
+        watched.watch(|| {
+            let mut watches = Vec::with_capacity(planned_missing.per_region.len());
+            if planned_missing.per_region.is_empty() {
+                return Ok(watches);
+            }
             let resolver = Arc::new(Mutex::new(resolver));
             for region_plan in planned_missing.per_region {
                 let (_, ram) =
@@ -1524,9 +1540,10 @@ impl<A: private::VividArch> Machine<A> {
                     .map_err(Error::Platform)?;
                 watches.push(watch);
             }
-        }
+            Ok(watches)
+        })?;
 
-        let shared = finish_shared(unbooted, String::new(), watches);
+        let shared = finish_shared(unbooted, String::new(), Some(watched));
         restore_into_shared(&shared, &validated.decoded, None)?;
         Ok(PreparedMachine { shared })
     }

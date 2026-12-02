@@ -367,6 +367,9 @@ pub enum Error {
         /// Piece length in bytes.
         len: u64,
     },
+    /// The guest RAM image handle no longer places anything: `prepare` failed, the watches are
+    /// being set up, or the machine it belonged to is gone.
+    RamImageClosed,
 }
 
 impl fmt::Display for Error {
@@ -618,6 +621,7 @@ impl fmt::Display for Error {
                 f,
                 "guest RAM image range {image_offset:#x}..+{len:#x} extends outside declared missing ranges"
             ),
+            Self::RamImageClosed => write!(f, "guest RAM image handle is closed"),
         }
     }
 }

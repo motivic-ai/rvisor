@@ -4,12 +4,11 @@
 //! so callers such as the storage swath do not pull in KVM details.
 
 use core::fmt;
-use core::sync::atomic::{AtomicBool, Ordering};
 use std::fs::File;
 use std::os::fd::BorrowedFd;
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard};
 
-use rvisor_kernel_platform::GuestRam;
+use rvisor_kernel_platform::{GuestRam, MissingWatch};
 
 use crate::error::Error;
 use crate::mem::GuestAddress;
@@ -142,11 +141,30 @@ struct RamImageInner {
     ram_bytes: u64,
     page_size: u64,
     missing: Vec<(u64, u64)>,
-    // `false` inside `prepare` (places anywhere); `true` once watching starts (missing only).
-    missing_only: AtomicBool,
+    // A call holds the read side from its first check to its last placement, so a change of
+    // phase waits for calls in flight and no call straddles one.
+    phase: RwLock<Phase>,
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+enum Phase {
+    /// Inside `prepare`: places anywhere in the image.
+    Preparing,
+    /// Every missing range has a live watch: supplies missing ranges only.
+    Watching,
+    /// Places nothing.
+    Closed,
 }
 
 impl RamImageInner {
+    fn phase(&self) -> RwLockReadGuard<'_, Phase> {
+        self.phase.read().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn set_phase(&self, phase: Phase) {
+        *self.phase.write().unwrap_or_else(PoisonError::into_inner) = phase;
+    }
+
     fn is_covered_by_missing(&self, start: u64, end: u64) -> bool {
         if start >= end {
             return true;
@@ -163,6 +181,11 @@ impl RamImageInner {
 /// Inside `restore_partial`'s `prepare` callback it places resident ranges anywhere in the image
 /// (`fill` accepts any byte range). Once `prepare` returns it supplies declared missing ranges
 /// only (`fill` requires host-page alignment) and refuses calls reaching outside them.
+///
+/// The handle is closed, and every call returns [`Error::RamImageClosed`] having placed nothing,
+/// when `prepare` fails or panics, while `restore_partial` sets up the watches, when
+/// `restore_partial` fails later, and from the moment the machine is torn down. A clone on
+/// another thread sees the same phase: a call in flight completes before the phase changes.
 #[derive(Clone)]
 pub struct RamImage {
     inner: Arc<RamImageInner>,
@@ -179,10 +202,7 @@ impl fmt::Debug for RamImage {
             .field("ram_bytes", &self.inner.ram_bytes)
             .field("page_size", &self.inner.page_size)
             .field("regions", &self.inner.rams.len())
-            .field(
-                "missing_only",
-                &self.inner.missing_only.load(Ordering::Relaxed),
-            )
+            .field("phase", &*self.inner.phase())
             .finish()
     }
 }
@@ -213,13 +233,19 @@ impl RamImage {
                 ram_bytes,
                 page_size,
                 missing: merged_missing,
-                missing_only: AtomicBool::new(false),
+                phase: RwLock::new(Phase::Preparing),
             }),
         })
     }
 
-    pub(crate) fn enter_missing_only(&self) {
-        self.inner.missing_only.store(true, Ordering::Release);
+    /// Waits for calls in flight, then refuses every later one.
+    pub(crate) fn close(&self) {
+        self.inner.set_phase(Phase::Closed);
+    }
+
+    /// Opens the handle for missing ranges only. Every missing range must have a live watch.
+    pub(crate) fn start_watching(&self) {
+        self.inner.set_phase(Phase::Watching);
     }
 
     /// Returns the host page size in bytes.
@@ -236,6 +262,10 @@ impl RamImage {
         file_offset: u64,
         len: u64,
     ) -> Result<(), Error> {
+        let phase = self.inner.phase();
+        if *phase == Phase::Closed {
+            return Err(Error::RamImageClosed);
+        }
         if len == 0 {
             return Err(Error::RamPieceEmpty);
         }
@@ -275,9 +305,7 @@ impl RamImage {
                 ram_bytes: self.inner.ram_bytes,
             });
         }
-        if self.inner.missing_only.load(Ordering::Acquire)
-            && !self.inner.is_covered_by_missing(image_offset, image_end)
-        {
+        if *phase == Phase::Watching && !self.inner.is_covered_by_missing(image_offset, image_end) {
             return Err(Error::RamPieceOutsideMissing { image_offset, len });
         }
         validate_piece_file(file, file_offset, len)?;
@@ -304,6 +332,10 @@ impl RamImage {
     /// Writes `bytes` at `image_offset` during `prepare`, or fills whole host pages inside
     /// declared missing ranges after `prepare`.
     pub fn fill(&self, image_offset: u64, bytes: &[u8]) -> Result<(), Error> {
+        let phase = self.inner.phase();
+        if *phase == Phase::Closed {
+            return Err(Error::RamImageClosed);
+        }
         let len = u64::try_from(bytes.len()).map_err(|_| Error::RamPieceOutOfBounds {
             image_offset,
             len: u64::MAX,
@@ -324,7 +356,7 @@ impl RamImage {
             });
         }
 
-        let missing_only = self.inner.missing_only.load(Ordering::Acquire);
+        let missing_only = *phase == Phase::Watching;
         if missing_only {
             let ps = self.inner.page_size;
             if !image_offset.is_multiple_of(ps) {
@@ -386,6 +418,44 @@ impl RamImage {
             consumed += slice_len;
         }
         Ok(())
+    }
+}
+
+/// A machine's [`RamImage`] and the watches over its missing ranges, ended in the one safe order:
+/// the handle is closed before any watch is dropped, because a platform `map_piece` on a region
+/// with no watch replaces the mapping instead of refusing.
+pub(crate) struct WatchedImage {
+    image: RamImage,
+    watches: Vec<MissingWatch>,
+}
+
+impl WatchedImage {
+    /// Takes over `image`, still in the phase `prepare` uses.
+    pub(crate) fn new(image: RamImage) -> Self {
+        Self {
+            image,
+            watches: Vec::new(),
+        }
+    }
+
+    /// Ends `prepare`'s phase, runs `make` with the handle closed, and opens the handle for the
+    /// missing ranges once the watches `make` returns exist. If `make` fails the handle stays
+    /// closed.
+    pub(crate) fn watch(
+        &mut self,
+        make: impl FnOnce() -> Result<Vec<MissingWatch>, Error>,
+    ) -> Result<(), Error> {
+        self.image.close();
+        self.watches = make()?;
+        self.image.start_watching();
+        Ok(())
+    }
+}
+
+impl Drop for WatchedImage {
+    fn drop(&mut self) {
+        self.image.close();
+        self.watches.clear();
     }
 }
 
@@ -1040,7 +1110,7 @@ mod tests {
         handle
             .fill(ps + 5, &sentinel)
             .expect("prepare sentinel fill");
-        handle.enter_missing_only();
+        handle.start_watching();
 
         // Outside missing (both wholly outside and straddling) is refused and changes nothing.
         assert_eq!(
@@ -1139,5 +1209,141 @@ mod tests {
 
         w0.stop().expect("stop w0");
         w1.stop().expect("stop w1");
+    }
+
+    /// A change of phase waits for a call in flight, and a closed handle places nothing.
+    #[test]
+    fn close_waits_for_a_call_in_flight_and_then_everything_is_refused() {
+        use std::time::{Duration, Instant};
+
+        use rvisor_kernel_platform::dirty_page_bytes;
+
+        let ps = dirty_page_bytes();
+        let ps_usize = ps as usize;
+        let len = 32 * 1024 * 1024u64;
+        let tmp = TempDir::new("ram-image-close");
+        let file = make_sparse_file(&tmp, "piece.bin", ps);
+
+        let mut in_flight = 0;
+        for _ in 0..8 {
+            let ram = Arc::new(GuestRam::reserve(len).expect("reserve"));
+            let handle = RamImage::new(&[(GuestAddress(0), Arc::clone(&ram))], ps, Vec::new())
+                .expect("RamImage::new");
+            let bytes = vec![0x5au8; len as usize];
+            let filler = {
+                let handle = handle.clone();
+                std::thread::spawn(move || handle.fill(0, &bytes))
+            };
+            // Close once the copy has begun, so that it is in flight.
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let mut first = [0u8; 1];
+            while first[0] == 0 && !filler.is_finished() && Instant::now() < deadline {
+                ram.read(0, &mut first).expect("read first byte");
+                std::hint::spin_loop();
+            }
+            let finished_before_close = filler.is_finished();
+            handle.close();
+
+            let mut last = vec![0u8; ps_usize];
+            ram.read(len - ps, &mut last).expect("read last page");
+            match filler.join().expect("filler thread") {
+                Ok(()) => {
+                    assert!(
+                        last.iter().all(|&b| b == 0x5a),
+                        "close returned while a fill was still copying"
+                    );
+                    if !finished_before_close {
+                        in_flight += 1;
+                    }
+                }
+                Err(Error::RamImageClosed) => {
+                    assert!(last.iter().all(|&b| b == 0), "a refused fill placed bytes");
+                }
+                Err(other) => panic!("unexpected fill result: {other:?}"),
+            }
+
+            assert_eq!(handle.fill(0, &[1]), Err(Error::RamImageClosed));
+            assert_eq!(
+                handle.fill(ps, &vec![2u8; ps_usize]),
+                Err(Error::RamImageClosed)
+            );
+            assert_eq!(
+                handle.map_piece(0, file.as_fd(), 0, ps),
+                Err(Error::RamImageClosed)
+            );
+            assert_eq!(
+                handle.map_piece(1, file.as_fd(), 0, 0),
+                Err(Error::RamImageClosed)
+            );
+            let mut page0 = vec![0u8; ps_usize];
+            let mut page1 = vec![0u8; ps_usize];
+            ram.read(0, &mut page0).expect("read page 0");
+            ram.read(ps, &mut page1).expect("read page 1");
+            assert_eq!(page0, last, "a closed handle changed page 0");
+            assert_eq!(page1, last, "a closed handle changed page 1");
+        }
+        assert!(
+            in_flight > 0,
+            "no fill was in flight at any close in 8 tries"
+        );
+    }
+
+    /// The handle places nothing while its watches are made, serves only the missing ranges
+    /// once they exist, and places nothing after its owner is dropped or the making failed.
+    #[test]
+    fn the_owner_closes_the_handle_around_its_watches() {
+        use rvisor_kernel_platform::dirty_page_bytes;
+
+        let ps = dirty_page_bytes();
+        let page = vec![0x33u8; ps as usize];
+        let tmp = TempDir::new("ram-image-owner");
+        let file = make_sparse_file(&tmp, "piece.bin", ps);
+        let new_handle = || {
+            let ram = Arc::new(GuestRam::reserve(8 * ps).expect("reserve"));
+            RamImage::new(&[(GuestAddress(0), ram)], ps, vec![(2 * ps, 4 * ps)])
+                .expect("RamImage::new")
+        };
+        let assert_closed = |handle: &RamImage| {
+            for off in [0, 2 * ps] {
+                assert_eq!(handle.fill(off, &page), Err(Error::RamImageClosed));
+                assert_eq!(
+                    handle.map_piece(off, file.as_fd(), 0, ps),
+                    Err(Error::RamImageClosed)
+                );
+            }
+        };
+
+        let handle = new_handle();
+        let mut owner = WatchedImage::new(handle.clone());
+        handle.fill(1, &[7]).expect("fill inside prepare");
+        owner
+            .watch(|| {
+                assert_closed(&handle);
+                Ok(Vec::new())
+            })
+            .expect("watch");
+        assert_eq!(
+            handle.fill(0, &page),
+            Err(Error::RamPieceOutsideMissing {
+                image_offset: 0,
+                len: ps,
+            })
+        );
+        drop(owner);
+        assert_closed(&handle);
+
+        let handle = new_handle();
+        let mut owner = WatchedImage::new(handle.clone());
+        assert_eq!(
+            owner.watch(|| Err(Error::RamPieceEmpty)),
+            Err(Error::RamPieceEmpty)
+        );
+        assert_closed(&handle);
+        drop(owner);
+        assert_closed(&handle);
+
+        let handle = new_handle();
+        drop(WatchedImage::new(handle.clone()));
+        assert_closed(&handle);
     }
 }
