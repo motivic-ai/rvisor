@@ -36,7 +36,9 @@ use rvisor_kernel_net::tls::{
 };
 use rvisor_kernel_net::wire::{CapturedFrame, NicFrameMeta as NetNicMeta, VecTxSink};
 use rvisor_protocol::{JobId, PlacementEpoch};
-use rvisor_ring::{DEFAULT_SPIN_ITERS, NicFrameMeta as RingNicMeta, RingConfig, RingError};
+use rvisor_ring::{
+    DEFAULT_SPIN_ITERS, NicFrameMeta as RingNicMeta, RingConfig, RingError, SpinPolicy,
+};
 use rvisor_worker_switch::{
     CaptureEgressSink, CidrProto, CidrRule, DNS_TYPE_A, DNS_TYPE_AAAA, DnsMessage, DomainPattern,
     DomainRule, EgressBlock, EgressPolicy, EgressSink, InMemoryAliasDirectory,
@@ -1250,7 +1252,7 @@ fn upgrade_handover_rejects_tampered_hmac_and_wrong_magic() {
     let small_cfg = RingConfig {
         capacity: 64 * 1024,
         max_msg_len: 4096,
-        spin_iters: 0,
+        spin: SpinPolicy::Iters(0),
     };
     let (small_port, _small_warden) = SharedMemNicPort::pair_with_ring_config(small_cfg).unwrap();
     let (fds, meta) = small_port.try_clone_handover_fds().unwrap();

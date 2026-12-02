@@ -2518,8 +2518,8 @@ fn pager_client_applies_spin_budget_on_connect_and_reconnect() {
 
     // `default_pager_ring_config` stays at the ring crate's default iteration spin.
     let default_cfg = default_pager_ring_config();
-    assert_eq!(default_cfg.req.spin_iters, DEFAULT_SPIN_ITERS);
-    assert_eq!(default_cfg.resp.spin_iters, DEFAULT_SPIN_ITERS);
+    assert_eq!(default_cfg.req.spin, SpinPolicy::Iters(DEFAULT_SPIN_ITERS));
+    assert_eq!(default_cfg.resp.spin, SpinPolicy::Iters(DEFAULT_SPIN_ITERS));
 
     let tmp = TempDir::new("client-spin-budget");
     let sock_path = tmp.path().join("pager.sock");
