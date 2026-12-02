@@ -65,6 +65,7 @@ struct ScheduledLog {
     release: AtomicBool,
     subsequent_submit: AtomicBool,
     fail_serial: AtomicBool,
+    panic_before_append: AtomicBool,
     fail_barrier: AtomicBool,
     advance_after_append: AtomicBool,
     advance_at_barrier: AtomicBool,
@@ -140,6 +141,10 @@ impl DataLog for ScheduledLog {
         Ok(index)
     }
     fn append_for_term(&self, payload: &[u8], term: LeaderTerm) -> Result<u64, DataError> {
+        assert!(
+            !self.panic_before_append.swap(false, Ordering::AcqRel),
+            "pre-append panic"
+        );
         self.park_serial();
         if term != self.leader_term() || self.fail_serial.swap(false, Ordering::AcqRel) {
             return Err(DataError::NotLeader {
@@ -205,6 +210,9 @@ impl DataLog for ScheduledLog {
         Ok((0, token))
     }
     fn wait_synced_index(&self, token: u64) -> Result<u64, DataError> {
+        if token == 0 {
+            return Ok(0); // The prefixed enqueue already returned its committed index.
+        }
         if token == i64::MAX as u64 {
             self.entered.store(true, Ordering::Release);
             hold(&self.release);
@@ -296,6 +304,10 @@ impl DataLog for ScheduledLog {
         self.snapshot.load(Ordering::Acquire)
     }
     fn linearize_barrier(&self) -> Result<u64, DataError> {
+        if thread::current().name() == Some("unconfirmed-get") {
+            self.second_entered.store(true, Ordering::Release);
+            hold(&self.release_second);
+        }
         if thread::current().name() == Some("prepared-read") {
             self.entered.store(true, Ordering::Release);
             hold(&self.release);
@@ -1087,15 +1099,13 @@ fn a_cas_mismatch_whose_barrier_lands_in_a_later_term_is_refused() {
     server.shutdown();
 }
 
-/// A delivery confirmed in a later term is refused and the message is given back at once, not
-/// hidden until its visibility timeout.
-#[test]
-fn a_delivery_whose_barrier_lands_in_a_later_term_is_refused_and_given_back() {
-    let (log, server, mut c, q) = setup(ObjectKind::Queue);
-    c.queue_put_batch(q, &["first"], true).unwrap();
-    let svc = server.service().clone();
-    let get = thread::Builder::new()
-        .name("prepared-read".into())
+fn leased_get(
+    svc: Arc<DataService>,
+    q: u64,
+    thread_name: &str,
+) -> thread::JoinHandle<Result<(), DataError>> {
+    thread::Builder::new()
+        .name(thread_name.into())
         .spawn(move || {
             let mut req = BinWriter::new();
             req.write_u64(q);
@@ -1113,7 +1123,48 @@ fn a_delivery_whose_barrier_lands_in_a_later_term_is_refused_and_given_back() {
             )
             .0
         })
-        .unwrap();
+        .unwrap()
+}
+
+#[test]
+fn a_refused_delivery_is_given_back_when_its_ack_is_refused() {
+    let (log, server, mut c, q) = setup_server(ObjectKind::Queue, false, false);
+    c.queue_put_batch(q, &["seed", "give back"], true).unwrap();
+    let seed = c.queue_get(q, "seed", 1, 0, 60000, false).unwrap()[0].delivery_id;
+    assert_eq!(c.queue_ack(q, &[seed], true).unwrap(), 1);
+    let get = leased_get(server.service().clone(), q, "unconfirmed-get");
+    wait_for(&log.second_entered);
+    *log.next_action.lock().unwrap() = Action::RefuseAndHoldReceipt;
+    let mut other = client(&server);
+    let ack = thread::spawn(move || other.queue_ack(q, &[seed + 1], true));
+    wait_for(&log.entered);
+    log.term.store(2, Ordering::Release);
+    log.release_second.store(true, Ordering::Release);
+    let delivery = join(get);
+    log.release.store(true, Ordering::Release);
+    let acknowledgement = join(ack);
+    assert!(
+        matches!(delivery, Err(DataError::NotLeader { .. })),
+        "{delivery:?}"
+    );
+    assert!(
+        matches!(acknowledgement, Err(DataError::NotLeader { .. })),
+        "{acknowledgement:?}"
+    );
+    let stats = c.queue_stats(q).unwrap();
+    assert_eq!((stats.queued, stats.in_flight), (1, 0));
+    let items = c.queue_get(q, "retry", 1, 0, 60000, false).unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].payload, b"give back");
+}
+
+/// A delivery confirmed in a later term is refused and the message is given back at once, not
+/// hidden until its visibility timeout.
+#[test]
+fn a_delivery_whose_barrier_lands_in_a_later_term_is_refused_and_given_back() {
+    let (log, server, mut c, q) = setup(ObjectKind::Queue);
+    c.queue_put_batch(q, &["first"], true).unwrap();
+    let get = leased_get(server.service().clone(), q, "prepared-read");
     wait_for(&log.entered);
     log.term.store(2, Ordering::Release);
     log.release.store(true, Ordering::Release);
@@ -1692,14 +1743,29 @@ fn a_forwarded_fetch_keeps_its_answer_when_the_term_changes_here() {
 /// refused as if nothing had happened; its outcome is unknown.
 #[test]
 fn a_fetch_that_moved_its_cursor_is_not_refused_as_not_applied() {
-    let (log, server, _, ring) = setup(ObjectKind::Ring);
-    let fetch = named_fetch(server.service().clone(), ring);
-    wait_for(&log.entered);
-    log.term.store(2, Ordering::Release);
-    log.release.store(true, Ordering::Release);
-    let answer = join(fetch);
-    server.shutdown();
-    assert!(matches!(answer, Err(DataError::Timeout(_))), "{answer:?}");
+    for payload in [
+        vec![1],
+        vec![1; rvisor_infra_data::DEFAULT_BLOB_SPILL_THRESHOLD + 1],
+    ] {
+        let (log, server, mut c, ring) = setup_server(ObjectKind::Ring, false, false);
+        c.ring_append_batch(ring, &[payload.as_slice(), b"next"], true)
+            .unwrap();
+        c.ring_seek(ring, "r", 0).unwrap();
+        let fetch = named_fetch(server.service().clone(), ring);
+        wait_for(&log.entered);
+        log.term.store(2, Ordering::Release);
+        log.release.store(true, Ordering::Release);
+        let answer = join(fetch);
+        assert!(matches!(answer, Err(DataError::Timeout(_))), "{answer:?}");
+        let next = c.ring_fetch(ring, "r", u64::MAX, 1, 1024, 0).unwrap();
+        assert_eq!(next.items[0].payload, b"next");
+        log.advance_at_barrier.store(true, Ordering::Release);
+        let anonymous = c.ring_fetch(ring, "", 0, 1, 1024, 0);
+        assert!(
+            matches!(anonymous, Err(DataError::NotLeader { .. })),
+            "{anonymous:?}"
+        );
+    }
 }
 
 /// A linearizable read that found this member a follower is refused, though an election has
@@ -1863,4 +1929,129 @@ fn a_pending_name_does_not_require_another_scan_page() {
     assert_eq!(page.entries[0].object_id, oid);
     assert_eq!(page.cursor, "obj");
     assert!(page.done, "only the pending name follows the visible row");
+}
+
+#[test]
+fn a_direct_kind_mismatch_is_confirmed_before_it_is_returned() {
+    let (log, server, mut c, oid) = setup_server(ObjectKind::Counter, false, false);
+    let svc = server.service().clone();
+    let open = thread::Builder::new()
+        .name("prepared-read".into())
+        .spawn(move || {
+            svc.create_or_open_internal(CreateOrOpenReq::named(ObjectKind::Dict, "test", "obj"))
+        })
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while !log.entered.load(Ordering::Acquire) && !open.is_finished() {
+        assert!(Instant::now() < deadline, "open did not reach its barrier");
+        thread::sleep(Duration::from_millis(1));
+    }
+    assert!(c.delete_object(oid).unwrap());
+    log.term.store(2, Ordering::Release);
+    log.release.store(true, Ordering::Release);
+    let answer = join(open);
+    assert!(
+        matches!(answer, Err(DataError::NotLeader { .. })),
+        "{answer:?}"
+    );
+}
+
+#[test]
+fn a_direct_open_after_dispatch_unwinds_requires_its_own_barrier() {
+    let (log, server, _, _) = setup_server(ObjectKind::Counter, false, false);
+    let svc = server.service().clone();
+    log.panic_before_append.store(true, Ordering::Release);
+    log.fail_barrier.store(true, Ordering::Release);
+    log.release.store(true, Ordering::Release);
+    let open = thread::Builder::new()
+        .name("prepared-read".into())
+        .spawn(move || {
+            let mut body = BinWriter::new();
+            CreateOrOpenReq::named(ObjectKind::Counter, "test", "new").encode(&mut body);
+            let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                svc.dispatch_frame(
+                    Opcode::CreateOrOpenObject,
+                    0,
+                    1,
+                    body.into_vec(),
+                    &mut BinWriter::new(),
+                )
+            }))
+            .unwrap_err();
+            assert_eq!(panic.downcast_ref::<&str>(), Some(&"pre-append panic"));
+            svc.create_or_open_internal(CreateOrOpenReq::named(ObjectKind::Counter, "test", "obj"))
+        })
+        .unwrap();
+    let answer = join(open);
+    assert!(
+        matches!(answer, Err(DataError::NotLeader { .. })),
+        "{answer:?}"
+    );
+    assert!(log.entered.load(Ordering::Acquire));
+}
+
+#[test]
+fn a_seek_across_terms_reports_whether_it_stored_a_cursor() {
+    for reader in ["", "r"] {
+        let (log, _server, mut c, ring) = setup_server(ObjectKind::Ring, false, false);
+        log.advance_at_barrier.store(true, Ordering::Release);
+        let answer = c.ring_seek(ring, reader, 1);
+        if reader.is_empty() {
+            assert!(
+                matches!(answer, Err(DataError::NotLeader { .. })),
+                "{answer:?}"
+            );
+        } else {
+            assert!(matches!(answer, Err(DataError::Timeout(_))), "{answer:?}");
+            assert_eq!(
+                c.ring_fetch(ring, reader, u64::MAX, 1, 1024, 0)
+                    .unwrap()
+                    .next_seq,
+                1
+            );
+        }
+    }
+}
+
+#[test]
+fn a_named_fetch_that_lagged_before_storing_a_cursor_is_refused() {
+    let (log, _server, mut c, _) = setup_server(ObjectKind::Ring, false, false);
+    let mut req = CreateOrOpenReq::named(ObjectKind::Ring, "test", "short");
+    req.capacity = 1;
+    let ring = c.create_or_open(&req).unwrap().object_id;
+    c.ring_append_batch(ring, &["a", "b"], true).unwrap();
+    assert!(matches!(
+        c.ring_fetch(ring, "r", 0, 1, 1024, 0),
+        Err(DataError::RingLagged { .. })
+    ));
+    log.advance_at_barrier.store(true, Ordering::Release);
+    let answer = c.ring_fetch(ring, "r", 0, 1, 1024, 0);
+    assert!(
+        matches!(answer, Err(DataError::NotLeader { .. })),
+        "{answer:?}"
+    );
+    c.ring_stats(ring).unwrap(); // Sync the new term before the next admission.
+    log.advance_at_barrier.store(true, Ordering::Release);
+    let seek = c.ring_seek(ring, "r", 0);
+    assert!(matches!(seek, Err(DataError::NotLeader { .. })), "{seek:?}");
+}
+
+#[test]
+fn an_empty_fetch_only_stores_a_missing_named_cursor() {
+    let (log, _server, mut c, ring) = setup_server(ObjectKind::Ring, false, false);
+    log.advance_at_barrier.store(true, Ordering::Release);
+    let first = c.ring_fetch(ring, "r", 7, 1, 1024, 0);
+    assert!(matches!(first, Err(DataError::Timeout(_))), "{first:?}");
+    assert_eq!(
+        c.ring_fetch(ring, "r", u64::MAX, 1, 1024, 0)
+            .unwrap()
+            .next_seq,
+        7
+    );
+    log.advance_at_barrier.store(true, Ordering::Release);
+    let existing = c.ring_fetch(ring, "r", 8, 1, 1024, 0);
+    assert!(
+        matches!(existing, Err(DataError::NotLeader { .. })),
+        "{existing:?}"
+    );
 }

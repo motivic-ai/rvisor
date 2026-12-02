@@ -112,7 +112,8 @@ struct QueueInner {
     pinned_ready_seqs: HashSet<u64, FastBuildHasher>,
     /// In-flight delivery IDs currently pinned by an in-flight durable `QueueAck` WAL commit.
     /// While pinned, they are absent from `expirations` and skipped by `nack` and non-durable `ack`.
-    pinned_in_flight_dids: HashSet<u64, FastBuildHasher>,
+    /// The value is true if a refused delivery must be returned when the ACK fails.
+    pinned_in_flight_dids: HashMap<u64, bool, FastBuildHasher>,
     /// `true` once a durable/replicated put, replay, or snapshot restore has touched this queue
     /// (avoids allocating `pending_expired_seqs` on purely non-durable queues).
     wal_tracked: bool,
@@ -672,8 +673,7 @@ impl Drop for FastPathPin<'_> {
 }
 
 /// RAII guard pinning in-flight deliveries for an in-flight durable `QueueAck` WAL commit.
-/// Dropping without calling [`QueueObject::commit_ack_dids_and_seqs`] unpins the deliveries and
-/// restores their `expirations` entries automatically.
+/// Dropping without committing gives back refused deliveries and restores the other visibility leases.
 pub struct AckPin<'a> {
     queue: &'a QueueObject,
     dids: Vec<u64>,
@@ -745,7 +745,7 @@ impl QueueObject {
                 pending_expired_seqs: HashSet::with_hasher(FastBuildHasher::new()),
                 expire_flush_in_flight: false,
                 pinned_ready_seqs: HashSet::with_hasher(FastBuildHasher::new()),
-                pinned_in_flight_dids: HashSet::with_hasher(FastBuildHasher::new()),
+                pinned_in_flight_dids: HashMap::with_hasher(FastBuildHasher::new()),
                 wal_tracked: false,
                 waiters: 0,
                 closed: false,
@@ -1293,16 +1293,14 @@ impl QueueObject {
     }
 
     /// Inspect and pin currently in-flight `delivery_ids` WITHOUT removing them (used by durable
-    /// `QueueAck` so WAL commit precedes in-memory mutation). Dropping the returned [`AckPin`]
-    /// without calling [`Self::commit_ack_dids_and_seqs`] automatically unpins the deliveries and
-    /// restores their `expirations` entries.
+    /// `QueueAck` so WAL commit precedes in-memory mutation). The returned [`AckPin`] owns their leases.
     pub fn peek_ack_seqs(&self, delivery_ids: &[u64]) -> AckPin<'_> {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let mut seen = HashSet::with_hasher(FastBuildHasher::new());
         let mut pinned_dids = Vec::with_capacity(delivery_ids.len());
         let mut seqs = Vec::with_capacity(delivery_ids.len());
         for &did in delivery_ids {
-            if !g.pinned_in_flight_dids.is_empty() && g.pinned_in_flight_dids.contains(&did) {
+            if !g.pinned_in_flight_dids.is_empty() && g.pinned_in_flight_dids.contains_key(&did) {
                 continue;
             }
             if let Some(inf) = g.in_flight.get(&did) {
@@ -1310,7 +1308,7 @@ impl QueueObject {
                 let exp = inf.expires_at_ms;
                 if seen.insert(seq) {
                     g.expirations.remove(&(exp, did));
-                    g.pinned_in_flight_dids.insert(did);
+                    g.pinned_in_flight_dids.insert(did, false);
                     pinned_dids.push(did);
                     seqs.push(seq);
                 }
@@ -1400,13 +1398,22 @@ impl QueueObject {
         }
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let mut restored = false;
-        for &did in dids {
-            if g.pinned_in_flight_dids.remove(&did)
-                && let Some(inf) = g.in_flight.get(&did)
-            {
-                let exp = inf.expires_at_ms;
-                g.expirations.insert((exp, did), ());
-                restored = true;
+        for &did in dids.iter().rev() {
+            match g.pinned_in_flight_dids.remove(&did) {
+                Some(true) => {
+                    if let Some(inf) = g.remove_in_flight(did) {
+                        let now = g.max_reaped_ms;
+                        restored |= g.requeue_or_expire_in_flight(inf, now);
+                    }
+                }
+                Some(false) => {
+                    if let Some(inf) = g.in_flight.get(&did) {
+                        let exp = inf.expires_at_ms;
+                        g.expirations.insert((exp, did), ());
+                        restored = true;
+                    }
+                }
+                None => {}
             }
         }
         if restored && g.waiters > 0 {
@@ -1422,7 +1429,7 @@ impl QueueObject {
         !g.pinned_in_flight_dids.is_empty()
             && delivery_ids
                 .iter()
-                .any(|did| g.pinned_in_flight_dids.contains(did))
+                .any(|did| g.pinned_in_flight_dids.contains_key(did))
     }
 
     /// Acknowledge in-flight deliveries, permanently removing them. Skips deliveries currently
@@ -1432,7 +1439,7 @@ impl QueueObject {
         let mut acked = 0u32;
         let mut acked_seqs = Vec::with_capacity(delivery_ids.len());
         for &did in delivery_ids {
-            if !g.pinned_in_flight_dids.is_empty() && g.pinned_in_flight_dids.contains(&did) {
+            if !g.pinned_in_flight_dids.is_empty() && g.pinned_in_flight_dids.contains_key(&did) {
                 continue;
             }
             if let Some(inf) = g.remove_in_flight(did) {
@@ -1449,12 +1456,21 @@ impl QueueObject {
     /// queue for immediate redelivery and dropping any whose wait has already expired. Skips
     /// deliveries currently pinned by an in-flight durable `QueueAck` WAL commit.
     pub fn nack(&self, delivery_ids: &[u64], now_ms: u64) -> u32 {
+        self.nack_deliveries(delivery_ids, now_ms, false)
+    }
+
+    pub(crate) fn give_back_refused(&self, delivery_ids: &[u64], now_ms: u64) {
+        self.nack_deliveries(delivery_ids, now_ms, true);
+    }
+
+    fn nack_deliveries(&self, delivery_ids: &[u64], now_ms: u64, refused: bool) -> u32 {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         g.maybe_drop_idle_peek_index(now_ms);
         let eff_now_ms = g.effective_now_ms(now_ms);
         let mut requeued = 0u32;
         for &did in delivery_ids.iter().rev() {
-            if !g.pinned_in_flight_dids.is_empty() && g.pinned_in_flight_dids.contains(&did) {
+            if let Some(give_back) = g.pinned_in_flight_dids.get_mut(&did) {
+                *give_back |= refused;
                 continue;
             }
             if let Some(inf) = g.remove_in_flight(did) {
@@ -1857,7 +1873,7 @@ impl QueueObject {
             eff_now: u64,
         ) -> InFlightView {
             let pinned =
-                !g.pinned_in_flight_dids.is_empty() && g.pinned_in_flight_dids.contains(&did);
+                !g.pinned_in_flight_dids.is_empty() && g.pinned_in_flight_dids.contains_key(&did);
             if pinned || inf.expires_at_ms > now_ms {
                 InFlightView::InFlight
             } else if inf.entry.expire_at_ms != 0 && inf.entry.expire_at_ms <= eff_now {
@@ -2876,6 +2892,43 @@ mod tests {
     }
 
     #[test]
+    fn a_refused_pinned_delivery_follows_the_ack_outcome() {
+        for commit in [false, true] {
+            let f = Fixture::new(false, 1000);
+            f.put(b"first");
+            f.put(b"second");
+            f.put(b"accepted");
+            let dids = f.get(3);
+            let pin = f.queue.peek_ack_seqs(&dids);
+            assert_eq!(pin.seqs(), &[0, 1, 2]);
+            f.queue.give_back_refused(&dids[..2], f.clock.now_ms());
+            assert_eq!(f.queue.nack(&dids, f.clock.now_ms()), 0);
+            let held = f.queue.stats(f.clock.now_ms());
+            assert_eq!((held.queued, held.in_flight), (0, 3));
+            if commit {
+                assert_eq!(f.queue.commit_ack_dids_and_seqs(pin), 3);
+            } else {
+                drop(pin);
+            }
+            let stats = f.queue.stats(f.clock.now_ms());
+            if commit {
+                assert_eq!(
+                    (stats.in_flight, stats.total_acked, stats.total_redelivered),
+                    (0, 3, 0)
+                );
+            } else {
+                assert_eq!(
+                    (stats.in_flight, stats.total_acked, stats.total_redelivered),
+                    (1, 0, 2)
+                );
+                let retry = f.get_decoded(3, false);
+                assert_eq!(retry.iter().map(|item| item.1).collect::<Vec<_>>(), [0, 1]);
+            }
+            assert!(f.get(1).is_empty());
+        }
+    }
+
+    #[test]
     fn replay_of_a_pinned_seq_unpins_it() {
         // A deposed leader applies the new leader's record while its own fast-path get still
         // holds the pin on the same message.
@@ -3489,7 +3542,7 @@ mod tests {
             });
         }
         for (&did, inf) in &g.in_flight {
-            let pinned = g.pinned_in_flight_dids.contains(&did);
+            let pinned = g.pinned_in_flight_dids.contains_key(&did);
             let (state, vis, cid) = if pinned || inf.expires_at_ms > now_ms {
                 in_flight += 1;
                 (

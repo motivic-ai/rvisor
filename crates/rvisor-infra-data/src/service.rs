@@ -87,6 +87,29 @@ thread_local! {
     static CONFIRMED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+struct DispatchFrame;
+
+impl DispatchFrame {
+    fn enter() -> Self {
+        Self::reset();
+        Self
+    }
+
+    fn reset() {
+        ADMITTED_TERM.set(0);
+        CONFIRMED.set(false);
+        OBSERVED.set(false);
+        FORWARDED.set(false);
+        UNLOGGED_EFFECT.set(false);
+    }
+}
+
+impl Drop for DispatchFrame {
+    fn drop(&mut self) {
+        Self::reset();
+    }
+}
+
 /// Pins this thread's replicated writes to `term` until dropped, for work that does not come
 /// through dispatch.
 struct AdmittedTerm(u64);
@@ -2905,6 +2928,7 @@ impl DataService {
         req_payload: Vec<u8>,
         out: &mut BinWriter,
     ) -> (Result<(), DataError>, Vec<u8>) {
+        let _frame = DispatchFrame::enter();
         if !self.log.is_replicated() {
             return self.dispatch_frame_inner(
                 conn_id,
@@ -2976,11 +3000,6 @@ impl DataService {
         req_payload: Vec<u8>,
         out: &mut BinWriter,
     ) -> (Result<(), DataError>, Vec<u8>) {
-        ADMITTED_TERM.set(0);
-        CONFIRMED.set(false);
-        OBSERVED.set(false);
-        FORWARDED.set(false);
-        UNLOGGED_EFFECT.set(false);
         out.clear();
         if self.shutdown.load(Ordering::Relaxed) && opcode != Opcode::Ping {
             return (
@@ -4880,14 +4899,30 @@ impl DataService {
             };
 
             let mut selected: Vec<Arc<ObjectEntry>> = Vec::with_capacity(limit.min(ns_map.len()));
-            let mut examined = 0usize;
             let mut wire_rows_bytes = 0usize;
             let mut last_examined: Option<&str> = None;
             let mut done = true;
 
-            for (name, &object_id) in ns_map.range::<str, _>((start_bound, Bound::Unbounded)) {
+            let names = ns_map.range::<str, _>((start_bound, Bound::Unbounded));
+            for (i, (name, &object_id)) in names.take(MAX_OBJECT_SCAN_EXAMINED).enumerate() {
+                #[cfg(test)]
+                tests::SCAN_NAMES_VISITED.set(tests::SCAN_NAMES_VISITED.get() + 1);
                 if !name.starts_with(name_prefix) {
                     break;
+                }
+                if i + 1 == MAX_OBJECT_SCAN_EXAMINED {
+                    // Check the range endpoint without walking or testing another name.
+                    let end = name_prefix.char_indices().rev().find_map(|(pos, ch)| {
+                        let next = (ch..=char::MAX).nth(1)?;
+                        let mut end = name_prefix[..pos].to_owned();
+                        end.push(next);
+                        Some(end)
+                    });
+                    let upper = end.as_deref().map_or(Bound::Unbounded, Bound::Excluded);
+                    done = ns_map
+                        .range::<str, _>((Bound::Unbounded, upper))
+                        .next_back()
+                        .is_some_and(|(_, &last_id)| last_id == object_id);
                 }
                 let Some(entry) = cat
                     .by_id
@@ -4896,7 +4931,7 @@ impl DataService {
                 else {
                     continue;
                 };
-                if selected.len() >= limit || examined >= MAX_OBJECT_SCAN_EXAMINED {
+                if selected.len() >= limit {
                     done = false;
                     break;
                 }
@@ -4910,7 +4945,7 @@ impl DataService {
                     .saturating_add(name.len())
                     .saturating_add(next_rows_bytes);
                 if total_wire > max_frame {
-                    if examined == 0 {
+                    if last_examined.is_none() {
                         return Err(DataError::InvalidFrame(format!(
                             "object name ({} bytes) exceeds max frame size",
                             name.len()
@@ -4920,7 +4955,6 @@ impl DataService {
                     break;
                 }
 
-                examined += 1;
                 last_examined = Some(name.as_str());
                 if matches_kind {
                     wire_rows_bytes = next_rows_bytes;
@@ -4928,7 +4962,10 @@ impl DataService {
                 }
             }
 
-            let cursor = last_examined.unwrap_or("").to_owned();
+            let cursor = last_examined
+                .or(after_name.filter(|_| !done))
+                .unwrap_or("")
+                .to_owned();
             (selected, cursor, done)
         };
 
@@ -5191,8 +5228,7 @@ impl DataService {
         let PrimitiveBody::Ring(ref ring) = entry.body else {
             unreachable!();
         };
-        UNLOGGED_EFFECT.set(!reader_id.is_empty());
-        ring.fetch_into_writer(
+        let stored_cursor = ring.fetch_into_writer_with_cursor(
             reader_id,
             from_seq,
             max_items,
@@ -5202,7 +5238,9 @@ impl DataService {
             &self.shutdown,
             cancel_ref,
             out,
-        )
+        )?;
+        UNLOGGED_EFFECT.set(stored_cursor);
+        Ok(())
     }
 
     fn handle_ring_seek(
@@ -5229,8 +5267,8 @@ impl DataService {
         let PrimitiveBody::Ring(ref ring) = entry.body else {
             unreachable!();
         };
-        UNLOGGED_EFFECT.set(true);
         let resp = ring.seek(reader_id, target_seq)?;
+        UNLOGGED_EFFECT.set(!reader_id.is_empty());
         out.write_u64(resp.new_cursor);
         out.write_u64(resp.earliest_seq);
         out.write_u64(resp.tail_seq);
@@ -5580,7 +5618,7 @@ impl DataService {
         // A delivery from a deposed leader must not hide the message until visibility timeout.
         if self.log.is_replicated() && !delivery_ids.is_empty() {
             if let Err(err) = self.confirm_local_answer(ADMITTED_TERM.get(), &Ok(()), false) {
-                queue.nack(&delivery_ids, self.clock.now_ms());
+                queue.give_back_refused(&delivery_ids, self.clock.now_ms());
                 return Err(err);
             }
             CONFIRMED.set(true);
@@ -9428,6 +9466,79 @@ mod tests {
         assert_eq!(r.read_u64().unwrap(), 1);
         assert_eq!(r.read_bytes_slice().unwrap(), b"e1");
         r.finish().unwrap();
+    }
+
+    thread_local! {
+        pub(super) static SCAN_NAMES_VISITED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    #[test]
+    fn a_scan_bounds_its_walk_over_pending_names() {
+        let svc = DataService::in_memory();
+        let prefix = "x\u{d7ff}\u{10ffff}";
+        let make_name = |i: usize| format!("{prefix}{i:04}");
+        let mut ids = Vec::new();
+        for i in 0..=4100 {
+            let name = make_name(i);
+            let id = svc
+                .create_or_open_internal(CreateOrOpenReq::named(ObjectKind::Counter, "test", name))
+                .unwrap()
+                .object_id;
+            svc.catalog.read().unwrap().by_id[&id]
+                .logged_in_wal_fast
+                .store(i == 0, Ordering::Release);
+            ids.push(id);
+        }
+        let scan = |prefix, after: Option<&str>, limit| {
+            let mut req = BinWriter::new();
+            req.write_str("test");
+            req.write_u8(0);
+            req.write_str(prefix);
+            req.write_opt_str(after);
+            req.write_u32(limit);
+            let mut out = BinWriter::new();
+            SCAN_NAMES_VISITED.set(0);
+            svc.handle_object_scan(Caller::None, true, req.as_slice(), &mut out)
+                .unwrap();
+            assert!(
+                SCAN_NAMES_VISITED.get() <= MAX_OBJECT_SCAN_EXAMINED,
+                "{} names visited",
+                SCAN_NAMES_VISITED.get()
+            );
+            let mut r = BinReader::new(out.as_slice());
+            (
+                r.read_bool_u8("done").unwrap(),
+                r.read_string().unwrap(),
+                r.read_u32().unwrap(),
+            )
+        };
+        assert_eq!(scan("", None, 1), (false, make_name(0), 1));
+        assert_eq!(
+            scan(prefix, Some(&make_name(0)), 1),
+            (false, make_name(0), 0)
+        );
+        svc.create_or_open_internal(CreateOrOpenReq::named(
+            ObjectKind::Counter,
+            "test",
+            "x\u{e000}",
+        ))
+        .unwrap();
+        // Exactly 4096 pending names remain in the prefix, followed by an unrelated name.
+        assert_eq!(
+            scan(prefix, Some(&make_name(4)), 1),
+            (true, String::new(), 0)
+        );
+        // Place visible rows immediately on either side of the first page's budget.
+        for i in [MAX_OBJECT_SCAN_EXAMINED - 1, MAX_OBJECT_SCAN_EXAMINED] {
+            svc.catalog.read().unwrap().by_id[&ids[i]]
+                .logged_in_wal_fast
+                .store(true, Ordering::Release);
+        }
+        assert_eq!(scan(prefix, None, 3), (false, make_name(4095), 2));
+        assert_eq!(
+            scan(prefix, Some(&make_name(4095)), 1),
+            (true, make_name(4096), 1)
+        );
     }
 
     #[test]
