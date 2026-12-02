@@ -234,6 +234,7 @@ fn runtime_to_byte(runtime: JobRuntime) -> u8 {
     match runtime {
         JobRuntime::Rvisor => 0,
         JobRuntime::Bare => 1,
+        JobRuntime::Vivid => 2,
     }
 }
 
@@ -241,6 +242,7 @@ fn runtime_from_byte(b: u8) -> Result<JobRuntime, EntryCodecError> {
     match b {
         0 => Ok(JobRuntime::Rvisor),
         1 => Ok(JobRuntime::Bare),
+        2 => Ok(JobRuntime::Vivid),
         other => Err(EntryCodecError(format!("unknown job runtime byte {other}"))),
     }
 }

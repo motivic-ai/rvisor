@@ -38,6 +38,7 @@ pub const fn job_runtime_str(runtime: JobRuntime) -> &'static str {
     match runtime {
         JobRuntime::Rvisor => "rvisor",
         JobRuntime::Bare => "bare",
+        JobRuntime::Vivid => "vivid",
     }
 }
 
@@ -46,8 +47,9 @@ pub fn parse_job_runtime(raw: &str) -> Result<JobRuntime> {
     match raw.trim() {
         "rvisor" => Ok(JobRuntime::Rvisor),
         "bare" => Ok(JobRuntime::Bare),
+        "vivid" => Ok(JobRuntime::Vivid),
         other => Err(Error::InvalidInput(format!(
-            "invalid `runtime` `{other}`: expected `rvisor` or `bare`"
+            "invalid `runtime` `{other}`: expected `rvisor`, `bare` or `vivid`"
         ))),
     }
 }

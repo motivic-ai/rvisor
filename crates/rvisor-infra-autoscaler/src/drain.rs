@@ -161,7 +161,7 @@ impl HostedJob {
     pub fn effective_outcome(&self) -> PreemptionOutcome {
         match self.runtime {
             JobRuntime::Bare => PreemptionOutcome::Terminate,
-            JobRuntime::Rvisor => match self.tier {
+            JobRuntime::Rvisor | JobRuntime::Vivid => match self.tier {
                 JobTier::OnDemand => PreemptionOutcome::Move,
                 JobTier::Spot | JobTier::Batch => {
                     if !self.checkpointable {

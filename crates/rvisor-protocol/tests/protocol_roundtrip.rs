@@ -107,14 +107,24 @@ fn create_record_fixed_192_bytes_and_flags() {
     let rbytes = resume.encode().unwrap();
     assert_eq!(JobCreateRequest::decode(&rbytes).unwrap(), resume);
 
-    // Byte 146 is the runtime: `rvisor` (0), `bare` (1), and anything else is refused.
+    // Byte 146 is the runtime: `rvisor` (0), `bare` (1), `vivid` (2), and anything else is refused.
     assert_eq!(rbytes[146], JobRuntime::Rvisor as u8);
     assert_eq!(JobRuntime::Rvisor as u8, 0);
     assert_eq!(JobRuntime::Bare as u8, 1);
+    assert_eq!(JobRuntime::Vivid as u8, 2);
     assert_eq!(JobRuntime::default(), JobRuntime::Rvisor);
     assert_eq!(JobRuntime::Rvisor.as_str(), "rvisor");
     assert_eq!(JobRuntime::Bare.as_str(), "bare");
-    for value in [2u8, 0x7F, 0xFF] {
+    assert_eq!(JobRuntime::Vivid.as_str(), "vivid");
+    // A vivid job has a snapshot, so it round-trips as a create and as a resume.
+    for vivid_bytes in [bytes, rbytes] {
+        let mut vivid_bytes = vivid_bytes;
+        vivid_bytes[146] = JobRuntime::Vivid as u8;
+        let vivid = JobCreateRequest::decode(&vivid_bytes).unwrap();
+        assert_eq!(vivid.runtime, JobRuntime::Vivid);
+        assert_eq!(vivid.encode().unwrap(), vivid_bytes);
+    }
+    for value in [3u8, 0x7F, 0xFF] {
         let mut unknown_runtime = rbytes;
         unknown_runtime[146] = value;
         assert_eq!(

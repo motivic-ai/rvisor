@@ -992,6 +992,7 @@ fn parse_workflow_runtime(raw: &str) -> Result<JobRuntime, String> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "rvisor" => Ok(JobRuntime::Rvisor),
         "bare" => Ok(JobRuntime::Bare),
+        "vivid" => Err("runtime `vivid` is reserved and not yet implemented".to_owned()),
         other => Err(format!(
             "invalid `runtime` `{other}`: expected `rvisor` or `bare`"
         )),
@@ -1002,6 +1003,7 @@ const fn job_runtime_to_str(runtime: JobRuntime) -> &'static str {
     match runtime {
         JobRuntime::Rvisor => "rvisor",
         JobRuntime::Bare => "bare",
+        JobRuntime::Vivid => "vivid",
     }
 }
 

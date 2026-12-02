@@ -1438,6 +1438,7 @@ fn parse_job_runtime(raw: &str) -> Result<JobRuntime, String> {
     match raw.trim() {
         "rvisor" => Ok(JobRuntime::Rvisor),
         "bare" => Ok(JobRuntime::Bare),
+        "vivid" => Err("runtime `vivid` is reserved and not yet implemented".to_owned()),
         other => Err(format!(
             "invalid `runtime` `{other}`: expected `rvisor` or `bare`"
         )),
@@ -1448,6 +1449,7 @@ const fn job_runtime_as_str(runtime: JobRuntime) -> &'static str {
     match runtime {
         JobRuntime::Rvisor => "rvisor",
         JobRuntime::Bare => "bare",
+        JobRuntime::Vivid => "vivid",
     }
 }
 
@@ -2577,7 +2579,7 @@ fn build_function_replica_create(
 ) -> JobCreateRequest {
     let preemption_outcome = match pool.runtime {
         JobRuntime::Bare => PreemptionOutcome::Terminate,
-        JobRuntime::Rvisor => PreemptionOutcome::Move,
+        JobRuntime::Rvisor | JobRuntime::Vivid => PreemptionOutcome::Move,
     };
     let batch_start_deadline_unix_ms = if pool.tier == JobTier::Batch {
         now_ms

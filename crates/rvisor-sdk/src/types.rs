@@ -237,8 +237,9 @@ pub fn parse_job_runtime(s: &str) -> Result<JobRuntime> {
     match s.trim().to_ascii_lowercase().as_str() {
         "rvisor" => Ok(JobRuntime::Rvisor),
         "bare" => Ok(JobRuntime::Bare),
+        "vivid" => Ok(JobRuntime::Vivid),
         other => Err(Error::InvalidInput(format!(
-            "invalid runtime `{other}`: expected `rvisor` or `bare`"
+            "invalid runtime `{other}`: expected `rvisor`, `bare` or `vivid`"
         ))),
     }
 }
