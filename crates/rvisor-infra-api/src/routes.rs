@@ -1308,10 +1308,10 @@ fn handle_fork(
     create_sandbox(&create, auth, state, wants_json, Some(parent))
 }
 
-/// A create, and with `fork_of` a fork of that job. A fork's order is what makes a retry safe:
-/// the snapshot is taken after everything that can refuse the create, the child's create record
-/// is the commit point, and the manifest's owner is recorded after it. So whatever step a
-/// request dies at, its retry leaves one child and one owned manifest.
+/// A create, and with `fork_of` a fork of that job. A fork takes its snapshot after everything
+/// that can refuse the create, the child's create record is the commit point, and the request
+/// that commits it records the manifest's owner. A retry never records an owner: it returns
+/// the child, and a snapshot the tenant deleted in between stays deleted.
 fn create_sandbox(
     req: &HttpRequest,
     auth: AuthIdentity,
@@ -1628,31 +1628,21 @@ fn create_sandbox(
     let (outcome, verified_dedup_status) = (submitted.outcome, submitted.verified_dedup_status);
 
     if let Some(parent) = fork_of {
-        // The manifest the committed child was created from: an earlier attempt's on a retry.
-        let manifest = if outcome.deduplicated {
-            verified_dedup_status
+        if outcome.deduplicated {
+            // A retry. The child exists, and whether its manifest is still owned is not this
+            // request's to change: the tenant may have deleted the snapshot since.
+            let forked = verified_dedup_status
                 .as_ref()
                 .and_then(|q| q.create_request)
-                .map_or([0u8; 32], |r| r.manifest_digest)
-        } else {
-            fork_manifest
-        };
-        if manifest == [0u8; 32] {
-            return request_id_conflict(wants_json);
-        }
-        let owned = state
+                .is_some_and(|r| r.manifest_digest != [0u8; 32]);
+            if !forked {
+                return request_id_conflict(wants_json);
+            }
+        } else if let Err(err) = state
             .backend
-            .manifest_owned(effective_tenant_id, manifest)
-            .and_then(|owned| {
-                if owned {
-                    return Ok(());
-                }
-                state
-                    .backend
-                    .record_manifest_owner(parent, manifest)
-                    .and_then(|recorded| recorded.map_err(BackendError::new))
-            });
-        if let Err(err) = owned {
+            .record_manifest_owner(parent, fork_manifest)
+            .and_then(|recorded| recorded.map_err(BackendError::new))
+        {
             return backend_unavailable_response(&err, wants_json);
         }
     }

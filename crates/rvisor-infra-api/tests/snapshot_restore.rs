@@ -610,13 +610,28 @@ fn fork_makes_one_child_and_one_owned_manifest_however_it_is_retried() {
     assert!(owned(&m1) && !owned(&m2));
     assert_eq!(stack.log.query_job(parent).last_snapshot, Some(m1));
 
-    // A request that died after the child's create and before the owner record: its retry
-    // writes the record for the manifest the child was made from.
-    assert!(stack.log.remove_manifest_owner(TENANT_A, m1).unwrap());
+    // The tenant deletes the fork's snapshot. A retry, through the other front, returns the
+    // child and gives the snapshot back to nobody.
+    let (status, body) = http_as(
+        stack.api.local_addr(),
+        Some(KEY_A),
+        "DELETE",
+        &format!("/v1/snapshots/{}", hex(&m1)),
+        "",
+    );
+    assert_eq!(status, 200, "{body}");
     assert!(!owned(&m1));
     let (status, body) = http_as(replica.local_addr(), Some(KEY_A), "POST", &fork_path, fork);
     assert_eq!((status, job_id_of(&body)), (200, child), "{body}");
-    assert!(owned(&m1) && !owned(&m2));
+    assert_eq!(snapshots(), 1);
+    assert!(!owned(&m1) && !owned(&m2));
+    assert_eq!(stack.log.query_job(parent).last_snapshot, None);
+    let (status, body) = stack.post_as(
+        KEY_A,
+        "/v1/sandboxes",
+        &restore_body("clone", &m1, 0xf7, ""),
+    );
+    assert_eq!(status, 404, "{body}");
 
     // The request id of a create that was not a fork is a conflict, and makes nothing.
     let (status, body) = stack.post_as(
