@@ -2034,7 +2034,8 @@ fn an_ioctl_of_an_earlier_epoch_does_not_write_into_the_new_actives_lease() {
     let mut cfg = BrokerConfig::new(&sock);
     cfg.arena_base = next_test_arena_base();
     cfg.workers = 1;
-    let timeout = Duration::from_secs(5);
+    cfg.commit_drain_timeout = Duration::ZERO;
+    let timeout = Duration::from_secs(10);
     let (entered, started) = mpsc::channel();
     let (release, gate) = mpsc::channel();
     let gate = Mutex::new(gate);
@@ -2052,49 +2053,47 @@ fn an_ioctl_of_an_earlier_epoch_does_not_write_into_the_new_actives_lease() {
     let old = BrokerClient::connect(&sock).unwrap();
     let fd = old.open_device("/dev/null", libc::O_RDONLY).unwrap();
 
-    let (new, bytes) = thread::scope(|scope| {
+    let new = BrokerClient::attach_standby(&sock).unwrap();
+    let (first_commit, bytes) = thread::scope(|scope| {
         let running = scope.spawn(|| {
             let lease = old.arena().alloc(64).unwrap();
             assert_eq!(lease.offset(), 0);
             old.ioctl_with_lease(fd, 1, &lease).unwrap()
         });
         started.recv_timeout(timeout).unwrap();
-        let standby = BrokerClient::attach_standby(&sock).unwrap();
-        let committing = scope.spawn(move || {
-            assert_eq!(standby.commit_active().unwrap(), 2);
-            standby
-        });
-        let deadline = Instant::now() + timeout;
-        let has_active = loop {
-            let state = old.get_state().unwrap();
-            if state.your_role == WardenRole::Demoted {
-                break state.has_active;
-            }
-            assert!(Instant::now() < deadline);
-            thread::yield_now();
+        let finish_old = || {
+            release.send(()).unwrap();
+            assert_eq!(running.join().unwrap().ret, 0);
         };
-        // If promotion is waiting for this ioctl, let it finish. If promotion
-        // already happened, stage the new request before allowing the copy-back.
-        if !has_active {
-            release.send(()).unwrap();
-        }
-        let new = committing.join().unwrap();
-        let mut lease = new.arena().alloc(64).unwrap();
-        assert_eq!(lease.offset(), 0);
-        lease.write(0, &[0x5a; 64]).unwrap();
-        if has_active {
-            release.send(()).unwrap();
-        }
-        assert_eq!(running.join().unwrap().ret, 0);
+        let stage_new = || {
+            let mut lease = new.arena().alloc(64).unwrap();
+            assert_eq!(lease.offset(), 0);
+            lease.write(0, &[0x5a; 64]).unwrap();
+            lease
+        };
+        let first_commit = new.commit_active();
+        let lease = match first_commit {
+            Ok(2) => {
+                let lease = stage_new();
+                finish_old();
+                lease
+            }
+            Err(BrokerError::CommitDrainTimeout) => {
+                finish_old();
+                assert_eq!(new.commit_active().unwrap(), 2);
+                stage_new()
+            }
+            other => panic!("unexpected commit result: {other:?}"),
+        };
         let mut bytes = [0; 64];
         lease.read(0, &mut bytes).unwrap();
-        drop(lease);
-        (new, bytes)
+        (first_commit, bytes)
     });
     old.detach().unwrap();
     new.detach().unwrap();
     server_thread.join().unwrap();
     assert_eq!(bytes, [0x5a; 64]);
+    assert_eq!(first_commit, Err(BrokerError::CommitDrainTimeout));
 }
 
 #[test]
@@ -2181,6 +2180,7 @@ fn stale_queued_uds_ioctls_are_rejected_with_not_active_on_commit_active() {
     let mut rets: Vec<i32> = running.into_iter().map(|h| h.join().unwrap()).collect();
     rets.sort_unstable();
     assert_eq!(rets, vec![10, 11]);
+    assert_eq!(BrokerClient::connect(&sock).err(), Some(BrokerError::Busy));
     assert_eq!(warden_b.commit_active().unwrap(), 2);
 
     Arc::try_unwrap(warden_a).ok().unwrap().detach().unwrap();

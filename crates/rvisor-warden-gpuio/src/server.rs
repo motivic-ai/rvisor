@@ -1760,3 +1760,38 @@ fn handle_connection(shared: Arc<BrokerShared>, conn_id: ConnId, stream: UnixStr
         shared.poll.clear_notifier(pipe);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    #[test]
+    fn a_claim_from_a_revoked_ring_is_refused_after_activation() {
+        let workers = WorkerHub::new(1);
+        let old = workers.activate(1).unwrap();
+        let client = Arc::clone(&old);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let submitter = thread::spawn(move || {
+            client.submit_and_wait_while(IoctlJobRequest::plain(BrokerFd(1), 1, 0, 0), || {
+                Instant::now() < deadline
+            })
+        });
+        let claim = loop {
+            if let Some(claim) = old.try_claim() {
+                break claim;
+            }
+            assert!(Instant::now() < deadline);
+            thread::yield_now();
+        };
+        assert!(workers.fence(false).is_empty());
+        let new = workers.activate(2).unwrap();
+        assert!(workers.start_ring_ioctl(&new).is_some());
+        let result = workers
+            .start_ring_ioctl(&old)
+            .map(|_| IoctlResult { ret: 0 })
+            .ok_or(BrokerError::NotActive);
+        claim.complete(result);
+        assert_eq!(submitter.join().unwrap(), Err(BrokerError::NotActive));
+    }
+}
