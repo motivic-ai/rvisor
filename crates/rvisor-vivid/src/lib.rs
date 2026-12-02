@@ -40,6 +40,11 @@ pub mod loader;
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
+pub mod machine;
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 pub mod mem;
 #[cfg(all(
     target_os = "linux",
@@ -50,7 +55,17 @@ pub mod mmio;
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
+pub mod output;
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 pub mod queue;
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+mod serial;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub mod x86_64;
 

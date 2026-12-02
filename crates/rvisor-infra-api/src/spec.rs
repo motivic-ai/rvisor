@@ -91,11 +91,17 @@ pub(crate) struct InlineSpec {
     pub(crate) tty: bool,
 }
 
-pub(crate) fn parse_argv(val: &JsonValue) -> Result<Vec<String>, String> {
-    let items = val.as_array().ok_or("`argv` must be an array of strings")?;
-    if items.len() > MAX_INLINE_SPEC_STRINGS {
+pub(crate) fn parse_argv_with(
+    val: &JsonValue,
+    field: &str,
+    max_entries: usize,
+) -> Result<Vec<String>, String> {
+    let items = val
+        .as_array()
+        .ok_or_else(|| format!("`{field}` must be an array of strings"))?;
+    if items.len() > max_entries {
         return Err(format!(
-            "`argv` has {} entries, more than {MAX_INLINE_SPEC_STRINGS}",
+            "`{field}` has {} entries, more than {max_entries}",
             items.len()
         ));
     }
@@ -103,14 +109,18 @@ pub(crate) fn parse_argv(val: &JsonValue) -> Result<Vec<String>, String> {
         .iter()
         .map(|v| v.as_str().map(str::to_owned))
         .collect::<Option<Vec<String>>>()
-        .ok_or("`argv` must be an array of strings")?;
+        .ok_or_else(|| format!("`{field}` must be an array of strings"))?;
     if argv.first().is_some_and(String::is_empty) {
-        return Err("`argv[0]` must not be empty".into());
+        return Err(format!("`{field}[0]` must not be empty"));
     }
     if argv.iter().any(|a| a.contains('\0')) {
-        return Err("`argv` must not contain NUL bytes".into());
+        return Err(format!("`{field}` must not contain NUL bytes"));
     }
     Ok(argv)
+}
+
+pub(crate) fn parse_argv(val: &JsonValue) -> Result<Vec<String>, String> {
+    parse_argv_with(val, "argv", MAX_INLINE_SPEC_STRINGS)
 }
 
 /// `env` is an object of string values; the spec gets `KEY=VALUE` in key order.
