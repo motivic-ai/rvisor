@@ -26,11 +26,12 @@ Download Alpine's prebuilt `busybox-static` rather than build busybox from sourc
   passed over and its download deleted, and the command fails when no source yields the pinned bytes.
   An attempt at a source is cut off at one minute (`curl --max-time 60`) and a source gets at most
   two attempts, so a source that hangs leaves the other time within CI's fixtures step. The
-  verified apk is cached in `target/fixtures/downloads/`, so later runs need no network; the check
-  of a cached file, its removal when it does not match, and the rename of a verified download run
-  under a lock file beside it, so two runs sharing the cache cannot remove each other's download. `bin/busybox.static` is extracted with `tar` (no root, no `apk`), checked to be a
-  little-endian ELF64 of the right `e_machine` with no `PT_INTERP` and no `PT_DYNAMIC`, then renamed
-  into place.
+  verified apk is cached in `target/fixtures/downloads/`, so later runs need no network and write
+  nothing there (a cache seeded read-only works). A cached file that does not match is removed and
+  replaced under a lock file beside it, with the check that decides the removal made under the
+  lock, so two runs sharing the cache cannot remove each other's download. `bin/busybox.static` is
+  extracted with `tar` (no root, no `apk`), checked to be a little-endian ELF64 of the right
+  `e_machine` with no `PT_INTERP` and no `PT_DYNAMIC`, then renamed into place.
 - Both binaries are `ET_EXEC` (non-PIE), fully static against musl.
 - Building from source needs a musl C toolchain with Linux headers for each arch. Ubuntu's
   `musl-tools` has no kernel headers (the build stops at `linux/kd.h`) and there is no packaged
