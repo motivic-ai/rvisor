@@ -1707,3 +1707,282 @@ disk          | operation                    | elapsed_ms |      MiB/s | detail
 
 load average at end: 20.74 12.20 9.77 206/8786 9721
 ```
+
+## Pager Cache Fill Unit: 256 KiB, 4 MiB and One Blob (`fill_unit`, #1980)
+
+What the worker cache reads from upstream on a miss. The cache indexes a blob in units counted from its first byte and fetches whole units; the question on #1980 was whether the unit should be 256 KiB, 4 MiB or one blob (`DEFAULT_BLOB_CAP`, 8 MiB). The benchmark drives the production cache behind its store adapter (`PagerCacheBlobStore`) with each unit in its own process, against an in-memory upstream that counts the payload ranges it is asked for. Every returned byte is checked.
+
+The upstream comes in two forms. `instant` answers at once, so the time is the cache's own work. `delayed` sleeps 5 ms per request and 4 ns per byte (about 250 MB/s), a stand-in for a remote miss that anyone can run. The request and byte counts are exact and the same in every repeat and in both invocations. The `delayed` times follow from that model and are not a measurement of an object store.
+
+Rows, each on a fresh cache directory, three repeats:
+
+- `dense_48mib`: six 8 MiB blobs read end to end in 1 MiB reads.
+- `scattered_256_pages`: 256 single pages at pseudo-random offsets across the same 48 MiB (the offsets of the diagnostic on #1980).
+- `seams_between_blobs`: the last page of each blob and the first page of the next, ten pages in six blobs.
+- `short_blobs_64x100kib`: 64 blobs of 100 KiB, each read whole.
+- `inside_and_tail_of_short_last_unit`: a 5 MiB + 12 KiB blob, three pages in its middle and then its last two.
+- `waiters_*`: eight threads released together on one cold blob: the same page, eight pages of one 256 KiB unit, eight pages 1 MiB apart.
+
+### Commands
+
+```sh
+cargo bench -q -p rvisor-worker-pager --bench fill_unit
+```
+
+Run twice, back to back: once at the commit that adds the benchmark (the default unit was still 256 KiB there; the benchmark sets each unit itself), and once at the commit that changes the default and the job charge.
+
+### Environment
+
+- **Commits:** invocation 1 at `15e4d63d7659cb7d4c6afff726ceff7fc96c816d`, invocation 2 at `738aeebe4bc4155f3780c1e9b8eb5627b5c2dc5f` (`storage/pager-fill-default`)
+- **Toolchain & profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `bench` profile (optimized)
+- **Machine:** `x86_64`, `Intel(R) Xeon(R) 6975P-C` (192 vCPUs), 371 GiB RAM, shared cloud VM
+- **OS / Kernel:** Ubuntu 24.04 (`Linux 7.0.0-1017-aws x86_64`)
+- **File system of the cache directory:** ext4
+- **Host load:** 1-minute load average 3.9 at the start of invocation 1 and 3.2 at its end; 3.6 and 3.1 for invocation 2. The author ran nothing on the host during either beyond short file reads.
+- The upstream is in memory in the benchmark's own process. No network, no pager daemon, no object store.
+
+### Summary
+
+Requests and bytes asked of the upstream (identical in every repeat, for both upstream forms, in both invocations):
+
+| Row | 256 KiB | 4 MiB | one blob (8 MiB) |
+|---|---|---|---|
+| `dense_48mib` | 192 requests, 50,331,648 B | 12, 50,331,648 B | 6, 50,331,648 B |
+| `scattered_256_pages` (1,015,808 distinct bytes read) | 136, 35,651,584 B | 12, 50,331,648 B | 6, 50,331,648 B |
+| `seams_between_blobs` (40,960 bytes read) | 10, 2,621,440 B | 10, 41,943,040 B | 6, 50,331,648 B |
+| `short_blobs_64x100kib` | 64, 6,553,600 B | 64, 6,553,600 B | 64, 6,553,600 B |
+| `inside_and_tail_of_short_last_unit` (20,480 bytes read) | 2, 274,432 B | 2, 5,255,168 B | 1, 5,255,168 B |
+| `waiters_same_page` | 1 (7 joined) | 1 (7 joined) | 1 (7 joined) |
+| `waiters_pages_of_one_256kib` | 1 (7 joined) | 1 (7 joined) | 1 (7 joined) |
+| `waiters_pages_1mib_apart` | 8 (0 joined) | 2 (6 joined) | 1 (7 joined) |
+
+No byte was asked of the upstream twice in any row (`asked_again_bytes=0` on all 78 rows of both invocations), and a second pass over a warm cache asked for nothing.
+
+Total time of the first pass with the `delayed` upstream, ms, median `(min-max)` of three repeats, invocation 1 / invocation 2:
+
+| Row | 256 KiB | 4 MiB | one blob (8 MiB) |
+|---|---|---|---|
+| `dense_48mib` | 1239.13 (1236.89-1245.67) / 1243.67 (1239.63-1252.64) | 303.32 (303.08-306.40) / 305.28 (303.79-309.72) | 271.46 (271.37-277.97) / 274.20 (272.33-284.49) |
+| `scattered_256_pages` | 874.59 (871.36-875.22) / 873.17 (871.96-873.97) | 295.85 (295.42-296.90) / 298.44 (295.79-303.83) | 263.56 (263.27-263.64) / 263.99 (263.95-266.20) |
+| `seams_between_blobs` | 63.93 (63.92-64.00) / 63.95 (63.88-70.29) | 245.62 (245.42-247.70) / 248.18 (245.92-248.32) | 263.76 (263.25-268.46) / 263.88 (262.88-265.32) |
+| `short_blobs_64x100kib` | 363.39 (360.84-364.39) / 364.54 (360.64-368.01) | 363.55 (362.58-365.52) / 362.90 (360.43-364.33) | 363.54 (362.42-364.69) / 362.45 (360.32-363.32) |
+| `inside_and_tail_of_short_last_unit` | 11.58 (11.57-11.63) / 11.60 (11.57-11.63) | 34.68 (34.60-34.78) / 34.88 (34.56-35.67) | 29.48 (29.44-29.64) / 29.59 (29.52-29.59) |
+| `waiters_same_page` | 8.14 (7.45-8.61) / 7.51 (7.33-7.70) | 28.69 (25.46-29.68) / 25.82 (25.79-26.12) | 46.21 (44.83-48.60) / 48.61 (48.37-51.64) |
+| `waiters_pages_1mib_apart` | 11.88 (11.37-12.06) / 16.69 (14.69-21.48) | 27.10 (27.08-27.37) / 27.08 (27.04-30.98) | 45.77 (45.12-45.80) / 45.87 (45.57-48.46) |
+
+The same with the `instant` upstream (the cache's own cost of a fill):
+
+| Row | 256 KiB | 4 MiB | one blob (8 MiB) |
+|---|---|---|---|
+| `dense_48mib` | 129.46 (125.78-130.24) / 130.43 (127.92-139.65) | 39.67 (39.65-44.53) / 40.21 (39.18-49.40) | 40.56 (39.03-47.18) / 39.45 (39.29-47.71) |
+| `scattered_256_pages` | 54.22 (53.93-54.67) / 54.32 (53.20-54.76) | 35.13 (32.02-35.30) / 32.10 (31.50-36.11) | 31.47 (30.96-32.41) / 31.77 (30.73-44.84) |
+| `seams_between_blobs` | 2.62 (2.60-2.63) / 2.66 (2.61-2.70) | 28.00 (27.82-29.60) / 25.62 (25.56-25.63) | 30.00 (29.33-30.11) / 30.01 (29.57-30.37) |
+| `short_blobs_64x100kib` | 9.74 (9.73-10.02) / 9.78 (9.55-10.18) | 9.84 (9.58-10.19) / 9.80 (9.58-10.07) | 10.02 (9.47-10.57) / 9.78 (9.55-10.16) |
+
+The wait of the first read of a cold blob, `delayed` upstream, `scattered_256_pages` (`first_ms`), invocation 1 / 2: 6.44 / 6.42 ms at 256 KiB, 24.59 / 24.69 ms at 4 MiB, 43.79 / 43.93 ms at one blob. The 95th percentile read of the same row: 6.50 ms, 0.01 ms, 0.00 ms (invocation 1).
+
+What a job is charged for the 64 short blobs (6,553,600 bytes stored; `cache_accounted_bytes=6553600` at every unit in both invocations):
+
+| Commit | 256 KiB | 4 MiB | one blob (8 MiB) |
+|---|---|---|---|
+| `15e4d63d` (charge rounds to the fill unit) | 17,301,504 | 268,959,744 | 537,395,200 |
+| `738aeebe` (charge rounds to `JOB_CHARGE_UNIT`, 256 KiB) | 17,301,504 | 17,301,504 | 17,301,504 |
+
+Peak resident memory of the benchmark process, which also holds the upstream's blobs (about 59 MiB), invocation 1 / 2: 124,448 / 130,264 kB at 256 KiB, 162,080 / 162,744 kB at 4 MiB, 215,580 / 215,748 kB at one blob.
+
+### Reading
+
+- **Decided: the cache fills one blob per miss by default** (`DEFAULT_FILL_UNIT = DEFAULT_BLOB_CAP`), as #1980 asks. A blob read densely costs 6 requests where 256 KiB costs 192, and under the delay model 271 ms where 256 KiB costs 1,239 ms; the two invocations agree to about 1% on these rows and the ranges do not overlap. The cache's own cost for the same read falls from about 130 ms to about 40 ms.
+- **4 MiB and one blob are close on the dense and scattered rows** (303 against 271 ms, 296 against 264 ms under the model). The gap between them is the 5 ms per request the model charges, so it moves with that parameter. One blob is chosen because it is what #1980 asks for and it is one request per blob; this record does not show 4 MiB to be worse by more than the model's round trip.
+- **Measured exception, sparse touches:** a few pages of each of many blobs cost more with a larger unit. Ten pages at the seams of six blobs take 64 ms and 2.6 MB at 256 KiB, and 264 ms and 50.3 MB at one blob: 4.1 times the time and 19 times the bytes. The first read of a cold blob waits for the whole fill: 6.4 ms at 256 KiB, 43.8 ms at one blob under the model. Later reads of the blob wait for nothing. A workload that touches one page of each blob and never returns pays this in full; the scattered row, 256 pages over six blobs, is already faster with one blob (264 against 875 ms) because the pages share blobs.
+- **Measured exception, waiters:** eight readers of one cold blob share one fill at every unit, and each waits for that fill: 7 to 8 ms at 256 KiB, 45 to 49 ms at one blob under the model.
+- **Short blobs are unaffected.** A blob shorter than the unit is one request for its own length at every unit.
+- **The job charge no longer follows the fill unit.** At `15e4d63d` a job that read 64 blobs of 100 KiB was charged 537 MB with a one-blob unit, 82 times the bytes stored. At `738aeebe` the charge rounds to `JOB_CHARGE_UNIT` (256 KiB) at every fill unit, so the default change does not alter what a job's budget admits.
+- **Memory:** the process peak rose by 32 to 38 MB from 256 KiB to 4 MiB and by 85 to 91 MB from 256 KiB to one blob, with at most eight readers and one fill of a blob at a time. What a worker with many concurrent fills holds was not measured.
+- **Not measured here:** a real object store or network; the pager daemon and its client (the benchmark calls the cache in process); the bucket-mount cache (`ExternalCache`), which keeps a unit of at most 256 KiB and is not changed by this default; replay of a recorded working set; a host with a file system other than ext4.
+
+### Raw Output (Invocation 1, `15e4d63d`)
+
+```text
+delayed upstream: 5 ms per request and 4 ns per byte; repeats=3; times are median (min-max) ms
+unit=262144 upstream=instant row=dense_48mib requests=192 upstream_bytes=50331648 asked_again_bytes=0 returned_bytes=50331648 counts_same_in_every_repeat=true total_ms=129.46 (125.78-130.24) distinct_bytes=50331648 upstream_over_distinct=1.00 first_ms=2.21 (2.16-2.91) p95_ms=2.98 (2.86-3.18)
+unit=262144 upstream=instant row=dense_48mib_again requests=0 upstream_bytes=0 asked_again_bytes=0 returned_bytes=50331648 counts_same_in_every_repeat=true total_ms=9.37 (8.72-9.58) distinct_bytes=50331648 upstream_over_distinct=0.00 first_ms=0.19 (0.17-0.19) p95_ms=0.19 (0.18-0.20)
+unit=262144 upstream=instant row=scattered_256_pages requests=136 upstream_bytes=35651584 asked_again_bytes=0 returned_bytes=1048576 counts_same_in_every_repeat=true total_ms=54.22 (53.93-54.67) distinct_bytes=1015808 upstream_over_distinct=35.10 first_ms=0.29 (0.28-0.32) p95_ms=0.86 (0.84-0.86)
+unit=262144 upstream=instant row=scattered_256_pages_again requests=0 upstream_bytes=0 asked_again_bytes=0 returned_bytes=1048576 counts_same_in_every_repeat=true total_ms=0.71 (0.70-0.76) distinct_bytes=1015808 upstream_over_distinct=0.00 first_ms=0.00 (0.00-0.00) p95_ms=0.00 (0.00-0.00)
+unit=262144 upstream=instant row=seams_between_blobs requests=10 upstream_bytes=2621440 asked_again_bytes=0 returned_bytes=40960 counts_same_in_every_repeat=true total_ms=2.62 (2.60-2.63) distinct_bytes=40960 upstream_over_distinct=64.00 first_ms=0.29 (0.28-0.30) p95_ms=0.30 (0.29-0.30)
+unit=262144 upstream=instant row=seams_between_blobs_again requests=0 upstream_bytes=0 asked_again_bytes=0 returned_bytes=40960 counts_same_in_every_repeat=true total_ms=0.03 (0.03-0.03) distinct_bytes=40960 upstream_over_distinct=0.00 first_ms=0.00 (0.00-0.00) p95_ms=0.00 (0.00-0.00)
+unit=262144 upstream=instant row=short_blobs_64x100kib_charge stored_bytes=6553600 cache_accounted_bytes=6553600 job_charged_bytes=17301504
+unit=262144 upstream=instant row=short_blobs_64x100kib requests=64 upstream_bytes=6553600 asked_again_bytes=0 returned_bytes=6553600 counts_same_in_every_repeat=true total_ms=9.74 (9.73-10.02) distinct_bytes=6553600 upstream_over_distinct=1.00 first_ms=0.16 (0.16-0.16) p95_ms=0.17 (0.17-0.18)
+unit=262144 upstream=instant row=short_blobs_64x100kib_again requests=0 upstream_bytes=0 asked_again_bytes=0 returned_bytes=6553600 counts_same_in_every_repeat=true total_ms=1.27 (1.27-1.67) distinct_bytes=6553600 upstream_over_distinct=0.00 first_ms=0.02 (0.02-0.03) p95_ms=0.02 (0.02-0.03)
+unit=262144 upstream=instant row=inside_and_tail_of_short_last_unit requests=2 upstream_bytes=274432 asked_again_bytes=0 returned_bytes=20480 counts_same_in_every_repeat=true total_ms=0.31 (0.31-0.38) distinct_bytes=20480 upstream_over_distinct=13.40 first_ms=0.26 (0.26-0.32) p95_ms=0.26 (0.26-0.32)
+unit=262144 upstream=instant row=inside_and_tail_of_short_last_unit_again requests=0 upstream_bytes=0 asked_again_bytes=0 returned_bytes=20480 counts_same_in_every_repeat=true total_ms=0.01 (0.01-0.01) distinct_bytes=20480 upstream_over_distinct=0.00 first_ms=0.00 (0.00-0.00) p95_ms=0.00 (0.00-0.00)
+unit=262144 upstream=instant row=waiters_same_page requests=1 upstream_bytes=262144 asked_again_bytes=0 returned_bytes=32768 counts_same_in_every_repeat=true total_ms=1.56 (1.08-1.72) joined_in_flight=7
+unit=262144 upstream=instant row=waiters_pages_of_one_256kib requests=1 upstream_bytes=262144 asked_again_bytes=0 returned_bytes=32768 counts_same_in_every_repeat=true total_ms=0.85 (0.79-1.09) joined_in_flight=7
+unit=262144 upstream=instant row=waiters_pages_1mib_apart requests=8 upstream_bytes=2097152 asked_again_bytes=0 returned_bytes=32768 counts_same_in_every_repeat=true total_ms=5.22 (4.28-5.86) joined_in_flight=0
+unit=262144 upstream=delayed row=dense_48mib requests=192 upstream_bytes=50331648 asked_again_bytes=0 returned_bytes=50331648 counts_same_in_every_repeat=true total_ms=1239.13 (1236.89-1245.67) distinct_bytes=50331648 upstream_over_distinct=1.00 first_ms=25.77 (25.74-25.95) p95_ms=26.34 (25.93-26.84)
+unit=262144 upstream=delayed row=dense_48mib_again requests=0 upstream_bytes=0 asked_again_bytes=0 returned_bytes=50331648 counts_same_in_every_repeat=true total_ms=11.16 (10.80-11.38) distinct_bytes=50331648 upstream_over_distinct=0.00 first_ms=0.24 (0.22-0.24) p95_ms=0.23 (0.22-0.26)
+unit=262144 upstream=delayed row=scattered_256_pages requests=136 upstream_bytes=35651584 asked_again_bytes=0 returned_bytes=1048576 counts_same_in_every_repeat=true total_ms=874.59 (871.36-875.22) distinct_bytes=1015808 upstream_over_distinct=35.10 first_ms=6.44 (6.43-6.55) p95_ms=6.50 (6.49-6.50)
+unit=262144 upstream=delayed row=scattered_256_pages_again requests=0 upstream_bytes=0 asked_again_bytes=0 returned_bytes=1048576 counts_same_in_every_repeat=true total_ms=0.82 (0.81-1.22) distinct_bytes=1015808 upstream_over_distinct=0.00 first_ms=0.00 (0.00-0.01) p95_ms=0.00 (0.00-0.00)
+unit=262144 upstream=delayed row=seams_between_blobs requests=10 upstream_bytes=2621440 asked_again_bytes=0 returned_bytes=40960 counts_same_in_every_repeat=true total_ms=63.93 (63.92-64.00) distinct_bytes=40960 upstream_over_distinct=64.00 first_ms=6.39 (6.39-6.42) p95_ms=6.41 (6.41-6.44)
+unit=262144 upstream=delayed row=seams_between_blobs_again requests=0 upstream_bytes=0 asked_again_bytes=0 returned_bytes=40960 counts_same_in_every_repeat=true total_ms=0.03 (0.03-0.04) distinct_bytes=40960 upstream_over_distinct=0.00 first_ms=0.01 (0.01-0.01) p95_ms=0.01 (0.01-0.01)
+unit=262144 upstream=delayed row=short_blobs_64x100kib_charge stored_bytes=6553600 cache_accounted_bytes=6553600 job_charged_bytes=17301504
+unit=262144 upstream=delayed row=short_blobs_64x100kib requests=64 upstream_bytes=6553600 asked_again_bytes=0 returned_bytes=6553600 counts_same_in_every_repeat=true total_ms=363.39 (360.84-364.39) distinct_bytes=6553600 upstream_over_distinct=1.00 first_ms=5.64 (5.64-5.65) p95_ms=5.66 (5.64-5.67)
+unit=262144 upstream=delayed row=short_blobs_64x100kib_again requests=0 upstream_bytes=0 asked_again_bytes=0 returned_bytes=6553600 counts_same_in_every_repeat=true total_ms=1.68 (1.35-1.84) distinct_bytes=6553600 upstream_over_distinct=0.00 first_ms=0.03 (0.02-0.03) p95_ms=0.03 (0.02-0.03)
+unit=262144 upstream=delayed row=inside_and_tail_of_short_last_unit requests=2 upstream_bytes=274432 asked_again_bytes=0 returned_bytes=20480 counts_same_in_every_repeat=true total_ms=11.58 (11.57-11.63) distinct_bytes=20480 upstream_over_distinct=13.40 first_ms=6.40 (6.40-6.43) p95_ms=6.40 (6.40-6.43)
+unit=262144 upstream=delayed row=inside_and_tail_of_short_last_unit_again requests=0 upstream_bytes=0 asked_again_bytes=0 returned_bytes=20480 counts_same_in_every_repeat=true total_ms=0.01 (0.01-0.01) distinct_bytes=20480 upstream_over_distinct=0.00 first_ms=0.00 (0.00-0.00) p95_ms=0.00 (0.00-0.00)
+unit=262144 upstream=delayed row=waiters_same_page requests=1 upstream_bytes=262144 asked_again_bytes=0 returned_bytes=32768 counts_same_in_every_repeat=true total_ms=8.14 (7.45-8.61) joined_in_flight=7
+unit=262144 upstream=delayed row=waiters_pages_of_one_256kib requests=1 upstream_bytes=262144 asked_again_bytes=0 returned_bytes=32768 counts_same_in_every_repeat=true total_ms=7.30 (7.16-8.16) joined_in_flight=7
+unit=262144 upstream=delayed row=waiters_pages_1mib_apart requests=8 upstream_bytes=2097152 asked_again_bytes=0 returned_bytes=32768 counts_same_in_every_repeat=true total_ms=11.88 (11.37-12.06) joined_in_flight=0
+unit=262144 peak_rss_of_the_process=124448 kB
+unit=4194304 upstream=instant row=dense_48mib requests=12 upstream_bytes=50331648 asked_again_bytes=0 returned_bytes=50331648 counts_same_in_every_repeat=true total_ms=39.67 (39.65-44.53) distinct_bytes=50331648 upstream_over_distinct=1.00 first_ms=2.84 (2.80-4.96) p95_ms=2.82 (2.82-3.84)
+unit=4194304 upstream=instant row=dense_48mib_again requests=0 upstream_bytes=0 asked_again_bytes=0 returned_bytes=50331648 counts_same_in_every_repeat=true total_ms=7.94 (7.77-8.07) distinct_bytes=50331648 upstream_over_distinct=0.00 first_ms=0.15 (0.15-0.16) p95_ms=0.16 (0.16-0.16)
+unit=4194304 upstream=instant row=scattered_256_pages requests=12 upstream_bytes=50331648 asked_again_bytes=0 returned_bytes=1048576 counts_same_in_every_repeat=true total_ms=35.13 (32.02-35.30) distinct_bytes=1015808 upstream_over_distinct=49.55 first_ms=2.64 (2.61-2.65) p95_ms=0.02 (0.02-0.02)
+unit=4194304 upstream=instant row=scattered_256_pages_again requests=0 upstream_bytes=0 asked_again_bytes=0 returned_bytes=1048576 counts_same_in_every_repeat=true total_ms=0.60 (0.59-0.61) distinct_bytes=1015808 upstream_over_distinct=0.00 first_ms=0.00 (0.00-0.00) p95_ms=0.00 (0.00-0.00)
+unit=4194304 upstream=instant row=seams_between_blobs requests=10 upstream_bytes=41943040 asked_again_bytes=0 returned_bytes=40960 counts_same_in_every_repeat=true total_ms=28.00 (27.82-29.60) distinct_bytes=40960 upstream_over_distinct=1024.00 first_ms=2.55 (2.51-2.56) p95_ms=3.33 (3.26-4.30)
+unit=4194304 upstream=instant row=seams_between_blobs_again requests=0 upstream_bytes=0 asked_again_bytes=0 returned_bytes=40960 counts_same_in_every_repeat=true total_ms=0.03 (0.03-0.03) distinct_bytes=40960 upstream_over_distinct=0.00 first_ms=0.00 (0.00-0.01) p95_ms=0.00 (0.00-0.01)
+unit=4194304 upstream=instant row=short_blobs_64x100kib_charge stored_bytes=6553600 cache_accounted_bytes=6553600 job_charged_bytes=268959744
+unit=4194304 upstream=instant row=short_blobs_64x100kib requests=64 upstream_bytes=6553600 asked_again_bytes=0 returned_bytes=6553600 counts_same_in_every_repeat=true total_ms=9.84 (9.58-10.19) distinct_bytes=6553600 upstream_over_distinct=1.00 first_ms=0.15 (0.15-0.19) p95_ms=0.17 (0.17-0.18)
+unit=4194304 upstream=instant row=short_blobs_64x100kib_again requests=0 upstream_bytes=0 asked_again_bytes=0 returned_bytes=6553600 counts_same_in_every_repeat=true total_ms=1.32 (1.29-1.87) distinct_bytes=6553600 upstream_over_distinct=0.00 first_ms=0.03 (0.02-0.04) p95_ms=0.02 (0.02-0.03)
+unit=4194304 upstream=instant row=inside_and_tail_of_short_last_unit requests=2 upstream_bytes=5255168 asked_again_bytes=0 returned_bytes=20480 counts_same_in_every_repeat=true total_ms=3.40 (3.24-5.40) distinct_bytes=20480 upstream_over_distinct=256.60 first_ms=2.67 (2.59-2.69) p95_ms=2.67 (2.59-2.71)
+unit=4194304 upstream=instant row=inside_and_tail_of_short_last_unit_again requests=0 upstream_bytes=0 asked_again_bytes=0 returned_bytes=20480 counts_same_in_every_repeat=true total_ms=0.01 (0.01-0.01) distinct_bytes=20480 upstream_over_distinct=0.00 first_ms=0.00 (0.00-0.01) p95_ms=0.00 (0.00-0.01)
+unit=4194304 upstream=instant row=waiters_same_page requests=1 upstream_bytes=4194304 asked_again_bytes=0 returned_bytes=32768 counts_same_in_every_repeat=true total_ms=5.35 (5.14-5.80) joined_in_flight=7
+unit=4194304 upstream=instant row=waiters_pages_of_one_256kib requests=1 upstream_bytes=4194304 asked_again_bytes=0 returned_bytes=32768 counts_same_in_every_repeat=true total_ms=5.03 (4.21-6.40) joined_in_flight=7
+unit=4194304 upstream=instant row=waiters_pages_1mib_apart requests=2 upstream_bytes=8388608 asked_again_bytes=0 returned_bytes=32768 counts_same_in_every_repeat=true total_ms=6.83 (5.46-8.59) joined_in_flight=6
+unit=4194304 upstream=delayed row=dense_48mib requests=12 upstream_bytes=50331648 asked_again_bytes=0 returned_bytes=50331648 counts_same_in_every_repeat=true total_ms=303.32 (303.08-306.40) distinct_bytes=50331648 upstream_over_distinct=1.00 first_ms=24.73 (24.66-26.20) p95_ms=24.81 (24.77-24.84)
+unit=4194304 upstream=delayed row=dense_48mib_again requests=0 upstream_bytes=0 asked_again_bytes=0 returned_bytes=50331648 counts_same_in_every_repeat=true total_ms=8.40 (8.05-9.25) distinct_bytes=50331648 upstream_over_distinct=0.00 first_ms=0.18 (0.15-0.18) p95_ms=0.18 (0.16-0.20)
+unit=4194304 upstream=delayed row=scattered_256_pages requests=12 upstream_bytes=50331648 asked_again_bytes=0 returned_bytes=1048576 counts_same_in_every_repeat=true total_ms=295.85 (295.42-296.90) distinct_bytes=1015808 upstream_over_distinct=49.55 first_ms=24.59 (24.54-24.66) p95_ms=0.01 (0.01-0.01)
+unit=4194304 upstream=delayed row=scattered_256_pages_again requests=0 upstream_bytes=0 asked_again_bytes=0 returned_bytes=1048576 counts_same_in_every_repeat=true total_ms=0.66 (0.64-0.69) distinct_bytes=1015808 upstream_over_distinct=0.00 first_ms=0.00 (0.00-0.00) p95_ms=0.00 (0.00-0.00)
+unit=4194304 upstream=delayed row=seams_between_blobs requests=10 upstream_bytes=41943040 asked_again_bytes=0 returned_bytes=40960 counts_same_in_every_repeat=true total_ms=245.62 (245.42-247.70) distinct_bytes=40960 upstream_over_distinct=1024.00 first_ms=24.60 (24.47-26.43) p95_ms=24.66 (24.60-26.43)
+unit=4194304 upstream=delayed row=seams_between_blobs_again requests=0 upstream_bytes=0 asked_again_bytes=0 returned_bytes=40960 counts_same_in_every_repeat=true total_ms=0.04 (0.04-0.04) distinct_bytes=40960 upstream_over_distinct=0.00 first_ms=0.01 (0.01-0.01) p95_ms=0.01 (0.01-0.01)
+unit=4194304 upstream=delayed row=short_blobs_64x100kib_charge stored_bytes=6553600 cache_accounted_bytes=6553600 job_charged_bytes=268959744
+unit=4194304 upstream=delayed row=short_blobs_64x100kib requests=64 upstream_bytes=6553600 asked_again_bytes=0 returned_bytes=6553600 counts_same_in_every_repeat=true total_ms=363.55 (362.58-365.52) distinct_bytes=6553600 upstream_over_distinct=1.00 first_ms=5.66 (5.64-5.66) p95_ms=5.74 (5.73-5.74)
+unit=4194304 upstream=delayed row=short_blobs_64x100kib_again requests=0 upstream_bytes=0 asked_again_bytes=0 returned_bytes=6553600 counts_same_in_every_repeat=true total_ms=1.36 (1.14-1.72) distinct_bytes=6553600 upstream_over_distinct=0.00 first_ms=0.02 (0.02-0.02) p95_ms=0.02 (0.02-0.03)
+unit=4194304 upstream=delayed row=inside_and_tail_of_short_last_unit requests=2 upstream_bytes=5255168 asked_again_bytes=0 returned_bytes=20480 counts_same_in_every_repeat=true total_ms=34.68 (34.60-34.78) distinct_bytes=20480 upstream_over_distinct=256.60 first_ms=24.56 (24.43-24.75) p95_ms=24.56 (24.43-24.75)
+unit=4194304 upstream=delayed row=inside_and_tail_of_short_last_unit_again requests=0 upstream_bytes=0 asked_again_bytes=0 returned_bytes=20480 counts_same_in_every_repeat=true total_ms=0.01 (0.01-0.01) distinct_bytes=20480 upstream_over_distinct=0.00 first_ms=0.01 (0.01-0.01) p95_ms=0.01 (0.01-0.01)
+unit=4194304 upstream=delayed row=waiters_same_page requests=1 upstream_bytes=4194304 asked_again_bytes=0 returned_bytes=32768 counts_same_in_every_repeat=true total_ms=28.69 (25.46-29.68) joined_in_flight=7
+unit=4194304 upstream=delayed row=waiters_pages_of_one_256kib requests=1 upstream_bytes=4194304 asked_again_bytes=0 returned_bytes=32768 counts_same_in_every_repeat=true total_ms=25.54 (25.35-28.68) joined_in_flight=7
+unit=4194304 upstream=delayed row=waiters_pages_1mib_apart requests=2 upstream_bytes=8388608 asked_again_bytes=0 returned_bytes=32768 counts_same_in_every_repeat=true total_ms=27.10 (27.08-27.37) joined_in_flight=6
+unit=4194304 peak_rss_of_the_process=162080 kB
+unit=8388608 upstream=instant row=dense_48mib requests=6 upstream_bytes=50331648 asked_again_bytes=0 returned_bytes=50331648 counts_same_in_every_repeat=true total_ms=40.56 (39.03-47.18) distinct_bytes=50331648 upstream_over_distinct=1.00 first_ms=5.38 (5.26-8.75) p95_ms=5.38 (5.32-7.29)
+unit=8388608 upstream=instant row=dense_48mib_again requests=0 upstream_bytes=0 asked_again_bytes=0 returned_bytes=50331648 counts_same_in_every_repeat=true total_ms=7.95 (7.92-7.97) distinct_bytes=50331648 upstream_over_distinct=0.00 first_ms=0.16 (0.15-0.18) p95_ms=0.16 (0.16-0.16)
+unit=8388608 upstream=instant row=scattered_256_pages requests=6 upstream_bytes=50331648 asked_again_bytes=0 returned_bytes=1048576 counts_same_in_every_repeat=true total_ms=31.47 (30.96-32.41) distinct_bytes=1015808 upstream_over_distinct=49.55 first_ms=5.13 (5.12-5.57) p95_ms=0.00 (0.00-0.00)
+unit=8388608 upstream=instant row=scattered_256_pages_again requests=0 upstream_bytes=0 asked_again_bytes=0 returned_bytes=1048576 counts_same_in_every_repeat=true total_ms=0.62 (0.61-0.66) distinct_bytes=1015808 upstream_over_distinct=0.00 first_ms=0.00 (0.00-0.00) p95_ms=0.00 (0.00-0.00)
+unit=8388608 upstream=instant row=seams_between_blobs requests=6 upstream_bytes=50331648 asked_again_bytes=0 returned_bytes=40960 counts_same_in_every_repeat=true total_ms=30.00 (29.33-30.11) distinct_bytes=40960 upstream_over_distinct=1228.80 first_ms=4.92 (4.81-5.06) p95_ms=5.09 (5.02-5.14)
+unit=8388608 upstream=instant row=seams_between_blobs_again requests=0 upstream_bytes=0 asked_again_bytes=0 returned_bytes=40960 counts_same_in_every_repeat=true total_ms=0.03 (0.03-0.03) distinct_bytes=40960 upstream_over_distinct=0.00 first_ms=0.00 (0.00-0.00) p95_ms=0.00 (0.00-0.00)
+unit=8388608 upstream=instant row=short_blobs_64x100kib_charge stored_bytes=6553600 cache_accounted_bytes=6553600 job_charged_bytes=537395200
+unit=8388608 upstream=instant row=short_blobs_64x100kib requests=64 upstream_bytes=6553600 asked_again_bytes=0 returned_bytes=6553600 counts_same_in_every_repeat=true total_ms=10.02 (9.47-10.57) distinct_bytes=6553600 upstream_over_distinct=1.00 first_ms=0.17 (0.16-0.18) p95_ms=0.18 (0.17-0.18)
+unit=8388608 upstream=instant row=short_blobs_64x100kib_again requests=0 upstream_bytes=0 asked_again_bytes=0 returned_bytes=6553600 counts_same_in_every_repeat=true total_ms=1.27 (1.27-1.69) distinct_bytes=6553600 upstream_over_distinct=0.00 first_ms=0.02 (0.02-0.03) p95_ms=0.02 (0.02-0.03)
+unit=8388608 upstream=instant row=inside_and_tail_of_short_last_unit requests=1 upstream_bytes=5255168 asked_again_bytes=0 returned_bytes=20480 counts_same_in_every_repeat=true total_ms=3.22 (3.04-3.25) distinct_bytes=20480 upstream_over_distinct=256.60 first_ms=3.22 (3.04-3.24) p95_ms=3.22 (3.04-3.24)
+unit=8388608 upstream=instant row=inside_and_tail_of_short_last_unit_again requests=0 upstream_bytes=0 asked_again_bytes=0 returned_bytes=20480 counts_same_in_every_repeat=true total_ms=0.01 (0.00-0.01) distinct_bytes=20480 upstream_over_distinct=0.00 first_ms=0.00 (0.00-0.00) p95_ms=0.00 (0.00-0.00)
+unit=8388608 upstream=instant row=waiters_same_page requests=1 upstream_bytes=8388608 asked_again_bytes=0 returned_bytes=32768 counts_same_in_every_repeat=true total_ms=9.62 (9.19-9.85) joined_in_flight=7
+unit=8388608 upstream=instant row=waiters_pages_of_one_256kib requests=1 upstream_bytes=8388608 asked_again_bytes=0 returned_bytes=32768 counts_same_in_every_repeat=true total_ms=8.09 (5.22-8.48) joined_in_flight=7
+unit=8388608 upstream=instant row=waiters_pages_1mib_apart requests=1 upstream_bytes=8388608 asked_again_bytes=0 returned_bytes=32768 counts_same_in_every_repeat=true total_ms=8.39 (5.39-9.12) joined_in_flight=7
+unit=8388608 upstream=delayed row=dense_48mib requests=6 upstream_bytes=50331648 asked_again_bytes=0 returned_bytes=50331648 counts_same_in_every_repeat=true total_ms=271.46 (271.37-277.97) distinct_bytes=50331648 upstream_over_distinct=1.00 first_ms=43.91 (43.88-46.88) p95_ms=43.94 (43.93-44.24)
+unit=8388608 upstream=delayed row=dense_48mib_again requests=0 upstream_bytes=0 asked_again_bytes=0 returned_bytes=50331648 counts_same_in_every_repeat=true total_ms=8.72 (8.49-9.32) distinct_bytes=50331648 upstream_over_distinct=0.00 first_ms=0.18 (0.17-0.19) p95_ms=0.18 (0.18-0.20)
+unit=8388608 upstream=delayed row=scattered_256_pages requests=6 upstream_bytes=50331648 asked_again_bytes=0 returned_bytes=1048576 counts_same_in_every_repeat=true total_ms=263.56 (263.27-263.64) distinct_bytes=1015808 upstream_over_distinct=49.55 first_ms=43.79 (43.74-43.85) p95_ms=0.00 (0.00-0.00)
+unit=8388608 upstream=delayed row=scattered_256_pages_again requests=0 upstream_bytes=0 asked_again_bytes=0 returned_bytes=1048576 counts_same_in_every_repeat=true total_ms=0.67 (0.67-0.68) distinct_bytes=1015808 upstream_over_distinct=0.00 first_ms=0.00 (0.00-0.00) p95_ms=0.00 (0.00-0.00)
+unit=8388608 upstream=delayed row=seams_between_blobs requests=6 upstream_bytes=50331648 asked_again_bytes=0 returned_bytes=40960 counts_same_in_every_repeat=true total_ms=263.76 (263.25-268.46) distinct_bytes=40960 upstream_over_distinct=1228.80 first_ms=43.87 (43.80-46.59) p95_ms=44.06 (44.02-46.59)
+unit=8388608 upstream=delayed row=seams_between_blobs_again requests=0 upstream_bytes=0 asked_again_bytes=0 returned_bytes=40960 counts_same_in_every_repeat=true total_ms=0.03 (0.03-0.04) distinct_bytes=40960 upstream_over_distinct=0.00 first_ms=0.01 (0.01-0.01) p95_ms=0.01 (0.01-0.01)
+unit=8388608 upstream=delayed row=short_blobs_64x100kib_charge stored_bytes=6553600 cache_accounted_bytes=6553600 job_charged_bytes=537395200
+unit=8388608 upstream=delayed row=short_blobs_64x100kib requests=64 upstream_bytes=6553600 asked_again_bytes=0 returned_bytes=6553600 counts_same_in_every_repeat=true total_ms=363.54 (362.42-364.69) distinct_bytes=6553600 upstream_over_distinct=1.00 first_ms=5.66 (5.65-7.98) p95_ms=5.74 (5.73-5.74)
+unit=8388608 upstream=delayed row=short_blobs_64x100kib_again requests=0 upstream_bytes=0 asked_again_bytes=0 returned_bytes=6553600 counts_same_in_every_repeat=true total_ms=1.42 (1.29-1.64) distinct_bytes=6553600 upstream_over_distinct=0.00 first_ms=0.02 (0.02-0.02) p95_ms=0.02 (0.02-0.03)
+unit=8388608 upstream=delayed row=inside_and_tail_of_short_last_unit requests=1 upstream_bytes=5255168 asked_again_bytes=0 returned_bytes=20480 counts_same_in_every_repeat=true total_ms=29.48 (29.44-29.64) distinct_bytes=20480 upstream_over_distinct=256.60 first_ms=29.47 (29.43-29.63) p95_ms=29.47 (29.43-29.63)
+unit=8388608 upstream=delayed row=inside_and_tail_of_short_last_unit_again requests=0 upstream_bytes=0 asked_again_bytes=0 returned_bytes=20480 counts_same_in_every_repeat=true total_ms=0.01 (0.01-0.01) distinct_bytes=20480 upstream_over_distinct=0.00 first_ms=0.00 (0.00-0.00) p95_ms=0.00 (0.00-0.00)
+unit=8388608 upstream=delayed row=waiters_same_page requests=1 upstream_bytes=8388608 asked_again_bytes=0 returned_bytes=32768 counts_same_in_every_repeat=true total_ms=46.21 (44.83-48.60) joined_in_flight=7
+unit=8388608 upstream=delayed row=waiters_pages_of_one_256kib requests=1 upstream_bytes=8388608 asked_again_bytes=0 returned_bytes=32768 counts_same_in_every_repeat=true total_ms=46.07 (45.33-48.04) joined_in_flight=7
+unit=8388608 upstream=delayed row=waiters_pages_1mib_apart requests=1 upstream_bytes=8388608 asked_again_bytes=0 returned_bytes=32768 counts_same_in_every_repeat=true total_ms=45.77 (45.12-45.80) joined_in_flight=7
+unit=8388608 peak_rss_of_the_process=215580 kB
+```
+
+### Raw Output (Invocation 2, `738aeebe`)
+
+```text
+delayed upstream: 5 ms per request and 4 ns per byte; repeats=3; times are median (min-max) ms
+unit=262144 upstream=instant row=dense_48mib requests=192 upstream_bytes=50331648 asked_again_bytes=0 returned_bytes=50331648 counts_same_in_every_repeat=true total_ms=130.43 (127.92-139.65) distinct_bytes=50331648 upstream_over_distinct=1.00 first_ms=2.27 (2.14-2.71) p95_ms=3.09 (2.92-4.26)
+unit=262144 upstream=instant row=dense_48mib_again requests=0 upstream_bytes=0 asked_again_bytes=0 returned_bytes=50331648 counts_same_in_every_repeat=true total_ms=8.64 (8.62-9.05) distinct_bytes=50331648 upstream_over_distinct=0.00 first_ms=0.16 (0.16-0.19) p95_ms=0.18 (0.18-0.19)
+unit=262144 upstream=instant row=scattered_256_pages requests=136 upstream_bytes=35651584 asked_again_bytes=0 returned_bytes=1048576 counts_same_in_every_repeat=true total_ms=54.32 (53.20-54.76) distinct_bytes=1015808 upstream_over_distinct=35.10 first_ms=0.30 (0.29-0.30) p95_ms=0.84 (0.81-0.85)
+unit=262144 upstream=instant row=scattered_256_pages_again requests=0 upstream_bytes=0 asked_again_bytes=0 returned_bytes=1048576 counts_same_in_every_repeat=true total_ms=0.70 (0.68-0.72) distinct_bytes=1015808 upstream_over_distinct=0.00 first_ms=0.00 (0.00-0.00) p95_ms=0.00 (0.00-0.00)
+unit=262144 upstream=instant row=seams_between_blobs requests=10 upstream_bytes=2621440 asked_again_bytes=0 returned_bytes=40960 counts_same_in_every_repeat=true total_ms=2.66 (2.61-2.70) distinct_bytes=40960 upstream_over_distinct=64.00 first_ms=0.27 (0.26-0.31) p95_ms=0.31 (0.29-0.32)
+unit=262144 upstream=instant row=seams_between_blobs_again requests=0 upstream_bytes=0 asked_again_bytes=0 returned_bytes=40960 counts_same_in_every_repeat=true total_ms=0.03 (0.03-0.03) distinct_bytes=40960 upstream_over_distinct=0.00 first_ms=0.00 (0.00-0.00) p95_ms=0.00 (0.00-0.00)
+unit=262144 upstream=instant row=short_blobs_64x100kib_charge stored_bytes=6553600 cache_accounted_bytes=6553600 job_charged_bytes=17301504
+unit=262144 upstream=instant row=short_blobs_64x100kib requests=64 upstream_bytes=6553600 asked_again_bytes=0 returned_bytes=6553600 counts_same_in_every_repeat=true total_ms=9.78 (9.55-10.18) distinct_bytes=6553600 upstream_over_distinct=1.00 first_ms=0.16 (0.16-0.19) p95_ms=0.18 (0.17-0.19)
+unit=262144 upstream=instant row=short_blobs_64x100kib_again requests=0 upstream_bytes=0 asked_again_bytes=0 returned_bytes=6553600 counts_same_in_every_repeat=true total_ms=1.34 (1.31-1.65) distinct_bytes=6553600 upstream_over_distinct=0.00 first_ms=0.02 (0.02-0.03) p95_ms=0.02 (0.02-0.03)
+unit=262144 upstream=instant row=inside_and_tail_of_short_last_unit requests=2 upstream_bytes=274432 asked_again_bytes=0 returned_bytes=20480 counts_same_in_every_repeat=true total_ms=0.35 (0.31-0.37) distinct_bytes=20480 upstream_over_distinct=13.40 first_ms=0.29 (0.27-0.30) p95_ms=0.29 (0.27-0.30)
+unit=262144 upstream=instant row=inside_and_tail_of_short_last_unit_again requests=0 upstream_bytes=0 asked_again_bytes=0 returned_bytes=20480 counts_same_in_every_repeat=true total_ms=0.01 (0.01-0.01) distinct_bytes=20480 upstream_over_distinct=0.00 first_ms=0.00 (0.00-0.00) p95_ms=0.00 (0.00-0.00)
+unit=262144 upstream=instant row=waiters_same_page requests=1 upstream_bytes=262144 asked_again_bytes=0 returned_bytes=32768 counts_same_in_every_repeat=true total_ms=1.51 (1.13-1.53) joined_in_flight=7
+unit=262144 upstream=instant row=waiters_pages_of_one_256kib requests=1 upstream_bytes=262144 asked_again_bytes=0 returned_bytes=32768 counts_same_in_every_repeat=true total_ms=1.09 (0.95-1.22) joined_in_flight=7
+unit=262144 upstream=instant row=waiters_pages_1mib_apart requests=8 upstream_bytes=2097152 asked_again_bytes=0 returned_bytes=32768 counts_same_in_every_repeat=true total_ms=4.87 (4.66-5.32) joined_in_flight=0
+unit=262144 upstream=delayed row=dense_48mib requests=192 upstream_bytes=50331648 asked_again_bytes=0 returned_bytes=50331648 counts_same_in_every_repeat=true total_ms=1243.67 (1239.63-1252.64) distinct_bytes=50331648 upstream_over_distinct=1.00 first_ms=25.74 (25.72-38.01) p95_ms=27.67 (26.54-27.72)
+unit=262144 upstream=delayed row=dense_48mib_again requests=0 upstream_bytes=0 asked_again_bytes=0 returned_bytes=50331648 counts_same_in_every_repeat=true total_ms=9.05 (8.84-9.14) distinct_bytes=50331648 upstream_over_distinct=0.00 first_ms=0.17 (0.17-0.18) p95_ms=0.19 (0.18-0.19)
+unit=262144 upstream=delayed row=scattered_256_pages requests=136 upstream_bytes=35651584 asked_again_bytes=0 returned_bytes=1048576 counts_same_in_every_repeat=true total_ms=873.17 (871.96-873.97) distinct_bytes=1015808 upstream_over_distinct=35.10 first_ms=6.42 (6.42-6.43) p95_ms=6.40 (6.40-6.40)
+unit=262144 upstream=delayed row=scattered_256_pages_again requests=0 upstream_bytes=0 asked_again_bytes=0 returned_bytes=1048576 counts_same_in_every_repeat=true total_ms=0.72 (0.68-0.74) distinct_bytes=1015808 upstream_over_distinct=0.00 first_ms=0.00 (0.00-0.00) p95_ms=0.00 (0.00-0.00)
+unit=262144 upstream=delayed row=seams_between_blobs requests=10 upstream_bytes=2621440 asked_again_bytes=0 returned_bytes=40960 counts_same_in_every_repeat=true total_ms=63.95 (63.88-70.29) distinct_bytes=40960 upstream_over_distinct=64.00 first_ms=6.39 (6.39-6.44) p95_ms=6.44 (6.42-12.76)
+unit=262144 upstream=delayed row=seams_between_blobs_again requests=0 upstream_bytes=0 asked_again_bytes=0 returned_bytes=40960 counts_same_in_every_repeat=true total_ms=0.03 (0.03-0.03) distinct_bytes=40960 upstream_over_distinct=0.00 first_ms=0.00 (0.00-0.01) p95_ms=0.00 (0.00-0.01)
+unit=262144 upstream=delayed row=short_blobs_64x100kib_charge stored_bytes=6553600 cache_accounted_bytes=6553600 job_charged_bytes=17301504
+unit=262144 upstream=delayed row=short_blobs_64x100kib requests=64 upstream_bytes=6553600 asked_again_bytes=0 returned_bytes=6553600 counts_same_in_every_repeat=true total_ms=364.54 (360.64-368.01) distinct_bytes=6553600 upstream_over_distinct=1.00 first_ms=5.64 (5.63-5.68) p95_ms=5.68 (5.66-6.42)
+unit=262144 upstream=delayed row=short_blobs_64x100kib_again requests=0 upstream_bytes=0 asked_again_bytes=0 returned_bytes=6553600 counts_same_in_every_repeat=true total_ms=1.35 (1.30-1.65) distinct_bytes=6553600 upstream_over_distinct=0.00 first_ms=0.02 (0.02-0.03) p95_ms=0.02 (0.02-0.03)
+unit=262144 upstream=delayed row=inside_and_tail_of_short_last_unit requests=2 upstream_bytes=274432 asked_again_bytes=0 returned_bytes=20480 counts_same_in_every_repeat=true total_ms=11.60 (11.57-11.63) distinct_bytes=20480 upstream_over_distinct=13.40 first_ms=6.42 (6.39-6.43) p95_ms=6.42 (6.39-6.43)
+unit=262144 upstream=delayed row=inside_and_tail_of_short_last_unit_again requests=0 upstream_bytes=0 asked_again_bytes=0 returned_bytes=20480 counts_same_in_every_repeat=true total_ms=0.01 (0.01-0.01) distinct_bytes=20480 upstream_over_distinct=0.00 first_ms=0.00 (0.00-0.00) p95_ms=0.00 (0.00-0.00)
+unit=262144 upstream=delayed row=waiters_same_page requests=1 upstream_bytes=262144 asked_again_bytes=0 returned_bytes=32768 counts_same_in_every_repeat=true total_ms=7.51 (7.33-7.70) joined_in_flight=7
+unit=262144 upstream=delayed row=waiters_pages_of_one_256kib requests=1 upstream_bytes=262144 asked_again_bytes=0 returned_bytes=32768 counts_same_in_every_repeat=true total_ms=7.49 (7.03-8.00) joined_in_flight=7
+unit=262144 upstream=delayed row=waiters_pages_1mib_apart requests=8 upstream_bytes=2097152 asked_again_bytes=0 returned_bytes=32768 counts_same_in_every_repeat=true total_ms=16.69 (14.69-21.48) joined_in_flight=0
+unit=262144 peak_rss_of_the_process=130264 kB
+unit=4194304 upstream=instant row=dense_48mib requests=12 upstream_bytes=50331648 asked_again_bytes=0 returned_bytes=50331648 counts_same_in_every_repeat=true total_ms=40.21 (39.18-49.40) distinct_bytes=50331648 upstream_over_distinct=1.00 first_ms=2.76 (2.72-6.84) p95_ms=2.82 (2.80-4.54)
+unit=4194304 upstream=instant row=dense_48mib_again requests=0 upstream_bytes=0 asked_again_bytes=0 returned_bytes=50331648 counts_same_in_every_repeat=true total_ms=7.97 (7.67-8.01) distinct_bytes=50331648 upstream_over_distinct=0.00 first_ms=0.15 (0.15-0.16) p95_ms=0.17 (0.16-0.17)
+unit=4194304 upstream=instant row=scattered_256_pages requests=12 upstream_bytes=50331648 asked_again_bytes=0 returned_bytes=1048576 counts_same_in_every_repeat=true total_ms=32.10 (31.50-36.11) distinct_bytes=1015808 upstream_over_distinct=49.55 first_ms=2.62 (2.62-2.62) p95_ms=0.03 (0.00-0.03)
+unit=4194304 upstream=instant row=scattered_256_pages_again requests=0 upstream_bytes=0 asked_again_bytes=0 returned_bytes=1048576 counts_same_in_every_repeat=true total_ms=0.61 (0.61-0.64) distinct_bytes=1015808 upstream_over_distinct=0.00 first_ms=0.00 (0.00-0.00) p95_ms=0.00 (0.00-0.00)
+unit=4194304 upstream=instant row=seams_between_blobs requests=10 upstream_bytes=41943040 asked_again_bytes=0 returned_bytes=40960 counts_same_in_every_repeat=true total_ms=25.62 (25.56-25.63) distinct_bytes=40960 upstream_over_distinct=1024.00 first_ms=2.55 (2.55-2.55) p95_ms=2.61 (2.58-2.65)
+unit=4194304 upstream=instant row=seams_between_blobs_again requests=0 upstream_bytes=0 asked_again_bytes=0 returned_bytes=40960 counts_same_in_every_repeat=true total_ms=0.03 (0.03-0.03) distinct_bytes=40960 upstream_over_distinct=0.00 first_ms=0.00 (0.00-0.01) p95_ms=0.00 (0.00-0.01)
+unit=4194304 upstream=instant row=short_blobs_64x100kib_charge stored_bytes=6553600 cache_accounted_bytes=6553600 job_charged_bytes=17301504
+unit=4194304 upstream=instant row=short_blobs_64x100kib requests=64 upstream_bytes=6553600 asked_again_bytes=0 returned_bytes=6553600 counts_same_in_every_repeat=true total_ms=9.80 (9.58-10.07) distinct_bytes=6553600 upstream_over_distinct=1.00 first_ms=0.16 (0.16-0.17) p95_ms=0.18 (0.17-0.18)
+unit=4194304 upstream=instant row=short_blobs_64x100kib_again requests=0 upstream_bytes=0 asked_again_bytes=0 returned_bytes=6553600 counts_same_in_every_repeat=true total_ms=1.33 (1.30-1.76) distinct_bytes=6553600 upstream_over_distinct=0.00 first_ms=0.02 (0.02-0.03) p95_ms=0.02 (0.02-0.03)
+unit=4194304 upstream=instant row=inside_and_tail_of_short_last_unit requests=2 upstream_bytes=5255168 asked_again_bytes=0 returned_bytes=20480 counts_same_in_every_repeat=true total_ms=3.44 (3.29-3.51) distinct_bytes=20480 upstream_over_distinct=256.60 first_ms=2.72 (2.59-2.74) p95_ms=2.72 (2.59-2.74)
+unit=4194304 upstream=instant row=inside_and_tail_of_short_last_unit_again requests=0 upstream_bytes=0 asked_again_bytes=0 returned_bytes=20480 counts_same_in_every_repeat=true total_ms=0.01 (0.01-0.01) distinct_bytes=20480 upstream_over_distinct=0.00 first_ms=0.00 (0.00-0.01) p95_ms=0.00 (0.00-0.01)
+unit=4194304 upstream=instant row=waiters_same_page requests=1 upstream_bytes=4194304 asked_again_bytes=0 returned_bytes=32768 counts_same_in_every_repeat=true total_ms=3.94 (3.58-6.11) joined_in_flight=7
+unit=4194304 upstream=instant row=waiters_pages_of_one_256kib requests=1 upstream_bytes=4194304 asked_again_bytes=0 returned_bytes=32768 counts_same_in_every_repeat=true total_ms=4.70 (3.36-5.00) joined_in_flight=7
+unit=4194304 upstream=instant row=waiters_pages_1mib_apart requests=2 upstream_bytes=8388608 asked_again_bytes=0 returned_bytes=32768 counts_same_in_every_repeat=true total_ms=4.98 (4.72-6.50) joined_in_flight=6
+unit=4194304 upstream=delayed row=dense_48mib requests=12 upstream_bytes=50331648 asked_again_bytes=0 returned_bytes=50331648 counts_same_in_every_repeat=true total_ms=305.28 (303.79-309.72) distinct_bytes=50331648 upstream_over_distinct=1.00 first_ms=24.71 (24.71-26.06) p95_ms=24.87 (24.84-24.92)
+unit=4194304 upstream=delayed row=dense_48mib_again requests=0 upstream_bytes=0 asked_again_bytes=0 returned_bytes=50331648 counts_same_in_every_repeat=true total_ms=7.90 (7.88-7.90) distinct_bytes=50331648 upstream_over_distinct=0.00 first_ms=0.14 (0.14-0.15) p95_ms=0.17 (0.17-0.17)
+unit=4194304 upstream=delayed row=scattered_256_pages requests=12 upstream_bytes=50331648 asked_again_bytes=0 returned_bytes=1048576 counts_same_in_every_repeat=true total_ms=298.44 (295.79-303.83) distinct_bytes=1015808 upstream_over_distinct=49.55 first_ms=24.69 (24.62-26.64) p95_ms=0.01 (0.01-0.03)
+unit=4194304 upstream=delayed row=scattered_256_pages_again requests=0 upstream_bytes=0 asked_again_bytes=0 returned_bytes=1048576 counts_same_in_every_repeat=true total_ms=0.65 (0.62-0.66) distinct_bytes=1015808 upstream_over_distinct=0.00 first_ms=0.00 (0.00-0.00) p95_ms=0.00 (0.00-0.00)
+unit=4194304 upstream=delayed row=seams_between_blobs requests=10 upstream_bytes=41943040 asked_again_bytes=0 returned_bytes=40960 counts_same_in_every_repeat=true total_ms=248.18 (245.92-248.32) distinct_bytes=40960 upstream_over_distinct=1024.00 first_ms=24.58 (24.55-24.58) p95_ms=26.50 (24.64-26.60)
+unit=4194304 upstream=delayed row=seams_between_blobs_again requests=0 upstream_bytes=0 asked_again_bytes=0 returned_bytes=40960 counts_same_in_every_repeat=true total_ms=0.03 (0.03-0.04) distinct_bytes=40960 upstream_over_distinct=0.00 first_ms=0.01 (0.01-0.01) p95_ms=0.01 (0.01-0.01)
+unit=4194304 upstream=delayed row=short_blobs_64x100kib_charge stored_bytes=6553600 cache_accounted_bytes=6553600 job_charged_bytes=17301504
+unit=4194304 upstream=delayed row=short_blobs_64x100kib requests=64 upstream_bytes=6553600 asked_again_bytes=0 returned_bytes=6553600 counts_same_in_every_repeat=true total_ms=362.90 (360.43-364.33) distinct_bytes=6553600 upstream_over_distinct=1.00 first_ms=5.65 (5.65-5.65) p95_ms=5.65 (5.65-5.66)
+unit=4194304 upstream=delayed row=short_blobs_64x100kib_again requests=0 upstream_bytes=0 asked_again_bytes=0 returned_bytes=6553600 counts_same_in_every_repeat=true total_ms=1.33 (1.33-1.70) distinct_bytes=6553600 upstream_over_distinct=0.00 first_ms=0.02 (0.02-0.03) p95_ms=0.02 (0.02-0.03)
+unit=4194304 upstream=delayed row=inside_and_tail_of_short_last_unit requests=2 upstream_bytes=5255168 asked_again_bytes=0 returned_bytes=20480 counts_same_in_every_repeat=true total_ms=34.88 (34.56-35.67) distinct_bytes=20480 upstream_over_distinct=256.60 first_ms=24.69 (24.55-24.80) p95_ms=24.69 (24.55-24.80)
+unit=4194304 upstream=delayed row=inside_and_tail_of_short_last_unit_again requests=0 upstream_bytes=0 asked_again_bytes=0 returned_bytes=20480 counts_same_in_every_repeat=true total_ms=0.01 (0.01-0.01) distinct_bytes=20480 upstream_over_distinct=0.00 first_ms=0.01 (0.00-0.01) p95_ms=0.01 (0.00-0.01)
+unit=4194304 upstream=delayed row=waiters_same_page requests=1 upstream_bytes=4194304 asked_again_bytes=0 returned_bytes=32768 counts_same_in_every_repeat=true total_ms=25.82 (25.79-26.12) joined_in_flight=7
+unit=4194304 upstream=delayed row=waiters_pages_of_one_256kib requests=1 upstream_bytes=4194304 asked_again_bytes=0 returned_bytes=32768 counts_same_in_every_repeat=true total_ms=27.77 (25.53-29.93) joined_in_flight=7
+unit=4194304 upstream=delayed row=waiters_pages_1mib_apart requests=2 upstream_bytes=8388608 asked_again_bytes=0 returned_bytes=32768 counts_same_in_every_repeat=true total_ms=27.08 (27.04-30.98) joined_in_flight=6
+unit=4194304 peak_rss_of_the_process=162744 kB
+unit=8388608 upstream=instant row=dense_48mib requests=6 upstream_bytes=50331648 asked_again_bytes=0 returned_bytes=50331648 counts_same_in_every_repeat=true total_ms=39.45 (39.29-47.71) distinct_bytes=50331648 upstream_over_distinct=1.00 first_ms=5.40 (5.20-8.80) p95_ms=5.41 (5.41-7.41)
+unit=8388608 upstream=instant row=dense_48mib_again requests=0 upstream_bytes=0 asked_again_bytes=0 returned_bytes=50331648 counts_same_in_every_repeat=true total_ms=7.81 (7.78-7.89) distinct_bytes=50331648 upstream_over_distinct=0.00 first_ms=0.15 (0.15-0.15) p95_ms=0.16 (0.16-0.17)
+unit=8388608 upstream=instant row=scattered_256_pages requests=6 upstream_bytes=50331648 asked_again_bytes=0 returned_bytes=1048576 counts_same_in_every_repeat=true total_ms=31.77 (30.73-44.84) distinct_bytes=1015808 upstream_over_distinct=49.55 first_ms=5.23 (5.12-5.51) p95_ms=0.00 (0.00-0.00)
+unit=8388608 upstream=instant row=scattered_256_pages_again requests=0 upstream_bytes=0 asked_again_bytes=0 returned_bytes=1048576 counts_same_in_every_repeat=true total_ms=0.63 (0.62-0.64) distinct_bytes=1015808 upstream_over_distinct=0.00 first_ms=0.00 (0.00-0.00) p95_ms=0.00 (0.00-0.00)
+unit=8388608 upstream=instant row=seams_between_blobs requests=6 upstream_bytes=50331648 asked_again_bytes=0 returned_bytes=40960 counts_same_in_every_repeat=true total_ms=30.01 (29.57-30.37) distinct_bytes=40960 upstream_over_distinct=1228.80 first_ms=4.90 (4.90-5.01) p95_ms=5.10 (5.00-5.24)
+unit=8388608 upstream=instant row=seams_between_blobs_again requests=0 upstream_bytes=0 asked_again_bytes=0 returned_bytes=40960 counts_same_in_every_repeat=true total_ms=0.03 (0.03-0.03) distinct_bytes=40960 upstream_over_distinct=0.00 first_ms=0.00 (0.00-0.00) p95_ms=0.00 (0.00-0.00)
+unit=8388608 upstream=instant row=short_blobs_64x100kib_charge stored_bytes=6553600 cache_accounted_bytes=6553600 job_charged_bytes=17301504
+unit=8388608 upstream=instant row=short_blobs_64x100kib requests=64 upstream_bytes=6553600 asked_again_bytes=0 returned_bytes=6553600 counts_same_in_every_repeat=true total_ms=9.78 (9.55-10.16) distinct_bytes=6553600 upstream_over_distinct=1.00 first_ms=0.18 (0.15-0.20) p95_ms=0.17 (0.17-0.19)
+unit=8388608 upstream=instant row=short_blobs_64x100kib_again requests=0 upstream_bytes=0 asked_again_bytes=0 returned_bytes=6553600 counts_same_in_every_repeat=true total_ms=1.34 (1.33-1.69) distinct_bytes=6553600 upstream_over_distinct=0.00 first_ms=0.02 (0.02-0.03) p95_ms=0.02 (0.02-0.03)
+unit=8388608 upstream=instant row=inside_and_tail_of_short_last_unit requests=1 upstream_bytes=5255168 asked_again_bytes=0 returned_bytes=20480 counts_same_in_every_repeat=true total_ms=3.28 (3.17-3.29) distinct_bytes=20480 upstream_over_distinct=256.60 first_ms=3.28 (3.16-3.29) p95_ms=3.28 (3.16-3.29)
+unit=8388608 upstream=instant row=inside_and_tail_of_short_last_unit_again requests=0 upstream_bytes=0 asked_again_bytes=0 returned_bytes=20480 counts_same_in_every_repeat=true total_ms=0.01 (0.00-0.01) distinct_bytes=20480 upstream_over_distinct=0.00 first_ms=0.00 (0.00-0.00) p95_ms=0.00 (0.00-0.00)
+unit=8388608 upstream=instant row=waiters_same_page requests=1 upstream_bytes=8388608 asked_again_bytes=0 returned_bytes=32768 counts_same_in_every_repeat=true total_ms=8.70 (8.34-9.78) joined_in_flight=7
+unit=8388608 upstream=instant row=waiters_pages_of_one_256kib requests=1 upstream_bytes=8388608 asked_again_bytes=0 returned_bytes=32768 counts_same_in_every_repeat=true total_ms=6.98 (5.52-8.97) joined_in_flight=7
+unit=8388608 upstream=instant row=waiters_pages_1mib_apart requests=1 upstream_bytes=8388608 asked_again_bytes=0 returned_bytes=32768 counts_same_in_every_repeat=true total_ms=9.61 (5.43-9.80) joined_in_flight=7
+unit=8388608 upstream=delayed row=dense_48mib requests=6 upstream_bytes=50331648 asked_again_bytes=0 returned_bytes=50331648 counts_same_in_every_repeat=true total_ms=274.20 (272.33-284.49) distinct_bytes=50331648 upstream_over_distinct=1.00 first_ms=43.89 (43.89-53.53) p95_ms=44.20 (44.19-44.52)
+unit=8388608 upstream=delayed row=dense_48mib_again requests=0 upstream_bytes=0 asked_again_bytes=0 returned_bytes=50331648 counts_same_in_every_repeat=true total_ms=8.08 (8.01-8.13) distinct_bytes=50331648 upstream_over_distinct=0.00 first_ms=0.15 (0.14-0.17) p95_ms=0.17 (0.17-0.17)
+unit=8388608 upstream=delayed row=scattered_256_pages requests=6 upstream_bytes=50331648 asked_again_bytes=0 returned_bytes=1048576 counts_same_in_every_repeat=true total_ms=263.99 (263.95-266.20) distinct_bytes=1015808 upstream_over_distinct=49.55 first_ms=43.93 (43.89-46.08) p95_ms=0.00 (0.00-0.00)
+unit=8388608 upstream=delayed row=scattered_256_pages_again requests=0 upstream_bytes=0 asked_again_bytes=0 returned_bytes=1048576 counts_same_in_every_repeat=true total_ms=0.65 (0.64-0.67) distinct_bytes=1015808 upstream_over_distinct=0.00 first_ms=0.00 (0.00-0.00) p95_ms=0.00 (0.00-0.00)
+unit=8388608 upstream=delayed row=seams_between_blobs requests=6 upstream_bytes=50331648 asked_again_bytes=0 returned_bytes=40960 counts_same_in_every_repeat=true total_ms=263.88 (262.88-265.32) distinct_bytes=40960 upstream_over_distinct=1228.80 first_ms=43.78 (43.69-43.89) p95_ms=44.92 (43.89-46.36)
+unit=8388608 upstream=delayed row=seams_between_blobs_again requests=0 upstream_bytes=0 asked_again_bytes=0 returned_bytes=40960 counts_same_in_every_repeat=true total_ms=0.04 (0.03-0.06) distinct_bytes=40960 upstream_over_distinct=0.00 first_ms=0.01 (0.01-0.01) p95_ms=0.01 (0.01-0.03)
+unit=8388608 upstream=delayed row=short_blobs_64x100kib_charge stored_bytes=6553600 cache_accounted_bytes=6553600 job_charged_bytes=17301504
+unit=8388608 upstream=delayed row=short_blobs_64x100kib requests=64 upstream_bytes=6553600 asked_again_bytes=0 returned_bytes=6553600 counts_same_in_every_repeat=true total_ms=362.45 (360.32-363.32) distinct_bytes=6553600 upstream_over_distinct=1.00 first_ms=5.65 (5.64-5.66) p95_ms=5.67 (5.64-5.76)
+unit=8388608 upstream=delayed row=short_blobs_64x100kib_again requests=0 upstream_bytes=0 asked_again_bytes=0 returned_bytes=6553600 counts_same_in_every_repeat=true total_ms=1.33 (1.21-1.88) distinct_bytes=6553600 upstream_over_distinct=0.00 first_ms=0.03 (0.02-0.03) p95_ms=0.02 (0.02-0.03)
+unit=8388608 upstream=delayed row=inside_and_tail_of_short_last_unit requests=1 upstream_bytes=5255168 asked_again_bytes=0 returned_bytes=20480 counts_same_in_every_repeat=true total_ms=29.59 (29.52-29.59) distinct_bytes=20480 upstream_over_distinct=256.60 first_ms=29.58 (29.51-29.58) p95_ms=29.58 (29.51-29.58)
+unit=8388608 upstream=delayed row=inside_and_tail_of_short_last_unit_again requests=0 upstream_bytes=0 asked_again_bytes=0 returned_bytes=20480 counts_same_in_every_repeat=true total_ms=0.01 (0.01-0.01) distinct_bytes=20480 upstream_over_distinct=0.00 first_ms=0.00 (0.00-0.00) p95_ms=0.00 (0.00-0.00)
+unit=8388608 upstream=delayed row=waiters_same_page requests=1 upstream_bytes=8388608 asked_again_bytes=0 returned_bytes=32768 counts_same_in_every_repeat=true total_ms=48.61 (48.37-51.64) joined_in_flight=7
+unit=8388608 upstream=delayed row=waiters_pages_of_one_256kib requests=1 upstream_bytes=8388608 asked_again_bytes=0 returned_bytes=32768 counts_same_in_every_repeat=true total_ms=45.16 (44.98-48.46) joined_in_flight=7
+unit=8388608 upstream=delayed row=waiters_pages_1mib_apart requests=1 upstream_bytes=8388608 asked_again_bytes=0 returned_bytes=32768 counts_same_in_every_repeat=true total_ms=45.87 (45.57-48.46) joined_in_flight=7
+unit=8388608 peak_rss_of_the_process=215748 kB
+```
