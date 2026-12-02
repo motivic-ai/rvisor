@@ -925,7 +925,7 @@ Benchmark source: [`examples/bench_log.rs`](examples/bench_log.rs).
 | `shared lifecycle 3x (W=64)` (`N=12288`, 4096 jobs) | 8,948–9,368 | 384 | 32.00 | 6,566.7–6,968.5 | 9,668.5–11,289.0 |
 | `shared query_job (baseline)` (1 reader, 0 writers) | 9.99M–10.89M | 0 | - | 0.06–0.07 | 0.07 |
 | `shared query_job (W=16 wr)` (1 reader, 16 writers) | 9.98M–10.84M | 109–165 | 8.55–8.60 | 0.06–0.07 | 0.07 |
-| `shared append_placements (B= 1)` (`128×1`) | 306–351 | 128 | 1.00 | 2,871.8–3,048.1 | 3,251.2–6,888.9 |
+| `shared append_placements (B= 1)` (`128×1`) | 306–347 | 128 | 1.00 | 2,871.8–3,048.1 | 3,251.2–6,888.9 |
 | `shared append_placement  (B= 1)` (`128×1` loop) | 309–344 | 128 | 1.00 | 2,886.7–3,092.7 | 3,667.0–5,367.2 |
 | `shared append_placements (B=16)` (`16×16`) | 5,254–5,665 | 16 | 16.00 | 2,846.3–3,050.4 | 3,062.6–3,459.1 |
 | `shared append_placement  (B=16)` (`16×16` loop) | 320–346 | 256 | 1.00 | 45,926.6–49,103.8 | 50,114.1–62,837.8 |
@@ -1009,7 +1009,7 @@ shared append_placement  (B=64)         339      512     1.00   190642.56   1922
 2. **Readers do not block on WAL `fdatasync`:**
    - While `W = 16` writers performed `109–165` WAL syncs (`934–1,411` creates, `8.55–8.60` rec/sync) during the 500 ms read window, the concurrent `query_job` reader measured **`p50 = 0.06–0.07 µs`** and **`p99 = 0.07 µs`** (`9.98M–10.84M ops/s`), matching the zero-writer baseline (**`p50 = 0.06–0.07 µs`**, **`p99 = 0.07 µs`**, `9.99M–10.89M ops/s`) against ~2.8–4.0 ms disk syncs. Because baseline and concurrent reader `ops/s` spreads overlap completely, nothing is decided about any throughput gap between them; what is settled is that readers do not wait on WAL syncs at `p50` or `p99`.
 3. **Batched `append_placements` vs `append_placement` loop:**
-   - At `B = 1` (`128` records), both paths perform `128` syncs (`1.00` rec/sync) and their `ops/s` (`306–351` vs `309–344`), `p50` (`2.87–3.05 ms` vs `2.89–3.09 ms`), and `p99` (`3.25–6.89 ms` vs `3.67–5.37 ms`) spreads overlap completely; nothing is decided between them at `B = 1`.
+   - At `B = 1` (`128` records), both paths perform `128` syncs (`1.00` rec/sync) and their `ops/s` (`306–347` vs `309–344`), `p50` (`2.87–3.05 ms` vs `2.89–3.09 ms`), and `p99` (`3.25–6.89 ms` vs `3.67–5.37 ms`) spreads overlap completely; nothing is decided between them at `B = 1`.
    - At `B = 16` (`256` records), `append_placements` cuts WAL syncs 16× (`16` vs `256`), lifting throughput from `320–346` to `5,254–5,665` placements/s and cutting per-batch `p50` from `45.93–49.10 ms` to `2.85–3.05 ms`.
    - At `B = 64` (`512` records), `append_placements` cuts WAL syncs 64× (`8` vs `512`), lifting throughput from `318–339` to `18,933–21,333` placements/s and cutting per-batch `p50` from `190.64–201.64 ms` to `2.87–3.15 ms`.
 4. **Not measured here:**
