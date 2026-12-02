@@ -469,10 +469,14 @@ impl JobId {
     /// The id of this job's private home network: `shard << 47 | sequence`.
     ///
     /// No two jobs share one, it is never zero (which a record uses for "not set"), and bit
-    /// 63 is clear, so it is never a mesh id ([`crate::MESH_ID_BIT`]). The worker registers a
-    /// job on its switch with this value and a location record for the job carries the same
-    /// one. `None` for the zero sentinel and when `sequence` does not fit in 47 bits: such a
-    /// job is refused, never given a truncated id.
+    /// 63 is clear, so it is never a mesh id ([`crate::MESH_ID_BIT`]). `None` for the zero
+    /// sentinel and when `sequence` does not fit in 47 bits.
+    ///
+    /// Every component that names a job's home network must use this value, or two of them
+    /// disagree about who is on it. A caller that gets `None` refuses the job; it never
+    /// truncates. This is a tighter limit than the 80 bits of a job id that a private IPv6
+    /// address keeps: a job whose sequence is 2^47 or more has no home network, so whoever
+    /// assigns sequences has to stop short of it.
     pub const fn private_network_id(self) -> Option<u64> {
         if self.is_zero() || self.sequence >> Self::PRIVATE_NETWORK_SEQUENCE_BITS != 0 {
             return None;
