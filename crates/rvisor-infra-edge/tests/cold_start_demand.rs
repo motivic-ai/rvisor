@@ -1229,8 +1229,8 @@ impl MockHoldApi {
                                 let (ver, hold_ms, max_held, replicas_json) = if woken {
                                     let reps = match st.replica_endpoint {
                                         Some((jid, ep)) => format!(
-                                            r#"[{{"job_id":"{}:{}","endpoint":"{}","state":"healthy"}}]"#,
-                                            jid.shard, jid.sequence, ep
+                                            r#"[{{"job_id":"{}","endpoint":"{}","state":"healthy"}}]"#,
+                                            jid, ep
                                         ),
                                         None => "[]".to_owned(),
                                     };

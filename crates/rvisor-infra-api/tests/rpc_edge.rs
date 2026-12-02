@@ -1062,7 +1062,7 @@ fn auth_tenancy_privilege_separation_isolation_and_http_rvrp_dedup() {
         "expected deduplicated=true on RVRP retry"
     );
     assert_eq!(
-        format!("{}:{}", rvrp_retry.job_shard, rvrp_retry.job_seq),
+        JobId::new(rvrp_retry.job_shard, rvrp_retry.job_seq).to_string(),
         http_job_id
     );
 
@@ -1085,7 +1085,7 @@ fn auth_tenancy_privilege_separation_isolation_and_http_rvrp_dedup() {
     );
     assert_eq!(
         extract_json_str(&http_retry.body, "job_id").unwrap(),
-        format!("{}:{}", rvrp_first.job_shard, rvrp_first.job_seq)
+        JobId::new(rvrp_first.job_shard, rvrp_first.job_seq).to_string()
     );
 
     // RVRP takes `image_digest` as the spec when `spec_digest` is zero; HTTP ignores it. The
@@ -1109,7 +1109,7 @@ fn auth_tenancy_privilege_separation_isolation_and_http_rvrp_dedup() {
     assert_eq!(http_same.status, 200, "{}", http_same.body);
     assert_eq!(
         extract_json_str(&http_same.body, "job_id").unwrap(),
-        format!("{}:{}", rvrp_image_only.job_shard, rvrp_image_only.job_seq)
+        JobId::new(rvrp_image_only.job_shard, rvrp_image_only.job_seq).to_string()
     );
     let other_spec = format!(
         r#"{{"request_id":"{}","spec_digest":"{}"}}"#,

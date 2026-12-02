@@ -22,7 +22,7 @@ use rvisor_infra_log::{ShardLog, SharedShardLog};
 use rvisor_protocol::{
     AdmitDecision, Attempt, AuthenticatedSnapshotRequest, AuthenticatedTerminateRequest, BlobClass,
     BlobId, BlobTag, ExitReason, ExitRecord, FrameHeader, HashAlgorithm, HostArch, JobId,
-    JobLimits, JoinResponse, LeaderTerm, LeaseTerm, PROTOCOL_VERSION, PlacementEpoch,
+    JobLimits, JobRuntime, JoinResponse, LeaderTerm, LeaseTerm, PROTOCOL_VERSION, PlacementEpoch,
     PlacementRecord, RECORD_VERSION, ReadyOutcome, SnapshotMode, SnapshotParts, SnapshotRequest,
     SnapshotStatus, SpawnBatch, SpawnItem, SpawnMode, SpawnSource, TerminateRequest,
     TerminateStatus, WardenControlMessage, WardenSnapshotCommitted, WardenStatus, WorkerMessage,
@@ -476,6 +476,7 @@ impl Worker {
                 ),
             },
             mode: SpawnMode::Clone,
+            runtime: JobRuntime::Rvisor,
             limits: JobLimits {
                 cpu_millis: 10,
                 memory_mib: 1,
@@ -1374,7 +1375,7 @@ fn api_with_peer_key_terminates_keyed_worker_and_wrong_key_cannot() {
     for (api, key) in [(&bad_api, &bad_key), (&unkeyed_api, &unkeyed_key)] {
         let (st, raw) = http_post(
             api.local_addr(),
-            "/v1/sandboxes/0:1/terminate",
+            "/v1/sandboxes/job-0000000000000001/terminate",
             key,
             r#"{"grace_ms":500}"#,
         );
@@ -1387,7 +1388,7 @@ fn api_with_peer_key_terminates_keyed_worker_and_wrong_key_cannot() {
     // Matching-key API terminates the job cleanly.
     let (st, raw) = http_post(
         good_api.local_addr(),
-        "/v1/sandboxes/0:1/terminate",
+        "/v1/sandboxes/job-0000000000000001/terminate",
         &good_key,
         r#"{"grace_ms":500}"#,
     );

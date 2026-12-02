@@ -105,7 +105,7 @@ class _FakeOutputServer:
         self,
         ring: _BoundedChatterRing,
         *,
-        job_id: str = "0:1",
+        job_id: str = "job-0000000000000001",
         api_key: str | None = None,
         on_request: Callable[[int, int], dict[str, Any] | None] | None = None,
         base_path: str = "",
@@ -314,7 +314,7 @@ class OutputTailerTests(unittest.TestCase):
         records: list[dict[str, Any]] = []
         with _FakeOutputServer(ring, on_request=on_req) as srv:
             tailer = tail_mod.OutputTailer(
-                "0:1",
+                "job-0000000000000001",
                 url=srv.url,
                 duration=0.4,
                 interval=0.1,
@@ -350,7 +350,7 @@ class OutputTailerTests(unittest.TestCase):
         # Verify CLI exits 0 on a clean stream.
         with _FakeOutputServer(ring) as srv:
             res = _run_tail_cli(
-                ["0:1", "--duration", "0.05", "--interval", "0.05"],
+                ["job-0000000000000001", "--duration", "0.05", "--interval", "0.05"],
                 env_overrides={"RVISOR_API_URL": srv.url},
             )
         self.assertEqual(res.returncode, 0, res.stderr)
@@ -380,7 +380,7 @@ class OutputTailerTests(unittest.TestCase):
         records: list[dict[str, Any]] = []
         with _FakeOutputServer(ring, on_request=on_req) as srv:
             complete = tail_mod.OutputTailer(
-                "0:1",
+                "job-0000000000000001",
                 url=srv.url,
                 duration=0.3,
                 interval=0.1,
@@ -419,7 +419,7 @@ class OutputTailerTests(unittest.TestCase):
 
         with _FakeOutputServer(ring, on_request=on_req) as srv:
             complete = tail_mod.OutputTailer(
-                "0:1",
+                "job-0000000000000001",
                 url=srv.url,
                 duration=0.2,
                 interval=0.1,
@@ -443,7 +443,7 @@ class OutputTailerTests(unittest.TestCase):
 
         with _FakeOutputServer(cli_ring, on_request=on_cli_req) as srv:
             res = _run_tail_cli(
-                ["0:1", "--duration", "0.05", "--interval", "0.05"],
+                ["job-0000000000000001", "--duration", "0.05", "--interval", "0.05"],
                 env_overrides={"RVISOR_API_URL": srv.url},
             )
         self.assertEqual(res.returncode, 1, res.stderr)
@@ -464,7 +464,7 @@ class OutputTailerTests(unittest.TestCase):
 
         with _FakeOutputServer(ring, on_request=on_req) as srv:
             complete = tail_mod.OutputTailer(
-                "0:1",
+                "job-0000000000000001",
                 url=srv.url,
                 duration=0.1,
                 interval=0.1,
@@ -485,7 +485,7 @@ class OutputTailerTests(unittest.TestCase):
         # CLI must exit 1 on a route violation even when the checker is ok.
         with _FakeOutputServer(ring, on_request=on_req) as srv:
             res = _run_tail_cli(
-                ["0:1", "--duration", "0.05", "--interval", "0.05"],
+                ["job-0000000000000001", "--duration", "0.05", "--interval", "0.05"],
                 env_overrides={"RVISOR_API_URL": srv.url},
             )
         self.assertEqual(res.returncode, 1, res.stderr)
@@ -498,7 +498,7 @@ class OutputTailerTests(unittest.TestCase):
 
         with _FakeOutputServer(ring, on_request=always_bad_next) as srv:
             c2 = tail_mod.OutputTailer(
-                "0:1",
+                "job-0000000000000001",
                 url=srv.url,
                 duration=0.7,
                 interval=0.1,
@@ -518,7 +518,7 @@ class OutputTailerTests(unittest.TestCase):
         **kw: Any,
     ) -> dict[str, Any]:
         return tail_mod.OutputTailer(
-            "0:1",
+            "job-0000000000000001",
             url=srv.url,
             duration=0.1 * polls,
             interval=0.1,
@@ -615,7 +615,7 @@ class OutputTailerTests(unittest.TestCase):
 
         with _FakeOutputServer(ring, on_request=on_req) as srv:
             complete = tail_mod.OutputTailer(
-                "0:1",
+                "job-0000000000000001",
                 url=srv.url,
                 duration=200.0,
                 interval=1.0,
@@ -661,7 +661,7 @@ class OutputTailerTests(unittest.TestCase):
         for url in urls[:4]:
             with self.subTest(f"cli {url}"):
                 res = _run_tail_cli(
-                    ["0:1", "--duration", "0.05", "--interval", "0.05"],
+                    ["job-0000000000000001", "--duration", "0.05", "--interval", "0.05"],
                     env_overrides={"RVISOR_API_URL": url},
                 )
                 self.assertEqual(res.returncode, 2, res.stderr)
@@ -676,7 +676,7 @@ class OutputTailerTests(unittest.TestCase):
             self.assertEqual(tail_mod.resolve_api_url(None, env), f"http://127.0.0.1:{9 + i}", key)
             self.assertEqual(tail_mod.resolve_api_url("http://127.0.0.1:1", env), "http://127.0.0.1:1")
         res = _run_tail_cli(
-            ["0:1", "--url", "http://my hunter2pass host:80", "--duration", "0.05", "--interval", "0.05"],
+            ["job-0000000000000001", "--url", "http://my hunter2pass host:80", "--duration", "0.05", "--interval", "0.05"],
             env_overrides={},
         )
         self.assertEqual(res.returncode, 2, res.stderr)
@@ -717,7 +717,7 @@ class OutputTailerTests(unittest.TestCase):
             closed_url = srv.url
         records: list[dict[str, Any]] = []
         complete = tail_mod.OutputTailer(
-            "0:1", url=closed_url, duration=0.1, interval=0.1, timeout=2.0
+            "job-0000000000000001", url=closed_url, duration=0.1, interval=0.1, timeout=2.0
         ).run(on_record=records.append)
         reads = [r for r in records if r["type"] == "read"]
         self.assertEqual([r["error_kind"] for r in reads], ["connection_refused"] * len(reads))
@@ -729,7 +729,7 @@ class OutputTailerTests(unittest.TestCase):
         with unittest.mock.patch.object(
             tail_mod, "_NoDelayHTTPConnection", side_effect=http.client.InvalidURL("hunter2pass")
         ):
-            tail_mod.OutputTailer("0:1", url="http://127.0.0.1:9", duration=0.1, interval=0.1).run(
+            tail_mod.OutputTailer("job-0000000000000001", url="http://127.0.0.1:9", duration=0.1, interval=0.1).run(
                 on_record=records.append
             )
         reads = [r for r in records if r["type"] == "read"]
@@ -741,7 +741,7 @@ class OutputTailerTests(unittest.TestCase):
         with _FakeOutputServer(ring, base_path="/base") as srv:
             clock = _FakeClock()
             complete = tail_mod.OutputTailer(
-                "0:1",
+                "job-0000000000000001",
                 url=srv.url + "/base/",
                 duration=0.2,
                 interval=0.1,
@@ -752,7 +752,7 @@ class OutputTailerTests(unittest.TestCase):
             paths = [c["path"] for c in srv.calls]
         self.assertEqual(complete["failed_by_kind"], {})
         self.assertEqual(complete["bytes"], ring.end)
-        self.assertTrue(paths and all(p.startswith("/base/v1/sandboxes/0:1/output?offset=") for p in paths), paths)
+        self.assertTrue(paths and all(p.startswith("/base/v1/sandboxes/job-0000000000000001/output?offset=") for p in paths), paths)
 
     def test_a_signal_after_the_end_record_does_not_change_the_exit_status(self) -> None:
         ring = _BoundedChatterRing(ring_bytes=65_536)
@@ -772,7 +772,7 @@ class OutputTailerTests(unittest.TestCase):
                 tail_mod.OutputTailer, "run", run_then_signal
             ):
                 status = tail_mod.main(
-                    ["0:1", "--url", srv.url, "--duration", "0.1", "--interval", "0.05", "--out", str(out)]
+                    ["job-0000000000000001", "--url", srv.url, "--duration", "0.1", "--interval", "0.05", "--out", str(out)]
                 )
             last = json.loads(out.read_text(encoding="utf-8").strip().splitlines()[-1])
         self.assertFalse(last["interrupted"])
@@ -788,7 +788,7 @@ class OutputTailerTests(unittest.TestCase):
             out = Path(td) / "tail.jsonl"
             with unittest.mock.patch.dict(os.environ, _tail_env({}), clear=True):
                 status = tail_mod.main(
-                    ["0:1", "--url", srv.url, "--duration", "0.1", "--interval", "0.05", "--out", str(out)]
+                    ["job-0000000000000001", "--url", srv.url, "--duration", "0.1", "--interval", "0.05", "--out", str(out)]
                 )
             last = json.loads(out.read_text(encoding="utf-8").strip().splitlines()[-1])
         self.assertEqual(status, 0, last)
@@ -808,7 +808,7 @@ class OutputTailerTests(unittest.TestCase):
 
                 with _FakeOutputServer(ring, on_request=on_req) as srv:
                     proc = subprocess.Popen(
-                        [sys.executable, str(_THIS_DIR / "tail.py"), "0:1", "--duration", "600", "--interval", "0.05"],
+                        [sys.executable, str(_THIS_DIR / "tail.py"), "job-0000000000000001", "--duration", "600", "--interval", "0.05"],
                         stdout=subprocess.PIPE,
                         stderr=subprocess.PIPE,
                         text=True,
@@ -841,7 +841,7 @@ class OutputTailerTests(unittest.TestCase):
 
         with _FakeOutputServer(ring, on_request=on_req) as srv:
             complete = tail_mod.OutputTailer(
-                "0:1",
+                "job-0000000000000001",
                 url=srv.url,
                 duration=0.2,
                 interval=0.1,
@@ -886,7 +886,7 @@ class OutputTailerTests(unittest.TestCase):
         records: list[dict[str, Any]] = []
         with _FakeOutputServer(ring, on_request=on_req) as srv:
             complete = tail_mod.OutputTailer(
-                "0:1",
+                "job-0000000000000001",
                 url=srv.url,
                 duration=0.5,
                 interval=0.1,
@@ -941,7 +941,7 @@ class OutputTailerTests(unittest.TestCase):
         records: list[dict[str, Any]] = []
         with _FakeOutputServer(ring, api_key=secret, on_request=on_req) as srv:
             complete = tail_mod.OutputTailer(
-                "0:1",
+                "job-0000000000000001",
                 url=srv.url,
                 api_key=secret,
                 duration=0.2,
@@ -970,7 +970,7 @@ class OutputTailerTests(unittest.TestCase):
 
             with _FakeOutputServer(ring, api_key=secret) as srv:
                 res = _run_tail_cli(
-                    ["0:1", "--duration", "0.05", "--interval", "0.05", "--out", out_path],
+                    ["job-0000000000000001", "--duration", "0.05", "--interval", "0.05", "--out", out_path],
                     env_overrides={
                         "RVISOR_API_URL": srv.url,
                         "RVISOR_API_KEY_FILE": key_path,
@@ -996,7 +996,7 @@ class OutputTailerTests(unittest.TestCase):
         records: list[dict[str, Any]] = []
         with _FakeOutputServer(ring, on_request=on_req) as srv:
             complete = tail_mod.OutputTailer(
-                "0:1",
+                "job-0000000000000001",
                 url=srv.url,
                 duration=0.5,
                 interval=0.1,
@@ -1061,7 +1061,7 @@ class OutputTailerTests(unittest.TestCase):
         with _FakeOutputServer(ring, on_request=on_req) as srv:
             result_box: list[dict[str, Any]] = []
             tailer = tail_mod.OutputTailer(
-                "0:1",
+                "job-0000000000000001",
                 url=srv.url,
                 duration=1.0,
                 interval=interval,
@@ -1105,7 +1105,7 @@ class OutputTailerTests(unittest.TestCase):
         records: list[dict[str, Any]] = []
         with _FakeOutputServer(ring, on_request=on_req) as srv:
             complete = tail_mod.OutputTailer(
-                "0:1",
+                "job-0000000000000001",
                 url=srv.url,
                 duration=1.0,
                 interval=0.1,
@@ -1138,7 +1138,7 @@ class OutputTailerTests(unittest.TestCase):
         records2: list[dict[str, Any]] = []
         with _FakeOutputServer(ring2, on_request=on_req_slow) as srv:
             complete2 = tail_mod.OutputTailer(
-                "0:1",
+                "job-0000000000000001",
                 url=srv.url,
                 duration=0.7,
                 interval=0.1,
@@ -1164,7 +1164,7 @@ class OutputTailerTests(unittest.TestCase):
         mid_offset = 17
         with _FakeOutputServer(ring) as srv:
             complete = tail_mod.OutputTailer(
-                "0:1",
+                "job-0000000000000001",
                 url=srv.url,
                 duration=0.1,
                 interval=0.1,
@@ -1181,10 +1181,10 @@ class OutputTailerTests(unittest.TestCase):
         # CLI usage errors exit 2.
         for bad_args, env in (
             (["bad-id", "--duration", "0.1"], {"RVISOR_API_URL": "http://127.0.0.1:1"}),
-            (["0:1", "--stall-after", "1.0"], {"RVISOR_API_URL": "http://127.0.0.1:1"}),
-            (["0:1", "--stall-for", "1.0"], {"RVISOR_API_URL": "http://127.0.0.1:1"}),
-            (["0:1", "--from-offset", "-1"], {"RVISOR_API_URL": "http://127.0.0.1:1"}),
-            (["0:1", "--duration", "0.1"], {}),
+            (["job-0000000000000001", "--stall-after", "1.0"], {"RVISOR_API_URL": "http://127.0.0.1:1"}),
+            (["job-0000000000000001", "--stall-for", "1.0"], {"RVISOR_API_URL": "http://127.0.0.1:1"}),
+            (["job-0000000000000001", "--from-offset", "-1"], {"RVISOR_API_URL": "http://127.0.0.1:1"}),
+            (["job-0000000000000001", "--duration", "0.1"], {}),
         ):
             res = _run_tail_cli(bad_args, env_overrides=env)
             self.assertEqual(res.returncode, 2, (bad_args, res.stderr))

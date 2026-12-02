@@ -22,9 +22,10 @@ use std::time::{Duration, Instant};
 use rvisor_blob::{BlobStore, ColdBootSpec, LocalDirStore};
 use rvisor_protocol::{
     AdmitDecision, Attempt, BlobId, ExitReason, ExitRecord, FrameHeader, JobId, JobLimits,
-    JoinResponse, LeaderTerm, LeaseRenewResponse, LeaseTerm, PlacementEpoch, ReadyOutcome,
-    SnapshotMode, SnapshotParts, SnapshotRequest, SnapshotStatus, SpawnBatch, SpawnItem, SpawnMode,
-    SpawnSource, TerminateRequest, WardenControlMessage, WardenStartColdBoot, WorkerMessage,
+    JobRuntime, JoinResponse, LeaderTerm, LeaseRenewResponse, LeaseTerm, PlacementEpoch,
+    ReadyOutcome, SnapshotMode, SnapshotParts, SnapshotRequest, SnapshotStatus, SpawnBatch,
+    SpawnItem, SpawnMode, SpawnSource, TerminateRequest, WardenControlMessage, WardenStartColdBoot,
+    WorkerMessage,
 };
 use rvisor_worker::{EgressUplinkMode, NetConfig, WorkerConfig};
 use rvisor_worker_switch::{AddressConfig, IpCidr, SharedMemNicPort, format_sandbox_internal_name};
@@ -679,6 +680,7 @@ impl ControlPlane {
             epoch: PlacementEpoch(1),
             source,
             mode,
+            runtime: JobRuntime::Rvisor,
             limits: JobLimits {
                 cpu_millis: 100,
                 memory_mib: 64,
@@ -1237,7 +1239,7 @@ fn attach_stage_us(trace: &Path, shard: u16) -> Vec<f64> {
         let (Some(stage), Some(job), Some(ns)) = (f.next(), f.next(), f.next()) else {
             continue;
         };
-        if !job.starts_with(&format!("{shard}:")) {
+        if !job.parse::<JobId>().is_ok_and(|id| id.shard == shard) {
             continue;
         }
         let ns: u64 = ns.parse().unwrap_or(0);

@@ -474,11 +474,12 @@ mod tests {
         assert_eq!(parse_job_tier("batch"), Some(JobTier::Batch));
         assert_eq!(parse_job_tier("general"), None);
 
-        assert_eq!(parse_job_id("7:42"), Some(JobId::new(7, 42)));
         assert_eq!(
-            parse_job_id("000a00000000000000ff"),
-            Some(JobId::new(0x000a, 0xff))
+            parse_job_id("job-003g00000000001a"),
+            Some(JobId::new(7, 42))
         );
+        assert_eq!(parse_job_id("7:42"), None);
+        assert_eq!(parse_job_id("000a00000000000000ff"), None);
         assert_eq!(parse_job_id("sb-opaque-name"), None);
 
         let guest = GuestInterface::from_paths("/nonexistent-guest", "/nonexistent-cgroup");
@@ -609,7 +610,7 @@ mod tests {
 role clone\n\
 snapshot_id snap-001\n\
 manifest_digest 0123456789abcdef\n\
-job_id 3:42\n\
+job_id job-001g00000000001a\n\
 epoch 5\n\
 error_code 0\n";
         let parsed = TransactionResult::parse(wire, Path::new("/run/rvisor/snapshot"))
@@ -618,7 +619,7 @@ error_code 0\n";
         assert!(parsed.is_clone());
         assert_eq!(parsed.snapshot_id.as_deref(), Some("snap-001"));
         assert_eq!(parsed.manifest_digest.as_deref(), Some("0123456789abcdef"));
-        assert_eq!(parsed.job_id(), Some("3:42"));
+        assert_eq!(parsed.job_id(), Some("job-001g00000000001a"));
         assert_eq!(parsed.extra.get("epoch").map(String::as_str), Some("5"));
         assert_eq!(
             parsed.extra.get("error_code").map(String::as_str),

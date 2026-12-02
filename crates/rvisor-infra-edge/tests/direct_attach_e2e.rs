@@ -681,13 +681,7 @@ fn cli_attach_proxy_subprocess_smoke_test() {
     )
     .expect("start warden");
 
-    let route_arg = format!(
-        "{}:{}={}@{}",
-        job_id.shard,
-        job_id.sequence,
-        warden.local_addr(),
-        epoch.0
-    );
+    let route_arg = format!("{}={}@{}", job_id, warden.local_addr(), epoch.0);
     let key_arg = format!("7:{}", key_file.display());
 
     let mut child = ChildGuard(
@@ -858,8 +852,8 @@ fn rejects_duplicate_rvisor_headers_and_bare_crlf_with_400() {
         "GET /attach HTTP/1.1\r\n\
          Host: x\r\n\
          {ATTACH_TICKET_HEADER}: {valid_ticket}\r\n\
-         {EXPECTED_JOB_ID_HEADER}: 8:5005\r\n\
-         {EXPECTED_JOB_ID_HEADER}: 8:5005\r\n\r\n"
+         {EXPECTED_JOB_ID_HEADER}: job-00400000000004wd job-000g00000000001a job-zzzg000000000000\r\n\
+         {EXPECTED_JOB_ID_HEADER}: job-00400000000004wd job-000g00000000001a job-zzzg000000000000\r\n\r\n"
     );
     let resp = send_raw_http(&dup_job);
     assert!(

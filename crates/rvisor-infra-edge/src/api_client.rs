@@ -264,10 +264,7 @@ impl ApiIngressTarget {
     fn service_id(&self) -> Cow<'_, str> {
         match self {
             Self::ReplicaPool(target) => Cow::Borrowed(&target.service_id),
-            Self::SingleJob(target) => Cow::Owned(format!(
-                "job:{}:{}",
-                target.job_id.shard, target.job_id.sequence
-            )),
+            Self::SingleJob(target) => Cow::Owned(format!("job:{}", target.job_id)),
         }
     }
 }
@@ -401,7 +398,7 @@ struct DirectoryCacheState {
     /// Keys of `pools_by_service` whose pool is a `SingleJob` route's, not a replica pool's.
     single_job_services: HashSet<String>,
     /// Highest `directory_version` applied to each service's live pool (`ReplicaPool` keyed by
-    /// `service_id`, `SingleJob` keyed by `job:<shard>:<sequence>`). Cleared when `directory_epoch`
+    /// `service_id`, `SingleJob` keyed by `job:<job_id>`). Cleared when `directory_epoch`
     /// changes.
     applied_version_by_service: HashMap<String, u64>,
     /// Reverse index `service_id -> known normalized hostnames` for targeted invalidation.
@@ -3342,25 +3339,11 @@ fn parse_balancing_policy(
     }
 }
 
-/// Parse `"<shard>:<sequence>"` into [`JobId`].
+/// Parse a job id from an API response, with the codec's refusal as
+/// [`ApiClientError::InvalidResponse`].
 pub fn parse_job_id(raw: &str) -> Result<JobId, ApiClientError> {
-    let Some((shard_str, seq_str)) = raw.split_once(':') else {
-        return Err(ApiClientError::InvalidResponse(format!(
-            "invalid job_id `{raw}` (expected `<shard>:<sequence>`)"
-        )));
-    };
-    if seq_str.contains(':') {
-        return Err(ApiClientError::InvalidResponse(format!(
-            "invalid job_id `{raw}` (unexpected extra `:`)"
-        )));
-    }
-    let shard: u16 = shard_str
-        .parse()
-        .map_err(|_| ApiClientError::InvalidResponse(format!("invalid job_id shard `{raw}`")))?;
-    let sequence: u64 = seq_str
-        .parse()
-        .map_err(|_| ApiClientError::InvalidResponse(format!("invalid job_id sequence `{raw}`")))?;
-    Ok(JobId::new(shard, sequence))
+    raw.parse::<JobId>()
+        .map_err(|err| ApiClientError::InvalidResponse(format!("invalid job_id: {err}")))
 }
 
 fn required_str<'a>(
@@ -4541,11 +4524,19 @@ mod tests {
 
     #[test]
     fn job_id_parsing_and_debug_redaction() {
-        assert_eq!(parse_job_id("1:42").unwrap(), JobId::new(1, 42));
-        assert_eq!(parse_job_id("65535:0").unwrap(), JobId::new(65535, 0));
+        assert_eq!(
+            parse_job_id("job-000g00000000001a").unwrap(),
+            JobId::new(1, 42)
+        );
+        assert_eq!(
+            parse_job_id("job-zzzg000000000000").unwrap(),
+            JobId::new(65535, 0)
+        );
         assert!(parse_job_id("1").is_err());
-        assert!(parse_job_id("1:2:3").is_err());
-        assert!(parse_job_id("70000:1").is_err());
+        assert!(matches!(
+            parse_job_id("1:42"),
+            Err(ApiClientError::InvalidResponse(msg)) if msg.starts_with("invalid job_id: ")
+        ));
 
         let cfg = ApiClientConfig::new("127.0.0.1:8080".parse().unwrap())
             .with_bearer_token("super-secret-bearer")
@@ -4598,13 +4589,13 @@ mod tests {
                 "drain_timeout_ms": 5000,
                 "replicas": [
                     {
-                        "job_id": "1:10",
+                        "job_id": "job-000g00000000000a",
                         "endpoint": "127.0.0.1:8080",
                         "state": "ready",
                         "reported_load_score": 150
                     },
                     {
-                        "job_id": "1:11",
+                        "job_id": "job-000g00000000000b",
                         "endpoint": "127.0.0.1:8081",
                         "state": "draining",
                         "reported_load_score": 900
@@ -4882,7 +4873,7 @@ mod tests {
         // 200 (the old blocking response) is invalid.
         let blocking_200 = HttpResponse {
             status: 200,
-            body: br#"{"ready":true,"endpoint":"127.0.0.1:8080","job_id":"1:1","directory_epoch":"0123456789abcdef","directory_version":43}"#
+            body: br#"{"ready":true,"endpoint":"127.0.0.1:8080","job_id":"job-000g000000000001","directory_epoch":"0123456789abcdef","directory_version":43}"#
                 .to_vec(),
             retry_after_secs: None,
         };

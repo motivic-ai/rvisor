@@ -104,6 +104,8 @@ impl NullWorkerConfig {
             total_memory_mib,
             total_cpu_millis,
             has_kvm: false,
+            vivid: false,
+            vivid_partial_restore: false,
             reclaimable: self.reclaimable,
             reclaim_notice_ms: self.reclaim_notice_ms,
             gpu_count: 0,
@@ -794,8 +796,8 @@ impl NullWorkerState {
 
         // Admit and reserve capacity.
         let control_endpoint = format!(
-            "null://{}/sandboxes/{}:{}",
-            self.advertised_listen_addr, item.job_id.shard, item.job_id.sequence
+            "null://{}/sandboxes/{}",
+            self.advertised_listen_addr, item.job_id
         );
         let immediate_ready = self.config.startup_delay.is_zero();
 
@@ -1582,7 +1584,7 @@ fn now_unix_ms() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rvisor_protocol::{BlobId, SpawnMode, SpawnSource};
+    use rvisor_protocol::{BlobId, JobRuntime, SpawnMode, SpawnSource};
 
     fn make_state(cfg: NullWorkerConfig) -> NullWorkerState {
         let join = JoinResponse {
@@ -1608,6 +1610,7 @@ mod tests {
                 spec: BlobId::ZERO,
             },
             mode: SpawnMode::Clone,
+            runtime: JobRuntime::Rvisor,
             limits: JobLimits {
                 cpu_millis: cpu,
                 memory_mib: mem,

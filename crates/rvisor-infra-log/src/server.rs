@@ -543,6 +543,17 @@ impl SharedShardLog {
     }
 
     #[cfg(test)]
+    fn set_slow_write_interval(&self, interval: Duration) {
+        let _solo = self.acquire_solo_write();
+        self.inner
+            .write_coord
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .slow_gate
+            .set_interval(interval);
+    }
+
+    #[cfg(test)]
     fn set_slow_write_hook(&self, hook: Option<SlowWriteHook>) {
         let _solo = self.acquire_solo_write();
         *self
@@ -3205,7 +3216,7 @@ mod group_commit_tests {
     fn same_batch_resume_conflict_and_placement_use_job_overlay() {
         // Fresh `CreateMode::Create` + placement cannot occur through the public API because
         // `JobId` is assigned by `ShardLog` during staging and returned only after Phase 3 commits.
-        // `CreateMode::Resume`, however, targets an already-known exited `JobId`, so a resume, a
+        // `CreateMode::Resume`, however, targets an already-known stopped `JobId`, so a resume, a
         // conflicting second resume, and a placement for the resumed job can all share one batch.
         let dir_batched = TempWalDir::new("overlay-resume-batched");
         let batched = SharedShardLog::new(open_durable_shard_log(&dir_batched));
@@ -3227,7 +3238,7 @@ mod group_commit_tests {
                 ExitRecord {
                     record_version: RECORD_VERSION,
                     job_id,
-                    reason: ExitReason::Exited,
+                    reason: ExitReason::Moved,
                     worker_id: 1,
                     epoch: PlacementEpoch(1),
                     attempt: Attempt(1),
@@ -4663,5 +4674,57 @@ mod group_commit_tests {
             .parse()
             .unwrap_or_else(|_| panic!("expected integer ms in: {line}"));
         assert!(ms >= 15, "expected ms >= 15, got {ms} in {line}");
+    }
+
+    /// Each of the five writes that take the log alone is timed under its own name. With a
+    /// bound of one nanosecond and no rate limit, every one that reaches the WAL prints.
+    #[test]
+    fn every_solo_write_is_timed_under_its_name() {
+        let dir = TempWalDir::new("slow-solo-each");
+        let shared = SharedShardLog::new(open_durable_shard_log(&dir));
+        let job_id = shared
+            .append_create(None, make_create(1), 1)
+            .expect("create")
+            .job_id;
+
+        let lines: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let lines_hook = Arc::clone(&lines);
+        shared.set_slow_write_bound(Duration::from_nanos(1));
+        shared.set_slow_write_interval(Duration::ZERO);
+        shared.set_slow_write_hook(Some(Arc::new(move |line| {
+            lines_hook
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .push(line);
+        })));
+
+        shared
+            .advance_leader_term(LeaderTerm(2))
+            .expect("advance_leader_term");
+        shared
+            .record_manifest_owner(job_id, [0x77; 32])
+            .expect("record_manifest_owner");
+        assert!(
+            shared
+                .remove_manifest_owner(1, [0x77; 32])
+                .expect("remove_manifest_owner")
+        );
+        shared.sync().expect("sync");
+        shared.compact(1).expect("compact");
+
+        let captured = lines.lock().unwrap_or_else(|p| p.into_inner());
+        for op in [
+            "advance_leader_term",
+            "record_manifest_owner",
+            "remove_manifest_owner",
+            "sync",
+            "compact",
+        ] {
+            let prefix = format!("rvisor-infra-log: shard 0 slow wal {op}: ");
+            assert!(
+                captured.iter().any(|line| line.starts_with(&prefix)),
+                "no line for {op}: {captured:?}"
+            );
+        }
     }
 }
