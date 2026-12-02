@@ -9,7 +9,7 @@
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -2202,10 +2202,11 @@ fn rvrp_digest_free_resume_racing_a_stop_is_refused_then_uses_the_stop_manifest(
     let opts = CallOptions::default().with_deadline(Duration::from_secs(5));
     let source = stack.create_running("{}");
     let index = stack.log.ping().2;
-    let stopped = AtomicBool::new(false);
+    let appends = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::clone(&appends);
     server.set_hook(Some(Box::new(move |log, msg| {
         if matches!(msg, ControlMessage::AppendCreate { .. })
-            && !stopped.swap(true, Ordering::AcqRel)
+            && seen.fetch_add(1, Ordering::AcqRel) == 0
         {
             let moved = ExitRecord {
                 record_version: RECORD_VERSION,
@@ -2240,6 +2241,7 @@ fn rvrp_digest_free_resume_racing_a_stop_is_refused_then_uses_the_stop_manifest(
 
     let err = client.restore_sandbox(&resume, &opts).unwrap_err();
     assert_eq!(err.code, StatusCode::FailedPrecondition, "{err:?}");
+    assert_eq!(appends.load(Ordering::Acquire), 1);
     let job = stack.log.query_job(source);
     assert_eq!(job.incarnation, 1);
     assert_eq!(job.current_snapshot(), Some(MANIFEST));
@@ -2248,6 +2250,7 @@ fn rvrp_digest_free_resume_racing_a_stop_is_refused_then_uses_the_stop_manifest(
 
     let reply = client.restore_sandbox(&resume, &opts).unwrap();
     assert!(!reply.deduplicated);
+    assert_eq!(appends.load(Ordering::Acquire), 2);
     assert_eq!(
         JobId::new(reply.sandbox.job_shard, reply.sandbox.job_seq),
         source
