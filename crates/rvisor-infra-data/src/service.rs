@@ -76,6 +76,10 @@ const WAL_CMD_RING_APPEND_INLINE: u8 = 20;
 thread_local! {
     /// Replicated term synchronized at mutation admission (zero outside that request).
     static ADMITTED_TERM: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// The request was sent to its object's home region: the answer is that region's.
+    static FORWARDED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// A read moved a reader's cursor on this member.
+    static MOVED_CURSOR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Whether the request running on this thread is already backed by the log: it handed an
     /// entry to `DataLog::append`, or confirmed leadership itself.
     static CONFIRMED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -2892,12 +2896,15 @@ impl DataService {
             // A barrier that succeeded in a later term says nothing for a catalog synchronized
             // in an earlier one, whether the read found a value there or found nothing.
             let term = ADMITTED_TERM.replace(0);
-            if !self.term_stands(term) {
+            if !FORWARDED.get() && !self.term_stands(term) {
                 out.clear();
-                return (
-                    Err(self.leadership_error("leadership changed during the read")),
-                    payload,
-                );
+                // A refusal says nothing happened, and the cursor has moved.
+                let err = if MOVED_CURSOR.get() {
+                    DataError::Timeout("leadership changed after the read moved its cursor".into())
+                } else {
+                    self.leadership_error("leadership changed during the read")
+                };
+                return (Err(err), payload);
             }
             return (res, payload);
         }
@@ -2912,7 +2919,7 @@ impl DataService {
                 res,
                 Err(DataError::NotLeader { .. } | DataError::Draining(_))
             )
-            && let Err(err) = self.confirm_local_answer(term)
+            && let Err(err) = self.confirm_local_answer(if FORWARDED.get() { 0 } else { term })
         {
             out.clear();
             return (Err(err), payload);
@@ -2932,6 +2939,8 @@ impl DataService {
         out: &mut BinWriter,
     ) -> (Result<(), DataError>, Vec<u8>) {
         ADMITTED_TERM.set(0);
+        FORWARDED.set(false);
+        MOVED_CURSOR.set(false);
         out.clear();
         if self.shutdown.load(Ordering::Relaxed) && opcode != Opcode::Ping {
             return (
@@ -3944,6 +3953,7 @@ impl DataService {
         }
         let mut rewritten = req_payload.to_vec();
         rewritten[0..8].copy_from_slice(&remote_id.to_le_bytes());
+        FORWARDED.set(true);
         let (_hdr, resp) =
             self.remote_regions
                 .forward_raw(&entry.meta.home_region, opcode, flags, &rewritten)?;
@@ -5147,6 +5157,7 @@ impl DataService {
         let PrimitiveBody::Ring(ref ring) = entry.body else {
             unreachable!();
         };
+        MOVED_CURSOR.set(!reader_id.is_empty());
         ring.fetch_into_writer(
             reader_id,
             from_seq,
@@ -5184,6 +5195,7 @@ impl DataService {
         let PrimitiveBody::Ring(ref ring) = entry.body else {
             unreachable!();
         };
+        MOVED_CURSOR.set(true);
         let resp = ring.seek(reader_id, target_seq)?;
         out.write_u64(resp.new_cursor);
         out.write_u64(resp.earliest_seq);

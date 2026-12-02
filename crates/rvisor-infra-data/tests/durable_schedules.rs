@@ -1122,6 +1122,99 @@ fn an_open_of_an_existing_name_outside_dispatch_is_confirmed_in_its_term() {
     );
 }
 
+fn named_fetch(svc: Arc<DataService>, ring: u64) -> thread::JoinHandle<Result<(), DataError>> {
+    thread::Builder::new()
+        .name("prepared-read".into())
+        .spawn(move || {
+            let mut req = BinWriter::new();
+            req.write_u64(ring);
+            req.write_str("r");
+            req.write_u64(u64::MAX);
+            req.write_u32(1);
+            req.write_u32(1024);
+            req.write_u32(0);
+            svc.dispatch_frame(
+                Opcode::RingFetch,
+                0,
+                1,
+                req.into_vec(),
+                &mut BinWriter::new(),
+            )
+            .0
+        })
+        .unwrap()
+}
+
+/// A fetch with a named reader on a ring homed in another region is answered by that region,
+/// which has moved the cursor. The answer does not rest on this member's catalog, so a change
+/// of term here does not drop it: a refusal would have the client fetch again and skip an item.
+#[test]
+fn a_forwarded_fetch_keeps_its_answer_when_the_term_changes_here() {
+    let home = DataServer::bind(
+        ListenEndpoint::Tcp("127.0.0.1:0".into()),
+        Arc::new(DataService::in_memory()),
+    )
+    .unwrap()
+    .with_reaper(false)
+    .spawn();
+    let mut at_home = client(&home);
+    let log = Arc::new(ScheduledLog::default());
+    log.term.store(1, Ordering::Release);
+    let cfg = DataServiceConfig {
+        region_name: "away".into(),
+        remote_regions: [("local".into(), home.bound_addr().to_string())].into(),
+        ..Default::default()
+    };
+    let svc = Arc::new(
+        DataService::open(cfg, log.clone(), Arc::new(MemoryStore::new()), log.clone()).unwrap(),
+    );
+    let server = DataServer::bind(ListenEndpoint::Tcp("127.0.0.1:0".into()), svc)
+        .unwrap()
+        .with_reaper(false)
+        .spawn();
+    let mut req = CreateOrOpenReq::named(ObjectKind::Ring, "test", "remote-ring");
+    req.consistency = rvisor_infra_data::Consistency::Global;
+    req.home_region = "local".into();
+    let ring = client(&server).create_or_open(&req).unwrap().object_id;
+    let ring_at_home = at_home
+        .open_object("test", "remote-ring", None)
+        .unwrap()
+        .object_id;
+    at_home
+        .ring_append_batch(ring_at_home, &["a", "b"], true)
+        .unwrap();
+    at_home.ring_seek(ring_at_home, "r", 0).unwrap();
+
+    let fetch = named_fetch(server.service().clone(), ring);
+    wait_for(&log.entered);
+    log.term.store(2, Ordering::Release);
+    log.release.store(true, Ordering::Release);
+    let answer = join(fetch);
+    let next = at_home
+        .ring_fetch(ring_at_home, "r", u64::MAX, 1, 1024, 0)
+        .unwrap()
+        .items[0]
+        .seq;
+    server.shutdown();
+    home.shutdown();
+    assert!(answer.is_ok(), "{answer:?}");
+    assert_eq!(next, 1);
+}
+
+/// The same fetch on a ring this member holds: the cursor moved here, so the read is not
+/// refused as if nothing had happened; its outcome is unknown.
+#[test]
+fn a_fetch_that_moved_its_cursor_is_not_refused_as_not_applied() {
+    let (log, server, _, ring) = setup(ObjectKind::Ring);
+    let fetch = named_fetch(server.service().clone(), ring);
+    wait_for(&log.entered);
+    log.term.store(2, Ordering::Release);
+    log.release.store(true, Ordering::Release);
+    let answer = join(fetch);
+    server.shutdown();
+    assert!(matches!(answer, Err(DataError::Timeout(_))), "{answer:?}");
+}
+
 /// A linearizable read that found this member a follower is refused, though an election has
 /// made it the leader by the time it looks again.
 #[test]
