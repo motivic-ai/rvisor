@@ -6,7 +6,7 @@
 #           [--dry-run] [--dry-run-rate R] BIN_DIR OUT_DIR [REPS] [CELL...]
 #
 # BIN_DIR holds the release binaries `rvisor local up` starts; OUT_DIR receives `<cell>.<rep>.jsonl`
-# (and `calibrate.jsonl` when `--calibrate` is passed).
+# and `<cell>.<rep>.logs/` (and `calibrate.jsonl` / `calibrate.logs/` when `--calibrate` is passed).
 # Without `--calibrate`, every cell uses the recorded fixed event rates and `--burst-factor 10`.
 # With `--calibrate`, an optional first stage runs `load.py --calibrate --resolve-in-doubt` once
 # against a fresh stack to measure the held write rate C (`last_held_rate_per_s`), then runs each
@@ -116,6 +116,15 @@ scale_rate() {
   python3 -c 'import sys; print(f"{float(sys.argv[1]) * float(sys.argv[2]):.2f}")' "$1" "$2"
 }
 
+stack_cmd() {
+  local state_dir=$1 log_dir=$2
+  stack_argv=(
+    "$bin/rvisor" local up --mode real --worker null --workers 8 --capacity 40000
+    --bin-dir "$bin" --env-file "$state_dir/stack.env" --api-key-file "$state_dir/api.key"
+    --state-dir "$state_dir/state" --log-dir "$log_dir" --startup-timeout-ms 60000
+  )
+}
+
 read_cal_rate() {
   python3 -c '
 import json, sys
@@ -135,7 +144,10 @@ print(f"{rate:.2f}")
 cal_rate=
 if [ "$do_calibrate" -eq 1 ]; then
   cal_file=$out/calibrate.jsonl
+  cal_logs=$out/calibrate.logs
   if [ "$dry_run" -eq 1 ]; then
+    stack_cmd "$out/state.XXXXXX" "$cal_logs"
+    echo "DRY_RUN calibrate stack: ${stack_argv[*]} >$cal_logs/stack.log 2>&1"
     echo "DRY_RUN calibrate: python3 $here/load.py --calibrate --resolve-in-doubt --resources 10000 --calibrate-start $cal_start --calibrate-step $cal_step --calibrate-seconds $cal_seconds --seed-concurrency 64 --churn-concurrency 64 --seed 1 --out $cal_file"
     if is_finished "$cal_file" calibrate; then
       cal_rate=$(read_cal_rate "$cal_file")
@@ -145,10 +157,11 @@ if [ "$do_calibrate" -eq 1 ]; then
     echo "### calibrate dry_run rate=$cal_rate/s"
   else
     if ! is_finished "$cal_file" calibrate; then
+      rm -rf -- "$cal_logs"
+      mkdir -p "$cal_logs"
       state=$(mktemp -d "$out/state.XXXXXX")
-      setsid "$bin/rvisor" local up --mode real --worker null --workers 8 --capacity 40000 --bin-dir "$bin" \
-        --env-file "$state/stack.env" --api-key-file "$state/api.key" --state-dir "$state/state" \
-        --startup-timeout-ms 60000 >"$state/stack.log" 2>&1 </dev/null &
+      stack_cmd "$state" "$cal_logs"
+      setsid "${stack_argv[@]}" >"$cal_logs/stack.log" 2>&1 </dev/null &
       stack=$!
       for _ in $(seq 120); do
         [ -s "$state/stack.env" ] && break
@@ -157,7 +170,7 @@ if [ "$do_calibrate" -eq 1 ]; then
       done
       if [ ! -s "$state/stack.env" ]; then
         echo "### calibrate stack failed"
-        tail -n 5 "$state/stack.log"
+        tail -n 5 "$cal_logs/stack.log"
         stop
         exit 1
       fi
@@ -196,6 +209,7 @@ for rep in $(seq "$reps"); do
     read -r name resources viewers rate history ev_frac burst_frac <<<"$cell"
     if [ $# -gt 0 ] && [[ "$only" != *" $name "* ]]; then continue; fi
     file=$out/$name.$rep.jsonl
+    log_dir=$out/$name.$rep.logs
     if is_finished "$file"; then
       continue
     fi
@@ -208,13 +222,16 @@ for rep in $(seq "$reps"); do
       burst_args=(--burst-factor 10 --burst-seconds 5)
     fi
     if [ "$dry_run" -eq 1 ]; then
+      stack_cmd "$out/state.XXXXXX" "$log_dir"
+      echo "DRY_RUN $name.$rep stack: ${stack_argv[*]} >$log_dir/stack.log 2>&1"
       echo "DRY_RUN $name.$rep: python3 $here/load.py --resources $resources --viewers $viewers --event-rate $cell_rate --history $history --duration 60 --interval 2 --detail-per-poll 2 ${burst_args[*]} --check-viewers 2 --seed-concurrency 64 --churn-concurrency 64 --seed $rep --out $file"
       continue
     fi
+    rm -rf -- "$log_dir"
+    mkdir -p "$log_dir"
     state=$(mktemp -d "$out/state.XXXXXX")
-    setsid "$bin/rvisor" local up --mode real --worker null --workers 8 --capacity 40000 --bin-dir "$bin" \
-      --env-file "$state/stack.env" --api-key-file "$state/api.key" --state-dir "$state/state" \
-      --startup-timeout-ms 60000 >"$state/stack.log" 2>&1 </dev/null &
+    stack_cmd "$state" "$log_dir"
+    setsid "${stack_argv[@]}" >"$log_dir/stack.log" 2>&1 </dev/null &
     stack=$!
     for _ in $(seq 120); do
       [ -s "$state/stack.env" ] && break
@@ -223,7 +240,7 @@ for rep in $(seq "$reps"); do
     done
     if [ ! -s "$state/stack.env" ]; then
       echo "### $name.$rep stack failed"
-      tail -n 5 "$state/stack.log"
+      tail -n 5 "$log_dir/stack.log"
       stop
       continue
     fi
