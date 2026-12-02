@@ -1665,6 +1665,8 @@ fn run_4layer_live_guest<P: Platform + 'static>(platform: Arc<P>, platform_label
         worker_addr: switch.local_tunnel_addr(),
         region_id,
         epoch: PlacementEpoch(1),
+        tenant_id,
+        environment_id: 0,
         network_id,
         mesh_ids: MeshSet::EMPTY,
     });

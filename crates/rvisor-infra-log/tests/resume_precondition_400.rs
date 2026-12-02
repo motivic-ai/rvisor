@@ -407,7 +407,7 @@ fn remote_log_client_exposes_incarnation_and_preserves_precondition_error() {
     );
 
     // Verify QueryJobReply wire round-trip with incarnation != 0 both with and without last_snapshot.
-    for last_snapshot in [None, Some(m1)] {
+    for (last_snapshot, last_snapshot_incarnation) in [(None, 0), (Some(m1), 2)] {
         let msg = ControlMessage::QueryJobReply {
             found: true,
             job_id,
@@ -421,6 +421,7 @@ fn remote_log_client_exposes_incarnation_and_preserves_precondition_error() {
             exit: None,
             exit_count: 1,
             last_snapshot,
+            last_snapshot_incarnation,
             incarnation: 3,
             result: None,
         };

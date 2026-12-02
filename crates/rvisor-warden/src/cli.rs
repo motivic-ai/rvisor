@@ -8,16 +8,19 @@
 //! 3. Direct boot from an `RVIM` image served as the guest's `/`:
 //!    `rvisor-warden --image <blob-id-hex> --blob-dir <dir> [--env <KEY=VALUE>]... [--cwd <path>] [--export-root <file> [--export-blob-dir <dir>]] [-- <argv...>]`, or with the
 //!    blobs read through the worker pager:
-//!    `rvisor-warden --image <blob-id-hex> --pager-socket <path> --job-id <shard>:<seq> [--env <KEY=VALUE>]... [--cwd <path>] [--export-root <file> [--export-blob-dir <dir>]] [-- <argv...>]`
+//!    `rvisor-warden --image <blob-id-hex> --pager-socket <path> --job-id <shard>:<seq> [--volume <id>,<path>[,ro]]... [--volume-epoch <n>] [--env <KEY=VALUE>]... [--cwd <path>] [--export-root <file> [--export-blob-dir <dir>]] [-- <argv...>]`
 //!
 //! All modes accept `--platform=auto|systrap|kvm|ptrace` (overrides `RVISOR_PLATFORM`);
 //! `--run` also takes `--tty [--tty-size <rows>x<cols>]` (the guest console is a terminal).
+//! Control-socket and `--image` modes accept repeatable `--volume <volume-id>,<guest-path>[,ro]`
+//! when paired with `--pager-socket <path>` (plus `--job-id` in `--image` mode).
 
 use std::ffi::OsString;
 use std::path::PathBuf;
 
+use rvisor_blob::VolumeMountSpec;
 use rvisor_protocol::{
-    BlobId, JobId, MIN_SUPPORTED_PROTOCOL_VERSION, PROTOCOL_VERSION, RECORD_VERSION,
+    BlobId, JobId, MIN_SUPPORTED_PROTOCOL_VERSION, PROTOCOL_VERSION, PlacementEpoch, RECORD_VERSION,
 };
 use rvisor_warden_control::{WARDEN_BINARY_VERSION_TAG, WardenJobDir};
 use rvisor_warden_data::{DataScope, MAX_NAME_LEN};
@@ -25,6 +28,7 @@ use rvisor_warden_gpu::sandbox::{GPU_FLAGS, GpuFlags, SandboxGpus};
 
 use crate::runtime::PlatformBackend;
 use crate::tty::TtySize;
+use crate::volume::{validate_volume_mount_path, volume_mount_paths_overlap};
 
 /// Arguments for control-socket supervision mode.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -58,8 +62,13 @@ pub struct ControlSocketArgs {
     pub gpus: Option<SandboxGpus>,
     /// `--export-root <file>`: export the `RVIM` root on exit 0 and write its 66-hex `BlobId`.
     pub export_root: Option<PathBuf>,
+    /// True when `export_root` is the `--job-dir` default (`<job-dir>/root-export.id`) rather
+    /// than an explicit `--export-root` flag, so startup may create its parent job directory.
+    pub export_root_from_job_dir: bool,
     /// `--export-blob-dir <dir>`: layer `<dir>` over the base store (no promotion; export writes here).
     pub export_blob_dir: Option<PathBuf>,
+    /// Repeatable `--volume <volume-id>,<guest-path>[,ro]` shared volume mounts (requires `--pager-socket`).
+    pub volumes: Vec<VolumeMountSpec>,
 }
 
 /// Arguments for direct standalone ELF execution (`--run`).
@@ -141,6 +150,10 @@ pub struct DirectImageArgs {
     pub env: Vec<String>,
     /// `--cwd <path>`: absolute initial working directory replacing the image `working_dir`.
     pub cwd: Option<String>,
+    /// Repeatable `--volume <volume-id>,<guest-path>[,ro]` shared volume mounts (requires `--pager-socket` and `--job-id`).
+    pub volumes: Vec<VolumeMountSpec>,
+    /// `--volume-epoch <n>` (default `1`): placement epoch passed when mounting shared volumes.
+    pub volume_epoch: PlacementEpoch,
     /// Guest `argv` (empty: the image's `entrypoint` + `cmd`).
     pub guest_args: Vec<OsString>,
 }
@@ -193,6 +206,8 @@ where
     let mut export_blob_dir: Option<PathBuf> = None;
     let mut env: Vec<String> = Vec::new();
     let mut cwd: Option<String> = None;
+    let mut volumes: Vec<VolumeMountSpec> = Vec::new();
+    let mut volume_epoch: Option<u64> = None;
     let mut guest_args: Vec<OsString> = Vec::new();
     let mut saw_double_dash = false;
 
@@ -325,6 +340,24 @@ where
                     set_once_string(&mut cwd, "--cwd", dir)?;
                     continue;
                 }
+                "--volume" => {
+                    let val = iter.next().ok_or_else(|| {
+                        "`--volume` requires `<volume-id>,<guest-path>[,ro]`".to_owned()
+                    })?;
+                    push_volume_spec(&mut volumes, &utf8("--volume", val)?)?;
+                    continue;
+                }
+                "--volume-epoch" => {
+                    let val = iter
+                        .next()
+                        .ok_or_else(|| "`--volume-epoch` requires an integer value".to_owned())?;
+                    set_once_u64(
+                        &mut volume_epoch,
+                        "--volume-epoch",
+                        parse_u64_flag("--volume-epoch", &utf8("--volume-epoch", val)?)?,
+                    )?;
+                    continue;
+                }
                 flag if GPU_FLAGS.contains(&flag) => {
                     let val = iter
                         .next()
@@ -383,6 +416,14 @@ where
         } else if let Some(val) = arg.to_str().and_then(|s| s.strip_prefix("--cwd=")) {
             let dir = validate_cwd(val.to_owned())?;
             set_once_string(&mut cwd, "--cwd", dir)?;
+        } else if let Some(val) = arg.to_str().and_then(|s| s.strip_prefix("--volume=")) {
+            push_volume_spec(&mut volumes, val)?;
+        } else if let Some(val) = arg.to_str().and_then(|s| s.strip_prefix("--volume-epoch=")) {
+            set_once_u64(
+                &mut volume_epoch,
+                "--volume-epoch",
+                parse_u64_flag("--volume-epoch", val)?,
+            )?;
         } else if let Some((flag, val)) = arg
             .to_str()
             .and_then(|s| s.split_once('='))
@@ -404,8 +445,13 @@ where
                 .into(),
         );
     }
-    if export_blob_dir.is_some() && export_root.is_none() {
-        return Err("`--export-blob-dir <dir>` requires `--export-root <file>`".into());
+    if export_blob_dir.is_some() && export_root.is_none() && job_dir.is_none() {
+        return Err(
+            "`--export-blob-dir <dir>` requires `--export-root <file>` or `--job-dir <dir>`".into(),
+        );
+    }
+    if export_root.is_some() && !volumes.is_empty() {
+        return Err("`--export-root` cannot be combined with `--volume`".into());
     }
 
     let has_control_flags = job_dir.is_some()
@@ -444,7 +490,15 @@ where
             return Err("`--nic-socket` is only valid with `--run <elf-path>`".into());
         }
         let blobs = match (blob_dir, pager_socket, job_id) {
-            (Some(dir), None, None) => BlobSource::Dir(dir),
+            (Some(dir), None, None) => {
+                if !volumes.is_empty() {
+                    return Err(
+                        "`--volume` in `--image` mode requires `--pager-socket <path>` and `--job-id <shard>:<seq>`"
+                            .into(),
+                    );
+                }
+                BlobSource::Dir(dir)
+            }
             (None, Some(socket), Some(job_id)) => BlobSource::Pager {
                 socket,
                 job_id: job_id
@@ -476,6 +530,8 @@ where
             export_blob_dir,
             env,
             cwd,
+            volumes,
+            volume_epoch: PlacementEpoch(volume_epoch.unwrap_or(1)),
             guest_args,
         }));
     }
@@ -499,11 +555,14 @@ where
                 "`--export-root <file>` is only valid with `--image` or control-socket mode".into(),
             );
         }
+        if !volumes.is_empty() {
+            return Err("`--volume` is only valid with `--image` or control-socket mode".into());
+        }
+        if volume_epoch.is_some() {
+            return Err("`--volume-epoch` is only valid with `--image`".into());
+        }
         if rootfs.is_some() && snapshot_roundtrip_dir.is_some() {
             return Err("`--rootfs` cannot be combined with `--snapshot-roundtrip`".into());
-        }
-        if tty.is_some() && snapshot_roundtrip_dir.is_some() {
-            return Err("`--tty` cannot be combined with `--snapshot-roundtrip`".into());
         }
         if gpus.is_some() && snapshot_roundtrip_dir.is_some() {
             return Err("snapshots of sandboxes with GPUs are not supported yet".into());
@@ -570,6 +629,7 @@ where
         );
     }
 
+    let mut export_root_from_job_dir = false;
     if let Some(dir) = job_dir {
         let layout = WardenJobDir::new(dir);
         if control_socket.is_none() {
@@ -577,6 +637,10 @@ where
         }
         if exit_journal.is_none() {
             exit_journal = Some(layout.exit_journal_path());
+        }
+        if export_root.is_none() {
+            export_root = Some(layout.root_export_path());
+            export_root_from_job_dir = true;
         }
     }
 
@@ -597,6 +661,17 @@ where
         ));
     }
 
+    if volume_epoch.is_some() {
+        return Err(
+            "`--volume-epoch` is only valid with `--image` (in control mode the placement epoch comes from the start message)"
+                .into(),
+        );
+    }
+
+    if !volumes.is_empty() && pager_socket.is_none() {
+        return Err("`--volume` in control-socket mode requires `--pager-socket <path>`".into());
+    }
+
     Ok(WardenCommand::ControlSocket(ControlSocketArgs {
         control_socket: control_socket.expect("checked"),
         blob_dir: blob_dir.expect("checked"),
@@ -610,7 +685,9 @@ where
         guest_cgroup,
         gpus,
         export_root,
+        export_root_from_job_dir,
         export_blob_dir,
+        volumes,
     }))
 }
 
@@ -661,6 +738,67 @@ fn set_once_string(slot: &mut Option<String>, flag: &str, value: String) -> Resu
         return Err(format!("duplicate flag `{flag}`"));
     }
     *slot = Some(value);
+    Ok(())
+}
+
+fn set_once_u64(slot: &mut Option<u64>, flag: &str, value: u64) -> Result<(), String> {
+    if slot.is_some() {
+        return Err(format!("duplicate flag `{flag}`"));
+    }
+    *slot = Some(value);
+    Ok(())
+}
+
+fn parse_u64_flag(flag: &str, raw: &str) -> Result<u64, String> {
+    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!(
+            "invalid `{flag}` value {raw:?}: expected unsigned integer"
+        ));
+    }
+    raw.parse::<u64>()
+        .map_err(|_| format!("invalid `{flag}` value {raw:?}: integer out of range"))
+}
+
+fn push_volume_spec(volumes: &mut Vec<VolumeMountSpec>, raw: &str) -> Result<(), String> {
+    let mut parts = raw.split(',');
+    let id_str = parts.next().unwrap_or("");
+    let Some(path) = parts.next() else {
+        return Err(format!(
+            "invalid `--volume` value {raw:?}: expected `<volume-id>,<guest-path>[,ro]`"
+        ));
+    };
+    let read_only = match parts.next() {
+        None => false,
+        Some("ro") => true,
+        Some(other) => {
+            return Err(format!(
+                "invalid `--volume` option {other:?} in {raw:?}: expected `ro`"
+            ));
+        }
+    };
+    if parts.next().is_some() {
+        return Err(format!(
+            "invalid `--volume` value {raw:?}: expected `<volume-id>,<guest-path>[,ro]`"
+        ));
+    }
+    let volume_id = parse_u64_flag("--volume volume-id", id_str)?;
+    validate_volume_mount_path(path)?;
+    for existing in volumes.iter() {
+        if existing.path == path {
+            return Err(format!("duplicate `--volume` guest path {path:?}"));
+        }
+        if volume_mount_paths_overlap(&existing.path, path) {
+            return Err(format!(
+                "overlapping `--volume` guest paths {:?} and {path:?}",
+                existing.path
+            ));
+        }
+    }
+    volumes.push(VolumeMountSpec {
+        volume_id,
+        path: path.to_owned(),
+        read_only,
+    });
     Ok(())
 }
 
@@ -733,17 +871,20 @@ fn split_flag_equals(arg: &OsString, prefix: &str) -> Option<PathBuf> {
 /// Human-readable usage message for `--help` and CLI errors.
 pub fn usage_text() -> &'static str {
     "Usage:\n  \
-     rvisor-warden [--platform <p>] [--guest-cgroup <path>] [(--data-socket <path> | --data-worker-socket <path>) [--data-namespace <ns>]] (--job-dir <dir> | --control-socket <unix-socket-path> --exit-journal <file-path>) --blob-dir <dir> [--pager-socket <path>] [--nic-socket <unix-socket-path>] [--export-root <file> [--export-blob-dir <dir>]]\n  \
+     rvisor-warden [--platform <p>] [--guest-cgroup <path>] [(--data-socket <path> | --data-worker-socket <path>) [--data-namespace <ns>]] (--job-dir <dir> | --control-socket <unix-socket-path> --exit-journal <file-path>) --blob-dir <dir> [--pager-socket <path> [--volume <volume-id>,<guest-path>[,ro]]...] [--nic-socket <unix-socket-path>] [--export-root <file>] [--export-blob-dir <dir>]\n  \
      rvisor-warden [--platform <p>] [--guest-cgroup <path>] [(--data-socket <path> | --data-worker-socket <path>) [--data-namespace <ns>]] [--tty [--tty-size <rows>x<cols>]] [--rootfs <dir>] --run <elf-path> [--snapshot-roundtrip <blob-dir>] [--job-id <shard>:<seq> [--nic-socket <unix-socket-path>]] [-- <guest-args...>]\n  \
-     rvisor-warden [--platform <p>] [--guest-cgroup <path>] [(--data-socket <path> | --data-worker-socket <path>) [--data-namespace <ns>]] --image <blob-id-hex> (--blob-dir <dir> | --pager-socket <path> --job-id <shard>:<seq>) [--env <KEY=VALUE>]... [--cwd <path>] [--export-root <file> [--export-blob-dir <dir>]] [-- <argv...>]\n  \
+     rvisor-warden [--platform <p>] [--guest-cgroup <path>] [(--data-socket <path> | --data-worker-socket <path>) [--data-namespace <ns>]] --image <blob-id-hex> (--blob-dir <dir> | --pager-socket <path> --job-id <shard>:<seq> [--volume <volume-id>,<guest-path>[,ro]]... [--volume-epoch <n>]) [--env <KEY=VALUE>]... [--cwd <path>] [--export-root <file> [--export-blob-dir <dir>]] [-- <argv...>]\n  \
      rvisor-warden [--wire-version | --version | --help]\n\n\
      <p> is auto|systrap|kvm|ptrace (default: RVISOR_PLATFORM, else auto)\n\
-     --job-dir <dir> defaults --control-socket to <dir>/warden.sock and --exit-journal to <dir>/exit.journal\n\
+     --job-dir <dir> defaults --control-socket to <dir>/warden.sock, --exit-journal to <dir>/exit.journal, and --export-root to <dir>/root-export.id\n\
      --guest-cgroup <path> mirrors host nested cgroup v2 limits, PSI, and memory.events into /sys/fs/cgroup\n\
      --env <KEY=VALUE> (repeatable, --image only) sets or overrides a guest environment variable\n\
      --cwd <path> (--image only) sets the init working directory (must be absolute and exist in the root)\n\
      --export-root <file> exports the RVIM root overlay on exit status 0 and writes its 66-hex BlobId to <file>\n\
-     --export-blob-dir <dir> (with --export-root) reads <dir> before the base store (no promotion) and writes exported blobs only to <dir>\n\
+     --export-blob-dir <dir> (with --export-root or --job-dir) reads <dir> before the base store (no promotion) and writes exported blobs only to <dir>\n\
+     --volume <volume-id>,<guest-path>[,ro] mounts a shared volume over --pager-socket (repeatable;\n\
+     <guest-path> must be absolute, normalized, not /, and not under /proc, /sys, /dev, /run/rvisor)\n\
+     --volume-epoch <n> sets the placement epoch for shared volumes in --image mode (default: 1)\n\
      --tty makes the guest console a terminal on the warden's stdin/stdout; its size is\n\
      --tty-size (default 24x80), or the host terminal's when stdin is one\n\
      --nic-socket: with --control-socket the warden listens on it and the worker sends the NIC;\n\
@@ -796,7 +937,9 @@ mod tests {
                 guest_cgroup: None,
                 gpus: None,
                 export_root: None,
+                export_root_from_job_dir: false,
                 export_blob_dir: None,
+                volumes: vec![],
             })
         );
         let WardenCommand::ControlSocket(with_nic) = parse_args([
@@ -987,7 +1130,10 @@ mod tests {
         assert!(run(&["--tty-size", "50x132"]).is_err());
         assert!(run(&["--tty", "--tty-size", "50"]).is_err());
         assert!(run(&["--tty", "--tty-size", "0x80"]).is_err());
-        assert!(run(&["--tty", "--snapshot-roundtrip", "/tmp/b"]).is_err());
+        assert_eq!(
+            run(&["--tty", "--snapshot-roundtrip", "/tmp/b"]),
+            size(24, 80)
+        );
         let control = [
             "--tty",
             "--control-socket",
@@ -1126,6 +1272,8 @@ mod tests {
                 export_blob_dir: None,
                 env: vec![],
                 cwd: None,
+                volumes: vec![],
+                volume_epoch: PlacementEpoch(1),
                 guest_args: vec![OsString::from("/bin/cat"), OsString::from("/x")],
             })
         );
@@ -1153,6 +1301,8 @@ mod tests {
                 export_blob_dir: None,
                 env: vec![],
                 cwd: None,
+                volumes: vec![],
+                volume_epoch: PlacementEpoch(1),
                 guest_args: vec![],
             })
         );
@@ -1253,6 +1403,8 @@ mod tests {
                 export_blob_dir: None,
                 env: vec![],
                 cwd: None,
+                volumes: vec![],
+                volume_epoch: PlacementEpoch(1),
                 guest_args: vec![],
             })
         );
@@ -1335,8 +1487,12 @@ mod tests {
                 data_namespace: None,
                 guest_cgroup: None,
                 gpus: None,
-                export_root: None,
+                export_root: Some(PathBuf::from(
+                    "/run/rvisor/jobs/0001-000000000000002a/root-export.id"
+                )),
+                export_root_from_job_dir: true,
                 export_blob_dir: None,
+                volumes: vec![],
             })
         );
 
@@ -1352,6 +1508,12 @@ mod tests {
         };
         assert_eq!(args.control_socket, PathBuf::from("/custom/ctrl.sock"));
         assert_eq!(args.exit_journal, PathBuf::from("/custom/exit.journal"));
+        assert_eq!(
+            args.export_root,
+            Some(PathBuf::from(
+                "/run/rvisor/jobs/0001-000000000000002a/root-export.id"
+            ))
+        );
 
         // --job-dir without --blob-dir fails; combining with --run or --image fails.
         assert!(parse_args(["--job-dir", "/tmp/job"]).is_err());
@@ -1721,7 +1883,26 @@ mod tests {
             panic!("expected ControlSocket");
         };
         assert_eq!(ctrl.export_root, Some(PathBuf::from("/tmp/out.id")));
+        assert!(!ctrl.export_root_from_job_dir);
         assert_eq!(ctrl.export_blob_dir, Some(PathBuf::from("/tmp/exp")));
+
+        let WardenCommand::ControlSocket(ctrl_default) = parse_args([
+            "--job-dir=/j",
+            "--blob-dir=/b",
+            "--export-blob-dir=/tmp/exp",
+        ])
+        .unwrap() else {
+            panic!("expected ControlSocket");
+        };
+        assert_eq!(
+            ctrl_default.export_root,
+            Some(PathBuf::from("/j/root-export.id"))
+        );
+        assert!(ctrl_default.export_root_from_job_dir);
+        assert_eq!(
+            ctrl_default.export_blob_dir,
+            Some(PathBuf::from("/tmp/exp"))
+        );
 
         // --env rejections: missing value, missing '=', empty key, NUL, wrong mode.
         for bad in [
@@ -1774,7 +1955,12 @@ mod tests {
                 "--export-blob-dir",
                 "/e",
             ],
-            vec!["--job-dir=/j", "--blob-dir=/b", "--export-blob-dir=/e"],
+            vec![
+                "--control-socket=/s",
+                "--blob-dir=/b",
+                "--exit-journal=/j",
+                "--export-blob-dir=/e",
+            ],
             vec![
                 "--image",
                 &hex,
@@ -1819,5 +2005,280 @@ mod tests {
         ] {
             assert!(parse_args(bad.clone()).is_err(), "expected err for {bad:?}");
         }
+    }
+
+    #[test]
+    fn parses_volume_flags_in_image_and_control_modes() {
+        let hex = format!("01{}", "ab".repeat(32));
+        let WardenCommand::DirectImage(img) = parse_args([
+            "--image",
+            &hex,
+            "--pager-socket=/p.sock",
+            "--job-id=2:9",
+            "--volume",
+            "42,/mnt/data",
+            "--volume=99,/mnt/ro,ro",
+            "--volume-epoch",
+            "7",
+        ])
+        .unwrap() else {
+            panic!("expected DirectImage");
+        };
+        assert_eq!(img.volume_epoch, PlacementEpoch(7));
+        assert_eq!(
+            img.volumes,
+            vec![
+                VolumeMountSpec {
+                    volume_id: 42,
+                    path: "/mnt/data".into(),
+                    read_only: false,
+                },
+                VolumeMountSpec {
+                    volume_id: 99,
+                    path: "/mnt/ro".into(),
+                    read_only: true,
+                },
+            ]
+        );
+
+        // Default epoch in `--image` mode is 1, and `--volume-epoch=` form works.
+        let WardenCommand::DirectImage(default_epoch) = parse_args([
+            "--image",
+            &hex,
+            "--pager-socket=/p.sock",
+            "--job-id=2:9",
+            "--volume=7,/data/vol",
+        ])
+        .unwrap() else {
+            panic!("expected DirectImage");
+        };
+        assert_eq!(default_epoch.volume_epoch, PlacementEpoch(1));
+
+        // Control-socket mode accepts repeatable `--volume` with `--pager-socket`.
+        let WardenCommand::ControlSocket(ctrl) = parse_args([
+            "--control-socket=/w.sock",
+            "--blob-dir=/b",
+            "--exit-journal=/j",
+            "--pager-socket=/p.sock",
+            "--volume",
+            "10,/var/shared",
+            "--volume=11,/var/shared-ro,ro",
+        ])
+        .unwrap() else {
+            panic!("expected ControlSocket");
+        };
+        assert_eq!(ctrl.volumes.len(), 2);
+        assert_eq!(ctrl.volumes[0].volume_id, 10);
+        assert!(!ctrl.volumes[0].read_only);
+        assert_eq!(ctrl.volumes[1].volume_id, 11);
+        assert!(ctrl.volumes[1].read_only);
+
+        let WardenCommand::ControlSocket(ctrl_explicit) =
+            parse_args(["--job-dir=/j", "--blob-dir=/b", "--export-root=/x/out.id"]).unwrap()
+        else {
+            panic!("expected ControlSocket");
+        };
+        assert_eq!(ctrl_explicit.export_root, Some(PathBuf::from("/x/out.id")));
+        assert!(!ctrl_explicit.export_root_from_job_dir);
+
+        // `--job-dir` with `--pager-socket` and `--volume` parses: the export-with-volume check
+        // runs before the `--job-dir` default `root-export.id` path is filled in.
+        let WardenCommand::ControlSocket(ctrl_job) = parse_args([
+            "--job-dir=/j",
+            "--blob-dir=/b",
+            "--pager-socket=/p.sock",
+            "--volume=10,/var/shared",
+        ])
+        .unwrap() else {
+            panic!("expected ControlSocket");
+        };
+        assert_eq!(
+            ctrl_job.export_root,
+            Some(PathBuf::from("/j/root-export.id"))
+        );
+        assert!(ctrl_job.export_root_from_job_dir);
+        assert_eq!(ctrl_job.volumes.len(), 1);
+        assert_eq!(ctrl_job.volumes[0].volume_id, 10);
+
+        // Paths that merely share a prefix with reserved dirs are allowed.
+        assert!(
+            parse_args([
+                "--image",
+                &hex,
+                "--pager-socket=/p.sock",
+                "--job-id=1:1",
+                "--volume=1,/proc2",
+                "--volume=2,/system",
+                "--volume=3,/device",
+                "--volume=4,/run/rvisor2",
+            ])
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_volume_flags_and_paths() {
+        let hex = format!("01{}", "ab".repeat(32));
+
+        // Malformed specs and options.
+        for bad in [
+            "",
+            "42",
+            ",/mnt/v",
+            "abc,/mnt/v",
+            "-1,/mnt/v",
+            "42,/mnt/v,rw",
+            "42,/mnt/v,",
+            "42,/mnt/v,ro,extra",
+            "42,relative/path",
+            "42,/",
+            "42,/mnt/v/",
+            "42,/mnt//v",
+            "42,/mnt/./v",
+            "42,/mnt/../v",
+            "42,/proc",
+            "42,/proc/foo",
+            "42,/sys",
+            "42,/sys/fs",
+            "42,/dev",
+            "42,/dev/shm",
+            "42,/run/rvisor",
+            "42,/run/rvisor/data",
+        ] {
+            let err = parse_args([
+                "--image",
+                &hex,
+                "--pager-socket=/p.sock",
+                "--job-id=1:1",
+                "--volume",
+                bad,
+            ])
+            .unwrap_err();
+            assert!(!err.is_empty(), "bad={bad:?}");
+        }
+
+        // Duplicate guest paths are rejected (even for different volume IDs).
+        let dup_err = parse_args([
+            "--image",
+            &hex,
+            "--pager-socket=/p.sock",
+            "--job-id=1:1",
+            "--volume=1,/mnt/shared",
+            "--volume=2,/mnt/shared",
+        ])
+        .unwrap_err();
+        assert!(dup_err.contains("duplicate"), "{dup_err}");
+
+        // Mode & dependency checks.
+        assert!(parse_args(["--run", "/bin/guest", "--volume=1,/mnt/v"]).is_err());
+        assert!(parse_args(["--run", "/bin/guest", "--volume-epoch=2"]).is_err());
+        assert!(parse_args(["--image", &hex, "--blob-dir=/b", "--volume=1,/mnt/v"]).is_err());
+        assert!(
+            parse_args([
+                "--control-socket=/w.sock",
+                "--blob-dir=/b",
+                "--exit-journal=/j",
+                "--volume=1,/mnt/v",
+            ])
+            .is_err()
+        );
+        assert!(
+            parse_args([
+                "--control-socket=/w.sock",
+                "--blob-dir=/b",
+                "--exit-journal=/j",
+                "--pager-socket=/p.sock",
+                "--volume=1,/mnt/v",
+                "--volume-epoch=2",
+            ])
+            .is_err()
+        );
+        assert!(
+            parse_args([
+                "--image",
+                &hex,
+                "--pager-socket=/p.sock",
+                "--job-id=1:1",
+                "--volume-epoch=1",
+                "--volume-epoch=2",
+            ])
+            .is_err()
+        );
+        assert!(
+            parse_args([
+                "--image",
+                &hex,
+                "--pager-socket=/p.sock",
+                "--job-id=1:1",
+                "--volume-epoch=nope",
+            ])
+            .is_err()
+        );
+        assert!(
+            parse_args([
+                "--image",
+                &hex,
+                "--pager-socket=/p.sock",
+                "--job-id=1:1",
+                "--volume=1,/mnt/v",
+                "--export-root=/o",
+            ])
+            .is_err()
+        );
+        assert!(parse_args(["--image", &hex, "--volume"]).is_err());
+        assert!(parse_args(["--image", &hex, "--volume-epoch"]).is_err());
+    }
+
+    #[test]
+    fn rejects_overlapping_volume_paths_and_allows_sibling_prefix() {
+        let hex = format!("01{}", "ab".repeat(32));
+
+        let parent_then_child = parse_args([
+            "--image",
+            &hex,
+            "--pager-socket=/p.sock",
+            "--job-id=1:1",
+            "--volume=1,/mnt/v",
+            "--volume=2,/mnt/v/sub",
+        ])
+        .unwrap_err();
+        assert!(
+            parent_then_child.contains("overlapping"),
+            "{parent_then_child}"
+        );
+
+        let child_then_parent = parse_args([
+            "--image",
+            &hex,
+            "--pager-socket=/p.sock",
+            "--job-id=1:1",
+            "--volume=1,/mnt/v/sub",
+            "--volume=2,/mnt/v",
+        ])
+        .unwrap_err();
+        assert!(
+            child_then_parent.contains("overlapping"),
+            "{child_then_parent}"
+        );
+
+        let sibling_ok = parse_args([
+            "--image",
+            &hex,
+            "--pager-socket=/p.sock",
+            "--job-id=1:1",
+            "--volume=1,/mnt/v",
+            "--volume=2,/mnt/v2",
+        ]);
+        assert!(sibling_ok.is_ok(), "{sibling_ok:?}");
+
+        let sibling_rev_ok = parse_args([
+            "--image",
+            &hex,
+            "--pager-socket=/p.sock",
+            "--job-id=1:1",
+            "--volume=1,/mnt/v2",
+            "--volume=2,/mnt/v",
+        ]);
+        assert!(sibling_rev_ok.is_ok(), "{sibling_rev_ok:?}");
     }
 }

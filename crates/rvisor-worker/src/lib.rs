@@ -26,6 +26,7 @@ pub mod gpu_broker;
 pub mod hooks;
 pub mod image_build;
 pub mod imds;
+pub mod job_series;
 pub mod journal;
 pub mod live_upgrade;
 pub mod mtls;
@@ -41,9 +42,10 @@ pub mod wire;
 pub mod worker;
 
 pub use cgroup::{
-    CgroupPolicy, CgroupTelemetrySample, CgroupV2Hook, DEFAULT_WARDEN_MEMORY_RESERVE_MIB,
-    EnabledControllers, PsiLine, PsiMetrics, detect_delegated_cgroup_root, job_cgroup_dir_name,
-    parse_psi_pressure, read_cgroup_telemetry,
+    CgroupPolicy, CgroupSeriesFds, CgroupSeriesSample, CgroupTelemetrySample, CgroupV2Hook,
+    DEFAULT_WARDEN_MEMORY_RESERVE_MIB, EnabledControllers, PsiLine, PsiMetrics,
+    SERIES_READ_BUF_LEN, detect_delegated_cgroup_root, job_cgroup_dir_name,
+    parse_cpu_stat_usage_usec, parse_psi_pressure, read_cgroup_telemetry,
 };
 pub use cli::{CliAction, Personality, WorkerConfig, main_entry, parse_args};
 pub use exposure::{
@@ -71,11 +73,16 @@ pub use hooks::{
 pub use image_build::{
     CancellableStepRunner, ImageBuildConfig, ImageBuildError, ImageBuildJobRunner,
     ImageBuildOutcome, ImageBuildStats, MAX_IMAGE_BUILD_SPEC_BYTES, StepNetwork, StepSandbox,
-    StepSandboxError, StepSandboxExit, StepSandboxRequest, exit_record_for_build,
+    StepSandboxError, StepSandboxExit, StepSandboxRequest, WardenStepSandbox,
+    exit_record_for_build,
 };
 pub use imds::{
     DEFAULT_IMDS_POLL_INTERVAL_MS, ImdsClient, ImdsConfig, ImdsEndpoint, ImdsError,
     ImdsPollOutcome, RebalanceNotice, ReclaimNotice,
+};
+pub use job_series::{
+    AttemptSeries, JobSeriesStore, SERIES_EXITED_RETENTION, SERIES_MAX_EXITED, SERIES_MAX_POINTS,
+    SERIES_POINT_INTERVAL, SeriesClock, SeriesColumns, SeriesRead,
 };
 #[cfg(unix)]
 pub use live_upgrade::{
@@ -91,7 +98,7 @@ pub use live_upgrade::{
     adopt_handover_gpu_state, format_job_dir_name, handover_job_ids, parse_job_dir_name,
     scan_job_run_dirs,
 };
-pub use net::{EgressUplinkMode, NetConfig, StandbyWorkerNet, WorkerNet};
+pub use net::{BoundWorkerNet, EgressUplinkMode, NetConfig, StandbyWorkerNet, WorkerNet};
 pub use pager_hook::PagerLifecycleHook;
 pub use pool::{PrestartedWarden, WardenPool, WardenPoolConfig};
 pub use probe::{

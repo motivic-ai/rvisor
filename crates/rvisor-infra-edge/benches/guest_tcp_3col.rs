@@ -3647,6 +3647,8 @@ pub extern "C" fn main(argc: c_int, argv: *const *const u8) -> c_int {
             worker_addr: switch.local_tunnel_addr(),
             region_id,
             epoch: PlacementEpoch(1),
+            tenant_id,
+            environment_id: 0,
             network_id,
             mesh_ids: MeshSet::EMPTY,
         });
@@ -5518,6 +5520,8 @@ pub extern "C" fn main(argc: c_int, argv: *const *const u8) -> c_int {
                 worker_addr: switch.local_tunnel_addr(),
                 region_id: MH_REGION,
                 epoch: PlacementEpoch(epoch),
+                tenant_id: MH_TENANT_ID,
+                environment_id: 0,
                 network_id: MH_NETWORK_ID,
                 mesh_ids: MeshSet::EMPTY,
             });

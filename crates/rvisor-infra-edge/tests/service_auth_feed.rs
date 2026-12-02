@@ -52,7 +52,7 @@ fn snapshot_body(auth_required: bool, with_token: bool) -> String {
         String::new()
     };
     format!(
-        r#"{{"auth_mode":"bearer_token","auth_required":{auth_required},"directory_version":3,"max_age_ms":{MAX_AGE_MS},"service_id":"{SERVICE}","tenant_id":{TENANT},"token_hash":"rvisor-service-token-v1","token_version":1,"tokens":[{tokens}]}}"#
+        r#"{{"auth_mode":"bearer_token","auth_required":{auth_required},"directory_epoch":"0123456789abcdef","directory_version":3,"max_age_ms":{MAX_AGE_MS},"service_id":"{SERVICE}","tenant_id":{TENANT},"token_hash":"rvisor-service-token-v1","token_version":1,"tokens":[{tokens}]}}"#
     )
 }
 
@@ -139,10 +139,12 @@ impl Drop for ScriptedApi {
     }
 }
 
+const MAX_MOCK_HTTP_HEADER_BYTES: usize = 64 * 1024;
+
 fn read_head(conn: &mut TcpStream) -> String {
     let mut buf = Vec::new();
     let mut byte = [0u8; 1];
-    while !buf.ends_with(b"\r\n\r\n") {
+    while !buf.ends_with(b"\r\n\r\n") && buf.len() < MAX_MOCK_HTTP_HEADER_BYTES {
         match conn.read(&mut byte) {
             Ok(1) => buf.push(byte[0]),
             _ => break,
@@ -286,7 +288,7 @@ fn feed_admits_issued_tokens_and_denies_after_revoke_non_200_and_staleness() {
         });
         api.set(
             status,
-            r#"{"error":"service_not_found","directory_version":3}"#.into(),
+            r#"{"error":"service_not_found","directory_epoch":"0123456789abcdef","directory_version":3}"#.into(),
         );
         // Well inside `max_age`: only the clear on non-200 can deny this fast.
         until(

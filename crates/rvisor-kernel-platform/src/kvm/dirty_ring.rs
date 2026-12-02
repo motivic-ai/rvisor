@@ -11,8 +11,9 @@ use std::os::fd::RawFd;
 use std::sync::Mutex;
 
 use super::sys::{
-    KVM_DIRTY_GFN_F_DIRTY, KVM_DIRTY_GFN_F_MASK, KVM_DIRTY_GFN_F_RESET, KVM_DIRTY_LOG_PAGE_OFFSET,
-    KvmDirtyGfn, MAP_FAILED, MAP_SHARED, PROT_READ, PROT_WRITE, last_errno, mmap, unmap_ram,
+    EINVAL, KVM_DIRTY_GFN_F_DIRTY, KVM_DIRTY_GFN_F_MASK, KVM_DIRTY_GFN_F_RESET,
+    KVM_DIRTY_LOG_PAGE_OFFSET, KvmDirtyGfn, MAP_FAILED, MAP_SHARED, PROT_READ, PROT_WRITE,
+    last_errno, mmap, unmap_ram,
 };
 
 /// Preferred per-vCPU dirty ring size: 64 KiB (4096 `KvmDirtyGfn` entries).
@@ -36,9 +37,17 @@ impl Drop for VcpuDirtyRing {
 
 impl VcpuDirtyRing {
     pub(super) fn map(vcpu_fd: RawFd, bytes: usize) -> Result<Self, i32> {
+        let entry_size = core::mem::size_of::<KvmDirtyGfn>();
+        if bytes == 0
+            || !bytes.is_multiple_of(entry_size)
+            || !(bytes / entry_size).is_power_of_two()
+        {
+            return Err(EINVAL);
+        }
+        let entries = bytes / entry_size;
         let ring_offset = (KVM_DIRTY_LOG_PAGE_OFFSET * crate::sys::host_page_size()) as i64;
-        // SAFETY: `vcpu_fd` is a valid KVM vCPU fd on a VM with `KVM_CAP_DIRTY_LOG_RING`
-        // enabled at `bytes` bytes; `ring_offset` is `KVM_DIRTY_LOG_PAGE_OFFSET * host_page_size`.
+        // SAFETY: `bytes` is a validated non-zero power-of-two multiple of `KvmDirtyGfn`;
+        // `mmap` returns `MAP_FAILED` if `vcpu_fd` or `ring_offset` is invalid.
         let ring_ptr = unsafe {
             mmap(
                 core::ptr::null_mut(),
@@ -55,7 +64,7 @@ impl VcpuDirtyRing {
         Ok(Self {
             base: ring_ptr as usize,
             size: bytes,
-            entries: bytes / core::mem::size_of::<KvmDirtyGfn>(),
+            entries,
             fetch_index: Mutex::new(0),
         })
     }
@@ -112,5 +121,25 @@ impl VcpuDirtyRing {
             on_entry(slot_id, offset);
         }
         harvested
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dirty_ring_map_rejects_invalid_sizes() {
+        let entry_size = core::mem::size_of::<KvmDirtyGfn>();
+        for invalid in [
+            0,
+            1,
+            entry_size - 1,
+            entry_size + 1,
+            entry_size * 3,
+            4096 + 16,
+        ] {
+            assert_eq!(VcpuDirtyRing::map(-1, invalid).err(), Some(EINVAL));
+        }
     }
 }

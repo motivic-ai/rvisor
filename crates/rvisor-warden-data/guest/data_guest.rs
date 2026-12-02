@@ -1,4 +1,4 @@
-// Static musl x86-64 guest driving rvisor-infra-data over RVDT v1.
+// Static musl x86-64 guest driving rvisor-infra-data over RVDT v2.
 //
 // argv: <unix|file> <path> <tag> <dict_iters> <ring_frames> <ring_batch> <ring_pipe>
 //       <queue_rounds> <queue_batch> <msg_bytes>
@@ -113,7 +113,7 @@ impl Conn {
         self.next_id += 1;
         self.tx.clear();
         self.tx.extend_from_slice(b"RVDT");
-        self.tx.extend_from_slice(&1u16.to_le_bytes());
+        self.tx.extend_from_slice(&2u16.to_le_bytes());
         self.tx.extend_from_slice(&0u16.to_le_bytes());
         self.tx.extend_from_slice(&op.to_le_bytes());
         self.tx.extend_from_slice(&0u16.to_le_bytes());
@@ -398,6 +398,7 @@ fn queue(c: &mut Conn, tag: &str, rounds: usize, batch: usize, msg: usize) -> Re
     for round in 0..rounds as u64 {
         let id = c.begin(OP_QUEUE_PUT);
         put_u64(&mut c.tx, oid);
+        put_u64(&mut c.tx, 0); // max_wait_ms = 0
         put_u32(&mut c.tx, batch as u32);
         for j in 0..batch as u64 {
             fill_msg(&mut m, round * batch as u64 + j);

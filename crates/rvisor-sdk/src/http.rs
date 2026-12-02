@@ -215,6 +215,13 @@ impl HttpTransport {
         self.request_timeout
     }
 
+    fn is_idempotent(method: &str, extra_headers: &[(&str, &str)]) -> bool {
+        matches!(method, "GET" | "HEAD" | "PUT" | "DELETE" | "OPTIONS")
+            || extra_headers
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("idempotency-key"))
+    }
+
     pub(crate) fn request(
         &self,
         method: &str,
@@ -222,11 +229,30 @@ impl HttpTransport {
         extra_headers: &[(&str, &str)],
         body: Option<&[u8]>,
     ) -> Result<HttpResponse> {
-        self.request_with_read_timeout(
+        self.request_inner(
             method,
             path_and_query,
             extra_headers,
             body,
+            Self::is_idempotent(method, extra_headers),
+            self.request_timeout,
+        )
+    }
+
+    pub(crate) fn request_with_idempotency(
+        &self,
+        method: &str,
+        path_and_query: &str,
+        extra_headers: &[(&str, &str)],
+        body: Option<&[u8]>,
+        idempotent: bool,
+    ) -> Result<HttpResponse> {
+        self.request_inner(
+            method,
+            path_and_query,
+            extra_headers,
+            body,
+            idempotent,
             self.request_timeout,
         )
     }
@@ -237,6 +263,25 @@ impl HttpTransport {
         path_and_query: &str,
         extra_headers: &[(&str, &str)],
         body: Option<&[u8]>,
+        read_timeout: Duration,
+    ) -> Result<HttpResponse> {
+        self.request_inner(
+            method,
+            path_and_query,
+            extra_headers,
+            body,
+            Self::is_idempotent(method, extra_headers),
+            read_timeout,
+        )
+    }
+
+    fn request_inner(
+        &self,
+        method: &str,
+        path_and_query: &str,
+        extra_headers: &[(&str, &str)],
+        body: Option<&[u8]>,
+        idempotent: bool,
         read_timeout: Duration,
     ) -> Result<HttpResponse> {
         if path_and_query
@@ -265,10 +310,6 @@ impl HttpTransport {
             "close"
         };
         let req_bytes = self.build_request_bytes(method, &target, extra_headers, body, connection);
-        let idempotent = matches!(method, "GET" | "HEAD" | "PUT" | "DELETE" | "OPTIONS")
-            || extra_headers
-                .iter()
-                .any(|(k, _)| k.eq_ignore_ascii_case("idempotency-key"));
 
         if self.keep_alive
             && let Some(pooled) = self.take_pooled(!idempotent)

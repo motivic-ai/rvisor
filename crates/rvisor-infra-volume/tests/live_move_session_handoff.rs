@@ -253,7 +253,13 @@ impl TestVolumeStack {
 
     fn create_volume(&self, volume_id: u64) {
         self.service
-            .create_volume(volume_id, VolumeConfig::default())
+            .create_volume(
+                volume_id,
+                VolumeConfig {
+                    tenant_id: 1,
+                    ..VolumeConfig::default()
+                },
+            )
             .expect("create volume");
     }
 
@@ -271,7 +277,7 @@ impl TestVolumeStack {
             transport
                 .handshake()
                 .expect("RVVM Hello/HelloAck handshake"),
-            1
+            rvisor_infra_volume::VOLUME_PROTO_VERSION
         );
         self.relays
             .lock()

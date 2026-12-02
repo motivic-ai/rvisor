@@ -6,7 +6,7 @@
 
 use std::fs::{self, File};
 use std::io::{ErrorKind, Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -2649,6 +2649,7 @@ fn expired_deadline_spawn_is_refused_after_cancel_and_after_completion() {
     worker.kill_and_reap();
 }
 
+#[cfg(not(target_os = "linux"))]
 #[test]
 fn image_build_spawn_is_refused_with_unsupported_build_and_starts_nothing() {
     let tmp = TempDir::new("rvisor-worker-img-build");
@@ -2716,4 +2717,126 @@ fn image_build_spawn_is_refused_with_unsupported_build_and_starts_nothing() {
 
     drop(conn);
     worker.kill_and_reap();
+}
+
+#[test]
+fn net_tunnel_socket_is_bound_before_join_request() {
+    let tmp = TempDir::new("rvisor-net-bind-before-join");
+    let blob_dir = tmp.0.join("blobs");
+    let journal_dir = tmp.0.join("journal");
+    fs::create_dir_all(&blob_dir).unwrap();
+    fs::create_dir_all(&journal_dir).unwrap();
+
+    // Reserve an ephemeral UDP address and release it so the worker can bind it explicitly.
+    let probe = UdpSocket::bind("127.0.0.1:0").expect("bind ephemeral UDP probe");
+    let tunnel_addr = probe.local_addr().unwrap();
+    drop(probe);
+
+    let cp = TcpListener::bind("127.0.0.1:0").expect("bind mock cp");
+    let cp_addr = cp.local_addr().unwrap();
+
+    let child = ChildGuard::spawn(
+        Command::new(env!("CARGO_BIN_EXE_rvisor-worker"))
+            .arg("--control-plane")
+            .arg(cp_addr.to_string())
+            .arg("--listen")
+            .arg("127.0.0.1:0")
+            .arg("--blob-dir")
+            .arg(&blob_dir)
+            .arg("--journal-dir")
+            .arg(&journal_dir)
+            .arg("--net")
+            .arg("--net-tunnel-bind")
+            .arg(tunnel_addr.to_string()),
+    );
+
+    let mut conn = accept_with_timeout(&cp, Duration::from_secs(5));
+    let (hdr, msg) = read_worker_frame(&mut conn);
+    assert!(
+        matches!(msg, WorkerMessage::JoinRequest(_)),
+        "expected JoinRequest, got {msg:?}"
+    );
+
+    // At the moment the scheduler receives JoinRequest (before JoinResponse is sent),
+    // the worker's switch tunnel socket must already be bound to `tunnel_addr`.
+    let bind_err = UdpSocket::bind(tunnel_addr)
+        .expect_err("worker tunnel socket must already be bound when JoinRequest arrives");
+    assert_eq!(
+        bind_err.kind(),
+        ErrorKind::AddrInUse,
+        "expected AddrInUse while worker holds {tunnel_addr}, got: {bind_err}"
+    );
+
+    write_worker_msg(
+        &mut conn,
+        &WorkerMessage::JoinResponse(JoinResponse {
+            negotiated_protocol_version: PROTOCOL_VERSION,
+            worker_id: 71,
+            lease_term: LeaseTerm(1),
+            lease_duration_ms: 30_000,
+            fence_margin_ms: 5_000,
+            tunnel_key: [0x33; 32],
+            telemetry_interval_ms: 500,
+        }),
+        hdr.correlation_id,
+    );
+
+    // Close the control-plane connection so the worker shuts down cleanly.
+    drop(conn);
+    let output = child.wait_with_output();
+    assert!(
+        output.status.success(),
+        "worker should exit cleanly on CP EOF: {:?}\nstderr: {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn net_tunnel_bind_failure_exits_before_attempting_join() {
+    let tmp = TempDir::new("rvisor-net-bind-fail-no-join");
+    let blob_dir = tmp.0.join("blobs");
+    let journal_dir = tmp.0.join("journal");
+    fs::create_dir_all(&blob_dir).unwrap();
+    fs::create_dir_all(&journal_dir).unwrap();
+
+    let occupied = UdpSocket::bind("127.0.0.1:0").expect("bind occupied UDP socket");
+    let occupied_addr = occupied.local_addr().unwrap();
+
+    let cp = TcpListener::bind("127.0.0.1:0").expect("bind mock cp");
+    cp.set_nonblocking(true).unwrap();
+    let cp_addr = cp.local_addr().unwrap();
+
+    let child = ChildGuard::spawn(
+        Command::new(env!("CARGO_BIN_EXE_rvisor-worker"))
+            .arg("--control-plane")
+            .arg(cp_addr.to_string())
+            .arg("--listen")
+            .arg("127.0.0.1:0")
+            .arg("--blob-dir")
+            .arg(&blob_dir)
+            .arg("--journal-dir")
+            .arg(&journal_dir)
+            .arg("--net")
+            .arg("--net-tunnel-bind")
+            .arg(occupied_addr.to_string()),
+    );
+
+    let output = child.wait_with_output();
+    assert!(
+        !output.status.success(),
+        "worker must fail startup when tunnel_bind is occupied"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains(&format!("switch tunnel bind {occupied_addr}: ")),
+        "expected switch tunnel bind error in stderr, got: {stderr}"
+    );
+    assert_eq!(
+        cp.accept().unwrap_err().kind(),
+        ErrorKind::WouldBlock,
+        "worker must not connect or attempt join when tunnel bind fails"
+    );
+
+    drop(occupied);
 }

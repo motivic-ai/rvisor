@@ -14,8 +14,10 @@
 //!    wake any replica.
 //! 3. **Scale-from-zero + generated URL over remote-signed TLS 1.3:** A TLS 1.3 request with a
 //!    valid `rvst_...` token while 0 replicas are running is held in `ScaleFromZeroCoordinator`,
-//!    calls `POST /v1/internal/ingress/wakeup`, reconciles the newly registered replica into
-//!    `ServicePool`, forwards the request, and returns `200 OK` with the replica's response body.
+//!    posts non-blocking `POST /v1/internal/ingress/wakeup` (`"wait": false`), watches
+//!    `GET /v1/internal/ingress/version` until the newly registered replica raises the directory
+//!    version, reconciles it into `ServicePool`, forwards the request, and returns `200 OK` with
+//!    the replica's response body.
 //! 4. **Verified custom domain over remote-signed TLS 1.3 (multi-cert SNI):** A TLS 1.3 request
 //!    with SNI equal to the DNS-TXT-verified custom domain receives the custom domain's leaf cert
 //!    signed remotely via `rvisor-infra-api` using the scoped `rvrt_...` token and returns `200 OK`.
@@ -872,6 +874,41 @@ fn live_cross_process_service_router_tls13_scale_from_zero_and_multi_cert_sni() 
             &warm_gen,
         );
         assert_eq!(w.status, 201, "register live replica route: {}", w.body);
+
+        // Keep the custom domain route for the same service in sync with the woken replica;
+        // the router reconciles its single pool from whichever host is looked up.
+        let warm_custom = format!(
+            r#"{{
+                "tenant_id": {TENANT_ID},
+                "hostname": "{CUSTOM_HOST}",
+                "exposure_mode": "dedicated_url",
+                "cert_id": 101,
+                "target": {{
+                    "kind": "replica_pool",
+                    "service_id": "{SERVICE_ID}",
+                    "tenant_id": {TENANT_ID},
+                    "network_id": {TENANT_ID},
+                    "balancing_policy": "least_in_flight",
+                    "scale_from_zero": true,
+                    "drain_timeout_ms": 5000,
+                    "replicas": [
+                        {{ "job_id": "0:42", "endpoint": "{replica_addr}", "state": "ready" }}
+                    ]
+                }}
+            }}"#
+        );
+        let wc = api_http(
+            api_addr,
+            "POST",
+            "/v1/ingress/routes",
+            &[("Authorization", scaler_admin_auth.as_str())],
+            &warm_custom,
+        );
+        assert_eq!(
+            wc.status, 201,
+            "register live replica on custom route: {}",
+            wc.body
+        );
     });
 
     let (wake_resp, peer_der_after_wake) = tls13_http_get(

@@ -116,7 +116,8 @@ no step ever waits on another client.
     (including in `claimed_items` on ambiguous gets).
 - **`queue_revisions`** (comparable): two queues `fnq:<name>@1` and
   `fnq:<name>@2`; producers put to `@1` then switch to `@2`, while consumers
-  drain both.
+  drain both. A consumer stays on one queue until a read there comes back
+  empty, then moves to the other.
   - Invariants: `queue_mpmc` invariants hold per queue, and no item put to one
     queue is ever delivered (or claimed) from the other.
 - **`counter_contend`** (rvisor-only): concurrent increments + final read.
@@ -143,16 +144,26 @@ no step ever waits on another client.
     not checked for `ring_dropped_append`.
   - Invariants: per-appender monotonic append sequences; ambiguous appends may
     appear at most at one sequence number; entries within one read are
-    consecutive; a reader's `seek_earliest` positions never go backwards; every
-    reader that finishes with an `ok` empty drain read observes the highest
-    acknowledged sequence number.
+    consecutive; a reader's `seek_earliest` positions never go backwards, and
+    no read in either cursor mode returns a sequence number below the reader's
+    highest `seek_earliest` position; every reader that finishes with an `ok`
+    empty drain read observes the highest acknowledged sequence number (in
+    `server` cursor mode, up to the ambiguous-read budget below).
   - In `client` cursor mode only: reads continue exactly where the previous
-    read ended, and the first non-empty read after `seek_earliest -> c` starts
-    at `c`. In `server` cursor mode neither is checked between reads, because a
-    leader change resets the stored cursor to the earliest retained entry
-    without a lag report, and a reader that had an ambiguous read is not
-    checked for `ring_dropped_append`, because the server may have advanced its
-    cursor past entries the client never received.
+    read ended, and the first non-empty read after `seek_earliest -> c` does
+    not skip past `c`. In `server` cursor mode neither is checked between
+    reads, because a leader change resets the stored cursor to the earliest
+    retained entry without a lag report; reads still cannot return a sequence
+    number below the reader's highest `seek_earliest` position. In `server`
+    cursor mode, ambiguous reads (including unmatched `start` records) excuse
+    `ring_dropped_append` by at most the sum of their `meta.max_items`
+    (counting from the highest of `high_seq + 1`, the reader's highest
+    `seek_earliest` position and the highest `earliest_seq` of its lag reports, or
+    the lowest acknowledged sequence when none exists, through the highest
+    acknowledged sequence,
+    never cleared by later acknowledged reads because a timed-out fetch can
+    execute late; an ambiguous read with `max_items` omitted or `0` remains
+    unboundedly exempt for older histories and unbounded reads).
   - Default `cursor_mode="client"` tracks cursors client-side across failover;
     `cursor_mode="server"` uses the server-stored cursor (`from_seq=u64::MAX`,
     not replicated across Raft failover) and counts post-failover re-deliveries
@@ -213,4 +224,132 @@ PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=crates/rvisor-infra-data/workloads:python/s
 # Check recorded history files standalone (exit 0=clean, 1=violation, 2=bad input)
 PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=crates/rvisor-infra-data/workloads \
   python3 -m data_workloads check /tmp/dw-out
+```
+
+### Incomplete runs
+
+A drain ends when `drain_idle_rounds` reads in a row come back empty. It gives
+up when `--drain-timeout` seconds (default 20; keep it above a second, since
+the empty reads that end a drain also take time) pass without progress, however
+long the whole drain takes. Progress is a queue item this drain has not been
+handed before, or a ring read that goes past the highest sequence number this
+drain has seen, so a service that hands out the same thing forever does not
+keep a drain alive. A server-cursor ring reader whose stored cursor a leader
+change has reset reads the retained entries again; those reads count as
+progress while they keep moving forward, for up to three such resets in one
+drain. Anything else is retried after a short pause. After an ambiguous queue
+claim the drain waits out the
+visibility timeout once more, and no longer than that however many claims stay
+ambiguous. A drain also stops after `drain_cap_s` (30 minutes) in any case, and
+a final read gives up after `final_read_timeout_s`. Each of these raises
+`WorkloadIncomplete`.
+
+`run` then still checks every history, prints every `RESULT` line with
+`incomplete=1` on the workloads that gave up, lists them under `incomplete` in
+`summary.json` (whose `ok` is then `false`) and on standard error. What an
+incomplete workload left behind is not told apart from what was lost: its
+`violations` count, and a later `check` of its history, may report
+`queue_dropped_item` or `ring_dropped_append` for items that were only never
+read. The exit status is `1` if a workload that completed has a violation,
+otherwise `3` if any workload is incomplete, otherwise `0`.
+
+### Across hosts
+
+`cross_host_run.py` starts one `rvisor-infra-data` node on each of three or more
+hosts over ssh, runs `data_workloads run` with the selected workloads from
+another host, kills the leader with `SIGKILL` after `--kill-after` seconds of
+load, writes the mark file and lets the run go on for `--after-kill` seconds:
+
+```sh
+python3 crates/rvisor-infra-data/workloads/cross_host_run.py \
+    --node USER@NODE1=ADDR1 --node USER@NODE2=ADDR2 --node USER@NODE3=ADDR3 \
+    --client USER@CLIENT --node-bin PATH/rvisor-infra-data --src PATH/CHECKOUT
+```
+
+What it needs:
+
+- Non-interactive ssh (`BatchMode`) from the machine it runs on to every host,
+  and Linux with `python3` on every host, the node hosts included: the script
+  starts, inspects and stops everything through a small Python helper it sends
+  over ssh.
+- `ADDR`, the IPv4 address the other hosts reach that node at.
+- The service binary, built beforehand (`cargo build --release -p rvisor-infra-data`)
+  and copied to the same path on every node host, and a checkout of this
+  repository on the client host.
+
+Ports are picked free on each node just before it starts; a node that then fails
+to bind ends the run with exit status 2.
+
+Exit status: that of `data_workloads run` (0, 1 or 3, as above) when the run
+happened as described: every node was up, the leader was killed while the
+workloads ran, and every workload has acknowledged operations before the kill
+and, in a clean run, after it. Anything else is exit status 2: a bad argument, a
+failed ssh, a node or the client not running when the leader is to be killed, a
+client that ended some other way or left no summary, the script interrupted or
+sent `SIGTERM`.
+
+On every exit the script stops what it started, by the pid and start time it
+recorded for each process, and removes the nodes' `state` directories. It leaves
+a run directory under `--work-dir` on each host: `pid`, `stdout.log`,
+`stderr.log` and, for a node that was not killed, `exit` for each node, and
+those plus `mark` and `hist/` (the histories and `summary.json`) for the client.
+It does not delete them.
+
+`tests/python_workloads.rs` runs the script in CI with an `ssh` stand-in that
+runs each command on the same machine: a clean run, a node binary that does not
+exist, and `SIGTERM` part-way. `tests/test_cross_host_run.py` covers the
+arguments and the exit status.
+
+This is the three-node leader-kill test of `tests/python_workloads.rs` with a
+real network between the members and `fdatasync` on each member's own disk. It
+is a correctness run: a handful of closed-loop Python clients does not load the
+service, so its operation counts are not throughput figures. Open-loop load,
+many client processes and the comparison with another runtime belong to the
+parity driver in `crates/rvisor-bench/parity`.
+
+#### Recorded run (evidence that the run is clean across hosts; nothing was decided from it)
+
+- **Command**, with the four destinations and three addresses filled in and the defaults otherwise
+  (four clients per workload, 120 s of load, the leader killed, 180 s more, `fdatasync`,
+  `--drain-timeout 60`):
+  ```sh
+  python3 crates/rvisor-infra-data/workloads/cross_host_run.py \
+      --node USER@NODE1=ADDR1 --node USER@NODE2=ADDR2 --node USER@NODE3=ADDR3 \
+      --client USER@CLIENT --node-bin PATH/rvisor-infra-data --src PATH/CHECKOUT --work-dir DIR
+  ```
+- **Commit:** `506a502e`, a commit of pull request #1602's branch on `58867ebd` of `main` (the
+  pull request is squashed when it merges, so the id is found through the pull request). The
+  script and the checkout on the client host were at that commit. The node binary was a
+  `--release` build made at `61f5f3e9`, an earlier commit of the same branch, with
+  `rustc 1.100.0 (0ef1bc386 2026-11-09)`, one checksum on the three node hosts; nothing the
+  binary is built from differs between the two commits (they differ in this directory and in
+  `tests/python_workloads.rs`). Later commits of the pull request change this file and
+  `tests/test_cross_host_run.py` only.
+- **Machines:** the script ran on an arm64 macOS laptop (Python 3.14). The four hosts are x86-64
+  virtual machines in one cloud region, Ubuntu 24.04.5, Python 3.12.3, reaching each other over
+  an overlay network. Nodes: 96 vCPU `Intel(R) Xeon(R) 6975P-C` with 743 GiB, and two with
+  64 vCPU `Intel(R) Xeon(R) Platinum 8488C` and about 248 GiB. Client: 192 vCPU
+  `Intel(R) Xeon(R) 6975P-C` with 371 GiB. All four are shared with other builds and tests
+  (1-minute load averages of 4 to 9 on the node hosts when the run started).
+- **Result:** exit status 0. All six workloads ran for about 304 s with no violation and none
+  incomplete; the leader was killed 124 s after the workloads started and another node led
+  afterwards. The 19 or 20 rejected and 2 to 4 ambiguous operations per workload are the ones in
+  flight around the kill. `ring_redelivered` is the server-cursor reader being handed retained
+  entries again after the leader change (#1440). Earlier runs of the same shape with earlier
+  forms of the script were also clean; they are not recorded here.
+- **Not shown by it:** throughput (see above), behaviour under a partition or a slow disk, more
+  than one fault, arm64 hosts.
+
+```text
+15:25:24 3 nodes started; leader is node 1
+15:25:25 workloads started on the client host; 120s until the leader is killed
+15:27:29 killed the leader, node 1, and wrote the mark
+RESULT workload=dict_rw consistency=linearizable durability=raft runtime=rvisor rvisor_consistency=regional ok=78649 rejected=20 ambiguous=4 violations=0 incomplete=0 ok_before_mark=35255 ok_after_mark=43394 duration_s=303.6744
+RESULT workload=queue_mpmc consistency=linearizable durability=raft runtime=rvisor rvisor_consistency=regional ok=39248 rejected=20 ambiguous=4 violations=0 incomplete=0 ok_before_mark=17450 ok_after_mark=21798 duration_s=304.0787 order_inversions=0
+RESULT workload=queue_revisions consistency=linearizable durability=raft runtime=rvisor rvisor_consistency=regional ok=39258 rejected=20 ambiguous=4 violations=0 incomplete=0 ok_before_mark=17447 ok_after_mark=21811 duration_s=304.4461 order_inversions=0
+RESULT workload=counter_contend consistency=linearizable durability=raft runtime=rvisor rvisor_consistency=regional ok=39232 rejected=20 ambiguous=4 violations=0 incomplete=0 ok_before_mark=17454 ok_after_mark=21778 duration_s=303.6662
+RESULT workload=lock_fencing consistency=linearizable durability=raft runtime=rvisor rvisor_consistency=regional ok=19282 rejected=19 ambiguous=2 violations=0 incomplete=0 ok_before_mark=7946 ok_after_mark=11336 duration_s=303.9632 stale_writes_refused=786 lock_takeovers=1208
+RESULT workload=ring_fanout consistency=linearizable durability=raft runtime=rvisor rvisor_consistency=regional ok=200104 rejected=20 ambiguous=4 violations=0 incomplete=0 ok_before_mark=85486 ok_after_mark=114618 duration_s=303.6722 ring_redelivered=17386 lag_events=0
+histories and summary.json: <work-dir>/data-workloads-run-351ab357/client/hist on the client host
+15:30:41 workloads finished with exit status 0; leader is now node 2
 ```

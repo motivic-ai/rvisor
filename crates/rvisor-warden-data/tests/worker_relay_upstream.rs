@@ -469,6 +469,7 @@ fn encode_ring_fetch(object_id: u64, reader_id: &str, from_seq: u64, max_items: 
 fn encode_queue_put(object_id: u64, items: &[&[u8]]) -> Vec<u8> {
     let mut w = BinWriter::new();
     w.write_u64(object_id);
+    w.write_u64(0); // max_wait_ms
     w.write_u32(items.len() as u32);
     for item in items {
         w.write_bytes(item);
@@ -862,6 +863,35 @@ fn worker_relay_hybrid_local_shm_and_upstream_mtls_raft() {
         guardian_a.held_leases().len(),
         1,
         "LeaseGuardian must track lock acquired over WorkerRelayDataFile upstream path"
+    );
+
+    // Waiting LockAcquire that expires while held MUST forward status 7 (LockContended) unchanged
+    // through WorkerRelayDataFile -> WorkerDataDaemon -> SocketDataUpstreamRelay -> Raft without
+    // retrying or modifying LeaseGuardian's tracked lease for holder-a.
+    let (st_wait, wait_body) = sbx_a.call(
+        fd_a,
+        Opcode::LockAcquire,
+        0,
+        310,
+        &encode_lock_acquire(
+            lock_a.object_id,
+            "holder-waiter",
+            LockMode::Exclusive,
+            10_000,
+            25,
+        ),
+    );
+    assert_eq!(
+        st_wait,
+        StatusCode::LockContended,
+        "expected LockContended (7) forwarded unchanged on wait expiry"
+    );
+    let wait_cur_tok = u64::from_le_bytes(wait_body[0..8].try_into().unwrap());
+    assert_eq!(wait_cur_tok, token);
+    assert_eq!(
+        guardian_a.held_leases().len(),
+        1,
+        "LeaseGuardian must not record or drop leases on wait-expired LockContended"
     );
 
     let (st, body) = sbx_a.call(

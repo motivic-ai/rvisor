@@ -16,6 +16,9 @@ pub const WARDEN_CONTROL_SOCKET_NAME: &str = "warden.sock";
 /// Canonical filename for the atomic exit journal inside a job directory.
 pub const WARDEN_EXIT_JOURNAL_NAME: &str = "exit.journal";
 
+/// Canonical filename for the exported root image id inside a job directory.
+pub const WARDEN_ROOT_EXPORT_NAME: &str = "root-export.id";
+
 /// Canonical subdirectory name for job staging files inside a job directory.
 pub const WARDEN_STAGING_DIR_NAME: &str = "staging";
 
@@ -84,6 +87,12 @@ impl WardenJobDir {
     /// Path to the per-job atomic exit journal (`<job_dir>/exit.journal`).
     pub fn exit_journal_path(&self) -> PathBuf {
         self.job_dir.join(WARDEN_EXIT_JOURNAL_NAME)
+    }
+
+    /// Path to the exported root image id (`<job_dir>/root-export.id`), present only when a
+    /// spec with `export_root` ran to exit status 0.
+    pub fn root_export_path(&self) -> PathBuf {
+        self.job_dir.join(WARDEN_ROOT_EXPORT_NAME)
     }
 
     /// Path to the per-job staging directory (`<job_dir>/staging`).

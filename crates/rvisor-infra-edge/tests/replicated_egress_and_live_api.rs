@@ -25,8 +25,8 @@ use std::io::{Read, Write};
 use std::net::{Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -1088,7 +1088,13 @@ struct LiveApiSwitchAliasDirectory {
 }
 
 impl AliasDirectory for LiveApiSwitchAliasDirectory {
-    fn resolve_alias(&self, tenant_id: TenantId, network_id: u64, alias: &str) -> Option<JobId> {
+    fn resolve_alias(
+        &self,
+        tenant_id: TenantId,
+        _environment_id: u32,
+        network_id: u64,
+        alias: &str,
+    ) -> Option<JobId> {
         let (owner_tid, job_id) = self
             .api_dir
             .lookup_network_alias_with_owner(network_id, alias)
@@ -1178,10 +1184,15 @@ impl Drop for LiveMockProxyV2Backend {
 /// Real cryptographic HTTP remote-signer sidecar speaking `rvisor-infra-api`'s exact
 /// `POST /v1/internal/ingress/sign` wire contract, fetching private keys live from the
 /// running `rvisor-infra-api` process via `HttpCertFetchClient` and signing with `ring`.
+const MAX_SIDECAR_HTTP_HEADER_BYTES: usize = 64 * 1024;
+const MAX_SIDECAR_HTTP_BODY_BYTES: usize = 1024 * 1024;
+
 struct LiveCryptoSignSidecar {
     addr: SocketAddr,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
+    conn_threads: Arc<Mutex<Vec<JoinHandle<()>>>>,
+    active_streams: Arc<Mutex<HashMap<u64, TcpStream>>>,
 }
 
 impl LiveCryptoSignSidecar {
@@ -1194,17 +1205,44 @@ impl LiveCryptoSignSidecar {
         let stop_bg = Arc::clone(&stop);
         let rng = Arc::new(SystemRandom::new());
         let expected_auth = Arc::new(format!("Bearer {signer_token}"));
+        let conn_threads: Arc<Mutex<Vec<JoinHandle<()>>>> = Arc::new(Mutex::new(Vec::new()));
+        let conn_threads_bg = Arc::clone(&conn_threads);
+        let active_streams: Arc<Mutex<HashMap<u64, TcpStream>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let active_streams_bg = Arc::clone(&active_streams);
+        let next_conn_id = Arc::new(AtomicU64::new(1));
 
         let thread = thread::spawn(move || {
             while !stop_bg.load(Ordering::Acquire) {
                 match listener.accept() {
                     Ok((stream, _)) => {
+                        if stop_bg.load(Ordering::Acquire) {
+                            let _ = stream.shutdown(Shutdown::Both);
+                            break;
+                        }
+                        let conn_id = next_conn_id.fetch_add(1, Ordering::Relaxed);
+                        if let Ok(clone) = stream.try_clone() {
+                            active_streams_bg.lock().unwrap().insert(conn_id, clone);
+                        }
                         let auth = Arc::clone(&expected_auth);
                         let fetcher = Arc::clone(&cert_fetcher);
                         let rng_c = Arc::clone(&rng);
-                        thread::spawn(move || {
-                            handle_crypto_sign_conn(stream, &auth, &fetcher, &rng_c);
+                        let stop_conn = Arc::clone(&stop_bg);
+                        let streams_conn = Arc::clone(&active_streams_bg);
+                        let jh = thread::spawn(move || {
+                            handle_crypto_sign_conn(
+                                stream,
+                                &auth,
+                                &fetcher,
+                                &rng_c,
+                                stop_conn.as_ref(),
+                                conn_id,
+                                &streams_conn,
+                            );
                         });
+                        let mut conns = conn_threads_bg.lock().unwrap();
+                        conns.retain(|t| !t.is_finished());
+                        conns.push(jh);
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(1));
@@ -1218,6 +1256,8 @@ impl LiveCryptoSignSidecar {
             addr,
             stop,
             thread: Some(thread),
+            conn_threads,
+            active_streams,
         }
     }
 }
@@ -1228,6 +1268,27 @@ impl Drop for LiveCryptoSignSidecar {
         if let Some(h) = self.thread.take() {
             let _ = h.join();
         }
+        let streams: Vec<TcpStream> = std::mem::take(&mut *self.active_streams.lock().unwrap())
+            .into_values()
+            .collect();
+        for stream in streams {
+            let _ = stream.shutdown(Shutdown::Both);
+        }
+        let handles: Vec<JoinHandle<()>> = std::mem::take(&mut *self.conn_threads.lock().unwrap());
+        for h in handles {
+            let _ = h.join();
+        }
+    }
+}
+
+struct RemoveSidecarStream<'a> {
+    conn_id: u64,
+    active_streams: &'a Mutex<HashMap<u64, TcpStream>>,
+}
+
+impl Drop for RemoveSidecarStream<'_> {
+    fn drop(&mut self) {
+        self.active_streams.lock().unwrap().remove(&self.conn_id);
     }
 }
 
@@ -1236,7 +1297,14 @@ fn handle_crypto_sign_conn(
     expected_auth: &str,
     cert_fetcher: &HttpCertFetchClient,
     rng: &SystemRandom,
+    stop: &AtomicBool,
+    conn_id: u64,
+    active_streams: &Mutex<HashMap<u64, TcpStream>>,
 ) {
+    let _remove_guard = RemoveSidecarStream {
+        conn_id,
+        active_streams,
+    };
     let _ = stream.set_nodelay(true);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
@@ -1244,12 +1312,34 @@ fn handle_crypto_sign_conn(
     let mut raw = Vec::with_capacity(4096);
     let mut chunk = [0u8; 4096];
     let header_end = loop {
-        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
-            break pos;
+        if stop.load(Ordering::Acquire) {
+            let _ = stream.shutdown(Shutdown::Both);
+            return;
         }
+        let prev_len = raw.len();
         match stream.read(&mut chunk) {
-            Ok(0) | Err(_) => return,
-            Ok(n) => raw.extend_from_slice(&chunk[..n]),
+            Ok(0) => return,
+            Ok(n) => {
+                raw.extend_from_slice(&chunk[..n]);
+                let search_start = prev_len.saturating_sub(3);
+                if let Some(rel) = raw[search_start..]
+                    .windows(4)
+                    .position(|w| w == b"\r\n\r\n")
+                {
+                    let pos = search_start + rel;
+                    if pos > MAX_SIDECAR_HTTP_HEADER_BYTES {
+                        let _ = stream.shutdown(Shutdown::Both);
+                        return;
+                    }
+                    break pos;
+                }
+                if raw.len() > MAX_SIDECAR_HTTP_HEADER_BYTES {
+                    let _ = stream.shutdown(Shutdown::Both);
+                    return;
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return,
         }
     };
     let head = String::from_utf8_lossy(&raw[..header_end]);
@@ -1273,11 +1363,23 @@ fn handle_crypto_sign_conn(
         }
     }
 
+    if content_len > MAX_SIDECAR_HTTP_BODY_BYTES {
+        let _ = stream.shutdown(Shutdown::Both);
+        return;
+    }
+
     let mut body = raw[header_end + 4..].to_vec();
     while body.len() < content_len {
-        match stream.read(&mut chunk) {
-            Ok(0) | Err(_) => return,
+        if stop.load(Ordering::Acquire) {
+            let _ = stream.shutdown(Shutdown::Both);
+            return;
+        }
+        let to_read = (content_len - body.len()).min(chunk.len());
+        match stream.read(&mut chunk[..to_read]) {
+            Ok(0) => return,
             Ok(n) => body.extend_from_slice(&chunk[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return,
         }
     }
     body.truncate(content_len);
@@ -1769,6 +1871,22 @@ fn live_rvisor_infra_api_to_edge_client_all_five_endpoints_and_tls13_sign() {
             imported_state: None,
         })
         .expect("register sandbox on DNS switch");
+    let (nic_target, _warden_target) = InMemoryNicPort::pair(64);
+    sw_dns
+        .register_sandbox(SandboxRegistration {
+            job_id: target_alias_job,
+            tenant_id: 10,
+            network_id: 100,
+            epoch: PlacementEpoch(1),
+            lease_deadline_ms: 100_000,
+            egress_blocks: vec![],
+            dedicated_ingress_ips: vec![],
+            egress_policy: EgressPolicy::deny_all(),
+            rate_limits: RateLimits::UNLIMITED,
+            nic: Arc::new(nic_target),
+            imported_state: None,
+        })
+        .expect("register alias target sandbox on DNS switch");
 
     let dns_ip = sw_dns.address_config().dns_ipv6;
     let query_wire = build_dns_query(0xBEEF, "db-primary.rvisor.internal", DNS_TYPE_AAAA);
@@ -1892,9 +2010,10 @@ fn live_rvisor_infra_api_to_edge_client_all_five_endpoints_and_tls13_sign() {
     .expect("start ProxyTierServer");
     let proxy_addr = proxy.local_addr();
 
-    // Background scaler thread waits 80ms (while clients are held and `rvisor-infra-api`'s
-    // `DefaultIngressWakeupHandler` is waiting on `/v1/internal/ingress/wakeup`), then
-    // registers a ready replica via `POST /v1/ingress/routes` on the live `rvisor-infra-api`!
+    // Background scaler thread waits 80ms (while clients are held after the non-blocking
+    // `/v1/internal/ingress/wakeup` post and the watcher is long-polling
+    // `/v1/internal/ingress/version`), then registers a ready replica via `POST /v1/ingress/routes`
+    // on the live `rvisor-infra-api`.
     let scaler_auth = admin_auth.clone();
     let scaler_thread = thread::spawn(move || {
         thread::sleep(Duration::from_millis(80));

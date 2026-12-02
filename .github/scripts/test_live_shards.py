@@ -80,6 +80,26 @@ class LiveShards(unittest.TestCase):
                 owner.symlink_to("native")
                 self.assertFalse(live.claim(sb))
 
+    def test_an_offer_to_a_held_worker_is_dropped_once_the_worker_is_released(self):
+        with TemporaryDirectory() as tmp:
+            root, sb, limits = Path(tmp), Mock(), []
+            def shell(*argv, timeout=None):
+                limits.append(timeout)
+                args = [a.replace('/run/rvisor-ci/assigned', str(root/"assigned")) for a in argv]
+                return Mock(wait=Mock(return_value=subprocess.run(args, capture_output=True).returncode))
+            sb.exec.side_effect = shell
+            offer = root/"shards/offer"
+            with patch.object(live, "STATE", str(root/"shards")):
+                self.assertTrue(live.publish_offer(sb, HEAD, True))
+                self.assertEqual(offer.read_text(), HEAD + "\n")
+                offer.unlink()
+                (root/"assigned").touch()
+                self.assertFalse(live.publish_offer(sb, HEAD, True))
+                self.assertFalse(offer.exists())
+                self.assertTrue(live.publish_offer(sb, HEAD))  # a reattached job was released before the restart
+                self.assertTrue(offer.exists())
+            self.assertEqual(limits, [30, 30, 30])
+
     def test_coordinator_result_is_data_and_an_expired_seed_requests_native_execution(self):
         hostile_output = '$(touch /tmp/example)\n::error::marker'
         sb, send = Mock(), Mock()

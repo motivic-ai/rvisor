@@ -19,12 +19,13 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use rvisor_blob::{
-    BlobClass, BlobError, BlobId, BlobMeta, BlobStore, ColdBootSpec, IndexEnvelope, LocalDirStore,
+    BlobClass, BlobError, BlobId, BlobMeta, BlobStore, ColdBootOptions, ColdBootSpec,
+    IndexEnvelope, LocalDirStore,
 };
 use rvisor_image::{ImageConfig, ImageReader, IngestOptions, InodeKind, ingest_dir};
 use rvisor_kernel_sys::TaskExit;
 use rvisor_protocol::{
-    Attempt, ExitReason, FrameHeader, JobId, PlacementEpoch, WardenControlMessage,
+    Attempt, ExitReason, FrameHeader, HostArch, JobId, PlacementEpoch, WardenControlMessage,
     WardenStartColdBoot,
 };
 use rvisor_warden::DIRECT_WARDEN_FAILURE_EXIT_CODE;
@@ -36,6 +37,7 @@ use rvisor_warden::image::{resolve_direct_elf, resolve_image_boot};
 use rvisor_warden::rootfs::LayeredBlobStore;
 use rvisor_warden::runtime::{PlatformBackend, RunningSandbox};
 use rvisor_warden_control::{ExitJournal, WardenJobDir};
+use rvisor_warden_snapshot::{CaptureOptions, RVIM_FS_KIND, SnapshotParts};
 
 const GUEST_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -154,12 +156,26 @@ fn build_base_image_with_config(
     tmp: &TempDir,
     config: ImageConfig,
 ) -> (Arc<dyn BlobStore>, BlobId, PathBuf) {
+    build_base_image_with(tmp, config, true)
+}
+
+fn build_base_image_with(
+    tmp: &TempDir,
+    config: ImageConfig,
+    with_tmp: bool,
+) -> (Arc<dyn BlobStore>, BlobId, PathBuf) {
     let elf_path = build_fixture(&tmp.0, "root_export");
     let elf = fs::read(&elf_path).expect("read compiled fixture");
 
     let root = tmp.0.join("rootfs");
     for dir in ["bin", "etc", "data", "work"] {
         fs::create_dir_all(root.join(dir)).expect("create rootfs dir");
+    }
+    if with_tmp {
+        fs::create_dir(root.join("tmp")).expect("create tmp");
+        fs::set_permissions(root.join("tmp"), fs::Permissions::from_mode(0o1777))
+            .expect("chmod tmp");
+        fs::write(root.join("tmp/base.txt"), b"from the base\n").expect("write tmp/base.txt");
     }
     let probe_path = root.join("bin/probe");
     fs::write(&probe_path, &elf).expect("write probe");
@@ -391,6 +407,171 @@ fn root_export_direct_image_untouched_root_exports_base_image_id() {
     assert_eq!(exported_id, base_id);
 }
 
+fn run_probe(image: &BlobId, blob_dir: &Path, export: Option<&Path>, probe: &[&str]) -> Output {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_rvisor-warden"));
+    cmd.arg("--image")
+        .arg(format_blob_id_hex(image))
+        .arg("--blob-dir")
+        .arg(blob_dir);
+    if let Some(path) = export {
+        cmd.arg("--export-root").arg(path);
+    }
+    cmd.args(["--", "/bin/probe"]).args(probe);
+    ChildGuard::spawn(&mut cmd).wait_output(GUEST_TIMEOUT)
+}
+
+#[test]
+fn root_export_keeps_tmp_on_the_root() {
+    let tmp = TempDir::new("tmp-on-root");
+    let (store, base_id, blob_dir) = build_base_image(&tmp);
+    let export_file = tmp.0.join("exported.id");
+    let stderr = |out: &Output| String::from_utf8_lossy(&out.stderr).into_owned();
+
+    let out = run_probe(
+        &base_id,
+        &blob_dir,
+        Some(&export_file),
+        &["verify", "/tmp/base.txt", "from the base\n"],
+    );
+    assert!(out.status.success(), "base /tmp hidden: {}", stderr(&out));
+
+    let out = run_probe(
+        &base_id,
+        &blob_dir,
+        Some(&export_file),
+        &["write", "/tmp/step1.txt", "one\n"],
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    let step1_id = read_exported_id(&export_file);
+    let reader = ImageReader::load(store.as_ref(), &step1_id).expect("load exported image");
+    for (path, want) in [
+        ("/tmp/step1.txt", &b"one\n"[..]),
+        ("/tmp/base.txt", b"from the base\n"),
+    ] {
+        let ino = reader
+            .resolve_path(path)
+            .expect("resolve")
+            .unwrap_or_else(|| panic!("{path} missing from the export"));
+        assert_eq!(reader.read_file(store.as_ref(), ino).expect("read"), want);
+    }
+    let tmp_ino = reader.resolve_path("/tmp").expect("resolve").expect("/tmp");
+    assert_eq!(
+        reader.getattr(tmp_ino).expect("getattr").mode & 0o7777,
+        0o1777
+    );
+
+    let out = run_probe(
+        &step1_id,
+        &blob_dir,
+        Some(&export_file),
+        &["verify", "/tmp/step1.txt", "one\n"],
+    );
+    assert!(out.status.success(), "next step: {}", stderr(&out));
+    assert_eq!(read_exported_id(&export_file), step1_id);
+
+    let out = run_probe(
+        &step1_id,
+        &blob_dir,
+        None,
+        &["verify", "/tmp/step1.txt", "one\n"],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "without --export-root /tmp is a fresh tmpfs: {}",
+        stderr(&out)
+    );
+}
+
+#[test]
+fn root_export_does_not_create_tmp() {
+    let tmp = TempDir::new("no-tmp");
+    let (store, base_id, blob_dir) = build_base_image_with(&tmp, ImageConfig::default(), false);
+    let export_file = tmp.0.join("exported.id");
+    let exported = |probe: &[&str]| {
+        let out = run_probe(&base_id, &blob_dir, Some(&export_file), probe);
+        assert!(
+            out.status.success(),
+            "{probe:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        ImageReader::load(store.as_ref(), &read_exported_id(&export_file)).expect("load export")
+    };
+
+    let reader = exported(&["write", "/out.txt", "x"]);
+    assert!(reader.resolve_path("/out.txt").expect("resolve").is_some());
+    assert_eq!(
+        reader.resolve_path("/tmp").expect("resolve"),
+        None,
+        "the warden must not add /tmp to an exported root"
+    );
+
+    let reader = exported(&["mkdir", "/tmp"]);
+    let ino = reader
+        .resolve_path("/tmp")
+        .expect("resolve")
+        .expect("a /tmp the guest made is exported");
+    assert_eq!(
+        reader.getattr(ino).expect("getattr").kind,
+        InodeKind::Directory
+    );
+}
+
+#[test]
+fn snapshot_of_an_exporting_sandbox_keeps_a_guest_made_tmp() {
+    let tmp = TempDir::new("snapshot-tmp");
+    let (store, base_id, _blob_dir) = build_base_image_with(&tmp, ImageConfig::default(), false);
+    let boot = resolve_image_boot(
+        &store,
+        &base_id,
+        vec!["/bin/probe".into(), "mkdir-wait".into(), "/tmp".into()],
+        &[],
+    )
+    .expect("resolve image boot");
+    let fs = SandboxFsConfig {
+        export_root_at_exit: true,
+        ..SandboxFsConfig::default()
+    };
+    let mut sandbox =
+        RunningSandbox::launch_with_fs(PlatformBackend::Auto, boot, fs).expect("launch sandbox");
+
+    let arch = if cfg!(target_arch = "aarch64") {
+        HostArch::Arm64
+    } else {
+        HostArch::X86_64
+    };
+    let deadline = Instant::now() + GUEST_TIMEOUT;
+    loop {
+        let mut opts = CaptureOptions::durable_full(JobId::new(0, 1), arch);
+        opts.parts = SnapshotParts::FS_AND_MEMORY;
+        let snap = sandbox
+            .live_snapshotter()
+            .snapshot_live(&store, opts)
+            .expect("live snapshot");
+        let root = snap
+            .manifest
+            .fs_roots
+            .iter()
+            .find(|r| r.fs_kind == RVIM_FS_KIND)
+            .expect("image root in the manifest");
+        let reader = ImageReader::load(store.as_ref(), &root.root_blob).expect("load root");
+        if reader.resolve_path("/tmp").expect("resolve").is_some() {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the guest's /tmp never appeared in a snapshot's root"
+        );
+        thread::sleep(Duration::from_millis(50));
+    }
+
+    sandbox.send_sigkill().expect("kill guest");
+    sandbox
+        .recv_completion_timeout(GUEST_TIMEOUT)
+        .expect("sandbox timed out");
+    sandbox.finish_after_completion();
+}
+
 fn connect_with_retry(sock: &Path, timeout: Duration) -> UnixStream {
     let deadline = Instant::now() + timeout;
     loop {
@@ -426,14 +607,19 @@ fn root_export_control_socket_writes_before_exit_journal_and_exited() {
     let job_dir_path = tmp.0.join("job");
     fs::create_dir_all(&job_dir_path).expect("create job dir");
     let layout = WardenJobDir::new(&job_dir_path);
-    let export_file = job_dir_path.join("exported-root.id");
+    let export_file = layout.root_export_path();
     fs::write(&export_file, "stale\n").expect("seed stale file");
 
     let spec = ColdBootSpec {
         image: base_id,
-        argv: vec!["/bin/probe".into(), "mutate".into()],
+        argv: vec!["./relprobe".into(), "mutate".into()],
         env: vec![],
         tty: false,
+        options: ColdBootOptions {
+            cwd: Some("/work".into()),
+            export_root: true,
+            ..Default::default()
+        },
     };
     let (spec_id, _) = store.put_cold_boot_spec(&spec).expect("put cold boot spec");
 
@@ -442,9 +628,7 @@ fn root_export_control_socket_writes_before_exit_journal_and_exited() {
             .arg("--job-dir")
             .arg(&job_dir_path)
             .arg("--blob-dir")
-            .arg(&blob_dir)
-            .arg("--export-root")
-            .arg(&export_file),
+            .arg(&blob_dir),
     );
 
     let mut conn = connect_with_retry(&layout.control_socket_path(), Duration::from_secs(10));
@@ -828,7 +1012,7 @@ fn root_export_direct_exit_status_codes() {
             .arg(&blob_dir)
             .arg("--export-root")
             .arg(&bad_export)
-            .args(["--", "/bin/probe", "noop"]),
+            .args(["--", "/bin/probe", "exit", "7"]),
     )
     .wait_output(GUEST_TIMEOUT);
     assert_eq!(
@@ -1083,6 +1267,10 @@ fn root_export_control_socket_export_blob_dir_isolates_writes() {
         argv: vec!["/bin/probe".into(), "mutate".into()],
         env: vec![],
         tty: false,
+        options: ColdBootOptions {
+            export_root: true,
+            ..Default::default()
+        },
     };
     let (spec_id, _) = base_store
         .put_cold_boot_spec(&spec)
@@ -1145,4 +1333,261 @@ fn root_export_control_socket_export_blob_dir_isolates_writes() {
         out.status,
         String::from_utf8_lossy(&out.stderr)
     );
+}
+
+fn start_cold_boot(conn: &mut UnixStream, spec_blob: BlobId) {
+    let start = WardenControlMessage::StartColdBoot(WardenStartColdBoot {
+        job_id: JobId::new(1, 9),
+        worker_id: 1,
+        attempt: Attempt(1),
+        epoch: PlacementEpoch(1),
+        spec_blob,
+        lease_deadline_ms: 30_000,
+    });
+    conn.write_all(&start.encode_frame(1).expect("encode StartColdBoot"))
+        .expect("send StartColdBoot");
+}
+
+#[test]
+fn root_export_control_socket_follows_the_spec() {
+    let tmp = TempDir::new("control-spec");
+    let (store, base_id, blob_dir) = build_base_image(&tmp);
+    let spec = |export_root: bool| {
+        let spec = ColdBootSpec {
+            image: base_id,
+            argv: vec!["/bin/probe".into(), "mutate".into()],
+            env: vec![],
+            tty: false,
+            options: ColdBootOptions {
+                export_root,
+                ..Default::default()
+            },
+        };
+        store.put_cold_boot_spec(&spec).expect("put spec").0
+    };
+
+    // A spec that does not ask for an export leaves no file, whatever the warden was given.
+    let job_dir_path = tmp.0.join("job");
+    let layout = WardenJobDir::new(&job_dir_path);
+    let guard = ChildGuard::spawn(
+        Command::new(env!("CARGO_BIN_EXE_rvisor-warden"))
+            .arg("--job-dir")
+            .arg(&job_dir_path)
+            .arg("--blob-dir")
+            .arg(&blob_dir),
+    );
+    let mut conn = connect_with_retry(&layout.control_socket_path(), Duration::from_secs(10));
+    start_cold_boot(&mut conn, spec(false));
+    assert!(matches!(
+        read_warden_frame(&mut conn),
+        WardenControlMessage::Ready
+    ));
+    match read_warden_frame(&mut conn) {
+        WardenControlMessage::Exited(rec) => assert_eq!(rec.exit_code, 0),
+        other => panic!("expected Exited, got {other:?}"),
+    }
+    assert!(!layout.root_export_path().exists());
+    drop(conn);
+    assert!(guard.wait_output(GUEST_TIMEOUT).status.success());
+
+    // A spec that asks for one is refused by a warden that has nowhere to write it.
+    let sock = tmp.0.join("bare.sock");
+    let _guard = ChildGuard::spawn(
+        Command::new(env!("CARGO_BIN_EXE_rvisor-warden"))
+            .arg("--control-socket")
+            .arg(&sock)
+            .arg("--exit-journal")
+            .arg(tmp.0.join("bare.journal"))
+            .arg("--blob-dir")
+            .arg(&blob_dir),
+    );
+    let mut conn = connect_with_retry(&sock, Duration::from_secs(10));
+    start_cold_boot(&mut conn, spec(true));
+    match read_warden_frame(&mut conn) {
+        WardenControlMessage::Error { message, .. } => {
+            assert!(message.contains("--job-dir"), "{message}")
+        }
+        other => panic!("expected Error, got {other:?}"),
+    }
+
+    // Explicit `--export-root <file>` with `export_root: false` writes no file and gives the
+    // guest a fresh `tmpfs` at `/tmp` (hiding the base image's `/tmp/base.txt`).
+    let explicit_file = tmp.0.join("explicit.id");
+    fs::write(&explicit_file, "stale\n").expect("seed stale explicit file");
+    let explicit_sock = tmp.0.join("explicit.sock");
+    let explicit_journal = tmp.0.join("explicit.journal");
+    let check_tmp_spec = store
+        .put_cold_boot_spec(&ColdBootSpec {
+            image: base_id,
+            argv: vec![
+                "/bin/probe".into(),
+                "verify".into(),
+                "/tmp/base.txt".into(),
+                "from the base\n".into(),
+            ],
+            env: vec![],
+            tty: false,
+            options: ColdBootOptions::default(),
+        })
+        .expect("put check-tmp spec")
+        .0;
+    let guard = ChildGuard::spawn(
+        Command::new(env!("CARGO_BIN_EXE_rvisor-warden"))
+            .arg("--control-socket")
+            .arg(&explicit_sock)
+            .arg("--exit-journal")
+            .arg(&explicit_journal)
+            .arg("--blob-dir")
+            .arg(&blob_dir)
+            .arg("--export-root")
+            .arg(&explicit_file),
+    );
+    let mut conn = connect_with_retry(&explicit_sock, Duration::from_secs(10));
+    assert!(
+        !explicit_file.exists(),
+        "stale explicit export file should be removed at startup"
+    );
+    start_cold_boot(&mut conn, check_tmp_spec);
+    assert!(matches!(
+        read_warden_frame(&mut conn),
+        WardenControlMessage::Ready
+    ));
+    match read_warden_frame(&mut conn) {
+        WardenControlMessage::Exited(rec) => assert_eq!(
+            rec.exit_code, 2,
+            "base /tmp/base.txt must be hidden by fresh tmpfs when export_root is false"
+        ),
+        other => panic!("expected Exited, got {other:?}"),
+    }
+    assert!(!explicit_file.exists());
+    drop(conn);
+    assert!(guard.wait_output(GUEST_TIMEOUT).status.success());
+
+    // Explicit `--export-root <file>` with `export_root: false` and exit 0 also writes no file.
+    let explicit_sock2 = tmp.0.join("explicit2.sock");
+    let explicit_journal2 = tmp.0.join("explicit2.journal");
+    let guard = ChildGuard::spawn(
+        Command::new(env!("CARGO_BIN_EXE_rvisor-warden"))
+            .arg("--control-socket")
+            .arg(&explicit_sock2)
+            .arg("--exit-journal")
+            .arg(&explicit_journal2)
+            .arg("--blob-dir")
+            .arg(&blob_dir)
+            .arg("--export-root")
+            .arg(&explicit_file),
+    );
+    let mut conn = connect_with_retry(&explicit_sock2, Duration::from_secs(10));
+    start_cold_boot(&mut conn, spec(false));
+    assert!(matches!(
+        read_warden_frame(&mut conn),
+        WardenControlMessage::Ready
+    ));
+    match read_warden_frame(&mut conn) {
+        WardenControlMessage::Exited(rec) => assert_eq!(rec.exit_code, 0),
+        other => panic!("expected Exited, got {other:?}"),
+    }
+    assert!(!explicit_file.exists());
+    drop(conn);
+    assert!(guard.wait_output(GUEST_TIMEOUT).status.success());
+
+    // Explicit `--export-root` whose parent directory does not exist fails at startup without
+    // creating the missing directory (matching direct `--image` mode).
+    let missing_parent = tmp.0.join("missing-export-parent");
+    let bad_export = missing_parent.join("out.id");
+    let bad_out = ChildGuard::spawn(
+        Command::new(env!("CARGO_BIN_EXE_rvisor-warden"))
+            .arg("--control-socket")
+            .arg(tmp.0.join("bad-parent.sock"))
+            .arg("--exit-journal")
+            .arg(tmp.0.join("bad-parent.journal"))
+            .arg("--blob-dir")
+            .arg(&blob_dir)
+            .arg("--export-root")
+            .arg(&bad_export),
+    )
+    .wait_output(GUEST_TIMEOUT);
+    assert!(
+        !bad_out.status.success(),
+        "explicit --export-root with missing parent must fail"
+    );
+    assert!(
+        String::from_utf8_lossy(&bad_out.stderr).contains("does not exist"),
+        "stderr={}",
+        String::from_utf8_lossy(&bad_out.stderr)
+    );
+    assert!(!missing_parent.exists());
+}
+
+#[test]
+fn control_socket_applies_spec_cwd_and_refuses_missing_cwd() {
+    let tmp = TempDir::new("control-cwd");
+    let (store, base_id, blob_dir) = build_base_image(&tmp);
+
+    let bad_cwd_spec = store
+        .put_cold_boot_spec(&ColdBootSpec {
+            image: base_id,
+            argv: vec![
+                "/bin/probe".into(),
+                "check-cwd".into(),
+                "/no-such-dir".into(),
+            ],
+            env: vec![],
+            tty: false,
+            options: ColdBootOptions {
+                cwd: Some("/no-such-dir".into()),
+                ..Default::default()
+            },
+        })
+        .expect("put bad cwd spec")
+        .0;
+    let good_cwd_spec = store
+        .put_cold_boot_spec(&ColdBootSpec {
+            image: base_id,
+            argv: vec!["./relprobe".into(), "check-cwd".into(), "/work".into()],
+            env: vec![],
+            tty: false,
+            options: ColdBootOptions {
+                cwd: Some("/work".into()),
+                ..Default::default()
+            },
+        })
+        .expect("put good cwd spec")
+        .0;
+
+    let job_dir_path = tmp.0.join("job");
+    let layout = WardenJobDir::new(&job_dir_path);
+    let guard = ChildGuard::spawn(
+        Command::new(env!("CARGO_BIN_EXE_rvisor-warden"))
+            .arg("--job-dir")
+            .arg(&job_dir_path)
+            .arg("--blob-dir")
+            .arg(&blob_dir),
+    );
+    let mut conn = connect_with_retry(&layout.control_socket_path(), Duration::from_secs(10));
+
+    // A spec whose `cwd` does not exist is refused at start and leaves the warden Idle.
+    start_cold_boot(&mut conn, bad_cwd_spec);
+    match read_warden_frame(&mut conn) {
+        WardenControlMessage::Error { message, .. } => {
+            assert!(message.contains("chdir /no-such-dir"), "{message}");
+        }
+        other => panic!("expected Error for missing cwd, got {other:?}"),
+    }
+
+    // Reusing the same Idle warden with a valid `cwd` runs the guest with `getcwd == "/work"`.
+    start_cold_boot(&mut conn, good_cwd_spec);
+    assert!(matches!(
+        read_warden_frame(&mut conn),
+        WardenControlMessage::Ready
+    ));
+    match read_warden_frame(&mut conn) {
+        WardenControlMessage::Exited(rec) => {
+            assert_eq!(rec.reason, ExitReason::Exited);
+            assert_eq!(rec.exit_code, 0, "guest check-cwd /work failed");
+        }
+        other => panic!("expected Exited, got {other:?}"),
+    }
+    drop(conn);
+    assert!(guard.wait_output(GUEST_TIMEOUT).status.success());
 }

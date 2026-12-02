@@ -1,4 +1,4 @@
-# `RVDT` v1 Binary Wire Protocol Specification
+# `RVDT` v2 Binary Wire Protocol Specification
 
 Shared contract between `rvisor-infra-data` (Rust server/client), `rvisor-worker-data` / `rvisor-warden-data`, and `python/src/rvisor/` (pure-Python stdlib binary client). Zero JSON.
 
@@ -7,7 +7,7 @@ Shared contract between `rvisor-infra-data` (Rust server/client), `rvisor-worker
 | Offset | Size | Type | Field | Description |
 |---:|---:|---|---|---|
 | 0 | 4 | `[u8; 4]` | `magic` | `*b"RVDT"` |
-| 4 | 2 | `u16` | `version` | `1` (`MIN_DATA_PROTO_VERSION = 1`, `DATA_PROTO_VERSION = 1`) |
+| 4 | 2 | `u16` | `version` | `2` (`MIN_DATA_PROTO_VERSION = 2`, `DATA_PROTO_VERSION = 2`) |
 | 6 | 2 | `u16` | `flags` | Bitflags (unknown bits rejected with `InvalidFrame`) |
 | 8 | 2 | `u16` | `opcode` | Operation code |
 | 10 | 2 | `u16` | `status` | `0` on requests; `StatusCode` on responses (`0 = Ok`) |
@@ -26,12 +26,13 @@ Shared contract between `rvisor-infra-data` (Rust server/client), `rvisor-worker
 - `bytes`: `len: u32` + `[u8; len]`
 - `str`: `len: u32` + UTF-8 `[u8; len]`
 - `opt_bytes`: `tag: u8` (`0` = None, `1` = Some followed by `bytes`)
+- `opt_str`: `tag: u8` (`0` = None, `1` = Some followed by `str`)
 - `opt_i64`: `tag: u8` (`0` = None, `1` = Some followed by `i64`)
 - `opt_u64`: `tag: u8` (`0` = None, `1` = Some followed by `u64`)
 
 ## 3. Status Codes (`u16`)
 
-The outcome column says what a response with that status means for a mutating request: the request was **applied**, **not applied**, or its outcome is **unknown** (it may have been applied, now or after the server restarts). A read changes nothing whatever its status.
+The outcome column says what a response with that status means for a mutating request: the request was **applied**, **not applied**, or its outcome is **unknown** (it may have been applied, now or after the server restarts). `Timeout` is the only status whose outcome is unknown. A read changes nothing whatever its status.
 
 | code | status | payload | outcome | what a client may do |
 |---:|---|---|---|---|
@@ -42,7 +43,7 @@ The outcome column says what a response with that status means for a mutating re
 | `4` | `KindMismatch` | `msg: str` | not applied | |
 | `5` | `AlreadyExists` | `msg: str` | not applied | |
 | `6` | `RingLagged` | `requested_seq: u64, earliest_seq: u64, tail_seq: u64, msg: str` | not applied (a read) | seek forward and fetch again |
-| `7` | `LockContended` | `current_token: u64, expires_at_ms: u64, msg: str` | not applied | acquire again later |
+| `7` | `LockContended` | `current_token: u64, expires_at_ms: u64, msg: str` | not applied | acquire again later; also the answer when `wait_ms` ran out |
 | `8` | `LockExpired` | `expired_at_ms: u64, last_token: u64, msg: str` | not applied | |
 | `9` | `LockTaken` | `current_token: u64, current_holder: str, msg: str` | not applied | |
 | `10` | `LockNotHeld` | `msg: str` | not applied | |
@@ -60,7 +61,7 @@ The outcome column says what a response with that status means for a mutating re
 
 A connection that fails after a request was sent and before its response arrived is **unknown**, like `Timeout`. The Rust client says which errors are unknown with `DataError::outcome_unknown()`.
 
-`Timeout` is unknown in every case so that one rule is enough, although some of its causes are definite: a `LockAcquire` whose `wait_ms` ran out granted nothing, and a server that timed out reading a request never ran it. The unknown causes:
+`Timeout` is unknown in every case so that one rule is enough, although some of its causes are definite: a server that timed out reading a request never ran it, and a request answered from local state whose `ReadIndex` round failed (section 6) changed nothing. A `LockAcquire` whose `wait_ms` ran out granted nothing and answers `LockContended`; the wait itself never answers `Timeout`. In Raft mode that `LockContended`, like every answer from local state, is replaced by `NotLeader` or `Timeout` when the leader cannot confirm that it still leads. The unknown causes:
 
 - **Raft mode:** a proposal that failed after it reached Raft (section 6).
 - **Local WAL (`--durability fdatasync`):** a write or `fdatasync` of the WAL failed and the batch could not be removed from the file. The server first truncates the file back to the length of its last successful sync and syncs that; when both succeed, the batch can never be replayed and its writers get `InternalError` (not applied). Only when that repair fails too do they get `Timeout`: their records may still be in the file, and a restart replays whatever of them is there. A page Linux failed to write back may be marked clean and stay readable from the page cache without being on disk, so a restart within the same boot can replay a batch that a power loss would then drop. Treat a state directory that produced this `Timeout` as suspect until its device has been checked.
@@ -99,6 +100,7 @@ Requests refused after the WAL has failed (anything written once the server has 
 - `0x0008` `ListObjects`:
   - Req: `namespace: str, kind_filter: u8` (`0` = all)
   - Resp: `count: u32` + `count * (object_id: u64, kind: u8, ephemeral: u8, consistency: u8, namespace: str, name: str)`
+  - Unpaged: returns the entire matching set in one frame (silently truncated at `MAX_DATA_FRAME_LEN`) by scanning every object across every namespace; use `ObjectScan` (`0x000D`) for paged, prefix-filtered listing of a namespace.
 - `0x0009` `CancelStream`:
   - Req: `target_stream_id: u64`
   - Resp: `cancelled: u8`
@@ -109,6 +111,17 @@ Requests refused after the WAL has failed (anything written once the server has 
   - Req: `ttl_ms: u64, job_shard: u32, job_seq: u64, placement_epoch: u64`
   - Resp: `session_id: u64, expires_at_ms: u64` (or `FencingTokenStale` when `placement_epoch < highest_placement_epoch[job_id]`)
   - Atomically advances `highest_placement_epoch[job_id]` via WAL/Raft, revokes all active sessions owned by `job_id` at lower epochs (deleting their ephemeral objects and releasing their `"session:<id>"`-bound locks), and opens a new session bound to `(job_id, placement_epoch)`.
+- `0x000C` `OpenObject`:
+  - Req: `namespace: str, name: str, kind: u8` (`0` = any kind)
+  - Resp: `object_id: u64, created: u8` (always `0`), `kind: u8, consistency: u8, read_token: u128, write_token: u128` (same layout as `CreateOrOpenObject`).
+  - Resolves an existing named object without creating, writing, or forwarding: answers `NotFound` when absent, `KindMismatch` when `kind != 0` and differs, `InvalidArgument` when `name` is empty or `kind` is invalid. For a `Global` object homed in another region that this region has never opened, the local catalog does not know it, so `OpenObject` does not forward and answers `NotFound`. Pure read (sections 6 and 10). For a `Future`, `write_token` is `0` when the caller may read but not write in the object's namespace (`autoscaler` in a reserved namespace, section 10); `read_token` is returned to every caller the read is allowed to.
+- `0x000D` `ObjectScan`:
+  - Req: `namespace: str` (non-empty; empty returns `InvalidArgument`), `kind_filter: u8` (`0` = all), `name_prefix: str`, `after_name: opt_str`, `limit: u32` (`0` = server max `200`; values above `200` are clamped to `200`).
+  - Resp: `done: u8, cursor: str, count: u32` + `count * (object_id: u64, kind: u8, consistency: u8, name: str, count: u64)`.
+  - Lists named objects in `namespace` whose UTF-8 `name` starts with `name_prefix` and is strictly greater than `after_name` in byte order, ascending by name. Ephemeral (unnamed) objects are not listed.
+  - **Bounded catalog-lock work and paging:** under the catalog read lock a page examines at most `4096` names (`MAX_OBJECT_SCAN_EXAMINED`) and stops early if adding the next name would exceed `limit` (`200`) or `MAX_DATA_FRAME_LEN` (16 MiB). `cursor` is the last name examined, whether or not `kind_filter` selected it; the caller passes `cursor` back as `after_name`. When `kind_filter` rejects all examined names, the page may return `done = 0`, `count = 0`, and an advanced `cursor`. `done = 1` when no name with `name_prefix` remains after `cursor`.
+  - **Per-row `count`:** Dict: live keys; Queue: waiting plus in-flight messages (excluding unswept expired waiting messages and expired visibility leases whose `max_wait_ms` also elapsed); Ring: retained entries; all other kinds: `0`. Each count is read after releasing the catalog lock, holding only that object's own lock, and mutates nothing in the object (no expiry sweep, timer update, or index build). The count is this region's local state and nothing is forwarded: for a `Global` object homed in another region a Queue or Ring reports `0`, and a Dict the number of keys this region has cached from forwarded calls (`0` until one is made).
+  - **Walk guarantee:** across a walk using returned cursors, every named object that exists for the entire walk appears exactly once; an object created or deleted during the walk may or may not appear; none appears twice. Pure read (sections 6 and 10).
 
 ### Ring (`0x01xx`)
 - `0x0101` `RingAppend`:
@@ -127,7 +140,7 @@ Requests refused after the WAL has failed (anything written once the server has 
 
 ### Queue (`0x02xx`)
 - `0x0201` `QueuePut`:
-  - Req: `object_id: u64, count: u32` + `count * bytes`
+  - Req: `object_id: u64, max_wait_ms: u64, count: u32` + `count * bytes` (`max_wait_ms == 0` means no limit; applies to every message in the batch)
   - Resp: `first_seq: u64, last_seq: u64, backlog: u64`
 - `0x0202` `QueueGet`:
   - Req: `object_id: u64, consumer_id: str, max_items: u32, wait_ms: u32, visibility_timeout_ms: u64` (`0` = queue default), `auto_ack: u8`
@@ -138,14 +151,17 @@ Requests refused after the WAL has failed (anything written once the server has 
 - `0x0204` `QueueNack`:
   - Req: `object_id: u64, count: u32` + `count * delivery_id: u64`
   - Resp: `requeued: u32`
-- `0x0205` `QueueStats`:
-  - Req: `object_id: u64`
-  - Resp: `queued: u64, in_flight: u64, total_enqueued: u64, total_acked: u64, total_redelivered: u64, single_reader: u8`
-  - Kept, with this layout, for clients built before `QueueStatsV2`. Clients parse responses to the last byte, so a field is never appended to an existing response; a response that grows gets a new opcode.
 - `0x0206` `QueueStatsV2`:
   - Req: `object_id: u64`
-  - Resp: the `QueueStats` response, then `oldest_queued_age_ms: opt_u64`
-  - `oldest_queued_age_ms` is how long the oldest queued message has been waiting. It is the signal the autoscaler sizes a function's pool from.
+  - Resp: `queued: u64, in_flight: u64, total_enqueued: u64, total_acked: u64, total_redelivered: u64, single_reader: u8, oldest_queued_age_ms: opt_u64, total_expired: u64`
+  - (`0x0205` `QueueStats` was removed in `RVDT` v2.)
+  - **Maximum wait (`max_wait_ms`):**
+    - When `QueuePut` commits with `max_wait_ms > 0`, the answering node converts it into an absolute expiry time on its own millisecond clock (`expire_at_ms = clock.now_ms() + max_wait_ms`, saturating; `0` = no limit). The absolute expiry time (not the relative wait) is written to the WAL record and to queue snapshots, so a restart or leader change does not restart a message's wait.
+    - **Waiting expiry:** an expired message (`expire_at_ms <= T` for the serving node's clock `T`, guarded monotonically against backwards clock steps) is never delivered by `QueueGet` on any path (single-reader fast path, auto-ack, or visibility leases), does not count in `queued`, the put response's `backlog`, or `oldest_queued_age_ms`, and is counted once in `total_expired`. Expiry is evaluated on demand on `QueueGet`, `QueueStatsV2`, `QueuePut`, and the periodic tick rather than relying on the tick alone.
+    - **In-flight messages:** a message already in flight when its wait runs out is not recalled — `QueueAck` still acks it. If it would be redelivered (via `QueueNack` or a visibility timeout) at or after `expire_at_ms`, it is dropped instead and counted in `total_expired`, not `total_redelivered`.
+    - **Clock:** expiry is judged by the current serving leader's millisecond clock, so a leader change can shift an expiry deadline by the clock skew between data nodes (the same model as Dict TTLs and session/lock leases).
+    - **Replication:** for WAL-tracked/replicated queues, the leader replicates drops in batched `WAL_CMD_QUEUE_EXPIRE_SEQS` records (from the periodic tick or piggybacked on a durable `QueuePut`, durable fast-path `QueueGet`, or durable `QueueAck`, without adding a WAL commit to non-durable or visibility-lease `QueueGet`). Correctness does not depend on when the drop record commits: if a leader dies before committing it, the new leader restores the message with its original `expire_at_ms`, finds it expired, and drops and counts it once. Each node maintains a single monotonic `total_expired` counter incremented once when a message expires locally (plus a pending set for WAL-tracked queues awaiting `WAL_CMD_QUEUE_EXPIRE_SEQS` commit); replaying `WAL_CMD_QUEUE_EXPIRE_SEQS` removes and counts each live message, deduplicates sequences already expired locally in the pending set, and ignores unknown sequences (so on a queue that mixes durable and non-durable puts, a `WAL_CMD_QUEUE_EXPIRE_SEQS` record naming a sequence whose put was never written to the WAL is harmless on replay). Followers answering `QueueStatsV2` under `FLAG_STALE_OK` reap locally against their own clock without proposing to Raft (so their `queued` and `total_expired` reflect their applied log state and local clock, subject to replication lag, follower clock skew, and leader-only `in_flight` state).
+  - `oldest_queued_age_ms` is how long the oldest live queued message has been waiting. It is the signal the autoscaler sizes a function's pool from.
     - **Absent** when `queued == 0`: the queue is empty, or every message is in flight.
     - **A message's wait** starts when its `QueuePut` is applied on the answering node (the node reads its clock under the queue's lock, so put times follow queue order) and does not start again on redelivery: a message returned by `QueueNack` or by its visibility timeout has waited since it was first put, its time in flight included.
     - **Never-delivered messages** are delivered in put order, so the oldest of them is the first. With `single_reader` or `auto_ack` a message leaves the queue when it is delivered, so these are the only kind.
@@ -179,6 +195,13 @@ Requests refused after the WAL has failed (anything written once the server has 
 - `0x0308` `DictClear`:
   - Req: `object_id: u64`
   - Resp: `cleared: u64, version: u64`
+- `0x0309` `DictScan`:
+  - Req: `object_id: u64, prefix: bytes, after_key: opt_bytes, limit: u32, preview_bytes: u32`
+  - Resp: `done: u8, dict_version: u64, live_len: u64, count: u32` + `count * (key: bytes, version: u64, value_len: u64, preview: bytes)`
+  - Returns live keys (no tombstones) starting with `prefix` and strictly greater than `after_key` in ascending byte order, up to `limit`. `done` is `1` when no matching live key remains after the last entry returned. `value_len` is the full byte length of the value; `preview` is its first `min(preview_bytes, value_len)` bytes (spilled values read only that prefix range via `BlobStore::get_range`).
+  - **Maxima:** `limit = 0` selects the server maximum (`200`), and values above `200` are clamped to `200`. `preview_bytes` is clamped to `4096` (`0` returns empty previews). A page that would exceed `MAX_DATA_FRAME_LEN` (16 MiB) stops early with `done = 0`.
+  - **Walk guarantee:** across a walk starting with `after_key` absent and passing the last returned key as `after_key` on each next page until `done = 1`, every matching key that remains live for the entire walk is returned exactly once; a key written or deleted during the walk may or may not be returned; no key is returned twice.
+  - **Locking / cost / memory:** the first `DictScan` on a dict without an index builds a derived ordered `BTreeSet<Box<[u8]>>` of its live keys: one pass under the read lock copies live keys into a contiguous buffer, sorting and `BTreeSet` construction run outside any lock while concurrent key-set mutations are buffered in a delta log, and a brief write lock replays that delta and installs the index (if a snapshot restore races the build, or more than 500,000 key-set changes arrive during it, the index is built under the write lock instead). Later pages perform a range read from `max(prefix, after_key)` stopping at the first key without `prefix` under the read lock, examining at most `limit + 1` keys (only live keys are indexed, so tombstones are never scanned); spilled preview range reads run after releasing the read lock. While the index exists, mutations that add or remove a live key update it under the write lock (overwriting an existing live key does not touch it), and the periodic reaper drops it after `60 s` without a `DictScan` (deallocating outside the write lock). The time of the last scan only moves forward; if the node's clock steps back by more than the idle period the period counts from the step, and by less the index lives that much longer. The index is node-local derived state (never in the WAL, snapshots, or Raft; followers build and drop their own under `FLAG_STALE_OK`). While live, it holds a second copy of each live key: `16 B` fat pointer per slot inside `BTreeSet` nodes (~`28–40 B` per key including B-tree node fill and internal nodes) plus the key's heap allocation (`aligned(key.len())`, e.g. ~`32 B` for a 24-byte key under glibc malloc), roughly `60–72 B` per 24-byte live key (~`60–72 MiB` per 1,000,000 live keys).
 
 ### Counter (`0x04xx`)
 - `0x0401` `CounterAdd`:
@@ -197,7 +220,7 @@ Requests refused after the WAL has failed (anything written once the server has 
 ### Lock / RLock / RWLock (`0x05xx`)
 - `0x0501` `LockAcquire`:
   - Req: `object_id: u64, holder_id: str, mode: u8, ttl_ms: u64` (`0` = object default), `wait_ms: u32`
-  - Resp: `fencing_token: u64, expires_at_ms: u64, reentrant_depth: u32` (or `LockContended` / `Timeout`; `Cancelled` if the lock goes away during the wait)
+  - Resp: `fencing_token: u64, expires_at_ms: u64, reentrant_depth: u32` (or `LockContended`, at once when `wait_ms` is `0` and otherwise when it ran out; `Cancelled` if the lock goes away during the wait; `Timeout` as for any mutating request, sections 3 and 6, never for the wait having run out)
 - `0x0502` `LockRelease`:
   - Req: `object_id: u64, holder_id: str, fencing_token: u64`
   - Resp: `remaining_depth: u32` (or `LockExpired` / `LockTaken` / `LockNotHeld`)
@@ -237,11 +260,11 @@ Replication within a region runs on `rvisor_infra_log::raft` over its own `RVRF`
 
 - Mutating opcodes (`OpenSession`, `SessionOpenFenced`, `HeartbeatSession`, `CloseSession`, `CreateOrOpenObject`, `DeleteObject`, `RingAppend`, `QueuePut`, `QueueGet`, `QueueAck`, `QueueNack`, `DictPut`, `DictDelete`, `DictCas`, `DictTx`, `DictClear`, `CounterAdd`, `CounterSet`, `CounterCas`, `LockAcquire`, `LockRelease`, `LockRenew`, `FutureResolve`, `FutureSubscribe`, `FutureAckNotification`) succeed only on the leader and are acknowledged after the entry is committed by a majority, with or without `FLAG_DURABLE`. The exception is queue delivery state: an un-acked `QueueGet` delivery and `QueueNack` stay on the leader, so after a failover un-acked messages are ready again (at-least-once).
 - Sessions are replicated. Each `HeartbeatSession` costs one quorum commit, and a heartbeat never shortens the current expiry. An ephemeral object is committed when it is created. It stays attached to its session across a failover, and the current leader reaps it when the session closes or lapses. Only a leader that has synced its term runs the reaper.
-- Session expiry, standalone ephemeral TTLs and lock TTLs are absolute times on the wall clock of the leader that wrote them, and are compared against the current leader's wall clock. Clock skew between members shifts every deadline by that skew after a failover.
+- Session expiry, standalone ephemeral TTLs, lock TTLs, and queue message `expire_at_ms` deadlines are absolute times on the wall clock of the leader that wrote them, and are compared against the current leader's wall clock. Clock skew between members shifts every deadline by that skew after a failover.
 - A `QueueGet` that hands out a delivery confirms leadership with a `ReadIndex` round before replying. If the round fails, the delivery is released straight away rather than at its visibility timeout.
 - A message's put time, which `QueueStatsV2` measures `oldest_queued_age_ms` from, is like delivery state: it stays on the node. A leader stamps a message when the put commits. A member that takes over builds its queues from the committed log and stamps every message with its own clock at that moment, so after a failover the age starts again from zero and under-reports until the messages queued before it are gone. A follower serving `QueueStatsV2` under `FLAG_STALE_OK` restamps every message whenever it resyncs, so its age is about zero under a steady put stream: read the age from the leader without `FLAG_STALE_OK`.
-- Versions: every member of a Raft group must run the same build. An older member cannot apply entries it does not know and diverges silently, so upgrade the whole group together. Snapshots (`RVDS` v2) and local WAL files (`RVDW` v2) are read by this build at v1 or v2. A v1 WAL is upgraded in place when opened, and older builds then reject it with "unsupported WAL version".
-- Reads (`ListObjects`, `RingFetch`, `RingSeek`, `RingStats`, `QueueStats`, `QueueStatsV2`, `DictGet`, `DictKeys`, `DictLen`, `CounterGet`, `LockCheck`, `FutureAwait`) are served by the leader after a `ReadIndex` round confirms it still leads, so a deposed leader cannot answer them. Each read runs its own round (sharing one was measured slower, `BENCHMARKS.md`). The first request after a leader takes over a term also resyncs from the committed state. With `FLAG_STALE_OK` the leader skips the `ReadIndex` round, and a follower serves the read from its local applied state; either may then be stale.
+- Versions: every member of a Raft group must run the same build. An older member cannot apply entries it does not know and diverges silently, so upgrade the whole group together. Wire protocol (`RVDT` v2), snapshots (`RVDS` v3), and local WAL files (`RVDW` v3) accept only their current versions and reject older versions (`RVDT` v1 is refused at `Hello`, `RVDS` v1/v2 snapshots and `RVDW` v1/v2 WAL files are rejected on open/restore, and retired WAL command `4` is refused as an unknown command).
+- Reads (`ListObjects`, `OpenObject`, `ObjectScan`, `RingFetch`, `RingSeek`, `RingStats`, `QueueStatsV2`, `DictGet`, `DictKeys`, `DictScan`, `DictLen`, `CounterGet`, `LockCheck`, `FutureAwait`) are served by the leader after a `ReadIndex` round confirms it still leads, so a deposed leader cannot answer them. Each read runs its own round (sharing one was measured slower, `BENCHMARKS.md`). The first request after a leader takes over a term also resyncs from the committed state. With `FLAG_STALE_OK` the leader skips the `ReadIndex` round, and a follower serves the read from its local applied state; either may then be stale.
 - Some mutating requests are answered without proposing anything, because the answer comes from local state. Examples: a `DictCas` or `CounterCas` mismatch, `LockContended`, a counter bound rejection, opening an existing object, an unknown session. Such an answer is sent only after a `ReadIndex` round confirms leadership. If that round fails, the client gets `NotLeader` or `Timeout` instead.
 - A follower answers those mutating opcodes, and those reads without `FLAG_STALE_OK`, with `NotLeader`; other opcodes are not leader-checked. `leader_addr` is the leader's client address as configured through `--raft-peer <id>=<raft>,<client>`, empty while no leader is known, or `node-<id>` when the leader's client address was not configured. The request was not applied, so a client may resend it to `leader_addr`.
 - A `NotLeader` is a clean rejection. Any failure of a proposal after it reached Raft is reported as `Timeout`, because it may still commit. A dropped connection or `Timeout` after a non-idempotent request (`CounterAdd`, `RingAppend`, `QueuePut`, `LockAcquire`, ...) was sent is ambiguous: the write may have committed. Clients must not resend such a request blindly (section 3).
@@ -252,7 +275,7 @@ Replication within a region runs on `rvisor_infra_log::raft` over its own `RVRF`
 
 ## 7. `RVRP` v2 mapping (`src/rpc.rs`, not served by the binary yet)
 
-`DataRpcServer` serves the same payloads over `rvisor_rpc::RvrpServer`; the binary still speaks `RVDT` v1 (see `BENCHMARKS.md`, decision 4 of `docs/roadmap/data.md`).
+`DataRpcServer` serves the same payloads over `rvisor_rpc::RvrpServer`; the binary still speaks `RVDT` v2 (see `BENCHMARKS.md`, decision 4 of `docs/roadmap/data.md`).
 
 - Transport: `RVRP` v2 `HELLO` handshake, then one unary call per stream: `OPEN | FLAG_HALF_CLOSE | FLAG_NO_META` carrying the request payload of section 5, answered by `DATA | FLAG_END_STREAM` (status `0`) carrying the response payload, or `END_STREAM` with an error.
 - Method id: `0x1000 | opcode` (`rvisor_rpc::data_method_id`).
@@ -293,4 +316,29 @@ A value larger than `--blob-spill-threshold` is written to the blob store (`--bl
   - The collector's member list is static: it must name every data-service process that writes to the store, including learners and members added later. A writer missing from the list is not protected, and fail-closed does not cover it.
   - The grace period must exceed the longest time from a blob write to the reference being applied (the WAL commit, or the Raft proposal and apply). Nothing enforces that bound: a write that stalls longer is not rewritten.
   - The collector's cap on one walk must exceed the live spilled values of every member. A member that references more blobs than the cap makes every mark fail closed, so nothing in the store is collected until the cap is raised.
-- **Access:** RVDT has no authentication today, and `BlobRoots` answers anyone who can connect (over `RVRP` too, method `0x100A`). It reveals the content hash of every spilled value, including Future results that otherwise need a `read_token`, so it confirms a guessed value of more than the spill threshold, and anyone who can also read the blob store by id gets the bytes. Only the collector may call it, and the data service's listener must not be reachable by tenants. The network path between the collector and the members must be trusted too: the client cannot detect an omission, so a member or anyone on the path who answers `done = 1` with a subset gets live blobs deleted.
+- **Access:** on an mTLS listener `BlobRoots` answers only an `api` identity and peer data nodes (section 10). On a listener without TLS, and over `RVRP` (method `0x100A`), it answers anyone who can connect. It reveals the content hash of every spilled value, including Future results that otherwise need a `read_token`, so it confirms a guessed value of more than the spill threshold, and anyone who can also read the blob store by id gets the bytes. Only the collector may call it, and the data service's listener must not be reachable by tenants. The network path between the collector and the members must be trusted too: the client cannot detect an omission, so a member or anyone on the path who answers `done = 1` with a subset gets live blobs deleted.
+
+## 10. Namespace Authorization (mTLS)
+
+A listener without TLS (plaintext TCP or Unix domain socket) carries no peer identity and applies no role check; the state rules for reserved namespaces below still apply to every caller.
+
+On a TLS 1.3 mTLS listener, each connection keeps the verified SPIFFE identity presented at the handshake. A peer presenting `SvidRole::Log` on the configured data shard (`--tls-shard`, default `"data"` in the binary) in the verified trust domain is a peer data node (cross-region sync and `Global` forwarding) and is allowed every opcode on every namespace. Every other peer is classified by its SPIFFE role:
+
+- **Reserved namespaces (`rvisor.*`):**
+  - `api`: every opcode.
+  - `autoscaler`: pure read opcodes only (`ListObjects`, `OpenObject`, `ObjectScan`, `RingFetch` with an empty `reader_id`, `RingStats`, `QueueStatsV2`, `DictGet`, `DictKeys`, `DictScan`, `DictLen`, `CounterGet`, `LockCheck`, `FutureAwait`). `RingSeek` and `RingFetch` with a non-empty `reader_id` mutate server-stored reader cursors and count as modifying, so `autoscaler` is refused with `Unauthorized` on both.
+  - every other role (`worker`, `switch`, `edge`, `scheduler`, non-data `log`, `membership`): refused.
+- **All other namespaces:** allowed for every admitted role.
+- **State rules in reserved namespaces (every caller, after the role rule):**
+  - `CreateOrOpenObject` with an empty `name` (an ephemeral object, whether attached to a `session_id` or standalone with `session_id = 0`) in a namespace starting with `rvisor.` is refused with `InvalidArgument` (status `2`), including for callers without TLS and peer data nodes.
+  - `LockAcquire` on a lock (`Lock`, `RLock`, or `RWLock`) in a reserved namespace with a session-bound `holder_id` (`"session:<id>"` or `"session:<id>:<suffix>"`) is refused with `InvalidArgument` (status `2`), including for callers without TLS and peer data nodes.
+  - Because neither ephemeral objects nor session-bound locks can exist in a reserved namespace, no session ever owns reserved state.
+- **Refusal and non-existence:** calls that carry a namespace (`CreateOrOpenObject`, `OpenObject`, `ObjectScan`, `ListObjects` with a reserved namespace, `SyncDictDelta`, `SyncCounterDelta`) and modifying calls by `autoscaler` against a reserved `object_id` (including `RingSeek`, `RingFetch` with a non-empty `reader_id`, and `DeleteObject`) return status `12` (`Unauthorized`, not applied) naming the role and that the namespace is reserved, without echoing any object name. Callers without read access to reserved namespaces (`worker`, etc.) receive the same answer as for a missing id on `object_id` lookups (`NotFound`, status `3`, before kind checks or waits), `deleted = 0` on `DeleteObject`, and have reserved objects omitted from `ListObjects("")` (with counts adjusted), so guessing sequential ids does not reveal whether a reserved object exists. In Raft mode, refusals happen on the leader before any proposal (leaving commit index and last log index unchanged). Followers answer `NotLeader` for the section 6 replicated mutating opcodes and non-`FLAG_STALE_OK` replicated reads regardless of caller role, enforce the same role rule on `FLAG_STALE_OK` reads, and enforce it directly on `SyncDictDelta` and `SyncCounterDelta` (which are not leader-checked upfront; an allowed caller then hits the leader check on object creation or commit).
+- **`BlobRoots`** (section 9) lists content hashes for every namespace, so on an mTLS listener it answers only `api` (the identity the registry's collector presents) and peer data nodes; every other role gets `Unauthorized`.
+- **Not covered:**
+  - Sessions (`OpenSession`, `HeartbeatSession`, `CloseSession`, `SessionOpenFenced`) are not covered by this rule at all: any admitted caller that knows a session id can heartbeat or close it, and `SessionOpenFenced` at a higher epoch revokes a job's earlier sessions. This is safe for reserved namespaces only because they admit no ephemeral objects and no session-bound lock holders.
+  - The `RVRP` handler (`DataRpcHandler`, section 7) carries no peer identity (`Caller::None`), so it must not be served on a listener that tenants or workers can reach.
+  - Object and session ids come from shared monotonic counters across all namespaces, so a caller that creates objects or opens sessions can tell how many were created in between, though not where or what.
+  - A peer data node (`SvidRole::Log` on the configured data shard) from any region in the trust domain is trusted in full, and `--tls-shard` must not be a shard name used by another `log`-role service (such as `rvisor-infra-log` or `rvisor-infra-volume`).
+  - A library user of `DataServer::bind_tcp_tls` gets no data-node peers by default (every `SvidRole::Log` peer is treated as `Caller::Role(Log)` and refused on reserved namespaces) unless it calls `with_tls_peer_identity`.
+  - Roles are admitted at the TLS handshake by `--tls-client-roles` as before; the rules in this section apply after handshake admission.

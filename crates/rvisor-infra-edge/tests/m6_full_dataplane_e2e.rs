@@ -446,6 +446,8 @@ impl TestCluster {
             worker_addr: sw.local_tunnel_addr(),
             region_id: sw.region_id(),
             epoch,
+            tenant_id,
+            environment_id: 0,
             network_id,
             mesh_ids: MeshSet::EMPTY,
         });
@@ -1305,7 +1307,7 @@ fn m6_demo_1_cross_worker_ipv6_tcp_dns_and_64k_gso_gro() {
     // Register tenant-scoped alias "backend.rvisor.internal" -> job_b.
     cluster
         .aliases
-        .set_alias(tenant_id, network_id, "backend", job_b);
+        .set_alias(tenant_id, 0, network_id, "backend", job_b);
 
     // 1. Sandbox A resolves "backend.rvisor.internal" through Switch 1's DNS proxy (`fd00:7276:0002::53`).
     let dns_sock = node_a.stack.udp_socket(AF_INET6).unwrap();
@@ -2297,6 +2299,7 @@ fn m6_demo_3_live_migration_cutover_tcp_and_tls13_with_key_update() {
         job_a,
         PlacementEpoch(2),
         network_id,
+        0,
         MeshSet::EMPTY,
         Some(sw1.local_tunnel_addr()),
     )

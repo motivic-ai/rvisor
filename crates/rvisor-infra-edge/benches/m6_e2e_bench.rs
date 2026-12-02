@@ -221,6 +221,8 @@ fn attach_node(
         worker_addr: sw.local_tunnel_addr(),
         region_id: sw.region_id(),
         epoch: PlacementEpoch(1),
+        tenant_id: 1,
+        environment_id: 0,
         network_id,
         mesh_ids: MeshSet::EMPTY,
     });

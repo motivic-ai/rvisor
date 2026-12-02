@@ -605,6 +605,7 @@ impl ExtentTreeNode {
                                     "ExtentTreeNode leaf Blob run ref {blob_id:?} must be BlobClass::Data"
                                 )));
                             }
+                            validate_page_aligned_len(u64::from(blob_offset))?;
                             if u64::from(blob_offset)
                                 .checked_add(len)
                                 .is_none_or(|e| e > u64::from(u32::MAX))

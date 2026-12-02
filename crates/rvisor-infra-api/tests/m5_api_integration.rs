@@ -1333,6 +1333,11 @@ fn ingress_directory_domain_isolation_fail_closed_verification_and_cert_redactio
             .body
             .contains(r#""key_authorization":"challenge-xyz.jwk-thumbprint""#)
     );
+    assert!(
+        get_acme.body.contains(r#""directory_epoch":""#),
+        "the edge's ACME lookup carries the directory epoch: {}",
+        get_acme.body
+    );
 
     // Neither Tenant 2 nor Tenant 1 can self-verify custom domains (B7)!
     let wrong_tenant_verify = http_send(
@@ -3740,6 +3745,8 @@ impl IngressWakeupHandler for CustomWakeupHandler {
                         balancing_policy: BalancingPolicy::LeastInFlight,
                         scale_from_zero: true,
                         drain_timeout_ms: 5_000,
+                        hold_timeout_ms: None,
+                        max_held: None,
                         auth_mode: Default::default(),
                         replicas: vec![ReplicaEndpoint {
                             job_id: self.woken_job_id,
@@ -3865,6 +3872,8 @@ fn internal_ingress_authz_matrix_config_redaction_and_cli_signer_token() {
                 balancing_policy: BalancingPolicy::RoundRobin,
                 scale_from_zero: true,
                 drain_timeout_ms: 5_000,
+                hold_timeout_ms: None,
+                max_held: None,
                 auth_mode: Default::default(),
                 replicas: vec![ReplicaEndpoint {
                     job_id: JobId::new(0, 7),
@@ -4312,6 +4321,8 @@ fn internal_ingress_wakeup_ready_custom_handler_unknown_and_timeout() {
                 balancing_policy: BalancingPolicy::LeastInFlight,
                 scale_from_zero: true,
                 drain_timeout_ms: 5_000,
+                hold_timeout_ms: None,
+                max_held: None,
                 auth_mode: Default::default(),
                 replicas: vec![
                     ReplicaEndpoint {
@@ -4352,6 +4363,8 @@ fn internal_ingress_wakeup_ready_custom_handler_unknown_and_timeout() {
                 balancing_policy: BalancingPolicy::RoundRobin,
                 scale_from_zero: true,
                 drain_timeout_ms: 5_000,
+                hold_timeout_ms: None,
+                max_held: None,
                 auth_mode: Default::default(),
                 replicas: vec![],
             },
@@ -4373,6 +4386,8 @@ fn internal_ingress_wakeup_ready_custom_handler_unknown_and_timeout() {
                 balancing_policy: BalancingPolicy::RoundRobin,
                 scale_from_zero: false,
                 drain_timeout_ms: 5_000,
+                hold_timeout_ms: None,
+                max_held: None,
                 auth_mode: Default::default(),
                 replicas: vec![],
             },
@@ -4504,6 +4519,8 @@ fn internal_ingress_wakeup_ready_custom_handler_unknown_and_timeout() {
                     balancing_policy: BalancingPolicy::RoundRobin,
                     scale_from_zero: true,
                     drain_timeout_ms: 5_000,
+                    hold_timeout_ms: None,
+                    max_held: None,
                     auth_mode: Default::default(),
                     replicas: vec![ReplicaEndpoint {
                         job_id: JobId::new(2, 9),

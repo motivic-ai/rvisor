@@ -1,5 +1,32 @@
 # `rvisor-infra-data` Benchmarks
 
+> **Benchmark commands changed in #1836 (#1451).** Records made before it keep the exact
+> `cargo test --release ... -- --ignored` commands they were run with. Every benchmark in this crate
+> is now a `[[bench]]` (`harness = false`) target under `benches/`, invoked with
+> `cargo bench -p rvisor-infra-data --bench <target> [-- <case>]` (omitting `<case>` runs the cases
+> that need nothing outside the local machine and fit its soft file descriptor limit, and prints
+> `SKIP <case>: <reason>` for the others; a case named explicitly always runs).
+>
+> `cargo bench` builds with the `bench` profile. Neither the workspace root `Cargo.toml` nor
+> `.cargo/config.toml` overrides `[profile.release]` or `[profile.bench]`, so both use Cargo's
+> built-in defaults (`opt-level = 3`, `debug = false`, `debug-assertions = false`,
+> `overflow-checks = false`, `lto = false`, `codegen-units = 16`, `panic = "unwind"`). The only
+> build difference is that `cargo bench` compiles `[[bench]]` targets without `#[cfg(test)]` and
+> runs the binary directly (`harness = false`) instead of through `libtest`.
+>
+> | Old command (before #1836) | New command |
+> |---|---|
+> | `cargo test --release -p rvisor-infra-data --test bench [case] -- --ignored --nocapture --test-threads=1` | `cargo bench -p rvisor-infra-data --bench loopback [-- <case>]` (`bench_tcp_loopback_scoreboard`, `bench_queue_max_wait`) |
+> | `cargo test --release -p rvisor-infra-data --test comparator_bench [case] -- --ignored --nocapture --test-threads=1` | `cargo bench -p rvisor-infra-data --bench comparator [-- <case>]` (`bench_1_dict_vs_valkey`, `bench_2_counter_vs_valkey`, `bench_3_lock_vs_valkey`, `bench_4_ring_and_queue_vs_nats`, `bench_5_durable_writes`, `bench_5_commit_counters`) |
+> | `cargo test --release -p rvisor-infra-data --test mtls_bench [case] -- --ignored --nocapture --test-threads=1` | `cargo bench -p rvisor-infra-data --bench mtls [-- <case>]` (`mtls_vs_plaintext_workloads`, `mtls_vs_plaintext_connection_scaling`) |
+> | `cargo test --release -p rvisor-infra-data --test multiraft_bench [case] -- --ignored --nocapture --test-threads=1` | `cargo bench -p rvisor-infra-data --bench multiraft [-- bench_multiraft_1_vs_16_shards_durable]` |
+> | `cargo test --release -p rvisor-infra-data --test raft_rss_bench -- --ignored --nocapture --test-threads=1` | `cargo bench -p rvisor-infra-data --bench raft_rss [-- bench_3node_raft_ring_append_rss_and_compaction]` |
+> | `cargo test --release -p rvisor-infra-data --test replication_bench [case] -- --ignored --nocapture --test-threads=1` | `cargo bench -p rvisor-infra-data --bench replication [-- <case>]` (`bench_3node_raft`, `bench_3node_raft_leader_reads_lease_vs_read_index`) |
+> | `cargo test --release -p rvisor-infra-data --test rvrp_bench [case] -- --ignored --nocapture --test-threads=1` | `cargo bench -p rvisor-infra-data --bench rvrp [-- <case>]` (`rvdt_vs_rvrp_same_run`, `rvdt_vs_rvrp_fanout_scaling`, `rvdt_vs_rvrp_longpoll_stages`) |
+> | `cargo test --release -p rvisor-infra-data --test multihost -- --ignored --exact --nocapture <role>` | `cargo bench -p rvisor-infra-data --bench multihost -- <role>` (`multihost_local`, `multihost_node`, `multihost_driver`) |
+> | `cargo test --release -p rvisor-infra-data --test raft_peer_mtls bench_raft_3node_plaintext_vs_full_mtls -- --ignored --nocapture --test-threads=1` | `cargo bench -p rvisor-infra-data --bench raft_peer_mtls [-- bench_raft_3node_plaintext_vs_full_mtls]` |
+> | `cargo test --release -p rvisor-infra-data --test shutdown bench_leader_sigterm_vs_sigkill_gap -- --ignored --nocapture --test-threads=1` | `cargo bench -p rvisor-infra-data --bench shutdown [-- bench_leader_sigterm_vs_sigkill_gap]` |
+
 ## `RVDT` v1 server vs `RVRP` v2 (`rvisor_rpc::RvrpServer`) — roadmap decision 4
 
 **Decision: stay on `RVDT` v1.** `RvrpServer` with the PR #231 hooks was not shown level with the
@@ -7444,4 +7471,1368 @@ Workload                     | Plain (rate)               | FullMtls (rate)     
 DictPut 64B 16c P=1          |     3100 [   2819-   3198] |     3110 [   3077-   3145] |     1.003x | 5145.9 / 5136.1 | 5569.7 / 5477.1
 DictGet 64B 16c P=1 (lease)  |   149591 [ 144985- 171083] |   134826 [ 132795- 174694] |     0.901x |  109.9 / 119.7  |  168.3 / 176.8 
 RingAppend 64B B=64 16c      |   191027 [ 176293- 191429] |   188671 [ 184285- 192797] |     0.988x | 5331.8 / 5397.4 | 6474.3 / 5886.1
+```
+
+## Queue message maximum wait: cost for queues that do not use it, and for those that do (#1384; about 1.5% on the multi-reader row when unused, a few percent when used; accepted)
+
+`QueuePut` may carry `max_wait_ms` (`WIRE_PROTOCOL.md`, Queue). The wait is per message because a caller's cold-start budget is per call; a per-queue wait was not built, so this section measures what the per-message form costs, not a choice between the two.
+
+- **Commands**, from the repository root, at each commit:
+  ```sh
+  cargo test --release -p rvisor-infra-data --test bench bench_tcp_loopback_scoreboard -- --ignored --nocapture --test-threads=1
+  cargo test --release -p rvisor-infra-data --test bench bench_queue_max_wait -- --ignored --nocapture --test-threads=1
+  ```
+  The runs below executed the test binary those commands build, directly, with the same arguments after the `--`, so that no `cargo` start-up sat between the two sides of a pair.
+- **Commits:** change `3379f96c` (the pull request for #1384 as reviewed) against its parent `02015d80` on `main`. Each was built in its own checkout on the same machine. `bench_queue_max_wait` exists only at the change.
+- **Toolchain / profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `--release` test profile.
+- **Machine:** x86-64, 64 vCPU `Intel(R) Xeon(R) Platinum 8488C`, 248 GiB RAM, Linux `7.0.0-1014-aws`. A shared, virtualised host with other builds running: the 1-minute load average at the start and end of each set is given with it. Not bare metal, not quiet.
+- **Entry size:** `size_of::<QueueEntry>()` is 64 bytes at the change and 56 at the parent (`expire_at_ms: u64` is stored in the entry).
+
+### Unused: the existing queue rows, change against parent
+
+Pairs alternate which side runs first. Two sets of 30 and 30 pairs were run back to back. The scoreboard asserts that its single-reader row beats its multi-reader row; on this host that fails now and then at either commit (three of the parent's 60 runs here, none of the change's), after both rows are printed, and the runs ignore it.
+
+| Set | Pairs | Load avg (start, end) | Row | Parent median [q1, q3] msgs/s | Change median [q1, q3] msgs/s | Same-pair change / parent: median [q1, q3] (min, max) | Change faster in |
+|---|---:|---|---|---:|---:|---|---:|
+| 1 | 30 | 6.75, 4.25 | put+get single-reader (64 B, batch 256) | 2,751,436 [2,543,325, 2,994,712] | 2,770,800 [2,657,874, 2,946,231] | 1.011 [0.978, 1.057] (0.781, 2.438) | 16/30 |
+| 1 | 30 | 6.75, 4.25 | put+get+ack multi-reader (64 B, batch 256) | 1,932,522 [1,903,095, 1,954,861] | 1,911,757 [1,878,723, 1,916,720] | 0.986 [0.969, 0.996] (0.241, 1.350) | 7/30 |
+| 2 | 30 | 4.25, 6.50 | put+get single-reader (64 B, batch 256) | 2,812,188 [2,573,074, 2,949,164] | 2,752,366 [2,641,627, 2,920,599] | 1.010 [0.936, 1.052] (0.821, 5.357) | 16/30 |
+| 2 | 30 | 4.25, 6.50 | put+get+ack multi-reader (64 B, batch 256) | 1,943,369 [1,908,125, 1,958,502] | 1,905,650 [1,876,115, 1,929,713] | 0.985 [0.961, 0.999] (0.924, 4.077) | 8/30 |
+
+- **Reading.** The multi-reader row is slower with the change in both sets: median same-pair ratios of 0.986 and 0.985, the interquartile range below 1.0 in both, and the change faster in 7 and 8 of 30 pairs. That is a cost of about 1.5% for a queue that never uses a wait. The single-reader row shows none: medians of 1.011 and 1.010 with 1.0 inside the interquartile range, and the change faster in 16 of 30 pairs in both sets.
+- **Decided:** the per-message wait goes in with this cost. #1384 needs the wait per message, and about 1.5% on one row is accepted for it. Nothing here compares it with another way of storing the expiry time, so this does not say the cost is as low as it could be.
+- **Not settled:** where the multi-reader cost comes from (the 8 bytes per entry, or the checks on the get and ack paths). Earlier revisions of this section measured earlier commits of the pull request against another parent; those runs are not comparable with these and are not repeated here.
+
+### Used: `bench_queue_max_wait` at the change (9 runs, after set 2; load average 6.50 before and 6.12 after)
+
+Case (a) puts with no wait, case (b) gives every put a wait of one hour that never expires during the run, case (c) fills a queue with 102,400 messages in interleaved batches of 128, of which 76,800 expire at deadlines staggered across the drain: the clock is a manual one, advanced 10 ms before each of the 100 gets.
+
+| Case | Row | Median [min, max] msgs/s | (b) / (a) in the same run: median [min, max] | (b) faster in |
+|---|---|---:|---|---:|
+| (a) no wait | put+get single-reader | 3,036,023 [2,354,511, 3,112,466] | | |
+| (b) unexpired wait | put+get single-reader | 2,879,030 [2,525,977, 2,911,961] | 0.942 [0.818, 1.223] | 3/9 |
+| (a) no wait | put+get+ack multi-reader | 1,924,944 [1,872,467, 1,944,473] | | |
+| (b) unexpired wait | put+get+ack multi-reader | 1,871,107 [1,515,981, 1,906,993] | 0.973 [0.810, 1.008] | 1/9 |
+| (c) 75% expiring | put | 2,689,174 [1,037,849, 2,741,306] | | |
+| (c) 75% expiring | drain, over all messages put | 2,729,201 [2,494,507, 4,206,479] | | |
+| (c) 75% expiring | drain, over the 25,600 delivered | 682,300 [623,627, 1,051,620] | | |
+
+- **Reading.** With a wait on every put, (b) is slower than (a) in 6 of 9 runs on the single-reader row and in 8 of 9 on the multi-reader row, with median ratios of 0.942 and 0.973. So using waits costs a few percent on these rows; single runs range from 0.81 to 1.22, so the size is not settled. Within a run (a) always executes before (b); the order was not varied. Case (c) has no comparison: it shows the drain of a mostly expiring queue completing at these rates and says nothing about what another removal scheme would cost.
+- **Not measured:** durable or Raft-replicated queues with waits, arm64, a quiet or bare-metal machine, several consumers on one expiring queue.
+
+### Raw output, set 1 (30 pairs; `change` is `3379f96c`, `base` is `02015d80`)
+
+```text
+load average: 6.75, 7.48, 7.67
+--- trial 1: change ---
+Queue put+get single-reader (64B, batch=256):    2727244 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1896424 msgs/s (single-reader speedup: 1.44x)
+--- trial 1: base ---
+Queue put+get single-reader (64B, batch=256):    2883041 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1947672 msgs/s (single-reader speedup: 1.48x)
+--- trial 2: base ---
+Queue put+get single-reader (64B, batch=256):    3031480 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1934168 msgs/s (single-reader speedup: 1.57x)
+--- trial 2: change ---
+Queue put+get single-reader (64B, batch=256):    2910374 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1912119 msgs/s (single-reader speedup: 1.52x)
+--- trial 3: change ---
+Queue put+get single-reader (64B, batch=256):    2778463 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1865315 msgs/s (single-reader speedup: 1.49x)
+--- trial 3: base ---
+Queue put+get single-reader (64B, batch=256):    2919239 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1928596 msgs/s (single-reader speedup: 1.51x)
+--- trial 4: base ---
+Queue put+get single-reader (64B, batch=256):    2595719 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1914609 msgs/s (single-reader speedup: 1.36x)
+--- trial 4: change ---
+Queue put+get single-reader (64B, batch=256):    2543833 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1886696 msgs/s (single-reader speedup: 1.35x)
+--- trial 5: change ---
+Queue put+get single-reader (64B, batch=256):    2786677 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1918457 msgs/s (single-reader speedup: 1.45x)
+--- trial 5: base ---
+Queue put+get single-reader (64B, batch=256):    2905876 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1967390 msgs/s (single-reader speedup: 1.48x)
+--- trial 6: base ---
+Queue put+get single-reader (64B, batch=256):    2731180 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1962248 msgs/s (single-reader speedup: 1.39x)
+--- trial 6: change ---
+Queue put+get single-reader (64B, batch=256):    2832640 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1861215 msgs/s (single-reader speedup: 1.52x)
+--- trial 7: change ---
+Queue put+get single-reader (64B, batch=256):    2639062 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1915180 msgs/s (single-reader speedup: 1.38x)
+--- trial 7: base ---
+Queue put+get single-reader (64B, batch=256):    1082409 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1876821 msgs/s (single-reader speedup: 0.58x)
+single-reader fast path (1082409) should beat competing multi-reader (1876821)
+--- trial 8: base ---
+Queue put+get single-reader (64B, batch=256):    3010440 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1942215 msgs/s (single-reader speedup: 1.55x)
+--- trial 8: change ---
+Queue put+get single-reader (64B, batch=256):    2696085 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1935224 msgs/s (single-reader speedup: 1.39x)
+--- trial 9: change ---
+Queue put+get single-reader (64B, batch=256):    2999418 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1913736 msgs/s (single-reader speedup: 1.57x)
+--- trial 9: base ---
+Queue put+get single-reader (64B, batch=256):    3014826 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1909049 msgs/s (single-reader speedup: 1.58x)
+--- trial 10: base ---
+Queue put+get single-reader (64B, batch=256):    3002936 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1417013 msgs/s (single-reader speedup: 2.12x)
+--- trial 10: change ---
+Queue put+get single-reader (64B, batch=256):    2958312 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1912680 msgs/s (single-reader speedup: 1.55x)
+--- trial 11: change ---
+Queue put+get single-reader (64B, batch=256):    2660341 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1863605 msgs/s (single-reader speedup: 1.43x)
+--- trial 11: base ---
+Queue put+get single-reader (64B, batch=256):    2565010 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1942537 msgs/s (single-reader speedup: 1.32x)
+--- trial 12: base ---
+Queue put+get single-reader (64B, batch=256):    2928996 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1927637 msgs/s (single-reader speedup: 1.52x)
+--- trial 12: change ---
+Queue put+get single-reader (64B, batch=256):    3005935 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1854704 msgs/s (single-reader speedup: 1.62x)
+--- trial 13: change ---
+Queue put+get single-reader (64B, batch=256):    3044810 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1912886 msgs/s (single-reader speedup: 1.59x)
+--- trial 13: base ---
+Queue put+get single-reader (64B, batch=256):    2351768 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1930875 msgs/s (single-reader speedup: 1.22x)
+--- trial 14: base ---
+Queue put+get single-reader (64B, batch=256):    3022590 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1901110 msgs/s (single-reader speedup: 1.59x)
+--- trial 14: change ---
+Queue put+get single-reader (64B, batch=256):    2952965 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1886947 msgs/s (single-reader speedup: 1.56x)
+--- trial 15: change ---
+Queue put+get single-reader (64B, batch=256):    2800282 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1890101 msgs/s (single-reader speedup: 1.48x)
+--- trial 15: base ---
+Queue put+get single-reader (64B, batch=256):    2760939 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1898266 msgs/s (single-reader speedup: 1.45x)
+--- trial 16: base ---
+Queue put+get single-reader (64B, batch=256):    3002770 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1950203 msgs/s (single-reader speedup: 1.54x)
+--- trial 16: change ---
+Queue put+get single-reader (64B, batch=256):    2985892 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1870244 msgs/s (single-reader speedup: 1.60x)
+--- trial 17: change ---
+Queue put+get single-reader (64B, batch=256):    2624758 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1878784 msgs/s (single-reader speedup: 1.40x)
+--- trial 17: base ---
+Queue put+get single-reader (64B, batch=256):    2605241 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1875081 msgs/s (single-reader speedup: 1.39x)
+--- trial 18: base ---
+Queue put+get single-reader (64B, batch=256):    2670593 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1930215 msgs/s (single-reader speedup: 1.38x)
+--- trial 18: change ---
+Queue put+get single-reader (64B, batch=256):    2737165 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1911395 msgs/s (single-reader speedup: 1.43x)
+--- trial 19: change ---
+Queue put+get single-reader (64B, batch=256):    2763138 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1917233 msgs/s (single-reader speedup: 1.44x)
+--- trial 19: base ---
+Queue put+get single-reader (64B, batch=256):    2392076 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1951947 msgs/s (single-reader speedup: 1.23x)
+--- trial 20: base ---
+Queue put+get single-reader (64B, batch=256):    2073556 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1959159 msgs/s (single-reader speedup: 1.06x)
+--- trial 20: change ---
+Queue put+get single-reader (64B, batch=256):    2655934 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1918770 msgs/s (single-reader speedup: 1.38x)
+--- trial 21: change ---
+Queue put+get single-reader (64B, batch=256):    2988427 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1925183 msgs/s (single-reader speedup: 1.55x)
+--- trial 21: base ---
+Queue put+get single-reader (64B, batch=256):    2275619 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1885903 msgs/s (single-reader speedup: 1.21x)
+--- trial 22: base ---
+Queue put+get single-reader (64B, batch=256):    2536097 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1964506 msgs/s (single-reader speedup: 1.29x)
+--- trial 22: change ---
+Queue put+get single-reader (64B, batch=256):    2698091 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1925240 msgs/s (single-reader speedup: 1.40x)
+--- trial 23: change ---
+Queue put+get single-reader (64B, batch=256):    2528676 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1914660 msgs/s (single-reader speedup: 1.32x)
+--- trial 23: base ---
+Queue put+get single-reader (64B, batch=256):    2749134 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1959017 msgs/s (single-reader speedup: 1.40x)
+--- trial 24: base ---
+Queue put+get single-reader (64B, batch=256):    1291803 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1958481 msgs/s (single-reader speedup: 0.66x)
+single-reader fast path (1291803) should beat competing multi-reader (1958481)
+--- trial 24: change ---
+Queue put+get single-reader (64B, batch=256):    2657051 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):     472545 msgs/s (single-reader speedup: 5.62x)
+--- trial 25: change ---
+Queue put+get single-reader (64B, batch=256):    2948517 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1878703 msgs/s (single-reader speedup: 1.57x)
+--- trial 25: base ---
+Queue put+get single-reader (64B, batch=256):    2994088 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1955832 msgs/s (single-reader speedup: 1.53x)
+--- trial 26: base ---
+Queue put+get single-reader (64B, batch=256):    2622545 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1941249 msgs/s (single-reader speedup: 1.35x)
+--- trial 26: change ---
+Queue put+get single-reader (64B, batch=256):    2678437 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1942884 msgs/s (single-reader speedup: 1.38x)
+--- trial 27: change ---
+Queue put+get single-reader (64B, batch=256):    2554471 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1917739 msgs/s (single-reader speedup: 1.33x)
+--- trial 27: base ---
+Queue put+get single-reader (64B, batch=256):    2133607 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1871967 msgs/s (single-reader speedup: 1.14x)
+--- trial 28: base ---
+Queue put+get single-reader (64B, batch=256):    2753739 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1884991 msgs/s (single-reader speedup: 1.46x)
+--- trial 28: change ---
+Queue put+get single-reader (64B, batch=256):    2843137 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1859967 msgs/s (single-reader speedup: 1.53x)
+--- trial 29: change ---
+Queue put+get single-reader (64B, batch=256):    2387355 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1913043 msgs/s (single-reader speedup: 1.25x)
+--- trial 29: base ---
+Queue put+get single-reader (64B, batch=256):    3055506 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1920353 msgs/s (single-reader speedup: 1.59x)
+--- trial 30: base ---
+Queue put+get single-reader (64B, batch=256):    2994920 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1968861 msgs/s (single-reader speedup: 1.52x)
+--- trial 30: change ---
+Queue put+get single-reader (64B, batch=256):    2939372 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1896356 msgs/s (single-reader speedup: 1.55x)
+load average: 4.25, 5.98, 7.04
+```
+
+### Raw output, set 2 (30 pairs; `change` is `3379f96c`, `base` is `02015d80`)
+
+```text
+load average: 4.25, 5.98, 7.04
+--- trial 1: change ---
+Queue put+get single-reader (64B, batch=256):    3045010 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1951056 msgs/s (single-reader speedup: 1.56x)
+--- trial 1: base ---
+Queue put+get single-reader (64B, batch=256):    3003364 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1950873 msgs/s (single-reader speedup: 1.54x)
+--- trial 2: base ---
+Queue put+get single-reader (64B, batch=256):    2440763 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1932852 msgs/s (single-reader speedup: 1.26x)
+--- trial 2: change ---
+Queue put+get single-reader (64B, batch=256):    2894447 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1910501 msgs/s (single-reader speedup: 1.52x)
+--- trial 3: change ---
+Queue put+get single-reader (64B, batch=256):    2183664 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1850932 msgs/s (single-reader speedup: 1.18x)
+--- trial 3: base ---
+Queue put+get single-reader (64B, batch=256):    2335598 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1959174 msgs/s (single-reader speedup: 1.19x)
+--- trial 4: base ---
+Queue put+get single-reader (64B, batch=256):    2610022 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1899078 msgs/s (single-reader speedup: 1.37x)
+--- trial 4: change ---
+Queue put+get single-reader (64B, batch=256):    3008509 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1890824 msgs/s (single-reader speedup: 1.59x)
+--- trial 5: change ---
+Queue put+get single-reader (64B, batch=256):    2515228 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1860578 msgs/s (single-reader speedup: 1.35x)
+--- trial 5: base ---
+Queue put+get single-reader (64B, batch=256):    2499392 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1953006 msgs/s (single-reader speedup: 1.28x)
+--- trial 6: base ---
+Queue put+get single-reader (64B, batch=256):    2823446 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1846945 msgs/s (single-reader speedup: 1.53x)
+--- trial 6: change ---
+Queue put+get single-reader (64B, batch=256):    2604205 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1934011 msgs/s (single-reader speedup: 1.35x)
+--- trial 7: change ---
+Queue put+get single-reader (64B, batch=256):    3009268 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1915526 msgs/s (single-reader speedup: 1.57x)
+--- trial 7: base ---
+Queue put+get single-reader (64B, batch=256):    2853109 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1946988 msgs/s (single-reader speedup: 1.47x)
+--- trial 8: base ---
+Queue put+get single-reader (64B, batch=256):     509647 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1943805 msgs/s (single-reader speedup: 0.26x)
+single-reader fast path (509647) should beat competing multi-reader (1943805)
+--- trial 8: change ---
+Queue put+get single-reader (64B, batch=256):    2730055 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1933740 msgs/s (single-reader speedup: 1.41x)
+--- trial 9: change ---
+Queue put+get single-reader (64B, batch=256):    2862728 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1866027 msgs/s (single-reader speedup: 1.53x)
+--- trial 9: base ---
+Queue put+get single-reader (64B, batch=256):    2977789 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1885594 msgs/s (single-reader speedup: 1.58x)
+--- trial 10: base ---
+Queue put+get single-reader (64B, batch=256):    3033447 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1970541 msgs/s (single-reader speedup: 1.54x)
+--- trial 10: change ---
+Queue put+get single-reader (64B, batch=256):    2945358 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1843411 msgs/s (single-reader speedup: 1.60x)
+--- trial 11: change ---
+Queue put+get single-reader (64B, batch=256):    2961841 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1910715 msgs/s (single-reader speedup: 1.55x)
+--- trial 11: base ---
+Queue put+get single-reader (64B, batch=256):    2837294 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1964542 msgs/s (single-reader speedup: 1.44x)
+--- trial 12: base ---
+Queue put+get single-reader (64B, batch=256):    2879538 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1975131 msgs/s (single-reader speedup: 1.46x)
+--- trial 12: change ---
+Queue put+get single-reader (64B, batch=256):    2706811 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1851227 msgs/s (single-reader speedup: 1.46x)
+--- trial 13: change ---
+Queue put+get single-reader (64B, batch=256):    2507076 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1937259 msgs/s (single-reader speedup: 1.29x)
+--- trial 13: base ---
+Queue put+get single-reader (64B, batch=256):    2928338 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1900305 msgs/s (single-reader speedup: 1.54x)
+--- trial 14: base ---
+Queue put+get single-reader (64B, batch=256):    2971030 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):     469955 msgs/s (single-reader speedup: 6.32x)
+--- trial 14: change ---
+Queue put+get single-reader (64B, batch=256):    2440525 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1916073 msgs/s (single-reader speedup: 1.27x)
+--- trial 15: change ---
+Queue put+get single-reader (64B, batch=256):    2722726 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1889637 msgs/s (single-reader speedup: 1.44x)
+--- trial 15: base ---
+Queue put+get single-reader (64B, batch=256):    2632075 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1916288 msgs/s (single-reader speedup: 1.37x)
+--- trial 16: base ---
+Queue put+get single-reader (64B, batch=256):    2956106 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1955717 msgs/s (single-reader speedup: 1.51x)
+--- trial 16: change ---
+Queue put+get single-reader (64B, batch=256):    3010504 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1927834 msgs/s (single-reader speedup: 1.56x)
+--- trial 17: change ---
+Queue put+get single-reader (64B, batch=256):    2662598 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1890169 msgs/s (single-reader speedup: 1.41x)
+--- trial 17: base ---
+Queue put+get single-reader (64B, batch=256):    3002710 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1937926 msgs/s (single-reader speedup: 1.55x)
+--- trial 18: base ---
+Queue put+get single-reader (64B, batch=256):    2639247 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1956484 msgs/s (single-reader speedup: 1.35x)
+--- trial 18: change ---
+Queue put+get single-reader (64B, batch=256):    2634637 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1876112 msgs/s (single-reader speedup: 1.40x)
+--- trial 19: change ---
+Queue put+get single-reader (64B, batch=256):    2816253 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1930121 msgs/s (single-reader speedup: 1.46x)
+--- trial 19: base ---
+Queue put+get single-reader (64B, batch=256):    2741655 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1955442 msgs/s (single-reader speedup: 1.40x)
+--- trial 20: base ---
+Queue put+get single-reader (64B, batch=256):    2486513 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1899897 msgs/s (single-reader speedup: 1.31x)
+--- trial 20: change ---
+Queue put+get single-reader (64B, batch=256):    2885950 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1928490 msgs/s (single-reader speedup: 1.50x)
+--- trial 21: change ---
+Queue put+get single-reader (64B, batch=256):    2443553 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1935628 msgs/s (single-reader speedup: 1.26x)
+--- trial 21: base ---
+Queue put+get single-reader (64B, batch=256):    2568849 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1859025 msgs/s (single-reader speedup: 1.38x)
+--- trial 22: base ---
+Queue put+get single-reader (64B, batch=256):    2800930 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1976917 msgs/s (single-reader speedup: 1.42x)
+--- trial 22: change ---
+Queue put+get single-reader (64B, batch=256):    2928034 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1826762 msgs/s (single-reader speedup: 1.60x)
+--- trial 23: change ---
+Queue put+get single-reader (64B, batch=256):    2775484 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1834291 msgs/s (single-reader speedup: 1.51x)
+--- trial 23: base ---
+Queue put+get single-reader (64B, batch=256):    2570501 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1942876 msgs/s (single-reader speedup: 1.32x)
+--- trial 24: base ---
+Queue put+get single-reader (64B, batch=256):    2415898 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1942933 msgs/s (single-reader speedup: 1.24x)
+--- trial 24: change ---
+Queue put+get single-reader (64B, batch=256):    2731735 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1888955 msgs/s (single-reader speedup: 1.45x)
+--- trial 25: change ---
+Queue put+get single-reader (64B, batch=256):    2686522 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1900799 msgs/s (single-reader speedup: 1.41x)
+--- trial 25: base ---
+Queue put+get single-reader (64B, batch=256):    2843880 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1942454 msgs/s (single-reader speedup: 1.46x)
+--- trial 26: base ---
+Queue put+get single-reader (64B, batch=256):    2981030 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1963909 msgs/s (single-reader speedup: 1.52x)
+--- trial 26: change ---
+Queue put+get single-reader (64B, batch=256):    2772998 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1876125 msgs/s (single-reader speedup: 1.48x)
+--- trial 27: change ---
+Queue put+get single-reader (64B, batch=256):    3019678 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1934012 msgs/s (single-reader speedup: 1.56x)
+--- trial 27: base ---
+Queue put+get single-reader (64B, batch=256):    2959606 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1927063 msgs/s (single-reader speedup: 1.54x)
+--- trial 28: base ---
+Queue put+get single-reader (64B, batch=256):    2719581 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1960397 msgs/s (single-reader speedup: 1.39x)
+--- trial 28: change ---
+Queue put+get single-reader (64B, batch=256):    2499323 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1911515 msgs/s (single-reader speedup: 1.31x)
+--- trial 29: change ---
+Queue put+get single-reader (64B, batch=256):    2898294 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1931723 msgs/s (single-reader speedup: 1.50x)
+--- trial 29: base ---
+Queue put+get single-reader (64B, batch=256):    2580794 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1905404 msgs/s (single-reader speedup: 1.35x)
+--- trial 30: base ---
+Queue put+get single-reader (64B, batch=256):    2902337 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1961505 msgs/s (single-reader speedup: 1.48x)
+--- trial 30: change ---
+Queue put+get single-reader (64B, batch=256):    2693706 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1896919 msgs/s (single-reader speedup: 1.42x)
+load average: 6.50, 5.81, 6.72
+```
+
+### Raw output, `bench_queue_max_wait` at `3379f96c` (9 runs)
+
+```text
+--- max-wait run 1 ---
+(a) no waits          SR put+get (64B, B=256):    2354511 msgs/s | MR put+get+ack:    1942667 msgs/s
+(b) unexpired waits   SR put+get (64B, B=256):    2878579 msgs/s (1.223x) | MR put+get+ack:    1898713 msgs/s (0.977x)
+(c) deep 75%-expiring (128-msg interleaved batches, +10ms/get across 100 gets) put=   2711235 msgs/s | drain(put_total)=   2636377 msgs/s | drain(live)=    659094 msgs/s (live=25600, expired=76800)
+ok
+--- max-wait run 2 ---
+(a) no waits          SR put+get (64B, B=256):    3018616 msgs/s | MR put+get+ack:    1943405 msgs/s
+(b) unexpired waits   SR put+get (64B, B=256):    2883778 msgs/s (0.955x) | MR put+get+ack:    1700576 msgs/s (0.875x)
+(c) deep 75%-expiring (128-msg interleaved batches, +10ms/get across 100 gets) put=   2705392 msgs/s | drain(put_total)=   2697837 msgs/s | drain(live)=    674459 msgs/s (live=25600, expired=76800)
+ok
+--- max-wait run 3 ---
+(a) no waits          SR put+get (64B, B=256):    3041704 msgs/s | MR put+get+ack:    1924944 msgs/s
+(b) unexpired waits   SR put+get (64B, B=256):    2851052 msgs/s (0.937x) | MR put+get+ack:    1867351 msgs/s (0.970x)
+(c) deep 75%-expiring (128-msg interleaved batches, +10ms/get across 100 gets) put=   1037849 msgs/s | drain(put_total)=   2539947 msgs/s | drain(live)=    634987 msgs/s (live=25600, expired=76800)
+ok
+--- max-wait run 4 ---
+(a) no waits          SR put+get (64B, B=256):    3086542 msgs/s | MR put+get+ack:    1944473 msgs/s
+(b) unexpired waits   SR put+get (64B, B=256):    2525977 msgs/s (0.818x) | MR put+get+ack:    1892605 msgs/s (0.973x)
+(c) deep 75%-expiring (128-msg interleaved batches, +10ms/get across 100 gets) put=   2689174 msgs/s | drain(put_total)=   4199052 msgs/s | drain(live)=   1049763 msgs/s (live=25600, expired=76800)
+ok
+--- max-wait run 5 ---
+(a) no waits          SR put+get (64B, B=256):    3036023 msgs/s | MR put+get+ack:    1920337 msgs/s
+(b) unexpired waits   SR put+get (64B, B=256):    2860109 msgs/s (0.942x) | MR put+get+ack:    1871107 msgs/s (0.974x)
+(c) deep 75%-expiring (128-msg interleaved batches, +10ms/get across 100 gets) put=   2639947 msgs/s | drain(put_total)=   2494507 msgs/s | drain(live)=    623627 msgs/s (live=25600, expired=76800)
+ok
+--- max-wait run 6 ---
+(a) no waits          SR put+get (64B, B=256):    2837626 msgs/s | MR put+get+ack:    1897707 msgs/s
+(b) unexpired waits   SR put+get (64B, B=256):    2892427 msgs/s (1.019x) | MR put+get+ack:    1884463 msgs/s (0.993x)
+(c) deep 75%-expiring (128-msg interleaved batches, +10ms/get across 100 gets) put=   2680466 msgs/s | drain(put_total)=   2818812 msgs/s | drain(live)=    704703 msgs/s (live=25600, expired=76800)
+ok
+--- max-wait run 7 ---
+(a) no waits          SR put+get (64B, B=256):    2586893 msgs/s | MR put+get+ack:    1872467 msgs/s
+(b) unexpired waits   SR put+get (64B, B=256):    2880750 msgs/s (1.114x) | MR put+get+ack:    1515981 msgs/s (0.810x)
+(c) deep 75%-expiring (128-msg interleaved batches, +10ms/get across 100 gets) put=   2741306 msgs/s | drain(put_total)=   2801146 msgs/s | drain(live)=    700287 msgs/s (live=25600, expired=76800)
+ok
+--- max-wait run 8 ---
+(a) no waits          SR put+get (64B, B=256):    3060802 msgs/s | MR put+get+ack:    1931667 msgs/s
+(b) unexpired waits   SR put+get (64B, B=256):    2879030 msgs/s (0.941x) | MR put+get+ack:    1787805 msgs/s (0.926x)
+(c) deep 75%-expiring (128-msg interleaved batches, +10ms/get across 100 gets) put=   2679404 msgs/s | drain(put_total)=   4206479 msgs/s | drain(live)=   1051620 msgs/s (live=25600, expired=76800)
+ok
+--- max-wait run 9 ---
+(a) no waits          SR put+get (64B, B=256):    3112466 msgs/s | MR put+get+ack:    1892609 msgs/s
+(b) unexpired waits   SR put+get (64B, B=256):    2911961 msgs/s (0.936x) | MR put+get+ack:    1906993 msgs/s (1.008x)
+(c) deep 75%-expiring (128-msg interleaved batches, +10ms/get across 100 gets) put=   2725259 msgs/s | drain(put_total)=   2729201 msgs/s | drain(live)=    682300 msgs/s (live=25600, expired=76800)
+ok
+load average: 6.12, 5.75, 6.70
+```
+
+## `DictScan` (`0x0309`) lazy ordered key index vs full-pass scan under `RwLock` and in-process models (#1580)
+
+- **Commands:**
+  - Indexed service (3 runs):
+    ```sh
+    cargo bench -p rvisor-infra-data --bench dict_scan
+    ```
+  - Smoke run at small size:
+    ```sh
+    DICT_SCAN_BENCH_KEYS=10000 DICT_SCAN_BENCH_PAGES=20 DICT_SCAN_BENCH_WRITER_SECS=1 cargo bench -p rvisor-infra-data --bench dict_scan
+    ```
+  - Back-to-back alternating comparison (2 pairs: `b9c1be13` full-pass binary built in `bench` profile and copied to `target/dict_scan_b9c1be13` before edits, alternated against this tree's `bench`-profile binary copied to `target/dict_scan_indexed`, without `git stash`):
+    ```sh
+    ./target/dict_scan_b9c1be13 && ./target/dict_scan_indexed && ./target/dict_scan_b9c1be13 && ./target/dict_scan_indexed
+    ```
+- **Commits:**
+  - Full-pass design: `b9c1be13`
+  - Lazy ordered key index design: `0c3d0bf0` (the tree that ran was this commit's, before it was committed). Changed after these runs, and run once more at the end of this entry (not part of the ranges): the branch was rebased over #1717 (one role check per request), the out-of-lock build is attempted once instead of three times before the build under the write lock, the unreachable per-page cap on keys examined is gone, and the time of the last scan is kept with `fetch_max`.
+- **Toolchain / profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `cargo 1.100.0 (3acc79c0c 2026-11-05)`, `bench` (`release` optimised) profile.
+- **Machine:** Linux `7.0.0-1014-aws`, x86-64, Intel Xeon Platinum 8488C (32 cores / 64 logical CPUs), 247 GiB RAM. Shared host with concurrent background load; 1-minute load average ranged from `8.82` to `10.61` across the 3 standalone indexed runs and `7.36` to `10.35` across the 2 alternating back-to-back pairs.
+- **What runs:** standalone `DataServer` + `DataService::in_memory()` (no Raft, equivalent to `--durability memory`) over loopback TCP (`127.0.0.1:0`), seeded with 1,000,000 keys (24-byte keys across 4 prefixes, 64-byte inline values). `limit = 200`, `preview_bytes = 4096`, 200 measured pages per cursor bucket after 5 warmup pages, 4 writer threads over 5 s windows. Phase 4 measures bulk loading 1,000,000 shuffled new keys in 1,000-key batches with no index vs with a warm index, plus a cold build with no writers. Phase 5 measures in-process data-structure models (`HashMap` alone, `HashMap` + `BTreeSet<Vec<u8>>`, `BTreeMap` alone; the maps use the service's `FastBuildHasher`, and the model's set holds `Vec<u8>` keys, a 24-byte header per key where the service's index holds a 16-byte `Box<[u8]>`; plus full-pass vs `BTreeSet` page models; no `RwLock`, wire framing, or TCP).
+
+### Shared rows: full-pass (`b9c1be13`) vs lazy index (`0c3d0bf0`), alternating back-to-back pairs
+
+| Shared metric (1,000,000 keys) | `b9c1be13` Pair 1 | `b9c1be13` Pair 2 | `b9c1be13` spread | Indexed Pair 1 | Indexed Pair 2 | Indexed spread (Pairs 1–2) |
+|---|---:|---:|---|---:|---:|---|
+| Seed 1,000,000 keys (keys/s) | 803,183 | 815,377 | 803,183–815,377 | 804,464 | 852,639 | 804,464–852,639 |
+| `scan_no_writers` start p50 / p99 / max (ms) | 67.221 / 70.903 / 75.873 | 65.545 / 77.018 / 82.977 | p50 65.545–67.221; p99 70.903–77.018 | 0.093 / 0.364 / 0.506 | 0.087 / 0.517 / 0.531 | p50 0.087–0.093; p99 0.364–0.517 |
+| `scan_no_writers` middle p50 / p99 / max (ms) | 60.638 / 63.671 / 64.117 | 60.812 / 63.064 / 64.226 | p50 60.638–60.812; p99 63.064–63.671 | 0.089 / 0.478 / 0.499 | 0.083 / 0.098 / 0.099 | p50 0.083–0.089; p99 0.098–0.478 |
+| `scan_no_writers` end p50 / p99 / max (ms) | 48.717 / 49.541 / 50.455 | 49.291 / 50.074 / 50.604 | p50 48.717–49.291; p99 49.541–50.074 | 0.405 / 0.648 / 0.713 | 0.082 / 0.096 / 0.098 | p50 0.082–0.405; p99 0.096–0.648 |
+| `scan_with_writers` start p50 / p99 / max (ms) | 66.951 / 77.535 / 109.942 | 67.534 / 86.092 / 91.488 | p50 66.951–67.534; p99 77.535–86.092 | 0.094 / 0.623 / 0.687 | 0.083 / 0.106 / 0.129 | p50 0.083–0.094; p99 0.106–0.623 |
+| `scan_with_writers` middle p50 / p99 / max (ms) | 60.783 / 63.366 / 63.592 | 60.718 / 63.618 / 65.706 | p50 60.718–60.783; p99 63.366–63.618 | 0.089 / 0.112 / 0.215 | 0.083 / 0.102 / 0.118 | p50 0.083–0.089; p99 0.102–0.112 |
+| `scan_with_writers` end p50 / p99 / max (ms) | 49.206 / 50.931 / 55.220 | 49.673 / 70.756 / 87.885 | p50 49.206–49.673; p99 50.931–70.756 | 0.090 / 0.106 / 0.274 | 0.083 / 0.104 / 0.120 | p50 0.083–0.090; p99 0.104–0.106 |
+| `writers_no_viewer` throughput (ops/s) | 140,033 | 142,726 | 140,033–142,726 | 144,296 | 153,892 | 144,296–153,892 |
+| `writers_no_viewer` p50 / p99 / max (ms) | 0.027 / 0.045 / 0.884 | 0.026 / 0.045 / 4.833 | p50 0.026–0.027; p99 0.045 | 0.026 / 0.043 / 2.525 | 0.025 / 0.042 / 0.702 | p50 0.025–0.026; p99 0.042–0.043 |
+| `writers_with_1_viewer` throughput (ops/s) | 54 | 83 | 54–83 (75 viewer pages) | 62,185 | 51,584 | 51,584–62,185 (37,364–49,377 pages) |
+| `writers_with_1_viewer` p50 / p99 / max (ms) | 66.997 / 267.067 / 332.341 | 0.070 / 268.241 / 402.970 | p99 267.067–268.241; max 332.341–402.970 | 0.027 / 0.552 / 2.652 | 0.030 / 0.612 / 5.658 | p50 0.027–0.030; p99 0.552–0.612 |
+
+### Lazy ordered key index (`0c3d0bf0`): 3 standalone runs and spread
+
+| Metric (1,000,000 keys) | Run 1 | Run 2 | Run 3 | Spread (Runs 1–3) |
+|---|---:|---:|---:|---|
+| Seed 1,000,000 keys (keys/s) | 809,317 | 795,676 | 844,081 | 795,676–844,081 keys/s |
+| `first_page_build_with_writers` (ms) | 255.993 | 257.834 | 265.496 | 255.993–265.496 ms |
+| `writers_during_first_page` p50 / p99 / max (ms) | 0.026 / 0.044 / 46.598 | 0.026 / 0.050 / 49.542 | 0.026 / 0.368 / 48.401 | p50 0.026; p99 0.044–0.368; max 46.598–49.542 |
+| `scan_no_writers` start p50 / p99 / max (ms) | 0.121 / 0.675 / 0.763 | 0.092 / 0.122 / 0.128 | 0.095 / 0.128 / 0.323 | p50 0.092–0.121; p99 0.122–0.675 |
+| `scan_no_writers` middle p50 / p99 / max (ms) | 0.097 / 0.130 / 0.135 | 0.091 / 0.152 / 0.483 | 0.092 / 0.110 / 0.113 | p50 0.091–0.097; p99 0.110–0.152 |
+| `scan_no_writers` end p50 / p99 / max (ms) | 0.111 / 0.627 / 0.701 | 0.115 / 0.366 / 0.385 | 0.091 / 0.109 / 0.114 | p50 0.091–0.115; p99 0.109–0.627 |
+| `scan_with_writers` start p50 / p99 / max (ms) | 0.366 / 0.675 / 0.737 | 0.120 / 0.162 / 0.171 | 0.095 / 0.630 / 0.699 | p50 0.095–0.366; p99 0.162–0.675 |
+| `scan_with_writers` middle p50 / p99 / max (ms) | 0.092 / 0.114 / 0.118 | 0.103 / 0.537 / 0.768 | 0.096 / 0.563 / 0.612 | p50 0.092–0.103; p99 0.114–0.563 |
+| `scan_with_writers` end p50 / p99 / max (ms) | 0.092 / 0.113 / 0.117 | 0.126 / 0.626 / 0.750 | 0.094 / 0.112 / 0.121 | p50 0.092–0.126; p99 0.112–0.626 |
+| `writers_no_viewer` (no index, overwrite) (ops/s; p99 ms) | 145,163 (0.043) | 141,736 (0.048) | 145,308 (0.045) | 141,736–145,308 ops/s; p99 0.043–0.048 ms |
+| `writers_warm_index_overwrite` (ops/s; ratio; p99 ms) | 144,672 (1.00x; 0.045) | 144,685 (1.02x; 0.045) | 141,025 (0.97x; 0.046) | 141,025–144,685 ops/s (0.97x–1.02x); p99 0.045–0.046 ms |
+| `writers_with_1_viewer` (ops/s; ratio; p99 ms; pages) | 53,260 (0.37x; 0.677; 38,654) | 67,352 (0.48x; 0.467; 35,578) | 76,961 (0.53x; 0.468; 29,008) | 53,260–76,961 ops/s; p99 0.467–0.677 ms; 29,008–38,654 pages |
+| `writers_warm_index_churn` (put+del RPCs; ratio; p99 ms) | 145,064 (1.00x; 0.043) | 142,394 (1.00x; 0.047) | 144,009 (0.99x; 0.044) | 142,394–145,064 ops/s (0.99x–1.00x); p99 0.043–0.047 ms |
+| `writers_warm_index_insert` (new keys; ratio; p99 / max ms) | 123,439 (0.85x; 0.051 / 425.288) | 127,033 (0.90x; 0.048 / 417.655) | 125,477 (0.86x; 0.048 / 419.536) | 123,439–127,033 ops/s (0.85x–0.90x); p99 0.048–0.051 ms |
+| `bulk_load_no_index` (s; keys/s) | 1.125 (889,268) | 1.144 (874,489) | 1.246 (802,355) | 1.125–1.246 s (802,355–889,268 keys/s) |
+| `first_page_build_no_writers` (ms) | 265.612 | 219.308 | 199.736 | 199.736–265.612 ms (Pair 2B: 427.127 ms) |
+| `bulk_load_warm_index` (s; keys/s; time ratio) | 2.149 (465,239; 1.91x) | 2.101 (475,997; 1.84x) | 2.091 (478,145; 1.68x) | 2.091–2.149 s (465,239–478,145 keys/s; 1.68x–1.91x) |
+| `model_insert HashMap alone` (ms; ns/key) | 239.15 (239.1) | 250.00 (250.0) | 236.64 (236.6) | 236.64–250.00 ms (236.6–250.0 ns/key) |
+| `model_insert HashMap + BTreeSet` (ms; ns/key; ratio) | 882.84 (882.8; 3.69x) | 943.47 (943.5; 3.77x) | 930.84 (930.8; 3.93x) | 882.84–943.47 ms (882.8–943.5 ns/key; 3.69x–3.93x) |
+| `model_insert BTreeMap alone` (ms; ns/key; ratio) | 810.96 (811.0; 3.39x) | 862.61 (862.6; 3.45x) | 816.25 (816.2; 3.45x) | 810.96–862.61 ms (811.0–862.6 ns/key; 3.39x–3.45x) |
+| `model_get HashMap alone` (ms; ns/key) | 95.23 (95.2) | 97.60 (97.6) | 95.28 (95.3) | 95.23–97.60 ms (95.2–97.6 ns/key) |
+| `model_get BTreeMap alone` (ms; ns/key; ratio) | 931.16 (931.2; 9.78x) | 943.54 (943.5; 9.67x) | 928.72 (928.7; 9.75x) | 928.72–943.54 ms (928.7–943.5 ns/key; 9.67x–9.78x) |
+| `model_overwrite HashMap alone` (ms; ns/key) | 110.31 (110.3) | 115.37 (115.4) | 111.50 (111.5) | 110.31–115.37 ms (110.3–115.4 ns/key) |
+| `model_overwrite BTreeMap alone` (ms; ns/key; ratio) | 902.17 (902.2; 8.18x) | 923.47 (923.5; 8.00x) | 919.95 (920.0; 8.25x) | 902.17–923.47 ms (902.2–923.5 ns/key; 8.00x–8.25x) |
+| `model_fullpass_page` start / mid / end p50 (ms) | 48.366 / 46.908 / 32.275 | 49.795 / 48.999 / 33.485 | 48.574 / 47.192 / 32.554 | start 48.366–49.795; mid 46.908–48.999; end 32.275–33.485 |
+| `model_btree_page` start / mid / end p50 (µs) | 76.16 / 74.70 / 74.32 | 85.16 / 82.69 / 81.34 | 80.92 / 80.20 / 80.46 | start 76.16–85.16; mid 74.70–82.69; end 74.32–81.34 |
+
+### What these numbers show and what they do not
+
+What they show:
+- In the back-to-back alternating pairs on 1,000,000 keys, the lazy `BTreeSet<Box<[u8]>>` index cuts warm `DictScan` page latency from `48.7–67.5 ms` p50 (`49.5–86.1 ms` p99) down to `0.082–0.405 ms` p50 (`0.096–0.648 ms` p99), independent of cursor position.
+- Under 4 continuous `DictPut` writer threads and 1 continuous `DictScan` viewer over 5 s, writer throughput rises from `54–83 ops/s` (`p99 = 267.1–268.2 ms`, `max = 332.3–403.0 ms`, `75` viewer pages) at `b9c1be13` to `51,584–62,185 ops/s` (`53,260–76,961 ops/s` in the 3 standalone runs; `p99 = 0.467–0.677 ms`, `max = 2.652–5.658 ms`, `29,008–49,377` viewer pages).
+- Building the index on the first scan of a 1,000,000-key dict takes `249.7–265.5 ms` with 4 concurrent writers (`194.3–427.1 ms` without writers). During that build, writers continue executing (`25,782–30,351` puts completed during the build; `p50 = 0.025–0.026 ms`, `p99 = 0.044–0.368 ms`), while the longest single `DictPut` latency observed is `45.3–49.5 ms` (corresponding to the Phase 2 read-lock key-copy pass; sorting and `BTreeSet` construction run outside any lock).
+- Standing write cost with a warm index and no viewer:
+  - Overwrites of existing keys (`141,025–156,117 ops/s`, `0.97x–1.02x` of no-index `writers_no_viewer`) show no measurable slowdown because overwrites do not touch the `BTreeSet`.
+  - Unbatched single-key put-then-delete churn (`142,394–155,657 ops/s`, `0.99x–1.01x` of `writers_no_viewer`, which overwrites existing keys with no index; there is no unindexed churn row) is dominated by per-RPC loopback TCP overhead rather than the ~1 µs `BTreeSet` insert/remove.
+  - Unbatched single-key inserts of new keys (`123,439–135,506 ops/s`, `0.85x–0.90x` of the same overwrite row; there is no unindexed insert row, `p99 = 0.045–0.051 ms`, `max = 412.6–425.3 ms` from a single 1M→2M `HashMap` table resize during the 5 s window).
+  - Batched bulk load of 1,000,000 shuffled new keys (`batch = 1,000`), where per-RPC overhead is amortized: `1.125–1.277 s` (`783k–889k keys/s`) without an index vs `2.053–2.154 s` (`464k–487k keys/s`, `1.68x–1.91x` wall time, `0.85–1.02 µs` extra per new key, taking each run's own difference) with a warm index.
+- In-process data-structure models on 1,000,000 keys (24 B key, 64 B value):
+  - Replacing `HashMap` with `BTreeMap` as the sole map costs `809–863 ns/key` vs `234–250 ns/key` for inserts (`3.39x–3.62x`, +`~575–615 ns/key`), `923–944 ns/key` vs `92.5–97.6 ns/key` for random point reads (`9.67x–9.99x`, +`~830–846 ns/op`), and `892–923 ns/key` vs `109–115 ns/key` for random overwrites (`8.00x–8.37x`, +`~782–808 ns/op`).
+  - Maintaining `HashMap + BTreeSet<Vec<u8>>` costs `879–943 ns/key` for new-key inserts (`3.69x–4.01x`, +`~644–703 ns/key` over `HashMap` alone, each run's own difference), while keeping `HashMap` point-read (`~95 ns/key`) and overwrite (`~112 ns/key`) speeds unchanged.
+  - Full-pass `HashMap` page scan in-process takes `32.3–49.8 ms` p50 vs `74.3–85.2 µs` p50 for `BTreeSet` range + `HashMap` lookup.
+
+What they do not show:
+- Shared host under concurrent background load (1-minute load average `7.36–10.61` on 64 logical CPUs); occasional scheduler preemptions show up in p99/max spikes (e.g. `scan_no_writers` p99 occasionally jumping from `~0.11 ms` to `~0.65 ms`, and `first_page_build_no_writers` hitting `427 ms` in Pair 2B vs `194–266 ms` in the other 4 runs). Not an idle host, and not arm64.
+- Loopback TCP only, standalone (`--durability memory`, no WAL `fdatasync`, no Raft `ReadIndex` or quorum replication).
+- One key size (24 B) and one inline value size (64 B); no spilled blobs (`BlobStore::get_range` I/O), no large tombstone populations in the benchmark dict, and no RSS/memory profiling of the server process.
+- In `writers_warm_index_insert`, the max latency (`412–425 ms`) reflects a single `HashMap` rehash across the 1M-entry threshold during the 5 s window; the unindexed baseline (`writers_no_viewer`) overwrites existing keys and does not trigger a table resize.
+- Phase 5 is an in-process data-structure model, not an implementation of `BTreeMap` in `DataService` (no `RwLock`, wire framing, or TCP).
+
+### Decision
+
+- **Adopted: the ordered key index built on a dict's first scan and dropped when idle (`0c3d0bf0`).** One pass per page (`b9c1be13`) is rejected: at 1,000,000 keys a page takes 48.7 to 67.5 ms (p50) and four writers fall to 54 to 83 ops/s while one viewer walks, against 0.08 to 0.4 ms and 51,584 to 62,185 ops/s with the index in the same alternating runs (53,260 to 76,961 ops/s in three more runs of the index alone). The two ranges are two to three orders of magnitude apart on both rows, far more than either varies between runs, so the shared host does not put the ordering in doubt.
+- **Rejected: keeping every dict ordered all the time** (an ordered map as the only map). The model puts a point read at 923 to 944 ns against 92.5 to 97.6 ns and an overwrite at 892 to 923 ns against 109 to 115 ns per key, on every dict whether anyone browses it or not. It is a model in one process, not the service, so it does not say what a request would lose; it says the cost falls on the read and overwrite paths of all dicts, where the index built on demand costs nothing (overwrites with a warm index: 0.97x to 1.02x). It was not built into the service to confirm.
+- **Accepted costs of the adopted design**, each measured above: the first page of a 1,000,000-key dict takes 250 to 265 ms with four writers running (194 to 427 ms with none) across the five runs and holds writers out once for 45 to 50 ms; while the index is warm, inserting new keys is slower (0.85x to 0.90x of unindexed overwrites, unbatched; 1.68x to 1.91x wall time for a batched bulk load of new keys) and the dict holds a second copy of its keys; both end 60 s after the last scan.
+- **Not decided here:** the 60 s idle period and the 200-entry and 4096-byte maxima are first values, not measured choices. Raft, a durable WAL, spilled values and arm64 were not run.
+
+### Raw output, indexed standalone runs 1–3 (`0c3d0bf0`)
+
+```text
+===== INDEXED FULL RUN 1 (before: 8.82 16.01 17.79 6/7159 1381024) =====
+=== rvisor-infra-data: DictScan benchmark (standalone TCP loopback, --durability memory) ===
+config: keys=1000000 (24B key, 4 prefixes, 64B value), limit=200, preview_bytes=4096, pages/cursor=200, writers=4, writer_window=5s
+seeded 1000000 keys in 1.24s (809317 keys/s)
+
+--- Phase 0: Cold first page (index build) with 4 writer threads running DictPut ---
+  first_page_build_with_writers        255.993 ms
+  writers_during_first_page           p50=   0.026 ms  p99=   0.044 ms  max=  46.598 ms  (samples=30351)
+
+--- Phase 1: DictScan page latency (warm index, no writers, limit=200, preview=4096) ---
+  scan_no_writers  cursor=start       p50=   0.121 ms  p99=   0.675 ms  max=   0.763 ms  (pages=200)
+  scan_no_writers  cursor=middle      p50=   0.097 ms  p99=   0.130 ms  max=   0.135 ms  (pages=200)
+  scan_no_writers  cursor=end         p50=   0.111 ms  p99=   0.627 ms  max=   0.701 ms  (pages=200)
+
+--- Phase 2: DictScan page latency (warm index, 4 writer threads running DictPut) ---
+  scan_with_writers cursor=start      p50=   0.366 ms  p99=   0.675 ms  max=   0.737 ms  (pages=200)
+  scan_with_writers cursor=middle     p50=   0.092 ms  p99=   0.114 ms  max=   0.118 ms  (pages=200)
+  scan_with_writers cursor=end        p50=   0.092 ms  p99=   0.113 ms  max=   0.117 ms  (pages=200)
+
+--- Phase 3: Writer throughput & latency (4 writer threads, 5s window) ---
+  writers_no_viewer                       145163 ops/s  p50=   0.026 ms  p99=   0.043 ms  max=   4.278 ms  (no index, overwrite)
+  writers_warm_index_overwrite            144672 ops/s  p50=   0.026 ms  p99=   0.045 ms  max=   3.924 ms  (ratio=1.00x)
+  writers_with_1_viewer                    53260 ops/s  p50=   0.028 ms  p99=   0.677 ms  max=   3.038 ms  (viewer_pages=38654, tput_ratio=0.37x)
+  writers_warm_index_churn                145064 ops/s  p50=   0.026 ms  p99=   0.043 ms  max=   3.184 ms  (put+del RPCs, ratio=1.00x)
+  writers_warm_index_insert               123439 ops/s  p50=   0.027 ms  p99=   0.051 ms  max= 425.288 ms  (new keys, ratio=0.85x)
+
+--- Phase 4: Bulk load of 1000000 shuffled new keys (batch=1000) + cold build without writers ---
+  bulk_load_no_index                     1.125 s   (    889268 keys/s)
+  first_page_build_no_writers          265.612 ms
+  bulk_load_warm_index                   2.149 s   (    465239 keys/s, time_ratio=1.91x)
+
+=== In-process data-structure models (model ONLY, NOT the service) ===
+NOTE: Measures raw data structures in-process on 1000000 keys (24B key, 64B value; no RwLock, wire framing, or TCP).
+  model_insert    HashMap alone         239.15 ms  (  239.1 ns/key,    4181558 keys/s)
+  model_insert    HashMap + BTreeSet    882.84 ms  (  882.8 ns/key,    1132714 keys/s)  ratio=3.69x
+  model_insert    BTreeMap alone        810.96 ms  (  811.0 ns/key,    1233109 keys/s)  ratio=3.39x
+  model_get       HashMap alone          95.23 ms  (   95.2 ns/key,   10501233 keys/s)
+  model_get       BTreeMap alone        931.16 ms  (  931.2 ns/key,    1073926 keys/s)  ratio=9.78x
+  model_overwrite HashMap alone         110.31 ms  (  110.3 ns/key,    9065375 keys/s)
+  model_overwrite BTreeMap alone        902.17 ms  (  902.2 ns/key,    1108444 keys/s)  ratio=8.18x
+  model_fullpass_page cursor=start    p50=  48.366 ms  p99=  51.869 ms  max=  52.354 ms  (pages=20)
+  model_fullpass_page cursor=middle   p50=  46.908 ms  p99=  47.576 ms  max=  49.021 ms  (pages=20)
+  model_fullpass_page cursor=end      p50=  32.275 ms  p99=  32.913 ms  max=  34.036 ms  (pages=20)
+  model_btree_page cursor=start       p50=   76.16 us  p99=   93.83 us  max=  111.62 us  (pages=200)
+  model_btree_page cursor=middle      p50=   74.70 us  p99=   86.20 us  max=   86.88 us  (pages=200)
+  model_btree_page cursor=end         p50=   74.32 us  p99=   87.49 us  max=   88.64 us  (pages=200)
+===== END INDEXED FULL RUN 1 (after: 10.54 15.49 17.53 14/7717 1394741) =====
+
+===== INDEXED FULL RUN 2 (before: 10.54 15.49 17.53 10/7717 1394742) =====
+=== rvisor-infra-data: DictScan benchmark (standalone TCP loopback, --durability memory) ===
+config: keys=1000000 (24B key, 4 prefixes, 64B value), limit=200, preview_bytes=4096, pages/cursor=200, writers=4, writer_window=5s
+seeded 1000000 keys in 1.26s (795676 keys/s)
+
+--- Phase 0: Cold first page (index build) with 4 writer threads running DictPut ---
+  first_page_build_with_writers        257.834 ms
+  writers_during_first_page           p50=   0.026 ms  p99=   0.050 ms  max=  49.542 ms  (samples=28916)
+
+--- Phase 1: DictScan page latency (warm index, no writers, limit=200, preview=4096) ---
+  scan_no_writers  cursor=start       p50=   0.092 ms  p99=   0.122 ms  max=   0.128 ms  (pages=200)
+  scan_no_writers  cursor=middle      p50=   0.091 ms  p99=   0.152 ms  max=   0.483 ms  (pages=200)
+  scan_no_writers  cursor=end         p50=   0.115 ms  p99=   0.366 ms  max=   0.385 ms  (pages=200)
+
+--- Phase 2: DictScan page latency (warm index, 4 writer threads running DictPut) ---
+  scan_with_writers cursor=start      p50=   0.120 ms  p99=   0.162 ms  max=   0.171 ms  (pages=200)
+  scan_with_writers cursor=middle     p50=   0.103 ms  p99=   0.537 ms  max=   0.768 ms  (pages=200)
+  scan_with_writers cursor=end        p50=   0.126 ms  p99=   0.626 ms  max=   0.750 ms  (pages=200)
+
+--- Phase 3: Writer throughput & latency (4 writer threads, 5s window) ---
+  writers_no_viewer                       141736 ops/s  p50=   0.026 ms  p99=   0.048 ms  max=   4.100 ms  (no index, overwrite)
+  writers_warm_index_overwrite            144685 ops/s  p50=   0.026 ms  p99=   0.045 ms  max=   3.019 ms  (ratio=1.02x)
+  writers_with_1_viewer                    67352 ops/s  p50=   0.027 ms  p99=   0.467 ms  max=   2.992 ms  (viewer_pages=35578, tput_ratio=0.48x)
+  writers_warm_index_churn                142394 ops/s  p50=   0.026 ms  p99=   0.047 ms  max=   4.609 ms  (put+del RPCs, ratio=1.00x)
+  writers_warm_index_insert               127033 ops/s  p50=   0.027 ms  p99=   0.048 ms  max= 417.655 ms  (new keys, ratio=0.90x)
+
+--- Phase 4: Bulk load of 1000000 shuffled new keys (batch=1000) + cold build without writers ---
+  bulk_load_no_index                     1.144 s   (    874489 keys/s)
+  first_page_build_no_writers          219.308 ms
+  bulk_load_warm_index                   2.101 s   (    475997 keys/s, time_ratio=1.84x)
+
+=== In-process data-structure models (model ONLY, NOT the service) ===
+NOTE: Measures raw data structures in-process on 1000000 keys (24B key, 64B value; no RwLock, wire framing, or TCP).
+  model_insert    HashMap alone         250.00 ms  (  250.0 ns/key,    3999997 keys/s)
+  model_insert    HashMap + BTreeSet    943.47 ms  (  943.5 ns/key,    1059914 keys/s)  ratio=3.77x
+  model_insert    BTreeMap alone        862.61 ms  (  862.6 ns/key,    1159271 keys/s)  ratio=3.45x
+  model_get       HashMap alone          97.60 ms  (   97.6 ns/key,   10245714 keys/s)
+  model_get       BTreeMap alone        943.54 ms  (  943.5 ns/key,    1059835 keys/s)  ratio=9.67x
+  model_overwrite HashMap alone         115.37 ms  (  115.4 ns/key,    8667995 keys/s)
+  model_overwrite BTreeMap alone        923.47 ms  (  923.5 ns/key,    1082868 keys/s)  ratio=8.00x
+  model_fullpass_page cursor=start    p50=  49.795 ms  p99=  50.604 ms  max=  53.006 ms  (pages=20)
+  model_fullpass_page cursor=middle   p50=  48.999 ms  p99=  49.472 ms  max=  49.506 ms  (pages=20)
+  model_fullpass_page cursor=end      p50=  33.485 ms  p99=  34.026 ms  max=  34.298 ms  (pages=20)
+  model_btree_page cursor=start       p50=   85.16 us  p99=  115.54 us  max=  134.57 us  (pages=200)
+  model_btree_page cursor=middle      p50=   82.69 us  p99=  103.21 us  max=  107.90 us  (pages=200)
+  model_btree_page cursor=end         p50=   81.34 us  p99=  100.73 us  max=  110.73 us  (pages=200)
+===== END INDEXED FULL RUN 2 (after: 10.61 14.87 17.23 24/8184 1409619) =====
+
+===== INDEXED FULL RUN 3 (before: 10.61 14.87 17.23 17/8184 1409620) =====
+=== rvisor-infra-data: DictScan benchmark (standalone TCP loopback, --durability memory) ===
+config: keys=1000000 (24B key, 4 prefixes, 64B value), limit=200, preview_bytes=4096, pages/cursor=200, writers=4, writer_window=5s
+seeded 1000000 keys in 1.18s (844081 keys/s)
+
+--- Phase 0: Cold first page (index build) with 4 writer threads running DictPut ---
+  first_page_build_with_writers        265.496 ms
+  writers_during_first_page           p50=   0.026 ms  p99=   0.368 ms  max=  48.401 ms  (samples=25782)
+
+--- Phase 1: DictScan page latency (warm index, no writers, limit=200, preview=4096) ---
+  scan_no_writers  cursor=start       p50=   0.095 ms  p99=   0.128 ms  max=   0.323 ms  (pages=200)
+  scan_no_writers  cursor=middle      p50=   0.092 ms  p99=   0.110 ms  max=   0.113 ms  (pages=200)
+  scan_no_writers  cursor=end         p50=   0.091 ms  p99=   0.109 ms  max=   0.114 ms  (pages=200)
+
+--- Phase 2: DictScan page latency (warm index, 4 writer threads running DictPut) ---
+  scan_with_writers cursor=start      p50=   0.095 ms  p99=   0.630 ms  max=   0.699 ms  (pages=200)
+  scan_with_writers cursor=middle     p50=   0.096 ms  p99=   0.563 ms  max=   0.612 ms  (pages=200)
+  scan_with_writers cursor=end        p50=   0.094 ms  p99=   0.112 ms  max=   0.121 ms  (pages=200)
+
+--- Phase 3: Writer throughput & latency (4 writer threads, 5s window) ---
+  writers_no_viewer                       145308 ops/s  p50=   0.026 ms  p99=   0.045 ms  max=   4.566 ms  (no index, overwrite)
+  writers_warm_index_overwrite            141025 ops/s  p50=   0.026 ms  p99=   0.046 ms  max=   2.181 ms  (ratio=0.97x)
+  writers_with_1_viewer                    76961 ops/s  p50=   0.027 ms  p99=   0.468 ms  max=   4.756 ms  (viewer_pages=29008, tput_ratio=0.53x)
+  writers_warm_index_churn                144009 ops/s  p50=   0.026 ms  p99=   0.044 ms  max=   3.176 ms  (put+del RPCs, ratio=0.99x)
+  writers_warm_index_insert               125477 ops/s  p50=   0.027 ms  p99=   0.048 ms  max= 419.536 ms  (new keys, ratio=0.86x)
+
+--- Phase 4: Bulk load of 1000000 shuffled new keys (batch=1000) + cold build without writers ---
+  bulk_load_no_index                     1.246 s   (    802355 keys/s)
+  first_page_build_no_writers          199.736 ms
+  bulk_load_warm_index                   2.091 s   (    478145 keys/s, time_ratio=1.68x)
+
+=== In-process data-structure models (model ONLY, NOT the service) ===
+NOTE: Measures raw data structures in-process on 1000000 keys (24B key, 64B value; no RwLock, wire framing, or TCP).
+  model_insert    HashMap alone         236.64 ms  (  236.6 ns/key,    4225756 keys/s)
+  model_insert    HashMap + BTreeSet    930.84 ms  (  930.8 ns/key,    1074301 keys/s)  ratio=3.93x
+  model_insert    BTreeMap alone        816.25 ms  (  816.2 ns/key,    1225116 keys/s)  ratio=3.45x
+  model_get       HashMap alone          95.28 ms  (   95.3 ns/key,   10494980 keys/s)
+  model_get       BTreeMap alone        928.72 ms  (  928.7 ns/key,    1076748 keys/s)  ratio=9.75x
+  model_overwrite HashMap alone         111.50 ms  (  111.5 ns/key,    8968409 keys/s)
+  model_overwrite BTreeMap alone        919.95 ms  (  920.0 ns/key,    1087021 keys/s)  ratio=8.25x
+  model_fullpass_page cursor=start    p50=  48.574 ms  p99=  49.281 ms  max=  49.429 ms  (pages=20)
+  model_fullpass_page cursor=middle   p50=  47.192 ms  p99=  48.323 ms  max=  48.725 ms  (pages=20)
+  model_fullpass_page cursor=end      p50=  32.554 ms  p99=  33.298 ms  max=  34.104 ms  (pages=20)
+  model_btree_page cursor=start       p50=   80.92 us  p99=  110.42 us  max=  112.12 us  (pages=200)
+  model_btree_page cursor=middle      p50=   80.20 us  p99=   96.42 us  max=  111.97 us  (pages=200)
+  model_btree_page cursor=end         p50=   80.46 us  p99=   98.25 us  max=  112.00 us  (pages=200)
+===== END INDEXED FULL RUN 3 (after: 10.13 14.24 16.92 13/8498 1421753) =====
+```
+
+### Raw output, alternating back-to-back pairs (`b9c1be13` vs `0c3d0bf0`)
+
+```text
+===== ALTERNATING PAIR 1 A: b9c1be13 (before: 9.89 13.91 16.74 12/8317 1428945) =====
+=== rvisor-infra-data: DictScan benchmark (standalone TCP loopback, --durability memory) ===
+config: keys=1000000 (24B key, 4 prefixes, 64B value), limit=200, preview_bytes=4096, pages/cursor=200, writers=4, writer_window=5s
+seeded 1000000 keys in 1.25s (803183 keys/s)
+
+--- Phase 1: DictScan page latency (no writers, limit=200, preview=4096) ---
+  scan_no_writers  cursor=start       p50=  67.221 ms  p99=  70.903 ms  max=  75.873 ms  (pages=200)
+  scan_no_writers  cursor=middle      p50=  60.638 ms  p99=  63.671 ms  max=  64.117 ms  (pages=200)
+  scan_no_writers  cursor=end         p50=  48.717 ms  p99=  49.541 ms  max=  50.455 ms  (pages=200)
+
+--- Phase 2: DictScan page latency (4 writer threads running DictPut) ---
+  scan_with_writers cursor=start      p50=  66.951 ms  p99=  77.535 ms  max= 109.942 ms  (pages=200)
+  scan_with_writers cursor=middle     p50=  60.783 ms  p99=  63.366 ms  max=  63.592 ms  (pages=200)
+  scan_with_writers cursor=end        p50=  49.206 ms  p99=  50.931 ms  max=  55.220 ms  (pages=200)
+
+--- Phase 3: Writer throughput & latency (4 writer threads, 5s window) ---
+  writers_no_viewer                       140033 ops/s  p50=   0.027 ms  p99=   0.045 ms  max=   0.884 ms
+  writers_with_1_viewer                       54 ops/s  p50=  66.997 ms  p99= 267.067 ms  max= 332.341 ms  (viewer_pages=75, tput_ratio=0.00x)
+
+=== Model of ordered-index alternative (in-process model, NOT the service) ===
+NOTE: Measures HashMap alone vs HashMap + BTreeSet<Vec<u8>> in-process on the same 1000000 keys (no RwLock, wire framing, or TCP).
+  model_insert HashMap alone            233.42 ms  (  233.4 ns/key,    4284133 keys/s)
+  model_insert HashMap + BTreeSet      1251.94 ms  ( 1251.9 ns/key,     798760 keys/s)  ratio=5.36x
+  model_btree_page cursor=start       p50=   57.01 us  p99=   76.33 us  max=  122.64 us  (pages=200)
+  model_btree_page cursor=middle      p50=   54.80 us  p99=   69.48 us  max=   70.08 us  (pages=200)
+  model_btree_page cursor=end         p50=   54.22 us  p99=   69.34 us  max=   70.94 us  (pages=200)
+===== END PAIR 1 A: b9c1be13 (after: 7.36 12.10 15.85 9/7355 1460641) =====
+
+===== ALTERNATING PAIR 1 B: indexed (before: 7.36 12.10 15.85 7/7355 1460642) =====
+=== rvisor-infra-data: DictScan benchmark (standalone TCP loopback, --durability memory) ===
+config: keys=1000000 (24B key, 4 prefixes, 64B value), limit=200, preview_bytes=4096, pages/cursor=200, writers=4, writer_window=5s
+seeded 1000000 keys in 1.24s (804464 keys/s)
+
+--- Phase 0: Cold first page (index build) with 4 writer threads running DictPut ---
+  first_page_build_with_writers        256.403 ms
+  writers_during_first_page           p50=   0.026 ms  p99=   0.211 ms  max=  46.320 ms  (samples=27770)
+
+--- Phase 1: DictScan page latency (warm index, no writers, limit=200, preview=4096) ---
+  scan_no_writers  cursor=start       p50=   0.093 ms  p99=   0.364 ms  max=   0.506 ms  (pages=200)
+  scan_no_writers  cursor=middle      p50=   0.089 ms  p99=   0.478 ms  max=   0.499 ms  (pages=200)
+  scan_no_writers  cursor=end         p50=   0.405 ms  p99=   0.648 ms  max=   0.713 ms  (pages=200)
+
+--- Phase 2: DictScan page latency (warm index, 4 writer threads running DictPut) ---
+  scan_with_writers cursor=start      p50=   0.094 ms  p99=   0.623 ms  max=   0.687 ms  (pages=200)
+  scan_with_writers cursor=middle     p50=   0.089 ms  p99=   0.112 ms  max=   0.215 ms  (pages=200)
+  scan_with_writers cursor=end        p50=   0.090 ms  p99=   0.106 ms  max=   0.274 ms  (pages=200)
+
+--- Phase 3: Writer throughput & latency (4 writer threads, 5s window) ---
+  writers_no_viewer                       144296 ops/s  p50=   0.026 ms  p99=   0.043 ms  max=   2.525 ms  (no index, overwrite)
+  writers_warm_index_overwrite            144621 ops/s  p50=   0.026 ms  p99=   0.042 ms  max=   2.879 ms  (ratio=1.00x)
+  writers_with_1_viewer                    62185 ops/s  p50=   0.027 ms  p99=   0.552 ms  max=   2.652 ms  (viewer_pages=37364, tput_ratio=0.43x)
+  writers_warm_index_churn                145784 ops/s  p50=   0.026 ms  p99=   0.044 ms  max=   1.438 ms  (put+del RPCs, ratio=1.01x)
+  writers_warm_index_insert               124237 ops/s  p50=   0.027 ms  p99=   0.049 ms  max= 413.130 ms  (new keys, ratio=0.86x)
+
+--- Phase 4: Bulk load of 1000000 shuffled new keys (batch=1000) + cold build without writers ---
+  bulk_load_no_index                     1.277 s   (    783164 keys/s)
+  first_page_build_no_writers          194.286 ms
+  bulk_load_warm_index                   2.154 s   (    464156 keys/s, time_ratio=1.69x)
+
+=== In-process data-structure models (model ONLY, NOT the service) ===
+NOTE: Measures raw data structures in-process on 1000000 keys (24B key, 64B value; no RwLock, wire framing, or TCP).
+  model_insert    HashMap alone         235.28 ms  (  235.3 ns/key,    4250267 keys/s)
+  model_insert    HashMap + BTreeSet    879.28 ms  (  879.3 ns/key,    1137290 keys/s)  ratio=3.74x
+  model_insert    BTreeMap alone        851.75 ms  (  851.7 ns/key,    1174059 keys/s)  ratio=3.62x
+  model_get       HashMap alone          92.52 ms  (   92.5 ns/key,   10808400 keys/s)
+  model_get       BTreeMap alone        924.73 ms  (  924.7 ns/key,    1081397 keys/s)  ratio=9.99x
+  model_overwrite HashMap alone         109.31 ms  (  109.3 ns/key,    9148061 keys/s)
+  model_overwrite BTreeMap alone        914.46 ms  (  914.5 ns/key,    1093547 keys/s)  ratio=8.37x
+  model_fullpass_page cursor=start    p50=  48.212 ms  p99=  48.779 ms  max=  49.576 ms  (pages=20)
+  model_fullpass_page cursor=middle   p50=  47.041 ms  p99=  48.027 ms  max=  48.904 ms  (pages=20)
+  model_fullpass_page cursor=end      p50=  32.435 ms  p99=  32.680 ms  max=  32.742 ms  (pages=20)
+  model_btree_page cursor=start       p50=   75.87 us  p99=  101.31 us  max=  123.56 us  (pages=200)
+  model_btree_page cursor=middle      p50=   74.86 us  p99=   87.59 us  max=   88.75 us  (pages=200)
+  model_btree_page cursor=end         p50=   74.64 us  p99=   91.88 us  max=  111.62 us  (pages=200)
+===== END PAIR 1 B: indexed (after: 7.76 11.57 15.50 6/7376 1472326) =====
+
+===== ALTERNATING PAIR 2 A: b9c1be13 (before: 7.76 11.57 15.50 8/7376 1472327) =====
+=== rvisor-infra-data: DictScan benchmark (standalone TCP loopback, --durability memory) ===
+config: keys=1000000 (24B key, 4 prefixes, 64B value), limit=200, preview_bytes=4096, pages/cursor=200, writers=4, writer_window=5s
+seeded 1000000 keys in 1.23s (815377 keys/s)
+
+--- Phase 1: DictScan page latency (no writers, limit=200, preview=4096) ---
+  scan_no_writers  cursor=start       p50=  65.545 ms  p99=  77.018 ms  max=  82.977 ms  (pages=200)
+  scan_no_writers  cursor=middle      p50=  60.812 ms  p99=  63.064 ms  max=  64.226 ms  (pages=200)
+  scan_no_writers  cursor=end         p50=  49.291 ms  p99=  50.074 ms  max=  50.604 ms  (pages=200)
+
+--- Phase 2: DictScan page latency (4 writer threads running DictPut) ---
+  scan_with_writers cursor=start      p50=  67.534 ms  p99=  86.092 ms  max=  91.488 ms  (pages=200)
+  scan_with_writers cursor=middle     p50=  60.718 ms  p99=  63.618 ms  max=  65.706 ms  (pages=200)
+  scan_with_writers cursor=end        p50=  49.673 ms  p99=  70.756 ms  max=  87.885 ms  (pages=200)
+
+--- Phase 3: Writer throughput & latency (4 writer threads, 5s window) ---
+  writers_no_viewer                       142726 ops/s  p50=   0.026 ms  p99=   0.045 ms  max=   4.833 ms
+  writers_with_1_viewer                       83 ops/s  p50=   0.070 ms  p99= 268.241 ms  max= 402.970 ms  (viewer_pages=75, tput_ratio=0.00x)
+
+=== Model of ordered-index alternative (in-process model, NOT the service) ===
+NOTE: Measures HashMap alone vs HashMap + BTreeSet<Vec<u8>> in-process on the same 1000000 keys (no RwLock, wire framing, or TCP).
+  model_insert HashMap alone            235.39 ms  (  235.4 ns/key,    4248301 keys/s)
+  model_insert HashMap + BTreeSet      1315.84 ms  ( 1315.8 ns/key,     759970 keys/s)  ratio=5.59x
+  model_btree_page cursor=start       p50=   59.28 us  p99=   78.63 us  max=  111.81 us  (pages=200)
+  model_btree_page cursor=middle      p50=   57.97 us  p99=   74.52 us  max=   99.40 us  (pages=200)
+  model_btree_page cursor=end         p50=   57.72 us  p99=   76.87 us  max=   91.79 us  (pages=200)
+===== END PAIR 2 A: b9c1be13 (after: 10.35 11.56 15.15 6/7351 1509062) =====
+
+===== ALTERNATING PAIR 2 B: indexed (before: 10.35 11.56 15.15 6/7351 1509063) =====
+=== rvisor-infra-data: DictScan benchmark (standalone TCP loopback, --durability memory) ===
+config: keys=1000000 (24B key, 4 prefixes, 64B value), limit=200, preview_bytes=4096, pages/cursor=200, writers=4, writer_window=5s
+seeded 1000000 keys in 1.17s (852639 keys/s)
+
+--- Phase 0: Cold first page (index build) with 4 writer threads running DictPut ---
+  first_page_build_with_writers        249.721 ms
+  writers_during_first_page           p50=   0.025 ms  p99=   0.057 ms  max=  45.325 ms  (samples=28854)
+
+--- Phase 1: DictScan page latency (warm index, no writers, limit=200, preview=4096) ---
+  scan_no_writers  cursor=start       p50=   0.087 ms  p99=   0.517 ms  max=   0.531 ms  (pages=200)
+  scan_no_writers  cursor=middle      p50=   0.083 ms  p99=   0.098 ms  max=   0.099 ms  (pages=200)
+  scan_no_writers  cursor=end         p50=   0.082 ms  p99=   0.096 ms  max=   0.098 ms  (pages=200)
+
+--- Phase 2: DictScan page latency (warm index, 4 writer threads running DictPut) ---
+  scan_with_writers cursor=start      p50=   0.083 ms  p99=   0.106 ms  max=   0.129 ms  (pages=200)
+  scan_with_writers cursor=middle     p50=   0.083 ms  p99=   0.102 ms  max=   0.118 ms  (pages=200)
+  scan_with_writers cursor=end        p50=   0.083 ms  p99=   0.104 ms  max=   0.120 ms  (pages=200)
+
+--- Phase 3: Writer throughput & latency (4 writer threads, 5s window) ---
+  writers_no_viewer                       153892 ops/s  p50=   0.025 ms  p99=   0.042 ms  max=   0.702 ms  (no index, overwrite)
+  writers_warm_index_overwrite            156117 ops/s  p50=   0.025 ms  p99=   0.041 ms  max=   4.738 ms  (ratio=1.01x)
+  writers_with_1_viewer                    51584 ops/s  p50=   0.030 ms  p99=   0.612 ms  max=   5.658 ms  (viewer_pages=49377, tput_ratio=0.34x)
+  writers_warm_index_churn                155657 ops/s  p50=   0.025 ms  p99=   0.041 ms  max=   3.503 ms  (put+del RPCs, ratio=1.01x)
+  writers_warm_index_insert               135506 ops/s  p50=   0.026 ms  p99=   0.045 ms  max= 412.559 ms  (new keys, ratio=0.88x)
+
+--- Phase 4: Bulk load of 1000000 shuffled new keys (batch=1000) + cold build without writers ---
+  bulk_load_no_index                     1.150 s   (    869274 keys/s)
+  first_page_build_no_writers          427.127 ms
+  bulk_load_warm_index                   2.053 s   (    487119 keys/s, time_ratio=1.78x)
+
+=== In-process data-structure models (model ONLY, NOT the service) ===
+NOTE: Measures raw data structures in-process on 1000000 keys (24B key, 64B value; no RwLock, wire framing, or TCP).
+  model_insert    HashMap alone         233.95 ms  (  234.0 ns/key,    4274411 keys/s)
+  model_insert    HashMap + BTreeSet    937.06 ms  (  937.1 ns/key,    1067173 keys/s)  ratio=4.01x
+  model_insert    BTreeMap alone        808.66 ms  (  808.7 ns/key,    1236612 keys/s)  ratio=3.46x
+  model_get       HashMap alone          93.00 ms  (   93.0 ns/key,   10753060 keys/s)
+  model_get       BTreeMap alone        923.28 ms  (  923.3 ns/key,    1083100 keys/s)  ratio=9.93x
+  model_overwrite HashMap alone         109.74 ms  (  109.7 ns/key,    9112611 keys/s)
+  model_overwrite BTreeMap alone        891.67 ms  (  891.7 ns/key,    1121487 keys/s)  ratio=8.13x
+  model_fullpass_page cursor=start    p50=  47.517 ms  p99=  48.282 ms  max=  48.772 ms  (pages=20)
+  model_fullpass_page cursor=middle   p50=  46.852 ms  p99=  47.918 ms  max=  48.067 ms  (pages=20)
+  model_fullpass_page cursor=end      p50=  32.271 ms  p99=  32.808 ms  max=  32.967 ms  (pages=20)
+  model_btree_page cursor=start       p50=   81.68 us  p99=  108.88 us  max=  137.53 us  (pages=200)
+  model_btree_page cursor=middle      p50=   79.18 us  p99=   92.61 us  max=   93.30 us  (pages=200)
+  model_btree_page cursor=end         p50=   78.17 us  p99=   93.26 us  max=   94.88 us  (pages=200)
+===== END PAIR 2 B: indexed (after: 10.05 11.35 14.93 11/7260 1536082) =====
+```
+
+### One run after the review changes
+
+One run of the same command at the tree that carries the changes listed under **Commits** above (same host and toolchain; 1-minute load `8.49` before and `9.57` after). It is not part of the ranges above. Against the five-run ranges: `writers_with_1_viewer` is lower (`46,253 ops/s` against `51,584–76,961`, with the viewer's `49,558` pages just above its range `29,008–49,377` and the writers' p99 `0.766 ms` above `0.467–0.677 ms`), `bulk_load_warm_index` is `1.97x` the wall time of `bulk_load_no_index` (against `1.68x–1.91x`; both loads were faster than in the five runs), and the other rows are inside the ranges or within a few percent of them. One run on a shared host does not separate these from the spread.
+
+```text
+===== INDEXED FULL RUN AFTER REVIEW (before: 8.49 7.07 6.74 8/4912 2823874) =====
+=== rvisor-infra-data: DictScan benchmark (standalone TCP loopback, --durability memory) ===
+config: keys=1000000 (24B key, 4 prefixes, 64B value), limit=200, preview_bytes=4096, pages/cursor=200, writers=4, writer_window=5s
+seeded 1000000 keys in 1.16s (861736 keys/s)
+
+--- Phase 0: Cold first page (index build) with 4 writer threads running DictPut ---
+  first_page_build_with_writers        236.740 ms
+  writers_during_first_page           p50=   0.024 ms  p99=   0.046 ms  max=  47.357 ms  (samples=28134)
+
+--- Phase 1: DictScan page latency (warm index, no writers, limit=200, preview=4096) ---
+  scan_no_writers  cursor=start       p50=   0.084 ms  p99=   0.124 ms  max=   0.346 ms  (pages=200)
+  scan_no_writers  cursor=middle      p50=   0.081 ms  p99=   0.098 ms  max=   0.103 ms  (pages=200)
+  scan_no_writers  cursor=end         p50=   0.080 ms  p99=   0.095 ms  max=   0.102 ms  (pages=200)
+
+--- Phase 2: DictScan page latency (warm index, 4 writer threads running DictPut) ---
+  scan_with_writers cursor=start      p50=   0.083 ms  p99=   0.618 ms  max=   0.748 ms  (pages=200)
+  scan_with_writers cursor=middle     p50=   0.084 ms  p99=   0.634 ms  max=   0.716 ms  (pages=200)
+  scan_with_writers cursor=end        p50=   0.082 ms  p99=   0.098 ms  max=   0.102 ms  (pages=200)
+
+--- Phase 3: Writer throughput & latency (4 writer threads, 5s window) ---
+  writers_no_viewer                       157692 ops/s  p50=   0.025 ms  p99=   0.039 ms  max=   3.272 ms  (no index, overwrite)
+  writers_warm_index_overwrite            157731 ops/s  p50=   0.025 ms  p99=   0.039 ms  max=   3.786 ms  (ratio=1.00x)
+  writers_with_1_viewer                    46253 ops/s  p50=   0.026 ms  p99=   0.766 ms  max=   2.820 ms  (viewer_pages=49558, tput_ratio=0.29x)
+  writers_warm_index_churn                161173 ops/s  p50=   0.024 ms  p99=   0.038 ms  max=   4.784 ms  (put+del RPCs, ratio=1.02x)
+  writers_warm_index_insert               139260 ops/s  p50=   0.025 ms  p99=   0.042 ms  max= 418.645 ms  (new keys, ratio=0.88x)
+
+--- Phase 4: Bulk load of 1000000 shuffled new keys (batch=1000) + cold build without writers ---
+  bulk_load_no_index                     0.993 s   (   1006904 keys/s)
+  first_page_build_no_writers          187.070 ms
+  bulk_load_warm_index                   1.954 s   (    511808 keys/s, time_ratio=1.97x)
+
+=== In-process data-structure models (model ONLY, NOT the service) ===
+NOTE: Measures raw data structures in-process on 1000000 keys (24B key, 64B value; no RwLock, wire framing, or TCP).
+  model_insert    HashMap alone         245.96 ms  (  246.0 ns/key,    4065755 keys/s)
+  model_insert    HashMap + BTreeSet    876.36 ms  (  876.4 ns/key,    1141082 keys/s)  ratio=3.56x
+  model_insert    BTreeMap alone        765.64 ms  (  765.6 ns/key,    1306099 keys/s)  ratio=3.11x
+  model_get       HashMap alone          97.23 ms  (   97.2 ns/key,   10285039 keys/s)
+  model_get       BTreeMap alone        880.72 ms  (  880.7 ns/key,    1135428 keys/s)  ratio=9.06x
+  model_overwrite HashMap alone         108.32 ms  (  108.3 ns/key,    9231829 keys/s)
+  model_overwrite BTreeMap alone        854.48 ms  (  854.5 ns/key,    1170303 keys/s)  ratio=7.89x
+  model_fullpass_page cursor=start    p50=  47.760 ms  p99=  63.939 ms  max=  75.832 ms  (pages=20)
+  model_fullpass_page cursor=middle   p50=  47.164 ms  p99=  63.129 ms  max=  64.621 ms  (pages=20)
+  model_fullpass_page cursor=end      p50=  31.252 ms  p99=  32.429 ms  max=  38.962 ms  (pages=20)
+  model_btree_page cursor=start       p50=   73.89 us  p99=   93.42 us  max=  101.88 us  (pages=200)
+  model_btree_page cursor=middle      p50=   71.86 us  p99=   85.34 us  max=   91.61 us  (pages=200)
+  model_btree_page cursor=end         p50=   71.46 us  p99=   86.09 us  max=  111.70 us  (pages=200)
+===== END INDEXED FULL RUN AFTER REVIEW (after: 9.57 7.52 6.91 8/4914 2834254) =====
+```
+
+## `OpenObject` / `ObjectScan` and ordered `CatalogState.by_name` (`benches/object_scan.rs`)
+
+- **Commands:**
+  - Full run (3 times):
+    ```sh
+    cargo bench -p rvisor-infra-data --bench object_scan
+    ```
+  - Smoke run:
+    ```sh
+    cargo bench -p rvisor-infra-data --bench object_scan -- --smoke
+    ```
+  - Alternating base-vs-new comparison on `CreateOrOpenObject` existing names (3 pairs, back to back):
+    built the `object_scan` bench binary against the uncommitted tree and copied it to `target/object_scan_new`; temporarily checked out `e7ba0803`'s `crates/rvisor-infra-data/src/` with `open_object`/`object_scan` branches stubbed in `benches/object_scan.rs` (same `target/` directory, no second target dir), built and copied to `target/object_scan_base`, restored the tree, then ran:
+    ```sh
+    ./target/object_scan_base --only-create-or-open
+    ./target/object_scan_new  --only-create-or-open
+    ./target/object_scan_new  --only-create-or-open
+    ./target/object_scan_base --only-create-or-open
+    ./target/object_scan_base --only-create-or-open
+    ./target/object_scan_new  --only-create-or-open
+    ```
+- **Commits:** base `e7ba0803`; change `07ffef4f`. The tree that ran the alternating pairs and the first three full runs was this commit's before it was committed, without the reaper and small-catalog rows of the bench; the three further runs ran the bench as committed there. The three runs after the first review ran at `944a276a`, which changes how the bench measures those rows (below) and includes `main` up to `f725b5fc`.
+- **Toolchain / profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `cargo 1.100.0 (3acc79c0c 2026-11-05)`, `--release` (`bench` profile, optimized).
+- **Machine:** x86-64 Intel(R) Xeon(R) Platinum 8488C (1 socket, 32 cores / 64 threads), 247 GiB RAM, Linux `7.0.0-1014-aws`. **Shared host:** 1-minute load average 11.00–12.34 during the alternating pairs and 7.69–10.62 during the three full runs, 4.39–8.89 during the three further runs, 6.32–7.61 during the three runs after the first review.
+- **What runs:** standalone in-memory `DataService` behind `DataServer` over loopback TCP (`127.0.0.1:0`).
+  - Phase 1 seeds 1,000,000 named objects across 1,000 namespaces (1,000 objects per namespace; 50% `Dict`, 25% `Counter`, 25% `Ring` with `capacity = 1`). Seeding took `1,407.2–1,713.5 ms` over all runs and pairs, so the full 1,000,000-object default is kept.
+  - Phase 2 seeds 500,000 named objects in `"ns500k"` (7-byte names so all 500,000 rows fit in one 16 MiB `ListObjects` frame: `16,000,004 <= 16,777,216` bytes) plus 500,000 objects across 500 other namespaces (`1,102.8–1,210.4 ms` to seed over all runs).
+  - Phase 3 is an in-process model (not the service): 1,000,000 random lookups over 1,000,000 entries (1,000 namespaces x 1,000 names) comparing `HashMap<(String, String), u64, FastBuildHasher>` (clone lookup as in `main`, and zero-alloc borrowed lookup), `HashMap<String, BTreeMap<String, u64>, FastBuildHasher>` (chosen), and `BTreeMap<(String, String), u64>` (alternative not chosen, borrowed and clone).
+
+### Shared-row comparison (`CreateOrOpenObject` existing names, 4t, random over 1,000,000 objects)
+
+| Pair / order | Base (`HashMap<(String, String), u64>`) | New (`HashMap<String, BTreeMap<String, u64>>`) | New / Base (ops/s) |
+|---|---:|---:|---:|
+| Pair 1 (`base`, `new`) | 134,901 ops/s (p50 25.3 us, p99 45.2 us) | 150,327 ops/s (p50 25.3 us, p99 39.0 us) | 1.114 |
+| Pair 2 (`new`, `base`) | 158,004 ops/s (p50 24.5 us, p99 38.3 us) | 143,711 ops/s (p50 25.1 us, p99 39.9 us) | 0.910 |
+| Pair 3 (`base`, `new`) | 151,544 ops/s (p50 24.5 us, p99 39.7 us) | 150,932 ops/s (p50 25.3 us, p99 39.4 us) | 0.996 |
+| **Spread (min–max, med)** | **134,901–158,004 (med 151,544)**; p99 38.3–45.2 us | **143,711–150,932 (med 150,327)**; p99 39.0–39.9 us | **0.910–1.114 (med 0.996)** |
+
+### Summary across the 3 full runs (`07ffef4f`)
+
+| Workload | Run 1 | Run 2 | Run 3 | Spread (min–max) |
+|---|---|---|---|---|
+| Seed 1,000,000 objects (1,000 ns) | 1,456.5 ms | 1,489.5 ms | 1,500.7 ms | 1,456.5–1,500.7 ms |
+| `CreateOrOpenObject` existing (4t, rand) | 145,528 ops/s (p99 40.3 us) | 148,723 ops/s (p99 39.9 us) | 154,587 ops/s (p99 39.4 us) | 145,528–154,587 ops/s (p99 39.4–40.3 us) |
+| `OpenObject` existing (4t, rand) | 146,566 ops/s (p99 39.0 us) | 153,403 ops/s (p99 39.1 us) | 149,550 ops/s (p99 38.7 us) | 146,566–153,403 ops/s (p99 38.7–39.1 us) |
+| `ObjectScan` 1k ns, start (300 pg) | p50 40.8 / p99 529.9 / max 611.5 us | p50 39.3 / p99 68.3 / max 379.3 us | p50 39.6 / p99 75.5 / max 327.3 us | p50 39.3–40.8 us, p99 68.3–529.9 us |
+| `ObjectScan` 1k ns, middle (300 pg) | p50 39.6 / p99 54.6 / max 60.3 us | p50 39.2 / p99 53.2 / max 59.1 us | p50 39.4 / p99 52.7 / max 62.0 us | p50 39.2–39.6 us, p99 52.7–54.6 us |
+| `ObjectScan` 1k ns, end (300 pg) | p50 39.6 / p99 54.2 / max 55.4 us | p50 39.1 / p99 53.7 / max 61.1 us | p50 39.5 / p99 52.6 / max 55.4 us | p50 39.1–39.6 us, p99 52.6–54.2 us |
+| `Create+Delete` churn (4t, no viewer) | 62,945 ops/s (p99 367.7 us, max 29.8 ms) | 50,933 ops/s (p99 418.1 us, max 28.8 ms) | 45,343 ops/s (p99 438.1 us, max 25.7 ms) | 45,343–62,945 ops/s (p99 367.7–438.1 us) |
+| `Create+Delete` churn (4t + 1 viewer) | 27,994 ops/s (p99 686.7 us, max 30.4 ms) | 26,058 ops/s (p99 734.1 us, max 29.6 ms) | 27,218 ops/s (p99 631.2 us, max 26.6 ms) | 26,058–27,994 ops/s (p99 631.2–734.1 us) |
+| Viewer during churn | 1,431 pg/s (p50 415.6 us, p99 26.4 ms) | 2,055 pg/s (p50 123.0 us, p99 888.0 us) | 2,484 pg/s (p50 105.0 us, p99 702.8 us) | 1,431–2,484 pg/s (p50 105.0–415.6 us) |
+| `ObjectScan` 500k ns, start (300 pg) | p50 344.8 / p99 597.1 / max 790.1 us | p50 37.6 / p99 238.4 / max 450.2 us | p50 354.3 / p99 574.1 / max 690.2 us | p50 37.6–354.3 us, p99 238.4–597.1 us |
+| `ObjectScan` 500k ns, middle (300 pg) | p50 37.3 / p99 58.1 / max 173.6 us | p50 37.9 / p99 51.4 / max 70.5 us | p50 37.7 / p99 51.3 / max 59.7 us | p50 37.3–37.9 us, p99 51.3–58.1 us |
+| `ObjectScan` 500k ns, end (300 pg) | p50 38.0 / p99 50.7 / max 53.8 us | p50 38.2 / p99 48.0 / max 56.7 us | p50 37.9 / p99 48.9 / max 55.0 us | p50 37.9–38.2 us, p99 48.0–50.7 us |
+| `ListObjects` 500k ns (1 frame, 5 runs) | med 488.51 ms (457.72–499.08) | med 483.46 ms (454.38–487.20) | med 494.84 ms (460.81–514.44) | med 483.46–494.84 ms |
+| **MODEL** `HashMap<(String,String),u64>` (clone) | 431.9 ns/op (2.32 M/s) | 421.7 ns/op (2.37 M/s) | 435.8 ns/op (2.29 M/s) | 421.7–435.8 ns/op |
+| **MODEL** `HashMap<(String,String),u64>` (zero-alloc) | 420.9 ns/op (2.38 M/s) | 408.1 ns/op (2.45 M/s) | 421.2 ns/op (2.37 M/s) | 408.1–421.2 ns/op |
+| **MODEL** `HashMap<String,BTreeMap<String,u64>>` (chosen) | 598.7 ns/op (1.67 M/s) | 597.1 ns/op (1.67 M/s) | 594.5 ns/op (1.68 M/s) | 594.5–598.7 ns/op |
+| **MODEL** `BTreeMap<(String,String),u64>` (alt, zero-alloc) | 900.5 ns/op (1.11 M/s) | 868.2 ns/op (1.15 M/s) | 917.1 ns/op (1.09 M/s) | 868.2–917.1 ns/op |
+| **MODEL** `BTreeMap<(String,String),u64>` (alt, clone) | 913.7 ns/op (1.09 M/s) | 904.8 ns/op (1.11 M/s) | 932.4 ns/op (1.07 M/s) | 904.8–932.4 ns/op |
+
+### What the numbers show and do not show
+
+- **Existing-name lookup (`CreateOrOpenObject` and `OpenObject`):** In the in-process model at 1,000,000 cold-cache random entries, over the nine full runs in this entry, `HashMap<String, BTreeMap<String, u64>>` costs `592–653 ns/op` versus `422–458 ns/op` for `HashMap<(String, String), u64>` (clone) and `408–478 ns/op` (zero-alloc): `158–198 ns` more than the clone lookup, run by run. `BTreeMap<(String, String), u64>` costs `855–941 ns/op`. Through the loopback TCP service, a single RPC round-trip is ~25 us, so the map difference disappears into transport and shared-host variance: across three alternating base/new pairs, `new / base` is `0.910–1.114` (median `0.996`), and p99 is `39.0–39.9 us` vs `38.3–45.2 us`. `OpenObject` matches `CreateOrOpenObject` existing (`146.6–153.4k ops/s`, p50 `24.7–24.9 us`, p99 `38.7–39.1 us` in the first three runs).
+- **Page latency vs `ListObjects`:** Over the nine full runs, an `ObjectScan` page of 200 objects takes `37.1–50.4 us` p50 at the middle and end of a 500,000-object namespace and `28.1–59.0 us` at any cursor of a 1,000-object namespace. At the start cursor of the large namespace, which is the first phase after seeding, three runs show `345–356 us` and six `37.6–46.6 us`; whole phases shift like this on this shared host in the crate's other loopback benchmarks. On the same 500,000-object namespace in a 1,000,000-object catalog, `ListObjects` takes `483–543 ms` median, because it scans all 1,000,000 `by_id` entries and ships ~16 MiB in one frame.
+- **Writer contention during continuous scanning:** Four writer threads doing creates and deletes drop from `45.3–62.9k ops/s` (p50 `25.1–25.2 us`, p99 `367.7–438.1 us`) without a viewer to `26.1–28.0k ops/s` (p50 `25.5–26.0 us`, p99 `631.2–734.1 us`) while one viewer continuously walks `ObjectScan` at `1,431–2,484 pages/s`. Writers stay sub-millisecond at p99. Both rows carry a `max` of ~26–30 ms. The later runs below look at where it comes from.
+- **Not shown:** durability (`fdatasync` WAL or Raft quorum commits), mTLS overhead, worst-case kind-filter pages hitting the 4,096-examined cap on every page, queues with large numbers of unswept expired messages, arm64, or an idle host.
+
+### Three further runs: the reaper's pass, and the churn rows on a small catalog
+
+Added to the bench after the three runs above, and run three more times with the same command at the same tree (1-minute load `4.39–8.89`): the time of one `DataService::tick_reaper` call, which the server's reaper thread makes every 25 ms, and the two churn rows repeated on a 10,000-object catalog. The other rows of these runs are in the raw output at the end of this entry and are not in the table above.
+
+| Row | Run 1 | Run 2 | Run 3 |
+|---|---|---|---|
+| Reaper tick, 1,000,000-object catalog (median of 5 calls) | 86.650 ms | 92.377 ms | 94.691 ms |
+| Reaper tick, 10,000-object catalog | 0.311 ms | 0.243 ms | 0.270 ms |
+| Churn, 1,000,000 objects, no viewer | 43,604 ops/s (p99 425.6 us, max 28.6 ms) | 75,000 ops/s (p99 68.5 us, max 39.3 ms) | 66,641 ops/s (p99 71.6 us, max 32.2 ms) |
+| Churn, 1,000,000 objects, one viewer | 30,699 ops/s (p99 672.9 us, max 29.2 ms) | 34,916 ops/s (p99 316.1 us, max 41.2 ms) | 34,781 ops/s (p99 501.6 us, max 30.8 ms) |
+| Churn, 10,000 objects, no viewer | 150,215 ops/s (p99 56.6 us, max 3.1 ms) | 147,407 ops/s (p99 46.6 us, max 4.3 ms) | 130,297 ops/s (p99 61.9 us, max 4.3 ms) |
+| Churn, 10,000 objects, one viewer | 121,654 ops/s (p99 70.5 us, max 5.0 ms) | 134,230 ops/s (p99 59.7 us, max 1.2 ms) | 127,410 ops/s (p99 61.3 us, max 5.1 ms) |
+| Viewer during churn, 10,000 objects | 15,660 pages/s (p50 58.2 us) | 10,527 pages/s (p50 38.8 us) | 21,188 pages/s (p50 41.3 us) |
+
+These rows are kept as they ran. The first review found three things wrong with how they were measured: the tick was timed while the server's own reaper thread was also running, so calls collided (the `131.753 ms` maximum in run 3); the small catalog had 100 objects per namespace, so its viewer read half pages; and the viewer started before the writers. The statements below rest on the runs of the next section instead.
+
+### Three runs after the first review (`944a276a`)
+
+The bench now times the reaper tick before the server and its reaper thread start, gives the small catalog 10 namespaces of 1,000 objects so the viewer reads pages of 200, and starts the viewer on the same barrier as the writers. Same command, three runs (1-minute load `6.32–7.61`). The other rows are in the raw output at the end of this entry.
+
+| Row | Run 1 | Run 2 | Run 3 |
+|---|---|---|---|
+| Reaper tick alone, 1,000,000-object catalog (median of 5 calls; range) | 107.394 ms (105.901–111.812) | 108.329 ms (105.040–112.571) | 109.847 ms (107.911–114.796) |
+| Reaper tick alone, 10,000-object catalog | 0.294 ms (0.285–0.525) | 0.326 ms (0.301–0.519) | 0.300 ms (0.277–0.551) |
+| Churn, 1,000,000 objects, no viewer | 35,312 ops/s (p99 469.9 us, max 41.5 ms) | 45,443 ops/s (p99 419.5 us, max 41.2 ms) | 52,862 ops/s (p99 411.9 us, max 41.4 ms) |
+| Churn, 1,000,000 objects, one viewer | 25,134 ops/s (p99 654.1 us, max 43.7 ms) | 27,639 ops/s (p99 665.6 us, max 44.9 ms) | 23,514 ops/s (p99 665.5 us, max 42.0 ms) |
+| Viewer / no viewer, 1,000,000 objects | 0.71 | 0.61 | 0.44 |
+| Churn, 10,000 objects, no viewer | 127,206 ops/s (p99 146.5 us, max 5.3 ms) | 141,919 ops/s (p99 49.4 us, max 5.2 ms) | 123,577 ops/s (p99 152.8 us, max 5.8 ms) |
+| Churn, 10,000 objects, one viewer | 114,790 ops/s (p99 308.9 us, max 5.3 ms) | 97,451 ops/s (p99 368.1 us, max 1.6 ms) | 109,745 ops/s (p99 338.7 us, max 1.1 ms) |
+| Viewer / no viewer, 10,000 objects | 0.90 | 0.69 | 0.89 |
+| Viewer during churn, 10,000 objects | 6,279 pages/s (p50 51.7 us) | 4,410 pages/s (p50 81.4 us) | 2,642 pages/s (p50 405.8 us) |
+
+- **The reaper's tick.** Timed alone, one `tick_reaper` call takes `105–115 ms` at 1,000,000 objects (medians `107.4–109.8 ms`), four times the 25 ms between ticks, and `0.28–0.55 ms` at 10,000. It makes two passes over the catalog under its read lock (one collects the rings and, since #1752, reads a flag in every dict to find those holding a scan index; one clones every entry) and then visits every cloned entry outside the lock; the time under the lock was not measured separately. This is the service as it is on `main`, not part of this change. The reviewer timed the same call alone on this branch before `main` was merged into it and got medians of `86.8–88.8 ms`; those runs and these were not made back to back, so the difference is not attributed here (#1802).
+- **The viewer's cost, small catalog.** With full pages, one viewer walking continuously leaves creates and deletes at `0.90`, `0.69` and `0.89` of their throughput (`97.5–114.8k` against `123.6–141.9k ops/s`; the ranges do not overlap) and raises their p99 from `49–153 us` to `309–368 us`. A fourth run, by the second reviewer at a lower load (`5.4–5.8`; its output is in the review on the pull request, not here), gave `0.89` with a p99 of `65 us` beside `53 us`: the ratio holds, the p99 moves with the host. The half-page rows of the previous section (`0.81–0.98`, overlapping ranges) understated it.
+- **At 1,000,000 objects** creates and deletes do `35.3–52.9k ops/s` without a viewer and `23.5–27.6k` with one (`0.44–0.71`), with a `max` of `41–45 ms` either way against `1–6 ms` on the small catalog. No run has the reaper off, so these runs do not separate the reaper's passes, the viewer's read lock and the larger working set of the catalog from one another.
+
+### Decision
+
+- **Adopted: `CatalogState.by_name` as a map from namespace to an ordered map of names**, replacing the hash map keyed by `(namespace, name)`. Opening an existing name through the service is unchanged within the spread (`new / base` `0.910`, `0.996`, `1.114` over three alternating pairs), and the model's extra `158–198 ns` per lookup is under 1 percent of a 25 us request. One structure owns the names; `ObjectScan` reads a page from it in `37–50 us` p50 at the middle and end of a 500,000-object namespace, where `ListObjects` takes `483–543 ms`.
+- **Rejected: one ordered map keyed by `(namespace, name)`.** In the model it costs `855–941 ns` per lookup against `592–653 ns`, and a lookup has to build an owned key or go through a borrow wrapper.
+- **Accepted cost:** one viewer walking full pages continuously takes a tenth to a third of create and delete throughput on a 10,000-object catalog (ratios `0.69–0.90`) and raises their p99 from `49–153 us` to `309–368 us` in these runs (to `65 us` in a run at lower load). That is the worst case of the read, a walk that never pauses; a dashboard asks for a page when a person does.
+- **Not decided here, and not caused by this change:** the reaper's pass over the whole catalog on every tick, `105–115 ms` at 1,000,000 objects. Creates and deletes at that size do `35–53k ops/s` against `124–142k` on the small catalog, with maxima of `41–45 ms`; how much of that is the reaper was not isolated. It is tracked in #1802.
+
+### Raw output, alternating base vs new pairs (`--only-create-or-open`)
+
+```text
+ 01:19:00 up 29 days,  7:36, 13 users,  load average: 12.34, 10.13, 8.24
+=== PAIR 1 (base then new) ===
+[base]
+=== rvisor-infra-data object_scan bench (total=1000000, namespaces=1000, per_ns=1000, big_ns=500000, big_ns_other=500000, only_create_or_open=true) ===
+seed_uniform (1000000 objects in 1000 ns): 1710.5 ms
+CreateOrOpenObject existing (4t, rand)           134901 ops/s  p50=   25.3us  p99=   45.2us  max=   667.4us  (n=100000)
+[new]
+=== rvisor-infra-data object_scan bench (total=1000000, namespaces=1000, per_ns=1000, big_ns=500000, big_ns_other=500000, only_create_or_open=true) ===
+seed_uniform (1000000 objects in 1000 ns): 1713.5 ms
+CreateOrOpenObject existing (4t, rand)           150327 ops/s  p50=   25.3us  p99=   39.0us  max=   633.1us  (n=100000)
+=== PAIR 2 (new then base) ===
+[new]
+=== rvisor-infra-data object_scan bench (total=1000000, namespaces=1000, per_ns=1000, big_ns=500000, big_ns_other=500000, only_create_or_open=true) ===
+seed_uniform (1000000 objects in 1000 ns): 1480.8 ms
+CreateOrOpenObject existing (4t, rand)           143711 ops/s  p50=   25.1us  p99=   39.9us  max=   659.3us  (n=100000)
+[base]
+=== rvisor-infra-data object_scan bench (total=1000000, namespaces=1000, per_ns=1000, big_ns=500000, big_ns_other=500000, only_create_or_open=true) ===
+seed_uniform (1000000 objects in 1000 ns): 1667.8 ms
+CreateOrOpenObject existing (4t, rand)           158004 ops/s  p50=   24.5us  p99=   38.3us  max=   638.0us  (n=100000)
+=== PAIR 3 (base then new) ===
+[base]
+=== rvisor-infra-data object_scan bench (total=1000000, namespaces=1000, per_ns=1000, big_ns=500000, big_ns_other=500000, only_create_or_open=true) ===
+seed_uniform (1000000 objects in 1000 ns): 1689.8 ms
+CreateOrOpenObject existing (4t, rand)           151544 ops/s  p50=   24.5us  p99=   39.7us  max=   768.0us  (n=100000)
+[new]
+=== rvisor-infra-data object_scan bench (total=1000000, namespaces=1000, per_ns=1000, big_ns=500000, big_ns_other=500000, only_create_or_open=true) ===
+seed_uniform (1000000 objects in 1000 ns): 1480.0 ms
+CreateOrOpenObject existing (4t, rand)           150932 ops/s  p50=   25.3us  p99=   39.4us  max=   664.9us  (n=100000)
+ 01:19:24 up 29 days,  7:37, 13 users,  load average: 11.00, 10.02, 8.26
+```
+
+### Raw output, 3 full runs + smoke run (`07ffef4f`)
+
+```text
+ 01:19:36 up 29 days,  7:37, 12 users,  load average: 10.62, 9.97, 8.26
+=== FULL RUN 1/3 ===
+=== rvisor-infra-data object_scan bench (total=1000000, namespaces=1000, per_ns=1000, big_ns=500000, big_ns_other=500000, only_create_or_open=false) ===
+seed_uniform (1000000 objects in 1000 ns): 1456.5 ms
+CreateOrOpenObject existing (4t, rand)           145528 ops/s  p50=   25.2us  p99=   40.3us  max=   613.3us  (n=100000)
+OpenObject existing (4t, rand)                   146566 ops/s  p50=   24.8us  p99=   39.0us  max=   652.6us  (n=100000)
+ObjectScan 1000-obj ns (start)               rows=200  p50=   40.8us  p99=  529.9us  max=   611.5us  (pages=300)
+ObjectScan 1000-obj ns (middle)              rows=200  p50=   39.6us  p99=   54.6us  max=    60.3us  (pages=300)
+ObjectScan 1000-obj ns (end)                 rows=199  p50=   39.6us  p99=   54.2us  max=    55.4us  (pages=300)
+Create+Delete churn (4t, no viewer)               62945 ops/s  p50=   25.1us  p99=  367.7us  max= 29821.7us  (n=40000)
+Create+Delete churn (4t + 1 viewer)               27994 ops/s  p50=   25.5us  p99=  686.7us  max= 30406.9us  (n=40000)
+  viewer while writers ran                         1431 pg/s   p50=  415.6us  p99=26446.2us  max= 29830.2us  (pages=2045)
+
+seed_big_ns (500000 in ns500k + 500000 in other ns): 1106.1 ms
+ObjectScan 500000-obj ns (start)             rows=200  p50=  344.8us  p99=  597.1us  max=   790.1us  (pages=300)
+ObjectScan 500000-obj ns (middle)            rows=200  p50=   37.3us  p99=   58.1us  max=   173.6us  (pages=300)
+ObjectScan 500000-obj ns (end)               rows=199  p50=   38.0us  p99=   50.7us  max=    53.8us  (pages=300)
+ListObjects (500000-obj ns, 1 frame)         rows=500000  min= 457.72ms  med= 488.51ms  max= 499.08ms  (runs=5)
+
+--- MODEL (in-process, NOT the service): 1000000 random lookups over 1000000 entries (1000 namespaces x 1000) ---
+MODEL HashMap<(String,String),u64> (clone lookup)     431.88 ms   431.9 ns/op    2.32 M/s
+MODEL HashMap<(String,String),u64> (zero-alloc)       420.91 ms   420.9 ns/op    2.38 M/s
+MODEL HashMap<String,BTreeMap<String,u64>> [chosen]   598.69 ms   598.7 ns/op    1.67 M/s
+MODEL BTreeMap<(String,String),u64> [alt, zero-alloc]  900.54 ms   900.5 ns/op    1.11 M/s
+MODEL BTreeMap<(String,String),u64> [alt, clone]      913.73 ms   913.7 ns/op    1.09 M/s
+=== FULL RUN 2/3 ===
+=== rvisor-infra-data object_scan bench (total=1000000, namespaces=1000, per_ns=1000, big_ns=500000, big_ns_other=500000, only_create_or_open=false) ===
+seed_uniform (1000000 objects in 1000 ns): 1489.5 ms
+CreateOrOpenObject existing (4t, rand)           148723 ops/s  p50=   25.2us  p99=   39.9us  max=   594.1us  (n=100000)
+OpenObject existing (4t, rand)                   153403 ops/s  p50=   24.9us  p99=   39.1us  max=   389.3us  (n=100000)
+ObjectScan 1000-obj ns (start)               rows=200  p50=   39.3us  p99=   68.3us  max=   379.3us  (pages=300)
+ObjectScan 1000-obj ns (middle)              rows=200  p50=   39.2us  p99=   53.2us  max=    59.1us  (pages=300)
+ObjectScan 1000-obj ns (end)                 rows=199  p50=   39.1us  p99=   53.7us  max=    61.1us  (pages=300)
+Create+Delete churn (4t, no viewer)               50933 ops/s  p50=   25.2us  p99=  418.1us  max= 28839.3us  (n=40000)
+Create+Delete churn (4t + 1 viewer)               26058 ops/s  p50=   25.7us  p99=  734.1us  max= 29562.8us  (n=40000)
+  viewer while writers ran                         2055 pg/s   p50=  123.0us  p99=  888.0us  max= 28908.0us  (pages=3155)
+
+seed_big_ns (500000 in ns500k + 500000 in other ns): 1106.1 ms
+ObjectScan 500000-obj ns (start)             rows=200  p50=   37.6us  p99=  238.4us  max=   450.2us  (pages=300)
+ObjectScan 500000-obj ns (middle)            rows=200  p50=   37.9us  p99=   51.4us  max=    70.5us  (pages=300)
+ObjectScan 500000-obj ns (end)               rows=199  p50=   38.2us  p99=   48.0us  max=    56.7us  (pages=300)
+ListObjects (500000-obj ns, 1 frame)         rows=500000  min= 454.38ms  med= 483.46ms  max= 487.20ms  (runs=5)
+
+--- MODEL (in-process, NOT the service): 1000000 random lookups over 1000000 entries (1000 namespaces x 1000) ---
+MODEL HashMap<(String,String),u64> (clone lookup)     421.67 ms   421.7 ns/op    2.37 M/s
+MODEL HashMap<(String,String),u64> (zero-alloc)       408.12 ms   408.1 ns/op    2.45 M/s
+MODEL HashMap<String,BTreeMap<String,u64>> [chosen]   597.09 ms   597.1 ns/op    1.67 M/s
+MODEL BTreeMap<(String,String),u64> [alt, zero-alloc]  868.20 ms   868.2 ns/op    1.15 M/s
+MODEL BTreeMap<(String,String),u64> [alt, clone]      904.82 ms   904.8 ns/op    1.11 M/s
+=== FULL RUN 3/3 ===
+=== rvisor-infra-data object_scan bench (total=1000000, namespaces=1000, per_ns=1000, big_ns=500000, big_ns_other=500000, only_create_or_open=false) ===
+seed_uniform (1000000 objects in 1000 ns): 1500.7 ms
+CreateOrOpenObject existing (4t, rand)           154587 ops/s  p50=   25.0us  p99=   39.4us  max=   645.0us  (n=100000)
+OpenObject existing (4t, rand)                   149550 ops/s  p50=   24.7us  p99=   38.7us  max=   638.3us  (n=100000)
+ObjectScan 1000-obj ns (start)               rows=200  p50=   39.6us  p99=   75.5us  max=   327.3us  (pages=300)
+ObjectScan 1000-obj ns (middle)              rows=200  p50=   39.4us  p99=   52.7us  max=    62.0us  (pages=300)
+ObjectScan 1000-obj ns (end)                 rows=199  p50=   39.5us  p99=   52.6us  max=    55.4us  (pages=300)
+Create+Delete churn (4t, no viewer)               45343 ops/s  p50=   25.1us  p99=  438.1us  max= 25690.8us  (n=40000)
+Create+Delete churn (4t + 1 viewer)               27218 ops/s  p50=   26.0us  p99=  631.2us  max= 26637.4us  (n=40000)
+  viewer while writers ran                         2484 pg/s   p50=  105.0us  p99=  702.8us  max= 26205.0us  (pages=3650)
+
+seed_big_ns (500000 in ns500k + 500000 in other ns): 1104.1 ms
+ObjectScan 500000-obj ns (start)             rows=200  p50=  354.3us  p99=  574.1us  max=   690.2us  (pages=300)
+ObjectScan 500000-obj ns (middle)            rows=200  p50=   37.7us  p99=   51.3us  max=    59.7us  (pages=300)
+ObjectScan 500000-obj ns (end)               rows=199  p50=   37.9us  p99=   48.9us  max=    55.0us  (pages=300)
+ListObjects (500000-obj ns, 1 frame)         rows=500000  min= 460.81ms  med= 494.84ms  max= 514.44ms  (runs=5)
+
+--- MODEL (in-process, NOT the service): 1000000 random lookups over 1000000 entries (1000 namespaces x 1000) ---
+MODEL HashMap<(String,String),u64> (clone lookup)     435.83 ms   435.8 ns/op    2.29 M/s
+MODEL HashMap<(String,String),u64> (zero-alloc)       421.23 ms   421.2 ns/op    2.37 M/s
+MODEL HashMap<String,BTreeMap<String,u64>> [chosen]   594.45 ms   594.5 ns/op    1.68 M/s
+MODEL BTreeMap<(String,String),u64> [alt, zero-alloc]  917.09 ms   917.1 ns/op    1.09 M/s
+MODEL BTreeMap<(String,String),u64> [alt, clone]      932.37 ms   932.4 ns/op    1.07 M/s
+=== SMOKE RUN ===
+=== rvisor-infra-data object_scan bench (total=10000, namespaces=100, per_ns=100, big_ns=5000, big_ns_other=5000, only_create_or_open=false) ===
+seed_uniform (10000 objects in 100 ns): 12.7 ms
+CreateOrOpenObject existing (4t, rand)           108928 ops/s  p50=   24.1us  p99=   55.5us  max=   521.1us  (n=4000)
+OpenObject existing (4t, rand)                    57483 ops/s  p50=   23.8us  p99=  462.3us  max=   655.9us  (n=4000)
+ObjectScan 100-obj ns (start)                rows=100  p50=   33.1us  p99=   71.3us  max=    71.3us  (pages=20)
+ObjectScan 100-obj ns (middle)               rows=49   p50=   27.9us  p99=   43.1us  max=    43.1us  (pages=20)
+ObjectScan 100-obj ns (end)                  rows=19   p50=   24.7us  p99=   29.2us  max=    29.2us  (pages=20)
+Create+Delete churn (4t, no viewer)               91491 ops/s  p50=   24.8us  p99=  323.1us  max=  5220.0us  (n=2000)
+Create+Delete churn (4t + 1 viewer)               97464 ops/s  p50=   25.4us  p99=  135.7us  max=  3557.4us  (n=2000)
+  viewer while writers ran                        19980 pg/s   p50=   40.6us  p99=   64.7us  max=  3307.9us  (pages=410)
+
+seed_big_ns (5000 in ns500k + 5000 in other ns): 10.7 ms
+ObjectScan 5000-obj ns (start)               rows=200  p50=   38.6us  p99=   47.2us  max=    47.2us  (pages=20)
+ObjectScan 5000-obj ns (middle)              rows=200  p50=   39.5us  p99=  272.0us  max=   272.0us  (pages=20)
+ObjectScan 5000-obj ns (end)                 rows=199  p50=  277.8us  p99=  473.5us  max=   473.5us  (pages=20)
+ListObjects (5000-obj ns, 1 frame)           rows=5000  min=   2.05ms  med=   2.07ms  max=   2.55ms  (runs=3)
+
+--- MODEL (in-process, NOT the service): 50000 random lookups over 10000 entries (100 namespaces x 100) ---
+MODEL HashMap<(String,String),u64> (clone lookup)       3.92 ms    78.4 ns/op   12.76 M/s
+MODEL HashMap<(String,String),u64> (zero-alloc)         2.81 ms    56.2 ns/op   17.79 M/s
+MODEL HashMap<String,BTreeMap<String,u64>> [chosen]     4.75 ms    95.0 ns/op   10.53 M/s
+MODEL BTreeMap<(String,String),u64> [alt, zero-alloc]    8.26 ms   165.2 ns/op    6.05 M/s
+MODEL BTreeMap<(String,String),u64> [alt, clone]        8.36 ms   167.2 ns/op    5.98 M/s
+ 01:20:37 up 29 days,  7:38, 13 users,  load average: 7.69, 9.37, 8.17
+```
+
+### Raw output, the three further runs (with the reaper and small-catalog rows)
+
+```text
+===== FURTHER FULL RUN 1 (before: 4.39 5.65 6.24 5/4145 3904362) =====
+=== rvisor-infra-data object_scan bench (total=1000000, namespaces=1000, per_ns=1000, big_ns=500000, big_ns_other=500000, only_create_or_open=false) ===
+seed_uniform (1000000 objects in 1000 ns): 1407.2 ms
+CreateOrOpenObject existing (4t, rand)           150140 ops/s  p50=   25.1us  p99=   39.0us  max=   712.5us  (n=100000)
+OpenObject existing (4t, rand)                   145015 ops/s  p50=   24.7us  p99=   39.7us  max=   727.1us  (n=100000)
+ObjectScan 1000-obj ns (start)               rows=200  p50=   40.0us  p99=  330.6us  max=   378.1us  (pages=300)
+ObjectScan 1000-obj ns (middle)              rows=200  p50=   40.0us  p99=   52.6us  max=    55.0us  (pages=300)
+ObjectScan 1000-obj ns (end)                 rows=199  p50=   39.9us  p99=   52.6us  max=    57.5us  (pages=300)
+Reaper tick, 1000000-object catalog              med   86.650 ms  (82.966-92.751, 5 calls)
+Create+Delete churn (4t, no viewer)               43604 ops/s  p50=   24.8us  p99=  425.6us  max= 28632.2us  (n=40000)
+Create+Delete churn (4t + 1 viewer)               30699 ops/s  p50=   25.8us  p99=  672.9us  max= 29194.3us  (n=40000)
+  viewer while writers ran                         2580 pg/s   p50=   81.9us  p99=  731.2us  max= 29009.1us  (pages=3362)
+Reaper tick, 10k catalog                         med    0.311 ms  (0.247-0.958, 5 calls)
+Create+Delete churn, 10k catalog (4t, no viewer)     150215 ops/s  p50=   23.8us  p99=   56.6us  max=  3068.0us  (n=40000)
+Create+Delete churn, 10k catalog (4t + 1 viewer)     121654 ops/s  p50=   25.8us  p99=   70.5us  max=  5040.5us  (n=40000)
+  viewer while writers ran                        15660 pg/s   p50=   58.2us  p99=  123.6us  max=  4549.8us  (pages=5149)
+
+seed_big_ns (500000 in ns500k + 500000 in other ns): 1210.2 ms
+ObjectScan 500000-obj ns (start)             rows=200  p50=   44.5us  p99=  375.7us  max=   455.8us  (pages=300)
+ObjectScan 500000-obj ns (middle)            rows=200  p50=   49.7us  p99=   87.0us  max=   172.4us  (pages=300)
+ObjectScan 500000-obj ns (end)               rows=199  p50=   50.4us  p99=  130.1us  max=   147.0us  (pages=300)
+ListObjects (500000-obj ns, 1 frame)         rows=500000  min= 481.07ms  med= 519.87ms  max= 545.33ms  (runs=5)
+
+--- MODEL (in-process, NOT the service): 1000000 random lookups over 1000000 entries (1000 namespaces x 1000) ---
+MODEL HashMap<(String,String),u64> (clone lookup)     434.79 ms   434.8 ns/op    2.30 M/s
+MODEL HashMap<(String,String),u64> (zero-alloc)       422.94 ms   422.9 ns/op    2.36 M/s
+MODEL HashMap<String,BTreeMap<String,u64>> [chosen]   603.29 ms   603.3 ns/op    1.66 M/s
+MODEL BTreeMap<(String,String),u64> [alt, zero-alloc]  884.08 ms   884.1 ns/op    1.13 M/s
+MODEL BTreeMap<(String,String),u64> [alt, clone]      923.88 ms   923.9 ns/op    1.08 M/s
+===== END FURTHER FULL RUN 1 exit=0 (after: 7.55 6.28 6.44 4/4130 3911072) =====
+===== FURTHER FULL RUN 2 (before: 7.55 6.28 6.44 4/4130 3911073) =====
+=== rvisor-infra-data object_scan bench (total=1000000, namespaces=1000, per_ns=1000, big_ns=500000, big_ns_other=500000, only_create_or_open=false) ===
+seed_uniform (1000000 objects in 1000 ns): 1506.1 ms
+CreateOrOpenObject existing (4t, rand)           146270 ops/s  p50=   25.5us  p99=   40.6us  max=   708.6us  (n=100000)
+OpenObject existing (4t, rand)                   150786 ops/s  p50=   24.9us  p99=   40.5us  max=   621.4us  (n=100000)
+ObjectScan 1000-obj ns (start)               rows=200  p50=   40.3us  p99=  331.6us  max=   355.3us  (pages=300)
+ObjectScan 1000-obj ns (middle)              rows=200  p50=   40.9us  p99=   57.6us  max=    60.3us  (pages=300)
+ObjectScan 1000-obj ns (end)                 rows=199  p50=   41.0us  p99=   51.9us  max=    55.4us  (pages=300)
+Reaper tick, 1000000-object catalog              med   92.377 ms  (90.191-96.442, 5 calls)
+Create+Delete churn (4t, no viewer)               75000 ops/s  p50=   25.0us  p99=   68.5us  max= 39269.3us  (n=40000)
+Create+Delete churn (4t + 1 viewer)               34916 ops/s  p50=   36.1us  p99=  316.1us  max= 41218.9us  (n=40000)
+  viewer while writers ran                         3985 pg/s   p50=  120.1us  p99=  407.8us  max= 41223.8us  (pages=4565)
+Reaper tick, 10k catalog                         med    0.243 ms  (0.223-0.447, 5 calls)
+Create+Delete churn, 10k catalog (4t, no viewer)     147407 ops/s  p50=   24.6us  p99=   46.6us  max=  4254.8us  (n=40000)
+Create+Delete churn, 10k catalog (4t + 1 viewer)     134230 ops/s  p50=   25.8us  p99=   59.7us  max=  1249.2us  (n=40000)
+  viewer while writers ran                        10527 pg/s   p50=   38.8us  p99=  550.1us  max=   970.4us  (pages=3137)
+
+seed_big_ns (500000 in ns500k + 500000 in other ns): 1102.8 ms
+ObjectScan 500000-obj ns (start)             rows=200  p50=   46.6us  p99=  590.7us  max=   632.4us  (pages=300)
+ObjectScan 500000-obj ns (middle)            rows=200  p50=   38.3us  p99=   51.1us  max=    53.9us  (pages=300)
+ObjectScan 500000-obj ns (end)               rows=199  p50=   38.2us  p99=   51.2us  max=    53.6us  (pages=300)
+ListObjects (500000-obj ns, 1 frame)         rows=500000  min= 471.24ms  med= 501.60ms  max= 506.78ms  (runs=5)
+
+--- MODEL (in-process, NOT the service): 1000000 random lookups over 1000000 entries (1000 namespaces x 1000) ---
+MODEL HashMap<(String,String),u64> (clone lookup)     455.76 ms   455.8 ns/op    2.19 M/s
+MODEL HashMap<(String,String),u64> (zero-alloc)       435.38 ms   435.4 ns/op    2.30 M/s
+MODEL HashMap<String,BTreeMap<String,u64>> [chosen]   653.38 ms   653.4 ns/op    1.53 M/s
+MODEL BTreeMap<(String,String),u64> [alt, zero-alloc]  903.33 ms   903.3 ns/op    1.11 M/s
+MODEL BTreeMap<(String,String),u64> [alt, clone]      931.51 ms   931.5 ns/op    1.07 M/s
+===== END FURTHER FULL RUN 2 exit=0 (after: 7.53 6.37 6.46 8/4196 3921837) =====
+===== FURTHER FULL RUN 3 (before: 7.53 6.37 6.46 8/4196 3921838) =====
+=== rvisor-infra-data object_scan bench (total=1000000, namespaces=1000, per_ns=1000, big_ns=500000, big_ns_other=500000, only_create_or_open=false) ===
+seed_uniform (1000000 objects in 1000 ns): 1517.1 ms
+CreateOrOpenObject existing (4t, rand)           145755 ops/s  p50=   25.5us  p99=   43.0us  max=   628.2us  (n=100000)
+OpenObject existing (4t, rand)                   151038 ops/s  p50=   25.3us  p99=   44.6us  max=   752.9us  (n=100000)
+ObjectScan 1000-obj ns (start)               rows=200  p50=   29.4us  p99=   54.1us  max=    94.6us  (pages=300)
+ObjectScan 1000-obj ns (middle)              rows=200  p50=   28.8us  p99=   41.7us  max=    44.7us  (pages=300)
+ObjectScan 1000-obj ns (end)                 rows=199  p50=   28.1us  p99=   40.9us  max=    66.2us  (pages=300)
+Reaper tick, 1000000-object catalog              med   94.691 ms  (88.884-131.753, 5 calls)
+Create+Delete churn (4t, no viewer)               66641 ops/s  p50=   26.1us  p99=   71.6us  max= 32175.3us  (n=40000)
+Create+Delete churn (4t + 1 viewer)               34781 ops/s  p50=   29.1us  p99=  501.6us  max= 30844.0us  (n=40000)
+  viewer while writers ran                         4450 pg/s   p50=   83.6us  p99=  576.5us  max= 30530.1us  (pages=5118)
+Reaper tick, 10k catalog                         med    0.270 ms  (0.233-0.431, 5 calls)
+Create+Delete churn, 10k catalog (4t, no viewer)     130297 ops/s  p50=   24.8us  p99=   61.9us  max=  4262.7us  (n=40000)
+Create+Delete churn, 10k catalog (4t + 1 viewer)     127410 ops/s  p50=   26.1us  p99=   61.3us  max=  5149.6us  (n=40000)
+  viewer while writers ran                        21188 pg/s   p50=   41.3us  p99=   91.1us  max=  4736.9us  (pages=6652)
+
+seed_big_ns (500000 in ns500k + 500000 in other ns): 1210.4 ms
+ObjectScan 500000-obj ns (start)             rows=200  p50=   44.3us  p99=  708.1us  max=   767.3us  (pages=300)
+ObjectScan 500000-obj ns (middle)            rows=200  p50=   39.9us  p99=  520.0us  max=   744.5us  (pages=300)
+ObjectScan 500000-obj ns (end)               rows=199  p50=   38.8us  p99=  483.2us  max=   513.1us  (pages=300)
+ListObjects (500000-obj ns, 1 frame)         rows=500000  min= 525.18ms  med= 542.59ms  max= 566.97ms  (runs=5)
+
+--- MODEL (in-process, NOT the service): 1000000 random lookups over 1000000 entries (1000 namespaces x 1000) ---
+MODEL HashMap<(String,String),u64> (clone lookup)     457.81 ms   457.8 ns/op    2.18 M/s
+MODEL HashMap<(String,String),u64> (zero-alloc)       478.20 ms   478.2 ns/op    2.09 M/s
+MODEL HashMap<String,BTreeMap<String,u64>> [chosen]   628.38 ms   628.4 ns/op    1.59 M/s
+MODEL BTreeMap<(String,String),u64> [alt, zero-alloc]  940.87 ms   940.9 ns/op    1.06 M/s
+MODEL BTreeMap<(String,String),u64> [alt, clone]      926.53 ms   926.5 ns/op    1.08 M/s
+===== END FURTHER FULL RUN 3 exit=0 (after: 8.89 6.78 6.60 7/4219 3928525) =====
+```
+
+### Raw output, the three runs after the first review (`944a276a`)
+
+```text
+===== REVIEW-FIX FULL RUN 1 (before: 7.57 7.16 6.68 8/4136 389681) =====
+=== rvisor-infra-data object_scan bench (total=1000000, namespaces=1000, per_ns=1000, big_ns=500000, big_ns_other=500000, only_create_or_open=false) ===
+seed_uniform (1000000 objects in 1000 ns): 1460.3 ms
+Reaper tick, 1000000-object catalog              med  107.394 ms  (105.901-111.812, 5 calls)
+CreateOrOpenObject existing (4t, rand)           149907 ops/s  p50=   25.1us  p99=   39.2us  max=   606.6us  (n=100000)
+OpenObject existing (4t, rand)                   152567 ops/s  p50=   24.9us  p99=   38.5us  max=   553.4us  (n=100000)
+ObjectScan 1000-obj ns (start)               rows=200  p50=   39.8us  p99=   87.7us  max=   441.1us  (pages=300)
+ObjectScan 1000-obj ns (middle)              rows=200  p50=   39.5us  p99=   53.1us  max=    55.7us  (pages=300)
+ObjectScan 1000-obj ns (end)                 rows=199  p50=   39.4us  p99=   58.8us  max=   411.3us  (pages=300)
+Create+Delete churn (4t, no viewer)               35312 ops/s  p50=   25.1us  p99=  469.9us  max= 41531.8us  (n=40000)
+Create+Delete churn (4t + 1 viewer)               25134 ops/s  p50=   25.7us  p99=  654.1us  max= 43725.6us  (n=40000)
+  viewer while writers ran                         1235 pg/s   p50=  415.3us  p99=29358.8us  max= 42897.8us  (pages=1965)
+Reaper tick, 10k catalog                         med    0.294 ms  (0.285-0.525, 5 calls)
+Create+Delete churn, 10k catalog (4t, no viewer)     127206 ops/s  p50=   24.6us  p99=  146.5us  max=  5310.7us  (n=40000)
+Create+Delete churn, 10k catalog (4t + 1 viewer)     114790 ops/s  p50=   24.8us  p99=  308.9us  max=  5337.7us  (n=40000)
+  viewer while writers ran                         6279 pg/s   p50=   51.7us  p99=  609.3us  max=  4682.7us  (pages=2188)
+seed_big_ns (500000 in ns500k + 500000 in other ns): 1108.5 ms
+ObjectScan 500000-obj ns (start)             rows=200  p50=  355.6us  p99=  633.6us  max=   703.1us  (pages=300)
+ObjectScan 500000-obj ns (middle)            rows=200  p50=   37.5us  p99=   50.8us  max=    54.5us  (pages=300)
+ObjectScan 500000-obj ns (end)               rows=199  p50=   37.1us  p99=   48.9us  max=    63.2us  (pages=300)
+ListObjects (500000-obj ns, 1 frame)         rows=500000  min= 461.10ms  med= 490.52ms  max= 505.47ms  (runs=5)
+--- MODEL (in-process, NOT the service): 1000000 random lookups over 1000000 entries (1000 namespaces x 1000) ---
+MODEL HashMap<(String,String),u64> (clone lookup)     438.96 ms   439.0 ns/op    2.28 M/s
+MODEL HashMap<(String,String),u64> (zero-alloc)       410.07 ms   410.1 ns/op    2.44 M/s
+MODEL HashMap<String,BTreeMap<String,u64>> [chosen]   620.20 ms   620.2 ns/op    1.61 M/s
+MODEL BTreeMap<(String,String),u64> [alt, zero-alloc]  934.28 ms   934.3 ns/op    1.07 M/s
+MODEL BTreeMap<(String,String),u64> [alt, clone]      941.27 ms   941.3 ns/op    1.06 M/s
+===== END REVIEW-FIX FULL RUN 1 exit=0 (after: 7.61 7.23 6.71 11/4180 398110) =====
+===== REVIEW-FIX FULL RUN 2 (before: 7.61 7.23 6.71 19/4180 398111) =====
+=== rvisor-infra-data object_scan bench (total=1000000, namespaces=1000, per_ns=1000, big_ns=500000, big_ns_other=500000, only_create_or_open=false) ===
+seed_uniform (1000000 objects in 1000 ns): 1465.4 ms
+Reaper tick, 1000000-object catalog              med  108.329 ms  (105.040-112.571, 5 calls)
+CreateOrOpenObject existing (4t, rand)           146298 ops/s  p50=   25.3us  p99=   40.2us  max=   638.6us  (n=100000)
+OpenObject existing (4t, rand)                   150120 ops/s  p50=   24.9us  p99=   39.0us  max=   574.1us  (n=100000)
+ObjectScan 1000-obj ns (start)               rows=200  p50=   59.0us  p99=  512.4us  max=   581.4us  (pages=300)
+ObjectScan 1000-obj ns (middle)              rows=200  p50=   47.8us  p99=   64.0us  max=    68.1us  (pages=300)
+ObjectScan 1000-obj ns (end)                 rows=199  p50=   48.3us  p99=   65.1us  max=    69.0us  (pages=300)
+Create+Delete churn (4t, no viewer)               45443 ops/s  p50=   25.1us  p99=  419.5us  max= 41209.2us  (n=40000)
+Create+Delete churn (4t + 1 viewer)               27639 ops/s  p50=   25.6us  p99=  665.6us  max= 44902.6us  (n=40000)
+  viewer while writers ran                         1709 pg/s   p50=  301.4us  p99=  812.1us  max= 44868.5us  (pages=2474)
+Reaper tick, 10k catalog                         med    0.326 ms  (0.301-0.519, 5 calls)
+Create+Delete churn, 10k catalog (4t, no viewer)     141919 ops/s  p50=   24.6us  p99=   49.4us  max=  5158.5us  (n=40000)
+Create+Delete churn, 10k catalog (4t + 1 viewer)      97451 ops/s  p50=   24.8us  p99=  368.1us  max=  1649.6us  (n=40000)
+  viewer while writers ran                         4410 pg/s   p50=   81.4us  p99=  642.6us  max=  1514.8us  (pages=1810)
+seed_big_ns (500000 in ns500k + 500000 in other ns): 1108.0 ms
+ObjectScan 500000-obj ns (start)             rows=200  p50=   40.8us  p99=  563.7us  max=   715.4us  (pages=300)
+ObjectScan 500000-obj ns (middle)            rows=200  p50=   37.3us  p99=   51.7us  max=    54.0us  (pages=300)
+ObjectScan 500000-obj ns (end)               rows=199  p50=   37.4us  p99=   50.9us  max=    53.0us  (pages=300)
+ListObjects (500000-obj ns, 1 frame)         rows=500000  min= 463.04ms  med= 501.07ms  max= 509.54ms  (runs=5)
+--- MODEL (in-process, NOT the service): 1000000 random lookups over 1000000 entries (1000 namespaces x 1000) ---
+MODEL HashMap<(String,String),u64> (clone lookup)     433.92 ms   433.9 ns/op    2.30 M/s
+MODEL HashMap<(String,String),u64> (zero-alloc)       415.49 ms   415.5 ns/op    2.41 M/s
+MODEL HashMap<String,BTreeMap<String,u64>> [chosen]   591.81 ms   591.8 ns/op    1.69 M/s
+MODEL BTreeMap<(String,String),u64> [alt, zero-alloc]  854.52 ms   854.5 ns/op    1.17 M/s
+MODEL BTreeMap<(String,String),u64> [alt, clone]      896.07 ms   896.1 ns/op    1.12 M/s
+===== END REVIEW-FIX FULL RUN 2 exit=0 (after: 6.93 7.10 6.68 12/4146 403220) =====
+===== REVIEW-FIX FULL RUN 3 (before: 6.93 7.10 6.68 19/4145 403224) =====
+=== rvisor-infra-data object_scan bench (total=1000000, namespaces=1000, per_ns=1000, big_ns=500000, big_ns_other=500000, only_create_or_open=false) ===
+seed_uniform (1000000 objects in 1000 ns): 1478.6 ms
+Reaper tick, 1000000-object catalog              med  109.847 ms  (107.911-114.796, 5 calls)
+CreateOrOpenObject existing (4t, rand)           145395 ops/s  p50=   25.2us  p99=   39.2us  max=   585.5us  (n=100000)
+OpenObject existing (4t, rand)                   152032 ops/s  p50=   24.9us  p99=   39.2us  max=   602.9us  (n=100000)
+ObjectScan 1000-obj ns (start)               rows=200  p50=   39.9us  p99=   53.0us  max=   226.7us  (pages=300)
+ObjectScan 1000-obj ns (middle)              rows=200  p50=   40.0us  p99=   57.0us  max=   107.5us  (pages=300)
+ObjectScan 1000-obj ns (end)                 rows=199  p50=   39.9us  p99=   55.6us  max=    57.8us  (pages=300)
+Create+Delete churn (4t, no viewer)               52862 ops/s  p50=   25.0us  p99=  411.9us  max= 41373.4us  (n=40000)
+Create+Delete churn (4t + 1 viewer)               23514 ops/s  p50=   25.7us  p99=  665.5us  max= 41985.8us  (n=40000)
+  viewer while writers ran                         1243 pg/s   p50=  415.0us  p99=28302.6us  max= 42131.5us  (pages=2115)
+Reaper tick, 10k catalog                         med    0.300 ms  (0.277-0.551, 5 calls)
+Create+Delete churn, 10k catalog (4t, no viewer)     123577 ops/s  p50=   24.7us  p99=  152.8us  max=  5779.7us  (n=40000)
+Create+Delete churn, 10k catalog (4t + 1 viewer)     109745 ops/s  p50=   24.6us  p99=  338.7us  max=  1062.2us  (n=40000)
+  viewer while writers ran                         2642 pg/s   p50=  405.8us  p99=  664.5us  max=  1221.8us  (pages=963)
+seed_big_ns (500000 in ns500k + 500000 in other ns): 1124.1 ms
+ObjectScan 500000-obj ns (start)             rows=200  p50=   37.9us  p99=  306.0us  max=   399.0us  (pages=300)
+ObjectScan 500000-obj ns (middle)            rows=200  p50=   37.4us  p99=   49.4us  max=    51.3us  (pages=300)
+ObjectScan 500000-obj ns (end)               rows=199  p50=   37.4us  p99=   50.0us  max=    50.8us  (pages=300)
+ListObjects (500000-obj ns, 1 frame)         rows=500000  min= 457.38ms  med= 492.28ms  max= 493.47ms  (runs=5)
+--- MODEL (in-process, NOT the service): 1000000 random lookups over 1000000 entries (1000 namespaces x 1000) ---
+MODEL HashMap<(String,String),u64> (clone lookup)     433.89 ms   433.9 ns/op    2.30 M/s
+MODEL HashMap<(String,String),u64> (zero-alloc)       410.53 ms   410.5 ns/op    2.44 M/s
+MODEL HashMap<String,BTreeMap<String,u64>> [chosen]   612.48 ms   612.5 ns/op    1.63 M/s
+MODEL BTreeMap<(String,String),u64> [alt, zero-alloc]  886.64 ms   886.6 ns/op    1.13 M/s
+MODEL BTreeMap<(String,String),u64> [alt, clone]      903.26 ms   903.3 ns/op    1.11 M/s
+===== END REVIEW-FIX FULL RUN 3 exit=0 (after: 6.32 6.95 6.64 4/4134 408356) =====
 ```

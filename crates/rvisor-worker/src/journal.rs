@@ -15,16 +15,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rvisor_protocol::{
-    Attempt, ExitRecord, JobId, JobLimits, JobRuntime, LeaderTerm, PlacementEpoch, RequestId,
-    WorkerId,
+    Attempt, BlobId, ExitRecord, JobId, JobLimits, JobRuntime, LeaderTerm, PlacementEpoch,
+    RequestId, WorkerId,
 };
 
 const JOURNAL_MAGIC: [u8; 4] = *b"RVWJ";
-/// Version 3 ends each active job with its runtime byte. It is written only while a bare job
-/// is active, so a worker without one keeps a journal the previous build still loads.
-const JOURNAL_VERSION: u16 = 3;
-/// Version 2 has no runtime byte; its jobs are all `rvisor`.
-const JOURNAL_VERSION_NO_RUNTIME: u16 = 2;
+const JOURNAL_VERSION: u16 = 4;
 const JOURNAL_FILENAME: &str = "worker-journal.bin";
 
 /// Terminal outcome of a completed spawn request persisted until its request
@@ -58,7 +54,7 @@ pub struct TombstoneRecord {
     pub deadline_unix_ms: u64,
 }
 
-/// Active sandbox metadata recorded in the worker journal for restart re-attach.
+/// Active job metadata recorded in the worker journal for restart re-attach.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ActiveSandboxRecord {
     pub job_id: JobId,
@@ -71,6 +67,15 @@ pub struct ActiveSandboxRecord {
     pub control_socket_path: PathBuf,
     pub exit_journal_path: PathBuf,
     pub runtime: JobRuntime,
+    pub is_image_build: bool,
+}
+
+/// Undelivered exit outbox entry pairing an [`ExitRecord`] with its job result
+/// [`BlobId`] (`BlobId::ZERO` when the job carries no result).
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct ExitOutboxRecord {
+    pub record: ExitRecord,
+    pub result: BlobId,
 }
 
 /// Complete durable worker state snapshot stored in `worker-journal.bin`.
@@ -80,7 +85,7 @@ pub struct JournalData {
     pub tombstones: Vec<TombstoneRecord>,
     pub active_jobs: Vec<ActiveSandboxRecord>,
     pub completed_requests: Vec<CompletedRequestRecord>,
-    pub exit_outbox: Vec<ExitRecord>,
+    pub exit_outbox: Vec<ExitOutboxRecord>,
 }
 
 /// Atomic file store for [`JournalData`] inside `--journal-dir`.
@@ -179,15 +184,6 @@ pub fn read_exit_journal(path: &Path) -> Option<ExitRecord> {
 }
 
 fn encode_journal(data: &JournalData) -> io::Result<Vec<u8>> {
-    let version = if data
-        .active_jobs
-        .iter()
-        .all(|s| s.runtime == JobRuntime::Rvisor)
-    {
-        JOURNAL_VERSION_NO_RUNTIME
-    } else {
-        JOURNAL_VERSION
-    };
     let mut payload = Vec::with_capacity(256);
     payload.extend_from_slice(&data.highest_leader_term.0.to_le_bytes());
 
@@ -214,9 +210,8 @@ fn encode_journal(data: &JournalData) -> io::Result<Vec<u8>> {
         payload.extend_from_slice(&s.deadline_unix_ms.to_le_bytes());
         put_path(&mut payload, &s.control_socket_path)?;
         put_path(&mut payload, &s.exit_journal_path)?;
-        if version == JOURNAL_VERSION {
-            payload.push(s.runtime as u8);
-        }
+        payload.push(s.runtime as u8);
+        payload.push(u8::from(s.is_image_build));
     }
 
     let completed_len = u32::try_from(data.completed_requests.len())
@@ -236,17 +231,19 @@ fn encode_journal(data: &JournalData) -> io::Result<Vec<u8>> {
     let outbox_len = u32::try_from(data.exit_outbox.len())
         .map_err(|_| io::Error::new(ErrorKind::InvalidInput, "too many exit outbox entries"))?;
     payload.extend_from_slice(&outbox_len.to_le_bytes());
-    for rec in &data.exit_outbox {
-        let encoded = rec
+    for entry in &data.exit_outbox {
+        let encoded = entry
+            .record
             .encode()
             .map_err(|e| io::Error::new(ErrorKind::InvalidData, e.to_string()))?;
         payload.extend_from_slice(&encoded);
+        payload.extend_from_slice(&entry.result.to_bytes());
     }
 
     let checksum = crc32_ieee(&payload);
     let mut out = Vec::with_capacity(12 + payload.len());
     out.extend_from_slice(&JOURNAL_MAGIC);
-    out.extend_from_slice(&version.to_le_bytes());
+    out.extend_from_slice(&JOURNAL_VERSION.to_le_bytes());
     out.extend_from_slice(&0u16.to_le_bytes());
     out.extend_from_slice(&checksum.to_le_bytes());
     out.extend_from_slice(&payload);
@@ -267,7 +264,7 @@ fn decode_journal(bytes: &[u8]) -> io::Result<JournalData> {
         ));
     }
     let version = u16::from_le_bytes([bytes[4], bytes[5]]);
-    if version != JOURNAL_VERSION && version != JOURNAL_VERSION_NO_RUNTIME {
+    if version != JOURNAL_VERSION {
         return Err(io::Error::new(
             ErrorKind::InvalidData,
             format!("unsupported worker journal version {version}"),
@@ -320,11 +317,17 @@ fn decode_journal(bytes: &[u8]) -> io::Result<JournalData> {
         let deadline_unix_ms = cur.get_u64()?;
         let control_socket_path = cur.get_path()?;
         let exit_journal_path = cur.get_path()?;
-        let runtime = if version == JOURNAL_VERSION_NO_RUNTIME {
-            JobRuntime::Rvisor
-        } else {
-            JobRuntime::from_u8(cur.get_u8()?)
-                .map_err(|e| io::Error::new(ErrorKind::InvalidData, e.to_string()))?
+        let runtime = JobRuntime::from_u8(cur.get_u8()?)
+            .map_err(|e| io::Error::new(ErrorKind::InvalidData, e.to_string()))?;
+        let is_image_build = match cur.get_u8()? {
+            0 => false,
+            1 => true,
+            v => {
+                return Err(io::Error::new(
+                    ErrorKind::InvalidData,
+                    format!("invalid is_image_build byte {v}"),
+                ));
+            }
         };
         active_jobs.push(ActiveSandboxRecord {
             job_id,
@@ -340,6 +343,7 @@ fn decode_journal(bytes: &[u8]) -> io::Result<JournalData> {
             control_socket_path,
             exit_journal_path,
             runtime,
+            is_image_build,
         });
     }
 
@@ -379,9 +383,16 @@ fn decode_journal(bytes: &[u8]) -> io::Result<JournalData> {
     let mut exit_outbox = Vec::with_capacity(outbox_count.min(4096));
     for _ in 0..outbox_count {
         let raw = cur.get_array::<{ ExitRecord::WIRE_LEN }>()?;
-        let rec = ExitRecord::decode(&raw)
+        let record = ExitRecord::decode(&raw)
             .map_err(|e| io::Error::new(ErrorKind::InvalidData, e.to_string()))?;
-        exit_outbox.push(rec);
+        let result = BlobId::from_bytes(cur.get_array::<{ BlobId::WIRE_LEN }>()?);
+        if !result.is_zero() && result.tag.algorithm().is_err() {
+            return Err(io::Error::new(
+                ErrorKind::InvalidData,
+                "invalid result blob tag in exit outbox",
+            ));
+        }
+        exit_outbox.push(ExitOutboxRecord { record, result });
     }
 
     if cur.remaining() != 0 {
@@ -494,7 +505,7 @@ fn crc32_ieee(bytes: &[u8]) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rvisor_protocol::{ExitReason, RECORD_VERSION};
+    use rvisor_protocol::{BlobClass, BlobTag, ExitReason, HashAlgorithm, RECORD_VERSION};
 
     struct TempDir(PathBuf);
 
@@ -541,6 +552,7 @@ mod tests {
                 control_socket_path: tmp.0.join("s-3-64-5.sock"),
                 exit_journal_path: tmp.0.join("s-3-64-5.exit"),
                 runtime: JobRuntime::Bare,
+                is_image_build: true,
             }],
             completed_requests: vec![
                 CompletedRequestRecord {
@@ -564,15 +576,21 @@ mod tests {
                     message: "cold boot failed".into(),
                 },
             ],
-            exit_outbox: vec![ExitRecord {
-                record_version: RECORD_VERSION,
-                job_id: JobId::new(1, 7),
-                reason: ExitReason::Exited,
-                worker_id: 9,
-                epoch: PlacementEpoch(1),
-                attempt: Attempt(1),
-                exit_code: 0,
-                exited_at_unix_ms: 1_700_000_000_000,
+            exit_outbox: vec![ExitOutboxRecord {
+                record: ExitRecord {
+                    record_version: RECORD_VERSION,
+                    job_id: JobId::new(1, 7),
+                    reason: ExitReason::Exited,
+                    worker_id: 9,
+                    epoch: PlacementEpoch(1),
+                    attempt: Attempt(1),
+                    exit_code: 0,
+                    exited_at_unix_ms: 1_700_000_000_000,
+                },
+                result: BlobId::new(
+                    BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
+                    [0x55; 32],
+                ),
             }],
         };
 
@@ -581,19 +599,14 @@ mod tests {
         let raw = fs::read(tmp.0.join(JOURNAL_FILENAME)).unwrap();
         assert_eq!(raw[4..6], JOURNAL_VERSION.to_le_bytes());
 
-        // With no bare job active the journal is the previous version, byte for byte
-        // what a build without the runtime byte wrote, and its jobs load as `rvisor`.
-        let mut sandboxes = sample.clone();
-        sandboxes.active_jobs[0].runtime = JobRuntime::Rvisor;
-        store.save(&sandboxes).unwrap();
-        let v2 = fs::read(tmp.0.join(JOURNAL_FILENAME)).unwrap();
-        assert_eq!(v2[4..6], JOURNAL_VERSION_NO_RUNTIME.to_le_bytes());
-        assert_eq!(v2.len() + 1, raw.len());
-        assert_eq!(store.load().unwrap(), sandboxes);
-        store.save(&sample).unwrap();
+        // Unsupported older journal versions are rejected cleanly.
+        let mut old_ver = raw.clone();
+        old_ver[4..6].copy_from_slice(&3u16.to_le_bytes());
+        fs::write(tmp.0.join(JOURNAL_FILENAME), &old_ver).unwrap();
+        assert!(store.load().is_err());
 
         // Corrupt a payload byte and confirm CRC detection rejects it.
-        let mut raw = fs::read(tmp.0.join(JOURNAL_FILENAME)).unwrap();
+        let mut raw = raw;
         let last = raw.len() - 1;
         raw[last] ^= 0x01;
         fs::write(tmp.0.join(JOURNAL_FILENAME), &raw).unwrap();

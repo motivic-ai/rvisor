@@ -1,4 +1,4 @@
-"""Adapter over the `rvisor` Python SDK (`RVDT` v1) supporting multi-node Raft failover.
+"""Adapter over the `rvisor` Python SDK (`RVDT`) supporting multi-node Raft failover.
 
 Maps `NotLeaderError`, `DrainingError`, and pre-send connect refusals onto `Rejected`
 (updating the active target endpoint to the hinted leader or next member) and maps
@@ -32,23 +32,6 @@ T = TypeVar("T")
 
 _SHUN_DRAINING_S = 1.0
 _SHUN_DISCONNECT_S = 0.5
-
-# Exact server message format from `crates/rvisor-infra-data/src/lock.rs`:
-#   "timed out waiting {clamped_wait}ms to acquire lock for '{holder_id}'"
-_LOCK_WAIT_TIMEOUT_PREFIX = "timed out waiting "
-_LOCK_WAIT_TIMEOUT_MARKER = "ms to acquire lock for '"
-
-
-def _is_lock_wait_timeout(exc: Exception) -> bool:
-    """Return True iff `exc` is a definite `LockAcquire` wait-deadline expiry.
-
-    `RVDT` v1 returns status 16 (`Timeout`) for both lock-wait expiry (definite
-    non-grant) and Raft proposal / WAL commit timeouts (ambiguous). Neither the
-    wire protocol nor `rvisor.errors` exposes a distinct code for wait-deadline
-    expiry, so the exact server message match is isolated here.
-    """
-    msg = str(getattr(exc, "message", ""))
-    return msg.startswith(_LOCK_WAIT_TIMEOUT_PREFIX) and _LOCK_WAIT_TIMEOUT_MARKER in msg
 
 
 def _seconds_to_ms(value: float, *, allow_zero: bool = False) -> int:
@@ -514,14 +497,6 @@ class _RvisorLock:
                 if deadline is None or time.monotonic() >= deadline:
                     return None
                 time.sleep(0.005)
-            except rv.DataTimeoutError as exc:
-                if _is_lock_wait_timeout(exc):
-                    if deadline is None or time.monotonic() >= deadline:
-                        return None
-                    continue
-                raise self._adapter._translate_error(
-                    exc, used_idx=idx, sdk_may_retry_on_reused=False
-                ) from exc
             except Exception as exc:
                 raise self._adapter._translate_error(
                     exc, used_idx=idx, sdk_may_retry_on_reused=False

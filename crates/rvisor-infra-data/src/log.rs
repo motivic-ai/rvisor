@@ -30,10 +30,10 @@ const STACK_WAL_WRITE_MAX: usize = 4096;
 /// Binary magic bytes at the start of a local data WAL file (`"RVDW"`).
 pub const DATA_WAL_MAGIC: [u8; 4] = *b"RVDW";
 
-/// Current binary WAL file format version. v2 adds the session commands and the optional
-/// standalone expiry on object creation; a v1 file is upgraded in place when opened, so older
-/// binaries reject it cleanly instead of misreading the new records.
-pub const DATA_WAL_VERSION: u16 = 2;
+/// Current binary WAL file format version. v3 accompanies the v2 queue put layout with per-message
+/// expiry (`WAL_CMD_QUEUE_PUT_V2`) and expiry drop records (`WAL_CMD_QUEUE_EXPIRE_SEQS`); older
+/// WAL files are rejected cleanly on open.
+pub const DATA_WAL_VERSION: u16 = 3;
 
 const WAL_FILE_HEADER_LEN: usize = 12;
 const WAL_RECORD_HEADER_LEN: usize = 25;
@@ -957,12 +957,7 @@ impl LocalWalDataLog {
                 )));
             }
             let ver = u16::from_le_bytes([hdr[4], hdr[5]]);
-            if ver == 1 {
-                file.seek(SeekFrom::Start(0))?;
-                file.write_all(&encode_wal_file_header())?;
-                file.sync_data()?;
-                file.seek(SeekFrom::Start(WAL_FILE_HEADER_LEN as u64))?;
-            } else if ver != DATA_WAL_VERSION {
+            if ver != DATA_WAL_VERSION {
                 return Err(DataError::InternalError(format!(
                     "unsupported WAL version {ver} in {}",
                     wal_path.display()
@@ -1717,7 +1712,7 @@ mod tests {
     }
 
     #[test]
-    fn v1_wal_is_upgraded_in_place_and_unknown_versions_are_rejected() {
+    fn unsupported_wal_versions_are_rejected() {
         let dir = fresh_dir("version");
         let wal = dir.join("data.wal");
         {
@@ -1726,21 +1721,18 @@ mod tests {
             log.append(b"record").unwrap();
         }
         let mut bytes = fs::read(&wal).unwrap();
-        bytes[4..6].copy_from_slice(&1u16.to_le_bytes());
-        fs::write(&wal, &bytes).unwrap();
-        {
-            let log =
-                LocalWalDataLog::open(&*dir, DurabilityMode::WalFdatasyncGroupCommit).unwrap();
-            assert_eq!(log.replay_from(1).unwrap().len(), 1);
-        }
-        let mut bytes = fs::read(&wal).unwrap();
         assert_eq!(bytes[4..6], DATA_WAL_VERSION.to_le_bytes());
 
-        bytes[4..6].copy_from_slice(&(DATA_WAL_VERSION + 1).to_le_bytes());
-        fs::write(&wal, &bytes).unwrap();
-        let err =
-            LocalWalDataLog::open(&*dir, DurabilityMode::WalFdatasyncGroupCommit).unwrap_err();
-        assert!(err.to_string().contains("unsupported WAL version"), "{err}");
+        for bad_ver in [1u16, 2u16, DATA_WAL_VERSION + 1] {
+            bytes[4..6].copy_from_slice(&bad_ver.to_le_bytes());
+            fs::write(&wal, &bytes).unwrap();
+            let err =
+                LocalWalDataLog::open(&*dir, DurabilityMode::WalFdatasyncGroupCommit).unwrap_err();
+            assert!(
+                err.to_string().contains("unsupported WAL version"),
+                "ver {bad_ver}: {err}"
+            );
+        }
     }
 
     fn rw_file(path: &Path) -> File {
@@ -1908,7 +1900,7 @@ mod tests {
             fs::read(dir.join("data.wal")).unwrap()
         };
         let buffered = wal_bytes(DurabilityMode::WalBuffered);
-        assert_eq!(&buffered[..6], b"RVDW\x02\x00");
+        assert_eq!(&buffered[..6], b"RVDW\x03\x00");
         assert_eq!(wal_bytes(DurabilityMode::WalFdatasyncGroupCommit), buffered);
     }
 

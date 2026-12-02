@@ -6,6 +6,7 @@
 """Prepare credential-free VM snapshots; provision one GitHub JIT runner per CI job."""
 
 import argparse
+import calendar
 from concurrent.futures import ThreadPoolExecutor
 import json
 import math
@@ -23,6 +24,8 @@ import modal
 
 HERE = Path(__file__).resolve().parent
 ARCHES = {"x86_64": "amd64", "arm64": "arm64"}
+# An ordinary job that has waited this long is ordered with the merge queue entries.
+ORDINARY_WAIT_LIMIT = 30 * 60
 
 
 class GitHubUnavailable(RuntimeError):
@@ -81,7 +84,7 @@ def gh(path, payload=None, method=None, *, missing_ok=False):
 
 def vm(app, arch, image, *args, **kwargs):
     return modal.Sandbox.create(
-        *args, app=app, image=image, runtime="vm", cpu=(2, 12), memory=(4096, 32768),
+        *args, app=app, image=image, runtime="vm", cpu=(2, 12), memory=(16384, 32768),
         timeout=2700, experimental_options={"performance_sensitive": True} if arch == "x86_64" else {},
         **kwargs,
     )
@@ -130,6 +133,65 @@ def register(repo, name, label):
     return gh(f"repos/{repo}/actions/runners/generate-jitconfig", {
         "name": name, "runner_group_id": 1, "labels": [label], "work_folder": "_work",
     })
+
+
+LAST_WORDS = """uptime
+grep -E '^(MemTotal|MemAvailable|SwapTotal|SwapFree):' /proc/meminfo
+head -n 1 /proc/pressure/memory /proc/pressure/io 2>/dev/null
+pgrep -l 'Runner\\.(Listener|Worker)' || echo 'no runner process'
+dmesg 2>/dev/null | grep -iE 'out of memory|oom-kill|killed process' | tail -n 5
+ps -eo rss=,etimes=,comm= --sort=-rss | head -n 8
+"""
+
+
+LAST_WORDS_LIMIT = 25
+# The gate in the VM holds the worker for 120 s. A shard decision not made this long after the
+# assignment is given up, and the release that follows gets the second limit, so both fit.
+RELEASE_LIMIT = 60
+RELEASE_ANSWER_LIMIT = 30
+
+
+class NoAnswer(RuntimeError):
+    """A call did not come back within the time it was given."""
+
+
+def within(limit, call):
+    # Neither `gh` nor the Modal client bounds a call from start to finish; a thread does.
+    done = []
+
+    def run():
+        try:
+            done.append((call(), None))
+        except Exception as error:
+            done.append((None, error))
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    thread.join(limit)
+    if not done:
+        raise NoAnswer(f"no answer in {limit:.0f} s")
+    if done[0][1] is not None:
+        raise done[0][1]
+    return done[0][0]
+
+
+def last_words(sb):
+    # GitHub keeps no log of a job whose runner it lost, so ask the machine before it is terminated.
+    # The client's timeout starts only once the command has; the thread bounds the whole exchange.
+    said = []
+
+    def ask():
+        try:
+            asked = sb.exec("sh", "-c", LAST_WORDS, timeout=20)
+            code = asked.wait()
+            said.append(asked.stdout.read()[-2000:] or f"nothing (exit status {code})")
+        except Exception as error:
+            said.append(f"no answer from the VM: {error}")
+
+    thread = threading.Thread(target=ask, daemon=True)
+    thread.start()
+    thread.join(LAST_WORDS_LIMIT)
+    return said[0] if said else f"no answer from the VM in {LAST_WORDS_LIMIT} s"
 
 
 def provision(repo, app, images, job, arch, label, use_memory=False, shards=False):
@@ -191,38 +253,79 @@ def provision(repo, app, images, job, arch, label, use_memory=False, shards=Fals
                 time.sleep(10)
                 continue
             if current["status"] == "completed":
+                # A step left without a conclusion means the runner stopped answering, not that a step failed.
+                if (not vm_exited and current.get("conclusion") == "failure"
+                        and any(isinstance(step, dict) and step.get("conclusion") is None
+                                for step in current.get("steps") or [])):
+                    print(f"Job {job['id']}: GitHub lost the runner; the VM says:\n{last_words(sb)}", flush=True)
                 break
             if vm_exited:
                 raise RuntimeError(f"VM {sb.object_id} exited with status {exit_code} "
                                    f"while GitHub job {job['id']} was {current['status']}")
             if not assigned:
                 if current["runner_id"] == runner_id and current["status"] == "in_progress":
+                    release = ("touch", "/run/rvisor-ci/assigned")
                     if shards and isinstance(images.get(arch), dict):
                         import live_shards
                         from shard_bench import OwnedGuests
+                        fresh = job["status"] != "in_progress"
+                        held = waited(current, time.time(), "started_at")
+                        left = RELEASE_LIMIT - (0.0 if held == math.inf else max(0.0, held))
+                        gave_up = threading.Event()
+
+                        def decide():
+                            # None for the native path, or an offer the VM now holds.
+                            proposal = live_shards.offer(repo, job, gh)
+                            if proposal and not gave_up.is_set() and live_shards.publish_offer(sb, proposal[0], fresh):
+                                return proposal
+
+                        def patiently():
+                            while True:
+                                try:
+                                    return decide()
+                                except transient as error:
+                                    if gave_up.is_set():
+                                        raise
+                                    print(f"Job {job['id']}: retrying shard preflight: {error}", flush=True)
+                                    if gave_up.wait(2):
+                                        raise
+
                         try:
-                            interrupted = (job["status"] == "in_progress" and sb.exec(
-                                "sh", "-c", 'test "$(readlink "$1/gate/owner")" = restored && ! test -f "$1/result"',
-                                "sh", live_shards.STATE).wait() == 0)
-                            if interrupted:
-                                response = ("native", "Shard supervisor restarted during this job")
-                            elif proposal := live_shards.offer(repo, job, gh):
-                                candidate, workflow = proposal
-                                if not live_shards.publish_offer(sb, candidate):
-                                    candidate = None
+                            if not fresh:
+                                # Reattached after a restart: the worker may already run, so nothing is given up.
+                                interrupted = sb.exec(
+                                    "sh", "-c", 'test "$(readlink "$1/gate/owner")" = restored && ! test -f "$1/result"',
+                                    "sh", live_shards.STATE).wait() == 0
+                                if interrupted:
+                                    response = ("native", "Shard supervisor restarted during this job")
+                                else:
+                                    candidate, workflow = decide() or (None, None)
+                            elif left > 0:
+                                candidate, workflow = within(left, patiently) or (None, None)
+                            else:
+                                print(f"Job {job['id']}: native workflow, first seen over {RELEASE_LIMIT} s after assignment", flush=True)
                         except transient as error:
                             print(f"Job {job['id']}: retrying shard preflight: {error}", flush=True)
                             time.sleep(2)
                             continue
+                        except NoAnswer:
+                            print(f"Job {job['id']}: native workflow, no shard decision in time", flush=True)
                         except Exception as error:
-                            candidate = None
                             print(f"Job {job['id']}: native workflow after shard preflight: {error}", flush=True)
+                        finally:
+                            gave_up.set()
                         if candidate:
                             owned = OwnedGuests()
                             worker = ThreadPoolExecutor(max_workers=1)
-                    if sb.exec("touch", "/run/rvisor-ci/assigned").wait():
+                        elif fresh:
+                            # An offer that reached the VM unacknowledged would cost the job 90 s of waiting for a claim.
+                            release = ("sh", "-c", 'rm -f "$1/offer"; touch /run/rvisor-ci/assigned', "sh", live_shards.STATE)
+                    if within(RELEASE_ANSWER_LIMIT, lambda: sb.exec(*release, timeout=RELEASE_ANSWER_LIMIT).wait()):
                         raise RuntimeError(f"could not release job {job['id']}")
                     assigned = True
+                    held = waited(current, time.time(), "started_at")
+                    print(f"Job {job['id']}: released " + (f"{max(0.0, held):.0f} s after assignment" if held < math.inf
+                                                           else "after an assignment of unknown time"), flush=True)
                 elif time.monotonic() - started > 150:
                     raise RuntimeError(f"runner did not receive job {job['id']}")
             try:
@@ -352,8 +455,20 @@ def queued(repo, run_id, workflow_id, seen=None):
             ours = job["status"] == "in_progress" and job.get("runner_name") == f"rvisor-modal-{job['id']}"
             if ((job["status"] == "queued" or ours) and job["name"] == f"Linux ({arch})"
                     and job["labels"] == [label] and authorized(repo, run, default_modal)):
-                jobs.append((job, arch, label))
+                # The branch name counts only in this repository: a fork can name a branch anything.
+                merge_queue = run["event"] == "merge_group" or (
+                    (run.get("head_branch") or "").startswith("trunk-merge/")
+                    and (run.get("head_repository") or {}).get("full_name") == repo)
+                jobs.append(({**job, "merge_queue": merge_queue}, arch, label))
     return jobs, runs[0]["conclusion"] if run_id and runs[0]["status"] == "completed" else None
+
+
+def waited(job, now, since="created_at"):
+    # Seconds since GitHub created the job, or gave it to its runner. A job without the time has waited longest.
+    try:
+        return now - calendar.timegm(time.strptime(job[since], "%Y-%m-%dT%H:%M:%SZ"))
+    except (KeyError, TypeError, ValueError):
+        return math.inf
 
 
 def load_images(path):
@@ -433,12 +548,23 @@ def serve(args, app):
                         heartbeat.poll_succeeded(args.images)
                 except OSError as error:
                     print(f"Waiting for the runner manifest to publish a heartbeat: {error}", flush=True)
+            now = time.time()
+
             # A job already on a runner from here is reattached before queued work takes the slots.
-            for job, arch, label in sorted(jobs, key=lambda offer: offer[0]["status"] != "in_progress"):
+            # Then merge queue entries, then the rest, oldest first in each; GitHub lists the newest run first.
+            def order(offer):
+                job, wait = offer[0], waited(offer[0], now)
+                return job["status"] != "in_progress", not (job.get("merge_queue") or wait >= ORDINARY_WAIT_LIMIT), -wait
+
+            for job, arch, label in sorted(jobs, key=order):
                 count, next_attempt = failures.get(job["id"], (0, 0))
                 if count >= 3 or time.monotonic() < next_attempt:
                     continue
                 if job["id"] not in active and len(active) < args.max_runners:
+                    if job["status"] == "queued":
+                        kind = "merge queue" if job.get("merge_queue") else "ordinary"
+                        # This clock may be behind GitHub's by a little.
+                        print(f"Job {job['id']}: {kind} job waited {max(0.0, waited(job, now)):.0f} s for a slot", flush=True)
                     active[job["id"]] = pool.submit(provision, args.repo, app, images, job, arch, label, arch in memory_arches, args.shards)
             time.sleep(10)
 

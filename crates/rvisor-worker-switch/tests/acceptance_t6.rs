@@ -153,6 +153,8 @@ impl TestCluster {
             worker_addr: sw.local_tunnel_addr(),
             region_id: sw.region_id(),
             epoch,
+            tenant_id,
+            environment_id: 0,
             network_id,
             mesh_ids: MeshSet::EMPTY,
         });
@@ -819,7 +821,7 @@ fn t6_demo6_egress_policy_dns_ech_split_pq_sni_spoof_and_restart() {
         RateLimits::UNLIMITED,
         None,
     );
-    cluster.aliases.set_alias(1, 10, "backend", peer_id);
+    cluster.aliases.set_alias(1, 0, 10, "backend", peer_id);
 
     // Deny-all blocks external TCP, metadata IPv4, and external DNS
     deny_warden
@@ -1859,6 +1861,7 @@ fn l4_live_migration_cutover_zero_double_delivery_and_worker_eviction() {
             moving_id,
             PlacementEpoch(2),
             55,
+            0,
             MeshSet::EMPTY,
             Some(sw_src.local_tunnel_addr()),
         )

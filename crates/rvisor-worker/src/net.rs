@@ -5,7 +5,7 @@
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -18,7 +18,7 @@ use rvisor_worker_switch::{
     AliasDirectory, DedicatedIngressIp, DnsError, EgressBlock, EgressPolicy, HostSocketUplink,
     HostUplinkConfig, InMemoryAliasDirectory, InMemoryLocationDirectory, IpCidr, LocationLookup,
     MonotonicClock, NicPort, RateLimits, SandboxRegistration, SharedMemNicPort, StandbySwitch,
-    Switch, SwitchConfig, SwitchError, SwitchUpgradeError, SystemUpstreamResolver,
+    Switch, SwitchConfig, SwitchError, SwitchUpgradeError, SystemUpstreamResolver, TunnelTransport,
     UdpTunnelTransport, UpgradeCommitSummary, UpgradePrepareSummary, UpstreamResolver,
     decode_and_compile, derive_subkey,
 };
@@ -49,7 +49,7 @@ impl EgressUplinkMode {
 }
 
 /// `--net*` and `--egress-uplink*` flags of the worker personality.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NetConfig {
     /// Tenant of a sandbox whose spawn push names none (a control plane older than
     /// `SPAWN_TENANT_PROTOCOL_VERSION`).
@@ -64,6 +64,21 @@ pub struct NetConfig {
     /// Additional CIDRs denied by the host-socket uplink (`--egress-uplink-deny <cidr>`),
     /// checked before `egress_uplink_allow` and built-in rules.
     pub egress_uplink_deny: Vec<IpCidr>,
+    /// UDP address the switch binds for cross-host tunnel traffic (`--net-tunnel-bind <ip:port>`).
+    pub tunnel_bind: SocketAddr,
+}
+
+impl Default for NetConfig {
+    fn default() -> Self {
+        Self {
+            tenant_id: 0,
+            egress_blocks: Vec::new(),
+            egress_uplink: EgressUplinkMode::default(),
+            egress_uplink_allow: Vec::new(),
+            egress_uplink_deny: Vec::new(),
+            tunnel_bind: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        }
+    }
 }
 
 /// The NIC socket a warden started with `--nic-socket` listens on, beside its control socket.
@@ -150,37 +165,38 @@ fn build_egress_blocks(cfg: &NetConfig, region_id: u16) -> Vec<EgressBlock> {
         .collect()
 }
 
-pub struct WorkerNet {
-    switch: Arc<Switch>,
-    switch_thread: Mutex<Option<JoinHandle<()>>>,
-    uplink: Mutex<Option<Arc<HostSocketUplink>>>,
-    clock: Arc<WorkerClock>,
-    region_id: u16,
-    tenant_id: TenantId,
-    egress_uplink: EgressUplinkMode,
-    egress_uplink_allow: Vec<IpCidr>,
-    free_blocks: Mutex<Vec<EgressBlock>>,
-    pool_configured: bool,
-    attached: Mutex<HashMap<JobId, Attached>>,
+/// Bound UDP tunnel socket for a worker's virtual switch, created before the
+/// control-plane join so the worker knows its tunnel address before `JoinRequest`
+/// and starts the switch once `JoinResponse` supplies the tunnel key.
+///
+/// Dropping a `BoundWorkerNet` without calling [`Self::start`] closes the socket
+/// and leaves no background thread behind.
+pub struct BoundWorkerNet {
+    transport: UdpTunnelTransport,
 }
 
-impl WorkerNet {
-    /// Build the worker's switch and start its dataplane loop. This is the one place
-    /// a `SwitchConfig` is made, and where an egress uplink plugs in.
+impl BoundWorkerNet {
+    /// Bound UDP address of this worker's switch tunnel socket.
+    pub fn tunnel_addr(&self) -> SocketAddr {
+        self.transport.local_addr()
+    }
+
+    /// Build the worker's switch around this bound tunnel socket and start its
+    /// dataplane loop. This is the one place a `SwitchConfig` is made, and where
+    /// an egress uplink plugs in.
     pub fn start(
+        self,
         cfg: &NetConfig,
         worker_id: WorkerId,
         region_id: u16,
         tunnel_key: [u8; 32],
-    ) -> io::Result<Self> {
+    ) -> io::Result<WorkerNet> {
         let config = build_switch_config(cfg, worker_id, region_id, tunnel_key);
-        let transport = UdpTunnelTransport::bind("127.0.0.1:0".parse().expect("literal"))
-            .map_err(|e| io::Error::other(format!("switch tunnel bind: {e}")))?;
         let upstream_dns = build_upstream_dns(cfg.egress_uplink);
         let clock = Arc::new(WorkerClock(Instant::now()));
         let switch = Switch::new(
             config,
-            Arc::new(transport),
+            Arc::new(self.transport),
             Arc::new(InMemoryLocationDirectory::new()) as Arc<dyn LocationLookup>,
             Arc::new(InMemoryAliasDirectory::new()) as Arc<dyn AliasDirectory>,
             upstream_dns,
@@ -200,7 +216,7 @@ impl WorkerNet {
             .name("worker-switch".into())
             .spawn(move || sw.run())?;
         let free_blocks = build_egress_blocks(cfg, region_id);
-        Ok(Self {
+        Ok(WorkerNet {
             switch,
             switch_thread: Mutex::new(Some(switch_thread)),
             uplink: Mutex::new(uplink),
@@ -214,10 +230,50 @@ impl WorkerNet {
             attached: Mutex::new(HashMap::new()),
         })
     }
+}
+
+pub struct WorkerNet {
+    switch: Arc<Switch>,
+    switch_thread: Mutex<Option<JoinHandle<()>>>,
+    uplink: Mutex<Option<Arc<HostSocketUplink>>>,
+    clock: Arc<WorkerClock>,
+    region_id: u16,
+    tenant_id: TenantId,
+    egress_uplink: EgressUplinkMode,
+    egress_uplink_allow: Vec<IpCidr>,
+    free_blocks: Mutex<Vec<EgressBlock>>,
+    pool_configured: bool,
+    attached: Mutex<HashMap<JobId, Attached>>,
+}
+
+impl WorkerNet {
+    /// Bind the worker's switch tunnel UDP socket (`cfg.tunnel_bind`) without
+    /// starting the switch or spawning any thread.
+    pub fn bind(cfg: &NetConfig) -> io::Result<BoundWorkerNet> {
+        let transport = UdpTunnelTransport::bind(cfg.tunnel_bind).map_err(|e| {
+            io::Error::other(format!("switch tunnel bind {}: {e}", cfg.tunnel_bind))
+        })?;
+        Ok(BoundWorkerNet { transport })
+    }
+
+    /// Bind the tunnel socket, build the worker's switch, and start its dataplane loop.
+    pub fn start(
+        cfg: &NetConfig,
+        worker_id: WorkerId,
+        region_id: u16,
+        tunnel_key: [u8; 32],
+    ) -> io::Result<Self> {
+        Self::bind(cfg)?.start(cfg, worker_id, region_id, tunnel_key)
+    }
 
     /// Underlying [`Switch`] instance.
     pub fn switch(&self) -> &Arc<Switch> {
         &self.switch
+    }
+
+    /// Bound UDP address of this worker's switch tunnel socket.
+    pub fn tunnel_addr(&self) -> SocketAddr {
+        self.switch.local_tunnel_addr()
     }
 
     /// Deterministic IPv6 address assigned to `job_id` by this worker's switch.
@@ -454,6 +510,8 @@ impl StandbyWorkerNet {
     /// **Phase 1 (standby receiver):** Authenticate the active worker via `SO_PEERCRED` and
     /// HMAC-SHA256 (derived from `tunnel_key`), receive the prepare bundle over `switch_sock`,
     /// and attach every sandbox's `SharedMemNicPort` in read-only standby mode (zero SHM writes).
+    ///
+    /// Inherits the active worker's UDP tunnel socket; `cfg.tunnel_bind` is not used on this path.
     pub fn prepare_from_peer(
         cfg: &NetConfig,
         worker_id: WorkerId,
@@ -462,12 +520,9 @@ impl StandbyWorkerNet {
         switch_sock: &UnixStream,
     ) -> Result<Self, SwitchUpgradeError> {
         let config = build_switch_config(cfg, worker_id, region_id, tunnel_key);
-        let transport = UdpTunnelTransport::bind("127.0.0.1:0".parse().expect("literal"))
-            .map_err(|e| SwitchUpgradeError::Switch(SwitchError::Tunnel(e)))?;
         let clock = Arc::new(WorkerClock(Instant::now()));
-        let standby = StandbySwitch::recv_upgrade_prepare(
+        let standby = StandbySwitch::recv_upgrade_prepare_inheriting_tunnel(
             config,
-            Arc::new(transport),
             Arc::new(InMemoryLocationDirectory::new()) as Arc<dyn LocationLookup>,
             Arc::new(InMemoryAliasDirectory::new()) as Arc<dyn AliasDirectory>,
             build_upstream_dns(cfg.egress_uplink),
@@ -618,8 +673,9 @@ mod tests {
     use std::time::Duration;
 
     use rvisor_worker_switch::{
-        CidrProto, CidrRule, NetPolicySpec, NicFrame, PortRange, RuleAction, WardenShmNicHandle,
-        build_ipv4_udp_packet,
+        CidrProto, CidrRule, NetPolicySpec, NicFrame, NonceGenerator, PortRange, RuleAction,
+        TunnelCrypto, TunnelHeader, WardenShmNicHandle, build_ipv4_udp_packet,
+        encode_tunnel_datagram,
     };
 
     use super::*;
@@ -989,5 +1045,110 @@ mod tests {
 
             net.stop();
         }
+    }
+
+    #[test]
+    fn tunnel_addr_reports_bound_port_from_tunnel_bind() {
+        let cfg = NetConfig {
+            tunnel_bind: "127.0.0.1:0".parse().unwrap(),
+            ..NetConfig::default()
+        };
+        let net = WorkerNet::start(&cfg, 1, 0, [15; 32]).unwrap();
+        let addr = net.tunnel_addr();
+        assert_eq!(addr.ip(), IpAddr::V4(Ipv4Addr::LOCALHOST));
+        assert_ne!(addr.port(), 0);
+        net.stop();
+
+        // Binding to an already-occupied port fails, confirming `cfg.tunnel_bind` is used.
+        let occupied = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let busy_cfg = NetConfig {
+            tunnel_bind: occupied.local_addr().unwrap(),
+            ..NetConfig::default()
+        };
+        assert!(WorkerNet::start(&busy_cfg, 1, 0, [15; 32]).is_err());
+        drop(occupied);
+    }
+
+    #[test]
+    fn bind_then_start_preserves_tunnel_addr_and_receives_datagrams() {
+        let cfg = NetConfig {
+            tunnel_bind: "127.0.0.1:0".parse().unwrap(),
+            ..NetConfig::default()
+        };
+        let bound = WorkerNet::bind(&cfg).unwrap();
+        let bound_addr = bound.tunnel_addr();
+        assert_eq!(bound_addr.ip(), IpAddr::V4(Ipv4Addr::LOCALHOST));
+        assert_ne!(bound_addr.port(), 0);
+
+        // Sent before the switch exists: it waits in the socket's receive buffer.
+        let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
+        sender.send_to(b"not-a-tunnel-frame", bound_addr).unwrap();
+
+        let region_id = 3;
+        let tunnel_key = [0x42; 32];
+        let net = bound.start(&cfg, 1, region_id, tunnel_key).unwrap();
+        assert_eq!(net.tunnel_addr(), bound_addr);
+
+        assert!(
+            wait_until(Duration::from_secs(5), || {
+                net.switch().stats().crypto_auth_drops == 1
+            }),
+            "switch did not observe unauthenticated datagram at {bound_addr}: {:?}",
+            net.switch().stats()
+        );
+
+        // A valid tunnel datagram signed with `tunnel_key` also reaches the switch.
+        let crypto = TunnelCrypto {
+            inter_region_key: tunnel_key,
+            inter_region_key_id: 0,
+            intra_region_key: None,
+        };
+        let nonce_gen = NonceGenerator::new();
+        let hdr = TunnelHeader::unknown_sandbox(
+            JobId::new(1, 99),
+            0,
+            PlacementEpoch(1),
+            region_id.wrapping_add(1),
+            region_id,
+        );
+        let datagram = encode_tunnel_datagram(hdr, &[], &crypto, &nonce_gen).unwrap();
+        sender.send_to(&datagram, bound_addr).unwrap();
+        assert!(
+            wait_until(Duration::from_secs(5), || {
+                net.switch().stats().tunnel_rx_datagrams == 1
+            }),
+            "switch did not observe authenticated tunnel datagram at {bound_addr}: {:?}",
+            net.switch().stats()
+        );
+        assert_eq!(net.switch().stats().crypto_auth_drops, 1);
+
+        net.stop();
+    }
+
+    #[test]
+    fn bind_twice_on_same_address_fails_and_drop_closes_socket() {
+        let first = WorkerNet::bind(&NetConfig::default()).unwrap();
+        let addr = first.tunnel_addr();
+        assert_ne!(addr.port(), 0);
+
+        let fixed_cfg = NetConfig {
+            tunnel_bind: addr,
+            ..NetConfig::default()
+        };
+        let Err(err) = WorkerNet::bind(&fixed_cfg) else {
+            panic!("second bind on occupied tunnel address {addr} must fail");
+        };
+        assert!(
+            err.to_string()
+                .starts_with(&format!("switch tunnel bind {addr}: ")),
+            "unexpected bind error: {err}"
+        );
+
+        // Dropping `BoundWorkerNet` without starting closes the socket.
+        drop(first);
+        let rebound = WorkerNet::bind(&fixed_cfg)
+            .expect("dropping BoundWorkerNet without start must close socket");
+        assert_eq!(rebound.tunnel_addr(), addr);
+        drop(rebound);
     }
 }

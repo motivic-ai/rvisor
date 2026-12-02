@@ -616,6 +616,7 @@ fn black_box_control_socket_bind_before_boot_errors_and_idle_terminate() {
         argv: vec!["/bin/missing-exec".into()],
         env: vec![],
         tty: false,
+        options: Default::default(),
     };
     let (bad_path_spec_id, _) = store.put_cold_boot_spec(&bad_path_spec).unwrap();
 
@@ -735,6 +736,7 @@ fn black_box_control_socket_bind_before_boot_errors_and_idle_terminate() {
             argv: vec![],
             env: vec![],
             tty: false,
+            options: Default::default(),
         };
         let (valid_spec_id, _) = store.put_cold_boot_spec(&valid_spec).unwrap();
         let start_valid = WardenControlMessage::StartColdBoot(WardenStartColdBoot {
@@ -799,9 +801,10 @@ fn blob_and_rvim_resolution_supports_data_and_image_index_specs() {
         argv: vec!["/init".into(), "--fast".into()],
         env: vec!["K=V".into()],
         tty: false,
+        options: Default::default(),
     };
     let (raw_spec_id, _) = store.put_cold_boot_spec(&raw_spec).unwrap();
-    let resolved_raw = resolve_cold_boot_from_store(&store, &raw_spec_id).unwrap();
+    let (resolved_raw, _) = resolve_cold_boot_from_store(&store, &raw_spec_id).unwrap();
     assert_eq!(resolved_raw.elf_bytes, elf);
     assert_eq!(
         resolved_raw.argv,
@@ -830,9 +833,10 @@ fn blob_and_rvim_resolution_supports_data_and_image_index_specs() {
         argv: vec![],
         env: vec!["A=2".into(), "B=3".into()],
         tty: false,
+        options: Default::default(),
     };
     let (img_spec_id, _) = store.put_cold_boot_spec(&img_spec).unwrap();
-    let resolved_img = resolve_cold_boot_from_store(&store, &img_spec_id).unwrap();
+    let (resolved_img, _) = resolve_cold_boot_from_store(&store, &img_spec_id).unwrap();
     assert!(resolved_img.elf_bytes.is_empty());
     assert!(resolved_img.rootfs.is_some());
     assert_eq!(
@@ -887,6 +891,7 @@ fn control_lifecycle_raw_elf_sigterm_caught_exits_zero_and_journals_atomically()
             argv: vec!["spinloop".into()],
             env: vec![],
             tty: false,
+            options: Default::default(),
         })
         .unwrap();
 
@@ -943,7 +948,9 @@ fn control_lifecycle_raw_elf_sigterm_caught_exits_zero_and_journals_atomically()
         guest_cgroup: None,
         gpus: None,
         export_root: None,
+        export_root_from_job_dir: false,
         export_blob_dir: None,
+        volumes: vec![],
     };
     let plat_for_server = Arc::clone(&platform);
     let server_thread = thread::spawn(move || {
@@ -1037,6 +1044,7 @@ fn control_lifecycle_rvim_image_exits_with_code_42() {
             argv: vec![],
             env: vec![],
             tty: false,
+            options: Default::default(),
         })
         .unwrap();
 
@@ -1061,7 +1069,9 @@ fn control_lifecycle_rvim_image_exits_with_code_42() {
         guest_cgroup: None,
         gpus: None,
         export_root: None,
+        export_root_from_job_dir: false,
         export_blob_dir: None,
+        volumes: vec![],
     };
     let plat_for_server = Arc::clone(&platform);
     let server_thread = thread::spawn(move || {
@@ -1136,6 +1146,7 @@ fn control_lifecycle_terminate_grace_expiry_and_zero_grace_escalate_to_sigkill()
                 argv: vec!["stubborn".into()],
                 env: vec![],
                 tty: false,
+                options: Default::default(),
             })
             .unwrap();
 
@@ -1170,7 +1181,9 @@ fn control_lifecycle_terminate_grace_expiry_and_zero_grace_escalate_to_sigkill()
             guest_cgroup: None,
             gpus: None,
             export_root: None,
+            export_root_from_job_dir: false,
             export_blob_dir: None,
+            volumes: vec![],
         };
         let plat_for_server = Arc::clone(&platform);
         let server_thread = thread::spawn(move || {
@@ -1248,6 +1261,7 @@ fn control_lifecycle_lease_fence_expiry_and_renewal() {
                 argv: vec!["spinner".into()],
                 env: vec![],
                 tty: false,
+                options: Default::default(),
             })
             .unwrap();
 
@@ -1265,7 +1279,9 @@ fn control_lifecycle_lease_fence_expiry_and_renewal() {
             guest_cgroup: None,
             gpus: None,
             export_root: None,
+            export_root_from_job_dir: false,
             export_blob_dir: None,
+            volumes: vec![],
         };
         let plat_for_server = Arc::clone(&platform);
         let server_thread = thread::spawn(move || {
@@ -1320,6 +1336,7 @@ fn control_lifecycle_lease_fence_expiry_and_renewal() {
                 argv: vec!["spinner".into()],
                 env: vec![],
                 tty: false,
+                options: Default::default(),
             })
             .unwrap();
 
@@ -1337,7 +1354,9 @@ fn control_lifecycle_lease_fence_expiry_and_renewal() {
             guest_cgroup: None,
             gpus: None,
             export_root: None,
+            export_root_from_job_dir: false,
             export_blob_dir: None,
+            volumes: vec![],
         };
         let plat_for_server = Arc::clone(&platform);
         let server_thread = thread::spawn(move || {
@@ -1534,6 +1553,7 @@ fn control_oversized_cold_boot_error_truncates_and_recovers_to_idle() {
             argv: vec![huge_prog],
             env: vec![],
             tty: false,
+            options: Default::default(),
         })
         .unwrap();
 
@@ -1550,7 +1570,9 @@ fn control_oversized_cold_boot_error_truncates_and_recovers_to_idle() {
         guest_cgroup: None,
         gpus: None,
         export_root: None,
+        export_root_from_job_dir: false,
         export_blob_dir: None,
+        volumes: vec![],
     };
     let server_thread = thread::spawn(move || {
         run_control_socket_with_launcher(&args, |_| {
@@ -1626,6 +1648,7 @@ fn control_cold_boot_propagates_tty_flag_and_accepts_console_resize() {
                 argv: vec!["/init".into()],
                 env: vec![],
                 tty: want_tty,
+                options: Default::default(),
             })
             .unwrap();
 
@@ -1644,7 +1667,9 @@ fn control_cold_boot_propagates_tty_flag_and_accepts_console_resize() {
             guest_cgroup: None,
             gpus: None,
             export_root: None,
+            export_root_from_job_dir: false,
             export_blob_dir: None,
+            volumes: vec![],
         };
         let server_thread = thread::spawn(move || {
             run_control_socket_with_fs_launcher(&args, move |boot, fs| {

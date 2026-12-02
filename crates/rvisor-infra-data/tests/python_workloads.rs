@@ -522,3 +522,165 @@ fn python_workloads_three_node_raft_leader_kill() {
     let ring_redelivered = field_u64(ring_row, "ring_redelivered", "ring_fanout");
     eprintln!("python_workloads: ring_fanout ring_redelivered={ring_redelivered}");
 }
+
+// ---------------------------------------------------------------------------
+// `workloads/cross_host_run.py`, with every "host" being this machine
+// ---------------------------------------------------------------------------
+
+/// A directory holding an `ssh` that drops its options and destination and runs the command here.
+#[cfg(target_os = "linux")]
+fn stub_ssh_dir(dir: &Path) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let bin = dir.join("bin");
+    fs::create_dir_all(&bin).expect("create stub bin dir");
+    let ssh = bin.join("ssh");
+    let script =
+        "#!/bin/sh\nwhile [ \"$1\" != \"--\" ]; do shift; done\nshift 2\nexec sh -c \"$*\"\n";
+    fs::write(&ssh, script).expect("write stub ssh");
+    fs::set_permissions(&ssh, fs::Permissions::from_mode(0o755)).expect("chmod stub ssh");
+    bin
+}
+
+/// The script, asked to stop (so that it stops what it started) if the test ends while it runs.
+#[cfg(target_os = "linux")]
+struct CrossHostRun(ChildGuard);
+
+#[cfg(target_os = "linux")]
+impl CrossHostRun {
+    fn start(dir: &Path, label: &str, node_bin: &str, kill_after: &str) -> Self {
+        let paths = env::split_paths(&env::var_os("PATH").unwrap_or_default()).collect::<Vec<_>>();
+        let path = env::join_paths(std::iter::once(stub_ssh_dir(dir)).chain(paths)).expect("PATH");
+        let mut cmd = python3_cmd();
+        cmd.env("PATH", path)
+            .arg(workloads_dir().join("cross_host_run.py"))
+            .args(["--node", "a@n1=127.0.0.1", "--node", "a@n2=127.0.0.2"])
+            .args(["--node", "a@n3=127.0.0.3", "--client", "a@c"])
+            .args(["--node-bin", node_bin, "--src"])
+            .arg(repo_root())
+            .arg("--work-dir")
+            .arg(dir.join(label))
+            .args([
+                "--clients",
+                "2",
+                "--kill-after",
+                kill_after,
+                "--after-kill",
+                "12",
+            ])
+            .args(["--drain-timeout", "20"]);
+        Self(ChildGuard::spawn_logged(
+            cmd,
+            dir.join(format!("{label}.stdout")),
+            dir.join(format!("{label}.stderr")),
+        ))
+    }
+
+    fn terminate(&self) {
+        let pid = self.0.child.id().to_string();
+        let _ = Command::new("kill").args(["-TERM", &pid]).status();
+    }
+
+    fn exit_code(&mut self, timeout: Duration) -> i32 {
+        let status = self.0.wait_exit(timeout).unwrap_or_else(|| {
+            panic!(
+                "cross_host_run.py did not finish within {timeout:?}:\n{}\n{}",
+                self.0.stdout(),
+                self.0.stderr()
+            )
+        });
+        status.code().expect("exit code")
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for CrossHostRun {
+    fn drop(&mut self) {
+        if self.0.exited().is_none() {
+            self.terminate();
+            self.0.wait_exit(Duration::from_secs(60));
+        }
+    }
+}
+
+/// The run directory's process directories, none of which may still have its recorded process.
+#[cfg(target_os = "linux")]
+fn cross_host_dirs_all_stopped(work_dir: &Path) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    for run_dir in fs::read_dir(work_dir).expect("read work dir") {
+        for proc_dir in fs::read_dir(run_dir.unwrap().path()).expect("read run dir") {
+            dirs.push(proc_dir.unwrap().path());
+        }
+    }
+    for dir in &dirs {
+        let rec = fs::read_to_string(dir.join("pid")).expect("pid file");
+        let (pid, started) = rec.split_once(' ').expect("pid and start time");
+        let runs = fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| {
+            let after_name = stat.rsplit_once(')').map(|(_, rest)| rest).unwrap_or("");
+            after_name.split_whitespace().nth(19) == Some(started)
+        });
+        assert!(!runs, "{} still has its process {pid}", dir.display());
+        assert!(
+            !dir.join("state").exists(),
+            "{} kept its state",
+            dir.display()
+        );
+    }
+    dirs
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn cross_host_script_kills_the_leader_and_cleans_up_on_every_exit() {
+    require_python3();
+    let tmp = TempDir::new("cross-host");
+
+    let mut clean = CrossHostRun::start(tmp.path(), "clean", BIN, "15");
+    let code = clean.exit_code(Duration::from_secs(240));
+    let (stdout, stderr) = (clean.0.stdout(), clean.0.stderr());
+    assert_eq!(code, 0, "clean run:\n{stdout}\n{stderr}");
+    assert!(stdout.contains("killed the leader"), "{stdout}");
+    let rows = parse_result_lines(&stdout);
+    for &wl in &ALL_WORKLOADS {
+        let row = rows
+            .get(wl)
+            .unwrap_or_else(|| panic!("missing RESULT line for {wl}:\n{stdout}"));
+        assert_eq!(field_u64(row, "violations", wl), 0, "{stdout}");
+        assert_eq!(field_u64(row, "incomplete", wl), 0, "{stdout}");
+        assert!(field_u64(row, "ok_before_mark", wl) > 0, "{stdout}");
+        assert!(field_u64(row, "ok_after_mark", wl) > 0, "{stdout}");
+    }
+    assert_eq!(
+        cross_host_dirs_all_stopped(&tmp.path().join("clean")).len(),
+        4
+    );
+
+    // A node that cannot start is a failure of the run, not a result.
+    let missing = tmp.path().join("no-such-binary");
+    let mut bad = CrossHostRun::start(tmp.path(), "bad", missing.to_str().unwrap(), "15");
+    let code = bad.exit_code(Duration::from_secs(120));
+    let stderr = bad.0.stderr();
+    assert_eq!(code, 2, "missing node binary:\n{stderr}");
+    assert!(stderr.contains("node 1 is not running"), "{stderr}");
+    assert_eq!(
+        cross_host_dirs_all_stopped(&tmp.path().join("bad")).len(),
+        3
+    );
+
+    // SIGTERM while the workloads run stops the nodes and the client.
+    let mut term = CrossHostRun::start(tmp.path(), "term", BIN, "120");
+    wait_for("the workloads to start", Duration::from_secs(120), || {
+        assert!(
+            term.0.exited().is_none(),
+            "ended early:\n{}",
+            term.0.stderr()
+        );
+        term.0.stdout().contains("workloads started").then_some(())
+    });
+    term.terminate();
+    let code = term.exit_code(Duration::from_secs(120));
+    assert_eq!(code, 2, "SIGTERM:\n{}", term.0.stderr());
+    assert_eq!(
+        cross_host_dirs_all_stopped(&tmp.path().join("term")).len(),
+        4
+    );
+}

@@ -5,8 +5,14 @@
 #
 #   bash crates/rvisor-kernel-platform/tests/arm64_el2.sh [cargo test selectors]
 #
-# The selectors default to `--test acceptance_kvm_arm64`. Needs curl, cpio, python3, and either
+# The selectors default to `--test kvm_machine_arm64`. Needs curl, cpio, python3, and either
 # qemu-system-aarch64 on PATH or docker (EL2_QEMU_IMAGE names an Alpine image to install it in).
+# Optional `EL2_PACKAGE` selects the workspace crate whose tests are built (default:
+# `rvisor-kernel-platform`; must match `^[a-z][a-z0-9-]*$`).
+# Optional `EL2_FILES` names a host directory whose regular files directly inside it are copied
+# into the guest at `/files` (a relative path is taken from the repository root).
+# Optional `EL2_GUEST_ENV` holds space-separated `NAME=value` pairs exported by `/init` before
+# running the tests (each pair must match `^[A-Za-z_][A-Za-z0-9_]*=[A-Za-z0-9_.,:/-]*$`).
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 
@@ -15,7 +21,34 @@ kernel_url=https://dl-cdn.alpinelinux.org/alpine/v3.21/releases/aarch64/netboot-
 kernel_sha256=9e24e2ae4db247fe7f05034b7b2d351a0c8b1e5cb0f174e58789476493fd0b97
 kernel=$PWD/target/el2/vmlinuz-virt
 busybox=target/fixtures/aarch64-linux-musl/busybox
-[ $# -gt 0 ] || set -- --test acceptance_kvm_arm64
+[ $# -gt 0 ] || set -- --test kvm_machine_arm64
+
+package=${EL2_PACKAGE:-rvisor-kernel-platform}
+if [[ ! "$package" =~ ^[a-z][a-z0-9-]*$ ]]; then
+    echo "invalid EL2_PACKAGE: $package" >&2
+    exit 1
+fi
+
+if [ -n "${EL2_FILES:-}" ] && [ ! -d "$EL2_FILES" ]; then
+    echo "invalid EL2_FILES: $EL2_FILES" >&2
+    exit 1
+fi
+
+guest_env_exports=""
+if [ -n "${EL2_GUEST_ENV:-}" ]; then
+    if [[ "$EL2_GUEST_ENV" == *$'\n'* ]]; then
+        echo "invalid EL2_GUEST_ENV: newline" >&2
+        exit 1
+    fi
+    read -r -a guest_env_pairs <<< "$EL2_GUEST_ENV"
+    for pair in ${guest_env_pairs[@]+"${guest_env_pairs[@]}"}; do
+        if [[ ! "$pair" =~ ^[A-Za-z_][A-Za-z0-9_]*=[A-Za-z0-9_.,:/-]*$ ]]; then
+            echo "invalid EL2_GUEST_ENV entry: $pair" >&2
+            exit 1
+        fi
+        guest_env_exports+="export $pair"$'\n'
+    done
+fi
 
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
@@ -31,7 +64,15 @@ fi
 root=$work/root
 mkdir -p "$root"/{bin,dev,proc,sys,tmp,tests}
 cp "$busybox" "$root/bin/busybox"
-cargo test -p rvisor-kernel-platform --target "$target" --no-run --message-format=json "$@" |
+ln -s busybox "$root/bin/sleep"
+if [ -n "${EL2_FILES:-}" ]; then
+    mkdir -p "$root/files"
+    for f in "$EL2_FILES"/*; do
+        [ -f "$f" ] || continue
+        cp -- "$f" "$root/files/"
+    done
+fi
+cargo test -p "$package" --target "$target" --no-run --message-format=json "$@" |
     python3 -c '
 import json, shutil, sys
 for line in sys.stdin:
@@ -39,13 +80,17 @@ for line in sys.stdin:
     if exe:
         shutil.copy(exe, sys.argv[1])
 ' "$root/tests"
-cat > "$root/init" <<'EOF'
+{
+    cat <<'EOF'
 #!/bin/busybox sh
 /bin/busybox mount -t devtmpfs dev /dev
 /bin/busybox mount -t proc proc /proc
 /bin/busybox mount -t sysfs sys /sys
 /bin/busybox mount -t tmpfs tmp /tmp
 /bin/busybox uname -srm
+EOF
+    printf '%s' "$guest_env_exports"
+    cat <<'EOF'
 rc=0
 [ -c /dev/kvm ] || { echo "no /dev/kvm in the guest"; rc=1; }
 for t in /tests/*; do
@@ -54,6 +99,7 @@ done
 echo "el2-exit=$rc"
 /bin/busybox poweroff -f
 EOF
+} > "$root/init"
 chmod +x "$root/init"
 (cd "$root" && find . | cpio -o -H newc --quiet | gzip -1) > "$work/initramfs.gz"
 
@@ -68,5 +114,5 @@ fi
 timeout "${EL2_TIMEOUT:-900}" "${qemu[@]}" \
     -machine virt,virtualization=on,gic-version=3 -cpu max -smp 2 -m 1024 \
     -nographic -no-reboot -kernel "$kernel" -initrd "$work/initramfs.gz" \
-    -append "console=ttyAMA0 quiet panic=-1" < /dev/null | tee "$work/console.log"
+    -append "console=ttyAMA0 quiet panic=-1 hugepagesz=2M hugepages=8" < /dev/null | tee "$work/console.log"
 tr -d '\r' < "$work/console.log" | grep -x 'el2-exit=0' > /dev/null

@@ -1,4 +1,4 @@
-//! Multi-endpoint `RVDT` v1 upstream relay (`SocketDataUpstreamRelay`) with Raft leader failover,
+//! Multi-endpoint `RVDT` v2 upstream relay (`SocketDataUpstreamRelay`) with Raft leader failover,
 //! SSRF-guarded `NotLeader` redirects, strict non-idempotent write safety, and optional X.509-SVID
 //! mTLS 1.3 transport.
 //!
@@ -30,16 +30,16 @@ use rustls_pki_types::ServerName;
 use crate::daemon::UpstreamDataRelay;
 use crate::error::WorkerDataError;
 
-/// `RVDT` v1 wire magic bytes.
+/// `RVDT` v2 wire magic bytes.
 pub const RVDT_MAGIC: [u8; 4] = *b"RVDT";
 
-/// `RVDT` v1 wire protocol version.
-pub const RVDT_VERSION: u16 = 1;
+/// `RVDT` v2 wire protocol version.
+pub const RVDT_VERSION: u16 = 2;
 
-/// Fixed `RVDT` v1 frame header size in bytes.
+/// Fixed `RVDT` v2 frame header size in bytes.
 pub const RVDT_HEADER_LEN: usize = 24;
 
-/// Maximum permitted `RVDT` v1 frame payload length (16 MiB), checked before allocation.
+/// Maximum permitted `RVDT` v2 frame payload length (16 MiB), checked before allocation.
 pub const MAX_RVDT_FRAME_LEN: usize = 16 * 1024 * 1024;
 
 /// `RVDT` header flag indicating a response frame (`0` = request, `1` = response).
@@ -72,7 +72,7 @@ const ENDPOINT_AVOID_DURATION: Duration = Duration::from_secs(1);
 
 const ALERT_FLUSH_TIMEOUT: Duration = Duration::from_millis(200);
 
-/// Returns `true` ONLY for strictly read-only / idempotent `RVDT` v1 opcodes that are safe to
+/// Returns `true` ONLY for strictly read-only / idempotent `RVDT` v2 opcodes that are safe to
 /// retry on another endpoint if a connection fails AFTER request bytes were written.
 ///
 /// Fail-safe default: every opcode not in this explicit allowlist (all mutating operations and any
@@ -85,7 +85,6 @@ pub const fn is_idempotent_read_opcode(opcode: u16) -> bool {
             | 0x0008 // ListObjects
             | 0x000A // BlobRoots
             | 0x0104 // RingStats
-            | 0x0205 // QueueStats
             | 0x0206 // QueueStatsV2
             | 0x0301 // DictGet
             | 0x0305 // DictKeys
@@ -256,7 +255,7 @@ struct PooledConn {
     conn: UpstreamConn,
 }
 
-/// Multi-endpoint `RVDT` v1 upstream relay implementing [`UpstreamDataRelay`].
+/// Multi-endpoint `RVDT` v2 upstream relay implementing [`UpstreamDataRelay`].
 ///
 /// Features:
 /// - Pooled TCP / Unix / mTLS 1.3 connections across a Raft cluster endpoint list.
@@ -388,6 +387,11 @@ impl SocketDataUpstreamRelay {
         let mut pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
         self.pool_epoch.fetch_add(1, Ordering::AcqRel);
         pool.clear();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pool_epoch(&self) -> u64 {
+        self.pool_epoch.load(Ordering::Acquire)
     }
 
     fn take_pooled_conn(&self, endpoint_idx: usize) -> Option<(u64, UpstreamConn)> {

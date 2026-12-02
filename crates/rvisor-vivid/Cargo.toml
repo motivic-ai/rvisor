@@ -7,5 +7,17 @@ license.workspace = true
 repository.workspace = true
 readme.workspace = true
 
+[dependencies]
+rvisor-kernel-core = { workspace = true }
+rvisor-kernel-platform = { workspace = true }
+
 [lints]
 workspace = true
+
+[[bench]]
+name = "console_probe"
+harness = false
+
+[[bench]]
+name = "restore_ram"
+harness = false
