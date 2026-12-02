@@ -19,17 +19,9 @@ use crate::util::FastBuildHasher;
 /// Default idle period before a dictionary drops its derived ordered `DictScan` key index (60 s).
 pub const DEFAULT_DICT_SCAN_INDEX_IDLE_MS: u64 = 60_000;
 
-/// Defensive cap on ordered-index entries examined by a single `DictScan` page under the read lock.
-/// Because the index contains only live keys, a page normally examines at most `limit + 1` (<= 201)
-/// keys regardless of tombstone density.
-pub const MAX_DICT_SCAN_KEYS_EXAMINED: usize = 4096;
-
-/// Maximum key-set transitions buffered during an out-of-lock scan index build before retrying.
+/// Maximum key-set transitions buffered during an out-of-lock scan index build before it falls
+/// back to a build under the write lock.
 const MAX_SCAN_BUILD_OPS: usize = 500_000;
-
-/// Bounded out-of-lock build retries on concurrent `restore_snapshot` or delta-log overflow before
-/// falling back to a single write-lock build.
-const MAX_SCAN_BUILD_RETRIES: usize = 2;
 
 /// Pre-spilled write item for atomic `DictTx` execution and WAL replay.
 #[derive(Clone, Debug)]
@@ -448,6 +440,20 @@ mod store {
 
 use store::DictStore;
 
+/// Live key bytes copied into one flat buffer, with each key's end offset.
+fn live_key_arena(store: &DictStore) -> (Vec<u8>, Vec<usize>) {
+    let live = store.live_len() as usize;
+    let mut arena = Vec::with_capacity(live.saturating_mul(24));
+    let mut ends = Vec::with_capacity(live);
+    for (k, entry) in store.map() {
+        if entry.value.is_some() {
+            arena.extend_from_slice(k);
+            ends.push(arena.len());
+        }
+    }
+    (arena, ends)
+}
+
 fn build_btree_from_arena(arena: &[u8], ends: &[usize]) -> BTreeSet<Box<[u8]>> {
     let mut slices: Vec<&[u8]> = Vec::with_capacity(ends.len());
     let mut prev = 0usize;
@@ -602,7 +608,8 @@ impl DictObject {
         if !self.has_scan_index.load(Ordering::Acquire) {
             return false;
         }
-        let last = self.last_scan_ms.load(Ordering::Acquire);
+        // A clock that stepped back counts the idle period from now.
+        let last = self.last_scan_ms.fetch_min(now_ms, Ordering::AcqRel);
         if now_ms.saturating_sub(last) < idle_ms {
             return false;
         }
@@ -1034,7 +1041,7 @@ impl DictObject {
         {
             let g = self.inner.read().unwrap_or_else(|e| e.into_inner());
             if g.store.is_scan_index_ready() {
-                self.last_scan_ms.store(now_ms, Ordering::Release);
+                self.last_scan_ms.fetch_max(now_ms, Ordering::AcqRel);
                 return;
             }
         }
@@ -1054,77 +1061,42 @@ impl DictObject {
             }
         }
 
-        for _attempt in 0..=MAX_SCAN_BUILD_RETRIES {
-            {
-                let mut g = self.inner.write().unwrap_or_else(|e| e.into_inner());
-                if g.store.is_scan_index_ready() {
-                    self.last_scan_ms.store(now_ms, Ordering::Release);
-                    return;
-                }
-                g.store.begin_scan_index_build();
-            }
-            let mut reset_guard = BuildResetGuard {
-                inner: &self.inner,
-                active: true,
-            };
+        self.inner
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .store
+            .begin_scan_index_build();
+        let mut reset_guard = BuildResetGuard {
+            inner: &self.inner,
+            active: true,
+        };
 
-            // Single read-lock pass copying live key bytes into one flat buffer (zero per-key
-            // allocations while the read lock is held).
-            let (arena, ends) = {
-                let g = self.inner.read().unwrap_or_else(|e| e.into_inner());
-                let live = g.store.live_len() as usize;
-                let mut arena = Vec::with_capacity(live.saturating_mul(24));
-                let mut ends = Vec::with_capacity(live);
-                for (k, entry) in g.store.map() {
-                    if entry.value.is_some() {
-                        arena.extend_from_slice(k);
-                        ends.push(arena.len());
-                    }
-                }
-                (arena, ends)
-            };
+        // One pass under the read lock; the sort and the set are built with no lock held.
+        let (arena, ends) = {
+            let g = self.inner.read().unwrap_or_else(|e| e.into_inner());
+            live_key_arena(&g.store)
+        };
+        let set = build_btree_from_arena(&arena, &ends);
+        drop((arena, ends));
 
-            // Sort and construct the BTreeSet with no lock held.
-            let mut set = build_btree_from_arena(&arena, &ends);
-            drop(arena);
-            drop(ends);
+        self.install_scan_index_build(set, now_ms);
+        reset_guard.active = false;
+    }
 
-            let installed = {
-                let mut g = self.inner.write().unwrap_or_else(|e| e.into_inner());
-                let ok = g.store.finish_scan_index_build(&mut set);
-                if ok {
-                    self.last_scan_ms.store(now_ms, Ordering::Release);
-                    self.has_scan_index.store(true, Ordering::Release);
-                    self.scan_builds.fetch_add(1, Ordering::Relaxed);
-                }
-                ok
-            };
-            reset_guard.active = false;
-            // Drop any unused/replaced `set` outside the write lock.
-            drop(set);
-            if installed {
-                return;
-            }
-        }
-
-        // Bounded-retry fallback: build directly under the write lock.
+    /// Install a set built outside the lock, replaying the writes logged meanwhile. If a snapshot
+    /// restore or a delta-log overflow raced the build, the index is built under the write lock.
+    fn install_scan_index_build(&self, mut set: BTreeSet<Box<[u8]>>, now_ms: u64) {
         let mut g = self.inner.write().unwrap_or_else(|e| e.into_inner());
-        if !g.store.is_scan_index_ready() {
-            let live = g.store.live_len() as usize;
-            let mut arena = Vec::with_capacity(live.saturating_mul(24));
-            let mut ends = Vec::with_capacity(live);
-            for (k, entry) in g.store.map() {
-                if entry.value.is_some() {
-                    arena.extend_from_slice(k);
-                    ends.push(arena.len());
-                }
-            }
-            let set = build_btree_from_arena(&arena, &ends);
-            g.store.install_scan_index(set);
-            self.has_scan_index.store(true, Ordering::Release);
-            self.scan_builds.fetch_add(1, Ordering::Relaxed);
+        if !g.store.finish_scan_index_build(&mut set) {
+            let (arena, ends) = live_key_arena(&g.store);
+            g.store
+                .install_scan_index(build_btree_from_arena(&arena, &ends));
         }
-        self.last_scan_ms.store(now_ms, Ordering::Release);
+        self.last_scan_ms.fetch_max(now_ms, Ordering::AcqRel);
+        self.has_scan_index.store(true, Ordering::Release);
+        self.scan_builds.fetch_add(1, Ordering::Relaxed);
+        drop(g);
+        drop(set);
     }
 
     /// Key-cursor paginated scan over live entries matching `prefix` strictly above `after_key`,
@@ -1172,7 +1144,7 @@ impl DictObject {
                 continue;
             };
 
-            self.last_scan_ms.store(now_ms, Ordering::Release);
+            self.last_scan_ms.fetch_max(now_ms, Ordering::AcqRel);
             debug_assert_eq!(
                 index.len(),
                 g.store.live_len() as usize,
@@ -1193,10 +1165,6 @@ impl DictObject {
             for k in index.range::<[u8], _>((lower, Bound::Unbounded)) {
                 let k_slice: &[u8] = k.as_ref();
                 if !k_slice.starts_with(prefix) {
-                    break;
-                }
-                if examined >= MAX_DICT_SCAN_KEYS_EXAMINED as u64 {
-                    has_more = true;
                     break;
                 }
                 examined += 1;
@@ -1732,6 +1700,13 @@ mod tests {
         }
     }
 
+    fn begin_build(dict: &DictObject) -> BTreeSet<Box<[u8]>> {
+        let mut g = dict.inner.write().unwrap();
+        g.store.begin_scan_index_build();
+        let (arena, ends) = live_key_arena(&g.store);
+        build_btree_from_arena(&arena, &ends)
+    }
+
     fn inline(b: &[u8]) -> StoredValue {
         StoredValue::Inline(Arc::from(b))
     }
@@ -1750,19 +1725,7 @@ mod tests {
         );
 
         // Simulate Phase 1 + Phase 2 snapshot taken while Building is active.
-        let mut set = {
-            let mut g = dict.inner.write().unwrap();
-            g.store.begin_scan_index_build();
-            let mut arena = Vec::new();
-            let mut ends = Vec::new();
-            for (k, entry) in g.store.map() {
-                if entry.value.is_some() {
-                    arena.extend_from_slice(k);
-                    ends.push(arena.len());
-                }
-            }
-            build_btree_from_arena(&arena, &ends)
-        };
+        let set = begin_build(&dict);
 
         // Concurrent writes while Phase 3 runs outside the lock:
         // - add k4, delete k2, overwrite k1, add+delete k5, delete+re-put k3.
@@ -1778,12 +1741,7 @@ mod tests {
         dict.put_batch(vec![(b"k3".to_vec(), inline(b"v3-resurrected"))], 103);
 
         // Phase 4: apply delta and install.
-        {
-            let mut g = dict.inner.write().unwrap();
-            assert!(g.store.finish_scan_index_build(&mut set));
-            dict.has_scan_index.store(true, Ordering::Release);
-            dict.last_scan_ms.store(104, Ordering::Release);
-        }
+        dict.install_scan_index_build(set, 104);
 
         let resp = scan_page(&dict, b"", None, 10, 64, 104, &spiller);
         assert!(resp.done);
@@ -1804,33 +1762,129 @@ mod tests {
             100,
         );
 
-        let mut set = {
-            let mut g = dict.inner.write().unwrap();
-            g.store.begin_scan_index_build();
-            let mut arena = Vec::new();
-            let mut ends = Vec::new();
-            for (k, entry) in g.store.map() {
-                if entry.value.is_some() {
-                    arena.extend_from_slice(k);
-                    ends.push(arena.len());
-                }
-            }
-            build_btree_from_arena(&arena, &ends)
-        };
+        let set = begin_build(&dict);
 
         dict.clear(101);
         dict.put_batch(vec![(b"after_clear".to_vec(), inline(b"v"))], 102);
 
-        {
-            let mut g = dict.inner.write().unwrap();
-            assert!(g.store.finish_scan_index_build(&mut set));
-            dict.has_scan_index.store(true, Ordering::Release);
-            dict.last_scan_ms.store(103, Ordering::Release);
-        }
+        dict.install_scan_index_build(set, 103);
 
         let resp = scan_page(&dict, b"", None, 10, 64, 103, &spiller);
         assert!(resp.done);
         let keys: Vec<Vec<u8>> = resp.entries.into_iter().map(|e| e.key).collect();
         assert_eq!(keys, vec![b"after_clear".to_vec()]);
+    }
+
+    #[test]
+    fn dict_scan_index_drops_after_idle_period_when_clock_steps_back() {
+        let spiller = test_spiller();
+        let dict = DictObject::new(Consistency::Regional, 1);
+        dict.put_batch(vec![(b"k".to_vec(), inline(b"v"))], 1_000_000);
+        scan_page(&dict, b"", None, 10, 0, 1_000_000, &spiller);
+        assert!(dict.has_scan_index());
+
+        assert!(!dict.drop_index_if_idle(500_000, 60_000));
+        assert!(!dict.drop_index_if_idle(559_999, 60_000));
+        assert!(dict.drop_index_if_idle(560_000, 60_000));
+        assert!(!dict.has_scan_index());
+    }
+
+    #[test]
+    fn dict_scan_index_idle_period_is_not_shortened_by_an_older_scan_time() {
+        let spiller = test_spiller();
+        let dict = DictObject::new(Consistency::Regional, 1);
+        dict.put_batch(vec![(b"k".to_vec(), inline(b"v"))], 100);
+        scan_page(&dict, b"", None, 10, 0, 50_000, &spiller);
+        scan_page(&dict, b"", None, 10, 0, 10_000, &spiller);
+
+        assert!(!dict.drop_index_if_idle(109_999, 60_000));
+        assert!(dict.drop_index_if_idle(110_000, 60_000));
+    }
+
+    #[test]
+    fn dict_scan_restore_snapshot_drops_a_warm_index() {
+        let spiller = test_spiller();
+        let source = DictObject::new(Consistency::Regional, 1);
+        source.put_batch(
+            vec![
+                (b"new1".to_vec(), inline(b"v")),
+                (b"new2".to_vec(), inline(b"v")),
+            ],
+            100,
+        );
+        let mut snap = BinWriter::new();
+        source.encode_snapshot(&spiller, &mut snap).unwrap();
+
+        let dict = DictObject::new(Consistency::Regional, 1);
+        dict.put_batch(
+            vec![
+                (b"old1".to_vec(), inline(b"v")),
+                (b"old2".to_vec(), inline(b"v")),
+                (b"old3".to_vec(), inline(b"v")),
+            ],
+            100,
+        );
+        scan_page(&dict, b"", None, 10, 0, 101, &spiller);
+        assert!(dict.has_scan_index());
+
+        dict.restore_snapshot(&spiller, &mut BinReader::new(snap.as_slice()))
+            .unwrap();
+        assert!(!dict.has_scan_index());
+        assert!(!dict.scan_index_stats().has_index);
+
+        let resp = scan_page(&dict, b"", None, 10, 0, 102, &spiller);
+        assert!(resp.done);
+        let keys: Vec<Vec<u8>> = resp.entries.into_iter().map(|e| e.key).collect();
+        assert_eq!(keys, vec![b"new1".to_vec(), b"new2".to_vec()]);
+        assert_eq!(dict.scan_index_stats().builds, 2);
+    }
+
+    #[test]
+    fn dict_scan_build_raced_by_snapshot_restore_rebuilds_under_the_write_lock() {
+        let spiller = test_spiller();
+        let source = DictObject::new(Consistency::Regional, 1);
+        source.put_batch(vec![(b"new1".to_vec(), inline(b"v"))], 100);
+        let mut snap = BinWriter::new();
+        source.encode_snapshot(&spiller, &mut snap).unwrap();
+
+        let dict = DictObject::new(Consistency::Regional, 1);
+        dict.put_batch(
+            vec![
+                (b"old1".to_vec(), inline(b"v")),
+                (b"old2".to_vec(), inline(b"v")),
+            ],
+            100,
+        );
+        let stale = begin_build(&dict);
+        dict.restore_snapshot(&spiller, &mut BinReader::new(snap.as_slice()))
+            .unwrap();
+        dict.install_scan_index_build(stale, 101);
+
+        let resp = scan_page(&dict, b"", None, 10, 0, 101, &spiller);
+        assert!(resp.done);
+        let keys: Vec<Vec<u8>> = resp.entries.into_iter().map(|e| e.key).collect();
+        assert_eq!(keys, vec![b"new1".to_vec()]);
+        assert_eq!(dict.scan_index_stats().builds, 1);
+    }
+
+    #[test]
+    fn dict_scan_build_delta_overflow_rebuilds_under_the_write_lock() {
+        let spiller = test_spiller();
+        let dict = DictObject::new(Consistency::Regional, 1);
+        dict.put_batch(vec![(b"zzzz".to_vec(), inline(b"v"))], 100);
+        let stale = begin_build(&dict);
+        let burst: Vec<(Vec<u8>, StoredValue)> = (0..=MAX_SCAN_BUILD_OPS as u32)
+            .map(|i| (i.to_be_bytes().to_vec(), inline(b"v")))
+            .collect();
+        dict.put_batch(burst, 101);
+        dict.install_scan_index_build(stale, 102);
+
+        let stats = dict.scan_index_stats();
+        assert!(stats.has_index);
+        assert_eq!(stats.index_len, MAX_SCAN_BUILD_OPS + 2);
+        let resp = scan_page(&dict, b"", None, 2, 0, 102, &spiller);
+        assert!(!resp.done);
+        let keys: Vec<Vec<u8>> = resp.entries.into_iter().map(|e| e.key).collect();
+        assert_eq!(keys, vec![vec![0, 0, 0, 0], vec![0, 0, 0, 1]]);
     }
 }

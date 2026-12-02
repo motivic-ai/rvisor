@@ -7938,10 +7938,10 @@ load average: 6.12, 5.75, 6.70
     ```
 - **Commits:**
   - Full-pass design: `b9c1be13`
-  - Lazy ordered key index design: `0c3d0bf0` (the tree that ran was this commit's, before it was committed; only this file changed afterwards)
+  - Lazy ordered key index design: `0c3d0bf0` (the tree that ran was this commit's, before it was committed). Changed after these runs, and run once more at the end of this entry (not part of the ranges): the branch was rebased over #1717 (one role check per request), the out-of-lock build is attempted once instead of three times before the build under the write lock, the unreachable per-page cap on keys examined is gone, and the time of the last scan is kept with `fetch_max`.
 - **Toolchain / profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `cargo 1.100.0 (3acc79c0c 2026-11-05)`, `bench` (`release` optimised) profile.
 - **Machine:** Linux `7.0.0-1014-aws`, x86-64, Intel Xeon Platinum 8488C (32 cores / 64 logical CPUs), 247 GiB RAM. Shared host with concurrent background load; 1-minute load average ranged from `8.82` to `10.61` across the 3 standalone indexed runs and `7.36` to `10.35` across the 2 alternating back-to-back pairs.
-- **What runs:** standalone `DataServer` + `DataService::in_memory()` (no Raft, equivalent to `--durability memory`) over loopback TCP (`127.0.0.1:0`), seeded with 1,000,000 keys (24-byte keys across 4 prefixes, 64-byte inline values). `limit = 200`, `preview_bytes = 4096`, 200 measured pages per cursor bucket after 5 warmup pages, 4 writer threads over 5 s windows. Phase 4 measures bulk loading 1,000,000 shuffled new keys in 1,000-key batches with no index vs with a warm index, plus a cold build with no writers. Phase 5 measures in-process data-structure models (`HashMap` alone, `HashMap` + `BTreeSet<Box<[u8]>>`, `BTreeMap` alone, plus full-pass vs `BTreeSet` page models; no `RwLock`, wire framing, or TCP).
+- **What runs:** standalone `DataServer` + `DataService::in_memory()` (no Raft, equivalent to `--durability memory`) over loopback TCP (`127.0.0.1:0`), seeded with 1,000,000 keys (24-byte keys across 4 prefixes, 64-byte inline values). `limit = 200`, `preview_bytes = 4096`, 200 measured pages per cursor bucket after 5 warmup pages, 4 writer threads over 5 s windows. Phase 4 measures bulk loading 1,000,000 shuffled new keys in 1,000-key batches with no index vs with a warm index, plus a cold build with no writers. Phase 5 measures in-process data-structure models (`HashMap` alone, `HashMap` + `BTreeSet<Vec<u8>>`, `BTreeMap` alone; the maps use the service's `FastBuildHasher`, and the model's set holds `Vec<u8>` keys, a 24-byte header per key where the service's index holds a 16-byte `Box<[u8]>`; plus full-pass vs `BTreeSet` page models; no `RwLock`, wire framing, or TCP).
 
 ### Shared rows: full-pass (`b9c1be13`) vs lazy index (`0c3d0bf0`), alternating back-to-back pairs
 
@@ -7998,12 +7998,12 @@ What they show:
 - Building the index on the first scan of a 1,000,000-key dict takes `249.7–265.5 ms` with 4 concurrent writers (`194.3–427.1 ms` without writers). During that build, writers continue executing (`25,782–30,351` puts completed during the build; `p50 = 0.025–0.026 ms`, `p99 = 0.044–0.368 ms`), while the longest single `DictPut` latency observed is `45.3–49.5 ms` (corresponding to the Phase 2 read-lock key-copy pass; sorting and `BTreeSet` construction run outside any lock).
 - Standing write cost with a warm index and no viewer:
   - Overwrites of existing keys (`141,025–156,117 ops/s`, `0.97x–1.02x` of no-index `writers_no_viewer`) show no measurable slowdown because overwrites do not touch the `BTreeSet`.
-  - Unbatched single-key put-then-delete churn (`142,394–155,657 ops/s`, `0.99x–1.01x`) is dominated by per-RPC loopback TCP overhead rather than the ~1 µs `BTreeSet` insert/remove.
-  - Unbatched single-key inserts of new keys (`123,439–135,506 ops/s`, `0.85x–0.90x`, `p99 = 0.045–0.051 ms`, `max = 412.6–425.3 ms` from a single 1M→2M `HashMap` table resize during the 5 s window).
-  - Batched bulk load of 1,000,000 shuffled new keys (`batch = 1,000`), where per-RPC overhead is amortized: `1.125–1.277 s` (`783k–889k keys/s`) without an index vs `2.053–2.154 s` (`464k–487k keys/s`, `1.68x–1.91x` wall time, ~`0.90–0.95 µs` extra per new key) with a warm index.
+  - Unbatched single-key put-then-delete churn (`142,394–155,657 ops/s`, `0.99x–1.01x` of `writers_no_viewer`, which overwrites existing keys with no index; there is no unindexed churn row) is dominated by per-RPC loopback TCP overhead rather than the ~1 µs `BTreeSet` insert/remove.
+  - Unbatched single-key inserts of new keys (`123,439–135,506 ops/s`, `0.85x–0.90x` of the same overwrite row; there is no unindexed insert row, `p99 = 0.045–0.051 ms`, `max = 412.6–425.3 ms` from a single 1M→2M `HashMap` table resize during the 5 s window).
+  - Batched bulk load of 1,000,000 shuffled new keys (`batch = 1,000`), where per-RPC overhead is amortized: `1.125–1.277 s` (`783k–889k keys/s`) without an index vs `2.053–2.154 s` (`464k–487k keys/s`, `1.68x–1.91x` wall time, `0.85–1.02 µs` extra per new key, taking each run's own difference) with a warm index.
 - In-process data-structure models on 1,000,000 keys (24 B key, 64 B value):
   - Replacing `HashMap` with `BTreeMap` as the sole map costs `809–863 ns/key` vs `234–250 ns/key` for inserts (`3.39x–3.62x`, +`~575–615 ns/key`), `923–944 ns/key` vs `92.5–97.6 ns/key` for random point reads (`9.67x–9.99x`, +`~830–846 ns/op`), and `892–923 ns/key` vs `109–115 ns/key` for random overwrites (`8.00x–8.37x`, +`~782–808 ns/op`).
-  - Maintaining `HashMap + BTreeSet<Box<[u8]>>` costs `879–943 ns/key` for new-key inserts (`3.69x–4.01x`, +`~644–693 ns/key` over `HashMap` alone), while keeping `HashMap` point-read (`~95 ns/key`) and overwrite (`~112 ns/key`) speeds unchanged.
+  - Maintaining `HashMap + BTreeSet<Vec<u8>>` costs `879–943 ns/key` for new-key inserts (`3.69x–4.01x`, +`~644–693 ns/key` over `HashMap` alone), while keeping `HashMap` point-read (`~95 ns/key`) and overwrite (`~112 ns/key`) speeds unchanged.
   - Full-pass `HashMap` page scan in-process takes `32.3–49.8 ms` p50 vs `74.3–85.2 µs` p50 for `BTreeSet` range + `HashMap` lookup.
 
 What they do not show:
@@ -8017,7 +8017,7 @@ What they do not show:
 
 - **Adopted: the ordered key index built on a dict's first scan and dropped when idle (`0c3d0bf0`).** One pass per page (`b9c1be13`) is rejected: at 1,000,000 keys a page takes 48.7 to 67.5 ms (p50) and four writers fall to 54 to 83 ops/s while one viewer walks, against 0.08 to 0.4 ms and 51,584 to 62,185 ops/s with the index in the same alternating runs (53,260 to 76,961 ops/s in three more runs of the index alone). The two ranges are two to three orders of magnitude apart on both rows, far more than either varies between runs, so the shared host does not put the ordering in doubt.
 - **Rejected: keeping every dict ordered all the time** (an ordered map as the only map). The model puts a point read at 923 to 944 ns against 92.5 to 97.6 ns and an overwrite at 892 to 923 ns against 109 to 115 ns per key, on every dict whether anyone browses it or not. It is a model in one process, not the service, so it does not say what a request would lose; it says the cost falls on the read and overwrite paths of all dicts, where the index built on demand costs nothing (overwrites with a warm index: 0.97x to 1.02x). It was not built into the service to confirm.
-- **Accepted costs of the adopted design**, each measured above: the first page of a 1,000,000-key dict takes 194 to 427 ms and holds writers out once for 45 to 50 ms; while the index is warm, inserting new keys is slower (0.85x to 0.90x unbatched; 1.68x to 1.91x wall time for a batched bulk load of new keys) and the dict holds a second copy of its keys; both end 60 s after the last scan.
+- **Accepted costs of the adopted design**, each measured above: the first page of a 1,000,000-key dict takes 250 to 266 ms with four writers running (194 to 427 ms with none) across the five runs and holds writers out once for 45 to 50 ms; while the index is warm, inserting new keys is slower (0.85x to 0.90x of unindexed overwrites, unbatched; 1.68x to 1.91x wall time for a batched bulk load of new keys) and the dict holds a second copy of its keys; both end 60 s after the last scan.
 - **Not decided here:** the 60 s idle period and the 200-entry and 4096-byte maxima are first values, not measured choices. Raft, a durable WAL, spilled values and arm64 were not run.
 
 ### Raw output, indexed standalone runs 1–3 (`0c3d0bf0`)
@@ -8322,4 +8322,58 @@ NOTE: Measures raw data structures in-process on 1000000 keys (24B key, 64B valu
   model_btree_page cursor=middle      p50=   79.18 us  p99=   92.61 us  max=   93.30 us  (pages=200)
   model_btree_page cursor=end         p50=   78.17 us  p99=   93.26 us  max=   94.88 us  (pages=200)
 ===== END PAIR 2 B: indexed (after: 10.05 11.35 14.93 11/7260 1536082) =====
+```
+
+### One run after the review changes
+
+One run of the same command at the tree that carries the changes listed under **Commits** above (same host and toolchain; 1-minute load `8.49` before and `9.57` after). It is not part of the ranges above. Against the five-run ranges: `writers_with_1_viewer` is lower (`46,253 ops/s` against `51,584–76,961`, with the viewer's `49,558` pages at the top of its range `29,008–49,377`), `bulk_load_warm_index` is `1.97x` the wall time of `bulk_load_no_index` (against `1.68x–1.91x`; both loads were faster than in the five runs), and the other rows are inside the ranges or within a few percent of them. One run on a shared host does not separate these from the spread.
+
+```text
+===== INDEXED FULL RUN AFTER REVIEW (before: 8.49 7.07 6.74 8/4912 2823874) =====
+=== rvisor-infra-data: DictScan benchmark (standalone TCP loopback, --durability memory) ===
+config: keys=1000000 (24B key, 4 prefixes, 64B value), limit=200, preview_bytes=4096, pages/cursor=200, writers=4, writer_window=5s
+seeded 1000000 keys in 1.16s (861736 keys/s)
+
+--- Phase 0: Cold first page (index build) with 4 writer threads running DictPut ---
+  first_page_build_with_writers        236.740 ms
+  writers_during_first_page           p50=   0.024 ms  p99=   0.046 ms  max=  47.357 ms  (samples=28134)
+
+--- Phase 1: DictScan page latency (warm index, no writers, limit=200, preview=4096) ---
+  scan_no_writers  cursor=start       p50=   0.084 ms  p99=   0.124 ms  max=   0.346 ms  (pages=200)
+  scan_no_writers  cursor=middle      p50=   0.081 ms  p99=   0.098 ms  max=   0.103 ms  (pages=200)
+  scan_no_writers  cursor=end         p50=   0.080 ms  p99=   0.095 ms  max=   0.102 ms  (pages=200)
+
+--- Phase 2: DictScan page latency (warm index, 4 writer threads running DictPut) ---
+  scan_with_writers cursor=start      p50=   0.083 ms  p99=   0.618 ms  max=   0.748 ms  (pages=200)
+  scan_with_writers cursor=middle     p50=   0.084 ms  p99=   0.634 ms  max=   0.716 ms  (pages=200)
+  scan_with_writers cursor=end        p50=   0.082 ms  p99=   0.098 ms  max=   0.102 ms  (pages=200)
+
+--- Phase 3: Writer throughput & latency (4 writer threads, 5s window) ---
+  writers_no_viewer                       157692 ops/s  p50=   0.025 ms  p99=   0.039 ms  max=   3.272 ms  (no index, overwrite)
+  writers_warm_index_overwrite            157731 ops/s  p50=   0.025 ms  p99=   0.039 ms  max=   3.786 ms  (ratio=1.00x)
+  writers_with_1_viewer                    46253 ops/s  p50=   0.026 ms  p99=   0.766 ms  max=   2.820 ms  (viewer_pages=49558, tput_ratio=0.29x)
+  writers_warm_index_churn                161173 ops/s  p50=   0.024 ms  p99=   0.038 ms  max=   4.784 ms  (put+del RPCs, ratio=1.02x)
+  writers_warm_index_insert               139260 ops/s  p50=   0.025 ms  p99=   0.042 ms  max= 418.645 ms  (new keys, ratio=0.88x)
+
+--- Phase 4: Bulk load of 1000000 shuffled new keys (batch=1000) + cold build without writers ---
+  bulk_load_no_index                     0.993 s   (   1006904 keys/s)
+  first_page_build_no_writers          187.070 ms
+  bulk_load_warm_index                   1.954 s   (    511808 keys/s, time_ratio=1.97x)
+
+=== In-process data-structure models (model ONLY, NOT the service) ===
+NOTE: Measures raw data structures in-process on 1000000 keys (24B key, 64B value; no RwLock, wire framing, or TCP).
+  model_insert    HashMap alone         245.96 ms  (  246.0 ns/key,    4065755 keys/s)
+  model_insert    HashMap + BTreeSet    876.36 ms  (  876.4 ns/key,    1141082 keys/s)  ratio=3.56x
+  model_insert    BTreeMap alone        765.64 ms  (  765.6 ns/key,    1306099 keys/s)  ratio=3.11x
+  model_get       HashMap alone          97.23 ms  (   97.2 ns/key,   10285039 keys/s)
+  model_get       BTreeMap alone        880.72 ms  (  880.7 ns/key,    1135428 keys/s)  ratio=9.06x
+  model_overwrite HashMap alone         108.32 ms  (  108.3 ns/key,    9231829 keys/s)
+  model_overwrite BTreeMap alone        854.48 ms  (  854.5 ns/key,    1170303 keys/s)  ratio=7.89x
+  model_fullpass_page cursor=start    p50=  47.760 ms  p99=  63.939 ms  max=  75.832 ms  (pages=20)
+  model_fullpass_page cursor=middle   p50=  47.164 ms  p99=  63.129 ms  max=  64.621 ms  (pages=20)
+  model_fullpass_page cursor=end      p50=  31.252 ms  p99=  32.429 ms  max=  38.962 ms  (pages=20)
+  model_btree_page cursor=start       p50=   73.89 us  p99=   93.42 us  max=  101.88 us  (pages=200)
+  model_btree_page cursor=middle      p50=   71.86 us  p99=   85.34 us  max=   91.61 us  (pages=200)
+  model_btree_page cursor=end         p50=   71.46 us  p99=   86.09 us  max=  111.70 us  (pages=200)
+===== END INDEXED FULL RUN AFTER REVIEW (after: 9.57 7.52 6.91 8/4914 2834254) =====
 ```

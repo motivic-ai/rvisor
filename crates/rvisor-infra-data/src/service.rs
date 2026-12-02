@@ -803,7 +803,9 @@ impl DataService {
     /// Snapshot a dictionary's derived `DictScan` ordered-index stats for testing and diagnostics.
     #[doc(hidden)]
     pub fn dict_scan_index_stats(&self, object_id: u64) -> Option<DictScanIndexStats> {
-        let entry = self.lookup_object_kind(object_id, ObjectKind::Dict).ok()?;
+        let entry = self
+            .lookup_object_kind(Caller::None, object_id, ObjectKind::Dict, Opcode::DictScan)
+            .ok()?;
         let PrimitiveBody::Dict(ref dict) = entry.body else {
             return None;
         };

@@ -39,10 +39,7 @@ pub use catalog::{
     session_holder_id,
 };
 pub use client::DataClient;
-pub use dict::{
-    DEFAULT_DICT_SCAN_INDEX_IDLE_MS, DictScanIndexStats, MAX_DICT_SCAN_KEYS_EXAMINED,
-    PreparedDictTxWrite,
-};
+pub use dict::{DEFAULT_DICT_SCAN_INDEX_IDLE_MS, DictScanIndexStats, PreparedDictTxWrite};
 pub use error::{DataError, StatusCode};
 pub use log::{
     CommitStats, DataLog, DataLogEntry, DurabilityMode, LocalWalDataLog, MAX_WAL_RECORD_PAYLOAD,

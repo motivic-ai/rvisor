@@ -21,9 +21,9 @@ use rvisor_infra_data::{
     BinWriter, Consistency, CreateOrOpenReq, DATA_FRAME_MAGIC, DATA_PROTO_VERSION,
     DEFAULT_DICT_SCAN_INDEX_IDLE_MS, DataClient, DataError, DataLog, DataServer, DataServerHandle,
     DataService, DataServiceConfig, DictDeltaEntry, DictScanEntry, DictTxWrite, DurabilityMode,
-    ListenEndpoint, LocalWalDataLog, LockMode, MAX_DATA_FRAME_LEN, MAX_DICT_SCAN_KEYS_EXAMINED,
-    MAX_DICT_SCAN_LIMIT, MAX_DICT_SCAN_PREVIEW_BYTES, ManualClock, OBJ_FLAG_SINGLE_READER,
-    ObjectKind, Opcode, RawFrameHeader, StatusCode, SystemClock,
+    ListenEndpoint, LocalWalDataLog, LockMode, MAX_DATA_FRAME_LEN, MAX_DICT_SCAN_LIMIT,
+    MAX_DICT_SCAN_PREVIEW_BYTES, ManualClock, OBJ_FLAG_SINGLE_READER, ObjectKind, Opcode,
+    RawFrameHeader, StatusCode, SystemClock,
 };
 
 struct TempDirGuard {
@@ -6340,8 +6340,7 @@ fn dict_scan_long_tombstone_run_and_prefix_range_start() {
         client.dict_delete(oid, chunk, false).unwrap();
     }
 
-    // Scanning `tomb/` must skip all 10,000 `aaa/` keys AND all 10,000 `tomb/` tombstones,
-    // examining far fewer than MAX_DICT_SCAN_KEYS_EXAMINED keys.
+    // Scanning `tomb/` must skip all 10,000 `aaa/` keys and all 10,000 `tomb/` tombstones.
     let page = client
         .dict_scan(oid, b"tomb/", None, 20, 16, false)
         .unwrap();
@@ -6355,12 +6354,6 @@ fn dict_scan_long_tombstone_run_and_prefix_range_start() {
 
     let stats = svc.dict_scan_index_stats(oid).unwrap();
     assert_eq!(stats.index_len, 10_000 + 11 + 10);
-    assert!(
-        stats.last_keys_examined <= MAX_DICT_SCAN_KEYS_EXAMINED as u64,
-        "examined {} > cap {}",
-        stats.last_keys_examined,
-        MAX_DICT_SCAN_KEYS_EXAMINED
-    );
     assert!(
         stats.last_keys_examined <= 11,
         "expected <= 11 examined keys with live-only index, got {}",
