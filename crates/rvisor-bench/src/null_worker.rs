@@ -24,7 +24,8 @@ use rvisor_protocol::{
     JobLimits, JoinRequest, JoinResponse, LeaderTerm, LeaseRenewRequest, LeaseRenewResponse,
     LeaseTerm, MAX_FRAME_PAYLOAD_LEN, PlacementEpoch, RECORD_VERSION, ReadyOutcome, RefusalReason,
     RequestId, SpawnAdmitReply, SpawnBatch, SpawnItem, SpawnReadyEvent, TerminateRequest,
-    TerminateResponse, TerminateStatus, WorkerId, WorkerMessage, is_supported_version,
+    TerminateResponse, TerminateStatus, WardenExecResult, WorkerExecResponse, WorkerId,
+    WorkerMessage, is_supported_version,
 };
 
 /// Initial tombstone count threshold before running an expiration scan.
@@ -516,6 +517,16 @@ impl NullWorkerState {
             WorkerMessage::TerminateRequest(req) => {
                 self.handle_terminate(hdr.correlation_id, req, now, now_ms, out);
             }
+            WorkerMessage::ExecRequest(req) => out.push(OutboundFrame {
+                correlation_id: hdr.correlation_id,
+                message: WorkerMessage::ExecResponse(WorkerExecResponse {
+                    job_id: req.job_id,
+                    result: WardenExecResult::Failed {
+                        code: -95, // EOPNOTSUPP
+                        message: "null worker has no guest runtime".into(),
+                    },
+                }),
+            }),
             WorkerMessage::DrainRequest(req) => {
                 self.handle_drain(hdr.correlation_id, req, now, out);
             }
@@ -546,6 +557,7 @@ impl NullWorkerState {
             | WorkerMessage::ExitReport(_)
             | WorkerMessage::TelemetryBatch(_)
             | WorkerMessage::LeaseRenewRequest(_)
+            | WorkerMessage::ExecResponse(_)
             | WorkerMessage::SnapshotRequest(_)
             | WorkerMessage::SnapshotResponse(_)
             | WorkerMessage::ConsoleAttachRequest(_)
@@ -1195,6 +1207,7 @@ fn is_direct_rpc_reply(msg: &WorkerMessage) -> bool {
     matches!(
         msg,
         WorkerMessage::TerminateResponse(_)
+            | WorkerMessage::ExecResponse(_)
             | WorkerMessage::CancelResponse(_)
             | WorkerMessage::DrainResponse(_)
             | WorkerMessage::SpawnAdmitReply(_)
@@ -1513,7 +1526,7 @@ pub fn read_frame_or_eof(
         }
     }
 
-    let hdr = FrameHeader::decode(&hdr_buf)
+    let hdr = FrameHeader::decode_worker(&hdr_buf)
         .map_err(|e| io::Error::new(ErrorKind::InvalidData, e.to_string()))?;
     let payload_len = hdr.payload_len as usize;
     let max_payload = MAX_FRAME_PAYLOAD_LEN as usize;
