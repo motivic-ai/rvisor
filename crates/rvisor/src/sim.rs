@@ -1900,7 +1900,15 @@ fn handle_create_sandbox(
                     "sandbox not found",
                 );
             };
-            // The log's rule: a stop is resumed, and any other end is final.
+            if sb.state == "running" {
+                return RawResponse::error(
+                    wants_json,
+                    409,
+                    "Conflict",
+                    "conflict",
+                    &format!("job {target_id} is already live"),
+                );
+            }
             if sb.state != "stopped" {
                 return RawResponse::error(
                     wants_json,

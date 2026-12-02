@@ -572,8 +572,8 @@ fn sim_head_healthz_keep_alive_and_cli_resume_and_usage_exit_codes() {
     let refused = run_cli(&url, None, &resume);
     assert!(!refused.status.success());
     assert!(
-        String::from_utf8_lossy(&refused.stderr).contains("resume_conflict"),
-        "expected resume_conflict for a running job, got: {}",
+        String::from_utf8_lossy(&refused.stderr).contains("HTTP 409 (conflict)"),
+        "expected conflict for a running job, got: {}",
         String::from_utf8_lossy(&refused.stderr)
     );
     let stopped = run_cli(&url, None, &["snapshot", &job_id, "--mode", "stop"]);

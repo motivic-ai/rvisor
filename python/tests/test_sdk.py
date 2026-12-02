@@ -718,11 +718,13 @@ class _MockControlPlane:
                                 self._send_json(404, {"error": "not_found", "message": "missing resume target"})
                                 return
                             if sb["state"] != "stopped":
+                                live = sb["state"] == "running"
+                                reason = "already live" if live else f"{sb['state']}, not stopped"
                                 self._send_json(
                                     409,
                                     {
-                                        "error": "resume_conflict",
-                                        "message": f"job {jid} is {sb['state']}, not stopped",
+                                        "error": "conflict" if live else "resume_conflict",
+                                        "message": f"job {jid} is {reason}",
                                     },
                                     force_close=force_close,
                                 )
@@ -828,6 +830,13 @@ class _MockControlPlane:
                     if action == "snapshot":
                         snap_mode = payload.get("mode", "fork")
                         with parent._lock:
+                            if sb["state"] != "running":
+                                self._send_json(
+                                    409,
+                                    {"error": "not_running", "message": f"sandbox {jid} is {sb['state']}"},
+                                    force_close=force_close,
+                                )
+                                return
                             n = parent._next_snap
                             parent._next_snap += 1
                             digest = f"{n:064x}"
@@ -1566,6 +1575,29 @@ class TestSdkModalSurfaceAndTransport(unittest.TestCase):
             self.assertEqual(srv.accepted_connections, 1)
         finally:
             srv.close()
+
+    def test_terminated_sandbox_refuses_pause_and_resume(self) -> None:
+        srv = _MockControlPlane()
+        self.addCleanup(srv.close)
+        with rvisor.Client(srv.url) as client, rvisor.Sandbox(client=client) as sb:
+            with self.assertRaises(rvisor.ApiError) as live:
+                sb.resume()
+            self.assertEqual((live.exception.status, live.exception.code), (409, "conflict"))
+            sb.terminate()
+            final = sb.status()
+            self.assertEqual((final.state, final.attempt), ("exited", 1))
+            with self.assertRaises(rvisor.ApiError) as pause:
+                sb.pause()
+            self.assertEqual((pause.exception.status, pause.exception.code), (409, "not_running"))
+            self.assertEqual(sb.status(), final)
+            with self.assertRaises(rvisor.ApiError) as resume:
+                sb.resume()
+            self.assertEqual((resume.exception.status, resume.exception.code), (409, "resume_conflict"))
+            self.assertEqual(sb.status(), final)
+            with self.assertRaises(rvisor.ApiError) as fork:
+                sb.snapshot(mode=SnapshotMode.FORK)
+            self.assertEqual((fork.exception.status, fork.exception.code), (409, "not_running"))
+            self.assertEqual(sb.status(), final)
 
     def test_pause_and_both_resume_forms(self) -> None:
         srv = _MockControlPlane()
