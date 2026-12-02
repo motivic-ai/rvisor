@@ -476,6 +476,16 @@ mod tests {
             (ExitReason::Failed, -1)
         );
         assert_eq!(
+            map_exit_outcome(
+                &MachineExit::DeviceError {
+                    device: 0,
+                    error: PlatformError::Backend(14),
+                },
+                false,
+            ),
+            (ExitReason::Failed, -1)
+        );
+        assert_eq!(
             map_exit_outcome(&MachineExit::Stopped, false),
             (ExitReason::Killed, 9)
         );
