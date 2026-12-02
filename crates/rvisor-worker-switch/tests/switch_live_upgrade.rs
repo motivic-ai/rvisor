@@ -1297,7 +1297,6 @@ fn egress_policy_upgrade_codec_roundtrip() {
         ],
         allow_http_host_on_port_80: false,
         block_metadata_and_local: false,
-        allowed_peer_networks: vec![1, 42, u64::MAX],
     };
 
     let wire = encode_egress_policy(&rich).unwrap();

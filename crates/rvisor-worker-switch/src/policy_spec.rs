@@ -311,8 +311,7 @@ impl NetPolicySpec {
 
     /// Compile this specification into a switch [`EgressPolicy`].
     ///
-    /// Tenant specs can never disable `block_metadata_and_local` or grant
-    /// `allowed_peer_networks`.
+    /// Tenant specs can never disable `block_metadata_and_local`.
     pub fn compile(&self) -> EgressPolicy {
         let domain_rules = self
             .domain_rules
@@ -328,7 +327,6 @@ impl NetPolicySpec {
             domain_rules,
             allow_http_host_on_port_80: self.allow_http_host_on_port_80,
             block_metadata_and_local: true,
-            allowed_peer_networks: Vec::new(),
         }
     }
 }
@@ -974,7 +972,6 @@ mod tests {
         assert_eq!(compiled.default_action, RuleAction::Deny);
         assert!(!compiled.allow_http_host_on_port_80);
         assert!(compiled.block_metadata_and_local);
-        assert!(compiled.allowed_peer_networks.is_empty());
         assert_eq!(compiled.cidr_rules, spec.cidr_rules);
         assert_eq!(
             compiled.domain_rules,

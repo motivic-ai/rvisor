@@ -2710,9 +2710,6 @@ impl Switch {
                 let Some(src) = st.sandboxes.get(&src_id) else {
                     return PeerAccess::Denied;
                 };
-                if src.policy_engine.policy.allows_cross_network(peer_net) {
-                    return PeerAccess::Direct;
-                }
                 if src.tenant_id != peer_tenant || src.environment_id != peer_env {
                     return PeerAccess::Denied;
                 }
@@ -3386,10 +3383,6 @@ impl Switch {
                     && !is_egress_return
                     && !is_edge_ingress
                     && header.network_id != sb.network_id
-                    && !sb
-                        .policy_engine
-                        .policy
-                        .allows_cross_network(header.network_id)
                     && !sb.mesh_ids.contains(header.network_id)
                 {
                     // Destination switch ALWAYS re-validates network_id (or mesh membership).
