@@ -1715,6 +1715,27 @@ mod linux_e2e {
                 for name in ["edge0", "edge1"] {
                     assert!(!tappers::Interface::new(name).unwrap().exists().unwrap());
                 }
+                let mut short_run = ChildGuard(
+                    command("edge0", bind, "500")
+                        .stdout(Stdio::piped())
+                        .spawn()
+                        .unwrap(),
+                );
+                {
+                    use std::io::{BufRead, BufReader};
+                    let mut ready = String::new();
+                    BufReader::new(short_run.0.stdout.take().unwrap())
+                        .read_line(&mut ready)
+                        .unwrap();
+                    assert!(
+                        ready.contains("service-router ready ") && ready.contains(" tun=edge0 ")
+                    );
+                }
+                let status = short_run.wait(Duration::from_secs(5)).unwrap();
+                assert!(
+                    status.success(),
+                    "router with closed stdout exited {status}"
+                );
                 println!("RAN service_router_binary_routes_sandbox_port_via_tun");
             },
         );

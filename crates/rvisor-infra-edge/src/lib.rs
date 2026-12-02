@@ -537,7 +537,65 @@ fn configure_api_client_token(
     client
 }
 
-fn run_service_router_cli(args: &[String]) -> Result<(), String> {
+#[derive(Default)]
+struct ServiceRouterCredentials<'a> {
+    router: Option<&'a str>,
+    api: Option<&'a str>,
+    wakeup: Option<&'a str>,
+    bearer: Vec<Vec<u8>>,
+}
+
+impl<'a> ServiceRouterCredentials<'a> {
+    fn redact(original: &'a [String], masked: &mut [String]) -> Result<Self, String> {
+        let mut credentials = Self::default();
+        let mut words = original.iter().enumerate();
+        while let Some((i, word)) = words.next() {
+            let (flag, inline) = word
+                .split_once('=')
+                .map_or((word.as_str(), None), |(k, v)| (k, Some(v)));
+            let slot = match flag {
+                "--router-token" => Some(&mut credentials.router),
+                "--api-token" => Some(&mut credentials.api),
+                "--wakeup-token" => Some(&mut credentials.wakeup),
+                "--bearer-token" => None,
+                _ => continue,
+            };
+            let value = if let Some(value) = inline {
+                masked[i] = format!("{flag}=<redacted>");
+                value
+            } else {
+                let Some((j, value)) = words.next() else {
+                    return Err(format!("{flag} requires a credential value"));
+                };
+                if matches!(
+                    value.split('=').next(),
+                    Some(
+                        "--tun"
+                            | "--tunnel-bind"
+                            | "--tunnel-key-file"
+                            | "--region"
+                            | "--edge-ingress-addr"
+                    )
+                ) {
+                    return Err(format!("{flag} requires a credential value"));
+                }
+                masked[j] = "<redacted>".to_owned();
+                value.as_str()
+            };
+            if let Some(slot) = slot {
+                slot.get_or_insert(value);
+            } else {
+                credentials.bearer.push(value.as_bytes().to_vec());
+            }
+        }
+        Ok(credentials)
+    }
+}
+
+fn run_service_router_cli(original: &[String]) -> Result<(), String> {
+    let mut masked = original.to_vec();
+    let credentials = ServiceRouterCredentials::redact(original, &mut masked)?;
+    let args = masked.as_slice();
     let listen_addr: SocketAddr = parse_str_flag(args, "--listen")
         .unwrap_or("127.0.0.1:0")
         .parse()
@@ -646,10 +704,7 @@ fn run_service_router_cli(args: &[String]) -> Result<(), String> {
         .into_iter()
         .map(str::to_owned)
         .collect();
-    let tokens: Vec<Vec<u8>> = parse_all_str_flags(args, "--bearer-token")
-        .into_iter()
-        .map(|t| t.as_bytes().to_vec())
-        .collect();
+    let tokens = credentials.bearer;
     let public = args.iter().any(|a| a == "--public");
     let api_addr = parse_str_flag(args, "--api")
         .map(|raw| {
@@ -664,8 +719,8 @@ fn run_service_router_cli(args: &[String]) -> Result<(), String> {
         return Err("--public and --bearer-token contradict each other: pick one".to_owned());
     }
 
-    let router_token_flag = parse_str_flag(args, "--router-token");
-    let api_token_flag = parse_str_flag(args, "--api-token");
+    let router_token_flag = credentials.router;
+    let api_token_flag = credentials.api;
     let api_token_file_flag = parse_str_flag(args, "--api-token-file");
     let token_sources = usize::from(router_token_flag.is_some())
         + usize::from(api_token_flag.is_some())
@@ -791,7 +846,7 @@ fn run_service_router_cli(args: &[String]) -> Result<(), String> {
                 .expect("api_directory created for --api-host-check"),
         );
         let addr = api_addr.expect("validated --api required for --scale-from-zero");
-        let wakeup_client = if let Some(wakeup_tok) = parse_str_flag(args, "--wakeup-token") {
+        let wakeup_client = if let Some(wakeup_tok) = credentials.wakeup {
             ApiClientConfig::new(addr).with_bearer_token(wakeup_tok)
         } else {
             api_client_cfg
@@ -895,21 +950,28 @@ fn run_service_router_cli(args: &[String]) -> Result<(), String> {
 
     let mut router =
         ServiceRouter::start(cfg, pool).map_err(|e| format!("start service-router: {e}"))?;
+    let print_ready = |line: std::fmt::Arguments<'_>| {
+        if tun.is_some() {
+            let _ = writeln!(std::io::stdout().lock(), "{line}");
+        } else {
+            println!("{line}");
+        }
+    };
     if api_host_check {
-        println!(
+        print_ready(format_args!(
             "rvisor-infra-edge service-router ready service_id={} listen={} policy={} members=api{tun_suffix}",
             service_id,
             router.local_addr(),
             policy_str,
-        );
+        ));
     } else {
-        println!(
+        print_ready(format_args!(
             "rvisor-infra-edge service-router ready service_id={} listen={} policy={} backends={}{tun_suffix}",
             service_id,
             router.local_addr(),
             policy_str,
             backends.len()
-        );
+        ));
     }
 
     if let Some(ms) = run_ms {
@@ -918,7 +980,8 @@ fn run_service_router_cli(args: &[String]) -> Result<(), String> {
         #[cfg(target_os = "linux")]
         if let Some(mut tun) = tun {
             tun.node.shutdown();
-            println!(
+            let _ = writeln!(
+                std::io::stdout().lock(),
                 "service-router stopped tunnel_auth_drops={}",
                 tun.node.stats().tunnel_auth_drops
             );
@@ -1108,7 +1171,7 @@ fn print_usage() {
          \x20 run [--region ID] [--internet ADDR] [--tunnel ADDR] [--inter-region ADDR] [--sni ADDR] [--run-ms MS]\n\
          \x20 service-router --listen ADDR --service-id ID --policy <round-robin|least-in-flight|bounded-hash|least-loaded> [--backend ADDR ...] [--drain-timeout-ms MS] [--expect-proxy-v2] [--tenant-id N] [--known-host HOST ...] [--bearer-token TOK ... | --public | --api ADDR [--router-token TOK | --api-token TOK | --api-token-file PATH] [--auth-poll-ms MS] [--api-host-check [--host-cache-ttl-ms MS] [--scale-from-zero [--wakeup-token TOK] [--cold-start-timeout-ms MS] [--load-report-ms MS]]] [--tls-remote-signer [--service-domain DOMAIN] --tls-cert HOST=CERT_ID:PATH [--tls-custom-cert HOST=CERT_ID:PATH ...]]] [--worker-threads N] [--run-ms MS]\n\
          \x20   [--tun NAME --tunnel-bind IP:PORT --tunnel-key-file PATH --region ID --edge-ingress-addr IPV6] (requires Linux CAP_NET_ADMIN and --api with a well-formed credential at startup; the key file holds a nonzero key of 64 hex digits with an optional final newline)\n\
-         \x20   Traffic requires a credential the API's locations route accepts.\n\
+         \x20   The API's locations route accepts the admin key or the ingress signer token. Scoped router tokens are currently refused. Host lookup takes only a bearer token, so use the admin key as the bearer token (--router-token) when both calls are needed.\n\
          \x20   The edge brings up NAME with the fd00:7276:3::/48 ingress address as a /128. Configure the host route with: ip -6 route add fd00:7276::/48 dev NAME src IPV6\n\
          \x20   (with --api-host-check, the API directory owns pool membership and replaces --policy at the first applied lookup; --backend is refused; --scale-from-zero enables the cold-start coordinator and periodic load reporter, raising --cold-start-timeout-ms ceiling from 60000 ms to 600000 ms; --load-report-ms defaults to 5000, range 1000..=20000 so three periods fit the API's 60 s demand entry)\n\
          \x20 attach-proxy [--listen ADDR] [--ticket-pubkey KID:HEX64 ...] [--ticket-pubkey-file KID:PATH ...] [--route SHARD:SEQ=ADDR[@EPOCH] ...] [--control-prefix HEX12] [--warden-auth-key KEY] [--connect-timeout-ms MS] [--handshake-timeout-ms MS] [--run-ms MS]\n\

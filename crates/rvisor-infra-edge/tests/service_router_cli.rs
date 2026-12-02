@@ -1272,8 +1272,11 @@ fn cli_router_refuses_invalid_tun_credentials_before_device_creation() {
     let secret = "aB".repeat(32);
     std::fs::write(&path, &secret).unwrap();
     let mut options = tun_args(path.to_str().unwrap());
-    let device = format!("rt{:x}", std::process::id());
-    options[0].1 = &device;
+    // Even a privileged caller cannot create this name. Also check that no
+    // device with its 15-byte prefix was left behind.
+    let device = format!("rt{:013x}", std::process::id());
+    let invalid_device = format!("{device}x");
+    options[0].1 = &invalid_device;
     let blank = tmp.0.join("blank-token");
     std::fs::write(&blank, " \n").unwrap();
     for (token, flag) in [
@@ -1293,6 +1296,17 @@ fn cli_router_refuses_invalid_tun_credentials_before_device_creation() {
             .copied()
             .chain(options[..6].iter().flat_map(|&(k, v)| [k, v]));
         let output = check_refusal(run_cli(args), flag, &secret);
+        let expected = if flag == "--api-token-file" {
+            "is empty"
+        } else if token.len() == 1 && token[0] == "--router-token" {
+            "--router-token requires a credential value"
+        } else {
+            "--tun requires a well-formed API credential"
+        };
+        assert!(
+            output.contains(expected) && !output.contains("create --tun device"),
+            "{output}"
+        );
         if let Some(value) = token
             .get(1)
             .filter(|value| flag != "--api-token-file" && !value.trim().is_empty())
@@ -1304,6 +1318,91 @@ fn cli_router_refuses_invalid_tun_credentials_before_device_creation() {
             !tappers::Interface::new(&device).unwrap().exists().unwrap(),
             "credential refusal left a TUN device"
         );
+    }
+}
+
+const CREDENTIAL_FLAGS: [&str; 4] = [
+    "--router-token",
+    "--api-token",
+    "--bearer-token",
+    "--wakeup-token",
+];
+
+#[test]
+fn cli_router_masks_credentials_in_other_options() {
+    const SENTINEL: &str = "CREDENTIAL_SENTINEL";
+    for flag in CREDENTIAL_FLAGS {
+        for option in ["--policy", "--listen", "--tenant-id", "--service-id"] {
+            let inline = format!("{flag}={SENTINEL}");
+            for credential in [&[inline.as_str()][..], &[flag, SENTINEL]] {
+                let out = run_cli([option].into_iter().chain(credential.iter().copied()));
+                let output = String::from_utf8([out.stdout, out.stderr].concat()).unwrap();
+                assert!(
+                    !output.contains(SENTINEL),
+                    "credential leaked after {option}"
+                );
+                if matches!(option, "--listen" | "--policy") {
+                    assert!(!out.status.success() && output.contains(&format!("invalid {option}")));
+                } else {
+                    assert!(out.status.success() && output.contains("service-router ready "));
+                }
+            }
+        }
+        for value in [
+            "--policy=CREDENTIAL_SENTINEL",
+            "--listen=CREDENTIAL_SENTINEL",
+        ] {
+            let out = run_cli([flag, value]);
+            let output = String::from_utf8([out.stdout, out.stderr].concat()).unwrap();
+            assert!(!output.contains(SENTINEL), "credential operand leaked");
+            assert!(out.status.success() && output.contains("service-router ready "));
+        }
+    }
+}
+
+fn assert_missing_credential(out: Output, flag: &str) {
+    let output = String::from_utf8([out.stdout, out.stderr].concat()).unwrap();
+    assert!(
+        !out.status.success() && !output.contains("ready"),
+        "{output}"
+    );
+    assert!(
+        output.contains(&format!("{flag} requires a credential value")),
+        "{output}"
+    );
+}
+
+#[test]
+fn cli_router_refuses_trailing_credential_before_environment_fallback() {
+    for flag in CREDENTIAL_FLAGS {
+        let out = command_output(
+            router_command()
+                .env("RVISOR_ROUTER_TOKEN", "environment-sentinel")
+                .args([
+                    "service-router",
+                    "--run-ms",
+                    "0",
+                    "--api",
+                    "127.0.0.1:0",
+                    flag,
+                ]),
+            Duration::from_secs(10),
+        )
+        .unwrap();
+        assert_missing_credential(out, flag);
+    }
+}
+
+#[test]
+fn cli_router_refuses_tun_flags_as_credential_operands() {
+    for flag in CREDENTIAL_FLAGS {
+        for (tun_flag, value) in &tun_args("unused")[..5] {
+            let inline = format!("{tun_flag}={value}");
+            for word in [*tun_flag, inline.as_str()] {
+                let out = run_cli(["--api", "127.0.0.1:0", flag, word]);
+                assert_missing_credential(out, flag);
+            }
+        }
     }
 }
 

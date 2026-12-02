@@ -67,12 +67,7 @@ impl<'a> TunOptions<'a> {
                 | "--wakeup-token"
                 | "--worker-threads" => {
                     if inline.is_none() {
-                        let value = words.next();
-                        if matches!(flag, "--router-token" | "--api-token")
-                            && value == Some("--tun")
-                        {
-                            return Err(CREDENTIAL_ERROR.into());
-                        }
+                        words.next();
                     }
                     continue;
                 }

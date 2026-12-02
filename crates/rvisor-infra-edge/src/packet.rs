@@ -285,7 +285,7 @@ fn parse_ipv6(pkt: &[u8]) -> Result<ParsedPacket, PacketParseError> {
                 Ipv6TransportInfo::Other
             }
         }
-        IPPROTO_ICMPV6 if payload.len() >= 4 => Ipv6TransportInfo::Icmpv6 {
+        IPPROTO_ICMPV6 if payload.len() >= 8 => Ipv6TransportInfo::Icmpv6 {
             icmp_type: payload[0],
         },
         _ => Ipv6TransportInfo::Other,

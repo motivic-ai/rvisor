@@ -4255,11 +4255,36 @@ mod tests {
                 &[kind, 0, 0, 0, 0, 0, 0, 0],
             )
         };
+        // Packet Too Big carries a four-byte MTU after the common ICMP header.
+        let invoking_packet = tcp(ingress_addr, ip_a, tcp_flags::ACK, b"request");
+        let mut ptb = vec![2, 0, 0, 0, 0, 0, 5, 0]; // MTU 1280
+        ptb.extend_from_slice(&invoking_packet);
+        let packet_too_big = |len| {
+            use rvisor_kernel_net::wire::{icmpv6_checksum, ip::IpAddrBytes};
+
+            let mut msg = ptb[..len].to_vec();
+            let sum = icmpv6_checksum(
+                &IpAddrBytes::from_v6(ip_a),
+                &IpAddrBytes::from_v6(ingress_addr),
+                &msg,
+            );
+            msg[2..4].copy_from_slice(&sum.to_be_bytes());
+            crate::packet::build_ipv6_packet(
+                ip_a,
+                ingress_addr,
+                crate::packet::IPPROTO_ICMPV6,
+                &msg,
+            )
+        };
         for inner in [
             tcp(ip_a, ingress_addr, tcp_flags::SYN, &[]),
             rvisor_worker_switch::build_ipv6_udp_packet(ip_a, ingress_addr, 80, 40000, b"udp"),
             icmp(128),
             icmp(129),
+            packet_too_big(4),
+            packet_too_big(5),
+            packet_too_big(6),
+            packet_too_big(7),
         ] {
             let before = router.metrics().edge_ingress_reply_drops;
             let frame = encode_reply(job_a, TunnelFlags::EDGE_INGRESS, &inner);
@@ -4275,6 +4300,7 @@ mod tests {
             tcp(ip_a, ingress_addr, tcp_flags::RST, &[]),
             icmp(1),
             icmp(2),
+            packet_too_big(ptb.len()),
             icmp(3),
             icmp(4),
         ] {
