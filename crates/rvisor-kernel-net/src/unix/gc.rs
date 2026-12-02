@@ -17,10 +17,10 @@
 //!    releases into [`DeferredActions`] so nothing runs under locks.
 
 use core::sync::atomic::Ordering;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, VecDeque};
 
-use crate::abi::{DeferredActions, EndpointId, Readiness, net_errno};
-use crate::unix::types::{UnixAddr, UnixConnState};
+use crate::abi::{DeferredActions, EndpointId, Readiness};
+use crate::unix::types::{UnixAddr, UnixConnState, UnixEndpoint};
 use crate::unix::{ExtractedTeardown, UnixTable};
 
 /// Cumulative counters across all Unix socket cycle-collection runs.
@@ -28,7 +28,9 @@ use crate::unix::{ExtractedTeardown, UnixTable};
 pub struct UnixGcCounters {
     /// Total number of full cycle-collection scans executed.
     pub collections_run: u64,
-    /// Total number of unreachable endpoints reclaimed across all collections.
+    /// Total number of unreachable endpoints collected across all collections
+    /// (native path: endpoints detached; VFS path: endpoints judged garbage whose
+    /// rights-bearing queues were emptied onto the hitlist).
     pub endpoints_collected: u64,
 }
 
@@ -41,13 +43,16 @@ pub struct GcStats {
     /// Endpoints with `fd_refs == 0 && blocker_pins == 0 && inflight_refs > 0`
     /// (native path) or VFS descriptions with `is_gc_candidate()` (VFS seam path).
     pub candidates: usize,
-    /// Candidates rescued because they were reachable from an external root.
+    /// Candidates rescued because they were reached from outside the candidate set.
     pub rescued: usize,
-    /// Unreachable cyclic endpoints reclaimed (including unaccepted embryos owned by swept listeners).
+    /// Endpoints reclaimed by this pass:
+    /// - native path: endpoints detached (including unaccepted embryos owned by swept listeners);
+    /// - VFS path: endpoints judged garbage whose rights-bearing messages were moved to the hitlist.
     pub collected: usize,
-    /// Queued messages dropped during sweep.
+    /// Queued messages dropped during sweep (VFS path: rights-bearing messages moved to the hitlist).
     pub dropped_messages: usize,
-    /// Non-swept file descriptions queued for deferred release (`remove_inflight`).
+    /// File descriptions queued in `deferred.released_fds` for out-of-lock `remove_inflight`
+    /// (VFS path: every in-flight right extracted onto the hitlist).
     pub released_foreign_fds: usize,
 }
 
@@ -310,31 +315,37 @@ impl UnixTable {
 
     /// Run a full mark-and-sweep garbage collection cycle using `rvisor-kernel-fs`'s
     /// `FileDescription` pin word as the single source of truth for external roots and
-    /// in-flight counts.
+    /// in-flight counts, breaking cycles by emptying rights-bearing queues into a hitlist
+    /// (Linux `net/unix/garbage.c` semantics) without ever killing a `FileDescription` or
+    /// detaching an endpoint out of band.
     ///
     /// - `pin_counts(index, generation)` returns `Some((external_pins, inflight_count, dead))`
     ///   for a live `FileDescription` (lock-free, invoked with `gc_lock.write()` held and
     ///   zero `Slot` locks held).
-    /// - `try_gc_kill(index, generation)` atomically sets `FILE_DESC_DEAD` iff
-    ///   `!dead && external_pins == 0` (lock-free, invoked with `gc_lock.write()` held and
-    ///   zero `Slot` locks held).
+    /// - Rescued candidates are stamped with `(collection_id, graph_gen)` so the trigger
+    ///   filter avoids repeating scans while the graph is unchanged.
+    /// - Phase 4 steals every queued message carrying `SCM_RIGHTS` from each garbage
+    ///   endpoint's `recv_queue` and from the `recv_queue` of every unaccepted connection
+    ///   in its `accept_queue`, pushing all extracted rights onto `deferred.released_fds`
+    ///   (the hitlist), maintaining `recv_bytes` and peer `OUT` wakes, and leaving plain
+    ///   messages, endpoint state, bindings, peers, and descriptions untouched.
+    /// - A description that held a transient `epoll` pin during Phase 1 is treated as a
+    ///   root for this pass (nothing in its group changes) and its group is collected on a
+    ///   later pass when that pin drops. A description that gains an `epoll` pin between
+    ///   Phase 1 and Phase 4 still has its rights-bearing messages emptied onto the hitlist,
+    ///   and its description reaches zero references by ordinary counting once the `epoll`
+    ///   pin drops.
     ///
-    /// Returns `(stats, killed_file_descs)` where `killed_file_descs` lists the
-    /// `(index, generation)` handles for which `try_gc_kill` succeeded; the caller MUST
-    /// invoke `FileDescriptionTable::finish_release` on each and execute `deferred` strictly
-    /// after this method returns (with zero locks held).
-    pub fn collect_garbage_vfs<F, K>(
-        &self,
-        pin_counts: F,
-        try_gc_kill: K,
-        deferred: &mut DeferredActions,
-    ) -> (GcStats, Vec<(u32, u32)>)
+    /// The caller MUST execute `deferred` strictly after this method returns (with zero
+    /// locks held) so `release_inflight_file_descs` drops the hitlist's in-flight counts
+    /// and ordinary `finish_release` tears down every unreachable socket.
+    pub fn collect_garbage_vfs<F>(&self, pin_counts: F, deferred: &mut DeferredActions) -> GcStats
     where
         F: Fn(u32, u32) -> Option<(u32, u32, bool)>,
-        K: Fn(u32, u32) -> bool,
     {
         let _gc_guard = self.gc_lock.write().expect("gc_lock poisoned");
-        self.gc_runs.fetch_add(1, Ordering::Relaxed);
+        let collection_id = self.gc_runs.fetch_add(1, Ordering::AcqRel) + 1;
+        let graph_gen = self.gc_graph_gen.load(Ordering::Acquire);
 
         let slot_arcs = {
             let slots = self.slots.read().expect("slots lock poisoned");
@@ -342,7 +353,7 @@ impl UnixTable {
         };
         let n = slot_arcs.len();
         if n == 0 {
-            return (GcStats::default(), Vec::new());
+            return GcStats::default();
         }
 
         // Phase 1: Scan all live endpoints and identify VFS GC candidates
@@ -351,7 +362,6 @@ impl UnixTable {
         // their lifetime is owned strictly by their parent listener's `accept_queue`.
         let mut stats = GcStats::default();
         let mut remaining_inflight = vec![0u32; n];
-        let mut cand_file_desc: Vec<Option<(u32, u32)>> = vec![None; n];
         let mut fh_to_cand: HashMap<(u32, u32), usize> = HashMap::new();
         let mut candidates: Vec<usize> = Vec::new();
 
@@ -373,7 +383,6 @@ impl UnixTable {
                 && inflight > 0
             {
                 remaining_inflight[idx] = inflight;
-                cand_file_desc[idx] = Some((fh_idx, fh_gen));
                 fh_to_cand.insert((fh_idx, fh_gen), idx);
                 candidates.push(idx);
             }
@@ -381,7 +390,7 @@ impl UnixTable {
 
         stats.candidates = candidates.len();
         if candidates.is_empty() {
-            return (stats, Vec::new());
+            return stats;
         }
 
         // Phase 2: Subtract candidate-to-candidate in-flight edges (from each candidate's
@@ -485,57 +494,46 @@ impl UnixTable {
             }
         }
 
+        // Stamp every rescued candidate with `(collection_id, graph_gen)` and collect
+        // unrescued candidates into `garbage_indices`.
         let mut garbage_indices: Vec<usize> = Vec::new();
         for &u in &candidates {
             if rescued[u] {
                 stats.rescued += 1;
+                let mut guard = slot_arcs[u].lock().expect("slot lock poisoned");
+                if let Some(ep) = &mut guard.endpoint {
+                    ep.gc_rescue_stamp = Some((collection_id, graph_gen));
+                }
             } else {
                 garbage_indices.push(u);
             }
         }
         if garbage_indices.is_empty() {
-            return (stats, Vec::new());
+            return stats;
         }
 
-        // Phase 4a: Atomically mark each unrescued `FileDescription` dead via `try_gc_kill`
-        // (refusing if a concurrent transient external pin, e.g. `epoll` readiness poll,
-        // appeared), then detach its `UnixEndpoint` and any unaccepted embryos in its
-        // `accept_queue`.
-        let mut killed_file_descs: Vec<(u32, u32)> = Vec::with_capacity(garbage_indices.len());
-        let mut killed_set: HashSet<(u32, u32)> = HashSet::with_capacity(garbage_indices.len());
-        let mut extracted: Vec<ExtractedTeardown> = Vec::with_capacity(garbage_indices.len());
-        let mut recycled_slots: Vec<u32> = Vec::with_capacity(garbage_indices.len());
-
+        // Phase 4: Break cycles by moving every rights-bearing message out of each
+        // garbage endpoint's `recv_queue` (and out of its pending embryos' `recv_queue`s)
+        // onto `deferred.released_fds` (the hitlist). Never touch endpoint state, bindings,
+        // peer state, or `FileDescription` death bits here; dropping the hitlist's in-flight
+        // references after `gc_lock` is released lets ordinary refcounting tear down every
+        // unreachable socket cleanly via `finish_release`.
         for &idx in &garbage_indices {
-            let Some((fh_idx, fh_gen)) = cand_file_desc[idx] else {
-                continue;
-            };
-            if !try_gc_kill(fh_idx, fh_gen) {
-                stats.rescued += 1;
-                continue;
-            }
-            killed_file_descs.push((fh_idx, fh_gen));
-            killed_set.insert((fh_idx, fh_gen));
-
             let accept_children: Vec<EndpointId> = {
                 let mut guard = slot_arcs[idx].lock().expect("slot lock poisoned");
-                let id = EndpointId::new(idx as u32, guard.generation);
-                if guard.endpoint.is_none() {
-                    Vec::new()
-                } else {
-                    let (mut item, recycled) = self.extract_dead_slot_locked(id, &mut guard);
-                    if let Some(r) = recycled {
-                        recycled_slots.push(r);
+                let Some(ep) = &mut guard.endpoint else {
+                    continue;
+                };
+                steal_rights_messages(ep, &mut stats, deferred);
+                stats.collected += 1;
+                match &ep.state {
+                    UnixConnState::Listening { accept_queue, .. } if !accept_queue.is_empty() => {
+                        accept_queue.iter().copied().collect()
                     }
-                    let children: Vec<EndpointId> = item.accept_queue.drain(..).collect();
-                    stats.collected += 1;
-                    stats.dropped_messages += item.recv_queue.len();
-                    extracted.push(item);
-                    children
+                    _ => Vec::new(),
                 }
             };
 
-            // Tear down unaccepted embryos owned exclusively by this swept listener.
             for child_id in accept_children {
                 let c_idx = child_id.index as usize;
                 if c_idx >= n {
@@ -543,89 +541,9 @@ impl UnixTable {
                 }
                 let mut c_guard = slot_arcs[c_idx].lock().expect("slot lock poisoned");
                 if c_guard.generation == child_id.generation
-                    && let Some(ep) = &mut c_guard.endpoint
+                    && let Some(child_ep) = &mut c_guard.endpoint
                 {
-                    ep.refs.inflight_refs = ep.refs.inflight_refs.saturating_sub(1);
-                    if ep.refs.total() == 0 {
-                        let (mut child_item, recycled) =
-                            self.extract_dead_slot_locked(child_id, &mut c_guard);
-                        // Linux `unix_release_sock`: closing a listener with unaccepted
-                        // connections resets each pending client with `ECONNRESET`.
-                        child_item.had_unread_data = true;
-                        if let Some(r) = recycled {
-                            recycled_slots.push(r);
-                        }
-                        stats.collected += 1;
-                        stats.dropped_messages += child_item.recv_queue.len();
-                        extracted.push(child_item);
-                    }
-                }
-            }
-        }
-
-        if !recycled_slots.is_empty() {
-            let mut free = self.free_list.lock().expect("free_list lock poisoned");
-            free.extend(recycled_slots);
-        }
-
-        // Phase 4b: Unbind namespaces, notify surviving peers, and queue all non-killed
-        // in-flight `FileDescription`s for deferred `remove_inflight` outside all locks.
-        for item in extracted {
-            let closed_addr = item.local_addr;
-            match &closed_addr {
-                UnixAddr::Abstract(name) => {
-                    let mut ns = self.abstract_ns.lock().expect("abstract_ns poisoned");
-                    if ns.get(name) == Some(&item.id) {
-                        ns.remove(name);
-                    }
-                }
-                UnixAddr::Pathname(path) => {
-                    if let Some(hook) = &self.path_hook {
-                        hook.unbind_path(path, item.id);
-                    } else {
-                        let mut ns = self.path_ns.lock().expect("path_ns poisoned");
-                        if ns.get(path).map(|(id, _)| *id) == Some(item.id) {
-                            ns.remove(path);
-                        }
-                    }
-                }
-                UnixAddr::Unbound => {}
-            }
-
-            if let Some(peer_id) = item.peer {
-                let p_idx = peer_id.index as usize;
-                if p_idx < n {
-                    let mut p_guard = slot_arcs[p_idx].lock().expect("peer slot lock poisoned");
-                    if p_guard.generation == peer_id.generation
-                        && let Some(peer_ep) = &mut p_guard.endpoint
-                        && peer_ep.connected_peer() == Some(item.id)
-                    {
-                        if !closed_addr.is_unbound() {
-                            for msg in &mut peer_ep.recv_queue {
-                                if msg.sender_addr.is_unbound() {
-                                    msg.sender_addr = closed_addr.clone();
-                                }
-                            }
-                        }
-                        peer_ep.peer_closed = true;
-                        peer_ep.peer_shut_wr = true;
-                        let mut wake = Readiness::IN | Readiness::HUP | Readiness::RDHUP;
-                        if item.had_unread_data {
-                            peer_ep.peer_reset = true;
-                            peer_ep.options.last_error = net_errno::ECONNRESET.0;
-                            wake |= Readiness::ERR;
-                        }
-                        deferred.push_wake(peer_id.wait_token(), wake);
-                    }
-                }
-            }
-
-            for msg in item.recv_queue {
-                for fd in msg.rights {
-                    if !killed_set.contains(&(fd.index, fd.generation)) {
-                        stats.released_foreign_fds += 1;
-                        deferred.push_release_fd(fd);
-                    }
+                    steal_rights_messages(child_ep, &mut stats, deferred);
                 }
             }
         }
@@ -635,6 +553,44 @@ impl UnixTable {
                 .fetch_add(stats.collected as u64, Ordering::Relaxed);
         }
 
-        (stats, killed_file_descs)
+        stats
+    }
+}
+
+/// Remove every message carrying `SCM_RIGHTS` from `ep.recv_queue`, pushing all extracted
+/// rights onto `deferred.released_fds` (the hitlist), keeping `ep.recv_bytes` exact,
+/// waking any connected writer waiting for room, and leaving plain messages untouched.
+fn steal_rights_messages(
+    ep: &mut UnixEndpoint,
+    stats: &mut GcStats,
+    deferred: &mut DeferredActions,
+) {
+    if !ep.recv_queue.iter().any(|m| !m.rights.is_empty()) {
+        return;
+    }
+    let mut kept = VecDeque::with_capacity(ep.recv_queue.len());
+    let mut removed_bytes = 0usize;
+    let mut removed_any = false;
+    while let Some(msg) = ep.recv_queue.pop_front() {
+        if !msg.rights.is_empty() {
+            removed_bytes += msg.unread_len();
+            removed_any = true;
+            stats.dropped_messages += 1;
+            for fd in msg.rights {
+                stats.released_foreign_fds += 1;
+                deferred.push_release_fd(fd);
+            }
+            ep.recycle_buf(msg.data);
+        } else {
+            kept.push_back(msg);
+        }
+    }
+    ep.recv_queue = kept;
+    ep.recv_bytes = ep.recv_bytes.saturating_sub(removed_bytes);
+    if removed_any
+        && ep.sock_type.is_connection_oriented()
+        && let Some(peer_id) = ep.connected_peer()
+    {
+        deferred.push_wake(peer_id.wait_token(), Readiness::OUT);
     }
 }

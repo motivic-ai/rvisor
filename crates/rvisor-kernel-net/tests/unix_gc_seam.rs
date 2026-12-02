@@ -262,6 +262,51 @@ impl TestSandbox {
         self.vfs.close(&self.thread, &self.fds, probe).unwrap();
     }
 
+    fn assert_abstract_still_bound(&self, name: &[u8]) {
+        let probe = self
+            .net
+            .socket(
+                &self.vfs,
+                &self.thread,
+                &self.fds,
+                AF_UNIX as i32,
+                SOCK_DGRAM,
+                0,
+            )
+            .unwrap();
+        let err = self.net.bind(
+            &self.vfs,
+            &self.thread,
+            &self.fds,
+            probe,
+            &LinuxSockAddr::Unix(UnixAddr::Abstract(name.to_vec())),
+        );
+        assert_eq!(
+            err,
+            Err(net_errno::EADDRINUSE),
+            "expected abstract socket name to remain bound"
+        );
+        self.vfs.close(&self.thread, &self.fds, probe).unwrap();
+    }
+
+    fn drain_hitlist(&self, deferred: &mut DeferredActions) {
+        for fd in deferred.released_fds.drain(..) {
+            let fh = Handle::<FileDescription>::from_raw_parts(fd.index, fd.generation);
+            let act = {
+                let pin = self.thread.pin();
+                self.vfs.file_table().remove_inflight(&pin, fh)
+            };
+            if act == FileDescDropAction::ReleaseNow {
+                self.vfs.file_table().finish_release(
+                    &self.thread,
+                    self.vfs.mounts(),
+                    self.vfs.ops_registry(),
+                    fh,
+                );
+            }
+        }
+    }
+
     fn send_rights(
         &self,
         fd_table: &FdTable,
@@ -486,8 +531,18 @@ fn cycle_rooted_by_dup_or_fork_is_not_collected_and_recvmsg_works() {
 
     // `s1_dup` keeps the entire cycle alive.
     assert_eq!(sb.net.unix().live_count(), 2);
+    let runs_before = sb.net.unix_gc_counters().collections_run;
     let stats = sb.net.collect_unix_garbage(&sb.thread);
     assert_eq!(stats.collected, 0);
+    assert!(
+        stats.rescued >= 1,
+        "rooted cycle candidate must be rescued, got {stats:?}"
+    );
+    assert!(
+        sb.net.unix_gc_counters().collections_run > runs_before,
+        "collections_run must advance when scanning a rooted cycle"
+    );
+    assert_eq!(sb.net.unix_gc_counters().endpoints_collected, 0);
     assert_eq!(sb.net.unix().live_count(), 2);
     sb.assert_pipe_still_open(pr);
 
@@ -573,8 +628,14 @@ fn cycle_rooted_by_dup_or_fork_is_not_collected_and_recvmsg_works() {
     sb.send_rights(&sb.fds, c1, None, b"f0", &[c1 as i32]);
 
     // Parent closes BOTH `c0` and `c1`! Child still holds `c1`.
+    let runs_before_parent_close = sb.net.unix_gc_counters().collections_run;
     sb.vfs.close(&sb.thread, &sb.fds, c0).unwrap();
     sb.vfs.close(&sb.thread, &sb.fds, c1).unwrap();
+    assert!(
+        sb.net.unix_gc_counters().collections_run > runs_before_parent_close,
+        "closing parent's c0 must trigger a collection that rescues the fork-rooted cycle"
+    );
+    assert_eq!(sb.net.unix_gc_counters().endpoints_collected, 0);
     assert_eq!(sb.net.unix().live_count(), 2);
 
     let out = sb
@@ -700,13 +761,26 @@ fn cycle_pinned_by_blocked_poll_or_syscall_pin_is_not_collected_until_unblocked(
     }
 
     // Close BOTH FDs in `fd_table` while `poll_fds` is still blocked on `b`!
+    let runs_before_close = sb.net.unix_gc_counters().collections_run;
     sb.vfs.close(&sb.thread, &sb.fds, a).unwrap();
     sb.vfs.close(&sb.thread, &sb.fds, b).unwrap();
 
     // Zero FDs open anywhere, yet `b` is pinned by the blocked `poll_fds` -> MUST survive!
     assert_eq!(sb.net.unix().live_count(), 2);
+    assert!(
+        sb.net.unix_gc_counters().collections_run > runs_before_close,
+        "closing a must run a collection that rescues the poll-pinned cycle"
+    );
+    assert_eq!(sb.net.unix_gc_counters().endpoints_collected, 0);
+    let runs_before_explicit = sb.net.unix_gc_counters().collections_run;
     let stats = sb.net.collect_unix_garbage(&sb.thread);
     assert_eq!(stats.collected, 0);
+    assert_eq!(stats.rescued, 1);
+    assert_eq!(
+        sb.net.unix_gc_counters().collections_run,
+        runs_before_explicit + 1
+    );
+    assert_eq!(sb.net.unix_gc_counters().endpoints_collected, 0);
     assert_eq!(sb.net.unix().live_count(), 2);
     sb.assert_pipe_still_open(pr);
 
@@ -735,13 +809,33 @@ fn cycle_pinned_by_blocked_poll_or_syscall_pin_is_not_collected_until_unblocked(
         .fds
         .get_and_pin(&sb.thread, sb.vfs.file_table(), s0)
         .unwrap();
+    let runs_before_b = sb.net.unix_gc_counters().collections_run;
+    let collected_before_b = sb.net.unix_gc_counters().endpoints_collected;
     sb.vfs.close(&sb.thread, &sb.fds, s0).unwrap();
     sb.vfs.close(&sb.thread, &sb.fds, s1).unwrap();
 
     // Still pinned by the in-progress syscall: nothing collected!
     assert_eq!(sb.net.unix().live_count(), 2);
+    assert!(
+        sb.net.unix_gc_counters().collections_run > runs_before_b,
+        "closing s1 must trigger a collection that rescues the syscall-pinned cycle"
+    );
+    assert_eq!(
+        sb.net.unix_gc_counters().endpoints_collected,
+        collected_before_b
+    );
+    let runs_before_explicit_b = sb.net.unix_gc_counters().collections_run;
     let stats2 = sb.net.collect_unix_garbage(&sb.thread);
     assert_eq!(stats2.collected, 0);
+    assert_eq!(stats2.rescued, 1);
+    assert_eq!(
+        sb.net.unix_gc_counters().collections_run,
+        runs_before_explicit_b + 1
+    );
+    assert_eq!(
+        sb.net.unix_gc_counters().endpoints_collected,
+        collected_before_b
+    );
     assert_eq!(sb.net.unix().live_count(), 2);
     sb.assert_pipe_still_open(pr2);
 
@@ -890,9 +984,14 @@ fn non_cyclic_chain_releases_by_ordinary_refcounting_without_gc_collection() {
     sb.vfs.close(&sb.thread, &sb.fds, pw).unwrap();
     sb.vfs.close(&sb.thread, &sb.fds, c).unwrap();
 
-    // `d` is open so `c` and `pipe` survive.
+    // `d` is open so `c` and `pipe` survive; `c` holds an outgoing right (`pw`) so
+    // closing `c` runs a collection that rescues `c` (verifies trigger is active).
     assert_eq!(sb.net.unix().live_count(), 2);
     sb.assert_pipe_still_open(pr);
+    assert!(
+        sb.net.unix_gc_counters().collections_run >= 1,
+        "closing candidate c with queued right pw must advance collections_run"
+    );
     assert_eq!(sb.net.unix_gc_counters().endpoints_collected, 0);
 
     // Closing `d` drops `d` -> cascades `c` -> cascades `pw`, all via ordinary refcounting!
@@ -903,6 +1002,21 @@ fn non_cyclic_chain_releases_by_ordinary_refcounting_without_gc_collection() {
     sb.assert_abstract_rebindable(b"chain_c");
     sb.assert_abstract_rebindable(b"chain_d");
     sb.vfs.close(&sb.thread, &sb.fds, pr).unwrap();
+
+    // Positive half: an unreachable 2-socket cycle DOES require and trigger collection,
+    // ensuring this test cannot pass with the collector or trigger disabled.
+    let (cy0, cy1) = sb
+        .net
+        .socketpair(&sb.vfs, &sb.thread, &sb.fds, AF_UNIX as i32, SOCK_DGRAM, 0)
+        .unwrap();
+    let runs_before_cycle = sb.net.unix_gc_counters().collections_run;
+    sb.send_rights(&sb.fds, cy0, None, b"0", &[cy0 as i32]);
+    sb.send_rights(&sb.fds, cy1, None, b"1", &[cy1 as i32]);
+    sb.vfs.close(&sb.thread, &sb.fds, cy0).unwrap();
+    sb.vfs.close(&sb.thread, &sb.fds, cy1).unwrap();
+    assert_eq!(sb.net.unix().live_count(), 0);
+    assert!(sb.net.unix_gc_counters().collections_run > runs_before_cycle);
+    assert_eq!(sb.net.unix_gc_counters().endpoints_collected, 2);
 }
 
 // ===========================================================================
@@ -1609,6 +1723,25 @@ fn trigger_filter_skips_collection_when_no_cycle_possible() {
     assert_eq!(sb.net.unix_gc_counters().collections_run, 0);
     sb.assert_pipe_eof(pr2);
     sb.vfs.close(&sb.thread, &sb.fds, pr2).unwrap();
+
+    // 3. Positive half: a candidate that DOES hold outgoing `SCM_RIGHTS` edges MUST move
+    //    `collections_run` and collect an unreachable cycle (fails if trigger or collector
+    //    is disabled).
+    let (x, y) = sb
+        .net
+        .socketpair(&sb.vfs, &sb.thread, &sb.fds, AF_UNIX as i32, SOCK_DGRAM, 0)
+        .unwrap();
+    sb.send_rights(&sb.fds, x, None, b"x", &[x as i32]);
+    sb.send_rights(&sb.fds, y, None, b"y", &[y as i32]);
+    sb.vfs.close(&sb.thread, &sb.fds, x).unwrap();
+    assert!(
+        sb.net.unix_gc_counters().collections_run >= 1,
+        "candidate with outgoing edges must trigger a collection"
+    );
+    assert_eq!(sb.net.unix_gc_counters().endpoints_collected, 0);
+    sb.vfs.close(&sb.thread, &sb.fds, y).unwrap();
+    assert_eq!(sb.net.unix().live_count(), 0);
+    assert_eq!(sb.net.unix_gc_counters().endpoints_collected, 2);
 }
 
 // ===========================================================================
@@ -1676,7 +1809,8 @@ fn explicit_snapshot_collect_unix_garbage_collects_and_runs_deferred_before_retu
     assert_eq!(stats.rescued, 0);
     assert_eq!(stats.collected, 2);
     assert_eq!(stats.dropped_messages, 2);
-    assert_eq!(stats.released_foreign_fds, 1);
+    // All 3 rights on the hitlist (`a`, `b`, and `pw`) are queued for deferred `remove_inflight`.
+    assert_eq!(stats.released_foreign_fds, 3);
     assert_eq!(sb.net.unix().live_count(), 1); // only `watcher`
     assert_eq!(sb.net.unix_gc_counters().collections_run, runs_before + 1);
     assert_eq!(sb.net.unix_gc_counters().endpoints_collected, 2);
@@ -1710,10 +1844,13 @@ fn gate_gc_races_sendmsg_recvmsg_close_and_transient_pin() {
     let sb = TestSandbox::new(14);
 
     // --- Gate A: GC racing `sendmsg` adding a right to a candidate's queue ---
-    // GC holds `gc_lock.write()` at a barrier inside `pin_counts` while another thread
-    // attempts `sendmsg` targeting the candidate; `sendmsg` blocks on `gc_lock.read()`,
-    // sees the target was collected (`ECONNREFUSED`), and rolls back the right's
-    // `inflight_count` cleanly so the right is released with zero leaks or underflows!
+    // GC holds `gc_lock.write()` at a deterministic gate inside `pin_counts` while
+    // `sender_thread` runs `sendmsg` targeting the dying candidate `a`. We wait until
+    // `pw.inflight_count == 1` (proving `add_inflight` completed and `sender_thread` is
+    // parked on `gc_lock.read()`) with zero sleeps. Once GC drops `gc_lock.write()` and
+    // releases the hitlist, `sender_thread` either observes `ECONNREFUSED` and rolls back
+    // `pw`, or queues `pw` into `a` right before `a`'s ordinary `finish_release` tears down
+    // `a` and releases `pw`. Either way, `pw` reaches EOF and zero endpoints leak.
     {
         let a = sb
             .net
@@ -1737,6 +1874,7 @@ fn gate_gc_races_sendmsg_recvmsg_close_and_transient_pin() {
             .unwrap();
 
         let (pr, pw) = sb.open_pipe();
+        let fh_pw = sb.file_handle(pw);
         sb.send_rights(&sb.fds, a, Some(&addr_b), b"ab", &[a as i32]);
         sb.send_rights(&sb.fds, b, Some(&addr_a), b"ba", &[b as i32]);
 
@@ -1786,12 +1924,20 @@ fn gate_gc_races_sendmsg_recvmsg_close_and_transient_pin() {
 
         let fired = AtomicBool::new(false);
         let mut deferred = DeferredActions::new();
-        let (stats, killed) = sb.net.unix().collect_garbage_vfs(
+        let stats = sb.net.unix().collect_garbage_vfs(
             |idx, generation| {
                 if !fired.swap(true, Ordering::SeqCst) {
                     gate_in.wait();
-                    // Give `sender_thread` time to resolve FDs, add_inflight, and park on `gc_lock.read()`.
-                    thread::sleep(Duration::from_millis(25));
+                    // Deterministically wait until `sender_thread` has completed
+                    // `add_inflight(pw)` and is heading into `gc_lock.read()`.
+                    while !sb
+                        .vfs
+                        .file_table()
+                        .pin_counts(&sb.thread.pin(), fh_pw)
+                        .is_some_and(|p| p.inflight_count == 1)
+                    {
+                        thread::yield_now();
+                    }
                 }
                 let fh = Handle::<FileDescription>::from_raw_parts(idx, generation);
                 let pin = sb.thread.pin();
@@ -1800,28 +1946,17 @@ fn gate_gc_races_sendmsg_recvmsg_close_and_transient_pin() {
                     .pin_counts(&pin, fh)
                     .map(|p| (p.external_pins, p.inflight_count, p.dead))
             },
-            |idx, generation| {
-                let fh = Handle::<FileDescription>::from_raw_parts(idx, generation);
-                let pin = sb.thread.pin();
-                sb.vfs.file_table().try_gc_kill(&pin, fh)
-            },
             &mut deferred,
         );
-        for (idx, generation) in killed {
-            let fh = Handle::<FileDescription>::from_raw_parts(idx, generation);
-            sb.vfs.file_table().finish_release(
-                &sb.thread,
-                sb.vfs.mounts(),
-                sb.vfs.ops_registry(),
-                fh,
-            );
-        }
-        // Let the sender thread finish its error rollback.
+        sb.drain_hitlist(&mut deferred);
         let send_res = sender_thread.join().unwrap();
-        assert_eq!(send_res, Err(net_errno::ECONNREFUSED));
+        assert!(
+            send_res == Ok(4) || send_res == Err(net_errno::ECONNREFUSED),
+            "unexpected sendmsg result racing GC: {send_res:?}"
+        );
         assert_eq!(stats.collected, 2);
 
-        // `pw`'s inflight_count must have been rolled back to 0 so closing `pw` yields EOF!
+        // `pw`'s inflight_count must be back to 0 so closing `pw` yields EOF!
         sb.vfs.close(&sb.thread, &sb.fds, pw).unwrap();
         sb.assert_pipe_eof(pr);
         sb.vfs.close(&sb.thread, &sb.fds, sender).unwrap();
@@ -1841,9 +1976,6 @@ fn gate_gc_races_sendmsg_recvmsg_close_and_transient_pin() {
         sb.send_rights(&sb.fds, s1, None, b"back", &[s1 as i32]);
         sb.vfs.close(&sb.thread, &sb.fds, s0).unwrap();
 
-        // Simulate the exact mid-`recvmsg` window: pop `s0` from `s1.recv_queue` via
-        // `UnixTable::recvmsg`, close `s1`'s FD (still keeping `s1` alive? Even better:
-        // keep `s1` open OR close `s1` while `s0` is in transit on the stack!).
         let s1_pin = sb
             .fds
             .get_and_pin(&sb.thread, sb.vfs.file_table(), s1)
@@ -1920,9 +2052,10 @@ fn gate_gc_races_sendmsg_recvmsg_close_and_transient_pin() {
         assert_eq!(sb.net.unix().live_count(), 0);
     }
 
-    // --- Gate C: transient external pin (simulating `epoll` readiness poll) appears
-    //     between Phase 1 and Phase 4a -> `try_gc_kill` refuses -> dropping the transient
-    //     pin via `vfs.unpin_file` immediately triggers GC and collects cleanly! ---
+    // --- Gate C: hitlist GC with transient `epoll`-style pin ---
+    // Subcase C1: transient pin held on `fh_a` during Phase 1 scan -> `fh_a` is a root,
+    // nothing observable changes on EITHER `a` or `b` (no half-collected state!), and
+    // dropping the pin triggers collection of the entire group.
     {
         let a = sb
             .net
@@ -1943,6 +2076,23 @@ fn gate_gc_races_sendmsg_recvmsg_close_and_transient_pin() {
         let (pr, pw) = sb.open_pipe();
 
         let fh_a = sb.file_handle(a);
+        let ep_a = {
+            let pin = sb.thread.pin();
+            let meta = sb.vfs.file_table().meta_lockfree(&pin, fh_a).unwrap();
+            rvisor_kernel_net::abi::EndpointId::new(
+                (meta.backend_id & 0xFFFF_FFFF) as u32,
+                (meta.backend_id >> 32) as u32,
+            )
+        };
+        let ep_b = {
+            let fh_b0 = sb.file_handle(b);
+            let pin = sb.thread.pin();
+            let meta = sb.vfs.file_table().meta_lockfree(&pin, fh_b0).unwrap();
+            rvisor_kernel_net::abi::EndpointId::new(
+                (meta.backend_id & 0xFFFF_FFFF) as u32,
+                (meta.backend_id >> 32) as u32,
+            )
+        };
         sb.send_rights(&sb.fds, a, Some(&addr_b), b"ab", &[a as i32, pw as i32]);
         sb.send_rights(&sb.fds, b, Some(&addr_a), b"ba", &[b as i32]);
         sb.vfs.close(&sb.thread, &sb.fds, pw).unwrap();
@@ -1960,76 +2110,36 @@ fn gate_gc_races_sendmsg_recvmsg_close_and_transient_pin() {
                 sb.vfs.file_table().unpin_external(&pin, fh_b),
                 FileDescDropAction::BecameGcCandidate
             );
+            // Transient `epoll`-style pin on `fh_a` (0 -> 1) before the scan.
+            assert!(sb.vfs.file_table().try_pin_external(&pin, fh_a));
         }
 
-        // Inside `try_gc_kill`, acquire a transient external pin on `fh_a` right before
-        // `try_gc_kill` executes on it — simulating a concurrent `epoll` readiness poll!
-        let pinned_a = AtomicBool::new(false);
-        let mut deferred = DeferredActions::new();
-        let (stats, killed) = sb.net.unix().collect_garbage_vfs(
-            |idx, generation| {
-                let fh = Handle::<FileDescription>::from_raw_parts(idx, generation);
-                let pin = sb.thread.pin();
-                sb.vfs
-                    .file_table()
-                    .pin_counts(&pin, fh)
-                    .map(|p| (p.external_pins, p.inflight_count, p.dead))
-            },
-            |idx, generation| {
-                let fh = Handle::<FileDescription>::from_raw_parts(idx, generation);
-                let pin = sb.thread.pin();
-                if fh == fh_a && !pinned_a.swap(true, Ordering::SeqCst) {
-                    assert!(sb.vfs.file_table().try_pin_external(&pin, fh_a));
-                }
-                sb.vfs.file_table().try_gc_kill(&pin, fh)
-            },
-            &mut deferred,
-        );
-        // `fh_a` refused `try_gc_kill` (`rescued == 1`), `fh_b` was killed (`collected == 1`).
+        let stats = sb.net.collect_unix_garbage(&sb.thread);
+        assert_eq!(stats.collected, 0);
         assert_eq!(stats.rescued, 1);
-        assert_eq!(stats.collected, 1);
-        assert_eq!(killed, vec![(fh_b.index, fh_b.generation)]);
+        assert_eq!(stats.dropped_messages, 0);
 
-        // Run `finish_release` for `fh_b` and release deferred FDs (which decrements `fh_a`
-        // and `pw`!).
-        sb.vfs.file_table().finish_release(
-            &sb.thread,
-            sb.vfs.mounts(),
-            sb.vfs.ops_registry(),
-            fh_b,
-        );
-        for fd in deferred.released_fds {
-            let fh = Handle::<FileDescription>::from_raw_parts(fd.index, fd.generation);
-            let act = {
-                let pin = sb.thread.pin();
-                sb.vfs.file_table().remove_inflight(&pin, fh)
-            };
-            if act == FileDescDropAction::ReleaseNow {
-                sb.vfs.file_table().finish_release(
-                    &sb.thread,
-                    sb.vfs.mounts(),
-                    sb.vfs.ops_registry(),
-                    fh,
-                );
-            }
-        }
-        // `fh_a` is still alive only because of the transient pin!
-        assert_eq!(sb.net.unix().live_count(), 1);
-        sb.assert_pipe_eof(pr);
+        // Nothing observable changed on EITHER member while the transient pin is held:
+        // both endpoints live, both names still bound, queues intact, pipe still open!
+        assert_eq!(sb.net.unix().live_count(), 2);
+        sb.assert_abstract_still_bound(b"gate_ep_a");
+        sb.assert_abstract_still_bound(b"gate_ep_b");
+        assert_eq!(sb.net.unix().unread_bytes(ep_a).unwrap(), 2);
+        assert_eq!(sb.net.unix().unread_bytes(ep_b).unwrap(), 2);
+        sb.assert_pipe_still_open(pr);
 
-        // Now `epoll` finishes and calls `vfs.unpin_file(fh_a)` -> `ReleaseNow` -> frees `fh_a`!
+        // Drop the transient pin -> hook fires and collects the whole group!
         sb.vfs.unpin_file(&sb.thread, PinnedFile(fh_a));
         assert_eq!(sb.net.unix().live_count(), 0);
         sb.assert_abstract_rebindable(b"gate_ep_a");
         sb.assert_abstract_rebindable(b"gate_ep_b");
+        sb.assert_pipe_eof(pr);
         sb.vfs.close(&sb.thread, &sb.fds, pr).unwrap();
     }
 
-    // --- Gate D: GC racing a concurrent `close` on another thread ---
-    // GC holds `gc_lock.write()` at a barrier inside `pin_counts` while thread 2 closes the
-    // last FD of a second cycle (`c <-> d`). Thread 2's `unpin_external` succeeds lock-free,
-    // then `has_outgoing_gc_edges` / `collect_garbage_vfs` waits on `gc_lock` until GC drops
-    // it; both cycles (`a <-> b` and `c <-> d`) are reclaimed cleanly with zero deadlocks.
+    // Subcase C2: transient pin taken AFTER Phase 1 scans `fh_a` (before Phase 4):
+    // Phase 4 empties queues without marking `fh_a` dead out of band; `b` releases
+    // immediately and `a` releases cleanly via ordinary `ReleaseNow` when the pin drops.
     {
         let a = sb
             .net
@@ -2039,11 +2149,105 @@ fn gate_gc_races_sendmsg_recvmsg_close_and_transient_pin() {
             .net
             .socket(&sb.vfs, &sb.thread, &sb.fds, AF_UNIX as i32, SOCK_DGRAM, 0)
             .unwrap();
+        let addr_a = LinuxSockAddr::Unix(UnixAddr::Abstract(b"gate_ep2_a".to_vec()));
+        let addr_b = LinuxSockAddr::Unix(UnixAddr::Abstract(b"gate_ep2_b".to_vec()));
+        sb.net
+            .bind(&sb.vfs, &sb.thread, &sb.fds, a, &addr_a)
+            .unwrap();
+        sb.net
+            .bind(&sb.vfs, &sb.thread, &sb.fds, b, &addr_b)
+            .unwrap();
+        let (pr, pw) = sb.open_pipe();
+
+        let fh_a = sb.file_handle(a);
+        let fh_b = sb.file_handle(b);
+        sb.send_rights(&sb.fds, a, Some(&addr_b), b"ab", &[a as i32, pw as i32]);
+        sb.send_rights(&sb.fds, b, Some(&addr_a), b"ba", &[b as i32]);
+        sb.vfs.close(&sb.thread, &sb.fds, pw).unwrap();
+
+        let pin_b = sb
+            .fds
+            .get_and_pin(&sb.thread, sb.vfs.file_table(), b)
+            .unwrap();
+        sb.vfs.close(&sb.thread, &sb.fds, a).unwrap();
+        sb.vfs.close(&sb.thread, &sb.fds, b).unwrap();
+        {
+            let pin = sb.thread.pin();
+            assert_eq!(
+                sb.vfs.file_table().unpin_external(&pin, pin_b.handle()),
+                FileDescDropAction::BecameGcCandidate
+            );
+        }
+
+        // Acquire the transient pin on `fh_a` only when `pin_counts` scans `fh_b`
+        // (after `fh_a` was already scanned with `ext == 0`).
+        let pinned_a = AtomicBool::new(false);
+        let mut deferred = DeferredActions::new();
+        let stats = sb.net.unix().collect_garbage_vfs(
+            |idx, generation| {
+                let fh = Handle::<FileDescription>::from_raw_parts(idx, generation);
+                let pin = sb.thread.pin();
+                let res = sb
+                    .vfs
+                    .file_table()
+                    .pin_counts(&pin, fh)
+                    .map(|p| (p.external_pins, p.inflight_count, p.dead));
+                if fh == fh_b && !pinned_a.swap(true, Ordering::SeqCst) {
+                    assert!(sb.vfs.file_table().try_pin_external(&pin, fh_a));
+                }
+                res
+            },
+            &mut deferred,
+        );
+        assert_eq!(stats.collected, 2);
+        sb.drain_hitlist(&mut deferred);
+
+        // `fh_a` was NEVER marked dead out of band; it has `(ext=1, inf=0, dead=false)`.
+        {
+            let pin = sb.thread.pin();
+            let pa = sb.vfs.file_table().pin_counts(&pin, fh_a).unwrap();
+            assert_eq!(
+                (pa.external_pins, pa.inflight_count, pa.dead),
+                (1, 0, false)
+            );
+        }
+        assert_eq!(sb.net.unix().live_count(), 1);
+        sb.assert_pipe_eof(pr);
+
+        // Dropping `fh_a`'s transient pin hits ordinary `ReleaseNow` -> `fh_a` gone!
+        let runs_before_unpin = sb.net.unix_gc_counters().collections_run;
+        sb.vfs.unpin_file(&sb.thread, PinnedFile(fh_a));
+        assert_eq!(sb.net.unix().live_count(), 0);
+        assert_eq!(
+            sb.net.unix_gc_counters().collections_run,
+            runs_before_unpin,
+            "unpinning emptied member must release via ordinary refcounting, not a second GC"
+        );
+        sb.assert_abstract_rebindable(b"gate_ep2_a");
+        sb.assert_abstract_rebindable(b"gate_ep2_b");
+        sb.vfs.close(&sb.thread, &sb.fds, pr).unwrap();
+    }
+
+    // --- Gate D: GC racing a concurrent `close` on another thread ---
+    // Create `c <-> d` at LOWER slot indices than `a <-> b` so Phase 1 scans `d` as open
+    // (`ext == 1`) BEFORE the gate fires on `fh_b` and releases `closer` to close `d`.
+    // Thus the main collection collects ONLY `a <-> b` (`stats.collected == 2`), and `c <-> d`
+    // MUST be collected by `closer`'s automatic trigger after `gc_lock.write()` drops!
+    // With the trigger disabled (mutation (c)), `c <-> d` leaks and Gate D fails deterministically.
+    {
         let c = sb
             .net
             .socket(&sb.vfs, &sb.thread, &sb.fds, AF_UNIX as i32, SOCK_DGRAM, 0)
             .unwrap();
         let d = sb
+            .net
+            .socket(&sb.vfs, &sb.thread, &sb.fds, AF_UNIX as i32, SOCK_DGRAM, 0)
+            .unwrap();
+        let a = sb
+            .net
+            .socket(&sb.vfs, &sb.thread, &sb.fds, AF_UNIX as i32, SOCK_DGRAM, 0)
+            .unwrap();
+        let b = sb
             .net
             .socket(&sb.vfs, &sb.thread, &sb.fds, AF_UNIX as i32, SOCK_DGRAM, 0)
             .unwrap();
@@ -2071,6 +2275,7 @@ fn gate_gc_races_sendmsg_recvmsg_close_and_transient_pin() {
         sb.send_rights(&sb.fds, d, Some(&addr_c), b"dc", &[d as i32]);
         sb.vfs.close(&sb.thread, &sb.fds, pw).unwrap();
 
+        let fh_d = sb.file_handle(d);
         // Leave `a <-> b` uncollected; close `c` (leaving `d` open for thread 2 to close).
         let pin_b = sb
             .fds
@@ -2098,52 +2303,49 @@ fn gate_gc_races_sendmsg_recvmsg_close_and_transient_pin() {
             vfs_t.close(&t, &fds_t, d).unwrap();
         });
 
+        let saw_d = AtomicBool::new(false);
         let fired = AtomicBool::new(false);
         let mut deferred = DeferredActions::new();
-        let (_stats, killed) = sb.net.unix().collect_garbage_vfs(
+        let stats = sb.net.unix().collect_garbage_vfs(
             |idx, generation| {
-                if !fired.swap(true, Ordering::SeqCst) {
-                    gate.wait();
-                    thread::sleep(Duration::from_millis(25));
-                }
                 let fh = Handle::<FileDescription>::from_raw_parts(idx, generation);
                 let pin = sb.thread.pin();
-                sb.vfs
+                let res = sb
+                    .vfs
                     .file_table()
                     .pin_counts(&pin, fh)
-                    .map(|p| (p.external_pins, p.inflight_count, p.dead))
-            },
-            |idx, generation| {
-                let fh = Handle::<FileDescription>::from_raw_parts(idx, generation);
-                let pin = sb.thread.pin();
-                sb.vfs.file_table().try_gc_kill(&pin, fh)
+                    .map(|p| (p.external_pins, p.inflight_count, p.dead));
+                if fh == fh_d {
+                    // Confirm `d` was scanned while still externally rooted!
+                    assert_eq!(res.map(|(ext, _, _)| ext), Some(1));
+                    saw_d.store(true, Ordering::SeqCst);
+                }
+                if fh == fh_b && !fired.swap(true, Ordering::SeqCst) {
+                    assert!(
+                        saw_d.load(Ordering::SeqCst),
+                        "d must be scanned before the gate releases closer"
+                    );
+                    gate.wait();
+                    // Wait deterministically until `closer` has removed `d` and dropped
+                    // its external pin to 0 (and is parked on `gc_lock` in its trigger).
+                    while !sb
+                        .vfs
+                        .file_table()
+                        .pin_counts(&sb.thread.pin(), fh_d)
+                        .is_some_and(|p| p.external_pins == 0)
+                    {
+                        thread::yield_now();
+                    }
+                }
+                res
             },
             &mut deferred,
         );
-        for (idx, generation) in killed {
-            let fh = Handle::<FileDescription>::from_raw_parts(idx, generation);
-            sb.vfs.file_table().finish_release(
-                &sb.thread,
-                sb.vfs.mounts(),
-                sb.vfs.ops_registry(),
-                fh,
-            );
-        }
-        for fd in deferred.released_fds {
-            let fh = Handle::<FileDescription>::from_raw_parts(fd.index, fd.generation);
-            let act = {
-                let pin = sb.thread.pin();
-                sb.vfs.file_table().remove_inflight(&pin, fh)
-            };
-            if act == FileDescDropAction::ReleaseNow {
-                sb.vfs.file_table().finish_release(
-                    &sb.thread,
-                    sb.vfs.mounts(),
-                    sb.vfs.ops_registry(),
-                    fh,
-                );
-            }
-        }
+        assert_eq!(
+            stats.collected, 2,
+            "main pass must collect only a <-> b while d was still open during scan"
+        );
+        sb.drain_hitlist(&mut deferred);
         closer.join().unwrap();
 
         assert_eq!(sb.net.unix().live_count(), 0);
@@ -2160,7 +2362,7 @@ fn gate_gc_races_sendmsg_recvmsg_close_and_transient_pin() {
 fn multithreaded_concurrent_cycles_close_sendmsg_recvmsg_and_gc() {
     let sb = TestSandbox::new(15);
     let threads = 4usize;
-    let iters = 25usize;
+    let iters = 20usize;
     let barrier = Arc::new(Barrier::new(threads + 1));
 
     let mut handles = Vec::new();
@@ -2171,69 +2373,201 @@ fn multithreaded_concurrent_cycles_close_sendmsg_recvmsg_and_gc() {
         handles.push(thread::spawn(move || {
             let t = vfs.quiescence().register();
             let fds = FdTable::with_default_limit();
+            let mut kept_open: Vec<(u32, u32, u8)> = Vec::new();
             b.wait();
             for i in 0..iters {
-                let (s0, s1) = net
+                // 1. Unreachable cycle closed immediately.
+                let (u0, u1) = net
                     .socketpair(&vfs, &t, &fds, AF_UNIX as i32, SOCK_DGRAM, 0)
                     .unwrap();
-                let (pr, pw) = vfs
+                let (upr, upw) = vfs
                     .create_pipe(&t, &fds, OpenFlags::NONBLOCK.bits())
                     .unwrap();
-                let c0 = SendMsgControl {
-                    rights_fds: vec![s0 as i32, pw as i32],
+                let cu0 = SendMsgControl {
+                    rights_fds: vec![u0 as i32, upw as i32],
                     ..Default::default()
                 };
-                let c1 = SendMsgControl {
-                    rights_fds: vec![s1 as i32],
+                let cu1 = SendMsgControl {
+                    rights_fds: vec![u1 as i32],
                     ..Default::default()
                 };
-                let _ = net.sendmsg(
-                    &vfs,
-                    &t,
-                    &fds,
-                    s0,
-                    b"a",
-                    None,
-                    &c0,
-                    MsgFlags::EMPTY,
-                    TestSandbox::creds(),
+                assert_eq!(
+                    net.sendmsg(
+                        &vfs,
+                        &t,
+                        &fds,
+                        u0,
+                        b"a",
+                        None,
+                        &cu0,
+                        MsgFlags::EMPTY,
+                        TestSandbox::creds(),
+                    )
+                    .unwrap(),
+                    1
                 );
-                let _ = net.sendmsg(
-                    &vfs,
-                    &t,
-                    &fds,
-                    s1,
-                    b"b",
-                    None,
-                    &c1,
-                    MsgFlags::EMPTY,
-                    TestSandbox::creds(),
+                assert_eq!(
+                    net.sendmsg(
+                        &vfs,
+                        &t,
+                        &fds,
+                        u1,
+                        b"b",
+                        None,
+                        &cu1,
+                        MsgFlags::EMPTY,
+                        TestSandbox::creds(),
+                    )
+                    .unwrap(),
+                    1
                 );
-                vfs.close(&t, &fds, pw).unwrap();
+                vfs.close(&t, &fds, upw).unwrap();
+                vfs.close(&t, &fds, u0).unwrap();
+                vfs.close(&t, &fds, u1).unwrap();
 
-                if (tid + i) % 3 == 0 {
-                    // Half the time receive back and close cleanly instead of leaking.
-                    let mut buf = [0u8; 8];
-                    if let Ok(out) = net.recvmsg(&vfs, &t, &fds, s1, &mut buf, MsgFlags::EMPTY, 4) {
-                        for rfd in out.rights_fds {
-                            vfs.close(&t, &fds, rfd as u32).unwrap();
-                        }
-                    }
-                }
-                vfs.close(&t, &fds, s0).unwrap();
-                vfs.close(&t, &fds, s1).unwrap();
-                // Pipe must observe EOF once either our close or the concurrent `gc_thread`
-                // finishes its out-of-lock deferred `remove_inflight` teardown.
                 let mut pbuf = [0u8; 4];
                 let deadline = Instant::now() + Duration::from_secs(2);
                 loop {
-                    match vfs.read(&t, &fds, pr, &mut pbuf) {
+                    match vfs.read(&t, &fds, upr, &mut pbuf) {
                         Ok(0) => break,
                         Err(Errno::EAGAIN) if Instant::now() < deadline => thread::yield_now(),
                         other => panic!("unexpected pipe read result after cycle close: {other:?}"),
                     }
                 }
-                vfs.close(&t, &fds, pr).unwrap();
+                vfs.close(&t, &fds, upr).unwrap();
+
+                // 2. Rooted 2-hop cycle kept open across the storm:
+                //    `root` (OPEN) holds `m0` (closed); `m0` holds `m1` (closed) + `rpw` (closed);
+                //    `m1` holds `m0`. Both `m0` and `m1` are GC candidates (`ext == 0, inf > 0`),
+                //    so removing the rescue pass (mutation (b)) empties `m0`'s queue and destroys
+                //    `rpw`/`m1`!
+                if i % 4 == 0 {
+                    let root = net
+                        .socket(&vfs, &t, &fds, AF_UNIX as i32, SOCK_DGRAM, 0)
+                        .unwrap();
+                    let m0 = net
+                        .socket(&vfs, &t, &fds, AF_UNIX as i32, SOCK_DGRAM, 0)
+                        .unwrap();
+                    let m1 = net
+                        .socket(&vfs, &t, &fds, AF_UNIX as i32, SOCK_DGRAM, 0)
+                        .unwrap();
+                    let root_addr = LinuxSockAddr::Unix(UnixAddr::Abstract(
+                        format!("mt_root_{tid}_{i}").into_bytes(),
+                    ));
+                    let m0_addr = LinuxSockAddr::Unix(UnixAddr::Abstract(
+                        format!("mt_m0_{tid}_{i}").into_bytes(),
+                    ));
+                    let m1_addr = LinuxSockAddr::Unix(UnixAddr::Abstract(
+                        format!("mt_m1_{tid}_{i}").into_bytes(),
+                    ));
+                    net.bind(&vfs, &t, &fds, root, &root_addr).unwrap();
+                    net.bind(&vfs, &t, &fds, m0, &m0_addr).unwrap();
+                    net.bind(&vfs, &t, &fds, m1, &m1_addr).unwrap();
+                    let (rpr, rpw) = vfs
+                        .create_pipe(&t, &fds, OpenFlags::NONBLOCK.bits())
+                        .unwrap();
+
+                    let cr0 = SendMsgControl {
+                        rights_fds: vec![m0 as i32],
+                        ..Default::default()
+                    };
+                    let cr1 = SendMsgControl {
+                        rights_fds: vec![m1 as i32, rpw as i32],
+                        ..Default::default()
+                    };
+                    let cr2 = SendMsgControl {
+                        rights_fds: vec![m0 as i32],
+                        ..Default::default()
+                    };
+                    assert_eq!(
+                        net.sendmsg(
+                            &vfs,
+                            &t,
+                            &fds,
+                            m0,
+                            b"r0",
+                            Some(&root_addr),
+                            &cr0,
+                            MsgFlags::EMPTY,
+                            TestSandbox::creds(),
+                        )
+                        .unwrap(),
+                        2
+                    );
+                    assert_eq!(
+                        net.sendmsg(
+                            &vfs,
+                            &t,
+                            &fds,
+                            m1,
+                            b"r1",
+                            Some(&m0_addr),
+                            &cr1,
+                            MsgFlags::EMPTY,
+                            TestSandbox::creds(),
+                        )
+                        .unwrap(),
+                        2
+                    );
+                    assert_eq!(
+                        net.sendmsg(
+                            &vfs,
+                            &t,
+                            &fds,
+                            m0,
+                            b"r2",
+                            Some(&m1_addr),
+                            &cr2,
+                            MsgFlags::EMPTY,
+                            TestSandbox::creds(),
+                        )
+                        .unwrap(),
+                        2
+                    );
+                    vfs.close(&t, &fds, rpw).unwrap();
+                    vfs.close(&t, &fds, m0).unwrap();
+                    vfs.close(&t, &fds, m1).unwrap();
+                    kept_open.push((root, rpr, ((tid * 31 + i) & 0x7f) as u8 | 0x20));
+                }
+            }
+
+            // After the storm, every kept-open root MUST still deliver its entire queued
+            // cycle and usable pipe end with zero truncation!
+            let mut buf = [0u8; 8];
+            for (root, rpr, tag) in kept_open {
+                let out0 = net
+                    .recvmsg(&vfs, &t, &fds, root, &mut buf, MsgFlags::EMPTY, 4)
+                    .unwrap();
+                assert_eq!(&buf[..out0.bytes], b"r0");
+                assert!(!out0.flags.contains(MsgFlags::CTRUNC));
+                assert_eq!(out0.rights_fds.len(), 1);
+                let got_m0 = out0.rights_fds[0] as u32;
+
+                let out1 = net
+                    .recvmsg(&vfs, &t, &fds, got_m0, &mut buf, MsgFlags::EMPTY, 4)
+                    .unwrap();
+                assert_eq!(&buf[..out1.bytes], b"r1");
+                assert!(!out1.flags.contains(MsgFlags::CTRUNC));
+                assert_eq!(out1.rights_fds.len(), 2);
+                let got_m1 = out1.rights_fds[0] as u32;
+                let got_rpw = out1.rights_fds[1] as u32;
+
+                assert_eq!(vfs.write(&t, &fds, got_rpw, &[tag]).unwrap(), 1);
+                let mut rbuf = [0u8; 4];
+                assert_eq!(vfs.read(&t, &fds, rpr, &mut rbuf).unwrap(), 1);
+                assert_eq!(rbuf[0], tag);
+
+                let out2 = net
+                    .recvmsg(&vfs, &t, &fds, got_m1, &mut buf, MsgFlags::EMPTY, 4)
+                    .unwrap();
+                assert_eq!(&buf[..out2.bytes], b"r2");
+                assert!(!out2.flags.contains(MsgFlags::CTRUNC));
+                assert_eq!(out2.rights_fds.len(), 1);
+                let got_m0_dup = out2.rights_fds[0] as u32;
+
+                for fd in [root, got_m0, got_m1, got_m0_dup, got_rpw, rpr] {
+                    vfs.close(&t, &fds, fd).unwrap();
+                }
             }
         }));
     }
@@ -2259,5 +2593,907 @@ fn multithreaded_concurrent_cycles_close_sendmsg_recvmsg_and_gc() {
     done.store(true, Ordering::Release);
     gc_thread.join().unwrap();
 
+    assert_eq!(sb.net.unix().live_count(), 0);
+}
+
+// ===========================================================================
+// 13. Finding 4: Rescue-stamp filter avoids `epoll_wait` trigger storms,
+//     empty-embryo listeners skip trigger, and transient-pin race still collects
+// ===========================================================================
+
+#[test]
+fn epoll_watched_inflight_socket_does_not_storm_gc_and_collects_on_carrier_close() {
+    let sb = TestSandbox::new(16);
+    let tasks = Arc::clone(sb.vfs.tasks());
+    let main_task = tasks
+        .spawn_init_process(&sb.thread, TaskHandleSet::default())
+        .unwrap();
+    let mut main_thread = sb.vfs.quiescence().register();
+
+    let epfd = sb
+        .vfs
+        .epoll_create1(&main_thread, &sb.fds, EPOLL_CLOEXEC)
+        .unwrap();
+
+    // Watched cycle `w <-> peer`, with `w` also queued inside open `carrier` and holding
+    // a queued message with rights (so `w` is ready for `EPOLLIN` on every `epoll_wait`).
+    let w = sb
+        .net
+        .socket(
+            &sb.vfs,
+            &main_thread,
+            &sb.fds,
+            AF_UNIX as i32,
+            SOCK_DGRAM,
+            0,
+        )
+        .unwrap();
+    let peer = sb
+        .net
+        .socket(
+            &sb.vfs,
+            &main_thread,
+            &sb.fds,
+            AF_UNIX as i32,
+            SOCK_DGRAM,
+            0,
+        )
+        .unwrap();
+    let carrier = sb
+        .net
+        .socket(
+            &sb.vfs,
+            &main_thread,
+            &sb.fds,
+            AF_UNIX as i32,
+            SOCK_DGRAM,
+            0,
+        )
+        .unwrap();
+    let addr_w = LinuxSockAddr::Unix(UnixAddr::Abstract(b"ep_storm_w".to_vec()));
+    let addr_p = LinuxSockAddr::Unix(UnixAddr::Abstract(b"ep_storm_p".to_vec()));
+    let addr_c = LinuxSockAddr::Unix(UnixAddr::Abstract(b"ep_storm_c".to_vec()));
+    sb.net
+        .bind(&sb.vfs, &main_thread, &sb.fds, w, &addr_w)
+        .unwrap();
+    sb.net
+        .bind(&sb.vfs, &main_thread, &sb.fds, peer, &addr_p)
+        .unwrap();
+    sb.net
+        .bind(&sb.vfs, &main_thread, &sb.fds, carrier, &addr_c)
+        .unwrap();
+    let (pr, pw) = sb.open_pipe();
+
+    sb.vfs
+        .epoll_ctl(
+            &main_thread,
+            &sb.fds,
+            epfd,
+            EPOLL_CTL_ADD,
+            w,
+            Some(EpollEvent {
+                events: EPOLLIN,
+                data: 0x77,
+            }),
+        )
+        .unwrap();
+
+    sb.send_rights(
+        &sb.fds,
+        peer,
+        Some(&addr_w),
+        b"pw",
+        &[peer as i32, pw as i32],
+    );
+    sb.send_rights(&sb.fds, w, Some(&addr_p), b"wp", &[w as i32]);
+    sb.send_rights(&sb.fds, w, Some(&addr_c), b"wc", &[w as i32]);
+    sb.vfs.close(&main_thread, &sb.fds, pw).unwrap();
+    sb.vfs.close(&main_thread, &sb.fds, w).unwrap();
+    sb.vfs.close(&main_thread, &sb.fds, peer).unwrap();
+
+    // --- Part (i): 100 level-triggered `epoll_wait` passes raise `collections_run` by <= 1 ---
+    let runs_before = sb.net.unix_gc_counters().collections_run;
+    let mut events = [EpollEvent { events: 0, data: 0 }; 4];
+    for _ in 0..100 {
+        let wait = sb
+            .vfs
+            .epoll_wait(
+                &sb.fds,
+                epfd,
+                &mut events,
+                Some(Deadline::new(ClockId::Monotonic, host().monotonic_nanos())),
+                &main_task.owner,
+                &mut main_thread,
+            )
+            .unwrap();
+        assert_eq!(wait, EpollWaitOutcome::Ready(1));
+        assert_eq!(events[0].data, 0x77);
+    }
+    let runs_after_100 = sb.net.unix_gc_counters().collections_run;
+    assert!(
+        runs_after_100 - runs_before <= 1,
+        "100 epoll_wait passes must run at most 1 collection (ran {})",
+        runs_after_100 - runs_before
+    );
+    assert_eq!(sb.net.unix().live_count(), 3);
+    sb.assert_pipe_still_open(pr);
+
+    // --- Part (ii): close a second unrelated cycle half-way through ---
+    for _ in 0..50 {
+        let wait = sb
+            .vfs
+            .epoll_wait(
+                &sb.fds,
+                epfd,
+                &mut events,
+                Some(Deadline::new(ClockId::Monotonic, host().monotonic_nanos())),
+                &main_task.owner,
+                &mut main_thread,
+            )
+            .unwrap();
+        assert_eq!(wait, EpollWaitOutcome::Ready(1));
+    }
+    assert_eq!(sb.net.unix_gc_counters().collections_run, runs_after_100);
+
+    // Create and close an unrelated cycle: collected immediately!
+    let (u0, u1) = sb
+        .net
+        .socketpair(
+            &sb.vfs,
+            &main_thread,
+            &sb.fds,
+            AF_UNIX as i32,
+            SOCK_DGRAM,
+            0,
+        )
+        .unwrap();
+    let (upr, upw) = sb.open_pipe();
+    sb.send_rights(&sb.fds, u0, None, b"u0", &[u0 as i32, upw as i32]);
+    sb.send_rights(&sb.fds, u1, None, b"u1", &[u1 as i32]);
+    sb.vfs.close(&main_thread, &sb.fds, upw).unwrap();
+    sb.vfs.close(&main_thread, &sb.fds, u0).unwrap();
+    sb.vfs.close(&main_thread, &sb.fds, u1).unwrap();
+    assert_eq!(sb.net.unix().live_count(), 3); // only w, peer, carrier
+    assert_eq!(sb.net.unix_gc_counters().endpoints_collected, 2);
+    sb.assert_pipe_eof(upr);
+    sb.vfs.close(&main_thread, &sb.fds, upr).unwrap();
+
+    // 50 more `epoll_wait` passes on `w` cost at most 1 more collection!
+    let runs_after_unrelated = sb.net.unix_gc_counters().collections_run;
+    for _ in 0..50 {
+        let wait = sb
+            .vfs
+            .epoll_wait(
+                &sb.fds,
+                epfd,
+                &mut events,
+                Some(Deadline::new(ClockId::Monotonic, host().monotonic_nanos())),
+                &main_task.owner,
+                &mut main_thread,
+            )
+            .unwrap();
+        assert_eq!(wait, EpollWaitOutcome::Ready(1));
+    }
+    let runs_after_second_50 = sb.net.unix_gc_counters().collections_run;
+    assert!(
+        runs_after_second_50 - runs_after_unrelated <= 1,
+        "50 more epoll_wait passes after unrelated cycle must cost <= 1 collection (ran {})",
+        runs_after_second_50 - runs_after_unrelated
+    );
+
+    // Closing `carrier` drops `w`'s external edge and collects `w <-> peer` + `pw`!
+    sb.vfs.close(&main_thread, &sb.fds, carrier).unwrap();
+    assert_eq!(sb.net.unix().live_count(), 0);
+    sb.assert_abstract_rebindable(b"ep_storm_w");
+    sb.assert_abstract_rebindable(b"ep_storm_p");
+    sb.assert_abstract_rebindable(b"ep_storm_c");
+    sb.assert_pipe_eof(pr);
+
+    sb.vfs.close(&main_thread, &sb.fds, epfd).unwrap();
+    sb.vfs.close(&main_thread, &sb.fds, pr).unwrap();
+}
+
+#[test]
+fn listener_with_rights_free_embryos_skips_gc_trigger() {
+    let sb = TestSandbox::new(17);
+
+    // Part (iii): listener with pending connections that carry NO rights (only plain data),
+    // passed over an open socket and closed -> `collections_run` MUST NOT move!
+    let srv = sb
+        .net
+        .socket(&sb.vfs, &sb.thread, &sb.fds, AF_UNIX as i32, SOCK_STREAM, 0)
+        .unwrap();
+    let srv_addr = LinuxSockAddr::Unix(UnixAddr::Abstract(b"gc_empty_emb_srv".to_vec()));
+    sb.net
+        .bind(&sb.vfs, &sb.thread, &sb.fds, srv, &srv_addr)
+        .unwrap();
+    sb.net.listen(&sb.vfs, &sb.thread, &sb.fds, srv, 8).unwrap();
+
+    let cli = sb
+        .net
+        .socket(&sb.vfs, &sb.thread, &sb.fds, AF_UNIX as i32, SOCK_STREAM, 0)
+        .unwrap();
+    sb.net
+        .connect(&sb.vfs, &sb.thread, &sb.fds, cli, &srv_addr)
+        .unwrap();
+    // Send plain data (no SCM_RIGHTS) into the pending embryo.
+    assert_eq!(
+        sb.net
+            .sendto(
+                &sb.vfs,
+                &sb.thread,
+                &sb.fds,
+                cli,
+                b"plain",
+                MsgFlags::EMPTY,
+                None,
+            )
+            .unwrap(),
+        5
+    );
+
+    let (carrier_r, carrier_w) = sb
+        .net
+        .socketpair(&sb.vfs, &sb.thread, &sb.fds, AF_UNIX as i32, SOCK_DGRAM, 0)
+        .unwrap();
+    sb.send_rights(&sb.fds, carrier_w, None, b"l", &[srv as i32]);
+    sb.vfs.close(&sb.thread, &sb.fds, srv).unwrap();
+
+    assert_eq!(
+        sb.net.unix_gc_counters().collections_run,
+        0,
+        "listener whose pending embryos carry no rights must not trigger GC"
+    );
+
+    sb.vfs.close(&sb.thread, &sb.fds, carrier_r).unwrap();
+    sb.vfs.close(&sb.thread, &sb.fds, carrier_w).unwrap();
+    sb.vfs.close(&sb.thread, &sb.fds, cli).unwrap();
+    assert_eq!(sb.net.unix().live_count(), 0);
+    assert_eq!(sb.net.unix_gc_counters().collections_run, 0);
+
+    // Positive counterpart: a listener whose embryo DOES carry a right moves `collections_run`.
+    let srv2 = sb
+        .net
+        .socket(&sb.vfs, &sb.thread, &sb.fds, AF_UNIX as i32, SOCK_STREAM, 0)
+        .unwrap();
+    let srv2_addr = LinuxSockAddr::Unix(UnixAddr::Abstract(b"gc_rights_emb_srv".to_vec()));
+    sb.net
+        .bind(&sb.vfs, &sb.thread, &sb.fds, srv2, &srv2_addr)
+        .unwrap();
+    sb.net
+        .listen(&sb.vfs, &sb.thread, &sb.fds, srv2, 8)
+        .unwrap();
+    let cli2 = sb
+        .net
+        .socket(&sb.vfs, &sb.thread, &sb.fds, AF_UNIX as i32, SOCK_STREAM, 0)
+        .unwrap();
+    sb.net
+        .connect(&sb.vfs, &sb.thread, &sb.fds, cli2, &srv2_addr)
+        .unwrap();
+    sb.send_rights(&sb.fds, cli2, None, b"r", &[srv2 as i32]);
+    sb.vfs.close(&sb.thread, &sb.fds, srv2).unwrap();
+    assert!(sb.net.unix_gc_counters().collections_run >= 1);
+    assert_eq!(sb.net.unix().live_count(), 1); // only `cli2`
+    sb.vfs.close(&sb.thread, &sb.fds, cli2).unwrap();
+    assert_eq!(sb.net.unix().live_count(), 0);
+}
+
+#[test]
+fn gate_transient_epoll_pin_during_gc_collects_when_pin_drops() {
+    // Part (iv) of Item 4: a pre-stamped candidate `a` in cycle `a <-> b` gains a
+    // transient `epoll`-style pin (`try_pin_external`) right before `b` closes and triggers
+    // collection C2. C2 sees `a` pinned (`ext == 1`, treated as a root, NOT re-stamped)
+    // and collects nothing. Dropping the transient pin fires `GcCandidateHook(a)`; `a`'s
+    // older stamp `(C1, G)` does not match `(C2, G)`, so collection C3 runs and collects
+    // the entire cycle without any other event.
+    let sb = TestSandbox::new(18);
+    let a = sb
+        .net
+        .socket(&sb.vfs, &sb.thread, &sb.fds, AF_UNIX as i32, SOCK_DGRAM, 0)
+        .unwrap();
+    let b = sb
+        .net
+        .socket(&sb.vfs, &sb.thread, &sb.fds, AF_UNIX as i32, SOCK_DGRAM, 0)
+        .unwrap();
+    let addr_a = LinuxSockAddr::Unix(UnixAddr::Abstract(b"gate_stamp_a".to_vec()));
+    let addr_b = LinuxSockAddr::Unix(UnixAddr::Abstract(b"gate_stamp_b".to_vec()));
+    sb.net
+        .bind(&sb.vfs, &sb.thread, &sb.fds, a, &addr_a)
+        .unwrap();
+    sb.net
+        .bind(&sb.vfs, &sb.thread, &sb.fds, b, &addr_b)
+        .unwrap();
+    let (pr, pw) = sb.open_pipe();
+
+    let fh_a = sb.file_handle(a);
+    sb.send_rights(&sb.fds, a, Some(&addr_b), b"ab", &[a as i32, pw as i32]);
+    sb.send_rights(&sb.fds, b, Some(&addr_a), b"ba", &[b as i32]);
+    sb.vfs.close(&sb.thread, &sb.fds, pw).unwrap();
+
+    // Closing `a` while `b` is open runs collection C1, rescuing and stamping `a` with `(C1, G)`.
+    sb.vfs.close(&sb.thread, &sb.fds, a).unwrap();
+    let runs_after_c1 = sb.net.unix_gc_counters().collections_run;
+    assert_eq!(runs_after_c1, 1);
+    assert_eq!(sb.net.unix_gc_counters().endpoints_collected, 0);
+
+    // Take a transient `epoll`-style pin on `fh_a` (`ext: 0 -> 1`).
+    {
+        let pin = sb.thread.pin();
+        assert!(sb.vfs.file_table().try_pin_external(&pin, fh_a));
+    }
+
+    // Close `b` on another thread, gated with a barrier so C2 definitely executes while
+    // `fh_a` holds the transient pin.
+    let before_close = Arc::new(Barrier::new(2));
+    let after_close = Arc::new(Barrier::new(2));
+    let b_before = Arc::clone(&before_close);
+    let b_after = Arc::clone(&after_close);
+    let vfs_t = Arc::clone(&sb.vfs);
+    let fds_t = Arc::clone(&sb.fds);
+    let closer = thread::spawn(move || {
+        let t = vfs_t.quiescence().register();
+        b_before.wait();
+        vfs_t.close(&t, &fds_t, b).unwrap();
+        b_after.wait();
+    });
+    before_close.wait();
+    after_close.wait();
+    closer.join().unwrap();
+
+    // C2 ran while `fh_a` was pinned -> rescued `b`, collected nothing!
+    assert_eq!(sb.net.unix_gc_counters().collections_run, runs_after_c1 + 1);
+    assert_eq!(sb.net.unix_gc_counters().endpoints_collected, 0);
+    assert_eq!(sb.net.unix().live_count(), 2);
+    sb.assert_pipe_still_open(pr);
+
+    // Drop the transient pin on `fh_a` -> stamp `(C1, G) != (C2, G)` -> C3 runs and collects!
+    sb.vfs.unpin_file(&sb.thread, PinnedFile(fh_a));
+    assert_eq!(sb.net.unix().live_count(), 0);
+    assert_eq!(sb.net.unix_gc_counters().endpoints_collected, 2);
+    sb.assert_abstract_rebindable(b"gate_stamp_a");
+    sb.assert_abstract_rebindable(b"gate_stamp_b");
+    sb.assert_pipe_eof(pr);
+    sb.vfs.close(&sb.thread, &sb.fds, pr).unwrap();
+}
+
+#[test]
+fn non_peek_recvmsg_invalidates_rescue_stamp_before_close() {
+    // Regression test for bumping `gc_graph_gen` when non-peek `recvmsg` pops a right:
+    // 1. Cycle `a <-> b` + `a` queued in open `carrier`.
+    // 2. Closing `a` and `b` runs GC, rescuing and stamping both `a` and `b`.
+    // 3. `recvmsg(carrier)` (non-peek) pops `a` into `new_a` (removing edge `carrier -> a`).
+    // 4. Closing `new_a` MUST trigger collection and collect `a <-> b` immediately.
+    let sb = TestSandbox::new(19);
+    let a = sb
+        .net
+        .socket(&sb.vfs, &sb.thread, &sb.fds, AF_UNIX as i32, SOCK_DGRAM, 0)
+        .unwrap();
+    let b = sb
+        .net
+        .socket(&sb.vfs, &sb.thread, &sb.fds, AF_UNIX as i32, SOCK_DGRAM, 0)
+        .unwrap();
+    let carrier = sb
+        .net
+        .socket(&sb.vfs, &sb.thread, &sb.fds, AF_UNIX as i32, SOCK_DGRAM, 0)
+        .unwrap();
+    let addr_a = LinuxSockAddr::Unix(UnixAddr::Abstract(b"recv_stamp_a".to_vec()));
+    let addr_b = LinuxSockAddr::Unix(UnixAddr::Abstract(b"recv_stamp_b".to_vec()));
+    let addr_c = LinuxSockAddr::Unix(UnixAddr::Abstract(b"recv_stamp_c".to_vec()));
+    sb.net
+        .bind(&sb.vfs, &sb.thread, &sb.fds, a, &addr_a)
+        .unwrap();
+    sb.net
+        .bind(&sb.vfs, &sb.thread, &sb.fds, b, &addr_b)
+        .unwrap();
+    sb.net
+        .bind(&sb.vfs, &sb.thread, &sb.fds, carrier, &addr_c)
+        .unwrap();
+    let (pr, pw) = sb.open_pipe();
+
+    sb.send_rights(&sb.fds, a, Some(&addr_b), b"ab", &[a as i32, pw as i32]);
+    sb.send_rights(&sb.fds, b, Some(&addr_a), b"ba", &[b as i32]);
+    sb.send_rights(&sb.fds, a, Some(&addr_c), b"ac", &[a as i32]);
+    sb.vfs.close(&sb.thread, &sb.fds, pw).unwrap();
+    sb.vfs.close(&sb.thread, &sb.fds, a).unwrap();
+    sb.vfs.close(&sb.thread, &sb.fds, b).unwrap();
+    assert_eq!(sb.net.unix().live_count(), 3);
+    assert!(sb.net.unix_gc_counters().collections_run >= 1);
+
+    let mut buf = [0u8; 8];
+    let out = sb
+        .net
+        .recvmsg(
+            &sb.vfs,
+            &sb.thread,
+            &sb.fds,
+            carrier,
+            &mut buf,
+            MsgFlags::EMPTY,
+            4,
+        )
+        .unwrap();
+    assert_eq!(out.rights_fds.len(), 1);
+    let new_a = out.rights_fds[0] as u32;
+
+    // Closing `new_a` leaves `a <-> b` unreachable while `carrier` stays open.
+    sb.vfs.close(&sb.thread, &sb.fds, new_a).unwrap();
+    assert_eq!(
+        sb.net.unix().live_count(),
+        1,
+        "a <-> b must be collected immediately after closing the non-peek received FD"
+    );
+    sb.assert_pipe_eof(pr);
+    sb.assert_abstract_rebindable(b"recv_stamp_a");
+    sb.assert_abstract_rebindable(b"recv_stamp_b");
+    sb.vfs.close(&sb.thread, &sb.fds, carrier).unwrap();
+    sb.vfs.close(&sb.thread, &sb.fds, pr).unwrap();
+    assert_eq!(sb.net.unix().live_count(), 0);
+}
+
+// ===========================================================================
+// 14. Finding 5: Deterministic test for `sendmsg` extended pin lifetime
+//     (catches mutation (d): restoring early unpin before `unix.sendmsg`)
+// ===========================================================================
+
+#[test]
+fn gate_sendmsg_keeps_pin_across_enqueue_against_concurrent_close() {
+    let sb = TestSandbox::new(20);
+
+    // Allocate `dummy` and `sender` at lower slot indices than `a` and `b` so the
+    // `pin_counts` gate fires on `dummy` before Phase 1 scans `a` or `b`.
+    let dummy = sb
+        .net
+        .socket(&sb.vfs, &sb.thread, &sb.fds, AF_UNIX as i32, SOCK_DGRAM, 0)
+        .unwrap();
+    let sender = sb
+        .net
+        .socket(&sb.vfs, &sb.thread, &sb.fds, AF_UNIX as i32, SOCK_DGRAM, 0)
+        .unwrap();
+    let a = sb
+        .net
+        .socket(&sb.vfs, &sb.thread, &sb.fds, AF_UNIX as i32, SOCK_DGRAM, 0)
+        .unwrap();
+    let b = sb
+        .net
+        .socket(&sb.vfs, &sb.thread, &sb.fds, AF_UNIX as i32, SOCK_DGRAM, 0)
+        .unwrap();
+    let addr_a = LinuxSockAddr::Unix(UnixAddr::Abstract(b"gate_early_a".to_vec()));
+    let addr_b = LinuxSockAddr::Unix(UnixAddr::Abstract(b"gate_early_b".to_vec()));
+    sb.net
+        .bind(&sb.vfs, &sb.thread, &sb.fds, a, &addr_a)
+        .unwrap();
+    sb.net
+        .bind(&sb.vfs, &sb.thread, &sb.fds, b, &addr_b)
+        .unwrap();
+    let (pr, pw) = sb.open_pipe();
+
+    // Put `b` + `pw` into `a`, then close `pw` and `b`. Now `a` is open (`ext=1, inf=0`),
+    // `b` is closed (`ext=0, inf=1`), and sending `a` into `b` + closing `a` completes `a <-> b`.
+    sb.send_rights(
+        &sb.fds,
+        sender,
+        Some(&addr_a),
+        b"ba",
+        &[b as i32, pw as i32],
+    );
+    sb.vfs.close(&sb.thread, &sb.fds, pw).unwrap();
+    sb.vfs.close(&sb.thread, &sb.fds, b).unwrap();
+
+    let fh_dummy = sb.file_handle(dummy);
+    let fh_a = sb.file_handle(a);
+
+    let sender_go = Arc::new(Barrier::new(2));
+    let close_go = Arc::new(Barrier::new(2));
+    let closer_done = Arc::new(AtomicBool::new(false));
+
+    let sender_go_t = Arc::clone(&sender_go);
+    let net_t = Arc::clone(&sb.net);
+    let vfs_t = Arc::clone(&sb.vfs);
+    let fds_t = Arc::clone(&sb.fds);
+    let addr_b_t = addr_b.clone();
+    let sender_thread = thread::spawn(move || {
+        let t = vfs_t.quiescence().register();
+        sender_go_t.wait();
+        let ctrl = SendMsgControl {
+            rights_fds: vec![a as i32],
+            ..Default::default()
+        };
+        net_t.sendmsg(
+            &vfs_t,
+            &t,
+            &fds_t,
+            sender,
+            b"ab",
+            Some(&addr_b_t),
+            &ctrl,
+            MsgFlags::EMPTY,
+            TestSandbox::creds(),
+        )
+    });
+
+    let close_go_t = Arc::clone(&close_go);
+    let closer_done_t = Arc::clone(&closer_done);
+    let vfs_c = Arc::clone(&sb.vfs);
+    let fds_c = Arc::clone(&sb.fds);
+    let closer_thread = thread::spawn(move || {
+        let t = vfs_c.quiescence().register();
+        close_go_t.wait();
+        vfs_c.close(&t, &fds_c, a).unwrap();
+        closer_done_t.store(true, Ordering::Release);
+    });
+
+    let fired = AtomicBool::new(false);
+    let mut deferred = DeferredActions::new();
+    let stats = sb.net.unix().collect_garbage_vfs(
+        |idx, generation| {
+            let fh = Handle::<FileDescription>::from_raw_parts(idx, generation);
+            if fh == fh_dummy && !fired.swap(true, Ordering::SeqCst) {
+                // 1. Release `sender_thread` and wait deterministically until `add_inflight(a)`
+                //    has incremented `fh_a.inflight_count` to 1 (while `gc_lock.write()` holds
+                //    `sender_thread` before `unix.sendmsg` queues `a` into `b`).
+                sender_go.wait();
+                while !sb
+                    .vfs
+                    .file_table()
+                    .pin_counts(&sb.thread.pin(), fh_a)
+                    .is_some_and(|p| p.inflight_count == 1)
+                {
+                    thread::yield_now();
+                }
+                // 2. Release `closer_thread` to close `a` right between `add_inflight` and
+                //    `unix.sendmsg`. Under fixed code, `closer_thread` drops `ext: 2 -> 1`
+                //    (`Alive`) and finishes immediately without touching `gc_lock`. Under
+                //    mutation (d), either `closer_thread` drops `ext: 1 -> 0` and parks on
+                //    `gc_lock` (breaking this loop via `external_pins == 0` so `stats.candidates`
+                //    becomes 2), or `closer_thread` drops `2 -> 1` and `sender_thread`'s early
+                //    unpin fires GC before enqueueing `a` into `b` (leaking `a <-> b`).
+                close_go.wait();
+                while !closer_done.load(Ordering::Acquire) {
+                    if sb
+                        .vfs
+                        .file_table()
+                        .pin_counts(&sb.thread.pin(), fh_a)
+                        .is_some_and(|p| p.external_pins == 0)
+                    {
+                        break;
+                    }
+                    thread::yield_now();
+                }
+            }
+            let pin = sb.thread.pin();
+            sb.vfs
+                .file_table()
+                .pin_counts(&pin, fh)
+                .map(|p| (p.external_pins, p.inflight_count, p.dead))
+        },
+        &mut deferred,
+    );
+    sb.drain_hitlist(&mut deferred);
+    assert_eq!(sender_thread.join().unwrap(), Ok(2));
+    closer_thread.join().unwrap();
+
+    // During the gated scan, only `b` was a candidate (`a` stayed externally pinned by `sendmsg`).
+    assert_eq!(
+        stats.candidates, 1,
+        "a must remain externally pinned until sendmsg finishes enqueueing"
+    );
+    assert_eq!(stats.collected, 0);
+
+    // Once `sendmsg` enqueued `a` into `b` and then unpinned `a`, `a <-> b` + `pw` must be gone!
+    assert_eq!(
+        sb.net.unix().live_count(),
+        2,
+        "cycle a <-> b completed by sendmsg + concurrent close must be collected (not leaked)"
+    );
+    sb.assert_pipe_eof(pr);
+    sb.assert_abstract_rebindable(b"gate_early_a");
+    sb.assert_abstract_rebindable(b"gate_early_b");
+
+    sb.vfs.close(&sb.thread, &sb.fds, dummy).unwrap();
+    sb.vfs.close(&sb.thread, &sb.fds, sender).unwrap();
+    sb.vfs.close(&sb.thread, &sb.fds, pr).unwrap();
+    assert_eq!(sb.net.unix().live_count(), 0);
+}
+
+// ===========================================================================
+// 15. Finding 1: `FdTable::get_and_pin` vs `close` on a cycle never resurrects
+//     from `external_pins == 0` or truncates a received peer
+// ===========================================================================
+
+#[test]
+fn concurrent_recvmsg_vs_close_never_truncates_received_cycle_peer() {
+    // `FdTable::get_and_pin` has no callback gate seam, so we run a bounded stress loop
+    // racing `recvmsg(fd_a)` against `close(fd_a)` on the review's cycle `a <-> b` + pipe.
+    let sb = TestSandbox::new(21);
+    let iters = 150usize;
+
+    for i in 0..iters {
+        let fds = FdTable::with_default_limit();
+        // Place `b` at a lower slot index than `a` (matching Finding 1's interleaving).
+        let b = sb
+            .net
+            .socket(&sb.vfs, &sb.thread, &fds, AF_UNIX as i32, SOCK_DGRAM, 0)
+            .unwrap();
+        let a = sb
+            .net
+            .socket(&sb.vfs, &sb.thread, &fds, AF_UNIX as i32, SOCK_DGRAM, 0)
+            .unwrap();
+        let addr_a = LinuxSockAddr::Unix(UnixAddr::Abstract(format!("f1_a_{i}").into_bytes()));
+        let addr_b = LinuxSockAddr::Unix(UnixAddr::Abstract(format!("f1_b_{i}").into_bytes()));
+        sb.net.bind(&sb.vfs, &sb.thread, &fds, a, &addr_a).unwrap();
+        sb.net.bind(&sb.vfs, &sb.thread, &fds, b, &addr_b).unwrap();
+        let (pr, pw) = sb
+            .vfs
+            .create_pipe(&sb.thread, &fds, OpenFlags::NONBLOCK.bits())
+            .unwrap();
+
+        sb.send_rights(&fds, b, Some(&addr_a), b"ba", &[b as i32, pw as i32]);
+        sb.send_rights(&fds, a, Some(&addr_b), b"ab", &[a as i32]);
+        sb.vfs.close(&sb.thread, &fds, pw).unwrap();
+        sb.vfs.close(&sb.thread, &fds, b).unwrap();
+
+        let bar = Arc::new(Barrier::new(2));
+        let bar_r = Arc::clone(&bar);
+        let vfs_r = Arc::clone(&sb.vfs);
+        let net_r = Arc::clone(&sb.net);
+        let fds_r = Arc::clone(&fds);
+        let reader = thread::spawn(move || {
+            let t = vfs_r.quiescence().register();
+            bar_r.wait();
+            let mut buf = [0u8; 8];
+            let mut received_once = false;
+            loop {
+                match net_r.recvmsg(&vfs_r, &t, &fds_r, a, &mut buf, MsgFlags::DONTWAIT, 4) {
+                    Ok(out) => {
+                        assert!(!received_once, "only one message was queued on `a`");
+                        received_once = true;
+                        assert_eq!(&buf[..out.bytes], b"ba");
+                        assert!(
+                            !out.flags.contains(MsgFlags::CTRUNC),
+                            "received rights must never be truncated by GC"
+                        );
+                        assert_eq!(out.rights_fds.len(), 2);
+                        let got_b = out.rights_fds[0] as u32;
+                        let got_pw = out.rights_fds[1] as u32;
+
+                        // Received pipe write end must work.
+                        assert_eq!(vfs_r.write(&t, &fds_r, got_pw, b"x").unwrap(), 1);
+                        let mut pbuf = [0u8; 4];
+                        assert_eq!(vfs_r.read(&t, &fds_r, pr, &mut pbuf).unwrap(), 1);
+                        assert_eq!(pbuf[0], b'x');
+
+                        // Received cycle peer `b` must still hold `a` intact!
+                        let out_b = net_r
+                            .recvmsg(&vfs_r, &t, &fds_r, got_b, &mut buf, MsgFlags::EMPTY, 4)
+                            .unwrap();
+                        assert_eq!(&buf[..out_b.bytes], b"ab");
+                        assert!(!out_b.flags.contains(MsgFlags::CTRUNC));
+                        assert_eq!(out_b.rights_fds.len(), 1);
+                        let got_a = out_b.rights_fds[0] as u32;
+
+                        for fd in [got_b, got_pw, got_a] {
+                            vfs_r.close(&t, &fds_r, fd).unwrap();
+                        }
+                    }
+                    Err(Errno::EAGAIN) => thread::yield_now(),
+                    Err(Errno::EBADF) => break,
+                    Err(other) => panic!("unexpected recvmsg error racing close: {other:?}"),
+                }
+            }
+        });
+
+        bar.wait();
+        sb.vfs.close(&sb.thread, &fds, a).unwrap();
+        reader.join().unwrap();
+
+        let mut pbuf = [0u8; 4];
+        assert_eq!(sb.vfs.read(&sb.thread, &fds, pr, &mut pbuf), Ok(0));
+        sb.vfs.close(&sb.thread, &fds, pr).unwrap();
+        assert_eq!(sb.net.unix().live_count(), 0);
+    }
+}
+
+// ===========================================================================
+// 16. Finding 2: `MSG_PEEK` pins under `gc_lock.read()` before install
+// ===========================================================================
+
+#[test]
+fn gate_msg_peek_pins_under_gc_read_lock_before_install() {
+    let sb = TestSandbox::new(22);
+
+    // Exact Finding 2 interleaving: cycle `a <-> b` (`b` at lower slot index, holding `a`;
+    // `a` holding `b` + `pw`), plus `a` also queued in open socket `carrier`.
+    let b = sb
+        .net
+        .socket(&sb.vfs, &sb.thread, &sb.fds, AF_UNIX as i32, SOCK_DGRAM, 0)
+        .unwrap();
+    let a = sb
+        .net
+        .socket(&sb.vfs, &sb.thread, &sb.fds, AF_UNIX as i32, SOCK_DGRAM, 0)
+        .unwrap();
+    let carrier = sb
+        .net
+        .socket(&sb.vfs, &sb.thread, &sb.fds, AF_UNIX as i32, SOCK_DGRAM, 0)
+        .unwrap();
+    let addr_a = LinuxSockAddr::Unix(UnixAddr::Abstract(b"f2_peek_a".to_vec()));
+    let addr_b = LinuxSockAddr::Unix(UnixAddr::Abstract(b"f2_peek_b".to_vec()));
+    let addr_c = LinuxSockAddr::Unix(UnixAddr::Abstract(b"f2_peek_c".to_vec()));
+    sb.net
+        .bind(&sb.vfs, &sb.thread, &sb.fds, a, &addr_a)
+        .unwrap();
+    sb.net
+        .bind(&sb.vfs, &sb.thread, &sb.fds, b, &addr_b)
+        .unwrap();
+    sb.net
+        .bind(&sb.vfs, &sb.thread, &sb.fds, carrier, &addr_c)
+        .unwrap();
+    let (pr, pw) = sb.open_pipe();
+
+    let fh_a = sb.file_handle(a);
+    let carrier_ep = {
+        let fh_c = sb.file_handle(carrier);
+        let pin = sb.thread.pin();
+        let meta = sb.vfs.file_table().meta_lockfree(&pin, fh_c).unwrap();
+        rvisor_kernel_net::abi::EndpointId::new(
+            (meta.backend_id & 0xFFFF_FFFF) as u32,
+            (meta.backend_id >> 32) as u32,
+        )
+    };
+
+    sb.send_rights(&sb.fds, b, Some(&addr_a), b"ba", &[b as i32, pw as i32]);
+    sb.send_rights(&sb.fds, a, Some(&addr_b), b"ab", &[a as i32]);
+    sb.send_rights(&sb.fds, a, Some(&addr_c), b"ac", &[a as i32]);
+    sb.vfs.close(&sb.thread, &sb.fds, pw).unwrap();
+    sb.vfs.close(&sb.thread, &sb.fds, a).unwrap();
+    sb.vfs.close(&sb.thread, &sb.fds, b).unwrap();
+
+    // Thread 1 calls `UnixTable::recvmsg_with_peek_pin` (pinning `fh_a` under `gc_lock.read()`),
+    // then PAUSES BEFORE installing `fh_a` into `fd_table`!
+    let mut buf = [0u8; 8];
+    let mut deferred = DeferredActions::new();
+    let peeked = sb
+        .net
+        .unix()
+        .recvmsg_with_peek_pin(
+            carrier_ep,
+            &mut buf,
+            MsgFlags::PEEK,
+            RecvControlLimit { max_rights: 4 },
+            &mut deferred,
+            |fd_h| {
+                let fh = Handle::<FileDescription>::from_raw_parts(fd_h.index, fd_h.generation);
+                let pin = sb.thread.pin();
+                sb.vfs.file_table().try_pin_external(&pin, fh)
+            },
+        )
+        .unwrap();
+    assert_eq!(&buf[..peeked.bytes], b"ac");
+    assert_eq!(peeked.rights.len(), 1);
+    assert_eq!(peeked.rights[0].index, fh_a.index);
+    assert_eq!(peeked.rights[0].generation, fh_a.generation);
+
+    // GATE: Thread 2 pops `carrier` with `max_rights = 0` (`MSG_CTRUNC`, dropping `carrier`'s
+    // in-flight reference to `a`) AND runs an explicit GC pass BEFORE Thread 1 installs `fh_a`!
+    let net_t = Arc::clone(&sb.net);
+    let vfs_t = Arc::clone(&sb.vfs);
+    let fds_t = Arc::clone(&sb.fds);
+    let drainer = thread::spawn(move || {
+        let t = vfs_t.quiescence().register();
+        let mut dbuf = [0u8; 8];
+        let out = net_t
+            .recvmsg(&vfs_t, &t, &fds_t, carrier, &mut dbuf, MsgFlags::EMPTY, 0)
+            .unwrap();
+        assert!(out.flags.contains(MsgFlags::CTRUNC));
+        let stats = net_t.collect_unix_garbage(&t);
+        assert_eq!(stats.collected, 0);
+    });
+    drainer.join().unwrap();
+
+    // Because `fh_a` was already pinned under `gc_lock.read()`, BOTH `a` and `b` survived!
+    assert_eq!(sb.net.unix().live_count(), 3);
+    let peek_a = sb.fds.alloc_fd(fh_a, false).unwrap();
+
+    // Verify `peek_a` delivers intact `b` and usable `pw`, and `b` delivers `a`!
+    let out_a = sb
+        .net
+        .recvmsg(
+            &sb.vfs,
+            &sb.thread,
+            &sb.fds,
+            peek_a,
+            &mut buf,
+            MsgFlags::EMPTY,
+            4,
+        )
+        .unwrap();
+    assert_eq!(&buf[..out_a.bytes], b"ba");
+    assert!(!out_a.flags.contains(MsgFlags::CTRUNC));
+    assert_eq!(out_a.rights_fds.len(), 2);
+    let got_b = out_a.rights_fds[0] as u32;
+    let got_pw = out_a.rights_fds[1] as u32;
+
+    assert_eq!(sb.vfs.write(&sb.thread, &sb.fds, got_pw, b"ok").unwrap(), 2);
+    let mut pbuf = [0u8; 4];
+    assert_eq!(sb.vfs.read(&sb.thread, &sb.fds, pr, &mut pbuf), Ok(2));
+    assert_eq!(&pbuf[..2], b"ok");
+
+    let out_b = sb
+        .net
+        .recvmsg(
+            &sb.vfs,
+            &sb.thread,
+            &sb.fds,
+            got_b,
+            &mut buf,
+            MsgFlags::EMPTY,
+            4,
+        )
+        .unwrap();
+    assert_eq!(&buf[..out_b.bytes], b"ab");
+    assert_eq!(out_b.rights_fds.len(), 1);
+    let got_a = out_b.rights_fds[0] as u32;
+
+    for fd in [peek_a, got_b, got_pw, got_a, carrier, pr] {
+        sb.vfs.close(&sb.thread, &sb.fds, fd).unwrap();
+    }
+    assert_eq!(sb.net.unix().live_count(), 0);
+
+    // Also verify `NetSubsystem::recvmsg(MSG_PEEK)` releases every pin on `alloc_fd` EMFILE.
+    let small_fds = FdTable::new(3);
+    let (s0, s1) = sb
+        .net
+        .socketpair(
+            &sb.vfs,
+            &sb.thread,
+            &small_fds,
+            AF_UNIX as i32,
+            SOCK_DGRAM,
+            0,
+        )
+        .unwrap();
+    let extra = sb
+        .net
+        .socket(
+            &sb.vfs,
+            &sb.thread,
+            &small_fds,
+            AF_UNIX as i32,
+            SOCK_DGRAM,
+            0,
+        )
+        .unwrap();
+    let extra_h = {
+        let p = small_fds
+            .get_and_pin(&sb.thread, sb.vfs.file_table(), extra)
+            .unwrap();
+        let h = p.handle();
+        sb.vfs.unpin_file(&sb.thread, p);
+        h
+    };
+    sb.send_rights(&small_fds, s0, None, b"em", &[extra as i32]);
+    // Table is full (3/3 slots used): `MSG_PEEK` pins `extra`, `alloc_fd` fails with EMFILE,
+    // and the seam MUST release the pin so `extra` stays at `ext == 1, inf == 1`!
+    let out_em = sb
+        .net
+        .recvmsg(
+            &sb.vfs,
+            &sb.thread,
+            &small_fds,
+            s1,
+            &mut buf,
+            MsgFlags::PEEK,
+            4,
+        )
+        .unwrap();
+    assert!(out_em.flags.contains(MsgFlags::CTRUNC));
+    assert!(out_em.rights_fds.is_empty());
+    {
+        let pin = sb.thread.pin();
+        let pe = sb.vfs.file_table().pin_counts(&pin, extra_h).unwrap();
+        assert_eq!((pe.external_pins, pe.inflight_count), (1, 1));
+    }
+    for fd in [extra, s0, s1] {
+        sb.vfs.close(&sb.thread, &small_fds, fd).unwrap();
+    }
     assert_eq!(sb.net.unix().live_count(), 0);
 }

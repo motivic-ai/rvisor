@@ -189,6 +189,9 @@ pub struct UnixTable {
     pub(crate) gc_runs: AtomicU64,
     /// Cumulative number of unreachable endpoints reclaimed by GC.
     pub(crate) gc_collected: AtomicU64,
+    /// Monotonic generation bumped whenever an `SCM_RIGHTS` edge is queued,
+    /// popped by non-peek `recvmsg`, or dropped via `release_inflight_file_descs`.
+    pub(crate) gc_graph_gen: AtomicU64,
 }
 
 impl Default for UnixTable {
@@ -211,6 +214,7 @@ impl UnixTable {
             autobind_next: AtomicU32::new(1),
             gc_runs: AtomicU64::new(0),
             gc_collected: AtomicU64::new(0),
+            gc_graph_gen: AtomicU64::new(0),
         }
     }
 
@@ -265,9 +269,12 @@ impl UnixTable {
         }
     }
 
-    /// Record the backing `FileDescription` `(index, generation)` on a live endpoint
-    /// created through the VFS seam.
-    pub(crate) fn set_file_desc(&self, id: EndpointId, file_desc: (u32, u32)) {
+    /// Record the backing `FileDescription` `(index, generation)` on a live endpoint.
+    ///
+    /// Called by the VFS seam when installing a newly created Unix socket and by
+    /// restore paths after creating the `FileDescription` for a restored endpoint so
+    /// the VFS `SCM_RIGHTS` cycle collector tracks it.
+    pub fn set_file_desc(&self, id: EndpointId, file_desc: (u32, u32)) {
         let _gc = self.gc_lock.read().expect("gc_lock poisoned");
         if let Ok(arc) = self.slot_arc(id.index) {
             let mut guard = arc.lock().expect("slot lock poisoned");
@@ -277,25 +284,63 @@ impl UnixTable {
         }
     }
 
-    /// Cheap O(1)/single-slot check for whether `id` currently holds any outgoing
-    /// `SCM_RIGHTS` edges (in its receive queue, or via unaccepted connections in its
-    /// accept queue). A socket with zero outgoing edges cannot close an unreachable cycle.
-    pub(crate) fn has_outgoing_gc_edges(&self, id: EndpointId) -> bool {
+    /// Increment the GC edge-graph generation.
+    #[inline]
+    pub(crate) fn bump_gc_graph_gen(&self) {
+        self.gc_graph_gen.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Cheap check for whether candidate endpoint `id` should trigger a VFS cycle
+    /// collection:
+    /// 1. `id` must hold at least one outgoing `SCM_RIGHTS` edge — either in its own
+    ///    `recv_queue`, or in the `recv_queue` of an unaccepted connection waiting in
+    ///    its `accept_queue` (a listener with only empty/data-only embryos returns `false`).
+    /// 2. `id`'s `gc_rescue_stamp` must not equal `(latest_collection_id, current_graph_gen)`.
+    ///
+    /// Locks held: `gc_lock.read()`, and at most one `Slot` lock at a time (`Slot[id]` is
+    /// dropped before inspecting any embryo slot), strictly preserving `gc_lock < Slot[i]`.
+    pub(crate) fn should_collect_candidate(&self, id: EndpointId) -> bool {
         let _gc = self.gc_lock.read().expect("gc_lock poisoned");
         let Ok(arc) = self.slot_arc(id.index) else {
             return false;
         };
-        let guard = arc.lock().expect("slot lock poisoned");
-        let Ok(ep) = guard.live_ref(id) else {
-            return false;
+        let (mut has_edges, stamp, accept_children) = {
+            let guard = arc.lock().expect("slot lock poisoned");
+            let Ok(ep) = guard.live_ref(id) else {
+                return false;
+            };
+            let has_recv_rights = ep.recv_queue.iter().any(|m| !m.rights.is_empty());
+            let children = if !has_recv_rights
+                && let UnixConnState::Listening { accept_queue, .. } = &ep.state
+                && !accept_queue.is_empty()
+            {
+                accept_queue.iter().copied().collect::<Vec<_>>()
+            } else {
+                Vec::new()
+            };
+            (has_recv_rights, ep.gc_rescue_stamp, children)
         };
-        if ep.recv_queue.iter().any(|m| !m.rights.is_empty()) {
-            return true;
+        if !has_edges {
+            for child_id in accept_children {
+                let Ok(child_arc) = self.slot_arc(child_id.index) else {
+                    continue;
+                };
+                let c_guard = child_arc.lock().expect("slot lock poisoned");
+                if c_guard.generation == child_id.generation
+                    && let Some(child_ep) = &c_guard.endpoint
+                    && child_ep.recv_queue.iter().any(|m| !m.rights.is_empty())
+                {
+                    has_edges = true;
+                    break;
+                }
+            }
         }
-        matches!(
-            &ep.state,
-            UnixConnState::Listening { accept_queue, .. } if !accept_queue.is_empty()
-        )
+        if !has_edges {
+            return false;
+        }
+        let latest_id = self.gc_runs.load(Ordering::Acquire);
+        let current_gen = self.gc_graph_gen.load(Ordering::Acquire);
+        stamp != Some((latest_id, current_gen))
     }
 
     fn slot_arc(&self, index: u32) -> Result<Arc<Mutex<Slot>>, Errno> {
@@ -509,7 +554,7 @@ impl UnixTable {
         }
     }
 
-    pub(crate) fn extract_dead_slot_locked(
+    fn extract_dead_slot_locked(
         &self,
         id: EndpointId,
         guard: &mut Slot,
@@ -1218,6 +1263,7 @@ impl UnixTable {
         // Linux `unix_stream_sendmsg`: a 0-length send on `SOCK_STREAM` never allocates
         // an skb, so any attached `SCM_RIGHTS` FDs are discarded after validating peer state.
         let discard_zero_stream = sender_type == UnixSockType::Stream && data.is_empty();
+        let had_rights = !control.rights.is_empty();
         let wrong_type_err = if matches!(dest_addr, Some(UnixAddr::Abstract(_))) {
             net_errno::ECONNREFUSED
         } else {
@@ -1367,6 +1413,9 @@ impl UnixTable {
                         }
                     }
                 } else {
+                    if had_rights {
+                        self.bump_gc_graph_gen();
+                    }
                     deferred.push_wake(target_id.wait_token(), Readiness::IN);
                 }
                 Ok(n)
@@ -1409,6 +1458,29 @@ impl UnixTable {
         limit: RecvControlLimit,
         deferred: &mut DeferredActions,
     ) -> Result<RecvOutput, Errno> {
+        self.recvmsg_with_peek_pin(ep_id, out, flags, limit, deferred, |_| true)
+    }
+
+    /// Receive data and ancillary data (`SCM_RIGHTS`, `SCM_CREDENTIALS`) from a Unix socket,
+    /// invoking `pin_peeked_right` for each right about to be returned from a `MSG_PEEK`
+    /// while `gc_lock.read()` is still held (and with zero `Slot` locks held).
+    ///
+    /// - For non-peek receives, `pin_peeked_right` is **not** called (moving the in-flight
+    ///   reference is already safe against concurrent GC).
+    /// - For `MSG_PEEK`, any right for which `pin_peeked_right` returns `false` is omitted
+    ///   from `output.rights` and sets `MsgFlags::CTRUNC`.
+    pub fn recvmsg_with_peek_pin<P>(
+        &self,
+        ep_id: EndpointId,
+        out: &mut [u8],
+        flags: MsgFlags,
+        limit: RecvControlLimit,
+        deferred: &mut DeferredActions,
+        mut pin_peeked_right: P,
+    ) -> Result<RecvOutput, Errno>
+    where
+        P: FnMut(crate::abi::FdHandle) -> bool,
+    {
         let _gc = self.gc_lock.read().expect("gc_lock poisoned");
         let arc = self.slot_arc(ep_id.index)?;
         let peek = flags.contains(MsgFlags::PEEK);
@@ -1416,6 +1488,7 @@ impl UnixTable {
         let mut transferred_unix: Vec<EndpointId> = Vec::new();
         let mut peeked_unix: Vec<EndpointId> = Vec::new();
         let mut dropped_unix: Vec<EndpointId> = Vec::new();
+        let mut removed_rights = false;
         let mut wake_peer: Option<EndpointId> = None;
         let mut lookup_peer_addr: Option<EndpointId> = None;
 
@@ -1464,9 +1537,6 @@ impl UnixTable {
                     }
                     for &fd in front.rights.iter().take(limit.max_rights) {
                         rights.push(fd);
-                        if let Some(u) = fd.unix_endpoint {
-                            peeked_unix.push(u);
-                        }
                     }
                     (orig, copy, front.sender_addr.clone(), front.creds)
                 } else {
@@ -1476,6 +1546,9 @@ impl UnixTable {
                     out[..copy].copy_from_slice(&msg.unread_slice()[..copy]);
                     ep.recv_bytes -= orig;
 
+                    if !msg.rights.is_empty() {
+                        removed_rights = true;
+                    }
                     if msg.rights.len() > limit.max_rights {
                         out_flags |= MsgFlags::CTRUNC;
                     }
@@ -1553,9 +1626,6 @@ impl UnixTable {
                                 }
                                 for &fd in msg.rights.iter().take(limit.max_rights) {
                                     rights.push(fd);
-                                    if let Some(u) = fd.unix_endpoint {
-                                        peeked_unix.push(u);
-                                    }
                                 }
                             }
                         }
@@ -1583,6 +1653,7 @@ impl UnixTable {
                             src_addr = front.sender_addr.clone();
                             if !front.rights.is_empty() {
                                 had_rights = true;
+                                removed_rights = true;
                                 if front.rights.len() > limit.max_rights {
                                     out_flags |= MsgFlags::CTRUNC;
                                 }
@@ -1643,6 +1714,27 @@ impl UnixTable {
                 }
             }
         };
+
+        // Pin peeked rights under `gc_lock.read()` with zero `Slot` locks held so a
+        // concurrent GC pass cannot run between peeking the queue and acquiring the pin.
+        if peek && !output.rights.is_empty() {
+            let mut pinned = Vec::with_capacity(output.rights.len());
+            for fd in output.rights.drain(..) {
+                if pin_peeked_right(fd) {
+                    if let Some(u) = fd.unix_endpoint {
+                        peeked_unix.push(u);
+                    }
+                    pinned.push(fd);
+                } else {
+                    output.flags |= MsgFlags::CTRUNC;
+                }
+            }
+            output.rights = pinned;
+        } else if !peek && removed_rights {
+            // Removing an in-flight edge from `recv_queue` invalidates any prior
+            // rescue stamp that depended on this edge.
+            self.bump_gc_graph_gen();
+        }
 
         if let Some(peer_id) = lookup_peer_addr
             && let Ok(p_arc) = self.slot_arc(peer_id.index)

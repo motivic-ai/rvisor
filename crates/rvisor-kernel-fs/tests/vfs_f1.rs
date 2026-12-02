@@ -2469,6 +2469,72 @@ fn audit_2_file_desc_gc_kill_and_remove_inflight_releases_exactly_once() {
     vfs.unpin_fs_context(&thread, ctx);
 }
 
+#[test]
+fn try_pin_external_nonzero_fails_at_zero_external_pins_while_try_pin_external_succeeds() {
+    let (_domain, vfs, _root_mem, thread, ctx) = setup_vfs();
+    let fds = FdTable::with_default_limit();
+    let fd = vfs
+        .create_anon_fd(&thread, &fds, FileKind::UNIX_SOCKET, OpenFlags::RDWR, 99, 0)
+        .unwrap();
+    let pinned = fds.get_and_pin(&thread, vfs.file_table(), fd).unwrap();
+    let h = pinned.handle();
+    vfs.unpin_file(&thread, pinned);
+
+    {
+        let pin = thread.pin();
+        // While externally rooted (`ext == 1`), `try_pin_external_nonzero` succeeds (`1 -> 2`).
+        assert!(vfs.file_table().try_pin_external_nonzero(&pin, h));
+        let c = vfs.file_table().pin_counts(&pin, h).unwrap();
+        assert_eq!((c.external_pins, c.inflight_count), (2, 0));
+        assert_eq!(
+            vfs.file_table().unpin_external(&pin, h),
+            FileDescDropAction::Alive
+        );
+
+        // Place in flight (`inflight: 0 -> 1`) and drop the last external pin (`1 -> 0`).
+        assert!(vfs.file_table().add_inflight(&pin, h));
+    }
+    vfs.close(&thread, &fds, fd).unwrap();
+
+    {
+        let pin = thread.pin();
+        let c = vfs.file_table().pin_counts(&pin, h).unwrap();
+        assert_eq!((c.external_pins, c.inflight_count, c.dead), (0, 1, false));
+
+        // With `external_pins == 0` and `inflight_count == 1`, `try_pin_external_nonzero` MUST fail.
+        assert!(!vfs.file_table().try_pin_external_nonzero(&pin, h));
+        let c_after = vfs.file_table().pin_counts(&pin, h).unwrap();
+        assert_eq!(c_after.external_pins, 0);
+
+        // `try_pin_external` still succeeds from zero (needed by MSG_PEEK / epoll / restore).
+        assert!(vfs.file_table().try_pin_external(&pin, h));
+        let c_pinned = vfs.file_table().pin_counts(&pin, h).unwrap();
+        assert_eq!((c_pinned.external_pins, c_pinned.inflight_count), (1, 1));
+
+        // Once back at `external_pins == 1`, `try_pin_external_nonzero` succeeds again.
+        assert!(vfs.file_table().try_pin_external_nonzero(&pin, h));
+        assert_eq!(
+            vfs.file_table().unpin_external(&pin, h),
+            FileDescDropAction::Alive
+        );
+        assert_eq!(
+            vfs.file_table().unpin_external(&pin, h),
+            FileDescDropAction::BecameGcCandidate
+        );
+
+        // Drop the remaining in-flight ref -> dead; both pin methods must fail.
+        assert_eq!(
+            vfs.file_table().remove_inflight(&pin, h),
+            FileDescDropAction::ReleaseNow
+        );
+        assert!(!vfs.file_table().try_pin_external_nonzero(&pin, h));
+        assert!(!vfs.file_table().try_pin_external(&pin, h));
+    }
+    vfs.file_table()
+        .finish_release(&thread, vfs.mounts(), vfs.ops_registry(), h);
+    vfs.unpin_fs_context(&thread, ctx);
+}
+
 // ---------------------------------------------------------------------------
 // 13. Audit #3 regression: quiesced fs_slot reuse & concurrent mount/umount walks
 // ---------------------------------------------------------------------------

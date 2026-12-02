@@ -812,22 +812,29 @@ impl NetSubsystem {
     }
 
     /// Run one full Unix domain socket `SCM_RIGHTS` cycle-collection pass now,
-    /// execute all resulting deferred wakes and file-description releases before
-    /// returning, and return the [`GcStats`] from this pass.
+    /// release the resulting hitlist and deliver deferred wakes before returning,
+    /// and return the [`GcStats`] from this pass.
     ///
     /// Intended for the warden's stop-the-world snapshot path (called inside the
     /// stop, before VFS capture) as well as direct diagnostic or test invocation.
     ///
     /// # Caller Guarantees
     /// - `thread` must be registered with the same [`rvisor_kernel_table::QuiescenceDomain`]
-    ///   as the [`Vfs`] passed to [`Self::register_with_vfs`].
-    /// - The calling thread must hold **zero** kernel/table/VFS/network locks
-    ///   (`held_lock_count() == 0`).
-    /// - Safe to call both with guest tasks stopped (the snapshot stop-the-world
-    ///   case, which ensures no guest task can allocate new cycles before VFS
-    ///   capture) and concurrently with running guest tasks (exclusive `gc_lock`
-    ///   serializes against `UnixTable` operations and `try_gc_kill` refuses any
-    ///   description that holds an external pin).
+    ///   as the [`Vfs`] passed to [`Self::register_with_vfs`] (asserted at runtime).
+    /// - The calling thread must hold no locks: `held_lock_count() == 0` is asserted at
+    ///   runtime for `rvisor-kernel-table`'s levelled locks, and the caller must also hold
+    ///   no uncounted locks (such as `UnixTable` or `Vfs` mutexes).
+    /// - May be called with guest tasks stopped or running:
+    ///   - Under a stop-the-world pause, one call is a fixpoint: every unreachable group
+    ///     (including groups reachable only from another unreachable group) has its
+    ///     rights-bearing messages moved to the hitlist and all resulting releases and
+    ///     peer wakes finish before returning.
+    ///   - With guest tasks running, it never takes anything from a reachable socket, but
+    ///     is not a fixpoint: a group whose member holds an instant `epoll` readiness pin
+    ///     during Phase 1 is treated as a root for this pass and waits for a later pass
+    ///     when that pin drops (a member that gains an `epoll` pin between Phase 1 and
+    ///     Phase 4 still has its rights-bearing messages emptied and releases by ordinary
+    ///     counting when the pin drops).
     /// - Returns [`GcStats::default()`] without running if [`Self::register_with_vfs`]
     ///   has not been called or the `Vfs` has already been dropped.
     pub fn collect_unix_garbage(&self, thread: &RegisteredThread) -> GcStats {
@@ -838,14 +845,18 @@ impl NetSubsystem {
     }
 
     fn collect_unix_garbage_with_vfs(&self, vfs: &Vfs, thread: &RegisteredThread) -> GcStats {
+        assert!(
+            Arc::ptr_eq(thread.domain(), vfs.quiescence()),
+            "NetSubsystem::collect_unix_garbage thread must belong to the Vfs's QuiescenceDomain"
+        );
         assert_eq!(
             held_lock_count(),
             0,
-            "NetSubsystem::collect_unix_garbage must be called with zero kernel locks held (holding {})",
+            "NetSubsystem::collect_unix_garbage must be called with zero table-levelled locks held (holding {})",
             held_lock_count()
         );
         let mut deferred = DeferredActions::new();
-        let (stats, killed_file_descs) = self.unix.collect_garbage_vfs(
+        let stats = self.unix.collect_garbage_vfs(
             |idx, generation| {
                 let fh = Handle::<FileDescription>::from_raw_parts(idx, generation);
                 let pin = thread.pin();
@@ -853,33 +864,28 @@ impl NetSubsystem {
                     .pin_counts(&pin, fh)
                     .map(|p| (p.external_pins, p.inflight_count, p.dead))
             },
-            |idx, generation| {
-                let fh = Handle::<FileDescription>::from_raw_parts(idx, generation);
-                let pin = thread.pin();
-                vfs.file_table().try_gc_kill(&pin, fh)
-            },
             &mut deferred,
         );
 
-        // Execute final VFS teardown for every killed Unix-socket FileDescription
-        // (runs EpollRegistry/FileLocks FileReleaseHooks, cleans up waiters/WaitQueues,
-        // and frees the FileDescription slot) strictly outside all locks.
-        for (idx, generation) in killed_file_descs {
-            let fh = Handle::<FileDescription>::from_raw_parts(idx, generation);
-            vfs.file_table()
-                .finish_release(thread, vfs.mounts(), vfs.ops_registry(), fh);
-        }
-
-        // Deliver peer wakeups and decrement/release all non-killed queued FileDescriptions.
+        // Deliver peer wakeups and drop the hitlist's in-flight references outside all locks.
+        // Unreachable sockets reach zero references by ordinary counting and run `finish_release`.
         self.execute_deferred(deferred, Some(vfs), Some(thread));
 
         stats
     }
 
-    /// Cheap trigger filter deciding whether `file` becoming (or remaining) an unrooted
-    /// in-flight GC candidate could possibly have closed an unreachable cycle.
+    /// Cheap trigger filter for candidate description `file` of endpoint `E`.
     ///
-    /// Returns `true` if a full collection pass was executed.
+    /// No trigger is lost by skipping when `E`'s rescue stamp equals `(latest_id, current_gen)`:
+    /// - `E` was reachable at `(latest_id, current_gen)` and had `ext == 0` during that scan.
+    /// - Any edge added (`sendmsg`), popped (non-peek `recvmsg`), or dropped
+    ///   (`release_inflight_file_descs`) bumps `current_gen`, invalidating prior stamps.
+    /// - Otherwise `E` can become unreachable only when an external pin drops on some
+    ///   description `X` that had `ext > 0` during `latest_id`; `X` was not stamped in that
+    ///   pass, so `X`'s hook runs a new collection (bumping `latest_id`).
+    /// - If a collection ran while `epoll` held an instant pin on `E`, `E` was treated as a
+    ///   root (not stamped); when `epoll` unpins `E`, `latest_id` has advanced past `E`'s
+    ///   old stamp, so the collection runs.
     fn maybe_collect_for_candidate(
         &self,
         vfs: &Vfs,
@@ -909,7 +915,7 @@ impl NetSubsystem {
             decode_unix_endpoint(meta.backend_id)
         };
 
-        if !self.unix.has_outgoing_gc_edges(ep) {
+        if !self.unix.should_collect_candidate(ep) {
             return false;
         }
 
@@ -918,16 +924,28 @@ impl NetSubsystem {
     }
 
     /// Release in-flight `FileDescription` handles iteratively with O(1) stack depth and
-    /// strictly zero locks held.
+    /// zero table-levelled locks held.
+    ///
+    /// Keeps `DrainGuard` active across post-drain candidate triggers so any hitlist
+    /// produced by a triggered collection appends to the same thread-local queue instead
+    /// of recursing. Bounds GC passes per drain frame while always draining every queued
+    /// `FileDescription`.
     fn release_inflight_file_descs(
         &self,
         vfs: &Vfs,
         thread: &RegisteredThread,
         handles: impl IntoIterator<Item = Handle<FileDescription>>,
     ) {
+        let mut pushed_any = false;
         PENDING_DEFERRED_FDS.with(|q| {
-            q.borrow_mut().extend(handles);
+            let mut q = q.borrow_mut();
+            let before = q.len();
+            q.extend(handles);
+            pushed_any = q.len() > before;
         });
+        if pushed_any {
+            self.unix.bump_gc_graph_gen();
+        }
         let already_draining = DRAINING_DEFERRED_FDS.with(|c| {
             if c.get() {
                 true
@@ -939,39 +957,60 @@ impl NetSubsystem {
         if already_draining {
             return;
         }
-        let guard = DrainGuard;
-        let mut remaining_candidates: Vec<Handle<FileDescription>> = Vec::new();
+        const MAX_GC_PASSES_PER_DRAIN: usize = 64;
+        let _guard = DrainGuard;
+        let mut remaining_candidates: VecDeque<Handle<FileDescription>> = VecDeque::new();
+        let mut gc_passes = 0usize;
         loop {
-            let next = PENDING_DEFERRED_FDS.with(|q| q.borrow_mut().pop_front());
-            let Some(file_h) = next else {
-                break;
-            };
-            let action = {
-                let pin = thread.pin();
-                vfs.file_table().remove_inflight(&pin, file_h)
-            };
-            if action == FileDescDropAction::ReleaseNow {
-                vfs.file_table()
-                    .finish_release(thread, vfs.mounts(), vfs.ops_registry(), file_h);
-            } else {
-                // Dropping an in-flight edge (e.g. closing an open carrier socket or
-                // MSG_CTRUNC) can remove the last external path into an already-closed cycle
-                // without firing `unpin_external`. Record any description that remained
-                // `is_gc_candidate()` so the cheap trigger checks it once the drain finishes.
-                let is_cand = {
+            let mut drained_any = false;
+            while let Some(file_h) = PENDING_DEFERRED_FDS.with(|q| q.borrow_mut().pop_front()) {
+                drained_any = true;
+                let action = {
                     let pin = thread.pin();
-                    vfs.file_table()
-                        .pin_counts(&pin, file_h)
-                        .is_some_and(|p| p.is_gc_candidate())
+                    vfs.file_table().remove_inflight(&pin, file_h)
                 };
-                if is_cand {
-                    remaining_candidates.push(file_h);
+                if action == FileDescDropAction::ReleaseNow {
+                    vfs.file_table().finish_release(
+                        thread,
+                        vfs.mounts(),
+                        vfs.ops_registry(),
+                        file_h,
+                    );
+                } else {
+                    // Dropping an in-flight edge (e.g. closing an open carrier socket or
+                    // MSG_CTRUNC) can remove the last external path into an already-closed cycle
+                    // without firing `unpin_external`. Record any description that remained
+                    // `is_gc_candidate()` so the cheap trigger checks it once the drain finishes.
+                    let is_cand = {
+                        let pin = thread.pin();
+                        vfs.file_table()
+                            .pin_counts(&pin, file_h)
+                            .is_some_and(|p| p.is_gc_candidate())
+                    };
+                    if is_cand {
+                        remaining_candidates.push_back(file_h);
+                    }
                 }
             }
-        }
-        drop(guard);
-        for file_h in remaining_candidates {
-            if self.maybe_collect_for_candidate(vfs, thread, file_h) {
+            if drained_any {
+                // Bump again after `remove_inflight` completes so a collection that ran
+                // concurrently before the decrement cannot stamp with the final generation.
+                self.unix.bump_gc_graph_gen();
+            }
+            let mut ran_gc = false;
+            if gc_passes < MAX_GC_PASSES_PER_DRAIN {
+                while let Some(file_h) = remaining_candidates.pop_front() {
+                    if self.maybe_collect_for_candidate(vfs, thread, file_h) {
+                        gc_passes += 1;
+                        ran_gc = true;
+                        break;
+                    }
+                }
+            } else {
+                remaining_candidates.clear();
+            }
+            let has_more_pending = PENDING_DEFERRED_FDS.with(|q| !q.borrow().is_empty());
+            if !has_more_pending && !ran_gc {
                 break;
             }
         }
@@ -2953,7 +2992,8 @@ impl NetSubsystem {
         };
 
         let mut deferred = DeferredActions::new();
-        let out = self.unix.recvmsg(
+        let peek = flags.contains(MsgFlags::PEEK);
+        let out = self.unix.recvmsg_with_peek_pin(
             ep,
             buf,
             flags,
@@ -2961,9 +3001,13 @@ impl NetSubsystem {
                 max_rights: max_rights.min(SCM_MAX_FD),
             },
             &mut deferred,
+            |fd_h| {
+                let file_h = Handle::<FileDescription>::from_raw_parts(fd_h.index, fd_h.generation);
+                let pin = thread.pin();
+                vfs.file_table().try_pin_external(&pin, file_h)
+            },
         )?;
 
-        let peek = flags.contains(MsgFlags::PEEK);
         let cloexec = flags.contains(MsgFlags::CMSG_CLOEXEC);
         // Linux `af_unix.c` does not emit `MSG_EOR` in `msg_flags` to userspace.
         let mut out_flags = MsgFlags::from_bits(out.flags.bits() & !MsgFlags::EOR.bits());
@@ -2971,16 +3015,15 @@ impl NetSubsystem {
 
         for fd_h in out.rights {
             let file_h = Handle::<FileDescription>::from_raw_parts(fd_h.index, fd_h.generation);
-            let pinned_ok = if peek {
-                let pin = thread.pin();
-                vfs.file_table().try_pin_external(&pin, file_h)
-            } else {
-                let pin = thread.pin();
-                vfs.file_table().transfer_inflight_to_external(&pin, file_h)
-            };
-            if !pinned_ok {
-                out_flags |= MsgFlags::CTRUNC;
-                continue;
+            if !peek {
+                let pinned_ok = {
+                    let pin = thread.pin();
+                    vfs.file_table().transfer_inflight_to_external(&pin, file_h)
+                };
+                if !pinned_ok {
+                    out_flags |= MsgFlags::CTRUNC;
+                    continue;
+                }
             }
             match fd_table.alloc_fd(file_h, cloexec) {
                 Ok(new_fd) => installed_fds.push(new_fd as i32),

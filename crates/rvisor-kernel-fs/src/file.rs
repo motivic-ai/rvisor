@@ -308,7 +308,9 @@ impl FileDescriptionTable {
     // -----------------------------------------------------------------------
 
     /// Atomically take an external pin (FD table entry, `dup`, `fork`, or syscall/blocker
-    /// pin such as a task blocked in `recvmsg`). Fails (`false`) if dead or stale.
+    /// pin such as a task blocked in `recvmsg`). Succeeds even if `external_pins == 0`
+    /// (for callers that legitimately pin an in-flight description such as `MSG_PEEK`,
+    /// `epoll` readiness checks, or single-threaded restore). Fails (`false`) if dead or stale.
     #[inline]
     pub fn try_pin_external(&self, pin: &OnlinePin<'_>, file: Handle<FileDescription>) -> bool {
         let Some(hot) = self.hot.get(pin, &self.table, file) else {
@@ -320,6 +322,40 @@ impl FileDescriptionTable {
                 return false;
             }
             let ext = cur & EXT_PIN_MASK;
+            assert!(ext < EXT_PIN_MASK, "FileDescription external_pins overflow");
+            match hot.pin_word.compare_exchange_weak(
+                cur,
+                cur + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return true,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    /// Atomically take an external pin **only** when `external_pins > 0` and the
+    /// description is not dead (Linux `atomic_long_inc_not_zero` / `fget` semantics).
+    ///
+    /// Used by `FdTable` lookups (`get_and_pin`, `dup`, `fork`) so a lock-free slot
+    /// read can never resurrect a closed description that is only alive in flight
+    /// (`external_pins == 0`).
+    #[inline]
+    pub fn try_pin_external_nonzero(
+        &self,
+        pin: &OnlinePin<'_>,
+        file: Handle<FileDescription>,
+    ) -> bool {
+        let Some(hot) = self.hot.get(pin, &self.table, file) else {
+            return false;
+        };
+        let mut cur = hot.pin_word.load(Ordering::Acquire);
+        loop {
+            let ext = cur & EXT_PIN_MASK;
+            if (cur & FILE_DESC_DEAD_BIT) != 0 || ext == 0 {
+                return false;
+            }
             assert!(ext < EXT_PIN_MASK, "FileDescription external_pins overflow");
             match hot.pin_word.compare_exchange_weak(
                 cur,
