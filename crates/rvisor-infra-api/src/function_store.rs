@@ -15,13 +15,21 @@
 //! stored in this encoding; it is refreshed every few seconds by the autoscaler and is not
 //! needed after an API restart.
 //!
-//! ## Pending-Slot Recovery Bound
+//! ## Pending-Slot Recovery and Orphan Bounds
 //!
 //! Replica start intents (`pending_slots`) rely on `rvisor-infra-log`'s `RequestId` dedup
 //! table to recover a job id created before a crash or lost compare-and-set. The log retains
-//! each create request id until the create's deadline (`DEFAULT_DEADLINE_OFFSET_MS`). While
-//! any API process runs, the background poll (`FUNCTION_STORE_POLL_INTERVAL`) resolves
-//! pending slots and undelivered stops well within that window.
+//! each create request id until the create's deadline (`DEFAULT_DEADLINE_OFFSET_MS`). Past
+//! that deadline, if the log has forgotten (pruned) a request id, a retry creates a second job
+//! and the first keeps running untracked; if the log answers `RequestExpired`, the slot is
+//! dropped (which also leaves any still-running job for that slot untracked). While any API
+//! process runs, the background poll (`FUNCTION_STORE_POLL_INTERVAL`) resolves pending slots
+//! and undelivered stops well within that window.
+//!
+//! A process that creates a job for a pending slot and loses its compare-and-set stops that
+//! job if the re-read entry neither tracks it nor still lists the slot as pending; if that
+//! process dies between its create and that stop, having lost the race to a slot release,
+//! that job remains running untracked.
 //!
 //! ```text
 //! Offset / Field                  Type / Format
