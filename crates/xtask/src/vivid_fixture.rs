@@ -1873,7 +1873,8 @@ not_a_config_line
 
         let script = format_debugfs_commands(Path::new("build tree/work"), &[], 0);
         assert!(
-            script.ends_with("ea_set -f \"build tree/work/acl\" /acl-file system.posix_acl_access\n"),
+            script
+                .ends_with("ea_set -f \"build tree/work/acl\" /acl-file system.posix_acl_access\n"),
             "{script}"
         );
     }
