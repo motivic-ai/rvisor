@@ -532,6 +532,14 @@ fn vivid_aliases_and_ingress_refused_for_tenant_and_admin() {
                 "POST",
                 "/v1/ingress/routes",
                 format!(
+                    r#"{{"tenant_id":1,"hostname":"net.apps.rvisor.local","job_id":"{id}","network_id":7,"port":8080}}"#
+                ),
+                "ingress",
+            ),
+            (
+                "POST",
+                "/v1/ingress/routes",
+                format!(
                     r#"{{"tenant_id":1,"hostname":"pool.apps.rvisor.local","target":{{"kind":"replica_pool","service_id":"svc","replicas":[{{"job_id":"{id}","endpoint":"localhost"}}]}}}}"#
                 ),
                 "ingress",
