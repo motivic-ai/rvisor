@@ -1469,7 +1469,7 @@ impl RaftCore {
                 match_index: 0,
                 conflict_term: LeaderTerm(0),
                 conflict_index: 0,
-                read_ctx,
+                read_ctx: 0, // A later leadership can reuse the old request's context.
             };
             if !self.is_hard_state_durable() {
                 self.attach_deferred_rpc(self.current_term, leader_id, resp, effects);
@@ -3190,6 +3190,124 @@ mod tests {
         );
 
         (node1, node2, node3, elect_ms)
+    }
+
+    fn read_heartbeat_to_node1(leader: &mut RaftCore, req_id: u64, now: u64) -> RaftRpc {
+        let mut effects = Vec::new();
+        leader.read_index(req_id, now, &mut effects);
+        effects
+            .into_iter()
+            .find_map(|effect| match effect {
+                RaftEffect::SendRpc { to: 1, rpc } => Some(rpc),
+                _ => None,
+            })
+            .unwrap()
+    }
+
+    fn stale_rejection_and_read_round() -> (RaftCore, RaftCore, RaftRpc, RaftRpc, u64) {
+        let (mut follower, mut leader, mut other, start) =
+            elect_node2_with_node1_dropped(50, 200, 400, true);
+        let old_heartbeat = read_heartbeat_to_node1(&mut leader, 1, start);
+
+        let mut effects = Vec::new();
+        let timeout = start + leader.cfg.check_quorum_timeout_ms + 1;
+        leader.tick(timeout, &mut effects);
+        assert_eq!(leader.role(), Role::Follower);
+        effects.clear();
+        let election = leader.next_deadline_ms();
+        leader.tick(election, &mut effects);
+        let rpcs = drain_local_effects(&mut leader, effects, election);
+        pump_leader_and_node3(&mut leader, &mut other, rpcs, election, &mut Vec::new());
+        assert!(leader.is_leader());
+        assert_eq!(leader.current_term(), LeaderTerm(2));
+
+        // Node 1 learns term 2 from node 3 before it hears from node 2 again.
+        let mut effects = Vec::new();
+        follower.tick(election, &mut effects);
+        let (_, pre_vote) = drain_local_effects(&mut follower, effects, election)
+            .into_iter()
+            .find(|(to, _)| *to == 3)
+            .unwrap();
+        let mut effects = Vec::new();
+        other.handle_rpc(pre_vote, election, &mut effects);
+        let (_, denial) = drain_local_effects(&mut other, effects, election)
+            .pop()
+            .unwrap();
+        let mut effects = Vec::new();
+        follower.handle_rpc(denial, election, &mut effects);
+        drain_local_effects(&mut follower, effects, election);
+        assert_eq!(follower.current_term(), LeaderTerm(2));
+
+        let mut effects = Vec::new();
+        follower.handle_rpc(old_heartbeat.clone(), election, &mut effects);
+        let (_, rejection) = drain_local_effects(&mut follower, effects, election)
+            .pop()
+            .unwrap();
+        assert!(matches!(
+            rejection,
+            RaftRpc::AppendEntriesResp {
+                term: LeaderTerm(2),
+                success: false,
+                ..
+            }
+        ));
+
+        let now = leader.lease_until_ms().unwrap() + 1;
+        let heartbeat = read_heartbeat_to_node1(&mut leader, 2, now);
+        assert!(matches!((&old_heartbeat, &heartbeat), (
+            RaftRpc::AppendEntries { term: LeaderTerm(1), read_ctx: old, .. },
+            RaftRpc::AppendEntries { term: LeaderTerm(2), read_ctx: new, .. }
+        ) if old == new));
+        (leader, follower, rejection, heartbeat, now)
+    }
+
+    #[test]
+    fn stale_term_rejection_does_not_confirm_a_read_round() {
+        let (mut leader, mut follower, rejection, heartbeat, now) =
+            stale_rejection_and_read_round();
+        let mut effects = Vec::new();
+        leader.handle_rpc(rejection, now, &mut effects);
+        let completed = |effect: &RaftEffect| {
+            matches!(
+                effect,
+                RaftEffect::CompleteReadIndex {
+                    req_id: 2,
+                    result: Ok(_)
+                }
+            )
+        };
+        assert!(
+            !effects.iter().any(completed),
+            "old heartbeat completed the new ReadIndex"
+        );
+        assert!(
+            leader
+                .pending_reads
+                .iter()
+                .any(|read| read.req_id == 2 && !read.confirmed)
+        );
+
+        effects.clear();
+        follower.handle_rpc(heartbeat, now, &mut effects);
+        let (_, reply) = drain_local_effects(&mut follower, effects, now)
+            .pop()
+            .unwrap();
+        let mut effects = Vec::new();
+        leader.handle_rpc(reply, now, &mut effects);
+        assert!(effects.iter().any(completed));
+    }
+
+    #[test]
+    fn stale_term_rejection_does_not_extend_the_lease() {
+        let (mut leader, _, rejection, _, now) = stale_rejection_and_read_round();
+        let expired = leader.lease_until_ms();
+        assert!(expired.is_some_and(|until| until < now));
+        leader.handle_rpc(rejection, now, &mut Vec::new());
+        assert_eq!(
+            leader.lease_until_ms(),
+            expired,
+            "old heartbeat renewed the lease"
+        );
     }
 
     #[test]
