@@ -3221,7 +3221,7 @@ fn parse_ingress_lookup(
 }
 
 fn parse_location(job_id: JobId, body: &[u8]) -> Result<SandboxLocation, ApiClientError> {
-    let value = json::parse_bytes_with_large_numbers(body, true)?;
+    let value = json::parse_bytes(body)?;
     let obj = value.as_object().ok_or_else(|| {
         ApiClientError::InvalidResponse("location response must be an object".into())
     })?;
@@ -4064,7 +4064,6 @@ pub(crate) mod json {
         Uint(u64),
         Int(i64),
         Float(f64),
-        OutOfRange(String),
     }
 
     impl JsonNumber {
@@ -4072,7 +4071,7 @@ pub(crate) mod json {
             match *self {
                 Self::Uint(v) => Some(v),
                 Self::Int(v) => u64::try_from(v).ok(),
-                Self::Float(_) | Self::OutOfRange(_) => None,
+                Self::Float(_) => None,
             }
         }
     }
@@ -4131,19 +4130,10 @@ pub(crate) mod json {
     }
 
     pub(crate) fn parse_bytes(bytes: &[u8]) -> Result<JsonValue, ApiClientError> {
-        parse_bytes_with_large_numbers(bytes, false)
-    }
-
-    // A location response can carry fields with numeric ranges unknown to the edge.
-    pub(super) fn parse_bytes_with_large_numbers(
-        bytes: &[u8],
-        allow_large_numbers: bool,
-    ) -> Result<JsonValue, ApiClientError> {
         let text = std::str::from_utf8(bytes).map_err(|_| {
             ApiClientError::InvalidResponse("JSON payload is not valid UTF-8".into())
         })?;
         let mut parser = Parser {
-            allow_large_numbers,
             bytes: text.as_bytes(),
             pos: 0,
         };
@@ -4160,7 +4150,6 @@ pub(crate) mod json {
     }
 
     struct Parser<'a> {
-        allow_large_numbers: bool,
         bytes: &'a [u8],
         pos: usize,
     }
@@ -4421,20 +4410,18 @@ pub(crate) mod json {
 
             let raw = std::str::from_utf8(&self.bytes[start..self.pos])
                 .map_err(|_| self.err("invalid UTF-8 in number"))?;
-            let number = if is_float {
-                raw.parse::<f64>()
-                    .ok()
-                    .filter(|n| n.is_finite())
-                    .map(JsonNumber::Float)
+            if is_float {
+                let f: f64 = raw.parse().map_err(|_| self.err("invalid float"))?;
+                if !f.is_finite() {
+                    return Err(self.err("non-finite JSON float"));
+                }
+                Ok(JsonNumber::Float(f))
             } else if negative {
-                raw.parse().ok().map(JsonNumber::Int)
+                let i: i64 = raw.parse().map_err(|_| self.err("i64 overflow"))?;
+                Ok(JsonNumber::Int(i))
             } else {
-                raw.parse().ok().map(JsonNumber::Uint)
-            };
-            match number {
-                Some(n) => Ok(n),
-                None if self.allow_large_numbers => Ok(JsonNumber::OutOfRange(raw.to_owned())),
-                None => Err(self.err("JSON number out of range")),
+                let u: u64 = raw.parse().map_err(|_| self.err("u64 overflow"))?;
+                Ok(JsonNumber::Uint(u))
             }
         }
     }
@@ -4450,7 +4437,6 @@ pub(crate) mod json {
             JsonValue::Number(JsonNumber::Int(i)) => {
                 let _ = write!(out, "{i}");
             }
-            JsonValue::Number(JsonNumber::OutOfRange(raw)) => out.push_str(raw),
             JsonValue::Number(JsonNumber::Float(f)) => {
                 let _ = write!(out, "{f}");
             }
@@ -4590,7 +4576,7 @@ mod tests {
         let id = JobId::new(3, 4);
         let base = location_body("", None);
         let loc = parse_location(id, base.as_bytes()).unwrap();
-        let extra = r#""job_id":[],"mesh_ids":{"x":[1,2,3,4,5]},"tenant_id":99999999999999999999,"environment_id":null,"extra":[1e999]"#;
+        let extra = r#""job_id":[],"mesh_ids":{"x":[1,2,3,4,5]},"tenant_id":"100","environment_id":null,"extra":[1.5]"#;
         let body = format!("{},{extra}}}", base.trim_end_matches('}'));
         assert_eq!(parse_location(id, body.as_bytes()).unwrap(), loc);
         assert_eq!(loc.job_id, id);
