@@ -4,10 +4,12 @@
 use std::fs::File;
 use std::io::Read;
 use std::net::SocketAddr;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::sync::Arc;
 
 use ring::rand::{SecureRandom, SystemRandom};
+use rustix::fs::OFlags;
 
 use crate::address::{AddressConfig, parse_ipv6_prefix48};
 use crate::crypto::derive_subkey;
@@ -25,8 +27,8 @@ Options:
   --worker-id <u64>           Worker ID (default: 1)
   --region-id <u16>           Region ID (default: 1)
   --listen <ip:port>          UDP tunnel bind address (default: 127.0.0.1:0)
-  --private-prefix <ipv6/48>  Private sandbox /48 IPv6 prefix (default: fd00:0:1::/48)
-  --control-prefix <ipv6/48>  Control-endpoint /48 IPv6 prefix (default: fd00:0:2::/48)
+  --private-prefix <ipv6/48>  Private sandbox /48 IPv6 prefix (default: fd00:7276::/48)
+  --control-prefix <ipv6/48>  Control-endpoint /48 IPv6 prefix (default: fd00:7276:1::/48)
   --tunnel-key-file <path>    64 hex digits, required to start without --self-check
   --self-check                Bind, validate config, print bound address, and exit 0
   -V, --version               Print version and exit
@@ -55,11 +57,18 @@ fn parse_tunnel_key(raw: &[u8]) -> Result<[u8; 32], &'static str> {
 }
 
 fn read_tunnel_key_file(path: &Path) -> Result<[u8; 32], String> {
+    let read_error = |e: std::io::Error| format!("cannot read --tunnel-key-file: {e}");
+    let file = File::options()
+        .read(true)
+        .custom_flags(OFlags::NONBLOCK.bits() as i32)
+        .open(path)
+        .map_err(read_error)?;
+    if !file.metadata().map_err(read_error)?.is_file() {
+        return Err("--tunnel-key-file must be a regular file".into());
+    }
     // One byte past the longest valid file suffices to reject oversized input.
     let mut raw = Vec::with_capacity(66);
-    File::open(path)
-        .and_then(|file| file.take(66).read_to_end(&mut raw))
-        .map_err(|e| format!("cannot read --tunnel-key-file: {e}"))?;
+    file.take(66).read_to_end(&mut raw).map_err(read_error)?;
     Ok(parse_tunnel_key(&raw)?)
 }
 
@@ -216,6 +225,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn usage_shows_default_address_prefixes() {
+        let defaults = AddressConfig::default();
+        for (flag, prefix) in [
+            ("--private-prefix", defaults.private_prefix),
+            ("--control-prefix", defaults.control_prefix),
+        ] {
+            let mut octets = [0; 16];
+            octets[..6].copy_from_slice(&prefix);
+            let address = std::net::Ipv6Addr::from(octets);
+            let line = USAGE
+                .lines()
+                .find(|s| s.trim_start().starts_with(flag))
+                .unwrap();
+            assert!(
+                line.ends_with(&format!("(default: {address}/48)")),
+                "{line}"
+            );
+        }
+    }
+
+    #[test]
     fn tunnel_key_accepts_hex_with_or_without_one_newline() {
         for pair in ["ab", "AB", "aB"] {
             let hex = pair.repeat(32);
@@ -247,10 +277,7 @@ mod tests {
             (format!("{}g", &hex[..63]), non_hex),
             ("0".repeat(64), all_zero),
         ] {
-            let err = parse_tunnel_key(raw.as_bytes()).unwrap_err();
-            assert_eq!(err, expected);
-            assert!(err.contains("--tunnel-key-file"));
-            assert!(raw.is_empty() || !err.contains(&raw));
+            assert_eq!(parse_tunnel_key(raw.as_bytes()), Err(expected));
         }
         let mut invalid_bytes = hex.into_bytes();
         invalid_bytes[1] = 0xff;
@@ -260,21 +287,28 @@ mod tests {
     #[test]
     fn unreadable_tunnel_key_names_the_flag() {
         let dir = temp_dir::TempDirGuard::new("unreadable");
-        let err = read_tunnel_key_file(&dir.0.join("missing")).unwrap_err();
-        assert!(err.starts_with("cannot read --tunnel-key-file: "));
+        let path = dir.0.join("missing");
+        let os_error = File::open(&path).unwrap_err();
+        let err = read_tunnel_key_file(&path).unwrap_err();
+        assert_eq!(err, format!("cannot read --tunnel-key-file: {os_error}"));
     }
 
     #[test]
     fn switch_config_uses_tunnel_key_and_derived_policy_key() {
         let dir = temp_dir::TempDirGuard::new("config");
         let path = dir.0.join("key");
-        std::fs::write(&path, "1e".repeat(32)).unwrap();
+        let key = std::array::from_fn(|i| i as u8);
+        std::fs::write(
+            &path,
+            "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+        )
+        .unwrap();
         let cfg = build_switch_config(9, 2, AddressConfig::default(), Some(&path), false).unwrap();
-        assert_eq!(cfg.tunnel_crypto.intra_region_key, Some([0x1e; 32]));
-        assert_eq!(cfg.tunnel_crypto.inter_region_key, [0x1e; 32]);
+        assert_eq!(cfg.tunnel_crypto.intra_region_key, Some(key));
+        assert_eq!(cfg.tunnel_crypto.inter_region_key, key);
         assert_eq!(
             cfg.policy_token_key,
-            derive_subkey(&[0x1e; 32], b"rvisor-worker switch policy tokens")
+            derive_subkey(&key, b"rvisor-worker switch policy tokens")
         );
     }
 }

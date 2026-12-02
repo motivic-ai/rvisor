@@ -2061,7 +2061,6 @@ impl SwitchChild {
         Self(
             Command::new(env!("CARGO_BIN_EXE_rvisor-worker-switch"))
                 .current_dir(&dir.0)
-                .args(["--listen", "127.0.0.1:0"])
                 .args(args)
                 .stdout(fs::File::create(dir.0.join("stdout")).unwrap())
                 .stderr(fs::File::create(dir.0.join("stderr")).unwrap())
@@ -2070,13 +2069,16 @@ impl SwitchChild {
         )
     }
 
-    fn wait_for_exit(&mut self) -> ExitStatus {
-        let deadline = Instant::now() + Duration::from_secs(10);
+    fn wait_for_exit(&mut self, timeout: Duration) -> ExitStatus {
+        let deadline = Instant::now() + timeout;
         loop {
             if let Some(status) = self.0.try_wait().unwrap() {
                 return status;
             }
-            assert!(Instant::now() < deadline, "switch did not exit");
+            assert!(
+                Instant::now() < deadline,
+                "switch did not exit within {timeout:?}"
+            );
             std::thread::sleep(Duration::from_millis(10));
         }
     }
@@ -2104,43 +2106,76 @@ fn assert_ready(stdout: &str) {
 fn switch_cli_self_check_binds_without_a_key() {
     let dir = TempDirGuard::new("self-check");
     let mut child = SwitchChild::start(&dir, &["--self-check"]);
-    assert!(child.wait_for_exit().success());
+    assert!(child.wait_for_exit(Duration::from_secs(10)).success());
     assert_ready(&fs::read_to_string(dir.0.join("stdout")).unwrap());
+}
+
+fn assert_key_refusal(dir: &TempDirGuard, args: &[&str], reason: &str) {
+    let mut child = SwitchChild::start(dir, args);
+    assert!(!child.wait_for_exit(Duration::from_secs(2)).success());
+    assert!(fs::read(dir.0.join("stdout")).unwrap().is_empty());
+    assert_eq!(
+        fs::read_to_string(dir.0.join("stderr")).unwrap(),
+        format!("rvisor-worker-switch error: {reason}\n")
+    );
 }
 
 #[test]
 fn switch_cli_requires_a_key_before_serving() {
     let dir = TempDirGuard::new("no-key");
-    let mut child = SwitchChild::start(&dir, &[]);
-    assert!(!child.wait_for_exit().success());
-    let stderr = fs::read_to_string(dir.0.join("stderr")).unwrap();
-    assert!(stderr.contains("--tunnel-key-file is required"));
-    assert!(!stderr.contains("ready"));
-    assert!(fs::read(dir.0.join("stdout")).unwrap().is_empty());
+    let occupied = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let listen = occupied.local_addr().unwrap().to_string();
+    assert_key_refusal(
+        &dir,
+        &["--listen", &listen],
+        "--tunnel-key-file is required to start the switch",
+    );
 }
 
 #[test]
 fn switch_cli_refuses_unreadable_and_malformed_key_files() {
     let dir = TempDirGuard::new("bad-key");
-    let malformed = "4g".repeat(32);
-    for contents in [None, Some(&malformed)] {
-        if let Some(contents) = contents {
-            fs::write(dir.0.join("key"), contents).unwrap();
-        }
-        let mut child = SwitchChild::start(&dir, &["--tunnel-key-file", "key"]);
-        assert!(!child.wait_for_exit().success());
-        let stderr = fs::read_to_string(dir.0.join("stderr")).unwrap();
-        assert!(stderr.contains("--tunnel-key-file"));
-        assert!(!stderr.contains(&malformed));
-        assert!(!stderr.contains("ready"));
-        assert!(fs::read(dir.0.join("stdout")).unwrap().is_empty());
+    let path = dir.0.join("key");
+    let os_error = fs::File::open(&path).unwrap_err();
+    assert_key_refusal(
+        &dir,
+        &["--tunnel-key-file", "key"],
+        &format!("cannot read --tunnel-key-file: {os_error}"),
+    );
+
+    let occupied = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let listen = occupied.local_addr().unwrap().to_string();
+    fs::write(path, "4g".repeat(32)).unwrap();
+    assert_key_refusal(
+        &dir,
+        &["--listen", &listen, "--tunnel-key-file", "key"],
+        "--tunnel-key-file contains a non-hex character",
+    );
+}
+
+#[test]
+fn switch_cli_refuses_fifo_and_directory_key_paths() {
+    let dir = TempDirGuard::new("non-regular");
+    assert!(
+        Command::new("mkfifo")
+            .arg(dir.0.join("fifo"))
+            .status()
+            .unwrap()
+            .success()
+    );
+    for path in ["fifo", "."] {
+        assert_key_refusal(
+            &dir,
+            &["--tunnel-key-file", path],
+            "--tunnel-key-file must be a regular file",
+        );
     }
 }
 
 #[test]
 fn switch_cli_serves_with_a_key_file() {
     let dir = TempDirGuard::new("with-key");
-    let key = "b7".repeat(32);
+    let key = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
     fs::write(dir.0.join("key"), format!("{key}\n")).unwrap();
     let mut child = SwitchChild::start(&dir, &["--tunnel-key-file", "key"]);
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -2149,11 +2184,7 @@ fn switch_cli_serves_with_a_key_file() {
         assert!(child.0.try_wait().unwrap().is_none(), "switch exited");
         if stdout.ends_with('\n') {
             assert_ready(&stdout);
-            assert!(
-                !fs::read_to_string(dir.0.join("stderr"))
-                    .unwrap()
-                    .contains(&key)
-            );
+            assert!(fs::read(dir.0.join("stderr")).unwrap().is_empty());
             break;
         }
         assert!(Instant::now() < deadline, "no ready line");
