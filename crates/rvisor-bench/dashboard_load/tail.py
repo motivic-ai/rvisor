@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import dataclass
+import errno
 import http.client
 import json
 import math
@@ -69,8 +70,8 @@ def resolve_api_url(url: str | None = None, env: Mapping[str, str] | None = None
                 break
     if not raw:
         raise ValueError("rvisor API URL is not configured; set RVISOR_API_URL or pass --url")
-    if any(ch in raw for ch in ("\r", "\n", "\x00")):
-        raise ValueError("API URL contains illegal control characters")
+    if any(ord(ch) <= 0x20 or ord(ch) == 0x7F for ch in raw):
+        raise ValueError("API URL must not contain spaces or control characters")
     # No message here repeats the URL or the parser's own text: either can hold a credential.
     try:
         parsed = urllib.parse.urlsplit(raw)
@@ -182,10 +183,7 @@ def format_http_error(
     return kind, text
 
 
-def format_transport_error(
-    exc: BaseException,
-    secret: str | None = None,
-) -> tuple[str, str]:
+def format_transport_error(exc: BaseException) -> tuple[str, str]:
     if isinstance(exc, (TimeoutError, socket.timeout)):
         kind = "timeout"
     elif isinstance(exc, ConnectionRefusedError):
@@ -210,9 +208,14 @@ def format_transport_error(
     else:
         kind = "transport_error"
 
-    msg = _filter_message(str(exc), secret=secret)
-    text = f"{type(exc).__name__}: {msg}" if msg else type(exc).__name__
-    return kind, text
+    # The exception's own text can quote the host or the path, so none of it is kept.
+    detail = ""
+    if isinstance(exc, ssl.SSLError):
+        detail = getattr(exc, "reason", None) or ""
+    elif isinstance(exc, OSError) and exc.errno is not None:
+        detail = errno.errorcode.get(exc.errno, str(exc.errno))
+    name = type(exc).__name__
+    return kind, f"{name}: {detail}" if re.fullmatch(r"[A-Za-z0-9_]+", detail) else name
 
 
 def _parse_u64_header(raw: str | None) -> int | None:
@@ -310,9 +313,9 @@ class _OutputConnection:
         wall_clock_ms: Callable[[], int],
     ) -> OutputReadResult:
         full_path = f"{self._base_path}{path}"
-        conn = self._ensure_conn()
         send_s = clock()
         try:
+            conn = self._ensure_conn()
             conn.request("GET", full_path, headers=self._headers)
             resp = conn.getresponse()
             body = resp.read()
@@ -327,7 +330,7 @@ class _OutputConnection:
             self.close()
             done_s = clock()
             received_unix_ms = wall_clock_ms()
-            kind, text = format_transport_error(exc, secret=self._secret)
+            kind, text = format_transport_error(exc)
             return OutputReadResult(
                 status=0,
                 reason="",

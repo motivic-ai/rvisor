@@ -143,7 +143,7 @@ Each poll emits one `type: "read"` record:
 - `offset_next`: integer from `X-Rvisor-Output-Next` (`null` on error or invalid header)
 - `status`: HTTP status code (`0` on transport error)
 - `error_kind`: `null` on HTTP 200; otherwise a low-cardinality kind (`http_<status>`, `connection_closed`, `timeout`, `connection_refused`, `http_error`, `os_error`, `transport_error`)
-- `error`: `null` on HTTP 200; otherwise formatted error text with status, shape-checked error code when present, and filtered message (control characters stripped, API key redacted)
+- `error`: `null` on HTTP 200. For an HTTP error: the status, the shape-checked error code when present, and the server's message filtered (control characters stripped, API key redacted). For a transport error: the exception's class name and, where there is one, the `errno` symbol or the TLS library's reason code (`ConnectionRefusedError: ECONNREFUSED`, `SSLCertVerificationError: CERTIFICATE_VERIFY_FAILED`); none of the exception's own text is kept, since it can quote the host or the path
 
 At the end of the run, `tail.py` emits one `type: "complete"` record:
 
