@@ -445,6 +445,12 @@ where
                 .into(),
         );
     }
+    if data_worker_socket.is_some() && job_id.is_none() && (image.is_some() || run_elf.is_some()) {
+        return Err(
+            "`--data-worker-socket` requires `--job-id <shard>:<sequence>` (with `--image`, together with `--pager-socket`)"
+                .into(),
+        );
+    }
     if export_blob_dir.is_some() && export_root.is_none() && job_dir.is_none() {
         return Err(
             "`--export-blob-dir <dir>` requires `--export-root <file>` or `--job-dir <dir>`".into(),
@@ -881,6 +887,7 @@ pub fn usage_text() -> &'static str {
      --volume <volume-id>,<guest-path>[,ro] mounts a shared volume over --pager-socket (repeatable;\n\
      <guest-path> must be absolute, normalized, not /, and not under /proc, /sys, /dev, /run/rvisor)\n\
      --volume-epoch <n> sets the placement epoch for shared volumes in --image mode (default: 1)\n\
+     --data-worker-socket in direct mode (--run, --image) requires --job-id: the relay refuses job 0:0\n\
      --tty makes the guest console a terminal on the warden's stdin/stdout; its size is\n\
      --tty-size (default 24x80), or the host terminal's when stdin is one\n\
      --nic-socket: with --control-socket the warden listens on it and the worker sends the NIC;\n\
@@ -1538,10 +1545,60 @@ mod tests {
     }
 
     #[test]
+    fn data_worker_socket_requires_a_job_id_in_direct_modes() {
+        let hex = format!("01{}", "ab".repeat(32));
+        for args in [
+            vec!["--run", "/bin/guest", "--data-worker-socket=/tmp/wd.sock"],
+            vec![
+                "--image",
+                hex.as_str(),
+                "--blob-dir=/b",
+                "--data-worker-socket=/tmp/wd.sock",
+            ],
+            vec![
+                "--image",
+                hex.as_str(),
+                "--pager-socket=/p.sock",
+                "--data-worker-socket=/tmp/wd.sock",
+            ],
+        ] {
+            let err = parse_args(args.clone()).unwrap_err();
+            assert!(
+                err.contains("`--data-worker-socket` requires `--job-id"),
+                "{args:?}: {err}"
+            );
+        }
+
+        let WardenCommand::DirectImage(img) = parse_args([
+            "--image",
+            &hex,
+            "--pager-socket=/p.sock",
+            "--job-id=3:42",
+            "--data-worker-socket=/tmp/wd.sock",
+        ])
+        .unwrap() else {
+            panic!("expected DirectImage");
+        };
+        assert_eq!(
+            img.blobs,
+            BlobSource::Pager {
+                socket: PathBuf::from("/p.sock"),
+                job_id: JobId::new(3, 42),
+            }
+        );
+        assert_eq!(img.data_worker_socket, Some(PathBuf::from("/tmp/wd.sock")));
+
+        // `--data-socket` reaches the data service as the guest's own client and needs no job id.
+        assert!(parse_args(["--run", "/bin/guest", "--data-socket=/tmp/d.sock"]).is_ok());
+    }
+
+    #[test]
     fn parses_and_validates_data_worker_socket_and_namespace() {
         let cmd = parse_args([
             "--run",
             "/bin/guest",
+            "--job-id",
+            "3:42",
             "--data-worker-socket",
             "/tmp/worker-data.sock",
             "--data-namespace",
@@ -1551,6 +1608,7 @@ mod tests {
         let WardenCommand::DirectRun(args) = cmd else {
             panic!("expected DirectRun");
         };
+        assert_eq!(args.net.job_id, Some(JobId::new(3, 42)));
         assert_eq!(args.data_socket, None);
         assert_eq!(
             args.data_worker_socket,
