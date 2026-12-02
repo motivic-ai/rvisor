@@ -1087,6 +1087,129 @@ p99 latency per commit, µs:
 - A cluster: this is one WAL in one process. The end-to-end comparison issue 1957 names (`rvisor-infra-data`'s `shared_object` bench) is not on `main` at this commit.
 - Power loss. The recovery rule is tested by constructing every state an interrupted write can leave (`raft::wal::tests`), not by cutting power.
 
+### Run 3: With the 24-Byte Record Prefix
+
+After Runs 1 and 2 the record prefix grew from 20 to 24 bytes (a checksum of the prefix itself, which recovery needs; see `raft/wal.rs`), so every record is four bytes longer and the writer computes one more CRC-32 over 20 bytes per record. The same command was run again at the commit that makes that change, to see whether what was decided still holds.
+
+- **Commit:** `636356eb6274f9fcbb58e05dab4cce739c0464d0` (`636356eb`, branch `control/wal-extents`).
+- **Shapes:** one 200-byte entry per commit is 246 bytes on disk, sixteen are 3,936 bytes. The sixteen-entry shape writes 11.4 MiB, so the 1 MiB candidates still grow eleven times inside the loop, the 8 MiB candidates once and the 64 MiB candidates never (computed, not counted).
+- **Everything else as above:** the same machine, toolchain, build profile, filesystem and volume. Exit 0; 1-minute load average 4.65 before and 11.06 after. Other builds ran on the host during it.
+
+Median of 5 rounds (min–max), µs per commit:
+
+| growth | 1 entry, mean | 1 entry, p99 | 16 entries, mean | 16 entries, p99 |
+|---|---:|---:|---:|---:|
+| per-append | 3,108.3 (2,909.6–3,379.1) | 5,364.1 (4,944.7–5,937.2) | 3,325.6 (3,131.6–3,496.2) | 5,663.0 (4,357.6–6,378.2) |
+| set_len 1 MiB | 1,045.3 (1,035.5–1,150.3) | 3,490.3 (3,312.5–4,804.4) | 3,219.6 (3,162.8–3,372.6) | 5,733.4 (5,240.6–6,587.7) |
+| set_len 8 MiB | 1,066.5 (1,048.0–1,181.8) | 3,732.5 (3,385.5–4,776.6) | 3,290.5 (3,172.3–3,524.4) | 5,684.9 (5,109.0–5,782.7) |
+| set_len 64 MiB | 1,055.2 (1,029.7–1,120.9) | 3,676.3 (3,379.7–4,021.5) | 3,077.5 (2,922.6–3,490.1) | 5,314.9 (4,988.1–6,570.6) |
+| zero-fill 1 MiB | 887.5 (885.9–940.2) | 1,028.7 (963.5–2,652.7) | 1,013.3 (970.7–1,029.9) | 2,377.8 (1,225.2–2,718.1) |
+| zero-fill 8 MiB | 887.6 (882.6–949.3) | 984.5 (963.6–2,392.5) | 1,005.9 (960.9–1,022.1) | 2,195.0 (1,715.3–2,711.2) |
+| zero-fill 64 MiB | 886.7 (879.9–936.8) | 1,037.0 (1,024.2–2,324.9) | 982.7 (906.1–1,007.1) | 2,212.6 (1,057.6–2,764.9) |
+
+- **What was decided still holds.** Every round of every zero-fill candidate is faster than every round of `per-append` in both shapes: the slowest zero-fill round has a mean of 1,029.9 µs, the fastest `per-append` round 2,909.6 µs. `set_len` again matches zero-fill only at the median of one-entry commits and is not distinguishable from `per-append` for sixteen.
+- **The extent size is still not decided:** the three zero-fill sizes overlap in both shapes.
+- **Not measured: what the four bytes and the second checksum cost.** The 20-byte prefix is not in this binary, and Runs 1 and 2 are from another hour under another load, so the difference between their numbers and these says nothing about it.
+
+### Raw Output, Run 3 (at `636356eb`; the benchmark's own output, cargo's build lines omitted)
+
+```text
+wal_growth: 3000 timed appends after 50, 5 rounds, fdatasync
+filesystem: ext4 (/dev/root on /)
+
+shape 1 x 200 B per commit; per round: mean / p50 / p99 us, commits/s
+  round 0 per-append           3379.1    3215.9    5937.2       296
+  round 0 set_len 1 MiB        1059.9     901.8    3312.5       944
+  round 0 set_len 8 MiB        1048.0     890.4    3445.9       954
+  round 0 set_len 64 MiB       1048.9     887.1    3676.3       953
+  round 0 zero-fill 1 MiB       887.5     883.8     963.5      1127
+  round 0 zero-fill 8 MiB       882.6     879.1     963.6      1133
+  round 0 zero-fill 64 MiB      879.9     874.3    1037.0      1136
+  round 1 set_len 1 MiB        1035.5     885.8    3491.3       966
+  round 1 set_len 8 MiB        1066.5     908.5    3385.5       938
+  round 1 set_len 64 MiB       1055.2     907.2    3379.7       948
+  round 1 zero-fill 1 MiB       926.8     900.2    1881.9      1079
+  round 1 zero-fill 8 MiB       949.3     902.9    2392.5      1053
+  round 1 zero-fill 64 MiB      936.8     891.7    2324.9      1067
+  round 1 per-append           3108.6    2874.8    5364.1       322
+  round 2 set_len 8 MiB        1132.7     909.9    3928.9       883
+  round 2 set_len 64 MiB       1120.9     910.6    3749.2       892
+  round 2 zero-fill 1 MiB       940.2     898.7    2652.7      1064
+  round 2 zero-fill 8 MiB       887.6     881.6     984.5      1127
+  round 2 zero-fill 64 MiB      884.8     881.7    1024.5      1130
+  round 2 per-append           2962.3    2881.1    4944.7       338
+  round 2 set_len 1 MiB        1044.5     893.6    3490.3       957
+  round 3 set_len 64 MiB       1029.7     883.9    3524.2       971
+  round 3 zero-fill 1 MiB       887.1     880.6    1028.7      1127
+  round 3 zero-fill 8 MiB       884.6     879.7     967.8      1130
+  round 3 zero-fill 64 MiB      886.7     879.9    1024.2      1128
+  round 3 per-append           2909.6    2764.3    5011.7       344
+  round 3 set_len 1 MiB        1045.3     892.6    3444.8       957
+  round 3 set_len 8 MiB        1056.5     891.0    3732.5       947
+  round 4 zero-fill 1 MiB       885.9     880.7     976.3      1129
+  round 4 zero-fill 8 MiB       899.2     883.5    1519.1      1112
+  round 4 zero-fill 64 MiB      936.6     890.9    2143.7      1068
+  round 4 per-append           3108.3    2825.4    5579.4       322
+  round 4 set_len 1 MiB        1150.3     904.2    4804.4       869
+  round 4 set_len 8 MiB        1181.8     917.3    4776.6       846
+  round 4 set_len 64 MiB       1114.2     907.3    4021.5       898
+summary 1 x 200 B: median of rounds (min-max)
+  growth                               mean us                     p50 us                     p99 us                  commits/s
+  per-append            3108.3 (2909.6-3379.1)     2874.8 (2764.3-3215.9)     5364.1 (4944.7-5937.2)        321.7 (295.9-343.7)
+  set_len 1 MiB         1045.3 (1035.5-1150.3)        893.6 (885.8-904.2)     3490.3 (3312.5-4804.4)        956.7 (869.4-965.7)
+  set_len 8 MiB         1066.5 (1048.0-1181.8)        908.5 (890.4-917.3)     3732.5 (3385.5-4776.6)        937.7 (846.2-954.2)
+  set_len 64 MiB        1055.2 (1029.7-1120.9)        907.2 (883.9-910.6)     3676.3 (3379.7-4021.5)        947.7 (892.1-971.2)
+  zero-fill 1 MiB          887.5 (885.9-940.2)        883.8 (880.6-900.2)      1028.7 (963.5-2652.7)     1126.7 (1063.6-1128.8)
+  zero-fill 8 MiB          887.6 (882.6-949.3)        881.6 (879.1-902.9)       984.5 (963.6-2392.5)     1126.6 (1053.4-1133.0)
+  zero-fill 64 MiB         886.7 (879.9-936.8)        881.7 (874.3-891.7)     1037.0 (1024.2-2324.9)     1127.8 (1067.5-1136.5)
+
+shape 16 x 200 B per commit; per round: mean / p50 / p99 us, commits/s
+  round 0 per-append           3325.6    3202.9    4918.5       301
+  round 0 set_len 1 MiB        3177.1    3171.5    6587.7       315
+  round 0 set_len 8 MiB        3298.9    3163.5    5655.2       303
+  round 0 set_len 64 MiB       2922.6    3043.1    5168.6       342
+  round 0 zero-fill 1 MiB      1029.9     946.1    2694.5       971
+  round 0 zero-fill 8 MiB      1022.1     948.8    2711.2       978
+  round 0 zero-fill 64 MiB     1007.1     937.2    2764.9       993
+  round 1 set_len 1 MiB        3372.6    3195.6    6050.7       297
+  round 1 set_len 8 MiB        3524.4    3500.1    5684.9       284
+  round 1 set_len 64 MiB       3343.6    3171.6    5629.7       299
+  round 1 zero-fill 1 MiB      1013.3     948.8    2377.8       987
+  round 1 zero-fill 8 MiB      1015.6     956.2    2445.2       985
+  round 1 zero-fill 64 MiB      982.8     940.5    2207.2      1018
+  round 1 per-append           3496.2    3213.5    6378.2       286
+  round 2 set_len 8 MiB        3255.6    3061.0    5782.7       307
+  round 2 set_len 64 MiB       3045.4    3011.8    5314.9       328
+  round 2 zero-fill 1 MiB       974.1     940.0    1258.5      1027
+  round 2 zero-fill 8 MiB       960.9     933.5    1715.3      1041
+  round 2 zero-fill 64 MiB      906.1     915.5    1057.6      1104
+  round 2 per-append           3131.6    3045.0    4357.6       319
+  round 2 set_len 1 MiB        3219.6    3094.2    5381.6       311
+  round 3 set_len 64 MiB       3490.1    3274.9    6570.6       287
+  round 3 zero-fill 1 MiB      1028.5     947.9    2718.1       972
+  round 3 zero-fill 8 MiB      1005.9     949.5    2169.9       994
+  round 3 zero-fill 64 MiB      982.7     937.1    2212.6      1018
+  round 3 per-append           3292.8    3132.8    5663.0       304
+  round 3 set_len 1 MiB        3162.8    3121.7    5240.6       316
+  round 3 set_len 8 MiB        3172.3    3140.0    5109.0       315
+  round 4 zero-fill 1 MiB       970.7     937.5    1225.2      1030
+  round 4 zero-fill 8 MiB       990.9     948.7    2195.0      1009
+  round 4 zero-fill 64 MiB      981.1     935.6    2288.6      1019
+  round 4 per-append           3443.0    3192.8    5978.8       290
+  round 4 set_len 1 MiB        3315.4    3157.6    5733.4       302
+  round 4 set_len 8 MiB        3290.5    3150.1    5737.9       304
+  round 4 set_len 64 MiB       3077.5    3055.6    4988.1       325
+summary 16 x 200 B: median of rounds (min-max)
+  growth                               mean us                     p50 us                     p99 us                  commits/s
+  per-append            3325.6 (3131.6-3496.2)     3192.8 (3045.0-3213.5)     5663.0 (4357.6-6378.2)        300.7 (286.0-319.3)
+  set_len 1 MiB         3219.6 (3162.8-3372.6)     3157.6 (3094.2-3195.6)     5733.4 (5240.6-6587.7)        310.6 (296.5-316.2)
+  set_len 8 MiB         3290.5 (3172.3-3524.4)     3150.1 (3061.0-3500.1)     5684.9 (5109.0-5782.7)        303.9 (283.7-315.2)
+  set_len 64 MiB        3077.5 (2922.6-3490.1)     3055.6 (3011.8-3274.9)     5314.9 (4988.1-6570.6)        324.9 (286.5-342.2)
+  zero-fill 1 MiB        1013.3 (970.7-1029.9)        946.1 (937.5-948.8)     2377.8 (1225.2-2718.1)       986.9 (971.0-1030.2)
+  zero-fill 8 MiB        1005.9 (960.9-1022.1)        948.8 (933.5-956.2)     2195.0 (1715.3-2711.2)       994.2 (978.4-1040.7)
+  zero-fill 64 MiB        982.7 (906.1-1007.1)        937.1 (915.5-940.5)     2212.6 (1057.6-2764.9)      1017.6 (992.9-1103.6)
+```
+
 ### Raw Output, Run 2 (at the commit; the benchmark's own output, cargo's build lines omitted)
 
 ```text
