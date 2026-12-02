@@ -2617,6 +2617,62 @@ fn a_create_that_claims_its_manifest_makes_it_the_tenants_in_the_same_record() {
     assert_eq!((retry.job_id, retry.deduplicated), (child.job_id, true));
     assert!(!log.manifest_owned(99, &m1));
 
+    // A resume carries the job's bit, so the job's record still says it was made by a claiming
+    // create, and claims nothing: the deleted manifest stays deleted. A resume with another
+    // job's bit is refused either way round.
+    let resume = |request_id: u8, job_id, claims| JobCreateRequest {
+        flags: make_resume([0; 16], job_id, 10_000)
+            .flags
+            .with_claims_manifest(claims),
+        job_id,
+        ..claim(request_id, 99)
+    };
+    for job_id in [other, child.job_id] {
+        log.append_placement(
+            term,
+            PlacementRecord::assigned(job_id, 10, Attempt(1), PlacementEpoch(1), 1, 1, 1_000),
+        )
+        .unwrap();
+        let stopped = ExitRecord {
+            record_version: RECORD_VERSION,
+            job_id,
+            reason: ExitReason::Moved,
+            worker_id: 10,
+            epoch: PlacementEpoch(1),
+            attempt: Attempt(1),
+            exit_code: 0,
+            exited_at_unix_ms: 1_000,
+            cpu_usec_total: 0,
+            mem_byte_ms_total: 0,
+        };
+        log.append_exit(term, stopped).unwrap();
+    }
+    let before = log.log_index();
+    for (request_id, job_id, claims) in [(0x65, other, true), (0x66, child.job_id, false)] {
+        assert!(matches!(
+            log.append_create(term, resume(request_id, job_id, claims), 1_000),
+            Err(LogError::Wire(WireError::InvalidField(
+                "create_flags.claims_manifest of a resume must be the job's"
+            )))
+        ));
+    }
+    assert_eq!(log.log_index(), before);
+    let resumed = log
+        .append_create(term, resume(0x67, child.job_id, true), 1_000)
+        .unwrap();
+    assert_eq!(
+        (resumed.job_id, resumed.deduplicated),
+        (child.job_id, false)
+    );
+    let record = log.job(child.job_id).unwrap().create_request;
+    assert_eq!(
+        (record.flags.mode(), record.flags.claims_manifest()),
+        (CreateMode::Resume, true)
+    );
+    assert!(!log.manifest_owned(99, &m1));
+    let retry = log.append_create(term, claim(0x61, 99), 1_000).unwrap();
+    assert_eq!((retry.job_id, retry.deduplicated), (child.job_id, true));
+
     // Another tenant's create claims the same content. WAL replay, then a compaction snapshot,
     // keep the deletion and the claim.
     log.append_create(term, claim(0x62, 7), 1_000).unwrap();

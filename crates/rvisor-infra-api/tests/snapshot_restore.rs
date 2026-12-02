@@ -648,19 +648,19 @@ fn fork_makes_one_child_and_one_owned_manifest_however_it_is_retried() {
 
     // The request id of a create that was not a fork is a conflict, and makes nothing: the
     // parent's own create, and the clone made by hand, which also names a manifest.
-    for request_id in ["000000000000000000000000000000f0", &hex(&[0xf8; 32])[..32]] {
-        let (status, body) = stack.post_as(
-            KEY_A,
-            &fork_path,
-            &format!(r#"{{"request_id":"{request_id}"}}"#),
-        );
-        assert_eq!(status, 409, "{request_id}: {body}");
-        assert!(body.contains("request_id_conflict"), "{body}");
-    }
+    let others_conflict = |addr| {
+        for request_id in ["000000000000000000000000000000f0", &hex(&[0xf8; 32])[..32]] {
+            let body = format!(r#"{{"request_id":"{request_id}"}}"#);
+            let (status, body) = http_as(addr, Some(KEY_A), "POST", &fork_path, &body);
+            assert_eq!(status, 409, "{request_id}: {body}");
+            assert!(body.contains("request_id_conflict"), "{body}");
+        }
+    };
+    others_conflict(stack.api.local_addr());
     assert_eq!((snapshots(), stack.log.list_jobs().len()), (1, 3));
 
-    // The child stops and resumes like any other job. The resume's record claims nothing, so
-    // the deleted snapshot stays deleted.
+    // The child stops and resumes like any other job. The resume's record carries the child's
+    // bit and claims nothing, so the deleted snapshot stays deleted.
     stack.run(child, 1);
     let (status, body) = stack.post_as(
         KEY_A,
@@ -677,9 +677,33 @@ fn fork_makes_one_child_and_one_owned_manifest_however_it_is_retried() {
     let r = stack.log.query_job(child).create_request.unwrap();
     assert_eq!(
         (r.flags.mode(), r.flags.claims_manifest(), r.manifest_digest),
-        (CreateMode::Resume, false, m2)
+        (CreateMode::Resume, true, m2)
     );
     assert!(!owned(&m1) && owned(&m2));
+
+    // The fork's request is still the child's after that, at the front that made it, at one
+    // that was running, and at one started since. The other requests are still conflicts.
+    // A front learns requests from the job records it lists when it starts: the running one
+    // never saw the clone made by hand, and the new one sees the child under its resume's
+    // request, so each takes one snapshot before the log deduplicates. Nobody owns those.
+    let m3 = [0xf4; 32];
+    stack.worker.set_manifest(m3);
+    let restarted = start_api(stack.log_server.local_addr(), true);
+    let mut taken = Vec::new();
+    for addr in [
+        stack.api.local_addr(),
+        replica.local_addr(),
+        restarted.local_addr(),
+    ] {
+        let (status, body) = http_as(addr, Some(KEY_A), "POST", &fork_path, fork);
+        assert_eq!((status, job_id_of(&body)), (200, child), "{body}");
+        taken.push(snapshots());
+        others_conflict(addr);
+        taken.push(snapshots());
+    }
+    assert_eq!(taken, [2, 2, 2, 3, 4, 4]);
+    assert_eq!(stack.log.list_jobs().len(), 3);
+    assert!(!owned(&m1) && owned(&m2) && !owned(&m3));
 }
 
 /// Without tenant keys no front remembers a request, so every retry of a fork takes a snapshot
@@ -725,6 +749,34 @@ fn fork_retried_where_no_front_remembers_it_still_makes_one_child() {
     assert!(body.contains("request_id_conflict"), "{body}");
     assert_eq!(stack.log.list_jobs().len(), 2);
     assert!(!stack.log.manifest_owned(tenant, &m2));
+
+    // The child stops and resumes. The fork's request is still the child's, found from the
+    // resume's record, at each front and at one started since.
+    let (m3, m4) = ([0xd3; 32], [0xd4; 32]);
+    stack.worker.set_manifest(m3);
+    stack.run(child, 1);
+    let (status, body) = stack.post(
+        &format!("/v1/sandboxes/{child}/snapshot"),
+        r#"{"mode":"stop"}"#,
+    );
+    assert_eq!(status, 200, "{body}");
+    let (status, body) = stack.post(
+        "/v1/sandboxes",
+        &restore_body("resume", &m3, 0xd9, &job_field(child)),
+    );
+    assert_eq!((status, job_id_of(&body)), (201, child), "{body}");
+    stack.worker.set_manifest(m4);
+    let restarted = start_api(stack.log_server.local_addr(), false);
+    for addr in [
+        stack.api.local_addr(),
+        replica.local_addr(),
+        restarted.local_addr(),
+    ] {
+        let (status, body) = http(addr, "POST", &fork_path, fork);
+        assert_eq!((status, job_id_of(&body)), (200, child), "{body}");
+    }
+    assert_eq!(stack.log.list_jobs().len(), 2);
+    assert!(stack.log.manifest_owned(tenant, &m3) && !stack.log.manifest_owned(tenant, &m4));
 }
 
 /// A fork that fails leaves no child and no owned manifest, and the same request then succeeds.

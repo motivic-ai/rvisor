@@ -3510,7 +3510,6 @@ impl ResumeTarget {
     pub(crate) fn apply(&self, req: JobCreateRequest) -> JobCreateRequest {
         let prev = self.prev;
         let flags = CreateFlags(prev.flags.raw() | RESUME_FLAG.raw())
-            .with_claims_manifest(false)
             .with_resume_require_stopped(self.stopped && self.incarnation > 0);
         JobCreateRequest {
             kind: prev.kind,

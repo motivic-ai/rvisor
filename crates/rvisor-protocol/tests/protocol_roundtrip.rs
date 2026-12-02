@@ -2161,17 +2161,17 @@ fn create_flags_claims_manifest_is_bit_4_of_a_create_that_names_a_manifest() {
     assert!(decoded.flags.claims_manifest());
 
     // A claim needs a manifest to claim.
-    let no_manifest =
-        WireError::InvalidField("create_flags.claims_manifest requires a non-zero manifest_digest");
+    let no_manifest = WireError::InvalidField(
+        "create_flags.claims_manifest on a create requires a non-zero manifest_digest",
+    );
     req.manifest_digest = [0; 32];
     assert_eq!(req.encode(), Err(no_manifest.clone()));
     let mut bare_wire = wire;
     bare_wire[32..64].fill(0);
     assert_eq!(JobCreateRequest::decode(&bare_wire), Err(no_manifest));
 
-    // A resume claims nothing: the job it names keeps the record it was created with.
-    let on_resume =
-        WireError::InvalidField("create_flags.claims_manifest requires CreateMode::Create");
+    // A resume carries the bit of the job's record, so the record still says how the job was
+    // made. It claims nothing, so it needs no manifest for the bit's sake.
     let resume = CreateFlags::new(
         CreateMode::Resume,
         JobTier::Spot,
@@ -2179,11 +2179,18 @@ fn create_flags_claims_manifest_is_bit_4_of_a_create_that_names_a_manifest() {
         false,
     )
     .with_claims_manifest(true);
-    assert_eq!(resume.validate(), Err(on_resume.clone()));
-    let mut resume_wire = wire;
-    resume_wire[112..116].copy_from_slice(&resume.raw().to_le_bytes());
-    resume_wire[136..146].copy_from_slice(&JobId::new(0, 7).to_le_bytes());
-    assert_eq!(JobCreateRequest::decode(&resume_wire), Err(on_resume));
+    assert_eq!(resume.validate(), Ok(()));
+    for manifest in [[0xA7; 32], [0; 32]] {
+        let resumed = JobCreateRequest {
+            flags: resume,
+            job_id: JobId::new(0, 7),
+            manifest_digest: manifest,
+            ..req
+        };
+        let decoded = JobCreateRequest::decode(&resumed.encode().unwrap()).unwrap();
+        assert_eq!(decoded, resumed);
+        assert!(decoded.flags.claims_manifest());
+    }
 }
 
 #[test]
