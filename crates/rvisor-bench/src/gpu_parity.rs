@@ -25,7 +25,7 @@ use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -38,14 +38,18 @@ use rvisor_protocol::{
 
 use crate::drain::{ChildGuard, escape_json, percentile, write_atomic};
 use crate::gpu::{
-    AssembledGuestImage, assemble_ckpt_guest_image, build_ckpt_probe, build_ckpt_ptx,
-    discover_host_gpus, resolve_probe_src_dir,
+    AssembledGuestImage, OciCharDevice, RunscContainerGuard, RunscRootGuard,
+    assemble_ckpt_guest_image, build_ckpt_probe, build_ckpt_ptx, discover_host_gpu0,
+    discover_host_gpus, discover_nvidia_oci_devices, is_effective_root, privileged_cmd,
+    resolve_probe_src_dir, runsc_root_arg, runsc_supports_driver, set_dir_mode_0755,
+    sudo_noninteractive_ok, validate_confined_dir, write_gpu_oci_bundle,
 };
 use crate::gpu_snapshot::{
     ControlWardenSession, StampedLog, TempDirGuard, find_in_path, parse_blob_id_hex,
     read_kernel_release, read_nvidia_driver_version, realtime_ns, resolve_sibling_bin,
     select_host_gpu, spawn_gpuio_broker, verify_committed_gpu_manifest,
 };
+use crate::runtime::{probe_runsc_version, resolve_runsc_bin};
 use crate::snapshot::format_byte_size;
 
 pub const COLUMNS: [&str; 3] = ["native", "runsc", "warden"];
@@ -248,7 +252,7 @@ fn kv_u64(line: &str, key: &str) -> Option<u64> {
 }
 
 pub fn parse_probe_line(line: &str) -> ProbeLine {
-    let line = line.trim();
+    let line = line.trim_matches(|c: char| c == '\0' || c.is_whitespace());
     let parsed = if line.starts_with("READY ") {
         (|| {
             Some(ProbeLine::Ready {
@@ -700,9 +704,9 @@ fn fsync_files_since(dir: &Path, since: SystemTime) -> Result<(Vec<PathBuf>, u64
 
 /// Drops the page cache of each file, one file at a time (`dd iflag=nocache count=0`), so
 /// nothing else on a shared host is touched.
-fn drop_page_cache(files: &[PathBuf]) -> Result<(), String> {
+fn drop_page_cache(files: &[PathBuf], use_sudo: bool) -> Result<(), String> {
     for f in files {
-        let status = Command::new("dd")
+        let status = privileged_cmd(use_sudo, "dd")
             .arg(format!("if={}", f.display()))
             .args(["iflag=nocache", "count=0", "status=none"])
             .stdin(Stdio::null())
@@ -873,10 +877,9 @@ struct WardenCtx<'a> {
     drop_cache: bool,
 }
 
-/// A committed snapshot with the wall-clock times of its request, its acknowledgement and the
-/// end of this harness's `fsync` of the files it wrote.
+/// A checkpoint: the wall-clock times of its request, its acknowledgement and the end of this
+/// harness's `fsync` of the files it wrote.
 struct Taken {
-    committed: WardenSnapshotCommitted,
     request: u64,
     ack: u64,
     durable: u64,
@@ -890,7 +893,7 @@ fn snapshot(
     blob_dir: &Path,
     mode: SnapshotMode,
     seq: u64,
-) -> Result<Taken, String> {
+) -> Result<(WardenSnapshotCommitted, Taken), String> {
     let since = SystemTime::now();
     let request = realtime_ns();
     session.send(
@@ -915,14 +918,87 @@ fn snapshot(
     let (files, bytes) = fsync_files_since(blob_dir, since)?;
     let durable = realtime_ns();
     verify_committed_gpu_manifest(store, &committed)?;
-    Ok(Taken {
-        committed,
+    let taken = Taken {
         request,
         ack,
         durable,
         files,
         bytes,
-    })
+    };
+    Ok((committed, taken))
+}
+
+fn set_live_scores(row: &mut RunRow, lines: &[(u64, String)], live: &Taken) -> Result<(), String> {
+    let ops = ops_of(lines);
+    row.set(
+        "live_interruption_ms",
+        live_interruption_ms(&ops, live.request, live.ack)?,
+    );
+    row.set("live_request_to_ack_ms", ms_between(live.request, live.ack));
+    row.set(
+        "live_request_to_durable_ms",
+        ms_between(live.request, live.durable),
+    );
+    row.set(
+        "live_ops_before_durable",
+        ops_completed_between(&ops, live.request, live.durable) as f64,
+    );
+    row.set("live_snapshot_bytes", live.bytes as f64);
+    Ok(())
+}
+
+fn set_stop_scores(row: &mut RunRow, stop: &Taken) {
+    row.set("stop_request_to_ack_ms", ms_between(stop.request, stop.ack));
+    row.set("stop_to_durable_ms", ms_between(stop.request, stop.durable));
+    row.set("stop_snapshot_bytes", stop.bytes as f64);
+    row.set("stop_snapshot_files", stop.files.len() as f64);
+}
+
+fn last_seq(lines: &[(u64, String)]) -> Result<u64, String> {
+    ops_of(lines)
+        .last()
+        .map(|op| op.0)
+        .ok_or_else(|| "the source logged no launch".to_owned())
+}
+
+/// Waits for the destination's first launch and the full check after it. Returns the wall-clock
+/// completion of each. A first launch that is not after the source's last is an older state.
+fn wait_destination(log: &StampedLog, last_source_seq: u64) -> Result<(u64, u64), String> {
+    wait_log(
+        log,
+        STEP_TIMEOUT,
+        "a launch and a full check on the destination",
+        |lines| {
+            let mut first_op = None;
+            for (_, l) in lines {
+                match parse_probe_line(l) {
+                    ProbeLine::Op {
+                        seq, real_done_ns, ..
+                    } if first_op.is_none() => {
+                        if seq <= last_source_seq {
+                            return Some(Err(format!(
+                                "the destination's first launch is seq {seq}, not after the source's last ({last_source_seq}): an older state came back"
+                            )));
+                        }
+                        first_op = Some(real_done_ns);
+                    }
+                    ProbeLine::Full {
+                        ok,
+                        mismatches,
+                        real_done_ns,
+                        ..
+                    } => {
+                        return Some(match (first_op, ok && mismatches == 0) {
+                            (Some(op), true) => Ok((op, real_done_ns)),
+                            _ => Err(format!("full check on the destination failed: `{l}`")),
+                        });
+                    }
+                    _ => {}
+                }
+            }
+            None
+        },
+    )
 }
 
 fn run_warden(ctx: &WardenCtx<'_>, mib: u64, run: usize, row: &mut RunRow) -> Result<(), String> {
@@ -983,30 +1059,12 @@ fn run_warden(ctx: &WardenCtx<'_>, mib: u64, run: usize, row: &mut RunRow) -> Re
     wait_serving(&log1)?;
 
     let from_line = log_len(&log1);
-    let live = snapshot(&mut s1, &store, blob_dir, SnapshotMode::Fork, 2)?;
+    let (_, live) = snapshot(&mut s1, &store, blob_dir, SnapshotMode::Fork, 2)?;
     wait_served_after(&log1, from_line, live.durable)?;
-    let lines = log_snapshot(&log1);
-    let ops = ops_of(&lines);
-    row.set(
-        "live_interruption_ms",
-        live_interruption_ms(&ops, live.request, live.ack)?,
-    );
-    row.set("live_request_to_ack_ms", ms_between(live.request, live.ack));
-    row.set(
-        "live_request_to_durable_ms",
-        ms_between(live.request, live.durable),
-    );
-    row.set(
-        "live_ops_before_durable",
-        ops_completed_between(&ops, live.request, live.durable) as f64,
-    );
-    row.set("live_snapshot_bytes", live.bytes as f64);
+    set_live_scores(row, &log_snapshot(&log1), &live)?;
 
-    let stop = snapshot(&mut s1, &store, blob_dir, SnapshotMode::Stop, 3)?;
-    row.set("stop_request_to_ack_ms", ms_between(stop.request, stop.ack));
-    row.set("stop_to_durable_ms", ms_between(stop.request, stop.durable));
-    row.set("stop_snapshot_bytes", stop.bytes as f64);
-    row.set("stop_snapshot_files", stop.files.len() as f64);
+    let (committed, stop) = snapshot(&mut s1, &store, blob_dir, SnapshotMode::Stop, 3)?;
+    set_stop_scores(row, &stop);
     if let Some(b) = tree_peak_rss_bytes(s1.pid()) {
         row.set("source_peak_rss_bytes", b);
     }
@@ -1024,13 +1082,10 @@ fn run_warden(ctx: &WardenCtx<'_>, mib: u64, run: usize, row: &mut RunRow) -> Re
     s1.finish()?;
     broker1.kill_and_wait();
     let source_lines = log_snapshot(&log1);
-    let last_source_seq = ops_of(&source_lines)
-        .last()
-        .map(|op| op.0)
-        .ok_or("the source logged no launch")?;
+    let last_source_seq = last_seq(&source_lines)?;
 
     if ctx.drop_cache {
-        drop_page_cache(&stop.files)?;
+        drop_page_cache(&stop.files, false)?;
     }
 
     let (mut broker2, mut s2) = spawn(2)?;
@@ -1043,7 +1098,7 @@ fn run_warden(ctx: &WardenCtx<'_>, mib: u64, run: usize, row: &mut RunRow) -> Re
             worker_id: 2,
             attempt: Attempt(2),
             epoch: PlacementEpoch(2),
-            manifest: stop.committed.manifest,
+            manifest: committed.manifest,
             spec_blob: BlobId::ZERO,
             mode: SpawnMode::Resume,
             lease_deadline_ms: LEASE_MS,
@@ -1065,41 +1120,7 @@ fn run_warden(ctx: &WardenCtx<'_>, mib: u64, run: usize, row: &mut RunRow) -> Re
         "helper_resume_ms",
         s2.wait_helper_resume_ms(Duration::from_secs(2))?,
     );
-    let (first_op, verified) = wait_log(
-        &log2,
-        STEP_TIMEOUT,
-        "a launch and a full check on the destination",
-        |lines| {
-            let mut first_op = None;
-            for (_, l) in lines {
-                match parse_probe_line(l) {
-                    ProbeLine::Op {
-                        seq, real_done_ns, ..
-                    } if first_op.is_none() => {
-                        if seq <= last_source_seq {
-                            return Some(Err(format!(
-                                "the destination's first launch is seq {seq}, not after the source's last ({last_source_seq}): an older state came back"
-                            )));
-                        }
-                        first_op = Some(real_done_ns);
-                    }
-                    ProbeLine::Full {
-                        ok,
-                        mismatches,
-                        real_done_ns,
-                        ..
-                    } => {
-                        return Some(match (first_op, ok && mismatches == 0) {
-                            (Some(op), true) => Ok((op, real_done_ns)),
-                            _ => Err(format!("full check on the destination failed: `{l}`")),
-                        });
-                    }
-                    _ => {}
-                }
-            }
-            None
-        },
-    )?;
+    let (first_op, verified) = wait_destination(&log2, last_source_seq)?;
     row.set("restore_to_first_op_ms", ms_between(request, first_op));
     row.set("restore_to_verified_ms", ms_between(request, verified));
     let mut all = source_lines;
@@ -1127,6 +1148,248 @@ fn run_warden(ctx: &WardenCtx<'_>, mib: u64, run: usize, row: &mut RunRow) -> Re
     s2.wait_exited()?;
     drop(s2);
     broker2.kill_and_wait();
+    Ok(())
+}
+
+/// The files under `dir`, written out with `sync FILE...` (an `fsync` each) and with privilege
+/// when another user wrote them, and their total length.
+fn sync_dir(dir: &Path, use_sudo: bool) -> Result<(Vec<PathBuf>, u64), String> {
+    let mut files = Vec::new();
+    let mut bytes = 0u64;
+    let mut dirs = vec![dir.to_path_buf()];
+    let mut i = 0;
+    while i < dirs.len() {
+        let d = dirs[i].clone();
+        for entry in fs::read_dir(&d).map_err(|e| format!("read {}: {e}", d.display()))? {
+            let entry = entry.map_err(|e| format!("read {}: {e}", d.display()))?;
+            let meta = entry
+                .metadata()
+                .map_err(|e| format!("stat {}: {e}", entry.path().display()))?;
+            if meta.is_dir() {
+                dirs.push(entry.path());
+            } else if meta.is_file() {
+                bytes += meta.len();
+                files.push(entry.path());
+            }
+        }
+        i += 1;
+    }
+    let mut cmd = privileged_cmd(use_sudo, "sync");
+    cmd.arg("--").args(&files).args(&dirs);
+    timed(cmd, "sync")?;
+    Ok((files, bytes))
+}
+
+fn wait_exit(child: &mut ChildGuard, timeout: Duration, what: &str) -> Result<bool, String> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.inner_mut().try_wait() {
+            Ok(Some(status)) => {
+                child.mark_reaped();
+                return Ok(status.success());
+            }
+            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(2)),
+            Ok(None) => {
+                return Err(format!("{what} did not exit within {}s", timeout.as_secs()));
+            }
+            Err(e) => return Err(format!("{what}: {e}")),
+        }
+    }
+}
+
+/// What every `runsc` invocation of a scoreboard run shares. `runsc` is the comparison point
+/// only: nothing but this benchmark starts it.
+struct RunscCtx {
+    bin: PathBuf,
+    timeout_bin: PathBuf,
+    cuda_checkpoint: PathBuf,
+    use_sudo: bool,
+    allow_unsupported: bool,
+    devices: Vec<OciCharDevice>,
+    canon_base: PathBuf,
+    work: PathBuf,
+    root: PathBuf,
+    _root_guard: RunscRootGuard,
+}
+
+impl RunscCtx {
+    fn new(
+        tmp: &Path,
+        bin: PathBuf,
+        cuda_checkpoint: PathBuf,
+        driver: &str,
+    ) -> Result<Self, String> {
+        let (canon_base, work) = validate_confined_dir(&std::env::temp_dir(), tmp)
+            .map_err(|e| format!("unsafe temp dir for privileged runsc cleanup: {e}"))?;
+        let use_sudo = !is_effective_root();
+        if use_sudo && !sudo_noninteractive_ok() {
+            return Err(
+                "runsc requires root or passwordless sudo (sudo -n true failed)".to_owned(),
+            );
+        }
+        let timeout_bin = find_in_path("timeout").ok_or("runsc requires `timeout` in PATH")?;
+        let root = work.join("runsc-root");
+        fs::create_dir(&root).map_err(|e| format!("create {}: {e}", root.display()))?;
+        set_dir_mode_0755(&root)?;
+        Ok(Self {
+            allow_unsupported: !runsc_supports_driver(&bin, driver),
+            devices: discover_nvidia_oci_devices(discover_host_gpu0()?.minor),
+            bin: fs::canonicalize(&bin).unwrap_or(bin),
+            timeout_bin,
+            cuda_checkpoint,
+            use_sudo,
+            _root_guard: RunscRootGuard {
+                canon_base: canon_base.clone(),
+                root: root.clone(),
+                use_sudo,
+            },
+            canon_base,
+            work,
+            root,
+        })
+    }
+
+    /// `runsc` with its global flags, under `timeout` so that a dead harness leaves no sandbox.
+    fn cmd(&self) -> Command {
+        let mut cmd = privileged_cmd(self.use_sudo, &self.timeout_bin);
+        cmd.args(["-k", "5", "1800"])
+            .arg(&self.bin)
+            .arg(runsc_root_arg(&self.root))
+            .args([
+                "--platform=systrap",
+                "--network=none",
+                "--ignore-cgroups",
+                "--nvproxy",
+            ]);
+        if self.allow_unsupported {
+            cmd.arg("--nvproxy-allow-unsupported-driver");
+        }
+        cmd
+    }
+
+    /// A directory for one checkpoint image, removed with privilege when the guard drops.
+    fn image_dir(&self, name: &str) -> Result<(PathBuf, RunscRootGuard), String> {
+        let dir = self.work.join(name);
+        fs::create_dir(&dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
+        set_dir_mode_0755(&dir)?;
+        let guard = RunscRootGuard {
+            canon_base: self.canon_base.clone(),
+            root: dir.clone(),
+            use_sudo: self.use_sudo,
+        };
+        Ok((dir, guard))
+    }
+
+    fn container(&self, id: &str) -> RunscContainerGuard {
+        RunscContainerGuard::new(
+            self.bin.clone(),
+            self.root.clone(),
+            id.to_owned(),
+            self.use_sudo,
+        )
+    }
+
+    fn checkpoint(&self, id: &str, image: &Path, leave_running: bool) -> Result<Taken, String> {
+        let mut cmd = self.cmd();
+        cmd.arg("checkpoint")
+            .arg(format!("--image-path={}", image.display()))
+            .arg(format!(
+                "--cuda-checkpoint-path={}",
+                self.cuda_checkpoint.display()
+            ));
+        if leave_running {
+            cmd.arg("--leave-running");
+        }
+        cmd.arg(id);
+        let request = realtime_ns();
+        timed(cmd, "runsc checkpoint")?;
+        let ack = realtime_ns();
+        let (files, bytes) = sync_dir(image, self.use_sudo)?;
+        Ok(Taken {
+            request,
+            ack,
+            durable: realtime_ns(),
+            files,
+            bytes,
+        })
+    }
+}
+
+fn run_runsc(
+    ctx: &RunscCtx,
+    ckpt: &Path,
+    ptx: &Path,
+    mib: u64,
+    drop_cache: bool,
+    row: &mut RunRow,
+) -> Result<(), String> {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let bundle = ctx.work.join(format!("bundle-{seq}"));
+    let ptx = ptx.display().to_string();
+    write_gpu_oci_bundle(
+        &bundle,
+        Path::new("/"),
+        &[
+            ckpt.display().to_string(),
+            "serve".to_owned(),
+            mib.to_string(),
+        ],
+        &[("PATH", "/usr/bin:/bin"), ("CKPT_PTX", &ptx)],
+        &ctx.devices,
+    )?;
+    let (live_dir, _live_guard) = ctx.image_dir(&format!("live-{seq}"))?;
+    let (stop_dir, _stop_guard) = ctx.image_dir(&format!("stop-{seq}"))?;
+    let id = |role: &str| format!("rvisor-parity-{}-{seq}-{role}", std::process::id());
+
+    // The container guards are declared after the children they end, so they drop first.
+    let source = id("src");
+    let mut run = ctx.cmd();
+    run.args(["run", "--bundle"]).arg(&bundle).arg(&source);
+    let (mut child, log) = spawn_logged(run)?;
+    let mut source_guard = ctx.container(&source);
+    wait_serving(&log)?;
+
+    let from_line = log_len(&log);
+    let live = ctx.checkpoint(&source, &live_dir, true)?;
+    wait_served_after(&log, from_line, live.durable)?;
+    set_live_scores(row, &log_snapshot(&log), &live)?;
+
+    let stop = ctx.checkpoint(&source, &stop_dir, false)?;
+    set_stop_scores(row, &stop);
+    source_guard.cleanup();
+    wait_exit(&mut child, Duration::from_secs(60), "runsc run")?;
+    let source_lines = log_snapshot(&log);
+    let last_source_seq = last_seq(&source_lines)?;
+
+    if drop_cache {
+        drop_page_cache(&stop.files, ctx.use_sudo)?;
+    }
+
+    let dest = id("dst");
+    let mut restore = ctx.cmd();
+    restore
+        .args(["restore", "--detach", "--bundle"])
+        .arg(&bundle)
+        .arg(format!("--image-path={}", stop_dir.display()))
+        .arg(&dest);
+    let request = realtime_ns();
+    let t0 = Instant::now();
+    let (mut restoring, log2) = spawn_logged(restore)?;
+    let mut dest_guard = ctx.container(&dest);
+    if !wait_exit(&mut restoring, STEP_TIMEOUT, "runsc restore")? {
+        return Err("runsc restore failed".to_owned());
+    }
+    row.set("restore_to_ready_ms", t0.elapsed().as_secs_f64() * 1000.0);
+    let (first_op, verified) = wait_destination(&log2, last_source_seq)?;
+    row.set("restore_to_first_op_ms", ms_between(request, first_op));
+    row.set("restore_to_verified_ms", ms_between(request, verified));
+    let mut all = source_lines;
+    all.extend(log_snapshot(&log2));
+    if let Some(ms) = clock_offset_ms(&all) {
+        row.set("clock_offset_ms", ms);
+    }
+    dest_guard.cleanup();
     Ok(())
 }
 
@@ -1185,12 +1448,29 @@ pub fn run_gpu_parity_scoreboard(config: &GpuParityConfig) -> Result<GpuParityRe
             "cuda-checkpoint not found (pass --cuda-checkpoint)".to_owned(),
         );
     }
-    if wants("runsc") {
-        report.column_unavailable.insert(
-            "runsc".to_owned(),
-            "the runsc column is not in this revision".to_owned(),
-        );
-    }
+    let runsc_ctx = if !wants("runsc") {
+        None
+    } else {
+        let ctx = (|| {
+            let bin = resolve_runsc_bin(config.runsc.as_deref())
+                .ok_or("runsc not found (pass --runsc)")?;
+            report.runsc_version = probe_runsc_version(&bin);
+            let cuda_checkpoint = cuda_checkpoint
+                .clone()
+                .ok_or("cuda-checkpoint not found (pass --cuda-checkpoint)")?;
+            let driver = driver_version
+                .clone()
+                .ok_or("NVIDIA driver version not detected")?;
+            RunscCtx::new(tmp.path(), bin, cuda_checkpoint, &driver)
+        })();
+        match ctx {
+            Ok(ctx) => Some(ctx),
+            Err(e) => {
+                report.column_unavailable.insert("runsc".to_owned(), e);
+                None
+            }
+        }
+    };
 
     let warden_bin = resolve_sibling_bin(config.warden.as_deref(), "rvisor-warden");
     let broker_bin = resolve_sibling_bin(config.gpuio_broker.as_deref(), "rvisor-warden-gpuio");
@@ -1238,6 +1518,14 @@ pub fn run_gpu_parity_scoreboard(config: &GpuParityConfig) -> Result<GpuParityRe
                         &ptx,
                         cuda_checkpoint.as_deref().expect("checked above"),
                         mib,
+                        &mut row,
+                    ),
+                    "runsc" => run_runsc(
+                        runsc_ctx.as_ref().expect("checked above"),
+                        &ckpt,
+                        &ptx,
+                        mib,
+                        config.drop_cache,
                         &mut row,
                     ),
                     "warden" => {
