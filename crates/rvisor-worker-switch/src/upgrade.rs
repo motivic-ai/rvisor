@@ -1177,6 +1177,13 @@ impl StandbySwitch {
         self.sandboxes.len()
     }
 
+    /// Home network ID recorded for each sandbox in the prepare bundle.
+    pub fn prepared_home_networks(&self) -> impl Iterator<Item = (JobId, u64)> + '_ {
+        self.sandboxes
+            .iter()
+            .map(|sandbox| (sandbox.meta.job_id, sandbox.meta.network_id))
+    }
+
     /// Number of [`StandbySwitchShmNicPort`]s attached in read-only standby mode.
     pub fn shm_port_count(&self) -> usize {
         self.sandboxes

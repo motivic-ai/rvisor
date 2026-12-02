@@ -550,6 +550,11 @@ impl StandbyWorkerNet {
             switch_sock,
             DEFAULT_SPIN_ITERS,
         )?;
+        for (job_id, network_id) in standby.prepared_home_networks() {
+            if job_id.private_network_id() != Some(network_id) {
+                return Err(SwitchUpgradeError::SandboxMismatch(job_id));
+            }
+        }
         Ok(Self {
             standby,
             clock,
