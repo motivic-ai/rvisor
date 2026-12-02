@@ -4,7 +4,8 @@
 > `cargo test --release ... -- --ignored` commands they were run with. Every benchmark in this crate
 > is now a `[[bench]]` (`harness = false`) target under `benches/`, invoked with
 > `cargo bench -p rvisor-infra-data --bench <target> [-- <case>]` (omitting `<case>` runs the cases
-> that need nothing outside the local machine and prints any skipped cases and why).
+> that need nothing outside the local machine and fit its soft file descriptor limit, and prints
+> `SKIP <case>: <reason>` for the others; a case named explicitly always runs).
 >
 > `cargo bench` builds with the `bench` profile. Neither the workspace root `Cargo.toml` nor
 > `.cargo/config.toml` overrides `[profile.release]` or `[profile.bench]`, so both use Cargo's

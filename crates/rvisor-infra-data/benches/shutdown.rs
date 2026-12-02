@@ -193,27 +193,27 @@ mod unix_bench {
 }
 
 fn main() {
-    let mut args = std::env::args().skip(1).filter(|a| a != "--bench");
-    let case = args.next();
-    if let Some(extra) = args.next() {
-        eprintln!("unexpected argument: {extra}\ncases: bench_leader_sigterm_vs_sigkill_gap");
-        std::process::exit(2);
+    let args: Vec<String> = std::env::args()
+        .skip(1)
+        .filter(|a| a != "--bench")
+        .collect();
+    let known = match args.as_slice() {
+        [] => true,
+        [case] => case == "bench_leader_sigterm_vs_sigkill_gap",
+        _ => false,
+    };
+    if !known {
+        eprintln!(
+            "unknown shutdown bench argument: {}\nvalid cases: bench_leader_sigterm_vs_sigkill_gap",
+            args.join(" ")
+        );
+        std::process::exit(1);
     }
-    match case.as_deref() {
-        None | Some("bench_leader_sigterm_vs_sigkill_gap") => {
-            #[cfg(unix)]
-            unix_bench::bench_leader_sigterm_vs_sigkill_gap();
-            #[cfg(not(unix))]
-            {
-                eprintln!("shutdown benchmark requires unix");
-                std::process::exit(1);
-            }
-        }
-        Some(other) => {
-            eprintln!(
-                "unknown benchmark case: {other}\ncases: bench_leader_sigterm_vs_sigkill_gap"
-            );
-            std::process::exit(2);
-        }
+    #[cfg(unix)]
+    unix_bench::bench_leader_sigterm_vs_sigkill_gap();
+    #[cfg(not(unix))]
+    {
+        eprintln!("shutdown benchmark requires unix");
+        std::process::exit(1);
     }
 }

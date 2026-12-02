@@ -89,8 +89,8 @@ four match. The `apt` step retries the install every 30 s while another apt or f
 a lock (it does not call `cloud-init status --wait`, which deadlocks when the script itself runs
 under cloud-init). A failed prelude step stops the script. A
 benchmark step that exits 0 but did not print its end marker (`failures=0` for the driver and
-local steps, `bench node <n> done` for a node) is reported as exit 1, so a test filter that
-matched nothing cannot pass. The script exits 0 only if every step it ran did. Outputs go to
+local steps, `bench node <n> done` for a node) is reported as exit 1, so a step that
+ran nothing cannot pass. The script exits 0 only if every step it ran did. Outputs go to
 `$DIR/<step>-nats<version>.txt`, so a second run on another NATS version does not overwrite the
 first.
 

@@ -1,7 +1,7 @@
 # `rvisor-infra-data` Comparator Benchmarks (`valkey-server` 7.2 & `nats-server` 2.10)
 
-> **Command note (after `f725b5fc`, #1451):** Historical records below keep the exact
-> `cargo test --release --test comparator_bench ...` command they were run with. To re-run today,
+> **Command note (from #1836, for #1451):** Historical records below keep the exact
+> `cargo test --release -p rvisor-infra-data --test comparator_bench ...` command they were run with. To re-run today,
 > use `cargo bench -p rvisor-infra-data --bench comparator [-- <case>]`. See [`BENCHMARKS.md`](BENCHMARKS.md)
 > for the full command table and `bench` profile note.
 
