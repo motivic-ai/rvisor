@@ -53,14 +53,18 @@ file as one run of blocks (`FLAT_PLAIN`, which Linux 6.1 also maps under `dax=al
 
 What the format asks that a listing does not show:
 
-- The last name of a directory block ends at a zero byte or with the 4 KiB block. The kernel's
-  lookup (`find_target_dirent`) lets it run to the block's end, also in the short last block kept
-  after the inode, where the next inode follows. So a directory that does not end with a block
-  counts one zero byte into its size. `readdir` stops at the size and works without it.
+- The last name of a directory block ends at a zero byte or at the block boundary. Linux reads
+  the directory through its page cache, where the rest of a short final page is zero. This writer
+  counts a trailing zero in a partial block so a raw-image reader can find the end of the name
+  without zero-filling the block.
 - `.` and `..` are entries among the others and sorted with them by byte: `!` and `-` come first.
 - Data kept after an inode ends in the block the inode's attributes end in, and an inode does not
   cross a block.
 - The superblock has block 0 to itself, because its checksum covers the rest of that block.
+- An attribute has a name index or no guest can read it: `user.`, `trusted.`, `security.` and the
+  two POSIX ACLs have one. Any other name is left out and counted (`skipped_xattr_count`), as
+  unpacking onto a file system that cannot hold an attribute leaves it out.
+- A directory is at most 4 GiB less one byte: `erofs_readdir` of Linux 6.1 computes with 32 bits.
 
 What checks it: the reader in `tests/root_lower.rs`, written from `fs/erofs` of Linux 6.1, finds
 names by the kernel's two binary searches and runs on every Linux host. `fsck.erofs` and
