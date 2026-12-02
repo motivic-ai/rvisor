@@ -537,6 +537,74 @@ fn configure_api_client_token(
     client
 }
 
+const SERVICE_ROUTER_VALUE_FLAGS: &[&str] = &[
+    "--api",
+    "--api-token",
+    "--api-token-file",
+    "--auth-poll-ms",
+    "--backend",
+    "--bearer-token",
+    "--cold-start-timeout-ms",
+    "--drain-timeout-ms",
+    "--edge-ingress-addr",
+    "--hash-cookie",
+    "--hash-header",
+    "--host-cache-ttl-ms",
+    "--known-host",
+    "--listen",
+    "--load-bound-pct",
+    "--load-report-ms",
+    "--load-ttl-ms",
+    "--policy",
+    "--region",
+    "--router-token",
+    "--run-ms",
+    "--service-domain",
+    "--service-id",
+    "--tenant-id",
+    "--tls-cert",
+    "--tls-custom-cert",
+    "--tun",
+    "--tunnel-bind",
+    "--tunnel-key-file",
+    "--wakeup-token",
+    "--worker-threads",
+];
+
+struct ServiceRouterOption<'a> {
+    index: usize,
+    flag: &'a str,
+    value: &'a str,
+}
+
+fn service_router_options(args: &[String]) -> Result<Vec<ServiceRouterOption<'_>>, String> {
+    let mut options = Vec::new();
+    let mut words = args.iter().enumerate();
+    while let Some((index, word)) = words.next() {
+        let (flag, inline) = word
+            .split_once('=')
+            .map_or((word.as_str(), None), |(k, v)| (k, Some(v)));
+        if !SERVICE_ROUTER_VALUE_FLAGS.contains(&flag) {
+            continue;
+        }
+        let value = if let Some(value) = inline {
+            value
+        } else {
+            let Some((_, value)) = words.next() else {
+                return Err(format!("{flag} requires a value"));
+            };
+            if value.starts_with("--") {
+                return Err(format!(
+                    "{flag} requires a value (write {flag}=VALUE for a value that starts with --)"
+                ));
+            }
+            value
+        };
+        options.push(ServiceRouterOption { index, flag, value });
+    }
+    Ok(options)
+}
+
 #[derive(Default)]
 struct ServiceRouterCredentials<'a> {
     router: Option<&'a str>,
@@ -546,13 +614,9 @@ struct ServiceRouterCredentials<'a> {
 }
 
 impl<'a> ServiceRouterCredentials<'a> {
-    fn redact(original: &'a [String], masked: &mut [String]) -> Result<Self, String> {
+    fn redact(options: &[ServiceRouterOption<'a>], masked: &mut [String]) -> Self {
         let mut credentials = Self::default();
-        let mut words = original.iter().enumerate();
-        while let Some((i, word)) = words.next() {
-            let (flag, inline) = word
-                .split_once('=')
-                .map_or((word.as_str(), None), |(k, v)| (k, Some(v)));
+        for &ServiceRouterOption { index, flag, value } in options {
             let slot = match flag {
                 "--router-token" => Some(&mut credentials.router),
                 "--api-token" => Some(&mut credentials.api),
@@ -560,41 +624,25 @@ impl<'a> ServiceRouterCredentials<'a> {
                 "--bearer-token" => None,
                 _ => continue,
             };
-            let value = if let Some(value) = inline {
-                masked[i] = format!("{flag}=<redacted>");
-                value
+            if masked[index] == flag {
+                masked[index + 1] = "<redacted>".to_owned();
             } else {
-                let Some((j, value)) = words.next() else {
-                    return Err(format!("{flag} requires a credential value"));
-                };
-                if matches!(
-                    value.split('=').next(),
-                    Some(
-                        "--tun"
-                            | "--tunnel-bind"
-                            | "--tunnel-key-file"
-                            | "--region"
-                            | "--edge-ingress-addr"
-                    )
-                ) {
-                    return Err(format!("{flag} requires a credential value"));
-                }
-                masked[j] = "<redacted>".to_owned();
-                value.as_str()
-            };
+                masked[index] = format!("{flag}=<redacted>");
+            }
             if let Some(slot) = slot {
                 slot.get_or_insert(value);
             } else {
                 credentials.bearer.push(value.as_bytes().to_vec());
             }
         }
-        Ok(credentials)
+        credentials
     }
 }
 
 fn run_service_router_cli(original: &[String]) -> Result<(), String> {
+    let options = service_router_options(original)?;
     let mut masked = original.to_vec();
-    let credentials = ServiceRouterCredentials::redact(original, &mut masked)?;
+    let credentials = ServiceRouterCredentials::redact(&options, &mut masked);
     let args = masked.as_slice();
     let listen_addr: SocketAddr = parse_str_flag(args, "--listen")
         .unwrap_or("127.0.0.1:0")
@@ -683,10 +731,11 @@ fn run_service_router_cli(original: &[String]) -> Result<(), String> {
         "least-loaded" => BalancingPolicy::LeastLoadedReported {
             max_staleness_ms: load_ttl_ms,
         },
-        other => {
-            return Err(format!(
-                "invalid --policy `{other}` (expected round-robin|least-in-flight|bounded-hash|least-loaded)"
-            ));
+        _ => {
+            return Err(
+                "invalid --policy (expected round-robin|least-in-flight|bounded-hash|least-loaded)"
+                    .into(),
+            );
         }
     };
 
@@ -762,7 +811,7 @@ fn run_service_router_cli(original: &[String]) -> Result<(), String> {
         );
     }
 
-    let tun_options = service_router_tun::TunOptions::parse(args)?;
+    let tun_options = service_router_tun::TunOptions::parse(&options)?;
     let api_client_cfg = match api_addr {
         Some(addr) => {
             let client = ApiClientConfig::new(addr);
@@ -952,9 +1001,11 @@ fn run_service_router_cli(original: &[String]) -> Result<(), String> {
         ServiceRouter::start(cfg, pool).map_err(|e| format!("start service-router: {e}"))?;
     let print_ready = |line: std::fmt::Arguments<'_>| {
         if tun.is_some() {
-            let _ = writeln!(std::io::stdout().lock(), "{line}");
+            writeln!(std::io::stdout().lock(), "{line}")
+                .map_err(|e| format!("write service-router ready line: {e}"))
         } else {
             println!("{line}");
+            Ok(())
         }
     };
     if api_host_check {
@@ -963,7 +1014,7 @@ fn run_service_router_cli(original: &[String]) -> Result<(), String> {
             service_id,
             router.local_addr(),
             policy_str,
-        ));
+        ))?;
     } else {
         print_ready(format_args!(
             "rvisor-infra-edge service-router ready service_id={} listen={} policy={} backends={}{tun_suffix}",
@@ -971,7 +1022,7 @@ fn run_service_router_cli(original: &[String]) -> Result<(), String> {
             router.local_addr(),
             policy_str,
             backends.len()
-        ));
+        ))?;
     }
 
     if let Some(ms) = run_ms {
@@ -1171,6 +1222,8 @@ fn print_usage() {
          \x20 run [--region ID] [--internet ADDR] [--tunnel ADDR] [--inter-region ADDR] [--sni ADDR] [--run-ms MS]\n\
          \x20 service-router --listen ADDR --service-id ID --policy <round-robin|least-in-flight|bounded-hash|least-loaded> [--backend ADDR ...] [--drain-timeout-ms MS] [--expect-proxy-v2] [--tenant-id N] [--known-host HOST ...] [--bearer-token TOK ... | --public | --api ADDR [--router-token TOK | --api-token TOK | --api-token-file PATH] [--auth-poll-ms MS] [--api-host-check [--host-cache-ttl-ms MS] [--scale-from-zero [--wakeup-token TOK] [--cold-start-timeout-ms MS] [--load-report-ms MS]]] [--tls-remote-signer [--service-domain DOMAIN] --tls-cert HOST=CERT_ID:PATH [--tls-custom-cert HOST=CERT_ID:PATH ...]]] [--worker-threads N] [--run-ms MS]\n\
          \x20   [--tun NAME --tunnel-bind IP:PORT --tunnel-key-file PATH --region ID --edge-ingress-addr IPV6] (requires Linux CAP_NET_ADMIN and --api with a well-formed credential at startup; the key file holds a nonzero key of 64 hex digits with an optional final newline)\n\
+         \x20   Every service-router option that takes a value requires an operand. With or without --tun, write --option=VALUE when VALUE starts with --.\n\
+         \x20   The edge checks the TUN options and API credential before creating the device. Errors in other options can occur later. Every failed start releases the device.\n\
          \x20   The API's locations route accepts the admin key or the ingress signer token. Scoped router tokens are currently refused. Host lookup takes only a bearer token, so use the admin key as the bearer token (--router-token) when both calls are needed.\n\
          \x20   The edge brings up NAME with the fd00:7276:3::/48 ingress address as a /128. Configure the host route with: ip -6 route add fd00:7276::/48 dev NAME src IPV6\n\
          \x20   (with --api-host-check, the API directory owns pool membership and replaces --policy at the first applied lookup; --backend is refused; --scale-from-zero enables the cold-start coordinator and periodic load reporter, raising --cold-start-timeout-ms ceiling from 60000 ms to 600000 ms; --load-report-ms defaults to 5000, range 1000..=20000 so three periods fit the API's 60 s demand entry)\n\
@@ -1180,4 +1233,60 @@ fn print_usage() {
          \x20 bench-sni [--connections N] [--payload B] Measure SNI TCP proxy overhead\n\
          \x20 help                                    Show this usage message"
     );
+}
+
+#[cfg(test)]
+mod service_router_option_tests {
+    use super::*;
+
+    #[test]
+    fn value_lookups_have_service_router_option_boundaries() {
+        let source = include_str!("lib.rs")
+            .split_once("fn run_service_router_cli(")
+            .unwrap()
+            .1
+            .split_once("\nfn ")
+            .unwrap()
+            .0;
+        let compact: String = source.split_whitespace().collect();
+        for lookup in ["parse_str_flag(", "parse_all_str_flags(", "parse_u64_flag("] {
+            for call in compact.split(lookup).skip(1) {
+                let flag = call
+                    .split_once(',')
+                    .unwrap()
+                    .1
+                    .strip_prefix('"')
+                    .unwrap()
+                    .split_once('"')
+                    .unwrap()
+                    .0;
+                assert!(SERVICE_ROUTER_VALUE_FLAGS.contains(&flag), "missing {flag}");
+            }
+        }
+    }
+
+    #[test]
+    fn redaction_uses_the_validated_option_boundaries() {
+        let args = [
+            "--service-id=--tun",
+            "--router-token=--policy=secret",
+            "--bearer-token",
+            "second",
+        ]
+        .map(str::to_owned);
+        let options = service_router_options(&args).unwrap();
+        let mut masked = args.clone();
+        let credentials = ServiceRouterCredentials::redact(&options, &mut masked);
+        assert_eq!(credentials.router, Some("--policy=secret"));
+        assert_eq!(credentials.bearer, [b"second"]);
+        assert_eq!(
+            masked,
+            [
+                "--service-id=--tun",
+                "--router-token=<redacted>",
+                "--bearer-token",
+                "<redacted>"
+            ]
+        );
+    }
 }

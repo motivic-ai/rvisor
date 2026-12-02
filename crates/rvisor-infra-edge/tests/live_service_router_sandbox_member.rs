@@ -1736,6 +1736,38 @@ mod linux_e2e {
                     status.success(),
                     "router with closed stdout exited {status}"
                 );
+                let (reader, writer) = std::io::pipe().unwrap();
+                drop(reader);
+                let mut no_launcher = ChildGuard(
+                    command("edge0", bind, "60000")
+                        .stdout(writer)
+                        .stderr(Stdio::piped())
+                        .spawn()
+                        .unwrap(),
+                );
+                let status = no_launcher
+                    .wait(Duration::from_secs(5))
+                    .expect("router held the device after readiness failed");
+                let mut stderr = String::new();
+                no_launcher
+                    .0
+                    .stderr
+                    .take()
+                    .unwrap()
+                    .read_to_string(&mut stderr)
+                    .unwrap();
+                assert!(!stderr.contains("panicked"), "{stderr}");
+                assert_eq!(status.code(), Some(1), "{stderr}");
+                assert!(
+                    stderr.contains("write service-router ready line"),
+                    "{stderr}"
+                );
+                let interfaces = fs::read_to_string("/proc/net/dev").unwrap();
+                assert!(
+                    !interfaces
+                        .lines()
+                        .any(|line| line.trim_start().starts_with("edge0:"))
+                );
                 println!("RAN service_router_binary_routes_sandbox_port_via_tun");
             },
         );

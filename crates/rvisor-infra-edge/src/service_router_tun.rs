@@ -22,64 +22,30 @@ pub(super) struct TunOptions<'a> {
 }
 
 impl<'a> TunOptions<'a> {
-    pub(super) fn parse(args: &'a [String]) -> Result<Option<Self>, String> {
+    pub(super) fn parse(
+        options: &[super::ServiceRouterOption<'a>],
+    ) -> Result<Option<Self>, String> {
         let mut name = None;
         let mut bind = None;
         let mut key_file = None;
         let mut region = None;
         let mut ingress_addr = None;
         let mut first_tun_flag = None;
-        let mut words = args.iter().map(String::as_str);
-        while let Some(word) = words.next() {
-            let (flag, inline) = word
-                .split_once('=')
-                .map_or((word, None), |(k, v)| (k, Some(v)));
+        for option in options {
+            let flag = option.flag;
             let slot = match flag {
                 "--tun" => &mut name,
                 "--tunnel-bind" => &mut bind,
                 "--tunnel-key-file" => &mut key_file,
                 "--region" => &mut region,
                 "--edge-ingress-addr" => &mut ingress_addr,
-                "--api"
-                | "--api-token"
-                | "--api-token-file"
-                | "--auth-poll-ms"
-                | "--backend"
-                | "--bearer-token"
-                | "--cold-start-timeout-ms"
-                | "--drain-timeout-ms"
-                | "--hash-cookie"
-                | "--hash-header"
-                | "--host-cache-ttl-ms"
-                | "--known-host"
-                | "--listen"
-                | "--load-bound-pct"
-                | "--load-report-ms"
-                | "--load-ttl-ms"
-                | "--policy"
-                | "--router-token"
-                | "--run-ms"
-                | "--service-domain"
-                | "--service-id"
-                | "--tenant-id"
-                | "--tls-cert"
-                | "--tls-custom-cert"
-                | "--wakeup-token"
-                | "--worker-threads" => {
-                    if inline.is_none() {
-                        words.next();
-                    }
-                    continue;
-                }
                 _ => continue,
             };
-            let value = inline.or_else(|| words.next());
             if slot.is_none() {
-                *slot = Some(
-                    value
-                        .filter(|v| !v.is_empty() && !v.starts_with("--"))
-                        .ok_or_else(|| format!("{flag} requires a value"))?,
-                );
+                if option.value.is_empty() {
+                    return Err(format!("{flag} requires a value"));
+                }
+                *slot = Some(option.value);
             }
             first_tun_flag.get_or_insert(flag);
         }

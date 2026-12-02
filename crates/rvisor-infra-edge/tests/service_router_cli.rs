@@ -92,6 +92,13 @@ fn base_args(backend: SocketAddr) -> Vec<String> {
 }
 
 fn spawn_router_with_args(args: &[String]) -> (RouterChild, SocketAddr, String) {
+    spawn_router_with_stderr(args, None)
+}
+
+fn spawn_router_with_stderr(
+    args: &[String],
+    stderr: Option<Stdio>,
+) -> (RouterChild, SocketAddr, String) {
     let tmp = support::temp_dir::TempDir::new();
     let log = tmp.0.join("router.log");
     let file = File::create(&log).unwrap();
@@ -100,7 +107,7 @@ fn spawn_router_with_args(args: &[String]) -> (RouterChild, SocketAddr, String) 
             router_command()
                 .args(args)
                 .stdin(Stdio::null())
-                .stderr(file.try_clone().unwrap())
+                .stderr(stderr.unwrap_or_else(|| file.try_clone().unwrap().into()))
                 .stdout(file)
                 .spawn()
                 .expect("spawn service-router"),
@@ -303,6 +310,7 @@ struct MockDirectoryState {
     auth_polls: AtomicUsize,
     lookup_count: AtomicUsize,
     wake_count: AtomicUsize,
+    fail_wakeups: AtomicBool,
     version_poll_count: AtomicUsize,
 }
 
@@ -327,6 +335,7 @@ impl MockDirectoryApi {
             auth_polls: AtomicUsize::new(0),
             lookup_count: AtomicUsize::new(0),
             wake_count: AtomicUsize::new(0),
+            fail_wakeups: AtomicBool::new(false),
             version_poll_count: AtomicUsize::new(0),
         });
         let st = Arc::clone(&state);
@@ -403,6 +412,9 @@ impl MockDirectoryApi {
                 }
                 ("POST", "/v1/internal/ingress/wakeup") => {
                     st.wake_count.fetch_add(1, Ordering::AcqRel);
+                    if st.fail_wakeups.load(Ordering::Acquire) {
+                        return MockHttpResponse::json(500, "Internal Server Error", "{}");
+                    }
                     let ver = st.snap.lock().unwrap().version;
                     MockHttpResponse::wakeup_accepted(DEFAULT_DIRECTORY_EPOCH, ver)
                 }
@@ -724,6 +736,53 @@ fn cli_router_validates_load_report_ms_range() {
             "expected ready router with --load-report-ms {ok}, got: {ready:?}"
         );
     }
+}
+
+#[test]
+fn cli_router_keeps_reporting_after_stderr_closes() {
+    // Leave the backend request in flight across successive report periods.
+    let backend = TcpListener::bind("127.0.0.1:0").unwrap();
+    let api = MockDirectoryApi::start(
+        "cli",
+        0,
+        "cli.local",
+        DirSnapshot {
+            version: 1,
+            scale_from_zero: true,
+            hold_timeout_ms: None,
+            replicas: vec![(
+                "job-000g000000000001",
+                backend.local_addr().unwrap(),
+                "ready",
+            )],
+            stopped: false,
+        },
+    );
+    api.state.fail_wakeups.store(true, Ordering::Release);
+    let mut args = base_args_no_backend();
+    args.extend(
+        [
+            "--api",
+            &api.addr().to_string(),
+            "--api-host-check",
+            "--scale-from-zero",
+            "--load-report-ms",
+            "1000",
+            "--auth-poll-ms",
+            "50",
+        ]
+        .map(str::to_owned),
+    );
+    let (mut router, addr, _) = spawn_router_with_stderr(&args, Some(Stdio::piped()));
+    drop(router.child.0.stderr.take().unwrap());
+    api.wait_auth_ready();
+    let mut request = TcpStream::connect(addr).unwrap();
+    request
+        .write_all(b"GET / HTTP/1.1\r\nHost: cli.local\r\n\r\n")
+        .unwrap();
+    wait_until(Duration::from_secs(8), "second failed load report", || {
+        api.state.wake_count.load(Ordering::Acquire) >= 2
+    });
 }
 
 #[test]
@@ -1288,7 +1347,7 @@ fn cli_router_refuses_invalid_tun_credentials_before_device_creation() {
         (&["--router-token", " "], "--router-token"),
         (&["--router-token", "two words"], "--router-token"),
         (&["--router-token", "bad\x7fvalue"], "--router-token"),
-        (&["--router-token", "--invalid"], "--router-token"),
+        (&["--router-token=--invalid"], "--router-token"),
         (&["--router-token"], "--router-token"),
     ] {
         let args = token
@@ -1299,7 +1358,7 @@ fn cli_router_refuses_invalid_tun_credentials_before_device_creation() {
         let expected = if flag == "--api-token-file" {
             "is empty"
         } else if token.len() == 1 && token[0] == "--router-token" {
-            "--router-token requires a credential value"
+            "--router-token requires a value"
         } else {
             "--tun requires a well-formed API credential"
         };
@@ -1309,6 +1368,8 @@ fn cli_router_refuses_invalid_tun_credentials_before_device_creation() {
         );
         if let Some(value) = token
             .get(1)
+            .copied()
+            .or_else(|| token[0].split_once('=').map(|(_, v)| v))
             .filter(|value| flag != "--api-token-file" && !value.trim().is_empty())
         {
             assert!(!output.contains(value), "credential value in diagnostic");
@@ -1341,11 +1402,8 @@ fn cli_router_masks_credentials_in_other_options() {
                     !output.contains(SENTINEL),
                     "credential leaked after {option}"
                 );
-                if matches!(option, "--listen" | "--policy") {
-                    assert!(!out.status.success() && output.contains(&format!("invalid {option}")));
-                } else {
-                    assert!(out.status.success() && output.contains("service-router ready "));
-                }
+                assert!(!out.status.success() && !output.contains("ready"));
+                assert!(output.contains(&format!("{option} requires a value")));
             }
         }
         for value in [
@@ -1353,23 +1411,36 @@ fn cli_router_masks_credentials_in_other_options() {
             "--listen=CREDENTIAL_SENTINEL",
         ] {
             let out = run_cli([flag, value]);
+            assert_missing_value(&out, flag, true);
             let output = String::from_utf8([out.stdout, out.stderr].concat()).unwrap();
             assert!(!output.contains(SENTINEL), "credential operand leaked");
+
+            let out = run_cli([format!("{flag}={value}").as_str()]);
+            let output = String::from_utf8([out.stdout, out.stderr].concat()).unwrap();
+            assert!(!output.contains(SENTINEL), "inline credential leaked");
             assert!(out.status.success() && output.contains("service-router ready "));
         }
+        let out = run_cli([format!("--policy={flag}={SENTINEL}").as_str()]);
+        let output = String::from_utf8([out.stdout, out.stderr].concat()).unwrap();
+        assert!(!output.contains(SENTINEL));
+        assert!(
+            !out.status.success()
+                && output.contains("invalid --policy")
+                && !output.contains("ready")
+        );
     }
 }
 
-fn assert_missing_credential(out: Output, flag: &str) {
-    let output = String::from_utf8([out.stdout, out.stderr].concat()).unwrap();
-    assert!(
-        !out.status.success() && !output.contains("ready"),
-        "{output}"
-    );
-    assert!(
-        output.contains(&format!("{flag} requires a credential value")),
-        "{output}"
-    );
+fn assert_missing_value(out: &Output, flag: &str, option_shaped: bool) {
+    assert!(!out.status.success());
+    assert!(out.stdout.is_empty());
+    let mut message = format!("rvisor-infra-edge error: {flag} requires a value");
+    if option_shaped {
+        message.push_str(&format!(
+            " (write {flag}=VALUE for a value that starts with --)"
+        ));
+    }
+    assert_eq!(String::from_utf8_lossy(&out.stderr).trim_end(), message);
 }
 
 #[test]
@@ -1389,7 +1460,7 @@ fn cli_router_refuses_trailing_credential_before_environment_fallback() {
             Duration::from_secs(10),
         )
         .unwrap();
-        assert_missing_credential(out, flag);
+        assert_missing_value(&out, flag, false);
     }
 }
 
@@ -1400,28 +1471,139 @@ fn cli_router_refuses_tun_flags_as_credential_operands() {
             let inline = format!("{tun_flag}={value}");
             for word in [*tun_flag, inline.as_str()] {
                 let out = run_cli(["--api", "127.0.0.1:0", flag, word]);
-                assert_missing_credential(out, flag);
+                assert_missing_value(&out, flag, true);
             }
         }
     }
 }
 
 #[test]
-fn cli_router_accepts_tun_as_service_id() {
-    for args in [&["--service-id", "--tun"][..], &["--service-id=--tun"]] {
-        let out = run_cli(args.iter().copied());
-        assert!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        let stdout = String::from_utf8(out.stdout).unwrap();
-        let line = stdout.trim_end();
-        assert!(line.starts_with(
+fn cli_router_requires_equals_for_option_shaped_service_id() {
+    let out = run_cli(["--service-id", "--tun"]);
+    assert_missing_value(&out, "--service-id", true);
+    let out = run_cli(["--service-id=--tun"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let line = stdout.trim_end();
+    assert!(
+        line.starts_with(
             "rvisor-infra-edge service-router ready service_id=--tun listen=127.0.0.1:"
-        ));
-        assert!(line.ends_with(" policy=least-in-flight backends=0"));
+        )
+    );
+    assert!(line.ends_with(" policy=least-in-flight backends=0"));
+}
+
+#[test]
+fn cli_router_checks_boundaries_before_credentials_or_api_requests() {
+    const ARG: &str = "rvrt_argument_sentinel";
+    const ENV: &str = "rvrt_environment_sentinel";
+    let tmp = support::temp_dir::TempDir::new();
+    fs::write(tmp.0.join("--tun=edge0"), ARG).unwrap();
+    fs::write(tmp.0.join("key"), "aB".repeat(32)).unwrap();
+    let headers = Arc::new(Mutex::new(Vec::new()));
+    let received = Arc::clone(&headers);
+    let api = MockApiServer::start(Arc::new(move |req| {
+        received
+            .lock()
+            .unwrap()
+            .push(req.header("Authorization").map(str::to_owned));
+        MockHttpResponse::json(500, "Internal Server Error", "{}")
+    }));
+    let run = |tun, extra: &[&str]| {
+        let mut cmd = router_command();
+        cmd.current_dir(&tmp.0)
+            .env("RVISOR_ROUTER_TOKEN", ENV)
+            .args([
+                "service-router",
+                "--run-ms",
+                "1000",
+                "--api",
+                &api.addr().to_string(),
+            ]);
+        if tun {
+            cmd.args(tun_args("key")[..5].iter().flat_map(|&(k, v)| [k, v]));
+        }
+        command_output(cmd.args(extra), Duration::from_secs(10)).unwrap()
+    };
+
+    let token = format!("--router-token={ARG}");
+    let wakeup = format!("--wakeup-token={ARG}");
+    for (tun, extra, flag, option_shaped) in [
+        (
+            true,
+            vec![
+                "--policy=bounded-hash",
+                "--hash-header",
+                "--wakeup-token",
+                &token,
+            ],
+            "--hash-header",
+            true,
+        ),
+        (
+            true,
+            vec![
+                "--policy=bounded-hash",
+                "--hash-header",
+                "--wakeup-token",
+                "--router-token",
+                &format!("--service-id={ARG}"),
+            ],
+            "--hash-header",
+            true,
+        ),
+        (
+            true,
+            vec![
+                "--service-id",
+                "--wakeup-token",
+                "--router-token",
+                &format!("--policy={ARG}"),
+            ],
+            "--service-id",
+            true,
+        ),
+        (
+            true,
+            vec![&wakeup, "--api-token-file"],
+            "--api-token-file",
+            false,
+        ),
+        (
+            false,
+            vec![&wakeup, "--api-token-file", "--tun=edge0"],
+            "--api-token-file",
+            true,
+        ),
+        (false, vec![&token, "--listen"], "--listen", false),
+        (
+            false,
+            vec![&wakeup, "--router-token", "--listen", "127.0.0.1:0"],
+            "--router-token",
+            true,
+        ),
+    ] {
+        let out = run(tun, &extra);
+        for stream in [&out.stdout, &out.stderr] {
+            let text = String::from_utf8_lossy(stream);
+            assert!(!text.contains(ARG) && !text.contains(ENV));
+        }
+        assert_missing_value(&out, flag, option_shaped);
+        assert!(headers.lock().unwrap().is_empty(), "unexpected API request");
     }
+    let out = run(false, &["--api-token-file=--tun=edge0"]);
+    assert!(out.status.success());
+    let output = String::from_utf8([out.stdout, out.stderr].concat()).unwrap();
+    assert!(output.contains("service-router ready ") && !output.contains(" tun="));
+    assert!(!output.contains(ARG) && !output.contains(ENV));
+    let headers = headers.lock().unwrap();
+    assert!(!headers.is_empty());
+    let expected = format!("Bearer {ARG}");
+    assert!(headers.iter().all(|v| v.as_deref() == Some(&expected)));
 }
 
 #[test]

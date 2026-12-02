@@ -4247,22 +4247,19 @@ mod tests {
             "unflagged private-IPv6 reply must still be rejected by outbound ownership check"
         );
 
-        let icmp = |kind| {
-            crate::packet::build_ipv6_packet(
-                ip_a,
-                ingress_addr,
-                crate::packet::IPPROTO_ICMPV6,
-                &[kind, 0, 0, 0, 0, 0, 0, 0],
-            )
-        };
-        // Packet Too Big carries a four-byte MTU after the common ICMP header.
         let invoking_packet = tcp(ingress_addr, ip_a, tcp_flags::ACK, b"request");
-        let mut ptb = vec![2, 0, 0, 0, 0, 0, 5, 0]; // MTU 1280
-        ptb.extend_from_slice(&invoking_packet);
-        let packet_too_big = |len| {
+        let mut wrong_version = invoking_packet.clone();
+        wrong_version[0] = 0x40;
+        let unrelated = tcp(other_edge, ip_b, tcp_flags::ACK, b"request");
+        let icmp = |kind, quote: &[u8], len| {
             use rvisor_kernel_net::wire::{icmpv6_checksum, ip::IpAddrBytes};
 
-            let mut msg = ptb[..len].to_vec();
+            let mut msg = vec![kind, 0, 0, 0, 0, 0, 0, 0];
+            if kind == 2 {
+                msg[4..8].copy_from_slice(&1280u32.to_be_bytes());
+            }
+            msg.extend_from_slice(quote);
+            msg.truncate(len);
             let sum = icmpv6_checksum(
                 &IpAddrBytes::from_v6(ip_a),
                 &IpAddrBytes::from_v6(ingress_addr),
@@ -4279,12 +4276,18 @@ mod tests {
         for inner in [
             tcp(ip_a, ingress_addr, tcp_flags::SYN, &[]),
             rvisor_worker_switch::build_ipv6_udp_packet(ip_a, ingress_addr, 80, 40000, b"udp"),
-            icmp(128),
-            icmp(129),
-            packet_too_big(4),
-            packet_too_big(5),
-            packet_too_big(6),
-            packet_too_big(7),
+            icmp(128, &[], 8),
+            icmp(129, &[], 8),
+            icmp(2, &[], 4),
+            icmp(2, &[], 5),
+            icmp(2, &[], 6),
+            icmp(2, &[], 7),
+            icmp(2, &[], 8),
+            icmp(2, &invoking_packet, 8 + 39),
+            icmp(2, &wrong_version, 8 + 40),
+            icmp(2, &unrelated, 8 + 60),
+            icmp(2, &tcp(other_edge, ip_a, tcp_flags::ACK, &[]), 8 + 40),
+            icmp(2, &tcp(ingress_addr, ip_b, tcp_flags::ACK, &[]), 8 + 40),
         ] {
             let before = router.metrics().edge_ingress_reply_drops;
             let frame = encode_reply(job_a, TunnelFlags::EDGE_INGRESS, &inner);
@@ -4298,11 +4301,11 @@ mod tests {
             tcp(ip_a, ingress_addr, tcp_flags::SYN | tcp_flags::ACK, &[]),
             tcp(ip_a, ingress_addr, tcp_flags::FIN, &[]),
             tcp(ip_a, ingress_addr, tcp_flags::RST, &[]),
-            icmp(1),
-            icmp(2),
-            packet_too_big(ptb.len()),
-            icmp(3),
-            icmp(4),
+            icmp(1, &invoking_packet, 8 + 40),
+            icmp(2, &invoking_packet, 8 + 40),
+            icmp(2, &invoking_packet, 8 + invoking_packet.len()),
+            icmp(3, &invoking_packet, 8 + 40),
+            icmp(4, &invoking_packet, 8 + 40),
         ] {
             let frame = encode_reply(job_a, TunnelFlags::EDGE_INGRESS, &inner);
             assert_eq!(

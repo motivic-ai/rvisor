@@ -52,7 +52,7 @@ pub enum Ipv4TransportInfo {
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum Ipv6TransportInfo {
     Tcp { flags: u8 },
-    Icmpv6 { icmp_type: u8 },
+    Icmpv6 { icmp_type: u8, quotes_request: bool },
     Other,
 }
 
@@ -62,7 +62,10 @@ impl Ipv6TransportInfo {
         const ACK: u8 = 0x10;
         match self {
             Self::Tcp { flags } => flags & (SYN | ACK) != SYN,
-            Self::Icmpv6 { icmp_type: 1..=4 } => true,
+            Self::Icmpv6 {
+                icmp_type: 1..=4,
+                quotes_request: true,
+            } => true,
             _ => false,
         }
     }
@@ -285,9 +288,16 @@ fn parse_ipv6(pkt: &[u8]) -> Result<ParsedPacket, PacketParseError> {
                 Ipv6TransportInfo::Other
             }
         }
-        IPPROTO_ICMPV6 if payload.len() >= 8 => Ipv6TransportInfo::Icmpv6 {
-            icmp_type: payload[0],
-        },
+        IPPROTO_ICMPV6 if payload.len() >= 8 => {
+            let quote = &payload[8..];
+            Ipv6TransportInfo::Icmpv6 {
+                icmp_type: payload[0],
+                quotes_request: quote.len() >= 40
+                    && quote[0] >> 4 == 6
+                    && quote[8..24] == dst_octets
+                    && quote[24..40] == src_octets,
+            }
+        }
         _ => Ipv6TransportInfo::Other,
     };
     Ok(ParsedPacket::Ipv6 {
