@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! What the pager cache's fill unit costs: 256 KiB, 4 MiB and one blob (8 MiB), on the
 //! production cache behind its store adapter.
 //!
