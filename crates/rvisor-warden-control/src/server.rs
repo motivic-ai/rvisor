@@ -188,8 +188,10 @@ impl ControlHandle {
 
     /// Record that the guest declared application readiness via `/run/rvisor/ready` and
     /// broadcast [`WardenControlMessage::GuestReady`] (correlation id `0`) to every
-    /// connected client that has sent a frame and has not received it yet. A client
-    /// that sends its first frame later gets it once, after the answer to that frame.
+    /// connected client that has sent a frame the server decoded and has not received
+    /// it yet. A client that sends its first frame later gets it once, after the answer
+    /// the handler writes to that frame. A result that is delivered later (`ExecResult`,
+    /// `SnapshotCommitted`, `Exited`) may follow `GuestReady`, on any connection.
     ///
     /// Returns [`ControlError::InvalidState`] if called before [`Self::notify_ready`].
     /// Idempotent while running and a no-op once [`Self::notify_exited`] has run.
@@ -962,7 +964,8 @@ fn connection_loop(
 }
 
 /// Make a client whose frame was just handled eligible for `GuestReady`, and send it the one
-/// it missed if the guest was ready first. Runs after the reply so the reply comes first.
+/// it missed if the guest was ready first. Runs after the handler, so an answer the handler
+/// writes comes first; a result delivered later does not hold `GuestReady` back.
 fn mark_spoke(client_id: u64, conn: &ClientConn, shared: &Shared) -> bool {
     let frame = {
         let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());

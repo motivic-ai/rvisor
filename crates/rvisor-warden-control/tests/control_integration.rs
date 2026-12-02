@@ -1939,7 +1939,8 @@ fn guest_ready_reaches_a_client_only_after_its_first_frame() {
 
 /// Any first frame makes a client eligible, whatever the answer: a lease renewal and a refused
 /// start are in the broadcast when they came first, and get `GuestReady` once after their
-/// answer when the guest was ready first.
+/// answer when the guest was ready first. An exec whose result is still to come is in the
+/// broadcast too.
 #[test]
 fn guest_ready_follows_the_answer_to_any_first_frame() {
     let tmp = TempDir::new("rvisor-wc-guest-ready-any-frame");
@@ -1964,35 +1965,73 @@ fn guest_ready_follows_the_answer_to_any_first_frame() {
         lease_deadline_ms: 30_000,
     };
     let second_start = WardenControlMessage::StartColdBoot(sample_start(30_000));
-    let first_frame = |sock: &mut UnixStream, corr: u64, msg: &WardenControlMessage| {
-        write_frame(sock, corr, msg).unwrap();
-        match recv_msg(sock) {
-            (c, WardenControlMessage::RenewLeaseAck) => assert_eq!(c, corr),
-            (c, WardenControlMessage::Error { code, .. }) => {
-                assert_eq!((c, code), (corr, error_codes::INVALID_STATE));
-            }
-            other => panic!("first frame {corr}: {other:?}"),
-        }
+    let renewed = |sock: &mut UnixStream, corr: u64| {
+        write_frame(sock, corr, &renew).unwrap();
+        assert_eq!(recv_msg(sock), (corr, WardenControlMessage::RenewLeaseAck));
+    };
+    let refused = |sock: &mut UnixStream, corr: u64| {
+        write_frame(sock, corr, &second_start).unwrap();
+        let (c, reply) = recv_msg(sock);
+        assert!(
+            c == corr
+                && matches!(reply, WardenControlMessage::Error { code, .. } if code == error_codes::INVALID_STATE),
+            "{c} {reply:?}"
+        );
     };
 
     let mut early_renew = connect_client(&sock_path);
-    first_frame(&mut early_renew, 40, &renew);
+    renewed(&mut early_renew, 40);
     let mut early_refused = connect_client(&sock_path);
-    first_frame(&mut early_refused, 41, &second_start);
+    refused(&mut early_refused, 41);
+    let mut early_exec = connect_client(&sock_path);
+    let exec = rvisor_protocol::WardenExec {
+        argv: vec!["/bin/true".into()],
+        env: vec![],
+        workdir: None,
+        timeout_ms: rvisor_protocol::DEFAULT_EXEC_TIMEOUT_MS,
+    };
+    write_frame(&mut early_exec, 42, &WardenControlMessage::Exec(exec)).unwrap();
+    let Some(ControlCommand::Exec { client_id, .. }) =
+        server.recv_command_timeout(Duration::from_secs(2)).unwrap()
+    else {
+        panic!("expected the exec command");
+    };
 
     server.notify_guest_ready().unwrap();
-    for sock in [&mut starter, &mut early_renew, &mut early_refused] {
-        assert_eq!(recv_msg(sock), (0, WardenControlMessage::GuestReady));
+    for (who, sock) in [
+        ("starter", &mut starter),
+        ("renewal", &mut early_renew),
+        ("refused start", &mut early_refused),
+        ("exec", &mut early_exec),
+    ] {
+        assert_eq!(
+            recv_msg(sock),
+            (0, WardenControlMessage::GuestReady),
+            "{who}"
+        );
     }
+    let result = rvisor_protocol::WardenExecResult::Exited {
+        exit_code: 0,
+        stdout: vec![],
+        stderr: vec![],
+    };
+    server
+        .handle()
+        .notify_exec_result(client_id, 42, result.clone())
+        .unwrap();
+    assert_eq!(
+        recv_msg(&mut early_exec),
+        (42, WardenControlMessage::ExecResult(result))
+    );
 
     let mut late_renew = connect_client(&sock_path);
-    first_frame(&mut late_renew, 50, &renew);
+    renewed(&mut late_renew, 50);
     assert_eq!(
         recv_msg(&mut late_renew),
         (0, WardenControlMessage::GuestReady)
     );
     let mut late_refused = connect_client(&sock_path);
-    first_frame(&mut late_refused, 51, &second_start);
+    refused(&mut late_refused, 51);
     assert_eq!(
         recv_msg(&mut late_refused),
         (0, WardenControlMessage::GuestReady)
@@ -2002,6 +2041,7 @@ fn guest_ready_follows_the_answer_to_any_first_frame() {
         &mut starter,
         &mut early_renew,
         &mut early_refused,
+        &mut early_exec,
         &mut late_renew,
         &mut late_refused,
     ] {
