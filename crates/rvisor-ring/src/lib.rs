@@ -52,6 +52,7 @@ pub use ring::{
     HEADER_OFF_FLAGS, HEADER_OFF_HEAD, HEADER_OFF_MAGIC, HEADER_OFF_MAX_MSG_LEN,
     HEADER_OFF_PROD_STATE, HEADER_OFF_TAIL, HEADER_OFF_VERSION, MAX_CAPACITY, MIN_CAPACITY,
     MIN_RING_VERSION, MultiProducer, RING_MAGIC, RING_VERSION, RingConfig, RingConsumer,
-    RingProducer, ShmRing, StandbyRingConsumer, StandbyRingProducer, is_supported_ring_version,
+    RingProducer, SPIN_CLOCK_CHECK_INTERVAL, ShmRing, SpinPolicy, StandbyRingConsumer,
+    StandbyRingProducer, is_supported_ring_version,
 };
 pub use wake::EventFd;
