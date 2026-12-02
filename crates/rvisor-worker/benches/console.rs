@@ -28,7 +28,7 @@ use rvisor_protocol::console::{
 };
 use rvisor_protocol::{
     Attempt, BlobClass, BlobId, BlobTag, ExitReason, ExitRecord, FrameHeader, HashAlgorithm,
-    HostArch, JobId, JobLimits, JoinResponse, LeaderTerm, LeaseTerm, PROTOCOL_VERSION,
+    HostArch, JobId, JobLimits, JobRuntime, JoinResponse, LeaderTerm, LeaseTerm, PROTOCOL_VERSION,
     PlacementEpoch, PlacementRecord, RECORD_VERSION, SpawnBatch, SpawnItem, SpawnMode, SpawnSource,
     WardenControlMessage, WorkerMessage,
 };
@@ -442,6 +442,7 @@ impl Stack {
                 ),
             },
             mode: SpawnMode::Clone,
+            runtime: JobRuntime::Rvisor,
             limits: JobLimits {
                 cpu_millis: 10,
                 memory_mib: 1,
