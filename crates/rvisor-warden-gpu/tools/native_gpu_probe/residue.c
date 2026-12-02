@@ -46,6 +46,7 @@
 #include <string.h>
 #include <sys/prctl.h>
 #include <time.h>
+#include <unistd.h>
 
 #define MARK 0x5ca1ab1e0ddba11dULL
 #define PATTERN 0xa5c3f00dU
@@ -194,8 +195,12 @@ static int sweep(int scrub, uint64_t *buf, double start_ms, double init_ms) {
 
 int main(int argc, char **argv) {
     double start_ms = now_ms();
-    // Whoever runs the probe may be killed while it holds the card; it then goes too.
-    prctl(PR_SET_PDEATHSIG, SIGKILL);
+    // Whoever runs the probe may be killed while it holds the card; it then goes too. A
+    // runner that names itself in RESIDUE_PARENT is checked after the request, so a probe
+    // whose runner died before it does not start on the card.
+    if (prctl(PR_SET_PDEATHSIG, SIGKILL) != 0) fail("prctl");
+    const char *parent = getenv("RESIDUE_PARENT");
+    if (parent && (long)getppid() != strtol(parent, NULL, 10)) fail("the runner is gone");
     const char *mode = argc > 1 ? argv[1] : "";
     int whole = strcmp(mode, "sweep") == 0 || strcmp(mode, "scrub") == 0;
     int fills = strcmp(mode, "fill") == 0;
