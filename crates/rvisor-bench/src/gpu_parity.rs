@@ -1638,6 +1638,21 @@ fn check_clone_exit(exit: ExitRecord, job_id: JobId) -> Result<(), String> {
     Ok(())
 }
 
+/// The wall clock orders the source's launches against the clone's, so it may not step meanwhile.
+const CLOCK_STEP_LIMIT: Duration = Duration::from_secs(1);
+
+fn check_clock_step(from_real_ns: u64, to_real_ns: u64, mono: Duration) -> Result<(), String> {
+    match to_real_ns
+        .checked_sub(from_real_ns)
+        .map(Duration::from_nanos)
+    {
+        Some(wall) if wall.abs_diff(mono) <= CLOCK_STEP_LIMIT => Ok(()),
+        _ => Err(format!(
+            "the wall clock stepped during the clone ({from_real_ns} ns to {to_real_ns} ns over {mono:?})"
+        )),
+    }
+}
+
 fn spawn_warden(
     ctx: &WardenCtx<'_>,
     tmp: &Path,
@@ -1805,6 +1820,7 @@ fn restore_warden(
                 realtime_ns(),
                 "a clone launch after the device memory sample",
             )?;
+            check_clock_step(request, realtime_ns(), t0.elapsed())?;
         }
         RestoreTarget::Live => {}
         RestoreTarget::Stop(row) => {
@@ -2794,6 +2810,18 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn a_wall_clock_step_during_the_clone_fails_the_row() {
+        const S: u64 = 1_000_000_000;
+        let mono = Duration::from_secs(30);
+        assert_eq!(check_clock_step(10 * S, 40 * S, mono), Ok(()));
+        assert_eq!(check_clock_step(10 * S, 41 * S, mono), Ok(()));
+        assert_eq!(check_clock_step(10 * S, 39 * S, mono), Ok(()));
+        assert!(check_clock_step(10 * S, 42 * S, mono).is_err());
+        assert!(check_clock_step(10 * S, 38 * S, mono).is_err());
+        assert!(check_clock_step(10 * S, 9 * S, mono).is_err());
     }
 
     #[test]
