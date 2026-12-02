@@ -230,9 +230,12 @@ impl<L: ReplicatedLog + ?Sized> RaftDataLog<L> {
         expected_term: Option<LeaderTerm>,
     ) -> Result<u64, DataError> {
         self.check_leader()?;
+        // A caller with no term of its own is pinned to the term at this moment, which still
+        // refuses it if leadership changes before the actor takes the submission.
+        let term = expected_term.unwrap_or_else(|| self.log.leader_term());
         let pending = self
             .log
-            .submit_batch(payloads, expected_term)
+            .submit_batch(payloads, term)
             .map_err(|e| self.map_propose_error(e))?;
         let tok = self.next_pending_token.fetch_add(1, Ordering::Relaxed);
         self.pending_proposals

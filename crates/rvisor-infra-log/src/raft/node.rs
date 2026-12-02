@@ -151,13 +151,24 @@ impl PendingProposal {
 pub trait ReplicatedLog: Send + Sync {
     fn propose(&self, payload: Vec<u8>) -> Result<CommitReceipt, RaftError>;
     fn propose_batch(&self, payloads: Vec<Vec<u8>>) -> Result<Vec<CommitReceipt>, RaftError>;
-    /// Queue a batch onto the Raft actor without waiting for commit; two sequential calls
-    /// accepted in the same leader term are appended to the log in submission order.
+    /// Queue a batch without waiting for its commit. Two calls made one after the other are
+    /// appended in that order when both are accepted. `expected_term` is the term the caller
+    /// read when it started its sequence of submissions: once leadership has been lost, every
+    /// later submission of the sequence is refused, so no write commits over a refused one.
+    ///
+    /// The default is for logs that have no queue: it proposes and waits.
     fn submit_batch(
         &self,
         payloads: Vec<Vec<u8>>,
-        _expected_term: Option<LeaderTerm>,
+        expected_term: LeaderTerm,
     ) -> Result<PendingProposal, RaftError> {
+        let actual = self.leader_term();
+        if actual != expected_term {
+            return Ok(PendingProposal::ready(Err(RaftError::StaleLeaderTerm {
+                expected: expected_term,
+                actual,
+            })));
+        }
         Ok(PendingProposal::ready(self.propose_batch(payloads)))
     }
     fn read_index(&self) -> Result<u64, RaftError>;
@@ -642,8 +653,17 @@ impl<S: StateMachine> RaftNode<S> {
     /// Queue a batch of payloads onto the actor without waiting for commit.
     ///
     /// Two submissions made sequentially (from one thread or under a lock) are drained and
-    /// appended to the Raft log in that order whenever both are accepted in the same leader term.
+    /// appended to the Raft log in that order whenever both are accepted. A submission whose
+    /// `expected_term` is not the actor's term when it is drained is refused before append.
     pub fn submit_batch(
+        &self,
+        payloads: Vec<Vec<u8>>,
+        expected_term: LeaderTerm,
+    ) -> Result<PendingProposal, RaftError> {
+        self.submit(payloads, Some(expected_term))
+    }
+
+    fn submit(
         &self,
         payloads: Vec<Vec<u8>>,
         expected_term: Option<LeaderTerm>,
@@ -677,8 +697,7 @@ impl<S: StateMachine> RaftNode<S> {
         expected_term: Option<LeaderTerm>,
         timeout: Duration,
     ) -> Result<Vec<CommitReceipt>, RaftError> {
-        self.submit_batch(payloads, expected_term)?
-            .wait_timeout(timeout)
+        self.submit(payloads, expected_term)?.wait_timeout(timeout)
     }
 
     fn outcome_unknown(&self) -> RaftError {
@@ -863,7 +882,7 @@ impl<S: StateMachine> ReplicatedLog for RaftNode<S> {
     fn submit_batch(
         &self,
         payloads: Vec<Vec<u8>>,
-        expected_term: Option<LeaderTerm>,
+        expected_term: LeaderTerm,
     ) -> Result<PendingProposal, RaftError> {
         RaftNode::submit_batch(self, payloads, expected_term)
     }
@@ -2186,11 +2205,9 @@ mod tests {
 
         let term = node.leader_term();
         let first = node
-            .submit_batch(vec![b"first-a".to_vec(), b"first-b".to_vec()], Some(term))
+            .submit_batch(vec![b"first-a".to_vec(), b"first-b".to_vec()], term)
             .unwrap();
-        let second = node
-            .submit_batch(vec![b"second".to_vec()], Some(term))
-            .unwrap();
+        let second = node.submit_batch(vec![b"second".to_vec()], term).unwrap();
 
         let r1 = first.wait().unwrap();
         let r2 = second.wait().unwrap();
@@ -2222,7 +2239,9 @@ mod tests {
         let (node, mut actor) = RaftNode::build(config, NoopStateMachine, Some(b1)).unwrap();
 
         let mut effects = Vec::new();
-        let follower_pending = node.submit_batch(vec![b"x".to_vec()], None).unwrap();
+        let follower_pending = node
+            .submit_batch(vec![b"x".to_vec()], actor.core.current_term())
+            .unwrap();
         drain_queued_proposes(&mut actor, 0, &mut effects);
         assert!(matches!(
             follower_pending.wait(),
@@ -2261,7 +2280,7 @@ mod tests {
 
         // 3. Stale expected_term is rejected pre-append with StaleLeaderTerm.
         let stale = node
-            .submit_batch(vec![b"stale".to_vec()], Some(LeaderTerm(elect_term.0 + 1)))
+            .submit_batch(vec![b"stale".to_vec()], LeaderTerm(elect_term.0 + 1))
             .unwrap();
         drain_queued_proposes(&mut actor, now_ms, &mut effects);
         assert!(matches!(
@@ -2272,16 +2291,16 @@ mod tests {
 
         // 4. Two valid proposals append in order without committing yet (peer 2 silent).
         let p1 = node
-            .submit_batch(vec![b"in-flight-1".to_vec()], Some(elect_term))
+            .submit_batch(vec![b"in-flight-1".to_vec()], elect_term)
             .unwrap();
         let p2 = node
-            .submit_batch(vec![b"in-flight-2".to_vec()], Some(elect_term))
+            .submit_batch(vec![b"in-flight-2".to_vec()], elect_term)
             .unwrap();
         drain_queued_proposes(&mut actor, now_ms, &mut effects);
 
         // 5. Waiting with a short timeout before commit returns Timeout.
         let p_timeout = node
-            .submit_batch(vec![b"timeout".to_vec()], Some(elect_term))
+            .submit_batch(vec![b"timeout".to_vec()], elect_term)
             .unwrap();
         drain_queued_proposes(&mut actor, now_ms, &mut effects);
         assert!(matches!(
@@ -2296,7 +2315,7 @@ mod tests {
             .unwrap();
         actor.drain_effects(now_ms, &mut effects);
         let during_transfer = node
-            .submit_batch(vec![b"transfer".to_vec()], Some(elect_term))
+            .submit_batch(vec![b"transfer".to_vec()], elect_term)
             .unwrap();
         drain_queued_proposes(&mut actor, now_ms, &mut effects);
         assert!(matches!(
@@ -2325,19 +2344,21 @@ mod tests {
 
         // 8. Dropping the actor before processing resolves queued handle as OutcomeUnknown,
         //    and subsequent submit_batch after stop/drop returns NodeStopped immediately.
-        let orphan = node.submit_batch(vec![b"orphan".to_vec()], None).unwrap();
+        let orphan = node
+            .submit_batch(vec![b"orphan".to_vec()], elect_term)
+            .unwrap();
         drop(actor);
         assert!(matches!(
             orphan.wait(),
             Err(RaftError::OutcomeUnknown { .. })
         ));
         assert!(matches!(
-            node.submit_batch(vec![b"after-drop".to_vec()], None),
+            node.submit_batch(vec![b"after-drop".to_vec()], elect_term),
             Err(RaftError::NodeStopped)
         ));
         node.stopped.store(true, Ordering::Release);
         assert!(matches!(
-            node.submit_batch(vec![b"stopped".to_vec()], None),
+            node.submit_batch(vec![b"stopped".to_vec()], elect_term),
             Err(RaftError::NodeStopped)
         ));
         drop(b2);
