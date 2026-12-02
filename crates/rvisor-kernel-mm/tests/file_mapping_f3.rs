@@ -2934,11 +2934,18 @@ fn refused_mprotect_stops_at_the_first_refusal() {
         mm.handle_fault(as1, page, Access::WRITE).unwrap();
     }
 
+    let protects = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::clone(&protects);
+    platform.set_on_protect(Some(move |_, _| {
+        seen.fetch_add(1, Ordering::SeqCst);
+        false
+    }));
     platform.set_fail_protect_at(1);
     assert_eq!(
         mm.mprotect(&thread, as1, va, 5 * PAGE_U64, Prot::READ),
         Err(MmError::Platform(PlatformError::InvalidArgument))
     );
+    assert_eq!(protects.load(Ordering::SeqCst), 1);
     for page in pages {
         assert_eq!(mm.installed_prot(as1, page), Ok(Some(rw)));
     }
