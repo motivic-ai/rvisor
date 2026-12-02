@@ -60,7 +60,7 @@ pub use worker::{
     AdmitDecision, AuthenticatedSnapshotRequest, AuthenticatedTerminateRequest, CancelRequest,
     CancelResponse, CancelStatus, ConsoleAttachRequest, ConsoleAttachResponse, ConsoleReadRequest,
     ConsoleReadResponse, ConsoleStatus, DrainRequest, DrainResponse, ExitReport, FrameHeader,
-    HostArch, HostProbe, JobLimits, JoinRequest, JoinResponse, LeaseRenewRequest,
+    HostArch, HostCapabilities, HostProbe, JobLimits, JoinRequest, JoinResponse, LeaseRenewRequest,
     LeaseRenewResponse, ReadyOutcome, RefusalReason, ShardWatermark, SnapshotMode, SnapshotParts,
     SnapshotRequest, SnapshotResponse, SnapshotStatus, SpawnAdmitReply, SpawnBatch, SpawnItem,
     SpawnMode, SpawnReadyEvent, SpawnSource, TelemetryBatch, TerminateRequest, TerminateResponse,
@@ -89,13 +89,14 @@ pub const DEFAULT_ATTACH_TICKET_TTL_MS: u64 = 60_000;
 
 /// Current wire protocol version.
 ///
-/// Only version 5 is accepted on the wire (`MIN_SUPPORTED_PROTOCOL_VERSION == PROTOCOL_VERSION`);
+/// Only version 6 is accepted on the wire (`MIN_SUPPORTED_PROTOCOL_VERSION == PROTOCOL_VERSION`);
 /// every frame — including `JoinRequest` (which always carries `tunnel_addr` and `gpu_classes`),
-/// `SpawnBatch` (which always carries `tenant_id`, `environment_id`, `mesh_ids`, and all
-/// `SpawnSource` variants), console messages, exec messages, and warden control frames — is
-/// encoded at version 5, and any frame header with a different version is refused with
-/// [`WireError::UnsupportedVersion`] before its payload is inspected.
-pub const PROTOCOL_VERSION: u16 = 5;
+/// `SpawnBatch` (which always carries `runtime`, `tenant_id`, `environment_id`, `mesh_ids`, and
+/// all `SpawnSource` variants), console messages, exec messages, and warden control frames — is
+/// encoded at version 6, and any frame header with a different version is refused with
+/// [`WireError::UnsupportedVersion`] before its payload is inspected. Version 6 added
+/// `SpawnItem::runtime`.
+pub const PROTOCOL_VERSION: u16 = 6;
 
 /// Version of a frame built without naming one (`encode_frame`).
 ///
@@ -120,9 +121,8 @@ pub const CONSOLE_PROTOCOL_VERSION: u16 = PROTOCOL_VERSION;
 pub const MIN_SUPPORTED_PROTOCOL_VERSION: u16 = PROTOCOL_VERSION;
 
 /// Wire version for `JoinRequest` carrying `HostProbe::gpu_classes`. Equal to
-/// [`PROTOCOL_VERSION`]; every `JoinRequest` now carries `gpu_classes` at version 5, and frames
-/// below [`PROTOCOL_VERSION`] (including old version-4 joins without `tunnel_addr`) are refused
-/// at header decode.
+/// [`PROTOCOL_VERSION`]; every `JoinRequest` carries `gpu_classes`, and frames below
+/// [`PROTOCOL_VERSION`] are refused at header decode.
 pub const JOIN_GPU_CLASSES_VERSION: u16 = PROTOCOL_VERSION;
 
 /// Current fixed-layout persisted log record version.

@@ -463,6 +463,23 @@ impl JobId {
         self.shard == 0 && self.sequence == 0
     }
 
+    /// Number of low bits of [`Self::private_network_id`] that hold `sequence`.
+    pub const PRIVATE_NETWORK_SEQUENCE_BITS: u32 = 47;
+
+    /// The id of this job's private home network: `shard << 47 | sequence`.
+    ///
+    /// No two jobs share one, it is never zero (which a record uses for "not set"), and bit
+    /// 63 is clear, so it is never a mesh id ([`crate::MESH_ID_BIT`]). The worker registers a
+    /// job on its switch with this value and a location record for the job carries the same
+    /// one. `None` for the zero sentinel and when `sequence` does not fit in 47 bits: such a
+    /// job is refused, never given a truncated id.
+    pub const fn private_network_id(self) -> Option<u64> {
+        if self.is_zero() || self.sequence >> Self::PRIVATE_NETWORK_SEQUENCE_BITS != 0 {
+            return None;
+        }
+        Some(((self.shard as u64) << Self::PRIVATE_NETWORK_SEQUENCE_BITS) | self.sequence)
+    }
+
     /// Encode as 10 little-endian bytes (`[shard: u16, sequence: u64]`).
     pub const fn to_le_bytes(self) -> [u8; Self::WIRE_LEN] {
         let s = self.shard.to_le_bytes();
@@ -633,6 +650,32 @@ mod tests {
             }
         }
         assert_eq!(valid_count, 32);
+    }
+
+    #[test]
+    fn private_network_id_is_shard_then_47_bits_of_sequence_and_never_a_mesh_id() {
+        const MAX_SEQUENCE: u64 = (1 << 47) - 1;
+        let vectors = [
+            (JobId::ZERO, None),
+            (JobId::new(0, 400), Some(400)),
+            (JobId::new(1, 0), Some(0x0000_8000_0000_0000)),
+            (JobId::new(0x0401, 7), Some(0x0200_8000_0000_0007)),
+            (JobId::new(0, MAX_SEQUENCE), Some(0x0000_7fff_ffff_ffff)),
+            (
+                JobId::new(u16::MAX, MAX_SEQUENCE),
+                Some(0x7fff_ffff_ffff_ffff),
+            ),
+            (JobId::new(0, MAX_SEQUENCE + 1), None),
+            (JobId::new(u16::MAX, u64::MAX), None),
+        ];
+        for (job_id, expected) in vectors {
+            assert_eq!(job_id.private_network_id(), expected, "{job_id:?}");
+            if let Some(network_id) = expected {
+                assert_eq!(network_id & crate::MESH_ID_BIT, 0, "{job_id:?}");
+            }
+        }
+        const AT_COMPILE_TIME: Option<u64> = JobId::new(2, 3).private_network_id();
+        assert_eq!(AT_COMPILE_TIME, Some(0x0001_0000_0000_0003));
     }
 
     #[test]
