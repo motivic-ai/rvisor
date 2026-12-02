@@ -3513,8 +3513,7 @@ impl DataService {
                 && placement_epoch < current_epoch
             {
                 return Err(DataError::FencingTokenStale(format!(
-                    "job ({}, {}) placement_epoch {placement_epoch} < active epoch {current_epoch}",
-                    job_id.shard, job_id.sequence
+                    "{job_id} placement_epoch {placement_epoch} < active epoch {current_epoch}"
                 )));
             }
             sessions.reserve(ttl_ms, now_ms)
@@ -8738,5 +8737,57 @@ mod tests {
         assert!(restored.needs_leader_tick());
         let report = svc.reaper_verify_coverage();
         assert!(report.is_complete(), "{report:?}");
+    }
+
+    /// `register_in` looks at the entry's state before it takes the registry's lock and again
+    /// under it. A retire that gets the lock in between must win.
+    #[test]
+    fn a_register_that_waits_for_the_lock_behind_a_retire_does_not_put_the_entry_back() {
+        let svc = DataService::in_memory();
+        let oid = svc
+            .create_or_open_internal(CreateOrOpenReq::named(ObjectKind::Queue, "ns", "q"))
+            .unwrap()
+            .object_id;
+        let entry = Arc::clone(&svc.catalog.read().unwrap().by_id[&oid]);
+        assert_eq!(entry.reaper_state.load(Ordering::Acquire), REAPER_IDLE);
+
+        let held = svc.reaper.leader.lock().unwrap();
+        std::thread::scope(|s| {
+            let registering = s.spawn(|| svc.reaper.register_leader(&entry));
+            // Long enough for the register to pass its first look and wait for the lock. If it
+            // has not, it sees the retired state at once and the test passes without the race.
+            std::thread::sleep(Duration::from_millis(100));
+            // What `retire` does while it holds the lock.
+            entry.reaper_state.store(REAPER_RETIRED, Ordering::Release);
+            drop(held);
+            registering.join().unwrap();
+        });
+
+        assert!(svc.reaper.leader.lock().unwrap().is_empty());
+        assert_eq!(entry.reaper_state.load(Ordering::Acquire), REAPER_RETIRED);
+    }
+
+    /// An expiry popped for one entry must not delete another entry that holds the same object
+    /// id by then (a restore to an older snapshot issues ids again).
+    #[test]
+    fn a_standalone_expiry_for_a_replaced_entry_leaves_the_object_that_has_its_id() {
+        let svc = DataService::in_memory();
+        let oid = svc
+            .create_or_open_internal(CreateOrOpenReq::named(ObjectKind::Queue, "ns", "q"))
+            .unwrap()
+            .object_id;
+        let key = svc.catalog.read().unwrap().by_id[&oid].reaper_key;
+        svc.reaper
+            .standalone
+            .lock()
+            .unwrap()
+            .insert((0, oid, key + 1));
+
+        svc.tick_reaper();
+
+        assert!(svc.reaper.standalone.lock().unwrap().is_empty());
+        let cat = svc.catalog.read().unwrap();
+        assert!(cat.by_id.contains_key(&oid));
+        assert_eq!(cat.get_by_name("ns", "q"), Some(oid));
     }
 }
