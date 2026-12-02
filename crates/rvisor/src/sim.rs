@@ -21,8 +21,9 @@ use rvisor_sdk::{
     JobTier, JsonObject, JsonValue, PlacementEpoch, PreemptionOutcome, RevokedServiceToken,
     SandboxExit, SandboxInfo, ServiceTokenList, ServiceTokenMetadata, ServiceTokenScope,
     SnapshotMode, SnapshotResponse, TerminateOutcome, TerminateResponse, WorkerInfo, encode_hex,
-    generate_request_id, parse_create_mode, parse_digest, parse_job_id, parse_job_runtime,
-    parse_job_tier, parse_json, parse_kv_lines, parse_preemption_outcome, parse_request_id,
+    format_worker_id, generate_request_id, parse_create_mode, parse_digest, parse_job_id,
+    parse_job_runtime, parse_job_tier, parse_json, parse_kv_lines, parse_preemption_outcome,
+    parse_request_id,
 };
 
 const MAX_HEADER_LINE_BYTES: usize = 16 * 1024;
@@ -1965,7 +1966,12 @@ fn handle_list_workers(state: &SimState, wants_json: bool) -> RawResponse {
         let mut out = String::new();
         let _ = writeln!(out, "count={}", workers.len());
         for w in &workers {
-            let _ = writeln!(out, "worker_id={} state={}", w.worker_id, w.state);
+            let _ = writeln!(
+                out,
+                "worker_id={} state={}",
+                format_worker_id(w.worker_id),
+                w.state
+            );
         }
         RawResponse::text(200, "OK", out)
     }

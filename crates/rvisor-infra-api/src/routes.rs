@@ -24,6 +24,7 @@ use rvisor_protocol::{
     JobCreateRequest, JobId, JobKind, JobRuntime, JobTier, PROTOCOL_VERSION, PlacementEpoch,
     PlacementRecord, PreemptionOutcome, RECORD_VERSION, RequestId, ShardId, SnapshotMode,
     SnapshotParts, SnapshotRequest, SnapshotStatus, TerminateRequest, TerminateStatus, WorkerId,
+    format_worker_id,
 };
 
 use crate::backend::{BackendError, LogBackend};
@@ -2768,7 +2769,7 @@ fn handle_list_sandboxes(auth: AuthIdentity, state: &ApiState, wants_json: bool)
                 job_runtime_str(job.runtime),
             );
             if job.worker_id != 0 {
-                let _ = write!(out, " worker_id={}", job.worker_id);
+                let _ = write!(out, " worker_id={}", format_worker_id(job.worker_id));
             }
             if !job.control_endpoint.is_empty() {
                 let _ = write!(out, " control_endpoint={}", job.control_endpoint);
@@ -2800,7 +2801,9 @@ fn handle_list_workers(state: &ApiState, wants_json: bool) -> HttpResponse {
             let _ = write!(
                 out,
                 "worker_id={} state={} endpoint={}",
-                w.worker_id, w_state, w.listen_addr
+                format_worker_id(w.worker_id),
+                w_state,
+                w.listen_addr
             );
             if !w.tunnel_addr.is_empty() {
                 let _ = write!(out, " tunnel_addr={}", w.tunnel_addr);
@@ -2839,7 +2842,9 @@ fn handle_list_workers(state: &ApiState, wants_json: bool) -> HttpResponse {
             let _ = write!(
                 out,
                 "worker_id={} state={} endpoint={}",
-                w.worker_id, w_state, w.listen_addr
+                format_worker_id(w.worker_id),
+                w_state,
+                w.listen_addr
             );
             if !w.tunnel_addr.is_empty() {
                 let _ = write!(out, " tunnel_addr={}", w.tunnel_addr);
@@ -3435,14 +3440,15 @@ pub(crate) fn resolve_worker(
     let Some(worker) = worker else {
         return Err(WorkerLookupError::NotFound(format!(
             "hosting worker {} for sandbox {} is not registered",
-            placement.worker_id, job_id
+            format_worker_id(placement.worker_id),
+            job_id
         )));
     };
 
     if worker.listen_addr.trim().is_empty() {
         return Err(WorkerLookupError::NotFound(format!(
             "worker {} has no listen_addr registered",
-            worker.worker_id
+            format_worker_id(worker.worker_id)
         )));
     }
     Ok(worker)
@@ -3745,7 +3751,10 @@ impl SandboxView {
             obj.insert("runtime".into(), JsonValue::from(job_runtime_str(rt)));
         }
         if let Some(w) = self.worker_id {
-            obj.insert("worker_id".into(), JsonValue::from(w));
+            obj.insert(
+                "worker_id".into(),
+                JsonValue::from(format_worker_id(w).to_string()),
+            );
         }
         if let Some(a) = self.attempt {
             obj.insert("attempt".into(), JsonValue::from(a.0));
@@ -3809,7 +3818,7 @@ impl SandboxView {
             let _ = writeln!(out, "runtime={}", job_runtime_str(rt));
         }
         if let Some(w) = self.worker_id {
-            let _ = writeln!(out, "worker_id={w}");
+            let _ = writeln!(out, "worker_id={}", format_worker_id(w));
         }
         if let Some(a) = self.attempt {
             let _ = writeln!(out, "attempt={}", a.0);
@@ -3890,7 +3899,10 @@ pub(crate) fn job_summary_to_json(job: &JobSummary) -> JsonValue {
         JsonValue::from(job_runtime_str(job.runtime)),
     );
     if job.worker_id != 0 {
-        obj.insert("worker_id".into(), JsonValue::from(job.worker_id));
+        obj.insert(
+            "worker_id".into(),
+            JsonValue::from(format_worker_id(job.worker_id).to_string()),
+        );
     }
     if job.attempt.0 != 0 {
         obj.insert("attempt".into(), JsonValue::from(job.attempt.0));
@@ -3918,7 +3930,10 @@ pub(crate) fn job_summary_to_json(job: &JobSummary) -> JsonValue {
 
 pub(crate) fn membership_worker_to_json(w: &MembershipWorkerView) -> JsonValue {
     let mut obj = JsonObject::new();
-    obj.insert("worker_id".into(), JsonValue::from(w.worker_id));
+    obj.insert(
+        "worker_id".into(),
+        JsonValue::from(format_worker_id(w.worker_id).to_string()),
+    );
     obj.insert(
         "state".into(),
         JsonValue::from(if w.draining { "draining" } else { "ready" }),
@@ -3966,7 +3981,10 @@ pub(crate) fn membership_worker_to_json(w: &MembershipWorkerView) -> JsonValue {
 
 pub(crate) fn worker_summary_to_json(w: &WorkerSummary) -> JsonValue {
     let mut obj = JsonObject::new();
-    obj.insert("worker_id".into(), JsonValue::from(w.worker_id));
+    obj.insert(
+        "worker_id".into(),
+        JsonValue::from(format_worker_id(w.worker_id).to_string()),
+    );
     obj.insert(
         "state".into(),
         JsonValue::from(if w.draining { "draining" } else { "ready" }),
