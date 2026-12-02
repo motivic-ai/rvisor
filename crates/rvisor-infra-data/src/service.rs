@@ -74,9 +74,27 @@ const WAL_CMD_FUTURE_SUBSCRIBE: u8 = 18;
 const WAL_CMD_FUTURE_ACK: u8 = 19;
 const WAL_CMD_RING_APPEND_INLINE: u8 = 20;
 thread_local! {
+    static JOB_CALLER: std::cell::Cell<Option<(JobId, JobFence)>> = const { std::cell::Cell::new(None) };
     /// Whether the request running on this thread is already backed by the log: it handed an
     /// entry to `DataLog::append`, or confirmed leadership itself.
     static CONFIRMED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+struct JobCallerGuard(Option<(JobId, JobFence)>);
+
+impl JobCallerGuard {
+    fn enter(caller: Caller<'_>) -> Self {
+        Self(JOB_CALLER.replace(match caller {
+            Caller::Job(grant) => Some((grant.grant().job_id, grant.fence())),
+            _ => None,
+        }))
+    }
+}
+
+impl Drop for JobCallerGuard {
+    fn drop(&mut self) {
+        JOB_CALLER.set(self.0);
+    }
 }
 
 // Session commands are written in Raft mode; `WAL_CMD_SESSION_OPEN_FENCED` is always persisted
@@ -890,6 +908,9 @@ pub struct DataService {
     grant_check: OnceLock<GrantCheck>,
     /// One cell per job with a presented grant, counted up whenever the job's fence rises.
     grant_fences: Mutex<HashMap<JobId, Arc<FenceCell>>>,
+    /// Readers compare serving fences. Replacement owns the writer until its tail is applied.
+    /// False after a failed replay over a replaced snapshot, until recovery completes.
+    fences_ready: RwLock<bool>,
     grant_refused_expired: AtomicU64,
     grant_refused_fenced: AtomicU64,
     remote_regions: RemoteRegionPool,
@@ -943,6 +964,7 @@ impl DataService {
             fenced_session_gate: Mutex::new(()),
             grant_check: OnceLock::new(),
             grant_fences: Mutex::new(HashMap::new()),
+            fences_ready: RwLock::new(true),
             grant_refused_expired: AtomicU64::new(0),
             grant_refused_fenced: AtomicU64::new(0),
             remote_regions,
@@ -964,9 +986,10 @@ impl DataService {
         // `state_snapshot()` and `replay_from()` see every entry committed in prior terms.
         let mut linearized_term = 0u64;
         if svc.log.is_replicated() && svc.log.is_leader() {
+            let term = svc.log.leader_term().0;
             match svc.log.linearize_barrier() {
                 Ok(_) => {
-                    linearized_term = svc.log.leader_term().0;
+                    linearized_term = term;
                 }
                 Err(DataError::NotLeader { .. }) => {}
                 Err(err) => return Err(err),
@@ -974,7 +997,8 @@ impl DataService {
         }
 
         svc.sync_from_log_inner(true)?;
-        if linearized_term != 0 && svc.log.is_leader() {
+        if linearized_term != 0 && svc.log.is_leader() && svc.log.leader_term().0 == linearized_term
+        {
             svc.synced_leader_term
                 .store(linearized_term, Ordering::Release);
         }
@@ -1028,10 +1052,10 @@ impl DataService {
             .failover_sync_mu
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        let term = self.log.leader_term().0;
         let _barrier = self.log.linearize_barrier()?;
         let applied = self.sync_from_log_inner(true)?;
-        let term = self.log.leader_term().0;
-        if term != 0 && self.log.is_leader() {
+        if term != 0 && self.log.is_leader() && self.log.leader_term().0 == term {
             self.synced_leader_term.store(term, Ordering::Release);
         }
         Ok(applied)
@@ -1048,13 +1072,15 @@ impl DataService {
     }
 
     fn sync_from_log_inner(&self, force_snapshot_replace: bool) -> Result<u64, DataError> {
+        let mut ready = self.fences_ready.write().unwrap_or_else(|e| e.into_inner());
         let mut applied_guard = self.applied_index.lock().unwrap_or_else(|e| e.into_inner());
         let mut max_applied = *applied_guard;
 
         if let Some((snap_idx, snap_bytes)) = self.log.state_snapshot()?
-            && (force_snapshot_replace || snap_idx > max_applied)
+            && (force_snapshot_replace || !*ready || snap_idx > max_applied)
         {
             let (restored_idx, _restored_term) = self.restore_snapshot_unlocked(&snap_bytes)?;
+            *ready = false;
             max_applied = restored_idx.max(snap_idx);
             *applied_guard = max_applied;
         }
@@ -1069,6 +1095,7 @@ impl DataService {
             max_applied = entry.index;
         }
         *applied_guard = max_applied;
+        *ready = true;
         Ok(max_applied)
     }
 
@@ -1097,7 +1124,7 @@ impl DataService {
         let _barrier = self.log.linearize_barrier()?;
         self.sync_from_log_inner(true)?;
         let confirmed_term = self.log.leader_term().0;
-        if confirmed_term != 0 && self.log.is_leader() {
+        if confirmed_term == term && term != 0 && self.log.is_leader() {
             self.synced_leader_term
                 .store(confirmed_term, Ordering::Release);
         }
@@ -1860,6 +1887,7 @@ impl DataService {
     ) -> Result<T, DataError> {
         let started = self.cfg.time_durable_writes.then(Instant::now);
         let res = commit();
+        CONFIRMED.set(true);
         if let Some(started) = started {
             let t = &self.durable_timing;
             t.commits.fetch_add(1, Ordering::Relaxed);
@@ -1879,9 +1907,33 @@ impl DataService {
         }
     }
 
+    fn serving_fences(&self) -> Result<std::sync::RwLockReadGuard<'_, bool>, DataError> {
+        let ready = self.fences_ready.read().unwrap_or_else(|e| e.into_inner());
+        if !*ready {
+            return Err(DataError::Draining(
+                "job fences are awaiting log recovery".into(),
+            ));
+        }
+        Ok(ready)
+    }
+
+    /// Keep the compare and the WAL handoff on the same side of any raise.
+    fn order_job_write<T>(
+        &self,
+        append: impl FnOnce() -> Result<T, DataError>,
+    ) -> Result<T, DataError> {
+        if let Some((job, fence)) = JOB_CALLER.get() {
+            let _view = self.serving_fences()?;
+            let cell = self.fence_cell(job);
+            let _order = cell.order.read().unwrap_or_else(|e| e.into_inner());
+            self.compare_grant_fence(job, fence)?;
+            return append();
+        }
+        append()
+    }
+
     fn commit_wal_bytes(&self, wal_payload: &[u8]) -> Result<u64, DataError> {
-        CONFIRMED.set(true);
-        let idx = self.timed_commit(|| self.log.append(wal_payload))?;
+        let idx = self.order_job_write(|| self.timed_commit(|| self.log.append(wal_payload)))?;
         if self.log.is_replicated() {
             let mut applied = self.applied_index.lock().unwrap_or_else(|e| e.into_inner());
             if idx > *applied {
@@ -1892,8 +1944,8 @@ impl DataService {
     }
 
     fn commit_wal_batch(&self, wal_payloads: &[Vec<u8>]) -> Result<u64, DataError> {
-        CONFIRMED.set(true);
-        let indices = self.timed_commit(|| self.log.append_batch(wal_payloads))?;
+        let indices =
+            self.order_job_write(|| self.timed_commit(|| self.log.append_batch(wal_payloads)))?;
         let last_idx = indices.last().copied().unwrap_or(0);
         if self.log.is_replicated() && last_idx > 0 {
             let mut applied = self.applied_index.lock().unwrap_or_else(|e| e.into_inner());
@@ -1972,11 +2024,13 @@ impl DataService {
         let (wal_idx, sync_tok) = {
             let _gate = self.durable_gate(entry);
             self.ensure_object_logged(entry)?;
-            let (idx, tok) = if wal_prefix.is_empty() {
-                self.log.append_enqueue(wal_payload)?
-            } else {
-                self.log.append_enqueue_prefixed(wal_prefix, wal_payload)?
-            };
+            let (idx, tok) = self.order_job_write(|| {
+                if wal_prefix.is_empty() {
+                    self.log.append_enqueue(wal_payload)
+                } else {
+                    self.log.append_enqueue_prefixed(wal_prefix, wal_payload)
+                }
+            })?;
             if tok == 0 {
                 entry.pending_applies.wait_empty();
                 return Ok(apply_fn());
@@ -2111,6 +2165,10 @@ impl DataService {
 
     /// Verify the signed grant a connection presented with `GrantPresent`.
     pub fn verify_grant(&self, bytes: &[u8]) -> Result<JobGrant, DataError> {
+        self.admit_grant(self.decode_grant(bytes)?)
+    }
+
+    pub(crate) fn decode_grant(&self, bytes: &[u8]) -> Result<DataGrant, DataError> {
         let Some(check) = self.grant_check.get() else {
             return Err(DataError::InvalidArgument(
                 "this node was not given grant keys".into(),
@@ -2122,6 +2180,10 @@ impl DataService {
             .map_err(|err| match err {
                 DataGrantError::TooLarge | DataGrantError::Malformed(_) => {
                     DataError::InvalidArgument(err.to_string())
+                }
+                DataGrantError::Expired => {
+                    self.grant_refused_expired.fetch_add(1, Ordering::Relaxed);
+                    DataError::Unauthorized(err.to_string())
                 }
                 _ => DataError::Unauthorized(err.to_string()),
             })?;
@@ -2136,32 +2198,35 @@ impl DataService {
                 "a grant cannot name a reserved namespace".into(),
             ));
         }
-        self.admit_grant(grant)
+        Ok(grant)
     }
 
     /// Holds the grant to its job's fence: below it the grant is refused, above it the fence is
     /// raised (and committed) before the grant is accepted.
-    fn admit_grant(&self, grant: DataGrant) -> Result<JobGrant, DataError> {
+    pub(crate) fn admit_grant(&self, grant: DataGrant) -> Result<JobGrant, DataError> {
         let job_id = grant.job_id;
         let fence = JobFence {
             incarnation: grant.incarnation,
             epoch: grant.epoch.0,
         };
-        // The fence is read from what the group committed: a leader resyncs first, as it does
-        // before any write, and another member catches up with its log and can only accept a
-        // grant that raises nothing (its commit of a raise is refused with `NotLeader`).
         if self.log.is_replicated() {
-            if self.log.is_leader() {
-                self.ensure_leader_synced()?;
-            } else {
-                self.sync_from_log()?;
+            self.log.check_leader()?;
+            self.ensure_leader_synced()?;
+            self.log.linearize_barrier()?;
+            // A barrier in a later term cannot certify the serving state synced in an earlier one.
+            if self.synced_leader_term.load(Ordering::Acquire) != self.log.leader_term().0 {
+                return Err(DataError::Timeout(
+                    "leader term changed during grant admission".into(),
+                ));
             }
         }
-        let cell = self.fence_cell(job_id);
         let _gate = self
             .fenced_session_gate
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        let _view = self.serving_fences()?;
+        let cell = self.fence_cell(job_id);
+        let order = cell.order.write().unwrap_or_else(|e| e.into_inner());
         let highest = self
             .sessions
             .lock()
@@ -2185,34 +2250,36 @@ impl DataService {
                 w.write_u64(fence.epoch);
                 w.write_u64(now_ms);
                 self.commit_wal_bytes(w.as_slice())?;
-                self.apply_fence_raise(job_id, fence, now_ms);
+                self.apply_fence_raise(&cell, job_id, fence, now_ms);
             }
         }
+        #[cfg(test)]
+        tests::before_grant_counter_sample();
         let moves = cell.moves();
+        drop(order);
         Ok(JobGrant::fenced(grant, cell, moves))
     }
 
     fn fence_cell(&self, job_id: JobId) -> Arc<FenceCell> {
         let mut cells = self.grant_fences.lock().unwrap_or_else(|e| e.into_inner());
         if !cells.contains_key(&job_id) && cells.len() >= 1024 && cells.len().is_power_of_two() {
+            // A handle or lock holder owns another Arc, so it keeps the same ordering lock.
             cells.retain(|_, cell| Arc::strong_count(cell) > 1);
         }
         Arc::clone(cells.entry(job_id).or_default())
-    }
-
-    fn fence_moved(&self, job_id: JobId) {
-        let cells = self.grant_fences.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(cell) = cells.get(&job_id) {
-            cell.moved();
-        }
     }
 
     fn check_grant_fence(&self, grant: &JobGrant) -> Result<(), DataError> {
         let Some(moves) = grant.fence_moves() else {
             return Ok(());
         };
-        let job_id = grant.grant().job_id;
-        let fence = grant.fence();
+        let _view = self.serving_fences()?;
+        self.compare_grant_fence(grant.grant().job_id, grant.fence())?;
+        grant.fence_holds_at(moves);
+        Ok(())
+    }
+
+    fn compare_grant_fence(&self, job_id: JobId, fence: JobFence) -> Result<(), DataError> {
         let highest = self
             .sessions
             .lock()
@@ -2226,7 +2293,6 @@ impl DataService {
                 "{job_id} {fence} < active {highest}"
             )));
         }
-        grant.fence_holds_at(moves);
         Ok(())
     }
 
@@ -2499,6 +2565,7 @@ impl DataService {
         req_payload: Vec<u8>,
         out: &mut BinWriter,
     ) -> (Result<(), DataError>, Vec<u8>) {
+        let _caller = JobCallerGuard::enter(caller);
         if !(self.log.is_replicated() && is_replicated_mutating_opcode(opcode)) {
             return self.dispatch_frame_inner(
                 conn_id,
@@ -2562,7 +2629,7 @@ impl DataService {
 
         // In Raft mode every mutation is proposed; a leader-local write would be lost on failover.
         let durable_flag = (flags & FLAG_DURABLE) != 0 || self.log.is_replicated();
-        let stale_ok = (flags & FLAG_STALE_OK) != 0;
+        let stale_ok = (flags & FLAG_STALE_OK) != 0 && opcode != Opcode::CancelStream;
 
         if self.log.is_replicated() {
             if is_replicated_mutating_opcode(opcode) {
@@ -2573,7 +2640,9 @@ impl DataService {
                 {
                     return (Err(err), req_payload);
                 }
-            } else if is_replicated_read_opcode(opcode) {
+            } else if is_replicated_read_opcode(opcode)
+                || (opcode == Opcode::CancelStream && matches!(caller, Caller::Job(_)))
+            {
                 if self.log.is_leader() {
                     // ReadIndex: a deposed leader still believes it leads until check_quorum fires.
                     let synced = self.ensure_leader_synced().and_then(|()| {
@@ -2598,6 +2667,7 @@ impl DataService {
         // After the resync above, so a member that has just taken over compares with the fence
         // the group committed and not with the one it last applied.
         if let Caller::Job(grant) = caller
+            && !matches!(opcode, Opcode::Hello | Opcode::Ping)
             && let Err(err) = self.check_grant_fence(grant)
         {
             return (Err(err), req_payload);
@@ -3634,6 +3704,9 @@ impl DataService {
             .fenced_session_gate
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        let _view = self.serving_fences()?;
+        let cell = self.fence_cell(job_id);
+        let _order = cell.order.write().unwrap_or_else(|e| e.into_inner());
         let now_ms = self.clock.now_ms();
         let (sid, eff_ttl_ms, exp) = {
             let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
@@ -3661,7 +3734,7 @@ impl DataService {
         w.write_u64(now_ms);
         self.commit_wal_bytes(w.as_slice())?;
 
-        self.apply_session_open_fenced(sid, eff_ttl_ms, exp, job_id, fence, now_ms);
+        self.apply_session_open_fenced(sid, eff_ttl_ms, exp, (job_id, fence, &cell), now_ms);
 
         out.write_u64(sid);
         out.write_u64(exp);
@@ -3673,8 +3746,7 @@ impl DataService {
         session_id: u64,
         ttl_ms: u64,
         expires_at_ms: u64,
-        job_id: JobId,
-        fence: JobFence,
+        (job_id, fence, cell): (JobId, JobFence, &FenceCell),
         now_ms: u64,
     ) {
         let (revoked, rose) = {
@@ -3685,20 +3757,20 @@ impl DataService {
             (revoked, rose)
         };
         if rose {
-            self.fence_moved(job_id);
+            cell.moved();
         }
         self.drop_revoked(revoked, now_ms);
     }
 
     /// Raises `job_id`'s fence without opening a session, revoking what a fenced open would.
-    fn apply_fence_raise(&self, job_id: JobId, fence: JobFence, now_ms: u64) {
+    fn apply_fence_raise(&self, cell: &FenceCell, job_id: JobId, fence: JobFence, now_ms: u64) {
         let (revoked, rose) = {
             let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
             let revoked = sessions.revoke_superseded_sessions(job_id, fence);
             (revoked, sessions.raise_fence(job_id, fence))
         };
         if rose {
-            self.fence_moved(job_id);
+            cell.moved();
         }
         self.drop_revoked(revoked, now_ms);
     }
@@ -6873,9 +6945,13 @@ impl DataService {
 
     /// Replace this service's catalog and primitive state from a snapshot produced by
     /// [`Self::encode_snapshot`], returning `(last_applied_index, last_applied_term)`.
+    /// Installing an older snapshot can lower job fences. Use this operator rollback only
+    /// on a stopped service. Serving recovery installs the snapshot with its committed tail.
     pub fn restore_snapshot(&self, bytes: &[u8]) -> Result<(u64, LeaderTerm), DataError> {
+        let mut ready = self.fences_ready.write().unwrap_or_else(|e| e.into_inner());
         let mut applied_guard = self.applied_index.lock().unwrap_or_else(|e| e.into_inner());
         let (idx, term) = self.restore_snapshot_unlocked(bytes)?;
+        *ready = true;
         *applied_guard = idx;
         Ok((idx, term))
     }
@@ -7061,6 +7137,11 @@ impl DataService {
         }
         r.finish()?;
 
+        let cells = self.grant_fences.lock().unwrap_or_else(|e| e.into_inner());
+        let orders: Vec<_> = cells
+            .values()
+            .map(|cell| cell.order.write().unwrap_or_else(|e| e.into_inner()))
+            .collect();
         let old_entries: Vec<Arc<ObjectEntry>> = {
             let mut cat = self.catalog.write().unwrap_or_else(|e| e.into_inner());
             let old: Vec<_> = std::mem::replace(&mut cat.by_id, by_id)
@@ -7069,18 +7150,15 @@ impl DataService {
             cat.by_name = by_name;
             cat.next_object_id = next_object_id.max(1);
             *self.sessions.lock().unwrap_or_else(|e| e.into_inner()) = sessions;
-            for cell in self
-                .grant_fences
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .values()
-            {
+            for cell in cells.values() {
                 cell.moved();
             }
             self.reaper
                 .replace_all(&old, new_leader_reaper, new_standalone_reaper);
             old
         };
+        drop(orders);
+        drop(cells);
         self.any_durable_default
             .store(any_durable_default, Ordering::Release);
         for old in old_entries {
@@ -7194,12 +7272,13 @@ impl DataService {
                 };
                 let now_ms = r.read_u64()?;
                 r.finish()?;
+                let cell = self.fence_cell(JobId::new(job_shard, job_seq));
+                let _order = cell.order.write().unwrap_or_else(|e| e.into_inner());
                 self.apply_session_open_fenced(
                     session_id,
                     ttl_ms,
                     expires_at_ms,
-                    JobId::new(job_shard, job_seq),
-                    fence,
+                    (JobId::new(job_shard, job_seq), fence, &cell),
                     now_ms,
                 );
             }
@@ -7211,7 +7290,9 @@ impl DataService {
                 };
                 let now_ms = r.read_u64()?;
                 r.finish()?;
-                self.apply_fence_raise(job_id, fence, now_ms);
+                let cell = self.fence_cell(job_id);
+                let _order = cell.order.write().unwrap_or_else(|e| e.into_inner());
+                self.apply_fence_raise(&cell, job_id, fence, now_ms);
             }
             WAL_CMD_DELETE_OBJECT => {
                 let object_id = r.read_u64()?;
@@ -9047,6 +9128,284 @@ mod tests {
                 expired: 0,
                 fenced: 1
             }
+        );
+    }
+
+    #[test]
+    fn serial_and_batch_wal_handoffs_refuse_a_superseded_caller() {
+        let svc = DataService::in_memory();
+        let job = JobId::new(4, 8);
+        let low = svc.admit_grant(grant_at(job, 1, 1)).unwrap();
+        svc.admit_grant(grant_at(job, 1, 2)).unwrap();
+        let before = svc.log.last_index();
+        let _caller = JobCallerGuard::enter(Caller::Job(&low));
+        assert!(matches!(
+            svc.commit_wal_bytes(&[WAL_CMD_COUNTER_ADD]),
+            Err(DataError::FencingTokenStale(_))
+        ));
+        assert!(matches!(
+            svc.commit_wal_batch(&[vec![WAL_CMD_COUNTER_ADD]]),
+            Err(DataError::FencingTokenStale(_))
+        ));
+        assert_eq!(svc.log.last_index(), before);
+        assert_eq!(svc.grant_refusals().fenced, 2);
+    }
+
+    #[test]
+    fn grant_cancel_stream_only_reaches_waiters_on_its_own_connection() {
+        let svc = DataService::in_memory();
+        let job = JobId::new(2, 9);
+        let low = svc.admit_grant(grant_at(job, 1, 1)).unwrap();
+        let current = svc.admit_grant(grant_at(job, 1, 2)).unwrap();
+        let waiter = svc.register_stream_cancel(42, 7).unwrap();
+        let cancel = |conn, grant: &JobGrant| {
+            let mut out = BinWriter::new();
+            svc.dispatch_frame_for_caller(
+                conn,
+                Caller::Job(grant),
+                Opcode::CancelStream,
+                FLAG_GRANT,
+                1,
+                7u64.to_le_bytes().to_vec(),
+                &mut out,
+            )
+            .0?;
+            Ok(out.into_vec())
+        };
+        assert!(matches!(
+            cancel(42, &low),
+            Err(DataError::FencingTokenStale(_))
+        ));
+        assert_eq!(cancel(41, &current).unwrap(), [0]);
+        assert!(!waiter.flag.load(Ordering::Acquire));
+        assert_eq!(cancel(42, &current).unwrap(), [1]);
+        assert!(waiter.flag.load(Ordering::Acquire));
+    }
+
+    thread_local! {
+        static BEFORE_SAMPLE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = Default::default();
+    }
+
+    pub(super) fn before_grant_counter_sample() {
+        if let Some(callback) = BEFORE_SAMPLE.take() {
+            callback();
+        }
+    }
+
+    #[test]
+    fn replay_cannot_pair_an_old_grant_with_the_new_counter() {
+        let svc = DataService::in_memory();
+        let job = JobId::new(4, 8);
+        svc.admit_grant(grant_at(job, 1, 1)).unwrap();
+        let (start, compare) = std::sync::mpsc::channel();
+        let (applied, sample) = std::sync::mpsc::channel();
+        let handle = std::thread::scope(|scope| {
+            let svc = &svc;
+            scope.spawn(move || {
+                compare.recv_timeout(Duration::from_secs(5)).unwrap();
+                let mut w = BinWriter::new();
+                w.write_u8(WAL_CMD_FENCE_RAISE);
+                w.write_u16(job.shard);
+                for value in [job.sequence, 1, 2, 100] {
+                    w.write_u64(value);
+                }
+                svc.apply_wal_command(w.as_slice()).unwrap();
+                let _ = applied.send(());
+            });
+            BEFORE_SAMPLE.set(Some(Box::new(move || {
+                start.send(()).unwrap();
+                // With admission holding the job lock, replay completes only after the sample.
+                let _ = sample.recv_timeout(Duration::from_millis(250));
+            })));
+            svc.admit_grant(grant_at(job, 1, 1)).unwrap()
+        });
+        assert_eq!(svc.highest_fence(job).unwrap().epoch, 2);
+        for _ in 0..2 {
+            assert!(matches!(
+                svc.check_grant_fence(&handle),
+                Err(DataError::FencingTokenStale(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn a_checked_counter_add_cannot_be_ordered_after_the_raise() {
+        thread_local! { static READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+        struct PausingClock(
+            std::sync::mpsc::SyncSender<()>,
+            Mutex<std::sync::mpsc::Receiver<()>>,
+        );
+        impl Clock for PausingClock {
+            fn now_ms(&self) -> u64 {
+                if std::thread::current().name() == Some("old-counter-writer") {
+                    let n = READS.with(|c| {
+                        let n = c.get() + 1;
+                        c.set(n);
+                        n
+                    });
+                    if n == 2 {
+                        self.0.send(()).unwrap();
+                        self.1
+                            .lock()
+                            .unwrap()
+                            .recv_timeout(std::time::Duration::from_secs(5))
+                            .unwrap();
+                    }
+                }
+                100
+            }
+        }
+        let (pause, paused) = std::sync::mpsc::sync_channel(1);
+        let (resume, go) = std::sync::mpsc::channel();
+        let log = Arc::new(LocalWalDataLog::in_memory());
+        let svc = DataService::open(
+            DataServiceConfig::default(),
+            log.clone(),
+            Arc::new(MemoryStore::new()),
+            Arc::new(PausingClock(pause, Mutex::new(go))),
+        )
+        .unwrap();
+        let oid = svc
+            .create_or_open_internal(CreateOrOpenReq::named(ObjectKind::Counter, "ns", "c"))
+            .unwrap()
+            .object_id;
+        svc.ensure_object_logged(&svc.lookup_object_unchecked(oid).unwrap())
+            .unwrap();
+        let job = JobId::new(4, 8);
+        let mut g = grant_at(job, 1, 1);
+        g.entries.push(rvisor_protocol::DataGrantEntry::new(
+            oid,
+            ObjectKind::Counter as u8,
+            rvisor_protocol::DATA_GRANT_OP_BIT1,
+        ));
+        let low = svc.admit_grant(g).unwrap();
+        std::thread::scope(|scope| {
+            let svc = &svc;
+            let w = std::thread::Builder::new()
+                .name("old-counter-writer".into())
+                .spawn_scoped(scope, move || {
+                    let mut body = BinWriter::new();
+                    body.write_u64(oid);
+                    body.write_i64(7);
+                    let mut out = BinWriter::new();
+                    svc.dispatch_frame_for_caller(
+                        1,
+                        Caller::Job(&low),
+                        Opcode::CounterAdd,
+                        FLAG_GRANT | FLAG_DURABLE,
+                        1,
+                        body.as_slice().to_vec(),
+                        &mut out,
+                    )
+                    .0
+                })
+                .unwrap();
+            paused
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap();
+            let mut newer = grant_at(job, 1, 2);
+            newer.entries.push(rvisor_protocol::DataGrantEntry::new(
+                oid,
+                ObjectKind::Counter as u8,
+                rvisor_protocol::DATA_GRANT_OP_BIT0,
+            ));
+            let newer = svc.admit_grant(newer).unwrap();
+            let read = || {
+                let mut out = BinWriter::new();
+                svc.dispatch_frame_for_caller(
+                    2,
+                    Caller::Job(&newer),
+                    Opcode::CounterGet,
+                    FLAG_GRANT,
+                    1,
+                    oid.to_le_bytes().to_vec(),
+                    &mut out,
+                )
+                .0
+                .unwrap();
+                BinReader::new(out.as_slice()).read_i64().unwrap()
+            };
+            let first = read();
+            let before = log.last_index();
+            resume.send(()).unwrap();
+            let result = w.join().unwrap();
+            assert_eq!(first, 0);
+            assert_eq!(read(), 0);
+            assert_eq!(log.last_index(), before);
+            assert!(matches!(result, Err(DataError::FencingTokenStale(_))));
+        });
+    }
+
+    #[test]
+    fn sweep_keeps_live_cells_and_recreates_dead_ones() {
+        let svc = DataService::in_memory();
+        let live_job = JobId::new(0, 0);
+        let dead_job = JobId::new(0, 1);
+        let live = svc.admit_grant(grant_at(live_job, 1, 1)).unwrap();
+        for j in 1..=1024 {
+            svc.admit_grant(grant_at(JobId::new(0, j), 1, 1)).unwrap();
+        }
+        let cells = svc.grant_fences.lock().unwrap();
+        assert!(cells.contains_key(&live_job));
+        assert!(!cells.contains_key(&dead_job));
+        drop(cells);
+        let from_new_cell = svc.admit_grant(grant_at(dead_job, 1, 1)).unwrap();
+        for job in [live_job, dead_job] {
+            svc.admit_grant(grant_at(job, 2, 0)).unwrap();
+        }
+        for h in [live, from_new_cell] {
+            assert!(matches!(
+                svc.check_grant_fence(&h),
+                Err(DataError::FencingTokenStale(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn old_wire_wal_snapshot_and_wrong_lengths_are_refused() {
+        let svc = DataService::in_memory();
+        let job = JobId::new(1, 7);
+        let mut old = BinWriter::new();
+        old.write_u64(1000);
+        old.write_u32(1);
+        old.write_u64(7);
+        old.write_u64(9);
+        assert!(
+            svc.handle_session_open_fenced(old.as_slice(), &mut BinWriter::new())
+                .is_err()
+        );
+        let mut wal = BinWriter::new();
+        wal.write_u8(WAL_CMD_SESSION_OPEN_FENCED);
+        for x in [1, 1000, 1100] {
+            wal.write_u64(x);
+        }
+        wal.write_u16(1);
+        wal.write_u64(7);
+        wal.write_u64(9);
+        wal.write_u64(100);
+        assert!(svc.apply_wal_command(wal.as_slice()).is_err());
+        let mut raise = BinWriter::new();
+        raise.write_u8(WAL_CMD_FENCE_RAISE);
+        raise.write_u16(1);
+        for x in [7, 1, 9, 100] {
+            raise.write_u64(x);
+        }
+        for n in 0..raise.as_slice().len() {
+            assert!(
+                svc.apply_wal_command(&raise.as_slice()[..n]).is_err(),
+                "prefix {n}"
+            );
+        }
+        raise.write_u8(0);
+        assert!(svc.apply_wal_command(raise.as_slice()).is_err());
+        assert_eq!(svc.highest_fence(job), None);
+        let mut snap = svc.encode_snapshot(0, LeaderTerm(1)).unwrap();
+        snap[4..6].copy_from_slice(&3u16.to_le_bytes());
+        let end = snap.len() - 4;
+        let crc = crc32c(&snap[..end]);
+        snap[end..].copy_from_slice(&crc.to_le_bytes());
+        assert!(
+            matches!(svc.restore_snapshot(&snap), Err(DataError::InvalidFrame(s)) if s.contains("unsupported data snapshot version"))
         );
     }
 }

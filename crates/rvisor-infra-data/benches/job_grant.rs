@@ -7,7 +7,7 @@
 //! cargo bench -p rvisor-infra-data --bench job_grant -- --rounds 60
 //! ```
 //!
-//! Four parts, each comparing its variants in the same run, a round at a time and in an order
+//! Five parts, each comparing its variants in the same run, a round at a time and in an order
 //! that rotates:
 //!
 //! - **(a) the check alone**, in process: one clock read and one `JobGrant::check_object`, for a
@@ -22,6 +22,7 @@
 //! - **(d) what the fence costs a presentation**, on a local log that syncs every commit: a job's
 //!   first `GrantPresent` (one commit), the same grant presented again (none), and a durable
 //!   `DictPut` (one commit) for scale.
+//! - **(e) equal-pair admission on a Raft leader**, over an existing mTLS connection.
 
 use std::hint::black_box;
 use std::net::SocketAddr;
@@ -34,8 +35,12 @@ use rustls::{ClientConfig, ServerConfig};
 use rvisor_blob::MemoryStore;
 use rvisor_infra_data::{
     BoundAddress, Clock, CreateOrOpenReq, DEFAULT_DATA_CLIENT_ROLES, DEFAULT_DATA_SVID_SHARD,
-    DataClient, DataServer, DataServerHandle, DataService, DataServiceConfig, DurabilityMode,
-    FenceCell, JobGrant, JobId, LocalWalDataLog, ObjectKind, Opcode, SystemClock,
+    DataClient, DataLog, DataRaftStateMachine, DataServer, DataServerHandle, DataService,
+    DataServiceConfig, DurabilityMode, FenceCell, JobGrant, JobId, LocalWalDataLog, ObjectKind,
+    Opcode, RaftDataLog, SystemClock,
+};
+use rvisor_infra_log::raft::{
+    BoundRaftNode, ClusterConfig, RaftConfig, RaftNode, ReplicatedLog, WalDurability,
 };
 use rvisor_infra_svid::{
     DEFAULT_INTERMEDIATE_TTL_SECS, DEFAULT_LEAF_TTL_SECS, DEFAULT_ROOT_TTL_SECS, DataGrantIssuer,
@@ -107,7 +112,7 @@ impl Node {
         Self::start_on(LocalWalDataLog::in_memory())
     }
 
-    fn start_on(log: LocalWalDataLog) -> Self {
+    fn start_on(log: impl DataLog + 'static) -> Self {
         let authority = TwoLoopAuthority::new(
             TRUST_DOMAIN,
             now_unix_secs(),
@@ -508,6 +513,43 @@ fn part_d(n_rounds: usize) {
     print_rows("us", &mut rounds(n_rounds, &mut variants));
 }
 
+fn part_e(n_rounds: usize) {
+    println!("(e) repeated equal-pair presentation on a one-voter Raft leader");
+    let bound = BoundRaftNode::bind_ephemeral().unwrap();
+    let cfg = RaftConfig::new(
+        1,
+        ClusterConfig::voters_only(vec![(1, bound.addr)]),
+        WalDurability::InMemory,
+        None,
+    );
+    let raft =
+        Arc::new(RaftNode::spawn(cfg, DataRaftStateMachine::new(REGION, 1), Some(bound)).unwrap());
+    let deadline = Instant::now() + std::time::Duration::from_secs(10);
+    while !raft.is_leader() || raft.read_index().is_err() {
+        assert!(Instant::now() < deadline, "Raft leader election timed out");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let node = Node::start_on(RaftDataLog::from_node(raft.clone()));
+    let mut worker = node.connect(&node.client_cfg(&SvidRole::worker(REGION, "i-0abc")));
+    let signed = node.issuer.issue(&grant(1, 10, 11, 1)).unwrap();
+    worker.present_grant(&signed).unwrap();
+    let mut variants: Vec<Variant<'_>> = vec![(
+        "equal GrantPresent on the Raft leader".into(),
+        Box::new(|| {
+            let began = Instant::now();
+            for _ in 0..JOBS_PER_ROUND {
+                black_box(worker.present_grant(&signed).unwrap());
+            }
+            began.elapsed().as_secs_f64() * 1e6 / JOBS_PER_ROUND as f64
+        }),
+    )];
+    print_rows("us", &mut rounds(n_rounds, &mut variants));
+    drop(variants);
+    drop(worker);
+    drop(node);
+    raft.shutdown();
+}
+
 fn main() {
     let args: Vec<String> = std::env::args()
         .skip(1)
@@ -530,4 +572,5 @@ fn main() {
     part_b(n_rounds, &node);
     part_c(n_rounds, &node);
     part_d(n_rounds);
+    part_e(n_rounds);
 }

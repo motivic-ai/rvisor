@@ -1049,14 +1049,22 @@ fn raft_region_blackout_evacuation_with_epoch_fenced_failover() {
 //         concurrent session-bound LockAcquire / LockRenew
 // ---------------------------------------------------------------------------
 
+#[derive(PartialEq)]
+enum LogPause {
+    Append(u8),
+    Replay,
+}
+
 struct PauseOnWalCmdState {
-    armed_cmd: Option<u8>,
+    pause_at: Option<LogPause>,
     paused: bool,
     released: bool,
 }
 
 struct PauseOnWalCmdLog {
     inner: LocalWalDataLog,
+    snapshot: std::sync::Mutex<Option<(u64, Vec<u8>)>>,
+    fail_replay: AtomicBool,
     state: std::sync::Mutex<PauseOnWalCmdState>,
     cv: std::sync::Condvar,
 }
@@ -1065,8 +1073,10 @@ impl PauseOnWalCmdLog {
     fn new() -> Self {
         Self {
             inner: LocalWalDataLog::in_memory(),
+            snapshot: Default::default(),
+            fail_replay: AtomicBool::new(false),
             state: std::sync::Mutex::new(PauseOnWalCmdState {
-                armed_cmd: None,
+                pause_at: None,
                 paused: false,
                 released: false,
             }),
@@ -1076,7 +1086,7 @@ impl PauseOnWalCmdLog {
 
     fn arm(&self, cmd: u8) {
         let mut g = self.state.lock().unwrap();
-        g.armed_cmd = Some(cmd);
+        g.pause_at = Some(LogPause::Append(cmd));
         g.paused = false;
         g.released = false;
     }
@@ -1102,20 +1112,25 @@ impl PauseOnWalCmdLog {
         g.released = true;
         self.cv.notify_all();
     }
+    fn pause(&self, at: LogPause) {
+        let mut g = self.state.lock().unwrap();
+        if g.pause_at == Some(at) {
+            g.pause_at = None;
+            g.paused = true;
+            self.cv.notify_all();
+            let (g, _) = self
+                .cv
+                .wait_timeout_while(g, Duration::from_secs(10), |g| !g.released)
+                .unwrap();
+            assert!(g.released, "test did not release log");
+        }
+    }
 }
 
 impl DataLog for PauseOnWalCmdLog {
     fn append(&self, payload: &[u8]) -> Result<u64, DataError> {
         if let Some(&cmd) = payload.first() {
-            let mut g = self.state.lock().unwrap();
-            if g.armed_cmd == Some(cmd) {
-                g.armed_cmd = None;
-                g.paused = true;
-                self.cv.notify_all();
-                while !g.released {
-                    g = self.cv.wait(g).unwrap();
-                }
-            }
+            self.pause(LogPause::Append(cmd));
         }
         self.inner.append(payload)
     }
@@ -1128,7 +1143,15 @@ impl DataLog for PauseOnWalCmdLog {
         &self,
         from_index: u64,
     ) -> Result<Vec<rvisor_infra_data::DataLogEntry>, DataError> {
+        if self.fail_replay.swap(false, Ordering::Relaxed) {
+            return Err(DataError::Io("injected replay failure".into()));
+        }
+        self.pause(LogPause::Replay);
         self.inner.replay_from(from_index)
+    }
+
+    fn state_snapshot(&self) -> Result<Option<(u64, Vec<u8>)>, DataError> {
+        Ok(self.snapshot.lock().unwrap().clone())
     }
 
     fn leader_term(&self) -> rvisor_protocol::LeaderTerm {
@@ -1557,35 +1580,7 @@ fn forwarded_write_whose_answer_is_lost_is_timeout_and_was_applied() {
 #[test]
 fn a_fence_raised_by_a_grant_holds_on_the_next_leader() {
     let mut cluster = RaftCluster::start_3node("grant-fence", 2_000_000);
-    let issuer = DataGrantIssuer::new(DataGrantKeyPair::generate(1).unwrap());
-    for replica in cluster.replicas.values() {
-        assert!(
-            replica
-                .svc
-                .require_grants(DataGrantVerifier::new([issuer.active_public_key()]), "aud")
-        );
-    }
-    let job = JobId::new(2, 9);
-    const HOLDER: &str = "spiffe://rvisor.test/region/r/worker/w-1";
-    let signed = |epoch: u64| {
-        issuer
-            .issue(&DataGrant {
-                kid: 1,
-                job_id: job,
-                incarnation: 1,
-                attempt: Attempt(1),
-                epoch: PlacementEpoch(epoch),
-                worker_id: 1,
-                not_after_unix_ms: u64::MAX / 2,
-                ephemeral_kinds: 0,
-                audience: "aud".into(),
-                namespace: "ns".into(),
-                holder: HOLDER.into(),
-                entries: Vec::new(),
-            })
-            .unwrap()
-    };
-
+    let (job, signed) = signed_grants(&cluster);
     let leader1 = cluster.wait_for_leader(Duration::from_secs(10));
     // A member without its server applies nothing in the background, so what it knows of the
     // fence below is what admitting a grant made it read.
@@ -1618,18 +1613,303 @@ fn a_fence_raised_by_a_grant_holds_on_the_next_leader() {
     next.verify_grant(&signed(2))
         .expect("the current placement");
 
-    // The member that does not lead reads the committed fence too, and raises nothing.
-    let follower = *cluster
+    let follower = cluster
         .replicas
-        .keys()
-        .find(|&&id| id != leader1 && id != leader2)
+        .iter()
+        .find(|(id, _)| **id != leader1 && **id != leader2)
+        .unwrap()
+        .1;
+    for epoch in [1, 2, 3] {
+        assert!(
+            matches!(follower.svc.verify_grant(&signed(epoch)), Err(DataError::NotLeader { leader_addr, .. }) if leader_addr == cluster.replicas[&leader2].client_addr)
+        );
+    }
+}
+
+fn signed_grants(cluster: &RaftCluster) -> (JobId, impl Fn(u64) -> Vec<u8> + use<>) {
+    placement_grants(
+        &cluster
+            .replicas
+            .values()
+            .map(|r| &*r.svc)
+            .collect::<Vec<_>>(),
+        vec![],
+    )
+}
+
+fn placement_grants(
+    services: &[&DataService],
+    entries: Vec<rvisor_protocol::DataGrantEntry>,
+) -> (JobId, impl Fn(u64) -> Vec<u8> + use<>) {
+    let issuer = DataGrantIssuer::new(DataGrantKeyPair::generate(1).unwrap());
+    for svc in services {
+        assert!(svc.require_grants(DataGrantVerifier::new([issuer.active_public_key()]), "aud"));
+    }
+    let job = JobId::new(2, 9);
+    const HOLDER: &str = "spiffe://rvisor.test/region/r/worker/w-1";
+    let signed = move |epoch: u64| {
+        issuer
+            .issue(&DataGrant {
+                kid: 1,
+                job_id: job,
+                incarnation: 1,
+                attempt: Attempt(1),
+                epoch: PlacementEpoch(epoch),
+                worker_id: 1,
+                not_after_unix_ms: u64::MAX / 2,
+                ephemeral_kinds: 0,
+                audience: "aud".into(),
+                namespace: "ns".into(),
+                holder: HOLDER.into(),
+                entries: entries.clone(),
+            })
+            .unwrap()
+    };
+
+    (job, signed)
+}
+
+#[test]
+fn grant_admission_on_an_isolated_follower_redirects_even_an_equal_pair() {
+    let cluster = RaftCluster::start_3node("grant-follower", 2_000_000);
+    let (job, signed) = signed_grants(&cluster);
+    let leader = cluster.wait_for_leader(Duration::from_secs(10));
+    let head = &cluster.replicas[&leader];
+    let follower = cluster
+        .replicas
+        .iter()
+        .find(|(id, _)| **id != leader)
+        .unwrap()
+        .1;
+    head.svc.verify_grant(&signed(1)).unwrap();
+    wait_until(Duration::from_secs(5), "follower learned epoch one", || {
+        follower.svc.sync_from_log().unwrap();
+        follower
+            .svc
+            .highest_fence(job)
+            .is_some_and(|f| f.epoch == 1)
+    });
+    follower.raft.set_partitioned(true);
+    head.svc.verify_grant(&signed(2)).unwrap();
+    for epoch in [1, 3] {
+        assert!(
+            matches!(follower.svc.verify_grant(&signed(epoch)), Err(DataError::NotLeader { leader_addr, .. }) if leader_addr == head.client_addr)
+        );
+    }
+}
+
+#[test]
+fn grant_admission_on_a_deposed_leader_requires_a_current_barrier() {
+    let cluster = RaftCluster::start_3node("grant-old-leader", 2_000_000);
+    let (_, signed) = signed_grants(&cluster);
+    let leader = cluster.wait_for_leader(Duration::from_secs(10));
+    let old = &cluster.replicas[&leader];
+    old.svc.verify_grant(&signed(1)).unwrap();
+    old.raft.set_partitioned(true);
+    let mut successor = None;
+    wait_until(Duration::from_secs(10), "another majority leader", || {
+        successor = cluster
+            .replicas
+            .iter()
+            .find(|(id, member)| {
+                **id != leader && member.raft.is_leader() && member.raft.read_index().is_ok()
+            })
+            .map(|(_, member)| member);
+        successor.is_some()
+    });
+    successor.unwrap().svc.verify_grant(&signed(2)).unwrap();
+    assert!(old.raft.is_leader());
+    assert!(!old.raft.has_lease());
+    let refused = old.svc.verify_grant(&signed(1));
+    old.raft.set_partitioned(false);
+    assert!(matches!(
+        refused,
+        Err(DataError::NotLeader { .. } | DataError::Timeout(_))
+    ));
+}
+
+#[test]
+fn grant_ping_on_a_follower_after_the_raise_returns_only_liveness() {
+    use rvisor_infra_data::{BinWriter, Caller, FLAG_GRANT, Opcode};
+    let cluster = RaftCluster::start_3node("grant-follower-ping", 2_000_000);
+    let (job, signed) = signed_grants(&cluster);
+    let leader = cluster.wait_for_leader(Duration::from_secs(10));
+    let old = &cluster.replicas[&leader];
+    let low = old.svc.verify_grant(&signed(1)).unwrap();
+    let target = *cluster.replicas.keys().find(|id| **id != leader).unwrap();
+    old.raft_log
+        .transfer_leadership(Some(target), Duration::from_secs(5))
         .unwrap();
-    let other = &cluster.replicas[&follower].svc;
-    let err = other.verify_grant(&signed(1)).unwrap_err();
-    assert!(matches!(err, DataError::FencingTokenStale(_)), "{err:?}");
-    other
+    assert_eq!(cluster.wait_for_leader(Duration::from_secs(10)), target);
+    cluster.replicas[&target]
+        .svc
         .verify_grant(&signed(2))
-        .expect("the current placement");
-    let err = other.verify_grant(&signed(3)).unwrap_err();
-    assert!(matches!(err, DataError::NotLeader { .. }), "{err:?}");
+        .unwrap();
+    // The old connection still has its member-local handle after this node becomes a follower.
+    wait_until(
+        Duration::from_secs(10),
+        "follower applied epoch two",
+        || {
+            !old.raft.is_leader()
+                && old
+                    .raft
+                    .query_state(move |sm| sm.service().highest_fence(job))
+                    .unwrap()
+                    .is_some_and(|f| f.epoch == 2)
+        },
+    );
+    let ping = || {
+        let mut out = BinWriter::new();
+        old.svc
+            .dispatch_frame_for_caller(
+                8,
+                Caller::Job(&low),
+                Opcode::Ping,
+                FLAG_GRANT,
+                2,
+                123u64.to_le_bytes().to_vec(),
+                &mut out,
+            )
+            .0
+            .unwrap();
+        assert_eq!(
+            out.as_slice(),
+            [123u64.to_le_bytes(), 2_000_000u64.to_le_bytes()].concat()
+        );
+    };
+    ping();
+    old.svc.sync_from_log().unwrap();
+    assert_eq!(old.svc.highest_fence(job).unwrap().epoch, 2);
+    ping();
+}
+
+#[test]
+fn forced_resync_hides_the_snapshot_fence_until_the_suffix_is_applied() {
+    use rvisor_infra_data::{BinWriter, Caller, FLAG_GRANT, Opcode};
+    let log = Arc::new(PauseOnWalCmdLog::new());
+    let svc = DataService::open(
+        DataServiceConfig::default(),
+        log.clone(),
+        Arc::new(MemoryStore::new()),
+        Arc::new(ManualClock::new(100)),
+    )
+    .unwrap();
+    let (job, signed) = placement_grants(&[&svc], vec![]);
+    let low = svc.verify_grant(&signed(1)).unwrap();
+    let snapshot = svc.encode_snapshot(1, log.leader_term()).unwrap();
+    svc.verify_grant(&signed(2)).unwrap();
+    let read = || {
+        svc.dispatch_frame_for_caller(
+            1,
+            Caller::Job(&low),
+            Opcode::DictLen,
+            FLAG_GRANT,
+            1,
+            1u64.to_le_bytes().to_vec(),
+            &mut BinWriter::new(),
+        )
+        .0
+    };
+    assert!(matches!(read(), Err(DataError::FencingTokenStale(_))));
+    *log.snapshot.lock().unwrap() = Some((1, snapshot));
+    log.state.lock().unwrap().pause_at = Some(LogPause::Replay);
+    thread::scope(|scope| {
+        let sync = scope.spawn(|| svc.recover_leadership().unwrap());
+        log.wait_until_paused(Duration::from_secs(5));
+        assert_eq!(svc.highest_fence(job).unwrap().epoch, 1);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (start, started) = std::sync::mpsc::channel();
+        scope.spawn(move || {
+            start.send(()).unwrap();
+            tx.send(read()).unwrap()
+        });
+        started.recv_timeout(Duration::from_secs(5)).unwrap();
+        let early = rx.recv_timeout(Duration::from_millis(250));
+        log.release();
+        assert_eq!(sync.join().unwrap(), 2);
+        assert!(matches!(
+            early,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        ));
+        assert!(matches!(
+            rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            Err(DataError::FencingTokenStale(_))
+        ));
+    });
+    log.fail_replay.store(true, Ordering::Relaxed);
+    assert!(matches!(svc.recover_leadership(), Err(DataError::Io(_))));
+    assert!(matches!(read(), Err(DataError::Draining(_))));
+    assert!(matches!(
+        svc.verify_grant(&signed(1)),
+        Err(DataError::Draining(_))
+    ));
+    svc.sync_from_log().unwrap();
+    assert!(matches!(read(), Err(DataError::FencingTokenStale(_))));
+}
+
+#[test]
+fn a_raise_waits_for_an_old_writers_wal_handoff() {
+    use rvisor_infra_data::{BinWriter, Caller, FLAG_DURABLE, FLAG_GRANT, Opcode};
+    let log = Arc::new(PauseOnWalCmdLog::new());
+    let svc = DataService::open(
+        DataServiceConfig::default(),
+        log.clone(),
+        Arc::new(MemoryStore::new()),
+        Arc::new(ManualClock::new(100)),
+    )
+    .unwrap();
+    let oid = svc
+        .create_or_open_internal(CreateOrOpenReq::named(ObjectKind::Counter, "ns", "c"))
+        .unwrap()
+        .object_id;
+    let (_, signed) = placement_grants(
+        &[&svc],
+        vec![rvisor_protocol::DataGrantEntry::new(
+            oid,
+            ObjectKind::Counter as u8,
+            rvisor_protocol::DATA_GRANT_OP_BIT1,
+        )],
+    );
+    let low = svc.verify_grant(&signed(1)).unwrap();
+    let high = signed(2);
+    const COUNTER_ADD: u8 = 12;
+    log.arm(COUNTER_ADD);
+    thread::scope(|scope| {
+        let svc = &svc;
+        let write = scope.spawn(move || {
+            let mut body = BinWriter::new();
+            body.write_u64(oid);
+            body.write_i64(7);
+            svc.dispatch_frame_for_caller(
+                1,
+                Caller::Job(&low),
+                Opcode::CounterAdd,
+                FLAG_GRANT | FLAG_DURABLE,
+                1,
+                body.into_vec(),
+                &mut BinWriter::new(),
+            )
+            .0
+            .unwrap();
+        });
+        log.wait_until_paused(Duration::from_secs(5));
+        let (start, started) = std::sync::mpsc::channel();
+        let (done, reply) = std::sync::mpsc::channel();
+        scope.spawn(move || {
+            start.send(()).unwrap();
+            done.send(svc.verify_grant(&high)).unwrap();
+        });
+        started.recv_timeout(Duration::from_secs(5)).unwrap();
+        let early = reply.recv_timeout(Duration::from_millis(250));
+        log.release();
+        write.join().unwrap();
+        assert!(matches!(
+            early,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        ));
+        reply.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+    });
+    let records = log.replay_from(1).unwrap();
+    let tail = &records[records.len() - 2..];
+    assert_eq!([tail[0].payload[0], tail[1].payload[0]], [COUNTER_ADD, 27]);
 }

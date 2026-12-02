@@ -888,28 +888,29 @@ fn try_pop_buffered_durable_frame(
     Some(BufferedBurstFrame { hdr, payload })
 }
 
-/// Keep a verified grant for this connection and answer its handle. A newer grant for a job
-/// replaces the older one under the same handle; an older one is refused.
-fn store_grant(grants: &mut Vec<JobGrant>, presented: JobGrant) -> Result<u32, DataError> {
-    let new = presented.grant();
-    if let Some(slot) = grants.iter().position(|g| g.grant().job_id == new.job_id) {
-        let held = grants[slot].grant();
-        if (new.incarnation, new.epoch.0) < (held.incarnation, held.epoch.0) {
-            return Err(DataError::FencingTokenStale(format!(
-                "a grant for {} at incarnation {} epoch {} was already presented here",
-                new.job_id, held.incarnation, held.epoch.0
-            )));
-        }
-        grants[slot] = presented;
-        return Ok(slot as u32);
-    }
-    if grants.len() == MAX_GRANTS_PER_CONNECTION {
+/// Decide the connection-local slot before admission, which may commit a fence raise.
+fn present_grant(
+    service: &DataService,
+    grants: &mut Vec<JobGrant>,
+    bytes: &[u8],
+) -> Result<u32, DataError> {
+    let grant = service.decode_grant(bytes)?;
+    let slot = grants
+        .iter()
+        .position(|held| held.grant().job_id == grant.job_id)
+        .unwrap_or(grants.len());
+    if slot == MAX_GRANTS_PER_CONNECTION {
         return Err(DataError::InvalidArgument(format!(
             "this connection already holds {MAX_GRANTS_PER_CONNECTION} grants"
         )));
     }
-    grants.push(presented);
-    Ok((grants.len() - 1) as u32)
+    let admitted = service.admit_grant(grant)?;
+    if slot == grants.len() {
+        grants.push(admitted);
+    } else {
+        grants[slot] = admitted;
+    }
+    Ok(slot as u32)
 }
 
 /// Who a request frame acts for: the job whose grant handle ends its payload, or the peer.
@@ -1070,8 +1071,27 @@ fn handle_connection(
         }
 
         if (hdr.flags & FLAG_CANCEL) != 0 && hdr.opcode != Opcode::CancelStream {
-            service.cancel_stream_for_conn(conn_id, hdr.stream_id);
-            let err = DataError::Cancelled(format!("stream {} cancelled", hdr.stream_id));
+            let cancelled = if hdr.flags & FLAG_GRANT != 0 {
+                frame_caller(&service, caller, &grants, &hdr, &mut req_payload).and_then(|job| {
+                    service
+                        .dispatch_frame_for_caller(
+                            conn_id,
+                            job,
+                            Opcode::CancelStream,
+                            hdr.flags,
+                            hdr.stream_id,
+                            hdr.stream_id.to_le_bytes().to_vec(),
+                            &mut err_writer,
+                        )
+                        .0
+                })
+            } else {
+                service.cancel_stream_for_conn(conn_id, hdr.stream_id);
+                Ok(())
+            };
+            let err = cancelled.err().unwrap_or_else(|| {
+                DataError::Cancelled(format!("stream {} cancelled", hdr.stream_id))
+            });
             if write_raw_error_frame(
                 &mut conn,
                 hdr.opcode as u16,
@@ -1091,9 +1111,7 @@ fn handle_connection(
 
         if hdr.opcode == Opcode::GrantPresent {
             let presented = if caller == Caller::Role(SvidRoleKind::Worker) {
-                service
-                    .verify_grant(&req_payload)
-                    .and_then(|grant| store_grant(&mut grants, grant))
+                present_grant(&service, &mut grants, &req_payload)
             } else {
                 Err(DataError::Unauthorized(
                     "only a worker presents a job's grant".into(),

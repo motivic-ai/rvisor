@@ -404,6 +404,11 @@ impl RawFrameHeader {
         let opcode = Opcode::from_u16(self.opcode).ok_or_else(|| {
             DataError::InvalidFrame(format!("unknown opcode 0x{:04x}", self.opcode))
         })?;
+        if !expect_response && opcode == Opcode::GrantPresent && self.flags & FLAG_GRANT != 0 {
+            return Err(DataError::InvalidFrame(
+                "GrantPresent cannot carry FLAG_GRANT".into(),
+            ));
+        }
         Ok(FrameHeader {
             version: self.version,
             flags: self.flags,

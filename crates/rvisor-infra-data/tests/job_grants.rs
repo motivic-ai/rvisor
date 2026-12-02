@@ -127,8 +127,12 @@ impl Node {
     }
 
     fn connect(&self, role: &SvidRole) -> DataClient {
-        DataClient::connect_tcp_tls_default_name(self.addr, client_cfg(&self.authority, role))
-            .unwrap()
+        let client =
+            DataClient::connect_tcp_tls_default_name(self.addr, client_cfg(&self.authority, role))
+                .unwrap();
+        let timeout = Some(std::time::Duration::from_secs(10));
+        client.set_timeouts(timeout, timeout).unwrap();
+        client
     }
 
     fn api(&self) -> DataClient {
@@ -464,9 +468,25 @@ fn a_newer_placements_grant_stops_the_older_handle_on_another_connection() {
     newer.epoch = PlacementEpoch(2);
     let mut new_worker = node.job(&newer);
 
+    let before = api.dict_get(dict, &[b"k"], false).unwrap();
     let err = old_worker.dict_get(dict, &[b"k"], false).unwrap_err();
     assert!(is_fenced(&err), "{err:?}");
-    assert!(is_fenced(&old_worker.ping(1).unwrap_err()));
+    let hello = old_worker.hello("old placement").unwrap();
+    assert_eq!(hello, api.hello("observer").unwrap());
+    assert_eq!(old_worker.ping(123).unwrap().0, 123);
+    assert!(is_fenced(&old_worker.cancel_stream(17).unwrap_err()));
+    assert_eq!(api.dict_get(dict, &[b"k"], false).unwrap(), before);
+    let mut cancel = 123u64.to_le_bytes().to_vec();
+    cancel.extend_from_slice(&0u32.to_le_bytes()); // first handle on old_worker's connection
+    old_worker
+        .send_pipelined(
+            Opcode::Ping,
+            FLAG_GRANT | rvisor_infra_data::FLAG_CANCEL,
+            &cancel,
+        )
+        .unwrap();
+    old_worker.flush().unwrap();
+    assert!(is_fenced(&old_worker.recv_raw().unwrap_err()));
     // Nor does it get a handle again, on this connection or a new one.
     let signed = node.issuer.issue(&older).unwrap();
     assert!(is_fenced(&old_worker.present_grant(&signed).unwrap_err()));
@@ -477,7 +497,7 @@ fn a_newer_placements_grant_stops_the_older_handle_on_another_connection() {
         node.svc.grant_refusals(),
         GrantRefusals {
             expired: 0,
-            fenced: 4
+            fenced: 5
         }
     );
 
@@ -490,7 +510,7 @@ fn a_newer_placements_grant_stops_the_older_handle_on_another_connection() {
     other.job_id = JobId::new(0, 6);
     node.job(&other).dict_get(dict, &[b"k"], false).unwrap();
     new_worker.dict_get(dict, &[b"k"], false).unwrap();
-    assert_eq!(node.svc.grant_refusals().fenced, 4);
+    assert_eq!(node.svc.grant_refusals().fenced, 5);
 }
 
 #[test]
@@ -726,4 +746,108 @@ fn open_by_name_is_refused_under_a_grant_for_another_namespace() {
     wrong_ns.namespace = "tenant-b".into();
     let mut job = node.job(&wrong_ns);
     assert!(is_not_found(&job.open_object(NS, "d", None).unwrap_err()));
+}
+
+#[test]
+fn failed_presentation_on_full_connection_does_not_fence_live_handle() {
+    let node = Node::start();
+    let counter = named(&mut node.api(), ObjectKind::Counter, NS, "full");
+    let mut grant = node.grant(&[(counter, ObjectKind::Counter, DATA_GRANT_OP_BIT0)]);
+    let mut live = node.job(&grant);
+    let mut full = node.worker();
+    // Pipeline independent, unflagged presentations to fill all real handle slots.
+    for batch in 0..64 {
+        for offset in 0..64 {
+            let mut other = grant.clone();
+            other.job_id = JobId::new(9, batch * 64 + offset);
+            full.send_pipelined(Opcode::GrantPresent, 0, &node.issuer.issue(&other).unwrap())
+                .unwrap();
+        }
+        full.flush().unwrap();
+        for _ in 0..64 {
+            full.recv_raw().unwrap();
+        }
+    }
+    grant.epoch = PlacementEpoch(2);
+    let rejected = full
+        .present_grant(&node.issuer.issue(&grant).unwrap())
+        .unwrap_err();
+    assert!(matches!(rejected, DataError::InvalidArgument(_)));
+    assert_eq!(node.svc.highest_fence(grant.job_id).unwrap().epoch, 1);
+    assert_eq!(live.counter_get(counter, false).unwrap(), 0);
+    grant.job_id = JobId::new(9, 17);
+    assert_eq!(
+        full.present_grant(&node.issuer.issue(&grant).unwrap())
+            .unwrap(),
+        17
+    );
+    assert_eq!(node.svc.highest_fence(grant.job_id).unwrap().epoch, 2);
+}
+
+#[test]
+fn expired_presentation_is_counted() {
+    let node = Node::start();
+    let mut g = node.grant(&[]);
+    g.not_after_unix_ms = unix_ms() - 1;
+    let result = node.worker().present_grant(&node.issuer.issue(&g).unwrap());
+    assert!(is_unauthorized(&result.unwrap_err()));
+    assert_eq!(node.svc.grant_refusals().expired, 1);
+}
+
+#[test]
+fn flagged_presentation_cannot_raise_a_fence() {
+    let node = Node::start();
+    let grant = node.grant(&[]);
+    let signed = node.issuer.issue(&grant).unwrap();
+    let mut worker = node.worker();
+    for bytes in [
+        signed.clone(),
+        [signed, 0u32.to_le_bytes().to_vec()].concat(),
+    ] {
+        worker
+            .send_pipelined(Opcode::GrantPresent, FLAG_GRANT, &bytes)
+            .unwrap();
+        worker.flush().unwrap();
+        assert!(matches!(worker.recv_raw(), Err(DataError::InvalidFrame(_))));
+        assert_eq!(node.svc.highest_fence(grant.job_id), None);
+    }
+}
+
+#[test]
+fn a_committed_add_can_deliver_its_reply_after_the_raise() {
+    let node = Node::start();
+    let mut api = node.api();
+    let counter = named(&mut api, ObjectKind::Counter, NS, "delayed-reply");
+    let mut grant = node.grant(&[(
+        counter,
+        ObjectKind::Counter,
+        DATA_GRANT_OP_BIT0 | DATA_GRANT_OP_BIT1,
+    )]);
+    let mut old = node.worker();
+    let handle = old
+        .present_grant(&node.issuer.issue(&grant).unwrap())
+        .unwrap();
+    let mut add = BinWriter::new();
+    add.write_u64(counter);
+    add.write_i64(7);
+    add.write_u32(handle);
+    let stream = old
+        .send_pipelined(
+            Opcode::CounterAdd,
+            FLAG_DURABLE | FLAG_GRANT,
+            add.as_slice(),
+        )
+        .unwrap();
+    old.flush().unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while api.counter_get(counter, false).unwrap() != 7 {
+        assert!(std::time::Instant::now() < deadline, "add did not commit");
+        std::thread::yield_now();
+    }
+    grant.epoch = PlacementEpoch(2);
+    let mut current = node.job(&grant);
+    assert_eq!(current.counter_get(counter, false).unwrap(), 7);
+    let (header, reply) = old.recv_raw().unwrap();
+    assert_eq!(header.stream_id, stream);
+    assert_eq!(reply, 7i64.to_le_bytes());
 }

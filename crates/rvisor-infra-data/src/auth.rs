@@ -28,6 +28,7 @@ pub const RESERVED_NAMESPACE_PREFIX: &str = "rvisor.";
 /// Counts the times a job's fence has risen, so a handle reads the fence again only then.
 #[derive(Debug, Default)]
 pub struct FenceCell {
+    pub(crate) order: std::sync::RwLock<()>,
     moves: AtomicU64,
 }
 
