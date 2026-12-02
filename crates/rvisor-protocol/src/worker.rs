@@ -6,7 +6,7 @@ use crate::ids::{
     TenantId, WorkerId,
 };
 use crate::peer_auth::{PEER_AUTH_LEN, PeerAuth};
-use crate::records::{ExitRecord, MAX_MESH_MEMBERSHIPS, validate_mesh_ids};
+use crate::records::{ExitRecord, JobRuntime, MAX_MESH_MEMBERSHIPS, validate_mesh_ids};
 use crate::{
     DEFAULT_FRAME_VERSION, FRAME_MAGIC, MAX_FRAME_PAYLOAD_LEN, WireError, is_supported_version,
 };
@@ -122,6 +122,61 @@ pub struct GpuSlotClass {
     pub count: u16,
 }
 
+/// The one byte of a [`HostProbe`] that says what the host can run, as a set of bits.
+///
+/// The byte held `has_kvm` alone as `0` or `1`, so a probe written before the other bits
+/// existed reads as it did, here and where membership stores it.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub struct HostCapabilities {
+    pub has_kvm: bool,
+    pub vivid: bool,
+    pub vivid_partial_restore: bool,
+}
+
+impl HostCapabilities {
+    const KVM: u8 = 1;
+    const VIVID: u8 = 1 << 1;
+    const VIVID_PARTIAL_RESTORE: u8 = 1 << 2;
+    const FIELD: &'static str = "host_probe.capabilities";
+
+    pub const fn to_byte(self) -> u8 {
+        (if self.has_kvm { Self::KVM } else { 0 })
+            | (if self.vivid { Self::VIVID } else { 0 })
+            | (if self.vivid_partial_restore {
+                Self::VIVID_PARTIAL_RESTORE
+            } else {
+                0
+            })
+    }
+
+    /// Refuses a bit this build does not know, `vivid` without `has_kvm`, and
+    /// `vivid_partial_restore` without `vivid`.
+    pub const fn from_byte(byte: u8) -> Result<Self, WireError> {
+        let caps = Self {
+            has_kvm: byte & Self::KVM != 0,
+            vivid: byte & Self::VIVID != 0,
+            vivid_partial_restore: byte & Self::VIVID_PARTIAL_RESTORE != 0,
+        };
+        if byte & !(Self::KVM | Self::VIVID | Self::VIVID_PARTIAL_RESTORE) != 0 {
+            return Err(WireError::InvalidDiscriminant {
+                field: Self::FIELD,
+                value: byte as u64,
+            });
+        }
+        match caps.validate() {
+            Ok(()) => Ok(caps),
+            Err(err) => Err(err),
+        }
+    }
+
+    pub const fn validate(self) -> Result<(), WireError> {
+        if (self.vivid && !self.has_kvm) || (self.vivid_partial_restore && !self.vivid) {
+            return Err(WireError::InvalidField(Self::FIELD));
+        }
+        Ok(())
+    }
+}
+
 /// Host capability probe sent on `join` in one round trip.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct HostProbe {
@@ -130,6 +185,11 @@ pub struct HostProbe {
     pub total_memory_mib: u32,
     pub total_cpu_millis: u32,
     pub has_kvm: bool,
+    /// The worker runs [`crate::JobRuntime::Vivid`] jobs: it has a monitor binary and the
+    /// monitor's own probe passed. Requires `has_kvm`.
+    pub vivid: bool,
+    /// The worker's monitor can restore a snapshot that is not fully resident. Requires `vivid`.
+    pub vivid_partial_restore: bool,
     pub reclaimable: bool,
     pub reclaim_notice_ms: u32,
     /// Physical GPUs on the host. Carried by every protocol version.
@@ -144,6 +204,16 @@ pub struct HostProbe {
     /// Assignable GPU slots by class: strictly ascending by [`GpuClass`], no zero `count`, at
     /// most [`MAX_GPU_SLOT_CLASSES`]. Always encoded and checked on `JoinRequest`.
     pub gpu_classes: Vec<GpuSlotClass>,
+}
+
+impl HostProbe {
+    pub const fn capabilities(&self) -> HostCapabilities {
+        HostCapabilities {
+            has_kvm: self.has_kvm,
+            vivid: self.vivid,
+            vivid_partial_restore: self.vivid_partial_restore,
+        }
+    }
 }
 
 /// Worker join request (control plane answers in one round trip with [`JoinResponse`]).
@@ -214,6 +284,12 @@ pub struct SpawnItem {
     pub epoch: PlacementEpoch,
     pub source: SpawnSource,
     pub mode: SpawnMode,
+    /// What isolates the job (`JobCreateRequest::runtime`). The source says where the job starts
+    /// from and this says what runs it: [`SpawnSource::Bare`] goes with [`JobRuntime::Bare`] and
+    /// with no other, and a worker refuses an item where the two disagree
+    /// ([`RefusalReason::InvalidSpec`]) or whose runtime it does not run
+    /// ([`RefusalReason::UnsupportedBuild`]).
+    pub runtime: JobRuntime,
     pub limits: JobLimits,
     pub deadline_unix_ms: u64,
     /// Tenant that owns the job (`JobCreateRequest::tenant_id`), so the worker can
@@ -743,7 +819,8 @@ impl WorkerMessage {
                 payload.extend_from_slice(&m.probe.cpu_feature_fingerprint);
                 put_u32(&mut payload, m.probe.total_memory_mib);
                 put_u32(&mut payload, m.probe.total_cpu_millis);
-                payload.push(u8::from(m.probe.has_kvm));
+                m.probe.capabilities().validate()?;
+                payload.push(m.probe.capabilities().to_byte());
                 payload.push(u8::from(m.probe.reclaimable));
                 put_u32(&mut payload, m.probe.reclaim_notice_ms);
                 put_u16(&mut payload, m.probe.gpu_count);
@@ -806,6 +883,7 @@ impl WorkerMessage {
                         }
                     }
                     payload.push(item.mode as u8);
+                    payload.push(item.runtime as u8);
                     put_u32(&mut payload, item.limits.cpu_millis);
                     put_u32(&mut payload, item.limits.memory_mib);
                     put_u64(&mut payload, item.deadline_unix_ms);
@@ -1098,7 +1176,7 @@ impl WorkerMessage {
                 let cpu_feature_fingerprint = cur.get_array::<32>()?;
                 let total_memory_mib = cur.get_u32()?;
                 let total_cpu_millis = cur.get_u32()?;
-                let has_kvm = cur.get_bool("host_probe.has_kvm")?;
+                let capabilities = HostCapabilities::from_byte(cur.get_u8()?)?;
                 let reclaimable = cur.get_bool("host_probe.reclaimable")?;
                 let reclaim_notice_ms = cur.get_u32()?;
                 let gpu_count = cur.get_u16()?;
@@ -1142,7 +1220,9 @@ impl WorkerMessage {
                         cpu_feature_fingerprint,
                         total_memory_mib,
                         total_cpu_millis,
-                        has_kvm,
+                        has_kvm: capabilities.has_kvm,
+                        vivid: capabilities.vivid,
+                        vivid_partial_restore: capabilities.vivid_partial_restore,
                         reclaimable,
                         reclaim_notice_ms,
                         gpu_count,
@@ -1209,6 +1289,13 @@ impl WorkerMessage {
                             });
                         }
                     };
+                    let runtime_byte = cur.get_u8()?;
+                    let runtime = JobRuntime::from_u8(runtime_byte).map_err(|_| {
+                        WireError::InvalidDiscriminant {
+                            field: "spawn_item.runtime",
+                            value: runtime_byte as u64,
+                        }
+                    })?;
                     let limits = JobLimits {
                         cpu_millis: cur.get_u32()?,
                         memory_mib: cur.get_u32()?,
@@ -1228,6 +1315,7 @@ impl WorkerMessage {
                         epoch,
                         source,
                         mode,
+                        runtime,
                         limits,
                         deadline_unix_ms,
                         tenant_id,

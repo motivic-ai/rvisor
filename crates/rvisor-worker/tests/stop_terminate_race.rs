@@ -21,7 +21,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use rvisor_blob::{BlobStore, ENVELOPE_VERSION, IndexEnvelope, IndexKind, LocalDirStore};
 use rvisor_protocol::{
     AdmitDecision, Attempt, BlobClass, BlobId, BlobTag, DrainRequest, ExitReason, ExitRecord,
-    FrameHeader, HashAlgorithm, JobId, JobLimits, JoinResponse, LeaderTerm, LeaseTerm,
+    FrameHeader, HashAlgorithm, JobId, JobLimits, JobRuntime, JoinResponse, LeaderTerm, LeaseTerm,
     PROTOCOL_VERSION, PlacementEpoch, RECORD_VERSION, ReadyOutcome, SnapshotMode, SnapshotParts,
     SnapshotRequest, SnapshotStatus, SpawnBatch, SpawnItem, SpawnMode, SpawnSource,
     TerminateRequest, TerminateStatus, WorkerMessage,
@@ -357,6 +357,7 @@ fn spawn_job(cp_stream: &mut TcpStream, lease_term: LeaseTerm, job_id: JobId) {
             epoch: PlacementEpoch(1),
             tenant_id: 1,
             mode: SpawnMode::Clone,
+            runtime: JobRuntime::Rvisor,
             source: SpawnSource::ColdBoot {
                 spec: BlobId::new(
                     BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),

@@ -22,7 +22,7 @@ use crate::serial::Serial8250;
 
 pub use crate::machine::{
     AgentChannelConfig, ConsoleConfig, ExitCounters, ExtraDevices, FatalExit, LazyMapped,
-    MachineConfig, MachineExit, Mapped, MappedMemory, MappedResolver, MappedSink,
+    MachineConfig, MachineExit, Mapped, MappedMemory, MappedPrepare, MappedResolver, MappedSink,
 };
 pub use crate::output::{ConsoleOutput, DEFAULT_OUTPUT_CAPACITY};
 

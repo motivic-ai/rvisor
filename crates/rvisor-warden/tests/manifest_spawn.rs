@@ -19,10 +19,10 @@ use std::time::{Duration, Instant};
 use rvisor_blob::{BlobStore, ColdBootSpec, LocalDirStore};
 use rvisor_protocol::{
     AdmitDecision, Attempt, BlobClass, BlobId, BlobTag, ExitReason, ExitRecord, FrameHeader,
-    HashAlgorithm, JobId, JobLimits, JoinResponse, LeaderTerm, LeaseRenewResponse, LeaseTerm,
-    PlacementEpoch, ReadyOutcome, RefusalReason, SnapshotMode, SnapshotParts, SnapshotRequest,
-    SnapshotResponse, SnapshotStatus, SpawnBatch, SpawnItem, SpawnMode, SpawnSource,
-    TerminateRequest, WardenControlMessage, WardenSnapshot, WardenStartColdBoot,
+    HashAlgorithm, JobId, JobLimits, JobRuntime, JoinResponse, LeaderTerm, LeaseRenewResponse,
+    LeaseTerm, PlacementEpoch, ReadyOutcome, RefusalReason, SnapshotMode, SnapshotParts,
+    SnapshotRequest, SnapshotResponse, SnapshotStatus, SpawnBatch, SpawnItem, SpawnMode,
+    SpawnSource, TerminateRequest, WardenControlMessage, WardenSnapshot, WardenStartColdBoot,
     WardenStartFromManifest, WardenStatus, WardenTerminate, WorkerMessage,
 };
 use rvisor_warden_snapshot::SnapshotManifest;
@@ -830,6 +830,7 @@ fn item(
         epoch,
         source,
         mode,
+        runtime: JobRuntime::Rvisor,
         limits: JobLimits {
             cpu_millis: 100,
             memory_mib: 64,

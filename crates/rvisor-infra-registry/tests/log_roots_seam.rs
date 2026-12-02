@@ -1211,9 +1211,10 @@ fn result_root_alone_without_manifest_or_spec_survives_gc() {
     assert!(store.head(&orphan_id).unwrap().is_none());
 }
 
-/// Issue #1477: Over TCP (`LogClientLiveRootSource` against a live `LogServer`), a finished
-/// build's `result_blob` graph survives GC, fails closed if the log server stops, and is
-/// collected once a resume clears `result_blob` and the GC grace period elapses.
+/// Issue #1477: Over TCP (`LogClientLiveRootSource` against a live `LogServer`), the
+/// `result_blob` graph of a build's exit survives GC, fails closed if the log server stops, and
+/// is collected once a resume clears `result_blob` and the GC grace period elapses. The first
+/// exit is a stop, the only exit the log resumes.
 #[test]
 fn log_client_protects_result_root_graph_over_tcp_and_reclaims_after_resume() {
     let tmp = TempDir::new("result-rpc-1477");
@@ -1247,7 +1248,7 @@ fn log_client_protects_result_root_graph_over_tcp_and_reclaims_after_resume() {
             ExitRecord {
                 record_version: RECORD_VERSION,
                 job_id,
-                reason: ExitReason::Exited,
+                reason: ExitReason::Moved,
                 worker_id: 1,
                 epoch: PlacementEpoch(1),
                 attempt: Attempt(1),

@@ -22,9 +22,9 @@ use rvisor_infra_registry::{
 };
 use rvisor_protocol::{
     Attempt, BlobClass, BlobId, BlobTag, ExitReason, ExitRecord, FrameHeader, HashAlgorithm, JobId,
-    JobLimits, JoinResponse, LeaderTerm, LeaseTerm, PlacementEpoch, RECORD_VERSION, ReadyOutcome,
-    SnapshotMode, SnapshotParts, SnapshotRequest, SnapshotStatus, SpawnBatch, SpawnItem, SpawnMode,
-    SpawnSource, TerminateRequest, TerminateStatus, WorkerMessage,
+    JobLimits, JobRuntime, JoinResponse, LeaderTerm, LeaseTerm, PlacementEpoch, RECORD_VERSION,
+    ReadyOutcome, SnapshotMode, SnapshotParts, SnapshotRequest, SnapshotStatus, SpawnBatch,
+    SpawnItem, SpawnMode, SpawnSource, TerminateRequest, TerminateStatus, WorkerMessage,
 };
 use rvisor_warden_control::{ControlCommand, WardenControlServer, WardenSnapshotCommitted};
 use rvisor_worker::{
@@ -559,6 +559,7 @@ fn make_spawn_item(req_byte: u8, shard: u16, seq: u64) -> SpawnItem {
             ),
         },
         mode: SpawnMode::Clone,
+        runtime: JobRuntime::Rvisor,
         limits: JobLimits {
             cpu_millis: 100,
             memory_mib: 64,

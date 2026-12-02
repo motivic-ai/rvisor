@@ -3136,7 +3136,7 @@ mod x86_64_machine_tests {
     };
     use rvisor_vivid::x86_64::{
         ConsoleConfig, ExtraDevices, FatalExit, LazyMapped, MachineConfig, MachineExit, Mapped,
-        MappedMemory, MappedResolver, X86_64Machine,
+        MappedMemory, MappedPrepare, MappedResolver, X86_64Machine,
     };
     use rvisor_vivid::{EM_X86_64, Error, GuestAddress};
 
@@ -6184,6 +6184,8 @@ mod x86_64_machine_tests {
         let extra = ExtraDevices {
             mapped: vec![Mapped::Lazy(LazyMapped {
                 len,
+                missing: None,
+                prepare: None,
                 resolve: Box::new(resolve),
             })],
             ..Default::default()
@@ -6289,6 +6291,8 @@ mod x86_64_machine_tests {
                 extra: ExtraDevices {
                     mapped: vec![Mapped::Lazy(LazyMapped {
                         len: PMEM_ALIGN,
+                        missing: None,
+                        prepare: None,
                         resolve: Box::new(resolve),
                     })],
                     ..Default::default()
@@ -6364,6 +6368,8 @@ mod x86_64_machine_tests {
             let (file, calls) = (open_disk(path, false), Arc::clone(calls));
             Mapped::Lazy(LazyMapped {
                 len,
+                missing: None,
+                prepare: None,
                 resolve: Box::new(move |memory, offset, _| {
                     calls.fetch_add(1, Ordering::AcqRel);
                     let unit = offset - offset % UNIT;
@@ -6626,6 +6632,374 @@ mod x86_64_machine_tests {
         }
     }
 
+    pub(super) fn run_lazy_mapped_device_watches_only_its_missing_ranges() {
+        // `pmem0` is 4 MiB in four parts of 1 MiB: nothing, a file piece placed while the
+        // machine is built, the range its resolver supplies, nothing. `pmem1` has no range for
+        // its resolver and is placed whole. The file behind `pmem0` has a line in every part,
+        // so a part that has to read as zeroes shows if the file reaches it.
+        const MIB: u64 = 1 << 20;
+        const LEN: u64 = 4 * MIB;
+        const FILLED_AT: u64 = 3 * MIB + 4196;
+        const ZEROED_AT: u64 = 3 * MIB + 2 * 4096;
+        const REFUSED: Result<(), PlatformError> = Err(PlatformError::InvalidArgument);
+
+        if !kvm_available() || !missing_watch_available() {
+            return;
+        }
+        let Some((vmlinux_path, rootfs_path)) = locate_fixture() else {
+            return;
+        };
+
+        let (tmp, rootfs_file) = copy_rootfs(&rootfs_path, "mapped-ranges");
+        let root_path = tmp.path().join("rootfs.ext4");
+        let parts_path = tmp.path().join("parts.img");
+        create_marked_disk(
+            &parts_path,
+            LEN / 512,
+            &[
+                (0, "host-hole-0\n"),
+                (2048, "host-resident-0\n"),
+                (2056, "host-resident-1\n"),
+                (4096, "host-missing-0\n"),
+                (6144, "host-hole-3\n"),
+            ],
+        );
+        let whole_path = tmp.path().join("whole.img");
+        create_marked_disk(&whole_path, PMEM_ALIGN / 512, &[(0, "host-whole-0\n")]);
+        let lens = [LEN, PMEM_ALIGN];
+        let parts = fs::read(&parts_path).expect("read the parts file");
+        let page = rvisor_kernel_platform::dirty_page_bytes();
+        let pages_of = |kept: &Captured| -> Captured {
+            kept.iter()
+                .flat_map(|(at, bytes)| {
+                    (*at..)
+                        .step_by(page as usize)
+                        .zip(bytes.chunks(page as usize).map(<[u8]>::to_vec))
+                })
+                .collect()
+        };
+
+        // Ranges that are not whole pages inside the device and apart from each other are
+        // refused by a start, and by a restore before the saved state or RAM is looked at.
+        let lazy_cfg = |missing: Vec<(u64, u64)>, prepare: Option<MappedPrepare>| {
+            mapped_machine_cfg(
+                open_disk(&root_path, true),
+                vec![Mapped::Lazy(LazyMapped {
+                    len: LEN,
+                    missing: Some(missing),
+                    prepare,
+                    resolve: Box::new(|_, _, _| Ok(())),
+                })],
+            )
+        };
+        for (missing, error) in [
+            (vec![(0, 0)], Error::RamPieceEmpty),
+            (
+                vec![(1, page)],
+                Error::RamPieceNotAligned {
+                    field: "image_offset",
+                    value: 1,
+                    align: page,
+                },
+            ),
+            (
+                vec![(0, page + 1)],
+                Error::RamPieceNotAligned {
+                    field: "len",
+                    value: page + 1,
+                    align: page,
+                },
+            ),
+            (
+                vec![(LEN, page)],
+                Error::RamPieceOutOfBounds {
+                    image_offset: LEN,
+                    len: page,
+                    ram_bytes: LEN,
+                },
+            ),
+            (vec![(0, 2 * page), (page, page)], Error::RamPieceOverlap),
+        ] {
+            let mut kernel = File::open(&vmlinux_path).expect("open vmlinux");
+            let started = X86_64Machine::start(lazy_cfg(missing.clone(), None), &mut kernel);
+            assert_eq!(started.err(), Some(error), "{missing:?}");
+            let mut ram = CountingReader::new(&[0u8; 16]);
+            let restored = X86_64Machine::restore(
+                lazy_cfg(missing.clone(), None),
+                b"not a saved machine",
+                &mut ram,
+            );
+            assert_eq!(restored.err(), Some(error), "{missing:?}");
+            assert_eq!(ram.bytes_read, 0);
+        }
+        // A `prepare` that fails is the start's error.
+        let mut kernel = File::open(&vmlinux_path).expect("open vmlinux");
+        let failing: MappedPrepare = Box::new(|_| Err(PlatformError::Backend(5)));
+        let started = X86_64Machine::start(lazy_cfg(Vec::new(), Some(failing)), &mut kernel);
+        assert_eq!(
+            started.err(),
+            Some(Error::Platform(PlatformError::Backend(5)))
+        );
+
+        // `pmem0` as a start or a restore gives it. While the machine is built: the file piece
+        // and two lines copied in, the same at a restore as at the start, then the pages `kept`
+        // has outside the resolver's range over them. The resolver has the rest, in 64 KiB
+        // units, with `kept` over the file.
+        let parts_device = |kept: &Captured, supplied: &Arc<Mutex<Vec<(u64, bool)>>>| {
+            let file = open_disk(&parts_path, false);
+            let outside: Captured = pages_of(kept)
+                .into_iter()
+                .filter(|(at, _)| !(2 * MIB..3 * MIB).contains(at))
+                .collect();
+            let prepare = move |memory: &MappedMemory| {
+                // Nothing is placed in the resolver's range ahead of its watch.
+                assert_eq!(
+                    memory.map_piece(2 * MIB, file.as_fd(), 2 * MIB, RESTORE_UNIT),
+                    REFUSED
+                );
+                assert_eq!(memory.fill(2 * MIB - 2, &[1, 2, 3, 4]), REFUSED);
+                // The file piece in two halves, the upper first.
+                for at in [MIB + MIB / 2, MIB] {
+                    memory.map_piece(at, file.as_fd(), at, MIB / 2)?;
+                }
+                memory.fill(FILLED_AT, b"host-filled-0\n")?;
+                memory.fill(ZEROED_AT, b"host-zeroed-0\n")?;
+                for (at, bytes) in &outside {
+                    memory.fill(*at, bytes)?;
+                }
+                Ok(())
+            };
+            Mapped::Lazy(LazyMapped {
+                len: LEN,
+                missing: Some(vec![(2 * MIB + MIB / 2, MIB / 2), (2 * MIB, MIB / 2)]),
+                prepare: Some(Box::new(prepare)),
+                resolve: restoring_resolver(open_disk(&parts_path, false), kept, supplied),
+            })
+        };
+        let whole_calls = Arc::new(AtomicUsize::new(0));
+        let whole_device = || {
+            let (file, calls) = (open_disk(&whole_path, false), Arc::clone(&whole_calls));
+            Mapped::Lazy(LazyMapped {
+                len: PMEM_ALIGN,
+                missing: Some(Vec::new()),
+                prepare: Some(Box::new(move |memory| {
+                    memory.map_piece(0, file.as_fd(), 0, PMEM_ALIGN)
+                })),
+                resolve: Box::new(move |_, _, _| {
+                    calls.fetch_add(1, Ordering::AcqRel);
+                    Err(PlatformError::Backend(5))
+                }),
+            })
+        };
+
+        let supplied = Arc::new(Mutex::new(Vec::new()));
+        let cfg = mapped_machine_cfg(
+            rootfs_file,
+            vec![parts_device(&Captured::new(), &supplied), whole_device()],
+        );
+        let mut kernel = File::open(&vmlinux_path).expect("open vmlinux");
+        let prepared = X86_64Machine::build(cfg, &mut kernel).expect("X86_64Machine::build");
+
+        // Built, a handle supplies the resolver's range and nothing else.
+        let memory = prepared
+            .mapped_memory(0)
+            .expect("the first device's memory");
+        let parts_file = open_disk(&parts_path, false);
+        let a_page = vec![0xaa_u8; page as usize];
+        let last_unit = 3 * MIB - RESTORE_UNIT;
+        assert_eq!(memory.map_piece(0, parts_file.as_fd(), 0, page), REFUSED);
+        assert_eq!(
+            memory.map_piece(MIB, parts_file.as_fd(), MIB, page),
+            REFUSED
+        );
+        assert_eq!(memory.fill(3 * MIB, &a_page), REFUSED);
+        assert_eq!(
+            memory.map_piece(3 * MIB - page, parts_file.as_fd(), 3 * MIB - page, 2 * page),
+            REFUSED
+        );
+        assert_eq!(
+            memory.map_piece(last_unit, parts_file.as_fd(), last_unit, RESTORE_UNIT),
+            Ok(())
+        );
+        // The two ranges given are one: a supply across where they meet is inside it.
+        let meet = 2 * MIB + MIB / 2 - page;
+        assert_eq!(
+            memory.map_piece(meet, parts_file.as_fd(), meet, 2 * page),
+            Ok(())
+        );
+        let whole_memory = prepared
+            .mapped_memory(1)
+            .expect("the second device's memory");
+        let whole_file = open_disk(&whole_path, false);
+        assert_eq!(
+            whole_memory.map_piece(0, whole_file.as_fd(), 0, page),
+            REFUSED
+        );
+        assert_eq!(whole_memory.fill(0, &a_page), REFUSED);
+
+        let t0 = Instant::now();
+        let mut machine = prepared.start().expect("PreparedMachine::start");
+        if !machine.wait_console(b"VIVID-FIXTURE-READY", t0 + BOOT_DEADLINE) {
+            guest_failure(machine, "guest did not print VIVID-FIXTURE-READY");
+        }
+        let deadline = Instant::now() + BOOT_DEADLINE;
+        wait_prompt_after(&mut machine, b"VIVID-FIXTURE-READY", deadline, "boot");
+
+        // The guest reads every part, writes a line where nothing was and zeroes over the
+        // first page of the file piece and over the second line copied in, and then reads the
+        // whole device.
+        write_console_with_tail(
+            &mut machine,
+            b"z() { dd if=/dev/pmem0 bs=512 skip=$1 count=$2 2>/dev/null | /bin/busybox tr -d '\\000' | wc -c; }\n\
+              l() { dd if=/dev/pmem0 bs=512 skip=$1 count=1 2>/dev/null | head -n 1; }\n\
+              f() { dd if=/dev/pmem0 bs=1 skip=3149924 count=14 2>/dev/null; }\n\
+              H0=$(z 0 2048); H3=$(z 6144 8); C=$(z 2048 8); R=$(l 2048); M=$(l 4096); F=$(f)\n\
+              P=$(head -n 1 /dev/pmem1); Y=$(l 6160)\n\
+              echo guest-hole-0 | dd of=/dev/pmem0 bs=512 seek=16 conv=notrunc 2>/dev/null\n\
+              dd if=/dev/zero of=/dev/pmem0 bs=4096 seek=256 count=1 conv=notrunc 2>/dev/null\n\
+              dd if=/dev/zero of=/dev/pmem0 bs=4096 seek=770 count=1 conv=notrunc 2>/dev/null\n\
+              sync; dd if=/dev/pmem0 of=/dev/null bs=1M 2>/dev/null; D=$?\n\
+              echo \"HO\"\"LE:H0=$H0:H3=$H3:C=$C:R=$R:M=$M:F=$F:P=$P:Y=$Y:D=$D:G=$(l 16):Z=$(z 2048 8):X=$(z 6160 8):END\"\n",
+            deadline,
+            "the guest's reads and writes",
+        );
+        let line = wait_console_line_containing(&mut machine, "HOLE:", ":END", deadline, "marker");
+        wait_prompt_after(&mut machine, line.as_bytes(), deadline, "HOLE");
+        for (key, value) in [
+            ("H0=", "0"),
+            ("H3=", "0"),
+            // The count is of bytes that are not zero: the file piece's first page has its line.
+            ("C=", "16"),
+            ("R=", "host-resident-0"),
+            ("M=", "host-missing-0"),
+            ("F=", "host-filled-0"),
+            ("P=", "host-whole-0"),
+            ("Y=", "host-zeroed-0"),
+            ("D=", "0"),
+            ("G=", "guest-hole-0"),
+            ("Z=", "0"),
+            ("X=", "0"),
+        ] {
+            assert_eq!(extract_field(&line, key).trim(), value, "{key} in {line:?}");
+        }
+        let running = machine.mapped_memory(0).expect("the first device's memory");
+        assert_eq!(running.map_piece(0, parts_file.as_fd(), 0, page), REFUSED);
+
+        machine.pause().expect("pause");
+        let state = machine.save_state().expect("save_state");
+        let mut ram = Vec::new();
+        machine.save_ram(&mut ram).expect("save_ram");
+        let kept = capture_mapped(&machine, 0, LEN);
+
+        // The device's memory is its parts with what was written: zeroes where nothing was
+        // placed, whatever the file holds there.
+        let mut base = vec![0u8; LEN as usize];
+        base[MIB as usize..3 * MIB as usize]
+            .copy_from_slice(&parts[MIB as usize..3 * MIB as usize]);
+        let mut expect = base.clone();
+        expect[FILLED_AT as usize..][..14].copy_from_slice(b"host-filled-0\n");
+        expect[8192..][..13].copy_from_slice(b"guest-hole-0\n");
+        expect[MIB as usize..][..page as usize].fill(0);
+        assert!(
+            read_mapped(&machine, &lens, 0) == expect,
+            "pmem0 does not read as its parts with the guest's writes over them"
+        );
+        // What was handed over, laid over the parts, is that memory.
+        overlay(&mut base, &kept);
+        assert!(
+            base == expect,
+            "the parts with the saved pages over them are not the device's memory"
+        );
+        // Outside the file piece and the resolver's range the guest read every page, and
+        // three are handed over: the one it wrote and the two `prepare` copied bytes into. A
+        // page of zeroes where nothing was placed is not.
+        let kept_pages = pages_of(&kept);
+        let outside: Vec<u64> = kept_pages
+            .iter()
+            .map(|&(at, _)| at)
+            .filter(|at| !(MIB..3 * MIB).contains(at))
+            .collect();
+        assert_eq!(outside, [8192, 3 * MIB + 4096, ZEROED_AT]);
+        // The pages of zeroes the guest wrote over the file piece and over the line copied in
+        // are handed over: what a restore places there again is not zeroes.
+        for zeroed in [MIB, ZEROED_AT] {
+            assert!(
+                kept_pages
+                    .iter()
+                    .any(|(at, bytes)| *at == zeroed && bytes.iter().all(|&byte| byte == 0)),
+                "the zeroed page at {zeroed:#x} was not handed over"
+            );
+        }
+        assert!(
+            capture_mapped(&machine, 1, PMEM_ALIGN).is_empty(),
+            "a device that was only read handed pages over"
+        );
+        // The resolver was asked for its range only, and not for the unit supplied ahead.
+        let in_its_range = |supplied: &Arc<Mutex<Vec<(u64, bool)>>>| {
+            let units: Vec<u64> = supplied
+                .lock()
+                .expect("supplied")
+                .iter()
+                .map(|&(unit, _)| unit)
+                .collect();
+            assert!(
+                !units.is_empty() && units.iter().all(|unit| (2 * MIB..3 * MIB).contains(unit)),
+                "the resolver supplied {units:x?}"
+            );
+            units
+        };
+        assert!(!in_its_range(&supplied).contains(&last_unit));
+        assert_eq!(whole_calls.load(Ordering::Acquire), 0);
+        assert_eq!(machine.stop(), MachineExit::Stopped);
+        drop(machine);
+        assert_eq!(
+            memory.map_piece(last_unit, parts_file.as_fd(), last_unit, RESTORE_UNIT),
+            REFUSED
+        );
+        assert!(fs::read(&parts_path).expect("read the parts file") == parts);
+
+        // A restore gives the same parts and the saved pages, and the guest reads what it
+        // read before.
+        let supplied = Arc::new(Mutex::new(Vec::new()));
+        let cfg = mapped_machine_cfg(
+            open_disk(&root_path, true),
+            vec![parts_device(&kept, &supplied), whole_device()],
+        );
+        let mut machine = X86_64Machine::restore(cfg, &state, &mut Cursor::new(&ram))
+            .expect("restore with the saved mapped memory")
+            .start()
+            .expect("start the restored machine");
+        let deadline = Instant::now() + BOOT_DEADLINE;
+        write_console_with_tail(
+            &mut machine,
+            b"echo 3 > /proc/sys/vm/drop_caches\n\
+              echo \"AG\"\"AIN:G=$(l 16):Z=$(z 2048 8):X=$(z 6160 8):S=$(l 2056):M=$(l 4096):F=$(f):P=$(head -n 1 /dev/pmem1):END\"\n",
+            deadline,
+            "checks after the restore",
+        );
+        let line = wait_console_line_containing(&mut machine, "AGAIN:", ":END", deadline, "marker");
+        wait_prompt_after(&mut machine, line.as_bytes(), deadline, "AGAIN");
+        for (key, value) in [
+            ("G=", "guest-hole-0"),
+            ("Z=", "0"),
+            ("X=", "0"),
+            ("S=", "host-resident-1"),
+            ("M=", "host-missing-0"),
+            ("F=", "host-filled-0"),
+            ("P=", "host-whole-0"),
+        ] {
+            assert_eq!(extract_field(&line, key).trim(), value, "{key} in {line:?}");
+        }
+        machine.pause().expect("pause");
+        assert!(
+            read_mapped(&machine, &lens, 0) == expect,
+            "the restored pmem0 does not read as it did at the save"
+        );
+        in_its_range(&supplied);
+        assert_eq!(whole_calls.load(Ordering::Acquire), 0);
+        assert_eq!(machine.stop(), MachineExit::Stopped);
+    }
+
     pub(super) fn run_mapped_file_length_is_checked_and_memory_only_read_is_not_saved() {
         const BAD_LENGTH: Error =
             Error::Device("a mapped file's length is not a non-zero multiple of 2 MiB");
@@ -6875,6 +7249,8 @@ mod x86_64_machine_tests {
             vec![
                 Mapped::Lazy(LazyMapped {
                     len: lens[0],
+                    missing: None,
+                    prepare: None,
                     resolve: restoring_resolver(
                         open_disk(&image_path, false),
                         &kept[0],
@@ -6883,6 +7259,8 @@ mod x86_64_machine_tests {
                 }),
                 Mapped::Lazy(LazyMapped {
                     len: lens[1],
+                    missing: None,
+                    prepare: None,
                     resolve: restoring_resolver(
                         open_disk(&small_path, false),
                         &kept[1],
@@ -9393,6 +9771,17 @@ fn mapped_memory_is_supplied_ahead_of_the_guest() {
     eprintln!("skipping x86-64 Vivid supply-ahead test on non-x86_64 Linux target");
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     x86_64_machine_tests::run_mapped_memory_is_supplied_ahead_of_the_guest();
+}
+
+/// A lazy mapped device with ranges for its resolver: the rest holds what was placed while the
+/// machine was built and reads as zeroes elsewhere, a save hands over what the guest wrote
+/// there and no page of zeroes, and a restore from the parts and the saved pages reads the same.
+#[test]
+fn lazy_mapped_device_watches_only_its_missing_ranges() {
+    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+    eprintln!("skipping x86-64 Vivid mapped ranges test on non-x86_64 Linux target");
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    x86_64_machine_tests::run_lazy_mapped_device_watches_only_its_missing_ranges();
 }
 
 /// A resolver that fails leaves its page inaccessible: the vCPU that touches it ends the machine

@@ -350,10 +350,14 @@ mod bench {
                     mapped: vec![
                         Mapped::Lazy(LazyMapped {
                             len: image_len,
+                            missing: None,
+                            prepare: None,
                             resolve: Box::new(resolve_image),
                         }),
                         Mapped::Lazy(LazyMapped {
                             len: COLD_DEVICE_BYTES,
+                            missing: None,
+                            prepare: None,
                             resolve: Box::new(resolve_cold),
                         }),
                     ],

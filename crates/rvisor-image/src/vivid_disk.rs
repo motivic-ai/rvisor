@@ -522,7 +522,7 @@ fn build<S: BlobStore + ?Sized>(
 /// Summary statistics returned by [`build_root_lower`].
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RootLowerStats {
-    /// Deterministic cache key for `(image_id, overlay)`.
+    /// The image's [`root_lower_key`].
     pub lower_key: Digest,
     /// Length of the image: what its content takes, up to the next [`ROOT_LOWER_ALIGN`].
     pub size_bytes: u64,
@@ -1051,7 +1051,10 @@ impl MergedTree {
                             String::from_utf8_lossy(&abs_path)
                         )));
                     }
-                    *special_link_counts.entry(node_idx).or_insert(1) += 1;
+                    // Only whether there is a second name is used; an image can name one
+                    // inode more often than the counter holds.
+                    let count = special_link_counts.entry(node_idx).or_insert(1);
+                    *count = count.saturating_add(1);
                 } else {
                     special_first_path.insert(node_idx, abs_path.clone());
                     special_link_counts.insert(node_idx, 1);
