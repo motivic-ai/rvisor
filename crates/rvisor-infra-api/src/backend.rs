@@ -173,6 +173,53 @@ fn is_retryable_stale_rpc(err: &RpcError) -> bool {
     )
 }
 
+pub(crate) type JobAndWorkers = (JobQueryStatus, Vec<WorkerSummary>);
+
+fn wrong_shard(serving: ShardId, job_id: JobId) -> String {
+    format!(
+        "log serves shard {serving}, not shard {} of job {job_id}",
+        job_id.shard
+    )
+}
+
+/// Both reads on one connection, once the log on it is known to serve the job's shard: a log
+/// answers "not found" for another shard's job, and a second connection may reach another log.
+/// The workers are listed only for a placed job.
+pub(crate) fn read_job_and_workers(
+    c: &mut LogClient,
+    job_id: JobId,
+) -> Result<JobAndWorkers, RpcError> {
+    let (serving, _, _) = c.ping()?;
+    if serving != job_id.shard {
+        return Err(RpcError::Io(io::Error::new(
+            ErrorKind::InvalidData,
+            wrong_shard(serving, job_id),
+        )));
+    }
+    let status = c.query_job(job_id)?;
+    let workers = match status.placement {
+        Some(_) => c.list_workers()?,
+        None => Vec::new(),
+    };
+    Ok((status, workers))
+}
+
+pub(crate) fn embedded_job_and_workers(
+    log: &SharedShardLog,
+    job_id: JobId,
+) -> Result<JobAndWorkers, BackendError> {
+    let serving = log.ping().0;
+    if serving != job_id.shard {
+        return Err(BackendError::new(wrong_shard(serving, job_id)));
+    }
+    let status = log.query_job(job_id);
+    let workers = match status.placement {
+        Some(_) => log.list_workers(),
+        None => Vec::new(),
+    };
+    Ok((status, workers))
+}
+
 /// Internal unified interface over single-shard and multi-shard request logs.
 pub(crate) struct LogBackend {
     inner: LogBackendInner,
@@ -422,6 +469,15 @@ impl LogBackend {
             LogBackendInner::Remote(pool) => pool.execute(|c| c.query_job(job_id)),
             LogBackendInner::Embedded(shared) => Ok(shared.query_job(job_id)),
             LogBackendInner::Multi(ms) => ms.query_job(job_id),
+        }
+    }
+
+    /// The job and its shard's workers, read from one log that serves the job's shard.
+    pub(crate) fn job_and_workers(&self, job_id: JobId) -> Result<JobAndWorkers, BackendError> {
+        match &self.inner {
+            LogBackendInner::Remote(pool) => pool.execute(|c| read_job_and_workers(c, job_id)),
+            LogBackendInner::Embedded(shared) => embedded_job_and_workers(shared, job_id),
+            LogBackendInner::Multi(ms) => ms.job_and_workers(job_id),
         }
     }
 
