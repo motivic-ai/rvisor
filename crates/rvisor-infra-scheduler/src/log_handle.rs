@@ -580,7 +580,7 @@ fn classify_remote_placement_error(msg: String) -> PlacementAppendResult {
 
 fn parse_expected_min_epoch(msg: &str) -> Option<PlacementEpoch> {
     // Matches `LogError::StalePlacementEpoch` display format:
-    // "stale placement epoch for <shard>:<seq>: expected >= <min>, got <got>"
+    // "stale placement epoch for <job id>: expected >= <min>, got <got>"
     let (_, after) = msg.split_once("expected >= ")?;
     let num_str = after.split([',', ' ']).next()?;
     num_str.parse::<u64>().ok().map(PlacementEpoch)
@@ -603,11 +603,11 @@ mod tests {
     #[test]
     fn remote_error_classification_is_strictly_anchored() {
         assert!(matches!(
-            classify_remote_placement_error("job 0:5 is not live".into()),
+            classify_remote_placement_error("job job-0000000000000005 is not live".into()),
             PlacementAppendResult::JobNotLive(_)
         ));
         assert!(matches!(
-            classify_remote_placement_error("job 0:5 not found".into()),
+            classify_remote_placement_error("job job-0000000000000005 not found".into()),
             PlacementAppendResult::JobNotLive(_)
         ));
         // Unanchored error mentioning "not found" must NOT be misclassified as JobNotLive.
@@ -617,7 +617,7 @@ mod tests {
         ));
         assert!(matches!(
             classify_remote_placement_error(
-                "stale placement epoch for 0:1: expected >= 7, got 3".into()
+                "stale placement epoch for job-0000000000000001: expected >= 7, got 3".into()
             ),
             PlacementAppendResult::StaleEpoch {
                 expected_min: Some(PlacementEpoch(7)),

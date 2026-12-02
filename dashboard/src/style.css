@@ -360,7 +360,7 @@ button:hover {
 .vgrid-row {
   display: grid;
   grid-template-columns:
-    minmax(96px, 0.95fr)
+    minmax(184px, 1.25fr)
     minmax(84px, 0.8fr)
     minmax(66px, 0.6fr)
     minmax(64px, 0.55fr)
