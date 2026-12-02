@@ -167,7 +167,7 @@ This harness measures HTTP API read-path cost and list consistency only. Browser
 
 ```sh
 PYTHONDONTWRITEBYTECODE=1 python3 crates/rvisor-bench/dashboard_load/tail.py \
-  0:1 --duration 30 --interval 0.5 [--from-offset N] [--stall-after S --stall-for T] [--out tail.jsonl]
+  job-0000000000000001 --duration 30 --interval 0.5 [--from-offset N] [--stall-after S --stall-for T] [--out tail.jsonl]
 ```
 
 Polls are scheduled open-loop at `t_start + k * interval`. When a response runs past the next tick, that poll is sent late without shifting later ticks. With `--stall-after S --stall-for T`, the tailer stops reading once for `T` seconds starting `S` seconds in; polls falling in the stall window are counted as skipped (`polls_skipped`), not late (`polls_late`), so a worker's bounded ring can advance past the reader and exercise gap reporting.
