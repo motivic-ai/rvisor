@@ -1469,8 +1469,11 @@ impl Drop for AnswerDroppingRelay {
         self.stop.store(true, Ordering::SeqCst);
         let _ = UnixStream::connect(&self.sock_path);
         let pumps = self.accept.take().and_then(|accept| accept.join().ok());
-        for (stream, pump) in pumps.into_iter().flatten() {
+        let pumps: Vec<Pump> = pumps.into_iter().flatten().collect();
+        for (stream, _) in &pumps {
             let _ = stream.shutdown(Shutdown::Both);
+        }
+        for (_, pump) in pumps {
             let _ = pump.join();
         }
         let _ = fs::remove_file(&self.sock_path);

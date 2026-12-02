@@ -789,9 +789,8 @@ mod tests {
 
     #[test]
     fn a_write_that_was_never_sent_is_not_timeout() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap().to_string();
-        drop(listener);
+        let no_socket = std::env::temp_dir().join(format!("rvisor-no-peer-{}", std::process::id()));
+        let addr = format!("unix://{}", no_socket.display());
         let err = call(&addr, Opcode::CounterAdd, PEER_IO_TIMEOUT).unwrap_err();
         assert!(matches!(err, DataError::Io(_)), "{err:?}");
 
