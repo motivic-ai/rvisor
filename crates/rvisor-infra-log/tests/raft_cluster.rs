@@ -1959,45 +1959,63 @@ fn first_create_that_claims_its_manifest_on_a_fresh_three_voter_shard_is_accepte
         let shard_id: ShardId = 21;
         let cluster = ShardCluster::start_3node("first-claim", shard_id, WalDurability::Fdatasync);
         let now_ms = now_unix_ms();
+        cluster
+            .wait_for_leader(Duration::from_secs(5), None)
+            .expect("leader");
+        // The group starts at its supported version, so the claim is its first record.
+        for (id, node) in &cluster.nodes {
+            assert_eq!(
+                node.applied_state_machine_version().unwrap(),
+                SHARD_SM_VERSION_V2,
+                "packed={packed}: voter {id} before the first record"
+            );
+        }
 
-        let plain = make_request(shard_id, 1, now_ms + 60_000, 0);
-        let out = cluster.with_leader(|l| l.append_creates(now_ms, vec![plain]));
-        assert!(matches!(out.items[0], CreateBatchItem::Created(_)));
-        let leader = cluster.current_leader().expect("leader");
-        assert_eq!(
-            leader.applied_state_machine_version().unwrap(),
-            SHARD_SM_VERSION_V1,
-            "the group has activated v2 before the claim, so this test shows nothing"
-        );
-
-        let mut claim = make_request(shard_id, 2, now_ms + 60_000, 0xC1);
+        let mut claim = make_request(shard_id, 1, now_ms + 60_000, 0xC1);
         claim.flags = claim.flags.with_claims_manifest(true);
-        let out = cluster.with_leader(|l| {
+        let record = claim.encode().expect("encode the claim");
+
+        // A record that does not decode leaves no job and no claim behind it.
+        let mut malformed = record;
+        malformed[255] = 1;
+        let refused = cluster.with_leader(|l| {
+            l.append_packed_creates_timeout(now_ms, &malformed, Duration::from_secs(5))
+        });
+        assert!(
+            matches!(refused.items[0], CreateBatchItem::Error(_)),
+            "packed={packed}: {:?}",
+            refused.items[0]
+        );
+        let leader = cluster.current_leader().expect("leader");
+        let state = leader.snapshot_state().unwrap();
+        assert_eq!(state.job_count(), 0, "packed={packed}");
+        assert!(!state.manifest_owned(claim.tenant_id, &claim.manifest_digest));
+
+        let append = |l: &ReplicatedShardLog| {
             if packed {
-                let record = claim.encode().expect("encode the claim");
                 l.append_packed_creates_timeout(now_ms, &record, Duration::from_secs(5))
             } else {
                 l.append_creates(now_ms, vec![claim])
             }
-        });
-        assert!(
-            matches!(out.items[0], CreateBatchItem::Created(_)),
-            "packed={packed}: {:?}",
-            out.items[0]
+        };
+        let first = cluster.with_leader(append);
+        let CreateBatchItem::Created(job_id) = first.items[0] else {
+            panic!("packed={packed}: {:?}", first.items[0]);
+        };
+        let retry = cluster.with_leader(append);
+        assert_eq!(
+            retry.items[0],
+            CreateBatchItem::Deduplicated(job_id),
+            "packed={packed}"
         );
 
         let leader = cluster.current_leader().expect("leader");
         cluster.wait_all_applied(&[1, 2, 3], leader.commit_index(), Duration::from_secs(10));
         for (id, node) in &cluster.nodes {
-            assert_eq!(
-                node.applied_state_machine_version().unwrap(),
-                SHARD_SM_VERSION_V2,
-                "packed={packed}: voter {id}"
-            );
+            let state = node.snapshot_state().unwrap();
+            assert_eq!(state.job_count(), 1, "packed={packed}: voter {id}");
             assert!(
-                node.snapshot_state()
-                    .unwrap()
-                    .manifest_owned(claim.tenant_id, &claim.manifest_digest),
+                state.manifest_owned(claim.tenant_id, &claim.manifest_digest),
                 "packed={packed}: voter {id} does not hold the claim"
             );
         }
