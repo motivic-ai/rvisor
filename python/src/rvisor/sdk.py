@@ -788,7 +788,7 @@ class Sandbox:
 
     @classmethod
     def from_id(cls, job_id: str, *, client: Client | None = None) -> Sandbox:
-        """Attach to an existing sandbox by `<shard>:<sequence>` job ID.
+        """Attach to an existing sandbox by its job ID (`job-...`).
 
         Does NOT register the attached sandbox for `App.run()` auto-termination.
         """
@@ -890,7 +890,7 @@ class Sandbox:
 
     @property
     def id(self) -> str:
-        """Canonical `<shard>:<sequence>` job identifier."""
+        """The job identifier in its text form (`job-` and 16 characters)."""
         return self._info.job_id
 
     @property

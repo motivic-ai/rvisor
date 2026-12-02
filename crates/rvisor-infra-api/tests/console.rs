@@ -370,14 +370,13 @@ impl Stack {
         let headers: Vec<(&str, &str)> = auth.map(|a| ("Authorization", a)).into_iter().collect();
         let c = http(self.addr(), "POST", "/v1/sandboxes", &headers);
         assert_eq!(c.status, 201, "{}", c.body_text());
-        let seq: u64 = c
+        let job_id: JobId = c
             .body_text()
             .lines()
-            .find_map(|l| l.strip_prefix("job_id=0:"))
+            .find_map(|l| l.strip_prefix("job_id="))
             .expect("job_id")
             .parse()
             .unwrap();
-        let job_id = JobId::new(0, seq);
         self.log
             .append_placement(
                 LEADER,
@@ -479,7 +478,7 @@ fn attach(
 ) -> (TcpStream, u16, Vec<(String, String)>) {
     let mut s = connect(addr);
     let mut req = format!(
-        "GET /v1/sandboxes/0:1/attach{query} HTTP/1.1\r\nHost: test\r\n\
+        "GET /v1/sandboxes/job-0000000000000001/attach{query} HTTP/1.1\r\nHost: test\r\n\
          Connection: Upgrade\r\nUpgrade: rvisor-console/1\r\n"
     )
     .into_bytes();
@@ -522,7 +521,7 @@ fn create_upgrades_in_place_and_returns_a_plain_id_when_the_upgrade_is_stripped(
     let stack = Stack::start(Mode::Echo, None);
     let first = http(stack.addr(), "POST", "/v1/sandboxes?stream_shell=1", &[]);
     assert_eq!(first.status, 201);
-    assert!(first.body_text().contains("job_id=0:1"));
+    assert!(first.body_text().contains("job_id=job-0000000000000001"));
 
     let addr = stack.addr();
     let client = thread::spawn(move || {
@@ -533,7 +532,8 @@ fn create_upgrades_in_place_and_returns_a_plain_id_when_the_upgrade_is_stripped(
         assert!(
             headers
                 .iter()
-                .any(|(k, v)| k.eq_ignore_ascii_case("x-rvisor-job-id") && v == "0:2")
+                .any(|(k, v)| k.eq_ignore_ascii_case("x-rvisor-job-id")
+                    && v == "job-0000000000000002")
         );
         let mut buf = [0; 5];
         s.read_exact(&mut buf).unwrap();
@@ -601,7 +601,11 @@ fn attach_upgrades_and_relays_bytes_unchanged_both_ways() {
 fn attach_without_upgrade_headers_is_rejected() {
     let stack = Stack::start(Mode::Echo, None);
     stack.create_placed(None);
-    let r = get(stack.addr(), "/v1/sandboxes/0:1/attach", &[]);
+    let r = get(
+        stack.addr(),
+        "/v1/sandboxes/job-0000000000000001/attach",
+        &[],
+    );
     assert_eq!(r.status, 400);
     assert_eq!(r.header("upgrade"), Some("rvisor-console/1"));
     assert!(
@@ -611,11 +615,16 @@ fn attach_without_upgrade_headers_is_rejected() {
     );
     let r = get(
         stack.addr(),
-        "/v1/sandboxes/0:1/attach",
+        "/v1/sandboxes/job-0000000000000001/attach",
         &[("Upgrade", "websocket"), ("Connection", "Upgrade")],
     );
     assert_eq!(r.status, 400);
-    let post = http(stack.addr(), "POST", "/v1/sandboxes/0:1/output", &[]);
+    let post = http(
+        stack.addr(),
+        "POST",
+        "/v1/sandboxes/job-0000000000000001/output",
+        &[],
+    );
     assert_eq!(post.status, 405);
     assert!(stack.worker.seen.lock().unwrap().attaches.is_empty());
 }
@@ -624,7 +633,11 @@ fn attach_without_upgrade_headers_is_rejected() {
 fn output_returns_bytes_and_offsets() {
     let stack = Stack::start(Mode::Echo, None);
     stack.create_placed(None);
-    let r = get(stack.addr(), "/v1/sandboxes/0:1/output?offset=10", &[]);
+    let r = get(
+        stack.addr(),
+        "/v1/sandboxes/job-0000000000000001/output?offset=10",
+        &[],
+    );
     assert_eq!(r.status, 200, "{}", r.body_text());
     assert_eq!(r.header("content-type"), Some("application/octet-stream"));
     assert_eq!(r.body, b"\x00out\xff");
@@ -641,7 +654,11 @@ fn output_returns_bytes_and_offsets() {
         ),
         (LEADER, LEASE, EPOCH, 10, 1 << 20)
     );
-    let bad = get(stack.addr(), "/v1/sandboxes/0:1/output?offset=-1", &[]);
+    let bad = get(
+        stack.addr(),
+        "/v1/sandboxes/job-0000000000000001/output?offset=-1",
+        &[],
+    );
     assert_eq!(bad.status, 400);
 }
 
@@ -661,7 +678,11 @@ fn worker_answers_map_to_http_statuses() {
     ];
     for (mode, status, code) in cases {
         stack.worker.set_mode(mode);
-        let out = get(stack.addr(), "/v1/sandboxes/0:1/output", &[]);
+        let out = get(
+            stack.addr(),
+            "/v1/sandboxes/job-0000000000000001/output",
+            &[],
+        );
         assert_eq!(out.status, status, "{}", out.body_text());
         assert!(out.body_text().contains(code), "{}", out.body_text());
         let (mut s, got, headers) = attach(stack.addr(), "", None, b"");
@@ -671,7 +692,11 @@ fn worker_answers_map_to_http_statuses() {
 
     let unplaced = http(stack.addr(), "POST", "/v1/sandboxes", &[]);
     assert_eq!(unplaced.status, 201);
-    let r = get(stack.addr(), "/v1/sandboxes/0:2/output", &[]);
+    let r = get(
+        stack.addr(),
+        "/v1/sandboxes/job-0000000000000002/output",
+        &[],
+    );
     assert_eq!(r.status, 409);
     assert!(r.body_text().contains("job_not_placed"));
 }
@@ -699,7 +724,7 @@ fn another_tenant_gets_the_unknown_id_404_on_both_routes() {
 
     let own = get(
         stack.addr(),
-        "/v1/sandboxes/0:1/output",
+        "/v1/sandboxes/job-0000000000000001/output",
         &[("Authorization", &k1)],
     );
     assert_eq!(own.status, 200);
@@ -713,20 +738,25 @@ fn another_tenant_gets_the_unknown_id_404_on_both_routes() {
         ];
         let other = get(
             stack.addr(),
-            &format!("/v1/sandboxes/0:1/{route}"),
+            &format!("/v1/sandboxes/job-0000000000000001/{route}"),
             &headers,
         );
         let unknown = get(
             stack.addr(),
-            &format!("/v1/sandboxes/0:9/{route}"),
+            &format!("/v1/sandboxes/job-0000000000000009/{route}"),
             &headers,
         );
         assert_eq!(other.status, 404);
         assert_eq!(unknown.status, 404);
-        assert_eq!(other.body_text().replace("0:1", "0:9"), unknown.body_text());
+        assert_eq!(
+            other
+                .body_text()
+                .replace("job-0000000000000001", "job-0000000000000009"),
+            unknown.body_text()
+        );
         let unauth = get(
             stack.addr(),
-            &format!("/v1/sandboxes/0:1/{route}"),
+            &format!("/v1/sandboxes/job-0000000000000001/{route}"),
             &headers[1..],
         );
         assert_eq!(unauth.status, 401);
@@ -870,7 +900,11 @@ fn output_and_attach_work_after_job_exits() {
     assert!(status.placement.is_none());
     assert!(status.exit.is_some());
 
-    let out = get(stack.addr(), "/v1/sandboxes/0:1/output?offset=10", &[]);
+    let out = get(
+        stack.addr(),
+        "/v1/sandboxes/job-0000000000000001/output?offset=10",
+        &[],
+    );
     assert_eq!(out.status, 200, "{}", out.body_text());
     assert_eq!(out.header("content-type"), Some("application/octet-stream"));
     assert_eq!(out.body, b"\x00out\xff");
@@ -923,7 +957,11 @@ fn output_returns_retained_bytes_when_job_exits_during_placement_wait() {
         .unwrap();
     });
 
-    let out = get(stack.addr(), "/v1/sandboxes/0:1/output?offset=4", &[]);
+    let out = get(
+        stack.addr(),
+        "/v1/sandboxes/job-0000000000000001/output?offset=4",
+        &[],
+    );
     placer.join().unwrap();
     assert_eq!(out.status, 200, "{}", out.body_text());
     assert_eq!(out.body, b"\x00out\xff");
@@ -962,7 +1000,11 @@ fn pre_placement_exit_returns_job_not_placed() {
         )
         .unwrap();
 
-    let out = get(stack.addr(), "/v1/sandboxes/0:1/output", &[]);
+    let out = get(
+        stack.addr(),
+        "/v1/sandboxes/job-0000000000000001/output",
+        &[],
+    );
     assert_eq!(out.status, 409, "{}", out.body_text());
     assert!(
         out.body_text().contains("job_not_placed"),
@@ -999,7 +1041,7 @@ fn exec_returns_the_status_and_separate_output_from_the_placed_worker() {
     });
     let mut stream = connect(stack.addr());
     let body = r#"{"cmd":["/bin/echo","two words"],"env":{"FLAG":"x=y"},"workdir":"/tmp","timeout_ms":100}"#;
-    write!(stream,"POST /v1/sandboxes/0:1/exec HTTP/1.1\r\nHost: test\r\nConnection: close\r\nContent-Type: application/json\r\nAccept: application/json\r\nContent-Length: {}\r\n\r\n{body}",body.len()).unwrap();
+    write!(stream,"POST /v1/sandboxes/job-0000000000000001/exec HTTP/1.1\r\nHost: test\r\nConnection: close\r\nContent-Type: application/json\r\nAccept: application/json\r\nContent-Length: {}\r\n\r\n{body}",body.len()).unwrap();
     let (status, headers) = read_head(&mut stream);
     let result = read_body(&mut stream, &headers);
     ready.join().unwrap();
@@ -1033,7 +1075,7 @@ fn exec_defaults_timeout_maps_worker_errors_and_unblocks_on_shutdown() {
         let mut stream = connect(addr);
         write!(
             stream,
-            "POST /v1/sandboxes/0:1/exec HTTP/1.1\r\nHost: test\r\nConnection: close\r\nContent-Type: application/json\r\nAccept: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            "POST /v1/sandboxes/job-0000000000000001/exec HTTP/1.1\r\nHost: test\r\nConnection: close\r\nContent-Type: application/json\r\nAccept: application/json\r\nContent-Length: {}\r\n\r\n{body}",
             body.len()
         )
         .unwrap();
@@ -1115,7 +1157,7 @@ fn exec_slot_cap_returns_503_with_retry_after_keeps_healthz_200_and_releases_on_
         let mut stream = connect(addr);
         write!(
             stream,
-            "POST /v1/sandboxes/0:1/exec HTTP/1.1\r\nHost: test\r\nConnection: close\r\nContent-Type: application/json\r\nAccept: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            "POST /v1/sandboxes/job-0000000000000001/exec HTTP/1.1\r\nHost: test\r\nConnection: close\r\nContent-Type: application/json\r\nAccept: application/json\r\nContent-Length: {}\r\n\r\n{body}",
             body.len()
         )
         .unwrap();

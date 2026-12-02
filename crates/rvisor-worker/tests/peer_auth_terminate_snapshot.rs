@@ -1367,7 +1367,7 @@ fn api_with_peer_key_terminates_keyed_worker_and_wrong_key_cannot() {
     for (api, key) in [(&bad_api, &bad_key), (&unkeyed_api, &unkeyed_key)] {
         let (st, raw) = http_post(
             api.local_addr(),
-            "/v1/sandboxes/0:1/terminate",
+            "/v1/sandboxes/job-0000000000000001/terminate",
             key,
             r#"{"grace_ms":500}"#,
         );
@@ -1380,7 +1380,7 @@ fn api_with_peer_key_terminates_keyed_worker_and_wrong_key_cannot() {
     // Matching-key API terminates the job cleanly.
     let (st, raw) = http_post(
         good_api.local_addr(),
-        "/v1/sandboxes/0:1/terminate",
+        "/v1/sandboxes/job-0000000000000001/terminate",
         &good_key,
         r#"{"grace_ms":500}"#,
     );

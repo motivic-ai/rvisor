@@ -319,7 +319,7 @@ fn remote_log_create_resume_idempotency_and_wait_ready_json_and_text() {
     assert_eq!(
         r1.body.trim(),
         format!(
-            r#"{{"job_id":"0:1","preemption_outcome":"stop","runtime":"rvisor","spec_digest":"{spec}","state":"pending","tier":"spot"}}"#
+            r#"{{"job_id":"job-0000000000000001","preemption_outcome":"stop","runtime":"rvisor","spec_digest":"{spec}","state":"pending","tier":"spot"}}"#
         )
     );
 
@@ -369,7 +369,7 @@ fn remote_log_create_resume_idempotency_and_wait_ready_json_and_text() {
         "{}",
     );
     assert_eq!(r_auto.status, 201, "body={}", r_auto.body);
-    assert!(r_auto.body.contains(r#""job_id":"0:2""#));
+    assert!(r_auto.body.contains(r#""job_id":"job-0000000000000002""#));
 
     // 3. wait_ready=true blocks until placement + report_ready fire
     let bg_log = shared_log.clone();
@@ -408,7 +408,7 @@ fn remote_log_create_resume_idempotency_and_wait_ready_json_and_text() {
     );
     placer.join().unwrap();
     assert_eq!(r_wait.status, 201, "body={}", r_wait.body);
-    assert!(r_wait.body.contains(r#""job_id":"0:3""#));
+    assert!(r_wait.body.contains(r#""job_id":"job-0000000000000003""#));
     assert!(r_wait.body.contains(r#""state":"running""#));
     assert!(r_wait.body.contains(r#""worker_id":7"#));
     assert!(r_wait.body.contains(r#""attempt":1"#));
@@ -466,7 +466,7 @@ fn remote_log_create_resume_idempotency_and_wait_ready_json_and_text() {
         "POST",
         "/v1/sandboxes",
         &[("Content-Type", "application/json")],
-        r#"{"mode":"resume","job_id":"0:3"}"#,
+        r#"{"mode":"resume","job_id":"job-0000000000000003"}"#,
     );
     assert_eq!(resume_live.status, 409, "body={}", resume_live.body);
 
@@ -475,9 +475,23 @@ fn remote_log_create_resume_idempotency_and_wait_ready_json_and_text() {
         "POST",
         "/v1/sandboxes",
         &[("Content-Type", "application/json")],
-        r#"{"mode":"resume","job_id":"0:999"}"#,
+        r#"{"mode":"resume","job_id":"job-00000000000000z7"}"#,
     );
     assert_eq!(resume_missing.status, 404, "body={}", resume_missing.body);
+
+    let resume_old_form = http_send(
+        addr,
+        "POST",
+        "/v1/sandboxes",
+        &[("Content-Type", "application/json")],
+        r#"{"mode":"resume","job_id":"0:3"}"#,
+    );
+    assert_eq!(resume_old_form.status, 400, "body={}", resume_old_form.body);
+    assert!(
+        resume_old_form.body.contains("invalid job_id"),
+        "body={}",
+        resume_old_form.body
+    );
 
     shared_log
         .append_exit(
@@ -496,8 +510,9 @@ fn remote_log_create_resume_idempotency_and_wait_ready_json_and_text() {
         .expect("append exit");
 
     let resume_req_id = "202122232425262728292a2b2c2d2e2f";
-    let resume_body =
-        format!(r#"{{"request_id":"{resume_req_id}","mode":"resume","job_id":"0:3"}}"#);
+    let resume_body = format!(
+        r#"{{"request_id":"{resume_req_id}","mode":"resume","job_id":"job-0000000000000003"}}"#
+    );
     let r_res1 = http_send(
         addr,
         "POST",
@@ -506,7 +521,7 @@ fn remote_log_create_resume_idempotency_and_wait_ready_json_and_text() {
         &resume_body,
     );
     assert_eq!(r_res1.status, 201, "body={}", r_res1.body);
-    assert!(r_res1.body.contains(r#""job_id":"0:3""#));
+    assert!(r_res1.body.contains(r#""job_id":"job-0000000000000003""#));
     assert!(r_res1.body.contains(r#""state":"pending""#));
 
     let r_res2 = http_send(
@@ -559,7 +574,7 @@ fn direct_terminate_routing_exit_status_and_list_endpoints() {
         "request_id=101112131415161718191a1b1c1d1e1f\n",
     );
     assert_eq!(c.status, 201);
-    assert!(c.body.contains("job_id=0:1\n"));
+    assert!(c.body.contains("job_id=job-0000000000000001\n"));
 
     let job_id = JobId::new(0, 1);
     shared_log
@@ -582,7 +597,7 @@ fn direct_terminate_routing_exit_status_and_list_endpoints() {
     let missing = http_send(
         addr,
         "POST",
-        "/v1/sandboxes/0:9999/terminate",
+        "/v1/sandboxes/job-00000000000009rf/terminate",
         &[("Accept", "application/json")],
         "{}",
     );
@@ -592,12 +607,15 @@ fn direct_terminate_routing_exit_status_and_list_endpoints() {
     let term = http_send(
         addr,
         "POST",
-        "/v1/sandboxes/0:1/terminate",
+        "/v1/sandboxes/job-0000000000000001/terminate",
         &[("Content-Type", "application/json")],
         r#"{"grace_ms":2500}"#,
     );
     assert_eq!(term.status, 200, "body={}", term.body);
-    assert_eq!(term.body.trim(), r#"{"job_id":"0:1","status":"delivered"}"#);
+    assert_eq!(
+        term.body.trim(),
+        r#"{"job_id":"job-0000000000000001","status":"delivered"}"#
+    );
 
     let reqs = worker.take_received();
     assert_eq!(reqs.len(), 1);
@@ -617,7 +635,7 @@ fn direct_terminate_routing_exit_status_and_list_endpoints() {
     let stale = http_send(
         addr,
         "POST",
-        "/v1/sandboxes/0:1/terminate",
+        "/v1/sandboxes/job-0000000000000001/terminate",
         &[("Accept", "application/json")],
         "{}",
     );
@@ -646,41 +664,58 @@ fn direct_terminate_routing_exit_status_and_list_endpoints() {
     let term_again = http_send(
         addr,
         "POST",
-        "/v1/sandboxes/0:1/terminate",
+        "/v1/sandboxes/job-0000000000000001/terminate",
         &[("Accept", "application/json")],
         "{}",
     );
     assert_eq!(term_again.status, 200, "body={}", term_again.body);
     assert_eq!(
         term_again.body.trim(),
-        r#"{"job_id":"0:1","status":"already_exited"}"#
+        r#"{"job_id":"job-0000000000000001","status":"already_exited"}"#
     );
     assert!(worker.take_received().is_empty());
 
-    // GET /v1/sandboxes/0:1 plain text (G1 acceptance_i1 contract)
-    let get_txt = http_send(addr, "GET", "/v1/sandboxes/0:1", &[], "");
+    // GET /v1/sandboxes/job-0000000000000001 plain text (G1 acceptance_i1 contract)
+    let get_txt = http_send(addr, "GET", "/v1/sandboxes/job-0000000000000001", &[], "");
     assert_eq!(get_txt.status, 200, "body={}", get_txt.body);
-    assert!(get_txt.body.contains("job_id=0:1\n"));
+    assert!(get_txt.body.contains("job_id=job-0000000000000001\n"));
     assert!(get_txt.body.contains("state=exited\n"));
     assert!(get_txt.body.contains("exit_reason=exited\n"));
     assert!(get_txt.body.contains("exit_code=0\n"));
     assert!(get_txt.body.contains("exit_count=1\n"));
     assert!(get_txt.body.contains("exited_at_unix_ms=1700000123456\n"));
 
-    // GET /v1/sandboxes/0:1 JSON (rvisor-sdk SandboxInfo contract)
+    // GET /v1/sandboxes/job-0000000000000001 JSON (rvisor-sdk SandboxInfo contract)
     let get_json = http_send(
         addr,
         "GET",
-        "/v1/sandboxes/0:1",
+        "/v1/sandboxes/job-0000000000000001",
         &[("Accept", "application/json")],
         "",
     );
     assert_eq!(get_json.status, 200, "body={}", get_json.body);
-    assert!(get_json.body.contains(r#""job_id":"0:1""#));
+    assert!(get_json.body.contains(r#""job_id":"job-0000000000000001""#));
     assert!(get_json.body.contains(r#""state":"exited""#));
     assert!(get_json.body.contains(
         r#""exit":{"exit_code":0,"exit_count":1,"exited_at_unix_ms":1700000123456,"reason":"exited"}"#
     ));
+
+    // The old `<shard>:<sequence>` form and other spellings of the same job are refused.
+    for old_form in ["0:1", "JOB-0000000000000001", "job-1"] {
+        let refused = http_send(
+            addr,
+            "GET",
+            &format!("/v1/sandboxes/{old_form}"),
+            &[("Accept", "application/json")],
+            "",
+        );
+        assert_eq!(refused.status, 400, "{old_form}: body={}", refused.body);
+        assert!(
+            refused.body.contains("invalid_job_id"),
+            "{old_form}: body={}",
+            refused.body
+        );
+    }
 
     // GET /v1/sandboxes (JSON + plain text)
     let list_json = http_send(
@@ -692,12 +727,20 @@ fn direct_terminate_routing_exit_status_and_list_endpoints() {
     );
     assert_eq!(list_json.status, 200, "body={}", list_json.body);
     assert!(list_json.body.starts_with(r#"{"sandboxes":[{"#));
-    assert!(list_json.body.contains(r#""job_id":"0:1""#));
+    assert!(
+        list_json
+            .body
+            .contains(r#""job_id":"job-0000000000000001""#)
+    );
 
     let list_txt = http_send(addr, "GET", "/v1/sandboxes", &[], "");
     assert_eq!(list_txt.status, 200);
     assert_eq!(list_txt.body.lines().count(), 1);
-    assert!(list_txt.body.contains("job_id=0:1 state=exited"));
+    assert!(
+        list_txt
+            .body
+            .contains("job_id=job-0000000000000001 state=exited")
+    );
 
     // GET /v1/workers (JSON matching all rvisor-sdk WorkerInfo fields + plain text)
     let workers_json = http_send(
@@ -791,7 +834,13 @@ fn terminate_waits_for_pending_placement_and_handles_unplaced_timeout() {
         });
     });
 
-    let t1 = http_send(addr, "POST", "/v1/sandboxes/0:1/terminate", &[], "");
+    let t1 = http_send(
+        addr,
+        "POST",
+        "/v1/sandboxes/job-0000000000000001/terminate",
+        &[],
+        "",
+    );
     placer.join().unwrap();
     assert_eq!(t1.status, 200, "body={}", t1.body);
     assert!(t1.body.contains("status=delivered"));
@@ -803,7 +852,7 @@ fn terminate_waits_for_pending_placement_and_handles_unplaced_timeout() {
     let t2 = http_send(
         addr,
         "POST",
-        "/v1/sandboxes/0:2/terminate",
+        "/v1/sandboxes/job-0000000000000002/terminate",
         &[("Accept", "application/json")],
         "{}",
     );
@@ -822,7 +871,7 @@ fn reserved_m2_m3_routes_return_501() {
     let addr = api.local_addr();
 
     {
-        let path = "/v1/sandboxes/0:1/fork";
+        let path = "/v1/sandboxes/job-0000000000000001/fork";
         let resp_json = http_send(
             addr,
             "POST",
@@ -841,7 +890,7 @@ fn reserved_m2_m3_routes_return_501() {
         assert_eq!(wrong_method.status, 405);
     }
 
-    let path = "/v1/sandboxes/0:1/exec";
+    let path = "/v1/sandboxes/job-0000000000000001/exec";
     let json = [("Content-Type", "application/json")];
     assert_eq!(http_send(addr, "GET", path, &[], "").status, 405);
     let over_timeout = format!(
@@ -1026,13 +1075,16 @@ fn http_keep_alive_pipelining_chunked_limits_and_clean_shutdown() {
             let resp = read_one_http_response(&mut reader);
             assert_eq!(resp.status, 201);
             assert_eq!(resp.header("connection"), Some("keep-alive"));
-            assert!(resp.body.contains(&format!(r#""job_id":"0:{i}""#)));
+            assert!(
+                resp.body
+                    .contains(&format!(r#""job_id":"{}""#, JobId::new(0, i)))
+            );
         }
 
         // 2. Pipelined requests written in a single TCP write
         let pipelined = format!(
             "GET /healthz HTTP/1.1\r\nHost: {addr}\r\nAccept: application/json\r\n\r\n\
-             GET /v1/sandboxes/0:2 HTTP/1.1\r\nHost: {addr}\r\nAccept: application/json\r\nConnection: close\r\n\r\n"
+             GET /v1/sandboxes/job-0000000000000002 HTTP/1.1\r\nHost: {addr}\r\nAccept: application/json\r\nConnection: close\r\n\r\n"
         );
         reader.get_mut().write_all(pipelined.as_bytes()).unwrap();
 
@@ -1046,7 +1098,7 @@ fn http_keep_alive_pipelining_chunked_limits_and_clean_shutdown() {
         let p2 = read_one_http_response(&mut reader);
         assert_eq!(p2.status, 200);
         assert_eq!(p2.header("connection"), Some("close"));
-        assert!(p2.body.contains(r#""job_id":"0:2""#));
+        assert!(p2.body.contains(r#""job_id":"job-0000000000000002""#));
     }
 
     // 3. Chunked Transfer-Encoding request body
@@ -1180,7 +1232,7 @@ fn cli_scheduler_probe_connects_to_live_rvsc_and_pool_handles_concurrent_wait_re
     let fast_resp = http_send(
         api_addr,
         "GET",
-        "/v1/sandboxes/0:1",
+        "/v1/sandboxes/job-0000000000000001",
         &[("Accept", "application/json")],
         "",
     );
@@ -1235,7 +1287,7 @@ fn cli_scheduler_probe_connects_to_live_rvsc_and_pool_handles_concurrent_wait_re
     let term_unreach = http_send(
         api_addr,
         "POST",
-        "/v1/sandboxes/0:1/terminate",
+        "/v1/sandboxes/job-0000000000000001/terminate",
         &[("Accept", "application/json")],
         "{}",
     );

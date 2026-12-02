@@ -825,7 +825,7 @@ fn parse_create_json(body: &str, out: &mut ParsedCreate) -> Result<(), CreatePar
     if let Some(v) = get_non_null(obj, "job_id") {
         let s = v
             .as_str()
-            .ok_or_else(|| "`job_id` must be a `<shard>:<sequence>` string".to_owned())?;
+            .ok_or_else(|| "`job_id` must be a job id string (`job-...`)".to_owned())?;
         out.job_id = Some(parse_job_id(s)?);
     }
     if let Some(v) = get_non_null(obj, "spec_digest").or_else(|| get_non_null(obj, "spec")) {
@@ -1346,7 +1346,7 @@ fn handle_create_sandbox(
                     404,
                     "Not Found",
                     "not_found",
-                    &format!("sandbox {} not found", format_job_id(id)),
+                    &format!("sandbox {} not found", id),
                 );
             }
             Err(err) => return backend_unavailable_response(&err, wants_json),
@@ -1551,7 +1551,7 @@ fn handle_create_sandbox(
         }
 
         if stream_shell && ready_status.ready {
-            let id = format_job_id(outcome.job_id);
+            let id = outcome.job_id.to_string();
             let response = console::handle_attach(&id, req, auth, state, wants_json);
             if response.upgrade.is_some() {
                 return response.with_header("X-Rvisor-Job-Id", id);
@@ -1778,7 +1778,7 @@ fn handle_attach_ticket(
             404,
             "Not Found",
             "not_found",
-            &format!("sandbox {} not found", format_job_id(job_id)),
+            &format!("sandbox {} not found", job_id),
         );
     }
 
@@ -1793,7 +1793,7 @@ fn handle_attach_ticket(
             "not_running",
             &format!(
                 "sandbox {} is {}",
-                format_job_id(job_id),
+                job_id,
                 sandbox_state_str(status.state, status.exit.map(|e| e.reason))
             ),
         );
@@ -1861,7 +1861,7 @@ fn handle_attach_ticket(
         }
     };
 
-    let fallback_attach_url = format!("/v1/sandboxes/{}/attach", format_job_id(job_id));
+    let fallback_attach_url = format!("/v1/sandboxes/{}/attach", job_id);
     let mut obj = JsonObject::new();
     obj.insert("ticket".into(), JsonValue::from(ticket));
     obj.insert("target_addr".into(), JsonValue::from(target_addr));
@@ -1984,7 +1984,7 @@ fn handle_snapshot(
     let digest = hex_string(&ok.manifest.digest);
     if wants_json {
         let mut obj = JsonObject::new();
-        obj.insert("job_id".into(), JsonValue::from(format_job_id(job_id)));
+        obj.insert("job_id".into(), JsonValue::from(job_id.to_string()));
         obj.insert("mode".into(), JsonValue::from(snapshot_mode_str(mode)));
         obj.insert("snapshot_id".into(), JsonValue::from(digest.as_str()));
         obj.insert("manifest_digest".into(), JsonValue::from(digest));
@@ -1999,7 +1999,7 @@ fn handle_snapshot(
             "OK",
             format!(
                 "job_id={}\nmode={}\nsnapshot_id={digest}\nmanifest_digest={digest}\ncaptured_parts={}\n",
-                format_job_id(job_id),
+                job_id,
                 snapshot_mode_str(mode),
                 ok.captured_parts.0
             ),
@@ -2058,7 +2058,7 @@ pub(crate) fn snapshot_error_response(
     err: SnapshotOpError,
     wants_json: bool,
 ) -> HttpResponse {
-    let id = format_job_id(job_id);
+    let id = job_id.to_string();
     match err {
         SnapshotOpError::NotFound => HttpResponse::error(
             wants_json,
@@ -2164,7 +2164,7 @@ fn stopped_manifest(
     }
     Err(SnapshotOpError::StopNotRecorded(format!(
         "sandbox {} is stopped, but the stop of this incarnation recorded no manifest",
-        format_job_id(job_id),
+        job_id,
     )))
 }
 
@@ -2272,7 +2272,7 @@ pub(crate) fn execute_snapshot(
                 // A plain snapshot of this incarnation followed by the sandbox's own exit also matches; the next call after the exit is recorded answers 409 not_running.
                 return Err(SnapshotOpError::StopUnconfirmed(format!(
                     "sandbox {} stopped at manifest {} but the log has not confirmed the stop",
-                    format_job_id(job_id),
+                    job_id,
                     hex_string(&digest)
                 )));
             }
@@ -2315,7 +2315,7 @@ pub(crate) fn execute_snapshot(
                 if !is_stop_exit_for_placement(record, placement) {
                     return Err(SnapshotOpError::StopNotRecorded(format!(
                         "sandbox {} exited ({:?}) before its stop at manifest {} was recorded",
-                        format_job_id(job_id),
+                        job_id,
                         record.reason,
                         hex_string(&resp.manifest.digest)
                     )));
@@ -2326,7 +2326,7 @@ pub(crate) fn execute_snapshot(
                 return Err(SnapshotOpError::StopNotRecorded(format!(
                     "sandbox {} stopped at manifest {} but the log did not record the stop \
                      (a move is open, or the log predates stops)",
-                    format_job_id(job_id),
+                    job_id,
                     hex_string(&resp.manifest.digest)
                 )));
             }
@@ -2345,7 +2345,7 @@ pub(crate) fn execute_snapshot(
             if !confirmed_on_read {
                 return Err(SnapshotOpError::StopUnconfirmed(format!(
                     "sandbox {} stopped at manifest {} but the log has not confirmed the stop",
-                    format_job_id(job_id),
+                    job_id,
                     hex_string(&resp.manifest.digest)
                 )));
             }
@@ -2530,7 +2530,7 @@ fn spawn_failed_response(
     if wants_json {
         let mut obj = JsonObject::new();
         obj.insert("error".into(), JsonValue::from("spawn_failed"));
-        obj.insert("job_id".into(), JsonValue::from(format_job_id(job_id)));
+        obj.insert("job_id".into(), JsonValue::from(job_id.to_string()));
         obj.insert("code".into(), JsonValue::from(code));
         obj.insert("message".into(), JsonValue::from(msg));
         HttpResponse::json(502, "Bad Gateway", &JsonValue::Object(obj))
@@ -2540,7 +2540,7 @@ fn spawn_failed_response(
             "Bad Gateway",
             format!(
                 "error=spawn_failed\njob_id={}\ncode={code}\nmessage={msg}\n",
-                format_job_id(job_id)
+                job_id
             ),
         )
     }
@@ -2570,7 +2570,7 @@ fn handle_get_sandbox(
             404,
             "Not Found",
             "not_found",
-            &format!("sandbox {} not found", format_job_id(job_id)),
+            &format!("sandbox {} not found", job_id),
         );
     }
 
@@ -2584,7 +2584,7 @@ fn handle_get_sandbox(
             404,
             "Not Found",
             "not_found",
-            &format!("sandbox {} not found", format_job_id(job_id)),
+            &format!("sandbox {} not found", job_id),
         );
     }
 
@@ -2613,7 +2613,7 @@ fn handle_list_sandboxes(auth: AuthIdentity, state: &ApiState, wants_json: bool)
             let _ = write!(
                 out,
                 "job_id={} state={} runtime={}",
-                format_job_id(job.job_id),
+                job.job_id,
                 sandbox_state_str(job.state, job.exit_reason),
                 job_runtime_str(job.runtime),
             );
@@ -2794,7 +2794,7 @@ pub(crate) fn terminate_error_response(
             404,
             "Not Found",
             "not_found",
-            &format!("sandbox {} not found", format_job_id(job_id)),
+            &format!("sandbox {} not found", job_id),
         ),
         TerminateOpError::JobNotPlaced | TerminateOpError::DeadlineExceeded => HttpResponse::error(
             wants_json,
@@ -3275,8 +3275,7 @@ pub(crate) fn resolve_worker(
     let Some(worker) = worker else {
         return Err(WorkerLookupError::NotFound(format!(
             "hosting worker {} for sandbox {} is not registered",
-            placement.worker_id,
-            format_job_id(job_id)
+            placement.worker_id, job_id
         )));
     };
 
@@ -3432,7 +3431,7 @@ pub(crate) fn manifest_not_found(manifest: &Digest) -> String {
 }
 
 fn terminate_ok_response(job_id: JobId, status: &str, wants_json: bool) -> HttpResponse {
-    let id_str = format_job_id(job_id);
+    let id_str = job_id.to_string();
     if wants_json {
         let mut obj = JsonObject::new();
         obj.insert("job_id".into(), JsonValue::from(id_str));
@@ -3577,7 +3576,7 @@ impl SandboxView {
 
     pub(crate) fn to_json_value(&self) -> JsonValue {
         let mut obj = JsonObject::new();
-        obj.insert("job_id".into(), JsonValue::from(format_job_id(self.job_id)));
+        obj.insert("job_id".into(), JsonValue::from(self.job_id.to_string()));
         obj.insert(
             "state".into(),
             JsonValue::from(sandbox_state_str(self.state, self.exit.map(|e| e.reason))),
@@ -3640,7 +3639,7 @@ impl SandboxView {
 
     fn to_kv_text(&self, always_include_exit_count: bool) -> String {
         let mut out = String::new();
-        let _ = writeln!(out, "job_id={}", format_job_id(self.job_id));
+        let _ = writeln!(out, "job_id={}", self.job_id);
         let _ = writeln!(
             out,
             "state={}",
@@ -3721,7 +3720,7 @@ fn format_sandbox_response(
 
 pub(crate) fn job_summary_to_json(job: &JobSummary) -> JsonValue {
     let mut obj = JsonObject::new();
-    obj.insert("job_id".into(), JsonValue::from(format_job_id(job.job_id)));
+    obj.insert("job_id".into(), JsonValue::from(job.job_id.to_string()));
     obj.insert(
         "state".into(),
         JsonValue::from(sandbox_state_str(job.state, job.exit_reason)),
@@ -3836,22 +3835,11 @@ pub(crate) fn worker_summary_to_json(w: &WorkerSummary) -> JsonValue {
     JsonValue::Object(obj)
 }
 
-pub(crate) fn format_job_id(id: JobId) -> String {
-    format!("{}:{}", id.shard, id.sequence)
-}
-
+/// The codec's refusal as this crate's bad-request message.
 pub(crate) fn parse_job_id(input: &str) -> Result<JobId, String> {
-    let trimmed = input.trim();
-    let (shard_s, seq_s) = trimmed
-        .split_once(':')
-        .ok_or_else(|| format!("invalid job_id `{trimmed}`: expected `<shard>:<sequence>`"))?;
-    let shard = shard_s
-        .parse::<u16>()
-        .map_err(|_| format!("invalid shard in job_id `{trimmed}`"))?;
-    let sequence = seq_s
-        .parse::<u64>()
-        .map_err(|_| format!("invalid sequence in job_id `{trimmed}`"))?;
-    Ok(JobId::new(shard, sequence))
+    input
+        .parse::<JobId>()
+        .map_err(|err| format!("invalid job_id: {err}"))
 }
 
 fn parse_request_id(input: &str) -> Result<RequestId, String> {

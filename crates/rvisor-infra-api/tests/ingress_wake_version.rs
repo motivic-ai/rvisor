@@ -300,7 +300,7 @@ fn non_blocking_wakeup_records_idempotent_bounded_demand_and_preserves_blocking(
         Some(ADMIN_KEY),
         "POST",
         "/v1/ingress/routes",
-        r#"{"hostname":"cold-blk.apps.rvisor.local","tenant_id":10,"target":{"kind":"replica_pool","service_id":"svc-blk","tenant_id":10,"network_id":10,"scale_from_zero":true,"drain_timeout_ms":5000,"replicas":[{"job_id":"1:9","endpoint":"127.0.0.1:19001","state":"ready"}]}}"#,
+        r#"{"hostname":"cold-blk.apps.rvisor.local","tenant_id":10,"target":{"kind":"replica_pool","service_id":"svc-blk","tenant_id":10,"network_id":10,"scale_from_zero":true,"drain_timeout_ms":5000,"replicas":[{"job_id":"job-000g000000000009","endpoint":"127.0.0.1:19001","state":"ready"}]}}"#,
     );
     assert_eq!(up.status, 201, "body={}", up.body);
     let blk_ok = blk_handle.join().unwrap();
@@ -457,7 +457,7 @@ fn non_blocking_wakeup_records_idempotent_bounded_demand_and_preserves_blocking(
         Some(ADMIN_KEY),
         "POST",
         "/v1/ingress/routes",
-        r#"{"hostname":"warm.apps.rvisor.local","tenant_id":10,"target":{"kind":"replica_pool","service_id":"svc-warm","tenant_id":10,"network_id":10,"scale_from_zero":true,"drain_timeout_ms":5000,"replicas":[{"job_id":"1:1","endpoint":"127.0.0.1:18081","state":"ready"},{"job_id":"1:2","endpoint":"127.0.0.1:18082","state":"ready"}]}}"#,
+        r#"{"hostname":"warm.apps.rvisor.local","tenant_id":10,"target":{"kind":"replica_pool","service_id":"svc-warm","tenant_id":10,"network_id":10,"scale_from_zero":true,"drain_timeout_ms":5000,"replicas":[{"job_id":"job-000g000000000001","endpoint":"127.0.0.1:18081","state":"ready"},{"job_id":"job-000g000000000002","endpoint":"127.0.0.1:18082","state":"ready"}]}}"#,
     );
     assert_eq!(r_warm.status, 201, "body={}", r_warm.body);
     let warm_ver = json_u64(&r_warm.body, "directory_version").unwrap();
@@ -797,7 +797,7 @@ fn ingress_version_long_poll_auth_validation_wakeup_timeout_and_fanout() {
         Some(ADMIN_KEY),
         "PUT",
         "/v1/ingress/routes",
-        r#"{"hostname":"lp.apps.rvisor.local","tenant_id":10,"target":{"kind":"replica_pool","service_id":"svc-lp","tenant_id":10,"network_id":10,"scale_from_zero":true,"drain_timeout_ms":5000,"replicas":[{"job_id":"0:1","endpoint":"127.0.0.1:19101","state":"ready"}]}}"#,
+        r#"{"hostname":"lp.apps.rvisor.local","tenant_id":10,"target":{"kind":"replica_pool","service_id":"svc-lp","tenant_id":10,"network_id":10,"scale_from_zero":true,"drain_timeout_ms":5000,"replicas":[{"job_id":"job-0000000000000001","endpoint":"127.0.0.1:19101","state":"ready"}]}}"#,
     );
     assert_eq!(bump.status, 201, "body={}", bump.body);
     let v2 = json_u64(&bump.body, "directory_version").expect("v2");
@@ -841,7 +841,7 @@ fn ingress_version_long_poll_auth_validation_wakeup_timeout_and_fanout() {
         Some(ADMIN_KEY),
         "PUT",
         "/v1/ingress/routes",
-        r#"{"hostname":"lp.apps.rvisor.local","tenant_id":10,"target":{"kind":"replica_pool","service_id":"svc-lp","tenant_id":10,"network_id":10,"scale_from_zero":true,"drain_timeout_ms":5000,"replicas":[{"job_id":"0:1","endpoint":"127.0.0.1:19101","state":"ready"},{"job_id":"0:2","endpoint":"127.0.0.1:19102","state":"ready"}]}}"#,
+        r#"{"hostname":"lp.apps.rvisor.local","tenant_id":10,"target":{"kind":"replica_pool","service_id":"svc-lp","tenant_id":10,"network_id":10,"scale_from_zero":true,"drain_timeout_ms":5000,"replicas":[{"job_id":"job-0000000000000001","endpoint":"127.0.0.1:19101","state":"ready"},{"job_id":"job-0000000000000002","endpoint":"127.0.0.1:19102","state":"ready"}]}}"#,
     );
     assert_eq!(bump2.status, 201, "body={}", bump2.body);
     let v3 = json_u64(&bump2.body, "directory_version").expect("v3");
@@ -1361,7 +1361,7 @@ fn directory_epoch_present_and_consistent_across_internal_ingress_responses() {
         Some(ADMIN_KEY),
         "PUT",
         "/v1/ingress/routes",
-        r#"{"hostname":"epoch.apps.rvisor.local","tenant_id":10,"target":{"kind":"replica_pool","service_id":"svc-epoch","tenant_id":10,"network_id":10,"scale_from_zero":true,"drain_timeout_ms":5000,"replicas":[{"job_id":"0:1","endpoint":"127.0.0.1:19201","state":"ready"}]}}"#,
+        r#"{"hostname":"epoch.apps.rvisor.local","tenant_id":10,"target":{"kind":"replica_pool","service_id":"svc-epoch","tenant_id":10,"network_id":10,"scale_from_zero":true,"drain_timeout_ms":5000,"replicas":[{"job_id":"job-0000000000000001","endpoint":"127.0.0.1:19201","state":"ready"}]}}"#,
     );
     assert_eq!(bump.status, 201, "body={}", bump.body);
 
@@ -1931,7 +1931,7 @@ fn wakeup_by_either_hostname_sees_ready_member_written_through_other() {
         Some(ADMIN_KEY),
         "PUT",
         "/v1/ingress/routes",
-        r#"{"hostname":"wake-b.apps.rvisor.local","tenant_id":10,"target":{"kind":"replica_pool","service_id":"svc-multi-wake","replicas":[{"job_id":"0:41","endpoint":"127.0.0.1:19401","state":"ready"}]}}"#,
+        r#"{"hostname":"wake-b.apps.rvisor.local","tenant_id":10,"target":{"kind":"replica_pool","service_id":"svc-multi-wake","replicas":[{"job_id":"job-0000000000000019","endpoint":"127.0.0.1:19401","state":"ready"}]}}"#,
     );
     assert_eq!(write_b.status, 201, "body={}", write_b.body);
 
@@ -1977,7 +1977,7 @@ fn wakeup_by_either_hostname_sees_ready_member_written_through_other() {
         Some(ADMIN_KEY),
         "PUT",
         "/v1/ingress/routes",
-        r#"{"hostname":"wake-a.apps.rvisor.local","tenant_id":10,"target":{"kind":"replica_pool","service_id":"svc-multi-wake","replicas":[{"job_id":"0:42","endpoint":"127.0.0.1:19402","state":"ready"}]}}"#,
+        r#"{"hostname":"wake-a.apps.rvisor.local","tenant_id":10,"target":{"kind":"replica_pool","service_id":"svc-multi-wake","replicas":[{"job_id":"job-000000000000001a","endpoint":"127.0.0.1:19402","state":"ready"}]}}"#,
     );
     assert_eq!(write_a.status, 201, "body={}", write_a.body);
 
@@ -1997,8 +1997,7 @@ fn wakeup_by_either_hostname_sees_ready_member_written_through_other() {
 }
 
 fn parse_job_id(s: &str) -> JobId {
-    let (shard, seq) = s.split_once(':').expect("job_id shard:seq");
-    JobId::new(shard.parse().unwrap(), seq.parse().unwrap())
+    s.parse::<JobId>().expect("job id text")
 }
 
 #[test]
@@ -2108,7 +2107,7 @@ fn tenant_cannot_inherit_foreign_network_or_replica_on_replica_pool_upsert() {
         Some(ADMIN_KEY),
         "POST",
         "/v1/ingress/routes",
-        r#"{"hostname":"a2.apps.rvisor.local","tenant_id":10,"target":{"kind":"replica_pool","service_id":"svc-missing-rep","network_id":10,"replicas":[{"job_id":"0:9999","endpoint":"127.0.0.1:19502","state":"ready"}]}}"#,
+        r#"{"hostname":"a2.apps.rvisor.local","tenant_id":10,"target":{"kind":"replica_pool","service_id":"svc-missing-rep","network_id":10,"replicas":[{"job_id":"job-00000000000009rf","endpoint":"127.0.0.1:19502","state":"ready"}]}}"#,
     );
     assert_eq!(
         seed_missing_rep.status, 201,
@@ -2131,7 +2130,11 @@ fn tenant_cannot_inherit_foreign_network_or_replica_on_replica_pool_upsert() {
         r_a2.body, r_a1.body,
         "foreign vs nonexistent inherited replica must produce identical body"
     );
-    assert!(!r_a2.body.contains("0:9999"), "body={}", r_a2.body);
+    assert!(
+        !r_a2.body.contains("job-00000000000009rf"),
+        "body={}",
+        r_a2.body
+    );
     assert_eq!(lookup("b2.apps.rvisor.local").status, 404);
 
     // Case (a3): Admin writes a foreign network_id (77) on tenant 10's service (with tenant 10's own job);
@@ -2243,7 +2246,7 @@ fn replica_pool_wrong_type_fields_return_400_and_do_not_advance_version() {
         Some(ADMIN_KEY),
         "POST",
         "/v1/ingress/routes",
-        r#"{"hostname":"typed.apps.rvisor.local","tenant_id":10,"target":{"kind":"replica_pool","service_id":"svc-types","network_id":10,"balancing_policy":"least_in_flight","scale_from_zero":true,"drain_timeout_ms":5000,"hold_timeout_ms":8000,"max_held":16,"auth_mode":"public","replicas":[{"job_id":"0:1","endpoint":"127.0.0.1:19601","state":"ready","reported_load_score":2}]}}"#,
+        r#"{"hostname":"typed.apps.rvisor.local","tenant_id":10,"target":{"kind":"replica_pool","service_id":"svc-types","network_id":10,"balancing_policy":"least_in_flight","scale_from_zero":true,"drain_timeout_ms":5000,"hold_timeout_ms":8000,"max_held":16,"auth_mode":"public","replicas":[{"job_id":"job-0000000000000001","endpoint":"127.0.0.1:19601","state":"ready","reported_load_score":2}]}}"#,
     );
     assert_eq!(seed.status, 201, "body={}", seed.body);
     let v0 = dir.directory_version();
@@ -2389,23 +2392,23 @@ fn replica_pool_wrong_type_fields_return_400_and_do_not_advance_version() {
         ),
         (
             "replica.endpoint number",
-            r#""service_id":"svc-types","replicas":[{"job_id":"0:1","endpoint":8080}]"#,
+            r#""service_id":"svc-types","replicas":[{"job_id":"job-0000000000000001","endpoint":8080}]"#,
         ),
         (
             "replica.state number",
-            r#""service_id":"svc-types","replicas":[{"job_id":"0:1","endpoint":"127.0.0.1:8080","state":123}]"#,
+            r#""service_id":"svc-types","replicas":[{"job_id":"job-0000000000000001","endpoint":"127.0.0.1:8080","state":123}]"#,
         ),
         (
             "replica.state bool",
-            r#""service_id":"svc-types","replicas":[{"job_id":"0:1","endpoint":"127.0.0.1:8080","state":true}]"#,
+            r#""service_id":"svc-types","replicas":[{"job_id":"job-0000000000000001","endpoint":"127.0.0.1:8080","state":true}]"#,
         ),
         (
             "replica.reported_load_score string",
-            r#""service_id":"svc-types","replicas":[{"job_id":"0:1","endpoint":"127.0.0.1:8080","reported_load_score":"5"}]"#,
+            r#""service_id":"svc-types","replicas":[{"job_id":"job-0000000000000001","endpoint":"127.0.0.1:8080","reported_load_score":"5"}]"#,
         ),
         (
             "replica.reported_load_score negative",
-            r#""service_id":"svc-types","replicas":[{"job_id":"0:1","endpoint":"127.0.0.1:8080","reported_load_score":-1}]"#,
+            r#""service_id":"svc-types","replicas":[{"job_id":"job-0000000000000001","endpoint":"127.0.0.1:8080","reported_load_score":-1}]"#,
         ),
     ];
 
@@ -2457,7 +2460,7 @@ fn admin_reowning_sole_service_host_starts_from_defaults_without_inheriting_prio
         Some(ADMIN_KEY),
         "POST",
         "/v1/ingress/routes",
-        r#"{"hostname":"move.apps.rvisor.local","tenant_id":10,"target":{"kind":"replica_pool","service_id":"svc-reown","network_id":1001,"balancing_policy":"least_in_flight","scale_from_zero":true,"drain_timeout_ms":12345,"hold_timeout_ms":9000,"max_held":24,"auth_mode":"public","replicas":[{"job_id":"0:77","endpoint":"127.0.0.1:19777","state":"ready","reported_load_score":5}]}}"#,
+        r#"{"hostname":"move.apps.rvisor.local","tenant_id":10,"target":{"kind":"replica_pool","service_id":"svc-reown","network_id":1001,"balancing_policy":"least_in_flight","scale_from_zero":true,"drain_timeout_ms":12345,"hold_timeout_ms":9000,"max_held":24,"auth_mode":"public","replicas":[{"job_id":"job-000000000000002d","endpoint":"127.0.0.1:19777","state":"ready","reported_load_score":5}]}}"#,
     );
     assert_eq!(create_a.status, 201, "body={}", create_a.body);
 
@@ -2500,7 +2503,11 @@ fn admin_reowning_sole_service_host_starts_from_defaults_without_inheriting_prio
         Some("bearer_token")
     );
     assert!(lookup.body.contains(r#""replicas":[]"#), "{}", lookup.body);
-    assert!(!lookup.body.contains("0:77"), "{}", lookup.body);
+    assert!(
+        !lookup.body.contains("job-000000000000002d"),
+        "{}",
+        lookup.body
+    );
     assert!(!lookup.body.contains("127.0.0.1:19777"), "{}", lookup.body);
 }
 

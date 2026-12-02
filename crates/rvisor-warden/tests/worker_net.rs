@@ -1230,7 +1230,7 @@ fn attach_stage_us(trace: &Path, shard: u16) -> Vec<f64> {
         let (Some(stage), Some(job), Some(ns)) = (f.next(), f.next(), f.next()) else {
             continue;
         };
-        if !job.starts_with(&format!("{shard}:")) {
+        if !job.parse::<JobId>().is_ok_and(|id| id.shard == shard) {
             continue;
         }
         let ns: u64 = ns.parse().unwrap_or(0);

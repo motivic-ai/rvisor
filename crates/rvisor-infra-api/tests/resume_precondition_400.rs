@@ -249,8 +249,7 @@ fn job_id_of(body: &str) -> JobId {
     let needle = r#""job_id":""#;
     let start = body.find(needle).expect("job_id in response") + needle.len();
     let end = body[start..].find('"').unwrap() + start;
-    let (shard, seq) = body[start..end].split_once(':').unwrap();
-    JobId::new(shard.parse().unwrap(), seq.parse().unwrap())
+    body[start..end].parse::<JobId>().expect("job id text")
 }
 
 #[test]
@@ -292,9 +291,8 @@ fn delayed_resume_after_cancel_returns_409_resume_conflict_and_does_not_revive()
         });
 
     let resume_body = format!(
-        r#"{{"mode":"resume","job_id":"{}:{}","manifest_digest":"{}","request_id":"00000000000000000000000000000402"}}"#,
-        job_id.shard,
-        job_id.sequence,
+        r#"{{"mode":"resume","job_id":"{}","manifest_digest":"{}","request_id":"00000000000000000000000000000402"}}"#,
+        job_id,
         hex(&m1),
     );
     let (status, body) = stack.post("/v1/sandboxes", &resume_body);
@@ -302,10 +300,7 @@ fn delayed_resume_after_cancel_returns_409_resume_conflict_and_does_not_revive()
     assert!(body.contains(r#""error":"resume_conflict""#), "{body}");
 
     // The cancelled sandbox must remain exited with reason=killed.
-    let (status, view) = stack.get(&format!(
-        "/v1/sandboxes/{}:{}",
-        job_id.shard, job_id.sequence
-    ));
+    let (status, view) = stack.get(&format!("/v1/sandboxes/{}", job_id));
     assert_eq!(status, 200, "{view}");
     assert!(view.contains(r#""state":"exited""#), "{view}");
     assert!(view.contains(r#""reason":"killed""#), "{view}");
@@ -386,9 +381,8 @@ fn stale_delayed_resume_against_older_incarnation_returns_409_and_does_not_roll_
         });
 
     let stale_resume_body = format!(
-        r#"{{"mode":"resume","job_id":"{}:{}","manifest_digest":"{}","request_id":"00000000000000000000000000000412"}}"#,
-        job_id.shard,
-        job_id.sequence,
+        r#"{{"mode":"resume","job_id":"{}","manifest_digest":"{}","request_id":"00000000000000000000000000000412"}}"#,
+        job_id,
         hex(&m1),
     );
     let (status, body) = stack.post("/v1/sandboxes", &stale_resume_body);

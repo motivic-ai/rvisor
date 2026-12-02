@@ -265,7 +265,7 @@ fn error_resilience_with_root_stores_records_error_without_panicking() {
         .as_deref()
         .expect("last_error must be populated on RegistryError");
     assert!(
-        err_msg.contains("5:1"),
+        err_msg.contains("job-002g000000000001"),
         "expected job_id in error message, got: {err_msg}"
     );
     assert!(

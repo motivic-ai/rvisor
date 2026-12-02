@@ -1,7 +1,7 @@
 //! Direct worker TCP RPC (`RVSP` frames): `TerminateRequest`, `SnapshotRequest`, and the console
 //! attach and read requests.
 //!
-//! On `POST /v1/sandboxes/<shard>:<sequence>/terminate`, `rvisor-infra-api`
+//! On `POST /v1/sandboxes/<job_id>/terminate`, `rvisor-infra-api`
 //! resolves the job's current placement and worker endpoint from the request log
 //! and delivers [`WorkerMessage::TerminateRequest`] directly to the worker's
 //! `--listen` TCP address without hopping through the scheduler.
@@ -121,8 +121,8 @@ pub(crate) fn send_snapshot_request(
 
 fn unexpected_reply(what: &str, job_id: JobId, reply: &WorkerMessage) -> WorkerRpcError {
     WorkerRpcError::Protocol(format!(
-        "unexpected worker reply to {what} for {}:{}: {reply:?}",
-        job_id.shard, job_id.sequence
+        "unexpected worker reply to {what} for {}: {reply:?}",
+        job_id
     ))
 }
 

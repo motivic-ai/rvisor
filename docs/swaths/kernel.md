@@ -11,8 +11,8 @@ Build once: `cargo build --release --bin rvisor-warden`. Test guests: `cargo xta
 ### Direct modes (`--run` and `--image`), for people, conformance and benchmarks
 
 ```sh
-rvisor-warden [--platform <p>] [--rootfs <dir>] [--tty [--tty-size RxC]] [--nic-socket <sock> --job-id <shard>:<seq>] [--guest-cgroup <dir>] --run <elf> [-- <guest-args...>]
-rvisor-warden [--platform <p>] --image <id> (--blob-dir <dir> | --pager-socket <path> --job-id <shard>:<seq>) [--guest-cgroup <dir>] [-- <guest-args...>]
+rvisor-warden [--platform <p>] [--rootfs <dir>] [--tty [--tty-size RxC]] [--nic-socket <sock> --job-id <job_id>] [--guest-cgroup <dir>] --run <elf> [-- <guest-args...>]
+rvisor-warden [--platform <p>] --image <id> (--blob-dir <dir> | --pager-socket <path> --job-id <job_id>) [--guest-cgroup <dir>] [-- <guest-args...>]
 target/release/rvisor-warden --run target/fixtures/x86_64-linux-musl/busybox -- sh -c 'echo hi'
 ```
 

@@ -794,8 +794,8 @@ impl NullWorkerState {
 
         // Admit and reserve capacity.
         let control_endpoint = format!(
-            "null://{}/sandboxes/{}:{}",
-            self.advertised_listen_addr, item.job_id.shard, item.job_id.sequence
+            "null://{}/sandboxes/{}",
+            self.advertised_listen_addr, item.job_id
         );
         let immediate_ready = self.config.startup_delay.is_zero();
 

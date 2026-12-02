@@ -171,7 +171,7 @@ class ServiceTokensTest(unittest.TestCase):
                         "exposure_mode": "shared_proxy",
                         "target": {
                             "kind": "single_job",
-                            "job_id": "0:5",
+                            "job_id": "job-0000000000000005",
                             "network_id": 7,
                             "port": 8080,
                             "tls_mode": "terminate",
@@ -219,7 +219,7 @@ class ServiceTokensTest(unittest.TestCase):
                 # Ingress route upsert with auth_mode
                 route = rvisor.ingress.upsert_route(
                     "web.apps.rvisor.local",
-                    job_id="0:5",
+                    job_id="job-0000000000000005",
                     port=8080,
                     auth_mode=ServiceAuthMode.BEARER_TOKEN,
                     client=client,
@@ -251,7 +251,7 @@ class ServiceTokensTest(unittest.TestCase):
                 client.revoke_workspace_service_token("bad?id")
             with self.assertRaises(ValueError):
                 client.upsert_ingress_route(
-                    "web.apps.rvisor.local", job_id="0:1", auth_mode="invalid"
+                    "web.apps.rvisor.local", job_id="job-0000000000000001", auth_mode="invalid"
                 )
         finally:
             client.close()

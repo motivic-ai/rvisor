@@ -4310,8 +4310,8 @@ fn invoke_snapshot_committed_hook(shared: &WorkerShared, event: SnapshotCommitEv
         .is_err()
     {
         eprintln!(
-            "rvisor-worker: SnapshotCommittedHook panicked for job {}:{} snapshot_id={}",
-            event.job_id.shard, event.job_id.sequence, event.snapshot_id
+            "rvisor-worker: SnapshotCommittedHook panicked for job {} snapshot_id={}",
+            event.job_id, event.snapshot_id
         );
     }
 }

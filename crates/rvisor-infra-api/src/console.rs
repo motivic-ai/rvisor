@@ -21,8 +21,8 @@ use rvisor_protocol::{
 use crate::http::{HttpRequest, HttpResponse};
 use crate::routes::{
     ApiState, DEFAULT_TERMINATE_GRACE_MS, TerminateWait, WorkerLookupError,
-    backend_unavailable_response, execute_terminate_at_epoch, format_job_id, parse_job_id,
-    resolve_worker, wait_for_placement_for_terminate,
+    backend_unavailable_response, execute_terminate_at_epoch, parse_job_id, resolve_worker,
+    wait_for_placement_for_terminate,
 };
 use crate::tenancy::AuthIdentity;
 use crate::worker_rpc::{WorkerRpcError, open_console, read_console};
@@ -103,7 +103,7 @@ fn not_found(job_id: JobId, wants_json: bool) -> HttpResponse {
         404,
         "Not Found",
         "not_found",
-        &format!("sandbox {} not found", format_job_id(job_id)),
+        &format!("sandbox {} not found", job_id),
     )
 }
 
