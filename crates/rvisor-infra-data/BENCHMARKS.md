@@ -8836,3 +8836,1169 @@ MODEL BTreeMap<(String,String),u64> [alt, zero-alloc]  886.64 ms   886.6 ns/op  
 MODEL BTreeMap<(String,String),u64> [alt, clone]      903.26 ms   903.3 ns/op    1.11 M/s
 ===== END REVIEW-FIX FULL RUN 3 exit=0 (after: 6.32 6.95 6.64 4/4134 408356) =====
 ```
+
+## `QueuePeek` (`0x0207`) at 1,000,000 messages (standalone TCP loopback, in-memory)
+
+- **Commands:**
+  - Full `queue_peek` run (final tree, 3 runs):
+    ```sh
+    cargo bench -p rvisor-infra-data --bench queue_peek
+    ```
+  - Smoke `queue_peek` run (smaller sizes):
+    ```sh
+    QUEUE_PEEK_BENCH_MSGS=10000 QUEUE_PEEK_BENCH_IN_FLIGHT=1000 QUEUE_PEEK_BENCH_REDELIVERED=500 \
+      QUEUE_PEEK_BENCH_SHUFFLED_LARGE=2000 QUEUE_PEEK_BENCH_PAGES=20 QUEUE_PEEK_BENCH_WINDOW_SECS=1 \
+      cargo bench -p rvisor-infra-data --bench queue_peek
+    ```
+  - Alternating comparison of A (`5c8d90eb`, both on-demand indexes) vs. final tree (`2b83ba9f`, in-flight index only, direct bounded-heap pass for front): two back-to-back alternating pairs (`A`, `final`, `A`, `final`) using the compiled `bench`-profile binaries (`target/qp_A` and `target/qp_final`).
+  - Unpeeked queue cost (`tests/bench.rs`, release profile; `tests/mtls_bench.rs` has no queue rows): built `cargo test --release -p rvisor-infra-data --test bench --no-run` from the final tree and copied the binary aside to `target/bench_final`; reverse-patched `Cargo.toml` and `src/` to `main` (`6d7595a6`) in the same build directory (no second target directory), built `--test bench --no-run`, copied to `target/bench_main`, restored the final tree, and ran three alternating pairs of `--ignored --nocapture --test-threads=1` (`bench_queue_max_wait` and `bench_tcp_loopback_scoreboard`) followed by three alternating pairs of `bench_queue_max_wait --ignored --nocapture --test-threads=1`.
+- **Commits:**
+  - `main` base (unpeeked queue rows): `6d7595a6`
+  - A (round 1, both `front_by_seq` and `in_flight_by_seq`): `5c8d90eb`
+  - Final tree (round 2, `in_flight_by_seq` only, bounded-heap `limit + 1` direct pass): `2b83ba9f` (the tree that ran was this commit's, before it was committed). Changed after these runs: the comparison that decides when the idle in-flight index is dropped after the clock steps back (`e8933864`), and the changes of the first review (`17f2e9e3`, on `main` at `31d84c74`), which were run three more times; see "After the first review".
+- **Toolchain / profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `cargo 1.100.0 (3acc79c0c 2026-11-05)`, `bench` / `release` profile (`opt-level = 3`, release-optimized).
+- **Machine:** x86-64 Linux (`7.0.0-1014-aws`), Intel Xeon Platinum 8488C (1 socket, 32 cores / 64 threads, 105 MiB L3), 247 GiB RAM. **Shared host:** other jobs were active throughout; 1-minute / 5-minute / 15-minute load averages are recorded with every raw run below (`6.17–13.07` 1-minute load across 64 logical CPUs). On this host, idle TCP loopback series intermittently show whole phases around ~340–425 µs p50 where the same work takes ~53 µs when warm; the same host-level scheduler effect appears across both A and the final tree and in `bench_tcp_loopback_scoreboard`.
+- **Prior one-line variant note:** A prior uncommitted one-line variant B (`5c8d90eb` with `PEEK_INDEX_BUILD_THRESHOLD = usize::MAX`, never building either index) measured 60.8–62.8 µs p50 on the 10,000-redelivered front and 566–2,770 µs p50 on 100,000 in flight; it was uncommitted and is superseded below by the committed alternating A-vs-final runs and the committed in-process `HashMap` model rows.
+
+### Final tree (`2b83ba9f`): 3 full runs and spread
+
+| Scenario | Run 1 | Run 2 | Run 3 | Spread (min–max) |
+|---|---|---|---|---|
+| `mr_waiting` idle p50 (start / mid / end) | 53.00 / 53.49 / 53.26 µs | 340.31 / 76.63 / 53.38 µs | 61.91 / 52.88 / 52.71 µs | 52.71–340.31 µs |
+| `sr_waiting` idle p50 (start / mid / end) | 351.78 / 54.04 / 53.10 µs | 56.02 / 53.71 / 53.53 µs | 344.73 / 52.68 / 52.84 µs | 52.68–351.78 µs |
+| `mr_inflight` (100k in flight) first page (index build) | 4.520 ms | 4.874 ms | 4.746 ms | 4.520–4.874 ms |
+| `mr_inflight` idle p50 (start / mid / end) | 411.24 / 55.73 / 53.35 µs | 93.66 / 53.66 / 53.81 µs | 405.56 / 347.12 / 355.62 µs | 53.35–411.24 µs |
+| `inflight_no_viewer` 4P+4C: prod / cons ops/s (p99 ms) | 161,241 (0.038) / 81,443 (0.068) | 159,936 (0.039) / 79,741 (0.068) | 161,967 (0.038) / 80,277 (0.067) | prod 160k–162k; cons 80k–81k |
+| `inflight_with_1_viewer` 4P+4C: prod / cons ops/s (p99 ms) | 125,693 (0.122) / 62,144 (0.356) | 136,753 (0.106) / 66,518 (0.152) | 126,207 (0.123) / 62,455 (0.234) | `tput_ratio` 0.77x–0.85x |
+| `inflight` continuous viewer (pages / 5s, p50 / p99 µs) | 62,966 (58.19 / 508.14 µs) | 39,979 (59.16 / 599.17 µs) | 49,693 (61.19 / 559.53 µs) | 7,996–12,593 pages/s |
+| `mr` 4P+4C no viewer: prod / cons ops/s (p99 ms) | 160,007 (0.039) / 81,773 (0.066) | 173,249 (0.038) / 81,076 (0.067) | 164,112 (0.038) / 80,395 (0.068) | prod 160k–173k; cons 80k–82k |
+| `mr` 4P+4C + 1 viewer: prod / cons ops/s (p99 ms) | 139,603 (0.066) / 69,159 (0.105) | 138,983 (0.064) / 71,516 (0.099) | 142,404 (0.063) / 70,705 (0.101) | `tput_ratio` 0.83x–0.87x |
+| `sr` 4P+4C no viewer: prod / cons ops/s (p99 ms) | 162,061 (0.038) / 164,781 (0.037) | 164,038 (0.038) / 164,443 (0.038) | 163,230 (0.038) / 164,553 (0.038) | prod 162k–164k; cons 164k–165k |
+| `sr` 4P+4C + 1 viewer: prod / cons ops/s (p99 ms) | 140,322 (0.065) / 141,563 (0.064) | 143,473 (0.061) / 140,610 (0.062) | 143,454 (0.061) / 144,413 (0.061) | `tput_ratio` 0.86x–0.88x |
+| `mr_redelivered` (10k ordered front) first page | 0.419 ms | 0.414 ms | 0.104 ms | 0.104–0.419 ms |
+| `mr_redelivered` idle p50 (start / mid / end) | 365.02 / 64.23 / 64.27 µs | 346.41 / 63.40 / 63.69 µs | 64.30 / 63.62 / 63.44 µs | 63.40–365.02 µs (warm 63.4–64.3 µs) |
+| `redel` 4P+4C + 1 viewer `tput_ratio` (front drain time) | 0.87x (183.2 ms / 3.7%) | 0.83x (162.6 ms / 3.3%) | 0.85x (171.3 ms / 3.4%) | 0.83x–0.87x (162.6–183.2 ms) |
+| `mr_shuf_10000` (10k shuffled front) idle p50 (start / mid / end) | 385.94 / 64.94 / 64.67 µs | 69.54 / 65.70 / 65.51 µs | 65.14 / 63.48 / 63.50 µs | 63.48–385.94 µs (warm 63.5–69.5 µs) |
+| `mr_shuf_100000` (100k shuffled front) idle p50 (start / mid / end) | 815.50 / 591.60 / 579.74 µs | 816.24 / 569.92 / 525.90 µs | 816.89 / 544.09 / 588.22 µs | start 815.5–816.9 µs; mid/end 525.9–591.6 µs |
+| `mr_shuf_100000` idle p99 (start / mid / end) | 1158.1 / 779.4 / 786.0 µs | 1207.4 / 808.4 / 774.3 µs | 1212.7 / 804.8 / 798.6 µs | start 1158–1213 µs; mid/end 774–808 µs |
+| Model: naive `VecDeque` 1M pass p50 (start / mid / end) | 5.835 / 5.500 / 4.625 ms | 5.900 / 5.332 / 4.569 ms | 5.636 / 5.085 / 4.679 ms | 4.569–5.900 ms |
+| Model: unindexed `HashMap` 100k pass p50 (start / mid / end) | 0.842 / 0.890 / 0.779 ms | 0.831 / 0.877 / 0.762 ms | 0.808 / 0.866 / 0.743 ms | 0.743–0.890 ms |
+| Model: unindexed `HashMap` 1M pass p50 (start / mid / end) | 18.249 / 21.291 / 13.072 ms | 18.121 / 20.875 / 12.511 ms | 17.378 / 20.505 / 12.227 ms | 12.227–21.291 ms |
+| Model: threshold sweep `n=64 / 256 / 1024 / 4096 / 16384 / 100k` direct p50 | 1.77 / 7.11 / 12.28 / 22.99 / 96.82 / 606.11 µs | 1.82 / 6.64 / 12.27 / 21.82 / 93.35 / 595.64 µs | 1.80 / 6.84 / 12.29 / 21.77 / 90.99 / 567.60 µs | indexed p50 0.58–2.08 µs; breakeven 0.6–5.4 pages |
+
+### Alternating pairs: A (`5c8d90eb`, both indexes) vs. Final (`2b83ba9f`, in-flight index only)
+
+| Shared row | A Pair 1 | Final Pair 1 | A Pair 2 | Final Pair 2 | Spread (A vs. Final) |
+|---|---|---|---|---|---|
+| `mr_waiting` p50 (start / mid / end) | 53.86 / 53.60 / 54.03 µs | 54.44 / 52.99 / 52.74 µs | 55.34 / 53.85 / 53.75 µs | 355.47 / 53.56 / 53.28 µs | A 53.6–55.3 µs; Final 52.7–355.5 µs |
+| `sr_waiting` p50 (start / mid / end) | 53.84 / 53.27 / 53.30 µs | 352.09 / 355.72 / 364.19 µs | 355.77 / 54.74 / 53.54 µs | 345.13 / 354.21 / 53.99 µs | A 53.3–355.8 µs; Final 54.0–364.2 µs |
+| `mr_inflight` first page (index build) | 4.720 ms | 5.277 ms | 4.999 ms | 4.706 ms | A 4.72–5.00 ms; Final 4.71–5.28 ms |
+| `mr_inflight` p50 (start / mid / end) | 416.16 / 355.19 / 345.37 µs | 420.44 / 52.93 / 52.70 µs | 426.04 / 357.24 / 359.72 µs | 424.67 / 342.22 / 52.88 µs | A 345.4–426.0 µs; Final 52.7–424.7 µs |
+| `mr_redelivered` (10k front) first page | 0.393 ms (builds index) | 0.084 ms (direct pass) | 0.116 ms (builds index) | 0.102 ms (direct pass) | A 0.116–0.393 ms; Final 0.084–0.102 ms |
+| `mr_redelivered` (10k front) p50 (start / mid / end) | 53.17 / 53.17 / 53.06 µs | 64.00 / 62.56 / 62.77 µs | 34.48 / 34.76 / 34.51 µs | 64.92 / 64.19 / 64.26 µs | A 34.5–53.2 µs; Final 62.6–64.9 µs |
+| `mr` 4P+4C `tput_ratio` (prod / cons p99 ms w/ viewer) | 0.88x (0.064 / 0.101) | 0.87x (0.062 / 0.101) | 0.89x (0.061 / 0.097) | 0.87x (0.066 / 0.109) | A 0.88–0.89x; Final 0.87x |
+| `sr` 4P+4C `tput_ratio` (prod / cons p99 ms w/ viewer) | 0.89x (0.059 / 0.059) | 0.87x (0.061 / 0.061) | 0.88x (0.064 / 0.064) | 0.87x (0.065 / 0.065) | A 0.88–0.89x; Final 0.87x |
+| `redel` 4P+4C `tput_ratio` (prod / cons p99 ms w/ viewer) | 0.88x (0.062 / 0.099) | 0.86x (0.065 / 0.105) | 0.88x (0.062 / 0.102) | 0.91x (0.065 / 0.108) | A 0.88x; Final 0.86–0.91x |
+| `model_naive_pass` p50 (start / mid / end) | 5.389 / 5.067 / 4.718 ms | 5.499 / 4.826 / 5.011 ms | 5.552 / 4.921 / 4.871 ms | 5.762 / 5.003 / 4.157 ms | A 4.72–5.55 ms; Final 4.16–5.76 ms |
+
+### Unpeeked queue cost (`tests/bench.rs`, release): `main` (`6d7595a6`) vs. Final (`2b83ba9f`)
+
+`QueueEntry` size is `64` bytes on both `main` and the final tree. Three alternating pairs of full `--test bench` (load avg `10.35–10.98`) plus three alternating pairs of `bench_queue_max_wait` (load avg `11.46–13.07`):
+
+| Row (`tests/bench.rs`, 64B, B=256) | `main` (`6d7595a6`) spread (min–max) | Final (`2b83ba9f`) spread (min–max) |
+|---|---|---|
+| `bench_queue_max_wait` (a) no waits SR put+get (6 runs each) | 1,696,466–3,810,810 msgs/s (median 3,037k) | 2,838,028–3,005,715 msgs/s (median 2,970k) |
+| `bench_queue_max_wait` (a) no waits MR put+get+ack (6 runs each) | 1,451,514–2,004,464 msgs/s (median 1,911k) | 1,298,507–1,885,107 msgs/s (median 1,871k) |
+| `bench_queue_max_wait` (b) unexpired waits SR put+get (6 runs each) | 2,428,801–2,896,006 msgs/s (median 2,812k) | 1,088,963–2,734,140 msgs/s (median 2,700k) |
+| `bench_queue_max_wait` (b) unexpired waits MR put+get+ack (6 runs each) | 1,399,268–1,879,431 msgs/s (median 1,736k) | 1,601,105–1,778,889 msgs/s (median 1,738k) |
+| `bench_queue_max_wait` (c) deep 75%-expiring put (6 runs each) | 2,657,294–3,307,153 msgs/s (median 2,672k) | 2,485,294–2,710,606 msgs/s (median 2,643k) |
+| `bench_queue_max_wait` (c) deep 75%-expiring drain(put_total) (6 runs each) | 2,626,211–9,304,609 msgs/s (median 2,758k) | 2,516,157–3,381,808 msgs/s (median 2,715k) |
+| `bench_tcp_loopback_scoreboard` Queue MR put+get+ack (3 runs each) | 1,873,994–1,927,471 msgs/s | 1,797,746–1,866,192 msgs/s |
+| `bench_tcp_loopback_scoreboard` Queue SR put+get (3 runs each, un-warmed 200 iters) | 507,115–2,056,875 msgs/s (2/3 panicked on `sr > mr`) | 522,883–1,801,159 msgs/s (3/3 panicked on `sr > mr`) |
+
+### What the numbers show and do not show
+
+- **What they show:**
+  - **Removing the front index (`A` vs. `Final`):** on an idle 10,000-entry ordered redelivered front (`mr_redelivered`), the direct bounded-heap pass adds ~10 µs over the ~53 µs warm TCP loopback floor (`62.6–64.9 µs` p50 vs. `34.5–53.2 µs` for A) while removing the first-page front-index build (`0.084–0.102 ms` vs. `0.116–0.393 ms`). Under 4P+4C traffic (`redel_with_1_viewer`), consumers drain the 10,000-message front in `162.6–183.2 ms` (`3.3–3.7%` of the 5-second window), and throughput ratios overlap (`0.86–0.91x` Final vs. `0.88x` A).
+  - **Shuffled front worst case (`mr_shuf_10000`, `mr_shuf_100000`):** at 10,000 shuffled redelivered entries, warm idle page p50 is `45.6–69.5 µs` (indistinguishable from ordered at this size, with shared-host scheduler spikes to `360–386 µs`). At 100,000 shuffled entries, idle page p50 is `544.6–816.9 µs` (`p99` `723–1266 µs`) at `cursor = start` and `267.7–591.6 µs` at `middle`/`end`.
+  - **Keeping `in_flight_by_seq` under live traffic (`Phase 2b` + `HashMap` models):** with 100,000 messages held in flight under long leases while 4 producers and 4 consumers run on the rest, a continuous viewer walking `8,000–12,600 pages/s` (`p50 58.2–61.2 µs`) keeps combined producer+consumer throughput at `0.77x–0.85x` and producer/consumer p99 at `0.106–0.124 ms` / `0.152–0.388 ms` (vs. `0.038–0.040 ms` / `0.067–0.069 ms` with no viewer). By contrast, even an in-process full scan over a `HashMap` of `100,000` `InFlightEntry`-sized structs keeping the 201 smallest `seq > cursor` (with no mutex, framing, or TCP) costs `0.74–0.90 ms` p50 per page, and `11.1–21.3 ms` p50 at `1,000,000` in flight.
+  - **Threshold crossover model (`model_threshold`):** in-process, the `BTreeMap` range page stays flat at `0.58–2.46 µs` p50 while the direct `HashMap` scan grows from `1.77 µs` (`n=64`) and `6.64–7.11 µs` (`n=256`) to `12.3–12.6 µs` (`n=1024`), `21.7–23.0 µs` (`n=4096`), `91.0–96.8 µs` (`n=16384`), and `567.6–606.1 µs` (`n=100,000`) over the five full runs of this tree. Amortizing the `BTreeMap` build takes `0.6–0.8` pages at `n=64..256`, `1.5–1.8` pages at `n=1024`, `3.1–3.4` pages at `n=4096`, and `4.6–5.4` pages at `n=16384..100000`. Relative to a ~53 µs TCP RTT, the direct scan at `n=256` (`~7 µs`) is small (~13% of RTT) and avoids allocating/maintaining a `BTreeMap` for small in-flight sets; at `n >= 4096` (`>= 22 µs`) the direct scan becomes comparable to TCP RTT and lock hold times under contention.
+  - **Unpeeked queue cost (`main` vs. Final):** not resolved. On `bench_tcp_loopback_scoreboard`, the multi-reader row is lower on the final tree in all three alternating pairs and the ranges do not overlap (`1,797,746–1,866,192` against `1,873,994–1,927,471 msgs/s`, medians 2.7 percent apart). Across the six alternating pairs of `bench_queue_max_wait` the ranges overlap on every row, and five of the six medians are lower on the final tree, by 1 to 4 percent (load average `10.4–13.1`). A second comparison after the first review is below; it does not resolve it either.
+- **What they do not show:**
+  - Spilled blobs (`> 64 KiB` payloads) reading from disk/object storage (`get_range` I/O runs outside the queue mutex).
+  - Replicated Raft `ReadIndex` round-trip latency, WAL durability (`fdatasync`), TLS, or cross-region forwarding.
+  - Performance on an idle dedicated host or on arm64 (shared-host load `6.2–13.1` caused bimodal `~53 µs` vs. `~350 µs` idle cursor phases and made the short un-warmed `bench_tcp_loopback_scoreboard` single-reader row unstable on both `main` and the final tree).
+  - The worst-case wall of dead/unswept-expired entries (`PEEK_MAX_SCAN_STEPS = 4,096` per lock hold) or a queue whose `front_unsorted` was expanded by the mixed durable/non-durable put race.
+
+### After the first review (`17f2e9e3`)
+
+What changed in the code that these rows can see: the counts of overdue, unswept messages are computed once per page instead of on every lock hold; a message returned to the front below the entry already there no longer counts as out of order, so the ordered front of `mr_redelivered` is now read by the binary search and only the shuffled rows use the direct pass; the idle check also runs on a multi-reader get. Same command, three full runs (1-minute load `11.1–14.3`, higher than in the runs above).
+
+| Row | Run 1 | Run 2 | Run 3 |
+|---|---|---|---|
+| `mr_waiting` idle p50 (start / mid / end) | 53.67 / 53.55 / 53.38 µs | 54.15 / 53.72 / 53.85 µs | 310.37 / 54.01 / 53.93 µs |
+| `sr_waiting` idle p50 (start / mid / end) | 53.85 / 53.91 / 53.91 µs | 55.52 / 53.52 / 53.43 µs | 53.33 / 53.46 / 53.22 µs |
+| `mr_inflight` first page (index build) | 4.406 ms | 4.749 ms | 5.271 ms |
+| `mr_inflight` idle p50 (start / mid / end) | 90.04 / 53.99 / 54.04 µs | 418.33 / 355.70 / 54.02 µs | 433.06 / 367.06 / 361.35 µs |
+| `inflight_with_1_viewer` `tput_ratio` (viewer p50) | 0.76x (62.46 µs) | 0.75x (60.63 µs) | 0.87x (59.10 µs) |
+| `mr` / `sr` / `redel` with one viewer, `tput_ratio` | 0.88x / 0.87x / 0.88x | 0.86x / 0.89x / 0.89x | 0.86x / 0.90x / 0.85x |
+| `mr_redelivered` (10,000 returned in `seq` order) idle p50 | 53.13 / 52.60 / 52.82 µs | 53.47 / 53.65 / 57.90 µs | 52.65 / 52.57 / 52.56 µs |
+| `mr_shuf_10000` idle p50 | 332.19 / 62.67 / 61.54 µs | 61.52 / 61.68 / 60.25 µs | 62.29 / 61.64 / 62.12 µs |
+| `mr_shuf_100000` idle p50 | 786.91 / 564.60 / 468.49 µs | 805.29 / 581.35 / 521.88 µs | 775.08 / 443.83 / 453.26 µs |
+| Model: full pass over 1,000,000 entries, p50 | 4.756 / 4.405 / 4.330 ms | 4.856 / 4.298 / 4.100 ms | 4.802 / 4.374 / 4.044 ms |
+| Model: unindexed in-flight pass at 100,000, p50 | 0.815 / 0.868 / 0.749 ms | 0.824 / 0.889 / 0.753 ms | 0.807 / 0.864 / 0.736 ms |
+| Model: unindexed in-flight pass at 1,000,000, p50 | 17.054 / 20.279 / 11.540 ms | 16.994 / 21.796 / 13.184 ms | 16.597 / 20.138 / 10.883 ms |
+
+- The ordered redelivered front now reads at the plain page cost (`52.6–57.9 µs`, against `62.6–64.9 µs` before the change and `34.5–53.2 µs` with the front index of `5c8d90eb`). The direct pass is left for a front out of put order: `60.3–62.7 µs` at 10,000 (one phase at `332 µs`) and `0.44–0.81 ms` at 100,000.
+- The other rows moved by a few percent in both directions against the five earlier runs, at a higher load: the first page with 100,000 in flight was `4.406 ms` in one run (five-run range `4.520–5.277 ms`), `mr` and `sr` with one viewer reached `0.88x` and `0.90x` (five-run ranges `0.83x–0.87x` and `0.86x–0.88x`), `inflight_with_1_viewer` widened to `0.75x–0.87x`, and the model rows found new minima (`4.044 ms`, `0.736 ms`, `10.883 ms`). The table above and the eight-run ranges in the decision are exact.
+- Over the eight full runs the threshold model's direct pass costs `1.75–1.85 µs` at 64 in flight, `6.64–7.11 µs` at 256, `12.27–12.99 µs` at 1,024, `21.22–22.99 µs` at 4,096, `90.1–96.8 µs` at 16,384 and `561–606 µs` at 100,000.
+- The models are heavier than the service's structures and say so here: the model's waiting entry is 88 bytes against 64, its in-flight entry 128 against 104, its map uses the standard hasher, the full-pass model keeps 200 entries where the service keeps 201, and the threshold model has no warm-up. None of it changes an order of magnitude.
+
+**Unpeeked queue cost, second comparison.** Three builds of `tests/bench.rs` in the release profile, run back to back in six rounds with the order rotated (`ABC`, `BCA`, `CAB`, `ACB`, `BAC`, `CBA`): A is `main`'s sources of the crate at `31d84c74`, B this tree, C this tree with `PrimitiveBody::Queue` holding the `QueueObject` directly instead of in a `Box` (a one-line variant that is not committed). 1-minute load `11.4–13.6`. Medians in thousands of messages per second, with the range of the per-round ratio to A:
+
+| Row | A (`main`) median (min–max) | B (this tree) median (min–max) | C (unboxed) median (min–max) | B / A median (per round) | C / A median (per round) |
+|---|---|---|---|---|---|
+| scoreboard, single-reader put+get | 2,711 (464–2,998) | 2,733 (2,662–2,960) | 2,744 (2,503–2,959) | 1.008 (0.888–6.316) | 1.012 (0.868–5.790) |
+| scoreboard, multi-reader put+get+ack | 1,765 (992–1,886) | 1,714 (1,471–1,866) | 1,730 (1,488–1,829) | 0.971 (0.780–1.853) | 0.980 (0.881–1.674) |
+| (a) no waits, single-reader | 2,964 (2,254–3,035) | 2,607 (2,215–2,986) | 2,796 (1,537–3,021) | 0.879 (0.802–1.204) | 0.943 (0.516–1.340) |
+| (a) no waits, multi-reader | 1,773 (1,555–1,875) | 1,631 (1,477–1,779) | 1,702 (1,434–1,891) | 0.920 (0.794–1.077) | 0.960 (0.851–1.183) |
+| (b) unexpired waits, single-reader | 2,713 (2,457–2,742) | 2,609 (2,404–2,775) | 2,573 (1,761–2,782) | 0.962 (0.882–1.089) | 0.948 (0.647–1.110) |
+| (b) unexpired waits, multi-reader | 1,708 (1,263–1,771) | 1,437 (998–1,799) | 1,800 (1,579–1,827) | 0.841 (0.570–1.424) | 1.054 (0.928–1.447) |
+| (c) deep, 75% expiring, put | 2,630 (2,582–2,723) | 2,541 (1,682–2,655) | 2,634 (2,460–2,677) | 0.966 (0.640–0.989) | 1.002 (0.935–1.020) |
+| (c) deep, 75% expiring, drain | 2,528 (2,441–8,985) | 3,371 (2,432–7,435) | 2,850 (2,416–7,688) | 1.334 (0.280–3.046) | 1.128 (0.298–3.019) |
+
+Every row's ranges overlap for all three builds, and the per-round ratios run from `0.52` to `1.45` on the five rows of `bench_queue_max_wait` other than the drain row, from `0.78` to `1.85` on the scoreboard's multi-reader row, and from `0.28` to `6.3` on the scoreboard's single-reader row and the drain row: at this load the host cannot resolve a difference of a few percent. What can be said: the medians of this tree are below `main`'s on six of the eight rows in this comparison and on six of seven in the first one (its eighth, the scoreboard's single-reader row, was unstable on both trees), by 3 percent on the scoreboard's multi-reader row both times. The unboxed build's ranges overlap the boxed one's on every row, so it is not shown to differ; it does lean ahead: its median is higher on six of the eight rows, and on the multi-reader row with unexpired waits it is ahead in all six rounds (B / C `0.58–0.99`, median `0.80`), as `main` is ahead of this tree in all six rounds on the deep put row. One round of A panicked on the scoreboard's assertion that the single-reader row beats the multi-reader row (its single-reader row read `464k`); that assertion is #1451.
+
+### Decision
+
+- **Adopted.** A page is found without a pass over the queue: a binary search over the ascending part of `ready`, one direct pass over the redelivered messages at its front, and for in-flight messages one direct pass up to 256 of them and an ordered index built on the first peek above that. At 1,000,000 waiting messages a page takes `52.7–56.0 µs` p50 at any cursor in most phases (two phases at `61.9` and `76.6 µs`, and whole phases at `310–364 µs` on this shared host, on both trees; the three runs after the review are inside this), against `4.0–5.9 ms` for a full pass as a model.
+- **Rejected: an index for the front** (`5c8d90eb`). It saves about 10 µs per page at a 10,000-message front (`34.5–53.2 µs` with it, `62.6–64.9 µs` without, alternating pairs) and needs a position per entry that every removal from the middle of `ready` and every compaction invalidates. Without it a front of 100,000 messages in arbitrary order costs `0.27–0.82 ms` per page; `5c8d90eb` was not run at that size. Since the first review a front returned in put order does not use the pass at all.
+- **Rejected: no index for in-flight messages.** As a model, with no lock, framing or TCP, the pass costs `0.74–0.90 ms` per page at 100,000 in flight and `10.9–21.8 ms` at 1,000,000, all of it under the queue's lock in the service. With the index, the first page at 100,000 in flight takes `4.4–5.3 ms` once and later pages are a range read.
+- **Accepted costs, each measured above:** one viewer walking continuously leaves four producers and four consumers at `0.83–0.91` of their throughput, and at `0.75–0.87` while 100,000 messages are in flight and the index is live; a front widened by the mixed durable and non-durable put race is read by the direct pass until it drains.
+- **Not decided here: what a queue nobody peeks pays.** Two comparisons against `main` lean lower on most rows (by 1 to 4 percent in the first; by 3 to 16 percent on six rows of the second, at a higher load) and 3 percent lower on the scoreboard's multi-reader row both times, with spreads wider than that. The change adds to those paths one or two predictable branches per message, one field update per pop, and a `Box` around the queue object. It merges as an interim choice on that evidence and is to be measured again on a quiet host (#1832). Holding the queue object without the `Box` was tried: its ranges overlap this tree's and it leans ahead on the multi-reader rows. The `Box` stays for now, since without it every object of every kind grows to the queue's size; moving only the peek fields behind a pointer, so that the queue object needs no `Box`, is the variant to measure with the rest (#1832).
+- **Also not decided here:** the threshold of 256, the 30 s idle period and the cap of 4,096 entries examined per lock hold are first values; the model's crossover table says only that 256 is not too high. Keeping `ready` ascending in the put race by inserting the committed batch at its `seq` position was considered and not taken: it changes the order consumers see in that race.
+
+### Raw output, final tree full run 1 (`2b83ba9f`, load avg `6.17 6.13 6.42`)
+
+```text
+=== rvisor-infra-data: QueuePeek benchmark (standalone TCP loopback, --durability memory) ===
+config: msgs=1000000 (64B payload), in_flight=100000, redelivered=10000, shuffled_large=100000, limit=200, preview_bytes=4096, pages/cursor=200, producers=4, consumers=4, window=5s
+
+--- Phase 1: QueuePeek page latency (1000000 waiting msgs, idle, limit=200, preview=4096) ---
+  seeded multi-reader  1000000 msgs in 0.39s (2585618 msgs/s)
+  mr_waiting        cursor=start      p50=  53.00 us  p99=  73.49 us  max= 404.27 us  (pages=200)
+  mr_waiting        cursor=middle     p50=  53.49 us  p99=  63.80 us  max=  66.50 us  (pages=200)
+  mr_waiting        cursor=end        p50=  53.26 us  p99=  64.49 us  max=  68.92 us  (pages=200)
+  seeded single-reader 1000000 msgs in 0.43s (2349847 msgs/s)
+  sr_waiting        cursor=start      p50= 351.78 us  p99= 620.98 us  max= 794.94 us  (pages=200)
+  sr_waiting        cursor=middle     p50=  54.04 us  p99= 469.86 us  max= 491.91 us  (pages=200)
+  sr_waiting        cursor=end        p50=  53.10 us  p99=  65.70 us  max=  72.03 us  (pages=200)
+
+--- Phase 2: QueuePeek page latency (1000000 msgs, 100000 in flight under long leases, idle) ---
+  claimed 100000 in-flight msgs in 0.07s
+  mr_inflight       first_page (builds on-demand index):   4.520 ms
+  mr_inflight       cursor=start      p50= 411.24 us  p99= 664.93 us  max= 771.34 us  (pages=200)
+  mr_inflight       cursor=middle     p50=  55.73 us  p99= 489.82 us  max= 619.55 us  (pages=200)
+  mr_inflight       cursor=end        p50=  53.35 us  p99=  65.56 us  max=  68.73 us  (pages=200)
+
+--- Phase 2b: In flight with traffic (100000 in flight held under long leases, 4P + 4C on rest, 5s window) ---
+  inflight_no_viewer       prod=  161241 ops/s (p50= 0.024 ms p99= 0.038 ms max=13.326 ms) | cons=   81443 ops/s (p50= 0.047 ms p99= 0.068 ms max=12.920 ms)
+  inflight_with_1_viewer   prod=  125693 ops/s (p50= 0.024 ms p99= 0.122 ms max= 6.623 ms) | cons=   62144 ops/s (p50= 0.051 ms p99= 0.356 ms max=11.516 ms)  tput_ratio=0.77x
+    viewer                 pages=62966    p50=  58.19 us  p99= 508.14 us  max=9369.47 us
+
+--- Phase 3: Producers & consumers (4P + 4C, 5s window, 1000000 msgs seeded) ---
+  mr_no_viewer             prod=  160007 ops/s (p50= 0.024 ms p99= 0.039 ms max= 5.012 ms) | cons=   81773 ops/s (p50= 0.047 ms p99= 0.066 ms max= 4.162 ms)
+  mr_with_1_viewer         prod=  139603 ops/s (p50= 0.025 ms p99= 0.066 ms max= 0.970 ms) | cons=   69159 ops/s (p50= 0.052 ms p99= 0.105 ms max= 9.327 ms)  tput_ratio=0.86x
+    viewer                 pages=75545    p50=  59.81 us  p99=  90.61 us  max=9138.55 us
+  sr_no_viewer             prod=  162061 ops/s (p50= 0.024 ms p99= 0.038 ms max= 3.202 ms) | cons=  164781 ops/s (p50= 0.023 ms p99= 0.037 ms max= 3.640 ms)
+  sr_with_1_viewer         prod=  140322 ops/s (p50= 0.024 ms p99= 0.065 ms max= 4.176 ms) | cons=  141563 ops/s (p50= 0.024 ms p99= 0.064 ms max= 4.177 ms)  tput_ratio=0.86x
+    viewer                 pages=76752    p50=  58.92 us  p99=  82.17 us  max=4267.20 us
+
+--- Phase 4: Front of 10000 redelivered (nacked) msgs on 1000000 msgs (multi-reader) ---
+  nacked 10000 msgs to front in 0.03s
+  mr_redelivered    first_page (direct front pass):   0.419 ms
+  mr_redelivered    cursor=start      p50= 365.02 us  p99= 610.11 us  max= 675.95 us  (pages=200)
+  mr_redelivered    cursor=middle     p50=  64.23 us  p99=  87.22 us  max= 510.37 us  (pages=200)
+  mr_redelivered    cursor=end        p50=  64.27 us  p99=  77.20 us  max=  78.99 us  (pages=200)
+  redel_no_viewer          prod=  161365 ops/s (p50= 0.024 ms p99= 0.039 ms max= 4.811 ms) | cons=   80200 ops/s (p50= 0.048 ms p99= 0.068 ms max= 3.351 ms)
+  redel_with_1_viewer      prod=  139457 ops/s (p50= 0.024 ms p99= 0.063 ms max= 4.120 ms) | cons=   70311 ops/s (p50= 0.051 ms p99= 0.100 ms max= 4.697 ms)  tput_ratio=0.87x
+    viewer                 pages=71546    p50=  60.25 us  p99= 386.41 us  max=4417.51 us
+    note: in redel_with_1_viewer, consumers drained the 10000-msg front in 183.2 ms (3.7% of 5s window), so this row is mostly the plain multi-reader case
+
+--- Phase 4b: Front in arbitrary shuffled order (seed=0x5eedf00d12345678, idle) on 1000000 msgs ---
+  nacked 10000 msgs in shuffled order in 0.04s
+  mr_shuf_10000     cursor=start      p50= 385.94 us  p99= 619.72 us  max= 716.00 us  (front=10000, pages=200)
+  mr_shuf_10000     cursor=middle     p50=  64.94 us  p99=  77.16 us  max=  80.32 us  (front=10000, pages=200)
+  mr_shuf_10000     cursor=end        p50=  64.67 us  p99=  75.70 us  max=  80.30 us  (front=10000, pages=200)
+  nacked 100000 msgs in shuffled order in 0.27s
+  mr_shuf_100000    cursor=start      p50= 815.50 us  p99=1158.09 us  max=1201.59 us  (front=100000, pages=200)
+  mr_shuf_100000    cursor=middle     p50= 591.60 us  p99= 779.40 us  max= 789.04 us  (front=100000, pages=200)
+  mr_shuf_100000    cursor=end        p50= 579.74 us  p99= 785.96 us  max= 863.55 us  (front=100000, pages=200)
+
+=== Model of naive full-pass scan (in-process model, NOT the service) ===
+NOTE: Full pass over a VecDeque of 1000000 entries keeping the 200 smallest seq > cursor in a BinaryHeap (no Mutex, wire framing, or TCP).
+  model_naive_pass  cursor=start      p50=   5.835 ms  p99=   7.291 ms  max=   7.438 ms  (pages=200)
+  model_naive_pass  cursor=middle     p50=   5.500 ms  p99=   6.278 ms  max=   6.304 ms  (pages=200)
+  model_naive_pass  cursor=end        p50=   4.625 ms  p99=   5.226 ms  max=   5.258 ms  (pages=200)
+
+=== Model of unindexed in_flight HashMap scan at 100000 entries (in-process model, NOT the service) ===
+NOTE: Full pass over a HashMap of 100000 InFlightEntry values keeping the 201 smallest seq > cursor in a BinaryHeap (what a page would do under the lock without in_flight_by_seq; no Mutex, wire framing, or TCP).
+  model_inflight_100000  cursor=start      p50=   0.842 ms  p99=   1.061 ms  max=   1.072 ms  (pages=200)
+  model_inflight_100000  cursor=middle     p50=   0.890 ms  p99=   1.108 ms  max=   1.150 ms  (pages=200)
+  model_inflight_100000  cursor=end        p50=   0.779 ms  p99=   1.037 ms  max=   1.068 ms  (pages=200)
+
+=== Model of unindexed in_flight HashMap scan at 1000000 entries (in-process model, NOT the service) ===
+NOTE: Full pass over a HashMap of 1000000 InFlightEntry values keeping the 201 smallest seq > cursor in a BinaryHeap (what a page would do under the lock without in_flight_by_seq; no Mutex, wire framing, or TCP).
+  model_inflight_1000000 cursor=start      p50=  18.249 ms  p99=  18.864 ms  max=  18.869 ms  (pages=200)
+  model_inflight_1000000 cursor=middle     p50=  21.291 ms  p99=  21.873 ms  max=  22.055 ms  (pages=200)
+  model_inflight_1000000 cursor=end        p50=  13.072 ms  p99=  14.014 ms  max=  14.058 ms  (pages=200)
+
+=== Model of PEEK_INDEX_BUILD_THRESHOLD crossover (in-process model, NOT the service) ===
+NOTE: Direct HashMap scan (keeping 201 smallest seq > cursor) vs BTreeMap index build + range page (limit=200) at cursor=start.
+  model_threshold   n=64      direct_p50=   1.77 us  indexed_p50=  0.58 us  build_p50=    0.70 us  breakeven=0.6 pages
+  model_threshold   n=256     direct_p50=   7.11 us  indexed_p50=  1.76 us  build_p50=    3.67 us  breakeven=0.7 pages
+  model_threshold   n=1024    direct_p50=  12.28 us  indexed_p50=  1.79 us  build_p50=   18.77 us  breakeven=1.8 pages
+  model_threshold   n=4096    direct_p50=  22.99 us  indexed_p50=  1.89 us  build_p50=   64.85 us  breakeven=3.1 pages
+  model_threshold   n=16384   direct_p50=  96.82 us  indexed_p50=  1.92 us  build_p50=  440.13 us  breakeven=4.6 pages
+  model_threshold   n=100000  direct_p50= 606.11 us  indexed_p50=  2.04 us  build_p50= 3065.38 us  breakeven=5.1 pages
+```
+
+### Raw output, final tree full run 2 (`2b83ba9f`, load avg `8.35 7.65 6.99`)
+
+```text
+=== rvisor-infra-data: QueuePeek benchmark (standalone TCP loopback, --durability memory) ===
+config: msgs=1000000 (64B payload), in_flight=100000, redelivered=10000, shuffled_large=100000, limit=200, preview_bytes=4096, pages/cursor=200, producers=4, consumers=4, window=5s
+
+--- Phase 1: QueuePeek page latency (1000000 waiting msgs, idle, limit=200, preview=4096) ---
+  seeded multi-reader  1000000 msgs in 0.41s (2453860 msgs/s)
+  mr_waiting        cursor=start      p50= 340.31 us  p99= 653.53 us  max= 665.00 us  (pages=200)
+  mr_waiting        cursor=middle     p50=  76.63 us  p99= 579.24 us  max= 594.98 us  (pages=200)
+  mr_waiting        cursor=end        p50=  53.38 us  p99=  65.11 us  max=  73.86 us  (pages=200)
+  seeded single-reader 1000000 msgs in 0.41s (2458903 msgs/s)
+  sr_waiting        cursor=start      p50=  56.02 us  p99= 604.19 us  max= 622.84 us  (pages=200)
+  sr_waiting        cursor=middle     p50=  53.71 us  p99=  66.07 us  max=  86.30 us  (pages=200)
+  sr_waiting        cursor=end        p50=  53.53 us  p99=  65.37 us  max=  67.66 us  (pages=200)
+
+--- Phase 2: QueuePeek page latency (1000000 msgs, 100000 in flight under long leases, idle) ---
+  claimed 100000 in-flight msgs in 0.10s
+  mr_inflight       first_page (builds on-demand index):   4.874 ms
+  mr_inflight       cursor=start      p50=  93.66 us  p99= 449.26 us  max= 628.30 us  (pages=200)
+  mr_inflight       cursor=middle     p50=  53.66 us  p99=  64.24 us  max= 410.47 us  (pages=200)
+  mr_inflight       cursor=end        p50=  53.81 us  p99=  65.56 us  max=  67.50 us  (pages=200)
+
+--- Phase 2b: In flight with traffic (100000 in flight held under long leases, 4P + 4C on rest, 5s window) ---
+  inflight_no_viewer       prod=  159936 ops/s (p50= 0.024 ms p99= 0.039 ms max=13.346 ms) | cons=   79741 ops/s (p50= 0.048 ms p99= 0.068 ms max=13.235 ms)
+  inflight_with_1_viewer   prod=  136753 ops/s (p50= 0.024 ms p99= 0.106 ms max= 6.686 ms) | cons=   66518 ops/s (p50= 0.049 ms p99= 0.152 ms max=11.749 ms)  tput_ratio=0.85x
+    viewer                 pages=39979    p50=  59.16 us  p99= 599.17 us  max=10716.59 us
+
+--- Phase 3: Producers & consumers (4P + 4C, 5s window, 1000000 msgs seeded) ---
+  mr_no_viewer             prod=  173249 ops/s (p50= 0.023 ms p99= 0.038 ms max= 4.994 ms) | cons=   81076 ops/s (p50= 0.048 ms p99= 0.067 ms max= 5.758 ms)
+  mr_with_1_viewer         prod=  138983 ops/s (p50= 0.025 ms p99= 0.064 ms max= 9.299 ms) | cons=   71516 ops/s (p50= 0.050 ms p99= 0.099 ms max= 1.204 ms)  tput_ratio=0.83x
+    viewer                 pages=79142    p50=  58.56 us  p99=  78.10 us  max=1039.93 us
+  sr_no_viewer             prod=  164038 ops/s (p50= 0.024 ms p99= 0.038 ms max= 3.581 ms) | cons=  164443 ops/s (p50= 0.023 ms p99= 0.038 ms max= 1.285 ms)
+  sr_with_1_viewer         prod=  143473 ops/s (p50= 0.024 ms p99= 0.061 ms max= 0.936 ms) | cons=  140610 ops/s (p50= 0.024 ms p99= 0.062 ms max= 1.353 ms)  tput_ratio=0.86x
+    viewer                 pages=77904    p50=  59.43 us  p99=  76.53 us  max=1051.48 us
+
+--- Phase 4: Front of 10000 redelivered (nacked) msgs on 1000000 msgs (multi-reader) ---
+  nacked 10000 msgs to front in 0.03s
+  mr_redelivered    first_page (direct front pass):   0.414 ms
+  mr_redelivered    cursor=start      p50= 346.41 us  p99= 569.30 us  max= 630.90 us  (pages=200)
+  mr_redelivered    cursor=middle     p50=  63.40 us  p99=  74.24 us  max=  77.63 us  (pages=200)
+  mr_redelivered    cursor=end        p50=  63.69 us  p99=  73.75 us  max=  75.79 us  (pages=200)
+  redel_no_viewer          prod=  164704 ops/s (p50= 0.024 ms p99= 0.038 ms max= 3.723 ms) | cons=   81350 ops/s (p50= 0.048 ms p99= 0.066 ms max= 3.959 ms)
+  redel_with_1_viewer      prod=  136858 ops/s (p50= 0.024 ms p99= 0.066 ms max= 2.166 ms) | cons=   67691 ops/s (p50= 0.053 ms p99= 0.108 ms max= 2.286 ms)  tput_ratio=0.83x
+    viewer                 pages=78682    p50=  59.88 us  p99=  78.69 us  max=2319.72 us
+    note: in redel_with_1_viewer, consumers drained the 10000-msg front in 162.6 ms (3.3% of 5s window), so this row is mostly the plain multi-reader case
+
+--- Phase 4b: Front in arbitrary shuffled order (seed=0x5eedf00d12345678, idle) on 1000000 msgs ---
+  nacked 10000 msgs in shuffled order in 0.04s
+  mr_shuf_10000     cursor=start      p50=  69.54 us  p99= 664.64 us  max= 784.84 us  (front=10000, pages=200)
+  mr_shuf_10000     cursor=middle     p50=  65.70 us  p99=  79.72 us  max=  83.41 us  (front=10000, pages=200)
+  mr_shuf_10000     cursor=end        p50=  65.51 us  p99=  80.81 us  max=  83.08 us  (front=10000, pages=200)
+  nacked 100000 msgs in shuffled order in 0.32s
+  mr_shuf_100000    cursor=start      p50= 816.24 us  p99=1207.44 us  max=1240.48 us  (front=100000, pages=200)
+  mr_shuf_100000    cursor=middle     p50= 569.92 us  p99= 808.38 us  max= 940.65 us  (front=100000, pages=200)
+  mr_shuf_100000    cursor=end        p50= 525.90 us  p99= 774.33 us  max= 844.08 us  (front=100000, pages=200)
+
+=== Model of naive full-pass scan (in-process model, NOT the service) ===
+NOTE: Full pass over a VecDeque of 1000000 entries keeping the 200 smallest seq > cursor in a BinaryHeap (no Mutex, wire framing, or TCP).
+  model_naive_pass  cursor=start      p50=   5.900 ms  p99=   6.553 ms  max=   6.646 ms  (pages=200)
+  model_naive_pass  cursor=middle     p50=   5.332 ms  p99=   6.002 ms  max=   6.072 ms  (pages=200)
+  model_naive_pass  cursor=end        p50=   4.569 ms  p99=   5.664 ms  max=   5.779 ms  (pages=200)
+
+=== Model of unindexed in_flight HashMap scan at 100000 entries (in-process model, NOT the service) ===
+NOTE: Full pass over a HashMap of 100000 InFlightEntry values keeping the 201 smallest seq > cursor in a BinaryHeap (what a page would do under the lock without in_flight_by_seq; no Mutex, wire framing, or TCP).
+  model_inflight_100000  cursor=start      p50=   0.831 ms  p99=   1.074 ms  max=   1.105 ms  (pages=200)
+  model_inflight_100000  cursor=middle     p50=   0.877 ms  p99=   1.111 ms  max=   1.138 ms  (pages=200)
+  model_inflight_100000  cursor=end        p50=   0.762 ms  p99=   1.024 ms  max=   1.071 ms  (pages=200)
+
+=== Model of unindexed in_flight HashMap scan at 1000000 entries (in-process model, NOT the service) ===
+NOTE: Full pass over a HashMap of 1000000 InFlightEntry values keeping the 201 smallest seq > cursor in a BinaryHeap (what a page would do under the lock without in_flight_by_seq; no Mutex, wire framing, or TCP).
+  model_inflight_1000000 cursor=start      p50=  18.121 ms  p99=  18.602 ms  max=  18.617 ms  (pages=200)
+  model_inflight_1000000 cursor=middle     p50=  20.875 ms  p99=  21.829 ms  max=  21.973 ms  (pages=200)
+  model_inflight_1000000 cursor=end        p50=  12.511 ms  p99=  13.961 ms  max=  14.059 ms  (pages=200)
+
+=== Model of PEEK_INDEX_BUILD_THRESHOLD crossover (in-process model, NOT the service) ===
+NOTE: Direct HashMap scan (keeping 201 smallest seq > cursor) vs BTreeMap index build + range page (limit=200) at cursor=start.
+  model_threshold   n=64      direct_p50=   1.82 us  indexed_p50=  0.60 us  build_p50=    0.73 us  breakeven=0.6 pages
+  model_threshold   n=256     direct_p50=   6.64 us  indexed_p50=  1.77 us  build_p50=    3.39 us  breakeven=0.7 pages
+  model_threshold   n=1024    direct_p50=  12.27 us  indexed_p50=  1.77 us  build_p50=   15.49 us  breakeven=1.5 pages
+  model_threshold   n=4096    direct_p50=  21.82 us  indexed_p50=  2.19 us  build_p50=   65.14 us  breakeven=3.3 pages
+  model_threshold   n=16384   direct_p50=  93.35 us  indexed_p50=  1.93 us  build_p50=  434.60 us  breakeven=4.8 pages
+  model_threshold   n=100000  direct_p50= 595.64 us  indexed_p50=  2.07 us  build_p50= 3110.61 us  breakeven=5.2 pages
+```
+
+### Raw output, final tree full run 3 (`2b83ba9f`, load avg `9.31 7.42 6.87`)
+
+```text
+=== rvisor-infra-data: QueuePeek benchmark (standalone TCP loopback, --durability memory) ===
+config: msgs=1000000 (64B payload), in_flight=100000, redelivered=10000, shuffled_large=100000, limit=200, preview_bytes=4096, pages/cursor=200, producers=4, consumers=4, window=5s
+
+--- Phase 1: QueuePeek page latency (1000000 waiting msgs, idle, limit=200, preview=4096) ---
+  seeded multi-reader  1000000 msgs in 0.38s (2626023 msgs/s)
+  mr_waiting        cursor=start      p50=  61.91 us  p99= 532.08 us  max= 552.87 us  (pages=200)
+  mr_waiting        cursor=middle     p50=  52.88 us  p99=  64.41 us  max=  66.39 us  (pages=200)
+  mr_waiting        cursor=end        p50=  52.71 us  p99=  65.12 us  max=  66.28 us  (pages=200)
+  seeded single-reader 1000000 msgs in 0.42s (2368960 msgs/s)
+  sr_waiting        cursor=start      p50= 344.73 us  p99= 603.26 us  max= 713.77 us  (pages=200)
+  sr_waiting        cursor=middle     p50=  52.68 us  p99=  62.35 us  max=  68.37 us  (pages=200)
+  sr_waiting        cursor=end        p50=  52.84 us  p99=  61.51 us  max=  63.02 us  (pages=200)
+
+--- Phase 2: QueuePeek page latency (1000000 msgs, 100000 in flight under long leases, idle) ---
+  claimed 100000 in-flight msgs in 0.12s
+  mr_inflight       first_page (builds on-demand index):   4.746 ms
+  mr_inflight       cursor=start      p50= 405.56 us  p99= 714.34 us  max= 746.13 us  (pages=200)
+  mr_inflight       cursor=middle     p50= 347.12 us  p99= 534.71 us  max= 562.35 us  (pages=200)
+  mr_inflight       cursor=end        p50= 355.62 us  p99= 576.74 us  max= 621.74 us  (pages=200)
+
+--- Phase 2b: In flight with traffic (100000 in flight held under long leases, 4P + 4C on rest, 5s window) ---
+  inflight_no_viewer       prod=  161967 ops/s (p50= 0.024 ms p99= 0.038 ms max=13.111 ms) | cons=   80277 ops/s (p50= 0.048 ms p99= 0.067 ms max=13.707 ms)
+  inflight_with_1_viewer   prod=  126207 ops/s (p50= 0.024 ms p99= 0.123 ms max= 8.672 ms) | cons=   62455 ops/s (p50= 0.052 ms p99= 0.234 ms max= 9.755 ms)  tput_ratio=0.78x
+    viewer                 pages=49693    p50=  61.19 us  p99= 559.53 us  max=8185.40 us
+
+--- Phase 3: Producers & consumers (4P + 4C, 5s window, 1000000 msgs seeded) ---
+  mr_no_viewer             prod=  164112 ops/s (p50= 0.024 ms p99= 0.038 ms max= 3.233 ms) | cons=   80395 ops/s (p50= 0.048 ms p99= 0.068 ms max= 4.019 ms)
+  mr_with_1_viewer         prod=  142404 ops/s (p50= 0.024 ms p99= 0.063 ms max= 3.963 ms) | cons=   70705 ops/s (p50= 0.050 ms p99= 0.101 ms max= 4.381 ms)  tput_ratio=0.87x
+    viewer                 pages=79040    p50=  58.39 us  p99=  77.90 us  max=3985.79 us
+  sr_no_viewer             prod=  163230 ops/s (p50= 0.024 ms p99= 0.038 ms max= 0.759 ms) | cons=  164553 ops/s (p50= 0.023 ms p99= 0.038 ms max= 1.899 ms)
+  sr_with_1_viewer         prod=  143454 ops/s (p50= 0.024 ms p99= 0.061 ms max= 3.816 ms) | cons=  144413 ops/s (p50= 0.024 ms p99= 0.061 ms max= 3.703 ms)  tput_ratio=0.88x
+    viewer                 pages=72269    p50=  60.24 us  p99= 375.97 us  max=3878.71 us
+
+--- Phase 4: Front of 10000 redelivered (nacked) msgs on 1000000 msgs (multi-reader) ---
+  nacked 10000 msgs to front in 0.02s
+  mr_redelivered    first_page (direct front pass):   0.104 ms
+  mr_redelivered    cursor=start      p50=  64.30 us  p99=  77.31 us  max=  83.45 us  (pages=200)
+  mr_redelivered    cursor=middle     p50=  63.62 us  p99=  75.48 us  max=  79.17 us  (pages=200)
+  mr_redelivered    cursor=end        p50=  63.44 us  p99=  74.28 us  max=  79.68 us  (pages=200)
+  redel_no_viewer          prod=  161967 ops/s (p50= 0.024 ms p99= 0.039 ms max= 4.212 ms) | cons=   81393 ops/s (p50= 0.048 ms p99= 0.067 ms max= 4.793 ms)
+  redel_with_1_viewer      prod=  138691 ops/s (p50= 0.024 ms p99= 0.066 ms max= 4.759 ms) | cons=   68493 ops/s (p50= 0.051 ms p99= 0.107 ms max= 5.390 ms)  tput_ratio=0.85x
+    viewer                 pages=74675    p50=  59.44 us  p99=  96.16 us  max=4620.47 us
+    note: in redel_with_1_viewer, consumers drained the 10000-msg front in 171.3 ms (3.4% of 5s window), so this row is mostly the plain multi-reader case
+
+--- Phase 4b: Front in arbitrary shuffled order (seed=0x5eedf00d12345678, idle) on 1000000 msgs ---
+  nacked 10000 msgs in shuffled order in 0.03s
+  mr_shuf_10000     cursor=start      p50=  65.14 us  p99= 144.17 us  max= 150.68 us  (front=10000, pages=200)
+  mr_shuf_10000     cursor=middle     p50=  63.48 us  p99=  75.34 us  max=  78.11 us  (front=10000, pages=200)
+  mr_shuf_10000     cursor=end        p50=  63.50 us  p99=  74.63 us  max=  77.03 us  (front=10000, pages=200)
+  nacked 100000 msgs in shuffled order in 0.24s
+  mr_shuf_100000    cursor=start      p50= 816.89 us  p99=1212.74 us  max=1226.27 us  (front=100000, pages=200)
+  mr_shuf_100000    cursor=middle     p50= 544.09 us  p99= 804.83 us  max= 839.36 us  (front=100000, pages=200)
+  mr_shuf_100000    cursor=end        p50= 588.22 us  p99= 798.57 us  max= 827.32 us  (front=100000, pages=200)
+
+=== Model of naive full-pass scan (in-process model, NOT the service) ===
+NOTE: Full pass over a VecDeque of 1000000 entries keeping the 200 smallest seq > cursor in a BinaryHeap (no Mutex, wire framing, or TCP).
+  model_naive_pass  cursor=start      p50=   5.636 ms  p99=   6.308 ms  max=   6.617 ms  (pages=200)
+  model_naive_pass  cursor=middle     p50=   5.085 ms  p99=   5.995 ms  max=   6.050 ms  (pages=200)
+  model_naive_pass  cursor=end        p50=   4.679 ms  p99=   5.589 ms  max=   5.623 ms  (pages=200)
+
+=== Model of unindexed in_flight HashMap scan at 100000 entries (in-process model, NOT the service) ===
+NOTE: Full pass over a HashMap of 100000 InFlightEntry values keeping the 201 smallest seq > cursor in a BinaryHeap (what a page would do under the lock without in_flight_by_seq; no Mutex, wire framing, or TCP).
+  model_inflight_100000  cursor=start      p50=   0.808 ms  p99=   1.073 ms  max=   1.092 ms  (pages=200)
+  model_inflight_100000  cursor=middle     p50=   0.866 ms  p99=   1.126 ms  max=   1.150 ms  (pages=200)
+  model_inflight_100000  cursor=end        p50=   0.743 ms  p99=   1.009 ms  max=   1.024 ms  (pages=200)
+
+=== Model of unindexed in_flight HashMap scan at 1000000 entries (in-process model, NOT the service) ===
+NOTE: Full pass over a HashMap of 1000000 InFlightEntry values keeping the 201 smallest seq > cursor in a BinaryHeap (what a page would do under the lock without in_flight_by_seq; no Mutex, wire framing, or TCP).
+  model_inflight_1000000 cursor=start      p50=  17.378 ms  p99=  18.430 ms  max=  18.599 ms  (pages=200)
+  model_inflight_1000000 cursor=middle     p50=  20.505 ms  p99=  21.628 ms  max=  21.792 ms  (pages=200)
+  model_inflight_1000000 cursor=end        p50=  12.227 ms  p99=  13.558 ms  max=  14.549 ms  (pages=200)
+
+=== Model of PEEK_INDEX_BUILD_THRESHOLD crossover (in-process model, NOT the service) ===
+NOTE: Direct HashMap scan (keeping 201 smallest seq > cursor) vs BTreeMap index build + range page (limit=200) at cursor=start.
+  model_threshold   n=64      direct_p50=   1.80 us  indexed_p50=  0.59 us  build_p50=    0.70 us  breakeven=0.6 pages
+  model_threshold   n=256     direct_p50=   6.84 us  indexed_p50=  1.83 us  build_p50=    3.41 us  breakeven=0.7 pages
+  model_threshold   n=1024    direct_p50=  12.29 us  indexed_p50=  1.86 us  build_p50=   16.16 us  breakeven=1.5 pages
+  model_threshold   n=4096    direct_p50=  21.77 us  indexed_p50=  1.89 us  build_p50=   67.08 us  breakeven=3.4 pages
+  model_threshold   n=16384   direct_p50=  90.99 us  indexed_p50=  1.99 us  build_p50=  447.18 us  breakeven=5.0 pages
+  model_threshold   n=100000  direct_p50= 567.60 us  indexed_p50=  2.08 us  build_p50= 3060.14 us  breakeven=5.4 pages
+```
+
+### Raw output, final tree smoke run (`2b83ba9f`, load avg `6.25 6.14 6.43`)
+
+```text
+=== rvisor-infra-data: QueuePeek benchmark (standalone TCP loopback, --durability memory) ===
+config: msgs=10000 (64B payload), in_flight=1000, redelivered=500, shuffled_large=2000, limit=200, preview_bytes=4096, pages/cursor=20, producers=4, consumers=4, window=1s
+
+--- Phase 1: QueuePeek page latency (10000 waiting msgs, idle, limit=200, preview=4096) ---
+  seeded multi-reader  10000 msgs in 0.00s (2346289 msgs/s)
+  mr_waiting        cursor=start      p50=  54.19 us  p99=  57.41 us  max=  79.63 us  (pages=20)
+  mr_waiting        cursor=middle     p50=  54.20 us  p99=  58.28 us  max=  60.27 us  (pages=20)
+  mr_waiting        cursor=end        p50=  54.19 us  p99=  55.94 us  max=  56.85 us  (pages=20)
+  seeded single-reader 10000 msgs in 0.00s (2216864 msgs/s)
+  sr_waiting        cursor=start      p50= 354.69 us  p99= 438.61 us  max= 523.37 us  (pages=20)
+  sr_waiting        cursor=middle     p50= 386.70 us  p99= 457.28 us  max= 458.24 us  (pages=20)
+  sr_waiting        cursor=end        p50= 346.03 us  p99= 552.39 us  max= 564.11 us  (pages=20)
+
+--- Phase 2: QueuePeek page latency (10000 msgs, 1000 in flight under long leases, idle) ---
+  claimed 1000 in-flight msgs in 0.00s
+  mr_inflight       first_page (builds on-demand index):   0.349 ms
+  mr_inflight       cursor=start      p50=  55.25 us  p99= 395.73 us  max= 412.71 us  (pages=20)
+  mr_inflight       cursor=middle     p50=  54.61 us  p99=  59.46 us  max=  62.25 us  (pages=20)
+  mr_inflight       cursor=end        p50=  55.46 us  p99=  57.41 us  max=  62.67 us  (pages=20)
+
+--- Phase 2b: In flight with traffic (1000 in flight held under long leases, 4P + 4C on rest, 1s window) ---
+  inflight_no_viewer       prod=  156095 ops/s (p50= 0.024 ms p99= 0.041 ms max= 4.132 ms) | cons=   78245 ops/s (p50= 0.048 ms p99= 0.071 ms max= 4.899 ms)
+  inflight_with_1_viewer   prod=  136554 ops/s (p50= 0.024 ms p99= 0.067 ms max= 2.952 ms) | cons=   67714 ops/s (p50= 0.050 ms p99= 0.107 ms max= 5.413 ms)  tput_ratio=0.87x
+    viewer                 pages=12408    p50=  61.19 us  p99= 478.82 us  max=2475.45 us
+
+--- Phase 3: Producers & consumers (4P + 4C, 1s window, 10000 msgs seeded) ---
+  mr_no_viewer             prod=  163878 ops/s (p50= 0.024 ms p99= 0.038 ms max= 3.869 ms) | cons=   81155 ops/s (p50= 0.047 ms p99= 0.068 ms max= 4.307 ms)
+  mr_with_1_viewer         prod=  144944 ops/s (p50= 0.024 ms p99= 0.062 ms max= 3.850 ms) | cons=   70361 ops/s (p50= 0.050 ms p99= 0.100 ms max= 4.807 ms)  tput_ratio=0.88x
+    viewer                 pages=9357     p50=  62.52 us  p99= 549.60 us  max=3803.62 us
+  sr_no_viewer             prod=  163285 ops/s (p50= 0.024 ms p99= 0.038 ms max= 2.250 ms) | cons=  162827 ops/s (p50= 0.024 ms p99= 0.038 ms max= 3.314 ms)
+  sr_with_1_viewer         prod=  148926 ops/s (p50= 0.025 ms p99= 0.053 ms max= 3.129 ms) | cons=  151362 ops/s (p50= 0.024 ms p99= 0.053 ms max= 3.592 ms)  tput_ratio=0.92x
+    viewer                 pages=11777    p50=  55.94 us  p99= 500.47 us  max=3642.29 us
+
+--- Phase 4: Front of 500 redelivered (nacked) msgs on 10000 msgs (multi-reader) ---
+  nacked 500 msgs to front in 0.00s
+  mr_redelivered    first_page (direct front pass):   0.068 ms
+  mr_redelivered    cursor=start      p50=  54.53 us  p99=  68.77 us  max=  69.59 us  (pages=20)
+  mr_redelivered    cursor=middle     p50=  55.40 us  p99=  59.70 us  max=  70.72 us  (pages=20)
+  mr_redelivered    cursor=end        p50=  54.80 us  p99=  63.52 us  max=  65.87 us  (pages=20)
+  redel_no_viewer          prod=  157443 ops/s (p50= 0.024 ms p99= 0.040 ms max= 1.954 ms) | cons=   78866 ops/s (p50= 0.048 ms p99= 0.070 ms max= 2.295 ms)
+  redel_with_1_viewer      prod=  141333 ops/s (p50= 0.024 ms p99= 0.064 ms max= 1.868 ms) | cons=   69539 ops/s (p50= 0.050 ms p99= 0.102 ms max= 2.362 ms)  tput_ratio=0.89x
+    viewer                 pages=12400    p50=  61.90 us  p99= 478.23 us  max=1726.91 us
+    note: in redel_with_1_viewer, consumers drained the 500-msg front in 9.2 ms (0.9% of 1s window), so this row is mostly the plain multi-reader case
+
+--- Phase 4b: Front in arbitrary shuffled order (seed=0x5eedf00d12345678, idle) on 10000 msgs ---
+  nacked 500 msgs in shuffled order in 0.00s
+  mr_shuf_500       cursor=start      p50=  58.04 us  p99= 392.40 us  max= 446.22 us  (front=500, pages=20)
+  mr_shuf_500       cursor=middle     p50=  52.10 us  p99=  56.01 us  max=  64.47 us  (front=500, pages=20)
+  mr_shuf_500       cursor=end        p50=  52.31 us  p99=  57.50 us  max=  64.34 us  (front=500, pages=20)
+  nacked 2000 msgs in shuffled order in 0.00s
+  mr_shuf_2000      cursor=start      p50=  64.28 us  p99=  93.42 us  max=  98.91 us  (front=2000, pages=20)
+  mr_shuf_2000      cursor=middle     p50=  54.25 us  p99=  59.77 us  max=  63.67 us  (front=2000, pages=20)
+  mr_shuf_2000      cursor=end        p50=  54.42 us  p99=  66.66 us  max=  70.49 us  (front=2000, pages=20)
+
+=== Model of naive full-pass scan (in-process model, NOT the service) ===
+NOTE: Full pass over a VecDeque of 10000 entries keeping the 200 smallest seq > cursor in a BinaryHeap (no Mutex, wire framing, or TCP).
+  model_naive_pass  cursor=start      p50=   0.021 ms  p99=   0.027 ms  max=   0.037 ms  (pages=20)
+  model_naive_pass  cursor=middle     p50=   0.017 ms  p99=   0.019 ms  max=   0.020 ms  (pages=20)
+  model_naive_pass  cursor=end        p50=   0.017 ms  p99=   0.018 ms  max=   0.028 ms  (pages=20)
+
+=== Model of unindexed in_flight HashMap scan at 1000 entries (in-process model, NOT the service) ===
+NOTE: Full pass over a HashMap of 1000 InFlightEntry values keeping the 201 smallest seq > cursor in a BinaryHeap (what a page would do under the lock without in_flight_by_seq; no Mutex, wire framing, or TCP).
+  model_inflight_1000    cursor=start      p50=   0.017 ms  p99=   0.023 ms  max=   0.024 ms  (pages=20)
+  model_inflight_1000    cursor=middle     p50=   0.009 ms  p99=   0.017 ms  max=   0.022 ms  (pages=20)
+  model_inflight_1000    cursor=end        p50=   0.008 ms  p99=   0.010 ms  max=   0.015 ms  (pages=20)
+
+=== Model of unindexed in_flight HashMap scan at 10000 entries (in-process model, NOT the service) ===
+NOTE: Full pass over a HashMap of 10000 InFlightEntry values keeping the 201 smallest seq > cursor in a BinaryHeap (what a page would do under the lock without in_flight_by_seq; no Mutex, wire framing, or TCP).
+  model_inflight_10000   cursor=start      p50=   0.088 ms  p99=   0.102 ms  max=   0.111 ms  (pages=20)
+  model_inflight_10000   cursor=middle     p50=   0.085 ms  p99=   0.111 ms  max=   0.115 ms  (pages=20)
+  model_inflight_10000   cursor=end        p50=   0.070 ms  p99=   0.101 ms  max=   0.117 ms  (pages=20)
+
+=== Model of PEEK_INDEX_BUILD_THRESHOLD crossover (in-process model, NOT the service) ===
+NOTE: Direct HashMap scan (keeping 201 smallest seq > cursor) vs BTreeMap index build + range page (limit=200) at cursor=start.
+  model_threshold   n=64      direct_p50=   1.80 us  indexed_p50=  0.59 us  build_p50=    0.67 us  breakeven=0.6 pages
+  model_threshold   n=256     direct_p50=   7.16 us  indexed_p50=  1.78 us  build_p50=    3.35 us  breakeven=0.6 pages
+  model_threshold   n=1024    direct_p50=  12.77 us  indexed_p50=  1.79 us  build_p50=   15.52 us  breakeven=1.4 pages
+  model_threshold   n=4096    direct_p50=  21.56 us  indexed_p50=  1.92 us  build_p50=   66.59 us  breakeven=3.4 pages
+```
+
+### Raw output, alternating pair 1: A (`5c8d90eb`, load avg `8.08 7.78 7.09`) and Final (`2b83ba9f`, load avg `8.87 7.97 7.18`)
+
+```text
+=== ALT PAIR 1: A (5c8d90eb, both indexes) ===
+=== rvisor-infra-data: QueuePeek benchmark (standalone TCP loopback, --durability memory) ===
+config: msgs=1000000 (64B payload), in_flight=100000, redelivered=10000, limit=200, preview_bytes=4096, pages/cursor=200, producers=4, consumers=4, window=5s
+
+--- Phase 1: QueuePeek page latency (1000000 waiting msgs, idle, limit=200, preview=4096) ---
+  seeded multi-reader  1000000 msgs in 0.37s (2694653 msgs/s)
+  mr_waiting        cursor=start      p50=  53.86 us  p99=  67.30 us  max=  70.44 us  (pages=200)
+  mr_waiting        cursor=middle     p50=  53.60 us  p99=  66.79 us  max=  71.74 us  (pages=200)
+  mr_waiting        cursor=end        p50=  54.03 us  p99=  64.38 us  max=  66.52 us  (pages=200)
+  seeded single-reader 1000000 msgs in 0.38s (2597887 msgs/s)
+  sr_waiting        cursor=start      p50=  53.84 us  p99=  66.59 us  max=  70.30 us  (pages=200)
+  sr_waiting        cursor=middle     p50=  53.27 us  p99=  63.21 us  max=  66.53 us  (pages=200)
+  sr_waiting        cursor=end        p50=  53.30 us  p99=  66.94 us  max=  71.14 us  (pages=200)
+
+--- Phase 2: QueuePeek page latency (1000000 msgs, 100000 in flight under long leases, idle) ---
+  claimed 100000 in-flight msgs in 0.08s
+  mr_inflight       first_page (builds on-demand index):   4.720 ms
+  mr_inflight       cursor=start      p50= 416.16 us  p99= 743.91 us  max= 769.81 us  (pages=200)
+  mr_inflight       cursor=middle     p50= 355.19 us  p99= 576.15 us  max= 701.18 us  (pages=200)
+  mr_inflight       cursor=end        p50= 345.37 us  p99= 558.53 us  max= 628.28 us  (pages=200)
+
+--- Phase 3: Producers & consumers (4P + 4C, 5s window, 1000000 msgs seeded) ---
+  mr_no_viewer             prod=  160057 ops/s (p50= 0.024 ms p99= 0.039 ms max= 4.082 ms) | cons=   79176 ops/s (p50= 0.048 ms p99= 0.070 ms max= 4.479 ms)
+  mr_with_1_viewer         prod=  140444 ops/s (p50= 0.024 ms p99= 0.064 ms max= 0.753 ms) | cons=   70448 ops/s (p50= 0.050 ms p99= 0.101 ms max= 1.549 ms)  tput_ratio=0.88x
+    viewer                 pages=78515    p50=  58.60 us  p99=  78.08 us  max= 906.42 us
+  sr_no_viewer             prod=  161124 ops/s (p50= 0.024 ms p99= 0.038 ms max= 5.631 ms) | cons=  166605 ops/s (p50= 0.023 ms p99= 0.037 ms max= 5.374 ms)
+  sr_with_1_viewer         prod=  146436 ops/s (p50= 0.024 ms p99= 0.059 ms max= 2.606 ms) | cons=  144718 ops/s (p50= 0.024 ms p99= 0.059 ms max= 2.869 ms)  tput_ratio=0.89x
+    viewer                 pages=70580    p50=  57.90 us  p99= 426.96 us  max=2641.89 us
+
+--- Phase 4: Front of 10000 redelivered (nacked) msgs on 1000000 msgs (multi-reader) ---
+  nacked 10000 msgs to front in 0.04s
+  mr_redelivered    first_page (builds on-demand index):   0.393 ms
+  mr_redelivered    cursor=start      p50=  53.17 us  p99=  65.35 us  max=  71.92 us  (pages=200)
+  mr_redelivered    cursor=middle     p50=  53.17 us  p99=  62.34 us  max=  65.95 us  (pages=200)
+  mr_redelivered    cursor=end        p50=  53.06 us  p99=  63.57 us  max=  64.83 us  (pages=200)
+  redel_no_viewer          prod=  161440 ops/s (p50= 0.024 ms p99= 0.039 ms max= 2.353 ms) | cons=   80475 ops/s (p50= 0.048 ms p99= 0.068 ms max= 2.371 ms)
+  redel_with_1_viewer      prod=  140166 ops/s (p50= 0.025 ms p99= 0.062 ms max= 2.995 ms) | cons=   73843 ops/s (p50= 0.049 ms p99= 0.099 ms max= 3.466 ms)  tput_ratio=0.88x
+    viewer                 pages=73348    p50=  59.41 us  p99= 365.21 us  max=3085.26 us
+
+=== Model of naive full-pass scan (in-process model, NOT the service) ===
+NOTE: Full pass over a VecDeque of 1000000 entries keeping the 200 smallest seq > cursor in a BinaryHeap (no Mutex, wire framing, or TCP).
+  model_naive_pass  cursor=start      p50=   5.389 ms  p99=   6.984 ms  max=   7.203 ms  (pages=200)
+  model_naive_pass  cursor=middle     p50=   5.067 ms  p99=   5.936 ms  max=   6.000 ms  (pages=200)
+  model_naive_pass  cursor=end        p50=   4.718 ms  p99=   5.511 ms  max=   5.570 ms  (pages=200)
+
+=== ALT PAIR 1: FINAL (in-flight index only) ===
+=== rvisor-infra-data: QueuePeek benchmark (standalone TCP loopback, --durability memory) ===
+config: msgs=1000000 (64B payload), in_flight=100000, redelivered=10000, shuffled_large=100000, limit=200, preview_bytes=4096, pages/cursor=200, producers=4, consumers=4, window=5s
+
+--- Phase 1: QueuePeek page latency (1000000 waiting msgs, idle, limit=200, preview=4096) ---
+  seeded multi-reader  1000000 msgs in 0.42s (2403677 msgs/s)
+  mr_waiting        cursor=start      p50=  54.44 us  p99= 500.31 us  max= 635.70 us  (pages=200)
+  mr_waiting        cursor=middle     p50=  52.99 us  p99=  65.92 us  max=  77.10 us  (pages=200)
+  mr_waiting        cursor=end        p50=  52.74 us  p99=  63.68 us  max=  64.73 us  (pages=200)
+  seeded single-reader 1000000 msgs in 0.40s (2473985 msgs/s)
+  sr_waiting        cursor=start      p50= 352.09 us  p99= 633.47 us  max= 676.91 us  (pages=200)
+  sr_waiting        cursor=middle     p50= 355.72 us  p99= 594.94 us  max= 705.96 us  (pages=200)
+  sr_waiting        cursor=end        p50= 364.19 us  p99= 638.05 us  max= 767.67 us  (pages=200)
+
+--- Phase 2: QueuePeek page latency (1000000 msgs, 100000 in flight under long leases, idle) ---
+  claimed 100000 in-flight msgs in 0.18s
+  mr_inflight       first_page (builds on-demand index):   5.277 ms
+  mr_inflight       cursor=start      p50= 420.44 us  p99= 648.80 us  max= 693.79 us  (pages=200)
+  mr_inflight       cursor=middle     p50=  52.93 us  p99= 218.54 us  max= 367.91 us  (pages=200)
+  mr_inflight       cursor=end        p50=  52.70 us  p99=  63.68 us  max=  66.64 us  (pages=200)
+
+--- Phase 2b: In flight with traffic (100000 in flight held under long leases, 4P + 4C on rest, 5s window) ---
+  inflight_no_viewer       prod=  158353 ops/s (p50= 0.024 ms p99= 0.040 ms max=13.309 ms) | cons=   81567 ops/s (p50= 0.048 ms p99= 0.068 ms max=13.197 ms)
+  inflight_with_1_viewer   prod=  126002 ops/s (p50= 0.024 ms p99= 0.124 ms max= 5.830 ms) | cons=   60810 ops/s (p50= 0.051 ms p99= 0.388 ms max= 8.219 ms)  tput_ratio=0.78x
+    viewer                 pages=55936    p50=  58.91 us  p99= 561.01 us  max=7062.89 us
+
+--- Phase 3: Producers & consumers (4P + 4C, 5s window, 1000000 msgs seeded) ---
+  mr_no_viewer             prod=  163016 ops/s (p50= 0.024 ms p99= 0.038 ms max= 3.690 ms) | cons=   81093 ops/s (p50= 0.048 ms p99= 0.066 ms max= 3.855 ms)
+  mr_with_1_viewer         prod=  142204 ops/s (p50= 0.024 ms p99= 0.062 ms max= 3.197 ms) | cons=   70991 ops/s (p50= 0.051 ms p99= 0.101 ms max= 3.692 ms)  tput_ratio=0.87x
+    viewer                 pages=77118    p50=  59.21 us  p99=  82.62 us  max=3176.41 us
+  sr_no_viewer             prod=  164421 ops/s (p50= 0.024 ms p99= 0.037 ms max= 3.098 ms) | cons=  166425 ops/s (p50= 0.023 ms p99= 0.037 ms max= 2.994 ms)
+  sr_with_1_viewer         prod=  143746 ops/s (p50= 0.024 ms p99= 0.061 ms max= 4.528 ms) | cons=  144016 ops/s (p50= 0.024 ms p99= 0.061 ms max=13.451 ms)  tput_ratio=0.87x
+    viewer                 pages=79882    p50=  58.55 us  p99=  74.30 us  max=5131.69 us
+
+--- Phase 4: Front of 10000 redelivered (nacked) msgs on 1000000 msgs (multi-reader) ---
+  nacked 10000 msgs to front in 0.01s
+  mr_redelivered    first_page (direct front pass):   0.084 ms
+  mr_redelivered    cursor=start      p50=  64.00 us  p99=  79.23 us  max=  86.79 us  (pages=200)
+  mr_redelivered    cursor=middle     p50=  62.56 us  p99=  75.58 us  max=  77.82 us  (pages=200)
+  mr_redelivered    cursor=end        p50=  62.77 us  p99=  75.98 us  max=  78.85 us  (pages=200)
+  redel_no_viewer          prod=  161720 ops/s (p50= 0.024 ms p99= 0.038 ms max= 3.337 ms) | cons=   80880 ops/s (p50= 0.047 ms p99= 0.067 ms max= 3.639 ms)
+  redel_with_1_viewer      prod=  140058 ops/s (p50= 0.024 ms p99= 0.065 ms max= 4.296 ms) | cons=   69112 ops/s (p50= 0.050 ms p99= 0.105 ms max= 5.562 ms)  tput_ratio=0.86x
+    viewer                 pages=75904    p50=  59.60 us  p99=  89.73 us  max=4692.52 us
+    note: in redel_with_1_viewer, consumers drained the 10000-msg front in 172.3 ms (3.4% of 5s window), so this row is mostly the plain multi-reader case
+
+--- Phase 4b: Front in arbitrary shuffled order (seed=0x5eedf00d12345678, idle) on 1000000 msgs ---
+  nacked 10000 msgs in shuffled order in 0.01s
+  mr_shuf_10000     cursor=start      p50=  46.99 us  p99= 129.71 us  max= 131.99 us  (front=10000, pages=200)
+  mr_shuf_10000     cursor=middle     p50=  45.95 us  p99=  61.21 us  max=  64.94 us  (front=10000, pages=200)
+  mr_shuf_10000     cursor=end        p50=  45.55 us  p99=  60.87 us  max=  61.96 us  (front=10000, pages=200)
+  nacked 100000 msgs in shuffled order in 0.08s
+  mr_shuf_100000    cursor=start      p50= 544.55 us  p99= 723.35 us  max= 742.09 us  (front=100000, pages=200)
+  mr_shuf_100000    cursor=middle     p50= 268.60 us  p99= 292.93 us  max= 302.96 us  (front=100000, pages=200)
+  mr_shuf_100000    cursor=end        p50= 267.65 us  p99= 304.42 us  max= 307.70 us  (front=100000, pages=200)
+
+=== Model of naive full-pass scan (in-process model, NOT the service) ===
+NOTE: Full pass over a VecDeque of 1000000 entries keeping the 200 smallest seq > cursor in a BinaryHeap (no Mutex, wire framing, or TCP).
+  model_naive_pass  cursor=start      p50=   5.499 ms  p99=   6.182 ms  max=   6.413 ms  (pages=200)
+  model_naive_pass  cursor=middle     p50=   4.826 ms  p99=   5.727 ms  max=   5.845 ms  (pages=200)
+  model_naive_pass  cursor=end        p50=   5.011 ms  p99=   5.810 ms  max=   5.861 ms  (pages=200)
+
+=== Model of unindexed in_flight HashMap scan at 100000 entries (in-process model, NOT the service) ===
+NOTE: Full pass over a HashMap of 100000 InFlightEntry values keeping the 201 smallest seq > cursor in a BinaryHeap (what a page would do under the lock without in_flight_by_seq; no Mutex, wire framing, or TCP).
+  model_inflight_100000  cursor=start      p50=   0.825 ms  p99=   1.094 ms  max=   1.106 ms  (pages=200)
+  model_inflight_100000  cursor=middle     p50=   0.895 ms  p99=   1.103 ms  max=   1.106 ms  (pages=200)
+  model_inflight_100000  cursor=end        p50=   0.771 ms  p99=   1.024 ms  max=   1.056 ms  (pages=200)
+
+=== Model of unindexed in_flight HashMap scan at 1000000 entries (in-process model, NOT the service) ===
+NOTE: Full pass over a HashMap of 1000000 InFlightEntry values keeping the 201 smallest seq > cursor in a BinaryHeap (what a page would do under the lock without in_flight_by_seq; no Mutex, wire framing, or TCP).
+  model_inflight_1000000 cursor=start      p50=  17.613 ms  p99=  18.395 ms  max=  18.487 ms  (pages=200)
+  model_inflight_1000000 cursor=middle     p50=  21.042 ms  p99=  21.777 ms  max=  21.878 ms  (pages=200)
+  model_inflight_1000000 cursor=end        p50=  12.465 ms  p99=  13.682 ms  max=  13.783 ms  (pages=200)
+
+=== Model of PEEK_INDEX_BUILD_THRESHOLD crossover (in-process model, NOT the service) ===
+NOTE: Direct HashMap scan (keeping 201 smallest seq > cursor) vs BTreeMap index build + range page (limit=200) at cursor=start.
+  model_threshold   n=64      direct_p50=   1.77 us  indexed_p50=  0.58 us  build_p50=    0.71 us  breakeven=0.6 pages
+  model_threshold   n=256     direct_p50=   6.77 us  indexed_p50=  1.77 us  build_p50=    3.45 us  breakeven=0.7 pages
+  model_threshold   n=1024    direct_p50=  12.63 us  indexed_p50=  1.77 us  build_p50=   15.79 us  breakeven=1.5 pages
+  model_threshold   n=4096    direct_p50=  22.38 us  indexed_p50=  1.87 us  build_p50=   64.73 us  breakeven=3.2 pages
+  model_threshold   n=16384   direct_p50=  94.87 us  indexed_p50=  2.33 us  build_p50=  434.71 us  breakeven=4.7 pages
+  model_threshold   n=100000  direct_p50= 599.83 us  indexed_p50=  2.15 us  build_p50= 3085.28 us  breakeven=5.2 pages
+```
+
+### Raw output, alternating pair 2: A (`5c8d90eb`, load avg `8.74 8.22 7.33`) and Final (`2b83ba9f`, load avg `10.58 8.74 7.53`)
+
+```text
+=== ALT PAIR 2: A (5c8d90eb, both indexes) ===
+=== rvisor-infra-data: QueuePeek benchmark (standalone TCP loopback, --durability memory) ===
+config: msgs=1000000 (64B payload), in_flight=100000, redelivered=10000, limit=200, preview_bytes=4096, pages/cursor=200, producers=4, consumers=4, window=5s
+
+--- Phase 1: QueuePeek page latency (1000000 waiting msgs, idle, limit=200, preview=4096) ---
+  seeded multi-reader  1000000 msgs in 0.40s (2530509 msgs/s)
+  mr_waiting        cursor=start      p50=  55.34 us  p99= 495.21 us  max= 680.05 us  (pages=200)
+  mr_waiting        cursor=middle     p50=  53.85 us  p99=  65.78 us  max=  67.54 us  (pages=200)
+  mr_waiting        cursor=end        p50=  53.75 us  p99=  67.58 us  max=  72.78 us  (pages=200)
+  seeded single-reader 1000000 msgs in 0.39s (2548308 msgs/s)
+  sr_waiting        cursor=start      p50= 355.77 us  p99= 539.95 us  max= 579.30 us  (pages=200)
+  sr_waiting        cursor=middle     p50=  54.74 us  p99= 527.66 us  max= 564.37 us  (pages=200)
+  sr_waiting        cursor=end        p50=  53.54 us  p99=  64.75 us  max=  66.41 us  (pages=200)
+
+--- Phase 2: QueuePeek page latency (1000000 msgs, 100000 in flight under long leases, idle) ---
+  claimed 100000 in-flight msgs in 0.16s
+  mr_inflight       first_page (builds on-demand index):   4.999 ms
+  mr_inflight       cursor=start      p50= 426.04 us  p99= 702.35 us  max= 704.61 us  (pages=200)
+  mr_inflight       cursor=middle     p50= 357.24 us  p99= 566.33 us  max= 581.26 us  (pages=200)
+  mr_inflight       cursor=end        p50= 359.72 us  p99= 576.10 us  max= 663.05 us  (pages=200)
+
+--- Phase 3: Producers & consumers (4P + 4C, 5s window, 1000000 msgs seeded) ---
+  mr_no_viewer             prod=  161015 ops/s (p50= 0.024 ms p99= 0.038 ms max= 3.702 ms) | cons=   80743 ops/s (p50= 0.048 ms p99= 0.067 ms max= 4.651 ms)
+  mr_with_1_viewer         prod=  145093 ops/s (p50= 0.024 ms p99= 0.061 ms max= 1.083 ms) | cons=   71157 ops/s (p50= 0.049 ms p99= 0.097 ms max= 1.680 ms)  tput_ratio=0.89x
+    viewer                 pages=78158    p50=  58.45 us  p99=  81.10 us  max=1697.41 us
+  sr_no_viewer             prod=  158638 ops/s (p50= 0.024 ms p99= 0.039 ms max= 3.313 ms) | cons=  161947 ops/s (p50= 0.024 ms p99= 0.038 ms max= 2.509 ms)
+  sr_with_1_viewer         prod=  140960 ops/s (p50= 0.024 ms p99= 0.064 ms max= 4.584 ms) | cons=  139580 ops/s (p50= 0.024 ms p99= 0.064 ms max=12.701 ms)  tput_ratio=0.88x
+    viewer                 pages=77339    p50=  60.63 us  p99=  80.88 us  max=4183.76 us
+
+--- Phase 4: Front of 10000 redelivered (nacked) msgs on 1000000 msgs (multi-reader) ---
+  nacked 10000 msgs to front in 0.01s
+  mr_redelivered    first_page (builds on-demand index):   0.116 ms
+  mr_redelivered    cursor=start      p50=  34.48 us  p99=  46.75 us  max=  49.26 us  (pages=200)
+  mr_redelivered    cursor=middle     p50=  34.76 us  p99=  46.56 us  max=  47.26 us  (pages=200)
+  mr_redelivered    cursor=end        p50=  34.51 us  p99=  46.26 us  max=  46.99 us  (pages=200)
+  redel_no_viewer          prod=  160690 ops/s (p50= 0.024 ms p99= 0.038 ms max= 9.040 ms) | cons=   80557 ops/s (p50= 0.048 ms p99= 0.067 ms max= 9.225 ms)
+  redel_with_1_viewer      prod=  141233 ops/s (p50= 0.024 ms p99= 0.062 ms max= 4.696 ms) | cons=   70483 ops/s (p50= 0.050 ms p99= 0.102 ms max= 5.396 ms)  tput_ratio=0.88x
+    viewer                 pages=91996    p50=  48.68 us  p99=  76.10 us  max=4339.95 us
+
+=== Model of naive full-pass scan (in-process model, NOT the service) ===
+NOTE: Full pass over a VecDeque of 1000000 entries keeping the 200 smallest seq > cursor in a BinaryHeap (no Mutex, wire framing, or TCP).
+  model_naive_pass  cursor=start      p50=   5.552 ms  p99=   6.829 ms  max=   7.171 ms  (pages=200)
+  model_naive_pass  cursor=middle     p50=   4.921 ms  p99=   5.871 ms  max=   5.993 ms  (pages=200)
+  model_naive_pass  cursor=end        p50=   4.871 ms  p99=   5.588 ms  max=   5.640 ms  (pages=200)
+
+=== ALT PAIR 2: FINAL (in-flight index only) ===
+=== rvisor-infra-data: QueuePeek benchmark (standalone TCP loopback, --durability memory) ===
+config: msgs=1000000 (64B payload), in_flight=100000, redelivered=10000, shuffled_large=100000, limit=200, preview_bytes=4096, pages/cursor=200, producers=4, consumers=4, window=5s
+
+--- Phase 1: QueuePeek page latency (1000000 waiting msgs, idle, limit=200, preview=4096) ---
+  seeded multi-reader  1000000 msgs in 0.43s (2347278 msgs/s)
+  mr_waiting        cursor=start      p50= 355.47 us  p99= 628.84 us  max= 685.19 us  (pages=200)
+  mr_waiting        cursor=middle     p50=  53.56 us  p99= 373.51 us  max= 402.95 us  (pages=200)
+  mr_waiting        cursor=end        p50=  53.28 us  p99=  63.27 us  max=  65.48 us  (pages=200)
+  seeded single-reader 1000000 msgs in 0.42s (2396107 msgs/s)
+  sr_waiting        cursor=start      p50= 345.13 us  p99= 671.12 us  max= 739.59 us  (pages=200)
+  sr_waiting        cursor=middle     p50= 354.21 us  p99= 558.55 us  max= 584.09 us  (pages=200)
+  sr_waiting        cursor=end        p50=  53.99 us  p99= 518.22 us  max= 598.85 us  (pages=200)
+
+--- Phase 2: QueuePeek page latency (1000000 msgs, 100000 in flight under long leases, idle) ---
+  claimed 100000 in-flight msgs in 0.06s
+  mr_inflight       first_page (builds on-demand index):   4.706 ms
+  mr_inflight       cursor=start      p50= 424.67 us  p99= 690.67 us  max= 825.90 us  (pages=200)
+  mr_inflight       cursor=middle     p50= 342.22 us  p99= 564.57 us  max= 615.13 us  (pages=200)
+  mr_inflight       cursor=end        p50=  52.88 us  p99=  65.23 us  max=  66.22 us  (pages=200)
+
+--- Phase 2b: In flight with traffic (100000 in flight held under long leases, 4P + 4C on rest, 5s window) ---
+  inflight_no_viewer       prod=  157339 ops/s (p50= 0.024 ms p99= 0.039 ms max=13.385 ms) | cons=   78541 ops/s (p50= 0.049 ms p99= 0.069 ms max=13.580 ms)
+  inflight_with_1_viewer   prod=  129072 ops/s (p50= 0.026 ms p99= 0.114 ms max= 8.485 ms) | cons=   64145 ops/s (p50= 0.051 ms p99= 0.154 ms max= 8.975 ms)  tput_ratio=0.82x
+    viewer                 pages=56082    p50=  58.87 us  p99= 546.50 us  max=7435.81 us
+
+--- Phase 3: Producers & consumers (4P + 4C, 5s window, 1000000 msgs seeded) ---
+  mr_no_viewer             prod=  159122 ops/s (p50= 0.024 ms p99= 0.042 ms max= 3.909 ms) | cons=   79727 ops/s (p50= 0.048 ms p99= 0.073 ms max= 3.872 ms)
+  mr_with_1_viewer         prod=  138976 ops/s (p50= 0.024 ms p99= 0.066 ms max= 1.024 ms) | cons=   68374 ops/s (p50= 0.052 ms p99= 0.109 ms max= 8.876 ms)  tput_ratio=0.87x
+    viewer                 pages=74431    p50=  61.01 us  p99=  92.67 us  max= 770.30 us
+  sr_no_viewer             prod=  156784 ops/s (p50= 0.024 ms p99= 0.040 ms max= 5.515 ms) | cons=  159089 ops/s (p50= 0.024 ms p99= 0.040 ms max= 6.305 ms)
+  sr_with_1_viewer         prod=  137271 ops/s (p50= 0.025 ms p99= 0.065 ms max= 1.826 ms) | cons=  138302 ops/s (p50= 0.025 ms p99= 0.065 ms max=10.214 ms)  tput_ratio=0.87x
+    viewer                 pages=72991    p50=  61.03 us  p99=  97.00 us  max=1364.58 us
+
+--- Phase 4: Front of 10000 redelivered (nacked) msgs on 1000000 msgs (multi-reader) ---
+  nacked 10000 msgs to front in 0.02s
+  mr_redelivered    first_page (direct front pass):   0.102 ms
+  mr_redelivered    cursor=start      p50=  64.92 us  p99=  83.28 us  max=  85.81 us  (pages=200)
+  mr_redelivered    cursor=middle     p50=  64.19 us  p99= 426.45 us  max= 571.12 us  (pages=200)
+  mr_redelivered    cursor=end        p50=  64.26 us  p99=  90.06 us  max= 254.42 us  (pages=200)
+  redel_no_viewer          prod=  155538 ops/s (p50= 0.025 ms p99= 0.041 ms max= 3.189 ms) | cons=   78491 ops/s (p50= 0.049 ms p99= 0.071 ms max= 2.993 ms)
+  redel_with_1_viewer      prod=  145066 ops/s (p50= 0.024 ms p99= 0.065 ms max= 2.226 ms) | cons=   67836 ops/s (p50= 0.053 ms p99= 0.108 ms max= 2.997 ms)  tput_ratio=0.91x
+    viewer                 pages=70046    p50=  60.87 us  p99= 390.26 us  max= 843.27 us
+    note: in redel_with_1_viewer, consumers drained the 10000-msg front in 174.2 ms (3.5% of 5s window), so this row is mostly the plain multi-reader case
+
+--- Phase 4b: Front in arbitrary shuffled order (seed=0x5eedf00d12345678, idle) on 1000000 msgs ---
+  nacked 10000 msgs in shuffled order in 0.02s
+  mr_shuf_10000     cursor=start      p50= 360.14 us  p99= 639.30 us  max= 660.02 us  (front=10000, pages=200)
+  mr_shuf_10000     cursor=middle     p50= 365.90 us  p99= 557.38 us  max= 620.11 us  (front=10000, pages=200)
+  mr_shuf_10000     cursor=end        p50=  64.05 us  p99=  77.65 us  max=  78.97 us  (front=10000, pages=200)
+  nacked 100000 msgs in shuffled order in 0.38s
+  mr_shuf_100000    cursor=start      p50= 799.72 us  p99=1266.46 us  max=1317.84 us  (front=100000, pages=200)
+  mr_shuf_100000    cursor=middle     p50= 562.05 us  p99= 804.45 us  max= 893.75 us  (front=100000, pages=200)
+  mr_shuf_100000    cursor=end        p50= 561.24 us  p99= 880.01 us  max= 923.11 us  (front=100000, pages=200)
+
+=== Model of naive full-pass scan (in-process model, NOT the service) ===
+NOTE: Full pass over a VecDeque of 1000000 entries keeping the 200 smallest seq > cursor in a BinaryHeap (no Mutex, wire framing, or TCP).
+  model_naive_pass  cursor=start      p50=   5.762 ms  p99=   6.944 ms  max=   7.052 ms  (pages=200)
+  model_naive_pass  cursor=middle     p50=   5.003 ms  p99=   6.715 ms  max=   6.912 ms  (pages=200)
+  model_naive_pass  cursor=end        p50=   4.157 ms  p99=   5.180 ms  max=   5.221 ms  (pages=200)
+
+=== Model of unindexed in_flight HashMap scan at 100000 entries (in-process model, NOT the service) ===
+NOTE: Full pass over a HashMap of 100000 InFlightEntry values keeping the 201 smallest seq > cursor in a BinaryHeap (what a page would do under the lock without in_flight_by_seq; no Mutex, wire framing, or TCP).
+  model_inflight_100000  cursor=start      p50=   0.819 ms  p99=   1.078 ms  max=   1.126 ms  (pages=200)
+  model_inflight_100000  cursor=middle     p50=   0.875 ms  p99=   1.102 ms  max=   1.124 ms  (pages=200)
+  model_inflight_100000  cursor=end        p50=   0.745 ms  p99=   1.023 ms  max=   1.029 ms  (pages=200)
+
+=== Model of unindexed in_flight HashMap scan at 1000000 entries (in-process model, NOT the service) ===
+NOTE: Full pass over a HashMap of 1000000 InFlightEntry values keeping the 201 smallest seq > cursor in a BinaryHeap (what a page would do under the lock without in_flight_by_seq; no Mutex, wire framing, or TCP).
+  model_inflight_1000000 cursor=start      p50=  17.185 ms  p99=  18.134 ms  max=  18.306 ms  (pages=200)
+  model_inflight_1000000 cursor=middle     p50=  20.131 ms  p99=  21.158 ms  max=  21.212 ms  (pages=200)
+  model_inflight_1000000 cursor=end        p50=  11.063 ms  p99=  13.361 ms  max=  13.450 ms  (pages=200)
+
+=== Model of PEEK_INDEX_BUILD_THRESHOLD crossover (in-process model, NOT the service) ===
+NOTE: Direct HashMap scan (keeping 201 smallest seq > cursor) vs BTreeMap index build + range page (limit=200) at cursor=start.
+  model_threshold   n=64      direct_p50=   1.78 us  indexed_p50=  0.58 us  build_p50=    0.74 us  breakeven=0.6 pages
+  model_threshold   n=256     direct_p50=   6.67 us  indexed_p50=  1.76 us  build_p50=    3.32 us  breakeven=0.7 pages
+  model_threshold   n=1024    direct_p50=  12.32 us  indexed_p50=  1.79 us  build_p50=   15.76 us  breakeven=1.5 pages
+  model_threshold   n=4096    direct_p50=  21.66 us  indexed_p50=  1.90 us  build_p50=   66.11 us  breakeven=3.3 pages
+  model_threshold   n=16384   direct_p50=  92.38 us  indexed_p50=  1.99 us  build_p50=  438.37 us  breakeven=4.8 pages
+  model_threshold   n=100000  direct_p50= 584.29 us  indexed_p50=  2.46 us  build_p50= 3082.16 us  breakeven=5.3 pages
+```
+
+### Raw output, unpeeked queue cost (`tests/bench.rs`, release): `main` (`6d7595a6`) vs. Final (`2b83ba9f`)
+
+```text
+=== BENCH PAIR 1: MAIN (6d7595a6), load avg 10.98 9.61 8.00 ===
+test bench_queue_max_wait ... QueueEntry size: 64 bytes (clock: ManualClock)
+(a) no waits          SR put+get (64B, B=256):    1696466 msgs/s | MR put+get+ack:    1936528 msgs/s
+(b) unexpired waits   SR put+get (64B, B=256):    2864699 msgs/s (1.689x) | MR put+get+ack:    1780456 msgs/s (0.919x)
+(c) deep 75%-expiring (128-msg interleaved batches, +10ms/get across 100 gets) put=   2684660 msgs/s | drain(put_total)=   2866897 msgs/s | drain(live)=    716724 msgs/s (live=25600, expired=76800)
+ok
+test bench_tcp_loopback_scoreboard ...
+Queue put+get single-reader (64B, batch=256):    2056875 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1909191 msgs/s (single-reader speedup: 1.08x)
+ok
+
+=== BENCH PAIR 1: FINAL (5c8d90eb + uncommitted), load avg 10.98 9.61 8.00 ===
+test bench_queue_max_wait ... QueueEntry size: 64 bytes (clock: ManualClock)
+(a) no waits          SR put+get (64B, B=256):    2958815 msgs/s | MR put+get+ack:    1868921 msgs/s
+(b) unexpired waits   SR put+get (64B, B=256):    1088963 msgs/s (0.368x) | MR put+get+ack:    1775538 msgs/s (0.950x)
+(c) deep 75%-expiring (128-msg interleaved batches, +10ms/get across 100 gets) put=   2635955 msgs/s | drain(put_total)=   2827085 msgs/s | drain(live)=    706771 msgs/s (live=25600, expired=76800)
+ok
+test bench_tcp_loopback_scoreboard ...
+Queue put+get single-reader (64B, batch=256):     964670 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1857408 msgs/s (single-reader speedup: 0.52x)
+FAILED (panicked at bench.rs:227: single-reader fast path (964670) should beat competing multi-reader (1857408))
+
+=== BENCH PAIR 2: MAIN (6d7595a6), load avg 10.35 9.50 7.97 ===
+test bench_queue_max_wait ... QueueEntry size: 64 bytes (clock: ManualClock)
+(a) no waits          SR put+get (64B, B=256):    3059726 msgs/s | MR put+get+ack:    1805077 msgs/s
+(b) unexpired waits   SR put+get (64B, B=256):    2848682 msgs/s (0.931x) | MR put+get+ack:    1879431 msgs/s (1.041x)
+(c) deep 75%-expiring (128-msg interleaved batches, +10ms/get across 100 gets) put=   2658943 msgs/s | drain(put_total)=   2649809 msgs/s | drain(live)=    662452 msgs/s (live=25600, expired=76800)
+ok
+test bench_tcp_loopback_scoreboard ...
+Queue put+get single-reader (64B, batch=256):     507115 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1927471 msgs/s (single-reader speedup: 0.26x)
+FAILED (panicked at bench.rs:227: single-reader fast path (507115) should beat competing multi-reader (1927471))
+
+=== BENCH PAIR 2: FINAL (5c8d90eb + uncommitted), load avg 10.35 9.50 7.97 ===
+test bench_queue_max_wait ... QueueEntry size: 64 bytes (clock: ManualClock)
+(a) no waits          SR put+get (64B, B=256):    3003600 msgs/s | MR put+get+ack:    1874682 msgs/s
+(b) unexpired waits   SR put+get (64B, B=256):    2734140 msgs/s (0.910x) | MR put+get+ack:    1778889 msgs/s (0.949x)
+(c) deep 75%-expiring (128-msg interleaved batches, +10ms/get across 100 gets) put=   2650966 msgs/s | drain(put_total)=   2556596 msgs/s | drain(live)=    639149 msgs/s (live=25600, expired=76800)
+ok
+test bench_tcp_loopback_scoreboard ...
+Queue put+get single-reader (64B, batch=256):    1801159 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1866192 msgs/s (single-reader speedup: 0.97x)
+FAILED (panicked at bench.rs:227: single-reader fast path (1801159) should beat competing multi-reader (1866192))
+
+=== BENCH PAIR 3: MAIN (6d7595a6), load avg 10.40 9.52 7.99 ===
+test bench_queue_max_wait ... QueueEntry size: 64 bytes (clock: ManualClock)
+(a) no waits          SR put+get (64B, B=256):    3111562 msgs/s | MR put+get+ack:    1966277 msgs/s
+(b) unexpired waits   SR put+get (64B, B=256):    2896006 msgs/s (0.931x) | MR put+get+ack:    1399268 msgs/s (0.712x)
+(c) deep 75%-expiring (128-msg interleaved batches, +10ms/get across 100 gets) put=   2657294 msgs/s | drain(put_total)=   2626211 msgs/s | drain(live)=    656553 msgs/s (live=25600, expired=76800)
+ok
+test bench_tcp_loopback_scoreboard ...
+Queue put+get single-reader (64B, batch=256):    1177941 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1873994 msgs/s (single-reader speedup: 0.63x)
+FAILED (panicked at bench.rs:227: single-reader fast path (1177941) should beat competing multi-reader (1873994))
+
+=== BENCH PAIR 3: FINAL (5c8d90eb + uncommitted), load avg 10.40 9.52 7.99 ===
+test bench_queue_max_wait ... QueueEntry size: 64 bytes (clock: ManualClock)
+(a) no waits          SR put+get (64B, B=256):    2870855 msgs/s | MR put+get+ack:    1873163 msgs/s
+(b) unexpired waits   SR put+get (64B, B=256):    2732248 msgs/s (0.952x) | MR put+get+ack:    1747885 msgs/s (0.933x)
+(c) deep 75%-expiring (128-msg interleaved batches, +10ms/get across 100 gets) put=   2485294 msgs/s | drain(put_total)=   3269635 msgs/s | drain(live)=    817409 msgs/s (live=25600, expired=76800)
+ok
+test bench_tcp_loopback_scoreboard ...
+Queue put+get single-reader (64B, batch=256):     522883 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1797746 msgs/s (single-reader speedup: 0.29x)
+FAILED (panicked at bench.rs:227: single-reader fast path (522883) should beat competing multi-reader (1797746))
+
+=== MAX_WAIT PAIR 1: MAIN (6d7595a6), load avg 11.46 9.83 8.12 ===
+(a) no waits          SR put+get (64B, B=256):    3810810 msgs/s | MR put+get+ack:    2004464 msgs/s
+(b) unexpired waits   SR put+get (64B, B=256):    2774913 msgs/s (0.728x) | MR put+get+ack:    1692391 msgs/s (0.844x)
+(c) deep 75%-expiring (128-msg interleaved batches, +10ms/get across 100 gets) put=   3307153 msgs/s | drain(put_total)=   9304609 msgs/s | drain(live)=   2326152 msgs/s (live=25600, expired=76800)
+ok
+
+=== MAX_WAIT PAIR 1: FINAL (5c8d90eb + uncommitted), load avg 12.47 10.07 8.20 ===
+(a) no waits          SR put+get (64B, B=256):    2838028 msgs/s | MR put+get+ack:    1298507 msgs/s
+(b) unexpired waits   SR put+get (64B, B=256):    2683502 msgs/s (0.946x) | MR put+get+ack:    1729038 msgs/s (1.332x)
+(c) deep 75%-expiring (128-msg interleaved batches, +10ms/get across 100 gets) put=   2564666 msgs/s | drain(put_total)=   2602118 msgs/s | drain(live)=    650530 msgs/s (live=25600, expired=76800)
+ok
+
+=== MAX_WAIT PAIR 2: MAIN (6d7595a6), load avg 12.47 10.07 8.20 ===
+(a) no waits          SR put+get (64B, B=256):    3014395 msgs/s | MR put+get+ack:    1451514 msgs/s
+(b) unexpired waits   SR put+get (64B, B=256):    2707453 msgs/s (0.898x) | MR put+get+ack:    1807651 msgs/s (1.245x)
+(c) deep 75%-expiring (128-msg interleaved batches, +10ms/get across 100 gets) put=   2658391 msgs/s | drain(put_total)=   3175743 msgs/s | drain(live)=    793936 msgs/s (live=25600, expired=76800)
+ok
+
+=== MAX_WAIT PAIR 2: FINAL (5c8d90eb + uncommitted), load avg 12.47 10.07 8.20 ===
+(a) no waits          SR put+get (64B, B=256):    3005715 msgs/s | MR put+get+ack:    1538165 msgs/s
+(b) unexpired waits   SR put+get (64B, B=256):    2685141 msgs/s (0.893x) | MR put+get+ack:    1601105 msgs/s (1.041x)
+(c) deep 75%-expiring (128-msg interleaved batches, +10ms/get across 100 gets) put=   2673318 msgs/s | drain(put_total)=   2516157 msgs/s | drain(live)=    629039 msgs/s (live=25600, expired=76800)
+ok
+
+=== MAX_WAIT PAIR 3: MAIN (6d7595a6), load avg 12.47 10.07 8.20 ===
+(a) no waits          SR put+get (64B, B=256):    1994298 msgs/s | MR put+get+ack:    1885156 msgs/s
+(b) unexpired waits   SR put+get (64B, B=256):    2428801 msgs/s (1.218x) | MR put+get+ack:    1677907 msgs/s (0.890x)
+(c) deep 75%-expiring (128-msg interleaved batches, +10ms/get across 100 gets) put=   2689816 msgs/s | drain(put_total)=   2630832 msgs/s | drain(live)=    657708 msgs/s (live=25600, expired=76800)
+ok
+
+=== MAX_WAIT PAIR 3: FINAL (5c8d90eb + uncommitted), load avg 13.07 10.23 8.27 ===
+(a) no waits          SR put+get (64B, B=256):    2980739 msgs/s | MR put+get+ack:    1885107 msgs/s
+(b) unexpired waits   SR put+get (64B, B=256):    2715092 msgs/s (0.911x) | MR put+get+ack:    1620794 msgs/s (0.860x)
+(c) deep 75%-expiring (128-msg interleaved batches, +10ms/get across 100 gets) put=   2710606 msgs/s | drain(put_total)=   3381808 msgs/s | drain(live)=    845452 msgs/s (live=25600, expired=76800)
+ok
+```
+
+### Raw output, three full runs after the first review (`17f2e9e3`)
+
+```text
+===== REVIEW-FIX FULL RUN 1 (before: 13.59 10.97 8.06 6/4231 729793) =====
+=== rvisor-infra-data: QueuePeek benchmark (standalone TCP loopback, --durability memory) ===
+config: msgs=1000000 (64B payload), in_flight=100000, redelivered=10000, shuffled_large=100000, limit=200, preview_bytes=4096, pages/cursor=200, producers=4, consumers=4, window=5s
+--- Phase 1: QueuePeek page latency (1000000 waiting msgs, idle, limit=200, preview=4096) ---
+  seeded multi-reader  1000000 msgs in 0.33s (3032794 msgs/s)
+  mr_waiting        cursor=start      p50=  53.67 us  p99=  68.44 us  max=  71.12 us  (pages=200)
+  mr_waiting        cursor=middle     p50=  53.55 us  p99=  66.96 us  max=  67.53 us  (pages=200)
+  mr_waiting        cursor=end        p50=  53.38 us  p99=  66.27 us  max=  69.69 us  (pages=200)
+  seeded single-reader 1000000 msgs in 0.29s (3409026 msgs/s)
+  sr_waiting        cursor=start      p50=  53.85 us  p99=  61.94 us  max=  68.04 us  (pages=200)
+  sr_waiting        cursor=middle     p50=  53.91 us  p99=  64.13 us  max=  67.28 us  (pages=200)
+  sr_waiting        cursor=end        p50=  53.91 us  p99=  66.02 us  max=  73.89 us  (pages=200)
+--- Phase 2: QueuePeek page latency (1000000 msgs, 100000 in flight under long leases, idle) ---
+  claimed 100000 in-flight msgs in 0.06s
+  mr_inflight       first_page (builds on-demand index):   4.406 ms
+  mr_inflight       cursor=start      p50=  90.04 us  p99= 469.41 us  max= 621.77 us  (pages=200)
+  mr_inflight       cursor=middle     p50=  53.99 us  p99=  70.85 us  max=  74.51 us  (pages=200)
+  mr_inflight       cursor=end        p50=  54.04 us  p99=  63.69 us  max=  64.90 us  (pages=200)
+--- Phase 2b: In flight with traffic (100000 in flight held under long leases, 4P + 4C on rest, 5s window) ---
+  inflight_no_viewer       prod=  157768 ops/s (p50= 0.024 ms p99= 0.039 ms max=12.912 ms) | cons=   78009 ops/s (p50= 0.049 ms p99= 0.069 ms max=12.582 ms)
+  inflight_with_1_viewer   prod=  119283 ops/s (p50= 0.025 ms p99= 0.124 ms max=10.917 ms) | cons=   58759 ops/s (p50= 0.055 ms p99= 0.254 ms max=11.413 ms)  tput_ratio=0.76x
+    viewer                 pages=63370    p50=  62.46 us  p99= 306.89 us  max=10138.91 us
+--- Phase 3: Producers & consumers (4P + 4C, 5s window, 1000000 msgs seeded) ---
+  mr_no_viewer             prod=  166595 ops/s (p50= 0.024 ms p99= 0.041 ms max= 3.092 ms) | cons=   78977 ops/s (p50= 0.048 ms p99= 0.071 ms max= 2.737 ms)
+  mr_with_1_viewer         prod=  143573 ops/s (p50= 0.024 ms p99= 0.061 ms max= 0.853 ms) | cons=   72694 ops/s (p50= 0.050 ms p99= 0.097 ms max= 1.289 ms)  tput_ratio=0.88x
+    viewer                 pages=65586    p50=  59.91 us  p99= 446.05 us  max= 908.49 us
+  sr_no_viewer             prod=  163251 ops/s (p50= 0.023 ms p99= 0.038 ms max= 1.135 ms) | cons=  163479 ops/s (p50= 0.023 ms p99= 0.038 ms max= 3.262 ms)
+  sr_with_1_viewer         prod=  141696 ops/s (p50= 0.024 ms p99= 0.064 ms max= 1.759 ms) | cons=  143897 ops/s (p50= 0.024 ms p99= 0.063 ms max= 1.770 ms)  tput_ratio=0.87x
+    viewer                 pages=67344    p50=  59.42 us  p99= 439.13 us  max=9819.39 us
+--- Phase 4: Front of 10000 redelivered (nacked) msgs on 1000000 msgs (multi-reader) ---
+  nacked 10000 msgs to front in 0.03s
+  mr_redelivered    first_page (redelivered in seq order):   0.220 ms
+  mr_redelivered    cursor=start      p50=  53.13 us  p99= 476.59 us  max= 511.28 us  (pages=200)
+  mr_redelivered    cursor=middle     p50=  52.60 us  p99=  64.47 us  max=  66.80 us  (pages=200)
+  mr_redelivered    cursor=end        p50=  52.82 us  p99=  68.35 us  max=  68.97 us  (pages=200)
+  redel_no_viewer          prod=  160603 ops/s (p50= 0.024 ms p99= 0.039 ms max= 4.774 ms) | cons=   79817 ops/s (p50= 0.048 ms p99= 0.069 ms max= 5.305 ms)
+  redel_with_1_viewer      prod=  141865 ops/s (p50= 0.024 ms p99= 0.064 ms max= 3.939 ms) | cons=   69759 ops/s (p50= 0.051 ms p99= 0.104 ms max= 4.697 ms)  tput_ratio=0.88x
+    viewer                 pages=65561    p50=  61.48 us  p99= 436.89 us  max=4261.73 us
+    note: in redel_with_1_viewer, consumers drained the 10000-msg front in 147.8 ms (3.0% of 5s window), so this row is mostly the plain multi-reader case
+--- Phase 4b: Front in arbitrary shuffled order (seed=0x5eedf00d12345678, idle) on 1000000 msgs ---
+  nacked 10000 msgs in shuffled order in 0.01s
+  mr_shuf_10000     cursor=start      p50= 332.19 us  p99= 562.64 us  max= 639.70 us  (front=10000, pages=200)
+  mr_shuf_10000     cursor=middle     p50=  62.67 us  p99= 524.88 us  max= 682.82 us  (front=10000, pages=200)
+  mr_shuf_10000     cursor=end        p50=  61.54 us  p99=  73.63 us  max=  80.27 us  (front=10000, pages=200)
+  nacked 100000 msgs in shuffled order in 0.20s
+  mr_shuf_100000    cursor=start      p50= 786.91 us  p99=1180.82 us  max=1279.57 us  (front=100000, pages=200)
+  mr_shuf_100000    cursor=middle     p50= 564.60 us  p99= 744.69 us  max= 815.83 us  (front=100000, pages=200)
+  mr_shuf_100000    cursor=end        p50= 468.49 us  p99= 724.14 us  max= 777.72 us  (front=100000, pages=200)
+=== Model of naive full-pass scan (in-process model, NOT the service) ===
+NOTE: Full pass over a VecDeque of 1000000 entries keeping the 200 smallest seq > cursor in a BinaryHeap (no Mutex, wire framing, or TCP).
+  model_naive_pass  cursor=start      p50=   4.756 ms  p99=   5.627 ms  max=   6.152 ms  (pages=200)
+  model_naive_pass  cursor=middle     p50=   4.405 ms  p99=   5.421 ms  max=   5.471 ms  (pages=200)
+  model_naive_pass  cursor=end        p50=   4.330 ms  p99=   5.198 ms  max=   5.235 ms  (pages=200)
+=== Model of unindexed in_flight HashMap scan at 100000 entries (in-process model, NOT the service) ===
+NOTE: Full pass over a HashMap of 100000 InFlightEntry values keeping the 201 smallest seq > cursor in a BinaryHeap (what a page would do under the lock without in_flight_by_seq; no Mutex, wire framing, or TCP).
+  model_inflight_100000  cursor=start      p50=   0.815 ms  p99=   1.069 ms  max=   1.092 ms  (pages=200)
+  model_inflight_100000  cursor=middle     p50=   0.868 ms  p99=   1.103 ms  max=   1.119 ms  (pages=200)
+  model_inflight_100000  cursor=end        p50=   0.749 ms  p99=   0.999 ms  max=   1.020 ms  (pages=200)
+=== Model of unindexed in_flight HashMap scan at 1000000 entries (in-process model, NOT the service) ===
+NOTE: Full pass over a HashMap of 1000000 InFlightEntry values keeping the 201 smallest seq > cursor in a BinaryHeap (what a page would do under the lock without in_flight_by_seq; no Mutex, wire framing, or TCP).
+  model_inflight_1000000 cursor=start      p50=  17.054 ms  p99=  18.046 ms  max=  18.207 ms  (pages=200)
+  model_inflight_1000000 cursor=middle     p50=  20.279 ms  p99=  21.343 ms  max=  21.380 ms  (pages=200)
+  model_inflight_1000000 cursor=end        p50=  11.540 ms  p99=  13.426 ms  max=  13.596 ms  (pages=200)
+=== Model of PEEK_INDEX_BUILD_THRESHOLD crossover (in-process model, NOT the service) ===
+NOTE: Direct HashMap scan (keeping 201 smallest seq > cursor) vs BTreeMap index build + range page (limit=200) at cursor=start.
+  model_threshold   n=64      direct_p50=   1.85 us  indexed_p50=  0.57 us  build_p50=    0.68 us  breakeven=0.5 pages
+  model_threshold   n=256     direct_p50=   6.82 us  indexed_p50=  1.79 us  build_p50=    3.40 us  breakeven=0.7 pages
+  model_threshold   n=1024    direct_p50=  12.99 us  indexed_p50=  1.78 us  build_p50=   15.73 us  breakeven=1.4 pages
+  model_threshold   n=4096    direct_p50=  22.22 us  indexed_p50=  1.87 us  build_p50=   67.40 us  breakeven=3.3 pages
+  model_threshold   n=16384   direct_p50=  95.99 us  indexed_p50=  1.98 us  build_p50=  441.11 us  breakeven=4.7 pages
+  model_threshold   n=100000  direct_p50= 581.73 us  indexed_p50=  2.07 us  build_p50= 3046.56 us  breakeven=5.3 pages
+===== END REVIEW-FIX FULL RUN 1 exit=0 (after: 11.14 10.97 8.27 5/4149 750314) =====
+===== REVIEW-FIX FULL RUN 2 (before: 11.14 10.97 8.27 4/4149 750315) =====
+=== rvisor-infra-data: QueuePeek benchmark (standalone TCP loopback, --durability memory) ===
+config: msgs=1000000 (64B payload), in_flight=100000, redelivered=10000, shuffled_large=100000, limit=200, preview_bytes=4096, pages/cursor=200, producers=4, consumers=4, window=5s
+--- Phase 1: QueuePeek page latency (1000000 waiting msgs, idle, limit=200, preview=4096) ---
+  seeded multi-reader  1000000 msgs in 0.40s (2516391 msgs/s)
+  mr_waiting        cursor=start      p50=  54.15 us  p99= 472.04 us  max= 517.80 us  (pages=200)
+  mr_waiting        cursor=middle     p50=  53.72 us  p99=  66.32 us  max=  67.49 us  (pages=200)
+  mr_waiting        cursor=end        p50=  53.85 us  p99=  65.45 us  max=  72.80 us  (pages=200)
+  seeded single-reader 1000000 msgs in 0.32s (3125071 msgs/s)
+  sr_waiting        cursor=start      p50=  55.52 us  p99= 581.41 us  max= 627.55 us  (pages=200)
+  sr_waiting        cursor=middle     p50=  53.52 us  p99=  66.42 us  max=  68.11 us  (pages=200)
+  sr_waiting        cursor=end        p50=  53.43 us  p99=  64.30 us  max=  69.72 us  (pages=200)
+--- Phase 2: QueuePeek page latency (1000000 msgs, 100000 in flight under long leases, idle) ---
+  claimed 100000 in-flight msgs in 0.09s
+  mr_inflight       first_page (builds on-demand index):   4.749 ms
+  mr_inflight       cursor=start      p50= 418.33 us  p99= 699.96 us  max= 752.55 us  (pages=200)
+  mr_inflight       cursor=middle     p50= 355.70 us  p99= 575.31 us  max= 641.11 us  (pages=200)
+  mr_inflight       cursor=end        p50=  54.02 us  p99= 454.17 us  max= 555.37 us  (pages=200)
+--- Phase 2b: In flight with traffic (100000 in flight held under long leases, 4P + 4C on rest, 5s window) ---
+  inflight_no_viewer       prod=  159455 ops/s (p50= 0.024 ms p99= 0.041 ms max=11.970 ms) | cons=   78666 ops/s (p50= 0.049 ms p99= 0.071 ms max=12.284 ms)
+  inflight_with_1_viewer   prod=  120990 ops/s (p50= 0.025 ms p99= 0.114 ms max= 9.349 ms) | cons=   58549 ops/s (p50= 0.053 ms p99= 0.431 ms max=11.098 ms)  tput_ratio=0.75x
+    viewer                 pages=64546    p50=  60.63 us  p99= 477.66 us  max=8691.86 us
+--- Phase 3: Producers & consumers (4P + 4C, 5s window, 1000000 msgs seeded) ---
+  mr_no_viewer             prod=  159232 ops/s (p50= 0.024 ms p99= 0.040 ms max= 3.083 ms) | cons=   78736 ops/s (p50= 0.049 ms p99= 0.070 ms max= 3.610 ms)
+  mr_with_1_viewer         prod=  135776 ops/s (p50= 0.026 ms p99= 0.067 ms max= 5.138 ms) | cons=   69396 ops/s (p50= 0.052 ms p99= 0.105 ms max= 5.646 ms)  tput_ratio=0.86x
+    viewer                 pages=59901    p50=  60.31 us  p99= 476.57 us  max=13308.19 us
+  sr_no_viewer             prod=  152685 ops/s (p50= 0.025 ms p99= 0.044 ms max= 3.805 ms) | cons=  153849 ops/s (p50= 0.025 ms p99= 0.043 ms max= 5.257 ms)
+  sr_with_1_viewer         prod=  136482 ops/s (p50= 0.026 ms p99= 0.063 ms max= 0.689 ms) | cons=  136686 ops/s (p50= 0.026 ms p99= 0.063 ms max= 0.744 ms)  tput_ratio=0.89x
+    viewer                 pages=73566    p50=  60.06 us  p99=  92.46 us  max=8995.57 us
+--- Phase 4: Front of 10000 redelivered (nacked) msgs on 1000000 msgs (multi-reader) ---
+  nacked 10000 msgs to front in 0.01s
+  mr_redelivered    first_page (redelivered in seq order):   0.066 ms
+  mr_redelivered    cursor=start      p50=  53.47 us  p99=  71.91 us  max= 118.24 us  (pages=200)
+  mr_redelivered    cursor=middle     p50=  53.65 us  p99=  74.08 us  max=  92.84 us  (pages=200)
+  mr_redelivered    cursor=end        p50=  57.90 us  p99=  82.58 us  max=  91.97 us  (pages=200)
+  redel_no_viewer          prod=  152109 ops/s (p50= 0.026 ms p99= 0.041 ms max= 2.966 ms) | cons=   75954 ops/s (p50= 0.051 ms p99= 0.073 ms max= 3.059 ms)
+  redel_with_1_viewer      prod=  135268 ops/s (p50= 0.025 ms p99= 0.067 ms max= 2.216 ms) | cons=   67711 ops/s (p50= 0.052 ms p99= 0.110 ms max= 2.826 ms)  tput_ratio=0.89x
+    viewer                 pages=76957    p50=  60.50 us  p99=  83.90 us  max=1934.98 us
+    note: in redel_with_1_viewer, consumers drained the 10000-msg front in 138.8 ms (2.8% of 5s window), so this row is mostly the plain multi-reader case
+--- Phase 4b: Front in arbitrary shuffled order (seed=0x5eedf00d12345678, idle) on 1000000 msgs ---
+  nacked 10000 msgs in shuffled order in 0.02s
+  mr_shuf_10000     cursor=start      p50=  61.52 us  p99= 386.79 us  max= 486.37 us  (front=10000, pages=200)
+  mr_shuf_10000     cursor=middle     p50=  61.68 us  p99=  76.85 us  max=  81.40 us  (front=10000, pages=200)
+  mr_shuf_10000     cursor=end        p50=  60.25 us  p99=  74.75 us  max=  75.69 us  (front=10000, pages=200)
+  nacked 100000 msgs in shuffled order in 0.20s
+  mr_shuf_100000    cursor=start      p50= 805.29 us  p99=1130.82 us  max=1224.87 us  (front=100000, pages=200)
+  mr_shuf_100000    cursor=middle     p50= 581.35 us  p99= 823.53 us  max= 997.13 us  (front=100000, pages=200)
+  mr_shuf_100000    cursor=end        p50= 521.88 us  p99= 803.78 us  max= 883.42 us  (front=100000, pages=200)
+=== Model of naive full-pass scan (in-process model, NOT the service) ===
+NOTE: Full pass over a VecDeque of 1000000 entries keeping the 200 smallest seq > cursor in a BinaryHeap (no Mutex, wire framing, or TCP).
+  model_naive_pass  cursor=start      p50=   4.856 ms  p99=   5.654 ms  max=   6.265 ms  (pages=200)
+  model_naive_pass  cursor=middle     p50=   4.298 ms  p99=   5.563 ms  max=   5.596 ms  (pages=200)
+  model_naive_pass  cursor=end        p50=   4.100 ms  p99=   5.133 ms  max=   5.149 ms  (pages=200)
+=== Model of unindexed in_flight HashMap scan at 100000 entries (in-process model, NOT the service) ===
+NOTE: Full pass over a HashMap of 100000 InFlightEntry values keeping the 201 smallest seq > cursor in a BinaryHeap (what a page would do under the lock without in_flight_by_seq; no Mutex, wire framing, or TCP).
+  model_inflight_100000  cursor=start      p50=   0.824 ms  p99=   1.061 ms  max=   1.073 ms  (pages=200)
+  model_inflight_100000  cursor=middle     p50=   0.889 ms  p99=   1.091 ms  max=   1.130 ms  (pages=200)
+  model_inflight_100000  cursor=end        p50=   0.753 ms  p99=   1.016 ms  max=   1.041 ms  (pages=200)
+=== Model of unindexed in_flight HashMap scan at 1000000 entries (in-process model, NOT the service) ===
+NOTE: Full pass over a HashMap of 1000000 InFlightEntry values keeping the 201 smallest seq > cursor in a BinaryHeap (what a page would do under the lock without in_flight_by_seq; no Mutex, wire framing, or TCP).
+  model_inflight_1000000 cursor=start      p50=  16.994 ms  p99=  19.058 ms  max=  19.251 ms  (pages=200)
+  model_inflight_1000000 cursor=middle     p50=  21.796 ms  p99=  23.744 ms  max=  24.358 ms  (pages=200)
+  model_inflight_1000000 cursor=end        p50=  13.184 ms  p99=  14.915 ms  max=  16.614 ms  (pages=200)
+=== Model of PEEK_INDEX_BUILD_THRESHOLD crossover (in-process model, NOT the service) ===
+NOTE: Direct HashMap scan (keeping 201 smallest seq > cursor) vs BTreeMap index build + range page (limit=200) at cursor=start.
+  model_threshold   n=64      direct_p50=   1.79 us  indexed_p50=  0.68 us  build_p50=    0.85 us  breakeven=0.8 pages
+  model_threshold   n=256     direct_p50=   6.81 us  indexed_p50=  1.74 us  build_p50=    3.44 us  breakeven=0.7 pages
+  model_threshold   n=1024    direct_p50=  12.97 us  indexed_p50=  1.78 us  build_p50=   16.05 us  breakeven=1.4 pages
+  model_threshold   n=4096    direct_p50=  21.22 us  indexed_p50=  1.86 us  build_p50=   67.87 us  breakeven=3.5 pages
+  model_threshold   n=16384   direct_p50=  90.53 us  indexed_p50=  1.99 us  build_p50=  447.57 us  breakeven=5.1 pages
+  model_threshold   n=100000  direct_p50= 565.92 us  indexed_p50=  2.05 us  build_p50= 3045.10 us  breakeven=5.4 pages
+===== END REVIEW-FIX FULL RUN 2 exit=0 (after: 14.31 11.83 8.73 6/4165 771200) =====
+===== REVIEW-FIX FULL RUN 3 (before: 14.31 11.83 8.73 8/4167 771203) =====
+=== rvisor-infra-data: QueuePeek benchmark (standalone TCP loopback, --durability memory) ===
+config: msgs=1000000 (64B payload), in_flight=100000, redelivered=10000, shuffled_large=100000, limit=200, preview_bytes=4096, pages/cursor=200, producers=4, consumers=4, window=5s
+--- Phase 1: QueuePeek page latency (1000000 waiting msgs, idle, limit=200, preview=4096) ---
+  seeded multi-reader  1000000 msgs in 0.38s (2658668 msgs/s)
+  mr_waiting        cursor=start      p50= 310.37 us  p99= 581.31 us  max= 613.53 us  (pages=200)
+  mr_waiting        cursor=middle     p50=  54.01 us  p99=  63.94 us  max=  70.80 us  (pages=200)
+  mr_waiting        cursor=end        p50=  53.93 us  p99=  67.41 us  max=  70.38 us  (pages=200)
+  seeded single-reader 1000000 msgs in 0.44s (2290565 msgs/s)
+  sr_waiting        cursor=start      p50=  53.33 us  p99=  69.12 us  max=  70.48 us  (pages=200)
+  sr_waiting        cursor=middle     p50=  53.46 us  p99=  61.77 us  max=  66.89 us  (pages=200)
+  sr_waiting        cursor=end        p50=  53.22 us  p99=  65.92 us  max=  68.70 us  (pages=200)
+--- Phase 2: QueuePeek page latency (1000000 msgs, 100000 in flight under long leases, idle) ---
+  claimed 100000 in-flight msgs in 0.13s
+  mr_inflight       first_page (builds on-demand index):   5.271 ms
+  mr_inflight       cursor=start      p50= 433.06 us  p99= 686.56 us  max= 711.13 us  (pages=200)
+  mr_inflight       cursor=middle     p50= 367.06 us  p99= 647.18 us  max= 693.09 us  (pages=200)
+  mr_inflight       cursor=end        p50= 361.35 us  p99= 595.28 us  max= 633.82 us  (pages=200)
+--- Phase 2b: In flight with traffic (100000 in flight held under long leases, 4P + 4C on rest, 5s window) ---
+  inflight_no_viewer       prod=  156939 ops/s (p50= 0.024 ms p99= 0.040 ms max=12.935 ms) | cons=   78746 ops/s (p50= 0.048 ms p99= 0.069 ms max=12.941 ms)
+  inflight_with_1_viewer   prod=  134646 ops/s (p50= 0.025 ms p99= 0.113 ms max= 6.978 ms) | cons=   69556 ops/s (p50= 0.050 ms p99= 0.149 ms max= 9.493 ms)  tput_ratio=0.87x
+    viewer                 pages=49777    p50=  59.10 us  p99= 569.15 us  max=8159.64 us
+--- Phase 3: Producers & consumers (4P + 4C, 5s window, 1000000 msgs seeded) ---
+  mr_no_viewer             prod=  160721 ops/s (p50= 0.024 ms p99= 0.039 ms max= 4.921 ms) | cons=   79970 ops/s (p50= 0.048 ms p99= 0.069 ms max= 5.596 ms)
+  mr_with_1_viewer         prod=  139395 ops/s (p50= 0.024 ms p99= 0.065 ms max= 2.976 ms) | cons=   68722 ops/s (p50= 0.053 ms p99= 0.106 ms max=11.774 ms)  tput_ratio=0.86x
+    viewer                 pages=79150    p50=  58.56 us  p99=  78.48 us  max=2965.86 us
+  sr_no_viewer             prod=  164264 ops/s (p50= 0.024 ms p99= 0.038 ms max= 2.747 ms) | cons=  162426 ops/s (p50= 0.024 ms p99= 0.039 ms max= 2.302 ms)
+  sr_with_1_viewer         prod=  148674 ops/s (p50= 0.024 ms p99= 0.061 ms max= 4.547 ms) | cons=  144290 ops/s (p50= 0.024 ms p99= 0.061 ms max=12.864 ms)  tput_ratio=0.90x
+    viewer                 pages=79277    p50=  57.36 us  p99=  77.80 us  max=4844.34 us
+--- Phase 4: Front of 10000 redelivered (nacked) msgs on 1000000 msgs (multi-reader) ---
+  nacked 10000 msgs to front in 0.01s
+  mr_redelivered    first_page (redelivered in seq order):   0.059 ms
+  mr_redelivered    cursor=start      p50=  52.65 us  p99=  63.84 us  max=  72.44 us  (pages=200)
+  mr_redelivered    cursor=middle     p50=  52.57 us  p99=  65.55 us  max=  66.08 us  (pages=200)
+  mr_redelivered    cursor=end        p50=  52.56 us  p99=  63.65 us  max=  68.81 us  (pages=200)
+  redel_no_viewer          prod=  159501 ops/s (p50= 0.024 ms p99= 0.039 ms max= 3.217 ms) | cons=   79231 ops/s (p50= 0.048 ms p99= 0.069 ms max= 3.772 ms)
+  redel_with_1_viewer      prod=  136472 ops/s (p50= 0.025 ms p99= 0.065 ms max= 4.931 ms) | cons=   67380 ops/s (p50= 0.053 ms p99= 0.109 ms max= 5.423 ms)  tput_ratio=0.85x
+    viewer                 pages=74855    p50=  59.60 us  p99= 227.46 us  max=5189.89 us
+    note: in redel_with_1_viewer, consumers drained the 10000-msg front in 152.5 ms (3.0% of 5s window), so this row is mostly the plain multi-reader case
+--- Phase 4b: Front in arbitrary shuffled order (seed=0x5eedf00d12345678, idle) on 1000000 msgs ---
+  nacked 10000 msgs in shuffled order in 0.01s
+  mr_shuf_10000     cursor=start      p50=  62.29 us  p99= 312.36 us  max= 347.43 us  (front=10000, pages=200)
+  mr_shuf_10000     cursor=middle     p50=  61.64 us  p99=  72.74 us  max=  77.54 us  (front=10000, pages=200)
+  mr_shuf_10000     cursor=end        p50=  62.12 us  p99=  79.51 us  max=  85.64 us  (front=10000, pages=200)
+  nacked 100000 msgs in shuffled order in 0.17s
+  mr_shuf_100000    cursor=start      p50= 775.08 us  p99=1181.45 us  max=1219.45 us  (front=100000, pages=200)
+  mr_shuf_100000    cursor=middle     p50= 443.83 us  p99= 814.95 us  max= 948.11 us  (front=100000, pages=200)
+  mr_shuf_100000    cursor=end        p50= 453.26 us  p99= 858.50 us  max= 936.30 us  (front=100000, pages=200)
+=== Model of naive full-pass scan (in-process model, NOT the service) ===
+NOTE: Full pass over a VecDeque of 1000000 entries keeping the 200 smallest seq > cursor in a BinaryHeap (no Mutex, wire framing, or TCP).
+  model_naive_pass  cursor=start      p50=   4.802 ms  p99=   5.801 ms  max=   5.961 ms  (pages=200)
+  model_naive_pass  cursor=middle     p50=   4.374 ms  p99=   5.150 ms  max=   5.206 ms  (pages=200)
+  model_naive_pass  cursor=end        p50=   4.044 ms  p99=   5.100 ms  max=   5.158 ms  (pages=200)
+=== Model of unindexed in_flight HashMap scan at 100000 entries (in-process model, NOT the service) ===
+NOTE: Full pass over a HashMap of 100000 InFlightEntry values keeping the 201 smallest seq > cursor in a BinaryHeap (what a page would do under the lock without in_flight_by_seq; no Mutex, wire framing, or TCP).
+  model_inflight_100000  cursor=start      p50=   0.807 ms  p99=   1.046 ms  max=   1.068 ms  (pages=200)
+  model_inflight_100000  cursor=middle     p50=   0.864 ms  p99=   1.086 ms  max=   1.144 ms  (pages=200)
+  model_inflight_100000  cursor=end        p50=   0.736 ms  p99=   0.983 ms  max=   1.057 ms  (pages=200)
+=== Model of unindexed in_flight HashMap scan at 1000000 entries (in-process model, NOT the service) ===
+NOTE: Full pass over a HashMap of 1000000 InFlightEntry values keeping the 201 smallest seq > cursor in a BinaryHeap (what a page would do under the lock without in_flight_by_seq; no Mutex, wire framing, or TCP).
+  model_inflight_1000000 cursor=start      p50=  16.597 ms  p99=  17.717 ms  max=  17.761 ms  (pages=200)
+  model_inflight_1000000 cursor=middle     p50=  20.138 ms  p99=  21.218 ms  max=  21.648 ms  (pages=200)
+  model_inflight_1000000 cursor=end        p50=  10.883 ms  p99=  12.270 ms  max=  12.549 ms  (pages=200)
+=== Model of PEEK_INDEX_BUILD_THRESHOLD crossover (in-process model, NOT the service) ===
+NOTE: Direct HashMap scan (keeping 201 smallest seq > cursor) vs BTreeMap index build + range page (limit=200) at cursor=start.
+  model_threshold   n=64      direct_p50=   1.75 us  indexed_p50=  0.58 us  build_p50=    0.67 us  breakeven=0.6 pages
+  model_threshold   n=256     direct_p50=   6.80 us  indexed_p50=  1.76 us  build_p50=    3.54 us  breakeven=0.7 pages
+  model_threshold   n=1024    direct_p50=  12.80 us  indexed_p50=  1.78 us  build_p50=   16.29 us  breakeven=1.5 pages
+  model_threshold   n=4096    direct_p50=  22.28 us  indexed_p50=  1.90 us  build_p50=   66.32 us  breakeven=3.3 pages
+  model_threshold   n=16384   direct_p50=  90.06 us  indexed_p50=  2.36 us  build_p50=  429.52 us  breakeven=4.9 pages
+  model_threshold   n=100000  direct_p50= 561.35 us  indexed_p50=  2.09 us  build_p50= 3042.00 us  breakeven=5.4 pages
+===== END REVIEW-FIX FULL RUN 3 exit=0 (after: 11.99 11.65 8.85 4/4126 786505) =====
+```
+
+### Raw output, unpeeked queue cost, second comparison (A = `main` at `31d84c74`, B = `17f2e9e3`, C = B without the `Box`)
+
+Each line is one printed row of `bench_tcp_loopback_scoreboard` or `bench_queue_max_wait`, prefixed with the round, the build and the 1-minute load when that build's turn started.
+
+```text
+round=1 bin=A load=13.55 | Queue put+get single-reader (64B, batch=256):    2884829 msgs/s
+round=1 bin=A load=13.55 | Queue put+get+ack multi-reader (64B, batch=256):    1705616 msgs/s (single-reader speedup: 1.69x)
+round=1 bin=A load=13.55 | (a) no waits          SR put+get (64B, B=256):    3035418 msgs/s | MR put+get+ack:    1555486 msgs/s
+round=1 bin=A load=13.55 | (b) unexpired waits   SR put+get (64B, B=256):    2723033 msgs/s (0.897x) | MR put+get+ack:    1262867 msgs/s (0.812x)
+round=1 bin=A load=13.55 | (c) deep 75%-expiring (128-msg interleaved batches, +10ms/get across 100 gets) put=   2697139 msgs/s | drain(put_total)=   2662501 msgs/s | drain(live)=    665625 msgs/s (live=25600, expired=76800)
+round=1 bin=B load=13.35 | Queue put+get single-reader (64B, batch=256):    2678041 msgs/s
+round=1 bin=B load=13.35 | Queue put+get+ack multi-reader (64B, batch=256):    1591506 msgs/s (single-reader speedup: 1.68x)
+round=1 bin=B load=13.35 | (a) no waits          SR put+get (64B, B=256):    2986076 msgs/s | MR put+get+ack:    1508068 msgs/s
+round=1 bin=B load=13.35 | (b) unexpired waits   SR put+get (64B, B=256):    2774698 msgs/s (0.929x) | MR put+get+ack:    1798730 msgs/s (1.193x)
+round=1 bin=B load=13.35 | (c) deep 75%-expiring (128-msg interleaved batches, +10ms/get across 100 gets) put=   2654675 msgs/s | drain(put_total)=   2431553 msgs/s | drain(live)=    607888 msgs/s (live=25600, expired=76800)
+round=1 bin=C load=13.64 | Queue put+get single-reader (64B, batch=256):    2503401 msgs/s
+round=1 bin=C load=13.64 | Queue put+get+ack multi-reader (64B, batch=256):    1829433 msgs/s (single-reader speedup: 1.37x)
+round=1 bin=C load=13.64 | (a) no waits          SR put+get (64B, B=256):    2976923 msgs/s | MR put+get+ack:    1538713 msgs/s
+round=1 bin=C load=13.64 | (b) unexpired waits   SR put+get (64B, B=256):    1760703 msgs/s (0.591x) | MR put+get+ack:    1826833 msgs/s (1.187x)
+round=1 bin=C load=13.64 | (c) deep 75%-expiring (128-msg interleaved batches, +10ms/get across 100 gets) put=   2676699 msgs/s | drain(put_total)=   2416248 msgs/s | drain(live)=    604062 msgs/s (live=25600, expired=76800)
+round=2 bin=B load=13.35 | Queue put+get single-reader (64B, batch=256):    2960066 msgs/s
+round=2 bin=B load=13.35 | Queue put+get+ack multi-reader (64B, batch=256):    1866083 msgs/s (single-reader speedup: 1.59x)
+round=2 bin=B load=13.35 | (a) no waits          SR put+get (64B, B=256):    2214833 msgs/s | MR put+get+ack:    1779042 msgs/s
+round=2 bin=B load=13.35 | (b) unexpired waits   SR put+get (64B, B=256):    2746969 msgs/s (1.240x) | MR put+get+ack:    1738283 msgs/s (0.977x)
+round=2 bin=B load=13.35 | (c) deep 75%-expiring (128-msg interleaved batches, +10ms/get across 100 gets) put=   2596825 msgs/s | drain(put_total)=   2519813 msgs/s | drain(live)=    629953 msgs/s (live=25600, expired=76800)
+round=2 bin=C load=12.84 | Queue put+get single-reader (64B, batch=256):    2751411 msgs/s
+round=2 bin=C load=12.84 | Queue put+get+ack multi-reader (64B, batch=256):    1488412 msgs/s (single-reader speedup: 1.85x)
+round=2 bin=C load=12.84 | (a) no waits          SR put+get (64B, B=256):    2220195 msgs/s | MR put+get+ack:    1433710 msgs/s
+round=2 bin=C load=12.84 | (b) unexpired waits   SR put+get (64B, B=256):    2781950 msgs/s (1.253x) | MR put+get+ack:    1808907 msgs/s (1.262x)
+round=2 bin=C load=12.84 | (c) deep 75%-expiring (128-msg interleaved batches, +10ms/get across 100 gets) put=   2624626 msgs/s | drain(put_total)=   2681090 msgs/s | drain(live)=    670272 msgs/s (live=25600, expired=76800)
+round=2 bin=A load=12.37 | Queue put+get single-reader (64B, batch=256):    2676623 msgs/s
+round=2 bin=A load=12.37 | Queue put+get+ack multi-reader (64B, batch=256):    1649218 msgs/s (single-reader speedup: 1.62x)
+round=2 bin=A load=12.37 | (a) no waits          SR put+get (64B, B=256):    2763350 msgs/s | MR put+get+ack:    1685255 msgs/s
+round=2 bin=A load=12.37 | (b) unexpired waits   SR put+get (64B, B=256):    2523589 msgs/s (0.913x) | MR put+get+ack:    1601740 msgs/s (0.950x)
+round=2 bin=A load=12.37 | (c) deep 75%-expiring (128-msg interleaved batches, +10ms/get across 100 gets) put=   2722796 msgs/s | drain(put_total)=   8984616 msgs/s | drain(live)=   2246154 msgs/s (live=25600, expired=76800)
+round=3 bin=C load=12.98 | Queue put+get single-reader (64B, batch=256):    2736446 msgs/s
+round=3 bin=C load=12.98 | Queue put+get+ack multi-reader (64B, batch=256):    1797084 msgs/s (single-reader speedup: 1.52x)
+round=3 bin=C load=12.98 | (a) no waits          SR put+get (64B, B=256):    1536787 msgs/s | MR put+get+ack:    1792581 msgs/s
+round=3 bin=C load=12.98 | (b) unexpired waits   SR put+get (64B, B=256):    2726083 msgs/s (1.774x) | MR put+get+ack:    1791266 msgs/s (0.999x)
+round=3 bin=C load=12.98 | (c) deep 75%-expiring (128-msg interleaved batches, +10ms/get across 100 gets) put=   2632469 msgs/s | drain(put_total)=   3018465 msgs/s | drain(live)=    754616 msgs/s (live=25600, expired=76800)
+round=3 bin=A load=12.58 | Queue put+get single-reader (64B, batch=256):    2998413 msgs/s
+round=3 bin=A load=12.58 | Queue put+get+ack multi-reader (64B, batch=256):    1836960 msgs/s (single-reader speedup: 1.63x)
+round=3 bin=A load=12.58 | (a) no waits          SR put+get (64B, B=256):    2980555 msgs/s | MR put+get+ack:    1861376 msgs/s
+round=3 bin=A load=12.58 | (b) unexpired waits   SR put+get (64B, B=256):    2456985 msgs/s (0.824x) | MR put+get+ack:    1715075 msgs/s (0.921x)
+round=3 bin=A load=12.58 | (c) deep 75%-expiring (128-msg interleaved batches, +10ms/get across 100 gets) put=   2582070 msgs/s | drain(put_total)=   2508760 msgs/s | drain(live)=    627190 msgs/s (live=25600, expired=76800)
+round=3 bin=B load=12.22 | Queue put+get single-reader (64B, batch=256):    2663898 msgs/s
+round=3 bin=B load=12.22 | Queue put+get+ack multi-reader (64B, batch=256):    1791457 msgs/s (single-reader speedup: 1.49x)
+round=3 bin=B load=12.22 | (a) no waits          SR put+get (64B, B=256):    2481180 msgs/s | MR put+get+ack:    1477414 msgs/s
+round=3 bin=B load=12.22 | (b) unexpired waits   SR put+get (64B, B=256):    2403871 msgs/s (0.969x) | MR put+get+ack:    1294906 msgs/s (0.876x)
+round=3 bin=B load=12.22 | (c) deep 75%-expiring (128-msg interleaved batches, +10ms/get across 100 gets) put=   2079237 msgs/s | drain(put_total)=   7269276 msgs/s | drain(live)=   1817319 msgs/s (live=25600, expired=76800)
+round=4 bin=A load=11.40 | Queue put+get single-reader (64B, batch=256):     464346 msgs/s
+round=4 bin=A load=11.40 | Queue put+get+ack multi-reader (64B, batch=256):     991540 msgs/s (single-reader speedup: 0.47x)
+round=4 bin=A load=11.40 | thread 'bench_tcp_loopback_scoreboard' (807225) panicked at crates/rvisor-infra-data/tests/bench.rs:227:9:
+round=4 bin=A load=11.40 | (a) no waits          SR put+get (64B, B=256):    3030561 msgs/s | MR put+get+ack:    1871557 msgs/s
+round=4 bin=A load=11.40 | (b) unexpired waits   SR put+get (64B, B=256):    2722639 msgs/s (0.898x) | MR put+get+ack:    1769254 msgs/s (0.945x)
+round=4 bin=A load=11.40 | (c) deep 75%-expiring (128-msg interleaved batches, +10ms/get across 100 gets) put=   2605027 msgs/s | drain(put_total)=   2501433 msgs/s | drain(live)=    625358 msgs/s (live=25600, expired=76800)
+round=4 bin=C load=11.40 | Queue put+get single-reader (64B, batch=256):    2688365 msgs/s
+round=4 bin=C load=11.40 | Queue put+get+ack multi-reader (64B, batch=256):    1659811 msgs/s (single-reader speedup: 1.62x)
+round=4 bin=C load=11.40 | (a) no waits          SR put+get (64B, B=256):    2925096 msgs/s | MR put+get+ack:    1891188 msgs/s
+round=4 bin=C load=11.40 | (b) unexpired waits   SR put+get (64B, B=256):    2757591 msgs/s (0.943x) | MR put+get+ack:    1815487 msgs/s (0.960x)
+round=4 bin=C load=11.40 | (c) deep 75%-expiring (128-msg interleaved batches, +10ms/get across 100 gets) put=   2639353 msgs/s | drain(put_total)=   3376508 msgs/s | drain(live)=    844127 msgs/s (live=25600, expired=76800)
+round=4 bin=B load=12.17 | Queue put+get single-reader (64B, batch=256):    2932673 msgs/s
+round=4 bin=B load=12.17 | Queue put+get+ack multi-reader (64B, batch=256):    1837085 msgs/s (single-reader speedup: 1.60x)
+round=4 bin=B load=12.17 | (a) no waits          SR put+get (64B, B=256):    2557969 msgs/s | MR put+get+ack:    1691590 msgs/s
+round=4 bin=B load=12.17 | (b) unexpired waits   SR put+get (64B, B=256):    2595295 msgs/s (1.015x) | MR put+get+ack:    1580002 msgs/s (0.934x)
+round=4 bin=B load=12.17 | (c) deep 75%-expiring (128-msg interleaved batches, +10ms/get across 100 gets) put=   2485354 msgs/s | drain(put_total)=   3937616 msgs/s | drain(live)=    984404 msgs/s (live=25600, expired=76800)
+round=5 bin=B load=12.23 | Queue put+get single-reader (64B, batch=256):    2788772 msgs/s
+round=5 bin=B load=12.23 | Queue put+get+ack multi-reader (64B, batch=256):    1470650 msgs/s (single-reader speedup: 1.90x)
+round=5 bin=B load=12.23 | (a) no waits          SR put+get (64B, B=256):    2655154 msgs/s | MR put+get+ack:    1570909 msgs/s
+round=5 bin=B load=12.23 | (b) unexpired waits   SR put+get (64B, B=256):    2417789 msgs/s (0.911x) | MR put+get+ack:     998373 msgs/s (0.636x)
+round=5 bin=B load=12.23 | (c) deep 75%-expiring (128-msg interleaved batches, +10ms/get across 100 gets) put=   2600856 msgs/s | drain(put_total)=   2803712 msgs/s | drain(live)=    700928 msgs/s (live=25600, expired=76800)
+round=5 bin=A load=12.46 | Queue put+get single-reader (64B, batch=256):    2593564 msgs/s
+round=5 bin=A load=12.46 | Queue put+get+ack multi-reader (64B, batch=256):    1885848 msgs/s (single-reader speedup: 1.38x)
+round=5 bin=A load=12.46 | (a) no waits          SR put+get (64B, B=256):    2946828 msgs/s | MR put+get+ack:    1874875 msgs/s
+round=5 bin=A load=12.46 | (b) unexpired waits   SR put+get (64B, B=256):    2742474 msgs/s (0.931x) | MR put+get+ack:    1701765 msgs/s (0.908x)
+round=5 bin=A load=12.46 | (c) deep 75%-expiring (128-msg interleaved batches, +10ms/get across 100 gets) put=   2630598 msgs/s | drain(put_total)=   2546274 msgs/s | drain(live)=    636568 msgs/s (live=25600, expired=76800)
+round=5 bin=C load=11.78 | Queue put+get single-reader (64B, batch=256):    2959033 msgs/s
+round=5 bin=C load=11.78 | Queue put+get+ack multi-reader (64B, batch=256):    1662353 msgs/s (single-reader speedup: 1.78x)
+round=5 bin=C load=11.78 | (a) no waits          SR put+get (64B, B=256):    2666778 msgs/s | MR put+get+ack:    1610759 msgs/s
+round=5 bin=C load=11.78 | (b) unexpired waits   SR put+get (64B, B=256):    2288866 msgs/s (0.858x) | MR put+get+ack:    1578636 msgs/s (0.980x)
+round=5 bin=C load=11.78 | (c) deep 75%-expiring (128-msg interleaved batches, +10ms/get across 100 gets) put=   2460178 msgs/s | drain(put_total)=   7687721 msgs/s | drain(live)=   1921930 msgs/s (live=25600, expired=76800)
+round=6 bin=C load=12.28 | Queue put+get single-reader (64B, batch=256):    2938173 msgs/s
+round=6 bin=C load=12.28 | Queue put+get+ack multi-reader (64B, batch=256):    1824739 msgs/s (single-reader speedup: 1.61x)
+round=6 bin=C load=12.28 | (a) no waits          SR put+get (64B, B=256):    3021223 msgs/s | MR put+get+ack:    1883131 msgs/s
+round=6 bin=C load=12.28 | (b) unexpired waits   SR put+get (64B, B=256):    2419833 msgs/s (0.801x) | MR put+get+ack:    1737584 msgs/s (0.923x)
+round=6 bin=C load=12.28 | (c) deep 75%-expiring (128-msg interleaved batches, +10ms/get across 100 gets) put=   2635355 msgs/s | drain(put_total)=   2431453 msgs/s | drain(live)=    607863 msgs/s (live=25600, expired=76800)
+round=6 bin=B load=12.28 | Queue put+get single-reader (64B, batch=256):    2662034 msgs/s
+round=6 bin=B load=12.28 | Queue put+get+ack multi-reader (64B, batch=256):    1635932 msgs/s (single-reader speedup: 1.63x)
+round=6 bin=B load=12.28 | (a) no waits          SR put+get (64B, B=256):    2713544 msgs/s | MR put+get+ack:    1713376 msgs/s
+round=6 bin=B load=12.28 | (b) unexpired waits   SR put+get (64B, B=256):    2622953 msgs/s (0.967x) | MR put+get+ack:    1008885 msgs/s (0.589x)
+round=6 bin=B load=12.28 | (c) deep 75%-expiring (128-msg interleaved batches, +10ms/get across 100 gets) put=   1682313 msgs/s | drain(put_total)=   7435246 msgs/s | drain(live)=   1858812 msgs/s (live=25600, expired=76800)
+round=6 bin=A load=11.85 | Queue put+get single-reader (64B, batch=256):    2746328 msgs/s
+round=6 bin=A load=11.85 | Queue put+get+ack multi-reader (64B, batch=256):    1824536 msgs/s (single-reader speedup: 1.51x)
+round=6 bin=A load=11.85 | (a) no waits          SR put+get (64B, B=256):    2254140 msgs/s | MR put+get+ack:    1591599 msgs/s
+round=6 bin=A load=11.85 | (b) unexpired waits   SR put+get (64B, B=256):    2703452 msgs/s (1.199x) | MR put+get+ack:    1770710 msgs/s (1.113x)
+round=6 bin=A load=11.85 | (c) deep 75%-expiring (128-msg interleaved batches, +10ms/get across 100 gets) put=   2629291 msgs/s | drain(put_total)=   2441124 msgs/s | drain(live)=    610281 msgs/s (live=25600, expired=76800)
+```
