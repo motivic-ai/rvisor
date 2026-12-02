@@ -221,6 +221,24 @@ impl<B: BlockBackend> Block<B> {
             scratch: vec![0u8; SCRATCH_SIZE].into_boxed_slice(),
         })
     }
+
+    #[cfg(target_arch = "x86_64")]
+    #[inline]
+    pub(crate) fn capacity_sectors(&self) -> u64 {
+        self.disk_bytes / SECTOR_SIZE
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[inline]
+    pub(crate) fn is_read_only(&self) -> bool {
+        self.read_only
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[inline]
+    pub(crate) fn queue_size(&self) -> u16 {
+        self.queue_max_sizes[0]
+    }
 }
 
 impl<B: BlockBackend> VirtioDevice for Block<B> {

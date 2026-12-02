@@ -21006,3 +21006,294 @@ KvmPlatform                          | map p50=   0.12 us (mean    0.12) | prote
 - **Async-exit path cost was not measured:** `handle_async_exit` now pays one `KVM_GET_SREGS` ioctl on every async exit, plus two MSR ioctls (`KVM_GET_MSRS` and `KVM_SET_MSRS` for `MSR_KERNEL_GS_BASE`) when an async exit lands inside the `swapgs`-active window of the `LSTAR` stub. Neither cost was measured.
 - Page-fault round trips are unchanged across `main` (88.23 µs) and Mechanism B (88.29 µs) because `#PF` already called `KVM_GET_SREGS` for `cr2`, which now also refreshes all segment state in a single ioctl.
 - **Interim by the repository's benchmark rule:** the Mechanism A variant is not committed (it is the baseline with `KVM_SYNC_X86_SREGS` added to `kvm_valid_regs`, as described under Commits), and the three variants were three binaries built from three trees, so one command from a checkout does not repeat the comparison. The choice of Mechanism B is an interim one until a comparison that can be repeated that way is recorded.
+
+## x86-64 `GuestRam::read` / `GuestRam::write`: byte-wise against word-wise relaxed atomic copy (`guest_ram_copy`, issue #1737)
+
+`GuestRam::read` and `GuestRam::write` copied one byte at a time through relaxed `AtomicU8` accesses. They now copy bytes up to the first 8-byte boundary, whole words through relaxed `AtomicU64` accesses, then the remaining bytes. The benchmark runs the old loops, kept as `GuestRam::read_bytewise` / `GuestRam::write_bytewise`, against the new ones on the same mapping in one invocation, alternating which goes first in each repetition.
+
+### Environment
+
+- **Commit:** the commit that added this section; it was measured on that tree with `main` at `79380b69` as its parent.
+- **Machine:** `Intel(R) Xeon(R) 6975P-C`, 96 vCPUs, 743 GiB RAM, a shared cloud VM (nested KVM is not involved in this benchmark), Linux `7.0.0-1017-aws` `x86_64`. 1-minute load average 7.38 to 7.78 across the three invocations. Nothing was pinned.
+- **Toolchain and profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `bench` profile.
+
+### Command
+
+```bash
+cargo bench -p rvisor-kernel-platform --bench guest_ram_copy
+```
+
+Run three times back to back.
+
+### Decision
+
+The word-wise copy stays in `GuestRam::read` and `GuestRam::write`. In all 24 cells (two operations, two offsets, six sizes) and in all three invocations, the slowest word-wise repetition is faster than the fastest byte-wise one. Ratios of the medians across the three invocations: 1.50x to 3.27x at 64 B (the low end is `write`, which also pays `mark_written`'s `SeqCst` `fetch_or` on every call), 4.82x to 6.29x at 512 B, 4.79x to 6.87x at 4 KiB, 4.17x to 6.32x at 64 KiB, 2.89x to 4.62x at 1 MiB and 2.29x to 2.73x at 16 MiB. The 1 MiB cells move the most between invocations (`write` at offset 0: 21.3, 27.6 and 25.8 GB/s median, with single repetitions as low as 7.4 GB/s), so the size of the gain there is not settled to better than that range; its sign is.
+
+### Not measured
+
+- arm64: the benchmark builds there and was not run.
+- Bare metal.
+- What this is worth to a Vivid boot or to virtio-block throughput. This benchmark times the copy alone. The 1.82 ms per boot on #1737 came from a different, uncommitted change to the kernel loader only and is not reproduced here.
+
+### Raw output
+
+#### Run 1
+
+```text
+=== GuestRam::read / GuestRam::write: bytewise vs word copy ===
+reps=15, warmup=2, bytes_per_rep=33554432
+sizes: 64 B (iters=524288), 512 B (iters=65536), 4 KiB (iters=8192), 64 KiB (iters=512), 1 MiB (iters=32), 16 MiB (iters=2)
+offsets: 0, 3
+load average at start: 7.38 7.25 8.91
+op    | off | size   |  iters | variant  |     median B/s |        min B/s |        max B/s |  med GB/s | vs byte
+read  |   0 | 64 B   | 524288 | bytewise |     6253470078 |     6193008454 |     6271146109 |     6.253 |       -
+read  |   0 | 64 B   | 524288 | word     |    20249449927 |    18333180531 |    20714159514 |    20.249 |   3.24x
+read  |   0 | 512 B  |  65536 | bytewise |     7034488339 |     6922873081 |     7137420050 |     7.034 |       -
+read  |   0 | 512 B  |  65536 | word     |    44010429947 |    43702104327 |    44702765210 |    44.010 |   6.26x
+read  |   0 | 4 KiB  |   8192 | bytewise |     7623077585 |     7524214905 |     7640985341 |     7.623 |       -
+read  |   0 | 4 KiB  |   8192 | word     |    52276626009 |    50298425890 |    52869600292 |    52.277 |   6.86x
+read  |   0 | 64 KiB |    512 | bytewise |     6517491569 |     6450877338 |     6586980036 |     6.517 |       -
+read  |   0 | 64 KiB |    512 | word     |    39499874041 |    38562639060 |    39785520932 |    39.500 |   6.06x
+read  |   0 | 1 MiB  |     32 | bytewise |     6247947248 |     6193892134 |     6314604551 |     6.248 |       -
+read  |   0 | 1 MiB  |     32 | word     |    24641122106 |    24340857570 |    25179956250 |    24.641 |   3.94x
+read  |   0 | 16 MiB |      2 | bytewise |     5563716954 |     5470508723 |     5635527450 |     5.564 |       -
+read  |   0 | 16 MiB |      2 | word     |    14250889554 |    14167367342 |    14354094184 |    14.251 |   2.56x
+read  |   3 | 64 B   | 524288 | bytewise |     6243555055 |     6143387311 |     6268115497 |     6.244 |       -
+read  |   3 | 64 B   | 524288 | word     |    12846289846 |    12402065087 |    13301817014 |    12.846 |   2.06x
+read  |   3 | 512 B  |  65536 | bytewise |     7004297837 |     6785465451 |     7067239216 |     7.004 |       -
+read  |   3 | 512 B  |  65536 | word     |    35285689047 |    34755801018 |    36030250675 |    35.286 |   5.04x
+read  |   3 | 4 KiB  |   8192 | bytewise |     7536216677 |     7454352178 |     7619767722 |     7.536 |       -
+read  |   3 | 4 KiB  |   8192 | word     |    36121088161 |    35435227574 |    36900495094 |    36.121 |   4.79x
+read  |   3 | 64 KiB |    512 | bytewise |     6524497175 |     6415612947 |     6571996456 |     6.524 |       -
+read  |   3 | 64 KiB |    512 | word     |    27272575947 |    26389311656 |    27813456453 |    27.273 |   4.18x
+read  |   3 | 1 MiB  |     32 | bytewise |     6073962218 |     5961877806 |     6151438871 |     6.074 |       -
+read  |   3 | 1 MiB  |     32 | word     |    17537281793 |    17367188062 |    17747986491 |    17.537 |   2.89x
+read  |   3 | 16 MiB |      2 | bytewise |     5154052324 |     5110090311 |     5196733816 |     5.154 |       -
+read  |   3 | 16 MiB |      2 | word     |    11797282307 |    11757568877 |    11891439649 |    11.797 |   2.29x
+write |   0 | 64 B   | 524288 | bytewise |     4338819782 |     3911283068 |     4343700699 |     4.339 |       -
+write |   0 | 64 B   | 524288 | word     |     7272582885 |     7140928845 |     7287270115 |     7.273 |   1.68x
+write |   0 | 512 B  |  65536 | bytewise |     6472326790 |     6457780164 |     6489153329 |     6.472 |       -
+write |   0 | 512 B  |  65536 | word     |    33573770492 |    32973277976 |    33598782393 |    33.574 |   5.19x
+write |   0 | 4 KiB  |   8192 | bytewise |     7437897767 |     7402572402 |     7559008686 |     7.438 |       -
+write |   0 | 4 KiB  |   8192 | word     |    51053855845 |    49333507803 |    52203265579 |    51.054 |   6.86x
+write |   0 | 64 KiB |    512 | bytewise |     6154578934 |     6093084219 |     6191931917 |     6.155 |       -
+write |   0 | 64 KiB |    512 | word     |    38885700412 |    37994766360 |    39263777952 |    38.886 |   6.32x
+write |   0 | 1 MiB  |     32 | bytewise |     5915113207 |     5862935851 |     6022982316 |     5.915 |       -
+write |   0 | 1 MiB  |     32 | word     |    21325008675 |     7423996941 |    25055411067 |    21.325 |   3.61x
+write |   0 | 16 MiB |      2 | bytewise |     5477578848 |     5439174716 |     5498752415 |     5.478 |       -
+write |   0 | 16 MiB |      2 | word     |    14566527026 |    14432907673 |    14645127134 |    14.567 |   2.66x
+write |   3 | 64 B   | 524288 | bytewise |     4341197647 |     4334978384 |     4347608839 |     4.341 |       -
+write |   3 | 64 B   | 524288 | word     |     6509481733 |     6485537326 |     6516017090 |     6.509 |   1.50x
+write |   3 | 512 B  |  65536 | bytewise |     6473023500 |     6180469827 |     6513741500 |     6.473 |       -
+write |   3 | 512 B  |  65536 | word     |    31529512142 |    29901513592 |    31954167302 |    31.530 |   4.87x
+write |   3 | 4 KiB  |   8192 | bytewise |     7535360313 |     7503009081 |     7557473016 |     7.535 |       -
+write |   3 | 4 KiB  |   8192 | word     |    50850141467 |    34539534051 |    51635946183 |    50.850 |   6.75x
+write |   3 | 64 KiB |    512 | bytewise |     6187121792 |     6165959834 |     6200621163 |     6.187 |       -
+write |   3 | 64 KiB |    512 | word     |    36732651178 |    36496447097 |    37054119476 |    36.733 |   5.94x
+write |   3 | 1 MiB  |     32 | bytewise |     5823639744 |     5536751750 |     5853025946 |     5.824 |       -
+write |   3 | 1 MiB  |     32 | word     |    19356721779 |    17509881992 |    19644485868 |    19.357 |   3.32x
+write |   3 | 16 MiB |      2 | bytewise |     5088081481 |     5041046729 |     5116939331 |     5.088 |       -
+write |   3 | 16 MiB |      2 | word     |    11858688549 |    11726258947 |    11904551941 |    11.859 |   2.33x
+load average at end: 7.67 7.32 8.92
+```
+
+#### Run 2
+
+```text
+=== GuestRam::read / GuestRam::write: bytewise vs word copy ===
+reps=15, warmup=2, bytes_per_rep=33554432
+sizes: 64 B (iters=524288), 512 B (iters=65536), 4 KiB (iters=8192), 64 KiB (iters=512), 1 MiB (iters=32), 16 MiB (iters=2)
+offsets: 0, 3
+load average at start: 7.67 7.32 8.92
+op    | off | size   |  iters | variant  |     median B/s |        min B/s |        max B/s |  med GB/s | vs byte
+read  |   0 | 64 B   | 524288 | bytewise |     6241543547 |     5978471082 |     6271655990 |     6.242 |       -
+read  |   0 | 64 B   | 524288 | word     |    20439057016 |    18688997672 |    20679333936 |    20.439 |   3.27x
+read  |   0 | 512 B  |  65536 | bytewise |     7028648801 |     6931180097 |     7319107130 |     7.029 |       -
+read  |   0 | 512 B  |  65536 | word     |    43996234262 |    42993698507 |    45102892253 |    43.996 |   6.26x
+read  |   0 | 4 KiB  |   8192 | bytewise |     7536521359 |     7503643315 |     7604831274 |     7.537 |       -
+read  |   0 | 4 KiB  |   8192 | word     |    51800316473 |    50360025875 |    52829561754 |    51.800 |   6.87x
+read  |   0 | 64 KiB |    512 | bytewise |     6570027636 |     6445889439 |     6581285101 |     6.570 |       -
+read  |   0 | 64 KiB |    512 | word     |    39593932014 |    38615272366 |    39807893853 |    39.594 |   6.03x
+read  |   0 | 1 MiB  |     32 | bytewise |     6327772669 |     5958580990 |     6371765735 |     6.328 |       -
+read  |   0 | 1 MiB  |     32 | word     |    26291302059 |    25671841671 |    26463216256 |    26.291 |   4.15x
+read  |   0 | 16 MiB |      2 | bytewise |     5829448185 |     5785479313 |     5882195622 |     5.829 |       -
+read  |   0 | 16 MiB |      2 | word     |    14543867048 |    14316887514 |    14656129624 |    14.544 |   2.49x
+read  |   3 | 64 B   | 524288 | bytewise |     6256289397 |     6092307603 |     6267671753 |     6.256 |       -
+read  |   3 | 64 B   | 524288 | word     |    12979880554 |    12267997115 |    13350353748 |    12.980 |   2.07x
+read  |   3 | 512 B  |  65536 | bytewise |     7024597918 |     6970468023 |     7110515880 |     7.025 |       -
+read  |   3 | 512 B  |  65536 | word     |    35984308410 |    35099585974 |    36310587115 |    35.984 |   5.12x
+read  |   3 | 4 KiB  |   8192 | bytewise |     7622395297 |     7531066202 |     7637729452 |     7.622 |       -
+read  |   3 | 4 KiB  |   8192 | word     |    36548682842 |    35525944278 |    36879081167 |    36.549 |   4.79x
+read  |   3 | 64 KiB |    512 | bytewise |     6577576035 |     6437149205 |     6586574036 |     6.578 |       -
+read  |   3 | 64 KiB |    512 | word     |    27415476300 |    26601788546 |    28063945562 |    27.415 |   4.17x
+read  |   3 | 1 MiB  |     32 | bytewise |     6279208404 |     6116021367 |     6352700800 |     6.279 |       -
+read  |   3 | 1 MiB  |     32 | word     |    21929238368 |    21632752109 |    22297288928 |    21.929 |   3.49x
+read  |   3 | 16 MiB |      2 | bytewise |     5713703448 |     5619800926 |     5767060769 |     5.714 |       -
+read  |   3 | 16 MiB |      2 | word     |    14447934455 |    14337013322 |    14562468427 |    14.448 |   2.53x
+write |   0 | 64 B   | 524288 | bytewise |     4299197431 |     4268896564 |     4340805086 |     4.299 |       -
+write |   0 | 64 B   | 524288 | word     |     7212789822 |     7073017840 |     7277611472 |     7.213 |   1.68x
+write |   0 | 512 B  |  65536 | bytewise |     6412245063 |     6339156968 |     6467119954 |     6.412 |       -
+write |   0 | 512 B  |  65536 | word     |    33396632910 |    32266700259 |    33607834850 |    33.397 |   5.21x
+write |   0 | 4 KiB  |   8192 | bytewise |     7500459804 |     7407483153 |     7563077313 |     7.500 |       -
+write |   0 | 4 KiB  |   8192 | word     |    51270879237 |    50753229703 |    52082290014 |    51.271 |   6.84x
+write |   0 | 64 KiB |    512 | bytewise |     6187195948 |     6083273823 |     6203879325 |     6.187 |       -
+write |   0 | 64 KiB |    512 | word     |    38638038760 |    37493876064 |    38994427613 |    38.638 |   6.24x
+write |   0 | 1 MiB  |     32 | bytewise |     5985710402 |     5913092024 |     6048857133 |     5.986 |       -
+write |   0 | 1 MiB  |     32 | word     |    27624205652 |    15689927555 |    28112074866 |    27.624 |   4.62x
+write |   0 | 16 MiB |      2 | bytewise |     5594406266 |     5563766771 |     5625638795 |     5.594 |       -
+write |   0 | 16 MiB |      2 | word     |    14729738201 |    14623279976 |    14808879034 |    14.730 |   2.63x
+write |   3 | 64 B   | 524288 | bytewise |     4283632188 |     4190616781 |     4332249876 |     4.284 |       -
+write |   3 | 64 B   | 524288 | word     |     6440560614 |     6339123435 |     6494454797 |     6.441 |   1.50x
+write |   3 | 512 B  |  65536 | bytewise |     6437138091 |     6325293951 |     6471259542 |     6.437 |       -
+write |   3 | 512 B  |  65536 | word     |    31046237517 |    29467988204 |    31969541957 |    31.046 |   4.82x
+write |   3 | 4 KiB  |   8192 | bytewise |     7481712250 |     7387589608 |     7546637231 |     7.482 |       -
+write |   3 | 4 KiB  |   8192 | word     |    50112131807 |    48186159259 |    51754295965 |    50.112 |   6.70x
+write |   3 | 64 KiB |    512 | bytewise |     6177641071 |     6072807965 |     6194733750 |     6.178 |       -
+write |   3 | 64 KiB |    512 | word     |    36790567070 |    36075728596 |    37036205698 |    36.791 |   5.96x
+write |   3 | 1 MiB  |     32 | bytewise |     5997602348 |     5914027913 |     6029623374 |     5.998 |       -
+write |   3 | 1 MiB  |     32 | word     |    27254721226 |    26556417613 |    27687116671 |    27.255 |   4.54x
+write |   3 | 16 MiB |      2 | bytewise |     5566180275 |     5500096300 |     5609419638 |     5.566 |       -
+write |   3 | 16 MiB |      2 | word     |    14667635929 |    14508412254 |    14762340985 |    14.668 |   2.64x
+load average at end: 7.78 7.35 8.92
+```
+
+#### Run 3
+
+```text
+=== GuestRam::read / GuestRam::write: bytewise vs word copy ===
+reps=15, warmup=2, bytes_per_rep=33554432
+sizes: 64 B (iters=524288), 512 B (iters=65536), 4 KiB (iters=8192), 64 KiB (iters=512), 1 MiB (iters=32), 16 MiB (iters=2)
+offsets: 0, 3
+load average at start: 7.78 7.35 8.92
+op    | off | size   |  iters | variant  |     median B/s |        min B/s |        max B/s |  med GB/s | vs byte
+read  |   0 | 64 B   | 524288 | bytewise |     6249713771 |     6240179664 |     6265210641 |     6.250 |       -
+read  |   0 | 64 B   | 524288 | word     |    20444212645 |    19154554842 |    20711870810 |    20.444 |   3.27x
+read  |   0 | 512 B  |  65536 | bytewise |     7004698478 |     6963592382 |     7134571502 |     7.005 |       -
+read  |   0 | 512 B  |  65536 | word     |    44057294491 |    42747821168 |    44643645740 |    44.057 |   6.29x
+read  |   0 | 4 KiB  |   8192 | bytewise |     7614804856 |     7528100899 |     7624148020 |     7.615 |       -
+read  |   0 | 4 KiB  |   8192 | word     |    51876557830 |    51021483974 |    52858606544 |    51.877 |   6.81x
+read  |   0 | 64 KiB |    512 | bytewise |     6500584685 |     6449359704 |     6516908026 |     6.501 |       -
+read  |   0 | 64 KiB |    512 | word     |    39350390344 |    38763377086 |    39567132605 |    39.350 |   6.05x
+read  |   0 | 1 MiB  |     32 | bytewise |     6254594936 |     6204974937 |     6295310304 |     6.255 |       -
+read  |   0 | 1 MiB  |     32 | word     |    24674662505 |    24154858625 |    25010067552 |    24.675 |   3.95x
+read  |   0 | 16 MiB |      2 | bytewise |     5348548089 |     5311275956 |     5413234489 |     5.349 |       -
+read  |   0 | 16 MiB |      2 | word     |    13909714455 |    13737960197 |    14028728546 |    13.910 |   2.60x
+read  |   3 | 64 B   | 524288 | bytewise |     6234688383 |     6197099734 |     6245730616 |     6.235 |       -
+read  |   3 | 64 B   | 524288 | word     |    12858286675 |    12582886834 |    13381595896 |    12.858 |   2.06x
+read  |   3 | 512 B  |  65536 | bytewise |     7012627122 |     6884529377 |     7041924452 |     7.013 |       -
+read  |   3 | 512 B  |  65536 | word     |    35827202228 |    35261586446 |    36034623034 |    35.827 |   5.11x
+read  |   3 | 4 KiB  |   8192 | bytewise |     7598634917 |     7515729318 |     7619807520 |     7.599 |       -
+read  |   3 | 4 KiB  |   8192 | word     |    36430630259 |    35607375218 |    36597834741 |    36.431 |   4.79x
+read  |   3 | 64 KiB |    512 | bytewise |     6528901116 |     6470223836 |     6550374708 |     6.529 |       -
+read  |   3 | 64 KiB |    512 | word     |    27301978583 |    26391013611 |    27798156534 |    27.302 |   4.18x
+read  |   3 | 1 MiB  |     32 | bytewise |     6255742358 |     6179923445 |     6290325314 |     6.256 |       -
+read  |   3 | 1 MiB  |     32 | word     |    21539309665 |    21079791077 |    21919540110 |    21.539 |   3.44x
+read  |   3 | 16 MiB |      2 | bytewise |     5201916533 |     5145718385 |     5260668457 |     5.202 |       -
+read  |   3 | 16 MiB |      2 | word     |    13556743741 |    13397576776 |    13644533453 |    13.557 |   2.61x
+write |   0 | 64 B   | 524288 | bytewise |     4284029791 |     4221895140 |     4334635102 |     4.284 |       -
+write |   0 | 64 B   | 524288 | word     |     7225956947 |     7040488266 |     7274266719 |     7.226 |   1.69x
+write |   0 | 512 B  |  65536 | bytewise |     6482366139 |     6356671075 |     6536444387 |     6.482 |       -
+write |   0 | 512 B  |  65536 | word     |    33390684085 |    32447988055 |    33600027237 |    33.391 |   5.15x
+write |   0 | 4 KiB  |   8192 | bytewise |     7529200576 |     7452009623 |     7546078862 |     7.529 |       -
+write |   0 | 4 KiB  |   8192 | word     |    51013184140 |    49626309266 |    51905687988 |    51.013 |   6.78x
+write |   0 | 64 KiB |    512 | bytewise |     6164962906 |     6071455299 |     6194588509 |     6.165 |       -
+write |   0 | 64 KiB |    512 | word     |    38536022115 |    37377225071 |    39344530484 |    38.536 |   6.25x
+write |   0 | 1 MiB  |     32 | bytewise |     5975444257 |     5024200872 |     6005638290 |     5.975 |       -
+write |   0 | 1 MiB  |     32 | word     |    25819602146 |    25287418552 |    26256923909 |    25.820 |   4.32x
+write |   0 | 16 MiB |      2 | bytewise |     5322652422 |     5292872838 |     5355935428 |     5.323 |       -
+write |   0 | 16 MiB |      2 | word     |    14504975349 |    14257459533 |    14539921872 |    14.505 |   2.73x
+write |   3 | 64 B   | 524288 | bytewise |     4322592048 |     4298529367 |     4332059149 |     4.323 |       -
+write |   3 | 64 B   | 524288 | word     |     6491527306 |     6394024140 |     6500831532 |     6.492 |   1.50x
+write |   3 | 512 B  |  65536 | bytewise |     6472421674 |     6401632496 |     6517454857 |     6.472 |       -
+write |   3 | 512 B  |  65536 | word     |    31772021589 |    28935164473 |    31942547184 |    31.772 |   4.91x
+write |   3 | 4 KiB  |   8192 | bytewise |     7514931462 |     7460144523 |     7541119970 |     7.515 |       -
+write |   3 | 4 KiB  |   8192 | word     |    50502219246 |    48632712811 |    51388031769 |    50.502 |   6.72x
+write |   3 | 64 KiB |    512 | bytewise |     6171877796 |     6119431141 |     6187198230 |     6.172 |       -
+write |   3 | 64 KiB |    512 | word     |    36655966650 |    35754971735 |    37010673770 |    36.656 |   5.94x
+write |   3 | 1 MiB  |     32 | bytewise |     5956823968 |     5909926996 |     6015526434 |     5.957 |       -
+write |   3 | 1 MiB  |     32 | word     |    25542959410 |    24767202074 |    25937236314 |    25.543 |   4.29x
+write |   3 | 16 MiB |      2 | bytewise |     5284046853 |     5216354025 |     5342908429 |     5.284 |       -
+write |   3 | 16 MiB |      2 | word     |    14417131563 |    14129907231 |    14521283746 |    14.417 |   2.73x
+load average at end: 7.78 7.35 8.92
+```
+
+## x86-64 vCPU reuse: `reset_vcpu` against `destroy_vcpu` + `new_vcpu` (`vcpu_reuse`, issue #1693)
+
+`Platform::reset_vcpu` lets the kernel hand a vCPU to another guest task instead of destroying it and creating a new one. This benchmark is the cost side of that: per backend, in one invocation and alternating, `destroy_vcpu` + `new_vcpu` + one `run` to the guest's first syscall against `reset_vcpu` + the same `run`, each repetition in the other of two address spaces.
+
+### Environment
+
+- **Commit:** the commit that added this section.
+- **Machine:** `Intel(R) Xeon(R) 6975P-C`, 96 vCPUs, 743 GiB RAM, a shared cloud VM with nested virtualisation (the KVM numbers are nested), Linux `7.0.0-1017-aws` `x86_64`. 1-minute load average 6.50 during the three invocations. Nothing was pinned.
+- **Toolchain and profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `bench` profile.
+
+### Command
+
+```bash
+cargo bench -p rvisor-kernel-platform --bench vcpu_reuse
+```
+
+Run three times back to back; 300 repetitions per arm after 20 warm-up repetitions.
+
+### Decision
+
+- **`KvmPlatform`: `reset_vcpu` is implemented and is the cheaper path.** Median 64.75 to 64.91 us against 695.72 to 705.78 us, 10.7x to 10.9x, and in every invocation the slowest reset repetition (77.75 to 100.05 us) is faster than the fastest destroy-and-create repetition (300.91 to 660.22 us). The reset is two ioctls and a clear of the vCPU's scratch area; the next `run` reloads everything else.
+- **`SeccompTrapPlatform`: nothing is decided on cost.** The medians are 1.64 to 2.12 us for the reset and 1.73 to 2.06 us for destroy and create, the sign of the difference changes between invocations (+0.09, -0.06, +0.11 us), and the ranges overlap throughout. A systrap vCPU owns no kernel object, so there is little for either path to do. `reset_vcpu` is implemented there because the contract's caller should not need a second path per backend, not because it is faster.
+- **Ptrace: left at the default `Unsupported`.** Releasing the tracee thread a vCPU is bound to costs what `destroy_vcpu` costs, so a reset would keep nothing. The destroy-and-create figure (median 371 to 431 us) is printed for reference only.
+
+### Not measured
+
+Bare metal, where the KVM ioctls cost less and the ratio will differ; AMD; arm64 (this benchmark is x86-64 only); the effect on process creation in a guest workload, which is the kernel's measurement to make once it calls `reset_vcpu`.
+
+### Raw output
+
+#### Run 1
+
+```text
+=== x86-64 vCPU Reuse Cost (loadavg: 6.50 11.92 13.22 7/6618 2673803) ===
+[KvmPlatform] (warmup=20, n=300, alternating spaces)
+  destroy_vcpu+new_vcpu+run    | median=  705.78 us | min..max= 660.22.. 1617.75 us
+  reset_vcpu+run               | median=   64.75 us | min..max=  62.49..  100.05 us
+  savings                      | +641.02 us/iter (10.90x faster median)
+[SeccompTrapPlatform] (warmup=20, n=300, alternating spaces)
+  destroy_vcpu+new_vcpu+run    | median=    1.73 us | min..max=   1.45..   18.35 us
+  reset_vcpu+run               | median=    1.64 us | min..max=   1.35..    2.01 us
+  savings                      | +0.09 us/iter (1.06x faster median)
+[PtracePlatform] (warmup=20, n=300, alternating spaces)
+  destroy_vcpu+new_vcpu+run    | median=  431.25 us | min..max= 131.66.. 4904.97 us
+  reset_vcpu+run               | Unsupported (default)
+```
+
+#### Run 2
+
+```text
+=== x86-64 vCPU Reuse Cost (loadavg: 6.50 11.92 13.22 3/6603 2674397) ===
+[KvmPlatform] (warmup=20, n=300, alternating spaces)
+  destroy_vcpu+new_vcpu+run    | median=  695.72 us | min..max= 652.74.. 1139.49 us
+  reset_vcpu+run               | median=   64.76 us | min..max=  62.71..   87.12 us
+  savings                      | +630.96 us/iter (10.74x faster median)
+[SeccompTrapPlatform] (warmup=20, n=300, alternating spaces)
+  destroy_vcpu+new_vcpu+run    | median=    2.06 us | min..max=   1.69..    3.13 us
+  reset_vcpu+run               | median=    2.12 us | min..max=   1.50..   12.39 us
+  savings                      | -0.06 us/iter (0.97x faster median)
+[PtracePlatform] (warmup=20, n=300, alternating spaces)
+  destroy_vcpu+new_vcpu+run    | median=  378.56 us | min..max= 122.46.. 5407.28 us
+  reset_vcpu+run               | Unsupported (default)
+```
+
+#### Run 3
+
+```text
+=== x86-64 vCPU Reuse Cost (loadavg: 6.50 11.92 13.22 4/6601 2674851) ===
+[KvmPlatform] (warmup=20, n=300, alternating spaces)
+  destroy_vcpu+new_vcpu+run    | median=  699.33 us | min..max= 300.91.. 1185.28 us
+  reset_vcpu+run               | median=   64.91 us | min..max=  62.06..   77.75 us
+  savings                      | +634.42 us/iter (10.77x faster median)
+[SeccompTrapPlatform] (warmup=20, n=300, alternating spaces)
+  destroy_vcpu+new_vcpu+run    | median=    2.06 us | min..max=   1.68..    2.97 us
+  reset_vcpu+run               | median=    1.95 us | min..max=   1.52..   12.39 us
+  savings                      | +0.11 us/iter (1.06x faster median)
+[PtracePlatform] (warmup=20, n=300, alternating spaces)
+  destroy_vcpu+new_vcpu+run    | median=  371.46 us | min..max= 122.36..  864.53 us
+  reset_vcpu+run               | Unsupported (default)
+```

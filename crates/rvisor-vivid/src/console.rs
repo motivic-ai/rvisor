@@ -530,6 +530,10 @@ impl VirtioDevice for Console {
         }
     }
 
+    fn has_in_flight(&self) -> bool {
+        self.pending_tx.is_some()
+    }
+
     fn reset(&mut self) {
         // Drop any stalled chain progress; keep bytes already buffered in both rings.
         self.pending_tx = None;

@@ -27,7 +27,7 @@ pub use cache::{
     CacheAccountingMode, CacheConfig, CacheStats, LazyVerifyFailureHook, PagerBlobStore,
     PagerCache, PlainBlobStore, ResolvedBlobRange, VerifyMode, file_charge,
 };
-pub use client::{PagerClient, ResolvedRange, default_pager_ring_config};
+pub use client::{PAGER_CLIENT_SPIN_BUDGET, PagerClient, ResolvedRange, default_pager_ring_config};
 pub use daemon::{PagerAdminClient, PagerConfig, PagerDaemon, run_pager_main};
 pub use error::{ErrorCode, PagerError};
 pub use external::{
