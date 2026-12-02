@@ -1493,7 +1493,7 @@ fn cmd_gpu_snapshot(args: &[String]) {
             Ok(b) => b,
             Err(e) => {
                 eprintln!(
-                    "error parsing gpu-snapshot baseline `{}`: {e}",
+                    "error parsing gpu-snapshot baseline `{}`: {e} (a baseline in an older format has to be recorded again with --save)",
                     path.display()
                 );
                 process::exit(1);

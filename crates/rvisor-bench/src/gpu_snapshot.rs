@@ -530,6 +530,7 @@ impl GpuSnapshotReport {
         ));
 
         out.push_str("## 1. Live Snapshot & Resume (`live_snapshot_resume`)\n\n");
+        out.push_str("`PASS`: the source kept running and the manifest carries a GPU image for the UUID this run's guest sees. A live snapshot is not restored here; only stop snapshots are.\n\n");
         out.push_str("| VRAM in use | snapshot_pause_ms (p50 / p95 / max) | source_kept_running | checkpoint_count | Status |\n");
         out.push_str("|---|---|---|---|---|\n");
         for row in &self.live_snapshot_resume {
@@ -1711,8 +1712,10 @@ fn run_native_gpu_snapshot(config: &GpuSnapshotConfig) -> Result<GpuSnapshotRepo
     let kernel = read_kernel_release();
 
     if !probe.gpus.is_empty()
-        && let Some(req_uuid) = config.gpu_uuids.first()
-        && probe.find_gpu_by_uuid(req_uuid).is_none()
+        && let Some(req_uuid) = config
+            .gpu_uuids
+            .iter()
+            .find(|u| probe.find_gpu_by_uuid(u).is_none())
     {
         let found: Vec<&str> = probe.gpus.iter().map(|g| g.uuid.as_str()).collect();
         return Err(format!(
@@ -2358,16 +2361,20 @@ impl ControlWardenSession {
             .unwrap_or_default()
     }
 
-    fn resume_read_line(&self) -> String {
-        self.stderr_lines
-            .lock()
-            .ok()
-            .and_then(|g| {
+    fn resume_read_line(&self, timeout: Duration) -> String {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let found = self.stderr_lines.lock().ok().and_then(|g| {
                 g.iter()
                     .find_map(|l| l.trim().strip_prefix(GPU_CHECKPOINT_RESUME_READ_PREFIX))
                     .map(str::to_owned)
-            })
-            .unwrap_or_default()
+            });
+            match found {
+                Some(line) => return line,
+                None if Instant::now() >= deadline => return String::new(),
+                None => thread::sleep(Duration::from_millis(5)),
+            }
+        }
     }
 
     fn wait_helper_resume_ms(&self, timeout: Duration) -> Result<f64, String> {
@@ -2594,9 +2601,15 @@ fn check_guest_state_running(
 /// Verify that a committed GPU snapshot manifest exists in `store`, reported
 /// `bytes_written > 0`, carries `SnapshotParts::GPU`, has `IndexKind::Manifest`,
 /// and references a valid `GpuSnapshotImage` data blob.
+fn spec_visible_uuid(gpu_spec: &str) -> Option<&str> {
+    let field = |key: &str| gpu_spec.split(',').find_map(|f| f.strip_prefix(key));
+    field("guest-uuid=").or_else(|| field("uuid="))
+}
+
 fn verify_committed_gpu_manifest(
     store: &dyn BlobStore,
     committed: &WardenSnapshotCommitted,
+    gpu_spec: &str,
 ) -> Result<(), String> {
     if committed.bytes_written == 0 {
         return Err("committed GPU snapshot reported bytes_written == 0".to_owned());
@@ -2629,9 +2642,20 @@ fn verify_committed_gpu_manifest(
             .map_err(|e| format!("failed to verify manifest data blob {blob_id:?}: {e}"))?;
         match GpuSnapshotImage::from_bytes(&bytes) {
             Ok(image) => {
-                if image.hardware.gpu_uuids.is_empty() {
+                let uuids = &image.hardware.gpu_uuids;
+                if uuids.is_empty() {
                     return Err(format!(
                         "committed manifest {:?} GPU image blob {blob_id:?} has zero gpu_uuids",
+                        committed.manifest
+                    ));
+                }
+                let visible = spec_visible_uuid(gpu_spec);
+                if !uuids
+                    .iter()
+                    .any(|u| Some(u.to_string().as_str()) == visible)
+                {
+                    return Err(format!(
+                        "committed manifest {:?} GPU image is for {uuids:?}, not for the UUID this run's guest sees ({visible:?})",
                         committed.manifest
                     ));
                 }
@@ -2795,7 +2819,7 @@ fn run_control_live_snapshot_row(
                     other => return Err(format!("unexpected snapshot reply: {other:?}")),
                 };
                 let pause_ms = t0.elapsed().as_secs_f64() * 1000.0;
-                verify_committed_gpu_manifest(&store, &committed)?;
+                verify_committed_gpu_manifest(&store, &committed, gpu_spec)?;
 
                 let state_line = check_guest_state_running(&mut session, 3, target_pid)?;
                 session.write_stdin_line()?;
@@ -2979,7 +3003,7 @@ fn run_control_stop_restore_row(
                         other => return Err(format!("unexpected Stop snapshot reply: {other:?}")),
                     };
                     let stop_ms = t0.elapsed().as_secs_f64() * 1000.0;
-                    verify_committed_gpu_manifest(&store, &committed)?;
+                    verify_committed_gpu_manifest(&store, &committed, gpu_spec)?;
 
                     s1.send(
                         &WardenControlMessage::Terminate(WardenTerminate { grace_ms: 0 }),
@@ -3047,8 +3071,7 @@ fn run_control_stop_restore_row(
                 }
                 let restore_ms = t1.elapsed().as_secs_f64() * 1000.0;
                 let helper_ms = s2.wait_helper_resume_ms(Duration::from_secs(2))?;
-                thread::sleep(Duration::from_millis(20));
-                let resume_read = s2.resume_read_line();
+                let resume_read = s2.resume_read_line(Duration::from_millis(500));
 
                 let state_line = check_guest_state_running(&mut s2, 2, target_pid)?;
                 s2.write_stdin_line()?;
@@ -4621,7 +4644,28 @@ mod tests {
             captured_parts: gpu_parts,
             bytes_written: 4096,
         };
-        verify_committed_gpu_manifest(&store, &ok_committed).unwrap();
+        let host =
+            "minor=0,id=0x100,uuid=GPU-22222222-2222-2222-2222-222222222222,pci=0000:00:1e.0";
+        let spec = format!(
+            "{host},guest-uuid=GPU-11111111-1111-1111-1111-111111111111,guest-pci=0000:00:04.0"
+        );
+        let spec = spec.as_str();
+        verify_committed_gpu_manifest(&store, &ok_committed, spec).unwrap();
+        let unmapped =
+            "minor=0,id=0x100,uuid=GPU-11111111-1111-1111-1111-111111111111,pci=0000:00:1e.0";
+        verify_committed_gpu_manifest(&store, &ok_committed, unmapped).unwrap();
+
+        // The image carries the UUID the guest sees: the host card's own UUID is not it.
+        for other in [
+            host.to_owned(),
+            format!("{unmapped},guest-uuid=GPU-33333333-3333-3333-3333-333333333333"),
+        ] {
+            let err = verify_committed_gpu_manifest(&store, &ok_committed, &other).unwrap_err();
+            assert!(
+                err.contains("not for the UUID this run's guest sees"),
+                "{err}"
+            );
+        }
 
         // Manifest without a GPU snapshot image blob must fail.
         let (other_blob, _) = store.put_data(b"not-a-gpu-image").unwrap();
@@ -4639,6 +4683,7 @@ mod tests {
                 captured_parts: gpu_parts,
                 bytes_written: 4096,
             },
+            spec,
         )
         .unwrap_err();
         assert!(err.contains("no GPU snapshot image"), "got: {err}");
@@ -4651,6 +4696,7 @@ mod tests {
                 captured_parts: gpu_parts,
                 bytes_written: 0,
             },
+            spec,
         )
         .unwrap_err();
         assert!(err.contains("bytes_written == 0"), "got: {err}");
@@ -4663,6 +4709,7 @@ mod tests {
                 captured_parts: ProtoParts::FS_AND_MEMORY,
                 bytes_written: 4096,
             },
+            spec,
         )
         .unwrap_err();
         assert!(err.contains("SnapshotParts::GPU"), "got: {err}");
@@ -4682,6 +4729,7 @@ mod tests {
                 captured_parts: gpu_parts,
                 bytes_written: 4096,
             },
+            spec,
         )
         .unwrap_err();
         assert!(err.contains("IndexKind::Manifest"), "got: {err}");
@@ -4702,6 +4750,7 @@ mod tests {
                 captured_parts: gpu_parts,
                 bytes_written: 4096,
             },
+            spec,
         )
         .unwrap_err();
         assert!(err.contains("corrupt GPU snapshot image"), "got: {err}");
