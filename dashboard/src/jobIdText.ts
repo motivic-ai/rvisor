@@ -10,3 +10,14 @@ export function jobIdText(shard: number, sequence: number | bigint): string {
   }
   return `job-${out}`;
 }
+
+/** Text form of the worker id `id` as the API writes it. */
+export function workerIdText(id: number | bigint): string {
+  let value = BigInt(id);
+  let out = '';
+  for (let i = 0; i < 13; i++) {
+    out = ALPHABET[Number(value & 31n)] + out;
+    value >>= 5n;
+  }
+  return `worker-${out}`;
+}

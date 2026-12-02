@@ -17,9 +17,9 @@ use std::io::{Seek, SeekFrom, Write};
 use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
 
 use rvisor_blob::{
-    BlobClass, BlobError, BlobId, BlobMeta, BlobStore, Codec, DEFAULT_FETCH_UNIT,
-    DEFAULT_LEAF_SIZE, FRAMED_MAGIC, FramedHeader, LeafManifest, LocalDirStore, MIN_LEAF_SIZE,
-    MemoryStore, S3Store, TieredStore, decode_framed_header, decode_framed_leaf, hex_encode,
+    BlobClass, BlobError, BlobId, BlobMeta, BlobStore, Codec, DEFAULT_FILL_UNIT, DEFAULT_LEAF_SIZE,
+    FRAMED_MAGIC, FramedHeader, LeafManifest, LocalDirStore, MIN_LEAF_SIZE, MemoryStore, S3Store,
+    TieredStore, decode_framed_header, decode_framed_leaf, hex_encode,
 };
 use rvisor_protocol::{JobId, TenantId};
 
@@ -240,7 +240,8 @@ pub struct CacheConfig {
     /// Accounting mode for per-job and per-tenant cache budgets (default
     /// [`CacheAccountingMode::FullBlob`]).
     pub accounting_mode: CacheAccountingMode,
-    /// Fetch-unit granularity in bytes (default [`DEFAULT_FETCH_UNIT`] = 256 KiB).
+    /// What one miss reads from upstream, in bytes counted from byte zero of the blob (default
+    /// [`DEFAULT_FILL_UNIT`], one blob at the default packing cap).
     /// Must be a non-zero multiple of each fetched blob's `LeafManifest.leaf_size`.
     pub fetch_unit_bytes: usize,
     /// Cryptographic leaf verification mode.
@@ -274,14 +275,18 @@ impl fmt::Debug for CacheConfig {
 /// block they grow with the blob by under 0.06% (32 bytes per 64 KiB leaf, one bit per unit).
 const SIDECAR_CHARGE: u64 = 8 * 1024;
 
-/// What one cache file of a `total_len` blob costs a job against [`CacheConfig::max_job_bytes`]:
-/// its length rounded up to whole fetch units, at least one, plus [`SIDECAR_CHARGE`], so tiny
-/// blobs cannot pin files, inodes and map entries for free.
-pub fn file_charge(total_len: u64, fetch_unit_bytes: u64) -> u64 {
+/// The step a job's charge for one cache file is rounded up to. It is not the fill unit: a file
+/// holds at most its blob's length whatever a fill reads.
+pub const JOB_CHARGE_UNIT: u64 = 256 * 1024;
+
+/// What one cache file of a `total_len` blob costs a job against [`CacheConfig::max_job_bytes`]
+/// when rounded up to whole `unit`s (the cache uses [`JOB_CHARGE_UNIT`]), at least one, plus
+/// [`SIDECAR_CHARGE`], so tiny blobs cannot pin files, inodes and map entries for free.
+pub fn file_charge(total_len: u64, unit: u64) -> u64 {
     total_len
-        .div_ceil(fetch_unit_bytes)
+        .div_ceil(unit)
         .max(1)
-        .saturating_mul(fetch_unit_bytes)
+        .saturating_mul(unit)
         .saturating_add(SIDECAR_CHARGE)
 }
 
@@ -291,7 +296,7 @@ impl CacheConfig {
         self.max_job_bytes.unwrap_or(self.max_cache_bytes)
     }
 
-    /// Create a default [`CacheConfig`] under `cache_dir` (256 MiB budget, 256 KiB fetch units,
+    /// Create a default [`CacheConfig`] under `cache_dir` (256 MiB budget, one-blob fill units,
     /// [`VerifyMode::Eager`]).
     pub fn new(cache_dir: impl Into<PathBuf>) -> Self {
         Self {
@@ -300,7 +305,7 @@ impl CacheConfig {
             max_job_bytes: None,
             max_tenant_bytes: None,
             accounting_mode: CacheAccountingMode::FullBlob,
-            fetch_unit_bytes: DEFAULT_FETCH_UNIT,
+            fetch_unit_bytes: DEFAULT_FILL_UNIT,
             verify_mode: VerifyMode::Eager,
             boot_id_override: None,
             lazy_verify_failure_hook: None,
@@ -1544,10 +1549,7 @@ impl PagerCache {
 
     fn compute_costs(&self, total_len: u64, present_bytes: u64) -> (u64, u64) {
         match self.config.accounting_mode {
-            CacheAccountingMode::FullBlob => (
-                file_charge(total_len, self.config.fetch_unit_bytes as u64),
-                total_len,
-            ),
+            CacheAccountingMode::FullBlob => (file_charge(total_len, JOB_CHARGE_UNIT), total_len),
             CacheAccountingMode::PresentUnits => (present_bytes, present_bytes),
         }
     }
@@ -1593,7 +1595,7 @@ impl PagerCache {
                     // upstream metadata fetch.
                     if let Some(job_id) = pin_for {
                         if self.config.accounting_mode == CacheAccountingMode::FullBlob {
-                            let min_job_cost = file_charge(0, unit_bytes);
+                            let min_job_cost = file_charge(0, JOB_CHARGE_UNIT);
                             let existing_gen = guard.entries.get(&blob_id).map(|e| e.generation);
                             if let Err(denial) = guard.check_budgets(
                                 job_id,
@@ -2017,7 +2019,7 @@ impl PagerCache {
         guard.redeclare_pins(
             job_id,
             blobs,
-            self.config.fetch_unit_bytes as u64,
+            JOB_CHARGE_UNIT,
             self.config.accounting_mode,
             self.config.job_limit(),
             self.config.max_tenant_bytes,
@@ -3204,7 +3206,7 @@ fn write_all_at_offset(mut file: &File, data: &[u8], offset: u64) -> std::io::Re
 mod tests {
     use super::*;
 
-    const UNIT: u64 = DEFAULT_FETCH_UNIT as u64;
+    const UNIT: u64 = JOB_CHARGE_UNIT;
 
     struct TempDir(PathBuf);
 
@@ -3238,6 +3240,7 @@ mod tests {
         store.put(&blob, &data).unwrap();
         store.put_leaf_manifest(&blob, &manifest).unwrap();
         let mut cfg = CacheConfig::new(dir.0.join("cache"));
+        cfg.fetch_unit_bytes = UNIT as usize;
         cfg.boot_id_override = Some("boot".into());
         (PagerCache::open(cfg, Arc::new(store)).unwrap(), blob, data)
     }
@@ -3397,5 +3400,73 @@ mod tests {
         cache.release_job(job2);
         assert_eq!(cache.tenant_bytes(tenant_a), 0);
         assert_eq!(cache.active_tenants(), 0);
+    }
+
+    fn default_cache_with_blob(dir: &TempDir, len: usize) -> (PagerCache, BlobId, Vec<u8>) {
+        let data: Vec<u8> = (0..len).map(|i| (i * 31 + i / 1021) as u8).collect();
+        let (blob, manifest) =
+            LeafManifest::compute(BlobClass::Data, &data, DEFAULT_LEAF_SIZE).unwrap();
+        let store = MemoryStore::new();
+        store.put(&blob, &data).unwrap();
+        store.put_leaf_manifest(&blob, &manifest).unwrap();
+        let cfg = CacheConfig::new(dir.0.join("cache"));
+        (PagerCache::open(cfg, Arc::new(store)).unwrap(), blob, data)
+    }
+
+    #[test]
+    fn by_default_a_blob_is_one_upstream_read_that_ends_at_its_length() {
+        let dir = TempDir::new("default-fill");
+        let len = 3 * UNIT + 4096;
+        let (cache, blob, data) = default_cache_with_blob(&dir, len as usize);
+        let job = JobId::new(1, 20);
+
+        let inside = cache.resolve(job, blob, 2 * UNIT + 8192, 4096).unwrap();
+        assert_eq!((inside.present_offset, inside.present_len), (0, len));
+        assert!(read(&inside.file, 0, len) == data);
+        let stats = cache.stats();
+        assert_eq!(
+            (stats.upstream_fetches, stats.upstream_bytes_fetched),
+            (1, len)
+        );
+
+        drop(cache.resolve(job, blob, 0, 4096).unwrap());
+        drop(cache.resolve(job, blob, len - 4096, 4096).unwrap());
+        assert_eq!(cache.stats().upstream_fetches, 1);
+
+        // The job pays for the file it holds, not for a fill unit.
+        assert_eq!(
+            cache.job_charged_bytes(job),
+            file_charge(len, JOB_CHARGE_UNIT)
+        );
+        assert_eq!(cache.job_charged_bytes(job), 4 * UNIT + SIDECAR_CHARGE);
+    }
+
+    #[test]
+    fn by_default_a_blob_past_the_fill_unit_is_read_in_units_counted_from_its_first_byte() {
+        let dir = TempDir::new("default-fill-long");
+        let unit = DEFAULT_FILL_UNIT as u64;
+        let len = unit + UNIT;
+        let (cache, blob, data) = default_cache_with_blob(&dir, len as usize);
+        let job = JobId::new(1, 21);
+
+        // A page past the first unit reads the short second unit and nothing before it.
+        let tail = cache.resolve(job, blob, unit + 4096, 4096).unwrap();
+        assert_eq!((tail.present_offset, tail.present_len), (unit, UNIT));
+        assert!(read(&tail.file, unit, UNIT) == data[unit as usize..]);
+        let stats = cache.stats();
+        assert_eq!(
+            (stats.upstream_fetches, stats.upstream_bytes_fetched),
+            (1, UNIT)
+        );
+
+        // A page in the middle of the first unit reads that unit from byte zero.
+        let head = cache.resolve(job, blob, unit / 2, 4096).unwrap();
+        assert_eq!((head.present_offset, head.present_len), (0, unit));
+        assert!(read(&head.file, 0, len) == data);
+        let stats = cache.stats();
+        assert_eq!(
+            (stats.upstream_fetches, stats.upstream_bytes_fetched),
+            (2, len)
+        );
     }
 }

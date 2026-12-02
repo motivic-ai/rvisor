@@ -12,7 +12,7 @@ use rvisor_protocol::constraints::{
 };
 use rvisor_protocol::{
     Attempt, Digest, ExitReason, JobId, JobRuntime, JobTier, PlacementEpoch, PreemptionOutcome,
-    RequestId, ShapeClassId, WorkerId,
+    RequestId, ShapeClassId, WorkerId, format_worker_id, parse_worker_id,
 };
 
 use crate::error::{Error, Result};
@@ -41,6 +41,17 @@ pub fn parse_job_id(input: &str) -> Result<JobId> {
     input
         .parse::<JobId>()
         .map_err(|err| Error::InvalidInput(format!("invalid job_id: {err}")))
+}
+
+fn worker_id_from_text(text: &str) -> Result<WorkerId> {
+    parse_worker_id(text).map_err(|e| Error::Protocol(format!("invalid worker_id `{text}`: {e}")))
+}
+
+fn worker_id_from_json(value: &JsonValue) -> Result<WorkerId> {
+    let text = value
+        .as_str()
+        .ok_or_else(|| Error::Protocol("invalid `worker_id`: expected string".into()))?;
+    worker_id_from_text(text)
 }
 
 /// Lowercase hex encoding for arbitrary byte slices.
@@ -1078,7 +1089,10 @@ impl SandboxInfo {
             obj.insert("runtime".into(), JsonValue::from(job_runtime_str(rt)));
         }
         if let Some(w) = self.worker_id {
-            obj.insert("worker_id".into(), JsonValue::from(w));
+            obj.insert(
+                "worker_id".into(),
+                JsonValue::from(format_worker_id(w).to_string()),
+            );
         }
         if let Some(a) = self.attempt {
             obj.insert("attempt".into(), JsonValue::from(a.0));
@@ -1145,7 +1159,10 @@ impl SandboxInfo {
                 ));
             }
         };
-        let worker_id = obj.get("worker_id").and_then(JsonValue::as_u64);
+        let worker_id = match obj.get("worker_id") {
+            None | Some(JsonValue::Null) => None,
+            Some(v) => Some(worker_id_from_json(v)?),
+        };
         let attempt = obj
             .get("attempt")
             .and_then(JsonValue::as_u64)
@@ -1238,7 +1255,10 @@ impl SandboxInfo {
             Some(s) => Some(parse_job_runtime(s).map_err(|e| Error::Protocol(e.to_string()))?),
             None => None,
         };
-        let worker_id = map.get("worker_id").and_then(|s| s.parse::<u64>().ok());
+        let worker_id = map
+            .get("worker_id")
+            .map(|s| worker_id_from_text(s))
+            .transpose()?;
         let attempt = map
             .get("attempt")
             .and_then(|s| s.parse::<u32>().ok())
@@ -1334,7 +1354,7 @@ impl SandboxInfo {
             let _ = writeln!(out, "runtime={}", job_runtime_str(rt));
         }
         if let Some(w) = self.worker_id {
-            let _ = writeln!(out, "worker_id={w}");
+            let _ = writeln!(out, "worker_id={}", format_worker_id(w));
         }
         if let Some(a) = self.attempt {
             let _ = writeln!(out, "attempt={}", a.0);
@@ -1460,7 +1480,10 @@ pub struct WorkerInfo {
 impl WorkerInfo {
     pub fn to_json_value(&self) -> JsonValue {
         let mut obj = JsonObject::new();
-        obj.insert("worker_id".into(), JsonValue::from(self.worker_id));
+        obj.insert(
+            "worker_id".into(),
+            JsonValue::from(format_worker_id(self.worker_id).to_string()),
+        );
         obj.insert("state".into(), JsonValue::from(self.state.as_str()));
         if let Some(ref v) = self.endpoint {
             obj.insert("endpoint".into(), JsonValue::from(v.as_str()));
@@ -1523,8 +1546,8 @@ impl WorkerInfo {
         let worker_id = obj
             .get("worker_id")
             .or_else(|| obj.get("id"))
-            .and_then(JsonValue::as_u64)
-            .ok_or_else(|| Error::Protocol("missing `worker_id` in worker object".into()))?;
+            .ok_or_else(|| Error::Protocol("missing `worker_id` in worker object".into()))
+            .and_then(worker_id_from_json)?;
         let state = obj
             .get("state")
             .and_then(JsonValue::as_str)

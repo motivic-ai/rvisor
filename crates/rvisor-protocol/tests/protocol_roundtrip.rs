@@ -6,7 +6,8 @@ use rvisor_protocol::{
     DrainResponse, ExitReason, ExitRecord, ExitReport, FrameHeader, GpuClass, GpuSlotClass,
     HashAlgorithm, HostArch, HostProbe, JOIN_GPU_CLASSES_VERSION, JobCreateRequest, JobId, JobKind,
     JobLimits, JobRuntime, JobTier, JoinRequest, JoinResponse, LeaderTerm, LeaseTerm,
-    MAX_FRAME_PAYLOAD_LEN, MAX_MESH_MEMBERSHIPS, MESH_ID_BIT, MIN_SUPPORTED_PROTOCOL_VERSION,
+    LifecycleEvent, MAX_AGENT_INFO_STRING_LEN, MAX_FRAME_PAYLOAD_LEN, MAX_MESH_MEMBERSHIPS,
+    MAX_QUIESCE_TIMEOUT_MS, MESH_ID_BIT, MIN_SUPPORTED_PROTOCOL_VERSION,
     MIN_SUPPORTED_RECORD_VERSION, PROTOCOL_VERSION, PlacementEpoch, PlacementKind, PlacementRecord,
     PreemptionOutcome, RECORD_VERSION, ReadyOutcome, RefusalReason, SPAWN_BARE_PROTOCOL_VERSION,
     SPAWN_TENANT_PROTOCOL_VERSION, SnapshotMode, SnapshotParts, SpawnAdmitReply, SpawnBatch,
@@ -1937,6 +1938,170 @@ fn warden_console_resize_roundtrip_and_version_gating() {
             &[24, 0, 80, 0, 99]
         ),
         Err(WireError::TrailingBytes(1))
+    );
+}
+
+#[test]
+fn vivid_agent_messages_roundtrip_and_refuse_fields_out_of_bounds() {
+    let info = |len: usize| WardenControlMessage::AgentInfo {
+        agent_version: "0.1.0".to_owned(),
+        guest_os: "g".repeat(len),
+        guest_arch: "x86_64".to_owned(),
+    };
+    let samples = [
+        (118, info(MAX_AGENT_INFO_STRING_LEN)),
+        (
+            119,
+            WardenControlMessage::Quiesce {
+                operation_id: 1,
+                timeout_ms: 1,
+            },
+        ),
+        (
+            119,
+            WardenControlMessage::Quiesce {
+                operation_id: u64::MAX,
+                timeout_ms: MAX_QUIESCE_TIMEOUT_MS,
+            },
+        ),
+        (120, WardenControlMessage::Quiesced),
+        (
+            121,
+            WardenControlMessage::Lifecycle {
+                event: LifecycleEvent::Resumed,
+                operation_id: 0x0102_0304_0506_0708,
+                wall_time_unix_ns: 1_700_000_000_123_456_789,
+            },
+        ),
+        (
+            121,
+            WardenControlMessage::Lifecycle {
+                event: LifecycleEvent::Cloned,
+                operation_id: u64::MAX,
+                wall_time_unix_ns: u64::MAX,
+            },
+        ),
+        (
+            121,
+            WardenControlMessage::Lifecycle {
+                event: LifecycleEvent::Continued,
+                operation_id: 1,
+                wall_time_unix_ns: 0,
+            },
+        ),
+        (122, WardenControlMessage::LifecycleAck),
+    ];
+    for (msg_type, msg) in &samples {
+        let frame = msg.encode_frame(41).unwrap();
+        let (hdr, decoded) = WardenControlMessage::decode_frame(&frame).unwrap();
+        assert_eq!(
+            (hdr.version, hdr.msg_type, hdr.correlation_id),
+            (PROTOCOL_VERSION, *msg_type, 41)
+        );
+        assert_eq!(&decoded, msg);
+        // One byte more than the message has is refused, not ignored.
+        let mut payload = frame[FrameHeader::WIRE_LEN..].to_vec();
+        payload.push(0);
+        assert_eq!(
+            WardenControlMessage::decode_payload(PROTOCOL_VERSION, *msg_type, &payload),
+            Err(WireError::TrailingBytes(1))
+        );
+    }
+
+    // A string over the bound is refused by the writer, and by the reader whoever wrote it.
+    assert_eq!(
+        info(MAX_AGENT_INFO_STRING_LEN + 1).encode_frame(0),
+        Err(WireError::InvalidField("agent_info.guest_os"))
+    );
+    let mut long = Vec::new();
+    for field in [
+        "0.1.0".to_owned(),
+        "g".repeat(MAX_AGENT_INFO_STRING_LEN + 1),
+    ] {
+        long.extend_from_slice(&(field.len() as u16).to_le_bytes());
+        long.extend_from_slice(field.as_bytes());
+    }
+    assert_eq!(
+        WardenControlMessage::decode_payload(PROTOCOL_VERSION, 118, &long),
+        Err(WireError::InvalidField("agent_info.guest_os"))
+    );
+
+    // The layouts: a quiesce is the operation and then the timeout; a lifecycle is the event
+    // byte, the operation, the wall time.
+    let quiesce = |operation_id: u64, timeout_ms: u64| {
+        [operation_id.to_le_bytes(), timeout_ms.to_le_bytes()].concat()
+    };
+    let lifecycle = |event: u8, operation_id: u64, wall_time_unix_ns: u64| {
+        let mut payload = vec![event];
+        payload.extend_from_slice(&operation_id.to_le_bytes());
+        payload.extend_from_slice(&wall_time_unix_ns.to_le_bytes());
+        payload
+    };
+    let decode = |msg_type, payload: &[u8]| {
+        WardenControlMessage::decode_payload(PROTOCOL_VERSION, msg_type, payload)
+    };
+    assert_eq!(
+        decode(119, &quiesce(7, 250)),
+        Ok(WardenControlMessage::Quiesce {
+            operation_id: 7,
+            timeout_ms: 250
+        })
+    );
+    assert_eq!(
+        decode(121, &lifecycle(2, 7, 9)),
+        Ok(WardenControlMessage::Lifecycle {
+            event: LifecycleEvent::Continued,
+            operation_id: 7,
+            wall_time_unix_ns: 9
+        })
+    );
+
+    for timeout_ms in [0, MAX_QUIESCE_TIMEOUT_MS + 1] {
+        let refused = WireError::InvalidField("quiesce.timeout_ms");
+        let msg = WardenControlMessage::Quiesce {
+            operation_id: 7,
+            timeout_ms,
+        };
+        assert_eq!(msg.encode_frame(0), Err(refused.clone()));
+        assert_eq!(decode(119, &quiesce(7, timeout_ms)), Err(refused));
+    }
+
+    // Operation zero names nothing, on a quiesce and on every lifecycle event.
+    let no_quiesce_operation = WireError::InvalidField("quiesce.operation_id");
+    assert_eq!(
+        WardenControlMessage::Quiesce {
+            operation_id: 0,
+            timeout_ms: 250
+        }
+        .encode_frame(0),
+        Err(no_quiesce_operation.clone())
+    );
+    assert_eq!(decode(119, &quiesce(0, 250)), Err(no_quiesce_operation));
+    let no_lifecycle_operation = WireError::InvalidField("lifecycle.operation_id");
+    for (byte, event) in [
+        (0, LifecycleEvent::Resumed),
+        (1, LifecycleEvent::Cloned),
+        (2, LifecycleEvent::Continued),
+    ] {
+        assert_eq!(event as u8, byte);
+        let msg = WardenControlMessage::Lifecycle {
+            event,
+            operation_id: 0,
+            wall_time_unix_ns: 9,
+        };
+        assert_eq!(msg.encode_frame(0), Err(no_lifecycle_operation.clone()));
+        assert_eq!(
+            decode(121, &lifecycle(byte, 0, 9)),
+            Err(no_lifecycle_operation.clone())
+        );
+    }
+
+    assert_eq!(
+        decode(121, &lifecycle(3, 7, 9)),
+        Err(WireError::InvalidDiscriminant {
+            field: "lifecycle.event",
+            value: 3
+        })
     );
 }
 

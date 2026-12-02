@@ -558,7 +558,7 @@ mod tests {
     use rvisor_infra_membership::{
         Locality as MembershipLocality, MembershipConfig, MembershipServer,
     };
-    use rvisor_protocol::{HostProbe, JoinRequest, PROTOCOL_VERSION};
+    use rvisor_protocol::{HostProbe, JoinRequest, PROTOCOL_VERSION, format_worker_id};
     use std::time::Instant;
 
     fn sample_join(identity: &str, port: u16, reclaimable: bool) -> JoinRequest {
@@ -833,7 +833,10 @@ mod tests {
 
             let (a_status, a_body) = send_get(api_addr, path, Some("admin-secret-token"));
             assert_eq!(a_status, 200, "admin must get 200 on {path}: {a_body}");
-            assert!(a_body.contains(&format!(r#""worker_id":{}"#, joined.record.worker_id)));
+            assert!(a_body.contains(&format!(
+                r#""worker_id":"{}""#,
+                format_worker_id(joined.record.worker_id)
+            )));
             assert!(a_body.contains(&format!(r#""lease_term":{}"#, joined.record.lease_term.0)));
             assert!(a_body.contains(r#""draining":false"#));
             assert!(a_body.contains(r#""reclaimable":true"#));
@@ -843,6 +846,24 @@ mod tests {
             assert!(a_body.contains(r#""cpus":16"#));
             assert!(a_body.contains(r#""mem_mb":32768"#));
         }
+        let mut plain = TcpStream::connect(api_addr).expect("connect api");
+        plain
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        write!(
+            plain,
+            "GET /v1/workers HTTP/1.1\r\nHost: {api_addr}\r\nAuthorization: Bearer admin-secret-token\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        let mut plain_raw = String::new();
+        plain.read_to_string(&mut plain_raw).unwrap();
+        assert!(
+            plain_raw.contains(&format!(
+                "worker_id={} state=ready",
+                format_worker_id(joined.record.worker_id)
+            )),
+            "{plain_raw}"
+        );
         api.shutdown();
 
         // 2. Unauthenticated local mode preserves local-mode compatibility on /v1/workers.

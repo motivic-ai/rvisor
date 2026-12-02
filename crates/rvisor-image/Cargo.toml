@@ -28,3 +28,7 @@ workspace = true
 [[bench]]
 name = "overlay_patch_scaling"
 harness = false
+
+[[bench]]
+name = "root_disk_control"
+harness = false
