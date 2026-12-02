@@ -194,14 +194,10 @@ impl fmt::Display for LogError {
                 ..
             } => write!(
                 f,
-                "request_id conflict: existing={}:{}, requested={}:{}",
-                existing_job_id.shard,
-                existing_job_id.sequence,
-                requested_job_id.shard,
-                requested_job_id.sequence
+                "request_id conflict: existing={existing_job_id}, requested={requested_job_id}"
             ),
             Self::JobAlreadyLive(id) => {
-                write!(f, "job {}:{} is already live", id.shard, id.sequence)
+                write!(f, "job {} is already live", id)
             }
             Self::JobKindMismatch {
                 job_id,
@@ -209,8 +205,8 @@ impl fmt::Display for LogError {
                 got,
             } => write!(
                 f,
-                "job kind mismatch for {}:{}: expected={expected:?}, got={got:?}",
-                job_id.shard, job_id.sequence
+                "job kind mismatch for {}: expected={expected:?}, got={got:?}",
+                job_id
             ),
             Self::JobRuntimeMismatch {
                 job_id,
@@ -218,8 +214,8 @@ impl fmt::Display for LogError {
                 got,
             } => write!(
                 f,
-                "job runtime mismatch for {}:{}: expected={expected:?}, got={got:?}",
-                job_id.shard, job_id.sequence
+                "job runtime mismatch for {}: expected={expected:?}, got={got:?}",
+                job_id
             ),
             Self::ResumePreconditionFailed {
                 job_id,
@@ -228,24 +224,20 @@ impl fmt::Display for LogError {
                 last_exit_reason,
             } => write!(
                 f,
-                "resume precondition failed for {}:{}: expected_incarnation={expected_incarnation}, actual_incarnation={actual_incarnation}, last_exit_reason={last_exit_reason:?}",
-                job_id.shard, job_id.sequence
+                "resume precondition failed for {}: expected_incarnation={expected_incarnation}, actual_incarnation={actual_incarnation}, last_exit_reason={last_exit_reason:?}",
+                job_id
             ),
             Self::InvalidJobId(id) => {
-                write!(f, "invalid job_id {}:{}", id.shard, id.sequence)
+                write!(f, "invalid job_id {}", id)
             }
             Self::JobNotFound(id) => {
-                write!(f, "job {}:{} not found", id.shard, id.sequence)
+                write!(f, "job {} not found", id)
             }
             Self::JobNotLive(id) => {
-                write!(f, "job {}:{} is not live", id.shard, id.sequence)
+                write!(f, "job {} is not live", id)
             }
             Self::JobNotPlaced(id) => {
-                write!(
-                    f,
-                    "job {}:{} has no active placement",
-                    id.shard, id.sequence
-                )
+                write!(f, "job {} has no active placement", id)
             }
             Self::StalePlacementEpoch {
                 job_id,
@@ -253,13 +245,13 @@ impl fmt::Display for LogError {
                 got,
             } => write!(
                 f,
-                "stale placement epoch for {}:{}: expected >= {}, got {}",
-                job_id.shard, job_id.sequence, expected_min.0, got.0
+                "stale placement epoch for {}: expected >= {}, got {}",
+                job_id, expected_min.0, got.0
             ),
             Self::MoveIntentAlreadyOpen { job_id, open_epoch } => write!(
                 f,
-                "move intent already open for {}:{} at epoch {}",
-                job_id.shard, job_id.sequence, open_epoch.0
+                "move intent already open for {} at epoch {}",
+                job_id, open_epoch.0
             ),
             Self::MoveIntentMismatch {
                 job_id,
@@ -271,9 +263,8 @@ impl fmt::Display for LogError {
                 got_epoch,
             } => write!(
                 f,
-                "move intent mismatch for {}:{}: expected (worker={}, attempt={}, epoch={}), got (worker={}, attempt={}, epoch={})",
-                job_id.shard,
-                job_id.sequence,
+                "move intent mismatch for {}: expected (worker={}, attempt={}, epoch={}), got (worker={}, attempt={}, epoch={})",
+                job_id,
                 expected_worker,
                 expected_attempt.0,
                 expected_epoch.0,
@@ -282,7 +273,7 @@ impl fmt::Display for LogError {
                 got_epoch.0
             ),
             Self::NoOpenMoveIntent(id) => {
-                write!(f, "no open move intent for {}:{}", id.shard, id.sequence)
+                write!(f, "no open move intent for {}", id)
             }
             Self::StaleExit {
                 job_id,
@@ -290,8 +281,8 @@ impl fmt::Display for LogError {
                 got,
             } => write!(
                 f,
-                "stale exit for {}:{}: expected={expected:?}, got=(worker={}, attempt={}, epoch={})",
-                job_id.shard, job_id.sequence, got.0, got.1.0, got.2.0
+                "stale exit for {}: expected={expected:?}, got=(worker={}, attempt={}, epoch={})",
+                job_id, got.0, got.1.0, got.2.0
             ),
             Self::UnexpectedExitResult {
                 job_id,
@@ -299,8 +290,8 @@ impl fmt::Display for LogError {
                 reason,
             } => write!(
                 f,
-                "unexpected exit result for {kind:?} job {}:{} with reason {reason:?}",
-                job_id.shard, job_id.sequence
+                "unexpected exit result for {kind:?} job {} with reason {reason:?}",
+                job_id
             ),
             Self::UnsupportedCapability {
                 feature,
@@ -337,5 +328,124 @@ impl From<WireError> for LogError {
 impl From<std::io::Error> for LogError {
     fn from(err: std::io::Error) -> Self {
         Self::Io(err)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every message that names a job, whole. The API and the scheduler classify a remote log
+    /// error by the words around the id (`job … not found`, `request_id conflict:`,
+    /// `expected >= `), so those words are part of what this pins.
+    #[test]
+    fn messages_that_name_a_job_print_its_text_form() {
+        let id = JobId::new(3, 5);
+        let got = (9, Attempt(2), PlacementEpoch(4));
+        let table = [
+            (
+                LogError::RequestIdConflict {
+                    request_id: [0; 16],
+                    existing_job_id: id,
+                    requested_job_id: JobId::new(3, 6),
+                },
+                "request_id conflict: existing=job-001g000000000005, requested=job-001g000000000006",
+            ),
+            (
+                LogError::JobAlreadyLive(id),
+                "job job-001g000000000005 is already live",
+            ),
+            (
+                LogError::JobKindMismatch {
+                    job_id: id,
+                    expected: JobKind::Sandbox,
+                    got: JobKind::ImageBuild,
+                },
+                "job kind mismatch for job-001g000000000005: expected=Sandbox, got=ImageBuild",
+            ),
+            (
+                LogError::JobRuntimeMismatch {
+                    job_id: id,
+                    expected: JobRuntime::Rvisor,
+                    got: JobRuntime::Bare,
+                },
+                "job runtime mismatch for job-001g000000000005: expected=Rvisor, got=Bare",
+            ),
+            (
+                LogError::ResumePreconditionFailed {
+                    job_id: id,
+                    expected_incarnation: 2,
+                    actual_incarnation: 3,
+                    last_exit_reason: Some(ExitReason::Moved),
+                },
+                "resume precondition failed for job-001g000000000005: expected_incarnation=2, actual_incarnation=3, last_exit_reason=Some(Moved)",
+            ),
+            (
+                LogError::InvalidJobId(id),
+                "invalid job_id job-001g000000000005",
+            ),
+            (
+                LogError::JobNotFound(id),
+                "job job-001g000000000005 not found",
+            ),
+            (
+                LogError::JobNotLive(id),
+                "job job-001g000000000005 is not live",
+            ),
+            (
+                LogError::JobNotPlaced(id),
+                "job job-001g000000000005 has no active placement",
+            ),
+            (
+                LogError::StalePlacementEpoch {
+                    job_id: id,
+                    expected_min: PlacementEpoch(7),
+                    got: PlacementEpoch(3),
+                },
+                "stale placement epoch for job-001g000000000005: expected >= 7, got 3",
+            ),
+            (
+                LogError::MoveIntentAlreadyOpen {
+                    job_id: id,
+                    open_epoch: PlacementEpoch(4),
+                },
+                "move intent already open for job-001g000000000005 at epoch 4",
+            ),
+            (
+                LogError::MoveIntentMismatch {
+                    job_id: id,
+                    expected_worker: 8,
+                    expected_attempt: Attempt(1),
+                    expected_epoch: PlacementEpoch(3),
+                    got_worker: 9,
+                    got_attempt: Attempt(2),
+                    got_epoch: PlacementEpoch(4),
+                },
+                "move intent mismatch for job-001g000000000005: expected (worker=8, attempt=1, epoch=3), got (worker=9, attempt=2, epoch=4)",
+            ),
+            (
+                LogError::NoOpenMoveIntent(id),
+                "no open move intent for job-001g000000000005",
+            ),
+            (
+                LogError::StaleExit {
+                    job_id: id,
+                    expected: None,
+                    got,
+                },
+                "stale exit for job-001g000000000005: expected=None, got=(worker=9, attempt=2, epoch=4)",
+            ),
+            (
+                LogError::UnexpectedExitResult {
+                    job_id: id,
+                    kind: JobKind::Sandbox,
+                    reason: ExitReason::Exited,
+                },
+                "unexpected exit result for Sandbox job job-001g000000000005 with reason Exited",
+            ),
+        ];
+        for (err, text) in table {
+            assert_eq!(err.to_string(), text);
+        }
     }
 }
