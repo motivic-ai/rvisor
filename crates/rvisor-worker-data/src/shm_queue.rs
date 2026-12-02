@@ -54,7 +54,7 @@ pub const DEFAULT_SHM_QUEUE_MAX_MSG_LEN: u32 = 64 * 1024;
 
 /// Default busy-spin iterations before a direct single-reader queue sleeps. Chosen by
 /// `benches/ring_spin.rs` (the record is in the crate's `BENCHMARKS.md`): about 18 µs on the
-/// host it ran on. A count and not a time bound only because `RingConfig` carries a count.
+/// host it ran on.
 pub const DEFAULT_SHM_QUEUE_SPIN_ITERS: u32 = 1024;
 
 /// Hard upper bound on queue visibility timeouts (24 hours), preventing monotonic `Instant`
@@ -114,7 +114,12 @@ impl LocalShmQueueProducer {
         cons_wake_tx_fd: OwnedFd,
         spin_iters: u32,
     ) -> Result<Self, WorkerDataError> {
-        let producer = RingProducer::attach(shm_fd, prod_wake_rx_fd, cons_wake_tx_fd, spin_iters)?;
+        let producer = RingProducer::attach(
+            shm_fd,
+            prod_wake_rx_fd,
+            cons_wake_tx_fd,
+            SpinPolicy::Iters(spin_iters),
+        )?;
         Ok(Self::from_producer(producer))
     }
 
@@ -397,7 +402,12 @@ impl LocalShmQueueConsumer {
         prod_wake_tx_fd: OwnedFd,
         spin_iters: u32,
     ) -> Result<Self, WorkerDataError> {
-        let consumer = RingConsumer::attach(shm_fd, cons_wake_rx_fd, prod_wake_tx_fd, spin_iters)?;
+        let consumer = RingConsumer::attach(
+            shm_fd,
+            cons_wake_rx_fd,
+            prod_wake_tx_fd,
+            SpinPolicy::Iters(spin_iters),
+        )?;
         Ok(Self::from_consumer(consumer))
     }
 
