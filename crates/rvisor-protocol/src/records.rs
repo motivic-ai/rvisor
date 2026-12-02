@@ -169,8 +169,7 @@ pub enum PreemptionOutcome {
 /// - bit `0`: mode (`0` = [`CreateMode::Create`], `1` = [`CreateMode::Resume`])
 /// - bit `1`: region pin (`1` = pinned to affinity region)
 /// - bit `2`: sensitive (`1` = non-bursting isolated NUMA-pool sandbox)
-/// - bit `3`: resume require stopped (`1` = resume precondition requiring the job's last exit to be
-///   a clean stop; only valid when mode is [`CreateMode::Resume`])
+/// - bit `3`: reserved. Older records may have this bit set.
 /// - bit `4`: claims manifest (`1` on a [`CreateMode::Create`] = `manifest_digest`, which must be
 ///   non-zero, becomes the tenant's with this record: the log adds it to the tenant's owned
 ///   manifests in the step that applies the create, and touches no other job. On a
@@ -189,7 +188,7 @@ impl CreateFlags {
     const MODE_BIT: u32 = 1 << 0;
     const REGION_PIN_BIT: u32 = 1 << 1;
     const SENSITIVE_BIT: u32 = 1 << 2;
-    const RESUME_REQUIRE_STOPPED_BIT: u32 = 1 << 3;
+    const LEGACY_BIT_3: u32 = 1 << 3;
     const CLAIMS_MANIFEST_BIT: u32 = 1 << 4;
     const TIER_SHIFT: u32 = 8;
     const TIER_MASK: u32 = 0xFF << Self::TIER_SHIFT;
@@ -198,7 +197,7 @@ impl CreateFlags {
     const RESERVED_MASK: u32 = !(Self::MODE_BIT
         | Self::REGION_PIN_BIT
         | Self::SENSITIVE_BIT
-        | Self::RESUME_REQUIRE_STOPPED_BIT
+        | Self::LEGACY_BIT_3
         | Self::CLAIMS_MANIFEST_BIT
         | Self::TIER_MASK
         | Self::OUTCOME_MASK);
@@ -256,20 +255,9 @@ impl CreateFlags {
         self.0 & Self::SENSITIVE_BIT != 0
     }
 
-    /// Return whether a resume request requires the target job's last exit to be a clean stop
-    /// ([`crate::ExitReason::Moved`]).
-    pub const fn resume_require_stopped(self) -> bool {
-        self.0 & Self::RESUME_REQUIRE_STOPPED_BIT != 0
-    }
-
-    /// Return a copy of these flags with the `resume_require_stopped` precondition bit set or
-    /// cleared.
-    pub const fn with_resume_require_stopped(self, enabled: bool) -> Self {
-        if enabled {
-            Self(self.0 | Self::RESUME_REQUIRE_STOPPED_BIT)
-        } else {
-            Self(self.0 & !Self::RESUME_REQUIRE_STOPPED_BIT)
-        }
+    /// Carry the previous record's flags into a new resume.
+    pub const fn for_resume(self) -> Self {
+        Self((self.0 & !Self::LEGACY_BIT_3) | Self::MODE_BIT)
     }
 
     /// Return whether the job's create made its `manifest_digest` the tenant's. On a resume the
@@ -313,15 +301,10 @@ impl CreateFlags {
         }
     }
 
-    /// Validate that no reserved bits are set and all enum fields are recognized.
+    /// Validate the reserved bits and enum fields.
     pub const fn validate(self) -> Result<(), WireError> {
         if self.0 & Self::RESERVED_MASK != 0 {
             return Err(WireError::NonZeroReserved("create_flags"));
-        }
-        if self.resume_require_stopped() && !matches!(self.mode(), CreateMode::Resume) {
-            return Err(WireError::InvalidField(
-                "create_flags.resume_require_stopped requires CreateMode::Resume",
-            ));
         }
         if let Err(e) = self.tier() {
             return Err(e);

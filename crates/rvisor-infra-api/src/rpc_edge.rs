@@ -133,7 +133,7 @@ impl ApiRpcHandler {
     ) -> Result<Vec<u8>, RpcError> {
         check_deadline(ctx.deadline_at)?;
         let req = RestoreSandboxRequest::decode(req_body)?;
-        if req.manifest_digest == [0u8; 32] {
+        if req.mode == RestoreMode::Clone && req.manifest_digest == [0u8; 32] {
             return Err(RpcError::new(
                 StatusCode::InvalidArgument,
                 "RestoreSandbox needs a manifest_digest",
@@ -244,13 +244,12 @@ impl ApiRpcHandler {
                         format!("sandbox {} not found", req.job_id),
                     )
                 })?;
-            target.resumable().map_err(|refusal| match refusal {
+            job_req = target.apply(job_req).map_err(|refusal| match refusal {
                 NotResumable::NoSnapshot(msg) => RpcError::new(StatusCode::InvalidArgument, msg),
                 NotResumable::UnsupportedRuntime(msg) => {
                     RpcError::new(StatusCode::Unimplemented, msg)
                 }
             })?;
-            job_req = target.apply(job_req);
         }
         if !manifest_allowed(&self.state, &job_req)
             .map_err(|e| RpcError::new(StatusCode::Unavailable, e.message))?
@@ -578,6 +577,7 @@ impl ApiRpcHandler {
                 exit_count: u64::from(job.exit_code.is_some()),
                 name,
                 last_snapshot: [0; 32],
+                exit_reason: to_rpc_exit_reason(job.exit_reason),
             });
         }
 
@@ -1233,6 +1233,7 @@ fn sandbox_record_from_query(status: &JobQueryStatus, name: String) -> SandboxRe
         exit_count: status.exit_count,
         name,
         last_snapshot: status.current_snapshot().unwrap_or_default(),
+        exit_reason: to_rpc_exit_reason(status.exit.map(|e| e.reason)),
     }
 }
 
@@ -1342,6 +1343,17 @@ const fn to_rpc_preemption(p: rvisor_protocol::PreemptionOutcome) -> edge::Preem
         rvisor_protocol::PreemptionOutcome::Move => edge::PreemptionOutcome::Move,
         rvisor_protocol::PreemptionOutcome::Stop => edge::PreemptionOutcome::Stop,
         rvisor_protocol::PreemptionOutcome::Terminate => edge::PreemptionOutcome::Terminate,
+    }
+}
+
+const fn to_rpc_exit_reason(reason: Option<ExitReason>) -> edge::SandboxExitReason {
+    match reason {
+        None => edge::SandboxExitReason::None,
+        Some(ExitReason::Exited) => edge::SandboxExitReason::Exited,
+        Some(ExitReason::Signaled) => edge::SandboxExitReason::Signaled,
+        Some(ExitReason::Moved) => edge::SandboxExitReason::Moved,
+        Some(ExitReason::Killed) => edge::SandboxExitReason::Killed,
+        Some(ExitReason::Failed) => edge::SandboxExitReason::Failed,
     }
 }
 

@@ -51,7 +51,6 @@ fn resume_req(
     req_id: RequestId,
     manifest: Digest,
     expected_incarnation: u64,
-    require_stopped: bool,
 ) -> JobCreateRequest {
     JobCreateRequest {
         record_version: RECORD_VERSION,
@@ -71,8 +70,7 @@ fn resume_req(
             JobTier::OnDemand,
             PreemptionOutcome::Stop,
             false,
-        )
-        .with_resume_require_stopped(require_stopped),
+        ),
         policy_id: 0,
         affinity_hint: AffinityHint::default(),
         job_id,
@@ -155,9 +153,9 @@ fn delayed_resume_after_cancel_is_rejected_without_reviving_job() {
     ));
     let index_before = log.log_index();
 
-    // Delayed resume prepared while the job was stopped carries require_stopped + expected_incarnation=1.
+    // Delayed resume prepared while the job was stopped carries expected_incarnation=1.
     let err = log
-        .append_create(term, resume_req(job_id, [0x02; 16], m1, 1, true), 4_000)
+        .append_create(term, resume_req(job_id, [0x02; 16], m1, 1), 4_000)
         .expect_err("delayed resume must not revive a cancelled job");
     assert!(
         matches!(
@@ -195,7 +193,7 @@ fn stale_delayed_resume_cannot_roll_back_to_older_snapshot_and_winner_retry_dedu
     place_and_stop(&mut log, term, job_id, 1, m1);
 
     // Winning resume at incarnation 1 -> advances job to incarnation 2.
-    let winner_req = resume_req(job_id, [0x10; 16], m1, 1, true);
+    let winner_req = resume_req(job_id, [0x10; 16], m1, 1);
     let won = log.append_create(term, winner_req, 3_000).unwrap();
     assert!(!won.deduplicated);
     assert_eq!(log.job(job_id).unwrap().incarnation, 2);
@@ -223,7 +221,7 @@ fn stale_delayed_resume_cannot_roll_back_to_older_snapshot_and_winner_retry_dedu
 
     // Stale delayed resume carrying expected_incarnation=1 and older manifest M1 is REJECTED.
     let index_before = log.log_index();
-    let stale_req = resume_req(job_id, [0x20; 16], m1, 1, true);
+    let stale_req = resume_req(job_id, [0x20; 16], m1, 1);
     let err = log
         .append_create(term, stale_req, 4_000)
         .expect_err("stale resume must not roll job back to M1");
@@ -246,7 +244,7 @@ fn stale_delayed_resume_cannot_roll_back_to_older_snapshot_and_winner_retry_dedu
     assert_eq!(entry.last_snapshot, Some(m2));
 
     // A fresh resume with expected_incarnation=2 and M2 succeeds.
-    let fresh_req = resume_req(job_id, [0x30; 16], m2, 2, true);
+    let fresh_req = resume_req(job_id, [0x30; 16], m2, 2);
     let ok = log.append_create(term, fresh_req, 4_500).unwrap();
     assert!(!ok.deduplicated);
     assert_eq!(log.job(job_id).unwrap().incarnation, 3);
@@ -351,23 +349,10 @@ fn a_resume_of_a_terminal_job_is_refused_whatever_the_request_says() {
             .unwrap();
 
         let n = n as u8;
-        for (i, (manifest, incarnation, flag)) in [
-            ([0u8; 32], 0, false),
-            (m1, 0, false),
-            (m1, 1, false),
-            (m1, 1, true),
-            ([0u8; 32], 0, true),
-        ]
-        .into_iter()
-        .enumerate()
+        for (i, (manifest, incarnation)) in
+            [([0u8; 32], 0), (m1, 0), (m1, 1)].into_iter().enumerate()
         {
-            let req = resume_req(
-                job_id,
-                [0x40 + 8 * n + i as u8; 16],
-                manifest,
-                incarnation,
-                flag,
-            );
+            let req = resume_req(job_id, [0x40 + 8 * n + i as u8; 16], manifest, incarnation);
             refused_as_not_stopped(&mut log, term, req, reason);
         }
     }
@@ -384,7 +369,7 @@ fn a_resume_of_a_terminal_job_is_refused_whatever_the_request_says() {
     refused_as_not_stopped(
         &mut log,
         term,
-        resume_req(job_id, [0x02; 16], m1, 0, false),
+        resume_req(job_id, [0x02; 16], m1, 0),
         ExitReason::Killed,
     );
 }
@@ -402,7 +387,7 @@ fn a_stopped_job_resumes_and_a_retry_of_the_accepted_resume_outlives_a_later_ter
         .job_id;
     place_and_stop(&mut log, term, job_id, 1, m1);
 
-    let accepted = resume_req(job_id, [0x02; 16], m1, 0, false);
+    let accepted = resume_req(job_id, [0x02; 16], m1, 0);
     let ok = log.append_create(term, accepted, 3_000).unwrap();
     assert!(!ok.deduplicated);
     assert_eq!(log.job(job_id).unwrap().incarnation, 2);
@@ -426,7 +411,7 @@ fn a_stopped_job_resumes_and_a_retry_of_the_accepted_resume_outlives_a_later_ter
     refused_as_not_stopped(
         &mut log,
         term,
-        resume_req(job_id, [0x03; 16], m1, 0, false),
+        resume_req(job_id, [0x03; 16], m1, 0),
         ExitReason::Killed,
     );
 }
@@ -507,7 +492,7 @@ fn remote_log_client_exposes_incarnation_and_preserves_precondition_error() {
         .unwrap();
 
     let err_msg = client
-        .append_create(None, resume_req(job_id, [0x02; 16], m1, 1, true), 2_000)
+        .append_create(None, resume_req(job_id, [0x02; 16], m1, 1), 2_000)
         .unwrap()
         .expect_err("remote append_create must surface resume precondition failure");
     assert!(

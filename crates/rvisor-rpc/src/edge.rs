@@ -71,6 +71,33 @@ impl SandboxState {
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 #[repr(u8)]
+pub enum SandboxExitReason {
+    None = 0,
+    Exited = 1,
+    Signaled = 2,
+    Moved = 3,
+    Killed = 4,
+    Failed = 5,
+}
+
+impl SandboxExitReason {
+    pub fn from_u8(v: u8) -> Result<Self, RpcError> {
+        match v {
+            0 => Ok(Self::None),
+            1 => Ok(Self::Exited),
+            2 => Ok(Self::Signaled),
+            3 => Ok(Self::Moved),
+            4 => Ok(Self::Killed),
+            5 => Ok(Self::Failed),
+            other => Err(RpcError::protocol(format!(
+                "invalid SandboxExitReason discriminant {other}"
+            ))),
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+#[repr(u8)]
 pub enum RestoreMode {
     Resume = 0,
     Clone = 1,
@@ -296,6 +323,7 @@ pub struct SandboxRecord {
     pub exit_count: u64,
     pub name: String,
     pub last_snapshot: [u8; 32],
+    pub exit_reason: SandboxExitReason,
 }
 
 impl SandboxRecord {
@@ -319,6 +347,7 @@ impl SandboxRecord {
         out.extend_from_slice(&(b.len() as u32).to_le_bytes());
         out.extend_from_slice(b);
         out.extend_from_slice(&self.last_snapshot);
+        out.push(self.exit_reason as u8);
         let body_len = (out.len() - body_start) as u32;
         out[len_pos..len_pos + 4].copy_from_slice(&body_len.to_le_bytes());
     }
@@ -347,6 +376,7 @@ impl SandboxRecord {
         let exit_count = sub.read_u64()?;
         let name = sub.read_string()?;
         let last_snapshot = sub.read_array::<32>()?;
+        let exit_reason = SandboxExitReason::from_u8(sub.read_u8()?)?;
         // Forward-compatibility: unknown trailing bytes inside body_len are ignored.
         Ok(Self {
             job_shard,
@@ -363,6 +393,7 @@ impl SandboxRecord {
             exit_count,
             name,
             last_snapshot,
+            exit_reason,
         })
     }
 
@@ -550,6 +581,7 @@ impl TerminateSandboxResponse {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RestoreSandboxRequest {
     pub request_id: [u8; 16],
+    /// A zero digest resumes from the job's last snapshot. A clone requires a nonzero digest.
     pub manifest_digest: [u8; 32],
     pub mode: RestoreMode,
     pub job_shard: u16,

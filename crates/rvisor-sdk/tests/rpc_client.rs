@@ -126,6 +126,37 @@ fn create_req() -> CreateSandboxRequest {
 }
 
 #[test]
+fn resume_without_digest_sends_zero_over_rvrp() {
+    use rvisor_rpc::{RequestContext, RpcError, RpcHandler, RvrpServer, edge};
+
+    struct Restore;
+    impl RpcHandler for Restore {
+        fn handle_unary(&self, ctx: &RequestContext, body: &[u8]) -> Result<Vec<u8>, RpcError> {
+            assert_eq!(ctx.method_id, edge::METHOD_RESTORE_SANDBOX);
+            let req = edge::RestoreSandboxRequest::decode(body)?;
+            assert_eq!(req.mode, edge::RestoreMode::Resume);
+            assert_eq!((req.job_shard, req.job_seq), (1, 7));
+            assert_eq!(req.manifest_digest, [0; 32]);
+            Ok(edge::CreateSandboxResponse {
+                job_shard: req.job_shard,
+                job_seq: req.job_seq,
+                state: edge::SandboxState::Pending,
+                deduplicated: false,
+                worker_id: 0,
+                attempt: 0,
+                epoch: 0,
+            }
+            .encode())
+        }
+    }
+
+    let server = RvrpServer::start(Default::default(), std::sync::Arc::new(Restore)).unwrap();
+    let client = Client::new(ClientConfig::new(format!("rvrp://{}", server.addr()))).unwrap();
+    let id = JobId::new(1, 7);
+    assert_eq!(client.resume_sandbox(id, None).unwrap().job_id, id);
+}
+
+#[test]
 fn lifecycle_over_rvrp_with_http_fallback_and_error_mapping() {
     let Some(api) = start_api(None, "127.0.0.1:0") else {
         return;
@@ -194,15 +225,11 @@ fn lifecycle_over_rvrp_with_http_fallback_and_error_mapping() {
     assert_eq!(chunks[2].data, b"hello");
     assert_eq!(chunks.iter().map(|c| c.seq).collect::<Vec<_>>(), [0, 1, 2]);
 
-    // Requests RVRP cannot express (resume without manifest_digest) stay on HTTP.
     let resume = CreateSandboxRequest::resume(JobId::new(0, 999_999_998))
         .with_mode(CreateMode::Resume)
         .with_wait_ready(false);
     let err = client.create_sandbox(&resume).unwrap_err();
-    assert!(
-        err.to_string().contains("/v1/sandboxes"),
-        "resume without manifest_digest went over RVRP: {err}"
-    );
+    assert!(err.to_string().contains("rvrp:RestoreSandbox"), "{err}");
 
     // Clone and resume WITH manifest_digest route over RVRP RestoreSandbox.
     let clone_req = CreateSandboxRequest::clone_from([0xab; 32])

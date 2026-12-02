@@ -720,12 +720,10 @@ class Client(WorkflowsMixin):
                 name=name,
             )
 
-        # RVRP RestoreSandbox handles clone and resume when manifest_digest is set and no HTTP-only fields are present.
         if (
             self._rpc is not None
             and mode_enum in (CreateMode.CLONE, CreateMode.RESUME)
             and runtime_enum in (None, JobRuntime.RVISOR)
-            and manifest_digest is not None
             and spec_digest is None
             and image_digest is None
             and image is None
@@ -743,7 +741,9 @@ class Client(WorkflowsMixin):
             if mode_enum == CreateMode.CLONE or (validated_jid is not None and validated_jid != format_job_id(0, 0)):
                 return self._rpc.restore_sandbox(
                     request_id=req_id,
-                    manifest_digest=validate_digest(manifest_digest, "manifest_digest"),
+                    manifest_digest=(
+                        validate_digest(manifest_digest, "manifest_digest") if manifest_digest is not None else None
+                    ),
                     mode=mode_enum,
                     job_id=validated_jid,
                     tier=tier_enum,

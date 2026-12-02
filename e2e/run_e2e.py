@@ -1396,17 +1396,18 @@ def run_m3_tier(
             if sb.resume(wait_ready=True) is not sb or sb.state == "stopped":
                 raise AssertionError(f"handle failed to resume in place: {sb!r}")
             sb.pause()
-            resumed = rvisor.Sandbox.resume(sb.id)
-            if resumed.id != sb.id:
-                raise AssertionError(f"resume changed job_id: {resumed.id} != {sb.id}")
-            return (
-                f"stopped={sb.id} (last_snapshot={snap.manifest_digest[:12]}...) "
-                f"-> resumed={resumed.id} (state={resumed.state})"
-            )
+            with rvisor.Client(os.environ.get("RVISOR_RPC_URL") or None) as client:
+                with rvisor.Sandbox.resume(sb.id, client=client, wait_ready=True) as resumed:
+                    if resumed.id != sb.id:
+                        raise AssertionError(f"resume changed job_id: {resumed.id} != {sb.id}")
+                    if resumed.state != "running":
+                        raise AssertionError(f"resumed sandbox {resumed.id} is {resumed.state}")
+                    return (
+                        f"stopped={sb.id} (last_snapshot={snap.manifest_digest[:12]}...) "
+                        f"-> resumed={resumed.id} (state={resumed.state})"
+                    )
         finally:
-            if resumed is not None:
-                resumed.terminate()
-            else:
+            if resumed is None:
                 try:
                     sb.terminate()
                 except Exception:
@@ -1467,7 +1468,6 @@ def run_m3_tier(
                 ("by handle", lambda: sb.resume(wait_ready=wait_ready)),
             ]
             if snapshotted:
-                # Naming the snapshot is what sends a resume over RVRP when the client has it.
                 ways.append((
                     "with its snapshot",
                     lambda: rvisor.Sandbox.resume(
@@ -1480,11 +1480,10 @@ def run_m3_tier(
                     resumed = resume()
                 except rvisor.ApiError as exc:
                     over = "rvrp" if exc.message.startswith("rvrp:") else "http"
-                    expected = expected_over if how == "with its snapshot" else "http"
-                    code = "failed_precondition" if expected == "rvrp" else "resume_conflict"
-                    if (over, exc.status, exc.code) != (expected, 409, code):
+                    code = "failed_precondition" if expected_over == "rvrp" else "resume_conflict"
+                    if (over, exc.status, exc.code) != (expected_over, 409, code):
                         raise AssertionError(
-                            f"resume {how} of {job_id}: expected 409/{code} over {expected}, "
+                            f"resume {how} of {job_id}: expected 409/{code} over {expected_over}, "
                             f"got {exc.status}/{exc.code} over {over}"
                         ) from exc
                     refusals.append(f"{exc.status}/{exc.code} {over}")

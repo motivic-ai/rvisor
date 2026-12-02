@@ -31,8 +31,9 @@ use rvisor_protocol::{
 };
 use rvisor_rpc::edge::{
     CreateSandboxRequest, EdgeServiceClient, ExecStreamChunk, ExecStreamRequest, GetSandboxRequest,
-    JobTier, ListSandboxesRequest, METHOD_TERMINATE_SANDBOX, PreemptionOutcome, SandboxState,
-    TerminateSandboxRequest, TerminateSandboxResponse,
+    JobTier, ListSandboxesRequest, METHOD_TERMINATE_SANDBOX, PreemptionOutcome, RestoreMode,
+    RestoreSandboxRequest, SandboxExitReason, SandboxState, TerminateSandboxRequest,
+    TerminateSandboxResponse,
 };
 use rvisor_rpc::{
     CallOptions, ClientConn, ClientConnectConfig, RecvItem, StatusCode, SyncClientConn,
@@ -496,6 +497,149 @@ fn base_create_req(req_id: [u8; 16], name: &str) -> CreateSandboxRequest {
 // ============================================================================
 // 1. Plaintext TCP End-to-End CRUD, Wait-Ready, Deadlines & Live Mock Worker Terminate
 // ============================================================================
+
+fn sandbox_api() -> (ApiServer, SharedShardLog, EdgeServiceClient) {
+    let log = SharedShardLog::new(ShardLog::in_memory(0, LeaderTerm(1)));
+    let cfg = ApiConfig::new(
+        "127.0.0.1:0".parse().unwrap(),
+        ApiBackend::EmbeddedLog(log.clone()),
+    )
+    .with_rpc_listen("127.0.0.1:0".parse().unwrap());
+    let server = ApiServer::start(cfg).unwrap();
+    let conn =
+        ClientConn::connect(server.rpc_addr().unwrap(), ClientConnectConfig::default()).unwrap();
+    (server, log, EdgeServiceClient::new(conn))
+}
+
+fn end_job(log: &SharedShardLog, id: JobId, reason: ExitReason, snapshot: Option<[u8; 32]>) {
+    let placement = PlacementRecord::assigned(id, 7, Attempt(1), PlacementEpoch(1), 0, 0, 1);
+    log.append_placement(LeaderTerm(1), placement).unwrap();
+    if let Some(digest) = snapshot {
+        log.record_manifest_owner(id, digest).unwrap();
+    }
+    log.append_exit(
+        LeaderTerm(1),
+        ExitRecord {
+            record_version: RECORD_VERSION,
+            job_id: id,
+            worker_id: 7,
+            attempt: Attempt(1),
+            epoch: PlacementEpoch(1),
+            reason,
+            exit_code: 0,
+            exited_at_unix_ms: 2,
+            cpu_usec_total: 0,
+            mem_byte_ms_total: 0,
+        },
+    )
+    .unwrap();
+}
+
+#[test]
+fn restore_with_zero_digest_uses_the_stopped_jobs_current_snapshot() {
+    let (server, log, client) = sandbox_api();
+    let opts = CallOptions::default();
+    let snapshot = [0xab; 32];
+    for (n, digest) in [(1, Some(snapshot)), (2, None)] {
+        let job = client
+            .create_sandbox(&base_create_req([n; 16], ""), &opts)
+            .unwrap();
+        let id = JobId::new(job.job_shard, job.job_seq);
+        end_job(&log, id, ExitReason::Moved, digest);
+        let req = RestoreSandboxRequest {
+            request_id: [n + 2; 16],
+            manifest_digest: [0; 32],
+            mode: RestoreMode::Resume,
+            job_shard: id.shard,
+            job_seq: id.sequence,
+            tier: JobTier::OnDemand,
+            preemption: PreemptionOutcome::Move,
+            wait_ready: false,
+            cpu_millis: 0,
+            memory_mib: 0,
+            name: String::new(),
+        };
+        let result = client.restore_sandbox(&req, &opts);
+        if digest.is_some() {
+            let resumed = result.unwrap();
+            assert_eq!(JobId::new(resumed.job_shard, resumed.job_seq), id);
+            assert_eq!(
+                log.query_job(id).create_request.unwrap().manifest_digest,
+                snapshot
+            );
+        } else {
+            let err = result.unwrap_err();
+            assert_eq!(err.code, StatusCode::InvalidArgument);
+            let http = http_post_json(
+                server.local_addr(),
+                "/v1/sandboxes",
+                None,
+                &format!(r#"{{"mode":"resume","job_id":"{id}"}}"#),
+            );
+            assert_eq!(http.status, 400);
+            assert_eq!(
+                extract_json_str(&http.body, "message"),
+                Some(err.message.as_str())
+            );
+            assert_eq!(
+                err.message,
+                "manifest_digest is required to resume a stopped sandbox with no current snapshot"
+            );
+        }
+        let clone = RestoreSandboxRequest {
+            mode: RestoreMode::Clone,
+            ..req
+        };
+        assert_eq!(
+            client.restore_sandbox(&clone, &opts).unwrap_err().code,
+            StatusCode::InvalidArgument
+        );
+    }
+}
+
+#[test]
+fn get_and_list_report_killed_and_exited_reasons() {
+    let (_server, log, client) = sandbox_api();
+    let opts = CallOptions::default();
+    let mut ended = Vec::new();
+    for (n, reason, expected) in [
+        (1, ExitReason::Killed, SandboxExitReason::Killed),
+        (2, ExitReason::Exited, SandboxExitReason::Exited),
+    ] {
+        let job = client
+            .create_sandbox(&base_create_req([n; 16], ""), &opts)
+            .unwrap();
+        let id = JobId::new(job.job_shard, job.job_seq);
+        end_job(&log, id, reason, None);
+        let record = client
+            .get_sandbox(
+                &GetSandboxRequest {
+                    job_shard: id.shard,
+                    job_seq: id.sequence,
+                },
+                &opts,
+            )
+            .unwrap();
+        assert_eq!(record.exit_reason, expected);
+        ended.push((id, expected));
+    }
+    // Above 256 jobs the list uses shard summaries without per-job queries.
+    let mut filler = log.query_job(ended[0].0).create_request.unwrap();
+    for n in 0..255u128 {
+        filler.request_id = n.to_le_bytes();
+        log.append_create(Some(LeaderTerm(1)), filler, 1).unwrap();
+    }
+    for limit in [2, 257] {
+        let list = client
+            .list_sandboxes(&ListSandboxesRequest { limit }, &opts)
+            .unwrap();
+        assert_eq!(list.sandboxes.len(), limit as usize);
+        for ((id, reason), record) in ended.iter().zip(list.sandboxes) {
+            assert_eq!(JobId::new(record.job_shard, record.job_seq), *id);
+            assert_eq!(record.exit_reason, *reason);
+        }
+    }
+}
 
 #[test]
 fn plaintext_crud_wait_ready_and_terminate_against_mock_worker() {

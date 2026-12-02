@@ -348,14 +348,12 @@ fn stale_delayed_resume_against_older_incarnation_returns_409_and_does_not_roll_
             winning.request_id = [0x99; 16];
             winning.job_id = job_id;
             winning.manifest_digest = m1;
-            winning.flags = winning.flags.with_resume_require_stopped(false);
             winning.flags = rvisor_protocol::CreateFlags::new(
                 CreateMode::Resume,
                 winning.flags.tier().unwrap(),
                 winning.flags.preemption_outcome().unwrap(),
                 winning.flags.region_pinned(),
-            )
-            .with_resume_require_stopped(true);
+            );
             winning.expected_incarnation = 1;
             shared_for_hook
                 .append_create(Some(LeaderTerm(1)), winning, 3_000)

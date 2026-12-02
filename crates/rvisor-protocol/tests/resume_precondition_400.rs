@@ -24,8 +24,7 @@ fn base_resume_request() -> JobCreateRequest {
             JobTier::OnDemand,
             PreemptionOutcome::Stop,
             false,
-        )
-        .with_resume_require_stopped(true),
+        ),
         policy_id: 7,
         affinity_hint: AffinityHint::default(),
         job_id: JobId::new(1, 9),
@@ -73,7 +72,6 @@ fn base_create_request() -> JobCreateRequest {
 #[test]
 fn resume_precondition_fields_round_trip_in_fixed_256_byte_layout() {
     let req = base_resume_request();
-    assert!(req.flags.resume_require_stopped());
     assert_eq!(req.validate(), Ok(()));
 
     let wire = req.encode().expect("valid resume precondition record");
@@ -84,21 +82,17 @@ fn resume_precondition_fields_round_trip_in_fixed_256_byte_layout() {
 
     let decoded = JobCreateRequest::decode(&wire).expect("decode resume precondition record");
     assert_eq!(decoded, req);
-    assert!(decoded.flags.resume_require_stopped());
     assert_eq!(decoded.expected_incarnation, 5);
 
-    // Clearing the flag and zeroing expected_incarnation yields legacy unconstrained resume.
     let mut legacy = req;
-    legacy.flags = legacy.flags.with_resume_require_stopped(false);
     legacy.expected_incarnation = 0;
-    assert!(!legacy.flags.resume_require_stopped());
     let legacy_wire = legacy.encode().unwrap();
     assert!(legacy_wire[160..256].iter().all(|&b| b == 0));
     assert_eq!(JobCreateRequest::decode(&legacy_wire).unwrap(), legacy);
 }
 
 #[test]
-fn create_mode_rejects_expected_incarnation_and_resume_require_stopped() {
+fn create_mode_rejects_expected_incarnation() {
     let mut req = base_create_request();
     req.expected_incarnation = 1;
     assert!(matches!(req.validate(), Err(WireError::InvalidField(_))));
@@ -110,25 +104,18 @@ fn create_mode_rejects_expected_incarnation_and_resume_require_stopped() {
         JobCreateRequest::decode(&wire),
         Err(WireError::InvalidField(_))
     ));
+}
 
-    let mut req_flag = base_create_request();
-    req_flag.flags = req_flag.flags.with_resume_require_stopped(true);
-    assert!(matches!(
-        req_flag.flags.validate(),
-        Err(WireError::InvalidField(_))
-    ));
-    assert!(matches!(
-        req_flag.validate(),
-        Err(WireError::InvalidField(_))
-    ));
-    assert!(matches!(req_flag.encode(), Err(WireError::InvalidField(_))));
-
-    let mut wire_flag = base_create_request().encode().unwrap();
-    wire_flag[112..116].copy_from_slice(&req_flag.flags.raw().to_le_bytes());
-    assert!(matches!(
-        JobCreateRequest::decode(&wire_flag),
-        Err(WireError::InvalidField(_))
-    ));
+#[test]
+fn reserved_bit_3_is_readable_and_cleared_on_new_resumes() {
+    for req in [base_resume_request(), base_create_request()] {
+        let mut wire = req.encode().unwrap();
+        assert_eq!(wire[112] & 8, 0);
+        wire[112] |= 8;
+        let decoded = JobCreateRequest::decode(&wire).unwrap();
+        assert_eq!(decoded.validate(), Ok(()));
+        assert_eq!(decoded.flags.for_resume().raw(), req.flags.raw() | 1);
+    }
 }
 
 #[test]

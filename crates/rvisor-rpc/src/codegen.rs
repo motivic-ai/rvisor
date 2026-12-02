@@ -31,6 +31,7 @@ pub struct EnumDef {
 pub struct FieldDef {
     pub name: String,
     pub ty: String,
+    pub doc: Option<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -79,7 +80,8 @@ pub fn parse_schema(raw: &str) -> Result<Schema, String> {
 
     let mut cur = Section::None;
     for raw_line in raw.lines() {
-        let line = raw_line.split('#').next().unwrap_or("").trim();
+        let (line, comment) = raw_line.split_once('#').unwrap_or((raw_line, ""));
+        let line = line.trim();
         if line.is_empty() {
             continue;
         }
@@ -145,8 +147,9 @@ pub fn parse_schema(raw: &str) -> Result<Schema, String> {
             }
             Section::Message(m) => {
                 if line.starts_with('{') {
-                    let (n, ty) = parse_inline_field(line)?;
-                    m.fields.push(FieldDef { name: n, ty });
+                    let (name, ty) = parse_inline_field(line)?;
+                    let doc = (!comment.trim().is_empty()).then(|| comment.trim().to_owned());
+                    m.fields.push(FieldDef { name, ty, doc });
                 } else if let Some((k, v)) = line.split_once('=')
                     && k.trim() == "name"
                 {
@@ -345,6 +348,9 @@ pub fn emit_rust_with_wire_path(schema: &Schema, wire_path: &str) -> String {
         let _ = writeln!(out, "#[derive(Clone, Debug, Eq, PartialEq)]");
         let _ = writeln!(out, "pub struct {} {{", msg.name);
         for f in &msg.fields {
+            if let Some(doc) = &f.doc {
+                let _ = writeln!(out, "    /// {doc}");
+            }
             let _ = writeln!(out, "    pub {}: {},", f.name, rust_type(&f.ty));
         }
         out.push_str("}\n\n");
