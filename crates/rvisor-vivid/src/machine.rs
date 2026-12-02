@@ -64,13 +64,16 @@ pub struct ExitCounters {
     pub queue_notify_exits: u64,
 }
 
-/// Ring capacities for a Vivid [`Machine`]'s primary virtio console device.
+/// Configuration for a Vivid [`Machine`]'s primary virtio console device.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ConsoleConfig {
     /// Fixed byte capacity of the guest-to-host output ring (must be non-zero).
     pub output_capacity: usize,
     /// Fixed byte capacity of the host-to-guest input ring (must be non-zero).
     pub input_capacity: usize,
+    /// Receive virtqueue size (power of two in `2..=QUEUE_MAX_SIZE`). Each entry costs the guest
+    /// one page and one notification when the driver binds, and bounds host input bytes in flight.
+    pub input_queue_size: u16,
 }
 
 /// Configuration for building a Vivid machine.
@@ -81,7 +84,7 @@ pub struct MachineConfig {
     pub vcpus: u8,
     /// Extra kernel command-line arguments appended after the machine's own arguments.
     pub extra_cmdline: String,
-    /// Ring capacities for the primary virtio console device (`hvc0`).
+    /// Configuration for the primary virtio console device (`hvc0`).
     pub console: ConsoleConfig,
     /// Optional virtio block device attached as the root disk (`/dev/vda`).
     pub root_disk: Option<Block<Box<dyn BlockBackend>>>,
@@ -730,6 +733,7 @@ impl<A: private::VividArch> Machine<A> {
         let (console_dev, console_handle) = Console::new(
             config.console.output_capacity,
             config.console.input_capacity,
+            config.console.input_queue_size,
         )?;
 
         let kvm = Kvm::open().map_err(Error::Platform)?;
@@ -1420,7 +1424,7 @@ mod tests {
             GuestMemory::new([(GuestAddress(TEST_RAM_BASE), Arc::new(ram))]).expect("GuestMemory"),
         );
 
-        let (console, handle) = Console::new(ring_cap, in_ring_cap).expect("Console::new");
+        let (console, handle) = Console::new(ring_cap, in_ring_cap, q_size).expect("Console::new");
         let mut transport = MmioTransport::new(Box::new(console)).expect("MmioTransport::new");
         let irq = IrqFdInterrupt {
             fd: EventFd::new().expect("irq EventFd"),
