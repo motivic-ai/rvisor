@@ -21,10 +21,11 @@ use rvisor_ring::{
     DEFAULT_SPIN_ITERS, MemfdRegion, RingConfig, RingPair, RingPairConfig, SpinPolicy,
 };
 use rvisor_worker_pager::{
-    ExternalRangeStoreFetcher, PAGER_CLIENT_SPIN_BUDGET, PAGER_PROTO_VERSION, PagerBlobStore,
-    PagerCacheBlobStore, PagerClient, PagerConfig, PagerDaemon, PagerError, PrefetchRange,
-    SandboxRegistration, VerifyMode, VolumeRelayBackend, WorkingSetList, WorkingSetRecorder,
-    apply_working_set_prefetch, default_pager_ring_config, file_charge, run_pager_main,
+    CacheAccountingMode, CacheConfig, ExternalRangeStoreFetcher, PAGER_CLIENT_SPIN_BUDGET,
+    PAGER_PROTO_VERSION, PagerBlobStore, PagerCache, PagerCacheBlobStore, PagerClient, PagerConfig,
+    PagerDaemon, PagerError, PrefetchRange, SandboxRegistration, VerifyMode, VolumeRelayBackend,
+    WorkingSetList, WorkingSetRecorder, apply_working_set_prefetch, default_pager_ring_config,
+    file_charge, run_pager_main,
 };
 
 // ---------------------------------------------------------------------------
@@ -225,6 +226,218 @@ fn seed_blob_with_sidecar(store: &dyn PagerBlobStore, data: &[u8]) -> BlobId {
     store.put(&id, data).unwrap();
     store.put_leaf_manifest_sidecar(&id, &manifest).unwrap();
     id
+}
+
+#[test]
+fn verified_whole_get_serves_every_unit_and_survives_restart() {
+    for mode in [VerifyMode::Eager, VerifyMode::Lazy] {
+        let dir = TempDir::new("whole-restart");
+        let store = Arc::new(CountingStore::new(
+            LocalDirStore::open(dir.path().join("store")).unwrap(),
+        ));
+        let unit = DEFAULT_LEAF_SIZE as usize;
+        let data = deterministic_bytes(3 * unit + 17, 47);
+        let (id, _) = LeafManifest::compute(BlobClass::Data, &data, DEFAULT_LEAF_SIZE).unwrap();
+        store.put(&id, &data).unwrap();
+        let mut config = CacheConfig::new(dir.path().join("cache"));
+        config.fetch_unit_bytes = unit;
+        config.verify_mode = mode;
+        config.boot_id_override = Some("boot".into());
+        let job = JobId::new(1, 20);
+        let cache = PagerCache::open(config.clone(), store.clone()).unwrap();
+        let resolved = cache.resolve(job, id, unit as u64, 4096).unwrap();
+        assert!(read_at_exact(&resolved.file, 0, data.len()) == data);
+        assert!((0..4).all(|u| cache.is_unit_present(&id, u)));
+        assert_eq!((store.get_calls(), store.get_range_calls()), (1, 1));
+        assert_eq!(store.bytes_read(), data.len() as u64 + 8192);
+        assert_eq!(cache.stats().upstream_fetches, 0);
+
+        store.reset_counters();
+        drop(cache.resolve(job, id, 0, 4096).unwrap());
+        drop(resolved);
+        drop(cache);
+        let cache = PagerCache::open(config, store.clone()).unwrap();
+        assert_eq!(cache.stats().recovered_units, 4);
+        let tail = cache.resolve(job, id, (3 * unit) as u64, 17).unwrap();
+        assert!(read_at_exact(&tail.file, 0, data.len()) == data);
+        assert_eq!(store.get_calls() + store.get_range_calls(), 0);
+        assert_eq!(store.head_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(store.sidecar_get_calls.load(Ordering::Relaxed), 0);
+    }
+}
+
+#[test]
+fn concurrent_resolves_share_verified_whole_get() {
+    let dir = TempDir::new("whole-concurrent");
+    let store = Arc::new(CountingStore::new(
+        LocalDirStore::open(dir.path().join("store")).unwrap(),
+    ));
+    let unit = DEFAULT_LEAF_SIZE as usize;
+    let data = deterministic_bytes(3 * unit, 48);
+    let (id, _) = LeafManifest::compute(BlobClass::Data, &data, DEFAULT_LEAF_SIZE).unwrap();
+    store.put(&id, &data).unwrap();
+    store.set_range_delay(Duration::from_millis(50));
+    let mut config = CacheConfig::new(dir.path().join("cache"));
+    config.fetch_unit_bytes = unit;
+    let cache = PagerCache::open(config, store.clone()).unwrap();
+    let start = Barrier::new(2);
+    thread::scope(|scope| {
+        for index in 0..2 {
+            let (cache, start, data) = (&cache, &start, &data);
+            scope.spawn(move || {
+                start.wait();
+                let offset = (index * unit) as u64;
+                let resolved = cache
+                    .resolve(JobId::new(1, index as u64), id, offset, 4096)
+                    .unwrap();
+                assert_eq!(
+                    read_at_exact(&resolved.file, offset, 4096),
+                    data[index * unit..index * unit + 4096]
+                );
+            });
+        }
+    });
+    assert_eq!((store.get_calls(), store.get_range_calls()), (1, 1));
+    assert_eq!(store.bytes_read(), data.len() as u64 + 8192);
+    assert_eq!(cache.stats().upstream_fetches, 0);
+}
+
+#[test]
+fn sidecar_and_trusted_reads_fill_only_the_requested_unit() {
+    let unit = DEFAULT_LEAF_SIZE as usize;
+    let data = deterministic_bytes(3 * unit, 49);
+    for mode in [VerifyMode::Eager, VerifyMode::SkipTrusted] {
+        let dir = TempDir::new("range-only");
+        let store = Arc::new(CountingStore::new(
+            LocalDirStore::open(dir.path().join("store")).unwrap(),
+        ));
+        let id = if mode == VerifyMode::Eager {
+            seed_blob_with_sidecar(store.as_ref(), &data)
+        } else {
+            let (id, _) = LeafManifest::compute(BlobClass::Data, &data, DEFAULT_LEAF_SIZE).unwrap();
+            store.put(&id, &data).unwrap();
+            id
+        };
+        let mut config = CacheConfig::new(dir.path().join("cache"));
+        config.fetch_unit_bytes = unit;
+        config.verify_mode = mode;
+        let cache = PagerCache::open(config, store.clone()).unwrap();
+        let resolved = cache
+            .resolve(JobId::new(1, 22), id, unit as u64, 4096)
+            .unwrap();
+        assert_eq!(
+            read_at_exact(&resolved.file, unit as u64, unit),
+            data[unit..2 * unit]
+        );
+        assert!(!cache.is_unit_present(&id, 0));
+        assert!(!cache.is_unit_present(&id, 2));
+        assert_eq!(store.get_calls(), 0);
+        assert_eq!(
+            store.get_range_calls(),
+            1 + u64::from(mode == VerifyMode::SkipTrusted)
+        );
+        assert_eq!(cache.stats().upstream_bytes_fetched, unit as u64);
+    }
+}
+
+#[test]
+fn corrupt_whole_get_leaves_no_entry_or_manifest() {
+    let unit = DEFAULT_LEAF_SIZE as usize;
+    let data = deterministic_bytes(3 * unit, 50);
+    for mode in [VerifyMode::Eager, VerifyMode::Lazy] {
+        let dir = TempDir::new("whole-corrupt");
+        let store = Arc::new(CountingStore::new(
+            LocalDirStore::open(dir.path().join("store")).unwrap(),
+        ));
+        let (id, _) = LeafManifest::compute(BlobClass::Data, &data, DEFAULT_LEAF_SIZE).unwrap();
+        store.put(&id, &data).unwrap();
+        store.set_corrupt_byte(Some((id, 2 * unit as u64)));
+        let mut config = CacheConfig::new(dir.path().join("cache"));
+        config.fetch_unit_bytes = unit;
+        config.verify_mode = mode;
+        let cache = PagerCache::open(config, store.clone()).unwrap();
+        assert!(matches!(
+            cache.resolve(JobId::new(1, 23), id, 0, 4096),
+            Err(PagerError::VerificationFailed(_))
+        ));
+        assert_eq!((store.get_calls(), store.get_range_calls()), (1, 1));
+        assert_eq!(cache.stats().verify_failures, 1);
+        assert_eq!(cache.stats().accounted_bytes, 0);
+        assert_eq!(cache.stats().metadata_entries, 0);
+        for path in [
+            cache.blob_file_path(&id),
+            cache.presence_file_path(&id),
+            cache.manifest_file_path(&id),
+        ] {
+            assert!(!path.unwrap().exists());
+        }
+    }
+}
+
+#[test]
+fn whole_get_respects_cache_job_and_tenant_budgets() {
+    let unit = DEFAULT_LEAF_SIZE as u64;
+    let len = 3 * unit;
+    let data = deterministic_bytes(len as usize, 51);
+    let (id, _) = LeafManifest::compute(BlobClass::Data, &data, DEFAULT_LEAF_SIZE).unwrap();
+    for mode in [
+        CacheAccountingMode::FullBlob,
+        CacheAccountingMode::PresentUnits,
+    ] {
+        // Enough capacity, or exactly one unit available in each of the three budgets.
+        for (cache_limit, job_limit, tenant_limit) in [
+            (2 * len, u64::MAX, u64::MAX),
+            (unit, u64::MAX, u64::MAX),
+            (2 * len, unit, u64::MAX),
+            (2 * len, u64::MAX, unit),
+        ] {
+            let dir = TempDir::new("whole-budget");
+            let store = Arc::new(CountingStore::new(
+                LocalDirStore::open(dir.path().join("store")).unwrap(),
+            ));
+            store.put(&id, &data).unwrap();
+            let mut config = CacheConfig::new(dir.path().join("cache"));
+            config.fetch_unit_bytes = unit as usize;
+            config.accounting_mode = mode;
+            config.max_cache_bytes = cache_limit;
+            config.max_job_bytes = Some(job_limit);
+            config.max_tenant_bytes = Some(tenant_limit);
+            let cache = PagerCache::open(config, store.clone()).unwrap();
+            let job = JobId::new(1, 24);
+            cache.register_job_tenant(job, 9);
+            let resolved = cache.resolve(job, id, unit, 4096);
+            if mode == CacheAccountingMode::FullBlob && (job_limit == unit || tenant_limit == unit)
+            {
+                assert!(matches!(resolved, Err(PagerError::QuotaExceeded(_))));
+                assert_eq!(cache.stats().cached_blobs, 0);
+                assert_eq!(cache.job_charged_bytes(job), 0);
+                assert_eq!(cache.tenant_bytes(9), 0);
+                continue;
+            }
+            let whole = cache_limit >= len && job_limit >= len && tenant_limit >= len;
+            assert_eq!(
+                read_at_exact(&resolved.unwrap().file, unit, 4096),
+                data[unit as usize..unit as usize + 4096]
+            );
+            assert_eq!(cache.is_unit_present(&id, 0), whole);
+            assert_eq!(cache.is_unit_present(&id, 2), whole);
+            assert!(cache.stats().accounted_bytes <= cache_limit);
+            let charged = if whole || mode == CacheAccountingMode::FullBlob {
+                len
+            } else {
+                unit
+            };
+            let job_charge = if mode == CacheAccountingMode::FullBlob {
+                file_charge(len, rvisor_worker_pager::JOB_CHARGE_UNIT)
+            } else {
+                charged
+            };
+            assert_eq!(cache.job_charged_bytes(job), job_charge);
+            assert_eq!(cache.tenant_bytes(9), charged);
+            assert_eq!((store.get_calls(), store.get_range_calls()), (1, 1));
+            assert_eq!(cache.stats().upstream_fetches, 0);
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
