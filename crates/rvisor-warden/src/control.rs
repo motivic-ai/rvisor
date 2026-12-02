@@ -579,7 +579,8 @@ where
         (None, None) => Arc::new(LocalDirStore::open(&args.blob_dir)?),
     };
     let store = crate::rootfs::layer_export_store(base_store, args.export_blob_dir.as_deref())?;
-    let (boot, options) = resolve_cold_boot_from_store(&store, &req.spec_blob)?;
+    let (boot, options) =
+        resolve_cold_boot_from_store(&store, &req.spec_blob, args.net_policy_enforced)?;
     if options.export_root && !args.volumes.is_empty() {
         return Err(WardenError::Cli(
             "the cold-boot spec asks for a root export, which cannot be combined with `--volume`"
