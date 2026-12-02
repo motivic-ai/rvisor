@@ -29,7 +29,7 @@ RVISOR_API_URL=http://127.0.0.1:<port> PYTHONPATH=python/src python3 e2e/run_e2e
 |---|---|---|
 | `g1` | Health, workers, create, cold-boot spec/image digests, spot/on-demand tiers, idempotent retry, get, list, terminate + wait (`exit_code == 0`, `exit_count == 1`), 404, context manager cleanup, `rvisor.App()`; with a seeded guest (`--worker real` or `RVISOR_SPEC_DIGEST`), every create boots it and `real_guest_ready_sigterm_exit0` prints `create_to_ready_ms` / `terminate_to_exit_ms` | Must pass |
 | `rpc` | `RVRP` v2 against `rvisor-infra-api --rpc-listen` via `RVISOR_RPC_URL`: `PING`, create/idempotent retry/get/list/terminate/wait on an RVRP-only client, HTTP<->RVRP consistency, `StreamExec`, bearer auth, 16 threads on one connection | Clean `SKIP` without `RVISOR_RPC_URL` unless `--strict` |
-| `m2` | `sb.exec(...)`, `sb.exec(..., snapshot=True)` | Clean `SKIP` unless `--strict` |
+| `m2` | `sb.exec(...)`, `sb.exec(..., snapshot=True)`, guest stdout/stderr/workdir/env & shared state, exec timeout (`408 exec_timeout`) + slot recovery | Clean `SKIP` unless `--strict` |
 | `m3` | `sb.snapshot(...)`, `rvisor.Sandbox(image=snap)`, `sb.fork()`, `rvisor.Sandbox.resume(...)` | Clean `SKIP` unless `--strict` |
 | `perf` | Create/terminate latency scoreboard (`p50`/`p95`/`p99`/`cycles/s`), `--save`/`--compare` diffs, optional 3-column `native \| runsc \| rvisor` comparison (`--runtime-bench`) | Must pass |
 
