@@ -3,6 +3,7 @@
 use super::*;
 use crate::diagnostics::CAPACITY;
 use crate::wire::{read_worker_frame_after_magic, write_worker_frame};
+use rvisor_infra_log::rpc::{ControlMessage, read_control_frame, write_control_frame};
 use rvisor_protocol::{JoinRequest, PROTOCOL_VERSION, TerminateStatus};
 use std::sync::Weak;
 
@@ -200,12 +201,14 @@ fn blocked_sink() {
     writer.join().unwrap();
 }
 
-#[test]
-fn poller_refusal_allows_renewal_while_stderr_is_blocked() {
-    let (shared, lines, _) = fixture(|_| {});
+fn with_blocked_stderr<T>(
+    diagnostics: &Diagnostics,
+    lines: mpsc::Receiver<Option<String>>,
+    test: impl FnOnce() -> T,
+) -> (T, String) {
     let (writing, entered) = mpsc::channel();
     let (resume, paused) = mpsc::channel();
-    let drops = shared.diagnostics.dropped.clone();
+    let drops = diagnostics.dropped.clone();
     let writer = thread::spawn(move || {
         let mut output = String::new();
         write_lines(lines, &drops, |line| {
@@ -220,49 +223,128 @@ fn poller_refusal_allows_renewal_while_stderr_is_blocked() {
         });
         output
     });
+    diagnostics.send("first".into());
+    entered.recv_timeout(LIMIT).expect("writer holds stderr");
+    let result = test();
+    resume.send(()).unwrap();
+    diagnostics.stop();
+    (result, writer.join().unwrap())
+}
+
+#[test]
+fn poller_refusal_allows_renewal_while_stderr_is_blocked() {
+    let (shared, lines, _) = fixture(|_| {});
     let poller = thread::spawn({
         let shared = shared.clone();
         move || run_log_poller(shared)
     });
 
-    let (reply, within_lease) = with_worker(&shared, |peer, join| {
+    let ((reply, within_lease), output) = with_worker(&shared, |peer, join| {
         let lease_deadline = shared.lock_state().workers[&join.worker_id].lease_expires_at;
-        shared.diagnostics.send("first".into());
-        entered.recv_timeout(LIMIT).expect("writer holds stderr");
-        shared
-            .log
-            .embedded()
-            .unwrap()
-            .append_create(
-                Some(LeaderTerm(1)),
-                sample_create_request(JobKind::Workflow),
-                100,
-            )
-            .unwrap();
-        let deadline = Instant::now() + LIMIT;
-        while shared.unsupported_kind_refusals.load(Ordering::Relaxed) == 0 {
-            assert!(
-                Instant::now() < deadline,
-                "poller did not reach its refusal"
-            );
-            thread::yield_now();
-        }
-        renew(peer, &join);
-        let reply = try_read(peer);
-        let within_lease = Instant::now() < lease_deadline;
-        resume.send(()).unwrap();
-        (reply, within_lease)
+        with_blocked_stderr(&shared.diagnostics, lines, || {
+            shared
+                .log
+                .embedded()
+                .unwrap()
+                .append_create(
+                    Some(LeaderTerm(1)),
+                    sample_create_request(JobKind::Workflow),
+                    100,
+                )
+                .unwrap();
+            let deadline = Instant::now() + LIMIT;
+            while shared.unsupported_kind_refusals.load(Ordering::Relaxed) == 0 {
+                assert!(
+                    Instant::now() < deadline,
+                    "poller did not reach its refusal"
+                );
+                thread::yield_now();
+            }
+            renew(peer, &join);
+            let reply = try_read(peer);
+            let within_lease = Instant::now() < lease_deadline;
+            (reply, within_lease)
+        })
     });
     stop_shared(&shared);
     poller.join().unwrap();
-    shared.diagnostics.stop();
-    let output = writer.join().unwrap();
     let (corr, msg) = reply.expect("worker reply while the sink held stderr");
     assert_eq!(corr, 9);
     assert!(matches!(msg, WorkerMessage::LeaseRenewResponse(r) if r.accepted));
     assert!(within_lease);
     assert!(
         output.contains("unsupported job kind JobKind::Workflow"),
+        "{output}"
+    );
+}
+
+#[test]
+fn slow_log_write_allows_the_next_renewal_while_stderr_is_blocked() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (drain_replied, drain_reply) = mpsc::channel();
+    let log_peer = thread::spawn(move || {
+        let log = SharedShardLog::new(ShardLog::in_memory(0, LeaderTerm(1)));
+        let (mut stream, _) = listener.accept().unwrap();
+        stream.set_read_timeout(Some(LIMIT)).unwrap();
+        stream.set_write_timeout(Some(LIMIT)).unwrap();
+        loop {
+            let (header, msg) = read_control_frame(&mut stream).unwrap();
+            let draining =
+                matches!(&msg, ControlMessage::RegisterWorker { worker } if worker.draining);
+            if draining {
+                // The RPC is already inside the timer. Keep it there through the bound.
+                drain_reply
+                    .recv_timeout(LIMIT)
+                    .expect("draining renewal answered");
+                thread::sleep(Duration::from_millis(251));
+            }
+            let reply = log.handle_control_message(msg).unwrap();
+            write_control_frame(&mut stream, header.correlation_id, &reply).unwrap();
+            if draining {
+                break;
+            }
+        }
+    });
+    let (remote, _) = RemoteLogHandle::connect(&addr.to_string()).unwrap();
+    let (diagnostics, lines) = Diagnostics::channel();
+    let log = LogHandle::remote(remote).with_diagnostics(diagnostics.clone());
+    let shared = Arc::new(test_shared(
+        SchedulerState::new(0, LeaderTerm(1), diagnostics),
+        log,
+    ));
+    let ((reply, within_lease), output) = with_worker(&shared, |peer, join| {
+        with_blocked_stderr(&shared.diagnostics, lines, || {
+            write_worker_frame(
+                peer,
+                &WorkerMessage::LeaseRenewRequest(LeaseRenewRequest {
+                    worker_id: join.worker_id,
+                    current_lease_term: join.lease_term,
+                    draining: true,
+                    drain_until_ms: 0,
+                }),
+                10,
+            )
+            .unwrap();
+            let (corr, msg) = try_read(peer).expect("draining renewal reply");
+            assert_eq!(corr, 10);
+            assert!(matches!(msg, WorkerMessage::LeaseRenewResponse(r) if r.accepted));
+            let deadline = shared.lock_state().workers[&join.worker_id].lease_expires_at;
+            drain_replied.send(()).unwrap();
+            renew(peer, &join);
+            let reply = try_read(peer);
+            (reply, Instant::now() < deadline)
+        })
+    });
+    log_peer.join().unwrap();
+    let (corr, msg) = reply.expect("following renewal reply while the sink held stderr");
+    assert_eq!(corr, 9);
+    assert!(matches!(msg, WorkerMessage::LeaseRenewResponse(r) if r.accepted));
+    assert!(within_lease);
+    assert!(
+        output.split_once("first\n").unwrap().1.lines().any(
+            |line| line.starts_with("rvisor-infra-scheduler: slow log write register_worker: ")
+        ),
         "{output}"
     );
 }

@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use crate::diagnostics::Diagnostics;
 use rvisor_infra_log::rpc::{RpcError, WorkerSummary};
 use rvisor_infra_log::{
     ExitOutcome, JobQueryStatus, JobState, LogClient, LogError, PendingCreatesBatch,
@@ -215,6 +216,13 @@ impl LogHandle {
             inner,
             slow: SlowWriteTimer::new(SLOW_LOG_PREFIX, SLOW_LOG_WRITE_BOUND),
         }
+    }
+
+    pub(crate) fn with_diagnostics(mut self, diagnostics: Diagnostics) -> Self {
+        self.slow = self
+            .slow
+            .with_sink(Arc::new(move |line| diagnostics.send(line.to_owned())));
+        self
     }
 
     /// The timer this handle was built with, made to report every call to `sink`.

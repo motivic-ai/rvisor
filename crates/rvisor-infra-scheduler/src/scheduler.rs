@@ -2129,6 +2129,7 @@ impl SchedulerServer {
         };
 
         let (diagnostics, lines) = Diagnostics::channel();
+        let log_handle = log_handle.with_diagnostics(diagnostics.clone());
         let mut initial_state = SchedulerState {
             batch_room_shards: config.batch_room_shards.max(1),
             exclusion_initial_backoff_ms: config.exclusion_initial_backoff_ms,
