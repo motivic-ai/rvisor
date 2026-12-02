@@ -8769,20 +8769,27 @@ mod x86_64_machine_tests {
             state
         };
         // The state with EAX[7:0] of its view's CPUID.80000008H replaced, and the header's digest;
-        // nothing when the view has no such leaf or the edit does not change its width.
+        // nothing when the view's extended range does not reach that leaf or lacks it.
         let with_bits = |state: &[u8], bits: u8| {
             let mut state = state.to_vec();
             let (view, end) = snapshot_section_bounds(&state)[4];
             let count = u32::from_le_bytes(state[view + 4..view + 8].try_into().unwrap()) as usize;
-            let leaf = state[view + 8..view + 8 + count * 28]
+            let entries = state[view + 8..view + 8 + count * 28]
                 .as_chunks_mut::<28>()
-                .0
+                .0;
+            let word = |e: &[u8; 28], i: usize| u32::from_le_bytes(e[i..i + 4].try_into().unwrap());
+            let reaches = entries
+                .iter()
+                .any(|e| word(e, 0) == 0x8000_0000 && word(e, 12) >= 0x8000_0008);
+            let leaf = entries
                 .iter_mut()
-                .find(|entry| entry[..4] == 0x8000_0008u32.to_le_bytes())?;
+                .find(|e| word(e, 0) == 0x8000_0008)
+                .filter(|_| reaches)?;
             leaf[12] = bits;
             let digest = sha2::Sha256::digest([&state[..8], &state[view..end]].concat());
             state[12..44].copy_from_slice(&digest);
-            (X86_64::gpa_bits(&state[view..end]) == Ok(bits)).then_some(state)
+            assert_eq!(X86_64::gpa_bits(&state[view..end]), Ok(bits));
+            Some(state)
         };
         let restores = |state: &[u8], lens: &[u64]| {
             [
@@ -8840,7 +8847,9 @@ mod x86_64_machine_tests {
         // Saved views narrower than the built one, from a machine whose two devices fit.
         let lens = [PMEM_ALIGN, 1 << 32];
         if start + PMEM_ALIGN + (1 << 32) > limit {
-            eprintln!("{bits} bits leave no room for 2 MiB and 4 GiB devices: saved cases not run");
+            eprintln!(
+                "{bits} bits leave no room for 2 MiB and 4 GiB devices: saved device cases not run"
+            );
             return;
         }
         let seed = saved(&lens);
