@@ -164,6 +164,9 @@ pub struct PassthroughFd {
     pub open_flags: u32,
     /// Marks a descriptor whose state cannot be checkpointed.
     pub non_savable: bool,
+    /// Marks a `/dev/nvidia-uvm` descriptor that had live mappings before a warden upgrade
+    /// whose `MappingHold`s were not transferred.
+    pub uvm_mappings_untracked: bool,
 }
 
 /// Errors returned by the passthrough device framework and broker boundary.
@@ -1239,6 +1242,7 @@ impl<B: BrokerTransport> PassthroughDevice<B> {
             capabilities,
             open_flags: flags,
             non_savable,
+            uvm_mappings_untracked: false,
         };
         self.fds
             .write()
@@ -1269,6 +1273,7 @@ impl<B: BrokerTransport> PassthroughDevice<B> {
             capabilities,
             open_flags,
             non_savable,
+            uvm_mappings_untracked: false,
         };
         self.fds
             .write()

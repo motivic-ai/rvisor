@@ -2,6 +2,7 @@
 
 //! Benchmark harness, null worker, load generator, and join/drain/runtime scoreboards.
 
+pub mod chatter;
 pub mod create;
 pub mod cutover;
 pub mod drain;
@@ -22,6 +23,7 @@ pub fn version_string() -> String {
     format!("rvisor-bench {BINARY_VERSION_TAG}")
 }
 
+pub use chatter::{ChatterBody, ChatterConfig, ChatterSummary, run_chatter};
 pub use create::{CreateBenchConfig, run_create_scoreboard};
 pub use cutover::{
     CutoverBenchConfig, CutoverReport, CutoverRow, LatencyStats, SingleCutoverSample,
