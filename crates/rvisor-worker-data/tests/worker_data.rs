@@ -2196,20 +2196,21 @@ fn colliding_folded_job_ids_isolate_ring_cursors_and_upstream_identity() {
         .iter()
         .find(|r| r.name == "shared-ring")
         .expect("shared-ring in the exported state");
-    let mut cursors: Vec<(JobId, u64, u64)> = ring_snap
+    let cursors: Vec<(JobId, u64, u64)> = ring_snap
         .state
         .cursors
         .iter()
         .map(|c| (c.job_id, c.reader_id, c.next_seq))
         .collect();
-    cursors.sort();
-    let mut want = vec![
-        (job_a, SHARED_READER_ID, 5),
-        (job_b, SHARED_READER_ID, 2),
-        (job_c, SHARED_READER_ID, 3),
-    ];
-    want.sort();
-    assert_eq!(cursors, want);
+    // Exported in order of (shard, sequence).
+    assert_eq!(
+        cursors,
+        [
+            (job_a, SHARED_READER_ID, 5),
+            (job_c, SHARED_READER_ID, 3),
+            (job_b, SHARED_READER_ID, 2),
+        ]
+    );
 
     client_a_reconnected.close();
     client_b_reconnected.close();

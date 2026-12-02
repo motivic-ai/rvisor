@@ -1593,7 +1593,7 @@ fn rvdr_hello_v2_bytes_are_pinned_and_decoded_by_the_worker() {
 
     let job = JobId::new(0x1234, 0x0123_4567_89ab_cdef);
     let mut frame = Vec::new();
-    rvisor_warden_data::proto::encode_hello_into(&mut frame, 0x0807_0605_0403_0201, 2, 2, job)
+    rvisor_warden_data::proto::encode_hello_into(&mut frame, 0x0807_0605_0403_0201, 1, 2, job)
         .unwrap();
     #[rustfmt::skip]
     let want: [u8; 34] = [
@@ -1603,7 +1603,7 @@ fn rvdr_hello_v2_bytes_are_pinned_and_decoded_by_the_worker() {
         0x01,
         0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08,
         14, 0, 0, 0,
-        0x02, 0x00,
+        0x01, 0x00,
         0x02, 0x00,
         0x34, 0x12, 0xef, 0xcd, 0xab, 0x89, 0x67, 0x45, 0x23, 0x01,
     ];
@@ -1616,7 +1616,7 @@ fn rvdr_hello_v2_bytes_are_pinned_and_decoded_by_the_worker() {
             min_version,
             max_version,
             job_id,
-        } => assert_eq!((min_version, max_version, job_id), (2, 2, job)),
+        } => assert_eq!((min_version, max_version, job_id), (1, 2, job)),
         other => panic!("not a Hello: {other:?}"),
     }
 }
