@@ -572,6 +572,7 @@ struct WorkerEntry {
     worker_id: WorkerId,
     identity: String,
     listen_addr: String,
+    tunnel_addr: String,
     probe: HostProbe,
     shape_class: ShapeClassId,
     locality: WorkerLocality,
@@ -605,6 +606,7 @@ impl WorkerEntry {
             worker_id: self.worker_id,
             identity: self.identity.clone(),
             listen_addr: self.listen_addr.clone(),
+            tunnel_addr: self.tunnel_addr.clone(),
             arch: self.probe.arch,
             lease_term: self.lease_term,
             total_cpu_millis: self.probe.total_cpu_millis,
@@ -1176,8 +1178,8 @@ impl SchedulerState {
                         unsupported_kind_refusals.load(Ordering::Relaxed)
                     };
                     eprintln!(
-                        "rvisor-infra-scheduler: refusing job {}:{} in placement queue: {err} (total_unsupported_kind_refusals={count})",
-                        job_id.shard, job_id.sequence
+                        "rvisor-infra-scheduler: refusing job {} in placement queue: {err} (total_unsupported_kind_refusals={count})",
+                        job_id
                     );
                 }
                 continue;
@@ -1223,6 +1225,8 @@ impl SchedulerState {
                                     attempt,
                                     exit_code: -1,
                                     exited_at_unix_ms: unix_ms(),
+                                    cpu_usec_total: 0,
+                                    mem_byte_ms_total: 0,
                                 },
                                 format!(
                                     "all live workers remained excluded for {}ms",
@@ -1373,8 +1377,8 @@ impl SchedulerState {
                             unsupported_kind_refusals.load(Ordering::Relaxed)
                         };
                         eprintln!(
-                            "rvisor-infra-scheduler: refusing job {}:{} in dispatch build: {err} (total_unsupported_kind_refusals={count})",
-                            cand.job_id.shard, cand.job_id.sequence
+                            "rvisor-infra-scheduler: refusing job {} in dispatch build: {err} (total_unsupported_kind_refusals={count})",
+                            cand.job_id
                         );
                     }
                     continue;
@@ -1415,8 +1419,15 @@ impl SchedulerState {
                 control_endpoint: None,
             });
 
-            let placement_record =
-                PlacementRecord::assigned(cand.job_id, worker_id, attempt, epoch, 0, 0);
+            let placement_record = PlacementRecord::assigned(
+                cand.job_id,
+                worker_id,
+                attempt,
+                epoch,
+                0,
+                0,
+                unix_now_ms(),
+            );
 
             dispatches.push(DispatchItem {
                 job_id: cand.job_id,
@@ -2013,7 +2024,7 @@ impl SchedulerServer {
                     .map_err(|e| io::Error::other(format!("failed to open shard log: {e}")))?;
                 let shared_log = SharedShardLog::new(shard_log);
                 let (sid, term, _) = shared_log.ping();
-                (LogHandle::Embedded(shared_log), sid, term)
+                (LogHandle::embedded_log(shared_log), sid, term)
             }
             LogMode::EmbeddedInMemory {
                 shard_id,
@@ -2022,15 +2033,15 @@ impl SchedulerServer {
                 let shard_log = ShardLog::in_memory(shard_id, leader_term);
                 let shared_log = SharedShardLog::new(shard_log);
                 let (sid, term, _) = shared_log.ping();
-                (LogHandle::Embedded(shared_log), sid, term)
+                (LogHandle::embedded_log(shared_log), sid, term)
             }
             LogMode::EmbeddedShared(shared_log) => {
                 let (sid, term, _) = shared_log.ping();
-                (LogHandle::Embedded(shared_log), sid, term)
+                (LogHandle::embedded_log(shared_log), sid, term)
             }
             LogMode::Remote { addr } => {
                 let (remote, (sid, term, _)) = RemoteLogHandle::connect(&addr)?;
-                (LogHandle::Remote(remote), sid, term)
+                (LogHandle::remote(remote), sid, term)
             }
         };
 
@@ -2474,8 +2485,8 @@ impl SchedulerServer {
                     let rec = placement_exit(job_id, a, reason);
                     let msg = (reason == ExitReason::Failed).then(|| {
                         format!(
-                            "worker {worker_id} rejoined under lease {} without job {}:{}",
-                            lease_term.0, job_id.shard, job_id.sequence
+                            "worker {worker_id} rejoined under lease {} without job {}",
+                            lease_term.0, job_id
                         )
                     });
                     job.exiting = true;
@@ -3251,6 +3262,16 @@ fn handle_worker_connection(
         return;
     };
 
+    // 2b. Validate tunnel_addr before registering: non-empty values must parse as a socket
+    //     address with a non-unspecified IP and a non-zero port so peers can send traffic to it.
+    if let Err(msg) = rvisor_infra_membership::validate_tunnel_addr(&join_req.tunnel_addr) {
+        eprintln!(
+            "rvisor-infra-scheduler: refusing worker join (identity={:?}): {msg}",
+            join_req.identity
+        );
+        return;
+    }
+
     // 3. Check shutdown & assign unique non-zero WorkerId + strictly monotonic LeaseTerm
     //    WITHOUT publishing to `state.workers` or evicting any older connection yet.
     let (worker_id, lease_term, lease_expires_at) = {
@@ -3360,6 +3381,7 @@ fn handle_worker_connection(
                 worker_id,
                 identity: join_req.identity,
                 listen_addr: join_req.listen_addr,
+                tunnel_addr: join_req.tunnel_addr,
                 probe: join_req.probe,
                 shape_class,
                 locality,
@@ -4049,8 +4071,8 @@ fn handle_exit_report(
             .is_some_and(|j| j.request.kind == JobKind::ImageBuild);
         if is_image_build {
             eprintln!(
-                "rvisor-infra-scheduler: recording ExitReason::Moved as Failed for JobKind::ImageBuild {}:{} from worker {}",
-                rec.job_id.shard, rec.job_id.sequence, session_worker_id
+                "rvisor-infra-scheduler: recording ExitReason::Moved as Failed for JobKind::ImageBuild {} from worker {}",
+                rec.job_id, session_worker_id
             );
             rec.reason = ExitReason::Failed;
             rec.exit_code = -1;
@@ -4084,8 +4106,8 @@ fn commit_exit(shared: &SchedulerShared, rec: ExitRecord, result: Option<BlobId>
             Ok(()) => result,
             Err(reason) => {
                 eprintln!(
-                    "rvisor-infra-scheduler: dropping unusable exit result for {}:{} ({}): appending exit without result",
-                    rec.job_id.shard, rec.job_id.sequence, reason
+                    "rvisor-infra-scheduler: dropping unusable exit result for {} ({}): appending exit without result",
+                    rec.job_id, reason
                 );
                 None
             }
@@ -4361,6 +4383,8 @@ fn placement_exit(job_id: JobId, a: &ActivePlacement, reason: ExitReason) -> Exi
         attempt: a.attempt,
         exit_code: -1,
         exited_at_unix_ms: unix_ms(),
+        cpu_usec_total: 0,
+        mem_byte_ms_total: 0,
     }
 }
 
@@ -4594,8 +4618,8 @@ fn run_log_poller(shared: Arc<SchedulerShared>) {
                                         RefusalKind::from_spawn_error(err),
                                     ) {
                                         eprintln!(
-                                            "rvisor-infra-scheduler: refusing job {}:{} at log_index {}: {err}",
-                                            item.job_id.shard, item.job_id.sequence, item.log_index
+                                            "rvisor-infra-scheduler: refusing job {} at log_index {}: {err}",
+                                            item.job_id, item.log_index
                                         );
                                     }
                                 } else {
@@ -4644,8 +4668,8 @@ fn run_log_poller(shared: Arc<SchedulerShared>) {
                                         .fetch_add(1, Ordering::Relaxed)
                                         .saturating_add(1);
                                     eprintln!(
-                                        "rvisor-infra-scheduler: refusing job {}:{} at log_index {}: {err} (total_refusals={count})",
-                                        item.job_id.shard, item.job_id.sequence, item.log_index
+                                        "rvisor-infra-scheduler: refusing job {} at log_index {}: {err} (total_refusals={count})",
+                                        item.job_id, item.log_index
                                     );
                                 }
                             }
@@ -4785,6 +4809,8 @@ pub fn build_spawn_item(
         },
         deadline_unix_ms: req.deadline_unix_ms,
         tenant_id: req.tenant_id,
+        environment_id: req.environment_id,
+        mesh_ids: req.mesh_ids,
     })
 }
 
@@ -4849,6 +4875,9 @@ mod tests {
             job_id: JobId::ZERO,
             batch_start_deadline_unix_ms: 0,
             expected_incarnation: 0,
+            environment_id: 0,
+            mesh_ids: [0; 4],
+            attribution_id: [0; 16],
         }
     }
 
@@ -4869,7 +4898,9 @@ mod tests {
         assert_eq!(validate_schedulable_kind(JobKind::Function), Ok(()));
         assert_eq!(validate_schedulable_kind(JobKind::ImageBuild), Ok(()));
 
-        let sandbox_req = sample_create_request(JobKind::Sandbox);
+        let mut sandbox_req = sample_create_request(JobKind::Sandbox);
+        sandbox_req.environment_id = 42;
+        sandbox_req.mesh_ids = [1u64 << 63 | 10, 1u64 << 63 | 20, 0, 0];
         let item = build_spawn_item(
             JobId::new(0, 1),
             &sandbox_req,
@@ -4878,6 +4909,8 @@ mod tests {
         )
         .expect("JobKind::Sandbox should build SpawnItem");
         assert_eq!(item.job_id, JobId::new(0, 1));
+        assert_eq!(item.environment_id, 42);
+        assert_eq!(item.mesh_ids, [1u64 << 63 | 10, 1u64 << 63 | 20, 0, 0]);
 
         let fn_req = JobCreateRequest {
             tenant_id: 99,
@@ -5106,6 +5139,7 @@ mod tests {
                     worker_id,
                     identity: "w1".into(),
                     listen_addr: addr.to_string(),
+                    tunnel_addr: String::new(),
                     probe,
                     shape_class: DEFAULT_JOIN_SHAPE_CLASS,
                     locality: WorkerLocality::default(),
@@ -5147,10 +5181,7 @@ mod tests {
                 telemetry_interval_ms: 1_000,
                 max_connections: 16,
                 tunnel_key: [0x55; 32],
-                log: LogHandle::ShortPlacementBatch {
-                    inner: log,
-                    max_results,
-                },
+                log: LogHandle::short_placement_batch(log, max_results),
                 plugin_host,
                 state: Mutex::new(state),
                 placement_cv: Condvar::new(),
@@ -5240,6 +5271,33 @@ mod tests {
     }
 
     #[test]
+    fn validate_tunnel_addr_rejects_unusable_addresses_naming_field() {
+        for good in ["", "127.0.0.1:45000", "10.0.0.7:45000", "[fd00::7]:45000"] {
+            assert!(
+                rvisor_infra_membership::validate_tunnel_addr(good).is_ok(),
+                "expected {good:?} to be valid"
+            );
+        }
+        for bad in [
+            "not-an-addr",
+            "worker.internal:45000",
+            "10.0.0.7",
+            "0.0.0.0:45000",
+            "[::]:45000",
+            "[::ffff:0.0.0.0]:45000",
+            "10.0.0.7:0",
+            "[fd00::7]:0",
+        ] {
+            let err = rvisor_infra_membership::validate_tunnel_addr(bad)
+                .expect_err("unusable tunnel_addr must be refused");
+            assert!(
+                err.contains("tunnel_addr"),
+                "error for {bad:?} must name tunnel_addr, got {err:?}"
+            );
+        }
+    }
+
+    #[test]
     fn untracked_image_build_exit_report_preserves_receipt_embedded() {
         use rvisor_protocol::{
             BlobClass, BlobId, BlobTag, ExitReason, ExitRecord, ExitReport, FrameHeader,
@@ -5294,6 +5352,7 @@ mod tests {
                 warden_build_digest: [0x11; 32],
                 gpu_classes: Vec::new(),
             },
+            tunnel_addr: String::new(),
         };
         worker
             .write_all(
@@ -5345,6 +5404,8 @@ mod tests {
                         exit_code: 0,
                         reason: ExitReason::Exited,
                         exited_at_unix_ms: now + 100,
+                        cpu_usec_total: 0,
+                        mem_byte_ms_total: 0,
                     },
                     lease_term: join.lease_term,
                     result: receipt,

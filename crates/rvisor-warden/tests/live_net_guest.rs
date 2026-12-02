@@ -785,7 +785,7 @@ fn run_eth0_echo(platform: &str, seq: u64) {
         platform,
         &elf,
         &[
-            format!("--job-id={}:{}", guest_job.shard, guest_job.sequence),
+            format!("--job-id={}", guest_job),
             format!("--nic-socket={}", sock_path.display()),
         ],
         &[
@@ -841,7 +841,7 @@ fn warden_fails_boot_when_nic_peer_never_sends() {
         "systrap",
         &elf,
         &[
-            "--job-id=1:7".into(),
+            "--job-id=job-000g000000000007".into(),
             format!("--nic-socket={}", sock_path.display()),
         ],
         &["loopback".into()],

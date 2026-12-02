@@ -6,10 +6,11 @@
 fn main() {
     use std::env;
     use std::io;
+    use std::path::Path;
     use std::process;
 
-    use rvisor_guest::BINARY_VERSION_TAG;
     use rvisor_guest::agent::{AgentConfig, serve};
+    use rvisor_guest::{BINARY_VERSION_TAG, DEFAULT_GUEST_DIR};
 
     const BINARY_NAME: &str = "rvisor-vivid-agent";
     const USAGE: &str = "Usage: rvisor-vivid-agent [--stdio | -V | --version | -h | --help]";
@@ -18,7 +19,11 @@ fn main() {
     let refs: Vec<&str> = args.iter().map(String::as_str).collect();
     match refs.as_slice() {
         ["--stdio"] => {
-            if let Err(err) = serve(io::stdin(), io::stdout(), AgentConfig::default()) {
+            let config = AgentConfig {
+                events_path: Some(Path::new(DEFAULT_GUEST_DIR).join("events")),
+                ..AgentConfig::default()
+            };
+            if let Err(err) = serve(io::stdin(), io::stdout(), config) {
                 eprintln!("error: {err}");
                 process::exit(1);
             }

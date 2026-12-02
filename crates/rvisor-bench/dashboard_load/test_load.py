@@ -26,6 +26,7 @@ _THIS_DIR = Path(__file__).resolve().parent
 if str(_THIS_DIR) not in sys.path:
     sys.path.insert(0, str(_THIS_DIR))
 
+import job_ids
 import load as load_mod
 import report as report_mod
 
@@ -392,13 +393,13 @@ def _make_handler(state: _FakeApiState) -> type[http.server.BaseHTTPRequestHandl
                     if dedup:
                         job = dict(state.jobs[state.request_id_map[req_id]])
                     else:
-                        jid = f"0:{state.next_seq}"
+                        jid = job_ids.format_job_id(0, state.next_seq)
                         state.next_seq += 1
                         job = {
                             "job_id": jid,
                             "state": "running",
                             "runtime": "rvisor",
-                            "worker_id": 1,
+                            "worker_id": "worker-0000000000001",
                             "attempt": 1,
                             "epoch": 1,
                             "tier": str(body.get("tier", "on_demand")),
@@ -541,8 +542,8 @@ def _make_handler(state: _FakeApiState) -> type[http.server.BaseHTTPRequestHandl
                         limit = 100
 
                     def _ord_key(jid_s: str) -> tuple[int, int]:
-                        sh, _, sq = jid_s.partition(":")
-                        return int(sq), int(sh)
+                        sh, sq = job_ids.parse_job_id(jid_s)
+                        return sq, sh
 
                     def _enc_tok(obj: dict[str, Any]) -> str:
                         raw = json.dumps(obj, separators=(",", ":")).encode("utf-8")
@@ -592,7 +593,7 @@ def _make_handler(state: _FakeApiState) -> type[http.server.BaseHTTPRequestHandl
                         has_more = len(filtered) > limit
                         page_items = filtered[:limit]
                         if state.paged_inject_repeat:
-                            dup_jid = f"{last_key[1]}:{last_key[0]}"
+                            dup_jid = job_ids.format_job_id(last_key[1], last_key[0])
                             with state.lock:
                                 dup_job = state.jobs.get(dup_jid)
                                 if dup_job is not None:
@@ -750,7 +751,7 @@ def _make_handler(state: _FakeApiState) -> type[http.server.BaseHTTPRequestHandl
                     "surface": "frontend_readonly_v1",
                     "workers": [
                         {
-                            "worker_id": 1,
+                            "worker_id": "worker-0000000000001",
                             "state": "ready",
                             "endpoint": "127.0.0.1:0",
                             "arch": "arm64",
@@ -1316,16 +1317,16 @@ class DashboardLoadTests(unittest.TestCase):
             self.assertEqual([r for r in _read_jsonl(out) if r["type"] == "violation"], [])
 
         tracker = load_mod.LifecycleTracker()
-        t_create_before = tracker.record_created_live("0:1")
+        t_create_before = tracker.record_created_live("job-0000000000000001")
         req_send = t_create_before + 0.01
         resp_done = req_send + 0.02
-        tracker._active_windows["0:2"] = [req_send + 0.005, None]
-        tracker._active_windows["0:3"] = [t_create_before, req_send + 0.01]
-        tracker._active_windows["0:4"] = [t_create_before, resp_done + 0.01]
+        tracker._active_windows["job-0000000000000002"] = [req_send + 0.005, None]
+        tracker._active_windows["job-0000000000000003"] = [t_create_before, req_send + 0.01]
+        tracker._active_windows["job-0000000000000004"] = [t_create_before, resp_done + 0.01]
         req_ids = set(tracker.required_live_ids(req_send, resp_done))
-        self.assertEqual(req_ids, {"0:1", "0:4"})
+        self.assertEqual(req_ids, {"job-0000000000000001", "job-0000000000000004"})
         viols, exited = load_mod.check_list_consistency(
-            [{"job_id": "0:1", "state": "running"}, {"job_id": "0:4", "state": "running"}],
+            [{"job_id": "job-0000000000000001", "state": "running"}, {"job_id": "job-0000000000000004", "state": "running"}],
             list(req_ids),
         )
         self.assertEqual(viols, [])
@@ -1682,6 +1683,34 @@ class DashboardLoadTests(unittest.TestCase):
                 self.assertGreater(comp4["cleanup_errors"], 0)
                 self.assertEqual(_dashboard_threads(), [])
 
+    def test_cleanup_failures_are_broken_down_by_status_and_code(self) -> None:
+        # Three refusals in a row use up one sandbox's terminate attempts; the other one terminates.
+        state = _FakeApiState(api_key="k", terminate_failures=["503", "503", "503"])
+        with _FakeApiServer(state) as srv, tempfile.TemporaryDirectory() as tmp:
+            cfg = load_mod.LoadConfig(
+                out=str(Path(tmp) / "cleanup.jsonl"),
+                resources=2,
+                viewers=0,
+                duration=0.1,
+                interval=0.02,
+                detail_per_poll=0,
+                seed_concurrency=1,
+            )
+            comp = load_mod.run_load(cfg, api_url=srv.url, api_key="k")
+            self.assertEqual(
+                (comp["cleanup_errors"], comp["cleanup_remaining"], comp["cleanup_all_terminated"]),
+                (1, 1, False),
+            )
+            cleanup = comp["error_breakdown"]["cleanup"]["terminate"]
+            self.assertEqual(cleanup["by_status"], {"503": 1})
+            self.assertEqual(sum(cleanup["by_status_code"].values()), 1)
+            (samples,) = cleanup["samples"].values()
+            self.assertEqual((len(samples), samples[0]["status"]), (1, 503))
+            self.assertEqual(comp["error_breakdown"]["churn"], {})
+            rendered = report_mod.format_report(report_mod.summarize_file(Path(cfg.out)))
+            self.assertIn("cleanup", rendered)
+            self.assertEqual(_dashboard_threads(), [])
+
     def test_churn_401_counts_in_auth_errors(self) -> None:
         for op_kind in ("create", "terminate"):
             with self.subTest(op=op_kind):
@@ -2002,8 +2031,8 @@ class DashboardLoadTests(unittest.TestCase):
                     "error": None,
                 }
             )
-            recs1.append({"type": "violation", "job_id": "0:1", "kind": "missing", "count": 0})
-            recs1.append({"type": "violation", "job_id": "0:2", "kind": "duplicate", "count": 2})
+            recs1.append({"type": "violation", "job_id": "job-0000000000000001", "kind": "missing", "count": 0})
+            recs1.append({"type": "violation", "job_id": "job-0000000000000002", "kind": "duplicate", "count": 2})
             recs1.append(
                 {
                     "type": "complete",
@@ -4182,16 +4211,16 @@ class DashboardLoadTests(unittest.TestCase):
                 (
                     0,
                     [
-                        {"job_id": "0:8", "state": "running"},
-                        {"job_id": "0:7", "state": "running"},
+                        {"job_id": "job-0000000000000008", "state": "running"},
+                        {"job_id": "job-0000000000000007", "state": "running"},
                     ],
                     "more-pages-cursor",
                 )
             ],
-            ["0:10", "0:8"],
+            ["job-000000000000000a", "job-0000000000000008"],
         )
         self.assertEqual(repeats, [])
-        self.assertEqual(skips, [("0:10", [-1, 0])])
+        self.assertEqual(skips, [("job-000000000000000a", [-1, 0])])
         self.assertEqual(exited, 0)
 
         # 3. Viewer loop defers list error parsing/locking until after dependent requests.

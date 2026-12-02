@@ -24,6 +24,7 @@ use rvisor_protocol::{
     JobCreateRequest, JobId, JobKind, JobRuntime, JobTier, PROTOCOL_VERSION, PlacementEpoch,
     PlacementRecord, PreemptionOutcome, RECORD_VERSION, RequestId, ShardId, SnapshotMode,
     SnapshotParts, SnapshotRequest, SnapshotStatus, TerminateRequest, TerminateStatus, WorkerId,
+    format_worker_id,
 };
 
 use crate::backend::{BackendError, LogBackend};
@@ -119,6 +120,23 @@ pub(crate) struct ApiState {
     pub(crate) attach_ticket_ttl_ms: u64,
     /// Optional edge address advertised in issued attach tickets.
     pub(crate) attach_ticket_edge_addr: Option<String>,
+    /// Hold duration keeping a revision's desired count at least 1 after an admission.
+    pub(crate) admission_hold: Duration,
+    /// Warm admission validity window (`valid_for_ms`) returned when at least one replica is ready.
+    pub(crate) admission_valid_ms: u64,
+    /// Maximum age of an autoscaler queue sample before depth checks stop refusing admissions.
+    pub(crate) admission_sample_stale: Duration,
+    /// Optional wall-clock override (Unix ms) for deterministic admission hold/staleness tests.
+    pub(crate) clock: Option<std::sync::Arc<dyn Fn() -> u64 + Send + Sync>>,
+}
+
+impl ApiState {
+    pub(crate) fn now_unix_ms(&self) -> u64 {
+        match &self.clock {
+            Some(clock) => clock(),
+            None => now_unix_ms(),
+        }
+    }
 }
 
 /// Dispatch one parsed HTTP request to its v1 route handler.
@@ -374,13 +392,7 @@ pub(crate) fn dispatch_request(req: &HttpRequest, state: &ApiState) -> HttpRespo
                     if action == "exec" {
                         return crate::exec::handle(id_str, req, auth, state, wants_json);
                     }
-                    HttpResponse::error(
-                        wants_json,
-                        501,
-                        "Not Implemented",
-                        "not_implemented",
-                        &format!("POST /v1/sandboxes/<id>/{action} is reserved for M2/M3"),
-                    )
+                    handle_fork(id_str, req, auth, state, wants_json)
                 }
                 _ => HttpResponse::error(
                     wants_json,
@@ -663,7 +675,7 @@ fn parse_create_request(req: &HttpRequest) -> Result<ParsedCreate, CreateParseEr
                 && !id.is_zero()
             {
                 return Err(CreateParseError::InvalidRequest(
-                    "job_id must be omitted or 0:0 when mode is `create`".to_owned(),
+                    "job_id must be omitted when mode is `create`".to_owned(),
                 ));
             }
         }
@@ -808,7 +820,7 @@ fn parse_create_json(body: &str, out: &mut ParsedCreate) -> Result<(), CreatePar
     if let Some(v) = get_non_null(obj, "job_id") {
         let s = v
             .as_str()
-            .ok_or_else(|| "`job_id` must be a `<shard>:<sequence>` string".to_owned())?;
+            .ok_or_else(|| "`job_id` must be a job id string (`job-...`)".to_owned())?;
         out.job_id = Some(parse_job_id(s)?);
     }
     if let Some(v) = get_non_null(obj, "spec_digest").or_else(|| get_non_null(obj, "spec")) {
@@ -1215,6 +1227,99 @@ fn handle_create_sandbox(
     state: &ApiState,
     wants_json: bool,
 ) -> HttpResponse {
+    create_sandbox(req, auth, state, wants_json, None)
+}
+
+/// The fields of a fork's body; each means what it means in a create.
+const FORK_FIELDS: [&str; 7] = [
+    "request_id",
+    "tier",
+    "preemption_outcome",
+    "wait_ready",
+    "wait_timeout_ms",
+    "cpu_millis",
+    "memory_mib",
+];
+
+/// `POST /v1/sandboxes/<id>/fork`: a new sandbox from a fork snapshot of a running one, in one
+/// request. It is a clone create in the parent's tenant and runtime whose manifest
+/// `create_sandbox` takes from the parent right before the append.
+fn handle_fork(
+    id_str: &str,
+    req: &HttpRequest,
+    auth: AuthIdentity,
+    state: &ApiState,
+    wants_json: bool,
+) -> HttpResponse {
+    let parent = match parse_job_id(id_str) {
+        Ok(id) => id,
+        Err(msg) => {
+            return HttpResponse::error(wants_json, 400, "Bad Request", "invalid_job_id", &msg);
+        }
+    };
+    let q = match state.backend.query_job(parent) {
+        Ok(q) => q,
+        Err(err) => return backend_unavailable_response(&err, wants_json),
+    };
+    let record = q.create_request.filter(|r| {
+        q.found
+            && match auth {
+                AuthIdentity::Tenant(tid) => r.tenant_id == tid,
+                AuthIdentity::Admin | AuthIdentity::Unauthenticated => true,
+            }
+    });
+    let Some(record) = record else {
+        return HttpResponse::error(
+            wants_json,
+            404,
+            "Not Found",
+            "not_found",
+            &format!("sandbox {parent} not found"),
+        );
+    };
+    let invalid =
+        |msg: &str| HttpResponse::error(wants_json, 400, "Bad Request", "invalid_request", msg);
+    if record.runtime == JobRuntime::Bare {
+        return invalid("a `bare` job has no snapshot to fork from");
+    }
+    let Ok(body) = std::str::from_utf8(&req.body) else {
+        return invalid("request body must be valid UTF-8");
+    };
+    let mut obj = match body.trim() {
+        "" => JsonObject::new(),
+        text => match parse_json(text) {
+            Ok(JsonValue::Object(obj)) => obj,
+            Ok(_) => return invalid("fork body must be a JSON object"),
+            Err(e) => return invalid(&format!("invalid JSON: {e}")),
+        },
+    };
+    if let Some(key) = obj.keys().find(|k| !FORK_FIELDS.contains(&k.as_str())) {
+        return invalid(&format!(
+            "unknown fork field `{key}`: a fork takes {}",
+            FORK_FIELDS.join(", ")
+        ));
+    }
+    obj.insert("tenant_id".into(), JsonValue::from(record.tenant_id));
+    obj.insert(
+        "runtime".into(),
+        JsonValue::from(job_runtime_str(record.runtime)),
+    );
+    let mut create = req.clone();
+    create.body = JsonValue::Object(obj).to_json_string().into_bytes();
+    create_sandbox(&create, auth, state, wants_json, Some(parent))
+}
+
+/// A create, and with `fork_of` a fork of that job. A fork takes its snapshot after everything
+/// that can refuse the create, the child's create record is the commit point, and the request
+/// that commits it records the manifest's owner. A retry never records an owner: it returns
+/// the child, and a snapshot the tenant deleted in between stays deleted.
+fn create_sandbox(
+    req: &HttpRequest,
+    auth: AuthIdentity,
+    state: &ApiState,
+    wants_json: bool,
+    fork_of: Option<JobId>,
+) -> HttpResponse {
     let accept_ns = stage_trace::stamp();
     let stream_shell =
         req.query_param("stream_shell") == Some("1") && console::console_upgrade_requested(req);
@@ -1329,7 +1434,7 @@ fn handle_create_sandbox(
                     404,
                     "Not Found",
                     "not_found",
-                    &format!("sandbox {} not found", format_job_id(id)),
+                    &format!("sandbox {} not found", id),
                 );
             }
             Err(err) => return backend_unavailable_response(&err, wants_json),
@@ -1352,6 +1457,7 @@ fn handle_create_sandbox(
     };
 
     let raw_request_id = parsed.request_id.unwrap_or_else(generate_request_id);
+    let mut fork_manifest = [0u8; 32];
 
     let mut job_req = JobCreateRequest {
         record_version: RECORD_VERSION,
@@ -1372,6 +1478,9 @@ fn handle_create_sandbox(
         job_id: parsed.job_id.unwrap_or(JobId::ZERO),
         batch_start_deadline_unix_ms,
         expected_incarnation: 0,
+        environment_id: 0,
+        mesh_ids: [0; 4],
+        attribution_id: [0; 16],
     };
     if let Some(ref constraints) = parsed.scheduling_constraints
         && let Err(msg) = apply_constraints_selective(
@@ -1449,6 +1558,29 @@ fn handle_create_sandbox(
         Some(accept_ns),
         parsed.spec_digest,
         |target_shard, log_request_id, reservation, job_req, requested_spec_digest| {
+            if let Some(parent) = fork_of {
+                // A front that remembers the child names its manifest again and pauses nothing.
+                fork_manifest = match state.tenants.known_request_job(
+                    target_shard,
+                    effective_tenant_id,
+                    log_request_id,
+                    now_ms,
+                ) {
+                    Some(child) => state
+                        .backend
+                        .query_job(child)
+                        .map_err(|err| backend_unavailable_response(&err, wants_json))?
+                        .create_request
+                        .map_or([0u8; 32], |r| r.manifest_digest),
+                    None => {
+                        snapshot_job(parent, SnapshotMode::Fork, auth, state, false)
+                            .map_err(|err| snapshot_error_response(parent, err, wants_json))?
+                            .manifest
+                            .digest
+                    }
+                };
+                job_req.manifest_digest = fork_manifest;
+            }
             if let Some(specs) = specs {
                 let raw_id_allowed = !matches!(auth, AuthIdentity::Tenant(_));
                 let spec = specs
@@ -1496,6 +1628,26 @@ fn handle_create_sandbox(
     };
     let (outcome, verified_dedup_status) = (submitted.outcome, submitted.verified_dedup_status);
 
+    if let Some(parent) = fork_of {
+        if outcome.deduplicated {
+            // A retry. The child exists, and whether its manifest is still owned is not this
+            // request's to change: the tenant may have deleted the snapshot since.
+            let forked = verified_dedup_status
+                .as_ref()
+                .and_then(|q| q.create_request)
+                .is_some_and(|r| r.manifest_digest != [0u8; 32]);
+            if !forked {
+                return request_id_conflict(wants_json);
+            }
+        } else if let Err(err) = state
+            .backend
+            .record_manifest_owner(parent, fork_manifest)
+            .and_then(|recorded| recorded.map_err(BackendError::new))
+        {
+            return backend_unavailable_response(&err, wants_json);
+        }
+    }
+
     let (status_code, reason) = if outcome.deduplicated {
         (200, "OK")
     } else {
@@ -1534,7 +1686,7 @@ fn handle_create_sandbox(
         }
 
         if stream_shell && ready_status.ready {
-            let id = format_job_id(outcome.job_id);
+            let id = outcome.job_id.to_string();
             let response = console::handle_attach(&id, req, auth, state, wants_json);
             if response.upgrade.is_some() {
                 return response.with_header("X-Rvisor-Job-Id", id);
@@ -1761,7 +1913,7 @@ fn handle_attach_ticket(
             404,
             "Not Found",
             "not_found",
-            &format!("sandbox {} not found", format_job_id(job_id)),
+            &format!("sandbox {} not found", job_id),
         );
     }
 
@@ -1776,7 +1928,7 @@ fn handle_attach_ticket(
             "not_running",
             &format!(
                 "sandbox {} is {}",
-                format_job_id(job_id),
+                job_id,
                 sandbox_state_str(status.state, status.exit.map(|e| e.reason))
             ),
         );
@@ -1844,7 +1996,7 @@ fn handle_attach_ticket(
         }
     };
 
-    let fallback_attach_url = format!("/v1/sandboxes/{}/attach", format_job_id(job_id));
+    let fallback_attach_url = format!("/v1/sandboxes/{}/attach", job_id);
     let mut obj = JsonObject::new();
     obj.insert("ticket".into(), JsonValue::from(ticket));
     obj.insert("target_addr".into(), JsonValue::from(target_addr));
@@ -1967,7 +2119,7 @@ fn handle_snapshot(
     let digest = hex_string(&ok.manifest.digest);
     if wants_json {
         let mut obj = JsonObject::new();
-        obj.insert("job_id".into(), JsonValue::from(format_job_id(job_id)));
+        obj.insert("job_id".into(), JsonValue::from(job_id.to_string()));
         obj.insert("mode".into(), JsonValue::from(snapshot_mode_str(mode)));
         obj.insert("snapshot_id".into(), JsonValue::from(digest.as_str()));
         obj.insert("manifest_digest".into(), JsonValue::from(digest));
@@ -1982,7 +2134,7 @@ fn handle_snapshot(
             "OK",
             format!(
                 "job_id={}\nmode={}\nsnapshot_id={digest}\nmanifest_digest={digest}\ncaptured_parts={}\n",
-                format_job_id(job_id),
+                job_id,
                 snapshot_mode_str(mode),
                 ok.captured_parts.0
             ),
@@ -2041,7 +2193,7 @@ pub(crate) fn snapshot_error_response(
     err: SnapshotOpError,
     wants_json: bool,
 ) -> HttpResponse {
-    let id = format_job_id(job_id);
+    let id = job_id.to_string();
     match err {
         SnapshotOpError::NotFound => HttpResponse::error(
             wants_json,
@@ -2147,7 +2299,7 @@ fn stopped_manifest(
     }
     Err(SnapshotOpError::StopNotRecorded(format!(
         "sandbox {} is stopped, but the stop of this incarnation recorded no manifest",
-        format_job_id(job_id),
+        job_id,
     )))
 }
 
@@ -2162,6 +2314,18 @@ pub(crate) fn execute_snapshot(
     mode: SnapshotMode,
     auth: AuthIdentity,
     state: &ApiState,
+) -> Result<SnapshotOk, SnapshotOpError> {
+    snapshot_job(job_id, mode, auth, state, true)
+}
+
+/// `record_owner` is false only for a fork, which records the owner itself once the child that
+/// uses the manifest is committed (see `create_sandbox`).
+fn snapshot_job(
+    job_id: JobId,
+    mode: SnapshotMode,
+    auth: AuthIdentity,
+    state: &ApiState,
+    record_owner: bool,
 ) -> Result<SnapshotOk, SnapshotOpError> {
     let q = state
         .backend
@@ -2255,7 +2419,7 @@ pub(crate) fn execute_snapshot(
                 // A plain snapshot of this incarnation followed by the sandbox's own exit also matches; the next call after the exit is recorded answers 409 not_running.
                 return Err(SnapshotOpError::StopUnconfirmed(format!(
                     "sandbox {} stopped at manifest {} but the log has not confirmed the stop",
-                    format_job_id(job_id),
+                    job_id,
                     hex_string(&digest)
                 )));
             }
@@ -2271,11 +2435,13 @@ pub(crate) fn execute_snapshot(
             ),
         ));
     }
-    state
-        .backend
-        .record_manifest_owner(job_id, resp.manifest.digest)
-        .and_then(|recorded| recorded.map_err(BackendError::new))
-        .map_err(SnapshotOpError::BackendUnavailable)?;
+    if record_owner {
+        state
+            .backend
+            .record_manifest_owner(job_id, resp.manifest.digest)
+            .and_then(|recorded| recorded.map_err(BackendError::new))
+            .map_err(SnapshotOpError::BackendUnavailable)?;
+    }
     if mode == SnapshotMode::Stop {
         // Confirm the stop in the log before answering; on an unconfirmed outcome read the
         // job back in case the append or the worker's exit report already landed.
@@ -2289,6 +2455,8 @@ pub(crate) fn execute_snapshot(
                 attempt: placement.attempt,
                 exit_code: 0,
                 exited_at_unix_ms: now_unix_ms(),
+                cpu_usec_total: 0,
+                mem_byte_ms_total: 0,
             },
             Some(resp.manifest),
         );
@@ -2298,7 +2466,7 @@ pub(crate) fn execute_snapshot(
                 if !is_stop_exit_for_placement(record, placement) {
                     return Err(SnapshotOpError::StopNotRecorded(format!(
                         "sandbox {} exited ({:?}) before its stop at manifest {} was recorded",
-                        format_job_id(job_id),
+                        job_id,
                         record.reason,
                         hex_string(&resp.manifest.digest)
                     )));
@@ -2309,7 +2477,7 @@ pub(crate) fn execute_snapshot(
                 return Err(SnapshotOpError::StopNotRecorded(format!(
                     "sandbox {} stopped at manifest {} but the log did not record the stop \
                      (a move is open, or the log predates stops)",
-                    format_job_id(job_id),
+                    job_id,
                     hex_string(&resp.manifest.digest)
                 )));
             }
@@ -2328,7 +2496,7 @@ pub(crate) fn execute_snapshot(
             if !confirmed_on_read {
                 return Err(SnapshotOpError::StopUnconfirmed(format!(
                     "sandbox {} stopped at manifest {} but the log has not confirmed the stop",
-                    format_job_id(job_id),
+                    job_id,
                     hex_string(&resp.manifest.digest)
                 )));
             }
@@ -2513,7 +2681,7 @@ fn spawn_failed_response(
     if wants_json {
         let mut obj = JsonObject::new();
         obj.insert("error".into(), JsonValue::from("spawn_failed"));
-        obj.insert("job_id".into(), JsonValue::from(format_job_id(job_id)));
+        obj.insert("job_id".into(), JsonValue::from(job_id.to_string()));
         obj.insert("code".into(), JsonValue::from(code));
         obj.insert("message".into(), JsonValue::from(msg));
         HttpResponse::json(502, "Bad Gateway", &JsonValue::Object(obj))
@@ -2523,7 +2691,7 @@ fn spawn_failed_response(
             "Bad Gateway",
             format!(
                 "error=spawn_failed\njob_id={}\ncode={code}\nmessage={msg}\n",
-                format_job_id(job_id)
+                job_id
             ),
         )
     }
@@ -2553,7 +2721,7 @@ fn handle_get_sandbox(
             404,
             "Not Found",
             "not_found",
-            &format!("sandbox {} not found", format_job_id(job_id)),
+            &format!("sandbox {} not found", job_id),
         );
     }
 
@@ -2567,7 +2735,7 @@ fn handle_get_sandbox(
             404,
             "Not Found",
             "not_found",
-            &format!("sandbox {} not found", format_job_id(job_id)),
+            &format!("sandbox {} not found", job_id),
         );
     }
 
@@ -2596,12 +2764,12 @@ fn handle_list_sandboxes(auth: AuthIdentity, state: &ApiState, wants_json: bool)
             let _ = write!(
                 out,
                 "job_id={} state={} runtime={}",
-                format_job_id(job.job_id),
+                job.job_id,
                 sandbox_state_str(job.state, job.exit_reason),
                 job_runtime_str(job.runtime),
             );
             if job.worker_id != 0 {
-                let _ = write!(out, " worker_id={}", job.worker_id);
+                let _ = write!(out, " worker_id={}", format_worker_id(job.worker_id));
             }
             if !job.control_endpoint.is_empty() {
                 let _ = write!(out, " control_endpoint={}", job.control_endpoint);
@@ -2630,12 +2798,19 @@ fn handle_list_workers(state: &ApiState, wants_json: bool) -> HttpResponse {
         let mut out = String::new();
         for w in &workers {
             let w_state = if w.draining { "draining" } else { "ready" };
+            let _ = write!(
+                out,
+                "worker_id={} state={} endpoint={}",
+                format_worker_id(w.worker_id),
+                w_state,
+                w.listen_addr
+            );
+            if !w.tunnel_addr.is_empty() {
+                let _ = write!(out, " tunnel_addr={}", w.tunnel_addr);
+            }
             let _ = writeln!(
                 out,
-                "worker_id={} state={} endpoint={} arch={} active_jobs={} lease_term={} identity={} region_id={} az_id={} vpc_id={} cpus={} mem_mb={}",
-                w.worker_id,
-                w_state,
-                w.listen_addr,
+                " arch={} active_jobs={} lease_term={} identity={} region_id={} az_id={} vpc_id={} cpus={} mem_mb={}",
                 host_arch_str(w.arch),
                 w.active_jobs,
                 w.lease_term.0,
@@ -2664,12 +2839,19 @@ fn handle_list_workers(state: &ApiState, wants_json: bool) -> HttpResponse {
         let mut out = String::new();
         for w in &workers {
             let w_state = if w.draining { "draining" } else { "ready" };
+            let _ = write!(
+                out,
+                "worker_id={} state={} endpoint={}",
+                format_worker_id(w.worker_id),
+                w_state,
+                w.listen_addr
+            );
+            if !w.tunnel_addr.is_empty() {
+                let _ = write!(out, " tunnel_addr={}", w.tunnel_addr);
+            }
             let _ = writeln!(
                 out,
-                "worker_id={} state={} endpoint={} arch={} active_jobs={} lease_term={} identity={}",
-                w.worker_id,
-                w_state,
-                w.listen_addr,
+                " arch={} active_jobs={} lease_term={} identity={}",
                 host_arch_str(w.arch),
                 w.active_jobs,
                 w.lease_term.0,
@@ -2777,7 +2959,7 @@ pub(crate) fn terminate_error_response(
             404,
             "Not Found",
             "not_found",
-            &format!("sandbox {} not found", format_job_id(job_id)),
+            &format!("sandbox {} not found", job_id),
         ),
         TerminateOpError::JobNotPlaced | TerminateOpError::DeadlineExceeded => HttpResponse::error(
             wants_json,
@@ -3258,15 +3440,15 @@ pub(crate) fn resolve_worker(
     let Some(worker) = worker else {
         return Err(WorkerLookupError::NotFound(format!(
             "hosting worker {} for sandbox {} is not registered",
-            placement.worker_id,
-            format_job_id(job_id)
+            format_worker_id(placement.worker_id),
+            job_id
         )));
     };
 
     if worker.listen_addr.trim().is_empty() {
         return Err(WorkerLookupError::NotFound(format!(
             "worker {} has no listen_addr registered",
-            worker.worker_id
+            format_worker_id(worker.worker_id)
         )));
     }
     Ok(worker)
@@ -3415,7 +3597,7 @@ pub(crate) fn manifest_not_found(manifest: &Digest) -> String {
 }
 
 fn terminate_ok_response(job_id: JobId, status: &str, wants_json: bool) -> HttpResponse {
-    let id_str = format_job_id(job_id);
+    let id_str = job_id.to_string();
     if wants_json {
         let mut obj = JsonObject::new();
         obj.insert("job_id".into(), JsonValue::from(id_str));
@@ -3560,7 +3742,7 @@ impl SandboxView {
 
     pub(crate) fn to_json_value(&self) -> JsonValue {
         let mut obj = JsonObject::new();
-        obj.insert("job_id".into(), JsonValue::from(format_job_id(self.job_id)));
+        obj.insert("job_id".into(), JsonValue::from(self.job_id.to_string()));
         obj.insert(
             "state".into(),
             JsonValue::from(sandbox_state_str(self.state, self.exit.map(|e| e.reason))),
@@ -3569,7 +3751,10 @@ impl SandboxView {
             obj.insert("runtime".into(), JsonValue::from(job_runtime_str(rt)));
         }
         if let Some(w) = self.worker_id {
-            obj.insert("worker_id".into(), JsonValue::from(w));
+            obj.insert(
+                "worker_id".into(),
+                JsonValue::from(format_worker_id(w).to_string()),
+            );
         }
         if let Some(a) = self.attempt {
             obj.insert("attempt".into(), JsonValue::from(a.0));
@@ -3623,7 +3808,7 @@ impl SandboxView {
 
     fn to_kv_text(&self, always_include_exit_count: bool) -> String {
         let mut out = String::new();
-        let _ = writeln!(out, "job_id={}", format_job_id(self.job_id));
+        let _ = writeln!(out, "job_id={}", self.job_id);
         let _ = writeln!(
             out,
             "state={}",
@@ -3633,7 +3818,7 @@ impl SandboxView {
             let _ = writeln!(out, "runtime={}", job_runtime_str(rt));
         }
         if let Some(w) = self.worker_id {
-            let _ = writeln!(out, "worker_id={w}");
+            let _ = writeln!(out, "worker_id={}", format_worker_id(w));
         }
         if let Some(a) = self.attempt {
             let _ = writeln!(out, "attempt={}", a.0);
@@ -3704,7 +3889,7 @@ fn format_sandbox_response(
 
 pub(crate) fn job_summary_to_json(job: &JobSummary) -> JsonValue {
     let mut obj = JsonObject::new();
-    obj.insert("job_id".into(), JsonValue::from(format_job_id(job.job_id)));
+    obj.insert("job_id".into(), JsonValue::from(job.job_id.to_string()));
     obj.insert(
         "state".into(),
         JsonValue::from(sandbox_state_str(job.state, job.exit_reason)),
@@ -3714,7 +3899,10 @@ pub(crate) fn job_summary_to_json(job: &JobSummary) -> JsonValue {
         JsonValue::from(job_runtime_str(job.runtime)),
     );
     if job.worker_id != 0 {
-        obj.insert("worker_id".into(), JsonValue::from(job.worker_id));
+        obj.insert(
+            "worker_id".into(),
+            JsonValue::from(format_worker_id(job.worker_id).to_string()),
+        );
     }
     if job.attempt.0 != 0 {
         obj.insert("attempt".into(), JsonValue::from(job.attempt.0));
@@ -3742,13 +3930,22 @@ pub(crate) fn job_summary_to_json(job: &JobSummary) -> JsonValue {
 
 pub(crate) fn membership_worker_to_json(w: &MembershipWorkerView) -> JsonValue {
     let mut obj = JsonObject::new();
-    obj.insert("worker_id".into(), JsonValue::from(w.worker_id));
+    obj.insert(
+        "worker_id".into(),
+        JsonValue::from(format_worker_id(w.worker_id).to_string()),
+    );
     obj.insert(
         "state".into(),
         JsonValue::from(if w.draining { "draining" } else { "ready" }),
     );
     if !w.listen_addr.is_empty() {
         obj.insert("endpoint".into(), JsonValue::from(w.listen_addr.as_str()));
+    }
+    if !w.tunnel_addr.is_empty() {
+        obj.insert(
+            "tunnel_addr".into(),
+            JsonValue::from(w.tunnel_addr.as_str()),
+        );
     }
     obj.insert("arch".into(), JsonValue::from(host_arch_str(w.arch)));
     obj.insert("lease_term".into(), JsonValue::from(w.lease_term.0));
@@ -3784,13 +3981,22 @@ pub(crate) fn membership_worker_to_json(w: &MembershipWorkerView) -> JsonValue {
 
 pub(crate) fn worker_summary_to_json(w: &WorkerSummary) -> JsonValue {
     let mut obj = JsonObject::new();
-    obj.insert("worker_id".into(), JsonValue::from(w.worker_id));
+    obj.insert(
+        "worker_id".into(),
+        JsonValue::from(format_worker_id(w.worker_id).to_string()),
+    );
     obj.insert(
         "state".into(),
         JsonValue::from(if w.draining { "draining" } else { "ready" }),
     );
     if !w.listen_addr.is_empty() {
         obj.insert("endpoint".into(), JsonValue::from(w.listen_addr.as_str()));
+    }
+    if !w.tunnel_addr.is_empty() {
+        obj.insert(
+            "tunnel_addr".into(),
+            JsonValue::from(w.tunnel_addr.as_str()),
+        );
     }
     obj.insert("arch".into(), JsonValue::from(host_arch_str(w.arch)));
     obj.insert("reclaimable".into(), JsonValue::from(w.reclaimable));
@@ -3819,22 +4025,11 @@ pub(crate) fn worker_summary_to_json(w: &WorkerSummary) -> JsonValue {
     JsonValue::Object(obj)
 }
 
-pub(crate) fn format_job_id(id: JobId) -> String {
-    format!("{}:{}", id.shard, id.sequence)
-}
-
+/// The codec's refusal as this crate's bad-request message.
 pub(crate) fn parse_job_id(input: &str) -> Result<JobId, String> {
-    let trimmed = input.trim();
-    let (shard_s, seq_s) = trimmed
-        .split_once(':')
-        .ok_or_else(|| format!("invalid job_id `{trimmed}`: expected `<shard>:<sequence>`"))?;
-    let shard = shard_s
-        .parse::<u16>()
-        .map_err(|_| format!("invalid shard in job_id `{trimmed}`"))?;
-    let sequence = seq_s
-        .parse::<u64>()
-        .map_err(|_| format!("invalid sequence in job_id `{trimmed}`"))?;
-    Ok(JobId::new(shard, sequence))
+    input
+        .parse::<JobId>()
+        .map_err(|err| format!("invalid job_id: {err}"))
 }
 
 fn parse_request_id(input: &str) -> Result<RequestId, String> {
@@ -4124,14 +4319,16 @@ mod tests {
         let election_in_progress = map_log_create_error("no leader elected yet", true);
         assert_eq!(election_in_progress.status, 503);
 
-        let missing_job = map_log_create_error("job 0:99 not found", true);
+        let missing_job = map_log_create_error("job job-0000000000000033 not found", true);
         assert_eq!(missing_job.status, 404);
 
-        let live_job = map_log_create_error("job 0:3 is already live", true);
+        let live_job = map_log_create_error("job job-0000000000000003 is already live", true);
         assert_eq!(live_job.status, 409);
 
-        let req_conflict =
-            map_log_create_error("request_id conflict: existing=0:1, requested=0:2", true);
+        let req_conflict = map_log_create_error(
+            "request_id conflict: existing=job-0000000000000001, requested=job-0000000000000002",
+            true,
+        );
         assert_eq!(req_conflict.status, 409);
 
         let expired = map_log_create_error("request expired: now=200 > deadline=100", true);

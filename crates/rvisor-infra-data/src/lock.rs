@@ -840,15 +840,28 @@ impl LockObject {
 
     /// Reap expired grants at `now_ms` via [`LeaseEngine::tick`] and wake waiting threads.
     pub fn tick(&self, now_ms: u64) -> usize {
+        self.tick_and_check(now_ms).0
+    }
+
+    /// Reap expired grants at `now_ms`, returning `(reaped, still_needs_tick)` under one mutex
+    /// acquisition. Stays registered while `commit_in_flight` is set so a concurrent WAL commit
+    /// cannot lose registration.
+    pub fn tick_and_check(&self, now_ms: u64) -> (usize, bool) {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if g.commit_in_flight {
-            return 0;
+            return (0, true);
         }
         let n = g.reap_expired(now_ms);
         if n > 0 && g.waiters > 0 {
             self.cv.notify_all();
         }
-        n
+        (n, g.engine.active_lease_count() > 0)
+    }
+
+    /// Returns `true` if this lock has active TTL leases or an in-flight WAL commit.
+    pub fn needs_tick(&self) -> bool {
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.commit_in_flight || g.engine.active_lease_count() > 0
     }
 
     /// Apply a deterministic [`LeaseCommand`] directly onto the backing [`LeaseEngine`].

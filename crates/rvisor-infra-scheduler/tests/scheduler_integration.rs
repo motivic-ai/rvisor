@@ -165,6 +165,7 @@ fn join_worker(
             max_protocol_version: rvisor_protocol::PROTOCOL_VERSION,
             identity: identity.into(),
             listen_addr: "127.0.0.1:0".into(),
+            tunnel_addr: String::new(),
             probe,
         }),
         1,
@@ -195,6 +196,9 @@ fn make_create(req_id: RequestId, tier: JobTier, deadline_unix_ms: u64) -> JobCr
         job_id: JobId::ZERO,
         batch_start_deadline_unix_ms: 0,
         expected_incarnation: 0,
+        environment_id: 0,
+        mesh_ids: [0; 4],
+        attribution_id: [0; 16],
     }
 }
 
@@ -306,6 +310,8 @@ fn standalone_remote_log_mode_end_to_end() {
                 attempt: item.attempt,
                 exit_code: 0,
                 exited_at_unix_ms: now + 50,
+                cpu_usec_total: 0,
+                mem_byte_ms_total: 0,
             },
             result: BlobId::ZERO,
         }),
@@ -682,6 +688,7 @@ fn protocol_rejection_rejoin_superseding_and_stale_exit_ack() {
             max_protocol_version: 100,
             identity: "future-worker".into(),
             listen_addr: "127.0.0.1:0".into(),
+            tunnel_addr: String::new(),
             probe: default_probe(HostArch::Arm64, false),
         }),
         1,
@@ -750,6 +757,8 @@ fn protocol_rejection_rejoin_superseding_and_stale_exit_ack() {
             attempt: Attempt(99),
             exit_code: 137,
             exited_at_unix_ms: now + 10,
+            cpu_usec_total: 0,
+            mem_byte_ms_total: 0,
         },
         result: BlobId::ZERO,
     });
@@ -881,12 +890,14 @@ fn manifest_resume_drain_and_terminate_forwarding() {
             record: ExitRecord {
                 record_version: RECORD_VERSION,
                 job_id,
-                reason: ExitReason::Exited,
+                reason: ExitReason::Moved,
                 worker_id: w1_join.worker_id,
                 epoch: first.epoch,
                 attempt: first.attempt,
                 exit_code: 0,
                 exited_at_unix_ms: now + 20,
+                cpu_usec_total: 0,
+                mem_byte_ms_total: 0,
             },
             result: BlobId::ZERO,
         }),
@@ -959,6 +970,9 @@ fn manifest_resume_drain_and_terminate_forwarding() {
         job_id,
         batch_start_deadline_unix_ms: 0,
         expected_incarnation: 0,
+        environment_id: 0,
+        mesh_ids: [0; 4],
+        attribution_id: [0; 16],
     };
     shared_log
         .append_create(None, resume_req, now)
@@ -1160,6 +1174,8 @@ fn cross_worker_spoofed_exit_report_is_rejected() {
                 attempt: item.attempt,
                 exit_code: 137,
                 exited_at_unix_ms: now + 50,
+                cpu_usec_total: 0,
+                mem_byte_ms_total: 0,
             },
             result: BlobId::ZERO,
         }),
@@ -1190,6 +1206,8 @@ fn cross_worker_spoofed_exit_report_is_rejected() {
                 attempt: item.attempt,
                 exit_code: 0,
                 exited_at_unix_ms: now + 100,
+                cpu_usec_total: 0,
+                mem_byte_ms_total: 0,
             },
             result: BlobId::ZERO,
         }),
@@ -1368,12 +1386,14 @@ fn rapid_exit_and_immediate_resume_neither_clobbers_nor_leaks_capacity() {
                 record: ExitRecord {
                     record_version: RECORD_VERSION,
                     job_id,
-                    reason: ExitReason::Exited,
+                    reason: ExitReason::Moved,
                     worker_id: w_join.worker_id,
                     epoch: current_item.epoch,
                     attempt: current_item.attempt,
                     exit_code: 0,
                     exited_at_unix_ms: now + u64::from(round) * 10,
+                    cpu_usec_total: 0,
+                    mem_byte_ms_total: 0,
                 },
                 result: BlobId::ZERO,
             }),
@@ -1414,6 +1434,9 @@ fn rapid_exit_and_immediate_resume_neither_clobbers_nor_leaks_capacity() {
             job_id,
             batch_start_deadline_unix_ms: 0,
             expected_incarnation: 0,
+            environment_id: 0,
+            mesh_ids: [0; 4],
+            attribution_id: [0; 16],
         };
         shared_log
             .append_create(None, resume, now)
@@ -1445,6 +1468,8 @@ fn rapid_exit_and_immediate_resume_neither_clobbers_nor_leaks_capacity() {
                 attempt: current_item.attempt,
                 exit_code: 0,
                 exited_at_unix_ms: now + 999,
+                cpu_usec_total: 0,
+                mem_byte_ms_total: 0,
             },
             result: BlobId::ZERO,
         }),
@@ -1789,6 +1814,8 @@ fn places_image_build_with_spec_records_exit_result_and_refuses_invalid_builds()
                 attempt: build_item.attempt,
                 exit_code: 0,
                 exited_at_unix_ms: now + 100,
+                cpu_usec_total: 0,
+                mem_byte_ms_total: 0,
             },
             result: receipt_id,
         }),
@@ -1884,6 +1911,8 @@ fn places_image_build_with_spec_records_exit_result_and_refuses_invalid_builds()
                 attempt: moved_build_item.attempt,
                 exit_code: 0,
                 exited_at_unix_ms: now + 150,
+                cpu_usec_total: 0,
+                mem_byte_ms_total: 0,
             },
             result: receipt_id,
         }),
@@ -1947,6 +1976,8 @@ fn places_image_build_with_spec_records_exit_result_and_refuses_invalid_builds()
                 attempt: waiting_item.attempt,
                 exit_code: 0,
                 exited_at_unix_ms: now + 200,
+                cpu_usec_total: 0,
+                mem_byte_ms_total: 0,
             },
             result: BlobId::ZERO,
         }),
@@ -1962,8 +1993,8 @@ fn places_image_build_with_spec_records_exit_result_and_refuses_invalid_builds()
     );
     assert_eq!(sched.total_reservations(), 0);
 
-    // 4. Invalid ImageBuild records (missing spec digest, Resume mode, manifest digest)
-    //    are refused and never placed, without blocking a subsequent Sandbox.
+    // 4. Invalid ImageBuild records (missing spec digest, manifest digest) are refused and
+    //    never placed, without blocking a subsequent Sandbox.
     let mut no_spec_req = build_req;
     no_spec_req.request_id = [0xF2; 16];
     no_spec_req.spec_digest = [0u8; 32];
@@ -1981,10 +2012,11 @@ fn places_image_build_with_spec_records_exit_result_and_refuses_invalid_builds()
         PreemptionOutcome::Terminate,
         false,
     );
-    let resume_job = shared_log
-        .append_create(None, resume_req, now)
-        .expect("append resume ImageBuild")
-        .job_id;
+    // A build is never stopped, so the log itself refuses to resume one.
+    assert!(matches!(
+        shared_log.append_create(None, resume_req, now),
+        Err(rvisor_infra_log::LogError::ResumePreconditionFailed { job_id, .. }) if job_id == build_job
+    ));
 
     let mut manifest_req = build_req;
     manifest_req.request_id = [0xF4; 16];
@@ -2023,11 +2055,6 @@ fn places_image_build_with_spec_records_exit_result_and_refuses_invalid_builds()
             no_spec_job,
             no_spec_req,
             SpawnBuildError::ImageBuildMissingSpec,
-        ),
-        (
-            resume_job,
-            resume_req,
-            SpawnBuildError::ImageBuildNonFreshMode(CreateMode::Resume),
         ),
         (
             manifest_job,
@@ -2766,6 +2793,8 @@ fn exit_report_result_recorded_on_non_zero_and_skipped_on_zero_in_embedded_and_r
                 exit_code: 0,
                 reason: ExitReason::Exited,
                 exited_at_unix_ms: now + 100,
+                cpu_usec_total: 0,
+                mem_byte_ms_total: 0,
             },
             lease_term: join.lease_term,
             result: result_blob,
@@ -2825,6 +2854,8 @@ fn exit_report_result_recorded_on_non_zero_and_skipped_on_zero_in_embedded_and_r
                 exit_code: 0,
                 reason: ExitReason::Exited,
                 exited_at_unix_ms: now + 200,
+                cpu_usec_total: 0,
+                mem_byte_ms_total: 0,
             },
             lease_term: join.lease_term,
             result: BlobId::ZERO,
@@ -2887,6 +2918,8 @@ fn exit_report_result_recorded_on_non_zero_and_skipped_on_zero_in_embedded_and_r
                     exit_code: 0,
                     reason: ExitReason::Exited,
                     exited_at_unix_ms: now + 100,
+                    cpu_usec_total: 0,
+                    mem_byte_ms_total: 0,
                 },
                 lease_term: join.lease_term,
                 result: result_blob,
@@ -2977,6 +3010,8 @@ fn stale_exit_report_with_result_does_not_poison_current_placement_result() {
                 exit_code: 0,
                 reason: ExitReason::Exited,
                 exited_at_unix_ms: now + 300,
+                cpu_usec_total: 0,
+                mem_byte_ms_total: 0,
             },
             lease_term: join_old_rejoin.lease_term,
             result: r_stale,
@@ -3008,6 +3043,8 @@ fn stale_exit_report_with_result_does_not_poison_current_placement_result() {
                 exit_code: 0,
                 reason: ExitReason::Exited,
                 exited_at_unix_ms: now + 400,
+                cpu_usec_total: 0,
+                mem_byte_ms_total: 0,
             },
             lease_term: join_cur.lease_term,
             result: r_current,
@@ -3169,6 +3206,8 @@ fn exit_report_with_failing_append_exit_neither_records_result_nor_acks_until_re
             exit_code: 0,
             reason: ExitReason::Exited,
             exited_at_unix_ms: now + 100,
+            cpu_usec_total: 0,
+            mem_byte_ms_total: 0,
         },
         lease_term: join.lease_term,
         result: result_blob,
@@ -3212,6 +3251,165 @@ fn exit_report_with_failing_append_exit_neither_records_result_nor_acks_until_re
 }
 
 #[test]
+fn scheduler_sets_placed_at_unix_ms_and_forwards_environment_and_mesh_ids() {
+    let sched = SchedulerServer::start(SchedulerConfig::embedded_in_memory("127.0.0.1:0"))
+        .expect("start scheduler");
+    let log = sched.shared_log().expect("embedded log").clone();
+
+    let (mut w, join) = join_worker(
+        sched.local_addr(),
+        "env-mesh-worker",
+        default_probe(HostArch::Arm64, false),
+    );
+    wait_for_worker_count(&sched, 1, Duration::from_secs(1));
+
+    let mesh_ids = rvisor_protocol::canonical_mesh_ids(&[
+        rvisor_protocol::MESH_ID_BIT | 99,
+        rvisor_protocol::MESH_ID_BIT | 7,
+        rvisor_protocol::MESH_ID_BIT | 42,
+    ])
+    .expect("canonical mesh ids");
+    let before = now_unix_ms();
+    let mut req = make_create([0xE9; 16], JobTier::OnDemand, before + 60_000);
+    req.environment_id = 77;
+    req.mesh_ids = mesh_ids;
+    req.attribution_id = [0x5A; 16];
+
+    let job_id = log
+        .append_create(None, req, before)
+        .expect("append create")
+        .job_id;
+
+    let item = match read_frame(&mut w) {
+        WorkerMessage::SpawnBatch(batch) => {
+            assert_eq!(batch.items.len(), 1);
+            batch.items[0]
+        }
+        other => panic!("expected SpawnBatch, got {other:?}"),
+    };
+    let after = now_unix_ms();
+
+    assert_eq!(item.job_id, job_id);
+    assert_eq!(item.environment_id, 77);
+    assert_eq!(item.mesh_ids, mesh_ids);
+
+    let queried = log.query_job(job_id);
+    let placement = queried.placement.expect("placement recorded in log");
+    assert_eq!(placement.worker_id, join.worker_id);
+    assert!(
+        placement.placed_at_unix_ms > 0,
+        "placed_at_unix_ms must be non-zero"
+    );
+    assert!(
+        placement.placed_at_unix_ms >= before && placement.placed_at_unix_ms <= after,
+        "placed_at_unix_ms={} must lie in [{before}, {after}]",
+        placement.placed_at_unix_ms
+    );
+
+    drop(w);
+    drop(sched);
+}
+
+#[test]
+fn join_tunnel_addr_is_carried_to_summaries_and_invalid_values_are_refused() {
+    let sched = SchedulerServer::start(SchedulerConfig::embedded_in_memory("127.0.0.1:0"))
+        .expect("start scheduler");
+    let shared_log = sched.shared_log().expect("embedded log").clone();
+
+    // 1. Unparseable, unspecified-IP, and port-0 tunnel_addr values are refused cleanly
+    //    without sending JoinResponse or registering the worker.
+    for (idx, bad) in [
+        "not-a-socket-addr",
+        "worker.local:45000",
+        "10.0.0.1",
+        "0.0.0.0:45000",
+        "[::]:45000",
+        "[::ffff:0.0.0.0]:45000",
+        "10.0.0.1:0",
+        "[fd00::1]:0",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut s = TcpStream::connect(sched.local_addr()).expect("connect");
+        s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        send_frame(
+            &mut s,
+            &WorkerMessage::JoinRequest(JoinRequest {
+                min_protocol_version: rvisor_protocol::MIN_SUPPORTED_PROTOCOL_VERSION,
+                max_protocol_version: rvisor_protocol::PROTOCOL_VERSION,
+                identity: format!("bad-tunnel-{idx}"),
+                listen_addr: "127.0.0.1:41000".into(),
+                tunnel_addr: bad.into(),
+                probe: default_probe(HostArch::X86_64, false),
+            }),
+            1,
+        );
+        let mut byte = [0u8; 1];
+        assert_eq!(
+            s.read(&mut byte).unwrap_or(0),
+            0,
+            "invalid tunnel_addr {bad:?} must close stream without JoinResponse"
+        );
+        assert_eq!(
+            sched.worker_count(),
+            0,
+            "invalid tunnel_addr {bad:?} must not register a worker"
+        );
+    }
+
+    // 2. Empty, valid IPv4, and valid IPv6 tunnel_addr values join and propagate into
+    //    both scheduler summaries and the log server worker directory.
+    let mut conns = Vec::new();
+    let expected = [
+        ("tunnel-empty", ""),
+        ("tunnel-v4", "10.0.0.7:45000"),
+        ("tunnel-v6", "[fd00::7]:45000"),
+    ];
+    for (id, tunnel_addr) in expected {
+        let mut s = TcpStream::connect(sched.local_addr()).expect("connect");
+        s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        send_frame(
+            &mut s,
+            &WorkerMessage::JoinRequest(JoinRequest {
+                min_protocol_version: rvisor_protocol::MIN_SUPPORTED_PROTOCOL_VERSION,
+                max_protocol_version: rvisor_protocol::PROTOCOL_VERSION,
+                identity: id.into(),
+                listen_addr: "127.0.0.1:41001".into(),
+                tunnel_addr: tunnel_addr.into(),
+                probe: default_probe(HostArch::X86_64, false),
+            }),
+            1,
+        );
+        match read_frame(&mut s) {
+            WorkerMessage::JoinResponse(_) => {}
+            other => panic!("expected JoinResponse for {id}, got {other:?}"),
+        }
+        conns.push(s);
+    }
+
+    wait_for_worker_count(&sched, 3, Duration::from_secs(2));
+    for (id, want) in expected {
+        let sched_w = sched
+            .workers()
+            .into_iter()
+            .find(|w| w.identity == id)
+            .expect("worker in scheduler summaries");
+        assert_eq!(sched_w.tunnel_addr, want);
+
+        let log_w = shared_log
+            .list_workers()
+            .into_iter()
+            .find(|w| w.identity == id)
+            .expect("worker in log directory");
+        assert_eq!(log_w.tunnel_addr, want);
+    }
+
+    drop(conns);
+    drop(sched);
+}
+
+#[test]
 fn sandbox_moved_exit_report_with_stop_manifest_records_owner_and_last_snapshot() {
     let tag = BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index);
     let m2 = BlobId::new(tag, [0x9C; 32]);
@@ -3251,6 +3449,8 @@ fn sandbox_moved_exit_report_with_stop_manifest_records_owner_and_last_snapshot(
                 exit_code: 0,
                 reason: ExitReason::Moved,
                 exited_at_unix_ms: now + 100,
+                cpu_usec_total: 0,
+                mem_byte_ms_total: 0,
             },
             lease_term: join.lease_term,
             result: m2,
@@ -3330,6 +3530,8 @@ fn sandbox_moved_exit_report_with_stop_manifest_records_owner_and_last_snapshot(
                     exit_code: 0,
                     reason: ExitReason::Moved,
                     exited_at_unix_ms: now + 100,
+                    cpu_usec_total: 0,
+                    mem_byte_ms_total: 0,
                 },
                 lease_term: join.lease_term,
                 result: m2,
@@ -3427,6 +3629,8 @@ fn sandbox_exit_after_api_stop_and_manifest_delete_acks_without_resurrecting_man
                     exit_code: 0,
                     reason: ExitReason::Moved,
                     exited_at_unix_ms: now + 50,
+                    cpu_usec_total: 0,
+                    mem_byte_ms_total: 0,
                 },
             )
             .expect("API append_exit Moved");
@@ -3450,6 +3654,8 @@ fn sandbox_exit_after_api_stop_and_manifest_delete_acks_without_resurrecting_man
                     exit_code: 0,
                     reason: ExitReason::Moved,
                     exited_at_unix_ms: now + 60,
+                    cpu_usec_total: 0,
+                    mem_byte_ms_total: 0,
                 },
                 lease_term: join.lease_term,
                 result: m2,
@@ -3565,6 +3771,8 @@ fn sandbox_exit_with_invalid_or_unexpected_result_is_recorded_without_result_and
                         exit_code: if reason == ExitReason::Killed { -9 } else { 0 },
                         reason,
                         exited_at_unix_ms: now + 100,
+                        cpu_usec_total: 0,
+                        mem_byte_ms_total: 0,
                     },
                     lease_term: join.lease_term,
                     result,
@@ -3610,6 +3818,8 @@ fn sandbox_exit_with_invalid_or_unexpected_result_is_recorded_without_result_and
                     exit_code: 0,
                     reason: ExitReason::Exited,
                     exited_at_unix_ms: now + 110,
+                    cpu_usec_total: 0,
+                    mem_byte_ms_total: 0,
                 },
                 lease_term: join.lease_term,
                 result: wrong_class_blob,
@@ -3693,6 +3903,8 @@ fn stale_sandbox_moved_exit_report_with_manifest_acks_without_recording_manifest
                     exit_code: 0,
                     reason: ExitReason::Moved,
                     exited_at_unix_ms: now + 50,
+                    cpu_usec_total: 0,
+                    mem_byte_ms_total: 0,
                 },
                 lease_term: join.lease_term,
                 result: m1,
@@ -3739,6 +3951,8 @@ fn stale_sandbox_moved_exit_report_with_manifest_acks_without_recording_manifest
                     exit_code: 0,
                     reason: ExitReason::Moved,
                     exited_at_unix_ms: now + 70,
+                    cpu_usec_total: 0,
+                    mem_byte_ms_total: 0,
                 },
                 lease_term: join.lease_term,
                 result: m_stale,
@@ -3930,6 +4144,8 @@ fn untracked_image_build_exit_report_preserves_receipt_after_restart_list_placed
                 exit_code: 0,
                 reason: ExitReason::Exited,
                 exited_at_unix_ms: now + 200,
+                cpu_usec_total: 0,
+                mem_byte_ms_total: 0,
             },
             lease_term: join2.lease_term,
             result: receipt,
@@ -4021,6 +4237,8 @@ fn repeat_exit_with_unusable_result_acks_for_image_build_and_untracked_sandbox()
             exit_code: -9,
             reason: ExitReason::Killed,
             exited_at_unix_ms: now + 50,
+            cpu_usec_total: 0,
+            mem_byte_ms_total: 0,
         };
         shared_log
             .append_exit(term, build_killed)
@@ -4078,6 +4296,8 @@ fn repeat_exit_with_unusable_result_acks_for_image_build_and_untracked_sandbox()
             exit_code: -9,
             reason: ExitReason::Killed,
             exited_at_unix_ms: now + 200,
+            cpu_usec_total: 0,
+            mem_byte_ms_total: 0,
         };
         send_frame(
             &mut w,
@@ -4138,4 +4358,101 @@ fn repeat_exit_with_unusable_result_acks_for_image_build_and_untracked_sandbox()
             srv.shutdown();
         }
     }
+}
+
+#[test]
+fn join_negotiates_protocol_version_5_end_to_end_and_refuses_older_versions() {
+    let sched = SchedulerServer::start(SchedulerConfig::embedded_in_memory("127.0.0.1:0"))
+        .expect("start scheduler");
+
+    // 1. Hand-crafted old-layout JoinRequest frames at versions 1..=4 (no tunnel_addr)
+    //    must be closed cleanly at header decode without registering any worker.
+    let mut old_payload = Vec::new();
+    old_payload.extend_from_slice(&1u16.to_le_bytes());
+    old_payload.extend_from_slice(&3u16.to_le_bytes());
+    old_payload.extend_from_slice(&(4u16).to_le_bytes());
+    old_payload.extend_from_slice(b"oldw");
+    old_payload.extend_from_slice(&(11u16).to_le_bytes());
+    old_payload.extend_from_slice(b"127.0.0.1:0");
+    old_payload.push(HostArch::X86_64 as u8);
+    old_payload.extend_from_slice(&[0x33; 32]);
+    old_payload.extend_from_slice(&8192u32.to_le_bytes());
+    old_payload.extend_from_slice(&4000u32.to_le_bytes());
+    old_payload.push(1);
+    old_payload.push(0);
+    old_payload.extend_from_slice(&0u32.to_le_bytes());
+    old_payload.extend_from_slice(&0u16.to_le_bytes());
+    old_payload.extend_from_slice(&6u16.to_le_bytes());
+    old_payload.extend_from_slice(&18u16.to_le_bytes());
+    old_payload.extend_from_slice(&4096u32.to_le_bytes());
+    old_payload.push(47);
+    old_payload.extend_from_slice(&[0x44; 32]);
+
+    for old_ver in 1u16..=4 {
+        let mut payload = old_payload.clone();
+        if old_ver == 4 {
+            payload.extend_from_slice(&0u16.to_le_bytes());
+        }
+        let hdr = FrameHeader {
+            version: old_ver,
+            msg_type: 1,
+            payload_len: payload.len() as u32,
+            correlation_id: 1,
+        }
+        .encode();
+        let mut stream = TcpStream::connect(sched.local_addr()).expect("connect");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let _ = stream.write_all(&hdr);
+        let _ = stream.write_all(&payload);
+        let mut b = [0u8; 1];
+        assert_eq!(
+            stream.read(&mut b).unwrap_or(0),
+            0,
+            "v{old_ver} JoinRequest must be closed cleanly"
+        );
+    }
+    assert_eq!(sched.worker_count(), 0);
+
+    // 2. Current v5 JoinRequest negotiates protocol version 5 end to end.
+    let mut stream = TcpStream::connect(sched.local_addr()).expect("connect v5");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    let join = WorkerMessage::JoinRequest(JoinRequest {
+        min_protocol_version: rvisor_protocol::MIN_SUPPORTED_PROTOCOL_VERSION,
+        max_protocol_version: rvisor_protocol::PROTOCOL_VERSION,
+        identity: "v5-worker".into(),
+        listen_addr: "127.0.0.1:0".into(),
+        tunnel_addr: String::new(),
+        probe: default_probe(HostArch::X86_64, false),
+    });
+    let frame = join
+        .encode_frame_with_version(rvisor_protocol::PROTOCOL_VERSION, 42)
+        .expect("encode v5 join");
+    let req_hdr = FrameHeader::decode_worker(&frame).expect("decode v5 req hdr");
+    assert_eq!(req_hdr.version, 5);
+    stream.write_all(&frame).expect("send v5 join");
+
+    let mut resp_hdr_buf = [0u8; FrameHeader::WIRE_LEN];
+    stream
+        .read_exact(&mut resp_hdr_buf)
+        .expect("read JoinResponse header");
+    let resp_hdr = FrameHeader::decode_worker(&resp_hdr_buf).expect("decode resp hdr");
+    assert_eq!(resp_hdr.version, 5);
+    assert_eq!(resp_hdr.correlation_id, 42);
+    let mut full = Vec::with_capacity(FrameHeader::WIRE_LEN + resp_hdr.payload_len as usize);
+    full.extend_from_slice(&resp_hdr_buf);
+    full.resize(FrameHeader::WIRE_LEN + resp_hdr.payload_len as usize, 0);
+    stream
+        .read_exact(&mut full[FrameHeader::WIRE_LEN..])
+        .expect("read JoinResponse payload");
+    match WorkerMessage::decode_frame(&full).expect("decode JoinResponse") {
+        (_, WorkerMessage::JoinResponse(resp)) => {
+            assert_eq!(resp.negotiated_protocol_version, 5);
+        }
+        other => panic!("expected JoinResponse, got {other:?}"),
+    }
+    wait_for_worker_count(&sched, 1, Duration::from_secs(2));
 }

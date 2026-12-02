@@ -29,7 +29,7 @@ use rvisor_blob::{BlobId, BlobStore, DEFAULT_BLOB_CAP, ExtentPacker};
 use rvisor_kernel_abi::mm::{MAP_ANONYMOUS, MAP_FIXED, MAP_PRIVATE, MAP_SHARED};
 use rvisor_kernel_core::kind::{AddressSpace, FileContent, Task};
 use rvisor_kernel_core::{ObjectKind, Platform, Prot, host};
-use rvisor_kernel_frames::{DirtyPageSet, ExtentId, ExtentPool, ExtentSlice, PAGE_SIZE};
+use rvisor_kernel_frames::{DirtyPage, DirtyPageSet, ExtentId, ExtentPool, ExtentSlice, PAGE_SIZE};
 use rvisor_kernel_mm::MmManager;
 use rvisor_kernel_table::{
     Handle, PersistError, QuiescenceDomain, RegisteredThread, Table, TableSchemaDescriptor,
@@ -330,6 +330,9 @@ pub struct CaptureOptions {
     pub allow_multitask_capture: bool,
     /// Mounted shared volumes recorded in a version 4 manifest (written only when non-empty).
     pub volume_mounts: Vec<VolumeMountManifestEntry>,
+    /// Caller holds STW until `commit_to_store` finishes (`Stop` / `Move`), so
+    /// shared-anonymous extents can be pinned directly instead of copied.
+    pub world_stays_stopped_through_commit: bool,
 }
 
 impl CaptureOptions {
@@ -357,6 +360,7 @@ impl CaptureOptions {
             guest_cpu: None,
             allow_multitask_capture: false,
             volume_mounts: Vec::new(),
+            world_stays_stopped_through_commit: false,
         }
     }
 
@@ -452,11 +456,69 @@ struct FrozenPageRun {
 
 #[derive(Clone)]
 enum FrozenRunSource {
-    /// Held directly in `FrozenExtentHold` (zero-copy CoW protected!).
+    /// Held directly in `FrozenExtentHold` (CoW-protected, or shared-anon when
+    /// the world stays stopped through commit).
     Extent(ExtentSlice),
-    /// Eagerly copied during STW (used only for rare anonymous `MAP_SHARED` VMAs
-    /// without a `FileContent`, which do not CoW-break on `ExtentPool::is_shared`).
-    CopiedBytes(Vec<u8>),
+    /// Eagerly copied during STW; `slice` is `Some` for anonymous `MAP_SHARED`
+    /// runs so commit records `(ExtentId, extent_page)` and uncommitted drops
+    /// roll back drained dirty bits.
+    CopiedBytes {
+        slice: Option<ExtentSlice>,
+        bytes: Vec<u8>,
+    },
+    /// Shared-anon run proved unchanged in Phase 1; commit reuses its prior
+    /// `CleanPageRecord` without copying or reading bytes.
+    CleanSharedAnon,
+}
+
+fn rollback_slice_dirty(pool: &ExtentPool, dirty_pages: &DirtyPageSet, slice: ExtentSlice) {
+    let mut dirty_start: Option<u32> = None;
+    for rel in 0..slice.page_count {
+        let ext_page = slice.start_page + rel;
+        let is_dirty = pool
+            .dirty_page_for(slice.extent, ext_page)
+            .is_ok_and(|dp| dirty_pages.contains(dp));
+        if is_dirty {
+            if dirty_start.is_none() {
+                dirty_start = Some(ext_page);
+            }
+        } else if let Some(ds) = dirty_start.take() {
+            let _ = pool.mark_slice_dirty(ExtentSlice::new(slice.extent, ds, ext_page - ds));
+        }
+    }
+    if let Some(ds) = dirty_start {
+        let end = slice.start_page + slice.page_count;
+        let _ = pool.mark_slice_dirty(ExtentSlice::new(slice.extent, ds, end - ds));
+    }
+}
+
+#[inline]
+fn is_in_ranges(ranges: Option<&Vec<(u64, u64)>>, logical_page: u64) -> bool {
+    ranges.is_some_and(|rs| {
+        rs.iter()
+            .any(|&(s, e)| logical_page >= s && logical_page < e)
+    })
+}
+
+#[inline]
+fn dirty_page_at(base: Option<DirtyPage>, rel: u32) -> Option<DirtyPage> {
+    base.and_then(|b| b.page.checked_add(rel).map(|p| DirtyPage::new(b.region, p)))
+}
+
+#[inline]
+fn is_provably_clean_page(
+    dirty_pages: &DirtyPageSet,
+    prev_rec: Option<CleanPageRecord>,
+    in_invalidated: bool,
+    extent_id: ExtentId,
+    extent_page: u32,
+    dirty_page: Option<DirtyPage>,
+) -> bool {
+    !in_invalidated
+        && prev_rec.is_some_and(|prev| {
+            prev.extent_id == Some(extent_id) && prev.extent_page == extent_page
+        })
+        && dirty_page.is_some_and(|dp| !dirty_pages.contains(dp))
 }
 
 /// RAII rollback guard pairing [`FrozenExtentHold`] with the drained STW
@@ -485,28 +547,15 @@ impl FrozenMemoryGuard {
         }
         let pool = self.hold.pool();
         for run in &self.frozen_runs {
-            let FrozenRunSource::Extent(slice) = &run.source else {
-                continue;
+            let slice = match &run.source {
+                FrozenRunSource::Extent(slice)
+                | FrozenRunSource::CopiedBytes {
+                    slice: Some(slice), ..
+                } => *slice,
+                FrozenRunSource::CopiedBytes { slice: None, .. }
+                | FrozenRunSource::CleanSharedAnon => continue,
             };
-            let mut dirty_start: Option<u32> = None;
-            for rel in 0..slice.page_count {
-                let ext_page = slice.start_page + rel;
-                let is_dirty = pool
-                    .dirty_page_for(slice.extent, ext_page)
-                    .is_ok_and(|dp| self.dirty_pages.contains(dp));
-                if is_dirty {
-                    if dirty_start.is_none() {
-                        dirty_start = Some(ext_page);
-                    }
-                } else if let Some(ds) = dirty_start.take() {
-                    let _ =
-                        pool.mark_slice_dirty(ExtentSlice::new(slice.extent, ds, ext_page - ds));
-                }
-            }
-            if let Some(ds) = dirty_start {
-                let end = slice.start_page + slice.page_count;
-                let _ = pool.mark_slice_dirty(ExtentSlice::new(slice.extent, ds, end - ds));
-            }
+            rollback_slice_dirty(pool, &self.dirty_pages, slice);
         }
     }
 }
@@ -995,6 +1044,11 @@ impl SnapshotEngine {
         kick_vcpu: impl Fn(Handle<Task>),
         stopped_check: impl FnOnce() -> Result<(), SnapshotError>,
     ) -> Result<FrozenSnapshot, SnapshotError> {
+        if options.world_stays_stopped_through_commit {
+            return Err(SnapshotError::InvalidArgument(
+                "world_stays_stopped_through_commit requires prepare_snapshot_stopped".into(),
+            ));
+        }
         let (frozen, stopped) =
             Self::prepare_snapshot_stopped(input, options, lineage, kick_vcpu, stopped_check)?;
         let _ = stopped.resume();
@@ -1241,17 +1295,17 @@ impl SnapshotEngine {
         let wp_start = host().monotonic_nanos();
         let mut memory_spaces = Vec::new();
         let mut file_contents = Vec::new();
-        let mut frozen_runs = Vec::new();
         let mut surviving_lazy_ranges: HashMap<u64, Vec<LazyBackedRange>> = HashMap::new();
         let mut invalidated_lazy_ranges: HashMap<u64, Vec<(u64, u64)>> = HashMap::new();
         let mut next_shared_anon_id = lineage.next_shared_anon_id.max(1);
         let mut new_shared_anon_fcs: HashMap<Handle<FileContent>, u64> = HashMap::new();
         let mut new_shared_anon_extents: HashMap<ExtentId, (u64, u64)> = HashMap::new();
-        let mut dirty_pages = DirtyPageSet::new();
 
-        let hold = if let Some(mm) = input.mm {
+        let mem_guard = if let Some(mm) = input.mm {
             let mut hold = FrozenExtentHold::new(Arc::clone(mm.pool()));
-            if options.parts.contains(SnapshotParts::MEMORY) {
+            let mut frozen_runs = Vec::new();
+            let mut pending_live_shared_anon: Vec<PendingSharedAnon> = Vec::new();
+            let dirty_pages = if options.parts.contains(SnapshotParts::MEMORY) {
                 let mut seen_oids: HashSet<u64> = HashSet::new();
                 let mut used_shared_anon_oids: HashSet<u64> = HashSet::new();
                 for &oid in lineage.shared_anon_fcs.values() {
@@ -1467,27 +1521,25 @@ impl SnapshotEngine {
                     });
                     new_shared_anon_extents.insert(extent_id, (oid, base_page));
 
-                    // Anonymous `MAP_SHARED` extents without a `FileContent` do not CoW-break on
-                    // guest writes after STW resumes, so copy each unique referenced range ONCE
-                    // during STW into `FrozenRunSource::CopiedBytes`.
-                    for &(r_start, r_end) in ranges {
-                        let page_count = page_u32(r_end - r_start)?;
-                        let slice = ExtentSlice::new(extent_id, page_u32(r_start)?, page_count);
-                        let byte_len = (page_count as usize) * PAGE_SIZE;
-                        let mut buf = vec![0u8; byte_len];
-                        mm.pool()
-                            .copy_from_guest(slice.extent, slice.byte_offset(), &mut buf)
-                            .map_err(|_| {
-                                SnapshotError::InvalidArgument(
-                                    "failed reading shared anonymous run".into(),
-                                )
-                            })?;
-                        frozen_runs.push(FrozenPageRun {
-                            object_id: oid,
-                            page_start: r_start - base_page,
-                            page_count,
-                            source: FrozenRunSource::CopiedBytes(buf),
-                            discardable: false,
+                    if options.world_stays_stopped_through_commit {
+                        for &(r_start, r_end) in ranges {
+                            let page_count = page_u32(r_end - r_start)?;
+                            let slice = ExtentSlice::new(extent_id, page_u32(r_start)?, page_count);
+                            hold.acquire(slice)?;
+                            frozen_runs.push(FrozenPageRun {
+                                object_id: oid,
+                                page_start: r_start - base_page,
+                                page_count,
+                                source: FrozenRunSource::Extent(slice),
+                                discardable: false,
+                            });
+                        }
+                    } else {
+                        pending_live_shared_anon.push(PendingSharedAnon {
+                            extent_id,
+                            oid,
+                            base_page,
+                            ranges: ranges.clone(),
                         });
                     }
                 }
@@ -1697,11 +1749,34 @@ impl SnapshotEngine {
 
                 // Drain hardware (Platform::take_dirty) + software (ExtentPool) dirty sets.
                 let platform_dirty = mm.platform().take_dirty();
-                dirty_pages = mm.pool().drain_dirty_with_platform(platform_dirty.as_ref());
+                mm.pool().drain_dirty_with_platform(platform_dirty.as_ref())
+            } else {
+                DirtyPageSet::new()
+            };
+            let mut mem_guard = FrozenMemoryGuard {
+                hold,
+                frozen_runs,
+                dirty_pages,
+                committed: false,
+            };
+            if !pending_live_shared_anon.is_empty() {
+                capture_live_shared_anon_runs(
+                    mm.pool(),
+                    options.mode,
+                    lineage,
+                    &invalidated_lazy_ranges,
+                    &pending_live_shared_anon,
+                    &mut mem_guard,
+                )?;
             }
-            hold
+            mem_guard
         } else {
-            FrozenExtentHold::new(Arc::new(ExtentPool::new()))
+            FrozenMemoryGuard {
+                hold: FrozenExtentHold::new(Arc::new(ExtentPool::new())),
+                frozen_runs: Vec::new(),
+                dirty_pages: DirtyPageSet::new(),
+                committed: false,
+            }
         };
         let write_protect_ns = host().monotonic_nanos().saturating_sub(wp_start);
 
@@ -1758,12 +1833,7 @@ impl SnapshotEngine {
             next_shared_anon_id,
             shared_anon_fcs: new_shared_anon_fcs,
             shared_anon_extents: new_shared_anon_extents,
-            mem_guard: FrozenMemoryGuard {
-                hold,
-                frozen_runs,
-                dirty_pages,
-                committed: false,
-            },
+            mem_guard,
             transient_secrets,
             live_tasks,
             stw_pause_ns,
@@ -2327,6 +2397,181 @@ fn freeze_and_capture_file_content<P: Platform>(
     Ok(())
 }
 
+struct PendingSharedAnon {
+    extent_id: ExtentId,
+    oid: u64,
+    base_page: u64,
+    ranges: Vec<(u64, u64)>,
+}
+
+fn capture_live_shared_anon_runs(
+    pool: &ExtentPool,
+    mode: SnapshotMode,
+    lineage: &SnapshotLineage,
+    invalidated_lazy_ranges: &HashMap<u64, Vec<(u64, u64)>>,
+    pending: &[PendingSharedAnon],
+    mem_guard: &mut FrozenMemoryGuard,
+) -> Result<(), SnapshotError> {
+    let copy_subrange = |extent_id: ExtentId,
+                         oid: u64,
+                         base_page: u64,
+                         sub_start: u64,
+                         sub_end: u64,
+                         out: &mut Vec<FrozenPageRun>|
+     -> Result<(), SnapshotError> {
+        let page_count = page_u32(sub_end - sub_start)?;
+        let slice = ExtentSlice::new(extent_id, page_u32(sub_start)?, page_count);
+        let mut buf = vec![0u8; (page_count as usize) * PAGE_SIZE];
+        pool.copy_from_guest(slice.extent, slice.byte_offset(), &mut buf)
+            .map_err(|_| {
+                SnapshotError::InvalidArgument("failed reading shared anonymous run".into())
+            })?;
+        out.push(FrozenPageRun {
+            object_id: oid,
+            page_start: sub_start - base_page,
+            page_count,
+            source: FrozenRunSource::CopiedBytes {
+                slice: Some(slice),
+                bytes: buf,
+            },
+            discardable: false,
+        });
+        Ok(())
+    };
+
+    let rollback_remaining = |mem_guard: &FrozenMemoryGuard, start_idx: usize| {
+        for item in &pending[start_idx..] {
+            for &(r_start, r_end) in &item.ranges {
+                if let (Ok(start), Ok(count)) = (page_u32(r_start), page_u32(r_end - r_start)) {
+                    rollback_slice_dirty(
+                        pool,
+                        &mem_guard.dirty_pages,
+                        ExtentSlice::new(item.extent_id, start, count),
+                    );
+                }
+            }
+        }
+    };
+
+    for (idx, item) in pending.iter().enumerate() {
+        let extent_id = item.extent_id;
+        let oid = item.oid;
+        let base_page = item.base_page;
+        let ranges = &item.ranges;
+
+        if mode == SnapshotMode::Full {
+            for &(r_start, r_end) in ranges {
+                if let Err(err) = copy_subrange(
+                    extent_id,
+                    oid,
+                    base_page,
+                    r_start,
+                    r_end,
+                    &mut mem_guard.frozen_runs,
+                ) {
+                    rollback_remaining(mem_guard, idx);
+                    return Err(err);
+                }
+            }
+            continue;
+        }
+
+        let obj_clean = lineage.clean_pages.get(&oid);
+        let inv_ranges = invalidated_lazy_ranges.get(&oid);
+        for &(r_start, r_end) in ranges {
+            let start_u32 = match page_u32(r_start) {
+                Ok(v) => v,
+                Err(err) => {
+                    rollback_remaining(mem_guard, idx);
+                    return Err(err);
+                }
+            };
+            let page_count = match page_u32(r_end - r_start) {
+                Ok(v) => v,
+                Err(err) => {
+                    rollback_remaining(mem_guard, idx);
+                    return Err(err);
+                }
+            };
+            let dirty_base = pool.dirty_page_for(extent_id, start_u32).ok();
+
+            let mut run_start = r_start;
+            let mut run_is_clean: Option<bool> = None;
+
+            for rel in 0..page_count {
+                let p = r_start + u64::from(rel);
+                let logical_page = p - base_page;
+                let ext_page = start_u32 + rel;
+                let prev_rec = obj_clean.and_then(|m| m.get(&logical_page).copied());
+                let in_inv = is_in_ranges(inv_ranges, logical_page);
+                let is_clean = is_provably_clean_page(
+                    &mem_guard.dirty_pages,
+                    prev_rec,
+                    in_inv,
+                    extent_id,
+                    ext_page,
+                    dirty_page_at(dirty_base, rel),
+                );
+                match run_is_clean {
+                    None => {
+                        run_start = p;
+                        run_is_clean = Some(is_clean);
+                    }
+                    Some(prev_clean) if prev_clean == is_clean => {}
+                    Some(prev_clean) => {
+                        if prev_clean {
+                            let cnt = (p - run_start) as u32;
+                            mem_guard.frozen_runs.push(FrozenPageRun {
+                                object_id: oid,
+                                page_start: run_start - base_page,
+                                page_count: cnt,
+                                source: FrozenRunSource::CleanSharedAnon,
+                                discardable: false,
+                            });
+                        } else if let Err(err) = copy_subrange(
+                            extent_id,
+                            oid,
+                            base_page,
+                            run_start,
+                            p,
+                            &mut mem_guard.frozen_runs,
+                        ) {
+                            rollback_remaining(mem_guard, idx);
+                            return Err(err);
+                        }
+                        run_start = p;
+                        run_is_clean = Some(is_clean);
+                    }
+                }
+            }
+
+            if let Some(prev_clean) = run_is_clean {
+                if prev_clean {
+                    let cnt = (r_end - run_start) as u32;
+                    mem_guard.frozen_runs.push(FrozenPageRun {
+                        object_id: oid,
+                        page_start: run_start - base_page,
+                        page_count: cnt,
+                        source: FrozenRunSource::CleanSharedAnon,
+                        discardable: false,
+                    });
+                } else if let Err(err) = copy_subrange(
+                    extent_id,
+                    oid,
+                    base_page,
+                    run_start,
+                    r_end,
+                    &mut mem_guard.frozen_runs,
+                ) {
+                    rollback_remaining(mem_guard, idx);
+                    return Err(err);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn capture_migrated_lazy_file_runs<P: Platform>(
     mm: &MmManager<P>,
     fc_handle: Handle<FileContent>,
@@ -2351,7 +2596,7 @@ fn capture_migrated_lazy_file_runs<P: Platform>(
                 object_id: oid,
                 page_start,
                 page_count,
-                source: FrozenRunSource::CopiedBytes(bytes),
+                source: FrozenRunSource::CopiedBytes { slice: None, bytes },
                 discardable: false,
             });
         }
@@ -2525,9 +2770,26 @@ fn commit_memory_delta(
     let mut discard = ZeroDiscard::new(pool, options);
 
     for run in frozen_runs {
-        let obj_clean = lineage.clean_pages.entry(run.object_id).or_default();
         let visited = visited_pages.entry(run.object_id).or_default();
+        if matches!(run.source, FrozenRunSource::CleanSharedAnon) {
+            for rel in 0..run.page_count {
+                let logical_page = run.page_start.checked_add(u64::from(rel)).ok_or_else(|| {
+                    SnapshotError::InvalidExtentTree("logical page overflow".into())
+                })?;
+                visited.insert(logical_page);
+            }
+            stats.clean_pages_reused += u64::from(run.page_count);
+            continue;
+        }
+
+        let obj_clean = lineage.clean_pages.entry(run.object_id).or_default();
         let inv_ranges = invalidated_lazy_ranges.get(&run.object_id);
+        let dirty_base = match &run.source {
+            FrozenRunSource::Extent(slice) => {
+                pool.dirty_page_for(slice.extent, slice.start_page).ok()
+            }
+            FrozenRunSource::CopiedBytes { .. } | FrozenRunSource::CleanSharedAnon => None,
+        };
 
         for rel in 0..run.page_count {
             let logical_page = run
@@ -2536,36 +2798,31 @@ fn commit_memory_delta(
                 .ok_or_else(|| SnapshotError::InvalidExtentTree("logical page overflow".into()))?;
             visited.insert(logical_page);
 
-            let (cur_ext_id, cur_ext_page, is_in_dirty_set) = match &run.source {
+            let prev_rec = obj_clean.get(&logical_page).copied();
+            let in_invalidated = is_in_ranges(inv_ranges, logical_page);
+
+            let (cur_ext_id, cur_ext_page) = match &run.source {
                 FrozenRunSource::Extent(slice) => {
                     let ext_page = slice.start_page + rel;
-                    let dp_dirty = match pool.dirty_page_for(slice.extent, ext_page) {
-                        Ok(dp) => dirty_pages.contains(dp),
-                        Err(_) => true,
-                    };
-                    (Some(slice.extent), ext_page, dp_dirty)
+                    if is_provably_clean_page(
+                        dirty_pages,
+                        prev_rec,
+                        in_invalidated,
+                        slice.extent,
+                        ext_page,
+                        dirty_page_at(dirty_base, rel),
+                    ) {
+                        stats.clean_pages_reused += 1;
+                        continue;
+                    }
+                    (Some(slice.extent), ext_page)
                 }
-                FrozenRunSource::CopiedBytes(_) => (None, 0, true),
+                FrozenRunSource::CopiedBytes { slice, .. } => match slice {
+                    Some(s) => (Some(s.extent), s.start_page + rel),
+                    None => (None, 0),
+                },
+                FrozenRunSource::CleanSharedAnon => unreachable!(),
             };
-
-            let prev_rec = obj_clean.get(&logical_page).copied();
-            let in_invalidated = inv_ranges.is_some_and(|rs| {
-                rs.iter()
-                    .any(|&(s, e)| logical_page >= s && logical_page < e)
-            });
-
-            // Fast clean-page check: exact same (ExtentId, extent_page), NOT in dirty_pages,
-            // and NOT inside an invalidated lazy range!
-            if !in_invalidated
-                && let Some(prev) = prev_rec
-                && prev.extent_id.is_some()
-                && prev.extent_id == cur_ext_id
-                && prev.extent_page == cur_ext_page
-                && !is_in_dirty_set
-            {
-                stats.clean_pages_reused += 1;
-                continue;
-            }
 
             // Candidate dirty page: read frozen bytes.
             stats.dirty_pages_scanned += 1;
@@ -2859,8 +3116,17 @@ fn commit_memory_full(
                 .checked_add(u64::from(rel))
                 .ok_or_else(|| SnapshotError::InvalidExtentTree("logical page overflow".into()))?;
             let (extent_id, extent_page) = match &run.source {
-                FrozenRunSource::Extent(slice) => (Some(slice.extent), slice.start_page + rel),
-                FrozenRunSource::CopiedBytes(_) => (None, 0),
+                FrozenRunSource::Extent(slice)
+                | FrozenRunSource::CopiedBytes {
+                    slice: Some(slice), ..
+                } => (Some(slice.extent), slice.start_page + rel),
+                FrozenRunSource::CopiedBytes { slice: None, .. } => (None, 0),
+                FrozenRunSource::CleanSharedAnon => {
+                    return Err(SnapshotError::InvalidArgument(
+                        "clean shared-anon placeholder cannot be committed as a full snapshot"
+                            .into(),
+                    ));
+                }
             };
             stats.dirty_pages_scanned += 1;
             stats.dirty_pages_committed += 1;
@@ -3260,11 +3526,14 @@ fn read_frozen_page(
             })?;
             Ok(())
         }
-        FrozenRunSource::CopiedBytes(bytes) => {
+        FrozenRunSource::CopiedBytes { bytes, .. } => {
             let start = (rel_page as usize) * PAGE_SIZE;
             dst.copy_from_slice(&bytes[start..start + PAGE_SIZE]);
             Ok(())
         }
+        FrozenRunSource::CleanSharedAnon => Err(SnapshotError::InvalidArgument(
+            "attempted to read uncopied clean shared-anon run".into(),
+        )),
     }
 }
 

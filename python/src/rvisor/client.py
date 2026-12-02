@@ -100,6 +100,7 @@ from .types import (
     validate_request_id,
     validate_snapshot_manifest_digest,
 )
+from .ids import format_job_id
 from .workflows import WorkflowsMixin
 
 _UNSET: Any = object()
@@ -739,7 +740,7 @@ class Client(WorkflowsMixin):
             )
         ):
             validated_jid = validate_job_id(job_id) if job_id is not None else None
-            if mode_enum == CreateMode.CLONE or (validated_jid is not None and validated_jid != "0:0"):
+            if mode_enum == CreateMode.CLONE or (validated_jid is not None and validated_jid != format_job_id(0, 0)):
                 return self._rpc.restore_sandbox(
                     request_id=req_id,
                     manifest_digest=validate_digest(manifest_digest, "manifest_digest"),
@@ -839,7 +840,7 @@ class Client(WorkflowsMixin):
         )
 
     def get_sandbox(self, job_id: str) -> SandboxInfo:
-        """Inspect a sandbox via `GET /v1/sandboxes/<shard>:<sequence>`."""
+        """Inspect a sandbox via `GET /v1/sandboxes/<job_id>`."""
         jid = validate_job_id(job_id)
         if self._rpc is not None:
             return self._rpc.get_sandbox(jid)

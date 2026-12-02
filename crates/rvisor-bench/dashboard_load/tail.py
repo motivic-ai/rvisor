@@ -28,11 +28,11 @@ except ModuleNotFoundError:
     if _THIS_DIR not in sys.path:
         sys.path.insert(0, _THIS_DIR)
     from chatter_check import ChatterChecker
+from job_ids import parse_job_id
 from report import nearest_rank
 
 MAX_SAMPLES_PER_KIND = 5
 _U64_MAX = 0xFFFF_FFFF_FFFF_FFFF
-_U16_MAX = 0xFFFF
 _EPS = 1e-9
 
 ENV_API_URL_KEYS = (
@@ -43,20 +43,12 @@ ENV_API_URL_KEYS = (
 ENV_API_KEY = "RVISOR_API_KEY"
 ENV_API_KEY_FILE = "RVISOR_API_KEY_FILE"
 
-_JOB_ID_RE = re.compile(r"^[0-9]+:[0-9]+$")
 _ERROR_CODE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 
 
 def validate_job_id(job_id: str) -> str:
-    trimmed = job_id.strip()
-    if not _JOB_ID_RE.match(trimmed):
-        raise ValueError(f"invalid job_id {job_id!r} (expected '<shard>:<sequence>')")
-    shard_s, seq_s = trimmed.split(":", 1)
-    shard = int(shard_s)
-    seq = int(seq_s)
-    if shard > _U16_MAX or seq > _U64_MAX:
-        raise ValueError(f"job_id out of range: {job_id!r}")
-    return f"{shard}:{seq}"
+    parse_job_id(job_id)
+    return job_id
 
 
 def resolve_api_url(url: str | None = None, env: Mapping[str, str] | None = None) -> str:
@@ -711,7 +703,7 @@ def build_parser() -> argparse.ArgumentParser:
             "(URL from RVISOR_API_URL, bearer key from RVISOR_API_KEY / RVISOR_API_KEY_FILE)."
         )
     )
-    p.add_argument("job_id", help="Sandbox job ID (<shard>:<sequence>).")
+    p.add_argument("job_id", help="Sandbox job ID (<job_id>).")
     p.add_argument(
         "--duration",
         type=_float_arg(0.0, strict=True),

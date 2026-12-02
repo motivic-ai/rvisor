@@ -38,6 +38,8 @@ variants = [
   { name = "Pending", value = 0 },
   { name = "Running", value = 1 },
   { name = "Exited", value = 2 },
+  # Stopped by a stop snapshot and resumable; `Exited` is terminal.
+  { name = "Stopped", value = 3 },
 ]
 
 [[enum]]
@@ -105,6 +107,8 @@ fields = [
   { name = "exit_code", ty = "i32" },
   { name = "exit_count", ty = "u64" },
   { name = "name", ty = "string" },
+  # The job's last stop snapshot; all zero when it has none.
+  { name = "last_snapshot", ty = "bytes32" },
 ]
 
 [[message]]

@@ -282,6 +282,10 @@ fn local_up_sim_and_full_cli_lifecycle() {
         .as_object()
         .unwrap();
     assert_eq!(
+        first_worker.get("worker_id").and_then(JsonValue::as_str),
+        Some("worker-0000000000001")
+    );
+    assert_eq!(
         first_worker.get("region_id").and_then(JsonValue::as_str),
         Some("local")
     );
@@ -308,6 +312,10 @@ fn local_up_sim_and_full_cli_lifecycle() {
     assert!(workers_human_out.contains("REGION"));
     assert!(workers_human_out.contains("AZ"));
     assert!(workers_human_out.contains("local-a"));
+    assert!(
+        workers_human_out.contains("\nworker-0000000000001 "),
+        "{workers_human_out}"
+    );
 
     // Exec + snapshot + fork in sim mode.
     let ex = run_cli(
@@ -372,7 +380,11 @@ fn local_up_sim_and_full_cli_lifecycle() {
     assert_eq!(exit_obj.get("exit_count").and_then(|v| v.as_u64()), Some(1));
 
     // Missing sandbox returns exit code 3 (HTTP 404).
-    let missing = run_cli(&url, Some("test-secret-key"), &["get", "0:999999"]);
+    let missing = run_cli(
+        &url,
+        Some("test-secret-key"),
+        &["get", "job-000000000000yghz"],
+    );
     assert_eq!(missing.status.code(), Some(3));
 
     // `batch` parses but is refused by name until batch scheduling exists (HTTP 501 -> exit 4).
@@ -550,6 +562,10 @@ fn sim_head_healthz_keep_alive_and_cli_resume_and_usage_exit_codes() {
         ls_stdout.contains("JOB_ID"),
         "expected JOB_ID header in `rvisor ls`, got:\n{ls_stdout}"
     );
+    assert!(
+        ls_stdout.contains(" worker-0000000000001 "),
+        "expected the worker's id in `rvisor ls`, got:\n{ls_stdout}"
+    );
 
     let resumed = run_cli(
         &url,
@@ -578,6 +594,23 @@ fn sim_head_healthz_keep_alive_and_cli_resume_and_usage_exit_codes() {
         "stderr: {}",
         String::from_utf8_lossy(&missing_val.stderr)
     );
+
+    // 4. The id is `job-` and 16 characters; the old `<shard>:<sequence>` form is a usage error.
+    assert_eq!(job_id.len(), 20, "{job_id}");
+    assert!(job_id.starts_with("job-"), "{job_id}");
+    assert!(run_cli(&url, None, &["get", &job_id]).status.success());
+    for args in [
+        &["get", "0:1"][..],
+        &["create", "--mode", "resume", "--job-id", "0:1"][..],
+    ] {
+        let old_form = run_cli(&url, None, args);
+        assert_eq!(old_form.status.code(), Some(2), "{args:?}");
+        assert!(
+            String::from_utf8_lossy(&old_form.stderr).contains("invalid job_id"),
+            "{args:?} stderr: {}",
+            String::from_utf8_lossy(&old_form.stderr)
+        );
+    }
 
     drop(stack.inner_mut().stdin.take());
     let status = stack.inner_mut().wait().expect("wait exit");
@@ -753,6 +786,10 @@ fn cli_and_sdk_frontend_readonly_surface() {
     assert!(cli_workers_out.contains("REGION"));
     assert!(cli_workers_out.contains("AZ"));
     assert!(cli_workers_out.contains("local-a"));
+    assert!(
+        cli_workers_out.contains("\nworker-0000000000001 "),
+        "{cli_workers_out}"
+    );
 
     let cli_workers_json = run_cli(&url, None, &["--json", "frontend", "workers"]);
     assert!(cli_workers_json.status.success());
@@ -766,6 +803,10 @@ fn cli_and_sdk_frontend_readonly_surface() {
         .unwrap()[0]
         .as_object()
         .unwrap();
+    assert_eq!(
+        fe_first_worker.get("worker_id").and_then(JsonValue::as_str),
+        Some("worker-0000000000001")
+    );
     assert_eq!(
         fe_first_worker.get("region_id").and_then(JsonValue::as_str),
         Some("local")
@@ -1179,7 +1220,7 @@ fn local_up_exports_rvisor_rpc_url_and_cli_lifecycle_runs_over_rvrp() {
     assert!(String::from_utf8_lossy(&ls.stdout).contains(&job));
     assert!(rpc(&["health"]).status.success());
     assert_eq!(
-        rpc(&["get", "0:999999999"]).status.code(),
+        rpc(&["get", "job-0000000000xsnjfz"]).status.code(),
         Some(3),
         "RVRP NotFound maps to exit code 3"
     );

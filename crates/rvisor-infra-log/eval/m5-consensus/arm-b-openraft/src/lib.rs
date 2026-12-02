@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
 //! Arm B: OpenRaft (`openraft` v0.10.1 + `tokio`) adapter benchmarked on the
-//! exact same 192B `JobCreateRequest` workload, `WalFile`, and `ShardStateMachine`.
+//! exact same 256B `JobCreateRequest` workload, `WalFile`, and `ShardStateMachine`.
 
 pub mod cluster;
 pub mod network;
@@ -13,7 +13,7 @@ use openraft::BasicNode;
 use serde::{Deserialize, Serialize};
 use spike_common::ItemOutcome;
 
-/// Raft log payload wrapping packed 192-byte `JobCreateRequest` records.
+/// Raft log payload wrapping packed 256-byte `JobCreateRequest` records.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct BatchRequest {
     pub payload: Vec<u8>,

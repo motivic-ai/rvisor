@@ -130,6 +130,15 @@ pub fn ram_regions(ram_bytes: u64) -> Result<Vec<(GuestAddress, u64)>, Error> {
     Ok(vec![(RAM_BASE, ram_bytes)])
 }
 
+/// Where guest physical memory that is not RAM starts: the first 1 GiB boundary at or above the
+/// end of RAM, or `None` when that boundary is not below [`IPA_LIMIT`].
+pub fn device_memory_start(ram_bytes: u64) -> Option<GuestAddress> {
+    const GIB: u64 = 1 << 30;
+    let &(base, len) = ram_regions(ram_bytes).ok()?.last()?;
+    let start = base.raw().checked_add(len)?.checked_next_multiple_of(GIB)?;
+    (start < IPA_LIMIT).then_some(GuestAddress(start))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -162,6 +171,29 @@ mod tests {
             ram_regions(max_ram).expect("max"),
             vec![(RAM_BASE, max_ram)]
         );
+    }
+
+    #[test]
+    fn device_memory_starts_at_a_gib_boundary_above_ram_and_below_the_ipa_limit() {
+        const GIB: u64 = 1 << 30;
+        assert_eq!(
+            device_memory_start(MIN_RAM_BYTES),
+            Some(GuestAddress(2 * GIB))
+        );
+        assert_eq!(device_memory_start(GIB), Some(GuestAddress(2 * GIB)));
+        assert_eq!(
+            device_memory_start(GIB + RAM_ALIGN),
+            Some(GuestAddress(3 * GIB))
+        );
+        // RAM that ends in the last 1 GiB below the limit leaves no boundary under it.
+        let max_ram = IPA_LIMIT - RAM_BASE.raw();
+        assert_eq!(
+            device_memory_start(max_ram - GIB),
+            Some(GuestAddress(IPA_LIMIT - GIB))
+        );
+        assert_eq!(device_memory_start(max_ram - GIB + RAM_ALIGN), None);
+        assert_eq!(device_memory_start(max_ram), None);
+        assert_eq!(device_memory_start(0), None);
     }
 
     #[test]

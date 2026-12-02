@@ -66,6 +66,22 @@ pub enum ImageError {
     },
     /// Build plan compilation, step resolution, or cache key computation failed.
     BuildPlan(String),
+    /// Required external e2fsprogs tool(s) for building a Vivid root disk were not found.
+    MissingRootDiskTools { missing: Vec<String> },
+    /// Requested Vivid root disk size is too small for the image and overlay.
+    RootDiskTooSmall {
+        requested: u64,
+        required: u64,
+        detail: String,
+    },
+    /// A Vivid root disk build exceeded a configured inode or staged-byte budget.
+    RootDiskBudgetExceeded {
+        budget: &'static str,
+        limit: u64,
+        actual: u64,
+    },
+    /// An external tool (`mke2fs` or `debugfs`) failed or timed out while building a root disk.
+    RootDiskToolFailed { tool: &'static str, detail: String },
 }
 
 impl fmt::Display for ImageError {
@@ -128,6 +144,30 @@ impl fmt::Display for ImageError {
                 available.join(", ")
             ),
             Self::BuildPlan(msg) => write!(f, "build plan error: {msg}"),
+            Self::MissingRootDiskTools { missing } => write!(
+                f,
+                "missing required root disk tool(s): {}",
+                missing.join(", ")
+            ),
+            Self::RootDiskTooSmall {
+                requested,
+                required,
+                detail,
+            } => write!(
+                f,
+                "root disk size {requested} bytes is too small (need at least {required} bytes): {detail}"
+            ),
+            Self::RootDiskBudgetExceeded {
+                budget,
+                limit,
+                actual,
+            } => write!(
+                f,
+                "root disk staging exceeded {budget} budget ({actual} > {limit})"
+            ),
+            Self::RootDiskToolFailed { tool, detail } => {
+                write!(f, "root disk tool `{tool}` failed: {detail}")
+            }
         }
     }
 }

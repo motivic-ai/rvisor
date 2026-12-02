@@ -140,7 +140,9 @@ fn dyn_blob_store_cold_boot_image_reader_and_pager_extent_faulting() {
     // 4. Fault the image file's extents through PagerDaemon + PagerClient (Seam 1b), verifying
     //    the returned host File descriptor delivers exact page-aligned bytes across fetch units.
     let pager_sock = tmp.path().join("pager.sock");
-    let daemon = PagerDaemon::new(PagerConfig::new(tmp.path().join("cache")), local_store).unwrap();
+    let mut pager_cfg = PagerConfig::new(tmp.path().join("cache"));
+    pager_cfg.fetch_unit_bytes = 256 * 1024;
+    let daemon = PagerDaemon::new(pager_cfg, local_store).unwrap();
     let job_id = JobId::new(1, 77);
     daemon
         .register_sandbox(SandboxRegistration::new(job_id, 1, PlacementEpoch(1)))

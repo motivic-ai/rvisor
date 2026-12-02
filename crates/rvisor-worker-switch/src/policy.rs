@@ -27,7 +27,7 @@ pub const MAX_FIRST_FLIGHT_PACKETS: usize = MAX_FIRST_FLIGHT_BYTES + 16;
 pub const STATE_TOKEN_MAGIC: [u8; 4] = *b"RVST";
 
 /// Current state token wire version.
-pub const STATE_TOKEN_VERSION: u16 = 1;
+pub const STATE_TOKEN_VERSION: u16 = 2;
 
 // ============================================================================
 // Egress Port Blocks & Source Validation
@@ -457,8 +457,6 @@ pub struct EgressPolicy {
     /// Block cloud metadata (`169.254.169.254/32`, `fd00:ec2::254/128`), link-local,
     /// and loopback destinations unless explicitly matched by a specific CIDR allow rule.
     pub block_metadata_and_local: bool,
-    /// Explicit cross-network IDs allowed to communicate with this sandbox (empty by default).
-    pub allowed_peer_networks: Vec<u64>,
 }
 
 impl Default for EgressPolicy {
@@ -476,7 +474,6 @@ impl EgressPolicy {
             domain_rules: Vec::new(),
             allow_http_host_on_port_80: true,
             block_metadata_and_local: true,
-            allowed_peer_networks: Vec::new(),
         }
     }
 
@@ -504,12 +501,6 @@ impl EgressPolicy {
             cidr_rules: cidrs.into_iter().map(CidrRule::allow).collect(),
             ..Self::deny_all()
         }
-    }
-
-    /// Returns `true` if `peer_network_id` is explicitly permitted to communicate with this sandbox.
-    #[inline]
-    pub fn allows_cross_network(&self, peer_network_id: u64) -> bool {
-        self.allowed_peer_networks.contains(&peer_network_id)
     }
 
     /// Evaluate ordered domain rules against `domain`.
@@ -578,10 +569,6 @@ impl EgressPolicy {
                     h.update(s.as_bytes());
                 }
             }
-        }
-        h.update(&(self.allowed_peer_networks.len() as u32).to_le_bytes());
-        for net_id in &self.allowed_peer_networks {
-            h.update(&net_id.to_le_bytes());
         }
         h.finalize()
     }
@@ -2182,9 +2169,5 @@ mod tests {
                 .with_ports(PortRange { lo: 443, hi: 443 }),
         );
         assert_ne!(base.digest(), diff_cidr.digest());
-
-        let mut diff_peers = with_rule(base_rule);
-        diff_peers.allowed_peer_networks.push(7);
-        assert_ne!(base.digest(), diff_peers.digest());
     }
 }

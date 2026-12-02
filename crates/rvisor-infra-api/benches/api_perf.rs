@@ -372,13 +372,7 @@ fn extract_json_str<'a>(body: &'a str, key: &str) -> Option<&'a str> {
 }
 
 fn parse_job_id(s: &str) -> JobId {
-    let (sh, sq) = s
-        .split_once(':')
-        .unwrap_or_else(|| panic!("invalid job_id string: {s:?}"));
-    JobId::new(
-        sh.parse().expect("parse shard id"),
-        sq.parse().expect("parse job sequence"),
-    )
+    s.parse::<JobId>().expect("job id text")
 }
 
 #[inline]

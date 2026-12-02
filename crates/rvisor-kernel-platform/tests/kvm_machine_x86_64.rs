@@ -407,7 +407,11 @@ fn machine_x86_64_irqfd_wakes_a_halted_guest() {
         assert_eq!(line, 5);
         assert_eq!(X86_64::irq_line(&machine.irqchip, 1), Some(6));
         assert_eq!(X86_64::irq_line(&machine.irqchip, 2), Some(7));
-        assert_eq!(X86_64::irq_line(&machine.irqchip, 3), None);
+        assert_eq!(X86_64::irq_line(&machine.irqchip, 3), Some(9));
+        assert_eq!(X86_64::irq_line(&machine.irqchip, 4), Some(10));
+        assert_eq!(X86_64::irq_line(&machine.irqchip, 5), Some(11));
+        assert_eq!(X86_64::irq_line(&machine.irqchip, 6), None);
+        assert_eq!(X86_64::irq_line(&machine.irqchip, u32::MAX), None);
 
         let trigger = new_eventfd(false);
         machine.vm.irqfd(line, trigger.as_fd()).expect("vm.irqfd");
@@ -5942,7 +5946,8 @@ fn machine_x86_64_long_mode_fault_loop_ends_on_kick() {
         let unmapped_pdpt_entry: u64 = 0x4000_0000 | 0x3;
         ram.write(LONG_MODE_PML4_GPA, &unmapped_pdpt_entry.to_le_bytes())
             .expect("write unmapped pml4[0]");
-        ram.write(0x1000, &[0xf4]).expect("write hlt"); // hlt
+        // out 0x80, al; hlt: a guest that runs at all comes back with a port exit.
+        ram.write(0x1000, &[0xe6, 0x80, 0xf4]).expect("write code");
 
         X86_64::set_boot_state(
             &machine,
@@ -5956,34 +5961,53 @@ fn machine_x86_64_long_mode_fault_loop_ends_on_kick() {
 
         let kicker = machine.vcpus[0].kicker();
         let kick_delay = Duration::from_millis(20);
-        let exit = std::thread::scope(|s| {
+        let returned_at = std::sync::OnceLock::<Instant>::new();
+        let (kicked_at, exit) = std::thread::scope(|s| {
             note("spawn faulting vcpu".into());
-            let runner = s.spawn(|| machine.vcpus[0].run());
+            let runner = s.spawn(|| {
+                let exit = machine.vcpus[0].run();
+                let _ = returned_at.set(Instant::now());
+                exit
+            });
             let _kick_guard = KickOnDrop(kicker.clone());
 
             let start_deadline = Instant::now() + Duration::from_secs(5);
-            while !machine.vcpus[0].is_running()
+            while !machine.vcpus[0].has_run()
                 && !runner.is_finished()
                 && Instant::now() < start_deadline
             {
                 std::thread::yield_now();
             }
-            assert!(
-                machine.vcpus[0].is_running(),
-                "faulting vcpu exited before kick"
-            );
-
             std::thread::sleep(kick_delay);
-            assert!(
-                machine.vcpus[0].is_running(),
-                "faulting vcpu exited before kick"
-            );
 
             note("kick faulting vcpu".into());
+            let kicked_at = Instant::now();
             kicker.kick();
-            runner.join().expect("vcpu thread panicked").expect("run")
+            (kicked_at, runner.join().expect("vcpu thread panicked"))
         });
-        assert_eq!(exit, VmExit::Interrupted);
+        let returned_at = *returned_at
+            .get()
+            .expect("the vcpu thread records when run returned");
+        assert!(
+            machine.vcpus[0].has_run(),
+            "the vcpu never reached KVM_RUN; run returned {exit:?}"
+        );
+        // Whether KVM keeps a vCPU in the kernel on page tables it cannot walk, or gives it back
+        // to the monitor, is the host's. One outcome of the second kind is known and accepted:
+        // `KVM_EXIT_INTERNAL_ERROR` with suberror 3 (`KVM_INTERNAL_ERROR_DELIVERY_EV`), seen on
+        // Intel hosts running Linux 6.6. Any other return fails here.
+        match exit {
+            Ok(VmExit::Interrupted) => assert!(
+                returned_at >= kicked_at,
+                "the vcpu's run returned Interrupted {:?} before the kick",
+                kicked_at - returned_at
+            ),
+            Ok(VmExit::InternalError(3)) => eprintln!(
+                "skipping the kick check: this host's KVM gave the faulting vcpu back with \
+                 internal error 3 instead of keeping it in the kernel"
+            ),
+            other => panic!("the faulting vcpu's run returned {other:?}"),
+        }
 
         drop(machine);
         drop(ram);
