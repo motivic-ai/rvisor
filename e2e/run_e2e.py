@@ -1415,7 +1415,9 @@ def run_m3_tier(
     def case_terminate_is_final() -> str:
         """A terminated job is not started again under its id, by id or by handle (#2122),
         whether or not it was snapshotted while it ran. Such a snapshot starts a new job."""
-        started: list[rvisor.Sandbox] = []
+        # Ids as create returned them: a handle's own id follows whatever a later read answers.
+        started: list[str] = []
+        client = rvisor.Client()
         expected_over = "rvrp" if os.environ.get("RVISOR_RPC_URL", "").strip() else "http"
 
         def create(image: rvisor.Image | rvisor.Snapshot | None, ready: bool | None) -> rvisor.Sandbox:
@@ -1424,23 +1426,23 @@ def run_m3_tier(
                 sb = rvisor.Sandbox(image=image, request_id=request_id, wait_ready=ready)
             except Exception as create_error:
                 try:
-                    started.append(rvisor.Sandbox(image=image, request_id=request_id, wait_ready=False))
+                    started.append(rvisor.Sandbox(image=image, request_id=request_id, wait_ready=False).id)
                 except Exception as recovery_error:
                     raise AssertionError(
                         f"create {request_id} failed: {create_error}; recovery failed: {recovery_error}"
                     ) from recovery_error
                 raise
-            started.append(sb)
+            started.append(sb.id)
             return sb
 
-        def terminate(sb: rvisor.Sandbox) -> rvisor.SandboxInfo:
+        def terminate(job_id: str) -> rvisor.SandboxInfo:
             try:
-                sb.terminate(grace_ms=0)
-                final = sb.wait(timeout=10.0)
+                client.terminate_sandbox(job_id, grace_ms=0)
+                final = client.wait_for_exit(job_id, timeout=10.0)
             except Exception as exc:
-                raise AssertionError(f"could not terminate {sb.id}: {exc}") from exc
-            if final.state != "exited" or final.exit is None:
-                raise AssertionError(f"expected {sb.id} to have exited, got {final}")
+                raise AssertionError(f"could not terminate {job_id}: {exc}") from exc
+            if final.job_id != job_id or final.state != "exited" or final.exit is None:
+                raise AssertionError(f"expected {job_id} to have exited, got {final}")
             return final
 
         def lifecycle(info: rvisor.SandboxInfo) -> dict[str, object]:
@@ -1456,10 +1458,8 @@ def run_m3_tier(
 
         def refused(sb: rvisor.Sandbox, snapshotted: bool) -> list[str]:
             job_id = sb.id
-            final = terminate(sb)
+            final = terminate(job_id)
             before = lifecycle(final)
-            if final.job_id != job_id:
-                raise AssertionError(f"terminating {job_id} returned {final.job_id}")
             if (final.last_snapshot is not None) != snapshotted:
                 raise AssertionError(f"last_snapshot of a job snapshotted={snapshotted}: {final}")
             ways = [
@@ -1477,7 +1477,7 @@ def run_m3_tier(
             refusals = []
             for how, resume in ways:
                 try:
-                    started.append(resume())
+                    resumed = resume()
                 except rvisor.ApiError as exc:
                     over = "rvrp" if exc.message.startswith("rvrp:") else "http"
                     expected = expected_over if how == "with its snapshot" else "http"
@@ -1489,11 +1489,12 @@ def run_m3_tier(
                         ) from exc
                     refusals.append(f"{exc.status}/{exc.code} {over}")
                 else:
+                    started.append(resumed.id)
                     raise AssertionError(
                         f"a terminated job (snapshotted={snapshotted}) was resumed {how}: "
-                        f"{job_id} is {started[-1].state}"
+                        f"asked for {job_id}, got {resumed.id} in state {resumed.state}"
                     )
-                after = lifecycle(sb.status())
+                after = lifecycle(client.get_sandbox(job_id))
                 for field, value in before.items():
                     if after[field] != value:
                         raise AssertionError(
@@ -1531,11 +1532,12 @@ def run_m3_tier(
             raise
         finally:
             errors = []
-            for handle in started:
+            for job_id in dict.fromkeys(started):
                 try:
-                    terminate(handle)
+                    terminate(job_id)
                 except Exception as exc:
                     errors.append(str(exc))
+            client.close()
             if errors:
                 message = "cleanup failed: " + "; ".join(errors)
                 if case_error is not None:
