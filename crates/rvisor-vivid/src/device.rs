@@ -78,6 +78,11 @@ pub trait VirtioDevice: Send {
         Ok(false)
     }
 
+    /// Returns `true` if the device holds an in-flight descriptor chain beyond its virtqueues.
+    fn has_in_flight(&self) -> bool {
+        false
+    }
+
     /// Resets device-internal state after the driver writes `0` to `Status`.
     fn reset(&mut self);
 }
