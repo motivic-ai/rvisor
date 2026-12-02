@@ -16,20 +16,37 @@ jobs:
     outputs:
       fresh: ${{ steps.heartbeat.outputs.fresh }}
     steps:
+      - id: run
+        name: Read when this run started
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # A public repository's run is readable with no permission granted to the token.
+          started=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" --jq .run_started_at) || started=
+          echo "started=$started" >> "$GITHUB_OUTPUT"
+
       - id: heartbeat
         name: Check the coordinator heartbeat
         env:
           HEARTBEAT: ${{ vars.RVISOR_CI_HEARTBEAT }}
+          RUN_STARTED: ${{ steps.run.outputs.started }}
         shell: python
         run: |
+          from datetime import datetime
           import os
           import time
 
+          # `vars` holds the heartbeat as it was when this run was created, and a run on main can
+          # wait minutes for the run before it. So its age is taken at the run's start, not now.
           value = os.environ["HEARTBEAT"]
           now = int(time.time())
+          try:
+              started = int(datetime.fromisoformat(os.environ.get("RUN_STARTED", "").replace("Z", "+00:00")).timestamp())
+          except ValueError:
+              started = now
           fresh = (
               value.isascii() and value.isdecimal() and len(value) <= 12
-              and 0 <= now - int(value) < 180
+              and int(value) <= now and min(started, now) - int(value) < 180
           )
           with open(os.environ["GITHUB_OUTPUT"], "a") as output:
               print(f"fresh={'true' if fresh else 'false'}", file=output)

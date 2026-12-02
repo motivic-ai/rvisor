@@ -27,17 +27,27 @@ class CoordinatorTests(unittest.TestCase):
 
     def test_hosted_gate_uses_bounded_numeric_lease(self):
         workflow = (GITHUB / "workflows/ci-coordinator.yml").read_text()
-        gate = textwrap.dedent(workflow.split("        run: |\n")[1])
+        gate = textwrap.dedent(workflow.split("        shell: python\n        run: |\n")[1])
+        # The run started at 1000. Judged at once, and judged after it waited ten minutes for the run before it.
+        started = "1970-01-01T00:16:40Z"
+        cases = [(1000, run, value, expected) for run in ("", started, "not a time")
+                 for value, expected in [("", False), ("1e9", False), ("１２", False), ("3"*80, False),
+                                         ("1001", False), ("1000", True), ("821", True), ("820", False)]]
+        cases += [(1600, started, "820", False), (1600, started, "821", True), (1600, started, "1000", True),
+                  (1600, started, "1600", True), (1600, started, "1601", False),
+                  (1600, "", "1421", True), (1600, "", "1420", False), (1600, "not a time", "1000", False),
+                  (900, started, "721", True), (900, started, "720", False), (900, started, "901", False)]
         with tempfile.TemporaryDirectory() as tmp:
-            for value, expected in [("", False), ("1e9", False), ("１２", False),
-                                    ("3"*80, False), ("1001", False), ("1000", True),
-                                    ("821", True), ("820", False)]:
+            for now, run, value, expected in cases:
                 output = Path(tmp) / "output"
                 output.write_text("")
-                with self.subTest(value=value), patch.dict(os.environ, HEARTBEAT=value, GITHUB_OUTPUT=str(output)), \
-                        patch("time.time", return_value=1000), contextlib.redirect_stdout(io.StringIO()):
+                with self.subTest(now=now, run=run, value=value), \
+                        patch.dict(os.environ, HEARTBEAT=value, RUN_STARTED=run, GITHUB_OUTPUT=str(output)), \
+                        patch("time.time", return_value=now), contextlib.redirect_stdout(io.StringIO()):
                     exec(compile(gate, "ci-coordinator.yml", "exec"), {})
                     self.assertEqual(output.read_text(), f"fresh={str(expected).lower()}\n")
+        self.assertIn('RUN_STARTED: ${{ steps.run.outputs.started }}', workflow)
+        self.assertIn('--jq .run_started_at) || started=', workflow)
 
     def test_only_fresh_seeds_publish_and_write_failures_are_rate_limited(self):
         with tempfile.TemporaryDirectory() as tmp:
