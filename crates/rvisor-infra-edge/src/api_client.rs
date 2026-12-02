@@ -232,7 +232,6 @@ pub struct ApiReplicaEntry {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ApiSingleJobTarget {
     pub job_id: JobId,
-    pub network_id: u64,
     pub port: u16,
     pub tls_mode: ApiTlsMode,
     /// Optional direct backend `SocketAddr` when supplied by the API or test fixture.
@@ -244,7 +243,6 @@ pub struct ApiSingleJobTarget {
 pub struct ApiReplicaPoolTarget {
     pub service_id: String,
     pub tenant_id: TenantId,
-    pub network_id: u64,
     pub balancing_policy: BalancingPolicy,
     pub scale_from_zero: bool,
     pub drain_timeout_ms: u64,
@@ -875,19 +873,16 @@ impl ApiIngressDirectory {
                 .and_then(CachedLookupEntry::directory_version)
                 .is_some_and(|v| v > lookup.directory_version);
 
-            let (service_id, tenant_id, network_id, policy, scale_from_zero) = match &lookup.target
-            {
+            let (service_id, tenant_id, policy, scale_from_zero) = match &lookup.target {
                 ApiIngressTarget::ReplicaPool(t) => (
                     t.service_id.clone(),
                     t.tenant_id,
-                    t.network_id,
                     t.balancing_policy.clone(),
                     t.scale_from_zero,
                 ),
-                ApiIngressTarget::SingleJob(t) => (
+                ApiIngressTarget::SingleJob(_) => (
                     lookup.target.service_id().into_owned(),
                     lookup.tenant_id,
-                    t.network_id,
                     BalancingPolicy::RoundRobin,
                     false,
                 ),
@@ -937,7 +932,6 @@ impl ApiIngressDirectory {
                         None => Arc::new(ServicePool::new(
                             service_id.clone(),
                             tenant_id,
-                            network_id,
                             policy,
                             scale_from_zero,
                         )),
@@ -945,7 +939,6 @@ impl ApiIngressDirectory {
                     ResolvedService {
                         service_id,
                         tenant_id,
-                        network_id,
                         exposure: lookup.exposure_mode,
                         matched_hostname: lookup.hostname.clone(),
                         is_custom_domain: lookup.domain_kind == ApiDomainKind::Custom,
@@ -968,7 +961,6 @@ impl ApiIngressDirectory {
                         let pool = Arc::new(ServicePool::new(
                             service_id.clone(),
                             tenant_id,
-                            network_id,
                             policy,
                             scale_from_zero,
                         ));
@@ -998,7 +990,6 @@ impl ApiIngressDirectory {
                 let resolved = ResolvedService {
                     service_id,
                     tenant_id,
-                    network_id,
                     exposure: lookup.exposure_mode,
                     matched_hostname: lookup.hostname.clone(),
                     is_custom_domain: lookup.domain_kind == ApiDomainKind::Custom,
@@ -3083,7 +3074,6 @@ fn parse_ingress_lookup(
     let target = match required_str(target_obj, "kind")? {
         "single_job" => {
             let job_id = parse_job_id(required_str(target_obj, "job_id")?)?;
-            let network_id = required_u64(target_obj, "network_id")?;
             let port_u64 = required_u64(target_obj, "port")?;
             let port = u16::try_from(port_u64).map_err(|_| {
                 ApiClientError::InvalidResponse(format!("single_job port out of range: {port_u64}"))
@@ -3107,7 +3097,6 @@ fn parse_ingress_lookup(
             };
             ApiIngressTarget::SingleJob(ApiSingleJobTarget {
                 job_id,
-                network_id,
                 port,
                 tls_mode,
                 endpoint,
@@ -3116,7 +3105,6 @@ fn parse_ingress_lookup(
         "replica_pool" => {
             let service_id = required_str(target_obj, "service_id")?.to_owned();
             let pool_tenant_id = optional_u64(target_obj, "tenant_id")?.unwrap_or(tenant_id);
-            let network_id = required_u64(target_obj, "network_id")?;
             let balancing_policy = parse_balancing_policy(
                 target_obj.get("balancing_policy").ok_or_else(|| {
                     ApiClientError::InvalidResponse("missing `balancing_policy` field".into())
@@ -3188,7 +3176,6 @@ fn parse_ingress_lookup(
             ApiIngressTarget::ReplicaPool(ApiReplicaPoolTarget {
                 service_id,
                 tenant_id: pool_tenant_id,
-                network_id,
                 balancing_policy,
                 scale_from_zero,
                 drain_timeout_ms,
@@ -4563,6 +4550,36 @@ mod tests {
     const TEST_EPOCH_2: u64 = 0xfedc_ba98_7654_3210;
 
     #[test]
+    fn parses_single_job_without_network_id() {
+        let body = br#"{
+            "routable": true,
+            "hostname": "job.apps.rvisor.local",
+            "directory_epoch": "0123456789abcdef",
+            "directory_version": 7,
+            "tenant_id": 42,
+            "domain_kind": "platform_wildcard",
+            "exposure_mode": "shared_proxy",
+            "ownership_state": "platform_wildcard",
+            "target": {
+                "kind": "single_job",
+                "job_id": "job-000g00000000000a",
+                "port": 8080,
+                "tls_mode": "terminate"
+            }
+        }"#;
+        let parsed = parse_ingress_lookup(body, 30_000, 30_000, DEFAULT_DATA_PREFIX_48).unwrap();
+        assert_eq!(
+            parsed.target,
+            ApiIngressTarget::SingleJob(ApiSingleJobTarget {
+                job_id: JobId::new(1, 10),
+                port: 8080,
+                tls_mode: ApiTlsMode::Terminate,
+                endpoint: None,
+            })
+        );
+    }
+
+    #[test]
     fn parses_rvisor_infra_api_routes_m5_replica_ready_payload() {
         let body = br#"{
             "routable": true,
@@ -4635,7 +4652,6 @@ mod tests {
                 "kind": "replica_pool",
                 "service_id": "svc-bch",
                 "tenant_id": 10,
-                "network_id": 10,
                 "balancing_policy": {
                     "kind": "bounded_consistent_hash",
                     "key": "default",
@@ -4770,7 +4786,6 @@ mod tests {
                         "kind": "replica_pool",
                         "service_id": "svc-hold",
                         "tenant_id": 10,
-                        "network_id": 10,
                         "balancing_policy": "least_in_flight",
                         "scale_from_zero": true,
                         "drain_timeout_ms": 5000,
@@ -4967,7 +4982,6 @@ mod tests {
         directory_version: u64,
         service_id: &'a str,
         tenant_id: u64,
-        network_id: u64,
         policy: BalancingPolicy,
         scale_from_zero: bool,
         hold_timeout_ms: Option<u64>,
@@ -4990,7 +5004,6 @@ mod tests {
             target: ApiIngressTarget::ReplicaPool(ApiReplicaPoolTarget {
                 service_id: spec.service_id.to_owned(),
                 tenant_id: spec.tenant_id,
-                network_id: spec.network_id,
                 balancing_policy: spec.policy,
                 scale_from_zero: spec.scale_from_zero,
                 drain_timeout_ms: 5_000,
@@ -5019,7 +5032,6 @@ mod tests {
             let pool = Arc::new(ServicePool::new(
                 id.into(),
                 7,
-                10,
                 BalancingPolicy::RoundRobin,
                 false,
             ));
@@ -5041,7 +5053,6 @@ mod tests {
         let empty_pool = Arc::new(ServicePool::new(
             "   ".into(),
             7,
-            10,
             BalancingPolicy::RoundRobin,
             false,
         ));
@@ -5053,7 +5064,6 @@ mod tests {
         let pool = Arc::new(ServicePool::new(
             "svc-adopt".into(),
             7,
-            10,
             BalancingPolicy::RoundRobin,
             false,
         ));
@@ -5069,7 +5079,6 @@ mod tests {
         let dup = Arc::new(ServicePool::new(
             "svc-adopt".into(),
             7,
-            10,
             BalancingPolicy::RoundRobin,
             false,
         ));
@@ -5086,7 +5095,6 @@ mod tests {
             directory_version: 1,
             service_id: "svc-adopt",
             tenant_id: 7,
-            network_id: 10,
             policy: BalancingPolicy::LeastInFlight,
             scale_from_zero: true,
             hold_timeout_ms: Some(2_500),
@@ -5114,7 +5122,6 @@ mod tests {
             directory_version: 2,
             service_id: "svc-adopt",
             tenant_id: 7,
-            network_id: 10,
             policy: BalancingPolicy::RoundRobin,
             scale_from_zero: false,
             hold_timeout_ms: None,
@@ -5138,7 +5145,6 @@ mod tests {
             directory_version: 3,
             service_id: "svc-other",
             tenant_id: 7,
-            network_id: 10,
             policy: BalancingPolicy::RoundRobin,
             scale_from_zero: false,
             hold_timeout_ms: None,
@@ -5150,7 +5156,6 @@ mod tests {
         let late_pool = Arc::new(ServicePool::new(
             "svc-other".into(),
             7,
-            10,
             BalancingPolicy::RoundRobin,
             false,
         ));
@@ -5175,7 +5180,6 @@ mod tests {
         let pool = Arc::new(ServicePool::new(
             "svc-guard".into(),
             7,
-            10,
             BalancingPolicy::RoundRobin,
             false,
         ));
@@ -5189,7 +5193,6 @@ mod tests {
             directory_version: 10,
             service_id: "svc-guard",
             tenant_id: 99,
-            network_id: 10,
             policy: BalancingPolicy::LeastInFlight,
             scale_from_zero: true,
             hold_timeout_ms: Some(1_234),
@@ -5221,7 +5224,6 @@ mod tests {
             directory_version: 5,
             service_id: "svc-guard",
             tenant_id: 7,
-            network_id: 20,
             policy: BalancingPolicy::LeastInFlight,
             scale_from_zero: false,
             hold_timeout_ms: None,
@@ -5232,7 +5234,6 @@ mod tests {
             .apply_lookup_to_cache("good.apps.rvisor.local", good)
             .expect("matching lookup applies");
         assert!(Arc::ptr_eq(&pool, &resolved.pool));
-        assert_eq!(resolved.network_id, 20);
         assert_eq!(pool.eligible_replicas(), vec![(JobId::new(1, 1), ep_good)]);
         assert_eq!(dir.directory_restarts_observed(), 0);
 
@@ -5242,7 +5243,6 @@ mod tests {
             directory_version: 20,
             service_id: "svc-guard",
             tenant_id: 7,
-            network_id: 20,
             policy: BalancingPolicy::LeastInFlight,
             scale_from_zero: false,
             hold_timeout_ms: None,
@@ -5262,7 +5262,6 @@ mod tests {
             directory_version: 15,
             service_id: "svc-guard",
             tenant_id: 99,
-            network_id: 20,
             policy: BalancingPolicy::RoundRobin,
             scale_from_zero: true,
             hold_timeout_ms: Some(999),
@@ -5313,7 +5312,6 @@ mod tests {
             directory_version: 2,
             service_id: "svc-guard",
             tenant_id: 99,
-            network_id: 20,
             policy: BalancingPolicy::RoundRobin,
             scale_from_zero: true,
             hold_timeout_ms: Some(777),
