@@ -274,6 +274,7 @@ fn pager_binary_stays_alive_on_null_stdin_and_enforces_admin_and_relay_isolation
             tenant_id: 0,
             job_id,
             placement_epoch: PlacementEpoch(1),
+            client_instance: 0,
             held_leases: vec![],
         },
     })
@@ -292,6 +293,7 @@ fn pager_binary_stays_alive_on_null_stdin_and_enforces_admin_and_relay_isolation
             tenant_id: 0,
             job_id: other_job,
             placement_epoch: PlacementEpoch(1),
+            client_instance: 0,
             held_leases: vec![],
         },
     })
@@ -310,6 +312,7 @@ fn pager_binary_stays_alive_on_null_stdin_and_enforces_admin_and_relay_isolation
             tenant_id: 0,
             job_id,
             placement_epoch: PlacementEpoch(99),
+            client_instance: 0,
             held_leases: vec![],
         },
     })

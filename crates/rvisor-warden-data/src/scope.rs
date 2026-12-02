@@ -306,7 +306,7 @@ const fn classify_opcode(op: u16) -> OpcodeClass {
         OP_CREATE_OR_OPEN => OpcodeClass::CreateOrOpen,
         // Ring (0x0101..=0x0104)
         0x0101..=0x0104
-        // Queue (0x0201..=0x0204, QueueStatsV2 = 0x0206)
+        // Queue (0x0201..=0x0204, QueueStats = 0x0206)
         | 0x0201..=0x0204
         | 0x0206
         // Dict (0x0301..=0x0308)

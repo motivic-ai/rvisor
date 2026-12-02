@@ -1077,6 +1077,7 @@ dependencies = [
 name = "rvisor-guest"
 version = "0.1.0"
 dependencies = [
+ "rustix",
  "rvisor-protocol",
 ]
 
@@ -1085,6 +1086,7 @@ name = "rvisor-image"
 version = "0.1.0"
 dependencies = [
  "flate2",
+ "rustix",
  "rustls",
  "rvisor-blob",
  "rvisor-protocol",
@@ -1092,6 +1094,7 @@ dependencies = [
  "sha2 0.11.2",
  "tar",
  "webpki-roots",
+ "zstd",
 ]
 
 [[package]]
@@ -1109,6 +1112,7 @@ version = "0.1.0"
 dependencies = [
  "ring",
  "rvisor-blob",
+ "rvisor-infra-data",
  "rvisor-infra-log",
  "rvisor-infra-membership",
  "rvisor-infra-svid",
@@ -1438,6 +1442,7 @@ dependencies = [
  "rvisor-blob",
  "rvisor-image",
  "rvisor-infra-data",
+ "rvisor-infra-volume",
  "rvisor-kernel-abi",
  "rvisor-kernel-arch",
  "rvisor-kernel-core",
@@ -1457,6 +1462,7 @@ dependencies = [
  "rvisor-warden-gpuio",
  "rvisor-warden-guestfs",
  "rvisor-warden-snapshot",
+ "rvisor-warden-volume",
  "rvisor-worker",
  "rvisor-worker-data",
  "rvisor-worker-pager",
@@ -1495,6 +1501,7 @@ dependencies = [
  "rvisor-kernel-table",
  "rvisor-kernel-task",
  "rvisor-lease",
+ "rvisor-protocol",
  "rvisor-ring",
  "rvisor-worker-data",
 ]
@@ -1614,6 +1621,7 @@ dependencies = [
  "rvisor-kernel-table",
  "rvisor-kernel-task",
  "rvisor-lease",
+ "rvisor-protocol",
  "rvisor-ring",
 ]
 
@@ -1622,6 +1630,7 @@ name = "rvisor-worker-pager"
 version = "0.1.0"
 dependencies = [
  "libc",
+ "rustix",
  "rustls",
  "rustls-pki-types",
  "rvisor-blob",

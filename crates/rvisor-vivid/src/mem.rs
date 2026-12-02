@@ -1,7 +1,6 @@
 //! Guest physical address space composed of non-overlapping [`GuestRam`] regions.
 
 use core::sync::atomic::Ordering;
-#[cfg(target_arch = "x86_64")]
 use std::io::{Read, Write};
 use std::sync::Arc;
 
@@ -203,8 +202,46 @@ impl GuestMemory {
             .map_err(Error::Platform)
     }
 
+    /// Populates host page-table entries for `[image_offset, image_offset + len)`
+    /// in raw image order for read access without triggering copy-on-write.
+    pub(crate) fn populate_image_range(
+        &self,
+        image_offset: u64,
+        len: u64,
+        page_size: u64,
+    ) -> Result<(), Error> {
+        if page_size == 0 || !image_offset.is_multiple_of(page_size) {
+            return Err(Error::RamPieceNotAligned {
+                field: "image_offset",
+                value: image_offset,
+                align: page_size,
+            });
+        }
+        if !len.is_multiple_of(page_size) {
+            return Err(Error::RamPieceNotAligned {
+                field: "len",
+                value: len,
+                align: page_size,
+            });
+        }
+        let layout: Vec<(GuestAddress, u64)> = self
+            .regions
+            .iter()
+            .map(|r| (GuestAddress(r.base), r.end - r.base))
+            .collect();
+        let ranges = crate::ram_image::translate_image_range(&layout, image_offset, len)?;
+        for range in ranges {
+            if let Some(region) = self.regions.get(range.region_index) {
+                region
+                    .ram
+                    .populate_read(range.region_offset, range.len)
+                    .map_err(Error::Platform)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Streams every byte of every region to `out` in ascending guest physical address order.
-    #[cfg(target_arch = "x86_64")]
     pub(crate) fn copy_all_to(&self, out: &mut dyn Write) -> Result<(), Error> {
         const CHUNK_BYTES: usize = 64 * 1024;
         let mut buf = vec![0u8; CHUNK_BYTES];
@@ -230,7 +267,6 @@ impl GuestMemory {
     ///
     /// When `assume_zeroed` is `true`, all-zero 4 KiB pages are not written so freshly allocated
     /// anonymous backing stays untouched.
-    #[cfg(target_arch = "x86_64")]
     pub(crate) fn fill_all_from(
         &self,
         input: &mut dyn Read,
@@ -275,7 +311,6 @@ impl GuestMemory {
     }
 }
 
-#[cfg(target_arch = "x86_64")]
 fn is_all_zero(bytes: &[u8]) -> bool {
     let (chunks, rem) = bytes.as_chunks::<8>();
     chunks.iter().all(|c| u64::from_ne_bytes(*c) == 0) && rem.iter().all(|&b| b == 0)
@@ -312,6 +347,46 @@ mod tests {
         let ram = GuestRam::map(&registry, region.id).expect("GuestRam::map");
         host.release_region(region.id).expect("release_region");
         Arc::new(ram)
+    }
+
+    #[test]
+    fn populate_image_range_checks_alignment_and_bounds_and_spans_regions() {
+        let page = rvisor_kernel_platform::dirty_page_bytes();
+        let region_bytes = REGION_SIZE.max((2 * page) as usize);
+        let len = region_bytes as u64;
+        let mem = GuestMemory::new([
+            (GuestAddress(0), alloc_ram(region_bytes)),
+            (GuestAddress(0x1_0000_0000), alloc_ram(region_bytes)),
+        ])
+        .expect("two regions");
+
+        assert_eq!(mem.populate_image_range(0, 2 * len, page), Ok(()));
+        assert_eq!(mem.populate_image_range(len - page, 2 * page, page), Ok(()));
+        assert_eq!(mem.populate_image_range(2 * len, 0, page), Ok(()));
+        assert_eq!(
+            mem.populate_image_range(1, page, page),
+            Err(Error::RamPieceNotAligned {
+                field: "image_offset",
+                value: 1,
+                align: page,
+            })
+        );
+        assert_eq!(
+            mem.populate_image_range(0, page + 1, page),
+            Err(Error::RamPieceNotAligned {
+                field: "len",
+                value: page + 1,
+                align: page,
+            })
+        );
+        assert_eq!(
+            mem.populate_image_range(2 * len - page, 2 * page, page),
+            Err(Error::RamPieceOutOfBounds {
+                image_offset: 2 * len - page,
+                len: 2 * page,
+                ram_bytes: 2 * len,
+            })
+        );
     }
 
     #[test]
@@ -471,7 +546,6 @@ mod tests {
         );
     }
 
-    #[cfg(target_arch = "x86_64")]
     #[test]
     fn copy_and_fill_round_trip_multi_region_and_reject_short_stream() {
         use std::io::{Cursor, ErrorKind};

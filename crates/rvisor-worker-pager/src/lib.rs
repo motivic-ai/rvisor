@@ -9,11 +9,13 @@ pub mod client;
 pub mod daemon;
 pub mod error;
 pub mod external;
+pub mod job_disk;
 pub mod mtls;
 pub mod peer;
 pub mod presence;
 pub mod profile;
 pub mod proto;
+pub mod ram_restore;
 pub mod relay;
 pub mod store_adapter;
 pub mod upload;
@@ -33,6 +35,10 @@ pub use error::{ErrorCode, PagerError};
 pub use external::{
     ExternalCache, ExternalCacheStats, ExternalFetcher, ExternalRangeStoreFetcher,
     ResolvedExternalRange, SandboxRegistration, external_object_hash,
+};
+pub use job_disk::{
+    BaseDiskCache, DEFAULT_DISK_WINDOW_BYTES, DiskTreeWriteOptions, DiskTreeWriteStats, JobDisk,
+    MaterializeStats, materialize, write_disk_tree,
 };
 #[cfg(unix)]
 pub use mtls::SvidSighupReloader;
@@ -55,7 +61,12 @@ pub use proto::{
     DEFAULT_PAGER_MAX_MSG_LEN, DEFAULT_PAGER_RING_CAPACITY, MIN_PAGER_PROTO_VERSION,
     PAGER_FRAME_HEADER_LEN, PAGER_PROTO_MAGIC, PAGER_PROTO_VERSION, PagerRequest, PagerResponse,
     PrefetchRange, RequestFrame, ResponseFrame, decode_request, decode_response, encode_request,
-    encode_response, is_supported_proto_version, negotiate_version, negotiate_version_range,
+    encode_response, is_supported_proto_version, negotiate_version,
+};
+pub use ram_restore::{
+    ApplyStats, BlobRangeSource, DEFAULT_RESOLVE_MAX_RETRY_DELAY, DEFAULT_RESOLVE_RETRY_DELAY,
+    DEFAULT_RESOLVE_RETRY_TIMEOUT, RamPiece, RamRegion, RamRestoreCounters, RamRestorePlan,
+    RamRestoreResolver, RamRestoreRetryPolicy,
 };
 pub use relay::{SocketVolumeRelayBackend, VolumeRelay, VolumeRelayBackend, VolumeRelayEndpoint};
 pub use store_adapter::{

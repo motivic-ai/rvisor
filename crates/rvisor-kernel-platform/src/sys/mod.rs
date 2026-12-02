@@ -21,11 +21,16 @@ pub use x86_64::*;
 // Common Linux constants (`uapi/linux/*.h`, identical on aarch64 and x86_64).
 pub const AT_FDCWD: isize = -100;
 pub const O_RDONLY: usize = 0;
+pub const O_RDWR: usize = 2;
+pub const O_NONBLOCK: usize = 0o4000;
 pub const O_CLOEXEC: usize = 0o200_0000;
 pub const O_ACCMODE: usize = 3;
 pub const F_GETFL: usize = 3;
 pub const F_DUPFD_CLOEXEC: usize = 1030;
 pub const MFD_CLOEXEC: usize = 0x0001;
+pub const MFD_HUGETLB: usize = 0x0004;
+pub const HUGETLBFS_MAGIC: i64 = 0x9584_58f6;
+pub const POLLIN: i16 = 0x0001;
 pub const MADV_DONTNEED: usize = 4;
 pub const MADV_NOHUGEPAGE: usize = 15;
 pub const MADV_PAGEOUT: usize = 21;
@@ -96,9 +101,20 @@ pub struct Cachestat {
     pub nr_recently_evicted: u64,
 }
 
+/// Linux `struct pollfd` for `ppoll(2)`.
+#[repr(C)]
+#[derive(Copy, Clone, Default)]
+pub struct PollFd {
+    pub fd: i32,
+    pub events: i16,
+    pub revents: i16,
+}
+
 const _: () = {
     assert!(core::mem::size_of::<CachestatRange>() == 16);
     assert!(core::mem::size_of::<Cachestat>() == 40);
+    assert!(core::mem::size_of::<PollFd>() == 8);
+    assert!(core::mem::align_of::<PollFd>() == 4);
 };
 
 /// Decode a raw Linux syscall return value using Linux's `IS_ERR_VALUE` range `[-4095, -1]`.
@@ -187,6 +203,30 @@ pub unsafe fn mmap(
 /// Caller must ensure `[addr, addr + len)` is no longer referenced by any Rust code.
 pub unsafe fn munmap(addr: usize, len: usize) -> Result<(), i32> {
     decode_ret(unsafe { syscall2(SYS_MUNMAP, addr, len) }).map(|_| ())
+}
+
+/// Move the `len`-byte mapping at `old_addr` onto `new_addr` via `mremap(2)`
+/// (`MREMAP_MAYMOVE | MREMAP_FIXED`), replacing whatever is mapped there.
+///
+/// # Safety
+/// Caller must own both ranges, hold no Rust reference into `old_addr..old_addr + len`,
+/// and hold no non-atomic Rust reference into `new_addr..new_addr + len` (concurrent
+/// atomic references matching the target's single-access guarantees, such as
+/// `GuestRam`'s accessors, are permitted in the destination).
+pub unsafe fn mremap_fixed(old_addr: usize, len: usize, new_addr: usize) -> Result<usize, i32> {
+    const MREMAP_MAYMOVE: usize = 1;
+    const MREMAP_FIXED: usize = 2;
+    decode_ret(unsafe {
+        syscall6(
+            SYS_MREMAP,
+            old_addr,
+            len,
+            len,
+            MREMAP_MAYMOVE | MREMAP_FIXED,
+            new_addr,
+            0,
+        )
+    })
 }
 
 /// Change memory protection via `mprotect(2)`.
@@ -313,6 +353,45 @@ pub fn pread64(fd: i32, buf: &mut [u8], offset: u64) -> Result<usize, i32> {
                 buf.as_mut_ptr() as usize,
                 buf.len(),
                 offset as usize,
+            )
+        });
+        match res {
+            Err(e) if e == Errno::EINTR.raw() => continue,
+            other => return other,
+        }
+    }
+}
+
+/// Return the filesystem magic (`statfs.f_type`) for `fd` via `fstatfs(2)`.
+pub fn fstatfs_type(fd: i32) -> Result<i64, i32> {
+    // 64-bit Linux `struct statfs` (`uapi/asm-generic/statfs.h`) is 120 bytes with `f_type` first.
+    let mut buf = [0i64; 15];
+    const _: () = assert!(core::mem::size_of::<[i64; 15]>() == 120);
+    // SAFETY: `buf` is 120 bytes, 8-byte aligned, matching 64-bit Linux `struct statfs`.
+    decode_ret(unsafe { syscall2(SYS_FSTATFS, fd as isize as usize, buf.as_mut_ptr() as usize) })?;
+    Ok(buf[0])
+}
+
+/// Create a `userfaultfd(2)` descriptor with `flags`.
+pub fn userfaultfd(flags: usize) -> Result<i32, i32> {
+    // SAFETY: `userfaultfd(2)` takes an integer flags bitmask only.
+    decode_ret(unsafe { syscall1(SYS_USERFAULTFD, flags) }).map(|fd| fd as i32)
+}
+
+/// Wait for events on `fds` via `ppoll(2)` without timeout, retrying on `EINTR`.
+pub fn ppoll(fds: &mut [PollFd]) -> Result<usize, i32> {
+    loop {
+        // SAFETY: `fds` points to `fds.len()` writable `struct pollfd` entries; NULL
+        // timeout and sigmask leave the signal mask unchanged and wait until ready.
+        let res = decode_ret(unsafe {
+            syscall6(
+                SYS_PPOLL,
+                fds.as_mut_ptr() as usize,
+                fds.len(),
+                0,
+                0,
+                rvisor_kernel_abi::signal::SIGSET_SIZE,
+                0,
             )
         });
         match res {

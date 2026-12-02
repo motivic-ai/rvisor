@@ -10,6 +10,11 @@
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
+pub mod agent_channel;
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 pub mod arm64;
 #[cfg(all(
     target_os = "linux",
@@ -65,10 +70,25 @@ pub mod queue;
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
+pub mod ram_image;
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 mod serial;
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+mod snapshot;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub mod x86_64;
 
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+pub use agent_channel::{AgentChannel, AgentChannelConfig};
 #[cfg(all(
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")
@@ -109,3 +129,8 @@ pub use mmio::MmioTransport;
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 pub use queue::{Buffer, DescriptorChain, Queue};
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+pub use ram_image::RamPiece;

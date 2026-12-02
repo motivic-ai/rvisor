@@ -4,12 +4,8 @@ use core::sync::atomic::{AtomicU32, Ordering};
 
 use crate::device::{Interrupt, VirtioDevice};
 use crate::error::Error;
-#[cfg(target_arch = "x86_64")]
-use crate::mem::GuestAddress;
-use crate::mem::GuestMemory;
-use crate::queue::Queue;
-#[cfg(target_arch = "x86_64")]
-use crate::queue::QueueState;
+use crate::mem::{GuestAddress, GuestMemory};
+use crate::queue::{Queue, QueueState};
 
 /// Virtio MMIO magic value (`"virt"` in little-endian).
 pub const VIRTIO_MMIO_MAGIC: u32 = 0x7472_6976;
@@ -144,7 +140,6 @@ pub struct MmioTransport {
     activated: bool,
 }
 
-#[cfg(target_arch = "x86_64")]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct MmioTransportState {
     pub device_type: u32,
@@ -159,7 +154,6 @@ pub(crate) struct MmioTransportState {
     pub queues: Vec<QueueState>,
 }
 
-#[cfg(target_arch = "x86_64")]
 fn validate_transport_header(
     device_type: u32,
     offered_features: u64,
@@ -188,6 +182,7 @@ fn validate_transport_header(
     }
 
     let halted = (state.status & (STATUS_FAILED | STATUS_DEVICE_NEEDS_RESET)) != 0;
+    let failed = (state.status & STATUS_FAILED) != 0;
     let needs_reset = (state.status & STATUS_DEVICE_NEEDS_RESET) != 0;
     let driver_ok = (state.status & STATUS_DRIVER_OK) != 0;
     let features_ok = (state.status & STATUS_FEATURES_OK) != 0;
@@ -214,6 +209,11 @@ fn validate_transport_header(
             "DEVICE_NEEDS_RESET without DRIVER_OK",
         ));
     }
+    if failed && needs_reset {
+        return Err(Error::SnapshotMalformed(
+            "FAILED and DEVICE_NEEDS_RESET are mutually exclusive",
+        ));
+    }
     if !driver
         && (state.driver_features != 0
             || state.unsupported_driver_features
@@ -236,6 +236,17 @@ fn validate_transport_header(
             "ready virtqueue without FEATURES_OK",
         ));
     }
+    let any_queue_configured = state.queues.iter().any(|q| {
+        q.configured_size != 0
+            || q.desc_table.raw() != 0
+            || q.avail_ring.raw() != 0
+            || q.used_ring.raw() != 0
+    });
+    if any_queue_configured && !features_ok {
+        return Err(Error::SnapshotMalformed(
+            "virtqueue configured without FEATURES_OK",
+        ));
+    }
     if driver_ok && queue_count != 0 && !any_ready {
         return Err(Error::SnapshotMalformed("DRIVER_OK with no ready queue"));
     }
@@ -256,7 +267,6 @@ fn offered_transport_features(device_features: u64) -> u64 {
     (device_features & !UNSUPPORTED_TRANSPORT_FEATURES) | VIRTIO_F_VERSION_1
 }
 
-#[cfg(target_arch = "x86_64")]
 pub(crate) fn validate_transport_state_against_regions(
     device_type: u32,
     device_features: u64,
@@ -347,7 +357,6 @@ impl MmioTransport {
         self.activated
     }
 
-    #[cfg(target_arch = "x86_64")]
     pub(crate) fn snapshot(&self) -> Result<MmioTransportState, Error> {
         let halted = self.is_halted();
         // A halted device never finishes a chain it holds; the driver's reset drops it.
@@ -394,7 +403,6 @@ impl MmioTransport {
         })
     }
 
-    #[cfg(target_arch = "x86_64")]
     pub(crate) fn restore(
         &mut self,
         state: &MmioTransportState,
@@ -1539,7 +1547,6 @@ mod tests {
         }
     }
 
-    #[cfg(target_arch = "x86_64")]
     fn drive_to_driver_ok(t: &mut MmioTransport, mem: &GuestMemory, irq: &dyn Interrupt) {
         const NEGOTIATING: u32 = STATUS_ACKNOWLEDGE | STATUS_DRIVER;
         write_u32(t, REG_STATUS, STATUS_ACKNOWLEDGE, mem, irq);
@@ -1564,7 +1571,6 @@ mod tests {
         assert!(t.is_active());
     }
 
-    #[cfg(target_arch = "x86_64")]
     #[test]
     fn snapshot_of_a_halted_device_ignores_the_chain_it_holds() {
         struct HoldingDevice {
@@ -1646,7 +1652,6 @@ mod tests {
         assert!(!restored.device().has_in_flight());
     }
 
-    #[cfg(target_arch = "x86_64")]
     #[test]
     fn restore_refuses_transport_states_no_driver_can_reach() {
         const NEGOTIATED: u32 = STATUS_ACKNOWLEDGE | STATUS_DRIVER | STATUS_FEATURES_OK;
@@ -1654,8 +1659,12 @@ mod tests {
 
         fn unready(state: &mut MmioTransportState) {
             for q in &mut state.queues {
+                q.configured_size = 0;
                 q.ready = false;
                 q.faulted = false;
+                q.desc_table = GuestAddress(0);
+                q.avail_ring = GuestAddress(0);
+                q.used_ring = GuestAddress(0);
                 q.next_avail = 0;
                 q.next_used = 0;
             }
@@ -1686,7 +1695,7 @@ mod tests {
             assert_eq!(new_transport().restore(&state, &mem), Ok(()), "{name}");
         }
 
-        let unreachable: [(&str, Change); 8] = [
+        let unreachable: [(&str, Change); 13] = [
             ("ready queue before FEATURES_OK", |s| {
                 s.status = STATUS_ACKNOWLEDGE | STATUS_DRIVER;
             }),
@@ -1695,6 +1704,9 @@ mod tests {
             }),
             ("needs reset without DRIVER_OK", |s| {
                 s.status = NEGOTIATED | STATUS_DEVICE_NEEDS_RESET;
+            }),
+            ("failed and needs reset together", |s| {
+                s.status |= STATUS_FAILED | STATUS_DEVICE_NEEDS_RESET;
             }),
             ("failed with a feature never offered", |s| {
                 s.status |= STATUS_FAILED;
@@ -1723,6 +1735,26 @@ mod tests {
                 unready(s);
                 s.driver_features = 0;
                 s.status = 0;
+            }),
+            ("unready queue size before FEATURES_OK", |s| {
+                unready(s);
+                s.status = STATUS_ACKNOWLEDGE | STATUS_DRIVER;
+                s.queues[0].configured_size = 16;
+            }),
+            ("unready queue desc_table before FEATURES_OK", |s| {
+                unready(s);
+                s.status = STATUS_ACKNOWLEDGE | STATUS_DRIVER;
+                s.queues[0].desc_table = GuestAddress(RAM_BASE + 0x1000);
+            }),
+            ("unready queue avail_ring before FEATURES_OK", |s| {
+                unready(s);
+                s.status = STATUS_ACKNOWLEDGE | STATUS_DRIVER;
+                s.queues[0].avail_ring = GuestAddress(RAM_BASE + 0x2000);
+            }),
+            ("unready queue used_ring before FEATURES_OK", |s| {
+                unready(s);
+                s.status = STATUS_ACKNOWLEDGE | STATUS_DRIVER;
+                s.queues[0].used_ring = GuestAddress(RAM_BASE + 0x3000);
             }),
         ];
         for (name, change) in unreachable {

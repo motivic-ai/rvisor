@@ -9,6 +9,7 @@
 
 pub mod console;
 pub mod constraints;
+pub mod data_grant;
 pub mod exec;
 pub mod ids;
 pub mod peer_auth;
@@ -23,16 +24,26 @@ pub use constraints::{
     ResourceRange, SANDBOXES_PATH_PREFIX, VERSION_ENDPOINT_PATH, VersionInfo,
     X_RVISOR_BINARY_VERSION_HEADER, from_f32_score, validate_region_name, vcpus_f32_to_millis,
 };
+pub use data_grant::{
+    DATA_GRANT_DOMAIN, DATA_GRANT_ENTRY_WIRE_LEN, DATA_GRANT_EPHEMERAL_KINDS_MASK,
+    DATA_GRANT_FIXED_HEADER_LEN, DATA_GRANT_KIND_RANGE, DATA_GRANT_MAGIC, DATA_GRANT_OP_BIT0,
+    DATA_GRANT_OP_BIT1, DATA_GRANT_OP_DELETE, DATA_GRANT_OPS_MASK, DATA_GRANT_SIGNATURE_LEN,
+    DATA_GRANT_VERSION, DataGrant, DataGrantEntry, MAX_DATA_GRANT_AUDIENCE_LEN,
+    MAX_DATA_GRANT_ENTRIES, MAX_DATA_GRANT_LEN, MAX_DATA_GRANT_NAMESPACE_LEN,
+    MAX_DATA_GRANT_SIGNED_LEN, MAX_DATA_OBJECT_KIND, MIN_DATA_OBJECT_KIND,
+    is_valid_data_object_kind,
+};
 
 pub use exec::{
     DEFAULT_EXEC_TIMEOUT_MS, EXEC_REQUEST_WINDOW_MS, MAX_EXEC_ENTRIES, MAX_EXEC_OUTPUT_BYTES,
     MAX_EXEC_TIMEOUT_MS, WardenExec, WardenExecResult, WorkerExecRequest, WorkerExecResponse,
 };
 pub use ids::{
-    Attempt, BlobClass, BlobId, BlobTag, CRON_FIRING_ID_DOMAIN, Digest, HashAlgorithm,
+    Attempt, BlobClass, BlobId, BlobTag, CRON_FIRING_ID_DOMAIN, Digest, HashAlgorithm, IdTextError,
     JOB_ID_LOCAL_SHARD_BITS, JOB_ID_LOCAL_SHARD_MASK, JOB_ID_REGION_BITS, JobId, LeaderTerm,
     LeaseTerm, MAX_JOB_LOCAL_SHARD, MAX_JOB_REGION_ID, PlacementEpoch, PolicyId, RequestId,
-    ShapeClassId, ShardId, TenantId, WorkerId, deterministic_cron_firing_id, pack_shard_id,
+    ShapeClassId, ShardId, TenantId, WORKER_ID_TEXT_LEN, WORKER_ID_TEXT_PREFIX, WorkerId,
+    WorkerIdText, deterministic_cron_firing_id, format_worker_id, pack_shard_id, parse_worker_id,
     shard_local_id, shard_region_id,
 };
 pub use records::{

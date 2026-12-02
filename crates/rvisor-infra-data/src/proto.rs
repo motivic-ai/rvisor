@@ -50,6 +50,13 @@ pub const MAX_OBJECT_SCAN_LIMIT: u32 = 200;
 /// Maximum number of names examined under the catalog lock by one `ObjectScan` page.
 pub const MAX_OBJECT_SCAN_EXAMINED: usize = 4096;
 
+/// Maximum messages returned by a single `QueuePeek` response (`limit == 0` uses this value; larger
+/// values are clamped to it).
+pub const MAX_QUEUE_PEEK_LIMIT: u32 = 200;
+
+/// Maximum body preview bytes returned per message by `QueuePeek` (larger values are clamped to it).
+pub const MAX_QUEUE_PEEK_PREVIEW_BYTES: u32 = 4096;
+
 /// Header flag: `0` = request, `1` = response.
 pub const FLAG_RESPONSE: u16 = 0x0001;
 /// Header flag: `1` = wait for WAL/quorum before ack.
@@ -197,7 +204,8 @@ pub enum Opcode {
     QueueGet = 0x0202,
     QueueAck = 0x0203,
     QueueNack = 0x0204,
-    QueueStatsV2 = 0x0206,
+    QueueStats = 0x0206,
+    QueuePeek = 0x0207,
 
     // Dict (0x03xx)
     DictGet = 0x0301,
@@ -259,7 +267,8 @@ impl Opcode {
             0x0202 => Some(Self::QueueGet),
             0x0203 => Some(Self::QueueAck),
             0x0204 => Some(Self::QueueNack),
-            0x0206 => Some(Self::QueueStatsV2),
+            0x0206 => Some(Self::QueueStats),
+            0x0207 => Some(Self::QueuePeek),
 
             0x0301 => Some(Self::DictGet),
             0x0302 => Some(Self::DictPut),
@@ -1346,6 +1355,47 @@ pub struct QueueStatsResp {
     pub total_expired: u64,
 }
 
+/// Message visibility state reported by `QueuePeek`.
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
+pub enum QueuePeekState {
+    Waiting = 1,
+    InFlight = 2,
+}
+
+impl QueuePeekState {
+    pub const fn from_u8(raw: u8) -> Option<Self> {
+        match raw {
+            1 => Some(Self::Waiting),
+            2 => Some(Self::InFlight),
+            _ => None,
+        }
+    }
+}
+
+/// One message entry returned by `QueuePeek`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct QueuePeekEntry {
+    pub seq: u64,
+    pub state: QueuePeekState,
+    pub attempts: u32,
+    pub age_ms: Option<u64>,
+    pub expire_at_ms: u64,
+    pub visible_at_ms: u64,
+    pub consumer_id: String,
+    pub body_len: u64,
+    pub preview: Vec<u8>,
+}
+
+/// One page returned by `QueuePeek`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct QueuePeekResp {
+    pub done: bool,
+    pub queued: u64,
+    pub in_flight: u64,
+    pub entries: Vec<QueuePeekEntry>,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DictGetItem {
     pub version: u64,
@@ -1467,4 +1517,62 @@ pub fn write_all_retry<W: Write>(w: &mut W, mut buf: &[u8]) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use rvisor_protocol::{
+        DATA_GRANT_EPHEMERAL_KINDS_MASK, DATA_GRANT_KIND_RANGE, is_valid_data_object_kind,
+    };
+
+    use super::ObjectKind;
+
+    #[test]
+    fn data_grant_kind_range_matches_object_kind() {
+        let all_kinds = [
+            ObjectKind::Ring,
+            ObjectKind::Queue,
+            ObjectKind::Dict,
+            ObjectKind::Counter,
+            ObjectKind::Lock,
+            ObjectKind::RLock,
+            ObjectKind::RWLock,
+            ObjectKind::Future,
+        ];
+        for kind in all_kinds {
+            let wire = match kind {
+                ObjectKind::Ring => 1,
+                ObjectKind::Queue => 2,
+                ObjectKind::Dict => 3,
+                ObjectKind::Counter => 4,
+                ObjectKind::Lock => 5,
+                ObjectKind::RLock => 6,
+                ObjectKind::RWLock => 7,
+                ObjectKind::Future => 8,
+            };
+            assert_eq!(kind as u8, wire);
+            assert!(DATA_GRANT_KIND_RANGE.contains(&wire));
+        }
+
+        for raw in 0u8..=u8::MAX {
+            let in_proto = ObjectKind::from_u8(raw).is_some();
+            assert_eq!(
+                DATA_GRANT_KIND_RANGE.contains(&raw),
+                in_proto,
+                "DATA_GRANT_KIND_RANGE out of sync with ObjectKind for wire value {raw}"
+            );
+            assert_eq!(
+                is_valid_data_object_kind(raw),
+                in_proto,
+                "is_valid_data_object_kind out of sync with ObjectKind for wire value {raw}"
+            );
+            if raw < 16 {
+                let in_mask = (DATA_GRANT_EPHEMERAL_KINDS_MASK & (1u16 << raw)) != 0;
+                assert_eq!(
+                    in_mask, in_proto,
+                    "DATA_GRANT_EPHEMERAL_KINDS_MASK out of sync with ObjectKind for wire value {raw}"
+                );
+            }
+        }
+    }
 }

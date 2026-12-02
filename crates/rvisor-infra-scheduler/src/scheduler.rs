@@ -16,7 +16,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use rvisor_infra_log::rpc::{CONTROL_FRAME_MAGIC, WorkerSummary};
 use rvisor_infra_log::{
     ReadyReport, ShardLog, ShardLogConfig, SharedShardLog, SyncMode, handle_control_stream,
-    stage_trace,
+    stage_trace, validate_exit_result_for,
 };
 use rvisor_protocol::{
     AdmitDecision, Attempt, BlobId, CancelRequest, CancelResponse, CancelStatus, CreateMode,
@@ -389,6 +389,8 @@ pub enum SpawnBuildError {
     ImageBuildNonFreshMode(CreateMode),
     /// `JobKind::ImageBuild` create record carried a non-zero `manifest_digest`.
     ImageBuildManifestNotAllowed,
+    /// Job carried a [`JobRuntime`] that no worker runs yet.
+    UnsupportedRuntime(JobRuntime),
 }
 
 impl fmt::Display for SpawnBuildError {
@@ -408,6 +410,11 @@ impl fmt::Display for SpawnBuildError {
                     "JobKind::ImageBuild cannot carry a manifest_digest (builds are never resumed or moved)"
                 )
             }
+            Self::UnsupportedRuntime(runtime) => write!(
+                f,
+                "unsupported runtime `{}`: reserved, and no worker runs it yet",
+                runtime.as_str()
+            ),
         }
     }
 }
@@ -456,6 +463,10 @@ pub const fn validate_schedulable_kind(kind: JobKind) -> Result<(), UnsupportedJ
 /// Validate that `req` can be scheduled and converted into a worker [`SpawnItem`].
 fn validate_create_request_for_placement(req: &JobCreateRequest) -> Result<(), SpawnBuildError> {
     validate_schedulable_kind(req.kind).map_err(SpawnBuildError::UnsupportedJobKind)?;
+    match req.runtime {
+        JobRuntime::Rvisor | JobRuntime::Bare => {}
+        JobRuntime::Vivid => return Err(SpawnBuildError::UnsupportedRuntime(req.runtime)),
+    }
     if req.kind == JobKind::ImageBuild {
         if req.spec_digest == [0u8; 32] {
             return Err(SpawnBuildError::ImageBuildMissingSpec);
@@ -4060,7 +4071,28 @@ fn handle_exit_report(
 /// Append `rec` (and optional `result`) to the log and stop tracking the job once its exit is
 /// recorded. Returns whether the worker may retire the exit from its outbox.
 fn commit_exit(shared: &SchedulerShared, rec: ExitRecord, result: Option<BlobId>) -> bool {
-    let leader_term = shared.lock_state().leader_term;
+    let (leader_term, kind) = {
+        let state = shared.lock_state();
+        let kind = state.jobs.get(&rec.job_id).map(|j| j.request.kind);
+        (state.leader_term, kind)
+    };
+
+    let result = if let Some(kind) = kind
+        && kind != JobKind::ImageBuild
+    {
+        match validate_exit_result_for(kind, rec.reason, result) {
+            Ok(()) => result,
+            Err(reason) => {
+                eprintln!(
+                    "rvisor-infra-scheduler: dropping unusable exit result for {}:{} ({}): appending exit without result",
+                    rec.job_id.shard, rec.job_id.sequence, reason
+                );
+                None
+            }
+        }
+    } else {
+        result
+    };
 
     let append_res = match result {
         Some(blob) => shared
@@ -4725,6 +4757,7 @@ pub fn build_spawn_item(
                     spec: spec_blob,
                 },
                 JobRuntime::Rvisor => SpawnSource::ColdBoot { spec: spec_blob },
+                JobRuntime::Vivid => return Err(SpawnBuildError::UnsupportedRuntime(req.runtime)),
             };
             let mode = match req.flags.mode() {
                 CreateMode::Create => SpawnMode::Clone,
@@ -4927,6 +4960,19 @@ mod tests {
         .unwrap_err();
         assert_eq!(err, SpawnBuildError::ImageBuildManifestNotAllowed);
         assert!(err.to_string().contains("manifest_digest"));
+
+        let vivid_req = JobCreateRequest {
+            runtime: JobRuntime::Vivid,
+            ..sample_create_request(JobKind::Sandbox)
+        };
+        let err = build_spawn_item(JobId::new(0, 8), &vivid_req, Attempt(1), PlacementEpoch(1))
+            .unwrap_err();
+        assert_eq!(err, SpawnBuildError::UnsupportedRuntime(JobRuntime::Vivid));
+        assert!(err.to_string().contains("`vivid`"));
+        assert_eq!(
+            RefusalKind::from_spawn_error(err),
+            RefusalKind::InvalidJobRequest(err)
+        );
 
         let wf_err = validate_schedulable_kind(JobKind::Workflow).unwrap_err();
         assert_eq!(wf_err.kind_name(), "JobKind::Workflow");
@@ -5191,5 +5237,141 @@ mod tests {
         // Empty result vector (0 of 3) and truncated result vector (1 of 3).
         run_case(0);
         run_case(1);
+    }
+
+    #[test]
+    fn untracked_image_build_exit_report_preserves_receipt_embedded() {
+        use rvisor_protocol::{
+            BlobClass, BlobId, BlobTag, ExitReason, ExitRecord, ExitReport, FrameHeader,
+            HashAlgorithm, HostArch, JoinRequest, PROTOCOL_VERSION,
+        };
+        use std::io::{Read as _, Write as _};
+
+        let read_msg = |stream: &mut TcpStream| -> WorkerMessage {
+            let mut hdr_buf = [0u8; FrameHeader::WIRE_LEN];
+            stream.read_exact(&mut hdr_buf).expect("read header");
+            let hdr = FrameHeader::decode(&hdr_buf).expect("decode header");
+            let mut full = Vec::with_capacity(FrameHeader::WIRE_LEN + hdr.payload_len as usize);
+            full.extend_from_slice(&hdr_buf);
+            let mut payload = vec![0u8; hdr.payload_len as usize];
+            stream.read_exact(&mut payload).expect("read payload");
+            full.extend_from_slice(&payload);
+            WorkerMessage::decode_frame(&full)
+                .expect("decode WorkerMessage")
+                .1
+        };
+
+        let sched = SchedulerServer::start(SchedulerConfig::embedded_in_memory("127.0.0.1:0"))
+            .expect("start embedded scheduler");
+        let shared_log = sched.shared_log().expect("embedded log").clone();
+
+        let mut worker = TcpStream::connect(sched.local_addr()).expect("connect worker");
+        worker
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("set read timeout");
+        worker
+            .set_write_timeout(Some(Duration::from_secs(2)))
+            .expect("set write timeout");
+
+        let join_req = JoinRequest {
+            min_protocol_version: PROTOCOL_VERSION,
+            max_protocol_version: PROTOCOL_VERSION,
+            identity: "embedded-untracked-build".to_string(),
+            listen_addr: "127.0.0.1:0".to_string(),
+            probe: HostProbe {
+                arch: HostArch::Arm64,
+                total_cpu_millis: 4000,
+                total_memory_mib: 4096,
+                reclaimable: false,
+                reclaim_notice_ms: 0,
+                gpu_count: 0,
+                has_kvm: false,
+                kernel_major: 6,
+                kernel_minor: 10,
+                page_size_bytes: 4096,
+                user_va_bits: 48,
+                cpu_feature_fingerprint: [0x22; 32],
+                warden_build_digest: [0x11; 32],
+                gpu_classes: Vec::new(),
+            },
+        };
+        worker
+            .write_all(
+                &WorkerMessage::JoinRequest(join_req)
+                    .encode_frame(1)
+                    .expect("encode join"),
+            )
+            .expect("write join");
+        let join = match read_msg(&mut worker) {
+            WorkerMessage::JoinResponse(r) => r,
+            other => panic!("expected JoinResponse, got {other:?}"),
+        };
+
+        let now = unix_now_ms();
+        let req = JobCreateRequest {
+            request_id: [0xC8; 16],
+            deadline_unix_ms: now + 60_000,
+            manifest_digest: [0u8; 32],
+            spec_digest: [0x42; 32],
+            ..sample_create_request(JobKind::ImageBuild)
+        };
+        let job_id = shared_log
+            .append_create(None, req, now)
+            .expect("create image build")
+            .job_id;
+
+        let item = match read_msg(&mut worker) {
+            WorkerMessage::SpawnBatch(b) => b.items[0],
+            other => panic!("expected SpawnBatch, got {other:?}"),
+        };
+        assert_eq!(item.job_id, job_id);
+
+        // Simulate the scheduler no longer tracking the live job in its table.
+        assert!(sched.shared.lock_state().jobs.remove(&job_id).is_some());
+
+        let receipt = BlobId::new(
+            BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
+            [0xC8; 32],
+        );
+        worker
+            .write_all(
+                &WorkerMessage::ExitReport(ExitReport {
+                    record: ExitRecord {
+                        record_version: RECORD_VERSION,
+                        job_id,
+                        worker_id: join.worker_id,
+                        epoch: item.epoch,
+                        attempt: item.attempt,
+                        exit_code: 0,
+                        reason: ExitReason::Exited,
+                        exited_at_unix_ms: now + 100,
+                    },
+                    lease_term: join.lease_term,
+                    result: receipt,
+                })
+                .encode_frame(2)
+                .expect("encode exit report"),
+            )
+            .expect("write exit report");
+
+        assert_eq!(
+            read_msg(&mut worker),
+            WorkerMessage::ExitAck {
+                job_id,
+                attempt: item.attempt,
+                epoch: item.epoch,
+            }
+        );
+
+        let q = shared_log.query_job(job_id);
+        assert_eq!(q.state, rvisor_infra_log::JobState::Exited);
+        assert_eq!(
+            q.result,
+            Some(receipt),
+            "embedded untracked image-build exit must preserve its receipt"
+        );
+
+        drop(worker);
+        drop(sched);
     }
 }

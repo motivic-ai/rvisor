@@ -270,7 +270,7 @@ mod bench {
         platform: Result<Arc<P>, String>,
         elf: &[u8],
         relay_sock: &Path,
-        sandbox_id: u64,
+        job_id: rvisor_protocol::JobId,
         tag: &str,
     ) -> Result<Sample, String> {
         let platform = platform?;
@@ -288,7 +288,7 @@ mod bench {
             elf,
             &argv,
             relay_sock,
-            sandbox_id,
+            job_id,
             None,
             RUN_TIMEOUT,
         )?)
@@ -377,7 +377,7 @@ mod bench {
                         systrap(),
                         &elf,
                         &sock,
-                        (trial as u64) * 100 + (i as u64),
+                        rvisor_protocol::JobId::new(0, (trial as u64) * 100 + (i as u64)),
                         &tag,
                     );
                     (srv, r)

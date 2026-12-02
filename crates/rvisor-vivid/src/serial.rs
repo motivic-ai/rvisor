@@ -1,9 +1,7 @@
 //! Polled, transmit-only 8250/16550A UART register model.
 
-#[cfg(any(test, target_arch = "x86_64"))]
 use crate::error::Error;
 
-#[cfg(any(test, target_arch = "x86_64"))]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct Serial8250State {
     pub dll: u8,
@@ -157,7 +155,6 @@ impl Serial8250 {
         }
     }
 
-    #[cfg(any(test, target_arch = "x86_64"))]
     pub(crate) const fn snapshot(&self) -> Serial8250State {
         Serial8250State {
             dll: self.dll,
@@ -170,7 +167,6 @@ impl Serial8250 {
         }
     }
 
-    #[cfg(any(test, target_arch = "x86_64"))]
     pub(crate) fn restore(&mut self, state: Serial8250State) -> Result<(), Error> {
         if (state.ier & !0x0f) != 0 || (state.mcr & !0x1f) != 0 {
             return Err(Error::SnapshotMalformed("invalid 8250 register bits"));

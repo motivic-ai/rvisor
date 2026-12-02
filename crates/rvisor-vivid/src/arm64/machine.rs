@@ -19,7 +19,9 @@ use crate::mem::{GuestAddress, GuestMemory};
 use crate::output::lock_unpoison;
 use crate::serial::Serial8250;
 
-pub use crate::machine::{ConsoleConfig, ExitCounters, FatalExit, MachineConfig, MachineExit};
+pub use crate::machine::{
+    AgentChannelConfig, ConsoleConfig, ExitCounters, FatalExit, MachineConfig, MachineExit,
+};
 pub use crate::output::{ConsoleOutput, DEFAULT_OUTPUT_CAPACITY};
 
 /// A validated, loaded arm64 Vivid machine whose vCPUs have not yet been started.
@@ -148,19 +150,23 @@ fn classify_system_exit(exit: VmExit) -> ExitAction {
 impl VividArch for Arm64 {
     const MAX_VCPUS: u8 = LAYOUT_MAX_VCPUS as u8;
     const VIRTIO_MMIO_SIZE: u64 = VIRTIO_MMIO_SIZE;
+    const SNAPSHOT_MAGIC: &'static [u8; 8] = b"RVVMDA64";
 
     fn ram_regions(ram_bytes: u64) -> Result<Vec<(GuestAddress, u64)>, Error> {
         ram_regions(ram_bytes)
     }
 
-    fn build_kvm(kvm: &Kvm, vcpus: u8) -> Result<KvmMachine<Self>, PlatformError> {
-        let vm_cfg = Arm64VmConfig {
+    fn vm_config() -> Self::VmConfig {
+        Arm64VmConfig {
             ipa_bits: IPA_BITS,
             gic_dist_addr: GIC_DIST_ADDR.raw(),
             gic_redist_addr: GIC_REDIST_ADDR.raw(),
-        };
+        }
+    }
+
+    fn build_kvm(kvm: &Kvm, vcpus: u8) -> Result<KvmMachine<Self>, PlatformError> {
         let vcpu_cfgs = vec![Arm64VcpuConfig; usize::from(vcpus)];
-        Arm64::build(kvm, &vm_cfg, &vcpu_cfgs)
+        Arm64::build(kvm, &Self::vm_config(), &vcpu_cfgs)
     }
 
     fn virtio_mmio_addr(index: u32) -> Option<GuestAddress> {
@@ -368,6 +374,7 @@ mod tests {
                 },
                 root_disk: None,
                 output_capacity: 0,
+                agent_channel: None,
             },
             &mut Cursor::new(Vec::<u8>::new()),
         );
@@ -385,6 +392,7 @@ mod tests {
                 },
                 root_disk: None,
                 output_capacity: 0,
+                agent_channel: None,
             },
             &mut Cursor::new(Vec::<u8>::new()),
         );

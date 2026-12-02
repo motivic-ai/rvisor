@@ -127,6 +127,9 @@ pub struct InodeCacheEntry {
     /// Root leased directory inode if this file was created under a directory lease and has
     /// not yet been published to the volume service.
     pub created_under_dir_lease: Option<InodeId>,
+    /// `true` when the guest set this file's size locally (via local-only `truncate` on a file
+    /// pending in a directory-lease batch) and no publish has carried that size yet.
+    pub unpublished_size: bool,
     pub writable_shared_mmaps: u32,
     pub shared_mmap_revoked: bool,
     pub open_read_handles: u32,
@@ -149,6 +152,7 @@ impl InodeCacheEntry {
             lease_revoked: false,
             unlinked: false,
             created_under_dir_lease: None,
+            unpublished_size: false,
             writable_shared_mmaps: 0,
             shared_mmap_revoked: false,
             open_read_handles: 0,
@@ -196,6 +200,47 @@ impl InodeCacheEntry {
         !self.dirty_pages.is_empty()
     }
 
+    /// Returns `true` if this inode has any unpublished local state: either buffered dirty pages
+    /// or an unpublished local size set by a local-only truncate on a directory-lease batch file.
+    pub fn has_unpublished_state(&self) -> bool {
+        !self.dirty_pages.is_empty() || self.unpublished_size
+    }
+
+    /// Returns `true` if this inode is live (not unlinked) and has unpublished local state.
+    ///
+    /// This is the single definition of "unpublished" used across `sync_mount`,
+    /// `release_idle_leases`, `export_mount_state`, `close`, and `VolumeFs` flush.
+    pub fn needs_publish(&self) -> bool {
+        !self.unlinked && self.has_unpublished_state()
+    }
+
+    /// Returns `true` when no open handle and no writable shared mapping refers to this inode.
+    pub const fn is_unreferenced(&self) -> bool {
+        self.open_read_handles == 0
+            && self.open_write_handles == 0
+            && self.writable_shared_mmaps == 0
+    }
+
+    /// Drop buffered dirty pages and unpublished size markers for an unlinked inode once no open
+    /// handle and no writable shared mapping refers to it.
+    ///
+    /// Keeps the cache entry clean (rather than removing it) so any still-held lease or local lock
+    /// remains tracked until released and `flush_dir_batch` retries still observe `unlinked`.
+    pub fn drop_unreferenced_unlinked_dirty(&mut self) -> bool {
+        if self.unlinked && self.is_unreferenced() {
+            let dropped = !self.dirty_pages.is_empty()
+                || self.unpublished_size
+                || self.dirty_mtime_unix_ms.is_some();
+            self.dirty_pages.clear();
+            self.unpublished_size = false;
+            self.dirty_mtime_unix_ms = None;
+            self.local_size = self.attr.size;
+            dropped
+        } else {
+            false
+        }
+    }
+
     /// Total unpublished dirty bytes across all buffered dirty pages.
     pub fn dirty_bytes(&self) -> u64 {
         self.dirty_pages
@@ -234,7 +279,7 @@ impl InodeCacheEntry {
     /// preserving cached bytes for extents whose version and backing did not change.
     pub fn apply_revalidated(&mut self, attr: InodeAttr, extents: Vec<Extent>) {
         self.attr = attr;
-        if self.dirty_pages.is_empty() {
+        if !self.has_unpublished_state() {
             self.local_size = self.attr.size;
         } else {
             self.local_size = self.local_size.max(self.attr.size);
@@ -275,7 +320,7 @@ impl InodeCacheEntry {
     ) -> bool {
         let mut needs_refresh = self.attr.size != revalidated_size;
         self.attr.size = revalidated_size;
-        if self.dirty_pages.is_empty() {
+        if !self.has_unpublished_state() {
             self.local_size = revalidated_size;
         } else {
             self.local_size = self.local_size.max(revalidated_size);
@@ -482,7 +527,11 @@ impl InodeCacheEntry {
             }
         }
 
-        if self.dirty_pages.is_empty() {
+        if new_size == self.local_size {
+            self.unpublished_size = false;
+        }
+
+        if !self.has_unpublished_state() {
             self.dirty_mtime_unix_ms = None;
         }
     }
@@ -1099,5 +1148,67 @@ mod tests {
         assert_eq!(&page.data[0..64], &vec![b'3'; 64][..]);
         assert_eq!(&page.data[64..128], &vec![b'R'; 64][..]);
         assert_eq!(&page.data[128..256], &vec![b'2'; 128][..]);
+    }
+
+    #[test]
+    fn has_unpublished_state_tracks_local_size_without_dirty_pages() {
+        let mut entry = test_entry(0);
+        assert!(!entry.has_dirty_data());
+        assert!(!entry.has_unpublished_state());
+
+        // `truncate_local` updates both `local_size` and `attr.size`; only the explicit
+        // `unpublished_size` marker marks a size-only entry as having unpublished state.
+        entry.truncate_local(4096);
+        assert!(!entry.has_dirty_data());
+        assert!(!entry.has_unpublished_state());
+        assert_eq!(entry.attr.size, 4096);
+        assert_eq!(entry.local_size, 4096);
+
+        entry.unpublished_size = true;
+        assert!(entry.has_unpublished_state());
+
+        // Shrinking back to 0 while keeping the explicit marker remains unpublished (so a
+        // retry after a failed batch flush overwrites prior non-empty CreateFile state).
+        entry.truncate_local(0);
+        assert!(entry.has_unpublished_state());
+        assert_eq!(entry.attr.size, 0);
+        assert_eq!(entry.local_size, 0);
+
+        // Extending again and publishing clears `unpublished_size` when `new_size == local_size`.
+        entry.truncate_local(5000);
+        assert!(entry.has_unpublished_state());
+        entry.mark_published(Vec::new(), 5000, 42);
+        assert_eq!(entry.attr.size, 5000);
+        assert_eq!(entry.local_size, 5000);
+        assert!(!entry.unpublished_size);
+        assert!(!entry.has_unpublished_state());
+    }
+
+    #[test]
+    fn needs_publish_and_drop_unreferenced_unlinked_dirty() {
+        let mut entry = test_entry(0);
+        entry.open_write_handles = 1;
+        entry.write_dirty_page(0, 0, b"hello", None, 10);
+        entry.unpublished_size = true;
+        assert!(entry.has_unpublished_state());
+        assert!(entry.needs_publish());
+
+        // Marking unlinked clears `needs_publish()`, but keeps dirty pages while referenced.
+        entry.unlinked = true;
+        assert!(!entry.needs_publish());
+        assert!(!entry.drop_unreferenced_unlinked_dirty());
+        assert!(entry.has_dirty_data());
+        assert!(entry.unpublished_size);
+
+        // Once the last handle and mapping are gone, dirty pages and size marker drop cleanly.
+        entry.open_write_handles = 0;
+        assert!(entry.is_unreferenced());
+        assert!(entry.drop_unreferenced_unlinked_dirty());
+        assert!(!entry.has_dirty_data());
+        assert!(!entry.unpublished_size);
+        assert!(!entry.has_unpublished_state());
+        assert!(!entry.needs_publish());
+        assert!(entry.dirty_mtime_unix_ms.is_none());
+        assert_eq!(entry.local_size, entry.attr.size);
     }
 }

@@ -879,6 +879,11 @@ impl ApiServer {
         self.state.functions.shutdown();
         self.state.backend.shutdown();
     }
+
+    #[cfg(test)]
+    pub(crate) fn test_state(&self) -> &Arc<ApiState> {
+        &self.state
+    }
 }
 
 /// Unblock the accept loop by connecting to it once; false if the connect failed.

@@ -3612,6 +3612,27 @@ impl FileOps for UnixSocketFileOps {
     fn supports_epoll(&self, _ctx: &FileOpContext<'_>) -> bool {
         true
     }
+
+    fn snapshot_capture(&self, backend_id: u64, _backend_aux: u64) -> Result<Vec<u8>, String> {
+        let ep = decode_unix_endpoint(backend_id);
+        self.net.unix.capture_listening_abstract_snapshot(ep)
+    }
+
+    fn snapshot_restore(
+        &self,
+        _thread: &RegisteredThread,
+        bytes: &[u8],
+    ) -> Result<(u64, u64), String> {
+        let (ep, sock_type) = self.net.unix.restore_listening_abstract_snapshot(bytes)?;
+        Ok((encode_unix_endpoint(ep), sock_type.to_raw() as u64))
+    }
+
+    fn abort_open(&self, thread: &RegisteredThread, backend_id: u64, _backend_aux: u64) {
+        let ep = decode_unix_endpoint(backend_id);
+        let mut deferred = DeferredActions::new();
+        let _ = self.net.unix.close(ep, &mut deferred);
+        self.net.execute_deferred(deferred, None, Some(thread));
+    }
 }
 
 struct NetlinkSocketFileOps {
