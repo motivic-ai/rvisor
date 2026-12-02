@@ -13,11 +13,16 @@ use std::fs;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use rustls::client::danger::HandshakeSignatureValid;
+use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
+use rustls::{DigitallySignedStruct, DistinguishedName, ServerConfig, SignatureScheme};
+use rustls_pki_types::{CertificateDer, UnixTime};
 use rvisor_blob::MemoryStore;
 use rvisor_infra_data::{
     BinReader, BinWriter, BoundAddress, Consistency, CreateOrOpenReq, DATA_FRAME_MAGIC,
@@ -28,17 +33,21 @@ use rvisor_infra_data::{
 use rvisor_infra_log::raft::{
     BoundRaftNode, ClusterConfig, NodeId, RaftConfig, RaftNode, ReplicatedLog, WalDurability,
 };
+use rvisor_infra_svid::pem::{
+    PemSvidError, PemSvidReloader, SvidPemPaths, load_svid_from_pem_files, write_svid_pem_files,
+};
 use rvisor_infra_svid::{
     DEFAULT_INTERMEDIATE_TTL_SECS, DEFAULT_LEAF_TTL_SECS, DEFAULT_ROOT_TTL_SECS, LeafSvid,
-    PeerPolicy, RotatingSvidStore, SvidId, SvidRole, SvidRoleKind, TwoLoopAuthority,
-    build_mtls_server_config, now_unix_secs,
+    ParsedCert, PeerPolicy, RotatingSvidStore, SvidClientCertVerifier, SvidId, SvidRole,
+    SvidRoleKind, TwoLoopAuthority, build_mtls_server_config, now_unix_secs,
 };
 use rvisor_worker_data::{
-    CliParseOutcome, DEFAULT_DATA_SVID_SHARD, DEFAULT_DATA_TLS_SERVER_NAME, RVDT_FLAG_RESPONSE,
-    RVDT_HEADER_LEN, RVDT_MAGIC, RVDT_STATUS_NOT_LEADER, RVDT_VERSION, SocketDataUpstreamRelay,
-    UpstreamDataRelay, UpstreamEndpoint, WorkerDataConfig, WorkerDataDaemon, WorkerDataError,
-    build_data_upstream_client_tls, load_svid_from_pem_files, parse_cli_args, parse_endpoint_list,
-    parse_server_name,
+    CliParseOutcome, DEFAULT_DATA_SVID_SHARD, DEFAULT_DATA_TLS_SERVER_NAME,
+    DEFAULT_SVID_RELOAD_INTERVAL_MS, RVDT_FLAG_RESPONSE, RVDT_HEADER_LEN, RVDT_MAGIC,
+    RVDT_STATUS_NOT_LEADER, RVDT_VERSION, SocketDataUpstreamRelay, UpstreamDataRelay,
+    UpstreamEndpoint, WorkerDataConfig, WorkerDataDaemon, WorkerDataError,
+    build_data_upstream_client_tls, parse_cli_args, parse_endpoint_list, parse_server_name,
+    run_data_relay_main,
 };
 
 use warden_data::WardenDataClient;
@@ -89,62 +98,19 @@ fn issue_leaf(authority: &TwoLoopAuthority, trust_domain: &str, role: &SvidRole)
         .expect("issue_leaf")
 }
 
-fn encode_pem(label: &str, der: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut b64 = String::with_capacity(der.len().div_ceil(3) * 4);
-    for chunk in der.chunks(3) {
-        let b0 = chunk[0];
-        let b1 = chunk.get(1).copied().unwrap_or(0);
-        let b2 = chunk.get(2).copied().unwrap_or(0);
-        let n = ((b0 as u32) << 16) | ((b1 as u32) << 8) | (b2 as u32);
-        b64.push(TABLE[((n >> 18) & 0x3F) as usize] as char);
-        b64.push(TABLE[((n >> 12) & 0x3F) as usize] as char);
-        if chunk.len() > 1 {
-            b64.push(TABLE[((n >> 6) & 0x3F) as usize] as char);
-        } else {
-            b64.push('=');
-        }
-        if chunk.len() > 2 {
-            b64.push(TABLE[(n & 0x3F) as usize] as char);
-        } else {
-            b64.push('=');
-        }
-    }
-    let mut out = format!("-----BEGIN {label}-----\n");
-    for line in b64.as_bytes().chunks(64) {
-        out.push_str(std::str::from_utf8(line).unwrap());
-        out.push('\n');
-    }
-    out.push_str(&format!("-----END {label}-----\n"));
-    out
+fn pem_paths(dir: &Path, prefix: &str, trust_domain: &str) -> SvidPemPaths {
+    SvidPemPaths::new(
+        dir.join(format!("{prefix}-cert.pem")),
+        dir.join(format!("{prefix}-key.pem")),
+        dir.join(format!("{prefix}-bundle.pem")),
+        trust_domain,
+    )
 }
 
-fn write_svid_pem_files(
-    dir: &Path,
-    prefix: &str,
-    leaf: &LeafSvid,
-    authority: &TwoLoopAuthority,
-) -> (PathBuf, PathBuf, PathBuf) {
-    let cert_path = dir.join(format!("{prefix}-cert.pem"));
-    let key_path = dir.join(format!("{prefix}-key.pem"));
-    let bundle_path = dir.join(format!("{prefix}-bundle.pem"));
-
-    let mut cert_pem = String::new();
-    for der in &leaf.cert_chain_der {
-        cert_pem.push_str(&encode_pem("CERTIFICATE", der.as_ref()));
-    }
-    fs::write(&cert_path, cert_pem).expect("write cert pem");
-
-    let key_pem = encode_pem("PRIVATE KEY", &leaf.private_key_pkcs8_der);
-    fs::write(&key_path, key_pem).expect("write key pem");
-
-    let mut bundle_pem = String::new();
-    for anchor in authority.trust_bundle_store().current().anchors() {
-        bundle_pem.push_str(&encode_pem("CERTIFICATE", &anchor.raw_der));
-    }
-    fs::write(&bundle_path, bundle_pem).expect("write bundle pem");
-
-    (cert_path, key_path, bundle_path)
+fn leaf_serial(leaf: &LeafSvid) -> Vec<u8> {
+    ParsedCert::from_der(leaf.cert_chain_der[0].as_ref())
+        .expect("parse leaf cert")
+        .serial
 }
 
 fn encode_rvdt_request(opcode: Opcode, stream_id: u64, payload: &[u8]) -> Vec<u8> {
@@ -391,7 +357,7 @@ fn cli_validation_fails_closed() {
         Err(WorkerDataError::InvalidConfig(_))
     ));
 
-    // 6. Full valid mTLS CLI parses with defaults for shard & server_name.
+    // 6. Full valid mTLS CLI parses with defaults for shard, server_name, and reload_interval_ms.
     let valid = parse_cli_args(&s(&[
         "--listen=unix:///tmp/ignore.sock",
         "--data-addr=127.0.0.1:7001,127.0.0.1:7002",
@@ -407,40 +373,142 @@ fn cli_validation_fails_closed() {
             let tls = cli.tls.expect("tls present");
             assert_eq!(tls.shard, DEFAULT_DATA_SVID_SHARD);
             assert_eq!(tls.server_name, DEFAULT_DATA_TLS_SERVER_NAME);
+            assert_eq!(tls.reload_interval_ms, DEFAULT_SVID_RELOAD_INTERVAL_MS);
         }
         other => panic!("expected Run, got {other:?}"),
     }
 
-    // 7. Fail-closed PEM loader & SocketDataUpstreamRelay::with_tls_config on unix://.
+    for (raw, expected) in [("250", 250u64), ("0", 0u64)] {
+        let parsed = parse_cli_args(&s(&[
+            "--listen=unix:///tmp/ignore.sock",
+            "--data-addr=127.0.0.1:7001",
+            "--tls-cert=/a.pem",
+            "--tls-key=/b.pem",
+            "--tls-trust-bundle=/c.pem",
+            "--tls-trust-domain=rvisor.test",
+            "--tls-region=us-west",
+            &format!("--tls-reload-interval-ms={raw}"),
+        ]))
+        .expect("valid --tls-reload-interval-ms");
+        match parsed {
+            CliParseOutcome::Run(cli) => {
+                assert_eq!(cli.tls.expect("tls").reload_interval_ms, expected);
+            }
+            other => panic!("expected Run, got {other:?}"),
+        }
+    }
+
+    for bad in ["not-a-number", "-1", ""] {
+        assert!(matches!(
+            parse_cli_args(&s(&[
+                "--listen=unix:///tmp/ignore.sock",
+                "--data-addr=127.0.0.1:7001",
+                "--tls-cert=/a.pem",
+                "--tls-key=/b.pem",
+                "--tls-trust-bundle=/c.pem",
+                "--tls-trust-domain=rvisor.test",
+                "--tls-region=us-west",
+                "--tls-reload-interval-ms",
+                bad,
+            ])),
+            Err(WorkerDataError::InvalidConfig(_))
+        ));
+    }
+
+    assert!(matches!(
+        parse_cli_args(&s(&[
+            "--listen=unix:///tmp/ignore.sock",
+            "--data-addr=127.0.0.1:7001",
+            "--tls-reload-interval-ms=250",
+        ])),
+        Err(WorkerDataError::InvalidConfig(_))
+    ));
+    assert!(matches!(
+        parse_cli_args(&s(&[
+            "--listen=unix:///tmp/ignore.sock",
+            "--tls-reload-interval-ms=250",
+        ])),
+        Err(WorkerDataError::InvalidConfig(_))
+    ));
+
+    // 7. Fail-closed canonical PEM loader & SocketDataUpstreamRelay::with_tls_config on unix://.
     let auth = new_authority(TRUST_DOMAIN);
     let other_auth = new_authority(TRUST_DOMAIN);
+    let bundle = auth.trust_bundle_store().current();
+    let other_bundle = other_auth.trust_bundle_store().current();
     let leaf1 = issue_leaf(&auth, TRUST_DOMAIN, &SvidRole::worker(REGION, "w1"));
     let leaf2 = issue_leaf(&auth, TRUST_DOMAIN, &SvidRole::worker(REGION, "w2"));
-    let (cert1, key1, bundle1) = write_svid_pem_files(dir.path(), "w1", &leaf1, &auth);
-    let (_cert2, key2, _bundle2) = write_svid_pem_files(dir.path(), "w2", &leaf2, &auth);
-    let (_oc, _ok, other_bundle) = write_svid_pem_files(
-        dir.path(),
-        "other",
+    let paths1 = pem_paths(dir.path(), "w1", TRUST_DOMAIN);
+    let paths2 = pem_paths(dir.path(), "w2", TRUST_DOMAIN);
+    let other_paths = pem_paths(dir.path(), "other", TRUST_DOMAIN);
+    write_svid_pem_files(&paths1, &leaf1, &bundle).expect("write w1");
+    write_svid_pem_files(&paths2, &leaf2, &bundle).expect("write w2");
+    write_svid_pem_files(
+        &other_paths,
         &issue_leaf(&other_auth, TRUST_DOMAIN, &SvidRole::worker(REGION, "w3")),
-        &other_auth,
+        &other_bundle,
+    )
+    .expect("write other");
+
+    let loaded = load_svid_from_pem_files(&paths1).expect("valid PEM load");
+    assert_eq!(loaded.svid_id.trust_domain, TRUST_DOMAIN);
+
+    assert!(
+        load_svid_from_pem_files(&SvidPemPaths::new(
+            &paths1.cert_chain,
+            &paths2.private_key,
+            &paths1.trust_bundle,
+            TRUST_DOMAIN,
+        ))
+        .is_err()
+    );
+    assert!(
+        load_svid_from_pem_files(&SvidPemPaths::new(
+            &paths1.cert_chain,
+            &paths1.private_key,
+            &other_paths.trust_bundle,
+            TRUST_DOMAIN,
+        ))
+        .is_err()
+    );
+    assert!(
+        load_svid_from_pem_files(&SvidPemPaths::new(
+            &paths1.cert_chain,
+            &paths1.private_key,
+            &paths1.trust_bundle,
+            "other.test",
+        ))
+        .is_err()
     );
 
-    let (loaded_leaf, loaded_bundle) =
-        load_svid_from_pem_files(&cert1, &key1, &bundle1, TRUST_DOMAIN).expect("valid PEM load");
-    assert_eq!(loaded_leaf.svid_id.trust_domain, TRUST_DOMAIN);
-
-    // Mismatched private key rejected.
-    assert!(load_svid_from_pem_files(&cert1, &key2, &bundle1, TRUST_DOMAIN).is_err());
-    // Untrusted CA bundle rejected.
-    assert!(load_svid_from_pem_files(&cert1, &key1, &other_bundle, TRUST_DOMAIN).is_err());
-    // Wrong trust domain rejected.
-    assert!(load_svid_from_pem_files(&cert1, &key1, &bundle1, "other.test").is_err());
+    let missing_cert = dir.path().join("missing-cert.pem");
+    let err = run_data_relay_main(&s(&[
+        &format!(
+            "--listen=unix://{}",
+            dir.path().join("unused.sock").display()
+        ),
+        "--data-addr=127.0.0.1:7001",
+        &format!("--tls-cert={}", missing_cert.display()),
+        &format!("--tls-key={}", paths1.private_key.display()),
+        &format!("--tls-trust-bundle={}", paths1.trust_bundle.display()),
+        "--tls-trust-domain=rvisor.test",
+        "--tls-region=us-west",
+    ]))
+    .expect_err("missing cert must fail closed");
+    match err {
+        WorkerDataError::InvalidConfig(msg) => {
+            assert!(
+                msg.contains(&missing_cert.display().to_string()),
+                "error message should preserve offending path: {msg}"
+            );
+        }
+        other => panic!("expected InvalidConfig, got {other:?}"),
+    }
 
     // SocketDataUpstreamRelay::with_tls_config rejects unix:// endpoints.
-    let resolver = Arc::new(RotatingSvidStore::new(&loaded_leaf).expect("store"));
     let client_tls = build_data_upstream_client_tls(
-        resolver,
-        rvisor_infra_svid::TrustBundleStore::new(loaded_bundle),
+        Arc::clone(&loaded.resolver),
+        loaded.trust_bundle.clone(),
         TRUST_DOMAIN,
         REGION,
         Some(DEFAULT_DATA_SVID_SHARD),
@@ -1104,4 +1172,701 @@ fn upstream_relay_security_and_ssrf_and_idempotency() {
         let _ = drop_thread.join();
         let _ = backup_thread.join();
     }
+}
+
+type ObservedClientCerts = Arc<Mutex<Vec<(SvidId, Vec<u8>)>>>;
+
+#[derive(Debug)]
+struct RecordingClientCertVerifier {
+    inner: SvidClientCertVerifier,
+    observed: ObservedClientCerts,
+}
+
+impl ClientCertVerifier for RecordingClientCertVerifier {
+    fn root_hint_subjects(&self) -> &[DistinguishedName] {
+        self.inner.root_hint_subjects()
+    }
+
+    fn offer_client_auth(&self) -> bool {
+        self.inner.offer_client_auth()
+    }
+
+    fn client_auth_mandatory(&self) -> bool {
+        self.inner.client_auth_mandatory()
+    }
+
+    fn verify_client_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        now: UnixTime,
+    ) -> Result<ClientCertVerified, rustls::Error> {
+        let verified = self
+            .inner
+            .verify_client_cert(end_entity, intermediates, now)?;
+        let parsed = ParsedCert::from_der(end_entity.as_ref()).expect("parse verified client cert");
+        let svid_id = parsed.spiffe_id().expect("extract verified client svid");
+        self.observed.lock().unwrap().push((svid_id, parsed.serial));
+        Ok(verified)
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        self.inner.verify_tls12_signature(message, cert, dss)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        self.inner.verify_tls13_signature(message, cert, dss)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.inner.supported_verify_schemes()
+    }
+}
+
+fn spawn_recording_mtls_data_server(
+    authority: &TwoLoopAuthority,
+) -> (DataServerHandle, SocketAddr, ObservedClientCerts) {
+    let server_role = SvidRole::log(REGION, DEFAULT_DATA_SVID_SHARD, "data-1");
+    let leaf = issue_leaf(authority, TRUST_DOMAIN, &server_role);
+    let resolver = Arc::new(RotatingSvidStore::new(&leaf).expect("server resolver"));
+    let observed = Arc::new(Mutex::new(Vec::new()));
+    let inner = SvidClientCertVerifier::new(
+        authority.trust_bundle_store(),
+        PeerPolicy::roles_in_region(
+            TRUST_DOMAIN,
+            REGION,
+            [SvidRoleKind::Worker, SvidRoleKind::Log],
+        ),
+    );
+    let verifier = Arc::new(RecordingClientCertVerifier {
+        inner,
+        observed: Arc::clone(&observed),
+    });
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let mut cfg = ServerConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .expect("TLS 1.3 server config")
+        .with_client_cert_verifier(verifier)
+        .with_cert_resolver(resolver);
+    cfg.send_tls13_tickets = 0;
+
+    let svc = Arc::new(DataService::in_memory());
+    let handle = DataServer::bind_tcp_tls("127.0.0.1:0", svc, Arc::new(cfg))
+        .expect("bind_tcp_tls")
+        .spawn();
+    let addr = tcp_addr(handle.bound_addr());
+    (handle, addr, observed)
+}
+
+fn build_reloading_relay(
+    addr: SocketAddr,
+    paths: &SvidPemPaths,
+) -> (Arc<SocketDataUpstreamRelay>, PemSvidReloader) {
+    let loaded = load_svid_from_pem_files(paths).expect("initial load_svid_from_pem_files");
+    let reloader = PemSvidReloader::from_loaded(paths.clone(), &loaded);
+    let client_tls = build_data_upstream_client_tls(
+        Arc::clone(reloader.resolver()),
+        reloader.trust_bundle().clone(),
+        TRUST_DOMAIN,
+        REGION,
+        Some(DEFAULT_DATA_SVID_SHARD),
+    )
+    .expect("build_data_upstream_client_tls");
+    let relay = Arc::new(
+        SocketDataUpstreamRelay::new_cluster(vec![UpstreamEndpoint::Tcp(addr.to_string())])
+            .expect("new_cluster")
+            .with_handshake_timeout(Duration::from_secs(3))
+            .with_failover_timeout(Duration::from_secs(2))
+            .with_tls_config(
+                client_tls,
+                parse_server_name(DEFAULT_DATA_TLS_SERVER_NAME).unwrap(),
+            )
+            .expect("with_tls_config"),
+    );
+    (relay, reloader)
+}
+
+struct ChildGuard {
+    child: Option<Child>,
+    stdin: Option<ChildStdin>,
+    stderr_path: PathBuf,
+}
+
+impl ChildGuard {
+    fn spawn_relay(
+        sock_path: &Path,
+        data_addr: SocketAddr,
+        paths: &SvidPemPaths,
+        reload_interval_ms: u64,
+        stderr_path: PathBuf,
+    ) -> Self {
+        let stderr_file = fs::File::create(&stderr_path).expect("create stderr file");
+        let mut child = Command::new(env!("CARGO_BIN_EXE_rvisor-worker-data"))
+            .arg(format!("--listen=unix://{}", sock_path.display()))
+            .arg(format!("--data-addr={data_addr}"))
+            .arg(format!("--tls-cert={}", paths.cert_chain.display()))
+            .arg(format!("--tls-key={}", paths.private_key.display()))
+            .arg(format!(
+                "--tls-trust-bundle={}",
+                paths.trust_bundle.display()
+            ))
+            .arg(format!("--tls-trust-domain={TRUST_DOMAIN}"))
+            .arg(format!("--tls-region={REGION}"))
+            .arg(format!("--tls-reload-interval-ms={reload_interval_ms}"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::from(stderr_file))
+            .spawn()
+            .expect("spawn rvisor-worker-data binary");
+        let stdin = child.stdin.take();
+        Self {
+            child: Some(child),
+            stdin,
+            stderr_path,
+        }
+    }
+
+    fn pid(&self) -> u32 {
+        self.child.as_ref().expect("child running").id()
+    }
+
+    #[cfg(unix)]
+    fn send_sighup(&self) {
+        let status = Command::new("kill")
+            .arg("-HUP")
+            .arg(self.pid().to_string())
+            .status()
+            .expect("send SIGHUP to tracked child pid");
+        assert!(
+            status.success(),
+            "kill -HUP {} failed: {status}",
+            self.pid()
+        );
+    }
+
+    fn stderr_contents(&self) -> String {
+        fs::read_to_string(&self.stderr_path).unwrap_or_default()
+    }
+
+    fn wait_for_stderr(&self, needle: &str, timeout: Duration) -> String {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            let content = self.stderr_contents();
+            if content.contains(needle) {
+                return content;
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+        panic!(
+            "timed out waiting for {needle:?} in stderr; got:\n{}",
+            self.stderr_contents()
+        );
+    }
+
+    fn close_stdin_and_wait(&mut self, timeout: Duration) -> ExitStatus {
+        let _ = self.stdin.take();
+        let child = self.child.as_mut().expect("child running");
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if let Some(status) = child.try_wait().expect("try_wait child") {
+                self.child = None;
+                return status;
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+        panic!(
+            "child did not exit cleanly after closing stdin; stderr:\n{}",
+            self.stderr_contents()
+        );
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        let _ = self.stdin.take();
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+fn connect_unix_with_retry(
+    sock_path: &Path,
+    sandbox_id: u64,
+    timeout: Duration,
+) -> WardenDataClient {
+    let deadline = Instant::now() + timeout;
+    let mut last_err = None;
+    while Instant::now() < deadline {
+        match WardenDataClient::connect_unix(sock_path, sandbox_id) {
+            Ok(client) => return client,
+            Err(err) => {
+                last_err = Some(err);
+                thread::sleep(Duration::from_millis(15));
+            }
+        }
+    }
+    panic!(
+        "failed to connect to {} within {timeout:?}: {last_err:?}",
+        sock_path.display()
+    );
+}
+
+#[test]
+fn svid_rotation_presents_new_leaf_and_evicts_idle_pool() {
+    let dir = TempTestDir::new("svid-rotation");
+    let auth = new_authority(TRUST_DOMAIN);
+    let bundle = auth.trust_bundle_store().current();
+    let (server, addr, observed) = spawn_recording_mtls_data_server(&auth);
+
+    let leaf_a = issue_leaf(&auth, TRUST_DOMAIN, &SvidRole::worker(REGION, "worker-a"));
+    let leaf_b = issue_leaf(&auth, TRUST_DOMAIN, &SvidRole::worker(REGION, "worker-b"));
+    let serial_a = leaf_serial(&leaf_a);
+    let serial_b = leaf_serial(&leaf_b);
+    assert_ne!(serial_a, serial_b);
+
+    let paths = pem_paths(dir.path(), "relay", TRUST_DOMAIN);
+    write_svid_pem_files(&paths, &leaf_a, &bundle).expect("write leaf A");
+    let (relay, reloader) = build_reloading_relay(addr, &paths);
+
+    let reply_a = relay
+        .forward(1, 0, &build_ping_frame(1, 10))
+        .expect("ping A");
+    assert_eq!(
+        decode_rvdt_response(&reply_a).0.status,
+        DataStatusCode::Ok as u16
+    );
+    {
+        let seen = observed.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0], (leaf_a.svid_id.clone(), serial_a.clone()));
+    }
+
+    write_svid_pem_files(&paths, &leaf_b, &bundle).expect("write leaf B");
+    let reloaded_id = reloader.reload_now().expect("reload leaf B");
+    assert_eq!(reloaded_id, leaf_b.svid_id);
+    assert_eq!(reloader.reloads_succeeded(), 1);
+    relay.evict_idle_connections();
+
+    let reply_b1 = relay
+        .forward(1, 0, &build_ping_frame(2, 20))
+        .expect("ping B1");
+    assert_eq!(
+        decode_rvdt_response(&reply_b1).0.status,
+        DataStatusCode::Ok as u16
+    );
+    {
+        let seen = observed.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        assert_eq!(seen[1], (leaf_b.svid_id.clone(), serial_b.clone()));
+    }
+
+    let reply_b2 = relay
+        .forward(1, 0, &build_ping_frame(3, 30))
+        .expect("ping B2");
+    assert_eq!(
+        decode_rvdt_response(&reply_b2).0.status,
+        DataStatusCode::Ok as u16
+    );
+    assert_eq!(observed.lock().unwrap().len(), 2);
+
+    server.shutdown();
+}
+
+#[test]
+fn svid_trust_bundle_rotation_fails_closed() {
+    let dir = TempTestDir::new("bundle-rotation");
+    let ca_a = new_authority(TRUST_DOMAIN);
+    let ca_b = new_authority(TRUST_DOMAIN);
+    let bundle_a = ca_a.trust_bundle_store().current();
+    let bundle_b = ca_b.trust_bundle_store().current();
+    let (server, addr, observed) = spawn_recording_mtls_data_server(&ca_a);
+
+    let leaf_a = issue_leaf(&ca_a, TRUST_DOMAIN, &SvidRole::worker(REGION, "worker-a"));
+    let leaf_b = issue_leaf(&ca_b, TRUST_DOMAIN, &SvidRole::worker(REGION, "worker-b"));
+    let paths = pem_paths(dir.path(), "relay", TRUST_DOMAIN);
+    write_svid_pem_files(&paths, &leaf_a, &bundle_a).expect("write CA A");
+    let (relay, reloader) = build_reloading_relay(addr, &paths);
+
+    let create_reply = relay
+        .forward(
+            1,
+            0,
+            &build_create_object_frame(1, ObjectKind::Counter, "guard"),
+        )
+        .expect("create counter");
+    let (hdr, body) = decode_rvdt_response(&create_reply);
+    assert_eq!(hdr.status, DataStatusCode::Ok as u16);
+    let counter_id = BinReader::new(body).read_u64().expect("counter_id");
+
+    let add_reply = relay
+        .forward(1, counter_id, &build_counter_add_frame(2, counter_id, 7))
+        .expect("initial CounterAdd");
+    let (hdr, body) = decode_rvdt_response(&add_reply);
+    assert_eq!(hdr.status, DataStatusCode::Ok as u16);
+    assert_eq!(BinReader::new(body).read_i64().unwrap(), 7);
+    assert_eq!(observed.lock().unwrap().len(), 1);
+
+    write_svid_pem_files(&paths, &leaf_b, &bundle_b).expect("write CA B without CA A");
+    reloader.reload_now().expect("reload CA B bundle");
+    relay.evict_idle_connections();
+
+    let failed = relay.forward(1, counter_id, &build_counter_add_frame(3, counter_id, 100));
+    match failed {
+        Err(WorkerDataError::UpstreamUnavailable(msg)) => {
+            assert!(
+                msg.contains("handshake"),
+                "expected TLS handshake refusal, got: {msg}"
+            );
+        }
+        other => panic!("expected handshake UpstreamUnavailable, got {other:?}"),
+    }
+    assert_eq!(observed.lock().unwrap().len(), 1);
+
+    let checker_paths = pem_paths(dir.path(), "checker", TRUST_DOMAIN);
+    write_svid_pem_files(&checker_paths, &leaf_a, &bundle_a).expect("write checker PEMs");
+    let (checker_relay, _) = build_reloading_relay(addr, &checker_paths);
+    let get_reply = checker_relay
+        .forward(1, counter_id, &build_counter_get_frame(4, counter_id))
+        .expect("check counter via trusted client");
+    let (hdr, body) = decode_rvdt_response(&get_reply);
+    assert_eq!(hdr.status, DataStatusCode::Ok as u16);
+    assert_eq!(BinReader::new(body).read_i64().unwrap(), 7);
+
+    server.shutdown();
+}
+
+#[test]
+fn svid_failed_reload_preserves_active_identity() {
+    let dir = TempTestDir::new("failed-reload");
+    let auth = new_authority(TRUST_DOMAIN);
+    let bundle = auth.trust_bundle_store().current();
+    let (server, addr, observed) = spawn_recording_mtls_data_server(&auth);
+
+    let leaf_a = issue_leaf(&auth, TRUST_DOMAIN, &SvidRole::worker(REGION, "worker-a"));
+    let leaf_b = issue_leaf(&auth, TRUST_DOMAIN, &SvidRole::worker(REGION, "worker-b"));
+    let serial_a = leaf_serial(&leaf_a);
+
+    let paths = pem_paths(dir.path(), "relay", TRUST_DOMAIN);
+    write_svid_pem_files(&paths, &leaf_a, &bundle).expect("write leaf A");
+    let (relay, reloader) = build_reloading_relay(addr, &paths);
+
+    let reply_1 = relay
+        .forward(1, 0, &build_ping_frame(1, 1))
+        .expect("ping 1");
+    assert_eq!(
+        decode_rvdt_response(&reply_1).0.status,
+        DataStatusCode::Ok as u16
+    );
+    assert_eq!(
+        observed.lock().unwrap().as_slice(),
+        &[(leaf_a.svid_id.clone(), serial_a.clone())]
+    );
+
+    fs::write(
+        &paths.cert_chain,
+        b"-----BEGIN CERTIFICATE-----\ncorrupt!!!\n",
+    )
+    .expect("corrupt cert PEM");
+    let err = reloader.reload_now().expect_err("corrupt PEM must fail");
+    assert!(matches!(err, PemSvidError::InvalidPem { .. }));
+    assert_eq!(reloader.reloads_failed(), 1);
+    assert_eq!(reloader.reloads_succeeded(), 0);
+
+    write_svid_pem_files(&paths, &leaf_a, &bundle).expect("restore leaf A");
+    fs::write(&paths.private_key, leaf_b.private_key_pem()).expect("write mismatched key");
+    let err = reloader.reload_now().expect_err("mismatched key must fail");
+    assert!(matches!(err, PemSvidError::KeyCertMismatch { .. }));
+    assert_eq!(reloader.reloads_failed(), 2);
+    assert_eq!(reloader.reloads_succeeded(), 0);
+
+    relay.evict_idle_connections();
+    let reply_2 = relay
+        .forward(1, 0, &build_ping_frame(2, 2))
+        .expect("ping 2 on old leaf");
+    assert_eq!(
+        decode_rvdt_response(&reply_2).0.status,
+        DataStatusCode::Ok as u16
+    );
+    let seen = observed.lock().unwrap();
+    assert_eq!(seen.len(), 2);
+    assert_eq!(seen[1], (leaf_a.svid_id, serial_a));
+
+    server.shutdown();
+}
+
+#[test]
+fn svid_rotation_counter_add_exactly_once() {
+    let dir = TempTestDir::new("counter-exactly-once");
+    let auth = new_authority(TRUST_DOMAIN);
+    let bundle = auth.trust_bundle_store().current();
+    let (server, addr, observed) = spawn_recording_mtls_data_server(&auth);
+
+    let leaf_a = issue_leaf(&auth, TRUST_DOMAIN, &SvidRole::worker(REGION, "worker-a"));
+    let leaf_b = issue_leaf(&auth, TRUST_DOMAIN, &SvidRole::worker(REGION, "worker-b"));
+    let leaf_c = issue_leaf(&auth, TRUST_DOMAIN, &SvidRole::worker(REGION, "worker-c"));
+    let paths = pem_paths(dir.path(), "relay", TRUST_DOMAIN);
+    write_svid_pem_files(&paths, &leaf_a, &bundle).expect("write leaf A");
+    let (relay, reloader) = build_reloading_relay(addr, &paths);
+
+    let sock_path = dir.path().join("worker-data.sock");
+    let daemon = WorkerDataDaemon::new(WorkerDataConfig::default())
+        .expect("WorkerDataDaemon::new")
+        .with_upstream_relay(Arc::clone(&relay) as Arc<dyn UpstreamDataRelay>);
+    let daemon_handle = daemon.start_unix(&sock_path).expect("start_unix");
+    let mut client = WardenDataClient::connect_unix(&sock_path, 7).expect("connect_unix");
+
+    let create_reply = client
+        .upstream_relay(
+            0,
+            &build_create_object_frame(1, ObjectKind::Counter, "rot-hits"),
+        )
+        .expect("create counter");
+    let (hdr, body) = decode_rvdt_response(&create_reply);
+    assert_eq!(hdr.status, DataStatusCode::Ok as u16);
+    let counter_id = BinReader::new(body).read_u64().expect("counter_id");
+
+    let mut acked = 0i64;
+    let mut stream_id = 2u64;
+    for next_leaf in [None, Some(&leaf_b), Some(&leaf_c)] {
+        if let Some(leaf) = next_leaf {
+            write_svid_pem_files(&paths, leaf, &bundle).expect("write rotated leaf");
+            reloader.reload_now().expect("reload rotated leaf");
+            relay.evict_idle_connections();
+        }
+        for _ in 0..5 {
+            let reply = client
+                .upstream_relay(
+                    counter_id,
+                    &build_counter_add_frame(stream_id, counter_id, 1),
+                )
+                .expect("CounterAdd");
+            stream_id += 1;
+            let (hdr, body) = decode_rvdt_response(&reply);
+            assert_eq!(hdr.status, DataStatusCode::Ok as u16);
+            acked += 1;
+            assert_eq!(BinReader::new(body).read_i64().unwrap(), acked);
+        }
+    }
+
+    let get_reply = client
+        .upstream_relay(counter_id, &build_counter_get_frame(stream_id, counter_id))
+        .expect("CounterGet");
+    let (hdr, body) = decode_rvdt_response(&get_reply);
+    assert_eq!(hdr.status, DataStatusCode::Ok as u16);
+    assert_eq!(BinReader::new(body).read_i64().unwrap(), acked);
+    assert_eq!(acked, 15);
+
+    let seen: Vec<SvidId> = observed
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(id, _)| id.clone())
+        .collect();
+    assert_eq!(seen, vec![leaf_a.svid_id, leaf_b.svid_id, leaf_c.svid_id]);
+
+    drop(client);
+    daemon_handle.shutdown();
+    server.shutdown();
+}
+
+#[cfg(unix)]
+#[test]
+fn cli_binary_sighup_hot_rotates_client_svid() {
+    let dir = TempTestDir::new("cli-sighup");
+    let auth = new_authority(TRUST_DOMAIN);
+    let bundle = auth.trust_bundle_store().current();
+    let (server, addr, observed) = spawn_recording_mtls_data_server(&auth);
+
+    let leaf_a = issue_leaf(&auth, TRUST_DOMAIN, &SvidRole::worker(REGION, "worker-a"));
+    let leaf_b = issue_leaf(&auth, TRUST_DOMAIN, &SvidRole::worker(REGION, "worker-b"));
+    let serial_a = leaf_serial(&leaf_a);
+    let serial_b = leaf_serial(&leaf_b);
+    let paths = pem_paths(dir.path(), "relay", TRUST_DOMAIN);
+    write_svid_pem_files(&paths, &leaf_a, &bundle).expect("write leaf A");
+
+    let sock_path = dir.path().join("relay.sock");
+    let stderr_path = dir.path().join("relay-stderr.log");
+    let mut child = ChildGuard::spawn_relay(&sock_path, addr, &paths, 0, stderr_path);
+    let mut client = connect_unix_with_retry(&sock_path, 9, Duration::from_secs(10));
+
+    let reply_a = client
+        .upstream_relay(0, &build_ping_frame(1, 100))
+        .expect("ping A via binary");
+    assert_eq!(
+        decode_rvdt_response(&reply_a).0.status,
+        DataStatusCode::Ok as u16
+    );
+    assert_eq!(
+        observed.lock().unwrap().as_slice(),
+        &[(leaf_a.svid_id.clone(), serial_a)]
+    );
+
+    fs::write(&paths.cert_chain, b"not valid pem\n").expect("corrupt cert PEM");
+    child.send_sighup();
+    let stderr_after_fail = child.wait_for_stderr("SVID reload failed", Duration::from_secs(10));
+    assert!(
+        !stderr_after_fail.contains("BEGIN PRIVATE KEY"),
+        "stderr must not leak private key material"
+    );
+
+    let reply_still_a = client
+        .upstream_relay(0, &build_ping_frame(2, 101))
+        .expect("ping after failed reload");
+    assert_eq!(
+        decode_rvdt_response(&reply_still_a).0.status,
+        DataStatusCode::Ok as u16
+    );
+    assert_eq!(observed.lock().unwrap().len(), 1);
+
+    write_svid_pem_files(&paths, &leaf_b, &bundle).expect("write leaf B");
+    child.send_sighup();
+    child.wait_for_stderr(&leaf_b.svid_id.to_spiffe_uri(), Duration::from_secs(10));
+
+    let reply_b = client
+        .upstream_relay(0, &build_ping_frame(3, 102))
+        .expect("ping B via binary after SIGHUP");
+    assert_eq!(
+        decode_rvdt_response(&reply_b).0.status,
+        DataStatusCode::Ok as u16
+    );
+    {
+        let seen = observed.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        assert_eq!(seen[1], (leaf_b.svid_id.clone(), serial_b));
+    }
+
+    drop(client);
+    let status = child.close_stdin_and_wait(Duration::from_secs(10));
+    assert!(status.success(), "expected clean exit, got {status}");
+    server.shutdown();
+}
+
+#[test]
+fn cli_binary_interval_hot_rotates_client_svid() {
+    let dir = TempTestDir::new("cli-interval");
+    let auth = new_authority(TRUST_DOMAIN);
+    let bundle = auth.trust_bundle_store().current();
+    let (server, addr, observed) = spawn_recording_mtls_data_server(&auth);
+
+    let leaf_a = issue_leaf(&auth, TRUST_DOMAIN, &SvidRole::worker(REGION, "worker-a"));
+    let leaf_b = issue_leaf(&auth, TRUST_DOMAIN, &SvidRole::worker(REGION, "worker-b"));
+    let serial_a = leaf_serial(&leaf_a);
+    let serial_b = leaf_serial(&leaf_b);
+    let paths = pem_paths(dir.path(), "relay", TRUST_DOMAIN);
+    write_svid_pem_files(&paths, &leaf_a, &bundle).expect("write leaf A");
+
+    let sock_path = dir.path().join("relay.sock");
+    let stderr_path = dir.path().join("relay-stderr.log");
+    let mut child = ChildGuard::spawn_relay(&sock_path, addr, &paths, 50, stderr_path);
+    let mut client = connect_unix_with_retry(&sock_path, 11, Duration::from_secs(10));
+
+    let reply_a = client
+        .upstream_relay(0, &build_ping_frame(1, 200))
+        .expect("ping A via binary");
+    assert_eq!(
+        decode_rvdt_response(&reply_a).0.status,
+        DataStatusCode::Ok as u16
+    );
+    assert_eq!(
+        observed.lock().unwrap().as_slice(),
+        &[(leaf_a.svid_id.clone(), serial_a)]
+    );
+
+    thread::sleep(Duration::from_millis(400));
+    let reply_unchanged = client
+        .upstream_relay(0, &build_ping_frame(2, 201))
+        .expect("ping after ticks over unchanged files");
+    assert_eq!(
+        decode_rvdt_response(&reply_unchanged).0.status,
+        DataStatusCode::Ok as u16
+    );
+    assert_eq!(observed.lock().unwrap().len(), 1);
+    assert!(!child.stderr_contents().contains("reloaded SVID"));
+
+    write_svid_pem_files(&paths, &leaf_b, &bundle).expect("write leaf B");
+    child.wait_for_stderr(&leaf_b.svid_id.to_spiffe_uri(), Duration::from_secs(10));
+
+    let reply_b = client
+        .upstream_relay(0, &build_ping_frame(3, 202))
+        .expect("ping B via binary after interval reload");
+    assert_eq!(
+        decode_rvdt_response(&reply_b).0.status,
+        DataStatusCode::Ok as u16
+    );
+    {
+        let seen = observed.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        assert_eq!(seen[1], (leaf_b.svid_id.clone(), serial_b));
+    }
+
+    drop(client);
+    let status = child.close_stdin_and_wait(Duration::from_secs(10));
+    assert!(status.success(), "expected clean exit, got {status}");
+    server.shutdown();
+}
+
+#[cfg(unix)]
+#[test]
+fn cli_binary_sighup_unchanged_reloads_and_long_interval_exits_promptly() {
+    let dir = TempTestDir::new("cli-sighup-unchanged");
+    let auth = new_authority(TRUST_DOMAIN);
+    let bundle = auth.trust_bundle_store().current();
+    let (server, addr, observed) = spawn_recording_mtls_data_server(&auth);
+
+    let leaf_a = issue_leaf(&auth, TRUST_DOMAIN, &SvidRole::worker(REGION, "worker-a"));
+    let serial_a = leaf_serial(&leaf_a);
+    let paths = pem_paths(dir.path(), "relay", TRUST_DOMAIN);
+    write_svid_pem_files(&paths, &leaf_a, &bundle).expect("write leaf A");
+
+    let sock_path = dir.path().join("relay.sock");
+    let stderr_path = dir.path().join("relay-stderr.log");
+    let mut child = ChildGuard::spawn_relay(&sock_path, addr, &paths, 60_000, stderr_path);
+    let mut client = connect_unix_with_retry(&sock_path, 13, Duration::from_secs(10));
+
+    let reply_1 = client
+        .upstream_relay(0, &build_ping_frame(1, 300))
+        .expect("ping 1");
+    assert_eq!(
+        decode_rvdt_response(&reply_1).0.status,
+        DataStatusCode::Ok as u16
+    );
+    assert_eq!(
+        observed.lock().unwrap().as_slice(),
+        &[(leaf_a.svid_id.clone(), serial_a.clone())]
+    );
+
+    // SIGHUP always attempts a reload even when files are unchanged, evicting the idle pool.
+    child.send_sighup();
+    child.wait_for_stderr("reloaded SVID", Duration::from_secs(10));
+
+    let reply_2 = client
+        .upstream_relay(0, &build_ping_frame(2, 301))
+        .expect("ping 2 after unchanged SIGHUP");
+    assert_eq!(
+        decode_rvdt_response(&reply_2).0.status,
+        DataStatusCode::Ok as u16
+    );
+    {
+        let seen = observed.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        assert_eq!(seen[1], (leaf_a.svid_id, serial_a));
+    }
+
+    // RAII reload handle wakes and joins promptly despite the 60s interval.
+    drop(client);
+    let status = child.close_stdin_and_wait(Duration::from_secs(10));
+    assert!(status.success(), "expected clean exit, got {status}");
+    server.shutdown();
 }

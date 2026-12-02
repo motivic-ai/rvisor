@@ -33,8 +33,8 @@ pub use daemon::{
 };
 pub use error::{StatusCode, WorkerDataError};
 pub use mtls::{
-    DEFAULT_DATA_SVID_SHARD, DEFAULT_DATA_TLS_SERVER_NAME, build_data_upstream_client_tls,
-    load_svid_from_pem_files, parse_server_name,
+    DEFAULT_DATA_SVID_SHARD, DEFAULT_DATA_TLS_SERVER_NAME, DEFAULT_SVID_RELOAD_INTERVAL_MS,
+    build_data_upstream_client_tls, parse_server_name,
 };
 pub use proto::{
     BatchSliceIter, DEFAULT_DATA_MAX_MSG_LEN, DEFAULT_DATA_RING_CAPACITY, DEFAULT_DATA_SPIN_ITERS,

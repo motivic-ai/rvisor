@@ -95,6 +95,7 @@ fn put_spinloop_spec(blob_dir: &Path) -> BlobId {
             argv: vec!["spinloop".into()],
             env: vec![],
             tty: false,
+            options: Default::default(),
         })
         .expect("store cold boot spec");
     spec

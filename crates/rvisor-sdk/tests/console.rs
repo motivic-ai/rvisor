@@ -33,7 +33,15 @@ fn serve_once<T: Send + 'static>(
             stream.read_exact(&mut byte).expect("request head");
             head.push(byte[0]);
         }
-        serve(String::from_utf8(head).unwrap(), stream)
+        let head = String::from_utf8(head).unwrap();
+        let body_len = head
+            .lines()
+            .filter_map(|line| line.split_once(':'))
+            .find(|(name, _)| name.eq_ignore_ascii_case("Content-Length"))
+            .map_or(0, |(_, value)| value.trim().parse::<usize>().unwrap());
+        let mut body = vec![0; body_len];
+        stream.read_exact(&mut body).unwrap();
+        serve(head, stream)
     });
     let client = Client::new(ClientConfig::new(url).with_api_key("console-test-key")).unwrap();
     (client, handle)
@@ -403,5 +411,55 @@ fn a_server_that_sends_no_heartbeats_is_never_declared_dead_for_being_quiet() {
     .expect("attach");
     assert_eq!(session.recv().unwrap(), ConsoleEvent::Start { offset: 0 });
     assert!(matches!(session.recv().unwrap(), ConsoleEvent::Exit(_)));
+    server.join().unwrap();
+}
+
+#[test]
+fn create_with_console_reads_the_job_id_and_buffered_first_output() {
+    let (client, server) = serve_once(|head, mut stream| {
+        assert!(
+            head.starts_with("POST /v1/sandboxes?stream_shell=1&offset=3&kill_on_close=1 HTTP/1.1")
+        );
+        let mut resp=b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: rvisor-console/1\r\nX-Rvisor-Job-Id: 3:41\r\n\r\n".to_vec();
+        resp.extend(frame(FRAME_OUTPUT, b"prompt"));
+        stream.write_all(&resp).unwrap();
+    });
+    let (id, session) = client
+        .create_with_console(
+            &rvisor_sdk::CreateSandboxRequest::new(),
+            &AttachOptions {
+                offset: 3,
+                kill_on_close: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(id, JobId::new(3, 41));
+    assert_eq!(
+        session.unwrap().recv().unwrap(),
+        ConsoleEvent::Output(b"prompt")
+    );
+    server.join().unwrap();
+}
+
+#[test]
+fn create_with_console_accepts_the_existing_job_from_a_plain_server() {
+    let (client, server) = serve_once(|_, mut stream| {
+        let json = r#"{"job_id":"3:41","state":"running"}"#;
+        write!(
+            stream,
+            "HTTP/1.1 201 Created\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{json}",
+            json.len()
+        )
+        .unwrap();
+    });
+    let (id, session) = client
+        .create_with_console(
+            &rvisor_sdk::CreateSandboxRequest::new(),
+            &AttachOptions::default(),
+        )
+        .unwrap();
+    assert_eq!(id, JobId::new(3, 41));
+    assert!(session.is_none());
     server.join().unwrap();
 }

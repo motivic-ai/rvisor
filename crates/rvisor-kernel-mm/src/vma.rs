@@ -9,6 +9,7 @@
 //! O(1) neighbor handles for maintaining the persistent intrusive list.
 
 use core::ops::Range;
+use std::sync::Arc;
 
 use rvisor_kernel_arch::AddressSpaceLayout;
 use rvisor_kernel_core::kind::{FileContent, Mapping};
@@ -16,7 +17,9 @@ use rvisor_kernel_core::{GuestRange, Prot};
 use rvisor_kernel_table::Handle;
 
 use crate::error::MmError;
-use crate::types::{MappingFlags, MappingKind, MappingRow, VmaInfo, align_up};
+use crate::types::{
+    MappingFlags, MappingKind, MappingRow, NamedVmaInfo, VmaInfo, VmaOrigin, align_up,
+};
 
 /// Compact VMA index entry mirroring a canonical [`MappingRow`] in `Table<Mapping>`.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -98,7 +101,7 @@ impl VmaEntry {
     }
 
     /// Return a trimmed/split sub-VMA covering `[new_start, new_end)` with `new_handle`,
-    /// automatically advancing `file_offset` by `new_start - self.start` for file-backed VMAs.
+    /// automatically advancing `file_offset` by `new_start - self.start` for file/device/ELF VMAs.
     #[inline]
     pub(crate) const fn trimmed(
         self,
@@ -106,7 +109,9 @@ impl VmaEntry {
         new_end: u64,
         new_handle: Handle<Mapping>,
     ) -> Self {
-        let new_file_offset = if self.file_content.is_valid() {
+        let has_offset = self.file_content.is_valid()
+            || matches!(self.kind, MappingKind::Device | MappingKind::ElfLoad);
+        let new_file_offset = if has_offset {
             self.file_offset + (new_start - self.start)
         } else {
             0
@@ -134,6 +139,15 @@ impl VmaEntry {
                 self.file_content,
                 self.file_offset,
             )
+        } else if self.file_offset != 0 {
+            MappingRow::new_with_offset(
+                self.start,
+                self.len(),
+                self.prot,
+                self.kind,
+                self.flags,
+                self.file_offset,
+            )
         } else {
             MappingRow::new(self.start, self.len(), self.prot, self.kind, self.flags)
         }
@@ -157,12 +171,14 @@ impl VmaEntry {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct VmaIndex {
     entries: Vec<VmaEntry>,
+    origins: Vec<Option<Arc<VmaOrigin>>>,
 }
 
 impl VmaIndex {
     pub(crate) fn new() -> Self {
         Self {
             entries: Vec::new(),
+            origins: Vec::new(),
         }
     }
 
@@ -172,8 +188,19 @@ impl VmaIndex {
     }
 
     #[inline]
-    pub(crate) fn entries_mut(&mut self) -> &mut Vec<VmaEntry> {
-        &mut self.entries
+    pub(crate) fn origin_at(&self, idx: usize) -> Option<&Arc<VmaOrigin>> {
+        self.origins[idx].as_ref()
+    }
+
+    #[inline]
+    pub(crate) fn entries_with_origins(
+        &self,
+    ) -> impl Iterator<Item = (VmaEntry, Option<&Arc<VmaOrigin>>)> {
+        debug_assert_eq!(self.entries.len(), self.origins.len());
+        self.entries
+            .iter()
+            .copied()
+            .zip(self.origins.iter().map(Option::as_ref))
     }
 
     /// O(log N) lookup of the VMA containing `addr`.
@@ -245,11 +272,93 @@ impl VmaIndex {
     }
 
     /// Insert a non-overlapping VMA entry at sorted position `pos`.
-    pub(crate) fn insert_at(&mut self, pos: usize, entry: VmaEntry) {
+    pub(crate) fn insert_at(
+        &mut self,
+        pos: usize,
+        entry: VmaEntry,
+        origin: Option<Arc<VmaOrigin>>,
+    ) {
         debug_assert!(entry.start < entry.end);
         debug_assert!(pos == 0 || self.entries[pos - 1].end <= entry.start);
         debug_assert!(pos == self.entries.len() || entry.end <= self.entries[pos].start);
+        debug_assert_eq!(self.entries.len(), self.origins.len());
         self.entries.insert(pos, entry);
+        self.origins.insert(pos, origin);
+    }
+
+    /// Remove a single entry at `pos`.
+    pub(crate) fn remove_at(&mut self, pos: usize) {
+        debug_assert_eq!(self.entries.len(), self.origins.len());
+        self.entries.remove(pos);
+        self.origins.remove(pos);
+    }
+
+    /// Replace entry at `pos` with a left/right split sharing the original's origin.
+    pub(crate) fn replace_with_split(&mut self, pos: usize, left: VmaEntry, right: VmaEntry) {
+        debug_assert_eq!(self.entries.len(), self.origins.len());
+        let shared_origin = self.origins[pos].clone();
+        self.entries[pos] = left;
+        self.entries.insert(pos + 1, right);
+        self.origins.insert(pos + 1, shared_origin);
+    }
+
+    /// Replace `range` of entries with `(entry, origin)` pairs.
+    pub(crate) fn splice_range(
+        &mut self,
+        range: Range<usize>,
+        replacement: Vec<(VmaEntry, Option<Arc<VmaOrigin>>)>,
+    ) {
+        debug_assert_eq!(self.entries.len(), self.origins.len());
+        let mut new_entries = Vec::with_capacity(replacement.len());
+        let mut new_origins = Vec::with_capacity(replacement.len());
+        for (e, o) in replacement {
+            new_entries.push(e);
+            new_origins.push(o);
+        }
+        self.entries.splice(range.clone(), new_entries);
+        self.origins.splice(range, new_origins);
+    }
+
+    /// Extend the end address of the entry at `pos` (used for `brk`).
+    pub(crate) fn set_end(&mut self, pos: usize, new_end: u64) -> (Handle<Mapping>, MappingRow) {
+        let e = &mut self.entries[pos];
+        e.end = new_end;
+        (e.handle, e.to_row())
+    }
+
+    /// Update `prot` on every entry strictly within `[start, end)`.
+    pub(crate) fn set_prot_in_range(
+        &mut self,
+        start: u64,
+        end: u64,
+        new_prot: Prot,
+    ) -> Vec<VmaEntry> {
+        let r = self.overlapping_range(start, end);
+        let mut out = Vec::with_capacity(r.len());
+        for entry in &mut self.entries[r] {
+            debug_assert!(entry.start >= start && entry.end <= end);
+            entry.prot = new_prot;
+            out.push(*entry);
+        }
+        out
+    }
+
+    /// Attach `origin` to the VMA matching exact `[start, end)` (snapshot restore).
+    pub(crate) fn set_origin_exact(
+        &mut self,
+        start: u64,
+        end: u64,
+        origin: Arc<VmaOrigin>,
+    ) -> bool {
+        let pos = self.entries.partition_point(|e| e.start < start);
+        if let Some(e) = self.entries.get(pos)
+            && e.start == start
+            && e.end == end
+        {
+            self.origins[pos] = Some(origin);
+            return true;
+        }
+        false
     }
 
     /// Find the highest free gap of at least `len` bytes inside `[floor, ceiling)`.
@@ -288,8 +397,22 @@ impl VmaIndex {
         self.entries.iter().map(|e| e.to_info()).collect()
     }
 
+    /// Snapshot all VMAs together with their optional origins in ascending virtual-address order.
+    pub(crate) fn to_named_infos(&self) -> Vec<NamedVmaInfo> {
+        debug_assert_eq!(self.entries.len(), self.origins.len());
+        self.entries
+            .iter()
+            .zip(self.origins.iter())
+            .map(|(e, o)| NamedVmaInfo {
+                vma: e.to_info(),
+                origin: o.clone(),
+            })
+            .collect()
+    }
+
     /// Drain all entries (used during address-space teardown).
     pub(crate) fn drain_all(&mut self) -> Vec<VmaEntry> {
+        self.origins.clear();
         core::mem::take(&mut self.entries)
     }
 }
@@ -351,7 +474,7 @@ mod tests {
         let e3 = make_entry(0x11_0000, 0x4000, 3);
         for e in [e3, e1, e2] {
             let p = idx.insert_pos(e.start);
-            idx.insert_at(p, e);
+            idx.insert_at(p, e, None);
         }
 
         assert_eq!(idx.lookup(0x10_0000), Some(e1));

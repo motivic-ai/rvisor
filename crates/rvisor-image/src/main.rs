@@ -361,6 +361,7 @@ fn run(args: &Args) -> Result<(), String> {
         argv: args.argv.clone(),
         env: args.env.clone(),
         tty: false,
+        options: Default::default(),
     };
     let (spec_id, _) = store.put_cold_boot_spec(&spec).map_err(err)?;
     writeln!(

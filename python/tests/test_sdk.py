@@ -8,6 +8,7 @@ Shared-machine isolation:
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+import dataclasses
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
@@ -43,13 +44,11 @@ class _MockControlPlane:
         strict_g1: bool = False,
         api_key: str | None = None,
         plaintext_mode: bool = False,
-        legacy_sandbox_id: bool = False,
         close_after_first: bool = False,
     ) -> None:
         self.strict_g1 = strict_g1
         self.api_key = api_key
         self.plaintext_mode = plaintext_mode
-        self.legacy_sandbox_id = legacy_sandbox_id
         self.close_after_first = close_after_first
 
         self._lock = threading.Lock()
@@ -193,12 +192,6 @@ class _MockControlPlane:
                     )
                 return parent.close_after_first and count == 1
 
-            def _sandbox_wire(self, sb: dict[str, Any]) -> dict[str, Any]:
-                out = dict(sb)
-                if parent.legacy_sandbox_id:
-                    out["sandbox_id"] = out.pop("job_id")
-                return out
-
             def do_GET(self) -> None:
                 path = self.path.split("?", 1)[0]
                 force_close = self._record("GET", self.path, b"")
@@ -215,7 +208,7 @@ class _MockControlPlane:
 
                 if path == "/v1/sandboxes":
                     with parent._lock:
-                        items = [self._sandbox_wire(s) for s in parent.sandboxes.values()]
+                        items = [dict(s) for s in parent.sandboxes.values()]
                     self._send_json(200, {"sandboxes": items}, force_close=force_close)
                     return
 
@@ -236,10 +229,7 @@ class _MockControlPlane:
                         "capacity": 64,
                         "lease_term": 1,
                     }
-                    if parent.legacy_sandbox_id:
-                        worker["active_sandboxes"] = active
-                    else:
-                        worker["active_jobs"] = active
+                    worker["active_jobs"] = active
                     self._send_json(200, {"workers": [worker]}, force_close=force_close)
                     return
 
@@ -254,7 +244,7 @@ class _MockControlPlane:
                             counts[st] += 1
                         else:
                             counts["exited"] += 1
-                        item = self._sandbox_wire(s)
+                        item = dict(s)
                         item["tenant_id"] = 1
                         items.append(item)
                     self._send_json(
@@ -299,7 +289,7 @@ class _MockControlPlane:
                             force_close=force_close,
                         )
                         return
-                    item = self._sandbox_wire(sb)
+                    item = dict(sb)
                     item["surface"] = "frontend_readonly_v1"
                     item["tenant_id"] = 1
                     item["cpu_millis"] = cpu_m
@@ -321,7 +311,7 @@ class _MockControlPlane:
                         "cpu_millis_available": 4000,
                         "memory_mib_total": 4096,
                         "memory_mib_available": 4096,
-                        "active_sandboxes": active,
+                        "active_jobs": active,
                         "capacity": 64,
                         "lease_term": 1,
                     }
@@ -676,7 +666,7 @@ class _MockControlPlane:
                             lines.append(f"exit_count={sb['exit']['exit_count']}")
                         self._send_text(200, "\n".join(lines) + "\n", force_close=force_close)
                     else:
-                        self._send_json(200, self._sandbox_wire(sb), force_close=force_close)
+                        self._send_json(200, dict(sb), force_close=force_close)
                     return
 
                 self._send_json(404, {"error": "not_found", "message": "unknown path"})
@@ -709,7 +699,7 @@ class _MockControlPlane:
                     with parent._lock:
                         if req_id and req_id in parent.idempotency:
                             existing = parent.sandboxes[parent.idempotency[req_id]]
-                            self._send_json(200, self._sandbox_wire(existing), force_close=force_close)
+                            self._send_json(200, dict(existing), force_close=force_close)
                             return
 
                         if mode == "clone" and not payload.get("manifest_digest"):
@@ -724,7 +714,7 @@ class _MockControlPlane:
                             return
 
                         if mode == "resume":
-                            jid = payload.get("job_id") or payload.get("sandbox_id")
+                            jid = payload.get("job_id")
                             sb = parent.sandboxes.get(jid)
                             if sb is None:
                                 self._send_json(404, {"error": "not_found", "message": "missing resume target"})
@@ -734,7 +724,7 @@ class _MockControlPlane:
                             sb.pop("exit", None)
                             if req_id:
                                 parent.idempotency[req_id] = jid
-                            self._send_json(201, self._sandbox_wire(sb), force_close=force_close)
+                            self._send_json(201, dict(sb), force_close=force_close)
                             return
 
                         seq = parent._next_seq
@@ -769,7 +759,7 @@ class _MockControlPlane:
                     if parent.plaintext_mode:
                         self._send_text(201, f"job_id={jid}\nstate=running\nworker_id=1\n", force_close=force_close)
                     else:
-                        self._send_json(201, self._sandbox_wire(sb), force_close=force_close)
+                        self._send_json(201, dict(sb), force_close=force_close)
                     return
 
                 if path.startswith("/v1/sandboxes/"):
@@ -798,8 +788,7 @@ class _MockControlPlane:
                                     "exit_count": 1,
                                 }
                                 status = "delivered"
-                        id_key = "sandbox_id" if parent.legacy_sandbox_id else "job_id"
-                        self._send_json(200, {id_key: jid, "status": status}, force_close=force_close)
+                        self._send_json(200, {"job_id": jid, "status": status}, force_close=force_close)
                         return
 
                     if parent.strict_g1 and action in ("exec", "snapshot", "fork"):
@@ -863,7 +852,7 @@ class _MockControlPlane:
                             if payload.get("tier"):
                                 child["tier"] = payload["tier"]
                             parent.sandboxes[new_id] = child
-                        self._send_json(201, self._sandbox_wire(child))
+                        self._send_json(201, dict(child))
                         return
 
                 if path == "/v1/tenants":
@@ -1364,23 +1353,18 @@ class TestTypesAndConfig(unittest.TestCase):
                     resolve_api_key(None, {"RVISOR_API_KEY_FILE": path})
 
     def test_types_aliases_and_kv_parser(self) -> None:
-        sb = SandboxInfo.from_dict({"sandbox_id": "2:99", "state": "running", "tier": "spot"})
+        sb = SandboxInfo.from_dict({"job_id": "2:99", "state": "running", "tier": "spot"})
         self.assertEqual(sb.id, "2:99")
         self.assertEqual(sb.job_id, "2:99")
-        self.assertEqual(sb.sandbox_id, "2:99")
         self.assertEqual(sb.tier, JobTier.SPOT)
 
         w1 = WorkerInfo.from_dict({"worker_id": 1, "state": "ready", "active_jobs": 4})
         self.assertEqual(w1.active_jobs, 4)
-        self.assertEqual(w1.active_sandboxes, 4)
         self.assertIsNone(w1.region_id)
         self.assertIsNone(w1.az_id)
         self.assertIsNone(w1.vpc_id)
         self.assertIsNone(w1.cpus)
         self.assertIsNone(w1.mem_mb)
-
-        w2 = WorkerInfo.from_dict({"worker_id": 2, "state": "ready", "active_sandboxes": 3})
-        self.assertEqual(w2.active_jobs, 3)
 
         w3 = WorkerInfo.from_dict(
             {
@@ -1414,7 +1398,7 @@ class TestTypesAndConfig(unittest.TestCase):
 
         kv = parse_kv_lines("job_id=0:7\nstate=exited\nexit_code=0\nexit_count=1\n")
         self.assertEqual(kv["job_id"], "0:7")
-        sb_kv = SandboxInfo.from_kv_text("sandbox_id=0:8\nstate=exited\nexit_code=0\nexit_count=1\n")
+        sb_kv = SandboxInfo.from_kv_text("job_id=0:8\nstate=exited\nexit_code=0\nexit_count=1\n")
         self.assertEqual(sb_kv.job_id, "0:8")
         self.assertIsNotNone(sb_kv.exit)
         assert sb_kv.exit is not None
@@ -1566,6 +1550,43 @@ class TestSdkModalSurfaceAndTransport(unittest.TestCase):
         finally:
             srv.close()
 
+    def test_pause_and_both_resume_forms(self) -> None:
+        srv = _MockControlPlane()
+        try:
+            # No default client points at this server. The bound form must use its handle.
+            with rvisor.Client(srv.url) as client:
+                with rvisor.Sandbox(client=client) as sb:
+                    job_id = sb.id
+                    snap = sb.pause()
+                    self.assertEqual(sb.state, "stopped")
+                    self.assertEqual(sb.last_snapshot, snap.manifest_digest)
+                self.assertEqual(client.get_sandbox(job_id).state, "stopped")
+                self.assertIs(sb.resume(manifest_digest=snap, wait_ready=True), sb)
+                self.assertEqual((sb.id, sb.state), (job_id, "running"))
+                sb.pause()
+                # The bound form resumes with its own client and app, and from the last snapshot when none is named.
+                with rvisor.Client(srv.url) as other:
+                    with self.assertRaises(ValueError):
+                        sb.resume(client=other)
+                with self.assertRaises(ValueError):
+                    sb.resume(app=rvisor.App("another"))
+                self.assertEqual(sb.state, "stopped")
+                self.assertIs(sb.resume(), sb)
+                self.assertEqual((sb.id, sb.state), (job_id, "running"))
+                sb.pause()
+                with rvisor.Sandbox.resume(job_id=job_id, client=client) as by_id:
+                    self.assertIsNot(by_id, sb)
+                    self.assertEqual((by_id.id, by_id.state), (job_id, "running"))
+
+                # A state reported in another case still counts as paused when the handle leaves a context.
+                sb._info = dataclasses.replace(by_id.info, state="Stopped")
+                before = len(srv.requests)
+                with sb:
+                    pass
+                self.assertEqual(len(srv.requests), before)
+        finally:
+            srv.close()
+
     def test_batch_tier_within_ms_and_deadline(self) -> None:
         srv = _MockControlPlane()
         try:
@@ -1645,8 +1666,8 @@ class TestSdkModalSurfaceAndTransport(unittest.TestCase):
         finally:
             srv.close()
 
-    def test_strict_g1_501_and_legacy_plaintext_compatibility(self) -> None:
-        srv_strict = _MockControlPlane(strict_g1=True, legacy_sandbox_id=True)
+    def test_strict_g1_501_and_plaintext_responses(self) -> None:
+        srv_strict = _MockControlPlane(strict_g1=True)
         try:
             os.environ["RVISOR_API_URL"] = srv_strict.url
             rvisor.reset_default_client()
@@ -2228,9 +2249,11 @@ class TestSdkModalSurfaceAndTransport(unittest.TestCase):
                 fh.write("#!/bin/sh\necho 'simulated bench boom' >&2\nexit 7\n")
             os.chmod(fail_bench, 0o755)
 
+            true_bin = mod.shutil.which("true")
+            self.assertIsNotNone(true_bin)
             with (
                 mock.patch.object(mod, "_find_workspace_binary", side_effect=lambda name, **_: fail_bench if name == "rvisor-bench" else None),
-                mock.patch.object(mod.shutil, "which", side_effect=lambda name: None if name == "runsc" else "/bin/true"),
+                mock.patch.object(mod.shutil, "which", side_effect=lambda name: true_bin if name == "true" else None),
             ):
                 res_fail = mod._collect_runtime_comparison(
                     enabled=True, startup_iters=2, syscall_iters=100, pagefault_pages=8

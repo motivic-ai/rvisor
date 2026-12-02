@@ -8,8 +8,9 @@ use std::sync::{Arc, Mutex, RwLock, Weak};
 
 use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_abi::signal::SigSet;
-use rvisor_kernel_core::kind::{FileContent, FileDescription, FsContext, Mount, Task};
+use rvisor_kernel_core::kind::{Dentry, FileContent, FileDescription, FsContext, Mount, Task};
 use rvisor_kernel_core::{HostError, host};
+use rvisor_kernel_mm::VmaOrigin;
 use rvisor_kernel_table::{Handle, PrivateOwner, QuiescenceDomain, RegisteredThread, TableSet};
 use rvisor_kernel_task::{Deadline, SignalFdNotifier, TaskTables, WaitTable};
 
@@ -21,7 +22,9 @@ use crate::abi::{
 };
 use crate::attr::AttrFileStore;
 use crate::cgroupfs::{CgroupConfig, CgroupFs};
-use crate::devfs::{CHAR_DEV_PTMX, CHAR_DEV_TTY, CharDevFileOps, DevFs, char_dev_for_rdev};
+use crate::devfs::{
+    CHAR_DEV_PTMX, CHAR_DEV_TTY, CHAR_DEV_ZERO, CharDevFileOps, DevFs, char_dev_for_rdev,
+};
 use crate::epoll::{
     EPOLL_CLOEXEC, EpollEvent, EpollRegistry, EpollWaitOutcome, PollFd, PollOutcome, SelectReady,
     poll_fds, select_fds,
@@ -33,7 +36,8 @@ use crate::extentfs::{
 use crate::fd_table::FdTable;
 use crate::file::{FileDescMeta, FileDescSpec, FileDescriptionTable, FileReleaseHook, PinnedFile};
 use crate::fs::{
-    BackingSetattr, CreateInodeSpec, Filesystem, FsBudget, MagicLink, TableMemoryTracker,
+    BackingSetattr, CreateInodeSpec, DENTRY_FLAG_DEAD, DENTRY_FLAG_UNLINKED, Filesystem, FsBudget,
+    MagicLink, TableMemoryTracker,
 };
 use crate::fs_context::FsContextTable;
 use crate::lock::FileLocks;
@@ -89,6 +93,11 @@ enum OpenTarget {
     Reopened(PinnedFile),
 }
 
+/// `lookup_parent` reports the root itself as `EBUSY`; creating that name is `EEXIST`.
+fn root_exists(e: Errno) -> Errno {
+    if e == Errno::EBUSY { Errno::EEXIST } else { e }
+}
+
 impl Vfs {
     /// Construct a new [`Vfs`] sharing `quiescence`, with a dedicated [`TaskTables`]
     /// and all built-in [`FileOps`] registered (`REGULAR`, `EXTENT_FILE`, `DIRECTORY`,
@@ -101,7 +110,7 @@ impl Vfs {
     /// Construct a new [`Vfs`] sharing an existing sandbox [`TaskTables`] (so wait queues,
     /// `TaskWaiterTable`, `DeferredPool`, and `sandbox_epoch` are shared with task/syscall layers).
     pub fn with_tasks(tasks: Arc<TaskTables>) -> Result<Arc<Self>, HostError> {
-        Self::with_mem_store(tasks, MemFileStore::new())
+        Self::with_file_stores(tasks, MemFileStore::new(), ExtentFileStore::new())
     }
 
     /// [`Self::with_tasks`] with `MemFs` / `TmpFs` file bytes in `content` (the sandbox's
@@ -110,12 +119,19 @@ impl Vfs {
         tasks: Arc<TaskTables>,
         content: Arc<dyn FileContentHost>,
     ) -> Result<Arc<Self>, HostError> {
-        Self::with_mem_store(tasks, MemFileStore::with_content_host(content))
+        Self::with_file_stores(
+            tasks,
+            MemFileStore::with_content_host(content),
+            ExtentFileStore::new(),
+        )
     }
 
-    fn with_mem_store(
+    /// Construct the task-bound VFS using the same extent store as a prepared
+    /// image root. Its file descriptions and restored VMAs share a page cache.
+    pub fn with_file_stores(
         tasks: Arc<TaskTables>,
         mem_store: Arc<MemFileStore>,
+        extent_store: Arc<ExtentFileStore>,
     ) -> Result<Arc<Self>, HostError> {
         let quiescence = Arc::clone(tasks.quiescence());
         let core_tables = TableSet::new(Arc::clone(&quiescence));
@@ -123,7 +139,6 @@ impl Vfs {
         let files = FileDescriptionTable::new(&core_tables)?;
         let fs_contexts = FsContextTable::new(&core_tables)?;
         let ops = FileOpsRegistry::new();
-        let extent_store = ExtentFileStore::new();
         let attr_store = AttrFileStore::new();
         let epoll = EpollRegistry::new(Arc::clone(&tasks));
         let pipes = PipeStore::new(Arc::clone(&tasks), Arc::clone(&epoll));
@@ -824,7 +839,7 @@ impl Vfs {
         );
         self.mounts.unpin_path(thread, root);
         self.mounts.unpin_path(thread, cwd);
-        let rp = rp?;
+        let rp = rp.map_err(root_exists)?;
 
         let res = (|| {
             let fs = self
@@ -989,7 +1004,7 @@ impl Vfs {
         );
         self.mounts.unpin_path(thread, root);
         self.mounts.unpin_path(thread, cwd);
-        let rp = rp?;
+        let rp = rp.map_err(root_exists)?;
 
         let res = (|| {
             let fs = self
@@ -1066,7 +1081,7 @@ impl Vfs {
         );
         self.mounts.unpin_path(thread, root);
         self.mounts.unpin_path(thread, cwd);
-        let rp = rp?;
+        let rp = rp.map_err(root_exists)?;
 
         let res = (|| {
             if rp.trailing_slash {
@@ -1168,7 +1183,7 @@ impl Vfs {
             Ok(r) => r,
             Err(e) => {
                 self.unpin_path(thread, target);
-                return Err(e);
+                return Err(root_exists(e));
             }
         };
 
@@ -1274,7 +1289,11 @@ impl Vfs {
             Ok(r) => r,
             Err(e) => {
                 self.unpin_path(thread, old_rp.parent);
-                return Err(e);
+                return Err(if flags & crate::abi::RENAME_NOREPLACE != 0 {
+                    root_exists(e)
+                } else {
+                    e
+                });
             }
         };
 
@@ -1996,7 +2015,7 @@ impl Vfs {
                 Some(&self.walk_stats),
             ) {
                 Ok(r) => r,
-                Err(e) => break Err(e),
+                Err(e) => break Err(root_exists(e)),
             };
 
             if rp.trailing_slash {
@@ -2396,10 +2415,19 @@ impl Vfs {
                 )?;
             }
             let now = host().realtime_nanos();
-            fs.update_inode_meta(target.inode, |m| {
+            let updated_pts = fs.update_inode_meta(target.inode, |m| {
                 m.mode = (m.mode & S_IFMT) | (mode_perms & S_ALLPERMS);
                 m.ctime_ns = now;
+                (m.file_kind == FileKind::PTY_SLAVE.raw()).then_some((
+                    m.backend_id,
+                    m.mode & S_ALLPERMS,
+                    m.uid,
+                    m.gid,
+                ))
             })?;
+            if let Some((pty_id, mode, uid, gid)) = updated_pts {
+                self.ptys.set_pts_metadata(pty_id, mode, uid, gid);
+            }
             fs.notify_metadata_changed(thread, Some(target.dentry), target.inode);
             Ok(())
         })();
@@ -2436,10 +2464,19 @@ impl Vfs {
                 )?;
             }
             let now = host().realtime_nanos();
-            fs.update_inode_meta(meta.inode, |m| {
+            let updated_pts = fs.update_inode_meta(meta.inode, |m| {
                 m.mode = (m.mode & S_IFMT) | (mode_perms & S_ALLPERMS);
                 m.ctime_ns = now;
+                (m.file_kind == FileKind::PTY_SLAVE.raw()).then_some((
+                    m.backend_id,
+                    m.mode & S_ALLPERMS,
+                    m.uid,
+                    m.gid,
+                ))
             })?;
+            if let Some((pty_id, mode, uid, gid)) = updated_pts {
+                self.ptys.set_pts_metadata(pty_id, mode, uid, gid);
+            }
             fs.notify_metadata_changed(
                 thread,
                 meta.dentry.is_valid().then_some(meta.dentry),
@@ -2483,7 +2520,7 @@ impl Vfs {
                 )?;
             }
             let now = host().realtime_nanos();
-            fs.update_inode_meta(target.inode, |m| {
+            let updated_pts = fs.update_inode_meta(target.inode, |m| {
                 if let Some(u) = uid {
                     m.uid = u;
                 }
@@ -2494,7 +2531,16 @@ impl Vfs {
                     m.mode = clear_suid_sgid_bits(m.mode);
                     m.ctime_ns = now;
                 }
+                (m.file_kind == FileKind::PTY_SLAVE.raw()).then_some((
+                    m.backend_id,
+                    m.mode & S_ALLPERMS,
+                    m.uid,
+                    m.gid,
+                ))
             })?;
+            if let Some((pty_id, mode, uid, gid)) = updated_pts {
+                self.ptys.set_pts_metadata(pty_id, mode, uid, gid);
+            }
             fs.notify_metadata_changed(thread, Some(target.dentry), target.inode);
             Ok(())
         })();
@@ -2531,7 +2577,7 @@ impl Vfs {
                 )?;
             }
             let now = host().realtime_nanos();
-            fs.update_inode_meta(meta.inode, |m| {
+            let updated_pts = fs.update_inode_meta(meta.inode, |m| {
                 if let Some(u) = uid {
                     m.uid = u;
                 }
@@ -2542,7 +2588,16 @@ impl Vfs {
                     m.mode = clear_suid_sgid_bits(m.mode);
                     m.ctime_ns = now;
                 }
+                (m.file_kind == FileKind::PTY_SLAVE.raw()).then_some((
+                    m.backend_id,
+                    m.mode & S_ALLPERMS,
+                    m.uid,
+                    m.gid,
+                ))
             })?;
+            if let Some((pty_id, mode, uid, gid)) = updated_pts {
+                self.ptys.set_pts_metadata(pty_id, mode, uid, gid);
+            }
             fs.notify_metadata_changed(
                 thread,
                 meta.dentry.is_valid().then_some(meta.dentry),
@@ -2655,6 +2710,204 @@ impl Vfs {
             }
             Ok(fc)
         })
+    }
+
+    /// Build [`VmaOrigin`] metadata for an open descriptor being mapped via `mmap(2)`
+    /// or `execve(2)`.
+    pub fn vma_origin_for_fd(
+        &self,
+        thread: &RegisteredThread,
+        fd_table: &FdTable,
+        fd: u32,
+        shared: bool,
+        override_path: Option<&str>,
+    ) -> Result<Option<VmaOrigin>, Errno> {
+        self.with_file_ops(thread, fd_table, fd, |ops, ctx| {
+            if ctx.flags.contains(OpenFlags::PATH) {
+                return Err(Errno::EBADF);
+            }
+            let st = ops.stat(ctx).ok().or_else(|| {
+                let fs = ctx.fs?;
+                ctx.inode
+                    .is_valid()
+                    .then(|| fs.stat_inode(ctx.inode).ok())?
+            });
+            let (dev, ino) = st.map_or((0, 0), |s| (s.dev, s.ino));
+
+            if ctx.kind == FileKind::MEMFD {
+                let path = override_path
+                    .map(str::to_string)
+                    .or_else(|| {
+                        (ctx.mount.is_valid() && ctx.dentry.is_valid())
+                            .then(|| {
+                                self.mounts
+                                    .resolve_dentry_path(thread, ctx.mount, ctx.dentry)
+                            })
+                            .flatten()
+                    })
+                    .unwrap_or_else(|| format!("/memfd:anon-{}", ctx.backend_id));
+                return Ok(Some(VmaOrigin::new(
+                    path,
+                    dev,
+                    ino,
+                    Handle::INVALID,
+                    Handle::INVALID,
+                    true,
+                )));
+            }
+
+            if ctx.kind == FileKind::CHAR_DEV && ctx.backend_id == CHAR_DEV_ZERO {
+                let path = override_path
+                    .map(str::to_string)
+                    .or_else(|| {
+                        (ctx.mount.is_valid() && ctx.dentry.is_valid())
+                            .then(|| {
+                                self.mounts
+                                    .resolve_dentry_path(thread, ctx.mount, ctx.dentry)
+                            })
+                            .flatten()
+                    })
+                    .unwrap_or_else(|| "/dev/zero".to_string());
+                if shared {
+                    return Ok(Some(VmaOrigin::new(
+                        path,
+                        dev,
+                        ino,
+                        Handle::INVALID,
+                        Handle::INVALID,
+                        true,
+                    )));
+                }
+                let deleted = ctx.fs.is_some_and(|fs| {
+                    let pin = thread.pin();
+                    fs.dentry_pin_word(&pin, ctx.dentry)
+                        .is_none_or(|w| (w & (DENTRY_FLAG_UNLINKED | DENTRY_FLAG_DEAD)) != 0)
+                });
+                return Ok(Some(VmaOrigin::new(
+                    path, dev, ino, ctx.mount, ctx.dentry, deleted,
+                )));
+            }
+
+            let path = override_path.map(str::to_string).or_else(|| {
+                (ctx.mount.is_valid() && ctx.dentry.is_valid())
+                    .then(|| {
+                        self.mounts
+                            .resolve_dentry_path(thread, ctx.mount, ctx.dentry)
+                    })
+                    .flatten()
+            });
+            let Some(path) = path else {
+                return Ok(None);
+            };
+            let has_dentry = ctx.mount.is_valid() && ctx.dentry.is_valid();
+            let deleted = has_dentry
+                && ctx.fs.is_some_and(|fs| {
+                    let pin = thread.pin();
+                    fs.dentry_pin_word(&pin, ctx.dentry)
+                        .is_none_or(|w| (w & (DENTRY_FLAG_UNLINKED | DENTRY_FLAG_DEAD)) != 0)
+                });
+            Ok(Some(VmaOrigin::new(
+                path,
+                dev,
+                ino,
+                if has_dentry {
+                    ctx.mount
+                } else {
+                    Handle::INVALID
+                },
+                if has_dentry {
+                    ctx.dentry
+                } else {
+                    Handle::INVALID
+                },
+                deleted,
+            )))
+        })
+    }
+
+    /// Build [`VmaOrigin`] metadata by resolving `path` through `fs_ctx` (used for
+    /// cold-booted in-memory ELF images mirrored into the rootfs).
+    pub fn vma_origin_for_path(
+        &self,
+        thread: &RegisteredThread,
+        fs_ctx: Handle<FsContext>,
+        path: &[u8],
+    ) -> Option<VmaOrigin> {
+        let pinned = self
+            .lookup_path(thread, fs_ctx, path, LookupFlags::FOLLOW_LAST_SYMLINK)
+            .ok()?;
+        let res = (|| {
+            let fs = self.mounts.get_fs_for_thread(thread, pinned.mount)?;
+            let st = fs.stat_inode(pinned.inode).ok()?;
+            let resolved = self
+                .mounts
+                .resolve_dentry_path(thread, pinned.mount, pinned.dentry)?;
+            let deleted = {
+                let pin = thread.pin();
+                fs.dentry_pin_word(&pin, pinned.dentry)
+                    .is_none_or(|w| (w & (DENTRY_FLAG_UNLINKED | DENTRY_FLAG_DEAD)) != 0)
+            };
+            Some(VmaOrigin::new(
+                resolved,
+                st.dev,
+                st.ino,
+                pinned.mount,
+                pinned.dentry,
+                deleted,
+            ))
+        })();
+        self.unpin_path(thread, pinned);
+        res
+    }
+
+    /// Return `true` if `dentry` on `mount` has been unlinked since it was recorded.
+    pub fn is_dentry_unlinked(
+        &self,
+        thread: &RegisteredThread,
+        mount: Handle<Mount>,
+        dentry: Handle<Dentry>,
+        path: &str,
+        dev: u64,
+        ino: u64,
+    ) -> bool {
+        if !mount.is_valid() || !dentry.is_valid() {
+            return false;
+        }
+        let Some(fs) = self.mounts.get_fs_for_thread(thread, mount) else {
+            return true;
+        };
+        {
+            let pin = thread.pin();
+            if let Some(word) = fs.dentry_pin_word(&pin, dentry) {
+                return (word & (DENTRY_FLAG_UNLINKED | DENTRY_FLAG_DEAD)) != 0;
+            }
+        }
+        // Dentry slot was freed (either unlinked + closed, or evicted from a read-through
+        // cache): re-check `path` from root without following the final symlink.
+        let root_mount = self.mounts.root_mount();
+        if !root_mount.is_valid() {
+            return true;
+        }
+        let Some(root_fs) = self.mounts.get_fs_for_thread(thread, root_mount) else {
+            return true;
+        };
+        let root = PathHandle {
+            mount: root_mount,
+            dentry: root_fs.root_dentry(),
+            inode: root_fs.root_inode(),
+        };
+        let Ok(pinned) =
+            self.lookup_path_from(thread, root, root, path.as_bytes(), LookupFlags::EMPTY)
+        else {
+            return true;
+        };
+        let same = self
+            .mounts
+            .get_fs_for_thread(thread, pinned.mount)
+            .and_then(|f| f.stat_inode(pinned.inode).ok())
+            .is_some_and(|st| st.dev == dev && st.ino == ino);
+        self.unpin_path(thread, pinned);
+        !same
     }
 
     // -----------------------------------------------------------------------
@@ -3034,6 +3287,79 @@ impl Vfs {
                 self.unpin_file(thread, PinnedFile(file_h));
                 Err(e)
             }
+        }
+    }
+
+    /// Re-attach a master descriptor to an already-restored live PTY (used by
+    /// the warden to rebuild `TtyConsole` over a restored console PTY without
+    /// allocating a new PTY).
+    pub fn open_restored_pty_master(
+        &self,
+        thread: &RegisteredThread,
+        fd_table: &FdTable,
+        pty_id: u64,
+        flags: OpenFlags,
+    ) -> Result<u32, Errno> {
+        let (pty_idx, master_open) = self.ptys.pty_console_state(pty_id).ok_or(Errno::ENOENT)?;
+        if !master_open {
+            return Err(Errno::EIO);
+        }
+        let cloexec = flags.contains(OpenFlags::CLOEXEC);
+        let status_flags = OpenFlags::from_bits(flags.status_bits() & !OpenFlags::PATH.bits());
+        let pinned_ptmx = self.try_pin_ptmx(thread);
+        let (mount, dentry, inode) = match pinned_ptmx {
+            Some(ref p) => (p.mount, p.dentry, p.inode),
+            None => (Handle::INVALID, Handle::INVALID, Handle::INVALID),
+        };
+        let spec = FileDescSpec {
+            kind: FileKind::PTY_MASTER,
+            flags: status_flags,
+            mount,
+            dentry,
+            inode,
+            backend_id: pty_id,
+            backend_aux: pty_idx as u64,
+        };
+        let file_h = match self.files.alloc(thread, spec) {
+            Ok(h) => h,
+            Err(e) => {
+                if let Some(p) = pinned_ptmx {
+                    self.unpin_path(thread, p);
+                }
+                return Err(e);
+            }
+        };
+        match fd_table.alloc_fd_from(0, file_h, cloexec) {
+            Ok(new_fd) => Ok(new_fd),
+            Err(e) => {
+                self.unpin_file(thread, PinnedFile(file_h));
+                Err(e)
+            }
+        }
+    }
+
+    pub(crate) fn try_pin_ptmx(&self, thread: &RegisteredThread) -> Option<PinnedPath> {
+        if !self.mounts().root_mount().is_valid() {
+            return None;
+        }
+        let ctx = self.create_root_fs_context(thread, 0).ok()?;
+        let p = self
+            .lookup_path(thread, ctx, b"/dev/ptmx", LookupFlags::FOLLOW_LAST_SYMLINK)
+            .ok();
+        self.unpin_fs_context(thread, ctx);
+        let p = p?;
+        let matches = self
+            .mounts()
+            .get_fs_for_thread(thread, p.mount)
+            .and_then(|fs| fs.read_inode_meta(p.inode).ok())
+            .is_some_and(|m| {
+                m.file_kind == FileKind::CHAR_DEV.raw() && m.backend_id == CHAR_DEV_PTMX
+            });
+        if matches {
+            Some(p)
+        } else {
+            self.unpin_path(thread, p);
+            None
         }
     }
 

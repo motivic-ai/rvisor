@@ -255,6 +255,7 @@ fn inline_create_by_alias_writes_the_spec_and_creates_with_its_digest() {
             argv: vec!["/bin/bash".into(), "-l".into()],
             env: vec!["LANG=C.UTF-8".into(), "TERM=xterm".into()],
             tty: true,
+            options: Default::default(),
         }
     );
 

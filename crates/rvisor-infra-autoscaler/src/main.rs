@@ -22,7 +22,7 @@ fn main() -> ExitCode {
             println!("rvisor-infra-autoscaler {}", env!("CARGO_PKG_VERSION"));
             return ExitCode::SUCCESS;
         }
-        Ok(CliAction::Run(cfg)) => cfg,
+        Ok(CliAction::Run(cfg)) => *cfg,
         Err(err) => {
             eprintln!("error: {err}");
             return ExitCode::from(2);

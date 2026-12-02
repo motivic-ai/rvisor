@@ -1,8 +1,9 @@
 #![forbid(unsafe_code)]
 
 //! Data primitives service (`rvisor-infra-data`): `Ring`, `Queue`, `Dict`, `Counter`,
-//! `Lock`, `RLock`, `RWLock`, and `Future`, speaking the binary `RVDT` v1 wire protocol.
+//! `Lock`, `RLock`, `RWLock`, and `Future`, speaking the binary `RVDT` v2 wire protocol.
 
+pub mod auth;
 pub mod catalog;
 pub mod client;
 pub mod counter;
@@ -28,12 +29,17 @@ pub use rvisor_blob::BlobId;
 pub use rvisor_lease::FencingToken;
 pub use rvisor_protocol::{JobId, PlacementEpoch, WireError};
 
+pub use auth::{
+    Caller, RESERVED_NAMESPACE_PREFIX, RESERVED_ROLE_RULES, ReservedAccess, authorize,
+    authorize_blob_roots, authorize_reserved, authorize_reserved_write, can_read_reserved,
+    is_read_opcode, is_reserved_namespace, role_name,
+};
 pub use catalog::{
     BlobSpiller, DEFAULT_BLOB_SPILL_THRESHOLD, ObjectMeta, StoredValue, parse_session_holder_id,
     session_holder_id,
 };
 pub use client::DataClient;
-pub use dict::PreparedDictTxWrite;
+pub use dict::{DEFAULT_DICT_SCAN_INDEX_IDLE_MS, DictScanIndexStats, PreparedDictTxWrite};
 pub use error::{DataError, StatusCode};
 pub use log::{
     CommitStats, DataLog, DataLogEntry, DurabilityMode, LocalWalDataLog, MAX_WAL_RECORD_PAYLOAD,
@@ -41,13 +47,17 @@ pub use log::{
 pub use proto::{
     BinReader, BinWriter, Consistency, CounterCasResp, CounterDeltaSlot, CreateOrOpenReq,
     CreateOrOpenResp, DATA_FRAME_MAGIC, DATA_PROTO_VERSION, DEFAULT_MAX_BLOB_ROOTS_TOTAL,
-    DictCasResp, DictDeltaEntry, DictGetItem, DictKeysResp, DictTxWrite, FLAG_CANCEL, FLAG_DURABLE,
-    FLAG_RESPONSE, FLAG_STALE_OK, FLAG_STREAM_END, FRAME_HEADER_LEN, FrameHeader, FutureAwaitResp,
-    FutureSubscribeResp, HelloResp, KNOWN_FLAGS_MASK, LockAcquireResp, LockCheckResp, LockMode,
-    LockRenewResp, MAX_BLOB_ROOTS_PAGE, MAX_DATA_FRAME_LEN, MAX_SINGLE_ITEM_PAYLOAD_LEN,
-    MIN_DATA_PROTO_VERSION, OBJ_FLAG_SINGLE_READER, ObjectKind, ObjectSummary, Opcode,
-    QueueDelivery, QueuePutResp, QueueStatsResp, RawFrameHeader, RingAppendResp, RingFetchItem,
-    RingFetchResp, RingSeekResp, RingStatsResp, is_supported_data_version, negotiate_data_version,
+    DictCasResp, DictDeltaEntry, DictGetItem, DictKeysResp, DictScanEntry, DictScanResp,
+    DictTxWrite, FLAG_CANCEL, FLAG_DURABLE, FLAG_RESPONSE, FLAG_STALE_OK, FLAG_STREAM_END,
+    FRAME_HEADER_LEN, FrameHeader, FutureAwaitResp, FutureSubscribeResp, HelloResp,
+    KNOWN_FLAGS_MASK, LockAcquireResp, LockCheckResp, LockMode, LockRenewResp, MAX_BLOB_ROOTS_PAGE,
+    MAX_DATA_FRAME_LEN, MAX_DICT_SCAN_LIMIT, MAX_DICT_SCAN_PREVIEW_BYTES, MAX_OBJECT_SCAN_EXAMINED,
+    MAX_OBJECT_SCAN_LIMIT, MAX_QUEUE_PEEK_LIMIT, MAX_QUEUE_PEEK_PREVIEW_BYTES,
+    MAX_SINGLE_ITEM_PAYLOAD_LEN, MIN_DATA_PROTO_VERSION, OBJ_FLAG_SINGLE_READER, ObjectKind,
+    ObjectScanEntry, ObjectScanResp, ObjectSummary, Opcode, QueueDelivery, QueuePeekEntry,
+    QueuePeekResp, QueuePeekState, QueuePutResp, QueueStatsResp, RawFrameHeader, RingAppendResp,
+    RingFetchItem, RingFetchResp, RingSeekResp, RingStatsResp, is_supported_data_version,
+    negotiate_data_version,
 };
 pub use raft_log::{DataRaftStateMachine, RaftDataLog};
 pub use replication::{DEFAULT_BLACKOUT_FAILURE_THRESHOLD, RegionHealth};
@@ -61,9 +71,9 @@ pub use service::{
     DEFAULT_RAFT_COMPACT_TRAILING_ENTRIES, DataService, DataServiceConfig, FrozenDataSnapshot,
 };
 pub use tls::{
-    DEFAULT_DATA_CLIENT_ROLES, DEFAULT_DATA_SVID_SHARD, DEFAULT_TLS_HANDSHAKE_TIMEOUT,
-    DEFAULT_TLS_SERVER_NAME, DataNodeMtlsConfig, DataPeerShardServerVerifier,
-    DataRaftPeerMtlsConfig, default_tls_server_name, load_svid_from_pem_files,
+    DEFAULT_DATA_CLIENT_ROLES, DEFAULT_DATA_SVID_SHARD, DEFAULT_SVID_RELOAD_INTERVAL_MS,
+    DEFAULT_TLS_HANDSHAKE_TIMEOUT, DEFAULT_TLS_SERVER_NAME, DataNodeMtlsConfig,
+    DataPeerShardServerVerifier, DataRaftPeerMtlsConfig, default_tls_server_name,
     parse_svid_role_list, parse_tls_server_name,
 };
 pub use util::{Clock, FastBuildHasher, ManualClock, SystemClock};

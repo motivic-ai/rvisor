@@ -25,7 +25,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use rvisor_blob::{BlobId, BlobStore, DEFAULT_BLOB_CAP, ExtentPacker, split_fixed};
+use rvisor_blob::{BlobId, BlobStore, DEFAULT_BLOB_CAP, ExtentPacker};
 use rvisor_kernel_abi::mm::{MAP_ANONYMOUS, MAP_FIXED, MAP_PRIVATE, MAP_SHARED};
 use rvisor_kernel_core::kind::{AddressSpace, FileContent, Task};
 use rvisor_kernel_core::{ObjectKind, Platform, Prot, host};
@@ -50,7 +50,7 @@ use crate::extent_tree::{
 use crate::manifest::{
     CapturedTaskState, FileContentDesc, FsRootRef, GpuSnapshotMeta, MemorySpaceDesc,
     SNAPSHOT_MANIFEST_VERSION, SavedClocks, SnapshotManifest, SnapshotMode, SnapshotParts,
-    TableImageIndex, TableImageRef, VmaSnapshotDesc,
+    TableImageIndex, TableImageRef, VmaSnapshotDesc, VolumeMountManifestEntry,
 };
 use crate::profile::BlobProfile;
 use crate::restore::{CloneContext, CloneResetHook, IdentityRewriteHook};
@@ -328,6 +328,8 @@ pub struct CaptureOptions {
     /// is captured by the caller via `RVPT0001` (`FrozenSnapshot::push_raw_table_blob`)
     /// rather than failing closed inside STW on `capture_process_snapshot_state`.
     pub allow_multitask_capture: bool,
+    /// Mounted shared volumes recorded in a version 4 manifest (written only when non-empty).
+    pub volume_mounts: Vec<VolumeMountManifestEntry>,
 }
 
 impl CaptureOptions {
@@ -354,6 +356,7 @@ impl CaptureOptions {
             guestfs_state: None,
             guest_cpu: None,
             allow_multitask_capture: false,
+            volume_mounts: Vec::new(),
         }
     }
 
@@ -591,6 +594,11 @@ impl FrozenSnapshot {
         self.options.guestfs_state = guestfs_state;
     }
 
+    /// Attach or replace mounted shared volumes recorded in the manifest.
+    pub fn set_volume_mounts(&mut self, volume_mounts: Vec<VolumeMountManifestEntry>) {
+        self.options.volume_mounts = volume_mounts;
+    }
+
     /// Attach a self-contained raw table payload (e.g. `RVPT0001` `TaskTreeSnapshot` bytes)
     /// to be committed via [`TableImageIndex::store_full`] into `manifest.table_entries`.
     pub fn push_raw_table_blob(
@@ -608,6 +616,11 @@ impl FrozenSnapshot {
             schema_digest,
             bytes,
         });
+    }
+
+    /// Include an existing content-addressed filesystem index in the manifest's GC roots.
+    pub fn push_fs_root(&mut self, root: FsRootRef) {
+        self.options.fs_roots.push(root);
     }
 
     /// Attach a serialized filesystem/metadata payload (e.g. `RVFS0001` `VfsSnapshot` bytes)
@@ -634,6 +647,11 @@ impl FrozenSnapshot {
     #[inline]
     pub fn stw_pause_ns(&self) -> u64 {
         self.stw_pause_ns
+    }
+
+    /// Include companion filesystem and task capture performed under the same stop.
+    pub fn add_stopped_time(&mut self, nanos: u64) {
+        self.stw_pause_ns = self.stw_pause_ns.saturating_add(nanos);
     }
 
     /// Breakdown `(table_dump_ns, write_protect_ns)` of the STW pause.
@@ -840,8 +858,18 @@ impl FrozenSnapshot {
 
         // 3. Build and commit the SnapshotManifest envelope.
         let parent_manifest = if is_full { None } else { lineage.last_manifest };
+        let format_version = if !options.volume_mounts.is_empty() {
+            SNAPSHOT_MANIFEST_VERSION
+        } else if fs_roots
+            .iter()
+            .any(|r| r.fs_kind == crate::manifest::RVIM_FS_KIND)
+        {
+            crate::manifest::LAST_VERSION_WITHOUT_VOLUME_MOUNTS
+        } else {
+            crate::manifest::LAST_VERSION_WITHOUT_IMAGE_FILES
+        };
         let manifest = SnapshotManifest {
-            format_version: SNAPSHOT_MANIFEST_VERSION,
+            format_version,
             schema_epoch: options.schema_epoch,
             min_build: options.min_build,
             arch: options.arch,
@@ -863,6 +891,7 @@ impl FrozenSnapshot {
             live_tasks,
             guest_cpu: options.guest_cpu,
             guestfs_state: options.guestfs_state,
+            volume_mounts: options.volume_mounts,
         };
         let (manifest_id, manifest_meta) = manifest.commit(store.as_ref())?;
         stats.index_bytes_written += manifest_meta.size;
@@ -940,6 +969,10 @@ pub struct InMemoryForkResult {
 /// same-host in-memory fork, and lazy restore.
 pub struct SnapshotEngine;
 
+/// Image-backed page caches indexed by their exported inode. Orphans are refused when mapped.
+pub type ImageFileInodes = HashMap<Handle<FileContent>, Option<u32>>;
+type StoppedResources = (Vec<(u64, Handle<AddressSpace>)>, ImageFileInodes);
+
 impl SnapshotEngine {
     /// Phase 1 (STW): Pause all guest tasks, capture table snapshots,
     /// write-protect memory, take frozen extent holds, record clocks, and
@@ -996,6 +1029,19 @@ impl SnapshotEngine {
         kick_vcpu: impl Fn(Handle<Task>),
         resolve_stopped: impl FnOnce() -> Result<Vec<(u64, Handle<AddressSpace>)>, SnapshotError>,
     ) -> Result<(FrozenSnapshot, WorldStoppedGuard<'a>), SnapshotError> {
+        Self::prepare_snapshot_with_image_files(input, options, lineage, kick_vcpu, || {
+            Ok((resolve_stopped()?, ImageFileInodes::new()))
+        })
+    }
+
+    /// Resolve both address spaces and durable image inodes atomically under the same stop.
+    pub fn prepare_snapshot_with_image_files<'a, P: Platform>(
+        input: &CaptureInput<'a, P>,
+        options: CaptureOptions,
+        lineage: &SnapshotLineage,
+        kick_vcpu: impl Fn(Handle<Task>),
+        resolve_stopped: impl FnOnce() -> Result<StoppedResources, SnapshotError>,
+    ) -> Result<(FrozenSnapshot, WorldStoppedGuard<'a>), SnapshotError> {
         options.parts.validate()?;
         options.tree_config.validate()?;
         if options.parts.contains(SnapshotParts::GPU) && options.gpu_meta.is_none() {
@@ -1017,9 +1063,12 @@ impl SnapshotEngine {
                 guest_cpu.arch()
             )));
         }
-        if options.blob_cap < PAGE_SIZE || !options.blob_cap.is_multiple_of(PAGE_SIZE) {
+        if options.blob_cap < PAGE_SIZE
+            || options.blob_cap > u32::MAX as usize
+            || !options.blob_cap.is_multiple_of(PAGE_SIZE)
+        {
             return Err(SnapshotError::InvalidArgument(format!(
-                "CaptureOptions.blob_cap ({}) must be >= PAGE_SIZE ({PAGE_SIZE}) and page-aligned",
+                "CaptureOptions.blob_cap ({}) must be page-aligned and between PAGE_SIZE ({PAGE_SIZE}) and u32::MAX",
                 options.blob_cap
             )));
         }
@@ -1049,11 +1098,37 @@ impl SnapshotEngine {
             options.stw_timeout,
             kick_vcpu,
         )?;
-        let address_spaces = resolve_stopped()?;
+        let pause_start_ns = host().monotonic_nanos();
+        let (address_spaces, image_files) = resolve_stopped()?;
         if let Some(mm) = input.mm {
             refuse_device_mappings(mm, &address_spaces)?;
+            // A MAP_SHARED writer may store bytes after EOF within the final
+            // cached page. RVIM stores file bytes only. Reject this cache state
+            // before publishing a snapshot that would silently zero those bytes.
+            for fc in image_files.keys() {
+                let size = mm.file_content_size(*fc)?;
+                let first = (size % PAGE_SIZE_U64) as usize;
+                if first == 0 {
+                    continue;
+                }
+                if let Some((slice, _)) =
+                    mm.file_content_extent_for_page(*fc, size / PAGE_SIZE_U64)?
+                {
+                    let mut tail = [0; PAGE_SIZE];
+                    let bytes = &mut tail[first..];
+                    mm.pool()
+                        .copy_from_guest(slice.extent, slice.byte_offset() + first as u64, bytes)
+                        .map_err(|_| {
+                            SnapshotError::InvalidArgument("unable to read image cache tail".into())
+                        })?;
+                    if !is_all_zero(bytes) {
+                        return Err(SnapshotError::InvalidArgument(
+                            "image mapping contains cached bytes past EOF".into(),
+                        ));
+                    }
+                }
+            }
         }
-        let pause_start_ns = host().monotonic_nanos();
 
         // 2. Capture guest clocks via ClockRebase or raw host clocks (Rule H1).
         let saved_clocks = match input.clock_rebase {
@@ -1237,6 +1312,18 @@ impl SnapshotEngine {
                 for (space_oid, _, vmas) in &space_vmas {
                     for vma in vmas {
                         if vma.flags.is_immutable() {
+                            continue;
+                        }
+                        if vma.is_file_backed()
+                            && let Some(ino) = image_files.get(&vma.file_content)
+                        {
+                            let ino = ino.ok_or_else(|| {
+                                SnapshotError::InvalidArgument(format!("mapped image inode is no longer linked (VMA {:#x}..{:#x}, offset {:#x})", vma.start, vma.end, vma.file_offset))
+                            })?;
+                            fc_handle_to_oid.insert(
+                                vma.file_content,
+                                crate::extent_tree::OBJECT_NS_IMAGE_FILE | u64::from(ino),
+                            );
                             continue;
                         }
                         if vma.is_file_backed()
@@ -1519,7 +1606,9 @@ impl SnapshotEngine {
                             oid,
                             vma.start,
                             vma.end,
-                            false,
+                            file_oid
+                                .and_then(crate::extent_tree::image_file_inode)
+                                .is_some(),
                             is_anon_private,
                             &mut hold,
                             &mut frozen_runs,
@@ -2336,12 +2425,16 @@ fn capture_vma_runs<P: Platform>(
     oid: u64,
     vma_start: u64,
     vma_end: u64,
-    copy_eagerly: bool,
+    image_file: bool,
     discardable: bool,
     hold: &mut FrozenExtentHold,
     out: &mut Vec<FrozenPageRun>,
 ) -> Result<(), SnapshotError> {
-    let resident_runs = mm.resident_runs_in_range(as_handle, vma_start, vma_end)?;
+    let resident_runs = if image_file {
+        mm.private_file_overrides(as_handle, vma_start, vma_end)?
+    } else {
+        mm.resident_runs_in_range(as_handle, vma_start, vma_end)?
+    };
     let mut cur: Option<(u64, ExtentSlice)> = None;
 
     let flush_run = |run_start: u64,
@@ -2349,29 +2442,14 @@ fn capture_vma_runs<P: Platform>(
                      hold: &mut FrozenExtentHold,
                      out: &mut Vec<FrozenPageRun>|
      -> Result<(), SnapshotError> {
-        if copy_eagerly {
-            let byte_len = (run_slice.page_count as usize) * PAGE_SIZE;
-            let mut buf = vec![0u8; byte_len];
-            mm.pool()
-                .copy_from_guest(run_slice.extent, run_slice.byte_offset(), &mut buf)
-                .map_err(|_| SnapshotError::InvalidArgument("failed reading frozen run".into()))?;
-            out.push(FrozenPageRun {
-                object_id: oid,
-                page_start: run_start,
-                page_count: run_slice.page_count,
-                source: FrozenRunSource::CopiedBytes(buf),
-                discardable: false,
-            });
-        } else {
-            hold.acquire(run_slice)?;
-            out.push(FrozenPageRun {
-                object_id: oid,
-                page_start: run_start,
-                page_count: run_slice.page_count,
-                source: FrozenRunSource::Extent(run_slice),
-                discardable,
-            });
-        }
+        hold.acquire(run_slice)?;
+        out.push(FrozenPageRun {
+            object_id: oid,
+            page_start: run_start,
+            page_count: run_slice.page_count,
+            source: FrozenRunSource::Extent(run_slice),
+            discardable,
+        });
         Ok(())
     };
 
@@ -2670,6 +2748,63 @@ fn commit_memory_delta(
     Ok(new_root)
 }
 
+#[derive(Default)]
+struct FullMemoryChunk {
+    object_id: u64,
+    page_start: u64,
+    extents: Vec<(Option<ExtentId>, u32, bool)>,
+    bytes: Vec<u8>,
+}
+
+impl FullMemoryChunk {
+    fn flush(
+        &mut self,
+        store: &dyn BlobStore,
+        entries: &mut Vec<ExtentEntry>,
+        clean: &mut HashMap<u64, HashMap<u64, CleanPageRecord>>,
+        written: &mut HashSet<BlobId>,
+        stats: &mut SnapshotCommitStats,
+    ) -> Result<(), SnapshotError> {
+        if self.bytes.is_empty() {
+            return Ok(());
+        }
+        let (blob_id, _) = store.put_data(&self.bytes)?;
+        let len = self.bytes.len() as u32;
+        written.insert(blob_id);
+        stats.data_bytes_written += u64::from(len);
+        stats.memory_data_bytes_written += u64::from(len);
+        entries.push(ExtentEntry::new(
+            self.object_id,
+            self.page_start,
+            self.extents.len() as u32,
+            ExtentBacking::Blob {
+                blob_id,
+                blob_offset: 0,
+                len,
+            },
+        ));
+        let clean = clean.entry(self.object_id).or_default();
+        for (i, (extent_id, extent_page, is_resident)) in self.extents.drain(..).enumerate() {
+            if is_resident {
+                clean.insert(
+                    self.page_start + i as u64,
+                    CleanPageRecord {
+                        extent_id,
+                        extent_page,
+                        backing: ExtentBacking::Blob {
+                            blob_id,
+                            blob_offset: (i * PAGE_SIZE) as u32,
+                            len: PAGE_SIZE as u32,
+                        },
+                    },
+                );
+            }
+        }
+        self.bytes.clear();
+        Ok(())
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn commit_memory_full(
     store: &Arc<dyn BlobStore>,
@@ -2680,17 +2815,41 @@ fn commit_memory_full(
     surviving_lazy_ranges: &HashMap<u64, Vec<LazyBackedRange>>,
     stats: &mut SnapshotCommitStats,
 ) -> Result<BlobId, SnapshotError> {
-    struct LivePageData {
+    // Hold page locations only. The frozen extent (or the prior tree's immutable
+    // blob) already owns the bytes until commit completes.
+    enum PageSource<'a> {
+        Resident(&'a FrozenRunSource, u32),
+        Blob(BlobId, u32, u32),
+    }
+
+    impl PageSource<'_> {
+        fn read(
+            &self,
+            pool: &ExtentPool,
+            store: &dyn BlobStore,
+            buf: &mut [u8; PAGE_SIZE],
+        ) -> Result<(), SnapshotError> {
+            match self {
+                Self::Resident(source, rel) => read_frozen_page(pool, source, *rel, buf),
+                Self::Blob(id, offset, len) => {
+                    let (data, padding) = buf.split_at_mut(*len as usize);
+                    store.get_range_into(id, u64::from(*offset), data)?;
+                    padding.fill(0);
+                    Ok(())
+                }
+            }
+        }
+    }
+
+    struct LivePageData<'a> {
         extent_id: Option<ExtentId>,
         extent_page: u32,
         is_resident: bool,
         discardable: bool,
-        bytes: Vec<u8>,
+        source: PageSource<'a>,
     }
 
-    // Collect all live pages `(object_id, page) -> LivePageData`,
-    // including untouched lazy pages streamed from `surviving_lazy_ranges` ONLY.
-    let mut live_pages: BTreeMap<(u64, u64), LivePageData> = BTreeMap::new();
+    let mut live_pages = BTreeMap::new();
     let mut page_buf = [0u8; PAGE_SIZE];
 
     for run in frozen_runs {
@@ -2703,7 +2862,6 @@ fn commit_memory_full(
                 FrozenRunSource::Extent(slice) => (Some(slice.extent), slice.start_page + rel),
                 FrozenRunSource::CopiedBytes(_) => (None, 0),
             };
-            read_frozen_page(pool, &run.source, rel, &mut page_buf)?;
             stats.dirty_pages_scanned += 1;
             stats.dirty_pages_committed += 1;
             live_pages.insert(
@@ -2713,7 +2871,7 @@ fn commit_memory_full(
                     extent_page,
                     is_resident: true,
                     discardable: run.discardable,
-                    bytes: page_buf.to_vec(),
+                    source: PageSource::Resident(&run.source, rel),
                 },
             );
         }
@@ -2739,20 +2897,32 @@ fn commit_memory_full(
                             if live_pages.contains_key(&(oid, p)) {
                                 continue;
                             }
-                            if let Some(bytes) = reader.read_page_bytes(oid, p)? {
-                                stats.dirty_pages_scanned += 1;
-                                stats.dirty_pages_committed += 1;
-                                live_pages.insert(
-                                    (oid, p),
-                                    LivePageData {
-                                        extent_id: None,
-                                        extent_page: 0,
-                                        is_resident: false,
-                                        discardable: false,
-                                        bytes,
-                                    },
-                                );
-                            }
+                            let source = match ext.backing.subslice_pages(rel, 1)? {
+                                ExtentBacking::Zero { .. } => continue,
+                                ExtentBacking::Blob {
+                                    blob_id,
+                                    blob_offset,
+                                    len,
+                                } => PageSource::Blob(blob_id, blob_offset, len),
+                                ExtentBacking::Peer { .. } => {
+                                    return Err(SnapshotError::InvalidExtentTree(
+                                        "cannot read unhashed peer extent directly from BlobStore"
+                                            .into(),
+                                    ));
+                                }
+                            };
+                            stats.dirty_pages_scanned += 1;
+                            stats.dirty_pages_committed += 1;
+                            live_pages.insert(
+                                (oid, p),
+                                LivePageData {
+                                    extent_id: None,
+                                    extent_page: 0,
+                                    is_resident: false,
+                                    discardable: false,
+                                    source,
+                                },
+                            );
                         }
                     }
                     cursor = cursor.saturating_add(u64::from(span));
@@ -2764,7 +2934,6 @@ fn commit_memory_full(
     let mut entries: Vec<ExtentEntry> = Vec::with_capacity(live_pages.len());
     let mut new_clean: HashMap<u64, HashMap<u64, CleanPageRecord>> = HashMap::new();
     let mut written_blobs: HashSet<BlobId> = HashSet::new();
-    let mut placed: HashSet<(u64, u64)> = HashSet::new();
     let mut discard = ZeroDiscard::new(pool, options);
 
     // Step 1 (optional BlobProfile hot-first layout): pack hot profile ranges
@@ -2779,14 +2948,11 @@ fn commit_memory_full(
                     break;
                 };
                 let key = (range.object_id, p);
-                if placed.contains(&key) {
-                    continue;
-                }
-                let Some(page_data) = live_pages.get(&key) else {
+                let Some(page_data) = live_pages.remove(&key) else {
                     continue;
                 };
-                placed.insert(key);
-                if options.fold_zero_pages && is_all_zero(&page_data.bytes) {
+                page_data.source.read(pool, store.as_ref(), &mut page_buf)?;
+                if options.fold_zero_pages && is_all_zero(&page_buf) {
                     stats.zero_pages_folded += 1;
                     discard.push(
                         page_data.discardable,
@@ -2809,7 +2975,7 @@ fn commit_memory_full(
                     }
                     continue;
                 }
-                let _ = packer.push(&page_data.bytes)?;
+                let _ = packer.push(&page_buf)?;
                 hot_order.push((
                     key.0,
                     key.1,
@@ -2848,21 +3014,12 @@ fn commit_memory_full(
         }
     }
 
-    // Step 2: Emit remaining (or all, when no BlobProfile) live contiguous runs
-    // cut by fixed offset (`split_fixed`) at `options.blob_cap`!
-    struct ContigRun {
-        object_id: u64,
-        page_start: u64,
-        extents: Vec<(Option<ExtentId>, u32, bool)>,
-        bytes: Vec<u8>,
-    }
-
-    let mut contig_runs: Vec<ContigRun> = Vec::new();
-    for (&(oid, page), page_data) in &live_pages {
-        if placed.contains(&(oid, page)) {
-            continue;
-        }
-        if options.fold_zero_pages && is_all_zero(&page_data.bytes) {
+    // Preserve fixed-offset cuts within each logical run, writing a chunk as
+    // soon as it reaches the blob cap or the next page is discontinuous.
+    let mut chunk = FullMemoryChunk::default();
+    for ((oid, page), page_data) in live_pages {
+        page_data.source.read(pool, store.as_ref(), &mut page_buf)?;
+        if options.fold_zero_pages && is_all_zero(&page_buf) {
             stats.zero_pages_folded += 1;
             discard.push(
                 page_data.discardable,
@@ -2885,71 +3042,37 @@ fn commit_memory_full(
             }
             continue;
         }
-        if let Some(last) = contig_runs.last_mut()
-            && last.object_id == oid
-            && last.page_start.checked_add(last.extents.len() as u64) == Some(page)
+        if chunk.object_id != oid
+            || chunk.page_start.checked_add(chunk.extents.len() as u64) != Some(page)
+            || chunk.bytes.len() == options.blob_cap
         {
-            last.extents.push((
-                page_data.extent_id,
-                page_data.extent_page,
-                page_data.is_resident,
-            ));
-            last.bytes.extend_from_slice(&page_data.bytes);
-        } else {
-            contig_runs.push(ContigRun {
-                object_id: oid,
-                page_start: page,
-                extents: vec![(
-                    page_data.extent_id,
-                    page_data.extent_page,
-                    page_data.is_resident,
-                )],
-                bytes: page_data.bytes.clone(),
-            });
+            chunk.flush(
+                store.as_ref(),
+                &mut entries,
+                &mut new_clean,
+                &mut written_blobs,
+                stats,
+            )?;
         }
+        if chunk.bytes.is_empty() {
+            chunk.object_id = oid;
+            chunk.page_start = page;
+        }
+        chunk.bytes.extend_from_slice(&page_buf);
+        chunk.extents.push((
+            page_data.extent_id,
+            page_data.extent_page,
+            page_data.is_resident,
+        ));
     }
+    chunk.flush(
+        store.as_ref(),
+        &mut entries,
+        &mut new_clean,
+        &mut written_blobs,
+        stats,
+    )?;
     stats.zero_pages_discarded += discard.finish();
-
-    for run in contig_runs {
-        let slices = split_fixed(store.as_ref(), &run.bytes, options.blob_cap)?;
-        let obj_clean = new_clean.entry(run.object_id).or_default();
-        let mut rel_page = 0usize;
-        for slice in slices {
-            written_blobs.insert(slice.blob_id);
-            stats.data_bytes_written += slice.len as u64;
-            stats.memory_data_bytes_written += slice.len as u64;
-            let count = (slice.len as usize) / PAGE_SIZE;
-            let backing = ExtentBacking::Blob {
-                blob_id: slice.blob_id,
-                blob_offset: slice.offset,
-                len: slice.len,
-            };
-            entries.push(ExtentEntry::new(
-                run.object_id,
-                run.page_start + (rel_page as u64),
-                count as u32,
-                backing,
-            ));
-            for i in 0..count {
-                let (ext_id, ext_page, is_resident) = run.extents[rel_page + i];
-                if is_resident {
-                    obj_clean.insert(
-                        run.page_start + ((rel_page + i) as u64),
-                        CleanPageRecord {
-                            extent_id: ext_id,
-                            extent_page: ext_page,
-                            backing: ExtentBacking::Blob {
-                                blob_id: slice.blob_id,
-                                blob_offset: slice.offset + ((i * PAGE_SIZE) as u32),
-                                len: PAGE_SIZE as u32,
-                            },
-                        },
-                    );
-                }
-            }
-            rel_page += count;
-        }
-    }
 
     entries.sort_by_key(|e| (e.object_id, e.page_start));
     stats.memory_data_blobs_written = written_blobs.len() as u64;

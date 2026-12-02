@@ -27,7 +27,7 @@ use rvisor_infra_svid::SvidRoleKind;
 use rvisor_infra_volume::{
     DEFAULT_SVID_RELOAD_INTERVAL_MS, ListenEndpoint, LocalWalVolumeLog, RaftVolumeLog, SystemClock,
     VolumeLog, VolumeRaftMtlsConfig, VolumeRaftStateMachine, VolumeServer, VolumeService,
-    VolumeServiceConfig, load_svid_from_pem_files,
+    VolumeServiceConfig, load_svid_from_pem_files, validate_raft_state_dir,
 };
 use rvisor_protocol::BINARY_VERSION_TAG;
 
@@ -106,7 +106,8 @@ fn usage() -> &'static str {
 [--raft-compact-every <entries>] [--shutdown-transfer-ms <ms>]] \
 [--tls-cert <pem> --tls-key <pem> --tls-trust-bundle <pem> --tls-trust-domain <domain> --tls-region <region> \
 [--tls-cluster <name>] [--tls-server-name <sni>] [--tls-client-roles <csv>] [--tls-reload-interval-ms <ms>]] \
-[-V|--version] [-h|--help]"
+[-V|--version] [-h|--help]\n\
+Note: When --tls-* is configured on Unix, sending SIGHUP triggers an immediate SVID PEM hot-reload."
 }
 
 fn print_usage() {
@@ -554,8 +555,22 @@ fn start_raft(
     raft: &RaftCliArgs,
     service_cfg: &VolumeServiceConfig,
     peer_mtls: Option<RaftPeerMtlsConfig>,
-    stop: &AtomicBool,
+    stop: &Arc<AtomicBool>,
 ) -> Result<(StatefulRaftLog, SocketAddr), String> {
+    let wal_durability = match cli.durability {
+        DurabilityArg::Memory => WalDurability::InMemory,
+        DurabilityArg::Buffered => WalDurability::WriteOnly,
+        DurabilityArg::Fdatasync => WalDurability::Fdatasync,
+    };
+    let raft_dir = match wal_durability {
+        WalDurability::InMemory => None,
+        _ => cli.state_dir.as_ref().map(|d| d.join("raft")),
+    };
+    if let Some(ref dir) = raft_dir {
+        validate_raft_state_dir(dir, wal_durability)
+            .map_err(|e| format!("failed to validate Raft state dir {}: {e}", dir.display()))?;
+    }
+
     let bind_addr = to_socket_addr(&raft.listen)?;
     let bound = match peer_mtls.clone() {
         Some(mtls) => BoundRaftNode::<VolumeRaftStateMachine>::bind_with_mtls(bind_addr, mtls)
@@ -577,15 +592,6 @@ fn start_raft(
     let cluster = ClusterConfig::try_voters_only(members)
         .map_err(|e| format!("invalid Raft membership: {e}"))?;
 
-    let wal_durability = match cli.durability {
-        DurabilityArg::Memory => WalDurability::InMemory,
-        DurabilityArg::Buffered => WalDurability::WriteOnly,
-        DurabilityArg::Fdatasync => WalDurability::Fdatasync,
-    };
-    let raft_dir = match wal_durability {
-        WalDurability::InMemory => None,
-        _ => cli.state_dir.as_ref().map(|d| d.join("raft")),
-    };
     let mut cfg = RaftConfig::new(raft.node_id, cluster, wal_durability, raft_dir);
     cfg.lease_reads = raft.lease_reads;
     cfg.lease_margin_ms = raft.lease_margin_ms;
@@ -593,15 +599,17 @@ fn start_raft(
         cfg = cfg.with_peer_mtls(mtls);
     }
 
-    let node = RaftNode::spawn(
-        cfg,
-        VolumeRaftStateMachine::with_config(service_cfg.clone()),
-        Some(bound),
-    )
-    .map_err(|e| format!("failed to start Raft node {}: {e}", raft.node_id))?;
+    let sm =
+        VolumeRaftStateMachine::with_config(service_cfg.clone()).with_stop_signal(Arc::clone(stop));
+    let fatal_handle = sm.fatal_handle();
+    let node = RaftNode::spawn(cfg, sm, Some(bound))
+        .map_err(|e| format!("failed to start Raft node {}: {e}", raft.node_id))?;
 
     Ok((
-        Arc::new(RaftVolumeLog::from_node(Arc::new(node))),
+        Arc::new(RaftVolumeLog::from_node_with_handle(
+            Arc::new(node),
+            fatal_handle,
+        )),
         bound_raft_addr,
     ))
 }
@@ -621,7 +629,11 @@ impl RaftShutdownGuard {
 
     fn shutdown_now(&mut self) {
         if let Some(rl) = self.raft_log.take() {
-            let _ = rl.graceful_shutdown(Duration::from_millis(self.shutdown_transfer_ms));
+            if rl.fatal_error().is_some() {
+                rl.shutdown();
+            } else {
+                let _ = rl.graceful_shutdown(Duration::from_millis(self.shutdown_transfer_ms));
+            }
         }
     }
 }
@@ -672,6 +684,8 @@ fn run() -> Result<(), String> {
         );
     }
 
+    #[cfg(unix)]
+    let mut _svid_sighup_reloader = None;
     let (rvvm_tls_cfg, raft_peer_mtls, _svid_reloader) = match &cli.tls {
         Some(tls) => {
             let material = load_svid_from_pem_files(
@@ -695,6 +709,18 @@ fn run() -> Result<(), String> {
             } else {
                 None
             };
+            #[cfg(unix)]
+            {
+                _svid_sighup_reloader = Some(
+                    material
+                        .spawn_sighup_reloader(
+                            tls.cert_path.clone(),
+                            tls.key_path.clone(),
+                            tls.trust_bundle_path.clone(),
+                        )
+                        .map_err(|e| format!("failed to start SIGHUP SVID PEM reloader: {e}"))?,
+                );
+            }
             let mut mtls_cfg = VolumeRaftMtlsConfig::new(
                 material.resolver,
                 material.trust_bundle,
@@ -765,7 +791,7 @@ fn run() -> Result<(), String> {
             .map_err(|e| format!("failed to initialize volume service: {e}"))?,
     );
 
-    let mut server = VolumeServer::bind(endpoint, service)
+    let mut server = VolumeServer::bind(endpoint, Arc::clone(&service))
         .map_err(|e| format!("failed to bind listener: {e}"))?;
     if let Some(tls_cfg) = rvvm_tls_cfg {
         server = server
@@ -774,11 +800,6 @@ fn run() -> Result<(), String> {
     }
 
     let bound_client_addr = server.bound_addr().to_string();
-    if let Some(addr_file) = &cli.addr_file {
-        server
-            .write_addr_file(addr_file)
-            .map_err(|e| format!("failed to write addr file {}: {e}", addr_file.display()))?;
-    }
 
     let mut helper_threads: Vec<thread::JoinHandle<()>> = Vec::new();
     if let (Some(rl), Some(raft)) = (&raft_log, &cli.raft) {
@@ -815,10 +836,18 @@ fn run() -> Result<(), String> {
                 .name("rvisor-vol-raft-compact".into())
                 .spawn(move || {
                     while !stop_bg.load(Ordering::Relaxed) {
+                        if rl_bg.fatal_error().is_some() {
+                            stop_bg.store(true, Ordering::SeqCst);
+                            break;
+                        }
                         let applied = rl_bg.applied_index();
                         let snap = rl_bg.snapshot_index();
                         if applied.saturating_sub(snap) >= compact_every {
                             let _ = rl_bg.compact_up_to(applied);
+                            if rl_bg.fatal_error().is_some() {
+                                stop_bg.store(true, Ordering::SeqCst);
+                                break;
+                            }
                         }
                         thread::sleep(Duration::from_millis(50));
                     }
@@ -827,6 +856,21 @@ fn run() -> Result<(), String> {
                 helper_threads.push(h);
             }
         }
+    }
+
+    if let Some(fatal) = service.fatal_error() {
+        stop.store(true, Ordering::SeqCst);
+        for h in helper_threads {
+            let _ = h.join();
+        }
+        raft_guard.shutdown_now();
+        return Err(format!("volume server halted before listening: {fatal}"));
+    }
+
+    if let Some(addr_file) = &cli.addr_file {
+        server
+            .write_addr_file(addr_file)
+            .map_err(|e| format!("failed to write addr file {}: {e}", addr_file.display()))?;
     }
 
     if let Some(raddr) = bound_raft_addr {

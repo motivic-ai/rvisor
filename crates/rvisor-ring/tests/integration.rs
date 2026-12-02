@@ -13,8 +13,8 @@ use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Barrier};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -1438,6 +1438,131 @@ fn endpoint_blocking_calls_fail_fast_when_peer_dies_without_closing_rings() {
     assert!(
         t0.elapsed() < Duration::from_secs(2),
         "took {:?}",
+        t0.elapsed()
+    );
+}
+
+#[test]
+fn spin_duration_zero_behaves_like_spin_iters_zero() {
+    use rvisor_ring::ring::SpinPolicy;
+
+    let cfg = RingConfig::new(MIN_CAPACITY, 1024).unwrap();
+    let (mut prod, mut cons) = ShmRing::create_pair(cfg).unwrap();
+    assert_eq!(cons.spin_policy(), SpinPolicy::Iters(DEFAULT_SPIN_ITERS));
+    assert_eq!(prod.spin_policy(), SpinPolicy::Iters(DEFAULT_SPIN_ITERS));
+
+    cons.set_spin_duration(Duration::ZERO);
+    prod.set_spin_duration(Duration::ZERO);
+    assert_eq!(cons.spin_policy(), SpinPolicy::Duration(Duration::ZERO));
+    assert_eq!(prod.spin_policy(), SpinPolicy::Duration(Duration::ZERO));
+
+    let mut out = Vec::new();
+    assert!(matches!(
+        cons.pop_blocking(&mut out, Some(Duration::ZERO)),
+        Err(RingError::TimedOut)
+    ));
+    assert_eq!(cons.wake_count(), 0);
+
+    let t0 = Instant::now();
+    assert!(matches!(
+        cons.pop_blocking(&mut out, Some(Duration::from_millis(20))),
+        Err(RingError::TimedOut)
+    ));
+    assert!(t0.elapsed() >= Duration::from_millis(15));
+    assert_eq!(cons.wake_count(), 0);
+
+    // Consumer sleeps immediately in poll() with Duration::ZERO and is woken via eventfd/pipe.
+    let cons_handle = thread::spawn(move || {
+        let mut buf = Vec::new();
+        cons.pop_blocking(&mut buf, Some(Duration::from_secs(5)))
+            .expect("consumer woken");
+        assert_eq!(buf, b"zero-budget-wake");
+        cons
+    });
+    thread::sleep(Duration::from_millis(30));
+    prod.try_push(b"zero-budget-wake").unwrap();
+    let mut cons = cons_handle.join().unwrap();
+    assert_eq!(cons.wake_count(), 1);
+
+    // Fill ring and verify producer with Duration::ZERO also sleeps immediately and wakes.
+    let chunk = vec![0x3Cu8; 1016]; // 4 * 1024 == 4096.
+    for _ in 0..4 {
+        prod.try_push(&chunk).unwrap();
+    }
+    let chunk_bg = chunk.clone();
+    let prod_handle = thread::spawn(move || {
+        prod.push_blocking(&chunk_bg, Some(Duration::from_secs(5)))
+            .expect("producer woken");
+        prod
+    });
+    thread::sleep(Duration::from_millis(30));
+    cons.try_pop(&mut out).unwrap();
+    let prod = prod_handle.join().unwrap();
+    assert_eq!(prod.wake_count(), 1);
+}
+
+#[test]
+fn spin_duration_avoids_wake_inside_budget_and_wakes_after_budget() {
+    let cfg = RingConfig::new(MIN_CAPACITY, 1024).unwrap();
+    let (mut prod, mut cons) = ShmRing::create_pair(cfg).unwrap();
+
+    // Part A: message arrives well inside the spin budget -> returns without an eventfd wake.
+    cons.set_spin_duration(Duration::from_millis(200));
+    let barrier = Arc::new(Barrier::new(2));
+    let b_cons = Arc::clone(&barrier);
+    let cons_handle = thread::spawn(move || {
+        let mut buf = Vec::new();
+        b_cons.wait();
+        cons.pop_blocking(&mut buf, Some(Duration::from_secs(5)))
+            .expect("in-budget pop");
+        assert_eq!(buf, b"inside-budget");
+        cons
+    });
+    barrier.wait();
+    let spin_t0 = Instant::now();
+    while spin_t0.elapsed() < Duration::from_micros(50) {
+        core::hint::spin_loop();
+    }
+    prod.try_push(b"inside-budget").unwrap();
+    let mut cons = cons_handle.join().unwrap();
+    assert_eq!(
+        cons.wake_count(),
+        0,
+        "message arriving inside spin budget must not take a kernel wake"
+    );
+
+    // Part B: message arrives long after the spin budget expires -> takes a kernel wake.
+    cons.set_spin_duration(Duration::from_micros(200));
+    let b2 = Arc::new(Barrier::new(2));
+    let b2_cons = Arc::clone(&b2);
+    let cons_handle = thread::spawn(move || {
+        let mut buf = Vec::new();
+        b2_cons.wait();
+        cons.pop_blocking(&mut buf, Some(Duration::from_secs(5)))
+            .expect("after-budget pop");
+        assert_eq!(buf, b"after-budget");
+        cons
+    });
+    b2.wait();
+    thread::sleep(Duration::from_millis(30));
+    prod.try_push(b"after-budget").unwrap();
+    let mut cons = cons_handle.join().unwrap();
+    assert!(
+        cons.wake_count() >= 1,
+        "message arriving after spin budget must take a kernel wake"
+    );
+
+    // Part C: spin budget larger than timeout must still respect the shorter timeout.
+    cons.set_spin_duration(Duration::from_secs(10));
+    let mut out = Vec::new();
+    let t0 = Instant::now();
+    assert!(matches!(
+        cons.pop_blocking(&mut out, Some(Duration::from_millis(20))),
+        Err(RingError::TimedOut)
+    ));
+    assert!(
+        t0.elapsed() < Duration::from_secs(2),
+        "spin budget must not overrun shorter timeout: {:?}",
         t0.elapsed()
     );
 }

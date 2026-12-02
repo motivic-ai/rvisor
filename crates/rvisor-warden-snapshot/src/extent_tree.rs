@@ -28,11 +28,8 @@ use crate::error::SnapshotError;
 /// distinct from `rvisor_blob::EXTENT_TREE_MAGIC` (`"RVET"`).
 pub const EXTENT_TREE_MAGIC: [u8; 4] = *b"RVWT";
 
-/// Newest wire version for [`ExtentTreeNode`] payloads. Version 2 widened the
-/// `ExtentBacking::Peer` job id to the full [`JobId`]; nodes without a `Peer` entry are
-/// still written as version 1, byte-identical to what earlier releases wrote.
+/// Wire version for the current extent-tree node layout.
 pub const EXTENT_TREE_VERSION: u16 = 2;
-const EXTENT_TREE_VERSION_V1: u16 = 1;
 
 /// Default maximum leaf entries per [`ExtentTreeNode::Leaf`] (~2–3 KiB/node).
 pub const DEFAULT_MAX_LEAF_ENTRIES: usize = 64;
@@ -63,6 +60,20 @@ pub const OBJECT_NS_ADDRESS_SPACE: u64 = 0u64 << 60;
 pub const OBJECT_NS_FILE_CONTENT: u64 = 1u64 << 60;
 pub const OBJECT_NS_GPU_MEMORY: u64 = 2u64 << 60;
 pub const OBJECT_NS_SHARED_ANON: u64 = 3u64 << 60;
+/// Image-root inode restored directly from the manifest's content-addressed filesystem.
+pub const OBJECT_NS_IMAGE_FILE: u64 = 4u64 << 60;
+pub(crate) fn is_image_file(oid: u64) -> bool {
+    oid & OBJECT_NS_MASK == OBJECT_NS_IMAGE_FILE
+}
+pub(crate) fn image_file_inode(oid: u64) -> Option<u32> {
+    if is_image_file(oid) {
+        u32::try_from(oid & OBJECT_ID_MASK)
+            .ok()
+            .filter(|&ino| ino != 0)
+    } else {
+        None
+    }
+}
 const OBJECT_NS_MASK: u64 = 0xFu64 << 60;
 const OBJECT_ID_MASK: u64 = (1u64 << 60) - 1;
 
@@ -526,15 +537,8 @@ impl ExtentTreeNode {
         };
 
         let mut payload = Vec::new();
-        let has_peer = matches!(self, Self::Leaf(entries)
-            if entries.iter().any(|e| matches!(e.backing, ExtentBacking::Peer { .. })));
-        let version = if has_peer {
-            EXTENT_TREE_VERSION
-        } else {
-            EXTENT_TREE_VERSION_V1
-        };
         payload.extend_from_slice(&EXTENT_TREE_MAGIC);
-        payload.extend_from_slice(&version.to_le_bytes());
+        payload.extend_from_slice(&EXTENT_TREE_VERSION.to_le_bytes());
 
         match self {
             Self::Leaf(entries) => {
@@ -665,7 +669,7 @@ impl ExtentTreeNode {
             ));
         }
         let version = u16::from_le_bytes([p[4], p[5]]);
-        if version != EXTENT_TREE_VERSION && version != EXTENT_TREE_VERSION_V1 {
+        if version != EXTENT_TREE_VERSION {
             return Err(SnapshotError::InvalidExtentTree(format!(
                 "unsupported extent tree node version {version}"
             )));
@@ -733,11 +737,6 @@ impl ExtentTreeNode {
                                 blob_offset,
                                 len,
                             }
-                        }
-                        BACKING_PEER if version == EXTENT_TREE_VERSION_V1 => {
-                            return Err(SnapshotError::InvalidExtentTree(
-                                "version 1 Peer backing has no job shard".into(),
-                            ));
                         }
                         BACKING_PEER => {
                             let worker_id = read_u64(p, &mut cur)?;
@@ -1173,8 +1172,6 @@ impl<'a> ExtentTreeWriter<'a> {
                             ancestors,
                             stats,
                         )?;
-                        // Trees written before version 2 can have uneven heights after
-                        // deletions, so report the tallest rewritten subtree.
                         observed_child_height = observed_child_height.max(ch_height);
                         new_children.extend(replaced);
                     }

@@ -3127,3 +3127,1112 @@ Quiesce blackout ratio (execve p50 / SCM_RIGHTS p50):
 ```
 
 </details>
+
+## Idle footprint including a Firecracker guest kernel
+
+Five rotated-order trials of one, four, and eight live guests on an Intel Xeon 6975P-C, 192 logical CPUs, Ubuntu 24.04.5 LTS x86-64, Linux 7.0.0-1017-aws, virtualized with KVM. Each runtime runs the same statically linked GCC 13.3.0 `-O2` C binary. It prints a ready marker and sleeps. Native Linux uses a process. Runsc release-20261123.2 and the release rvisor warden use systrap. Firecracker 1.18.0 boots one vCPU from a read-only ext4 disk using its CI Linux 6.1.188 x86-64 kernel and the probe as PID 1, with 128 or 512 MiB configured guest RAM. The runtime-only command bypasses scheduling and control services.
+
+One unrecorded guest warms each runtime. Each cohort owns a fresh cgroup v2 leaf. At each size every guest has reported ready and stays alive for a further 500 ms. Host PSS sums all processes in the leaf. The charge is `memory.current`, including resident anonymous and file pages and kernel charges. Shared pages can be charged to the earlier group which populated them. The added charge uses (eight minus one) / seven within each trial, then reports its median and full range. This average over seven additions does not predict exhaustion, memory under load, or boot latency.
+
+Source of the benchmark: `c84fa316`. Measured warden: integrated tree `8e7ccc37fbec044044d789300bb130bd1803e417` (base `70d1e597`, shell `16adff54`, guest exec `b12c8e57`, image restore `730803d6`), rustc 1.100.0 optimized. The public commits listed above reconstruct this tree. The output includes all five trials and the proportional size of the single guest-RAM mapping when it can be uniquely identified. [Raw JSONL](idle-footprint/idle-x86_64.jsonl)
+
+After building the warden with `cargo build --release -p rvisor-warden`, run from the checkout on a Linux KVM host with a writable cgroup v2 subtree, GCC with static libc, util-linux and e2fsprogs:
+
+```sh
+sudo python3 crates/rvisor-bench/idle-footprint/bench.py \
+  --warden target/release/rvisor-warden --runsc "$RUNSC" \
+  --firecracker "$FIRECRACKER" --kernel "$VMLINUX"
+```
+
+The reference binaries were [Firecracker v1.18.0](https://github.com/firecracker-microvm/firecracker/releases/tag/v1.18.0), [Firecracker CI vmlinux 6.1.188](https://s3.amazonaws.com/spec.ccfc.min/firecracker-ci/20261125-454a9e84e707-0/x86_64/vmlinux-6.1.188) (SHA-256 `c4a387bc61810cc7d3b8fab6136964cbcdb4007a7b6586c08361b83595791648`) and [gVisor release-20261123.2](https://github.com/google/gvisor/releases/tag/release-20261123.2). The image and per-guest cgroups are built and removed by the runner.
+
+| Runtime | One guest PSS, MiB | One guest charge, MiB | Four guests, MiB charged | Eight guests, MiB charged | Added charge per guest, 1→8 (range), MiB |
+|---|---:|---:|---:|---:|---:|
+| native | 0.64 | 0.28 | 1.03 | 1.36 | 0.18 (0.14–0.18) |
+| runsc | 56.75 | 38.77 | 124.79 | 230.14 | 27.13 (26.88–28.07) |
+| rvisor | 11.90 | 6.62 | 24.75 | 46.00 | 5.65 (5.62–5.68) |
+| firecracker-128 | 46.13 | 44.29 | 177.14 | 354.63 | 44.32 (44.23–44.36) |
+| firecracker-512 | 51.50 | 49.99 | 199.20 | 398.02 | 49.72 (49.70–49.93) |
+
+### Cold launch to a guest userspace marker
+
+Separately, on the same host, with five rotated cohorts of eight retained guests per runtime (200 markers), the release benchmark at `bde65652` ran:
+
+```sh
+sudo timeout 160 python3 crates/rvisor-bench/idle-footprint/bench.py \
+  --warden "$WARDEN" --runsc "$RUNSC" --firecracker "$FIRECRACKER" \
+  --kernel "$VMLINUX" --serial-ready --counts 8 --runs 5
+```
+
+All eight guests in each cohort remained live through the last marker. Each process-launch interval starts before launching the runtime, and ends when the host reads the guest's readiness marker. The cohort rate divides eight by elapsed time from the first launch to the eighth marker, including work between launches. Test artifacts were prepared once, and the scored run followed a one-guest warm-up per runtime. Direct rvisor used the optimized combined warden at `775bfc2a` (the earlier tree with full-capture streaming `32a942a8` and KVM clock frequency lookup `0f34a5d4`). Runsc used systrap. Firecracker booted a fresh operating system with a serial console on nested KVM. There was no restored VM template in this test. These rates are at runtime boundaries and exclude API/scheduling work. [Raw launch samples](idle-footprint/boot-x86_64.jsonl)
+
+| Runtime | Process launch → guest marker, median (range) ms | Eight serial live guests, median (range) /s |
+|---|---:|---:|
+| native | 2.26 (1.77–14.55) | 295.53 (236.65–333.64) |
+| runsc | 69.56 (56.96–78.85) | 14.21 (13.95–14.48) |
+| rvisor | 6.84 (6.09–27.48) | 118.53 (105.70–127.50) |
+| firecracker-128 | 707.16 (677.70–718.73) | 1.43 (1.41–1.44) |
+| firecracker-512 | 720.33 (711.64–731.44) | 1.39 (1.38–1.39) |
+
+## Three-column GPU scoreboard on a native NVIDIA host (`cargo xtask bench gpu`, gpu roadmap Steps 10 and 16)
+
+The first run of the committed GPU scoreboard with all three columns measured: the same guest files under
+`runsc --nvproxy` and under `rvisor-warden` with its per-sandbox `rvisor-warden-gpuio` broker, beside the host binaries
+run natively. The benchmark assembles the guest image itself (the workloads, their library closure, the NVIDIA
+userspace matching the loaded module) and starts `runsc` through `sudo -n`.
+
+- **Command (3 back-to-back invocations):** `cargo xtask bench gpu --require-gpu --iters 5` (default `--warmup 1`; the
+  three columns alternate within each iteration)
+- **Commit:** `d0fc0a839f2e61eaaf17f497e167200de9e33925` (branch `gpu/bench-gpu-self-image`)
+- **Toolchain & profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `cargo xtask bench` (`--release` profile); CUDA
+  toolkit 13.4 (`nvcc` 13.4.92) for the two CUDA programs; `runsc release-20261123.2`, `--platform=systrap`;
+  `rvisor-warden --platform=systrap`
+- **Machine:** a shared x86-64 cloud virtual machine: 32 vCPUs (AMD EPYC 7R13), 248 GiB RAM, one NVIDIA L40S
+  (46,068 MiB), Ubuntu 24.04.5, Linux 7.0.0, NVIDIA open kernel module and userspace 615.71.09, no `/dev/kvm`. Other
+  builds ran on the host during the runs (1-minute load average 10.6 before, 7.1 after). Not bare metal: same-run
+  differences and spreads are the result.
+- **What each column times** (the report prints it): native, spawn to exit of the host binary. `runsc`: `sudo -n`,
+  `timeout`, then `runsc run` to exit; `runsc delete` is outside. `rvisor-warden`: the broker's spawn and socket
+  readiness, then the warden from start to exit; the broker's teardown is outside. The image is assembled and imported
+  once, outside every interval. Both guests get an empty environment.
+- **The `sudo -n -- timeout -k 5 120 true` wrapper alone**, measured interleaved in the same run: median 26.00 to
+  26.03 ms across the invocations (22.84–28.14 ms over all runs). It is inside the `runsc` column and is not
+  subtracted from anything below.
+
+### Spread across the 3 invocations (wall ms, median `min .. max` across invocations; 5 measured runs per cell per invocation)
+
+| workload | native Linux | `runsc --nvproxy` (wrapper included) | `rvisor-warden` (broker start included) | correct |
+|---|---:|---:|---:|---|
+| `nvidia-smi` | `24.93 .. 26.00` | `94.49 .. 100.80` | `70.96 .. 76.54` | 15/15 in every column; guest UUID isolation `ok` |
+| `cuda_plain` | `326.07 .. 346.22` | `426.19 .. 458.11` | `491.40 .. 524.15` | 15/15 in every column |
+| `cuda_uvm` | `321.88 .. 334.73` | `457.72 .. 466.44` | `505.33 .. 524.57` | 15/15 in every column |
+
+### What Is Decided vs Open
+
+- **Decided: the rvisor sandbox path runs unmodified `nvidia-smi`, plain CUDA and unified-memory CUDA correctly on a
+  native R615 host.** All 135 measured runs pass, and `nvidia-smi` inside `rvisor-warden` reports the guest UUID, not
+  the host's. This is the hardware half of gpu roadmap Step 10 on this host for its three default workloads.
+- **`nvidia-smi`: nothing is decided between `rvisor-warden` and `runsc`.** The `rvisor-warden` interval is 22.1 to
+  28.7 ms shorter between medians of the same invocation, and the `runsc` interval carries a wrapper measured at 26 ms.
+  The difference is the size of the wrapper. Against native, `rvisor-warden` costs 45 to 52 ms for a 25 ms program.
+- **The two CUDA programs: `rvisor-warden`'s median is above `runsc`'s in every invocation; the size is not decided.**
+  Between medians of the same invocation the difference is 33 to 83 ms (`cuda_plain`) and 47 to 67 ms (`cuda_uvm`),
+  with the wrapper counted against `runsc`. Across invocations the two columns' medians do not overlap (`cuda_plain`:
+  `runsc` at most 458.11, `rvisor-warden` at least 491.40; `cuda_uvm`: 466.44 and 505.33). The per-run ranges within
+  an invocation overlap in two of three invocations for each program, and each cell is 5 runs on a shared host, so
+  this points at work to do and fixes no number. Against native, `rvisor-warden` costs 159 to 178 ms (`cuda_plain`)
+  and 171 to 200 ms (`cuda_uvm`).
+- **Open: where that time goes.** This scoreboard reports one wall time per run. It does not split broker start,
+  warden start, image mount and device calls. The interposed split in `crates/rvisor-warden-gpu/BENCHMARKS.md`
+  measures the proxy and ring without the rvisor kernel and is not a breakdown of this column. Nothing is decided here
+  about per-call cost or the ring's spin budget.
+- **Open: `runsc` without a `sudo` wrapper.** Timing from inside the privileged boundary, or a run as root, would
+  remove the wrapper from the comparison instead of reporting it beside it.
+
+### Not Measured Here
+
+- `torch_work` (no CUDA-enabled PyTorch on this host), `--cold`, and `runsc` or rvisor on KVM (no `/dev/kvm`).
+- `cargo xtask bench gpu-snapshot`: its native mode expects probe programs that are not committed and does not drive
+  a snapshot, so no live snapshot, clone or handover number exists.
+- Bare metal, arm64, a second GPU, MIG.
+- After the three invocations nothing was left behind: no benchmark directory under the temp dir, no mount under it,
+  no benchmark, warden or workload process (checked by listing).
+
+<details>
+<summary>Raw output from the 3 back-to-back invocations, verbatim except that the checkout's absolute path is replaced by `<checkout>` (commit d0fc0a83, click to expand)</summary>
+
+```text
+######## invocation 1 2026-12-01T12:53:59Z
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.04s
+     Running `target/debug/xtask bench gpu --require-gpu --iters 5`
+   Compiling rvisor-kernel-platform v0.1.0 (<checkout>/crates/rvisor-kernel-platform)
+   Compiling rvisor-blob v0.1.0 (<checkout>/crates/rvisor-blob)
+   Compiling rvisor-kernel-net v0.1.0 (<checkout>/crates/rvisor-kernel-net)
+   Compiling rvisor-warden-guestfs v0.1.0 (<checkout>/crates/rvisor-warden-guestfs)
+   Compiling rvisor-warden-gpu v0.1.0 (<checkout>/crates/rvisor-warden-gpu)
+   Compiling rvisor-warden-data v0.1.0 (<checkout>/crates/rvisor-warden-data)
+   Compiling rvisor-image v0.1.0 (<checkout>/crates/rvisor-image)
+   Compiling rvisor-worker-pager v0.1.0 (<checkout>/crates/rvisor-worker-pager)
+   Compiling rvisor-warden-snapshot v0.1.0 (<checkout>/crates/rvisor-warden-snapshot)
+   Compiling rvisor-kernel-sys v0.1.0 (<checkout>/crates/rvisor-kernel-sys)
+   Compiling rvisor-worker-switch v0.1.0 (<checkout>/crates/rvisor-worker-switch)
+   Compiling rvisor-warden v0.1.0 (<checkout>/crates/rvisor-warden)
+    Finished `release` profile [optimized] target(s) in 18.27s
+    Finished `release` profile [optimized] target(s) in 0.06s
+     Running `target/release/rvisor-bench gpu --require-gpu --iters 5`
+=== rvisor 3-column GPU scoreboard (native | runsc --nvproxy | rvisor-warden) ===
+host: linux/x86_64 (kernel 7.0.0-1017-aws) | binary_version: v1 | nvidia driver: 615.71.09 | iters=5 warmup=1
+runsc: runsc version release-20261123.2 (--platform=systrap) | rvisor-warden: --platform=systrap
+guest image: assembled by benchmark (28 files, 14 driver-layer entries, imported via rvisor-image; shared by runsc and rvisor-warden)
+guest env: empty (runsc & rvisor-warden; rvisor-warden --image has no --env flag and rvisor-image import --format dir writes empty ImageConfig.env); native: host env + CUDA_CACHE_DISABLE=1
+timed intervals: native = spawn..exit; runsc = sudo -n + timeout + runsc run (excl. runsc delete); rvisor-warden = broker spawn + socket ready + warden start..exit (excl. broker teardown)
+runsc wrapper (sudo -n -- timeout -k 5 120 true): 26.02 ms [22.84–27.15] (not subtracted)
+
+| Workload | Native Linux | runsc --nvproxy (systrap) | rvisor-warden (systrap) |
+|---|---|---|---|
+| `nvidia-smi` | 25.93 ms [24.86–26.02]; 5/5 PASS | 94.49 ms [90.09–97.68]; 5/5 PASS | 70.96 ms [69.94–72.16]; iso=ok; 5/5 PASS |
+| `cuda_plain` | 346.22 ms [324.94–347.59]; 5/5 PASS | 440.81 ms [413.79–481.45]; 5/5 PASS | 524.15 ms [474.10–542.49]; 5/5 PASS |
+| `cuda_uvm` | 334.73 ms [302.63–360.49]; 5/5 PASS | 458.66 ms [395.75–478.72]; 5/5 PASS | 505.33 ms [459.43–538.08]; 5/5 PASS |
+
+all_measured_passed: true
+exit=0
+######## invocation 2 2026-12-01T12:54:38Z
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.04s
+     Running `target/debug/xtask bench gpu --require-gpu --iters 5`
+    Finished `release` profile [optimized] target(s) in 0.06s
+    Finished `release` profile [optimized] target(s) in 0.05s
+     Running `target/release/rvisor-bench gpu --require-gpu --iters 5`
+=== rvisor 3-column GPU scoreboard (native | runsc --nvproxy | rvisor-warden) ===
+host: linux/x86_64 (kernel 7.0.0-1017-aws) | binary_version: v1 | nvidia driver: 615.71.09 | iters=5 warmup=1
+runsc: runsc version release-20261123.2 (--platform=systrap) | rvisor-warden: --platform=systrap
+guest image: assembled by benchmark (28 files, 14 driver-layer entries, imported via rvisor-image; shared by runsc and rvisor-warden)
+guest env: empty (runsc & rvisor-warden; rvisor-warden --image has no --env flag and rvisor-image import --format dir writes empty ImageConfig.env); native: host env + CUDA_CACHE_DISABLE=1
+timed intervals: native = spawn..exit; runsc = sudo -n + timeout + runsc run (excl. runsc delete); rvisor-warden = broker spawn + socket ready + warden start..exit (excl. broker teardown)
+runsc wrapper (sudo -n -- timeout -k 5 120 true): 26.03 ms [24.93–27.06] (not subtracted)
+
+| Workload | Native Linux | runsc --nvproxy (systrap) | rvisor-warden (systrap) |
+|---|---|---|---|
+| `nvidia-smi` | 24.93 ms [23.93–26.06]; 5/5 PASS | 98.63 ms [93.07–99.60]; 5/5 PASS | 76.54 ms [72.03–78.72]; iso=ok; 5/5 PASS |
+| `cuda_plain` | 332.78 ms [289.20–355.04]; 5/5 PASS | 458.11 ms [399.26–495.14]; 5/5 PASS | 491.40 ms [470.85–585.18]; 5/5 PASS |
+| `cuda_uvm` | 324.17 ms [290.91–367.19]; 5/5 PASS | 457.72 ms [397.37–479.25]; 5/5 PASS | 524.57 ms [494.47–532.85]; 5/5 PASS |
+
+all_measured_passed: true
+exit=0
+######## invocation 3 2026-12-01T12:54:58Z
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.04s
+     Running `target/debug/xtask bench gpu --require-gpu --iters 5`
+    Finished `release` profile [optimized] target(s) in 0.06s
+    Finished `release` profile [optimized] target(s) in 0.05s
+     Running `target/release/rvisor-bench gpu --require-gpu --iters 5`
+=== rvisor 3-column GPU scoreboard (native | runsc --nvproxy | rvisor-warden) ===
+host: linux/x86_64 (kernel 7.0.0-1017-aws) | binary_version: v1 | nvidia driver: 615.71.09 | iters=5 warmup=1
+runsc: runsc version release-20261123.2 (--platform=systrap) | rvisor-warden: --platform=systrap
+guest image: assembled by benchmark (28 files, 14 driver-layer entries, imported via rvisor-image; shared by runsc and rvisor-warden)
+guest env: empty (runsc & rvisor-warden; rvisor-warden --image has no --env flag and rvisor-image import --format dir writes empty ImageConfig.env); native: host env + CUDA_CACHE_DISABLE=1
+timed intervals: native = spawn..exit; runsc = sudo -n + timeout + runsc run (excl. runsc delete); rvisor-warden = broker spawn + socket ready + warden start..exit (excl. broker teardown)
+runsc wrapper (sudo -n -- timeout -k 5 120 true): 26.00 ms [24.99–28.14] (not subtracted)
+
+| Workload | Native Linux | runsc --nvproxy (systrap) | rvisor-warden (systrap) |
+|---|---|---|---|
+| `nvidia-smi` | 26.00 ms [24.92–26.02]; 5/5 PASS | 100.80 ms [97.20–102.92]; 5/5 PASS | 72.14 ms [72.09–74.32]; iso=ok; 5/5 PASS |
+| `cuda_plain` | 326.07 ms [307.74–353.07]; 5/5 PASS | 426.19 ms [416.41–457.63]; 5/5 PASS | 498.08 ms [465.81–552.69]; 5/5 PASS |
+| `cuda_uvm` | 321.88 ms [285.25–344.39]; 5/5 PASS | 466.44 ms [436.46–491.20]; 5/5 PASS | 518.29 ms [491.06–578.18]; 5/5 PASS |
+
+all_measured_passed: true
+exit=0
+
+## Dashboard read path before pagination: the full sandbox list under churn (`dashboard_load/grid.sh`)
+
+What a dashboard that polls `GET /v1/frontend/sandboxes` costs the control plane before the list is paged, across
+live resources, exited history, viewers and write rate. The stack is `rvisor local up --mode real --worker null`, so
+jobs are placed and recorded and no guest runs. This is the "before" row for the paged list (#1442), which merged
+after the stack commit measured here.
+
+- **Command:** `crates/rvisor-bench/dashboard_load/grid.sh <release binaries> <output directory>` (nine cells, three
+  runs each, a fresh stack per run, 60 s measured per run). Each run is one `load.py` invocation with
+  `--duration 60 --interval 2 --detail-per-poll 2 --burst-factor 10 --burst-seconds 5 --check-viewers 2
+  --seed-concurrency 64 --churn-concurrency 64 --seed <run>` and the cell's `--resources`, `--viewers`,
+  `--event-rate` and `--history`. The tables below are `report.py` over the 27 output files.
+- **Commits:** harness `3e7cc562` (branch `devex/dashboard-load`) for the 27 runs; stack binaries built from `main`
+  at `849b0a24`, which is older than the harness branch point and has the unpaged list. The grid ran from an earlier
+  copy of `grid.sh` with the same cells and the same `load.py` arguments; the committed one takes its directories as
+  arguments, can run a subset of cells, and stops the load and the stack on a signal. The raw output was produced by
+  `report.py` as committed with this record, which adds the "by half" line and changes no other number. The
+  committed `grid.sh` was run for one cell and interrupted once; no number here is from those runs.
+- **Toolchain & profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `cargo build --release` of `rvisor`,
+  `rvisor-infra-api`, `rvisor-infra-scheduler`, `rvisor-infra-data` and `rvisor-bench` (the null worker); Python 3.12.3.
+- **Machine:** a shared x86-64 cloud virtual machine: 192 vCPUs (Intel Xeon 6975P-C, 2 threads per core), 371 GiB
+  RAM, Ubuntu 24.04.5, Linux 7.0.0, ext4 on NVMe. Stack and harness on the same machine over loopback. Other leads'
+  builds ran on it during the grid: the 1-minute load average at the start of a run was between 1.5 and 15.6. Not
+  bare metal; the spread between the three runs is part of the result.
+
+### Two regimes in every run with a burst
+
+The 100 events/s cells carry a 5 s burst at 1,000 events/s that starts at the middle of the minute. This stack
+completes at most about 200 creates and terminates per second, and the harness queues what it cannot send, so the
+burst's 5,000 events are not worked off by the end of the run: those runs complete 7,892 to 8,881 of 10,500 intended
+events (6,543 in `res-100k` run 2), and their whole second half is spent with a write backlog. `rate-10` works its
+burst off (1,050 of 1,050). `rate-1000` is backlogged from the start. A whole-window median therefore mixes two
+regimes, and the first table splits each run at the middle of the window. Every cell is `min .. max` over the
+three runs; latencies are milliseconds from the moment the request was sent.
+
+| cell | live / exited / viewers / events per s | list p50, first half | list p50, second half | detail p50, first half | detail p50, second half |
+|---|---|---:|---:|---:|---:|
+| `res-1k` | 1,000 / 0 / 10 / 100 | `4 .. 4` | `140 .. 176` | `0.6 .. 0.7` | `145 .. 178` |
+| `base` | 10,000 / 0 / 10 / 100 | `18 .. 136` | `158 .. 169` | `0.4 .. 116.9` | `141 .. 153` |
+| `res-100k` | 100,000 / 0 / 10 / 100 | `187 .. 232` | `341 .. 447` | `0.4 .. 8.3` | `145 .. 201` |
+| `view-1` | 10,000 / 0 / 1 / 100 | `16 .. 19` | `122 .. 141` | `0.2 .. 0.5` | `111 .. 176` |
+| `view-100` | 10,000 / 0 / 100 / 100 | `18 .. 175` | `197 .. 203` | `0.3 .. 152.4` | `165 .. 172` |
+| `rate-10` | 10,000 / 0 / 10 / 10 | `14 .. 15` | `15 .. 16` | `0.2 .. 0.2` | `0.2 .. 0.2` |
+| `rate-1000` | 10,000 / 0 / 10 / 1,000 | `148 .. 176` | `150 .. 171` | `134.3 .. 163.3` | `137 .. 141` |
+| `hist-10k` | 10,000 / 10,000 / 10 / 100 | `41 .. 42` | `179 .. 210` | `0.3 .. 0.4` | `139 .. 150` |
+| `hist-100k` | 10,000 / 100,000 / 10 / 100 | `331 .. 355` | `523 .. 526` | `0.8 .. 5.4` | `172 .. 190` |
+
+Two runs were in the slow regime from the start and account for the upper ends in their rows: `base` run 1 (first
+half: list 136 ms, detail 117 ms) and `view-100` run 1 (175 ms and 152 ms). The other two runs of each have 18 to
+19 ms and 0.3 to 0.4 ms. Neither had a seeding retry, and what backlogged them early is not known.
+
+### Whole-window figures
+
+"From intended send" adds the time a poll waited behind the same viewer's previous poll (one connection per
+viewer, 2 s interval). With the second half backlogged, the p50 and p99 columns here describe the mixture.
+
+| cell | live / exited / viewers / events per s | list p50 | list p99 | list p99 from intended send | detail p50 | detail p99 | list body MB | list MB per viewer-minute |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| `res-1k` | 1,000 / 0 / 10 / 100 | `8 .. 12` | `593 .. 836` | `595 .. 838` | `5 .. 8` | `572 .. 814` | `0.59 .. 0.62` | `18 .. 19` |
+| `base` | 10,000 / 0 / 10 / 100 | `87 .. 148` | `953 .. 1818` | `1026 .. 6760` | `100 .. 131` | `1001 .. 1639` | `2.12 .. 2.13` | `64 .. 64` |
+| `res-100k` | 100,000 / 0 / 10 / 100 | `253 .. 302` | `747 .. 2390` | `748 .. 4929` | `18 .. 102` | `646 .. 2498` | `17.36 .. 17.43` | `477 .. 523` |
+| `view-1` | 10,000 / 0 / 1 / 100 | `24 .. 29` | `372 .. 586` | `373 .. 587` | `3 .. 80` | `502 .. 663` | `2.11 .. 2.12` | `63 .. 64` |
+| `view-100` | 10,000 / 0 / 100 / 100 | `25 .. 188` | `656 .. 2270` | `657 .. 6558` | `4 .. 162` | `636 .. 1723` | `2.09 .. 2.12` | `63 .. 64` |
+| `rate-10` | 10,000 / 0 / 10 / 10 | `15 .. 16` | `22 .. 23` | `23 .. 25` | `0 .. 0` | `1 .. 4` | `1.74 .. 1.74` | `52 .. 52` |
+| `rate-1000` | 10,000 / 0 / 10 / 1,000 | `155 .. 168` | `582 .. 1116` | `585 .. 3125` | `136 .. 153` | `672 .. 1163` | `2.28 .. 2.43` | `68 .. 73` |
+| `hist-10k` | 10,000 / 10,000 / 10 / 100 | `54 .. 62` | `633 .. 655` | `635 .. 655` | `7 .. 8` | `565 .. 689` | `4.59 .. 4.60` | `138 .. 138` |
+| `hist-100k` | 10,000 / 100,000 / 10 / 100 | `409 .. 455` | `1025 .. 1668` | `1380 .. 2029` | `39 .. 112` | `657 .. 701` | `26.83 .. 26.84` | `805 .. 805` |
+
+| cell | churn intended per s | churn achieved per s | list send lateness p99 ms | harness CPU core-s per 60 s |
+|---|---:|---:|---:|---:|
+| `res-1k` | 175 | `132 .. 147` | `2 .. 2` | `4.3 .. 5.0` |
+| `base` | 175 | `143 .. 146` | `304 .. 6000` | `6.0 .. 6.2` |
+| `res-100k` | 175 | `109 .. 145` | `91 .. 3231` | `18.5 .. 21.4` |
+| `view-1` | 175 | `142 .. 148` | `11 .. 23` | `4.7 .. 4.8` |
+| `view-100` | 175 | `135 .. 140` | `9 .. 5942` | `14.3 .. 15.0` |
+| `rate-10` | 18 | `18 .. 18` | `2 .. 2` | `2.0 .. 2.2` |
+| `rate-1000` | 1750 | `170 .. 202` | `12 .. 2873` | `7.5 .. 8.9` |
+| `hist-10k` | 175 | `143 .. 146` | `18 .. 20` | `7.9 .. 8.3` |
+| `hist-100k` | 175 | `132 .. 139` | `398 .. 913` | `24.6 .. 25.1` |
+
+Intended churn is the average over the minute with the burst (100 events/s gives 175).
+
+### Correctness in the same runs
+
+- No sandbox list request and no detail request failed in any of the 27 runs; one worker list request failed, in
+  `res-100k` run 2. Of the list responses checked for consistency (60 per run; 30 in the `view-1` runs and 56 in
+  `res-100k` run 2), none had a duplicate `job_id` and none missed a sandbox it had to contain.
+- Churn calls that failed: 2 in `base` run 1 and 4 in `res-100k` run 2. Completed churn calls per run were between
+  1,050 (`rate-10`) and 12,116.
+- Seeding at 64 concurrent creates retried calls in 5 of 27 runs (33, 116, 74, 64 and 1 retries; the count covers
+  `503` answers and transport errors alike); every seed completed.
+- `res-100k` run 2 is the one run that is not clean: 25 of 300 polls were dropped because the viewer was still
+  waiting when their time came, and `load.py` exited 1 at cleanup with one create left in doubt (its measurement
+  records are complete, and every sandbox it knew of was terminated: 103,273 of 103,273). The likely cause is that
+  an in-doubt create is resolved by re-sending the request, and the API's five-minute request deadline had passed
+  by the time the long terminate phase reached it; the harness does not log why the resolution failed, so this is
+  not established. Resolving in-doubt creates before the terminate phase, and logging the failure, is a harness
+  follow-up.
+- During about the first minute of `res-1k` run 1, a second stack of the same kind, idle, was running on the machine.
+
+### What Is Decided vs Open
+
+- **Decided: the dashboard does not poll the full list.** By differences between cells with the same churn, one
+  list response carries about 170 bytes per live sandbox (168 and 170) and about 247 bytes per exited one (247 and
+  248). A viewer polling every 2 s reads 52 MB a minute for 10,000 live sandboxes alone (`rate-10`), 64 MB with the
+  exited entries a minute of churn leaves behind (`base`), and 523 MB at 100,000 (the two `res-100k` runs without
+  dropped polls). The byte counts barely move between runs; this does not rest on the latency spread. The dashboard
+  reads the paged list (#1442).
+- **Decided: exited sandboxes have to leave the default list or be paged.** Every exited sandbox was still in the
+  first list response (10,000 of 10,000 and 100,000 of 100,000). With 100,000 of them retained beside 10,000 live
+  sandboxes, the median list read before the burst is 331 to 355 ms, against 18 to 19 ms for the same 10,000 live
+  sandboxes without them (the two `base` runs that were not slow from the start) and 41 to 42 ms with 10,000.
+- **Observed, within each run: while writes are backlogged, every read takes about 150 ms.** In the first half a
+  read of one sandbox (a 408-byte response) has a median of 0.2 to 0.7 ms in 17 of the 24 runs that are not
+  `rate-1000`, 0.9 to 8.3 ms in five runs of the two cells with 100,000 or more entries, and above 100 ms in the two
+  runs that were slow from the start; in the second half it is 111 to 201 ms in every run with a burst, and so is
+  `rate-1000` throughout. The list of 1,000 sandboxes goes from 4 ms to 140 to 176 ms the same way. `rate-10`,
+  which never backlogs, stays at 14 to 16 ms and 0.2 ms in both halves. The comparison is inside one run on one stack, so it does not depend on the
+  spread between runs. Where the 150 ms comes from is control's to find; the harness does not look inside the API.
+- **Observed: the write path levels off near 200 events per second here.** Asked for 1,750 creates and terminates
+  per second at 64 concurrent, the stack completed 170 to 202; the cells asked for 175 on average completed 132 to
+  148 (109 in `res-100k` run 2). This is one API process and one log on one machine with null workers, and says
+  nothing about a deployed region.
+- **Observed, not decided: no viewer effect on the median up to 100 viewers.** Before the burst the list median at
+  10,000 sandboxes is 16 to 19 ms with 1, 10 and 100 viewers in seven of nine runs; the other two are the runs that
+  were slow from the start. Setting two runs aside after the fact is a judgement, so this is not a decision.
+- **Nothing is decided from the p99 columns.** They are the backlogged half of each run. The harness was not short
+  of CPU (at most 25.1 core-seconds per 60 s, in several threads), so the lateness is polls waiting behind slow
+  responses, not the load generator.
+- **Open: the same grid against the paged route, and a grid whose burst the stack can work off.** `load.py` reads
+  the unpaged route only; the "after" row needs a paging mode in the harness and stack binaries from a commit with
+  #1442. A burst sized to the stack (or none) would give a clean steady-state row for each cell.
+
+### Not Measured Here
+
+- Browser cost (parsing, reconciliation, layout); that is the browser pass that follows this harness.
+- A real worker, a second machine, a network between viewer and API, TLS, or arm64.
+- One million exited sandboxes (the README's proposed grid names it; this grid stops at 100,000).
+- More than three runs per cell, or runs on an idle machine.
+
+<details>
+<summary>Raw `report.py` output for the 27 runs (harness 3e7cc562, stack 849b0a24, click to expand)</summary>
+
+```text
+=== grid/base.1.jsonl ===
+params: resources=10000 history=0 viewers=10 duration=60.0s interval=2.0s detail=2 event_rate=100.0/s burst=10.0x/5.0s seed=1
+latencies in ms (act = actual-send, int = intended-send); vm = viewer-minute
+route             n  err  act_p50  act_p95  act_p99  act_max  int_p50  int_p95  int_p99  int_max  req/vm     mean_B    max_B        B/vm
+--------------  ---  ---  -------  -------  -------  -------  -------  -------  -------  -------  ------  ---------  -------  ----------
+sandboxes_list  300    0   147.62  1052.11  1817.77  2951.35   174.28  5430.97  6759.70  7649.98    30.0  2120345.3  2727039  63610358.0
+workers_list    300    0   139.94   779.04  2247.93  3027.45        -        -        -        -    30.0     2682.0     2682     80460.0
+sandbox_detail  595    0   131.09   760.78  1638.72  4034.33        -        -        -        -    59.5      408.0      410     24278.7
+list send lateness ms p50=1.53 p99=5999.54 max=6342.62; list reads checked=60
+act_p50 ms by half of the window (first / second): sandboxes_list=136.13 / 168.85, workers_list=126.67 / 155.56, sandbox_detail=116.92 / 146.10
+dropped_polls: 0
+harness: cpu 6.00 core-s over 60.00 s (10.0% of one core)
+seeding: retries=0 failures=0
+churn: intended=175.00/s (10500 events), achieved=143.20/s (8592 ok, 2 failed)
+exited_entries_first_list: 0
+violations: duplicate=0, missing=0
+cleanup: ok (terminated=14297/14297, remaining=0, in_doubt=0, errors=0)
+
+=== grid/base.2.jsonl ===
+params: resources=10000 history=0 viewers=10 duration=60.0s interval=2.0s detail=2 event_rate=100.0/s burst=10.0x/5.0s seed=2
+latencies in ms (act = actual-send, int = intended-send); vm = viewer-minute
+route             n  err  act_p50  act_p95  act_p99  act_max  int_p50  int_p95  int_p99  int_max  req/vm     mean_B    max_B        B/vm
+--------------  ---  ---  -------  -------  -------  -------  -------  -------  -------  -------  ------  ---------  -------  ----------
+sandboxes_list  300    0    86.53   455.93   952.77  1371.17    87.71   526.42  1025.72  1371.50    30.0  2116898.1  2726110  63506941.9
+workers_list    298    0    92.75   459.46  1004.53  1209.96        -        -        -        -    29.8     2682.0     2682     79923.6
+sandbox_detail  593    0    99.59   462.07  1001.40  1454.53        -        -        -        -    59.3      408.2      410     24203.4
+list send lateness ms p50=1.60 p99=304.07 max=849.23; list reads checked=60
+act_p50 ms by half of the window (first / second): sandboxes_list=18.75 / 158.24, workers_list=0.78 / 167.37, sandbox_detail=0.38 / 152.95
+dropped_polls: 0
+harness: cpu 6.07 core-s over 60.00 s (10.1% of one core)
+seeding: retries=0 failures=0
+churn: intended=175.00/s (10500 events), achieved=142.85/s (8571 ok, 0 failed)
+exited_entries_first_list: 0
+violations: duplicate=0, missing=0
+cleanup: ok (terminated=14286/14286, remaining=0, in_doubt=0, errors=0)
+
+=== grid/base.3.jsonl ===
+params: resources=10000 history=0 viewers=10 duration=60.0s interval=2.0s detail=2 event_rate=100.0/s burst=10.0x/5.0s seed=3
+latencies in ms (act = actual-send, int = intended-send); vm = viewer-minute
+route             n  err  act_p50  act_p95  act_p99  act_max  int_p50  int_p95  int_p99  int_max  req/vm     mean_B    max_B        B/vm
+--------------  ---  ---  -------  -------  -------  -------  -------  -------  -------  -------  ------  ---------  -------  ----------
+sandboxes_list  300    0   124.55   603.53  1303.35  2433.64   127.30  1453.51  2679.17  3314.22    30.0  2126134.5  2755523  63784035.2
+workers_list    299    0   117.96   456.43  1994.03  2838.48        -        -        -        -    29.9     2682.0     2682     80191.8
+sandbox_detail  597    0   107.63   412.20  1088.00  4266.86        -        -        -        -    59.7      408.2      410     24368.0
+list send lateness ms p50=1.49 p99=2560.57 max=2919.00; list reads checked=60
+act_p50 ms by half of the window (first / second): sandboxes_list=17.63 / 163.08, workers_list=0.70 / 148.57, sandbox_detail=0.42 / 141.03
+dropped_polls: 0
+harness: cpu 6.22 core-s over 60.00 s (10.4% of one core)
+seeding: retries=74 failures=0
+churn: intended=175.00/s (10500 events), achieved=145.85/s (8751 ok, 0 failed)
+exited_entries_first_list: 0
+violations: duplicate=0, missing=0
+cleanup: ok (terminated=14376/14376, remaining=0, in_doubt=0, errors=0)
+
+=== grid/hist-100k.1.jsonl ===
+params: resources=10000 history=100000 viewers=10 duration=60.0s interval=2.0s detail=2 event_rate=100.0/s burst=10.0x/5.0s seed=1
+latencies in ms (act = actual-send, int = intended-send); vm = viewer-minute
+route             n  err  act_p50  act_p95  act_p99  act_max  int_p50  int_p95  int_p99  int_max  req/vm      mean_B     max_B         B/vm
+--------------  ---  ---  -------  -------  -------  -------  -------  -------  -------  -------  ------  ----------  --------  -----------
+sandboxes_list  300    0   454.63   924.49  1667.81  2473.72   480.11  1207.65  2028.52  2486.00    30.0  26830706.4  27373492  804921192.6
+workers_list    297    0   113.21   502.01   686.64   783.23        -        -        -        -    29.7      2682.0      2682      79655.4
+sandbox_detail  591    0   112.13   505.31   701.18  1061.56        -        -        -        -    59.1       412.0       412      24349.2
+list send lateness ms p50=1.72 p99=913.26 max=1417.44; list reads checked=60
+act_p50 ms by half of the window (first / second): sandboxes_list=354.92 / 526.02, workers_list=4.77 / 191.15, sandbox_detail=5.44 / 189.68
+dropped_polls: 0
+harness: cpu 24.83 core-s over 60.00 s (41.4% of one core)
+seeding: retries=0 failures=0
+churn: intended=175.00/s (10500 events), achieved=132.38/s (7943 ok, 0 failed)
+exited_entries_first_list: 100000
+violations: duplicate=0, missing=0
+cleanup: ok (terminated=113972/113972, remaining=0, in_doubt=0, errors=0)
+
+=== grid/hist-100k.2.jsonl ===
+params: resources=10000 history=100000 viewers=10 duration=60.0s interval=2.0s detail=2 event_rate=100.0/s burst=10.0x/5.0s seed=2
+latencies in ms (act = actual-send, int = intended-send); vm = viewer-minute
+route             n  err  act_p50  act_p95  act_p99  act_max  int_p50  int_p95  int_p99  int_max  req/vm      mean_B     max_B         B/vm
+--------------  ---  ---  -------  -------  -------  -------  -------  -------  -------  -------  ------  ----------  --------  -----------
+sandboxes_list  300    0   426.69   841.85  1024.99  1513.67   433.70  1025.14  1525.72  2370.83    30.0  26834678.1  27393577  805040344.0
+workers_list    297    0    50.93   475.54   713.46  2265.30        -        -        -        -    29.7      2682.0      2682      79655.4
+sandbox_detail  590    0    45.19   428.05   656.61  1337.97        -        -        -        -    59.0       411.8       412      24298.1
+list send lateness ms p50=1.59 p99=856.75 max=1923.78; list reads checked=60
+act_p50 ms by half of the window (first / second): sandboxes_list=333.04 / 526.22, workers_list=0.94 / 189.54, sandbox_detail=3.70 / 171.94
+dropped_polls: 0
+harness: cpu 25.07 core-s over 60.00 s (41.8% of one core)
+seeding: retries=1 failures=0
+churn: intended=175.00/s (10500 events), achieved=133.78/s (8027 ok, 0 failed)
+exited_entries_first_list: 100000
+violations: duplicate=0, missing=0
+cleanup: ok (terminated=114014/114014, remaining=0, in_doubt=0, errors=0)
+
+=== grid/hist-100k.3.jsonl ===
+params: resources=10000 history=100000 viewers=10 duration=60.0s interval=2.0s detail=2 event_rate=100.0/s burst=10.0x/5.0s seed=3
+latencies in ms (act = actual-send, int = intended-send); vm = viewer-minute
+route             n  err  act_p50  act_p95  act_p99  act_max  int_p50  int_p95  int_p99  int_max  req/vm      mean_B     max_B         B/vm
+--------------  ---  ---  -------  -------  -------  -------  -------  -------  -------  -------  ------  ----------  --------  -----------
+sandboxes_list  300    0   409.00   857.13  1084.24  1474.80   439.41   925.58  1380.22  1512.47    30.0  26842490.7  27427434  805274722.0
+workers_list    298    0    52.71   450.30   812.21   875.54        -        -        -        -    29.8      2682.0      2682      79923.6
+sandbox_detail  593    0    39.29   434.76   668.71   805.93        -        -        -        -    59.3       411.8       501      24420.7
+list send lateness ms p50=1.64 p99=397.60 max=867.84; list reads checked=60
+act_p50 ms by half of the window (first / second): sandboxes_list=331.00 / 522.59, workers_list=0.76 / 193.39, sandbox_detail=0.85 / 177.17
+dropped_polls: 0
+harness: cpu 24.57 core-s over 60.00 s (41.0% of one core)
+seeding: retries=0 failures=0
+churn: intended=175.00/s (10500 events), achieved=139.43/s (8366 ok, 0 failed)
+exited_entries_first_list: 100000
+violations: duplicate=0, missing=0
+cleanup: ok (terminated=114183/114183, remaining=0, in_doubt=0, errors=0)
+
+=== grid/hist-10k.1.jsonl ===
+params: resources=10000 history=10000 viewers=10 duration=60.0s interval=2.0s detail=2 event_rate=100.0/s burst=10.0x/5.0s seed=1
+latencies in ms (act = actual-send, int = intended-send); vm = viewer-minute
+route             n  err  act_p50  act_p95  act_p99  act_max  int_p50  int_p95  int_p99  int_max  req/vm     mean_B    max_B         B/vm
+--------------  ---  ---  -------  -------  -------  -------  -------  -------  -------  -------  ------  ---------  -------  -----------
+sandboxes_list  300    0    57.51   403.30   638.01   788.59    59.05   404.62   638.62   790.14    30.0  4599950.5  5210163  137998515.3
+workers_list    299    0     7.34   357.41   539.08   919.77        -        -        -        -    29.9     2682.0     2682      80191.8
+sandbox_detail  596    0     7.56   376.21   688.91   800.65        -        -        -        -    59.6      410.0      410      24436.0
+list send lateness ms p50=1.78 p99=18.84 max=40.55; list reads checked=60
+act_p50 ms by half of the window (first / second): sandboxes_list=41.35 / 178.68, workers_list=0.84 / 148.81, sandbox_detail=0.37 / 148.07
+dropped_polls: 0
+harness: cpu 8.27 core-s over 60.00 s (13.8% of one core)
+seeding: retries=0 failures=0
+churn: intended=175.00/s (10500 events), achieved=145.75/s (8745 ok, 0 failed)
+exited_entries_first_list: 10000
+violations: duplicate=0, missing=0
+cleanup: ok (terminated=24373/24373, remaining=0, in_doubt=0, errors=0)
+
+=== grid/hist-10k.2.jsonl ===
+params: resources=10000 history=10000 viewers=10 duration=60.0s interval=2.0s detail=2 event_rate=100.0/s burst=10.0x/5.0s seed=2
+latencies in ms (act = actual-send, int = intended-send); vm = viewer-minute
+route             n  err  act_p50  act_p95  act_p99  act_max  int_p50  int_p95  int_p99  int_max  req/vm     mean_B    max_B         B/vm
+--------------  ---  ---  -------  -------  -------  -------  -------  -------  -------  -------  ------  ---------  -------  -----------
+sandboxes_list  300    0    62.09   514.00   654.58   850.52    66.06   514.67   655.40   852.08    30.0  4594146.3  5201545  137824389.1
+workers_list    299    0     5.79   416.38   669.21   912.97        -        -        -        -    29.9     2682.0     2682      80191.8
+sandbox_detail  596    0     7.44   404.91   604.66   819.10        -        -        -        -    59.6      410.0      410      24436.0
+list send lateness ms p50=1.59 p99=19.71 max=29.81; list reads checked=60
+act_p50 ms by half of the window (first / second): sandboxes_list=41.64 / 210.37, workers_list=0.81 / 152.77, sandbox_detail=0.42 / 150.22
+dropped_polls: 0
+harness: cpu 8.00 core-s over 60.00 s (13.3% of one core)
+seeding: retries=0 failures=0
+churn: intended=175.00/s (10500 events), achieved=143.05/s (8583 ok, 0 failed)
+exited_entries_first_list: 10000
+violations: duplicate=0, missing=0
+cleanup: ok (terminated=24292/24292, remaining=0, in_doubt=0, errors=0)
+
+=== grid/hist-10k.3.jsonl ===
+params: resources=10000 history=10000 viewers=10 duration=60.0s interval=2.0s detail=2 event_rate=100.0/s burst=10.0x/5.0s seed=3
+latencies in ms (act = actual-send, int = intended-send); vm = viewer-minute
+route             n  err  act_p50  act_p95  act_p99  act_max  int_p50  int_p95  int_p99  int_max  req/vm     mean_B    max_B         B/vm
+--------------  ---  ---  -------  -------  -------  -------  -------  -------  -------  -------  ------  ---------  -------  -----------
+sandboxes_list  300    0    54.49   386.95   633.31   739.74    56.50   387.84   634.53   740.65    30.0  4601065.7  5212968  138031971.0
+workers_list    300    0     3.82   441.90   667.08   878.95        -        -        -        -    30.0     2682.0     2682      80460.0
+sandbox_detail  596    0     7.98   384.26   565.32   752.32        -        -        -        -    59.6      409.9      410      24429.7
+list send lateness ms p50=1.90 p99=17.90 max=22.22; list reads checked=60
+act_p50 ms by half of the window (first / second): sandboxes_list=40.77 / 207.75, workers_list=0.61 / 148.28, sandbox_detail=0.33 / 138.68
+dropped_polls: 0
+harness: cpu 7.88 core-s over 60.00 s (13.1% of one core)
+seeding: retries=0 failures=0
+churn: intended=175.00/s (10500 events), achieved=146.23/s (8774 ok, 0 failed)
+exited_entries_first_list: 10000
+violations: duplicate=0, missing=0
+cleanup: ok (terminated=24387/24387, remaining=0, in_doubt=0, errors=0)
+
+=== grid/rate-10.1.jsonl ===
+params: resources=10000 history=0 viewers=10 duration=60.0s interval=2.0s detail=2 event_rate=10.0/s burst=10.0x/5.0s seed=1
+latencies in ms (act = actual-send, int = intended-send); vm = viewer-minute
+route             n  err  act_p50  act_p95  act_p99  act_max  int_p50  int_p95  int_p99  int_max  req/vm     mean_B    max_B        B/vm
+--------------  ---  ---  -------  -------  -------  -------  -------  -------  -------  -------  ------  ---------  -------  ----------
+sandboxes_list  300    0    15.51    19.09    22.51   222.90    17.57    21.13    23.79   224.50    30.0  1740357.0  1807488  52210708.8
+workers_list    300    0     0.55     1.02     4.69    32.77        -        -        -        -    30.0     2682.0     2682     80460.0
+sandbox_detail  600    0     0.18     0.74     3.82    30.62        -        -        -        -    60.0      407.8      410     24470.2
+list send lateness ms p50=2.05 p99=2.16 max=17.72; list reads checked=60
+act_p50 ms by half of the window (first / second): sandboxes_list=15.15 / 15.98, workers_list=0.57 / 0.53, sandbox_detail=0.18 / 0.19
+dropped_polls: 0
+harness: cpu 2.18 core-s over 60.00 s (3.6% of one core)
+seeding: retries=0 failures=0
+churn: intended=17.50/s (1050 events), achieved=17.50/s (1050 ok, 0 failed)
+exited_entries_first_list: 0
+violations: duplicate=0, missing=0
+cleanup: ok (terminated=10525/10525, remaining=0, in_doubt=0, errors=0)
+
+=== grid/rate-10.2.jsonl ===
+params: resources=10000 history=0 viewers=10 duration=60.0s interval=2.0s detail=2 event_rate=10.0/s burst=10.0x/5.0s seed=2
+latencies in ms (act = actual-send, int = intended-send); vm = viewer-minute
+route             n  err  act_p50  act_p95  act_p99  act_max  int_p50  int_p95  int_p99  int_max  req/vm     mean_B    max_B        B/vm
+--------------  ---  ---  -------  -------  -------  -------  -------  -------  -------  -------  ------  ---------  -------  ----------
+sandboxes_list  300    0    15.59    20.09    22.75    35.05    17.68    21.80    24.59    47.63    30.0  1740358.6  1807488  52210757.2
+workers_list    300    0     0.50     1.11     1.81     3.23        -        -        -        -    30.0     2682.0     2682     80460.0
+sandbox_detail  600    0     0.18     0.56     0.79     4.06        -        -        -        -    60.0      407.9      410     24471.0
+list send lateness ms p50=2.06 p99=2.22 max=12.57; list reads checked=60
+act_p50 ms by half of the window (first / second): sandboxes_list=14.67 / 16.39, workers_list=0.48 / 0.52, sandbox_detail=0.17 / 0.18
+dropped_polls: 0
+harness: cpu 2.17 core-s over 60.00 s (3.6% of one core)
+seeding: retries=0 failures=0
+churn: intended=17.50/s (1050 events), achieved=17.50/s (1050 ok, 0 failed)
+exited_entries_first_list: 0
+violations: duplicate=0, missing=0
+cleanup: ok (terminated=10525/10525, remaining=0, in_doubt=0, errors=0)
+
+=== grid/rate-10.3.jsonl ===
+params: resources=10000 history=0 viewers=10 duration=60.0s interval=2.0s detail=2 event_rate=10.0/s burst=10.0x/5.0s seed=3
+latencies in ms (act = actual-send, int = intended-send); vm = viewer-minute
+route             n  err  act_p50  act_p95  act_p99  act_max  int_p50  int_p95  int_p99  int_max  req/vm     mean_B    max_B        B/vm
+--------------  ---  ---  -------  -------  -------  -------  -------  -------  -------  -------  ------  ---------  -------  ----------
+sandboxes_list  300    0    14.70    16.68    21.97    23.82    16.80    18.87    23.20    39.61    30.0  1740361.3  1807488  52210838.3
+workers_list    300    0     0.45     0.72     0.89     2.76        -        -        -        -    30.0     2682.0     2682     80460.0
+sandbox_detail  600    0     0.17     0.39     0.66     4.11        -        -        -        -    60.0      407.9      410     24472.0
+list send lateness ms p50=2.07 p99=2.29 max=16.75; list reads checked=60
+act_p50 ms by half of the window (first / second): sandboxes_list=14.12 / 15.15, workers_list=0.45 / 0.43, sandbox_detail=0.17 / 0.17
+dropped_polls: 0
+harness: cpu 2.01 core-s over 60.00 s (3.4% of one core)
+seeding: retries=0 failures=0
+churn: intended=17.50/s (1050 events), achieved=17.50/s (1050 ok, 0 failed)
+exited_entries_first_list: 0
+violations: duplicate=0, missing=0
+cleanup: ok (terminated=10525/10525, remaining=0, in_doubt=0, errors=0)
+
+=== grid/rate-1000.1.jsonl ===
+params: resources=10000 history=0 viewers=10 duration=60.0s interval=2.0s detail=2 event_rate=1000.0/s burst=10.0x/5.0s seed=1
+latencies in ms (act = actual-send, int = intended-send); vm = viewer-minute
+route             n  err  act_p50  act_p95  act_p99  act_max  int_p50  int_p95  int_p99  int_max  req/vm     mean_B    max_B        B/vm
+--------------  ---  ---  -------  -------  -------  -------  -------  -------  -------  -------  ------  ---------  -------  ----------
+sandboxes_list  300    0   154.68   428.32   582.36   910.56   156.53   430.53   584.61   911.66    30.0  2425646.9  3168151  72769407.6
+workers_list    299    0   146.03   487.71   631.19   697.87        -        -        -        -    29.9     2682.0     2682     80191.8
+sandbox_detail  595    0   137.00   435.58   688.32   874.87        -        -        -        -    59.5      408.4      410     24298.8
+list send lateness ms p50=1.35 p99=13.62 max=42.14; list reads checked=60
+act_p50 ms by half of the window (first / second): sandboxes_list=147.53 / 170.86, workers_list=147.77 / 139.42, sandbox_detail=136.25 / 137.32
+dropped_polls: 0
+harness: cpu 8.91 core-s over 60.00 s (14.8% of one core)
+seeding: retries=0 failures=0
+churn: intended=1750.00/s (105000 events), achieved=201.93/s (12116 ok, 0 failed)
+exited_entries_first_list: 0
+violations: duplicate=0, missing=0
+cleanup: ok (terminated=16058/16058, remaining=0, in_doubt=0, errors=0)
+
+=== grid/rate-1000.2.jsonl ===
+params: resources=10000 history=0 viewers=10 duration=60.0s interval=2.0s detail=2 event_rate=1000.0/s burst=10.0x/5.0s seed=2
+latencies in ms (act = actual-send, int = intended-send); vm = viewer-minute
+route             n  err  act_p50  act_p95  act_p99  act_max  int_p50  int_p95  int_p99  int_max  req/vm     mean_B    max_B        B/vm
+--------------  ---  ---  -------  -------  -------  -------  -------  -------  -------  -------  ------  ---------  -------  ----------
+sandboxes_list  300    0   168.17   638.83  1115.97  2769.97   179.23  2010.06  3125.37  3406.04    30.0  2281314.8  2921677  68439445.1
+workers_list    300    0   149.39   667.49  1605.39  2807.25        -        -        -        -    30.0     2682.0     2682     80460.0
+sandbox_detail  598    0   152.85   620.06  1163.38  2102.78        -        -        -        -    59.8      408.3      410     24415.4
+list send lateness ms p50=1.25 p99=2873.41 max=3132.03; list reads checked=60
+act_p50 ms by half of the window (first / second): sandboxes_list=176.15 / 155.15, workers_list=164.58 / 144.06, sandbox_detail=163.31 / 140.72
+dropped_polls: 0
+harness: cpu 7.55 core-s over 60.00 s (12.6% of one core)
+seeding: retries=0 failures=0
+churn: intended=1750.00/s (105000 events), achieved=170.33/s (10220 ok, 0 failed)
+exited_entries_first_list: 1
+violations: duplicate=0, missing=0
+cleanup: ok (terminated=15110/15110, remaining=0, in_doubt=0, errors=0)
+
+=== grid/rate-1000.3.jsonl ===
+params: resources=10000 history=0 viewers=10 duration=60.0s interval=2.0s detail=2 event_rate=1000.0/s burst=10.0x/5.0s seed=3
+latencies in ms (act = actual-send, int = intended-send); vm = viewer-minute
+route             n  err  act_p50  act_p95  act_p99  act_max  int_p50  int_p95  int_p99  int_max  req/vm     mean_B    max_B        B/vm
+--------------  ---  ---  -------  -------  -------  -------  -------  -------  -------  -------  ------  ---------  -------  ----------
+sandboxes_list  300    0   156.49   447.25   644.37  1123.13   157.84   448.90   645.53  1124.93    30.0  2412558.1  3153782  72376741.7
+workers_list    300    0   140.89   435.23   638.63   898.31        -        -        -        -    30.0     2682.0     2682     80460.0
+sandbox_detail  599    0   136.10   443.17   672.13  1201.96        -        -        -        -    59.9      408.1      410     24443.9
+list send lateness ms p50=1.33 p99=11.78 max=36.20; list reads checked=60
+act_p50 ms by half of the window (first / second): sandboxes_list=161.70 / 150.47, workers_list=147.06 / 136.49, sandbox_detail=134.26 / 139.17
+dropped_polls: 0
+harness: cpu 7.98 core-s over 60.00 s (13.3% of one core)
+seeding: retries=0 failures=0
+churn: intended=1750.00/s (105000 events), achieved=200.88/s (12053 ok, 0 failed)
+exited_entries_first_list: 1
+violations: duplicate=0, missing=0
+cleanup: ok (terminated=16027/16027, remaining=0, in_doubt=0, errors=0)
+
+=== grid/res-100k.1.jsonl ===
+params: resources=100000 history=0 viewers=10 duration=60.0s interval=2.0s detail=2 event_rate=100.0/s burst=10.0x/5.0s seed=1
+latencies in ms (act = actual-send, int = intended-send); vm = viewer-minute
+route             n  err  act_p50  act_p95  act_p99  act_max  int_p50  int_p95  int_p99  int_max  req/vm      mean_B     max_B         B/vm
+--------------  ---  ---  -------  -------  -------  -------  -------  -------  -------  -------  ------  ----------  --------  -----------
+sandboxes_list  300    0   301.69   897.83  1200.73  1946.74   321.71  1176.83  2197.15  3204.99    30.0  17430677.4  18044115  522920322.0
+workers_list    297    0   104.50   562.29  1018.70  1832.12        -        -        -        -    29.7      2690.0      2690      79893.0
+sandbox_detail  594    0   101.76   475.66  1011.83  2150.79        -        -        -        -    59.4       409.9       412      24347.4
+list send lateness ms p50=1.70 p99=1873.60 max=2615.11; list reads checked=60
+act_p50 ms by half of the window (first / second): sandboxes_list=231.78 / 365.56, workers_list=11.16 / 143.95, sandbox_detail=8.34 / 144.88
+dropped_polls: 0
+harness: cpu 21.37 core-s over 60.00 s (35.6% of one core)
+seeding: retries=33 failures=0
+churn: intended=175.00/s (10500 events), achieved=144.95/s (8697 ok, 0 failed)
+exited_entries_first_list: 1
+violations: duplicate=0, missing=0
+cleanup: ok (terminated=104349/104349, remaining=0, in_doubt=0, errors=0)
+
+=== grid/res-100k.2.jsonl ===
+params: resources=100000 history=0 viewers=10 duration=60.0s interval=2.0s detail=2 event_rate=100.0/s burst=10.0x/5.0s seed=2
+latencies in ms (act = actual-send, int = intended-send); vm = viewer-minute
+route             n  err  act_p50  act_p95  act_p99  act_max  int_p50  int_p95  int_p99  int_max  req/vm      mean_B     max_B         B/vm
+--------------  ---  ---  -------  -------  -------  -------  -------  -------  -------  -------  ------  ----------  --------  -----------
+sandboxes_list  275    0   272.30   845.98  2389.64  2694.34   283.28  1142.75  4928.89  5845.79    27.5  17355319.6  17783355  477271288.4
+workers_list    274    1    28.11   619.72  2426.74  5090.38        -        -        -        -    27.4      2681.2      2690      73465.5
+sandbox_detail  538    0    18.32   729.42  2497.93  4876.78        -        -        -        -    53.8       409.8       412      22048.4
+list send lateness ms p50=1.85 p99=3231.11 max=4526.97; list reads checked=56
+act_p50 ms by half of the window (first / second): sandboxes_list=201.08 / 446.78, workers_list=4.67 / 209.32, sandbox_detail=4.18 / 201.06
+dropped_polls: 25
+harness: cpu 18.52 core-s over 60.00 s (30.9% of one core)
+seeding: retries=116 failures=0
+churn: intended=175.00/s (10500 events), achieved=109.05/s (6543 ok, 4 failed)
+exited_entries_first_list: 2
+violations: duplicate=0, missing=0
+cleanup: incomplete (terminated=103273/103273, remaining=0, in_doubt=1, errors=1)
+
+=== grid/res-100k.3.jsonl ===
+params: resources=100000 history=0 viewers=10 duration=60.0s interval=2.0s detail=2 event_rate=100.0/s burst=10.0x/5.0s seed=3
+latencies in ms (act = actual-send, int = intended-send); vm = viewer-minute
+route             n  err  act_p50  act_p95  act_p99  act_max  int_p50  int_p95  int_p99  int_max  req/vm      mean_B     max_B         B/vm
+--------------  ---  ---  -------  -------  -------  -------  -------  -------  -------  -------  ------  ----------  --------  -----------
+sandboxes_list  300    0   252.51   589.78   747.32   981.91   267.11   620.89   748.22   984.92    30.0  17418529.8  17993770  522555893.6
+workers_list    299    0    21.72   432.33   825.95   907.94        -        -        -        -    29.9      2690.0      2690      80431.0
+sandbox_detail  592    0    25.17   427.33   645.65   913.66        -        -        -        -    59.2       409.8       412      24263.0
+list send lateness ms p50=1.72 p99=90.67 max=111.75; list reads checked=60
+act_p50 ms by half of the window (first / second): sandboxes_list=186.63 / 341.02, workers_list=1.01 / 159.05, sandbox_detail=0.39 / 164.49
+dropped_polls: 0
+harness: cpu 19.29 core-s over 60.00 s (32.2% of one core)
+seeding: retries=0 failures=0
+churn: intended=175.00/s (10500 events), achieved=138.02/s (8281 ok, 0 failed)
+exited_entries_first_list: 4
+violations: duplicate=0, missing=0
+cleanup: ok (terminated=104141/104141, remaining=0, in_doubt=0, errors=0)
+
+=== grid/res-1k.1.jsonl ===
+params: resources=1000 history=0 viewers=10 duration=60.0s interval=2.0s detail=2 event_rate=100.0/s burst=10.0x/5.0s seed=1
+latencies in ms (act = actual-send, int = intended-send); vm = viewer-minute
+route             n  err  act_p50  act_p95  act_p99  act_max  int_p50  int_p95  int_p99  int_max  req/vm    mean_B    max_B        B/vm
+--------------  ---  ---  -------  -------  -------  -------  -------  -------  -------  -------  ------  --------  -------  ----------
+sandboxes_list  300    0     8.23   360.82   593.24   894.69    10.29   361.83   594.53   896.83    30.0  608284.6  1209973  18248537.5
+workers_list    298    0     9.92   393.87   806.09   999.77        -        -        -        -    29.8    2674.0     2674     79685.2
+sandbox_detail  595    0     5.07   383.32   607.77   949.30        -        -        -        -    59.5     405.7      408     24136.3
+list send lateness ms p50=1.54 p99=2.18 max=12.85; list reads checked=60
+act_p50 ms by half of the window (first / second): sandboxes_list=4.26 / 145.09, workers_list=3.34 / 158.60, sandbox_detail=0.66 / 160.46
+dropped_polls: 0
+harness: cpu 4.88 core-s over 60.00 s (8.1% of one core)
+seeding: retries=0 failures=0
+churn: intended=175.00/s (10500 events), achieved=143.30/s (8598 ok, 0 failed)
+exited_entries_first_list: 0
+violations: duplicate=0, missing=0
+cleanup: ok (terminated=5299/5299, remaining=0, in_doubt=0, errors=0)
+
+=== grid/res-1k.2.jsonl ===
+params: resources=1000 history=0 viewers=10 duration=60.0s interval=2.0s detail=2 event_rate=100.0/s burst=10.0x/5.0s seed=2
+latencies in ms (act = actual-send, int = intended-send); vm = viewer-minute
+route             n  err  act_p50  act_p95  act_p99  act_max  int_p50  int_p95  int_p99  int_max  req/vm    mean_B    max_B        B/vm
+--------------  ---  ---  -------  -------  -------  -------  -------  -------  -------  -------  ------  --------  -------  ----------
+sandboxes_list  300    0    12.26   493.89   836.49  1108.90    13.75   496.81   838.19  1109.98    30.0  585795.7  1123406  17573872.1
+workers_list    299    0    23.65   457.31   957.34  2478.91        -        -        -        -    29.9    2674.0     2674     79952.6
+sandbox_detail  592    0     8.41   449.46   814.11  1217.85        -        -        -        -    59.2     406.5      497     24064.8
+list send lateness ms p50=1.69 p99=2.44 max=179.27; list reads checked=60
+act_p50 ms by half of the window (first / second): sandboxes_list=4.39 / 175.68, workers_list=3.65 / 167.41, sandbox_detail=0.56 / 178.35
+dropped_polls: 0
+harness: cpu 4.29 core-s over 60.00 s (7.2% of one core)
+seeding: retries=0 failures=0
+churn: intended=175.00/s (10500 events), achieved=131.53/s (7892 ok, 0 failed)
+exited_entries_first_list: 0
+violations: duplicate=0, missing=0
+cleanup: ok (terminated=4946/4946, remaining=0, in_doubt=0, errors=0)
+
+=== grid/res-1k.3.jsonl ===
+params: resources=1000 history=0 viewers=10 duration=60.0s interval=2.0s detail=2 event_rate=100.0/s burst=10.0x/5.0s seed=3
+latencies in ms (act = actual-send, int = intended-send); vm = viewer-minute
+route             n  err  act_p50  act_p95  act_p99  act_max  int_p50  int_p95  int_p99  int_max  req/vm    mean_B    max_B        B/vm
+--------------  ---  ---  -------  -------  -------  -------  -------  -------  -------  -------  ------  --------  -------  ----------
+sandboxes_list  300    0    12.26   370.72   608.68   759.99    13.39   371.85   609.92   760.91    30.0  620254.9  1237744  18607646.4
+workers_list    299    0    15.41   399.94   599.79   891.00        -        -        -        -    29.9    2674.0     2674     79952.6
+sandbox_detail  596    0     4.66   346.87   571.58   668.31        -        -        -        -    59.6     406.4      495     24222.9
+list send lateness ms p50=1.74 p99=2.38 max=9.60; list reads checked=60
+act_p50 ms by half of the window (first / second): sandboxes_list=4.42 / 139.67, workers_list=3.64 / 145.41, sandbox_detail=0.64 / 144.51
+dropped_polls: 0
+harness: cpu 4.98 core-s over 60.00 s (8.3% of one core)
+seeding: retries=0 failures=0
+churn: intended=175.00/s (10500 events), achieved=146.85/s (8811 ok, 0 failed)
+exited_entries_first_list: 0
+violations: duplicate=0, missing=0
+cleanup: ok (terminated=5406/5406, remaining=0, in_doubt=0, errors=0)
+
+=== grid/view-1.1.jsonl ===
+params: resources=10000 history=0 viewers=1 duration=60.0s interval=2.0s detail=2 event_rate=100.0/s burst=10.0x/5.0s seed=1
+latencies in ms (act = actual-send, int = intended-send); vm = viewer-minute
+route            n  err  act_p50  act_p95  act_p99  act_max  int_p50  int_p95  int_p99  int_max  req/vm     mean_B    max_B        B/vm
+--------------  --  ---  -------  -------  -------  -------  -------  -------  -------  -------  ------  ---------  -------  ----------
+sandboxes_list  30    0    24.00   238.00   481.97   481.97    25.24   239.33   493.20   493.20    30.0  2110578.5  2698074  63317354.0
+workers_list    30    0     2.94   300.49   346.33   346.33        -        -        -        -    30.0     2682.0     2682     80460.0
+sandbox_detail  60    0    80.44   313.65   662.98   662.98        -        -        -        -    60.0      408.2      410     24490.0
+list send lateness ms p50=1.62 p99=11.23 max=11.23; list reads checked=30
+act_p50 ms by half of the window (first / second): sandboxes_list=17.58 / 138.68, workers_list=0.53 / 144.14, sandbox_detail=0.35 / 176.46
+dropped_polls: 0
+harness: cpu 4.68 core-s over 60.00 s (7.8% of one core)
+seeding: retries=0 failures=0
+churn: intended=175.00/s (10500 events), achieved=145.08/s (8705 ok, 0 failed)
+exited_entries_first_list: 0
+violations: duplicate=0, missing=0
+cleanup: ok (terminated=14353/14353, remaining=0, in_doubt=0, errors=0)
+
+=== grid/view-1.2.jsonl ===
+params: resources=10000 history=0 viewers=1 duration=60.0s interval=2.0s detail=2 event_rate=100.0/s burst=10.0x/5.0s seed=2
+latencies in ms (act = actual-send, int = intended-send); vm = viewer-minute
+route            n  err  act_p50  act_p95  act_p99  act_max  int_p50  int_p95  int_p99  int_max  req/vm     mean_B    max_B        B/vm
+--------------  --  ---  -------  -------  -------  -------  -------  -------  -------  -------  ------  ---------  -------  ----------
+sandboxes_list  30    0    29.32   444.94   585.74   585.74    31.36   445.39   587.19   587.19    30.0  2107647.6  2679064  63229428.0
+workers_list    30    0    31.66   293.39   351.43   351.43        -        -        -        -    30.0     2682.0     2682     80460.0
+sandbox_detail  60    0    11.87   402.50   527.68   527.68        -        -        -        -    60.0      408.2      410     24492.0
+list send lateness ms p50=1.73 p99=19.94 max=19.94; list reads checked=30
+act_p50 ms by half of the window (first / second): sandboxes_list=18.61 / 121.72, workers_list=1.01 / 141.53, sandbox_detail=0.46 / 110.54
+dropped_polls: 0
+harness: cpu 4.84 core-s over 60.00 s (8.1% of one core)
+seeding: retries=0 failures=0
+churn: intended=175.00/s (10500 events), achieved=142.33/s (8540 ok, 0 failed)
+exited_entries_first_list: 0
+violations: duplicate=0, missing=0
+cleanup: ok (terminated=14270/14270, remaining=0, in_doubt=0, errors=0)
+
+=== grid/view-1.3.jsonl ===
+params: resources=10000 history=0 viewers=1 duration=60.0s interval=2.0s detail=2 event_rate=100.0/s burst=10.0x/5.0s seed=3
+latencies in ms (act = actual-send, int = intended-send); vm = viewer-minute
+route            n  err  act_p50  act_p95  act_p99  act_max  int_p50  int_p95  int_p99  int_max  req/vm     mean_B    max_B        B/vm
+--------------  --  ---  -------  -------  -------  -------  -------  -------  -------  -------  ------  ---------  -------  ----------
+sandboxes_list  30    0    24.28   310.48   371.63   371.63    24.61   311.87   372.85   372.85    30.0  2117687.1  2717236  63530613.0
+workers_list    30    0     3.49   336.64   415.32   415.32        -        -        -        -    30.0     2682.0     2682     80460.0
+sandbox_detail  60    0     2.93   413.60   502.09   502.09        -        -        -        -    60.0      408.1      410     24488.0
+list send lateness ms p50=1.39 p99=22.77 max=22.77; list reads checked=30
+act_p50 ms by half of the window (first / second): sandboxes_list=16.19 / 141.31, workers_list=0.52 / 128.80, sandbox_detail=0.18 / 131.53
+dropped_polls: 0
+harness: cpu 4.77 core-s over 60.00 s (8.0% of one core)
+seeding: retries=0 failures=0
+churn: intended=175.00/s (10500 events), achieved=148.02/s (8881 ok, 0 failed)
+exited_entries_first_list: 0
+violations: duplicate=0, missing=0
+cleanup: ok (terminated=14441/14441, remaining=0, in_doubt=0, errors=0)
+
+=== grid/view-100.1.jsonl ===
+params: resources=10000 history=0 viewers=100 duration=60.0s interval=2.0s detail=2 event_rate=100.0/s burst=10.0x/5.0s seed=1
+latencies in ms (act = actual-send, int = intended-send); vm = viewer-minute
+route              n  err  act_p50  act_p95  act_p99  act_max  int_p50  int_p95  int_p99  int_max  req/vm     mean_B    max_B        B/vm
+--------------  ----  ---  -------  -------  -------  -------  -------  -------  -------  -------  ------  ---------  -------  ----------
+sandboxes_list  3000    0   187.71  1049.36  2270.03  4573.63   234.84  4924.27  6558.38  8329.79    30.0  2091732.7  2672593  62751981.4
+workers_list    2992    0   167.60   821.65  1857.66  4555.34        -        -        -        -    29.9     2682.0     2682     80245.4
+sandbox_detail  5949    0   161.66   818.90  1722.89  4046.07        -        -        -        -    59.5      407.8      497     24262.0
+list send lateness ms p50=1.59 p99=5941.56 max=7807.45; list reads checked=60
+act_p50 ms by half of the window (first / second): sandboxes_list=175.36 / 197.77, workers_list=164.48 / 170.77, sandbox_detail=152.40 / 168.04
+dropped_polls: 0
+harness: cpu 15.01 core-s over 60.00 s (25.0% of one core)
+seeding: retries=0 failures=0
+churn: intended=175.00/s (10500 events), achieved=134.63/s (8078 ok, 0 failed)
+exited_entries_first_list: 0
+violations: duplicate=0, missing=0
+cleanup: ok (terminated=14039/14039, remaining=0, in_doubt=0, errors=0)
+
+=== grid/view-100.2.jsonl ===
+params: resources=10000 history=0 viewers=100 duration=60.0s interval=2.0s detail=2 event_rate=100.0/s burst=10.0x/5.0s seed=2
+latencies in ms (act = actual-send, int = intended-send); vm = viewer-minute
+route              n  err  act_p50  act_p95  act_p99  act_max  int_p50  int_p95  int_p99  int_max  req/vm     mean_B    max_B        B/vm
+--------------  ----  ---  -------  -------  -------  -------  -------  -------  -------  -------  ------  ---------  -------  ----------
+sandboxes_list  3000    0    25.79   430.26   666.11  1115.70    28.58   433.74   667.58  1116.77    30.0  2120277.2  2705457  63608316.8
+workers_list    2993    0     4.48   409.39   664.11  1340.78        -        -        -        -    29.9     2682.0     2682     80272.3
+sandbox_detail  5961    0     4.05   409.37   672.63  1824.88        -        -        -        -    59.6      408.0      410     24321.9
+list send lateness ms p50=1.99 p99=10.82 max=334.19; list reads checked=60
+act_p50 ms by half of the window (first / second): sandboxes_list=17.65 / 197.32, workers_list=0.57 / 176.53, sandbox_detail=0.30 / 171.77
+dropped_polls: 0
+harness: cpu 14.49 core-s over 60.00 s (24.2% of one core)
+seeding: retries=64 failures=0
+churn: intended=175.00/s (10500 events), achieved=139.63/s (8378 ok, 0 failed)
+exited_entries_first_list: 1
+violations: duplicate=0, missing=0
+cleanup: ok (terminated=14189/14189, remaining=0, in_doubt=0, errors=0)
+
+=== grid/view-100.3.jsonl ===
+params: resources=10000 history=0 viewers=100 duration=60.0s interval=2.0s detail=2 event_rate=100.0/s burst=10.0x/5.0s seed=3
+latencies in ms (act = actual-send, int = intended-send); vm = viewer-minute
+route              n  err  act_p50  act_p95  act_p99  act_max  int_p50  int_p95  int_p99  int_max  req/vm     mean_B    max_B        B/vm
+--------------  ----  ---  -------  -------  -------  -------  -------  -------  -------  -------  ------  ---------  -------  ----------
+sandboxes_list  3000    0    25.31   457.58   656.16  1528.22    27.38   459.43   657.14  1528.92    30.0  2120348.6  2705724  63610458.2
+workers_list    2994    0     4.23   421.07   641.53  1266.87        -        -        -        -    29.9     2682.0     2682     80299.1
+sandbox_detail  5964    0     3.70   421.01   635.71  1176.32        -        -        -        -    59.6      408.0      499     24335.0
+list send lateness ms p50=1.46 p99=9.05 max=298.66; list reads checked=60
+act_p50 ms by half of the window (first / second): sandboxes_list=17.84 / 202.55, workers_list=0.59 / 169.58, sandbox_detail=0.32 / 165.43
+dropped_polls: 0
+harness: cpu 14.26 core-s over 60.00 s (23.8% of one core)
+seeding: retries=0 failures=0
+churn: intended=175.00/s (10500 events), achieved=139.17/s (8350 ok, 0 failed)
+exited_entries_first_list: 0
+violations: duplicate=0, missing=0
+cleanup: ok (terminated=14175/14175, remaining=0, in_doubt=0, errors=0)
+```
+
+</details>
+
+## Build-context upload: one tar stream against per-file digests, client and receiver on two machines (`context_upload/run.py`)
+
+What it costs to get a build context from a client to the content store, for the two transports #1581 asks about:
+one streamed tar (`PUT /v1/contexts/tar`, plain or zstd level 1 or 3) and per-file digests (`POST
+/v1/contexts/missing`, `PUT /v1/contexts/files`, `POST /v1/contexts/commit`, without and with a stat cache on the
+client). The receiver is storage's interim `serve-contexts` (`crates/rvisor-image/examples/serve-contexts/`) over
+plain HTTP/1.1 with a local-directory store. This is a transport-only record: no image build follows the upload.
+
+- **Command:** on the client machine, once per tree,
+  `python3 crates/rvisor-bench/context_upload/run.py --tree small --repeats 3 --remote-shell 'ssh -o BatchMode=yes
+  <receiver>' --remote-bin <path>/serve-contexts --remote-listen <the receiver's private address> --remote-dir <an
+  absolute directory on the receiver> --run-dir <directory> --out <directory>/results.json`, and the same with
+  `--tree mixed`, one after the other. Scale 1.0, seed 1. One invocation runs every variant on a fresh and on a
+  warmed connection through every scenario, three times, each `(variant, connection, repeat)` against its own new
+  receiver process and empty store, in an order that rotates between repeats; every upload is a new Python process.
+  The receiver was built with `cargo build --release -p rvisor-image --example serve-contexts`.
+- **Commit:** `3f9251f7` (`main`) for the harness and for the receiver.
+- **Toolchain & profile:** Python 3.14.10 (standard library only, its own `compression.zstd`); `rustc 1.100.0
+  (0ef1bc386 2026-11-09)`, release profile, for the receiver.
+- **Machines:** two shared x86-64 cloud virtual machines on one private network, both Ubuntu 24.04.5, Linux 7.0.0,
+  ext4 on NVMe. Client: 192 vCPUs (Intel Xeon 6975P-C, 2 threads per core), 371 GiB. Receiver: 96 vCPUs (the same
+  CPU model, 1 thread per core), 743 GiB; the store is a directory on its disk. Between them: 0.21 to 0.45 ms
+  round trip (five pings), and one TCP connection carries 4.96 Gbit/s (592 MiB/s; 2 GiB sent three times with a
+  few lines of Python that are not committed, so that figure is context and not a result). Other leads' work ran
+  on both: the client's 1-minute load average was 32 when the `small` run started, 30 when `mixed` started and 5
+  when it ended; the receiver's was between 5 and 14. Not bare metal and not idle; the range over the runs is part
+  of every figure.
+
+The trees (`README.md` has the generator): `small` is 20,000 compressible text files of 1 to 8 KiB (78 MiB);
+`mixed` is 40 incompressible files of 4 to 64 MiB and 2,000 text files (1.08 GiB). Scenarios run in this order on
+one store: `cold` (empty store), `unchanged`, `small_edit` (one small file changed), `mtimes` (every modification
+time changed, no content: what a fresh checkout looks like), and on `mixed` also `middle_edit` (bytes changed in
+the middle of one large file) and `front_grow` (bytes added at the front of one). The harness reads the whole
+tree once after generating it, after every mutation and after every restore, so no figure includes a cold page
+cache.
+
+### Wall, CPU and bytes per upload
+
+Median (minimum..maximum) over six uploads: three repeats on a fresh connection and three on a warmed one, which
+the raw output keeps apart. Wire bytes and store bytes were identical in all six in every cell. "Receiver CPU" is
+the receiver process's own CPU time across the upload. "New in store" is what the receiver wrote to the store.
+
+`small` tree, 120 uploads:
+
+| scenario | variant | wall ms | client CPU ms | receiver CPU ms | sent | new in store | requests | files sent / skipped |
+|---|---|---|---|---|---|---|---|---|
+| cold | tar/none | 954 (928..988) | 773 (758..789) | 282 (276..295) | 92.9 MiB | 80.3 MiB | 1 | 20000 / 0 |
+| unchanged | tar/none | 912 (904..937) | 772 (764..796) | 250 (236..257) | 92.9 MiB | 0 B | 1 | 20000 / 0 |
+| small_edit | tar/none | 908 (902..949) | 764 (760..779) | 244 (229..257) | 92.9 MiB | 10.2 MiB | 1 | 20000 / 0 |
+| mtimes | tar/none | 912 (903..928) | 770 (757..782) | 246 (237..257) | 92.9 MiB | 2.2 MiB | 1 | 20000 / 0 |
+| cold | tar/zstd-1 | 1034 (1014..1041) | 854 (841..866) | 284 (281..292) | 7.4 MiB | 80.3 MiB | 1 | 20000 / 0 |
+| unchanged | tar/zstd-1 | 1003 (984..1024) | 859 (846..866) | 253 (252..258) | 7.4 MiB | 0 B | 1 | 20000 / 0 |
+| small_edit | tar/zstd-1 | 1005 (979..1015) | 860 (840..872) | 250 (246..253) | 7.4 MiB | 10.2 MiB | 1 | 20000 / 0 |
+| mtimes | tar/zstd-1 | 1004 (988..1015) | 855 (846..874) | 251 (247..266) | 7.4 MiB | 2.2 MiB | 1 | 20000 / 0 |
+| cold | tar/zstd-3 | 1061 (1037..1136) | 887 (866..960) | 284 (279..290) | 7.1 MiB | 80.3 MiB | 1 | 20000 / 0 |
+| unchanged | tar/zstd-3 | 1022 (1004..1047) | 885 (867..905) | 253 (248..259) | 7.1 MiB | 0 B | 1 | 20000 / 0 |
+| small_edit | tar/zstd-3 | 1033 (1009..1038) | 885 (868..895) | 252 (246..257) | 7.1 MiB | 10.2 MiB | 1 | 20000 / 0 |
+| mtimes | tar/zstd-3 | 1029 (1020..1046) | 888 (875..906) | 250 (245..252) | 7.1 MiB | 2.2 MiB | 1 | 20000 / 0 |
+| cold | digests/nocache | 1581 (1512..1836) | 947 (934..987) | 866 (850..880) | 82.5 MiB | 158.3 MiB | 3 | 20000 / 0 |
+| unchanged | digests/nocache | 897 (863..904) | 634 (623..647) | 257 (231..267) | 4.4 MiB | 0 B | 2 | 0 / 20000 |
+| small_edit | digests/nocache | 888 (869..933) | 629 (625..644) | 254 (236..270) | 4.4 MiB | 10.2 MiB | 3 | 1 / 19999 |
+| mtimes | digests/nocache | 882 (866..904) | 625 (619..645) | 251 (243..264) | 4.4 MiB | 2.2 MiB | 2 | 0 / 20000 |
+| cold | digests/cache | 1656 (1533..1771) | 969 (944..1038) | 871 (852..958) | 82.5 MiB | 158.3 MiB | 3 | 20000 / 0 |
+| unchanged | digests/cache | 451 (443..461) | 199 (191..211) | 244 (234..262) | 4.4 MiB | 0 B | 2 | 0 / 20000 |
+| small_edit | digests/cache | 456 (443..580) | 196 (191..211) | 249 (241..259) | 4.4 MiB | 10.2 MiB | 3 | 1 / 19999 |
+| mtimes | digests/cache | 947 (927..1151) | 685 (682..895) | 249 (242..259) | 4.4 MiB | 2.2 MiB | 2 | 0 / 20000 |
+
+`mixed` tree, 180 uploads:
+
+| scenario | variant | wall ms | client CPU ms | receiver CPU ms | sent | new in store | requests | files sent / skipped |
+|---|---|---|---|---|---|---|---|---|
+| cold | tar/none | 1963 (1939..2201) | 582 (531..613) | 1163 (1099..1240) | 1.1 GiB | 1.1 GiB | 1 | 2040 / 0 |
+| unchanged | tar/none | 1934 (1932..2217) | 576 (506..637) | 664 (615..753) | 1.1 GiB | 0 B | 1 | 2040 / 0 |
+| small_edit | tar/none | 1939 (1937..1942) | 525 (503..550) | 675 (622..767) | 1.1 GiB | 8.1 MiB | 1 | 2040 / 0 |
+| mtimes | tar/none | 1940 (1933..1953) | 581 (499..617) | 709 (635..768) | 1.1 GiB | 238.5 KiB | 1 | 2040 / 0 |
+| middle_edit | tar/none | 1937 (1935..1950) | 545 (501..645) | 712 (635..797) | 1.1 GiB | 8.2 MiB | 1 | 2040 / 0 |
+| front_grow | tar/none | 1936 (1933..1943) | 568 (544..611) | 697 (638..719) | 1.1 GiB | 13.6 MiB | 1 | 2040 / 0 |
+| cold | tar/zstd-1 | 1954 (1943..1961) | 931 (865..1006) | 1214 (1112..1299) | 1.1 GiB | 1.1 GiB | 1 | 2040 / 0 |
+| unchanged | tar/zstd-1 | 1947 (1940..2127) | 922 (909..1028) | 731 (659..809) | 1.1 GiB | 0 B | 1 | 2040 / 0 |
+| small_edit | tar/zstd-1 | 1946 (1943..1949) | 927 (891..1021) | 734 (694..829) | 1.1 GiB | 8.1 MiB | 1 | 2040 / 0 |
+| mtimes | tar/zstd-1 | 1945 (1941..1948) | 954 (881..987) | 765 (668..851) | 1.1 GiB | 238.5 KiB | 1 | 2040 / 0 |
+| middle_edit | tar/zstd-1 | 1945 (1943..1951) | 908 (880..993) | 749 (662..880) | 1.1 GiB | 8.2 MiB | 1 | 2040 / 0 |
+| front_grow | tar/zstd-1 | 1943 (1941..1964) | 918 (889..941) | 762 (672..917) | 1.1 GiB | 13.6 MiB | 1 | 2040 / 0 |
+| cold | tar/zstd-3 | 1956 (1946..1961) | 1058 (1003..1284) | 1102 (1028..1270) | 1.1 GiB | 1.1 GiB | 1 | 2040 / 0 |
+| unchanged | tar/zstd-3 | 1946 (1944..1949) | 1120 (1057..1454) | 743 (682..818) | 1.1 GiB | 0 B | 1 | 2040 / 0 |
+| small_edit | tar/zstd-3 | 1952 (1948..1965) | 1144 (1064..1214) | 788 (700..834) | 1.1 GiB | 8.1 MiB | 1 | 2040 / 0 |
+| mtimes | tar/zstd-3 | 1949 (1947..1971) | 1094 (1073..1205) | 737 (684..853) | 1.1 GiB | 238.5 KiB | 1 | 2040 / 0 |
+| middle_edit | tar/zstd-3 | 1948 (1945..1952) | 1074 (1052..1373) | 735 (695..793) | 1.1 GiB | 8.2 MiB | 1 | 2040 / 0 |
+| front_grow | tar/zstd-3 | 1949 (1944..2117) | 1103 (1046..1296) | 751 (697..803) | 1.1 GiB | 13.6 MiB | 1 | 2040 / 0 |
+| cold | digests/nocache | 4220 (3969..4368) | 1436 (1391..1482) | 2479 (2346..2808) | 1.1 GiB | 2.1 GiB | 3 | 2040 / 0 |
+| unchanged | digests/nocache | 1436 (1403..1694) | 923 (906..930) | 507 (482..533) | 463.1 KiB | 0 B | 2 | 0 / 2040 |
+| small_edit | digests/nocache | 1439 (1399..1502) | 915 (897..933) | 509 (489..537) | 470.1 KiB | 8.1 MiB | 3 | 1 / 2039 |
+| mtimes | digests/nocache | 1415 (1400..1489) | 923 (897..930) | 501 (479..552) | 463.1 KiB | 238.5 KiB | 2 | 0 / 2040 |
+| middle_edit | digests/nocache | 1461 (1445..1777) | 925 (903..934) | 513 (499..542) | 13.6 MiB | 21.4 MiB | 3 | 1 / 2039 |
+| front_grow | digests/nocache | 1476 (1448..1708) | 921 (901..939) | 514 (504..567) | 13.9 MiB | 27.0 MiB | 3 | 1 / 2039 |
+| cold | digests/cache | 4088 (3984..5285) | 1445 (1424..1481) | 2401 (2340..3599) | 1.1 GiB | 2.1 GiB | 3 | 2040 / 0 |
+| unchanged | digests/cache | 542 (500..635) | 19 (18..19) | 521 (479..605) | 463.1 KiB | 0 B | 2 | 0 / 2040 |
+| small_edit | digests/cache | 537 (507..614) | 19 (19..19) | 517 (484..591) | 470.1 KiB | 8.1 MiB | 3 | 1 / 2039 |
+| mtimes | digests/cache | 1471 (1416..1599) | 923 (905..938) | 549 (477..652) | 463.1 KiB | 238.5 KiB | 2 | 0 / 2040 |
+| middle_edit | digests/cache | 548 (540..697) | 35 (34..35) | 506 (494..646) | 13.6 MiB | 21.4 MiB | 3 | 1 / 2039 |
+| front_grow | digests/cache | 559 (543..721) | 36 (35..38) | 498 (495..659) | 13.9 MiB | 27.0 MiB | 3 | 1 / 2039 |
+
+In all 300 uploads the listing fetched back from the receiver matched the tree's manifest, the context id was the
+same across variants for the same scenario, and no connection was re-opened.
+
+### What Is Decided vs Open
+
+Each comparison below is between variants inside one invocation, and "separate" means the six-run ranges of the
+two variants do not overlap.
+
+- **Supported: a repeat upload should use digests with the stat cache.** For an unchanged tree and for one small
+  file changed, it took 451 and 456 ms against 912 and 908 ms for plain tar on `small` (0.50 of tar, separate),
+  and 542 and 537 ms against 1,934 and 1,939 ms on `mixed` (0.28, separate). After an edit to one large file it
+  took 548 and 559 ms against 1,937 and 1,936 ms. It sent 4.4 MiB where tar sent 92.9 MiB, and 463 KiB to
+  13.9 MiB where tar sent 1.1 GiB.
+- **Supported on this link: on `small` the gain is the stat cache, not the bytes.** Digests without the cache took as long as
+  plain tar on `small` for every repeat scenario (0.97 to 0.98, ranges overlap) while sending 21 times fewer
+  bytes: on this link reading and hashing 20,000 files costs what sending them costs. On `mixed` it took 0.73 to
+  0.76 of tar (separate).
+- **Supported on this link and a local store: the first upload is cheaper as one tar stream, with the receiver
+  as it is.** Cold, digests took 1.66 to 1.74 times plain tar on `small` and 2.1 to 2.2 times on `mixed`
+  (separate), with about three and two times the receiver CPU and twice the bytes written to the store (158.3
+  against 80.3 MiB, 2.1 against 1.1 GiB).
+  The doubled store and the re-read in `commit` are storage's to change (#1804), and this row is the baseline for
+  that change.
+- **Supported: a repeat upload's floor is the receiver's `commit`, not the client.** With the cache and nothing
+  to send, the client used 19 ms of CPU on `mixed` and waited 524 ms (median, both requests together) for the
+  receiver, which used 521 ms of CPU; on `small` 245 ms of 451 ms was that wait. Also #1804.
+- **Supported: after a fresh checkout the stat cache gives nothing, and digests still send almost nothing.** With
+  every modification time changed the cached variant took 947 ms against 882 ms without the cache on `small`
+  (separate, the cache is slower) and 1,471 against 1,415 ms on `mixed` (overlap); both still sent 4.4 MiB and
+  463 KiB.
+- **On this link only: compression costs time and buys nothing.** zstd level 1 added 8 to 11% to tar's wall on
+  `small` in every scenario (separate) while cutting the bytes from 92.9 to 7.4 MiB; level 3 added 11 to 14%
+  over plain tar (separate) for 7.1 MiB, and its range overlaps level 1's in three of the four scenarios. On
+  `mixed` every tar upload took 1.93 to 1.96 s at the median whatever the compression: 1.1 GiB at the
+  rate one connection carries between these machines. Nothing here says what compression is worth on a slower
+  link, which is where a developer's first upload happens.
+- **Not visible here: a warmed connection.** The three fresh and the three warmed uploads overlap in 48 of the 50
+  pairs (the two that do not: `small` `mtimes` plain tar, 912..928 against 903..912 ms, apart by under a
+  millisecond; `mixed` `middle_edit` cached digests, 552..697 against 540..544 ms). With a third of a millisecond
+  between the machines and no TLS there is little to save.
+- **Open: the default for a first upload over a slow link.** Cold, the digest client sends the 78 MiB of text
+  uncompressed (82.5 MiB) where compressed tar sends 7.4 MiB. A rate-limited link in this harness would say
+  whether the digest client should compress file bodies or the first upload should be a tar. Devex's proposed
+  default for the SDK goes on #1366 with this record.
+- **Open: whether a tar upload leaves the per-file blobs a later digest upload would find.** Every variant here
+  has its own store, so the harness cannot tell; a first upload by tar followed by repeats by digests depends on
+  it.
+
+### Not Measured Here
+
+- An object store behind the receiver: there is no lasting bucket to measure against (asked on #1669). The store
+  was a local directory, as storage asked for the first record.
+- TLS, a slow or lossy link, a client on a laptop, arm64, Python before 3.14 (which has no zstd).
+- A build after the upload, a rebuild on another worker, and the check of the resulting image: the submit route
+  is not on `main`. #1581 asks for these and they are still owed.
+- A cold page cache on the client, more than three repeats, idle machines.
+
+<details>
+<summary>Raw `run.py` output, `--tree small` (harness and receiver 3f9251f7, click to expand)</summary>
+
+```text
+tree=small scale=1.0 seed=1 repeats=3 python=3.14.10 receiver=remote(non-loopback)
+scenario    variant          conn               wall(ms)           cli_cpu(ms)           srv_cpu(ms)                     wire_tx                      store_put  req  sent/skip  rss(MiB)    walk/read/hash/cmp/send/wait(ms)
+----------  ---------------  -----  --------------------  --------------------  --------------------  --------------------------  -----------------------------  ---  ---------  --------  ----------------------------------
+cold        tar/none         fresh  970.4 (934.0..988.1)  783.4 (762.4..789.0)  279.6 (276.3..291.7)  92.9MiB (92.9MiB..92.9MiB)     80.3MiB (80.3MiB..80.3MiB)    1    20000/0      98.2   100.2/240.7/0.00/0.00/448.5/180.8
+cold        tar/none         warm   941.4 (927.7..966.9)  761.5 (758.4..782.6)  284.2 (276.4..295.4)  92.9MiB (92.9MiB..92.9MiB)     80.3MiB (80.3MiB..80.3MiB)    1    20000/0      98.2   101.3/232.8/0.00/0.00/432.3/179.6
+cold        tar/zstd-1       fresh     1033 (1022..1041)  854.5 (854.4..857.2)  282.1 (280.9..292.5)     7.4MiB (7.4MiB..7.4MiB)     80.3MiB (80.3MiB..80.3MiB)    1    20000/0      98.2    98.7/237.2/0.00/99.5/418.6/176.7
+cold        tar/zstd-1       warm      1035 (1014..1039)  845.7 (840.6..866.4)  285.3 (282.3..289.4)     7.4MiB (7.4MiB..7.4MiB)     80.3MiB (80.3MiB..80.3MiB)    1    20000/0      90.9   100.5/236.0/0.00/98.5/413.1/172.5
+cold        tar/zstd-3       fresh     1069 (1037..1136)  894.6 (865.5..959.8)  285.0 (282.3..288.9)     7.1MiB (7.1MiB..7.1MiB)     80.3MiB (80.3MiB..80.3MiB)    1    20000/0      93.2   99.6/246.4/0.00/114.9/433.0/173.3
+cold        tar/zstd-3       warm      1053 (1044..1081)  878.8 (878.1..909.2)  283.0 (279.4..289.9)     7.1MiB (7.1MiB..7.1MiB)     80.3MiB (80.3MiB..80.3MiB)    1    20000/0      94.0  101.0/242.6/0.00/114.7/425.1/171.7
+cold        digests/nocache  fresh     1605 (1548..1836)  956.7 (934.2..986.6)  870.4 (858.1..875.0)  82.5MiB (82.5MiB..82.5MiB)  158.3MiB (158.3MiB..158.3MiB)    3    20000/0      94.8   300.5/392.3/93.7/0.00/454.6/332.9
+cold        digests/nocache  warm      1558 (1512..1764)  937.4 (935.0..959.2)  862.5 (850.4..879.8)  82.5MiB (82.5MiB..82.5MiB)  158.3MiB (158.3MiB..158.3MiB)    3    20000/0      95.3   305.1/380.3/93.6/0.00/478.8/298.7
+cold        digests/cache    fresh     1611 (1533..1717)   964.1 (944.4..1038)  862.2 (852.4..891.8)  82.5MiB (82.5MiB..82.5MiB)  158.3MiB (158.3MiB..158.3MiB)    3    20000/0      95.8   332.2/376.2/93.9/0.00/496.8/303.6
+cold        digests/cache    warm      1701 (1572..1771)  973.6 (963.7..996.6)  877.5 (865.0..957.9)  82.5MiB (82.5MiB..82.5MiB)  158.3MiB (158.3MiB..158.3MiB)    3    20000/0      98.2   328.0/380.0/92.8/0.00/575.9/327.7
+unchanged   tar/none         fresh  912.9 (910.8..916.0)  772.8 (771.1..775.1)  249.2 (235.6..257.3)  92.9MiB (92.9MiB..92.9MiB)                    0B (0B..0B)    1    20000/0      98.2   100.8/236.4/0.00/0.00/433.9/140.1
+unchanged   tar/none         warm   910.2 (904.1..937.1)  766.0 (764.0..795.6)  249.8 (249.5..251.6)  92.9MiB (92.9MiB..92.9MiB)                    0B (0B..0B)    1    20000/0      98.2   101.5/234.9/0.00/0.00/428.5/141.7
+unchanged   tar/zstd-1       fresh    1000 (983.7..1005)  857.3 (846.2..865.9)  252.1 (251.8..258.2)     7.4MiB (7.4MiB..7.4MiB)                    0B (0B..0B)    1    20000/0      98.2   100.2/240.1/0.00/98.7/418.7/138.8
+unchanged   tar/zstd-1       warm      1005 (1000..1024)  860.0 (857.9..866.2)  253.4 (253.2..256.9)     7.4MiB (7.4MiB..7.4MiB)                    0B (0B..0B)    1    20000/0      91.7    99.3/236.9/0.00/99.0/422.7/140.2
+unchanged   tar/zstd-3       fresh     1019 (1004..1026)  881.4 (867.0..888.6)  250.1 (248.0..251.3)     7.1MiB (7.1MiB..7.1MiB)                    0B (0B..0B)    1    20000/0      94.0   99.6/242.9/0.00/115.8/423.5/136.9
+unchanged   tar/zstd-3       warm      1033 (1016..1047)  895.7 (878.3..904.7)  254.6 (254.1..259.0)     7.1MiB (7.1MiB..7.1MiB)                    0B (0B..0B)    1    20000/0      94.8  101.0/246.4/0.00/115.3/432.6/137.5
+unchanged   digests/nocache  fresh  901.2 (863.4..904.3)  635.5 (627.4..638.9)  262.2 (231.3..262.8)     4.4MiB (4.4MiB..4.4MiB)                    0B (0B..0B)    2    0/20000      95.3    289.6/220.3/94.4/0.00/34.0/262.1
+unchanged   digests/nocache  warm   892.5 (879.2..903.4)  631.5 (622.5..647.5)  252.7 (240.5..266.6)     4.4MiB (4.4MiB..4.4MiB)                    0B (0B..0B)    2    0/20000      95.3    288.2/220.2/93.8/0.00/35.9/253.1
+unchanged   digests/cache    fresh  443.6 (442.8..459.2)  193.6 (191.2..205.6)  248.0 (234.1..262.0)     4.4MiB (4.4MiB..4.4MiB)                    0B (0B..0B)    2    0/20000      97.2     166.4/0.00/0.00/0.00/31.5/246.9
+unchanged   digests/cache    warm   457.6 (445.1..460.9)  200.9 (196.3..210.6)  243.6 (240.8..245.0)     4.4MiB (4.4MiB..4.4MiB)                    0B (0B..0B)    2    0/20000      98.2     171.4/0.00/0.00/0.00/38.3/245.2
+small_edit  tar/none         fresh  905.5 (901.6..922.6)  764.4 (760.3..779.4)  241.0 (229.1..245.1)  92.9MiB (92.9MiB..92.9MiB)     10.2MiB (10.2MiB..10.2MiB)    1    20000/0      98.2    99.0/233.2/0.00/0.00/433.0/141.2
+small_edit  tar/none         warm   910.7 (902.3..948.8)  763.9 (763.0..766.6)  245.2 (242.8..256.8)  92.9MiB (92.9MiB..92.9MiB)     10.2MiB (10.2MiB..10.2MiB)    1    20000/0      98.2    99.2/234.1/0.00/0.00/430.7/147.0
+small_edit  tar/zstd-1       fresh    1003 (978.7..1015)  857.6 (840.1..872.3)  249.6 (246.0..253.4)     7.4MiB (7.4MiB..7.4MiB)     10.2MiB (10.2MiB..10.2MiB)    1    20000/0      98.2   102.1/237.9/0.00/99.2/418.9/141.5
+small_edit  tar/zstd-1       warm     1008 (993.7..1009)  863.2 (850.4..866.1)  250.6 (248.6..252.6)     7.4MiB (7.4MiB..7.4MiB)     10.2MiB (10.2MiB..10.2MiB)    1    20000/0      91.7    99.7/241.4/0.00/98.9/422.8/143.3
+small_edit  tar/zstd-3       fresh     1033 (1013..1037)  884.0 (871.8..886.9)  254.1 (249.3..257.3)     7.1MiB (7.1MiB..7.1MiB)     10.2MiB (10.2MiB..10.2MiB)    1    20000/0      94.0  100.4/241.7/0.00/115.1/425.4/149.0
+small_edit  tar/zstd-3       warm      1033 (1009..1038)  894.0 (868.4..894.8)  249.4 (245.7..254.3)     7.1MiB (7.1MiB..7.1MiB)     10.2MiB (10.2MiB..10.2MiB)    1    20000/0      94.8  101.4/245.3/0.00/116.4/427.0/140.8
+small_edit  digests/nocache  fresh  886.8 (869.4..932.6)  626.8 (625.4..635.1)  255.1 (236.0..269.8)     4.4MiB (4.4MiB..4.4MiB)     10.2MiB (10.2MiB..10.2MiB)    3    1/19999      95.3    283.0/219.2/93.5/0.00/35.4/256.7
+small_edit  digests/nocache  warm   889.2 (884.4..926.0)  629.8 (628.7..643.6)  252.8 (238.7..263.1)     4.4MiB (4.4MiB..4.4MiB)     10.2MiB (10.2MiB..10.2MiB)    3    1/19999      95.3    287.9/218.8/93.8/0.00/38.9/255.5
+small_edit  digests/cache    fresh  464.1 (452.1..580.3)  194.2 (191.2..205.7)  255.1 (254.1..258.7)     4.4MiB (4.4MiB..4.4MiB)     10.2MiB (10.2MiB..10.2MiB)    3    1/19999      98.2     168.5/0.09/0.01/0.00/34.3/259.2
+small_edit  digests/cache    warm   443.2 (443.2..460.4)  198.6 (192.9..210.8)  243.7 (240.6..243.8)     4.4MiB (4.4MiB..4.4MiB)     10.2MiB (10.2MiB..10.2MiB)    3    1/19999      98.2     170.4/0.09/0.01/0.00/30.6/245.0
+mtimes      tar/none         fresh  915.0 (912.4..928.4)  773.6 (766.2..781.8)  246.7 (245.5..257.4)  92.9MiB (92.9MiB..92.9MiB)        2.2MiB (2.2MiB..2.2MiB)    1    20000/0      98.2   100.1/238.8/0.00/0.00/435.2/145.8
+mtimes      tar/none         warm   906.2 (903.3..912.0)  766.4 (757.4..772.6)  241.2 (237.2..248.3)  92.9MiB (92.9MiB..92.9MiB)        2.2MiB (2.2MiB..2.2MiB)    1    20000/0      98.2   100.1/237.4/0.00/0.00/428.2/140.0
+mtimes      tar/zstd-1       fresh   993.7 (988.4..1009)  850.6 (845.8..867.2)  250.2 (247.9..251.7)     7.4MiB (7.4MiB..7.4MiB)        2.2MiB (2.2MiB..2.2MiB)    1    20000/0      98.2    98.6/237.4/0.00/97.8/418.1/142.6
+mtimes      tar/zstd-1       warm     1014 (998.3..1015)  856.7 (853.1..874.4)  256.0 (247.2..265.9)     7.4MiB (7.4MiB..7.4MiB)        2.2MiB (2.2MiB..2.2MiB)    1    20000/0      91.7    99.3/239.7/0.00/98.3/419.6/145.3
+mtimes      tar/zstd-3       fresh     1025 (1022..1046)  881.7 (880.4..906.2)  248.5 (247.0..250.9)     7.1MiB (7.1MiB..7.1MiB)        2.2MiB (2.2MiB..2.2MiB)    1    20000/0      94.0  100.4/242.9/0.00/115.0/424.7/142.0
+mtimes      tar/zstd-3       warm      1033 (1020..1043)  894.6 (874.9..903.1)  251.3 (244.6..251.9)     7.1MiB (7.1MiB..7.1MiB)        2.2MiB (2.2MiB..2.2MiB)    1    20000/0      94.8  100.9/246.0/0.00/115.6/429.3/140.0
+mtimes      digests/nocache  fresh  885.2 (879.2..897.9)  626.5 (618.7..630.6)  251.6 (250.1..264.1)     4.4MiB (4.4MiB..4.4MiB)        2.2MiB (2.2MiB..2.2MiB)    2    0/20000      95.3    284.7/218.9/93.2/0.00/35.3/253.0
+mtimes      digests/nocache  warm   874.5 (866.3..904.3)  623.8 (619.7..644.5)  246.8 (242.7..256.8)     4.4MiB (4.4MiB..4.4MiB)        2.2MiB (2.2MiB..2.2MiB)    2    0/20000      95.3    282.7/218.1/93.5/0.00/34.2/248.2
+mtimes      digests/cache    fresh   944.7 (937.7..1151)  684.0 (682.2..895.4)  251.6 (248.9..259.1)     4.4MiB (4.4MiB..4.4MiB)        2.2MiB (2.2MiB..2.2MiB)    2    0/20000      98.2    342.1/219.4/93.1/0.00/33.7/251.9
+mtimes      digests/cache    warm   948.7 (927.1..964.9)  686.1 (681.7..702.7)  242.1 (241.5..248.2)     4.4MiB (4.4MiB..4.4MiB)        2.2MiB (2.2MiB..2.2MiB)    2    0/20000      98.2    353.7/219.7/93.3/0.00/35.8/244.3
+total_wall=314.23s  max_client_peak_rss=98.2 MiB  json=results.json
+```
+
+</details>
+
+<details>
+<summary>Raw `run.py` output, `--tree mixed` (harness and receiver 3f9251f7, click to expand)</summary>
+
+```text
+tree=mixed scale=1.0 seed=1 repeats=3 python=3.14.10 receiver=remote(non-loopback)
+scenario     variant          conn               wall(ms)           cli_cpu(ms)              srv_cpu(ms)                        wire_tx                      store_put  req  sent/skip  rss(MiB)  walk/read/hash/cmp/send/wait(ms)
+-----------  ---------------  -----  --------------------  --------------------  -----------------------  -----------------------------  -----------------------------  ---  ---------  --------  --------------------------------
+cold         tar/none         fresh     1948 (1939..2109)  552.2 (531.0..612.5)  1126.0 (1098.5..1155.9)        1.1GiB (1.1GiB..1.1GiB)        1.1GiB (1.1GiB..1.1GiB)    1     2040/0      33.2    9.23/203.8/0.00/0.00/1720/20.8
+cold         tar/none         warm      1973 (1953..2201)  589.5 (575.0..610.3)  1180.6 (1169.5..1240.1)        1.1GiB (1.1GiB..1.1GiB)        1.1GiB (1.1GiB..1.1GiB)    1     2040/0      33.2    9.62/221.4/0.00/0.00/1731/20.2
+cold         tar/zstd-1       fresh     1956 (1950..1961)   998.5 (865.0..1006)  1248.1 (1111.6..1299.4)        1.1GiB (1.1GiB..1.1GiB)        1.1GiB (1.1GiB..1.1GiB)    1     2040/0      34.7   9.35/235.1/0.00/361.4/1322/21.5
+cold         tar/zstd-1       warm      1953 (1943..1956)  917.9 (875.8..944.4)  1208.5 (1192.3..1219.6)        1.1GiB (1.1GiB..1.1GiB)        1.1GiB (1.1GiB..1.1GiB)    1     2040/0      34.6   8.76/220.6/0.00/339.4/1371/20.9
+cold         tar/zstd-3       fresh     1959 (1950..1961)     1054 (1011..1061)  1042.1 (1027.7..1270.2)        1.1GiB (1.1GiB..1.1GiB)        1.1GiB (1.1GiB..1.1GiB)    1     2040/0      36.1   9.07/213.3/0.00/457.1/1239/22.6
+cold         tar/zstd-3       warm      1953 (1946..1959)     1083 (1003..1284)  1127.5 (1075.9..1146.7)        1.1GiB (1.1GiB..1.1GiB)        1.1GiB (1.1GiB..1.1GiB)    1     2040/0      36.2   9.67/237.1/0.00/466.1/1219/21.3
+cold         digests/nocache  fresh     4249 (3988..4331)     1440 (1391..1482)  2509.0 (2408.9..2807.9)        1.1GiB (1.1GiB..1.1GiB)        2.1GiB (2.1GiB..2.1GiB)    3     2040/0      33.2  77.2/400.4/646.1/0.00/1976/919.9
+cold         digests/nocache  warm      4191 (3969..4368)     1432 (1416..1447)  2448.4 (2346.5..2518.0)        1.1GiB (1.1GiB..1.1GiB)        2.1GiB (2.1GiB..2.1GiB)    3     2040/0      33.2  77.1/436.3/646.6/0.00/2022/906.8
+cold         digests/cache    fresh     4124 (3986..4231)     1456 (1432..1481)  2400.0 (2339.7..2519.6)        1.1GiB (1.1GiB..1.1GiB)        2.1GiB (2.1GiB..2.1GiB)    3     2040/0      33.2  84.7/392.7/647.0/0.00/2112/883.8
+cold         digests/cache    warm      4051 (3984..5285)     1433 (1424..1472)  2401.7 (2362.4..3599.5)        1.1GiB (1.1GiB..1.1GiB)        2.1GiB (2.1GiB..2.1GiB)    3     2040/0      33.2  86.0/393.4/647.8/0.00/1950/992.1
+unchanged    tar/none         fresh     1933 (1932..2217)  539.5 (506.2..637.0)     652.9 (641.5..753.0)        1.1GiB (1.1GiB..1.1GiB)                    0B (0B..0B)    1     2040/0      33.2    9.37/199.9/0.00/0.00/1708/14.8
+unchanged    tar/none         warm      1935 (1932..1951)  577.7 (574.3..592.9)     675.2 (615.2..677.1)        1.1GiB (1.1GiB..1.1GiB)                    0B (0B..0B)    1     2040/0      33.2    9.70/212.8/0.00/0.00/1695/14.8
+unchanged    tar/zstd-1       fresh     1962 (1947..2127)  915.5 (913.8..999.4)     730.7 (701.7..808.7)        1.1GiB (1.1GiB..1.1GiB)                    0B (0B..0B)    1     2040/0      34.6   9.58/217.6/0.00/315.6/1390/14.6
+unchanged    tar/zstd-1       warm      1943 (1940..1947)   928.3 (909.0..1028)     731.3 (658.8..760.9)        1.1GiB (1.1GiB..1.1GiB)                    0B (0B..0B)    1     2040/0      34.7   9.13/213.8/0.00/329.5/1381/14.4
+unchanged    tar/zstd-3       fresh     1946 (1944..1949)     1097 (1057..1171)     740.1 (682.1..813.9)        1.1GiB (1.1GiB..1.1GiB)                    0B (0B..0B)    1     2040/0      36.2   9.60/227.4/0.00/463.0/1223/14.4
+unchanged    tar/zstd-3       warm      1945 (1944..1946)     1123 (1116..1454)     745.5 (726.7..818.5)        1.1GiB (1.1GiB..1.1GiB)                    0B (0B..0B)    1     2040/0      36.2   9.67/244.7/0.00/484.4/1203/14.8
+unchanged    digests/nocache  fresh     1417 (1403..1438)  919.6 (910.0..928.5)     483.4 (481.8..505.8)  463.1KiB (463.1KiB..463.1KiB)                    0B (0B..0B)    2     0/2040      33.2  76.8/204.5/646.7/0.00/3.38/485.0
+unchanged    digests/nocache  warm      1465 (1434..1694)  925.6 (906.2..929.8)     531.4 (507.3..532.7)  463.1KiB (463.1KiB..463.1KiB)                    0B (0B..0B)    2     0/2040      33.2  78.9/200.6/646.9/0.00/3.04/534.7
+unchanged    digests/cache    fresh  552.6 (499.7..561.9)     18.7 (18.0..18.9)     531.9 (479.2..534.4)  463.1KiB (463.1KiB..463.1KiB)                    0B (0B..0B)    2     0/2040      33.2    15.6/0.00/0.00/0.00/3.01/534.0
+unchanged    digests/cache    warm   531.9 (504.6..635.3)     18.5 (18.5..18.8)     509.7 (484.1..604.5)  463.1KiB (463.1KiB..463.1KiB)                    0B (0B..0B)    2     0/2040      33.2    15.8/0.00/0.00/0.00/2.59/513.2
+small_edit   tar/none         fresh     1938 (1937..1939)  523.3 (503.1..534.4)     643.6 (622.2..767.3)        1.1GiB (1.1GiB..1.1GiB)        8.1MiB (8.1MiB..8.1MiB)    1     2040/0      33.2    9.63/196.3/0.00/0.00/1716/18.0
+small_edit   tar/none         warm      1940 (1937..1942)  527.5 (515.2..550.0)     706.5 (624.8..749.2)        1.1GiB (1.1GiB..1.1GiB)        8.1MiB (8.1MiB..8.1MiB)    1     2040/0      33.2    9.68/196.4/0.00/0.00/1714/18.4
+small_edit   tar/zstd-1       fresh     1947 (1944..1949)   948.4 (890.9..1021)     733.5 (732.1..761.4)        1.1GiB (1.1GiB..1.1GiB)        8.1MiB (8.1MiB..8.1MiB)    1     2040/0      34.6   8.95/225.0/0.00/327.5/1369/18.2
+small_edit   tar/zstd-1       warm      1945 (1943..1947)  918.6 (895.5..935.5)     733.9 (694.1..829.1)        1.1GiB (1.1GiB..1.1GiB)        8.1MiB (8.1MiB..8.1MiB)    1     2040/0      34.6   8.83/217.8/0.00/319.5/1383/17.5
+small_edit   tar/zstd-3       fresh     1952 (1951..1956)     1184 (1092..1214)     759.0 (700.4..785.5)        1.1GiB (1.1GiB..1.1GiB)        8.1MiB (8.1MiB..8.1MiB)    1     2040/0      36.2   9.62/240.0/0.00/493.2/1179/17.8
+small_edit   tar/zstd-3       warm      1952 (1948..1965)     1109 (1064..1179)     829.3 (789.6..834.2)        1.1GiB (1.1GiB..1.1GiB)        8.1MiB (8.1MiB..8.1MiB)    1     2040/0      36.1   9.27/239.5/0.00/474.4/1208/17.1
+small_edit   digests/nocache  fresh     1418 (1399..1457)  913.3 (908.1..925.3)     502.3 (488.9..529.0)  470.1KiB (470.1KiB..470.1KiB)        8.1MiB (8.1MiB..8.1MiB)    3     1/2039      33.2  76.4/186.3/646.6/0.00/3.63/504.0
+small_edit   digests/nocache  warm      1472 (1422..1502)  917.6 (896.6..933.4)     516.6 (500.5..536.9)  470.1KiB (470.1KiB..470.1KiB)        8.1MiB (8.1MiB..8.1MiB)    3     1/2039      33.2  77.0/202.0/646.8/0.00/3.08/520.5
+small_edit   digests/cache    fresh  529.9 (506.7..545.1)     19.2 (19.2..19.3)     509.3 (483.5..523.8)  470.1KiB (470.1KiB..470.1KiB)        8.1MiB (8.1MiB..8.1MiB)    3     1/2039      33.2    15.8/0.09/0.01/0.00/2.98/511.1
+small_edit   digests/cache    warm   571.0 (510.6..613.8)     19.2 (19.0..19.2)     549.1 (489.5..591.3)  470.1KiB (470.1KiB..470.1KiB)        8.1MiB (8.1MiB..8.1MiB)    3     1/2039      33.2    15.7/0.08/0.02/0.00/2.76/552.4
+mtimes       tar/none         fresh     1938 (1937..1953)  584.6 (566.8..589.3)     728.5 (649.0..768.2)        1.1GiB (1.1GiB..1.1GiB)  238.5KiB (238.5KiB..238.5KiB)    1     2040/0      33.2    9.66/210.4/0.00/0.00/1701/16.1
+mtimes       tar/none         warm      1941 (1933..1946)  577.9 (499.0..617.1)     700.1 (635.2..718.8)        1.1GiB (1.1GiB..1.1GiB)  238.5KiB (238.5KiB..238.5KiB)    1     2040/0      33.2    9.77/210.3/0.00/0.00/1703/16.4
+mtimes       tar/zstd-1       fresh     1944 (1941..1945)  898.6 (881.3..949.6)     812.7 (792.6..851.0)        1.1GiB (1.1GiB..1.1GiB)  238.5KiB (238.5KiB..238.5KiB)    1     2040/0      34.6   9.10/209.8/0.00/318.4/1391/13.4
+mtimes       tar/zstd-1       warm      1945 (1944..1948)  963.4 (957.8..987.4)     686.8 (667.6..736.5)        1.1GiB (1.1GiB..1.1GiB)  238.5KiB (238.5KiB..238.5KiB)    1     2040/0      33.2   9.17/235.8/0.00/328.9/1357/14.8
+mtimes       tar/zstd-3       fresh     1957 (1948..1971)     1096 (1093..1118)     719.9 (713.9..754.9)        1.1GiB (1.1GiB..1.1GiB)  238.5KiB (238.5KiB..238.5KiB)    1     2040/0      36.1   9.66/227.7/0.00/466.6/1236/15.2
+mtimes       tar/zstd-3       warm      1949 (1947..1949)     1091 (1073..1205)     836.6 (683.5..853.4)        1.1GiB (1.1GiB..1.1GiB)  238.5KiB (238.5KiB..238.5KiB)    1     2040/0      36.2   8.74/235.0/0.00/466.6/1222/14.4
+mtimes       digests/nocache  fresh     1419 (1400..1489)  919.3 (909.4..929.7)     500.6 (479.1..551.8)  463.1KiB (463.1KiB..463.1KiB)  238.5KiB (238.5KiB..238.5KiB)    2     0/2040      33.2  76.6/193.2/647.5/0.00/3.21/503.2
+mtimes       digests/nocache  warm      1411 (1401..1465)  927.3 (896.7..929.4)     501.1 (481.6..532.9)  463.1KiB (463.1KiB..463.1KiB)  238.5KiB (238.5KiB..238.5KiB)    2     0/2040      33.2  78.0/198.4/647.4/0.00/2.96/503.6
+mtimes       digests/cache    fresh     1515 (1424..1599)  927.0 (907.2..938.2)     581.2 (484.8..652.2)  463.1KiB (463.1KiB..463.1KiB)  238.5KiB (238.5KiB..238.5KiB)    2     0/2040      33.2  88.3/188.0/649.0/0.00/3.42/583.4
+mtimes       digests/cache    warm      1426 (1416..1544)  918.9 (904.9..936.2)     517.1 (477.0..604.6)  463.1KiB (463.1KiB..463.1KiB)  238.5KiB (238.5KiB..238.5KiB)    2     0/2040      33.2  86.4/184.3/648.4/0.00/2.95/520.5
+middle_edit  tar/none         fresh     1943 (1935..1950)  567.8 (522.1..644.6)     707.2 (664.5..796.9)        1.1GiB (1.1GiB..1.1GiB)        8.2MiB (8.2MiB..8.2MiB)    1     2040/0      33.2    9.33/210.7/0.00/0.00/1703/15.7
+middle_edit  tar/none         warm      1936 (1936..1938)  517.4 (501.4..606.4)     716.2 (635.1..740.3)        1.1GiB (1.1GiB..1.1GiB)        8.2MiB (8.2MiB..8.2MiB)    1     2040/0      33.2    9.55/199.3/0.00/0.00/1711/15.8
+middle_edit  tar/zstd-1       fresh     1944 (1944..1946)  914.1 (880.4..992.7)     753.1 (718.9..880.5)        1.1GiB (1.1GiB..1.1GiB)        8.2MiB (8.2MiB..8.2MiB)    1     2040/0      34.6   8.75/212.9/0.00/324.0/1382/16.5
+middle_edit  tar/zstd-1       warm      1948 (1943..1951)  901.4 (894.2..953.5)     745.0 (661.7..785.2)        1.1GiB (1.1GiB..1.1GiB)        8.2MiB (8.2MiB..8.2MiB)    1     2040/0      34.7   9.42/215.1/0.00/320.2/1389/14.6
+middle_edit  tar/zstd-3       fresh     1946 (1945..1952)     1062 (1052..1373)     730.7 (706.2..792.7)        1.1GiB (1.1GiB..1.1GiB)        8.2MiB (8.2MiB..8.2MiB)    1     2040/0      36.2   9.49/219.6/0.00/474.6/1241/14.9
+middle_edit  tar/zstd-3       warm      1950 (1945..1951)     1078 (1069..1261)     739.6 (694.9..761.1)        1.1GiB (1.1GiB..1.1GiB)        8.2MiB (8.2MiB..8.2MiB)    1     2040/0      36.2   9.29/232.2/0.00/466.2/1227/14.9
+middle_edit  digests/nocache  fresh     1455 (1445..1777)  923.8 (919.2..930.6)     511.2 (508.5..528.1)     13.6MiB (13.6MiB..13.6MiB)     21.4MiB (21.4MiB..21.4MiB)    3     1/2039      33.2  76.9/199.9/645.9/0.00/21.5/501.0
+middle_edit  digests/nocache  warm      1468 (1454..1481)  926.3 (902.7..934.4)     514.0 (499.3..541.6)     13.6MiB (13.6MiB..13.6MiB)     21.4MiB (21.4MiB..21.4MiB)    3     1/2039      33.2  77.4/194.4/646.0/0.00/52.6/501.7
+middle_edit  digests/cache    fresh  567.2 (551.9..697.0)     35.1 (34.2..35.1)     525.6 (493.6..645.6)     13.6MiB (13.6MiB..13.6MiB)     21.4MiB (21.4MiB..21.4MiB)    3     1/2039      33.2    16.6/3.57/7.69/0.00/29.4/518.8
+middle_edit  digests/cache    warm   541.0 (540.2..544.3)     34.8 (34.5..35.2)     501.5 (495.5..509.8)     13.6MiB (13.6MiB..13.6MiB)     21.4MiB (21.4MiB..21.4MiB)    3     1/2039      33.2    16.3/3.57/7.66/0.00/22.4/492.7
+front_grow   tar/none         fresh     1937 (1935..1941)  576.8 (544.3..611.2)     717.8 (637.5..718.6)        1.1GiB (1.1GiB..1.1GiB)     13.6MiB (13.6MiB..13.6MiB)    1     2040/0      33.2    9.63/201.6/0.00/0.00/1710/15.5
+front_grow   tar/none         warm      1933 (1933..1943)  559.3 (556.7..591.0)     676.0 (662.5..719.1)        1.1GiB (1.1GiB..1.1GiB)     13.6MiB (13.6MiB..13.6MiB)    1     2040/0      33.2    9.80/204.7/0.00/0.00/1703/15.7
+front_grow   tar/zstd-1       fresh     1943 (1941..1945)  902.3 (896.5..933.7)     726.8 (685.6..917.2)        1.1GiB (1.1GiB..1.1GiB)     13.6MiB (13.6MiB..13.6MiB)    1     2040/0      34.6   9.42/212.3/0.00/324.2/1389/15.2
+front_grow   tar/zstd-1       warm      1944 (1942..1964)  937.3 (889.4..941.5)     796.3 (671.7..821.5)        1.1GiB (1.1GiB..1.1GiB)     13.6MiB (13.6MiB..13.6MiB)    1     2040/0      34.7   9.63/233.0/0.00/326.0/1360/14.7
+front_grow   tar/zstd-3       fresh     1950 (1949..1950)     1078 (1057..1296)     799.2 (736.6..803.4)        1.1GiB (1.1GiB..1.1GiB)     13.6MiB (13.6MiB..13.6MiB)    1     2040/0      36.1   9.51/222.5/0.00/466.9/1235/15.2
+front_grow   tar/zstd-3       warm      1945 (1944..2117)     1128 (1046..1139)     748.1 (696.7..753.2)        1.1GiB (1.1GiB..1.1GiB)     13.6MiB (13.6MiB..13.6MiB)    1     2040/0      36.2   9.40/240.5/0.00/470.6/1210/15.2
+front_grow   digests/nocache  fresh     1463 (1448..1708)  927.9 (914.7..930.9)     505.0 (503.7..523.0)     13.9MiB (13.9MiB..13.9MiB)     27.0MiB (27.0MiB..27.0MiB)    3     1/2039      33.2  76.8/199.9/646.0/0.00/20.0/506.1
+front_grow   digests/nocache  warm      1490 (1453..1566)  914.2 (901.4..938.5)     539.1 (505.6..566.5)     13.9MiB (13.9MiB..13.9MiB)     27.0MiB (27.0MiB..27.0MiB)    3     1/2039      33.2  75.8/186.2/646.7/0.00/21.5/539.0
+front_grow   digests/cache    fresh  637.5 (543.1..720.8)     36.4 (35.2..37.7)     563.2 (496.2..658.8)     13.9MiB (13.9MiB..13.9MiB)     27.0MiB (27.0MiB..27.0MiB)    3     1/2039      33.2    16.5/4.13/7.83/0.00/21.4/559.1
+front_grow   digests/cache    warm   545.6 (542.9..573.3)     35.6 (34.9..36.2)     495.3 (494.9..500.1)     13.9MiB (13.9MiB..13.9MiB)     27.0MiB (27.0MiB..27.0MiB)    3     1/2039      33.2    15.8/4.07/7.80/0.00/22.7/493.9
+total_wall=695.40s  max_client_peak_rss=36.2 MiB  json=results.json
+```
+
+</details>

@@ -25,8 +25,8 @@ use rvisor_ring::{
 
 use crate::error::{StatusCode, WorkerDataError};
 use crate::mtls::{
-    DEFAULT_DATA_SVID_SHARD, DEFAULT_DATA_TLS_SERVER_NAME, build_data_upstream_client_tls,
-    load_svid_from_pem_files, parse_server_name,
+    DEFAULT_DATA_SVID_SHARD, DEFAULT_DATA_TLS_SERVER_NAME, DEFAULT_SVID_RELOAD_INTERVAL_MS,
+    build_data_upstream_client_tls, map_pem_svid_error, parse_server_name, spawn_tls_reloader,
 };
 use crate::proto::{
     DEFAULT_DATA_MAX_MSG_LEN, DEFAULT_DATA_RING_CAPACITY, DEFAULT_DATA_SPIN_ITERS, RVDR_HEADER_LEN,
@@ -42,7 +42,7 @@ use crate::shm_queue::{
 };
 use crate::shm_ring::{LocalRing, LocalRingSnapshot};
 use crate::upstream::{SocketDataUpstreamRelay, UpstreamEndpoint, parse_endpoint_list};
-use rvisor_infra_svid::{RotatingSvidStore, TrustBundleStore};
+use rvisor_infra_svid::pem::{PemSvidReloader, SvidPemPaths, load_svid_from_pem_files};
 
 /// Socket timeout applied only during the initial Unix-socket `RingPair` `SCM_RIGHTS` handshake.
 const HANDSHAKE_SOCK_TIMEOUT: Duration = Duration::from_secs(5);
@@ -1615,6 +1615,7 @@ pub struct DataRelayTlsCliConfig {
     pub region: String,
     pub shard: String,
     pub server_name: String,
+    pub reload_interval_ms: u64,
 }
 
 /// Validated CLI arguments for [`run_data_relay_main`].
@@ -1661,6 +1662,7 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliParseOutcome, WorkerDataErro
     let mut tls_region: Option<String> = None;
     let mut tls_shard: Option<String> = None;
     let mut tls_server_name: Option<String> = None;
+    let mut tls_reload_interval_ms: Option<u64> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -1764,6 +1766,14 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliParseOutcome, WorkerDataErro
             "--tls-server-name" => {
                 tls_server_name = Some(take_flag_value(args, &mut i, flag, inline_val)?);
             }
+            "--tls-reload-interval-ms" => {
+                let raw = take_flag_value(args, &mut i, flag, inline_val)?;
+                tls_reload_interval_ms = Some(raw.parse().map_err(|e| {
+                    WorkerDataError::InvalidConfig(format!(
+                        "invalid --tls-reload-interval-ms {raw:?}: {e}"
+                    ))
+                })?);
+            }
             other => {
                 return Err(WorkerDataError::InvalidConfig(format!(
                     "unknown CLI argument: {other:?} (try --help)"
@@ -1789,7 +1799,8 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliParseOutcome, WorkerDataErro
         || tls_trust_domain.is_some()
         || tls_region.is_some()
         || tls_shard.is_some()
-        || tls_server_name.is_some();
+        || tls_server_name.is_some()
+        || tls_reload_interval_ms.is_some();
 
     let tls = if any_tls_flag {
         if data_endpoints.is_empty() {
@@ -1878,6 +1889,7 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliParseOutcome, WorkerDataErro
             region,
             shard,
             server_name,
+            reload_interval_ms: tls_reload_interval_ms.unwrap_or(DEFAULT_SVID_RELOAD_INTERVAL_MS),
         })
     } else {
         None
@@ -1912,7 +1924,9 @@ pub fn run_data_relay_main(args: &[String]) -> Result<(), WorkerDataError> {
                  [--data-addr <HOST:PORT[,...]|unix:///PATH>]...\n                     \
                  [--tls-cert <PEM> --tls-key <PEM> --tls-trust-bundle <PEM>\n                      \
                   --tls-trust-domain <DOMAIN> --tls-region <REGION>\n                      \
-                  [--tls-shard <SHARD>] [--tls-server-name <SNI>]]",
+                  [--tls-shard <SHARD>] [--tls-server-name <SNI>]\n                      \
+                  [--tls-reload-interval-ms <MS>]]\n\n\
+                 --tls-reload-interval-ms <MS>  SVID PEM hot-reload poll interval in ms (default: {DEFAULT_SVID_RELOAD_INTERVAL_MS}, 0 disables; SIGHUP always reloads)",
                 env!("CARGO_PKG_VERSION")
             );
             return Ok(());
@@ -1938,30 +1952,38 @@ pub fn run_data_relay_main(args: &[String]) -> Result<(), WorkerDataError> {
     };
 
     let mut daemon = WorkerDataDaemon::new(cfg)?;
+    let mut _tls_reloader = None;
     if !cli.data_endpoints.is_empty() {
         let mut relay = SocketDataUpstreamRelay::new_cluster(cli.data_endpoints)?;
         if let Some(tls) = cli.tls {
-            let (leaf, bundle) = load_svid_from_pem_files(
+            let paths = SvidPemPaths::new(
                 &tls.cert_path,
                 &tls.key_path,
                 &tls.trust_bundle_path,
                 &tls.trust_domain,
-            )?;
-            let resolver = Arc::new(RotatingSvidStore::new(&leaf).map_err(|e| {
-                WorkerDataError::InvalidConfig(format!("failed to initialize SVID store: {e}"))
-            })?);
-            let trust_store = TrustBundleStore::new(bundle);
+            );
+            let loaded =
+                load_svid_from_pem_files(&paths).map_err(|e| map_pem_svid_error(&paths, e))?;
+            let reloader = PemSvidReloader::from_loaded(paths, &loaded);
             let client_cfg = build_data_upstream_client_tls(
-                resolver,
-                trust_store,
+                Arc::clone(reloader.resolver()),
+                reloader.trust_bundle().clone(),
                 &tls.trust_domain,
                 &tls.region,
                 Some(&tls.shard),
             )?;
             let server_name = parse_server_name(&tls.server_name)?;
             relay = relay.with_tls_config(client_cfg, server_name)?;
+            let relay = Arc::new(relay);
+            _tls_reloader = Some(spawn_tls_reloader(
+                reloader,
+                Arc::clone(&relay),
+                tls.reload_interval_ms,
+            )?);
+            daemon = daemon.with_upstream_relay(relay);
+        } else {
+            daemon = daemon.with_upstream_relay(Arc::new(relay));
         }
-        daemon = daemon.with_upstream_relay(Arc::new(relay));
     }
 
     let handle = daemon.start_unix(&cli.listen_path)?;
@@ -1978,8 +2000,10 @@ pub fn run_data_relay_main(args: &[String]) -> Result<(), WorkerDataError> {
         let stdin = std::io::stdin();
         loop {
             match std::io::Read::read(&mut stdin.lock(), &mut buf) {
-                Ok(0) | Err(_) => break,
+                Ok(0) => break,
                 Ok(_) => {}
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(_) => break,
             }
         }
     }

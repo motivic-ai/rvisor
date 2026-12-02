@@ -201,6 +201,8 @@ fn pool(service_id: &str, tid: TenantId, auth_mode: ServiceAuthMode) -> IngressT
         balancing_policy: BalancingPolicy::RoundRobin,
         scale_from_zero: true,
         drain_timeout_ms: 1_000,
+        hold_timeout_ms: None,
+        max_held: None,
         replicas: vec![],
         auth_mode,
     }
@@ -993,5 +995,139 @@ fn retargeted_service_drops_tokens_and_owner_can_still_manage_them() {
     assert_eq!(
         http(addr, "POST", "/v1/services/gone/tokens", Some(&ka), "").status,
         404
+    );
+}
+
+#[test]
+fn retarget_one_sibling_preserves_tokens_and_auth_mode_change_syncs_all_hosts() {
+    let (tenants, ka, _kb) = two_tenants();
+    let api = embedded_api(tenants);
+    let addr = api.local_addr();
+
+    // Two hostnames for service `s1` under tenant 10, starting with bearer_token auth.
+    for host in ["s1a.apps.rvisor.local", "s1b.apps.rvisor.local"] {
+        let r = http(
+            addr,
+            "POST",
+            "/v1/ingress/routes",
+            Some(&ka),
+            &format!(
+                r#"{{"hostname":"{host}","target":{{"kind":"replica_pool","service_id":"s1","network_id":10,"auth_mode":"bearer_token"}}}}"#
+            ),
+        );
+        assert_eq!(r.status, 201, "host={host} body={}", r.body);
+    }
+
+    let svc_tok = json_str(
+        &http(addr, "POST", "/v1/services/s1/tokens", Some(&ka), "").body,
+        "token",
+    )
+    .unwrap();
+    let router_tok_resp = http(
+        addr,
+        "POST",
+        "/v1/internal/services/s1/router-tokens",
+        Some(ADMIN),
+        r#"{"label":"s1-router"}"#,
+    );
+    assert_eq!(router_tok_resp.status, 201, "body={}", router_tok_resp.body);
+    let router_tok = format!(
+        "Bearer {}",
+        json_str(&router_tok_resp.body, "token").unwrap()
+    );
+
+    assert!(allowed(addr, "s1", Some(&svc_tok)));
+    assert!(!allowed(addr, "s1", None));
+
+    // Changing auth_mode to public through hostname B updates hostname A and service-auth
+    // in one version bump without revoking the router token.
+    let flip = http(
+        addr,
+        "PUT",
+        "/v1/ingress/routes",
+        Some(&ka),
+        r#"{"hostname":"s1b.apps.rvisor.local","target":{"kind":"replica_pool","service_id":"s1","auth_mode":"public"}}"#,
+    );
+    assert_eq!(flip.status, 201, "body={}", flip.body);
+    assert!(allowed(addr, "s1", None));
+    for host in ["s1a.apps.rvisor.local", "s1b.apps.rvisor.local"] {
+        let look = http(
+            addr,
+            "GET",
+            &format!("/v1/ingress/lookup?host={host}"),
+            Some(&router_tok),
+            "",
+        );
+        assert_eq!(look.status, 200, "host={host} body={}", look.body);
+        assert_eq!(json_str(&look.body, "auth_mode").as_deref(), Some("public"));
+    }
+
+    // Flipping back to bearer_token through hostname B restores token requirement on both hosts.
+    let flip_back = http(
+        addr,
+        "PUT",
+        "/v1/ingress/routes",
+        Some(&ka),
+        r#"{"hostname":"s1b.apps.rvisor.local","target":{"kind":"replica_pool","service_id":"s1","auth_mode":"bearer_token"}}"#,
+    );
+    assert_eq!(flip_back.status, 201, "body={}", flip_back.body);
+    assert!(!allowed(addr, "s1", None));
+    assert!(allowed(addr, "s1", Some(&svc_tok)));
+
+    // Moving hostname A from s1 to s2 while hostname B still routes to s1 MUST NOT revoke
+    // s1's service tokens or router tokens.
+    let move_a = http(
+        addr,
+        "PUT",
+        "/v1/ingress/routes",
+        Some(&ka),
+        r#"{"hostname":"s1a.apps.rvisor.local","target":{"kind":"replica_pool","service_id":"s2","network_id":10}}"#,
+    );
+    assert_eq!(move_a.status, 201, "body={}", move_a.body);
+    assert!(allowed(addr, "s1", Some(&svc_tok)));
+    assert_eq!(
+        http(
+            addr,
+            "GET",
+            "/v1/ingress/lookup?host=s1b.apps.rvisor.local",
+            Some(&router_tok),
+            ""
+        )
+        .status,
+        200
+    );
+    assert_eq!(
+        http(
+            addr,
+            "GET",
+            "/v1/ingress/lookup?host=s1a.apps.rvisor.local",
+            Some(&router_tok),
+            ""
+        )
+        .status,
+        403
+    );
+
+    // Moving hostname B (the last route of s1) to s2 revokes both s1's service and router tokens.
+    let move_b = http(
+        addr,
+        "PUT",
+        "/v1/ingress/routes",
+        Some(&ka),
+        r#"{"hostname":"s1b.apps.rvisor.local","target":{"kind":"replica_pool","service_id":"s2","network_id":10}}"#,
+    );
+    assert_eq!(move_b.status, 201, "body={}", move_b.body);
+    assert_eq!(verify(addr, "s1", Some(&svc_tok)).status, 404);
+    assert_eq!(api.service_tokens().hashes_for(10, "s1").len(), 0);
+    assert_eq!(
+        http(
+            addr,
+            "GET",
+            "/v1/internal/ingress/service-auth?service_id=s1",
+            Some(&router_tok),
+            ""
+        )
+        .status,
+        401
     );
 }

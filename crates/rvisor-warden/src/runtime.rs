@@ -17,7 +17,7 @@ use rvisor_kernel_core::kind::{AddressSpace, FileContent, Task, ThreadGroup};
 use rvisor_kernel_core::{Platform, VcpuConfig, VcpuId, init_host, try_host};
 use rvisor_kernel_frames::ExtentPool;
 use rvisor_kernel_fs::{CgroupController, VfsSnapshot};
-use rvisor_kernel_mm::MmManager;
+use rvisor_kernel_mm::{MmManager, VmaOrigin};
 use rvisor_kernel_platform::{BackingRegistry, ConsoleSink};
 use rvisor_kernel_sys::{
     ElfLoadSpec, Executable, GuestMm, Kernel, KernelConfig, NewTask, RunLoopError, RunLoopStats,
@@ -44,8 +44,9 @@ use rvisor_warden_snapshot::{
 use crate::cgroup::HostCgroupBridge;
 use crate::error::WardenError;
 use crate::fs_mount::{
-    CONSOLE_FDS_KIND, ConsoleFdSnapshot, PROC_META_KIND, ProcMetaSnapshot, RVFS_FS_KIND,
-    RVPT_TABLE_NAME, RootSource, SandboxFs, SandboxFsConfig, WardenDataFile, WeakMmHost,
+    CONSOLE_FDS_KIND, ConsoleFdSnapshot, ConsoleTtyState, PROC_META_KIND, ProcMetaSnapshot,
+    RVFS_FS_KIND, RVPT_TABLE_NAME, RootSource, SandboxFs, SandboxFsConfig, WardenDataFile,
+    WeakMmHost,
 };
 use crate::guestfs_bridge::{
     ForkTxHandler, WardenGuestSignalSink, WardenGuestTxBackend, WardenGuestTxHandle,
@@ -133,6 +134,10 @@ pub struct SandboxCompletion {
     /// Residual live frames reported by `ExtentPool::live_frames()` after full teardown
     /// (expected to be `0`).
     pub live_frames_after_teardown: usize,
+    /// Exported `RVIM` root image id on guest exit 0 when `export_root_at_exit` was set.
+    pub root_export: Option<Result<BlobId, String>>,
+    /// Summary of any shared volume final publish failure during teardown.
+    pub volume_sync_error: Option<String>,
 }
 
 /// Allocate a process-wide unique [`VcpuId`] so multiple sandboxes or in-process
@@ -274,6 +279,7 @@ const DEFAULT_LEASE_WATCHDOG_POLL: Duration = Duration::from_millis(50);
 /// and guaranteed leak-free kernel + platform stub teardown on normal exit, signal
 /// exit, termination, lease fence expiry, or unexpected drop.
 pub struct RunningSandbox {
+    pub(crate) executor: crate::exec::GuestExecutor,
     quiescence: Arc<QuiescenceDomain>,
     guestfs: Arc<GuestFs>,
     cgroup_controller: Option<Arc<CgroupController>>,
@@ -654,7 +660,15 @@ impl RunningSandbox {
         fs_config.arm64_hwcap2 = hwcap2;
         let image = boot.rootfs.take();
         if let Some(image) = &image {
-            fs_config.root = RootSource::Image(Arc::clone(image) as _);
+            fs_config.root = RootSource::Rvim(Arc::clone(image));
+        }
+        let fs_cwd = fs_config.cwd.take();
+        if let Some(ref dir) = fs_cwd
+            && !dir.starts_with('/')
+        {
+            return Err(WardenError::Cli(format!(
+                "`--cwd` must be an absolute path: `{dir}`"
+            )));
         }
 
         let quiescence = QuiescenceDomain::new();
@@ -675,11 +689,15 @@ impl RunningSandbox {
             Arc::new(WeakMmHost(Arc::downgrade(&mm))),
             fs_config,
         )?;
-        if let Some(image) = &image {
-            let working_dir = &image.reader().config().working_dir;
-            if !working_dir.is_empty() {
-                fs.chdir(&setup_thread, working_dir.as_bytes())?;
-            }
+        let working_dir = fs_cwd.as_deref().or_else(|| {
+            image
+                .as_ref()
+                .map(|i| i.reader().config().working_dir.as_str())
+        });
+        if let Some(dir) = working_dir
+            && !dir.is_empty()
+        {
+            fs.chdir(&setup_thread, dir.as_bytes())?;
         }
         fs.prepare_boot(&setup_thread, &mut boot)?;
         let as_handle = mm.create_address_space(&setup_thread)?;
@@ -723,6 +741,11 @@ impl RunningSandbox {
             let envp_slices: Vec<&[u8]> = boot.envp.iter().map(Vec::as_slice).collect();
             let mut elf_spec = ElfLoadSpec::new(&argv_slices, &envp_slices);
             elf_spec.execfn = Some(&boot.execfn);
+            if exe.is_none() {
+                elf_spec.exe_origin = vfs
+                    .vma_origin_for_path(&setup_thread, fs.fs_ctx(), &boot.execfn)
+                    .map(Arc::new);
+            }
             elf_spec.vdso_base = mm.vdso_base();
             (elf_spec.hwcap, elf_spec.hwcap2) = (hwcap, hwcap2);
             if let Some(h) = try_host() {
@@ -783,6 +806,7 @@ impl RunningSandbox {
             fs,
             guest_cpu,
             recorded_guest_cpu,
+            boot.envp,
             setup_thread,
             as_handle,
             1,
@@ -878,8 +902,83 @@ impl RunningSandbox {
         };
 
         let is_clone = matches!(options.mode, RestoreMode::Clone { .. });
-        let restored =
-            SnapshotEngine::restore_snapshot(store, manifest_id, options, &mut restore_input)?;
+        let manifest = rvisor_warden_snapshot::SnapshotManifest::load(store.as_ref(), manifest_id)?;
+        if is_clone && (!manifest.volume_mounts.is_empty() || !fs_override.volume_mounts.is_empty())
+        {
+            return Err(WardenError::Snapshot(SnapshotError::InvalidArgument(
+                "cloning a sandbox with mounted shared volumes is not supported".into(),
+            )));
+        }
+        crate::volume::check_volume_mounts_match(
+            &manifest.volume_mounts,
+            &fs_override.volume_mounts,
+        )
+        .map_err(|msg| WardenError::Snapshot(SnapshotError::InvalidArgument(msg)))?;
+        if !manifest.volume_mounts.is_empty() {
+            if !manifest.fs_roots.iter().any(|r| r.fs_kind == RVFS_FS_KIND) {
+                return Err(WardenError::Snapshot(SnapshotError::InvalidManifest(
+                    "manifest with volume_mounts requires RVFS0001 VFS state".into(),
+                )));
+            }
+            if fs_override.volume_pager.is_none() {
+                return Err(WardenError::Volume(
+                    "--volume requires --pager-socket".into(),
+                ));
+            }
+        }
+        let mut image_roots = manifest
+            .fs_roots
+            .iter()
+            .filter(|r| r.fs_kind == crate::fs_mount::RVIM_FS_KIND);
+        let root = if let Some(image) = image_roots.next() {
+            if image.mount_path != "/"
+                || image_roots.next().is_some()
+                || !manifest.fs_roots.iter().any(|r| r.fs_kind == RVFS_FS_KIND)
+            {
+                return Err(WardenError::Snapshot(SnapshotError::InvalidManifest(
+                    "invalid image root or missing VFS state".into(),
+                )));
+            }
+            RootSource::Rvim(Arc::new(crate::rootfs::RvimExtentImageSource::load(
+                Arc::clone(store),
+                &image.root_blob,
+            )?))
+        } else {
+            RootSource::Empty
+        };
+        if fs_override.export_root_at_exit && !matches!(root, RootSource::Rvim(_)) {
+            return Err(WardenError::Cli(
+                crate::fs_mount::EXPORT_REQUIRES_RVIM_MSG.into(),
+            ));
+        }
+        let content_host: Arc<dyn rvisor_kernel_fs::FileContentHost> =
+            Arc::new(WeakMmHost(Arc::downgrade(&mm)));
+        let image_root = crate::fs_mount::PreparedImageRoot::new(
+            &quiescence,
+            &setup_thread,
+            Arc::clone(&content_host),
+            &root,
+        )?;
+        let restored = SnapshotEngine::restore_with_image_files(
+            store,
+            manifest_id,
+            manifest,
+            options,
+            &mut restore_input,
+            |ino, map| {
+                let image = image_root.as_ref().ok_or_else(|| {
+                    SnapshotError::InvalidManifest("image mapping requires image root".into())
+                })?;
+                image
+                    .fs
+                    .with_image_file(&setup_thread, u64::from(ino), map)
+                    .map_err(|e| {
+                        SnapshotError::InvalidManifest(format!(
+                            "image mapping for inode {ino}: {e:?}"
+                        ))
+                    })?
+            },
+        )?;
         tasks.drain_deferred_list(&mut restore_deferred, &setup_thread, |_| {});
 
         let recorded_guest_cpu =
@@ -935,6 +1034,7 @@ impl RunningSandbox {
         let (hwcap, hwcap2) = guest_hwcap_pair(&guest_cpu);
         let nic = fs_override.nic;
         let fs_cfg = SandboxFsConfig {
+            root,
             guest: GuestFsConfig::new(restored.effective_job_id, "", "", JobTier::OnDemand)
                 .with_sandbox_epoch(restored.sandbox_epoch),
             arm64_hwcap: hwcap,
@@ -945,6 +1045,10 @@ impl RunningSandbox {
             data_lease_guardian: fs_override.data_lease_guardian,
             data_lease_safety_margin: fs_override.data_lease_safety_margin,
             guest_cgroup_dir: fs_override.guest_cgroup_dir,
+            export_root_at_exit: fs_override.export_root_at_exit,
+            volume_mounts: fs_override.volume_mounts,
+            volume_pager: fs_override.volume_pager,
+            volume_placement_epoch: fs_override.volume_placement_epoch,
             ..SandboxFsConfig::default()
         };
 
@@ -1227,7 +1331,30 @@ impl RunningSandbox {
             )
         };
 
-        // 2. Load optional `/proc` metadata and `console_fds_v1` blobs from `manifest.fs_roots`.
+        let exec_env = if let Some(root) = restored
+            .manifest
+            .fs_roots
+            .iter()
+            .find(|r| r.fs_kind == crate::exec::EXEC_ENV_KIND)
+        {
+            let bytes = store
+                .get_verified(&root.root_blob)
+                .map_err(SnapshotError::from)?;
+            bytes.split(|c| *c == 0).map(<[u8]>::to_vec).collect()
+        } else {
+            Vec::new()
+        };
+        // 2. Load optional `/proc` metadata and `console_fds_v2` blobs from `manifest.fs_roots`.
+        if restored
+            .manifest
+            .fs_roots
+            .iter()
+            .any(|r| r.fs_kind == "proc_meta_v1")
+        {
+            return Err(WardenError::Snapshot(SnapshotError::InvalidManifest(
+                "unsupported proc_meta_v1 blob (expected proc_meta_v2)".into(),
+            )));
+        }
         let proc_meta = match restored
             .manifest
             .fs_roots
@@ -1242,6 +1369,16 @@ impl RunningSandbox {
             }
             None => None,
         };
+        if restored
+            .manifest
+            .fs_roots
+            .iter()
+            .any(|r| r.fs_kind == "console_fds_v1")
+        {
+            return Err(WardenError::Snapshot(SnapshotError::InvalidManifest(
+                "unsupported console_fds_v1 blob (expected console_fds_v2)".into(),
+            )));
+        }
         let console_fds = match restored
             .manifest
             .fs_roots
@@ -1273,16 +1410,24 @@ impl RunningSandbox {
                     "invalid RVFS0001 VFS snapshot: {err}"
                 )))
             })?;
-            let (fs, restored_vfs) = SandboxFs::build_from_vfs_snapshot(
+            let (fs, restored_vfs) = match SandboxFs::restore_with_image_root(
                 &setup_thread,
                 &tasks,
-                Arc::new(WeakMmHost(Arc::downgrade(&mm))),
+                content_host,
+                image_root,
                 fs_cfg,
                 &vfs_snap,
                 init_resources.fs_context_id.max(1),
                 init_resources.fd_table_id.max(1),
                 console_fds.as_ref(),
-            )?;
+            ) {
+                Ok(pair) => pair,
+                Err(err) => {
+                    cleanup_spaces_and_files(mm.as_ref(), &setup_thread);
+                    drop(mm);
+                    return Err(err);
+                }
+            };
 
             // Wire each extra live task's restored FdTable and FsContext (sharing pins).
             let mut extra_tasks = Vec::with_capacity(extra_task_specs.len());
@@ -1320,11 +1465,22 @@ impl RunningSandbox {
             }
             (fs, extra_tasks)
         } else {
+            if let Some(cfds) = console_fds.as_ref()
+                && !matches!(cfds.console_tty, ConsoleTtyState::None)
+            {
+                cleanup_spaces_and_files(mm.as_ref(), &setup_thread);
+                drop(mm);
+                return Err(WardenError::Snapshot(SnapshotError::InvalidManifest(
+                    "console_fds_v2 requires RVFS0001 when console_tty is Live or Closed".into(),
+                )));
+            }
+            let mut legacy_fs_cfg = fs_cfg;
+            legacy_fs_cfg.tty = None;
             let fs = match SandboxFs::build(
                 &setup_thread,
                 &tasks,
                 Arc::new(WeakMmHost(Arc::downgrade(&mm))),
-                fs_cfg,
+                legacy_fs_cfg,
             ) {
                 Ok(fs) => fs,
                 Err(err) => {
@@ -1399,6 +1555,69 @@ impl RunningSandbox {
             preload_report: restored.preload_report,
         };
         fs.register_restored_processes(tgid, &live_tgs, proc_meta.as_ref());
+        if let Some(ref meta) = proc_meta {
+            let vfs = fs.vfs();
+            for entry in &meta.entries {
+                if entry.vmas.is_empty() {
+                    continue;
+                }
+                let Some(&(_, tg_h)) = live_tgs.iter().find(|&&(id, _)| id == entry.tgid) else {
+                    continue;
+                };
+                let space = tasks
+                    .thread_group_meta(&setup_thread, tg_h)
+                    .and_then(|m| tasks.task_handles(&setup_thread, m.leader))
+                    .map(|h| h.address_space)
+                    .filter(|s| s.is_valid())
+                    .or_else(|| {
+                        tasks.thread_group_tasks(tg_h).and_then(|list| {
+                            list.into_iter().find_map(|th| {
+                                tasks
+                                    .task_handles(&setup_thread, th)
+                                    .map(|h| h.address_space)
+                                    .filter(|s| s.is_valid())
+                            })
+                        })
+                    });
+                let Some(space) = space else {
+                    continue;
+                };
+                let origins: Vec<(u64, u64, Arc<VmaOrigin>)> = entry
+                    .vmas
+                    .iter()
+                    .map(|v| {
+                        let orig = if v.dev == 0 && v.ino == 0 && v.path == "[stack]" {
+                            VmaOrigin::stack()
+                        } else if v.dev == 0 && v.ino == 0 && v.path == "[heap]" {
+                            VmaOrigin::heap()
+                        } else if !v.deleted
+                            && v.path.starts_with('/')
+                            && !v.path.starts_with("/memfd:")
+                            && let Some(live) = vfs.vma_origin_for_path(
+                                &setup_thread,
+                                fs.fs_ctx(),
+                                v.path.as_bytes(),
+                            )
+                            && live.dev == v.dev
+                            && live.ino == v.ino
+                        {
+                            Arc::new(live)
+                        } else {
+                            Arc::new(VmaOrigin::new(
+                                v.path.clone(),
+                                v.dev,
+                                v.ino,
+                                Handle::INVALID,
+                                Handle::INVALID,
+                                v.deleted,
+                            ))
+                        };
+                        (v.start, v.end, orig)
+                    })
+                    .collect();
+                let _ = mm.restore_vma_origins(space, &origins);
+            }
+        }
         let extra_tgs: Vec<Handle<ThreadGroup>> = live_tgs
             .iter()
             .filter_map(|&(id, tg)| (id != tgid).then_some(tg))
@@ -1413,6 +1632,7 @@ impl RunningSandbox {
             fs,
             guest_cpu,
             sandbox_guest_cpu,
+            exec_env,
             setup_thread,
             as_handle,
             as_raw_id,
@@ -1443,6 +1663,7 @@ impl RunningSandbox {
         fs: SandboxFs,
         guest_cpu: rvisor_kernel_arch::CpuFeatures,
         recorded_guest_cpu: Option<GuestCpuFeatures>,
+        exec_env: Vec<Vec<u8>>,
         mut setup_thread: RegisteredThread,
         as_handle: Handle<AddressSpace>,
         as_raw_id: u64,
@@ -1496,6 +1717,9 @@ impl RunningSandbox {
         let runner_vdso = VdsoOwner(vdso.clone());
 
         let (init_files, init_fs_ctx) = fs.init_task_files(&setup_thread);
+        if let Some(ctx) = init_fs_ctx {
+            let _ = tasks.swap_fs_context(owner.handle(), ctx);
+        }
         let fs_guard = fs.snapshot_guard();
         let tty = fs.tty_handle();
         let installed_gpus = fs.installed_gpus().map(Arc::downgrade);
@@ -1697,7 +1921,7 @@ impl RunningSandbox {
                     });
                     drop(vcpu_guard);
                     // Init's death SIGKILLs every other task; wait for them all.
-                    join_tasks(&kernel, &spawner, run_res.is_err(), &mut thread);
+                    let leaked_tasks = join_tasks(&kernel, &spawner, run_res.is_err(), &mut thread);
                     thread.while_offline(|| net.shutdown());
 
                     let result = run_res.map(|exit| kernel.init_exit().unwrap_or(exit));
@@ -1707,6 +1931,19 @@ impl RunningSandbox {
                     }
                     runner_exited.store(true, Ordering::Release);
                     close_teardown_gate(&runner_gate, &mut thread);
+                    // Guest tasks are joined and live snapshots are blocked; export before
+                    // teardown releases the page cache and overlay.
+                    let root_export = if fs.export_root_at_exit()
+                        && matches!(result, Ok(TaskExit::Exited(0) | TaskExit::GroupExited(0)))
+                    {
+                        Some(if leaked_tasks == 0 {
+                            export_sandbox_root(&fs, &mut thread).map_err(|e| e.to_string())
+                        } else {
+                            Err(format!("{leaked_tasks} guest task thread(s) still running"))
+                        })
+                    } else {
+                        None
+                    };
                     reap_and_destroy_files(
                         &runner_tasks,
                         mm.as_ref(),
@@ -1719,7 +1956,7 @@ impl RunningSandbox {
                     drop(kernel);
                     drop(spawner);
 
-                    fs.teardown(&thread);
+                    let volume_sync_error = fs.teardown(&thread);
                     // Drop `MmManager` explicitly before sampling `pool.live_frames()` so the
                     // shared trampoline extent is released as well. Because `teardown_gate` is
                     // now closed and `LiveSnapshotState` only holds a `Weak<MmManager>`, the
@@ -1745,6 +1982,8 @@ impl RunningSandbox {
                         result,
                         stats,
                         live_frames_after_teardown,
+                        root_export,
+                        volume_sync_error,
                     });
                 }) {
                 Ok(handle) => handle,
@@ -1768,6 +2007,14 @@ impl RunningSandbox {
         };
 
         drop(platform);
+        let saved_exec_env = exec_env.join(&0u8);
+        let executor = crate::exec::GuestExecutor::new(
+            runner_kernel_weak.clone(),
+            Arc::clone(&quiescence),
+            Arc::clone(&teardown_gate),
+            exec_env,
+            Arc::clone(&exited),
+        );
         let live_snapshot: Arc<dyn LiveSnapshotOps> = Arc::new(LiveSnapshotState {
             tasks: Arc::clone(&tasks),
             quiescence: Arc::clone(&quiescence),
@@ -1784,9 +2031,15 @@ impl RunningSandbox {
             profile_recorder,
             backings,
             fs_guard,
+            exec_env: saved_exec_env,
             guest_cpu: recorded_guest_cpu,
+            #[cfg(test)]
+            test_on_task_capture: None,
+            #[cfg(test)]
+            test_after_vfs_capture: None,
         });
         let mut sandbox = Self {
+            executor,
             quiescence,
             guestfs,
             cgroup_controller,
@@ -1810,6 +2063,16 @@ impl RunningSandbox {
             sandbox.attach_lease_guardian(guardian)?;
         }
         Ok(sandbox)
+    }
+
+    /// Execute a separate guest process in this sandbox and collect both output streams.
+    pub fn exec(&self, request: rvisor_protocol::WardenExec) -> rvisor_protocol::WardenExecResult {
+        self.executor.exec(request)
+    }
+
+    /// Whether this sandbox has a warden-managed console terminal (`--tty`).
+    pub fn has_tty(&self) -> bool {
+        self.tty.is_some()
     }
 
     /// Set the window size of the sandbox's terminal (`SandboxFsConfig::tty`); its
@@ -2187,6 +2450,8 @@ impl RunningSandbox {
                     )),
                     stats: None,
                     live_frames_after_teardown: 0,
+                    root_export: None,
+                    volume_sync_error: None,
                 })
             }
         }
@@ -2232,6 +2497,33 @@ fn close_teardown_gate(gate: &RwLock<bool>, thread: &mut RegisteredThread) {
         let mut w = gate.write().unwrap_or_else(|e| e.into_inner());
         *w = false;
     });
+}
+
+fn export_sandbox_root(
+    fs: &SandboxFs,
+    thread: &mut RegisteredThread,
+) -> Result<BlobId, WardenError> {
+    let (Some(efs), Some(rvim)) = (fs.extent_root(), fs.rvim()) else {
+        return Err(WardenError::Internal(
+            crate::fs_mount::EXPORT_REQUIRES_RVIM_MSG.into(),
+        ));
+    };
+    let delta = crate::rootfs::image_delta(
+        efs,
+        thread,
+        rvim.reader(),
+        &crate::fs_mount::EXPORT_MOUNTPOINTS,
+    )?;
+    // `ImageDelta` owns its bytes, so blocking blob-store I/O runs offline.
+    let committed = thread.while_offline(|| {
+        rvisor_image::commit_image_delta(
+            rvim.store().as_ref(),
+            rvim.reader(),
+            &delta,
+            &rvisor_image::IngestOptions::default(),
+        )
+    })?;
+    Ok(committed.image_id)
 }
 
 fn destroy_file_contents<P: Platform>(
@@ -2382,13 +2674,13 @@ fn join_tasks<P: Platform + 'static>(
     spawner: &WardenSpawner<P>,
     init_failed: bool,
     thread: &mut RegisteredThread,
-) {
+) -> usize {
     let mut deadline: Option<std::time::Instant> = None;
     let mut killed_again = false;
     loop {
         let left = thread.while_offline(|| spawner.join_all(Duration::from_millis(500)));
         if left == 0 {
-            return;
+            return 0;
         }
         if !init_failed && kernel.init_exit().is_none() {
             continue;
@@ -2405,7 +2697,7 @@ fn join_tasks<P: Platform + 'static>(
             continue;
         }
         eprintln!("rvisor-warden: {left} guest task thread(s) did not exit after SIGKILL");
-        return;
+        return left;
     }
 }
 

@@ -1,0 +1,75 @@
+{"trial": 1, "runtime": "runsc", "count": 1, "processes": 7, "pss_mib": 56.658203125, "charged_mib": 37.48828125, "anon_mib": 20.6328125, "file_mib": 0.20703125, "kernel_mib": 4.953125}
+{"trial": 1, "runtime": "runsc", "count": 4, "processes": 28, "pss_mib": 121.63671875, "charged_mib": 128.515625, "anon_mib": 83.6484375, "file_mib": 0.828125, "kernel_mib": 19.73828125}
+{"trial": 1, "runtime": "runsc", "count": 8, "processes": 56, "pss_mib": 206.1240234375, "charged_mib": 233.94921875, "anon_mib": 166.66015625, "file_mib": 1.6640625, "kernel_mib": 39.2421875}
+{"trial": 1, "runtime": "rvisor", "count": 1, "processes": 2, "pss_mib": 11.8447265625, "charged_mib": 6.703125, "anon_mib": 0.0, "file_mib": 0.0, "kernel_mib": 0.0}
+{"trial": 1, "runtime": "rvisor", "count": 4, "processes": 8, "pss_mib": 26.09765625, "charged_mib": 24.55859375, "anon_mib": 13.671875, "file_mib": 2.26171875, "kernel_mib": 1.5078125}
+{"trial": 1, "runtime": "rvisor", "count": 8, "processes": 16, "pss_mib": 44.787109375, "charged_mib": 46.23046875, "anon_mib": 30.671875, "file_mib": 5.96875, "kernel_mib": 3.62890625}
+{"trial": 1, "runtime": "firecracker-128", "count": 1, "processes": 1, "pss_mib": 46.10546875, "charged_mib": 44.265625, "anon_mib": 43.52734375, "file_mib": 0.0078125, "kernel_mib": 0.6171875, "guest_ram_pss_mib": 43.30078125}
+{"trial": 1, "runtime": "firecracker-128", "count": 4, "processes": 4, "pss_mib": 176.7265625, "charged_mib": 176.76171875, "anon_mib": 172.78125, "file_mib": 0.03125, "kernel_mib": 2.4375, "guest_ram_pss_mib": 173.19140625}
+{"trial": 1, "runtime": "firecracker-128", "count": 8, "processes": 8, "pss_mib": 350.921875, "charged_mib": 353.8984375, "anon_mib": 348.265625, "file_mib": 0.0625, "kernel_mib": 4.86328125, "guest_ram_pss_mib": 346.41796875}
+{"trial": 1, "runtime": "firecracker-512", "count": 1, "processes": 1, "pss_mib": 51.85546875, "charged_mib": 50.01171875, "anon_mib": 47.9375, "file_mib": 0.0078125, "kernel_mib": 0.62890625, "guest_ram_pss_mib": 49.04296875}
+{"trial": 1, "runtime": "firecracker-512", "count": 4, "processes": 4, "pss_mib": 199.3515625, "charged_mib": 199.91015625, "anon_mib": 195.3984375, "file_mib": 0.03125, "kernel_mib": 2.51171875, "guest_ram_pss_mib": 195.81640625}
+{"trial": 1, "runtime": "firecracker-512", "count": 8, "processes": 8, "pss_mib": 395.3125, "charged_mib": 398.68359375, "anon_mib": 392.65625, "file_mib": 0.0625, "kernel_mib": 4.98828125, "guest_ram_pss_mib": 390.8046875}
+{"trial": 1, "runtime": "native", "count": 1, "processes": 1, "pss_mib": 0.63671875, "charged_mib": 0.12109375, "anon_mib": 0.0, "file_mib": 0.0, "kernel_mib": 0.0}
+{"trial": 1, "runtime": "native", "count": 4, "processes": 4, "pss_mib": 0.78515625, "charged_mib": 0.87109375, "anon_mib": 0.0, "file_mib": 0.0, "kernel_mib": 0.0}
+{"trial": 1, "runtime": "native", "count": 8, "processes": 8, "pss_mib": 0.98828125, "charged_mib": 1.37109375, "anon_mib": 0.0, "file_mib": 0.0, "kernel_mib": 0.0}
+{"trial": 2, "runtime": "rvisor", "count": 1, "processes": 2, "pss_mib": 11.931640625, "charged_mib": 6.6171875, "anon_mib": 0.0, "file_mib": 0.0, "kernel_mib": 0.0}
+{"trial": 2, "runtime": "rvisor", "count": 4, "processes": 8, "pss_mib": 26.310546875, "charged_mib": 24.74609375, "anon_mib": 15.328125, "file_mib": 2.984375, "kernel_mib": 1.83984375}
+{"trial": 2, "runtime": "rvisor", "count": 8, "processes": 16, "pss_mib": 44.783203125, "charged_mib": 46.171875, "anon_mib": 30.66015625, "file_mib": 5.96484375, "kernel_mib": 3.62109375}
+{"trial": 2, "runtime": "firecracker-128", "count": 1, "processes": 1, "pss_mib": 46.0703125, "charged_mib": 44.2421875, "anon_mib": 43.4921875, "file_mib": 0.0078125, "kernel_mib": 0.61328125, "guest_ram_pss_mib": 43.2578125}
+{"trial": 2, "runtime": "firecracker-128", "count": 4, "processes": 4, "pss_mib": 176.79296875, "charged_mib": 177.140625, "anon_mib": 174.1796875, "file_mib": 0.03125, "kernel_mib": 2.453125, "guest_ram_pss_mib": 173.24609375}
+{"trial": 2, "runtime": "firecracker-128", "count": 8, "processes": 8, "pss_mib": 351.2109375, "charged_mib": 354.08203125, "anon_mib": 348.5546875, "file_mib": 0.0625, "kernel_mib": 4.8984375, "guest_ram_pss_mib": 346.6953125}
+{"trial": 2, "runtime": "firecracker-512", "count": 1, "processes": 1, "pss_mib": 51.50390625, "charged_mib": 50.01171875, "anon_mib": 47.5859375, "file_mib": 0.0078125, "kernel_mib": 0.6328125, "guest_ram_pss_mib": 48.69140625}
+{"trial": 2, "runtime": "firecracker-512", "count": 4, "processes": 4, "pss_mib": 198.42578125, "charged_mib": 199.1953125, "anon_mib": 195.8125, "file_mib": 0.03125, "kernel_mib": 2.5078125, "guest_ram_pss_mib": 194.8828125}
+{"trial": 2, "runtime": "firecracker-512", "count": 8, "processes": 8, "pss_mib": 395.734375, "charged_mib": 399.51171875, "anon_mib": 393.078125, "file_mib": 0.0625, "kernel_mib": 4.99609375, "guest_ram_pss_mib": 391.21875}
+{"trial": 2, "runtime": "native", "count": 1, "processes": 1, "pss_mib": 0.6328125, "charged_mib": 0.27734375, "anon_mib": 0.0, "file_mib": 0.0, "kernel_mib": 0.0}
+{"trial": 2, "runtime": "native", "count": 4, "processes": 4, "pss_mib": 0.78515625, "charged_mib": 1.02734375, "anon_mib": 0.0, "file_mib": 0.0, "kernel_mib": 0.0}
+{"trial": 2, "runtime": "native", "count": 8, "processes": 8, "pss_mib": 0.984375, "charged_mib": 1.27734375, "anon_mib": 0.3984375, "file_mib": 0.03125, "kernel_mib": 0.43359375}
+{"trial": 2, "runtime": "runsc", "count": 1, "processes": 7, "pss_mib": 56.748046875, "charged_mib": 43.4921875, "anon_mib": 20.41015625, "file_mib": 0.20703125, "kernel_mib": 5.01171875}
+{"trial": 2, "runtime": "runsc", "count": 4, "processes": 28, "pss_mib": 120.1484375, "charged_mib": 128.4140625, "anon_mib": 82.72265625, "file_mib": 0.83203125, "kernel_mib": 19.625}
+{"trial": 2, "runtime": "runsc", "count": 8, "processes": 56, "pss_mib": 204.3408203125, "charged_mib": 231.83984375, "anon_mib": 170.8125, "file_mib": 1.6640625, "kernel_mib": 38.82421875}
+{"trial": 3, "runtime": "firecracker-128", "count": 1, "processes": 1, "pss_mib": 46.140625, "charged_mib": 44.359375, "anon_mib": 43.5625, "file_mib": 0.0078125, "kernel_mib": 0.62109375, "guest_ram_pss_mib": 43.328125}
+{"trial": 3, "runtime": "firecracker-128", "count": 4, "processes": 4, "pss_mib": 176.71875, "charged_mib": 177.01171875, "anon_mib": 174.10546875, "file_mib": 0.03125, "kernel_mib": 2.46484375, "guest_ram_pss_mib": 173.17578125}
+{"trial": 3, "runtime": "firecracker-128", "count": 8, "processes": 8, "pss_mib": 351.6640625, "charged_mib": 354.62890625, "anon_mib": 347.67578125, "file_mib": 0.0625, "kernel_mib": 4.92578125, "guest_ram_pss_mib": 347.15234375}
+{"trial": 3, "runtime": "firecracker-512", "count": 1, "processes": 1, "pss_mib": 51.48046875, "charged_mib": 49.7578125, "anon_mib": 48.90234375, "file_mib": 0.0078125, "kernel_mib": 0.63671875, "guest_ram_pss_mib": 48.66796875}
+{"trial": 3, "runtime": "firecracker-512", "count": 4, "processes": 4, "pss_mib": 198.21875, "charged_mib": 198.8828125, "anon_mib": 195.60546875, "file_mib": 0.03125, "kernel_mib": 2.4921875, "guest_ram_pss_mib": 194.67578125}
+{"trial": 3, "runtime": "firecracker-512", "count": 8, "processes": 8, "pss_mib": 394.17578125, "charged_mib": 397.7578125, "anon_mib": 391.51953125, "file_mib": 0.0625, "kernel_mib": 4.9921875, "guest_ram_pss_mib": 389.6640625}
+{"trial": 3, "runtime": "native", "count": 1, "processes": 1, "pss_mib": 0.63671875, "charged_mib": 0.27734375, "anon_mib": 0.0, "file_mib": 0.0, "kernel_mib": 0.0}
+{"trial": 3, "runtime": "native", "count": 4, "processes": 4, "pss_mib": 0.78515625, "charged_mib": 1.02734375, "anon_mib": 0.0, "file_mib": 0.0, "kernel_mib": 0.0}
+{"trial": 3, "runtime": "native", "count": 8, "processes": 8, "pss_mib": 0.98828125, "charged_mib": 1.52734375, "anon_mib": 0.0, "file_mib": 0.0, "kernel_mib": 0.0}
+{"trial": 3, "runtime": "runsc", "count": 1, "processes": 7, "pss_mib": 57.224609375, "charged_mib": 38.7734375, "anon_mib": 20.578125, "file_mib": 0.20703125, "kernel_mib": 4.8984375}
+{"trial": 3, "runtime": "runsc", "count": 4, "processes": 28, "pss_mib": 120.4306640625, "charged_mib": 124.6640625, "anon_mib": 82.33203125, "file_mib": 0.8359375, "kernel_mib": 19.4140625}
+{"trial": 3, "runtime": "runsc", "count": 8, "processes": 56, "pss_mib": 204.24609375, "charged_mib": 230.140625, "anon_mib": 164.87109375, "file_mib": 1.6640625, "kernel_mib": 39.19140625}
+{"trial": 3, "runtime": "rvisor", "count": 1, "processes": 2, "pss_mib": 12.1396484375, "charged_mib": 5.90234375, "anon_mib": 0.0, "file_mib": 0.0, "kernel_mib": 0.0}
+{"trial": 3, "runtime": "rvisor", "count": 4, "processes": 8, "pss_mib": 26.365234375, "charged_mib": 24.7734375, "anon_mib": 15.33203125, "file_mib": 2.984375, "kernel_mib": 1.8203125}
+{"trial": 3, "runtime": "rvisor", "count": 8, "processes": 16, "pss_mib": 44.8310546875, "charged_mib": 45.67578125, "anon_mib": 30.671875, "file_mib": 5.96875, "kernel_mib": 3.62109375}
+{"trial": 4, "runtime": "firecracker-512", "count": 1, "processes": 1, "pss_mib": 51.48046875, "charged_mib": 49.83984375, "anon_mib": 48.90234375, "file_mib": 0.0078125, "kernel_mib": 0.6328125, "guest_ram_pss_mib": 48.66796875}
+{"trial": 4, "runtime": "firecracker-512", "count": 4, "processes": 4, "pss_mib": 198.2890625, "charged_mib": 198.98046875, "anon_mib": 195.67578125, "file_mib": 0.03125, "kernel_mib": 2.51953125, "guest_ram_pss_mib": 194.75}
+{"trial": 4, "runtime": "firecracker-512", "count": 8, "processes": 8, "pss_mib": 394.2734375, "charged_mib": 397.76953125, "anon_mib": 390.26953125, "file_mib": 0.0625, "kernel_mib": 5.0078125, "guest_ram_pss_mib": 389.76171875}
+{"trial": 4, "runtime": "native", "count": 1, "processes": 1, "pss_mib": 0.63671875, "charged_mib": 0.27734375, "anon_mib": 0.0, "file_mib": 0.0, "kernel_mib": 0.0}
+{"trial": 4, "runtime": "native", "count": 4, "processes": 4, "pss_mib": 0.78515625, "charged_mib": 1.02734375, "anon_mib": 0.0, "file_mib": 0.0, "kernel_mib": 0.0}
+{"trial": 4, "runtime": "native", "count": 8, "processes": 8, "pss_mib": 0.984375, "charged_mib": 1.27734375, "anon_mib": 0.3984375, "file_mib": 0.03125, "kernel_mib": 0.44140625}
+{"trial": 4, "runtime": "runsc", "count": 1, "processes": 7, "pss_mib": 56.587890625, "charged_mib": 38.6796875, "anon_mib": 20.5, "file_mib": 0.20703125, "kernel_mib": 5.01171875}
+{"trial": 4, "runtime": "runsc", "count": 4, "processes": 28, "pss_mib": 119.96484375, "charged_mib": 122.41796875, "anon_mib": 82.2890625, "file_mib": 0.828125, "kernel_mib": 19.765625}
+{"trial": 4, "runtime": "runsc", "count": 8, "processes": 56, "pss_mib": 203.98046875, "charged_mib": 226.85546875, "anon_mib": 164.90234375, "file_mib": 1.65625, "kernel_mib": 39.0390625}
+{"trial": 4, "runtime": "rvisor", "count": 1, "processes": 2, "pss_mib": 11.9033203125, "charged_mib": 6.6953125, "anon_mib": 0.0, "file_mib": 0.0, "kernel_mib": 0.0}
+{"trial": 4, "runtime": "rvisor", "count": 4, "processes": 8, "pss_mib": 26.0908203125, "charged_mib": 25.578125, "anon_mib": 15.3359375, "file_mib": 2.984375, "kernel_mib": 1.8515625}
+{"trial": 4, "runtime": "rvisor", "count": 8, "processes": 16, "pss_mib": 44.6796875, "charged_mib": 46.00390625, "anon_mib": 30.67578125, "file_mib": 5.96875, "kernel_mib": 3.625}
+{"trial": 4, "runtime": "firecracker-128", "count": 1, "processes": 1, "pss_mib": 46.1328125, "charged_mib": 44.28515625, "anon_mib": 43.5546875, "file_mib": 0.0078125, "kernel_mib": 0.6171875, "guest_ram_pss_mib": 43.3203125}
+{"trial": 4, "runtime": "firecracker-128", "count": 4, "processes": 4, "pss_mib": 177.0859375, "charged_mib": 177.43359375, "anon_mib": 174.47265625, "file_mib": 0.03125, "kernel_mib": 2.44140625, "guest_ram_pss_mib": 173.546875}
+{"trial": 4, "runtime": "firecracker-128", "count": 8, "processes": 8, "pss_mib": 351.8125, "charged_mib": 354.7734375, "anon_mib": 349.15625, "file_mib": 0.0625, "kernel_mib": 4.90625, "guest_ram_pss_mib": 347.296875}
+{"trial": 5, "runtime": "native", "count": 1, "processes": 1, "pss_mib": 0.63671875, "charged_mib": 0.109375, "anon_mib": 0.0, "file_mib": 0.0, "kernel_mib": 0.0}
+{"trial": 5, "runtime": "native", "count": 4, "processes": 4, "pss_mib": 0.78515625, "charged_mib": 0.859375, "anon_mib": 0.19921875, "file_mib": 0.015625, "kernel_mib": 0.21875}
+{"trial": 5, "runtime": "native", "count": 8, "processes": 8, "pss_mib": 0.98046875, "charged_mib": 1.359375, "anon_mib": 0.19921875, "file_mib": 0.015625, "kernel_mib": 0.21875}
+{"trial": 5, "runtime": "runsc", "count": 1, "processes": 7, "pss_mib": 56.9375, "charged_mib": 39.74609375, "anon_mib": 20.60546875, "file_mib": 0.20703125, "kernel_mib": 4.9375}
+{"trial": 5, "runtime": "runsc", "count": 4, "processes": 28, "pss_mib": 120.3408203125, "charged_mib": 124.79296875, "anon_mib": 82.296875, "file_mib": 0.8359375, "kernel_mib": 19.47265625}
+{"trial": 5, "runtime": "runsc", "count": 8, "processes": 56, "pss_mib": 203.6123046875, "charged_mib": 229.625, "anon_mib": 164.21875, "file_mib": 1.66796875, "kernel_mib": 38.83984375}
+{"trial": 5, "runtime": "rvisor", "count": 1, "processes": 2, "pss_mib": 11.8095703125, "charged_mib": 6.390625, "anon_mib": 0.0, "file_mib": 0.0, "kernel_mib": 0.0}
+{"trial": 5, "runtime": "rvisor", "count": 4, "processes": 8, "pss_mib": 26.205078125, "charged_mib": 24.75390625, "anon_mib": 15.33203125, "file_mib": 2.984375, "kernel_mib": 1.83984375}
+{"trial": 5, "runtime": "rvisor", "count": 8, "processes": 16, "pss_mib": 44.806640625, "charged_mib": 45.921875, "anon_mib": 30.66796875, "file_mib": 5.96875, "kernel_mib": 3.62109375}
+{"trial": 5, "runtime": "firecracker-128", "count": 1, "processes": 1, "pss_mib": 46.51953125, "charged_mib": 44.74609375, "anon_mib": 43.94140625, "file_mib": 0.0078125, "kernel_mib": 0.6171875, "guest_ram_pss_mib": 43.7109375}
+{"trial": 5, "runtime": "firecracker-128", "count": 4, "processes": 4, "pss_mib": 177.046875, "charged_mib": 177.390625, "anon_mib": 174.43359375, "file_mib": 0.03125, "kernel_mib": 2.45703125, "guest_ram_pss_mib": 173.50390625}
+{"trial": 5, "runtime": "firecracker-128", "count": 8, "processes": 8, "pss_mib": 351.97265625, "charged_mib": 355.00390625, "anon_mib": 349.31640625, "file_mib": 0.0625, "kernel_mib": 4.90625, "guest_ram_pss_mib": 347.45703125}
+{"trial": 5, "runtime": "firecracker-512", "count": 1, "processes": 1, "pss_mib": 51.81640625, "charged_mib": 49.9921875, "anon_mib": 47.8984375, "file_mib": 0.0078125, "kernel_mib": 0.6171875, "guest_ram_pss_mib": 49.01171875}
+{"trial": 5, "runtime": "firecracker-512", "count": 4, "processes": 4, "pss_mib": 198.625, "charged_mib": 199.41015625, "anon_mib": 196.01171875, "file_mib": 0.03125, "kernel_mib": 2.5, "guest_ram_pss_mib": 195.08203125}
+{"trial": 5, "runtime": "firecracker-512", "count": 8, "processes": 8, "pss_mib": 394.66015625, "charged_mib": 398.015625, "anon_mib": 392.00390625, "file_mib": 0.0625, "kernel_mib": 4.98828125, "guest_ram_pss_mib": 390.140625}

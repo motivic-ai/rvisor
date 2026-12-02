@@ -27,7 +27,8 @@ pub use frame::{DEFAULT_MAX_FRAME_PAYLOAD_LEN, read_frame, write_frame};
 pub use journal::ExitJournal;
 pub use layout::{
     WARDEN_CONTROL_SOCKET_NAME, WARDEN_EXIT_JOURNAL_NAME, WARDEN_NIC_DIR_NAME,
-    WARDEN_STAGING_DIR_NAME, WardenJobDir, format_job_dir_name, parse_job_dir_name,
+    WARDEN_ROOT_EXPORT_NAME, WARDEN_STAGING_DIR_NAME, WardenJobDir, format_job_dir_name,
+    parse_job_dir_name,
 };
 pub use lease::LeaseFence;
 pub use rvisor_protocol::{

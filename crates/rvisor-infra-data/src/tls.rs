@@ -18,14 +18,13 @@ use rustls::{
     CertificateError, ClientConfig, ClientConnection, DigitallySignedStruct, ServerConfig,
     ServerConnection, SignatureScheme, StreamOwned,
 };
-use rustls_pki_types::pem::PemObject;
-use rustls_pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
+use rustls_pki_types::{CertificateDer, ServerName, UnixTime};
 use rvisor_infra_log::raft::RaftPeerMtlsConfig;
 use rvisor_infra_svid::{
-    Ed25519KeyMaterial, LeafSvid, MtlsTcpAcceptor, MtlsTcpConnector, ParsedCert, PeerPolicy,
-    RotatingSvidStore, SvidId, SvidRole, SvidRoleKind, SvidServerCertVerifier, TrustBundle,
+    LeafSvid, MtlsTcpAcceptor, MtlsTcpConnector, PeerPolicy, PemSvidError, PemSvidReloader,
+    RotatingSvidStore, SvidId, SvidPemPaths, SvidRole, SvidRoleKind, SvidServerCertVerifier,
     TrustBundleStore, build_mtls_client_config, build_mtls_server_config, extract_peer_svid,
-    now_unix_secs,
+    load_svid_from_pem_files,
 };
 
 use crate::error::DataError;
@@ -33,6 +32,9 @@ use crate::error::DataError;
 /// Default SPIFFE `SvidRole::Log` shard segment used by `rvisor-infra-data` Raft nodes
 /// (`spiffe://<trust_domain>/region/<region>/log/data/<node>`).
 pub const DEFAULT_DATA_SVID_SHARD: &str = "data";
+
+/// Default on-disk X.509-SVID PEM hot-reload polling interval in milliseconds (`5_000 ms`).
+pub const DEFAULT_SVID_RELOAD_INTERVAL_MS: u64 = 5_000;
 
 /// Default SPIFFE client roles permitted to connect to the client-facing `RVDT` listener when
 /// `--tls-client-roles` is not explicitly restricted.
@@ -108,161 +110,6 @@ pub fn parse_svid_role_list(spec: &str) -> Result<Vec<SvidRoleKind>, DataError> 
         }
     }
     Ok(roles)
-}
-
-/// Loads and validates a workload [`LeafSvid`] and [`TrustBundle`] from PEM files on disk.
-///
-/// Enforces:
-/// - Non-empty certificate chain PEM (`cert_path`, `[leaf, intermediate, ...]`).
-/// - PKCS#8 Ed25519 private key PEM (`key_path`) whose public key matches the leaf certificate's
-///   subject public key.
-/// - Non-empty CA trust anchor PEM (`trust_bundle_path`) valid for `expected_trust_domain`.
-/// - Valid SPIFFE URI SAN on the leaf certificate belonging to `expected_trust_domain`.
-/// - Full cryptographic chain and wall-clock validity verification against the trust bundle
-///   (fail-closed on expired certs, untrusted CAs, broken chains, or trust-domain mismatches).
-pub fn load_svid_from_pem_files(
-    cert_path: &Path,
-    key_path: &Path,
-    trust_bundle_path: &Path,
-    expected_trust_domain: &str,
-) -> Result<(LeafSvid, TrustBundle), DataError> {
-    if expected_trust_domain.trim().is_empty() {
-        return Err(DataError::InvalidArgument(
-            "expected trust domain must not be empty".into(),
-        ));
-    }
-
-    let cert_iter = CertificateDer::pem_file_iter(cert_path).map_err(|e| {
-        DataError::InvalidArgument(format!(
-            "failed to read certificate PEM '{}': {e}",
-            cert_path.display()
-        ))
-    })?;
-    let mut chain = Vec::new();
-    for item in cert_iter {
-        let cert = item.map_err(|e| {
-            DataError::InvalidArgument(format!(
-                "failed to parse certificate PEM '{}': {e}",
-                cert_path.display()
-            ))
-        })?;
-        chain.push(cert);
-    }
-    if chain.is_empty() {
-        return Err(DataError::InvalidArgument(format!(
-            "certificate PEM '{}' contains no certificates",
-            cert_path.display()
-        )));
-    }
-
-    let key_der = PrivateKeyDer::from_pem_file(key_path).map_err(|e| {
-        DataError::InvalidArgument(format!(
-            "failed to read private key PEM '{}': {e}",
-            key_path.display()
-        ))
-    })?;
-    let pkcs8 = match key_der {
-        PrivateKeyDer::Pkcs8(k) => k,
-        _ => {
-            return Err(DataError::InvalidArgument(format!(
-                "private key PEM '{}' must be a PKCS#8 Ed25519 private key",
-                key_path.display()
-            )));
-        }
-    };
-    let key_material = Ed25519KeyMaterial::from_pkcs8_der(pkcs8.secret_pkcs8_der().to_vec())
-        .map_err(|e| {
-            DataError::InvalidArgument(format!(
-                "invalid Ed25519 PKCS#8 private key '{}': {e}",
-                key_path.display()
-            ))
-        })?;
-
-    let anchor_iter = CertificateDer::pem_file_iter(trust_bundle_path).map_err(|e| {
-        DataError::InvalidArgument(format!(
-            "failed to read trust bundle PEM '{}': {e}",
-            trust_bundle_path.display()
-        ))
-    })?;
-    let mut anchors = Vec::new();
-    for item in anchor_iter {
-        let cert = item.map_err(|e| {
-            DataError::InvalidArgument(format!(
-                "failed to parse trust bundle PEM '{}': {e}",
-                trust_bundle_path.display()
-            ))
-        })?;
-        anchors.push(cert);
-    }
-    if anchors.is_empty() {
-        return Err(DataError::InvalidArgument(format!(
-            "trust bundle PEM '{}' contains no CA certificates",
-            trust_bundle_path.display()
-        )));
-    }
-    let trust_bundle =
-        TrustBundle::from_der_anchors(expected_trust_domain, &anchors).map_err(|e| {
-            DataError::InvalidArgument(format!(
-                "invalid trust bundle '{}': {e}",
-                trust_bundle_path.display()
-            ))
-        })?;
-
-    let parsed_leaf = ParsedCert::from_der(chain[0].as_ref()).map_err(|e| {
-        DataError::InvalidArgument(format!(
-            "failed to parse leaf certificate '{}': {e}",
-            cert_path.display()
-        ))
-    })?;
-    if parsed_leaf.public_key != *key_material.public_key() {
-        return Err(DataError::InvalidArgument(format!(
-            "private key '{}' does not match leaf certificate '{}'",
-            key_path.display(),
-            cert_path.display()
-        )));
-    }
-    let svid_id = parsed_leaf.spiffe_id().map_err(|e| {
-        DataError::InvalidArgument(format!(
-            "leaf certificate '{}' has invalid SPIFFE ID: {e}",
-            cert_path.display()
-        ))
-    })?;
-    if svid_id.trust_domain != expected_trust_domain {
-        return Err(DataError::InvalidArgument(format!(
-            "leaf certificate '{}' trust domain '{}' does not match expected '{}'",
-            cert_path.display(),
-            svid_id.trust_domain,
-            expected_trust_domain
-        )));
-    }
-
-    let intermediates: Vec<&[u8]> = chain[1..].iter().map(|c| c.as_ref()).collect();
-    trust_bundle
-        .verify_leaf_chain(chain[0].as_ref(), &intermediates, now_unix_secs())
-        .map_err(|e| {
-            DataError::InvalidArgument(format!(
-                "leaf certificate chain '{}' failed verification against trust bundle '{}': {e}",
-                cert_path.display(),
-                trust_bundle_path.display()
-            ))
-        })?;
-
-    let leaf = LeafSvid {
-        svid_id,
-        cert_chain_der: chain,
-        private_key_pkcs8_der: key_material.pkcs8_der().to_vec(),
-        not_before_unix_secs: parsed_leaf.not_before_unix_secs,
-        not_after_unix_secs: parsed_leaf.not_after_unix_secs,
-    };
-    let _ = leaf.to_certified_key().map_err(|e| {
-        DataError::InvalidArgument(format!(
-            "failed to build TLS CertifiedKey from '{}' and '{}': {e}",
-            cert_path.display(),
-            key_path.display()
-        ))
-    })?;
-
-    Ok((leaf, trust_bundle))
 }
 
 /// Custom `rustls` [`ServerCertVerifier`] for outbound cross-region `--remote-region` links.
@@ -357,10 +204,25 @@ impl ServerCertVerifier for DataPeerShardServerVerifier {
     }
 }
 
+fn map_pem_svid_error(paths: &SvidPemPaths, err: PemSvidError) -> DataError {
+    let detail = match &err {
+        PemSvidError::ChainVerificationFailed(_) => format!(
+            "{} against trust bundle {}: {err}",
+            paths.cert_chain.display(),
+            paths.trust_bundle.display()
+        ),
+        PemSvidError::TrustDomainMismatch { .. } => {
+            format!("{}: {err}", paths.cert_chain.display())
+        }
+        _ => err.to_string(),
+    };
+    DataError::InvalidArgument(format!("failed to load TLS SVID PEM files: {detail}"))
+}
+
 /// Unified live mTLS 1.3 identity and trust-bundle controller for an `rvisor-infra-data` node.
 ///
 /// Shares a single [`RotatingSvidStore`] and [`TrustBundleStore`] across all three node
-/// transports so [`Self::reload_from_pem_files`] (driven by `SIGHUP`) atomically rotates
+/// transports so [`Self::reloader`] (driven by `SIGHUP` or periodic polling) atomically rotates
 /// certificates and trust anchors for:
 /// 1. The client-facing `RVDT` listener ([`Self::build_rvdt_server_tls`]).
 /// 2. The intra-region Raft peer listener and connector ([`Self::build_raft_peer_mtls`]).
@@ -383,12 +245,13 @@ pub struct DataNodeMtlsConfig {
     pub resolver: Arc<RotatingSvidStore>,
     /// Hot-swappable trust bundle store shared across all three transports.
     pub trust_bundle: TrustBundleStore,
+    reloader: PemSvidReloader,
 }
 
 impl DataNodeMtlsConfig {
     /// Loads PEM credentials from disk, validates them against `trust_domain` (and, when
     /// `require_log_role` is `true`, enforces `SvidRole::Log { region, shard: expected_shard, .. }`),
-    /// and initializes live rotating stores.
+    /// and initializes live rotating stores backed by [`PemSvidReloader`].
     pub fn from_pem_files(
         cert_path: &Path,
         key_path: &Path,
@@ -417,17 +280,26 @@ impl DataNodeMtlsConfig {
             ));
         }
 
-        let (leaf, bundle) =
-            load_svid_from_pem_files(cert_path, key_path, trust_bundle_path, &trust_domain)?;
+        let paths = SvidPemPaths::new(cert_path, key_path, trust_bundle_path, &trust_domain);
+        let loaded = load_svid_from_pem_files(&paths).map_err(|e| map_pem_svid_error(&paths, e))?;
         if require_log_role {
-            verify_data_raft_peer(&leaf.svid_id, &trust_domain, &region, &expected_shard)
+            verify_data_raft_peer(&loaded.svid_id, &trust_domain, &region, &expected_shard)
                 .map_err(DataError::InvalidArgument)?;
         }
-
-        let resolver = Arc::new(RotatingSvidStore::new(&leaf).map_err(|e| {
-            DataError::InvalidArgument(format!("failed to initialize RotatingSvidStore: {e}"))
-        })?);
-        let trust_bundle = TrustBundleStore::new(bundle);
+        let mut reloader = PemSvidReloader::from_loaded(paths, &loaded);
+        if require_log_role {
+            let expected_td = trust_domain.clone();
+            let expected_region = region.clone();
+            let expected_shard = expected_shard.clone();
+            reloader = reloader.with_validator(move |leaf, _bundle| {
+                verify_data_raft_peer(
+                    &leaf.svid_id,
+                    &expected_td,
+                    &expected_region,
+                    &expected_shard,
+                )
+            });
+        }
 
         Ok(Self {
             trust_domain,
@@ -436,9 +308,16 @@ impl DataNodeMtlsConfig {
             server_name: DEFAULT_TLS_SERVER_NAME.to_owned(),
             client_roles: DEFAULT_DATA_CLIENT_ROLES.to_vec(),
             handshake_timeout: DEFAULT_TLS_HANDSHAKE_TIMEOUT,
-            resolver,
-            trust_bundle,
+            resolver: loaded.resolver,
+            trust_bundle: loaded.trust_bundle,
+            reloader,
         })
+    }
+
+    /// Returns the canonical serialized [`PemSvidReloader`] bound to this node's PEM files and
+    /// stores (with the Raft-peer role/region/shard validator attached when enabled).
+    pub fn reloader(&self) -> &PemSvidReloader {
+        &self.reloader
     }
 
     /// Overrides the TLS SNI server name used on outbound peer connections.
@@ -529,36 +408,6 @@ impl DataNodeMtlsConfig {
             .with_client_cert_resolver(resolver);
         cfg.resumption = rustls::client::Resumption::disabled();
         Ok(Arc::new(cfg))
-    }
-
-    /// Reloads the leaf SVID and trust bundle from PEM files on disk without dropping connections.
-    ///
-    /// Fully validates the new certificate chain, key binding, trust bundle, and (when
-    /// `require_log_role` is `true`) Raft peer role/region/shard BEFORE mutating either live
-    /// store. On any error, the previously active identity and trust bundle remain untouched.
-    pub fn reload_from_pem_files(
-        &self,
-        cert_path: &Path,
-        key_path: &Path,
-        trust_bundle_path: &Path,
-        require_log_role: bool,
-    ) -> Result<SvidId, DataError> {
-        let (next_leaf, next_bundle) =
-            load_svid_from_pem_files(cert_path, key_path, trust_bundle_path, &self.trust_domain)?;
-        if require_log_role {
-            verify_data_raft_peer(
-                &next_leaf.svid_id,
-                &self.trust_domain,
-                &self.region,
-                &self.expected_shard,
-            )
-            .map_err(DataError::InvalidArgument)?;
-        }
-        self.trust_bundle.update(next_bundle);
-        self.resolver.update(&next_leaf).map_err(|e| {
-            DataError::InvalidArgument(format!("failed to update RotatingSvidStore: {e}"))
-        })?;
-        Ok(next_leaf.svid_id)
     }
 }
 
@@ -1030,6 +879,7 @@ pub(crate) fn shutdown_client_tls(stream: &mut StreamOwned<ClientConnection, Tcp
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rvisor_infra_svid::{TrustBundle, now_unix_secs, write_svid_pem_files};
     use std::net::TcpListener;
 
     struct MockTlsStream {
@@ -1263,44 +1113,6 @@ mod tests {
         }
     }
 
-    fn base64_encode(input: &[u8]) -> String {
-        const TABLE: &[u8; 64] =
-            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-        let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
-        let mut i = 0;
-        while i < input.len() {
-            let b0 = input[i];
-            let b1 = if i + 1 < input.len() { input[i + 1] } else { 0 };
-            let b2 = if i + 2 < input.len() { input[i + 2] } else { 0 };
-            let triple = ((b0 as u32) << 16) | ((b1 as u32) << 8) | (b2 as u32);
-            out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
-            out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
-            if i + 1 < input.len() {
-                out.push(TABLE[((triple >> 6) & 0x3f) as usize] as char);
-            } else {
-                out.push('=');
-            }
-            if i + 2 < input.len() {
-                out.push(TABLE[(triple & 0x3f) as usize] as char);
-            } else {
-                out.push('=');
-            }
-            i += 3;
-        }
-        out
-    }
-
-    fn encode_pem(label: &str, der: &[u8]) -> String {
-        let b64 = base64_encode(der);
-        let mut pem = format!("-----BEGIN {label}-----\n");
-        for chunk in b64.as_bytes().chunks(64) {
-            pem.push_str(std::str::from_utf8(chunk).unwrap());
-            pem.push('\n');
-        }
-        pem.push_str(&format!("-----END {label}-----\n"));
-        pem
-    }
-
     fn write_pem_bundle(
         dir: &Path,
         prefix: &str,
@@ -1310,24 +1122,8 @@ mod tests {
         let cert_path = dir.join(format!("{prefix}.crt.pem"));
         let key_path = dir.join(format!("{prefix}.key.pem"));
         let ca_path = dir.join(format!("{prefix}.ca.pem"));
-
-        let mut chain_pem = String::new();
-        for cert in &leaf.cert_chain_der {
-            chain_pem.push_str(&encode_pem("CERTIFICATE", cert.as_ref()));
-        }
-        std::fs::write(&cert_path, chain_pem).expect("write cert pem");
-        std::fs::write(
-            &key_path,
-            encode_pem("PRIVATE KEY", &leaf.private_key_pkcs8_der),
-        )
-        .expect("write key pem");
-
-        let mut ca_pem = String::new();
-        for anchor in bundle.anchors() {
-            ca_pem.push_str(&encode_pem("CERTIFICATE", &anchor.raw_der));
-        }
-        std::fs::write(&ca_path, ca_pem).expect("write trust bundle pem");
-
+        let paths = SvidPemPaths::new(&cert_path, &key_path, &ca_path, bundle.trust_domain());
+        write_svid_pem_files(&paths, leaf, bundle).expect("write svid pem files");
         (cert_path, key_path, ca_path)
     }
 
@@ -1358,7 +1154,7 @@ mod tests {
     }
 
     #[test]
-    fn load_svid_from_pem_files_valid_and_failure_cases() {
+    fn data_node_mtls_from_pem_maps_canonical_errors_and_checks_role() {
         let dir = TempDir::new("pem-loader");
         let now = now_unix_secs();
         let authority = rvisor_infra_svid::TwoLoopAuthority::new(
@@ -1368,62 +1164,110 @@ mod tests {
             rvisor_infra_svid::DEFAULT_INTERMEDIATE_TTL_SECS,
         )
         .expect("authority");
-        let other_ca = rvisor_infra_svid::TwoLoopAuthority::new(
+        let bundle = authority.trust_bundle_store().current();
+        let issue = |prefix: &str, role: SvidRole| {
+            let id = SvidId::from_role("rvisor.test", &role).unwrap();
+            let leaf = authority
+                .issue_leaf(&id, now, rvisor_infra_svid::DEFAULT_LEAF_TTL_SECS)
+                .unwrap();
+            (id, write_pem_bundle(dir.path(), prefix, &leaf, &bundle))
+        };
+
+        let (valid_id, (cert_p, key_p, ca_p)) =
+            issue("valid", SvidRole::log("us-west", "data", "n1"));
+        let missing = dir.path().join("does-not-exist.pem");
+        assert!(matches!(
+            DataNodeMtlsConfig::from_pem_files(
+                &missing,
+                &key_p,
+                &ca_p,
+                "rvisor.test",
+                "us-west",
+                "data",
+                true
+            ),
+            Err(DataError::InvalidArgument(_))
+        ));
+
+        for (name, role) in [
+            ("worker", SvidRole::worker("us-west", "w1")),
+            ("wrong-shard", SvidRole::log("us-west", "0", "n1")),
+            ("wrong-region", SvidRole::log("eu-west", "data", "n1")),
+        ] {
+            let (_, (c, k, ca)) = issue(name, role);
+            assert!(matches!(
+                DataNodeMtlsConfig::from_pem_files(
+                    &c,
+                    &k,
+                    &ca,
+                    "rvisor.test",
+                    "us-west",
+                    "data",
+                    true
+                ),
+                Err(DataError::InvalidArgument(_))
+            ));
+            assert!(
+                DataNodeMtlsConfig::from_pem_files(
+                    &c,
+                    &k,
+                    &ca,
+                    "rvisor.test",
+                    "us-west",
+                    "data",
+                    false
+                )
+                .is_ok()
+            );
+        }
+
+        let loaded = DataNodeMtlsConfig::from_pem_files(
+            &cert_p,
+            &key_p,
+            &ca_p,
+            "rvisor.test",
+            "us-west",
+            "data",
+            true,
+        )
+        .expect("valid PEM files should load");
+        assert_eq!(loaded.resolver.current_svid_id(), valid_id);
+        assert_eq!(loaded.trust_bundle.current().trust_domain(), "rvisor.test");
+
+        let load = |c: &Path, k: &Path, ca: &Path| {
+            DataNodeMtlsConfig::from_pem_files(c, k, ca, "rvisor.test", "us-west", "data", true)
+        };
+        let bad_pem = dir.path().join("bad.pem");
+        std::fs::write(&bad_pem, "not valid pem\n").unwrap();
+        assert!(matches!(
+            load(&cert_p, &bad_pem, &ca_p),
+            Err(DataError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            load(&cert_p, &key_p, &bad_pem),
+            Err(DataError::InvalidArgument(_))
+        ));
+
+        let foreign = rvisor_infra_svid::TwoLoopAuthority::new(
             "rvisor.test",
             now,
             rvisor_infra_svid::DEFAULT_ROOT_TTL_SECS,
             rvisor_infra_svid::DEFAULT_INTERMEDIATE_TTL_SECS,
         )
-        .expect("other_ca");
-
-        let svid_id = SvidId::from_role("rvisor.test", &SvidRole::log("us-west", "data", "n1"))
-            .expect("svid_id");
-        let leaf = authority
-            .issue_leaf(&svid_id, now, rvisor_infra_svid::DEFAULT_LEAF_TTL_SECS)
-            .expect("leaf");
-        let leaf2 = authority
-            .issue_leaf(&svid_id, now, rvisor_infra_svid::DEFAULT_LEAF_TTL_SECS)
-            .expect("leaf2");
-        let bundle = authority.trust_bundle_store().current();
-
-        let (cert_p, key_p, ca_p) = write_pem_bundle(dir.path(), "valid", &leaf, &bundle);
-        let (loaded_leaf, loaded_bundle) =
-            load_svid_from_pem_files(&cert_p, &key_p, &ca_p, "rvisor.test")
-                .expect("valid PEM files should load");
-        assert_eq!(loaded_leaf.svid_id, svid_id);
-        assert_eq!(loaded_bundle.trust_domain(), "rvisor.test");
-
-        // Missing file
-        let missing = dir.path().join("does-not-exist.pem");
-        assert!(load_svid_from_pem_files(&missing, &key_p, &ca_p, "rvisor.test").is_err());
-
-        // Bad PEM
-        let bad_pem = dir.path().join("bad.pem");
-        std::fs::write(&bad_pem, "not a pem file").expect("write bad pem");
-        assert!(load_svid_from_pem_files(&bad_pem, &key_p, &ca_p, "rvisor.test").is_err());
-        assert!(load_svid_from_pem_files(&cert_p, &bad_pem, &ca_p, "rvisor.test").is_err());
-        assert!(load_svid_from_pem_files(&cert_p, &key_p, &bad_pem, "rvisor.test").is_err());
-
-        // Mismatched key/cert
-        let (_cert2_p, key2_p, _ca2_p) = write_pem_bundle(dir.path(), "leaf2", &leaf2, &bundle);
-        assert!(load_svid_from_pem_files(&cert_p, &key2_p, &ca_p, "rvisor.test").is_err());
-
-        // Expired cert (not_before = now - 7200, ttl = 60 => expired)
-        let expired_leaf = authority
-            .issue_leaf(&svid_id, now - 7200, 60)
-            .expect("expired leaf");
-        let (exp_cert, exp_key, exp_ca) =
-            write_pem_bundle(dir.path(), "expired", &expired_leaf, &bundle);
-        assert!(load_svid_from_pem_files(&exp_cert, &exp_key, &exp_ca, "rvisor.test").is_err());
-
-        // Wrong trust domain
-        assert!(load_svid_from_pem_files(&cert_p, &key_p, &ca_p, "other.domain").is_err());
-
-        // Untrusted CA
-        let foreign_bundle = other_ca.trust_bundle_store().current();
-        let (_fc, _fk, foreign_ca_p) =
-            write_pem_bundle(dir.path(), "foreign", &leaf, &foreign_bundle);
-        assert!(load_svid_from_pem_files(&cert_p, &key_p, &foreign_ca_p, "rvisor.test").is_err());
+        .expect("foreign authority");
+        let (_, _, foreign_ca_p) = write_pem_bundle(
+            dir.path(),
+            "foreign",
+            &foreign
+                .issue_leaf(&valid_id, now, rvisor_infra_svid::DEFAULT_LEAF_TTL_SECS)
+                .unwrap(),
+            &foreign.trust_bundle_store().current(),
+        );
+        let Err(DataError::InvalidArgument(msg)) = load(&cert_p, &key_p, &foreign_ca_p) else {
+            panic!("a leaf must not verify against another authority's bundle");
+        };
+        assert!(msg.contains(&cert_p.display().to_string()), "{msg}");
+        assert!(msg.contains(&foreign_ca_p.display().to_string()), "{msg}");
     }
 
     #[test]
@@ -1504,13 +1348,64 @@ mod tests {
         );
     }
 
+    fn test_mtls_endpoints(
+        authority: &rvisor_infra_svid::TwoLoopAuthority,
+        role: &SvidRole,
+        now: i64,
+    ) -> (MtlsTcpAcceptor, MtlsTcpConnector) {
+        let id = SvidId::from_role("rvisor.test", role).unwrap();
+        let leaf = authority
+            .issue_leaf(&id, now - 60, rvisor_infra_svid::DEFAULT_LEAF_TTL_SECS)
+            .unwrap();
+        let resolver = Arc::new(RotatingSvidStore::new(&leaf).unwrap());
+        let policy = PeerPolicy::roles_in_trust_domain("rvisor.test", [SvidRoleKind::Log]);
+        let acceptor = MtlsTcpAcceptor::new(
+            build_mtls_server_config(
+                Arc::clone(&resolver),
+                authority.trust_bundle_store(),
+                policy.clone(),
+            )
+            .unwrap(),
+        );
+        let connector = MtlsTcpConnector::new(
+            build_mtls_client_config(resolver, authority.trust_bundle_store(), policy).unwrap(),
+        );
+        (acceptor, connector)
+    }
+
+    fn handshake_presented_leaves(
+        acceptor: &MtlsTcpAcceptor,
+        connector: &MtlsTcpConnector,
+    ) -> (Vec<u8>, Vec<u8>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("local_addr");
+        let acceptor = acceptor.clone();
+        let srv = std::thread::spawn(move || {
+            let (tcp, _) = listener.accept().expect("accept");
+            let mut tls = acceptor.accept(tcp).expect("server accept");
+            let mut byte = [0u8; 1];
+            tls.read_exact(&mut byte).expect("read ping");
+            let (conn, _sock) = tls.into_inner();
+            conn.peer_certificates().unwrap()[0].as_ref().to_vec()
+        });
+        let mut cli = connector
+            .connect(addr, DEFAULT_TLS_SERVER_NAME)
+            .expect("client connect");
+        cli.write_all(&[1]).expect("write ping");
+        cli.flush().expect("flush ping");
+        let (conn, _sock) = cli.into_inner();
+        let server_leaf = conn.peer_certificates().unwrap()[0].as_ref().to_vec();
+        let client_leaf = srv.join().expect("server thread");
+        (server_leaf, client_leaf)
+    }
+
     #[test]
     fn data_node_mtls_config_reload_valid_and_fail_safe() {
         let dir = TempDir::new("node-reload");
         let now = now_unix_secs();
         let authority = rvisor_infra_svid::TwoLoopAuthority::new(
             "rvisor.test",
-            now,
+            now - 10_000,
             rvisor_infra_svid::DEFAULT_ROOT_TTL_SECS,
             rvisor_infra_svid::DEFAULT_INTERMEDIATE_TTL_SECS,
         )
@@ -1520,8 +1415,9 @@ mod tests {
         let id1 =
             SvidId::from_role("rvisor.test", &SvidRole::log("us-west", "data", "n1")).unwrap();
         let leaf1 = authority
-            .issue_leaf(&id1, now, rvisor_infra_svid::DEFAULT_LEAF_TTL_SECS)
+            .issue_leaf(&id1, now - 60, rvisor_infra_svid::DEFAULT_LEAF_TTL_SECS)
             .unwrap();
+        let leaf1_der = leaf1.cert_chain_der[0].as_ref().to_vec();
         let (cert_p, key_p, ca_p) = write_pem_bundle(dir.path(), "node", &leaf1, &bundle);
 
         let cfg = DataNodeMtlsConfig::from_pem_files(
@@ -1535,43 +1431,131 @@ mod tests {
         )
         .expect("initial load");
         assert_eq!(cfg.resolver.current_svid_id(), id1);
-        assert!(cfg.build_rvdt_server_tls().is_ok());
-        assert!(cfg.build_raft_peer_mtls().is_ok());
-        assert!(cfg.build_remote_region_client_tls().is_ok());
 
-        // Valid reload with a new node identity in same region/shard
+        // Build all three transports once and verify they all share the reloaded stores.
+        let rvdt_acceptor = MtlsTcpAcceptor::new(cfg.build_rvdt_server_tls().expect("rvdt tls"));
+        let raft_peer = cfg.build_raft_peer_mtls().expect("raft peer tls");
+        let remote_connector =
+            MtlsTcpConnector::new(cfg.build_remote_region_client_tls().expect("remote tls"));
+        let (peer_acceptor, peer_connector) =
+            test_mtls_endpoints(&authority, &SvidRole::log("us-west", "data", "peer"), now);
+        let (remote_acceptor, _) =
+            test_mtls_endpoints(&authority, &SvidRole::log("eu-west", "data", "eu-1"), now);
+
+        let assert_all_transports_present = |expected_der: &[u8]| {
+            let (rvdt_srv, _) = handshake_presented_leaves(&rvdt_acceptor, &peer_connector);
+            assert_eq!(rvdt_srv, expected_der, "RVDT server leaf mismatch");
+            let (raft_srv, _) = handshake_presented_leaves(raft_peer.acceptor(), &peer_connector);
+            assert_eq!(raft_srv, expected_der, "Raft acceptor leaf mismatch");
+            let (_, raft_cli) = handshake_presented_leaves(&peer_acceptor, raft_peer.connector());
+            assert_eq!(raft_cli, expected_der, "Raft connector leaf mismatch");
+            let (_, remote_cli) = handshake_presented_leaves(&remote_acceptor, &remote_connector);
+            assert_eq!(
+                remote_cli, expected_der,
+                "remote-region client leaf mismatch"
+            );
+        };
+
+        assert_all_transports_present(&leaf1_der);
+        assert_eq!(
+            cfg.reloader().reload_if_changed().expect("unchanged"),
+            rvisor_infra_svid::PemReloadOutcome::Unchanged
+        );
+
+        // Valid reload swaps all three transports to leaf2.
         let id2 =
             SvidId::from_role("rvisor.test", &SvidRole::log("us-west", "data", "n1-rot")).unwrap();
         let leaf2 = authority
-            .issue_leaf(&id2, now, rvisor_infra_svid::DEFAULT_LEAF_TTL_SECS)
+            .issue_leaf(&id2, now - 30, rvisor_infra_svid::DEFAULT_LEAF_TTL_SECS)
             .unwrap();
-        let (cert2, key2, ca2) = write_pem_bundle(dir.path(), "node-rot", &leaf2, &bundle);
-        let reloaded = cfg
-            .reload_from_pem_files(&cert2, &key2, &ca2, true)
-            .expect("valid reload");
-        assert_eq!(reloaded, id2);
-        assert_eq!(cfg.resolver.current_svid_id(), id2);
-
-        // Fail-safe reload with corrupted cert leaves active identity untouched
-        let bad_cert = dir.path().join("corrupt.pem");
-        std::fs::write(&bad_cert, "corrupt").unwrap();
-        assert!(
-            cfg.reload_from_pem_files(&bad_cert, &key2, &ca2, true)
-                .is_err()
+        let leaf2_der = leaf2.cert_chain_der[0].as_ref().to_vec();
+        let _ = write_pem_bundle(dir.path(), "node", &leaf2, &bundle);
+        assert_eq!(
+            cfg.reloader().reload_if_changed().expect("valid reload"),
+            rvisor_infra_svid::PemReloadOutcome::Swapped(id2.clone())
         );
         assert_eq!(cfg.resolver.current_svid_id(), id2);
+        assert_all_transports_present(&leaf2_der);
 
-        // Fail-safe reload with wrong role when require_log_role=true leaves active identity untouched
-        let worker_id =
-            SvidId::from_role("rvisor.test", &SvidRole::worker("us-west", "w1")).unwrap();
-        let worker_leaf = authority
-            .issue_leaf(&worker_id, now, rvisor_infra_svid::DEFAULT_LEAF_TTL_SECS)
+        let anchor_ders = |c: &DataNodeMtlsConfig| -> Vec<Vec<u8>> {
+            c.trust_bundle
+                .current()
+                .anchors()
+                .iter()
+                .map(|a| a.raw_der.clone())
+                .collect()
+        };
+        let initial_anchors = anchor_ders(&cfg);
+        let assert_untouched = || {
+            assert_eq!(cfg.resolver.current_svid_id(), id2);
+            assert_eq!(anchor_ders(&cfg), initial_anchors);
+        };
+
+        // Unreadable file, corrupt PEM, expired leaf, wrong trust domain, and wrong role/region/shard
+        // all fail before touching either store, leaving all three transports on leaf2.
+        std::fs::remove_file(&cert_p).unwrap();
+        assert!(cfg.reloader().reload_if_changed().is_err());
+        assert_untouched();
+
+        std::fs::write(&cert_p, "corrupt").unwrap();
+        assert!(cfg.reloader().reload_if_changed().is_err());
+        assert_untouched();
+
+        let expired_leaf = authority.issue_leaf(&id2, now - 7200, 60).unwrap();
+        let _ = write_pem_bundle(dir.path(), "node", &expired_leaf, &bundle);
+        assert!(cfg.reloader().reload_if_changed().is_err());
+        assert_untouched();
+
+        let foreign_td_ca = rvisor_infra_svid::TwoLoopAuthority::new(
+            "other.test",
+            now - 1000,
+            rvisor_infra_svid::DEFAULT_ROOT_TTL_SECS,
+            rvisor_infra_svid::DEFAULT_INTERMEDIATE_TTL_SECS,
+        )
+        .expect("foreign_td_ca");
+        let foreign_td_id =
+            SvidId::from_role("other.test", &SvidRole::log("us-west", "data", "n1")).unwrap();
+        let foreign_td_leaf = foreign_td_ca
+            .issue_leaf(
+                &foreign_td_id,
+                now - 60,
+                rvisor_infra_svid::DEFAULT_LEAF_TTL_SECS,
+            )
             .unwrap();
-        let (w_cert, w_key, w_ca) = write_pem_bundle(dir.path(), "worker", &worker_leaf, &bundle);
-        assert!(
-            cfg.reload_from_pem_files(&w_cert, &w_key, &w_ca, true)
-                .is_err()
+        let _ = write_pem_bundle(
+            dir.path(),
+            "node",
+            &foreign_td_leaf,
+            &foreign_td_ca.trust_bundle_store().current(),
         );
-        assert_eq!(cfg.resolver.current_svid_id(), id2);
+        assert!(cfg.reloader().reload_if_changed().is_err());
+        assert_untouched();
+
+        let other_ca = rvisor_infra_svid::TwoLoopAuthority::new(
+            "rvisor.test",
+            now - 1000,
+            rvisor_infra_svid::DEFAULT_ROOT_TTL_SECS,
+            rvisor_infra_svid::DEFAULT_INTERMEDIATE_TTL_SECS,
+        )
+        .expect("other_ca");
+        let other_bundle = other_ca.trust_bundle_store().current();
+        for role in [
+            SvidRole::worker("us-west", "w1"),
+            SvidRole::log("us-west", "0", "n1"),
+            SvidRole::log("eu-west", "data", "n1"),
+        ] {
+            let bad_id = SvidId::from_role("rvisor.test", &role).unwrap();
+            let bad_leaf = other_ca
+                .issue_leaf(&bad_id, now - 60, rvisor_infra_svid::DEFAULT_LEAF_TTL_SECS)
+                .unwrap();
+            let _ = write_pem_bundle(dir.path(), "node", &bad_leaf, &other_bundle);
+            assert!(matches!(
+                cfg.reloader().reload_if_changed(),
+                Err(PemSvidError::ReloadFailed(_))
+            ));
+            assert_untouched();
+        }
+
+        assert_all_transports_present(&leaf2_der);
     }
 }

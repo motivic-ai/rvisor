@@ -1,0 +1,23 @@
+[package]
+name = "rvisor-vivid"
+description = "Vivid: the rvisor virtual machine monitor (machine loop, virtio devices, guest boot) on the KVM machine interface"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+
+[dependencies]
+rvisor-kernel-core = { workspace = true }
+rvisor-kernel-platform = { workspace = true }
+
+[lints]
+workspace = true
+
+[[bench]]
+name = "console_probe"
+harness = false
+
+[[bench]]
+name = "restore_ram"
+harness = false

@@ -218,6 +218,21 @@ impl HttpTransport {
         extra_headers: &[(&str, &str)],
         body: Option<&[u8]>,
     ) -> Result<HttpResponse> {
+        let idempotent = matches!(method, "GET" | "HEAD" | "PUT" | "DELETE" | "OPTIONS")
+            || extra_headers
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("idempotency-key"));
+        self.request_with_idempotency(method, path_and_query, extra_headers, body, idempotent)
+    }
+
+    pub(crate) fn request_with_idempotency(
+        &self,
+        method: &str,
+        path_and_query: &str,
+        extra_headers: &[(&str, &str)],
+        body: Option<&[u8]>,
+        idempotent: bool,
+    ) -> Result<HttpResponse> {
         if path_and_query
             .bytes()
             .any(|b| b == b'\r' || b == b'\n' || b == 0)
@@ -244,10 +259,6 @@ impl HttpTransport {
             "close"
         };
         let req_bytes = self.build_request_bytes(method, &target, extra_headers, body, connection);
-        let idempotent = matches!(method, "GET" | "HEAD" | "PUT" | "DELETE" | "OPTIONS")
-            || extra_headers
-                .iter()
-                .any(|(k, _)| k.eq_ignore_ascii_case("idempotency-key"));
 
         if self.keep_alive
             && let Some(pooled) = self.take_pooled(!idempotent)
@@ -280,12 +291,29 @@ impl HttpTransport {
         path_and_query: &str,
         protocol: &str,
     ) -> Result<std::result::Result<BufReader<TcpStream>, HttpResponse>> {
-        let target = self.base_url.join_path(path_and_query);
-        let req_bytes =
-            self.build_request_bytes("GET", &target, &[("Upgrade", protocol)], None, "Upgrade");
+        self.upgrade_request(
+            "GET",
+            path_and_query,
+            protocol,
+            &[("Upgrade", protocol)],
+            None,
+        )
+        .map(|result| result.map(|(reader, _)| reader))
+    }
+
+    pub(crate) fn upgrade_request(
+        &self,
+        method: &str,
+        path: &str,
+        protocol: &str,
+        headers: &[(&str, &str)],
+        body: Option<&[u8]>,
+    ) -> Result<std::result::Result<(BufReader<TcpStream>, HttpResponse), HttpResponse>> {
+        let target = self.base_url.join_path(path);
+        let req_bytes = self.build_request_bytes(method, &target, headers, body, "Upgrade");
         let mut reader = self.connect_fresh()?;
         reader.get_mut().write_all(&req_bytes)?;
-        let (resp, _) = match read_http_response(&mut reader, "GET", false) {
+        let (resp, _) = match read_http_response(&mut reader, method, false) {
             Ok(r) => r,
             Err(ExchangeError::Fatal(err)) => return Err(err),
             Err(ExchangeError::RetryableStale) => {
@@ -307,7 +335,7 @@ impl HttpTransport {
                 resp.header("upgrade").unwrap_or("")
             )));
         }
-        Ok(Ok(reader))
+        Ok(Ok((reader, resp)))
     }
 
     fn build_request_bytes(

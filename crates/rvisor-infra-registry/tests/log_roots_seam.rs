@@ -14,15 +14,16 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use rvisor_blob::{BlobStore, ColdBootSpec, IndexEnvelope, IndexKind, LocalDirStore};
-use rvisor_infra_log::{LogClient, LogServer, ShardLog, SharedShardLog};
+use rvisor_blob::{BlobId, BlobStore, ColdBootSpec, IndexEnvelope, IndexKind, LocalDirStore};
+use rvisor_infra_log::{LiveJobRoot, LogClient, LogServer, ShardLog, SharedShardLog};
 use rvisor_infra_registry::{
-    GarbageCollector, GcConfig, InMemoryVolumeRootSource, LogClientLiveRootSource,
+    GarbageCollector, GcConfig, InMemoryVolumeRootSource, LiveRootSource, LogClientLiveRootSource,
     ManifestRegistry, ManualClock, RegistryError, ShardLogLiveRootSource,
 };
 use rvisor_protocol::{
-    AffinityHint, Attempt, CreateFlags, ExitReason, ExitRecord, JobCreateRequest, JobId, JobKind,
-    LeaderTerm, PlacementEpoch, PlacementRecord, RECORD_VERSION,
+    AffinityHint, Attempt, BlobTag, CreateFlags, CreateMode, ExitReason, ExitRecord,
+    JobCreateRequest, JobId, JobKind, JobRuntime, JobTier, LeaderTerm, PlacementEpoch,
+    PlacementRecord, PreemptionOutcome, RECORD_VERSION,
 };
 
 struct TempDir(PathBuf);
@@ -132,6 +133,7 @@ fn shard_log_and_log_client_protect_live_cold_boot_graph_and_fail_closed() {
         argv: vec!["/bin/app".into()],
         env: vec!["PATH=/bin".into()],
         tty: false,
+        options: Default::default(),
     };
     let (spec_id, _) = store.put_cold_boot_spec(&spec).unwrap();
     let (orphan_id, _) = store.put_data(b"unreferenced-orphan-blob").unwrap();
@@ -260,6 +262,7 @@ fn real_registry_binary_stays_alive_on_null_stdin_and_queries_log_addr() {
         argv: vec!["/bin/true".into()],
         env: vec![],
         tty: false,
+        options: Default::default(),
     };
     let (spec_id, _) = store.put_cold_boot_spec(&spec).unwrap();
     let (orphan_id, orphan_meta) = store.put_data(b"orphan-to-reclaim").unwrap();
@@ -407,6 +410,7 @@ fn stopped_job_and_owner_snapshot_manifests_survive_gc_and_reclaim_on_owner_remo
             argv: vec!["/bin/worker-1".into()],
             env: vec![],
             tty: false,
+            options: Default::default(),
         })
         .unwrap();
 
@@ -424,6 +428,7 @@ fn stopped_job_and_owner_snapshot_manifests_survive_gc_and_reclaim_on_owner_remo
             argv: vec!["/bin/worker-2".into()],
             env: vec![],
             tty: false,
+            options: Default::default(),
         })
         .unwrap();
 
@@ -690,6 +695,7 @@ fn real_registry_binary_protects_stopped_and_owned_snapshots_over_log_addr() {
         argv: vec!["/bin/true".into()],
         env: vec![],
         tty: false,
+        options: Default::default(),
     };
     let (dummy_spec_id, dummy_spec_meta) = store.put_cold_boot_spec(&dummy_spec).unwrap();
 
@@ -869,4 +875,488 @@ fn real_registry_binary_protects_stopped_and_owned_snapshots_over_log_addr() {
     }
 
     log_server.shutdown();
+}
+
+struct BuildReceiptGraph {
+    receipt_id: BlobId,
+    image_id: BlobId,
+    image_data_id: BlobId,
+    build_index_id: BlobId,
+    min_written_unix_ms: u64,
+    max_written_unix_ms: u64,
+}
+
+impl BuildReceiptGraph {
+    fn all_blobs(&self) -> [BlobId; 4] {
+        [
+            self.receipt_id,
+            self.image_id,
+            self.image_data_id,
+            self.build_index_id,
+        ]
+    }
+}
+
+/// Helper: store a realistic `RVBR` build receipt graph (`receipt -> [image_index -> [data],
+/// build_index]`) using hand-built `IndexEnvelope`s (since `rvisor-infra-registry` does not
+/// depend on `rvisor-image`), without registering it in `ManifestRegistry`.
+fn put_build_receipt_graph(store: &LocalDirStore, label: &str) -> BuildReceiptGraph {
+    let (image_data_id, data_meta) = store
+        .put_data(format!("image-rootfs-payload-{label}").as_bytes())
+        .unwrap();
+    let image_env = IndexEnvelope::new(
+        IndexKind::ImageIndex,
+        vec![image_data_id],
+        format!("RVIM-{label}").into_bytes(),
+    );
+    let (image_id, image_meta) = store.put_index(&image_env).unwrap();
+
+    let build_index_env = IndexEnvelope::new(
+        IndexKind::BuildIndex,
+        vec![],
+        format!("RVBI-{label}").into_bytes(),
+    );
+    let (build_index_id, build_index_meta) = store.put_index(&build_index_env).unwrap();
+
+    // Matches `rvisor_image::ImageBuildReceipt` v1 payload layout (`RVBR` + version + 3x u32).
+    let mut receipt_payload = Vec::with_capacity(18);
+    receipt_payload.extend_from_slice(b"RVBR");
+    receipt_payload.extend_from_slice(&1u16.to_le_bytes());
+    receipt_payload.extend_from_slice(&1u32.to_le_bytes());
+    receipt_payload.extend_from_slice(&2u32.to_le_bytes());
+    receipt_payload.extend_from_slice(&2u32.to_le_bytes());
+    let receipt_env = IndexEnvelope::new(
+        IndexKind::BuildIndex,
+        vec![image_id, build_index_id],
+        receipt_payload,
+    );
+    let (receipt_id, receipt_meta) = store.put_index(&receipt_env).unwrap();
+
+    let metas = [
+        data_meta.last_written_unix_ms,
+        image_meta.last_written_unix_ms,
+        build_index_meta.last_written_unix_ms,
+        receipt_meta.last_written_unix_ms,
+    ];
+    let min_written_unix_ms = metas.into_iter().min().unwrap();
+    let max_written_unix_ms = metas.into_iter().max().unwrap();
+
+    BuildReceiptGraph {
+        receipt_id,
+        image_id,
+        image_data_id,
+        build_index_id,
+        min_written_unix_ms,
+        max_written_unix_ms,
+    }
+}
+
+fn image_build_create_req(spec_id: Option<BlobId>, req_seq: u64, now_ms: u64) -> JobCreateRequest {
+    JobCreateRequest {
+        record_version: RECORD_VERSION,
+        blob_tag: spec_id.map_or(BlobTag(0), |id| id.tag),
+        kind: JobKind::ImageBuild,
+        runtime: JobRuntime::Rvisor,
+        shape_class: 1,
+        tenant_id: 7,
+        request_id: [req_seq as u8; 16],
+        manifest_digest: [0u8; 32],
+        spec_digest: spec_id.map_or([0u8; 32], |id| id.digest),
+        cpu_millis: 1000,
+        memory_mib: 256,
+        deadline_unix_ms: now_ms + 60_000,
+        flags: CreateFlags(0),
+        policy_id: 0,
+        affinity_hint: AffinityHint::default(),
+        job_id: JobId::ZERO,
+        batch_start_deadline_unix_ms: 0,
+        expected_incarnation: 0,
+    }
+}
+
+fn image_build_resume_req(job_id: JobId, req_seq: u64, now_ms: u64) -> JobCreateRequest {
+    JobCreateRequest {
+        record_version: RECORD_VERSION,
+        blob_tag: BlobTag(0),
+        kind: JobKind::ImageBuild,
+        runtime: JobRuntime::Rvisor,
+        shape_class: 1,
+        tenant_id: 7,
+        request_id: [req_seq as u8; 16],
+        manifest_digest: [0u8; 32],
+        spec_digest: [0u8; 32],
+        cpu_millis: 1000,
+        memory_mib: 256,
+        deadline_unix_ms: now_ms + 60_000,
+        flags: CreateFlags::new(
+            CreateMode::Resume,
+            JobTier::OnDemand,
+            PreemptionOutcome::Terminate,
+            false,
+        ),
+        policy_id: 0,
+        affinity_hint: AffinityHint::default(),
+        job_id,
+        batch_start_deadline_unix_ms: 0,
+        expected_incarnation: 0,
+    }
+}
+
+/// Issue #1477: A finished image build's `RVBR` receipt graph (`receipt -> [image_index -> data,
+/// build_index]`) recorded via `append_exit_with_result` survives `ShardLogLiveRootSource` mark
+/// and collect while an unreferenced blob of the same age (and the exited build's spec) is swept.
+#[test]
+fn finished_image_build_receipt_graph_survives_gc_via_shard_log() {
+    let tmp = TempDir::new("build-receipt-shard-1477");
+    let store = Arc::new(LocalDirStore::open(tmp.path().join("blobs")).unwrap());
+    let reg_dir = tmp.path().join("registry");
+
+    let (build_spec_id, _) = store
+        .put_index(&IndexEnvelope::new(
+            IndexKind::Spec,
+            vec![],
+            b"RVBS-spec".to_vec(),
+        ))
+        .unwrap();
+    let graph = put_build_receipt_graph(&store, "finished-build");
+    let (orphan_id, _) = store.put_data(b"unreferenced-orphan-same-age").unwrap();
+
+    let term = LeaderTerm(1);
+    let shared_log = SharedShardLog::new(ShardLog::in_memory(0, term));
+    let job_id = shared_log
+        .append_create(
+            Some(term),
+            image_build_create_req(Some(build_spec_id), 30, 1_000),
+            1_000,
+        )
+        .unwrap()
+        .job_id;
+    shared_log
+        .append_placement(
+            term,
+            PlacementRecord::assigned(job_id, 1, Attempt(1), PlacementEpoch(1), 1, 0),
+        )
+        .unwrap();
+    shared_log
+        .append_exit_with_result(
+            term,
+            ExitRecord {
+                record_version: RECORD_VERSION,
+                job_id,
+                reason: ExitReason::Exited,
+                worker_id: 1,
+                epoch: PlacementEpoch(1),
+                attempt: Attempt(1),
+                exit_code: 0,
+                exited_at_unix_ms: 2_000,
+            },
+            Some(graph.receipt_id),
+        )
+        .unwrap();
+
+    let future_ms = graph.max_written_unix_ms.saturating_add(10_000_000);
+    let clock = Arc::new(ManualClock::new(future_ms));
+    let registry = Arc::new(ManifestRegistry::open_with_clock(&reg_dir, clock.clone()).unwrap());
+    let vol_roots = Arc::new(InMemoryVolumeRootSource::new());
+    let gc_cfg = GcConfig::new(100, 100, 100, 1_000).unwrap();
+
+    let gc = GarbageCollector::new(
+        gc_cfg,
+        Arc::clone(&registry),
+        store.clone(),
+        Arc::new(ShardLogLiveRootSource::single(shared_log)),
+        vol_roots,
+        clock,
+    )
+    .unwrap();
+
+    let mark = gc.mark().unwrap();
+    assert_eq!(mark.root_count, 1);
+    assert_eq!(mark.marked.len(), 4);
+    assert!(mark.dangling_refs.is_empty());
+    for blob in graph.all_blobs() {
+        assert!(
+            mark.marked.contains(&blob),
+            "receipt graph blob {blob:?} must be marked"
+        );
+    }
+
+    let report = gc.collect().unwrap();
+    assert_eq!(report.root_count, 1);
+    assert_eq!(report.marked_count, 4);
+    assert_eq!(report.deleted_count, 2);
+    assert!(report.dangling_refs.is_empty());
+    for blob in graph.all_blobs() {
+        assert!(
+            store.head(&blob).unwrap().is_some(),
+            "receipt graph blob {blob:?} must survive GC"
+        );
+    }
+    assert!(
+        store.head(&orphan_id).unwrap().is_none(),
+        "unrelated orphan blob of the same age must be collected"
+    );
+    assert!(
+        store.head(&build_spec_id).unwrap().is_none(),
+        "exited build job spec must be collected"
+    );
+}
+
+/// Issue #1477: A job whose `LiveJobRoot` carries `result_blob` with `manifest_blob: None` and
+/// `spec_blob: None` (an exited job that never had a manifest or spec root) still protects its
+/// entire receipt graph from GC.
+#[test]
+fn result_root_alone_without_manifest_or_spec_survives_gc() {
+    let tmp = TempDir::new("result-alone-1477");
+    let store = Arc::new(LocalDirStore::open(tmp.path().join("blobs")).unwrap());
+    let reg_dir = tmp.path().join("registry");
+
+    let graph = put_build_receipt_graph(&store, "result-only");
+    let (orphan_id, _) = store.put_data(b"unreferenced-orphan-result-only").unwrap();
+
+    let term = LeaderTerm(1);
+    let shared_log = SharedShardLog::new(ShardLog::in_memory(0, term));
+    // Create a job with neither manifest_digest nor spec_digest, place it, and exit with result.
+    let job_id = shared_log
+        .append_create(Some(term), image_build_create_req(None, 31, 1_000), 1_000)
+        .unwrap()
+        .job_id;
+    shared_log
+        .append_placement(
+            term,
+            PlacementRecord::assigned(job_id, 1, Attempt(1), PlacementEpoch(1), 1, 0),
+        )
+        .unwrap();
+    shared_log
+        .append_exit_with_result(
+            term,
+            ExitRecord {
+                record_version: RECORD_VERSION,
+                job_id,
+                reason: ExitReason::Exited,
+                worker_id: 1,
+                epoch: PlacementEpoch(1),
+                attempt: Attempt(1),
+                exit_code: 0,
+                exited_at_unix_ms: 2_000,
+            },
+            Some(graph.receipt_id),
+        )
+        .unwrap();
+
+    assert_eq!(
+        shared_log.live_job_roots(),
+        vec![LiveJobRoot {
+            job_id,
+            manifest_blob: None,
+            spec_blob: None,
+            result_blob: Some(graph.receipt_id),
+        }]
+    );
+
+    let root_source = Arc::new(ShardLogLiveRootSource::single(shared_log));
+    assert_eq!(
+        root_source.live_job_roots().unwrap(),
+        vec![graph.receipt_id]
+    );
+
+    let future_ms = graph.max_written_unix_ms.saturating_add(10_000_000);
+    let clock = Arc::new(ManualClock::new(future_ms));
+    let registry = Arc::new(ManifestRegistry::open_with_clock(&reg_dir, clock.clone()).unwrap());
+    let gc = GarbageCollector::new(
+        GcConfig::new(100, 100, 100, 1_000).unwrap(),
+        Arc::clone(&registry),
+        store.clone(),
+        root_source,
+        Arc::new(InMemoryVolumeRootSource::new()),
+        clock,
+    )
+    .unwrap();
+
+    let report = gc.collect().unwrap();
+    assert_eq!(report.root_count, 1);
+    assert_eq!(report.marked_count, 4);
+    assert_eq!(report.deleted_count, 1);
+    assert!(report.dangling_refs.is_empty());
+    for blob in graph.all_blobs() {
+        assert!(
+            store.head(&blob).unwrap().is_some(),
+            "result-only graph blob {blob:?} must survive GC"
+        );
+    }
+    assert!(store.head(&orphan_id).unwrap().is_none());
+}
+
+/// Issue #1477: Over TCP (`LogClientLiveRootSource` against a live `LogServer`), a finished
+/// build's `result_blob` graph survives GC, fails closed if the log server stops, and is
+/// collected once a resume clears `result_blob` and the GC grace period elapses.
+#[test]
+fn log_client_protects_result_root_graph_over_tcp_and_reclaims_after_resume() {
+    let tmp = TempDir::new("result-rpc-1477");
+    let store = Arc::new(LocalDirStore::open(tmp.path().join("blobs")).unwrap());
+    let reg_dir = tmp.path().join("registry");
+
+    let graph = put_build_receipt_graph(&store, "rpc-build");
+    let (orphan_id, _) = store.put_data(b"unreferenced-orphan-rpc-1477").unwrap();
+
+    let term = LeaderTerm(1);
+    let shared_log = SharedShardLog::new(ShardLog::in_memory(0, term));
+    let mut log_server = LogServer::bind("127.0.0.1:0", shared_log).unwrap();
+    let log_addr = log_server.local_addr();
+    let mut log_client = LogClient::connect(log_addr, Duration::from_secs(5)).unwrap();
+
+    let job_id = log_client
+        .append_create(Some(term), image_build_create_req(None, 32, 1_000), 1_000)
+        .unwrap()
+        .expect("append_create")
+        .job_id;
+    log_client
+        .append_placement(
+            term,
+            PlacementRecord::assigned(job_id, 1, Attempt(1), PlacementEpoch(1), 1, 0),
+        )
+        .unwrap()
+        .expect("append_placement");
+    log_client
+        .append_exit_with_result(
+            term,
+            ExitRecord {
+                record_version: RECORD_VERSION,
+                job_id,
+                reason: ExitReason::Exited,
+                worker_id: 1,
+                epoch: PlacementEpoch(1),
+                attempt: Attempt(1),
+                exit_code: 0,
+                exited_at_unix_ms: 2_000,
+            },
+            Some(graph.receipt_id),
+        )
+        .unwrap()
+        .expect("append_exit_with_result");
+
+    assert_eq!(
+        log_client.live_job_roots().unwrap(),
+        vec![LiveJobRoot {
+            job_id,
+            manifest_blob: None,
+            spec_blob: None,
+            result_blob: Some(graph.receipt_id),
+        }]
+    );
+
+    let future_ms = graph.max_written_unix_ms.saturating_add(10_000_000);
+    let clock = Arc::new(ManualClock::new(future_ms));
+    let registry = Arc::new(ManifestRegistry::open_with_clock(&reg_dir, clock.clone()).unwrap());
+    let gc_cfg = GcConfig::new(100, 100, 100, 1_000).unwrap();
+    let rpc_gc = GarbageCollector::new(
+        gc_cfg,
+        Arc::clone(&registry),
+        store.clone(),
+        Arc::new(LogClientLiveRootSource::single(log_addr.to_string())),
+        Arc::new(InMemoryVolumeRootSource::new()),
+        clock.clone(),
+    )
+    .unwrap();
+
+    // 1. Over TCP, LogClientLiveRootSource protects the entire receipt graph and collects orphan.
+    let report1 = rpc_gc.collect().unwrap();
+    assert_eq!(report1.root_count, 1);
+    assert_eq!(report1.marked_count, 4);
+    assert_eq!(report1.deleted_count, 1);
+    assert!(report1.dangling_refs.is_empty());
+    for blob in graph.all_blobs() {
+        assert!(
+            store.head(&blob).unwrap().is_some(),
+            "receipt graph blob {blob:?} must survive TCP GC"
+        );
+    }
+    assert!(store.head(&orphan_id).unwrap().is_none());
+
+    // 2. Resuming the job clears `result` in the shard log.
+    log_client
+        .append_create(Some(term), image_build_resume_req(job_id, 33, 3_000), 3_000)
+        .unwrap()
+        .expect("resume job");
+    assert_eq!(log_client.query_job(job_id).unwrap().result, None);
+    assert_eq!(
+        log_client.live_job_roots().unwrap(),
+        vec![LiveJobRoot {
+            job_id,
+            manifest_blob: None,
+            spec_blob: None,
+            result_blob: None,
+        }]
+    );
+
+    // 3. Within the grace period after release, all 4 blobs stay protected as fresh.
+    clock.set(graph.min_written_unix_ms.saturating_add(500));
+    let report_within_grace = rpc_gc.collect().unwrap();
+    assert_eq!(report_within_grace.root_count, 0);
+    assert_eq!(report_within_grace.deleted_count, 0);
+    assert_eq!(report_within_grace.skipped_fresh_count, 4);
+    for blob in graph.all_blobs() {
+        assert!(store.head(&blob).unwrap().is_some());
+    }
+
+    // 4. Once the grace period elapses, the entire released receipt graph is collected.
+    clock.set(future_ms);
+    let report_reclaimed = rpc_gc.collect().unwrap();
+    assert_eq!(report_reclaimed.root_count, 0);
+    assert_eq!(report_reclaimed.marked_count, 0);
+    assert_eq!(report_reclaimed.deleted_count, 4);
+    for blob in graph.all_blobs() {
+        assert!(
+            store.head(&blob).unwrap().is_none(),
+            "released receipt graph blob {blob:?} must be collected after grace"
+        );
+    }
+
+    // 5. Fail-closed: if the log server stops while a result root is recorded, GC aborts and
+    //    deletes zero blobs.
+    let protected = put_build_receipt_graph(&store, "rpc-outage");
+    log_client
+        .append_placement(
+            term,
+            PlacementRecord::assigned(job_id, 1, Attempt(2), PlacementEpoch(2), 1, 0),
+        )
+        .unwrap()
+        .expect("place resumed job");
+    log_client
+        .append_exit_with_result(
+            term,
+            ExitRecord {
+                record_version: RECORD_VERSION,
+                job_id,
+                reason: ExitReason::Exited,
+                worker_id: 1,
+                epoch: PlacementEpoch(2),
+                attempt: Attempt(2),
+                exit_code: 0,
+                exited_at_unix_ms: 4_000,
+            },
+            Some(protected.receipt_id),
+        )
+        .unwrap()
+        .expect("exit resumed job with result");
+    log_server.shutdown();
+
+    clock.set(protected.max_written_unix_ms.saturating_add(10_000_000));
+    let err = rpc_gc.collect().unwrap_err();
+    assert!(
+        matches!(
+            err,
+            RegistryError::RootSource {
+                source: "live_jobs",
+                ..
+            }
+        ),
+        "expected fail-closed RootSource error, got {err:?}"
+    );
+    for blob in protected.all_blobs() {
+        assert!(
+            store.head(&blob).unwrap().is_some(),
+            "result graph blob {blob:?} must survive log outage"
+        );
+    }
 }

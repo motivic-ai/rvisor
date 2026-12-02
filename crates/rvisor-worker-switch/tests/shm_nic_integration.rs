@@ -20,7 +20,7 @@ use rvisor_ring::{
 };
 use rvisor_worker_switch::{
     EgressPolicy, ImportedSandboxState, InMemoryAliasDirectory, InMemoryLocationDirectory,
-    LocationEntry, MAX_NIC_PAYLOAD_LEN, MIN_NIC_PROTOCOL_VERSION, ManualClock,
+    LocationEntry, MAX_NIC_PAYLOAD_LEN, MIN_NIC_PROTOCOL_VERSION, ManualClock, MeshSet,
     MockUpstreamResolver, NIC_PROTOCOL_VERSION, NicError, NicFrame, NicFrameFlags, NicPort,
     RateLimits, SHM_NIC_DEFAULT_CAPACITY, SHM_NIC_MAX_MSG_LEN, SandboxRegistration,
     SharedMemNicPort, ShmNicError, Switch, SwitchConfig, TransportMeta, UdpTunnelTransport,
@@ -129,7 +129,10 @@ impl ShmCluster {
             worker_addr: sw.local_tunnel_addr(),
             region_id: sw.region_id(),
             epoch,
+            tenant_id,
+            environment_id: 0,
             network_id,
+            mesh_ids: MeshSet::EMPTY,
         });
         (ipv6, port, warden)
     }
@@ -545,6 +548,8 @@ fn shm_nic_two_switch_live_migration_exact_consumer_idx_zero_drops_zero_dups() {
         moving_id,
         PlacementEpoch(2),
         net_id,
+        0,
+        MeshSet::EMPTY,
         Some(sw1.local_tunnel_addr()),
     )
     .expect("prepare move in");
@@ -1522,7 +1527,10 @@ fn pump_ping_pong_and_64k_gso(base_cfg: WardenNicPumpConfig) {
             worker_addr: sw.local_tunnel_addr(),
             region_id: sw.region_id(),
             epoch: ep,
+            tenant_id: 1,
+            environment_id: 0,
             network_id: net_id,
+            mesh_ids: MeshSet::EMPTY,
         });
     }
 
