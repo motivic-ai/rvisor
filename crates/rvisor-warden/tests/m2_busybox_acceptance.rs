@@ -144,6 +144,34 @@ fn busybox_sh_subshell_fork_and_wait() {
     );
 }
 
+/// A child task whose page fault fails for a host reason (here the warden's
+/// descriptor limit) ends the sandbox as a warden failure, with the error on stderr.
+#[test]
+fn child_task_host_fault_error_ends_sandbox_as_warden_failure() {
+    let Some(elf) = busybox() else { return };
+    let root = RootDir::with_busybox(&elf, &[]);
+    let out = std::process::Command::new("sh")
+        .args(["-c", "ulimit -n 100 && exec timeout 120 \"$@\"", "sh"])
+        .arg(env!("CARGO_BIN_EXE_rvisor-warden"))
+        .arg("--run")
+        .arg(root.0.join("bin/busybox"))
+        .args(["--", "sh", "-c"])
+        .arg("( x=aaaaaaaaaaaaaaaa; while :; do x=$x$x; done ); echo survived $?")
+        .output()
+        .expect("run rvisor-warden");
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(125),
+        "stdout={stdout:?} stderr={stderr:?}"
+    );
+    assert!(stderr.contains("guest run loop error"), "stderr={stderr:?}");
+    assert!(!stdout.contains("survived"), "stdout={stdout:?}");
+}
+
 /// A `#!` script as init runs under its interpreter, as `execve` would run it:
 /// `argv` becomes `interp [arg] script argv[1..]`.
 #[test]

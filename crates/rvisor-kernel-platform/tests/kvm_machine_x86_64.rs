@@ -407,7 +407,11 @@ fn machine_x86_64_irqfd_wakes_a_halted_guest() {
         assert_eq!(line, 5);
         assert_eq!(X86_64::irq_line(&machine.irqchip, 1), Some(6));
         assert_eq!(X86_64::irq_line(&machine.irqchip, 2), Some(7));
-        assert_eq!(X86_64::irq_line(&machine.irqchip, 3), None);
+        assert_eq!(X86_64::irq_line(&machine.irqchip, 3), Some(9));
+        assert_eq!(X86_64::irq_line(&machine.irqchip, 4), Some(10));
+        assert_eq!(X86_64::irq_line(&machine.irqchip, 5), Some(11));
+        assert_eq!(X86_64::irq_line(&machine.irqchip, 6), None);
+        assert_eq!(X86_64::irq_line(&machine.irqchip, u32::MAX), None);
 
         let trigger = new_eventfd(false);
         machine.vm.irqfd(line, trigger.as_fd()).expect("vm.irqfd");
@@ -1158,6 +1162,74 @@ fn machine_x86_64_wide_port_and_mmio_writes() {
                 len: 2,
                 write: true,
                 data: [0xef, 0xbe, 0, 0, 0, 0, 0, 0],
+            }
+        );
+
+        drop(machine);
+        drop(ram);
+        host.release_region(region.id).expect("release_region");
+    });
+}
+
+/// A guest finds KVM the way Linux does: the hypervisor bit of CPUID leaf 1, then the signature
+/// at leaf 0x4000_0000. The first is the machine's to set; KVM does not report it on every host.
+#[test]
+fn machine_x86_64_guest_sees_the_hypervisor_bit_and_the_kvm_signature() {
+    let Some(kvm) = try_kvm() else {
+        return;
+    };
+    run_bounded(Duration::from_secs(10), move |note| {
+        note("build".into());
+        let (host, region, ram, machine) = build_single_vcpu_with_ram(&kvm, 2 * PAGE);
+        let code: &[u8] = &[
+            0x66, 0xb8, 0x01, 0x00, 0x00, 0x00, // mov eax, 1
+            0x0f, 0xa2, // cpuid
+            0x66, 0x89, 0xc8, // mov eax, ecx
+            0xba, 0xf8, 0x03, // mov dx, 0x3f8
+            0x66, 0xef, // out dx, eax
+            0x66, 0xb8, 0x00, 0x00, 0x00, 0x40, // mov eax, 0x4000_0000
+            0x0f, 0xa2, // cpuid
+            0x66, 0x89, 0xd8, // mov eax, ebx
+            0xba, 0xf8, 0x03, // mov dx, 0x3f8
+            0x66, 0xef, // out dx, eax
+        ];
+        ram.write(0x1000, code).expect("ram.write");
+        X86_64::set_boot_state(
+            &machine,
+            &X86_64BootState {
+                rip: 0x1000,
+                rsi: 0,
+                long_mode: None,
+            },
+        )
+        .expect("set_boot_state");
+
+        note("run leaf 1".into());
+        let VmExit::Pio {
+            port: 0x3f8,
+            size: 4,
+            write: true,
+            data,
+        } = machine.vcpus[0].run().expect("run 1")
+        else {
+            panic!("the guest did not report leaf 1");
+        };
+        let ecx = u32::from_le_bytes(data);
+        assert_ne!(
+            ecx & (1 << 31),
+            0,
+            "CPUID.1:ECX {ecx:#010x} lacks the hypervisor bit"
+        );
+
+        note("run leaf 0x4000_0000".into());
+        let exit2 = machine.vcpus[0].run().expect("run 2");
+        assert_eq!(
+            exit2,
+            VmExit::Pio {
+                port: 0x3f8,
+                size: 4,
+                write: true,
+                data: *b"KVMK",
             }
         );
 
@@ -5874,7 +5946,8 @@ fn machine_x86_64_long_mode_fault_loop_ends_on_kick() {
         let unmapped_pdpt_entry: u64 = 0x4000_0000 | 0x3;
         ram.write(LONG_MODE_PML4_GPA, &unmapped_pdpt_entry.to_le_bytes())
             .expect("write unmapped pml4[0]");
-        ram.write(0x1000, &[0xf4]).expect("write hlt"); // hlt
+        // out 0x80, al; hlt: a guest that runs at all comes back with a port exit.
+        ram.write(0x1000, &[0xe6, 0x80, 0xf4]).expect("write code");
 
         X86_64::set_boot_state(
             &machine,
@@ -5888,34 +5961,53 @@ fn machine_x86_64_long_mode_fault_loop_ends_on_kick() {
 
         let kicker = machine.vcpus[0].kicker();
         let kick_delay = Duration::from_millis(20);
-        let exit = std::thread::scope(|s| {
+        let returned_at = std::sync::OnceLock::<Instant>::new();
+        let (kicked_at, exit) = std::thread::scope(|s| {
             note("spawn faulting vcpu".into());
-            let runner = s.spawn(|| machine.vcpus[0].run());
+            let runner = s.spawn(|| {
+                let exit = machine.vcpus[0].run();
+                let _ = returned_at.set(Instant::now());
+                exit
+            });
             let _kick_guard = KickOnDrop(kicker.clone());
 
             let start_deadline = Instant::now() + Duration::from_secs(5);
-            while !machine.vcpus[0].is_running()
+            while !machine.vcpus[0].has_run()
                 && !runner.is_finished()
                 && Instant::now() < start_deadline
             {
                 std::thread::yield_now();
             }
-            assert!(
-                machine.vcpus[0].is_running(),
-                "faulting vcpu exited before kick"
-            );
-
             std::thread::sleep(kick_delay);
-            assert!(
-                machine.vcpus[0].is_running(),
-                "faulting vcpu exited before kick"
-            );
 
             note("kick faulting vcpu".into());
+            let kicked_at = Instant::now();
             kicker.kick();
-            runner.join().expect("vcpu thread panicked").expect("run")
+            (kicked_at, runner.join().expect("vcpu thread panicked"))
         });
-        assert_eq!(exit, VmExit::Interrupted);
+        let returned_at = *returned_at
+            .get()
+            .expect("the vcpu thread records when run returned");
+        assert!(
+            machine.vcpus[0].has_run(),
+            "the vcpu never reached KVM_RUN; run returned {exit:?}"
+        );
+        // Whether KVM keeps a vCPU in the kernel on page tables it cannot walk, or gives it back
+        // to the monitor, is the host's. One outcome of the second kind is known and accepted:
+        // `KVM_EXIT_INTERNAL_ERROR` with suberror 3 (`KVM_INTERNAL_ERROR_DELIVERY_EV`), seen on
+        // Intel hosts running Linux 6.6. Any other return fails here.
+        match exit {
+            Ok(VmExit::Interrupted) => assert!(
+                returned_at >= kicked_at,
+                "the vcpu's run returned Interrupted {:?} before the kick",
+                kicked_at - returned_at
+            ),
+            Ok(VmExit::InternalError(3)) => eprintln!(
+                "skipping the kick check: this host's KVM gave the faulting vcpu back with \
+                 internal error 3 instead of keeping it in the kernel"
+            ),
+            other => panic!("the faulting vcpu's run returned {other:?}"),
+        }
 
         drop(machine);
         drop(ram);

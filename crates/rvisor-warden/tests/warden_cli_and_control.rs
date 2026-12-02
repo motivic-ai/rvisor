@@ -590,6 +590,37 @@ fn cli_info_flags_and_error_handling() {
 }
 
 #[test]
+#[cfg(target_os = "linux")]
+fn warden_started_with_a_low_soft_nofile_limit_runs_at_the_hard_limit() {
+    let tmp = TempDir::new("rvisor-warden-nofile");
+    let sock_path = tmp.0.join("warden.sock");
+    let blob_dir = tmp.0.join("blobs");
+    fs::create_dir_all(&blob_dir).unwrap();
+
+    let warden = ChildGuard::spawn(
+        Command::new("sh")
+            .args(["-c", "ulimit -S -n 256 && exec \"$@\"", "sh"])
+            .arg(env!("CARGO_BIN_EXE_rvisor-warden"))
+            .arg("--control-socket")
+            .arg(&sock_path)
+            .arg("--blob-dir")
+            .arg(&blob_dir)
+            .arg("--exit-journal")
+            .arg(tmp.0.join("exit.journal")),
+    );
+    let _conn = connect_with_retry(&sock_path, Duration::from_secs(3));
+
+    let pid = warden.0.as_ref().unwrap().id();
+    let limits = fs::read_to_string(format!("/proc/{pid}/limits")).unwrap();
+    let line = limits
+        .lines()
+        .find_map(|l| l.strip_prefix("Max open files"))
+        .expect("Max open files line");
+    let mut fields = line.split_whitespace();
+    assert_eq!(fields.next(), fields.next(), "soft and hard differ:{line}");
+}
+
+#[test]
 fn black_box_control_socket_bind_before_boot_errors_and_idle_terminate() {
     let tmp = TempDir::new("rvisor-warden-ctrl-bb");
     let sock_path = tmp.0.join("warden.sock");

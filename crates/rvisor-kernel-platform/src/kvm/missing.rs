@@ -8,7 +8,7 @@ use std::thread::JoinHandle;
 use rvisor_kernel_core::PlatformError;
 
 use super::eventfd::EventFd;
-use super::guest_ram::RamMapping;
+use super::guest_ram::{Gate, RamMapping};
 use super::sys::{
     EACCES, EAGAIN, EEXIST, EIO, ENODEV, ENOENT, ENOSYS, EPERM, MAP_FAILED, MAP_PRIVATE, PROT_NONE,
     PROT_READ, PROT_WRITE, errno_to_platform_error, last_errno, mmap,
@@ -149,6 +149,7 @@ impl WatchState {
 
 pub(super) struct WatchInner {
     uffd: OwnedFd,
+    gate: Gate,
     stop_ev: EventFd,
     stop_requested: AtomicBool,
     state: Mutex<WatchState>,
@@ -167,7 +168,7 @@ pub(super) struct WatchInner {
 /// A page that was never supplied, because its resolver failed or panicked or
 /// because the watch went away first, is left inaccessible (`PROT_NONE`) and
 /// whoever waits on it is woken: the access fails (`EFAULT` from `KVM_RUN`,
-/// `SIGSEGV` for a monitor accessor) and never reads zero or stale bytes.
+/// `Backend(EFAULT)` from a monitor accessor) and never reads zero or stale bytes.
 /// Keep the watch for as long as the region is used. The callback must
 /// return: `stop` and drop wait for a call in progress.
 pub struct MissingWatch {
@@ -349,8 +350,8 @@ fn uffdio_unregister(uffd: RawFd, start: usize, len: usize) {
     let _ = unsafe { crate::sys::ioctl(uffd, UFFDIO_UNREGISTER, (&raw mut range) as usize) };
 }
 
-// A page nobody supplied must fault from here on (`EFAULT` from `KVM_RUN`, `SIGSEGV` for a
-// monitor access) and never read as zero; if it cannot be made so, nothing may run on.
+// A page nobody supplied must fault from here on (`EFAULT` from `KVM_RUN`, an error from a
+// monitor accessor) and never read as zero; if it cannot be made so, nothing may run on.
 fn make_inaccessible(addr: usize, len: usize) {
     // SAFETY: the caller passes a page-aligned range inside the live reserved `RamMapping`,
     // into which only atomic references are ever formed.
@@ -392,9 +393,11 @@ unsafe fn uffdio_copy_range(
             mode: 0,
             copy: 0,
         };
-        // SAFETY: `uffd` is a valid userfaultfd owned by `WatchInner`, and the kernel places pages
-        // only inside ranges registered with it, into which only atomic references are formed.
-        // The caller upholds the condition on the source.
+        // SAFETY: `uffd` is a valid userfaultfd owned by `WatchInner`. The kernel refuses a
+        // destination outside every userfaultfd-registered range of this process but does not
+        // check whose range it is: the callers, all in this module and `guest_ram`, pass only
+        // this watch's own mapping, into which only atomic references are formed. The caller
+        // upholds the condition on the source.
         let res = unsafe { crate::sys::ioctl(uffd, UFFDIO_COPY, (&raw mut cp) as usize) };
         match res {
             Ok(_) => {
@@ -513,6 +516,7 @@ impl WatchInner {
             };
             // Pages in place are no longer missing even when a later one failed.
             state.clear_missing_range(run_start_page, done / page_size);
+            self.gate.open(run_start_page, done / page_size);
             res?;
         }
         Ok(())
@@ -568,6 +572,7 @@ impl WatchInner {
                 std::process::abort();
             }
             state.clear_missing_range(run_start_page, run_pages);
+            self.gate.open(run_start_page, run_pages);
             // `mremap` replaces the uffd VMA without waking threads already sleeping in
             // `handle_userfault`; waking after `mremap` releases them onto the new file VMA.
             uffdio_wake(self.uffd.as_raw_fd(), addr, run_len);
@@ -597,12 +602,25 @@ where
 
     let inner = Arc::new(WatchInner {
         uffd,
+        gate: mapping.gate(),
         stop_ev,
         stop_requested: AtomicBool::new(false),
         state: Mutex::new(WatchState::new(num_pages, page_size, merged.clone())),
     });
 
     mapping.install_watch(&inner, |base| {
+        if merged
+            .iter()
+            .any(|&(off, len)| mapping.holds_piece(off as usize, (off + len) as usize))
+        {
+            return Err(PlatformError::InvalidArgument);
+        }
+        // Closed first, and left closed if the watch does not start: asking is always right.
+        for &(off, len) in &merged {
+            inner
+                .gate
+                .close(off as usize / page_size, len as usize / page_size);
+        }
         for &(off, len) in &merged {
             uffdio_register(inner.uffd.as_raw_fd(), base + off as usize, len as usize)?;
         }

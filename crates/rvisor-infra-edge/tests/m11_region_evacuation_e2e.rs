@@ -35,7 +35,7 @@ use rvisor_infra_log::raft::{BoundRaftNode, ClusterConfig, NodeId, RaftConfig, W
 use rvisor_kernel_net::abi::{AF_INET, SandboxEpoch};
 use rvisor_kernel_net::addr::{
     DEFAULT_CONTROL_PREFIX, DEFAULT_LOCAL_IPV4, DEFAULT_PRIVATE_PREFIX, JobId as NetJobId,
-    SandboxId, SandboxNetworkIdentity,
+    SandboxNetworkIdentity,
 };
 use rvisor_kernel_net::nat::EgressPortBlock;
 use rvisor_kernel_net::stack::{NetStack, SnapshotMode};
@@ -346,7 +346,7 @@ impl MultiRegionInternetPeer {
             EDGE_DEFAULT_UDP_SOCKET_BUF_BYTES,
         );
         let ident = SandboxNetworkIdentity::new(
-            SandboxId::new(99, 1),
+            NetJobId::new(99, 1),
             DEFAULT_PRIVATE_PREFIX,
             DEFAULT_CONTROL_PREFIX,
             peer_ipv4,
@@ -498,6 +498,60 @@ fn pump_until(
             thread::sleep(Duration::from_millis(1));
         } else {
             idle_iters = 0;
+        }
+    }
+}
+
+/// Pump until the hairpinned connection has nothing left in transit.
+///
+/// The edges relay on their own threads, so a transfer that has delivered its last byte can
+/// still have acknowledgements and window updates on the way. Quiet means: no node had work,
+/// no TCP timer is armed at either end, each edge has seen every frame the other relayed, and
+/// no hairpin counter moved, for `QUIET_ROUNDS` consecutive rounds.
+fn pump_until_hairpin_quiet(
+    nodes: &mut [&mut WardenNetNode],
+    switches: &[&Switch],
+    peer: &mut MultiRegionInternetPeer,
+    edges: [&EdgeUdpNode; 2],
+) {
+    const QUIET_ROUNDS: u32 = 100;
+    let read = || {
+        let (a, b) = (edges[0].metrics(), edges[1].metrics());
+        (
+            a.hairpin_return_sent,
+            a.hairpin_outbound_emitted,
+            b.hairpin_return_received,
+            b.hairpin_outbound_sent,
+        )
+    };
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut last = read();
+    let mut quiet = 0u32;
+    while quiet < QUIET_ROUNDS {
+        assert!(
+            Instant::now() < deadline,
+            "hairpin traffic did not settle: (e1 return_sent, e1 outbound_emitted, \
+             e2 return_received, e2 outbound_sent) = {last:?}; edge1 {:?}; edge2 {:?}",
+            edges[0].metrics(),
+            edges[1].metrics()
+        );
+        for node in nodes.iter_mut() {
+            node.advance_and_poll_timers(1_000);
+        }
+        peer.now_us += 1_000;
+        let _ = peer.stack.poll_timers(peer.now_us);
+        let work = pump_network_once(nodes, switches, peer);
+        thread::sleep(Duration::from_millis(1));
+        let now = read();
+        let timers_idle = peer.stack.next_timer_deadline_us().is_none()
+            && nodes
+                .iter()
+                .all(|n| n.stack.next_timer_deadline_us().is_none());
+        if work == 0 && timers_idle && now == last && now.0 == now.2 && now.1 == now.3 {
+            quiet += 1;
+        } else {
+            quiet = 0;
+            last = now;
         }
     }
 }
@@ -1100,6 +1154,13 @@ fn m11_cross_region_evacuation_continues_open_tcp_and_drains_origin_ip_pool() {
 
     // 10. Open a BRAND-NEW TCP connection from the evacuated sandbox on Worker 2:
     //     verify it egresses directly through Region 2's `203.0.113.20` with ZERO hairpin!
+    //     The open connection stays established; let its traffic land before reading counters.
+    pump_until_hairpin_quiet(
+        &mut [&mut node_a_r2],
+        &[&sw2],
+        &mut internet_peer,
+        [&edge1, &edge2],
+    );
     let e1_hairpin_before = (
         edge1.metrics().hairpin_return_sent,
         edge1.metrics().hairpin_outbound_emitted,

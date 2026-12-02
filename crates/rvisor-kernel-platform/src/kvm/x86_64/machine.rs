@@ -22,6 +22,7 @@ use super::uapi::{
 };
 
 const CPUID_1_ECX_TSC_DEADLINE: u32 = 1 << 24;
+const CPUID_1_ECX_HYPERVISOR: u32 = 1 << 31;
 const TSS_ADDR: u64 = 0xfffb_d000;
 const IDENTITY_MAP_ADDR: u64 = 0xfffb_c000;
 
@@ -280,7 +281,9 @@ impl MachineArch for X86_64 {
                 match entry.function {
                     0x0000_0001 => {
                         entry.ebx = (entry.ebx & 0x00ff_ffff) | ((i & 0xff) << 24);
-                        entry.ecx |= tsc_deadline;
+                        // KVM in Linux 6.1 and 6.6 leaves the hypervisor bit out of its supported
+                        // set; without it a guest never looks for the KVM leaves.
+                        entry.ecx |= tsc_deadline | CPUID_1_ECX_HYPERVISOR;
                     }
                     0x0000_000b | 0x0000_001f => {
                         entry.edx = i;
@@ -332,11 +335,9 @@ impl MachineArch for X86_64 {
     }
 
     fn irq_line(_chip: &Self::IrqChip, device_index: u32) -> Option<u32> {
-        if device_index < 3 {
-            Some(5 + device_index)
-        } else {
-            None
-        }
+        // ISA lines nothing else in the machine uses.
+        const LINES: [u32; 6] = [5, 6, 7, 9, 10, 11];
+        LINES.get(usize::try_from(device_index).ok()?).copied()
     }
 
     fn encode_config(vm: &Self::VmConfig, vcpus: &[Self::VcpuConfig], out: &mut Vec<u8>) {

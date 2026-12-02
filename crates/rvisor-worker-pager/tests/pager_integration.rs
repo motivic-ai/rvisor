@@ -255,7 +255,8 @@ fn demo_1_and_2_cold_lazy_fetch_and_shared_host_inode() {
     backing.put(&framed_id, &framed_bytes).unwrap();
     backing.reset_counters();
 
-    let cfg = PagerConfig::new(&cache_dir);
+    let mut cfg = PagerConfig::new(&cache_dir);
+    cfg.fetch_unit_bytes = 256 * 1024;
     let daemon = PagerDaemon::new(cfg, Arc::clone(&backing) as Arc<dyn PagerBlobStore>).unwrap();
     daemon.bind_unix(&sock_path).unwrap();
 
@@ -349,7 +350,10 @@ fn demo_3_working_set_record_envelope_and_cold_prefetch() {
 
     // Worker A: record faults during template warm-up.
     let daemon_a = PagerDaemon::new(
-        PagerConfig::new(&cache_a),
+        PagerConfig {
+            fetch_unit_bytes: 256 * 1024,
+            ..PagerConfig::new(&cache_a)
+        },
         Arc::clone(&store) as Arc<dyn PagerBlobStore>,
     )
     .unwrap();
@@ -396,7 +400,10 @@ fn demo_3_working_set_record_envelope_and_cold_prefetch() {
     // Worker B starts with a completely cold cache, applies working-set prefetch, then resolves.
     store.reset_counters();
     let daemon_b = PagerDaemon::new(
-        PagerConfig::new(&cache_b),
+        PagerConfig {
+            fetch_unit_bytes: 256 * 1024,
+            ..PagerConfig::new(&cache_b)
+        },
         Arc::clone(&store) as Arc<dyn PagerBlobStore>,
     )
     .unwrap();
@@ -1817,7 +1824,10 @@ fn edge_cases_empty_blob_multi_unit_bounds_and_unregistered_rejection() {
 
     let sock = tmp.path().join("pager.sock");
     let daemon = PagerDaemon::new(
-        PagerConfig::new(tmp.path().join("cache")),
+        PagerConfig {
+            fetch_unit_bytes: 256 * 1024,
+            ..PagerConfig::new(tmp.path().join("cache"))
+        },
         Arc::clone(&store) as Arc<dyn PagerBlobStore>,
     )
     .unwrap();
@@ -1861,6 +1871,7 @@ fn edge_cases_empty_blob_multi_unit_bounds_and_unregistered_rejection() {
 
     // VerifyMode::SkipTrusted works without fetching sidecar.
     let mut skip_cfg = PagerConfig::new(tmp.path().join("cache-skip"));
+    skip_cfg.fetch_unit_bytes = 256 * 1024;
     skip_cfg.verify_mode = VerifyMode::SkipTrusted;
     let daemon_skip =
         PagerDaemon::new(skip_cfg, Arc::clone(&store) as Arc<dyn PagerBlobStore>).unwrap();
@@ -2292,11 +2303,9 @@ fn reverse_connect_s3_store_and_run_pager_main_cli() {
     let data = deterministic_bytes(300 * 1024, 0x42);
     let blob_id = seed_blob_with_sidecar(s3_store.as_ref(), &data);
 
-    let daemon = PagerDaemon::new(
-        PagerConfig::new(tmp.path().join("cache-s3")),
-        Arc::clone(&s3_store) as Arc<dyn PagerBlobStore>,
-    )
-    .unwrap();
+    let mut cfg = PagerConfig::new(tmp.path().join("cache-s3"));
+    cfg.fetch_unit_bytes = 256 * 1024;
+    let daemon = PagerDaemon::new(cfg, Arc::clone(&s3_store) as Arc<dyn PagerBlobStore>).unwrap();
     let job = JobId::new(11, 1);
     daemon
         .register_sandbox(SandboxRegistration::new(job, 7, PlacementEpoch(1)))

@@ -2,21 +2,22 @@
 //! `rvisor-blob` spilling, group-commit WAL replay, Raft regional replication, and cross-region
 //! CRDT sync / global home-region forwarding.
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::ops::Bound;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, RwLock, Weak};
 use std::time::{Duration, Instant};
 
 use rustls::ClientConfig;
 use rustls_pki_types::ServerName;
 use rvisor_blob::{BlobId, BlobStore, MemoryStore};
 use rvisor_infra_log::raft::{NodeId, RaftNode, ReplicatedLog};
+use rvisor_infra_svid::{DataGrantError, DataGrantVerifier};
 use rvisor_protocol::{JobId, LeaderTerm};
 
 use crate::auth::{
-    Caller, authorize, authorize_blob_roots, authorize_reserved, authorize_reserved_write,
-    can_read_reserved, is_reserved_namespace,
+    Caller, GrantRule, JobGrant, authorize, authorize_blob_roots, authorize_reserved,
+    authorize_reserved_write, can_read_reserved, grant_rule, is_reserved_namespace,
 };
 use crate::catalog::{
     BlobSpiller, DEFAULT_BLOB_SPILL_THRESHOLD, DEFAULT_EPHEMERAL_TTL_MS, ObjectMeta, SessionTable,
@@ -33,8 +34,8 @@ use crate::lock::{FrozenLock, LockObject};
 use crate::log::{DataLog, LocalWalDataLog};
 use crate::proto::{
     BinReader, BinWriter, Consistency, CounterDeltaSlot, CreateOrOpenReq, CreateOrOpenResp,
-    DATA_PROTO_VERSION, DictDeltaEntry, FLAG_CANCEL, FLAG_DURABLE, FLAG_STALE_OK, FrameHeader,
-    LockMode, MAX_BLOB_ROOTS_PAGE, MAX_DATA_FRAME_LEN, MAX_OBJECT_SCAN_EXAMINED,
+    DATA_PROTO_VERSION, DictDeltaEntry, FLAG_CANCEL, FLAG_DURABLE, FLAG_GRANT, FLAG_STALE_OK,
+    FrameHeader, LockMode, MAX_BLOB_ROOTS_PAGE, MAX_DATA_FRAME_LEN, MAX_OBJECT_SCAN_EXAMINED,
     MAX_OBJECT_SCAN_LIMIT, MAX_SINGLE_ITEM_PAYLOAD_LEN, OBJ_FLAG_SINGLE_READER, ObjectKind, Opcode,
     negotiate_data_version,
 };
@@ -205,6 +206,9 @@ pub struct DataServiceConfig {
     /// is dropped by [`DataService::tick_reaper`]. Defaults to
     /// [`DEFAULT_DICT_SCAN_INDEX_IDLE_MS`] (60,000 ms).
     pub dict_scan_index_idle_ms: u64,
+    /// Sum what durable writes spend waiting for an object's gate and in the log's commit
+    /// ([`DataService::durable_timing`]). Off by default: two clock reads per gate and commit.
+    pub time_durable_writes: bool,
 }
 
 impl Default for DataServiceConfig {
@@ -223,6 +227,7 @@ impl Default for DataServiceConfig {
             raft_max_snapshot_bytes: DEFAULT_RAFT_MAX_SNAPSHOT_BYTES,
             blackout_failure_threshold: DEFAULT_BLACKOUT_FAILURE_THRESHOLD,
             dict_scan_index_idle_ms: DEFAULT_DICT_SCAN_INDEX_IDLE_MS,
+            time_durable_writes: false,
         }
     }
 }
@@ -468,11 +473,23 @@ enum BurstPrepareResult {
     ImmediateErr(FrameHeader, DataError),
 }
 
+const REAPER_IDLE: u8 = 0;
+const REAPER_REGISTERED: u8 = 1;
+const REAPER_RETIRED: u8 = 2;
+static NEXT_REAPER_KEY: AtomicU64 = AtomicU64::new(1);
+
 struct ObjectEntry {
     meta: ObjectMeta,
     create_params: CreateOrOpenReq,
     /// Fast-path Acquire load ONLY flipped to `true` AFTER `WAL_CMD_CREATE_OBJECT` has committed.
     logged_in_wal_fast: AtomicBool,
+    /// Key of this entry in `ReaperRegistry`, unique per entry: a snapshot restore builds new
+    /// entries under the same object ids, and the two must not share a registry slot.
+    reaper_key: u64,
+    /// `REAPER_IDLE`, `REAPER_REGISTERED` (in `local` for Ring/Dict, `leader` for Queue/Lock) or
+    /// `REAPER_RETIRED` (left the catalog; never registered again). Written only under the
+    /// registry lock of the entry's kind.
+    reaper_state: AtomicU8,
     /// Serializes `WAL_CMD_CREATE_OBJECT` logging so no concurrent thread can race ahead of it.
     wal_create_mu: Mutex<bool>,
     /// Per-object durable write gate serializing durable WAL append + in-memory mutation order.
@@ -494,10 +511,39 @@ impl ObjectEntry {
             meta,
             create_params,
             logged_in_wal_fast: AtomicBool::new(logged),
+            reaper_key: NEXT_REAPER_KEY.fetch_add(1, Ordering::Relaxed),
+            reaper_state: AtomicU8::new(REAPER_IDLE),
             wal_create_mu: Mutex::new(logged),
             durable_gate: Mutex::new(()),
             pending_applies: DurableApplyQueue::new(),
             body,
+        }
+    }
+
+    #[inline]
+    fn reaper_registered(&self) -> bool {
+        self.reaper_state.load(Ordering::Acquire) == REAPER_REGISTERED
+    }
+
+    fn needs_local_tick(&self) -> bool {
+        match &self.body {
+            PrimitiveBody::Ring(r) => r.has_async_waiters_locked(),
+            PrimitiveBody::Dict(d) => d.has_scan_index_locked(),
+            PrimitiveBody::Queue(_)
+            | PrimitiveBody::Lock(_)
+            | PrimitiveBody::Future(_)
+            | PrimitiveBody::Counter(_) => false,
+        }
+    }
+
+    fn needs_leader_tick(&self) -> bool {
+        match &self.body {
+            PrimitiveBody::Queue(q) => q.needs_tick(),
+            PrimitiveBody::Lock(l) => l.needs_tick(),
+            PrimitiveBody::Ring(_)
+            | PrimitiveBody::Dict(_)
+            | PrimitiveBody::Future(_)
+            | PrimitiveBody::Counter(_) => false,
         }
     }
 
@@ -547,6 +593,211 @@ struct CatalogState {
     by_name: HashMap<String, BTreeMap<String, u64>, FastBuildHasher>,
 }
 
+/// Coverage comparison between the full-catalog reference scan and [`ReaperRegistry`] for
+/// invariant tests.
+#[doc(hidden)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ReaperCoverageReport {
+    pub missing_local: Vec<u64>,
+    pub missing_leader: Vec<u64>,
+    pub missing_standalone: Vec<(u64, u64)>,
+    /// Objects whose registered state disagrees with their presence in the registry.
+    pub inconsistent: Vec<u64>,
+    pub full_scan_local: usize,
+    pub full_scan_leader: usize,
+    pub full_scan_standalone: usize,
+    pub registered_local: usize,
+    pub registered_leader: usize,
+    pub registered_standalone: usize,
+}
+
+impl ReaperCoverageReport {
+    pub fn is_complete(&self) -> bool {
+        self.missing_local.is_empty()
+            && self.missing_leader.is_empty()
+            && self.missing_standalone.is_empty()
+            && self.inconsistent.is_empty()
+    }
+}
+
+/// Active-object registry for [`DataService::tick_reaper`], keyed by `ObjectEntry::reaper_key`.
+///
+/// Lock-order invariant: `local`, `leader`, and `standalone` are pure leaf locks (never held
+/// while acquiring `catalog`, `sessions`, `durable_gate`, or any primitive inner lock). When
+/// more than one is touched in the same scope (`restore_snapshot_unlocked`, audit), they are
+/// acquired in fixed order `local -> leader -> standalone`.
+///
+/// On a follower `leader` is a superset of what a tick would find: a lease that runs out or is
+/// force-released with its session writes no record, so the lock stays registered until a
+/// release, a delete, a restore, or this node's first tick as leader.
+struct ReaperRegistry {
+    local: Mutex<ReaperMap>,
+    leader: Mutex<ReaperMap>,
+    /// `(expires_at_ms, object_id, reaper_key)`.
+    standalone: Mutex<BTreeSet<(u64, u64, u64)>>,
+    visit_count: AtomicU64,
+}
+
+type ReaperMap = HashMap<u64, Weak<ObjectEntry>, FastBuildHasher>;
+
+impl ReaperRegistry {
+    fn new() -> Self {
+        Self {
+            local: Mutex::new(HashMap::with_hasher(FastBuildHasher::new())),
+            leader: Mutex::new(HashMap::with_hasher(FastBuildHasher::new())),
+            standalone: Mutex::new(BTreeSet::new()),
+            visit_count: AtomicU64::new(0),
+        }
+    }
+
+    #[inline]
+    fn register_in(map_mu: &Mutex<ReaperMap>, entry: &Arc<ObjectEntry>) {
+        if entry.reaper_state.load(Ordering::Acquire) != REAPER_IDLE {
+            return;
+        }
+        let mut g = map_mu.lock().unwrap_or_else(|e| e.into_inner());
+        if entry.reaper_state.load(Ordering::Acquire) != REAPER_IDLE {
+            return;
+        }
+        g.insert(entry.reaper_key, Arc::downgrade(entry));
+        entry
+            .reaper_state
+            .store(REAPER_REGISTERED, Ordering::Release);
+    }
+
+    #[inline]
+    fn register_local(&self, entry: &Arc<ObjectEntry>) {
+        Self::register_in(&self.local, entry);
+    }
+
+    #[inline]
+    fn register_leader(&self, entry: &Arc<ObjectEntry>) {
+        Self::register_in(&self.leader, entry);
+    }
+
+    /// Remove `entry` and leave it in `state`. Returns whether it was registered.
+    fn remove_in(map_mu: &Mutex<ReaperMap>, entry: &ObjectEntry, state: u8) -> bool {
+        let mut g = map_mu.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = entry.reaper_state.load(Ordering::Acquire);
+        if prev == REAPER_RETIRED {
+            return false;
+        }
+        g.remove(&entry.reaper_key);
+        entry.reaper_state.store(state, Ordering::Release);
+        if g.is_empty() && g.capacity() > 1024 {
+            g.shrink_to(0);
+        }
+        prev == REAPER_REGISTERED
+    }
+
+    /// Race-free unregister protocol (zero lock nesting):
+    /// 1. Remove from the registry map and set `REAPER_IDLE` under the leaf lock.
+    /// 2. Re-check `needs_tick()` under the primitive's own lock, synchronizing with any mutator
+    ///    that raced with step 1: either the mutator locked the primitive first (so step 2 sees
+    ///    its state and re-registers) or step 2 unlocked first (so the mutator's `Acquire` load
+    ///    sees `REAPER_IDLE` and re-registers).
+    fn unregister_local_if_idle(&self, entry: &Arc<ObjectEntry>) {
+        if Self::remove_in(&self.local, entry, REAPER_IDLE) && entry.needs_local_tick() {
+            self.register_local(entry);
+        }
+    }
+
+    fn unregister_leader_if_idle(&self, entry: &Arc<ObjectEntry>) {
+        if Self::remove_in(&self.leader, entry, REAPER_IDLE) && entry.needs_leader_tick() {
+            self.register_leader(entry);
+        }
+    }
+
+    fn register_standalone(&self, entry: &ObjectEntry) {
+        if let Some(exp) = entry.meta.standalone_expires_at_ms {
+            self.standalone
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert((exp, entry.meta.object_id, entry.reaper_key));
+        }
+    }
+
+    /// `entry` has left the catalog: drop it from the registry and refuse it from now on, so an
+    /// operation that still holds it cannot put it back.
+    fn retire(&self, entry: &ObjectEntry) {
+        if let Some(exp) = entry.meta.standalone_expires_at_ms {
+            self.standalone
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&(exp, entry.meta.object_id, entry.reaper_key));
+        }
+        match entry.meta.kind {
+            ObjectKind::Ring | ObjectKind::Dict => {
+                Self::remove_in(&self.local, entry, REAPER_RETIRED);
+            }
+            ObjectKind::Queue | ObjectKind::Lock | ObjectKind::RLock | ObjectKind::RWLock => {
+                Self::remove_in(&self.leader, entry, REAPER_RETIRED);
+            }
+            ObjectKind::Future | ObjectKind::Counter => {}
+        }
+    }
+
+    fn snapshot_active(map_mu: &Mutex<ReaperMap>) -> Vec<Arc<ObjectEntry>> {
+        let mut g = map_mu.lock().unwrap_or_else(|e| e.into_inner());
+        if g.is_empty() {
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity(g.len());
+        g.retain(|_, weak| {
+            if let Some(arc) = weak.upgrade() {
+                out.push(arc);
+                true
+            } else {
+                false
+            }
+        });
+        if g.is_empty() && g.capacity() > 1024 {
+            g.shrink_to(0);
+        }
+        out
+    }
+
+    fn snapshot_local(&self) -> Vec<Arc<ObjectEntry>> {
+        Self::snapshot_active(&self.local)
+    }
+
+    fn snapshot_leader(&self) -> Vec<Arc<ObjectEntry>> {
+        Self::snapshot_active(&self.leader)
+    }
+
+    fn pop_expired_standalone(&self, now_ms: u64) -> Vec<(u64, u64)> {
+        let mut g = self.standalone.lock().unwrap_or_else(|e| e.into_inner());
+        let mut out = Vec::new();
+        while let Some(&(exp, oid, key)) = g.first() {
+            if exp > now_ms {
+                break;
+            }
+            g.pop_first();
+            out.push((oid, key));
+        }
+        out
+    }
+
+    /// A snapshot restore replaced the catalog: retire every entry it replaced and install the
+    /// registry built from the restored ones.
+    fn replace_all(
+        &self,
+        replaced: &[Arc<ObjectEntry>],
+        new_leader: ReaperMap,
+        new_standalone: BTreeSet<(u64, u64, u64)>,
+    ) {
+        let mut local = self.local.lock().unwrap_or_else(|e| e.into_inner());
+        let mut leader = self.leader.lock().unwrap_or_else(|e| e.into_inner());
+        let mut standalone = self.standalone.lock().unwrap_or_else(|e| e.into_inner());
+        for old in replaced {
+            old.reaper_state.store(REAPER_RETIRED, Ordering::Release);
+        }
+        local.clear();
+        *leader = new_leader;
+        *standalone = new_standalone;
+    }
+}
+
 impl CatalogState {
     #[inline]
     fn get_by_name(&self, namespace: &str, name: &str) -> Option<u64> {
@@ -582,19 +833,50 @@ struct RaftCompactionTracker {
     next_retry_at: Option<Instant>,
 }
 
+/// What durable writes spent waiting for an object's gate and in `DataLog::append` /
+/// `append_batch` (in Raft mode, the whole replicated commit), summed since start.
+/// Writes enqueued to the log without waiting (`append_enqueue`, `append_enqueue_prefixed`,
+/// `append_batch_enqueue`: the local group-commit path and a same-object burst) count their
+/// gate wait and are not in `commits` or `commit_ns`.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub struct DurableTiming {
+    pub gate_waits: u64,
+    pub gate_wait_ns: u64,
+    pub commits: u64,
+    pub commit_ns: u64,
+}
+
+#[derive(Default)]
+struct DurableTimingCounters {
+    gate_waits: AtomicU64,
+    gate_wait_ns: AtomicU64,
+    commits: AtomicU64,
+    commit_ns: AtomicU64,
+}
+
+/// The keys that sign job grants and the audience a grant must name for this node.
+struct GrantCheck {
+    verifier: DataGrantVerifier,
+    audience: String,
+}
+
 /// Core multi-primitive data service.
 pub struct DataService {
     cfg: DataServiceConfig,
+    durable_timing: DurableTimingCounters,
     log: Arc<dyn DataLog>,
     spiller: BlobSpiller,
     clock: Arc<dyn Clock>,
     catalog: RwLock<CatalogState>,
     sessions: Mutex<SessionTable>,
+    reaper: Arc<ReaperRegistry>,
     /// Serializes WAL-before-mutate `SessionOpenFenced` epoch checks/revocations against
     /// concurrent session-bound `LockAcquire`, `LockRenew`, and `LockRelease`. Always acquired
     /// outermost (before `entry.durable_gate`, `self.sessions`, and lock inner mutexes) and
     /// dropped before parking in `wait_until_retryable`.
     fenced_session_gate: Mutex<()>,
+    /// Set once when the node is given grant keys; from then on a `worker` peer needs a grant.
+    grant_check: OnceLock<GrantCheck>,
     remote_regions: RemoteRegionPool,
     /// Highest log index applied to this service (snapshot recovery and Raft takeover sync).
     applied_index: Mutex<u64>,
@@ -632,6 +914,7 @@ impl DataService {
 
         let svc = Self {
             cfg,
+            durable_timing: DurableTimingCounters::default(),
             log,
             spiller,
             clock,
@@ -641,7 +924,9 @@ impl DataService {
                 by_name: HashMap::with_hasher(FastBuildHasher::new()),
             }),
             sessions: Mutex::new(SessionTable::new()),
+            reaper: Arc::new(ReaperRegistry::new()),
             fenced_session_gate: Mutex::new(()),
+            grant_check: OnceLock::new(),
             remote_regions,
             applied_index: Mutex::new(0),
             synced_leader_term: AtomicU64::new(0),
@@ -937,6 +1222,7 @@ impl DataService {
             | Opcode::HeartbeatSession
             | Opcode::OpenObject
             | Opcode::ObjectScan
+            | Opcode::GrantPresent
             | Opcode::CancelStream
             | Opcode::BlobRoots => return false,
             _ => {}
@@ -1142,36 +1428,31 @@ impl DataService {
         // Reap local async ring long-poll waiters and idle derived dict scan indexes on every
         // node regardless of Raft leadership: `FLAG_STALE_OK` `RingFetch` / `DictScan` calls run
         // on followers too, and both touch only node-local derived state (no WAL writes).
-        {
-            let (ring_entries, dict_entries): (Vec<Arc<ObjectEntry>>, Vec<Arc<ObjectEntry>>) = {
-                let cat = self.catalog.read().unwrap_or_else(|e| e.into_inner());
-                let mut rings = Vec::new();
-                let mut dicts = Vec::new();
-                for entry in cat.by_id.values() {
-                    match &entry.body {
-                        PrimitiveBody::Ring(_) => rings.push(Arc::clone(entry)),
-                        PrimitiveBody::Dict(d) if d.has_scan_index() => {
-                            dicts.push(Arc::clone(entry));
+        let local_entries = self.reaper.snapshot_local();
+        if !local_entries.is_empty() {
+            let mut now_inst: Option<Instant> = None;
+            let mut now_ms_local: Option<u64> = None;
+            let idle_ms = self.cfg.dict_scan_index_idle_ms;
+            self.reaper
+                .visit_count
+                .fetch_add(local_entries.len() as u64, Ordering::Relaxed);
+            for entry in local_entries {
+                match &entry.body {
+                    PrimitiveBody::Ring(r) => {
+                        let now = *now_inst.get_or_insert_with(Instant::now);
+                        if !r.reap_async_waiters_check(now) {
+                            self.reaper.unregister_local_if_idle(&entry);
                         }
-                        _ => {}
                     }
-                }
-                (rings, dicts)
-            };
-            if !ring_entries.is_empty() {
-                let now = Instant::now();
-                for entry in ring_entries {
-                    if let PrimitiveBody::Ring(r) = &entry.body {
-                        r.reap_async_waiters(now);
-                    }
-                }
-            }
-            if !dict_entries.is_empty() {
-                let now_ms = self.clock.now_ms();
-                let idle_ms = self.cfg.dict_scan_index_idle_ms;
-                for entry in dict_entries {
-                    if let PrimitiveBody::Dict(d) = &entry.body {
+                    PrimitiveBody::Dict(d) => {
+                        let now_ms = *now_ms_local.get_or_insert_with(|| self.clock.now_ms());
                         d.drop_index_if_idle(now_ms, idle_ms);
+                        if !d.has_scan_index() {
+                            self.reaper.unregister_local_if_idle(&entry);
+                        }
+                    }
+                    _ => {
+                        self.reaper.unregister_local_if_idle(&entry);
                     }
                 }
             }
@@ -1201,38 +1482,18 @@ impl DataService {
             let _ = self.close_session(sid);
         }
 
-        // 2. Snapshot current entries without holding catalog lock while ticking individual objects.
-        let snapshot: Vec<Arc<ObjectEntry>> = {
-            let cat = self.catalog.read().unwrap_or_else(|e| e.into_inner());
-            cat.by_id.values().cloned().collect()
-        };
-
-        let mut expired_standalone = Vec::new();
-        for entry in snapshot {
-            if let Some(exp) = entry.meta.standalone_expires_at_ms
-                && exp <= now_ms
-            {
-                expired_standalone.push(entry.meta.object_id);
-                continue;
-            }
-            match &entry.body {
-                PrimitiveBody::Queue(q) => {
-                    q.tick(now_ms);
-                    self.flush_queue_expired_seqs(&entry, q);
-                }
-                PrimitiveBody::Lock(l) => {
-                    l.tick(now_ms);
-                }
-                _ => {}
-            }
-        }
-
+        // 2. Reap expired standalone ephemeral objects (`standalone_expires_at_ms <= now_ms`)
+        //    before ticking leader bodies so expired standalone queues/locks are not ticked.
+        let expired_standalone = self.reaper.pop_expired_standalone(now_ms);
         if !expired_standalone.is_empty() {
-            let mut removed = Vec::new();
+            let mut removed = Vec::with_capacity(expired_standalone.len());
             {
                 let mut cat = self.catalog.write().unwrap_or_else(|e| e.into_inner());
-                for oid in expired_standalone {
-                    if let Some(entry) = cat.by_id.remove(&oid) {
+                for (oid, key) in expired_standalone {
+                    if let Some(cur) = cat.by_id.get(&oid)
+                        && cur.reaper_key == key
+                        && let Some(entry) = cat.by_id.remove(&oid)
+                    {
                         if !entry.meta.ephemeral {
                             cat.remove_by_name(&entry.meta.namespace, &entry.meta.name);
                         }
@@ -1240,11 +1501,107 @@ impl DataService {
                     }
                 }
             }
+            self.reaper
+                .visit_count
+                .fetch_add(removed.len() as u64, Ordering::Relaxed);
             for e in removed {
+                self.reaper.retire(&e);
                 e.close_and_wake();
                 let _ = self.persist_delete_if_logged(&e);
             }
         }
+
+        // 3. Tick registered queues and locks without holding the catalog or registry lock.
+        let leader_entries = self.reaper.snapshot_leader();
+        if !leader_entries.is_empty() {
+            self.reaper
+                .visit_count
+                .fetch_add(leader_entries.len() as u64, Ordering::Relaxed);
+            for entry in leader_entries {
+                match &entry.body {
+                    PrimitiveBody::Queue(q) => {
+                        let (_, mut still_needs, has_pending_expired) = q.tick_and_check(now_ms);
+                        if has_pending_expired {
+                            self.flush_queue_expired_seqs(&entry, q);
+                            still_needs = q.needs_tick();
+                        }
+                        if !still_needs {
+                            self.reaper.unregister_leader_if_idle(&entry);
+                        }
+                    }
+                    PrimitiveBody::Lock(l) => {
+                        let (_, still_needs) = l.tick_and_check(now_ms);
+                        if !still_needs {
+                            self.reaper.unregister_leader_if_idle(&entry);
+                        }
+                    }
+                    _ => {
+                        self.reaper.unregister_leader_if_idle(&entry);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Cumulative number of objects visited by [`Self::tick_reaper`] (local + leader body ticks
+    /// plus expired standalone object removals). Intended for idle-tick tests.
+    #[doc(hidden)]
+    pub fn reaper_visit_count(&self) -> u64 {
+        self.reaper.visit_count.load(Ordering::Relaxed)
+    }
+
+    /// Compare what a full-catalog pass would need to tick against [`ReaperRegistry`], and each
+    /// entry's registered state against its presence there. Intended for invariant tests, which
+    /// call it with no operation in flight.
+    #[doc(hidden)]
+    pub fn reaper_verify_coverage(&self) -> ReaperCoverageReport {
+        let cat = self.catalog.read().unwrap_or_else(|e| e.into_inner());
+        let needs: Vec<(&Arc<ObjectEntry>, bool, bool)> = cat
+            .by_id
+            .values()
+            .map(|e| (e, e.needs_local_tick(), e.needs_leader_tick()))
+            .collect();
+        let local_g = self.reaper.local.lock().unwrap_or_else(|e| e.into_inner());
+        let leader_g = self.reaper.leader.lock().unwrap_or_else(|e| e.into_inner());
+        let standalone_g = self
+            .reaper
+            .standalone
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+
+        let mut rep = ReaperCoverageReport {
+            registered_local: local_g.len(),
+            registered_leader: leader_g.len(),
+            registered_standalone: standalone_g.len(),
+            ..ReaperCoverageReport::default()
+        };
+        for (entry, needs_local, needs_leader) in needs {
+            let oid = entry.meta.object_id;
+            let in_local = local_g.contains_key(&entry.reaper_key);
+            let in_leader = leader_g.contains_key(&entry.reaper_key);
+            if needs_local {
+                rep.full_scan_local += 1;
+                if !in_local {
+                    rep.missing_local.push(oid);
+                }
+            }
+            if needs_leader {
+                rep.full_scan_leader += 1;
+                if !in_leader {
+                    rep.missing_leader.push(oid);
+                }
+            }
+            if let Some(exp) = entry.meta.standalone_expires_at_ms {
+                rep.full_scan_standalone += 1;
+                if !standalone_g.contains(&(exp, oid, entry.reaper_key)) {
+                    rep.missing_standalone.push((exp, oid));
+                }
+            }
+            if entry.reaper_registered() != (in_local || in_leader) {
+                rep.inconsistent.push(oid);
+            }
+        }
+        rep
     }
 
     /// Push dirty regional CRDT deltas (`Dict` LWW-Element-Map and `Counter` PN-Counter) to all
@@ -1460,9 +1817,46 @@ impl DataService {
         self.log.is_replicated()
     }
 
+    fn durable_gate<'a>(&self, entry: &'a ObjectEntry) -> MutexGuard<'a, ()> {
+        let started = self.cfg.time_durable_writes.then(Instant::now);
+        let gate = entry.durable_gate.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(started) = started {
+            let t = &self.durable_timing;
+            t.gate_waits.fetch_add(1, Ordering::Relaxed);
+            t.gate_wait_ns
+                .fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        }
+        gate
+    }
+
+    fn timed_commit<T>(
+        &self,
+        commit: impl FnOnce() -> Result<T, DataError>,
+    ) -> Result<T, DataError> {
+        let started = self.cfg.time_durable_writes.then(Instant::now);
+        let res = commit();
+        if let Some(started) = started {
+            let t = &self.durable_timing;
+            t.commits.fetch_add(1, Ordering::Relaxed);
+            t.commit_ns
+                .fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        }
+        res
+    }
+
+    pub fn durable_timing(&self) -> DurableTiming {
+        let t = &self.durable_timing;
+        DurableTiming {
+            gate_waits: t.gate_waits.load(Ordering::Relaxed),
+            gate_wait_ns: t.gate_wait_ns.load(Ordering::Relaxed),
+            commits: t.commits.load(Ordering::Relaxed),
+            commit_ns: t.commit_ns.load(Ordering::Relaxed),
+        }
+    }
+
     fn commit_wal_bytes(&self, wal_payload: &[u8]) -> Result<u64, DataError> {
         CONFIRMED.set(true);
-        let idx = self.log.append(wal_payload)?;
+        let idx = self.timed_commit(|| self.log.append(wal_payload))?;
         if self.log.is_replicated() {
             let mut applied = self.applied_index.lock().unwrap_or_else(|e| e.into_inner());
             if idx > *applied {
@@ -1474,7 +1868,7 @@ impl DataService {
 
     fn commit_wal_batch(&self, wal_payloads: &[Vec<u8>]) -> Result<u64, DataError> {
         CONFIRMED.set(true);
-        let indices = self.log.append_batch(wal_payloads)?;
+        let indices = self.timed_commit(|| self.log.append_batch(wal_payloads))?;
         let last_idx = indices.last().copied().unwrap_or(0);
         if self.log.is_replicated() && last_idx > 0 {
             let mut applied = self.applied_index.lock().unwrap_or_else(|e| e.into_inner());
@@ -1492,7 +1886,7 @@ impl DataService {
             return;
         }
         loop {
-            let _gate = entry.durable_gate.lock().unwrap_or_else(|e| e.into_inner());
+            let _gate = self.durable_gate(entry);
             entry.pending_applies.wait_empty();
             let seqs = queue.peek_pending_expired_seqs(MAX_QUEUE_EXPIRE_WAL_BATCH, &[]);
             if seqs.is_empty() {
@@ -1529,7 +1923,7 @@ impl DataService {
         apply_fn: impl FnOnce() -> R + Send + 'static,
     ) -> Result<R, DataError> {
         if self.log.is_replicated() {
-            let _gate = entry.durable_gate.lock().unwrap_or_else(|e| e.into_inner());
+            let _gate = self.durable_gate(entry);
             entry.pending_applies.wait_empty();
             self.ensure_object_logged(entry)?;
             if wal_prefix.is_empty() {
@@ -1551,7 +1945,7 @@ impl DataService {
         //   `fdatasync`, then drain ALL synced slots in one shot via `drain_synced`!
         let result_cell: Arc<(AtomicBool, Mutex<Option<R>>)>;
         let (wal_idx, sync_tok) = {
-            let _gate = entry.durable_gate.lock().unwrap_or_else(|e| e.into_inner());
+            let _gate = self.durable_gate(entry);
             self.ensure_object_logged(entry)?;
             let (idx, tok) = if wal_prefix.is_empty() {
                 self.log.append_enqueue(wal_payload)?
@@ -1648,7 +2042,7 @@ impl DataService {
 
     fn lookup_object(
         &self,
-        caller: Caller,
+        caller: Caller<'_>,
         object_id: u64,
         opcode: Opcode,
     ) -> Result<Arc<ObjectEntry>, DataError> {
@@ -1662,12 +2056,67 @@ impl DataService {
             }
             return Err(DataError::NotFound(format!("object {object_id} not found")));
         }
+        if let Caller::Job(grant) = caller {
+            grant.check_object(
+                opcode,
+                object_id,
+                entry.meta.kind,
+                &entry.meta.namespace,
+                self.clock.now_ms(),
+            )?;
+        }
         Ok(Arc::clone(entry))
+    }
+
+    /// Start checking job grants: `verifier` holds the signing keys, and a grant must name
+    /// `audience`. Returns `false` if the node already has them.
+    pub fn require_grants(&self, verifier: DataGrantVerifier, audience: impl Into<String>) -> bool {
+        self.grant_check
+            .set(GrantCheck {
+                verifier,
+                audience: audience.into(),
+            })
+            .is_ok()
+    }
+
+    /// Whether a `worker` peer needs a grant on this node.
+    pub fn grants_required(&self) -> bool {
+        self.grant_check.get().is_some()
+    }
+
+    /// Verify the signed grant a connection presented with `GrantPresent`.
+    pub fn verify_grant(&self, bytes: &[u8]) -> Result<JobGrant, DataError> {
+        let Some(check) = self.grant_check.get() else {
+            return Err(DataError::InvalidArgument(
+                "this node was not given grant keys".into(),
+            ));
+        };
+        let grant = check
+            .verifier
+            .verify(bytes, self.clock.now_ms())
+            .map_err(|err| match err {
+                DataGrantError::TooLarge | DataGrantError::Malformed(_) => {
+                    DataError::InvalidArgument(err.to_string())
+                }
+                _ => DataError::Unauthorized(err.to_string()),
+            })?;
+        if grant.audience != check.audience {
+            return Err(DataError::Unauthorized(format!(
+                "the grant is for audience '{}', not this node",
+                grant.audience
+            )));
+        }
+        if is_reserved_namespace(&grant.namespace) {
+            return Err(DataError::Unauthorized(
+                "a grant cannot name a reserved namespace".into(),
+            ));
+        }
+        Ok(JobGrant::new(grant))
     }
 
     fn lookup_object_kind(
         &self,
-        caller: Caller,
+        caller: Caller<'_>,
         object_id: u64,
         expected: ObjectKind,
         opcode: Opcode,
@@ -1684,7 +2133,7 @@ impl DataService {
 
     fn lookup_lock_object(
         &self,
-        caller: Caller,
+        caller: Caller<'_>,
         object_id: u64,
         opcode: Opcode,
     ) -> Result<Arc<ObjectEntry>, DataError> {
@@ -1786,7 +2235,7 @@ impl DataService {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn try_ring_fetch_or_park<F, E>(
         &self,
-        caller: Caller,
+        caller: Caller<'_>,
         flags: u16,
         payload: &[u8],
         out: &mut BinWriter,
@@ -1865,7 +2314,10 @@ impl DataService {
             },
         ) {
             Ok(Ok(true)) => Ok(Ok(TryRingFetch::Ready)),
-            Ok(Ok(false)) => Ok(Ok(TryRingFetch::Parked)),
+            Ok(Ok(false)) => {
+                self.reaper.register_local(&entry);
+                Ok(Ok(TryRingFetch::Parked))
+            }
             Ok(Err(e)) => Ok(Err(e)),
             Err(e) => Err(e),
         }
@@ -1924,7 +2376,7 @@ impl DataService {
     pub fn dispatch_frame_for_caller(
         &self,
         conn_id: u64,
-        caller: Caller,
+        caller: Caller<'_>,
         opcode: Opcode,
         flags: u16,
         stream_id: u64,
@@ -1964,7 +2416,7 @@ impl DataService {
     fn dispatch_frame_inner(
         &self,
         conn_id: u64,
-        caller: Caller,
+        caller: Caller<'_>,
         opcode: Opcode,
         flags: u16,
         stream_id: u64,
@@ -1977,6 +2429,17 @@ impl DataService {
                 Err(DataError::Draining("server is shutting down".into())),
                 req_payload,
             );
+        }
+        if let Caller::Job(grant) = caller {
+            let refused = match grant_rule(opcode) {
+                GrantRule::Never => Err(DataError::Unauthorized(format!(
+                    "{opcode:?} is not available under a job's grant"
+                ))),
+                _ => grant.check_live(self.clock.now_ms()),
+            };
+            if let Err(err) = refused {
+                return (Err(err), req_payload);
+            }
         }
 
         // In Raft mode every mutation is proposed; a leader-local write would be lost on failover.
@@ -2048,6 +2511,9 @@ impl DataService {
                 .and_then(|()| self.handle_blob_roots(&req_payload, out)),
             Opcode::OpenObject => self.handle_open_object(caller, &req_payload, out),
             Opcode::ObjectScan => self.handle_object_scan(caller, &req_payload, out),
+            Opcode::GrantPresent => Err(DataError::InvalidArgument(
+                "GrantPresent is answered by the connection that receives it".into(),
+            )),
 
             Opcode::RingFetch => {
                 self.handle_ring_fetch(conn_id, caller, flags, stream_id, &req_payload, out)
@@ -2068,7 +2534,7 @@ impl DataService {
                 self.handle_queue_ack(caller, flags, durable_flag, &req_payload, out)
             }
             Opcode::QueueNack => self.handle_queue_nack(caller, flags, &req_payload, out),
-            Opcode::QueueStatsV2 => self.handle_queue_stats(caller, flags, &req_payload, out),
+            Opcode::QueueStats => self.handle_queue_stats(caller, flags, &req_payload, out),
             Opcode::QueuePeek => self.handle_queue_peek(caller, flags, &req_payload, out),
 
             Opcode::DictGet => self.handle_dict_get(caller, flags, stale_ok, &req_payload, out),
@@ -2139,7 +2605,7 @@ impl DataService {
     ) -> bool {
         if self.log.is_replicated()
             || self.shutdown.load(Ordering::Relaxed)
-            || (flags & FLAG_CANCEL) != 0
+            || (flags & (FLAG_CANCEL | FLAG_GRANT)) != 0
         {
             return false;
         }
@@ -2172,7 +2638,7 @@ impl DataService {
     pub(crate) fn dispatch_durable_burst(
         &self,
         conn_id: u64,
-        caller: Caller,
+        caller: Caller<'_>,
         frames: &mut Vec<BufferedBurstFrame>,
         out_results: &mut Vec<(FrameHeader, Result<Vec<u8>, DataError>)>,
     ) {
@@ -2273,7 +2739,7 @@ impl DataService {
 
     fn prepare_burst_frame(
         &self,
-        caller: Caller,
+        caller: Caller<'_>,
         slot_idx: usize,
         frame: BufferedBurstFrame,
     ) -> BurstPrepareResult {
@@ -2538,7 +3004,7 @@ impl DataService {
         // `durable_gate` so concurrent burst threads don't serialize on encoding/allocation.
         let needs_gate_for_encode = entry.meta.kind == ObjectKind::Queue;
         let maybe_gate = if needs_gate_for_encode {
-            Some(entry.durable_gate.lock().unwrap_or_else(|e| e.into_inner()))
+            Some(self.durable_gate(&entry))
         } else {
             None
         };
@@ -2721,7 +3187,7 @@ impl DataService {
 
         let _gate = match maybe_gate {
             Some(g) => g,
-            None => entry.durable_gate.lock().unwrap_or_else(|e| e.into_inner()),
+            None => self.durable_gate(&entry),
         };
         if let Err(err) = self.ensure_object_logged(&entry) {
             drop(_gate);
@@ -2733,6 +3199,8 @@ impl DataService {
         }
 
         let clock = Arc::clone(&self.clock);
+        let reaper = Arc::clone(&self.reaper);
+        let entry_arc = Arc::clone(&entry);
         let run_apply = move |entry_ref: &ObjectEntry,
                               tasks: Vec<ApplyTask>,
                               outputs: &BurstOutputSlots| {
@@ -2796,8 +3264,12 @@ impl DataService {
                         let PrimitiveBody::Queue(ref queue) = entry_ref.body else {
                             unreachable!();
                         };
+                        let had_items = !stored.is_empty();
                         let resp =
                             queue.commit_put_batch(first_seq, expire_at_ms, stored, clock.as_ref());
+                        if expire_at_ms > 0 && had_items {
+                            reaper.register_leader(&entry_arc);
+                        }
                         enc.write_u64(resp.first_seq);
                         enc.write_u64(resp.last_seq);
                         enc.write_u64(resp.backlog);
@@ -3041,8 +3513,7 @@ impl DataService {
                 && placement_epoch < current_epoch
             {
                 return Err(DataError::FencingTokenStale(format!(
-                    "job ({}, {}) placement_epoch {placement_epoch} < active epoch {current_epoch}",
-                    job_id.shard, job_id.sequence
+                    "{job_id} placement_epoch {placement_epoch} < active epoch {current_epoch}"
                 )));
             }
             sessions.reserve(ttl_ms, now_ms)
@@ -3097,6 +3568,7 @@ impl DataService {
                 }
             }
             for e in &removed {
+                self.reaper.retire(e);
                 e.close_and_wake();
             }
         }
@@ -3216,6 +3688,7 @@ impl DataService {
             }
         }
         for e in &removed {
+            self.reaper.retire(e);
             e.close_and_wake();
         }
         self.release_session_locks(held_locks, self.clock.now_ms());
@@ -3224,7 +3697,7 @@ impl DataService {
 
     fn handle_create_or_open(
         &self,
-        caller: Caller,
+        caller: Caller<'_>,
         payload: &[u8],
         out: &mut BinWriter,
     ) -> Result<(), DataError> {
@@ -3232,6 +3705,16 @@ impl DataService {
         let req = CreateOrOpenReq::decode(&mut r)?;
         r.finish()?;
         authorize(caller, &req.namespace, Opcode::CreateOrOpenObject)?;
+        if let Caller::Job(grant) = caller {
+            // A job opens what its grant names and creates nothing.
+            if req.name.is_empty() {
+                return Err(DataError::Unauthorized(format!(
+                    "the grant for {} does not allow creating an object",
+                    grant.grant().job_id
+                )));
+            }
+            return self.open_named(caller, &req.namespace, &req.name, Some(req.kind), out);
+        }
         let resp = self.create_or_open_internal(req)?;
         resp.encode(out);
         Ok(())
@@ -3415,6 +3898,7 @@ impl DataService {
             if !ephemeral {
                 cat.insert_by_name(&req.namespace, req.name.clone(), object_id);
             }
+            self.reaper.register_standalone(&entry);
             (entry, true)
         };
 
@@ -3442,6 +3926,7 @@ impl DataService {
                         .unwrap_or_else(|e| e.into_inner())
                         .detach_ephemeral(entry.meta.session_id, entry.meta.object_id);
                 }
+                self.reaper.retire(&entry);
             }
             entry.close_and_wake();
             return Err(err);
@@ -3459,7 +3944,7 @@ impl DataService {
 
     fn handle_delete_object(
         &self,
-        caller: Caller,
+        caller: Caller<'_>,
         payload: &[u8],
         out: &mut BinWriter,
     ) -> Result<(), DataError> {
@@ -3481,6 +3966,21 @@ impl DataService {
                 }
                 out.write_u8(0);
                 return Ok(());
+            }
+            if let Caller::Job(grant) = caller {
+                match grant.check_object(
+                    Opcode::DeleteObject,
+                    object_id,
+                    entry.meta.kind,
+                    &entry.meta.namespace,
+                    self.clock.now_ms(),
+                ) {
+                    Err(DataError::NotFound(_)) => {
+                        out.write_u8(0);
+                        return Ok(());
+                    }
+                    checked => checked?,
+                }
             }
             Arc::clone(entry)
         };
@@ -3517,6 +4017,7 @@ impl DataService {
         };
 
         if let Some(e) = removed {
+            self.reaper.retire(&e);
             e.close_and_wake();
             out.write_u8(1);
         } else {
@@ -3544,7 +4045,7 @@ impl DataService {
 
     fn handle_list_objects(
         &self,
-        caller: Caller,
+        caller: Caller<'_>,
         payload: &[u8],
         out: &mut BinWriter,
     ) -> Result<(), DataError> {
@@ -3607,7 +4108,7 @@ impl DataService {
 
     fn handle_open_object(
         &self,
-        caller: Caller,
+        caller: Caller<'_>,
         payload: &[u8],
         out: &mut BinWriter,
     ) -> Result<(), DataError> {
@@ -3631,18 +4132,30 @@ impl DataService {
                 DataError::InvalidArgument(format!("unknown object kind {kind_raw}"))
             })?)
         };
+        self.open_named(caller, namespace, name, expected_kind, out)
+    }
 
+    /// Answer the id of the object named `namespace/name`, never creating it. Under a job's
+    /// grant an object the grant does not name answers as one that does not exist.
+    fn open_named(
+        &self,
+        caller: Caller<'_>,
+        namespace: &str,
+        name: &str,
+        expected_kind: Option<ObjectKind>,
+        out: &mut BinWriter,
+    ) -> Result<(), DataError> {
+        let not_found = || DataError::NotFound(format!("object '{namespace}/{name}' not found"));
         let cat = self.catalog.read().unwrap_or_else(|e| e.into_inner());
-        let Some(object_id) = cat.get_by_name(namespace, name) else {
-            return Err(DataError::NotFound(format!(
-                "object '{namespace}/{name}' not found"
-            )));
-        };
-        let Some(entry) = cat.by_id.get(&object_id) else {
-            return Err(DataError::NotFound(format!(
-                "object '{namespace}/{name}' not found"
-            )));
-        };
+        let entry = cat
+            .get_by_name(namespace, name)
+            .and_then(|object_id| cat.by_id.get(&object_id))
+            .ok_or_else(not_found)?;
+        if let Caller::Job(grant) = caller
+            && !grant.names_object(entry.meta.object_id, entry.meta.kind, &entry.meta.namespace)
+        {
+            return Err(not_found());
+        }
         if let Some(expected) = expected_kind
             && entry.meta.kind != expected
         {
@@ -3659,7 +4172,19 @@ impl DataService {
                     entry.meta.reserved_namespace,
                     Opcode::OpenObject,
                 )
-                .is_ok();
+                .is_ok()
+                    && match caller {
+                        Caller::Job(grant) => grant
+                            .check_object(
+                                Opcode::FutureResolve,
+                                entry.meta.object_id,
+                                entry.meta.kind,
+                                &entry.meta.namespace,
+                                self.clock.now_ms(),
+                            )
+                            .is_ok(),
+                        _ => true,
+                    };
                 (read_token, if may_write { write_token } else { 0 })
             }
             _ => (0, 0),
@@ -3678,7 +4203,7 @@ impl DataService {
 
     fn handle_object_scan(
         &self,
-        caller: Caller,
+        caller: Caller<'_>,
         payload: &[u8],
         out: &mut BinWriter,
     ) -> Result<(), DataError> {
@@ -3893,7 +4418,7 @@ impl DataService {
 
     fn handle_ring_append_owned(
         &self,
-        caller: Caller,
+        caller: Caller<'_>,
         flags: u16,
         durable_flag: bool,
         payload: Vec<u8>,
@@ -4003,7 +4528,7 @@ impl DataService {
     fn handle_ring_fetch(
         &self,
         conn_id: u64,
-        caller: Caller,
+        caller: Caller<'_>,
         flags: u16,
         stream_id: u64,
         payload: &[u8],
@@ -4054,7 +4579,7 @@ impl DataService {
 
     fn handle_ring_seek(
         &self,
-        caller: Caller,
+        caller: Caller<'_>,
         flags: u16,
         payload: &[u8],
         out: &mut BinWriter,
@@ -4084,7 +4609,7 @@ impl DataService {
 
     fn handle_ring_stats(
         &self,
-        caller: Caller,
+        caller: Caller<'_>,
         flags: u16,
         payload: &[u8],
         out: &mut BinWriter,
@@ -4118,7 +4643,7 @@ impl DataService {
 
     fn handle_queue_put_owned(
         &self,
-        caller: Caller,
+        caller: Caller<'_>,
         flags: u16,
         durable_flag: bool,
         payload: Vec<u8>,
@@ -4156,7 +4681,7 @@ impl DataService {
         };
         let durable = durable_flag || entry.meta.durable_default;
         let resp = if durable && !stored.is_empty() {
-            let _gate = entry.durable_gate.lock().unwrap_or_else(|e| e.into_inner());
+            let _gate = self.durable_gate(&entry);
             entry.pending_applies.wait_empty();
             if let Err(err) = self.ensure_object_logged(&entry) {
                 return (Err(err), recycled);
@@ -4200,9 +4725,19 @@ impl DataService {
                 }
                 queue.commit_expire_seqs(&expire_seqs);
             }
-            queue.commit_put_batch(first_seq, expire_at_ms, stored, self.clock.as_ref())
+            let had_items = !stored.is_empty();
+            let resp = queue.commit_put_batch(first_seq, expire_at_ms, stored, self.clock.as_ref());
+            if expire_at_ms > 0 && had_items {
+                self.reaper.register_leader(&entry);
+            }
+            resp
         } else {
-            queue.put_batch(stored, max_wait_ms, self.clock.as_ref())
+            let had_items = !stored.is_empty();
+            let resp = queue.put_batch(stored, max_wait_ms, self.clock.as_ref());
+            if max_wait_ms > 0 && had_items {
+                self.reaper.register_leader(&entry);
+            }
+            resp
         };
 
         out.write_u64(resp.first_seq);
@@ -4215,7 +4750,7 @@ impl DataService {
     fn handle_queue_get(
         &self,
         conn_id: u64,
-        caller: Caller,
+        caller: Caller<'_>,
         flags: u16,
         durable_flag: bool,
         stream_id: u64,
@@ -4265,7 +4800,7 @@ impl DataService {
             };
             loop {
                 {
-                    let _gate = entry.durable_gate.lock().unwrap_or_else(|e| e.into_inner());
+                    let _gate = self.durable_gate(&entry);
                     entry.pending_applies.wait_empty();
                     out.clear();
                     let fast_pin = queue.peek_fast_path_into_writer(
@@ -4330,6 +4865,9 @@ impl DataService {
             cancel_ref,
             out,
         )?;
+        if !delivery_ids.is_empty() {
+            self.reaper.register_leader(&entry);
+        }
         // A delivery from a deposed leader must not hide the message until visibility timeout.
         if self.log.is_replicated() && !delivery_ids.is_empty() {
             if let Err(err) = self.log.linearize_barrier() {
@@ -4343,7 +4881,7 @@ impl DataService {
 
     fn handle_queue_ack(
         &self,
-        caller: Caller,
+        caller: Caller<'_>,
         flags: u16,
         durable_flag: bool,
         payload: &[u8],
@@ -4370,7 +4908,7 @@ impl DataService {
         };
         let durable = durable_flag || entry.meta.durable_default;
         let acked = if durable {
-            let _gate = entry.durable_gate.lock().unwrap_or_else(|e| e.into_inner());
+            let _gate = self.durable_gate(&entry);
             entry.pending_applies.wait_empty();
             let ack_pin = queue.peek_ack_seqs(&dids);
             if !ack_pin.is_empty() {
@@ -4408,7 +4946,7 @@ impl DataService {
 
     fn handle_queue_nack(
         &self,
-        caller: Caller,
+        caller: Caller<'_>,
         flags: u16,
         payload: &[u8],
         out: &mut BinWriter,
@@ -4439,7 +4977,7 @@ impl DataService {
 
     fn handle_queue_stats(
         &self,
-        caller: Caller,
+        caller: Caller<'_>,
         flags: u16,
         payload: &[u8],
         out: &mut BinWriter,
@@ -4449,9 +4987,9 @@ impl DataService {
         r.finish()?;
 
         let entry =
-            self.lookup_object_kind(caller, object_id, ObjectKind::Queue, Opcode::QueueStatsV2)?;
+            self.lookup_object_kind(caller, object_id, ObjectKind::Queue, Opcode::QueueStats)?;
         if entry.is_remote_global(&self.cfg.region_name) {
-            let resp = self.forward_object_op(&entry, Opcode::QueueStatsV2, flags, payload)?;
+            let resp = self.forward_object_op(&entry, Opcode::QueueStats, flags, payload)?;
             out.write_raw(&resp);
             return Ok(());
         }
@@ -4472,7 +5010,7 @@ impl DataService {
 
     fn handle_queue_peek(
         &self,
-        caller: Caller,
+        caller: Caller<'_>,
         flags: u16,
         payload: &[u8],
         out: &mut BinWriter,
@@ -4494,14 +5032,18 @@ impl DataService {
         let PrimitiveBody::Queue(ref queue) = entry.body else {
             unreachable!();
         };
-        queue.peek_into_writer(
+        let res = queue.peek_into_writer(
             after_seq,
             limit,
             preview_bytes,
             self.clock.now_ms(),
             &self.spiller,
             out,
-        )
+        );
+        if !entry.reaper_registered() && queue.has_peek_index() {
+            self.reaper.register_leader(&entry);
+        }
+        res
     }
 
     // -----------------------------------------------------------------------
@@ -4510,7 +5052,7 @@ impl DataService {
 
     fn handle_dict_get(
         &self,
-        caller: Caller,
+        caller: Caller<'_>,
         flags: u16,
         stale_ok: bool,
         payload: &[u8],
@@ -4560,7 +5102,7 @@ impl DataService {
 
     fn handle_dict_put(
         &self,
-        caller: Caller,
+        caller: Caller<'_>,
         flags: u16,
         durable_flag: bool,
         payload: &[u8],
@@ -4649,7 +5191,7 @@ impl DataService {
 
     fn handle_dict_delete(
         &self,
-        caller: Caller,
+        caller: Caller<'_>,
         flags: u16,
         durable_flag: bool,
         payload: &[u8],
@@ -4707,7 +5249,7 @@ impl DataService {
 
     fn handle_dict_cas(
         &self,
-        caller: Caller,
+        caller: Caller<'_>,
         flags: u16,
         durable_flag: bool,
         payload: &[u8],
@@ -4764,7 +5306,7 @@ impl DataService {
         let now_ms = self.clock.now_ms();
         let durable = durable_flag || entry.meta.durable_default;
         let resp = if durable {
-            let _gate = entry.durable_gate.lock().unwrap_or_else(|e| e.into_inner());
+            let _gate = self.durable_gate(&entry);
             entry.pending_applies.wait_empty();
             match dict.preview_cas(&key, expected.as_deref(), &self.spiller)? {
                 DictCasPreview::Mismatch { version, current } => crate::proto::DictCasResp {
@@ -4821,7 +5363,7 @@ impl DataService {
 
     fn handle_dict_keys(
         &self,
-        caller: Caller,
+        caller: Caller<'_>,
         flags: u16,
         stale_ok: bool,
         payload: &[u8],
@@ -4857,7 +5399,7 @@ impl DataService {
 
     fn handle_dict_scan(
         &self,
-        caller: Caller,
+        caller: Caller<'_>,
         flags: u16,
         stale_ok: bool,
         payload: &[u8],
@@ -4882,7 +5424,7 @@ impl DataService {
             unreachable!();
         };
         let now_ms = self.clock.now_ms();
-        dict.scan_into_writer(
+        let res = dict.scan_into_writer(
             prefix,
             after_key,
             limit,
@@ -4890,12 +5432,16 @@ impl DataService {
             now_ms,
             &self.spiller,
             out,
-        )
+        );
+        if dict.has_scan_index() {
+            self.reaper.register_local(&entry);
+        }
+        res
     }
 
     fn handle_dict_tx(
         &self,
-        caller: Caller,
+        caller: Caller<'_>,
         flags: u16,
         durable_flag: bool,
         payload: &[u8],
@@ -4985,7 +5531,7 @@ impl DataService {
         let now_ms = self.clock.now_ms();
         let durable = durable_flag || entry.meta.durable_default;
         let new_version = if durable {
-            let _gate = entry.durable_gate.lock().unwrap_or_else(|e| e.into_inner());
+            let _gate = self.durable_gate(&entry);
             entry.pending_applies.wait_empty();
             dict.validate_tx(&read_checks)?;
             self.ensure_object_logged(&entry)?;
@@ -5021,7 +5567,7 @@ impl DataService {
 
     fn handle_dict_len(
         &self,
-        caller: Caller,
+        caller: Caller<'_>,
         flags: u16,
         stale_ok: bool,
         payload: &[u8],
@@ -5047,7 +5593,7 @@ impl DataService {
 
     fn handle_dict_clear(
         &self,
-        caller: Caller,
+        caller: Caller<'_>,
         flags: u16,
         durable_flag: bool,
         payload: &[u8],
@@ -5072,7 +5618,7 @@ impl DataService {
         let now_ms = self.clock.now_ms();
         let durable = durable_flag || entry.meta.durable_default;
         let (cleared, version) = if durable {
-            let _gate = entry.durable_gate.lock().unwrap_or_else(|e| e.into_inner());
+            let _gate = self.durable_gate(&entry);
             entry.pending_applies.wait_empty();
             if dict.is_empty() {
                 (0, dict.version())
@@ -5099,7 +5645,7 @@ impl DataService {
 
     fn handle_counter_add(
         &self,
-        caller: Caller,
+        caller: Caller<'_>,
         flags: u16,
         durable_flag: bool,
         payload: &[u8],
@@ -5141,7 +5687,7 @@ impl DataService {
                     c.add(delta)
                 })??
             } else {
-                let _gate = entry.durable_gate.lock().unwrap_or_else(|e| e.into_inner());
+                let _gate = self.durable_gate(&entry);
                 entry.pending_applies.wait_empty();
                 counter.validate_add(delta)?;
                 self.ensure_object_logged(&entry)?;
@@ -5157,7 +5703,7 @@ impl DataService {
 
     fn handle_counter_get(
         &self,
-        caller: Caller,
+        caller: Caller<'_>,
         flags: u16,
         stale_ok: bool,
         payload: &[u8],
@@ -5188,7 +5734,7 @@ impl DataService {
 
     fn handle_counter_set(
         &self,
-        caller: Caller,
+        caller: Caller<'_>,
         flags: u16,
         durable_flag: bool,
         payload: &[u8],
@@ -5217,7 +5763,7 @@ impl DataService {
 
         let durable = durable_flag || entry.meta.durable_default;
         let (prev, val) = if durable {
-            let _gate = entry.durable_gate.lock().unwrap_or_else(|e| e.into_inner());
+            let _gate = self.durable_gate(&entry);
             entry.pending_applies.wait_empty();
             counter.validate_set(value)?;
             self.ensure_object_logged(&entry)?;
@@ -5237,7 +5783,7 @@ impl DataService {
 
     fn handle_counter_cas(
         &self,
-        caller: Caller,
+        caller: Caller<'_>,
         flags: u16,
         durable_flag: bool,
         payload: &[u8],
@@ -5267,7 +5813,7 @@ impl DataService {
 
         let durable = durable_flag || entry.meta.durable_default;
         let resp = if durable {
-            let _gate = entry.durable_gate.lock().unwrap_or_else(|e| e.into_inner());
+            let _gate = self.durable_gate(&entry);
             entry.pending_applies.wait_empty();
             match counter.preview_cas(expected, new_value)? {
                 CounterCasPreview::Mismatch(cur) => crate::proto::CounterCasResp {
@@ -5303,7 +5849,7 @@ impl DataService {
     fn handle_lock_acquire(
         &self,
         conn_id: u64,
-        caller: Caller,
+        caller: Caller<'_>,
         flags: u16,
         stream_id: u64,
         payload: &[u8],
@@ -5366,7 +5912,7 @@ impl DataService {
                     .unwrap_or_else(|e| e.into_inner())
                     .validate_active_session(sid, self.clock.now_ms())?;
             }
-            let _gate = entry.durable_gate.lock().unwrap_or_else(|e| e.into_inner());
+            let _gate = self.durable_gate(&entry);
             let _commit_guard = lock.begin_commit_guard();
             match lock.preview_acquire(
                 holder_id,
@@ -5389,6 +5935,7 @@ impl DataService {
                     w.write_u64(plan.now_ms);
                     self.commit_wal_bytes(w.as_slice())?;
                     let granted = lock.commit_acquire(holder_id, plan)?;
+                    self.reaper.register_leader(&entry);
                     if let Some(sid) = holder_session_id {
                         self.sessions
                             .lock()
@@ -5430,7 +5977,7 @@ impl DataService {
 
     fn handle_lock_release(
         &self,
-        caller: Caller,
+        caller: Caller<'_>,
         flags: u16,
         payload: &[u8],
         out: &mut BinWriter,
@@ -5463,7 +6010,7 @@ impl DataService {
                 .unwrap_or_else(|e| e.into_inner())
                 .validate_active_session(sid, self.clock.now_ms())?;
         }
-        let _gate = entry.durable_gate.lock().unwrap_or_else(|e| e.into_inner());
+        let _gate = self.durable_gate(&entry);
         let _commit_guard = lock.begin_commit_guard();
         let now_ms = self.clock.now_ms();
         let _ = lock.preview_release(holder_id, fencing_token, now_ms)?;
@@ -5492,7 +6039,7 @@ impl DataService {
 
     fn handle_lock_renew(
         &self,
-        caller: Caller,
+        caller: Caller<'_>,
         flags: u16,
         payload: &[u8],
         out: &mut BinWriter,
@@ -5526,7 +6073,7 @@ impl DataService {
                 .unwrap_or_else(|e| e.into_inner())
                 .validate_active_session(sid, self.clock.now_ms())?;
         }
-        let _gate = entry.durable_gate.lock().unwrap_or_else(|e| e.into_inner());
+        let _gate = self.durable_gate(&entry);
         let _commit_guard = lock.begin_commit_guard();
         let plan = lock.preview_renew(holder_id, fencing_token, ttl_ms, self.clock.now_ms())?;
 
@@ -5548,7 +6095,7 @@ impl DataService {
 
     fn handle_lock_check(
         &self,
-        caller: Caller,
+        caller: Caller<'_>,
         flags: u16,
         payload: &[u8],
         out: &mut BinWriter,
@@ -5583,7 +6130,7 @@ impl DataService {
 
     fn handle_future_resolve(
         &self,
-        caller: Caller,
+        caller: Caller<'_>,
         flags: u16,
         payload: &[u8],
         out: &mut BinWriter,
@@ -5614,7 +6161,7 @@ impl DataService {
         let PrimitiveBody::Future(ref fut) = entry.body else {
             unreachable!();
         };
-        let _gate = entry.durable_gate.lock().unwrap_or_else(|e| e.into_inner());
+        let _gate = self.durable_gate(&entry);
         // Validate token & unresolved state BEFORE spilling blob or mutating/waking waiters!
         fut.validate_resolve(write_token)?;
         let stored = self.spiller.store_slice(val_slice)?;
@@ -5641,7 +6188,7 @@ impl DataService {
     fn handle_future_await(
         &self,
         conn_id: u64,
-        caller: Caller,
+        caller: Caller<'_>,
         flags: u16,
         stream_id: u64,
         payload: &[u8],
@@ -5688,7 +6235,7 @@ impl DataService {
     fn handle_future_subscribe(
         &self,
         conn_id: u64,
-        caller: Caller,
+        caller: Caller<'_>,
         flags: u16,
         stream_id: u64,
         payload: &[u8],
@@ -5719,7 +6266,7 @@ impl DataService {
         // Persist new subscriber registrations BEFORE mutating `subscribers`, then release
         // `durable_gate` BEFORE blocking in `wait_delivery` so `FutureResolve` never deadlocks!
         let (delivery_id, already_acked) = {
-            let _gate = entry.durable_gate.lock().unwrap_or_else(|e| e.into_inner());
+            let _gate = self.durable_gate(&entry);
             match fut.plan_subscriber(read_token, subscriber_id)? {
                 FutureSubscribePlan::Existing { delivery_id, acked } => (delivery_id, acked),
                 FutureSubscribePlan::New { delivery_id } => {
@@ -5770,7 +6317,7 @@ impl DataService {
 
     fn handle_future_ack_notification(
         &self,
-        caller: Caller,
+        caller: Caller<'_>,
         flags: u16,
         payload: &[u8],
         out: &mut BinWriter,
@@ -5796,7 +6343,7 @@ impl DataService {
         let PrimitiveBody::Future(ref fut) = entry.body else {
             unreachable!();
         };
-        let _gate = entry.durable_gate.lock().unwrap_or_else(|e| e.into_inner());
+        let _gate = self.durable_gate(&entry);
         let acked = if fut.can_ack_notification(delivery_id) {
             self.ensure_object_logged(&entry)?;
             let mut w = BinWriter::with_capacity(24);
@@ -5818,7 +6365,7 @@ impl DataService {
 
     fn handle_sync_dict_delta(
         &self,
-        caller: Caller,
+        caller: Caller<'_>,
         payload: &[u8],
         out: &mut BinWriter,
     ) -> Result<(), DataError> {
@@ -5881,7 +6428,7 @@ impl DataService {
         };
 
         let merged = if entry.meta.durable_default {
-            let _gate = entry.durable_gate.lock().unwrap_or_else(|e| e.into_inner());
+            let _gate = self.durable_gate(&entry);
             entry.pending_applies.wait_empty();
             if dict.would_merge_any(&deltas) {
                 self.ensure_object_logged(&entry)?;
@@ -5911,7 +6458,7 @@ impl DataService {
 
     fn handle_sync_counter_delta(
         &self,
-        caller: Caller,
+        caller: Caller<'_>,
         payload: &[u8],
         out: &mut BinWriter,
     ) -> Result<(), DataError> {
@@ -5962,7 +6509,7 @@ impl DataService {
         };
 
         let merged_value = if entry.meta.durable_default && !slots.is_empty() {
-            let _gate = entry.durable_gate.lock().unwrap_or_else(|e| e.into_inner());
+            let _gate = self.durable_gate(&entry);
             entry.pending_applies.wait_empty();
             self.ensure_object_logged(&entry)?;
             let mut w = BinWriter::with_capacity(24 + slots.len() * 20);
@@ -6222,6 +6769,8 @@ impl DataService {
         let mut by_id = HashMap::with_capacity_and_hasher(object_count, FastBuildHasher::new());
         let mut by_name: HashMap<String, BTreeMap<String, u64>, FastBuildHasher> =
             HashMap::with_hasher(FastBuildHasher::new());
+        let mut new_leader_reaper: ReaperMap = HashMap::with_hasher(FastBuildHasher::new());
+        let mut new_standalone_reaper = BTreeSet::new();
         let mut any_durable_default = false;
 
         for _ in 0..object_count {
@@ -6301,6 +6850,15 @@ impl DataService {
                     by_name.insert(req.namespace, ns_map);
                 }
             }
+            if let Some(exp) = entry.meta.standalone_expires_at_ms {
+                new_standalone_reaper.insert((exp, object_id, entry.reaper_key));
+            }
+            if entry.needs_leader_tick() {
+                entry
+                    .reaper_state
+                    .store(REAPER_REGISTERED, Ordering::Release);
+                new_leader_reaper.insert(entry.reaper_key, Arc::downgrade(&entry));
+            }
             by_id.insert(object_id, entry);
         }
 
@@ -6347,11 +6905,15 @@ impl DataService {
 
         let old_entries: Vec<Arc<ObjectEntry>> = {
             let mut cat = self.catalog.write().unwrap_or_else(|e| e.into_inner());
-            let old = std::mem::replace(&mut cat.by_id, by_id);
+            let old: Vec<_> = std::mem::replace(&mut cat.by_id, by_id)
+                .into_values()
+                .collect();
             cat.by_name = by_name;
             cat.next_object_id = next_object_id.max(1);
             *self.sessions.lock().unwrap_or_else(|e| e.into_inner()) = sessions;
-            old.into_values().collect()
+            self.reaper
+                .replace_all(&old, new_leader_reaper, new_standalone_reaper);
+            old
         };
         self.any_durable_default
             .store(any_durable_default, Ordering::Release);
@@ -6422,6 +6984,7 @@ impl DataService {
                     remote_object_id: None,
                 };
                 let entry = Arc::new(ObjectEntry::new(meta, req.clone(), true, body));
+                self.reaper.register_standalone(&entry);
                 cat.by_id.insert(object_id, entry);
                 if !ephemeral {
                     cat.insert_by_name(&req.namespace, req.name, object_id);
@@ -6486,6 +7049,8 @@ impl DataService {
                         .unwrap_or_else(|e| e.into_inner())
                         .detach_ephemeral(entry.meta.session_id, object_id);
                 }
+                drop(cat);
+                self.reaper.retire(&entry);
             }
             WAL_CMD_RING_APPEND => {
                 let object_id = r.read_u64()?;
@@ -6566,7 +7131,11 @@ impl DataService {
                 if let Ok(entry) = self.lookup_object_unchecked(object_id)
                     && let PrimitiveBody::Queue(ref q) = entry.body
                 {
+                    let had_items = !items.is_empty();
                     q.replay_put_batch(first_seq, expire_at_ms, items, self.clock.now_ms());
+                    if expire_at_ms > 0 && had_items {
+                        self.reaper.register_leader(&entry);
+                    }
                 }
             }
             WAL_CMD_QUEUE_EXPIRE_SEQS => {
@@ -6581,6 +7150,9 @@ impl DataService {
                     && let PrimitiveBody::Queue(ref q) = entry.body
                 {
                     q.replay_expire_seqs(&seqs);
+                    if entry.reaper_registered() && !q.needs_tick() {
+                        self.reaper.unregister_leader_if_idle(&entry);
+                    }
                 }
             }
             WAL_CMD_QUEUE_ACK_SEQS => {
@@ -6595,6 +7167,9 @@ impl DataService {
                     && let PrimitiveBody::Queue(ref q) = entry.body
                 {
                     q.replay_ack_seqs(&seqs);
+                    if entry.reaper_registered() && !q.needs_tick() {
+                        self.reaper.unregister_leader_if_idle(&entry);
+                    }
                 }
             }
             WAL_CMD_DICT_PUT => {
@@ -6749,12 +7324,14 @@ impl DataService {
                 if let Ok(entry) = self.lookup_object_unchecked(object_id)
                     && let PrimitiveBody::Lock(ref l) = entry.body
                     && let Ok(resp) = l.replay_grant(holder_id, mode, ttl_ms, now_ms)
-                    && let Some(sid) = parse_session_holder_id(holder_id)
                 {
-                    self.sessions
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .attach_lock(sid, object_id, holder_id.to_owned(), resp.fencing_token);
+                    self.reaper.register_leader(&entry);
+                    if let Some(sid) = parse_session_holder_id(holder_id) {
+                        self.sessions
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .attach_lock(sid, object_id, holder_id.to_owned(), resp.fencing_token);
+                    }
                 }
             }
             WAL_CMD_LOCK_RENEW => {
@@ -6766,8 +7343,10 @@ impl DataService {
                 r.finish()?;
                 if let Ok(entry) = self.lookup_object_unchecked(object_id)
                     && let PrimitiveBody::Lock(ref l) = entry.body
+                    && l.replay_renew(holder_id, fencing_token, ttl_ms, now_ms)
+                        .is_ok()
                 {
-                    let _ = l.replay_renew(holder_id, fencing_token, ttl_ms, now_ms);
+                    self.reaper.register_leader(&entry);
                 }
             }
             WAL_CMD_LOCK_RELEASE => {
@@ -6778,13 +7357,18 @@ impl DataService {
                 r.finish()?;
                 if let Ok(entry) = self.lookup_object_unchecked(object_id)
                     && let PrimitiveBody::Lock(ref l) = entry.body
-                    && let Ok(0) = l.replay_release(holder_id, fencing_token, now_ms)
-                    && let Some(sid) = parse_session_holder_id(holder_id)
                 {
-                    self.sessions
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .detach_lock(sid, object_id, holder_id);
+                    if let Ok(0) = l.replay_release(holder_id, fencing_token, now_ms)
+                        && let Some(sid) = parse_session_holder_id(holder_id)
+                    {
+                        self.sessions
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .detach_lock(sid, object_id, holder_id);
+                    }
+                    if entry.reaper_registered() && !l.needs_tick() {
+                        self.reaper.unregister_leader_if_idle(&entry);
+                    }
                 }
             }
             WAL_CMD_FUTURE_RESOLVE => {
@@ -6949,7 +7533,7 @@ const fn is_replicated_read_opcode(opcode: Opcode) -> bool {
             | Opcode::RingFetch
             | Opcode::RingSeek
             | Opcode::RingStats
-            | Opcode::QueueStatsV2
+            | Opcode::QueueStats
             | Opcode::QueuePeek
             | Opcode::DictGet
             | Opcode::DictKeys
@@ -7915,7 +8499,7 @@ mod tests {
 
         let mut out = BinWriter::with_capacity(256);
 
-        let call_must_not_park = |caller: Caller, payload: &[u8], out: &mut BinWriter| {
+        let call_must_not_park = |caller: Caller<'_>, payload: &[u8], out: &mut BinWriter| {
             let mut parked = false;
             let res = svc
                 .try_ring_fetch_or_park::<_, ()>(
@@ -8081,5 +8665,129 @@ mod tests {
                 "empty namespace map must be removed on last delete"
             );
         }
+    }
+
+    #[test]
+    fn an_entry_that_left_the_catalog_cannot_register_with_the_reaper_again() {
+        let svc = DataService::in_memory();
+        let oid = svc
+            .create_or_open_internal(CreateOrOpenReq::named(ObjectKind::Queue, "ns", "q"))
+            .unwrap()
+            .object_id;
+        let entry = |svc: &DataService| Arc::clone(&svc.catalog.read().unwrap().by_id[&oid]);
+
+        let replaced = entry(&svc);
+        let snap = svc
+            .capture_frozen_snapshot(1, LeaderTerm(1))
+            .unwrap()
+            .encode()
+            .unwrap();
+        svc.restore_snapshot(&snap).unwrap();
+        svc.reaper.register_leader(&replaced);
+        svc.reaper.unregister_leader_if_idle(&replaced);
+        assert!(svc.reaper.leader.lock().unwrap().is_empty());
+        assert_eq!(
+            replaced.reaper_state.load(Ordering::Acquire),
+            REAPER_RETIRED
+        );
+
+        let deleted = entry(&svc);
+        svc.reaper.register_leader(&deleted);
+        let mut del = BinWriter::with_capacity(8);
+        del.write_u64(oid);
+        let mut out = BinWriter::with_capacity(8);
+        svc.dispatch_frame_for_conn(1, Opcode::DeleteObject, 0, 1, del.into_vec(), &mut out)
+            .0
+            .unwrap();
+        svc.reaper.register_leader(&deleted);
+        assert!(svc.reaper.leader.lock().unwrap().is_empty());
+    }
+    /// The storage lead's probe from the second review of #1931. A delete has taken its entry
+    /// out of the catalog and not yet retired it when a restore reinstalls the id: the late
+    /// `retire` must not remove the restored entry's slot. It is why the registry is keyed per
+    /// entry and not per object id.
+    #[test]
+    fn retiring_a_deleted_entry_after_a_restore_keeps_the_restored_one() {
+        let svc = DataService::in_memory();
+        let oid = svc
+            .create_or_open_internal(CreateOrOpenReq::named(ObjectKind::Queue, "ns", "q"))
+            .unwrap()
+            .object_id;
+        let mut put = BinWriter::with_capacity(32);
+        put.write_u64(oid);
+        put.write_u64(3_600_000);
+        put.write_u32(1);
+        put.write_bytes(b"m");
+        let mut out = BinWriter::with_capacity(32);
+        svc.dispatch_frame_for_conn(1, Opcode::QueuePut, 0, 1, put.into_vec(), &mut out)
+            .0
+            .unwrap();
+        let snap = svc
+            .capture_frozen_snapshot(1, LeaderTerm(1))
+            .unwrap()
+            .encode()
+            .unwrap();
+
+        // The delete handler's two steps, with a restore between them.
+        let deleted = svc.catalog.write().unwrap().by_id.remove(&oid).unwrap();
+        svc.restore_snapshot(&snap).unwrap();
+        svc.reaper.retire(&deleted);
+
+        let restored = Arc::clone(&svc.catalog.read().unwrap().by_id[&oid]);
+        assert!(restored.needs_leader_tick());
+        let report = svc.reaper_verify_coverage();
+        assert!(report.is_complete(), "{report:?}");
+    }
+
+    /// `register_in` looks at the entry's state before it takes the registry's lock and again
+    /// under it. A retire that gets the lock in between must win.
+    #[test]
+    fn a_register_that_waits_for_the_lock_behind_a_retire_does_not_put_the_entry_back() {
+        let svc = DataService::in_memory();
+        let oid = svc
+            .create_or_open_internal(CreateOrOpenReq::named(ObjectKind::Queue, "ns", "q"))
+            .unwrap()
+            .object_id;
+        let entry = Arc::clone(&svc.catalog.read().unwrap().by_id[&oid]);
+        assert_eq!(entry.reaper_state.load(Ordering::Acquire), REAPER_IDLE);
+
+        let held = svc.reaper.leader.lock().unwrap();
+        std::thread::scope(|s| {
+            let registering = s.spawn(|| svc.reaper.register_leader(&entry));
+            // Long enough for the register to pass its first look and wait for the lock. If it
+            // has not, it sees the retired state at once and the test passes without the race.
+            std::thread::sleep(Duration::from_millis(100));
+            // What `retire` does while it holds the lock.
+            entry.reaper_state.store(REAPER_RETIRED, Ordering::Release);
+            drop(held);
+            registering.join().unwrap();
+        });
+
+        assert!(svc.reaper.leader.lock().unwrap().is_empty());
+        assert_eq!(entry.reaper_state.load(Ordering::Acquire), REAPER_RETIRED);
+    }
+
+    /// An expiry popped for one entry must not delete another entry that holds the same object
+    /// id by then (a restore to an older snapshot issues ids again).
+    #[test]
+    fn a_standalone_expiry_for_a_replaced_entry_leaves_the_object_that_has_its_id() {
+        let svc = DataService::in_memory();
+        let oid = svc
+            .create_or_open_internal(CreateOrOpenReq::named(ObjectKind::Queue, "ns", "q"))
+            .unwrap()
+            .object_id;
+        let key = svc.catalog.read().unwrap().by_id[&oid].reaper_key;
+        svc.reaper
+            .standalone
+            .lock()
+            .unwrap()
+            .insert((0, oid, key + 1));
+
+        svc.tick_reaper();
+
+        assert!(svc.reaper.standalone.lock().unwrap().is_empty());
+        let cat = svc.catalog.read().unwrap();
+        assert!(cat.by_id.contains_key(&oid));
+        assert_eq!(cat.get_by_name("ns", "q"), Some(oid));
     }
 }

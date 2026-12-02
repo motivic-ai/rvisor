@@ -162,8 +162,8 @@ impl FamilyRegistrySnapshotHook {
 
     fn record_error(&self, event: &SnapshotCommitEvent, err: &RegistryError) {
         let msg = format!(
-            "family_hook registration failed for job {}:{} manifest {:?} mode {:?}: {err}",
-            event.job_id.shard, event.job_id.sequence, event.manifest_blob_id, event.mode
+            "family_hook registration failed for job {} manifest {:?} mode {:?}: {err}",
+            event.job_id, event.manifest_blob_id, event.mode
         );
         self.errors.fetch_add(1, Ordering::Relaxed);
         *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = Some(msg.clone());

@@ -1049,6 +1049,7 @@ impl RunningSandbox {
             data_lease_safety_margin: fs_override.data_lease_safety_margin,
             guest_cgroup_dir: fs_override.guest_cgroup_dir,
             export_root_at_exit: fs_override.export_root_at_exit,
+            gpus: fs_override.gpus,
             volume_mounts: fs_override.volume_mounts,
             volume_pager: fs_override.volume_pager,
             volume_placement_epoch: fs_override.volume_placement_epoch,
@@ -1943,7 +1944,10 @@ impl RunningSandbox {
                     let leaked_tasks = join_tasks(&kernel, &spawner, run_res.is_err(), &mut thread);
                     thread.while_offline(|| net.shutdown());
 
-                    let result = run_res.map(|exit| kernel.init_exit().unwrap_or(exit));
+                    let result = run_res.and_then(|exit| match kernel.fatal_error() {
+                        Some(err) => Err(err),
+                        None => Ok(kernel.init_exit().unwrap_or(exit)),
+                    });
                     let stats = result.is_ok().then(|| kernel.stats());
                     if let Ok(exit) = result {
                         runner_control.notify_exited(exit);
@@ -2094,7 +2098,6 @@ impl RunningSandbox {
     pub fn has_tty(&self) -> bool {
         self.tty.is_some()
     }
-
     /// Set the window size of the sandbox's terminal (`SandboxFsConfig::tty`); its
     /// foreground process group gets `SIGWINCH`. Does nothing without a terminal.
     pub fn resize_tty(&self, size: TtySize) {

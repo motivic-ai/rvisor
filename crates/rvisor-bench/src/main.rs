@@ -1403,6 +1403,9 @@ fn parse_gpu_snapshot_args(args: &[String]) -> Result<GpuSnapshotCliAction, Stri
                 } else if let Some(next) = args.get(i + 1)
                     && !next.starts_with('-')
                 {
+                    if next.is_empty() {
+                        return Err("--json requires a non-empty path".to_owned());
+                    }
                     i += 1;
                     json_path = Some(PathBuf::from(next));
                 } else {
@@ -1888,6 +1891,14 @@ mod tests {
             parse_gpu_snapshot_args(&s(&["gpu-snapshot", "-h"])).unwrap(),
             GpuSnapshotCliAction::Help
         );
+    }
+
+    #[test]
+    fn gpu_snapshot_cli_rejects_empty_json_path_in_both_spellings() {
+        let eq_err = parse_gpu_snapshot_args(&s(&["gpu-snapshot", "--json="])).unwrap_err();
+        let sp_err = parse_gpu_snapshot_args(&s(&["gpu-snapshot", "--json", ""])).unwrap_err();
+        assert_eq!(eq_err, "--json requires a non-empty path");
+        assert_eq!(sp_err, eq_err);
     }
 
     #[test]

@@ -19,7 +19,7 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
-use rvisor_protocol::{JobKind, JobTier, WorkerId};
+use rvisor_protocol::{JobTier, WorkerId};
 use wasmtime::{
     Config, Engine, Instance, Memory, Module, ResourceLimiter, Store, StoreLimits,
     StoreLimitsBuilder, Trap, TypedFunc,
@@ -43,7 +43,7 @@ use crate::plugin::trace::{
 };
 use crate::plugin::wasm_gen::{build_pack_plugin_wasm, build_spread_plugin_wasm};
 use crate::reservations::ReservationTracker;
-use crate::stages::{FilterReject, StageContext, run_builtin_stages};
+use crate::stages::{StageContext, run_builtin_stages, unplaceable};
 use crate::table::{REGION_FLAG_HOST_ELIGIBLE, REGION_FLAG_RECLAIMABLE, WorkerTable};
 
 /// Default per-call Wasmtime fuel budget (50M fuel: accommodates large batches while
@@ -1128,14 +1128,12 @@ fn execute_slot_batch(
         };
     }
 
-    // Short-circuit unsupported `JobKind`s BEFORE invoking Wasmtime so direct `place_batch`
-    // calls with `JobKind::Workflow` refuse cleanly with `worker_id: None`, zero
-    // spurious `fallback_count`, and zero Wasmtime instance reset/teardown.
-    let has_unsupported_kind = requests.iter().any(|r| match r.request.kind {
-        JobKind::Sandbox | JobKind::Function | JobKind::ImageBuild => false,
-        JobKind::Workflow => true,
-    });
-    if has_unsupported_kind {
+    // Short-circuit requests nothing places BEFORE invoking Wasmtime so direct `place_batch`
+    // calls with `JobKind::Workflow` or `JobRuntime::Vivid` refuse cleanly with
+    // `worker_id: None`, zero spurious `fallback_count`, and zero Wasmtime instance
+    // reset/teardown.
+    let has_unplaceable = requests.iter().any(|r| unplaceable(&r.request).is_some());
+    if has_unplaceable {
         let mut schedulable_indices = Vec::with_capacity(b);
         let mut schedulable_reqs = Vec::with_capacity(b);
         let mut decisions = Vec::with_capacity(b);
@@ -1146,8 +1144,8 @@ fn execute_slot_batch(
         };
 
         for (idx, req) in requests.iter().enumerate() {
-            match req.request.kind {
-                JobKind::Sandbox | JobKind::Function | JobKind::ImageBuild => {
+            match unplaceable(&req.request) {
+                None => {
                     schedulable_indices.push(idx);
                     schedulable_reqs.push(req.clone());
                     decisions.push(PlacementDecision {
@@ -1158,7 +1156,7 @@ fn execute_slot_batch(
                         fallback_reason: FallbackReason::None,
                     });
                 }
-                JobKind::Workflow => {
+                Some(reject) => {
                     decisions.push(PlacementDecision {
                         job_id: req.job_id,
                         worker_id: None,
@@ -1168,7 +1166,7 @@ fn execute_slot_batch(
                     });
                     if cfg.trace_enabled {
                         let mut sr = StageRejectionCounts::default();
-                        sr.record(FilterReject::UnsupportedJobKind);
+                        sr.record(reject);
                         req_traces[idx] = Some(RequestDecisionTrace {
                             request_index: idx as u32,
                             job_id: req.job_id,
@@ -2726,6 +2724,9 @@ mod tests {
                     JobTier::OnDemand | JobTier::Spot => 0,
                 },
                 expected_incarnation: 0,
+                environment_id: 0,
+                mesh_ids: [0; 4],
+                attribution_id: [0; 16],
             },
         )
     }

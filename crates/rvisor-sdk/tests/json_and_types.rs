@@ -6,10 +6,9 @@ use rvisor_sdk::{
     ClientConfig, CreateMode, CreateSandboxRequest, ENV_API_KEY, ENV_API_KEY_FILE, ENV_API_URL,
     ENV_GATEWAY_URL, ENV_PLATFORM_GATEWAY_URL, ENV_RPC_CA_CERT, ENV_RPC_SERVER_NAME, ENV_RPC_URL,
     Error, ExecRequest, ExitReason, JobId, JobTier, JsonNumber, JsonObject, JsonValue,
-    PreemptionOutcome, SnapshotMode, decode_hex, encode_hex, format_job_id, generate_request_id,
-    job_tier_str, parse_create_mode, parse_digest, parse_exit_reason, parse_job_id, parse_job_tier,
-    parse_json, parse_preemption_outcome, parse_request_id, resolve_api_key_with,
-    resolve_api_url_with,
+    PreemptionOutcome, SnapshotMode, decode_hex, encode_hex, generate_request_id, job_tier_str,
+    parse_create_mode, parse_digest, parse_exit_reason, parse_job_id, parse_job_tier, parse_json,
+    parse_preemption_outcome, parse_request_id, resolve_api_key_with, resolve_api_url_with,
 };
 
 #[test]
@@ -206,10 +205,10 @@ fn rpc_env_resolution() {
 #[test]
 fn ids_hex_and_enums_roundtrip() {
     let id = JobId::new(3, 42);
-    assert_eq!(format_job_id(id), "3:42");
-    assert_eq!(parse_job_id("3:42").unwrap(), id);
+    assert_eq!(id.to_string(), "job-001g00000000001a");
+    assert_eq!(parse_job_id("job-001g00000000001a").unwrap(), id);
     assert!(parse_job_id("invalid").is_err());
-    assert!(parse_job_id("abc:1").is_err());
+    assert!(parse_job_id("3:42").is_err());
 
     let req_id = generate_request_id();
     let req_id2 = generate_request_id();
@@ -314,7 +313,7 @@ fn request_validation_and_config_errors() {
     // SnapshotResponse JSON & KV roundtrip (both full M3 fields and legacy minimal fields).
     let snap_full = rvisor_sdk::SnapshotResponse::from_json_value(
         &parse_json(
-            r#"{"job_id":"1:9","mode":"fork","snapshot_id":"ab","manifest_digest":"ab","captured_parts":3}"#,
+            r#"{"job_id":"job-000g000000000009","mode":"fork","snapshot_id":"ab","manifest_digest":"ab","captured_parts":3}"#,
         )
         .unwrap(),
     )
@@ -362,16 +361,68 @@ fn hostile_json_unicode_escapes_error_without_panicking() {
 fn parses_job_id_and_worker_job_count() {
     use rvisor_sdk::{SandboxInfo, WorkerInfo};
 
-    let sb_json = parse_json(r#"{"job_id":"1:99","state":"running"}"#).unwrap();
+    let sb_json = parse_json(r#"{"job_id":"job-000g000000000033","state":"running"}"#).unwrap();
     let sb = SandboxInfo::from_json_value(&sb_json).unwrap();
     assert_eq!(sb.job_id, JobId::new(1, 99));
 
-    let sb_kv = SandboxInfo::from_kv_text("job_id=2:12\nstate=running\n").unwrap();
+    let sb_kv = SandboxInfo::from_kv_text("job_id=job-001000000000000c\nstate=running\n").unwrap();
     assert_eq!(sb_kv.job_id, JobId::new(2, 12));
 
-    let w_json = parse_json(r#"{"worker_id":5,"state":"ready","active_jobs":7}"#).unwrap();
+    let w_json =
+        parse_json(r#"{"worker_id":"worker-0000000000005","state":"ready","active_jobs":7}"#)
+            .unwrap();
     let w = WorkerInfo::from_json_value(&w_json).unwrap();
     assert_eq!(w.active_jobs, Some(7));
+}
+
+#[test]
+fn worker_id_is_its_text_form_in_json_and_plain_text() {
+    use rvisor_sdk::{SandboxInfo, WorkerInfo};
+
+    let text = "worker-fzzzzzzzzzzzz";
+    let sb_json = parse_json(&format!(
+        r#"{{"job_id":"job-000g000000000033","state":"running","worker_id":"{text}"}}"#
+    ))
+    .unwrap();
+    let sb = SandboxInfo::from_json_value(&sb_json).unwrap();
+    assert_eq!(sb.worker_id, Some(u64::MAX));
+    assert_eq!(
+        sb.to_json_value().as_object().unwrap().get("worker_id"),
+        Some(&JsonValue::from(text))
+    );
+    let kv = sb.to_kv_text();
+    assert!(kv.contains(&format!("worker_id={text}\n")), "{kv}");
+    assert_eq!(
+        SandboxInfo::from_kv_text(&kv).unwrap().worker_id,
+        Some(u64::MAX)
+    );
+
+    let w_json = parse_json(&format!(r#"{{"worker_id":"{text}","state":"ready"}}"#)).unwrap();
+    let w = WorkerInfo::from_json_value(&w_json).unwrap();
+    assert_eq!(w.worker_id, u64::MAX);
+    assert_eq!(
+        w.to_json_value().as_object().unwrap().get("worker_id"),
+        Some(&JsonValue::from(text))
+    );
+
+    for bad in [
+        "7",
+        r#""7""#,
+        r#""job-000g000000000033""#,
+        r#""worker-g000000000000""#,
+    ] {
+        let sb = parse_json(&format!(
+            r#"{{"job_id":"job-000g000000000033","state":"running","worker_id":{bad}}}"#
+        ))
+        .unwrap();
+        assert!(SandboxInfo::from_json_value(&sb).is_err(), "{bad}");
+        let w = parse_json(&format!(r#"{{"worker_id":{bad},"state":"ready"}}"#)).unwrap();
+        assert!(WorkerInfo::from_json_value(&w).is_err(), "{bad}");
+    }
+    assert!(
+        SandboxInfo::from_kv_text("job_id=job-000g000000000033\nstate=running\nworker_id=7\n")
+            .is_err()
+    );
 }
 
 #[test]
@@ -516,7 +567,7 @@ fn m5_types_roundtrip_and_path_segment_validation() {
     );
 
     let lookup_json = parse_json(
-        r#"{"routable":true,"hostname":"app.example.com","directory_version":3,"tenant_id":9,"domain_kind":"custom","exposure_mode":"shared_proxy","target":{"kind":"single_job","job_id":"0:5","port":8080},"cert_id":0,"ownership_state":"verified"}"#,
+        r#"{"routable":true,"hostname":"app.example.com","directory_version":3,"tenant_id":9,"domain_kind":"custom","exposure_mode":"shared_proxy","target":{"kind":"single_job","job_id":"job-0000000000000005","port":8080},"cert_id":0,"ownership_state":"verified"}"#,
     )
     .unwrap();
     let lookup = IngressLookupResponse::from_json_value(&lookup_json).unwrap();
@@ -582,7 +633,7 @@ fn worker_info_topology_fields_roundtrip_and_omission() {
     // All multi-region & hardware topology fields present.
     let raw = parse_json(
         r#"{
-            "worker_id": 42,
+            "worker_id": "worker-000000000001a",
             "state": "ready",
             "endpoint": "10.0.1.5:9090",
             "arch": "x86_64",
@@ -615,7 +666,8 @@ fn worker_info_topology_fields_roundtrip_and_omission() {
     assert_eq!(rt, w);
 
     // Topology fields omitted.
-    let minimal_raw = parse_json(r#"{"worker_id": 7, "state": "ready"}"#).unwrap();
+    let minimal_raw =
+        parse_json(r#"{"worker_id": "worker-0000000000007", "state": "ready"}"#).unwrap();
     let minimal = WorkerInfo::from_json_value(&minimal_raw).unwrap();
     assert_eq!(minimal.region_id, None);
     assert_eq!(minimal.az_id, None);
@@ -630,7 +682,7 @@ fn worker_info_topology_fields_roundtrip_and_omission() {
 
     // Empty topology strings from membership view normalize to None.
     let empty_raw = parse_json(
-        r#"{"worker_id": 8, "state": "ready", "region_id": "", "az_id": "", "vpc_id": ""}"#,
+        r#"{"worker_id": "worker-0000000000008", "state": "ready", "region_id": "", "az_id": "", "vpc_id": ""}"#,
     )
     .unwrap();
     let empty = WorkerInfo::from_json_value(&empty_raw).unwrap();

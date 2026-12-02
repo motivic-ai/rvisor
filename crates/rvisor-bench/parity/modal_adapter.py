@@ -30,6 +30,8 @@ def workload_objects(workload: str, name_prefix: str = "parity") -> list[tuple[s
     """Return the exact `(kind, raw_name)` pairs opened by a comparable workload."""
     if workload == "dict_rw":
         return [("dict", f"{name_prefix}:dict_rw")]
+    if workload == "dict_hot":
+        return [("dict", f"{name_prefix}:dict_hot")]
     if workload == "queue_mpmc":
         return [("queue", f"{name_prefix}:queue_mpmc")]
     if workload == "queue_revisions":

@@ -1,0 +1,364 @@
+//! Vivid per-job virtual machine monitor binary.
+//!
+//! Speaks the `rvisor-warden-control` protocol on a listening Unix domain socket
+//! so `rvisor-worker` can supervise a Vivid virtual machine like a warden.
+
+#![forbid(unsafe_code)]
+
+use std::process::ExitCode;
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn main() -> ExitCode {
+    x86_64_linux::main_impl()
+}
+
+#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+fn main() -> ExitCode {
+    eprintln!("rvisor-vivid-monitor: unsupported target (requires x86_64 Linux)");
+    ExitCode::from(1)
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod x86_64_linux {
+    use std::ffi::OsString;
+    use std::path::PathBuf;
+    use std::process::ExitCode;
+
+    use rvisor_protocol::{MIN_SUPPORTED_PROTOCOL_VERSION, PROTOCOL_VERSION, RECORD_VERSION};
+    use rvisor_vivid::monitor::{DEFAULT_MEMORY_MIB, DEFAULT_VCPUS, MonitorConfig, run_monitor};
+    use rvisor_vivid::x86_64::boot::MAX_VCPUS;
+    use rvisor_vivid::x86_64::layout::{MIN_RAM_BYTES, RAM_ALIGN, ram_regions};
+    use rvisor_warden_control::{WARDEN_BINARY_VERSION_TAG, WardenJobDir};
+
+    enum Action {
+        Help,
+        Version,
+        WireVersion,
+        Run(MonitorConfig),
+    }
+
+    pub(super) fn main_impl() -> ExitCode {
+        match parse_args(std::env::args_os().skip(1)) {
+            Ok(Action::Help) => {
+                print!("{}", usage_text());
+                ExitCode::SUCCESS
+            }
+            Ok(Action::Version) => {
+                println!("rvisor-vivid-monitor {WARDEN_BINARY_VERSION_TAG}");
+                ExitCode::SUCCESS
+            }
+            Ok(Action::WireVersion) => {
+                println!(
+                    "protocol={PROTOCOL_VERSION} min_protocol={MIN_SUPPORTED_PROTOCOL_VERSION} record={RECORD_VERSION}"
+                );
+                ExitCode::SUCCESS
+            }
+            Ok(Action::Run(config)) => match run_monitor(&config) {
+                Ok(_) => ExitCode::SUCCESS,
+                Err(err) => {
+                    eprintln!("rvisor-vivid-monitor: {}", single_line(&err.to_string()));
+                    ExitCode::from(1)
+                }
+            },
+            Err(msg) => {
+                eprintln!("rvisor-vivid-monitor: {}", single_line(&msg));
+                ExitCode::from(2)
+            }
+        }
+    }
+
+    fn usage_text() -> &'static str {
+        "\
+Usage: rvisor-vivid-monitor [OPTIONS]
+
+Required (unless --job-dir supplies socket and journal defaults):
+  --control-socket <path>   Listening Unix domain control socket path
+  --exit-journal <path>     Atomic exit-journal file path
+  --kernel <path>           Uncompressed x86-64 ELF Linux kernel image
+
+Optional:
+  --job-dir <dir>           Default --control-socket to <dir>/warden.sock and
+                            --exit-journal to <dir>/exit.journal
+  --root-disk <path>        Writable root disk image (opened read-write, never created)
+  --vcpus <n>               Number of vCPUs (default: 1, range: 1..=254)
+  --memory-mib <n>          Guest RAM in MiB (default: 256, min: 32, even)
+  --cmdline <str>           Extra kernel command-line arguments (ASCII, no NUL)
+  -h, --help                Print this help and exit
+  -V, --version             Print binary version and exit
+  --wire-version            Print wire protocol versions and exit
+"
+    }
+
+    fn parse_args<I>(args: I) -> Result<Action, String>
+    where
+        I: IntoIterator<Item = OsString>,
+    {
+        let mut iter = args.into_iter();
+        let mut job_dir: Option<PathBuf> = None;
+        let mut control_socket: Option<PathBuf> = None;
+        let mut exit_journal: Option<PathBuf> = None;
+        let mut kernel: Option<PathBuf> = None;
+        let mut root_disk: Option<PathBuf> = None;
+        let mut vcpus: Option<u8> = None;
+        let mut memory_mib: Option<u64> = None;
+        let mut cmdline: Option<String> = None;
+
+        while let Some(raw) = iter.next() {
+            let arg = raw
+                .to_str()
+                .ok_or_else(|| String::from("argument is not valid UTF-8"))?;
+
+            if arg == "-h" || arg == "--help" {
+                return Ok(Action::Help);
+            }
+            if arg == "-V" || arg == "--version" {
+                return Ok(Action::Version);
+            }
+            if arg == "--wire-version" {
+                return Ok(Action::WireVersion);
+            }
+
+            let (flag, inline_val) = match arg.split_once('=') {
+                Some((k, v)) if k.starts_with("--") => (k, Some(OsString::from(v))),
+                _ => (arg, None),
+            };
+
+            match flag {
+                "--job-dir" => {
+                    let val = take_path(flag, inline_val, &mut iter)?;
+                    set_once(&mut job_dir, val, flag)?;
+                }
+                "--control-socket" => {
+                    let val = take_path(flag, inline_val, &mut iter)?;
+                    set_once(&mut control_socket, val, flag)?;
+                }
+                "--exit-journal" => {
+                    let val = take_path(flag, inline_val, &mut iter)?;
+                    set_once(&mut exit_journal, val, flag)?;
+                }
+                "--kernel" => {
+                    let val = take_path(flag, inline_val, &mut iter)?;
+                    set_once(&mut kernel, val, flag)?;
+                }
+                "--root-disk" => {
+                    let val = take_path(flag, inline_val, &mut iter)?;
+                    set_once(&mut root_disk, val, flag)?;
+                }
+                "--vcpus" => {
+                    let raw_val = take_utf8(flag, inline_val, &mut iter)?;
+                    let parsed: u8 = raw_val
+                        .parse()
+                        .map_err(|_| format!("invalid value for --vcpus: {raw_val}"))?;
+                    if parsed == 0 || parsed > MAX_VCPUS {
+                        return Err(format!(
+                            "invalid value for --vcpus: {parsed} (must be in 1..={MAX_VCPUS})"
+                        ));
+                    }
+                    set_once(&mut vcpus, parsed, flag)?;
+                }
+                "--memory-mib" => {
+                    let raw_val = take_utf8(flag, inline_val, &mut iter)?;
+                    let parsed: u64 = raw_val
+                        .parse()
+                        .map_err(|_| format!("invalid value for --memory-mib: {raw_val}"))?;
+                    let ram_bytes = parsed
+                        .checked_mul(1024 * 1024)
+                        .ok_or_else(|| format!("invalid value for --memory-mib: {parsed}"))?;
+                    if ram_regions(ram_bytes).is_err() {
+                        let min_mib = MIN_RAM_BYTES / (1024 * 1024);
+                        let align_mib = RAM_ALIGN / (1024 * 1024);
+                        return Err(format!(
+                            "invalid value for --memory-mib: {parsed} (must be >= {min_mib} and a multiple of {align_mib})"
+                        ));
+                    }
+                    set_once(&mut memory_mib, parsed, flag)?;
+                }
+                "--cmdline" => {
+                    let val = take_utf8(flag, inline_val, &mut iter)?;
+                    if !val.is_ascii() || val.as_bytes().contains(&0) {
+                        return Err(String::from(
+                            "invalid value for --cmdline: must be ASCII without NUL",
+                        ));
+                    }
+                    set_once(&mut cmdline, val, flag)?;
+                }
+                other if other.starts_with('-') => {
+                    return Err(format!("unknown flag: {other}"));
+                }
+                other => {
+                    return Err(format!("unexpected positional argument: {other}"));
+                }
+            }
+        }
+
+        if let Some(dir) = job_dir {
+            let layout = WardenJobDir::new(dir);
+            if control_socket.is_none() {
+                control_socket = Some(layout.control_socket_path());
+            }
+            if exit_journal.is_none() {
+                exit_journal = Some(layout.exit_journal_path());
+            }
+        }
+
+        let control_socket = control_socket
+            .ok_or_else(|| String::from("missing required flag: --control-socket"))?;
+        let exit_journal =
+            exit_journal.ok_or_else(|| String::from("missing required flag: --exit-journal"))?;
+        let kernel = kernel.ok_or_else(|| String::from("missing required flag: --kernel"))?;
+
+        Ok(Action::Run(MonitorConfig {
+            control_socket,
+            exit_journal,
+            kernel,
+            root_disk,
+            vcpus: vcpus.unwrap_or(DEFAULT_VCPUS),
+            memory_mib: memory_mib.unwrap_or(DEFAULT_MEMORY_MIB),
+            cmdline: cmdline.unwrap_or_default(),
+        }))
+    }
+
+    fn take_value<I>(flag: &str, inline: Option<OsString>, iter: &mut I) -> Result<OsString, String>
+    where
+        I: Iterator<Item = OsString>,
+    {
+        match inline {
+            Some(v) => Ok(v),
+            None => iter
+                .next()
+                .ok_or_else(|| format!("missing value for {flag}")),
+        }
+    }
+
+    fn take_path<I>(flag: &str, inline: Option<OsString>, iter: &mut I) -> Result<PathBuf, String>
+    where
+        I: Iterator<Item = OsString>,
+    {
+        let v = take_value(flag, inline, iter)?;
+        if v.is_empty() {
+            return Err(format!("empty value for {flag}"));
+        }
+        Ok(PathBuf::from(v))
+    }
+
+    fn take_utf8<I>(flag: &str, inline: Option<OsString>, iter: &mut I) -> Result<String, String>
+    where
+        I: Iterator<Item = OsString>,
+    {
+        let v = take_value(flag, inline, iter)?;
+        v.into_string()
+            .map_err(|_| format!("invalid UTF-8 value for {flag}"))
+    }
+
+    fn set_once<T>(slot: &mut Option<T>, value: T, flag: &str) -> Result<(), String> {
+        if slot.is_some() {
+            return Err(format!("duplicate flag: {flag}"));
+        }
+        *slot = Some(value);
+        Ok(())
+    }
+
+    fn single_line(s: &str) -> String {
+        s.replace(['\r', '\n'], " ")
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn args(items: &[&str]) -> Vec<OsString> {
+            items.iter().map(OsString::from).collect()
+        }
+
+        #[test]
+        fn parses_required_and_optional_flags() {
+            let action = parse_args(args(&[
+                "--control-socket",
+                "/tmp/s.sock",
+                "--exit-journal",
+                "/tmp/s.exit",
+                "--kernel",
+                "/tmp/vmlinux",
+                "--root-disk=/tmp/rootfs.ext4",
+                "--vcpus",
+                "2",
+                "--memory-mib",
+                "128",
+                "--cmdline",
+                "init=/sbin/vivid-init",
+            ]))
+            .expect("valid args");
+
+            let Action::Run(cfg) = action else {
+                panic!("expected Action::Run");
+            };
+            assert_eq!(cfg.control_socket, PathBuf::from("/tmp/s.sock"));
+            assert_eq!(cfg.exit_journal, PathBuf::from("/tmp/s.exit"));
+            assert_eq!(cfg.kernel, PathBuf::from("/tmp/vmlinux"));
+            assert_eq!(cfg.root_disk, Some(PathBuf::from("/tmp/rootfs.ext4")));
+            assert_eq!(cfg.vcpus, 2);
+            assert_eq!(cfg.memory_mib, 128);
+            assert_eq!(cfg.cmdline, "init=/sbin/vivid-init");
+        }
+
+        #[test]
+        fn job_dir_supplies_socket_and_journal_defaults() {
+            let action =
+                parse_args(args(&["--job-dir", "/run/job1", "--kernel", "/vmlinux"])).expect("ok");
+            let Action::Run(cfg) = action else {
+                panic!("expected Action::Run");
+            };
+            assert_eq!(cfg.control_socket, PathBuf::from("/run/job1/warden.sock"));
+            assert_eq!(cfg.exit_journal, PathBuf::from("/run/job1/exit.journal"));
+            assert_eq!(cfg.vcpus, DEFAULT_VCPUS);
+            assert_eq!(cfg.memory_mib, DEFAULT_MEMORY_MIB);
+        }
+
+        #[test]
+        fn rejects_bad_flags() {
+            let err = parse_args(args(&["--blob-dir", "/tmp"])).err().unwrap();
+            assert!(err.contains("--blob-dir"));
+
+            let err = parse_args(args(&["--control-socket"])).err().unwrap();
+            assert!(err.contains("--control-socket"));
+
+            let err = parse_args(args(&["--control-socket", "/s", "--exit-journal", "/j"]))
+                .err()
+                .unwrap();
+            assert!(err.contains("--kernel"));
+
+            let err = parse_args(args(&["--control-socket", "/s", "--kernel", "/k"]))
+                .err()
+                .unwrap();
+            assert!(err.contains("--exit-journal"));
+
+            let err = parse_args(args(&[
+                "--control-socket",
+                "/s",
+                "--exit-journal",
+                "/j",
+                "--kernel",
+                "/k",
+                "--vcpus",
+                "0",
+            ]))
+            .err()
+            .unwrap();
+            assert!(err.contains("--vcpus"));
+
+            let err = parse_args(args(&[
+                "--control-socket",
+                "/s",
+                "--exit-journal",
+                "/j",
+                "--kernel",
+                "/k",
+                "--memory-mib",
+                "33",
+            ]))
+            .err()
+            .unwrap();
+            assert!(err.contains("--memory-mib"));
+        }
+    }
+}

@@ -10,7 +10,7 @@ STATE = "/run/rvisor-ci/shards"
 SHA = re.compile("[0-9a-f]{40}")
 # The replay implements the ordinary full-workspace gates in this exact workflow.
 # Review the gate mapping before accepting any workflow edits.
-WORKFLOW_SHA256 = "a78887f4a9db3986cb870bf49e55351b13b79364f45b75b906ff30724ba45067"
+WORKFLOW_SHA256 = "d738e64b19c46e490708e7da0b4c1e4fdf7f477b0a0bf68d297493e19118c48c"
 
 
 def revision(repo, run, api):

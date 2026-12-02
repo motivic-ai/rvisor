@@ -3,20 +3,173 @@
 //! One table, one pure rule: namespaces starting with [`RESERVED_NAMESPACE_PREFIX`]
 //! (`"rvisor."`) are reserved for control-plane callers (`api` full access,
 //! `autoscaler` read-only) and peer data nodes; all other namespaces remain open to
-//! every admitted role until per-job grants land. Listeners without TLS carry
-//! [`Caller::None`] and apply no namespace check.
+//! every admitted role. Listeners without TLS carry [`Caller::None`] and apply no
+//! namespace check.
+//!
+//! A request sent under a job's grant carries [`Caller::Job`] and is held to the grant:
+//! [`grant_rule`] says what each opcode needs, and [`JobGrant::check_object`] looks for it
+//! among the grant's entries.
 
 use rvisor_infra_svid::{SvidId, SvidRole, SvidRoleKind};
+use rvisor_protocol::{
+    DATA_GRANT_OP_BIT0, DATA_GRANT_OP_BIT1, DATA_GRANT_OP_DELETE, DataGrant, DataGrantEntry,
+};
 
 use crate::error::DataError;
-use crate::proto::Opcode;
+use crate::proto::{ObjectKind, Opcode};
 
 /// Namespace prefix reserved for control-plane state (`"rvisor."`).
 pub const RESERVED_NAMESPACE_PREFIX: &str = "rvisor.";
 
+/// A grant that a connection presented with `GrantPresent` and the service verified.
+#[derive(Debug, PartialEq, Eq)]
+pub struct JobGrant {
+    grant: DataGrant,
+}
+
+impl JobGrant {
+    pub fn new(grant: DataGrant) -> Self {
+        Self { grant }
+    }
+
+    pub fn grant(&self) -> &DataGrant {
+        &self.grant
+    }
+
+    /// Refuses once the node's clock is past the grant's `not_after_unix_ms`.
+    #[inline]
+    pub fn check_live(&self, now_ms: u64) -> Result<(), DataError> {
+        if now_ms > self.grant.not_after_unix_ms {
+            return Err(DataError::Unauthorized(format!(
+                "the grant for {} expired",
+                self.grant.job_id
+            )));
+        }
+        Ok(())
+    }
+
+    fn entry(&self, object_id: u64, kind: ObjectKind) -> Option<&DataGrantEntry> {
+        let entries = &self.grant.entries;
+        entries
+            .binary_search_by_key(&(object_id, kind as u8), |e| (e.object_id, e.kind))
+            .ok()
+            .map(|idx| &entries[idx])
+    }
+
+    /// Whether the grant has an entry for this object, whatever its operation bits.
+    pub fn names_object(&self, object_id: u64, kind: ObjectKind, namespace: &str) -> bool {
+        namespace == self.grant.namespace && self.entry(object_id, kind).is_some()
+    }
+
+    /// Check `opcode` on object `object_id`, which the catalog says is a `kind` in `namespace`.
+    ///
+    /// An object the grant does not name, under that kind and in the grant's namespace, answers
+    /// as an id that does not exist. An object it names without the operation's bit answers
+    /// `Unauthorized`.
+    pub fn check_object(
+        &self,
+        opcode: Opcode,
+        object_id: u64,
+        kind: ObjectKind,
+        namespace: &str,
+        now_ms: u64,
+    ) -> Result<(), DataError> {
+        self.check_live(now_ms)?;
+        let entry = self
+            .entry(object_id, kind)
+            .filter(|_| namespace == self.grant.namespace)
+            .ok_or_else(|| DataError::NotFound(format!("object {object_id} not found")))?;
+        let allowed = match grant_rule(opcode) {
+            GrantRule::Bit(bit) => entry.ops & bit != 0,
+            GrantRule::AnyBit => entry.ops & (DATA_GRANT_OP_BIT0 | DATA_GRANT_OP_BIT1) != 0,
+            GrantRule::Named => true,
+            GrantRule::Free | GrantRule::Never => false,
+        };
+        if allowed {
+            return Ok(());
+        }
+        Err(DataError::Unauthorized(format!(
+            "the grant for {} does not allow {opcode:?} on object {object_id}",
+            self.grant.job_id
+        )))
+    }
+}
+
+/// What a request under a job's grant needs in order to run `opcode`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GrantRule {
+    /// An entry for the object with this operation bit.
+    Bit(u8),
+    /// An entry for the object with operation bit 0 or bit 1.
+    AnyBit,
+    /// An entry for the object the request names, with any bit.
+    Named,
+    /// Nothing: the request touches no object.
+    Free,
+    /// Refused under a grant.
+    Never,
+}
+
+/// The rule for each opcode, by the table in `rvisor_protocol::data_grant`.
+///
+/// Exhaustive over every [`Opcode`] variant so a new opcode has to be classified here.
+pub const fn grant_rule(opcode: Opcode) -> GrantRule {
+    match opcode {
+        Opcode::Hello | Opcode::Ping | Opcode::CancelStream => GrantRule::Free,
+
+        Opcode::CreateOrOpenObject | Opcode::OpenObject => GrantRule::Named,
+        Opcode::DeleteObject => GrantRule::Bit(DATA_GRANT_OP_DELETE),
+
+        Opcode::RingStats | Opcode::QueueStats => GrantRule::AnyBit,
+
+        Opcode::RingFetch
+        | Opcode::RingSeek
+        | Opcode::QueueGet
+        | Opcode::QueueAck
+        | Opcode::QueueNack
+        | Opcode::QueuePeek
+        | Opcode::DictGet
+        | Opcode::DictKeys
+        | Opcode::DictScan
+        | Opcode::DictLen
+        | Opcode::CounterGet
+        | Opcode::LockCheck
+        | Opcode::FutureAwait
+        | Opcode::FutureSubscribe
+        | Opcode::FutureAckNotification => GrantRule::Bit(DATA_GRANT_OP_BIT0),
+
+        Opcode::RingAppend
+        | Opcode::QueuePut
+        | Opcode::DictPut
+        | Opcode::DictDelete
+        | Opcode::DictCas
+        | Opcode::DictTx
+        | Opcode::DictClear
+        | Opcode::CounterAdd
+        | Opcode::CounterSet
+        | Opcode::CounterCas
+        | Opcode::LockAcquire
+        | Opcode::LockRelease
+        | Opcode::LockRenew
+        | Opcode::FutureResolve => GrantRule::Bit(DATA_GRANT_OP_BIT1),
+
+        // Sessions wait for the grant's fence; the rest is never a job's to call.
+        Opcode::OpenSession
+        | Opcode::HeartbeatSession
+        | Opcode::CloseSession
+        | Opcode::SessionOpenFenced
+        | Opcode::ListObjects
+        | Opcode::ObjectScan
+        | Opcode::BlobRoots
+        | Opcode::GrantPresent
+        | Opcode::SyncDictDelta
+        | Opcode::SyncCounterDelta => GrantRule::Never,
+    }
+}
+
 /// Authenticated peer identity carried on a client connection after the mTLS handshake.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Caller {
+pub enum Caller<'g> {
     /// Listener without TLS (plaintext TCP or Unix domain socket): no identity, all ops allowed.
     None,
     /// Peer `rvisor-infra-data` node (`SvidRole::Log` on the expected data shard in the
@@ -24,9 +177,20 @@ pub enum Caller {
     DataNode,
     /// Any other admitted SPIFFE workload role.
     Role(SvidRoleKind),
+    /// A `worker` peer acting for one job, under the grant it presented for it.
+    Job(&'g JobGrant),
 }
 
-impl Caller {
+impl Caller<'_> {
+    /// The role the namespace rules apply to, if any. A job acts through its worker.
+    const fn rule_role(self) -> Option<SvidRoleKind> {
+        match self {
+            Self::None | Self::DataNode => None,
+            Self::Role(role) => Some(role),
+            Self::Job(_) => Some(SvidRoleKind::Worker),
+        }
+    }
+
     /// Classify a verified client [`SvidId`] after the mTLS handshake.
     ///
     /// A peer presenting `SvidRole::Log` on `expected_shard` (when `Some`, and matching
@@ -119,10 +283,10 @@ pub fn is_reserved_namespace(namespace: &str) -> bool {
 
 /// Returns `true` if `caller` is permitted to read objects in a reserved namespace.
 #[inline]
-pub const fn can_read_reserved(caller: Caller) -> bool {
-    match caller {
-        Caller::None | Caller::DataNode => true,
-        Caller::Role(role) => !matches!(reserved_access_for_role(role), ReservedAccess::None),
+pub const fn can_read_reserved(caller: Caller<'_>) -> bool {
+    match caller.rule_role() {
+        None => true,
+        Some(role) => !matches!(reserved_access_for_role(role), ReservedAccess::None),
     }
 }
 
@@ -141,7 +305,7 @@ pub const fn is_read_opcode(opcode: Opcode) -> bool {
         | Opcode::ObjectScan
         | Opcode::RingFetch
         | Opcode::RingStats
-        | Opcode::QueueStatsV2
+        | Opcode::QueueStats
         | Opcode::QueuePeek
         | Opcode::DictGet
         | Opcode::DictKeys
@@ -162,6 +326,7 @@ pub const fn is_read_opcode(opcode: Opcode) -> bool {
         | Opcode::CancelStream
         | Opcode::BlobRoots
         | Opcode::SessionOpenFenced
+        | Opcode::GrantPresent
         | Opcode::RingAppend
         | Opcode::RingSeek
         | Opcode::QueuePut
@@ -189,14 +354,14 @@ pub const fn is_read_opcode(opcode: Opcode) -> bool {
 
 /// Check whether `caller` may execute `opcode` against `namespace`.
 #[inline]
-pub fn authorize(caller: Caller, namespace: &str, opcode: Opcode) -> Result<(), DataError> {
+pub fn authorize(caller: Caller<'_>, namespace: &str, opcode: Opcode) -> Result<(), DataError> {
     authorize_reserved(caller, is_reserved_namespace(namespace), opcode)
 }
 
 /// Hot-path check using a precomputed `is_reserved` flag stored on `ObjectMeta`.
 #[inline]
 pub fn authorize_reserved(
-    caller: Caller,
+    caller: Caller<'_>,
     is_reserved: bool,
     opcode: Opcode,
 ) -> Result<(), DataError> {
@@ -210,7 +375,7 @@ pub fn authorize_reserved(
 /// takes parameters that mutate state, such as `RingFetch` with a non-empty `reader_id`).
 #[inline]
 pub fn authorize_reserved_write(
-    caller: Caller,
+    caller: Caller<'_>,
     is_reserved: bool,
     opcode: Opcode,
 ) -> Result<(), DataError> {
@@ -223,10 +388,9 @@ pub fn authorize_reserved_write(
 /// `BlobRoots` lists the content hash of every spilled value in every namespace, so on an mTLS
 /// listener it answers only callers that may modify reserved namespaces (the collector presents
 /// an `api` identity).
-pub fn authorize_blob_roots(caller: Caller) -> Result<(), DataError> {
-    let role = match caller {
-        Caller::None | Caller::DataNode => return Ok(()),
-        Caller::Role(role) => role,
+pub fn authorize_blob_roots(caller: Caller<'_>) -> Result<(), DataError> {
+    let Some(role) = caller.rule_role() else {
+        return Ok(());
     };
     if matches!(reserved_access_for_role(role), ReservedAccess::ReadWrite) {
         return Ok(());
@@ -238,10 +402,9 @@ pub fn authorize_blob_roots(caller: Caller) -> Result<(), DataError> {
 }
 
 #[cold]
-fn authorize_reserved_slow(caller: Caller, opcode: Opcode) -> Result<(), DataError> {
-    let role = match caller {
-        Caller::None | Caller::DataNode => return Ok(()),
-        Caller::Role(role) => role,
+fn authorize_reserved_slow(caller: Caller<'_>, opcode: Opcode) -> Result<(), DataError> {
+    let Some(role) = caller.rule_role() else {
+        return Ok(());
     };
     let allowed = match reserved_access_for_role(role) {
         ReservedAccess::ReadWrite => true,
@@ -259,10 +422,9 @@ fn authorize_reserved_slow(caller: Caller, opcode: Opcode) -> Result<(), DataErr
 }
 
 #[cold]
-fn authorize_reserved_write_slow(caller: Caller, opcode: Opcode) -> Result<(), DataError> {
-    let role = match caller {
-        Caller::None | Caller::DataNode => return Ok(()),
-        Caller::Role(role) => role,
+fn authorize_reserved_write_slow(caller: Caller<'_>, opcode: Opcode) -> Result<(), DataError> {
+    let Some(role) = caller.rule_role() else {
+        return Ok(());
     };
     if matches!(reserved_access_for_role(role), ReservedAccess::ReadWrite) {
         return Ok(());
@@ -279,6 +441,67 @@ mod tests {
     use super::*;
     use crate::error::StatusCode;
     use crate::tls::{DEFAULT_DATA_CLIENT_ROLES, DEFAULT_DATA_SVID_SHARD};
+
+    #[test]
+    fn every_opcode_has_its_grant_rule() {
+        use GrantRule::{AnyBit, Bit, Free, Named, Never};
+        let (bit0, bit1) = (Bit(DATA_GRANT_OP_BIT0), Bit(DATA_GRANT_OP_BIT1));
+        let table: &[(Opcode, GrantRule)] = &[
+            (Opcode::Hello, Free),
+            (Opcode::Ping, Free),
+            (Opcode::OpenSession, Never),
+            (Opcode::HeartbeatSession, Never),
+            (Opcode::CloseSession, Never),
+            (Opcode::CreateOrOpenObject, Named),
+            (Opcode::DeleteObject, Bit(DATA_GRANT_OP_DELETE)),
+            (Opcode::ListObjects, Never),
+            (Opcode::CancelStream, Free),
+            (Opcode::BlobRoots, Never),
+            (Opcode::SessionOpenFenced, Never),
+            (Opcode::OpenObject, Named),
+            (Opcode::ObjectScan, Never),
+            (Opcode::GrantPresent, Never),
+            (Opcode::RingAppend, bit1),
+            (Opcode::RingFetch, bit0),
+            (Opcode::RingSeek, bit0),
+            (Opcode::RingStats, AnyBit),
+            (Opcode::QueuePut, bit1),
+            (Opcode::QueueGet, bit0),
+            (Opcode::QueueAck, bit0),
+            (Opcode::QueueNack, bit0),
+            (Opcode::QueueStats, AnyBit),
+            (Opcode::QueuePeek, bit0),
+            (Opcode::DictGet, bit0),
+            (Opcode::DictPut, bit1),
+            (Opcode::DictDelete, bit1),
+            (Opcode::DictCas, bit1),
+            (Opcode::DictKeys, bit0),
+            (Opcode::DictScan, bit0),
+            (Opcode::DictTx, bit1),
+            (Opcode::DictLen, bit0),
+            (Opcode::DictClear, bit1),
+            (Opcode::CounterAdd, bit1),
+            (Opcode::CounterGet, bit0),
+            (Opcode::CounterSet, bit1),
+            (Opcode::CounterCas, bit1),
+            (Opcode::LockAcquire, bit1),
+            (Opcode::LockRelease, bit1),
+            (Opcode::LockRenew, bit1),
+            (Opcode::LockCheck, bit0),
+            (Opcode::FutureResolve, bit1),
+            (Opcode::FutureAwait, bit0),
+            (Opcode::FutureSubscribe, bit0),
+            (Opcode::FutureAckNotification, bit0),
+            (Opcode::SyncDictDelta, Never),
+            (Opcode::SyncCounterDelta, Never),
+        ];
+        for &(opcode, rule) in table {
+            assert_eq!(grant_rule(opcode), rule, "{opcode:?}");
+        }
+        // One row per opcode: every raw value that decodes is in the table.
+        let known = (0..=u16::MAX).filter_map(Opcode::from_u16).count();
+        assert_eq!(table.len(), known);
+    }
 
     #[test]
     fn exhaustive_opcode_rule_table() {
@@ -299,6 +522,7 @@ mod tests {
             (Opcode::SessionOpenFenced, false),
             (Opcode::OpenObject, true),
             (Opcode::ObjectScan, true),
+            (Opcode::GrantPresent, false),
             // Ring (0x01xx)
             (Opcode::RingAppend, false),
             (Opcode::RingFetch, true),
@@ -309,7 +533,7 @@ mod tests {
             (Opcode::QueueGet, false),
             (Opcode::QueueAck, false),
             (Opcode::QueueNack, false),
-            (Opcode::QueueStatsV2, true),
+            (Opcode::QueueStats, true),
             (Opcode::QueuePeek, true),
             // Dict (0x03xx)
             (Opcode::DictGet, true),

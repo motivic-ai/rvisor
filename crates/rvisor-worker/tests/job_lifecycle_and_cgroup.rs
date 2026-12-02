@@ -155,6 +155,8 @@ fn lifecycle_fake_warden_helper() {
                     attempt,
                     exit_code: 0,
                     exited_at_unix_ms: now_unix_ms(),
+                    cpu_usec_total: 0,
+                    mem_byte_ms_total: 0,
                 }),
                 2,
             );
@@ -175,6 +177,8 @@ fn lifecycle_fake_warden_helper() {
                             attempt,
                             exit_code: -15,
                             exited_at_unix_ms: now_unix_ms(),
+                            cpu_usec_total: 0,
+                            mem_byte_ms_total: 0,
                         }),
                         3,
                     );
@@ -312,12 +316,15 @@ fn make_spawn_item(job_id: JobId, tenant_id: u64, epoch: u64) -> SpawnItem {
             ),
         },
         mode: SpawnMode::Clone,
+        runtime: JobRuntime::Rvisor,
         limits: JobLimits {
             cpu_millis: 1500,
             memory_mib: 128,
         },
         deadline_unix_ms: now_unix_ms() + 60_000,
         tenant_id,
+        environment_id: 0,
+        mesh_ids: [0; 4],
     }
 }
 
@@ -1497,8 +1504,8 @@ fn restart_recovered_exit_cleans_up_exact_stale_cgroup_dir() {
     // Persist an active job in the worker journal whose socket & exit journal are gone
     // (so restart recovery produces a RecoveredExit for (job_id, Attempt(2), PlacementEpoch(3))).
     let journal_dir = tmp.0.join("journal");
-    let store = JournalStore::open(journal_dir.clone()).unwrap();
-    store
+    JournalStore::open(journal_dir.clone())
+        .unwrap()
         .save(&JournalData {
             highest_leader_term: LeaderTerm(1),
             tombstones: Vec::new(),

@@ -209,8 +209,11 @@ impl ControlHandle {
                 return Ok(());
             }
 
-            let frame = WardenControlMessage::GuestReady.encode_frame(0)?;
+            let frame: Arc<[u8]> = WardenControlMessage::GuestReady.encode_frame(0)?.into();
             state.guest_ready = true;
+            if state.shutdown {
+                return Ok(());
+            }
 
             let mut targets = Vec::with_capacity(state.clients.len());
             for entry in state.clients.values_mut() {
@@ -222,8 +225,35 @@ impl ControlHandle {
             (frame, targets)
         };
 
-        // Broadcast outside `state` so one stalled client cannot block state queries.
-        for conn in targets {
+        if targets.is_empty() {
+            return Ok(());
+        }
+
+        // One writer per client keeps both caller and healthy clients off a stalled peer.
+        let mut fallback = Vec::new();
+        {
+            let mut threads = self
+                .shared
+                .threads
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if threads.closed {
+                return Ok(());
+            }
+            for conn in targets {
+                let frame = Arc::clone(&frame);
+                let writer = Arc::clone(&conn);
+                match thread::Builder::new()
+                    .name("warden-ctrl-gr".into())
+                    .spawn(move || {
+                        let _ = writer.send_guest_ready_frame(&frame);
+                    }) {
+                    Ok(handle) => threads.handles.push(handle),
+                    Err(_) => fallback.push(conn),
+                }
+            }
+        }
+        for conn in fallback {
             let _ = conn.send_guest_ready_frame(&frame);
         }
 
@@ -305,9 +335,30 @@ impl ControlHandle {
             (frame, targets)
         };
 
-        // Broadcast outside `state` so one stalled client cannot block state queries.
-        for conn in targets {
-            let _ = conn.send_exited_frame(&frame);
+        // Broadcast outside `state` so one stalled client cannot block state queries or peers.
+        if targets.len() <= 1 {
+            for conn in targets {
+                let _ = conn.send_exited_frame(&frame);
+            }
+        } else {
+            let frame = &frame;
+            thread::scope(|s| {
+                let mut fallback = Vec::new();
+                for conn in &targets {
+                    if thread::Builder::new()
+                        .name("warden-ctrl-exit".into())
+                        .spawn_scoped(s, move || {
+                            let _ = conn.send_exited_frame(frame);
+                        })
+                        .is_err()
+                    {
+                        fallback.push(conn);
+                    }
+                }
+                for conn in fallback {
+                    let _ = conn.send_exited_frame(frame);
+                }
+            });
         }
 
         Ok(())
@@ -369,7 +420,10 @@ impl WardenControlServer {
             }),
             shutdown_mu: Mutex::new(false),
             shutdown_cvar: Condvar::new(),
-            threads: Mutex::new(Vec::new()),
+            threads: Mutex::new(BackgroundThreads {
+                closed: false,
+                handles: Vec::new(),
+            }),
         });
 
         let accept_shared = Arc::clone(&shared);
@@ -528,14 +582,15 @@ impl WardenControlServer {
             let _ = handle.join();
         }
 
-        // Join all connection threads without holding any lock.
+        // Join all connection and broadcast threads without holding any lock.
         let conn_handles = {
             let mut threads = self
                 .shared
                 .threads
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            std::mem::take(&mut *threads)
+            threads.closed = true;
+            std::mem::take(&mut threads.handles)
         };
         for handle in conn_handles {
             let _ = handle.join();
@@ -553,12 +608,17 @@ impl Drop for WardenControlServer {
     }
 }
 
+struct BackgroundThreads {
+    closed: bool,
+    handles: Vec<JoinHandle<()>>,
+}
+
 struct Shared {
     config: WardenControlConfig,
     state: Mutex<ServerState>,
     shutdown_mu: Mutex<bool>,
     shutdown_cvar: Condvar,
-    threads: Mutex<Vec<JoinHandle<()>>>,
+    threads: Mutex<BackgroundThreads>,
 }
 
 impl Shared {
@@ -611,6 +671,7 @@ struct ClientEntry {
 #[derive(Default)]
 struct ClientWriteState {
     exited_written: bool,
+    write_failed: bool,
 }
 
 struct ClientConn {
@@ -626,29 +687,40 @@ impl ClientConn {
         }
     }
 
-    fn send_frame(&self, frame: &[u8]) -> io::Result<()> {
-        let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+    fn write_locked(&self, guard: &mut ClientWriteState, frame: &[u8]) -> io::Result<()> {
+        if guard.write_failed {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "control client write stream closed after prior write error",
+            ));
+        }
         let mut writer = &self.stream;
-        writer.write_all(frame)?;
-        writer.flush()
+        if let Err(err) = writer.write_all(frame).and_then(|()| writer.flush()) {
+            // A timed-out write may have left a partial frame; forbid any later write on this socket.
+            guard.write_failed = true;
+            let _ = self.stream.shutdown(Shutdown::Both);
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    fn send_frame(&self, frame: &[u8]) -> io::Result<()> {
+        let mut guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.write_locked(&mut guard, frame)
     }
 
     fn send_exited_frame(&self, frame: &[u8]) -> io::Result<()> {
         let mut guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
         guard.exited_written = true;
-        let mut writer = &self.stream;
-        writer.write_all(frame)?;
-        writer.flush()
+        self.write_locked(&mut guard, frame)
     }
 
     fn send_guest_ready_frame(&self, frame: &[u8]) -> io::Result<()> {
-        let guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
         if guard.exited_written {
             return Ok(());
         }
-        let mut writer = &self.stream;
-        writer.write_all(frame)?;
-        writer.flush()
+        self.write_locked(&mut guard, frame)
     }
 
     fn send_frame_then_guest_ready(
@@ -656,26 +728,24 @@ impl ClientConn {
         primary: &[u8],
         guest_ready: Option<&[u8]>,
     ) -> io::Result<()> {
-        let guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let mut writer = &self.stream;
-        writer.write_all(primary)?;
+        let mut guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.write_locked(&mut guard, primary)?;
         if let Some(gr) = guest_ready
             && !guard.exited_written
         {
-            writer.write_all(gr)?;
+            self.write_locked(&mut guard, gr)?;
         }
-        writer.flush()
+        Ok(())
     }
 
     fn send_frame_then_exited(&self, primary: &[u8], exited: Option<&[u8]>) -> io::Result<()> {
         let mut guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let mut writer = &self.stream;
-        writer.write_all(primary)?;
+        self.write_locked(&mut guard, primary)?;
         if let Some(ex) = exited {
             guard.exited_written = true;
-            writer.write_all(ex)?;
+            self.write_locked(&mut guard, ex)?;
         }
-        writer.flush()
+        Ok(())
     }
 
     fn send_error(
@@ -772,9 +842,9 @@ fn reap_finished_threads(shared: &Shared) {
         let mut threads = shared.threads.lock().unwrap_or_else(|e| e.into_inner());
         let mut done = Vec::new();
         let mut i = 0;
-        while i < threads.len() {
-            if threads[i].is_finished() {
-                done.push(threads.swap_remove(i));
+        while i < threads.handles.len() {
+            if threads.handles[i].is_finished() {
+                done.push(threads.handles.swap_remove(i));
             } else {
                 i += 1;
             }
@@ -857,7 +927,7 @@ fn handle_accepted_stream(stream: UnixStream, shared: &Arc<Shared>) {
     {
         Ok(handle) => {
             let mut threads = shared.threads.lock().unwrap_or_else(|e| e.into_inner());
-            threads.push(handle);
+            threads.handles.push(handle);
         }
         Err(_) => {
             let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -1151,6 +1221,17 @@ fn handle_client_message(
                 corr_id,
                 error_codes::UNEXPECTED_MESSAGE,
                 "unexpected server-only control message from client",
+            )
+            .is_ok(),
+        WardenControlMessage::AgentInfo { .. }
+        | WardenControlMessage::Quiesce { .. }
+        | WardenControlMessage::Quiesced
+        | WardenControlMessage::Lifecycle { .. }
+        | WardenControlMessage::LifecycleAck => conn
+            .send_error(
+                corr_id,
+                error_codes::UNEXPECTED_MESSAGE,
+                "unsupported guest agent control message",
             )
             .is_ok(),
     }

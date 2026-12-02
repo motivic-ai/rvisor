@@ -47,7 +47,7 @@ use t9_tls_eval::rustls_candidate::{
     extract_unbuffered_rustls, extracted_secrets_to_state, handshake_rustls_buffered_in_memory,
 };
 use t9_tls_eval::worker_signer::{
-    CertId, PerSandboxRateLimit, RemoteSignError, RemoteSignerClient, SandboxId,
+    CertId, JobId, PerSandboxRateLimit, RemoteSignError, RemoteSignerClient,
     TLS13_SERVER_VERIFY_PREFIX, TlsSignatureScheme, UnixSocketRemoteSignerServer,
     WorkerRemoteSigner,
 };
@@ -107,8 +107,8 @@ fn test_a1_rustls_remote_signer_ed25519_and_p256_all_suites_and_zero_tickets() {
     let ed_bundle = generate_ed25519_cert("ed25519.sandbox.test");
     let p256_bundle = generate_ecdsa_p256_cert("p256.sandbox.test");
 
-    let sb_ed = SandboxId(101);
-    let sb_p256 = SandboxId(102);
+    let sb_ed = JobId(101);
+    let sb_p256 = JobId(102);
     let cert_ed = CertId(1);
     let cert_p256 = CertId(2);
     worker.register_key(sb_ed, cert_ed, ed_bundle.private_key.clone());
@@ -221,10 +221,10 @@ fn test_a1_rustls_remote_signer_ed25519_and_p256_all_suites_and_zero_tickets() {
 fn test_a1_rustls_extraction_edge_cases_buffered_vs_unbuffered_and_key_update_gap() {
     let worker = WorkerRemoteSigner::new(PerSandboxRateLimit::default());
     let cert = generate_ed25519_cert("edge.sandbox.test");
-    worker.register_key(SandboxId(200), CertId(1), cert.private_key.clone());
+    worker.register_key(JobId(200), CertId(1), cert.private_key.clone());
 
     let signer: Arc<dyn RemoteSignerClient> =
-        Arc::new(worker.channel_client(SandboxId(200), CertId(1), TlsSignatureScheme::Ed25519));
+        Arc::new(worker.channel_client(JobId(200), CertId(1), TlsSignatureScheme::Ed25519));
 
     // --- 2a: Buffered ServerConnection with [Finished][AppData1][partial AppData2] ---
     // Empirically proves that buffered ServerConnection silently loses trailing partial
@@ -488,13 +488,13 @@ fn test_live_migration_and_blue_green_upgrade_option_a1_and_a2() {
     });
     let ed_cert = generate_ed25519_cert("migrate-ed.sandbox.test");
     let p256_cert = generate_ecdsa_p256_cert("migrate-p256.sandbox.test");
-    worker.register_key(SandboxId(301), CertId(1), ed_cert.private_key.clone());
-    worker.register_key(SandboxId(302), CertId(2), p256_cert.private_key.clone());
+    worker.register_key(JobId(301), CertId(1), ed_cert.private_key.clone());
+    worker.register_key(JobId(302), CertId(2), p256_cert.private_key.clone());
 
     // 3a: Option A1 live migration via 216-byte full binary row
     {
         let signer: Arc<dyn RemoteSignerClient> =
-            Arc::new(worker.channel_client(SandboxId(301), CertId(1), TlsSignatureScheme::Ed25519));
+            Arc::new(worker.channel_client(JobId(301), CertId(1), TlsSignatureScheme::Ed25519));
         let srv_cfg = build_rustls_server_config(
             RustlsProvider::AwsLcRs,
             vec![ed_cert.cert_der.clone()],
@@ -561,7 +561,7 @@ fn test_live_migration_and_blue_green_upgrade_option_a1_and_a2() {
     // 3b: Option A2 live migration across ALL 3 cipher suites + Ed25519 & P-256 + D11.1 rollback!
     for (sb, cert_id, cert_bundle, sni, scheme, ecdhe) in [
         (
-            SandboxId(301),
+            JobId(301),
             CertId(1),
             &ed_cert,
             "migrate-ed.sandbox.test",
@@ -569,7 +569,7 @@ fn test_live_migration_and_blue_green_upgrade_option_a1_and_a2() {
             EcdheBackend::PureRustDalek,
         ),
         (
-            SandboxId(302),
+            JobId(302),
             CertId(2),
             &p256_cert,
             "migrate-p256.sandbox.test",
@@ -682,7 +682,7 @@ fn test_live_migration_and_blue_green_upgrade_option_a1_and_a2() {
 fn test_key_update_before_and_after_transient_migration_option_a2() {
     let worker = WorkerRemoteSigner::new(PerSandboxRateLimit::default());
     let cert = generate_ed25519_cert("keyupdate.sandbox.test");
-    worker.register_key(SandboxId(400), CertId(1), cert.private_key.clone());
+    worker.register_key(JobId(400), CertId(1), cert.private_key.clone());
 
     for suite in [
         Tls13CipherSuite::Aes128GcmSha256,
@@ -690,7 +690,7 @@ fn test_key_update_before_and_after_transient_migration_option_a2() {
         Tls13CipherSuite::ChaCha20Poly1305Sha256,
     ] {
         let signer: Arc<dyn RemoteSignerClient> =
-            Arc::new(worker.channel_client(SandboxId(400), CertId(1), TlsSignatureScheme::Ed25519));
+            Arc::new(worker.channel_client(JobId(400), CertId(1), TlsSignatureScheme::Ed25519));
         let mut srv_cfg = CustomTls13Config::new(
             vec![cert.cert_der.as_ref().to_vec()],
             signer,
@@ -836,10 +836,10 @@ fn test_key_update_before_and_after_transient_migration_option_a2() {
 fn test_durable_snapshot_strips_zeroes_secrets_and_blocks_dual_resume_reuse() {
     let worker = WorkerRemoteSigner::new(PerSandboxRateLimit::default());
     let cert = generate_ed25519_cert("durable.sandbox.test");
-    worker.register_key(SandboxId(500), CertId(1), cert.private_key.clone());
+    worker.register_key(JobId(500), CertId(1), cert.private_key.clone());
 
     let signer: Arc<dyn RemoteSignerClient> =
-        Arc::new(worker.channel_client(SandboxId(500), CertId(1), TlsSignatureScheme::Ed25519));
+        Arc::new(worker.channel_client(JobId(500), CertId(1), TlsSignatureScheme::Ed25519));
     let srv_cfg = CustomTls13Config::new(
         vec![cert.cert_der.as_ref().to_vec()],
         signer,
@@ -944,10 +944,10 @@ fn test_durable_snapshot_strips_zeroes_secrets_and_blocks_dual_resume_reuse() {
 fn test_mid_handshake_freeze_bound_fast_and_stalled() {
     let worker = WorkerRemoteSigner::new(PerSandboxRateLimit::default());
     let cert = generate_ed25519_cert("freeze.sandbox.test");
-    worker.register_key(SandboxId(600), CertId(1), cert.private_key.clone());
+    worker.register_key(JobId(600), CertId(1), cert.private_key.clone());
 
     let signer: Arc<dyn RemoteSignerClient> =
-        Arc::new(worker.channel_client(SandboxId(600), CertId(1), TlsSignatureScheme::Ed25519));
+        Arc::new(worker.channel_client(JobId(600), CertId(1), TlsSignatureScheme::Ed25519));
     let srv_cfg = CustomTls13Config::new(
         vec![cert.cert_der.as_ref().to_vec()],
         signer,
@@ -1117,8 +1117,8 @@ fn test_worker_remote_signer_isolation_and_per_sandbox_rate_limiting_f4_3() {
 
     let cert_a = generate_ed25519_cert("a.sandbox.test");
     let cert_b = generate_ed25519_cert("b.sandbox.test");
-    let sb_a = SandboxId(701);
-    let sb_b = SandboxId(702);
+    let sb_a = JobId(701);
+    let sb_b = JobId(702);
     worker.register_key(sb_a, CertId(1), cert_a.private_key.clone());
     worker.register_key(sb_b, CertId(2), cert_b.private_key.clone());
 
@@ -1229,10 +1229,10 @@ fn test_per_port_tls_policy_terminate_and_passthrough_with_proxy_v2() {
     let worker = WorkerRemoteSigner::new(PerSandboxRateLimit::default());
     let warden_cert = generate_ed25519_cert("terminate.sandbox.test");
     let guest_cert = generate_ecdsa_p256_cert("passthrough.sandbox.test");
-    worker.register_key(SandboxId(800), CertId(1), warden_cert.private_key.clone());
+    worker.register_key(JobId(800), CertId(1), warden_cert.private_key.clone());
 
     let signer: Arc<dyn RemoteSignerClient> =
-        Arc::new(worker.channel_client(SandboxId(800), CertId(1), TlsSignatureScheme::Ed25519));
+        Arc::new(worker.channel_client(JobId(800), CertId(1), TlsSignatureScheme::Ed25519));
     let tls_cfg = CustomTls13Config::new(
         vec![warden_cert.cert_der.as_ref().to_vec()],
         signer,
@@ -1343,14 +1343,10 @@ fn test_per_port_tls_policy_terminate_and_passthrough_with_proxy_v2() {
             IngressMode::Passthrough { initial_ciphertext } => {
                 // Build a guest-side TLS 1.3 server with guest's own private key (warden never touches it!)
                 let guest_worker = WorkerRemoteSigner::new(PerSandboxRateLimit::default());
-                guest_worker.register_key(
-                    SandboxId(999),
-                    CertId(99),
-                    guest_cert.private_key.clone(),
-                );
+                guest_worker.register_key(JobId(999), CertId(99), guest_cert.private_key.clone());
                 let guest_signer: Arc<dyn RemoteSignerClient> =
                     Arc::new(guest_worker.channel_client(
-                        SandboxId(999),
+                        JobId(999),
                         CertId(99),
                         TlsSignatureScheme::EcdsaSecp256r1Sha256,
                     ));
@@ -1404,7 +1400,7 @@ fn test_openssl_s_client_interop_live_migration_and_key_update() {
     std::fs::write(&cert_path, &cert.cert_pem).expect("write test CA PEM");
 
     let worker = WorkerRemoteSigner::new(PerSandboxRateLimit::default());
-    worker.register_key(SandboxId(900), CertId(1), cert.private_key.clone());
+    worker.register_key(JobId(900), CertId(1), cert.private_key.clone());
 
     // --- 9a: OpenSSL s_client <-> Option A2 (Custom TLS 1.3 + remote P-256 signer + migration + KeyUpdate!) ---
     {
@@ -1412,7 +1408,7 @@ fn test_openssl_s_client_interop_live_migration_and_key_update() {
         let addr = listener.local_addr().unwrap();
 
         let signer: Arc<dyn RemoteSignerClient> = Arc::new(worker.channel_client(
-            SandboxId(900),
+            JobId(900),
             CertId(1),
             TlsSignatureScheme::EcdsaSecp256r1Sha256,
         ));
@@ -1555,7 +1551,7 @@ fn test_openssl_s_client_interop_live_migration_and_key_update() {
         let addr = listener.local_addr().unwrap();
 
         let signer: Arc<dyn RemoteSignerClient> = Arc::new(worker.channel_client(
-            SandboxId(900),
+            JobId(900),
             CertId(1),
             TlsSignatureScheme::EcdsaSecp256r1Sha256,
         ));
@@ -1677,10 +1673,10 @@ fn test_openssl_s_client_interop_live_migration_and_key_update() {
 fn test_a2_pipelined_finished_keyupdate_and_partial_record_preservation() {
     let worker = WorkerRemoteSigner::new(PerSandboxRateLimit::default());
     let cert = generate_ed25519_cert("pipeline.sandbox.test");
-    worker.register_key(SandboxId(1000), CertId(1), cert.private_key.clone());
+    worker.register_key(JobId(1000), CertId(1), cert.private_key.clone());
 
     let signer: Arc<dyn RemoteSignerClient> =
-        Arc::new(worker.channel_client(SandboxId(1000), CertId(1), TlsSignatureScheme::Ed25519));
+        Arc::new(worker.channel_client(JobId(1000), CertId(1), TlsSignatureScheme::Ed25519));
     let srv_cfg = CustomTls13Config::new(
         vec![cert.cert_der.as_ref().to_vec()],
         signer,
@@ -1772,10 +1768,10 @@ fn test_a2_pipelined_finished_keyupdate_and_partial_record_preservation() {
 fn test_a2_hello_retry_request_interop_with_rustls_client() {
     let worker = WorkerRemoteSigner::new(PerSandboxRateLimit::default());
     let cert = generate_ed25519_cert("hrr.sandbox.test");
-    worker.register_key(SandboxId(1001), CertId(1), cert.private_key.clone());
+    worker.register_key(JobId(1001), CertId(1), cert.private_key.clone());
 
     let signer: Arc<dyn RemoteSignerClient> =
-        Arc::new(worker.channel_client(SandboxId(1001), CertId(1), TlsSignatureScheme::Ed25519));
+        Arc::new(worker.channel_client(JobId(1001), CertId(1), TlsSignatureScheme::Ed25519));
     let srv_cfg = CustomTls13Config::new(
         vec![cert.cert_der.as_ref().to_vec()],
         signer,

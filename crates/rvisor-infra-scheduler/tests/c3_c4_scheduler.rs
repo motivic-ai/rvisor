@@ -68,6 +68,9 @@ fn make_request(seq: u64, tier: JobTier, cpu: u32, mem: u32, shape_class: u32) -
         job_id: JobId::ZERO,
         batch_start_deadline_unix_ms: 0,
         expected_incarnation: 0,
+        environment_id: 0,
+        mesh_ids: [0; 4],
+        attribution_id: [0; 16],
     }
 }
 
@@ -143,12 +146,15 @@ fn join_mock_worker(
             max_protocol_version: rvisor_protocol::PROTOCOL_VERSION,
             identity: identity.into(),
             listen_addr: "127.0.0.1:0".into(),
+            tunnel_addr: String::new(),
             probe: HostProbe {
                 arch: HostArch::X86_64,
                 cpu_feature_fingerprint: [0x11; 32],
                 total_memory_mib: total_mem,
                 total_cpu_millis: total_cpu,
                 has_kvm: true,
+                vivid: false,
+                vivid_partial_restore: false,
                 reclaimable,
                 reclaim_notice_ms: if reclaimable { 60_000 } else { 0 },
                 gpu_count: 0,

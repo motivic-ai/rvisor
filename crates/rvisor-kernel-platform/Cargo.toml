@@ -84,9 +84,17 @@ name = "guest_ram_copy"
 harness = false
 
 [[bench]]
+name = "guest_ram_gate"
+harness = false
+
+[[bench]]
 name = "vcpu_reuse"
 harness = false
 
 [[bench]]
 name = "ram_missing"
+harness = false
+
+[[bench]]
+name = "mm_range_piece"
 harness = false

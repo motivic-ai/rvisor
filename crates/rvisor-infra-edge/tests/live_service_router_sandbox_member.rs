@@ -237,9 +237,9 @@ fn port_member_accepted_and_address_derived_from_default_and_custom_prefix() {
             700,
             10,
             r#"
-                {"job_id": "1:888", "port": 8080, "state": "ready"},
-                {"job_id": "2:1", "port": 1, "state": "ready"},
-                {"job_id": "3:65535", "port": 65535, "state": "ready"}
+                {"job_id": "job-000g0000000000vr", "port": 8080, "state": "ready"},
+                {"job_id": "job-0010000000000001", "port": 1, "state": "ready"},
+                {"job_id": "job-001g000000001zzz", "port": 65535, "state": "ready"}
             "#,
         );
         MockHttpResponse::json(200, "OK", body)
@@ -323,12 +323,12 @@ fn endpoint_member_unchanged_and_mixed_pool_accepted() {
         let host = req.query_param("host").expect("host query param");
         let replicas = match host.as_str() {
             "endpoint-only.apps.rvisor.test" => {
-                r#"{"job_id": "1:10", "endpoint": "127.0.0.1:18080", "state": "ready"}"#
+                r#"{"job_id": "job-000g00000000000a", "endpoint": "127.0.0.1:18080", "state": "ready"}"#
             }
             "mixed.apps.rvisor.test" => {
                 r#"
-                    {"job_id": "1:10", "endpoint": "127.0.0.1:18080", "state": "ready"},
-                    {"job_id": "2:42", "port": 9090, "state": "ready"}
+                    {"job_id": "job-000g00000000000a", "endpoint": "127.0.0.1:18080", "state": "ready"},
+                    {"job_id": "job-001000000000001a", "port": 9090, "state": "ready"}
                 "#
             }
             _ => return MockHttpResponse::json(404, "Not Found", r#"{"error":"not_found"}"#),
@@ -383,63 +383,63 @@ fn invalid_replica_members_rejected_and_not_cached_as_routable() {
     let cases: &[(&str, &str)] = &[
         (
             "both.apps.rvisor.test",
-            r#"{"job_id": "1:10", "endpoint": "127.0.0.1:8080", "port": 8080, "state": "ready"}"#,
+            r#"{"job_id": "job-000g00000000000a", "endpoint": "127.0.0.1:8080", "port": 8080, "state": "ready"}"#,
         ),
         (
             "neither.apps.rvisor.test",
-            r#"{"job_id": "1:10", "state": "ready"}"#,
+            r#"{"job_id": "job-000g00000000000a", "state": "ready"}"#,
         ),
         (
             "port-zero.apps.rvisor.test",
-            r#"{"job_id": "1:10", "port": 0, "state": "ready"}"#,
+            r#"{"job_id": "job-000g00000000000a", "port": 0, "state": "ready"}"#,
         ),
         (
             "port-overflow.apps.rvisor.test",
-            r#"{"job_id": "1:10", "port": 65536, "state": "ready"}"#,
+            r#"{"job_id": "job-000g00000000000a", "port": 65536, "state": "ready"}"#,
         ),
         (
             "port-u64-overflow.apps.rvisor.test",
-            r#"{"job_id": "1:10", "port": 18446744073709551616, "state": "ready"}"#,
+            r#"{"job_id": "job-000g00000000000a", "port": 18446744073709551616, "state": "ready"}"#,
         ),
         (
             "port-string.apps.rvisor.test",
-            r#"{"job_id": "1:10", "port": "8080", "state": "ready"}"#,
+            r#"{"job_id": "job-000g00000000000a", "port": "8080", "state": "ready"}"#,
         ),
         (
             "port-negative.apps.rvisor.test",
-            r#"{"job_id": "1:10", "port": -1, "state": "ready"}"#,
+            r#"{"job_id": "job-000g00000000000a", "port": -1, "state": "ready"}"#,
         ),
         (
             "port-neg-zero.apps.rvisor.test",
-            r#"{"job_id": "1:10", "port": -0, "state": "ready"}"#,
+            r#"{"job_id": "job-000g00000000000a", "port": -0, "state": "ready"}"#,
         ),
         (
             "port-float.apps.rvisor.test",
-            r#"{"job_id": "1:10", "port": 80.5, "state": "ready"}"#,
+            r#"{"job_id": "job-000g00000000000a", "port": 80.5, "state": "ready"}"#,
         ),
         (
             "port-float-integral.apps.rvisor.test",
-            r#"{"job_id": "1:10", "port": 80.0, "state": "ready"}"#,
+            r#"{"job_id": "job-000g00000000000a", "port": 80.0, "state": "ready"}"#,
         ),
         (
             "port-sci-integral.apps.rvisor.test",
-            r#"{"job_id": "1:10", "port": 8e1, "state": "ready"}"#,
+            r#"{"job_id": "job-000g00000000000a", "port": 8e1, "state": "ready"}"#,
         ),
         (
             "port-bool.apps.rvisor.test",
-            r#"{"job_id": "1:10", "port": true, "state": "ready"}"#,
+            r#"{"job_id": "job-000g00000000000a", "port": true, "state": "ready"}"#,
         ),
         (
             "endpoint-non-string.apps.rvisor.test",
-            r#"{"job_id": "1:10", "endpoint": 12345, "state": "ready"}"#,
+            r#"{"job_id": "job-000g00000000000a", "endpoint": 12345, "state": "ready"}"#,
         ),
         (
             "both-null.apps.rvisor.test",
-            r#"{"job_id": "1:10", "endpoint": null, "port": null, "state": "ready"}"#,
+            r#"{"job_id": "job-000g00000000000a", "endpoint": null, "port": null, "state": "ready"}"#,
         ),
         (
             "one-valid-one-bad.apps.rvisor.test",
-            r#"{"job_id": "1:10", "port": 8080, "state": "ready"}, {"job_id": "1:11", "port": 0, "state": "ready"}"#,
+            r#"{"job_id": "job-000g00000000000a", "port": 8080, "state": "ready"}, {"job_id": "job-000g00000000000b", "port": 0, "state": "ready"}"#,
         ),
     ];
 
@@ -506,11 +506,11 @@ fn explicit_null_absent_member_fields_accepted() {
         let (service_id, replicas) = match host.as_str() {
             "null-endpoint-port.apps.rvisor.test" => (
                 "svc-null-endpoint",
-                r#"{"job_id": "1:77", "endpoint": null, "port": 8080, "state": "ready"}"#,
+                r#"{"job_id": "job-000g00000000002d", "endpoint": null, "port": 8080, "state": "ready"}"#,
             ),
             "endpoint-null-port.apps.rvisor.test" => (
                 "svc-null-port",
-                r#"{"job_id": "1:78", "endpoint": "127.0.0.1:18080", "port": null, "state": "ready"}"#,
+                r#"{"job_id": "job-000g00000000002e", "endpoint": "127.0.0.1:18080", "port": null, "state": "ready"}"#,
             ),
             _ => return MockHttpResponse::json(404, "Not Found", r#"{"error":"not_found"}"#),
         };
@@ -1181,7 +1181,7 @@ mod linux_e2e {
                 let lookup_calls = Arc::new(AtomicUsize::new(0));
                 let serve_member_bg = Arc::clone(&serve_member);
                 let lookup_calls_bg = Arc::clone(&lookup_calls);
-                let job_id_str = format!("{}:{}", job_id.shard, job_id.sequence);
+                let job_id_str = job_id.to_string();
 
                 let mock_api = MockApiServer::start(Arc::new(move |req| {
                     if req.method != "GET" || !req.path_and_query.starts_with("/v1/ingress/lookup")

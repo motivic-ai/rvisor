@@ -1,5 +1,6 @@
 //! Versioned binary encoding and decoding for Vivid machine state.
 
+use crate::agent_channel::AgentChannelConfig;
 use crate::block::MIN_QUEUE_SIZE;
 use crate::error::Error;
 use crate::mem::GuestAddress;
@@ -9,25 +10,29 @@ use crate::serial::Serial8250State;
 
 const SNAPSHOT_VERSION: u32 = 1;
 
-const MAX_SNAPSHOT_TRANSPORTS: usize = 2;
+const MAX_SNAPSHOT_TRANSPORTS: usize = 32;
 const MAX_SNAPSHOT_QUEUES: usize = 2;
 const QUEUE_ENCODED_BYTES: usize = 34;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct RootDiskSnapshotConfig {
+pub(crate) struct DiskSnapshotConfig {
     pub sectors: u64,
     pub read_only: bool,
     pub queue_size: u16,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct MachineSnapshotConfig {
     pub ram_bytes: u64,
     pub vcpus: u8,
     pub console_output_capacity: usize,
     pub console_input_capacity: usize,
     pub console_input_queue_size: u16,
-    pub root_disk: Option<RootDiskSnapshotConfig>,
+    pub root_disk: Option<DiskSnapshotConfig>,
+    pub agent_channel: Option<AgentChannelConfig>,
+    pub extra_disks: Vec<DiskSnapshotConfig>,
+    /// Bytes of each mapped device's memory.
+    pub mapped: Vec<u64>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -52,6 +57,12 @@ fn push_section(out: &mut Vec<u8>, data: &[u8]) -> Result<(), Error> {
     Ok(())
 }
 
+fn push_disk(out: &mut Vec<u8>, disk: DiskSnapshotConfig) {
+    out.extend_from_slice(&disk.sectors.to_le_bytes());
+    out.push(u8::from(disk.read_only));
+    out.extend_from_slice(&disk.queue_size.to_le_bytes());
+}
+
 fn encode_config_section(cfg: &MachineSnapshotConfig) -> Result<Vec<u8>, Error> {
     let mut out = Vec::with_capacity(39);
     out.extend_from_slice(&cfg.ram_bytes.to_le_bytes());
@@ -67,9 +78,33 @@ fn encode_config_section(cfg: &MachineSnapshotConfig) -> Result<Vec<u8>, Error> 
         None => out.push(0),
         Some(disk) => {
             out.push(1);
-            out.extend_from_slice(&disk.sectors.to_le_bytes());
-            out.push(u8::from(disk.read_only));
-            out.extend_from_slice(&disk.queue_size.to_le_bytes());
+            push_disk(&mut out, disk);
+        }
+    }
+    // Each trailing part is omitted when nothing follows it, so a machine without it keeps the
+    // bytes it had before the part existed.
+    match cfg.agent_channel {
+        Some(ac) => {
+            out.push(1);
+            out.extend_from_slice(&ac.input_queue_size.to_le_bytes());
+        }
+        None if !cfg.extra_disks.is_empty() || !cfg.mapped.is_empty() => out.push(0),
+        None => {}
+    }
+    if !cfg.extra_disks.is_empty() || !cfg.mapped.is_empty() {
+        let count = u8::try_from(cfg.extra_disks.len())
+            .map_err(|_| Error::SnapshotMalformed("extra disk count overflow"))?;
+        out.push(count);
+        for &disk in &cfg.extra_disks {
+            push_disk(&mut out, disk);
+        }
+    }
+    if !cfg.mapped.is_empty() {
+        let count = u8::try_from(cfg.mapped.len())
+            .map_err(|_| Error::SnapshotMalformed("mapped device count overflow"))?;
+        out.push(count);
+        for len in &cfg.mapped {
+            out.extend_from_slice(&len.to_le_bytes());
         }
     }
     Ok(out)
@@ -207,12 +242,34 @@ impl<'a> Reader<'a> {
         self.read_exact(len)
     }
 
+    fn has_remaining(&self) -> bool {
+        self.pos < self.buf.len()
+    }
+
     fn finish(self, msg: &'static str) -> Result<(), Error> {
         if self.pos != self.buf.len() {
             return Err(Error::SnapshotMalformed(msg));
         }
         Ok(())
     }
+}
+
+fn read_disk(
+    r: &mut Reader<'_>,
+    bad_read_only: &'static str,
+    bad_queue_size: &'static str,
+) -> Result<DiskSnapshotConfig, Error> {
+    let sectors = r.read_u64()?;
+    let read_only = r.read_bool(bad_read_only)?;
+    let queue_size = r.read_u16()?;
+    if queue_size < MIN_QUEUE_SIZE || !queue_size.is_power_of_two() || queue_size > MAX_QUEUE_SIZE {
+        return Err(Error::SnapshotMalformed(bad_queue_size));
+    }
+    Ok(DiskSnapshotConfig {
+        sectors,
+        read_only,
+        queue_size,
+    })
 }
 
 fn decode_config_section(bytes: &[u8], max_vcpus: u8) -> Result<MachineSnapshotConfig, Error> {
@@ -241,23 +298,71 @@ fn decode_config_section(bytes: &[u8], max_vcpus: u8) -> Result<MachineSnapshotC
     }
     let has_root_disk = r.read_bool("invalid has_root_disk flag")?;
     let root_disk = if has_root_disk {
-        let sectors = r.read_u64()?;
-        let read_only = r.read_bool("invalid root_disk read_only flag")?;
-        let queue_size = r.read_u16()?;
-        if queue_size < MIN_QUEUE_SIZE
-            || !queue_size.is_power_of_two()
-            || queue_size > MAX_QUEUE_SIZE
-        {
-            return Err(Error::SnapshotMalformed("invalid root_disk queue_size"));
-        }
-        Some(RootDiskSnapshotConfig {
-            sectors,
-            read_only,
-            queue_size,
-        })
+        Some(read_disk(
+            &mut r,
+            "invalid root_disk read_only flag",
+            "invalid root_disk queue_size",
+        )?)
     } else {
         None
     };
+    let has_agent_channel = if r.has_remaining() {
+        let enabled = r.read_bool("invalid has_agent_channel flag")?;
+        if !enabled && !r.has_remaining() {
+            return Err(Error::SnapshotMalformed(
+                "non-canonical disabled agent_channel flag",
+            ));
+        }
+        enabled
+    } else {
+        false
+    };
+    let agent_channel = if has_agent_channel {
+        let input_queue_size = r.read_u16()?;
+        if input_queue_size < 2
+            || !input_queue_size.is_power_of_two()
+            || input_queue_size > crate::console::QUEUE_MAX_SIZE
+        {
+            return Err(Error::SnapshotMalformed(
+                "invalid agent channel input queue size",
+            ));
+        }
+        Some(AgentChannelConfig { input_queue_size })
+    } else {
+        None
+    };
+    let mut extra_disks = Vec::new();
+    if r.has_remaining() {
+        let count = r.read_u8()?;
+        if count == 0 && !r.has_remaining() {
+            return Err(Error::SnapshotMalformed(
+                "non-canonical empty extra disk list",
+            ));
+        }
+        for _ in 0..count {
+            extra_disks.push(read_disk(
+                &mut r,
+                "invalid extra disk read_only flag",
+                "invalid extra disk queue_size",
+            )?);
+        }
+    }
+    let mut mapped = Vec::new();
+    if r.has_remaining() {
+        let count = r.read_u8()?;
+        if count == 0 {
+            return Err(Error::SnapshotMalformed(
+                "non-canonical empty mapped device list",
+            ));
+        }
+        for _ in 0..count {
+            let len = r.read_u64()?;
+            if len == 0 || !len.is_multiple_of(crate::pmem::PMEM_ALIGN) {
+                return Err(Error::SnapshotMalformed("invalid mapped device length"));
+            }
+            mapped.push(len);
+        }
+    }
     r.finish("trailing bytes in machine config section")?;
     Ok(MachineSnapshotConfig {
         ram_bytes,
@@ -266,6 +371,9 @@ fn decode_config_section(bytes: &[u8], max_vcpus: u8) -> Result<MachineSnapshotC
         console_input_capacity,
         console_input_queue_size,
         root_disk,
+        agent_channel,
+        extra_disks,
+        mapped,
     })
 }
 
@@ -388,7 +496,11 @@ pub(crate) fn decode_snapshot<'a>(
     r.finish("trailing bytes after snapshot sections")?;
 
     let config = decode_config_section(cfg_sec, max_vcpus)?;
-    let expected_transports = if config.root_disk.is_some() { 2 } else { 1 };
+    let expected_transports = 1
+        + usize::from(config.root_disk.is_some())
+        + usize::from(config.agent_channel.is_some())
+        + config.extra_disks.len()
+        + config.mapped.len();
     let devices = decode_devices_section(dev_sec, expected_transports)?;
 
     Ok(DecodedSnapshot {
@@ -425,29 +537,79 @@ pub(crate) fn check_config_match(
         });
     }
     match (stored.root_disk, target.root_disk) {
-        (None, None) => Ok(()),
+        (None, None) => {}
         (Some(_), None) | (None, Some(_)) => {
-            Err(Error::SnapshotConfigMismatch { field: "root_disk" })
+            return Err(Error::SnapshotConfigMismatch { field: "root_disk" });
+        }
+        (Some(s), Some(t)) => check_disk_match(
+            s,
+            t,
+            [
+                "root_disk.sectors",
+                "root_disk.read_only",
+                "root_disk.queue_size",
+            ],
+        )?,
+    }
+    match (stored.agent_channel, target.agent_channel) {
+        (None, None) => {}
+        (Some(_), None) | (None, Some(_)) => {
+            return Err(Error::SnapshotConfigMismatch {
+                field: "agent_channel",
+            });
         }
         (Some(s), Some(t)) => {
-            if s.sectors != t.sectors {
+            if s.input_queue_size != t.input_queue_size {
                 return Err(Error::SnapshotConfigMismatch {
-                    field: "root_disk.sectors",
+                    field: "agent_channel.input_queue_size",
                 });
             }
-            if s.read_only != t.read_only {
-                return Err(Error::SnapshotConfigMismatch {
-                    field: "root_disk.read_only",
-                });
-            }
-            if s.queue_size != t.queue_size {
-                return Err(Error::SnapshotConfigMismatch {
-                    field: "root_disk.queue_size",
-                });
-            }
-            Ok(())
         }
     }
+    if stored.extra_disks.len() != target.extra_disks.len() {
+        return Err(Error::SnapshotConfigMismatch {
+            field: "extra.disks",
+        });
+    }
+    for (&s, &t) in stored.extra_disks.iter().zip(&target.extra_disks) {
+        check_disk_match(
+            s,
+            t,
+            [
+                "extra.disks.sectors",
+                "extra.disks.read_only",
+                "extra.disks.queue_size",
+            ],
+        )?;
+    }
+    if stored.mapped.len() != target.mapped.len() {
+        return Err(Error::SnapshotConfigMismatch {
+            field: "extra.mapped",
+        });
+    }
+    if stored.mapped != target.mapped {
+        return Err(Error::SnapshotConfigMismatch {
+            field: "extra.mapped.len",
+        });
+    }
+    Ok(())
+}
+
+fn check_disk_match(
+    stored: DiskSnapshotConfig,
+    target: DiskSnapshotConfig,
+    [sectors, read_only, queue_size]: [&'static str; 3],
+) -> Result<(), Error> {
+    if stored.sectors != target.sectors {
+        return Err(Error::SnapshotConfigMismatch { field: sectors });
+    }
+    if stored.read_only != target.read_only {
+        return Err(Error::SnapshotConfigMismatch { field: read_only });
+    }
+    if stored.queue_size != target.queue_size {
+        return Err(Error::SnapshotConfigMismatch { field: queue_size });
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -460,6 +622,7 @@ mod tests {
         INTERRUPT_VRING, STATUS_ACKNOWLEDGE, STATUS_DRIVER, STATUS_DRIVER_OK, STATUS_FEATURES_OK,
         VIRTIO_F_VERSION_1,
     };
+    use crate::pmem::PMEM_ALIGN;
 
     #[cfg(target_arch = "x86_64")]
     type HostArch = rvisor_kernel_platform::kvm::x86_64::X86_64;
@@ -478,11 +641,14 @@ mod tests {
             console_output_capacity: 4096,
             console_input_capacity: 2048,
             console_input_queue_size: 16,
-            root_disk: Some(RootDiskSnapshotConfig {
+            root_disk: Some(DiskSnapshotConfig {
                 sectors: 128,
                 read_only: true,
                 queue_size: 64,
             }),
+            agent_channel: None,
+            extra_disks: Vec::new(),
+            mapped: Vec::new(),
         };
         let platform_cfg = b"RVXC0001\x02\x00\x00\x00".to_vec();
         let isa = vec![0xaa, 0xbb, 0xcc, 0xdd];
@@ -580,7 +746,7 @@ mod tests {
         assert_eq!(decoded.isa_state, isa.as_slice());
         assert_eq!(decoded.devices, devices);
 
-        let mut cfg_no_disk = cfg;
+        let mut cfg_no_disk = cfg.clone();
         cfg_no_disk.root_disk = None;
         let mut dev_no_disk = devices;
         dev_no_disk.transports.truncate(1);
@@ -748,21 +914,21 @@ mod tests {
         let (base, _, _, _) = sample_with_disk();
         assert_eq!(check_config_match(&base, &base), Ok(()));
 
-        let mut c = base;
+        let mut c = base.clone();
         c.ram_bytes += 2 * 1024 * 1024;
         assert_eq!(
             check_config_match(&base, &c),
             Err(Error::SnapshotConfigMismatch { field: "ram_bytes" })
         );
 
-        let mut c = base;
+        let mut c = base.clone();
         c.vcpus = 1;
         assert_eq!(
             check_config_match(&base, &c),
             Err(Error::SnapshotConfigMismatch { field: "vcpus" })
         );
 
-        let mut c = base;
+        let mut c = base.clone();
         c.console_output_capacity += 1;
         assert_eq!(
             check_config_match(&base, &c),
@@ -771,7 +937,7 @@ mod tests {
             })
         );
 
-        let mut c = base;
+        let mut c = base.clone();
         c.console_input_capacity += 1;
         assert_eq!(
             check_config_match(&base, &c),
@@ -780,7 +946,7 @@ mod tests {
             })
         );
 
-        let mut c = base;
+        let mut c = base.clone();
         c.console_input_queue_size *= 2;
         assert_eq!(
             check_config_match(&base, &c),
@@ -789,7 +955,7 @@ mod tests {
             })
         );
 
-        let mut c = base;
+        let mut c = base.clone();
         c.root_disk = None;
         assert_eq!(
             check_config_match(&base, &c),
@@ -800,7 +966,7 @@ mod tests {
             Err(Error::SnapshotConfigMismatch { field: "root_disk" })
         );
 
-        let mut c = base;
+        let mut c = base.clone();
         c.root_disk.as_mut().expect("disk").sectors += 1;
         assert_eq!(
             check_config_match(&base, &c),
@@ -809,7 +975,7 @@ mod tests {
             })
         );
 
-        let mut c = base;
+        let mut c = base.clone();
         c.root_disk.as_mut().expect("disk").read_only = false;
         assert_eq!(
             check_config_match(&base, &c),
@@ -818,7 +984,7 @@ mod tests {
             })
         );
 
-        let mut c = base;
+        let mut c = base.clone();
         c.root_disk.as_mut().expect("disk").queue_size = 32;
         assert_eq!(
             check_config_match(&base, &c),
@@ -832,7 +998,7 @@ mod tests {
     fn snapshot_decoder_rejects_invalid_console_input_queue_size() {
         let (base_cfg, platform_cfg, isa, devices) = sample_with_disk();
         for bad in [0u16, 1, 3, 512, 257, u16::MAX] {
-            let mut cfg = base_cfg;
+            let mut cfg = base_cfg.clone();
             cfg.console_input_queue_size = bad;
             let blob = encode_snapshot(
                 HostArch::SNAPSHOT_MAGIC,
@@ -849,7 +1015,7 @@ mod tests {
             );
         }
         for good in [2u16, 4, 16, 256] {
-            let mut cfg = base_cfg;
+            let mut cfg = base_cfg.clone();
             cfg.console_input_queue_size = good;
             let blob = encode_snapshot(
                 HostArch::SNAPSHOT_MAGIC,
@@ -862,6 +1028,531 @@ mod tests {
             let decoded = decode_snapshot(HostArch::SNAPSHOT_MAGIC, HostArch::MAX_VCPUS, &blob)
                 .expect("valid console_input_queue_size");
             assert_eq!(decoded.config.console_input_queue_size, good);
+        }
+    }
+
+    #[test]
+    fn snapshot_codec_round_trips_with_agent_channel_and_checks_config() {
+        let (mut cfg, platform_cfg, isa, mut devices) = sample_with_disk();
+        let agent_transport = devices.transports[0].clone();
+        cfg.agent_channel = Some(AgentChannelConfig {
+            input_queue_size: 32,
+        });
+        devices.transports.push(agent_transport);
+
+        let blob = encode_snapshot(
+            HostArch::SNAPSHOT_MAGIC,
+            &cfg,
+            &platform_cfg,
+            &isa,
+            &devices,
+        )
+        .expect("encode with agent");
+        let decoded = decode_snapshot(HostArch::SNAPSHOT_MAGIC, HostArch::MAX_VCPUS, &blob)
+            .expect("decode with agent");
+        assert_eq!(decoded.config, cfg);
+        assert_eq!(decoded.devices, devices);
+
+        let mut no_agent = cfg.clone();
+        no_agent.agent_channel = None;
+        assert_eq!(
+            check_config_match(&cfg, &no_agent),
+            Err(Error::SnapshotConfigMismatch {
+                field: "agent_channel"
+            })
+        );
+        assert_eq!(
+            check_config_match(&no_agent, &cfg),
+            Err(Error::SnapshotConfigMismatch {
+                field: "agent_channel"
+            })
+        );
+
+        let mut other_q = cfg.clone();
+        other_q.agent_channel = Some(AgentChannelConfig {
+            input_queue_size: 16,
+        });
+        assert_eq!(
+            check_config_match(&cfg, &other_q),
+            Err(Error::SnapshotConfigMismatch {
+                field: "agent_channel.input_queue_size"
+            })
+        );
+
+        // Without root disk, agent channel is the second transport.
+        let mut no_disk_cfg = cfg.clone();
+        no_disk_cfg.root_disk = None;
+        let mut no_disk_devs = devices.clone();
+        no_disk_devs.transports.remove(1);
+        let blob2 = encode_snapshot(
+            HostArch::SNAPSHOT_MAGIC,
+            &no_disk_cfg,
+            &platform_cfg,
+            &isa,
+            &no_disk_devs,
+        )
+        .expect("encode no disk with agent");
+        let decoded2 = decode_snapshot(HostArch::SNAPSHOT_MAGIC, HostArch::MAX_VCPUS, &blob2)
+            .expect("decode no disk with agent");
+        assert_eq!(decoded2.config, no_disk_cfg);
+        assert_eq!(decoded2.devices, no_disk_devs);
+
+        for bad in [0u16, 1, 3, 257, u16::MAX] {
+            let mut bad_cfg = cfg.clone();
+            bad_cfg.agent_channel = Some(AgentChannelConfig {
+                input_queue_size: bad,
+            });
+            let bad_blob = encode_snapshot(
+                HostArch::SNAPSHOT_MAGIC,
+                &bad_cfg,
+                &platform_cfg,
+                &isa,
+                &devices,
+            )
+            .expect("encode");
+            assert_eq!(
+                decode_snapshot(HostArch::SNAPSHOT_MAGIC, HostArch::MAX_VCPUS, &bad_blob),
+                Err(Error::SnapshotMalformed(
+                    "invalid agent channel input queue size"
+                ))
+            );
+        }
+    }
+
+    fn sample_extra_disks(
+        agent: bool,
+    ) -> (MachineSnapshotConfig, Vec<u8>, Vec<u8>, DeviceSnapshotState) {
+        let (mut cfg, platform_cfg, isa, mut devices) = sample_with_disk();
+        let block = devices.transports[1].clone();
+        if agent {
+            cfg.agent_channel = Some(AgentChannelConfig {
+                input_queue_size: 64,
+            });
+            devices.transports.push(devices.transports[0].clone());
+        }
+        cfg.extra_disks = vec![
+            DiskSnapshotConfig {
+                sectors: 2048,
+                read_only: true,
+                queue_size: 64,
+            },
+            DiskSnapshotConfig {
+                sectors: 4096,
+                read_only: false,
+                queue_size: 128,
+            },
+        ];
+        devices.transports.push(block.clone());
+        devices.transports.push(block);
+        (cfg, platform_cfg, isa, devices)
+    }
+
+    fn config_section(blob: &[u8]) -> &[u8] {
+        let len = u32::from_le_bytes(blob[12..16].try_into().unwrap()) as usize;
+        &blob[16..16 + len]
+    }
+
+    fn with_config_section(blob: &[u8], section: &[u8]) -> Vec<u8> {
+        let old_len = config_section(blob).len();
+        let mut out = blob[..12].to_vec();
+        out.extend_from_slice(&u32::try_from(section.len()).unwrap().to_le_bytes());
+        out.extend_from_slice(section);
+        out.extend_from_slice(&blob[16 + old_len..]);
+        out
+    }
+
+    #[test]
+    fn snapshot_codec_round_trips_extra_disks_with_and_without_agent_channel() {
+        for agent in [false, true] {
+            let (cfg, platform_cfg, isa, devices) = sample_extra_disks(agent);
+            let blob = encode_snapshot(
+                HostArch::SNAPSHOT_MAGIC,
+                &cfg,
+                &platform_cfg,
+                &isa,
+                &devices,
+            )
+            .expect("encode");
+            let decoded = decode_snapshot(HostArch::SNAPSHOT_MAGIC, HostArch::MAX_VCPUS, &blob)
+                .expect("decode");
+            assert_eq!(decoded.config, cfg, "agent={agent}");
+            assert_eq!(decoded.devices, devices, "agent={agent}");
+
+            // One transport per configured device: a state with one fewer is refused.
+            let mut short = devices.clone();
+            short.transports.pop();
+            let short_blob =
+                encode_snapshot(HostArch::SNAPSHOT_MAGIC, &cfg, &platform_cfg, &isa, &short)
+                    .expect("encode short");
+            assert_eq!(
+                decode_snapshot(HostArch::SNAPSHOT_MAGIC, HostArch::MAX_VCPUS, &short_blob),
+                Err(Error::SnapshotMalformed("virtio transport count mismatch"))
+            );
+        }
+    }
+
+    #[test]
+    fn snapshot_without_extra_disks_keeps_its_bytes_and_one_encoding() {
+        let (cfg, platform_cfg, isa, devices) = sample_with_disk();
+        let blob = encode_snapshot(
+            HostArch::SNAPSHOT_MAGIC,
+            &cfg,
+            &platform_cfg,
+            &isa,
+            &devices,
+        )
+        .expect("encode");
+        // ram, vcpus, two console capacities, console queue, root flag, root disk.
+        assert_eq!(config_section(&blob).len(), 8 + 1 + 8 + 8 + 2 + 1 + 11);
+
+        // The same machine spelled with an explicit "no agent channel" or "no extra disks"
+        // is refused, so one machine has one encoding.
+        let mut explicit_no_agent = config_section(&blob).to_vec();
+        explicit_no_agent.push(0);
+        assert_eq!(
+            decode_snapshot(
+                HostArch::SNAPSHOT_MAGIC,
+                HostArch::MAX_VCPUS,
+                &with_config_section(&blob, &explicit_no_agent)
+            ),
+            Err(Error::SnapshotMalformed(
+                "non-canonical disabled agent_channel flag"
+            ))
+        );
+        let mut explicit_no_disks = explicit_no_agent.clone();
+        explicit_no_disks.push(0);
+        assert_eq!(
+            decode_snapshot(
+                HostArch::SNAPSHOT_MAGIC,
+                HostArch::MAX_VCPUS,
+                &with_config_section(&blob, &explicit_no_disks)
+            ),
+            Err(Error::SnapshotMalformed(
+                "non-canonical empty extra disk list"
+            ))
+        );
+    }
+
+    #[test]
+    fn snapshot_decoder_rejects_bad_extra_disk_fields_and_truncated_lists() {
+        let (cfg, platform_cfg, isa, devices) = sample_extra_disks(false);
+        let blob = encode_snapshot(
+            HostArch::SNAPSHOT_MAGIC,
+            &cfg,
+            &platform_cfg,
+            &isa,
+            &devices,
+        )
+        .expect("encode");
+        let section = config_section(&blob).to_vec();
+        // Trailer: agent flag (0), count (2), then two 11-byte disks.
+        let trailer = section.len() - (1 + 1 + 2 * 11);
+        assert_eq!(section[trailer..trailer + 2], [0, 2]);
+
+        for cut in trailer + 2..section.len() {
+            assert_eq!(
+                decode_snapshot(
+                    HostArch::SNAPSHOT_MAGIC,
+                    HostArch::MAX_VCPUS,
+                    &with_config_section(&blob, &section[..cut])
+                ),
+                Err(Error::SnapshotTruncated),
+                "cut={cut}"
+            );
+        }
+
+        let mut bad_flag = section.clone();
+        bad_flag[trailer + 2 + 8] = 2;
+        assert_eq!(
+            decode_snapshot(
+                HostArch::SNAPSHOT_MAGIC,
+                HostArch::MAX_VCPUS,
+                &with_config_section(&blob, &bad_flag)
+            ),
+            Err(Error::SnapshotMalformed(
+                "invalid extra disk read_only flag"
+            ))
+        );
+
+        for bad in [0u16, 1, 3, u16::MAX] {
+            let mut bad_queue = section.clone();
+            bad_queue[trailer + 2 + 9..trailer + 2 + 11].copy_from_slice(&bad.to_le_bytes());
+            assert_eq!(
+                decode_snapshot(
+                    HostArch::SNAPSHOT_MAGIC,
+                    HostArch::MAX_VCPUS,
+                    &with_config_section(&blob, &bad_queue)
+                ),
+                Err(Error::SnapshotMalformed("invalid extra disk queue_size")),
+                "queue_size={bad}"
+            );
+        }
+
+        // A count above what the transports carry is a mismatch, not an allocation.
+        let mut many = section.clone();
+        many[trailer + 1] = 255;
+        many.extend(
+            std::iter::repeat_n(section[trailer + 2..trailer + 13].to_vec(), 253).flatten(),
+        );
+        assert_eq!(
+            decode_snapshot(
+                HostArch::SNAPSHOT_MAGIC,
+                HostArch::MAX_VCPUS,
+                &with_config_section(&blob, &many)
+            ),
+            Err(Error::SnapshotMalformed("virtio transport count mismatch"))
+        );
+    }
+
+    #[test]
+    fn config_match_names_the_extra_disk_field_that_differs() {
+        let (cfg, ..) = sample_extra_disks(true);
+        assert_eq!(check_config_match(&cfg, &cfg), Ok(()));
+
+        let mut fewer = cfg.clone();
+        fewer.extra_disks.pop();
+        for (stored, target) in [(&cfg, &fewer), (&fewer, &cfg)] {
+            assert_eq!(
+                check_config_match(stored, target),
+                Err(Error::SnapshotConfigMismatch {
+                    field: "extra.disks"
+                })
+            );
+        }
+
+        let mut swapped = cfg.clone();
+        swapped.extra_disks.swap(0, 1);
+        assert_eq!(
+            check_config_match(&cfg, &swapped),
+            Err(Error::SnapshotConfigMismatch {
+                field: "extra.disks.sectors"
+            })
+        );
+
+        let mut writable = cfg.clone();
+        writable.extra_disks[0].read_only = false;
+        assert_eq!(
+            check_config_match(&cfg, &writable),
+            Err(Error::SnapshotConfigMismatch {
+                field: "extra.disks.read_only"
+            })
+        );
+
+        let mut other_queue = cfg.clone();
+        other_queue.extra_disks[1].queue_size = 64;
+        assert_eq!(
+            check_config_match(&cfg, &other_queue),
+            Err(Error::SnapshotConfigMismatch {
+                field: "extra.disks.queue_size"
+            })
+        );
+    }
+
+    fn sample_mapped(
+        agent: bool,
+        disks: bool,
+    ) -> (MachineSnapshotConfig, Vec<u8>, Vec<u8>, DeviceSnapshotState) {
+        let (mut cfg, platform_cfg, isa, mut devices) = if disks {
+            sample_extra_disks(agent)
+        } else {
+            let mut sample = sample_with_disk();
+            if agent {
+                sample.0.agent_channel = Some(AgentChannelConfig {
+                    input_queue_size: 64,
+                });
+                let console = sample.3.transports[0].clone();
+                sample.3.transports.push(console);
+            }
+            sample
+        };
+        cfg.mapped = vec![PMEM_ALIGN, 3 * PMEM_ALIGN];
+        let block = devices.transports[1].clone();
+        devices.transports.push(block.clone());
+        devices.transports.push(block);
+        (cfg, platform_cfg, isa, devices)
+    }
+
+    #[test]
+    fn snapshot_codec_round_trips_mapped_devices_with_and_without_disks_and_agent_channel() {
+        for (agent, disks) in [(false, false), (false, true), (true, false), (true, true)] {
+            let (cfg, platform_cfg, isa, devices) = sample_mapped(agent, disks);
+            let blob = encode_snapshot(
+                HostArch::SNAPSHOT_MAGIC,
+                &cfg,
+                &platform_cfg,
+                &isa,
+                &devices,
+            )
+            .expect("encode");
+            let decoded = decode_snapshot(HostArch::SNAPSHOT_MAGIC, HostArch::MAX_VCPUS, &blob)
+                .expect("decode");
+            assert_eq!(decoded.config, cfg, "agent={agent} disks={disks}");
+            assert_eq!(decoded.devices, devices, "agent={agent} disks={disks}");
+
+            // The list is a count and one length each, after the disk list.
+            let section = config_section(&blob);
+            let mut list = vec![2u8];
+            list.extend_from_slice(&PMEM_ALIGN.to_le_bytes());
+            list.extend_from_slice(&(3 * PMEM_ALIGN).to_le_bytes());
+            assert_eq!(section[section.len() - list.len()..], list);
+            if !disks {
+                let before = section.len() - list.len();
+                assert_eq!(section[before - 1], 0, "an empty disk list is spelled out");
+                if !agent {
+                    assert_eq!(section[before - 2], 0, "and so is no agent channel");
+                }
+            }
+
+            // One transport per configured device: a state with one fewer is refused.
+            let mut short = devices.clone();
+            short.transports.pop();
+            let short_blob =
+                encode_snapshot(HostArch::SNAPSHOT_MAGIC, &cfg, &platform_cfg, &isa, &short)
+                    .expect("encode short");
+            assert_eq!(
+                decode_snapshot(HostArch::SNAPSHOT_MAGIC, HostArch::MAX_VCPUS, &short_blob),
+                Err(Error::SnapshotMalformed("virtio transport count mismatch")),
+                "agent={agent} disks={disks}"
+            );
+        }
+    }
+
+    #[test]
+    fn snapshot_decoder_rejects_bad_mapped_lengths_and_truncated_lists() {
+        for disks in [false, true] {
+            let (cfg, platform_cfg, isa, devices) = sample_mapped(false, disks);
+            let blob = encode_snapshot(
+                HostArch::SNAPSHOT_MAGIC,
+                &cfg,
+                &platform_cfg,
+                &isa,
+                &devices,
+            )
+            .expect("encode");
+            let section = config_section(&blob).to_vec();
+            // The mapped list: count (2), then two lengths.
+            let list = section.len() - (1 + 2 * 8);
+            assert_eq!(section[list], 2);
+
+            for cut in list + 1..section.len() {
+                assert_eq!(
+                    decode_snapshot(
+                        HostArch::SNAPSHOT_MAGIC,
+                        HostArch::MAX_VCPUS,
+                        &with_config_section(&blob, &section[..cut])
+                    ),
+                    Err(Error::SnapshotTruncated),
+                    "disks={disks} cut={cut}"
+                );
+            }
+
+            // Without the list, what is left is the same machine with no mapped device. With
+            // disks that is a state with too many transports; without, an empty disk list that
+            // nothing follows, which has a shorter spelling.
+            assert_eq!(
+                decode_snapshot(
+                    HostArch::SNAPSHOT_MAGIC,
+                    HostArch::MAX_VCPUS,
+                    &with_config_section(&blob, &section[..list])
+                ),
+                Err(Error::SnapshotMalformed(if disks {
+                    "virtio transport count mismatch"
+                } else {
+                    "non-canonical empty extra disk list"
+                })),
+                "disks={disks}"
+            );
+            let mut empty_list = section[..list].to_vec();
+            empty_list.push(0);
+            assert_eq!(
+                decode_snapshot(
+                    HostArch::SNAPSHOT_MAGIC,
+                    HostArch::MAX_VCPUS,
+                    &with_config_section(&blob, &empty_list)
+                ),
+                Err(Error::SnapshotMalformed(
+                    "non-canonical empty mapped device list"
+                )),
+                "disks={disks}"
+            );
+
+            for bad in [0, 4096, PMEM_ALIGN - 1, PMEM_ALIGN + 4096, u64::MAX] {
+                for which in 0..2 {
+                    let mut bad_len = section.clone();
+                    bad_len[list + 1 + which * 8..][..8].copy_from_slice(&bad.to_le_bytes());
+                    assert_eq!(
+                        decode_snapshot(
+                            HostArch::SNAPSHOT_MAGIC,
+                            HostArch::MAX_VCPUS,
+                            &with_config_section(&blob, &bad_len)
+                        ),
+                        Err(Error::SnapshotMalformed("invalid mapped device length")),
+                        "disks={disks} length={bad} which={which}"
+                    );
+                }
+            }
+
+            // A count above what the transports carry is a mismatch, not an allocation.
+            let mut many = section.clone();
+            many[list] = 255;
+            many.extend(std::iter::repeat_n(PMEM_ALIGN.to_le_bytes(), 253).flatten());
+            assert_eq!(
+                decode_snapshot(
+                    HostArch::SNAPSHOT_MAGIC,
+                    HostArch::MAX_VCPUS,
+                    &with_config_section(&blob, &many)
+                ),
+                Err(Error::SnapshotMalformed("virtio transport count mismatch")),
+                "disks={disks}"
+            );
+
+            let mut trailing = section.clone();
+            trailing.push(0);
+            assert_eq!(
+                decode_snapshot(
+                    HostArch::SNAPSHOT_MAGIC,
+                    HostArch::MAX_VCPUS,
+                    &with_config_section(&blob, &trailing)
+                ),
+                Err(Error::SnapshotMalformed(
+                    "trailing bytes in machine config section"
+                )),
+                "disks={disks}"
+            );
+        }
+    }
+
+    #[test]
+    fn config_match_names_the_mapped_field_that_differs() {
+        let (cfg, ..) = sample_mapped(true, true);
+        assert_eq!(check_config_match(&cfg, &cfg), Ok(()));
+
+        let mut fewer = cfg.clone();
+        fewer.mapped.pop();
+        let mut none = cfg.clone();
+        none.mapped.clear();
+        for other in [&fewer, &none] {
+            for (stored, target) in [(&cfg, other), (other, &cfg)] {
+                assert_eq!(
+                    check_config_match(stored, target),
+                    Err(Error::SnapshotConfigMismatch {
+                        field: "extra.mapped"
+                    })
+                );
+            }
+        }
+
+        let mut swapped = cfg.clone();
+        swapped.mapped.swap(0, 1);
+        let mut longer = cfg.clone();
+        longer.mapped[1] += PMEM_ALIGN;
+        for other in [&swapped, &longer] {
+            assert_eq!(
+                check_config_match(&cfg, other),
+                Err(Error::SnapshotConfigMismatch {
+                    field: "extra.mapped.len"
+                })
+            );
         }
     }
 }

@@ -135,16 +135,18 @@ fn handle_conn(mut stream: TcpStream, recorded: &Arc<Mutex<Vec<RecordedReq>>>) {
     let digest_missing = "dd".repeat(32);
 
     let (status, ctype, resp_body) = match (method.as_str(), path.as_str()) {
-        ("GET", "/v1/sandboxes/0:1") => (
+        ("GET", "/v1/sandboxes/job-0000000000000001") => (
             "200 OK",
             "application/json",
-            format!(r#"{{"job_id":"0:1","state":"stopped","last_snapshot":"{digest_a}"}}"#),
+            format!(
+                r#"{{"job_id":"job-0000000000000001","state":"stopped","last_snapshot":"{digest_a}"}}"#
+            ),
         ),
         ("POST", "/v1/sandboxes") => (
             "201 Created",
             "application/json",
             format!(
-                r#"{{"job_id":"0:1","state":"running","attempt":2,"last_snapshot":"{digest_a}"}}"#
+                r#"{{"job_id":"job-0000000000000001","state":"running","attempt":2,"last_snapshot":"{digest_a}"}}"#
             ),
         ),
         ("DELETE", p) if p == format!("/v1/snapshots/{digest_a}") => (
@@ -190,7 +192,7 @@ fn cli_get_and_resume_surface_last_snapshot_and_default_resume() {
 
     // Human `rvisor get` prints `last_snapshot: <hex64>`.
     let out_human = Command::new(rvisor_bin())
-        .args(["--url", &url, "get", "0:1"])
+        .args(["--url", &url, "get", "job-0000000000000001"])
         .output()
         .expect("run get human");
     assert!(
@@ -206,7 +208,7 @@ fn cli_get_and_resume_surface_last_snapshot_and_default_resume() {
 
     // JSON `rvisor get --json` includes `"last_snapshot"`.
     let out_json = Command::new(rvisor_bin())
-        .args(["--url", &url, "get", "0:1", "--json"])
+        .args(["--url", &url, "get", "job-0000000000000001", "--json"])
         .output()
         .expect("run get --json");
     assert!(out_json.status.success());
@@ -221,7 +223,7 @@ fn cli_get_and_resume_surface_last_snapshot_and_default_resume() {
 
     // `rvisor resume 0:1` omits `manifest_digest` so the API defaults to `last_snapshot`.
     let out_resume = Command::new(rvisor_bin())
-        .args(["--url", &url, "resume", "0:1", "--json"])
+        .args(["--url", &url, "resume", "job-0000000000000001", "--json"])
         .output()
         .expect("run resume");
     assert!(
@@ -241,7 +243,7 @@ fn cli_get_and_resume_surface_last_snapshot_and_default_resume() {
     );
     assert_eq!(
         resume_obj.get("job_id").and_then(JsonValue::as_str),
-        Some("0:1")
+        Some("job-0000000000000001")
     );
     assert!(
         resume_obj.get("manifest_digest").is_none(),

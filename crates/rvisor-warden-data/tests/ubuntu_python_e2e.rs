@@ -68,7 +68,7 @@ for i, entry in enumerate(entries):
     assert entry.seq == i, f"entry seq mismatch: {entry.seq} != {i}"
     assert entry.value == want_ring[i], f"entry payload mismatch: {entry.value!r}"
 
-# 2. Queue: put 3 messages, get + ack, verify QueueStatsV2.
+# 2. Queue: put 3 messages, get + ack, verify QueueStats.
 queue = Queue("py-queue", namespace=NS, codec="bytes")
 want_q = [f"q-{i}".encode("utf-8") for i in range(3)]
 for payload in want_q:
@@ -515,7 +515,7 @@ fn ubuntu_python_sdk_namespace_isolation_and_worker_relay() {
                     .arg(&relay_sock)
                     .args([
                         "--job-id",
-                        "0:1",
+                        "job-0000000000000001",
                         "--data-namespace",
                         "tenant-relay",
                         "--run",
@@ -718,7 +718,7 @@ fn ubuntu_python_sdk_worker_relay_hybrid_all_primitives() {
             .arg(&relay_sock)
             .args([
                 "--job-id",
-                "0:2",
+                "job-0000000000000002",
                 "--data-namespace",
                 "tenant-hybrid",
                 "--run",

@@ -18,7 +18,6 @@ use rvisor_kernel_table::held_lock_count;
 use rvisor_protocol::JobId;
 
 use crate::context::{require_root, validate_single_token};
-use crate::meta::format_job_id;
 
 /// Transaction file kind (`/run/rvisor/snapshot` vs `/run/rvisor/fork`).
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
@@ -160,7 +159,7 @@ impl TxResponse {
             let _ = writeln!(out, "manifest_digest {digest}");
         }
         if let Some(job_id) = self.job_id {
-            let _ = writeln!(out, "job_id {}", format_job_id(job_id));
+            let _ = writeln!(out, "job_id {}", job_id);
         }
         for (k, v) in &self.extra {
             if matches!(

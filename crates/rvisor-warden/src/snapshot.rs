@@ -175,6 +175,7 @@ impl<P: Platform + 'static> LiveSnapshotState<P> {
             options.guest_cpu = self.guest_cpu;
         }
         options.allow_multitask_capture = true;
+        options.world_stays_stopped_through_commit = end.is_some();
         let mut lineage_guard = self.lineage.lock().unwrap_or_else(|e| e.into_inner());
 
         // Phase 1 (STW): exclude host exec, upgrade Weak<MmManager>, pause guest,
@@ -483,7 +484,7 @@ impl<P: Platform + 'static> LiveSnapshotState<P> {
                         &fs_contexts,
                         &fd_table_refs,
                         &live_tgids,
-                        capture_parts.contains(rvisor_warden_snapshot::SnapshotParts::GPU),
+                        false,
                     )?
                 {
                     if let Some(root_blob) = image_root {

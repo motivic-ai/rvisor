@@ -9,6 +9,7 @@ pub use boot::{BootConfig, BootEntry, MAX_VCPUS, virtio_mmio_cmdline, write_boot
 pub use layout::ram_regions;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub use machine::{
-    ConsoleConfig, ConsoleOutput, DEFAULT_OUTPUT_CAPACITY, ExitCounters, FatalExit, MachineConfig,
-    MachineExit, PreparedMachine, X86_64Machine,
+    AgentChannelConfig, ConsoleConfig, ConsoleOutput, DEFAULT_OUTPUT_CAPACITY, ExitCounters,
+    ExtraDevices, FatalExit, LazyMapped, MachineConfig, MachineExit, Mapped, MappedMemory,
+    MappedPrepare, MappedResolver, MappedSink, PreparedMachine, X86_64Machine,
 };

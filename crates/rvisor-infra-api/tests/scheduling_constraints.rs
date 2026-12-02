@@ -47,16 +47,12 @@ fn post_json(addr: SocketAddr, body: &str) -> (u16, String) {
 
 fn job_id_of(body: &str) -> JobId {
     let start = body.find(r#""job_id":""#).expect("job_id in body") + 10;
-    let (shard, seq) = body[start..]
+    body[start..]
         .split_once('"')
         .expect("closing quote")
         .0
-        .split_once(':')
-        .expect("shard:seq");
-    JobId::new(
-        shard.parse().expect("shard"),
-        seq.parse().expect("sequence"),
-    )
+        .parse::<JobId>()
+        .expect("job id text")
 }
 
 #[test]
@@ -178,9 +174,12 @@ fn rustvm_runtime_returns_501_and_unknown_runtime_returns_400() {
     let api = start_server(&log);
     let addr = api.local_addr();
 
-    let (status, body) = post_json(addr, r#"{"runtime":"rustvm"}"#);
-    assert_eq!(status, 501, "body={body}");
-    assert!(body.contains("unsupported_runtime"), "body={body}");
+    for runtime in ["rustvm", "vivid"] {
+        let (status, body) = post_json(addr, &format!(r#"{{"runtime":"{runtime}"}}"#));
+        assert_eq!(status, 501, "body={body}");
+        assert!(body.contains("unsupported_runtime"), "body={body}");
+        assert!(body.contains(runtime), "body={body}");
+    }
 
     let (status, body) = post_json(addr, r#"{"runtime":"unknown-rt"}"#);
     assert_eq!(status, 400, "body={body}");

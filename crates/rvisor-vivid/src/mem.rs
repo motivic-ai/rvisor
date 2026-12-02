@@ -45,8 +45,18 @@ struct Region {
 ///
 /// Every access must lie wholly inside a single region; accesses spanning two regions (even
 /// adjacent ones) or falling outside all regions return an error.
+///
+/// Device regions are memory a device gives the guest. An access finds them like RAM, so a
+/// virtqueue buffer may lie in one; the RAM image (save, restore, populate) leaves them out.
 pub struct GuestMemory {
     regions: Vec<Region>,
+    device_regions: Vec<Region>,
+}
+
+fn region_at(regions: &[Region], addr: u64) -> Option<&Region> {
+    let idx = regions.partition_point(|r| r.base <= addr);
+    let region = regions.get(idx.checked_sub(1)?)?;
+    (addr < region.end).then_some(region)
 }
 
 impl GuestMemory {
@@ -79,7 +89,45 @@ impl GuestMemory {
                 return Err(Error::OverlappingRegions);
             }
         }
-        Ok(Self { regions: sorted })
+        Ok(Self {
+            regions: sorted,
+            device_regions: Vec::new(),
+        })
+    }
+
+    /// Adds a device region at `base`. Refuses one that is empty, overflows `u64`, or overlaps
+    /// RAM or another device region.
+    pub fn add_device_region(
+        &mut self,
+        base: GuestAddress,
+        ram: Arc<GuestRam>,
+    ) -> Result<(), Error> {
+        let len = ram.len();
+        if len == 0 {
+            return Err(Error::ZeroLengthRegion);
+        }
+        let end = base.0.checked_add(len).ok_or(Error::RegionOverflow)?;
+        let overlaps = |r: &Region| base.0 < r.end && r.base < end;
+        if self
+            .regions
+            .iter()
+            .chain(&self.device_regions)
+            .any(overlaps)
+        {
+            return Err(Error::OverlappingRegions);
+        }
+        self.device_regions.push(Region {
+            base: base.0,
+            end,
+            ram,
+        });
+        self.device_regions.sort_by_key(|r| r.base);
+        Ok(())
+    }
+
+    /// The memory of the `index`th device region, in ascending address order.
+    pub(crate) fn device_region(&self, index: usize) -> Option<&GuestRam> {
+        self.device_regions.get(index).map(|r| &*r.ram)
     }
 
     /// Returns the number of configured guest RAM regions.
@@ -88,17 +136,22 @@ impl GuestMemory {
         self.regions.len()
     }
 
+    pub(crate) fn region_rams(&self) -> Vec<(GuestAddress, Arc<GuestRam>)> {
+        self.regions
+            .iter()
+            .map(|r| (GuestAddress(r.base), Arc::clone(&r.ram)))
+            .collect()
+    }
+
     fn find_region(&self, addr: GuestAddress, len: u64) -> Result<(&Region, u64), Error> {
         let end = addr
             .0
             .checked_add(len)
             .ok_or(Error::AddressOverflow { addr: addr.0, len })?;
-        let idx = self.regions.partition_point(|r| r.base <= addr.0);
-        let region = idx
-            .checked_sub(1)
-            .and_then(|i| self.regions.get(i))
+        let region = region_at(&self.regions, addr.0)
+            .or_else(|| region_at(&self.device_regions, addr.0))
             .ok_or(Error::OutOfRange { addr: addr.0, len })?;
-        if addr.0 >= region.end || end > region.end {
+        if end > region.end {
             return Err(Error::OutOfRange { addr: addr.0, len });
         }
         let offset = addr
@@ -347,6 +400,82 @@ mod tests {
         let ram = GuestRam::map(&registry, region.id).expect("GuestRam::map");
         host.release_region(region.id).expect("release_region");
         Arc::new(ram)
+    }
+
+    #[test]
+    fn device_region_is_reachable_and_left_out_of_the_ram_image() {
+        const DEVICE_BASE: u64 = 0x1_0000_0000;
+        let len = REGION_SIZE as u64;
+        let mut mem = GuestMemory::new([(GuestAddress(0), alloc_ram(REGION_SIZE))]).expect("ram");
+
+        for (base, bytes) in [(len - 1, REGION_SIZE), (0, 2 * REGION_SIZE)] {
+            assert_eq!(
+                mem.add_device_region(GuestAddress(base), alloc_ram(bytes)),
+                Err(Error::OverlappingRegions)
+            );
+        }
+        assert_eq!(
+            mem.add_device_region(GuestAddress(u64::MAX - 1), alloc_ram(REGION_SIZE)),
+            Err(Error::RegionOverflow)
+        );
+        mem.add_device_region(GuestAddress(DEVICE_BASE), alloc_ram(REGION_SIZE))
+            .expect("device region");
+        assert_eq!(
+            mem.add_device_region(GuestAddress(DEVICE_BASE + len - 1), alloc_ram(REGION_SIZE)),
+            Err(Error::OverlappingRegions)
+        );
+        mem.add_device_region(GuestAddress(DEVICE_BASE + len), alloc_ram(REGION_SIZE))
+            .expect("adjacent device region");
+        assert_eq!(mem.region_count(), 1);
+
+        mem.write(GuestAddress(8), b"ram").expect("write ram");
+        mem.write(GuestAddress(DEVICE_BASE + 8), b"device")
+            .expect("write device");
+        mem.store_u32(GuestAddress(DEVICE_BASE + len), 7, Ordering::Release)
+            .expect("store");
+        let mut got = [0u8; 6];
+        mem.read(GuestAddress(DEVICE_BASE + 8), &mut got)
+            .expect("read device");
+        assert_eq!(&got, b"device");
+        assert_eq!(
+            mem.load_u32(GuestAddress(DEVICE_BASE + len), Ordering::Acquire),
+            Ok(7)
+        );
+        assert_eq!(
+            mem.check_range(GuestAddress(DEVICE_BASE + len - 2), 4),
+            Err(Error::OutOfRange {
+                addr: DEVICE_BASE + len - 2,
+                len: 4,
+            })
+        );
+        assert_eq!(
+            mem.check_range(GuestAddress(len), 1),
+            Err(Error::OutOfRange { addr: len, len: 1 })
+        );
+
+        let mut image = Vec::new();
+        mem.copy_all_to(&mut image).expect("copy");
+        assert_eq!(image.len(), REGION_SIZE);
+        assert_eq!(&image[8..11], b"ram");
+
+        let mut input = vec![0x5au8; REGION_SIZE];
+        input.push(0xff);
+        let mut reader = input.as_slice();
+        mem.fill_all_from(&mut reader, false).expect("fill");
+        assert_eq!(reader.len(), 1);
+        mem.read(GuestAddress(DEVICE_BASE + 8), &mut got)
+            .expect("read device");
+        assert_eq!(&got, b"device");
+
+        let page = rvisor_kernel_platform::dirty_page_bytes();
+        assert_eq!(
+            mem.populate_image_range(len, page, page),
+            Err(Error::RamPieceOutOfBounds {
+                image_offset: len,
+                len: page,
+                ram_bytes: len,
+            })
+        );
     }
 
     #[test]

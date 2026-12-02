@@ -861,7 +861,7 @@ fn live_cross_process_service_router_tls13_scale_from_zero_and_multi_cert_sni() 
                     "scale_from_zero": true,
                     "drain_timeout_ms": 5000,
                     "replicas": [
-                        {{ "job_id": "0:42", "endpoint": "{replica_addr}", "state": "ready" }}
+                        {{ "job_id": "job-000000000000001a", "endpoint": "{replica_addr}", "state": "ready" }}
                     ]
                 }}
             }}"#
@@ -892,7 +892,7 @@ fn live_cross_process_service_router_tls13_scale_from_zero_and_multi_cert_sni() 
                     "scale_from_zero": true,
                     "drain_timeout_ms": 5000,
                     "replicas": [
-                        {{ "job_id": "0:42", "endpoint": "{replica_addr}", "state": "ready" }}
+                        {{ "job_id": "job-000000000000001a", "endpoint": "{replica_addr}", "state": "ready" }}
                     ]
                 }}
             }}"#
@@ -1178,7 +1178,7 @@ fn live_cross_process_service_router_periodic_load_report_against_real_api() {
                     "scale_from_zero": true,
                     "drain_timeout_ms": 5000,
                     "replicas": [
-                        {{ "job_id": "0:99", "endpoint": "{replica_addr}", "state": "ready" }}
+                        {{ "job_id": "job-0000000000000033", "endpoint": "{replica_addr}", "state": "ready" }}
                     ]
                 }}
             }}"#

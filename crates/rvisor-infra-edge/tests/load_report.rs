@@ -392,7 +392,7 @@ fn warm_service_in_flight_reports_at_period_and_stops_when_idle() {
                     1,
                     1,
                     None,
-                    Some(("1:1", backend_addr)),
+                    Some(("job-000g000000000001", backend_addr)),
                 ),
             ),
             ("POST", "/v1/internal/ingress/wakeup") => {
@@ -534,7 +534,7 @@ fn cold_service_held_reports_then_in_flight_then_stops() {
                 let ver = hub_bg.version();
                 let rep = ready_bg
                     .load(Ordering::Acquire)
-                    .then_some(("1:2", backend_addr));
+                    .then_some(("job-000g000000000002", backend_addr));
                 MockHttpResponse::json(
                     200,
                     "OK",
@@ -747,7 +747,7 @@ fn hold_outlasts_short_demand_ttl_with_periodic_reports() {
                 let ver = hub_bg.version();
                 let rep = ready_bg
                     .load(Ordering::Acquire)
-                    .then_some(("1:3", backend_addr));
+                    .then_some(("job-000g000000000003", backend_addr));
                 MockHttpResponse::json(
                     200,
                     "OK",
@@ -928,7 +928,7 @@ fn two_services_only_busy_service_is_reported() {
                     4,
                     1,
                     None,
-                    Some(("1:4", backend_addr)),
+                    Some(("job-000g000000000004", backend_addr)),
                 ),
             ),
             ("POST", "/v1/internal/ingress/wakeup") => {
@@ -1058,13 +1058,13 @@ fn api_failures_do_not_affect_requests_rate_limit_logs_and_resume_on_recovery() 
                             5,
                             ver,
                             None,
-                            Some(("1:50", warm_addr)),
+                            Some(("job-000g00000000001j", warm_addr)),
                         ),
                     )
                 } else if host == "cold-fail.apps.rvisor.test" {
                     let rep = cold_ready_bg
                         .load(Ordering::Acquire)
-                        .then_some(("1:51", cold_addr));
+                        .then_some(("job-000g00000000001k", cold_addr));
                     MockHttpResponse::json(
                         200,
                         "OK",
@@ -1368,7 +1368,7 @@ fn slow_api_round_robins_without_starvation_or_delaying_requests() {
                     6,
                     1,
                     None,
-                    Some(("1:60", fast_addr)),
+                    Some(("job-000g00000000001w", fast_addr)),
                 ),
             ),
             ("POST", "/v1/internal/ingress/wakeup") => {

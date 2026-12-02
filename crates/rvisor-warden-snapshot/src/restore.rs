@@ -417,6 +417,9 @@ pub struct SnapshotExtentBacking {
     /// untouched pages from the underlying `FileContent` object.
     fallback: Option<(u64, u64)>,
     fetch_unit_pages: u32,
+    /// Read whole fetch units at fixed offsets from the start of the blob, instead of
+    /// from the faulting page forward.
+    blob_aligned: bool,
     warm_cache: Option<Arc<WarmPageCache>>,
     recorder: Option<Arc<BlobProfileRecorder>>,
     stats: BackingStatsAtomic,
@@ -441,10 +444,17 @@ impl SnapshotExtentBacking {
             max_file_pages: u64::MAX,
             fallback: None,
             fetch_unit_pages: fetch_unit_pages.max(1),
+            blob_aligned: false,
             warm_cache,
             recorder,
             stats: BackingStatsAtomic::default(),
         }
+    }
+
+    /// See [`RestoreOptions::blob_aligned_fetch`].
+    pub fn with_blob_aligned_units(mut self, blob_aligned: bool) -> Self {
+        self.blob_aligned = blob_aligned;
+        self
     }
 
     /// Cap multi-page batching strictly to `[0, max_file_pages)`.
@@ -491,6 +501,7 @@ impl SnapshotExtentBacking {
         logical_page: u64,
         file_page: u64,
         max_batch: u32,
+        blob_aligned: bool,
         pool: &ExtentPool,
     ) -> Result<PageInLookup, MmError> {
         // Fast path: check BlobProfile warm preload cache (0 BlobStore reads!).
@@ -551,12 +562,29 @@ impl SnapshotExtentBacking {
         };
 
         let entry_end = entry.end_page().ok_or(MmError::BackingIo)?;
-        let avail_pages = (entry_end - logical_page).min(u64::from(max_batch)) as u32;
-        let sub_end = logical_page
-            .checked_add(u64::from(avail_pages))
-            .ok_or(MmError::BackingIo)?;
+        let forward_end = entry_end.min(
+            logical_page
+                .checked_add(u64::from(max_batch))
+                .ok_or(MmError::BackingIo)?,
+        );
+        // A unit that starts at a multiple of the fetch unit from byte zero of the blob is
+        // the same bytes whichever of its pages faults first, so no read overlaps another.
+        let (sub_start, sub_end) = match entry.backing {
+            ExtentBacking::Blob { blob_offset, .. } if blob_aligned => {
+                let unit = u64::from(self.fetch_unit_pages);
+                let in_entry = logical_page - entry.page_start;
+                let into_unit = (u64::from(blob_offset) / PAGE_SIZE as u64 + in_entry) % unit;
+                let back = into_unit.min(in_entry).min(file_page);
+                let unit_end = logical_page
+                    .checked_add(unit - into_unit)
+                    .ok_or(MmError::BackingIo)?;
+                (logical_page - back, forward_end.min(unit_end))
+            }
+            _ => (logical_page, forward_end),
+        };
+        let avail_pages = (sub_end - sub_start) as u32;
         let sub = entry
-            .slice_pages(logical_page, sub_end)
+            .slice_pages(sub_start, sub_end)
             .map_err(|_| MmError::BackingIo)?;
 
         match sub.backing {
@@ -567,7 +595,8 @@ impl SnapshotExtentBacking {
                 len,
             } => {
                 if let Some(ref rec) = self.recorder {
-                    rec.record(object_id, logical_page, avail_pages);
+                    rec.record(object_id, logical_page, 1);
+                    rec.record(object_id, sub_start, avail_pages);
                 }
                 let raw = self
                     .store
@@ -587,7 +616,7 @@ impl SnapshotExtentBacking {
                     return Err(MmError::BackingIo);
                 }
                 Ok(PageInLookup::Found(PageInExtent {
-                    file_page_start: file_page,
+                    file_page_start: file_page - (logical_page - sub_start),
                     slice,
                     cow_on_write: true,
                 }))
@@ -611,7 +640,14 @@ impl FileBacking for SnapshotExtentBacking {
             .checked_add(file_page)
             .ok_or(MmError::BackingIo)?;
 
-        match self.page_in_for_object(self.object_id, logical_page, file_page, max_batch, pool)? {
+        match self.page_in_for_object(
+            self.object_id,
+            logical_page,
+            file_page,
+            max_batch,
+            self.blob_aligned,
+            pool,
+        )? {
             PageInLookup::Found(ext) => return Ok(Some(ext)),
             PageInLookup::ExplicitZero => {
                 // Explicit folded zero override in the private address space MUST NOT
@@ -628,7 +664,7 @@ impl FileBacking for SnapshotExtentBacking {
         if let Some((fb_oid, fb_base)) = self.fallback {
             let fb_page = fb_base.checked_add(file_page).ok_or(MmError::BackingIo)?;
             if let PageInLookup::Found(ext) =
-                self.page_in_for_object(fb_oid, fb_page, file_page, 1, pool)?
+                self.page_in_for_object(fb_oid, fb_page, file_page, 1, false, pool)?
             {
                 return Ok(Some(ext));
             }
@@ -648,6 +684,11 @@ pub struct RestoreOptions {
     /// Fetch unit in 4 KiB pages for lazy [`SnapshotExtentBacking`] (default:
     /// `DEFAULT_FETCH_UNIT / PAGE_SIZE` = 64 pages = 256 KiB).
     pub fetch_unit_pages: u32,
+    /// When `true`, a lazy page-in reads the whole fetch unit that holds the faulting
+    /// page, at a multiple of the unit from byte zero of its blob (clamped to the extent
+    /// and the mapping). When `false`, it reads from the faulting page forward. Default
+    /// `true`: see "Fetch from the fault or from the blob unit" in `BENCHMARKS.md`.
+    pub blob_aligned_fetch: bool,
     /// Optional [`BlobProfile`] used to warm-preload hot ranges on restore.
     pub preload_profile: Option<BlobProfile>,
     /// Maximum byte budget for [`Self::preload_profile`] (default: `usize::MAX`).
@@ -673,6 +714,7 @@ impl RestoreOptions {
             mode: RestoreMode::Resume,
             current_build,
             fetch_unit_pages: (DEFAULT_FETCH_UNIT / PAGE_SIZE) as u32,
+            blob_aligned_fetch: true,
             preload_profile: None,
             preload_budget_bytes: usize::MAX,
             preload_max_gap_bytes: DEFAULT_PRELOAD_MAX_GAP_BYTES,
@@ -1060,7 +1102,8 @@ impl SnapshotEngine {
                             Some(Arc::clone(&cache)),
                             profile_recorder.clone(),
                         )
-                        .with_max_file_pages(max_file_pages),
+                        .with_max_file_pages(max_file_pages)
+                        .with_blob_aligned_units(options.blob_aligned_fetch),
                     );
                     let fc_handle = mm.create_file_content_with_backing(
                         thread,
@@ -1201,7 +1244,8 @@ impl SnapshotEngine {
                             Some(Arc::clone(&cache)),
                             profile_recorder.clone(),
                         )
-                        .with_max_file_pages(max_vma_pages);
+                        .with_max_file_pages(max_vma_pages)
+                        .with_blob_aligned_units(options.blob_aligned_fetch);
                         let file_link = vma
                             .file_object_id
                             .filter(|fid| fc_by_oid.contains_key(fid))
@@ -1567,11 +1611,13 @@ fn restore_shared_anon_extent(
     for entry in tree.lookup_range(oid, 0, total_pages)? {
         let records = lineage.clean_pages.entry(oid).or_default();
         for p in 0..entry.page_count {
+            let logical_page = entry.page_start + u64::from(p);
+            let ext_page = slice.start_page + (logical_page as u32);
             records.insert(
-                entry.page_start + u64::from(p),
+                logical_page,
                 crate::capture::CleanPageRecord {
-                    extent_id: None,
-                    extent_page: 0,
+                    extent_id: Some(slice.extent),
+                    extent_page: ext_page,
                     backing: entry.backing.subslice_pages(p, 1)?,
                 },
             );
@@ -1628,6 +1674,9 @@ fn restore_shared_anon_extent(
         }
     }
 
+    // Safe without synchronization: `slice` is freshly allocated and not yet
+    // mapped into any address space, and no guest or snapshot drain runs during restore.
+    pool.clear_slice_dirty(slice)?;
     Ok(slice)
 }
 

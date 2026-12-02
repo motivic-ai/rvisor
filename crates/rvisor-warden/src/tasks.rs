@@ -192,10 +192,20 @@ fn worker_loop<P: Platform + 'static>(
                 Ok(vcpu) => {
                     t.vcpu = Some(vcpu);
                     let kernel = Arc::clone(&t.kernel);
-                    let ok = run_guest_task(&kernel, work.task, vcpu, &mut t.thread).is_ok();
-                    if ok { t.vcpu.take() } else { None }
+                    match run_guest_task(&kernel, work.task, vcpu, &mut t.thread) {
+                        Ok(_) => t.vcpu.take(),
+                        Err(err) => {
+                            if kernel.fatal_error().is_none() {
+                                eprintln!(
+                                    "rvisor-warden: guest run loop error after init exited: {err}"
+                                );
+                            }
+                            None
+                        }
+                    }
                 }
-                Err(_) => {
+                Err(err) => {
+                    eprintln!("rvisor-warden: no vCPU for a new guest task, killing it: {err}");
                     t.kernel.discard_task(work.task, &t.thread);
                     None
                 }
