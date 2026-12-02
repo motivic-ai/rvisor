@@ -143,12 +143,12 @@ fn run_full_edge_switch_e2e_suite(intra_region_key: Option<[u8; 32]>) {
     let remote_ip = Ipv4Addr::new(203, 0, 113, 50);
     let router_ip = Ipv4Addr::new(203, 0, 113, 1);
 
-    let sandbox_id = JobId::new(1, 1001);
+    let job_id = JobId::new(1, 1001);
     let sibling_id = JobId::new(1, 1002);
     let tenant_id = 7u64;
     let network_id = 42u64;
 
-    // Allocate a real T10 egress port block for `sandbox_id`.
+    // Allocate a real T10 egress port block for `job_id`.
     let allocator = Arc::new(RwLock::new(
         PortBlockAllocator::new(PoolConfig::default()).unwrap(),
     ));
@@ -157,14 +157,12 @@ fn run_full_edge_switch_e2e_suite(intra_region_key: Option<[u8; 32]>) {
         alloc
             .register_address(PoolId::Shared, shared_ip, region_id)
             .unwrap();
-        alloc
-            .allocate_block(PoolId::Shared, sandbox_id, 1_000)
-            .unwrap()
+        alloc.allocate_block(PoolId::Shared, job_id, 1_000).unwrap()
     };
     let egress_sport = grant.first_port() + 5;
 
     let edge_dir = Arc::new(InMemoryDirectory::new(1024, 64));
-    edge_dir.set_dedicated_ip(IpAddr::V4(dedicated_ip), LookupResult::Found(sandbox_id));
+    edge_dir.set_dedicated_ip(IpAddr::V4(dedicated_ip), LookupResult::Found(job_id));
 
     let mut shared_ips = HashSet::new();
     shared_ips.insert(shared_ip);
@@ -224,11 +222,11 @@ fn run_full_edge_switch_e2e_suite(intra_region_key: Option<[u8; 32]>) {
     };
     let egress_policy = EgressPolicy::allow_cidrs([IpCidr::v4(Ipv4Addr::new(203, 0, 113, 0), 24)]);
 
-    // Register `sandbox_id` on worker 1 at epoch 1.
+    // Register `job_id` on worker 1 at epoch 1.
     let (port1, warden1) = InMemoryNicPort::pair(2048);
     let _sb_v6 = sw1
         .register_sandbox(SandboxRegistration {
-            job_id: sandbox_id,
+            job_id,
             tenant_id,
             network_id,
             epoch: PlacementEpoch(1),
@@ -243,9 +241,9 @@ fn run_full_edge_switch_e2e_suite(intra_region_key: Option<[u8; 32]>) {
         .expect("register sandbox on sw1");
 
     edge_dir.set_location(
-        sandbox_id,
+        job_id,
         LookupResult::Found(SandboxLocation {
-            job_id: sandbox_id,
+            job_id,
             worker_id: 1,
             worker_addr: sw1.local_tunnel_addr(),
             epoch: PlacementEpoch(1),
@@ -347,7 +345,7 @@ fn run_full_edge_switch_e2e_suite(intra_region_key: Option<[u8; 32]>) {
 
     // Target worker 2 prepares move-in for epoch 2.
     sw2.prepare_move_in(
-        sandbox_id,
+        job_id,
         PlacementEpoch(2),
         network_id,
         0,
@@ -359,7 +357,7 @@ fn run_full_edge_switch_e2e_suite(intra_region_key: Option<[u8; 32]>) {
     // Source worker 1 executes begin_move_out -> drains ONLY unconsumed [2, 3, 4] to Switch 2!
     let move_out = sw1
         .begin_move_out(
-            sandbox_id,
+            job_id,
             warden1.rx_consumer_idx(),
             2,
             sw2.local_tunnel_addr(),
@@ -390,7 +388,7 @@ fn run_full_edge_switch_e2e_suite(intra_region_key: Option<[u8; 32]>) {
 
     // Confirm Edge's location cache updated purely from Switch 1's canonical `Moved` frame!
     let cached_after_moved = edge
-        .cached_location(sandbox_id)
+        .cached_location(job_id)
         .expect("edge must hold updated location in cache");
     assert_eq!(cached_after_moved.worker_id, 2);
     assert_eq!(cached_after_moved.worker_addr, sw2.local_tunnel_addr());
@@ -400,7 +398,7 @@ fn run_full_edge_switch_e2e_suite(intra_region_key: Option<[u8; 32]>) {
     let (port2, warden2) = InMemoryNicPort::pair(2048);
     let move_in = sw2
         .attach_moved_sandbox(SandboxRegistration {
-            job_id: sandbox_id,
+            job_id,
             tenant_id,
             network_id,
             epoch: PlacementEpoch(2),
@@ -561,11 +559,8 @@ fn run_full_edge_switch_e2e_suite(intra_region_key: Option<[u8; 32]>) {
         })
         .expect("register sibling sandbox");
 
-    let target_ctrl_v6 = derive_control_ipv6(DEFAULT_CONTROL_PREFIX_48, sandbox_id);
-    assert_eq!(
-        target_ctrl_v6,
-        sw2.address_config().control_ipv6(sandbox_id)
-    );
+    let target_ctrl_v6 = derive_control_ipv6(DEFAULT_CONTROL_PREFIX_48, job_id);
+    assert_eq!(target_ctrl_v6, sw2.address_config().control_ipv6(job_id));
 
     let edge_ctrl_src = Ipv6Addr::new(0xfd00, 0x7276, 0x0001, 0, 0, 0, 0, 1);
     let ctrl_pkt = build_ipv6_tcp_packet(
@@ -581,7 +576,7 @@ fn run_full_edge_switch_e2e_suite(intra_region_key: Option<[u8; 32]>) {
     );
 
     // (a) Authenticated edge sends canonical `CONTROL_ENDPOINT` frame -> delivered to sandbox control RX!
-    edge.send_control_packet(sandbox_id, &ctrl_pkt)
+    edge.send_control_packet(job_id, &ctrl_pkt)
         .expect("authenticated edge must send control packet");
 
     rx2.clear();
@@ -603,7 +598,7 @@ fn run_full_edge_switch_e2e_suite(intra_region_key: Option<[u8; 32]>) {
     let unauth_peer = bind_udp_loopback();
     let mut forged_ctrl = Vec::new();
     let forged_hdr = EdgeTunnelHeader::data(
-        sandbox_id,
+        job_id,
         network_id,
         PlacementEpoch(2),
         region_id,
