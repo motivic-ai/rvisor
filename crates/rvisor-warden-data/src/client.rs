@@ -12,11 +12,11 @@ use std::path::Path;
 use std::time::Duration;
 
 use rvisor_protocol::JobId;
-use rvisor_ring::{RingEndpoint, RingPair};
+use rvisor_ring::{RingEndpoint, RingPair, SpinPolicy};
 
 use super::error::WardenDataError;
 use super::proto::{
-    BatchSliceIter, DEFAULT_WARDEN_SPIN_ITERS, MAX_BATCH_ITEMS, MIN_WORKER_DATA_PROTO_VERSION,
+    BatchSliceIter, DEFAULT_WARDEN_SPIN_BUDGET, MAX_BATCH_ITEMS, MIN_WORKER_DATA_PROTO_VERSION,
     MSG_KIND_RESPONSE, OP_ERROR, OP_HELLO_ACK, OP_PONG, OP_QUEUE_ACKED, OP_QUEUE_DELIVERIES,
     OP_QUEUE_NACKED, OP_QUEUE_OPENED, OP_QUEUE_PUT_ACK, OP_RING_APPENDED, OP_RING_FETCHED,
     OP_RING_LAGGED, OP_RING_OPENED, OP_RING_SEEKED, OP_UPSTREAM_RELAY_REPLY, QueueDelivery,
@@ -122,10 +122,10 @@ impl WardenDataClient {
         socket_path: impl AsRef<Path>,
         job_id: JobId,
     ) -> Result<Self, WardenDataError> {
-        Self::connect_unix_with_config(
+        Self::connect_unix_with_spin_policy(
             socket_path,
             job_id,
-            DEFAULT_WARDEN_SPIN_ITERS,
+            SpinPolicy::Duration(DEFAULT_WARDEN_SPIN_BUDGET),
             Some(DEFAULT_RPC_TIMEOUT),
         )
     }
@@ -138,11 +138,29 @@ impl WardenDataClient {
         spin_iters: u32,
         timeout: Option<Duration>,
     ) -> Result<Self, WardenDataError> {
+        Self::connect_unix_with_spin_policy(
+            socket_path,
+            job_id,
+            SpinPolicy::Iters(spin_iters),
+            timeout,
+        )
+    }
+
+    /// Connect to `WorkerDataDaemon` over Unix socket with an explicit pre-sleep [`SpinPolicy`]
+    /// and RPC timeout.
+    pub fn connect_unix_with_spin_policy(
+        socket_path: impl AsRef<Path>,
+        job_id: JobId,
+        spin_policy: SpinPolicy,
+        timeout: Option<Duration>,
+    ) -> Result<Self, WardenDataError> {
         let stream = UnixStream::connect(socket_path.as_ref())?;
         let sock_timeout = timeout.map(|d| d.max(Duration::from_micros(1)));
         stream.set_read_timeout(sock_timeout)?;
         stream.set_write_timeout(sock_timeout)?;
-        let endpoint = RingPair::attach_from_peer(&stream, spin_iters)?;
+        let mut endpoint = RingPair::attach_from_peer(&stream, 0)?;
+        endpoint.tx_mut().set_spin_policy(spin_policy);
+        endpoint.rx_mut().set_spin_policy(spin_policy);
         let _ = stream.set_read_timeout(None);
         let _ = stream.set_write_timeout(None);
         drop(stream);
@@ -187,6 +205,20 @@ impl WardenDataClient {
     /// Override the per-RPC blocking timeout.
     pub fn set_timeout(&mut self, timeout: Option<Duration>) {
         self.timeout = timeout;
+    }
+
+    /// Return the active pre-sleep [`SpinPolicy`] on this client's `(tx, rx)` ring halves.
+    pub fn spin_policy(&self) -> (SpinPolicy, SpinPolicy) {
+        (
+            self.endpoint.tx().spin_policy(),
+            self.endpoint.rx().spin_policy(),
+        )
+    }
+
+    /// Override the pre-sleep [`SpinPolicy`] on both halves of this client's ring endpoint.
+    pub fn set_spin_policy(&mut self, policy: SpinPolicy) {
+        self.endpoint.tx_mut().set_spin_policy(policy);
+        self.endpoint.rx_mut().set_spin_policy(policy);
     }
 
     /// Return this client's job identifier.
@@ -637,6 +669,10 @@ impl WardenDataClient {
     }
 
     /// Forward a binary payload to the daemon's configured upstream relay hook for a remote object.
+    ///
+    /// Because the reply must traverse an upstream network round trip (`>= 100 µs`), this
+    /// temporarily disables the RX pre-sleep spin (`SpinPolicy::Iters(0)`) while awaiting the
+    /// reply and restores the client's previous RX spin policy on return.
     pub fn upstream_relay(
         &mut self,
         object_id: u64,
@@ -650,7 +686,11 @@ impl WardenDataClient {
             object_id,
             payload,
         )?;
-        let (op, _ver) = self.exchange(req_id)?;
+        let saved_rx_policy = self.endpoint.rx().spin_policy();
+        self.endpoint.rx_mut().set_spin_policy(SpinPolicy::Iters(0));
+        let exchange_res = self.exchange(req_id);
+        self.endpoint.rx_mut().set_spin_policy(saved_rx_policy);
+        let (op, _ver) = exchange_res?;
         match op {
             OP_UPSTREAM_RELAY_REPLY => {
                 let mut r = WireReader::new(&self.rx_buf[20..]);
