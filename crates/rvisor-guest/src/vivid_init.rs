@@ -487,7 +487,7 @@ mod tests {
         let tmp = TempDir::new("report");
         let not_a_console = tmp.0.join("console");
         fs::write(&not_a_console, "").unwrap();
-        let (mut reader, writer) = io::pipe().unwrap();
+        let (reader, writer) = io::pipe().unwrap();
         let blocking = fcntl_getfl(&writer).unwrap();
         fcntl_setfl(&writer, blocking | OFlags::NONBLOCK).unwrap();
         while rustix::io::write(&writer, &[0; 4096]).is_ok() {}
@@ -499,8 +499,8 @@ mod tests {
                 tx.send(()).unwrap();
             });
             let result = rx.recv_timeout(Duration::from_secs(2));
-            // Make room, so that a write that did wait ends before the scope joins it.
-            let _ = io::Read::read(&mut reader, &mut [0; 4096]);
+            // With no reader, a write that did wait ends before the scope joins it.
+            drop(reader);
             assert_eq!(result, Ok(()));
         });
         assert_eq!(fs::read(&not_a_console).unwrap(), b"");
