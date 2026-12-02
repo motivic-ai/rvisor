@@ -11,7 +11,7 @@ use crate::host::BackingRegistry;
 
 use super::missing::{MissingWatch, WatchInner, start_watch};
 use super::sys::{
-    EFAULT, MADV_POPULATE_READ, MAP_FAILED, MAP_PRIVATE, MAP_SHARED, PROT_READ, PROT_WRITE,
+    EFAULT, EINVAL, MADV_POPULATE_READ, MAP_FAILED, MAP_PRIVATE, MAP_SHARED, PROT_READ, PROT_WRITE,
     alloc_anon_ram, errno_to_platform_error, last_errno, mmap, unmap_ram,
 };
 
@@ -523,7 +523,9 @@ impl GuestRam {
     /// [`MissingWatch`], empty or unaligned or overlapping or out-of-bounds
     /// ranges (`InvalidArgument`), or a host where kernel-mode `userfaultfd`
     /// is unavailable (`Unsupported`). Ranges should not have been touched
-    /// prior to watching. A range any part of which [`Self::map_piece`] has
+    /// prior to watching, and the watch is started before anything else can
+    /// touch them: an accessor that passed its check just before the watch
+    /// began faults like any other touch. A range any part of which [`Self::map_piece`] has
     /// mapped a file over, whatever filesystem the file is on, is refused
     /// with `InvalidArgument` and the region stays unwatched. (The host
     /// itself refuses to watch a mapping of a disk file but accepts one of a
@@ -542,6 +544,9 @@ impl GuestRam {
     /// page a watch may still hold missing it first asks the host for it
     /// (`MADV_POPULATE_READ`, Linux 5.14), which waits for the resolver and
     /// comes back with an error where a touch would be killed by `SIGSEGV`.
+    /// The host running out of memory there is `OutOfMemory`, not a refusal.
+    /// A host older than Linux 5.14 is not supported: it does not know the
+    /// call, so an accessor fails on a page that is only missing.
     pub fn watch_missing<F>(
         &self,
         ranges: &[(u64, u64)],
@@ -747,7 +752,10 @@ impl GuestRam {
         // `&self`'s lifetime, and `MADV_POPULATE_READ` populates page-table entries for reading
         // without changing memory.
         unsafe { crate::sys::madvise(self.mapping.base as usize + off, len, MADV_POPULATE_READ) }
-            .map_err(|_| PlatformError::Backend(EFAULT))
+            .map_err(|errno| match errno {
+                EINVAL | EFAULT => PlatformError::Backend(EFAULT),
+                other => errno_to_platform_error(other),
+            })
     }
 
     /// # Safety
@@ -2585,6 +2593,31 @@ mod tests {
         assert_eq!(buf, [0x6b; 16]);
     }
 
+    /// A watch over several ranges closes the gate over every one of them.
+    #[test]
+    fn accessors_return_an_error_in_every_range_of_a_watch() {
+        let ps = crate::sys::host_page_size() as u64;
+        let ram = GuestRam::reserve(6 * ps).expect("reserve");
+        let ranges = [(0, ps), (2 * ps, ps), (4 * ps, 2 * ps)];
+        let Some(watch) = try_watch_missing(&ram, &ranges, |_, _| Err(PlatformError::Backend(5)))
+        else {
+            return;
+        };
+        let gate = ram.mapping.gate.get().expect("a watched region has a gate");
+        assert!(gate.closed(0, 0) && gate.closed(2, 2) && gate.closed(4, 4) && gate.closed(5, 5));
+        assert!(!gate.closed(1, 1) && !gate.closed(3, 3));
+
+        let refused = Err(PlatformError::Backend(EFAULT));
+        let mut byte = [0u8; 1];
+        assert_eq!(ram.read(2 * ps, &mut byte), refused);
+        assert_eq!(ram.read(5 * ps, &mut byte), refused);
+        assert_eq!(ram.write(4 * ps, &byte), refused);
+        ram.read(ps, &mut byte).expect("read between the ranges");
+        ram.read(3 * ps, &mut byte)
+            .expect("read between the ranges");
+        assert_eq!(watch.error(), Some(PlatformError::Backend(5)));
+    }
+
     #[test]
     fn missing_watch_fill_that_fails_part_way_keeps_the_pages_it_placed() {
         use std::os::fd::AsFd;
@@ -2612,6 +2645,15 @@ mod tests {
         drop(inner);
         unmap_ram(src, 4 * ps);
         assert!(res.is_err(), "the fill must report the unreadable tail");
+        let gate = ram.mapping.gate.get().expect("a watched region has a gate");
+        assert!(
+            !gate.closed(0, 1),
+            "the pages copied are touched without asking"
+        );
+        assert!(
+            gate.closed(2, 2) && gate.closed(3, 3),
+            "the pages not copied are still asked for"
+        );
 
         // Pages 0 and 1 are in place, so a write to one survives a second resolution of the range.
         ram.write(0, b"guest").expect("write page 0");
