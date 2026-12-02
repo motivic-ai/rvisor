@@ -1533,7 +1533,11 @@ fn raft_sm_undecodable_record_does_not_advance_applied_index_and_poisons_node() 
         ("v1", vec![1u8, 0u8, 1u8], "version 1"),
         ("v2", vec![2u8, 0u8, 1u8], "version 2"),
         ("v3", vec![3u8, 0u8, 1u8], "version 3"),
-        ("v4", vec![4u8, 0u8, 1u8], "version 4"),
+        (
+            "v4",
+            announce_pause_at_version(4),
+            "unsupported command version 4",
+        ),
         ("truncated", vec![5u8], "truncated"),
         ("unknown tag", vec![5u8, 0u8, 255u8], "version 5"),
     ] {
@@ -1784,6 +1788,12 @@ fn encode_v2_announce_pause(job_id: JobId, until_unix_ms: u64) -> Vec<u8> {
     out
 }
 
+fn announce_pause_at_version(version: u16) -> Vec<u8> {
+    let mut out = encode_v2_announce_pause(job(1), 1);
+    out[..2].copy_from_slice(&version.to_le_bytes());
+    out
+}
+
 #[test]
 fn raft_3node_poisoned_leader_and_follower_leave_consensus_and_refuse_restart() {
     // Part 1: 3-node all-VolumeRaftStateMachine cluster (Fdatasync).
@@ -1992,10 +2002,9 @@ fn raft_3node_poisoned_leader_and_follower_leave_consensus_and_refuse_restart() 
             "follower node 3 did not apply valid v2 entry"
         );
 
-        // Commit an undecodable v5 entry followed by another valid entry so leader_commit >= bad_idx
+        // Commit a complete v6 entry followed by another valid entry so leader_commit >= bad_idx
         // is guaranteed to reach follower Node 3.
-        let bad_v5 = vec![5u8, 0u8, 1u8];
-        let bad_receipt = leader.propose(bad_v5).unwrap();
+        let bad_receipt = leader.propose(announce_pause_at_version(6)).unwrap();
         let _ = leader
             .propose(encode_v2_announce_pause(job(11), 6_000))
             .unwrap();
@@ -2016,8 +2025,9 @@ fn raft_3node_poisoned_leader_and_follower_leave_consensus_and_refuse_restart() 
             .fatal_error()
             .expect("poisoned follower must retain fatal_error after stopping");
         assert!(
-            n3_fatal.contains(&bad_receipt.index.to_string()) && n3_fatal.contains('5'),
-            "follower fatal_error must name index {} and version 5, got: {n3_fatal}",
+            n3_fatal.contains(&bad_receipt.index.to_string())
+                && n3_fatal.contains("unsupported command version 6"),
+            "follower fatal_error must name index {} and version 6, got: {n3_fatal}",
             bad_receipt.index
         );
 
@@ -2095,12 +2105,12 @@ fn raft_3node_poisoned_leader_and_follower_leave_consensus_and_refuse_restart() 
         }
         n1.shutdown();
 
-        // Restart validation on Node 3's state dir must refuse the v5 record at startup.
+        // Restart validation on Node 3's state dir must refuse the v6 record at startup.
         let restart_err = validate_raft_state_dir(&dir3, WalDurability::Fdatasync)
             .expect_err("restarting poisoned follower node 3 must refuse at startup");
         assert!(
-            matches!(restart_err, VolumeError::CorruptLog(ref m) if m.contains("version 5")),
-            "expected CorruptLog naming version 5, got: {restart_err:?}"
+            matches!(restart_err, VolumeError::CorruptLog(ref m) if m.contains("unsupported command version 6")),
+            "expected CorruptLog naming version 6, got: {restart_err:?}"
         );
     }
 }
