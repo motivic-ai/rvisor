@@ -520,6 +520,9 @@ struct DrainGuard;
 impl Drop for DrainGuard {
     fn drop(&mut self) {
         DRAINING_DEFERRED_FDS.with(|c| c.set(false));
+        // A normal exit leaves the list empty. After an unwind it may not be: drop what is
+        // left, so a later drain on this thread never releases handles from this one.
+        PENDING_DEFERRED_FDS.with(|q| q.borrow_mut().clear());
     }
 }
 
@@ -928,8 +931,11 @@ impl NetSubsystem {
     ///
     /// Keeps `DrainGuard` active across post-drain candidate triggers so any hitlist
     /// produced by a triggered collection appends to the same thread-local queue instead
-    /// of recursing. Bounds GC passes per drain frame while always draining every queued
-    /// `FileDescription`.
+    /// of recursing. Every queued `FileDescription` is always drained. At most
+    /// `MAX_GC_PASSES_PER_DRAIN` follow-up collections are started by one drain; candidates
+    /// left over at that bound are not collected here (counted in
+    /// `UnixGcCounters::drain_pass_limit_hits`) and wait for the next trigger or an explicit
+    /// [`Self::collect_unix_garbage`].
     fn release_inflight_file_descs(
         &self,
         vfs: &Vfs,
@@ -1006,8 +1012,9 @@ impl NetSubsystem {
                         break;
                     }
                 }
-            } else {
+            } else if !remaining_candidates.is_empty() {
                 remaining_candidates.clear();
+                self.unix.note_gc_drain_limit_hit();
             }
             let has_more_pending = PENDING_DEFERRED_FDS.with(|q| !q.borrow().is_empty());
             if !has_more_pending && !ran_gc {
@@ -2992,8 +2999,7 @@ impl NetSubsystem {
         };
 
         let mut deferred = DeferredActions::new();
-        let peek = flags.contains(MsgFlags::PEEK);
-        let out = self.unix.recvmsg_with_peek_pin(
+        let out = self.unix.recvmsg_taking_rights(
             ep,
             buf,
             flags,
@@ -3001,10 +3007,14 @@ impl NetSubsystem {
                 max_rights: max_rights.min(SCM_MAX_FD),
             },
             &mut deferred,
-            |fd_h| {
+            |fd_h, peek| {
                 let file_h = Handle::<FileDescription>::from_raw_parts(fd_h.index, fd_h.generation);
                 let pin = thread.pin();
-                vfs.file_table().try_pin_external(&pin, file_h)
+                if peek {
+                    vfs.file_table().try_pin_external(&pin, file_h)
+                } else {
+                    vfs.file_table().transfer_inflight_to_external(&pin, file_h)
+                }
             },
         )?;
 
@@ -3015,16 +3025,6 @@ impl NetSubsystem {
 
         for fd_h in out.rights {
             let file_h = Handle::<FileDescription>::from_raw_parts(fd_h.index, fd_h.generation);
-            if !peek {
-                let pinned_ok = {
-                    let pin = thread.pin();
-                    vfs.file_table().transfer_inflight_to_external(&pin, file_h)
-                };
-                if !pinned_ok {
-                    out_flags |= MsgFlags::CTRUNC;
-                    continue;
-                }
-            }
             match fd_table.alloc_fd(file_h, cloexec) {
                 Ok(new_fd) => installed_fds.push(new_fd as i32),
                 Err(_) => {

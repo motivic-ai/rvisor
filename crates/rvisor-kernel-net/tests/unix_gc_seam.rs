@@ -436,6 +436,7 @@ fn two_socket_cycle_all_closed_collects_endpoints_names_and_foreign_descs() {
     let counters = sb.net.unix_gc_counters();
     assert!(counters.collections_run >= 1);
     assert_eq!(counters.endpoints_collected, 2);
+    assert_eq!(counters.drain_pass_limit_hits, 0);
 
     sb.vfs.close(&sb.thread, &sb.fds, pr).unwrap();
 }
@@ -1965,7 +1966,9 @@ fn gate_gc_races_sendmsg_recvmsg_close_and_transient_pin() {
     }
 
     // --- Gate B: GC running in the mid-`recvmsg` window (after `unix.recvmsg` popped a
-    //     right from the queue, before `transfer_inflight_to_external` executes) ---
+    //     right from the queue, before `transfer_inflight_to_external` executes). Only the
+    //     table's own `recvmsg` has this window; `NetSubsystem::recvmsg` moves the reference
+    //     under `gc_lock.read()` (see `gate_recvmsg_takes_received_rights_under_gc_read_lock`). ---
     {
         let (s0, s1) = sb
             .net
@@ -3347,20 +3350,20 @@ fn gate_msg_peek_pins_under_gc_read_lock_before_install() {
     sb.vfs.close(&sb.thread, &sb.fds, a).unwrap();
     sb.vfs.close(&sb.thread, &sb.fds, b).unwrap();
 
-    // Thread 1 calls `UnixTable::recvmsg_with_peek_pin` (pinning `fh_a` under `gc_lock.read()`),
+    // Thread 1 calls `UnixTable::recvmsg_taking_rights` (pinning `fh_a` under `gc_lock.read()`),
     // then PAUSES BEFORE installing `fh_a` into `fd_table`!
     let mut buf = [0u8; 8];
     let mut deferred = DeferredActions::new();
     let peeked = sb
         .net
         .unix()
-        .recvmsg_with_peek_pin(
+        .recvmsg_taking_rights(
             carrier_ep,
             &mut buf,
             MsgFlags::PEEK,
             RecvControlLimit { max_rights: 4 },
             &mut deferred,
-            |fd_h| {
+            |fd_h, _peek| {
                 let fh = Handle::<FileDescription>::from_raw_parts(fd_h.index, fd_h.generation);
                 let pin = sb.thread.pin();
                 sb.vfs.file_table().try_pin_external(&pin, fh)
@@ -3495,5 +3498,119 @@ fn gate_msg_peek_pins_under_gc_read_lock_before_install() {
     for fd in [extra, s0, s1] {
         sb.vfs.close(&sb.thread, &small_fds, fd).unwrap();
     }
+    assert_eq!(sb.net.unix().live_count(), 0);
+}
+
+#[test]
+fn gate_recvmsg_takes_received_rights_under_gc_read_lock() {
+    let sb = TestSandbox::new(23);
+
+    // Cycle `a <-> b` (`a` also holds `pw`), with `a` queued once more in open `carrier`.
+    let b = sb
+        .net
+        .socket(&sb.vfs, &sb.thread, &sb.fds, AF_UNIX as i32, SOCK_DGRAM, 0)
+        .unwrap();
+    let a = sb
+        .net
+        .socket(&sb.vfs, &sb.thread, &sb.fds, AF_UNIX as i32, SOCK_DGRAM, 0)
+        .unwrap();
+    let carrier = sb
+        .net
+        .socket(&sb.vfs, &sb.thread, &sb.fds, AF_UNIX as i32, SOCK_DGRAM, 0)
+        .unwrap();
+    let addr_a = LinuxSockAddr::Unix(UnixAddr::Abstract(b"recv_gate_a".to_vec()));
+    let addr_b = LinuxSockAddr::Unix(UnixAddr::Abstract(b"recv_gate_b".to_vec()));
+    let addr_c = LinuxSockAddr::Unix(UnixAddr::Abstract(b"recv_gate_c".to_vec()));
+    sb.net
+        .bind(&sb.vfs, &sb.thread, &sb.fds, a, &addr_a)
+        .unwrap();
+    sb.net
+        .bind(&sb.vfs, &sb.thread, &sb.fds, b, &addr_b)
+        .unwrap();
+    sb.net
+        .bind(&sb.vfs, &sb.thread, &sb.fds, carrier, &addr_c)
+        .unwrap();
+    let (pr, pw) = sb.open_pipe();
+
+    let fh_a = sb.file_handle(a);
+    let carrier_ep = {
+        let fh_c = sb.file_handle(carrier);
+        let pin = sb.thread.pin();
+        let meta = sb.vfs.file_table().meta_lockfree(&pin, fh_c).unwrap();
+        rvisor_kernel_net::abi::EndpointId::new(
+            (meta.backend_id & 0xFFFF_FFFF) as u32,
+            (meta.backend_id >> 32) as u32,
+        )
+    };
+
+    sb.send_rights(&sb.fds, b, Some(&addr_a), b"ba", &[b as i32, pw as i32]);
+    sb.send_rights(&sb.fds, a, Some(&addr_b), b"ab", &[a as i32]);
+    sb.send_rights(&sb.fds, a, Some(&addr_c), b"ac", &[a as i32]);
+    sb.vfs.close(&sb.thread, &sb.fds, pw).unwrap();
+    sb.vfs.close(&sb.thread, &sb.fds, a).unwrap();
+    sb.vfs.close(&sb.thread, &sb.fds, b).unwrap();
+
+    // A collection is started while the receive holds `a` out of `carrier`'s queue with its
+    // reference not yet moved. It must wait for the receive: a pass that ran in that window
+    // would stamp the cycle as rescued by a reference that is about to become an ordinary
+    // descriptor, and the close of that descriptor would then skip the collection.
+    let collected = AtomicBool::new(false);
+    let mut collector_parts = Some((Arc::clone(&sb.net), Arc::clone(&sb.vfs)));
+    let mut buf = [0u8; 8];
+    let mut deferred = DeferredActions::new();
+    let (received, stats) = thread::scope(|s| {
+        let mut collector = None;
+        let received = sb
+            .net
+            .unix()
+            .recvmsg_taking_rights(
+                carrier_ep,
+                &mut buf,
+                MsgFlags::EMPTY,
+                RecvControlLimit { max_rights: 4 },
+                &mut deferred,
+                |fd_h, peek| {
+                    assert!(!peek);
+                    let (net_t, vfs_t) = collector_parts.take().unwrap();
+                    let collected = &collected;
+                    collector = Some(s.spawn(move || {
+                        let t = vfs_t.quiescence().register();
+                        let stats = net_t.collect_unix_garbage(&t);
+                        collected.store(true, Ordering::SeqCst);
+                        stats
+                    }));
+                    thread::sleep(Duration::from_millis(100));
+                    assert!(
+                        !collected.load(Ordering::SeqCst),
+                        "a collection ran between the queue read and the reference move"
+                    );
+                    let fh = Handle::<FileDescription>::from_raw_parts(fd_h.index, fd_h.generation);
+                    let pin = sb.thread.pin();
+                    sb.vfs.file_table().transfer_inflight_to_external(&pin, fh)
+                },
+            )
+            .unwrap();
+        (received, collector.unwrap().join().unwrap())
+    });
+    assert_eq!(&buf[..received.bytes], b"ac");
+    assert_eq!(received.rights.len(), 1);
+    assert_eq!(received.rights[0].index, fh_a.index);
+    assert_eq!(received.rights[0].generation, fh_a.generation);
+    assert_eq!(stats.collected, 0);
+    assert_eq!(sb.net.unix().live_count(), 3);
+    {
+        let pin = sb.thread.pin();
+        let c = sb.vfs.file_table().pin_counts(&pin, fh_a).unwrap();
+        assert_eq!((c.external_pins, c.inflight_count), (1, 1));
+    }
+
+    // Closing the received descriptor leaves the cycle unreachable: this close must collect it.
+    let got_a = sb.fds.alloc_fd(fh_a, false).unwrap();
+    sb.vfs.close(&sb.thread, &sb.fds, got_a).unwrap();
+    assert_eq!(sb.net.unix().live_count(), 1);
+    sb.assert_pipe_eof(pr);
+
+    sb.vfs.close(&sb.thread, &sb.fds, carrier).unwrap();
+    sb.vfs.close(&sb.thread, &sb.fds, pr).unwrap();
     assert_eq!(sb.net.unix().live_count(), 0);
 }

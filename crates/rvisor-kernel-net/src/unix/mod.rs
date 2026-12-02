@@ -189,6 +189,8 @@ pub struct UnixTable {
     pub(crate) gc_runs: AtomicU64,
     /// Cumulative number of unreachable endpoints reclaimed by GC.
     pub(crate) gc_collected: AtomicU64,
+    /// Drains that stopped starting follow-up collections at their bound.
+    pub(crate) gc_drain_limit_hits: AtomicU64,
     /// Monotonic generation bumped whenever an `SCM_RIGHTS` edge is queued,
     /// popped by non-peek `recvmsg`, or dropped via `release_inflight_file_descs`.
     pub(crate) gc_graph_gen: AtomicU64,
@@ -214,6 +216,7 @@ impl UnixTable {
             autobind_next: AtomicU32::new(1),
             gc_runs: AtomicU64::new(0),
             gc_collected: AtomicU64::new(0),
+            gc_drain_limit_hits: AtomicU64::new(0),
             gc_graph_gen: AtomicU64::new(0),
         }
     }
@@ -266,7 +269,13 @@ impl UnixTable {
         UnixGcCounters {
             collections_run: self.gc_runs.load(Ordering::Relaxed),
             endpoints_collected: self.gc_collected.load(Ordering::Relaxed),
+            drain_pass_limit_hits: self.gc_drain_limit_hits.load(Ordering::Relaxed),
         }
+    }
+
+    /// Count one drain that reached its bound on follow-up collections.
+    pub(crate) fn note_gc_drain_limit_hit(&self) {
+        self.gc_drain_limit_hits.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Record the backing `FileDescription` `(index, generation)` on a live endpoint.
@@ -1458,28 +1467,30 @@ impl UnixTable {
         limit: RecvControlLimit,
         deferred: &mut DeferredActions,
     ) -> Result<RecvOutput, Errno> {
-        self.recvmsg_with_peek_pin(ep_id, out, flags, limit, deferred, |_| true)
+        self.recvmsg_taking_rights(ep_id, out, flags, limit, deferred, |_, _| true)
     }
 
     /// Receive data and ancillary data (`SCM_RIGHTS`, `SCM_CREDENTIALS`) from a Unix socket,
-    /// invoking `pin_peeked_right` for each right about to be returned from a `MSG_PEEK`
-    /// while `gc_lock.read()` is still held (and with zero `Slot` locks held).
+    /// calling `take_right(right, peek)` for each right about to be returned, while
+    /// `gc_lock.read()` is still held and no `Slot` lock is.
     ///
-    /// - For non-peek receives, `pin_peeked_right` is **not** called (moving the in-flight
-    ///   reference is already safe against concurrent GC).
-    /// - For `MSG_PEEK`, any right for which `pin_peeked_right` returns `false` is omitted
-    ///   from `output.rights` and sets `MsgFlags::CTRUNC`.
-    pub fn recvmsg_with_peek_pin<P>(
+    /// The callback takes the receiver's reference: for `MSG_PEEK` it pins the description,
+    /// for a real receive it moves the in-flight reference to an external pin. Doing both
+    /// under the lock means a collection never runs between the queue being read and the
+    /// reference being taken, so it never sees a right that is in no queue and not yet held.
+    /// A right for which the callback returns `false` is left out of `output.rights` and sets
+    /// `MsgFlags::CTRUNC`.
+    pub fn recvmsg_taking_rights<P>(
         &self,
         ep_id: EndpointId,
         out: &mut [u8],
         flags: MsgFlags,
         limit: RecvControlLimit,
         deferred: &mut DeferredActions,
-        mut pin_peeked_right: P,
+        mut take_right: P,
     ) -> Result<RecvOutput, Errno>
     where
-        P: FnMut(crate::abi::FdHandle) -> bool,
+        P: FnMut(crate::abi::FdHandle, bool) -> bool,
     {
         let _gc = self.gc_lock.read().expect("gc_lock poisoned");
         let arc = self.slot_arc(ep_id.index)?;
@@ -1715,24 +1726,26 @@ impl UnixTable {
             }
         };
 
-        // Pin peeked rights under `gc_lock.read()` with zero `Slot` locks held so a
-        // concurrent GC pass cannot run between peeking the queue and acquiring the pin.
-        if peek && !output.rights.is_empty() {
-            let mut pinned = Vec::with_capacity(output.rights.len());
+        // Take the receiver's reference to each returned right under `gc_lock.read()`, with
+        // no `Slot` lock held.
+        if !output.rights.is_empty() {
+            let mut taken = Vec::with_capacity(output.rights.len());
             for fd in output.rights.drain(..) {
-                if pin_peeked_right(fd) {
-                    if let Some(u) = fd.unix_endpoint {
+                if take_right(fd, peek) {
+                    if peek && let Some(u) = fd.unix_endpoint {
                         peeked_unix.push(u);
                     }
-                    pinned.push(fd);
+                    taken.push(fd);
                 } else {
                     output.flags |= MsgFlags::CTRUNC;
                 }
             }
-            output.rights = pinned;
-        } else if !peek && removed_rights {
-            // Removing an in-flight edge from `recv_queue` invalidates any prior
-            // rescue stamp that depended on this edge.
+            output.rights = taken;
+        }
+        if !peek && removed_rights {
+            // An edge left a queue: any rescue stamp that depended on it is stale. The
+            // references were taken above, still under the lock, so no collection can have
+            // stamped with this generation while a received right was in neither state.
             self.bump_gc_graph_gen();
         }
 

@@ -2535,6 +2535,56 @@ fn try_pin_external_nonzero_fails_at_zero_external_pins_while_try_pin_external_s
     vfs.unpin_fs_context(&thread, ctx);
 }
 
+#[test]
+fn get_and_pin_refuses_a_slot_whose_description_has_no_external_pin() {
+    // The state a lookup sees when it read the slot before a concurrent `close` removed the
+    // descriptor and dropped its pin, with the description still in flight: the slot value
+    // names a live description that only a queue holds. Taking a pin from zero here would
+    // hand a descriptor-table reference to something a collection may already be emptying.
+    let (_domain, vfs, _root_mem, thread, ctx) = setup_vfs();
+    let fds = FdTable::with_default_limit();
+    let fd = vfs
+        .create_anon_fd(&thread, &fds, FileKind::UNIX_SOCKET, OpenFlags::RDWR, 99, 0)
+        .unwrap();
+    let pinned = fds.get_and_pin(&thread, vfs.file_table(), fd).unwrap();
+    let h = pinned.handle();
+    vfs.unpin_file(&thread, pinned);
+
+    {
+        let pin = thread.pin();
+        assert!(vfs.file_table().add_inflight(&pin, h));
+        // Drop the descriptor's pin and leave the slot naming `h`.
+        assert_eq!(
+            vfs.file_table().unpin_external(&pin, h),
+            FileDescDropAction::BecameGcCandidate
+        );
+        let c = vfs.file_table().pin_counts(&pin, h).unwrap();
+        assert_eq!((c.external_pins, c.inflight_count, c.dead), (0, 1, false));
+    }
+
+    assert_eq!(
+        fds.get_and_pin(&thread, vfs.file_table(), fd).err(),
+        Some(Errno::EBADF)
+    );
+    {
+        let pin = thread.pin();
+        let c = vfs.file_table().pin_counts(&pin, h).unwrap();
+        assert_eq!((c.external_pins, c.inflight_count, c.dead), (0, 1, false));
+    }
+
+    assert_eq!(fds.remove_fd(fd), Ok(h));
+    {
+        let pin = thread.pin();
+        assert_eq!(
+            vfs.file_table().remove_inflight(&pin, h),
+            FileDescDropAction::ReleaseNow
+        );
+    }
+    vfs.file_table()
+        .finish_release(&thread, vfs.mounts(), vfs.ops_registry(), h);
+    vfs.unpin_fs_context(&thread, ctx);
+}
+
 // ---------------------------------------------------------------------------
 // 13. Audit #3 regression: quiesced fs_slot reuse & concurrent mount/umount walks
 // ---------------------------------------------------------------------------

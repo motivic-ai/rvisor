@@ -275,6 +275,7 @@ impl UnixTable {
             autobind_next: core::sync::atomic::AtomicU32::new(1),
             gc_runs: core::sync::atomic::AtomicU64::new(0),
             gc_collected: core::sync::atomic::AtomicU64::new(0),
+            gc_drain_limit_hits: core::sync::atomic::AtomicU64::new(0),
             gc_graph_gen: core::sync::atomic::AtomicU64::new(0),
         }
     }

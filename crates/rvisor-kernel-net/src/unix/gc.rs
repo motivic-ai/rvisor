@@ -32,6 +32,9 @@ pub struct UnixGcCounters {
     /// (native path: endpoints detached; VFS path: endpoints judged garbage whose
     /// rights-bearing queues were emptied onto the hitlist).
     pub endpoints_collected: u64,
+    /// Drains of released in-flight references that reached their bound on follow-up
+    /// collections and left candidates for a later trigger or an explicit collection.
+    pub drain_pass_limit_hits: u64,
 }
 
 /// Metrics reported by a [`UnixTable::collect_garbage`] or
