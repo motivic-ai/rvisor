@@ -9,7 +9,7 @@ use std::fs;
 use std::io::{self, ErrorKind, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -55,7 +55,7 @@ impl Drop for TempDir {
 struct FakeGuest {
     flushes: AtomicUsize,
     clock: Mutex<Vec<u64>>,
-    clock_fails: bool,
+    clock_fails: AtomicBool,
     gate: Mutex<Option<mpsc::Receiver<()>>>,
 }
 
@@ -77,7 +77,7 @@ impl Guest for FakeGuest {
     }
 
     fn set_wall_clock(&self, unix_ns: u64) -> io::Result<()> {
-        if self.clock_fails {
+        if self.clock_fails.load(Ordering::SeqCst) {
             return Err(ErrorKind::PermissionDenied.into());
         }
         self.clock.lock().unwrap().push(unix_ns);
@@ -433,9 +433,9 @@ fn quiesce_whose_flush_overruns_is_refused_and_the_agent_is_not_quiesced() {
 }
 
 #[test]
-fn a_clock_that_cannot_be_set_is_reported_and_the_event_still_told_once() {
+fn a_clock_that_cannot_be_set_is_reported_until_it_is_set_and_the_event_told_once() {
     let guest = FakeGuest {
-        clock_fails: true,
+        clock_fails: AtomicBool::new(true),
         ..FakeGuest::default()
     };
     let session = Session::start("clock", guest);
@@ -448,8 +448,20 @@ fn a_clock_that_cannot_be_set_is_reported_and_the_event_still_told_once() {
     // The quiesce is over all the same.
     assert!(session.writes(&mut client));
 
-    // The event was told, so the host's repeat is acknowledged and tells nothing.
-    client.notify(LifecycleEvent::Cloned, 2, WALL).unwrap();
+    // A host that never read that answer asks again on a new stream, and is not told the
+    // restore was applied while the clock is still unset.
+    let stream = session.stream();
+    let mut again = Client::attach(stream, session.stream(), PROTOCOL_VERSION, 100);
+    let why = refusal(again.notify(LifecycleEvent::Cloned, 2, WALL + 1));
+    assert!(why.contains("wall clock"), "{why}");
+    assert_eq!(clock(&session), [0u64; 0]);
+
+    // The repeat that sets the clock is acknowledged. The event is still told once, and a
+    // repeat after that does nothing.
+    session.guest.clock_fails.store(false, Ordering::SeqCst);
+    again.notify(LifecycleEvent::Cloned, 2, WALL + 2).unwrap();
+    again.notify(LifecycleEvent::Cloned, 2, WALL + 3).unwrap();
+    assert_eq!(clock(&session), [WALL + 2]);
     assert_eq!(session.events().cloned(), 1);
 }
 

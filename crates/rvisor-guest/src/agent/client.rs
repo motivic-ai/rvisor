@@ -206,6 +206,8 @@ impl<R: Read, W: Write> Client<R, W> {
     /// the restore (under the rule [`quiesce`](Self::quiesce) gives) and the host's wall time
     /// in nanoseconds since the Unix epoch: the agent sets the guest's clock and tells its
     /// programs, once per `operation_id`. Ends whatever quiesce the machine was saved in.
+    /// A refusal means part of that was not done; the same call again, from this client or
+    /// another, does that part, and only an `Ok` says the restore was applied.
     pub fn notify(
         &mut self,
         event: LifecycleEvent,

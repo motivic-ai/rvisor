@@ -158,8 +158,10 @@ where
     let writer = FrameWriter::new(writer, Arc::clone(&active));
     let in_flight = AtomicUsize::new(0);
     let mut introduced = false;
-    // The operation the guest is quiesced for, and the last restore applications were told of.
+    // The operation the guest is quiesced for, the last restore applications were told of, and
+    // the last one applied in full.
     let mut quiesced = None;
+    let mut counted = 0;
     let mut restored = 0;
     let mut events = lifecycle::Counters::default();
 
@@ -220,14 +222,23 @@ where
                     // with it: a command from before it answers nobody.
                     quiesced = None;
                     writer.set_restore(operation_id);
+                    // A repeat does again only what failed, and is acknowledged once all of it
+                    // has been done.
                     let clock = guest.set_wall_clock(wall_time_unix_ns);
-                    let counted = events.record(event, config.events_path.as_deref());
-                    if counted.is_ok() {
+                    let told = if counted == operation_id {
+                        Ok(())
+                    } else {
+                        events.record(event, config.events_path.as_deref())
+                    };
+                    if told.is_ok() {
+                        counted = operation_id;
+                    }
+                    if clock.is_ok() && told.is_ok() {
                         restored = operation_id;
                     }
                     match clock
                         .map_err(|e| format!("wall clock: {e}"))
-                        .and(counted.map_err(|e| format!("events file: {e}")))
+                        .and(told.map_err(|e| format!("events file: {e}")))
                     {
                         Ok(()) => writer.send(hdr.version, hdr.correlation_id, &Msg::LifecycleAck),
                         Err(why) => writer.send_error(
