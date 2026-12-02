@@ -859,6 +859,7 @@ impl SharedMockVolumeServer {
                 st.next_inode += u64::from(count);
                 st.dir_leases.insert(dir_inode, (job_id, epoch));
                 Ok(VolumeResponse::DirLeaseGranted {
+                    ownership: Default::default(),
                     epoch,
                     ino_start,
                     ino_count: count,
@@ -5749,10 +5750,12 @@ fn dir_lease_install_same_epoch_preserves_pending_batch() {
                     epoch,
                     ino_start,
                     ino_count,
+                    ..
                 } = resp
                 {
                     grant_hook.set((epoch, ino_start, ino_count));
                     return Some(Ok(VolumeResponse::DirLeaseGranted {
+                        ownership: Default::default(),
                         epoch,
                         ino_start,
                         ino_count,
@@ -5764,6 +5767,7 @@ fn dir_lease_install_same_epoch_preserves_pending_batch() {
                     grant_hook.wait("first AcquireDirLease grant from server");
                 release_hook.wait("main thread to release second AcquireDirLease response");
                 return Some(Ok(VolumeResponse::DirLeaseGranted {
+                    ownership: Default::default(),
                     epoch,
                     ino_start,
                     ino_count,

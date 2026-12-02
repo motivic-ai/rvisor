@@ -265,3 +265,33 @@ fn rvvm_live_server_negotiation_rejects_incompatible_versions_and_stays_healthy(
 
     server.shutdown();
 }
+
+#[test]
+fn client_rejects_hello_ack_outside_offered_range() {
+    for selected in [MIN_VOLUME_PROTO_VERSION - 1, VOLUME_PROTO_VERSION + 1] {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let peer = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let (hdr, hello) = VolumeMessage::read_from(&mut stream).unwrap().unwrap();
+            assert_eq!(
+                hello,
+                VolumeMessage::Hello {
+                    min_version: MIN_VOLUME_PROTO_VERSION,
+                    max_version: VOLUME_PROTO_VERSION
+                }
+            );
+            VolumeMessage::HelloAck {
+                negotiated_version: selected,
+            }
+            .write_to(&mut stream, hdr.correlation_id)
+            .unwrap();
+        });
+        let result = VolumeClient::connect_tcp(addr).unwrap().handshake();
+        peer.join().unwrap();
+        assert!(
+            matches!(result, Err(rvisor_infra_volume::VolumeError::Wire(WireError::UnsupportedVersion(v))) if v == selected),
+            "{result:?}"
+        );
+    }
+}

@@ -145,6 +145,7 @@ impl VolumeMountSnapshot {
             w.put_u64(dl.epoch);
             w.put_u64(dl.next_ino);
             w.put_u64(dl.ino_end);
+            crate::proto::encode_ownership_map(&mut w, &dl.ownership);
             w.put_len(dl.nested_dirs.len())?;
             for &nd in &dl.nested_dirs {
                 w.put_u64(nd);
@@ -233,6 +234,7 @@ impl VolumeMountSnapshot {
             let epoch = r.get_u64()?;
             let next_ino = r.get_u64()?;
             let ino_end = r.get_u64()?;
+            let ownership = crate::proto::decode_ownership_map(&mut r)?;
             let n_nested = r.get_len(8)?;
             let mut nested_dirs = Vec::with_capacity(n_nested);
             for _ in 0..n_nested {
@@ -248,6 +250,7 @@ impl VolumeMountSnapshot {
                 epoch,
                 next_ino,
                 ino_end,
+                ownership,
                 nested_dirs,
                 pending_ops,
             });

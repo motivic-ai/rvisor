@@ -739,6 +739,7 @@ impl BenchVolumeService {
                 st.dir_leases
                     .insert(dir_inode, (job_id, epoch, BTreeSet::new()));
                 Ok(VolumeResponse::DirLeaseGranted {
+                    ownership: Default::default(),
                     epoch,
                     ino_start,
                     ino_count: reserved_ino_count,

@@ -682,6 +682,7 @@ pub enum VolumeResponse {
         epoch: DirLeaseEpoch,
         ino_start: InodeId,
         ino_count: u32,
+        ownership: OwnershipMap,
     },
     DirLeasePendingRecall {
         holder_job_id: JobId,
@@ -1359,15 +1360,105 @@ pub(crate) fn decode_byte_range_lock(r: &mut BinReader<'_>) -> Result<ByteRangeL
     })
 }
 
+/// Per-volume UID/GID ownership mapping policy (`V6`).
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Hash)]
+pub enum OwnershipMap {
+    /// Store and report UID/GID unchanged.
+    #[default]
+    Passthrough,
+    /// Shift caller UID/GID by fixed offsets (`canonical = caller + offset`).
+    Offset { uid_offset: u32, gid_offset: u32 },
+    /// Squash all files/directories to a fixed `(uid, gid)`.
+    Squash { uid: u32, gid: u32 },
+}
+
+impl OwnershipMap {
+    /// Map caller `(uid, gid)` into the volume's canonical `(uid, gid)`.
+    pub fn map_to_canonical(
+        &self,
+        uid: u32,
+        gid: u32,
+    ) -> Result<(u32, u32), crate::VolumeClientError> {
+        match *self {
+            Self::Passthrough => Ok((uid, gid)),
+            Self::Offset {
+                uid_offset,
+                gid_offset,
+            } => {
+                let mapped_uid = uid.checked_add(uid_offset).ok_or_else(|| {
+                    crate::VolumeClientError::InvalidArgument(format!(
+                        "uid {uid} + offset {uid_offset} overflows u32"
+                    ))
+                })?;
+                let mapped_gid = gid.checked_add(gid_offset).ok_or_else(|| {
+                    crate::VolumeClientError::InvalidArgument(format!(
+                        "gid {gid} + offset {gid_offset} overflows u32"
+                    ))
+                })?;
+                Ok((mapped_uid, mapped_gid))
+            }
+            Self::Squash {
+                uid: sq_uid,
+                gid: sq_gid,
+            } => Ok((sq_uid, sq_gid)),
+        }
+    }
+}
+
+pub(crate) fn encode_ownership_map(w: &mut BinWriter, map: &OwnershipMap) {
+    match *map {
+        OwnershipMap::Passthrough => w.put_u8(0),
+        OwnershipMap::Offset {
+            uid_offset,
+            gid_offset,
+        } => {
+            w.put_u8(1);
+            w.put_u32(uid_offset);
+            w.put_u32(gid_offset);
+        }
+        OwnershipMap::Squash { uid, gid } => {
+            w.put_u8(2);
+            w.put_u32(uid);
+            w.put_u32(gid);
+        }
+    }
+}
+
+pub(crate) fn decode_ownership_map(r: &mut BinReader<'_>) -> Result<OwnershipMap, WireError> {
+    match r.get_u8()? {
+        0 => Ok(OwnershipMap::Passthrough),
+        1 => Ok(OwnershipMap::Offset {
+            uid_offset: r.get_u32()?,
+            gid_offset: r.get_u32()?,
+        }),
+        2 => Ok(OwnershipMap::Squash {
+            uid: r.get_u32()?,
+            gid: r.get_u32()?,
+        }),
+        v => Err(WireError::InvalidDiscriminant {
+            field: "ownership_map",
+            value: u64::from(v),
+        }),
+    }
+}
+
 /// Account for the pager relay's 120 KiB complete-frame limit, including RVVM's
 /// header, session and sequence, request tag, directory, epoch and operation count.
 pub(crate) fn dir_batch_prefix_for_relay(ops: &[DirBatchOp]) -> Result<usize, WireError> {
-    const OP_BUDGET: usize = 120 * 1024 - VolumeFrameHeader::WIRE_LEN - (8 + 8 + 2 + 8 + 8 + 4);
+    const HEADER: usize = VolumeFrameHeader::WIRE_LEN + 8 + 8 + 2 + 8 + 8 + 4;
+    const FRAME_LIMIT: usize = 120 * 1024;
     let mut w = BinWriter::new();
     for (index, op) in ops.iter().enumerate() {
         encode_dir_batch_op(&mut w, op)?;
-        if w.buf.len() > OP_BUDGET {
-            return Ok(index.max(1));
+        let frame_len = HEADER + w.buf.len();
+        if frame_len > FRAME_LIMIT {
+            if index == 0 {
+                return Err(WireError::FrameTooLarge {
+                    len: frame_len.try_into().unwrap_or(u32::MAX),
+                    max: FRAME_LIMIT as u32,
+                });
+            }
+            return Ok(index);
         }
     }
     Ok(ops.len())
@@ -1510,7 +1601,11 @@ pub(crate) fn decode_dir_batch_op(r: &mut BinReader<'_>) -> Result<DirBatchOp, W
             name: r.get_string()?,
             target: {
                 let len = r.get_len(1)?;
-                r.take(len)?.to_vec()
+                let target = r.take(len)?;
+                if !valid_symlink_target(target) {
+                    return Err(WireError::InvalidField("invalid symlink target"));
+                }
+                target.to_vec()
             },
             mode: r.get_u32()?,
             uid: r.get_u32()?,
@@ -2114,11 +2209,13 @@ fn encode_response(w: &mut BinWriter, resp: &VolumeResponse) -> Result<(), WireE
             epoch,
             ino_start,
             ino_count,
+            ownership,
         } => {
             w.put_u16(12);
             w.put_u64(*epoch);
             w.put_u64(*ino_start);
             w.put_u32(*ino_count);
+            encode_ownership_map(w, ownership);
         }
         VolumeResponse::DirLeasePendingRecall { holder_job_id } => {
             w.put_u16(13);
@@ -2219,6 +2316,7 @@ fn decode_response(r: &mut BinReader<'_>) -> Result<VolumeResponse, WireError> {
             epoch: r.get_u64()?,
             ino_start: r.get_u64()?,
             ino_count: r.get_u32()?,
+            ownership: decode_ownership_map(r)?,
         }),
         13 => Ok(VolumeResponse::DirLeasePendingRecall {
             holder_job_id: r.get_job_id()?,

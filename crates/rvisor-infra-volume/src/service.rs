@@ -135,6 +135,29 @@ struct VolumeState {
     quiescing: bool,
 }
 
+fn checked_quota_usage(
+    kind: QuotaKind,
+    used: u64,
+    additional: u64,
+    limit: u64,
+) -> Result<u64, VolumeError> {
+    let next = used
+        .checked_add(additional)
+        .ok_or(VolumeError::QuotaExceeded {
+            kind,
+            used: u64::MAX,
+            limit,
+        })?;
+    if limit != 0 && next > limit {
+        return Err(VolumeError::QuotaExceeded {
+            kind,
+            used: next,
+            limit,
+        });
+    }
+    Ok(next)
+}
+
 impl VolumeState {
     fn new(config: VolumeConfig, created_unix_ms: u64, cow_tree: CowVolumeTree) -> Self {
         let (root_uid, root_gid) = config.ownership.map_to_canonical(0, 0).unwrap_or((0, 0));
@@ -178,6 +201,21 @@ impl VolumeState {
         }
     }
 
+    fn recover_tree_root(
+        &mut self,
+        store: &dyn BlobStore,
+        root: BlobId,
+        index: u64,
+    ) -> Result<(), VolumeError> {
+        if let Some(cow) = load_recovery_tree(store, root)? {
+            self.cow_tree = cow;
+        } else {
+            self.cow_tree.committed_root = root;
+            self.cow_tree.committed_log_index = index;
+        }
+        Ok(())
+    }
+
     fn flush_threshold(&self) -> u32 {
         if self.config.flush_threshold_ops == 0 {
             DEFAULT_FLUSH_THRESHOLD_OPS
@@ -215,8 +253,8 @@ impl VolumeState {
         if parent_node.entries.contains_key(name) {
             return Err(VolumeError::AlreadyExists(format!("{parent}/{name}")));
         }
-        self.check_inode_quota(1)?;
-        self.check_byte_quota(size)?;
+        let used_inodes = self.check_inode_quota(1)?;
+        let used_bytes = self.check_byte_quota(size)?;
         let (mapped_uid, mapped_gid) = self.config.ownership.map_to_canonical(uid, gid)?;
         let ino = reserved_inode.unwrap_or_else(|| self.alloc_inode());
         let attr = InodeAttr {
@@ -250,8 +288,8 @@ impl VolumeState {
             p.attr.nlink = p.attr.nlink.saturating_add(1);
         }
         p.attr.mtime_unix_ms = now_ms;
-        self.used_inodes += 1;
-        self.used_bytes += size;
+        self.used_inodes = used_inodes;
+        self.used_bytes = used_bytes;
         self.mark_dirty_inode(parent);
         self.mark_dirty_inode(ino);
         Ok(attr)
@@ -297,33 +335,35 @@ impl VolumeState {
         holders.into_iter().collect()
     }
 
-    fn check_inode_quota(&self, additional: u64) -> Result<(), VolumeError> {
-        if self.config.max_inodes == 0 {
-            return Ok(());
-        }
-        let next = self.used_inodes.saturating_add(additional);
-        if next > self.config.max_inodes {
-            return Err(VolumeError::QuotaExceeded {
-                kind: QuotaKind::Inodes,
-                used: next,
-                limit: self.config.max_inodes,
-            });
-        }
-        Ok(())
+    fn check_inode_quota(&self, additional: u64) -> Result<u64, VolumeError> {
+        checked_quota_usage(
+            QuotaKind::Inodes,
+            self.used_inodes,
+            additional,
+            self.config.max_inodes,
+        )
     }
 
-    fn check_byte_quota(&self, additional: u64) -> Result<(), VolumeError> {
-        if self.config.max_bytes == 0 {
-            return Ok(());
-        }
-        let next = self.used_bytes.saturating_add(additional);
-        if next > self.config.max_bytes {
-            return Err(VolumeError::QuotaExceeded {
-                kind: QuotaKind::Bytes,
-                used: next,
-                limit: self.config.max_bytes,
-            });
-        }
+    fn check_byte_quota(&self, additional: u64) -> Result<u64, VolumeError> {
+        checked_quota_usage(
+            QuotaKind::Bytes,
+            self.used_bytes,
+            additional,
+            self.config.max_bytes,
+        )
+    }
+
+    fn return_inode_quota(&mut self, size: u64) -> Result<(), VolumeError> {
+        let inodes = self
+            .used_inodes
+            .checked_sub(1)
+            .ok_or_else(|| VolumeError::CorruptLog("inode quota underflow".into()))?;
+        let bytes = self
+            .used_bytes
+            .checked_sub(size)
+            .ok_or_else(|| VolumeError::CorruptLog("byte quota underflow".into()))?;
+        self.used_inodes = inodes;
+        self.used_bytes = bytes;
         Ok(())
     }
 
@@ -336,11 +376,15 @@ impl VolumeState {
         }
     }
 
-    fn conflicting_dir_lease(&self, dir_inode: InodeId, caller: JobId) -> Option<(InodeId, JobId)> {
+    fn dir_lease_for(&self, dir_inode: InodeId) -> Option<&DirLeaseState> {
         let &root_dir = self.dir_lease_owner_by_inode.get(&dir_inode)?;
-        let dl = self.dir_leases.get(&root_dir)?;
+        self.dir_leases.get(&root_dir)
+    }
+
+    fn conflicting_dir_lease(&self, dir_inode: InodeId, caller: JobId) -> Option<(InodeId, JobId)> {
+        let dl = self.dir_lease_for(dir_inode)?;
         if dl.job_id != caller {
-            Some((root_dir, dl.job_id))
+            Some((dl.dir_inode, dl.job_id))
         } else {
             None
         }
@@ -1436,7 +1480,7 @@ impl VolumeService {
                         "volume snapshot applied_index {decoded_idx} != provider index {snap_idx}"
                     )));
                 }
-                hydrate_cow_trees_from_store(&mut restored, &*self.store);
+                hydrate_cow_trees_from_store(&mut restored, &*self.store)?;
                 let tail = self.log.replay_from(snap_idx.saturating_add(1))?;
                 let compacted_after = self.log.compacted_up_to();
                 self.check_not_fatal()?;
@@ -3091,8 +3135,8 @@ impl VolumeService {
                 .collect()
         };
 
-        let mut files = Vec::with_capacity(resolved_objs.len());
-        let cap = DEFAULT_BLOB_CAP as u64;
+        let mut paths = Vec::with_capacity(resolved_objs.len());
+        let mut conflicts = BTreeMap::new();
 
         for obj in resolved_objs {
             let stripped = obj
@@ -3115,23 +3159,39 @@ impl VolumeService {
                 validate_name(seg)?;
             }
 
-            // An import only installs regular files. Refuse a symlink collision before
-            // recording a command that would fail during replay.
             let mut node = dir;
-            for (i, segment) in rel_path.iter().enumerate() {
+            for segment in &rel_path {
+                if let Some(lease) = vol.dir_lease_for(node.attr.inode) {
+                    conflicts.insert(lease.dir_inode, lease.job_id);
+                }
                 let Some(child) = node.entries.get(segment) else {
                     break;
                 };
-                let parent = node.attr.inode;
                 node = &vol.inodes[child];
-                if i + 1 < rel_path.len() && node.attr.kind != FileKind::Directory {
-                    return Err(VolumeError::NotDir(*child));
-                }
-                if node.attr.kind == FileKind::Symlink {
-                    return Err(VolumeError::AlreadyExists(format!("{parent}/{segment}")));
-                }
             }
 
+            paths.push((obj, rel_path));
+        }
+        if let Some((&dir_inode, &holder_job_id)) = conflicts.first_key_value() {
+            let now = self.clock.now_unix_ms();
+            for root in conflicts.keys() {
+                self.issue_dir_recall_locked(
+                    state,
+                    volume_id,
+                    *root,
+                    RecallReason::DirMutation,
+                    now,
+                )?;
+            }
+            return Err(VolumeError::DirLeasePendingRecall {
+                dir_inode,
+                holder_job_id,
+            });
+        }
+
+        let cap = DEFAULT_BLOB_CAP as u64;
+        let mut files = Vec::with_capacity(paths.len());
+        for (obj, rel_path) in paths {
             let mut extents = Vec::new();
             if obj.size > 0 {
                 if eager {
@@ -3186,11 +3246,9 @@ impl VolumeService {
             });
         }
 
-        let total_new_bytes: u64 = files.iter().map(|f| f.size).sum();
-        vol.check_byte_quota(total_new_bytes)?;
-        vol.check_inode_quota(files.len() as u64)?;
-
         let now = self.clock.now_unix_ms();
+        // Validate in command order, using the same mutations as WAL replay.
+        apply_import(&mut vol.clone(), target_dir, now, &files)?;
         let (_, resp) = self.append_and_apply_locked(
             state,
             LogCommand::ApplyImport {
@@ -3505,11 +3563,140 @@ fn validate_mutating_request(
 // Deterministic state-machine application (live + WAL replay)
 // ---------------------------------------------------------------------------
 
+fn apply_import(
+    vol: &mut VolumeState,
+    target_dir: InodeId,
+    now_unix_ms: u64,
+    files: &[ResolvedImportFile],
+) -> Result<VolumeResponse, VolumeError> {
+    let (uid, gid) = vol.config.ownership.map_to_canonical(0, 0)?;
+    let mut files_imported = 0u64;
+    let mut dirs_created = 0u64;
+    let mut bytes_imported = 0u64;
+
+    for file in files {
+        let mut cur_dir = target_dir;
+        let depth = file.rel_path.len();
+        for dir_name in &file.rel_path[..depth - 1] {
+            let existing = vol
+                .inodes
+                .get(&cur_dir)
+                .and_then(|d| d.entries.get(dir_name).copied());
+            if let Some(child_ino) = existing {
+                let child = vol
+                    .inodes
+                    .get(&child_ino)
+                    .ok_or_else(|| VolumeError::NotFound(format!("inode {child_ino}")))?;
+                if child.attr.kind != FileKind::Directory {
+                    return Err(VolumeError::NotDir(child_ino));
+                }
+                cur_dir = child_ino;
+            } else {
+                cur_dir = vol
+                    .create_directory_or_symlink(
+                        cur_dir,
+                        dir_name,
+                        0o755,
+                        0,
+                        0,
+                        now_unix_ms,
+                        None,
+                        None,
+                    )?
+                    .inode;
+                dirs_created += 1;
+            }
+        }
+
+        let file_name = &file.rel_path[depth - 1];
+        let existing = vol
+            .inodes
+            .get(&cur_dir)
+            .and_then(|d| d.entries.get(file_name).copied());
+
+        if let Some(old_ino) = existing {
+            let existing = &vol.inodes[&old_ino];
+            if existing.attr.kind == FileKind::Symlink {
+                return Err(VolumeError::AlreadyExists(format!("{cur_dir}/{file_name}")));
+            }
+            if existing.attr.kind == FileKind::Directory {
+                return Err(VolumeError::IsDir(old_ino));
+            }
+            let old_size = existing.attr.size;
+            if file.size > old_size {
+                vol.check_byte_quota(file.size - old_size)?;
+                vol.used_bytes += file.size - old_size;
+            } else {
+                vol.used_bytes = vol.used_bytes.saturating_sub(old_size - file.size);
+            }
+            let mut extents = BTreeMap::new();
+            for delta in &file.extents {
+                vol.record_backing_blobs(&delta.backing);
+                apply_extent_delta(&mut extents, delta.clone())?;
+            }
+            if let Some(node) = vol.inodes.get_mut(&old_ino) {
+                node.extents = extents;
+                node.attr.size = file.size;
+                node.attr.mtime_unix_ms = file.mtime_unix_ms;
+            }
+            vol.mark_dirty_inode(old_ino);
+        } else {
+            vol.check_inode_quota(1)?;
+            vol.check_byte_quota(file.size)?;
+            let new_ino = vol.alloc_inode();
+            let mut extents = BTreeMap::new();
+            for delta in &file.extents {
+                vol.record_backing_blobs(&delta.backing);
+                apply_extent_delta(&mut extents, delta.clone())?;
+            }
+            vol.inodes.insert(
+                new_ino,
+                TreeInode {
+                    attr: InodeAttr {
+                        symlink_target: None,
+                        inode: new_ino,
+                        parent: cur_dir,
+                        kind: FileKind::Regular,
+                        mode: 0o644,
+                        uid,
+                        gid,
+                        size: file.size,
+                        mtime_unix_ms: file.mtime_unix_ms,
+                        atime_unix_ms: now_unix_ms,
+                        nlink: 1,
+                    },
+                    entries: BTreeMap::new(),
+                    extents,
+                },
+            );
+            if let Some(parent_node) = vol.inodes.get_mut(&cur_dir) {
+                parent_node.entries.insert(file_name.clone(), new_ino);
+                parent_node.attr.mtime_unix_ms = now_unix_ms;
+            }
+            vol.used_inodes += 1;
+            vol.used_bytes += file.size;
+            vol.mark_dirty_inode(cur_dir);
+            vol.mark_dirty_inode(new_ino);
+        }
+
+        files_imported += 1;
+        bytes_imported = bytes_imported.checked_add(file.size).ok_or_else(|| {
+            VolumeError::InvalidArgument("import byte count overflows u64".into())
+        })?;
+    }
+
+    Ok(VolumeResponse::ImportBucket {
+        files_imported,
+        dirs_created,
+        bytes_imported,
+    })
+}
+
 fn apply_log_command(
     state: &mut ServiceState,
     store: &dyn BlobStore,
     config: &VolumeServiceConfig,
-    log_index: u64,
+    _log_index: u64,
     cmd: LogCommand,
     is_replay: bool,
 ) -> Result<VolumeResponse, VolumeError> {
@@ -3521,13 +3708,11 @@ fn apply_log_command(
             created_unix_ms,
         } => {
             let cow_tree = if !initial_root_blob.is_zero() {
-                VolumeTreeSnapshot::load(store, initial_root_blob)
-                    .map(|(_, cow)| cow)
-                    .unwrap_or(CowVolumeTree {
-                        shard_blobs: BTreeMap::new(),
-                        committed_root: initial_root_blob,
-                        committed_log_index: 0,
-                    })
+                load_recovery_tree(store, initial_root_blob)?.unwrap_or(CowVolumeTree {
+                    shard_blobs: BTreeMap::new(),
+                    committed_root: initial_root_blob,
+                    committed_log_index: 0,
+                })
             } else {
                 CowVolumeTree::default()
             };
@@ -3912,6 +4097,9 @@ fn apply_log_command(
                 .volumes
                 .get_mut(&volume_id)
                 .ok_or(VolumeError::NoSuchVolume(volume_id))?;
+            if is_replay {
+                vol.recover_tree_root(store, root_blob, snap_log_index)?;
+            }
             vol.quiescing = false;
             vol.next_snapshot_id = vol.next_snapshot_id.max(snapshot_id.saturating_add(1));
             vol.snapshots.push(SnapshotRecord {
@@ -3923,14 +4111,6 @@ fn apply_log_command(
             vol.dirty_shards.clear();
             vol.dirty_ops = 0;
             vol.unflushed_tail_blobs.clear();
-            if is_replay {
-                if let Ok((_, cow)) = VolumeTreeSnapshot::load(store, root_blob) {
-                    vol.cow_tree = cow;
-                } else {
-                    vol.cow_tree.committed_root = root_blob;
-                    vol.cow_tree.committed_log_index = snap_log_index;
-                }
-            }
             state.bump_root_set_epoch();
             Ok(VolumeResponse::Snapshot {
                 snapshot_id,
@@ -3947,17 +4127,12 @@ fn apply_log_command(
                 .volumes
                 .get_mut(&volume_id)
                 .ok_or(VolumeError::NoSuchVolume(volume_id))?;
+            if is_replay {
+                vol.recover_tree_root(store, root_blob, flushed_idx)?;
+            }
             vol.dirty_shards.clear();
             vol.dirty_ops = 0;
             vol.unflushed_tail_blobs.clear();
-            if is_replay {
-                if let Ok((_, cow)) = VolumeTreeSnapshot::load(store, root_blob) {
-                    vol.cow_tree = cow;
-                } else {
-                    vol.cow_tree.committed_root = root_blob;
-                    vol.cow_tree.committed_log_index = flushed_idx;
-                }
-            }
             state.bump_root_set_epoch();
             Ok(VolumeResponse::Unit)
         }
@@ -4011,146 +4186,11 @@ fn apply_log_command(
                 .get_mut(&volume_id)
                 .ok_or(VolumeError::NoSuchVolume(volume_id))?;
             let tail_len_before = vol.unflushed_tail_blobs.len();
-            let (uid, gid) = vol.config.ownership.map_to_canonical(0, 0)?;
-            let mut files_imported = 0u64;
-            let mut dirs_created = 0u64;
-            let mut bytes_imported = 0u64;
-
-            for file in files {
-                let mut cur_dir = target_dir;
-                let depth = file.rel_path.len();
-                for dir_name in &file.rel_path[..depth - 1] {
-                    let existing = vol
-                        .inodes
-                        .get(&cur_dir)
-                        .and_then(|d| d.entries.get(dir_name).copied());
-                    if let Some(child_ino) = existing {
-                        let child = vol
-                            .inodes
-                            .get(&child_ino)
-                            .ok_or_else(|| VolumeError::NotFound(format!("inode {child_ino}")))?;
-                        if child.attr.kind != FileKind::Directory {
-                            return Err(VolumeError::NotDir(child_ino));
-                        }
-                        cur_dir = child_ino;
-                    } else {
-                        vol.check_inode_quota(1)?;
-                        let new_dir = vol.alloc_inode();
-                        vol.inodes.insert(
-                            new_dir,
-                            TreeInode {
-                                attr: InodeAttr {
-                                    symlink_target: None,
-                                    inode: new_dir,
-                                    parent: cur_dir,
-                                    kind: FileKind::Directory,
-                                    mode: 0o755,
-                                    uid,
-                                    gid,
-                                    size: 0,
-                                    mtime_unix_ms: now_unix_ms,
-                                    atime_unix_ms: now_unix_ms,
-                                    nlink: 2,
-                                },
-                                entries: BTreeMap::new(),
-                                extents: BTreeMap::new(),
-                            },
-                        );
-                        if let Some(parent_node) = vol.inodes.get_mut(&cur_dir) {
-                            parent_node.entries.insert(dir_name.clone(), new_dir);
-                            parent_node.attr.nlink = parent_node.attr.nlink.saturating_add(1);
-                            parent_node.attr.mtime_unix_ms = now_unix_ms;
-                        }
-                        vol.used_inodes += 1;
-                        vol.mark_dirty_inode(cur_dir);
-                        vol.mark_dirty_inode(new_dir);
-                        dirs_created += 1;
-                        cur_dir = new_dir;
-                    }
-                }
-
-                let file_name = &file.rel_path[depth - 1];
-                let existing = vol
-                    .inodes
-                    .get(&cur_dir)
-                    .and_then(|d| d.entries.get(file_name).copied());
-
-                if let Some(old_ino) = existing {
-                    let existing = &vol.inodes[&old_ino];
-                    if existing.attr.kind == FileKind::Symlink {
-                        return Err(VolumeError::AlreadyExists(format!("{cur_dir}/{file_name}")));
-                    }
-                    let old_size = existing.attr.size;
-                    if file.size > old_size {
-                        vol.check_byte_quota(file.size - old_size)?;
-                        vol.used_bytes += file.size - old_size;
-                    } else {
-                        vol.used_bytes = vol.used_bytes.saturating_sub(old_size - file.size);
-                    }
-                    let mut extents = BTreeMap::new();
-                    for delta in file.extents {
-                        vol.record_backing_blobs(&delta.backing);
-                        apply_extent_delta(&mut extents, delta)?;
-                    }
-                    if let Some(node) = vol.inodes.get_mut(&old_ino) {
-                        node.extents = extents;
-                        node.attr.size = file.size;
-                        node.attr.mtime_unix_ms = file.mtime_unix_ms;
-                    }
-                    vol.mark_dirty_inode(old_ino);
-                } else {
-                    vol.check_inode_quota(1)?;
-                    vol.check_byte_quota(file.size)?;
-                    let new_ino = vol.alloc_inode();
-                    let mut extents = BTreeMap::new();
-                    for delta in file.extents {
-                        vol.record_backing_blobs(&delta.backing);
-                        apply_extent_delta(&mut extents, delta)?;
-                    }
-                    vol.inodes.insert(
-                        new_ino,
-                        TreeInode {
-                            attr: InodeAttr {
-                                symlink_target: None,
-                                inode: new_ino,
-                                parent: cur_dir,
-                                kind: FileKind::Regular,
-                                mode: 0o644,
-                                uid,
-                                gid,
-                                size: file.size,
-                                mtime_unix_ms: file.mtime_unix_ms,
-                                atime_unix_ms: now_unix_ms,
-                                nlink: 1,
-                            },
-                            entries: BTreeMap::new(),
-                            extents,
-                        },
-                    );
-                    if let Some(parent_node) = vol.inodes.get_mut(&cur_dir) {
-                        parent_node.entries.insert(file_name.clone(), new_ino);
-                        parent_node.attr.mtime_unix_ms = now_unix_ms;
-                    }
-                    vol.used_inodes += 1;
-                    vol.used_bytes += file.size;
-                    vol.mark_dirty_inode(cur_dir);
-                    vol.mark_dirty_inode(new_ino);
-                }
-
-                files_imported += 1;
-                bytes_imported += file.size;
-            }
-
-            let tail_changed = vol.unflushed_tail_blobs.len() != tail_len_before;
-            if tail_changed {
+            let response = apply_import(vol, target_dir, now_unix_ms, &files)?;
+            if vol.unflushed_tail_blobs.len() != tail_len_before {
                 state.bump_root_set_epoch();
             }
-            let _ = log_index;
-            Ok(VolumeResponse::ImportBucket {
-                files_imported,
-                dirs_created,
-                bytes_imported,
-            })
+            Ok(response)
         }
         LogCommand::ExportMaterialized {
             rewritten_snapshots,
@@ -4331,6 +4371,7 @@ fn apply_volume_mutation(
                 return Err(VolumeError::IsDir(child_ino));
             }
 
+            vol.return_inode_quota(child_size)?;
             if let Some(p) = vol.inodes.get_mut(parent) {
                 p.entries.remove(name);
                 if *is_dir {
@@ -4342,8 +4383,6 @@ fn apply_volume_mutation(
             vol.file_leases.remove(&child_ino);
             vol.locks.remove(&child_ino);
             vol.remove_dir_lease(child_ino);
-            vol.used_inodes = vol.used_inodes.saturating_sub(1);
-            vol.used_bytes = vol.used_bytes.saturating_sub(child_size);
             vol.mark_dirty_inode(*parent);
             vol.mark_dirty_inode(child_ino);
             Ok(VolumeResponse::Unit)
@@ -4439,12 +4478,11 @@ fn apply_volume_mutation(
             // Apply atomic cross-directory rename.
             if let Some(dst_ino) = dst_existing {
                 let removed_size = vol.inodes.get(&dst_ino).map_or(0, |n| n.attr.size);
+                vol.return_inode_quota(removed_size)?;
                 vol.inodes.remove(&dst_ino);
                 vol.file_leases.remove(&dst_ino);
                 vol.locks.remove(&dst_ino);
                 vol.remove_dir_lease(dst_ino);
-                vol.used_inodes = vol.used_inodes.saturating_sub(1);
-                vol.used_bytes = vol.used_bytes.saturating_sub(removed_size);
                 vol.mark_dirty_inode(dst_ino);
             }
 
@@ -4854,6 +4892,7 @@ fn apply_volume_mutation(
                 && existing.job_id == job_id
             {
                 return Ok(VolumeResponse::DirLeaseGranted {
+                    ownership: vol.config.ownership,
                     epoch: existing.epoch,
                     ino_start: existing.ino_start,
                     ino_count: existing.ino_count,
@@ -4884,6 +4923,7 @@ fn apply_volume_mutation(
             vol.dir_lease_owner_by_inode.insert(*dir_inode, *dir_inode);
 
             Ok(VolumeResponse::DirLeaseGranted {
+                ownership: vol.config.ownership,
                 epoch,
                 ino_start,
                 ino_count: *reserved_ino_count,
@@ -5134,6 +5174,7 @@ fn apply_volume_mutation(
                         } else if kind == FileKind::Directory {
                             return Err(VolumeError::IsDir(child_ino));
                         }
+                        vol.return_inode_quota(size)?;
                         if let Some(p_mut) = vol.inodes.get_mut(parent) {
                             p_mut.entries.remove(name);
                             if *is_dir {
@@ -5148,8 +5189,6 @@ fn apply_volume_mutation(
                             dl.nested_dirs.remove(&child_ino);
                         }
                         vol.dir_lease_owner_by_inode.remove(&child_ino);
-                        vol.used_inodes = vol.used_inodes.saturating_sub(1);
-                        vol.used_bytes = vol.used_bytes.saturating_sub(size);
                         vol.mark_dirty_inode(*parent);
                         vol.mark_dirty_inode(child_ino);
                         applied += 1;
@@ -5378,16 +5417,30 @@ pub const VOLUME_RAFT_SNAPSHOT_VERSION: u16 = 4;
 const SNAPSHOT_MIN_BYTES: usize = 4 + 2 + 8 + 8 + 4;
 const MAX_SNAPSHOT_SYNC_RETRIES: usize = 8;
 
-fn hydrate_cow_trees_from_store(state: &mut ServiceState, store: &dyn BlobStore) {
+fn load_recovery_tree(
+    store: &dyn BlobStore,
+    root: BlobId,
+) -> Result<Option<CowVolumeTree>, VolumeError> {
+    match VolumeTreeSnapshot::load(store, root) {
+        Ok((_, cow)) => Ok(Some(cow)),
+        Err(err @ VolumeError::Wire(WireError::UnsupportedVersion(_))) => Err(err),
+        Err(_) => Ok(None),
+    }
+}
+
+fn hydrate_cow_trees_from_store(
+    state: &mut ServiceState,
+    store: &dyn BlobStore,
+) -> Result<(), VolumeError> {
     for vol in state.volumes.values_mut() {
         if vol.cow_tree.committed_root.is_zero() {
             continue;
         }
-        match VolumeTreeSnapshot::load(store, vol.cow_tree.committed_root) {
-            Ok((_, cow)) => {
+        match load_recovery_tree(store, vol.cow_tree.committed_root)? {
+            Some(cow) => {
                 vol.cow_tree = cow;
             }
-            Err(_) => {
+            None => {
                 // Fail-safe: mark every live inode's shard dirty and clear any partial shard
                 // table so a subsequent `flush_volume` emits a complete tree instead of silently
                 // dropping unchanged shards.
@@ -5398,6 +5451,7 @@ fn hydrate_cow_trees_from_store(state: &mut ServiceState, store: &dyn BlobStore)
             }
         }
     }
+    Ok(())
 }
 
 fn load_service_state_from_log(
@@ -5418,7 +5472,7 @@ fn load_service_state_from_log(
                         "volume snapshot applied_index {decoded_idx} != provider index {snap_idx}"
                     )));
                 }
-                hydrate_cow_trees_from_store(&mut restored, store);
+                hydrate_cow_trees_from_store(&mut restored, store)?;
                 (restored, snap_idx)
             }
             _ => (ServiceState::new(), 0),

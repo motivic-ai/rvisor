@@ -1214,6 +1214,7 @@ impl MockVolumeServer {
                         // Match service.rs:4457-4465: same-job re-acquire returns the same
                         // epoch and range without clearing any pending recall.
                         return Ok(VolumeResponse::DirLeaseGranted {
+                            ownership: Default::default(),
                             epoch: existing.epoch,
                             ino_start: existing.ino_start,
                             ino_count: (existing.ino_end - existing.ino_start) as u32,
@@ -1250,6 +1251,7 @@ impl MockVolumeServer {
                 );
                 st.dir_lease_owner_by_inode.insert(dir_inode, dir_inode);
                 Ok(VolumeResponse::DirLeaseGranted {
+                    ownership: Default::default(),
                     epoch,
                     ino_start,
                     ino_count: reserved_ino_count,
@@ -6624,6 +6626,7 @@ fn reconnect_replayed_acquire_does_not_overwrite_newer_tracked_epoch() {
         .unwrap()
         .acquire_dir_override_responses
         .push_back(VolumeResponse::DirLeaseGranted {
+            ownership: Default::default(),
             epoch: d1,
             ino_start: 1000,
             ino_count: 16,
@@ -14751,4 +14754,117 @@ fn release_idle_leases_rules_stale_epoch_errors_and_short_circuit() {
     assert!(final_snap.held_file_leases.is_empty(), "{final_snap:?}");
     assert!(final_snap.dirty_inodes.is_empty(), "{final_snap:?}");
     assert!(final_snap.open_handles.is_empty(), "{final_snap:?}");
+}
+
+#[test]
+fn recall_splits_file_only_suffix_after_publishing_a_long_link() {
+    let server = MockVolumeServer::new(1);
+    let blobs = MockBlobStore::new();
+    let config = MountConfig::new(1, JobId::new(0, 1), PlacementEpoch(1)).with_dir_lease_config(
+        DirLeaseConfig {
+            max_batch_age: Duration::from_secs(3600),
+            ..DirLeaseConfig::default()
+        },
+    );
+    let mount = SharedVolumeMount::mount(config, server.clone(), blobs.clone(), blobs).unwrap();
+    let epoch = mount.acquire_dir_lease(ROOT_INODE).unwrap();
+    mount
+        .symlink(ROOT_INODE, "link", &vec![1; 4095], 0o777, 0, 0)
+        .unwrap();
+    let data = vec![3; 1200 * 4096];
+    for name in ["a", "b", "c"] {
+        let ino = mount.create(ROOT_INODE, name, 0o644, 0, 0).unwrap().inode;
+        let h = mount.open(ino, OpenFlags::WRITE_ONLY).unwrap();
+        mount.write(h, 0, &data).unwrap();
+    }
+    mount.handle_dir_recall(ROOT_INODE, epoch).unwrap();
+    let mut counts = Vec::new();
+    for envelope in server.rpc_log() {
+        if let VolumeRequest::PublishDirBatch { ops, .. } = &envelope.request {
+            counts.push(ops.len());
+            let size = rvisor_warden_volume::VolumeMessage::Request(VolumeRequestEnvelope {
+                session_id: envelope._session_id,
+                seq: envelope.seq,
+                request: envelope.request,
+            })
+            .encode_frame(1)
+            .unwrap()
+            .len();
+            assert!(size <= 120 * 1024, "relay frame has {size} bytes");
+        }
+    }
+    assert_eq!(counts.iter().sum::<usize>(), 4);
+}
+
+#[test]
+fn oversized_single_file_batch_preserves_pending_data_without_sending_a_frame() {
+    let server = MockVolumeServer::new(1);
+    let blobs = MockBlobStore::new();
+    let mount = SharedVolumeMount::mount(
+        MountConfig::new(1, JobId::new(0, 1), PlacementEpoch(1)),
+        server.clone(),
+        blobs.clone(),
+        blobs,
+    )
+    .unwrap();
+    mount.acquire_dir_lease(ROOT_INODE).unwrap();
+    let ino = mount
+        .create(ROOT_INODE, "large", 0o644, 0, 0)
+        .unwrap()
+        .inode;
+    let h = mount.open(ino, OpenFlags::WRITE_ONLY).unwrap();
+    mount.write(h, 0, &vec![5; 2200 * 4096]).unwrap();
+    assert!(matches!(
+        mount.flush_dir_batch(ROOT_INODE),
+        Err(VolumeClientError::Wire(
+            rvisor_protocol::WireError::FrameTooLarge { .. }
+        ))
+    ));
+    assert_eq!(mount.pending_dir_ops(ROOT_INODE), 1);
+    assert!(server.lookup_child(ROOT_INODE, "large").is_none());
+    assert!(
+        server
+            .rpc_log()
+            .iter()
+            .all(|call| !matches!(call.request, VolumeRequest::PublishDirBatch { .. }))
+    );
+    mount.truncate(ino, 4096).unwrap();
+    assert_eq!(mount.flush_dir_batch(ROOT_INODE).unwrap(), 1);
+    mount.close(h).unwrap();
+    let reader = mount.open(ino, OpenFlags::READ_ONLY).unwrap();
+    assert_eq!(mount.read(reader, 0, 4096).unwrap(), vec![5; 4096]);
+    mount.close(reader).unwrap();
+}
+
+#[test]
+fn checkpoint_decode_rejects_invalid_pending_symlink_targets() {
+    let server = MockVolumeServer::new(1);
+    let blobs = MockBlobStore::new();
+    let mount = SharedVolumeMount::mount(
+        MountConfig::new(1, JobId::new(0, 1), PlacementEpoch(1)),
+        server,
+        blobs.clone(),
+        blobs,
+    )
+    .unwrap();
+    mount.acquire_dir_lease(ROOT_INODE).unwrap();
+    mount
+        .symlink(ROOT_INODE, "link", b"pending-target", 0o777, 0, 0)
+        .unwrap();
+    let snapshot = mount.export_mount_state().encode().unwrap();
+    let start = snapshot
+        .windows(14)
+        .position(|v| v == b"pending-target")
+        .unwrap();
+    for invalid in [b"\0ending-target".to_vec(), vec![], vec![b'x'; 4096]] {
+        let mut bad = snapshot.clone();
+        bad[start - 4..start].copy_from_slice(&(invalid.len() as u32).to_le_bytes());
+        bad.splice(start..start + 14, invalid);
+        assert!(matches!(
+            VolumeMountSnapshot::decode(&bad),
+            Err(rvisor_protocol::WireError::InvalidField(
+                "invalid symlink target"
+            ))
+        ));
+    }
 }

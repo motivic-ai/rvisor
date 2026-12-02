@@ -2523,6 +2523,7 @@ mod tests {
                 VolumeRequest::AcquireDirLease {
                     reserved_ino_count, ..
                 } => Ok(VolumeResponse::DirLeaseGranted {
+                    ownership: Default::default(),
                     epoch: 1,
                     ino_start: 100,
                     ino_count: reserved_ino_count.max(1),
@@ -2992,55 +2993,93 @@ mod tests {
                     let ino_start = 100u64.max(st.next_ino);
                     st.next_ino = ino_start + u64::from(count);
                     Ok(VolumeResponse::DirLeaseGranted {
+                        ownership: Default::default(),
                         epoch,
                         ino_start,
                         ino_count: count,
                     })
                 }
+                VolumeRequest::ReleaseDirLease { .. } => Ok(VolumeResponse::Unit),
                 VolumeRequest::PublishDirBatch { ops, .. } => {
                     st.publish_dir_batch_calls += 1;
                     let mut applied = 0u32;
                     for op in ops {
-                        if let crate::proto::DirBatchOp::CreateFile {
-                            parent,
+                        let (parent, inode, name, mode, uid, gid, size, mtime_unix_ms, target) =
+                            match op {
+                                crate::proto::DirBatchOp::CreateFile {
+                                    parent,
+                                    inode,
+                                    name,
+                                    mode,
+                                    uid,
+                                    gid,
+                                    size,
+                                    mtime_unix_ms,
+                                    ..
+                                } => (
+                                    parent,
+                                    inode,
+                                    name,
+                                    mode,
+                                    uid,
+                                    gid,
+                                    size,
+                                    mtime_unix_ms,
+                                    None,
+                                ),
+                                crate::proto::DirBatchOp::Symlink {
+                                    parent,
+                                    inode,
+                                    name,
+                                    mode,
+                                    uid,
+                                    gid,
+                                    target,
+                                    mtime_unix_ms,
+                                } => (
+                                    parent,
+                                    inode,
+                                    name,
+                                    mode,
+                                    uid,
+                                    gid,
+                                    target.len() as u64,
+                                    mtime_unix_ms,
+                                    Some(target),
+                                ),
+                                _ => continue,
+                            };
+                        let attr = InodeAttr {
+                            kind: if target.is_some() {
+                                VolFileKind::Symlink
+                            } else {
+                                VolFileKind::Regular
+                            },
+                            symlink_target: target,
                             inode,
-                            name,
+                            parent,
                             mode,
                             uid,
                             gid,
                             size,
                             mtime_unix_ms,
-                            ..
-                        } = op
-                        {
-                            let attr = InodeAttr {
-                                symlink_target: None,
-                                inode,
-                                parent,
-                                kind: VolFileKind::Regular,
-                                mode,
-                                uid,
-                                gid,
-                                size,
-                                mtime_unix_ms,
-                                atime_unix_ms: mtime_unix_ms,
-                                nlink: 1,
-                            };
-                            st.inodes.insert(
-                                inode,
-                                UnitServerInode {
-                                    attr,
-                                    children: HashMap::new(),
-                                    extents: Vec::new(),
-                                },
-                            );
-                            st.inodes
-                                .get_mut(&parent)
-                                .unwrap()
-                                .children
-                                .insert(name, inode);
-                            applied += 1;
-                        }
+                            atime_unix_ms: mtime_unix_ms,
+                            nlink: 1,
+                        };
+                        st.inodes.insert(
+                            inode,
+                            UnitServerInode {
+                                attr,
+                                children: HashMap::new(),
+                                extents: Vec::new(),
+                            },
+                        );
+                        st.inodes
+                            .get_mut(&parent)
+                            .unwrap()
+                            .children
+                            .insert(name, inode);
+                        applied += 1;
                     }
                     Ok(VolumeResponse::PublishDirBatch { applied })
                 }
@@ -3053,6 +3092,37 @@ mod tests {
         fn drain_recalls(&self) -> Result<Vec<RecallNotice>, VolumeClientError> {
             Ok(Vec::new())
         }
+    }
+
+    #[test]
+    fn recall_during_create_does_not_resurrect_the_unpublished_cache_entry() {
+        let transport = UnitMockTransport::new();
+        let mount = |id| {
+            Arc::new(
+                SharedVolumeMount::mount(
+                    MountConfig::new(501, JobId::new(1, id), PlacementEpoch(1)),
+                    transport.clone(),
+                    StubBlobs,
+                    StubBlobs,
+                )
+                .unwrap(),
+            )
+        };
+        let writer = mount(1);
+        let other = mount(2);
+        let epoch = writer.acquire_dir_lease(ROOT_INODE).unwrap();
+        let recalling = writer.clone();
+        *writer.after_leased_create.lock().unwrap() = Some(Box::new(move || {
+            recalling.handle_dir_recall(ROOT_INODE, epoch).unwrap();
+            other.unlink(ROOT_INODE, "link", false).unwrap();
+        }));
+        let link = writer
+            .symlink(ROOT_INODE, "link", b"s", 0o777, 0, 0)
+            .unwrap();
+        assert!(matches!(
+            writer.getattr(link.inode),
+            Err(VolumeClientError::NotFound(_))
+        ));
     }
 
     struct UnitBlobs {

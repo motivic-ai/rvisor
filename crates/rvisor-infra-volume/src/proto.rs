@@ -807,6 +807,7 @@ pub enum VolumeResponse {
         epoch: DirLeaseEpoch,
         ino_start: InodeId,
         ino_count: u32,
+        ownership: OwnershipMap,
     },
     DirLeasePendingRecall {
         holder_job_id: JobId,
@@ -2646,11 +2647,13 @@ pub(crate) fn encode_response(w: &mut BinWriter, resp: &VolumeResponse) -> Resul
             epoch,
             ino_start,
             ino_count,
+            ownership,
         } => {
             w.put_u16(12);
             w.put_u64(*epoch);
             w.put_u64(*ino_start);
             w.put_u32(*ino_count);
+            encode_ownership_map(w, ownership);
         }
         VolumeResponse::DirLeasePendingRecall { holder_job_id } => {
             w.put_u16(13);
@@ -2836,6 +2839,7 @@ pub(crate) fn decode_response(r: &mut BinReader<'_>) -> Result<VolumeResponse, W
             epoch: r.get_u64()?,
             ino_start: r.get_u64()?,
             ino_count: r.get_u32()?,
+            ownership: decode_ownership_map(r)?,
         }),
         13 => Ok(VolumeResponse::DirLeasePendingRecall {
             holder_job_id: r.get_job_id()?,

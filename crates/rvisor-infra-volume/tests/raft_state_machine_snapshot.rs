@@ -3088,3 +3088,43 @@ fn three_node_raft_pause_clears_on_newer_epoch_prunes_on_tick_and_survives_snaps
         VolumeResponse::LeaseGranted { .. }
     ));
 }
+
+#[test]
+fn snapshot_hydration_rejects_an_unsupported_tree_payload() {
+    let cluster = StatefulVolumeCluster::start("hydrate-version", 1, WalDurability::InMemory);
+    let node = cluster.wait_for_leader(ELECTION_TIMEOUT, None).unwrap();
+    let log = Arc::new(RaftVolumeLog::from_node(node));
+    let open = || {
+        VolumeService::open(
+            cluster.blob_store.clone(),
+            log.clone(),
+            Arc::new(SystemClock),
+            None,
+            VolumeServiceConfig::default(),
+        )
+    };
+    let svc = open().unwrap();
+    svc.create_volume(1, VolumeConfig::default()).unwrap();
+    let root = svc.flush_volume(1).unwrap();
+    let mut tree = cluster.blob_store.get_index(&root).unwrap();
+    tree.payload[..2].copy_from_slice(&1u16.to_le_bytes());
+    let (old_root, _) = cluster.blob_store.put_index(&tree).unwrap();
+
+    // The Raft state machine has no blob store. Its current-format snapshot can
+    // refer to a tree whose version is discovered only at service hydration.
+    let mut record = 4u16.to_le_bytes().to_vec();
+    record.push(9); // RootFlushed
+    record.extend(1u64.to_le_bytes());
+    record.extend(old_root.to_bytes());
+    record.extend(log.last_index().to_le_bytes());
+    let idx = log.append(&record).unwrap();
+    assert!(log.state_snapshot().unwrap().unwrap().0 >= idx);
+    assert!(matches!(
+        open(),
+        Err(VolumeError::Wire(WireError::UnsupportedVersion(1)))
+    ));
+    assert!(matches!(
+        svc.sync_from_log(),
+        Err(VolumeError::Wire(WireError::UnsupportedVersion(1)))
+    ));
+}

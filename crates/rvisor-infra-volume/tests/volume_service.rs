@@ -485,6 +485,7 @@ fn directory_leases_nested_dirs_recall_and_opposed_renames() {
             epoch,
             ino_start,
             ino_count,
+            ..
         } => (epoch, ino_start, ino_count),
         other => panic!("unexpected: {other:?}"),
     };
@@ -526,24 +527,26 @@ fn directory_leases_nested_dirs_recall_and_opposed_renames() {
         gid: 0,
         mtime_unix_ms: 10_002,
     };
-    let bad_batch = VolumeRequest::PublishDirBatch {
-        dir_inode: dir_a,
-        epoch: dir_ep,
-        ops: vec![DirBatchOp::Symlink {
-            parent: dir_a,
-            inode: ino_start,
-            name: "bad-link".into(),
-            target: b"a\0b".to_vec(),
-            mode: 0o777,
-            uid: 0,
-            gid: 0,
-            mtime_unix_ms: 10_002,
-        }],
-    };
-    assert!(matches!(
-        call(&svc, sess_a, 31, bad_batch),
-        Err(VolumeError::InvalidArgument(_))
-    ));
+    for target in [b"a\0b".to_vec(), vec![b'x'; 4096]] {
+        let bad_batch = VolumeRequest::PublishDirBatch {
+            dir_inode: dir_a,
+            epoch: dir_ep,
+            ops: vec![DirBatchOp::Symlink {
+                parent: dir_a,
+                inode: ino_start,
+                name: "bad-link".into(),
+                target,
+                mode: 0o777,
+                uid: 0,
+                gid: 0,
+                mtime_unix_ms: 10_002,
+            }],
+        };
+        assert!(matches!(
+            call(&svc, sess_a, 31, bad_batch),
+            Err(VolumeError::InvalidArgument(_))
+        ));
+    }
     let batch1 = call(
         &svc,
         sess_a,
@@ -5663,4 +5666,229 @@ fn announce_pause_lowering_deadline_reschedules_pending_recalls() {
     assert_eq!(svc.tick_timeouts().unwrap(), 0);
     clock.advance_ms(1);
     assert_eq!(svc.tick_timeouts().unwrap(), 1);
+}
+
+fn refused_import_error_after_replay_check(keys: &[&str], max_inodes: u64) -> VolumeError {
+    let dir = TempDir::new("atomic-import");
+    let clock = Arc::new(ManualClock::new(10));
+    let (store, log, svc) = make_service(&dir, clock.clone(), None, VolumeServiceConfig::default());
+    svc.create_volume(
+        1,
+        VolumeConfig {
+            max_inodes,
+            ..VolumeConfig::default()
+        },
+    )
+    .unwrap();
+    let before = log.last_index();
+    let result = call(
+        &svc,
+        0,
+        0,
+        VolumeRequest::ImportBucketPrefix {
+            volume_id: 1,
+            grant_id: 1,
+            bucket: "bucket".into(),
+            prefix: String::new(),
+            target_dir: ROOT_INODE,
+            eager: false,
+            objects: keys
+                .iter()
+                .map(|key| rvisor_infra_volume::ImportedBucketObject {
+                    key: (*key).into(),
+                    size: 0,
+                    pin: ExternalPin::ETag("empty".into()),
+                    mtime_unix_ms: 10,
+                })
+                .collect(),
+        },
+    );
+    let error = result.expect_err("import must be refused");
+    assert_eq!(log.last_index(), before);
+    drop((svc, log, store));
+    let (_, _, svc) = make_service(&dir, clock, None, VolumeServiceConfig::default());
+    let (sid, _, _) = svc
+        .open_session(1, 0, job(1), PlacementEpoch(1), vec![])
+        .unwrap();
+    assert_eq!(
+        call(&svc, sid, 1, VolumeRequest::Readdir { dir: ROOT_INODE }).unwrap(),
+        VolumeResponse::Readdir { entries: vec![] }
+    );
+    error
+}
+
+#[test]
+fn import_rejects_file_directory_conflicts_before_appending() {
+    assert!(matches!(
+        refused_import_error_after_replay_check(&["a", "a/b"], 0),
+        VolumeError::NotDir(_)
+    ));
+    assert!(matches!(
+        refused_import_error_after_replay_check(&["a/b", "a"], 0),
+        VolumeError::IsDir(_)
+    ));
+}
+
+#[test]
+fn import_counts_intermediate_directories_before_appending() {
+    assert!(matches!(
+        refused_import_error_after_replay_check(&["a/b"], 2),
+        VolumeError::QuotaExceeded {
+            kind: QuotaKind::Inodes,
+            used: 3,
+            limit: 2
+        }
+    ));
+}
+
+fn assert_symlink_charge_refused(batch: bool, max_bytes: u64) {
+    let dir = TempDir::new("link-quota");
+    let (_, log, svc) = make_service(
+        &dir,
+        Arc::new(ManualClock::new(1)),
+        None,
+        VolumeServiceConfig::default(),
+    );
+    svc.create_volume(
+        1,
+        VolumeConfig {
+            max_bytes,
+            ..VolumeConfig::default()
+        },
+    )
+    .unwrap();
+    let (sid, _, _) = svc
+        .open_session(1, 0, job(1), PlacementEpoch(1), vec![])
+        .unwrap();
+    let VolumeResponse::Attr { attr } = call(
+        &svc,
+        sid,
+        1,
+        VolumeRequest::Create {
+            parent: ROOT_INODE,
+            name: "sparse".into(),
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            exclusive: true,
+        },
+    )
+    .unwrap() else {
+        panic!("expected attr")
+    };
+    call(
+        &svc,
+        sid,
+        2,
+        VolumeRequest::Setattr {
+            inode: attr.inode,
+            size: Some(u64::MAX),
+            mode: None,
+            uid: None,
+            gid: None,
+            atime_unix_ms: None,
+            mtime_unix_ms: None,
+        },
+    )
+    .unwrap();
+    let request = if batch {
+        let VolumeResponse::DirLeaseGranted {
+            epoch, ino_start, ..
+        } = call(
+            &svc,
+            sid,
+            3,
+            VolumeRequest::AcquireDirLease {
+                dir_inode: ROOT_INODE,
+                reserved_ino_count: 1,
+            },
+        )
+        .unwrap()
+        else {
+            panic!("expected lease")
+        };
+        VolumeRequest::PublishDirBatch {
+            dir_inode: ROOT_INODE,
+            epoch,
+            ops: vec![DirBatchOp::Symlink {
+                parent: ROOT_INODE,
+                inode: ino_start,
+                name: "link".into(),
+                mode: 0o777,
+                uid: 1,
+                gid: 2,
+                target: vec![1],
+                mtime_unix_ms: 1,
+            }],
+        }
+    } else {
+        VolumeRequest::Symlink {
+            parent: ROOT_INODE,
+            name: "link".into(),
+            mode: 0o777,
+            uid: 1,
+            gid: 2,
+            target: vec![1],
+        }
+    };
+    let before = log.last_index();
+    assert!(matches!(
+        call(&svc, sid, 4, request),
+        Err(VolumeError::QuotaExceeded {
+            kind: QuotaKind::Bytes,
+            ..
+        })
+    ));
+    assert_eq!(log.last_index(), before);
+    assert!(matches!(
+        call(
+            &svc,
+            sid,
+            5,
+            VolumeRequest::Lookup {
+                parent: ROOT_INODE,
+                name: "link".into()
+            }
+        ),
+        Err(VolumeError::NotFound(_))
+    ));
+}
+
+#[test]
+fn symlink_charge_rejects_byte_counter_overflow() {
+    for limit in [u64::MAX, 0] {
+        assert_symlink_charge_refused(false, limit);
+    }
+}
+
+#[test]
+fn leased_symlink_charge_rejects_byte_counter_overflow() {
+    for limit in [u64::MAX, 0] {
+        assert_symlink_charge_refused(true, limit);
+    }
+}
+
+#[test]
+fn replay_rejects_flushed_roots_with_unsupported_tree_payloads() {
+    let dir = TempDir::new("flushed-root-version");
+    let clock = Arc::new(ManualClock::new(1));
+    let (store, log, svc) = make_service(&dir, clock.clone(), None, VolumeServiceConfig::default());
+    svc.create_volume(1, VolumeConfig::default()).unwrap();
+    let root = svc.flush_volume(1).unwrap();
+    drop(svc);
+    let mut index = store.get_index(&root).unwrap();
+    index.payload[..2].copy_from_slice(&1u16.to_le_bytes());
+    let (old, _) = store.put_index(&index).unwrap();
+    let mut record = 4u16.to_le_bytes().to_vec();
+    record.push(9); // RootFlushed
+    record.extend(1u64.to_le_bytes());
+    record.extend(old.to_bytes());
+    record.extend(log.last_index().to_le_bytes());
+    log.append(&record).unwrap();
+    drop(log);
+    let log = Arc::new(LocalWalVolumeLog::open(dir.path().join("state")).unwrap());
+    assert!(matches!(
+        VolumeService::open(store, log, clock, None, VolumeServiceConfig::default()),
+        Err(VolumeError::Wire(WireError::UnsupportedVersion(1)))
+    ));
 }

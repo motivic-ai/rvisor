@@ -958,3 +958,130 @@ fn concurrent_same_extent_subpage_rebase_over_real_volume_server() {
 
     stack.shutdown();
 }
+
+#[test]
+fn bucket_import_recalls_the_lease_covering_each_existing_parent() {
+    use rvisor_infra_volume::{
+        ExternalPin, ImportedBucketObject, RecallNotice, RecallReason, VolumeError, VolumeRequest,
+        VolumeRequestEnvelope,
+    };
+    for nested in [false, true] {
+        let stack = TestVolumeStack::new("import-recall", VolumeServiceConfig::default());
+        stack.create_volume(1);
+        let mount = stack.mount(1, JobId::new(1, 1), PlacementEpoch(1));
+        let (parent, key) = if nested {
+            (
+                mount.mkdir(ROOT_INODE, "dir", 0o755, 0, 0).unwrap().inode,
+                "dir/link/child",
+            )
+        } else {
+            (ROOT_INODE, "link/child")
+        };
+        let epoch = mount.acquire_dir_lease(parent).unwrap();
+        let link = mount.symlink(parent, "link", b"s", 0o777, 0, 0).unwrap();
+        let import = || {
+            stack.service.execute(VolumeRequestEnvelope {
+                session_id: 0,
+                seq: 0,
+                request: VolumeRequest::ImportBucketPrefix {
+                    volume_id: 1,
+                    grant_id: 1,
+                    bucket: "b".into(),
+                    prefix: String::new(),
+                    target_dir: ROOT_INODE,
+                    eager: false,
+                    objects: vec![ImportedBucketObject {
+                        key: key.into(),
+                        size: 0,
+                        pin: ExternalPin::ETag("empty".into()),
+                        mtime_unix_ms: 1,
+                    }],
+                },
+            })
+        };
+        let result = import();
+        assert!(
+            matches!(result, Err(VolumeError::DirLeasePendingRecall { dir_inode, .. }) if dir_inode == parent),
+            "{result:?}"
+        );
+        assert_eq!(
+            stack.service.poll_recalls(1, JobId::new(1, 1)),
+            vec![RecallNotice::DirRecall {
+                volume_id: 1,
+                dir_inode: parent,
+                epoch,
+                reason: RecallReason::DirMutation
+            }]
+        );
+        mount.handle_dir_recall(parent, epoch).unwrap();
+        assert!(matches!(import(), Err(VolumeError::NotDir(i)) if i == link.inode));
+    }
+}
+
+#[test]
+fn leased_creations_report_canonical_owners_through_publication() {
+    use rvisor_infra_volume::OwnershipMap;
+    for ownership in [
+        OwnershipMap::Squash { uid: 123, gid: 456 },
+        OwnershipMap::Offset {
+            uid_offset: 123,
+            gid_offset: 456,
+        },
+        OwnershipMap::Passthrough,
+    ] {
+        let stack = TestVolumeStack::new("lease-owner", VolumeServiceConfig::default());
+        stack
+            .service
+            .create_volume(
+                1,
+                VolumeConfig {
+                    tenant_id: 1,
+                    ownership,
+                    ..VolumeConfig::default()
+                },
+            )
+            .unwrap();
+        let mount = stack.mount(1, JobId::new(1, 1), PlacementEpoch(1));
+        let direct = mount
+            .symlink(ROOT_INODE, "direct", b"s", 0o777, 1, 2)
+            .unwrap();
+        let owner = (direct.uid, direct.gid);
+        assert_eq!(owner, ownership.map_to_canonical(1, 2).unwrap());
+        let epoch = mount.acquire_dir_lease(ROOT_INODE).unwrap();
+        let entries = [
+            (
+                "link",
+                mount
+                    .symlink(ROOT_INODE, "link", b"s", 0o777, 1, 2)
+                    .unwrap(),
+            ),
+            (
+                "file",
+                mount.create(ROOT_INODE, "file", 0o644, 1, 2).unwrap(),
+            ),
+            ("dir", mount.mkdir(ROOT_INODE, "dir", 0o755, 1, 2).unwrap()),
+        ];
+        for (_, attr) in &entries {
+            assert_eq!((attr.uid, attr.gid), owner);
+        }
+        let check = |mount: &FullStackMount| {
+            for (name, _) in &entries {
+                let attr = mount.lookup(ROOT_INODE, name).unwrap();
+                assert_eq!((attr.uid, attr.gid), owner);
+                let stat = mount.getattr(attr.inode).unwrap();
+                assert_eq!((stat.uid, stat.gid), owner);
+            }
+        };
+        check(&mount);
+        let snapshot =
+            VolumeMountSnapshot::decode(&mount.export_mount_state().encode().unwrap()).unwrap();
+        drop(mount);
+        let (mount, revoked) = stack.restore_resume(&snapshot, PlacementEpoch(2)).unwrap();
+        assert!(revoked.is_empty());
+        check(&mount);
+        mount.flush_dir_batch(ROOT_INODE).unwrap();
+        check(&mount);
+        mount.handle_dir_recall(ROOT_INODE, epoch).unwrap();
+        check(&mount);
+    }
+}
