@@ -1,8 +1,9 @@
-//! Builder for the x86-64 Vivid virtual machine guest fixture (`cargo xtask fixtures --vivid`).
+//! Builder for the Vivid virtual machine guest fixtures (`cargo xtask fixtures --vivid`).
 //!
-//! Produces under `target/fixtures/x86_64-vivid/`:
-//! - `vmlinux`: uncompressed Linux ELF kernel
-//! - `bzImage`: compressed boot image of the same kernel
+//! Produces under `target/fixtures/x86_64-vivid/` (x86-64) and `target/fixtures/arm64-vivid/`
+//! (arm64):
+//! - x86-64 kernel images: `vmlinux` (uncompressed Linux ELF) and `bzImage` (compressed boot image)
+//! - arm64 kernel image: `Image` (flat arm64 boot image)
 //! - `kernel.config`: full resolved `.config`
 //! - `rootfs.ext4`: 64 MiB ext4 root filesystem built without root privileges
 //! - `MANIFEST`: pinned kernel version and SHA-256 digests of inputs and artifacts
@@ -31,8 +32,6 @@ const VIVID_KERNEL_URL: &str = "https://cdn.kernel.org/pub/linux/kernel/v6.x/lin
 pub(crate) const VIVID_KERNEL_SHA256: &str =
     "e47276bbbc8aa191c5421ff2f6e0da87e25073042bc242e4afb1e53ab4ddcd80";
 
-const VIVID_CONFIG_FRAGMENT_REL: &str = "fixtures/vivid/x86_64.config";
-
 const KBUILD_BUILD_USER: &str = "rvisor";
 const KBUILD_BUILD_HOST: &str = "fixture";
 const KBUILD_BUILD_TIMESTAMP: &str = "Mon Nov 23 00:00:00 UTC 2026";
@@ -55,14 +54,93 @@ const VIVID_WORK_DIR_PREFIXES: [&str; 3] = [
     VIVID_ROOTFS_WORK_PREFIX,
 ];
 
-const KERNEL_ARTIFACTS: [&str; 3] = ["vmlinux", "bzImage", "kernel.config"];
-const VIVID_ARTIFACTS: [&str; 5] = [
-    "vmlinux",
-    "bzImage",
-    "kernel.config",
-    "rootfs.ext4",
-    MANIFEST_FILE,
-];
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub(crate) enum VividArch {
+    X86_64,
+    Arm64,
+}
+
+struct VividArchSpec {
+    arch: VividArch,
+    name: &'static str,
+    out_dir_name: &'static str,
+    config_fragment_rel: &'static str,
+    kbuild_arch: &'static str,
+    native_host_arch: &'static str,
+    cross_compile_prefix: Option<&'static str>,
+    make_targets: &'static [&'static str],
+    kernel_outputs: &'static [(&'static str, &'static str)],
+    kernel_artifacts: &'static [&'static str],
+    all_artifacts: &'static [&'static str],
+}
+
+const X86_64_SPEC: VividArchSpec = VividArchSpec {
+    arch: VividArch::X86_64,
+    name: "x86_64",
+    out_dir_name: "x86_64-vivid",
+    config_fragment_rel: "fixtures/vivid/x86_64.config",
+    kbuild_arch: "x86_64",
+    native_host_arch: "x86_64",
+    cross_compile_prefix: None,
+    make_targets: &["vmlinux", "bzImage"],
+    kernel_outputs: &[
+        ("vmlinux", "vmlinux"),
+        ("arch/x86/boot/bzImage", "bzImage"),
+        (".config", "kernel.config"),
+    ],
+    kernel_artifacts: &["vmlinux", "bzImage", "kernel.config"],
+    all_artifacts: &[
+        "vmlinux",
+        "bzImage",
+        "kernel.config",
+        "rootfs.ext4",
+        MANIFEST_FILE,
+    ],
+};
+
+const ARM64_SPEC: VividArchSpec = VividArchSpec {
+    arch: VividArch::Arm64,
+    name: "arm64",
+    out_dir_name: "arm64-vivid",
+    config_fragment_rel: "fixtures/vivid/arm64.config",
+    kbuild_arch: "arm64",
+    native_host_arch: "aarch64",
+    cross_compile_prefix: Some("aarch64-linux-gnu-"),
+    make_targets: &["Image"],
+    kernel_outputs: &[
+        ("arch/arm64/boot/Image", "Image"),
+        (".config", "kernel.config"),
+    ],
+    kernel_artifacts: &["Image", "kernel.config"],
+    all_artifacts: &["Image", "kernel.config", "rootfs.ext4", MANIFEST_FILE],
+};
+
+impl VividArch {
+    fn spec(self) -> &'static VividArchSpec {
+        match self {
+            VividArch::X86_64 => &X86_64_SPEC,
+            VividArch::Arm64 => &ARM64_SPEC,
+        }
+    }
+
+    pub(crate) fn name(self) -> &'static str {
+        self.spec().name
+    }
+
+    pub(crate) fn artifact_names(self) -> &'static [&'static str] {
+        self.spec().all_artifacts
+    }
+}
+
+impl VividArchSpec {
+    fn cross_compile(&self, host_arch: &str) -> Option<&'static str> {
+        if host_arch == self.native_host_arch {
+            None
+        } else {
+            self.cross_compile_prefix
+        }
+    }
+}
 
 const VIVID_INIT_SCRIPT: &str = r#"#!/bin/sh
 # Vivid guest PID 1 init: mounts /proc, /sys, /dev, /run, and /tmp, writes
@@ -146,12 +224,12 @@ pub(crate) struct BuildStamp {
 }
 
 impl BuildStamp {
-    pub(crate) fn to_text(&self) -> String {
+    pub(crate) fn to_text(&self, artifact_names: &[&str]) -> String {
         let mut out = format!(
             "kernel_inputs_sha256={}\nrootfs_inputs_sha256={}\n",
             self.kernel_inputs_sha256, self.rootfs_inputs_sha256
         );
-        for name in VIVID_ARTIFACTS {
+        for &name in artifact_names {
             if let Some(sha) = self.artifacts.get(name) {
                 out.push_str(&format!("{name}_sha256={sha}\n"));
             }
@@ -159,7 +237,7 @@ impl BuildStamp {
         out
     }
 
-    pub(crate) fn parse(text: &str) -> Option<Self> {
+    pub(crate) fn parse(text: &str, artifact_names: &[&str]) -> Option<Self> {
         let mut kernel_inputs_sha256 = None;
         let mut rootfs_inputs_sha256 = None;
         let mut artifacts = BTreeMap::new();
@@ -178,7 +256,7 @@ impl BuildStamp {
                 "rootfs_inputs_sha256" => rootfs_inputs_sha256 = Some(val.to_owned()),
                 _ => {
                     let name = key.strip_suffix("_sha256")?;
-                    if !VIVID_ARTIFACTS.contains(&name) {
+                    if !artifact_names.contains(&name) {
                         return None;
                     }
                     artifacts.insert(name.to_owned(), val.to_owned());
@@ -186,7 +264,7 @@ impl BuildStamp {
             }
         }
 
-        if VIVID_ARTIFACTS
+        if artifact_names
             .iter()
             .any(|name| !artifacts.contains_key(*name))
         {
@@ -212,6 +290,7 @@ pub(crate) enum ReuseDecision {
 }
 
 pub(crate) fn decide_reuse(
+    kernel_artifacts: &[&str],
     existing_stamp: Option<&BuildStamp>,
     desired_kernel_inputs: &str,
     desired_rootfs_inputs: &str,
@@ -229,7 +308,7 @@ pub(crate) fn decide_reuse(
         });
     }
 
-    for name in KERNEL_ARTIFACTS {
+    for &name in kernel_artifacts {
         if let Some(reason) = check_artifact_digest(stamp, name, &mut actual_digest)? {
             return Ok(ReuseDecision::RebuildAll { reason });
         }
@@ -267,45 +346,51 @@ fn check_artifact_digest(
     }
 }
 
-/// Validates that `--vivid` is requested for x86_64 on a Linux x86_64 host.
+fn check_vivid_host(target: VividArch, host_os: &str, host_arch: &str) -> Result<(), String> {
+    match target {
+        VividArch::X86_64 => {
+            if host_os != "linux" || host_arch != "x86_64" {
+                return Err(format!(
+                    "building the x86_64 Vivid fixture requires a Linux x86_64 host (current host: {host_os}/{host_arch})"
+                ));
+            }
+        }
+        VividArch::Arm64 => {
+            if host_os != "linux" || !matches!(host_arch, "x86_64" | "aarch64") {
+                return Err(format!(
+                    "building the arm64 Vivid fixture requires a Linux x86_64 or aarch64 host (current host: {host_os}/{host_arch})"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Validates `--vivid` architecture selection against `(host_os, host_arch)` and returns the
+/// Vivid fixture architectures to build.
 pub(crate) fn validate_vivid_arch(
     arch: FixtureArch,
     host_os: &str,
     host_arch: &str,
-) -> Result<(), String> {
-    match arch {
-        FixtureArch::X86_64 => {}
-        FixtureArch::Auto if host_arch == "x86_64" => {}
-        FixtureArch::Arm64 => {
-            return Err(
-                "the arm64 Vivid fixture is not available yet (pass `--arch x86_64` to build the x86_64 Vivid fixture)"
-                    .to_owned(),
-            );
-        }
-        FixtureArch::All => {
-            return Err(
-                "the arm64 Vivid fixture is not available yet, so `--vivid` cannot be combined with `--arch all` (pass `--arch x86_64`)"
-                    .to_owned(),
-            );
-        }
-        FixtureArch::Auto if host_arch == "aarch64" => {
-            return Err(
-                "the arm64 Vivid fixture is not available yet (host is aarch64; pass `--arch x86_64` on an x86_64 Linux host)"
-                    .to_owned(),
-            );
-        }
-        FixtureArch::Auto => {
-            return Err(format!(
-                "Vivid fixture is only available for x86_64 (current host arch is `{host_arch}`; pass `--arch x86_64`)"
-            ));
-        }
+) -> Result<&'static [VividArch], String> {
+    let targets: &'static [VividArch] = match arch {
+        FixtureArch::X86_64 => &[VividArch::X86_64],
+        FixtureArch::Arm64 => &[VividArch::Arm64],
+        FixtureArch::All => &[VividArch::Arm64, VividArch::X86_64],
+        FixtureArch::Auto => match host_arch {
+            "x86_64" => &[VividArch::X86_64],
+            "aarch64" => &[VividArch::Arm64],
+            _ => {
+                return Err(format!(
+                    "Vivid fixtures are only available for x86_64 and arm64 (current host: {host_os}/{host_arch})"
+                ));
+            }
+        },
+    };
+    for &target in targets {
+        check_vivid_host(target, host_os, host_arch)?;
     }
-    if host_os != "linux" || host_arch != "x86_64" {
-        return Err(format!(
-            "building the x86_64 Vivid fixture requires a Linux x86_64 host (current host: {host_os}/{host_arch})"
-        ));
-    }
-    Ok(())
+    Ok(targets)
 }
 
 fn is_config_symbol(s: &str) -> bool {
@@ -416,12 +501,29 @@ pub(crate) fn build_x86_64(
     busybox_path: &Path,
     vivid_agent: Option<&Path>,
 ) -> Result<VividBuildOutcome, String> {
+    build_vivid(&X86_64_SPEC, root, busybox_path, vivid_agent)
+}
+
+pub(crate) fn build_arm64(
+    root: &Path,
+    busybox_path: &Path,
+    vivid_agent: Option<&Path>,
+) -> Result<VividBuildOutcome, String> {
+    build_vivid(&ARM64_SPEC, root, busybox_path, vivid_agent)
+}
+
+fn build_vivid(
+    spec: &VividArchSpec,
+    root: &Path,
+    busybox_path: &Path,
+    vivid_agent: Option<&Path>,
+) -> Result<VividBuildOutcome, String> {
     let fixtures_dir = root.join("target").join("fixtures");
     let _lock = acquire_vivid_lock(&fixtures_dir.join(VIVID_LOCK_FILE), || {
         println!("==> waiting for another --vivid build in this checkout");
     })?;
 
-    let fragment_path = root.join(VIVID_CONFIG_FRAGMENT_REL);
+    let fragment_path = root.join(spec.config_fragment_rel);
     if !fragment_path.is_file() {
         return Err(format!(
             "missing Vivid kernel configuration fragment at {}",
@@ -463,19 +565,17 @@ pub(crate) fn build_x86_64(
         .as_bytes(),
     )?;
 
-    let out_dir = fixtures_dir.join("x86_64-vivid");
-    let vmlinux_dst = out_dir.join("vmlinux");
-    let bzimage_dst = out_dir.join("bzImage");
-    let config_dst = out_dir.join("kernel.config");
+    let out_dir = fixtures_dir.join(spec.out_dir_name);
     let rootfs_dst = out_dir.join("rootfs.ext4");
     let manifest_dst = out_dir.join(MANIFEST_FILE);
     let stamp_path = out_dir.join(STAMP_FILE);
 
     let existing_stamp = fs::read_to_string(&stamp_path)
         .ok()
-        .and_then(|s| BuildStamp::parse(&s));
+        .and_then(|s| BuildStamp::parse(&s, spec.all_artifacts));
 
     let decision = decide_reuse(
+        spec.kernel_artifacts,
         existing_stamp.as_ref(),
         &kernel_inputs_sha256,
         &rootfs_inputs_sha256,
@@ -495,15 +595,9 @@ pub(crate) fn build_x86_64(
         });
     }
 
-    if env::consts::OS != "linux" || env::consts::ARCH != "x86_64" {
-        return Err(format!(
-            "building the x86_64 Vivid fixture requires a Linux x86_64 host (current host: {}/{})",
-            env::consts::OS,
-            env::consts::ARCH
-        ));
-    }
-
-    let tools = check_host_tools()?;
+    check_vivid_host(spec.arch, env::consts::OS, env::consts::ARCH)?;
+    let cross_compile = spec.cross_compile(env::consts::ARCH);
+    let tools = check_host_tools(cross_compile)?;
 
     fs::create_dir_all(&out_dir)
         .map_err(|e| format!("failed to create {}: {e}", out_dir.display()))?;
@@ -521,38 +615,46 @@ pub(crate) fn build_x86_64(
         ReuseDecision::ReuseAll => unreachable!("returned above"),
         ReuseDecision::RebuildRootfs { reason } => {
             println!(
-                "==> Reusing cached Vivid Linux {VIVID_KERNEL_VERSION} kernel in {} ({reason}; rebuilding rootfs)",
+                "==> Reusing cached Vivid Linux {VIVID_KERNEL_VERSION} ({}) kernel in {} ({reason}; rebuilding rootfs)",
+                spec.name,
                 out_dir.display()
             );
         }
         ReuseDecision::RebuildAll { reason } => {
-            println!("==> Rebuilding Vivid fixture: {reason}");
+            println!("==> Rebuilding {} Vivid fixture: {reason}", spec.name);
             build_kernel(
+                spec,
+                cross_compile,
                 root,
                 &build_root,
                 &fragment_path,
-                &vmlinux_dst,
-                &bzimage_dst,
-                &config_dst,
+                &out_dir,
             )?;
         }
     }
 
     build_rootfs(&build_root, &tools, busybox_path, vivid_agent, &rootfs_dst)?;
 
-    let vmlinux_sha256 = sha256_file(&vmlinux_dst)?;
-    let bzimage_sha256 = sha256_file(&bzimage_dst)?;
-    let config_sha256 = sha256_file(&config_dst)?;
+    let mut artifacts = BTreeMap::new();
+    let mut manifest_digests: Vec<(&str, String)> = Vec::new();
+    for &name in spec.kernel_artifacts {
+        let sha = sha256_file(&out_dir.join(name))?;
+        manifest_digests.push((name, sha.clone()));
+        artifacts.insert(name.to_owned(), sha);
+    }
     let rootfs_sha256 = sha256_file(&rootfs_dst)?;
+    manifest_digests.push(("rootfs.ext4", rootfs_sha256.clone()));
+    artifacts.insert("rootfs.ext4".to_owned(), rootfs_sha256);
 
+    let digest_refs: Vec<(&str, &str)> = manifest_digests
+        .iter()
+        .map(|(name, sha)| (*name, sha.as_str()))
+        .collect();
     let manifest_text = format_manifest(
         VIVID_KERNEL_VERSION,
         VIVID_KERNEL_SHA256,
         &fragment_sha256,
-        &vmlinux_sha256,
-        &bzimage_sha256,
-        &config_sha256,
-        &rootfs_sha256,
+        &digest_refs,
         vivid_agent_sha256.as_deref(),
     );
     write_file_atomic(&manifest_dst, |tmp| {
@@ -560,20 +662,15 @@ pub(crate) fn build_x86_64(
             .map_err(|e| format!("failed to write {}: {e}", tmp.display()))
     })?;
     let manifest_sha256 = sha256_file(&manifest_dst)?;
+    artifacts.insert(MANIFEST_FILE.to_owned(), manifest_sha256);
 
     let stamp = BuildStamp {
         kernel_inputs_sha256,
         rootfs_inputs_sha256,
-        artifacts: BTreeMap::from([
-            ("vmlinux".to_owned(), vmlinux_sha256),
-            ("bzImage".to_owned(), bzimage_sha256),
-            ("kernel.config".to_owned(), config_sha256),
-            ("rootfs.ext4".to_owned(), rootfs_sha256),
-            (MANIFEST_FILE.to_owned(), manifest_sha256),
-        ]),
+        artifacts,
     };
     write_file_atomic(&stamp_path, |tmp| {
-        fs::write(tmp, stamp.to_text().as_bytes())
+        fs::write(tmp, stamp.to_text(spec.all_artifacts).as_bytes())
             .map_err(|e| format!("failed to write {}: {e}", tmp.display()))
     })?;
 
@@ -600,28 +697,53 @@ struct HostTools {
     debugfs: PathBuf,
 }
 
-fn check_host_tools() -> Result<HostTools, String> {
-    let mut missing: Vec<&str> = Vec::new();
+fn check_host_tools(cross_compile: Option<&str>) -> Result<HostTools, String> {
+    let path_dirs: Vec<PathBuf> = env::var_os("PATH")
+        .map(|p| env::split_paths(&p).collect())
+        .unwrap_or_default();
+    check_host_tools_in(
+        cross_compile,
+        &path_dirs,
+        &[Path::new("/usr/sbin"), Path::new("/sbin")],
+        has_gelf_header,
+    )
+}
 
-    let gcc_path = find_executable("gcc", &[]);
+fn check_host_tools_in(
+    cross_compile: Option<&str>,
+    path_dirs: &[PathBuf],
+    sbin_dirs: &[&Path],
+    check_gelf: fn(Option<&Path>) -> bool,
+) -> Result<HostTools, String> {
+    let mut missing: Vec<String> = Vec::new();
+
+    let gcc_path = find_executable_in("gcc", path_dirs, &[]);
     if gcc_path.is_none() {
-        missing.push("gcc");
+        missing.push("gcc".to_owned());
     }
-    for tool in ["make", "flex", "bison", "bc", "xz"] {
-        if find_executable(tool, &[]).is_none() {
-            missing.push(tool);
+    if let Some(prefix) = cross_compile {
+        let cross_gcc = format!("{prefix}gcc");
+        if find_executable_in(&cross_gcc, path_dirs, &[]).is_none() {
+            missing.push(format!(
+                "{cross_gcc} (arm64 cross-compiler, e.g. gcc-aarch64-linux-gnu)"
+            ));
         }
     }
-    let mke2fs_path = find_executable("mke2fs", &["/usr/sbin", "/sbin"]);
+    for tool in ["make", "flex", "bison", "bc", "xz"] {
+        if find_executable_in(tool, path_dirs, &[]).is_none() {
+            missing.push(tool.to_owned());
+        }
+    }
+    let mke2fs_path = find_executable_in("mke2fs", path_dirs, sbin_dirs);
     if mke2fs_path.is_none() {
-        missing.push("mke2fs");
+        missing.push("mke2fs".to_owned());
     }
-    let debugfs_path = find_executable("debugfs", &["/usr/sbin", "/sbin"]);
+    let debugfs_path = find_executable_in("debugfs", path_dirs, sbin_dirs);
     if debugfs_path.is_none() {
-        missing.push("debugfs");
+        missing.push("debugfs".to_owned());
     }
-    if !has_gelf_header(gcc_path.as_deref()) {
-        missing.push("gelf.h (libelf-dev / elfutils-libelf-devel)");
+    if !check_gelf(gcc_path.as_deref()) {
+        missing.push("gelf.h (libelf-dev / elfutils-libelf-devel)".to_owned());
     }
 
     if !missing.is_empty() {
@@ -637,14 +759,12 @@ fn check_host_tools() -> Result<HostTools, String> {
     })
 }
 
-fn find_executable(name: &str, extra_dirs: &[&str]) -> Option<PathBuf> {
-    let mut dirs: Vec<PathBuf> = env::var_os("PATH")
-        .map(|p| env::split_paths(&p).collect())
-        .unwrap_or_default();
-    for dir in extra_dirs {
-        dirs.push(PathBuf::from(dir));
-    }
-    for dir in dirs {
+fn find_executable_in(name: &str, path_dirs: &[PathBuf], extra_dirs: &[&Path]) -> Option<PathBuf> {
+    for dir in path_dirs
+        .iter()
+        .map(PathBuf::as_path)
+        .chain(extra_dirs.iter().copied())
+    {
         let candidate = dir.join(name);
         if is_executable_file(&candidate) {
             return Some(candidate);
@@ -718,12 +838,12 @@ fn sweep_orphaned_work_dirs(build_root: &Path) -> Result<(), String> {
 }
 
 fn build_kernel(
+    spec: &VividArchSpec,
+    cross_compile: Option<&str>,
     root: &Path,
     build_root: &Path,
     fragment_path: &Path,
-    vmlinux_dst: &Path,
-    bzimage_dst: &Path,
-    config_dst: &Path,
+    out_dir: &Path,
 ) -> Result<(), String> {
     let downloads_dir = root.join("target").join("fixtures").join("downloads");
     let archive_path = downloads_dir.join(VIVID_KERNEL_ARCHIVE);
@@ -738,8 +858,8 @@ fn build_kernel(
         .map_err(|e| format!("failed to create {}: {e}", obj_dir.display()))?;
 
     println!(
-        "==> Configuring Linux {VIVID_KERNEL_VERSION} (allnoconfig + {})",
-        VIVID_CONFIG_FRAGMENT_REL
+        "==> Configuring Linux {VIVID_KERNEL_VERSION} ({}, allnoconfig + {})",
+        spec.kbuild_arch, spec.config_fragment_rel
     );
     let mut cfg_cmd = Command::new("make");
     configure_kbuild_env(&mut cfg_cmd);
@@ -747,7 +867,11 @@ fn build_kernel(
         .arg("-C")
         .arg(&src_dir)
         .arg(format!("O={}", obj_dir.display()))
-        .arg("ARCH=x86_64")
+        .arg(format!("ARCH={}", spec.kbuild_arch));
+    if let Some(prefix) = cross_compile {
+        cfg_cmd.arg(format!("CROSS_COMPILE={prefix}"));
+    }
+    cfg_cmd
         .arg(format!("KCONFIG_ALLCONFIG={}", fragment_path.display()))
         .arg("allnoconfig");
     run_checked(&mut cfg_cmd, "configure Vivid Linux kernel (allnoconfig)")?;
@@ -767,25 +891,34 @@ fn build_kernel(
     let jobs = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(1);
-    println!("==> Building Linux {VIVID_KERNEL_VERSION} vmlinux and bzImage (-j{jobs})");
+    let target_list = spec.make_targets.join(" ");
+    println!(
+        "==> Building Linux {VIVID_KERNEL_VERSION} ({}) {target_list} (-j{jobs})",
+        spec.kbuild_arch
+    );
     let mut make_cmd = Command::new("make");
     configure_kbuild_env(&mut make_cmd);
     make_cmd
         .arg("-C")
         .arg(&src_dir)
         .arg(format!("O={}", obj_dir.display()))
-        .arg("ARCH=x86_64")
-        .arg(format!("-j{jobs}"))
-        .arg("vmlinux")
-        .arg("bzImage");
-    run_checked(&mut make_cmd, "build Vivid Linux kernel (vmlinux bzImage)")?;
+        .arg(format!("ARCH={}", spec.kbuild_arch));
+    if let Some(prefix) = cross_compile {
+        make_cmd.arg(format!("CROSS_COMPILE={prefix}"));
+    }
+    make_cmd.arg(format!("-j{jobs}"));
+    for &target in spec.make_targets {
+        make_cmd.arg(target);
+    }
+    run_checked(
+        &mut make_cmd,
+        &format!("build Vivid Linux kernel ({target_list})"),
+    )?;
 
-    for (src, dst) in [
-        (obj_dir.join("vmlinux"), vmlinux_dst),
-        (obj_dir.join("arch/x86/boot/bzImage"), bzimage_dst),
-        (dot_config_path, config_dst),
-    ] {
-        write_file_atomic(dst, |tmp| {
+    for &(rel_src, artifact_name) in spec.kernel_outputs {
+        let src = obj_dir.join(rel_src);
+        let dst = out_dir.join(artifact_name);
+        write_file_atomic(&dst, |tmp| {
             fs::copy(&src, tmp)
                 .map(|_| ())
                 .map_err(|e| format!("failed to copy {} -> {}: {e}", src.display(), tmp.display()))
@@ -1025,26 +1158,21 @@ fn write_file_atomic(
     res
 }
 
-#[allow(clippy::too_many_arguments)]
 fn format_manifest(
     kernel_version: &str,
     source_archive_sha256: &str,
     config_fragment_sha256: &str,
-    vmlinux_sha256: &str,
-    bzimage_sha256: &str,
-    config_sha256: &str,
-    rootfs_sha256: &str,
+    artifact_digests: &[(&str, &str)],
     vivid_agent_sha256: Option<&str>,
 ) -> String {
     let mut out = format!(
         "kernel_version={kernel_version}\n\
          source_archive_sha256={source_archive_sha256}\n\
-         config_fragment_sha256={config_fragment_sha256}\n\
-         vmlinux_sha256={vmlinux_sha256}\n\
-         bzImage_sha256={bzimage_sha256}\n\
-         kernel.config_sha256={config_sha256}\n\
-         rootfs.ext4_sha256={rootfs_sha256}\n"
+         config_fragment_sha256={config_fragment_sha256}\n"
     );
+    for (name, sha) in artifact_digests {
+        out.push_str(&format!("{name}_sha256={sha}\n"));
+    }
     if let Some(agent_sha) = vivid_agent_sha256 {
         out.push_str(&format!("vivid_agent_sha256={agent_sha}\n"));
     }
@@ -1055,7 +1183,7 @@ fn format_manifest(
 mod tests {
     use super::*;
 
-    fn sample_stamp() -> BuildStamp {
+    fn sample_x86_64_stamp() -> BuildStamp {
         BuildStamp {
             kernel_inputs_sha256: "kern_in".to_owned(),
             rootfs_inputs_sha256: "rfs_in".to_owned(),
@@ -1069,42 +1197,124 @@ mod tests {
         }
     }
 
-    #[test]
-    fn validate_vivid_arch_rejects_arm64_all_and_wrong_host() {
-        assert!(validate_vivid_arch(FixtureArch::X86_64, "linux", "x86_64").is_ok());
-        assert!(validate_vivid_arch(FixtureArch::Auto, "linux", "x86_64").is_ok());
+    fn sample_arm64_stamp() -> BuildStamp {
+        BuildStamp {
+            kernel_inputs_sha256: "kern_in".to_owned(),
+            rootfs_inputs_sha256: "rfs_in".to_owned(),
+            artifacts: BTreeMap::from([
+                ("Image".to_owned(), "sha_image".to_owned()),
+                ("kernel.config".to_owned(), "sha_config".to_owned()),
+                ("rootfs.ext4".to_owned(), "sha_rootfs".to_owned()),
+                (MANIFEST_FILE.to_owned(), "sha_manifest".to_owned()),
+            ]),
+        }
+    }
 
-        for (arch, host_os, host_arch) in [
-            (FixtureArch::X86_64, "macos", "aarch64"),
-            (FixtureArch::X86_64, "macos", "x86_64"),
-            (FixtureArch::X86_64, "linux", "aarch64"),
-            (FixtureArch::Auto, "macos", "x86_64"),
+    #[test]
+    fn arch_specs_have_consistent_artifact_lists() {
+        for spec in [&X86_64_SPEC, &ARM64_SPEC] {
+            let output_names: Vec<&str> = spec.kernel_outputs.iter().map(|(_, n)| *n).collect();
+            assert_eq!(output_names.as_slice(), spec.kernel_artifacts);
+            let mut expected_all = output_names;
+            expected_all.push("rootfs.ext4");
+            expected_all.push(MANIFEST_FILE);
+            assert_eq!(expected_all.as_slice(), spec.all_artifacts);
+        }
+        assert_eq!(X86_64_SPEC.cross_compile("x86_64"), None);
+        assert_eq!(ARM64_SPEC.cross_compile("aarch64"), None);
+        assert_eq!(
+            ARM64_SPEC.cross_compile("x86_64"),
+            Some("aarch64-linux-gnu-")
+        );
+    }
+
+    #[test]
+    fn validate_vivid_arch_covers_all_arch_and_host_combinations() {
+        // X86_64: only Linux x86_64.
+        assert_eq!(
+            validate_vivid_arch(FixtureArch::X86_64, "linux", "x86_64"),
+            Ok(&[VividArch::X86_64][..])
+        );
+        for (host_os, host_arch) in [
+            ("linux", "aarch64"),
+            ("macos", "aarch64"),
+            ("macos", "x86_64"),
+            ("linux", "riscv64"),
         ] {
-            let err = validate_vivid_arch(arch, host_os, host_arch).unwrap_err();
             assert_eq!(
-                err,
+                validate_vivid_arch(FixtureArch::X86_64, host_os, host_arch).unwrap_err(),
                 format!(
                     "building the x86_64 Vivid fixture requires a Linux x86_64 host (current host: {host_os}/{host_arch})"
                 )
             );
         }
 
-        let err_arm64 = validate_vivid_arch(FixtureArch::Arm64, "linux", "x86_64").unwrap_err();
-        assert!(
-            err_arm64.contains("arm64") && err_arm64.contains("not available"),
-            "unexpected error: {err_arm64}"
+        // Arm64: Linux x86_64 (cross) and Linux aarch64 (native).
+        assert_eq!(
+            validate_vivid_arch(FixtureArch::Arm64, "linux", "x86_64"),
+            Ok(&[VividArch::Arm64][..])
         );
-
-        let err_all = validate_vivid_arch(FixtureArch::All, "linux", "x86_64").unwrap_err();
-        assert!(
-            err_all.contains("arm64") && err_all.contains("not available"),
-            "unexpected error: {err_all}"
+        assert_eq!(
+            validate_vivid_arch(FixtureArch::Arm64, "linux", "aarch64"),
+            Ok(&[VividArch::Arm64][..])
         );
+        for (host_os, host_arch) in [
+            ("macos", "aarch64"),
+            ("macos", "x86_64"),
+            ("linux", "riscv64"),
+        ] {
+            assert_eq!(
+                validate_vivid_arch(FixtureArch::Arm64, host_os, host_arch).unwrap_err(),
+                format!(
+                    "building the arm64 Vivid fixture requires a Linux x86_64 or aarch64 host (current host: {host_os}/{host_arch})"
+                )
+            );
+        }
 
-        let err_auto_arm = validate_vivid_arch(FixtureArch::Auto, "linux", "aarch64").unwrap_err();
+        // All: both on Linux x86_64; fails naming which and why elsewhere.
+        assert_eq!(
+            validate_vivid_arch(FixtureArch::All, "linux", "x86_64"),
+            Ok(&[VividArch::Arm64, VividArch::X86_64][..])
+        );
+        assert_eq!(
+            validate_vivid_arch(FixtureArch::All, "linux", "aarch64").unwrap_err(),
+            "building the x86_64 Vivid fixture requires a Linux x86_64 host (current host: linux/aarch64)"
+        );
+        for (host_os, host_arch) in [
+            ("macos", "aarch64"),
+            ("macos", "x86_64"),
+            ("linux", "riscv64"),
+        ] {
+            let err = validate_vivid_arch(FixtureArch::All, host_os, host_arch).unwrap_err();
+            assert!(
+                err.contains(&format!("{host_os}/{host_arch}")) && err.contains("Linux"),
+                "unexpected error for All on {host_os}/{host_arch}: {err}"
+            );
+        }
+
+        // Auto: host's own architecture on Linux x86_64 / aarch64; errors elsewhere.
+        assert_eq!(
+            validate_vivid_arch(FixtureArch::Auto, "linux", "x86_64"),
+            Ok(&[VividArch::X86_64][..])
+        );
+        assert_eq!(
+            validate_vivid_arch(FixtureArch::Auto, "linux", "aarch64"),
+            Ok(&[VividArch::Arm64][..])
+        );
+        assert_eq!(
+            validate_vivid_arch(FixtureArch::Auto, "macos", "x86_64").unwrap_err(),
+            "building the x86_64 Vivid fixture requires a Linux x86_64 host (current host: macos/x86_64)"
+        );
+        assert_eq!(
+            validate_vivid_arch(FixtureArch::Auto, "macos", "aarch64").unwrap_err(),
+            "building the arm64 Vivid fixture requires a Linux x86_64 or aarch64 host (current host: macos/aarch64)"
+        );
+        let err_riscv = validate_vivid_arch(FixtureArch::Auto, "linux", "riscv64").unwrap_err();
         assert!(
-            err_auto_arm.contains("arm64") && err_auto_arm.contains("not available"),
-            "unexpected error: {err_auto_arm}"
+            err_riscv.contains("x86_64")
+                && err_riscv.contains("arm64")
+                && err_riscv.contains("linux/riscv64"),
+            "unexpected error for Auto on linux/riscv64: {err_riscv}"
         );
     }
 
@@ -1170,56 +1380,95 @@ not_a_config_line
 
     #[test]
     fn build_stamp_roundtrips_and_rejects_malformed() {
-        let base = sample_stamp();
-        let parsed = BuildStamp::parse(&base.to_text()).expect("parse valid stamp");
+        let base = sample_x86_64_stamp();
+        let text = base.to_text(X86_64_SPEC.all_artifacts);
+        let parsed =
+            BuildStamp::parse(&text, X86_64_SPEC.all_artifacts).expect("parse valid stamp");
         assert_eq!(parsed, base);
 
         // Missing artifact digests, empty values, or unknown keys fail to parse.
-        assert!(BuildStamp::parse("kernel_inputs_sha256=a\nrootfs_inputs_sha256=b\n").is_none());
-        assert!(BuildStamp::parse("unknown_key=1\n").is_none());
-        let truncated = base.to_text().replace("MANIFEST_sha256=sha_manifest\n", "");
-        assert!(BuildStamp::parse(&truncated).is_none());
-        let empty_val = base.to_text().replace("sha_vmlinux", "");
-        assert!(BuildStamp::parse(&empty_val).is_none());
+        assert!(
+            BuildStamp::parse(
+                "kernel_inputs_sha256=a\nrootfs_inputs_sha256=b\n",
+                X86_64_SPEC.all_artifacts,
+            )
+            .is_none()
+        );
+        assert!(BuildStamp::parse("unknown_key=1\n", X86_64_SPEC.all_artifacts).is_none());
+        let truncated = text.replace("MANIFEST_sha256=sha_manifest\n", "");
+        assert!(BuildStamp::parse(&truncated, X86_64_SPEC.all_artifacts).is_none());
+        let empty_val = text.replace("sha_vmlinux", "");
+        assert!(BuildStamp::parse(&empty_val, X86_64_SPEC.all_artifacts).is_none());
+        // x86_64 stamp does not parse as an arm64 stamp.
+        assert!(BuildStamp::parse(&text, ARM64_SPEC.all_artifacts).is_none());
+    }
+
+    #[test]
+    fn arm64_stamp_names_image_and_never_vmlinux_or_bzimage() {
+        let base = sample_arm64_stamp();
+        let text = base.to_text(ARM64_SPEC.all_artifacts);
+        assert!(text.contains("Image_sha256=sha_image\n"));
+        assert!(!text.contains("vmlinux"));
+        assert!(!text.contains("bzImage"));
+
+        let parsed = BuildStamp::parse(&text, ARM64_SPEC.all_artifacts).expect("parse arm64 stamp");
+        assert_eq!(parsed, base);
+        assert!(BuildStamp::parse(&text, X86_64_SPEC.all_artifacts).is_none());
     }
 
     #[test]
     fn decide_reuse_covers_matching_changed_missing_corrupted_and_no_stamp() {
-        let stamp = sample_stamp();
+        let stamp = sample_x86_64_stamp();
         let disk = stamp.artifacts.clone();
 
         // Matching stamp and on-disk digests -> ReuseAll.
         assert_eq!(
-            decide_reuse(Some(&stamp), "kern_in", "rfs_in", |name| {
-                Ok(disk.get(name).cloned())
-            })
+            decide_reuse(
+                X86_64_SPEC.kernel_artifacts,
+                Some(&stamp),
+                "kern_in",
+                "rfs_in",
+                |name| Ok(disk.get(name).cloned()),
+            )
             .unwrap(),
             ReuseDecision::ReuseAll
         );
 
         // Missing stamp -> RebuildAll.
         assert!(matches!(
-            decide_reuse(None, "kern_in", "rfs_in", |name| Ok(disk
-                .get(name)
-                .cloned()))
+            decide_reuse(
+                X86_64_SPEC.kernel_artifacts,
+                None,
+                "kern_in",
+                "rfs_in",
+                |name| Ok(disk.get(name).cloned()),
+            )
             .unwrap(),
             ReuseDecision::RebuildAll { .. }
         ));
 
         // Changed kernel input -> RebuildAll.
         assert!(matches!(
-            decide_reuse(Some(&stamp), "kern_in_new", "rfs_in", |name| {
-                Ok(disk.get(name).cloned())
-            })
+            decide_reuse(
+                X86_64_SPEC.kernel_artifacts,
+                Some(&stamp),
+                "kern_in_new",
+                "rfs_in",
+                |name| Ok(disk.get(name).cloned()),
+            )
             .unwrap(),
             ReuseDecision::RebuildAll { .. }
         ));
 
         // Changed rootfs input -> RebuildRootfs (kernel verified & reused).
         assert!(matches!(
-            decide_reuse(Some(&stamp), "kern_in", "rfs_in_new", |name| {
-                Ok(disk.get(name).cloned())
-            })
+            decide_reuse(
+                X86_64_SPEC.kernel_artifacts,
+                Some(&stamp),
+                "kern_in",
+                "rfs_in_new",
+                |name| Ok(disk.get(name).cloned()),
+            )
             .unwrap(),
             ReuseDecision::RebuildRootfs { .. }
         ));
@@ -1227,9 +1476,13 @@ not_a_config_line
         // Missing kernel artifact -> RebuildAll naming the artifact.
         let mut missing_vmlinux = disk.clone();
         missing_vmlinux.remove("vmlinux");
-        match decide_reuse(Some(&stamp), "kern_in", "rfs_in", |name| {
-            Ok(missing_vmlinux.get(name).cloned())
-        })
+        match decide_reuse(
+            X86_64_SPEC.kernel_artifacts,
+            Some(&stamp),
+            "kern_in",
+            "rfs_in",
+            |name| Ok(missing_vmlinux.get(name).cloned()),
+        )
         .unwrap()
         {
             ReuseDecision::RebuildAll { reason } => {
@@ -1241,9 +1494,13 @@ not_a_config_line
         // Missing rootfs artifact -> RebuildRootfs naming rootfs.ext4.
         let mut missing_rootfs = disk.clone();
         missing_rootfs.remove("rootfs.ext4");
-        match decide_reuse(Some(&stamp), "kern_in", "rfs_in", |name| {
-            Ok(missing_rootfs.get(name).cloned())
-        })
+        match decide_reuse(
+            X86_64_SPEC.kernel_artifacts,
+            Some(&stamp),
+            "kern_in",
+            "rfs_in",
+            |name| Ok(missing_rootfs.get(name).cloned()),
+        )
         .unwrap()
         {
             ReuseDecision::RebuildRootfs { reason } => {
@@ -1258,9 +1515,13 @@ not_a_config_line
         // Corrupted kernel artifact (digest differs) -> RebuildAll naming bzImage.
         let mut bad_bzimage = disk.clone();
         bad_bzimage.insert("bzImage".to_owned(), "corrupted_sha".to_owned());
-        match decide_reuse(Some(&stamp), "kern_in", "rfs_in", |name| {
-            Ok(bad_bzimage.get(name).cloned())
-        })
+        match decide_reuse(
+            X86_64_SPEC.kernel_artifacts,
+            Some(&stamp),
+            "kern_in",
+            "rfs_in",
+            |name| Ok(bad_bzimage.get(name).cloned()),
+        )
         .unwrap()
         {
             ReuseDecision::RebuildAll { reason } => {
@@ -1275,9 +1536,13 @@ not_a_config_line
         // Corrupted MANIFEST (digest differs) -> RebuildRootfs naming MANIFEST.
         let mut bad_manifest = disk;
         bad_manifest.insert(MANIFEST_FILE.to_owned(), "wrong_manifest".to_owned());
-        match decide_reuse(Some(&stamp), "kern_in", "rfs_in", |name| {
-            Ok(bad_manifest.get(name).cloned())
-        })
+        match decide_reuse(
+            X86_64_SPEC.kernel_artifacts,
+            Some(&stamp),
+            "kern_in",
+            "rfs_in",
+            |name| Ok(bad_manifest.get(name).cloned()),
+        )
         .unwrap()
         {
             ReuseDecision::RebuildRootfs { reason } => {
@@ -1288,6 +1553,123 @@ not_a_config_line
             }
             other => panic!("expected RebuildRootfs, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn decide_reuse_for_arm64_checks_image_and_rootfs() {
+        let stamp = sample_arm64_stamp();
+        let disk = stamp.artifacts.clone();
+
+        assert_eq!(
+            decide_reuse(
+                ARM64_SPEC.kernel_artifacts,
+                Some(&stamp),
+                "kern_in",
+                "rfs_in",
+                |name| Ok(disk.get(name).cloned()),
+            )
+            .unwrap(),
+            ReuseDecision::ReuseAll
+        );
+
+        let mut missing_image = disk.clone();
+        missing_image.remove("Image");
+        match decide_reuse(
+            ARM64_SPEC.kernel_artifacts,
+            Some(&stamp),
+            "kern_in",
+            "rfs_in",
+            |name| Ok(missing_image.get(name).cloned()),
+        )
+        .unwrap()
+        {
+            ReuseDecision::RebuildAll { reason } => {
+                assert!(reason.contains("Image"), "unexpected reason: {reason}");
+            }
+            other => panic!("expected RebuildAll, got {other:?}"),
+        }
+
+        let mut bad_image = disk.clone();
+        bad_image.insert("Image".to_owned(), "corrupted_image".to_owned());
+        match decide_reuse(
+            ARM64_SPEC.kernel_artifacts,
+            Some(&stamp),
+            "kern_in",
+            "rfs_in",
+            |name| Ok(bad_image.get(name).cloned()),
+        )
+        .unwrap()
+        {
+            ReuseDecision::RebuildAll { reason } => {
+                assert!(
+                    reason.contains("Image") && reason.contains("corrupted_image"),
+                    "unexpected reason: {reason}"
+                );
+            }
+            other => panic!("expected RebuildAll, got {other:?}"),
+        }
+
+        let mut missing_rootfs = disk;
+        missing_rootfs.remove("rootfs.ext4");
+        match decide_reuse(
+            ARM64_SPEC.kernel_artifacts,
+            Some(&stamp),
+            "kern_in",
+            "rfs_in",
+            |name| Ok(missing_rootfs.get(name).cloned()),
+        )
+        .unwrap()
+        {
+            ReuseDecision::RebuildRootfs { reason } => {
+                assert!(
+                    reason.contains("rootfs.ext4"),
+                    "unexpected reason: {reason}"
+                );
+            }
+            other => panic!("expected RebuildRootfs, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn check_host_tools_names_cross_compiler_only_when_required_and_absent() {
+        let dir = unique_tmp_path(&env::temp_dir().join("xtask-vivid-tools"));
+        let _guard = RemoveDirOnDrop(dir.clone());
+        fs::create_dir_all(&dir).unwrap();
+
+        let make_exec = |name: &str| {
+            let path = dir.join(name);
+            fs::write(&path, b"#!/bin/sh\n").unwrap();
+            set_file_mode(&path, 0o755).unwrap();
+        };
+
+        for tool in [
+            "gcc", "make", "flex", "bison", "bc", "xz", "mke2fs", "debugfs",
+        ] {
+            make_exec(tool);
+        }
+
+        let path_dirs = [dir.clone()];
+
+        // Native build (no cross prefix) succeeds without aarch64-linux-gnu-gcc.
+        assert!(check_host_tools_in(None, &path_dirs, &[], |_| true).is_ok());
+
+        // Cross build fails naming aarch64-linux-gnu-gcc when absent.
+        let cross = ARM64_SPEC.cross_compile("x86_64");
+        let err = check_host_tools_in(cross, &path_dirs, &[], |_| true)
+            .err()
+            .expect("missing cross compiler should fail");
+        assert!(
+            err.contains("missing required host tools") && err.contains("aarch64-linux-gnu-gcc"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            !err.contains("make") && !err.contains("mke2fs"),
+            "present tools should not be listed as missing: {err}"
+        );
+
+        // Once aarch64-linux-gnu-gcc is present on PATH, cross build check passes.
+        make_exec("aarch64-linux-gnu-gcc");
+        assert!(check_host_tools_in(cross, &path_dirs, &[], |_| true).is_ok());
     }
 
     #[test]
@@ -1391,7 +1773,16 @@ not_a_config_line
     #[test]
     fn format_manifest_contains_all_required_lines() {
         let m = format_manifest(
-            "6.1.193", "src_sha", "frag_sha", "vml_sha", "bzi_sha", "cfg_sha", "rfs_sha", None,
+            "6.1.193",
+            "src_sha",
+            "frag_sha",
+            &[
+                ("vmlinux", "vml_sha"),
+                ("bzImage", "bzi_sha"),
+                ("kernel.config", "cfg_sha"),
+                ("rootfs.ext4", "rfs_sha"),
+            ],
+            None,
         );
         let lines: Vec<&str> = m.lines().collect();
         assert_eq!(
@@ -1411,12 +1802,40 @@ not_a_config_line
             "6.1.193",
             "src_sha",
             "frag_sha",
-            "vml_sha",
-            "bzi_sha",
-            "cfg_sha",
-            "rfs_sha",
+            &[
+                ("vmlinux", "vml_sha"),
+                ("bzImage", "bzi_sha"),
+                ("kernel.config", "cfg_sha"),
+                ("rootfs.ext4", "rfs_sha"),
+            ],
             Some("agent_sha"),
         );
         assert!(m_agent.contains("vivid_agent_sha256=agent_sha\n"));
+
+        let m_arm64 = format_manifest(
+            "6.1.193",
+            "src_sha",
+            "frag_sha",
+            &[
+                ("Image", "img_sha"),
+                ("kernel.config", "cfg_sha"),
+                ("rootfs.ext4", "rfs_sha"),
+            ],
+            None,
+        );
+        let arm64_lines: Vec<&str> = m_arm64.lines().collect();
+        assert_eq!(
+            arm64_lines,
+            vec![
+                "kernel_version=6.1.193",
+                "source_archive_sha256=src_sha",
+                "config_fragment_sha256=frag_sha",
+                "Image_sha256=img_sha",
+                "kernel.config_sha256=cfg_sha",
+                "rootfs.ext4_sha256=rfs_sha",
+            ]
+        );
+        assert!(!m_arm64.contains("vmlinux"));
+        assert!(!m_arm64.contains("bzImage"));
     }
 }

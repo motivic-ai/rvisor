@@ -432,4 +432,4 @@ The per-run kernel object tree, unpacked kernel source tree, and rootfs staging 
 
 Decided: about five CPU-minutes cold (including archive extraction on every cold build) and a seventh of a second warm (hashing the artifacts against the stamp), so the builder is cheap enough to cache by the digest of its pins and fragment, and too slow on a small runner to rebuild in every test step. It stays out of the default test step (#1388).
 
-Not run: a host with fewer cores (the cold wall time here is with 96), arm64 (`--vivid --arch arm64` fails without building; that fixture is not written), macOS.
+Not run: a host with fewer cores (the cold wall time here is with 96), arm64 (not measured in this section), macOS.
