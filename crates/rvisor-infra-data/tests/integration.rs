@@ -6443,14 +6443,14 @@ fn walk_queue_peek(
         if let Some(last) = resp.entries.last() {
             after = Some(last.seq);
         }
+        assert!(
+            resp.done || !resp.entries.is_empty(),
+            "queue_peek returned done=false with no cursor progress"
+        );
         all.extend(resp.entries);
         if resp.done {
             break;
         }
-        assert!(
-            !all.is_empty(),
-            "queue_peek returned done=false with no cursor progress"
-        );
     }
     (last_counts.0, last_counts.1, all, pages)
 }
