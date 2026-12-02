@@ -45,8 +45,8 @@ use rvisor_blob::{BlobStore, ColdBootSpec, LocalDirStore};
 use rvisor_image::{ImageConfig, IngestOptions, ingest_dir};
 use rvisor_protocol::{
     AdmitDecision, Attempt, BlobId, ExitReason, ExitRecord, FrameHeader, JobId, JobLimits,
-    JoinResponse, LeaderTerm, LeaseRenewResponse, LeaseTerm, PlacementEpoch, ReadyOutcome,
-    SpawnBatch, SpawnItem, SpawnMode, SpawnSource, TerminateRequest, WorkerMessage,
+    JobRuntime, JoinResponse, LeaderTerm, LeaseRenewResponse, LeaseTerm, PlacementEpoch,
+    ReadyOutcome, SpawnBatch, SpawnItem, SpawnMode, SpawnSource, TerminateRequest, WorkerMessage,
 };
 use rvisor_worker::{EgressUplinkMode, NetConfig, WorkerConfig};
 use rvisor_worker_switch::IpCidr;
@@ -663,6 +663,7 @@ impl ControlPlane {
             epoch: PlacementEpoch(1),
             source,
             mode,
+            runtime: JobRuntime::Rvisor,
             limits: JobLimits {
                 cpu_millis: 1000,
                 memory_mib: 512,

@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 
 use rvisor_protocol::{
     AdmitDecision, Attempt, BlobClass, BlobId, BlobTag, CancelRequest, CancelStatus, DrainRequest,
-    FrameHeader, HashAlgorithm, JobId, JobLimits, JoinResponse, LeaderTerm, LeaseTerm,
+    FrameHeader, HashAlgorithm, JobId, JobLimits, JobRuntime, JoinResponse, LeaderTerm, LeaseTerm,
     PlacementEpoch, RefusalReason, SpawnBatch, SpawnItem, SpawnMode, SpawnSource, WorkerMessage,
 };
 
@@ -113,6 +113,7 @@ fn sample_spawn_item(request_id: [u8; 16], seq: u64, attempt: u32) -> SpawnItem 
             ),
         },
         mode: SpawnMode::Clone,
+        runtime: JobRuntime::Rvisor,
         limits: JobLimits {
             cpu_millis: 500,
             memory_mib: 128,
