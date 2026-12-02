@@ -455,7 +455,21 @@ impl SharedMockVolumeServer {
                 }
                 if let Some(sz) = size {
                     node.attr.size = sz;
-                    node.extents.retain(|&off, _| off < sz);
+                    node.extents.retain(|&off, ext| {
+                        if off >= sz {
+                            return false;
+                        }
+                        if off + ext.len > sz {
+                            let keep = sz - off;
+                            ext.len = keep;
+                            if let rvisor_warden_volume::ExtentBacking::Blob(ref mut slice) =
+                                ext.backing
+                            {
+                                slice.len = keep as u32;
+                            }
+                        }
+                        true
+                    });
                 }
                 if let Some(mt) = mtime_unix_ms {
                     node.attr.mtime_unix_ms = mt;
@@ -668,7 +682,21 @@ impl SharedMockVolumeServer {
                     .ok_or_else(|| VolumeClientError::NotFound(format!("inode {inode}")))?;
                 node.attr.size = new_size;
                 node.attr.mtime_unix_ms = mtime_unix_ms;
-                node.extents.retain(|&off, _| off < new_size);
+                node.extents.retain(|&off, ext| {
+                    if off >= new_size {
+                        return false;
+                    }
+                    if off + ext.len > new_size {
+                        let keep = new_size - off;
+                        ext.len = keep;
+                        if let rvisor_warden_volume::ExtentBacking::Blob(ref mut slice) =
+                            ext.backing
+                        {
+                            slice.len = keep as u32;
+                        }
+                    }
+                    true
+                });
                 Ok(VolumeResponse::Attr {
                     attr: node.attr.clone(),
                 })
@@ -822,8 +850,10 @@ impl SharedMockVolumeServer {
                             size,
                             mtime_unix_ms,
                         } => {
+                            let mut max_end = size;
                             let mut ext_map = BTreeMap::new();
                             for delta in extents {
+                                max_end = max_end.max(delta.file_offset + delta.len);
                                 MockVolumeState::apply_extent_delta(&mut ext_map, delta);
                             }
                             let attr = InodeAttr {
@@ -833,7 +863,7 @@ impl SharedMockVolumeServer {
                                 mode,
                                 uid,
                                 gid,
-                                size,
+                                size: max_end,
                                 mtime_unix_ms,
                                 atime_unix_ms: mtime_unix_ms,
                                 nlink: 1,
@@ -5853,4 +5883,558 @@ fn no_such_volume_maps_to_typed_error_and_enoent_in_volume_fs() {
         .stat(&sb.thread, sb.ctx, b"/vol/blocked")
         .expect_err("NoSuchVolume during lookup must fail stat");
     assert_eq!(err, Errno::ENOENT);
+}
+
+// ---------------------------------------------------------------------------
+// Issue #1790: VolumeFs truncate-only and write+truncate sequences under dir lease vs non-dir-lease
+// ---------------------------------------------------------------------------
+
+fn vfs_verify_second_mount(sb_b: &SandboxVfs, path: &[u8], expected: &[u8], context: &str) {
+    let st = sb_b
+        .vfs
+        .stat(&sb_b.thread, sb_b.ctx, path)
+        .unwrap_or_else(|e| panic!("{context}: sb_b stat failed: {e:?}"));
+    assert_eq!(
+        st.size,
+        expected.len() as u64,
+        "{context}: sb_b stat saw wrong size"
+    );
+    let fd = sb_b
+        .vfs
+        .open(
+            &sb_b.thread,
+            sb_b.ctx,
+            &sb_b.fds,
+            path,
+            OpenFlags::RDONLY,
+            0,
+        )
+        .unwrap_or_else(|e| panic!("{context}: sb_b open failed: {e:?}"));
+    let fstat = sb_b.vfs.fstat(&sb_b.thread, &sb_b.fds, fd).unwrap();
+    assert_eq!(
+        fstat.size,
+        expected.len() as u64,
+        "{context}: sb_b fstat saw wrong size"
+    );
+    let data = sb_b.read_all(fd);
+    sb_b.vfs.close(&sb_b.thread, &sb_b.fds, fd).unwrap();
+    assert_eq!(
+        data,
+        expected,
+        "{context}: sb_b read wrong bytes (len {} vs expected {})",
+        data.len(),
+        expected.len()
+    );
+}
+
+type SharedMockMount = SharedVolumeMount<MockTransport, Arc<MockBlobStore>, Arc<MockBlobStore>>;
+
+fn vfs_mount_shared_with_handle(
+    sb: &SandboxVfs,
+    mount_path: &[u8],
+    server: &Arc<SharedMockVolumeServer>,
+    blobs: &Arc<MockBlobStore>,
+    volume_id: VolumeId,
+    job_id: JobId,
+) -> (Arc<SharedMockMount>, VolumeFsHandle) {
+    sb.vfs.mkdir(&sb.thread, sb.ctx, mount_path, 0o755).unwrap();
+    let mount = Arc::new(
+        SharedVolumeMount::mount(
+            MountConfig::new(volume_id, job_id, PlacementEpoch(1)),
+            MockTransport {
+                server: Arc::clone(server),
+            },
+            Arc::clone(blobs),
+            Arc::clone(blobs),
+        )
+        .unwrap(),
+    );
+    let handle = VolumeFs::mount_shared_at(
+        &sb.vfs,
+        &sb.thread,
+        sb.ctx,
+        mount_path,
+        Arc::clone(&mount),
+        MountFlags::EMPTY,
+        VolumeFsConfig::compact(),
+        VolumeFsRegistry::global(),
+    )
+    .unwrap();
+    (mount, handle)
+}
+
+#[test]
+fn vfs_dir_lease_truncate_only_publishes_size() {
+    for use_sync_mount in [false, true] {
+        for close_before_flush in [true, false] {
+            for target_size in [4096u64, 5000u64, 16384u64] {
+                let server = SharedMockVolumeServer::new(501);
+                let blobs = MockBlobStore::new();
+                let sb_a = SandboxVfs::new();
+                let sb_b = SandboxVfs::new();
+
+                let (mount_a, handle_a) = vfs_mount_shared_with_handle(
+                    &sb_a,
+                    b"/vol",
+                    &server,
+                    &blobs,
+                    501,
+                    JobId::new(1, 1),
+                );
+                let _handle_b = sb_b.mount_volume(b"/vol", &server, &blobs, 501, JobId::new(1, 2));
+
+                mount_a.acquire_dir_lease(ROOT_INODE).unwrap();
+                let path_str = format!("/vol/trunc_only_{target_size}.bin");
+                let path = path_str.as_bytes();
+                let fd = sb_a
+                    .vfs
+                    .open(
+                        &sb_a.thread,
+                        sb_a.ctx,
+                        &sb_a.fds,
+                        path,
+                        OpenFlags::RDWR | OpenFlags::CREAT | OpenFlags::EXCL,
+                        0o644,
+                    )
+                    .unwrap();
+                sb_a.vfs
+                    .ftruncate(&sb_a.thread, &sb_a.fds, fd, target_size)
+                    .unwrap();
+                assert_eq!(
+                    sb_a.vfs.fstat(&sb_a.thread, &sb_a.fds, fd).unwrap().size,
+                    target_size
+                );
+                assert_eq!(
+                    sb_a.vfs.stat(&sb_a.thread, sb_a.ctx, path).unwrap().size,
+                    target_size
+                );
+                let expected = vec![0u8; target_size as usize];
+                sb_a.vfs
+                    .lseek(&sb_a.thread, &sb_a.fds, fd, SeekFrom::Start(0))
+                    .unwrap();
+                assert_eq!(sb_a.read_all(fd), expected);
+
+                if close_before_flush {
+                    sb_a.vfs.close(&sb_a.thread, &sb_a.fds, fd).unwrap();
+                }
+
+                if use_sync_mount {
+                    handle_a.volume_fs().sync_mount().unwrap();
+                } else {
+                    handle_a.sync_root().unwrap();
+                }
+
+                let ctx = format!(
+                    "vfs dir_lease truncate-only (sync_mount={use_sync_mount}, close={close_before_flush}, size={target_size})"
+                );
+                vfs_verify_second_mount(&sb_b, path, &expected, &ctx);
+
+                if !close_before_flush {
+                    sb_a.vfs.close(&sb_a.thread, &sb_a.fds, fd).unwrap();
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn vfs_dir_lease_write_extend_shrink_and_reextend() {
+    for use_sync_mount in [false, true] {
+        for close_before_flush in [true, false] {
+            let server = SharedMockVolumeServer::new(502);
+            let blobs = MockBlobStore::new();
+            let sb_a = SandboxVfs::new();
+            let sb_b = SandboxVfs::new();
+
+            let (mount_a, handle_a) = vfs_mount_shared_with_handle(
+                &sb_a,
+                b"/vol",
+                &server,
+                &blobs,
+                502,
+                JobId::new(1, 1),
+            );
+            let _handle_b = sb_b.mount_volume(b"/vol", &server, &blobs, 502, JobId::new(1, 2));
+
+            mount_a.acquire_dir_lease(ROOT_INODE).unwrap();
+            let flush = || {
+                if use_sync_mount {
+                    handle_a.volume_fs().sync_mount().unwrap();
+                } else {
+                    handle_a.sync_root().unwrap();
+                }
+            };
+
+            // 1. Write 100 bytes then extend to 10000.
+            {
+                let path = b"/vol/w_ext.bin";
+                let fd = sb_a
+                    .vfs
+                    .open(
+                        &sb_a.thread,
+                        sb_a.ctx,
+                        &sb_a.fds,
+                        path,
+                        OpenFlags::RDWR | OpenFlags::CREAT | OpenFlags::EXCL,
+                        0o644,
+                    )
+                    .unwrap();
+                assert_eq!(
+                    sb_a.vfs
+                        .write(&sb_a.thread, &sb_a.fds, fd, &[0xABu8; 100])
+                        .unwrap(),
+                    100
+                );
+                sb_a.vfs
+                    .ftruncate(&sb_a.thread, &sb_a.fds, fd, 10000)
+                    .unwrap();
+                if close_before_flush {
+                    sb_a.vfs.close(&sb_a.thread, &sb_a.fds, fd).unwrap();
+                }
+                flush();
+                let mut expected = vec![0u8; 10000];
+                expected[..100].fill(0xAB);
+                vfs_verify_second_mount(
+                    &sb_b,
+                    path,
+                    &expected,
+                    &format!(
+                        "vfs dir_lease write+extend (sync_mount={use_sync_mount}, close={close_before_flush})"
+                    ),
+                );
+                if !close_before_flush {
+                    sb_a.vfs.close(&sb_a.thread, &sb_a.fds, fd).unwrap();
+                }
+            }
+
+            // 2. Write 10000 bytes then shrink to 100, and separately shrink to 0.
+            for target_size in [100u64, 0u64] {
+                let path_str = format!("/vol/w_shrink_{target_size}.bin");
+                let path = path_str.as_bytes();
+                let fd = sb_a
+                    .vfs
+                    .open(
+                        &sb_a.thread,
+                        sb_a.ctx,
+                        &sb_a.fds,
+                        path,
+                        OpenFlags::RDWR | OpenFlags::CREAT | OpenFlags::EXCL,
+                        0o644,
+                    )
+                    .unwrap();
+                let payload: Vec<u8> = (0..10000).map(|i| (i % 251) as u8).collect();
+                assert_eq!(
+                    sb_a.vfs
+                        .write(&sb_a.thread, &sb_a.fds, fd, &payload)
+                        .unwrap(),
+                    10000
+                );
+                sb_a.vfs
+                    .ftruncate(&sb_a.thread, &sb_a.fds, fd, target_size)
+                    .unwrap();
+                if close_before_flush {
+                    sb_a.vfs.close(&sb_a.thread, &sb_a.fds, fd).unwrap();
+                }
+                flush();
+                vfs_verify_second_mount(
+                    &sb_b,
+                    path,
+                    &payload[..target_size as usize],
+                    &format!(
+                        "vfs dir_lease write+shrink {target_size} (sync_mount={use_sync_mount}, close={close_before_flush})"
+                    ),
+                );
+                if !close_before_flush {
+                    sb_a.vfs.close(&sb_a.thread, &sb_a.fds, fd).unwrap();
+                }
+            }
+
+            // 3. Write 10000 -> shrink 100 -> extend 8192 (no stale bytes).
+            {
+                let path = b"/vol/shrink_ext.bin";
+                let fd = sb_a
+                    .vfs
+                    .open(
+                        &sb_a.thread,
+                        sb_a.ctx,
+                        &sb_a.fds,
+                        path,
+                        OpenFlags::RDWR | OpenFlags::CREAT | OpenFlags::EXCL,
+                        0o644,
+                    )
+                    .unwrap();
+                assert_eq!(
+                    sb_a.vfs
+                        .write(&sb_a.thread, &sb_a.fds, fd, &vec![0xEFu8; 10000])
+                        .unwrap(),
+                    10000
+                );
+                sb_a.vfs
+                    .ftruncate(&sb_a.thread, &sb_a.fds, fd, 100)
+                    .unwrap();
+                sb_a.vfs
+                    .ftruncate(&sb_a.thread, &sb_a.fds, fd, 8192)
+                    .unwrap();
+                if close_before_flush {
+                    sb_a.vfs.close(&sb_a.thread, &sb_a.fds, fd).unwrap();
+                }
+                flush();
+                let mut expected = vec![0u8; 8192];
+                expected[..100].fill(0xEF);
+                vfs_verify_second_mount(
+                    &sb_b,
+                    path,
+                    &expected,
+                    &format!(
+                        "vfs dir_lease shrink(100)+extend(8192) (sync_mount={use_sync_mount}, close={close_before_flush})"
+                    ),
+                );
+                if !close_before_flush {
+                    sb_a.vfs.close(&sb_a.thread, &sb_a.fds, fd).unwrap();
+                }
+            }
+
+            // 4. Write 100 -> shrink 0 -> extend 4096 (dirty_pages cleared, then size-only extend).
+            {
+                let path = b"/vol/shrink0_ext.bin";
+                let fd = sb_a
+                    .vfs
+                    .open(
+                        &sb_a.thread,
+                        sb_a.ctx,
+                        &sb_a.fds,
+                        path,
+                        OpenFlags::RDWR | OpenFlags::CREAT | OpenFlags::EXCL,
+                        0o644,
+                    )
+                    .unwrap();
+                assert_eq!(
+                    sb_a.vfs
+                        .write(&sb_a.thread, &sb_a.fds, fd, &[0xCCu8; 100])
+                        .unwrap(),
+                    100
+                );
+                sb_a.vfs.ftruncate(&sb_a.thread, &sb_a.fds, fd, 0).unwrap();
+                sb_a.vfs
+                    .ftruncate(&sb_a.thread, &sb_a.fds, fd, 4096)
+                    .unwrap();
+                if close_before_flush {
+                    sb_a.vfs.close(&sb_a.thread, &sb_a.fds, fd).unwrap();
+                }
+                flush();
+                vfs_verify_second_mount(
+                    &sb_b,
+                    path,
+                    &vec![0u8; 4096],
+                    &format!(
+                        "vfs dir_lease shrink(0)+extend(4096) (sync_mount={use_sync_mount}, close={close_before_flush})"
+                    ),
+                );
+                if !close_before_flush {
+                    sb_a.vfs.close(&sb_a.thread, &sb_a.fds, fd).unwrap();
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn vfs_no_dir_lease_truncate_sequences_comparison() {
+    for close_before_flush in [true, false] {
+        let server = SharedMockVolumeServer::new(503);
+        let blobs = MockBlobStore::new();
+        let sb_a = SandboxVfs::new();
+        let sb_b = SandboxVfs::new();
+
+        let (_mount_a, handle_a) =
+            vfs_mount_shared_with_handle(&sb_a, b"/vol", &server, &blobs, 503, JobId::new(1, 1));
+        let _handle_b = sb_b.mount_volume(b"/vol", &server, &blobs, 503, JobId::new(1, 2));
+
+        // 1. Truncate-only: 4096, 5000, 16384.
+        for sz in [4096u64, 5000u64, 16384u64] {
+            let path_str = format!("/vol/plain_trunc_{sz}.bin");
+            let path = path_str.as_bytes();
+            let fd = sb_a
+                .vfs
+                .open(
+                    &sb_a.thread,
+                    sb_a.ctx,
+                    &sb_a.fds,
+                    path,
+                    OpenFlags::RDWR | OpenFlags::CREAT | OpenFlags::EXCL,
+                    0o644,
+                )
+                .unwrap();
+            sb_a.vfs.ftruncate(&sb_a.thread, &sb_a.fds, fd, sz).unwrap();
+            if close_before_flush {
+                sb_a.vfs.close(&sb_a.thread, &sb_a.fds, fd).unwrap();
+            }
+            handle_a.volume_fs().sync_mount().unwrap();
+            vfs_verify_second_mount(
+                &sb_b,
+                path,
+                &vec![0u8; sz as usize],
+                &format!("vfs no-dir-lease truncate-only {sz} (close={close_before_flush})"),
+            );
+            if !close_before_flush {
+                sb_a.vfs.close(&sb_a.thread, &sb_a.fds, fd).unwrap();
+            }
+        }
+
+        // 2. Write 100 then extend to 10000.
+        {
+            let path = b"/vol/plain_w_ext.bin";
+            let fd = sb_a
+                .vfs
+                .open(
+                    &sb_a.thread,
+                    sb_a.ctx,
+                    &sb_a.fds,
+                    path,
+                    OpenFlags::RDWR | OpenFlags::CREAT | OpenFlags::EXCL,
+                    0o644,
+                )
+                .unwrap();
+            sb_a.vfs
+                .write(&sb_a.thread, &sb_a.fds, fd, &[0xABu8; 100])
+                .unwrap();
+            sb_a.vfs
+                .ftruncate(&sb_a.thread, &sb_a.fds, fd, 10000)
+                .unwrap();
+            if close_before_flush {
+                sb_a.vfs.close(&sb_a.thread, &sb_a.fds, fd).unwrap();
+            }
+            handle_a.volume_fs().sync_mount().unwrap();
+            let mut expected = vec![0u8; 10000];
+            expected[..100].fill(0xAB);
+            vfs_verify_second_mount(
+                &sb_b,
+                path,
+                &expected,
+                &format!("vfs no-dir-lease write+extend (close={close_before_flush})"),
+            );
+            if !close_before_flush {
+                sb_a.vfs.close(&sb_a.thread, &sb_a.fds, fd).unwrap();
+            }
+        }
+
+        // 3. Write 10000 then shrink to 100 and to 0.
+        for sz in [100u64, 0u64] {
+            let path_str = format!("/vol/plain_w_shrink_{sz}.bin");
+            let path = path_str.as_bytes();
+            let fd = sb_a
+                .vfs
+                .open(
+                    &sb_a.thread,
+                    sb_a.ctx,
+                    &sb_a.fds,
+                    path,
+                    OpenFlags::RDWR | OpenFlags::CREAT | OpenFlags::EXCL,
+                    0o644,
+                )
+                .unwrap();
+            let payload: Vec<u8> = (0..10000).map(|i| (i % 251) as u8).collect();
+            sb_a.vfs
+                .write(&sb_a.thread, &sb_a.fds, fd, &payload)
+                .unwrap();
+            sb_a.vfs.ftruncate(&sb_a.thread, &sb_a.fds, fd, sz).unwrap();
+            if close_before_flush {
+                sb_a.vfs.close(&sb_a.thread, &sb_a.fds, fd).unwrap();
+            }
+            handle_a.volume_fs().sync_mount().unwrap();
+            vfs_verify_second_mount(
+                &sb_b,
+                path,
+                &payload[..sz as usize],
+                &format!("vfs no-dir-lease write+shrink {sz} (close={close_before_flush})"),
+            );
+            if !close_before_flush {
+                sb_a.vfs.close(&sb_a.thread, &sb_a.fds, fd).unwrap();
+            }
+        }
+
+        // 4. Write 10000 -> shrink 100 -> extend 8192 (both before fsync and after fsync).
+        for intermediate_fsync in [false, true] {
+            let path_str = format!("/vol/plain_shrink_ext_{intermediate_fsync}.bin");
+            let path = path_str.as_bytes();
+            let fd = sb_a
+                .vfs
+                .open(
+                    &sb_a.thread,
+                    sb_a.ctx,
+                    &sb_a.fds,
+                    path,
+                    OpenFlags::RDWR | OpenFlags::CREAT | OpenFlags::EXCL,
+                    0o644,
+                )
+                .unwrap();
+            sb_a.vfs
+                .write(&sb_a.thread, &sb_a.fds, fd, &vec![0xEFu8; 10000])
+                .unwrap();
+            if intermediate_fsync {
+                sb_a.vfs
+                    .fsync(&sb_a.thread, &sb_a.fds, fd as i32, false)
+                    .unwrap();
+            }
+            sb_a.vfs
+                .ftruncate(&sb_a.thread, &sb_a.fds, fd, 100)
+                .unwrap();
+            sb_a.vfs
+                .ftruncate(&sb_a.thread, &sb_a.fds, fd, 8192)
+                .unwrap();
+            if close_before_flush {
+                sb_a.vfs.close(&sb_a.thread, &sb_a.fds, fd).unwrap();
+            }
+            handle_a.volume_fs().sync_mount().unwrap();
+            let mut expected = vec![0u8; 8192];
+            expected[..100].fill(0xEF);
+            vfs_verify_second_mount(
+                &sb_b,
+                path,
+                &expected,
+                &format!(
+                    "vfs no-dir-lease shrink+extend (fsync={intermediate_fsync}, close={close_before_flush})"
+                ),
+            );
+            if !close_before_flush {
+                sb_a.vfs.close(&sb_a.thread, &sb_a.fds, fd).unwrap();
+            }
+        }
+
+        // 5. Write 100 -> shrink 0 -> extend 4096.
+        {
+            let path = b"/vol/plain_shrink0_ext.bin";
+            let fd = sb_a
+                .vfs
+                .open(
+                    &sb_a.thread,
+                    sb_a.ctx,
+                    &sb_a.fds,
+                    path,
+                    OpenFlags::RDWR | OpenFlags::CREAT | OpenFlags::EXCL,
+                    0o644,
+                )
+                .unwrap();
+            sb_a.vfs
+                .write(&sb_a.thread, &sb_a.fds, fd, &[0xCCu8; 100])
+                .unwrap();
+            sb_a.vfs.ftruncate(&sb_a.thread, &sb_a.fds, fd, 0).unwrap();
+            sb_a.vfs
+                .ftruncate(&sb_a.thread, &sb_a.fds, fd, 4096)
+                .unwrap();
+            if close_before_flush {
+                sb_a.vfs.close(&sb_a.thread, &sb_a.fds, fd).unwrap();
+            }
+            handle_a.volume_fs().sync_mount().unwrap();
+            vfs_verify_second_mount(
+                &sb_b,
+                path,
+                &vec![0u8; 4096],
+                &format!("vfs no-dir-lease shrink0+extend (close={close_before_flush})"),
+            );
+            if !close_before_flush {
+                sb_a.vfs.close(&sb_a.thread, &sb_a.fds, fd).unwrap();
+            }
+        }
+    }
 }

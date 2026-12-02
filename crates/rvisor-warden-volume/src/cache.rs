@@ -196,6 +196,13 @@ impl InodeCacheEntry {
         !self.dirty_pages.is_empty()
     }
 
+    /// Returns `true` if this inode has any unpublished local state: either buffered dirty pages
+    /// or a `local_size` that differs from the last published size (`attr.size`, which is `0`
+    /// for a file created under a directory lease that has never been published).
+    pub fn has_unpublished_state(&self) -> bool {
+        !self.dirty_pages.is_empty() || self.local_size != self.attr.size
+    }
+
     /// Total unpublished dirty bytes across all buffered dirty pages.
     pub fn dirty_bytes(&self) -> u64 {
         self.dirty_pages
@@ -233,8 +240,9 @@ impl InodeCacheEntry {
     /// Revalidate attributes and clean extents from a service `Getattr` or `LeaseGranted` reply,
     /// preserving cached bytes for extents whose version and backing did not change.
     pub fn apply_revalidated(&mut self, attr: InodeAttr, extents: Vec<Extent>) {
+        let had_unpublished = self.has_unpublished_state();
         self.attr = attr;
-        if self.dirty_pages.is_empty() {
+        if !had_unpublished {
             self.local_size = self.attr.size;
         } else {
             self.local_size = self.local_size.max(self.attr.size);
@@ -273,9 +281,10 @@ impl InodeCacheEntry {
         revalidated_size: u64,
         extent_versions: &[(u64, u64)],
     ) -> bool {
+        let had_unpublished = self.has_unpublished_state();
         let mut needs_refresh = self.attr.size != revalidated_size;
         self.attr.size = revalidated_size;
-        if self.dirty_pages.is_empty() {
+        if !had_unpublished {
             self.local_size = revalidated_size;
         } else {
             self.local_size = self.local_size.max(revalidated_size);
@@ -482,7 +491,7 @@ impl InodeCacheEntry {
             }
         }
 
-        if self.dirty_pages.is_empty() {
+        if !self.has_unpublished_state() {
             self.dirty_mtime_unix_ms = None;
         }
     }
@@ -639,9 +648,13 @@ impl InodeCacheEntry {
     }
 
     /// Apply a truncation to `new_size` across local dirty pages and cached clean extents.
+    ///
+    /// Leaves `attr.size` at the last published size so callers that truncate locally without an
+    /// immediate service RPC (such as files pending in a directory-lease batch) continue to
+    /// report `has_unpublished_state() == true` until published; callers that already committed a
+    /// service `Truncate`/`Setattr` overwrite `attr` from the service reply.
     pub fn truncate_local(&mut self, new_size: u64) {
         self.local_size = new_size;
-        self.attr.size = new_size;
 
         // Drop dirty pages entirely beyond new_size, and zero-trim any boundary page.
         self.dirty_pages.retain(|&off, page| {
@@ -1099,5 +1112,31 @@ mod tests {
         assert_eq!(&page.data[0..64], &vec![b'3'; 64][..]);
         assert_eq!(&page.data[64..128], &vec![b'R'; 64][..]);
         assert_eq!(&page.data[128..256], &vec![b'2'; 128][..]);
+    }
+
+    #[test]
+    fn has_unpublished_state_tracks_local_size_without_dirty_pages() {
+        let mut entry = test_entry(0);
+        assert!(!entry.has_dirty_data());
+        assert!(!entry.has_unpublished_state());
+
+        // Size-only local extension keeps `attr.size` as the last published size (0).
+        entry.truncate_local(4096);
+        assert!(!entry.has_dirty_data());
+        assert!(entry.has_unpublished_state());
+        assert_eq!(entry.attr.size, 0);
+        assert_eq!(entry.local_size, 4096);
+
+        // Shrinking back to the last published size clears unpublished state.
+        entry.truncate_local(0);
+        assert!(!entry.has_unpublished_state());
+
+        // Extending again and publishing reconciles `attr.size` with `local_size`.
+        entry.truncate_local(5000);
+        assert!(entry.has_unpublished_state());
+        entry.mark_published(Vec::new(), 5000, 42);
+        assert_eq!(entry.attr.size, 5000);
+        assert_eq!(entry.local_size, 5000);
+        assert!(!entry.has_unpublished_state());
     }
 }

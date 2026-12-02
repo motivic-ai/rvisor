@@ -550,6 +550,15 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
             .map_or(0, InodeCacheEntry::dirty_bytes)
     }
 
+    /// Returns `true` if `inode` has unpublished local dirty pages or an unpublished local size.
+    pub fn has_unpublished_state(&self, inode: InodeId) -> bool {
+        let cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        cache
+            .inodes
+            .get(&inode)
+            .is_some_and(InodeCacheEntry::has_unpublished_state)
+    }
+
     /// Active local advisory locks currently held under an exclusive lease for `inode`.
     pub fn local_locks(&self, inode: InodeId) -> Vec<ByteRangeLock> {
         let cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
@@ -1044,56 +1053,63 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
                     ..
                 } = op
                 {
-                    let snap_opt = {
+                    let (snap_opt, reset_empty) = {
                         let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-                        cache.inodes.get_mut(inode).and_then(|e| {
-                            if e.has_dirty_data() {
+                        match cache.inodes.get_mut(inode) {
+                            Some(e) if e.has_unpublished_state() => (
                                 Some((
                                     e.snapshot_dirty_chunk_for_publish(usize::MAX),
                                     e.local_size,
                                     e.dirty_mtime_unix_ms.unwrap_or(*mtime_unix_ms),
-                                ))
-                            } else {
-                                None
-                            }
-                        })
+                                )),
+                                false,
+                            ),
+                            Some(e) if !e.unlinked => (None, true),
+                            _ => (None, false),
+                        }
                     };
 
-                    if let Some((snaps, local_size, mtime)) = snap_opt
-                        && !snaps.is_empty()
-                    {
-                        match self.upload_dirty_snapshots(&snaps) {
-                            Ok(deltas) => {
-                                let mut committed = Vec::with_capacity(snaps.len());
-                                for (snap, delta) in snaps.into_iter().zip(deltas.iter()) {
-                                    committed.push((
-                                        snap.file_offset,
-                                        snap.write_gen,
-                                        Extent {
-                                            file_offset: delta.file_offset,
-                                            len: delta.len,
-                                            backing: delta.backing.clone(),
-                                            version: 1,
-                                        },
-                                        snap.bytes,
-                                    ));
+                    if reset_empty {
+                        extents.clear();
+                        *size = 0;
+                    } else if let Some((snaps, local_size, mtime)) = snap_opt {
+                        let (deltas, committed) = if snaps.is_empty() {
+                            (Vec::new(), Vec::new())
+                        } else {
+                            match self.upload_dirty_snapshots(&snaps) {
+                                Ok(deltas) => {
+                                    let mut committed = Vec::with_capacity(snaps.len());
+                                    for (snap, delta) in snaps.into_iter().zip(deltas.iter()) {
+                                        committed.push((
+                                            snap.file_offset,
+                                            snap.write_gen,
+                                            Extent {
+                                                file_offset: delta.file_offset,
+                                                len: delta.len,
+                                                backing: delta.backing.clone(),
+                                                version: 1,
+                                            },
+                                            snap.bytes,
+                                        ));
+                                    }
+                                    (deltas, committed)
                                 }
-                                *extents = deltas;
-                                *size = local_size;
-                                *mtime_unix_ms = mtime;
-                                uploaded_files.push(UploadedBatchFile {
-                                    inode: *inode,
-                                    committed,
-                                    new_size: local_size,
-                                    mtime_unix_ms: mtime,
-                                });
+                                Err(err) => {
+                                    self.dir_leases
+                                        .restore_failed_batch(batch.root_dir, batch.ops);
+                                    return Err(err);
+                                }
                             }
-                            Err(err) => {
-                                self.dir_leases
-                                    .restore_failed_batch(batch.root_dir, batch.ops);
-                                return Err(err);
-                            }
-                        }
+                        };
+                        *extents = deltas;
+                        *size = local_size;
+                        *mtime_unix_ms = mtime;
+                        uploaded_files.push(UploadedBatchFile {
+                            inode: *inode,
+                            committed,
+                            new_size: local_size,
+                            mtime_unix_ms: mtime,
+                        });
                     }
                 }
             }
@@ -1270,7 +1286,7 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
                     .inodes
                     .iter()
                     .filter_map(|(&ino, entry)| {
-                        (!entry.unlinked && entry.has_dirty_data()).then_some(ino)
+                        (!entry.unlinked && entry.has_unpublished_state()).then_some(ino)
                     })
                     .collect();
                 ids.sort_unstable();
@@ -1307,7 +1323,7 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
                 .inodes
                 .iter()
                 .filter_map(|(&ino, entry)| {
-                    (!entry.unlinked && entry.has_dirty_data()).then_some(ino)
+                    (!entry.unlinked && entry.has_unpublished_state()).then_some(ino)
                 })
                 .collect()
         };
@@ -1904,14 +1920,14 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
         }
 
         if was_write {
-            let has_dirty = {
+            let has_unpublished = {
                 let cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
                 cache
                     .inodes
                     .get(&inode)
-                    .is_some_and(InodeCacheEntry::has_dirty_data)
+                    .is_some_and(InodeCacheEntry::has_unpublished_state)
             };
-            if has_dirty {
+            if has_unpublished {
                 let _ = self.publish_inode_internal(inode, usize::MAX, false)?;
             }
         }
@@ -2151,7 +2167,7 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
                     became_idle = entry.open_write_handles == 0
                         && entry.writable_shared_mmaps == 0
                         && entry.local_locks.is_empty()
-                        && !entry.has_dirty_data();
+                        && !entry.has_unpublished_state();
                 } else {
                     // Clear any local lock record when a recall is in flight (`recalling == true`)
                     // or the lease transitioned while we still send `Lock(Unlock)` to the service.
@@ -2168,14 +2184,14 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
 
         // Non-exclusive unlock (`B:F14.1`): ALWAYS publish dirty data BEFORE unlocking,
         // even under `VolumeFsyncMode::LocalOnly`!
-        let has_dirty = {
+        let has_unpublished = {
             let cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
             cache
                 .inodes
                 .get(&inode)
-                .is_some_and(InodeCacheEntry::has_dirty_data)
+                .is_some_and(InodeCacheEntry::has_unpublished_state)
         };
-        if has_dirty {
+        if has_unpublished {
             let _ = self.publish_inode_internal(inode, usize::MAX, false)?;
         }
 
@@ -2649,7 +2665,7 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
                     epoch: lease.epoch,
                 });
             }
-            if !entry.dirty_pages.is_empty() {
+            if entry.has_unpublished_state() {
                 let dirty_extents = entry
                     .dirty_pages
                     .iter()
@@ -3025,8 +3041,9 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
             .inodes
             .entry(attr.inode)
             .and_modify(|e| {
+                let had_unpublished = e.has_unpublished_state();
                 e.attr = attr.clone();
-                if e.dirty_pages.is_empty() {
+                if !had_unpublished {
                     e.local_size = attr.size;
                 }
             })
@@ -3183,15 +3200,16 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
             self.flush_dir_batch(root_dir)?;
         }
 
-        // Check whether any dirty pages exist and whether we hold a lease.
-        let (has_dirty, existing_epoch) = {
+        // Check whether any unpublished state (dirty pages or unpublished local size) exists and
+        // whether we hold a lease.
+        let (has_unpublished, existing_epoch) = {
             let cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
             let Some(entry) = cache.inodes.get(&inode) else {
                 return Ok(PublishStats::default());
             };
-            (entry.has_dirty_data(), entry.lease.map(|l| l.epoch))
+            (entry.has_unpublished_state(), entry.lease.map(|l| l.epoch))
         };
-        if !has_dirty {
+        if !has_unpublished {
             return Ok(PublishStats::default());
         }
 
@@ -3441,6 +3459,67 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
             }
         }
 
+        // If all dirty pages are now published (or there were none) and `local_size` still
+        // differs from the last published size (`attr.size`), publish the size via `Truncate`.
+        let unpublished_size = {
+            let cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+            cache.inodes.get(&inode).and_then(|entry| {
+                (entry.dirty_pages.is_empty() && entry.local_size != entry.attr.size).then(|| {
+                    (
+                        entry.local_size,
+                        entry.dirty_mtime_unix_ms.unwrap_or_else(now_unix_ms),
+                    )
+                })
+            })
+        };
+        if let Some((target_size, mtime_unix_ms)) = unpublished_size {
+            let trunc_res = self.rpc(VolumeRequest::Truncate {
+                inode,
+                new_size: target_size,
+                lease_epoch: Some(lease_epoch),
+                mtime_unix_ms,
+            });
+            match trunc_res {
+                Ok(VolumeResponse::Attr { attr }) => {
+                    let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(entry) = cache.inodes.get_mut(&inode) {
+                        entry.attr = attr;
+                        if !entry.has_unpublished_state() {
+                            entry.dirty_mtime_unix_ms = None;
+                        }
+                    }
+                }
+                Ok(_) => {
+                    if acquired_ephemeral_lease {
+                        self.release_ephemeral_lease(inode, lease_epoch);
+                    }
+                    return Err(VolumeClientError::UnexpectedResponse("Attr"));
+                }
+                Err(err) if err.is_stale_lease_epoch() => {
+                    {
+                        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some(entry) = cache.inodes.get_mut(&inode)
+                            && entry.lease.is_none_or(|l| l.epoch == lease_epoch)
+                        {
+                            entry.mark_lease_revoked_preserve_dirty();
+                        }
+                    }
+                    self.session.untrack_file_lease_epoch(inode, lease_epoch);
+                    return Err(VolumeClientError::StaleLeaseEpoch {
+                        inode,
+                        expected: None,
+                        provided: lease_epoch,
+                    });
+                }
+                Err(err) => {
+                    if acquired_ephemeral_lease {
+                        self.release_ephemeral_lease(inode, lease_epoch);
+                    }
+                    return Err(err);
+                }
+            }
+        }
+
         if acquired_ephemeral_lease {
             self.maybe_release_idle_lease(inode)?;
         }
@@ -3632,7 +3711,7 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
     /// Release a file lease under `cache` -> `recall_state` only if no acquire is in flight for
     /// `inode`, no recall is active or waiting for `inode`, and the cached inode state permits it.
     ///
-    /// - `require_idle`: requires `open_write_handles == 0` and `!has_dirty_data()` (used by
+    /// - `require_idle`: requires `open_write_handles == 0` and `!has_unpublished_state()` (used by
     ///   `maybe_release_idle_lease` and `open`'s `fetch_getattr` error path). When `false`,
     ///   ephemeral-lease cleanup on publish failure (`publish_inode_internal` /
     ///   `release_ephemeral_lease`) is allowed despite dirty data or pre-existing open handles,
@@ -3656,7 +3735,8 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
                 Some(e) => {
                     let busy = e.writable_shared_mmaps > 0
                         || !e.local_locks.is_empty()
-                        || (require_idle && (e.open_write_handles > 0 || e.has_dirty_data()));
+                        || (require_idle
+                            && (e.open_write_handles > 0 || e.has_unpublished_state()));
                     if busy {
                         None
                     } else {
@@ -3777,7 +3857,7 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
             if let Some(entry) = cache.inodes.get_mut(&inode)
                 && entry.lease.is_some_and(|l| l.epoch <= epoch)
             {
-                if entry.has_dirty_data() || entry.lease.is_some_and(|l| l.epoch < epoch) {
+                if entry.has_unpublished_state() || entry.lease.is_some_and(|l| l.epoch < epoch) {
                     entry.mark_lease_revoked_preserve_dirty();
                 } else {
                     entry.lease = None;

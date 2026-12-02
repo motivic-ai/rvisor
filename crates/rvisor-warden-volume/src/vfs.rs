@@ -284,7 +284,7 @@ trait VolumeMountOps: Send + Sync {
     fn discarded_data_error(&self) -> Option<VolumeClientError>;
     fn take_discarded_data_error(&self) -> Option<VolumeClientError>;
     fn publish_dirty(&self, inode: InodeId) -> Result<u64, VolumeClientError>;
-    fn dirty_bytes(&self, inode: InodeId) -> u64;
+    fn has_unpublished_state(&self, inode: InodeId) -> bool;
     fn is_unpublished_dir_file(&self, inode: InodeId) -> bool;
     fn effective_attr(&self, attr: InodeAttr) -> InodeAttr;
     fn truncate(&self, inode: InodeId, new_size: u64) -> Result<InodeAttr, VolumeClientError>;
@@ -438,8 +438,8 @@ where
         SharedVolumeMount::publish_dirty(self, inode)
     }
 
-    fn dirty_bytes(&self, inode: InodeId) -> u64 {
-        SharedVolumeMount::dirty_bytes(self, inode)
+    fn has_unpublished_state(&self, inode: InodeId) -> bool {
+        SharedVolumeMount::has_unpublished_state(self, inode)
     }
 
     fn is_unpublished_dir_file(&self, inode: InodeId) -> bool {
@@ -447,7 +447,7 @@ where
     }
 
     fn effective_attr(&self, attr: InodeAttr) -> InodeAttr {
-        if self.file_lease(attr.inode).is_some() || self.dirty_bytes(attr.inode) > 0 {
+        if self.file_lease(attr.inode).is_some() || self.has_unpublished_state(attr.inode) {
             SharedVolumeMount::getattr(self, attr.inode).unwrap_or(attr)
         } else {
             attr
@@ -1043,7 +1043,7 @@ impl FileOps for VolumeFsRegistry {
             let io_lock = open.state.inode_io_lock(open.vol_ino);
             let _io_guard = io_lock.lock().unwrap_or_else(|e| e.into_inner());
             if !open.state.mount.is_unpublished_dir_file(open.vol_ino)
-                && open.state.mount.dirty_bytes(open.vol_ino) > 0
+                && open.state.mount.has_unpublished_state(open.vol_ino)
             {
                 open.state
                     .mount
