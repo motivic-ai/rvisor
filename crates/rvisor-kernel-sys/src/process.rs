@@ -23,6 +23,7 @@ use rvisor_kernel_fs::{
     FdTable, LookupFlags, MountFlags, OpenFlags, PathHandle, PinnedFile, PinnedPath,
     ProcProcessProvider, PtySignalEvent, PtySignalSink, Vfs,
 };
+use rvisor_kernel_mm::VmaOrigin;
 use rvisor_kernel_net::vfs_seam::NetSubsystem;
 use rvisor_kernel_table::{Handle, PrivateOwner, RegisteredThread};
 use rvisor_kernel_task::{
@@ -1551,6 +1552,13 @@ impl ExecFile {
             .resolve_dentry_path(thread, meta.mount, meta.dentry)
     }
 
+    fn origin(&self, vfs: &Vfs, thread: &RegisteredThread) -> Option<Arc<VmaOrigin>> {
+        let (fd, _) = *self.scratch.list_open_fds().first()?;
+        vfs.vma_origin_for_fd(thread, &self.scratch, fd, false, None)
+            .ok()?
+            .map(Arc::new)
+    }
+
     fn image(&self) -> ElfImage<'_> {
         match self.content {
             Some(fc) => ElfImage::Content(fc),
@@ -1578,6 +1586,18 @@ impl InterpResolver for VfsInterp<'_> {
         }
         let file = ExecFile::open(self.vfs, self.thread, self.fs_ctx, path, false)?;
         Ok(self.file.insert(file).image())
+    }
+
+    fn open_interp_with_origin(
+        &mut self,
+        path: &[u8],
+    ) -> Result<(ElfImage<'_>, Option<Arc<VmaOrigin>>), Errno> {
+        if let Some(old) = self.file.take() {
+            old.close(self.vfs, self.thread);
+        }
+        let file = ExecFile::open(self.vfs, self.thread, self.fs_ctx, path, false)?;
+        let origin = file.origin(self.vfs, self.thread);
+        Ok((self.file.insert(file).image(), origin))
     }
 }
 
@@ -1630,6 +1650,13 @@ impl<'a> Executable<'a> {
         new_as: Handle<AddressSpace>,
         spec: &ElfLoadSpec<'_>,
     ) -> Result<LoadedElf, Errno> {
+        let mut spec = spec.clone();
+        if spec.exe_origin.is_none() {
+            spec.exe_origin = self
+                .file
+                .as_ref()
+                .and_then(|f| f.origin(self.vfs, self.thread));
+        }
         let mut interp = VfsInterp {
             vfs: self.vfs,
             thread: self.thread,
@@ -1641,7 +1668,7 @@ impl<'a> Executable<'a> {
             .as_ref()
             .map(ExecFile::image)
             .ok_or(Errno::ENOEXEC)?;
-        let res = load_elf64(elf_mm, self.thread, new_as, image, &mut interp, spec);
+        let res = load_elf64(elf_mm, self.thread, new_as, image, &mut interp, &spec);
         if let Some(f) = interp.file.take() {
             f.close(self.vfs, self.thread);
         }
@@ -1857,6 +1884,7 @@ fn execve_inner(
         };
     }
     spec.execfn = Some(&path);
+    spec.exe_origin = exe.origin(vfs, ctx.thread);
     spec.vdso_base = ctx.mm.vdso_base();
     (spec.hwcap, spec.hwcap2) = kernel.guest_hwcap();
     if let Some(h) = rvisor_kernel_core::try_host() {
