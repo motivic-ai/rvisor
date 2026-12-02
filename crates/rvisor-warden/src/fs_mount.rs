@@ -2485,7 +2485,6 @@ impl FsSnapshotGuard {
                 )));
             }
         }
-        drop(pin);
 
         // 4. Current working directory or root directory across every live task's FsContext.
         let mut fallback_ctxs = Vec::new();

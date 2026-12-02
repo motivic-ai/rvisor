@@ -27,11 +27,10 @@ use rvisor_protocol::{HostArch, JobId};
 use rvisor_warden_snapshot::{
     BlobProfile, CaptureInput, CaptureOptions, CommittedSnapshot, ExtentBacking, ExtentTreeConfig,
     ExtentTreeWriter, ExtentUpdate, FileContentDesc, HostResourceRebuilder, LogicalPageRange,
-    MemorySpaceDesc, RebuildContext, RestoreInput, RestoreOptions, RestoreResult,
-    SavedClocks, SchemaRegistry, SnapshotEngine, SnapshotError,
-    SnapshotLineage, SnapshotManifest, SnapshotMode, SnapshotParts, VmaSnapshotDesc,
-    address_space_object_id, file_content_object_id, is_shared_anon_object_id,
-    shared_anon_object_id,
+    MemorySpaceDesc, RebuildContext, RestoreInput, RestoreOptions, RestoreResult, SavedClocks,
+    SchemaRegistry, SnapshotEngine, SnapshotError, SnapshotLineage, SnapshotManifest, SnapshotMode,
+    SnapshotParts, VmaSnapshotDesc, address_space_object_id, file_content_object_id,
+    is_shared_anon_object_id, shared_anon_object_id,
 };
 
 const PAGE_SIZE_U64: u64 = PAGE_SIZE as u64;
