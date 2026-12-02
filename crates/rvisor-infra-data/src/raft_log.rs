@@ -12,7 +12,7 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
 use std::time::Duration;
 
 use rvisor_blob::MemoryStore;
@@ -21,12 +21,31 @@ use rvisor_protocol::LeaderTerm;
 
 use crate::error::DataError;
 use crate::log::{DataLog, DataLogEntry, LocalWalDataLog};
-use crate::service::{DataService, DataServiceConfig, FrozenDataSnapshot};
+use crate::service::{
+    DataService, DataServiceConfig, FrozenDataSnapshot, WalApplyError, wal_decode_message,
+};
 use crate::util::ManualClock;
 
 type SnapshotProvider = Box<dyn Fn() -> Result<(u64, Vec<u8>), DataError> + Send + Sync>;
 type CompactionStatusProvider = Box<dyn Fn() -> (u64, u64, u64) + Send + Sync>;
 type EstimatedSnapshotBytesProvider = Box<dyn Fn() -> Option<u64> + Send + Sync>;
+
+struct Stopped {
+    error: DataError,
+    transfer_term: AtomicU64,
+}
+
+impl Stopped {
+    fn claim_transfer(&self, term: u64) -> bool {
+        self.transfer_term.fetch_max(term, Ordering::Relaxed) < term
+    }
+}
+
+fn error_response(err: &DataError) -> Vec<u8> {
+    let mut response = vec![1];
+    response.extend_from_slice(err.to_string().as_bytes());
+    response
+}
 
 /// Deterministic Raft [`StateMachine`] for `rvisor-infra-data`.
 ///
@@ -38,6 +57,9 @@ pub struct DataRaftStateMachine {
     last_applied_index: u64,
     last_applied_term: LeaderTerm,
     applied_bytes: Arc<AtomicU64>,
+    stopped: Arc<OnceLock<Stopped>>,
+    #[cfg(test)]
+    truncate_record: Option<Vec<u8>>,
 }
 
 impl Default for DataRaftStateMachine {
@@ -77,6 +99,9 @@ impl DataRaftStateMachine {
             last_applied_index: 0,
             last_applied_term: LeaderTerm(0),
             applied_bytes: Arc::new(AtomicU64::new(0)),
+            stopped: Arc::default(),
+            #[cfg(test)]
+            truncate_record: None,
         }
     }
 
@@ -109,6 +134,9 @@ impl DataRaftStateMachine {
     /// Capture a point-in-time [`FrozenDataSnapshot`] with O(1) `Arc::clone` payload handles so
     /// encoding and CRC32C can run off the Raft actor thread.
     pub fn capture_frozen_snapshot(&self) -> Result<FrozenDataSnapshot, DataError> {
+        if let Some(stop) = self.stopped.get() {
+            return Err(stop.error.clone());
+        }
         self.state
             .capture_frozen_snapshot(self.last_applied_index, self.last_applied_term)
     }
@@ -116,41 +144,52 @@ impl DataRaftStateMachine {
 
 impl StateMachine for DataRaftStateMachine {
     fn apply(&mut self, index: u64, term: LeaderTerm, payload: &[u8]) -> Vec<u8> {
+        if let Some(stop) = self.stopped.get() {
+            return error_response(&stop.error);
+        }
         if index <= self.last_applied_index {
             return Vec::new();
         }
+        #[cfg(test)]
+        let payload = if self.truncate_record.as_deref() == Some(payload) {
+            &payload[..payload.len().saturating_sub(1)]
+        } else {
+            payload
+        };
+        let new_term = (term > self.last_applied_term).then_some(term);
+        let response = match self.state.apply_wal_command(payload, new_term) {
+            Ok(()) => Vec::new(),
+            Err(WalApplyError::Decode(err)) => {
+                let stop = self.stopped.get_or_init(|| {
+                    let reason = wal_decode_message(index, &err);
+                    eprintln!("data state machine stopped: {reason}");
+                    Stopped {
+                        error: DataError::Draining(reason),
+                        transfer_term: AtomicU64::new(0),
+                    }
+                });
+                return error_response(&stop.error);
+            }
+            Err(WalApplyError::Rejected(err) | WalApplyError::Storage(err)) => error_response(&err),
+        };
         self.last_applied_index = index;
+        self.last_applied_term = self.last_applied_term.max(term);
         self.applied_bytes
             .fetch_add(payload.len() as u64, Ordering::Relaxed);
-        if term > self.last_applied_term {
-            self.last_applied_term = term;
-            self.state.on_leader_term_change(term);
-        }
-        match self.state.apply_wal_command(payload) {
-            Ok(()) => {
-                self.state.set_applied_index(index);
-                Vec::new()
-            }
-            Err(err) => {
-                let msg = err.to_string();
-                let mut out = Vec::with_capacity(1 + msg.len());
-                out.push(1);
-                out.extend_from_slice(msg.as_bytes());
-                out
-            }
-        }
+        self.state.set_applied_index(index);
+        response
     }
 
     fn on_leader_noop(&mut self, term: LeaderTerm) {
-        if term > self.last_applied_term {
+        if self.stopped.get().is_none() && term > self.last_applied_term {
             self.last_applied_term = term;
             self.state.on_leader_term_change(term);
         }
     }
 
     fn encode_snapshot(&self) -> Result<Vec<u8>, String> {
-        self.state
-            .encode_snapshot(self.last_applied_index, self.last_applied_term)
+        self.capture_frozen_snapshot()
+            .and_then(|frozen| frozen.encode())
             .map_err(|e| e.to_string())
     }
 
@@ -168,6 +207,9 @@ impl StateMachine for DataRaftStateMachine {
     }
 
     fn restore_snapshot(&mut self, bytes: &[u8]) -> Result<(), String> {
+        if let Some(stop) = self.stopped.get() {
+            return Err(stop.error.to_string());
+        }
         let (applied_idx, applied_term) = self
             .state
             .restore_snapshot(bytes)
@@ -189,6 +231,7 @@ pub struct RaftDataLog<L: ReplicatedLog + ?Sized> {
     log: Arc<L>,
     peer_addrs: RwLock<HashMap<NodeId, String>>,
     snapshot_provider: Option<SnapshotProvider>,
+    state_check: Option<Box<dyn Fn() -> Result<(), DataError> + Send + Sync>>,
     compaction_status_provider: Option<CompactionStatusProvider>,
     estimated_snapshot_bytes_provider: Option<EstimatedSnapshotBytesProvider>,
 }
@@ -213,6 +256,7 @@ impl<L: ReplicatedLog + ?Sized> RaftDataLog<L> {
             log,
             peer_addrs: RwLock::new(HashMap::new()),
             snapshot_provider: None,
+            state_check: None,
             compaction_status_provider: None,
             estimated_snapshot_bytes_provider: None,
         }
@@ -288,6 +332,10 @@ impl<L: ReplicatedLog + ?Sized> RaftDataLog<L> {
 
     pub fn kill(&self) {
         self.log.kill();
+    }
+
+    fn check_state(&self) -> Result<(), DataError> {
+        self.state_check.as_ref().map_or(Ok(()), |check| check())
     }
 
     fn resolve_leader_addr(&self, leader_hint: Option<NodeId>) -> String {
@@ -400,6 +448,14 @@ impl RaftDataLog<RaftNode<DataRaftStateMachine>> {
     /// [`DataLog::state_snapshot`] so [`DataService`] recovers compacted state seamlessly across
     /// failover, restarts, and `InstallSnapshot` catch-up.
     pub fn from_node(node: Arc<RaftNode<DataRaftStateMachine>>) -> Self {
+        fn query_error(err: RaftError) -> DataError {
+            match err {
+                RaftError::Timeout => DataError::Timeout(err.to_string()),
+                RaftError::NodeStopped => DataError::Draining(err.to_string()),
+                other => DataError::InternalError(other.to_string()),
+            }
+        }
+
         let snap_node = Arc::clone(&node);
         let provider: SnapshotProvider = Box::new(move || {
             // Capture only the O(1)-payload-clone frozen snapshot on the Raft actor thread, then
@@ -410,13 +466,30 @@ impl RaftDataLog<RaftNode<DataRaftStateMachine>> {
                     let idx = sm.last_applied_index();
                     sm.capture_frozen_snapshot().map(|frozen| (idx, frozen))
                 })
-                .map_err(|e| match e {
-                    RaftError::Timeout => DataError::Timeout(e.to_string()),
-                    RaftError::NodeStopped => DataError::Draining(e.to_string()),
-                    other => DataError::InternalError(other.to_string()),
-                })??;
+                .map_err(query_error)??;
             let bytes = frozen.encode()?;
             Ok((idx, bytes))
+        });
+        let state_node = Arc::clone(&node);
+        let stopped = OnceLock::new();
+        let state_check = Box::new(move || {
+            let shared = match stopped.get() {
+                Some(shared) => shared,
+                None => {
+                    let shared = state_node
+                        .query_state(|sm| Arc::clone(&sm.stopped))
+                        .map_err(query_error)?;
+                    stopped.get_or_init(|| shared)
+                }
+            };
+            if let Some(stop) = shared.get() {
+                let term = state_node.leader_term().0;
+                if state_node.is_leader() && stop.claim_transfer(term) {
+                    let _ = state_node.transfer_leadership(None, Duration::from_secs(1));
+                }
+                return Err(stop.error.clone());
+            }
+            Ok(())
         });
         let applied_bytes = node.query_state(|sm| sm.applied_bytes_counter()).ok();
         let status_node = Arc::clone(&node);
@@ -438,6 +511,7 @@ impl RaftDataLog<RaftNode<DataRaftStateMachine>> {
             log: node,
             peer_addrs: RwLock::new(HashMap::new()),
             snapshot_provider: Some(provider),
+            state_check: Some(state_check),
             compaction_status_provider: Some(status_provider),
             estimated_snapshot_bytes_provider: Some(est_provider),
         }
@@ -451,6 +525,8 @@ impl<L: ReplicatedLog + ?Sized> DataLog for RaftDataLog<L> {
             .log
             .propose(payload.to_vec())
             .map_err(|e| self.map_propose_error(e))?;
+        self.check_state()
+            .map_err(|err| DataError::Timeout(format!("proposal committed: {err}")))?;
         Ok(receipt.index)
     }
 
@@ -463,6 +539,8 @@ impl<L: ReplicatedLog + ?Sized> DataLog for RaftDataLog<L> {
             .log
             .propose_batch(payloads.to_vec())
             .map_err(|e| self.map_propose_error(e))?;
+        self.check_state()
+            .map_err(|err| DataError::Timeout(format!("batch committed: {err}")))?;
         Ok(receipts.into_iter().map(|r| r.index).collect())
     }
 
@@ -471,6 +549,7 @@ impl<L: ReplicatedLog + ?Sized> DataLog for RaftDataLog<L> {
             .log
             .replay_from(from_index)
             .map_err(|e| self.map_raft_error(e))?;
+        self.check_state()?;
         Ok(entries
             .into_iter()
             .map(|e| DataLogEntry {
@@ -513,6 +592,7 @@ impl<L: ReplicatedLog + ?Sized> DataLog for RaftDataLog<L> {
     }
 
     fn check_leader(&self) -> Result<(), DataError> {
+        self.check_state()?;
         if self.log.is_leader() {
             Ok(())
         } else {
@@ -521,13 +601,17 @@ impl<L: ReplicatedLog + ?Sized> DataLog for RaftDataLog<L> {
     }
 
     fn linearize_barrier(&self) -> Result<u64, DataError> {
-        if self.log.has_lease() {
-            return Ok(self.log.last_index());
-        }
-        self.read_index()
+        let index = if self.log.has_lease() {
+            Ok(self.log.last_index())
+        } else {
+            self.read_index()
+        };
+        self.check_state()?;
+        index
     }
 
     fn state_snapshot(&self) -> Result<Option<(u64, Vec<u8>)>, DataError> {
+        self.check_state()?;
         match &self.snapshot_provider {
             Some(provider) => Ok(Some(provider()?)),
             None => Ok(None),
@@ -544,6 +628,9 @@ impl<L: ReplicatedLog + ?Sized> DataLog for RaftDataLog<L> {
             .and_then(|p| p())
     }
 }
+
+#[cfg(test)]
+mod undecodable;
 
 #[cfg(test)]
 mod tests {

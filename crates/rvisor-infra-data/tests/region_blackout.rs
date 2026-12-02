@@ -1544,3 +1544,148 @@ fn forwarded_write_whose_answer_is_lost_is_timeout_and_was_applied() {
     drop(relay);
     east_srv.shutdown();
 }
+
+mod undecodable {
+    use super::*;
+    use rvisor_infra_data::BinWriter;
+    use rvisor_infra_log::raft::NoopStateMachine;
+
+    fn fenced_open() -> Vec<u8> {
+        let mut wal = BinWriter::new();
+        wal.write_u8(24);
+        for x in [1, 60_000, 2_060_000] {
+            wal.write_u64(x);
+        }
+        wal.write_u16(2);
+        wal.write_u64(9);
+        wal.write_u64(99);
+        // This layout omits the final now_ms field required by this decoder.
+        wal.into_vec()
+    }
+
+    fn check_open(log: Arc<dyn DataLog>, index: u64) {
+        let reopened = DataService::open(
+            DataServiceConfig::default(),
+            log,
+            Arc::new(MemoryStore::new()),
+            Arc::new(ManualClock::new(2_000_000)),
+        );
+        match reopened {
+            Ok(svc) => panic!(
+                "opened at {index} with fence {:?}",
+                svc.highest_placement_epoch(JobId::new(2, 9))
+            ),
+            Err(err) => {
+                let message = err.to_string();
+                assert!(
+                    message.contains(&format!("index {index}")) && message.contains("truncated"),
+                    "{message}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn review_raft_reopen_rejects_old_fenced_open_record() {
+        let cluster = RaftCluster::start_3node("review-old-wal", 2_000_000);
+        let leader = cluster.wait_for_leader(Duration::from_secs(10));
+        let local = &cluster.replicas[&leader];
+        let index = local.raft.propose(fenced_open()).unwrap().index;
+        check_open(local.raft_log.clone(), index);
+    }
+
+    #[test]
+    fn review_cold_recovery_from_a_legacy_fenced_open_in_the_raft_wal() {
+        let dir = TempDirGuard::new("review-legacy-fenced-open");
+        let writer_bound = BoundRaftNode::<NoopStateMachine>::bind_ephemeral().unwrap();
+        let config = |addr| {
+            let voters = ClusterConfig::voters_only(vec![(1, addr)]);
+            let mut cfg = RaftConfig::new(
+                1,
+                voters,
+                WalDurability::Fdatasync,
+                Some(dir.path().join("voter")),
+            );
+            cfg.heartbeat_interval_ms = 25;
+            cfg.election_timeout_min_ms = 150;
+            cfg.election_timeout_max_ms = 300;
+            cfg
+        };
+        let writer = RaftNode::spawn(
+            config(writer_bound.addr),
+            NoopStateMachine,
+            Some(writer_bound),
+        )
+        .unwrap();
+        wait_until(Duration::from_secs(8), "elect writer", || {
+            writer.is_leader() && writer.read_index().is_ok()
+        });
+        let index = writer.propose(fenced_open()).unwrap().index;
+        assert_eq!(writer.snapshot_index(), 0);
+        writer.shutdown();
+        for _ in 0..2 {
+            let bound = BoundRaftNode::bind_ephemeral().unwrap();
+            let node = Arc::new(
+                RaftNode::spawn(
+                    config(bound.addr),
+                    DataRaftStateMachine::default(),
+                    Some(bound),
+                )
+                .unwrap(),
+            );
+            wait_until(Duration::from_secs(8), "elect restarted voter", || {
+                node.is_leader() && node.read_index().is_ok()
+            });
+            check_open(Arc::new(RaftDataLog::from_node(node.clone())), index);
+            assert_eq!(node.snapshot_index(), 0);
+            node.shutdown();
+        }
+    }
+
+    #[test]
+    fn local_wal_open_reports_bad_index() {
+        let dir = TempDirGuard::new("bad-local-record");
+        let open =
+            || LocalWalDataLog::open(dir.path(), DurabilityMode::WalFdatasyncGroupCommit).unwrap();
+        let wal = open();
+        let index = wal.append(&fenced_open()).unwrap();
+        wal.flush().unwrap();
+        drop(wal);
+        check_open(Arc::new(open()), index);
+    }
+    #[test]
+    fn replay_retries_a_blob_write_error() {
+        let dir = TempDirGuard::new("wal-blob-error");
+        let root = dir.path().join("blobs");
+        let store = rvisor_blob::LocalDirStore::open(&root).unwrap();
+        let wal = Arc::new(LocalWalDataLog::in_memory());
+        let svc = DataService::open(
+            DataServiceConfig {
+                blob_spill_threshold: 0,
+                ..Default::default()
+            },
+            wal.clone(),
+            Arc::new(store),
+            Arc::new(ManualClock::new(0)),
+        )
+        .unwrap();
+        let mut record = BinWriter::new();
+        record.write_u8(3);
+        record.write_u64(1);
+        record.write_u32(1);
+        record.write_u8(0);
+        record.write_bytes(b"value");
+        let index = wal.append(record.as_slice()).unwrap();
+        let backup = dir.path().join("backup");
+        fs::rename(&root, &backup).unwrap();
+        fs::write(&root, []).unwrap();
+        let err = svc.sync_from_log().unwrap_err();
+        assert!(
+            matches!(err, DataError::InternalError(ref m) if m.contains("blob store error")),
+            "{err}"
+        );
+        fs::remove_file(&root).unwrap();
+        fs::rename(backup, &root).unwrap();
+        assert_eq!(svc.sync_from_log().unwrap(), index);
+    }
+}

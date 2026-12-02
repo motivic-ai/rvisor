@@ -860,6 +860,27 @@ struct GrantCheck {
     audience: String,
 }
 
+pub(crate) enum WalApplyError {
+    Decode(DataError),
+    Rejected(DataError),
+    Storage(DataError),
+}
+
+impl From<DataError> for WalApplyError {
+    fn from(err: DataError) -> Self {
+        // The reader (including CreateOrOpenReq) uses both variants for malformed fields.
+        // Decoding an inline StoredValue can also write it to the local blob store.
+        match err {
+            DataError::InvalidFrame(_) | DataError::InvalidArgument(_) => Self::Decode(err),
+            other => Self::Storage(other),
+        }
+    }
+}
+
+pub(crate) fn wal_decode_message(index: u64, err: &DataError) -> String {
+    format!("cannot decode WAL index {index}: {err}")
+}
+
 /// Core multi-primitive data service.
 pub struct DataService {
     cfg: DataServiceConfig,
@@ -1030,37 +1051,42 @@ impl DataService {
     }
 
     fn sync_from_log_inner(&self, force_snapshot_replace: bool) -> Result<u64, DataError> {
-        let mut applied_guard = self.applied_index.lock().unwrap_or_else(|e| e.into_inner());
-        let mut max_applied = *applied_guard;
+        let mut applied = self.applied_index.lock().unwrap_or_else(|e| e.into_inner());
 
         if let Some((snap_idx, snap_bytes)) = self.log.state_snapshot()?
-            && (force_snapshot_replace || snap_idx > max_applied)
+            && (force_snapshot_replace || snap_idx > *applied)
         {
             let (restored_idx, _restored_term) = self.restore_snapshot_unlocked(&snap_bytes)?;
-            max_applied = restored_idx.max(snap_idx);
-            *applied_guard = max_applied;
+            *applied = restored_idx.max(snap_idx);
         }
 
-        let start_from = max_applied.saturating_add(1);
+        let start_from = applied.saturating_add(1);
         let entries = self.log.replay_from(start_from)?;
         for entry in entries {
-            if entry.index <= max_applied {
+            if entry.index <= *applied {
                 continue;
             }
-            self.apply_wal_command(&entry.payload)?;
-            max_applied = entry.index;
+            match self.apply_wal_command(&entry.payload, None) {
+                Ok(()) | Err(WalApplyError::Rejected(_)) => {}
+                Err(WalApplyError::Decode(err)) => {
+                    return Err(DataError::InvalidFrame(wal_decode_message(
+                        entry.index,
+                        &err,
+                    )));
+                }
+                Err(WalApplyError::Storage(err)) => return Err(err),
+            }
+            *applied = entry.index;
         }
-        *applied_guard = max_applied;
-        Ok(max_applied)
+        Ok(*applied)
     }
 
-    /// Fast-path leader term check: on single-node local WAL or steady-state Raft leadership
-    /// costs a single atomic load; on leadership takeover into a strictly higher Raft term,
-    /// linearizes via `ReadIndex` and restores the authoritative committed snapshot once.
+    /// Check the live replica before reusing this term's synchronized serving state.
     fn ensure_leader_synced(&self) -> Result<(), DataError> {
         if !self.log.is_replicated() {
             return Ok(());
         }
+        self.log.check_leader()?;
         let term = self.log.leader_term().0;
         if term != 0 && self.synced_leader_term.load(Ordering::Acquire) == term {
             return Ok(());
@@ -2448,11 +2474,7 @@ impl DataService {
 
         if self.log.is_replicated() {
             if is_replicated_mutating_opcode(opcode) {
-                if let Err(err) = self
-                    .log
-                    .check_leader()
-                    .and_then(|()| self.ensure_leader_synced())
-                {
+                if let Err(err) = self.ensure_leader_synced() {
                     return (Err(err), req_payload);
                 }
             } else if is_replicated_read_opcode(opcode) {
@@ -3725,7 +3747,6 @@ impl DataService {
         mut req: CreateOrOpenReq,
     ) -> Result<CreateOrOpenResp, DataError> {
         if self.log.is_replicated() {
-            self.log.check_leader()?;
             self.ensure_leader_synced()?;
         }
         let now_ms = self.clock.now_ms();
@@ -6928,7 +6949,18 @@ impl DataService {
     // Deterministic WAL Command Replay (Startup Recovery + Follower Apply)
     // -----------------------------------------------------------------------
 
-    pub(crate) fn apply_wal_command(&self, bytes: &[u8]) -> Result<(), DataError> {
+    pub(crate) fn apply_wal_command(
+        &self,
+        bytes: &[u8],
+        new_term: Option<LeaderTerm>,
+    ) -> Result<(), WalApplyError> {
+        let finish = |r: BinReader<'_>| {
+            r.finish()?;
+            if let Some(term) = new_term {
+                self.on_leader_term_change(term);
+            }
+            Ok::<(), DataError>(())
+        };
         let mut r = BinReader::new(bytes);
         let cmd = r.read_u8()?;
         match cmd {
@@ -6942,9 +6974,10 @@ impl DataService {
                 } else {
                     Some(r.read_u64()?)
                 };
-                r.finish()?;
+                finish(r)?;
 
-                let body = build_primitive_body(&req, self.cfg.region_id, read_token, write_token)?;
+                let body = build_primitive_body(&req, self.cfg.region_id, read_token, write_token)
+                    .map_err(WalApplyError::Rejected)?;
                 let ephemeral = req.name.is_empty();
                 let session_id = if ephemeral { req.session_id } else { 0 };
                 let mut cat = self.catalog.write().unwrap_or_else(|e| e.into_inner());
@@ -6995,7 +7028,7 @@ impl DataService {
                 let ttl_ms = r.read_u64()?;
                 let expires_at_ms = r.read_u64()?;
                 let label = r.read_string()?;
-                r.finish()?;
+                finish(r)?;
                 self.sessions
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
@@ -7005,7 +7038,7 @@ impl DataService {
                 let session_id = r.read_u64()?;
                 let ttl_ms = r.read_u64()?;
                 let expires_at_ms = r.read_u64()?;
-                r.finish()?;
+                finish(r)?;
                 self.sessions
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
@@ -7013,7 +7046,7 @@ impl DataService {
             }
             WAL_CMD_SESSION_CLOSE => {
                 let session_id = r.read_u64()?;
-                r.finish()?;
+                finish(r)?;
                 self.remove_session_objects(session_id);
             }
             WAL_CMD_SESSION_OPEN_FENCED => {
@@ -7024,7 +7057,7 @@ impl DataService {
                 let job_seq = r.read_u64()?;
                 let placement_epoch = r.read_u64()?;
                 let now_ms = r.read_u64()?;
-                r.finish()?;
+                finish(r)?;
                 self.apply_session_open_fenced(
                     session_id,
                     ttl_ms,
@@ -7036,7 +7069,7 @@ impl DataService {
             }
             WAL_CMD_DELETE_OBJECT => {
                 let object_id = r.read_u64()?;
-                r.finish()?;
+                finish(r)?;
                 let mut cat = self.catalog.write().unwrap_or_else(|e| e.into_inner());
                 let Some(entry) = cat.by_id.remove(&object_id) else {
                     return Ok(());
@@ -7059,7 +7092,7 @@ impl DataService {
                 for _ in 0..count {
                     items.push(self.spiller.decode_wal_value(&mut r)?);
                 }
-                r.finish()?;
+                finish(r)?;
                 if let Ok(entry) = self.lookup_object_unchecked(object_id)
                     && let PrimitiveBody::Ring(ref ring) = entry.body
                 {
@@ -7075,7 +7108,7 @@ impl DataService {
                         let bytes = r.read_bytes_slice()?;
                         items.push(self.spiller.store_slice(bytes)?);
                     }
-                    r.finish()?;
+                    finish(r)?;
                 } else {
                     let threshold = self.spiller.threshold();
                     let mut slices = Vec::with_capacity(count);
@@ -7089,7 +7122,7 @@ impl DataService {
                         total_bytes = total_bytes.saturating_add(bytes.len());
                         slices.push(bytes);
                     }
-                    r.finish()?;
+                    finish(r)?;
                     if all_inline && total_bytes <= u32::MAX as usize {
                         let mut packed = Vec::with_capacity(total_bytes);
                         let mut spans = Vec::with_capacity(count);
@@ -7127,7 +7160,7 @@ impl DataService {
                 for _ in 0..count {
                     items.push(self.spiller.decode_wal_value(&mut r)?);
                 }
-                r.finish()?;
+                finish(r)?;
                 if let Ok(entry) = self.lookup_object_unchecked(object_id)
                     && let PrimitiveBody::Queue(ref q) = entry.body
                 {
@@ -7145,7 +7178,7 @@ impl DataService {
                 for _ in 0..count {
                     seqs.push(r.read_u64()?);
                 }
-                r.finish()?;
+                finish(r)?;
                 if let Ok(entry) = self.lookup_object_unchecked(object_id)
                     && let PrimitiveBody::Queue(ref q) = entry.body
                 {
@@ -7162,7 +7195,7 @@ impl DataService {
                 for _ in 0..count {
                     seqs.push(r.read_u64()?);
                 }
-                r.finish()?;
+                finish(r)?;
                 if let Ok(entry) = self.lookup_object_unchecked(object_id)
                     && let PrimitiveBody::Queue(ref q) = entry.body
                 {
@@ -7182,7 +7215,7 @@ impl DataService {
                     let v = self.spiller.decode_wal_value(&mut r)?;
                     pairs.push((k, v));
                 }
-                r.finish()?;
+                finish(r)?;
                 if let Ok(entry) = self.lookup_object_unchecked(object_id)
                     && let PrimitiveBody::Dict(ref d) = entry.body
                 {
@@ -7197,7 +7230,7 @@ impl DataService {
                 for _ in 0..count {
                     keys.push(r.read_bytes_vec()?);
                 }
-                r.finish()?;
+                finish(r)?;
                 if let Ok(entry) = self.lookup_object_unchecked(object_id)
                     && let PrimitiveBody::Dict(ref d) = entry.body
                 {
@@ -7207,7 +7240,7 @@ impl DataService {
             WAL_CMD_DICT_CLEAR => {
                 let object_id = r.read_u64()?;
                 let now_ms = r.read_u64()?;
-                r.finish()?;
+                finish(r)?;
                 if let Ok(entry) = self.lookup_object_unchecked(object_id)
                     && let PrimitiveBody::Dict(ref d) = entry.body
                 {
@@ -7234,7 +7267,7 @@ impl DataService {
                         value,
                     });
                 }
-                r.finish()?;
+                finish(r)?;
                 if let Ok(entry) = self.lookup_object_unchecked(object_id)
                     && let PrimitiveBody::Dict(ref d) = entry.body
                 {
@@ -7258,11 +7291,12 @@ impl DataService {
                         other => {
                             return Err(DataError::InvalidFrame(format!(
                                 "invalid WAL_CMD_DICT_TX op {other}"
-                            )));
+                            ))
+                            .into());
                         }
                     }
                 }
-                r.finish()?;
+                finish(r)?;
                 // Apply atomically with a SINGLE version bump!
                 if let Ok(entry) = self.lookup_object_unchecked(object_id)
                     && let PrimitiveBody::Dict(ref d) = entry.body
@@ -7273,7 +7307,7 @@ impl DataService {
             WAL_CMD_COUNTER_SET => {
                 let object_id = r.read_u64()?;
                 let value = r.read_i64()?;
-                r.finish()?;
+                finish(r)?;
                 if let Ok(entry) = self.lookup_object_unchecked(object_id)
                     && let PrimitiveBody::Counter(ref c) = entry.body
                 {
@@ -7283,7 +7317,7 @@ impl DataService {
             WAL_CMD_COUNTER_ADD => {
                 let object_id = r.read_u64()?;
                 let delta = r.read_i64()?;
-                r.finish()?;
+                finish(r)?;
                 if let Ok(entry) = self.lookup_object_unchecked(object_id)
                     && let PrimitiveBody::Counter(ref c) = entry.body
                 {
@@ -7304,7 +7338,7 @@ impl DataService {
                         neg,
                     });
                 }
-                r.finish()?;
+                finish(r)?;
                 if let Ok(entry) = self.lookup_object_unchecked(object_id)
                     && let PrimitiveBody::Counter(ref c) = entry.body
                 {
@@ -7320,7 +7354,7 @@ impl DataService {
                 })?;
                 let ttl_ms = r.read_u64()?;
                 let now_ms = r.read_u64()?;
-                r.finish()?;
+                finish(r)?;
                 if let Ok(entry) = self.lookup_object_unchecked(object_id)
                     && let PrimitiveBody::Lock(ref l) = entry.body
                     && let Ok(resp) = l.replay_grant(holder_id, mode, ttl_ms, now_ms)
@@ -7340,7 +7374,7 @@ impl DataService {
                 let fencing_token = r.read_u64()?;
                 let ttl_ms = r.read_u64()?;
                 let now_ms = r.read_u64()?;
-                r.finish()?;
+                finish(r)?;
                 if let Ok(entry) = self.lookup_object_unchecked(object_id)
                     && let PrimitiveBody::Lock(ref l) = entry.body
                     && l.replay_renew(holder_id, fencing_token, ttl_ms, now_ms)
@@ -7354,7 +7388,7 @@ impl DataService {
                 let holder_id = r.read_str_slice()?;
                 let fencing_token = r.read_u64()?;
                 let now_ms = r.read_u64()?;
-                r.finish()?;
+                finish(r)?;
                 if let Ok(entry) = self.lookup_object_unchecked(object_id)
                     && let PrimitiveBody::Lock(ref l) = entry.body
                 {
@@ -7377,7 +7411,7 @@ impl DataService {
                 let is_error = r.read_bool_u8("is_error")?;
                 let error_code = r.read_u32()?;
                 let payload = self.spiller.decode_wal_value(&mut r)?;
-                r.finish()?;
+                finish(r)?;
                 if let Ok(entry) = self.lookup_object_unchecked(object_id)
                     && let PrimitiveBody::Future(ref f) = entry.body
                 {
@@ -7388,7 +7422,7 @@ impl DataService {
                 let object_id = r.read_u64()?;
                 let subscriber_id = r.read_string()?;
                 let delivery_id = r.read_u64()?;
-                r.finish()?;
+                finish(r)?;
                 if let Ok(entry) = self.lookup_object_unchecked(object_id)
                     && let PrimitiveBody::Future(ref f) = entry.body
                 {
@@ -7398,7 +7432,7 @@ impl DataService {
             WAL_CMD_FUTURE_ACK => {
                 let object_id = r.read_u64()?;
                 let delivery_id = r.read_u64()?;
-                r.finish()?;
+                finish(r)?;
                 if let Ok(entry) = self.lookup_object_unchecked(object_id)
                     && let PrimitiveBody::Future(ref f) = entry.body
                 {
@@ -7406,9 +7440,9 @@ impl DataService {
                 }
             }
             other => {
-                return Err(DataError::InvalidFrame(format!(
-                    "unknown WAL command tag {other}"
-                )));
+                return Err(
+                    DataError::InvalidFrame(format!("unknown WAL command tag {other}")).into(),
+                );
             }
         }
         Ok(())
