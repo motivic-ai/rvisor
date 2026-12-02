@@ -6371,7 +6371,9 @@ What the checks do not establish:
   progress counts as after the fault.
 - **The tree is the processes the walk of `/proc` recorded at the fault.** One that the walk could not read, or
   that the destination starts later, is not recorded and is not looked for afterwards; a recorded one stays tracked
-  if it is reparented.
+  if it is reparented. A recorded process that is still alive at the deadline fails the row and is sent `SIGKILL`;
+  whether it then dies is not checked. A passing row therefore shows that the recorded processes had exited and
+  what the card read, not that every allocation of the destination was released.
 - **The card's memory is the card's, not the destination's.** The check is an upper limit on `memory.used` of the
   whole card; another client that frees or takes memory in those seconds moves it either way. `memory.used` read
   0 MiB before the destination of every fault row and after its end; the record has no other evidence of what else
