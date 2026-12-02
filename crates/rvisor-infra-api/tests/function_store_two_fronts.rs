@@ -813,6 +813,9 @@ fn decode_revisions_from_raw(raw: &[u8]) -> BTreeMap<u64, DecodedRevState> {
     if read_u8(&mut pos) == 1 {
         let _qat = read_u64(&mut pos);
     }
+    if read_u8(&mut pos) == 1 {
+        let _mq = read_u64(&mut pos);
+    }
     let _created = read_u64(&mut pos);
     let _updated = read_u64(&mut pos);
 

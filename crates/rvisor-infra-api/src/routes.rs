@@ -123,6 +123,8 @@ pub(crate) struct ApiState {
     pub(crate) admission_hold: Duration,
     /// Warm admission validity window (`valid_for_ms`) returned when at least one replica is ready.
     pub(crate) admission_valid_ms: u64,
+    /// Maximum age of an autoscaler queue sample before depth checks stop refusing admissions.
+    pub(crate) admission_sample_stale: Duration,
     /// Optional wall-clock override (Unix ms) for deterministic admission hold/staleness tests.
     pub(crate) clock: Option<std::sync::Arc<dyn Fn() -> u64 + Send + Sync>>,
 }

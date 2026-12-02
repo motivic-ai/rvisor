@@ -64,6 +64,7 @@
 //! scaledown_window_ms             u64 LE  (<= MAX_SCALE_WINDOW_MS)
 //! stale_after_ms                  u64 LE  (> 0)
 //! queue_age_target_ms             u8 tag (0=None, 1=Some) [+ u64 LE (> 0)]
+//! max_queued                      u8 tag (0=None, 1=Some) [+ u64 LE (1..=MAX_FUNCTION_MAX_QUEUED)]
 //! created_at_unix_ms              u64 LE
 //! updated_at_unix_ms              u64 LE
 //!
@@ -162,7 +163,7 @@ const ENCODED_RECORD_MAX_BYTES: usize = 8
     + 2
     + 4 * 5
     + 8 * 3
-    + (1 + 8)
+    + (1 + 8) * 2
     + 8 * 2;
 const ENCODED_REVISION_MAX_BYTES: usize = 8
     + ENCODED_OPT_STR_MAX_BYTES * 2
@@ -330,6 +331,13 @@ pub(crate) fn encode_entry(entry: &FunctionPoolEntry) -> Result<Vec<u8>, EntryCo
         Some(ms) => {
             out.push(1);
             out.extend_from_slice(&ms.to_le_bytes());
+        }
+    }
+    match cur.max_queued {
+        None => out.push(0),
+        Some(mq) => {
+            out.push(1);
+            out.extend_from_slice(&mq.to_le_bytes());
         }
     }
     out.extend_from_slice(&cur.created_at_unix_ms.to_le_bytes());
@@ -560,6 +568,15 @@ pub(crate) fn decode_entry(bytes: &[u8]) -> Result<FunctionPoolEntry, EntryCodec
             )));
         }
     };
+    let max_queued = match r.read_u8()? {
+        0 => None,
+        1 => Some(r.read_u64()?),
+        other => {
+            return Err(EntryCodecError(format!(
+                "invalid Option tag {other} for `max_queued`"
+            )));
+        }
+    };
     let created_at_unix_ms = r.read_u64()?;
     let updated_at_unix_ms = r.read_u64()?;
 
@@ -584,6 +601,7 @@ pub(crate) fn decode_entry(bytes: &[u8]) -> Result<FunctionPoolEntry, EntryCodec
         scaledown_window_ms,
         stale_after_ms,
         queue_age_target_ms,
+        max_queued,
         created_at_unix_ms,
         updated_at_unix_ms,
     };
@@ -1306,6 +1324,7 @@ mod tests {
         current.scaledown_window_ms = 120_000;
         current.stale_after_ms = 15_000;
         current.queue_age_target_ms = Some(750);
+        current.max_queued = Some(500);
         current.created_at_unix_ms = 1_700_000_000_000;
         current.updated_at_unix_ms = 1_700_000_010_000;
 

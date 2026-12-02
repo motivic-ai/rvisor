@@ -12,8 +12,8 @@ use std::thread;
 use std::time::Duration;
 
 use rvisor_infra_api::{
-    ADMISSION_HOLD, ADMISSION_VALID, ApiBackend, ApiConfig, ApiServer, MAX_ADMISSION_COUNT,
-    TenantQuotaMode, TenantRecord, TenantRegistry,
+    ADMISSION_HOLD, ADMISSION_SAMPLE_STALE, ADMISSION_VALID, ApiBackend, ApiConfig, ApiServer,
+    MAX_ADMISSION_COUNT, MAX_FUNCTION_MAX_QUEUED, TenantQuotaMode, TenantRecord, TenantRegistry,
 };
 use rvisor_infra_log::rpc::{
     ControlMessage, RpcError, WorkerSummary, read_control_frame, write_control_frame,
@@ -984,4 +984,256 @@ fn admission_authorization_method_and_input_validation() {
     }
 
     assert!(h.log.list_jobs().is_empty());
+}
+
+#[test]
+fn max_queued_crud_and_validation() {
+    let h = AdmissionHarness::start();
+    let addr = h.api.local_addr();
+
+    // Absent by default.
+    let (st, body) = send(
+        addr,
+        "POST",
+        "/v1/functions",
+        Some(&h.key_a),
+        Some(&format!(
+            r#"{{"name":"mq-default","spec_digest":"{SPEC_HEX_A}","queue_object_id":801}}"#
+        )),
+    );
+    assert_eq!(st, 201, "body={body}");
+    assert!(!body.contains("max_queued"), "body={body}");
+
+    // Invalid values on create -> 400.
+    let over_cap = format!(
+        r#"{{"name":"mq-bad","spec_digest":"{SPEC_HEX_A}","queue_object_id":802,"max_queued":{}}}"#,
+        MAX_FUNCTION_MAX_QUEUED + 1
+    );
+    for bad in [
+        format!(
+            r#"{{"name":"mq-bad","spec_digest":"{SPEC_HEX_A}","queue_object_id":802,"max_queued":0}}"#
+        ),
+        format!(
+            r#"{{"name":"mq-bad","spec_digest":"{SPEC_HEX_A}","queue_object_id":802,"max_queued":-5}}"#
+        ),
+        format!(
+            r#"{{"name":"mq-bad","spec_digest":"{SPEC_HEX_A}","queue_object_id":802,"max_queued":"10"}}"#
+        ),
+        over_cap,
+    ] {
+        let (st, err) = send(addr, "POST", "/v1/functions", Some(&h.key_a), Some(&bad));
+        assert_eq!(st, 400, "bad payload `{bad}` -> {err}");
+    }
+
+    // Valid create with max_queued, surfaced on GET and internal discovery.
+    let (st, body) = send(
+        addr,
+        "POST",
+        "/v1/functions",
+        Some(&h.key_a),
+        Some(&format!(
+            r#"{{"name":"mq-capped","spec_digest":"{SPEC_HEX_A}","queue_object_id":803,"max_queued":25}}"#
+        )),
+    );
+    assert_eq!(st, 201, "body={body}");
+    assert_eq!(extract_u64_field(&body, "max_queued"), 25, "body={body}");
+
+    let (st, got) = send(addr, "GET", "/v1/functions/mq-capped", Some(&h.key_a), None);
+    assert_eq!(st, 200, "body={got}");
+    assert_eq!(extract_u64_field(&got, "max_queued"), 25, "body={got}");
+
+    let (st, internal) = send(addr, "GET", "/v1/internal/functions", Some(ADMIN_KEY), None);
+    assert_eq!(st, 200, "body={internal}");
+    assert!(internal.contains(r#""max_queued":25"#), "body={internal}");
+
+    // Invalid values on PATCH -> 400.
+    let over_patch = format!(r#"{{"max_queued":{}}}"#, MAX_FUNCTION_MAX_QUEUED + 1);
+    for bad in [
+        r#"{"max_queued":0}"#,
+        r#"{"max_queued":-1}"#,
+        r#"{"max_queued":"10"}"#,
+        over_patch.as_str(),
+    ] {
+        let (st, err) = send(
+            addr,
+            "PATCH",
+            "/v1/functions/mq-capped",
+            Some(&h.key_a),
+            Some(bad),
+        );
+        assert_eq!(st, 400, "bad patch `{bad}` -> {err}");
+    }
+
+    // PATCH updates max_queued in place without bumping revision, and null clears it.
+    let (st, patched) = send(
+        addr,
+        "PATCH",
+        "/v1/functions/mq-capped",
+        Some(&h.key_a),
+        Some(r#"{"max_queued":10}"#),
+    );
+    assert_eq!(st, 200, "body={patched}");
+    assert_eq!(extract_u64_field(&patched, "revision"), 1);
+    assert_eq!(extract_u64_field(&patched, "max_queued"), 10);
+
+    let (st, cleared) = send(
+        addr,
+        "PATCH",
+        "/v1/functions/mq-capped",
+        Some(&h.key_a),
+        Some(r#"{"max_queued":null}"#),
+    );
+    assert_eq!(st, 200, "body={cleared}");
+    assert_eq!(extract_u64_field(&cleared, "revision"), 1);
+    assert!(!cleared.contains("max_queued"), "body={cleared}");
+}
+
+#[test]
+fn max_queued_enforces_429_counts_admitted_since_sample_skips_stale_and_resets_on_new_sample() {
+    let h = AdmissionHarness::start();
+    let addr = h.api.local_addr();
+    let stale_ms = u64::try_from(ADMISSION_SAMPLE_STALE.as_millis()).unwrap();
+
+    let (st, body) = send(
+        addr,
+        "POST",
+        "/v1/functions",
+        Some(&h.key_a),
+        Some(&format!(
+            r#"{{"name":"bp-fn","spec_digest":"{SPEC_HEX_A}","queue_object_id":810,"min_replicas":0,"max_replicas":4,"max_queued":10}}"#
+        )),
+    );
+    assert_eq!(st, 201, "body={body}");
+
+    // No sample yet: API will not guess, so admission succeeds even for count > max_queued.
+    h.set_now_ms(BASE_UNIX_MS);
+    let (st, a0) = h.admit("bp-fn", &h.key_a, 20);
+    assert_eq!(st, 200, "body={a0}");
+    let rep1 = h.log.list_jobs()[0].job_id;
+    h.place_and_ready(rep1);
+
+    // Post a fresh sample (queued=6) at T0.
+    let (st, s0) = h.scale_with_sample(1, "bp-fn", 1, 1, 6, BASE_UNIX_MS);
+    assert_eq!(st, 200, "body={s0}");
+
+    // 6 + 5 = 11 > 10 -> 429 queue_full, counted in rejected.
+    let (st, full1) = h.admit("bp-fn", &h.key_a, 5);
+    assert_eq!(st, 429, "body={full1}");
+    assert!(full1.contains(r#""error":"queue_full""#), "body={full1}");
+    assert_eq!(extract_u64_field(&full1, "queued"), 6, "body={full1}");
+    assert_eq!(extract_u64_field(&full1, "max_queued"), 10, "body={full1}");
+
+    // 6 + 4 = 10 <= 10 -> admitted; admitted_since_sample becomes 4 (estimated depth 10).
+    let (st, ok1) = h.admit("bp-fn", &h.key_a, 4);
+    assert_eq!(st, 200, "body={ok1}");
+
+    // Next admission includes admitted_since_sample: 10 + 1 = 11 > 10 -> 429 queue_full.
+    let (st, full2) = h.admit("bp-fn", &h.key_a, 1);
+    assert_eq!(st, 429, "body={full2}");
+    assert!(full2.contains(r#""error":"queue_full""#), "body={full2}");
+    assert_eq!(extract_u64_field(&full2, "queued"), 10, "body={full2}");
+    assert_eq!(extract_u64_field(&full2, "max_queued"), 10, "body={full2}");
+
+    // 1 ms before staleness bound: still refused on depth.
+    h.set_now_ms(BASE_UNIX_MS + stale_ms - 1);
+    let (st, full3) = h.admit("bp-fn", &h.key_a, 1);
+    assert_eq!(st, 429, "body={full3}");
+    assert_eq!(extract_u64_field(&full3, "queued"), 10, "body={full3}");
+
+    // At staleness bound: sample is stale, nothing is refused on depth.
+    let t1 = BASE_UNIX_MS + stale_ms;
+    h.set_now_ms(t1);
+    let (st, ok_stale) = h.admit("bp-fn", &h.key_a, 50);
+    assert_eq!(st, 200, "body={ok_stale}");
+
+    // New sample at T1 resets admitted_since_sample to 0 (queued=3).
+    let (st, s1) = h.scale_with_sample(1, "bp-fn", 1, 1, 3, t1);
+    assert_eq!(st, 200, "body={s1}");
+
+    // 3 + 7 = 10 <= 10 -> accepted.
+    let (st, ok2) = h.admit("bp-fn", &h.key_a, 7);
+    assert_eq!(st, 200, "body={ok2}");
+
+    // 10 + 1 = 11 > 10 -> 429 queue_full.
+    let (st, full4) = h.admit("bp-fn", &h.key_a, 1);
+    assert_eq!(st, 429, "body={full4}");
+    assert_eq!(extract_u64_field(&full4, "queued"), 10, "body={full4}");
+    assert_eq!(extract_u64_field(&full4, "max_queued"), 10, "body={full4}");
+
+    // Verify per-revision accepted and rejected totals in status, and that rolling to rev 2
+    // and back to rev 1 preserves both accepted and rejected per revision.
+    // accepted: 20 + 4 + 50 + 7 = 81; rejected: 5 + 1 + 1 + 1 = 8.
+    let (st, st_body) = h.status("bp-fn", &h.key_a);
+    assert_eq!(st, 200, "body={st_body}");
+    let rev1 = status_revision_item(&st_body, 1);
+    assert_eq!(extract_u64_field(rev1, "accepted"), 81, "body={st_body}");
+    assert_eq!(extract_u64_field(rev1, "rejected"), 8, "body={st_body}");
+
+    let (st, patch_body) = send(
+        addr,
+        "PATCH",
+        "/v1/functions/bp-fn",
+        Some(&h.key_a),
+        Some(&format!(
+            r#"{{"spec_digest":"{SPEC_HEX_B}","queue_object_id":812}}"#
+        )),
+    );
+    assert_eq!(st, 200, "body={patch_body}");
+    let (st, s2) = h.scale_with_sample(1, "bp-fn", 2, 0, 10, t1);
+    assert_eq!(st, 200, "body={s2}");
+    let (st, rev2_full) = h.admit("bp-fn", &h.key_a, 2);
+    assert_eq!(st, 429, "body={rev2_full}");
+
+    let (st, rb_body) = send(
+        addr,
+        "POST",
+        "/v1/functions/bp-fn/rollback",
+        Some(&h.key_a),
+        Some(r#"{"revision":1}"#),
+    );
+    assert_eq!(st, 200, "body={rb_body}");
+
+    let (st, st_after_rb) = h.status("bp-fn", &h.key_a);
+    assert_eq!(st, 200, "body={st_after_rb}");
+    let rev1 = status_revision_item(&st_after_rb, 1);
+    let rev2 = status_revision_item(&st_after_rb, 2);
+    assert_eq!(
+        extract_u64_field(rev1, "accepted"),
+        81,
+        "body={st_after_rb}"
+    );
+    assert_eq!(extract_u64_field(rev1, "rejected"), 8, "body={st_after_rb}");
+    assert_eq!(extract_u64_field(rev2, "accepted"), 0, "body={st_after_rb}");
+    assert_eq!(extract_u64_field(rev2, "rejected"), 2, "body={st_after_rb}");
+
+    // Cold pool with a fresh full sample refuses with 429 without spawning a replica.
+    let jobs_before = h.log.list_jobs().len();
+    let (st, body) = send(
+        addr,
+        "POST",
+        "/v1/functions",
+        Some(&h.key_a),
+        Some(&format!(
+            r#"{{"name":"bp-cold","spec_digest":"{SPEC_HEX_A}","queue_object_id":811,"min_replicas":0,"max_replicas":2,"max_queued":5}}"#
+        )),
+    );
+    assert_eq!(st, 201, "body={body}");
+    let (st, sc) = h.scale_with_sample(1, "bp-cold", 1, 0, 5, t1);
+    assert_eq!(st, 200, "body={sc}");
+
+    let (st, cold_full) = h.admit("bp-cold", &h.key_a, 1);
+    assert_eq!(st, 429, "body={cold_full}");
+    assert!(
+        cold_full.contains(r#""error":"queue_full""#),
+        "body={cold_full}"
+    );
+    assert_eq!(extract_u64_field(&cold_full, "queued"), 5);
+    assert_eq!(extract_u64_field(&cold_full, "max_queued"), 5);
+    assert_eq!(h.log.list_jobs().len(), jobs_before);
+
+    let (st, cold_status) = h.status("bp-cold", &h.key_a);
+    assert_eq!(st, 200, "body={cold_status}");
+    let cold_rev1 = status_revision_item(&cold_status, 1);
+    assert_eq!(extract_u64_field(cold_rev1, "accepted"), 0);
+    assert_eq!(extract_u64_field(cold_rev1, "rejected"), 1);
 }

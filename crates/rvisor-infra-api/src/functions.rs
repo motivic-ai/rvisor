@@ -102,8 +102,14 @@ pub const DEFAULT_STALE_AFTER_MS: u64 = 10_000;
 pub const ADMISSION_HOLD: Duration = Duration::from_secs(30);
 /// Warm admission validity window in milliseconds returned when at least one replica is ready.
 pub const ADMISSION_VALID: u64 = 2_000;
+/// Maximum age of the last autoscaler queue sample used to enforce `max_queued` backpressure.
+/// When no sample newer than this bound is present, admissions are not refused on depth because
+/// the API has no data client and will not guess.
+pub const ADMISSION_SAMPLE_STALE: Duration = Duration::from_secs(15);
 /// Maximum `count` accepted in a single `POST /v1/functions/<name>/admissions` request.
 pub const MAX_ADMISSION_COUNT: u64 = 10_000;
+/// Maximum allowed value for the optional per-pool `max_queued` backpressure cap.
+pub const MAX_FUNCTION_MAX_QUEUED: u64 = 10_000_000;
 
 /// Last queue sample posted to `POST /v1/internal/functions/scale` for one revision.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -147,6 +153,7 @@ pub struct FunctionPoolRecord {
     pub scaledown_window_ms: u64,
     pub stale_after_ms: u64,
     pub queue_age_target_ms: Option<u64>,
+    pub max_queued: Option<u64>,
     pub created_at_unix_ms: u64,
     pub updated_at_unix_ms: u64,
 }
@@ -176,6 +183,7 @@ impl FunctionPoolRecord {
             scaledown_window_ms: DEFAULT_SCALEDOWN_WINDOW_MS,
             stale_after_ms: DEFAULT_STALE_AFTER_MS,
             queue_age_target_ms: None,
+            max_queued: None,
             created_at_unix_ms: 0,
             updated_at_unix_ms: 0,
         }
@@ -265,6 +273,13 @@ impl FunctionPoolRecord {
                 "`queue_age_target_ms` must be > 0 when set".to_owned(),
             ));
         }
+        if let Some(max_queued) = self.max_queued
+            && (max_queued == 0 || max_queued > MAX_FUNCTION_MAX_QUEUED)
+        {
+            return Err(FunctionPoolError::InvalidInput(format!(
+                "`max_queued` must be in 1..={MAX_FUNCTION_MAX_QUEUED} when set"
+            )));
+        }
         Ok(())
     }
 }
@@ -289,6 +304,7 @@ pub struct FunctionPoolUpdate {
     pub scaledown_window_ms: Option<u64>,
     pub stale_after_ms: Option<u64>,
     pub queue_age_target_ms: Option<Option<u64>>,
+    pub max_queued: Option<Option<u64>>,
 }
 
 /// Errors returned by [`FunctionPoolStore`].
@@ -455,12 +471,20 @@ impl FunctionCache {
     }
 }
 
+/// Per-revision in-process queue depth state: the last autoscaler sample plus admitted counts
+/// accepted by this API process since that sample was stored.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+struct RevisionQueueState {
+    sample: QueueSample,
+    admitted_since_sample: u64,
+}
+
 /// Thread-safe, strictly tenant-scoped store of function pool definitions keyed by
 /// `(TenantId, name)`.
 pub struct FunctionPoolStore {
     backing: Arc<dyn FunctionStoreBacking>,
     cache: Arc<RwLock<FunctionCache>>,
-    last_samples: RwLock<BTreeMap<(TenantId, String, u64), QueueSample>>,
+    last_samples: RwLock<BTreeMap<(TenantId, String, u64), RevisionQueueState>>,
     op_locks: Mutex<FunctionOpLockMap>,
     #[cfg(test)]
     slot_seed: RequestId,
@@ -661,6 +685,9 @@ fn apply_update_to_entry(
     }
     if let Some(v) = patch.queue_age_target_ms {
         candidate.queue_age_target_ms = v;
+    }
+    if let Some(v) = patch.max_queued {
+        candidate.max_queued = v;
     }
 
     candidate.validate()?;
@@ -1033,12 +1060,59 @@ impl FunctionPoolStore {
         revision: u64,
     ) -> Option<QueueSample> {
         let guard = self.last_samples.read().unwrap_or_else(|e| e.into_inner());
-        guard.get(&(tenant_id, name.to_owned(), revision)).copied()
+        guard
+            .get(&(tenant_id, name.to_owned(), revision))
+            .map(|state| state.sample)
     }
 
     fn set_last_sample(&self, tenant_id: TenantId, name: &str, revision: u64, sample: QueueSample) {
         let mut guard = self.last_samples.write().unwrap_or_else(|e| e.into_inner());
-        guard.insert((tenant_id, name.to_owned(), revision), sample);
+        guard.insert(
+            (tenant_id, name.to_owned(), revision),
+            RevisionQueueState {
+                sample,
+                admitted_since_sample: 0,
+            },
+        );
+    }
+
+    /// Estimate queued depth (`last_sample.queued + admitted_since_sample`) when the revision has
+    /// a sample newer than `stale_ms`. Returns `None` when no fresh sample is available because
+    /// the API has no data client and will not guess.
+    fn fresh_estimated_queued(
+        &self,
+        tenant_id: TenantId,
+        name: &str,
+        revision: u64,
+        now_ms: u64,
+        stale_ms: u64,
+    ) -> Option<u64> {
+        let guard = self.last_samples.read().unwrap_or_else(|e| e.into_inner());
+        let state = guard.get(&(tenant_id, name.to_owned(), revision))?;
+        let age_ms = now_ms.saturating_sub(state.sample.sampled_at_unix_ms);
+        if age_ms < stale_ms {
+            Some(
+                state
+                    .sample
+                    .queued
+                    .saturating_add(state.admitted_since_sample),
+            )
+        } else {
+            None
+        }
+    }
+
+    fn record_admitted_since_sample(
+        &self,
+        tenant_id: TenantId,
+        name: &str,
+        revision: u64,
+        count: u64,
+    ) {
+        let mut guard = self.last_samples.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(state) = guard.get_mut(&(tenant_id, name.to_owned(), revision)) {
+            state.admitted_since_sample = state.admitted_since_sample.saturating_add(count);
+        }
     }
 
     fn remove_last_sample(&self, tenant_id: TenantId, name: &str, revision: u64) {
@@ -2576,7 +2650,10 @@ fn scale_ok_response(
 }
 
 /// `POST /v1/functions/<name>/admissions`: admit `count` inputs against the current revision,
-/// starting a first replica directly when cold and refreshing the per-revision admission hold.
+/// enforcing `max_queued` backpressure when a fresh autoscaler queue sample is present (when no
+/// sample newer than `admission_sample_stale` exists, nothing is refused on depth because the API
+/// has no data client and will not guess), starting a first replica directly when cold, and
+/// refreshing the per-revision admission hold.
 fn handle_admit_function(
     req: &HttpRequest,
     auth: AuthIdentity,
@@ -2622,6 +2699,30 @@ fn handle_admit_function(
             };
             let pool = &entry.current;
             let now_ms = state.now_unix_ms();
+            let stale_ms =
+                u64::try_from(state.admission_sample_stale.as_millis()).unwrap_or(u64::MAX);
+
+            if let Some(max_queued) = pool.max_queued
+                && let Some(queued) = state
+                    .functions
+                    .fresh_estimated_queued(tenant_id, name, revision, now_ms, stale_ms)
+                && queued.saturating_add(count) > max_queued
+            {
+                let mut candidate = entry.clone();
+                if let Some(rev_mut) = candidate.revisions.get_mut(&revision) {
+                    rev_mut.rejected = rev_mut.rejected.saturating_add(count);
+                }
+                if matches!(
+                    try_cas_step(state, tenant_id, name, &loaded.raw, Some(&candidate))?,
+                    StepCas::Mismatch(_)
+                ) {
+                    return Ok(HandlerStep::RetryCas);
+                }
+                return Ok(HandlerStep::Done(queue_full_response(
+                    queued, max_queued, count,
+                )));
+            }
+
             let hold_ms = u64::try_from(state.admission_hold.as_millis()).unwrap_or(u64::MAX);
             let hold_until = stored_rev
                 .admission_hold_until_unix_ms
@@ -2644,6 +2745,9 @@ fn handle_admit_function(
                 ) {
                     return Ok(HandlerStep::RetryCas);
                 }
+                state
+                    .functions
+                    .record_admitted_since_sample(tenant_id, name, revision, count);
                 return Ok(HandlerStep::Done(admit_ok_response(
                     revision,
                     stored_rev.meta.queue_object_id,
@@ -2698,6 +2802,9 @@ fn handle_admit_function(
             if !outcome.finished {
                 return Ok(HandlerStep::Continue);
             }
+            state
+                .functions
+                .record_admitted_since_sample(tenant_id, name, revision, count);
             for (job_id, is_ready) in outcome.created {
                 if !live.iter().any(|(r, _)| r.job_id == job_id) {
                     live.push((
@@ -2720,6 +2827,17 @@ fn handle_admit_function(
             )))
         },
     )
+}
+
+fn queue_full_response(queued: u64, max_queued: u64, count: u64) -> HttpResponse {
+    let msg =
+        format!("function queue depth {queued} plus {count} exceeds `max_queued` {max_queued}");
+    let mut obj = JsonObject::new();
+    obj.insert("error".into(), JsonValue::from("queue_full"));
+    obj.insert("message".into(), JsonValue::from(msg));
+    obj.insert("queued".into(), JsonValue::from(queued));
+    obj.insert("max_queued".into(), JsonValue::from(max_queued));
+    HttpResponse::json(429, "Too Many Requests", &JsonValue::Object(obj))
 }
 
 fn admit_ok_response(
@@ -3019,6 +3137,12 @@ fn handle_create_function(req: &HttpRequest, auth: AuthIdentity, state: &ApiStat
         };
         rec.queue_age_target_ms = Some(n);
     }
+    if let Some(v) = get_non_null(&obj, "max_queued") {
+        let Some(n) = v.as_u64() else {
+            return bad_request("`max_queued` must be a positive integer");
+        };
+        rec.max_queued = Some(n);
+    }
 
     let lock = state.functions.lock_function(tenant_id, name);
     let _op_guard = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -3312,6 +3436,15 @@ fn handle_patch_function(
             patch.queue_age_target_ms = Some(Some(n));
         } else {
             return bad_request("`queue_age_target_ms` must be a positive integer or null");
+        }
+    }
+    if let Some(v) = obj.get("max_queued") {
+        if v.is_null() {
+            patch.max_queued = Some(None);
+        } else if let Some(n) = v.as_u64() {
+            patch.max_queued = Some(Some(n));
+        } else {
+            return bad_request("`max_queued` must be a positive integer or null");
         }
     }
 
@@ -3755,6 +3888,9 @@ fn record_fields_to_json(rec: &FunctionPoolRecord) -> JsonObject {
     obj.insert("stale_after_ms".into(), JsonValue::from(rec.stale_after_ms));
     if let Some(ms) = rec.queue_age_target_ms {
         obj.insert("queue_age_target_ms".into(), JsonValue::from(ms));
+    }
+    if let Some(mq) = rec.max_queued {
+        obj.insert("max_queued".into(), JsonValue::from(mq));
     }
     obj.insert(
         "created_at_unix_ms".into(),
@@ -4364,6 +4500,7 @@ mod tests {
             attach_ticket_edge_addr: None,
             admission_hold: ADMISSION_HOLD,
             admission_valid_ms: ADMISSION_VALID,
+            admission_sample_stale: ADMISSION_SAMPLE_STALE,
             clock: None,
         })
     }
