@@ -3597,6 +3597,49 @@ fn local_symlink_survives_the_mounts_own_changes_in_its_directory() {
 }
 
 #[test]
+fn working_directory_survives_changes_under_it_by_this_mount_and_another() {
+    let server = SharedMockVolumeServer::new(1654);
+    let blobs = MockBlobStore::new();
+    let sb = SandboxVfs::new();
+    let _handle = sb.mount_volume(b"/vol", &server, &blobs, 1654, JobId::new(16, 56));
+    let other = SharedVolumeMount::mount(
+        MountConfig::new(1654, JobId::new(16, 57), PlacementEpoch(1)),
+        MockTransport {
+            server: Arc::clone(&server),
+        },
+        Arc::clone(&blobs),
+        Arc::clone(&blobs),
+    )
+    .unwrap();
+    let lstat = |path: &[u8]| sb.vfs.lstat(&sb.thread, sb.ctx, path);
+    let mkdir = |path: &[u8]| sb.vfs.mkdir(&sb.thread, sb.ctx, path, 0o755);
+
+    // The mount's own change, then a walk through the directory by its absolute path.
+    mkdir(b"/vol/d").unwrap();
+    sb.vfs.chdir(&sb.thread, sb.ctx, b"/vol/d").unwrap();
+    mkdir(b"x").unwrap();
+    lstat(b"/vol/d/x").unwrap();
+    lstat(b"x").expect("working directory lost after the mount's own mkdir");
+    mkdir(b"y").expect("working directory lost after the mount's own mkdir");
+
+    // Another mount's change, with entries cached under the directory.
+    let d = other.lookup(ROOT_INODE, "d").unwrap();
+    other.mkdir(d.inode, "remote", 0o755, 0, 0).unwrap();
+    lstat(b"/vol/d").unwrap();
+    lstat(b"remote").expect("working directory lost after another mount's mkdir");
+    mkdir(b"z").expect("working directory lost after another mount's mkdir");
+
+    // The same with nothing cached under the directory.
+    mkdir(b"/vol/e").unwrap();
+    sb.vfs.chdir(&sb.thread, sb.ctx, b"/vol/e").unwrap();
+    let e = other.lookup(ROOT_INODE, "e").unwrap();
+    other.mkdir(e.inode, "remote", 0o755, 0, 0).unwrap();
+    lstat(b"/vol/e").unwrap();
+    lstat(b"remote").expect("working directory with nothing cached lost");
+    mkdir(b"z").expect("working directory with nothing cached lost");
+}
+
+#[test]
 fn directory_is_still_stale_when_its_name_refers_to_another_inode_or_its_mode_changes() {
     let server = SharedMockVolumeServer::new(1653);
     let blobs = MockBlobStore::new();
