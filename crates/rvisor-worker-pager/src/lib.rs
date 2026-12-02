@@ -9,6 +9,7 @@ pub mod client;
 pub mod daemon;
 pub mod error;
 pub mod external;
+pub mod job_disk;
 pub mod mtls;
 pub mod peer;
 pub mod presence;
@@ -35,6 +36,10 @@ pub use external::{
     ExternalCache, ExternalCacheStats, ExternalFetcher, ExternalRangeStoreFetcher,
     ResolvedExternalRange, SandboxRegistration, external_object_hash,
 };
+pub use job_disk::{
+    BaseDiskCache, DEFAULT_DISK_WINDOW_BYTES, DiskTreeWriteOptions, DiskTreeWriteStats, JobDisk,
+    MaterializeStats, materialize, write_disk_tree,
+};
 #[cfg(unix)]
 pub use mtls::SvidSighupReloader;
 pub use mtls::{
@@ -59,8 +64,9 @@ pub use proto::{
     encode_response, is_supported_proto_version, negotiate_version,
 };
 pub use ram_restore::{
-    ApplyStats, BlobRangeSource, RamPiece, RamRegion, RamRestoreCounters, RamRestorePlan,
-    RamRestoreResolver,
+    ApplyStats, BlobRangeSource, DEFAULT_RESOLVE_MAX_RETRY_DELAY, DEFAULT_RESOLVE_RETRY_DELAY,
+    DEFAULT_RESOLVE_RETRY_TIMEOUT, RamPiece, RamRegion, RamRestoreCounters, RamRestorePlan,
+    RamRestoreResolver, RamRestoreRetryPolicy,
 };
 pub use relay::{SocketVolumeRelayBackend, VolumeRelay, VolumeRelayBackend, VolumeRelayEndpoint};
 pub use store_adapter::{

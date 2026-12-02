@@ -336,6 +336,7 @@ fn populate_volume_with_live_roots(
                 tenant_id: 77,
                 job_id,
                 placement_epoch: PlacementEpoch(1),
+                client_instance: 0,
                 held_leases: Vec::new(),
             },
         })

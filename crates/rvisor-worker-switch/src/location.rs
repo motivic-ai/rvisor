@@ -267,6 +267,20 @@ pub struct LocationEntry {
     pub mesh_ids: MeshSet,
 }
 
+/// Result of a non-blocking [`LocationLookup::lookup_or_pending`] query.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum LocationAnswer {
+    /// A usable placement entry is available immediately.
+    Found(LocationEntry),
+    /// No placement entry is available and no background fetch is queued or in flight
+    /// (for example a negative or error-backoff mark, a full pending queue, or a static
+    /// directory).
+    Absent,
+    /// No placement entry is available yet, and a background fetch for this job is queued
+    /// or in flight.
+    Pending,
+}
+
 /// Read interface for resolving a `JobId` to its current worker, epoch, and network.
 ///
 /// Backed by the owning request-log shard's placement table in production (`C1`),
@@ -274,6 +288,15 @@ pub struct LocationEntry {
 pub trait LocationLookup: Send + Sync {
     /// Look up the placement record for `job_id`.
     fn lookup(&self, job_id: JobId) -> Option<LocationEntry>;
+
+    /// Non-blocking three-way lookup distinguishing an absent entry from one whose background
+    /// fetch is queued or in flight.
+    fn lookup_or_pending(&self, job_id: JobId) -> LocationAnswer {
+        match self.lookup(job_id) {
+            Some(entry) => LocationAnswer::Found(entry),
+            None => LocationAnswer::Absent,
+        }
+    }
 }
 
 /// Thread-safe in-memory mock of the placement lookup directory.

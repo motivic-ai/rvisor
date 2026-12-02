@@ -76,7 +76,7 @@ use std::time::Duration;
 
 use rvisor_protocol::{JobId, WorkerId};
 
-use crate::location::{LocationEntry, LocationLookup};
+use crate::location::{LocationAnswer, LocationEntry, LocationLookup};
 use crate::switch::{MonotonicClock, SystemMonotonicClock};
 
 /// Default age after which a positive entry triggers a background refresh while still being served.
@@ -500,7 +500,11 @@ impl EntryTable {
 
 #[derive(Copy, Clone, Debug)]
 enum OutstandingState {
-    Queued,
+    Queued {
+        /// Whether settling this fetch must invoke `on_resolved` (true whenever no servable
+        /// entry existed when enqueued or a caller observed `Pending`).
+        notify_on_settle: bool,
+    },
     InFlight {
         /// Monotonic positive-store sequence number when this fetch was popped by a worker.
         start_seq: u64,
@@ -510,6 +514,9 @@ enum OutstandingState {
         /// Set by `invalidate` while this fetch is in flight so a pre-invalidation response is
         /// discarded on return.
         invalidated: bool,
+        /// Whether settling this fetch must invoke `on_resolved` (true whenever no servable
+        /// entry existed when the fetch started or a caller observed `Pending`).
+        notify_on_settle: bool,
     },
 }
 
@@ -545,23 +552,43 @@ impl Inner {
         self.next_seq
     }
 
-    /// Try to enqueue `job_id` for background resolution. Returns `true` if a worker should be
-    /// notified on the condition variable after releasing the lock.
-    fn try_enqueue(&mut self, job_id: JobId, max_pending: usize) -> bool {
+    /// Try to enqueue `job_id` for background resolution.
+    ///
+    /// Returns `(is_pending, notify_worker)`:
+    /// - `is_pending`: `true` if the directory is not stopped and `job_id` is now queued or in
+    ///   flight.
+    /// - `notify_worker`: `true` if a new entry was queued and a worker should be notified on the
+    ///   condition variable after releasing the lock.
+    fn try_enqueue(&mut self, job_id: JobId, max_pending: usize, missing: bool) -> (bool, bool) {
         if self.stopped {
-            return false;
+            return (false, false);
         }
-        if self.outstanding.contains_key(&job_id) {
-            return false;
+        if let Some(existing) = self.outstanding.get_mut(&job_id) {
+            if missing {
+                match existing {
+                    OutstandingState::Queued { notify_on_settle }
+                    | OutstandingState::InFlight {
+                        notify_on_settle, ..
+                    } => {
+                        *notify_on_settle = true;
+                    }
+                }
+            }
+            return (true, false);
         }
         if self.outstanding.len() >= max_pending {
             self.stats.misses_dropped_full += 1;
-            return false;
+            return (false, false);
         }
-        self.outstanding.insert(job_id, OutstandingState::Queued);
+        self.outstanding.insert(
+            job_id,
+            OutstandingState::Queued {
+                notify_on_settle: missing,
+            },
+        );
         self.pending_queue.push_back(job_id);
         self.stats.misses_enqueued += 1;
-        true
+        (true, true)
     }
 
     /// Store `state` for `job_id`, enforcing `max_entries` when inserting a new key.
@@ -603,6 +630,12 @@ impl Shared {
                 let Some(id) = inner.pending_queue.pop_front() else {
                     continue;
                 };
+                let queued_notify = match inner.outstanding.get(&id) {
+                    Some(OutstandingState::Queued { notify_on_settle }) => *notify_on_settle,
+                    _ => true,
+                };
+                let no_positive_entry =
+                    !matches!(inner.table.get(&id), Some(EntryState::Positive { .. }));
                 let start_seq = inner.next_seq;
                 let departure_gen = inner.departure_gen;
                 inner.outstanding.insert(
@@ -611,6 +644,7 @@ impl Shared {
                         start_seq,
                         departure_gen,
                         invalidated: false,
+                        notify_on_settle: queued_notify || no_positive_entry,
                     },
                 );
                 id
@@ -629,19 +663,22 @@ impl Shared {
                 if inner.stopped {
                     return;
                 }
-                let (start_seq, was_invalidated) = match outstanding {
+                let (start_seq, was_invalidated, notify_on_settle) = match outstanding {
                     Some(OutstandingState::InFlight {
                         start_seq,
                         departure_gen,
                         invalidated,
+                        notify_on_settle,
                     }) => (
                         start_seq,
                         invalidated || departure_gen != inner.departure_gen,
+                        notify_on_settle,
                     ),
-                    _ => (0, false),
+                    _ => (0, false, false),
                 };
 
                 let cfg = self.config;
+                let mut became_unservable_positive = false;
 
                 if was_invalidated {
                     match result {
@@ -649,12 +686,10 @@ impl Shared {
                         Ok(None) => inner.stats.fetches_not_found += 1,
                         Err(_) => inner.stats.fetches_failed += 1,
                     }
-                    None
                 } else {
                     match result {
                         Ok(Some(fetched)) => {
                             inner.stats.fetches_ok += 1;
-                            let mut should_wake = false;
                             let mut reject = false;
                             if let Some(EntryState::Positive {
                                 entry: existing,
@@ -675,17 +710,14 @@ impl Shared {
                                     // The held entry was stored after this fetch started at the
                                     // same epoch; the later-stored entry wins.
                                     reject = true;
-                                } else {
-                                    should_wake =
-                                        now.saturating_sub(*fetched_at_ms) >= cfg.max_stale_ms;
+                                } else if now.saturating_sub(*fetched_at_ms) >= cfg.max_stale_ms {
+                                    became_unservable_positive = true;
                                 }
                             } else {
-                                should_wake = true;
+                                became_unservable_positive = true;
                             }
 
-                            if reject {
-                                None
-                            } else {
+                            if !reject {
                                 let seq = inner.alloc_seq();
                                 let stored = inner.store_entry(
                                     job_id,
@@ -697,10 +729,8 @@ impl Shared {
                                     },
                                     cfg.max_entries,
                                 );
-                                if should_wake && stored {
-                                    inner.on_resolved.clone()
-                                } else {
-                                    None
+                                if !stored {
+                                    became_unservable_positive = false;
                                 }
                             }
                         }
@@ -719,7 +749,6 @@ impl Shared {
                                     cfg.max_entries,
                                 );
                             }
-                            None
                         }
                         Err(_) => {
                             inner.stats.fetches_failed += 1;
@@ -741,9 +770,14 @@ impl Shared {
                                     cfg.max_entries,
                                 );
                             }
-                            None
                         }
                     }
+                }
+
+                if notify_on_settle || became_unservable_positive {
+                    inner.on_resolved.clone()
+                } else {
+                    None
                 }
             };
 
@@ -866,9 +900,13 @@ impl ResolvingLocationDirectory {
         )
     }
 
-    /// Register a wake hook called from a resolver thread, with no lock held, after a missing
-    /// (absent, negative, error-marked, or over-`max_stale`) job ID becomes a fresh positive entry.
+    /// Register a wake hook called from a resolver thread, with no lock held (panics caught),
+    /// whenever a fetch settles for a job ID that had no servable entry when the fetch started
+    /// (or for which a caller observed [`LocationAnswer::Pending`] while it ran): whether the
+    /// fetch returned present, absent, failed, or was discarded by [`Self::invalidate`] or
+    /// [`Self::on_worker_departed`].
     ///
+    /// Does not fire for a background refresh of a positive entry that was already being served.
     /// Replacing an existing hook drops the old hook after releasing the internal lock.
     ///
     /// A hook must not hold a strong reference (`Arc`) to the directory — capture a
@@ -905,7 +943,10 @@ impl ResolvingLocationDirectory {
             let mut inner = self.shared.lock();
             inner.stopped = true;
             while let Some(id) = inner.pending_queue.pop_front() {
-                if matches!(inner.outstanding.get(&id), Some(OutstandingState::Queued)) {
+                if matches!(
+                    inner.outstanding.get(&id),
+                    Some(OutstandingState::Queued { .. })
+                ) {
                     inner.outstanding.remove(&id);
                 }
             }
@@ -928,10 +969,17 @@ impl ResolvingLocationDirectory {
 
 impl LocationLookup for ResolvingLocationDirectory {
     fn lookup(&self, job_id: JobId) -> Option<LocationEntry> {
+        match self.lookup_or_pending(job_id) {
+            LocationAnswer::Found(entry) => Some(entry),
+            LocationAnswer::Absent | LocationAnswer::Pending => None,
+        }
+    }
+
+    fn lookup_or_pending(&self, job_id: JobId) -> LocationAnswer {
         let now = self.shared.clock.now_ms();
         let cfg = self.shared.config;
 
-        let (result, notify) = {
+        let (answer, notify) = {
             let mut inner = self.shared.lock();
             match inner.table.get(&job_id).copied() {
                 Some(EntryState::Positive {
@@ -943,21 +991,26 @@ impl LocationLookup for ResolvingLocationDirectory {
                     let age = now.saturating_sub(fetched_at_ms);
                     if age < cfg.refresh_after_ms {
                         inner.stats.hits += 1;
-                        (Some(entry), false)
+                        (LocationAnswer::Found(entry), false)
                     } else if age < cfg.max_stale_ms {
                         inner.stats.stale_hits += 1;
                         let notify = if now >= retry_after_ms {
-                            inner.try_enqueue(job_id, cfg.max_pending)
+                            inner.try_enqueue(job_id, cfg.max_pending, false).1
                         } else {
                             false
                         };
-                        (Some(entry), notify)
+                        (LocationAnswer::Found(entry), notify)
                     } else if now < retry_after_ms {
                         inner.stats.negative_hits += 1;
-                        (None, false)
+                        (LocationAnswer::Absent, false)
                     } else {
-                        let notify = inner.try_enqueue(job_id, cfg.max_pending);
-                        (None, notify)
+                        let (pending, notify) = inner.try_enqueue(job_id, cfg.max_pending, true);
+                        let ans = if pending {
+                            LocationAnswer::Pending
+                        } else {
+                            LocationAnswer::Absent
+                        };
+                        (ans, notify)
                     }
                 }
                 Some(EntryState::Negative { expires_at_ms })
@@ -965,11 +1018,16 @@ impl LocationLookup for ResolvingLocationDirectory {
                     if now < expires_at_ms =>
                 {
                     inner.stats.negative_hits += 1;
-                    (None, false)
+                    (LocationAnswer::Absent, false)
                 }
                 Some(EntryState::Negative { .. }) | Some(EntryState::Error { .. }) | None => {
-                    let notify = inner.try_enqueue(job_id, cfg.max_pending);
-                    (None, notify)
+                    let (pending, notify) = inner.try_enqueue(job_id, cfg.max_pending, true);
+                    let ans = if pending {
+                        LocationAnswer::Pending
+                    } else {
+                        LocationAnswer::Absent
+                    };
+                    (ans, notify)
                 }
             }
         };
@@ -977,7 +1035,7 @@ impl LocationLookup for ResolvingLocationDirectory {
         if notify {
             self.shared.cvar.notify_one();
         }
-        result
+        answer
     }
 }
 

@@ -3933,6 +3933,7 @@ mod x86_64_machine_tests {
                 },
                 root_disk: Some(block),
                 output_capacity: 0,
+                agent_channel: None,
             },
             &mut Cursor::new(elf),
         )
@@ -4016,6 +4017,7 @@ mod x86_64_machine_tests {
                     },
                     root_disk: Some(block),
                     output_capacity: 0,
+                    agent_channel: None,
                 },
                 &mut kernel,
             )
@@ -4067,6 +4069,7 @@ mod x86_64_machine_tests {
                     },
                     root_disk: Some(block),
                     output_capacity: 0,
+                    agent_channel: None,
                 },
                 &mut kernel,
             )
@@ -4126,6 +4129,7 @@ mod x86_64_machine_tests {
                 },
                 root_disk: Some(block),
                 output_capacity: 0,
+                agent_channel: None,
             },
             &mut kernel,
         )
@@ -4137,13 +4141,15 @@ mod x86_64_machine_tests {
         let saw_smp = machine.wait_serial(b"smp: Brought up 1 node, 4 CPUs", t0 + BOOT_DEADLINE);
         let saw_ready = machine.wait_console(b"VIVID-FIXTURE-READY", t0 + BOOT_DEADLINE);
         let exit = machine.wait_exit(Instant::now() + RESET_DEADLINE);
-        if !saw_smp || !saw_ready || exit != Some(MachineExit::Reset) {
+        // Without it the guest has no kvm-clock and calibrates against the PIT.
+        let saw_kvm = machine.wait_serial(b"Hypervisor detected: KVM", Instant::now());
+        if !saw_smp || !saw_ready || !saw_kvm || exit != Some(MachineExit::Reset) {
             let hvc = String::from_utf8_lossy(&machine.console_output().snapshot()).into_owned();
             let ser = String::from_utf8_lossy(&machine.serial_output().snapshot()).into_owned();
             let _ = machine.stop();
             panic!(
                 "4-vCPU guest check failed (saw_smp={saw_smp}, saw_ready={saw_ready}, \
-                 exit={exit:?})\n--- hvc0 ---\n{hvc}\n--- ttyS0 ---\n{ser}"
+                 saw_kvm={saw_kvm}, exit={exit:?})\n--- hvc0 ---\n{hvc}\n--- ttyS0 ---\n{ser}"
             );
         }
         let counters = machine.exit_counters();
@@ -4191,6 +4197,7 @@ mod x86_64_machine_tests {
                     },
                     root_disk: None,
                     output_capacity: 0,
+                    agent_channel: None,
                 },
                 &mut Cursor::new(elf),
             )
@@ -4231,6 +4238,7 @@ mod x86_64_machine_tests {
                     },
                     root_disk: None,
                     output_capacity: 0,
+                    agent_channel: None,
                 },
                 &mut Cursor::new(elf),
             )
@@ -4277,6 +4285,7 @@ mod x86_64_machine_tests {
                     },
                     root_disk: None,
                     output_capacity: 0,
+                    agent_channel: None,
                 },
                 &mut Cursor::new(elf),
             )
@@ -4309,6 +4318,7 @@ mod x86_64_machine_tests {
                     },
                     root_disk: None,
                     output_capacity: 0,
+                    agent_channel: None,
                 },
                 &mut Cursor::new(elf),
             )
@@ -4347,6 +4357,7 @@ mod x86_64_machine_tests {
                     },
                     root_disk: None,
                     output_capacity: 0,
+                    agent_channel: None,
                 },
                 &mut Cursor::new(elf),
             )
@@ -4710,6 +4721,7 @@ mod x86_64_machine_tests {
                 },
                 root_disk: Some(block),
                 output_capacity: 0,
+                agent_channel: None,
             },
             &mut Cursor::new(elf),
         )
@@ -4960,6 +4972,7 @@ mod x86_64_machine_tests {
                     },
                     root_disk: None,
                     output_capacity: 0,
+                    agent_channel: None,
                 },
                 &mut Cursor::new(spin_elf.clone()),
             )
@@ -4995,6 +5008,7 @@ mod x86_64_machine_tests {
                     },
                     root_disk: None,
                     output_capacity: 0,
+                    agent_channel: None,
                 },
                 &mut Cursor::new(spin_elf),
             )
@@ -5264,6 +5278,7 @@ mod x86_64_machine_tests {
                 },
                 root_disk: None,
                 output_capacity: 0,
+                agent_channel: None,
             },
             &mut Cursor::new(guest.elf),
         )
@@ -5338,6 +5353,7 @@ mod x86_64_machine_tests {
                 },
                 root_disk: None,
                 output_capacity: 0,
+                agent_channel: None,
             },
             &mut Cursor::new(guest.elf),
         )
@@ -5497,6 +5513,7 @@ mod x86_64_machine_tests {
                 },
                 root_disk: Some(block),
                 output_capacity: 0,
+                agent_channel: None,
             },
             &mut kernel,
         )
@@ -5706,6 +5723,7 @@ mod x86_64_machine_tests {
                 },
                 root_disk: Some(block),
                 output_capacity: 0,
+                agent_channel: None,
             }
         };
 
@@ -5729,13 +5747,19 @@ mod x86_64_machine_tests {
 
         // Store a value in shell memory, open a 36-byte file on fd 3, read its first 12 bytes
         // via a child `dd` so offset 12 lives in the kernel open file description, and capture
-        // the pre-snapshot uptime.
+        // the pre-snapshot uptime. Until Linux has refined the TSC frequency, about a second into
+        // boot, it runs on `refined-jiffies` and then `tsc-early`; the guest waits for one of the
+        // two clocksources it may keep.
         write_console_with_tail(
             &mut machine,
             b"MEM_VAL=vivid_mem_7391_keep\n\
               echo -n PART1-ALPHA_PART2-BRAVO_PART3-CHARLI > /tmp/fd3.txt\n\
               exec 3</tmp/fd3.txt\n\
               P1=$(dd bs=1 count=12 <&3 2>/dev/null)\n\
+              N=0\n\
+              while [ $N -lt 10 ] \
+              && read -r CS < /sys/devices/system/clocksource/clocksource0/current_clocksource \
+              && [ \"$CS\" != tsc ] && [ \"$CS\" != kvm-clock ]; do sleep 1; N=$((N+1)); done\n\
               read -r UP0 _ < /proc/uptime\n\
               CS0=$(cat /sys/devices/system/clocksource/clocksource0/current_clocksource)\n\
               echo \"PR\"\"EP:P1=$P1:UP0=$UP0:CS0=$CS0:END\"\n",
@@ -6564,6 +6588,7 @@ mod x86_64_machine_tests {
                 },
                 root_disk: Some(make_block(&guest.disk, true, 64)),
                 output_capacity: 8192,
+                agent_channel: None,
             },
             &mut Cursor::new(guest.elf.clone()),
         )
@@ -6591,6 +6616,7 @@ mod x86_64_machine_tests {
             },
             root_disk: Some(make_block(&guest.disk, true, 64)),
             output_capacity: 8192,
+            agent_channel: None,
         };
 
         let check_refused = |cfg: MachineConfig, blob: &[u8], expected_field: &'static str| {
@@ -6681,6 +6707,7 @@ mod x86_64_machine_tests {
                 },
                 root_disk: None,
                 output_capacity: 0,
+                agent_channel: None,
             },
             &mut Cursor::new(spin_elf),
         )
@@ -6814,6 +6841,7 @@ mod x86_64_machine_tests {
                 },
                 root_disk: Some(make_block(&guest.disk, true, 16)),
                 output_capacity: 8192,
+                agent_channel: None,
             },
             &mut Cursor::new(guest.elf),
         )
@@ -6849,6 +6877,7 @@ mod x86_64_machine_tests {
             },
             root_disk: Some(make_block(&guest.disk, true, 16)),
             output_capacity: 8192,
+            agent_channel: None,
         };
 
         // 2a. Every truncation length 0..state.len() is refused without panic.
@@ -6985,6 +7014,7 @@ mod x86_64_machine_tests {
             },
             root_disk: Some(make_block(&guest.disk, true, 16)),
             output_capacity: 1024 * 1024,
+            agent_channel: None,
         };
 
         let mut all_console_bytes: Vec<u8> = Vec::new();
@@ -7451,6 +7481,7 @@ mod x86_64_machine_tests {
             },
             root_disk: Some(make_block(&guest.disk, true, 16)),
             output_capacity: 4096,
+            agent_channel: None,
         };
 
         let mut machine = X86_64Machine::start(make_cfg(), &mut Cursor::new(guest.elf))
@@ -7768,6 +7799,7 @@ mod mapped_restore_tests {
             },
             root_disk: None,
             output_capacity: 4096,
+            agent_channel: None,
         }
     }
 
@@ -8723,6 +8755,7 @@ mod serial_restore_test {
             },
             root_disk: None,
             output_capacity: 4096,
+            agent_channel: None,
         };
 
         let mut machine = MachineGuard::new(

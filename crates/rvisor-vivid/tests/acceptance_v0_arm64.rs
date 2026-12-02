@@ -23,7 +23,9 @@ use rvisor_vivid::arm64::layout::{
     GIC_DIST_ADDR, GIC_REDIST_ADDR, IPA_LIMIT, MIN_RAM_BYTES, RAM_ALIGN, RAM_BASE, UART_ADDR,
     virtio_mmio_addr, virtio_mmio_spi,
 };
-use rvisor_vivid::arm64::{Arm64Machine, ConsoleConfig, MachineConfig, MachineExit};
+use rvisor_vivid::arm64::{
+    AgentChannelConfig, Arm64Machine, ConsoleConfig, MachineConfig, MachineExit,
+};
 use rvisor_vivid::block::{
     Block, BlockBackend, FileBlockBackend, VIRTIO_BLK_S_OK, VIRTIO_BLK_T_IN,
 };
@@ -729,6 +731,7 @@ fn tiny_config(vcpus: u8) -> MachineConfig {
         },
         root_disk: None,
         output_capacity: 0,
+        agent_channel: None,
     }
 }
 
@@ -1349,6 +1352,7 @@ fn linux_boots_to_user_space_with_its_root_on_virtio_block() {
                 },
                 root_disk: Some(block),
                 output_capacity: 0,
+                agent_channel: None,
             },
             &mut kernel,
         )
@@ -1399,6 +1403,7 @@ fn linux_boots_to_user_space_with_its_root_on_virtio_block() {
                 },
                 root_disk: Some(block),
                 output_capacity: 0,
+                agent_channel: None,
             },
             &mut kernel,
         )
@@ -1466,6 +1471,7 @@ fn every_configured_vcpu_comes_online_in_the_guest() {
                 },
                 root_disk: Some(block),
                 output_capacity: 0,
+                agent_channel: None,
             },
             &mut kernel,
         )
@@ -1534,6 +1540,7 @@ fn linux_console_input_runs_shell_commands_poweroff_and_reboot() {
                 },
                 root_disk: Some(block),
                 output_capacity: 0,
+                agent_channel: None,
             },
             &mut kernel,
         )
@@ -1625,6 +1632,7 @@ fn linux_console_input_runs_shell_commands_poweroff_and_reboot() {
                 },
                 root_disk: Some(block),
                 output_capacity: 0,
+                agent_channel: None,
             },
             &mut kernel,
         )
@@ -1860,6 +1868,7 @@ fn pause_stops_every_vcpu_and_device_and_resume_continues() {
             },
             root_disk: Some(block),
             output_capacity: 0,
+            agent_channel: None,
         },
         &mut kernel,
     )
@@ -2821,6 +2830,7 @@ fn snapshot_and_restore_round_trip_across_cuts() {
         },
         root_disk: Some(make_block(&guest.disk, true, 16)),
         output_capacity: 1024 * 1024,
+        agent_channel: None,
     };
 
     let mut all_console_bytes: Vec<u8> = Vec::new();
@@ -3078,11 +3088,95 @@ fn snapshot_and_restore_round_trip_across_cuts() {
 }
 
 // ---------------------------------------------------------------------------
-// Test 12: Linux snapshot/restore keeps guest memory and an open file offset
+// Test 12: Linux snapshot/restore keeps memory, fd offset, disk, and clock
 // ---------------------------------------------------------------------------
+
+fn wait_console_line_containing(
+    machine: &mut Arm64Machine,
+    prefix: &str,
+    suffix: &str,
+    deadline: Instant,
+    context: &str,
+) -> String {
+    let out = machine.console_output();
+    loop {
+        let snap = out.snapshot();
+        let text = String::from_utf8_lossy(&snap);
+        for raw_line in text.split('\n') {
+            let line = raw_line.trim_end_matches('\r');
+            if let Some(start) = line.find(prefix) {
+                let rest = &line[start..];
+                if let Some(end) = rest.find(suffix) {
+                    return rest[..end + suffix.len()].to_owned();
+                }
+            }
+        }
+        if Instant::now() >= deadline {
+            let hvc = String::from_utf8_lossy(&snap).into_owned();
+            let ser = String::from_utf8_lossy(&machine.serial_output().snapshot()).into_owned();
+            let exit = machine.stop();
+            panic!(
+                "timed out waiting for {context} (exit={exit:?})\n--- hvc0 ---\n{hvc}\n--- serial ---\n{ser}"
+            );
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn wait_prompt_after(machine: &mut Arm64Machine, marker: &[u8], deadline: Instant, context: &str) {
+    if !wait_console_after(machine, marker, b"# ", deadline) {
+        let hvc = String::from_utf8_lossy(&machine.console_output().snapshot()).into_owned();
+        let ser = String::from_utf8_lossy(&machine.serial_output().snapshot()).into_owned();
+        let exit = machine.stop();
+        panic!(
+            "timed out waiting for shell prompt after {context} \
+             (exit={exit:?})\n--- hvc0 ---\n{hvc}\n--- serial ---\n{ser}"
+        );
+    }
+}
+
+fn extract_field<'a>(line: &'a str, key: &str) -> &'a str {
+    for part in line.split(':') {
+        if let Some(val) = part.strip_prefix(key) {
+            return val;
+        }
+    }
+    panic!("missing field {key:?} in line {line:?}");
+}
+
+fn parse_uptime_cs(s: &str, line: &str) -> u64 {
+    let (sec, frac) = s
+        .split_once('.')
+        .unwrap_or_else(|| panic!("expected decimal uptime {s:?} in line {line:?}"));
+    assert!(
+        frac.len() == 2,
+        "expected 2 fractional digits in uptime {s:?} in line {line:?}"
+    );
+    let secs: u64 = sec
+        .parse()
+        .unwrap_or_else(|e| panic!("bad uptime seconds {s:?} in line {line:?}: {e}"));
+    let cs: u64 = frac
+        .parse()
+        .unwrap_or_else(|e| panic!("bad uptime centiseconds {s:?} in line {line:?}: {e}"));
+    secs.checked_mul(100)
+        .and_then(|v| v.checked_add(cs))
+        .unwrap_or_else(|| panic!("uptime out of range {s:?} in line {line:?}"))
+}
+
+fn dur_ceil_cs(d: Duration) -> u64 {
+    u64::try_from(d.as_nanos().div_ceil(10_000_000)).expect("duration centiseconds overflow")
+}
 
 #[test]
 fn snapshot_and_restore_keep_guest_memory_and_an_open_file_offset() {
+    const DOWNTIME: Duration = Duration::from_secs(4);
+    const RESTORE_CLOCK_MARGIN_CS: u64 = 50;
+    const SLEEP_CLOCK_MARGIN_CS: u64 = 50;
+    const SLEEP_MIN_CS: u64 = 80;
+    const SLEEP_MIN_WALL: Duration = Duration::from_millis(800);
+    const SLEEP_MAX_WALL: Duration = Duration::from_secs(5);
+    const _: () = assert!(RESTORE_CLOCK_MARGIN_CS * 4 < DOWNTIME.as_secs() * 100);
+
     if !kvm_available() {
         return;
     }
@@ -3105,6 +3199,68 @@ fn snapshot_and_restore_keep_guest_memory_and_an_open_file_offset() {
         Block::new(Box::new(backend) as Box<dyn BlockBackend>, false, 256).expect("Block::new")
     };
 
+    let save_and_restore_paused = |mut m: Arm64Machine,
+                                   tag: &str,
+                                   extra_cmdline: &str,
+                                   output_capacity: usize,
+                                   pre_start: Instant|
+     -> (Arm64Machine, Duration, Duration, Instant) {
+        let state = m
+            .save_state()
+            .unwrap_or_else(|e| panic!("save_state ({tag}): {e:?}"));
+        let pre_run = pre_start.elapsed();
+        let off_start = Instant::now();
+        {
+            let ram_file =
+                File::create(&ram_path).unwrap_or_else(|e| panic!("create ram.bin ({tag}): {e}"));
+            let mut writer = BufWriter::new(ram_file);
+            m.save_ram(&mut writer)
+                .unwrap_or_else(|e| panic!("save_ram ({tag}): {e:?}"));
+            writer
+                .flush()
+                .unwrap_or_else(|e| panic!("flush ram.bin ({tag}): {e}"));
+        }
+        assert_eq!(
+            fs::metadata(&ram_path)
+                .unwrap_or_else(|e| panic!("ram.bin metadata ({tag}): {e}"))
+                .len(),
+            GUEST_RAM_BYTES,
+            "saved RAM file size mismatch ({tag})"
+        );
+        assert_eq!(m.stop(), MachineExit::Stopped);
+        drop(m);
+
+        thread::sleep(DOWNTIME);
+
+        let mut ram_reader = BufReader::new(
+            File::open(&ram_path).unwrap_or_else(|e| panic!("open ram.bin ({tag}): {e}")),
+        );
+        let prepared = Arm64Machine::restore(
+            MachineConfig {
+                ram_bytes: GUEST_RAM_BYTES,
+                vcpus: 2,
+                extra_cmdline: String::from(extra_cmdline),
+                console: ConsoleConfig {
+                    output_capacity: 64 * 1024,
+                    input_capacity: 4096,
+                    input_queue_size: console::DEFAULT_INPUT_QUEUE_SIZE,
+                },
+                root_disk: Some(open_block(&rootfs_copy)),
+                output_capacity,
+                agent_channel: None,
+            },
+            &state,
+            &mut ram_reader,
+        )
+        .unwrap_or_else(|e| panic!("Arm64Machine::restore ({tag}): {e:?}"));
+        let off_wall = off_start.elapsed();
+        let post_start = Instant::now();
+        let restored = prepared
+            .start()
+            .unwrap_or_else(|e| panic!("start restored Linux guest ({tag}): {e:?}"));
+        (restored, pre_run, off_wall, post_start)
+    };
+
     let t0 = Instant::now();
     let mut kernel = File::open(&image_path).expect("open Image");
     let mut machine = Arm64Machine::start(
@@ -3119,6 +3275,7 @@ fn snapshot_and_restore_keep_guest_memory_and_an_open_file_offset() {
             },
             root_disk: Some(open_block(&rootfs_copy)),
             output_capacity: 0,
+            agent_channel: None,
         },
         &mut kernel,
     )
@@ -3135,128 +3292,440 @@ fn snapshot_and_restore_keep_guest_memory_and_an_open_file_offset() {
     }
 
     let cmd_deadline = Instant::now() + LINUX_CMD_DEADLINE;
-    if !wait_console_after(&machine, b"VIVID-FIXTURE-READY", b"# ", cmd_deadline) {
-        let hvc = String::from_utf8_lossy(&machine.console_output().snapshot()).into_owned();
-        let ser = String::from_utf8_lossy(&machine.serial_output().snapshot()).into_owned();
-        let exit = machine.stop();
-        panic!(
-            "guest shell prompt did not appear (exit={exit:?})\n--- hvc0 ---\n{hvc}\n--- serial ---\n{ser}"
-        );
-    }
+    wait_prompt_after(&mut machine, b"VIVID-FIXTURE-READY", cmd_deadline, "boot");
 
-    // Hold a value in shell memory and keep fd 3 open at the offset after line 1.
     write_all_console_input(
         &machine,
-        b"printf 'LINE-ONE-ALPHA\\nLINE-TWO-BETA\\nLINE-THREE-GAMMA\\n' > /snap-test.txt && sync\n",
+        b"MEM_VAL=vivid-mem-918273\n\
+          ORIG_PID=$$\n\
+          printf 'PART1-ALPHA_PART2-BRAVO_PART3-CHARLI' > /tmp/fd3.txt\n\
+          exec 3</tmp/fd3.txt\n\
+          P1=$(dd bs=1 count=12 <&3 2>/dev/null)\n\
+          CS0=$(cat /sys/devices/system/clocksource/clocksource0/current_clocksource)\n\
+          echo \"PR\"\"EP:PID=$ORIG_PID:V=$MEM_VAL:P1=$P1:CS0=$CS0:END\"\n",
         cmd_deadline,
     );
+    let prep = wait_console_line_containing(
+        &mut machine,
+        "PREP:",
+        ":END",
+        cmd_deadline,
+        "initial shell setup",
+    );
+    wait_prompt_after(&mut machine, prep.as_bytes(), cmd_deadline, "PREP");
+    let orig_pid = extract_field(&prep, "PID=").to_owned();
+    assert!(
+        !orig_pid.is_empty() && orig_pid.bytes().all(|b| b.is_ascii_digit()),
+        "expected numeric PID in {prep:?}"
+    );
+    assert_eq!(
+        extract_field(&prep, "V="),
+        "vivid-mem-918273",
+        "initial MEM_VAL mismatch in {prep:?}"
+    );
+    assert_eq!(
+        extract_field(&prep, "P1="),
+        "PART1-ALPHA_",
+        "initial fd 3 part 1 mismatch in {prep:?}"
+    );
+    let cs0 = extract_field(&prep, "CS0=").to_owned();
+    assert_eq!(
+        cs0, "arch_sys_counter",
+        "unexpected clocksource before save 1 in {prep:?}"
+    );
+
+    let pre1_deadline = Instant::now() + LINUX_CMD_DEADLINE;
+    let pre1_start = Instant::now();
     write_all_console_input(
         &machine,
-        b"MEM_VAL=vivid-mem-918273; ORIG_PID=$$; exec 3</snap-test.txt; read L1 <&3; echo \"PR\"\"E:$ORIG_PID:$MEM_VAL:$L1\"\n",
-        cmd_deadline,
+        b"read -r UP _ < /proc/uptime; echo \"U0\"\"R:UP=$UP:END\"\n",
+        pre1_deadline,
     );
-    if !wait_console_after(
-        &machine,
-        b"PRE:",
-        b":vivid-mem-918273:LINE-ONE-ALPHA",
-        cmd_deadline,
-    ) || !wait_console_after(
-        &machine,
-        b":vivid-mem-918273:LINE-ONE-ALPHA",
-        b"# ",
-        cmd_deadline,
-    ) {
-        let hvc = String::from_utf8_lossy(&machine.console_output().snapshot()).into_owned();
-        let ser = String::from_utf8_lossy(&machine.serial_output().snapshot()).into_owned();
-        let exit = machine.stop();
-        panic!(
-            "guest did not reach pre-snapshot state (exit={exit:?})\n--- hvc0 ---\n{hvc}\n--- serial ---\n{ser}"
-        );
-    }
+    let u0_line = wait_console_line_containing(
+        &mut machine,
+        "U0R:",
+        ":END",
+        pre1_deadline,
+        "pre-save-1 uptime",
+    );
+    wait_prompt_after(&mut machine, u0_line.as_bytes(), pre1_deadline, "U0R");
+    machine.pause().expect("pause Linux guest (cycle 1)");
+    let up0_cs = parse_uptime_cs(extract_field(&u0_line, "UP="), &u0_line);
+    assert!(
+        up0_cs > 0,
+        "expected positive uptime before save 1 in {u0_line:?}"
+    );
 
-    machine.pause().expect("pause Linux guest for snapshot");
-    let state = machine.save_state().expect("save_state Linux guest");
-    {
-        let ram_file = File::create(&ram_path).expect("create ram.bin");
-        let mut writer = BufWriter::new(ram_file);
-        machine.save_ram(&mut writer).expect("save_ram Linux guest");
-        writer.flush().expect("flush ram.bin");
-    }
-    assert_eq!(machine.stop(), MachineExit::Stopped);
-    drop(machine);
+    let (mut machine, pre1_run, off1_wall, post1_start) = save_and_restore_paused(
+        machine,
+        "cycle-1",
+        "host-only=ignored-on-restore-1",
+        128 * 1024,
+        pre1_start,
+    );
+    assert!(
+        off1_wall >= DOWNTIME,
+        "cycle 1 off wall time {off1_wall:?} was shorter than DOWNTIME {DOWNTIME:?}"
+    );
 
-    // Rebuild a fresh machine with matching guest config (and differing host-only fields),
-    // restore state + RAM, and verify the shell kept MEM_VAL, its PID, and fd 3's offset.
-    let mut ram_reader = BufReader::new(File::open(&ram_path).expect("open ram.bin"));
-    let mut restored = Arm64Machine::restore(
-        MachineConfig {
-            ram_bytes: GUEST_RAM_BYTES,
-            vcpus: 2,
-            extra_cmdline: String::from("host-only=ignored-on-restore"),
-            console: ConsoleConfig {
-                output_capacity: 64 * 1024,
-                input_capacity: 4096,
-                input_queue_size: console::DEFAULT_INPUT_QUEUE_SIZE,
-            },
-            root_disk: Some(open_block(&rootfs_copy)),
-            output_capacity: 128 * 1024,
-        },
-        &state,
-        &mut ram_reader,
-    )
-    .expect("Arm64Machine::restore Linux guest")
-    .start()
-    .expect("start restored Linux guest");
-
-    let restore_deadline = Instant::now() + LINUX_CMD_DEADLINE;
+    let r1_deadline = post1_start + LINUX_CMD_DEADLINE;
     write_all_console_input(
-        &restored,
-        b"read L2 <&3; read L3 <&3; exec 3<&-; [ \"$$\" = \"$ORIG_PID\" ] && echo \"POST:SAMEPID:$MEM_VAL:$L2:$L3\"\n",
-        restore_deadline,
+        &machine,
+        b"read -r UP _ < /proc/uptime; echo \"U1\"\"I:UP=$UP:END\"\n",
+        r1_deadline,
     );
-    if !restored.wait_console(
-        b"POST:SAMEPID:vivid-mem-918273:LINE-TWO-BETA:LINE-THREE-GAMMA",
-        restore_deadline,
-    ) {
-        let hvc = String::from_utf8_lossy(&restored.console_output().snapshot()).into_owned();
-        let ser = String::from_utf8_lossy(&restored.serial_output().snapshot()).into_owned();
-        let exit = restored.stop();
-        panic!(
-            "restored Linux guest did not preserve memory and open file offset \
-             (exit={exit:?})\n--- hvc0 ---\n{hvc}\n--- serial ---\n{ser}"
-        );
-    }
+    let u1i_line = wait_console_line_containing(
+        &mut machine,
+        "U1I:",
+        ":END",
+        r1_deadline,
+        "post-restore-1 uptime",
+    );
+    let post1_run = post1_start.elapsed();
+    wait_prompt_after(&mut machine, u1i_line.as_bytes(), r1_deadline, "U1I");
+    let u1i_cs = parse_uptime_cs(extract_field(&u1i_line, "UP="), &u1i_line);
+    let run1_wall = pre1_run + post1_run;
+    let run1_bound_cs = dur_ceil_cs(run1_wall) + RESTORE_CLOCK_MARGIN_CS;
+    assert!(
+        run1_bound_cs < dur_ceil_cs(off1_wall),
+        "cycle 1 is inconclusive: the guest ran for {run1_wall:?} around an absence of \
+         {off1_wall:?}, so bound={run1_bound_cs} cs could hide a jump by the absence"
+    );
+    assert!(
+        u1i_cs >= up0_cs,
+        "uptime went backwards across restore 1: u1i={u1i_cs} < up0={up0_cs} \
+         (pre={u0_line:?}, post={u1i_line:?})"
+    );
+    assert!(
+        u1i_cs - up0_cs <= run1_bound_cs,
+        "uptime jumped across restore 1: delta={} cs > bound={run1_bound_cs} cs \
+         (up0={up0_cs}, u1i={u1i_cs}, run_wall={run1_wall:?}, off_wall={off1_wall:?}, \
+         pre={u0_line:?}, post={u1i_line:?})",
+        u1i_cs - up0_cs
+    );
 
-    // Confirm virtio-blk still serves reads after restore, then power off cleanly.
     write_all_console_input(
-        &restored,
-        b"echo 3 > /proc/sys/vm/drop_caches && dd if=/dev/vda bs=512 count=1 >/dev/null 2>&1 && echo BLK-AFTER-RESTORE-$((3*7))\n",
-        restore_deadline,
+        &machine,
+        b"P2=$(dd bs=1 count=12 <&3 2>/dev/null)\n\
+          echo disk-check-1 > /persist_snap1.txt && sync\n\
+          echo 3 > /proc/sys/vm/drop_caches && DC1=ok || DC1=fail\n\
+          D1=$(cat /persist_snap1.txt)\n\
+          dd if=/dev/vda bs=512 count=1 >/dev/null 2>&1 && BLK1=ok || BLK1=fail\n\
+          dmesg > /tmp/dmesg1.log\n\
+          DMOK1=$(grep -c 'Linux version' /tmp/dmesg1.log)\n\
+          W1=$(grep -ciE 'marking .*unstable|soft lockup|hard lockup|rcu_.*stall|(^|[^a-z])BUG:|Call Trace:' /tmp/dmesg1.log)\n\
+          MEM_VAL2=second-round-8426\n\
+          echo \"CH\"\"K1:PID=$$:V=$MEM_VAL:F=$P2:D1=$D1:DC=$DC1:BLK=$BLK1:DMOK=$DMOK1:W=$W1:END\"\n",
+        r1_deadline,
     );
-    if !restored.wait_console(b"BLK-AFTER-RESTORE-21", restore_deadline) {
-        let hvc = String::from_utf8_lossy(&restored.console_output().snapshot()).into_owned();
-        let ser = String::from_utf8_lossy(&restored.serial_output().snapshot()).into_owned();
-        let exit = restored.stop();
-        panic!(
-            "virtio-blk read failed after restore (exit={exit:?})\n--- hvc0 ---\n{hvc}\n--- serial ---\n{ser}"
-        );
-    }
+    let chk1 = wait_console_line_containing(
+        &mut machine,
+        "CHK1:",
+        ":END",
+        r1_deadline,
+        "restore 1 checks",
+    );
+    wait_prompt_after(&mut machine, chk1.as_bytes(), r1_deadline, "CHK1");
+    assert_eq!(
+        extract_field(&chk1, "PID="),
+        orig_pid,
+        "shell PID changed across restore 1 in {chk1:?}"
+    );
+    assert_eq!(
+        extract_field(&chk1, "V="),
+        "vivid-mem-918273",
+        "MEM_VAL lost across restore 1 in {chk1:?}"
+    );
+    assert_eq!(
+        extract_field(&chk1, "F="),
+        "PART2-BRAVO_",
+        "fd 3 part 2 mismatch across restore 1 in {chk1:?}"
+    );
+    assert_eq!(
+        extract_field(&chk1, "D1="),
+        "disk-check-1",
+        "disk write 1 mismatch after restore 1 in {chk1:?}"
+    );
+    assert_eq!(
+        extract_field(&chk1, "DC="),
+        "ok",
+        "dropping the page cache failed after restore 1 in {chk1:?}"
+    );
+    assert_eq!(
+        extract_field(&chk1, "BLK="),
+        "ok",
+        "virtio-blk read failed after restore 1 in {chk1:?}"
+    );
+    let dmok1: u64 = extract_field(&chk1, "DMOK=")
+        .parse()
+        .unwrap_or_else(|e| panic!("bad DMOK in {chk1:?}: {e}"));
+    assert!(
+        dmok1 > 0,
+        "dmesg did not contain Linux version after restore 1 in {chk1:?}"
+    );
+    assert_eq!(
+        extract_field(&chk1, "W="),
+        "0",
+        "kernel logged clock/lockup/BUG warning after restore 1 in {chk1:?}"
+    );
+
+    let s1_start = Instant::now();
+    write_all_console_input(
+        &machine,
+        b"read -r UA _ < /proc/uptime; sleep 1; read -r UB _ < /proc/uptime; echo \"S1\"\"T:A=$UA:B=$UB:END\"\n",
+        r1_deadline,
+    );
+    let s1_line = wait_console_line_containing(
+        &mut machine,
+        "S1T:",
+        ":END",
+        r1_deadline,
+        "restore 1 sleep 1",
+    );
+    let s1_wall = s1_start.elapsed();
+    wait_prompt_after(&mut machine, s1_line.as_bytes(), r1_deadline, "S1T");
+    let u1a_cs = parse_uptime_cs(extract_field(&s1_line, "A="), &s1_line);
+    let u1b_cs = parse_uptime_cs(extract_field(&s1_line, "B="), &s1_line);
+    let s1_bound_cs = dur_ceil_cs(s1_wall) + SLEEP_CLOCK_MARGIN_CS;
+    assert!(
+        s1_wall >= SLEEP_MIN_WALL && s1_wall <= SLEEP_MAX_WALL,
+        "sleep 1 after restore 1 took {s1_wall:?} on the host, outside \
+         [{SLEEP_MIN_WALL:?}, {SLEEP_MAX_WALL:?}]: the guest's clock runs fast or slow \
+         (line={s1_line:?})"
+    );
+    assert!(
+        u1a_cs >= u1i_cs,
+        "uptime went backwards after restore 1: u1a={u1a_cs} < u1i={u1i_cs} \
+         (post={u1i_line:?}, sleep={s1_line:?})"
+    );
+    assert!(
+        u1b_cs >= u1a_cs + SLEEP_MIN_CS && u1b_cs <= u1a_cs + s1_bound_cs,
+        "sleep 1 after restore 1 out of bounds: u1a={u1a_cs}, u1b={u1b_cs}, \
+         delta={} cs, min={SLEEP_MIN_CS} cs, max={s1_bound_cs} cs, host_wall={s1_wall:?} (line={s1_line:?})",
+        u1b_cs.saturating_sub(u1a_cs)
+    );
+
+    let pre2_deadline = Instant::now() + LINUX_CMD_DEADLINE;
+    let pre2_start = Instant::now();
+    write_all_console_input(
+        &machine,
+        b"read -r UP _ < /proc/uptime; echo \"U1\"\"R:UP=$UP:END\"\n",
+        pre2_deadline,
+    );
+    let u1r_line = wait_console_line_containing(
+        &mut machine,
+        "U1R:",
+        ":END",
+        pre2_deadline,
+        "pre-save-2 uptime",
+    );
+    wait_prompt_after(&mut machine, u1r_line.as_bytes(), pre2_deadline, "U1R");
+    machine.pause().expect("pause Linux guest (cycle 2)");
+    let up1_cs = parse_uptime_cs(extract_field(&u1r_line, "UP="), &u1r_line);
+    assert!(
+        up1_cs >= u1b_cs,
+        "uptime went backwards before save 2: up1={up1_cs} < u1b={u1b_cs} \
+         (sleep={s1_line:?}, pre2={u1r_line:?})"
+    );
+
+    let (mut machine, pre2_run, off2_wall, post2_start) = save_and_restore_paused(
+        machine,
+        "cycle-2",
+        "host-only=ignored-on-restore-2",
+        64 * 1024,
+        pre2_start,
+    );
+    assert!(
+        off2_wall >= DOWNTIME,
+        "cycle 2 off wall time {off2_wall:?} was shorter than DOWNTIME {DOWNTIME:?}"
+    );
+
+    let r2_deadline = post2_start + LINUX_CMD_DEADLINE;
+    write_all_console_input(
+        &machine,
+        b"read -r UP _ < /proc/uptime; echo \"U2\"\"I:UP=$UP:END\"\n",
+        r2_deadline,
+    );
+    let u2i_line = wait_console_line_containing(
+        &mut machine,
+        "U2I:",
+        ":END",
+        r2_deadline,
+        "post-restore-2 uptime",
+    );
+    let post2_run = post2_start.elapsed();
+    wait_prompt_after(&mut machine, u2i_line.as_bytes(), r2_deadline, "U2I");
+    let u2i_cs = parse_uptime_cs(extract_field(&u2i_line, "UP="), &u2i_line);
+    let run2_wall = pre2_run + post2_run;
+    let run2_bound_cs = dur_ceil_cs(run2_wall) + RESTORE_CLOCK_MARGIN_CS;
+    assert!(
+        run2_bound_cs < dur_ceil_cs(off2_wall),
+        "cycle 2 is inconclusive: the guest ran for {run2_wall:?} around an absence of \
+         {off2_wall:?}, so bound={run2_bound_cs} cs could hide a jump by the absence"
+    );
+    assert!(
+        u2i_cs >= up1_cs,
+        "uptime went backwards across restore 2: u2i={u2i_cs} < up1={up1_cs} \
+         (pre={u1r_line:?}, post={u2i_line:?})"
+    );
+    assert!(
+        u2i_cs - up1_cs <= run2_bound_cs,
+        "uptime jumped across restore 2: delta={} cs > bound={run2_bound_cs} cs \
+         (up1={up1_cs}, u2i={u2i_cs}, run_wall={run2_wall:?}, off_wall={off2_wall:?}, \
+         pre={u1r_line:?}, post={u2i_line:?})",
+        u2i_cs - up1_cs
+    );
+
+    write_all_console_input(
+        &machine,
+        b"P3=$(dd bs=1 count=12 <&3 2>/dev/null)\n\
+          exec 3<&-\n\
+          echo disk-check-2 > /persist_snap2.txt && sync\n\
+          echo 3 > /proc/sys/vm/drop_caches && DC2=ok || DC2=fail\n\
+          D1=$(cat /persist_snap1.txt)\n\
+          D2=$(cat /persist_snap2.txt)\n\
+          dd if=/dev/vda bs=512 count=1 >/dev/null 2>&1 && BLK2=ok || BLK2=fail\n\
+          CS2=$(cat /sys/devices/system/clocksource/clocksource0/current_clocksource)\n\
+          dmesg > /tmp/dmesg2.log\n\
+          DMOK2=$(grep -c 'Linux version' /tmp/dmesg2.log)\n\
+          W2=$(grep -ciE 'marking .*unstable|soft lockup|hard lockup|rcu_.*stall|(^|[^a-z])BUG:|Call Trace:' /tmp/dmesg2.log)\n\
+          echo \"CH\"\"K2:PID=$$:V=$MEM_VAL:V2=$MEM_VAL2:F=$P3:D1=$D1:D2=$D2:DC=$DC2:BLK=$BLK2:CS2=$CS2:DMOK=$DMOK2:W=$W2:END\"\n",
+        r2_deadline,
+    );
+    let chk2 = wait_console_line_containing(
+        &mut machine,
+        "CHK2:",
+        ":END",
+        r2_deadline,
+        "restore 2 checks",
+    );
+    wait_prompt_after(&mut machine, chk2.as_bytes(), r2_deadline, "CHK2");
+    assert_eq!(
+        extract_field(&chk2, "PID="),
+        orig_pid,
+        "shell PID changed across restore 2 in {chk2:?}"
+    );
+    assert_eq!(
+        extract_field(&chk2, "V="),
+        "vivid-mem-918273",
+        "MEM_VAL lost across restore 2 in {chk2:?}"
+    );
+    assert_eq!(
+        extract_field(&chk2, "V2="),
+        "second-round-8426",
+        "MEM_VAL2 lost across restore 2 in {chk2:?}"
+    );
+    assert_eq!(
+        extract_field(&chk2, "F="),
+        "PART3-CHARLI",
+        "fd 3 part 3 mismatch across restore 2 in {chk2:?}"
+    );
+    assert_eq!(
+        extract_field(&chk2, "D1="),
+        "disk-check-1",
+        "disk write 1 mismatch after restore 2 in {chk2:?}"
+    );
+    assert_eq!(
+        extract_field(&chk2, "D2="),
+        "disk-check-2",
+        "disk write 2 mismatch after restore 2 in {chk2:?}"
+    );
+    assert_eq!(
+        extract_field(&chk2, "DC="),
+        "ok",
+        "dropping the page cache failed after restore 2 in {chk2:?}"
+    );
+    assert_eq!(
+        extract_field(&chk2, "BLK="),
+        "ok",
+        "virtio-blk read failed after restore 2 in {chk2:?}"
+    );
+    assert_eq!(
+        extract_field(&chk2, "CS2="),
+        cs0,
+        "clocksource changed across restores in {chk2:?}"
+    );
+    let dmok2: u64 = extract_field(&chk2, "DMOK=")
+        .parse()
+        .unwrap_or_else(|e| panic!("bad DMOK in {chk2:?}: {e}"));
+    assert!(
+        dmok2 > 0,
+        "dmesg did not contain Linux version after restore 2 in {chk2:?}"
+    );
+    assert_eq!(
+        extract_field(&chk2, "W="),
+        "0",
+        "kernel logged clock/lockup/BUG warning after restore 2 in {chk2:?}"
+    );
+
+    let s2_start = Instant::now();
+    write_all_console_input(
+        &machine,
+        b"read -r UA _ < /proc/uptime; sleep 1; read -r UB _ < /proc/uptime; echo \"S2\"\"T:A=$UA:B=$UB:END\"\n",
+        r2_deadline,
+    );
+    let s2_line = wait_console_line_containing(
+        &mut machine,
+        "S2T:",
+        ":END",
+        r2_deadline,
+        "restore 2 sleep 1",
+    );
+    let s2_wall = s2_start.elapsed();
+    wait_prompt_after(&mut machine, s2_line.as_bytes(), r2_deadline, "S2T");
+    let u2a_cs = parse_uptime_cs(extract_field(&s2_line, "A="), &s2_line);
+    let u2b_cs = parse_uptime_cs(extract_field(&s2_line, "B="), &s2_line);
+    let s2_bound_cs = dur_ceil_cs(s2_wall) + SLEEP_CLOCK_MARGIN_CS;
+    assert!(
+        s2_wall >= SLEEP_MIN_WALL && s2_wall <= SLEEP_MAX_WALL,
+        "sleep 1 after restore 2 took {s2_wall:?} on the host, outside \
+         [{SLEEP_MIN_WALL:?}, {SLEEP_MAX_WALL:?}]: the guest's clock runs fast or slow \
+         (line={s2_line:?})"
+    );
+    assert!(
+        u2a_cs >= u2i_cs,
+        "uptime went backwards after restore 2: u2a={u2a_cs} < u2i={u2i_cs} \
+         (post={u2i_line:?}, sleep={s2_line:?})"
+    );
+    assert!(
+        u2b_cs >= u2a_cs + SLEEP_MIN_CS && u2b_cs <= u2a_cs + s2_bound_cs,
+        "sleep 1 after restore 2 out of bounds: u2a={u2a_cs}, u2b={u2b_cs}, \
+         delta={} cs, min={SLEEP_MIN_CS} cs, max={s2_bound_cs} cs, host_wall={s2_wall:?} (line={s2_line:?})",
+        u2b_cs.saturating_sub(u2a_cs)
+    );
 
     let exit_deadline = Instant::now() + LINUX_CMD_DEADLINE;
-    write_all_console_input(&restored, b"poweroff -f\n", exit_deadline);
-    let exit = restored.wait_exit(exit_deadline);
+    write_all_console_input(&machine, b"poweroff -f\n", exit_deadline);
+    let exit = machine.wait_exit(exit_deadline);
     if exit != Some(MachineExit::PowerOff) {
-        let hvc = String::from_utf8_lossy(&restored.console_output().snapshot()).into_owned();
-        let ser = String::from_utf8_lossy(&restored.serial_output().snapshot()).into_owned();
-        let _ = restored.stop();
+        let hvc = String::from_utf8_lossy(&machine.console_output().snapshot()).into_owned();
+        let ser = String::from_utf8_lossy(&machine.serial_output().snapshot()).into_owned();
+        let _ = machine.stop();
         panic!(
             "restored Linux guest did not power off cleanly (exit={exit:?})\n--- hvc0 ---\n{hvc}\n--- serial ---\n{ser}"
         );
     }
-    assert_eq!(restored.exit_counters().queue_notify_exits, 0);
+    let counters = machine.exit_counters();
+    assert_eq!(
+        counters.queue_notify_exits, 0,
+        "restored Linux session must have zero QueueNotify vCPU exits (counters={counters:?})"
+    );
+    assert!(
+        counters.mmio_exits > 0,
+        "restored Linux session must have non-zero MMIO exits (counters={counters:?})"
+    );
     eprintln!(
-        "arm64 vivid Linux snapshot+restore+poweroff completed in {:?}",
-        t0.elapsed()
+        "arm64 vivid Linux 2x snapshot+restore+poweroff completed in {:?} \
+         (c1: up0={up0_cs}cs u1i={u1i_cs}cs delta={}cs bound={run1_bound_cs}cs pre={pre1_run:?} post={post1_run:?} off={off1_wall:?}, \
+         s1: u1a={u1a_cs}cs u1b={u1b_cs}cs delta={}cs bound={s1_bound_cs}cs wall={s1_wall:?}; \
+         c2: up1={up1_cs}cs u2i={u2i_cs}cs delta={}cs bound={run2_bound_cs}cs pre={pre2_run:?} post={post2_run:?} off={off2_wall:?}, \
+         s2: u2a={u2a_cs}cs u2b={u2b_cs}cs delta={}cs bound={s2_bound_cs}cs wall={s2_wall:?}; \
+         counters={counters:?})",
+        t0.elapsed(),
+        u1i_cs - up0_cs,
+        u1b_cs - u1a_cs,
+        u2i_cs - up1_cs,
+        u2b_cs - u2a_cs,
     );
 }
 
@@ -3284,6 +3753,7 @@ fn save_is_refused_unless_paused_and_restore_refuses_a_mismatched_or_malformed_s
         },
         root_disk: Some(make_block(&guest.disk, true, 64)),
         output_capacity: 8192,
+        agent_channel: None,
     };
 
     let deadline = Instant::now() + TINY_DEADLINE;
@@ -3399,6 +3869,7 @@ fn save_is_refused_unless_paused_and_restore_refuses_a_mismatched_or_malformed_s
             },
             root_disk: None,
             output_capacity: 0,
+            agent_channel: None,
         },
         &mut Cursor::new(spin_img),
     )
@@ -3520,6 +3991,7 @@ fn restore_raises_a_device_interrupt_the_saved_state_still_holds() {
         },
         root_disk: Some(make_block(&guest.disk, true, 16)),
         output_capacity: 64 * 1024,
+        agent_channel: None,
     };
 
     let deadline = Instant::now() + TINY_DEADLINE;
@@ -3765,6 +4237,7 @@ fn mapped_restore_isolates_siblings_preserves_image_and_matches_reader() {
         },
         root_disk: None,
         output_capacity: 4096,
+        agent_channel: None,
     };
 
     let image = build_mapped_sibling_guest_image();
@@ -3981,6 +4454,7 @@ fn mapped_restore_over_sparse_image_reads_holes_as_zero_and_keeps_writes_private
         },
         root_disk: None,
         output_capacity: 4096,
+        agent_channel: None,
     };
 
     let t0 = Instant::now();
@@ -4099,6 +4573,7 @@ fn mapped_restore_refuses_invalid_pieces_before_mapping() {
         },
         root_disk: None,
         output_capacity: 4096,
+        agent_channel: None,
     };
 
     let mut spin = Asm64::new();
@@ -4263,4 +4738,80 @@ fn mapped_restore_refuses_invalid_pieces_before_mapping() {
         "arm64 mapped_restore refusal checks completed in {:?}",
         t0.elapsed()
     );
+}
+
+// ---------------------------------------------------------------------------
+// Agent channel: a second virtio console in a Linux guest
+// ---------------------------------------------------------------------------
+
+#[test]
+fn linux_agent_channel_is_a_second_console_carrying_bytes_both_ways() {
+    if !kvm_available() {
+        return;
+    }
+    let Some((image_path, rootfs_path)) = locate_fixture() else {
+        return;
+    };
+
+    let (_tmp, rootfs_file) = copy_rootfs(&rootfs_path, "agent-channel");
+    let backend = FileBlockBackend::new(rootfs_file).expect("FileBlockBackend::new");
+    let block =
+        Block::new(Box::new(backend) as Box<dyn BlockBackend>, false, 256).expect("Block::new");
+    let mut kernel = File::open(&image_path).expect("open Image");
+
+    let t0 = Instant::now();
+    let mut machine = Arm64Machine::start(
+        MachineConfig {
+            ram_bytes: GUEST_RAM_BYTES,
+            vcpus: 1,
+            extra_cmdline: String::from("init=/sbin/vivid-init"),
+            console: ConsoleConfig {
+                output_capacity: 64 * 1024,
+                input_capacity: 4096,
+                input_queue_size: console::DEFAULT_INPUT_QUEUE_SIZE,
+            },
+            root_disk: Some(block),
+            output_capacity: 0,
+            agent_channel: Some(AgentChannelConfig::default()),
+        },
+        &mut kernel,
+    )
+    .expect("Arm64Machine::start (agent channel)");
+    let mut sock = machine.take_agent_channel().expect("agent channel socket");
+    assert!(machine.take_agent_channel().is_none());
+    wait_prompt_after(
+        &mut machine,
+        b"VIVID-FIXTURE-READY",
+        t0 + LINUX_BOOT_DEADLINE,
+        "boot",
+    );
+
+    // The typed commands spell each marker with a break, so only their output matches.
+    let deadline = Instant::now() + LINUX_CMD_DEADLINE;
+    write_all_console_input(
+        &machine,
+        b"ls -d /sys/bus/virtio/devices/virtio2 >/dev/null && \
+          exec 3<>/dev/hvc1 && stty raw -echo <&3 && echo \"HVC1\"\"_OPEN\"\n",
+        deadline,
+    );
+    wait_prompt_after(&mut machine, b"HVC1_OPEN", deadline, "opening /dev/hvc1");
+
+    write_all_console_input(&machine, b"echo from-guest-$((6*7)) >&3\n", deadline);
+    sock.set_read_timeout(Some(LINUX_CMD_DEADLINE))
+        .expect("set_read_timeout");
+    let mut got = [0u8; 14];
+    if let Err(err) = sock.read_exact(&mut got) {
+        let hvc = String::from_utf8_lossy(&machine.console_output().snapshot()).into_owned();
+        let exit = machine.stop();
+        panic!("guest to host read failed: {err} (exit={exit:?})\n--- hvc0 ---\n{hvc}");
+    }
+    assert_eq!(&got, b"from-guest-42\n");
+
+    write_all_console_input(&machine, b"echo \"GOT\"\"=$(head -c 12 <&3)\"\n", deadline);
+    sock.write_all(b"from-host-77")
+        .expect("host to guest write");
+    wait_prompt_after(&mut machine, b"GOT=from-host-77", deadline, "host to guest");
+
+    assert_eq!(machine.stop(), MachineExit::Stopped);
+    eprintln!("arm64 vivid agent channel completed in {:?}", t0.elapsed());
 }

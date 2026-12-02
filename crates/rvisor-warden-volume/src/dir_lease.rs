@@ -327,6 +327,49 @@ impl DirLeaseManager {
             .unwrap_or(0)
     }
 
+    /// Return canonically sorted root directory inodes holding a directory lease whose pending
+    /// batch is empty, not currently flushing, and not draining.
+    pub fn empty_batch_lease_roots(&self) -> Vec<InodeId> {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut roots: Vec<InodeId> = st
+            .leases
+            .values()
+            .filter(|e| {
+                e.pending_ops.is_empty()
+                    && e.draining == 0
+                    && !st.flushing_roots.contains(&e.root_dir)
+            })
+            .map(|e| e.root_dir)
+            .collect();
+        roots.sort_unstable();
+        roots
+    }
+
+    /// Atomically remove the directory lease on `root_dir` if its pending batch is empty, it is
+    /// neither flushing nor draining, and `can_remove(epoch)` returns `true`.
+    pub fn try_remove_if_empty_batch(
+        &self,
+        root_dir: InodeId,
+        can_remove: impl FnOnce(DirLeaseEpoch) -> bool,
+    ) -> Option<(DirLeaseEpoch, Vec<InodeId>)> {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let epoch = {
+            let entry = st.leases.get(&root_dir)?;
+            if !entry.pending_ops.is_empty()
+                || entry.draining > 0
+                || st.flushing_roots.contains(&root_dir)
+            {
+                return None;
+            }
+            entry.epoch
+        };
+        if !can_remove(epoch) {
+            return None;
+        }
+        let removed_files = Self::remove_lease_locked(&mut st, root_dir);
+        Some((epoch, removed_files))
+    }
+
     /// Return canonically sorted root directory inodes that currently hold pending batched ops
     /// or have a batch flush in flight.
     pub fn pending_batch_roots(&self) -> Vec<InodeId> {

@@ -22,6 +22,7 @@ use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
 use rvisor_lease::FencingToken;
+use rvisor_protocol::JobId;
 
 use super::client::WardenDataClient;
 use super::error::WardenDataError;
@@ -32,10 +33,10 @@ use super::proto::{MAX_BATCH_ITEMS, MAX_NAME_LEN, WireReader, duration_to_ms_cei
 pub const DATA_SNAPSHOT_MAGIC: [u8; 4] = *b"RVDS";
 
 /// Current binary version for [`DataSessionSnapshot`].
-pub const WARDEN_DATA_SNAPSHOT_VERSION: u16 = 1;
+pub const WARDEN_DATA_SNAPSHOT_VERSION: u16 = 2;
 
 /// Oldest binary version accepted by [`DataSessionSnapshot::decode`].
-pub const MIN_WARDEN_DATA_SNAPSHOT_VERSION: u16 = 1;
+pub const MIN_WARDEN_DATA_SNAPSHOT_VERSION: u16 = 2;
 
 /// Saved Ring reader cursor inside a [`DataSessionSnapshot`].
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -112,7 +113,7 @@ pub enum RestoreMode {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RestoredDataSession {
     pub mode: RestoreMode,
-    pub sandbox_id: u64,
+    pub job_id: JobId,
     /// Open read-only Ring cursors to seek on reconnect.
     pub ring_cursors: Vec<SnapshotRingCursor>,
     /// Leases restored onto `LeaseGuardian` with `needs_verification = true` (ALWAYS empty for
@@ -152,7 +153,7 @@ pub struct HandoverRestoreResult {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DataSessionSnapshot {
     pub version: u16,
-    pub sandbox_id: u64,
+    pub job_id: JobId,
     pub ring_cursors: Vec<SnapshotRingCursor>,
     pub held_leases: Vec<SnapshotHeldLease>,
     pub in_flight_claims: Vec<SnapshotQueueClaim>,
@@ -161,7 +162,7 @@ pub struct DataSessionSnapshot {
 impl DataSessionSnapshot {
     /// Capture a snapshot from explicit components.
     pub fn capture(
-        sandbox_id: u64,
+        job_id: JobId,
         ring_cursors: Vec<SnapshotRingCursor>,
         guardian: &LeaseGuardian,
         in_flight_claims: Vec<SnapshotQueueClaim>,
@@ -173,7 +174,7 @@ impl DataSessionSnapshot {
             .collect();
         Self {
             version: WARDEN_DATA_SNAPSHOT_VERSION,
-            sandbox_id,
+            job_id,
             ring_cursors,
             held_leases,
             in_flight_claims,
@@ -183,7 +184,7 @@ impl DataSessionSnapshot {
     /// Capture a snapshot directly from a live [`WardenDataClient`] and [`LeaseGuardian`].
     pub fn capture_from_session(client: &WardenDataClient, guardian: &LeaseGuardian) -> Self {
         Self::capture(
-            client.sandbox_id(),
+            client.job_id(),
             client.ring_cursors_snapshot(),
             guardian,
             client.in_flight_claims_snapshot(),
@@ -192,10 +193,15 @@ impl DataSessionSnapshot {
 
     /// Encode this snapshot into a deterministic little-endian binary buffer.
     pub fn encode(&self) -> Result<Vec<u8>, WardenDataError> {
+        if self.job_id.is_zero() {
+            return Err(WardenDataError::Snapshot(
+                "DataSessionSnapshot job_id must not be zero".into(),
+            ));
+        }
         let mut out = Vec::with_capacity(128);
         out.extend_from_slice(&DATA_SNAPSHOT_MAGIC);
         out.extend_from_slice(&self.version.to_le_bytes());
-        out.extend_from_slice(&self.sandbox_id.to_le_bytes());
+        out.extend_from_slice(&self.job_id.to_le_bytes());
 
         write_count(&mut out, self.ring_cursors.len(), "ring_cursors")?;
         for c in &self.ring_cursors {
@@ -259,9 +265,14 @@ impl DataSessionSnapshot {
                 max: WARDEN_DATA_SNAPSHOT_VERSION,
             });
         }
-        let sandbox_id = r
-            .get_u64()
+        let job_id = r
+            .get_job_id()
             .map_err(|e| WardenDataError::Snapshot(e.to_string()))?;
+        if job_id.is_zero() {
+            return Err(WardenDataError::Snapshot(
+                "DataSessionSnapshot job_id must not be zero".into(),
+            ));
+        }
 
         let n_rings = read_count(&mut r, "ring_cursors")?;
         let mut ring_cursors = Vec::with_capacity(n_rings.min(1024));
@@ -359,7 +370,7 @@ impl DataSessionSnapshot {
 
         Ok(Self {
             version,
-            sandbox_id,
+            job_id,
             ring_cursors,
             held_leases,
             in_flight_claims,
@@ -378,6 +389,11 @@ impl DataSessionSnapshot {
         guardian: &LeaseGuardian,
         now: Instant,
     ) -> Result<RestoredDataSession, WardenDataError> {
+        if self.job_id.is_zero() {
+            return Err(WardenDataError::Snapshot(
+                "DataSessionSnapshot job_id must not be zero".into(),
+            ));
+        }
         let mut seen = HashSet::with_capacity(self.held_leases.len());
         let mut pending = Vec::with_capacity(self.held_leases.len());
         for lease in &self.held_leases {
@@ -414,7 +430,7 @@ impl DataSessionSnapshot {
 
         Ok(RestoredDataSession {
             mode: RestoreMode::Resume,
-            sandbox_id: self.sandbox_id,
+            job_id: self.job_id,
             ring_cursors: self.ring_cursors.clone(),
             leases_requiring_verification: self.held_leases.clone(),
             in_flight_claims: self.in_flight_claims.clone(),
@@ -439,6 +455,11 @@ impl DataSessionSnapshot {
         now: Instant,
         now_wall_ms: u64,
     ) -> Result<HandoverRestoreResult, WardenDataError> {
+        if self.job_id.is_zero() {
+            return Err(WardenDataError::Snapshot(
+                "DataSessionSnapshot job_id must not be zero".into(),
+            ));
+        }
         let mut seen = HashSet::with_capacity(self.held_leases.len());
         let mut viable_records = Vec::with_capacity(self.held_leases.len());
         let mut viable_snapshots = Vec::with_capacity(self.held_leases.len());
@@ -499,7 +520,7 @@ impl DataSessionSnapshot {
         Ok(HandoverRestoreResult {
             session: RestoredDataSession {
                 mode: RestoreMode::Resume,
-                sandbox_id: self.sandbox_id,
+                job_id: self.job_id,
                 ring_cursors: self.ring_cursors.clone(),
                 leases_requiring_verification: viable_snapshots,
                 in_flight_claims: self.in_flight_claims.clone(),
@@ -509,19 +530,22 @@ impl DataSessionSnapshot {
         })
     }
 
-    /// Restore this snapshot for a **clone** with a new sandbox identity:
+    /// Restore this snapshot for a **clone** with a new job identity:
     /// - Preserves read-only Ring cursor positions.
     /// - **Strips 100% of held locks/leases** from `guardian` (zero leases inherited!).
     /// - **Strips 100% of in-flight queue claims** (zero claims inherited!).
+    ///
+    /// `new_job_id` is not checked here: the relay refuses `JobId::ZERO` at `Hello` and
+    /// [`Self::encode`] refuses it in a snapshot.
     pub fn restore_clone(
         &self,
-        new_sandbox_id: u64,
+        new_job_id: JobId,
         guardian: &LeaseGuardian,
     ) -> RestoredDataSession {
         guardian.clear_all_leases();
         RestoredDataSession {
             mode: RestoreMode::Clone,
-            sandbox_id: new_sandbox_id,
+            job_id: new_job_id,
             ring_cursors: self.ring_cursors.clone(),
             leases_requiring_verification: Vec::new(),
             in_flight_claims: Vec::new(),

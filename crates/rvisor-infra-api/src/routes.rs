@@ -688,7 +688,7 @@ fn parse_create_request(req: &HttpRequest) -> Result<ParsedCreate, CreateParseEr
 /// that names a snapshot, owned by the operator, and terminated rather than moved on preemption.
 fn validate_bare_create(parsed: &mut ParsedCreate) -> Result<(), String> {
     match parsed.runtime {
-        JobRuntime::Rvisor => {}
+        JobRuntime::Rvisor | JobRuntime::Vivid => {}
         JobRuntime::Bare => {
             if parsed.mode == CreateMode::Resume || parsed.manifest_digest != [0u8; 32] {
                 return Err(
@@ -1284,7 +1284,7 @@ fn handle_create_sandbox(
     };
 
     match (parsed.runtime, auth) {
-        (JobRuntime::Rvisor, _) | (JobRuntime::Bare, AuthIdentity::Admin) => {}
+        (JobRuntime::Rvisor | JobRuntime::Vivid, _) | (JobRuntime::Bare, AuthIdentity::Admin) => {}
         (JobRuntime::Bare, AuthIdentity::Tenant(_) | AuthIdentity::Unauthenticated) => {
             return HttpResponse::error(
                 wants_json,
@@ -1301,7 +1301,7 @@ fn handle_create_sandbox(
 
     let effective_tenant_id = match (parsed.runtime, auth) {
         (JobRuntime::Bare, _) => OPERATOR_TENANT_ID,
-        (JobRuntime::Rvisor, AuthIdentity::Tenant(auth_tid)) => {
+        (JobRuntime::Rvisor | JobRuntime::Vivid, AuthIdentity::Tenant(auth_tid)) => {
             if parsed.explicit_tenant_id && parsed.tenant_id != auth_tid {
                 return HttpResponse::error(
                     wants_json,
@@ -1313,9 +1313,10 @@ fn handle_create_sandbox(
             }
             auth_tid
         }
-        (JobRuntime::Rvisor, AuthIdentity::Admin | AuthIdentity::Unauthenticated) => {
-            parsed.tenant_id
-        }
+        (
+            JobRuntime::Rvisor | JobRuntime::Vivid,
+            AuthIdentity::Admin | AuthIdentity::Unauthenticated,
+        ) => parsed.tenant_id,
     };
 
     // Fail-closed tenant isolation on resume before hitting the shard log (B5).
@@ -1383,8 +1384,8 @@ fn handle_create_sandbox(
         return HttpResponse::error(wants_json, 400, "Bad Request", "invalid_request", &msg);
     }
     if let Some(t) = resumed {
-        if let Err(msg) = t.resumable() {
-            return HttpResponse::error(wants_json, 400, "Bad Request", "invalid_request", msg);
+        if let Err(refusal) = t.resumable() {
+            return not_resumable_response(refusal, wants_json);
         }
         if t.stopped && job_req.manifest_digest == [0u8; 32] {
             if let Some(last_snap) = t.last_snapshot {
@@ -3292,13 +3293,46 @@ pub(crate) struct ResumeTarget {
     pub(crate) last_snapshot: Option<Digest>,
 }
 
-impl ResumeTarget {
-    /// Only a job that ran under a warden has a snapshot to come back from.
-    pub(crate) const fn resumable(&self) -> Result<(), &'static str> {
-        match self.prev.runtime {
-            JobRuntime::Rvisor => Ok(()),
-            JobRuntime::Bare => Err("a `bare` job has no snapshot: it cannot be resumed"),
+/// Why a job cannot be resumed.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum NotResumable {
+    /// Its runtime keeps no snapshot: the request is wrong.
+    NoSnapshot(&'static str),
+    /// Its runtime is reserved and nothing runs it yet, as on create.
+    UnsupportedRuntime(&'static str),
+}
+
+/// Only a job that ran under a warden has a snapshot to come back from.
+const fn runtime_resumable(runtime: JobRuntime) -> Result<(), NotResumable> {
+    match runtime {
+        JobRuntime::Rvisor => Ok(()),
+        JobRuntime::Bare => Err(NotResumable::NoSnapshot(
+            "a `bare` job has no snapshot: it cannot be resumed",
+        )),
+        JobRuntime::Vivid => Err(NotResumable::UnsupportedRuntime(
+            "runtime `vivid` is reserved and not yet implemented",
+        )),
+    }
+}
+
+fn not_resumable_response(refusal: NotResumable, wants_json: bool) -> HttpResponse {
+    match refusal {
+        NotResumable::NoSnapshot(msg) => {
+            HttpResponse::error(wants_json, 400, "Bad Request", "invalid_request", msg)
         }
+        NotResumable::UnsupportedRuntime(msg) => HttpResponse::error(
+            wants_json,
+            501,
+            "Not Implemented",
+            "unsupported_runtime",
+            msg,
+        ),
+    }
+}
+
+impl ResumeTarget {
+    pub(crate) const fn resumable(&self) -> Result<(), NotResumable> {
+        runtime_resumable(self.prev.runtime)
     }
 
     /// A resume keeps the job's owner, kind, tier and limits, and asks the scheduler for the
@@ -3899,6 +3933,9 @@ fn parse_job_runtime(s: &str) -> Result<JobRuntime, CreateParseError> {
         "rustvm" => Err(CreateParseError::UnsupportedRuntime(
             "runtime `rustvm` is reserved and not yet implemented".to_owned(),
         )),
+        "vivid" => Err(CreateParseError::UnsupportedRuntime(
+            "runtime `vivid` is reserved and not yet implemented".to_owned(),
+        )),
         other => Err(CreateParseError::InvalidRequest(format!(
             "invalid runtime `{other}`: expected `rvisor` or `bare`"
         ))),
@@ -3943,6 +3980,7 @@ pub(crate) const fn job_runtime_str(runtime: JobRuntime) -> &'static str {
     match runtime {
         JobRuntime::Rvisor => "rvisor",
         JobRuntime::Bare => "bare",
+        JobRuntime::Vivid => "vivid",
     }
 }
 
@@ -4034,6 +4072,25 @@ fn splitmix64(mut x: u64) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resume_of_a_reserved_runtime_is_not_implemented_and_of_bare_is_a_bad_request() {
+        assert_eq!(runtime_resumable(JobRuntime::Rvisor), Ok(()));
+
+        let bare = runtime_resumable(JobRuntime::Bare).unwrap_err();
+        assert!(matches!(bare, NotResumable::NoSnapshot(_)));
+        let resp = not_resumable_response(bare, true);
+        assert_eq!(resp.status, 400);
+        assert!(String::from_utf8_lossy(&resp.body).contains(r#""error":"invalid_request""#));
+
+        let vivid = runtime_resumable(JobRuntime::Vivid).unwrap_err();
+        assert!(matches!(vivid, NotResumable::UnsupportedRuntime(_)));
+        let resp = not_resumable_response(vivid, true);
+        assert_eq!(resp.status, 501);
+        let body = String::from_utf8_lossy(&resp.body);
+        assert!(body.contains(r#""error":"unsupported_runtime""#), "{body}");
+        assert!(body.contains("`vivid` is reserved"), "{body}");
+    }
 
     #[test]
     fn map_log_create_error_classifies_storage_failures_as_5xx_not_4xx() {
