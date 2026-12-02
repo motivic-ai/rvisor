@@ -1422,11 +1422,13 @@ def run_m3_tier(
             request_id = rvisor.generate_request_id()
             try:
                 sb = rvisor.Sandbox(image=image, request_id=request_id, wait_ready=ready)
-            except Exception:
+            except Exception as create_error:
                 try:
                     started.append(rvisor.Sandbox(image=image, request_id=request_id, wait_ready=False))
-                except Exception as exc:
-                    raise AssertionError(f"could not recover create {request_id}: {exc}") from exc
+                except Exception as recovery_error:
+                    raise AssertionError(
+                        f"create {request_id} failed: {create_error}; recovery failed: {recovery_error}"
+                    ) from recovery_error
                 raise
             started.append(sb)
             return sb
@@ -1441,8 +1443,19 @@ def run_m3_tier(
                 raise AssertionError(f"expected {sb.id} to have exited, got {final}")
             return final
 
+        def lifecycle(info: rvisor.SandboxInfo) -> dict[str, object]:
+            return {
+                "state": info.state,
+                "exit.reason": info.exit.reason.value if info.exit else None,
+                "exit.exit_code": info.exit.exit_code if info.exit else None,
+                "attempt": info.attempt,
+                "epoch": info.epoch,
+                "last_snapshot": info.last_snapshot,
+            }
+
         def refused(sb: rvisor.Sandbox, snapshotted: bool) -> list[str]:
             final = terminate(sb)
+            before = lifecycle(final)
             if (final.last_snapshot is not None) != snapshotted:
                 raise AssertionError(f"last_snapshot of a job snapshotted={snapshotted}: {final}")
             ways = [
@@ -1476,13 +1489,17 @@ def run_m3_tier(
                         f"a terminated job (snapshotted={snapshotted}) was resumed {how}: "
                         f"{sb.id} is {started[-1].state}"
                     )
-                after = sb.status()
-                if after != final:
-                    raise AssertionError(f"refused resume {how} changed {sb.id}: {final} -> {after}")
+                after = lifecycle(sb.status())
+                for field, value in before.items():
+                    if after[field] != value:
+                        raise AssertionError(
+                            f"refused resume {how} changed {sb.id} {field}: {value!r} -> {after[field]!r}"
+                        )
             if len(refusals) != (3 if snapshotted else 2):
                 raise AssertionError(f"incomplete resume coverage for {sb.id}: {refusals}")
             return refusals
 
+        case_error = None
         try:
             plain = create(guest, wait_ready)
             refusals = refused(plain, snapshotted=False)
@@ -1505,6 +1522,9 @@ def run_m3_tier(
                 f"({', '.join(sorted(set(refusals)))}); "
                 f"the snapshot of {kept.id} starts {clone.id}"
             )
+        except Exception as exc:
+            case_error = exc
+            raise
         finally:
             errors = []
             for handle in started:
@@ -1513,7 +1533,10 @@ def run_m3_tier(
                 except Exception as exc:
                     errors.append(str(exc))
             if errors:
-                raise AssertionError("cleanup failed: " + "; ".join(errors))
+                message = "cleanup failed: " + "; ".join(errors)
+                if case_error is not None:
+                    message = f"{type(case_error).__name__}: {case_error}; {message}"
+                raise AssertionError(message)
 
     def case_delete_snapshot_lifecycle() -> str:
         with rvisor.Sandbox(image=guest, wait_ready=wait_ready) as sb:
