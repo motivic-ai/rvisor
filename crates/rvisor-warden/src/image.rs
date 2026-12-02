@@ -46,6 +46,8 @@ pub struct SpecOptions {
     pub cwd: Option<String>,
     /// Export the root as a new image when the guest exits with status 0.
     pub export_root: bool,
+    /// Hold `Ready` until the guest first writes `/run/rvisor/ready`.
+    pub ready_from_guest: bool,
 }
 
 /// Load and hash-verify `spec_blob` from `store`, resolve `spec.image` (supporting both
@@ -60,6 +62,7 @@ pub fn resolve_cold_boot_from_store(
         cwd,
         user,
         export_root,
+        ready_from_guest,
         net_policy,
         volume_mounts,
     } = spec.options;
@@ -114,7 +117,14 @@ pub fn resolve_cold_boot_from_store(
             resolved
         }
     };
-    Ok((boot, SpecOptions { cwd, export_root }))
+    Ok((
+        boot,
+        SpecOptions {
+            cwd,
+            export_root,
+            ready_from_guest,
+        },
+    ))
 }
 
 /// Resolve the entry program of `RVIM` image `image_id` (`argv`, or the image `entrypoint` +
@@ -427,6 +437,7 @@ mod tests {
             options: ColdBootOptions {
                 cwd: Some("/work".into()),
                 user: Some("1000".into()),
+                ready_from_guest: true,
                 net_policy: Some(vec![1]),
                 volume_mounts: vec![VolumeMountSpec {
                     volume_id: 7,
@@ -512,7 +523,7 @@ mod tests {
         assert_eq!(resolved_bare.argv, vec![b"app".to_vec(), b"arg1".to_vec()]);
         assert_eq!(resolved_bare.execfn, b"/usr/bin/app".to_vec());
 
-        // 2b. `cwd` and `export_root` are applied: a relative argv[0] resolves against `cwd`.
+        // 2b. `cwd`, `export_root` and `ready_from_guest` are applied: a relative argv[0] resolves against `cwd`.
         let spec_cwd = |cwd: Option<&str>| ColdBootSpec {
             image: ingested.image_id,
             argv: vec!["./app".into()],
@@ -521,6 +532,7 @@ mod tests {
             options: ColdBootOptions {
                 cwd: cwd.map(str::to_owned),
                 export_root: true,
+                ready_from_guest: true,
                 ..Default::default()
             },
         };
@@ -534,6 +546,7 @@ mod tests {
             SpecOptions {
                 cwd: Some("/usr/bin".into()),
                 export_root: true,
+                ready_from_guest: true,
             }
         );
         let (spec_no_cwd_id, _) = store.put_cold_boot_spec(&spec_cwd(None)).unwrap();

@@ -29,7 +29,8 @@ pub const MAX_SPEC_VOLUME_MOUNTS: usize = 16;
 
 const SPEC_FLAG_TTY: u32 = 1;
 const SPEC_FLAG_EXPORT_ROOT: u32 = 1 << 1;
-const SPEC_FLAGS_MASK: u32 = SPEC_FLAG_TTY | SPEC_FLAG_EXPORT_ROOT;
+const SPEC_FLAG_READY_FROM_GUEST: u32 = 1 << 2;
+const SPEC_FLAGS_MASK: u32 = SPEC_FLAG_TTY | SPEC_FLAG_EXPORT_ROOT | SPEC_FLAG_READY_FROM_GUEST;
 
 const MOUNT_FLAG_READ_ONLY: u32 = 1;
 
@@ -243,6 +244,8 @@ pub struct ColdBootOptions {
     pub user: Option<String>,
     /// Export the guest's root filesystem as a new image when the guest exits.
     pub export_root: bool,
+    /// Hold `Ready` until the guest first writes `/run/rvisor/ready`.
+    pub ready_from_guest: bool,
     /// Network policy bytes, opaque to this crate (owned and versioned by the network swath).
     pub net_policy: Option<Vec<u8>>,
     /// Shared volumes to mount, in mount order.
@@ -273,6 +276,7 @@ impl ColdBootOptions {
             cwd,
             user,
             export_root,
+            ready_from_guest,
             net_policy,
             volume_mounts,
         } = self;
@@ -280,6 +284,7 @@ impl ColdBootOptions {
             (cwd.is_some(), "cwd"),
             (user.is_some(), "user"),
             (*export_root, "export_root"),
+            (*ready_from_guest, "ready_from_guest"),
             (net_policy.is_some(), "net_policy"),
             (!volume_mounts.is_empty(), "volume_mounts"),
         ]
@@ -297,7 +302,7 @@ impl ColdBootOptions {
 ///
 /// Payload (little-endian): `version: u16` ([`COLD_BOOT_SPEC_VERSION`]), `image_ref_index: u32`,
 /// `argv` and `env` as `count: u32` then `len: u32` + UTF-8 bytes per string, `flags: u32`
-/// (bit 0: `tty`, bit 1: `export_root`), `section_count: u16`, and strictly ascending
+/// (bit 0: `tty`, bit 1: `export_root`, bit 2: `ready_from_guest`), `section_count: u16`, and strictly ascending
 /// `(tag: u16, len: u32, body)` sections, one per option that is set (`1`: `cwd`, `2`: `user`,
 /// `3`: `net_policy`, `4`: `volume_mounts`, whose body is `count: u16` followed per mount by
 /// `volume_id: u64`, `flags: u32` with bit 0 `read_only`, `path_len: u16`, and UTF-8 path
@@ -323,6 +328,9 @@ impl ColdBootSpec {
         let mut flags = if self.tty { SPEC_FLAG_TTY } else { 0 };
         if options.export_root {
             flags |= SPEC_FLAG_EXPORT_ROOT;
+        }
+        if options.ready_from_guest {
+            flags |= SPEC_FLAG_READY_FROM_GUEST;
         }
         let section_count = u16::from(options.cwd.is_some())
             + u16::from(options.user.is_some())
@@ -407,7 +415,12 @@ impl ColdBootSpec {
                 "cold_boot_spec has unknown flags {flags:#x}"
             )));
         }
-        let options = decode_options(payload, &mut cursor, flags & SPEC_FLAG_EXPORT_ROOT != 0)?;
+        let options = decode_options(
+            payload,
+            &mut cursor,
+            flags & SPEC_FLAG_EXPORT_ROOT != 0,
+            flags & SPEC_FLAG_READY_FROM_GUEST != 0,
+        )?;
         if cursor != payload.len() {
             return Err(BlobError::InvalidFormat(format!(
                 "cold_boot_spec has {} trailing bytes",
@@ -555,11 +568,13 @@ fn decode_options(
     payload: &[u8],
     cursor: &mut usize,
     export_root: bool,
+    ready_from_guest: bool,
 ) -> Result<ColdBootOptions, BlobError> {
     let section_count = read_u16(payload, cursor)?;
 
     let mut options = ColdBootOptions {
         export_root,
+        ready_from_guest,
         ..ColdBootOptions::default()
     };
     let mut prev_tag: Option<u16> = None;

@@ -1409,4 +1409,183 @@ fn root_export_control_socket_follows_the_spec() {
         }
         other => panic!("expected Error, got {other:?}"),
     }
+
+    // Explicit `--export-root <file>` with `export_root: false` writes no file and gives the
+    // guest a fresh `tmpfs` at `/tmp` (hiding the base image's `/tmp/base.txt`).
+    let explicit_file = tmp.0.join("explicit.id");
+    fs::write(&explicit_file, "stale\n").expect("seed stale explicit file");
+    let explicit_sock = tmp.0.join("explicit.sock");
+    let explicit_journal = tmp.0.join("explicit.journal");
+    let check_tmp_spec = store
+        .put_cold_boot_spec(&ColdBootSpec {
+            image: base_id,
+            argv: vec![
+                "/bin/probe".into(),
+                "verify".into(),
+                "/tmp/base.txt".into(),
+                "from the base\n".into(),
+            ],
+            env: vec![],
+            tty: false,
+            options: ColdBootOptions::default(),
+        })
+        .expect("put check-tmp spec")
+        .0;
+    let guard = ChildGuard::spawn(
+        Command::new(env!("CARGO_BIN_EXE_rvisor-warden"))
+            .arg("--control-socket")
+            .arg(&explicit_sock)
+            .arg("--exit-journal")
+            .arg(&explicit_journal)
+            .arg("--blob-dir")
+            .arg(&blob_dir)
+            .arg("--export-root")
+            .arg(&explicit_file),
+    );
+    let mut conn = connect_with_retry(&explicit_sock, Duration::from_secs(10));
+    assert!(
+        !explicit_file.exists(),
+        "stale explicit export file should be removed at startup"
+    );
+    start_cold_boot(&mut conn, check_tmp_spec);
+    assert!(matches!(
+        read_warden_frame(&mut conn),
+        WardenControlMessage::Ready
+    ));
+    match read_warden_frame(&mut conn) {
+        WardenControlMessage::Exited(rec) => assert_eq!(
+            rec.exit_code, 2,
+            "base /tmp/base.txt must be hidden by fresh tmpfs when export_root is false"
+        ),
+        other => panic!("expected Exited, got {other:?}"),
+    }
+    assert!(!explicit_file.exists());
+    drop(conn);
+    assert!(guard.wait_output(GUEST_TIMEOUT).status.success());
+
+    // Explicit `--export-root <file>` with `export_root: false` and exit 0 also writes no file.
+    let explicit_sock2 = tmp.0.join("explicit2.sock");
+    let explicit_journal2 = tmp.0.join("explicit2.journal");
+    let guard = ChildGuard::spawn(
+        Command::new(env!("CARGO_BIN_EXE_rvisor-warden"))
+            .arg("--control-socket")
+            .arg(&explicit_sock2)
+            .arg("--exit-journal")
+            .arg(&explicit_journal2)
+            .arg("--blob-dir")
+            .arg(&blob_dir)
+            .arg("--export-root")
+            .arg(&explicit_file),
+    );
+    let mut conn = connect_with_retry(&explicit_sock2, Duration::from_secs(10));
+    start_cold_boot(&mut conn, spec(false));
+    assert!(matches!(
+        read_warden_frame(&mut conn),
+        WardenControlMessage::Ready
+    ));
+    match read_warden_frame(&mut conn) {
+        WardenControlMessage::Exited(rec) => assert_eq!(rec.exit_code, 0),
+        other => panic!("expected Exited, got {other:?}"),
+    }
+    assert!(!explicit_file.exists());
+    drop(conn);
+    assert!(guard.wait_output(GUEST_TIMEOUT).status.success());
+
+    // Explicit `--export-root` whose parent directory does not exist fails at startup without
+    // creating the missing directory (matching direct `--image` mode).
+    let missing_parent = tmp.0.join("missing-export-parent");
+    let bad_export = missing_parent.join("out.id");
+    let bad_out = ChildGuard::spawn(
+        Command::new(env!("CARGO_BIN_EXE_rvisor-warden"))
+            .arg("--control-socket")
+            .arg(tmp.0.join("bad-parent.sock"))
+            .arg("--exit-journal")
+            .arg(tmp.0.join("bad-parent.journal"))
+            .arg("--blob-dir")
+            .arg(&blob_dir)
+            .arg("--export-root")
+            .arg(&bad_export),
+    )
+    .wait_output(GUEST_TIMEOUT);
+    assert!(
+        !bad_out.status.success(),
+        "explicit --export-root with missing parent must fail"
+    );
+    assert!(
+        String::from_utf8_lossy(&bad_out.stderr).contains("does not exist"),
+        "stderr={}",
+        String::from_utf8_lossy(&bad_out.stderr)
+    );
+    assert!(!missing_parent.exists());
+}
+
+#[test]
+fn control_socket_applies_spec_cwd_and_refuses_missing_cwd() {
+    let tmp = TempDir::new("control-cwd");
+    let (store, base_id, blob_dir) = build_base_image(&tmp);
+
+    let bad_cwd_spec = store
+        .put_cold_boot_spec(&ColdBootSpec {
+            image: base_id,
+            argv: vec![
+                "/bin/probe".into(),
+                "check-cwd".into(),
+                "/no-such-dir".into(),
+            ],
+            env: vec![],
+            tty: false,
+            options: ColdBootOptions {
+                cwd: Some("/no-such-dir".into()),
+                ..Default::default()
+            },
+        })
+        .expect("put bad cwd spec")
+        .0;
+    let good_cwd_spec = store
+        .put_cold_boot_spec(&ColdBootSpec {
+            image: base_id,
+            argv: vec!["./relprobe".into(), "check-cwd".into(), "/work".into()],
+            env: vec![],
+            tty: false,
+            options: ColdBootOptions {
+                cwd: Some("/work".into()),
+                ..Default::default()
+            },
+        })
+        .expect("put good cwd spec")
+        .0;
+
+    let job_dir_path = tmp.0.join("job");
+    let layout = WardenJobDir::new(&job_dir_path);
+    let guard = ChildGuard::spawn(
+        Command::new(env!("CARGO_BIN_EXE_rvisor-warden"))
+            .arg("--job-dir")
+            .arg(&job_dir_path)
+            .arg("--blob-dir")
+            .arg(&blob_dir),
+    );
+    let mut conn = connect_with_retry(&layout.control_socket_path(), Duration::from_secs(10));
+
+    // A spec whose `cwd` does not exist is refused at start and leaves the warden Idle.
+    start_cold_boot(&mut conn, bad_cwd_spec);
+    match read_warden_frame(&mut conn) {
+        WardenControlMessage::Error { .. } => {}
+        other => panic!("expected Error for missing cwd, got {other:?}"),
+    }
+
+    // Reusing the same Idle warden with a valid `cwd` runs the guest with `getcwd == "/work"`.
+    start_cold_boot(&mut conn, good_cwd_spec);
+    assert!(matches!(
+        read_warden_frame(&mut conn),
+        WardenControlMessage::Ready
+    ));
+    match read_warden_frame(&mut conn) {
+        WardenControlMessage::Exited(rec) => {
+            assert_eq!(rec.reason, ExitReason::Exited);
+            assert_eq!(rec.exit_code, 0, "guest check-cwd /work failed");
+        }
+        other => panic!("expected Exited, got {other:?}"),
+    }
+    drop(conn);
+    assert!(guard.wait_output(GUEST_TIMEOUT).status.success());
 }

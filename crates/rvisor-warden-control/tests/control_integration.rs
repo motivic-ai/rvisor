@@ -1195,3 +1195,80 @@ fn stale_unix_socket_is_unlinked_on_bind_while_regular_file_is_refused() {
     assert!(WardenControlServer::bind(&regular_path).is_err());
     assert_eq!(fs::read(&regular_path).unwrap(), b"keep-me");
 }
+
+#[test]
+fn exit_from_starting_sends_exited_without_ready() {
+    // 1. Spontaneous exit while Starting (holding Ready): QueryStatus reports Idle,
+    //    notify_exited broadcasts Exited(corr=0) with no Ready, and notify_ready then fails.
+    {
+        let tmp = TempDir::new("rvisor-wc-exit-starting");
+        let sock_path = tmp.0.join("warden.sock");
+        let server = WardenControlServer::bind(&sock_path).unwrap();
+
+        let mut conn = connect_client(&sock_path);
+        write_frame(
+            &mut conn,
+            10,
+            &WardenControlMessage::StartColdBoot(sample_start(30_000)),
+        )
+        .unwrap();
+        let _ = server
+            .recv_command_timeout(Duration::from_secs(2))
+            .unwrap()
+            .unwrap();
+
+        write_frame(&mut conn, 11, &WardenControlMessage::QueryStatus).unwrap();
+        assert_eq!(
+            recv_msg(&mut conn),
+            (11, WardenControlMessage::Status(WardenStatus::Idle))
+        );
+
+        let rec = sample_exit(0, ExitReason::Exited);
+        server.notify_exited(rec).unwrap();
+        assert_eq!(server.status(), WardenStatus::Exited);
+        assert_eq!(recv_msg(&mut conn), (0, WardenControlMessage::Exited(rec)));
+        assert!(matches!(
+            server.notify_ready(),
+            Err(ControlError::InvalidState {
+                actual: WardenStatus::Exited,
+                ..
+            })
+        ));
+    }
+
+    // 2. Terminate while Starting: forwards Terminate and answers with Exited(terminate_corr).
+    {
+        let tmp = TempDir::new("rvisor-wc-term-starting");
+        let sock_path = tmp.0.join("warden.sock");
+        let server = WardenControlServer::bind(&sock_path).unwrap();
+
+        let mut conn = connect_client(&sock_path);
+        write_frame(
+            &mut conn,
+            20,
+            &WardenControlMessage::StartColdBoot(sample_start(30_000)),
+        )
+        .unwrap();
+        let _ = server
+            .recv_command_timeout(Duration::from_secs(2))
+            .unwrap()
+            .unwrap();
+
+        write_frame(
+            &mut conn,
+            21,
+            &WardenControlMessage::Terminate(WardenTerminate { grace_ms: 1_000 }),
+        )
+        .unwrap();
+        assert_eq!(
+            server.recv_command_timeout(Duration::from_secs(2)).unwrap(),
+            Some(ControlCommand::Terminate(WardenTerminate {
+                grace_ms: 1_000
+            }))
+        );
+
+        let rec = sample_exit(15, ExitReason::Signaled);
+        server.notify_exited(rec).unwrap();
+        assert_eq!(recv_msg(&mut conn), (21, WardenControlMessage::Exited(rec)));
+    }
+}
