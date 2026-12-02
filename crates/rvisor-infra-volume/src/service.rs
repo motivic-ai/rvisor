@@ -32,7 +32,7 @@ use crate::proto::{
 };
 use crate::tree::{CowVolumeTree, TreeInode, VolumeTreeSnapshot, shard_for_inode};
 
-const LOG_CMD_VERSION: u16 = 4;
+const LOG_CMD_VERSION: u16 = 5;
 const DEFAULT_FLUSH_THRESHOLD_OPS: u32 = 64;
 
 /// Tunable policy parameters for [`VolumeService`].
@@ -46,7 +46,8 @@ pub struct VolumeServiceConfig {
     pub max_dir_batch_ops: usize,
     /// Maximum cached applied-sequence replies retained per active session.
     pub max_session_dedup_entries: usize,
-    /// Maximum inode ids one [`VolumeRequest::AcquireDirLease`] may reserve.
+    /// Maximum inode ids one [`VolumeRequest::AcquireDirLease`] may reserve. Checked when the
+    /// request is admitted, never when a committed grant is applied.
     pub max_dir_lease_inodes: u32,
 }
 
@@ -3589,6 +3590,16 @@ fn validate_mutating_request(
     job_id: JobId,
     req: &VolumeRequest,
 ) -> Result<(), VolumeError> {
+    if let VolumeRequest::AcquireDirLease {
+        reserved_ino_count, ..
+    } = req
+        && *reserved_ino_count > config.max_dir_lease_inodes
+    {
+        return Err(VolumeError::InvalidArgument(format!(
+            "reserved_ino_count {reserved_ino_count} exceeds {}",
+            config.max_dir_lease_inodes
+        )));
+    }
     // Dry-run against a clone of the single volume state (fast, guarantees 100% identical checks).
     let mut vol_clone = state
         .volumes
@@ -5012,12 +5023,6 @@ fn apply_volume_mutation(
                 return Err(VolumeError::InvalidArgument(
                     "reserved_ino_count must be > 0".into(),
                 ));
-            }
-            if *reserved_ino_count > config.max_dir_lease_inodes {
-                return Err(VolumeError::InvalidArgument(format!(
-                    "reserved_ino_count {reserved_ino_count} exceeds {}",
-                    config.max_dir_lease_inodes
-                )));
             }
 
             // If caller already holds a dir lease on `dir_inode`, return it idempotently.
@@ -6862,6 +6867,67 @@ mod tests {
             svc.state.lock().unwrap().volumes[&1].next_inode,
             next + u64::from(cap)
         );
+    }
+
+    #[test]
+    fn a_committed_grant_replays_the_same_under_a_smaller_cap() {
+        let log = Arc::new(ToggleLeaderLog::new());
+        let store = Arc::new(MemoryStore::new());
+        let open = |max_dir_lease_inodes| {
+            VolumeService::open(
+                store.clone(),
+                log.clone(),
+                Arc::new(ManualClock::new(1)),
+                None,
+                VolumeServiceConfig {
+                    max_dir_lease_inodes,
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+        };
+        let svc = open(70_000);
+        svc.create_volume(1, VolumeConfig::default()).unwrap();
+        let (session_id, _, _) = svc
+            .open_session(1, 0, JobId::new(1, 1), PlacementEpoch(1), vec![])
+            .unwrap();
+        let call = |seq, request| {
+            svc.execute(VolumeRequestEnvelope {
+                session_id,
+                seq,
+                request,
+            })
+            .unwrap()
+        };
+        call(
+            1,
+            VolumeRequest::AcquireDirLease {
+                dir_inode: ROOT_INODE,
+                reserved_ino_count: 70_000,
+            },
+        );
+        let VolumeResponse::Attr { attr } = call(
+            2,
+            VolumeRequest::Create {
+                parent: ROOT_INODE,
+                name: "file".into(),
+                mode: 0o644,
+                uid: 0,
+                gid: 0,
+                exclusive: true,
+            },
+        ) else {
+            panic!("expected attr")
+        };
+        assert_eq!(attr.inode, ROOT_INODE + 1 + 70_000);
+        let next = svc.state.lock().unwrap().volumes[&1].next_inode;
+        drop(svc);
+
+        let reopened = open(1);
+        let state = reopened.state.lock().unwrap();
+        let vol = &state.volumes[&1];
+        assert_eq!(vol.next_inode, next);
+        assert_eq!(vol.inodes[&ROOT_INODE].entries["file"], attr.inode);
     }
 
     #[test]
