@@ -442,8 +442,10 @@ where
                 .into(),
         );
     }
-    if export_blob_dir.is_some() && export_root.is_none() {
-        return Err("`--export-blob-dir <dir>` requires `--export-root <file>`".into());
+    if export_blob_dir.is_some() && export_root.is_none() && job_dir.is_none() {
+        return Err(
+            "`--export-blob-dir <dir>` requires `--export-root <file>` or `--job-dir <dir>`".into(),
+        );
     }
     if export_root.is_some() && !volumes.is_empty() {
         return Err("`--export-root` cannot be combined with `--volume`".into());
@@ -559,9 +561,6 @@ where
         if rootfs.is_some() && snapshot_roundtrip_dir.is_some() {
             return Err("`--rootfs` cannot be combined with `--snapshot-roundtrip`".into());
         }
-        if tty.is_some() && snapshot_roundtrip_dir.is_some() {
-            return Err("`--tty` cannot be combined with `--snapshot-roundtrip`".into());
-        }
         if gpus.is_some() && snapshot_roundtrip_dir.is_some() {
             return Err("snapshots of sandboxes with GPUs are not supported yet".into());
         }
@@ -634,6 +633,9 @@ where
         }
         if exit_journal.is_none() {
             exit_journal = Some(layout.exit_journal_path());
+        }
+        if export_root.is_none() {
+            export_root = Some(layout.root_export_path());
         }
     }
 
@@ -1121,7 +1123,10 @@ mod tests {
         assert!(run(&["--tty-size", "50x132"]).is_err());
         assert!(run(&["--tty", "--tty-size", "50"]).is_err());
         assert!(run(&["--tty", "--tty-size", "0x80"]).is_err());
-        assert!(run(&["--tty", "--snapshot-roundtrip", "/tmp/b"]).is_err());
+        assert_eq!(
+            run(&["--tty", "--snapshot-roundtrip", "/tmp/b"]),
+            size(24, 80)
+        );
         let control = [
             "--tty",
             "--control-socket",
@@ -1475,7 +1480,9 @@ mod tests {
                 data_namespace: None,
                 guest_cgroup: None,
                 gpus: None,
-                export_root: None,
+                export_root: Some(PathBuf::from(
+                    "/run/rvisor/jobs/0001-000000000000002a/root-export.id"
+                )),
                 export_blob_dir: None,
                 volumes: vec![],
             })
@@ -1493,6 +1500,12 @@ mod tests {
         };
         assert_eq!(args.control_socket, PathBuf::from("/custom/ctrl.sock"));
         assert_eq!(args.exit_journal, PathBuf::from("/custom/exit.journal"));
+        assert_eq!(
+            args.export_root,
+            Some(PathBuf::from(
+                "/run/rvisor/jobs/0001-000000000000002a/root-export.id"
+            ))
+        );
 
         // --job-dir without --blob-dir fails; combining with --run or --image fails.
         assert!(parse_args(["--job-dir", "/tmp/job"]).is_err());
@@ -1915,7 +1928,12 @@ mod tests {
                 "--export-blob-dir",
                 "/e",
             ],
-            vec!["--job-dir=/j", "--blob-dir=/b", "--export-blob-dir=/e"],
+            vec![
+                "--control-socket=/s",
+                "--blob-dir=/b",
+                "--exit-journal=/j",
+                "--export-blob-dir=/e",
+            ],
             vec![
                 "--image",
                 &hex,

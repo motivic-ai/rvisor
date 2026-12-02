@@ -5001,6 +5001,20 @@ fn parse_local_opts(
             "--addr-file" => {
                 opts.addr_file = Some(PathBuf::from(next_value(args, &mut i, "--addr-file")?));
             }
+            "--pid-file" => {
+                let raw = next_value(args, &mut i, "--pid-file")?;
+                if raw.is_empty() {
+                    return Err(CliExit::usage("--pid-file requires a non-empty path"));
+                }
+                opts.pid_file = Some(PathBuf::from(raw));
+            }
+            arg if arg.starts_with("--pid-file=") => {
+                let raw = &arg["--pid-file=".len()..];
+                if raw.is_empty() {
+                    return Err(CliExit::usage("--pid-file requires a non-empty path"));
+                }
+                opts.pid_file = Some(PathBuf::from(raw));
+            }
             "--state-dir" => {
                 opts.state_dir = Some(PathBuf::from(next_value(args, &mut i, "--state-dir")?));
             }
@@ -5585,6 +5599,7 @@ fn print_subcommand_help(cmd: &str) {
              \x20 --port <0|PORT>              API listen port (default: 0 ephemeral)\n\
              \x20 --env-file <PATH>            Write RVISOR_API_URL=... (and RVISOR_RPC_URL / RVISOR_DATA_URL / RVISOR_DATA_WORKER_SOCKET) atomically to PATH\n\
              \x20 --addr-file <PATH>           Write <host:port> atomically to PATH\n\
+             \x20 --pid-file <PATH>            Write started child processes as JSON lines ({{\"name\", \"pid\"}}) atomically to PATH\n\
              \x20 --state-dir <DIR>            Persistent state directory (default: fresh temp dir)\n\
              \x20 --bin-dir <DIR>              Directory containing real rvisor binaries\n\
              \x20 --fixtures-dir <DIR>         Musl guest fixtures seeded for --worker real (default: target/fixtures/<arch>-linux-musl)\n\
@@ -5640,6 +5655,35 @@ mod tests {
             &["--workers", "abc"][..],
             &["--workers", "99"][..],
             &["--workers=17"][..],
+        ] {
+            let err = parse_local_opts(&mut global, &s(bad), "local up")
+                .expect_err("expected usage error");
+            assert_eq!(err.code, EXIT_USAGE, "bad args: {bad:?}");
+        }
+    }
+
+    #[test]
+    fn parse_local_pid_file_flag() {
+        let mut global = GlobalOpts::default();
+        let default_opts = parse_local_opts(&mut global, &s(&[]), "local up")
+            .unwrap()
+            .unwrap();
+        assert_eq!(default_opts.pid_file, None);
+
+        let opts = parse_local_opts(&mut global, &s(&["--pid-file", "stack.pids"]), "local up")
+            .unwrap()
+            .unwrap();
+        assert_eq!(opts.pid_file, Some(PathBuf::from("stack.pids")));
+
+        let opts_eq = parse_local_opts(&mut global, &s(&["--pid-file=other.pids"]), "local up")
+            .unwrap()
+            .unwrap();
+        assert_eq!(opts_eq.pid_file, Some(PathBuf::from("other.pids")));
+
+        for bad in [
+            &["--pid-file"][..],
+            &["--pid-file", ""][..],
+            &["--pid-file="][..],
         ] {
             let err = parse_local_opts(&mut global, &s(bad), "local up")
                 .expect_err("expected usage error");

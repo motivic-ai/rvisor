@@ -890,6 +890,7 @@ fn control_socket_cold_boot_tty_and_console_resize() {
             argv: vec!["/bin/busybox".into(), "sh".into()],
             env: vec![],
             tty: true,
+            options: Default::default(),
         })
         .unwrap();
 

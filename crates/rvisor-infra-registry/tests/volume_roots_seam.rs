@@ -247,6 +247,7 @@ fn volume_service_root_source_protects_extents_snapshots_and_unflushed_tails_ove
     let (s1, _, _) = svc1
         .open_session(
             1,
+            42,
             JobId {
                 shard: 1,
                 sequence: 1,
@@ -334,6 +335,7 @@ fn volume_service_root_source_protects_extents_snapshots_and_unflushed_tails_ove
     let (s2, _, _) = svc2
         .open_session(
             2,
+            42,
             JobId {
                 shard: 2,
                 sequence: 1,
@@ -519,6 +521,7 @@ fn volume_service_root_source_fail_closed_on_unreachable_cap_and_composite_failu
     let (s1, _, _) = svc1
         .open_session(
             1,
+            42,
             JobId {
                 shard: 1,
                 sequence: 1,
@@ -538,6 +541,7 @@ fn volume_service_root_source_fail_closed_on_unreachable_cap_and_composite_failu
     let (s2, _, _) = svc2
         .open_session(
             2,
+            42,
             JobId {
                 shard: 2,
                 sequence: 1,
@@ -737,6 +741,7 @@ fn registry_daemon_volume_addr_and_max_volume_roots_cli() {
     let (s1, _, _) = svc1
         .open_session(
             1,
+            42,
             JobId {
                 shard: 1,
                 sequence: 1,
@@ -756,6 +761,7 @@ fn registry_daemon_volume_addr_and_max_volume_roots_cli() {
     let (s2, _, _) = svc2
         .open_session(
             2,
+            42,
             JobId {
                 shard: 2,
                 sequence: 1,
@@ -1253,6 +1259,7 @@ fn multi_page_walk_and_concurrent_flush_mid_walk_atomic_b1() {
         let (sess, _, _) = svc
             .open_session(
                 vid,
+                42,
                 JobId {
                     shard: vid as u16,
                     sequence: 1,
@@ -1539,6 +1546,7 @@ fn connect_str_unix_single_slash_ipv6_and_aggregate_max_total() {
     let (s1, _, _) = svc1
         .open_session(
             1,
+            42,
             JobId {
                 shard: 1,
                 sequence: 1,
@@ -1587,6 +1595,7 @@ fn connect_str_unix_single_slash_ipv6_and_aggregate_max_total() {
     let (s2, _, _) = svc2
         .open_session(
             2,
+            42,
             JobId {
                 shard: 2,
                 sequence: 1,

@@ -42,7 +42,7 @@ use crate::tunnel::{TunnelTransport, UdpTunnelTransport};
 pub const SWITCH_UPGRADE_MAGIC: [u8; 4] = *b"RVSU";
 
 /// Wire protocol version for switch live-upgrade control messages.
-pub const SWITCH_UPGRADE_VERSION: u16 = 5;
+pub const SWITCH_UPGRADE_VERSION: u16 = 6;
 
 const MSG_PHASE1_PREPARE: u8 = 1;
 const MSG_PHASE2_COMMIT: u8 = 2;
@@ -197,7 +197,7 @@ fn verify_peer_cred(
 }
 
 // ============================================================================
-// Wire Codec (HMAC-SHA256 Authenticated `"RVSU"` v4)
+// Wire Codec (HMAC-SHA256 Authenticated `"RVSU"` v6)
 // ============================================================================
 
 struct WireReader<'a> {
@@ -612,6 +612,7 @@ fn write_location_entries(
         out.extend_from_slice(&entry.region_id.to_le_bytes());
         out.extend_from_slice(&entry.epoch.0.to_le_bytes());
         out.extend_from_slice(&entry.tenant_id.to_le_bytes());
+        out.extend_from_slice(&entry.environment_id.to_le_bytes());
         out.extend_from_slice(&entry.network_id.to_le_bytes());
         write_mesh_set(out, entry.mesh_ids);
         out.extend_from_slice(&remaining_ttl_ms.to_le_bytes());
@@ -636,6 +637,7 @@ fn read_location_entries(
         let region_id = r.read_u16()?;
         let epoch = PlacementEpoch(r.read_u64()?);
         let tenant_id: TenantId = r.read_u64()?;
+        let environment_id = r.read_u32()?;
         let network_id = r.read_u64()?;
         if (network_id & MESH_ID_BIT) != 0 {
             return Err(SwitchUpgradeError::InvalidWire(
@@ -652,6 +654,7 @@ fn read_location_entries(
                 region_id,
                 epoch,
                 tenant_id,
+                environment_id,
                 network_id,
                 mesh_ids,
             },
@@ -748,6 +751,7 @@ struct PreparedSandbox {
 
 struct CommitDeltaEntry {
     job_id: JobId,
+    environment_id: u32,
     mesh_ids: MeshSet,
     remaining_lease_ms: u64,
     sealed_state_token: Vec<u8>,
@@ -803,6 +807,7 @@ impl Switch {
 
             write_job_id(&mut body, sb.job_id);
             body.extend_from_slice(&sb.tenant_id.to_le_bytes());
+            body.extend_from_slice(&sb.environment_id.to_le_bytes());
             body.extend_from_slice(&sb.network_id.to_le_bytes());
             write_mesh_set(&mut body, sb.mesh_ids);
             body.extend_from_slice(&sb.epoch.0.to_le_bytes());
@@ -883,6 +888,7 @@ impl Switch {
         let mut shm_port_count = 0usize;
         for sb in &snap.sandboxes {
             write_job_id(&mut body, sb.job_id);
+            body.extend_from_slice(&sb.environment_id.to_le_bytes());
             write_mesh_set(&mut body, sb.mesh_ids);
             body.extend_from_slice(&sb.remaining_lease_ms.to_le_bytes());
             write_bytes(&mut body, &sb.sealed_state_token, MAX_STATE_TOKEN_LEN)?;
@@ -1220,7 +1226,7 @@ impl StandbySwitch {
                 imported_state: Some(ImportedSandboxState::SealedToken(delta.sealed_state_token)),
             };
             switch.register_sandbox(reg)?;
-            switch.set_mesh_memberships(delta.job_id, delta.mesh_ids)?;
+            switch.set_mesh_memberships(delta.job_id, delta.environment_id, delta.mesh_ids)?;
         }
 
         // Any remaining sandboxes in `prepared_by_id` were unregistered between Phase 1 and
@@ -1256,6 +1262,7 @@ fn decode_prepare_body(
     for _ in 0..count {
         let job_id = r.read_job_id()?;
         let tenant_id = r.read_u64()?;
+        let _environment_id = r.read_u32()?;
         let network_id = r.read_u64()?;
         if (network_id & MESH_ID_BIT) != 0 {
             return Err(SwitchUpgradeError::InvalidWire(
@@ -1363,6 +1370,7 @@ fn decode_commit_body(body: &[u8]) -> Result<DecodedCommit, SwitchUpgradeError> 
     let mut sandboxes = Vec::with_capacity(count);
     for _ in 0..count {
         let job_id = r.read_job_id()?;
+        let environment_id = r.read_u32()?;
         let mesh_ids = read_mesh_set(&mut r)?;
         let remaining_lease_ms = r.read_u64()?;
         let sealed_state_token = r.read_bytes(MAX_STATE_TOKEN_LEN)?;
@@ -1381,6 +1389,7 @@ fn decode_commit_body(body: &[u8]) -> Result<DecodedCommit, SwitchUpgradeError> 
         };
         sandboxes.push(CommitDeltaEntry {
             job_id,
+            environment_id,
             mesh_ids,
             remaining_lease_ms,
             sealed_state_token,
@@ -1510,6 +1519,22 @@ mod tests {
     }
 
     #[test]
+    fn open_envelope_rejects_version_5() {
+        let key = [0x44; 32];
+        let mut wire = Vec::with_capacity(ENVELOPE_HEADER_LEN + HMAC_TAG_LEN);
+        wire.extend_from_slice(&SWITCH_UPGRADE_MAGIC);
+        wire.extend_from_slice(&5u16.to_le_bytes());
+        wire.push(MSG_PHASE1_PREPARE);
+        wire.push(0);
+        let hmac_key = hmac::Key::new(hmac::HMAC_SHA256, &key);
+        let tag = hmac::sign(&hmac_key, &wire);
+        wire.extend_from_slice(tag.as_ref());
+
+        let err = open_envelope(&wire, MSG_PHASE1_PREPARE, &key).unwrap_err();
+        assert!(matches!(err, SwitchUpgradeError::UnsupportedVersion(5)));
+    }
+
+    #[test]
     fn decode_prepare_body_validates_tunnel_socket_flag() {
         let key = [0x44; 32];
         for (flag, expected) in [(0u8, false), (1u8, true)] {
@@ -1546,6 +1571,7 @@ mod tests {
             region_id: 2,
             epoch: PlacementEpoch(4),
             tenant_id: 42,
+            environment_id: 17,
             network_id: 55,
             mesh_ids: meshes,
         };

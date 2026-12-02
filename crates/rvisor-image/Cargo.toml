@@ -17,7 +17,9 @@ tar = { workspace = true }
 webpki-roots = { workspace = true }
 
 [dev-dependencies]
+rustix = { workspace = true, features = ["time"] }
 rvisor-worker-pager = { workspace = true }
+zstd = { workspace = true }
 
 [lints]
 workspace = true

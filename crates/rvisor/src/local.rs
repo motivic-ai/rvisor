@@ -185,6 +185,7 @@ pub struct LocalUpOptions {
     pub state_dir: Option<PathBuf>,
     pub env_file: Option<PathBuf>,
     pub addr_file: Option<PathBuf>,
+    pub pid_file: Option<PathBuf>,
     pub bin_dir: Option<PathBuf>,
     pub fixtures_dir: Option<PathBuf>,
     /// Seed the pinned Ubuntu 24.04 root filesystem into the worker blob dir for `rvisor shell`.
@@ -231,6 +232,7 @@ impl Default for LocalUpOptions {
             state_dir: None,
             env_file: None,
             addr_file: None,
+            pid_file: None,
             bin_dir: None,
             fixtures_dir: None,
             shell: false,
@@ -436,6 +438,10 @@ impl ChildGuard {
         &self.label
     }
 
+    pub fn pid(&self) -> Option<u32> {
+        self.child.as_ref().map(Child::id)
+    }
+
     pub fn try_wait(&mut self) -> io::Result<Option<std::process::ExitStatus>> {
         match self.child.as_mut() {
             Some(c) => c.try_wait(),
@@ -511,6 +517,27 @@ impl Drop for DockerCidGuard {
         }
         let _ = fs::remove_file(&self.cid_file);
     }
+}
+
+struct PidFileGuard(PathBuf);
+
+impl Drop for PidFileGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+/// Format tracked child processes as JSON lines: `{"name": "<role>", "pid": <n>}\n`.
+pub fn format_pid_file_lines<'a, I>(entries: I) -> String
+where
+    I: IntoIterator<Item = (&'a str, u32)>,
+{
+    let mut out = String::new();
+    for (name, pid) in entries {
+        let escaped = JsonValue::from(name).to_json_string();
+        out.push_str(&format!("{{\"name\": {escaped}, \"pid\": {pid}}}\n"));
+    }
+    out
 }
 
 /// Specification of a `docker run` invocation for macOS real-mode delegation.
@@ -627,6 +654,7 @@ pub struct LocalStack {
     // before closing the data Unix socket bridge / unlinking the data-worker socket and
     // removing temp dirs.
     children: Vec<ChildGuard>,
+    _pid_file_guard: Option<PidFileGuard>,
     _data_bridge: Option<DataUnixBridge>,
     _data_worker_socket_guard: Option<UnixSocketPathGuard>,
     _docker_cid: Option<DockerCidGuard>,
@@ -708,6 +736,7 @@ impl LocalStack {
                         strict_g1: opts.strict_g1,
                         state_dir,
                         children: real_parts.children,
+                        _pid_file_guard: None,
                         _data_bridge: real_parts.data_bridge,
                         _data_worker_socket_guard: real_parts.data_worker_socket_guard,
                         _docker_cid: real_parts.docker_cid,
@@ -746,6 +775,18 @@ impl LocalStack {
             .map(|p| fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()));
         stack.exposed_without_auth = (!opts.bind_host.is_loopback() && opts.api_key.is_none())
             .then(|| client_api_url(opts.bind_host, stack.api_addr));
+
+        // Write --pid-file before --addr-file/--env-file because harnesses poll --env-file for readiness.
+        if let Some(ref pid_file) = opts.pid_file {
+            let content = format_pid_file_lines(
+                stack
+                    .children
+                    .iter()
+                    .filter_map(|c| c.pid().map(|pid| (c.label(), pid))),
+            );
+            write_file_atomic(pid_file, &content)?;
+            stack._pid_file_guard = Some(PidFileGuard(pid_file.clone()));
+        }
 
         // Atomically write requested --addr-file and --env-file.
         if let Some(ref addr_file) = opts.addr_file {
@@ -1005,6 +1046,7 @@ impl LocalStack {
     /// Explicitly shut down simulator/children early (also called automatically on Drop).
     pub fn stop(&mut self) {
         self.children.clear();
+        self._pid_file_guard = None;
         self._data_bridge = None;
         self._data_worker_socket_guard = None;
         self._docker_cid = None;
@@ -1051,6 +1093,7 @@ impl LocalStack {
             strict_g1: opts.strict_g1,
             state_dir,
             children: Vec::new(),
+            _pid_file_guard: None,
             _data_bridge: None,
             _data_worker_socket_guard: None,
             _docker_cid: None,
@@ -1085,6 +1128,7 @@ impl LocalStack {
             strict_g1: opts.strict_g1,
             state_dir,
             children: parts.children,
+            _pid_file_guard: None,
             _data_bridge: parts.data_bridge,
             _data_worker_socket_guard: parts.data_worker_socket_guard,
             _docker_cid: parts.docker_cid,
@@ -1526,6 +1570,7 @@ fn seed_fixture_blobs(blob_dir: &Path, fixtures_dir: &Path) -> Result<LocalGuest
             argv: vec![name.clone()],
             env: Vec::new(),
             tty: false,
+            options: Default::default(),
         };
         let (spec_id, _) = store
             .put_cold_boot_spec(&spec)
@@ -1626,6 +1671,7 @@ pub fn seed_ubuntu_shell_blob(
         argv: vec!["/bin/bash".to_owned()],
         env: default_env,
         tty: true,
+        options: Default::default(),
     };
     let (spec_id, _) = store
         .put_cold_boot_spec(&spec)
@@ -3143,6 +3189,148 @@ mod tests {
         assert!(
             std::net::TcpStream::connect_timeout(&data_addr, Duration::from_millis(200)).is_err(),
             "expected fake data service at {data_addr} to stop after LocalStack drop"
+        );
+    }
+
+    #[test]
+    fn format_pid_file_lines_renders_jsonl() {
+        let rendered = format_pid_file_lines([
+            ("rvisor-infra-scheduler", 101),
+            ("rvisor-infra-api", 202),
+            ("rvisor-worker-0", 303),
+            ("rvisor-bench null-worker-1", 404),
+        ]);
+        let lines: Vec<&str> = rendered.lines().collect();
+        assert_eq!(
+            lines,
+            vec![
+                r#"{"name": "rvisor-infra-scheduler", "pid": 101}"#,
+                r#"{"name": "rvisor-infra-api", "pid": 202}"#,
+                r#"{"name": "rvisor-worker-0", "pid": 303}"#,
+                r#"{"name": "rvisor-bench null-worker-1", "pid": 404}"#,
+            ]
+        );
+        assert!(rendered.ends_with('\n'));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn local_stack_writes_and_removes_pid_file() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = TempDirGuard::new("rvisor-pid-file-test").expect("temp dir");
+        let bin_dir = tmp.path().join("bin");
+        let state_dir = tmp.path().join("state");
+        let pid_file = tmp.path().join("stack.pids");
+        let child_pid_file = tmp.path().join("child.pid");
+        fs::create_dir_all(&bin_dir).expect("create bin_dir");
+
+        let fake_data = bin_dir.join("rvisor-infra-data");
+        let script = format!(
+            "#!/bin/sh\n\
+             addr_file=\"\"\n\
+             while [ \"$#\" -gt 0 ]; do\n\
+               if [ \"$1\" = \"--addr-file\" ]; then\n\
+                 addr_file=\"$2\"\n\
+                 shift 2\n\
+                 continue\n\
+               fi\n\
+               shift\n\
+             done\n\
+             exec python3 -c \"import os, socket, sys, time; open(sys.argv[2], 'w').write(str(os.getpid())); s = socket.socket(); s.bind(('127.0.0.1', 0)); s.listen(4); h, p = s.getsockname(); open(sys.argv[1], 'w').write(f'{{h}}:{{p}}\\n'); time.sleep(60)\" \"$addr_file\" \"{}\"\n",
+            child_pid_file.display()
+        );
+        fs::write(&fake_data, script).expect("write fake rvisor-infra-data");
+        let mut perms = fs::metadata(&fake_data).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&fake_data, perms).expect("chmod fake rvisor-infra-data");
+
+        let opts = LocalUpOptions {
+            mode: LocalMode::Sim,
+            state_dir: Some(state_dir),
+            pid_file: Some(pid_file.clone()),
+            bin_dir: Some(bin_dir),
+            startup_timeout: Duration::from_secs(5),
+            ..LocalUpOptions::default()
+        };
+
+        let mut stack = LocalStack::start(&opts).expect("start local stack with pid file");
+        let expected_pid: u32 = fs::read_to_string(&child_pid_file)
+            .expect("read child pid")
+            .trim()
+            .parse()
+            .expect("parse child pid");
+        let pid_text = fs::read_to_string(&pid_file).expect("read pid file");
+        assert_eq!(
+            pid_text,
+            format!("{{\"name\": \"rvisor-infra-data\", \"pid\": {expected_pid}}}\n")
+        );
+
+        stack.stop();
+        assert!(
+            !pid_file.exists(),
+            "expected pid file to be removed after stop"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn local_stack_writes_pid_before_env_and_leaves_another_stacks_pid_file() {
+        let tmp = TempDirGuard::new("rvisor-pid-file-order").expect("temp dir");
+        let other_pid = tmp.path().join("other.pids");
+        let other_text = "{\"name\": \"old\", \"pid\": 99999}\n";
+        fs::write(&other_pid, other_text).expect("write other pid file");
+
+        // A start that fails may be a second invocation beside a live stack: the file stays.
+        let fail_opts = LocalUpOptions {
+            mode: LocalMode::Real,
+            bin_dir: Some(tmp.path().join("empty-bin")),
+            pid_file: Some(other_pid.clone()),
+            startup_timeout: Duration::from_secs(1),
+            ..LocalUpOptions::default()
+        };
+        assert!(LocalStack::start(&fail_opts).is_err());
+        assert_eq!(
+            fs::read_to_string(&other_pid).expect("read other pid file"),
+            other_text
+        );
+
+        // If --pid-file write fails, --env-file must not have been written yet.
+        // With a 248-byte filename write_file_atomic's `.name.tmp.<pid>.<seq>` exceeds
+        // NAME_MAX (255) and fails deterministically.
+        let env_file = tmp.path().join("stack.env");
+        let long_pid = tmp.path().join("p".repeat(248));
+        let order_opts = LocalUpOptions {
+            mode: LocalMode::Sim,
+            bin_dir: Some(tmp.path().join("empty-bin")),
+            pid_file: Some(long_pid),
+            env_file: Some(env_file.clone()),
+            startup_timeout: Duration::from_secs(2),
+            ..LocalUpOptions::default()
+        };
+        assert!(LocalStack::start(&order_opts).is_err());
+        assert!(
+            !env_file.exists(),
+            "expected --pid-file to be written before --env-file"
+        );
+
+        // If --env-file write fails after --pid-file succeeds, PidFileGuard cleans up --pid-file.
+        let blocker = tmp.path().join("not-a-dir");
+        fs::write(&blocker, "x").expect("write blocker file");
+        let cleanup_pid = tmp.path().join("cleanup.pids");
+        let bad_env = blocker.join("stack.env");
+        let cleanup_opts = LocalUpOptions {
+            mode: LocalMode::Sim,
+            bin_dir: Some(tmp.path().join("empty-bin")),
+            pid_file: Some(cleanup_pid.clone()),
+            env_file: Some(bad_env),
+            startup_timeout: Duration::from_secs(2),
+            ..LocalUpOptions::default()
+        };
+        assert!(LocalStack::start(&cleanup_opts).is_err());
+        assert!(
+            !cleanup_pid.exists(),
+            "expected PidFileGuard to remove pid file when env_file write fails"
         );
     }
 

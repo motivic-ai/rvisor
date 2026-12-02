@@ -138,6 +138,7 @@ fn run_trial(trial: usize) -> (f64, f64, f64) {
     let (sess, _, _) = svc
         .open_session(
             volume_id,
+            0,
             JobId {
                 shard: 1,
                 sequence: 1,

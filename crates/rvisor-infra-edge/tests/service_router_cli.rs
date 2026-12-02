@@ -148,6 +148,7 @@ fn cli_router_refuses_cold_start_timeout_above_ceiling() {
         vec![
             "--api",
             api.as_str(),
+            "--api-host-check",
             "--scale-from-zero",
             "--cold-start-timeout-ms",
             "60001",
@@ -174,4 +175,31 @@ fn cli_router_refuses_cold_start_timeout_above_ceiling() {
     // At the ceiling (60000 ms), startup succeeds cleanly.
     let (_g, at) = spawn_router(&["--public", "--cold-start-timeout-ms", "60000"]);
     assert_eq!(status(at, None), 502);
+}
+
+#[test]
+fn cli_router_scale_from_zero_requires_api_host_check() {
+    let api = dead_backend().to_string();
+    let mut args = base_args(dead_backend());
+    args.extend(
+        ["--api", api.as_str(), "--scale-from-zero"]
+            .into_iter()
+            .map(str::to_owned),
+    );
+    let out = Command::new(env!("CARGO_BIN_EXE_rvisor-infra-edge"))
+        .args(&args)
+        .stdin(Stdio::null())
+        .output()
+        .expect("run service-router");
+    assert!(
+        !out.status.success(),
+        "--api --scale-from-zero without --api-host-check must fail"
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!stdout.contains("ready"), "unexpected ready: {stdout}");
+    assert!(
+        stderr.contains("--api-host-check"),
+        "stderr must name --api-host-check, got: {stderr}"
+    );
 }

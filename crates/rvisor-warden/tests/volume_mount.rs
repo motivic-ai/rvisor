@@ -23,7 +23,9 @@ use std::sync::{Arc, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use rvisor_blob::{BlobId, BlobStore, ColdBootSpec, LocalDirStore, VolumeMountSpec, hex_encode};
+use rvisor_blob::{
+    BlobId, BlobStore, ColdBootOptions, ColdBootSpec, LocalDirStore, VolumeMountSpec, hex_encode,
+};
 use rvisor_image::{ImageConfig, IngestOptions, ingest_dir};
 use rvisor_infra_volume::{VolumeClient, VolumeConfig, VolumeRequest, VolumeResponse};
 use rvisor_kernel_abi::signal::SIGTERM;
@@ -289,7 +291,10 @@ impl TestCluster {
                 1,
                 VolumeRequest::CreateVolume {
                     volume_id,
-                    config: VolumeConfig::default(),
+                    config: VolumeConfig {
+                        tenant_id: 1,
+                        ..VolumeConfig::default()
+                    },
                 },
             )
             .expect("CreateVolume RPC");
@@ -390,6 +395,7 @@ impl TestCluster {
             argv,
             env: vec![],
             tty: false,
+            options: Default::default(),
         };
         let (spec_id, _) = self
             .store
@@ -1410,4 +1416,51 @@ fn control_socket_refuses_manifest_restore_and_live_snapshot_with_volume() {
         &["verify-pattern", "/mnt/vol", "alive.bin", "8192"],
     );
     assert_ok("verify alive.bin after refused snapshots", &out_verify);
+}
+
+#[test]
+fn control_socket_refuses_a_spec_that_asks_for_a_root_export_with_a_volume() {
+    let cluster = TestCluster::start("ctl-export-volume", 55);
+    let job = JobId::new(1, 1401);
+    cluster.register_job(job, true);
+    let (spec, _) = cluster
+        .store
+        .put_cold_boot_spec(&ColdBootSpec {
+            image: cluster.image_id,
+            argv: vec!["/bin/volume-io".into(), "ready-sleep".into()],
+            env: vec![],
+            tty: false,
+            options: ColdBootOptions {
+                export_root: true,
+                ..Default::default()
+            },
+        })
+        .expect("put cold boot spec");
+
+    let vol_spec = format!("{},/mnt/vol", cluster.volume_id);
+    let mut warden = ControlWarden::spawn(&cluster, "export-volume", &vol_spec);
+    warden.send(
+        &WardenControlMessage::StartColdBoot(WardenStartColdBoot {
+            job_id: job,
+            worker_id: 1,
+            attempt: Attempt(1),
+            epoch: PlacementEpoch(1),
+            spec_blob: spec,
+            lease_deadline_ms: 60_000,
+        }),
+        1,
+    );
+    let (hdr, reply) = warden.recv();
+    assert_eq!(hdr.correlation_id, 1);
+    match reply {
+        WardenControlMessage::Error { message, .. } => assert!(
+            message.contains("cannot be combined with `--volume`"),
+            "unexpected refusal: {message:?}"
+        ),
+        other => panic!("expected Error for a root export with a volume, got {other:?}"),
+    }
+    warden.send(&WardenControlMessage::QueryStatus, 2);
+    let (hdr, status) = warden.recv();
+    assert_eq!(hdr.correlation_id, 2);
+    assert_eq!(status, WardenControlMessage::Status(WardenStatus::Idle));
 }
