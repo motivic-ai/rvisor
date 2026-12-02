@@ -20,7 +20,7 @@ use crate::{
     FixtureArch, download_pinned, run_checked, sha256_bytes, sha256_file, unique_tmp_path,
 };
 
-/// Bump whenever this builder's layout, init script, or build recipe changes.
+/// Bump whenever this builder's layout or build recipe changes.
 pub(crate) const VIVID_BUILDER_VERSION: &str = "2";
 
 /// Pinned Linux 6.1 LTS release from kernel.org (`cdn.kernel.org/pub/linux/kernel/v6.x/`).
@@ -148,8 +148,8 @@ impl VividArchSpec {
 const VIVID_INIT_SCRIPT: &str = r#"#!/bin/sh
 # Vivid guest PID 1 init: mounts /proc, /sys, /dev, /run, and /tmp, writes
 # VIVID-FIXTURE-READY if /dev/console is a character device, then checks
-# vivid.exit=reboot BEFORE execing /sbin/rvisor-vivid-agent (or /bin/sh).
-# Execing the agent as PID 1 intentionally panics the guest if the agent exits.
+# vivid.exit=reboot, then serves the agent on the device rvisor.agent=<device> names,
+# or with no such word starts a console shell.
 export PATH=/sbin:/bin
 
 is_mounted() {
@@ -186,15 +186,21 @@ if [ -r /proc/cmdline ]; then
     read -r cmdline < /proc/cmdline
 fi
 
+agent=""
 for tok in $cmdline; do
-    if [ "$tok" = "vivid.exit=reboot" ]; then
-        sync
-        exec reboot -f
-    fi
+    case "$tok" in
+        vivid.exit=reboot)
+            sync
+            exec reboot -f
+            ;;
+        rvisor.agent=*)
+            agent="${tok#rvisor.agent=}"
+            ;;
+    esac
 done
 
-if [ -x /sbin/rvisor-vivid-agent ]; then
-    exec /sbin/rvisor-vivid-agent
+if [ -n "$agent" ]; then
+    exec /sbin/rvisor-vivid-agent --channel "$agent" 2>/dev/console
 fi
 
 if [ -c /dev/console ]; then
@@ -562,7 +568,8 @@ fn build_vivid(
         format!(
             "builder_version={VIVID_BUILDER_VERSION}\n\
              busybox_sha256={busybox_sha256}\n\
-             vivid_agent_sha256={}\n",
+             vivid_agent_sha256={}\n\
+             init_script={VIVID_INIT_SCRIPT}\n",
             vivid_agent_sha256.as_deref().unwrap_or("none")
         )
         .as_bytes(),
@@ -1188,6 +1195,18 @@ fn format_manifest(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn init_serves_the_agent_only_on_the_device_the_command_line_names() {
+        let (words, rest) = VIVID_INIT_SCRIPT.split_once("\ndone\n").unwrap();
+        assert!(words.contains("rvisor.agent=*)\n            agent=\"${tok#rvisor.agent=}\""));
+        let (serve, shell) = rest.split_once("\nfi\n").unwrap();
+        assert_eq!(
+            serve.trim(),
+            "if [ -n \"$agent\" ]; then\n    exec /sbin/rvisor-vivid-agent --channel \"$agent\" 2>/dev/console"
+        );
+        assert!(shell.contains("exec /bin/sh </dev/console >/dev/console 2>&1"));
+    }
 
     fn sample_x86_64_stamp() -> BuildStamp {
         BuildStamp {

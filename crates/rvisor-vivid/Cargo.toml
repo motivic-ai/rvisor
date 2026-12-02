@@ -15,6 +15,9 @@ rvisor-kernel-platform = { workspace = true }
 rvisor-protocol = { workspace = true }
 rvisor-warden-control = { workspace = true }
 
+[target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dev-dependencies]
+rvisor-guest = { workspace = true }
+
 [lints]
 workspace = true
 
