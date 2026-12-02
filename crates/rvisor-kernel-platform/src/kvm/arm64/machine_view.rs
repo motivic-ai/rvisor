@@ -1,6 +1,12 @@
 //! Little-endian arm64 machine view: target and seven feature words (u32), a u32 count
 //! and sorted u64 register ids, a u32 count and sorted (u64 id, u64 value) pairs,
-//! then GICD_TYPER and GICD_IIDR (u32).
+//! then GICD_TYPER, GICD_IIDR and GICD_TYPER2 (u32).
+//!
+//! Not covered, so equal views do not show these equal: a host whose cores are of more
+//! than one kind (KVM reports the boot core's identification, and the two host reads are
+//! of the building thread's core), and what a guest can read that KVM gives userspace no
+//! way to: `ICC_CTLR_EL1.RSS` and `.ExtRange` as a guest with direct access to the CPU
+//! interface reads them, and `DBGAUTHSTATUS_EL1`.
 
 use std::os::fd::RawFd;
 
@@ -12,7 +18,7 @@ use super::machine_state::{
     get_reg_list, reg_size_bytes, vgic_attr_mpidr,
 };
 use super::uapi::{
-    GICD_IIDR, GICD_TYPER, ICC_CTLR_EL1, KVM_DEV_ARM_VGIC_GRP_CPU_SYSREGS,
+    GICD_IIDR, GICD_TYPER, GICD_TYPER2, ICC_CTLR_EL1, KVM_DEV_ARM_VGIC_GRP_CPU_SYSREGS,
     KVM_DEV_ARM_VGIC_GRP_DIST_REGS, KVM_REG_ARM_COPROC_DEMUX, KVM_REG_ARM_COPROC_FW,
     KVM_REG_ARM_COPROC_FW_FEAT_BMAP, KVM_REG_ARM_COPROC_MASK, KVM_REG_ARM_COPROC_SHIFT,
     KVM_REG_ARM64_SYSREG_MPIDR_EL1, KVM_REG_ARM64_SYSREG_U64, KVM_REG_SIZE_MASK, KVM_REG_SIZE_U64,
@@ -77,21 +83,22 @@ pub(super) fn read(
         KVM_REG_ARM64_SYSREG_U64 | ICC_CTLR_EL1,
         ctlr & ICC_CTLR_FIXED_FIELDS,
     ));
-    let typer = get_device_attr_u32(gic_fd, KVM_DEV_ARM_VGIC_GRP_DIST_REGS, GICD_TYPER)?;
-    let iidr = get_device_attr_u32(gic_fd, KVM_DEV_ARM_VGIC_GRP_DIST_REGS, GICD_IIDR)?;
-    Ok(encode(init, &mut ids, &mut regs, typer, iidr))
+    let mut gic = [0u32; 3];
+    for (word, offset) in gic.iter_mut().zip([GICD_TYPER, GICD_IIDR, GICD_TYPER2]) {
+        *word = get_device_attr_u32(gic_fd, KVM_DEV_ARM_VGIC_GRP_DIST_REGS, offset)?;
+    }
+    Ok(encode(init, &mut ids, &mut regs, gic))
 }
 
 fn encode(
     init: &KvmVcpuInit,
     ids: &mut [u64],
     regs: &mut [(u64, u64)],
-    typer: u32,
-    iidr: u32,
+    gic: [u32; 3],
 ) -> Vec<u8> {
     ids.sort_unstable();
     regs.sort_unstable_by_key(|&(id, _)| id);
-    let mut out = Vec::with_capacity(48 + ids.len() * 8 + regs.len() * 16);
+    let mut out = Vec::with_capacity(52 + ids.len() * 8 + regs.len() * 16);
     out.extend_from_slice(&init.target.to_le_bytes());
     for word in init.features {
         out.extend_from_slice(&word.to_le_bytes());
@@ -105,8 +112,9 @@ fn encode(
         out.extend_from_slice(&id.to_le_bytes());
         out.extend_from_slice(&value.to_le_bytes());
     }
-    out.extend_from_slice(&typer.to_le_bytes());
-    out.extend_from_slice(&iidr.to_le_bytes());
+    for word in gic {
+        out.extend_from_slice(&word.to_le_bytes());
+    }
     out
 }
 
@@ -114,7 +122,7 @@ struct View<'a> {
     init: &'a [[u8; 4]],
     ids: &'a [u8],
     regs: &'a [[[u8; 8]; 2]],
-    gic: [u32; 2],
+    gic: [u32; 3],
 }
 
 fn decode(bytes: &[u8]) -> Result<View<'_>, PlatformError> {
@@ -125,7 +133,7 @@ fn decode(bytes: &[u8]) -> Result<View<'_>, PlatformError> {
     let count = r.read_u32()? as usize;
     let (words, _) = r.read_exact(count * 16)?.as_chunks::<8>();
     let (regs, _) = words.as_chunks::<2>();
-    let gic = [r.read_u32()?, r.read_u32()?];
+    let gic = [r.read_u32()?, r.read_u32()?, r.read_u32()?];
     r.finish()?;
     Ok(View {
         init,
@@ -164,7 +172,10 @@ pub(super) fn compare(saved: &[u8], host: &[u8]) -> Result<(), MachineRestoreErr
             }));
         }
     }
-    for (i, register) in ["GICD_TYPER", "GICD_IIDR"].into_iter().enumerate() {
+    for (i, register) in ["GICD_TYPER", "GICD_IIDR", "GICD_TYPER2"]
+        .into_iter()
+        .enumerate()
+    {
         if saved.gic[i] != host.gic[i] {
             return Err(MachineRestoreError::Mismatch(MachineMismatch::Gic {
                 register,
@@ -187,7 +198,7 @@ mod tests {
             features: [1, 2, 3, 4, 5, 6, 7],
         };
         let id = 1 << 40;
-        let view = encode(&init, &mut [id, 7], &mut [(id, 1 << 32), (7, 9)], 10, 11);
+        let view = encode(&init, &mut [id, 7], &mut [(id, 1 << 32), (7, 9)], [10, 11, 12]);
         let words = [
             0x1234_5678u32,
             1,
@@ -213,6 +224,7 @@ mod tests {
             1,
             10,
             11,
+            12,
         ];
         assert_eq!(
             view,
@@ -227,7 +239,7 @@ mod tests {
     #[test]
     fn first_difference() {
         let init = KvmVcpuInit::default();
-        let host = encode(&init, &mut [1], &mut [(1, 12), (2, 13)], 14, 15);
+        let host = encode(&init, &mut [1], &mut [(1, 12), (2, 13)], [14, 15, 16]);
         let mut saved = host.clone();
         let gic = |register, host: u32| MachineMismatch::Gic {
             register,
@@ -245,6 +257,7 @@ mod tests {
             host: 0,
         };
         for (offset, mismatch) in [
+            (88, gic("GICD_TYPER2", 16)),
             (84, gic("GICD_IIDR", 15)),
             (80, gic("GICD_TYPER", 14)),
             (72, reg(2, 13)),
@@ -261,8 +274,8 @@ mod tests {
         }
 
         for shorter in [
-            encode(&init, &mut [], &mut [(1, 12), (2, 13)], 14, 15),
-            encode(&init, &mut [1], &mut [(1, 12)], 14, 15),
+            encode(&init, &mut [], &mut [(1, 12), (2, 13)], [14, 15, 16]),
+            encode(&init, &mut [1], &mut [(1, 12)], [14, 15, 16]),
         ] {
             assert_eq!(
                 compare(&shorter, &host),
@@ -273,7 +286,7 @@ mod tests {
 
     #[test]
     fn malformed_views_are_refused() {
-        let view = encode(&KvmVcpuInit::default(), &mut [1], &mut [(1, 2)], 3, 4);
+        let view = encode(&KvmVcpuInit::default(), &mut [1], &mut [(1, 2)], [3, 4, 5]);
         let invalid = Err(MachineRestoreError::Platform(
             PlatformError::InvalidArgument,
         ));

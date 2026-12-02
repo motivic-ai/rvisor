@@ -45,6 +45,7 @@ pub(super) const VGIC_LEVEL_INFO_LINE_LEVEL: u64 = 0;
 pub(super) const GICD_CTLR: u64 = 0x0000;
 pub(super) const GICD_TYPER: u64 = 0x0004;
 pub(super) const GICD_IIDR: u64 = 0x0008;
+pub(super) const GICD_TYPER2: u64 = 0x000c;
 pub(super) const GICD_STATUSR: u64 = 0x0010;
 pub(super) const GICD_IGROUPR: u64 = 0x0080;
 pub(super) const GICD_ISENABLER: u64 = 0x0100;

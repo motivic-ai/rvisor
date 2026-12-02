@@ -2014,7 +2014,7 @@ fn machine_arm64_prepare_restore_checks_machine_view() {
     let count_offset = 36 + id_count * 8;
     let pair_count = word(count_offset) as usize;
     let pairs = count_offset + 4;
-    assert_eq!(pairs + pair_count * 16 + 8, view.len());
+    assert_eq!(pairs + pair_count * 16 + 12, view.len());
     let value_offset = |id| {
         (pairs..pairs + pair_count * 16)
             .step_by(16)
@@ -2027,8 +2027,17 @@ fn machine_arm64_prepare_restore_checks_machine_view() {
     const DCZID_EL0: u64 = 0x6030_0000_0013_d807;
     let cntfrq = doubleword(value_offset(CNTFRQ_EL0));
     let dczid = doubleword(value_offset(DCZID_EL0));
+    // FNV-1a, to compare the views of two hosts by eye.
+    let fingerprint = view.iter().fold(0xcbf2_9ce4_8422_2325u64, |hash, &byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
+    });
     eprintln!(
-        "{id_count} register ids, {pair_count} identification pairs, CNTFRQ_EL0={cntfrq} Hz, DCZID_EL0={dczid:#x}"
+        "machine view: {} bytes, fingerprint {fingerprint:016x}, {id_count} register ids, {pair_count} identification pairs, MIDR_EL1={:#x}, CNTFRQ_EL0={cntfrq} Hz, DCZID_EL0={dczid:#x}, GICD_TYPER={:#x}, GICD_IIDR={:#x}, GICD_TYPER2={:#x}",
+        view.len(),
+        doubleword(value_offset(MIDR_EL1)),
+        word(view.len() - 12),
+        word(view.len() - 8),
+        word(view.len() - 4),
     );
 
     let off = value_offset(MIDR_EL1);
