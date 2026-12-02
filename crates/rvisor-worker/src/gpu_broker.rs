@@ -1123,7 +1123,7 @@ impl GpuBrokerManager {
         } else {
             let msg = errors.join("; ");
             eprintln!(
-                "rvisor-worker: orphan gpuio broker cleanup error for {:?}: {msg}",
+                "rvisor-worker: orphan gpuio broker cleanup error for {}: {msg}",
                 rec.job_id
             );
             Some(msg)

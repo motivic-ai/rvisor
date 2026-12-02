@@ -139,7 +139,7 @@ impl JobLifecycleHook for PagerLifecycleHook {
         self.with_client(&mut state, |client| client.register(&reg))
             .map_err(|err| {
                 io::Error::other(format!(
-                    "pager register failed for {:?} (pid={}, uid={}): {err}",
+                    "pager register failed for {} (pid={}, uid={}): {err}",
                     ctx.job_id, pid, ctx.uid
                 ))
             })?;
