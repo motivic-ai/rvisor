@@ -5,6 +5,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 pub const IPPROTO_ICMP: u8 = 1;
 pub const IPPROTO_TCP: u8 = 6;
 pub const IPPROTO_UDP: u8 = 17;
+pub const IPPROTO_ICMPV6: u8 = 58;
 pub const IPPROTO_IPV6_FRAG: u8 = 44;
 
 pub const ICMP_ECHO_REPLY: u8 = 0;
@@ -48,6 +49,28 @@ pub enum Ipv4TransportInfo {
     Other { protocol: u8 },
 }
 
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum Ipv6TransportInfo {
+    Tcp { flags: u8 },
+    Icmpv6 { icmp_type: u8, quotes_request: bool },
+    Other,
+}
+
+impl Ipv6TransportInfo {
+    pub(crate) fn is_edge_ingress_reply(self) -> bool {
+        const SYN: u8 = 0x02;
+        const ACK: u8 = 0x10;
+        match self {
+            Self::Tcp { flags } => flags & (SYN | ACK) != SYN,
+            Self::Icmpv6 {
+                icmp_type: 1..=4,
+                quotes_request: true,
+            } => true,
+            _ => false,
+        }
+    }
+}
+
 /// Parsed IP packet summary produced without heap allocation.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum ParsedPacket {
@@ -62,6 +85,7 @@ pub enum ParsedPacket {
         dst_ip: Ipv6Addr,
         is_fragmented: bool,
         next_header: u8,
+        transport: Ipv6TransportInfo,
     },
 }
 
@@ -254,11 +278,37 @@ fn parse_ipv6(pkt: &[u8]) -> Result<ParsedPacket, PacketParseError> {
     let src_octets: [u8; 16] = pkt[8..24].try_into().unwrap();
     let dst_octets: [u8; 16] = pkt[24..40].try_into().unwrap();
     let is_fragmented = next_header == IPPROTO_IPV6_FRAG;
+    let payload = &pkt[40..40 + payload_len];
+    let transport = match next_header {
+        IPPROTO_TCP if payload.len() >= 20 => {
+            let header_len = usize::from(payload[12] >> 4) * 4;
+            if (20..=payload.len()).contains(&header_len) {
+                Ipv6TransportInfo::Tcp { flags: payload[13] }
+            } else {
+                Ipv6TransportInfo::Other
+            }
+        }
+        IPPROTO_ICMPV6 if payload.len() >= 8 => {
+            let quote = &payload[8..];
+            Ipv6TransportInfo::Icmpv6 {
+                icmp_type: payload[0],
+                quotes_request: quote.len() >= 40
+                    && quote[0] >> 4 == 6
+                    && quote[8..24] == dst_octets
+                    && quote[24..40] == src_octets
+                    && !(quote.len() > 40
+                        && quote[6] == IPPROTO_ICMPV6
+                        && matches!(quote[40], 0..=127 | 137)),
+            }
+        }
+        _ => Ipv6TransportInfo::Other,
+    };
     Ok(ParsedPacket::Ipv6 {
         src_ip: Ipv6Addr::from(src_octets),
         dst_ip: Ipv6Addr::from(dst_octets),
         is_fragmented,
         next_header,
+        transport,
     })
 }
 

@@ -10,11 +10,17 @@
 //!
 //! Every child and background thread is reaped by an RAII guard; every listener binds `127.0.0.1:0`.
 
+#[path = "support/router_process.rs"]
+mod router_process;
 mod support;
+use router_process::{
+    ChildGuard, assert_key_absent, command_output, mentions_flag, router_command,
+};
 
-use std::io::{BufRead, BufReader, Read, Write};
+use std::fs::{self, File};
+use std::io::{Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
-use std::process::{Child, Command, Stdio};
+use std::process::{Output, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
@@ -43,15 +49,9 @@ impl<T> Drop for JoinGuard<T> {
 }
 
 struct RouterChild {
-    child: Child,
+    child: ChildGuard,
     _reserved_ports: Vec<DeadPort>,
-}
-
-impl Drop for RouterChild {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
+    _logs: support::temp_dir::TempDir,
 }
 
 /// A loopback TCP port reserved for the lifetime of this guard without calling `listen()`, so
@@ -92,28 +92,48 @@ fn base_args(backend: SocketAddr) -> Vec<String> {
 }
 
 fn spawn_router_with_args(args: &[String]) -> (RouterChild, SocketAddr, String) {
+    spawn_router_with_stderr(args, None)
+}
+
+fn spawn_router_with_stderr(
+    args: &[String],
+    stderr: Option<Stdio>,
+) -> (RouterChild, SocketAddr, String) {
+    let tmp = support::temp_dir::TempDir::new();
+    let log = tmp.0.join("router.log");
+    let file = File::create(&log).unwrap();
     let mut child = RouterChild {
-        child: Command::new(env!("CARGO_BIN_EXE_rvisor-infra-edge"))
-            .args(args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("spawn service-router"),
+        child: ChildGuard(
+            router_command()
+                .args(args)
+                .stdin(Stdio::null())
+                .stderr(stderr.unwrap_or_else(|| file.try_clone().unwrap().into()))
+                .stdout(file)
+                .spawn()
+                .expect("spawn service-router"),
+        ),
         _reserved_ports: Vec::new(),
+        _logs: tmp,
     };
-    let stdout = child.child.stdout.take().unwrap();
-    let stderr = child.child.stderr.take().unwrap();
-    let mut line = String::new();
-    let n = BufReader::new(stdout)
-        .read_line(&mut line)
-        .expect("ready line");
-    if n == 0 {
-        let mut err_buf = String::new();
-        let _ = BufReader::new(stderr).read_to_string(&mut err_buf);
-        let status = child.child.try_wait().ok().flatten();
-        panic!("service-router exited before ready (status={status:?}): {err_buf}");
-    }
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let line = loop {
+        let output = fs::read_to_string(&log).unwrap();
+        if let Some(line) = output
+            .split_inclusive('\n')
+            .find(|line| line.ends_with('\n') && line.contains("service-router ready "))
+        {
+            break line.to_owned();
+        }
+        assert!(
+            child.child.0.try_wait().unwrap().is_none(),
+            "service-router exited before ready: {output}"
+        );
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for service-router ready: {output}"
+        );
+        thread::sleep(Duration::from_millis(5));
+    };
     let addr = line
         .split_whitespace()
         .find_map(|w| w.strip_prefix("listen="))
@@ -290,6 +310,7 @@ struct MockDirectoryState {
     auth_polls: AtomicUsize,
     lookup_count: AtomicUsize,
     wake_count: AtomicUsize,
+    fail_wakeups: AtomicBool,
     version_poll_count: AtomicUsize,
 }
 
@@ -314,6 +335,7 @@ impl MockDirectoryApi {
             auth_polls: AtomicUsize::new(0),
             lookup_count: AtomicUsize::new(0),
             wake_count: AtomicUsize::new(0),
+            fail_wakeups: AtomicBool::new(false),
             version_poll_count: AtomicUsize::new(0),
         });
         let st = Arc::clone(&state);
@@ -390,6 +412,9 @@ impl MockDirectoryApi {
                 }
                 ("POST", "/v1/internal/ingress/wakeup") => {
                     st.wake_count.fetch_add(1, Ordering::AcqRel);
+                    if st.fail_wakeups.load(Ordering::Acquire) {
+                        return MockHttpResponse::json(500, "Internal Server Error", "{}");
+                    }
                     let ver = st.snap.lock().unwrap().version;
                     MockHttpResponse::wakeup_accepted(DEFAULT_DIRECTORY_EPOCH, ver)
                 }
@@ -524,11 +549,7 @@ fn cli_router_refuses_contradictory_auth_flags() {
             base_args_no_backend()
         };
         args.extend(extra.iter().map(|s| s.to_string()));
-        let out = Command::new(env!("CARGO_BIN_EXE_rvisor-infra-edge"))
-            .args(&args)
-            .stdin(Stdio::null())
-            .output()
-            .expect("run service-router");
+        let out = command_output(router_command().args(&args), Duration::from_secs(10)).unwrap();
         assert!(!out.status.success(), "{extra:?} must refuse to start");
         let stdout = String::from_utf8_lossy(&out.stdout);
         assert!(!stdout.contains("ready"), "{extra:?} started: {stdout}");
@@ -546,11 +567,7 @@ fn cli_router_refuses_backend_with_api_host_check() {
             .into_iter()
             .map(str::to_owned),
     );
-    let out = Command::new(env!("CARGO_BIN_EXE_rvisor-infra-edge"))
-        .args(&args)
-        .stdin(Stdio::null())
-        .output()
-        .expect("run service-router");
+    let out = command_output(router_command().args(&args), Duration::from_secs(10)).unwrap();
     assert!(
         !out.status.success(),
         "--backend with --api-host-check must refuse to start"
@@ -559,7 +576,7 @@ fn cli_router_refuses_backend_with_api_host_check() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(!stdout.contains("ready"), "unexpected ready: {stdout}");
     assert!(
-        stderr.contains("--backend") && stderr.contains("--api-host-check"),
+        mentions_flag(&stderr, "--backend") && mentions_flag(&stderr, "--api-host-check"),
         "stderr must name --backend and --api-host-check, got: {stderr}"
     );
 }
@@ -627,11 +644,7 @@ fn cli_router_refuses_cold_start_timeout_above_ceiling() {
             base_args_no_backend()
         };
         args.extend(extra.iter().map(|s| s.to_string()));
-        let out = Command::new(env!("CARGO_BIN_EXE_rvisor-infra-edge"))
-            .args(&args)
-            .stdin(Stdio::null())
-            .output()
-            .expect("run service-router");
+        let out = command_output(router_command().args(&args), Duration::from_secs(10)).unwrap();
         assert!(!out.status.success(), "{extra:?} must refuse to start");
         let stdout = String::from_utf8_lossy(&out.stdout);
         let stderr = String::from_utf8_lossy(&out.stderr);
@@ -688,11 +701,7 @@ fn cli_router_validates_load_report_ms_range() {
             .into_iter()
             .map(str::to_owned),
         );
-        let out = Command::new(env!("CARGO_BIN_EXE_rvisor-infra-edge"))
-            .args(&args)
-            .stdin(Stdio::null())
-            .output()
-            .expect("run service-router");
+        let out = command_output(router_command().args(&args), Duration::from_secs(10)).unwrap();
         assert!(
             !out.status.success(),
             "--load-report-ms {bad} must refuse to start"
@@ -701,7 +710,7 @@ fn cli_router_validates_load_report_ms_range() {
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(!stdout.contains("ready"), "unexpected ready: {stdout}");
         assert!(
-            stderr.contains("--load-report-ms") && stderr.contains("1000..=20000"),
+            mentions_flag(&stderr, "--load-report-ms") && stderr.contains("1000..=20000"),
             "--load-report-ms {bad} stderr must name flag and its range, got: {stderr}"
         );
     }
@@ -730,6 +739,77 @@ fn cli_router_validates_load_report_ms_range() {
 }
 
 #[test]
+fn cli_router_exits_when_ready_line_has_no_reader() {
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let mut child = ChildGuard(
+        router_command()
+            .args(["service-router", "--run-ms", "60000"])
+            .stdout(writer)
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let status = child
+        .wait(Duration::from_secs(5))
+        .expect("router kept running after readiness failed");
+    let stderr = std::io::read_to_string(child.0.stderr.take().unwrap()).unwrap();
+    assert_eq!(status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains("write service-router ready line"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("panicked"), "{stderr}");
+}
+
+#[test]
+fn cli_router_keeps_reporting_after_stderr_closes() {
+    // Leave the backend request in flight across successive report periods.
+    let backend = TcpListener::bind("127.0.0.1:0").unwrap();
+    let api = MockDirectoryApi::start(
+        "cli",
+        0,
+        "cli.local",
+        DirSnapshot {
+            version: 1,
+            scale_from_zero: true,
+            hold_timeout_ms: None,
+            replicas: vec![(
+                "job-000g000000000001",
+                backend.local_addr().unwrap(),
+                "ready",
+            )],
+            stopped: false,
+        },
+    );
+    api.state.fail_wakeups.store(true, Ordering::Release);
+    let mut args = base_args_no_backend();
+    args.extend(
+        [
+            "--api",
+            &api.addr().to_string(),
+            "--api-host-check",
+            "--scale-from-zero",
+            "--load-report-ms",
+            "1000",
+            "--auth-poll-ms",
+            "50",
+        ]
+        .map(str::to_owned),
+    );
+    let (mut router, addr, _) = spawn_router_with_stderr(&args, Some(Stdio::piped()));
+    drop(router.child.0.stderr.take().unwrap());
+    api.wait_auth_ready();
+    let mut request = TcpStream::connect(addr).unwrap();
+    request
+        .write_all(b"GET / HTTP/1.1\r\nHost: cli.local\r\n\r\n")
+        .unwrap();
+    wait_until(Duration::from_secs(8), "second failed load report", || {
+        api.state.wake_count.load(Ordering::Acquire) >= 2
+    });
+}
+
+#[test]
 fn cli_router_scale_from_zero_requires_api_host_check() {
     let dead_api = DeadPort::reserve();
     let api = dead_api.addr().to_string();
@@ -739,11 +819,7 @@ fn cli_router_scale_from_zero_requires_api_host_check() {
             .into_iter()
             .map(str::to_owned),
     );
-    let out = Command::new(env!("CARGO_BIN_EXE_rvisor-infra-edge"))
-        .args(&args)
-        .stdin(Stdio::null())
-        .output()
-        .expect("run service-router");
+    let out = command_output(router_command().args(&args), Duration::from_secs(10)).unwrap();
     assert!(
         !out.status.success(),
         "--api --scale-from-zero without --api-host-check must fail"
@@ -752,7 +828,7 @@ fn cli_router_scale_from_zero_requires_api_host_check() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(!stdout.contains("ready"), "unexpected ready: {stdout}");
     assert!(
-        stderr.contains("--api-host-check"),
+        mentions_flag(&stderr, "--api-host-check"),
         "stderr must name --api-host-check, got: {stderr}"
     );
 }
@@ -1219,4 +1295,397 @@ fn cli_router_api_host_check_skips_draining_and_unhealthy_members() {
         "unhealthy member-b must receive zero new requests"
     );
     assert_eq!(backend_a.accepted(), a_after_unhealthy + 6);
+}
+
+fn tun_args(key_path: &str) -> [(&str, &str); 7] {
+    [
+        ("--tun", "edge0"),
+        ("--tunnel-bind", "127.0.0.1:0"),
+        ("--tunnel-key-file", key_path),
+        ("--region", "1"),
+        ("--edge-ingress-addr", "fd00:7276:3::1"),
+        ("--api", "127.0.0.1:0"),
+        ("--api-token", "edge-signer-test"),
+    ]
+}
+
+#[test]
+fn cli_router_refuses_tun_without_an_api_credential() {
+    let tmp = support::temp_dir::TempDir::new();
+    let path = tmp.0.join("key");
+    let secret = "aB".repeat(32);
+    std::fs::write(&path, &secret).unwrap();
+    let args = tun_args(path.to_str().unwrap());
+    assert_tun_refused(&args[..6], "--api-token", &secret);
+}
+
+fn run_cli<'a>(args: impl IntoIterator<Item = &'a str>) -> Output {
+    command_output(
+        router_command()
+            .args(["service-router", "--run-ms", "0"])
+            .args(args),
+        Duration::from_secs(10),
+    )
+    .unwrap()
+}
+
+fn assert_tun_refused(args: &[(&str, &str)], flag: &str, secret: &str) {
+    check_refusal(
+        run_cli(args.iter().flat_map(|&(k, v)| [k, v])),
+        flag,
+        secret,
+    );
+}
+
+fn check_refusal(out: Output, flag: &str, secret: &str) -> String {
+    let output = String::from_utf8([out.stdout, out.stderr].concat()).unwrap();
+    assert_key_absent(&output, secret);
+    assert!(
+        !out.status.success() && !output.contains("ready"),
+        "{output}"
+    );
+    assert!(mentions_flag(&output, flag), "missing {flag} in {output}");
+    output
+}
+
+#[test]
+fn cli_router_refuses_invalid_tun_credentials_before_device_creation() {
+    let tmp = support::temp_dir::TempDir::new();
+    let path = tmp.0.join("key");
+    let secret = "aB".repeat(32);
+    std::fs::write(&path, &secret).unwrap();
+    let mut options = tun_args(path.to_str().unwrap());
+    // Even a privileged caller cannot create this name. Also check that no
+    // device with its 15-byte prefix was left behind.
+    let device = format!("rt{:013x}", std::process::id());
+    let invalid_device = format!("{device}x");
+    options[0].1 = &invalid_device;
+    let blank = tmp.0.join("blank-token");
+    std::fs::write(&blank, " \n").unwrap();
+    for (token, flag) in [
+        (&["--api-token="][..], "--api-token"),
+        (
+            &["--api-token-file", blank.to_str().unwrap()],
+            "--api-token-file",
+        ),
+        (&["--router-token", " "], "--router-token"),
+        (&["--router-token", "two words"], "--router-token"),
+        (&["--router-token", "bad\x7fvalue"], "--router-token"),
+        (&["--router-token=--invalid"], "--router-token"),
+        (&["--router-token"], "--router-token"),
+    ] {
+        let args = token
+            .iter()
+            .copied()
+            .chain(options[..6].iter().flat_map(|&(k, v)| [k, v]));
+        let output = check_refusal(run_cli(args), flag, &secret);
+        let expected = if flag == "--api-token-file" {
+            "is empty"
+        } else if token.len() == 1 && token[0] == "--router-token" {
+            "--router-token requires a value"
+        } else {
+            "--tun requires a well-formed API credential"
+        };
+        assert!(
+            output.contains(expected) && !output.contains("create --tun device"),
+            "{output}"
+        );
+        if let Some(value) = token
+            .get(1)
+            .copied()
+            .or_else(|| token[0].split_once('=').map(|(_, v)| v))
+            .filter(|value| flag != "--api-token-file" && !value.trim().is_empty())
+        {
+            assert!(!output.contains(value), "credential value in diagnostic");
+        }
+        #[cfg(target_os = "linux")]
+        assert!(
+            !tappers::Interface::new(&device).unwrap().exists().unwrap(),
+            "credential refusal left a TUN device"
+        );
+    }
+}
+
+const CREDENTIAL_FLAGS: [&str; 4] = [
+    "--router-token",
+    "--api-token",
+    "--bearer-token",
+    "--wakeup-token",
+];
+
+#[test]
+fn cli_router_masks_credentials_in_other_options() {
+    const SENTINEL: &str = "CREDENTIAL_SENTINEL";
+    for flag in CREDENTIAL_FLAGS {
+        for option in ["--policy", "--listen", "--tenant-id", "--service-id"] {
+            let inline = format!("{flag}={SENTINEL}");
+            for credential in [&[inline.as_str()][..], &[flag, SENTINEL]] {
+                let out = run_cli([option].into_iter().chain(credential.iter().copied()));
+                let output = String::from_utf8([out.stdout, out.stderr].concat()).unwrap();
+                assert!(
+                    !output.contains(SENTINEL),
+                    "credential leaked after {option}"
+                );
+                assert!(!out.status.success() && !output.contains("ready"));
+                assert!(output.contains(&format!("{option} requires a value")));
+            }
+        }
+        for value in [
+            "--policy=CREDENTIAL_SENTINEL",
+            "--listen=CREDENTIAL_SENTINEL",
+        ] {
+            let out = run_cli([flag, value]);
+            assert_missing_value(&out, flag, true);
+            let output = String::from_utf8([out.stdout, out.stderr].concat()).unwrap();
+            assert!(!output.contains(SENTINEL), "credential operand leaked");
+
+            let out = run_cli([format!("{flag}={value}").as_str()]);
+            let output = String::from_utf8([out.stdout, out.stderr].concat()).unwrap();
+            assert!(!output.contains(SENTINEL), "inline credential leaked");
+            assert!(out.status.success() && output.contains("service-router ready "));
+        }
+        let out = run_cli([format!("--policy={flag}={SENTINEL}").as_str()]);
+        let output = String::from_utf8([out.stdout, out.stderr].concat()).unwrap();
+        assert!(!output.contains(SENTINEL));
+        assert!(
+            !out.status.success()
+                && output.contains("invalid --policy")
+                && !output.contains("ready")
+        );
+    }
+}
+
+fn assert_missing_value(out: &Output, flag: &str, option_shaped: bool) {
+    assert!(!out.status.success());
+    assert!(out.stdout.is_empty());
+    let mut message = format!("rvisor-infra-edge error: {flag} requires a value");
+    if option_shaped {
+        message.push_str(&format!(
+            " (write {flag}=VALUE for a value that starts with --)"
+        ));
+    }
+    assert_eq!(String::from_utf8_lossy(&out.stderr).trim_end(), message);
+}
+
+#[test]
+fn cli_router_refuses_trailing_credential_before_environment_fallback() {
+    for flag in CREDENTIAL_FLAGS {
+        let out = command_output(
+            router_command()
+                .env("RVISOR_ROUTER_TOKEN", "environment-sentinel")
+                .args([
+                    "service-router",
+                    "--run-ms",
+                    "0",
+                    "--api",
+                    "127.0.0.1:0",
+                    flag,
+                ]),
+            Duration::from_secs(10),
+        )
+        .unwrap();
+        assert_missing_value(&out, flag, false);
+    }
+}
+
+#[test]
+fn cli_router_refuses_tun_flags_as_credential_operands() {
+    for flag in CREDENTIAL_FLAGS {
+        for (tun_flag, value) in &tun_args("unused")[..5] {
+            let inline = format!("{tun_flag}={value}");
+            for word in [*tun_flag, inline.as_str()] {
+                let out = run_cli(["--api", "127.0.0.1:0", flag, word]);
+                assert_missing_value(&out, flag, true);
+            }
+        }
+    }
+}
+
+#[test]
+fn cli_router_requires_equals_for_option_shaped_service_id() {
+    let out = run_cli(["--service-id", "--tun"]);
+    assert_missing_value(&out, "--service-id", true);
+    let out = run_cli(["--service-id=--tun"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let line = stdout.trim_end();
+    assert!(
+        line.starts_with(
+            "rvisor-infra-edge service-router ready service_id=--tun listen=127.0.0.1:"
+        )
+    );
+    assert!(line.ends_with(" policy=least-in-flight backends=0"));
+}
+
+#[test]
+fn cli_router_checks_boundaries_before_credentials_or_api_requests() {
+    const ARG: &str = "rvrt_argument_sentinel";
+    const ENV: &str = "rvrt_environment_sentinel";
+    let tmp = support::temp_dir::TempDir::new();
+    fs::write(tmp.0.join("--tun=edge0"), ARG).unwrap();
+    fs::write(tmp.0.join("key"), "aB".repeat(32)).unwrap();
+    let headers = Arc::new(Mutex::new(Vec::new()));
+    let received = Arc::clone(&headers);
+    let api = MockApiServer::start(Arc::new(move |req| {
+        received
+            .lock()
+            .unwrap()
+            .push(req.header("Authorization").map(str::to_owned));
+        MockHttpResponse::json(500, "Internal Server Error", "{}")
+    }));
+    let run = |tun, extra: &[&str]| {
+        let mut cmd = router_command();
+        cmd.current_dir(&tmp.0)
+            .env("RVISOR_ROUTER_TOKEN", ENV)
+            .args([
+                "service-router",
+                "--run-ms",
+                "1000",
+                "--api",
+                &api.addr().to_string(),
+            ]);
+        if tun {
+            cmd.args(tun_args("key")[..5].iter().flat_map(|&(k, v)| [k, v]));
+        }
+        command_output(cmd.args(extra), Duration::from_secs(10)).unwrap()
+    };
+
+    let token = format!("--router-token={ARG}");
+    let wakeup = format!("--wakeup-token={ARG}");
+    for (tun, extra, flag, option_shaped) in [
+        (
+            true,
+            vec![
+                "--policy=bounded-hash",
+                "--hash-header",
+                "--wakeup-token",
+                &token,
+            ],
+            "--hash-header",
+            true,
+        ),
+        (
+            true,
+            vec![
+                "--policy=bounded-hash",
+                "--hash-header",
+                "--wakeup-token",
+                "--router-token",
+                &format!("--service-id={ARG}"),
+            ],
+            "--hash-header",
+            true,
+        ),
+        (
+            true,
+            vec![
+                "--service-id",
+                "--wakeup-token",
+                "--router-token",
+                &format!("--policy={ARG}"),
+            ],
+            "--service-id",
+            true,
+        ),
+        (
+            true,
+            vec![&wakeup, "--api-token-file"],
+            "--api-token-file",
+            false,
+        ),
+        (
+            false,
+            vec![&wakeup, "--api-token-file", "--tun=edge0"],
+            "--api-token-file",
+            true,
+        ),
+        (false, vec![&token, "--listen"], "--listen", false),
+        (
+            false,
+            vec![&wakeup, "--router-token", "--listen", "127.0.0.1:0"],
+            "--router-token",
+            true,
+        ),
+    ] {
+        let out = run(tun, &extra);
+        for stream in [&out.stdout, &out.stderr] {
+            let text = String::from_utf8_lossy(stream);
+            assert!(!text.contains(ARG) && !text.contains(ENV));
+        }
+        assert_missing_value(&out, flag, option_shaped);
+        assert!(headers.lock().unwrap().is_empty(), "unexpected API request");
+    }
+    let out = run(false, &["--api-token-file=--tun=edge0"]);
+    assert!(out.status.success());
+    let output = String::from_utf8([out.stdout, out.stderr].concat()).unwrap();
+    assert!(output.contains("service-router ready ") && !output.contains(" tun="));
+    assert!(!output.contains(ARG) && !output.contains(ENV));
+    let headers = headers.lock().unwrap();
+    assert!(!headers.is_empty());
+    let expected = format!("Bearer {ARG}");
+    assert!(headers.iter().all(|v| v.as_deref() == Some(&expected)));
+}
+
+#[test]
+fn cli_router_requires_tun_flags_together() {
+    let tmp = support::temp_dir::TempDir::new();
+    let path = tmp.0.join("key");
+    let secret = "aB".repeat(32);
+    std::fs::write(&path, &secret).unwrap();
+    let args = tun_args(path.to_str().unwrap());
+    for &(option, value) in &args[1..5] {
+        assert_tun_refused(&[(option, value)], option, &secret);
+    }
+    for &(option, _) in &args[1..6] {
+        let missing: Vec<_> = args
+            .iter()
+            .copied()
+            .filter(|(flag, _)| *flag != option)
+            .collect();
+        assert_tun_refused(&missing, option, &secret);
+    }
+    for (option, invalid) in [
+        ("--tun", ""),
+        ("--tun", "interface-name-too-long-for-linux"),
+        ("--tunnel-bind", "bad"),
+        ("--tunnel-bind", "0.0.0.0:0"),
+        ("--tunnel-bind", "[::]:0"),
+        ("--region", "65536"),
+        ("--region", "-1"),
+        ("--edge-ingress-addr", "127.0.0.1"),
+        ("--edge-ingress-addr", "fd00:7276:2::1"),
+    ] {
+        let mut bad = args;
+        bad.iter_mut().find(|(k, _)| *k == option).unwrap().1 = invalid;
+        assert_tun_refused(&bad, option, &secret);
+    }
+}
+
+#[test]
+fn cli_router_refuses_missing_unreadable_and_malformed_key_files() {
+    let tmp = support::temp_dir::TempDir::new();
+    let path = tmp.0.join("key");
+    let secret = "aB".repeat(32);
+    let args = tun_args(path.to_str().unwrap());
+    assert_tun_refused(&args, "--tunnel-key-file", &secret);
+    assert_tun_refused(
+        &tun_args(tmp.0.to_str().unwrap()),
+        "--tunnel-key-file",
+        &secret,
+    );
+    for contents in [
+        secret[..62].to_string(),
+        format!("{}zZ", &secret[..62]),
+        format!("{secret}\nextra"),
+        format!("{secret}\n\n"),
+        format!("{secret}\r\n"),
+        "0".repeat(64),
+    ] {
+        std::fs::write(&path, &contents).unwrap();
+        assert_tun_refused(&args, "--tunnel-key-file", &contents[..62]);
+    }
 }
