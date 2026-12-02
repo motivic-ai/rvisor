@@ -1489,7 +1489,7 @@ mod linux_e2e {
                 let key_file = tmp.0.join("key");
                 fs::write(&key_file, format!("{secret}\n")).unwrap();
                 let token_file = tmp.0.join("token");
-                fs::write(&token_file, "rvrt_test").unwrap();
+                fs::write(&token_file, "rvrt_test\n").unwrap();
                 let log = tmp.0.join("output");
                 let transport =
                     Arc::new(UdpTunnelTransport::bind("127.0.0.1:0".parse().unwrap()).unwrap());

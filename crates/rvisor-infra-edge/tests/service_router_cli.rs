@@ -1274,8 +1274,14 @@ fn cli_router_refuses_invalid_tun_credentials_before_device_creation() {
     let mut options = tun_args(path.to_str().unwrap());
     let device = format!("rt{:x}", std::process::id());
     options[0].1 = &device;
+    let blank = tmp.0.join("blank-token");
+    std::fs::write(&blank, " \n").unwrap();
     for (token, flag) in [
         (&["--api-token="][..], "--api-token"),
+        (
+            &["--api-token-file", blank.to_str().unwrap()],
+            "--api-token-file",
+        ),
         (&["--router-token", " "], "--router-token"),
         (&["--router-token", "two words"], "--router-token"),
         (&["--router-token", "bad\x7fvalue"], "--router-token"),
@@ -1287,7 +1293,10 @@ fn cli_router_refuses_invalid_tun_credentials_before_device_creation() {
             .copied()
             .chain(options[..6].iter().flat_map(|&(k, v)| [k, v]));
         let output = check_refusal(run_cli(args), flag, &secret);
-        if let Some(value) = token.get(1).filter(|value| !value.trim().is_empty()) {
+        if let Some(value) = token
+            .get(1)
+            .filter(|value| flag != "--api-token-file" && !value.trim().is_empty())
+        {
             assert!(!output.contains(value), "credential value in diagnostic");
         }
         #[cfg(target_os = "linux")]
