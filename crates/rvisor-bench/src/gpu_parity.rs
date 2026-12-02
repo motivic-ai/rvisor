@@ -573,7 +573,7 @@ fn clone_source_gap(
             "no source launch logged before the clone request".into()
         ));
     };
-    if let Err(e) = check_steady_clock("the source", line_stamps(&lines[start..])) {
+    if let Err(e) = check_clocks("the source", &lines[start..]) {
         return Some(Err(e));
     }
     let ops = ops_of(&lines[start..]);
@@ -1646,9 +1646,11 @@ fn check_clone_exit(exit: ExitRecord, job_id: JobId) -> Result<(), String> {
     Ok(())
 }
 
-/// The wall clock orders the source's launches, the clone's and the harness's own stamps against
-/// each other, so none of the three may see it step: the realtime and monotonic stamps of one
-/// stream differ by a constant.
+/// The clone phase orders the source's launches, the clone's and the harness's own readings by
+/// the wall clock, as the rest of the scoreboard does. The row fails when a stream sees realtime
+/// move against its monotonic clock between two of its stamps, or when the harness reads a line
+/// at a wall-clock time that disagrees with the line's own. A step that falls between all the
+/// stamps of every stream, or is smaller than this, is not seen.
 const CLOCK_STEP_LIMIT: Duration = Duration::from_millis(100);
 
 fn check_steady_clock(
@@ -1661,7 +1663,22 @@ fn check_steady_clock(
         let step = offset - *first.get_or_insert(offset);
         if step.unsigned_abs() > CLOCK_STEP_LIMIT.as_nanos() {
             return Err(format!(
-                "the wall clock stepped by {step} ns on {what} during the clone"
+                "realtime moved by {step} ns against the monotonic clock on {what} during the clone"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// A probe's lines: steady stamps, each read by the harness at the wall-clock time it carries.
+fn check_clocks(what: &str, lines: &[(u64, String)]) -> Result<(), String> {
+    check_steady_clock(what, line_stamps(lines))?;
+    for (read_ns, line) in lines {
+        if let Some(real_ns) = kv_u64(line, "real_done_ns")
+            && u128::from(read_ns.abs_diff(real_ns)) > CLOCK_STEP_LIMIT.as_nanos()
+        {
+            return Err(format!(
+                "a line of {what} is stamped {real_ns} ns and was read at {read_ns} ns during the clone"
             ));
         }
     }
@@ -1853,7 +1870,7 @@ fn restore_warden(
                 harness.map(|(mono, real)| (mono.as_nanos() as u64, real)),
             )?;
             let lines = log.lock().map_err(|_| "probe log lock poisoned")?;
-            check_steady_clock("the clone", line_stamps(&lines))?;
+            check_clocks("the clone", &lines)?;
         }
         RestoreTarget::Live => {}
         RestoreTarget::Stop(row) => {
@@ -2793,7 +2810,7 @@ mod tests {
         ]
         .into_iter()
         .enumerate()
-        .map(|(seq, (mono, real))| (0, op(seq as u64, mono, real)))
+        .map(|(seq, (mono, real))| (real * 1_000_000, op(seq as u64, mono, real)))
         .collect();
         let request = 1_215_000_000;
         let verified = 1_230_000_000;
@@ -2809,7 +2826,7 @@ mod tests {
         let lines: Vec<_> = [100, 101, 10, 11, 12, 21]
             .into_iter()
             .enumerate()
-            .map(|(i, real)| (0, op(i as u64, i as u64 + 1, real)))
+            .map(|(i, real)| (real * 1_000_000, op(i as u64, i as u64 + 1, real)))
             .collect();
         let request = 12_000_000;
         let verified = 20_000_000;
@@ -2906,6 +2923,25 @@ mod tests {
         assert!(matches!(
             clone_source_gap(&source, 1, 1_015_000_000, 1_016_000_000),
             Some(Err(e)) if e.contains("on the source")
+        ));
+
+        // So does one with steady stamps that the harness read on a clock 12 s away: the clock
+        // stepped while the line was on its way.
+        const MS: u64 = 1_000_000;
+        let read = |at_ms: u64| {
+            [
+                (1_010 * MS, op(0, 10, 1_010)),
+                (at_ms * MS, op(1, 20, 1_020)),
+            ]
+        };
+        assert_eq!(check_clocks("the source", &read(1_021)), Ok(()));
+        assert_eq!(check_clocks("the source", &read(1_120)), Ok(()));
+        assert_eq!(check_clocks("the source", &read(920)), Ok(()));
+        assert!(check_clocks("the source", &read(1_121)).is_err());
+        assert!(check_clocks("the source", &read(919)).is_err());
+        assert!(matches!(
+            clone_source_gap(&read(13_021), 1, 1_015 * MS, 1_016 * MS),
+            Some(Err(e)) if e.contains("was read at")
         ));
     }
 
