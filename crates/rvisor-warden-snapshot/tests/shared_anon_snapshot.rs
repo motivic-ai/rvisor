@@ -11,13 +11,13 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Instant;
 
 use rvisor_blob::{BlobId, BlobStore, MemoryStore};
-use rvisor_kernel_abi::mm::{MAP_ANONYMOUS, MAP_FIXED, MAP_SHARED};
+use rvisor_kernel_abi::mm::{MAP_ANONYMOUS, MAP_FIXED, MAP_PRIVATE, MAP_SHARED};
 use rvisor_kernel_arch::arm64::{ARM64_LAYOUT, Arm64};
 use rvisor_kernel_arch::{AddressSpaceLayout, Arch, ArchKind, Regs};
 use rvisor_kernel_core::kind::{AddressSpace, FileContent};
 use rvisor_kernel_core::{
-    DirtyFrames, Exit, ExtentRun, GuestRange, Host, HostError, HostRegion, MapSource, Platform,
-    PlatformCaps, PlatformError, Prot, RegionId, SpaceId, VcpuConfig, VcpuId, init_host,
+    Access, DirtyFrames, Exit, ExtentRun, GuestRange, Host, HostError, HostRegion, MapSource,
+    Platform, PlatformCaps, PlatformError, Prot, RegionId, SpaceId, VcpuConfig, VcpuId, init_host,
 };
 use rvisor_kernel_frames::{ExtentPool, PAGE_SIZE};
 use rvisor_kernel_mm::{MappingFlags, MappingKind, MmConfig, MmManager};
@@ -3188,4 +3188,79 @@ fn post_stop_write_before_commit_is_excluded_from_live_delta_and_present_in_next
     }
 
     teardown_sandbox(src, &thread, &[as_b, as_a], &[]);
+}
+
+/// A page whose backing was replaced by a fresh, never-written extent has a clear dirty
+/// bit and a clean-page record from the earlier snapshot. The record names another
+/// extent, so the delta must read the page and not reuse the record.
+#[test]
+fn delta_does_not_reuse_the_record_of_a_page_whose_extent_was_replaced() {
+    let store: Arc<dyn BlobStore> = Arc::new(MemoryStore::new());
+    let src = TestSandbox::new();
+    let thread = src.quiescence.register();
+    let as_a = src.mm.create_address_space(&thread).unwrap();
+    let va = 0x2300_0000u64;
+    let page_run = |sb: &TestSandbox| {
+        let runs = sb
+            .mm
+            .resident_runs_in_range(as_a, va, va + PAGE_SIZE_U64)
+            .unwrap();
+        assert_eq!(runs.len(), 1, "page is not resident: {runs:?}");
+        runs[0].1
+    };
+
+    src.mm
+        .mmap_anonymous(
+            &thread,
+            as_a,
+            va,
+            PAGE_SIZE_U64,
+            Prot::READ.union(Prot::WRITE),
+            MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED,
+        )
+        .unwrap();
+    write_bytes(&src.mm, as_a, va, &[0x5A; PAGE_SIZE]);
+    let old = page_run(&src);
+
+    let mut lineage = SnapshotLineage::new();
+    let _full = capture_spaces(
+        &src,
+        &store,
+        &[(1, as_a)],
+        CaptureOptions::durable_full(job(960), HostArch::Arm64),
+        &mut lineage,
+    );
+
+    // A read fault in a read-only mapping brings in a zero page without marking it dirty.
+    src.mm.munmap(&thread, as_a, va, PAGE_SIZE_U64).unwrap();
+    src.mm
+        .mmap_anonymous(
+            &thread,
+            as_a,
+            va,
+            PAGE_SIZE_U64,
+            Prot::READ,
+            MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED,
+        )
+        .unwrap();
+    src.mm.handle_fault(as_a, va, Access::READ).unwrap();
+    let new = page_run(&src);
+    assert_ne!(new.extent, old.extent);
+    assert!(!src.pool.is_page_dirty(new.extent, new.start_page));
+
+    let delta = capture_spaces(
+        &src,
+        &store,
+        &[(1, as_a)],
+        CaptureOptions::durable_delta(job(961), HostArch::Arm64),
+        &mut lineage,
+    );
+    assert_eq!(delta.stats.clean_pages_reused, 0);
+
+    let (dst, dst_thread, res) =
+        restore_sandbox(&store, &delta.manifest_id, RestoreOptions::resume(1));
+    let ra = res.restored_spaces[0].1;
+    assert_eq!(read_bytes(&dst.mm, ra, va, PAGE_SIZE), vec![0u8; PAGE_SIZE]);
+    teardown_sandbox(dst, &dst_thread, &[ra], &res.lazy_backing_files);
+    teardown_sandbox(src, &thread, &[as_a], &[]);
 }

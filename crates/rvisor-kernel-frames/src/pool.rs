@@ -205,8 +205,11 @@ impl BackingRegion {
         }
     }
 
-    /// Clears dirty bits for `[start_page, end_page)` when recycled pages are zeroed
-    /// for a brand-new extent (called under exclusive `PoolState` write lock).
+    /// Clears software dirty bits for `[start_page, end_page)`. Called under the
+    /// exclusive `PoolState` write lock when recycled pages are zeroed for a brand-new
+    /// extent, and under the shared `PoolState` read lock by
+    /// [`ExtentPool::clear_slice_dirty`] when the caller excludes concurrent writers
+    /// and drains on the range.
     fn clear_pages_dirty(&self, start_page: u32, end_page: u32) {
         if start_page >= end_page {
             return;
@@ -862,7 +865,9 @@ impl ExtentPool {
         Ok(())
     }
 
-    /// Clears software dirty bits for every 4 KiB page covered by `slice`.
+    /// Clears software dirty bits for every 4 KiB page covered by `slice` (software
+    /// tracking only — not hardware dirty tracking or `detached_dirty`). The caller
+    /// must exclude concurrent writers and `drain_dirty` calls on `slice`.
     pub fn clear_slice_dirty(&self, slice: ExtentSlice) -> Result<(), FrameError> {
         if slice.page_count == 0 {
             return Ok(());

@@ -2014,49 +2014,76 @@ fn live_x86_64_snapshot_restore_preserves_guest_cpu_and_rejects_incompatible() {
     );
 }
 
-fn build_shared_anon_fork_delta_guest_elf(num_pages: u64, sleep_ms: u64) -> Vec<u8> {
+const SHM_BASE: u64 = 0x2000_0000;
+const SHM_DATA_PAGES: u64 = 15;
+const SHM_PHASE: u64 = SHM_BASE + SHM_DATA_PAGES * (PAGE_SIZE as u64);
+
+/// Wait until the phase word in the shared mapping is at least `phase`.
+fn emit_wait_phase(a: &mut X86Asm, phase: u64) {
+    let (again, done) = (a.new_label(), a.new_label());
+    a.bind_label(again);
+    a.mov_r64_imm64(7, SHM_PHASE);
+    a.emit(&[0x48, 0x8B, 0x07]); // mov rax, [rdi]
+    a.mov_r64_imm64(1, phase);
+    a.emit(&[0x48, 0x39, 0xC8]); // cmp rax, rcx
+    a.jcc_rel32(0x83, done); // jae
+    a.emit_nanosleep_ms(1);
+    a.jmp_rel32(again);
+    a.bind_label(done);
+}
+
+fn emit_verify_shared_anon_pages(a: &mut X86Asm, fail_old: usize, fail_new: usize) {
+    a.emit_verify_pages(0, 3, SALT_V0, fail_old);
+    a.emit_verify_pages(3, 4, SALT_V2, fail_new);
+    a.emit_verify_pages(4, 5, SALT_V0, fail_old);
+    a.emit_verify_pages(5, 6, SALT_V1, fail_new);
+    a.emit_verify_pages(6, SHM_DATA_PAGES, SALT_V0, fail_old);
+}
+
+/// Parent and child share 15 data pages and a phase word, all written by the parent
+/// before `fork`. The host advances the phase with SIGUSR1 to the parent, whose handler
+/// increments the word. Before phase 1 the child writes page 3. After phase 1 the child
+/// rewrites page 3 and the parent writes page 5; after phase 2 both verify every page.
+fn build_shared_anon_fork_delta_guest_elf() -> Vec<u8> {
     let mut a = X86Asm::new();
-    let child_lbl = a.new_label();
-    let fail_mmap = a.new_label();
-    let fail_clone = a.new_label();
-    let fail_wait = a.new_label();
-    let fail_child_status = a.new_label();
-    let fail_child_v0 = a.new_label();
-    let fail_child_v1 = a.new_label();
-    let fail_parent_v0 = a.new_label();
-    let fail_parent_v1 = a.new_label();
+    let [child_lbl, h_usr1, restorer] = [(); 3].map(|()| a.new_label());
+    let fails: Vec<usize> = (0..9).map(|_| a.new_label()).collect();
 
-    // mmap(NULL, num_pages * 4096, PROT_READ|PROT_WRITE, MAP_SHARED|MAP_ANONYMOUS, -1, 0) -> r12
-    a.mov_r64_imm64(0, 9); // SYS_mmap
-    a.mov_r64_imm64(7, 0); // rdi = NULL
-    a.mov_r64_imm64(6, num_pages * (PAGE_SIZE as u64)); // rsi = len
-    a.mov_r64_imm64(2, 3); // rdx = PROT_READ | PROT_WRITE
-    a.mov_r64_imm64(10, 0x21); // r10 = MAP_SHARED | MAP_ANONYMOUS
-    a.mov_r64_imm64(8, u64::MAX); // r8 = -1
-    a.mov_r64_imm64(9, 0); // r9 = 0
-    a.syscall();
-    a.emit(&[0x48, 0x85, 0xC0]); // test rax, rax
-    a.jcc_rel32(0x88, fail_mmap); // js fail_mmap
-    a.emit(&[0x49, 0x89, 0xC4]); // mov r12, rax
-
-    // Initialize every page with SALT_V0 before fork.
-    a.emit_fill_pages(0, num_pages, SALT_V0);
+    for (addr, len, flags) in [
+        (SIG_ALT, SIG_ALT_SIZE + 0x2000, 0x32u64), // MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED
+        (SHM_BASE, (SHM_DATA_PAGES + 1) * (PAGE_SIZE as u64), 0x31), // MAP_SHARED | ..
+    ] {
+        a.mov_r64_imm64(0, 9); // SYS_mmap
+        a.mov_r64_imm64(7, addr);
+        a.mov_r64_imm64(6, len);
+        a.mov_r64_imm64(2, 3); // PROT_READ | PROT_WRITE
+        a.mov_r64_imm64(10, flags);
+        a.mov_r64_imm64(8, u64::MAX);
+        a.mov_r64_imm64(9, 0);
+        a.syscall();
+        a.mov_r64_imm64(1, addr);
+        a.emit(&[0x48, 0x39, 0xC8]); // cmp rax, rcx
+        a.jcc_rel32(0x85, fails[0]);
+    }
+    a.mov_r64_imm64(12, SHM_BASE);
+    a.emit_fill_pages(0, SHM_DATA_PAGES, SALT_V0);
+    emit_store_u64(&mut a, SHM_PHASE, 0);
+    emit_sigaction(&mut a, 10, h_usr1, 0, restorer);
+    emit_jump_if_rax_nonzero(&mut a, fails[1]);
 
     // clone(SIGCHLD, 0, 0, 0, 0)
-    a.mov_r64_imm64(0, 56); // SYS_clone
-    a.mov_r64_imm64(7, 17); // rdi = SIGCHLD
-    a.mov_r64_imm64(6, 0); // rsi = 0
-    a.mov_r64_imm64(2, 0); // rdx = 0
-    a.mov_r64_imm64(10, 0); // r10 = 0
-    a.mov_r64_imm64(8, 0); // r8 = 0
-    a.syscall();
+    a.mov_r64_imm64(8, 0);
+    emit_syscall4(&mut a, 56, [17, 0, 0, 0]);
     a.emit(&[0x48, 0x85, 0xC0]); // test rax, rax
-    a.jcc_rel32(0x88, fail_clone); // js fail_clone
-    a.jcc_rel32(0x84, child_lbl); // jz child
+    a.jcc_rel32(0x88, fails[2]); // js
+    a.jcc_rel32(0x84, child_lbl); // jz
 
-    // Parent: save child pid in r13, announce readiness, block in wait4 until child exits.
     a.emit(&[0x49, 0x89, 0xC5]); // mov r13, rax
     a.emit_write_stdout(b"PARENT_P0\n");
+    emit_wait_phase(&mut a, 1);
+    a.emit_fill_pages(5, 6, SALT_V1);
+    a.emit_write_stdout(b"PARENT_P1\n");
+    emit_wait_phase(&mut a, 2);
     a.emit(&[0x48, 0x83, 0xEC, 0x10]); // sub rsp, 16
     a.emit(&[0x31, 0xC0, 0x48, 0x89, 0x04, 0x24]); // xor eax, eax; mov [rsp], rax
     a.emit(&[0x4C, 0x89, 0xEF]); // mov rdi, r13
@@ -2066,49 +2093,39 @@ fn build_shared_anon_fork_delta_guest_elf(num_pages: u64, sleep_ms: u64) -> Vec<
     a.mov_r64_imm64(0, 61); // SYS_wait4
     a.syscall();
     a.emit(&[0x4C, 0x39, 0xE8]); // cmp rax, r13
-    a.jcc_rel32(0x85, fail_wait); // jne fail_wait
+    a.jcc_rel32(0x85, fails[3]);
     a.emit(&[0x8B, 0x04, 0x24]); // mov eax, [rsp]
     a.emit(&[0x85, 0xC0]); // test eax, eax
-    a.jcc_rel32(0x85, fail_child_status); // jnz fail_child_status
+    a.jcc_rel32(0x85, fails[4]);
     a.emit(&[0x48, 0x83, 0xC4, 0x10]); // add rsp, 16
-
-    // Parent verifies page 3 has the child's write (SALT_V1) and all other pages keep SALT_V0.
-    a.emit_verify_pages(0, 3, SALT_V0, fail_parent_v0);
-    a.emit_verify_pages(3, 4, SALT_V1, fail_parent_v1);
-    a.emit_verify_pages(4, num_pages, SALT_V0, fail_parent_v0);
+    emit_verify_shared_anon_pages(&mut a, fails[5], fails[6]);
     a.emit_write_stdout(b"PARENT_OK\n");
     a.emit_exit_group(0);
 
-    // Child: pause for snap 1, write page 3, pause for snap 2, verify all pages, exit 0.
     a.bind_label(child_lbl);
-    a.emit_write_stdout(b"CHILD_P0\n");
-    a.emit_nanosleep_ms(sleep_ms);
     a.emit_fill_pages(3, 4, SALT_V1);
+    a.emit_write_stdout(b"CHILD_P0\n");
+    emit_wait_phase(&mut a, 1);
+    a.emit_fill_pages(3, 4, SALT_V2);
     a.emit_write_stdout(b"CHILD_P1\n");
-    a.emit_nanosleep_ms(sleep_ms);
-    a.emit_verify_pages(0, 3, SALT_V0, fail_child_v0);
-    a.emit_verify_pages(3, 4, SALT_V1, fail_child_v1);
-    a.emit_verify_pages(4, num_pages, SALT_V0, fail_child_v0);
+    emit_wait_phase(&mut a, 2);
+    emit_verify_shared_anon_pages(&mut a, fails[7], fails[8]);
     a.emit_write_stdout(b"CHILD_OK\n");
     a.emit_exit_group(0);
 
-    a.bind_label(fail_mmap);
-    a.emit_exit_group(10);
-    a.bind_label(fail_clone);
-    a.emit_exit_group(11);
-    a.bind_label(fail_wait);
-    a.emit_exit_group(12);
-    a.bind_label(fail_child_status);
-    a.emit_exit_group(13);
-    a.bind_label(fail_child_v0);
-    a.emit_exit_group(20);
-    a.bind_label(fail_child_v1);
-    a.emit_exit_group(21);
-    a.bind_label(fail_parent_v0);
-    a.emit_exit_group(30);
-    a.bind_label(fail_parent_v1);
-    a.emit_exit_group(31);
+    a.bind_label(h_usr1);
+    a.mov_r64_imm64(7, SHM_PHASE);
+    a.emit(&[0xF0, 0x48, 0xFF, 0x07]); // lock inc qword [rdi]
+    a.emit(&[0xC3]); // ret
 
+    a.bind_label(restorer);
+    a.mov_r64_imm64(0, 15); // rt_sigreturn
+    a.syscall();
+
+    for (i, &label) in fails.iter().enumerate() {
+        a.bind_label(label);
+        a.emit_exit_group(10 + i as u64);
+    }
     a.build_elf64()
 }
 
@@ -2130,23 +2147,24 @@ fn live_x86_64_shared_anon_fork_live_delta_across_backends() {
         backends.push(PlatformBackend::Kvm);
     }
 
-    const NUM_PAGES: u64 = 16;
-    let elf = build_shared_anon_fork_delta_guest_elf(NUM_PAGES, 600);
+    // Pages 3 and 5 and the phase word change between the snapshots; the rest stay clean.
+    const CLEAN_SHARED_PAGES: u64 = SHM_DATA_PAGES - 2;
+    let elf = build_shared_anon_fork_delta_guest_elf();
+    let wait_markers = |backend: PlatformBackend, markers: [&str; 2]| {
+        for marker in markers {
+            assert!(
+                console.capture.wait_for(marker, Duration::from_secs(10)),
+                "{backend:?} missing {marker:?}: {:?}",
+                console.capture.text()
+            );
+        }
+    };
 
     for (b_idx, &backend) in backends.iter().enumerate() {
         console.capture.clear();
         let mut orig = RunningSandbox::launch_on_backend(backend, boot_from_elf(elf.clone()))
             .unwrap_or_else(|e| panic!("launch {backend:?}: {e}"));
-        assert!(
-            console
-                .capture
-                .wait_for("PARENT_P0\n", Duration::from_secs(5))
-                && console
-                    .capture
-                    .wait_for("CHILD_P0\n", Duration::from_secs(5)),
-            "{backend:?} missing P0 markers: {:?}",
-            console.capture.text()
-        );
+        wait_markers(backend, ["PARENT_P0\n", "CHILD_P0\n"]);
 
         let _snap1 = orig
             .snapshot_live(
@@ -2158,13 +2176,11 @@ fn live_x86_64_shared_anon_fork_live_delta_across_backends() {
             )
             .unwrap_or_else(|e| panic!("{backend:?} snap1 failed: {e}"));
 
-        assert!(
-            console
-                .capture
-                .wait_for("CHILD_P1\n", Duration::from_secs(5)),
-            "{backend:?} missing CHILD_P1: {:?}",
-            console.capture.text()
-        );
+        // Only now may the guest write: every store below lands on a page the first
+        // snapshot write-protected, in a process that had it writable before.
+        orig.send_signal(10)
+            .unwrap_or_else(|e| panic!("{backend:?} SIGUSR1: {e:?}"));
+        wait_markers(backend, ["PARENT_P1\n", "CHILD_P1\n"]);
 
         let snap2 = orig
             .snapshot_live(
@@ -2176,9 +2192,8 @@ fn live_x86_64_shared_anon_fork_live_delta_across_backends() {
             )
             .unwrap_or_else(|e| panic!("{backend:?} snap2 failed: {e}"));
         assert!(
-            snap2.stats.clean_pages_reused >= NUM_PAGES - 1,
-            "{backend:?} expected at least {} clean pages reused in snap2, got {:?}",
-            NUM_PAGES - 1,
+            snap2.stats.clean_pages_reused >= CLEAN_SHARED_PAGES,
+            "{backend:?} expected at least {CLEAN_SHARED_PAGES} clean pages reused in snap2, got {:?}",
             snap2.stats
         );
 
@@ -2197,6 +2212,9 @@ fn live_x86_64_shared_anon_fork_live_delta_across_backends() {
             RestoreOptions::resume(1),
         )
         .unwrap_or_else(|e| panic!("{backend:?} restore failed: {e}"));
+        restored
+            .send_signal(10)
+            .unwrap_or_else(|e| panic!("{backend:?} SIGUSR1: {e:?}"));
         let comp = restored
             .recv_completion_timeout(Duration::from_secs(10))
             .expect("restored exit");

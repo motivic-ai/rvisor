@@ -2107,7 +2107,7 @@ fn run_shared_anon_section() {
         "\n--- Section 6b: Delta after restore (LocalDirStore, {SHARED_ANON_TRIALS} trials, filter_false_dirty=on) ---"
     );
     println!(
-        "Workload note: `nothing written` and `1% rewritten` each run as the first delta on a fresh restore per trial (`(live)` runs as the first delta after a fresh full snapshot on a fresh sandbox per trial); for sparse cases `1% rewritten` rewrites 1 in 100 of the pages that were written, not of the mapping."
+        "Workload note: `nothing written` and `1% rewritten` each run as the first delta on a fresh restore per trial (`(live)` runs as the first delta after a fresh full snapshot on a fresh sandbox per trial); for sparse cases `1% rewritten` rewrites 1 in 100 of the pages that were written, not of the mapping; for `full (stop)` the guest is stopped for both `STW Pause` and `Commit`."
     );
     println!(
         "Dirty-bit note: restore leaves restored shared-anon pages clean, so the first post-restore delta copies and reads only pages written since, as a `(live)` delta does."
