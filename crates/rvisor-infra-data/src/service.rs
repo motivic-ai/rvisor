@@ -1060,6 +1060,7 @@ struct RaftCompactionTracker {
 /// gate wait and are not in `commits` or `commit_ns`.
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
 pub struct DurableTiming {
+    /// Counts waits as they enter the gate, including a wait still in progress.
     pub gate_waits: u64,
     pub gate_wait_ns: u64,
     pub commits: u64,
@@ -2136,12 +2137,16 @@ impl DataService {
         &self,
         entry: &'a ObjectEntry,
     ) -> Result<MutexGuard<'a, DurableGate>, DataError> {
-        let started = self.cfg.time_durable_writes.then(Instant::now);
+        let started = self.cfg.time_durable_writes.then(|| {
+            self.durable_timing
+                .gate_waits
+                .fetch_add(1, Ordering::Relaxed);
+            Instant::now()
+        });
         let mut gate = entry.durable_gate.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(started) = started {
-            let t = &self.durable_timing;
-            t.gate_waits.fetch_add(1, Ordering::Relaxed);
-            t.gate_wait_ns
+            self.durable_timing
+                .gate_wait_ns
                 .fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
         }
         match gate.retired {
@@ -4841,13 +4846,10 @@ impl DataService {
             let mut examined = 0usize;
             let mut wire_rows_bytes = 0usize;
             let mut last_examined: Option<&str> = None;
-            let mut stopped_early = false;
-            let mut prefix_exhausted = false;
+            let mut done = true;
 
-            let mut iter = ns_map.range::<str, _>((start_bound, Bound::Unbounded));
-            for (name, &object_id) in &mut iter {
+            for (name, &object_id) in ns_map.range::<str, _>((start_bound, Bound::Unbounded)) {
                 if !name.starts_with(name_prefix) {
-                    prefix_exhausted = true;
                     break;
                 }
                 let Some(entry) = cat
@@ -4857,6 +4859,10 @@ impl DataService {
                 else {
                     continue;
                 };
+                if selected.len() >= limit || examined >= MAX_OBJECT_SCAN_EXAMINED {
+                    done = false;
+                    break;
+                }
                 let matches_kind = filter_kind.is_none_or(|k| entry.meta.kind == k);
                 let next_rows_bytes = if matches_kind {
                     wire_rows_bytes.saturating_add(22usize.saturating_add(name.len()))
@@ -4873,7 +4879,7 @@ impl DataService {
                             name.len()
                         )));
                     }
-                    stopped_early = true;
+                    done = false;
                     break;
                 }
 
@@ -4883,18 +4889,8 @@ impl DataService {
                     wire_rows_bytes = next_rows_bytes;
                     selected.push(Arc::clone(entry));
                 }
-                if selected.len() >= limit || examined >= MAX_OBJECT_SCAN_EXAMINED {
-                    break;
-                }
             }
 
-            let done = if stopped_early {
-                false
-            } else if prefix_exhausted {
-                true
-            } else {
-                !iter.next().is_some_and(|(n, _)| n.starts_with(name_prefix))
-            };
             let cursor = last_examined.unwrap_or("").to_owned();
             (selected, cursor, done)
         };

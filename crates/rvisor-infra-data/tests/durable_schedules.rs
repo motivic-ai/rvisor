@@ -332,7 +332,10 @@ fn setup_server(
     log.snapshot.store(snapshots, Ordering::Release);
     let svc = Arc::new(
         DataService::open(
-            DataServiceConfig::default(),
+            DataServiceConfig {
+                time_durable_writes: true,
+                ..Default::default()
+            },
             log.clone(),
             Arc::new(MemoryStore::new()),
             log.clone(),
@@ -1302,7 +1305,7 @@ fn an_explicit_sync_does_not_report_a_write_that_arrived_during_its_walk() {
 
 #[test]
 fn an_open_is_not_handed_the_id_of_a_creation_that_did_not_commit() {
-    let (log, server, mut c, _) = setup_server(ObjectKind::Dict, true, false);
+    let (log, server, mut c, oid) = setup_server(ObjectKind::Dict, true, false);
     log.hold_serial.store(true, Ordering::Release);
     let mut first = client(&server);
     let req = CreateOrOpenReq::named(ObjectKind::Dict, "test", "provisional");
@@ -1317,16 +1320,63 @@ fn an_open_is_not_handed_the_id_of_a_creation_that_did_not_commit() {
     let listed = c.list_objects("test", None).unwrap();
     assert!(listed.iter().all(|o| o.name != "provisional"));
     let mut opener = client(&server);
+    let waits = server.service().durable_timing().gate_waits;
     let opening = thread::spawn(move || opener.create_or_open(&req));
-    thread::sleep(Duration::from_millis(200));
-    assert!(
-        !opening.is_finished(),
-        "an id was handed out before its creation committed"
-    );
+    // The creator holds the gate. Only the opener can start another gate wait.
+    let until = Instant::now() + Duration::from_secs(5);
+    while server.service().durable_timing().gate_waits == waits && !opening.is_finished() {
+        assert!(
+            Instant::now() < until,
+            "opener did not reach the creation gate"
+        );
+        thread::sleep(Duration::from_millis(1));
+    }
+    let reached_gate = server.service().durable_timing().gate_waits > waits;
     log.term.store(2, Ordering::Release);
     log.release.store(true, Ordering::Release);
     assert!(matches!(join(creating), Err(DataError::NotLeader { .. })));
-    // A number given out here would be given again to the next creation.
-    assert!(matches!(join(opening), Err(DataError::NotLeader { .. })));
+    let opened = join(opening);
+    let replacement = c
+        .create_or_open(&CreateOrOpenReq::named(
+            ObjectKind::Dict,
+            "test",
+            "unrelated",
+        ))
+        .unwrap();
+    assert_eq!(replacement.object_id, oid + 1);
+    let put = opened
+        .as_ref()
+        .ok()
+        .map(|handle| c.dict_put(handle.object_id, &[("key", "value")], true));
+    let len = c.dict_len(replacement.object_id, false).unwrap();
     server.shutdown();
+    assert_eq!(len, 0, "put through the provisional handle: {put:?}");
+    assert!(
+        matches!(opened, Err(DataError::NotLeader { .. })),
+        "{opened:?}"
+    );
+    assert!(
+        reached_gate,
+        "opener returned before reaching the creation gate"
+    );
+}
+
+#[test]
+fn a_pending_name_does_not_require_another_scan_page() {
+    let (log, server, mut c, oid) = setup_server(ObjectKind::Dict, true, false);
+    let mut first = client(&server);
+    log.hold_serial.store(true, Ordering::Release);
+    let creating = thread::spawn(move || {
+        first.create_or_open(&CreateOrOpenReq::named(ObjectKind::Dict, "test", "zz"))
+    });
+    wait_for(&log.entered);
+    let page = c.object_scan("test", None, "", None, 1).unwrap();
+    log.release.store(true, Ordering::Release);
+    join(creating).unwrap();
+    server.shutdown();
+
+    assert_eq!(page.entries.len(), 1);
+    assert_eq!(page.entries[0].object_id, oid);
+    assert_eq!(page.cursor, "obj");
+    assert!(page.done, "only the pending name follows the visible row");
 }
