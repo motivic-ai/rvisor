@@ -138,4 +138,4 @@ pub use queue::{Buffer, DescriptorChain, Queue};
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
-pub use ram_image::RamPiece;
+pub use ram_image::{RamImage, RamPiece};
