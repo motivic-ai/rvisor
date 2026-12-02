@@ -603,6 +603,7 @@ mod bench {
             .unwrap()
         };
         let restore = ms(start.elapsed());
+        let restored = counters(live.as_ref(), &s.store, baseline, replay_calls);
         let mut guest = prepared.start().unwrap();
         assert_eq!(command(&mut guest, "reply", "value=$((20+22))"), "42");
         let reply = ms(start.elapsed());
@@ -618,6 +619,8 @@ mod bench {
             ("plan_ms", plan_ms),
             ("prepare_ms", prepare_ms),
             ("first_reply_ms", Some(reply)),
+            ("restore_demand_faults", restored["demand_faults"]),
+            ("restore_upstream_fetches", restored["upstream_fetches"]),
         ]
         .into_iter()
         .map(|(k, v)| (k.into(), v))
