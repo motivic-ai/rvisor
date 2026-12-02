@@ -561,7 +561,7 @@ fn fork_makes_one_child_and_one_owned_manifest_however_it_is_retried() {
     assert_eq!(status, 201, "{body}");
     let parent = job_id_of(&body);
     stack.run(parent, 1);
-    let fork_path = format!("/v1/sandboxes/{}:{}/fork", parent.shard, parent.sequence);
+    let fork_path = format!("/v1/sandboxes/{parent}/fork");
     let fork = r#"{"request_id":"000000000000000000000000000000f1","tier":"spot"}"#;
     let owned = |m: &[u8; 32]| stack.log.manifest_owned(TENANT_A, m);
     let snapshots = || stack.worker.snapshots.lock().unwrap().len();
@@ -573,7 +573,7 @@ fn fork_makes_one_child_and_one_owned_manifest_however_it_is_retried() {
         (KEY_A, fork_path.as_str(), r#"{"tier":"gold"}"#, 400),
         (KEY_A, fork_path.as_str(), names_a_manifest.as_str(), 400),
         (KEY_B, fork_path.as_str(), fork, 404),
-        (KEY_A, "/v1/sandboxes/0:999/fork", fork, 404),
+        (KEY_A, "/v1/sandboxes/job-00000000000000z7/fork", fork, 404),
     ] {
         let (status, resp) = stack.post_as(key, path, body);
         assert_eq!(status, expected, "{path} {body}: {resp}");
@@ -658,7 +658,7 @@ fn fork_retried_where_no_front_remembers_it_still_makes_one_child() {
         .create_request
         .unwrap()
         .tenant_id;
-    let fork_path = format!("/v1/sandboxes/{}:{}/fork", parent.shard, parent.sequence);
+    let fork_path = format!("/v1/sandboxes/{parent}/fork");
     let fork = r#"{"request_id":"000000000000000000000000000000d1"}"#;
 
     stack.worker.set_manifest(m1);
@@ -690,7 +690,7 @@ fn fork_that_fails_records_nothing_and_can_be_retried() {
     );
     assert_eq!(status, 201, "{body}");
     let parent = job_id_of(&body);
-    let fork_path = format!("/v1/sandboxes/{}:{}/fork", parent.shard, parent.sequence);
+    let fork_path = format!("/v1/sandboxes/{parent}/fork");
     let fork = r#"{"request_id":"000000000000000000000000000000e1"}"#;
     let nothing_made = || {
         assert_eq!(stack.log.list_jobs().len(), 1);

@@ -1273,7 +1273,7 @@ fn handle_fork(
             404,
             "Not Found",
             "not_found",
-            &format!("sandbox {} not found", format_job_id(parent)),
+            &format!("sandbox {parent} not found"),
         );
     };
     let invalid =
