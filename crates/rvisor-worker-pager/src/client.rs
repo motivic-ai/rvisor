@@ -46,6 +46,7 @@ const fn request_uses_spin_budget(req: &PagerRequest) -> bool {
     match req {
         PagerRequest::Hello { .. }
         | PagerRequest::ResolveBlob { .. }
+        | PagerRequest::QueryBlobPresence { .. }
         | PagerRequest::ResolveExternal { .. }
         | PagerRequest::UnpinBlob { .. }
         | PagerRequest::RedeclarePins { .. }
@@ -180,7 +181,7 @@ impl PagerClient {
         Ok(Self {
             job_id,
             endpoint,
-            negotiated_version: PAGER_PROTO_VERSION,
+            negotiated_version: MIN_PAGER_PROTO_VERSION,
             next_req_id: 1,
             socket_path,
             ring_cfg,
@@ -265,6 +266,61 @@ impl PagerClient {
             PagerResponse::Error { code, message } => Err(PagerError::from_wire(code, message)),
             other => Err(PagerError::Protocol(format!(
                 "unexpected response to ResolveBlob: {other:?}"
+            ))),
+        }
+    }
+
+    /// Query what of `[offset, offset + len)` of a content-addressed blob is already cached
+    /// without triggering any upstream fetch.
+    ///
+    /// Returns `Ok(Some(range))` with the first contiguous present span intersecting
+    /// `[offset, offset + len)`, or `Ok(None)` if no unit in the range is cached.
+    ///
+    /// # Pinning and budget accounting
+    ///
+    /// A cache miss (`Ok(None)`) neither pins the blob nor charges job/tenant budgets. A hit
+    /// (`Ok(Some(_))`) pins `blob_id` for this job (recording it in [`Self::held_pins`]) and
+    /// charges the job and tenant cache budgets under the daemon's configured
+    /// [`crate::CacheAccountingMode`] (full blob size by default). If a caller plans a warm
+    /// image across many blobs and hits [`PagerError::QuotaExceeded`] partway through, blobs
+    /// pinned by earlier hits stay in [`Self::held_pins`] and charged until unpinned or the
+    /// client disconnects (releasing pins) and the sandbox is unregistered (releasing job
+    /// charges).
+    pub fn query_blob_presence(
+        &mut self,
+        blob_id: BlobId,
+        offset: u64,
+        len: u64,
+    ) -> Result<Option<ResolvedRange>, PagerError> {
+        let req = PagerRequest::QueryBlobPresence {
+            blob_id,
+            offset,
+            len,
+        };
+        let (resp, fd_opt) = self.call(&req, None)?;
+        match resp {
+            PagerResponse::Resolved {
+                present_offset,
+                present_len,
+                total_len,
+            } => {
+                let fd = fd_opt.ok_or_else(|| {
+                    PagerError::Protocol(
+                        "QueryBlobPresence Resolved response missing cache file descriptor".into(),
+                    )
+                })?;
+                self.held_pins.insert(blob_id);
+                Ok(Some(ResolvedRange {
+                    file: File::from(fd),
+                    present_offset,
+                    present_len,
+                    total_len,
+                }))
+            }
+            PagerResponse::NotPresent => Ok(None),
+            PagerResponse::Error { code, message } => Err(PagerError::from_wire(code, message)),
+            other => Err(PagerError::Protocol(format!(
+                "unexpected response to QueryBlobPresence: {other:?}"
             ))),
         }
     }
@@ -504,7 +560,7 @@ impl PagerClient {
         self.endpoint.close();
         apply_client_spin_budget(&mut new_endpoint);
         self.endpoint = new_endpoint;
-        self.negotiated_version = PAGER_PROTO_VERSION;
+        self.negotiated_version = MIN_PAGER_PROTO_VERSION;
         self.perform_hello()?;
         let pins: Vec<BlobId> = self.held_pins.iter().copied().collect();
         self.redeclare_pins(&pins)?;
@@ -628,6 +684,11 @@ mod tests {
                 job_id: JobId::new(1, 1),
             },
             PagerRequest::ResolveBlob {
+                blob_id,
+                offset: 0,
+                len: 4096,
+            },
+            PagerRequest::QueryBlobPresence {
                 blob_id,
                 offset: 0,
                 len: 4096,
