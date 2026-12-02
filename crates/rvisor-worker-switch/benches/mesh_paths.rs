@@ -1508,17 +1508,7 @@ fn run_role_a(
             build_ipv6_udp_packet(ip_a, ip_b_remote, SRC_PORT, DST_PORT, &[0xA5; BULK_PAYLOAD]);
         let sent_remote = sandbox_blast(&mut nic_a, &bulk_pkt_remote, p.bulk_secs, p.busy_poll)?;
         wait_switch_mesh_forwarded(&sw1, sw1_before.mesh_forwarded_frames, sent_remote)?;
-        if !wait_counter_quiet(
-            || {
-                sw1.stats()
-                    .tunnel_tx_datagrams
-                    .saturating_sub(sw1_before.tunnel_tx_datagrams)
-            },
-            Some(sent_remote),
-            Duration::from_millis(5),
-        ) {
-            return Err("switch 1 tunnel TX did not drain within drain deadline".to_owned());
-        }
+        wait_switch_tunnel_handed(&sw1, &sw1_before, sent_remote)?;
         let sw1_after = RouteCounters::from_stats(&sw1.stats());
         let d_cw1_bulk = RouteCounters::delta(sw1_before, sw1_after);
 
@@ -1623,6 +1613,27 @@ fn wait_switch_mesh_forwarded(sw: &Switch, before: u64, expected: u64) -> Res<()
     ))
 }
 
+// A forwarded frame is counted before its datagram leaves the batch; wait for every one to be
+// counted as sent or failed.
+fn wait_switch_tunnel_handed(sw: &Switch, before: &RouteCounters, expected: u64) -> Res<()> {
+    let handed = || {
+        let s = sw.stats();
+        (s.tunnel_tx_datagrams + s.tunnel_tx_failed_datagrams)
+            .saturating_sub(before.tunnel_tx_datagrams + before.tunnel_tx_failed_datagrams)
+    };
+    let end = Instant::now() + DRAIN_DEADLINE;
+    while Instant::now() < end {
+        if handed() >= expected {
+            return Ok(());
+        }
+        thread::sleep(Duration::from_millis(1));
+    }
+    Err(format!(
+        "switch 1 drain timeout: tun_tx + tx_failed grew by {}, expected {expected}",
+        handed()
+    ))
+}
+
 fn quiet_drain_nic(nic: &mut WardenShmNicHandle) {
     thread::sleep(QUIET_WINDOW);
     let mut scratch = Vec::new();
@@ -1700,19 +1711,26 @@ fn verify_cross_worker_rtt(
             d1.local_forwarded_frames, d2.local_forwarded_frames
         ));
     }
-    if d1.mesh_forwarded_frames != a_sent || d1.tunnel_tx_datagrams != a_sent {
+    if d1.mesh_forwarded_frames != a_sent
+        || d1.tunnel_tx_datagrams != a_sent
+        || d1.tunnel_tx_failed_datagrams != 0
+    {
         return Err(format!(
-            "cross-worker rtt sw1 tx mismatch: expected mesh=tun_tx={a_sent}, got mesh={} tun_tx={}",
-            d1.mesh_forwarded_frames, d1.tunnel_tx_datagrams
+            "cross-worker rtt sw1 tx mismatch: expected mesh=tun_tx={a_sent} tx_failed=0, got mesh={} tun_tx={} tx_failed={}",
+            d1.mesh_forwarded_frames, d1.tunnel_tx_datagrams, d1.tunnel_tx_failed_datagrams
         ));
     }
     if d2.tunnel_rx_datagrams != b_echoed
         || d2.mesh_forwarded_frames != b_echoed
         || d2.tunnel_tx_datagrams != b_echoed
+        || d2.tunnel_tx_failed_datagrams != 0
     {
         return Err(format!(
-            "cross-worker rtt sw2 mismatch: expected tun_rx=mesh=tun_tx={b_echoed}, got tun_rx={} mesh={} tun_tx={}",
-            d2.tunnel_rx_datagrams, d2.mesh_forwarded_frames, d2.tunnel_tx_datagrams
+            "cross-worker rtt sw2 mismatch: expected tun_rx=mesh=tun_tx={b_echoed} tx_failed=0, got tun_rx={} mesh={} tun_tx={} tx_failed={}",
+            d2.tunnel_rx_datagrams,
+            d2.mesh_forwarded_frames,
+            d2.tunnel_tx_datagrams,
+            d2.tunnel_tx_failed_datagrams
         ));
     }
     if d1.tunnel_rx_datagrams < a_recv || d1.tunnel_rx_datagrams > d2.tunnel_tx_datagrams {
@@ -1750,17 +1768,29 @@ fn verify_cross_worker_bulk(
             d1.mesh_forwarded_frames
         ));
     }
-    if d1.tunnel_tx_datagrams == 0 || d1.tunnel_tx_datagrams + d1.tunnel_tx_failed_datagrams != sent
-    {
+    if d1.tunnel_tx_datagrams + d1.tunnel_tx_failed_datagrams != sent {
         return Err(format!(
             "cross-worker bulk sw1 tun_tx={} + tx_failed={} != sent={sent}",
             d1.tunnel_tx_datagrams, d1.tunnel_tx_failed_datagrams
         ));
     }
-    if d1.tunnel_rx_datagrams != 0 || d2.tunnel_tx_datagrams != 0 || d2.mesh_forwarded_frames != 0 {
+    if d1.tunnel_tx_datagrams == 0 {
         return Err(format!(
-            "cross-worker bulk unexpected reverse traffic: sw1_tun_rx={} sw2_tun_tx={} sw2_mesh={}",
-            d1.tunnel_rx_datagrams, d2.tunnel_tx_datagrams, d2.mesh_forwarded_frames
+            "cross-worker bulk sw1 sent nothing on the tunnel (tx_failed={})",
+            d1.tunnel_tx_failed_datagrams
+        ));
+    }
+    if d1.tunnel_rx_datagrams != 0
+        || d2.tunnel_tx_datagrams != 0
+        || d2.tunnel_tx_failed_datagrams != 0
+        || d2.mesh_forwarded_frames != 0
+    {
+        return Err(format!(
+            "cross-worker bulk unexpected reverse traffic: sw1_tun_rx={} sw2_tun_tx={} sw2_tx_failed={} sw2_mesh={}",
+            d1.tunnel_rx_datagrams,
+            d2.tunnel_tx_datagrams,
+            d2.tunnel_tx_failed_datagrams,
+            d2.mesh_forwarded_frames
         ));
     }
     if received == 0 || received > sent {
