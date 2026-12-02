@@ -139,6 +139,9 @@ impl StopTheWorldCoordinator {
     /// - If `timeout` expires before all tasks park (e.g. a long `WaitKind::Short`
     ///   wait), clears stop flags, resumes all already-parked tasks, and returns
     ///   `Err(StopWorldError::TimedOut)` without aborting the `Short` wait.
+    /// - A stop that succeeds saw no task created by a task during its scan. A thread that
+    ///   is not a task is not parked by this call: the caller keeps such threads from
+    ///   creating tasks during the stop and until the guard is dropped.
     pub fn stop_the_world<'a>(
         &'a self,
         tasks: &'a TaskTables,
