@@ -364,6 +364,7 @@ mod tests {
                 console: ConsoleConfig {
                     output_capacity: 0,
                     input_capacity: 64,
+                    input_queue_size: crate::console::DEFAULT_INPUT_QUEUE_SIZE,
                 },
                 root_disk: None,
                 output_capacity: 0,
@@ -380,6 +381,7 @@ mod tests {
                 console: ConsoleConfig {
                     output_capacity: 64,
                     input_capacity: 0,
+                    input_queue_size: crate::console::DEFAULT_INPUT_QUEUE_SIZE,
                 },
                 root_disk: None,
                 output_capacity: 0,

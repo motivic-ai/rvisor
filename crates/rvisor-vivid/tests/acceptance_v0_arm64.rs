@@ -23,7 +23,7 @@ use rvisor_vivid::arm64::layout::{
 };
 use rvisor_vivid::arm64::{Arm64Machine, ConsoleConfig, MachineConfig, MachineExit};
 use rvisor_vivid::block::{Block, BlockBackend, FileBlockBackend};
-use rvisor_vivid::{Error, GuestAddress};
+use rvisor_vivid::{Error, GuestAddress, console};
 
 // Deadlines sized for KVM running inside QEMU TCG emulated EL2.
 const TINY_DEADLINE: Duration = Duration::from_secs(60);
@@ -594,6 +594,7 @@ fn tiny_config(vcpus: u8) -> MachineConfig {
         console: ConsoleConfig {
             output_capacity: 4096,
             input_capacity: 4096,
+            input_queue_size: console::DEFAULT_INPUT_QUEUE_SIZE,
         },
         root_disk: None,
         output_capacity: 0,
@@ -1213,6 +1214,7 @@ fn linux_boots_to_user_space_with_its_root_on_virtio_block() {
                 console: ConsoleConfig {
                     output_capacity: 64 * 1024,
                     input_capacity: 4096,
+                    input_queue_size: console::DEFAULT_INPUT_QUEUE_SIZE,
                 },
                 root_disk: Some(block),
                 output_capacity: 0,
@@ -1262,6 +1264,7 @@ fn linux_boots_to_user_space_with_its_root_on_virtio_block() {
                 console: ConsoleConfig {
                     output_capacity: 64 * 1024,
                     input_capacity: 4096,
+                    input_queue_size: console::DEFAULT_INPUT_QUEUE_SIZE,
                 },
                 root_disk: Some(block),
                 output_capacity: 0,
@@ -1328,6 +1331,7 @@ fn every_configured_vcpu_comes_online_in_the_guest() {
                 console: ConsoleConfig {
                     output_capacity: 64 * 1024,
                     input_capacity: 4096,
+                    input_queue_size: console::DEFAULT_INPUT_QUEUE_SIZE,
                 },
                 root_disk: Some(block),
                 output_capacity: 0,
@@ -1395,6 +1399,7 @@ fn linux_console_input_runs_shell_commands_poweroff_and_reboot() {
                 console: ConsoleConfig {
                     output_capacity: 64 * 1024,
                     input_capacity: 4096,
+                    input_queue_size: console::DEFAULT_INPUT_QUEUE_SIZE,
                 },
                 root_disk: Some(block),
                 output_capacity: 0,
@@ -1485,6 +1490,7 @@ fn linux_console_input_runs_shell_commands_poweroff_and_reboot() {
                 console: ConsoleConfig {
                     output_capacity: 64 * 1024,
                     input_capacity: 4096,
+                    input_queue_size: console::DEFAULT_INPUT_QUEUE_SIZE,
                 },
                 root_disk: Some(block),
                 output_capacity: 0,
@@ -1719,6 +1725,7 @@ fn pause_stops_every_vcpu_and_device_and_resume_continues() {
             console: ConsoleConfig {
                 output_capacity: 64 * 1024,
                 input_capacity: 4096,
+                input_queue_size: console::DEFAULT_INPUT_QUEUE_SIZE,
             },
             root_disk: Some(block),
             output_capacity: 0,
