@@ -3517,13 +3517,14 @@ is not part of this record.
   pass, with the destination's first launch following the source's last.
 
 The live checkpoint is restored as well (`live_restore_to_verified_ms`). Every completed restore in this record passed
-the full check with no mismatch, and all five invocations exited 0.
+the full check with no mismatch, and all five invocations of this first record exited 0.
 
 **Snapshot page cache.** In the `dropped` columns the harness drops, before each restore, the page cache of every file
 the store has gained since the guest image was imported (`posix_fadvise(POSIX_FADV_DONTNEED)` after an `fsync`,
 file by file; nothing else on the host is touched). `cache_dropped_bytes` is the size of that set and grows with each
-repeat. The guest image stays cached. In the `kept` columns nothing is dropped, so the restore reads what was written
-seconds earlier from memory. `restore_disk_read_bytes` shows which of the two a row was.
+repeat. The guest image is not dropped. In the `kept` columns nothing is dropped, and at 1 GiB and 4 GiB the restore
+read what was written seconds earlier from memory. `restore_disk_read_bytes` shows which of the two a row was; "kept"
+says that the harness dropped nothing, not that every page stayed (the 40 GiB invocations below).
 
 ### Scores (median `[min .. max]` over 3 repeats; ms)
 
@@ -3531,10 +3532,10 @@ seconds earlier from memory. `restore_disk_read_bytes` shows which of the two a 
 |---|---|---|---|---|
 | native `live_interruption_ms` | 1,396 [1,371 .. 1,469] | 1,393 [1,379 .. 1,396] | 5,177 [5,150 .. 5,198] | 5,176 [5,170 .. 5,182] |
 | Warden `live_interruption_ms` | 4,855 [4,177 .. 4,882] | 4,514 [4,261 .. 4,823] | 11,971 [11,784 .. 14,462] | 13,900 [12,454 .. 14,257] |
-| Warden `stop_to_durable_ms` | 4,503 [4,370 .. 4,642] | 4,305 [3,909 .. 4,484] | 13,543 [11,747 .. 13,559] | 13,656 [11,642 .. 13,699] |
-| Warden `restore_to_ready_ms` | 10,467 [10,440 .. 10,769] | 3,842 [3,837 .. 4,101] | 34,373 [34,267 .. 36,400] | 8,199 [8,016 .. 8,786] |
+| Warden `stop_to_durable_ms` | 4,503 [4,370 .. 4,642] | 4,305 [3,909 .. 4,484] | 13,543 [11,747 .. 13,559] | 13,656 [11,642 .. 13,700] |
+| Warden `restore_to_ready_ms` | 10,467 [10,440 .. 10,769] | 3,842 [3,837 .. 4,101] | 34,373 [34,267 .. 36,400] | 8,199 [8,017 .. 8,786] |
 | Warden `restore_to_verified_ms` | 11,816 [11,790 .. 12,161] | 5,189 [5,182 .. 5,450] | 39,588 [39,447 .. 41,607] | 13,404 [13,222 .. 14,617] |
-| Warden `live_restore_to_verified_ms` | 12,250 [12,086 .. 12,292] | 5,196 [4,905 .. 5,260] | 40,009 [39,802 .. 40,523] | 13,350 [13,239 .. 14,295] |
+| Warden `live_restore_to_verified_ms` | 12,250 [12,086 .. 12,292] | 5,196 [4,905 .. 5,260] | 40,009 [39,802 .. 40,524] | 13,350 [13,239 .. 14,295] |
 
 ### Diagnostics from the same runs (median `[min .. max]` for the times; the median alone for counters and sizes, which vary by at most 0.3% between repeats)
 
@@ -3542,10 +3543,10 @@ seconds earlier from memory. `restore_disk_read_bytes` shows which of the two a 
 |---|---|---|---|---|
 | native `live_request_to_ack_ms` | 1,391 [1,382 .. 1,406] | 1,406 [1,392 .. 1,407] | 3,495 [3,420 .. 3,538] | 3,549 [3,457 .. 3,551] |
 | native `driver_checkpoint_ms` | 904 [899 .. 919] | 902 [899 .. 916] | 2,391 [2,359 .. 2,429] | 2,375 [2,360 .. 2,405] |
-| native `driver_restore_ms` | 450 [446 .. 450] | 455 [453 .. 466] | 1,064 [1,019 .. 1,067] | 1,103 [1,055 .. 1,132] |
-| Warden `live_request_to_ack_ms` | 4,891 [4,216 .. 4,918] | 4,549 [4,300 .. 4,858] | 12,008 [11,817 .. 14,489] | 13,927 [12,489 .. 14,283] |
+| native `driver_restore_ms` | 450 [446 .. 450] | 455 [453 .. 466] | 1,064 [1,019 .. 1,067] | 1,104 [1,055 .. 1,132] |
+| Warden `live_request_to_ack_ms` | 4,891 [4,216 .. 4,918] | 4,549 [4,300 .. 4,859] | 12,008 [11,818 .. 14,489] | 13,927 [12,489 .. 14,284] |
 | Warden `live_request_to_durable_ms` | 5,181 [5,156 .. 6,334] | 5,911 [5,121 .. 6,466] | 16,176 [14,767 .. 16,939] | 14,549 [14,182 .. 17,407] |
-| Warden `stop_request_to_ack_ms` | 3,198 [3,059 .. 3,319] | 3,185 [2,972 .. 3,684] | 9,345 [9,267 .. 11,459] | 9,522 [9,463 .. 11,417] |
+| Warden `stop_request_to_ack_ms` | 3,198 [3,059 .. 3,319] | 3,185 [2,972 .. 3,684] | 9,346 [9,267 .. 11,459] | 9,523 [9,463 .. 11,417] |
 | Warden `helper_resume_ms` | 10,381 [10,359 .. 10,686] | 3,795 [3,789 .. 4,052] | 34,282 [34,186 .. 36,308] | 8,151 [7,966 .. 8,738] |
 | Warden `stop_snapshot_bytes` | 1,052 MiB | 1,052 MiB | 4,124 MiB | 4,124 MiB |
 | Warden `backing_page_in_calls` | 115,249 | 115,252 | 127,537 | 127,540 |
@@ -3556,7 +3557,7 @@ seconds earlier from memory. `restore_disk_read_bytes` shows which of the two a 
 | Warden `restore_read_call_bytes` | 1,054 MiB | 1,054 MiB | 4,126 MiB | 4,126 MiB |
 | Warden `restore_disk_read_bytes` | 1,039 MiB | 0 MiB | 4,111 MiB | 0 MiB |
 | Warden `cache_dropped_bytes` | 3,127 MiB [2,085 MiB .. 4,167 MiB] | 0 MiB | 12,341 MiB [8,229 MiB .. 16,454 MiB] | 0 MiB |
-| native `source_peak_rss_bytes` | 1,667 MiB | 1,667 MiB | 4,739 MiB | 4,739 MiB |
+| native `source_peak_rss_bytes` | 1,667 MiB | 1,667 MiB | 4,739 MiB | 4,740 MiB |
 | Warden `source_peak_rss_bytes` | 3,078 MiB | 3,078 MiB | 10,106 MiB | 10,107 MiB |
 | Warden `restore_peak_rss_bytes` | 2,719 MiB | 2,719 MiB | 8,868 MiB | 8,867 MiB |
 
@@ -3579,7 +3580,7 @@ Counters and sizes are medians, as above. 1 GiB of device memory:
 
 | | before, dropped (n=1) | after, dropped (n=3) | before, kept (n=3) | after, kept (n=3) |
 |---|---|---|---|---|
-| `restore_to_ready_ms` | 160,431 | 10,767 [10,391 .. 11,085] | 20,928 [20,443 .. 22,765] | 3,802 [3,759 .. 4,029] |
+| `restore_to_ready_ms` | 160,431 | 10,767 [10,391 .. 11,085] | 20,928 [20,443 .. 22,765] | 3,802 [3,759 .. 4,030] |
 | `restore_to_verified_ms` | 161,791 | 12,119 [11,743 .. 12,437] | 22,270 [21,794 .. 24,113] | 5,148 [5,106 .. 5,376] |
 | `helper_resume_ms` | 160,347 | 10,684 [10,304 .. 10,996] | 20,880 [20,393 .. 22,715] | 3,753 [3,711 .. 3,980] |
 | `backing_page_in_calls` | 342,062 | 115,249 | 342,070 | 115,252 |
@@ -3615,9 +3616,11 @@ Counters and sizes are medians, as above. 1 GiB of device memory:
 ### 16 GiB and 40 GiB, the probe's full check, and memory counted once (same day, later commits)
 
 Run after the record above on the same host, with nothing else of this benchmark's author running but the samplers
-named below. Every invocation is `cargo xtask bench gpu-parity --columns native,warden --vram-sizes <size> --runs 1 [--keep-cache]` unless it says
-`--columns warden`; one repeat per invocation at these sizes because a repeat leaves two snapshots of the device
-memory in the store.
+named below, and with the same toolchain and build profile (`rustc 1.100.0`, `nvcc` 13.4.92, both read again on the
+host after these runs; the three lines are with the checks' output below). Every invocation is
+`cargo xtask bench gpu-parity --columns native,warden --vram-sizes <size> --runs 1 [--keep-cache] --json <out>/<name>.json`
+unless it says `--columns warden`; one repeat per invocation at these sizes because a repeat leaves two snapshots of
+the device memory in the store.
 
 | invocations | commit | what |
 |---|---|---|
@@ -3626,12 +3629,13 @@ memory in the store.
 | 40 GiB kept, then 40 GiB dropped | `3cb5fc3a80451c472d67ad19a4113fdcf53dc258` | the 40 GiB rows |
 | 40 GiB kept, `--columns warden` | `3cb5fc3a` | the page-cache residency series |
 | 64 MiB, 4 GiB kept, 16 GiB kept | `075b473000a944a8421dd7dd0bc83195fb7ba721` | the full-check and `Pss` rows |
-| 40 GiB dropped, then 40 GiB kept, `--columns warden` | `c7a5646adb71149696610e56c720177ddae2c9af` | the helper's time on a failed resume; `Pss` at 40 GiB; reclaim counters |
+| 64 MiB dropped, 40 GiB dropped, then 40 GiB kept, all `--columns warden` | `c7a5646adb71149696610e56c720177ddae2c9af` | the helper's time on a failed resume; `Pss` at 40 GiB; reclaim counters |
 
 Between those commits only the harness changed, and the two lines the warden prints about the helper's resume.
 `963f0507` stops requiring the source warden to outlive the harness's own `fsync` of a stop snapshot (the warden ends a
-stopped sandbox by itself after 5 s, and at 16 GiB the `fsync` takes about 16 s; the first two 16 GiB attempts, at
-`22749e04`, failed on that with `write control frame: Broken pipe` after both checkpoints had succeeded).
+stopped sandbox by itself after 5 s, and at 16 GiB the stop acknowledgement to the harness's durable timestamp is
+15.0 to 16.2 s in the six invocations below; the first two 16 GiB attempts, at `22749e04`, failed with
+`write control frame: Broken pipe` after both checkpoints had succeeded; their output is in the raw output below).
 `3cb5fc3a` makes the harness wait 600 s on the control socket instead of 180 s, which is also the warden's limit on the
 guest helper: the first 40 GiB attempt ended with the harness's `read control header failed: Resource temporarily
 unavailable` in place of an answer from the warden.
@@ -3639,19 +3643,20 @@ unavailable` in place of an answer from the warden.
 Checks on the same host before the runs at each of those commits: `cargo fmt --all -- --check` exit 0 and
 `cargo xtask check` exit 0 at all five; `cargo xtask test rvisor-bench gpu` exit 0 (51 + 7 + 8 passed at `963f0507`,
 53 + 7 + 8 at the later four); `cargo xtask test xtask` exit 0 (35 passed) at `075b4730`;
-`cargo xtask test rvisor-warden gpu_helper` exit 0 (11 passed) at the last.
+`cargo xtask test rvisor-warden gpu_helper` exit 0 (11 passed) at the last. The output of those checks is in the raw
+output below.
 
 #### Scores and diagnostics (median `[min .. max]` where there are three invocations; ms)
 
 | | 16 GiB, dropped (n=3) | 16 GiB, kept (n=3) | 40 GiB, kept (n=1) | 40 GiB, dropped (n=1) |
 |---|---|---|---|---|
-| native `live_interruption_ms` | 20,498 [20,491 .. 20,545] | 20,490 [20,490 .. 20,504] | 51,294 | 51,461 |
-| Warden `live_interruption_ms` | 42,687 [41,575 .. 43,421] | 41,468 [40,988 .. 41,990] | 97,054 | 99,571 |
-| Warden `stop_to_durable_ms` | 50,165 [48,469 .. 50,742] | 49,700 [49,420 .. 50,708] | 105,273 | 103,263 |
+| native `live_interruption_ms` | 20,499 [20,491 .. 20,545] | 20,490 [20,490 .. 20,504] | 51,294 | 51,461 |
+| Warden `live_interruption_ms` | 42,687 [41,575 .. 43,421] | 41,468 [40,989 .. 41,990] | 97,054 | 99,571 |
+| Warden `stop_to_durable_ms` | 50,166 [48,469 .. 50,742] | 49,700 [49,420 .. 50,708] | 105,273 | 103,263 |
 | Warden `restore_to_ready_ms` | 129,945 [128,425 .. 131,887] | 25,205 [24,983 .. 25,463] | 58,180 | failed |
 | Warden `restore_to_verified_ms` | 150,497 [148,944 .. 152,501] | 45,992 [45,643 .. 47,934] | 112,268 | failed |
-| Warden `live_restore_to_ready_ms` | 132,190 [127,701 .. 132,481] | 27,138 [24,238 .. 28,025] | 178,533 | failed |
-| Warden `live_restore_to_verified_ms` | 154,123 [149,473 .. 154,368] | 47,809 [44,738 .. 48,514] | 230,080 | failed |
+| Warden `live_restore_to_ready_ms` | 132,190 [127,701 .. 132,481] | 27,138 [24,238 .. 28,026] | 178,533 | not run |
+| Warden `live_restore_to_verified_ms` | 154,123 [149,473 .. 154,368] | 47,809 [44,738 .. 48,514] | 230,080 | not run |
 | native `live_request_to_ack_ms` | 11,799 [11,675 .. 11,987] | 11,762 [11,648 .. 12,026] | 27,671 | 27,642 |
 | native `driver_checkpoint_ms` | 8,242 [8,148 .. 8,361] | 8,170 [8,144 .. 8,440] | 19,264 | 19,292 |
 | native `driver_restore_ms` | 3,473 [3,445 .. 3,543] | 3,503 [3,419 .. 3,510] | 8,244 | 8,184 |
@@ -3663,15 +3668,19 @@ Checks on the same host before the runs at each of those commits: `cargo fmt --a
 | Warden `backing_blob_reads` | 65,650 [65,649 .. 65,650] | 65,653 | 163,957 | failed |
 | Warden `backing_read_bytes` | 16,392 MiB [16,392 MiB .. 16,392 MiB] | 16,393 MiB | 40,969 MiB | failed |
 | Warden `restore_disk_read_bytes` | 16,400 MiB | 0 MiB | 6 MiB | failed |
-| Warden `cache_dropped_bytes` | 32,805 MiB | 0 MiB | 0 MiB | 81,958 MiB |
+| Warden `cache_dropped_bytes` | 32,806 MiB | 0 MiB | 0 MiB | 81,958 MiB |
 
-The 40 GiB dropped column is one invocation whose restore failed; its live and stop rows are from that invocation
-and its restore rows say so. The warden's answer was `StartFromManifest failed (-14):
+The 40 GiB dropped column is one invocation whose restore from the stop snapshot failed, so the restore of its live
+snapshot was not run. Its live and stop rows are what that repeat had recorded when it failed: the scoreboard's table
+leaves a failed repeat out, and the figures are in its row of the `--json` file, copied into the raw output below. The warden's answer was `StartFromManifest failed (-14):
 GPU setup failed: GPU resume failed: checkpoint helper timed out (sandbox exec: Connection timed out (os error 110))`.
 The last invocation of that kind, at the last commit, where the warden reports a failed resume as well, gave
-`GPU checkpoint resume failed after 180005 ms` with 23,062 MiB of the snapshot's 40,969 MiB read from the store in
-92,303 reads; the warden's storage reads, sampled every 5 s beside the run, were still growing by about 131 MiB/s at
-the cut. The limit ended a restore that was 56% through and not slowing down.
+`GPU checkpoint resume failed after 180005 ms` with `bytes_read=24182505472` (23,062 MiB) in 92,303 reads. Every
+completed restore of a stop snapshot of this size read 40,969 MiB that way (`backing_read_bytes` of the three kept
+invocations, and of the first attempt before it failed in the harness), so the helper was cut off with 56% of that
+volume read. The destination warden's `read_bytes`, sampled every
+5 s beside the run (the samples are in the raw output below), grew by 127 to 133 MiB/s in each of the six
+windows of about 26 s between 14:08:00 and 14:10:39, and stood at 23,068 MiB from 14:10:55, its last increase.
 
 #### The probe's first full check (ms; one invocation per size, cache kept)
 
@@ -3682,49 +3691,67 @@ the cut. The limit ended a restore that was 56% through and not slowing down.
 | Warden `restore_full_check_ms` | 5,194 | 20,491 | 54,090 |
 
 `restore_to_verified_ms` less `restore_to_ready_ms` is this check: a device-to-host copy of all device memory in
-64 MiB pieces and a byte loop, in the probe. It costs the same natively.
+64 MiB pieces and a byte loop, in the probe. The native column's check and the Warden destination's are within 1.1%
+of each other at 4 GiB and 16 GiB, and the destination's is 6.0% longer at 40 GiB; one invocation per size, so there
+is no spread to set those differences against. At these commits the Warden source's row would have taken a
+destination's check had the source logged none (fixed in `519a1385`); in each invocation here it differs from the
+destination's row, so it is the source's own.
 
 #### Memory (one invocation per size, cache kept)
 
 | | 4 GiB | 16 GiB | 40 GiB (`--columns warden`) |
 |---|---|---|---|
 | native `source_peak_rss_bytes` | 4,740 MiB | 17,028 MiB |  |
-| Warden `source_pss_bytes` | 4,785 MiB | 18,786 MiB | 46,047 MiB |
+| Warden `source_pss_bytes` | 4,786 MiB | 18,786 MiB | 46,048 MiB |
 | Warden `restore_pss_bytes` | 4,258 MiB | 16,557 MiB | 41,183 MiB |
 | Warden `source_peak_rss_bytes` | 10,108 MiB | 38,101 MiB | 92,641 MiB |
 | Warden `restore_peak_rss_bytes` | 8,868 MiB | 33,456 MiB | 82,663 MiB |
 
 `source_peak_rss_bytes` and `restore_peak_rss_bytes` are sums of `VmHWM` over the runtime's process tree. Under Warden
 the warden process and the stub that runs the guest both map the guest's memory, so those sums count it twice; during
-the 40 GiB stop snapshot the two processes had 40,798 MiB and 41,014 MiB of RSS while the whole host had 41,342 MiB of
-shared memory. The `Pss` rows count a shared page once. The native probe is one process, so its peak RSS is the figure
-to set beside them (41,603 MiB at 40 GiB, from the kept
-invocation that had the native column).
+the last 40 GiB invocation's stop snapshot (14:16:40 in its sampler output below) the two processes had 46,049 MiB
+and 41,010 MiB of RSS while the whole host had 41,338 MiB of shared memory. The `Pss` rows count a shared page once.
+The native probe is one process, so its peak RSS is the figure to set beside them (41,603 MiB at 40 GiB, from the kept
+invocation that had the native column). Set that way, the Warden
+source's `Pss` at the stop acknowledgement is 46 MiB (1.0%) above the native peak at 4 GiB, 1,758 MiB (10.3%) above
+at 16 GiB and 4,444 MiB (10.7%) above at 40 GiB. That is a point sample against a high-water mark, one invocation per
+size, and at 40 GiB the two figures come from different invocations at different commits.
 
 #### What is in the page cache during a run that drops nothing (40 GiB, `--keep-cache`, `--columns warden`)
 
 A script beside the benchmark walked the run's blob store every 20 s and asked the kernel, file by file, how many
 pages are in the page cache (`mincore` over a mapping of the file, which touches no page), grouped by the minute the
-file was last written. It is not committed; the series is in the raw output below. Cached MiB:
+file was last written. A second one sampled `/proc/meminfo` and each warden's `/proc/<pid>/io` every 5 s. Neither is
+committed, so by this repository's rule what rests on them is a claim and nothing is decided from it; both series are
+in the raw output below. Cached MiB:
 
-| time (UTC) | guest image, 346 MiB | live snapshot, 40,987 MiB | stop snapshot | at that moment |
+| time (UTC) | guest image, 346 MiB | live snapshot, 40,987 MiB | stop snapshot | what else the output has near that time |
 |---|---|---|---|---|
-| 13:43:50 | 346 | 40,987 | | live snapshot written and synced |
-| 13:45:34 | 346 | 40,975 | 9,978 of 9,978 written | stop snapshot being written |
-| 13:45:56 | 25 | 39,703 | 29,338 of 29,338 | lowest free memory of the run 15 s earlier: 84,935 MiB of 254,333 MiB |
-| 13:46:17 | 25 | 29,067 | 40,987 of 40,987 | stop snapshot complete |
-| 13:47:44 | 31 | 29,067 | 40,987 | the stop snapshot's destination is serving; it read 8 MiB from storage and was ready in 54.3 s |
-| 13:50:16 | 31 | 40,965 | 40,987 | the live snapshot's destination is serving; it read 11,899 MiB from storage and was ready in 137.5 s |
+| 13:43:50 | 346 | 40,987 | | the live snapshot's two groups are at their final size |
+| 13:45:34 | 346 | 40,975 of 40,975 | 9,978 of 9,978 so far | the older of the live snapshot's two groups has 150 fewer files and 12 MiB less than before; the series does not say why |
+| 13:45:56 | 25 | 39,703 | 29,338 of 29,338 so far | the lowest free memory in the sampler's output is at 13:45:41: 84,935 MiB |
+| 13:46:17 | 25 | 29,067 | 40,987 of 40,987 | the stop snapshot's groups are at their final size |
+| 13:47:44 | 31 | 29,067 | 40,987 | the stop snapshot's restore, over the whole of it: `restore_disk_read_bytes` 8 MiB, ready in 54.3 s |
+| 13:50:16 | 31 | 40,965 | 40,987 | the live snapshot's restore, over the whole of it: its warden's `read_bytes` ends at 11,899 MiB (sampler, 13:51:36), ready in 137.5 s |
 
-The pages that leave are the oldest, in the order the files were written: the kernel reclaiming from the cold end of
-its list while the stop snapshot is written, not a request to drop these files. The processes' cgroup has no memory
-limit. In the invocation of the same kind at the last commit, half an hour later and with
-`/proc/vmstat` sampled beside it, nothing left the cache: both snapshots stayed fully cached, neither restore read
-from storage (the live snapshot's destination was ready in 53.6 s), `pgsteal_kswapd`, `pgsteal_direct`,
-`compact_stall`, `allocstall_*` and `drop_pagecache` did not move during the run, and free memory went lower
-(61,661 MiB) than in the run tabulated here. Of three kept invocations at 40 GiB, two lost part of the older snapshot
-(19,054 MiB and 11,899 MiB read back from storage) and one lost nothing. What reclaimed in those two was not sampled
-and is not known; the host is shared.
+What the series shows: the guest image and the first-written group of the live snapshot both first show pages
+missing at 13:45:56, the rest of the live snapshot at 13:46:17, all while the stop snapshot's groups grow, and the
+stop snapshot's groups are fully cached in every sample. The samples are 20 s apart and count whole MiB per group of
+files; they show neither the order within an interval nor what removed the pages. The host's `MemTotal` is
+254,333 MiB and the cgroup these processes ran in had no memory limit; both were read on the host afterwards and
+their output is not in this record. In the invocation of the same kind at the last commit, half an hour later, with `/proc/vmstat` added to the 5 s
+sampler, no residency sample shows a group less than fully cached, `restore_disk_read_bytes` is 0 and the live
+snapshot's destination had `read_bytes` 0 at its last sample (it was ready in 53.6 s), `pgsteal_kswapd`,
+`pgsteal_direct`, `compact_stall`, `allocstall_*` and `drop_pagecache` are the same in the first and last sample, and
+free memory went lower (61,661 MiB) than in the run tabulated here.
+
+Of the four kept attempts at 40 GiB: the one tabulated here; the earlier kept invocation, which has no residency
+series, where the `read_bytes` of the live snapshot's destination warden ended at 19,054 MiB (13:28:00) and it was
+ready after 178.5 s; the very first, which ended in the harness's 180 s read timeout during that same restore of the
+live snapshot; and the last, where nothing that was sampled left the cache. What removed the pages is not
+established by this record. Whether the counters sampled in the last invocation would have
+shown reclaim done on behalf of a cgroup is a question raised on issue 1978; nothing here measures it. These are a
+process's cumulative reads, with no breakdown by file. The host is shared.
 
 ### What Is Decided vs Open
 
@@ -3735,11 +3762,13 @@ and is not known; the host is shared.
   Every gap is many times the spread of either side. The change was merged on its own benchmark in
   `crates/rvisor-warden-snapshot/BENCHMARKS.md`, which has no guest and no card; this is the same change under a real
   restore.
-- **Withdrawn: "the helper limit stays at 180 s".** That was read from rows up to 4 GiB. At 40 GiB a restore
-  that reads from storage reaches the limit while it is still making progress: one that read 19,054 MiB of its
-  snapshot from storage was ready after 178.5 s, and one that had to read all of it was refused at the limit (the
-  section on 16 GiB and 40 GiB above). A restore from a cached snapshot takes 58 s at 40 GiB. What the limit should
-  be, or follow, is open and is the kernel swath's.
+- **Withdrawn: "the helper limit stays at 180 s".** That was read from rows up to 4 GiB. At 40 GiB both
+  invocations with the cache dropped were refused at the limit, the second after 180,005 ms with 56% of a completed
+  restore's volume read and its warden's storage reads arriving at 127 to 133 MiB/s in every window sampled (the
+  section on 16 GiB and 40 GiB above). A restore of the live snapshot whose warden read 19,054 MiB from storage was
+  ready after 178.5 s. With the snapshot cached, the restore from the stop snapshot was ready in
+  58.2 s, 54.3 s and 58.0 s in the three kept invocations that completed. What the limit should be, or follow, is not
+  settled by this and is the kernel swath's (issue 2138).
 - **Recorded, nothing chosen from it: where Warden stands against native on this probe.** The live checkpoint
   interrupts the probe for 4.5 to 4.9 s at 1 GiB and 12.0 to 13.9 s at 4 GiB (medians of the two invocations at each
   size), against 1.4 s and 5.2 s natively. The native column takes no process snapshot and writes nothing to a store,
@@ -3752,24 +3781,30 @@ and is not known; the host is shared.
   in every row are not answered by a read of the store (`backing_page_in_calls` less `backing_blob_reads`), whatever
   the size. This record does not split the time further.
 - **Closed: `restore_to_verified_ms` less `restore_to_ready_ms`**, 1.3 s at 1 GiB and 5.2 s at 4 GiB, is the probe's
-  own full check and costs the same natively (5.1 s at 4 GiB, 20.5 s at 16 GiB, 51.0 s at 40 GiB; rows above).
+  own full check. Natively the same check took 5.1 s at 4 GiB, 20.5 s at 16 GiB and 51.0 s at 40 GiB, against
+  5.2 s, 20.5 s and 54.1 s on the Warden destination (one invocation per size; rows above).
   `restore_to_ready_ms` is the row to compare.
 - **Corrected: the two peak-RSS rows count the guest's memory twice under Warden** (above). Nothing was decided from
-  them. By `Pss` a Warden source holds about what the native probe does.
-- **Open: with nothing dropped, part of the older snapshot left the page cache in two of three 40 GiB invocations**,
-  while the next snapshot was written and with a third of the host's memory free (above). What reclaimed it is not
-  known. A `kept` row is only kept if its storage-read row says so; `live_restore_disk_read_bytes` was added for the
+  them. By `Pss` at the stop acknowledgement a Warden source holds 1% more than the native probe's peak RSS at
+  4 GiB and 10% to 11% more at 16 GiB and 40 GiB (one invocation per size; the 40 GiB pair is from two invocations).
+- **Open: with nothing dropped, the restore of the older snapshot read from storage in two of the three kept
+  40 GiB invocations that completed** (its warden's `read_bytes` ended at 19,054 MiB and 11,899 MiB, sampled beside
+  the runs), and the residency series of the second of them shows that snapshot leaving the page cache while the
+  next one was written, with 84,935 MiB free at the lowest sample (above). What removes it is not established. A `kept` row is only kept if its storage-read row
+  says so; `live_restore_disk_read_bytes` was added for the
   restore of the live snapshot after these runs and no row here has it.
 - **Open: where the live interruption and the stop go.** The scoreboard reports one time for each.
 
 ### Not Measured Here
 
-- The `runsc` column. Sizes above 40 GiB, and more than one invocation of each kind at 40 GiB. A restore on another
+- The `runsc` column. Sizes above 40 GiB, and more than one completed invocation per commit and configuration at 40 GiB (the
+  Warden-only kept command ran once at each of two commits). A restore on another
   machine or another card, a restore through a worker, a worker with nothing cached, a second GPU, MIG, arm64, bare
   metal.
 - A workload other than the probe (no PyTorch on this host).
 - How much of a file's cache is left after the drop: the label rests on `restore_disk_read_bytes`, which is 1,039 MiB
-  and 4,111 MiB in the dropped columns and 0 in the kept ones.
+  and 4,111 MiB in the dropped columns and 0 in the kept ones of the first record (1 GiB and 4 GiB; the later kept
+  rows print 0 at 16 GiB and 0, 6 and 8 MiB at 40 GiB).
 - After the invocations nothing was left on the card (`nvidia-smi --query-compute-apps` printed nothing).
 
 <details>
@@ -4548,9 +4583,170 @@ exit=1
 </details>
 
 <details>
-<summary>Raw output of the 16 GiB invocations, with the same replacements (commit 963f0507, click to expand)</summary>
+<summary>Output of the checks before the invocations at each of the five commits (lines of test binaries with nothing selected left out; click to expand)</summary>
 
 ```text
+######## checks before the invocations at 963f0507
+11:42:36Z
+fmt exit=0
+xtask check exit=0
+test rvisor-bench gpu exit=0
+test result: ok. 51 passed; 0 failed; 0 ignored; 0 measured; 40 filtered out; finished in 0.06s
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 0.00s
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 0.06s
+11:43:11Z
+
+######## checks before the invocations at 72714864
+12:52:16Z
+fmt exit=0
+xtask check exit=0
+test rvisor-bench gpu exit=0
+test result: ok. 53 passed; 0 failed; 0 ignored; 0 measured; 40 filtered out; finished in 0.06s
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 0.00s
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 0.05s
+12:52:48Z
+
+######## checks before the invocations at 3cb5fc3a
+13:11:06Z
+fmt exit=0
+xtask check exit=0
+test rvisor-bench gpu exit=0
+test result: ok. 53 passed; 0 failed; 0 ignored; 0 measured; 40 filtered out; finished in 0.06s
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 0.00s
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 0.06s
+13:11:41Z
+
+######## checks before the invocations at 075b4730
+13:51:58Z
+fmt exit=0
+xtask check exit=0
+test rvisor-bench gpu exit=0
+test result: ok. 53 passed; 0 failed; 0 ignored; 0 measured; 40 filtered out; finished in 0.06s
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 0.00s
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 0.05s
+test xtask exit=0
+test result: ok. 35 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.15s
+13:52:38Z
+
+######## checks before the invocations at c7a5646a
+14:00:13Z
+fmt exit=0
+xtask check exit=0
+test rvisor-bench gpu exit=0
+test result: ok. 53 passed; 0 failed; 0 ignored; 0 measured; 40 filtered out; finished in 0.06s
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 0.00s
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 0.05s
+test rvisor-warden gpu_helper exit=0
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 13 filtered out; finished in 0.69s
+14:01:26Z
+
+######## toolchain, read on the host after the runs: rustc --version, cargo --version, nvcc --version (last line but one)
+rustc 1.100.0 (0ef1bc386 2026-11-09)
+cargo 1.100.0 (3acc79c0c 2026-11-05)
+Cuda compilation tools, release 13.4, V13.4.92
+```
+
+</details>
+
+<details>
+<summary>Raw output of the two 16 GiB attempts that failed in the harness (commit 22749e04) and of the 16 GiB invocations (commit 963f0507), with the same replacements (click to expand)</summary>
+
+```text
+######## u1-16g-cold
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.06s
+     Running `target/debug/xtask bench gpu-parity --columns native,warden --vram-sizes 16GiB --runs 1 --json <out>/u1-16g-cold.json`
+    Finished `release` profile [optimized] target(s) in 0.08s
+    Finished `release` profile [optimized] target(s) in 0.06s
+     Running `target/release/rvisor-bench gpu-parity --columns native,warden --vram-sizes 16GiB --runs 1 --json <out>/u1-16g-cold.json`
+gpu-parity [native 16384MiB run=0]: live_interruption_ms=20586.9
+gpu-parity [warden 16384MiB run=0]: live_interruption_ms=41842.9 stop_to_durable_ms=52676.3 ERROR: write control frame: Broken pipe (os error 32)
+=== rvisor GPU checkpoint parity scoreboard ===
+kernel: 7.0.0-1017-aws | driver: 615.71.09 | gpu: NVIDIA L40S | snapshot page cache before each restore: dropped
+probe sha256: c14364d2d07a0df96109b7aed0b18cefba1bf98b1731a9851806dbcba4df017f | runsc: not run
+cells: median [min .. max] (n) over the repeats that completed
+
+--- device memory 16 GiB ---
+| metric | native | warden |
+|---|---|---|
+| **score** live_interruption_ms | 20586.9 [20586.9 .. 20586.9] (n=1) | failed (see raw rows) |
+| **score** stop_to_durable_ms | unavailable: no process snapshot natively | failed (see raw rows) |
+| **score** restore_to_ready_ms | unavailable: no process snapshot natively | failed (see raw rows) |
+| **score** restore_to_verified_ms | unavailable: no process snapshot natively | failed (see raw rows) |
+| live_request_to_ack_ms | 12236.7 [12236.7 .. 12236.7] (n=1) |  |
+| driver_lock_ms | 66.9 [66.9 .. 66.9] (n=1) |  |
+| driver_checkpoint_ms | 8482.6 [8482.6 .. 8482.6] (n=1) |  |
+| driver_restore_ms | 3669.2 [3669.2 .. 3669.2] (n=1) |  |
+| driver_unlock_ms | 18.0 [18.0 .. 18.0] (n=1) |  |
+| device_bytes | 16384.0 MiB [16384.0 MiB .. 16384.0 MiB] (n=1) |  |
+| source_peak_rss_bytes | 17026.6 MiB [17026.6 MiB .. 17026.6 MiB] (n=1) |  |
+| clock_offset_min_ms | 0.0 [0.0 .. 0.0] (n=1) |  |
+| clock_offset_max_ms | 0.1 [0.1 .. 0.1] (n=1) |  |
+
+failed repeats:
+- warden 16 GiB run 0: write control frame: Broken pipe (os error 32)
+xtask error: `cargo xtask bench (--release)` failed (exit status: 1)
+exit=1
+
+######## u2-16g-warm
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.05s
+     Running `target/debug/xtask bench gpu-parity --columns native,warden --vram-sizes 16GiB --runs 1 --keep-cache --json <out>/u2-16g-warm.json`
+    Finished `release` profile [optimized] target(s) in 0.14s
+    Finished `release` profile [optimized] target(s) in 0.07s
+     Running `target/release/rvisor-bench gpu-parity --columns native,warden --vram-sizes 16GiB --runs 1 --keep-cache --json <out>/u2-16g-warm.json`
+gpu-parity [native 16384MiB run=0]: live_interruption_ms=20480.9
+gpu-parity [warden 16384MiB run=0]: live_interruption_ms=41086.7 stop_to_durable_ms=50438.8 ERROR: write control frame: Broken pipe (os error 32)
+=== rvisor GPU checkpoint parity scoreboard ===
+kernel: 7.0.0-1017-aws | driver: 615.71.09 | gpu: NVIDIA L40S | snapshot page cache before each restore: kept
+probe sha256: c14364d2d07a0df96109b7aed0b18cefba1bf98b1731a9851806dbcba4df017f | runsc: not run
+cells: median [min .. max] (n) over the repeats that completed
+
+--- device memory 16 GiB ---
+| metric | native | warden |
+|---|---|---|
+| **score** live_interruption_ms | 20480.9 [20480.9 .. 20480.9] (n=1) | failed (see raw rows) |
+| **score** stop_to_durable_ms | unavailable: no process snapshot natively | failed (see raw rows) |
+| **score** restore_to_ready_ms | unavailable: no process snapshot natively | failed (see raw rows) |
+| **score** restore_to_verified_ms | unavailable: no process snapshot natively | failed (see raw rows) |
+| live_request_to_ack_ms | 11946.7 [11946.7 .. 11946.7] (n=1) |  |
+| driver_lock_ms | 68.1 [68.1 .. 68.1] (n=1) |  |
+| driver_checkpoint_ms | 8270.5 [8270.5 .. 8270.5] (n=1) |  |
+| driver_restore_ms | 3590.4 [3590.4 .. 3590.4] (n=1) |  |
+| driver_unlock_ms | 17.7 [17.7 .. 17.7] (n=1) |  |
+| device_bytes | 16384.0 MiB [16384.0 MiB .. 16384.0 MiB] (n=1) |  |
+| source_peak_rss_bytes | 17027.0 MiB [17027.0 MiB .. 17027.0 MiB] (n=1) |  |
+| clock_offset_min_ms | 0.0 [0.0 .. 0.0] (n=1) |  |
+| clock_offset_max_ms | 0.1 [0.1 .. 0.1] (n=1) |  |
+
+failed repeats:
+- warden 16 GiB run 0: write control frame: Broken pipe (os error 32)
+xtask error: `cargo xtask bench (--release)` failed (exit status: 1)
+exit=1
+
+######## u1-16g-cold, column warden: what the failed repeat had recorded, from its row in the --json file
+device_bytes=17179869184
+live_interruption_ms=41842.892669
+live_ops_before_durable=1
+live_request_to_ack_ms=41843.895296
+live_request_to_durable_ms=53770.06208
+live_snapshot_bytes=17209037308
+stop_durable_listing_ms=30.636077
+stop_request_to_ack_ms=37263.206144
+stop_snapshot_bytes=17209045500
+stop_snapshot_files=2344
+stop_to_durable_ms=52676.32896
+######## u2-16g-warm, column warden: what the failed repeat had recorded, from its row in the --json file
+device_bytes=17179869184
+live_interruption_ms=41086.719874
+live_ops_before_durable=1
+live_request_to_ack_ms=41085.864448
+live_request_to_durable_ms=52137.003776
+live_snapshot_bytes=17209037308
+stop_durable_listing_ms=30.756753
+stop_request_to_ack_ms=34610.745856
+stop_snapshot_bytes=17209045500
+stop_snapshot_files=2344
+stop_to_durable_ms=50438.817792
+
 ######## w0-64m
     Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.05s
      Running `target/debug/xtask bench gpu-parity --columns native,warden --vram-sizes 64MiB --runs 1 --json <out>/w0-64m.json`
@@ -5098,6 +5294,45 @@ cells: median [min .. max] (n) over the repeats that completed
 | clock_offset_max_ms | 0.8 [0.8 .. 0.8] (n=1) |
 exit=0
 
+######## x1-40g-warm, column warden: what the failed repeat had recorded, from its row in the --json file
+backing_blob_reads=163957
+backing_page_in_calls=274996
+backing_pages_faulted=10488003
+backing_read_bytes=42958860288
+cache_dropped_bytes=0
+device_bytes=42949672960
+helper_resume_ms=54428
+live_interruption_ms=98563.488271
+live_ops_before_durable=1
+live_request_to_ack_ms=98561.308416
+live_request_to_durable_ms=105580.996096
+live_snapshot_bytes=42979047886
+restore_disk_read_bytes=6836224
+restore_message_to_ready_ms=54473.498036000005
+restore_peak_rss_bytes=86678052864
+restore_read_call_bytes=42981681236
+restore_read_calls=164554
+source_peak_rss_bytes=97142415360
+stop_durable_listing_ms=80.982351
+stop_request_to_ack_ms=82984.153088
+stop_snapshot_bytes=42979056078
+stop_snapshot_files=5466
+stop_to_durable_ms=101128.407296
+######## d2-40g-cold, column warden: what the failed repeat had recorded, from its row in the --json file
+cache_dropped_bytes=85939058973
+device_bytes=42949672960
+live_interruption_ms=99571.127804
+live_ops_before_durable=1
+live_request_to_ack_ms=99569.413376
+live_request_to_durable_ms=105642.740224
+live_snapshot_bytes=42979047886
+source_peak_rss_bytes=97138683904
+stop_durable_listing_ms=76.920431
+stop_request_to_ack_ms=85045.548288
+stop_snapshot_bytes=42979056078
+stop_snapshot_files=5466
+stop_to_durable_ms=103263.28192
+
 ######## e1 residency: [minute written, files, MiB, MiB in the page cache], groups of at least 100 MiB
 R 13:40:28 
 R 13:40:48 [13:40 n=60 mib=346 cached_mib=346]
@@ -5132,6 +5367,245 @@ R 13:50:38 [13:40 n=60 mib=346 cached_mib=31] [13:42 n=572 mib=4230 cached_mib=4
 R 13:51:00 [13:40 n=60 mib=346 cached_mib=31] [13:42 n=572 mib=4230 cached_mib=4227] [13:43 n=4715 mib=36738 cached_mib=36739] [13:45 n=4636 mib=35554 cached_mib=35554] [13:46 n=830 mib=5433 cached_mib=5433]
 R 13:51:22 [13:40 n=60 mib=346 cached_mib=31] [13:42 n=572 mib=4230 cached_mib=4227] [13:43 n=4715 mib=36738 cached_mib=36739] [13:45 n=4636 mib=35554 cached_mib=35554] [13:46 n=830 mib=5433 cached_mib=5433]
 R 13:51:42 [13:40 n=30 mib=200 cached_mib=24] [13:42 n=258 mib=1924 cached_mib=1922] [13:43 n=1996 mib=15880 cached_mib=15872] [13:45 n=2028 mib=15600 cached_mib=15600] [13:46 n=314 mib=2338 cached_mib=2338]
+
+######## d1 sampler, every sixth 5 s sample and the ones cited. T: /proc/meminfo in MiB. V: /proc/vmstat. W: one line per process named rvisor-warden (the warden and its stubs) with its age in seconds, RSS and /proc/<pid>/io
+T 13:13:15 MemFree:192155 Cached:26848 Dirty:27 Writeback:0 Shmem:314 
+T 13:13:45 MemFree:189623 Cached:27643 Dirty:714 Writeback:0 Shmem:322 
+T 13:14:15 MemFree:190131 Cached:27635 Dirty:23 Writeback:0 Shmem:322 
+T 13:14:46 MemFree:190636 Cached:27628 Dirty:13 Writeback:0 Shmem:322 
+T 13:15:16 MemFree:162976 Cached:27617 Dirty:17 Writeback:0 Shmem:322 
+T 13:15:46 MemFree:189620 Cached:27618 Dirty:19 Writeback:0 Shmem:322 
+T 13:16:17 MemFree:190604 Cached:27705 Dirty:20 Writeback:0 Shmem:412 
+  W pid=1759863 age=6 rss_mib=91 rchar: 16628534 syscr: 360 read_bytes: 0 
+  W pid=1759889 age=6 rss_mib=149 rchar: 0 syscr: 0 read_bytes: 0 
+  W pid=1759893 age=6 rss_mib=0 rchar: 0 syscr: 0 read_bytes: 0 
+T 13:16:48 MemFree:191795 Cached:27700 Dirty:17 Writeback:0 Shmem:412 
+  W pid=1759863 age=38 rss_mib=91 rchar: 16628534 syscr: 360 read_bytes: 0 
+  W pid=1759889 age=38 rss_mib=149 rchar: 0 syscr: 0 read_bytes: 0 
+  W pid=1759893 age=38 rss_mib=0 rchar: 0 syscr: 0 read_bytes: 0 
+T 13:17:20 MemFree:190312 Cached:27721 Dirty:22 Writeback:0 Shmem:436 
+  W pid=1759863 age=69 rss_mib=109 rchar: 39165490 syscr: 707 read_bytes: 0 
+  W pid=1759889 age=69 rss_mib=174 rchar: 0 syscr: 0 read_bytes: 0 
+  W pid=1759893 age=69 rss_mib=0 rchar: 0 syscr: 0 read_bytes: 0 
+T 13:17:51 MemFree:184311 Cached:33353 Dirty:20 Writeback:0 Shmem:6060 
+  W pid=1759863 age=101 rss_mib=123 rchar: 40557049 syscr: 767 read_bytes: 0 
+  W pid=1759889 age=101 rss_mib=5977 rchar: 0 syscr: 0 read_bytes: 0 
+  W pid=1759893 age=101 rss_mib=8 rchar: 0 syscr: 0 read_bytes: 0 
+  W pid=1787914 age=6 rss_mib=0 rchar: 0 syscr: 0 read_bytes: 0 
+T 13:18:23 MemFree:152593 Cached:66845 Dirty:22 Writeback:0 Shmem:39556 
+  W pid=1759863 age=132 rss_mib=160 rchar: 40557049 syscr: 767 read_bytes: 0 
+  W pid=1759889 age=132 rss_mib=39463 rchar: 0 syscr: 0 read_bytes: 0 
+  W pid=1759893 age=133 rss_mib=8 rchar: 0 syscr: 0 read_bytes: 0 
+  W pid=1787914 age=37 rss_mib=0 rchar: 0 syscr: 0 read_bytes: 0 
+T 13:18:55 MemFree:118954 Cached:96871 Dirty:17503 Writeback:0 Shmem:41341 
+  W pid=1759863 age=164 rss_mib=32098 rchar: 40711401 syscr: 770 read_bytes: 0 
+  W pid=1759889 age=164 rss_mib=41014 rchar: 0 syscr: 0 read_bytes: 0 
+  W pid=1759893 age=164 rss_mib=0 
+  W pid=1787914 age=69 rss_mib=0 rchar: 0 syscr: 0 read_bytes: 0 
+T 13:19:27 MemFree:145906 Cached:68720 Dirty:2074 Writeback:15 Shmem:439 
+  W pid=1759863 age=196 rss_mib=3722 rchar: 40816610 syscr: 805 read_bytes: 0 
+  W pid=1759889 age=196 rss_mib=171 rchar: 0 syscr: 0 read_bytes: 0 
+  W pid=1787914 age=101 rss_mib=0 
+  W pid=1810471 age=19 rss_mib=0 rchar: 0 syscr: 0 read_bytes: 0 
+T 13:19:58 MemFree:145082 Cached:68722 Dirty:16 Writeback:0 Shmem:439 
+  W pid=1759863 age=228 rss_mib=3722 rchar: 40816610 syscr: 805 read_bytes: 0 
+  W pid=1759889 age=228 rss_mib=171 rchar: 0 syscr: 0 read_bytes: 0 
+  W pid=1787914 age=133 rss_mib=0 
+  W pid=1810471 age=51 rss_mib=0 rchar: 0 syscr: 0 read_bytes: 0 
+T 13:20:30 MemFree:130428 Cached:83778 Dirty:19 Writeback:0 Shmem:15503 
+  W pid=1759863 age=260 rss_mib=3730 rchar: 40864479 syscr: 841 read_bytes: 0 
+  W pid=1759889 age=260 rss_mib=15409 rchar: 0 syscr: 0 read_bytes: 0 
+  W pid=1810471 age=83 rss_mib=8 rchar: 0 syscr: 0 read_bytes: 0 
+  W pid=1828914 age=16 rss_mib=0 rchar: 0 syscr: 0 read_bytes: 0 
+T 13:21:02 MemFree:104159 Cached:110055 Dirty:21 Writeback:0 Shmem:41771 
+  W pid=1759863 age=291 rss_mib=5090 rchar: 40864479 syscr: 841 read_bytes: 0 
+  W pid=1759889 age=292 rss_mib=41419 rchar: 0 syscr: 0 read_bytes: 0 
+  W pid=1810471 age=115 rss_mib=0 
+  W pid=1828914 age=48 rss_mib=0 rchar: 0 syscr: 0 read_bytes: 0 
+T 13:21:34 MemFree:83420 Cached:129946 Dirty:18120 Writeback:16 Shmem:41342 
+  W pid=1759863 age=323 rss_mib=40798 rchar: 40864479 syscr: 841 read_bytes: 0 
+  W pid=1759889 age=323 rss_mib=41014 rchar: 0 syscr: 0 read_bytes: 0 
+  W pid=1810471 age=146 rss_mib=0 
+  W pid=1828914 age=80 rss_mib=0 rchar: 0 syscr: 0 read_bytes: 0 
+T 13:22:05 MemFree:127116 Cached:92706 Dirty:25 Writeback:0 Shmem:3596 
+  W pid=1857838 age=6 rss_mib=3045 rchar: 3071836520 syscr: 12115 read_bytes: 6213632 
+  W pid=1857845 age=6 rss_mib=3455 rchar: 0 syscr: 0 read_bytes: 0 
+  W pid=1857848 age=6 rss_mib=8 rchar: 0 syscr: 0 read_bytes: 0 
+  W pid=1857862 age=6 rss_mib=0 rchar: 0 syscr: 0 read_bytes: 0 
+T 13:22:37 MemFree:102629 Cached:116765 Dirty:21 Writeback:0 Shmem:27652 
+  W pid=1857838 age=38 rss_mib=27127 rchar: 28292648460 syscr: 108418 read_bytes: 6533120 
+  W pid=1857845 age=38 rss_mib=27503 rchar: 0 syscr: 0 read_bytes: 0 
+  W pid=1857848 age=38 rss_mib=8 rchar: 0 syscr: 0 read_bytes: 0 
+  W pid=1857862 age=38 rss_mib=0 rchar: 0 syscr: 0 read_bytes: 0 
+T 13:23:09 MemFree:88871 Cached:130921 Dirty:23 Writeback:0 Shmem:41806 
+  W pid=1857838 age=70 rss_mib=41182 rchar: 42980747348 syscr: 164543 read_bytes: 6758400 
+  W pid=1857845 age=70 rss_mib=133 rchar: 0 syscr: 0 read_bytes: 0 
+  W pid=1857848 age=70 rss_mib=0 
+  W pid=1857862 age=70 rss_mib=0 rchar: 0 syscr: 0 read_bytes: 0 
+T 13:23:41 MemFree:87728 Cached:130911 Dirty:21 Writeback:0 Shmem:41806 
+  W pid=1857838 age=101 rss_mib=41182 rchar: 42980747348 syscr: 164543 read_bytes: 6758400 
+  W pid=1857845 age=101 rss_mib=133 rchar: 0 syscr: 0 read_bytes: 0 
+  W pid=1857848 age=102 rss_mib=0 
+  W pid=1857862 age=102 rss_mib=0 rchar: 0 syscr: 0 read_bytes: 0 
+T 13:24:12 MemFree:126086 Cached:91837 Dirty:22 Writeback:0 Shmem:1749 
+  W pid=1893350 age=10 rss_mib=1130 rchar: 1063063224 syscr: 4447 read_bytes: 1037836288 
+  W pid=1893358 age=10 rss_mib=1499 rchar: 0 syscr: 0 read_bytes: 0 
+  W pid=1893365 age=10 rss_mib=8 rchar: 0 syscr: 0 read_bytes: 0 
+  W pid=1893390 age=10 rss_mib=0 rchar: 0 syscr: 0 read_bytes: 0 
+T 13:24:44 MemFree:118618 Cached:100033 Dirty:13 Writeback:0 Shmem:5846 
+  W pid=1893350 age=42 rss_mib=5234 rchar: 5360423832 syscr: 20856 read_bytes: 5335162880 
+  W pid=1893358 age=42 rss_mib=5597 rchar: 0 syscr: 0 read_bytes: 0 
+  W pid=1893365 age=42 rss_mib=8 rchar: 0 syscr: 0 read_bytes: 0 
+  W pid=1893390 age=42 rss_mib=0 rchar: 0 syscr: 0 read_bytes: 0 
+T 13:25:16 MemFree:110555 Cached:108167 Dirty:13 Writeback:0 Shmem:9914 
+  W pid=1893350 age=74 rss_mib=9307 rchar: 9626589304 syscr: 37146 read_bytes: 9601556480 
+  W pid=1893358 age=74 rss_mib=9666 rchar: 0 syscr: 0 read_bytes: 0 
+  W pid=1893365 age=74 rss_mib=8 rchar: 0 syscr: 0 read_bytes: 0 
+  W pid=1893390 age=74 rss_mib=0 rchar: 0 syscr: 0 read_bytes: 0 
+T 13:25:48 MemFree:102456 Cached:116597 Dirty:10 Writeback:0 Shmem:14129 
+  W pid=1893350 age=105 rss_mib=13526 rchar: 14046113268 syscr: 54023 read_bytes: 14020780032 
+  W pid=1893358 age=105 rss_mib=13881 rchar: 0 syscr: 0 read_bytes: 0 
+  W pid=1893365 age=105 rss_mib=8 rchar: 0 syscr: 0 read_bytes: 0 
+  W pid=1893390 age=106 rss_mib=0 rchar: 0 syscr: 0 read_bytes: 0 
+T 13:26:20 MemFree:94272 Cached:125027 Dirty:14 Writeback:0 Shmem:18347 
+  W pid=1893350 age=137 rss_mib=17750 rchar: 18467992276 syscr: 70907 read_bytes: 18442887168 
+  W pid=1893358 age=137 rss_mib=18098 rchar: 0 syscr: 0 read_bytes: 0 
+  W pid=1893365 age=137 rss_mib=8 rchar: 0 syscr: 0 read_bytes: 0 
+  W pid=1893390 age=137 rss_mib=0 rchar: 0 syscr: 0 read_bytes: 0 
+T 13:26:51 MemFree:74388 Cached:144442 Dirty:13 Writeback:0 Shmem:36284 
+  W pid=1893350 age=169 rss_mib=35788 rchar: 37346703400 syscr: 142993 read_bytes: 19978436608 
+  W pid=1893358 age=169 rss_mib=36138 rchar: 0 syscr: 0 read_bytes: 0 
+  W pid=1893365 age=169 rss_mib=8 rchar: 0 syscr: 0 read_bytes: 0 
+  W pid=1893390 age=169 rss_mib=0 rchar: 0 syscr: 0 read_bytes: 0 
+T 13:27:23 MemFree:68044 Cached:149965 Dirty:12 Writeback:0 Shmem:41806 
+  W pid=1893350 age=201 rss_mib=41182 rchar: 42980796564 syscr: 164545 read_bytes: 19979436032 
+  W pid=1893358 age=201 rss_mib=134 rchar: 0 syscr: 0 read_bytes: 0 
+  W pid=1893365 age=201 rss_mib=0 
+  W pid=1893390 age=201 rss_mib=0 rchar: 0 syscr: 0 read_bytes: 0 
+T 13:27:28 MemFree:67909 Cached:149962 Dirty:14 Writeback:0 Shmem:41806 
+  W pid=1893350 age=206 rss_mib=41182 rchar: 42980796564 syscr: 164545 read_bytes: 19979436032 
+  W pid=1893358 age=206 rss_mib=134 rchar: 0 syscr: 0 read_bytes: 0 
+  W pid=1893365 age=206 rss_mib=0 
+  W pid=1893390 age=206 rss_mib=0 rchar: 0 syscr: 0 read_bytes: 0 
+T 13:27:55 MemFree:79505 Cached:139044 Dirty:13 Writeback:0 Shmem:30885 
+  W pid=1893350 age=233 rss_mib=30341 rchar: 42980796564 syscr: 164545 read_bytes: 19979436032 
+  W pid=1893358 age=233 rss_mib=0 
+  W pid=1893390 age=233 rss_mib=0 rchar: 0 syscr: 0 read_bytes: 0 
+T 13:28:00 MemFree:101170 Cached:117211 Dirty:16 Writeback:0 Shmem:9054 
+  W pid=1893350 age=238 rss_mib=8725 rchar: 42980796564 syscr: 164545 read_bytes: 19979436032 
+  W pid=1893358 age=238 rss_mib=0 
+  W pid=1893390 age=238 rss_mib=0 rchar: 0 syscr: 0 read_bytes: 0 
+T 13:28:05 MemFree:141951 Cached:76955 Dirty:24 Writeback:0 Shmem:314 
+
+######## e1 sampler, every sixth 5 s sample and the ones cited
+T 13:41:11 MemFree:191524 Cached:27352 Dirty:14 Writeback:0 Shmem:412 
+  W pid=2168323 age=41 rss_mib=91 rchar: 16628534 syscr: 360 read_bytes: 0 
+  W pid=2168330 age=41 rss_mib=149 rchar: 0 syscr: 0 read_bytes: 0 
+  W pid=2168334 age=41 rss_mib=0 rchar: 0 syscr: 0 read_bytes: 0 
+T 13:41:42 MemFree:190427 Cached:27411 Dirty:9 Writeback:0 Shmem:437 
+  W pid=2168323 age=72 rss_mib=109 rchar: 39165490 syscr: 707 read_bytes: 0 
+  W pid=2168330 age=72 rss_mib=174 rchar: 0 syscr: 0 read_bytes: 0 
+  W pid=2168334 age=72 rss_mib=0 rchar: 0 syscr: 0 read_bytes: 0 
+T 13:42:14 MemFree:186852 Cached:31111 Dirty:9 Writeback:0 Shmem:4134 
+  W pid=2168323 age=104 rss_mib=122 rchar: 40557049 syscr: 767 read_bytes: 0 
+  W pid=2168330 age=104 rss_mib=4032 rchar: 0 syscr: 0 read_bytes: 0 
+  W pid=2168334 age=104 rss_mib=8 rchar: 0 syscr: 0 read_bytes: 0 
+  W pid=2196394 age=4 rss_mib=0 rchar: 0 syscr: 0 read_bytes: 0 
+T 13:42:46 MemFree:154001 Cached:63895 Dirty:10 Writeback:0 Shmem:36916 
+  W pid=2168323 age=135 rss_mib=152 rchar: 40557049 syscr: 767 read_bytes: 0 
+  W pid=2168330 age=136 rss_mib=36831 rchar: 0 syscr: 0 read_bytes: 0 
+  W pid=2168334 age=136 rss_mib=8 rchar: 0 syscr: 0 read_bytes: 0 
+  W pid=2196394 age=36 rss_mib=0 rchar: 0 syscr: 0 read_bytes: 0 
+T 13:43:17 MemFree:120391 Cached:92932 Dirty:17334 Writeback:16 Shmem:41341 
+  W pid=2168323 age=167 rss_mib=27673 rchar: 40711401 syscr: 770 read_bytes: 0 
+  W pid=2168330 age=167 rss_mib=41014 rchar: 0 syscr: 0 read_bytes: 0 
+  W pid=2168334 age=167 rss_mib=0 
+  W pid=2196394 age=68 rss_mib=0 rchar: 0 syscr: 0 read_bytes: 0 
+T 13:43:49 MemFree:146219 Cached:68409 Dirty:5045 Writeback:24 Shmem:439 
+  W pid=2168323 age=199 rss_mib=3722 rchar: 40816610 syscr: 805 read_bytes: 0 
+  W pid=2168330 age=199 rss_mib=171 rchar: 0 syscr: 0 read_bytes: 0 
+  W pid=2196394 age=99 rss_mib=0 
+  W pid=2219893 age=16 rss_mib=0 rchar: 0 syscr: 0 read_bytes: 0 
+T 13:44:21 MemFree:146809 Cached:68420 Dirty:18 Writeback:0 Shmem:439 
+  W pid=2168323 age=231 rss_mib=3722 rchar: 40816610 syscr: 805 read_bytes: 0 
+  W pid=2168330 age=231 rss_mib=171 rchar: 0 syscr: 0 read_bytes: 0 
+  W pid=2196394 age=131 rss_mib=0 
+  W pid=2219893 age=48 rss_mib=0 rchar: 0 syscr: 0 read_bytes: 0 
+T 13:44:53 MemFree:133773 Cached:81910 Dirty:18 Writeback:0 Shmem:13925 
+  W pid=2168323 age=263 rss_mib=3730 rchar: 40864479 syscr: 841 read_bytes: 0 
+  W pid=2168330 age=263 rss_mib=13835 rchar: 0 syscr: 0 read_bytes: 0 
+  W pid=2219893 age=80 rss_mib=8 rchar: 0 syscr: 0 read_bytes: 0 
+  W pid=2238932 age=13 rss_mib=0 rchar: 0 syscr: 0 read_bytes: 0 
+T 13:45:25 MemFree:104527 Cached:109357 Dirty:26 Writeback:0 Shmem:41371 
+  W pid=2168323 age=295 rss_mib=5243 rchar: 40864479 syscr: 841 read_bytes: 0 
+  W pid=2168330 age=295 rss_mib=41014 rchar: 0 syscr: 0 read_bytes: 0 
+  W pid=2219893 age=112 rss_mib=0 
+  W pid=2238932 age=45 rss_mib=0 rchar: 0 syscr: 0 read_bytes: 0 
+T 13:45:41 MemFree:84935 Cached:128018 Dirty:14606 Writeback:8 Shmem:41342 
+  W pid=2168323 age=311 rss_mib=24626 rchar: 40864479 syscr: 841 read_bytes: 0 
+  W pid=2168330 age=311 rss_mib=41014 rchar: 0 syscr: 0 read_bytes: 0 
+  W pid=2219893 age=128 rss_mib=0 
+  W pid=2238932 age=61 rss_mib=0 rchar: 0 syscr: 0 read_bytes: 0 
+T 13:45:57 MemFree:98923 Cached:116400 Dirty:12026 Writeback:8 Shmem:41342 
+  W pid=2168323 age=326 rss_mib=38730 rchar: 40864479 syscr: 841 read_bytes: 4096 
+  W pid=2168330 age=327 rss_mib=41014 rchar: 0 syscr: 0 read_bytes: 0 
+  W pid=2219893 age=144 rss_mib=0 
+  W pid=2238932 age=77 rss_mib=0 rchar: 0 syscr: 0 read_bytes: 0 
+T 13:46:29 MemFree:141305 Cached:78640 Dirty:16 Writeback:0 Shmem:3965 
+  W pid=2268133 age=6 rss_mib=3425 rchar: 3466236420 syscr: 13626 read_bytes: 7880704 
+  W pid=2268140 age=6 rss_mib=3823 rchar: 0 syscr: 0 read_bytes: 0 
+  W pid=2268142 age=6 rss_mib=8 rchar: 0 syscr: 0 read_bytes: 0 
+  W pid=2268162 age=6 rss_mib=0 rchar: 0 syscr: 0 read_bytes: 0 
+T 13:47:00 MemFree:115712 Cached:104473 Dirty:16 Writeback:0 Shmem:29782 
+  W pid=2268133 age=37 rss_mib=29279 rchar: 30543564924 syscr: 117017 read_bytes: 7880704 
+  W pid=2268140 age=38 rss_mib=29655 rchar: 0 syscr: 0 read_bytes: 0 
+  W pid=2268142 age=38 rss_mib=8 rchar: 0 syscr: 0 read_bytes: 0 
+  W pid=2268162 age=38 rss_mib=0 rchar: 0 syscr: 0 read_bytes: 0 
+T 13:47:32 MemFree:103835 Cached:116512 Dirty:13 Writeback:0 Shmem:41806 
+  W pid=2268133 age=69 rss_mib=41182 rchar: 42981140564 syscr: 164549 read_bytes: 8105984 
+  W pid=2268140 age=69 rss_mib=134 rchar: 0 syscr: 0 read_bytes: 0 
+  W pid=2268142 age=69 rss_mib=0 
+  W pid=2268162 age=69 rss_mib=0 rchar: 0 syscr: 0 read_bytes: 0 
+T 13:48:04 MemFree:103125 Cached:116530 Dirty:18 Writeback:0 Shmem:41806 
+  W pid=2268133 age=101 rss_mib=41182 rchar: 42981140564 syscr: 164549 read_bytes: 8105984 
+  W pid=2268140 age=101 rss_mib=134 rchar: 0 syscr: 0 read_bytes: 0 
+  W pid=2268142 age=101 rss_mib=0 
+  W pid=2268162 age=101 rss_mib=0 rchar: 0 syscr: 0 read_bytes: 0 
+T 13:48:36 MemFree:140311 Cached:79210 Dirty:21 Writeback:0 Shmem:2621 
+  W pid=2301965 age=17 rss_mib=2004 rchar: 1977692144 syscr: 7940 read_bytes: 1952305152 
+  W pid=2301972 age=17 rss_mib=2371 rchar: 0 syscr: 0 read_bytes: 0 
+  W pid=2301977 age=17 rss_mib=8 rchar: 0 syscr: 0 read_bytes: 0 
+  W pid=2301998 age=17 rss_mib=0 rchar: 0 syscr: 0 read_bytes: 0 
+T 13:49:08 MemFree:131811 Cached:87295 Dirty:24 Writeback:0 Shmem:6657 
+  W pid=2301965 age=49 rss_mib=6044 rchar: 6209778896 syscr: 24100 read_bytes: 6184357888 
+  W pid=2301972 age=49 rss_mib=6408 rchar: 0 syscr: 0 read_bytes: 0 
+  W pid=2301977 age=49 rss_mib=8 rchar: 0 syscr: 0 read_bytes: 0 
+  W pid=2301998 age=49 rss_mib=0 rchar: 0 syscr: 0 read_bytes: 0 
+T 13:49:40 MemFree:123673 Cached:95543 Dirty:12 Writeback:0 Shmem:10775 
+  W pid=2301965 age=80 rss_mib=10168 rchar: 10528897456 syscr: 40592 read_bytes: 10503180288 
+  W pid=2301972 age=80 rss_mib=10527 rchar: 0 syscr: 0 read_bytes: 0 
+  W pid=2301977 age=81 rss_mib=8 rchar: 0 syscr: 0 read_bytes: 0 
+  W pid=2301998 age=81 rss_mib=0 rchar: 0 syscr: 0 read_bytes: 0 
+T 13:50:11 MemFree:109270 Cached:111427 Dirty:22 Writeback:0 Shmem:24745 
+  W pid=2301965 age=112 rss_mib=24219 rchar: 25247087140 syscr: 96791 read_bytes: 12476600320 
+  W pid=2301972 age=112 rss_mib=24596 rchar: 0 syscr: 0 read_bytes: 0 
+  W pid=2301977 age=112 rss_mib=8 rchar: 0 syscr: 0 read_bytes: 0 
+  W pid=2301998 age=112 rss_mib=0 rchar: 0 syscr: 0 read_bytes: 0 
+T 13:50:43 MemFree:91456 Cached:128503 Dirty:15 Writeback:0 Shmem:41806 
+  W pid=2301965 age=144 rss_mib=41182 rchar: 42980800660 syscr: 164546 read_bytes: 12477313024 
+  W pid=2301972 age=144 rss_mib=134 rchar: 0 syscr: 0 read_bytes: 0 
+  W pid=2301977 age=144 rss_mib=0 
+  W pid=2301998 age=144 rss_mib=0 rchar: 0 syscr: 0 read_bytes: 0 
+T 13:51:15 MemFree:91871 Cached:128522 Dirty:22 Writeback:0 Shmem:41806 
+  W pid=2301965 age=176 rss_mib=41182 rchar: 42980800660 syscr: 164546 read_bytes: 12477313024 
+  W pid=2301972 age=176 rss_mib=134 rchar: 0 syscr: 0 read_bytes: 0 
+  W pid=2301977 age=176 rss_mib=0 
+  W pid=2301998 age=176 rss_mib=0 rchar: 0 syscr: 0 read_bytes: 0 
+T 13:51:36 MemFree:126585 Cached:94426 Dirty:17 Writeback:0 Shmem:7699 
+  W pid=2301965 age=197 rss_mib=7375 rchar: 42980800660 syscr: 164546 read_bytes: 12477313024 
+  W pid=2301972 age=197 rss_mib=0 
+  W pid=2301998 age=197 rss_mib=0 rchar: 0 syscr: 0 read_bytes: 0 
+T 13:51:42 MemFree:179294 Cached:42322 Dirty:21 Writeback:0 Shmem:314 
 ```
 
 </details>
@@ -5445,6 +5919,22 @@ cells: median [min .. max] (n) over the repeats that completed
 | clock_offset_max_ms | 0.8 [0.8 .. 0.8] (n=1) |
 exit=0
 
+######## g1-40g-cold, column warden: what the failed repeat had recorded, from its row in the --json file
+cache_dropped_bytes=85939058973
+device_bytes=42949672960
+live_interruption_ms=95057.191119
+live_ops_before_durable=1
+live_request_to_ack_ms=95057.317632
+live_request_to_durable_ms=110988.008704
+live_snapshot_bytes=42979047886
+source_peak_rss_bytes=95353778176
+source_pss_bytes=48231032832
+stop_durable_listing_ms=76.772671
+stop_request_to_ack_ms=83517.573888
+stop_snapshot_bytes=42979056078
+stop_snapshot_files=5466
+stop_to_durable_ms=102643.610624
+
 ######## g2 residency
 R 14:11:12 
 R 14:11:32 [14:11 n=60 mib=346 cached_mib=346]
@@ -5474,6 +5964,297 @@ R 14:19:34 [14:11 n=60 mib=346 cached_mib=346] [14:13 n=3826 mib=30262 cached_mi
 R 14:19:56 [14:11 n=60 mib=346 cached_mib=346] [14:13 n=3826 mib=30262 cached_mib=30262] [14:14 n=1461 mib=10706 cached_mib=10707] [14:16 n=5459 mib=40988 cached_mib=40988]
 R 14:20:18 [14:11 n=60 mib=346 cached_mib=346] [14:13 n=3826 mib=30262 cached_mib=30262] [14:14 n=1461 mib=10706 cached_mib=10707] [14:16 n=5459 mib=40988 cached_mib=40988]
 R 14:20:39 [14:11 n=60 mib=346 cached_mib=346] [14:13 n=3826 mib=30262 cached_mib=30262] [14:14 n=1461 mib=10706 cached_mib=10707] [14:16 n=5459 mib=40988 cached_mib=40988]
+
+######## g1 sampler, every fifth 5 s sample and the ones cited. T: /proc/meminfo in MiB. V: /proc/vmstat. W: one line per process named rvisor-warden (the warden and its stubs) with its age in seconds, RSS and /proc/<pid>/io
+T 14:02:04 MemFree:194491 Cached:26131 Dirty:65 Writeback:0 Shmem:315 AnonHugePages:268 ShmemHugePages:0 FileHugePages:500 
+  V workingset_refault_file=19551397 allocstall_normal=1805 allocstall_movable=5725 pgsteal_kswapd=234179001 pgsteal_direct=1637545 pgscan_kswapd=235058892 pgscan_direct=1720127 pageoutrun=9050 drop_pagecache=75 compact_stall=27611 thp_fault_alloc=1704 thp_fault_fallback=0 thp_file_alloc=3227256 
+T 14:02:30 MemFree:193221 Cached:27034 Dirty:720 Writeback:0 Shmem:412 AnonHugePages:268 ShmemHugePages:0 FileHugePages:834 
+  V workingset_refault_file=19551426 allocstall_normal=1805 allocstall_movable=5725 pgsteal_kswapd=234179001 pgsteal_direct=1637545 pgscan_kswapd=235058892 pgscan_direct=1720127 pageoutrun=9050 drop_pagecache=75 compact_stall=27611 thp_fault_alloc=1704 thp_fault_fallback=0 thp_file_alloc=3227256 
+  W pid=2548087 age=24 rss_mib=91 rchar: 16628534 syscr: 360 read_bytes: 0 
+  W pid=2548097 age=24 rss_mib=149 rchar: 0 syscr: 0 read_bytes: 0 
+  W pid=2548101 age=24 rss_mib=0 rchar: 0 syscr: 0 read_bytes: 0 
+T 14:02:57 MemFree:193667 Cached:27078 Dirty:27 Writeback:0 Shmem:437 AnonHugePages:268 ShmemHugePages:0 FileHugePages:834 
+  V workingset_refault_file=19552416 allocstall_normal=1805 allocstall_movable=5725 pgsteal_kswapd=234179001 pgsteal_direct=1637545 pgscan_kswapd=235058892 pgscan_direct=1720127 pageoutrun=9050 drop_pagecache=75 compact_stall=27611 thp_fault_alloc=1704 thp_fault_fallback=0 thp_file_alloc=3227256 
+  W pid=2548087 age=50 rss_mib=109 rchar: 39165490 syscr: 707 read_bytes: 0 
+  W pid=2548097 age=50 rss_mib=174 rchar: 0 syscr: 0 read_bytes: 0 
+  W pid=2548101 age=50 rss_mib=0 rchar: 0 syscr: 0 read_bytes: 0 
+T 14:03:23 MemFree:193503 Cached:27077 Dirty:13 Writeback:0 Shmem:437 AnonHugePages:268 ShmemHugePages:0 FileHugePages:834 
+  V workingset_refault_file=19552437 allocstall_normal=1805 allocstall_movable=5725 pgsteal_kswapd=234179001 pgsteal_direct=1637545 pgscan_kswapd=235058892 pgscan_direct=1720127 pageoutrun=9050 drop_pagecache=75 compact_stall=27611 thp_fault_alloc=1704 thp_fault_fallback=0 thp_file_alloc=3227256 
+  W pid=2548087 age=76 rss_mib=109 rchar: 39165490 syscr: 707 read_bytes: 0 
+  W pid=2548097 age=76 rss_mib=174 rchar: 0 syscr: 0 read_bytes: 0 
+  W pid=2548101 age=76 rss_mib=0 rchar: 0 syscr: 0 read_bytes: 0 
+T 14:03:49 MemFree:186254 Cached:35271 Dirty:21 Writeback:0 Shmem:8624 AnonHugePages:268 ShmemHugePages:0 FileHugePages:834 
+  V workingset_refault_file=19552437 allocstall_normal=1805 allocstall_movable=5725 pgsteal_kswapd=234179001 pgsteal_direct=1637545 pgscan_kswapd=235058892 pgscan_direct=1720127 pageoutrun=9050 drop_pagecache=75 compact_stall=27611 thp_fault_alloc=1704 thp_fault_fallback=0 thp_file_alloc=3227256 
+  W pid=2548087 age=103 rss_mib=126 rchar: 40557049 syscr: 767 read_bytes: 0 
+  W pid=2548097 age=103 rss_mib=8544 rchar: 0 syscr: 0 read_bytes: 0 
+  W pid=2548101 age=103 rss_mib=8 rchar: 0 syscr: 0 read_bytes: 0 
+  W pid=2574310 age=8 rss_mib=0 rchar: 0 syscr: 0 read_bytes: 0 
+T 14:04:16 MemFree:158834 Cached:63153 Dirty:25 Writeback:0 Shmem:36515 AnonHugePages:268 ShmemHugePages:0 FileHugePages:834 
+  V workingset_refault_file=19552437 allocstall_normal=1805 allocstall_movable=5725 pgsteal_kswapd=234179001 pgsteal_direct=1637545 pgscan_kswapd=235058892 pgscan_direct=1720127 pageoutrun=9050 drop_pagecache=75 compact_stall=27611 thp_fault_alloc=1704 thp_fault_fallback=0 thp_file_alloc=3227256 
+  W pid=2548087 age=129 rss_mib=152 rchar: 40557049 syscr: 767 read_bytes: 0 
+  W pid=2548097 age=129 rss_mib=36438 rchar: 0 syscr: 0 read_bytes: 0 
+  W pid=2548101 age=129 rss_mib=8 rchar: 0 syscr: 0 read_bytes: 0 
+  W pid=2574310 age=34 rss_mib=0 rchar: 0 syscr: 0 read_bytes: 0 
+T 14:04:42 MemFree:130716 Cached:87894 Dirty:13706 Writeback:0 Shmem:41341 AnonHugePages:268 ShmemHugePages:0 FileHugePages:20736 
+  V workingset_refault_file=19552452 allocstall_normal=1805 allocstall_movable=5725 pgsteal_kswapd=234179001 pgsteal_direct=1637545 pgscan_kswapd=235058892 pgscan_direct=1720127 pageoutrun=9050 drop_pagecache=75 compact_stall=27611 thp_fault_alloc=1704 thp_fault_fallback=0 thp_file_alloc=3227256 
+  W pid=2548087 age=156 rss_mib=23004 rchar: 40711401 syscr: 770 read_bytes: 0 
+  W pid=2548097 age=156 rss_mib=41014 rchar: 0 syscr: 0 read_bytes: 0 
+  W pid=2548101 age=156 rss_mib=0 
+  W pid=2574310 age=61 rss_mib=0 rchar: 0 syscr: 0 read_bytes: 0 
+T 14:05:09 MemFree:113034 Cached:102530 Dirty:16896 Writeback:0 Shmem:34876 AnonHugePages:268 ShmemHugePages:0 FileHugePages:41802 
+  V workingset_refault_file=19552571 allocstall_normal=1805 allocstall_movable=5725 pgsteal_kswapd=234179001 pgsteal_direct=1637545 pgscan_kswapd=235058892 pgscan_direct=1720127 pageoutrun=9050 drop_pagecache=75 compact_stall=27611 thp_fault_alloc=1704 thp_fault_fallback=0 thp_file_alloc=3227256 
+  W pid=2548087 age=182 rss_mib=37687 rchar: 40816610 syscr: 805 read_bytes: 0 
+  W pid=2548097 age=182 rss_mib=107 rchar: 0 syscr: 0 read_bytes: 0 
+  W pid=2574310 age=88 rss_mib=8 rchar: 0 syscr: 0 read_bytes: 0 
+  W pid=2596786 age=7 rss_mib=0 rchar: 0 syscr: 0 read_bytes: 0 
+T 14:05:35 MemFree:148062 Cached:68091 Dirty:12 Writeback:0 Shmem:439 AnonHugePages:268 ShmemHugePages:0 FileHugePages:41802 
+  V workingset_refault_file=19552584 allocstall_normal=1805 allocstall_movable=5725 pgsteal_kswapd=234179001 pgsteal_direct=1637545 pgscan_kswapd=235058892 pgscan_direct=1720127 pageoutrun=9050 drop_pagecache=75 compact_stall=27611 thp_fault_alloc=1704 thp_fault_fallback=0 thp_file_alloc=3227256 
+  W pid=2548087 age=209 rss_mib=2013 rchar: 40816611 syscr: 806 read_bytes: 0 
+  W pid=2548097 age=209 rss_mib=171 rchar: 0 syscr: 0 read_bytes: 0 
+  W pid=2574310 age=114 rss_mib=0 
+  W pid=2596786 age=34 rss_mib=0 rchar: 0 syscr: 0 read_bytes: 0 
+T 14:06:02 MemFree:147579 Cached:68117 Dirty:47 Writeback:0 Shmem:439 AnonHugePages:268 ShmemHugePages:0 FileHugePages:41802 
+  V workingset_refault_file=19552623 allocstall_normal=1805 allocstall_movable=5725 pgsteal_kswapd=234179001 pgsteal_direct=1637545 pgscan_kswapd=235058892 pgscan_direct=1720127 pageoutrun=9050 drop_pagecache=75 compact_stall=27611 thp_fault_alloc=1704 thp_fault_fallback=0 thp_file_alloc=3227256 
+  W pid=2548087 age=235 rss_mib=2013 rchar: 40816611 syscr: 806 read_bytes: 0 
+  W pid=2548097 age=235 rss_mib=171 rchar: 0 syscr: 0 read_bytes: 0 
+  W pid=2574310 age=141 rss_mib=0 
+  W pid=2596786 age=60 rss_mib=0 rchar: 0 syscr: 0 read_bytes: 0 
+T 14:06:28 MemFree:130815 Cached:87132 Dirty:24 Writeback:0 Shmem:19455 AnonHugePages:268 ShmemHugePages:0 FileHugePages:41802 
+  V workingset_refault_file=19552623 allocstall_normal=1805 allocstall_movable=5725 pgsteal_kswapd=234179001 pgsteal_direct=1637545 pgscan_kswapd=235058892 pgscan_direct=1720127 pageoutrun=9050 drop_pagecache=75 compact_stall=27611 thp_fault_alloc=1704 thp_fault_fallback=0 thp_file_alloc=3227256 
+  W pid=2548087 age=262 rss_mib=2022 rchar: 40864480 syscr: 842 read_bytes: 0 
+  W pid=2548097 age=262 rss_mib=19374 rchar: 0 syscr: 0 read_bytes: 0 
+  W pid=2596786 age=87 rss_mib=8 rchar: 0 syscr: 0 read_bytes: 0 
+  W pid=2615587 age=19 rss_mib=0 rchar: 0 syscr: 0 read_bytes: 0 
+T 14:06:55 MemFree:107199 Cached:109476 Dirty:39 Writeback:0 Shmem:41771 AnonHugePages:268 ShmemHugePages:0 FileHugePages:41802 
+  V workingset_refault_file=19552638 allocstall_normal=1805 allocstall_movable=5725 pgsteal_kswapd=234179001 pgsteal_direct=1637545 pgscan_kswapd=235058892 pgscan_direct=1720127 pageoutrun=9050 drop_pagecache=75 compact_stall=27611 thp_fault_alloc=1704 thp_fault_fallback=0 thp_file_alloc=3227256 
+  W pid=2548087 age=288 rss_mib=4200 rchar: 40864480 syscr: 842 read_bytes: 0 
+  W pid=2548097 age=288 rss_mib=41443 rchar: 0 syscr: 0 read_bytes: 0 
+  W pid=2596786 age=113 rss_mib=0 
+  W pid=2615587 age=46 rss_mib=0 rchar: 0 syscr: 0 read_bytes: 0 
+T 14:07:21 MemFree:74504 Cached:138065 Dirty:17773 Writeback:7 Shmem:41342 AnonHugePages:268 ShmemHugePages:0 FileHugePages:70794 
+  V workingset_refault_file=19552656 allocstall_normal=1805 allocstall_movable=5725 pgsteal_kswapd=234179001 pgsteal_direct=1637545 pgscan_kswapd=235058892 pgscan_direct=1720127 pageoutrun=9050 drop_pagecache=75 compact_stall=27611 thp_fault_alloc=1704 thp_fault_fallback=0 thp_file_alloc=3227256 
+  W pid=2548087 age=315 rss_mib=35662 rchar: 40864480 syscr: 842 read_bytes: 0 
+  W pid=2548097 age=315 rss_mib=41014 rchar: 0 syscr: 0 read_bytes: 0 
+  W pid=2596786 age=140 rss_mib=0 
+  W pid=2615587 age=72 rss_mib=0 rchar: 0 syscr: 0 read_bytes: 0 
+T 14:07:50 MemFree:108987 Cached:109007 Dirty:1322 Writeback:7 Shmem:314 AnonHugePages:268 ShmemHugePages:0 FileHugePages:82754 
+  V workingset_refault_file=19552664 allocstall_normal=1805 allocstall_movable=5725 pgsteal_kswapd=234179001 pgsteal_direct=1637545 pgscan_kswapd=235058892 pgscan_direct=1720127 pageoutrun=9050 drop_pagecache=75 compact_stall=27611 thp_fault_alloc=1704 thp_fault_fallback=0 thp_file_alloc=3227256 
+  W pid=2548087 age=343 rss_mib=0 
+T 14:08:00 MemFree:191581 Cached:28198 Dirty:16 Writeback:0 Shmem:1112 AnonHugePages:268 ShmemHugePages:0 FileHugePages:834 
+  V workingset_refault_file=19552665 allocstall_normal=1805 allocstall_movable=5725 pgsteal_kswapd=234179001 pgsteal_direct=1637545 pgscan_kswapd=235058892 pgscan_direct=1720127 pageoutrun=9050 drop_pagecache=75 compact_stall=27611 thp_fault_alloc=1704 thp_fault_fallback=0 thp_file_alloc=3227256 
+  W pid=2644969 age=4 rss_mib=486 rchar: 396439132 syscr: 1900 read_bytes: 381865984 
+  W pid=2644977 age=5 rss_mib=863 rchar: 0 syscr: 0 read_bytes: 0 
+  W pid=2644994 age=5 rss_mib=8 rchar: 0 syscr: 0 read_bytes: 0 
+  W pid=2645024 age=5 rss_mib=0 rchar: 0 syscr: 0 read_bytes: 0 
+T 14:08:16 MemFree:187829 Cached:32327 Dirty:43 Writeback:0 Shmem:3165 AnonHugePages:268 ShmemHugePages:0 FileHugePages:834 
+  V workingset_refault_file=19552709 allocstall_normal=1805 allocstall_movable=5725 pgsteal_kswapd=234179001 pgsteal_direct=1637545 pgscan_kswapd=235058892 pgscan_direct=1720127 pageoutrun=9050 drop_pagecache=75 compact_stall=27611 thp_fault_alloc=1704 thp_fault_fallback=0 thp_file_alloc=3227256 
+  W pid=2644969 age=20 rss_mib=2550 rchar: 2550231244 syscr: 10124 read_bytes: 2535411712 
+  W pid=2644977 age=20 rss_mib=2918 rchar: 0 syscr: 0 read_bytes: 0 
+  W pid=2644994 age=21 rss_mib=8 rchar: 0 syscr: 0 read_bytes: 0 
+  W pid=2645024 age=21 rss_mib=0 rchar: 0 syscr: 0 read_bytes: 0 
+T 14:08:27 MemFree:185708 Cached:35055 Dirty:47 Writeback:0 Shmem:4527 AnonHugePages:268 ShmemHugePages:0 FileHugePages:834 
+  V workingset_refault_file=19552709 allocstall_normal=1805 allocstall_movable=5725 pgsteal_kswapd=234179001 pgsteal_direct=1637545 pgscan_kswapd=235058892 pgscan_direct=1720127 pageoutrun=9050 drop_pagecache=75 compact_stall=27611 thp_fault_alloc=1704 thp_fault_fallback=0 thp_file_alloc=3227256 
+  W pid=2644969 age=31 rss_mib=3913 rchar: 3977880224 syscr: 15576 read_bytes: 3963334656 
+  W pid=2644977 age=31 rss_mib=4279 rchar: 0 syscr: 0 read_bytes: 0 
+  W pid=2644994 age=31 rss_mib=8 rchar: 0 syscr: 0 read_bytes: 0 
+  W pid=2645024 age=31 rss_mib=0 rchar: 0 syscr: 0 read_bytes: 0 
+T 14:08:43 MemFree:181183 Cached:39141 Dirty:13 Writeback:0 Shmem:6573 AnonHugePages:268 ShmemHugePages:0 FileHugePages:834 
+  V workingset_refault_file=19552709 allocstall_normal=1805 allocstall_movable=5725 pgsteal_kswapd=234179001 pgsteal_direct=1637545 pgscan_kswapd=235058892 pgscan_direct=1720127 pageoutrun=9050 drop_pagecache=75 compact_stall=27611 thp_fault_alloc=1704 thp_fault_fallback=0 thp_file_alloc=3227256 
+  W pid=2644969 age=47 rss_mib=5962 rchar: 6123808016 syscr: 23770 read_bytes: 6109016064 
+  W pid=2644977 age=47 rss_mib=6326 rchar: 0 syscr: 0 read_bytes: 0 
+  W pid=2644994 age=47 rss_mib=8 rchar: 0 syscr: 0 read_bytes: 0 
+  W pid=2645024 age=47 rss_mib=0 rchar: 0 syscr: 0 read_bytes: 0 
+T 14:08:53 MemFree:177262 Cached:41951 Dirty:37 Writeback:0 Shmem:7968 AnonHugePages:268 ShmemHugePages:0 FileHugePages:834 
+  V workingset_refault_file=19552740 allocstall_normal=1805 allocstall_movable=5725 pgsteal_kswapd=234179001 pgsteal_direct=1637545 pgscan_kswapd=235058892 pgscan_direct=1720127 pageoutrun=9050 drop_pagecache=75 compact_stall=27611 thp_fault_alloc=1704 thp_fault_fallback=0 thp_file_alloc=3227256 
+  W pid=2644969 age=58 rss_mib=7359 rchar: 7586055752 syscr: 29352 read_bytes: 7571533824 
+  W pid=2644977 age=58 rss_mib=7721 rchar: 0 syscr: 0 read_bytes: 0 
+  W pid=2644994 age=58 rss_mib=8 rchar: 0 syscr: 0 read_bytes: 0 
+  W pid=2645024 age=58 rss_mib=0 rchar: 0 syscr: 0 read_bytes: 0 
+T 14:09:09 MemFree:173923 Cached:46072 Dirty:33 Writeback:0 Shmem:10031 AnonHugePages:268 ShmemHugePages:0 FileHugePages:834 
+  V workingset_refault_file=19552751 allocstall_normal=1805 allocstall_movable=5725 pgsteal_kswapd=234179001 pgsteal_direct=1637545 pgscan_kswapd=235058892 pgscan_direct=1720127 pageoutrun=9050 drop_pagecache=75 compact_stall=27611 thp_fault_alloc=1704 thp_fault_fallback=0 thp_file_alloc=3227256 
+  W pid=2644969 age=74 rss_mib=9425 rchar: 9749813588 syscr: 37616 read_bytes: 9735311360 
+  W pid=2644977 age=74 rss_mib=9783 rchar: 0 syscr: 0 read_bytes: 0 
+  W pid=2644994 age=74 rss_mib=8 rchar: 0 syscr: 0 read_bytes: 0 
+  W pid=2645024 age=74 rss_mib=0 rchar: 0 syscr: 0 read_bytes: 0 
+T 14:09:20 MemFree:171499 Cached:48854 Dirty:38 Writeback:0 Shmem:11427 AnonHugePages:268 ShmemHugePages:0 FileHugePages:834 
+  V workingset_refault_file=19552751 allocstall_normal=1805 allocstall_movable=5725 pgsteal_kswapd=234179001 pgsteal_direct=1637545 pgscan_kswapd=235058892 pgscan_direct=1720127 pageoutrun=9050 drop_pagecache=75 compact_stall=27611 thp_fault_alloc=1704 thp_fault_fallback=0 thp_file_alloc=3227256 
+  W pid=2644969 age=84 rss_mib=10821 rchar: 11212847756 syscr: 43201 read_bytes: 11198353408 
+  W pid=2644977 age=84 rss_mib=11178 rchar: 0 syscr: 0 read_bytes: 0 
+  W pid=2644994 age=84 rss_mib=8 rchar: 0 syscr: 0 read_bytes: 0 
+  W pid=2645024 age=84 rss_mib=0 rchar: 0 syscr: 0 read_bytes: 0 
+T 14:09:36 MemFree:166370 Cached:52995 Dirty:32 Writeback:0 Shmem:13488 AnonHugePages:268 ShmemHugePages:0 FileHugePages:834 
+  V workingset_refault_file=19552767 allocstall_normal=1805 allocstall_movable=5725 pgsteal_kswapd=234179001 pgsteal_direct=1637545 pgscan_kswapd=235058892 pgscan_direct=1720127 pageoutrun=9050 drop_pagecache=75 compact_stall=27611 thp_fault_alloc=1704 thp_fault_fallback=0 thp_file_alloc=3227256 
+  W pid=2644969 age=100 rss_mib=12884 rchar: 13373455612 syscr: 51451 read_bytes: 13358977024 
+  W pid=2644977 age=100 rss_mib=13239 rchar: 0 syscr: 0 read_bytes: 0 
+  W pid=2644994 age=100 rss_mib=8 rchar: 0 syscr: 0 read_bytes: 0 
+  W pid=2645024 age=100 rss_mib=0 rchar: 0 syscr: 0 read_bytes: 0 
+T 14:09:46 MemFree:162605 Cached:55761 Dirty:32 Writeback:0 Shmem:14872 AnonHugePages:268 ShmemHugePages:0 FileHugePages:834 
+  V workingset_refault_file=19552783 allocstall_normal=1805 allocstall_movable=5725 pgsteal_kswapd=234179001 pgsteal_direct=1637545 pgscan_kswapd=235058892 pgscan_direct=1720127 pageoutrun=9050 drop_pagecache=75 compact_stall=27611 thp_fault_alloc=1704 thp_fault_fallback=0 thp_file_alloc=3227256 
+  W pid=2644969 age=111 rss_mib=14272 rchar: 14824173264 syscr: 56991 read_bytes: 14809706496 
+  W pid=2644977 age=111 rss_mib=14623 rchar: 0 syscr: 0 read_bytes: 0 
+  W pid=2644994 age=111 rss_mib=8 rchar: 0 syscr: 0 read_bytes: 0 
+  W pid=2645024 age=111 rss_mib=0 rchar: 0 syscr: 0 read_bytes: 0 
+T 14:10:02 MemFree:160129 Cached:59885 Dirty:41 Writeback:0 Shmem:16935 AnonHugePages:268 ShmemHugePages:0 FileHugePages:834 
+  V workingset_refault_file=19552783 allocstall_normal=1805 allocstall_movable=5725 pgsteal_kswapd=234179001 pgsteal_direct=1637545 pgscan_kswapd=235058892 pgscan_direct=1720127 pageoutrun=9050 drop_pagecache=75 compact_stall=27611 thp_fault_alloc=1704 thp_fault_fallback=0 thp_file_alloc=3227256 
+  W pid=2644969 age=127 rss_mib=16338 rchar: 16988975424 syscr: 65257 read_bytes: 16974524416 
+  W pid=2644977 age=127 rss_mib=16687 rchar: 0 syscr: 0 read_bytes: 0 
+  W pid=2644994 age=127 rss_mib=8 rchar: 0 syscr: 0 read_bytes: 0 
+  W pid=2645024 age=127 rss_mib=0 rchar: 0 syscr: 0 read_bytes: 0 
+T 14:10:13 MemFree:158647 Cached:62630 Dirty:14 Writeback:0 Shmem:18308 AnonHugePages:268 ShmemHugePages:0 FileHugePages:834 
+  V workingset_refault_file=19552791 allocstall_normal=1805 allocstall_movable=5725 pgsteal_kswapd=234179001 pgsteal_direct=1637545 pgscan_kswapd=235058892 pgscan_direct=1720127 pageoutrun=9050 drop_pagecache=75 compact_stall=27611 thp_fault_alloc=1704 thp_fault_fallback=0 thp_file_alloc=3227256 
+  W pid=2644969 age=137 rss_mib=17713 rchar: 18430255892 syscr: 70761 read_bytes: 18415554560 
+  W pid=2644977 age=137 rss_mib=18062 rchar: 0 syscr: 0 read_bytes: 0 
+  W pid=2644994 age=137 rss_mib=8 rchar: 0 syscr: 0 read_bytes: 0 
+  W pid=2645024 age=137 rss_mib=0 rchar: 0 syscr: 0 read_bytes: 0 
+T 14:10:29 MemFree:154746 Cached:66826 Dirty:46 Writeback:0 Shmem:20392 AnonHugePages:268 ShmemHugePages:0 FileHugePages:834 
+  V workingset_refault_file=19553535 allocstall_normal=1805 allocstall_movable=5725 pgsteal_kswapd=234179001 pgsteal_direct=1637545 pgscan_kswapd=235058892 pgscan_direct=1720127 pageoutrun=9050 drop_pagecache=75 compact_stall=27611 thp_fault_alloc=1704 thp_fault_fallback=0 thp_file_alloc=3227256 
+  W pid=2644969 age=153 rss_mib=19798 rchar: 20614456708 syscr: 79101 read_bytes: 20600033280 
+  W pid=2644977 age=153 rss_mib=20145 rchar: 0 syscr: 0 read_bytes: 0 
+  W pid=2644994 age=153 rss_mib=8 rchar: 0 syscr: 0 read_bytes: 0 
+  W pid=2645024 age=153 rss_mib=0 rchar: 0 syscr: 0 read_bytes: 0 
+T 14:10:39 MemFree:151795 Cached:69579 Dirty:38 Writeback:0 Shmem:21762 AnonHugePages:268 ShmemHugePages:0 FileHugePages:834 
+  V workingset_refault_file=19553535 allocstall_normal=1805 allocstall_movable=5725 pgsteal_kswapd=234179001 pgsteal_direct=1637545 pgscan_kswapd=235058892 pgscan_direct=1720127 pageoutrun=9050 drop_pagecache=75 compact_stall=27611 thp_fault_alloc=1704 thp_fault_fallback=0 thp_file_alloc=3227256 
+  W pid=2644969 age=164 rss_mib=21168 rchar: 22049179324 syscr: 84578 read_bytes: 22035025920 
+  W pid=2644977 age=164 rss_mib=21514 rchar: 0 syscr: 0 read_bytes: 0 
+  W pid=2644994 age=164 rss_mib=8 rchar: 0 syscr: 0 read_bytes: 0 
+  W pid=2645024 age=164 rss_mib=0 rchar: 0 syscr: 0 read_bytes: 0 
+T 14:10:55 MemFree:147049 Cached:73712 Dirty:25 Writeback:0 Shmem:23831 AnonHugePages:268 ShmemHugePages:0 FileHugePages:834 
+  V workingset_refault_file=19553563 allocstall_normal=1805 allocstall_movable=5725 pgsteal_kswapd=234179001 pgsteal_direct=1637545 pgscan_kswapd=235058892 pgscan_direct=1720127 pageoutrun=9050 drop_pagecache=75 compact_stall=27611 thp_fault_alloc=1704 thp_fault_fallback=0 thp_file_alloc=3227256 
+  W pid=2644969 age=181 rss_mib=23145 rchar: 24203512108 syscr: 92806 read_bytes: 24188850176 
+  W pid=2644977 age=gone rss_mib=0 
+  W pid=2644994 age=181 rss_mib=0 
+  W pid=2645024 age=181 rss_mib=0 rchar: 0 syscr: 0 read_bytes: 0 
+T 14:11:01 MemFree:168367 Cached:52341 Dirty:21 Writeback:0 Shmem:2460 AnonHugePages:268 ShmemHugePages:0 FileHugePages:834 
+  V workingset_refault_file=19553563 allocstall_normal=1805 allocstall_movable=5725 pgsteal_kswapd=234179001 pgsteal_direct=1637545 pgscan_kswapd=235058892 pgscan_direct=1720127 pageoutrun=9050 drop_pagecache=75 compact_stall=27611 thp_fault_alloc=1704 thp_fault_fallback=0 thp_file_alloc=3227256 
+  W pid=2644969 age=186 rss_mib=1946 rchar: 24203512108 syscr: 92806 read_bytes: 24188850176 
+  W pid=2644994 age=186 rss_mib=0 
+  W pid=2645024 age=186 rss_mib=0 rchar: 0 syscr: 0 read_bytes: 0 
+
+######## g2 sampler, every sixth 5 s sample and the ones cited
+T 14:11:12 MemFree:194369 Cached:26347 Dirty:36 Writeback:0 Shmem:314 AnonHugePages:268 ShmemHugePages:0 FileHugePages:500 
+  V workingset_refault_file=19553572 allocstall_normal=1805 allocstall_movable=5725 pgsteal_kswapd=234179001 pgsteal_direct=1637545 pgscan_kswapd=235058892 pgscan_direct=1720127 pageoutrun=9050 drop_pagecache=75 compact_stall=27611 thp_fault_alloc=1704 thp_fault_fallback=0 thp_file_alloc=3227256 
+T 14:11:43 MemFree:193475 Cached:27241 Dirty:708 Writeback:0 Shmem:412 AnonHugePages:268 ShmemHugePages:0 FileHugePages:834 
+  V workingset_refault_file=19553605 allocstall_normal=1805 allocstall_movable=5725 pgsteal_kswapd=234179001 pgsteal_direct=1637545 pgscan_kswapd=235058892 pgscan_direct=1720127 pageoutrun=9050 drop_pagecache=75 compact_stall=27611 thp_fault_alloc=1704 thp_fault_fallback=0 thp_file_alloc=3227256 
+  W pid=2702206 age=29 rss_mib=91 rchar: 16628534 syscr: 360 read_bytes: 0 
+  W pid=2702213 age=29 rss_mib=149 rchar: 0 syscr: 0 read_bytes: 0 
+  W pid=2702217 age=29 rss_mib=0 rchar: 0 syscr: 0 read_bytes: 0 
+T 14:12:15 MemFree:191630 Cached:27304 Dirty:38 Writeback:0 Shmem:437 AnonHugePages:268 ShmemHugePages:0 FileHugePages:834 
+  V workingset_refault_file=19553653 allocstall_normal=1805 allocstall_movable=5725 pgsteal_kswapd=234179001 pgsteal_direct=1637545 pgscan_kswapd=235058892 pgscan_direct=1720127 pageoutrun=9050 drop_pagecache=75 compact_stall=27611 thp_fault_alloc=1704 thp_fault_fallback=0 thp_file_alloc=3227256 
+  W pid=2702206 age=61 rss_mib=109 rchar: 39165490 syscr: 707 read_bytes: 0 
+  W pid=2702213 age=61 rss_mib=174 rchar: 0 syscr: 0 read_bytes: 0 
+  W pid=2702217 age=61 rss_mib=0 rchar: 0 syscr: 0 read_bytes: 0 
+T 14:12:46 MemFree:192844 Cached:27322 Dirty:32 Writeback:0 Shmem:437 AnonHugePages:268 ShmemHugePages:0 FileHugePages:834 
+  V workingset_refault_file=19553658 allocstall_normal=1805 allocstall_movable=5725 pgsteal_kswapd=234179001 pgsteal_direct=1637545 pgscan_kswapd=235058892 pgscan_direct=1720127 pageoutrun=9050 drop_pagecache=75 compact_stall=27611 thp_fault_alloc=1704 thp_fault_fallback=0 thp_file_alloc=3227256 
+  W pid=2702206 age=92 rss_mib=109 rchar: 39165490 syscr: 707 read_bytes: 0 
+  W pid=2702213 age=92 rss_mib=110 rchar: 0 syscr: 0 read_bytes: 0 
+  W pid=2702217 age=92 rss_mib=0 rchar: 0 syscr: 0 read_bytes: 0 
+T 14:13:18 MemFree:163453 Cached:57453 Dirty:13 Writeback:0 Shmem:30574 AnonHugePages:268 ShmemHugePages:0 FileHugePages:834 
+  V workingset_refault_file=19553678 allocstall_normal=1805 allocstall_movable=5725 pgsteal_kswapd=234179001 pgsteal_direct=1637545 pgscan_kswapd=235058892 pgscan_direct=1720127 pageoutrun=9050 drop_pagecache=75 compact_stall=27611 thp_fault_alloc=1704 thp_fault_fallback=0 thp_file_alloc=3227256 
+  W pid=2702206 age=124 rss_mib=151 rchar: 40557049 syscr: 767 read_bytes: 0 
+  W pid=2702213 age=124 rss_mib=30499 rchar: 0 syscr: 0 read_bytes: 0 
+  W pid=2702217 age=124 rss_mib=8 rchar: 0 syscr: 0 read_bytes: 0 
+  W pid=2728704 age=29 rss_mib=0 rchar: 0 syscr: 0 read_bytes: 0 
+T 14:13:50 MemFree:129515 Cached:87789 Dirty:15444 Writeback:0 Shmem:41341 AnonHugePages:268 ShmemHugePages:0 FileHugePages:20392 
+  V workingset_refault_file=19553739 allocstall_normal=1805 allocstall_movable=5725 pgsteal_kswapd=234179001 pgsteal_direct=1637545 pgscan_kswapd=235058892 pgscan_direct=1720127 pageoutrun=9050 drop_pagecache=75 compact_stall=27611 thp_fault_alloc=1704 thp_fault_fallback=0 thp_file_alloc=3227256 
+  W pid=2702206 age=156 rss_mib=22656 rchar: 40711401 syscr: 770 read_bytes: 0 
+  W pid=2702213 age=156 rss_mib=41014 rchar: 0 syscr: 0 read_bytes: 0 
+  W pid=2702217 age=156 rss_mib=0 
+  W pid=2728704 age=61 rss_mib=0 rchar: 0 syscr: 0 read_bytes: 0 
+T 14:14:22 MemFree:133872 Cached:79855 Dirty:10237 Writeback:9 Shmem:11976 AnonHugePages:268 ShmemHugePages:0 FileHugePages:41802 
+  V workingset_refault_file=19553777 allocstall_normal=1805 allocstall_movable=5725 pgsteal_kswapd=234179001 pgsteal_direct=1637545 pgscan_kswapd=235058892 pgscan_direct=1720127 pageoutrun=9050 drop_pagecache=75 compact_stall=27611 thp_fault_alloc=1704 thp_fault_fallback=0 thp_file_alloc=3227256 
+  W pid=2702206 age=188 rss_mib=14788 rchar: 40816610 syscr: 805 read_bytes: 0 
+  W pid=2702213 age=188 rss_mib=107 rchar: 0 syscr: 0 read_bytes: 0 
+  W pid=2728704 age=93 rss_mib=8 rchar: 0 syscr: 0 read_bytes: 0 
+  W pid=2751466 age=12 rss_mib=0 rchar: 0 syscr: 0 read_bytes: 0 
+T 14:14:53 MemFree:146916 Cached:68315 Dirty:39 Writeback:0 Shmem:439 AnonHugePages:268 ShmemHugePages:0 FileHugePages:41802 
+  V workingset_refault_file=19553854 allocstall_normal=1805 allocstall_movable=5725 pgsteal_kswapd=234179001 pgsteal_direct=1637545 pgscan_kswapd=235058892 pgscan_direct=1720127 pageoutrun=9050 drop_pagecache=75 compact_stall=27611 thp_fault_alloc=1704 thp_fault_fallback=0 thp_file_alloc=3227256 
+  W pid=2702206 age=219 rss_mib=3721 rchar: 40816610 syscr: 805 read_bytes: 0 
+  W pid=2702213 age=219 rss_mib=171 rchar: 0 syscr: 0 read_bytes: 0 
+  W pid=2728704 age=125 rss_mib=0 
+  W pid=2751466 age=44 rss_mib=0 rchar: 0 syscr: 0 read_bytes: 0 
+T 14:15:25 MemFree:138395 Cached:77871 Dirty:18 Writeback:0 Shmem:10024 AnonHugePages:268 ShmemHugePages:0 FileHugePages:41802 
+  V workingset_refault_file=19553871 allocstall_normal=1805 allocstall_movable=5725 pgsteal_kswapd=234179001 pgsteal_direct=1637545 pgscan_kswapd=235058892 pgscan_direct=1720127 pageoutrun=9050 drop_pagecache=75 compact_stall=27611 thp_fault_alloc=1704 thp_fault_fallback=0 thp_file_alloc=3227256 
+  W pid=2702206 age=251 rss_mib=3730 rchar: 40864479 syscr: 841 read_bytes: 0 
+  W pid=2702213 age=251 rss_mib=9949 rchar: 0 syscr: 0 read_bytes: 0 
+  W pid=2751466 age=75 rss_mib=8 rchar: 0 syscr: 0 read_bytes: 0 
+  W pid=2769850 age=9 rss_mib=0 rchar: 0 syscr: 0 read_bytes: 0 
+T 14:15:57 MemFree:107348 Cached:109635 Dirty:32 Writeback:0 Shmem:41771 AnonHugePages:268 ShmemHugePages:0 FileHugePages:41802 
+  V workingset_refault_file=19553912 allocstall_normal=1805 allocstall_movable=5725 pgsteal_kswapd=234179001 pgsteal_direct=1637545 pgscan_kswapd=235058892 pgscan_direct=1720127 pageoutrun=9050 drop_pagecache=75 compact_stall=27611 thp_fault_alloc=1704 thp_fault_fallback=0 thp_file_alloc=3227256 
+  W pid=2702206 age=283 rss_mib=3665 rchar: 40864479 syscr: 841 read_bytes: 0 
+  W pid=2702213 age=283 rss_mib=41443 rchar: 0 syscr: 0 read_bytes: 0 
+  W pid=2751466 age=107 rss_mib=0 
+  W pid=2769850 age=41 rss_mib=0 rchar: 0 syscr: 0 read_bytes: 0 
+T 14:16:29 MemFree:67836 Cached:143707 Dirty:19217 Writeback:7 Shmem:41342 AnonHugePages:268 ShmemHugePages:0 FileHugePages:76298 
+  V workingset_refault_file=19553947 allocstall_normal=1805 allocstall_movable=5725 pgsteal_kswapd=234179001 pgsteal_direct=1637545 pgscan_kswapd=235058892 pgscan_direct=1720127 pageoutrun=9050 drop_pagecache=75 compact_stall=27611 thp_fault_alloc=1704 thp_fault_fallback=0 thp_file_alloc=3227256 
+  W pid=2702206 age=315 rss_mib=41170 rchar: 40864479 syscr: 841 read_bytes: 0 
+  W pid=2702213 age=315 rss_mib=41014 rchar: 0 syscr: 0 read_bytes: 0 
+  W pid=2751466 age=139 rss_mib=0 
+  W pid=2769850 age=73 rss_mib=0 rchar: 0 syscr: 0 read_bytes: 0 
+T 14:16:40 MemFree:61661 Cached:150172 Dirty:15021 Writeback:8 Shmem:41338 AnonHugePages:268 ShmemHugePages:0 FileHugePages:82764 
+  V workingset_refault_file=19553947 allocstall_normal=1805 allocstall_movable=5725 pgsteal_kswapd=234179001 pgsteal_direct=1637545 pgscan_kswapd=235058892 pgscan_direct=1720127 pageoutrun=9050 drop_pagecache=75 compact_stall=27611 thp_fault_alloc=1704 thp_fault_fallback=0 thp_file_alloc=3227256 
+  W pid=2702206 age=326 rss_mib=46049 rchar: 40864479 syscr: 841 read_bytes: 0 
+  W pid=2702213 age=326 rss_mib=41010 rchar: 0 syscr: 0 read_bytes: 0 
+  W pid=2751466 age=150 rss_mib=0 
+  W pid=2769850 age=84 rss_mib=0 rchar: 0 syscr: 0 read_bytes: 0 
+T 14:17:01 MemFree:103999 Cached:112362 Dirty:19 Writeback:0 Shmem:3549 AnonHugePages:268 ShmemHugePages:0 FileHugePages:82764 
+  V workingset_refault_file=19553948 allocstall_normal=1805 allocstall_movable=5725 pgsteal_kswapd=234179001 pgsteal_direct=1637545 pgscan_kswapd=235058892 pgscan_direct=1720127 pageoutrun=9050 drop_pagecache=75 compact_stall=27611 thp_fault_alloc=1704 thp_fault_fallback=0 thp_file_alloc=3227256 
+  W pid=2797483 age=5 rss_mib=2998 rchar: 3020980584 syscr: 11921 read_bytes: 0 
+  W pid=2797492 age=5 rss_mib=3401 rchar: 0 syscr: 0 read_bytes: 0 
+  W pid=2797499 age=5 rss_mib=8 rchar: 0 syscr: 0 read_bytes: 0 
+  W pid=2797523 age=5 rss_mib=0 rchar: 0 syscr: 0 read_bytes: 0 
+T 14:17:33 MemFree:80200 Cached:136517 Dirty:41 Writeback:0 Shmem:27676 AnonHugePages:268 ShmemHugePages:0 FileHugePages:82764 
+  V workingset_refault_file=19553950 allocstall_normal=1805 allocstall_movable=5725 pgsteal_kswapd=234179001 pgsteal_direct=1637545 pgscan_kswapd=235058892 pgscan_direct=1720127 pageoutrun=9050 drop_pagecache=75 compact_stall=27611 thp_fault_alloc=1704 thp_fault_fallback=0 thp_file_alloc=3227256 
+  W pid=2797483 age=37 rss_mib=27162 rchar: 28330135052 syscr: 108561 read_bytes: 0 
+  W pid=2797492 age=37 rss_mib=27538 rchar: 0 syscr: 0 read_bytes: 0 
+  W pid=2797499 age=37 rss_mib=8 rchar: 0 syscr: 0 read_bytes: 0 
+  W pid=2797523 age=37 rss_mib=0 rchar: 0 syscr: 0 read_bytes: 0 
+T 14:18:05 MemFree:66087 Cached:150647 Dirty:39 Writeback:0 Shmem:41806 AnonHugePages:268 ShmemHugePages:0 FileHugePages:82764 
+  V workingset_refault_file=19553951 allocstall_normal=1805 allocstall_movable=5725 pgsteal_kswapd=234179001 pgsteal_direct=1637545 pgscan_kswapd=235058892 pgscan_direct=1720127 pageoutrun=9050 drop_pagecache=75 compact_stall=27611 thp_fault_alloc=1704 thp_fault_fallback=0 thp_file_alloc=3227256 
+  W pid=2797483 age=69 rss_mib=41182 rchar: 42980816980 syscr: 164545 read_bytes: 0 
+  W pid=2797492 age=69 rss_mib=134 rchar: 0 syscr: 0 read_bytes: 0 
+  W pid=2797499 age=69 rss_mib=0 
+  W pid=2797523 age=69 rss_mib=0 rchar: 0 syscr: 0 read_bytes: 0 
+T 14:18:36 MemFree:68085 Cached:150625 Dirty:16 Writeback:0 Shmem:41806 AnonHugePages:268 ShmemHugePages:0 FileHugePages:82764 
+  V workingset_refault_file=19553987 allocstall_normal=1805 allocstall_movable=5725 pgsteal_kswapd=234179001 pgsteal_direct=1637545 pgscan_kswapd=235058892 pgscan_direct=1720127 pageoutrun=9050 drop_pagecache=75 compact_stall=27611 thp_fault_alloc=1704 thp_fault_fallback=0 thp_file_alloc=3227256 
+  W pid=2797483 age=101 rss_mib=41182 rchar: 42980816980 syscr: 164545 read_bytes: 0 
+  W pid=2797492 age=101 rss_mib=134 rchar: 0 syscr: 0 read_bytes: 0 
+  W pid=2797499 age=101 rss_mib=0 
+  W pid=2797523 age=101 rss_mib=0 rchar: 0 syscr: 0 read_bytes: 0 
+T 14:18:52 MemFree:96295 Cached:121408 Dirty:33 Writeback:0 Shmem:12566 AnonHugePages:268 ShmemHugePages:0 FileHugePages:82764 
+  V workingset_refault_file=19554003 allocstall_normal=1805 allocstall_movable=5725 pgsteal_kswapd=234179001 pgsteal_direct=1637545 pgscan_kswapd=235058892 pgscan_direct=1720127 pageoutrun=9050 drop_pagecache=75 compact_stall=27611 thp_fault_alloc=1704 thp_fault_fallback=0 thp_file_alloc=3227256 
+  W pid=2797483 age=117 rss_mib=12172 rchar: 42981615700 syscr: 164553 read_bytes: 0 
+  W pid=2797492 age=117 rss_mib=0 
+  W pid=2797523 age=117 rss_mib=0 rchar: 0 syscr: 0 read_bytes: 0 
+T 14:19:08 MemFree:100353 Cached:117895 Dirty:37 Writeback:0 Shmem:9075 AnonHugePages:268 ShmemHugePages:0 FileHugePages:82764 
+  V workingset_refault_file=19554003 allocstall_normal=1805 allocstall_movable=5725 pgsteal_kswapd=234179001 pgsteal_direct=1637545 pgscan_kswapd=235058892 pgscan_direct=1720127 pageoutrun=9050 drop_pagecache=75 compact_stall=27611 thp_fault_alloc=1704 thp_fault_fallback=0 thp_file_alloc=3227256 
+  W pid=2830892 age=12 rss_mib=8542 rchar: 8827832284 syscr: 34097 read_bytes: 0 
+  W pid=2830902 age=12 rss_mib=8942 rchar: 0 syscr: 0 read_bytes: 0 
+  W pid=2830907 age=12 rss_mib=8 rchar: 0 syscr: 0 read_bytes: 0 
+  W pid=2830943 age=12 rss_mib=0 rchar: 0 syscr: 0 read_bytes: 0 
+T 14:19:40 MemFree:74195 Cached:144475 Dirty:43 Writeback:0 Shmem:35639 AnonHugePages:268 ShmemHugePages:0 FileHugePages:82764 
+  V workingset_refault_file=19554003 allocstall_normal=1805 allocstall_movable=5725 pgsteal_kswapd=234179001 pgsteal_direct=1637545 pgscan_kswapd=235058892 pgscan_direct=1720127 pageoutrun=9050 drop_pagecache=75 compact_stall=27611 thp_fault_alloc=1704 thp_fault_fallback=0 thp_file_alloc=3227256 
+  W pid=2830892 age=44 rss_mib=35159 rchar: 36688717708 syscr: 140481 read_bytes: 0 
+  W pid=2830902 age=44 rss_mib=35515 rchar: 0 syscr: 0 read_bytes: 0 
+  W pid=2830907 age=44 rss_mib=8 rchar: 0 syscr: 0 read_bytes: 0 
+  W pid=2830943 age=44 rss_mib=0 rchar: 0 syscr: 0 read_bytes: 0 
+T 14:20:12 MemFree:66752 Cached:150634 Dirty:33 Writeback:0 Shmem:41805 AnonHugePages:268 ShmemHugePages:0 FileHugePages:82764 
+  V workingset_refault_file=19554041 allocstall_normal=1805 allocstall_movable=5725 pgsteal_kswapd=234179001 pgsteal_direct=1637545 pgscan_kswapd=235058892 pgscan_direct=1720127 pageoutrun=9050 drop_pagecache=75 compact_stall=27611 thp_fault_alloc=1704 thp_fault_fallback=0 thp_file_alloc=3227256 
+  W pid=2830892 age=76 rss_mib=41182 rchar: 42980796564 syscr: 164545 read_bytes: 0 
+  W pid=2830902 age=76 rss_mib=134 rchar: 0 syscr: 0 read_bytes: 0 
+  W pid=2830907 age=76 rss_mib=0 
+  W pid=2830943 age=76 rss_mib=0 rchar: 0 syscr: 0 read_bytes: 0 
+T 14:20:44 MemFree:79939 Cached:136016 Dirty:11 Writeback:0 Shmem:27205 AnonHugePages:268 ShmemHugePages:0 FileHugePages:82764 
+  V workingset_refault_file=19554064 allocstall_normal=1805 allocstall_movable=5725 pgsteal_kswapd=234179001 pgsteal_direct=1637545 pgscan_kswapd=235058892 pgscan_direct=1720127 pageoutrun=9050 drop_pagecache=75 compact_stall=27611 thp_fault_alloc=1704 thp_fault_fallback=0 thp_file_alloc=3227256 
+  W pid=2830892 age=108 rss_mib=26684 rchar: 42980796564 syscr: 164545 read_bytes: 0 
+  W pid=2830902 age=108 rss_mib=0 
+  W pid=2830943 age=108 rss_mib=0 rchar: 0 syscr: 0 read_bytes: 0 
+T 14:20:49 MemFree:102664 Cached:113782 Dirty:13 Writeback:0 Shmem:4970 AnonHugePages:268 ShmemHugePages:0 FileHugePages:82764 
+  V workingset_refault_file=19554064 allocstall_normal=1805 allocstall_movable=5725 pgsteal_kswapd=234179001 pgsteal_direct=1637545 pgscan_kswapd=235058892 pgscan_direct=1720127 pageoutrun=9050 drop_pagecache=75 compact_stall=27611 thp_fault_alloc=1704 thp_fault_fallback=0 thp_file_alloc=3227256 
+  W pid=2830892 age=113 rss_mib=4628 rchar: 42980796564 syscr: 164545 read_bytes: 0 
+  W pid=2830902 age=113 rss_mib=0 
+  W pid=2830943 age=113 rss_mib=0 rchar: 0 syscr: 0 read_bytes: 0 
+T 14:20:54 MemFree:181619 Cached:38082 Dirty:22 Writeback:0 Shmem:314 AnonHugePages:268 ShmemHugePages:0 FileHugePages:12216 
+  V workingset_refault_file=19554064 allocstall_normal=1805 allocstall_movable=5725 pgsteal_kswapd=234179001 pgsteal_direct=1637545 pgscan_kswapd=235058892 pgscan_direct=1720127 pageoutrun=9050 drop_pagecache=75 compact_stall=27611 thp_fault_alloc=1704 thp_fault_fallback=0 thp_file_alloc=3227256 
 ```
 
 </details>
