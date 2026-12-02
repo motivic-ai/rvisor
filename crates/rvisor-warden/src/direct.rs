@@ -349,10 +349,8 @@ pub fn run_direct_image(args: &DirectImageArgs) -> Result<i32, WardenError> {
         resolve_image_boot_with_cwd(&store, &args.image, argv, &args.env, args.cwd.as_deref())?;
     run_boot_with_launcher(boot, None, args.export_root.as_deref(), |boot| {
         let base = match &args.blobs {
-            BlobSource::Pager { job_id, .. } if volume_pager.is_some() => {
-                SandboxFsConfig::for_job(*job_id)
-            }
-            _ => SandboxFsConfig::default(),
+            BlobSource::Pager { job_id, .. } => SandboxFsConfig::for_job(*job_id),
+            BlobSource::Dir(_) => SandboxFsConfig::default(),
         };
         let fs = SandboxFsConfig {
             data_socket: args.data_socket.clone(),
