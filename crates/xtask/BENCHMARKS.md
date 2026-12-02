@@ -440,9 +440,9 @@ What it is: the same Linux 6.1.193 built from `allnoconfig` plus `fixtures/vivid
 
 Why this is recorded: the same question as for x86-64, whether the builder can run inside an ordinary test step. Nothing else is decided from these numbers.
 
-- Commit: `a7e416c2` on `main` `3f9251f7`; the commit that adds this revision of the record changes nothing else. `xtask` dev profile; the kernel build is `make -j96`.
+- Commit: `a6b0ceec` on `main` `3f9251f7`; the commit that adds this revision of the record changes nothing else. `xtask` dev profile; the kernel build is `make -j96`.
 - Toolchain: `rustc 1.100.0`, host `gcc 13.3.0`, `aarch64-linux-gnu-gcc 13.3.0` (Ubuntu `gcc-aarch64-linux-gnu`), GNU ld 2.42, `mke2fs` and `debugfs` 1.47.0.
-- Machine: x86-64 cloud VM, Intel Xeon 6975P-C, 96 cores online, 743 GiB RAM, Ubuntu 24.04.5, Linux 7.0. Shared host: load average 6.74 before the first cold run, 18.81 before the second, and 26.50 before the warm run.
+- Machine: x86-64 cloud VM, Intel Xeon 6975P-C, 96 cores online, 743 GiB RAM, Ubuntu 24.04.5, Linux 7.0. Shared host: load average 5.22 before the first cold run, 14.02 before the second, and 20.50 before the warm run.
 
 ```sh
 rm -rf target/fixtures/arm64-vivid
@@ -455,12 +455,12 @@ rm -rf target/fixtures/arm64-vivid
 Unlike the x86-64 record above, the source archive and the busybox package were already under `target/fixtures/downloads/`, so "cold" here has no download in it. As there, the musl gate fixtures the command builds first were already built.
 
 ```text
-cold 1: real 21.56  user 299.18  sys 56.15   (exit 0)
-cold 2: real 19.39  user 298.07  sys 55.36   (exit 0)
-warm:   real 0.14   user 0.09    sys 0.05    (exit 0)
+cold 1: real 20.14  user 298.93  sys 57.02   (exit 0)
+cold 2: real 19.91  user 298.31  sys 57.55   (exit 0)
+warm:   real 0.14   user 0.08    sys 0.06    (exit 0)
 ```
 
-Both cold builds gave the same artifacts: `Image` `8e60e957...adf5` (6,205,448 bytes), `kernel.config` `3439b973...6916` (47,899 bytes), `rootfs.ext4` `f4277b76...3832` (67,108,864 bytes), `MANIFEST` `6beff80d...64d5` (446 bytes). The kernel banner is `Linux version 6.1.193 (rvisor@fixture) (aarch64-linux-gnu-gcc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0, GNU ld (GNU Binutils for Ubuntu) 2.42) # SMP Mon Nov 23 00:00:00 UTC 2026`: no host or user name, and it names the compiler, so a build with another compiler, the native one on aarch64 included, is a different `Image`.
+Both cold builds gave the same artifacts: `Image` `8e60e957...adf5` (6,205,448 bytes), `kernel.config` `3439b973...6916` (47,899 bytes), `rootfs.ext4` `f4277b76...3832` (67,108,864 bytes), `MANIFEST` `993113f2...74a8` (446 bytes). The kernel banner is `Linux version 6.1.193 (rvisor@fixture) (aarch64-linux-gnu-gcc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0, GNU ld (GNU Binutils for Ubuntu) 2.42) # SMP Mon Nov 23 00:00:00 UTC 2026`: no host or user name, and it names the compiler, so a build with another compiler, the native one on aarch64 included, is a different `Image`.
 
 On disk afterwards (`du -sh`): `target/fixtures/arm64-vivid/` `12M` (the four artifacts plus `.vivid-build-stamp`, 501 bytes; `rootfs.ext4` is sparse), `target/fixtures/downloads/aarch64-busybox-static-1.37.0-r14.apk` `648K`, and nothing under `target/fixtures/build/`.
 
