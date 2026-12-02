@@ -5,8 +5,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use rvisor_warden_gpu::driver_layer::{
-    DriverFileKind, DriverLayerArch, DriverLayerConfig, DriverLayerEntry, DriverLayerError,
-    DriverLayerManifest, DriverSymlink, MaterializeMode,
+    CHECKPOINT_HELPER_BIN, DriverFileKind, DriverLayerArch, DriverLayerConfig, DriverLayerEntry,
+    DriverLayerError, DriverLayerManifest, DriverSymlink, MaterializeMode,
 };
 use rvisor_warden_gpu::inventory::host_gpu_inventory;
 use rvisor_warden_gpu::passthrough::CapabilityMask;
@@ -256,7 +256,31 @@ fn capability_filtering_selects_only_requested_families() {
     }
     write_file(&bin_dir.join("nvidia-smi"), &elf64(ET_EXEC, EM_X86_64, b""));
 
-    // COMPUTE only: gets libcuda.so, NOT libnvidia-ml.so, nvidia-smi, video, or graphics.
+    // The checkpoint helper is optional: a layer without it is valid and says so.
+    let without_helper = DriverLayerManifest::discover(&DriverLayerConfig::new(
+        host.path(),
+        ver,
+        DriverLayerArch::X86_64,
+        CapabilityMask::COMPUTE,
+    ))
+    .expect("compute-only discovery without the helper");
+    assert!(without_helper.entry(CHECKPOINT_HELPER_BIN).is_none());
+    assert!(
+        without_helper
+            .warnings
+            .iter()
+            .any(|w| w.contains(CHECKPOINT_HELPER_BIN)),
+        "{:?}",
+        without_helper.warnings
+    );
+
+    write_file(
+        &bin_dir.join(CHECKPOINT_HELPER_BIN),
+        &elf64(ET_DYN, EM_X86_64, b""),
+    );
+
+    // COMPUTE only: gets libcuda.so and the checkpoint helper, NOT libnvidia-ml.so,
+    // nvidia-smi, video, or graphics.
     let compute = DriverLayerManifest::discover(&DriverLayerConfig::new(
         host.path(),
         ver,
@@ -265,6 +289,16 @@ fn capability_filtering_selects_only_requested_families() {
     ))
     .expect("compute-only discovery");
     assert!(compute.entry("libcuda.so").is_some());
+    let helper = compute
+        .entry(CHECKPOINT_HELPER_BIN)
+        .expect("checkpoint helper entry");
+    assert_eq!(helper.kind, DriverFileKind::Binary);
+    assert!(helper.executable);
+    assert!(!helper.required);
+    assert_eq!(
+        helper.guest_path,
+        PathBuf::from("/usr/bin/rvisor-gpu-checkpoint")
+    );
     assert!(compute.entry("libnvidia-ml.so").is_none());
     assert!(compute.entry("nvidia-smi").is_none());
     assert!(compute.entry("libnvcuvid.so").is_none());
@@ -281,6 +315,7 @@ fn capability_filtering_selects_only_requested_families() {
     assert!(utility.entry("libnvidia-ml.so").is_some());
     assert!(utility.entry("nvidia-smi").is_some());
     assert!(utility.entry("libcuda.so").is_none());
+    assert!(utility.entry(CHECKPOINT_HELPER_BIN).is_none());
 
     // VIDEO + GRAPHICS: gets video + graphics entries.
     let media = DriverLayerManifest::discover(&DriverLayerConfig::new(
