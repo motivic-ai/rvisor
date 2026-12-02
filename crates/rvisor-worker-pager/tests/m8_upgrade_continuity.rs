@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
 //! M8 (U5/U6) integration tests for:
-//! 1. Protocol version `N` / `N-1` negotiation across `RVPG` (pager IPC) and `RVPM` (peer stream).
+//! 1. Protocol version checking across `RVPG` (pager IPC, v2 only) and `RVPM` (peer stream).
 //! 2. Pager live-restart + worker side-by-side (`AF_UNIX` / `SCM_RIGHTS`) pin continuity.
 //! 3. `WardenBuildFetcher` end-to-end over `PagerClientBlobStore` with key rotation,
 //!    anti-downgrade guard, tamper rejection, and atomic executable install.
@@ -32,7 +32,6 @@ use rvisor_worker_pager::{
     PagerBlobStore, PagerClient, PagerClientBlobStore, PagerConfig, PagerDaemon, PagerError,
     PagerRequest, PagerResponse, WardenBuildFetcher, decode_request, decode_response,
     default_pager_ring_config, encode_request, format_blob_filename, negotiate_version,
-    negotiate_version_range,
 };
 
 struct TempDir(PathBuf);
@@ -61,25 +60,31 @@ fn read_all_from_file(file: &File, len: usize) -> Vec<u8> {
 }
 
 // =============================================================================
-// 1. RVPG Protocol Version N / N-1 Negotiation & Live Daemon Compatibility
+// 1. RVPG Protocol Version (v2 only) & Live Daemon Rejection
 // =============================================================================
 
 #[test]
 fn rvpg_protocol_version_negotiation_and_live_daemon_rejection() {
-    // Document current version window (N=2, N-1=1) and verify negotiation helpers.
-    assert_eq!(MIN_PAGER_PROTO_VERSION, 1);
+    // Current RVPG wire protocol is version 2 only; version 1 is rejected.
+    assert_eq!(MIN_PAGER_PROTO_VERSION, 2);
     assert_eq!(PAGER_PROTO_VERSION, 2);
-    assert_eq!(negotiate_version(1, 1).unwrap(), 1);
+    assert_eq!(negotiate_version(2, 2).unwrap(), 2);
     assert_eq!(negotiate_version(1, 2).unwrap(), 2);
     assert_eq!(negotiate_version(2, 3).unwrap(), 2);
-    assert_eq!(negotiate_version_range(1, 2, 1, 1).unwrap(), 1);
-    assert_eq!(negotiate_version_range(1, 2, 1, 2).unwrap(), 2);
 
+    assert!(matches!(
+        negotiate_version(1, 1),
+        Err(PagerError::UnsupportedVersion {
+            found: 1,
+            min: 2,
+            max: 2
+        })
+    ));
     assert!(matches!(
         negotiate_version(0, 0),
         Err(PagerError::UnsupportedVersion {
             found: 0,
-            min: 1,
+            min: 2,
             max: 2
         })
     ));
@@ -92,7 +97,7 @@ fn rvpg_protocol_version_negotiation_and_live_daemon_rejection() {
         Err(PagerError::InvalidRequest(_))
     ));
 
-    // Frame codec rejects version 0, version N+1, and trailing bytes.
+    // Frame codec rejects version 0, version 1, version N+1, and trailing bytes.
     let job = JobId::new(8, 1);
     let mut valid_hello = encode_request(
         PAGER_PROTO_VERSION,
@@ -105,19 +110,18 @@ fn rvpg_protocol_version_negotiation_and_live_daemon_rejection() {
     )
     .expect("encode valid hello");
 
-    let mut v0_frame = valid_hello.clone();
-    v0_frame[4..6].copy_from_slice(&0u16.to_le_bytes());
-    assert!(matches!(
-        decode_request(&v0_frame),
-        Err(PagerError::UnsupportedVersion { found: 0, .. })
-    ));
-
-    let mut v_future_frame = valid_hello.clone();
-    v_future_frame[4..6].copy_from_slice(&(PAGER_PROTO_VERSION + 1).to_le_bytes());
-    assert!(matches!(
-        decode_request(&v_future_frame),
-        Err(PagerError::UnsupportedVersion { found, .. }) if found == PAGER_PROTO_VERSION + 1
-    ));
+    for bad_ver in [0u16, 1u16, PAGER_PROTO_VERSION + 1] {
+        let mut bad_frame = valid_hello.clone();
+        bad_frame[4..6].copy_from_slice(&bad_ver.to_le_bytes());
+        assert!(matches!(
+            decode_request(&bad_frame),
+            Err(PagerError::UnsupportedVersion {
+                found,
+                min: 2,
+                max: 2
+            }) if found == bad_ver
+        ));
+    }
 
     valid_hello.push(0xAA);
     assert!(matches!(
@@ -125,8 +129,8 @@ fn rvpg_protocol_version_negotiation_and_live_daemon_rejection() {
         Err(PagerError::Protocol(_))
     ));
 
-    // Live PagerDaemon test: unsupported future (N+1) and ancient (0) handshakes are cleanly
-    // rejected while keeping the daemon healthy for subsequent valid N clients.
+    // Live PagerDaemon test: unsupported v0, v1, and future (N+1) handshakes and raw v1 frames
+    // are cleanly rejected while keeping the daemon healthy for subsequent valid v2 clients.
     let tmp = TempDir::new("rvpg-compat");
     let backing = Arc::new(LocalDirStore::open(tmp.0.join("store")).expect("open store"));
     let (blob_id, _) = backing.put_data(&vec![0x5Au8; 4096]).expect("put data");
@@ -147,6 +151,7 @@ fn rvpg_protocol_version_negotiation_and_live_daemon_rejection() {
 
     for (min_v, max_v) in [
         (0u16, 0u16),
+        (1u16, 1u16),
         (PAGER_PROTO_VERSION + 1, PAGER_PROTO_VERSION + 2),
     ] {
         let stream = UnixStream::connect(&sock).expect("connect raw unix");
@@ -183,63 +188,43 @@ fn rvpg_protocol_version_negotiation_and_live_daemon_rejection() {
         );
     }
 
-    // Subsequent valid N=2 client connects and resolves cleanly.
-    let mut client = PagerClient::connect_unix(job, &sock).expect("valid client connect");
-    assert_eq!(client.negotiated_version(), PAGER_PROTO_VERSION);
-    let resolved = client.resolve_blob(blob_id, 0, 4096).expect("resolve blob");
-    assert_eq!(read_all_from_file(&resolved.file, 4096), vec![0x5Au8; 4096]);
-
-    // N-1 (v1) client connects to the v2 daemon, negotiates v1, and resolves normally.
+    // Raw v1 header frame is also rejected with UnsupportedVersion.
     let v1_stream = UnixStream::connect(&sock).expect("connect v1 unix");
     let mut v1_ep =
         RingPair::send_to_peer(&v1_stream, default_pager_ring_config()).expect("v1 ring pair");
-    let v1_hello = encode_request(
-        1,
-        1,
+    let mut raw_v1_hello = encode_request(
+        PAGER_PROTO_VERSION,
+        9,
         &PagerRequest::Hello {
             min_version: 1,
             max_version: 1,
             job_id: job,
         },
     )
-    .expect("encode v1 hello");
+    .expect("encode hello template");
+    raw_v1_hello[4..6].copy_from_slice(&1u16.to_le_bytes());
     v1_ep
-        .send_blocking(&v1_hello, Some(Duration::from_secs(5)))
-        .expect("send v1 hello");
+        .send_blocking(&raw_v1_hello, Some(Duration::from_secs(5)))
+        .expect("send raw v1 hello");
     let mut rx = Vec::new();
     v1_ep
         .recv_blocking(&mut rx, Some(Duration::from_secs(5)))
-        .expect("recv v1 hello ack");
-    let ack = decode_response(&rx).expect("decode v1 hello ack");
-    assert_eq!(ack.version, 1);
-    assert_eq!(
-        ack.response,
-        PagerResponse::HelloAck {
-            negotiated_version: 1
+        .expect("recv v1 error reply");
+    let err_reply = decode_response(&rx).expect("decode v1 error reply");
+    assert_eq!(err_reply.version, PAGER_PROTO_VERSION);
+    assert!(matches!(
+        err_reply.response,
+        PagerResponse::Error {
+            code: ErrorCode::UnsupportedVersion,
+            ..
         }
-    );
-    let v1_resolve = encode_request(
-        1,
-        2,
-        &PagerRequest::ResolveBlob {
-            blob_id,
-            offset: 0,
-            len: 4096,
-        },
-    )
-    .expect("encode v1 resolve");
-    v1_ep
-        .send_blocking(&v1_resolve, Some(Duration::from_secs(5)))
-        .expect("send v1 resolve");
-    rx.clear();
-    v1_ep
-        .recv_blocking(&mut rx, Some(Duration::from_secs(5)))
-        .expect("recv v1 resolve");
-    let res = decode_response(&rx).expect("decode v1 resolve");
-    assert_eq!(res.version, 1);
-    assert!(matches!(res.response, PagerResponse::Resolved { .. }));
-    let (_tag, fds) = v1_ep.recv_all_fds(8, 1).expect("recv v1 resolve fd");
-    assert_eq!(fds.len(), 1);
+    ));
+
+    // Subsequent valid v2 client connects and resolves cleanly.
+    let mut client = PagerClient::connect_unix(job, &sock).expect("valid client connect");
+    assert_eq!(client.negotiated_version(), PAGER_PROTO_VERSION);
+    let resolved = client.resolve_blob(blob_id, 0, 4096).expect("resolve blob");
+    assert_eq!(read_all_from_file(&resolved.file, 4096), vec![0x5Au8; 4096]);
 }
 
 // =============================================================================

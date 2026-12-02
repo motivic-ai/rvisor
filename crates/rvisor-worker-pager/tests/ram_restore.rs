@@ -788,28 +788,26 @@ fn ram_restore_rejects_peer_size_mismatch_oob_and_v1_mismatch() {
         Err(PagerError::OutOfBounds { .. })
     ));
 
-    // Mismatched protocol pair: v2 PagerClient talking to a v1-only peer negotiates v1 cleanly,
-    // fails `query_blob_presence` locally with `UnsupportedVersion`, and keeps the session alive
-    // for v1 RPCs.
+    // Mismatched protocol peer: v2 PagerClient advertises only v2 and refuses a peer that
+    // replies with negotiated_version = 1 (or a v1 frame) with UnsupportedVersion.
     let (client_ep, mut server_ep) = RingPair::create(default_pager_ring_config()).unwrap();
     let server = thread::spawn(move || {
         let mut rx = Vec::new();
-        // 1. Hello -> negotiate v1
         server_ep
             .recv_blocking(&mut rx, Some(Duration::from_secs(5)))
             .unwrap();
         let hello = decode_request(&rx).unwrap();
-        assert_eq!(hello.version, 1);
+        assert_eq!(hello.version, 2);
         assert!(matches!(
             hello.request,
             PagerRequest::Hello {
-                min_version: 1,
+                min_version: 2,
                 max_version: 2,
                 ..
             }
         ));
         let ack = encode_response(
-            1,
+            2,
             hello.req_id,
             &PagerResponse::HelloAck {
                 negotiated_version: 1,
@@ -819,37 +817,17 @@ fn ram_restore_rejects_peer_size_mismatch_oob_and_v1_mismatch() {
         server_ep
             .send_blocking(&ack, Some(Duration::from_secs(5)))
             .unwrap();
-
-        // 2. Expect normal v1 UnpinBlob (the client never sent QueryBlobPresence over the wire).
-        rx.clear();
-        server_ep
-            .recv_blocking(&mut rx, Some(Duration::from_secs(5)))
-            .unwrap();
-        let req = decode_request(&rx).unwrap();
-        assert_eq!(req.version, 1);
-        assert!(matches!(req.request, PagerRequest::UnpinBlob { .. }));
-        let ok = encode_response(1, req.req_id, &PagerResponse::Ok).unwrap();
-        server_ep
-            .send_blocking(&ok, Some(Duration::from_secs(5)))
-            .unwrap();
     });
 
-    let mut v2_client = PagerClient::connect_endpoint(job, client_ep).unwrap();
-    assert_eq!(v2_client.negotiated_version(), 1);
     assert!(matches!(
-        RamRestorePlan::build(&tree, ram.len() as u64, &mut v2_client),
+        PagerClient::connect_endpoint(job, client_ep),
         Err(PagerError::UnsupportedVersion {
             found: 1,
             min: 2,
             max: 2
         })
     ));
-    // Session is still alive and v1 RPCs succeed.
-    let ExtentSource::Blob { blob_id, .. } = tree.all_runs()[0].source else {
-        panic!("expected blob");
-    };
-    v2_client.unpin_blob(blob_id).unwrap();
-    server.join().expect("mock v1 server thread panicked");
+    server.join().expect("mock v1 peer thread panicked");
 }
 
 // ---------------------------------------------------------------------------

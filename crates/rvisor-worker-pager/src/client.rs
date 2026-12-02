@@ -22,8 +22,8 @@ use rvisor_ring::{
 use crate::error::PagerError;
 use crate::proto::{
     DEFAULT_PAGER_MAX_MSG_LEN, DEFAULT_PAGER_RING_CAPACITY, MIN_PAGER_PROTO_VERSION,
-    PAGER_PROTO_VERSION, PagerRequest, PagerResponse, PrefetchRange,
-    QUERY_BLOB_PRESENCE_MIN_VERSION, decode_response, encode_request, is_supported_proto_version,
+    PAGER_PROTO_VERSION, PagerRequest, PagerResponse, PrefetchRange, decode_response,
+    encode_request, is_supported_proto_version,
 };
 
 /// Default per-RPC timeout on [`PagerClient`].
@@ -191,22 +191,12 @@ impl PagerClient {
     /// Returns `Ok(Some(range))` with the first contiguous present span intersecting
     /// `[offset, offset + len)` (and tracks the pin locally), or `Ok(None)` if no unit in the
     /// range is cached.
-    ///
-    /// Requires a session negotiated at protocol version >= 2; returns
-    /// [`PagerError::UnsupportedVersion`] on a v1 session without sending anything on the wire.
     pub fn query_blob_presence(
         &mut self,
         blob_id: BlobId,
         offset: u64,
         len: u64,
     ) -> Result<Option<ResolvedRange>, PagerError> {
-        if self.negotiated_version < QUERY_BLOB_PRESENCE_MIN_VERSION {
-            return Err(PagerError::UnsupportedVersion {
-                found: self.negotiated_version,
-                min: QUERY_BLOB_PRESENCE_MIN_VERSION,
-                max: PAGER_PROTO_VERSION,
-            });
-        }
         let req = PagerRequest::QueryBlobPresence {
             blob_id,
             offset,

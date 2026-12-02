@@ -32,12 +32,8 @@ pub const PAGER_PROTO_MAGIC: [u8; 4] = *b"RVPG";
 /// Current pager IPC wire protocol version.
 pub const PAGER_PROTO_VERSION: u16 = 2;
 
-/// Oldest pager IPC wire protocol version supported for N / N-1 compatibility.
-pub const MIN_PAGER_PROTO_VERSION: u16 = 1;
-
-/// Minimum wire protocol version that supports [`PagerRequest::QueryBlobPresence`] and
-/// [`PagerResponse::NotPresent`].
-pub const QUERY_BLOB_PRESENCE_MIN_VERSION: u16 = 2;
+/// Minimum supported pager IPC wire protocol version (currently version 2 only).
+pub const MIN_PAGER_PROTO_VERSION: u16 = 2;
 
 /// Fixed byte length of the common pager IPC frame header.
 pub const PAGER_FRAME_HEADER_LEN: usize = 16;
@@ -83,44 +79,29 @@ const RESP_VOLUME_RELAY_REPLY: u8 = 132;
 const RESP_NOT_PRESENT: u8 = 133;
 const RESP_ERROR: u8 = 255;
 
-/// Returns `true` if `version` is within the supported N / N-1 window.
+/// Returns `true` if `version` is within the supported protocol version range.
 pub const fn is_supported_proto_version(version: u16) -> bool {
     version >= MIN_PAGER_PROTO_VERSION && version <= PAGER_PROTO_VERSION
 }
 
-/// Negotiate the highest common protocol version between a server's `[server_min, server_max]`
-/// window and a peer's `[peer_min, peer_max]` window.
-pub fn negotiate_version_range(
-    server_min: u16,
-    server_max: u16,
-    peer_min: u16,
-    peer_max: u16,
-) -> Result<u16, PagerError> {
+/// Negotiate the highest common protocol version against this build's supported window
+/// (`MIN_PAGER_PROTO_VERSION..=PAGER_PROTO_VERSION`, currently `2..=2`).
+pub fn negotiate_version(peer_min: u16, peer_max: u16) -> Result<u16, PagerError> {
     if peer_min > peer_max {
         return Err(PagerError::InvalidRequest(format!(
             "invalid peer version range: min {peer_min} > max {peer_max}"
         )));
     }
-    let low = server_min.max(peer_min);
-    let high = server_max.min(peer_max);
+    let low = MIN_PAGER_PROTO_VERSION.max(peer_min);
+    let high = PAGER_PROTO_VERSION.min(peer_max);
     if low > high {
         return Err(PagerError::UnsupportedVersion {
             found: peer_max,
-            min: server_min,
-            max: server_max,
+            min: MIN_PAGER_PROTO_VERSION,
+            max: PAGER_PROTO_VERSION,
         });
     }
     Ok(high)
-}
-
-/// Negotiate a protocol version against this build's supported window.
-pub fn negotiate_version(peer_min: u16, peer_max: u16) -> Result<u16, PagerError> {
-    negotiate_version_range(
-        MIN_PAGER_PROTO_VERSION,
-        PAGER_PROTO_VERSION,
-        peer_min,
-        peer_max,
-    )
 }
 
 /// A single byte range within a content-addressed blob to prefetch or record in a working set.
@@ -157,7 +138,7 @@ pub enum PagerRequest {
         len: u64,
     },
     /// Query the first contiguous present fetch-unit span of `blob_id` intersecting
-    /// `[offset, offset + len)` without triggering any upstream fetch (protocol version >= 2).
+    /// `[offset, offset + len)` without triggering any upstream fetch.
     /// Reply: [`PagerResponse::Resolved`] + 1 read-only `SCM_RIGHTS` cache file fd if present,
     /// or [`PagerResponse::NotPresent`] (0 fds) if no unit in the range is cached.
     QueryBlobPresence {
@@ -263,7 +244,7 @@ pub enum PagerResponse {
     /// Volume relay response payload for [`PagerRequest::VolumeRelay`].
     VolumeRelayReply { payload: Vec<u8> },
     /// Non-fetching presence query reply indicating no unit in the requested range is cached
-    /// (protocol version >= 2; 0 accompanying file descriptors).
+    /// (0 accompanying file descriptors).
     NotPresent,
     /// Structured error response.
     Error { code: ErrorCode, message: String },
@@ -338,13 +319,6 @@ pub fn encode_request(
             offset,
             len,
         } => {
-            if version < QUERY_BLOB_PRESENCE_MIN_VERSION {
-                return Err(PagerError::UnsupportedVersion {
-                    found: version,
-                    min: QUERY_BLOB_PRESENCE_MIN_VERSION,
-                    max: PAGER_PROTO_VERSION,
-                });
-            }
             buf.extend_from_slice(&blob_id.to_bytes());
             buf.extend_from_slice(&offset.to_le_bytes());
             buf.extend_from_slice(&len.to_le_bytes());
@@ -475,13 +449,6 @@ pub fn decode_request(bytes: &[u8]) -> Result<RequestFrame, PagerError> {
             }
         }
         REQ_QUERY_BLOB_PRESENCE => {
-            if version < QUERY_BLOB_PRESENCE_MIN_VERSION {
-                return Err(PagerError::UnsupportedVersion {
-                    found: version,
-                    min: QUERY_BLOB_PRESENCE_MIN_VERSION,
-                    max: PAGER_PROTO_VERSION,
-                });
-            }
             let blob_id = read_blob_id(bytes, &mut cursor)?;
             let offset = read_u64(bytes, &mut cursor)?;
             let len = read_u64(bytes, &mut cursor)?;
@@ -704,15 +671,7 @@ pub fn encode_response(
             buf.extend_from_slice(&(payload.len() as u32).to_le_bytes());
             buf.extend_from_slice(payload);
         }
-        PagerResponse::NotPresent => {
-            if version < QUERY_BLOB_PRESENCE_MIN_VERSION {
-                return Err(PagerError::UnsupportedVersion {
-                    found: version,
-                    min: QUERY_BLOB_PRESENCE_MIN_VERSION,
-                    max: PAGER_PROTO_VERSION,
-                });
-            }
-        }
+        PagerResponse::NotPresent => {}
         PagerResponse::Error { code, message } => {
             buf.extend_from_slice(&(*code as u16).to_le_bytes());
             let truncated = if message.len() > MAX_STRING_LEN {
@@ -786,16 +745,7 @@ pub fn decode_response(bytes: &[u8]) -> Result<ResponseFrame, PagerError> {
             let payload = read_bytes(bytes, &mut cursor, payload_len)?.to_vec();
             PagerResponse::VolumeRelayReply { payload }
         }
-        RESP_NOT_PRESENT => {
-            if version < QUERY_BLOB_PRESENCE_MIN_VERSION {
-                return Err(PagerError::UnsupportedVersion {
-                    found: version,
-                    min: QUERY_BLOB_PRESENCE_MIN_VERSION,
-                    max: PAGER_PROTO_VERSION,
-                });
-            }
-            PagerResponse::NotPresent
-        }
+        RESP_NOT_PRESENT => PagerResponse::NotPresent,
         RESP_ERROR => {
             let raw_code = read_u16(bytes, &mut cursor)?;
             let code = ErrorCode::from_u16(raw_code).ok_or_else(|| {
@@ -958,8 +908,8 @@ mod tests {
 
         let requests = [
             PagerRequest::Hello {
-                min_version: 1,
-                max_version: 1,
+                min_version: PAGER_PROTO_VERSION,
+                max_version: PAGER_PROTO_VERSION,
                 job_id: job,
             },
             PagerRequest::ResolveBlob {
@@ -1039,7 +989,7 @@ mod tests {
 
         let responses = [
             PagerResponse::HelloAck {
-                negotiated_version: 1,
+                negotiated_version: PAGER_PROTO_VERSION,
             },
             PagerResponse::Ok,
             PagerResponse::Resolved {
@@ -1087,15 +1037,33 @@ mod tests {
     }
 
     #[test]
-    fn version_negotiation_n_and_n_minus_1() {
-        assert_eq!(negotiate_version(1, 1).unwrap(), 1);
+    fn version_negotiation_v2_only() {
+        assert_eq!(MIN_PAGER_PROTO_VERSION, 2);
+        assert_eq!(PAGER_PROTO_VERSION, 2);
+        assert_eq!(negotiate_version(2, 2).unwrap(), 2);
         assert_eq!(negotiate_version(1, 2).unwrap(), 2);
         assert_eq!(negotiate_version(2, 3).unwrap(), 2);
+        assert!(matches!(
+            negotiate_version(1, 1),
+            Err(PagerError::UnsupportedVersion {
+                found: 1,
+                min: 2,
+                max: 2
+            })
+        ));
+        assert!(matches!(
+            negotiate_version(0, 0),
+            Err(PagerError::UnsupportedVersion {
+                found: 0,
+                min: 2,
+                max: 2
+            })
+        ));
         assert!(matches!(
             negotiate_version(3, 4),
             Err(PagerError::UnsupportedVersion {
                 found: 4,
-                min: 1,
+                min: 2,
                 max: 2
             })
         ));
@@ -1103,60 +1071,61 @@ mod tests {
             negotiate_version(3, 1),
             Err(PagerError::InvalidRequest(_))
         ));
-        // Simulated N=2, N-1=1 server negotiating with N=1 and N=2 clients.
-        assert_eq!(negotiate_version_range(1, 2, 1, 1).unwrap(), 1);
-        assert_eq!(negotiate_version_range(1, 2, 1, 2).unwrap(), 2);
-        assert_eq!(negotiate_version_range(1, 2, 2, 3).unwrap(), 2);
-        assert!(matches!(
-            negotiate_version_range(1, 2, 3, 4),
-            Err(PagerError::UnsupportedVersion { .. })
-        ));
     }
 
     #[test]
-    fn query_blob_presence_requires_v2() {
-        let req = PagerRequest::QueryBlobPresence {
+    fn rejects_v1_frames_and_encoding() {
+        let hello = PagerRequest::Hello {
+            min_version: 1,
+            max_version: 1,
+            job_id: JobId::new(1, 1),
+        };
+        let query = PagerRequest::QueryBlobPresence {
             blob_id: hash_data(b"v2-only"),
             offset: 0,
             len: 4096,
         };
-        assert!(matches!(
-            encode_request(1, 1, &req),
-            Err(PagerError::UnsupportedVersion {
-                found: 1,
-                min: 2,
-                max: 2
-            })
-        ));
-        let mut v2_req = encode_request(2, 1, &req).unwrap();
-        v2_req[4..6].copy_from_slice(&1u16.to_le_bytes());
-        assert!(matches!(
-            decode_request(&v2_req),
-            Err(PagerError::UnsupportedVersion {
-                found: 1,
-                min: 2,
-                max: 2
-            })
-        ));
+        for req in [&hello, &query] {
+            assert!(matches!(
+                encode_request(1, 1, req),
+                Err(PagerError::UnsupportedVersion {
+                    found: 1,
+                    min: 2,
+                    max: 2
+                })
+            ));
+            let mut v1_frame = encode_request(2, 1, req).unwrap();
+            v1_frame[4..6].copy_from_slice(&1u16.to_le_bytes());
+            assert!(matches!(
+                decode_request(&v1_frame),
+                Err(PagerError::UnsupportedVersion {
+                    found: 1,
+                    min: 2,
+                    max: 2
+                })
+            ));
+        }
 
-        assert!(matches!(
-            encode_response(1, 1, &PagerResponse::NotPresent),
-            Err(PagerError::UnsupportedVersion {
-                found: 1,
-                min: 2,
-                max: 2
-            })
-        ));
-        let mut v2_resp = encode_response(2, 1, &PagerResponse::NotPresent).unwrap();
-        v2_resp[4..6].copy_from_slice(&1u16.to_le_bytes());
-        assert!(matches!(
-            decode_response(&v2_resp),
-            Err(PagerError::UnsupportedVersion {
-                found: 1,
-                min: 2,
-                max: 2
-            })
-        ));
+        for resp in [&PagerResponse::Ok, &PagerResponse::NotPresent] {
+            assert!(matches!(
+                encode_response(1, 1, resp),
+                Err(PagerError::UnsupportedVersion {
+                    found: 1,
+                    min: 2,
+                    max: 2
+                })
+            ));
+            let mut v1_resp = encode_response(2, 1, resp).unwrap();
+            v1_resp[4..6].copy_from_slice(&1u16.to_le_bytes());
+            assert!(matches!(
+                decode_response(&v1_resp),
+                Err(PagerError::UnsupportedVersion {
+                    found: 1,
+                    min: 2,
+                    max: 2
+                })
+            ));
+        }
     }
 
     #[test]

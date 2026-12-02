@@ -55,9 +55,8 @@ pub use profile::{
 pub use proto::{
     DEFAULT_PAGER_MAX_MSG_LEN, DEFAULT_PAGER_RING_CAPACITY, MIN_PAGER_PROTO_VERSION,
     PAGER_FRAME_HEADER_LEN, PAGER_PROTO_MAGIC, PAGER_PROTO_VERSION, PagerRequest, PagerResponse,
-    PrefetchRange, QUERY_BLOB_PRESENCE_MIN_VERSION, RequestFrame, ResponseFrame, decode_request,
-    decode_response, encode_request, encode_response, is_supported_proto_version,
-    negotiate_version, negotiate_version_range,
+    PrefetchRange, RequestFrame, ResponseFrame, decode_request, decode_response, encode_request,
+    encode_response, is_supported_proto_version, negotiate_version,
 };
 pub use ram_restore::{
     ApplyStats, BlobRangeSource, RamPiece, RamRegion, RamRestoreCounters, RamRestorePlan,
