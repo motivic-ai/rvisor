@@ -14,7 +14,7 @@ use std::fmt;
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -297,6 +297,9 @@ pub struct NullWorkerState {
     last_renew_sent_at: Option<Instant>,
     // Unlike the retry timer, retain this timestamp across successful grants.
     last_renewal: Option<Instant>,
+    // How long the last control-plane frame sat read but unhandled, and how many were behind it.
+    inbound_wait: Duration,
+    inbound_backlog: usize,
     diagnostics: Diagnostics,
     highest_leader_term: LeaderTerm,
     draining: bool,
@@ -358,6 +361,8 @@ impl NullWorkerState {
             pending_lease_renews: VecDeque::new(),
             last_renew_sent_at: None,
             last_renewal: None,
+            inbound_wait: Duration::ZERO,
+            inbound_backlog: 0,
             diagnostics: Diagnostics::default(),
             highest_leader_term: LeaderTerm(0),
             draining: false,
@@ -452,12 +457,21 @@ impl NullWorkerState {
 
     fn record_self_fence(&mut self, cause: &str, now: Instant) {
         self.diagnostics.record(format_args!(
-            "self_fence cause={cause} grant_age_ms={} pending_renewals={} last_renew_ago_ms={} dropped_jobs={}",
+            "self_fence cause={cause} grant_age_ms={} pending_renewals={} last_renew_ago_ms={} dropped_jobs={} inbound_wait_ms={} inbound_backlog={}",
             now.saturating_duration_since(self.lease_granted_at).as_millis(),
             self.pending_lease_renews.len(),
             optional(self.last_renewal.map(|t| now.saturating_duration_since(t).as_millis())),
             self.active.len(),
+            self.inbound_wait.as_millis(),
+            self.inbound_backlog,
         ));
+    }
+
+    /// Record how long the frame about to be handled waited after it was read from the socket,
+    /// and how many read frames are still behind it.
+    pub fn note_inbound(&mut self, waited: Duration, backlog: usize) {
+        self.inbound_wait = waited;
+        self.inbound_backlog = backlog;
     }
 
     fn trigger_self_fence(&mut self, cause: &str, now: Instant) {
@@ -700,9 +714,10 @@ impl NullWorkerState {
             }
             let reason = reason.label();
             state.diagnostics.record(format_args!(
-                "renewal reason={reason} correlation_id={correlation_id} accepted={} reply_worker={} reply_lease={} worker_lease={} duration_ms={} margin_ms={}",
+                "renewal reason={reason} correlation_id={correlation_id} accepted={} reply_worker={} reply_lease={} worker_lease={} duration_ms={} margin_ms={} inbound_wait_ms={} inbound_backlog={}",
                 resp.accepted, resp.worker_id, resp.lease_term.0, state.lease_term.0,
                 resp.lease_duration_ms, resp.fence_margin_ms,
+                state.inbound_wait.as_millis(), state.inbound_backlog,
             ));
         };
         if resp.worker_id != self.worker_id {
@@ -1406,7 +1421,7 @@ const DIRECT_PEER_TIMEOUT: Duration = Duration::from_secs(5);
 const DIRECT_ACCEPT_POLL: Duration = Duration::from_millis(10);
 
 enum InboundEvent {
-    Frame(FrameHeader, WorkerMessage),
+    Frame(FrameHeader, WorkerMessage, Instant),
     DirectRpc {
         hdr: FrameHeader,
         msg: WorkerMessage,
@@ -1533,11 +1548,15 @@ fn run_null_worker_with_stderr(
         .map_err(|e| format!("clone control-plane socket: {e}"))?;
     let (tx, rx) = mpsc::channel::<InboundEvent>();
     let cp_tx = tx.clone();
+    let backlog = Arc::new(AtomicUsize::new(0));
+    let read_backlog = Arc::clone(&backlog);
     let reader = thread::spawn(move || {
         loop {
             match read_frame_or_eof(&mut read_stream) {
                 Ok(Some((hdr, msg))) => {
-                    if cp_tx.send(InboundEvent::Frame(hdr, msg)).is_err() {
+                    read_backlog.fetch_add(1, AtomicOrdering::Relaxed);
+                    let event = InboundEvent::Frame(hdr, msg, Instant::now());
+                    if cp_tx.send(event).is_err() {
                         break;
                     }
                 }
@@ -1595,7 +1614,9 @@ fn run_null_worker_with_stderr(
 
         let now = Instant::now();
         let path = match event {
-            InboundEvent::Frame(hdr, msg) => {
+            InboundEvent::Frame(hdr, msg, read_at) => {
+                let behind = backlog.fetch_sub(1, AtomicOrdering::Relaxed) - 1;
+                state.note_inbound(now.saturating_duration_since(read_at), behind);
                 state.handle_message(hdr, msg, now, &mut out);
                 "control_reply_write"
             }
@@ -2064,7 +2085,7 @@ mod tests {
         assert_eq!(
             st.diagnostics.lines,
             [
-                "self_fence cause=lease_expired grant_age_ms=25012 pending_renewals=2 last_renew_ago_ms=10512 dropped_jobs=1"
+                "self_fence cause=lease_expired grant_age_ms=25012 pending_renewals=2 last_renew_ago_ms=10512 dropped_jobs=1 inbound_wait_ms=0 inbound_backlog=0"
             ]
         );
     }
@@ -2091,12 +2112,13 @@ mod tests {
         );
         assert!(!st.is_self_fenced());
         out.clear();
+        st.note_inbound(Duration::from_millis(1_234), 7);
         st.poll_timers(now + Duration::from_millis(15_010), &mut out);
         assert!(out.is_empty());
         assert_eq!(
             st.diagnostics.lines,
             [
-                "self_fence cause=lease_expired grant_age_ms=2510 pending_renewals=1 last_renew_ago_ms=510 dropped_jobs=0"
+                "self_fence cause=lease_expired grant_age_ms=2510 pending_renewals=1 last_renew_ago_ms=510 dropped_jobs=0 inbound_wait_ms=1234 inbound_backlog=7"
             ]
         );
     }
