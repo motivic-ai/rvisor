@@ -22,7 +22,7 @@ use rvisor_kernel_platform::kvm::arm64::{Arm64, Arm64VcpuConfig, Arm64VmConfig};
 use rvisor_kernel_platform::{Kvm, MachineArch, dirty_page_bytes};
 use rvisor_vivid::arm64::layout::{
     GIC_DIST_ADDR, GIC_REDIST_ADDR, IPA_LIMIT, MIN_RAM_BYTES, RAM_ALIGN, RAM_BASE, UART_ADDR,
-    virtio_mmio_addr, virtio_mmio_spi,
+    device_memory_start, virtio_mmio_addr, virtio_mmio_spi,
 };
 use rvisor_vivid::arm64::{
     AgentChannelConfig, Arm64Machine, ConsoleConfig, ExtraDevices, MAX_VIRTIO_DEVICES,
@@ -38,6 +38,7 @@ use rvisor_vivid::mmio::{
     REG_QUEUE_SEL, REG_STATUS, STATUS_ACKNOWLEDGE, STATUS_DRIVER, STATUS_DRIVER_OK,
     STATUS_FEATURES_OK,
 };
+use rvisor_vivid::pmem::PMEM_ALIGN;
 use rvisor_vivid::queue::{VIRTQ_DESC_F_NEXT, VIRTQ_DESC_F_WRITE};
 use rvisor_vivid::{Error, GuestAddress, RamPiece, console};
 
@@ -1714,12 +1715,19 @@ fn file_disk(file: File, read_only: bool) -> Block<Box<dyn BlockBackend>> {
     Block::new(Box::new(backend) as Box<dyn BlockBackend>, read_only, 256).expect("Block::new")
 }
 
-/// A one-vCPU Linux machine on `root` with a shell on `hvc0`, and `disks` after the root disk
+fn only_disks(disks: Vec<Block<Box<dyn BlockBackend>>>) -> ExtraDevices {
+    ExtraDevices {
+        disks,
+        ..Default::default()
+    }
+}
+
+/// A one-vCPU Linux machine on `root` with a shell on `hvc0`, and `extra` after the root disk
 /// and the agent channel.
 fn linux_config(
     root: File,
     agent_channel: Option<AgentChannelConfig>,
-    disks: Vec<Block<Box<dyn BlockBackend>>>,
+    extra: ExtraDevices,
 ) -> MachineConfig {
     MachineConfig {
         ram_bytes: GUEST_RAM_BYTES,
@@ -1733,33 +1741,35 @@ fn linux_config(
         root_disk: Some(file_disk(root, false)),
         output_capacity: 0,
         agent_channel,
-        extra: ExtraDevices {
-            disks,
-            ..Default::default()
-        },
+        extra,
     }
 }
 
 /// Boots the Linux fixture on `rootfs_file` with a shell on `hvc0`, types `script`, waits for
 /// `done` in the shell's output, reboots, and returns everything the console printed.
 fn run_guest_script(image_path: &Path, rootfs_file: File, script: &str, done: &[u8]) -> String {
-    run_guest_script_with_disks(image_path, rootfs_file, Vec::new(), script, done)
+    run_guest_script_with(
+        image_path,
+        rootfs_file,
+        ExtraDevices::default(),
+        script,
+        done,
+    )
 }
 
-/// As [`run_guest_script`], with `extra_disks` attached after the root disk.
-fn run_guest_script_with_disks(
+/// As [`run_guest_script`], with `extra` attached after the root disk.
+fn run_guest_script_with(
     image_path: &Path,
     rootfs_file: File,
-    extra_disks: Vec<Block<Box<dyn BlockBackend>>>,
+    extra: ExtraDevices,
     script: &str,
     done: &[u8],
 ) -> String {
     let mut kernel = File::open(image_path).expect("open Image");
 
     let t0 = Instant::now();
-    let mut machine =
-        Arm64Machine::start(linux_config(rootfs_file, None, extra_disks), &mut kernel)
-            .expect("Arm64Machine::start (guest script)");
+    let mut machine = Arm64Machine::start(linux_config(rootfs_file, None, extra), &mut kernel)
+        .expect("Arm64Machine::start (guest script)");
 
     if !machine.wait_console(b"VIVID-FIXTURE-READY", t0 + LINUX_BOOT_DEADLINE) {
         guest_failure(machine, "guest did not print VIVID-FIXTURE-READY");
@@ -1974,7 +1984,8 @@ fn linux_guest_reads_and_writes_extra_disks_by_name() {
         disks.push(file_disk(open_disk(path, i != 0), i == 0));
     }
 
-    let text = run_guest_script_with_disks(&image_path, rootfs_file, disks, SCRIPT, b"XD-DONE");
+    let extra = only_disks(disks);
+    let text = run_guest_script_with(&image_path, rootfs_file, extra, SCRIPT, b"XD-DONE");
     for needle in [
         "XD-vdb: size=2048 ro=1 host=host-disk-0",
         "XD-vdc: size=4096 ro=0 host=host-disk-1",
@@ -2006,7 +2017,10 @@ fn linux_guest_reads_and_writes_extra_disks_by_name() {
         })
         .collect();
     let mut kernel = File::open(&image_path).expect("open Image");
-    match Arm64Machine::start(linux_config(rootfs_file, None, disks), &mut kernel) {
+    match Arm64Machine::start(
+        linux_config(rootfs_file, None, only_disks(disks)),
+        &mut kernel,
+    ) {
         Err(err) => assert_eq!(
             err,
             Error::Device("no virtio-mmio address available for extra disk")
@@ -2049,7 +2063,8 @@ fn linux_overlay_of_a_lower_disk_and_an_upper_disk() {
         file_disk(open_disk(&upper_path, true), false),
     ];
 
-    let text = run_guest_script_with_disks(&image_path, rootfs_file, disks, SCRIPT, b"OD-DONE");
+    let extra = only_disks(disks);
+    let text = run_guest_script_with(&image_path, rootfs_file, extra, SCRIPT, b"OD-DONE");
     for needle in [
         "OD-LO=0",
         "OD-UP=0",
@@ -2077,6 +2092,182 @@ fn linux_overlay_of_a_lower_disk_and_an_upper_disk() {
     );
 }
 
+/// A Linux guest gets a mapped file as `/dev/pmem0`, mounts the filesystem on it with `dax`, runs
+/// a program from it and writes to it; the host's file is not written.
+#[test]
+fn linux_guest_maps_a_file_as_persistent_memory() {
+    // The mapped file is a copy of the fixture's ext4 image, mounted with `dax`. A program run
+    // from the mount is mapped straight from the device, a file written through the mount and
+    // synced (a flush request to the device) reads back, and the host's file is unchanged
+    // afterwards: the mapping is private. An extra disk sits in the slot before the mapped file
+    // and still answers. A second, small mapped file is `/dev/pmem1`; the guest overwrites its
+    // first line and the host's file keeps its own.
+    const SCRIPT: &str = "echo \"PM-SIZE=$(cat /sys/block/pmem0/size)\"; mkdir /tmp/pm; \
+        mount -t ext4 -o dax /dev/pmem0 /tmp/pm; echo \"PM-MNT=$?\"; \
+        while read dev dir type opts rest; do \
+        [ \"$dir\" = /tmp/pm ] && echo \"PM-OPTS=$opts\"; done < /proc/mounts; \
+        echo \"PM-EXEC=$(/tmp/pm/bin/busybox echo ran-$((6*7)))\"; \
+        echo pm-data-$((6*7)) > /tmp/pm/pm-file; \
+        dd if=/dev/zero of=/tmp/pm/pm-synced bs=4096 count=4 conv=fsync 2>/dev/null; \
+        echo \"PM-FSYNC=$?\"; \
+        echo \"PM-READ=$(cat /tmp/pm/pm-file)\"; \
+        echo \"PM-DISK=$(head -n 1 /dev/vdb)\"; \
+        echo \"PM1-SIZE=$(cat /sys/block/pmem1/size)\"; \
+        echo \"PM1-HOST=$(head -n 1 /dev/pmem1)\"; \
+        echo guest-pmem1-0 > /dev/pmem1; sync; \
+        echo \"PM1-GUEST=$(head -n 1 /dev/pmem1)\"; \
+        umount /tmp/pm; echo \"PM-UMNT=$?\"; echo PM\"\"-DONE\n";
+
+    if !kvm_available() {
+        return;
+    }
+    let Some((image_path, rootfs_path)) = locate_fixture() else {
+        return;
+    };
+
+    let (tmp, rootfs_file) = copy_rootfs(&rootfs_path, "mapped-file");
+    let mapped_path = tmp.path().join("mapped.ext4");
+    fs::copy(&rootfs_path, &mapped_path).expect("copy the mapped image");
+    let image_len = fs::metadata(&mapped_path).expect("mapped image").len();
+    let mapped_len = image_len.next_multiple_of(PMEM_ALIGN);
+    open_disk(&mapped_path, true)
+        .set_len(mapped_len)
+        .expect("pad the mapped image");
+    let before = fs::read(&mapped_path).expect("read the mapped image");
+    let sectors = mapped_len / 512;
+    let disk_path = tmp.path().join("disk.img");
+    create_marked_disk(&disk_path, 2048, &[(0, "host-disk-0\n")]);
+    let small_path = tmp.path().join("small.img");
+    create_marked_disk(&small_path, PMEM_ALIGN / 512, &[(0, "host-pmem1-0\n")]);
+    let extra = ExtraDevices {
+        disks: vec![file_disk(open_disk(&disk_path, false), true)],
+        mapped: vec![
+            open_disk(&mapped_path, false),
+            open_disk(&small_path, false),
+        ],
+    };
+
+    let text = run_guest_script_with(&image_path, rootfs_file, extra, SCRIPT, b"PM-DONE");
+    for needle in [
+        format!("PM-SIZE={sectors}"),
+        String::from("PM-MNT=0"),
+        String::from("PM-EXEC=ran-42"),
+        String::from("PM-FSYNC=0"),
+        String::from("PM-READ=pm-data-42"),
+        String::from("PM-DISK=host-disk-0"),
+        format!("PM1-SIZE={}", PMEM_ALIGN / 512),
+        String::from("PM1-HOST=host-pmem1-0"),
+        String::from("PM1-GUEST=guest-pmem1-0"),
+        String::from("PM-UMNT=0"),
+    ] {
+        assert!(
+            text.contains(&needle),
+            "the guest did not print {needle}\n--- hvc0 ---\n{text}"
+        );
+    }
+    let opts = text
+        .lines()
+        .find_map(|l| l.strip_prefix("PM-OPTS="))
+        .expect("the guest printed the mount's options");
+    assert!(
+        opts.split(',').any(|o| o.trim().starts_with("dax")),
+        "{opts}"
+    );
+    assert!(
+        fs::read(&mapped_path).expect("read the mapped image") == before,
+        "the guest's writes reached the mapped file"
+    );
+    assert_eq!(disk_line(&small_path, 0), "host-pmem1-0\n");
+}
+
+/// A mapped file the guest cannot map or the machine cannot place is refused at start, and a
+/// machine with a mapped file is refused by save and by restore until those carry its memory.
+#[test]
+fn machine_with_a_mapped_file_is_not_saved_or_restored() {
+    const BAD_LENGTH: Error =
+        Error::Device("a mapped file's length is not a non-zero multiple of 2 MiB");
+    const TOO_LONG: Error =
+        Error::Device("a mapped file does not fit in the guest's address space");
+
+    if !kvm_available() {
+        return;
+    }
+    let Some((image_path, rootfs_path)) = locate_fixture() else {
+        return;
+    };
+
+    let (tmp, rootfs_file) = copy_rootfs(&rootfs_path, "mapped-file-refusals");
+    let root_path = tmp.path().join("rootfs.ext4");
+    let mapped_path = tmp.path().join("mapped.img");
+    File::create_new(&mapped_path).expect("create the mapped file");
+    let make_cfg = |root: File, mapped_len: u64| {
+        let mapped = open_disk(&mapped_path, true);
+        mapped.set_len(mapped_len).expect("size the mapped file");
+        if mapped_len != 0 {
+            mapped
+                .write_all_at(b"host-mapped-0\n", 0)
+                .expect("mark the mapped file");
+        }
+        let extra = ExtraDevices {
+            mapped: vec![mapped],
+            ..Default::default()
+        };
+        linux_config(root, None, extra)
+    };
+
+    for len in [0, 4096, PMEM_ALIGN - 4096, PMEM_ALIGN + 4096] {
+        let mut kernel = File::open(&image_path).expect("open Image");
+        let started = Arm64Machine::start(make_cfg(open_disk(&root_path, true), len), &mut kernel);
+        assert_eq!(started.err(), Some(BAD_LENGTH), "length {len}");
+    }
+
+    // A file that would end above the guest's physical address limit is refused by name, before
+    // any of it is mapped. The file is sparse: it takes no space on the host.
+    let start = device_memory_start(GUEST_RAM_BYTES).expect("device memory start");
+    let too_long = IPA_LIMIT - start.raw() + PMEM_ALIGN;
+    let mut kernel = File::open(&image_path).expect("open Image");
+    let started = Arm64Machine::start(make_cfg(open_disk(&root_path, true), too_long), &mut kernel);
+    assert_eq!(started.err(), Some(TOO_LONG));
+
+    // Refused for what the configuration asks, before the saved state or RAM is looked at.
+    let mut ram = CountingReader::new(&[0u8; 16]);
+    let restored = Arm64Machine::restore(
+        make_cfg(open_disk(&root_path, true), PMEM_ALIGN),
+        b"not a saved machine",
+        &mut ram,
+    );
+    assert_eq!(restored.err(), Some(Error::MappedFileNotSaved));
+    assert_eq!(ram.bytes_read, 0);
+    let restored = Arm64Machine::restore_mapped(
+        make_cfg(open_disk(&root_path, true), PMEM_ALIGN),
+        b"not a saved machine",
+        &[],
+    );
+    assert_eq!(restored.err(), Some(Error::MappedFileNotSaved));
+
+    let mut kernel = File::open(&image_path).expect("open Image");
+    let t0 = Instant::now();
+    let mut machine = Arm64Machine::start(make_cfg(rootfs_file, PMEM_ALIGN), &mut kernel)
+        .expect("Arm64Machine::start (mapped file refusals)");
+    if !machine.wait_console(b"VIVID-FIXTURE-READY", t0 + LINUX_BOOT_DEADLINE) {
+        guest_failure(machine, "guest did not print VIVID-FIXTURE-READY");
+    }
+    // A device may be handed a buffer in the mapped file's memory, so the monitor reads it like
+    // RAM, at the address the layout gives the first mapped file.
+    let mut line = [0u8; 14];
+    machine
+        .read_guest_memory(start, &mut line)
+        .expect("read the mapped file's memory");
+    assert_eq!(&line, b"host-mapped-0\n");
+    machine.pause().expect("pause");
+    assert_eq!(machine.save_state().err(), Some(Error::MappedFileNotSaved));
+    let mut out = Vec::new();
+    assert_eq!(machine.save_ram(&mut out), Err(Error::MappedFileNotSaved));
+    assert!(out.is_empty());
+    machine.resume();
+    machine.stop();
+}
+
 /// A machine saved with extra disks is restored only into the same list of disks, and the
 /// restored guest goes on reading and writing them.
 #[test]
@@ -2102,7 +2293,7 @@ fn snapshot_and_restore_keep_extra_disks() {
     let mut kernel = File::open(&image_path).expect("open Image");
     let t0 = Instant::now();
     let mut machine = Arm64Machine::start(
-        linux_config(rootfs_file, None, vec![ro_disk(), rw_disk()]),
+        linux_config(rootfs_file, None, only_disks(vec![ro_disk(), rw_disk()])),
         &mut kernel,
     )
     .expect("Arm64Machine::start (extra disks snapshot)");
@@ -2139,7 +2330,7 @@ fn snapshot_and_restore_keep_extra_disks() {
 
     // A machine with another list of extra disks is not the one that was saved.
     let refused = |disks: Vec<Block<Box<dyn BlockBackend>>>, field: &'static str| {
-        let cfg = linux_config(open_disk(&root_path, true), None, disks);
+        let cfg = linux_config(open_disk(&root_path, true), None, only_disks(disks));
         match Arm64Machine::restore(cfg, &state, &mut Cursor::new(&ram)) {
             Err(err) => assert_eq!(err, Error::SnapshotConfigMismatch { field }),
             Ok(_) => panic!("restore with a differing {field} was accepted"),
@@ -2178,7 +2369,7 @@ fn snapshot_and_restore_keep_extra_disks() {
     let cfg = linux_config(
         open_disk(&root_path, true),
         None,
-        vec![ro_disk(), rw_disk()],
+        only_disks(vec![ro_disk(), rw_disk()]),
     );
     let mut reader = CountingReader::new(&ram);
     match Arm64Machine::restore(cfg, &exchanged, &mut reader) {
@@ -2191,7 +2382,7 @@ fn snapshot_and_restore_keep_extra_disks() {
     let cfg = linux_config(
         open_disk(&root_path, true),
         None,
-        vec![ro_disk(), rw_disk()],
+        only_disks(vec![ro_disk(), rw_disk()]),
     );
     let mut machine = Arm64Machine::restore(cfg, &state, &mut Cursor::new(&ram))
         .expect("restore with the saved disks")
@@ -2259,7 +2450,7 @@ fn linux_machine_with_every_virtio_slot_in_use_runs_and_is_restored() {
             .iter()
             .map(|path| file_disk(open_disk(path, true), false))
             .collect();
-        linux_config(root, Some(AgentChannelConfig::default()), disks)
+        linux_config(root, Some(AgentChannelConfig::default()), only_disks(disks))
     };
 
     let mut kernel = File::open(&image_path).expect("open Image");
