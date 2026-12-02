@@ -77,6 +77,10 @@ const WAL_CMD_RING_APPEND_INLINE: u8 = 20;
 thread_local! {
     /// Replicated term synchronized at mutation admission (zero outside that request).
     static ADMITTED_TERM: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// The request was sent to its object's home region: the answer is that region's.
+    static FORWARDED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// A read moved a reader's cursor on this member.
+    static MOVED_CURSOR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Whether the request running on this thread is already backed by the log: it handed an
     /// entry to `DataLog::append`, or confirmed leadership itself.
     static CONFIRMED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -1373,6 +1377,7 @@ struct RaftCompactionTracker {
 /// gate wait and are not in `commits` or `commit_ns`.
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
 pub struct DurableTiming {
+    /// Counts waits as they enter the gate, including a wait still in progress.
     pub gate_waits: u64,
     pub gate_wait_ns: u64,
     pub commits: u64,
@@ -2494,12 +2499,16 @@ impl DataService {
         &self,
         entry: &'a ObjectEntry,
     ) -> Result<MutexGuard<'a, DurableGate>, DataError> {
-        let started = self.cfg.time_durable_writes.then(Instant::now);
+        let started = self.cfg.time_durable_writes.then(|| {
+            self.durable_timing
+                .gate_waits
+                .fetch_add(1, Ordering::Relaxed);
+            Instant::now()
+        });
         let mut gate = entry.durable_gate.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(started) = started {
-            let t = &self.durable_timing;
-            t.gate_waits.fetch_add(1, Ordering::Relaxed);
-            t.gate_wait_ns
+            self.durable_timing
+                .gate_wait_ns
                 .fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
         }
         if self.is_shutdown() {
@@ -3319,12 +3328,15 @@ impl DataService {
             // A barrier that succeeded in a later term says nothing for a catalog synchronized
             // in an earlier one, whether the read found a value there or found nothing.
             let term = ADMITTED_TERM.replace(0);
-            if !self.term_stands(term) {
+            if !FORWARDED.get() && !self.term_stands(term) {
                 out.clear();
-                return (
-                    Err(self.leadership_error("leadership changed during the read")),
-                    payload,
-                );
+                // A refusal says nothing happened, and the cursor has moved.
+                let err = if MOVED_CURSOR.get() {
+                    DataError::Timeout("leadership changed after the read moved its cursor".into())
+                } else {
+                    self.leadership_error("leadership changed during the read")
+                };
+                return (Err(err), payload);
             }
             return (res, payload);
         }
@@ -3339,7 +3351,7 @@ impl DataService {
                 res,
                 Err(DataError::NotLeader { .. } | DataError::Draining(_))
             )
-            && let Err(err) = self.confirm_local_answer(term)
+            && let Err(err) = self.confirm_local_answer(if FORWARDED.get() { 0 } else { term })
         {
             out.clear();
             return (Err(err), payload);
@@ -3359,6 +3371,8 @@ impl DataService {
         out: &mut BinWriter,
     ) -> (Result<(), DataError>, Vec<u8>) {
         ADMITTED_TERM.set(0);
+        FORWARDED.set(false);
+        MOVED_CURSOR.set(false);
         out.clear();
         if self.shutdown.load(Ordering::Relaxed) && opcode != Opcode::Ping {
             return (
@@ -4397,6 +4411,7 @@ impl DataService {
         }
         let mut rewritten = req_payload.to_vec();
         rewritten[0..8].copy_from_slice(&remote_id.to_le_bytes());
+        FORWARDED.set(true);
         let (_hdr, resp) =
             self.remote_regions
                 .forward_raw(&entry.meta.home_region, opcode, flags, &rewritten)?;
@@ -5348,13 +5363,10 @@ impl DataService {
             let mut examined = 0usize;
             let mut wire_rows_bytes = 0usize;
             let mut last_examined: Option<&str> = None;
-            let mut stopped_early = false;
-            let mut prefix_exhausted = false;
+            let mut done = true;
 
-            let mut iter = ns_map.range::<str, _>((start_bound, Bound::Unbounded));
-            for (name, &object_id) in &mut iter {
+            for (name, &object_id) in ns_map.range::<str, _>((start_bound, Bound::Unbounded)) {
                 if !name.starts_with(name_prefix) {
-                    prefix_exhausted = true;
                     break;
                 }
                 let Some(entry) = cat
@@ -5364,6 +5376,10 @@ impl DataService {
                 else {
                     continue;
                 };
+                if selected.len() >= limit || examined >= MAX_OBJECT_SCAN_EXAMINED {
+                    done = false;
+                    break;
+                }
                 let matches_kind = filter_kind.is_none_or(|k| entry.meta.kind == k);
                 let next_rows_bytes = if matches_kind {
                     wire_rows_bytes.saturating_add(22usize.saturating_add(name.len()))
@@ -5380,7 +5396,7 @@ impl DataService {
                             name.len()
                         )));
                     }
-                    stopped_early = true;
+                    done = false;
                     break;
                 }
 
@@ -5390,18 +5406,8 @@ impl DataService {
                     wire_rows_bytes = next_rows_bytes;
                     selected.push(Arc::clone(entry));
                 }
-                if selected.len() >= limit || examined >= MAX_OBJECT_SCAN_EXAMINED {
-                    break;
-                }
             }
 
-            let done = if stopped_early {
-                false
-            } else if prefix_exhausted {
-                true
-            } else {
-                !iter.next().is_some_and(|(n, _)| n.starts_with(name_prefix))
-            };
             let cursor = last_examined.unwrap_or("").to_owned();
             (selected, cursor, done)
         };
@@ -5664,6 +5670,7 @@ impl DataService {
         let PrimitiveBody::Ring(ref ring) = entry.body else {
             unreachable!();
         };
+        MOVED_CURSOR.set(!reader_id.is_empty());
         ring.fetch_into_writer(
             reader_id,
             from_seq,
@@ -5701,6 +5708,7 @@ impl DataService {
         let PrimitiveBody::Ring(ref ring) = entry.body else {
             unreachable!();
         };
+        MOVED_CURSOR.set(true);
         let resp = ring.seek(reader_id, target_seq)?;
         out.write_u64(resp.new_cursor);
         out.write_u64(resp.earliest_seq);
