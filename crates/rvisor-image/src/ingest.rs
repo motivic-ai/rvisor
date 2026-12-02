@@ -661,19 +661,17 @@ pub(crate) fn ingest_dir_filtered<S: BlobStore + ?Sized>(
     opts: &IngestOptions,
 ) -> Result<(IngestResult, u64), ImageError> {
     opts.validate()?;
-    if !fs::symlink_metadata(root)?.is_dir() {
+    let root_meta = fs::symlink_metadata(root)?;
+    if !root_meta.is_dir() {
         return Err(ImageError::InvalidPath(format!(
             "ingest_dir path {} is not a directory",
             root.display()
         )));
     }
-    // The walk and the spool check use one resolved path.
-    let root = &root.canonicalize()?;
-    let root_meta = fs::symlink_metadata(root)?;
 
     let store_ref = StoreRef(store);
     let budget = IngestBudget::new(opts);
-    let mut tree = TreeState::for_directory(opts.max_total_inodes, root);
+    let mut tree = TreeState::for_directory(opts.max_total_inodes, root)?;
     apply_host_meta(&mut tree.nodes[ROOT_NODE_IDX], &root_meta);
     if normalize_owner {
         tree.nodes[ROOT_NODE_IDX].uid = 0;
@@ -1424,12 +1422,11 @@ impl TreeState {
         }
     }
 
-    /// A tree for the walk of the host directory at canonical path `root`.
-    pub(crate) fn for_directory(max_inodes: u32, root: &Path) -> Self {
-        Self {
-            source_root: Some(root.to_path_buf()),
+    pub(crate) fn for_directory(max_inodes: u32, root: &Path) -> Result<Self, ImageError> {
+        Ok(Self {
+            source_root: Some(root.canonicalize()?),
             ..Self::new(max_inodes)
-        }
+        })
     }
 
     pub(crate) fn file_from_bytes<S: BlobStore + ?Sized>(

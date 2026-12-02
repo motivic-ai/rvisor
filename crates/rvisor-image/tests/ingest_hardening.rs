@@ -1070,47 +1070,6 @@ fn directory_ingest_rejects_a_spool_that_appears_before_the_first_spill() {
     assert!(matches!(res, Err(ImageError::InvalidPath(_))), "{res:?}");
 }
 
-#[cfg(unix)]
-#[test]
-fn directory_ingest_walks_the_source_it_resolved_when_a_link_to_it_moves() {
-    use std::os::unix::fs::symlink;
-
-    let tmp = TempDir::new("retarget");
-    for side in ["old", "new"] {
-        let src = tmp.path().join(side).join("src");
-        fs::create_dir_all(src.join("z")).unwrap();
-        fs::write(src.join("a"), vec![0u8; 65_537]).unwrap();
-        fs::write(src.join("b"), side).unwrap();
-        set_mtime_100(&src.join("z"));
-    }
-    let current = tmp.path().join("current");
-    symlink(tmp.path().join("old"), &current).unwrap();
-    let (new, next, link) = (
-        tmp.path().join("new"),
-        tmp.path().join("next"),
-        current.clone(),
-    );
-    let store = HookOnLargePut {
-        store: LocalDirStore::open(tmp.path().join("store")).unwrap(),
-        hook: Box::new(move || {
-            symlink(&new, &next).unwrap();
-            fs::rename(&next, &link).unwrap();
-        }),
-    };
-    // Inside the tree the link now names, outside the one being read.
-    let opts = IngestOptions::default()
-        .with_spool_dir(tmp.path().join("new/src/z"))
-        .with_small_file_memory_budget(0);
-    let res = ingest_dir(&store, &current.join("src"), ImageConfig::default(), &opts).unwrap();
-    assert_eq!(fs::read_link(&current).unwrap(), tmp.path().join("new"));
-
-    let reader = ImageReader::load(&store, &res.image_id).unwrap();
-    let b = reader.resolve_path("/b").unwrap().unwrap();
-    assert_eq!(reader.read_file(&store, b).unwrap(), b"old");
-    let z = reader.resolve_path("/z").unwrap().unwrap();
-    assert_eq!(reader.getattr(z).unwrap().mtime_sec, 100);
-}
-
 #[test]
 fn host_and_byte_sources_use_the_configured_packing_budget() {
     use rvisor_image::{

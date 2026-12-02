@@ -181,6 +181,41 @@ fn directory_import_accepts_a_source_beside_the_stores_write_directories() {
     assert!(reader.resolve_path("/a").unwrap().is_some());
 }
 
+/// A source named by a relative path may be deeper than an absolute path can say.
+#[test]
+fn directory_import_reads_a_tree_too_deep_for_an_absolute_path() {
+    let tmp = TempDir::new("deep");
+    let deep = format!("src{}", format!("/{}", "d".repeat(254)).repeat(16));
+    let sh = |script: &str| {
+        let status = Command::new("sh")
+            .args(["-c", script, "sh", &deep])
+            .current_dir(tmp.path())
+            .status()
+            .expect("run sh");
+        assert!(status.success(), "{script}");
+    };
+    sh(r#"mkdir -p "$1""#);
+    sh(r#"printf x > "$1/a""#);
+    assert!(tmp.path().as_os_str().len() + deep.len() + 3 > 4096);
+
+    let out = Command::new(env!("CARGO_BIN_EXE_rvisor-image"))
+        .args(["import", "src", "--format", "dir", "--blob-dir", "store"])
+        .args(["--", "/a"])
+        .current_dir(tmp.path())
+        .output()
+        .expect("run rvisor-image");
+    let kv = key_values(&out);
+    let store = LocalDirStore::open(tmp.path().join("store")).unwrap();
+    let reader = ImageReader::load(&store, &blob_id(&kv["image_id"])).unwrap();
+    assert_eq!(reader.inode_count(), 18);
+    assert!(
+        reader
+            .resolve_path(&format!("{}/a", &deep[3..]))
+            .unwrap()
+            .is_some()
+    );
+}
+
 #[test]
 fn import_writes_an_image_and_a_spec_the_store_resolves() {
     let tmp = TempDir::new("import");
