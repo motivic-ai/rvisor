@@ -599,14 +599,20 @@ fn start_sandbox_from_manifest(
         options,
         fs,
     )?;
-    if let Some(ref remapping) = gpu_remapping
-        && let Err(msg) =
+    if let Some(ref remapping) = gpu_remapping {
+        let resume_start = Instant::now();
+        if let Err(msg) =
             crate::gpu_snapshot::run_gpu_checkpoint_resume(&sandbox.executor, Some(remapping))
-    {
-        fence_gpu_proxy(&sandbox.installed_gpus_weak());
-        let _ = sandbox.send_sigkill();
-        drop(sandbox);
-        return Err(WardenError::Gpu(msg));
+        {
+            fence_gpu_proxy(&sandbox.installed_gpus_weak());
+            let _ = sandbox.send_sigkill();
+            drop(sandbox);
+            return Err(WardenError::Gpu(msg));
+        }
+        eprintln!(
+            "rvisor-warden: GPU checkpoint resume took {} ms",
+            resume_start.elapsed().as_millis()
+        );
     }
     Ok(sandbox)
 }

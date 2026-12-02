@@ -190,6 +190,7 @@ pub struct StopRestoreRow {
     pub vram_bytes: u64,
     pub stop_snapshot_ms: Option<PercentileSummary>,
     pub restore_ms: Option<PercentileSummary>,
+    pub helper_resume_ms: Option<PercentileSummary>,
     pub verified_mismatches_zero: bool,
     pub ptx_kernel_verified: bool,
     pub unavailable_reason: Option<String>,
@@ -385,6 +386,19 @@ impl GpuSnapshotReport {
                     "stop_and_restore ({sz}): missing restore_ms samples"
                 ));
             }
+            if row.helper_resume_ms.is_none() {
+                errors.push(format!(
+                    "stop_and_restore ({sz}): missing helper_resume_ms samples"
+                ));
+            }
+            if let (Some(restore), Some(helper)) = (&row.restore_ms, &row.helper_resume_ms)
+                && helper.p50 > restore.p50
+            {
+                errors.push(format!(
+                    "stop_and_restore ({sz}): helper_resume_ms p50 ({:.3}) exceeds restore_ms p50 ({:.3})",
+                    helper.p50, restore.p50
+                ));
+            }
             if !row.verified_mismatches_zero {
                 errors.push(format!(
                     "stop_and_restore ({sz}): verified_mismatches_zero must be true"
@@ -545,26 +559,32 @@ impl GpuSnapshotReport {
         }
 
         out.push_str("\n## 1b. Stop Snapshot & Restore on Same Card (`stop_and_restore`)\n\n");
-        out.push_str("| VRAM in use | stop_snapshot_ms (p50 / p95 / max) | restore_ms (p50 / p95 / max) | verified_mismatches_zero | ptx_kernel_verified | Status |\n");
-        out.push_str("|---|---|---|---|---|---|\n");
+        out.push_str("| VRAM in use | stop_snapshot_ms (p50 / p95 / max) | restore_ms (p50 / p95 / max) | helper_resume_ms (p50 / p95 / max) | verified_mismatches_zero | ptx_kernel_verified | Status |\n");
+        out.push_str("|---|---|---|---|---|---|---|\n");
         for row in &self.stop_and_restore {
             let sz = format_byte_size(row.vram_bytes);
             if let Some(ref err) = row.error {
                 let stop_lat = format_percentile_cell(row.stop_snapshot_ms.as_ref());
                 let res_lat = format_percentile_cell(row.restore_ms.as_ref());
+                let helper_lat = format_percentile_cell(row.helper_resume_ms.as_ref());
                 out.push_str(&format!(
-                    "| {sz} | {stop_lat} | {res_lat} | {} | {} | ERROR: {err} |\n",
+                    "| {sz} | {stop_lat} | {res_lat} | {helper_lat} | {} | {} | ERROR: {err} |\n",
                     row.verified_mismatches_zero, row.ptx_kernel_verified
                 ));
             } else if let Some(ref reason) = row.unavailable_reason {
                 out.push_str(&format!(
-                    "| {sz} | N/A | N/A | N/A | N/A | N/A (unavailable): {reason} |\n"
+                    "| {sz} | N/A | N/A | N/A | N/A | N/A | N/A (unavailable): {reason} |\n"
                 ));
             } else {
                 let stop_lat = format_percentile_cell(row.stop_snapshot_ms.as_ref());
                 let res_lat = format_percentile_cell(row.restore_ms.as_ref());
+                let helper_lat = format_percentile_cell(row.helper_resume_ms.as_ref());
+                let helper_within_restore = match (&row.restore_ms, &row.helper_resume_ms) {
+                    (Some(restore), Some(helper)) => helper.p50 <= restore.p50,
+                    _ => false,
+                };
                 let status = if row.stop_snapshot_ms.is_some()
-                    && row.restore_ms.is_some()
+                    && helper_within_restore
                     && row.verified_mismatches_zero
                     && row.ptx_kernel_verified
                 {
@@ -573,7 +593,7 @@ impl GpuSnapshotReport {
                     "FAIL"
                 };
                 out.push_str(&format!(
-                    "| {sz} | {stop_lat} | {res_lat} | {} | {} | {status} |\n",
+                    "| {sz} | {stop_lat} | {res_lat} | {helper_lat} | {} | {} | {status} |\n",
                     row.verified_mismatches_zero, row.ptx_kernel_verified
                 ));
             }
@@ -729,10 +749,11 @@ impl GpuSnapshotReport {
             .iter()
             .map(|r| {
                 format!(
-                    "{{\"vram_bytes\":{},\"stop_snapshot_ms\":{},\"restore_ms\":{},\"verified_mismatches_zero\":{},\"ptx_kernel_verified\":{},\"unavailable_reason\":{},\"error\":{}}}",
+                    "{{\"vram_bytes\":{},\"stop_snapshot_ms\":{},\"restore_ms\":{},\"helper_resume_ms\":{},\"verified_mismatches_zero\":{},\"ptx_kernel_verified\":{},\"unavailable_reason\":{},\"error\":{}}}",
                     r.vram_bytes,
                     opt_percentile_to_json(r.stop_snapshot_ms.as_ref()),
                     opt_percentile_to_json(r.restore_ms.as_ref()),
+                    opt_percentile_to_json(r.helper_resume_ms.as_ref()),
                     r.verified_mismatches_zero,
                     r.ptx_kernel_verified,
                     json_opt_str(r.unavailable_reason.as_deref()),
@@ -873,7 +894,7 @@ impl GpuSnapshotReport {
             )?;
             live_snapshot_resume.push(LiveSnapshotResumeRow {
                 vram_bytes: row.req_u64("vram_bytes")?,
-                snapshot_pause_ms: opt_percentile_from_json(row.0.get("snapshot_pause_ms"))?,
+                snapshot_pause_ms: opt_percentile_from_json(row.req_value("snapshot_pause_ms")?)?,
                 source_kept_running: row.req_bool("source_kept_running")?,
                 checkpoint_count: row.req_u64("checkpoint_count")?,
                 unavailable_reason: row.opt_string("unavailable_reason")?,
@@ -891,6 +912,7 @@ impl GpuSnapshotReport {
                     "vram_bytes",
                     "stop_snapshot_ms",
                     "restore_ms",
+                    "helper_resume_ms",
                     "verified_mismatches_zero",
                     "ptx_kernel_verified",
                     "unavailable_reason",
@@ -899,8 +921,9 @@ impl GpuSnapshotReport {
             )?;
             stop_and_restore.push(StopRestoreRow {
                 vram_bytes: row.req_u64("vram_bytes")?,
-                stop_snapshot_ms: opt_percentile_from_json(row.0.get("stop_snapshot_ms"))?,
-                restore_ms: opt_percentile_from_json(row.0.get("restore_ms"))?,
+                stop_snapshot_ms: opt_percentile_from_json(row.req_value("stop_snapshot_ms")?)?,
+                restore_ms: opt_percentile_from_json(row.req_value("restore_ms")?)?,
+                helper_resume_ms: opt_percentile_from_json(row.req_value("helper_resume_ms")?)?,
                 verified_mismatches_zero: row.req_bool("verified_mismatches_zero")?,
                 ptx_kernel_verified: row.req_bool("ptx_kernel_verified")?,
                 unavailable_reason: row.opt_string("unavailable_reason")?,
@@ -927,7 +950,7 @@ impl GpuSnapshotReport {
             uuid_remap_clone.push(UuidRemapCloneRow {
                 vram_bytes: row.req_u64("vram_bytes")?,
                 clone_start_and_serve_ms: opt_percentile_from_json(
-                    row.0.get("clone_start_and_serve_ms"),
+                    row.req_value("clone_start_and_serve_ms")?,
                 )?,
                 source_gpu_uuid: row.opt_string("source_gpu_uuid")?,
                 target_gpu_uuid: row.opt_string("target_gpu_uuid")?,
@@ -979,7 +1002,7 @@ impl GpuSnapshotReport {
             ],
         )?;
         let zero_checkpoint_handover = ZeroCheckpointHandoverResult {
-            handover_pause_ms: opt_percentile_from_json(ho_obj.0.get("handover_pause_ms"))?,
+            handover_pause_ms: opt_percentile_from_json(ho_obj.req_value("handover_pause_ms")?)?,
             checkpoint_count: ho_obj.req_u64("checkpoint_count")?,
             broker_epoch_before: ho_obj.req_u64("broker_epoch_before")?,
             broker_epoch_after: ho_obj.req_u64("broker_epoch_after")?,
@@ -1170,6 +1193,14 @@ pub fn compare_gpu_snapshot_reports(
                 base_lat,
             );
         }
+        if let Some(base_lat) = &base_row.helper_resume_ms {
+            check_opt_metric(
+                &format!("stop_and_restore[{sz}].helper_resume.p50"),
+                cur_row.and_then(|c| c.helper_resume_ms.as_ref()),
+                cur_row.is_some(),
+                base_lat,
+            );
+        }
     }
 
     for base_row in &baseline.uuid_remap_clone {
@@ -1273,11 +1304,15 @@ fn run_self_test(config: &GpuSnapshotConfig) -> Result<GpuSnapshotReport, String
         // Realistic linear VRAM scaling (lock overhead + copy bandwidth).
         let base_pause = 210.0 + vram_mib * 0.22;
         let base_clone = 140.0 + vram_mib * 0.18;
+        let base_helper_resume = 100.0 + vram_mib * 0.14;
         let pause_samples: Vec<f64> = (0..config.runs)
             .map(|i| base_pause + (i as f64) * 1.5)
             .collect();
         let clone_samples: Vec<f64> = (0..config.runs)
             .map(|i| base_clone + (i as f64) * 1.2)
+            .collect();
+        let helper_resume_samples: Vec<f64> = (0..config.runs)
+            .map(|i| (base_helper_resume + (i as f64)).round())
             .collect();
 
         live_rows.push(LiveSnapshotResumeRow {
@@ -1292,6 +1327,7 @@ fn run_self_test(config: &GpuSnapshotConfig) -> Result<GpuSnapshotReport, String
             vram_bytes,
             stop_snapshot_ms: PercentileSummary::from_samples(&pause_samples),
             restore_ms: PercentileSummary::from_samples(&clone_samples),
+            helper_resume_ms: PercentileSummary::from_samples(&helper_resume_samples),
             verified_mismatches_zero: true,
             ptx_kernel_verified: true,
             unavailable_reason: None,
@@ -1825,6 +1861,7 @@ fn run_native_gpu_snapshot(config: &GpuSnapshotConfig) -> Result<GpuSnapshotRepo
                 vram_bytes,
                 stop_snapshot_ms: None,
                 restore_ms: None,
+                helper_resume_ms: None,
                 verified_mismatches_zero: false,
                 ptx_kernel_verified: false,
                 unavailable_reason: Some(reason.clone()),
@@ -1855,6 +1892,7 @@ fn run_native_gpu_snapshot(config: &GpuSnapshotConfig) -> Result<GpuSnapshotRepo
                 vram_bytes,
                 stop_snapshot_ms: None,
                 restore_ms: None,
+                helper_resume_ms: None,
                 verified_mismatches_zero: false,
                 ptx_kernel_verified: false,
                 unavailable_reason: Some("skipped when custom --cuda-probe is set".to_owned()),
@@ -2152,6 +2190,46 @@ fn parse_ready_pid(line: &str) -> Option<u32> {
     tok.parse::<u32>().ok().filter(|&p| p > 0)
 }
 
+const GPU_CHECKPOINT_RESUME_PREFIX: &str = "rvisor-warden: GPU checkpoint resume took ";
+const GPU_CHECKPOINT_RESUME_SUFFIX: &str = " ms";
+
+fn parse_helper_resume_ms(lines: &[String]) -> Result<f64, String> {
+    let mut found: Option<u64> = None;
+    for line in lines {
+        let trimmed = line.trim();
+        let Some(rest) = trimmed.strip_prefix(GPU_CHECKPOINT_RESUME_PREFIX) else {
+            continue;
+        };
+        let Some(num_str) = rest.strip_suffix(GPU_CHECKPOINT_RESUME_SUFFIX) else {
+            return Err(format!(
+                "malformed GPU checkpoint resume timing line on warden stderr: `{trimmed}`"
+            ));
+        };
+        if num_str.is_empty() || !num_str.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(format!(
+                "invalid GPU checkpoint resume duration `{num_str}` in warden stderr line: `{trimmed}`"
+            ));
+        }
+        let ms: u64 = num_str.parse().map_err(|e| {
+            format!(
+                "invalid GPU checkpoint resume duration `{num_str}` in warden stderr line `{trimmed}`: {e}"
+            )
+        })?;
+        if found.is_some() {
+            return Err(format!(
+                "expected exactly one `{GPU_CHECKPOINT_RESUME_PREFIX}<N>{GPU_CHECKPOINT_RESUME_SUFFIX}` line on warden stderr, found multiple"
+            ));
+        }
+        found = Some(ms);
+    }
+    match found {
+        Some(ms) => Ok(ms as f64),
+        None => Err(format!(
+            "missing `{GPU_CHECKPOINT_RESUME_PREFIX}<N>{GPU_CHECKPOINT_RESUME_SUFFIX}` line on warden stderr"
+        )),
+    }
+}
+
 #[cfg(unix)]
 struct ControlWardenSession {
     child: ChildGuard,
@@ -2277,6 +2355,28 @@ impl ControlWardenSession {
             .lock()
             .map(|g| g.join(" | "))
             .unwrap_or_default()
+    }
+
+    fn wait_helper_resume_ms(&self, timeout: Duration) -> Result<f64, String> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let snapshot: Vec<String> = self
+                .stderr_lines
+                .lock()
+                .map(|g| g.clone())
+                .unwrap_or_default();
+            if snapshot
+                .iter()
+                .any(|l| l.trim().starts_with(GPU_CHECKPOINT_RESUME_PREFIX))
+            {
+                return parse_helper_resume_ms(&snapshot);
+            }
+            if Instant::now() >= deadline {
+                return parse_helper_resume_ms(&snapshot)
+                    .map_err(|e| format!("{e} (stderr: {})", snapshot.join(" | ")));
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
     }
 
     fn send(&mut self, msg: &WardenControlMessage, seq: u64) -> Result<(), String> {
@@ -2755,6 +2855,7 @@ fn run_control_stop_restore_row(
             vram_bytes,
             stop_snapshot_ms: None,
             restore_ms: None,
+            helper_resume_ms: None,
             verified_mismatches_zero: false,
             ptx_kernel_verified: false,
             unavailable_reason: Some("control-socket GPU restore requires Unix".to_owned()),
@@ -2767,6 +2868,7 @@ fn run_control_stop_restore_row(
         let mib = (vram_bytes / (1024 * 1024)).max(1);
         let mut stop_samples = Vec::with_capacity(runs);
         let mut restore_samples = Vec::with_capacity(runs);
+        let mut helper_samples = Vec::with_capacity(runs);
 
         let image_blob = match parse_blob_id_hex(&image.image_id) {
             Ok(id) => id,
@@ -2775,6 +2877,7 @@ fn run_control_stop_restore_row(
                     vram_bytes,
                     stop_snapshot_ms: None,
                     restore_ms: None,
+                    helper_resume_ms: None,
                     verified_mismatches_zero: false,
                     ptx_kernel_verified: false,
                     unavailable_reason: None,
@@ -2784,7 +2887,7 @@ fn run_control_stop_restore_row(
         };
 
         for run_idx in 0..runs {
-            let res: Result<(f64, f64), String> = (|| {
+            let res: Result<(f64, f64, f64), String> = (|| {
                 let tmp = TempDirGuard::new("rvisor-gpu-snap-stop")?;
                 let broker1_sock = tmp.path().join("gpuio-1.sock");
                 let control1_sock = tmp.path().join("control-1.sock");
@@ -2930,6 +3033,7 @@ fn run_control_stop_restore_row(
                     }
                 }
                 let restore_ms = t1.elapsed().as_secs_f64() * 1000.0;
+                let helper_ms = s2.wait_helper_resume_ms(Duration::from_secs(2))?;
 
                 let state_line = check_guest_state_running(&mut s2, 2, target_pid)?;
                 s2.write_stdin_line()?;
@@ -2950,21 +3054,23 @@ fn run_control_stop_restore_row(
                 s2.finish()?;
                 broker2.kill_and_wait();
                 eprintln!(
-                    "gpu-snapshot [restore {mib}MiB run={run_idx}]: restore_ms={restore_ms:.2} | {state_line} | ptx=true | {verify_line}"
+                    "gpu-snapshot [restore {mib}MiB run={run_idx}]: restore_ms={restore_ms:.2} helper_resume_ms={helper_ms:.0} | {state_line} | ptx=true | {verify_line}"
                 );
-                Ok((stop_ms, restore_ms))
+                Ok((stop_ms, restore_ms, helper_ms))
             })();
 
             match res {
-                Ok((stop_ms, restore_ms)) => {
+                Ok((stop_ms, restore_ms, helper_ms)) => {
                     stop_samples.push(stop_ms);
                     restore_samples.push(restore_ms);
+                    helper_samples.push(helper_ms);
                 }
                 Err(e) => {
                     return StopRestoreRow {
                         vram_bytes,
                         stop_snapshot_ms: PercentileSummary::from_samples(&stop_samples),
                         restore_ms: PercentileSummary::from_samples(&restore_samples),
+                        helper_resume_ms: PercentileSummary::from_samples(&helper_samples),
                         verified_mismatches_zero: false,
                         ptx_kernel_verified: false,
                         unavailable_reason: None,
@@ -2978,6 +3084,7 @@ fn run_control_stop_restore_row(
             vram_bytes,
             stop_snapshot_ms: PercentileSummary::from_samples(&stop_samples),
             restore_ms: PercentileSummary::from_samples(&restore_samples),
+            helper_resume_ms: PercentileSummary::from_samples(&helper_samples),
             verified_mismatches_zero: true,
             ptx_kernel_verified: true,
             unavailable_reason: None,
@@ -3016,6 +3123,7 @@ fn assembled_ctx_stop_restore_row(vram_bytes: u64, err: &AssembledCtxError) -> S
         vram_bytes,
         stop_snapshot_ms: None,
         restore_ms: None,
+        helper_resume_ms: None,
         verified_mismatches_zero: false,
         ptx_kernel_verified: false,
         unavailable_reason,
@@ -3735,10 +3843,10 @@ fn reject_unknown_fields(obj: &JsonObj, ctx: &str, allowed: &[&str]) -> Result<(
     Ok(())
 }
 
-fn opt_percentile_from_json(val: Option<&JsonVal>) -> Result<Option<PercentileSummary>, String> {
+fn opt_percentile_from_json(val: &JsonVal) -> Result<Option<PercentileSummary>, String> {
     match val {
-        None | Some(JsonVal::Null) => Ok(None),
-        Some(v) => {
+        JsonVal::Null => Ok(None),
+        v => {
             let obj = v.as_object("percentile summary")?;
             reject_unknown_fields(obj, "percentile summary", &["p50", "p95", "max", "samples"])?;
             let p50 = obj.req_f64("p50")?;
@@ -4199,7 +4307,7 @@ mod tests {
 
         let cmp = compare_gpu_snapshot_reports(&report, &parsed, 15.0);
         assert!(cmp.passed());
-        assert_eq!(cmp.compared_metrics, 13); // 3 live + 6 stop/restore + 3 clone + 1 handover
+        assert_eq!(cmp.compared_metrics, 16); // 3 live + 9 stop/restore/helper + 3 clone + 1 handover
     }
 
     #[test]
@@ -4316,6 +4424,78 @@ mod tests {
     }
 
     #[test]
+    fn helper_resume_line_is_parsed_once_and_strictly() {
+        let l = |v: &[&str]| v.iter().map(|s| (*s).to_owned()).collect::<Vec<String>>();
+        let good = "rvisor-warden: GPU checkpoint resume took 1234 ms";
+        assert_eq!(parse_helper_resume_ms(&l(&["noise", good])), Ok(1234.0));
+        assert!(
+            parse_helper_resume_ms(&l(&["noise"]))
+                .unwrap_err()
+                .starts_with("missing")
+        );
+        assert!(
+            parse_helper_resume_ms(&l(&[good, good]))
+                .unwrap_err()
+                .contains("found multiple")
+        );
+        for bad in [
+            "rvisor-warden: GPU checkpoint resume took 12.5 ms",
+            "rvisor-warden: GPU checkpoint resume took  ms",
+            "rvisor-warden: GPU checkpoint resume took 12 s",
+        ] {
+            assert!(parse_helper_resume_ms(&l(&[bad])).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn helper_resume_is_required_bounded_by_restore_and_in_the_json() {
+        let cfg = GpuSnapshotConfig {
+            self_test: true,
+            vram_sizes: vec![64 * 1024 * 1024],
+            runs: 1,
+            ..GpuSnapshotConfig::default()
+        };
+        let base = run_gpu_snapshot_scoreboard(&cfg).expect("self-test report");
+        base.validate_invariants().expect("self-test invariants");
+        assert!(
+            base.render_table()
+                .contains("helper_resume_ms (p50 / p95 / max)")
+        );
+        let stop_row = |r: &GpuSnapshotReport| -> String {
+            r.render_table()
+                .lines()
+                .find(|l| l.starts_with("| 64 MiB |") && l.matches('|').count() == 8)
+                .expect("stop_and_restore 64 MiB row")
+                .to_owned()
+        };
+        let has_err = |r: &GpuSnapshotReport, what: &str| {
+            r.validate_invariants()
+                .unwrap_err()
+                .iter()
+                .any(|e| e.contains(what))
+        };
+        assert!(stop_row(&base).ends_with("| PASS |"));
+
+        let mut missing = base.clone();
+        missing.stop_and_restore[0].helper_resume_ms = None;
+        assert!(has_err(&missing, "missing helper_resume_ms"));
+        assert!(!stop_row(&missing).ends_with("| PASS |"));
+
+        let mut above = base.clone();
+        let restore_p50 = above.stop_and_restore[0].restore_ms.as_ref().unwrap().p50;
+        above.stop_and_restore[0].helper_resume_ms =
+            PercentileSummary::from_samples(&[restore_p50 + 1.0]);
+        assert!(has_err(&above, "exceeds restore_ms"));
+        assert!(!stop_row(&above).ends_with("| PASS |"));
+
+        let json = base.to_json();
+        assert!(GpuSnapshotReport::from_json(&json).is_ok());
+        let without = json.replacen("\"helper_resume_ms\":", "\"helper_resume_gone\":", 1);
+        assert_ne!(without, json);
+        assert!(GpuSnapshotReport::from_json(&without).is_err());
+    }
+
+    #[test]
     fn stop_restore_ptx_and_timing_invariants_and_ptx_build_error() {
         let ptx_err = build_ckpt_probe_and_ptx(
             || Ok(PathBuf::from("/tmp/ckpt")),
@@ -4339,7 +4519,7 @@ mod tests {
             report
                 .render_table()
                 .lines()
-                .find(|l| l.starts_with("| 64 MiB |") && l.matches('|').count() == 7)
+                .find(|l| l.starts_with("| 64 MiB |") && l.matches('|').count() == 8)
                 .expect("stop_and_restore 64 MiB row")
                 .to_owned()
         };
@@ -4585,6 +4765,7 @@ mod tests {
         all_na.live_snapshot_resume[0].snapshot_pause_ms = None;
         all_na.stop_and_restore[0].stop_snapshot_ms = None;
         all_na.stop_and_restore[0].restore_ms = None;
+        all_na.stop_and_restore[0].helper_resume_ms = None;
         all_na.uuid_remap_clone[0].clone_start_and_serve_ms = None;
         let cmp_all_na = compare_gpu_snapshot_reports(&all_na, &all_na, 15.0);
         assert_eq!(cmp_all_na.compared_metrics, 0);
