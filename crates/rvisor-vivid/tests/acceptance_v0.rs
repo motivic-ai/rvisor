@@ -4097,8 +4097,221 @@ mod x86_64_machine_tests {
         }
     }
 
-    // DIAGNOSTIC (issue #1938), not for merge: boots the fixture once per kernel command line
-    // variant and prints the whole serial log of each.
+    // DIAGNOSTIC (issue #1938), not for merge: the nearest symbol at or below `addr` in the
+    // fixture kernel's symbol table.
+    fn diag_symbol(vmlinux: &[u8], addr: u64) -> String {
+        if addr < 0xffff_ffff_8000_0000 {
+            return String::new();
+        }
+        let rd16 = |o: usize| u16::from_le_bytes(vmlinux[o..o + 2].try_into().unwrap()) as usize;
+        let rd32 = |o: usize| u32::from_le_bytes(vmlinux[o..o + 4].try_into().unwrap()) as usize;
+        let rd64 = |o: usize| u64::from_le_bytes(vmlinux[o..o + 8].try_into().unwrap());
+        let shoff = rd64(0x28) as usize;
+        let shentsize = rd16(0x3a);
+        let shnum = rd16(0x3c);
+        let mut best: Option<(u64, usize)> = None;
+        for i in 0..shnum {
+            let sh = shoff + i * shentsize;
+            if rd32(sh + 4) != 2 {
+                continue;
+            }
+            let off = rd64(sh + 0x18) as usize;
+            let size = rd64(sh + 0x20) as usize;
+            let str_off = rd64(shoff + rd32(sh + 0x28) * shentsize + 0x18) as usize;
+            for sym in (off..off + size).step_by(24) {
+                let value = rd64(sym + 8);
+                if vmlinux[sym + 4] & 0xf > 2 || value > addr || value < 0xffff_ffff_8000_0000 {
+                    continue;
+                }
+                if best.is_none_or(|(v, _)| value > v) {
+                    best = Some((value, str_off + rd32(sym)));
+                }
+            }
+        }
+        match best {
+            Some((value, name)) => {
+                let len = vmlinux[name..].iter().position(|&b| b == 0).unwrap_or(0);
+                format!(
+                    " [{}+{:#x}]",
+                    String::from_utf8_lossy(&vmlinux[name..name + len]),
+                    addr - value
+                )
+            }
+            None => String::from(" [?]"),
+        }
+    }
+
+    // Kernel image, direct map (no KASLR in the fixture) or identity.
+    fn diag_phys(addr: u64) -> Option<u64> {
+        const IMAGE: u64 = 0xffff_ffff_8000_0000;
+        const DIRECT: u64 = 0xffff_8880_0000_0000;
+        if addr >= IMAGE {
+            Some(addr - IMAGE)
+        } else if addr >= DIRECT {
+            Some(addr - DIRECT)
+        } else if addr < GUEST_RAM_BYTES {
+            Some(addr)
+        } else {
+            None
+        }
+    }
+
+    fn diag_hex(bytes: &[u8]) -> String {
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    fn diag_print_state(
+        machine: &X86_64Machine,
+        vmlinux: &[u8],
+        tag: &str,
+        sample: usize,
+        state: &[u8],
+    ) {
+        let (start, end) = snapshot_section_bounds(state)[2];
+        let isa = &state[start..end];
+        let mut secs: Vec<&[u8]> = Vec::new();
+        let mut pos = 8usize;
+        while pos + 4 <= isa.len() {
+            let len = u32::from_le_bytes(isa[pos..pos + 4].try_into().unwrap()) as usize;
+            secs.push(&isa[pos + 4..pos + 4 + len]);
+            pos += 4 + len;
+        }
+        let q = |sec: &[u8], off: usize| u64::from_le_bytes(sec[off..off + 8].try_into().unwrap());
+        let d = |sec: &[u8], off: usize| u32::from_le_bytes(sec[off..off + 4].try_into().unwrap());
+        if sample == 0 {
+            eprintln!(
+                "=== DIAG {tag} clock={} pit2={}",
+                diag_hex(secs[1]),
+                diag_hex(secs[2])
+            );
+            eprintln!(
+                "=== DIAG {tag} pic0={} pic1={}",
+                diag_hex(&secs[3][8..24]),
+                diag_hex(&secs[4][8..24])
+            );
+            let ioapic = &secs[5][8..];
+            let redir: Vec<String> = (0..24)
+                .map(|i| format!("{:x}", q(ioapic, 24 + i * 8)))
+                .collect();
+            eprintln!(
+                "=== DIAG {tag} ioapic irr={:#x} redir={}",
+                d(ioapic, 16),
+                redir.join(",")
+            );
+        }
+        let vcpus = (secs.len() - 6) / 9;
+        for v in 0..vcpus {
+            let base = 6 + 9 * v;
+            let (regs, sregs, lapic) = (secs[base + 1], secs[base + 2], secs[base + 5]);
+            let rip = q(regs, 128);
+            let rsp = q(regs, 48);
+            let gprs: Vec<String> = (0..16).map(|i| format!("{:x}", q(regs, i * 8))).collect();
+            eprintln!(
+                "=== DIAG {tag} sample {sample} vcpu {v}: mp_state={} rip={rip:#x}{} rsp={rsp:#x} \
+                 rflags={:#x} cs={:#x} cr0={:#x} cr2={:#x} cr3={:#x} cr4={:#x} efer={:#x} \
+                 apic_base={:#x}",
+                d(secs[base], 0),
+                diag_symbol(vmlinux, rip),
+                q(regs, 136),
+                u16::from_le_bytes(sregs[12..14].try_into().unwrap()),
+                q(sregs, 224),
+                q(sregs, 232),
+                q(sregs, 240),
+                q(sregs, 248),
+                q(sregs, 264),
+                q(sregs, 272),
+            );
+            eprintln!(
+                "    gprs(rax,rbx,rcx,rdx,rsi,rdi,rsp,rbp,r8..r15)={}",
+                gprs.join(",")
+            );
+            let mut code = [0u8; 24];
+            let code_ok = diag_phys(rip).is_some_and(|phys| {
+                machine
+                    .read_guest_memory(GuestAddress(phys), &mut code)
+                    .is_ok()
+            });
+            eprintln!(
+                "    code={}",
+                if code_ok {
+                    diag_hex(&code)
+                } else {
+                    String::from("unreadable")
+                }
+            );
+            let words = |off: usize| -> String {
+                (0..8)
+                    .map(|i| format!("{:x}", d(lapic, off + i * 0x10)))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            };
+            eprintln!(
+                "    lapic id={:#x} tpr={:#x} svr={:#x} lvtt={:#x} lint0={:#x} lint1={:#x} \
+                 tmict={:#x} tmcct={:#x} tdcr={:#x} isr={} irr={}",
+                d(lapic, 0x20),
+                d(lapic, 0x80),
+                d(lapic, 0xf0),
+                d(lapic, 0x320),
+                d(lapic, 0x350),
+                d(lapic, 0x360),
+                d(lapic, 0x380),
+                d(lapic, 0x390),
+                d(lapic, 0x3e0),
+                words(0x100),
+                words(0x200),
+            );
+            eprintln!(
+                "    events={} irq_bitmap={}",
+                diag_hex(secs[base + 6]),
+                diag_hex(&sregs[280..312])
+            );
+            if let Some(phys) = diag_phys(rsp) {
+                let mut stack = [0u8; 8 * 40];
+                if machine
+                    .read_guest_memory(GuestAddress(phys), &mut stack)
+                    .is_ok()
+                {
+                    let frames: Vec<String> = stack
+                        .as_chunks::<8>()
+                        .0
+                        .iter()
+                        .map(|c| u64::from_le_bytes(*c))
+                        .map(|w| format!("{w:x}{}", diag_symbol(vmlinux, w)))
+                        .collect();
+                    eprintln!("    stack={}", frames.join(" "));
+                } else {
+                    eprintln!("    stack=unreadable");
+                }
+            } else {
+                eprintln!("    stack=not in the image or the direct map");
+            }
+            if sample == 0 {
+                let msrs = secs[base + 8];
+                let pairs: Vec<String> = (0..d(msrs, 0) as usize)
+                    .map(|i| format!("{:x}={:x}", d(msrs, 4 + i * 12), q(msrs, 8 + i * 12)))
+                    .collect();
+                eprintln!("    msrs={}", pairs.join(" "));
+            }
+        }
+    }
+
+    fn diag_sample_vcpus(machine: &mut X86_64Machine, vmlinux: &[u8], tag: &str) {
+        for sample in 0..6 {
+            if let Err(err) = machine.pause() {
+                eprintln!("=== DIAG {tag} sample {sample}: pause failed: {err:?}");
+                return;
+            }
+            match machine.save_state() {
+                Ok(state) => diag_print_state(machine, vmlinux, tag, sample, &state),
+                Err(err) => eprintln!("=== DIAG {tag} sample {sample}: save_state failed: {err:?}"),
+            }
+            machine.resume();
+            thread::sleep(Duration::from_millis(300));
+        }
+    }
+
+    // DIAGNOSTIC (issue #1938), not for merge: boots the fixture once per variant, prints the
+    // whole serial log of each, and where a variant does not boot, where its vCPUs are.
     pub(super) fn run_every_configured_vcpu_comes_online() {
         if !kvm_available() {
             return;
@@ -4106,17 +4319,22 @@ mod x86_64_machine_tests {
         let Some((vmlinux_path, rootfs_path)) = locate_fixture() else {
             return;
         };
-        let variants = [
-            "",
-            "lapic=notscdeadline",
-            "nolapic_timer",
-            "noapic",
-            "no-kvmclock",
-            "nox2apic",
-            "mitigations=off",
+        let vmlinux = fs::read(&vmlinux_path).expect("read vmlinux");
+        eprintln!(
+            "=== DIAG selftest start_kernel={:#x} symbol{}",
+            0xffff_ffff_8100_0000u64,
+            diag_symbol(&vmlinux, 0xffff_ffff_8100_0000)
+        );
+        let variants: [(u8, &str); 5] = [
+            (4, ""),
+            (1, ""),
+            (4, "nosmp"),
+            (4, "idle=poll"),
+            (4, "clearcpuid=xsaves"),
         ];
         let mut failed = Vec::new();
-        for (idx, extra) in variants.iter().enumerate() {
+        for (idx, (vcpus, extra)) in variants.iter().enumerate() {
+            let tag = format!("variant {idx} vcpus={vcpus} extra={extra:?}");
             let (_tmp, rootfs_file) = copy_rootfs(&rootfs_path, &format!("diag{idx}"));
             let backend = FileBlockBackend::new(rootfs_file).expect("FileBlockBackend::new");
             let block = Block::new(Box::new(backend) as Box<dyn BlockBackend>, false, 256)
@@ -4127,7 +4345,7 @@ mod x86_64_machine_tests {
             let mut machine = X86_64Machine::start(
                 MachineConfig {
                     ram_bytes: GUEST_RAM_BYTES,
-                    vcpus: 4,
+                    vcpus: *vcpus,
                     extra_cmdline: format!(
                         "console=ttyS0 console=hvc0 init=/sbin/vivid-init vivid.exit=reboot \
                          apic=debug ignore_loglevel {extra}"
@@ -4142,26 +4360,31 @@ mod x86_64_machine_tests {
                 },
                 &mut kernel,
             )
-            .expect("X86_64Machine::start (4 vCPUs)");
+            .expect("X86_64Machine::start (diagnostic)");
 
-            let saw_smp =
-                machine.wait_serial(b"smp: Brought up 1 node, 4 CPUs", t0 + BOOT_DEADLINE);
+            // To try the sampler on a host where the guest boots.
+            if idx == 0 && std::env::var_os("RVISOR_DIAG_SAMPLE_EARLY").is_some() {
+                thread::sleep(Duration::from_millis(120));
+                diag_sample_vcpus(&mut machine, &vmlinux, &tag);
+            }
             let saw_ready = machine.wait_console(b"VIVID-FIXTURE-READY", t0 + BOOT_DEADLINE);
             let exit = machine.wait_exit(Instant::now() + Duration::from_secs(5));
             let counters = machine.exit_counters();
+            let ok = saw_ready && exit == Some(MachineExit::Reset);
+            if !ok && exit.is_none() {
+                diag_sample_vcpus(&mut machine, &vmlinux, &tag);
+            }
             let ser = String::from_utf8_lossy(&machine.serial_output().snapshot()).into_owned();
             let stop = machine.stop();
-            let ok = saw_ready && exit == Some(MachineExit::Reset);
             eprintln!(
-                "=== DIAG variant {idx} extra={extra:?} ok={ok} saw_smp={saw_smp} \
-                 saw_ready={saw_ready} exit={exit:?} stop={stop:?} elapsed={:?} \
-                 counters={counters:?}\n--- DIAG ttyS0 ({} lines) ---\n{ser}\n=== DIAG end \
-                 variant {idx} ===",
+                "=== DIAG {tag} ok={ok} saw_ready={saw_ready} exit={exit:?} stop={stop:?} \
+                 elapsed={:?} counters={counters:?}\n--- DIAG ttyS0 ({} lines) ---\n{ser}\n\
+                 === DIAG end variant {idx} ===",
                 t0.elapsed(),
                 ser.lines().count()
             );
             if !ok {
-                failed.push(*extra);
+                failed.push(tag);
             }
         }
         assert!(
