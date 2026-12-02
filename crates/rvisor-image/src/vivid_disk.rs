@@ -938,13 +938,17 @@ impl MergedTree {
     /// Add each of `names` the root lacks as an empty directory (`0755 root:root`). A name the
     /// image has is left as it is, whatever it is.
     fn add_missing_root_dirs(&mut self, names: &[&[u8]]) {
-        // The vector is full: a plain push would double an allocation of one node an inode.
-        self.nodes.reserve_exact(names.len());
-        for &name in names {
-            if matches!(&self.nodes[0].payload, NodePayload::Directory(root) if root.contains_key(name))
-            {
-                continue;
-            }
+        let NodePayload::Directory(root) = &self.nodes[0].payload else {
+            return;
+        };
+        let missing: Vec<&[u8]> = names
+            .iter()
+            .copied()
+            .filter(|&name| !root.contains_key(name))
+            .collect();
+        // The vector has no spare room: take what is added and not amortized growth.
+        self.nodes.reserve_exact(missing.len());
+        for name in missing {
             let new_dir = self.nodes.len();
             self.nodes.push(DiskNode {
                 kind: InodeKind::Directory,
