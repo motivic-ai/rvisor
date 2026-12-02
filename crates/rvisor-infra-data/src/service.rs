@@ -922,15 +922,16 @@ impl DataService {
             | Opcode::CreateOrOpenObject
             | Opcode::DeleteObject
             | Opcode::SyncDictDelta
-            | Opcode::SyncCounterDelta => return true,
+            | Opcode::SyncCounterDelta
+            // These write the WAL whatever the flags, or pass over the whole catalog.
+            | Opcode::SessionOpenFenced
+            | Opcode::CloseSession
+            | Opcode::ListObjects => return true,
             // Their payloads do not start with an object id.
             Opcode::Hello
             | Opcode::Ping
             | Opcode::OpenSession
             | Opcode::HeartbeatSession
-            | Opcode::CloseSession
-            | Opcode::SessionOpenFenced
-            | Opcode::ListObjects
             | Opcode::OpenObject
             | Opcode::ObjectScan
             | Opcode::CancelStream

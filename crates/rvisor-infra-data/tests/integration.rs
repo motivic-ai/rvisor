@@ -7429,3 +7429,24 @@ fn open_object_and_object_scan_survive_wal_replay_and_snapshot_restore() {
     assert_eq!(snap_scan, before_scan);
     srv_snap.shutdown();
 }
+
+#[test]
+fn opcodes_without_an_object_id_are_classified_without_an_object_lookup() {
+    let svc = DataService::in_memory();
+    let payload = [0u8; 16];
+    for opcode in [
+        Opcode::SessionOpenFenced,
+        Opcode::CloseSession,
+        Opcode::ListObjects,
+    ] {
+        assert!(svc.may_block_or_slow_op(opcode, 0, &payload), "{opcode:?}");
+    }
+    for opcode in [
+        Opcode::Ping,
+        Opcode::HeartbeatSession,
+        Opcode::OpenObject,
+        Opcode::ObjectScan,
+    ] {
+        assert!(!svc.may_block_or_slow_op(opcode, 0, &payload), "{opcode:?}");
+    }
+}
