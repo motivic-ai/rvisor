@@ -77,7 +77,7 @@ const MAX_CAPTURED_STDERR_BYTES: usize = 1024 * 1024;
 const ROOT_DISK_KEY_DOMAIN: &[u8] = b"rvisor-vivid-root-disk-v1\0";
 const FS_UUID_DOMAIN: &[u8] = b"rvisor-vivid-fs-uuid-v1\0";
 const HASH_SEED_DOMAIN: &[u8] = b"rvisor-vivid-hash-seed-v1\0";
-const ROOT_LOWER_KEY_DOMAIN: &[u8] = b"rvisor-vivid-root-lower-erofs-v1\0";
+const ROOT_LOWER_KEY_DOMAIN: &[u8] = b"rvisor-vivid-root-lower-erofs-v2\0";
 const ROOT_UPPER_KEY_DOMAIN: &[u8] = b"rvisor-vivid-root-upper-ext4-v1\0";
 
 /// What `mke2fs` reads instead of the host's `mke2fs.conf`. One inode ratio at every size, so
@@ -272,16 +272,8 @@ pub fn root_disk_key(image_id: &BlobId, opts: &RootDiskOptions) -> Digest {
     h.update(ROOT_DISK_KEY_DOMAIN);
     h.update(image_id.to_bytes());
     h.update(opts.size_bytes.to_le_bytes());
-    hash_overlay(&mut h, &opts.overlay);
-    if opts.writer == RootDiskWriter::Native {
-        h.update(b"native-ext4-v1");
-    }
-    h.finalize().into()
-}
-
-fn hash_overlay(h: &mut Sha256, overlay: &[RootDiskOverlayEntry]) {
-    h.update((overlay.len() as u64).to_le_bytes());
-    for entry in overlay {
+    h.update((opts.overlay.len() as u64).to_le_bytes());
+    for entry in &opts.overlay {
         h.update((entry.path.len() as u64).to_le_bytes());
         h.update(entry.path.as_bytes());
         match &entry.kind {
@@ -303,6 +295,10 @@ fn hash_overlay(h: &mut Sha256, overlay: &[RootDiskOverlayEntry]) {
         h.update(entry.uid.to_le_bytes());
         h.update(entry.gid.to_le_bytes());
     }
+    if opts.writer == RootDiskWriter::Native {
+        h.update(b"native-ext4-v2");
+    }
+    h.finalize().into()
 }
 
 /// Estimate the minimum 4 KiB-aligned ext4 disk size in bytes needed to hold `image` plus
@@ -549,17 +545,16 @@ pub struct RootLowerStats {
     pub special_inode_count: u64,
 }
 
-/// Compute the deterministic cache key of the lower built from `(image_id, overlay)`.
-pub fn root_lower_key(image_id: &BlobId, overlay: &[RootDiskOverlayEntry]) -> Digest {
+/// The cache key of the lower of `image_id`: the image and the lower's format, nothing of the
+/// runtime, so a release that changes the guest's init or agent reuses every lower.
+pub fn root_lower_key(image_id: &BlobId) -> Digest {
     let mut h = Sha256::new();
     h.update(ROOT_LOWER_KEY_DOMAIN);
     h.update(image_id.to_bytes());
-    hash_overlay(&mut h, overlay);
     h.finalize().into()
 }
 
-/// Build `image_id` in `store` plus `overlay` as a read-only EROFS image, atomically written to
-/// `out`: the lower of a root whose writes go to a private upper ([`build_root_upper`]).
+/// Build `image_id` in `store` as a read-only EROFS image, atomically written to `out`: the lower of a root whose writes go to a private upper ([`build_root_upper`]).
 ///
 /// One file serves every job of the image. It is uncompressed, with all metadata first and each
 /// regular file contiguous, and its length is a multiple of [`ROOT_LOWER_ALIGN`], so a guest can
@@ -570,14 +565,13 @@ pub fn root_lower_key(image_id: &BlobId, overlay: &[RootDiskOverlayEntry]) -> Di
 pub fn build_root_lower<S: BlobStore + ?Sized>(
     store: &S,
     image_id: &BlobId,
-    overlay: &[RootDiskOverlayEntry],
     out: &Path,
 ) -> Result<RootLowerStats, ImageError> {
     let reader = ImageReader::load(store, image_id)?;
     let image = reader.index();
-    let tree = MergedTree::build(image, overlay)?;
+    let tree = MergedTree::build(image, &[])?;
     let summary = tree.summarize_and_validate(image)?;
-    let lower_key = root_lower_key(image_id, overlay);
+    let lower_key = root_lower_key(image_id);
 
     let tmp_out = unique_sibling_tmp_path(out)?;
     let file = OpenOptions::new()
@@ -779,12 +773,6 @@ impl MergedTree {
                 InodeKind::Symlink => {
                     let start = inode.data_start as usize;
                     let target = image.string_pool[start..start + inode.data_len as usize].to_vec();
-                    if target.is_empty() || target.contains(&0) {
-                        return Err(ImageError::InvalidFormat(format!(
-                            "image symlink (inode {}) has empty target or embedded NUL byte",
-                            inode.id.0
-                        )));
-                    }
                     NodePayload::Symlink(target)
                 }
                 InodeKind::CharDevice => NodePayload::CharDevice {
@@ -1063,7 +1051,10 @@ impl MergedTree {
                             String::from_utf8_lossy(&abs_path)
                         )));
                     }
-                    *special_link_counts.entry(node_idx).or_insert(1) += 1;
+                    // Only whether there is a second name is used; an image can name one
+                    // inode more often than the counter holds.
+                    let count = special_link_counts.entry(node_idx).or_insert(1);
+                    *count = count.saturating_add(1);
                 } else {
                     special_first_path.insert(node_idx, abs_path.clone());
                     special_link_counts.insert(node_idx, 1);
@@ -1145,6 +1136,13 @@ impl MergedTree {
                         .saturating_add(len.div_ceil(ROOT_DISK_BLOCK_SIZE));
                 }
                 NodePayload::Symlink(target) => {
+                    // No guest reads such a target back; one an overlay entry replaced is gone.
+                    if target.is_empty() || target.contains(&0) {
+                        return Err(ImageError::InvalidFormat(format!(
+                            "symlink {:?} has an empty target or a NUL byte in it",
+                            String::from_utf8_lossy(&abs_path)
+                        )));
+                    }
                     if target.len() > 60 {
                         summary.symlink_blocks += 1;
                     }

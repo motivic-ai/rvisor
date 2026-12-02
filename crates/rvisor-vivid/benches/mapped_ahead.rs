@@ -820,8 +820,8 @@ exec /sbin/vivid-init
                 &Default::default(),
             )
             .expect("ingest root tar");
-            let lower = build_root_lower(&store, &ingested.image_id, &[], &images.lower)
-                .expect("build lower");
+            let lower =
+                build_root_lower(&store, &ingested.image_id, &images.lower).expect("build lower");
             build_root_upper(64 << 20, &images.upper).expect("build upper");
             println!("overlay: lower_mib={} upper_mib=64", lower.size_bytes >> 20);
         }

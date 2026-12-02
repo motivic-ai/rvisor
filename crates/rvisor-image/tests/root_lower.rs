@@ -16,8 +16,8 @@ use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
 use rvisor_blob::LocalDirStore;
 use rvisor_image::{
-    ImageError, ROOT_LOWER_ALIGN, RootDiskOverlayEntry, RootDiskOverlayKind,
-    XATTR_SECURITY_CAPABILITY, build_root_lower, build_root_upper, root_lower_key,
+    ImageError, ROOT_LOWER_ALIGN, XATTR_SECURITY_CAPABILITY, build_root_lower, build_root_upper,
+    root_lower_key,
 };
 
 #[allow(dead_code)]
@@ -320,7 +320,7 @@ fn lower_of(
     build(&store, &mut b);
     let (image_id, _) = b.finish(&store);
     let out = tmp.path.join("lower.erofs");
-    let stats = build_root_lower(&store, &image_id, &[], &out).expect("build_root_lower");
+    let stats = build_root_lower(&store, &image_id, &out).expect("build_root_lower");
     (out, stats)
 }
 
@@ -361,11 +361,11 @@ fn rich_image_attributes_content_links_devices_xattrs_and_mtimes() {
     let store = LocalDirStore::open(tmp.path.join("store")).expect("open store");
     let (image_id, _, big_bytes) = build_rich_image(&store);
     let out = tmp.path.join("rich.erofs");
-    let stats = build_root_lower(&store, &image_id, &[], &out).expect("build_root_lower");
+    let stats = build_root_lower(&store, &image_id, &out).expect("build_root_lower");
     let meta = fs::metadata(&out).unwrap();
     assert_eq!(stats.size_bytes, meta.len());
     assert_eq!(stats.allocated_bytes, meta.blocks() * 512);
-    assert_eq!(stats.lower_key, root_lower_key(&image_id, &[]));
+    assert_eq!(stats.lower_key, root_lower_key(&image_id));
     assert_eq!(
         fs::read_dir(&tmp.path).unwrap().count(),
         2,
@@ -742,7 +742,7 @@ fn the_lower_accepts_a_tree_over_the_root_disk_budgets() {
             matches!(err, ImageError::RootDiskBudgetExceeded { budget, .. } if budget == expected)
         );
     }
-    let stats = build_root_lower(&store, &id, &[], &tmp.path.join("lower")).unwrap();
+    let stats = build_root_lower(&store, &id, &tmp.path.join("lower")).unwrap();
     assert_eq!((stats.inode_count, stats.file_bytes), (2, size));
 }
 
@@ -778,7 +778,7 @@ fn empty_or_nul_image_symlinks_leave_no_lower_or_temporary_file() {
         let mut b = ImageTreeBuilder::new();
         b.add_symlink(&[b"link"], target, NodeSpec::symlink());
         let (image_id, _) = b.finish(&store);
-        let err = build_root_lower(&store, &image_id, &[], &out).unwrap_err();
+        let err = build_root_lower(&store, &image_id, &out).unwrap_err();
         assert!(matches!(err, ImageError::InvalidFormat(_)), "{err}");
         assert!(!out.exists());
         assert_eq!(
@@ -891,7 +891,7 @@ fn an_attribute_value_past_what_erofs_stores_is_refused() {
     b.root_spec(NodeSpec::dir(0o755).xattr(b"user.big".to_vec(), vec![1u8; 65_536]));
     let (image_id, _) = b.finish(&store);
     let out = tmp.path.join("lower.erofs");
-    let err = build_root_lower(&store, &image_id, &[], &out).unwrap_err();
+    let err = build_root_lower(&store, &image_id, &out).unwrap_err();
     assert!(
         matches!(&err, ImageError::InvalidFormat(m) if m.contains("user.big") && m.contains("65536")),
         "{err:?}"
@@ -905,50 +905,28 @@ fn an_attribute_value_past_what_erofs_stores_is_refused() {
 }
 
 #[test]
-fn two_builds_are_the_same_bytes_and_the_overlay_is_in_the_image_and_its_key() {
+fn two_builds_are_the_same_bytes_and_the_key_is_the_images() {
     let tmp = TempDir::new("same");
     let store = LocalDirStore::open(tmp.path.join("store")).expect("open store");
     let (image_id, _, _) = build_rich_image(&store);
-    let overlay = [
-        RootDiskOverlayEntry {
-            path: "/sbin/init".to_owned(),
-            kind: RootDiskOverlayKind::File(vec![7u8; 5000]),
-            mode: 0o755,
-            uid: 0,
-            gid: 0,
-        },
-        RootDiskOverlayEntry {
-            path: "/etc/app/link".to_owned(),
-            kind: RootDiskOverlayKind::Symlink(b"../../sbin/init".to_vec()),
-            mode: 0o777,
-            uid: 3,
-            gid: 4,
-        },
-    ];
-    let build = |name: &str, overlay: &[RootDiskOverlayEntry]| {
+    let build = |name: &str, image_id: &rvisor_blob::BlobId| {
         let out = tmp.path.join(name);
-        let stats = build_root_lower(&store, &image_id, overlay, &out).expect("build_root_lower");
-        (fs::read(&out).unwrap(), stats, out)
+        let stats = build_root_lower(&store, image_id, &out).expect("build_root_lower");
+        (fs::read(&out).unwrap(), stats)
     };
-    let (plain, plain_stats, _) = build("a.erofs", &[]);
-    let (again, again_stats, _) = build("b.erofs", &[]);
-    assert_eq!(plain, again);
-    assert_eq!(plain_stats, again_stats);
-    let (with, with_stats, with_path) = build("c.erofs", &overlay);
-    assert_ne!(with_stats.lower_key, plain_stats.lower_key);
-    assert_eq!(with_stats.lower_key, root_lower_key(&image_id, &overlay));
-    assert_ne!(with, plain);
-    assert_eq!(with_stats.inode_count, plain_stats.inode_count + 3);
-    fsck(&with_path);
+    let (first, first_stats) = build("a.erofs", &image_id);
+    let (again, again_stats) = build("b.erofs", &image_id);
+    assert_eq!(first, again);
+    assert_eq!(first_stats, again_stats);
+    assert_eq!(first_stats.lower_key, root_lower_key(&image_id));
 
-    let fs_ = Erofs::open(&with_path);
-    let init = fs_.at("/sbin/init");
-    assert_eq!((init.mode, init.size), (0o100_755, 5000));
-    assert_eq!(fs_.data(&init), vec![7u8; 5000]);
-    let link = fs_.at("/etc/app/link");
-    assert_eq!((link.uid, link.gid), (3, 4));
-    assert_eq!(fs_.data(&link), b"../../sbin/init");
-    assert_eq!(fs_.data(&fs_.at("/hard/a")), b"shared-hardlink-payload");
+    // Another image is another key, and so another UUID in the superblock.
+    let mut b = ImageTreeBuilder::new();
+    b.root_spec(NodeSpec::dir(0o755));
+    let (other_id, _) = b.finish(&store);
+    let (other, other_stats) = build("c.erofs", &other_id);
+    assert_ne!(other_stats.lower_key, first_stats.lower_key);
+    assert_ne!(other[1024 + 48..1024 + 64], first[1024 + 48..1024 + 64]);
 }
 
 #[test]
@@ -961,7 +939,7 @@ fn what_dump_erofs_reports_is_what_was_asked_for() {
     let store = LocalDirStore::open(tmp.path.join("store")).expect("open store");
     let (image_id, _, big_bytes) = build_rich_image(&store);
     let out = tmp.path.join("rich.erofs");
-    let stats = build_root_lower(&store, &image_id, &[], &out).expect("build_root_lower");
+    let stats = build_root_lower(&store, &image_id, &out).expect("build_root_lower");
     let run = |args: &[&str]| {
         let output = Command::new(&dump)
             .env("TZ", "UTC")
@@ -1026,7 +1004,7 @@ fn lower_and_upper_leave_an_existing_temporary_sibling_alone() {
         fs::write(held.join(format!(".out.tmp-{pid}-{seq}")), b"theirs").unwrap();
     }
     for err in [
-        build_root_lower(&store, &image_id, &[], &out).unwrap_err(),
+        build_root_lower(&store, &image_id, &out).unwrap_err(),
         build_root_upper(2 << 20, &out).unwrap_err(),
     ] {
         assert!(matches!(err, ImageError::Io(e) if e.kind() == std::io::ErrorKind::AlreadyExists));
