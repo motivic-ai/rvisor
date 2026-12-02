@@ -10013,7 +10013,7 @@ Measured instead: `bench_queue_max_wait` in `benches/loopback.rs` (standalone TC
   ```sh
   cargo bench -p rvisor-infra-data --bench loopback -- bench_queue_max_wait
   ```
-- **Commits:** `bf67ce73` (base) vs. `this change`, compiled in the same target directory (old binary copied aside before building the new binary) and run back to back in three alternating pairs (`old, new, old, new, old, new`) in one sitting.
+- **Commits:** `bf67ce73` (base) vs. `c7076c1c`, called `this change` below, compiled in the same target directory (old binary copied aside before building the new binary) and run back to back in three alternating pairs (`old, new, old, new, old, new`) in one sitting.
 - **Toolchain / profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, Cargo `bench` profile (`opt-level = 3`, default workspace settings).
 - **Machine:** x86_64 Intel Xeon Platinum 8488C (1 socket, 32 cores / 64 threads), Linux `7.0.0-1014-aws`. Shared host; 1-minute load average `6.89–7.31` across the run (15-minute `6.84–6.87`).
 
