@@ -593,9 +593,12 @@ fn fork_makes_one_child_and_one_owned_manifest_however_it_is_retried() {
     );
     let asked = stack.worker.snapshots.lock().unwrap()[0];
     assert_eq!((asked.job_id, asked.mode), (parent, SnapshotMode::Fork));
+    // The child's create record made the manifest the tenant's: one record, and the parent,
+    // which would not resume from a fork, is as it was.
+    assert!(r.flags.claims_manifest() && owned(&m1));
     let p = stack.log.query_job(parent);
-    assert_eq!((p.state, p.last_snapshot), (JobState::Running, Some(m1)));
-    assert!(owned(&m1));
+    assert_eq!((p.state, p.last_snapshot), (JobState::Running, None));
+    assert_eq!(stack.log.query_job(child).last_snapshot, None);
 
     // The front that made the child remembers it: a retry pauses nothing.
     stack.worker.set_manifest(m2);
@@ -609,7 +612,16 @@ fn fork_makes_one_child_and_one_owned_manifest_however_it_is_retried() {
     assert_eq!((status, job_id_of(&body)), (200, child), "{body}");
     assert_eq!(snapshots(), 1);
     assert!(owned(&m1) && !owned(&m2));
-    assert_eq!(stack.log.query_job(parent).last_snapshot, Some(m1));
+
+    // A clone the tenant makes by hand from the fork's snapshot claims nothing.
+    let (status, body) = stack.post_as(
+        KEY_A,
+        "/v1/sandboxes",
+        &restore_body("clone", &m1, 0xf8, ""),
+    );
+    assert_eq!(status, 201, "{body}");
+    let by_hand = stack.log.query_job(job_id_of(&body));
+    assert!(!by_hand.create_request.unwrap().flags.claims_manifest());
 
     // The tenant deletes the fork's snapshot. A retry, through the other front, returns the
     // child and gives the snapshot back to nobody.
@@ -634,15 +646,40 @@ fn fork_makes_one_child_and_one_owned_manifest_however_it_is_retried() {
     );
     assert_eq!(status, 404, "{body}");
 
-    // The request id of a create that was not a fork is a conflict, and makes nothing.
+    // The request id of a create that was not a fork is a conflict, and makes nothing: the
+    // parent's own create, and the clone made by hand, which also names a manifest.
+    for request_id in ["000000000000000000000000000000f0", &hex(&[0xf8; 32])[..32]] {
+        let (status, body) = stack.post_as(
+            KEY_A,
+            &fork_path,
+            &format!(r#"{{"request_id":"{request_id}"}}"#),
+        );
+        assert_eq!(status, 409, "{request_id}: {body}");
+        assert!(body.contains("request_id_conflict"), "{body}");
+    }
+    assert_eq!((snapshots(), stack.log.list_jobs().len()), (1, 3));
+
+    // The child stops and resumes like any other job. The resume's record claims nothing, so
+    // the deleted snapshot stays deleted.
+    stack.run(child, 1);
     let (status, body) = stack.post_as(
         KEY_A,
-        &fork_path,
-        r#"{"request_id":"000000000000000000000000000000f0"}"#,
+        &format!("/v1/sandboxes/{child}/snapshot"),
+        r#"{"mode":"stop"}"#,
     );
-    assert_eq!(status, 409, "{body}");
-    assert!(body.contains("request_id_conflict"), "{body}");
-    assert_eq!(stack.log.list_jobs().len(), 2);
+    assert_eq!(status, 200, "{body}");
+    let (status, body) = stack.post_as(
+        KEY_A,
+        "/v1/sandboxes",
+        &restore_body("resume", &m2, 0xf9, &job_field(child)),
+    );
+    assert_eq!((status, job_id_of(&body)), (201, child), "{body}");
+    let r = stack.log.query_job(child).create_request.unwrap();
+    assert_eq!(
+        (r.flags.mode(), r.flags.claims_manifest(), r.manifest_digest),
+        (CreateMode::Resume, false, m2)
+    );
+    assert!(!owned(&m1) && owned(&m2));
 }
 
 /// Without tenant keys no front remembers a request, so every retry of a fork takes a snapshot
@@ -676,7 +713,18 @@ fn fork_retried_where_no_front_remembers_it_still_makes_one_child() {
     }
     assert_eq!(stack.log.list_jobs().len(), 2);
     assert!(stack.log.manifest_owned(tenant, &m1) && !stack.log.manifest_owned(tenant, &m2));
-    assert_eq!(stack.log.query_job(parent).last_snapshot, Some(m1));
+    assert_eq!(stack.log.query_job(parent).last_snapshot, None);
+
+    // The request id of a create that was not a fork is a conflict here too, found from the
+    // record the log deduplicated to.
+    let (status, body) = stack.post(
+        &fork_path,
+        r#"{"request_id":"000000000000000000000000000000d0"}"#,
+    );
+    assert_eq!(status, 409, "{body}");
+    assert!(body.contains("request_id_conflict"), "{body}");
+    assert_eq!(stack.log.list_jobs().len(), 2);
+    assert!(!stack.log.manifest_owned(tenant, &m2));
 }
 
 /// A fork that fails leaves no child and no owned manifest, and the same request then succeeds.

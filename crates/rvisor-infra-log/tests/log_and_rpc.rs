@@ -2586,6 +2586,70 @@ fn manifest_owner_is_the_snapshotted_jobs_tenant_across_wal_snapshot_and_rpc() {
 }
 
 #[test]
+fn a_create_that_claims_its_manifest_makes_it_the_tenants_in_the_same_record() {
+    let tmp = TempDir::new("rvisor-log-claims-manifest");
+    let (shard, term, m1) = (3u16, LeaderTerm(1), [0xB1; 32]);
+    let claim = |request_id: u8, tenant_id| JobCreateRequest {
+        tenant_id,
+        manifest_digest: m1,
+        flags: make_create([0; 16], 10_000)
+            .flags
+            .with_claims_manifest(true),
+        ..make_create([request_id; 16], 10_000)
+    };
+
+    let mut log = ShardLog::open(&tmp.0, shard, term).unwrap();
+    let other = log
+        .append_create(term, make_create([0x60; 16], 10_000), 1_000)
+        .unwrap()
+        .job_id;
+    let before = log.log_index();
+    let child = log.append_create(term, claim(0x61, 99), 1_000).unwrap();
+    // One record, the create. The manifest is the child's tenant's and no job's last snapshot.
+    assert_eq!((child.deduplicated, log.log_index()), (false, before + 1));
+    assert!(log.manifest_owned(99, &m1) && !log.manifest_owned(7, &m1));
+    assert_eq!(log.job(other).unwrap().last_snapshot, None);
+    assert_eq!(log.job(child.job_id).unwrap().last_snapshot, None);
+
+    // The tenant deletes it. A retry of the create is deduplicated and gives it back to nobody.
+    assert!(log.remove_manifest_owner(term, 99, m1).unwrap());
+    let retry = log.append_create(term, claim(0x61, 99), 1_000).unwrap();
+    assert_eq!((retry.job_id, retry.deduplicated), (child.job_id, true));
+    assert!(!log.manifest_owned(99, &m1));
+
+    // Another tenant's create claims the same content. WAL replay, then a compaction snapshot,
+    // keep the deletion and the claim.
+    log.append_create(term, claim(0x62, 7), 1_000).unwrap();
+    let owners = |log: &ShardLog| [log.manifest_owned(99, &m1), log.manifest_owned(7, &m1)];
+    assert_eq!(owners(&log), [false, true]);
+    log.sync().unwrap();
+    drop(log);
+    let mut log = ShardLog::open(&tmp.0, shard, term).unwrap();
+    assert_eq!(owners(&log), [false, true]);
+    log.compact(1_100).unwrap();
+    drop(log);
+    let log = ShardLog::open(&tmp.0, shard, term).unwrap();
+    assert_eq!(owners(&log), [false, true]);
+
+    // Through the server's batched append, as the API reaches it.
+    let shared = SharedShardLog::new(log);
+    let made = shared.append_create(None, claim(0x63, 5), 1_000).unwrap();
+    assert!(!made.deduplicated && shared.manifest_owned(5, &m1));
+
+    // The owner set is v2 state: a v1 shard refuses the create and writes nothing.
+    let mut v1 = ShardLog::in_memory_with_version(shard, term, SHARD_SM_VERSION_V1);
+    assert!(matches!(
+        v1.append_create(term, claim(0x64, 99), 1_000),
+        Err(LogError::UnsupportedCapability {
+            feature: "create_claims_manifest",
+            required: SHARD_SM_VERSION_V2,
+            effective: SHARD_SM_VERSION_V1,
+        })
+    ));
+    assert_eq!((v1.log_index(), v1.manifest_owned(99, &m1)), (0, false));
+}
+
+#[test]
 fn shard_log_v1_gates_stop_and_manifest_owner_until_v2() {
     let shard = 5;
     let term = LeaderTerm(1);

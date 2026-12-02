@@ -168,7 +168,11 @@ pub enum PreemptionOutcome {
 /// - bit `2`: sensitive (`1` = non-bursting isolated NUMA-pool sandbox)
 /// - bit `3`: resume require stopped (`1` = resume precondition requiring the job's last exit to be
 ///   a clean stop; only valid when mode is [`CreateMode::Resume`])
-/// - bits `4..=7`: reserved (must be `0`)
+/// - bit `4`: claims manifest (`1` = `manifest_digest` becomes the tenant's with this record: the
+///   log adds it to the tenant's owned manifests in the step that applies the create, and touches
+///   no other job; only valid when mode is [`CreateMode::Create`] and `manifest_digest` is
+///   non-zero)
+/// - bits `5..=7`: reserved (must be `0`)
 /// - bits `8..=15`: [`JobTier`] (1-byte field)
 /// - bits `16..=19`: [`PreemptionOutcome`] (4-bit field)
 /// - bits `20..=31`: reserved (must be `0`)
@@ -181,6 +185,7 @@ impl CreateFlags {
     const REGION_PIN_BIT: u32 = 1 << 1;
     const SENSITIVE_BIT: u32 = 1 << 2;
     const RESUME_REQUIRE_STOPPED_BIT: u32 = 1 << 3;
+    const CLAIMS_MANIFEST_BIT: u32 = 1 << 4;
     const TIER_SHIFT: u32 = 8;
     const TIER_MASK: u32 = 0xFF << Self::TIER_SHIFT;
     const OUTCOME_SHIFT: u32 = 16;
@@ -189,6 +194,7 @@ impl CreateFlags {
         | Self::REGION_PIN_BIT
         | Self::SENSITIVE_BIT
         | Self::RESUME_REQUIRE_STOPPED_BIT
+        | Self::CLAIMS_MANIFEST_BIT
         | Self::TIER_MASK
         | Self::OUTCOME_MASK);
 
@@ -261,6 +267,20 @@ impl CreateFlags {
         }
     }
 
+    /// Return whether the create makes its `manifest_digest` the tenant's.
+    pub const fn claims_manifest(self) -> bool {
+        self.0 & Self::CLAIMS_MANIFEST_BIT != 0
+    }
+
+    /// Return a copy of these flags with the `claims manifest` bit set or cleared.
+    pub const fn with_claims_manifest(self, enabled: bool) -> Self {
+        if enabled {
+            Self(self.0 | Self::CLAIMS_MANIFEST_BIT)
+        } else {
+            Self(self.0 & !Self::CLAIMS_MANIFEST_BIT)
+        }
+    }
+
     /// Decode the [`JobTier`].
     pub const fn tier(self) -> Result<JobTier, WireError> {
         match ((self.0 & Self::TIER_MASK) >> Self::TIER_SHIFT) as u8 {
@@ -295,6 +315,11 @@ impl CreateFlags {
         if self.resume_require_stopped() && !matches!(self.mode(), CreateMode::Resume) {
             return Err(WireError::InvalidField(
                 "create_flags.resume_require_stopped requires CreateMode::Resume",
+            ));
+        }
+        if self.claims_manifest() && !matches!(self.mode(), CreateMode::Create) {
+            return Err(WireError::InvalidField(
+                "create_flags.claims_manifest requires CreateMode::Create",
             ));
         }
         if let Err(e) = self.tier() {
@@ -483,6 +508,11 @@ impl JobCreateRequest {
         validate_create_blob_tag(self.blob_tag, &self.manifest_digest, &self.spec_digest)?;
         self.flags.validate()?;
         validate_batch_start_deadline(self.flags, self.batch_start_deadline_unix_ms)?;
+        if self.flags.claims_manifest() && self.manifest_digest == [0u8; 32] {
+            return Err(WireError::InvalidField(
+                "create_flags.claims_manifest requires a non-zero manifest_digest",
+            ));
+        }
         match self.flags.mode() {
             CreateMode::Create if !self.job_id.is_zero() => {
                 return Err(WireError::InvalidField(

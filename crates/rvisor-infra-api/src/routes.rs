@@ -1242,7 +1242,8 @@ const FORK_FIELDS: [&str; 7] = [
 
 /// `POST /v1/sandboxes/<id>/fork`: a new sandbox from a fork snapshot of a running one, in one
 /// request. It is a clone create in the parent's tenant and runtime whose manifest
-/// `create_sandbox` takes from the parent right before the append.
+/// `create_sandbox` takes from the parent right before the append. The body is a JSON object or
+/// empty: the `key=value` lines a create also takes are refused as invalid JSON.
 fn handle_fork(
     id_str: &str,
     req: &HttpRequest,
@@ -1309,9 +1310,9 @@ fn handle_fork(
 }
 
 /// A create, and with `fork_of` a fork of that job. A fork takes its snapshot after everything
-/// that can refuse the create, the child's create record is the commit point, and the request
-/// that commits it records the manifest's owner. A retry never records an owner: it returns
-/// the child, and a snapshot the tenant deleted in between stays deleted.
+/// that can refuse the create, and the child's create record makes the manifest the tenant's as
+/// the log applies it (`CreateFlags::claims_manifest`). A retry is deduplicated and applies
+/// nothing: it returns the child, and a snapshot the tenant deleted in between stays deleted.
 fn create_sandbox(
     req: &HttpRequest,
     auth: AuthIdentity,
@@ -1456,8 +1457,6 @@ fn create_sandbox(
     };
 
     let raw_request_id = parsed.request_id.unwrap_or_else(generate_request_id);
-    let mut fork_manifest = [0u8; 32];
-
     let mut job_req = JobCreateRequest {
         record_version: RECORD_VERSION,
         blob_tag: BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
@@ -1559,7 +1558,9 @@ fn create_sandbox(
         |target_shard, log_request_id, reservation, job_req, requested_spec_digest| {
             if let Some(parent) = fork_of {
                 // A front that remembers the child names its manifest again and pauses nothing.
-                fork_manifest = match state.tenants.known_request_job(
+                // Only the request that took the snapshot claims it, so a retry the log does
+                // not deduplicate cannot give a deleted snapshot back.
+                job_req.manifest_digest = match state.tenants.known_request_job(
                     target_shard,
                     effective_tenant_id,
                     log_request_id,
@@ -1570,15 +1571,17 @@ fn create_sandbox(
                         .query_job(child)
                         .map_err(|err| backend_unavailable_response(&err, wants_json))?
                         .create_request
-                        .map_or([0u8; 32], |r| r.manifest_digest),
+                        .filter(|r| r.flags.claims_manifest())
+                        .map(|r| r.manifest_digest)
+                        .ok_or_else(|| request_id_conflict(wants_json))?,
                     None => {
+                        job_req.flags = job_req.flags.with_claims_manifest(true);
                         snapshot_job(parent, SnapshotMode::Fork, auth, state, false)
                             .map_err(|err| snapshot_error_response(parent, err, wants_json))?
                             .manifest
                             .digest
                     }
                 };
-                job_req.manifest_digest = fork_manifest;
             }
             if let Some(specs) = specs {
                 let raw_id_allowed = !matches!(auth, AuthIdentity::Tenant(_));
@@ -1627,23 +1630,14 @@ fn create_sandbox(
     };
     let (outcome, verified_dedup_status) = (submitted.outcome, submitted.verified_dedup_status);
 
-    if let Some(parent) = fork_of {
-        if outcome.deduplicated {
-            // A retry. The child exists, and whether its manifest is still owned is not this
-            // request's to change: the tenant may have deleted the snapshot since.
-            let forked = verified_dedup_status
-                .as_ref()
-                .and_then(|q| q.create_request)
-                .is_some_and(|r| r.manifest_digest != [0u8; 32]);
-            if !forked {
-                return request_id_conflict(wants_json);
-            }
-        } else if let Err(err) = state
-            .backend
-            .record_manifest_owner(parent, fork_manifest)
-            .and_then(|recorded| recorded.map_err(BackendError::new))
-        {
-            return backend_unavailable_response(&err, wants_json);
+    if fork_of.is_some() && outcome.deduplicated {
+        // A retry applies nothing, so a snapshot the tenant deleted since stays deleted.
+        let forked = verified_dedup_status
+            .as_ref()
+            .and_then(|q| q.create_request)
+            .is_some_and(|r| r.flags.claims_manifest());
+        if !forked {
+            return request_id_conflict(wants_json);
         }
     }
 
@@ -2317,8 +2311,8 @@ pub(crate) fn execute_snapshot(
     snapshot_job(job_id, mode, auth, state, true)
 }
 
-/// `record_owner` is false only for a fork, which records the owner itself once the child that
-/// uses the manifest is committed (see `create_sandbox`).
+/// `record_owner` is false only for a fork, whose child's create record claims the manifest
+/// (see `create_sandbox`).
 fn snapshot_job(
     job_id: JobId,
     mode: SnapshotMode,
@@ -3516,6 +3510,7 @@ impl ResumeTarget {
     pub(crate) fn apply(&self, req: JobCreateRequest) -> JobCreateRequest {
         let prev = self.prev;
         let flags = CreateFlags(prev.flags.raw() | RESUME_FLAG.raw())
+            .with_claims_manifest(false)
             .with_resume_require_stopped(self.stopped && self.incarnation > 0);
         JobCreateRequest {
             kind: prev.kind,

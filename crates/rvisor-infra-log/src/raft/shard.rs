@@ -1968,6 +1968,65 @@ mod tests {
     }
 
     #[test]
+    fn shard_sm_create_that_claims_its_manifest_owns_it_as_the_batch_is_applied() {
+        let manifest = [0xB1; 32];
+        let claim = JobCreateRequest {
+            blob_tag: BlobTag::new(
+                rvisor_protocol::HashAlgorithm::Sha256Leaf,
+                rvisor_protocol::BlobClass::Index,
+            ),
+            manifest_digest: manifest,
+            flags: make_req(7, 2).flags.with_claims_manifest(true),
+            ..make_req(7, 2)
+        };
+        let batch = ShardCommand::CreateBatch {
+            now_unix_ms: 1000,
+            requests: vec![make_req(7, 1), claim],
+        }
+        .encode()
+        .unwrap();
+        let apply = |sm: &mut ShardStateMachine, index| {
+            let reply = sm.apply(index, LeaderTerm(1), &batch);
+            let made = decode_create_batch_reply(index, LeaderTerm(1), &reply).unwrap();
+            (
+                made.created_count,
+                made.deduplicated_count,
+                made.error_count,
+            )
+        };
+
+        let mut sm = ShardStateMachine::new(7);
+        assert_eq!(apply(&mut sm, 1), (2, 0, 0));
+        assert!(sm.shard_log().manifest_owned(1, &manifest));
+        let other = sm.shard_log().job(JobId::new(7, 1)).unwrap();
+        assert_eq!(other.last_snapshot, None);
+
+        let mut follower = ShardStateMachine::new(7);
+        follower
+            .restore_snapshot(&sm.encode_snapshot().unwrap())
+            .unwrap();
+        assert!(follower.shard_log().manifest_owned(1, &manifest));
+
+        // The tenant deletes it; the batch again is two deduplicated creates and claims nothing.
+        let remove = ShardCommand::RemoveManifestOwner {
+            tenant_id: 1,
+            manifest,
+        }
+        .encode()
+        .unwrap();
+        sm.apply(2, LeaderTerm(1), &remove);
+        assert!(!sm.shard_log().manifest_owned(1, &manifest));
+        assert_eq!(apply(&mut sm, 3), (0, 2, 0));
+        assert!(!sm.shard_log().manifest_owned(1, &manifest));
+
+        // The owner set is v2 state: a v1 shard refuses the claiming create and makes the other.
+        let mut v1 = ShardStateMachine::with_versions(7, SHARD_SM_VERSION_V2, SHARD_SM_VERSION_V1);
+        assert_eq!(apply(&mut v1, 1), (1, 0, 1));
+        assert!(!v1.shard_log().manifest_owned(1, &manifest));
+        assert!(v1.shard_log().job(JobId::new(7, 2)).is_none());
+    }
+
+    #[test]
     fn shard_sm_version_gating_and_snapshot_header_compatibility() {
         // Start a v2-capable SM at effective version V1 (mixed-version cluster state).
         let mut sm = ShardStateMachine::with_versions(7, SHARD_SM_VERSION_V2, SHARD_SM_VERSION_V1);

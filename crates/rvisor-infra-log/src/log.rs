@@ -1026,6 +1026,7 @@ impl ShardLog {
                 }
                 match request.flags.mode() {
                     CreateMode::Create => {
+                        check_claims_manifest(self.state_machine_version, &request)?;
                         let seq = self.next_sequence;
                         let next_seq = seq
                             .checked_add(1)
@@ -1061,6 +1062,7 @@ impl ShardLog {
                                 result: None,
                             },
                         );
+                        self.claim_manifest(&request);
                         Ok(CreateOutcome {
                             job_id: assigned_job_id,
                             deduplicated: false,
@@ -1773,6 +1775,17 @@ impl ShardLog {
         Ok(())
     }
 
+    /// A create whose flags claim its manifest makes it the tenant's in the step that applies the
+    /// create. No job's `last_snapshot` changes: the manifest was taken from another job, which
+    /// would not resume from it.
+    #[inline]
+    fn claim_manifest(&mut self, request: &JobCreateRequest) {
+        if request.flags.claims_manifest() {
+            self.manifest_owners
+                .insert((request.tenant_id, request.manifest_digest));
+        }
+    }
+
     fn apply_create_committed(&mut self, log_index: u64, job_id: JobId, request: JobCreateRequest) {
         self.log_index = log_index;
         self.dedup.insert(
@@ -1806,6 +1819,7 @@ impl ShardLog {
                         result: None,
                     },
                 );
+                self.claim_manifest(&request);
             }
             CreateMode::Resume => {
                 let prev_next_sequence = self.next_sequence;
@@ -2295,6 +2309,23 @@ impl ShardLog {
     }
 }
 
+/// The owner set is v2 state, so a create that writes it needs a v2 shard, as
+/// `record_manifest_owner` does.
+#[inline]
+fn check_claims_manifest(
+    version: ShardStateMachineVersion,
+    request: &JobCreateRequest,
+) -> Result<(), LogError> {
+    if request.flags.claims_manifest() && version < SHARD_SM_VERSION_V2 {
+        return Err(LogError::UnsupportedCapability {
+            feature: "create_claims_manifest",
+            required: SHARD_SM_VERSION_V2,
+            effective: version,
+        });
+    }
+    Ok(())
+}
+
 fn validate_create_request(req: &JobCreateRequest) -> Result<(), LogError> {
     req.encode()?;
     Ok(())
@@ -2422,6 +2453,7 @@ where
 
     let assigned_job_id = match request.flags.mode() {
         CreateMode::Create => {
+            check_claims_manifest(state_machine_version, &request)?;
             next_sequence
                 .checked_add(1)
                 .ok_or(LogError::CounterOverflow("job_sequence"))?;

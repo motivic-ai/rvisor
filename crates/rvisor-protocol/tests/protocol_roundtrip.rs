@@ -2103,11 +2103,11 @@ fn create_flags_sensitive_bit_and_reserved_bits() {
         assert_eq!(decoded.flags.is_sensitive(), is_sensitive);
     }
 
-    // Reserved bits 4..=7 and 20..=31 must still be rejected on validate(), encode(), and decode().
+    // Reserved bits 5..=7 and 20..=31 must still be rejected on validate(), encode(), and decode().
     let valid_wire = compute_request(JobKind::Sandbox, JobTier::OnDemand, 0)
         .encode()
         .unwrap();
-    for bit in (4u32..=7).chain(20u32..=31) {
+    for bit in (5u32..=7).chain(20u32..=31) {
         let bad_flags = CreateFlags(sensitive.raw() | (1u32 << bit));
         assert_eq!(
             bad_flags.validate(),
@@ -2131,6 +2131,59 @@ fn create_flags_sensitive_bit_and_reserved_bits() {
             "decode must reject reserved bit {bit}"
         );
     }
+}
+
+#[test]
+fn create_flags_claims_manifest_is_bit_4_of_a_create_that_names_a_manifest() {
+    let base = CreateFlags::new(
+        CreateMode::Create,
+        JobTier::Spot,
+        PreemptionOutcome::Stop,
+        false,
+    );
+    assert!(!base.claims_manifest());
+    let claims = base.with_claims_manifest(true);
+    assert_eq!(claims.raw(), base.raw() | (1 << 4));
+    assert!(claims.claims_manifest());
+    assert_eq!(claims.validate(), Ok(()));
+    assert_eq!(
+        (claims.tier(), claims.preemption_outcome()),
+        (Ok(JobTier::Spot), Ok(PreemptionOutcome::Stop))
+    );
+    assert_eq!(claims.with_claims_manifest(false), base);
+
+    let mut req = compute_request(JobKind::Sandbox, JobTier::Spot, 0);
+    req.flags = claims;
+    let wire = req.encode().unwrap();
+    assert_eq!(wire[112] & 0x10, 0x10);
+    let decoded = JobCreateRequest::decode(&wire).unwrap();
+    assert_eq!(decoded, req);
+    assert!(decoded.flags.claims_manifest());
+
+    // A claim needs a manifest to claim.
+    let no_manifest =
+        WireError::InvalidField("create_flags.claims_manifest requires a non-zero manifest_digest");
+    req.manifest_digest = [0; 32];
+    assert_eq!(req.encode(), Err(no_manifest.clone()));
+    let mut bare_wire = wire;
+    bare_wire[32..64].fill(0);
+    assert_eq!(JobCreateRequest::decode(&bare_wire), Err(no_manifest));
+
+    // A resume claims nothing: the job it names keeps the record it was created with.
+    let on_resume =
+        WireError::InvalidField("create_flags.claims_manifest requires CreateMode::Create");
+    let resume = CreateFlags::new(
+        CreateMode::Resume,
+        JobTier::Spot,
+        PreemptionOutcome::Stop,
+        false,
+    )
+    .with_claims_manifest(true);
+    assert_eq!(resume.validate(), Err(on_resume.clone()));
+    let mut resume_wire = wire;
+    resume_wire[112..116].copy_from_slice(&resume.raw().to_le_bytes());
+    resume_wire[136..146].copy_from_slice(&JobId::new(0, 7).to_le_bytes());
+    assert_eq!(JobCreateRequest::decode(&resume_wire), Err(on_resume));
 }
 
 #[test]
