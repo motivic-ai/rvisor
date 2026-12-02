@@ -1232,12 +1232,7 @@ impl FsBacking for VolumeFsBacking {
             let preserved_inode = guard
                 .entry_meta
                 .get(&attr.inode)
-                .filter(|prev| {
-                    prev.vol_ino == attr.inode
-                        && prev.parent_vol_ino == parent_vol_ino
-                        && prev.name == name_str
-                        && prev.attr == attr
-                })
+                .filter(|prev| prev.vol_ino == attr.inode)
                 .and_then(|prev| prev.inode);
             guard.entry_meta.insert(
                 attr.inode,
@@ -1768,7 +1763,18 @@ impl FsBacking for VolumeFsBacking {
                     let new_name_str = core::str::from_utf8(new_name)
                         .unwrap_or_default()
                         .to_owned();
-                    let prev_inode = guard.entry_meta.get(&moved_ino).and_then(|e| e.inode);
+                    let prev_inode = guard
+                        .entry_meta
+                        .get(&moved_ino)
+                        .and_then(|e| e.inode)
+                        .or_else(|| {
+                            let live = guard.live_vol_inodes.get(&attr.inode)?;
+                            if live.len() == 1 {
+                                live.iter().next().copied()
+                            } else {
+                                None
+                            }
+                        });
                     guard.link_vfs_to_vol(moved_ino, attr.inode);
                     guard.entry_meta.insert(
                         moved_ino,
@@ -2273,6 +2279,36 @@ impl VolumeFs {
     ) -> Result<(), Errno> {
         vfs.umount_at(thread, fs_ctx, mount_path)
     }
+
+    /// Backing inode-table entry counts for integration-test leak checks:
+    /// `(entry_meta, vfs_to_vol, vol_to_vfs, live_vol_inodes, backend_to_vol, vol_to_backend)`.
+    ///
+    /// Note that `vfs_to_vol` and `vol_to_vfs` permanently hold `ROOT_INODE`.
+    #[doc(hidden)]
+    pub fn debug_table_counts(&self) -> (usize, usize, usize, usize, usize, usize) {
+        let guard = self.state.table.read().unwrap_or_else(|e| e.into_inner());
+        (
+            guard.entry_meta.len(),
+            guard.vfs_to_vol.len(),
+            guard.vol_to_vfs.len(),
+            guard.live_vol_inodes.len(),
+            guard.backend_to_vol.len(),
+            guard.vol_to_backend.len(),
+        )
+    }
+
+    /// Returns whether any backing table holds an entry for `ino`.
+    #[doc(hidden)]
+    pub fn debug_has_inode_bookkeeping(&self, ino: u64) -> bool {
+        let guard = self.state.table.read().unwrap_or_else(|e| e.into_inner());
+        guard.entry_meta.contains_key(&ino)
+            || guard.vfs_to_vol.contains_key(&ino)
+            || guard.vol_to_vfs.contains_key(&ino)
+            || guard.vol_to_vfs.values().any(|v| v.contains(&ino))
+            || guard.live_vol_inodes.contains_key(&ino)
+            || guard.vol_to_backend.contains_key(&ino)
+            || guard.backend_to_vol.values().any(|&v| v == ino)
+    }
 }
 
 fn combine_exit_errors(
@@ -2519,5 +2555,813 @@ mod tests {
         // take_last_error() returns the exact same combined error and clears both.
         assert_eq!(vol_fs.take_last_error(), Some(peek));
         assert!(vol_fs.last_error().is_none());
+    }
+
+    // -----------------------------------------------------------------------
+    // Backing-level unit tests for lookup / rename / revalidate / free
+    // -----------------------------------------------------------------------
+
+    #[derive(Clone)]
+    struct UnitServerInode {
+        attr: InodeAttr,
+        children: HashMap<String, InodeId>,
+    }
+
+    struct UnitMockServerState {
+        next_ino: InodeId,
+        next_epoch: u64,
+        clock_ms: u64,
+        publish_dir_batch_calls: usize,
+        inodes: HashMap<InodeId, UnitServerInode>,
+    }
+
+    struct UnitMockTransport {
+        state: Mutex<UnitMockServerState>,
+    }
+
+    impl UnitMockTransport {
+        fn new() -> Arc<Self> {
+            let mut inodes = HashMap::new();
+            inodes.insert(
+                ROOT_INODE,
+                UnitServerInode {
+                    attr: InodeAttr {
+                        inode: ROOT_INODE,
+                        parent: ROOT_INODE,
+                        kind: VolFileKind::Directory,
+                        mode: 0o755,
+                        uid: 0,
+                        gid: 0,
+                        size: 0,
+                        mtime_unix_ms: 1,
+                        atime_unix_ms: 1,
+                        nlink: 2,
+                    },
+                    children: HashMap::new(),
+                },
+            );
+            Arc::new(Self {
+                state: Mutex::new(UnitMockServerState {
+                    next_ino: 10,
+                    next_epoch: 1,
+                    clock_ms: 100,
+                    publish_dir_batch_calls: 0,
+                    inodes,
+                }),
+            })
+        }
+
+        fn publish_dir_batch_calls(&self) -> usize {
+            self.state.lock().unwrap().publish_dir_batch_calls
+        }
+
+        fn mutate_attr(&self, ino: InodeId, f: impl FnOnce(&mut InodeAttr)) {
+            let mut st = self.state.lock().unwrap();
+            let node = st.inodes.get_mut(&ino).expect("inode exists on server");
+            f(&mut node.attr);
+        }
+    }
+
+    impl VolumeTransport for UnitMockTransport {
+        fn send_request(
+            &self,
+            envelope: VolumeRequestEnvelope,
+        ) -> Result<VolumeResponse, VolumeClientError> {
+            let mut st = self.state.lock().unwrap();
+            match envelope.request {
+                VolumeRequest::OpenSession { .. } => Ok(VolumeResponse::SessionOpened {
+                    session_id: 1,
+                    leader_term: LeaderTerm(1),
+                    revoked_leases: Vec::new(),
+                }),
+                VolumeRequest::Create {
+                    parent,
+                    name,
+                    mode,
+                    uid,
+                    gid,
+                    ..
+                } => {
+                    st.clock_ms += 1;
+                    let now = st.clock_ms;
+                    let ino = st.next_ino;
+                    st.next_ino += 1;
+                    let attr = InodeAttr {
+                        inode: ino,
+                        parent,
+                        kind: VolFileKind::Regular,
+                        mode,
+                        uid,
+                        gid,
+                        size: 0,
+                        mtime_unix_ms: now,
+                        atime_unix_ms: now,
+                        nlink: 1,
+                    };
+                    st.inodes.insert(
+                        ino,
+                        UnitServerInode {
+                            attr: attr.clone(),
+                            children: HashMap::new(),
+                        },
+                    );
+                    st.inodes
+                        .get_mut(&parent)
+                        .unwrap()
+                        .children
+                        .insert(name, ino);
+                    Ok(VolumeResponse::Attr { attr })
+                }
+                VolumeRequest::Lookup { parent, name } => {
+                    let child_ino = *st
+                        .inodes
+                        .get(&parent)
+                        .and_then(|d| d.children.get(&name))
+                        .ok_or_else(|| VolumeClientError::NotFound(name.clone()))?;
+                    let attr = st
+                        .inodes
+                        .get(&child_ino)
+                        .ok_or(VolumeClientError::NotFound(name))?
+                        .attr
+                        .clone();
+                    Ok(VolumeResponse::Attr { attr })
+                }
+                VolumeRequest::Rename {
+                    old_parent,
+                    old_name,
+                    new_parent,
+                    new_name,
+                } => {
+                    let src_ino = st
+                        .inodes
+                        .get_mut(&old_parent)
+                        .and_then(|d| d.children.remove(&old_name))
+                        .ok_or(VolumeClientError::NotFound(old_name))?;
+                    st.inodes
+                        .get_mut(&new_parent)
+                        .unwrap()
+                        .children
+                        .insert(new_name, src_ino);
+                    let src = st.inodes.get_mut(&src_ino).unwrap();
+                    src.attr.parent = new_parent;
+                    Ok(VolumeResponse::Attr {
+                        attr: src.attr.clone(),
+                    })
+                }
+                VolumeRequest::AcquireDirLease {
+                    reserved_ino_count, ..
+                } => {
+                    let count = reserved_ino_count.max(1);
+                    let epoch = st.next_epoch;
+                    st.next_epoch += 1;
+                    let ino_start = 100u64.max(st.next_ino);
+                    st.next_ino = ino_start + u64::from(count);
+                    Ok(VolumeResponse::DirLeaseGranted {
+                        epoch,
+                        ino_start,
+                        ino_count: count,
+                    })
+                }
+                VolumeRequest::PublishDirBatch { ops, .. } => {
+                    st.publish_dir_batch_calls += 1;
+                    let mut applied = 0u32;
+                    for op in ops {
+                        if let crate::proto::DirBatchOp::CreateFile {
+                            parent,
+                            inode,
+                            name,
+                            mode,
+                            uid,
+                            gid,
+                            size,
+                            mtime_unix_ms,
+                            ..
+                        } = op
+                        {
+                            let attr = InodeAttr {
+                                inode,
+                                parent,
+                                kind: VolFileKind::Regular,
+                                mode,
+                                uid,
+                                gid,
+                                size,
+                                mtime_unix_ms,
+                                atime_unix_ms: mtime_unix_ms,
+                                nlink: 1,
+                            };
+                            st.inodes.insert(
+                                inode,
+                                UnitServerInode {
+                                    attr,
+                                    children: HashMap::new(),
+                                },
+                            );
+                            st.inodes
+                                .get_mut(&parent)
+                                .unwrap()
+                                .children
+                                .insert(name, inode);
+                            applied += 1;
+                        }
+                    }
+                    Ok(VolumeResponse::PublishDirBatch { applied })
+                }
+                other => Err(VolumeClientError::Unsupported(format!(
+                    "unexpected request in unit test: {other:?}"
+                ))),
+            }
+        }
+
+        fn drain_recalls(&self) -> Result<Vec<RecallNotice>, VolumeClientError> {
+            Ok(Vec::new())
+        }
+    }
+
+    struct UnitBlobs {
+        next_id: AtomicU64,
+    }
+
+    impl UnitBlobs {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                next_id: AtomicU64::new(1),
+            })
+        }
+    }
+
+    impl BlobUploader for UnitBlobs {
+        fn upload_extent_data(
+            &self,
+            bytes: &[u8],
+        ) -> Result<(BlobId, u32, u32), VolumeClientError> {
+            use rvisor_protocol::{BlobClass, BlobTag, HashAlgorithm};
+            let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+            let mut digest = [0u8; 32];
+            digest[0..8].copy_from_slice(&id.to_le_bytes());
+            Ok((
+                BlobId::new(
+                    BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Data),
+                    digest,
+                ),
+                0,
+                bytes.len() as u32,
+            ))
+        }
+
+        fn sync_durable(&self) -> Result<(), VolumeClientError> {
+            Ok(())
+        }
+    }
+
+    impl BlobReader for UnitBlobs {
+        fn read_extent(
+            &self,
+            _blob: &BlobId,
+            _offset: u32,
+            _len: u32,
+        ) -> Result<Vec<u8>, VolumeClientError> {
+            Ok(Vec::new())
+        }
+    }
+
+    type UnitMount = SharedVolumeMount<Arc<UnitMockTransport>, Arc<UnitBlobs>, Arc<UnitBlobs>>;
+
+    struct UnitBackingFixture {
+        transport: Arc<UnitMockTransport>,
+        mount: Arc<UnitMount>,
+        state: Arc<VolumeFsState>,
+        backing: VolumeFsBacking,
+        quiescence: Arc<QuiescenceDomain>,
+    }
+
+    fn make_unit_backing() -> UnitBackingFixture {
+        ensure_unit_host();
+        let transport = UnitMockTransport::new();
+        let blobs = UnitBlobs::new();
+        let mount = Arc::new(
+            SharedVolumeMount::mount(
+                MountConfig::new(500, JobId::new(1, 500), PlacementEpoch(1)),
+                Arc::clone(&transport),
+                Arc::clone(&blobs),
+                blobs,
+            )
+            .unwrap(),
+        );
+        let registry = VolumeFsRegistry::new();
+        let state = Arc::new(VolumeFsState::new(
+            1,
+            VolumeFsConfig::compact(),
+            Arc::clone(&mount) as Arc<dyn VolumeMountOps>,
+        ));
+        registry.register_mount(Arc::clone(&state));
+        let backing = VolumeFsBacking {
+            state: Arc::clone(&state),
+            registry,
+        };
+        let quiescence = QuiescenceDomain::new();
+        UnitBackingFixture {
+            transport,
+            mount,
+            state,
+            backing,
+            quiescence,
+        }
+    }
+
+    fn create_live_regular(
+        backing: &VolumeFsBacking,
+        thread: &RegisteredThread,
+        name: &[u8],
+        handle: Handle<Inode>,
+    ) -> BackingEntry {
+        let (spec, _) = backing
+            .prepare_regular_file(thread, 0o644)
+            .unwrap()
+            .unwrap();
+        let entry = backing
+            .create_entry_in_backing(thread, ROOT_INODE, name, &spec)
+            .unwrap()
+            .unwrap();
+        backing.on_entry_created(
+            ROOT_INODE,
+            name,
+            entry.ino,
+            handle,
+            entry.mode,
+            entry.backend_id,
+        );
+        entry
+    }
+
+    fn assert_no_bookkeeping_for(
+        state: &VolumeFsState,
+        vfs_ino: u64,
+        vol_ino: InodeId,
+        backend_id: u64,
+    ) {
+        let guard = state.table.read().unwrap();
+        assert!(
+            !guard.entry_meta.contains_key(&vfs_ino),
+            "entry_meta leaked vfs_ino={vfs_ino}: {:?}",
+            guard.entry_meta.get(&vfs_ino)
+        );
+        assert!(
+            !guard.entry_meta.contains_key(&vol_ino),
+            "entry_meta leaked vol_ino={vol_ino}: {:?}",
+            guard.entry_meta.get(&vol_ino)
+        );
+        assert!(
+            !guard.vfs_to_vol.contains_key(&vfs_ino),
+            "vfs_to_vol leaked vfs_ino={vfs_ino}"
+        );
+        assert!(
+            !guard.vfs_to_vol.contains_key(&vol_ino),
+            "vfs_to_vol leaked vol_ino={vol_ino}"
+        );
+        assert!(
+            !guard.vol_to_vfs.contains_key(&vol_ino),
+            "vol_to_vfs leaked vol_ino={vol_ino}: {:?}",
+            guard.vol_to_vfs.get(&vol_ino)
+        );
+        assert!(
+            !guard.live_vol_inodes.contains_key(&vol_ino),
+            "live_vol_inodes leaked vol_ino={vol_ino}: {:?}",
+            guard.live_vol_inodes.get(&vol_ino)
+        );
+        if backend_id != 0 {
+            assert!(
+                !guard.backend_to_vol.contains_key(&backend_id),
+                "backend_to_vol leaked backend_id={backend_id}"
+            );
+        }
+        assert!(
+            !guard.vol_to_backend.contains_key(&vol_ino),
+            "vol_to_backend leaked vol_ino={vol_ino}"
+        );
+    }
+
+    #[test]
+    fn discarded_lookup_during_rename_keeps_live_owner_and_frees_cleanly() {
+        let UnitBackingFixture {
+            state,
+            backing,
+            quiescence,
+            ..
+        } = make_unit_backing();
+        let thread = quiescence.register();
+        let h1 = Handle::<Inode>::from_raw_parts(1, 1);
+
+        let entry = create_live_regular(&backing, &thread, b"old.txt", h1);
+        backing
+            .rename_entry_in_backing(&thread, ROOT_INODE, b"old.txt", ROOT_INODE, b"new.txt", 0)
+            .unwrap();
+
+        // Discarded cold lookup for `new.txt` while `entry_meta` still records `old.txt`:
+        // no `on_inode_materialized` follows.
+        let (looked_up, _) = backing
+            .lookup_with_thread(&thread, ROOT_INODE, b"new.txt")
+            .unwrap()
+            .expect("moved entry visible under new name");
+        assert_eq!(looked_up.ino, entry.ino);
+
+        backing.on_entry_renamed(
+            ROOT_INODE, b"old.txt", ROOT_INODE, b"new.txt", entry.ino, None, false,
+        );
+        {
+            let guard = state.table.read().unwrap();
+            let meta = guard.entry_meta.get(&entry.ino).expect("entry_meta live");
+            assert_eq!(meta.inode, Some(h1));
+            assert_eq!(meta.name, "new.txt");
+        }
+
+        backing.on_inode_free_with_thread(
+            &thread,
+            entry.ino,
+            h1,
+            VOLUME_FILE_KIND,
+            entry.backend_id,
+            1,
+        );
+        assert_no_bookkeeping_for(&state, entry.ino, entry.ino, entry.backend_id);
+    }
+
+    #[test]
+    fn discarded_lookup_on_dir_lease_file_before_and_after_batch_flush() {
+        let UnitBackingFixture {
+            transport,
+            mount,
+            state,
+            backing,
+            quiescence,
+        } = make_unit_backing();
+        let thread = quiescence.register();
+
+        mount.acquire_dir_lease(ROOT_INODE).unwrap();
+
+        // Subcase A: before batch flush (still unpublished, zero PublishDirBatch RPCs).
+        // Writing updates the file's effective_attr in the dir-lease local overlay, so a
+        // discarded lookup of the same name sees changed attributes with zero RPCs.
+        let h1 = Handle::<Inode>::from_raw_parts(1, 1);
+        let entry_a = create_live_regular(&backing, &thread, b"local_a.txt", h1);
+        assert!(
+            entry_a.ino < LOCAL_INO_BASE,
+            "create_entry_in_backing uses the dir-lease reserved volume inode number"
+        );
+        assert!(mount.is_unpublished_dir_file(entry_a.ino));
+        assert_eq!(transport.publish_dir_batch_calls(), 0);
+
+        let oh = mount
+            .open(
+                entry_a.ino,
+                VolOpenFlags {
+                    read: true,
+                    write: true,
+                    truncate: false,
+                    append: false,
+                    requested_lease: None,
+                },
+            )
+            .unwrap();
+        mount.write(oh, 0, b"unpublished-bytes").unwrap();
+        mount.close(oh).unwrap();
+        assert_eq!(transport.publish_dir_batch_calls(), 0);
+
+        let (looked_a, _) = backing
+            .lookup_with_thread(&thread, ROOT_INODE, b"local_a.txt")
+            .unwrap()
+            .expect("unpublished dir-lease file found locally");
+        assert_eq!(looked_a.ino, entry_a.ino);
+        assert_eq!(looked_a.size, 17);
+        assert_eq!(transport.publish_dir_batch_calls(), 0);
+
+        backing.on_inode_free_with_thread(
+            &thread,
+            entry_a.ino,
+            h1,
+            VOLUME_FILE_KIND,
+            entry_a.backend_id,
+            1,
+        );
+        assert_no_bookkeeping_for(&state, entry_a.ino, entry_a.ino, entry_a.backend_id);
+
+        // Subcase B: created under dir lease, still unpublished when rename begins
+        // (`mount.rename` flushes the batch before issuing Rename), then discarded lookup.
+        let h2 = Handle::<Inode>::from_raw_parts(2, 1);
+        let entry_b = create_live_regular(&backing, &thread, b"local_b.txt", h2);
+        assert!(mount.is_unpublished_dir_file(entry_b.ino));
+
+        backing
+            .rename_entry_in_backing(
+                &thread,
+                ROOT_INODE,
+                b"local_b.txt",
+                ROOT_INODE,
+                b"local_b_new.txt",
+                0,
+            )
+            .unwrap();
+        let (looked_b, _) = backing
+            .lookup_with_thread(&thread, ROOT_INODE, b"local_b_new.txt")
+            .unwrap()
+            .expect("renamed dir-lease file found");
+        assert_eq!(looked_b.ino, entry_b.ino);
+
+        backing.on_entry_renamed(
+            ROOT_INODE,
+            b"local_b.txt",
+            ROOT_INODE,
+            b"local_b_new.txt",
+            entry_b.ino,
+            None,
+            false,
+        );
+        backing.on_inode_free_with_thread(
+            &thread,
+            entry_b.ino,
+            h2,
+            VOLUME_FILE_KIND,
+            entry_b.backend_id,
+            1,
+        );
+        assert_no_bookkeeping_for(&state, entry_b.ino, entry_b.ino, entry_b.backend_id);
+
+        // Subcase C: created under dir lease, explicitly flushed first, then rename +
+        // discarded lookup.
+        let h3 = Handle::<Inode>::from_raw_parts(3, 1);
+        let entry_c = create_live_regular(&backing, &thread, b"local_c.txt", h3);
+        assert!(mount.is_unpublished_dir_file(entry_c.ino));
+        mount.flush_dir_batch(ROOT_INODE).unwrap();
+        assert!(!mount.is_unpublished_dir_file(entry_c.ino));
+
+        backing
+            .rename_entry_in_backing(
+                &thread,
+                ROOT_INODE,
+                b"local_c.txt",
+                ROOT_INODE,
+                b"local_c_new.txt",
+                0,
+            )
+            .unwrap();
+        let (looked_c, _) = backing
+            .lookup_with_thread(&thread, ROOT_INODE, b"local_c_new.txt")
+            .unwrap()
+            .expect("flushed dir-lease file found under new name");
+        assert_eq!(looked_c.ino, entry_c.ino);
+
+        backing.on_entry_renamed(
+            ROOT_INODE,
+            b"local_c.txt",
+            ROOT_INODE,
+            b"local_c_new.txt",
+            entry_c.ino,
+            None,
+            false,
+        );
+        backing.on_inode_free_with_thread(
+            &thread,
+            entry_c.ino,
+            h3,
+            VOLUME_FILE_KIND,
+            entry_c.backend_id,
+            1,
+        );
+        assert_no_bookkeeping_for(&state, entry_c.ino, entry_c.ino, entry_c.backend_id);
+    }
+
+    #[test]
+    fn on_entry_renamed_recovers_live_owner_when_record_cleared_by_evicted_race_inode() {
+        let UnitBackingFixture {
+            state,
+            backing,
+            quiescence,
+            ..
+        } = make_unit_backing();
+        let thread = quiescence.register();
+        let h1 = Handle::<Inode>::from_raw_parts(1, 1);
+        let h2 = Handle::<Inode>::from_raw_parts(2, 1);
+
+        let entry = create_live_regular(&backing, &thread, b"old.txt", h1);
+        backing
+            .rename_entry_in_backing(&thread, ROOT_INODE, b"old.txt", ROOT_INODE, b"new.txt", 0)
+            .unwrap();
+
+        // A racing lookup materializes a second inode `h2` for the moved volume inode and
+        // is evicted before `on_entry_renamed` runs, removing `entry_meta[ino]` while `h1`
+        // remains the sole registered handle in `live_vol_inodes`.
+        let (looked, _) = backing
+            .lookup_with_thread(&thread, ROOT_INODE, b"new.txt")
+            .unwrap()
+            .unwrap();
+        assert_eq!(looked.ino, entry.ino);
+        backing.on_inode_materialized(entry.ino, h2);
+        backing.on_inode_free_with_thread(
+            &thread,
+            entry.ino,
+            h2,
+            VOLUME_FILE_KIND,
+            entry.backend_id,
+            1,
+        );
+        assert!(
+            !state
+                .table
+                .read()
+                .unwrap()
+                .entry_meta
+                .contains_key(&entry.ino)
+        );
+
+        backing.on_entry_renamed(
+            ROOT_INODE, b"old.txt", ROOT_INODE, b"new.txt", entry.ino, None, false,
+        );
+        assert_eq!(
+            state
+                .table
+                .read()
+                .unwrap()
+                .entry_meta
+                .get(&entry.ino)
+                .and_then(|m| m.inode),
+            Some(h1)
+        );
+
+        backing.on_inode_free_with_thread(
+            &thread,
+            entry.ino,
+            h1,
+            VOLUME_FILE_KIND,
+            entry.backend_id,
+            1,
+        );
+        assert_no_bookkeeping_for(&state, entry.ino, entry.ino, entry.backend_id);
+    }
+
+    #[test]
+    fn lookup_after_revalidate_purge_hands_owner_to_new_inode_and_old_free_preserves_it() {
+        let UnitBackingFixture {
+            transport,
+            state,
+            backing,
+            quiescence,
+            ..
+        } = make_unit_backing();
+        let thread = quiescence.register();
+        let h_old = Handle::<Inode>::from_raw_parts(1, 1);
+        let h_new = Handle::<Inode>::from_raw_parts(2, 1);
+
+        let entry = create_live_regular(&backing, &thread, b"reval.txt", h_old);
+
+        // Simulate another mount modifying the same volume inode in place.
+        transport.mutate_attr(entry.ino, |a| {
+            a.size = 64;
+            a.mtime_unix_ms += 10;
+        });
+        assert!(!backing.revalidate(&thread, entry.ino));
+
+        // Kernel purges the dentry while `h_old` is still held open, then re-looks up
+        // and materializes `h_new`.
+        let (looked, _) = backing
+            .lookup_with_thread(&thread, ROOT_INODE, b"reval.txt")
+            .unwrap()
+            .unwrap();
+        assert_eq!(looked.ino, entry.ino);
+        assert_eq!(looked.size, 64);
+        backing.on_inode_materialized(entry.ino, h_new);
+        assert_eq!(
+            state
+                .table
+                .read()
+                .unwrap()
+                .entry_meta
+                .get(&entry.ino)
+                .and_then(|m| m.inode),
+            Some(h_new)
+        );
+
+        // Freeing the purged `h_old` must not disturb `h_new`'s record or backend maps.
+        backing.on_inode_free_with_thread(
+            &thread,
+            entry.ino,
+            h_old,
+            VOLUME_FILE_KIND,
+            entry.backend_id,
+            1,
+        );
+        {
+            let guard = state.table.read().unwrap();
+            let meta = guard
+                .entry_meta
+                .get(&entry.ino)
+                .expect("new owner record preserved");
+            assert_eq!(meta.inode, Some(h_new));
+            assert_eq!(meta.attr.size, 64);
+            assert_eq!(guard.vfs_to_vol.get(&entry.ino), Some(&entry.ino));
+            assert_eq!(
+                guard.backend_to_vol.get(&entry.backend_id),
+                Some(&entry.ino)
+            );
+            assert_eq!(
+                guard.vol_to_backend.get(&entry.ino),
+                Some(&entry.backend_id)
+            );
+        }
+        assert!(backing.revalidate(&thread, entry.ino));
+
+        // Freeing `h_new` cleans everything up.
+        backing.on_inode_free_with_thread(
+            &thread,
+            entry.ino,
+            h_new,
+            VOLUME_FILE_KIND,
+            entry.backend_id,
+            1,
+        );
+        assert_no_bookkeeping_for(&state, entry.ino, entry.ino, entry.backend_id);
+    }
+
+    #[test]
+    fn lookup_of_unchanged_entry_keeps_owner() {
+        let UnitBackingFixture {
+            state,
+            backing,
+            quiescence,
+            ..
+        } = make_unit_backing();
+        let thread = quiescence.register();
+        let h1 = Handle::<Inode>::from_raw_parts(1, 1);
+
+        let entry = create_live_regular(&backing, &thread, b"same.txt", h1);
+        let (looked, _) = backing
+            .lookup_with_thread(&thread, ROOT_INODE, b"same.txt")
+            .unwrap()
+            .unwrap();
+        assert_eq!(looked.ino, entry.ino);
+        assert_eq!(
+            state
+                .table
+                .read()
+                .unwrap()
+                .entry_meta
+                .get(&entry.ino)
+                .and_then(|m| m.inode),
+            Some(h1)
+        );
+
+        backing.on_inode_free_with_thread(
+            &thread,
+            entry.ino,
+            h1,
+            VOLUME_FILE_KIND,
+            entry.backend_id,
+            1,
+        );
+        assert_no_bookkeeping_for(&state, entry.ino, entry.ino, entry.backend_id);
+    }
+
+    #[test]
+    fn lookup_after_remote_attr_change_refreshes_attrs_and_keeps_owner() {
+        let UnitBackingFixture {
+            transport,
+            state,
+            backing,
+            quiescence,
+            ..
+        } = make_unit_backing();
+        let thread = quiescence.register();
+        let h1 = Handle::<Inode>::from_raw_parts(1, 1);
+
+        let entry = create_live_regular(&backing, &thread, b"remote.txt", h1);
+        transport.mutate_attr(entry.ino, |a| {
+            a.size = 42;
+            a.mode = 0o600;
+            a.mtime_unix_ms += 25;
+        });
+
+        // Discarded lookup (no `on_inode_materialized`) after another mount changed attrs.
+        let (looked, _) = backing
+            .lookup_with_thread(&thread, ROOT_INODE, b"remote.txt")
+            .unwrap()
+            .unwrap();
+        assert_eq!(looked.ino, entry.ino);
+        assert_eq!(looked.size, 42);
+        {
+            let guard = state.table.read().unwrap();
+            let meta = guard.entry_meta.get(&entry.ino).expect("entry_meta live");
+            assert_eq!(meta.inode, Some(h1));
+            assert_eq!(meta.attr.size, 42);
+            assert_eq!(meta.attr.mode, 0o600);
+        }
+
+        backing.on_inode_free_with_thread(
+            &thread,
+            entry.ino,
+            h1,
+            VOLUME_FILE_KIND,
+            entry.backend_id,
+            1,
+        );
+        assert_no_bookkeeping_for(&state, entry.ino, entry.ino, entry.backend_id);
     }
 }

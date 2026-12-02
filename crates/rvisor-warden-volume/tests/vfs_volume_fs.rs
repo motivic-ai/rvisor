@@ -5911,3 +5911,391 @@ fn no_such_volume_maps_to_typed_error_and_enoent_in_volume_fs() {
         .expect_err("NoSuchVolume during lookup must fail stat");
     assert_eq!(err, Errno::ENOENT);
 }
+
+#[test]
+fn cold_lookup_new_name_racing_rename_cleans_up_after_unlink() {
+    let server = SharedMockVolumeServer::new(1863);
+    let blobs = MockBlobStore::new();
+    let sb = SandboxVfs::new();
+    let transport = CheckedTransport::new(Arc::clone(&server));
+    sb.vfs.mkdir(&sb.thread, sb.ctx, b"/vol", 0o755).unwrap();
+    let mount = Arc::new(
+        SharedVolumeMount::mount(
+            MountConfig::new(1863, JobId::new(18, 63), PlacementEpoch(1)),
+            SharedCheckedTransport(Arc::clone(&transport)),
+            Arc::clone(&blobs),
+            Arc::clone(&blobs),
+        )
+        .unwrap(),
+    );
+    let session_id = mount.session_info().session_id;
+    let handle = VolumeFs::mount_shared_at(
+        &sb.vfs,
+        &sb.thread,
+        sb.ctx,
+        b"/vol",
+        Arc::clone(&mount),
+        MountFlags::EMPTY,
+        VolumeFsConfig::default(),
+        VolumeFsRegistry::new(),
+    )
+    .unwrap();
+
+    // Helper: create a file, write payload, close, and return its VFS inode number.
+    let create_file = |path: &[u8], payload: &[u8]| -> u64 {
+        let fd = sb
+            .vfs
+            .open(
+                &sb.thread,
+                sb.ctx,
+                &sb.fds,
+                path,
+                OpenFlags::CREAT | OpenFlags::RDWR,
+                0o644,
+            )
+            .unwrap();
+        assert_eq!(
+            sb.vfs.write(&sb.thread, &sb.fds, fd, payload).unwrap(),
+            payload.len()
+        );
+        let st = sb.vfs.fstat(&sb.thread, &sb.fds, fd).unwrap();
+        sb.vfs.close(&sb.thread, &sb.fds, fd).unwrap();
+        st.ino
+    };
+
+    // Interleaving 1: pause B's cold Lookup("new_a.txt") before the service answers, run
+    // A's rename("old_a.txt" -> "new_a.txt") to completion, then release B's Lookup.
+    // On `main`, A's rename has already inserted "new_a.txt" in the local dentry cache, so
+    // `lookup_child_pinned` finds the moved dentry under `parent_guard` and discards B's
+    // lookup without calling `on_inode_materialized`.
+    {
+        let payload = b"rename-race-payload-interleaving-1";
+        let ino = create_file(b"/vol/old_a.txt", payload);
+
+        let b_in_lookup = BoundedLatch::new();
+        let release_b = BoundedLatch::new();
+        let paused_once = Arc::new(AtomicBool::new(false));
+
+        let b_in_lookup_h = Arc::clone(&b_in_lookup);
+        let release_b_h = Arc::clone(&release_b);
+        let paused_once_h = Arc::clone(&paused_once);
+        transport.set_hook(Some(Arc::new(move |req| {
+            if let VolumeRequest::Lookup { name, .. } = req
+                && name == "new_a.txt"
+                && !paused_once_h.swap(true, Ordering::AcqRel)
+            {
+                b_in_lookup_h.signal();
+                release_b_h.wait("main thread to release B's Lookup(new_a.txt)");
+            }
+            None
+        })));
+
+        let release_on_panic = ReleaseOnDrop::new({
+            let release_b = Arc::clone(&release_b);
+            move || release_b.signal()
+        });
+
+        let domain_b = Arc::clone(&sb.domain);
+        let vfs_b = Arc::clone(&sb.vfs);
+        let ctx_b = sb.ctx;
+        let t_b = std::thread::spawn(move || {
+            let thread = domain_b.register();
+            vfs_b.stat(&thread, ctx_b, b"/vol/new_a.txt")
+        });
+
+        b_in_lookup.wait("thread B to enter Lookup(new_a.txt)");
+        sb.vfs
+            .rename(&sb.thread, sb.ctx, b"/vol/old_a.txt", b"/vol/new_a.txt", 0)
+            .unwrap();
+        release_b.signal();
+        let b_res = t_b.join().expect("thread B must not panic");
+        drop(release_on_panic);
+        transport.set_hook(None);
+
+        match b_res {
+            Ok(st) => assert_eq!(st.ino, ino),
+            Err(Errno::ENOENT) => {}
+            Err(other) => panic!("unexpected error from thread B stat: {other:?}"),
+        }
+
+        assert_eq!(
+            sb.vfs.stat(&sb.thread, sb.ctx, b"/vol/old_a.txt"),
+            Err(Errno::ENOENT)
+        );
+        let st_new = sb
+            .vfs
+            .stat(&sb.thread, sb.ctx, b"/vol/new_a.txt")
+            .expect("moved file reachable under new name");
+        assert_eq!(st_new.ino, ino);
+
+        let rfd = sb
+            .vfs
+            .open(
+                &sb.thread,
+                sb.ctx,
+                &sb.fds,
+                b"/vol/new_a.txt",
+                OpenFlags::RDONLY,
+                0,
+            )
+            .unwrap();
+        assert_eq!(sb.read_all(rfd), payload);
+        sb.vfs.close(&sb.thread, &sb.fds, rfd).unwrap();
+
+        sb.vfs
+            .unlink(&sb.thread, sb.ctx, b"/vol/new_a.txt")
+            .unwrap();
+        assert!(
+            !handle.volume_fs().debug_has_inode_bookkeeping(ino),
+            "backing tables leaked inode {ino}: {:?}",
+            handle.volume_fs().debug_table_counts()
+        );
+        assert_eq!(handle.volume_fs().debug_table_counts(), (0, 1, 1, 0, 0, 0));
+    }
+
+    // Interleaving 2: pause B's cold Lookup("new_b.txt") before the service answers; let A's
+    // Rename RPC commit on the service and pause before returning from `rename_entry_in_backing`
+    // (so `entry_meta` still says "old_b.txt"); release B's Lookup and let B finish before A
+    // runs `rename_inner` + `on_entry_renamed`. Works both on `main` (where B materializes a
+    // second dentry replaced by A's rename) and once #1845 merges (where B's lookup is discarded
+    // with ENOENT while A holds the pending name mark).
+    {
+        let payload = b"rename-race-payload-interleaving-2";
+        let ino = create_file(b"/vol/old_b.txt", payload);
+
+        let b_in_lookup = BoundedLatch::new();
+        let release_b = BoundedLatch::new();
+        let b_finished = BoundedLatch::new();
+        let lookup_paused = Arc::new(AtomicBool::new(false));
+        let rename_paused = Arc::new(AtomicBool::new(false));
+
+        let server_h = Arc::clone(&server);
+        let b_in_lookup_h = Arc::clone(&b_in_lookup);
+        let release_b_h = Arc::clone(&release_b);
+        let b_finished_h = Arc::clone(&b_finished);
+        let lookup_paused_h = Arc::clone(&lookup_paused);
+        let rename_paused_h = Arc::clone(&rename_paused);
+        transport.set_hook(Some(Arc::new(move |req| match req {
+            VolumeRequest::Lookup { name, .. }
+                if name == "new_b.txt" && !lookup_paused_h.swap(true, Ordering::AcqRel) =>
+            {
+                b_in_lookup_h.signal();
+                release_b_h.wait("thread A to finish service Rename before B Lookup");
+                None
+            }
+            VolumeRequest::Rename {
+                old_parent,
+                old_name,
+                new_parent,
+                new_name,
+            } if old_name == "old_b.txt"
+                && new_name == "new_b.txt"
+                && !rename_paused_h.swap(true, Ordering::AcqRel) =>
+            {
+                let res = server_h.handle(VolumeRequestEnvelope {
+                    session_id,
+                    seq: 9999,
+                    request: VolumeRequest::Rename {
+                        old_parent: *old_parent,
+                        old_name: old_name.clone(),
+                        new_parent: *new_parent,
+                        new_name: new_name.clone(),
+                    },
+                });
+                release_b_h.signal();
+                b_finished_h.wait("thread B to finish lookup before A commits rename locally");
+                Some(res)
+            }
+            _ => None,
+        })));
+
+        let unstick_on_panic = ReleaseOnDrop::new({
+            let release_b = Arc::clone(&release_b);
+            let b_finished = Arc::clone(&b_finished);
+            move || {
+                release_b.signal();
+                b_finished.signal();
+            }
+        });
+
+        let domain_b = Arc::clone(&sb.domain);
+        let vfs_b = Arc::clone(&sb.vfs);
+        let ctx_b = sb.ctx;
+        let b_finished_t = Arc::clone(&b_finished);
+        let t_b = std::thread::spawn(move || {
+            let _done = ReleaseOnDrop::new(move || b_finished_t.signal());
+            let thread = domain_b.register();
+            vfs_b.stat(&thread, ctx_b, b"/vol/new_b.txt")
+        });
+
+        b_in_lookup.wait("thread B to enter Lookup(new_b.txt)");
+        sb.vfs
+            .rename(&sb.thread, sb.ctx, b"/vol/old_b.txt", b"/vol/new_b.txt", 0)
+            .unwrap();
+        let b_res = t_b.join().expect("thread B must not panic");
+        drop(unstick_on_panic);
+        transport.set_hook(None);
+
+        match b_res {
+            Ok(st) => assert_eq!(st.ino, ino),
+            Err(Errno::ENOENT) => {}
+            Err(other) => panic!("unexpected error from thread B stat: {other:?}"),
+        }
+
+        assert_eq!(
+            sb.vfs.stat(&sb.thread, sb.ctx, b"/vol/old_b.txt"),
+            Err(Errno::ENOENT)
+        );
+        let st_new = sb
+            .vfs
+            .stat(&sb.thread, sb.ctx, b"/vol/new_b.txt")
+            .expect("moved file reachable under new name");
+        assert_eq!(st_new.ino, ino);
+
+        let rfd = sb
+            .vfs
+            .open(
+                &sb.thread,
+                sb.ctx,
+                &sb.fds,
+                b"/vol/new_b.txt",
+                OpenFlags::RDONLY,
+                0,
+            )
+            .unwrap();
+        assert_eq!(sb.read_all(rfd), payload);
+        sb.vfs.close(&sb.thread, &sb.fds, rfd).unwrap();
+
+        sb.vfs
+            .unlink(&sb.thread, sb.ctx, b"/vol/new_b.txt")
+            .unwrap();
+        assert!(
+            !handle.volume_fs().debug_has_inode_bookkeeping(ino),
+            "backing tables leaked inode {ino}: {:?}",
+            handle.volume_fs().debug_table_counts()
+        );
+        assert_eq!(handle.volume_fs().debug_table_counts(), (0, 1, 1, 0, 0, 0));
+    }
+
+    // Interleaving 3: pause B's cold Lookup("new_c.txt"), run A's rename, let a second mount
+    // update attributes of "new_c.txt", then release B. `lookup_child_pinned` discards B's
+    // lookup via `find_child_under_parent_lock` without `on_inode_materialized`. When the
+    // second mount then unlinks "new_c.txt" and `sb` purges the stale dentry (freeing the
+    // inode via `on_inode_free_with_thread` without `on_entry_removed`), nothing may leak.
+    {
+        let sb_remote = SandboxVfs::new();
+        let _remote_handle =
+            sb_remote.mount_volume(b"/vol", &server, &blobs, 1863, JobId::new(18, 64));
+
+        let ino = create_file(b"/vol/old_c.txt", b"v1");
+
+        let b_in_lookup = BoundedLatch::new();
+        let release_b = BoundedLatch::new();
+        let paused_once = Arc::new(AtomicBool::new(false));
+
+        let b_in_lookup_h = Arc::clone(&b_in_lookup);
+        let release_b_h = Arc::clone(&release_b);
+        let paused_once_h = Arc::clone(&paused_once);
+        transport.set_hook(Some(Arc::new(move |req| {
+            if let VolumeRequest::Lookup { name, .. } = req
+                && name == "new_c.txt"
+                && !paused_once_h.swap(true, Ordering::AcqRel)
+            {
+                b_in_lookup_h.signal();
+                release_b_h.wait("main thread to release B's Lookup(new_c.txt)");
+            }
+            None
+        })));
+
+        let release_on_panic = ReleaseOnDrop::new({
+            let release_b = Arc::clone(&release_b);
+            move || release_b.signal()
+        });
+
+        let domain_b = Arc::clone(&sb.domain);
+        let vfs_b = Arc::clone(&sb.vfs);
+        let ctx_b = sb.ctx;
+        let t_b = std::thread::spawn(move || {
+            let thread = domain_b.register();
+            vfs_b.stat(&thread, ctx_b, b"/vol/new_c.txt")
+        });
+
+        b_in_lookup.wait("thread B to enter Lookup(new_c.txt)");
+        sb.vfs
+            .rename(&sb.thread, sb.ctx, b"/vol/old_c.txt", b"/vol/new_c.txt", 0)
+            .unwrap();
+
+        // Second mount modifies the moved file so B's Lookup returns updated attributes.
+        let r_fd = sb_remote
+            .vfs
+            .open(
+                &sb_remote.thread,
+                sb_remote.ctx,
+                &sb_remote.fds,
+                b"/vol/new_c.txt",
+                OpenFlags::RDWR | OpenFlags::TRUNC,
+                0,
+            )
+            .unwrap();
+        let updated_payload = b"v2-updated-by-remote";
+        assert_eq!(
+            sb_remote
+                .vfs
+                .write(&sb_remote.thread, &sb_remote.fds, r_fd, updated_payload)
+                .unwrap(),
+            updated_payload.len()
+        );
+        sb_remote
+            .vfs
+            .close(&sb_remote.thread, &sb_remote.fds, r_fd)
+            .unwrap();
+
+        release_b.signal();
+        let b_res = t_b.join().expect("thread B must not panic");
+        drop(release_on_panic);
+        transport.set_hook(None);
+
+        match b_res {
+            Ok(st) => assert_eq!(st.ino, ino),
+            Err(Errno::ENOENT) => {}
+            Err(other) => panic!("unexpected error from thread B stat: {other:?}"),
+        }
+
+        assert_eq!(
+            sb.vfs.stat(&sb.thread, sb.ctx, b"/vol/old_c.txt"),
+            Err(Errno::ENOENT)
+        );
+        let rfd = sb
+            .vfs
+            .open(
+                &sb.thread,
+                sb.ctx,
+                &sb.fds,
+                b"/vol/new_c.txt",
+                OpenFlags::RDONLY,
+                0,
+            )
+            .unwrap();
+        assert_eq!(sb.read_all(rfd), updated_payload);
+        sb.vfs.close(&sb.thread, &sb.fds, rfd).unwrap();
+
+        // Remote unlink + local stat purges the stale dentry and frees the inode via
+        // `on_inode_free_with_thread` without `on_entry_removed`.
+        sb_remote
+            .vfs
+            .unlink(&sb_remote.thread, sb_remote.ctx, b"/vol/new_c.txt")
+            .unwrap();
+        assert_eq!(
+            sb.vfs.stat(&sb.thread, sb.ctx, b"/vol/new_c.txt"),
+            Err(Errno::ENOENT)
+        );
+        assert!(
+            !handle.volume_fs().debug_has_inode_bookkeeping(ino),
+            "backing tables leaked inode {ino} after remote-unlink purge: {:?}",
+            handle.volume_fs().debug_table_counts()
+        );
+        assert_eq!(handle.volume_fs().debug_table_counts(), (0, 1, 1, 0, 0, 0));
+    }
+
+    assert!(handle.take_last_error().is_none());
+}
