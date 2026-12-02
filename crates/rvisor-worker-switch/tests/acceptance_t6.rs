@@ -3,10 +3,16 @@
 //! End-to-end acceptance tests and built-in benchmarks for packages T5
 //! (Virtual NIC Ring Protocol), T6 (`rvisor-worker-switch`), and L4 (Move Cutover).
 
+#[path = "support/temp_dir.rs"]
+mod temp_dir;
+
+use temp_dir::TempDirGuard;
+
 use std::collections::HashSet;
+use std::fs;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
+use std::process::{Child, Command, ExitStatus};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use rvisor_protocol::{JobId, PlacementEpoch};
@@ -26,28 +32,6 @@ use rvisor_worker_switch::{
     parse_ip_packet, parse_ip_packet_with_gso, poly1305_mac, run_cli, segment_tcp_gso, sha256,
     svcb_rdata_has_ech, tcp_flags, verify_ipv4_header_checksum, verify_tcp_checksum,
 };
-
-static TEMP_CTR: AtomicUsize = AtomicUsize::new(0);
-
-struct TempDirGuard(std::path::PathBuf);
-
-impl TempDirGuard {
-    fn new(label: &str) -> Self {
-        let seq = TEMP_CTR.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "rvisor-switch-t6-{label}-{}-{seq}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&dir).expect("create unique temp dir");
-        Self(dir)
-    }
-}
-
-impl Drop for TempDirGuard {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
 
 fn hex_decode(s: &str) -> Vec<u8> {
     let clean: String = s.chars().filter(|c| !c.is_whitespace()).collect();
@@ -2068,6 +2052,113 @@ fn t6_lease_fencing_rate_limits_and_cli_self_check() {
         "127.0.0.1:0".into(),
     ];
     run_cli(&cli_args).expect("CLI self-check must pass");
+}
+
+struct SwitchChild(Child);
+
+impl SwitchChild {
+    fn start(dir: &TempDirGuard, args: &[&str]) -> Self {
+        Self(
+            Command::new(env!("CARGO_BIN_EXE_rvisor-worker-switch"))
+                .current_dir(&dir.0)
+                .args(["--listen", "127.0.0.1:0"])
+                .args(args)
+                .stdout(fs::File::create(dir.0.join("stdout")).unwrap())
+                .stderr(fs::File::create(dir.0.join("stderr")).unwrap())
+                .spawn()
+                .unwrap(),
+        )
+    }
+
+    fn wait_for_exit(&mut self) -> ExitStatus {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Some(status) = self.0.try_wait().unwrap() {
+                return status;
+            }
+            assert!(Instant::now() < deadline, "switch did not exit");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+impl Drop for SwitchChild {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn assert_ready(stdout: &str) {
+    let bound: SocketAddr = stdout
+        .strip_prefix("rvisor-worker-switch ready worker_id=1 region_id=1 tunnel=")
+        .unwrap()
+        .trim_end()
+        .parse()
+        .unwrap();
+    assert_eq!(bound.ip(), Ipv4Addr::LOCALHOST);
+    assert_ne!(bound.port(), 0);
+}
+
+#[test]
+fn switch_cli_self_check_binds_without_a_key() {
+    let dir = TempDirGuard::new("self-check");
+    let mut child = SwitchChild::start(&dir, &["--self-check"]);
+    assert!(child.wait_for_exit().success());
+    assert_ready(&fs::read_to_string(dir.0.join("stdout")).unwrap());
+}
+
+#[test]
+fn switch_cli_requires_a_key_before_serving() {
+    let dir = TempDirGuard::new("no-key");
+    let mut child = SwitchChild::start(&dir, &[]);
+    assert!(!child.wait_for_exit().success());
+    let stderr = fs::read_to_string(dir.0.join("stderr")).unwrap();
+    assert!(stderr.contains("--tunnel-key-file is required"));
+    assert!(!stderr.contains("ready"));
+    assert!(fs::read(dir.0.join("stdout")).unwrap().is_empty());
+}
+
+#[test]
+fn switch_cli_refuses_unreadable_and_malformed_key_files() {
+    let dir = TempDirGuard::new("bad-key");
+    let malformed = "4g".repeat(32);
+    for contents in [None, Some(&malformed)] {
+        if let Some(contents) = contents {
+            fs::write(dir.0.join("key"), contents).unwrap();
+        }
+        let mut child = SwitchChild::start(&dir, &["--tunnel-key-file", "key"]);
+        assert!(!child.wait_for_exit().success());
+        let stderr = fs::read_to_string(dir.0.join("stderr")).unwrap();
+        assert!(stderr.contains("--tunnel-key-file"));
+        assert!(!stderr.contains(&malformed));
+        assert!(!stderr.contains("ready"));
+        assert!(fs::read(dir.0.join("stdout")).unwrap().is_empty());
+    }
+}
+
+#[test]
+fn switch_cli_serves_with_a_key_file() {
+    let dir = TempDirGuard::new("with-key");
+    let key = "b7".repeat(32);
+    fs::write(dir.0.join("key"), format!("{key}\n")).unwrap();
+    let mut child = SwitchChild::start(&dir, &["--tunnel-key-file", "key"]);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let stdout = fs::read_to_string(dir.0.join("stdout")).unwrap();
+        assert!(child.0.try_wait().unwrap().is_none(), "switch exited");
+        if stdout.ends_with('\n') {
+            assert_ready(&stdout);
+            assert!(
+                !fs::read_to_string(dir.0.join("stderr"))
+                    .unwrap()
+                    .contains(&key)
+            );
+            break;
+        }
+        assert!(Instant::now() < deadline, "no ready line");
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 // ============================================================================
