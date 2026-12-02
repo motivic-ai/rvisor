@@ -1803,6 +1803,29 @@ impl TaskTables {
         kind: WaitKind,
         deadline: Option<Deadline>,
     ) -> WaitResult {
+        self.wait_inner(owner, thread, Some(ticket), kind, deadline)
+    }
+
+    /// Wait for `deadline` alone: no wake-up ends this wait, only what interrupts `kind`.
+    /// Past the deadline it is the stop and signal check of [`Self::wait_with_ticket`].
+    pub fn wait_for_deadline(
+        &self,
+        owner: &PrivateOwner<Task>,
+        thread: &mut RegisteredThread,
+        kind: WaitKind,
+        deadline: Deadline,
+    ) -> WaitResult {
+        self.wait_inner(owner, thread, None, kind, Some(deadline))
+    }
+
+    fn wait_inner(
+        &self,
+        owner: &PrivateOwner<Task>,
+        thread: &mut RegisteredThread,
+        ticket: Option<WaitTicket>,
+        kind: WaitKind,
+        deadline: Option<Deadline>,
+    ) -> WaitResult {
         let task = owner.handle();
         let meta = self
             .task_meta(thread, task)
@@ -1815,7 +1838,7 @@ impl TaskTables {
             self.waiters.block_wait(
                 owner,
                 thread,
-                Some(ticket),
+                ticket,
                 kind,
                 deadline,
                 &self.clock_rebase,
@@ -2246,6 +2269,18 @@ impl TaskTables {
     ) -> Option<Handle<SignalHandlers>> {
         let tg_guard = self.tg_signal_lock.read(&self.thread_groups, tg)?;
         Some(tg_guard.read(&self.tg_sig_state).signal_handlers)
+    }
+
+    /// The signal-handler table `task`'s thread group uses, read without a lock.
+    pub fn task_signal_handlers(
+        &self,
+        thread: &RegisteredThread,
+        task: Handle<Task>,
+    ) -> Option<Handle<SignalHandlers>> {
+        let tg = self.task_meta(thread, task)?.thread_group;
+        self.tg_atomics
+            .get_guarded(&self.thread_groups, tg)
+            .map(|a| a.signal_handlers_hint.load(Ordering::Acquire))
     }
 
     /// Read the current reference count of a [`SignalHandlers`] row.
