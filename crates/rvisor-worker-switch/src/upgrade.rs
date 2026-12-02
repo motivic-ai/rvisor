@@ -43,7 +43,12 @@ use crate::tunnel::{TunnelTransport, UdpTunnelTransport};
 pub const SWITCH_UPGRADE_MAGIC: [u8; 4] = *b"RVSU";
 
 /// Wire protocol version for switch live-upgrade control messages.
-pub const SWITCH_UPGRADE_VERSION: u16 = 8;
+///
+/// Version 9 has the bytes of version 8. It exists because the worker's rule for a sandbox's
+/// home network changed from its tenant's id to `JobId::private_network_id`: a switch that
+/// holds sandboxes registered under the old rule must not hand them to one that registers
+/// under the new, where a tenant's id can equal another job's own.
+pub const SWITCH_UPGRADE_VERSION: u16 = 9;
 
 const MSG_PHASE1_PREPARE: u8 = 1;
 const MSG_PHASE2_COMMIT: u8 = 2;
@@ -91,6 +96,8 @@ pub enum SwitchUpgradeError {
     UnsupportedVersion(u16),
     /// Phase 2 commit sandbox set did not match Phase 1 prepared descriptors.
     SandboxMismatch(JobId),
+    /// A prepared sandbox is registered on a home network that is not its job's own.
+    HomeNetworkMismatch { job_id: JobId, network_id: u64 },
 }
 
 impl fmt::Display for SwitchUpgradeError {
@@ -113,6 +120,11 @@ impl fmt::Display for SwitchUpgradeError {
                 f,
                 "switch upgrade commit sandbox {}-{} missing prepared handover state",
                 id.shard, id.sequence
+            ),
+            Self::HomeNetworkMismatch { job_id, network_id } => write!(
+                f,
+                "switch upgrade refused: sandbox {}-{} is on home network {network_id}, not its job's own; drain the old worker and restart it",
+                job_id.shard, job_id.sequence
             ),
         }
     }
@@ -197,7 +209,7 @@ fn verify_peer_cred(
 }
 
 // ============================================================================
-// Wire Codec (HMAC-SHA256 Authenticated `"RVSU"` v8)
+// Wire Codec (HMAC-SHA256 Authenticated `"RVSU"` v9)
 // ============================================================================
 
 struct WireReader<'a> {
@@ -1172,6 +1184,13 @@ impl StandbySwitch {
         self.sandboxes.len()
     }
 
+    /// Home network ID recorded for each sandbox in the prepare bundle.
+    pub fn prepared_home_networks(&self) -> impl Iterator<Item = (JobId, u64)> + '_ {
+        self.sandboxes
+            .iter()
+            .map(|sandbox| (sandbox.meta.job_id, sandbox.meta.network_id))
+    }
+
     /// Number of [`StandbySwitchShmNicPort`]s attached in read-only standby mode.
     pub fn shm_port_count(&self) -> usize {
         self.sandboxes
@@ -1604,6 +1623,22 @@ mod tests {
 
         let err = open_envelope(&wire, MSG_PHASE1_PREPARE, &key).unwrap_err();
         assert!(matches!(err, SwitchUpgradeError::UnsupportedVersion(6)));
+    }
+
+    #[test]
+    fn open_envelope_rejects_version_8() {
+        let key = [0x44; 32];
+        let mut wire = Vec::with_capacity(ENVELOPE_HEADER_LEN + HMAC_TAG_LEN);
+        wire.extend_from_slice(&SWITCH_UPGRADE_MAGIC);
+        wire.extend_from_slice(&8u16.to_le_bytes());
+        wire.push(MSG_PHASE1_PREPARE);
+        wire.push(0);
+        let hmac_key = hmac::Key::new(hmac::HMAC_SHA256, &key);
+        let tag = hmac::sign(&hmac_key, &wire);
+        wire.extend_from_slice(tag.as_ref());
+
+        let err = open_envelope(&wire, MSG_PHASE1_PREPARE, &key).unwrap_err();
+        assert!(matches!(err, SwitchUpgradeError::UnsupportedVersion(8)));
     }
 
     #[test]
