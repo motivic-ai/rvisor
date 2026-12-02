@@ -209,7 +209,7 @@ fn verify_peer_cred(
 }
 
 // ============================================================================
-// Wire Codec (HMAC-SHA256 Authenticated `"RVSU"` v8)
+// Wire Codec (HMAC-SHA256 Authenticated `"RVSU"` v9)
 // ============================================================================
 
 struct WireReader<'a> {

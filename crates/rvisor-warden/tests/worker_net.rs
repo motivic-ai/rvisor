@@ -235,6 +235,15 @@ fn first_aaaa(m: &[u8]) -> Option<[u8; 16]> {
     None
 }
 
+// A well-formed NXDOMAIN to this question: the only reply that means "no such name".
+fn nxdomain(m: &[u8], q: &[u8]) -> bool {
+    m.len() >= q.len()
+        && m[0..2] == q[0..2]
+        && m[2] & 0x80 != 0
+        && m[3] & 0x0f == 3
+        && m[12..q.len()] == q[12..]
+}
+
 fn resolve(name: &str) -> Result<[u8; 16], c_int> {
     let fd = unsafe { socket(AF_INET6, SOCK_DGRAM, 0) };
     if fd < 3 {
@@ -251,7 +260,11 @@ fn resolve(name: &str) -> Result<[u8; 16], c_int> {
             let mut buf = [0u8; 512];
             let n = unsafe { recv(fd, buf.as_mut_ptr().cast(), buf.len(), 0) };
             unsafe { close(fd) };
-            return if n > 0 { first_aaaa(&buf[..n as usize]).ok_or(22) } else { Err(23) };
+            if n <= 0 {
+                return Err(23);
+            }
+            let m = &buf[..n as usize];
+            return first_aaaa(m).ok_or(if nxdomain(m, &q) { 22 } else { 25 });
         }
     }
     Err(24)
@@ -901,6 +914,13 @@ fn net_config() -> NetConfig {
     }
 }
 
+fn assert_no_such_name(rec: &ExitRecord, what: &str) {
+    assert!(
+        rec.reason == ExitReason::Exited && rec.exit_code == 22,
+        "{what} (22: NXDOMAIN to the query; 25: any other reply without an address): {rec:?}"
+    );
+}
+
 fn assert_exit_ok(rec: &ExitRecord, what: &str) {
     assert!(
         rec.reason == ExitReason::Exited && rec.exit_code == 0,
@@ -980,10 +1000,9 @@ fn sandboxes_of_two_tenants_neither_resolve_nor_reach_each_other() {
     cp.spawn_for(1, server, cold(serve), SpawnMode::Clone);
     assert!(matches!(cp.ready(server), ReadyOutcome::Ready { .. }));
     cp.spawn_for(2, stranger, cold(dial), SpawnMode::Clone);
-    let rec = cp.exit_of(stranger);
-    assert_eq!(
-        rec.exit_code, 22,
-        "another tenant's name must not resolve (22: no AAAA): {rec:?}"
+    assert_no_such_name(
+        &cp.exit_of(stranger),
+        "another tenant's name must not resolve",
     );
     cp.spawn_for(2, prober, cold(probe), SpawnMode::Clone);
     assert_exit_ok(
@@ -992,16 +1011,14 @@ fn sandboxes_of_two_tenants_neither_resolve_nor_reach_each_other() {
     );
     // The server's own tenant: no mesh, then the server's mesh in another environment.
     cp.spawn_in(1, 0, NO_MESH, loner, cold(dial), SpawnMode::Clone);
-    let rec = cp.exit_of(loner);
-    assert_eq!(
-        rec.exit_code, 22,
-        "a sandbox in no mesh must not resolve its tenant's others (22: no AAAA): {rec:?}"
+    assert_no_such_name(
+        &cp.exit_of(loner),
+        "a sandbox in no mesh must not resolve its tenant's others",
     );
     cp.spawn_in(1, 1, MESH, elsewhere, cold(dial), SpawnMode::Clone);
-    let rec = cp.exit_of(elsewhere);
-    assert_eq!(
-        rec.exit_code, 22,
-        "another environment's name must not resolve (22: no AAAA): {rec:?}"
+    assert_no_such_name(
+        &cp.exit_of(elsewhere),
+        "another environment's name must not resolve",
     );
     cp.spawn_for(1, friend, cold(dial), SpawnMode::Clone);
     let (c, s) = (cp.exit_of(friend), cp.exit_of(server));
