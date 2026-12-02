@@ -265,7 +265,7 @@ fn error_resilience_with_root_stores_records_error_without_panicking() {
         .as_deref()
         .expect("last_error must be populated on RegistryError");
     assert!(
-        err_msg.contains("5:1"),
+        err_msg.contains("job-002g000000000001"),
         "expected job_id in error message, got: {err_msg}"
     );
     assert!(
@@ -415,6 +415,8 @@ fn family_hook_warden_helper() {
                     attempt: start.attempt,
                     exit_code,
                     exited_at_unix_ms: now_unix_ms(),
+                    cpu_usec_total: 0,
+                    mem_byte_ms_total: 0,
                 };
                 write_exit_journal_atomic(&exit_journal, &rec);
                 let _ = server.notify_exited(rec);
@@ -563,6 +565,8 @@ fn make_spawn_item(req_byte: u8, shard: u16, seq: u64) -> SpawnItem {
         },
         deadline_unix_ms: 4_000_000_000_000,
         tenant_id: 0,
+        environment_id: 0,
+        mesh_ids: [0; 4],
     }
 }
 
@@ -600,9 +604,9 @@ fn live_worker_snapshot_commits_durably_into_family_registry() {
     let (hdr, _) = read_frame_raw(&mut conn).unwrap();
     write_msg_ver(
         &mut conn,
-        2,
+        rvisor_protocol::PROTOCOL_VERSION,
         &WorkerMessage::JoinResponse(JoinResponse {
-            negotiated_protocol_version: 2,
+            negotiated_protocol_version: rvisor_protocol::PROTOCOL_VERSION,
             worker_id: 912,
             lease_term: LeaseTerm(2),
             lease_duration_ms: 30_000,
@@ -617,7 +621,7 @@ fn live_worker_snapshot_commits_durably_into_family_registry() {
     let job_id = JobId::new(1, 1);
     write_msg_ver(
         &mut conn,
-        2,
+        rvisor_protocol::PROTOCOL_VERSION,
         &WorkerMessage::SpawnBatch(SpawnBatch {
             leader_term: LeaderTerm(3),
             lease_term: LeaseTerm(2),
@@ -636,7 +640,7 @@ fn live_worker_snapshot_commits_durably_into_family_registry() {
     // 2. Trigger a committed SnapshotRequest (Pass) and a second one (Fork).
     write_msg_ver(
         &mut conn,
-        2,
+        rvisor_protocol::PROTOCOL_VERSION,
         &WorkerMessage::SnapshotRequest(SnapshotRequest {
             leader_term: LeaderTerm(3),
             lease_term: LeaseTerm(2),
@@ -658,7 +662,7 @@ fn live_worker_snapshot_commits_durably_into_family_registry() {
 
     write_msg_ver(
         &mut conn,
-        2,
+        rvisor_protocol::PROTOCOL_VERSION,
         &WorkerMessage::SnapshotRequest(SnapshotRequest {
             leader_term: LeaderTerm(3),
             lease_term: LeaseTerm(2),
@@ -709,7 +713,7 @@ fn live_worker_snapshot_commits_durably_into_family_registry() {
     // 5. Cleanly terminate sandbox and shut down worker.
     write_msg_ver(
         &mut conn,
-        2,
+        rvisor_protocol::PROTOCOL_VERSION,
         &WorkerMessage::TerminateRequest(TerminateRequest {
             leader_term: LeaderTerm(3),
             lease_term: LeaseTerm(2),

@@ -13,9 +13,10 @@ use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_core::kind::{Dentry, FsContext, Inode};
 use rvisor_kernel_core::{Host, HostError, HostRegion, RegionId, init_host};
 use rvisor_kernel_fs::{
-    BackingEntry, BackingMetaExtra, CreateInodeSpec, FdTable, FileKind, FileOpContext, FileOps,
-    Filesystem, FilesystemConfig, FsBacking, MountFlags, OpenFlags, RENAME_EXCHANGE,
-    RENAME_NOREPLACE, S_IFDIR, S_IFLNK, S_IFMT, S_IFREG, Stat, TmpFs, TmpFsConfig, Vfs,
+    BackingAttrs, BackingEntry, BackingMetaExtra, CreateInodeSpec, FdTable, FileKind,
+    FileOpContext, FileOps, Filesystem, FilesystemConfig, FsBacking, MountFlags, OpenFlags,
+    RENAME_EXCHANGE, RENAME_NOREPLACE, Revalidated, S_IFDIR, S_IFLNK, S_IFMT, S_IFREG, Stat, TmpFs,
+    TmpFsConfig, Vfs,
 };
 use rvisor_kernel_table::{Handle, QuiescenceDomain, RegisteredThread, held_lock_count};
 use rvisor_kernel_task::TaskTables;
@@ -139,6 +140,8 @@ struct BackingState {
     known_inos: HashMap<u64, u64>,
     local_symlinks: HashSet<u64>,
     local_symlink_names: HashMap<(u64, Vec<u8>), u64>,
+    /// Answered once by `revalidate`, whatever `entries` says.
+    fresh_attrs: HashMap<u64, BackingAttrs>,
     created_calls: Vec<(u64, Vec<u8>, u64)>,
     materialized_calls: Vec<(u64, Handle<Inode>)>,
     recorded_errors: Vec<String>,
@@ -161,6 +164,7 @@ struct RaceBacking {
     before_revalidate_hook: Mutex<Option<VoidHook>>,
     before_rename_hook: Mutex<Option<VoidHook>>,
     after_rename_hook: Mutex<Option<VoidHook>>,
+    on_inode_free_hook: Mutex<Option<VoidHook>>,
 }
 
 impl RaceBacking {
@@ -179,6 +183,7 @@ impl RaceBacking {
             before_revalidate_hook: Mutex::new(None),
             before_rename_hook: Mutex::new(None),
             after_rename_hook: Mutex::new(None),
+            on_inode_free_hook: Mutex::new(None),
         })
     }
 
@@ -246,20 +251,25 @@ impl FsBacking for RaceBacking {
         self.revalidate_enabled
     }
 
-    fn revalidate(&self, _: &RegisteredThread, ino: u64) -> bool {
+    fn revalidate(&self, _: &RegisteredThread, ino: u64) -> Revalidated {
         if ino == 1 {
-            return true;
+            return Revalidated::Valid;
         }
         let cached = {
             let st = self.state.lock().unwrap();
             if st.local_symlinks.contains(&ino) {
-                return true;
+                return Revalidated::Valid;
             }
             st.cached_paths.get(&ino).cloned()
         };
         Self::fire_hook(&self.before_revalidate_hook);
-        let st = self.state.lock().unwrap();
-        cached.is_some_and(|key| st.entries.get(&key).is_some_and(|e| e.ino == ino))
+        let mut st = self.state.lock().unwrap();
+        if let Some(attrs) = st.fresh_attrs.remove(&ino) {
+            return Revalidated::Fresh(attrs);
+        }
+        cached
+            .is_some_and(|key| st.entries.get(&key).is_some_and(|e| e.ino == ino))
+            .into()
     }
 
     fn lookup_with_thread(
@@ -510,6 +520,7 @@ impl FsBacking for RaceBacking {
         _: u64,
         _: u32,
     ) {
+        Self::fire_hook(&self.on_inode_free_hook);
         let mut st = self.state.lock().unwrap();
         if st.entry_meta.get(&ino) == Some(&Some(inode)) {
             st.entry_meta.remove(&ino);
@@ -1115,6 +1126,142 @@ fn remove_entry_race_revalidate_purge_still_accounts_the_removal() {
     env.close(fd);
     env.vol_fs.reclaim_memory(&mut env.thread);
     env.assert_root_synced(&[], 1);
+}
+
+fn fresh_attrs() -> BackingAttrs {
+    BackingAttrs {
+        mode: 0o2750,
+        uid: 7,
+        gid: 8,
+        nlink: 9,
+        size: 12_288,
+        atime_ns: None,
+        mtime_ns: Some(2_000_000_000),
+        ctime_ns: Some(3_000_000_000),
+    }
+}
+
+#[test]
+fn fresh_revalidation_updates_stat_and_keeps_the_directory_its_child_and_a_local_symlink() {
+    let env = TestEnv::new(true);
+    env.vfs
+        .mkdir(&env.thread, env.fs_ctx, b"/vol/sub", 0o755)
+        .unwrap();
+    let fd = env.open_excl(b"/vol/sub/f").unwrap();
+    env.close(fd);
+    let child = env.stat_ino(b"/vol/sub/f").unwrap();
+    env.vfs
+        .symlink(&env.thread, env.fs_ctx, b"target", b"/vol/sub/sym")
+        .unwrap();
+    let stat = |path: &[u8]| env.vfs.stat(&env.thread, env.fs_ctx, path).unwrap();
+    let before = stat(b"/vol/sub");
+    let materialized = env.backing.state.lock().unwrap().materialized_calls.len();
+
+    env.backing
+        .state
+        .lock()
+        .unwrap()
+        .fresh_attrs
+        .insert(before.ino, fresh_attrs());
+    let after = stat(b"/vol/sub");
+    assert!(env.backing.state.lock().unwrap().fresh_attrs.is_empty());
+    assert_eq!(
+        Stat {
+            mode: S_IFDIR | 0o2750,
+            uid: 7,
+            gid: 8,
+            nlink: 9,
+            size: 12_288,
+            mtime_ns: 2_000_000_000,
+            ctime_ns: 3_000_000_000,
+            blocks: after.blocks,
+            ..before
+        },
+        after
+    );
+
+    assert_eq!(stat(b"/vol/sub"), after);
+    assert_eq!(env.stat_ino(b"/vol/sub/f"), Ok(child));
+    assert_eq!(
+        env.vfs
+            .readlink(&env.thread, env.fs_ctx, b"/vol/sub/sym")
+            .unwrap(),
+        b"target"
+    );
+    assert_eq!(
+        env.backing.state.lock().unwrap().materialized_calls.len(),
+        materialized
+    );
+    assert_eq!(held_lock_count(), 0);
+}
+
+#[test]
+fn fresh_revalidation_leaves_the_size_of_a_regular_file() {
+    let env = TestEnv::new(true);
+    let fd = env.open_excl(b"/vol/f").unwrap();
+    env.close(fd);
+    let before = env.vfs.stat(&env.thread, env.fs_ctx, b"/vol/f").unwrap();
+    env.backing
+        .state
+        .lock()
+        .unwrap()
+        .fresh_attrs
+        .insert(before.ino, fresh_attrs());
+    let after = env.vfs.stat(&env.thread, env.fs_ctx, b"/vol/f").unwrap();
+    assert_eq!(after.size, before.size);
+    assert_eq!(after.mode, (before.mode & S_IFMT) | 0o2750);
+    assert_eq!((after.ino, after.nlink), (before.ino, 9));
+}
+
+#[test]
+fn fresh_revalidation_with_a_link_count_of_zero_is_stale() {
+    let env = TestEnv::new(true);
+    env.vfs
+        .mkdir(&env.thread, env.fs_ctx, b"/vol/sub", 0o755)
+        .unwrap();
+    let before = env.vfs.stat(&env.thread, env.fs_ctx, b"/vol/sub").unwrap();
+    env.backing.state.lock().unwrap().fresh_attrs.insert(
+        before.ino,
+        BackingAttrs {
+            nlink: 0,
+            ..fresh_attrs()
+        },
+    );
+
+    let after = env.vfs.stat(&env.thread, env.fs_ctx, b"/vol/sub").unwrap();
+    assert!(env.backing.state.lock().unwrap().fresh_attrs.is_empty());
+    assert_eq!((after.nlink, after.mode), (before.nlink, before.mode));
+    assert_eq!(held_lock_count(), 0);
+}
+
+#[test]
+fn fresh_revalidation_of_a_directory_removed_meanwhile_does_no_harm() {
+    let env = TestEnv::new(true);
+    env.vfs
+        .mkdir(&env.thread, env.fs_ctx, b"/vol/sub", 0o755)
+        .unwrap();
+    let ino = env.stat_ino(b"/vol/sub").unwrap();
+    env.backing
+        .state
+        .lock()
+        .unwrap()
+        .fresh_attrs
+        .insert(ino, fresh_attrs());
+
+    let vfs = Arc::clone(&env.vfs);
+    let fs_ctx = env.fs_ctx;
+    RaceBacking::set_hook(&env.backing.before_revalidate_hook, move || {
+        run_on_other_thread(&vfs, |t2| {
+            vfs.rmdir(t2, fs_ctx, b"/vol/sub").unwrap();
+        });
+    });
+
+    // The answer arrives for a directory that is no longer there.
+    assert_eq!(env.stat_ino(b"/vol/sub"), Err(Errno::ENOENT));
+    assert!(env.backing.before_revalidate_hook.lock().unwrap().is_none());
+    assert!(env.backing.state.lock().unwrap().fresh_attrs.is_empty());
+    assert_eq!(env.stat_ino(b"/vol/sub"), Err(Errno::ENOENT));
+    assert_eq!(held_lock_count(), 0);
 }
 
 #[test]
@@ -2157,6 +2304,76 @@ fn remove_entry_race_prestarted_revalidate_purge_during_window() {
 /// A cold lookup of `path` gets a positive answer from the backing and stops before it
 /// inserts the child. `between` runs, then `first` opens its backing window (`hook_slot`),
 /// in which the lookup is let go and must not finish.
+#[test]
+fn stale_directory_with_cached_child_is_replaced_by_the_walk_that_finds_it_stale() {
+    let env = TestEnv::new(true);
+    env.vfs
+        .mkdir(&env.thread, env.fs_ctx, b"/vol/sub", 0o755)
+        .unwrap();
+    let old = env.stat_ino(b"/vol/sub").unwrap();
+    let fd = env.open_excl(b"/vol/sub/f").unwrap();
+    env.close(fd);
+    env.stat_ino(b"/vol/sub/f").unwrap();
+
+    let new = env.backing.next_ino.fetch_add(1, Ordering::Relaxed);
+    {
+        let mut st = env.backing.state.lock().unwrap();
+        let entry = st.entries.get_mut(&(1, b"sub".to_vec())).unwrap();
+        assert_eq!(entry.ino, old);
+        entry.ino = new;
+        entry.backend_id = new;
+        st.known_inos.insert(new, new);
+        st.entry_meta.insert(new, None);
+    }
+
+    assert_eq!(env.stat_ino(b"/vol/sub"), Ok(new));
+    assert_eq!(env.stat_ino(b"/vol/sub/f"), Err(Errno::ENOENT));
+    assert_eq!(held_lock_count(), 0);
+}
+
+#[test]
+fn stale_directory_renamed_while_its_children_are_purged_is_kept() {
+    let env = TestEnv::new(true);
+    env.vfs
+        .mkdir(&env.thread, env.fs_ctx, b"/vol/sub", 0o755)
+        .unwrap();
+    let old = env.stat_ino(b"/vol/sub").unwrap();
+    let fd = env.open_excl(b"/vol/sub/f").unwrap();
+    env.close(fd);
+    env.stat_ino(b"/vol/sub/f").unwrap();
+
+    let set_sub_ino = |backing: &RaceBacking, ino: u64| {
+        let mut st = backing.state.lock().unwrap();
+        let entry = st.entries.get_mut(&(1, b"sub".to_vec())).unwrap();
+        entry.ino = ino;
+        entry.backend_id = ino;
+    };
+    let stale = env.backing.next_ino.fetch_add(1, Ordering::Relaxed);
+    set_sub_ino(&env.backing, stale);
+
+    // Fires when the purge frees `f`, between its two phases for `sub`.
+    let vfs = Arc::clone(&env.vfs);
+    let fs_ctx = env.fs_ctx;
+    let backing = Arc::clone(&env.backing);
+    RaceBacking::set_hook(&env.backing.on_inode_free_hook, move || {
+        set_sub_ino(&backing, old);
+        run_on_other_thread(&vfs, |t2| {
+            vfs.rename(t2, fs_ctx, b"/vol/sub", b"/vol/sub2", 0)
+                .unwrap();
+        });
+    });
+
+    assert_eq!(env.stat_ino(b"/vol/sub"), Err(Errno::ENOENT));
+    assert!(env.backing.on_inode_free_hook.lock().unwrap().is_none());
+    assert_eq!(
+        env.backing.state.lock().unwrap().cached_paths.get(&old),
+        Some(&(1, b"sub2".to_vec())),
+        "the renamed directory's dentry was purged"
+    );
+    assert_eq!(env.stat_ino(b"/vol/sub2"), Ok(old));
+    assert_eq!(held_lock_count(), 0);
+}
+
 fn cold_lookup_waits_out_window(
     env: &TestEnv,
     path: &'static [u8],

@@ -40,7 +40,7 @@ pub use types::{
     MAX_GROUP_REPLICAS, MAX_LEASE_DURATION_MS, MAX_REGION_ID_LEN, MAX_REGION_REASON_LEN,
     MembershipConfig, MembershipEvent, RegionState, RegionStatusEvent, RegionStatusRecord,
     RenewLeaseOutcome, ReplicaEndpoint, ReplicaRole, WorkerRecord, WorkerStatus,
-    validate_region_id, validate_region_reason,
+    validate_region_id, validate_region_reason, validate_tunnel_addr,
 };
 pub use wire::{
     MAX_MEMBERSHIP_FRAME_PAYLOAD, MEMBERSHIP_FRAME_HEADER_LEN, MEMBERSHIP_FRAME_MAGIC,

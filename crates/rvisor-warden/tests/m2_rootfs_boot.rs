@@ -268,7 +268,7 @@ fn rootfs_cli_boot_reads_root_tmp_proc_sys_cgroup_run_rvisor_and_stdio() {
         status.success(),
         "warden {status}\nstdout:\n{out}\nstderr:\n{err}"
     );
-    assert_probe_output(&out, "hello-rootfs", "0:0");
+    assert_probe_output(&out, "hello-rootfs", "job-0000000000000000");
     assert!(out.lines().any(|l| l == "stdin=piped-stdin"), "{out}");
     assert!(
         err.contains("stderr-ok"),
@@ -282,7 +282,7 @@ fn rootfs_in_process_boot_exits_zero_with_zero_live_frames() {
     let tmp = TempDir::new("rvisor-m2-rootfs-inproc");
     make_rootfs(&tmp.0);
     let out = run_in_process(RootSource::HostDir(tmp.0.clone()), &[], JobId::new(7, 42));
-    assert_probe_output(&out, "hello-rootfs", "7:42");
+    assert_probe_output(&out, "hello-rootfs", "job-003g00000000001a");
 }
 
 #[test]
@@ -403,7 +403,7 @@ fn extentfs_image_root_boots_probe_and_copies_up_writes() {
         &["overlay", "net"],
         JobId::new(3, 9),
     );
-    assert_probe_output(&out, "hello-image", "3:9");
+    assert_probe_output(&out, "hello-image", "job-001g000000000009");
     assert!(out.lines().any(|l| l == "overlay=overlay-ok"), "{out}");
     assert!(
         out.lines().any(|l| l == "net=lo"),
@@ -584,7 +584,10 @@ fn control_socket_platform_flag_boots_job_with_run_rvisor_identity() {
     let job = ControlWarden::start("rvisor-m2-platform-ctl", &["noroot"], JobId::new(5, 9));
     let (exit, out, err) = job.finish();
     assert_eq!(exit, (ExitReason::Exited, 0));
-    assert!(out.iter().any(|l| l == "job=5:9"), "{out:?}");
+    assert!(
+        out.iter().any(|l| l == "job=job-002g000000000009"),
+        "{out:?}"
+    );
     assert!(out.iter().any(|l| l == "done"), "{out:?}");
     // A supervised warden's stderr is the worker's own: guest fd 2 stays on the console.
     assert!(out.iter().any(|l| l == "stderr-ok"), "{out:?}");

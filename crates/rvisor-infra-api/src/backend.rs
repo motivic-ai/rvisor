@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 use rvisor_infra_log::rpc::{JobSummary, RpcError, WorkerSummary};
 use rvisor_infra_log::{
     CreateOutcome, ExitOutcome, JobQueryStatus, JobReadyStatus, JobState, LogClient,
-    MAX_LONG_POLL_WAIT_MS, SharedShardLog,
+    MAX_LONG_POLL_WAIT_MS, SharedShardLog, SlowWriteGate, format_slow_log_call_line,
 };
 use rvisor_protocol::{
     BlobId, Digest, ExitRecord, JobCreateRequest, JobId, LeaderTerm, ShardId, TenantId,
@@ -30,6 +30,27 @@ use crate::router::{
 
 const MAX_POOLED_LOG_CLIENTS: usize = 32;
 const WAIT_READY_SLICE_MS: u64 = 500;
+const SLOW_LOG_WRITE_BOUND: Duration = Duration::from_millis(250);
+const SLOW_LOG_PREFIX: &str = "rvisor-infra-api";
+
+fn check_slow_write(
+    gate: &Mutex<SlowWriteGate>,
+    call: &str,
+    elapsed: Duration,
+    now: Instant,
+) -> Option<String> {
+    let emit = {
+        gate.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .check(elapsed, now)
+    }?;
+    Some(format_slow_log_call_line(
+        SLOW_LOG_PREFIX,
+        call,
+        elapsed,
+        emit.suppressed,
+    ))
+}
 
 /// Backend target configured for [`crate::ApiServer`].
 #[derive(Clone)]
@@ -174,6 +195,7 @@ fn is_retryable_stale_rpc(err: &RpcError) -> bool {
 /// Internal unified interface over single-shard and multi-shard request logs.
 pub(crate) struct LogBackend {
     inner: LogBackendInner,
+    slow_gate: Mutex<SlowWriteGate>,
 }
 
 enum LogBackendInner {
@@ -203,7 +225,23 @@ impl LogBackend {
                 LogBackendInner::Multi(ms)
             }
         };
-        Ok(Self { inner })
+        Ok(Self {
+            inner,
+            slow_gate: Mutex::new(SlowWriteGate::new(SLOW_LOG_WRITE_BOUND)),
+        })
+    }
+
+    fn time_write<T>(&self, call: &str, f: impl FnOnce() -> T) -> T {
+        let start = Instant::now();
+        let out = f();
+        let now = Instant::now();
+        let elapsed = now.saturating_duration_since(start);
+        if elapsed > SLOW_LOG_WRITE_BOUND
+            && let Some(line) = check_slow_write(&self.slow_gate, call, elapsed, now)
+        {
+            eprintln!("{line}");
+        }
+        out
     }
 
     pub(crate) fn shard_count(&self) -> u16 {
@@ -250,7 +288,7 @@ impl LogBackend {
         request: JobCreateRequest,
         now_unix_ms: u64,
     ) -> Result<Result<CreateOutcome, String>, BackendError> {
-        match &self.inner {
+        self.time_write("append_create", || match &self.inner {
             LogBackendInner::Remote(pool) => {
                 pool.execute(|c| c.append_create(None, request, now_unix_ms))
             }
@@ -258,7 +296,7 @@ impl LogBackend {
                 .append_create(None, request, now_unix_ms)
                 .map_err(|e| e.to_string())),
             LogBackendInner::Multi(ms) => ms.append_create_to_shard(shard_id, request, now_unix_ms),
-        }
+        })
     }
 
     /// Commit an exit for `record.job_id` on its shard under the shard's current leader term,
@@ -278,24 +316,28 @@ impl LogBackend {
         record: ExitRecord,
         result: Option<BlobId>,
     ) -> Result<Result<ExitOutcome, String>, BackendError> {
-        let mut last = None;
-        for _ in 0..2 {
-            let (_, term, _) = self.ping_shard(record.job_id.shard)?;
-            let res = match &self.inner {
-                LogBackendInner::Remote(pool) => {
-                    pool.execute(|c| c.append_exit_with_result(term, record, result))?
+        self.time_write("append_exit", || {
+            let mut last = None;
+            for _ in 0..2 {
+                let (_, term, _) = self.ping_shard(record.job_id.shard)?;
+                let res = match &self.inner {
+                    LogBackendInner::Remote(pool) => {
+                        pool.execute(|c| c.append_exit_with_result(term, record, result))?
+                    }
+                    LogBackendInner::Embedded(shared) => shared
+                        .append_exit_with_result(term, record, result)
+                        .map_err(|e| e.to_string()),
+                    LogBackendInner::Multi(ms) => {
+                        ms.append_exit_with_result(term, record, result)?
+                    }
+                };
+                match res {
+                    Err(msg) if crate::router::is_transient_leader_error(&msg) => last = Some(msg),
+                    other => return Ok(other),
                 }
-                LogBackendInner::Embedded(shared) => shared
-                    .append_exit_with_result(term, record, result)
-                    .map_err(|e| e.to_string()),
-                LogBackendInner::Multi(ms) => ms.append_exit_with_result(term, record, result)?,
-            };
-            match res {
-                Err(msg) if crate::router::is_transient_leader_error(&msg) => last = Some(msg),
-                other => return Ok(other),
             }
-        }
-        Ok(Err(last.unwrap_or_default()))
+            Ok(Err(last.unwrap_or_default()))
+        })
     }
 
     /// Record in the log that `manifest` is a snapshot of `job_id`; the log reads the owning
@@ -305,7 +347,7 @@ impl LogBackend {
         job_id: JobId,
         manifest: Digest,
     ) -> Result<Result<(), String>, BackendError> {
-        match &self.inner {
+        self.time_write("record_manifest_owner", || match &self.inner {
             LogBackendInner::Remote(pool) => {
                 pool.execute(|c| c.record_manifest_owner(job_id, manifest))
             }
@@ -313,7 +355,7 @@ impl LogBackend {
                 .record_manifest_owner(job_id, manifest)
                 .map_err(|e| e.to_string())),
             LogBackendInner::Multi(ms) => ms.record_manifest_owner(job_id, manifest),
-        }
+        })
     }
 
     /// Whether the log records `manifest` as a snapshot of one of `tenant_id`'s jobs.
@@ -338,7 +380,7 @@ impl LogBackend {
         tenant_id: TenantId,
         manifest_digest: Digest,
     ) -> Result<Result<bool, String>, BackendError> {
-        match &self.inner {
+        self.time_write("remove_manifest_owner", || match &self.inner {
             LogBackendInner::Remote(pool) => {
                 pool.execute(|c| c.remove_manifest_owner(tenant_id, manifest_digest))
             }
@@ -346,7 +388,7 @@ impl LogBackend {
                 .remove_manifest_owner(tenant_id, manifest_digest)
                 .map_err(|e| e.to_string())),
             LogBackendInner::Multi(ms) => ms.remove_manifest_owner(tenant_id, manifest_digest),
-        }
+        })
     }
 
     /// Query `shard_id`'s supported and effective state-machine versions.
@@ -472,4 +514,42 @@ fn is_ready_wait_terminal(st: &JobReadyStatus) -> bool {
         || st.state == JobState::Exited
         || st.failed_code != 0
         || !st.failed_message.is_empty()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slow_log_write_decision_and_line_format() {
+        let gate = Mutex::new(SlowWriteGate::new(SLOW_LOG_WRITE_BOUND));
+        let t0 = Instant::now();
+
+        assert_eq!(
+            check_slow_write(&gate, "append_create", Duration::from_millis(250), t0),
+            None
+        );
+        assert_eq!(
+            check_slow_write(&gate, "append_create", Duration::from_millis(310), t0),
+            Some("rvisor-infra-api: slow log write append_create: 310 ms".into())
+        );
+        assert_eq!(
+            check_slow_write(
+                &gate,
+                "append_exit",
+                Duration::from_millis(400),
+                t0 + Duration::from_millis(200),
+            ),
+            None
+        );
+        assert_eq!(
+            check_slow_write(
+                &gate,
+                "append_exit",
+                Duration::from_millis(405),
+                t0 + Duration::from_secs(1),
+            ),
+            Some("rvisor-infra-api: slow log write append_exit: 405 ms (suppressed=1)".into())
+        );
+    }
 }

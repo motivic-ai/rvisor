@@ -175,6 +175,7 @@ fn sample_join_request(identity: &str, port: u16, idx: usize) -> JoinRequest {
         max_protocol_version: PROTOCOL_VERSION,
         identity: identity.to_owned(),
         listen_addr: format!("10.20.{}.{}:{}", (idx >> 8) & 0xFF, idx & 0xFF, port),
+        tunnel_addr: String::new(),
         probe: HostProbe {
             arch: HostArch::X86_64,
             cpu_feature_fingerprint: [b; 32],

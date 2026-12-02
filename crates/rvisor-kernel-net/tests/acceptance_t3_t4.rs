@@ -22,8 +22,8 @@ use rvisor_kernel_net::abi::{
     WakeEvent, net_errno,
 };
 use rvisor_kernel_net::addr::{
-    DEFAULT_CONTROL_PREFIX, DEFAULT_LOCAL_IPV4, DEFAULT_PRIVATE_PREFIX, Ipv6Prefix48,
-    LOOPBACK_IPV4, LOOPBACK_IPV6, SandboxId, SandboxNetworkIdentity,
+    DEFAULT_CONTROL_PREFIX, DEFAULT_LOCAL_IPV4, DEFAULT_PRIVATE_PREFIX, Ipv6Prefix48, JobId,
+    LOOPBACK_IPV4, LOOPBACK_IPV6, SandboxNetworkIdentity,
 };
 use rvisor_kernel_net::iface::{
     ARPHRD_ETHER, ARPHRD_LOOPBACK, DEFAULT_ETH0_MTU, DEFAULT_LO_MTU, DEFAULT_TXQLEN, ETH0_IFINDEX,
@@ -1445,8 +1445,8 @@ fn t3_t4_snapshot_restore_and_clone_roundtrip() {
     assert_eq!(&buf[..r_acc.bytes], b"clone-ok");
 
     // --- InterfaceTable snapshot/restore/clone with eth0 IPv6 + MAC renumbering ---
-    let id1 = SandboxId::new(0x0012, 0x0000_0000_0000_abcd);
-    let id2 = SandboxId::new(0x0099, 0x1234_5678_9abc_def0);
+    let id1 = JobId::new(0x0012, 0x0000_0000_0000_abcd);
+    let id2 = JobId::new(0x0099, 0x1234_5678_9abc_def0);
     let ident1 = SandboxNetworkIdentity::new_default(id1);
     let ifaces = InterfaceTable::new_sandbox_default(ident1, DEFAULT_ETH0_MTU);
 
@@ -1465,12 +1465,12 @@ fn t3_t4_snapshot_restore_and_clone_roundtrip() {
 
     // Clone renumbers eth0 IPv6, control IPv6, MAC, and route prefsrc/dst while keeping IPv4 & lo!
     let if_cloned = InterfaceTable::restore_clone(&if_decoded, id2);
-    assert_eq!(if_cloned.identity().sandbox_id, id2);
+    assert_eq!(if_cloned.identity().job_id, id2);
     assert_eq!(if_cloned.identity().epoch, SandboxEpoch(1));
     assert_ne!(if_cloned.identity().ipv6_addr, ident1.ipv6_addr);
     assert_ne!(if_cloned.identity().mac, ident1.mac);
     assert_eq!(
-        DEFAULT_PRIVATE_PREFIX.extract_sandbox_id(if_cloned.identity().ipv6_addr),
+        DEFAULT_PRIVATE_PREFIX.extract_job_id(if_cloned.identity().ipv6_addr),
         Some(id2)
     );
 
@@ -1524,32 +1524,29 @@ fn t4_sandbox_ipv6_bijection_control_prefix_and_mac() {
     assert_ne!(DEFAULT_PRIVATE_PREFIX, DEFAULT_CONTROL_PREFIX);
 
     let ids = [
-        SandboxId::new(0, 0),
-        SandboxId::new(1, 1),
-        SandboxId::new(0x1234, 0xdead_beef_cafe_babe),
-        SandboxId::new(u16::MAX, u64::MAX),
+        JobId::new(0, 0),
+        JobId::new(1, 1),
+        JobId::new(0x1234, 0xdead_beef_cafe_babe),
+        JobId::new(u16::MAX, u64::MAX),
     ];
 
     for id in ids {
-        assert_eq!(SandboxId::from_be_bytes(id.to_be_bytes()), id);
+        assert_eq!(JobId::from_be_bytes(id.to_be_bytes()), id);
 
         let v6 = custom_priv.derive_ipv6(id);
         let ctrl_v6 = custom_ctrl.derive_ipv6(id);
-        assert_eq!(custom_priv.extract_sandbox_id(v6), Some(id));
-        assert_eq!(custom_ctrl.extract_sandbox_id(ctrl_v6), Some(id));
+        assert_eq!(custom_priv.extract_job_id(v6), Some(id));
+        assert_eq!(custom_ctrl.extract_job_id(ctrl_v6), Some(id));
         // Strictly disjoint namespaces!
-        assert_eq!(custom_ctrl.extract_sandbox_id(v6), None);
-        assert_eq!(custom_priv.extract_sandbox_id(ctrl_v6), None);
+        assert_eq!(custom_ctrl.extract_job_id(v6), None);
+        assert_eq!(custom_priv.extract_job_id(ctrl_v6), None);
 
         let mac = id.derive_mac();
         assert_eq!(mac[0] & 0x01, 0, "MAC must be unicast");
         assert_eq!(mac[0] & 0x02, 0x02, "MAC must be locally administered");
     }
 
-    assert_ne!(
-        SandboxId::new(0, 1).derive_mac(),
-        SandboxId::new(0, 2).derive_mac()
-    );
+    assert_ne!(JobId::new(0, 1).derive_mac(), JobId::new(0, 2).derive_mac());
 }
 
 #[test]
@@ -1567,7 +1564,7 @@ fn t4_netlink_route_wire_format_getlink_getaddr_getroute_and_errors() {
     assert_eq!(nla_align(9), 12);
     assert_eq!(nlmsg_align(17), 20);
 
-    let sid = SandboxId::new(0x0007, 0x0000_0000_0000_0042);
+    let sid = JobId::new(0x0007, 0x0000_0000_0000_0042);
     let ident = SandboxNetworkIdentity::new_default(sid);
     let mut ifaces = InterfaceTable::new_sandbox_default(ident, DEFAULT_ETH0_MTU);
     // Add an explicit gateway route to verify RTA_GATEWAY encoding.
@@ -2350,7 +2347,7 @@ fn bench_t3_t4_throughput_gc_pause_and_netlink_dump_latency() {
     }
 
     // 3) Netlink dump latency (RTM_GETLINK + RTM_GETADDR + RTM_GETROUTE).
-    let ident = SandboxNetworkIdentity::new_default(SandboxId::new(1, 100));
+    let ident = SandboxNetworkIdentity::new_default(JobId::new(1, 100));
     let ifaces = InterfaceTable::new_sandbox_default(ident, DEFAULT_ETH0_MTU);
     let mut ports = NetlinkPortTable::new();
     let mut nl = NetlinkSocket::new(SOCK_RAW, NETLINK_ROUTE, WaitToken(1)).unwrap();

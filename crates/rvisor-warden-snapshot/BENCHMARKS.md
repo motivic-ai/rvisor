@@ -1815,3 +1815,967 @@ EXIT=0
 - Warm-cache restores (`BlobProfile` preload), multi-step delta chains beyond the first delta after restore, and `filter_false_dirty = false`.
 - An unloaded or dedicated bare-metal Linux host (all six runs ran on a shared KVM guest under load `4.50`–`14.65`), `arm64` Linux, or any comparator (`runsc` / native Linux).
 
+
+
+## Bulk fetch size and sparse page-in on a full snapshot
+
+Three consecutive optimized runs at `3127044c` on a shared Intel Xeon 6975P-C,
+x86-64 Linux 7.0.0-1017-aws, Ubuntu 24.04.5, rustc 1.100.0. Run
+`cargo bench -p rvisor-warden-snapshot --bench snapshot_s3_nvme_sweep` with
+`RVISOR_BENCH_NVME_DIR` pointing at the local SSD and the default 64 MiB working set.
+Each restore starts with a fresh guest address space. The local filesystem page
+cache can be warm. MockS3 runs on loopback. This harness uses a stand-in
+platform. AWS S3, the worker pager, a real guest, and GPU restore were outside
+these runs.
+
+A 16 MiB sequential scan took 64, 4, and 2 blob range reads at 256 KiB, 4 MiB,
+and 8 MiB respectively, always fetching exactly the bytes touched. The 4 MiB
+and 8 MiB MockS3 times overlap across runs. On local SSD the 256 KiB row was
+the fastest of those three in each run.
+
+The scattered workload made 256 reads of 4 KiB across 48 MiB, touching 248
+distinct pages (992 KiB). The maximum 8 MiB page-in batch fetched 179.25 times
+the distinct touched bytes and its local p95 was 2.55–2.72 ms. With a 256 KiB
+batch the same requests cost 37.85 times the touched bytes and 84–95 µs at p95.
+These counters measure bytes returned to Warden by the blob store. A fault
+starts a forward read in its extent, so a later miss can read overlapping data.
+A shared, blob-aligned fetch into the worker cache could have different costs.
+Use the dense results for bulk batching and measure that cache behavior
+independently of guest population before choosing a fault policy.
+
+Raw output for the fetch-size sweep follows, in run order.
+
+```text
+--- Suite 2a: fetch_unit sequential 16.0 MiB cold fault (8 MiB blob_cap Full; BlobReads/ReadAmp from LocalDirStore) ---
+fetch_unit      | BlobReads | ReadAmp |    LocalDirStore |           MockS3 |           AWS S3
+----------------+-----------+---------+------------------+------------------+-----------------
+64 KiB / 16p    |       256 |   1.00x |          6.58 ms |         63.40 ms |                —
+256 KiB / 64p   |        64 |   1.00x |          5.76 ms |         23.48 ms |                —
+512 KiB / 128p  |        32 |   1.00x |          4.74 ms |         20.44 ms |                —
+1 MiB / 256p    |        16 |   1.00x |          5.29 ms |         18.29 ms |                —
+4 MiB / 1024p   |         4 |   1.00x |          6.58 ms |         15.87 ms |                —
+8 MiB / 2048p   |         2 |   1.00x |          7.57 ms |         25.06 ms |                —
+
+--- Suite 2b: fetch_unit random 256-page cold fault p50 / p95 per 4 KiB fault (BlobReads and fetched / distinct touched bytes from LocalDirStore) ---
+fetch_unit      | BlobReads | ReadAmp | LocalDirStore        | MockS3               | AWS S3
+----------------+-----------+---------+----------------------+----------------------+---------------------
+64 KiB / 16p    |       219 |  14.10x |    20.2 /    23.8 us |   214.1 /   303.5 us | —
+256 KiB / 64p   |       149 |  37.85x |    55.2 /    83.9 us |   325.8 /   545.6 us | —
+512 KiB / 128p  |       109 |  54.77x |     5.0 /   172.9 us |     5.9 /   847.2 us | —
+1 MiB / 256p    |        78 |  75.44x |     4.9 /   352.5 us |     5.3 /  1518.0 us | —
+4 MiB / 1024p   |        40 | 125.04x |     4.5 /  1431.1 us |     4.7 /  3725.8 us | —
+8 MiB / 2048p   |        28 | 179.25x |     4.5 /  2550.2 us |     4.6 /  4864.5 us | —
+```
+
+```text
+--- Suite 2a: fetch_unit sequential 16.0 MiB cold fault (8 MiB blob_cap Full; BlobReads/ReadAmp from LocalDirStore) ---
+fetch_unit      | BlobReads | ReadAmp |    LocalDirStore |           MockS3 |           AWS S3
+----------------+-----------+---------+------------------+------------------+-----------------
+64 KiB / 16p    |       256 |   1.00x |          6.57 ms |         64.02 ms |                —
+256 KiB / 64p   |        64 |   1.00x |          5.51 ms |         21.42 ms |                —
+512 KiB / 128p  |        32 |   1.00x |          5.98 ms |         18.24 ms |                —
+1 MiB / 256p    |        16 |   1.00x |          6.02 ms |         17.00 ms |                —
+4 MiB / 1024p   |         4 |   1.00x |          6.46 ms |         15.90 ms |                —
+8 MiB / 2048p   |         2 |   1.00x |          7.36 ms |         15.80 ms |                —
+
+--- Suite 2b: fetch_unit random 256-page cold fault p50 / p95 per 4 KiB fault (BlobReads and fetched / distinct touched bytes from LocalDirStore) ---
+fetch_unit      | BlobReads | ReadAmp | LocalDirStore        | MockS3               | AWS S3
+----------------+-----------+---------+----------------------+----------------------+---------------------
+64 KiB / 16p    |       219 |  14.10x |    21.6 /    25.5 us |   164.7 /   247.4 us | —
+256 KiB / 64p   |       149 |  37.85x |    55.8 /    93.4 us |   294.8 /   586.5 us | —
+512 KiB / 128p  |       109 |  54.77x |     5.1 /   178.1 us |     5.8 /   550.5 us | —
+1 MiB / 256p    |        78 |  75.44x |     4.7 /   360.7 us |     5.2 /  1223.8 us | —
+4 MiB / 1024p   |        40 | 125.04x |     4.4 /  1535.8 us |     4.8 /  3444.2 us | —
+8 MiB / 2048p   |        28 | 179.25x |     4.5 /  2605.7 us |     4.6 /  5063.4 us | —
+```
+
+```text
+--- Suite 2a: fetch_unit sequential 16.0 MiB cold fault (8 MiB blob_cap Full; BlobReads/ReadAmp from LocalDirStore) ---
+fetch_unit      | BlobReads | ReadAmp |    LocalDirStore |           MockS3 |           AWS S3
+----------------+-----------+---------+------------------+------------------+-----------------
+64 KiB / 16p    |       256 |   1.00x |          6.72 ms |         46.94 ms |                —
+256 KiB / 64p   |        64 |   1.00x |          6.11 ms |         23.72 ms |                —
+512 KiB / 128p  |        32 |   1.00x |          5.19 ms |         16.65 ms |                —
+1 MiB / 256p    |        16 |   1.00x |          5.77 ms |         15.53 ms |                —
+4 MiB / 1024p   |         4 |   1.00x |          6.65 ms |         15.26 ms |                —
+8 MiB / 2048p   |         2 |   1.00x |          7.87 ms |         14.09 ms |                —
+
+--- Suite 2b: fetch_unit random 256-page cold fault p50 / p95 per 4 KiB fault (BlobReads and fetched / distinct touched bytes from LocalDirStore) ---
+fetch_unit      | BlobReads | ReadAmp | LocalDirStore        | MockS3               | AWS S3
+----------------+-----------+---------+----------------------+----------------------+---------------------
+64 KiB / 16p    |       219 |  14.10x |    21.5 /    26.3 us |   161.8 /   186.9 us | —
+256 KiB / 64p   |       149 |  37.85x |    66.2 /    95.1 us |   281.4 /   546.0 us | —
+512 KiB / 128p  |       109 |  54.77x |     5.2 /   180.3 us |     5.5 /   525.7 us | —
+1 MiB / 256p    |        78 |  75.44x |     4.9 /   367.0 us |     5.1 /  1198.6 us | —
+4 MiB / 1024p   |        40 | 125.04x |     4.5 /  1511.1 us |     4.6 /  3464.8 us | —
+8 MiB / 2048p   |        28 | 179.25x |     4.6 /  2721.3 us |     4.5 /  5164.7 us | —
+```
+
+
+## Shared anonymous memory: no copy of unchanged pages inside the stop (#1744)
+
+Before this change capture copied every page of every shared anonymous mapping (`MAP_SHARED | MAP_ANONYMOUS`) into heap buffers inside the stop, on every snapshot, and a delta read all of them again to compare. The change: a `Stop` or `Move` snapshot, which keeps the world stopped through commit, pins the extents and copies nothing; a live delta copies only the pages that the dirty set and the lineage cannot prove unchanged; restore records the extent of each restored page and leaves it clean. This section compares `snapshot_delta_bench` Sections 6 and 6b before and after, in one session on one host.
+
+### Commits, command, toolchain, and machine
+
+- **After:** commit `652dfb82` (branch `kernel/shared-anon-stw`: the change merged with `main` at `565ec744`). The tree that was built was checked file by file against that commit.
+- **Before:** commit `ce6a92e0` (branch `kernel/shared-anon-stw-bench-base`: `main` at `565ec744`, plus only `crates/rvisor-warden-snapshot/benches/snapshot_delta_bench.rs` from `652dfb82` without the line `stop_opts.world_stays_stopped_through_commit = true;`, an option that does not exist before the change).
+- **What differs between the two sides:** the change itself (`crates/rvisor-warden-snapshot/src/capture.rs`, `src/restore.rs`, `crates/rvisor-kernel-frames/src/pool.rs`, one line of `crates/rvisor-warden/src/snapshot.rs` that the benchmark does not link) and that one line of the benchmark. Everything else, including `Cargo.lock` (the committed one on both sides), is the same.
+- **Command (in each checkout):**
+  `cargo bench -p rvisor-warden-snapshot --bench snapshot_delta_bench -- shared-anon`
+  Each checkout built its bench binary once beforehand, then the two binaries ran back to back for three rounds alternating before, after. All six runs exited `0`.
+- **Toolchain and build profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `cargo 1.100.0 (3acc79c0c 2026-11-05)`, `bench` profile (`optimized`).
+- **Machine:** Intel Xeon 6975P-C (1 socket, 96 cores / 192 threads, `x86_64`, KVM full virtualization), 371 GiB RAM (`389779200 kB` `MemTotal`, no swap), Ubuntu 24.04.5 LTS, `Linux 7.0.0-1017-aws x86_64`, temporary directory (`/tmp`) on `ext4`. Shared host under load from other builds and tests during all six runs.
+
+### Load (`/proc/loadavg`, 1, 5 and 15 minutes) per run
+
+| Run | Finished (UTC) | Load before | Load after | Exit |
+|---|---|---|---|---|
+| Before run 1 | `2026-12-02T06:38:27Z` | `8.67 11.96 11.25` | `6.89 11.12 11.19` | `0` |
+| After run 1 | `2026-12-02T06:40:37Z` | `6.89 11.12 11.19` | `10.11 12.15 11.64` | `0` |
+| Before run 2 | `2026-12-02T06:43:22Z` | `10.11 12.15 11.64` | `4.61 8.90 10.48` | `0` |
+| After run 2 | `2026-12-02T06:45:31Z` | `4.61 8.90 10.48` | `10.36 9.23 10.36` | `0` |
+| Before run 3 | `2026-12-02T06:48:28Z` | `10.36 9.23 10.36` | `8.05 9.45 10.33` | `0` |
+| After run 3 | `2026-12-02T06:50:42Z` | `8.05 9.45 10.33` | `6.72 8.38 9.82` | `0` |
+
+### Rows and columns
+
+The cases and columns are those of "Shared anonymous memory across a restore (#1726)" above, with these additions in Section 6b:
+
+- **`shared-anon (live)`** now also has a `1% rewritten` workload: a fresh sandbox, a full snapshot, 1 % of the pages rewritten, then the timed live delta.
+- **`shared-anon (stop)`**, workload `full (stop)`: a fresh fork-shaped sandbox and one full snapshot taken the way `Stop` takes it (`prepare_snapshot_stopped`, the world kept stopped through `commit_to_store`). `STW Pause` is the capture phase and `Commit` the commit phase; the guest is stopped for both, so their sum is the stop a `Stop` or `Move` costs.
+
+In the summary tables below each cell is the median of the three runs' medians with the lowest and highest of the three in brackets, and a row is called `faster` or `slower` only when the gap between the two medians is wider than the wider of the two spreads; otherwise `undecided`. Byte counts were identical in all three runs of a side.
+
+### Section 6b: delta and stop snapshots, before and after
+
+| case | workload | stop, ms: before | after | | commit, ms: before | after | | bytes read: before | after | bytes written: before | after |
+|---|---|---:|---:|---|---:|---:|---|---:|---:|---:|---:|
+| 16 MiB dense  shared-anon | nothing written | 3.198 (3.177 .. 3.211) | 0.130 (0.127 .. 0.131) | faster | 3.416 (3.400 .. 3.437) | 0.280 (0.265 .. 0.300) | faster | 16777216 | 0 | 262 | 262 |
+| 16 MiB dense  shared-anon | 1% rewritten | 3.176 (3.164 .. 3.199) | 0.178 (0.177 .. 0.179) | faster | 3.731 (3.728 .. 3.750) | 0.637 (0.609 .. 0.645) | faster | 16777510 | 168230 | 171259 | 171259 |
+| 16 MiB dense  shared-anon (live) | nothing written | 1.761 (1.756 .. 1.769) | 0.082 (0.081 .. 0.092) | faster | 3.430 (3.384 .. 5.873) | 0.241 (0.240 .. 0.242) | faster | 16777216 | 0 | 262 | 262 |
+| 16 MiB dense  shared-anon (live) | 1% rewritten | 1.746 (1.745 .. 1.750) | 0.138 (0.136 .. 0.149) | faster | 5.840 (3.800 .. 7.304) | 0.625 (0.622 .. 0.641) | faster | 16777510 | 168230 | 171259 | 171259 |
+| 16 MiB dense  shared-anon (stop) | full (stop) | 4.407 (4.380 .. 4.415) | 0.239 (0.235 .. 0.241) | faster | 12.836 (12.550 .. 17.027) | 10.540 (10.535 .. 15.134) | undecided | 0 | 0 | 16777638 | 16777638 |
+| 16 MiB sparse shared-anon | nothing written | 4.138 (4.089 .. 4.141) | 0.079 (0.078 .. 0.081) | faster | 1.500 (1.467 .. 1.526) | 0.277 (0.258 .. 0.297) | faster | 167936 | 0 | 262 | 262 |
+| 16 MiB sparse shared-anon | 1% rewritten | 4.113 (4.111 .. 4.149) | 0.083 (0.081 .. 0.109) | faster | 1.609 (1.594 .. 1.627) | 0.381 (0.379 .. 0.392) | faster | 171144 | 7304 | 7432 | 7432 |
+| 16 MiB sparse shared-anon (live) | nothing written | 1.750 (1.744 .. 1.801) | 0.085 (0.083 .. 0.087) | faster | 1.625 (1.623 .. 3.652) | 0.244 (0.229 .. 0.257) | undecided | 167936 | 0 | 262 | 262 |
+| 16 MiB sparse shared-anon (live) | 1% rewritten | 1.726 (1.715 .. 1.792) | 0.090 (0.090 .. 0.093) | faster | 1.774 (1.757 .. 3.061) | 0.370 (0.366 .. 0.373) | faster | 171144 | 7304 | 7432 | 7432 |
+| 16 MiB sparse shared-anon (stop) | full (stop) | 4.143 (4.111 .. 4.174) | 0.013 (0.012 .. 0.014) | faster | 3.598 (3.168 .. 5.938) | 3.430 (3.414 .. 3.477) | undecided | 0 | 0 | 172119 | 172119 |
+| 16 MiB sparse shared-anon (unforked) | nothing written | 0.266 (0.245 .. 0.272) | 0.061 (0.060 .. 0.063) | faster | 0.375 (0.369 .. 1.661) | 0.121 (0.119 .. 2.272) | undecided | 167936 | 0 | 4061 | 4061 |
+| 16 MiB sparse shared-anon (unforked) | 1% rewritten | 0.252 (0.245 .. 0.256) | 0.062 (0.058 .. 0.064) | faster | 1.516 (0.489 .. 2.453) | 0.218 (0.201 .. 0.224) | undecided | 170775 | 6935 | 10862 | 10862 |
+| 256 MiB dense  shared-anon | nothing written | 113.784 (113.331 .. 116.917) | 3.564 (3.125 .. 3.623) | faster | 100.242 (97.383 .. 100.354) | 5.353 (4.991 .. 5.405) | faster | 268435456 | 0 | 262 | 262 |
+| 256 MiB dense  shared-anon | 1% rewritten | 113.331 (111.237 .. 114.782) | 5.675 (5.277 .. 5.797) | faster | 104.754 (100.435 .. 105.170) | 9.552 (9.393 .. 9.892) | faster | 268438737 | 2690257 | 2735662 | 2735662 |
+| 256 MiB dense  shared-anon (live) | nothing written | 104.384 (100.268 .. 109.552) | 4.677 (4.405 .. 5.699) | faster | 95.868 (93.989 .. 190.985) | 5.108 (4.952 .. 5.251) | undecided | 268435456 | 0 | 262 | 262 |
+| 256 MiB dense  shared-anon (live) | 1% rewritten | 103.597 (102.759 .. 107.364) | 7.552 (6.583 .. 8.218) | faster | 101.643 (99.096 .. 104.581) | 14.389 (14.354 .. 15.166) | faster | 268438737 | 2690257 | 2735662 | 2735662 |
+| 256 MiB dense  shared-anon (stop) | full (stop) | 109.615 (104.832 .. 111.344) | 4.057 (4.027 .. 4.067) | faster | 234.177 (215.233 .. 257.239) | 246.592 (242.744 .. 313.878) | undecided | 0 | 0 | 268437858 | 268437858 |
+| 256 MiB sparse shared-anon | nothing written | 105.767 (102.252 .. 111.229) | 2.915 (2.599 .. 3.027) | faster | 53.254 (51.720 .. 55.871) | 5.396 (4.958 .. 5.758) | faster | 2686976 | 0 | 262 | 262 |
+| 256 MiB sparse shared-anon | 1% rewritten | 107.522 (99.286 .. 109.824) | 2.988 (2.936 .. 3.001) | faster | 53.366 (49.364 .. 56.057) | 5.572 (5.423 .. 5.764) | faster | 2709838 | 51534 | 50655 | 50655 |
+| 256 MiB sparse shared-anon (live) | nothing written | 103.031 (96.514 .. 103.625) | 2.627 (2.548 .. 2.872) | faster | 51.452 (47.588 .. 58.693) | 4.333 (4.278 .. 4.783) | faster | 2686976 | 0 | 262 | 262 |
+| 256 MiB sparse shared-anon (live) | 1% rewritten | 102.318 (96.721 .. 102.410) | 2.715 (2.689 .. 3.103) | faster | 51.549 (48.202 .. 51.716) | 4.578 (4.560 .. 5.265) | faster | 2709838 | 51534 | 50655 | 50655 |
+| 256 MiB sparse shared-anon (stop) | full (stop) | 103.244 (98.361 .. 106.481) | 0.058 (0.056 .. 0.074) | faster | 81.191 (76.345 .. 252.126) | 91.791 (87.312 .. 105.321) | undecided | 0 | 0 | 2748663 | 2748663 |
+| 256 MiB sparse shared-anon (unforked) | nothing written | 5.198 (4.909 .. 6.331) | 0.842 (0.830 .. 0.846) | faster | 7.153 (6.841 .. 7.558) | 0.872 (0.860 .. 0.929) | faster | 2686976 | 0 | 61871 | 61871 |
+| 256 MiB sparse shared-anon (unforked) | 1% rewritten | 5.510 (4.906 .. 6.112) | 0.859 (0.857 .. 0.874) | faster | 7.595 (7.207 .. 7.859) | 1.309 (1.306 .. 1.349) | faster | 2708226 | 49922 | 110228 | 110228 |
+| 1024 MiB dense  shared-anon | nothing written | 431.079 (430.418 .. 444.965) | 26.082 (26.010 .. 26.269) | faster | 414.204 (407.990 .. 425.096) | 26.500 (21.336 .. 26.512) | faster | 1073741824 | 0 | 262 | 262 |
+| 1024 MiB dense  shared-anon | 1% rewritten | 434.162 (431.169 .. 444.929) | 47.756 (47.752 .. 48.076) | faster | 428.708 (421.783 .. 437.568) | 45.011 (39.319 .. 45.756) | faster | 1073750596 | 10748484 | 10933715 | 10933715 |
+| 1024 MiB dense  shared-anon (live) | nothing written | 396.688 (383.929 .. 421.981) | 27.626 (27.349 .. 27.773) | faster | 403.014 (392.569 .. 429.595) | 24.951 (24.613 .. 25.648) | faster | 1073741824 | 0 | 262 | 262 |
+| 1024 MiB dense  shared-anon (live) | 1% rewritten | 399.102 (385.632 .. 421.425) | 51.141 (50.491 .. 51.550) | faster | 425.682 (409.038 .. 442.253) | 46.160 (45.821 .. 48.634) | faster | 1073750596 | 10748484 | 10933715 | 10933715 |
+| 1024 MiB dense  shared-anon (stop) | full (stop) | 422.857 (408.555 .. 443.446) | 17.313 (17.295 .. 17.367) | faster | 909.359 (886.084 .. 957.129) | 1012.960 (942.519 .. 1025.212) | slower | 0 | 0 | 1073750724 | 1073750724 |
+| 1024 MiB sparse shared-anon | nothing written | 408.663 (404.080 .. 432.103) | 19.938 (19.916 .. 20.223) | faster | 229.693 (228.712 .. 248.028) | 26.328 (26.000 .. 26.787) | faster | 10739712 | 0 | 262 | 262 |
+| 1024 MiB sparse shared-anon | 1% rewritten | 408.129 (403.845 .. 426.224) | 21.064 (20.343 .. 21.280) | faster | 230.953 (229.936 .. 252.984) | 27.994 (27.598 .. 28.652) | faster | 10823580 | 194460 | 194588 | 194588 |
+| 1024 MiB sparse shared-anon (live) | nothing written | 410.229 (400.744 .. 415.758) | 27.099 (18.736 .. 27.367) | faster | 231.766 (230.267 .. 251.788) | 25.478 (24.713 .. 26.494) | faster | 10739712 | 0 | 262 | 262 |
+| 1024 MiB sparse shared-anon (live) | 1% rewritten | 410.196 (398.379 .. 413.799) | 28.665 (20.379 .. 29.245) | faster | 233.953 (230.884 .. 253.009) | 27.292 (26.942 .. 28.974) | faster | 10823580 | 194460 | 194588 | 194588 |
+| 1024 MiB sparse shared-anon (stop) | full (stop) | 415.136 (411.546 .. 426.012) | 0.202 (0.200 .. 0.204) | faster | 372.830 (356.608 .. 383.095) | 402.923 (378.814 .. 424.153) | undecided | 0 | 0 | 10985408 | 10985408 |
+
+### Stop snapshots: capture plus commit, ms
+
+Per run, the sum of the two medians of each `(stop)` row; then the median and range of the three sums.
+
+| case | before | after | |
+|---|---:|---:|---|
+| 16 MiB dense  shared-anon (stop) | 17.243 (16.965 .. 21.407) | 10.776 (10.775 .. 15.373) | faster |
+| 16 MiB sparse shared-anon (stop) | 7.741 (7.342 .. 10.049) | 3.444 (3.427 .. 3.489) | faster |
+| 256 MiB dense  shared-anon (stop) | 345.521 (320.065 .. 366.854) | 250.659 (246.771 .. 317.935) | faster |
+| 256 MiB sparse shared-anon (stop) | 187.672 (174.706 .. 355.370) | 91.849 (87.368 .. 105.395) | undecided |
+| 1024 MiB dense  shared-anon (stop) | 1352.805 (1294.639 .. 1379.986) | 1030.327 (959.832 .. 1042.507) | faster |
+| 1024 MiB sparse shared-anon (stop) | 794.641 (771.744 .. 798.842) | 403.127 (379.014 .. 424.355) | faster |
+
+### Section 6: restore, before and after
+
+| case | restore, ms: before | after | | bytes read: before | after |
+|---|---:|---:|---|---:|---:|
+| 16 MiB dense  shared-anon | 12.353 (12.344 .. 12.403) | 12.085 (12.048 .. 12.233) | faster | 16777638 | 16777638 |
+| 16 MiB sparse shared-anon | 7.979 (7.933 .. 8.287) | 7.797 (1.562 .. 7.949) | undecided | 172119 | 172119 |
+| 16 MiB sparse shared-anon (unforked) | 0.431 (0.421 .. 0.441) | 0.415 (0.392 .. 0.431) | undecided | 176668 | 176668 |
+| 256 MiB dense  shared-anon | 240.143 (236.007 .. 247.708) | 233.350 (230.275 .. 237.162) | undecided | 268437858 | 268437858 |
+| 256 MiB sparse shared-anon | 174.640 (169.727 .. 175.310) | 170.955 (169.712 .. 176.576) | undecided | 2748663 | 2748663 |
+| 256 MiB sparse shared-anon (unforked) | 9.552 (8.627 .. 10.513) | 7.807 (7.788 .. 8.661) | undecided | 2823220 | 2823220 |
+| 1024 MiB dense  shared-anon | 955.527 (942.832 .. 992.980) | 972.932 (946.088 .. 1361.629) | undecided | 1073750724 | 1073750724 |
+| 1024 MiB sparse shared-anon | 696.430 (695.303 .. 739.725) | 696.277 (693.039 .. 701.648) | undecided | 10985408 | 10985408 |
+
+### What was decided
+
+- **Time inside the stop for a live snapshot** (`STW Pause`, the restored and `(live)` rows): faster on every row, by the size of the unchanged shared memory. At 1024 MiB dense with nothing written a live delta's stop went from about 400 ms to about 27 ms; with 1 % rewritten to about 51 ms. Settled.
+- **Bytes read by a delta:** a delta with nothing written reads 0 bytes where it read the whole object, and with 1 % rewritten reads about 1 % of it. Bytes written are unchanged on every row. Settled; these counts do not vary between runs.
+- **Commit time of a delta:** faster on every row where the gap exceeds the spread, undecided on the rows marked so, none slower.
+- **`Stop` and `Move`:** the capture phase no longer scales with shared memory (1024 MiB dense: about 423 ms to about 17 ms). The commit phase of the same snapshot is slower on the 1024 MiB dense row (about 909 ms to about 1013 ms) and undecided on the other `(stop)` rows: commit now reads the pinned extent page by page where it read one heap copy. The guest is stopped for both phases; the table of sums above says where the total is decided. The pin is kept; the per-page read in commit is the next thing to look at for `Stop`.
+- **Restore:** see the table; where a row is marked `faster` or `slower` the gap exceeded the spread in this session, and nothing in the change is expected to move restore time except the clear of the dirty bits.
+
+The benchmark's printed "Dirty-bit note" in the raw output below describes the behaviour before the change; the commit that adds this record replaces that printed note and changes no measured code.
+
+### Raw output
+
+The six runs in the order they ran. Each block is the benchmark's own output; the wrapper's load and exit lines are in the table above.
+
+#### Before run 1
+
+```text
+=== rvisor-warden-snapshot Issue #100 & M3 Benchmark (3 trials, medians & [min..max] spread) ===
+
+--- Section 6: Shared anonymous memory across a restore (LocalDirStore, 5 trials, cold) ---
+Shape: `shared-anon` builds one full-mapping extent (post-`fork` shape: fork materialises every gap); `shared-anon (unforked)` faults 1-in-100 pages via mmap+copy_out (single process: objects only for resident ranges).
+Case                                   | Restore [ms]                  |   RestReadB | ResFrames | Touch [ms]                    | Restore+Touch [ms]           
+---------------------------------------+-------------------------------+-------------+-----------+-------------------------------+------------------------------
+  16 MiB dense  shared-anon            |   12.403 [  12.205..  15.914] |    16777638 |      4096 |    0.379 [   0.366..   0.396] |   12.798 [  12.582..  16.294]
+  16 MiB dense  private-anon           |    0.051 [   0.050..   1.058] |         246 |         0 |    3.481 [   3.414..   8.862] |    3.532 [   3.465..   9.920]
+  16 MiB sparse shared-anon            |    8.287 [   8.000..   9.834] |      172119 |      4096 |    0.005 [   0.004..   0.006] |    8.292 [   8.005..   9.841]
+  16 MiB sparse private-anon           |    0.032 [   0.027..   0.055] |         246 |         0 |    0.105 [   0.102..   0.246] |    0.137 [   0.129..   0.300]
+  16 MiB sparse shared-anon (unforked) |    0.421 [   0.401..   0.627] |      176668 |       656 |    0.006 [   0.006..   0.007] |    0.427 [   0.407..   0.633]
+  16 MiB alloc_extent (cal)            |    7.329 [   4.681..   7.943] |           - |      4096 | -                             | -                            
+ 256 MiB dense  shared-anon            |  247.708 [ 244.583.. 251.032] |   268437858 |     65536 |    8.517 [   7.826..   9.688] |  255.808 [ 252.409.. 259.706]
+ 256 MiB dense  private-anon           |    0.100 [   0.090..   0.158] |         246 |         0 |  105.006 [ 104.422.. 112.316] |  105.106 [ 104.581.. 112.444]
+ 256 MiB sparse shared-anon            |  175.310 [ 174.695.. 176.283] |     2748663 |     65536 |    0.185 [   0.178..   0.209] |  175.502 [ 174.872.. 176.467]
+ 256 MiB sparse private-anon           |    0.042 [   0.039..   0.097] |         246 |         0 |    3.259 [   3.194..   3.964] |    3.304 [   3.234..   4.061]
+ 256 MiB sparse shared-anon (unforked) |   10.513 [   9.067..  12.313] |     2823220 |     10496 |    0.200 [   0.164..   0.228] |   10.676 [   9.285..  12.513]
+ 256 MiB alloc_extent (cal)            |  110.702 [ 110.330.. 117.877] |           - |     65536 | -                             | -                            
+1024 MiB dense  shared-anon            |  992.980 [ 981.477.. 998.555] |  1073750724 |    262144 |   33.387 [  32.968..  33.505] | 1026.139 [1014.864..1032.060]
+1024 MiB dense  private-anon           |    0.109 [   0.101..   0.114] |         246 |         0 |  458.889 [ 454.096.. 476.404] |  458.990 [ 454.210.. 476.513]
+1024 MiB sparse shared-anon            |  739.725 [ 717.973.. 747.736] |    10985408 |    262144 |    0.718 [   0.674..   0.760] |  740.466 [ 718.647.. 748.496]
+1024 MiB sparse private-anon           |    0.053 [   0.050..   0.116] |         246 |         0 |   15.402 [  13.679..  18.443] |   15.455 [  13.729..  18.558]
+1024 MiB alloc_extent (cal)            |  714.280 [ 713.676.. 718.836] |           - |    262144 | -                             | -                            
+Calibration note: `alloc_extent (cal)` times ExtentPool::alloc_extent alone (timer stopped before release_range; fresh pool per trial). BenchHost::alloc_region allocates both `pages` and `baseline` (2x extent size) via __rust_alloc and eagerly zeroes every 4 KiB page of both buffers. This row shows the order of the harness's allocation cost inside a full-mapping `shared-anon` Restore; it is not a term to subtract: it varies between runs, has been seen above a Restore of the same size at 1024 MiB, and at 16 MiB has been seen both near a Restore and far below one.
+Unforked manifest ( 16 MiB sparse): 41 shared-anon objects, total 2686976 B (656 pages, 16.0% of 16 MiB); 82 VMAs (41 backed, 41 demand-zero gaps)
+Unforked manifest (256 MiB sparse): 656 shared-anon objects, total 42991616 B (10496 pages, 16.0% of 256 MiB); 1312 VMAs (656 backed, 656 demand-zero gaps)
+
+--- Section 6b: Delta after restore (LocalDirStore, 5 trials, filter_false_dirty=on) ---
+Workload note: `nothing written` and `1% rewritten` each run as the first delta on a fresh restore per trial (`(live)` runs as the first delta after a fresh full snapshot on a fresh sandbox per trial); for sparse cases `1% rewritten` rewrites 1 in 100 of the pages that were written, not of the mapping.
+Dirty-bit note: when restore populates a shared-anon extent via ExtentPool::copy_to_guest, every restored non-zero page remains marked software-dirty in ExtentPool and is drained during STW on the first post-restore delta, whereas a never-restored `(live)` sandbox's prior full snapshot already drained those bits. At 16 MiB the restored rows have been slower than `(live)` even for the sparse object, which has few dirty pages; the cause of that is not established.
+Case                                   | Workload        | STW Pause [ms]                | Commit [ms]                   |       ReadB |      WriteB
+---------------------------------------+-----------------+-------------------------------+-------------------------------+-------------+------------
+  16 MiB dense  shared-anon            | nothing written |    3.198 [   3.152..   3.607] |    3.416 [   3.378..   3.742] |    16777216 |         262
+  16 MiB dense  shared-anon            | 1% rewritten    |    3.164 [   3.163..   3.233] |    3.731 [   3.726..   3.792] |    16777510 |      171259
+  16 MiB dense  private-anon           | nothing written |    0.008 [   0.008..   0.009] |    0.071 [   0.070..   0.080] |           0 |         246
+  16 MiB dense  private-anon           | 1% rewritten    |    0.160 [   0.153..   0.179] |    0.448 [   0.410..   0.470] |      168390 |      171243
+  16 MiB dense  shared-anon (live)     | nothing written |    1.756 [   1.746..   2.411] |    3.430 [   3.351..   6.146] |    16777216 |         262
+  16 MiB dense  shared-anon (live)     | 1% rewritten    |    1.746 [   1.743..   1.768] |    3.800 [   3.708..   8.395] |    16777510 |      171259
+  16 MiB dense  shared-anon (stop)     | full (stop)     |    4.407 [   4.366..   4.423] |   12.836 [  12.169..  18.601] |           0 |    16777638
+  16 MiB sparse shared-anon            | nothing written |    4.138 [   4.134..   6.373] |    1.526 [   1.494..   2.202] |      167936 |         262
+  16 MiB sparse shared-anon            | 1% rewritten    |    4.149 [   4.104..   5.499] |    1.627 [   1.586..   1.866] |      171144 |        7432
+  16 MiB sparse private-anon           | nothing written |    0.007 [   0.005..   0.010] |    0.044 [   0.039..   0.057] |           0 |         246
+  16 MiB sparse private-anon           | 1% rewritten    |    0.006 [   0.005..   0.007] |    0.127 [   0.117..   0.150] |       12298 |        7076
+  16 MiB sparse shared-anon (live)     | nothing written |    1.750 [   1.716..   1.957] |    1.623 [   1.592..   4.706] |      167936 |         262
+  16 MiB sparse shared-anon (live)     | 1% rewritten    |    1.726 [   1.704..   1.739] |    1.774 [   1.746..   4.580] |      171144 |        7432
+  16 MiB sparse shared-anon (stop)     | full (stop)     |    4.174 [   4.150..   4.214] |    3.168 [   3.076..   5.442] |           0 |      172119
+  16 MiB sparse shared-anon (unforked) | nothing written |    0.245 [   0.244..   0.274] |    0.375 [   0.373..   2.518] |      167936 |        4061
+  16 MiB sparse shared-anon (unforked) | 1% rewritten    |    0.245 [   0.243..   0.280] |    0.489 [   0.475..   0.504] |      170775 |       10862
+ 256 MiB dense  shared-anon            | nothing written |  113.331 [ 112.718.. 114.578] |  100.242 [  99.970.. 104.125] |   268435456 |         262
+ 256 MiB dense  shared-anon            | 1% rewritten    |  113.331 [ 111.584.. 114.840] |  105.170 [ 104.597.. 107.446] |   268438737 |     2735662
+ 256 MiB dense  private-anon           | nothing written |    0.010 [   0.010..   0.016] |    0.101 [   0.091..   0.116] |           0 |         246
+ 256 MiB dense  private-anon           | 1% rewritten    |    2.847 [   2.779..   2.941] |    5.422 [   5.200..   5.665] |     2692397 |     2735646
+ 256 MiB dense  shared-anon (live)     | nothing written |  109.552 [ 101.770.. 166.033] |  190.985 [  94.454.. 272.875] |   268435456 |         262
+ 256 MiB dense  shared-anon (live)     | 1% rewritten    |  103.597 [  99.575.. 179.933] |  104.581 [ 101.148.. 176.937] |   268438737 |     2735662
+ 256 MiB dense  shared-anon (stop)     | full (stop)     |  111.344 [ 108.696.. 159.105] |  234.177 [ 221.784.. 418.867] |           0 |   268437858
+ 256 MiB sparse shared-anon            | nothing written |  111.229 [ 110.159.. 111.984] |   55.871 [  54.395..  56.469] |     2686976 |         262
+ 256 MiB sparse shared-anon            | 1% rewritten    |  109.824 [ 107.069.. 111.897] |   53.366 [  50.735..  56.056] |     2709838 |       50655
+ 256 MiB sparse private-anon           | nothing written |    0.009 [   0.009..   0.013] |    0.069 [   0.067..   0.081] |           0 |         246
+ 256 MiB sparse private-anon           | 1% rewritten    |    0.009 [   0.009..   0.010] |    0.506 [   0.493..   0.524] |       90033 |       59293
+ 256 MiB sparse shared-anon (live)     | nothing written |  103.031 [  99.908.. 104.634] |   51.452 [  47.852..  55.141] |     2686976 |         262
+ 256 MiB sparse shared-anon (live)     | 1% rewritten    |  102.410 [ 101.926.. 108.621] |   51.716 [  49.918..  56.559] |     2709838 |       50655
+ 256 MiB sparse shared-anon (stop)     | full (stop)     |  106.481 [ 105.756.. 109.474] |   81.191 [  79.658..  83.950] |           0 |     2748663
+ 256 MiB sparse shared-anon (unforked) | nothing written |    6.331 [   5.552..   7.541] |    7.558 [   7.418..   7.791] |     2686976 |       61871
+ 256 MiB sparse shared-anon (unforked) | 1% rewritten    |    6.112 [   5.670..   7.141] |    7.859 [   7.745..   8.089] |     2708226 |      110228
+1024 MiB dense  shared-anon            | nothing written |  444.965 [ 443.616.. 450.198] |  425.096 [ 421.588.. 426.668] |  1073741824 |         262
+1024 MiB dense  shared-anon            | 1% rewritten    |  444.929 [ 441.672.. 445.980] |  437.568 [ 436.197.. 439.352] |  1073750596 |    10933715
+1024 MiB dense  private-anon           | nothing written |    0.012 [   0.012..   0.014] |    0.100 [   0.097..   0.102] |           0 |         246
+1024 MiB dense  private-anon           | 1% rewritten    |   12.058 [  11.968..  12.236] |   20.764 [  20.652..  22.461] |    10757122 |    10933699
+1024 MiB dense  shared-anon (live)     | nothing written |  421.981 [ 419.515.. 430.117] |  429.595 [ 410.714.. 431.729] |  1073741824 |         262
+1024 MiB dense  shared-anon (live)     | 1% rewritten    |  421.425 [ 419.342.. 437.651] |  442.253 [ 441.266.. 446.891] |  1073750596 |    10933715
+1024 MiB dense  shared-anon (stop)     | full (stop)     |  443.446 [ 442.831.. 456.826] |  909.359 [ 892.073.. 959.532] |           0 |  1073750724
+1024 MiB sparse shared-anon            | nothing written |  432.103 [ 428.394.. 437.860] |  248.028 [ 244.134.. 249.829] |    10739712 |         262
+1024 MiB sparse shared-anon            | 1% rewritten    |  426.224 [ 425.612.. 438.455] |  252.984 [ 245.280.. 261.587] |    10823580 |      194588
+1024 MiB sparse private-anon           | nothing written |    0.009 [   0.008..   0.014] |    0.082 [   0.080..   0.106] |           0 |         246
+1024 MiB sparse private-anon           | 1% rewritten    |    0.017 [   0.016..   0.018] |    1.679 [   1.636..   1.700] |      346539 |      227711
+1024 MiB sparse shared-anon (live)     | nothing written |  415.758 [ 409.551.. 424.232] |  251.788 [ 246.757.. 269.597] |    10739712 |         262
+1024 MiB sparse shared-anon (live)     | 1% rewritten    |  413.799 [ 409.137.. 426.158] |  253.009 [ 247.157.. 268.096] |    10823580 |      194588
+1024 MiB sparse shared-anon (stop)     | full (stop)     |  426.012 [ 424.134.. 431.370] |  372.830 [ 359.629.. 417.458] |           0 |    10985408
+```
+
+#### After run 1
+
+```text
+=== rvisor-warden-snapshot Issue #100 & M3 Benchmark (3 trials, medians & [min..max] spread) ===
+
+--- Section 6: Shared anonymous memory across a restore (LocalDirStore, 5 trials, cold) ---
+Shape: `shared-anon` builds one full-mapping extent (post-`fork` shape: fork materialises every gap); `shared-anon (unforked)` faults 1-in-100 pages via mmap+copy_out (single process: objects only for resident ranges).
+Case                                   | Restore [ms]                  |   RestReadB | ResFrames | Touch [ms]                    | Restore+Touch [ms]           
+---------------------------------------+-------------------------------+-------------+-----------+-------------------------------+------------------------------
+  16 MiB dense  shared-anon            |   12.048 [   7.474..  15.817] |    16777638 |      4096 |    0.373 [   0.371..   0.495] |   12.419 [   7.847..  16.312]
+  16 MiB dense  private-anon           |    0.048 [   0.046..   0.059] |         246 |         0 |    3.369 [   3.288..   3.397] |    3.416 [   3.335..   3.456]
+  16 MiB sparse shared-anon            |    7.797 [   4.877..   8.307] |      172119 |      4096 |    0.005 [   0.004..   0.006] |    7.802 [   4.882..   8.313]
+  16 MiB sparse private-anon           |    0.033 [   0.027..   0.053] |         246 |         0 |    0.111 [   0.102..   0.198] |    0.144 [   0.129..   0.251]
+  16 MiB sparse shared-anon (unforked) |    0.415 [   0.411..   0.655] |      176668 |       656 |    0.006 [   0.006..   0.007] |    0.421 [   0.417..   0.662]
+  16 MiB alloc_extent (cal)            |    5.025 [   4.590..   7.848] |           - |      4096 | -                             | -                            
+ 256 MiB dense  shared-anon            |  237.162 [ 235.498.. 238.414] |   268437858 |     65536 |    8.393 [   8.010..   9.073] |  245.996 [ 243.509.. 247.373]
+ 256 MiB dense  private-anon           |    0.094 [   0.086..   0.119] |         246 |         0 |   99.497 [  99.384..  99.801] |   99.611 [  99.476..  99.896]
+ 256 MiB sparse shared-anon            |  170.955 [ 170.526.. 171.857] |     2748663 |     65536 |    0.140 [   0.138..   0.149] |  171.094 [ 170.675.. 172.005]
+ 256 MiB sparse private-anon           |    0.042 [   0.039..   0.092] |         246 |         0 |    3.194 [   3.090..   3.830] |    3.236 [   3.130..   3.921]
+ 256 MiB sparse shared-anon (unforked) |    8.661 [   7.995..  12.296] |     2823220 |     10496 |    0.154 [   0.145..   0.215] |    8.813 [   8.160..  12.511]
+ 256 MiB alloc_extent (cal)            |  169.134 [ 166.929.. 184.348] |           - |     65536 | -                             | -                            
+1024 MiB dense  shared-anon            |  972.932 [ 947.887.. 982.646] |  1073750724 |    262144 |   32.777 [  32.695..  35.858] | 1005.703 [ 980.664..1017.885]
+1024 MiB dense  private-anon           |    0.098 [   0.093..   0.121] |         246 |         0 |  465.489 [ 406.961.. 468.237] |  465.582 [ 407.082.. 468.335]
+1024 MiB sparse shared-anon            |  696.277 [ 690.435.. 708.067] |    10985408 |    262144 |    0.680 [   0.622..   0.718] |  696.995 [ 691.061.. 708.750]
+1024 MiB sparse private-anon           |    0.051 [   0.049..   0.100] |         246 |         0 |   13.662 [  12.583..  15.903] |   13.713 [  12.632..  16.003]
+1024 MiB alloc_extent (cal)            |  675.212 [ 668.039.. 683.909] |           - |    262144 | -                             | -                            
+Calibration note: `alloc_extent (cal)` times ExtentPool::alloc_extent alone (timer stopped before release_range; fresh pool per trial). BenchHost::alloc_region allocates both `pages` and `baseline` (2x extent size) via __rust_alloc and eagerly zeroes every 4 KiB page of both buffers. This row shows the order of the harness's allocation cost inside a full-mapping `shared-anon` Restore; it is not a term to subtract: it varies between runs, has been seen above a Restore of the same size at 1024 MiB, and at 16 MiB has been seen both near a Restore and far below one.
+Unforked manifest ( 16 MiB sparse): 41 shared-anon objects, total 2686976 B (656 pages, 16.0% of 16 MiB); 82 VMAs (41 backed, 41 demand-zero gaps)
+Unforked manifest (256 MiB sparse): 656 shared-anon objects, total 42991616 B (10496 pages, 16.0% of 256 MiB); 1312 VMAs (656 backed, 656 demand-zero gaps)
+
+--- Section 6b: Delta after restore (LocalDirStore, 5 trials, filter_false_dirty=on) ---
+Workload note: `nothing written` and `1% rewritten` each run as the first delta on a fresh restore per trial (`(live)` runs as the first delta after a fresh full snapshot on a fresh sandbox per trial); for sparse cases `1% rewritten` rewrites 1 in 100 of the pages that were written, not of the mapping.
+Dirty-bit note: when restore populates a shared-anon extent via ExtentPool::copy_to_guest, every restored non-zero page remains marked software-dirty in ExtentPool and is drained during STW on the first post-restore delta, whereas a never-restored `(live)` sandbox's prior full snapshot already drained those bits. At 16 MiB the restored rows have been slower than `(live)` even for the sparse object, which has few dirty pages; the cause of that is not established.
+Case                                   | Workload        | STW Pause [ms]                | Commit [ms]                   |       ReadB |      WriteB
+---------------------------------------+-----------------+-------------------------------+-------------------------------+-------------+------------
+  16 MiB dense  shared-anon            | nothing written |    0.131 [   0.112..   0.152] |    0.265 [   0.246..   0.272] |           0 |         262
+  16 MiB dense  shared-anon            | 1% rewritten    |    0.178 [   0.152..   0.179] |    0.637 [   0.616..   0.650] |      168230 |      171259
+  16 MiB dense  private-anon           | nothing written |    0.009 [   0.008..   0.009] |    0.063 [   0.060..   0.082] |           0 |         246
+  16 MiB dense  private-anon           | 1% rewritten    |    0.160 [   0.158..   0.180] |    0.421 [   0.401..   0.473] |      168390 |      171243
+  16 MiB dense  shared-anon (live)     | nothing written |    0.082 [   0.080..   0.114] |    0.241 [   0.229..   0.291] |           0 |         262
+  16 MiB dense  shared-anon (live)     | 1% rewritten    |    0.138 [   0.134..   0.148] |    0.625 [   0.602..   4.117] |      168230 |      171259
+  16 MiB dense  shared-anon (stop)     | full (stop)     |    0.235 [   0.233..   0.255] |   10.540 [  10.260..  16.505] |           0 |    16777638
+  16 MiB sparse shared-anon            | nothing written |    0.079 [   0.077..   0.080] |    0.258 [   0.256..   0.289] |           0 |         262
+  16 MiB sparse shared-anon            | 1% rewritten    |    0.083 [   0.081..   0.086] |    0.379 [   0.373..   0.413] |        7304 |        7432
+  16 MiB sparse private-anon           | nothing written |    0.006 [   0.005..   0.009] |    0.041 [   0.029..   0.049] |           0 |         246
+  16 MiB sparse private-anon           | 1% rewritten    |    0.005 [   0.005..   0.008] |    0.109 [   0.102..   0.131] |       12298 |        7076
+  16 MiB sparse shared-anon (live)     | nothing written |    0.083 [   0.083..   0.085] |    0.229 [   0.223..   0.242] |           0 |         262
+  16 MiB sparse shared-anon (live)     | 1% rewritten    |    0.090 [   0.087..   0.095] |    0.373 [   0.345..   0.407] |        7304 |        7432
+  16 MiB sparse shared-anon (stop)     | full (stop)     |    0.013 [   0.012..   0.013] |    3.414 [   3.303..   3.617] |           0 |      172119
+  16 MiB sparse shared-anon (unforked) | nothing written |    0.061 [   0.059..   0.078] |    0.121 [   0.107..   0.130] |           0 |        4061
+  16 MiB sparse shared-anon (unforked) | 1% rewritten    |    0.062 [   0.061..   0.063] |    0.201 [   0.197..   0.204] |        6935 |       10862
+ 256 MiB dense  shared-anon            | nothing written |    3.623 [   3.578..   5.468] |    5.405 [   5.007..   5.754] |           0 |         262
+ 256 MiB dense  shared-anon            | 1% rewritten    |    5.797 [   5.560..   9.193] |    9.892 [   9.568..  10.390] |     2690257 |     2735662
+ 256 MiB dense  private-anon           | nothing written |    0.010 [   0.008..   0.017] |    0.095 [   0.074..   2.415] |           0 |         246
+ 256 MiB dense  private-anon           | 1% rewritten    |    2.736 [   2.718..   2.767] |    6.615 [   5.080..   7.699] |     2692397 |     2735646
+ 256 MiB dense  shared-anon (live)     | nothing written |    5.699 [   2.961..   6.318] |    5.108 [   4.672..   8.431] |           0 |         262
+ 256 MiB dense  shared-anon (live)     | 1% rewritten    |    8.218 [   6.780..   9.589] |   15.166 [  10.201..  17.415] |     2690257 |     2735662
+ 256 MiB dense  shared-anon (stop)     | full (stop)     |    4.067 [   4.019..   4.142] |  246.592 [ 214.325.. 330.259] |           0 |   268437858
+ 256 MiB sparse shared-anon            | nothing written |    2.915 [   2.442..   3.511] |    5.396 [   4.875..   5.743] |           0 |         262
+ 256 MiB sparse shared-anon            | 1% rewritten    |    2.988 [   2.667..   3.381] |    5.572 [   4.869..   7.612] |       51534 |       50655
+ 256 MiB sparse private-anon           | nothing written |    0.009 [   0.008..   0.010] |    0.060 [   0.058..   0.068] |           0 |         246
+ 256 MiB sparse private-anon           | 1% rewritten    |    0.009 [   0.009..   0.011] |    0.497 [   0.465..   0.518] |       90033 |       59293
+ 256 MiB sparse shared-anon (live)     | nothing written |    2.627 [   2.548..   2.899] |    4.333 [   3.974..   4.389] |           0 |         262
+ 256 MiB sparse shared-anon (live)     | 1% rewritten    |    2.689 [   2.679..   4.353] |    4.578 [   4.264..   5.051] |       51534 |       50655
+ 256 MiB sparse shared-anon (stop)     | full (stop)     |    0.058 [   0.056..   0.061] |   91.791 [  86.181..  94.946] |           0 |     2748663
+ 256 MiB sparse shared-anon (unforked) | nothing written |    0.842 [   0.817..   1.088] |    0.929 [   0.862..   1.023] |           0 |       61871
+ 256 MiB sparse shared-anon (unforked) | 1% rewritten    |    0.874 [   0.845..   0.934] |    1.349 [   1.326..   1.374] |       49922 |      110228
+1024 MiB dense  shared-anon            | nothing written |   26.082 [  25.594..  31.333] |   26.500 [  26.075..  30.266] |           0 |         262
+1024 MiB dense  shared-anon            | 1% rewritten    |   48.076 [  47.108..  50.695] |   45.756 [  44.759..  48.841] |    10748484 |    10933715
+1024 MiB dense  private-anon           | nothing written |    0.008 [   0.008..   0.015] |    0.087 [   0.075..   0.111] |           0 |         246
+1024 MiB dense  private-anon           | 1% rewritten    |   11.935 [  11.881..  12.085] |   19.223 [  19.014..  19.563] |    10757122 |    10933699
+1024 MiB dense  shared-anon (live)     | nothing written |   27.626 [  27.498..  28.149] |   24.951 [  24.475..  28.247] |           0 |         262
+1024 MiB dense  shared-anon (live)     | 1% rewritten    |   51.141 [  50.258..  51.980] |   48.634 [  45.408.. 177.845] |    10748484 |    10933715
+1024 MiB dense  shared-anon (stop)     | full (stop)     |   17.367 [  17.246..  17.892] | 1012.960 [ 933.744..1296.404] |           0 |  1073750724
+1024 MiB sparse shared-anon            | nothing written |   19.916 [  18.959..  20.828] |   26.000 [  24.846..  26.238] |           0 |         262
+1024 MiB sparse shared-anon            | 1% rewritten    |   20.343 [  19.822..  21.129] |   27.598 [  27.477..  27.993] |      194460 |      194588
+1024 MiB sparse private-anon           | nothing written |    0.009 [   0.008..   0.010] |    0.066 [   0.062..   0.077] |           0 |         246
+1024 MiB sparse private-anon           | 1% rewritten    |    0.017 [   0.016..   0.017] |    1.637 [   1.580..   1.658] |      346539 |      227711
+1024 MiB sparse shared-anon (live)     | nothing written |   27.367 [  27.178..  27.537] |   24.713 [  21.075..  25.223] |           0 |         262
+1024 MiB sparse shared-anon (live)     | 1% rewritten    |   29.245 [  28.985..  29.386] |   27.292 [  26.743..  35.145] |      194460 |      194588
+1024 MiB sparse shared-anon (stop)     | full (stop)     |    0.200 [   0.190..   0.219] |  378.814 [ 370.843.. 388.321] |           0 |    10985408
+```
+
+#### Before run 2
+
+```text
+=== rvisor-warden-snapshot Issue #100 & M3 Benchmark (3 trials, medians & [min..max] spread) ===
+
+--- Section 6: Shared anonymous memory across a restore (LocalDirStore, 5 trials, cold) ---
+Shape: `shared-anon` builds one full-mapping extent (post-`fork` shape: fork materialises every gap); `shared-anon (unforked)` faults 1-in-100 pages via mmap+copy_out (single process: objects only for resident ranges).
+Case                                   | Restore [ms]                  |   RestReadB | ResFrames | Touch [ms]                    | Restore+Touch [ms]           
+---------------------------------------+-------------------------------+-------------+-----------+-------------------------------+------------------------------
+  16 MiB dense  shared-anon            |   12.344 [  12.252..  18.564] |    16777638 |      4096 |    0.371 [   0.366..   0.416] |   12.737 [  12.622..  18.980]
+  16 MiB dense  private-anon           |    0.050 [   0.050..   0.063] |         246 |         0 |    3.430 [   3.363..   5.907] |    3.480 [   3.413..   5.968]
+  16 MiB sparse shared-anon            |    7.979 [   7.945..  10.577] |      172119 |      4096 |    0.005 [   0.004..   0.006] |    7.984 [   7.950..  10.583]
+  16 MiB sparse private-anon           |    0.035 [   0.029..   0.050] |         246 |         0 |    0.110 [   0.105..   0.209] |    0.143 [   0.134..   0.259]
+  16 MiB sparse shared-anon (unforked) |    0.441 [   0.409..   4.806] |      176668 |       656 |    0.006 [   0.006..   0.007] |    0.447 [   0.415..   4.813]
+  16 MiB alloc_extent (cal)            |    7.634 [   4.614..   8.269] |           - |      4096 | -                             | -                            
+ 256 MiB dense  shared-anon            |  236.007 [ 233.914.. 251.263] |   268437858 |     65536 |    8.037 [   7.932..   9.272] |  245.279 [ 241.846.. 259.236]
+ 256 MiB dense  private-anon           |    0.088 [   0.086..   0.112] |         246 |         0 |   97.876 [  97.703..  98.878] |   97.965 [  97.788..  98.991]
+ 256 MiB sparse shared-anon            |  169.727 [ 168.722.. 176.130] |     2748663 |     65536 |    0.140 [   0.132..   0.199] |  169.864 [ 168.854.. 176.329]
+ 256 MiB sparse private-anon           |    0.043 [   0.035..   0.090] |         246 |         0 |    3.098 [   3.092..   3.821] |    3.155 [   3.133..   3.911]
+ 256 MiB sparse shared-anon (unforked) |    8.627 [   8.340..  11.897] |     2823220 |     10496 |    0.148 [   0.142..   0.166] |    8.772 [   8.485..  12.062]
+ 256 MiB alloc_extent (cal)            |  162.690 [ 161.189.. 174.598] |           - |     65536 | -                             | -                            
+1024 MiB dense  shared-anon            |  942.832 [ 935.420.. 969.231] |  1073750724 |    262144 |   32.470 [  32.222..  32.585] |  975.244 [ 967.901..1001.817]
+1024 MiB dense  private-anon           |    0.099 [   0.092..   0.115] |         246 |         0 |  462.343 [ 407.284.. 464.200] |  462.442 [ 407.399.. 464.291]
+1024 MiB sparse shared-anon            |  696.430 [ 692.679.. 702.575] |    10985408 |    262144 |    0.736 [   0.597..   0.748] |  697.060 [ 693.415.. 703.312]
+1024 MiB sparse private-anon           |    0.055 [   0.051..   0.123] |         246 |         0 |   13.372 [  12.719..  16.147] |   13.427 [  12.770..  16.270]
+1024 MiB alloc_extent (cal)            |  659.320 [ 658.009.. 669.163] |           - |    262144 | -                             | -                            
+Calibration note: `alloc_extent (cal)` times ExtentPool::alloc_extent alone (timer stopped before release_range; fresh pool per trial). BenchHost::alloc_region allocates both `pages` and `baseline` (2x extent size) via __rust_alloc and eagerly zeroes every 4 KiB page of both buffers. This row shows the order of the harness's allocation cost inside a full-mapping `shared-anon` Restore; it is not a term to subtract: it varies between runs, has been seen above a Restore of the same size at 1024 MiB, and at 16 MiB has been seen both near a Restore and far below one.
+Unforked manifest ( 16 MiB sparse): 41 shared-anon objects, total 2686976 B (656 pages, 16.0% of 16 MiB); 82 VMAs (41 backed, 41 demand-zero gaps)
+Unforked manifest (256 MiB sparse): 656 shared-anon objects, total 42991616 B (10496 pages, 16.0% of 256 MiB); 1312 VMAs (656 backed, 656 demand-zero gaps)
+
+--- Section 6b: Delta after restore (LocalDirStore, 5 trials, filter_false_dirty=on) ---
+Workload note: `nothing written` and `1% rewritten` each run as the first delta on a fresh restore per trial (`(live)` runs as the first delta after a fresh full snapshot on a fresh sandbox per trial); for sparse cases `1% rewritten` rewrites 1 in 100 of the pages that were written, not of the mapping.
+Dirty-bit note: when restore populates a shared-anon extent via ExtentPool::copy_to_guest, every restored non-zero page remains marked software-dirty in ExtentPool and is drained during STW on the first post-restore delta, whereas a never-restored `(live)` sandbox's prior full snapshot already drained those bits. At 16 MiB the restored rows have been slower than `(live)` even for the sparse object, which has few dirty pages; the cause of that is not established.
+Case                                   | Workload        | STW Pause [ms]                | Commit [ms]                   |       ReadB |      WriteB
+---------------------------------------+-----------------+-------------------------------+-------------------------------+-------------+------------
+  16 MiB dense  shared-anon            | nothing written |    3.211 [   3.178..   3.601] |    3.437 [   3.384..   3.876] |    16777216 |         262
+  16 MiB dense  shared-anon            | 1% rewritten    |    3.199 [   3.175..   3.257] |    3.750 [   3.733..   5.980] |    16777510 |      171259
+  16 MiB dense  private-anon           | nothing written |    0.008 [   0.008..   0.010] |    1.132 [   0.066..   2.281] |           0 |         246
+  16 MiB dense  private-anon           | 1% rewritten    |    0.155 [   0.154..   0.179] |    1.992 [   0.903..   2.583] |      168390 |      171243
+  16 MiB dense  shared-anon (live)     | nothing written |    1.769 [   1.740..   2.186] |    5.873 [   3.407..   7.636] |    16777216 |         262
+  16 MiB dense  shared-anon (live)     | 1% rewritten    |    1.745 [   1.739..   1.774] |    7.304 [   3.708..   8.797] |    16777510 |      171259
+  16 MiB dense  shared-anon (stop)     | full (stop)     |    4.380 [   4.330..   4.490] |   17.027 [  12.689..  21.815] |           0 |    16777638
+  16 MiB sparse shared-anon            | nothing written |    4.089 [   4.075..   4.094] |    1.500 [   1.461..   1.512] |      167936 |         262
+  16 MiB sparse shared-anon            | 1% rewritten    |    4.111 [   4.092..   4.135] |    1.594 [   1.578..   1.607] |      171144 |        7432
+  16 MiB sparse private-anon           | nothing written |    0.006 [   0.005..   0.028] |    0.039 [   0.037..   0.056] |           0 |         246
+  16 MiB sparse private-anon           | 1% rewritten    |    0.005 [   0.005..   0.006] |    0.113 [   0.104..   0.153] |       12298 |        7076
+  16 MiB sparse shared-anon (live)     | nothing written |    1.744 [   1.709..   1.773] |    3.652 [   1.567..   5.613] |      167936 |         262
+  16 MiB sparse shared-anon (live)     | 1% rewritten    |    1.715 [   1.708..   1.758] |    3.061 [   1.686..   8.619] |      171144 |        7432
+  16 MiB sparse shared-anon (stop)     | full (stop)     |    4.111 [   4.082..   4.121] |    5.938 [   3.026..   9.448] |           0 |      172119
+  16 MiB sparse shared-anon (unforked) | nothing written |    0.272 [   0.246..   0.281] |    0.369 [   0.342..   1.686] |      167936 |        4061
+  16 MiB sparse shared-anon (unforked) | 1% rewritten    |    0.256 [   0.245..   0.271] |    2.453 [   0.455..   2.587] |      170775 |       10862
+ 256 MiB dense  shared-anon            | nothing written |  113.784 [ 113.286.. 115.495] |   97.383 [  96.459..  98.354] |   268435456 |         262
+ 256 MiB dense  shared-anon            | 1% rewritten    |  111.237 [ 110.145.. 114.512] |  100.435 [  99.828.. 102.251] |   268438737 |     2735662
+ 256 MiB dense  private-anon           | nothing written |    0.009 [   0.008..   0.013] |    0.086 [   0.075..   0.105] |           0 |         246
+ 256 MiB dense  private-anon           | 1% rewritten    |    2.733 [   2.693..   2.779] |    4.860 [   4.796..   5.075] |     2692397 |     2735646
+ 256 MiB dense  shared-anon (live)     | nothing written |  100.268 [  98.793.. 104.125] |   93.989 [  92.686..  96.438] |   268435456 |         262
+ 256 MiB dense  shared-anon (live)     | 1% rewritten    |  107.364 [  98.574.. 113.359] |   99.096 [  95.961.. 102.044] |   268438737 |     2735662
+ 256 MiB dense  shared-anon (stop)     | full (stop)     |  104.832 [ 103.811.. 112.446] |  215.233 [ 210.417.. 251.588] |           0 |   268437858
+ 256 MiB sparse shared-anon            | nothing written |  102.252 [ 101.614.. 104.365] |   51.720 [  51.079..  52.682] |     2686976 |         262
+ 256 MiB sparse shared-anon            | 1% rewritten    |   99.286 [  99.185.. 100.382] |   49.364 [  48.290..  49.477] |     2709838 |       50655
+ 256 MiB sparse private-anon           | nothing written |    0.008 [   0.008..   0.011] |    0.058 [   0.057..   0.068] |           0 |         246
+ 256 MiB sparse private-anon           | 1% rewritten    |    0.009 [   0.009..   0.010] |    0.493 [   0.455..   0.527] |       90033 |       59293
+ 256 MiB sparse shared-anon (live)     | nothing written |   96.514 [  96.173..  97.689] |   47.588 [  47.498..  48.175] |     2686976 |         262
+ 256 MiB sparse shared-anon (live)     | 1% rewritten    |   96.721 [  96.009..  97.213] |   48.202 [  47.535..  49.726] |     2709838 |       50655
+ 256 MiB sparse shared-anon (stop)     | full (stop)     |   98.361 [  96.980.. 100.314] |   76.345 [  73.691..  78.087] |           0 |     2748663
+ 256 MiB sparse shared-anon (unforked) | nothing written |    4.909 [   4.640..   7.232] |    6.841 [   6.773..   7.554] |     2686976 |       61871
+ 256 MiB sparse shared-anon (unforked) | 1% rewritten    |    4.906 [   4.802..   5.761] |    7.207 [   7.115..   7.382] |     2708226 |      110228
+1024 MiB dense  shared-anon            | nothing written |  430.418 [ 428.493.. 438.099] |  407.990 [ 405.703.. 422.833] |  1073741824 |         262
+1024 MiB dense  shared-anon            | 1% rewritten    |  431.169 [ 427.071.. 452.165] |  421.783 [ 420.347.. 438.185] |  1073750596 |    10933715
+1024 MiB dense  private-anon           | nothing written |    0.012 [   0.011..   0.015] |    0.088 [   0.082..   0.104] |           0 |         246
+1024 MiB dense  private-anon           | 1% rewritten    |   11.825 [  11.755..  11.828] |   19.509 [  19.333..  19.802] |    10757122 |    10933699
+1024 MiB dense  shared-anon (live)     | nothing written |  383.929 [ 382.290.. 394.066] |  392.569 [ 389.108.. 417.444] |  1073741824 |         262
+1024 MiB dense  shared-anon (live)     | 1% rewritten    |  385.632 [ 383.107.. 397.712] |  409.038 [ 408.455.. 415.337] |  1073750596 |    10933715
+1024 MiB dense  shared-anon (stop)     | full (stop)     |  408.555 [ 403.983.. 415.480] |  886.084 [ 880.560.. 916.777] |           0 |  1073750724
+1024 MiB sparse shared-anon            | nothing written |  404.080 [ 400.504.. 409.476] |  229.693 [ 226.873.. 231.379] |    10739712 |         262
+1024 MiB sparse shared-anon            | 1% rewritten    |  403.845 [ 401.025.. 421.068] |  229.936 [ 228.845.. 236.060] |    10823580 |      194588
+1024 MiB sparse private-anon           | nothing written |    0.008 [   0.008..   0.013] |    0.078 [   0.071..   0.109] |           0 |         246
+1024 MiB sparse private-anon           | 1% rewritten    |    0.017 [   0.016..   0.017] |    1.608 [   1.572..   1.656] |      346539 |      227711
+1024 MiB sparse shared-anon (live)     | nothing written |  410.229 [ 407.065.. 422.346] |  231.766 [ 230.863.. 238.869] |    10739712 |         262
+1024 MiB sparse shared-anon (live)     | 1% rewritten    |  410.196 [ 409.776.. 412.277] |  233.953 [ 232.467.. 241.952] |    10823580 |      194588
+1024 MiB sparse shared-anon (stop)     | full (stop)     |  415.136 [ 414.366.. 415.454] |  356.608 [ 353.275.. 423.055] |           0 |    10985408
+```
+
+#### After run 2
+
+```text
+=== rvisor-warden-snapshot Issue #100 & M3 Benchmark (3 trials, medians & [min..max] spread) ===
+
+--- Section 6: Shared anonymous memory across a restore (LocalDirStore, 5 trials, cold) ---
+Shape: `shared-anon` builds one full-mapping extent (post-`fork` shape: fork materialises every gap); `shared-anon (unforked)` faults 1-in-100 pages via mmap+copy_out (single process: objects only for resident ranges).
+Case                                   | Restore [ms]                  |   RestReadB | ResFrames | Touch [ms]                    | Restore+Touch [ms]           
+---------------------------------------+-------------------------------+-------------+-----------+-------------------------------+------------------------------
+  16 MiB dense  shared-anon            |   12.085 [   7.474..  15.360] |    16777638 |      4096 |    0.405 [   0.384..   0.491] |   12.472 [   7.878..  15.851]
+  16 MiB dense  private-anon           |    0.044 [   0.043..   0.829] |         246 |         0 |    3.450 [   3.344..   5.850] |    3.494 [   3.388..   6.679]
+  16 MiB sparse shared-anon            |    7.949 [   4.924..   8.578] |      172119 |      4096 |    0.005 [   0.005..   0.005] |    7.953 [   4.928..   8.583]
+  16 MiB sparse private-anon           |    0.029 [   0.027..   0.048] |         246 |         0 |    0.106 [   0.102..   0.234] |    0.135 [   0.130..   0.282]
+  16 MiB sparse shared-anon (unforked) |    0.431 [   0.398..   0.712] |      176668 |       656 |    0.006 [   0.006..   0.007] |    0.438 [   0.403..   0.718]
+  16 MiB alloc_extent (cal)            |    6.784 [   4.632..   9.862] |           - |      4096 | -                             | -                            
+ 256 MiB dense  shared-anon            |  233.350 [ 231.466.. 237.841] |   268437858 |     65536 |    7.901 [   7.853..   8.147] |  241.283 [ 239.319.. 245.988]
+ 256 MiB dense  private-anon           |    0.083 [   0.082..   0.118] |         246 |         0 |   97.591 [  96.654.. 107.143] |   97.673 [  96.737.. 107.260]
+ 256 MiB sparse shared-anon            |  176.576 [ 176.403.. 183.237] |     2748663 |     65536 |    0.148 [   0.134..   0.189] |  176.726 [ 176.537.. 183.421]
+ 256 MiB sparse private-anon           |    0.040 [   0.034..   0.086] |         246 |         0 |    3.201 [   3.097..  21.427] |    3.241 [   3.137..  21.513]
+ 256 MiB sparse shared-anon (unforked) |    7.807 [   7.777..  11.798] |     2823220 |     10496 |    0.145 [   0.144..   0.184] |    7.960 [   7.921..  11.983]
+ 256 MiB alloc_extent (cal)            |  165.434 [ 164.660.. 180.260] |           - |     65536 | -                             | -                            
+1024 MiB dense  shared-anon            |  946.088 [ 943.968.. 957.920] |  1073750724 |    262144 |   32.575 [  32.395..  32.650] |  978.678 [ 976.423.. 990.315]
+1024 MiB dense  private-anon           |    0.100 [   0.097..   0.122] |         246 |         0 |  467.674 [ 402.155.. 471.591] |  467.772 [ 402.255.. 471.688]
+1024 MiB sparse shared-anon            |  701.648 [ 696.207.. 711.269] |    10985408 |    262144 |    0.661 [   0.620..   0.704] |  702.268 [ 696.843.. 711.930]
+1024 MiB sparse private-anon           |    0.047 [   0.046..   0.113] |         246 |         0 |   14.634 [  12.672..  17.319] |   14.681 [  12.718..  17.432]
+1024 MiB alloc_extent (cal)            |  657.297 [ 653.169.. 667.700] |           - |    262144 | -                             | -                            
+Calibration note: `alloc_extent (cal)` times ExtentPool::alloc_extent alone (timer stopped before release_range; fresh pool per trial). BenchHost::alloc_region allocates both `pages` and `baseline` (2x extent size) via __rust_alloc and eagerly zeroes every 4 KiB page of both buffers. This row shows the order of the harness's allocation cost inside a full-mapping `shared-anon` Restore; it is not a term to subtract: it varies between runs, has been seen above a Restore of the same size at 1024 MiB, and at 16 MiB has been seen both near a Restore and far below one.
+Unforked manifest ( 16 MiB sparse): 41 shared-anon objects, total 2686976 B (656 pages, 16.0% of 16 MiB); 82 VMAs (41 backed, 41 demand-zero gaps)
+Unforked manifest (256 MiB sparse): 656 shared-anon objects, total 42991616 B (10496 pages, 16.0% of 256 MiB); 1312 VMAs (656 backed, 656 demand-zero gaps)
+
+--- Section 6b: Delta after restore (LocalDirStore, 5 trials, filter_false_dirty=on) ---
+Workload note: `nothing written` and `1% rewritten` each run as the first delta on a fresh restore per trial (`(live)` runs as the first delta after a fresh full snapshot on a fresh sandbox per trial); for sparse cases `1% rewritten` rewrites 1 in 100 of the pages that were written, not of the mapping.
+Dirty-bit note: when restore populates a shared-anon extent via ExtentPool::copy_to_guest, every restored non-zero page remains marked software-dirty in ExtentPool and is drained during STW on the first post-restore delta, whereas a never-restored `(live)` sandbox's prior full snapshot already drained those bits. At 16 MiB the restored rows have been slower than `(live)` even for the sparse object, which has few dirty pages; the cause of that is not established.
+Case                                   | Workload        | STW Pause [ms]                | Commit [ms]                   |       ReadB |      WriteB
+---------------------------------------+-----------------+-------------------------------+-------------------------------+-------------+------------
+  16 MiB dense  shared-anon            | nothing written |    0.127 [   0.109..   1.319] |    0.280 [   0.250..   0.280] |           0 |         262
+  16 MiB dense  shared-anon            | 1% rewritten    |    0.177 [   0.152..   0.189] |    0.609 [   0.583..   0.615] |      168230 |      171259
+  16 MiB dense  private-anon           | nothing written |    0.006 [   0.006..   0.006] |    0.060 [   0.058..   0.082] |           0 |         246
+  16 MiB dense  private-anon           | 1% rewritten    |    0.155 [   0.150..   0.157] |    0.430 [   0.407..   2.497] |      168390 |      171243
+  16 MiB dense  shared-anon (live)     | nothing written |    0.081 [   0.079..   0.083] |    0.240 [   0.226..   0.268] |           0 |         262
+  16 MiB dense  shared-anon (live)     | 1% rewritten    |    0.136 [   0.134..   0.143] |    0.622 [   0.617..   0.715] |      168230 |      171259
+  16 MiB dense  shared-anon (stop)     | full (stop)     |    0.241 [   0.232..   0.255] |   10.535 [  10.351..  14.278] |           0 |    16777638
+  16 MiB sparse shared-anon            | nothing written |    0.081 [   0.079..   0.086] |    0.277 [   0.253..   4.658] |           0 |         262
+  16 MiB sparse shared-anon            | 1% rewritten    |    0.081 [   0.081..   0.089] |    0.381 [   0.363..   0.404] |        7304 |        7432
+  16 MiB sparse private-anon           | nothing written |    0.005 [   0.004..   0.007] |    0.048 [   0.029..   0.065] |           0 |         246
+  16 MiB sparse private-anon           | 1% rewritten    |    0.004 [   0.004..   0.005] |    0.111 [   0.097..   0.131] |       12298 |        7076
+  16 MiB sparse shared-anon (live)     | nothing written |    0.085 [   0.082..   0.111] |    0.257 [   0.237..   0.273] |           0 |         262
+  16 MiB sparse shared-anon (live)     | 1% rewritten    |    0.090 [   0.082..   0.091] |    0.366 [   0.342..   2.656] |        7304 |        7432
+  16 MiB sparse shared-anon (stop)     | full (stop)     |    0.012 [   0.011..   0.012] |    3.477 [   3.398..  13.083] |           0 |      172119
+  16 MiB sparse shared-anon (unforked) | nothing written |    0.060 [   0.059..   0.062] |    2.272 [   0.108..   3.346] |           0 |        4061
+  16 MiB sparse shared-anon (unforked) | 1% rewritten    |    0.058 [   0.057..   0.062] |    0.224 [   0.204..   0.236] |        6935 |       10862
+ 256 MiB dense  shared-anon            | nothing written |    3.564 [   3.534..   3.723] |    5.353 [   4.941..   5.656] |           0 |         262
+ 256 MiB dense  shared-anon            | 1% rewritten    |    5.675 [   5.586..   5.883] |    9.552 [   9.223..  10.010] |     2690257 |     2735662
+ 256 MiB dense  private-anon           | nothing written |    0.009 [   0.009..   0.014] |    0.089 [   0.081..   0.099] |           0 |         246
+ 256 MiB dense  private-anon           | 1% rewritten    |    2.739 [   2.726..   2.769] |    4.887 [   4.857..   8.230] |     2692397 |     2735646
+ 256 MiB dense  shared-anon (live)     | nothing written |    4.405 [   4.368..   5.883] |    5.251 [   4.588..  19.100] |           0 |         262
+ 256 MiB dense  shared-anon (live)     | 1% rewritten    |    7.552 [   6.546..   9.225] |   14.389 [   9.748..  19.380] |     2690257 |     2735662
+ 256 MiB dense  shared-anon (stop)     | full (stop)     |    4.027 [   4.023..   4.060] |  242.744 [ 223.135.. 274.346] |           0 |   268437858
+ 256 MiB sparse shared-anon            | nothing written |    3.027 [   2.799..   3.402] |    4.958 [   4.789..   5.908] |           0 |         262
+ 256 MiB sparse shared-anon            | 1% rewritten    |    3.001 [   2.809..   3.562] |    5.764 [   5.694..   8.005] |       51534 |       50655
+ 256 MiB sparse private-anon           | nothing written |    0.006 [   0.006..   0.009] |    0.071 [   0.056..   0.076] |           0 |         246
+ 256 MiB sparse private-anon           | 1% rewritten    |    0.008 [   0.007..   0.008] |    0.500 [   0.482..   0.531] |       90033 |       59293
+ 256 MiB sparse shared-anon (live)     | nothing written |    2.872 [   2.642..   6.159] |    4.783 [   4.255..   6.060] |           0 |         262
+ 256 MiB sparse shared-anon (live)     | 1% rewritten    |    3.103 [   3.005..   6.341] |    5.265 [   4.922..   6.601] |       51534 |       50655
+ 256 MiB sparse shared-anon (stop)     | full (stop)     |    0.074 [   0.059..   0.081] |  105.321 [  93.237.. 128.729] |           0 |     2748663
+ 256 MiB sparse shared-anon (unforked) | nothing written |    0.830 [   0.799..   0.976] |    0.860 [   0.846..   1.027] |           0 |       61871
+ 256 MiB sparse shared-anon (unforked) | 1% rewritten    |    0.859 [   0.849..   0.891] |    1.309 [   1.285..   1.347] |       49922 |      110228
+1024 MiB dense  shared-anon            | nothing written |   26.269 [  26.134..  26.415] |   26.512 [  26.402..  26.937] |           0 |         262
+1024 MiB dense  shared-anon            | 1% rewritten    |   47.756 [  46.495..  48.087] |   45.011 [  44.863..  49.055] |    10748484 |    10933715
+1024 MiB dense  private-anon           | nothing written |    0.013 [   0.012..   0.014] |    0.095 [   0.087..   0.117] |           0 |         246
+1024 MiB dense  private-anon           | 1% rewritten    |   11.919 [  11.917..  12.024] |   19.445 [  19.159..  24.164] |    10757122 |    10933699
+1024 MiB dense  shared-anon (live)     | nothing written |   27.349 [  26.805..  27.669] |   25.648 [  24.077..  26.788] |           0 |         262
+1024 MiB dense  shared-anon (live)     | 1% rewritten    |   50.491 [  49.807..  71.129] |   45.821 [  44.842..  55.597] |    10748484 |    10933715
+1024 MiB dense  shared-anon (stop)     | full (stop)     |   17.313 [  17.159..  17.334] |  942.519 [ 860.726..1646.857] |           0 |  1073750724
+1024 MiB sparse shared-anon            | nothing written |   19.938 [  18.869..  22.242] |   26.328 [  24.312..  27.778] |           0 |         262
+1024 MiB sparse shared-anon            | 1% rewritten    |   21.280 [  20.771..  25.678] |   27.994 [  27.849..  29.363] |      194460 |      194588
+1024 MiB sparse private-anon           | nothing written |    0.007 [   0.006..   0.014] |    0.075 [   0.066..   0.095] |           0 |         246
+1024 MiB sparse private-anon           | 1% rewritten    |    0.015 [   0.014..   0.017] |    1.629 [   1.572..   1.686] |      346539 |      227711
+1024 MiB sparse shared-anon (live)     | nothing written |   27.099 [  26.558..  27.666] |   25.478 [  24.573..  27.386] |           0 |         262
+1024 MiB sparse shared-anon (live)     | 1% rewritten    |   28.665 [  28.418..  29.122] |   26.942 [  26.671..  27.857] |      194460 |      194588
+1024 MiB sparse shared-anon (stop)     | full (stop)     |    0.204 [   0.201..   0.220] |  402.923 [ 388.708.. 416.053] |           0 |    10985408
+```
+
+#### Before run 3
+
+```text
+=== rvisor-warden-snapshot Issue #100 & M3 Benchmark (3 trials, medians & [min..max] spread) ===
+
+--- Section 6: Shared anonymous memory across a restore (LocalDirStore, 5 trials, cold) ---
+Shape: `shared-anon` builds one full-mapping extent (post-`fork` shape: fork materialises every gap); `shared-anon (unforked)` faults 1-in-100 pages via mmap+copy_out (single process: objects only for resident ranges).
+Case                                   | Restore [ms]                  |   RestReadB | ResFrames | Touch [ms]                    | Restore+Touch [ms]           
+---------------------------------------+-------------------------------+-------------+-----------+-------------------------------+------------------------------
+  16 MiB dense  shared-anon            |   12.353 [  12.225..  15.727] |    16777638 |      4096 |    0.369 [   0.367..   0.397] |   12.722 [  12.592..  16.124]
+  16 MiB dense  private-anon           |    0.052 [   0.049..   1.012] |         246 |         0 |    3.611 [   3.490..   8.446] |    3.663 [   3.539..   9.458]
+  16 MiB sparse shared-anon            |    7.933 [   7.917..   8.178] |      172119 |      4096 |    0.005 [   0.005..   0.005] |    7.938 [   7.922..   8.183]
+  16 MiB sparse private-anon           |    0.029 [   0.027..   0.052] |         246 |         0 |    0.108 [   0.103..   0.222] |    0.137 [   0.130..   0.274]
+  16 MiB sparse shared-anon (unforked) |    0.431 [   0.407..   0.674] |      176668 |       656 |    0.006 [   0.006..   0.007] |    0.437 [   0.413..   0.681]
+  16 MiB alloc_extent (cal)            |    7.254 [   4.649..   7.694] |           - |      4096 | -                             | -                            
+ 256 MiB dense  shared-anon            |  240.143 [ 238.323.. 245.649] |   268437858 |     65536 |    7.994 [   7.969..   8.076] |  248.219 [ 246.291.. 253.643]
+ 256 MiB dense  private-anon           |    0.089 [   0.087..   3.387] |         246 |         0 |  100.555 [  98.931.. 128.368] |  100.644 [  99.023.. 131.755]
+ 256 MiB sparse shared-anon            |  174.640 [ 171.430.. 190.635] |     2748663 |     65536 |    0.168 [   0.147..   0.301] |  174.808 [ 171.577.. 190.936]
+ 256 MiB sparse private-anon           |    0.049 [   0.046..   0.117] |         246 |         0 |    3.336 [   3.250..   4.267] |    3.388 [   3.297..   4.384]
+ 256 MiB sparse shared-anon (unforked) |    9.552 [   9.374..  12.553] |     2823220 |     10496 |    0.156 [   0.150..   0.195] |    9.702 [   9.530..  12.748]
+ 256 MiB alloc_extent (cal)            |  170.539 [ 168.588.. 185.063] |           - |     65536 | -                             | -                            
+1024 MiB dense  shared-anon            |  955.527 [ 953.033.. 960.957] |  1073750724 |    262144 |   32.633 [  32.279..  37.789] |  989.840 [ 987.558.. 993.339]
+1024 MiB dense  private-anon           |    0.110 [   0.096..   0.113] |         246 |         0 |  443.011 [ 406.350.. 471.403] |  443.123 [ 406.446.. 471.516]
+1024 MiB sparse shared-anon            |  695.303 [ 688.505.. 829.097] |    10985408 |    262144 |    0.717 [   0.644..   0.804] |  696.107 [ 689.149.. 829.843]
+1024 MiB sparse private-anon           |    0.051 [   0.050..   0.108] |         246 |         0 |   13.965 [  12.498..  16.458] |   14.017 [  12.549..  16.567]
+1024 MiB alloc_extent (cal)            |  668.233 [ 662.083.. 689.130] |           - |    262144 | -                             | -                            
+Calibration note: `alloc_extent (cal)` times ExtentPool::alloc_extent alone (timer stopped before release_range; fresh pool per trial). BenchHost::alloc_region allocates both `pages` and `baseline` (2x extent size) via __rust_alloc and eagerly zeroes every 4 KiB page of both buffers. This row shows the order of the harness's allocation cost inside a full-mapping `shared-anon` Restore; it is not a term to subtract: it varies between runs, has been seen above a Restore of the same size at 1024 MiB, and at 16 MiB has been seen both near a Restore and far below one.
+Unforked manifest ( 16 MiB sparse): 41 shared-anon objects, total 2686976 B (656 pages, 16.0% of 16 MiB); 82 VMAs (41 backed, 41 demand-zero gaps)
+Unforked manifest (256 MiB sparse): 656 shared-anon objects, total 42991616 B (10496 pages, 16.0% of 256 MiB); 1312 VMAs (656 backed, 656 demand-zero gaps)
+
+--- Section 6b: Delta after restore (LocalDirStore, 5 trials, filter_false_dirty=on) ---
+Workload note: `nothing written` and `1% rewritten` each run as the first delta on a fresh restore per trial (`(live)` runs as the first delta after a fresh full snapshot on a fresh sandbox per trial); for sparse cases `1% rewritten` rewrites 1 in 100 of the pages that were written, not of the mapping.
+Dirty-bit note: when restore populates a shared-anon extent via ExtentPool::copy_to_guest, every restored non-zero page remains marked software-dirty in ExtentPool and is drained during STW on the first post-restore delta, whereas a never-restored `(live)` sandbox's prior full snapshot already drained those bits. At 16 MiB the restored rows have been slower than `(live)` even for the sparse object, which has few dirty pages; the cause of that is not established.
+Case                                   | Workload        | STW Pause [ms]                | Commit [ms]                   |       ReadB |      WriteB
+---------------------------------------+-----------------+-------------------------------+-------------------------------+-------------+------------
+  16 MiB dense  shared-anon            | nothing written |    3.177 [   3.161..   3.603] |    3.400 [   3.386..   3.696] |    16777216 |         262
+  16 MiB dense  shared-anon            | 1% rewritten    |    3.176 [   3.158..   3.243] |    3.728 [   3.688..   3.830] |    16777510 |      171259
+  16 MiB dense  private-anon           | nothing written |    0.010 [   0.008..   0.029] |    0.073 [   0.064..   0.075] |           0 |         246
+  16 MiB dense  private-anon           | 1% rewritten    |    0.158 [   0.154..   0.180] |    0.446 [   0.418..   1.870] |      168390 |      171243
+  16 MiB dense  shared-anon (live)     | nothing written |    1.761 [   1.737..   2.021] |    3.384 [   3.379..   8.774] |    16777216 |         262
+  16 MiB dense  shared-anon (live)     | 1% rewritten    |    1.750 [   1.734..   1.791] |    5.840 [   3.696..   8.294] |    16777510 |      171259
+  16 MiB dense  shared-anon (stop)     | full (stop)     |    4.415 [   4.365..   4.489] |   12.550 [  12.303..  30.811] |           0 |    16777638
+  16 MiB sparse shared-anon            | nothing written |    4.141 [   4.127..   4.168] |    1.467 [   1.453..   1.482] |      167936 |         262
+  16 MiB sparse shared-anon            | 1% rewritten    |    4.113 [   4.097..   4.122] |    1.609 [   1.596..   1.632] |      171144 |        7432
+  16 MiB sparse private-anon           | nothing written |    0.006 [   0.005..   0.010] |    0.044 [   0.039..   0.057] |           0 |         246
+  16 MiB sparse private-anon           | 1% rewritten    |    0.005 [   0.005..   0.007] |    0.116 [   0.106..   0.160] |       12298 |        7076
+  16 MiB sparse shared-anon (live)     | nothing written |    1.801 [   1.750..   1.803] |    1.625 [   1.592..   3.827] |      167936 |         262
+  16 MiB sparse shared-anon (live)     | 1% rewritten    |    1.792 [   1.775..   1.803] |    1.757 [   1.710..   4.838] |      171144 |        7432
+  16 MiB sparse shared-anon (stop)     | full (stop)     |    4.143 [   4.127..   4.217] |    3.598 [   3.521..   6.357] |           0 |      172119
+  16 MiB sparse shared-anon (unforked) | nothing written |    0.266 [   0.246..   0.296] |    1.661 [   0.373..   1.724] |      167936 |        4061
+  16 MiB sparse shared-anon (unforked) | 1% rewritten    |    0.252 [   0.244..   0.272] |    1.516 [   0.466..   1.880] |      170775 |       10862
+ 256 MiB dense  shared-anon            | nothing written |  116.917 [ 115.464.. 124.963] |  100.354 [  98.625.. 105.896] |   268435456 |         262
+ 256 MiB dense  shared-anon            | 1% rewritten    |  114.782 [ 112.933.. 118.092] |  104.754 [ 102.452.. 111.645] |   268438737 |     2735662
+ 256 MiB dense  private-anon           | nothing written |    0.009 [   0.008..   0.014] |    0.094 [   0.082..   0.109] |           0 |         246
+ 256 MiB dense  private-anon           | 1% rewritten    |    2.732 [   2.727..   2.799] |    5.099 [   4.925..   8.771] |     2692397 |     2735646
+ 256 MiB dense  shared-anon (live)     | nothing written |  104.384 [ 100.244.. 110.258] |   95.868 [  95.125.. 124.649] |   268435456 |         262
+ 256 MiB dense  shared-anon (live)     | 1% rewritten    |  102.759 [ 102.047.. 106.218] |  101.643 [  99.621.. 110.266] |   268438737 |     2735662
+ 256 MiB dense  shared-anon (stop)     | full (stop)     |  109.615 [ 108.155.. 114.471] |  257.239 [ 226.355.. 272.248] |           0 |   268437858
+ 256 MiB sparse shared-anon            | nothing written |  105.767 [ 101.796.. 141.962] |   53.254 [  51.490..  81.525] |     2686976 |         262
+ 256 MiB sparse shared-anon            | 1% rewritten    |  107.522 [ 101.145.. 117.666] |   56.057 [  51.492..  66.419] |     2709838 |       50655
+ 256 MiB sparse private-anon           | nothing written |    0.009 [   0.008..   0.012] |    0.066 [   0.063..   0.090] |           0 |         246
+ 256 MiB sparse private-anon           | 1% rewritten    |    0.011 [   0.009..   0.012] |    0.525 [   0.494..   0.548] |       90033 |       59293
+ 256 MiB sparse shared-anon (live)     | nothing written |  103.625 [ 101.500.. 104.749] |   58.693 [  51.939..  77.550] |     2686976 |         262
+ 256 MiB sparse shared-anon (live)     | 1% rewritten    |  102.318 [ 101.153.. 108.412] |   51.549 [  49.702..  84.431] |     2709838 |       50655
+ 256 MiB sparse shared-anon (stop)     | full (stop)     |  103.244 [  99.736.. 106.570] |  252.126 [ 185.392.. 284.659] |           0 |     2748663
+ 256 MiB sparse shared-anon (unforked) | nothing written |    5.198 [   5.043..   7.736] |    7.153 [   7.049..   7.929] |     2686976 |       61871
+ 256 MiB sparse shared-anon (unforked) | 1% rewritten    |    5.510 [   5.350..   6.502] |    7.595 [   7.435..   7.892] |     2708226 |      110228
+1024 MiB dense  shared-anon            | nothing written |  431.079 [ 420.358.. 445.027] |  414.204 [ 409.259.. 435.685] |  1073741824 |         262
+1024 MiB dense  shared-anon            | 1% rewritten    |  434.162 [ 420.217.. 442.032] |  428.708 [ 424.348.. 438.785] |  1073750596 |    10933715
+1024 MiB dense  private-anon           | nothing written |    0.013 [   0.012..   0.014] |    0.099 [   0.085..   4.265] |           0 |         246
+1024 MiB dense  private-anon           | 1% rewritten    |   11.854 [  11.799..  11.925] |   19.946 [  19.898..  20.186] |    10757122 |    10933699
+1024 MiB dense  shared-anon (live)     | nothing written |  396.688 [ 394.076.. 401.919] |  403.014 [ 391.632.. 531.424] |  1073741824 |         262
+1024 MiB dense  shared-anon (live)     | 1% rewritten    |  399.102 [ 394.297.. 456.693] |  425.682 [ 419.235..1587.281] |  1073750596 |    10933715
+1024 MiB dense  shared-anon (stop)     | full (stop)     |  422.857 [ 419.454.. 433.471] |  957.129 [ 931.468..1066.521] |           0 |  1073750724
+1024 MiB sparse shared-anon            | nothing written |  408.663 [ 404.441.. 416.133] |  228.712 [ 225.429.. 443.400] |    10739712 |         262
+1024 MiB sparse shared-anon            | 1% rewritten    |  408.129 [ 403.086.. 410.874] |  230.953 [ 227.427.. 613.467] |    10823580 |      194588
+1024 MiB sparse private-anon           | nothing written |    0.008 [   0.008..   0.013] |    0.068 [   0.065..   0.083] |           0 |         246
+1024 MiB sparse private-anon           | 1% rewritten    |    0.017 [   0.014..   0.017] |    1.620 [   1.603..   1.660] |      346539 |      227711
+1024 MiB sparse shared-anon (live)     | nothing written |  400.744 [ 393.134.. 415.053] |  230.267 [ 225.401.. 748.025] |    10739712 |         262
+1024 MiB sparse shared-anon (live)     | 1% rewritten    |  398.379 [ 390.093.. 407.347] |  230.884 [ 226.727.. 233.147] |    10823580 |      194588
+1024 MiB sparse shared-anon (stop)     | full (stop)     |  411.546 [ 406.229.. 420.582] |  383.095 [ 375.746.. 525.653] |           0 |    10985408
+```
+
+#### After run 3
+
+```text
+=== rvisor-warden-snapshot Issue #100 & M3 Benchmark (3 trials, medians & [min..max] spread) ===
+
+--- Section 6: Shared anonymous memory across a restore (LocalDirStore, 5 trials, cold) ---
+Shape: `shared-anon` builds one full-mapping extent (post-`fork` shape: fork materialises every gap); `shared-anon (unforked)` faults 1-in-100 pages via mmap+copy_out (single process: objects only for resident ranges).
+Case                                   | Restore [ms]                  |   RestReadB | ResFrames | Touch [ms]                    | Restore+Touch [ms]           
+---------------------------------------+-------------------------------+-------------+-----------+-------------------------------+------------------------------
+  16 MiB dense  shared-anon            |   12.233 [   7.294..  15.736] |    16777638 |      4096 |    0.397 [   0.370..   0.479] |   12.605 [   7.691..  16.215]
+  16 MiB dense  private-anon           |    0.049 [   0.047..   0.075] |         246 |         0 |    3.399 [   3.342..   3.466] |    3.458 [   3.389..   3.532]
+  16 MiB sparse shared-anon            |    1.562 [   1.536..   5.781] |      172119 |      4096 |    0.005 [   0.005..   0.005] |    1.567 [   1.541..   5.787]
+  16 MiB sparse private-anon           |    0.031 [   0.027..   0.073] |         246 |         0 |    0.101 [   0.098..   0.212] |    0.132 [   0.125..   0.285]
+  16 MiB sparse shared-anon (unforked) |    0.392 [   0.382..   0.584] |      176668 |       656 |    0.007 [   0.006..   0.007] |    0.399 [   0.389..   0.591]
+  16 MiB alloc_extent (cal)            |    1.177 [   1.159..   1.235] |           - |      4096 | -                             | -                            
+ 256 MiB dense  shared-anon            |  230.275 [ 230.058.. 233.456] |   268437858 |     65536 |    9.333 [   9.218..   9.394] |  239.669 [ 239.414.. 242.789]
+ 256 MiB dense  private-anon           |    0.087 [   0.085..   0.116] |         246 |         0 |   99.010 [  98.097.. 104.128] |   99.100 [  98.182.. 104.243]
+ 256 MiB sparse shared-anon            |  169.712 [ 168.767.. 182.686] |     2748663 |     65536 |    0.132 [   0.124..   0.158] |  169.862 [ 168.898.. 182.810]
+ 256 MiB sparse private-anon           |    0.043 [   0.040..   0.081] |         246 |         0 |    3.100 [   3.021..  15.443] |    3.142 [   3.061..  15.485]
+ 256 MiB sparse shared-anon (unforked) |    7.788 [   7.634..  16.161] |     2823220 |     10496 |    0.147 [   0.145..   0.160] |    7.934 [   7.791..  16.321]
+ 256 MiB alloc_extent (cal)            |  164.887 [ 162.574.. 174.143] |           - |     65536 | -                             | -                            
+1024 MiB dense  shared-anon            | 1361.629 [ 940.531..1864.683] |  1073750724 |    262144 |   32.345 [  32.163..  32.713] | 1394.342 [ 972.694..1897.028]
+1024 MiB dense  private-anon           |    0.104 [   0.101..   0.124] |         246 |         0 |  481.727 [ 470.158.. 833.751] |  481.827 [ 470.280.. 833.874]
+1024 MiB sparse shared-anon            |  693.039 [ 689.186.. 708.332] |    10985408 |    262144 |    0.629 [   0.613..   0.647] |  693.668 [ 689.833.. 708.979]
+1024 MiB sparse private-anon           |    0.053 [   0.051..   1.821] |         246 |         0 |   14.297 [  12.867..  30.411] |   14.348 [  12.918..  32.233]
+1024 MiB alloc_extent (cal)            |  651.421 [ 649.451.. 656.271] |           - |    262144 | -                             | -                            
+Calibration note: `alloc_extent (cal)` times ExtentPool::alloc_extent alone (timer stopped before release_range; fresh pool per trial). BenchHost::alloc_region allocates both `pages` and `baseline` (2x extent size) via __rust_alloc and eagerly zeroes every 4 KiB page of both buffers. This row shows the order of the harness's allocation cost inside a full-mapping `shared-anon` Restore; it is not a term to subtract: it varies between runs, has been seen above a Restore of the same size at 1024 MiB, and at 16 MiB has been seen both near a Restore and far below one.
+Unforked manifest ( 16 MiB sparse): 41 shared-anon objects, total 2686976 B (656 pages, 16.0% of 16 MiB); 82 VMAs (41 backed, 41 demand-zero gaps)
+Unforked manifest (256 MiB sparse): 656 shared-anon objects, total 42991616 B (10496 pages, 16.0% of 256 MiB); 1312 VMAs (656 backed, 656 demand-zero gaps)
+
+--- Section 6b: Delta after restore (LocalDirStore, 5 trials, filter_false_dirty=on) ---
+Workload note: `nothing written` and `1% rewritten` each run as the first delta on a fresh restore per trial (`(live)` runs as the first delta after a fresh full snapshot on a fresh sandbox per trial); for sparse cases `1% rewritten` rewrites 1 in 100 of the pages that were written, not of the mapping.
+Dirty-bit note: when restore populates a shared-anon extent via ExtentPool::copy_to_guest, every restored non-zero page remains marked software-dirty in ExtentPool and is drained during STW on the first post-restore delta, whereas a never-restored `(live)` sandbox's prior full snapshot already drained those bits. At 16 MiB the restored rows have been slower than `(live)` even for the sparse object, which has few dirty pages; the cause of that is not established.
+Case                                   | Workload        | STW Pause [ms]                | Commit [ms]                   |       ReadB |      WriteB
+---------------------------------------+-----------------+-------------------------------+-------------------------------+-------------+------------
+  16 MiB dense  shared-anon            | nothing written |    0.130 [   0.130..   0.157] |    0.300 [   0.276..   0.310] |           0 |         262
+  16 MiB dense  shared-anon            | 1% rewritten    |    0.179 [   0.156..   0.206] |    0.645 [   0.619..   0.677] |      168230 |      171259
+  16 MiB dense  private-anon           | nothing written |    0.008 [   0.008..   0.010] |    0.077 [   0.073..   0.088] |           0 |         246
+  16 MiB dense  private-anon           | 1% rewritten    |    0.156 [   0.153..   0.160] |    0.439 [   0.435..   0.458] |      168390 |      171243
+  16 MiB dense  shared-anon (live)     | nothing written |    0.092 [   0.089..   0.120] |    0.242 [   0.235..   0.278] |           0 |         262
+  16 MiB dense  shared-anon (live)     | 1% rewritten    |    0.149 [   0.142..   0.168] |    0.641 [   0.612..   0.678] |      168230 |      171259
+  16 MiB dense  shared-anon (stop)     | full (stop)     |    0.239 [   0.234..   0.263] |   15.134 [  13.008..  18.029] |           0 |    16777638
+  16 MiB sparse shared-anon            | nothing written |    0.078 [   0.076..   0.103] |    0.297 [   0.271..   0.589] |           0 |         262
+  16 MiB sparse shared-anon            | 1% rewritten    |    0.109 [   0.080..   0.121] |    0.392 [   0.360..   1.573] |        7304 |        7432
+  16 MiB sparse private-anon           | nothing written |    0.006 [   0.005..   0.008] |    0.042 [   0.041..   0.062] |           0 |         246
+  16 MiB sparse private-anon           | 1% rewritten    |    0.005 [   0.005..   0.007] |    0.120 [   0.109..   0.145] |       12298 |        7076
+  16 MiB sparse shared-anon (live)     | nothing written |    0.087 [   0.083..   0.088] |    0.244 [   0.232..   0.281] |           0 |         262
+  16 MiB sparse shared-anon (live)     | 1% rewritten    |    0.093 [   0.091..   0.096] |    0.370 [   0.343..   0.426] |        7304 |        7432
+  16 MiB sparse shared-anon (stop)     | full (stop)     |    0.014 [   0.013..   0.014] |    3.430 [   3.380..   4.570] |           0 |      172119
+  16 MiB sparse shared-anon (unforked) | nothing written |    0.063 [   0.062..   0.092] |    0.119 [   0.118..   0.144] |           0 |        4061
+  16 MiB sparse shared-anon (unforked) | 1% rewritten    |    0.064 [   0.060..   0.095] |    0.218 [   0.208..   0.252] |        6935 |       10862
+ 256 MiB dense  shared-anon            | nothing written |    3.125 [   3.101..   3.676] |    4.991 [   4.621..   5.358] |           0 |         262
+ 256 MiB dense  shared-anon            | 1% rewritten    |    5.277 [   5.118..   6.029] |    9.393 [   9.112..  10.547] |     2690257 |     2735662
+ 256 MiB dense  private-anon           | nothing written |    0.009 [   0.008..   0.014] |    0.110 [   0.086..   2.267] |           0 |         246
+ 256 MiB dense  private-anon           | 1% rewritten    |    2.757 [   2.735..   2.782] |    6.777 [   4.969..   7.472] |     2692397 |     2735646
+ 256 MiB dense  shared-anon (live)     | nothing written |    4.677 [   3.812..   5.677] |    4.952 [   4.578..   6.624] |           0 |         262
+ 256 MiB dense  shared-anon (live)     | 1% rewritten    |    6.583 [   6.400..   6.783] |   14.354 [  10.714..  15.523] |     2690257 |     2735662
+ 256 MiB dense  shared-anon (stop)     | full (stop)     |    4.057 [   4.027..   4.079] |  313.878 [ 305.913.. 361.406] |           0 |   268437858
+ 256 MiB sparse shared-anon            | nothing written |    2.599 [   2.412..   2.748] |    5.758 [   4.922..  10.119] |           0 |         262
+ 256 MiB sparse shared-anon            | 1% rewritten    |    2.936 [   2.640..   2.991] |    5.423 [   5.302..   9.394] |       51534 |       50655
+ 256 MiB sparse private-anon           | nothing written |    0.008 [   0.008..   0.010] |    0.072 [   0.070..   0.078] |           0 |         246
+ 256 MiB sparse private-anon           | 1% rewritten    |    0.009 [   0.009..   0.011] |    0.514 [   0.478..   0.546] |       90033 |       59293
+ 256 MiB sparse shared-anon (live)     | nothing written |    2.548 [   2.486..   2.610] |    4.278 [   4.083..   5.636] |           0 |         262
+ 256 MiB sparse shared-anon (live)     | 1% rewritten    |    2.715 [   2.655..   2.759] |    4.560 [   4.416..   4.608] |       51534 |       50655
+ 256 MiB sparse shared-anon (stop)     | full (stop)     |    0.056 [   0.056..   0.057] |   87.312 [  86.673..  87.510] |           0 |     2748663
+ 256 MiB sparse shared-anon (unforked) | nothing written |    0.846 [   0.828..   0.927] |    0.872 [   0.864..   0.933] |           0 |       61871
+ 256 MiB sparse shared-anon (unforked) | 1% rewritten    |    0.857 [   0.835..   0.883] |    1.306 [   1.284..   1.375] |       49922 |      110228
+1024 MiB dense  shared-anon            | nothing written |   26.010 [  25.510..  26.128] |   21.336 [  21.013..  26.425] |           0 |         262
+1024 MiB dense  shared-anon            | 1% rewritten    |   47.752 [  44.153..  48.395] |   39.319 [  38.880.. 133.230] |    10748484 |    10933715
+1024 MiB dense  private-anon           | nothing written |    0.012 [   0.009..   0.015] |    0.117 [   0.107..   0.137] |           0 |         246
+1024 MiB dense  private-anon           | 1% rewritten    |   12.039 [  12.009..  13.176] |   19.999 [  19.669..  21.309] |    10757122 |    10933699
+1024 MiB dense  shared-anon (live)     | nothing written |   27.773 [  27.296..  28.643] |   24.613 [  23.201..  27.387] |           0 |         262
+1024 MiB dense  shared-anon (live)     | 1% rewritten    |   51.550 [  50.965..  51.999] |   46.160 [  45.025..  54.039] |    10748484 |    10933715
+1024 MiB dense  shared-anon (stop)     | full (stop)     |   17.295 [  17.160..  17.437] | 1025.212 [ 962.372..1237.885] |           0 |  1073750724
+1024 MiB sparse shared-anon            | nothing written |   20.223 [  19.910..  20.387] |   26.787 [  26.044..  27.668] |           0 |         262
+1024 MiB sparse shared-anon            | 1% rewritten    |   21.064 [  20.574..  22.885] |   28.652 [  28.196..  31.265] |      194460 |      194588
+1024 MiB sparse private-anon           | nothing written |    0.009 [   0.009..   0.011] |    0.094 [   0.088..   1.426] |           0 |         246
+1024 MiB sparse private-anon           | 1% rewritten    |    0.017 [   0.016..   0.019] |    2.851 [   1.668..   3.719] |      346539 |      227711
+1024 MiB sparse shared-anon (live)     | nothing written |   18.736 [  17.996..  19.583] |   26.494 [  26.261..  27.038] |           0 |         262
+1024 MiB sparse shared-anon (live)     | 1% rewritten    |   20.379 [  19.668..  21.648] |   28.974 [  28.695..  32.540] |      194460 |      194588
+1024 MiB sparse shared-anon (stop)     | full (stop)     |    0.202 [   0.192..   0.224] |  424.153 [ 383.940.. 661.010] |           0 |    10985408
+```
+
+
+## Fetch from the fault or from the blob unit (#1980)
+
+Three consecutive optimized runs at `acd504b6` on a shared Intel Xeon 6975P-C virtual
+machine (192 vCPUs), x86-64 Linux 7.0.0-1017-aws, Ubuntu 24.04.5, rustc 1.100.0,
+Cargo's `bench` profile. Each run is
+
+```sh
+cargo bench -p rvisor-warden-snapshot --bench snapshot_s3_nvme_sweep
+```
+
+with `RVISOR_BENCH_NVME_DIR` pointing at a fresh directory on the host's ext4 root
+volume and the default 64 MiB working set. The one-minute load average at the start
+of the runs was 12.8, 7.4 and 4.6; the load was other users of the host. The harness
+is the one of the section above: a stand-in platform, a fresh guest address space per
+restore, a local page cache that can be warm, MockS3 on loopback. The AWS S3 column is
+empty because the runs were given no AWS credentials.
+
+One invocation measures both ways of choosing what a fault on a lazily restored page
+reads, at six unit sizes:
+
+- **fault** (`RestoreOptions::blob_aligned_fetch = false`, the behaviour before this
+  change): the read starts at the faulting page and runs forward for up to
+  `fetch_unit_pages`, clamped to the extent.
+- **blob unit** (`true`): the read is the `fetch_unit_pages` unit of the blob that
+  holds the page, counted from byte zero of the blob and clamped to the extent, so it
+  can start before the faulting page.
+
+`BlobReads` and `ReadAmp` are the same in all three runs. `ReadAmp` is bytes returned
+by the blob store over bytes the pass touched. Times are the lowest and highest of
+the three runs.
+
+**Ascending, 16 MiB (Suite 2a).** Both shapes make the same reads and fetch each byte
+once at every unit size (256, 64, 32, 16, 4, 2 reads at
+64 KiB through 8 MiB). Local times differ by under 1.6 ms between the shapes. MockS3
+times overlap except at 64 KiB, where the blob-unit row took 62.58–69.28 ms and the
+fault row 48.51–58.19 ms for the same 256 reads and the same bytes. The blob-unit rows
+run after the fault rows in one process; the cause was not looked for, and nothing is
+decided from the ascending times.
+
+**Descending, 16 MiB, last page first (Suite 2c).**
+
+| unit | reads, fault | ReadAmp, fault | local, fault (ms) | MockS3, fault (ms) | reads, blob unit | ReadAmp, blob unit | local, blob unit (ms) | MockS3, blob unit (ms) |
+|---|---|---|---|---|---|---|---|---|
+| 64 KiB | 4096 | 15.94x | 157.34–202.24 | 781.99–860.45 | 256 | 1.00x | 6.61–6.85 | 57.93–69.53 |
+| 256 KiB | 4096 | 63.02x | 715.07–787.92 | 1507.61–1548.57 | 64 | 1.00x | 6.05–6.29 | 28.73–32.82 |
+| 512 KiB | 4096 | 124.03x | 1247.94–1273.06 | 3094.97–3361.78 | 32 | 1.00x | 5.45–155.65 | 24.40–30.48 |
+| 1 MiB | 4096 | 240.06x | 2847.67–2957.22 | 5432.19–6063.02 | 16 | 1.00x | 6.37–8.54 | 19.01–22.30 |
+| 4 MiB | 4096 | 768.25x | 9486.62–10106.37 | 14307.47–14654.31 | 4 | 1.00x | 7.74–8.63 | 18.35–21.52 |
+| 8 MiB | 4096 | 1024.50x | 8905.87–10169.10 | 13522.36–14307.45 | 2 | 1.00x | 7.34–8.33 | 18.02–21.39 |
+
+Read from the fault, every one of the 4096 faults reads a full unit forward and all
+but the first page of it is already present, so the bytes fetched grow with the unit.
+Read by blob unit, a descending pass makes the reads of an ascending one. The 155.65 ms
+in the 512 KiB blob-unit row is one run; the other two are 7.23 ms and 5.45 ms.
+
+**Scattered, 256 reads of 4 KiB across 48 MiB, 248 distinct pages (Suite 2b).**
+
+| unit | reads, fault | ReadAmp, fault | local p95, fault (µs) | local total, fault (ms) | MockS3 total, fault (ms) | reads, blob unit | ReadAmp, blob unit | local p95, blob unit (µs) | local total, blob unit (ms) | MockS3 total, blob unit (ms) |
+|---|---|---|---|---|---|---|---|---|---|---|
+| 64 KiB | 219 | 14.10x | 24.2–25.5 | 4.72–4.86 | 41.94–49.84 | 215 | 13.87x | 24.4–25.3 | 4.49–4.89 | 40.10–55.79 |
+| 256 KiB | 149 | 37.85x | 84.3–86.5 | 10.90–11.03 | 50.87–67.38 | 136 | 35.10x | 87.7–91.9 | 9.59–10.13 | 44.21–52.28 |
+| 512 KiB | 109 | 54.77x | 169.0–180.8 | 15.37–16.16 | 60.21–72.41 | 88 | 45.42x | 172.9–178.8 | 12.56–13.28 | 47.81–53.61 |
+| 1 MiB | 78 | 75.44x | 355.1–365.8 | 22.59–23.38 | 77.32–81.60 | 48 | 49.55x | 321.2–353.2 | 14.37–15.13 | 46.18–49.22 |
+| 4 MiB | 40 | 125.04x | 1441.2–1504.2 | 62.24–66.81 | 104.88–121.01 | 12 | 49.55x | 8.0–20.8 | 16.18–16.90 | 42.10–48.21 |
+| 8 MiB | 28 | 179.25x | 2311.2–2512.7 | 87.40–103.81 | 120.53–138.88 | 6 | 49.55x | 5.1–5.3 | 16.28–17.98 | 35.69–39.58 |
+
+The scattered pass reads each unit of the blob at most once, so fewer reads and fewer
+bytes at every unit size, and the bytes stop growing at 49.55 times the touched bytes,
+which is every blob the pass touches read once. Read from the fault, two faults in one
+unit read overlapping ranges and the bytes keep growing with the unit. At 256 KiB the
+difference is small: 136 reads against 149, 35.10x against 37.85x, 9.59–10.13 ms
+against 10.90–11.03 ms on the local store, with p95 a few microseconds higher. From
+1 MiB up the local and MockS3 totals of the blob-unit rows are below the fault rows in
+every run. The p95 of the 4 MiB and 8 MiB blob-unit rows is small because fewer than
+one fault in twenty reads anything; the total column carries those reads.
+
+### What this decides
+
+`RestoreOptions::resume` reads by blob unit. A descending or out-of-order walk no
+longer fetches a byte more than once, an ascending walk is unchanged in reads and
+bytes, and no row here fetches more bytes by blob unit than from the fault. The unit
+size stays where it was; this record does not choose it.
+
+### What was not run
+
+- The snapshot is a full capture, where every extent starts at byte zero of its blob,
+  so a unit counted from the blob and one counted from the extent are the same ranges
+  here. Counting from the blob is held by a test on a delta capture
+  (`blob_aligned_fetch_never_reads_across_a_unit_boundary_of_the_blob`), not by a
+  number in this record.
+- Two faults in one unit at the same time: each reads the unit. The harness faults
+  from one thread.
+- A fill unit larger than the page-in unit, shared between faults or between
+  sandboxes (the worker pager), and warm against per-file cold runs.
+- Which order a real guest or the GPU helper touches pages in, a real guest, AWS S3,
+  arm64.
+
+### Raw output (three runs, Suite 2)
+
+##### run 1
+
+```text
+--- Suite 2a: fetch_unit sequential 16.0 MiB cold fault (8 MiB blob_cap Full; BlobReads/ReadAmp from LocalDirStore) ---
+fetch_unit      | read from  | BlobReads | ReadAmp |    LocalDirStore |           MockS3 |           AWS S3
+----------------+------------+-----------+---------+------------------+------------------+-----------------
+64 KiB / 16p    | fault      |       256 |   1.00x |          6.67 ms |         48.51 ms |                —
+256 KiB / 64p   | fault      |        64 |   1.00x |          5.77 ms |         21.67 ms |                —
+512 KiB / 128p  | fault      |        32 |   1.00x |          4.80 ms |         19.14 ms |                —
+1 MiB / 256p    | fault      |        16 |   1.00x |          5.19 ms |         18.95 ms |                —
+4 MiB / 1024p   | fault      |         4 |   1.00x |          6.43 ms |         16.55 ms |                —
+8 MiB / 2048p   | fault      |         2 |   1.00x |          7.41 ms |         15.70 ms |                —
+64 KiB / 16p    | blob unit  |       256 |   1.00x |          6.34 ms |         63.40 ms |                —
+256 KiB / 64p   | blob unit  |        64 |   1.00x |          4.55 ms |         22.52 ms |                —
+512 KiB / 128p  | blob unit  |        32 |   1.00x |          4.54 ms |         18.61 ms |                —
+1 MiB / 256p    | blob unit  |        16 |   1.00x |          5.17 ms |         17.27 ms |                —
+4 MiB / 1024p   | blob unit  |         4 |   1.00x |          6.33 ms |         17.17 ms |                —
+8 MiB / 2048p   | blob unit  |         2 |   1.00x |          5.99 ms |         14.57 ms |                —
+
+--- Suite 2c: fetch_unit descending 16.0 MiB cold fault, last page first (BlobReads/ReadAmp from LocalDirStore) ---
+fetch_unit      | read from  | BlobReads | ReadAmp |    LocalDirStore |           MockS3 |           AWS S3
+----------------+------------+-----------+---------+------------------+------------------+-----------------
+64 KiB / 16p    | fault      |      4096 |  15.94x |        157.34 ms |        803.00 ms |                —
+256 KiB / 64p   | fault      |      4096 |  63.02x |        715.07 ms |       1511.65 ms |                —
+512 KiB / 128p  | fault      |      4096 | 124.03x |       1272.68 ms |       3144.96 ms |                —
+1 MiB / 256p    | fault      |      4096 | 240.06x |       2849.56 ms |       5432.19 ms |                —
+4 MiB / 1024p   | fault      |      4096 | 768.25x |      10106.37 ms |      14307.47 ms |                —
+8 MiB / 2048p   | fault      |      4096 | 1024.50x |       8905.87 ms |      13522.36 ms |                —
+64 KiB / 16p    | blob unit  |       256 |   1.00x |          6.85 ms |         58.51 ms |                —
+256 KiB / 64p   | blob unit  |        64 |   1.00x |          6.29 ms |         28.73 ms |                —
+512 KiB / 128p  | blob unit  |        32 |   1.00x |        155.65 ms |         30.48 ms |                —
+1 MiB / 256p    | blob unit  |        16 |   1.00x |          7.59 ms |         19.02 ms |                —
+4 MiB / 1024p   | blob unit  |         4 |   1.00x |          7.96 ms |         20.66 ms |                —
+8 MiB / 2048p   | blob unit  |         2 |   1.00x |          8.33 ms |         21.39 ms |                —
+
+--- Suite 2b: fetch_unit random 256-page cold fault p50 / p95 per 4 KiB fault, total for the pass (BlobReads and fetched / distinct touched bytes from LocalDirStore) ---
+fetch_unit      | read from  | BlobReads | ReadAmp | LocalDirStore                 | MockS3                        | AWS S3                       
+----------------+------------+-----------+---------+-------------------------------+-------------------------------+------------------------------
+64 KiB / 16p    | fault      |       219 |  14.10x |   21.1 /   24.5 us,   4.86 ms |  178.3 /  223.2 us,  41.94 ms | —                            
+256 KiB / 64p   | fault      |       149 |  37.85x |   56.0 /   85.8 us,  11.03 ms |  305.4 /  413.9 us,  50.87 ms | —                            
+512 KiB / 128p  | fault      |       109 |  54.77x |    5.1 /  170.6 us,  15.41 ms |    5.9 /  674.1 us,  63.81 ms | —                            
+1 MiB / 256p    | fault      |        78 |  75.44x |    4.6 /  357.5 us,  23.02 ms |    5.3 / 1154.8 us,  77.32 ms | —                            
+4 MiB / 1024p   | fault      |        40 | 125.04x |    4.4 / 1504.2 us,  66.81 ms |    4.8 / 3686.5 us, 121.01 ms | —                            
+8 MiB / 2048p   | fault      |        28 | 179.25x |    4.5 / 2311.2 us,  89.47 ms |    4.7 / 5189.1 us, 134.15 ms | —                            
+64 KiB / 16p    | blob unit  |       215 |  13.87x |   20.7 /   24.4 us,   4.83 ms |  178.1 /  224.4 us,  41.01 ms | —                            
+256 KiB / 64p   | blob unit  |       136 |  35.10x |   46.0 /   88.6 us,   9.61 ms |  311.0 /  356.5 us,  47.19 ms | —                            
+512 KiB / 128p  | blob unit  |        88 |  45.42x |    4.5 /  172.9 us,  12.93 ms |    5.1 /  596.0 us,  51.00 ms | —                            
+1 MiB / 256p    | blob unit  |        48 |  49.55x |    4.3 /  353.2 us,  15.13 ms |    4.7 / 1040.8 us,  49.22 ms | —                            
+4 MiB / 1024p   | blob unit  |        12 |  49.55x |    3.9 /    8.0 us,  16.58 ms |    4.2 /    6.5 us,  48.21 ms | —                            
+8 MiB / 2048p   | blob unit  |         6 |  49.55x |    3.9 /    5.3 us,  17.03 ms |    4.1 /    6.0 us,  39.58 ms | —                            
+```
+
+##### run 2
+
+```text
+--- Suite 2a: fetch_unit sequential 16.0 MiB cold fault (8 MiB blob_cap Full; BlobReads/ReadAmp from LocalDirStore) ---
+fetch_unit      | read from  | BlobReads | ReadAmp |    LocalDirStore |           MockS3 |           AWS S3
+----------------+------------+-----------+---------+------------------+------------------+-----------------
+64 KiB / 16p    | fault      |       256 |   1.00x |          6.53 ms |         58.19 ms |                —
+256 KiB / 64p   | fault      |        64 |   1.00x |          5.39 ms |         23.37 ms |                —
+512 KiB / 128p  | fault      |        32 |   1.00x |          4.63 ms |         21.47 ms |                —
+1 MiB / 256p    | fault      |        16 |   1.00x |          5.56 ms |         16.89 ms |                —
+4 MiB / 1024p   | fault      |         4 |   1.00x |          6.61 ms |         15.43 ms |                —
+8 MiB / 2048p   | fault      |         2 |   1.00x |          7.53 ms |         14.17 ms |                —
+64 KiB / 16p    | blob unit  |       256 |   1.00x |          6.43 ms |         62.58 ms |                —
+256 KiB / 64p   | blob unit  |        64 |   1.00x |          5.13 ms |         22.27 ms |                —
+512 KiB / 128p  | blob unit  |        32 |   1.00x |          4.25 ms |         18.35 ms |                —
+1 MiB / 256p    | blob unit  |        16 |   1.00x |          5.01 ms |         17.01 ms |                —
+4 MiB / 1024p   | blob unit  |         4 |   1.00x |          6.35 ms |         15.33 ms |                —
+8 MiB / 2048p   | blob unit  |         2 |   1.00x |          6.41 ms |         12.81 ms |                —
+
+--- Suite 2c: fetch_unit descending 16.0 MiB cold fault, last page first (BlobReads/ReadAmp from LocalDirStore) ---
+fetch_unit      | read from  | BlobReads | ReadAmp |    LocalDirStore |           MockS3 |           AWS S3
+----------------+------------+-----------+---------+------------------+------------------+-----------------
+64 KiB / 16p    | fault      |      4096 |  15.94x |        202.24 ms |        781.99 ms |                —
+256 KiB / 64p   | fault      |      4096 |  63.02x |        787.92 ms |       1548.57 ms |                —
+512 KiB / 128p  | fault      |      4096 | 124.03x |       1247.94 ms |       3094.97 ms |                —
+1 MiB / 256p    | fault      |      4096 | 240.06x |       2957.22 ms |       5501.29 ms |                —
+4 MiB / 1024p   | fault      |      4096 | 768.25x |       9486.62 ms |      14654.31 ms |                —
+8 MiB / 2048p   | fault      |      4096 | 1024.50x |      10000.29 ms |      14307.45 ms |                —
+64 KiB / 16p    | blob unit  |       256 |   1.00x |          6.80 ms |         57.93 ms |                —
+256 KiB / 64p   | blob unit  |        64 |   1.00x |          6.24 ms |         29.51 ms |                —
+512 KiB / 128p  | blob unit  |        32 |   1.00x |          7.23 ms |         24.40 ms |                —
+1 MiB / 256p    | blob unit  |        16 |   1.00x |          8.54 ms |         19.01 ms |                —
+4 MiB / 1024p   | blob unit  |         4 |   1.00x |          8.63 ms |         21.52 ms |                —
+8 MiB / 2048p   | blob unit  |         2 |   1.00x |          7.34 ms |         18.02 ms |                —
+
+--- Suite 2b: fetch_unit random 256-page cold fault p50 / p95 per 4 KiB fault, total for the pass (BlobReads and fetched / distinct touched bytes from LocalDirStore) ---
+fetch_unit      | read from  | BlobReads | ReadAmp | LocalDirStore                 | MockS3                        | AWS S3                       
+----------------+------------+-----------+---------+-------------------------------+-------------------------------+------------------------------
+64 KiB / 16p    | fault      |       219 |  14.10x |   20.3 /   25.5 us,   4.72 ms |  180.7 /  368.5 us,  48.13 ms | —                            
+256 KiB / 64p   | fault      |       149 |  37.85x |   54.3 /   86.5 us,  10.90 ms |  304.8 /  488.8 us,  55.96 ms | —                            
+512 KiB / 128p  | fault      |       109 |  54.77x |    5.1 /  180.8 us,  16.16 ms |    5.5 /  618.4 us,  60.21 ms | —                            
+1 MiB / 256p    | fault      |        78 |  75.44x |    4.9 /  365.8 us,  23.38 ms |    5.0 / 1223.4 us,  81.60 ms | —                            
+4 MiB / 1024p   | fault      |        40 | 125.04x |    4.5 / 1471.3 us,  62.24 ms |    4.6 / 3342.0 us, 104.88 ms | —                            
+8 MiB / 2048p   | fault      |        28 | 179.25x |    4.6 / 2512.7 us, 103.81 ms |    4.5 / 4795.7 us, 120.53 ms | —                            
+64 KiB / 16p    | blob unit  |       215 |  13.87x |   21.1 /   25.3 us,   4.89 ms |  177.5 /  213.5 us,  40.10 ms | —                            
+256 KiB / 64p   | blob unit  |       136 |  35.10x |   48.4 /   91.9 us,  10.13 ms |  292.1 /  354.7 us,  44.21 ms | —                            
+512 KiB / 128p  | blob unit  |        88 |  45.42x |    4.5 /  178.8 us,  13.28 ms |    4.8 /  563.7 us,  47.81 ms | —                            
+1 MiB / 256p    | blob unit  |        48 |  49.55x |    4.2 /  331.0 us,  15.02 ms |    4.5 /  989.4 us,  47.28 ms | —                            
+4 MiB / 1024p   | blob unit  |        12 |  49.55x |    4.0 /   11.4 us,  16.90 ms |    4.1 /    6.0 us,  42.10 ms | —                            
+8 MiB / 2048p   | blob unit  |         6 |  49.55x |    3.9 /    5.1 us,  17.98 ms |    3.9 /    5.6 us,  37.43 ms | —                            
+```
+
+##### run 3
+
+```text
+--- Suite 2a: fetch_unit sequential 16.0 MiB cold fault (8 MiB blob_cap Full; BlobReads/ReadAmp from LocalDirStore) ---
+fetch_unit      | read from  | BlobReads | ReadAmp |    LocalDirStore |           MockS3 |           AWS S3
+----------------+------------+-----------+---------+------------------+------------------+-----------------
+64 KiB / 16p    | fault      |       256 |   1.00x |          6.51 ms |         56.81 ms |                —
+256 KiB / 64p   | fault      |        64 |   1.00x |          5.58 ms |         27.70 ms |                —
+512 KiB / 128p  | fault      |        32 |   1.00x |          5.00 ms |         24.57 ms |                —
+1 MiB / 256p    | fault      |        16 |   1.00x |          5.29 ms |         19.44 ms |                —
+4 MiB / 1024p   | fault      |         4 |   1.00x |          6.54 ms |         17.61 ms |                —
+8 MiB / 2048p   | fault      |         2 |   1.00x |          7.47 ms |         16.11 ms |                —
+64 KiB / 16p    | blob unit  |       256 |   1.00x |          5.95 ms |         69.28 ms |                —
+256 KiB / 64p   | blob unit  |        64 |   1.00x |          5.34 ms |         22.76 ms |                —
+512 KiB / 128p  | blob unit  |        32 |   1.00x |          4.24 ms |         18.78 ms |                —
+1 MiB / 256p    | blob unit  |        16 |   1.00x |          4.78 ms |         20.72 ms |                —
+4 MiB / 1024p   | blob unit  |         4 |   1.00x |          5.88 ms |         14.51 ms |                —
+8 MiB / 2048p   | blob unit  |         2 |   1.00x |          6.00 ms |         13.76 ms |                —
+
+--- Suite 2c: fetch_unit descending 16.0 MiB cold fault, last page first (BlobReads/ReadAmp from LocalDirStore) ---
+fetch_unit      | read from  | BlobReads | ReadAmp |    LocalDirStore |           MockS3 |           AWS S3
+----------------+------------+-----------+---------+------------------+------------------+-----------------
+64 KiB / 16p    | fault      |      4096 |  15.94x |        175.83 ms |        860.45 ms |                —
+256 KiB / 64p   | fault      |      4096 |  63.02x |        751.78 ms |       1507.61 ms |                —
+512 KiB / 128p  | fault      |      4096 | 124.03x |       1273.06 ms |       3361.78 ms |                —
+1 MiB / 256p    | fault      |      4096 | 240.06x |       2847.67 ms |       6063.02 ms |                —
+4 MiB / 1024p   | fault      |      4096 | 768.25x |       9527.69 ms |      14440.01 ms |                —
+8 MiB / 2048p   | fault      |      4096 | 1024.50x |      10169.10 ms |      13751.66 ms |                —
+64 KiB / 16p    | blob unit  |       256 |   1.00x |          6.61 ms |         69.53 ms |                —
+256 KiB / 64p   | blob unit  |        64 |   1.00x |          6.05 ms |         32.82 ms |                —
+512 KiB / 128p  | blob unit  |        32 |   1.00x |          5.45 ms |         24.55 ms |                —
+1 MiB / 256p    | blob unit  |        16 |   1.00x |          6.37 ms |         22.30 ms |                —
+4 MiB / 1024p   | blob unit  |         4 |   1.00x |          7.74 ms |         18.35 ms |                —
+8 MiB / 2048p   | blob unit  |         2 |   1.00x |          7.55 ms |         18.66 ms |                —
+
+--- Suite 2b: fetch_unit random 256-page cold fault p50 / p95 per 4 KiB fault, total for the pass (BlobReads and fetched / distinct touched bytes from LocalDirStore) ---
+fetch_unit      | read from  | BlobReads | ReadAmp | LocalDirStore                 | MockS3                        | AWS S3                       
+----------------+------------+-----------+---------+-------------------------------+-------------------------------+------------------------------
+64 KiB / 16p    | fault      |       219 |  14.10x |   21.0 /   24.2 us,   4.77 ms |  180.2 /  432.4 us,  49.84 ms | —                            
+256 KiB / 64p   | fault      |       149 |  37.85x |   55.4 /   84.3 us,  10.94 ms |  320.1 /  640.1 us,  67.38 ms | —                            
+512 KiB / 128p  | fault      |       109 |  54.77x |    4.8 /  169.0 us,  15.37 ms |    5.6 /  817.9 us,  72.41 ms | —                            
+1 MiB / 256p    | fault      |        78 |  75.44x |    4.7 /  355.1 us,  22.59 ms |    5.2 / 1242.3 us,  81.48 ms | —                            
+4 MiB / 1024p   | fault      |        40 | 125.04x |    4.4 / 1441.2 us,  66.18 ms |    4.6 / 3481.3 us, 113.85 ms | —                            
+8 MiB / 2048p   | fault      |        28 | 179.25x |    4.4 / 2408.5 us,  87.40 ms |    4.5 / 5167.7 us, 138.88 ms | —                            
+64 KiB / 16p    | blob unit  |       215 |  13.87x |   19.9 /   24.5 us,   4.49 ms |  183.1 /  465.4 us,  55.79 ms | —                            
+256 KiB / 64p   | blob unit  |       136 |  35.10x |   49.1 /   87.7 us,   9.59 ms |  301.8 /  588.3 us,  52.28 ms | —                            
+512 KiB / 128p  | blob unit  |        88 |  45.42x |    4.5 /  173.9 us,  12.56 ms |    4.9 /  769.1 us,  53.61 ms | —                            
+1 MiB / 256p    | blob unit  |        48 |  49.55x |    4.2 /  321.2 us,  14.37 ms |    4.4 /  978.2 us,  46.18 ms | —                            
+4 MiB / 1024p   | blob unit  |        12 |  49.55x |    3.9 /   20.8 us,  16.18 ms |    3.9 /    9.1 us,  43.37 ms | —                            
+8 MiB / 2048p   | blob unit  |         6 |  49.55x |    3.9 /    5.1 us,  16.28 ms |    3.8 /    5.3 us,  35.69 ms | —                            
+```

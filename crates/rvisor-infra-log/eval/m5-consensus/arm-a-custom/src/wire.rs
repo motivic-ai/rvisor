@@ -14,7 +14,7 @@ pub type NodeId = u64;
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 #[repr(u8)]
 pub enum EntryKind {
-    /// Application batch payload (e.g., packed 192B creates, 64B placements/exits,
+    /// Application batch payload (e.g., packed 256B creates, 64B placements/exits,
     /// membership ops, or volume metadata ops).
     Normal = 0,
     /// Leader commit barrier appended on election (Raft §5.4.2 / §8).

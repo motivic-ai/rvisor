@@ -282,6 +282,7 @@ mod bench {
             root_disk: Some(block),
             output_capacity: 0,
             agent_channel: None,
+            extra: Default::default(),
         }
     }
 
@@ -298,6 +299,7 @@ mod bench {
             root_disk: None,
             output_capacity: 4096,
             agent_channel: None,
+            extra: Default::default(),
         }
     }
 
