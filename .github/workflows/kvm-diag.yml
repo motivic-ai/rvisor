@@ -127,3 +127,116 @@ jobs:
           ls -l /dev/kvm
           cargo nextest run -p rvisor-vivid --test acceptance_v0 \
             every_configured_vcpu_comes_online_in_the_guest --no-capture --retries 0
+
+  kick:
+    name: Fault-loop kick test of 1909 at its head (runner sample ${{ matrix.sample }})
+    runs-on: blacksmith-4vcpu-ubuntu-2404
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        sample: [1, 2, 3, 4]
+    steps:
+      - id: cpu
+        name: Which CPU (Intel hosts go on, and sample 1 whatever it is, for one AMD result)
+        run: |
+          grep -m1 '^vendor_id' /proc/cpuinfo
+          grep -m1 -E '^model[[:space:]]+:' /proc/cpuinfo
+          echo "intel=true" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout repository
+        if: steps.cpu.outputs.intel == 'true'
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: 272ea2efbb5823b1a3ab7117d55b46bc9b1a97f9
+
+      - name: Read pinned Rust toolchain from rust-toolchain.toml
+        if: steps.cpu.outputs.intel == 'true'
+        id: toolchain
+        run: |
+          channel=$(awk -F'"' '/^channel[[:space:]]*=/ { print $2; exit }' rust-toolchain.toml)
+          echo "channel=$channel" >> "$GITHUB_OUTPUT"
+
+      - name: Install pinned Rust toolchain
+        if: steps.cpu.outputs.intel == 'true'
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master on 2026-11-15
+        with:
+          toolchain: ${{ steps.toolchain.outputs.channel }}
+          targets: aarch64-unknown-linux-musl, x86_64-unknown-linux-musl
+
+      - name: Configure low-memory host linker (ld.lld)
+        if: steps.cpu.outputs.intel == 'true'
+        run: |
+          set -euo pipefail
+          source .github/scripts/ci-linker.sh
+          configure_ci_linker
+
+      - name: Restore compiled dependencies (saved by runs on main)
+        if: steps.cpu.outputs.intel == 'true'
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: ci-debug0
+          cache-workspace-crates: true
+          save-if: false
+
+      - name: Install cargo-nextest
+        if: steps.cpu.outputs.intel == 'true'
+        uses: taiki-e/install-action@v2
+        with:
+          tool: nextest
+
+      - name: Host context
+        if: steps.cpu.outputs.intel == 'true'
+        run: |
+          set -u
+          echo "runner: $RUNNER_NAME"
+          uname -srvm
+          echo "online cpus: $(nproc)"
+          grep -m1 '^vendor_id' /proc/cpuinfo
+          grep -m1 '^cpu family' /proc/cpuinfo
+          grep -m1 '^model' /proc/cpuinfo
+          grep -m1 '^model name' /proc/cpuinfo
+          grep -m1 '^stepping' /proc/cpuinfo
+          grep -m1 '^microcode' /proc/cpuinfo
+          echo "selected cpu flags: $(grep -m1 '^flags' /proc/cpuinfo | tr ' ' '\n' \
+            | grep -E '^(vmx|svm|hypervisor|ept|ept_ad|vpid|npt|nrip_save|unrestricted_guest|constant_tsc|nonstop_tsc|tsc_known_freq|tsc_adjust|tsc_deadline_timer|tsc_scale|rdtscp|x2apic|pcid|la57|pdpe1gb|vnmi|flexpriority|tpr_shadow)$' \
+            | sort | tr '\n' ' ')"
+          echo "virtualisation: $(systemd-detect-virt 2>/dev/null || echo unknown)"
+          ls -l /dev/kvm || echo "/dev/kvm: absent"
+          for module in kvm kvm_intel kvm_amd; do
+            dir=/sys/module/$module/parameters
+            [ -d "$dir" ] || { echo "$module: not loaded"; continue; }
+            for file in "$dir"/*; do
+              echo "$module.$(basename "$file")=$(sudo cat "$file" 2>/dev/null | tr '\n' ' ')"
+            done
+          done
+          echo "host clocksource: $(cat /sys/devices/system/clocksource/clocksource0/current_clocksource)"
+          echo "host clocksources available: $(cat /sys/devices/system/clocksource/clocksource0/available_clocksource)"
+          sudo dmesg 2>/dev/null | grep -i -E 'hypervisor detected|tsc: |clocksource: |kvm' | head -n 40 || true
+
+      # After the package install above: in the first run it put the device's mode back.
+      - name: Let the runner's user open /dev/kvm
+        if: steps.cpu.outputs.intel == 'true'
+        run: |
+          ls -l /dev/kvm
+          sudo chmod a+rw /dev/kvm
+          ls -l /dev/kvm
+
+      - name: The fault-loop test, 31 times idle and 30 times with four CPUs busy
+        timeout-minutes: 20
+        run: |
+          set -u
+          run() { cargo nextest run -p rvisor-kernel-platform --test kvm_machine_x86_64 machine_x86_64_long_mode_fault_loop_ends_on_kick --no-capture --retries 0 2>&1; }
+          run | tail -n 12
+          fail=0; skip=0
+          for i in $(seq 30); do out=$(run) || fail=$((fail + 1)); echo "$out" | grep -q "skipping the kick check" && skip=$((skip + 1)); done
+          echo "idle: 30 runs, $fail failed, $skip took the internal-error path"
+          for i in 1 2 3 4; do sha256sum /dev/zero & done
+          fail=0; skip=0
+          for i in $(seq 30); do out=$(run) || { fail=$((fail + 1)); echo "$out" | tail -n 8; }; echo "$out" | grep -q "skipping the kick check" && skip=$((skip + 1)); done
+          kill $(jobs -p)
+          echo "busy: 30 runs, $fail failed, $skip took the internal-error path"
+
+      - name: The package, no retries
+        timeout-minutes: 20
+        run: cargo nextest run -p rvisor-kernel-platform --no-fail-fast --retries 0 --test-threads 4 2>&1 | tail -n 6
