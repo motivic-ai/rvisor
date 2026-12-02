@@ -6681,3 +6681,193 @@ fn vfs_review2_unlinked_open_size_only_dir_lease_file_fsync_before_flush() {
         Errno::ENOENT
     );
 }
+
+#[test]
+fn vfs_close_reports_lost_dir_lease_size_only_but_succeeds_for_intact_and_unlinked() {
+    // 1. Revoked dir lease on a size-only dir-lease file: guest `close(2)` MUST fail with EIO
+    //    (matching lost dirty pages and `SharedVolumeMount::close`), and `sync_mount()` still
+    //    reports the lost inode at exit.
+    {
+        let server = SharedMockVolumeServer::new(507);
+        let blobs = MockBlobStore::new();
+        let sb_a = SandboxVfs::new();
+        let (mount_a, handle_a) =
+            vfs_mount_shared_with_handle(&sb_a, b"/vol", &server, &blobs, 507, JobId::new(1, 1));
+
+        let dir_epoch = mount_a.acquire_dir_lease(ROOT_INODE).unwrap();
+        let path = b"/vol/lost_size_only_close.bin";
+        let fd = sb_a
+            .vfs
+            .open(
+                &sb_a.thread,
+                sb_a.ctx,
+                &sb_a.fds,
+                path,
+                OpenFlags::RDWR | OpenFlags::CREAT | OpenFlags::EXCL,
+                0o644,
+            )
+            .unwrap();
+        sb_a.vfs
+            .ftruncate(&sb_a.thread, &sb_a.fds, fd, 4096)
+            .unwrap();
+
+        server.revoke_dir_lease(ROOT_INODE);
+        server.enqueue_dir_recall(JobId::new(1, 1), ROOT_INODE, dir_epoch);
+        let _ = handle_a.poll_and_handle_recalls(true).unwrap();
+
+        assert_eq!(
+            sb_a.vfs.close(&sb_a.thread, &sb_a.fds, fd),
+            Err(Errno::EIO),
+            "close(2) of size-only file whose dir lease was revoked must report EIO"
+        );
+        let sync_err = handle_a
+            .volume_fs()
+            .sync_mount()
+            .expect_err("sync_mount must still report the lost size-only inode");
+        assert!(
+            sync_err
+                .to_string()
+                .contains("1 dirty inode(s) still unpublished"),
+            "unexpected sync_mount error: {sync_err}"
+        );
+    }
+
+    // 2. Intact dir lease on a size-only dir-lease file: guest `close(2)` MUST succeed with zero
+    //    per-file publish RPCs, and `sync_mount()` publishes size 4096.
+    {
+        let server = SharedMockVolumeServer::new(508);
+        let blobs = MockBlobStore::new();
+        let sb_a = SandboxVfs::new();
+        let sb_b = SandboxVfs::new();
+        let (mount_a, handle_a) =
+            vfs_mount_shared_with_handle(&sb_a, b"/vol", &server, &blobs, 508, JobId::new(1, 1));
+        let _handle_b = sb_b.mount_volume(b"/vol", &server, &blobs, 508, JobId::new(1, 2));
+
+        mount_a.acquire_dir_lease(ROOT_INODE).unwrap();
+        let path = b"/vol/intact_size_only_close.bin";
+        let fd = sb_a
+            .vfs
+            .open(
+                &sb_a.thread,
+                sb_a.ctx,
+                &sb_a.fds,
+                path,
+                OpenFlags::RDWR | OpenFlags::CREAT | OpenFlags::EXCL,
+                0o644,
+            )
+            .unwrap();
+        sb_a.vfs
+            .ftruncate(&sb_a.thread, &sb_a.fds, fd, 4096)
+            .unwrap();
+
+        let batches_before = server.publish_dir_batch_count();
+        sb_a.vfs
+            .close(&sb_a.thread, &sb_a.fds, fd)
+            .expect("close(2) of size-only file under intact dir lease must succeed");
+        assert_eq!(server.publish_dir_batch_count(), batches_before);
+
+        handle_a.volume_fs().sync_mount().unwrap();
+        vfs_verify_second_mount(
+            &sb_b,
+            path,
+            &vec![0u8; 4096],
+            "intact dir lease size-only close + sync_mount",
+        );
+    }
+
+    // 3. Unlinked size-only dir-lease file (both intact batch AND revoked dir lease): guest
+    //    `close(2)` MUST succeed, and `flush_all_and_release_idle()` succeeds with empty export.
+    for revoke_before_close in [false, true] {
+        let vol_id = if revoke_before_close { 510 } else { 509 };
+        let server = SharedMockVolumeServer::new(vol_id);
+        let blobs = MockBlobStore::new();
+        let sb_a = SandboxVfs::new();
+        let (mount_a, handle_a) =
+            vfs_mount_shared_with_handle(&sb_a, b"/vol", &server, &blobs, vol_id, JobId::new(1, 1));
+
+        let dir_epoch = mount_a.acquire_dir_lease(ROOT_INODE).unwrap();
+        let path = b"/vol/unlinked_size_only_close.bin";
+        let fd = sb_a
+            .vfs
+            .open(
+                &sb_a.thread,
+                sb_a.ctx,
+                &sb_a.fds,
+                path,
+                OpenFlags::RDWR | OpenFlags::CREAT | OpenFlags::EXCL,
+                0o644,
+            )
+            .unwrap();
+        sb_a.vfs
+            .ftruncate(&sb_a.thread, &sb_a.fds, fd, 4096)
+            .unwrap();
+        sb_a.vfs.unlink(&sb_a.thread, sb_a.ctx, path).unwrap();
+
+        if revoke_before_close {
+            server.revoke_dir_lease(ROOT_INODE);
+            server.enqueue_dir_recall(JobId::new(1, 1), ROOT_INODE, dir_epoch);
+            let _ = handle_a.poll_and_handle_recalls(true).unwrap();
+        }
+
+        sb_a.vfs
+            .close(&sb_a.thread, &sb_a.fds, fd)
+            .expect("close(2) of unlinked size-only file must succeed");
+        handle_a
+            .flush_all_and_release_idle()
+            .expect("stop path must succeed after closing unlinked size-only file");
+        let snap = handle_a.export_mount_state();
+        assert!(snap.dirty_inodes.is_empty(), "{snap:?}");
+        assert!(snap.held_file_leases.is_empty(), "{snap:?}");
+        assert!(snap.held_dir_leases.is_empty(), "{snap:?}");
+        assert!(snap.open_handles.is_empty(), "{snap:?}");
+    }
+}
+
+#[test]
+fn volume_fs_release_idle_leases_forwards_through_handle_and_fs() {
+    let server = SharedMockVolumeServer::new(1820);
+    let blobs = MockBlobStore::new();
+    let sb = SandboxVfs::new();
+    let transport = CheckedTransport::new(Arc::clone(&server));
+    let handle = mount_checked_volume(
+        &sb,
+        b"/vol",
+        Arc::clone(&transport),
+        &blobs,
+        1820,
+        JobId::new(18, 20),
+        true,
+    );
+
+    sb.vfs
+        .mkdir(&sb.thread, sb.ctx, b"/vol/sub", 0o755)
+        .unwrap();
+    let fd = sb
+        .vfs
+        .open(
+            &sb.thread,
+            sb.ctx,
+            &sb.fds,
+            b"/vol/sub/file.txt",
+            OpenFlags::CREAT | OpenFlags::RDWR,
+            0o644,
+        )
+        .unwrap();
+    sb.vfs
+        .write(&sb.thread, &sb.fds, fd, b"via-vfs-release")
+        .unwrap();
+    sb.vfs.close(&sb.thread, &sb.fds, fd).unwrap();
+
+    // Pending dir batch keeps dir lease held across release_idle_leases alone.
+    handle.release_idle_leases().unwrap();
+    assert!(!handle.export_mount_state().held_dir_leases.is_empty());
+
+    // After sync_mount flushes the batch, VolumeFs::release_idle_leases releases the empty lease.
+    handle.volume_fs().sync_mount().unwrap();
+    handle.volume_fs().release_idle_leases().unwrap();
+    let snap = handle.export_mount_state();
+    assert!(snap.held_dir_leases.is_empty(), "{snap:?}");
+    assert!(snap.held_file_leases.is_empty(), "{snap:?}");
+    assert!(snap.dirty_inodes.is_empty(), "{snap:?}");
+    assert!(snap.open_handles.is_empty(), "{snap:?}");
+}

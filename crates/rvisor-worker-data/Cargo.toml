@@ -8,6 +8,7 @@ repository.workspace = true
 readme.workspace = true
 
 [dependencies]
+rvisor-protocol = { workspace = true }
 rvisor-ring = { workspace = true }
 rvisor-lease = { workspace = true }
 rvisor-infra-svid = { workspace = true }

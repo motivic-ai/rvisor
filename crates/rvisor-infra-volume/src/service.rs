@@ -32,7 +32,7 @@ use crate::proto::{
 };
 use crate::tree::{CowVolumeTree, TreeInode, VolumeTreeSnapshot, shard_for_inode};
 
-const LOG_CMD_VERSION: u16 = 2;
+const LOG_CMD_VERSION: u16 = 3;
 const DEFAULT_FLUSH_THRESHOLD_OPS: u32 = 64;
 
 /// Tunable policy parameters for [`VolumeService`].
@@ -110,6 +110,7 @@ struct SessionState {
     session_id: SessionId,
     tenant_id: TenantId,
     placement_epoch: PlacementEpoch,
+    client_instance: u64,
     applied_seqs: BTreeMap<u64, VolumeResponse>,
 }
 
@@ -296,6 +297,12 @@ struct RecallExpiryEntry {
     target: RecallExpiryTarget,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PauseState {
+    until_unix_ms: u64,
+    announced_epoch: PlacementEpoch,
+}
+
 #[derive(Clone, Default)]
 struct ServiceState {
     last_applied_index: u64,
@@ -304,7 +311,7 @@ struct ServiceState {
     active_sessions: BTreeMap<(VolumeId, JobId), SessionState>,
     session_to_key: BTreeMap<SessionId, (VolumeId, JobId)>,
     fenced_sessions: BTreeSet<SessionId>,
-    pauses: BTreeMap<JobId, u64>,
+    pauses: BTreeMap<JobId, PauseState>,
     leader_grace_until_ms: u64,
     recall_queues: BTreeMap<(VolumeId, JobId), Vec<RecallNotice>>,
     /// Recall-only min-heap keyed by conservative lower-bound deadline (`deadline_ms <= effective_deadline`).
@@ -346,6 +353,60 @@ impl ServiceState {
         }));
         if self.recall_heap.len() >= self.recall_heap_compact_at {
             self.compact_recall_heap();
+        }
+    }
+
+    /// Reschedule every pending file and directory recall held by `job_id` across all
+    /// volumes at its current [`effective_recall_deadline`]. When `min_silence_deadline_ms`
+    /// is `Some(floor)`, each recall's `silence_deadline_ms` is raised to at least `floor`
+    /// before computing the effective deadline.
+    fn reschedule_job_recalls(&mut self, job_id: JobId, min_silence_deadline_ms: Option<u64>) {
+        let pauses = &self.pauses;
+        let leader_grace_until_ms = self.leader_grace_until_ms;
+        let mut rescheduled = Vec::new();
+        for (&vid, v) in &mut self.volumes {
+            for (&inode, holders) in &mut v.file_leases {
+                if let Some(lease) = holders.get_mut(&job_id)
+                    && let Some(recall) = &mut lease.recall
+                {
+                    if let Some(floor) = min_silence_deadline_ms {
+                        recall.silence_deadline_ms = recall.silence_deadline_ms.max(floor);
+                    }
+                    let eff_deadline =
+                        effective_recall_deadline(recall, job_id, pauses, leader_grace_until_ms);
+                    rescheduled.push((
+                        eff_deadline,
+                        vid,
+                        RecallExpiryTarget::File {
+                            inode,
+                            job_id,
+                            epoch: lease.epoch,
+                        },
+                    ));
+                }
+            }
+            for (&dir_inode, dl) in &mut v.dir_leases {
+                if dl.job_id == job_id
+                    && let Some(recall) = &mut dl.recall
+                {
+                    if let Some(floor) = min_silence_deadline_ms {
+                        recall.silence_deadline_ms = recall.silence_deadline_ms.max(floor);
+                    }
+                    let eff_deadline =
+                        effective_recall_deadline(recall, job_id, pauses, leader_grace_until_ms);
+                    rescheduled.push((
+                        eff_deadline,
+                        vid,
+                        RecallExpiryTarget::Dir {
+                            dir_inode,
+                            epoch: dl.epoch,
+                        },
+                    ));
+                }
+            }
+        }
+        for (deadline, vid, target) in rescheduled {
+            self.schedule_recall_expiry(deadline, vid, target);
         }
     }
 
@@ -432,6 +493,8 @@ enum LogCommand {
         tenant_id: TenantId,
         job_id: JobId,
         placement_epoch: PlacementEpoch,
+        client_instance: u64,
+        now_unix_ms: u64,
         held_leases: Vec<HeldLease>,
     },
     SessionOp {
@@ -443,6 +506,7 @@ enum LogCommand {
     AnnouncePause {
         job_id: JobId,
         until_unix_ms: u64,
+        announced_epoch: PlacementEpoch,
     },
     IssueFileRecall {
         volume_id: VolumeId,
@@ -501,6 +565,9 @@ enum LogCommand {
         rewritten_snapshots: Vec<(VolumeId, SnapshotId, BlobId)>,
         materialized_extents: Vec<MaterializedLiveExtent>,
     },
+    PruneExpiredPauses {
+        now_unix_ms: u64,
+    },
 }
 
 impl LogCommand {
@@ -525,6 +592,8 @@ impl LogCommand {
                 tenant_id,
                 job_id,
                 placement_epoch,
+                client_instance,
+                now_unix_ms,
                 held_leases,
             } => {
                 w.put_u8(2);
@@ -532,6 +601,8 @@ impl LogCommand {
                 w.put_u64(*tenant_id);
                 w.put_job_id(*job_id);
                 w.put_u64(placement_epoch.0);
+                w.put_u64(*client_instance);
+                w.put_u64(*now_unix_ms);
                 w.put_len(held_leases.len())?;
                 for l in held_leases {
                     encode_held_lease(&mut w, l);
@@ -552,10 +623,12 @@ impl LogCommand {
             Self::AnnouncePause {
                 job_id,
                 until_unix_ms,
+                announced_epoch,
             } => {
                 w.put_u8(4);
                 w.put_job_id(*job_id);
                 w.put_u64(*until_unix_ms);
+                w.put_u64(announced_epoch.0);
             }
             Self::IssueFileRecall {
                 volume_id,
@@ -697,6 +770,10 @@ impl LogCommand {
                     encode_extent_backing(&mut w, &m.new_backing)?;
                 }
             }
+            Self::PruneExpiredPauses { now_unix_ms } => {
+                w.put_u8(15);
+                w.put_u64(*now_unix_ms);
+            }
         }
         Ok(w.into_vec())
     }
@@ -719,6 +796,8 @@ impl LogCommand {
                 let tenant_id = r.get_u64()?;
                 let job_id = r.get_job_id()?;
                 let placement_epoch = PlacementEpoch(r.get_u64()?);
+                let client_instance = r.get_u64()?;
+                let now_unix_ms = r.get_u64()?;
                 let n = r.get_len(17)?;
                 let mut held_leases = Vec::with_capacity(n);
                 for _ in 0..n {
@@ -729,6 +808,8 @@ impl LogCommand {
                     tenant_id,
                     job_id,
                     placement_epoch,
+                    client_instance,
+                    now_unix_ms,
                     held_leases,
                 }
             }
@@ -741,6 +822,7 @@ impl LogCommand {
             4 => Self::AnnouncePause {
                 job_id: r.get_job_id()?,
                 until_unix_ms: r.get_u64()?,
+                announced_epoch: PlacementEpoch(r.get_u64()?),
             },
             5 => {
                 let volume_id = r.get_u64()?;
@@ -855,6 +937,9 @@ impl LogCommand {
                     materialized_extents,
                 }
             }
+            15 => Self::PruneExpiredPauses {
+                now_unix_ms: r.get_u64()?,
+            },
             other => {
                 return Err(VolumeError::Wire(WireError::InvalidDiscriminant {
                     field: "log_command",
@@ -1138,10 +1223,10 @@ fn truncate_extents(extents: &mut BTreeMap<u64, Extent>, new_size: u64) -> Resul
 fn effective_recall_deadline(
     recall: &RecallState,
     job_id: JobId,
-    pauses: &BTreeMap<JobId, u64>,
+    pauses: &BTreeMap<JobId, PauseState>,
     leader_grace_until_ms: u64,
 ) -> u64 {
-    let pause_until = pauses.get(&job_id).copied().unwrap_or(0);
+    let pause_until = pauses.get(&job_id).map_or(0, |p| p.until_unix_ms);
     recall
         .silence_deadline_ms
         .max(pause_until)
@@ -1419,13 +1504,36 @@ impl VolumeService {
         }
     }
 
-    /// Open a fenced, deduplicated metadata session for `(volume_id, tenant_id, job_id, placement_epoch)`.
+    /// Open a fenced, deduplicated metadata session for `(volume_id, tenant_id, job_id, placement_epoch)`
+    /// with no client instance identity (`client_instance == 0`, so reopening starts an empty dedup table).
     pub fn open_session(
         &self,
         volume_id: VolumeId,
         tenant_id: TenantId,
         job_id: JobId,
         placement_epoch: PlacementEpoch,
+        held_leases: Vec<HeldLease>,
+    ) -> Result<(SessionId, LeaderTerm, Vec<HeldLease>), VolumeError> {
+        self.open_session_with_instance(
+            volume_id,
+            tenant_id,
+            job_id,
+            placement_epoch,
+            0,
+            held_leases,
+        )
+    }
+
+    /// Open a fenced, deduplicated metadata session carrying an explicit `client_instance`.
+    /// Reopening with the same non-zero `client_instance` and `placement_epoch` retains the
+    /// session's applied-sequence deduplication table.
+    pub fn open_session_with_instance(
+        &self,
+        volume_id: VolumeId,
+        tenant_id: TenantId,
+        job_id: JobId,
+        placement_epoch: PlacementEpoch,
+        client_instance: u64,
         held_leases: Vec<HeldLease>,
     ) -> Result<(SessionId, LeaderTerm, Vec<HeldLease>), VolumeError> {
         match self.execute(VolumeRequestEnvelope {
@@ -1436,6 +1544,7 @@ impl VolumeService {
                 tenant_id,
                 job_id,
                 placement_epoch,
+                client_instance,
                 held_leases,
             },
         })? {
@@ -1464,11 +1573,52 @@ impl VolumeService {
         Ok(revoked)
     }
 
+    /// Return the currently recorded pause `(until_unix_ms, announced_epoch)` for `job_id`, if any.
+    pub fn pause_entry(&self, job_id: JobId) -> Option<(u64, PlacementEpoch)> {
+        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .pauses
+            .get(&job_id)
+            .map(|p| (p.until_unix_ms, p.announced_epoch))
+    }
+
+    /// Return the number of pause entries currently held in the state machine.
+    pub fn pause_count(&self) -> usize {
+        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.pauses.len()
+    }
+
+    /// Return the pending recall's `silence_deadline_ms` for `(volume_id, inode, job_id)`, if any.
+    pub fn file_recall_silence_deadline(
+        &self,
+        volume_id: VolumeId,
+        inode: InodeId,
+        job_id: JobId,
+    ) -> Option<u64> {
+        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .volumes
+            .get(&volume_id)
+            .and_then(|v| v.file_leases.get(&inode))
+            .and_then(|holders| holders.get(&job_id))
+            .and_then(|l| l.recall.as_ref())
+            .map(|r| r.silence_deadline_ms)
+    }
+
     fn tick_timeouts_locked(&self, state: &mut ServiceState) -> Result<usize, VolumeError> {
-        if state.recall_heap.is_empty() {
+        if state.recall_heap.is_empty() && state.pauses.is_empty() {
             return Ok(0);
         }
         let now = self.clock.now_unix_ms();
+        if state.pauses.values().any(|p| now >= p.until_unix_ms) {
+            self.append_and_apply_locked(
+                state,
+                LogCommand::PruneExpiredPauses { now_unix_ms: now },
+            )?;
+        }
+        if state.recall_heap.is_empty() {
+            return Ok(0);
+        }
         if now < state.leader_grace_until_ms {
             return Ok(0);
         }
@@ -1945,6 +2095,7 @@ impl VolumeService {
                 tenant_id,
                 job_id,
                 placement_epoch,
+                client_instance,
                 held_leases,
             } => self.handle_open_session(
                 &mut guard,
@@ -1952,26 +2103,41 @@ impl VolumeService {
                 tenant_id,
                 job_id,
                 placement_epoch,
+                client_instance,
                 held_leases,
             ),
             VolumeRequest::AnnouncePause {
                 job_id,
                 until_unix_ms,
             } => {
-                if env.session_id != 0 {
-                    let (_sess_vol, sess_job) = guard.resolve_session(env.session_id)?;
+                let announced_epoch = if env.session_id != 0 {
+                    let (sess_vol, sess_job) = guard.resolve_session(env.session_id)?;
                     if sess_job != job_id {
                         return Err(VolumeError::PermissionDenied(format!(
                             "session {} belongs to job {sess_job:?}, not {job_id:?}",
                             env.session_id
                         )));
                     }
-                }
+                    guard
+                        .active_sessions
+                        .get(&(sess_vol, sess_job))
+                        .map(|s| s.placement_epoch)
+                        .unwrap_or(PlacementEpoch(0))
+                } else {
+                    guard
+                        .active_sessions
+                        .iter()
+                        .filter(|&(&(_, j), _)| j == job_id)
+                        .map(|(_, s)| s.placement_epoch)
+                        .max()
+                        .unwrap_or(PlacementEpoch(0))
+                };
                 self.append_and_apply_locked(
                     &mut guard,
                     LogCommand::AnnouncePause {
                         job_id,
                         until_unix_ms,
+                        announced_epoch,
                     },
                 )?;
                 Ok(VolumeResponse::Unit)
@@ -2187,6 +2353,7 @@ impl VolumeService {
         Ok(resp)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn handle_open_session(
         &self,
         state: &mut ServiceState,
@@ -2194,6 +2361,7 @@ impl VolumeService {
         tenant_id: TenantId,
         job_id: JobId,
         placement_epoch: PlacementEpoch,
+        client_instance: u64,
         held_leases: Vec<HeldLease>,
     ) -> Result<VolumeResponse, VolumeError> {
         match state.volumes.get(&volume_id) {
@@ -2216,6 +2384,7 @@ impl VolumeService {
             });
         }
 
+        let now_unix_ms = self.clock.now_unix_ms();
         let (_, mut resp) = self.append_and_apply_locked(
             state,
             LogCommand::OpenSession {
@@ -2223,6 +2392,8 @@ impl VolumeService {
                 tenant_id,
                 job_id,
                 placement_epoch,
+                client_instance,
+                now_unix_ms,
                 held_leases,
             },
         )?;
@@ -3291,6 +3462,8 @@ fn apply_log_command(
             tenant_id,
             job_id,
             placement_epoch,
+            client_instance,
+            now_unix_ms,
             held_leases,
         } => {
             let vol = match state.volumes.get(&volume_id) {
@@ -3323,10 +3496,21 @@ fn apply_log_command(
                 }
             }
 
-            if let Some(old) = state.active_sessions.remove(&(volume_id, job_id)) {
+            let applied_seqs = if let Some(old) = state.active_sessions.remove(&(volume_id, job_id))
+            {
                 state.session_to_key.remove(&old.session_id);
                 state.fenced_sessions.insert(old.session_id);
-            }
+                if client_instance != 0
+                    && old.client_instance == client_instance
+                    && old.placement_epoch == placement_epoch
+                {
+                    old.applied_seqs
+                } else {
+                    BTreeMap::new()
+                }
+            } else {
+                BTreeMap::new()
+            };
 
             let session_id = state.next_session_id;
             state.next_session_id = state.next_session_id.saturating_add(1);
@@ -3336,10 +3520,25 @@ fn apply_log_command(
                     session_id,
                     tenant_id,
                     placement_epoch,
-                    applied_seqs: BTreeMap::new(),
+                    client_instance,
+                    applied_seqs,
                 },
             );
             state.session_to_key.insert(session_id, (volume_id, job_id));
+
+            // A job resuming at a placement epoch strictly newer than the one its pause was
+            // announced under ends that pause; reopen at the same epoch keeps the pause.
+            // Opening a session is hearing from the job, so every pending recall on a lease
+            // it still holds gets one normal recall interval from the resume time.
+            if state
+                .pauses
+                .get(&job_id)
+                .is_some_and(|p| placement_epoch > p.announced_epoch)
+            {
+                state.pauses.remove(&job_id);
+                let resumed_deadline = now_unix_ms.saturating_add(config.recall_silence_ms);
+                state.reschedule_job_recalls(job_id, Some(resumed_deadline));
+            }
 
             Ok(VolumeResponse::SessionOpened {
                 session_id,
@@ -3394,9 +3593,36 @@ fn apply_log_command(
         LogCommand::AnnouncePause {
             job_id,
             until_unix_ms,
+            announced_epoch,
         } => {
-            let entry = state.pauses.entry(job_id).or_insert(0);
-            *entry = (*entry).max(until_unix_ms);
+            let mut pause_lowered = false;
+            match state.pauses.get_mut(&job_id) {
+                Some(existing) if announced_epoch > existing.announced_epoch => {
+                    pause_lowered = until_unix_ms < existing.until_unix_ms;
+                    *existing = PauseState {
+                        until_unix_ms,
+                        announced_epoch,
+                    };
+                }
+                Some(existing) if announced_epoch == existing.announced_epoch => {
+                    existing.until_unix_ms = existing.until_unix_ms.max(until_unix_ms);
+                }
+                Some(_) => {
+                    // Ignore stale pause announcement from an older placement epoch.
+                }
+                None => {
+                    state.pauses.insert(
+                        job_id,
+                        PauseState {
+                            until_unix_ms,
+                            announced_epoch,
+                        },
+                    );
+                }
+            }
+            if pause_lowered {
+                state.reschedule_job_recalls(job_id, None);
+            }
             Ok(VolumeResponse::Unit)
         }
         LogCommand::IssueFileRecall {
@@ -3870,6 +4096,10 @@ fn apply_log_command(
             if roots_changed {
                 state.bump_root_set_epoch();
             }
+            Ok(VolumeResponse::Unit)
+        }
+        LogCommand::PruneExpiredPauses { now_unix_ms } => {
+            state.pauses.retain(|_, p| p.until_unix_ms > now_unix_ms);
             Ok(VolumeResponse::Unit)
         }
     }
@@ -5087,7 +5317,7 @@ fn apply_volume_mutation(
 pub const VOLUME_RAFT_SNAPSHOT_MAGIC: [u8; 4] = *b"RVVR";
 
 /// Current wire version for [`VOLUME_RAFT_SNAPSHOT_MAGIC`] state-machine snapshots.
-pub const VOLUME_RAFT_SNAPSHOT_VERSION: u16 = 2;
+pub const VOLUME_RAFT_SNAPSHOT_VERSION: u16 = 3;
 
 const SNAPSHOT_MIN_BYTES: usize = 4 + 2 + 8 + 8 + 4;
 const MAX_SNAPSHOT_SYNC_RETRIES: usize = 8;
@@ -5327,6 +5557,7 @@ fn encode_service_snapshot(
         w.put_u64(sess.session_id);
         w.put_u64(sess.tenant_id);
         w.put_u64(sess.placement_epoch.0);
+        w.put_u64(sess.client_instance);
         w.put_len(sess.applied_seqs.len())?;
         for (&seq, resp) in &sess.applied_seqs {
             w.put_u64(seq);
@@ -5340,9 +5571,10 @@ fn encode_service_snapshot(
     }
 
     w.put_len(state.pauses.len())?;
-    for (&job_id, &until_ms) in &state.pauses {
+    for (&job_id, &pause) in &state.pauses {
         w.put_job_id(job_id);
-        w.put_u64(until_ms);
+        w.put_u64(pause.until_unix_ms);
+        w.put_u64(pause.announced_epoch.0);
     }
 
     w.put_len(state.recall_queues.len())?;
@@ -5646,13 +5878,14 @@ fn decode_service_snapshot(bytes: &[u8]) -> Result<(u64, LeaderTerm, ServiceStat
         }
     }
 
-    let sess_count = r.get_len(JobId::WIRE_LEN + 36)?;
+    let sess_count = r.get_len(JobId::WIRE_LEN + 44)?;
     for _ in 0..sess_count {
         let vol_id = r.get_u64()?;
         let job_id = r.get_job_id()?;
         let session_id = r.get_u64()?;
         let tenant_id = r.get_u64()?;
         let placement_epoch = PlacementEpoch(r.get_u64()?);
+        let client_instance = r.get_u64()?;
         let seq_count = r.get_len(9)?;
         let mut applied_seqs = BTreeMap::new();
         for _ in 0..seq_count {
@@ -5687,6 +5920,7 @@ fn decode_service_snapshot(bytes: &[u8]) -> Result<(u64, LeaderTerm, ServiceStat
                     session_id,
                     tenant_id,
                     placement_epoch,
+                    client_instance,
                     applied_seqs,
                 },
             )
@@ -5703,11 +5937,18 @@ fn decode_service_snapshot(bytes: &[u8]) -> Result<(u64, LeaderTerm, ServiceStat
         state.fenced_sessions.insert(r.get_u64()?);
     }
 
-    let pause_count = r.get_len(JobId::WIRE_LEN + 8)?;
+    let pause_count = r.get_len(JobId::WIRE_LEN + 16)?;
     for _ in 0..pause_count {
         let job_id = r.get_job_id()?;
-        let until_ms = r.get_u64()?;
-        state.pauses.insert(job_id, until_ms);
+        let until_unix_ms = r.get_u64()?;
+        let announced_epoch = PlacementEpoch(r.get_u64()?);
+        state.pauses.insert(
+            job_id,
+            PauseState {
+                until_unix_ms,
+                announced_epoch,
+            },
+        );
     }
 
     let recall_q_count = r.get_len(JobId::WIRE_LEN + 12)?;
@@ -5898,6 +6139,54 @@ impl VolumeStateMachineCore {
 
     pub(crate) fn volume_count(&self) -> usize {
         self.state.volumes.len()
+    }
+
+    pub(crate) fn session_client_instance(
+        &self,
+        volume_id: VolumeId,
+        job_id: JobId,
+    ) -> Option<u64> {
+        self.state
+            .active_sessions
+            .get(&(volume_id, job_id))
+            .map(|s| s.client_instance)
+    }
+
+    pub(crate) fn session_applied_seq_count(
+        &self,
+        volume_id: VolumeId,
+        job_id: JobId,
+    ) -> Option<usize> {
+        self.state
+            .active_sessions
+            .get(&(volume_id, job_id))
+            .map(|s| s.applied_seqs.len())
+    }
+
+    pub(crate) fn pause_entry(&self, job_id: JobId) -> Option<(u64, PlacementEpoch)> {
+        self.state
+            .pauses
+            .get(&job_id)
+            .map(|p| (p.until_unix_ms, p.announced_epoch))
+    }
+
+    pub(crate) fn pause_count(&self) -> usize {
+        self.state.pauses.len()
+    }
+
+    pub(crate) fn file_recall_silence_deadline(
+        &self,
+        volume_id: VolumeId,
+        inode: InodeId,
+        job_id: JobId,
+    ) -> Option<u64> {
+        self.state
+            .volumes
+            .get(&volume_id)
+            .and_then(|v| v.file_leases.get(&inode))
+            .and_then(|holders| holders.get(&job_id))
+            .and_then(|l| l.recall.as_ref())
+            .map(|r| r.silence_deadline_ms)
     }
 
     pub(crate) fn apply_committed(

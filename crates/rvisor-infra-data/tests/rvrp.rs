@@ -186,7 +186,7 @@ fn outcome_unknown_survives_the_rvrp_mapping_and_not_applied_stays_definite() {
 }
 
 #[test]
-fn queue_stats_v2_carries_the_oldest_queued_age_and_total_expired() {
+fn queue_stats_carries_the_oldest_queued_age_and_total_expired() {
     let clock = Arc::new(ManualClock::new(20_000));
     let service = DataService::open(
         DataServiceConfig::default(),
@@ -201,7 +201,7 @@ fn queue_stats_v2_carries_the_oldest_queued_age_and_total_expired() {
     let mut id = BinWriter::new();
     id.write_u64(queue);
 
-    let resp = call(&mut c, Opcode::QueueStatsV2, id.as_slice(), false).expect("stats v2");
+    let resp = call(&mut c, Opcode::QueueStats, id.as_slice(), false).expect("stats");
     assert_eq!(resp.len(), 50);
     assert_eq!(resp[41], 0, "nothing queued: the age is absent");
     assert_eq!(u64::from_le_bytes(resp[42..50].try_into().unwrap()), 0);
@@ -214,8 +214,8 @@ fn queue_stats_v2_carries_the_oldest_queued_age_and_total_expired() {
     call(&mut c, Opcode::QueuePut, put.as_slice(), false).expect("put");
     clock.advance_ms(1_500);
 
-    let v2 = call(&mut c, Opcode::QueueStatsV2, id.as_slice(), false).expect("stats v2");
-    let mut r = BinReader::new(&v2[41..]);
+    let stats = call(&mut c, Opcode::QueueStats, id.as_slice(), false).expect("stats");
+    let mut r = BinReader::new(&stats[41..]);
     assert_eq!(r.read_opt_u64().unwrap(), Some(1_500));
     assert_eq!(r.read_u64().unwrap(), 0);
     r.finish().unwrap();

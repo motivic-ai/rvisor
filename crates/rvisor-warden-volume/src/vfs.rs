@@ -280,12 +280,13 @@ trait VolumeMountOps: Send + Sync {
     fn close(&self, handle: OpenHandle) -> Result<(), VolumeClientError>;
     fn fsync_file(&self, inode: InodeId) -> Result<(), VolumeClientError>;
     fn fsync_dir(&self, dir_inode: InodeId) -> Result<u32, VolumeClientError>;
+    fn release_idle_leases(&self) -> Result<(), VolumeClientError>;
     fn flush_all_and_release_idle(&self) -> Result<(), VolumeClientError>;
     fn sync_mount(&self) -> Result<u32, VolumeClientError>;
     fn discarded_data_error(&self) -> Option<VolumeClientError>;
     fn take_discarded_data_error(&self) -> Option<VolumeClientError>;
     fn publish_dirty(&self, inode: InodeId) -> Result<u64, VolumeClientError>;
-    fn dirty_bytes(&self, inode: InodeId) -> u64;
+    fn needs_publish(&self, inode: InodeId) -> bool;
     fn is_unpublished_dir_file(&self, inode: InodeId) -> bool;
     fn effective_attr(&self, attr: InodeAttr) -> InodeAttr;
     fn truncate(&self, inode: InodeId, new_size: u64) -> Result<InodeAttr, VolumeClientError>;
@@ -423,6 +424,10 @@ where
         SharedVolumeMount::fsync_dir(self, dir_inode)
     }
 
+    fn release_idle_leases(&self) -> Result<(), VolumeClientError> {
+        SharedVolumeMount::release_idle_leases(self)
+    }
+
     fn flush_all_and_release_idle(&self) -> Result<(), VolumeClientError> {
         SharedVolumeMount::flush_all_and_release_idle(self)
     }
@@ -443,8 +448,8 @@ where
         SharedVolumeMount::publish_dirty(self, inode)
     }
 
-    fn dirty_bytes(&self, inode: InodeId) -> u64 {
-        SharedVolumeMount::dirty_bytes(self, inode)
+    fn needs_publish(&self, inode: InodeId) -> bool {
+        SharedVolumeMount::needs_publish(self, inode)
     }
 
     fn is_unpublished_dir_file(&self, inode: InodeId) -> bool {
@@ -452,7 +457,7 @@ where
     }
 
     fn effective_attr(&self, attr: InodeAttr) -> InodeAttr {
-        if self.file_lease(attr.inode).is_some() || self.dirty_bytes(attr.inode) > 0 {
+        if self.file_lease(attr.inode).is_some() || self.has_unpublished_state(attr.inode) {
             SharedVolumeMount::getattr(self, attr.inode).unwrap_or(attr)
         } else {
             attr
@@ -1048,7 +1053,7 @@ impl FileOps for VolumeFsRegistry {
             let io_lock = open.state.inode_io_lock(open.vol_ino);
             let _io_guard = io_lock.lock().unwrap_or_else(|e| e.into_inner());
             if !open.state.mount.is_unpublished_dir_file(open.vol_ino)
-                && open.state.mount.dirty_bytes(open.vol_ino) > 0
+                && open.state.mount.needs_publish(open.vol_ino)
             {
                 open.state
                     .mount
@@ -1976,6 +1981,11 @@ impl VolumeFsHandle {
         self.volume_fs.sync_dir(ROOT_INODE)
     }
 
+    /// Release every directory lease whose batch is empty and every idle file lease.
+    pub fn release_idle_leases(&self) -> Result<(), VolumeClientError> {
+        self.volume_fs.release_idle_leases()
+    }
+
     /// Flush every directory lease, publish every dirty inode, and release every idle lease.
     pub fn flush_all_and_release_idle(&self) -> Result<(), VolumeClientError> {
         self.volume_fs.flush_all_and_release_idle()
@@ -2203,6 +2213,11 @@ impl VolumeFs {
     /// still remains unpublished (or was discarded during this sync).
     pub fn sync_mount(&self) -> Result<u32, VolumeClientError> {
         self.state.mount.sync_mount()
+    }
+
+    /// Release every directory lease whose batch is empty and every idle file lease.
+    pub fn release_idle_leases(&self) -> Result<(), VolumeClientError> {
+        self.state.mount.release_idle_leases()
     }
 
     /// Flush every directory lease, publish every dirty inode, and release every idle lease.
