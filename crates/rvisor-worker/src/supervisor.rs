@@ -44,6 +44,7 @@ pub(crate) const EXIT_JOURNAL_GRACE_WAIT: Duration = Duration::from_millis(200);
 const EXIT_JOURNAL_POLL_STEP: Duration = Duration::from_millis(10);
 const MONITOR_IDLE_POLL: Duration = Duration::from_millis(25);
 const MONITOR_TERMINATING_POLL: Duration = Duration::from_millis(20);
+const CREATE_DEADLINE_PASSED: &str = "warden did not become ready before the create deadline";
 const CHILD_EXIT_GRACE_AFTER_MSG: Duration = Duration::from_millis(500);
 const TERMINATE_HARD_KILL_SLACK: Duration = Duration::from_millis(100);
 /// `rvisor-warden`'s code for a spec it cannot load.
@@ -1446,9 +1447,33 @@ fn try_launch_warden_until_ready(
                 message: "worker self-fenced before warden became Ready".into(),
             };
         }
+        // Checked on every pass, not only when the socket is quiet: a warden that keeps
+        // answering lease renewals has not become ready.
+        let now = Instant::now();
+        if spec.control.terminate_deadline().is_some_and(|d| now >= d) {
+            return LaunchAttemptOutcome::TerminalFailure {
+                child: Some(child),
+                code: -1,
+                message: "terminated before warden became ready".into(),
+            };
+        }
+        if now >= start_deadline {
+            return LaunchAttemptOutcome::TerminalFailure {
+                child: Some(child),
+                code: -1,
+                message: CREATE_DEADLINE_PASSED.into(),
+            };
+        }
         match reader.read_next(&mut stream) {
             Ok(FrameRead::Frame(_, WardenControlMessage::Ready)) => {
                 stage_trace::emit("warden_ready", spec.item.job_id);
+                if Instant::now() >= start_deadline {
+                    return LaunchAttemptOutcome::TerminalFailure {
+                        child: Some(child),
+                        code: -1,
+                        message: CREATE_DEADLINE_PASSED.into(),
+                    };
+                }
                 // Fence check #3: never emit `Ready` if self-fenced concurrently!
                 if spec.control.was_force_fence_killed() {
                     return LaunchAttemptOutcome::TerminalFailure {
@@ -1513,15 +1538,6 @@ fn try_launch_warden_until_ready(
             }
             Ok(FrameRead::Frame(_, _)) => continue,
             Ok(FrameRead::Timeout) => {
-                if let Some(deadline) = spec.control.terminate_deadline()
-                    && Instant::now() >= deadline
-                {
-                    return LaunchAttemptOutcome::TerminalFailure {
-                        child: Some(child),
-                        code: -1,
-                        message: "terminated before warden became ready".into(),
-                    };
-                }
                 if let Ok(Some(status)) = child.try_wait() {
                     let (code, msg) = format_premature_exit(status);
                     return LaunchAttemptOutcome::RetryableFailure {
@@ -1529,13 +1545,6 @@ fn try_launch_warden_until_ready(
                         code,
                         message: msg,
                         after_spawn_ran: true,
-                    };
-                }
-                if Instant::now() >= start_deadline {
-                    return LaunchAttemptOutcome::TerminalFailure {
-                        child: Some(child),
-                        code: -1,
-                        message: "warden did not become ready before the create deadline".into(),
                     };
                 }
             }

@@ -1,10 +1,12 @@
 //! What the worker knows about the `vivid` runtime: whether this host can run the monitor,
 //! and the monitor's command line. Device and ioctl knowledge stays in the monitor.
 
-use std::io::{self, BufRead, BufReader, Read};
+use std::io::{self, ErrorKind, Read};
+use std::os::fd::OwnedFd;
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -14,7 +16,7 @@ use crate::cli::VividConfig;
 
 /// Host tools a Vivid job's writable root disk is made and read with.
 const DISK_TOOLS: [&str; 2] = ["mke2fs", "debugfs"];
-const MAX_PROBE_LINE: u64 = 4096;
+const MAX_PROBE_LINE: usize = 4096;
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// What this worker advertises for the runtime (`HostProbe::vivid`,
@@ -37,11 +39,7 @@ pub fn probe(
         return Err("/dev/kvm is not usable".into());
     }
     for tool in DISK_TOOLS {
-        if !tool_dirs.iter().any(|dir| {
-            dir.join(tool)
-                .metadata()
-                .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-        }) {
+        if !tool_dirs.iter().any(|dir| may_execute(&dir.join(tool))) {
             return Err(format!("no executable `{tool}` on PATH"));
         }
     }
@@ -86,62 +84,103 @@ pub(crate) fn advertise(
     }
 }
 
-fn read_probe_line(reader: &mut impl BufRead) -> io::Result<String> {
-    let mut line = Vec::new();
-    reader
-        .take(MAX_PROBE_LINE + 1)
-        .read_until(b'\n', &mut line)?;
-    if line.last() == Some(&b'\n') {
-        line.pop();
+/// Whether this process may execute the file at `path`. The mode bits alone do not say: an
+/// owner without its own execute bit is refused whatever the other classes have.
+fn may_execute(path: &Path) -> bool {
+    if !path
+        .metadata()
+        .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    {
+        return false;
     }
-    if line.len() as u64 > MAX_PROBE_LINE {
-        return Err(io::Error::other("probe line exceeds 4096 bytes"));
+    #[cfg(target_os = "linux")]
+    {
+        use rustix::fs::{Access, AtFlags, CWD, accessat};
+        accessat(CWD, path, Access::EXEC_OK, AtFlags::EACCESS).is_ok()
     }
-    if line.is_empty() {
-        return Err(io::Error::other("empty probe line"));
-    }
-    String::from_utf8(line).map_err(io::Error::other)
+    #[cfg(not(target_os = "linux"))]
+    true
 }
 
 fn run_probe(monitor_bin: &Path, timeout: Duration) -> Result<String, String> {
     let name = monitor_bin.display();
     let deadline = Instant::now() + timeout;
-    let mut child = Command::new(monitor_bin)
-        .arg("--probe")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
-        .spawn()
-        .map_err(|err| format!("`{name} --probe` did not start: {err}"))?;
-    let stdout = child.stdout.take().expect("piped stdout");
-    let (tx, rx) = std::sync::mpsc::channel();
-    let result = (|| {
-        thread::Builder::new().spawn(move || {
-            let mut reader = BufReader::new(stdout);
-            let _ = tx.send(read_probe_line(&mut reader));
-            let _ = io::copy(&mut reader, &mut io::sink());
-        })?;
-        loop {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                return Err(io::Error::other(format!("did not finish in {timeout:?}")));
-            }
-            if let Some(status) = child.try_wait()? {
-                if !status.success() {
-                    return Err(io::Error::other(format!("ended with {status}")));
-                }
-                return rx
-                    .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-                    .map_err(|err| io::Error::other(format!("no probe line: {err}")))?;
-            }
-            thread::sleep(remaining.min(Duration::from_millis(5)));
-        }
-    })();
+    // A socket and not a pipe: its reads take a timeout, so this thread reads it, and nothing
+    // of the worker's reads on when a process the probe started keeps the other end open.
+    let start = || -> io::Result<(Child, UnixStream)> {
+        let (ours, theirs) = UnixStream::pair()?;
+        let child = Command::new(monitor_bin)
+            .arg("--probe")
+            .stdin(Stdio::null())
+            .stdout(OwnedFd::from(theirs))
+            .stderr(Stdio::inherit())
+            .spawn()?;
+        Ok((child, ours))
+    };
+    let (mut child, mut out) =
+        start().map_err(|err| format!("`{name} --probe` did not start: {err}"))?;
+    let result = read_probe(&mut child, &mut out, deadline, timeout);
     if result.is_err() {
         let _ = child.kill();
         let _ = child.wait();
     }
     result.map_err(|err| format!("`{name} --probe`: {err}"))
+}
+
+/// The first line the probe wrote, once it has exited with status 0. What follows the line is
+/// read and dropped while the probe runs, so a probe that writes more is not left blocked.
+fn read_probe(
+    child: &mut Child,
+    out: &mut UnixStream,
+    deadline: Instant,
+    timeout: Duration,
+) -> io::Result<String> {
+    let mut line = Vec::new();
+    let mut line_ended = false;
+    let mut buf = [0u8; 4096];
+    loop {
+        let exited = match child.try_wait()? {
+            Some(status) if !status.success() => {
+                return Err(io::Error::other(format!("ended with {status}")));
+            }
+            status => status.is_some(),
+        };
+        if exited && line_ended {
+            break;
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(io::Error::other(format!("did not finish in {timeout:?}")));
+        }
+        let wait = remaining.min(Duration::from_millis(5));
+        out.set_read_timeout(Some(wait))?;
+        match out.read(&mut buf) {
+            // A probe that has exited wrote all it had: what a process it left behind writes
+            // later is not its line.
+            Ok(0) if exited => break,
+            Ok(0) => thread::sleep(wait),
+            Ok(n) if !line_ended => {
+                let end = buf[..n].iter().position(|&b| b == b'\n');
+                line.extend_from_slice(&buf[..end.unwrap_or(n)]);
+                line_ended = end.is_some();
+                if line.len() > MAX_PROBE_LINE {
+                    return Err(io::Error::other("probe line exceeds 4096 bytes"));
+                }
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == ErrorKind::Interrupted => {}
+            Err(err) if matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                if exited {
+                    break;
+                }
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    if line.is_empty() {
+        return Err(io::Error::other("empty probe line"));
+    }
+    String::from_utf8(line).map_err(io::Error::other)
 }
 
 /// The monitor's arguments for one job, before the configured ones. Not a warden's: the
@@ -317,18 +356,37 @@ mod tests {
         let script = tmp.script("silent", "sleep 1 &");
         let start = Instant::now();
         let err = run_probe(&script, timeout).unwrap_err();
-        assert!(err.contains("no probe line"), "{err}");
+        assert!(err.contains("empty probe line"), "{err}");
         assert!(start.elapsed() < Duration::from_millis(750));
 
         let script = tmp.script("ready", "echo kvm=1; sleep 1 &");
         assert_eq!(run_probe(&script, timeout).unwrap(), "kvm=1");
+
+        // Once the probe has returned, nothing of the worker's reads its output: a process
+        // it left behind finds the other end closed.
+        let told = tmp.0.join("told");
+        let late = format!(
+            "(trap '' PIPE; sleep 0.3; if echo late 2>/dev/null; then r=read; else r=closed; fi
+echo $r > '{0}.tmp'; mv '{0}.tmp' '{0}') &
+echo kvm=1",
+            told.display()
+        );
+        let script = tmp.script("late", &late);
+        assert_eq!(run_probe(&script, timeout).unwrap(), "kvm=1");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !told.exists() {
+            assert!(Instant::now() < deadline, "the late writer did not report");
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(fs::read_to_string(&told).unwrap().trim(), "closed");
     }
 
     #[test]
     fn a_vivid_probe_drains_large_and_non_utf8_trailing_output() {
         let tmp = TempDir::new();
+        // More than a socket buffer holds, so the probe exits only if the tail is read.
         for tail in [
-            "dd if=/dev/zero bs=1048576 count=1 2>/dev/null",
+            "dd if=/dev/zero bs=1048576 count=64 2>/dev/null",
             r"printf '\377'",
         ] {
             let (config, dirs) = tmp.host(&format!("echo kvm=1; {tail}"));
@@ -354,8 +412,18 @@ mod tests {
     fn vivid_disk_tools_must_be_executable() {
         let tmp = TempDir::new();
         let (config, dirs) = tmp.host("echo kvm=1");
-        fs::set_permissions(tmp.0.join("debugfs"), fs::Permissions::from_mode(0o644)).unwrap();
+        let debugfs = tmp.0.join("debugfs");
+        fs::set_permissions(&debugfs, fs::Permissions::from_mode(0o644)).unwrap();
         assert!(probe(&config, true, &dirs).unwrap_err().contains("debugfs"));
+
+        // An execute bit for another class is not one for the owner. Root runs it anyway,
+        // so the expectation is whether this process can.
+        #[cfg(target_os = "linux")]
+        {
+            fs::set_permissions(&debugfs, fs::Permissions::from_mode(0o601)).unwrap();
+            let runs = Command::new(&debugfs).status().is_ok();
+            assert_eq!(probe(&config, true, &dirs).is_ok(), runs);
+        }
     }
 
     #[test]

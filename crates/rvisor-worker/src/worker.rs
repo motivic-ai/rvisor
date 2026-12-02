@@ -6585,9 +6585,18 @@ mod tests {
 
     const VIVID_COLD_BOOT: SpawnSource = SpawnSource::ColdBoot { spec: BlobId::ZERO };
 
+    /// What the stand-in monitor does with its start.
+    #[derive(Clone, Copy, PartialEq)]
+    enum MonitorStart {
+        Ready,
+        Refused,
+        /// Keeps answering lease renewals and never says `Ready`.
+        AnswersRenewalsOnly,
+    }
+
     fn exercise_vivid_launch(
         source: SpawnSource,
-        refuse: bool,
+        monitor: MonitorStart,
         on_ready: impl FnOnce(&WorkerShared, SpawnItem, rvisor_warden_control::WardenControlMessage),
     ) -> JournalData {
         use rvisor_warden_control::{ExitJournal, WardenControlMessage};
@@ -6622,7 +6631,11 @@ exec sleep 20"#,
         Arc::get_mut(&mut shared).unwrap().net =
             Some(WorkerNet::start(&crate::net::NetConfig::default(), 1, 0, [0; 32]).unwrap());
         let job_id = JobId::new(3, 41);
-        let item = vivid_item(job_id, source);
+        let mut item = vivid_item(job_id, source);
+        if monitor == MonitorStart::AnswersRenewalsOnly {
+            item.deadline_unix_ms = now_unix_ms() + 800;
+        }
+        let create_deadline = Instant::now() + Duration::from_millis(800);
         let (socket, journal) = shared.sandbox_paths(job_id, item.attempt, item.epoch);
         let dir = bare::job_dir(&journal);
         thread::scope(|scope| {
@@ -6684,15 +6697,46 @@ exec sleep 20"#,
             else {
                 panic!("missing start frame")
             };
-            let mut send = |msg, seq| {
+            let mut try_send = |msg, seq| {
                 crate::wire::write_warden_frame_with_version(
                     &mut stream,
                     DEFAULT_FRAME_VERSION,
                     &msg,
                     seq,
                 )
-                .unwrap()
             };
+            if monitor == MonitorStart::AnswersRenewalsOnly {
+                // Renewal answers keep arriving well past the create deadline. The launch
+                // has to fail while they still do, not when the stand-in gives up.
+                let failed = AtomicBool::new(false);
+                let gave_up = AtomicBool::new(false);
+                thread::scope(|acks| {
+                    acks.spawn(|| {
+                        let until = create_deadline + Duration::from_secs(3);
+                        while !failed.load(Ordering::Acquire) {
+                            if Instant::now() >= until {
+                                gave_up.store(true, Ordering::Release);
+                                break;
+                            }
+                            let _ = try_send(WardenControlMessage::RenewLeaseAck, 1);
+                            thread::sleep(Duration::from_millis(2));
+                        }
+                    });
+                    let event = reply();
+                    failed.store(true, Ordering::Release);
+                    assert!(
+                        matches!(&event, WorkerMessage::SpawnReadyEvent(ev)
+                            if matches!(&ev.outcome, ReadyOutcome::Failed { message, .. } if message.contains("create deadline"))),
+                        "{event:?}"
+                    );
+                });
+                assert!(
+                    !gave_up.load(Ordering::Acquire),
+                    "the launch outlived its create deadline while renewals were answered"
+                );
+                return;
+            }
+            let mut send = |msg, seq| try_send(msg, seq).unwrap();
             let record = ExitRecord {
                 record_version: rvisor_protocol::RECORD_VERSION,
                 job_id,
@@ -6705,7 +6749,7 @@ exec sleep 20"#,
                 cpu_usec_total: 0,
                 mem_byte_ms_total: 0,
             };
-            if refuse {
+            if monitor == MonitorStart::Refused {
                 ExitJournal::write_atomic(&journal, &record).unwrap();
                 send(
                     WardenControlMessage::Error {
@@ -6734,7 +6778,7 @@ exec sleep 20"#,
 
     #[test]
     fn a_vivid_job_starts_under_the_monitor_and_leaves_nothing_behind() {
-        exercise_vivid_launch(VIVID_COLD_BOOT, false, |shared, item, _| {
+        exercise_vivid_launch(VIVID_COLD_BOOT, MonitorStart::Ready, |shared, item, _| {
             assert_eq!(shared.net().unwrap().attached_sandbox_count(), 0);
             let state = shared.state.lock().unwrap();
             let entry = &state.sandboxes[&item.job_id];
@@ -6745,17 +6789,22 @@ exec sleep 20"#,
 
     #[test]
     fn vivid_cold_boot_carries_the_remaining_fenced_lease() {
-        exercise_vivid_launch(VIVID_COLD_BOOT, false, |shared, item, start| {
-            let rvisor_warden_control::WardenControlMessage::StartColdBoot(start) = start else {
-                panic!("expected StartColdBoot")
-            };
-            assert_eq!(
-                (start.job_id, start.attempt, start.epoch, start.spec_blob),
-                (item.job_id, item.attempt, item.epoch, BlobId::ZERO)
-            );
-            let remaining = shared.remaining_fenced_lease_ms();
-            assert!(remaining > 0 && (remaining..=25_000).contains(&start.lease_deadline_ms));
-        });
+        exercise_vivid_launch(
+            VIVID_COLD_BOOT,
+            MonitorStart::Ready,
+            |shared, item, start| {
+                let rvisor_warden_control::WardenControlMessage::StartColdBoot(start) = start
+                else {
+                    panic!("expected StartColdBoot")
+                };
+                assert_eq!(
+                    (start.job_id, start.attempt, start.epoch, start.spec_blob),
+                    (item.job_id, item.attempt, item.epoch, BlobId::ZERO)
+                );
+                let remaining = shared.remaining_fenced_lease_ms();
+                assert!(remaining > 0 && (remaining..=25_000).contains(&start.lease_deadline_ms));
+            },
+        );
     }
 
     #[test]
@@ -6764,7 +6813,7 @@ exec sleep 20"#,
         let spec = BlobId::new(SNAPSHOT_MANIFEST_BLOB_TAG, [8; 32]);
         exercise_vivid_launch(
             SpawnSource::Manifest { manifest, spec },
-            false,
+            MonitorStart::Ready,
             |_, item, start| {
                 let rvisor_warden_control::WardenControlMessage::StartFromManifest(start) = start
                 else {
@@ -6780,7 +6829,7 @@ exec sleep 20"#,
 
     #[test]
     fn vivid_exposure_terminates_a_fresh_job() {
-        exercise_vivid_launch(VIVID_COLD_BOOT, false, |shared, item, _| {
+        exercise_vivid_launch(VIVID_COLD_BOOT, MonitorStart::Ready, |shared, item, _| {
             assert_eq!(
                 shared
                     .state
@@ -6795,14 +6844,28 @@ exec sleep 20"#,
 
     #[test]
     fn vivid_failed_start_reports_the_refusal_and_cleans_up() {
-        let data = exercise_vivid_launch(VIVID_COLD_BOOT, true, |_, _, _| unreachable!());
+        let data = exercise_vivid_launch(
+            VIVID_COLD_BOOT,
+            MonitorStart::Refused,
+            |_, _, _| unreachable!(),
+        );
         assert!(data.active_jobs.is_empty());
         assert_eq!(data.completed_requests[0].outcome, CompletedOutcome::Failed);
     }
 
     #[test]
+    fn a_monitor_that_answers_renewals_is_not_ready_after_the_create_deadline() {
+        let data = exercise_vivid_launch(
+            VIVID_COLD_BOOT,
+            MonitorStart::AnswersRenewalsOnly,
+            |_, _, _| unreachable!(),
+        );
+        assert!(data.active_jobs.is_empty());
+    }
+
+    #[test]
     fn vivid_committed_exit_removes_the_monitor_journal() {
-        let data = exercise_vivid_launch(VIVID_COLD_BOOT, false, |_, _, _| {});
+        let data = exercise_vivid_launch(VIVID_COLD_BOOT, MonitorStart::Ready, |_, _, _| {});
         assert!(data.active_jobs.is_empty());
         assert_eq!(data.exit_outbox.len(), 1);
         assert_eq!(data.exit_outbox[0].record.exit_code, 42);

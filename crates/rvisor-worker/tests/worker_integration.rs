@@ -1152,12 +1152,31 @@ fn restart_reattaches_and_terminates(runtime: JobRuntime) {
     drop(conn1);
     worker1.kill_and_reap();
 
-    let vivid_paths = (runtime == JobRuntime::Vivid).then(|| {
-        let store = rvisor_worker::journal::JournalStore::open(journal_dir.clone()).unwrap();
-        let mut data = store.load().unwrap();
-        let [active] = data.active_jobs.as_mut_slice() else {
-            panic!("expected one active job")
-        };
+    /// The fake warden outlives the worker that started it. If the test unwinds before a
+    /// later worker has ended it, end it through its own socket.
+    struct EndFakeWarden(PathBuf);
+    impl Drop for EndFakeWarden {
+        fn drop(&mut self) {
+            if let Ok(mut s) = UnixStream::connect(&self.0) {
+                let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+                write_warden_msg(
+                    &mut s,
+                    &WardenControlMessage::Terminate(rvisor_protocol::WardenTerminate {
+                        grace_ms: 0,
+                    }),
+                    0,
+                );
+                let _ = read_warden_frame(&mut s);
+            }
+        }
+    }
+    let store = rvisor_worker::journal::JournalStore::open(journal_dir.clone()).unwrap();
+    let mut data = store.load().unwrap();
+    let [active] = data.active_jobs.as_mut_slice() else {
+        panic!("expected one active job")
+    };
+    let _end_fake_warden = EndFakeWarden(active.control_socket_path.clone());
+    let vivid_paths = if runtime == JobRuntime::Vivid {
         active.runtime = JobRuntime::Vivid;
         let socket = active.control_socket_path.clone();
         let journal = active.exit_journal_path.clone();
@@ -1165,8 +1184,11 @@ fn restart_reattaches_and_terminates(runtime: JobRuntime) {
         fs::create_dir(&dir).unwrap();
         fs::write(dir.join("disk"), b"job data").unwrap();
         store.save(&data).unwrap();
-        (socket, journal, dir)
-    });
+        Some((socket, journal, dir))
+    } else {
+        None
+    };
+    drop(store);
 
     let mut worker2 = spawn_worker(cp_addr, &blob_dir, &journal_dir, &fake_warden, None);
     let (mut conn2, probe) = accept_and_join(&cp, 31, 2);
