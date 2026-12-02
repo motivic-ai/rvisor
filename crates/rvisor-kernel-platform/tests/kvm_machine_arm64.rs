@@ -2025,14 +2025,24 @@ fn machine_arm64_prepare_restore_checks_machine_view() {
     const MIDR_EL1: u64 = 0x6030_0000_0013_c000;
     const CNTFRQ_EL0: u64 = 0x6030_0000_0013_df00;
     const DCZID_EL0: u64 = 0x6030_0000_0013_d807;
+    const SMIDR_EL1: u64 = 0x6030_0000_0013_c806;
     let cntfrq = doubleword(value_offset(CNTFRQ_EL0));
     let dczid = doubleword(value_offset(DCZID_EL0));
+    let smidr = (pairs..pairs + pair_count * 16)
+        .step_by(16)
+        .find(|&off| doubleword(off) == SMIDR_EL1)
+        .map(|off| doubleword(off + 8));
+    let host_smidr =
+        std::fs::read_to_string("/sys/devices/system/cpu/cpu0/regs/identification/smidr_el1")
+            .ok()
+            .map(|text| u64::from_str_radix(text.trim().trim_start_matches("0x"), 16).unwrap());
+    assert_eq!(smidr, host_smidr);
     // FNV-1a, to compare the views of two hosts by eye.
     let fingerprint = view.iter().fold(0xcbf2_9ce4_8422_2325u64, |hash, &byte| {
         (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
     });
     eprintln!(
-        "machine view: {} bytes, fingerprint {fingerprint:016x}, {id_count} register ids, {pair_count} identification pairs, MIDR_EL1={:#x}, CNTFRQ_EL0={cntfrq} Hz, DCZID_EL0={dczid:#x}, GICD_TYPER={:#x}, GICD_IIDR={:#x}, GICD_TYPER2={:#x}",
+        "machine view: {} bytes, fingerprint {fingerprint:016x}, {id_count} register ids, {pair_count} identification pairs, MIDR_EL1={:#x}, CNTFRQ_EL0={cntfrq} Hz, DCZID_EL0={dczid:#x}, SMIDR_EL1={smidr:x?}, GICD_TYPER={:#x}, GICD_IIDR={:#x}, GICD_TYPER2={:#x}",
         view.len(),
         doubleword(value_offset(MIDR_EL1)),
         word(view.len() - 12),
