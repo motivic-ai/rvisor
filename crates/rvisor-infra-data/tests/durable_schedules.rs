@@ -37,6 +37,7 @@ enum Action {
     HoldCommit,
     RefuseAndHoldReceipt,
     HoldAfterCommit,
+    TimeoutAfterAppend,
     HoldIndexUpdate,
     HoldBeforeAppend,
     PanicBeforeAppend,
@@ -44,6 +45,7 @@ enum Action {
 
 #[derive(Default)]
 struct ScheduledLog {
+    stop_barrier: AtomicBool,
     hold_receipt_unresolved: AtomicBool,
     refuse_on_barrier: AtomicBool,
     ack_refused: AtomicBool,
@@ -196,6 +198,10 @@ impl DataLog for ScheduledLog {
         if mode == Action::HoldReceipt || mode == Action::RefuseAndHoldReceipt {
             self.hold_token.store(token, Ordering::Release);
         }
+        if mode == Action::TimeoutAfterAppend {
+            self.stop_barrier.store(true, Ordering::Release);
+            return Err(DataError::Timeout("enqueue lost its receipt".into()));
+        }
         if mode == Action::HoldSecondReceipt {
             self.second_hold_token.store(token, Ordering::Release);
         }
@@ -318,7 +324,9 @@ impl DataLog for ScheduledLog {
         self.snapshot.load(Ordering::Acquire)
     }
     fn linearize_barrier(&self) -> Result<u64, DataError> {
-        if thread::current().name() == Some("discard-during-submit") {
+        if self.stop_barrier.load(Ordering::Acquire)
+            || thread::current().name() == Some("discard-during-submit")
+        {
             return Err(DataError::Draining("Raft stopped after commit".into()));
         }
         if self.refuse_on_barrier.swap(false, Ordering::AcqRel) {
@@ -1308,5 +1316,16 @@ fn a_commit_discarded_during_submission_keeps_its_unknown_status() {
     server.shutdown();
     log.release.store(true, Ordering::Release);
     let err = join(write).unwrap_err();
+    assert_eq!(err.status_code(), rvisor_infra_data::StatusCode::Timeout);
+}
+
+#[test]
+fn tokenless_enqueue_timeout_preserves_the_unknown_outcome() {
+    let (log, server, mut client, id) = setup_server(ObjectKind::Counter, true, false);
+    *log.next_action.lock().unwrap() = Action::TimeoutAfterAppend;
+    let err = client.counter_add(id, 1, true).unwrap_err();
+    log.stop_barrier.store(false, Ordering::Release);
+    recover(&server);
+    assert_eq!(client.counter_get(id, false).unwrap(), 1);
     assert_eq!(err.status_code(), rvisor_infra_data::StatusCode::Timeout);
 }

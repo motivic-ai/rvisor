@@ -128,7 +128,7 @@ impl StateMachine for DataRaftStateMachine {
             self.last_applied_term = term;
             self.state.on_leader_term_change(term);
         }
-        match self.state.apply_wal_command(payload) {
+        match self.state.apply_wal_command(payload, None) {
             Ok(()) => {
                 self.state.set_applied_index(index);
                 Vec::new()

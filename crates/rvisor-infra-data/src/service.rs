@@ -339,6 +339,18 @@ struct ApplyQueueInner {
     watched: bool,
 }
 
+fn apply_or_abort<R>(target: impl FnOnce() -> String, apply: impl FnOnce() -> R) -> R {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(apply)).unwrap_or_else(|_| {
+        use std::io::Write;
+        let _ = writeln!(
+            std::io::stderr().lock(),
+            "durable apply panicked for {}",
+            target()
+        );
+        std::process::abort()
+    })
+}
+
 /// Per-object ordered post-sync apply queue enabling local WAL group-commit and Raft pipelining
 /// across concurrent threads on the SAME object while strictly guaranteeing:
 /// 1. In-memory state is NEVER mutated before commit/fdatasync succeeds, AND
@@ -347,14 +359,14 @@ struct DurableApplyQueue {
     registry: Weak<ApplyQueues>,
     inner: Mutex<ApplyQueueInner>,
     pending_count: AtomicUsize,
-    apply_failed: AtomicBool,
+    object_id: u64,
     /// A slot was refused before append and slots made under its generation may remain.
     refused: AtomicBool,
     cv: Condvar,
 }
 
 impl DurableApplyQueue {
-    fn new(registry: &Arc<ApplyQueues>) -> Arc<Self> {
+    fn new(registry: &Arc<ApplyQueues>, object_id: u64) -> Arc<Self> {
         Arc::new(Self {
             registry: Arc::downgrade(registry),
             inner: Mutex::new(ApplyQueueInner {
@@ -366,7 +378,7 @@ impl DurableApplyQueue {
                 watched: false,
             }),
             pending_count: AtomicUsize::new(0),
-            apply_failed: AtomicBool::new(false),
+            object_id,
             refused: AtomicBool::new(false),
             cv: Condvar::new(),
         })
@@ -377,23 +389,8 @@ impl DurableApplyQueue {
         self.pending_count.load(Ordering::Acquire)
     }
 
-    fn check_apply(&self) -> Result<(), DataError> {
-        if self.apply_failed.load(Ordering::Acquire) {
-            return Err(Self::apply_error());
-        }
-        Ok(())
-    }
-
-    fn apply_error() -> DataError {
-        DataError::Timeout("object requires recovery after a durable apply panicked".into())
-    }
-
-    fn apply<R>(&self, f: impl FnOnce() -> R) -> Result<R, DataError> {
-        self.check_apply()?;
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).map_err(|_| {
-            self.apply_failed.store(true, Ordering::Release);
-            Self::apply_error()
-        })
+    fn apply<R>(&self, f: impl FnOnce() -> R) -> R {
+        apply_or_abort(|| format!("object {}", self.object_id), f)
     }
 
     /// The generation a new slot is made under, and whether it has a predecessor to depend on.
@@ -415,7 +412,6 @@ impl DurableApplyQueue {
         apply: Box<dyn FnOnce() + Send>,
     ) -> Result<u64, DataError> {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        self.check_apply()?;
         if guard.discarded {
             return Err(DataError::Timeout(
                 "service stopped during durable admission".into(),
@@ -464,7 +460,7 @@ impl DurableApplyQueue {
             if item.status != ApplySlotStatus::Failed
                 && let Some(apply_fn) = item.apply.take()
             {
-                let _ = self.apply(apply_fn);
+                self.apply(apply_fn);
             }
         }
         if drained > 0 {
@@ -587,8 +583,7 @@ impl DurableApplyQueue {
             self.drain_front(&mut guard, 0);
             // Graceful shutdown lets admitted writers deliver their receipts in order. A
             // parked predecessor can outlive shutdown; final discard wakes every waiter.
-            if self.apply_failed.load(Ordering::Acquire)
-                || !guard.slots.iter().any(|s| s.order_key == order_key)
+            if !guard.slots.iter().any(|s| s.order_key == order_key)
                 || (guard.stopping
                     && guard
                         .slots
@@ -610,11 +605,11 @@ impl DurableApplyQueue {
     /// A read captures a finite tail. Only an actor round orders a parked receipt against it.
     fn wait_in_flight(&self, read_log: Option<&dyn DataLog>) -> Result<(), DataError> {
         if self.pending_count() == 0 {
-            return self.check_apply();
+            return Ok(());
         }
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let Some(target) = guard.slots.back().map(|s| s.order_key) else {
-            return self.check_apply();
+            return Ok(());
         };
         let mut actor_round = read_log;
         loop {
@@ -622,7 +617,6 @@ impl DurableApplyQueue {
                 return Err(DataError::Draining("service is shutting down".into()));
             }
             self.drain_front(&mut guard, 0);
-            self.check_apply()?;
             match guard.slots.front() {
                 Some(f) if f.order_key <= target && f.status == ApplySlotStatus::Parked => {
                     let Some(log) = actor_round.take() else {
@@ -639,12 +633,6 @@ impl DurableApplyQueue {
     }
 
     fn wait_empty(&self, service: &DataService) -> Result<(), DataError> {
-        self.check_apply()?;
-        self.settle(service)?;
-        self.check_apply()
-    }
-
-    fn settle(&self, service: &DataService) -> Result<(), DataError> {
         if self.pending_count() == 0 {
             return Ok(());
         }
@@ -1046,6 +1034,7 @@ impl ObjectEntry {
     ) -> Arc<Self> {
         let reaper_key = NEXT_REAPER_KEY.fetch_add(1, Ordering::Relaxed);
         let entry = Arc::new(Self {
+            pending_applies: DurableApplyQueue::new(queues, meta.object_id),
             meta,
             create_params,
             synced_term,
@@ -1054,7 +1043,6 @@ impl ObjectEntry {
             reaper_state: AtomicU8::new(REAPER_IDLE),
             wal_create_mu: Mutex::new(logged),
             durable_gate: Mutex::default(),
-            pending_applies: DurableApplyQueue::new(queues),
             body,
         });
         queues
@@ -1512,7 +1500,12 @@ impl DataService {
             }
         }
 
-        svc.sync_from_log_inner(true)?;
+        let mut unattached = HashSet::new();
+        svc.sync_from_log_inner(true, (!svc.log.is_replicated()).then_some(&mut unattached))?;
+        for id in unattached {
+            let entry = svc.lookup_object_unchecked(id)?;
+            svc.delete_local_session_object(&entry)?;
+        }
         if linearized_term != 0 && svc.log.leader_term().0 == linearized_term && svc.log.is_leader()
         {
             svc.synced_leader_term
@@ -1574,7 +1567,7 @@ impl DataService {
 
     fn recover_leadership_locked(&self, term: u64) -> Result<u64, DataError> {
         let _barrier = self.log.linearize_barrier()?;
-        let applied = self.sync_from_log_inner(true)?;
+        let applied = self.sync_from_log_inner(true, None)?;
         if self.log.is_replicated() && (self.log.leader_term().0 != term || !self.log.is_leader()) {
             return Err(self.leadership_error("leadership changed during synchronization"));
         }
@@ -1590,7 +1583,7 @@ impl DataService {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         if !self.log.is_replicated() {
-            return self.sync_from_log_inner(false);
+            return self.sync_from_log_inner(false, None);
         }
         if self.log.is_leader() {
             let term = self.log.leader_term().0;
@@ -1620,11 +1613,14 @@ impl DataService {
 
     fn sync_follower_locked(&self) -> Result<u64, DataError> {
         let prior = self.synced_leader_term.swap(0, Ordering::AcqRel);
-        self.sync_from_log_inner(prior != 0 || self.force_sync_pending.load(Ordering::Acquire))
-            .inspect_err(|_| {
-                // The next follower read must retry the replacement even at the same index.
-                self.synced_leader_term.store(prior, Ordering::Release);
-            })
+        self.sync_from_log_inner(
+            prior != 0 || self.force_sync_pending.load(Ordering::Acquire),
+            None,
+        )
+        .inspect_err(|_| {
+            // The next follower read must retry the replacement even at the same index.
+            self.synced_leader_term.store(prior, Ordering::Release);
+        })
     }
 
     fn settle_catalog(&self, replacing: bool) -> Result<(), DataError> {
@@ -1639,15 +1635,16 @@ impl DataService {
             if retire && gate.retired.is_none() {
                 gate.retired = Some(Retirement::Resynced);
             }
-            entry.pending_applies.settle(self)?;
-            if !replacing && gate.retired.is_none() {
-                entry.pending_applies.check_apply()?;
-            }
+            entry.pending_applies.wait_empty(self)?;
         }
         Ok(())
     }
 
-    fn sync_from_log_inner(&self, force_snapshot_replace: bool) -> Result<u64, DataError> {
+    fn sync_from_log_inner(
+        &self,
+        force_snapshot_replace: bool,
+        mut unattached: Option<&mut HashSet<u64>>,
+    ) -> Result<u64, DataError> {
         if force_snapshot_replace && self.log.is_replicated() {
             self.force_sync_pending.store(true, Ordering::Release);
             self.synced_leader_term.store(0, Ordering::Release);
@@ -1670,7 +1667,7 @@ impl DataService {
             if entry.index <= max_applied {
                 continue;
             }
-            self.apply_wal_command(&entry.payload)?;
+            self.apply_wal_command(&entry.payload, unattached.as_deref_mut())?;
             max_applied = entry.index;
         }
         *applied_guard = max_applied;
@@ -2483,7 +2480,6 @@ impl DataService {
         if self.is_shutdown() {
             return Err(DataError::Draining("service is shutting down".into()));
         }
-        entry.pending_applies.check_apply()?;
         match gate.retired {
             Some(Retirement::Deleted) => {
                 return Err(DataError::NotFound(format!(
@@ -2632,7 +2628,6 @@ impl DataService {
         entry: &ObjectEntry,
         stale_ok: bool,
     ) -> Result<(), DataError> {
-        entry.pending_applies.check_apply()?;
         if self.log.is_replicated() && !stale_ok {
             entry
                 .pending_applies
@@ -2693,7 +2688,7 @@ impl DataService {
     ) -> Result<R, DataError> {
         if !self.log.is_replicated() {
             self.commit_wal_bytes(payload)?;
-            return entry.pending_applies.apply(|| apply(&entry.body));
+            return Ok(entry.pending_applies.apply(|| apply(&entry.body)));
         }
         let target = Arc::clone(entry);
         let pending = self.enqueue_write(
@@ -2754,7 +2749,11 @@ impl DataService {
                     gate.dependency,
                 )
             };
-            let (index, sync_tok) = submit_res?;
+            let (index, sync_tok) = submit_res.inspect_err(|err| {
+                if matches!(err, DataError::Timeout(_)) {
+                    CONFIRMED.set(true);
+                }
+            })?;
             // A log that committed inside the enqueue reports the index here and none from
             // the wait.
             if sync_tok == 0 && index > 0 {
@@ -2797,10 +2796,9 @@ impl DataService {
             self.log.append_enqueue_prefixed(wal.prefix, wal.payload)?
         };
         if sync_tok == 0 && entry.pending_applies.pending_count() == 0 {
-            return entry
-                .pending_applies
-                .apply(apply_fn)
-                .map(PipelinedEnqueue::Immediate);
+            return Ok(PipelinedEnqueue::Immediate(
+                entry.pending_applies.apply(apply_fn),
+            ));
         }
         let result_cell = Arc::new((AtomicBool::new(false), Mutex::new(None)));
         let cell_writer = Arc::clone(&result_cell);
@@ -2869,11 +2867,7 @@ impl DataService {
                     .unwrap_or_else(|e| e.into_inner())
                     .take()
                     .ok_or_else(|| {
-                        if entry.pending_applies.apply_failed.load(Ordering::Acquire) {
-                            DurableApplyQueue::apply_error()
-                        } else {
-                            DataError::Timeout("service stopped before applying receipt".into())
-                        }
+                        DataError::Timeout("service stopped before applying receipt".into())
                     })?;
                 Ok(out)
             }
@@ -2960,7 +2954,6 @@ impl DataService {
                 self.clock.now_ms(),
             )?;
         }
-        entry.pending_applies.check_apply()?;
         Ok(Arc::clone(entry))
     }
 
@@ -4245,15 +4238,9 @@ impl DataService {
         match enqueue_res {
             Ok((_last_wal_idx, sync_tok)) => {
                 if sync_tok == 0 && entry.pending_applies.pending_count() == 0 {
-                    if let Err(err) = entry
+                    entry
                         .pending_applies
-                        .apply(|| run_apply(&entry, apply_tasks, shared_outputs))
-                    {
-                        let mut outs = shared_outputs.lock().unwrap_or_else(|e| e.into_inner());
-                        for index in slot_indices {
-                            outs[index] = Some(Err(err.clone()));
-                        }
-                    }
+                        .apply(|| run_apply(&entry, apply_tasks, shared_outputs));
                     drop(_gate);
                     return;
                 }
@@ -4660,9 +4647,10 @@ impl DataService {
             };
             for id in ids {
                 if let Ok(entry) = self.lookup_object_unchecked(id) {
-                    self.persist_delete_if_logged(&entry)
+                    let removed = self
+                        .delete_local_session_object(&entry)
                         .map_err(|err| close_error(reaped, err))?;
-                    reaped += u32::from(self.unlink_object(&entry));
+                    reaped += u32::from(removed);
                 } else {
                     self.sessions
                         .lock()
@@ -4671,6 +4659,25 @@ impl DataService {
                 }
             }
         }
+    }
+
+    fn delete_local_session_object(&self, entry: &Arc<ObjectEntry>) -> Result<bool, DataError> {
+        match self.persist_delete_if_logged(entry) {
+            Err(DataError::NotFound(_))
+                if matches!(
+                    entry
+                        .durable_gate
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .retired,
+                    Some(Retirement::Deleted)
+                ) =>
+            {
+                return Ok(false);
+            }
+            result => result?,
+        }
+        Ok(self.unlink_object(entry))
     }
 
     fn log_session_close(&self, session_id: u64) -> Result<(), DataError> {
@@ -8137,7 +8144,11 @@ impl DataService {
     // Deterministic WAL Command Replay (Startup Recovery + Follower Apply)
     // -----------------------------------------------------------------------
 
-    pub(crate) fn apply_wal_command(&self, bytes: &[u8]) -> Result<(), DataError> {
+    pub(crate) fn apply_wal_command(
+        &self,
+        bytes: &[u8],
+        unattached: Option<&mut HashSet<u64>>,
+    ) -> Result<(), DataError> {
         let mut r = BinReader::new(bytes);
         let mut cmd = r.read_u8()?;
         let mut expired = Vec::new();
@@ -8154,6 +8165,37 @@ impl DataService {
                 ));
             }
         }
+        let header = r;
+        apply_or_abort(
+            || {
+                let mut header = header;
+                let kind = if matches!(
+                    cmd,
+                    WAL_CMD_SESSION_OPEN
+                        | WAL_CMD_SESSION_CLOSE
+                        | WAL_CMD_SESSION_OPEN_FENCED
+                        | WAL_CMD_SESSION_HEARTBEAT
+                ) {
+                    "session"
+                } else {
+                    "object"
+                };
+                format!(
+                    "{kind} {} (replaying WAL command {cmd})",
+                    header.read_u64().unwrap_or_default()
+                )
+            },
+            || self.apply_wal_body(cmd, r, &expired, unattached),
+        )
+    }
+
+    fn apply_wal_body(
+        &self,
+        cmd: u8,
+        mut r: BinReader<'_>,
+        expired: &[u64],
+        unattached: Option<&mut HashSet<u64>>,
+    ) -> Result<(), DataError> {
         match cmd {
             WAL_CMD_CREATE_OBJECT => {
                 let object_id = r.read_u64()?;
@@ -8177,12 +8219,16 @@ impl DataService {
                 if cat.by_id.contains_key(&object_id) {
                     return Ok(());
                 }
-                if session_id != 0 {
-                    let _ = self
+                if session_id != 0
+                    && self
                         .sessions
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
-                        .attach_ephemeral(session_id, object_id, 0);
+                        .attach_ephemeral(session_id, object_id, 0)
+                        .is_err()
+                    && let Some(unattached) = unattached
+                {
+                    unattached.insert(object_id);
                 }
                 let durable_default = req.durable_default || req.kind.always_durable();
                 if durable_default {
@@ -8267,6 +8313,9 @@ impl DataService {
             WAL_CMD_DELETE_OBJECT => {
                 let object_id = r.read_u64()?;
                 r.finish()?;
+                if let Some(unattached) = unattached {
+                    unattached.remove(&object_id);
+                }
                 let mut cat = self.catalog.write().unwrap_or_else(|e| e.into_inner());
                 let Some(entry) = cat.by_id.remove(&object_id) else {
                     return Ok(());
@@ -8367,7 +8416,7 @@ impl DataService {
                         expire_at_ms,
                         items,
                         self.clock.now_ms(),
-                        &expired,
+                        expired,
                     );
                     if expire_at_ms > 0 && had_items {
                         self.reaper.register_leader(&entry);
@@ -8402,7 +8451,7 @@ impl DataService {
                 if let Ok(entry) = self.lookup_object_unchecked(object_id)
                     && let PrimitiveBody::Queue(ref q) = entry.body
                 {
-                    q.replay_ack_with_expiry(&seqs, &expired);
+                    q.replay_ack_with_expiry(&seqs, expired);
                     if entry.reaper_registered() && !q.needs_tick() {
                         self.reaper.unregister_leader_if_idle(&entry);
                     }

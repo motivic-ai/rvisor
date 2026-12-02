@@ -4970,7 +4970,12 @@ fn raft_3node_queue_writes_answered_timeout_that_commit_later_are_in_the_leaders
 #[test]
 fn raft_3node_a_write_answered_timeout_and_then_lost_is_not_applied() {
     let (mut cluster, leader, followers) = cluster_with_short_write_wait("timeout-then-lost");
-    let mut cli = cluster.replicas[&leader].client();
+    let client = |replica: &RaftDataReplica| {
+        let client = replica.client();
+        bound_client_waits(&client);
+        client
+    };
+    let mut cli = client(&cluster.replicas[&leader]);
     let counter = cli
         .create_or_open(&CreateOrOpenReq::named(ObjectKind::Counter, "late", "lost"))
         .expect("create counter")
@@ -4993,8 +4998,7 @@ fn raft_3node_a_write_answered_timeout_and_then_lost_is_not_applied() {
         .expect("a follower takes over");
     assert!(followers.contains(&next));
     assert_eq!(
-        cluster.replicas[&next]
-            .client()
+        client(&cluster.replicas[&next])
             .counter_add(counter, 10, true)
             .expect("add on the new leader"),
         11
@@ -5005,10 +5009,29 @@ fn raft_3node_a_write_answered_timeout_and_then_lost_is_not_applied() {
         Duration::from_secs(20),
     );
 
-    // The old leader's object, read as the log has it and after it leads again.
+    // A stale wire read refreshes the follower. Sample its serving catalog first,
+    // after polling the lost receipt, to check the old incarnation itself.
+    let old = cluster.replicas[&leader].server.as_ref().unwrap().service();
+    old.tick_reaper();
+    let image = old.encode_snapshot(0, LeaderTerm(0)).unwrap();
+    let observed = DataService::in_memory();
+    observed.restore_snapshot(&image).unwrap();
+    let mut out = BinWriter::new();
+    observed
+        .dispatch_frame(
+            Opcode::CounterGet,
+            0,
+            1,
+            counter.to_le_bytes().to_vec(),
+            &mut out,
+        )
+        .0
+        .unwrap();
+    assert_eq!(BinReader::new(out.as_slice()).read_i64().unwrap(), 1);
+
+    // Refresh from the committed log, then continue writing after another election.
     assert_eq!(
-        cluster.replicas[&leader]
-            .client()
+        client(&cluster.replicas[&leader])
             .counter_get(counter, true)
             .expect("stale read on the old leader"),
         11
@@ -5017,7 +5040,7 @@ fn raft_3node_a_write_answered_timeout_and_then_lost_is_not_applied() {
     let last = cluster
         .wait_for_leader(Duration::from_secs(20), Some(next))
         .expect("a leader after the kill");
-    let mut cli = cluster.replicas[&last].client();
+    let mut cli = client(&cluster.replicas[&last]);
     assert_eq!(cli.counter_add(counter, 100, true).expect("add"), 111);
 }
 
