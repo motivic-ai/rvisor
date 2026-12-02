@@ -1205,7 +1205,6 @@ impl<'a> DnsProxy<'a> {
         network_id: u64,
         mesh_ids: MeshSet,
         mesh_names: &MeshNames,
-        policy: &EgressPolicy,
         resolve_sandbox_network: &F,
     ) -> InternalLookup
     where
@@ -1263,7 +1262,6 @@ impl<'a> DnsProxy<'a> {
             return match resolve_sandbox_network(id) {
                 Some((dst_tenant, dst_env, dst_net, dst_meshes))
                     if dst_net == network_id
-                        || policy.allows_cross_network(dst_net)
                         || (dst_tenant == tenant_id
                             && dst_env == environment_id
                             && mesh_ids.first_shared(&dst_meshes).is_some()) =>
@@ -1412,7 +1410,6 @@ impl<'a> DnsProxy<'a> {
                 network_id,
                 mesh_ids,
                 mesh_names,
-                policy,
                 &resolve_sandbox_network,
             );
 
