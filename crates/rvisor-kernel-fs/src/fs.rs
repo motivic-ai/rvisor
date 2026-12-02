@@ -912,7 +912,7 @@ type PendingCreateEntry = (Handle<Dentry>, Box<[u8]>);
 
 #[derive(Default)]
 struct PendingCreates {
-    // Leaf lock (never acquires LockLevel::*); multiset for concurrent creates of one name.
+    // Leaf lock (never acquires LockLevel::*).
     entries: Mutex<Vec<PendingCreateEntry>>,
     cv: Condvar,
 }
@@ -964,12 +964,12 @@ impl<'a> PendingCreateGuard<'a> {
         name: &'a [u8],
     ) -> Self {
         let parent = parent_guard.handle();
-        parent_guard.write(&fs.dir_state).flags += DIR_STATE_PENDING_UNIT;
         fs.pending_creates
             .entries
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .push((parent, name.into()));
+        parent_guard.write(&fs.dir_state).flags += DIR_STATE_PENDING_UNIT;
         Self {
             fs,
             parent,
@@ -984,11 +984,14 @@ impl<'a> PendingCreateGuard<'a> {
         }
         self.active = false;
         if let Some(g) = locked {
+            self.fs.pending_creates.remove(self.parent, self.name);
             g.write(&self.fs.dir_state).flags -= DIR_STATE_PENDING_UNIT;
         } else if let Some(mut g) = self.fs.dentry_lock.write(&self.fs.dentries, self.parent) {
+            self.fs.pending_creates.remove(self.parent, self.name);
             g.write(&self.fs.dir_state).flags -= DIR_STATE_PENDING_UNIT;
+        } else {
+            self.fs.pending_creates.remove(self.parent, self.name);
         }
-        self.fs.pending_creates.remove(self.parent, self.name);
     }
 
     fn finish(mut self, parent_guard: &mut RowWriteGuard<'_, Dentry>) {
@@ -2610,13 +2613,21 @@ impl Filesystem {
         if self.has_backing_mutations
             && let Some(backing) = &self.backing
         {
-            let parent_ino = {
+            let parent_ino = loop {
                 let mut parent_guard = self
                     .dentry_lock
                     .write(&self.dentries, parent)
                     .ok_or(Errno::ENOENT)?;
-                if (parent_guard.read(&self.dir_state).flags & DIR_STATE_DEAD) != 0 {
+                let dir_flags = parent_guard.read(&self.dir_state).flags;
+                if (dir_flags & DIR_STATE_DEAD) != 0 {
                     return Err(Errno::ENOENT);
+                }
+                if (dir_flags & DIR_STATE_PENDING_MASK) != 0
+                    && self.pending_creates.contains(parent, name)
+                {
+                    drop(parent_guard);
+                    self.pending_creates.wait(parent, name);
+                    continue;
                 }
                 let parent_inode = {
                     let pin = thread.pin();
@@ -2642,7 +2653,7 @@ impl Filesystem {
                 };
                 pending_create = Some(PendingCreateGuard::enter(self, &mut parent_guard, name));
                 drop(parent_guard);
-                self.read_inode_meta(parent_inode)?.ino
+                break self.read_inode_meta(parent_inode)?.ino;
             };
             if let Some(entry) = backing.create_entry_in_backing(thread, parent_ino, name, spec)? {
                 if entry.nlink != 0 {
@@ -3042,11 +3053,11 @@ impl Filesystem {
         // For RPC-backed filesystems, validate local preconditions under a brief lock,
         // release all locks and epoch pins, and invoke `remove_entry_in_backing` before
         // mutating local tables.
-        let mut precheck_child: Option<Handle<Dentry>> = None;
+        let mut prechecked: Option<(Handle<Dentry>, Handle<Inode>, Handle<Inode>, bool)> = None;
         if self.has_backing_mutations
             && let Some(backing) = &self.backing
         {
-            let (parent_ino, child_h) = {
+            let (parent_ino, removed) = {
                 let parent_guard = self
                     .dentry_lock
                     .write(&self.dentries, parent)
@@ -3108,24 +3119,43 @@ impl Filesystem {
                 }
                 drop(child_guard);
                 drop(parent_guard);
-                (self.read_inode_meta(parent_inode)?.ino, child_h)
+                (
+                    self.read_inode_meta(parent_inode)?.ino,
+                    (child_h, parent_inode, child_inode, child_is_dir),
+                )
             };
             backing.remove_entry_in_backing(thread, parent_ino, name, expect_dir)?;
-            precheck_child = Some(child_h);
+            prechecked = Some(removed);
         }
+        // The backing entry is gone: if the local child was purged or replaced meanwhile,
+        // the removal still counts once against the prechecked inodes. A replaced name
+        // belongs to its new entry, so the backing hears nothing about it.
+        let account_prechecked = |name_is_free: bool| {
+            if let Some((_, parent_inode, child_inode, child_is_dir)) = prechecked {
+                let (parent_ino, child_ino) =
+                    self.account_removed_entry(parent_inode, child_inode, child_is_dir);
+                if name_is_free && let Some(backing) = &self.backing {
+                    backing.on_entry_removed(parent_ino, name, child_ino, child_is_dir);
+                }
+            }
+        };
 
         let deferred_free = {
             let mut parent_guard = match self.dentry_lock.write(&self.dentries, parent) {
                 Some(g) => g,
-                None if precheck_child.is_some() => return Ok(()),
+                None if prechecked.is_some() => {
+                    account_prechecked(true);
+                    return Ok(());
+                }
                 None => return Err(Errno::ENOENT),
             };
             if (parent_guard.read(&self.dir_state).flags & DIR_STATE_DEAD) != 0 {
-                return if precheck_child.is_some() {
-                    Ok(())
-                } else {
-                    Err(Errno::ENOENT)
-                };
+                if prechecked.is_some() {
+                    drop(parent_guard);
+                    account_prechecked(true);
+                    return Ok(());
+                }
+                return Err(Errno::ENOENT);
             }
 
             let (parent_inode, child_h) = {
@@ -3140,19 +3170,18 @@ impl Filesystem {
                 if !is_dir(pmode) {
                     return Err(Errno::ENOTDIR);
                 }
-                let child = match self
-                    .find_child_under_parent_lock(&pin, parent, name, name_hash, key_hash)
-                {
-                    Some(ch) => ch,
-                    None if precheck_child.is_some() => return Ok(()),
-                    None => return Err(Errno::ENOENT),
-                };
-                if let Some(expected) = precheck_child
-                    && child != expected
-                {
-                    return Ok(());
+                let child = self
+                    .find_child_under_parent_lock(&pin, parent, name, name_hash, key_hash);
+                match (child, prechecked) {
+                    (Some(ch), Some((expected, ..))) if ch == expected => (p_ino, ch),
+                    (Some(ch), None) => (p_ino, ch),
+                    (replaced, Some(_)) => {
+                        drop(pin);
+                        account_prechecked(replaced.is_none());
+                        return Ok(());
+                    }
+                    (None, None) => return Err(Errno::ENOENT),
                 }
-                (p_ino, child)
             };
 
             let mut child_guard = self
@@ -3223,37 +3252,8 @@ impl Filesystem {
                 self.mark_dentry_unlinked_or_kill(child_h)
             };
 
-            // Update inode link counts and timestamps (one inode lock at a time, level 50).
-            let now = host().realtime_nanos();
-            let (child_ino, remaining_nlink) = self
-                .update_inode_meta(child_inode, |m| {
-                    if child_is_dir {
-                        m.nlink = 0;
-                    } else {
-                        m.nlink = m.nlink.saturating_sub(1);
-                    }
-                    m.ctime_ns = now;
-                    (m.ino, m.nlink)
-                })
-                .unwrap_or((0, 0));
-            if !child_is_dir
-                && remaining_nlink > 0
-                && let Some(word) = self.inode_pin.get_guarded(&self.inodes, child_inode)
-            {
-                // Preserve updated link count on surviving hardlinked base inodes until last link drops.
-                word.fetch_and(!INODE_FLAG_EVICTABLE, Ordering::AcqRel);
-            }
-            let parent_ino = self
-                .update_inode_meta(parent_inode, |m| {
-                    if child_is_dir {
-                        m.nlink = m.nlink.saturating_sub(1);
-                    }
-                    m.mtime_ns = now;
-                    m.ctime_ns = now;
-                    m.ino
-                })
-                .unwrap_or(0);
-
+            let (parent_ino, child_ino) =
+                self.account_removed_entry(parent_inode, child_inode, child_is_dir);
             if let Some(backing) = &self.backing {
                 backing.on_entry_removed(parent_ino, name, child_ino, child_is_dir);
             }
@@ -3270,6 +3270,46 @@ impl Filesystem {
             self.finish_free_dead_dentry(thread, child_h, child_name, child_inode);
         }
         Ok(())
+    }
+
+    /// Link counts and timestamps for one removed directory entry (one inode lock at a
+    /// time, level 50). Returns the parent's and the child's inode numbers, 0 for one that is gone.
+    fn account_removed_entry(
+        &self,
+        parent_inode: Handle<Inode>,
+        child_inode: Handle<Inode>,
+        child_is_dir: bool,
+    ) -> (u64, u64) {
+        let now = host().realtime_nanos();
+        let (child_ino, remaining_nlink) = self
+            .update_inode_meta(child_inode, |m| {
+                if child_is_dir {
+                    m.nlink = 0;
+                } else {
+                    m.nlink = m.nlink.saturating_sub(1);
+                }
+                m.ctime_ns = now;
+                (m.ino, m.nlink)
+            })
+            .unwrap_or((0, 0));
+        if !child_is_dir
+            && remaining_nlink > 0
+            && let Some(word) = self.inode_pin.get_guarded(&self.inodes, child_inode)
+        {
+            // Preserve updated link count on surviving hardlinked base inodes until last link drops.
+            word.fetch_and(!INODE_FLAG_EVICTABLE, Ordering::AcqRel);
+        }
+        let parent_ino = self
+            .update_inode_meta(parent_inode, |m| {
+                if child_is_dir {
+                    m.nlink = m.nlink.saturating_sub(1);
+                }
+                m.mtime_ns = now;
+                m.ctime_ns = now;
+                m.ino
+            })
+            .unwrap_or(0);
+        (parent_ino, child_ino)
     }
 
     // -----------------------------------------------------------------------

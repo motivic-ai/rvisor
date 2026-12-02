@@ -3,7 +3,7 @@
 //! Deterministic interleaving tests for `Filesystem::create_entry` (and sibling
 //! `remove_entry`) unlocked backing-mutation windows (issue #1653).
 
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::time::{Duration, Instant};
@@ -592,6 +592,51 @@ fn run_on_other_thread<F: FnOnce(&RegisteredThread) + Send>(vfs: &Arc<Vfs>, f: F
     });
 }
 
+const WINDOW: Duration = Duration::from_millis(200);
+
+/// Runs `first` and, once its backing create has returned, starts `second` on another
+/// thread and holds the create window open for `WINDOW`: `second` must not finish in it.
+fn second_waits_out_create_window<R: Send>(
+    env: &TestEnv,
+    second: impl FnOnce(&Vfs, &RegisteredThread, Handle<FsContext>) -> R + Send,
+    first: impl FnOnce(),
+) -> R {
+    let (created_tx, created_rx) = mpsc::channel();
+    let (done_tx, done_rx) = mpsc::channel();
+    let vfs = Arc::clone(&env.vfs);
+    let q = Arc::clone(env.vfs.quiescence());
+    let fs_ctx = env.fs_ctx;
+    std::thread::scope(|s| {
+        let b = s.spawn(move || {
+            let t2 = q.register();
+            created_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+            let out = second(&vfs, &t2, fs_ctx);
+            let _ = done_tx.send(());
+            out
+        });
+        RaceBacking::set_hook(&env.backing.after_create_hook, move || {
+            created_tx.send(()).unwrap();
+            assert_eq!(
+                done_rx.recv_timeout(WINDOW),
+                Err(mpsc::RecvTimeoutError::Timeout),
+                "the second operation finished inside the create window"
+            );
+        });
+        first();
+        b.join().unwrap()
+    })
+}
+
+fn purge_after_backing_remove(env: &TestEnv, path: &'static [u8]) {
+    let vfs = Arc::clone(&env.vfs);
+    let fs_ctx = env.fs_ctx;
+    RaceBacking::set_hook(&env.backing.after_remove_hook, move || {
+        run_on_other_thread(&vfs, |t2| {
+            assert_eq!(vfs.stat(t2, fs_ctx, path).unwrap_err(), Errno::ENOENT);
+        });
+    });
+}
+
 #[test]
 fn create_entry_race_lookup_during_window() {
     let env = TestEnv::new(false);
@@ -698,24 +743,15 @@ fn create_entry_race_rename_onto_pending_dest() {
     let fd_ex = env.open_excl(b"/vol/existing").unwrap();
     env.close(fd_ex);
 
-    let (a_created_tx, a_created_rx) = mpsc::channel();
-    let vfs = Arc::clone(&env.vfs);
-    let q = Arc::clone(env.vfs.quiescence());
-    let fs_ctx = env.fs_ctx;
-    std::thread::scope(|s| {
-        let b = s.spawn(move || {
-            let t2 = q.register();
-            a_created_rx.recv().unwrap();
-            vfs.rename(&t2, fs_ctx, b"/vol/existing", b"/vol/foo", 0)
-        });
-        RaceBacking::set_hook(&env.backing.after_create_hook, move || {
-            a_created_tx.send(()).unwrap();
-            std::thread::sleep(Duration::from_millis(5));
-        });
-        let fd_foo = env.open_excl(b"/vol/foo").unwrap();
-        b.join().unwrap().unwrap();
-        env.close(fd_foo);
-    });
+    second_waits_out_create_window(
+        &env,
+        |vfs, t2, ctx| vfs.rename(t2, ctx, b"/vol/existing", b"/vol/foo", 0),
+        || {
+            let fd_foo = env.open_excl(b"/vol/foo").unwrap();
+            env.close(fd_foo);
+        },
+    )
+    .unwrap();
     env.vol_fs.reclaim_memory(&mut env.thread);
     env.assert_root_synced(&[(b"foo", 5000)], 2);
 }
@@ -735,55 +771,70 @@ fn create_entry_race_unlink_during_window() {
 }
 
 #[test]
-fn create_entry_race_two_creators_both_orders() {
+fn create_entry_race_second_creator_waits_for_the_first() {
     let env = TestEnv::new(false);
-
-    // Order 1: loser gets backing EEXIST and returns while winner is still in the window.
-    // Loser's cleanup must NOT clear winner's pending record (a subsequent stat still gets ENOENT).
-    env.on_after_create(|vfs, t2, ctx| {
-        let fds = FdTable::new(16);
-        assert_eq!(
-            open_excl_on(vfs, t2, ctx, &fds, b"/vol/foo"),
-            Err(Errno::EEXIST)
-        );
-        assert_eq!(vfs.stat(t2, ctx, b"/vol/foo").unwrap_err(), Errno::ENOENT);
-    });
-    let fd1 = env.open_excl(b"/vol/foo").unwrap();
-    assert_eq!(env.fstat_ino(fd1), 5000);
-    assert_eq!(env.created_count(), 1);
-    env.assert_root_synced(&[(b"foo", 5000)], 2);
-    env.close(fd1);
-
-    // Order 2: winner finishes locally *before* loser returns from backing EEXIST.
-    env.backing.clear_logs();
-    let (a_created_tx, a_created_rx) = mpsc::channel();
-    let (b_eexist_tx, b_eexist_rx) = mpsc::channel();
-    let (a_done_tx, a_done_rx) = mpsc::channel();
+    let reached_backing = Arc::new(AtomicBool::new(false));
+    let seen = Arc::clone(&reached_backing);
     RaceBacking::set_hook(&env.backing.on_create_eexist_hook, move || {
-        b_eexist_tx.send(()).unwrap();
-        a_done_rx.recv().unwrap();
+        seen.store(true, Ordering::Relaxed);
     });
-    let vfs = Arc::clone(&env.vfs);
-    let q = Arc::clone(env.vfs.quiescence());
-    let fs_ctx = env.fs_ctx;
-    std::thread::scope(|s| {
-        let loser = s.spawn(move || {
-            let t2 = q.register();
-            a_created_rx.recv().unwrap();
-            open_excl_on(&vfs, &t2, fs_ctx, &FdTable::new(16), b"/vol/bar").unwrap_err()
-        });
-        RaceBacking::set_hook(&env.backing.after_create_hook, move || {
-            a_created_tx.send(()).unwrap();
-            b_eexist_rx.recv().unwrap();
-        });
-        let fd2 = env.open_excl(b"/vol/bar").unwrap();
-        a_done_tx.send(()).unwrap();
-        assert_eq!(loser.join().unwrap(), Errno::EEXIST);
-        assert_eq!(env.fstat_ino(fd2), 5001);
-        env.close(fd2);
-    });
-    assert_eq!(env.created_count(), 1);
-    env.assert_root_synced(&[(b"foo", 5000), (b"bar", 5001)], 3);
+
+    // open(O_CREAT) without O_EXCL opens the winner's file.
+    let mut fd = None;
+    let opened = second_waits_out_create_window(
+        &env,
+        |vfs, t2, ctx| {
+            let fds = FdTable::new(16);
+            let flags = OpenFlags::RDWR | OpenFlags::CREAT;
+            vfs.open(t2, ctx, &fds, b"/vol/foo", flags, 0o644)
+                .map(|fd| {
+                    let ino = vfs.fstat(t2, &fds, fd).unwrap().ino;
+                    vfs.close(t2, &fds, fd).unwrap();
+                    ino
+                })
+        },
+        || fd = Some(env.open_excl(b"/vol/foo").unwrap()),
+    );
+    let fd = fd.unwrap();
+    let foo = env.fstat_ino(fd);
+    assert_eq!(opened, Ok(foo));
+    env.close(fd);
+
+    // The loser of two mkdirs gets EEXIST only once the directory is visible.
+    let lost = second_waits_out_create_window(
+        &env,
+        |vfs, t2, ctx| {
+            (
+                vfs.mkdir(t2, ctx, b"/vol/sub", 0o755),
+                vfs.stat(t2, ctx, b"/vol/sub").map(|s| s.ino),
+            )
+        },
+        || {
+            env.vfs
+                .mkdir(&env.thread, env.fs_ctx, b"/vol/sub", 0o755)
+                .unwrap();
+        },
+    );
+    let sub = env.stat_ino(b"/vol/sub").unwrap();
+    assert_eq!(lost, (Err(Errno::EEXIST), Ok(sub)));
+
+    let lost = second_waits_out_create_window(
+        &env,
+        |vfs, t2, ctx| open_excl_on(vfs, t2, ctx, &FdTable::new(16), b"/vol/bar"),
+        || {
+            let fd = env.open_excl(b"/vol/bar").unwrap();
+            env.close(fd);
+        },
+    );
+    assert_eq!(lost, Err(Errno::EEXIST));
+    let bar = env.stat_ino(b"/vol/bar").unwrap();
+
+    assert!(
+        !reached_backing.load(Ordering::Relaxed),
+        "a second create of a pending name reached the backing"
+    );
+    assert_eq!(env.created_count(), 3);
+    env.assert_root_synced(&[(b"foo", foo), (b"sub", sub), (b"bar", bar)], 4);
 }
 
 #[test]
@@ -865,6 +916,52 @@ fn remove_entry_race_concurrent_revalidate_and_recreate() {
         });
     });
     env.vfs.unlink(&env.thread, fs_ctx, b"/vol/foo").unwrap();
+    env.vol_fs.reclaim_memory(&mut env.thread);
+    env.assert_root_synced(&[], 1);
+}
+
+#[test]
+fn remove_entry_race_revalidate_purge_still_accounts_the_removal() {
+    let mut env = TestEnv::new(true);
+    let nlink = |env: &TestEnv, path: &[u8]| {
+        env.vfs
+            .stat(&env.thread, env.fs_ctx, path)
+            .unwrap()
+            .nlink
+    };
+
+    env.vfs
+        .mkdir(&env.thread, env.fs_ctx, b"/vol/sub", 0o755)
+        .unwrap();
+    assert_eq!(nlink(&env, b"/vol"), 3);
+    purge_after_backing_remove(&env, b"/vol/sub");
+    env.vfs
+        .rmdir(&env.thread, env.fs_ctx, b"/vol/sub")
+        .unwrap();
+    assert_eq!(nlink(&env, b"/vol"), 2);
+
+    let fd = env.open_excl(b"/vol/foo").unwrap();
+    let foo = env.fstat_ino(fd);
+    purge_after_backing_remove(&env, b"/vol/foo");
+    env.vfs
+        .unlink(&env.thread, env.fs_ctx, b"/vol/foo")
+        .unwrap();
+    let open_nlink = env
+        .vfs
+        .fstat(&env.thread, &env.fd_table, fd)
+        .unwrap()
+        .nlink;
+    assert_eq!(open_nlink, 0);
+    assert!(
+        !env.backing
+            .state
+            .lock()
+            .unwrap()
+            .entry_meta
+            .contains_key(&foo),
+        "on_entry_removed was not called for the unlinked open file"
+    );
+    env.close(fd);
     env.vol_fs.reclaim_memory(&mut env.thread);
     env.assert_root_synced(&[], 1);
 }
