@@ -33,7 +33,10 @@ use rvisor_infra_edge::proxy_tier::{
 };
 use rvisor_infra_edge::sni_proxy::{ProxyV2Header, build_tls_client_hello};
 use rvisor_protocol::JobId;
-use support::{MockApiServer, MockHttpResponse};
+use support::{
+    DEFAULT_DIRECTORY_EPOCH, DEFAULT_DIRECTORY_EPOCH_U64, MockApiServer, MockDirectoryEpoch,
+    MockHttpResponse, SECOND_DIRECTORY_EPOCH, SECOND_DIRECTORY_EPOCH_U64,
+};
 
 /// Lightweight RAII mock PROXY v2 backend replica for scale-from-zero ClientHello replay tests.
 struct MockProxyV2Backend {
@@ -225,6 +228,7 @@ fn replica_pool_lookup_json(
         r#"{{
             "routable": true,
             "hostname": "{hostname}",
+            "directory_epoch": "{DEFAULT_DIRECTORY_EPOCH}",
             "directory_version": {version},
             "tenant_id": 100,
             "domain_kind": "platform_wildcard",
@@ -271,6 +275,7 @@ fn api_ingress_directory_caching_version_invalidation_and_fail_closed_errors() {
                     r#"{{
                         "routable": true,
                         "hostname": "foo.apps.rvisor.local",
+                        "directory_epoch": "{DEFAULT_DIRECTORY_EPOCH}",
                         "directory_version": {ver},
                         "tenant_id": 100,
                         "domain_kind": "platform_wildcard",
@@ -301,6 +306,7 @@ fn api_ingress_directory_caching_version_invalidation_and_fail_closed_errors() {
                     r#"{{
                         "routable": true,
                         "hostname": "passthrough.apps.rvisor.local",
+                        "directory_epoch": "{DEFAULT_DIRECTORY_EPOCH}",
                         "directory_version": {ver},
                         "tenant_id": 101,
                         "domain_kind": "platform_wildcard",
@@ -319,30 +325,40 @@ fn api_ingress_directory_caching_version_invalidation_and_fail_closed_errors() {
                     }}"#
                 ),
             ),
-            "api.rvisor.local" => MockHttpResponse::json(
+            "api.rvisor.local" => MockHttpResponse::api_error(
                 403,
                 "Forbidden",
-                format!(r#"{{"error":"reserved_domain","directory_version":{ver}}}"#),
+                "reserved_domain",
+                DEFAULT_DIRECTORY_EPOCH,
+                ver as u64,
             ),
-            "pending.example.com" => MockHttpResponse::json(
+            "pending.example.com" => MockHttpResponse::api_error(
                 403,
                 "Forbidden",
-                format!(r#"{{"error":"domain_not_verified","directory_version":{ver}}}"#),
+                "domain_not_verified",
+                DEFAULT_DIRECTORY_EPOCH,
+                ver as u64,
             ),
-            "revoked.example.com" => MockHttpResponse::json(
+            "revoked.example.com" => MockHttpResponse::api_error(
                 403,
                 "Forbidden",
-                format!(r#"{{"error":"domain_revoked","directory_version":{ver}}}"#),
+                "domain_revoked",
+                DEFAULT_DIRECTORY_EPOCH,
+                ver as u64,
             ),
-            "bad..host" => MockHttpResponse::json(
+            "bad..host" => MockHttpResponse::api_error(
                 400,
                 "Bad Request",
-                format!(r#"{{"error":"invalid_hostname","directory_version":{ver}}}"#),
+                "invalid_hostname",
+                DEFAULT_DIRECTORY_EPOCH,
+                ver as u64,
             ),
-            _ => MockHttpResponse::json(
+            _ => MockHttpResponse::api_error(
                 404,
                 "Not Found",
-                format!(r#"{{"error":"not_found","directory_version":{ver}}}"#),
+                "not_found",
+                DEFAULT_DIRECTORY_EPOCH,
+                ver as u64,
             ),
         }
     }));
@@ -393,12 +409,11 @@ fn api_ingress_directory_caching_version_invalidation_and_fail_closed_errors() {
         other => panic!("expected SingleJob target, got {other:?}"),
     }
 
-    // 1b. Version bump + explicit invalidation refreshes cleanly (via chunked encoding).
+    // 1b. Explicit refresh fetches the new version (via chunked encoding).
     version.store(43, Ordering::Release);
-    dir.invalidate_if_stale(43);
     let _ = dir
-        .resolve_hostname("foo.apps.rvisor.local")
-        .expect("refresh after invalidate_if_stale");
+        .refresh_hostname("foo.apps.rvisor.local")
+        .expect("refresh via chunked encoding");
     assert_eq!(dir.directory_version(), 43);
     assert_eq!(lookup_calls.load(Ordering::Acquire), 2);
 
@@ -466,13 +481,17 @@ fn api_ingress_directory_caching_version_invalidation_and_fail_closed_errors() {
     let bad_err = dir
         .lookup_raw("bad..host")
         .expect_err("400 invalid_hostname");
-    assert_eq!(
-        bad_err,
-        ApiClientError::ApiError {
-            status: 400,
-            code: "invalid_hostname".into(),
-            directory_version: Some(44),
-        }
+    assert!(
+        matches!(
+            bad_err,
+            ApiClientError::ApiError {
+                status: 400,
+                ref code,
+                directory_version: Some(44),
+                ..
+            } if code == "invalid_hostname"
+        ),
+        "expected 400 invalid_hostname at version 44, got {bad_err:?}"
     );
 
     // Also verify single_job with passthrough + optional endpoint + public_ipv6 exposure.
@@ -518,6 +537,7 @@ fn api_ingress_directory_reconciles_live_replica_pool_preserving_in_flight_lease
                 r#"{
                 "routable": true,
                 "hostname": "pool.example.com",
+                "directory_epoch": "0123456789abcdef",
                 "directory_version": 10,
                 "tenant_id": 100,
                 "domain_kind": "custom",
@@ -544,6 +564,7 @@ fn api_ingress_directory_reconciles_live_replica_pool_preserving_in_flight_lease
                 r#"{
                 "routable": true,
                 "hostname": "pool.example.com",
+                "directory_epoch": "0123456789abcdef",
                 "directory_version": 11,
                 "tenant_id": 100,
                 "domain_kind": "custom",
@@ -571,6 +592,7 @@ fn api_ingress_directory_reconciles_live_replica_pool_preserving_in_flight_lease
                 r#"{
                 "routable": true,
                 "hostname": "pool.example.com",
+                "directory_epoch": "0123456789abcdef",
                 "directory_version": 12,
                 "tenant_id": 100,
                 "domain_kind": "custom",
@@ -749,7 +771,7 @@ fn end_to_end_scale_from_zero_holds_client_hello_wakes_via_api_and_replays() {
                     MockHttpResponse::json(
                         404,
                         "Not Found",
-                        format!(r#"{{"error":"not_found","directory_version":{ver}}}"#),
+                        support::error_json("not_found", DEFAULT_DIRECTORY_EPOCH, ver),
                     )
                 }
             }
@@ -775,7 +797,7 @@ fn end_to_end_scale_from_zero_holds_client_hello_wakes_via_api_and_replays() {
                 wake_bodies_bg.lock().unwrap().push(body_str.into_owned());
                 wake_calls_bg.fetch_add(1, Ordering::AcqRel);
                 let ver = hub_bg.version();
-                MockHttpResponse::json(202, "Accepted", format!(r#"{{"directory_version":{ver}}}"#))
+                MockHttpResponse::wakeup_accepted(DEFAULT_DIRECTORY_EPOCH, ver)
             }
             ("GET", "/v1/internal/ingress/version") => {
                 assert_eq!(
@@ -791,7 +813,7 @@ fn end_to_end_scale_from_zero_holds_client_hello_wakes_via_api_and_replays() {
                     .and_then(|s| s.parse().ok())
                     .unwrap_or(5_000);
                 let ver = hub_bg.wait_after(after, Duration::from_millis(timeout_ms));
-                MockHttpResponse::json(200, "OK", format!(r#"{{"directory_version":{ver}}}"#))
+                MockHttpResponse::version_ok(DEFAULT_DIRECTORY_EPOCH, ver)
             }
             _ => MockHttpResponse::json(404, "Not Found", r#"{"error":"not_found"}"#),
         }
@@ -911,15 +933,12 @@ fn acme_http01_server_backed_live_by_api_ingress_directory() {
                     "hostname": "app.custom.example",
                     "token": "tok_live_98765",
                     "key_authorization": "tok_live_98765.thumbprint_abc123",
+                    "directory_epoch": "0123456789abcdef",
                     "directory_version": 77
                 }"#,
             )
         } else {
-            MockHttpResponse::json(
-                404,
-                "Not Found",
-                r#"{"error":"not_found","directory_version":77}"#,
-            )
+            MockHttpResponse::api_error(404, "Not Found", "not_found", DEFAULT_DIRECTORY_EPOCH, 77)
         }
     }));
 
@@ -1449,7 +1468,7 @@ fn wakeup_service_serializes_queued_wait_false_and_clamps_timeout_ms() {
             .lock()
             .unwrap()
             .push(String::from_utf8_lossy(&req.body).into_owned());
-        MockHttpResponse::json(202, "Accepted", r#"{"directory_version":5}"#)
+        MockHttpResponse::wakeup_accepted(DEFAULT_DIRECTORY_EPOCH, 5)
     }));
 
     let api_cfg = ApiClientConfig::new(api_server.addr()).with_bearer_token("wake-tok");
@@ -1532,11 +1551,23 @@ fn wakeup_service_rejects_200_missing_version_and_non_integer_version() {
         assert_eq!(req.method, "POST");
         assert_eq!(req.path, "/v1/internal/ingress/wakeup");
         match phase_bg.fetch_add(1, Ordering::AcqRel) {
-            0 => MockHttpResponse::json(200, "OK", r#"{"directory_version":5}"#),
+            0 => MockHttpResponse::version_ok(DEFAULT_DIRECTORY_EPOCH, 5),
             1 => MockHttpResponse::json(202, "Accepted", r#"{}"#),
-            2 => MockHttpResponse::json(202, "Accepted", r#"{"directory_version":"5"}"#),
-            3 => MockHttpResponse::json(202, "Accepted", r#"{"directory_version":-1}"#),
-            _ => MockHttpResponse::json(202, "Accepted", r#"{"directory_version":5.5}"#),
+            2 => MockHttpResponse::json(
+                202,
+                "Accepted",
+                r#"{"directory_epoch":"0123456789abcdef","directory_version":"5"}"#,
+            ),
+            3 => MockHttpResponse::json(
+                202,
+                "Accepted",
+                r#"{"directory_epoch":"0123456789abcdef","directory_version":-1}"#,
+            ),
+            _ => MockHttpResponse::json(
+                202,
+                "Accepted",
+                r#"{"directory_epoch":"0123456789abcdef","directory_version":5.5}"#,
+            ),
         }
     }));
 
@@ -1593,12 +1624,12 @@ fn scale_from_zero_wakeup_202_higher_version_reconciles_without_long_poll() {
                 // Replica became ready between the edge's last lookup (v10) and this POST (v11).
                 ready_bg.store(true, Ordering::Release);
                 hub_bg.set_version(11);
-                MockHttpResponse::json(202, "Accepted", r#"{"directory_version":11}"#)
+                MockHttpResponse::wakeup_accepted(DEFAULT_DIRECTORY_EPOCH, 11)
             }
             ("GET", "/v1/internal/ingress/version") => {
                 // Never answer during the test (unblocks only when hub shuts down on Drop).
                 let _ = hub_bg.wait_after(u64::MAX, Duration::from_secs(30));
-                MockHttpResponse::json(200, "OK", r#"{"directory_version":11}"#)
+                MockHttpResponse::version_ok(DEFAULT_DIRECTORY_EPOCH, 11)
             }
             _ => MockHttpResponse::json(404, "Not Found", r#"{"error":"not_found"}"#),
         }
@@ -1667,16 +1698,18 @@ fn scale_from_zero_too_many_waiters_fallback_refreshes_and_serves() {
                 )
             }
             ("POST", "/v1/internal/ingress/wakeup") => {
-                MockHttpResponse::json(202, "Accepted", r#"{"directory_version":30}"#)
+                MockHttpResponse::wakeup_accepted(DEFAULT_DIRECTORY_EPOCH, 30)
             }
             ("GET", "/v1/internal/ingress/version") => {
                 version_calls_bg.fetch_add(1, Ordering::AcqRel);
                 // Make replica ready once the edge hits the waiter cap so the fallback refresh finds it.
                 ready_bg.store(true, Ordering::Release);
-                MockHttpResponse::json(
+                MockHttpResponse::api_error(
                     503,
                     "Service Unavailable",
-                    r#"{"error":"too_many_waiters","directory_version":30}"#,
+                    "too_many_waiters",
+                    DEFAULT_DIRECTORY_EPOCH,
+                    30,
                 )
                 .with_header("Retry-After", "1")
             }
@@ -1732,14 +1765,16 @@ fn scale_from_zero_wake_post_failure_fails_held_requests_immediately() {
                 "OK",
                 replica_pool_lookup_json("fail.apps.rvisor.local", "svc-fail", 50, None),
             ),
-            ("POST", "/v1/internal/ingress/wakeup") => MockHttpResponse::json(
+            ("POST", "/v1/internal/ingress/wakeup") => MockHttpResponse::api_error(
                 503,
                 "Service Unavailable",
-                r#"{"error":"wakeup_rejected","directory_version":50}"#,
+                "wakeup_rejected",
+                DEFAULT_DIRECTORY_EPOCH,
+                50,
             ),
             ("GET", "/v1/internal/ingress/version") => {
                 version_calls_bg.fetch_add(1, Ordering::AcqRel);
-                MockHttpResponse::json(200, "OK", r#"{"directory_version":50}"#)
+                MockHttpResponse::version_ok(DEFAULT_DIRECTORY_EPOCH, 50)
             }
             _ => MockHttpResponse::json(404, "Not Found", r#"{"error":"not_found"}"#),
         }
@@ -1856,14 +1891,14 @@ fn scale_from_zero_two_cold_services_share_single_version_long_poll() {
                     _ => MockHttpResponse::json(
                         404,
                         "Not Found",
-                        format!(r#"{{"error":"not_found","directory_version":{ver}}}"#),
+                        support::error_json("not_found", DEFAULT_DIRECTORY_EPOCH, ver),
                     ),
                 }
             }
             ("POST", "/v1/internal/ingress/wakeup") => {
                 wake_count_bg.fetch_add(1, Ordering::AcqRel);
                 let ver = hub_bg.version();
-                MockHttpResponse::json(202, "Accepted", format!(r#"{{"directory_version":{ver}}}"#))
+                MockHttpResponse::wakeup_accepted(DEFAULT_DIRECTORY_EPOCH, ver)
             }
             ("GET", "/v1/internal/ingress/version") => {
                 let after: u64 = req
@@ -1875,7 +1910,7 @@ fn scale_from_zero_two_cold_services_share_single_version_long_poll() {
                     .and_then(|s| s.parse().ok())
                     .unwrap_or(5_000);
                 let ver = hub_bg.wait_after(after, Duration::from_millis(timeout_ms));
-                MockHttpResponse::json(200, "OK", format!(r#"{{"directory_version":{ver}}}"#))
+                MockHttpResponse::version_ok(DEFAULT_DIRECTORY_EPOCH, ver)
             }
             _ => MockHttpResponse::json(404, "Not Found", r#"{"error":"not_found"}"#),
         }
@@ -1978,7 +2013,7 @@ fn scale_from_zero_hold_deadline_times_out_and_unwatches_service() {
             }
             ("POST", "/v1/internal/ingress/wakeup") => {
                 let ver = hub_bg.version();
-                MockHttpResponse::json(202, "Accepted", format!(r#"{{"directory_version":{ver}}}"#))
+                MockHttpResponse::wakeup_accepted(DEFAULT_DIRECTORY_EPOCH, ver)
             }
             ("GET", "/v1/internal/ingress/version") => {
                 let after: u64 = req
@@ -1990,7 +2025,7 @@ fn scale_from_zero_hold_deadline_times_out_and_unwatches_service() {
                     .and_then(|s| s.parse().ok())
                     .unwrap_or(5_000);
                 let ver = hub_bg.wait_after(after, Duration::from_millis(timeout_ms));
-                MockHttpResponse::json(200, "OK", format!(r#"{{"directory_version":{ver}}}"#))
+                MockHttpResponse::version_ok(DEFAULT_DIRECTORY_EPOCH, ver)
             }
             _ => MockHttpResponse::json(404, "Not Found", r#"{"error":"not_found"}"#),
         }
@@ -2085,13 +2120,13 @@ fn idle_edge_stops_sending_version_requests_after_served_and_timed_out_holds() {
                     _ => MockHttpResponse::json(
                         404,
                         "Not Found",
-                        format!(r#"{{"error":"not_found","directory_version":{ver}}}"#),
+                        support::error_json("not_found", DEFAULT_DIRECTORY_EPOCH, ver),
                     ),
                 }
             }
             ("POST", "/v1/internal/ingress/wakeup") => {
                 let ver = hub_bg.version();
-                MockHttpResponse::json(202, "Accepted", format!(r#"{{"directory_version":{ver}}}"#))
+                MockHttpResponse::wakeup_accepted(DEFAULT_DIRECTORY_EPOCH, ver)
             }
             ("GET", "/v1/internal/ingress/version") => {
                 let after: u64 = req
@@ -2103,7 +2138,7 @@ fn idle_edge_stops_sending_version_requests_after_served_and_timed_out_holds() {
                     .and_then(|s| s.parse().ok())
                     .unwrap_or(5_000);
                 let ver = hub_bg.wait_after(after, Duration::from_millis(timeout_ms));
-                MockHttpResponse::json(200, "OK", format!(r#"{{"directory_version":{ver}}}"#))
+                MockHttpResponse::version_ok(DEFAULT_DIRECTORY_EPOCH, ver)
             }
             _ => MockHttpResponse::json(404, "Not Found", r#"{"error":"not_found"}"#),
         }
@@ -2209,6 +2244,7 @@ fn api_ingress_directory_reconciles_and_clears_pool_hold_settings() {
             r#"{{
                 "routable": true,
                 "hostname": "hold-reconcile.example.com",
+                "directory_epoch": "{DEFAULT_DIRECTORY_EPOCH}",
                 "directory_version": {ver},
                 "tenant_id": 100,
                 "domain_kind": "custom",
@@ -2278,7 +2314,7 @@ fn api_replica_wakeup_clamps_wait_to_max_wake_demand_ttl() {
             .lock()
             .unwrap()
             .push(String::from_utf8_lossy(&req.body).into_owned());
-        MockHttpResponse::json(202, "Accepted", r#"{"directory_version":6}"#)
+        MockHttpResponse::wakeup_accepted(DEFAULT_DIRECTORY_EPOCH, 6)
     }));
 
     let api_cfg = ApiClientConfig::new(api_server.addr()).with_bearer_token("wake-tok");
@@ -2332,6 +2368,7 @@ fn api_ingress_directory_invalid_hold_settings_does_not_poison_pool_or_cache() {
             r#"{{
                 "routable": true,
                 "hostname": "{host}",
+                "directory_epoch": "{DEFAULT_DIRECTORY_EPOCH}",
                 "directory_version": {ver},
                 "tenant_id": 100,
                 "domain_kind": "custom",
@@ -2545,13 +2582,13 @@ fn watcher_per_service_refreshed_at_survives_unrelated_lookup_version_bump() {
                     _ => MockHttpResponse::json(
                         404,
                         "Not Found",
-                        format!(r#"{{"error":"not_found","directory_version":{ver}}}"#),
+                        support::error_json("not_found", DEFAULT_DIRECTORY_EPOCH, ver),
                     ),
                 }
             }
             ("POST", "/v1/internal/ingress/wakeup") => {
                 let ver = mock_version_bg.load(Ordering::Acquire);
-                MockHttpResponse::json(202, "Accepted", format!(r#"{{"directory_version":{ver}}}"#))
+                MockHttpResponse::wakeup_accepted(DEFAULT_DIRECTORY_EPOCH, ver)
             }
             ("GET", "/v1/internal/ingress/version") => {
                 let after: u64 = req
@@ -2559,7 +2596,7 @@ fn watcher_per_service_refreshed_at_survives_unrelated_lookup_version_bump() {
                     .and_then(|s| s.parse().ok())
                     .unwrap_or(0);
                 let answer = polls_bg.handle_poll(after);
-                MockHttpResponse::json(200, "OK", format!(r#"{{"directory_version":{answer}}}"#))
+                MockHttpResponse::version_ok(DEFAULT_DIRECTORY_EPOCH, answer)
             }
             _ => MockHttpResponse::json(404, "Not Found", r#"{"error":"not_found"}"#),
         }
@@ -2708,18 +2745,18 @@ fn scale_from_zero_stale_cache_already_ready_replica_reconciles_inline_without_v
                     _ => MockHttpResponse::json(
                         404,
                         "Not Found",
-                        format!(r#"{{"error":"not_found","directory_version":{ver}}}"#),
+                        support::error_json("not_found", DEFAULT_DIRECTORY_EPOCH, ver),
                     ),
                 }
             }
             ("POST", "/v1/internal/ingress/wakeup") => {
                 let ver = mock_version_bg.load(Ordering::Acquire);
-                MockHttpResponse::json(202, "Accepted", format!(r#"{{"directory_version":{ver}}}"#))
+                MockHttpResponse::wakeup_accepted(DEFAULT_DIRECTORY_EPOCH, ver)
             }
             ("GET", "/v1/internal/ingress/version") => {
                 version_calls_bg.fetch_add(1, Ordering::AcqRel);
                 let ver = mock_version_bg.load(Ordering::Acquire);
-                MockHttpResponse::json(200, "OK", format!(r#"{{"directory_version":{ver}}}"#))
+                MockHttpResponse::version_ok(DEFAULT_DIRECTORY_EPOCH, ver)
             }
             _ => MockHttpResponse::json(404, "Not Found", r#"{"error":"not_found"}"#),
         }
@@ -2870,6 +2907,7 @@ fn replica_pool_lookup_json_with_settings(
         r#"{{
             "routable": true,
             "hostname": "{hostname}",
+            "directory_epoch": "{DEFAULT_DIRECTORY_EPOCH}",
             "directory_version": {version},
             "tenant_id": 100,
             "domain_kind": "platform_wildcard",
@@ -2969,7 +3007,7 @@ fn stale_lookup_does_not_downgrade_pool_or_cache() {
                                 MockHttpResponse::json(
                                     404,
                                     "Not Found",
-                                    r#"{"error":"not_found","directory_version":10}"#,
+                                    r#"{"error":"not_found","directory_epoch":"0123456789abcdef","directory_version":10}"#,
                                 )
                             }
                             _ => MockHttpResponse::json(
@@ -3006,15 +3044,15 @@ fn stale_lookup_does_not_downgrade_pool_or_cache() {
                     _ => MockHttpResponse::json(
                         404,
                         "Not Found",
-                        r#"{"error":"not_found","directory_version":11}"#,
+                        r#"{"error":"not_found","directory_epoch":"0123456789abcdef","directory_version":11}"#,
                     ),
                 }
             }
             ("POST", "/v1/internal/ingress/wakeup") => {
-                MockHttpResponse::json(202, "Accepted", r#"{"directory_version":11}"#)
+                MockHttpResponse::wakeup_accepted(DEFAULT_DIRECTORY_EPOCH, 11)
             }
             ("GET", "/v1/internal/ingress/version") => {
-                MockHttpResponse::json(200, "OK", r#"{"directory_version":11}"#)
+                MockHttpResponse::version_ok(DEFAULT_DIRECTORY_EPOCH, 11)
             }
             _ => MockHttpResponse::json(404, "Not Found", r#"{"error":"not_found"}"#),
         }
@@ -3241,7 +3279,7 @@ fn refresh_bypasses_concurrently_written_stale_cache_entry() {
                 )
             }
             ("GET", "/v1/internal/ingress/version") => {
-                MockHttpResponse::json(200, "OK", r#"{"directory_version":11}"#)
+                MockHttpResponse::version_ok(DEFAULT_DIRECTORY_EPOCH, 11)
             }
             _ => MockHttpResponse::json(404, "Not Found", r#"{"error":"not_found"}"#),
         }
@@ -3356,7 +3394,7 @@ fn transient_lookup_failure_after_version_bump_retries_without_advancing_after()
             }
             ("POST", "/v1/internal/ingress/wakeup") => {
                 let ver = mock_version_bg.load(Ordering::Acquire);
-                MockHttpResponse::json(202, "Accepted", format!(r#"{{"directory_version":{ver}}}"#))
+                MockHttpResponse::wakeup_accepted(DEFAULT_DIRECTORY_EPOCH, ver)
             }
             ("GET", "/v1/internal/ingress/version") => {
                 let after: u64 = req
@@ -3364,7 +3402,7 @@ fn transient_lookup_failure_after_version_bump_retries_without_advancing_after()
                     .and_then(|s| s.parse().ok())
                     .unwrap_or(0);
                 let answer = polls_bg.handle_poll(after);
-                MockHttpResponse::json(200, "OK", format!(r#"{{"directory_version":{answer}}}"#))
+                MockHttpResponse::version_ok(DEFAULT_DIRECTORY_EPOCH, answer)
             }
             _ => MockHttpResponse::json(404, "Not Found", r#"{"error":"not_found"}"#),
         }
@@ -3523,7 +3561,7 @@ fn inline_refresh_transient_failure_still_retries_and_releases_hold() {
             }
             ("POST", "/v1/internal/ingress/wakeup") => {
                 let ver = mock_version_bg.load(Ordering::Acquire);
-                MockHttpResponse::json(202, "Accepted", format!(r#"{{"directory_version":{ver}}}"#))
+                MockHttpResponse::wakeup_accepted(DEFAULT_DIRECTORY_EPOCH, ver)
             }
             ("GET", "/v1/internal/ingress/version") => {
                 let _ = lookups_at_poll_bg.compare_exchange(
@@ -3537,7 +3575,7 @@ fn inline_refresh_transient_failure_still_retries_and_releases_hold() {
                     .and_then(|s| s.parse().ok())
                     .unwrap_or(0);
                 let answer = polls_bg.handle_poll(after);
-                MockHttpResponse::json(200, "OK", format!(r#"{{"directory_version":{answer}}}"#))
+                MockHttpResponse::version_ok(DEFAULT_DIRECTORY_EPOCH, answer)
             }
             _ => MockHttpResponse::json(404, "Not Found", r#"{"error":"not_found"}"#),
         }
@@ -3690,13 +3728,13 @@ fn poll_parked_above_later_lower_refreshed_at_restarts_immediately() {
                     _ => MockHttpResponse::json(
                         404,
                         "Not Found",
-                        r#"{"error":"not_found","directory_version":9}"#,
+                        r#"{"error":"not_found","directory_epoch":"0123456789abcdef","directory_version":9}"#,
                     ),
                 }
             }
             ("POST", "/v1/internal/ingress/wakeup") => {
                 let ver = mock_version_bg.load(Ordering::Acquire);
-                MockHttpResponse::json(202, "Accepted", format!(r#"{{"directory_version":{ver}}}"#))
+                MockHttpResponse::wakeup_accepted(DEFAULT_DIRECTORY_EPOCH, ver)
             }
             ("GET", "/v1/internal/ingress/version") => {
                 let after: u64 = req
@@ -3704,7 +3742,7 @@ fn poll_parked_above_later_lower_refreshed_at_restarts_immediately() {
                     .and_then(|s| s.parse().ok())
                     .unwrap_or(0);
                 let answer = polls_bg.handle_poll(after);
-                MockHttpResponse::json(200, "OK", format!(r#"{{"directory_version":{answer}}}"#))
+                MockHttpResponse::version_ok(DEFAULT_DIRECTORY_EPOCH, answer)
             }
             _ => MockHttpResponse::json(404, "Not Found", r#"{"error":"not_found"}"#),
         }
@@ -3823,7 +3861,7 @@ fn immediate_non_advancing_version_poll_does_not_spin() {
                     first_gate_bg.signal_arrived();
                 }
                 // Answer immediately with the same version (no progress).
-                MockHttpResponse::json(200, "OK", r#"{"directory_version":5}"#)
+                MockHttpResponse::version_ok(DEFAULT_DIRECTORY_EPOCH, 5)
             }
             _ => MockHttpResponse::json(404, "Not Found", r#"{"error":"not_found"}"#),
         }
@@ -3893,7 +3931,7 @@ fn watcher_stop_aborts_parked_long_poll_promptly() {
                     .unwrap_or(0);
                 timeout_bg.store(timeout_ms, Ordering::Release);
                 let answer = polls_bg.handle_poll(after);
-                MockHttpResponse::json(200, "OK", format!(r#"{{"directory_version":{answer}}}"#))
+                MockHttpResponse::version_ok(DEFAULT_DIRECTORY_EPOCH, answer)
             }
             _ => MockHttpResponse::json(404, "Not Found", r#"{"error":"not_found"}"#),
         }
@@ -3945,7 +3983,7 @@ fn wakeup_sub_millisecond_wait_rounds_up_to_one_ms() {
                     .lock()
                     .unwrap()
                     .push(String::from_utf8_lossy(&req.body).into_owned());
-                MockHttpResponse::json(202, "Accepted", r#"{"directory_version":1}"#)
+                MockHttpResponse::wakeup_accepted(DEFAULT_DIRECTORY_EPOCH, 1)
             }
             _ => MockHttpResponse::json(404, "Not Found", r#"{"error":"not_found"}"#),
         }
@@ -4190,7 +4228,7 @@ fn failing_service_does_not_starve_other_watched_service() {
             }
             ("POST", "/v1/internal/ingress/wakeup") => {
                 let ver = hub_bg.version();
-                MockHttpResponse::json(202, "Accepted", format!(r#"{{"directory_version":{ver}}}"#))
+                MockHttpResponse::wakeup_accepted(DEFAULT_DIRECTORY_EPOCH, ver)
             }
             ("GET", "/v1/internal/ingress/version") => {
                 let after: u64 = req
@@ -4202,7 +4240,7 @@ fn failing_service_does_not_starve_other_watched_service() {
                     .and_then(|s| s.parse().ok())
                     .unwrap_or(5_000);
                 let ver = hub_bg.wait_after(after, timeout_ms);
-                MockHttpResponse::json(200, "OK", format!(r#"{{"directory_version":{ver}}}"#))
+                MockHttpResponse::version_ok(DEFAULT_DIRECTORY_EPOCH, ver)
             }
             _ => MockHttpResponse::json(404, "Not Found", r#"{"error":"not_found"}"#),
         }
@@ -4411,7 +4449,7 @@ fn retry_is_not_delayed_by_parked_poll() {
                 }
             }
             ("POST", "/v1/internal/ingress/wakeup") => {
-                MockHttpResponse::json(202, "Accepted", r#"{"directory_version":1}"#)
+                MockHttpResponse::wakeup_accepted(DEFAULT_DIRECTORY_EPOCH, 1)
             }
             ("GET", "/v1/internal/ingress/version") => {
                 let after: u64 = req
@@ -4423,7 +4461,7 @@ fn retry_is_not_delayed_by_parked_poll() {
                     .and_then(|s| s.parse().ok())
                     .unwrap_or(5_000);
                 let ver = hub_bg.wait_after(after, timeout_ms);
-                MockHttpResponse::json(200, "OK", format!(r#"{{"directory_version":{ver}}}"#))
+                MockHttpResponse::version_ok(DEFAULT_DIRECTORY_EPOCH, ver)
             }
             _ => MockHttpResponse::json(404, "Not Found", r#"{"error":"not_found"}"#),
         }
@@ -4589,7 +4627,7 @@ fn needs_retry_service_excluded_from_poll_after_and_version_bump_refresh() {
             }
             ("POST", "/v1/internal/ingress/wakeup") => {
                 let ver = mock_version_bg.load(Ordering::Acquire);
-                MockHttpResponse::json(202, "Accepted", format!(r#"{{"directory_version":{ver}}}"#))
+                MockHttpResponse::wakeup_accepted(DEFAULT_DIRECTORY_EPOCH, ver)
             }
             ("GET", "/v1/internal/ingress/version") => {
                 let after: u64 = req
@@ -4597,7 +4635,7 @@ fn needs_retry_service_excluded_from_poll_after_and_version_bump_refresh() {
                     .and_then(|s| s.parse().ok())
                     .unwrap_or(0);
                 let answer = polls_bg.handle_poll(after);
-                MockHttpResponse::json(200, "OK", format!(r#"{{"directory_version":{answer}}}"#))
+                MockHttpResponse::version_ok(DEFAULT_DIRECTORY_EPOCH, answer)
             }
             _ => MockHttpResponse::json(404, "Not Found", r#"{"error":"not_found"}"#),
         }
@@ -4689,9 +4727,10 @@ fn needs_retry_service_excluded_from_poll_after_and_version_bump_refresh() {
     wakeup.watcher().stop();
 }
 
-fn replica_pool_lookup_json_with_job(
+fn replica_pool_lookup_json_with_epoch_and_job(
     hostname: &str,
     service_id: &str,
+    epoch: &str,
     version: u64,
     replica: Option<(&str, SocketAddr)>,
 ) -> String {
@@ -4705,6 +4744,7 @@ fn replica_pool_lookup_json_with_job(
         r#"{{
             "routable": true,
             "hostname": "{hostname}",
+            "directory_epoch": "{epoch}",
             "directory_version": {version},
             "tenant_id": 100,
             "domain_kind": "platform_wildcard",
@@ -4726,18 +4766,34 @@ fn replica_pool_lookup_json_with_job(
     )
 }
 
+fn replica_pool_lookup_json_with_job(
+    hostname: &str,
+    service_id: &str,
+    version: u64,
+    replica: Option<(&str, SocketAddr)>,
+) -> String {
+    replica_pool_lookup_json_with_epoch_and_job(
+        hostname,
+        service_id,
+        DEFAULT_DIRECTORY_EPOCH,
+        version,
+        replica,
+    )
+}
+
 #[test]
 fn api_restart_reconciles_cached_service_and_resets_directory() {
     let backend_old: SocketAddr = "127.0.0.1:41201".parse().unwrap();
     let backend_new: SocketAddr = "127.0.0.1:41202".parse().unwrap();
-    let restarted = Arc::new(AtomicBool::new(false));
-    let restarted_bg = Arc::clone(&restarted);
+    let epoch = Arc::new(MockDirectoryEpoch::new(DEFAULT_DIRECTORY_EPOCH_U64));
+    let epoch_bg = Arc::clone(&epoch);
 
     let api_server = MockApiServer::start(Arc::new(move |req| {
         match (req.method.as_str(), req.path.as_str()) {
             ("GET", "/v1/ingress/lookup") => {
                 let host = req.query_param("host").unwrap_or_default();
-                let is_restarted = restarted_bg.load(Ordering::Acquire);
+                let is_restarted = epoch_bg.get() != DEFAULT_DIRECTORY_EPOCH_U64;
+                let ep_hex = epoch_bg.hex();
                 match host.as_str() {
                     "restart-cached.apps.rvisor.local" => {
                         let (ver, rep) = if is_restarted {
@@ -4748,9 +4804,10 @@ fn api_restart_reconciles_cached_service_and_resets_directory() {
                         MockHttpResponse::json(
                             200,
                             "OK",
-                            replica_pool_lookup_json_with_job(
+                            replica_pool_lookup_json_with_epoch_and_job(
                                 "restart-cached.apps.rvisor.local",
                                 "svc-restart-cached",
+                                &ep_hex,
                                 ver,
                                 rep,
                             ),
@@ -4761,9 +4818,10 @@ fn api_restart_reconciles_cached_service_and_resets_directory() {
                         MockHttpResponse::json(
                             200,
                             "OK",
-                            replica_pool_lookup_json(
+                            replica_pool_lookup_json_with_epoch_and_job(
                                 "other-cached.apps.rvisor.local",
                                 "svc-other-cached",
+                                &ep_hex,
                                 ver,
                                 None,
                             ),
@@ -4782,13 +4840,13 @@ fn api_restart_reconciles_cached_service_and_resets_directory() {
             .with_ttls(Duration::from_secs(30), Duration::from_secs(1)),
     );
 
-    // Seed service and an unrelated cached entry at version 40.
+    // Seed service and an unrelated cached entry in E1 at version 40.
     let res_before = dir
         .resolve_hostname("restart-cached.apps.rvisor.local")
-        .expect("initial v40 lookup");
+        .expect("initial E1 v40 lookup");
     let _ = dir
         .resolve_hostname("other-cached.apps.rvisor.local")
-        .expect("seed other cached host at v40");
+        .expect("seed other cached host at E1 v40");
     assert_eq!(dir.directory_version(), 40);
     assert_eq!(dir.directory_restarts_observed(), 0);
     assert_eq!(
@@ -4796,30 +4854,30 @@ fn api_restart_reconciles_cached_service_and_resets_directory() {
         vec![(JobId::new(1, 10), backend_old)]
     );
 
-    // Simulate API restart: counter starts over and service has a different replica set at v2.
-    restarted.store(true, Ordering::Release);
+    // Simulate API restart: new epoch E2 with lower version 2 and a different replica set.
+    epoch.set(SECOND_DIRECTORY_EPOCH_U64);
     let res_after = dir
         .refresh_hostname("restart-cached.apps.rvisor.local")
-        .expect("post-restart v2 lookup");
+        .expect("post-restart E2 v2 lookup");
     assert!(
         Arc::ptr_eq(&res_before.pool, &res_after.pool),
-        "live ServicePool must be preserved across API restart so active leases survive"
+        "live ServicePool must be preserved across epoch change so active leases survive"
     );
     assert_eq!(
         res_after.pool.eligible_replicas(),
         vec![(JobId::new(1, 20), backend_new)],
-        "pool must reconcile to the post-restart replica set"
+        "pool must reconcile to the new-epoch replica set"
     );
     assert_eq!(
         dir.cached_lookup("restart-cached.apps.rvisor.local")
-            .expect("v2 entry must be cached")
+            .expect("E2 v2 entry must be cached")
             .directory_version,
         2
     );
     assert!(
         dir.cached_lookup("other-cached.apps.rvisor.local")
             .is_none(),
-        "stale pre-restart cache entries for other hosts must be cleared on restart"
+        "stale old-epoch cache entries for other hosts must be cleared on epoch change"
     );
     assert_eq!(dir.directory_version(), 2);
     assert_eq!(dir.directory_restarts_observed(), 1);
@@ -4828,18 +4886,21 @@ fn api_restart_reconciles_cached_service_and_resets_directory() {
 #[test]
 fn api_restart_releases_watched_cold_service_hold() {
     let backend_addr: SocketAddr = "127.0.0.1:41203".parse().unwrap();
-    let restarted = Arc::new(AtomicBool::new(false));
+    let epoch = Arc::new(MockDirectoryEpoch::new(DEFAULT_DIRECTORY_EPOCH_U64));
     let ready = Arc::new(AtomicBool::new(false));
     let poll0_gate = Arc::new(OneShotGate::new());
     let post_restart_hub = Arc::new(TimedGatedVersionHub::new(1));
+    let post_restart_epochs: Arc<Mutex<Vec<Option<String>>>> = Arc::new(Mutex::new(Vec::new()));
 
-    let restarted_bg = Arc::clone(&restarted);
+    let epoch_bg = Arc::clone(&epoch);
     let ready_bg = Arc::clone(&ready);
     let poll0_gate_bg = Arc::clone(&poll0_gate);
     let hub_bg = Arc::clone(&post_restart_hub);
+    let post_epochs_bg = Arc::clone(&post_restart_epochs);
 
     let api_server = MockApiServer::start(Arc::new(move |req| {
-        let is_restarted = restarted_bg.load(Ordering::Acquire);
+        let is_restarted = epoch_bg.get() != DEFAULT_DIRECTORY_EPOCH_U64;
+        let ep_hex = epoch_bg.hex();
         match (req.method.as_str(), req.path.as_str()) {
             ("GET", "/v1/ingress/lookup") => {
                 let ver = if is_restarted { hub_bg.version() } else { 40 };
@@ -4848,9 +4909,10 @@ fn api_restart_releases_watched_cold_service_hold() {
                 MockHttpResponse::json(
                     200,
                     "OK",
-                    replica_pool_lookup_json_with_job(
+                    replica_pool_lookup_json_with_epoch_and_job(
                         "restart-cold.apps.rvisor.local",
                         "svc-restart-cold",
+                        &ep_hex,
                         ver,
                         rep,
                     ),
@@ -4858,7 +4920,7 @@ fn api_restart_releases_watched_cold_service_hold() {
             }
             ("POST", "/v1/internal/ingress/wakeup") => {
                 let ver = if is_restarted { hub_bg.version() } else { 40 };
-                MockHttpResponse::json(202, "Accepted", format!(r#"{{"directory_version":{ver}}}"#))
+                MockHttpResponse::wakeup_accepted(&ep_hex, ver)
             }
             ("GET", "/v1/internal/ingress/version") => {
                 let after: u64 = req
@@ -4869,13 +4931,20 @@ fn api_restart_releases_watched_cold_service_hold() {
                     .query_param("timeout_ms")
                     .and_then(|s| s.parse().ok())
                     .unwrap_or(5_000);
+                let req_epoch = req.query_param("epoch");
                 if !is_restarted {
                     assert_eq!(after, 40, "pre-restart parked poll must use after=40");
+                    assert_eq!(
+                        req_epoch.as_deref(),
+                        Some(DEFAULT_DIRECTORY_EPOCH),
+                        "pre-restart parked poll must carry epoch=E1"
+                    );
                     poll0_gate_bg.arrive_and_wait();
                     return MockHttpResponse::drop_connection();
                 }
+                post_epochs_bg.lock().unwrap().push(req_epoch);
                 let ver = hub_bg.wait_after(after, timeout_ms);
-                MockHttpResponse::json(200, "OK", format!(r#"{{"directory_version":{ver}}}"#))
+                MockHttpResponse::version_ok(&ep_hex, ver)
             }
             _ => MockHttpResponse::json(404, "Not Found", r#"{"error":"not_found"}"#),
         }
@@ -4898,10 +4967,10 @@ fn api_restart_releases_watched_cold_service_hold() {
     ));
     wakeup.attach_coordinator(Arc::clone(&coord));
 
-    // Seed cold service at v40 and enter hold.
+    // Seed cold service at (E1, 40) and enter hold.
     let initial = dir
         .resolve_hostname("restart-cold.apps.rvisor.local")
-        .expect("initial v40 cold lookup");
+        .expect("initial E1 v40 cold lookup");
     assert_eq!(dir.directory_version(), 40);
     let pool = Arc::clone(&initial.pool);
 
@@ -4915,15 +4984,15 @@ fn api_restart_releases_watched_cold_service_hold() {
         )
     });
 
-    // Wait until the pre-restart version poll (`after=40`) is parked at the mock.
+    // Wait until the pre-restart version poll (`epoch=E1&after=40`) is parked at the mock.
     poll0_gate.wait_arrived(Duration::from_secs(5), "pre-restart after=40 poll parked");
 
-    // Simulate API restart: drop the parked poll connection and serve new epoch starting at v1.
-    restarted.store(true, Ordering::Release);
+    // Simulate API restart: drop the parked poll connection and serve E2 starting at v1.
+    epoch.set(SECOND_DIRECTORY_EPOCH_U64);
     let restart_at = Instant::now();
     poll0_gate.release();
 
-    // Wait for the watcher's first post-restart poll, then make the replica ready at v2.
+    // Wait for the watcher's first post-restart poll, then make the replica ready at (E2, 2).
     let (post_after, _) = post_restart_hub.wait_for_poll(0, Duration::from_secs(5));
     ready.store(true, Ordering::Release);
     post_restart_hub.set_version(2);
@@ -4931,7 +5000,7 @@ fn api_restart_releases_watched_cold_service_hold() {
     let lease = hold_thread
         .join()
         .expect("join hold thread")
-        .expect("hold must release promptly after API restart and v2 readiness");
+        .expect("hold must release promptly after API restart and E2 v2 readiness");
     let elapsed = restart_at.elapsed();
     assert_eq!(lease.addr(), backend_addr);
     drop(lease);
@@ -4950,6 +5019,13 @@ fn api_restart_releases_watched_cold_service_hold() {
         arrivals.iter().all(|&(after, _)| after != 40),
         "no version request after restart may carry after=40; first={post_after}, arrivals={arrivals:?}"
     );
+    let epochs = post_restart_epochs.lock().unwrap();
+    assert!(
+        epochs
+            .iter()
+            .all(|e| e.as_deref() == Some(SECOND_DIRECTORY_EPOCH)),
+        "every post-restart version poll must carry epoch=E2; saw {epochs:?}"
+    );
     assert_eq!(dir.directory_version(), 2);
     assert_eq!(dir.directory_restarts_observed(), 1);
 }
@@ -4957,17 +5033,22 @@ fn api_restart_releases_watched_cold_service_hold() {
 #[test]
 fn api_restart_seen_first_by_version_poll_resets_watcher() {
     let backend_addr: SocketAddr = "127.0.0.1:41204".parse().unwrap();
+    let mock_epoch = Arc::new(MockDirectoryEpoch::new(DEFAULT_DIRECTORY_EPOCH_U64));
     let mock_version = Arc::new(AtomicU64::new(40));
     let ready = Arc::new(AtomicBool::new(false));
     let lookup_calls = Arc::new(AtomicUsize::new(0));
     let polls = Arc::new(GatedVersionPolls::new());
+    let seen_queries: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
 
+    let epoch_bg = Arc::clone(&mock_epoch);
     let ver_bg = Arc::clone(&mock_version);
     let ready_bg = Arc::clone(&ready);
     let lookups_bg = Arc::clone(&lookup_calls);
     let polls_bg = Arc::clone(&polls);
+    let queries_bg = Arc::clone(&seen_queries);
 
     let api_server = MockApiServer::start(Arc::new(move |req| {
+        let ep_hex = epoch_bg.hex();
         match (req.method.as_str(), req.path.as_str()) {
             ("GET", "/v1/ingress/lookup") => {
                 lookups_bg.fetch_add(1, Ordering::AcqRel);
@@ -4978,9 +5059,10 @@ fn api_restart_seen_first_by_version_poll_resets_watcher() {
                 MockHttpResponse::json(
                     200,
                     "OK",
-                    replica_pool_lookup_json_with_job(
+                    replica_pool_lookup_json_with_epoch_and_job(
                         "poll-restart.apps.rvisor.local",
                         "svc-poll-restart",
+                        &ep_hex,
                         ver,
                         rep,
                     ),
@@ -4988,15 +5070,20 @@ fn api_restart_seen_first_by_version_poll_resets_watcher() {
             }
             ("POST", "/v1/internal/ingress/wakeup") => {
                 let ver = ver_bg.load(Ordering::Acquire);
-                MockHttpResponse::json(202, "Accepted", format!(r#"{{"directory_version":{ver}}}"#))
+                MockHttpResponse::wakeup_accepted(&ep_hex, ver)
             }
             ("GET", "/v1/internal/ingress/version") => {
+                queries_bg
+                    .lock()
+                    .unwrap()
+                    .push(req.query.clone().unwrap_or_default());
                 let after: u64 = req
                     .query_param("after")
                     .and_then(|s| s.parse().ok())
                     .unwrap_or(0);
                 let answer = polls_bg.handle_poll(after);
-                MockHttpResponse::json(200, "OK", format!(r#"{{"directory_version":{answer}}}"#))
+                let answer_epoch = epoch_bg.hex();
+                MockHttpResponse::version_ok(&answer_epoch, answer)
             }
             _ => MockHttpResponse::json(404, "Not Found", r#"{"error":"not_found"}"#),
         }
@@ -5020,7 +5107,7 @@ fn api_restart_seen_first_by_version_poll_resets_watcher() {
 
     let initial = dir
         .resolve_hostname("poll-restart.apps.rvisor.local")
-        .expect("initial v40 lookup");
+        .expect("initial E1 v40 lookup");
     assert_eq!(dir.directory_version(), 40);
     let pool = Arc::clone(&initial.pool);
 
@@ -5034,29 +5121,37 @@ fn api_restart_seen_first_by_version_poll_resets_watcher() {
         )
     });
 
-    // Poll #0 parks with `after=40`.
+    // Poll #0 parks with `epoch=E1` and `after=40`.
     let poll0_after = polls.wait_for_poll(0, Duration::from_secs(5));
     assert_eq!(poll0_after, 40);
+    let poll0_query = seen_queries.lock().unwrap()[0].clone();
+    assert!(
+        poll0_query.contains(&format!("epoch={DEFAULT_DIRECTORY_EPOCH}"))
+            && poll0_query.contains("after=40"),
+        "poll #0 must carry epoch=E1 and after=40; got query={poll0_query:?}"
+    );
     let lookups_before_restart = lookup_calls.load(Ordering::Acquire);
 
-    // Answer poll #0 with version 3 (lower than 40): restart seen first by the version poll.
+    // Restarted mock answers poll #0 at once with E2, version 3.
+    let restart_at = Instant::now();
+    mock_epoch.set(SECOND_DIRECTORY_EPOCH_U64);
     mock_version.store(3, Ordering::Release);
     polls.answer_poll(0, 3);
 
-    // Watcher must reset, refresh the service in the new epoch, and poll with `after=3`.
+    // Watcher must reset, refresh the service in E2, and poll with `epoch=E2` and `after=3`.
     let poll1_after = polls.wait_for_poll(1, Duration::from_secs(5));
     assert_eq!(
         poll1_after, 3,
-        "next poll after poll-detected restart must use new-epoch after=3"
+        "next poll after epoch-change restart must use new-epoch after=3"
     );
     assert!(
         lookup_calls.load(Ordering::Acquire) > lookups_before_restart,
-        "watcher must refresh watched service after poll-detected restart"
+        "watcher must refresh watched service after epoch-change restart"
     );
     assert_eq!(dir.directory_restarts_observed(), 1);
     assert_eq!(dir.directory_version(), 3);
 
-    // Replica becomes ready at version 4; answering poll #1 releases the hold.
+    // Replica becomes ready in E2 at version 4; answering poll #1 releases the hold promptly.
     ready.store(true, Ordering::Release);
     mock_version.store(4, Ordering::Release);
     polls.answer_poll(1, 4);
@@ -5064,12 +5159,39 @@ fn api_restart_seen_first_by_version_poll_resets_watcher() {
     let lease = hold_thread
         .join()
         .expect("join hold thread")
-        .expect("hold must release after v4 readiness");
+        .expect("hold must release after E2 v4 readiness");
+    let elapsed = restart_at.elapsed();
     assert_eq!(lease.addr(), backend_addr);
     drop(lease);
+    assert!(
+        elapsed < Duration::from_secs(4),
+        "hold must release well before 8 s deadline; elapsed={elapsed:?}"
+    );
     assert_eq!(dir.directory_version(), 4);
     assert_eq!(dir.directory_restarts_observed(), 1);
     wakeup.watcher().stop();
+
+    let queries = seen_queries.lock().unwrap();
+    assert!(
+        queries.len() >= 2,
+        "expected at least 2 version polls; got {queries:?}"
+    );
+    let e1_param = format!("epoch={DEFAULT_DIRECTORY_EPOCH}");
+    let e2_param = format!("epoch={SECOND_DIRECTORY_EPOCH}");
+    assert!(
+        queries[0].contains(&e1_param) && queries[0].contains("after=40"),
+        "poll #0 must carry E1 and after=40; queries={queries:?}"
+    );
+    for (idx, q) in queries.iter().enumerate().skip(1) {
+        assert!(
+            !q.contains(&e1_param),
+            "later poll #{idx} must not carry old epoch E1; queries={queries:?}"
+        );
+        assert!(
+            q.contains(&e2_param),
+            "later poll #{idx} must carry new epoch E2; queries={queries:?}"
+        );
+    }
 }
 
 #[test]
@@ -5091,23 +5213,24 @@ fn out_of_order_answers_in_new_epoch_do_not_trigger_second_restart() {
                     0 => MockHttpResponse::json(
                         200,
                         "OK",
-                        replica_pool_lookup_json_with_job(
+                        replica_pool_lookup_json_with_epoch_and_job(
                             "new-epoch.apps.rvisor.local",
                             "svc-new-epoch",
+                            DEFAULT_DIRECTORY_EPOCH,
                             40,
                             Some(("1:10", backend_old)),
                         ),
                     ),
                     1 => {
-                        // Lookup A starts first in the new epoch (v2) and waits until Lookup B (v3)
-                        // finishes and applies.
+                        // Lookup A gets E2 v2 and parks until Lookup B (E2 v3) applies.
                         v2_gate_bg.arrive_and_wait();
                         MockHttpResponse::json(
                             200,
                             "OK",
-                            replica_pool_lookup_json_with_job(
+                            replica_pool_lookup_json_with_epoch_and_job(
                                 "new-epoch.apps.rvisor.local",
                                 "svc-new-epoch",
+                                SECOND_DIRECTORY_EPOCH,
                                 2,
                                 Some(("1:20", backend_v2)),
                             ),
@@ -5116,9 +5239,10 @@ fn out_of_order_answers_in_new_epoch_do_not_trigger_second_restart() {
                     _ => MockHttpResponse::json(
                         200,
                         "OK",
-                        replica_pool_lookup_json_with_job(
+                        replica_pool_lookup_json_with_epoch_and_job(
                             "new-epoch.apps.rvisor.local",
                             "svc-new-epoch",
+                            SECOND_DIRECTORY_EPOCH,
                             3,
                             Some(("1:30", backend_v3)),
                         ),
@@ -5136,20 +5260,20 @@ fn out_of_order_answers_in_new_epoch_do_not_trigger_second_restart() {
             .with_ttls(Duration::from_secs(30), Duration::from_secs(1)),
     ));
 
-    // Seed old epoch at v40.
+    // Seed old epoch E1 at v40.
     let res_old = dir
         .resolve_hostname("new-epoch.apps.rvisor.local")
-        .expect("seed v40");
+        .expect("seed E1 v40");
     assert_eq!(dir.directory_version(), 40);
     assert_eq!(dir.directory_restarts_observed(), 0);
     let pool = Arc::clone(&res_old.pool);
 
-    // Lookup A starts in the new epoch (after v40 was observed) and parks at v2.
+    // Lookup A parks at E2 v2.
     let dir_a = Arc::clone(&dir);
     let t_a = thread::spawn(move || dir_a.refresh_hostname("new-epoch.apps.rvisor.local"));
     v2_gate.wait_arrived(Duration::from_secs(5), "new-epoch v2 lookup parked");
 
-    // Lookup B starts after Lookup A, gets v3, detects the restart, and applies v3.
+    // Lookup B gets E2 v3, detects the epoch change, and applies v3.
     let res_b = dir
         .refresh_hostname("new-epoch.apps.rvisor.local")
         .expect("new-epoch v3 lookup");
@@ -5160,8 +5284,7 @@ fn out_of_order_answers_in_new_epoch_do_not_trigger_second_restart() {
         vec![(JobId::new(1, 30), backend_v3)]
     );
 
-    // Release Lookup A (v2, started BEFORE Lookup B): must be ordered by the normal rule with no
-    // second restart and no pool/cache downgrade.
+    // Release Lookup A (same epoch E2, lower version 2): no second restart, no downgrade.
     v2_gate.release();
     let res_a = t_a
         .join()
@@ -5170,7 +5293,7 @@ fn out_of_order_answers_in_new_epoch_do_not_trigger_second_restart() {
     assert_eq!(
         dir.directory_restarts_observed(),
         1,
-        "out-of-order new-epoch v2 answer must not trigger a second restart"
+        "out-of-order same-epoch E2 v2 answer must not trigger a second restart"
     );
     assert_eq!(dir.directory_version(), 3);
     assert_eq!(
@@ -5244,7 +5367,7 @@ fn immediate_version_poll_does_not_spin_near_retry_deadline() {
                 if version_calls_bg.fetch_add(1, Ordering::AcqRel) == 0 {
                     first_poll_bg.signal_arrived();
                 }
-                MockHttpResponse::json(200, "OK", r#"{"directory_version":5}"#)
+                MockHttpResponse::version_ok(DEFAULT_DIRECTORY_EPOCH, 5)
             }
             _ => MockHttpResponse::json(404, "Not Found", r#"{"error":"not_found"}"#),
         }
@@ -5308,6 +5431,7 @@ fn single_job_lookup_json(
         r#"{{
             "routable": true,
             "hostname": "{hostname}",
+            "directory_epoch": "{DEFAULT_DIRECTORY_EPOCH}",
             "directory_version": {version},
             "tenant_id": 100,
             "domain_kind": "platform_wildcard",
@@ -5449,6 +5573,7 @@ fn stale_non_routable_lookup_after_newer_routable_is_not_cached() {
             r#"{{
                 "routable": false,
                 "hostname": "neg.apps.rvisor.local",
+                "directory_epoch": "{DEFAULT_DIRECTORY_EPOCH}",
                 "directory_version": {version},
                 "tenant_id": 100,
                 "domain_kind": "platform_wildcard",
@@ -5563,14 +5688,14 @@ fn stale_non_routable_lookup_after_newer_routable_is_not_cached() {
 
 #[test]
 fn out_of_order_answers_are_not_a_restart() {
-    // Reproduces the start-time bug:
-    // 1. R1 starts at t1 and parks before the mock reads the directory state.
-    // 2. R2 starts at t2 > t1, is served immediately at version 10 (no replicas), and its answer
-    //    is parked before returning to the client.
-    // 3. The directory advances to version 11 (ready replica). R1 is released, answered with v11,
-    //    and applied first.
-    // 4. R2's parked v10 answer is released. Because R2 started before the edge LEARNED v11, it
-    //    is an old in-flight answer, not a restart, and must not reset or overwrite v11.
+    // Same epoch, lower version: an old in-flight answer arriving after a newer version in the
+    // same epoch must not reset the directory or overwrite the pool or cache.
+    // 1. R1 starts and parks before the mock reads the directory state.
+    // 2. R2 is served immediately at (E1, 10) (no replicas), and its answer is parked.
+    // 3. The directory advances in the same epoch E1 to version 11 (ready replica). R1 is
+    //    released, answered with (E1, 11), and applied first.
+    // 4. R2's parked (E1, 10) answer is released: same epoch, lower version -> no reset, pool and
+    //    cache untouched at v11.
     let backend_v11: SocketAddr = "127.0.0.1:41211".parse().unwrap();
     let mock_version = Arc::new(AtomicU64::new(10));
     let lookup_seq = Arc::new(AtomicUsize::new(0));
@@ -5588,7 +5713,7 @@ fn out_of_order_answers_are_not_a_restart() {
                 let n = seq_bg.fetch_add(1, Ordering::AcqRel);
                 match n {
                     0 => {
-                        // R1: started at t1, parked before the mock reads the version / answers.
+                        // R1: parked before the mock reads the version / answers.
                         r1_gate_bg.arrive_and_wait();
                         let ver = ver_bg.load(Ordering::Acquire);
                         let rep = (ver >= 11).then_some(("1:11", backend_v11));
@@ -5604,7 +5729,7 @@ fn out_of_order_answers_are_not_a_restart() {
                         )
                     }
                     1 => {
-                        // R2: started at t2 > t1, served at once at v10, then its answer is parked.
+                        // R2: served at once at (E1, 10), then its answer is parked.
                         let ver = ver_bg.load(Ordering::Acquire);
                         let body = replica_pool_lookup_json_with_job(
                             "ooo-restart.apps.rvisor.local",
@@ -5630,17 +5755,17 @@ fn out_of_order_answers_are_not_a_restart() {
             .with_ttls(Duration::from_secs(30), Duration::from_secs(1)),
     ));
 
-    // Step 1: R1 starts at t1 and parks before the mock answers it.
+    // Step 1: R1 parks before the mock answers it.
     let dir_r1 = Arc::clone(&dir);
     let t_r1 = thread::spawn(move || dir_r1.refresh_hostname("ooo-restart.apps.rvisor.local"));
     r1_before_serve.wait_arrived(Duration::from_secs(5), "R1 arrived and parked before serve");
 
-    // Step 2: R2 starts at t2 > t1, is served at v10, and its answer is parked.
+    // Step 2: R2 is served at (E1, 10), and its answer is parked.
     let dir_r2 = Arc::clone(&dir);
     let t_r2 = thread::spawn(move || dir_r2.refresh_hostname("ooo-restart.apps.rvisor.local"));
     r2_answer_parked.wait_arrived(Duration::from_secs(5), "R2 served at v10 and answer parked");
 
-    // Step 3: Version moves to 11 with a ready replica; R1 is answered and applied first.
+    // Step 3: Version moves to 11 in the same epoch with a ready replica; R1 applies first.
     mock_version.store(11, Ordering::Release);
     r1_before_serve.release();
     let res_r1 = t_r1
@@ -5654,7 +5779,7 @@ fn out_of_order_answers_are_not_a_restart() {
         vec![(JobId::new(1, 11), backend_v11)]
     );
 
-    // Step 4: Release R2's parked v10 answer.
+    // Step 4: Release R2's parked (E1, 10) answer.
     r2_answer_parked.release();
     let res_r2 = t_r2
         .join()
@@ -5664,7 +5789,7 @@ fn out_of_order_answers_are_not_a_restart() {
     assert_eq!(
         dir.directory_restarts_observed(),
         0,
-        "R2 started before the edge learned v11 and must not declare a restart"
+        "same-epoch lower version must not declare a restart"
     );
     assert_eq!(
         dir.directory_version(),
@@ -5687,113 +5812,696 @@ fn out_of_order_answers_are_not_a_restart() {
 }
 
 #[test]
-fn pre_learn_restart_answer_is_ignored_until_post_learn_request() {
-    // A request started BEFORE the edge learned version 40, answered with version 2 by a
-    // restarted API after version 40 is learned, is ignored as an old in-flight answer.
-    // The NEXT request, started after version 40 was learned, triggers the restart.
-    let backend_v40: SocketAddr = "127.0.0.1:41212".parse().unwrap();
-    let backend_v2: SocketAddr = "127.0.0.1:41213".parse().unwrap();
-    let restarted = Arc::new(AtomicBool::new(false));
-    let lookup_seq = Arc::new(AtomicUsize::new(0));
-    let pre_learn_gate = Arc::new(OneShotGate::new());
+fn epoch_change_with_higher_version_resets_directory_and_reconciles_service() {
+    let backend_old: SocketAddr = "127.0.0.1:41220".parse().unwrap();
+    let backend_new: SocketAddr = "127.0.0.1:41221".parse().unwrap();
+    let backend_other: SocketAddr = "127.0.0.1:41222".parse().unwrap();
+    let epoch = Arc::new(MockDirectoryEpoch::new(DEFAULT_DIRECTORY_EPOCH_U64));
+    let epoch_bg = Arc::clone(&epoch);
 
-    let restarted_bg = Arc::clone(&restarted);
+    let api_server = MockApiServer::start(Arc::new(move |req| {
+        match (req.method.as_str(), req.path.as_str()) {
+            ("GET", "/v1/ingress/lookup") => {
+                let host = req.query_param("host").unwrap_or_default();
+                let is_e2 = epoch_bg.get() == SECOND_DIRECTORY_EPOCH_U64;
+                let ep_hex = epoch_bg.hex();
+                match host.as_str() {
+                    "higher-epoch.apps.rvisor.local" => {
+                        let (ver, rep) = if is_e2 {
+                            (50, Some(("1:20", backend_new)))
+                        } else {
+                            (10, Some(("1:10", backend_old)))
+                        };
+                        MockHttpResponse::json(
+                            200,
+                            "OK",
+                            replica_pool_lookup_json_with_epoch_and_job(
+                                "higher-epoch.apps.rvisor.local",
+                                "svc-higher-epoch",
+                                &ep_hex,
+                                ver,
+                                rep,
+                            ),
+                        )
+                    }
+                    "other-higher.apps.rvisor.local" => {
+                        let (ver, rep) = if is_e2 {
+                            // Lower than E1's v10, proving `applied_version_by_service` was cleared.
+                            (5, Some(("1:25", backend_other)))
+                        } else {
+                            (10, None)
+                        };
+                        MockHttpResponse::json(
+                            200,
+                            "OK",
+                            replica_pool_lookup_json_with_epoch_and_job(
+                                "other-higher.apps.rvisor.local",
+                                "svc-other-higher",
+                                &ep_hex,
+                                ver,
+                                rep,
+                            ),
+                        )
+                    }
+                    _ => MockHttpResponse::json(404, "Not Found", r#"{"error":"not_found"}"#),
+                }
+            }
+            _ => MockHttpResponse::json(404, "Not Found", r#"{"error":"not_found"}"#),
+        }
+    }));
+
+    let api_cfg = ApiClientConfig::new(api_server.addr()).with_bearer_token("epoch-tok");
+    let dir = ApiIngressDirectory::new(
+        ApiIngressDirectoryConfig::new(api_cfg)
+            .with_ttls(Duration::from_secs(30), Duration::from_secs(1)),
+    );
+
+    // Seed both hosts in E1 at version 10.
+    let res_before = dir
+        .resolve_hostname("higher-epoch.apps.rvisor.local")
+        .expect("seed E1 v10");
+    let other_before = dir
+        .resolve_hostname("other-higher.apps.rvisor.local")
+        .expect("seed other host at E1 v10");
+    assert_eq!(dir.directory_version(), 10);
+    assert_eq!(dir.directory_restarts_observed(), 0);
+    assert_eq!(
+        res_before.pool.eligible_replicas(),
+        vec![(JobId::new(1, 10), backend_old)]
+    );
+
+    // Switch to E2 with a HIGHER version (50 > 10): must still reset and reconcile.
+    epoch.set(SECOND_DIRECTORY_EPOCH_U64);
+    let res_after = dir
+        .refresh_hostname("higher-epoch.apps.rvisor.local")
+        .expect("E2 v50 lookup");
+    assert!(
+        Arc::ptr_eq(&res_before.pool, &res_after.pool),
+        "live ServicePool must survive epoch change"
+    );
+    assert_eq!(
+        res_after.pool.eligible_replicas(),
+        vec![(JobId::new(1, 20), backend_new)],
+        "cached service must reconcile to E2's replica set"
+    );
+    assert_eq!(
+        dir.cached_lookup("higher-epoch.apps.rvisor.local")
+            .expect("E2 v50 entry cached")
+            .directory_version,
+        50
+    );
+    assert!(
+        dir.cached_lookup("other-higher.apps.rvisor.local")
+            .is_none(),
+        "stale E1 cache entry for other host must be cleared on higher-version epoch change"
+    );
+    assert_eq!(dir.directory_version(), 50);
+    assert_eq!(dir.directory_restarts_observed(), 1);
+
+    // Confirm `applied_version_by_service` was cleared: E2 v5 (< E1's v10) applies to other host.
+    let other_after = dir
+        .resolve_hostname("other-higher.apps.rvisor.local")
+        .expect("resolve other host in E2 at v5");
+    assert!(Arc::ptr_eq(&other_before.pool, &other_after.pool));
+    assert_eq!(
+        other_after.pool.eligible_replicas(),
+        vec![(JobId::new(1, 25), backend_other)]
+    );
+    assert_eq!(dir.directory_restarts_observed(), 1);
+}
+
+#[test]
+fn missing_and_malformed_directory_epoch_rejected_at_every_site() {
+    const BAD_EPOCHS: [(&str, Option<&str>); 5] = [
+        ("missing", None),
+        ("15_digits", Some("0123456789abcde")),
+        ("17_digits", Some("0123456789abcdef0")),
+        ("uppercase", Some("0123456789ABCDEF")),
+        ("non_hex", Some("0123456789abcdeg")),
+    ];
+
+    let epoch_field = |ep: Option<&str>| -> String {
+        match ep {
+            Some(s) => format!(r#""directory_epoch":"{s}","#),
+            None => String::new(),
+        }
+    };
+
+    // 1. Lookup 200 answers without / with malformed directory_epoch.
+    for (label, bad_ep) in BAD_EPOCHS {
+        let ep_part = epoch_field(bad_ep);
+        let body = format!(
+            r#"{{
+                "routable": true,
+                "hostname": "bad-lookup.apps.rvisor.local",
+                {ep_part}
+                "directory_version": 20,
+                "tenant_id": 100,
+                "domain_kind": "platform_wildcard",
+                "exposure_mode": "shared_proxy",
+                "cert_id": 1,
+                "cert_tenant_id": 100,
+                "ownership_state": "platform_wildcard",
+                "target": {{
+                    "kind": "replica_pool",
+                    "service_id": "svc-bad-lookup",
+                    "tenant_id": 100,
+                    "network_id": 7,
+                    "balancing_policy": "least_in_flight",
+                    "scale_from_zero": false,
+                    "drain_timeout_ms": 5000,
+                    "replicas": [{{ "job_id": "1:10", "endpoint": "127.0.0.1:41230", "state": "healthy" }}]
+                }}
+            }}"#
+        );
+        let api_server = MockApiServer::start(Arc::new(move |_req| {
+            MockHttpResponse::json(200, "OK", body.clone())
+        }));
+        let dir = ApiIngressDirectory::new(ApiIngressDirectoryConfig::new(ApiClientConfig::new(
+            api_server.addr(),
+        )));
+
+        let raw_err = dir
+            .lookup_raw("bad-lookup.apps.rvisor.local")
+            .expect_err(&format!("lookup 200 ({label}) must fail"));
+        assert!(
+            matches!(raw_err, ApiClientError::InvalidResponse(_)),
+            "lookup 200 ({label}): expected InvalidResponse, got {raw_err:?}"
+        );
+        assert_eq!(
+            dir.resolve_hostname("bad-lookup.apps.rvisor.local").err(),
+            Some(IngressResolveError::Unavailable),
+            "lookup 200 ({label}) must map to Unavailable"
+        );
+        assert!(
+            dir.cached_lookup("bad-lookup.apps.rvisor.local").is_none(),
+            "lookup 200 ({label}) must not cache a routable entry"
+        );
+        assert!(
+            dir.resolve_hostname_cached("bad-lookup.apps.rvisor.local")
+                .is_none(),
+            "lookup 200 ({label}) must not populate hostname cache"
+        );
+        assert_eq!(dir.directory_version(), 0);
+    }
+
+    // 2. Lookup error envelopes carrying directory_version without / with malformed directory_epoch.
+    for (label, bad_ep) in BAD_EPOCHS {
+        let ep_part = epoch_field(bad_ep);
+        let body = format!(r#"{{"error":"not_found",{ep_part}"directory_version":20}}"#);
+        let api_server = MockApiServer::start(Arc::new(move |_req| {
+            MockHttpResponse::json(404, "Not Found", body.clone())
+        }));
+        let dir = ApiIngressDirectory::new(ApiIngressDirectoryConfig::new(ApiClientConfig::new(
+            api_server.addr(),
+        )));
+
+        let raw_err = dir
+            .lookup_raw("bad-err.apps.rvisor.local")
+            .expect_err(&format!("lookup 404 ({label}) must fail"));
+        assert!(
+            matches!(raw_err, ApiClientError::InvalidResponse(_)),
+            "lookup 404 ({label}): expected InvalidResponse, got {raw_err:?}"
+        );
+        assert_eq!(
+            dir.resolve_hostname("bad-err.apps.rvisor.local").err(),
+            Some(IngressResolveError::Unavailable),
+            "lookup 404 ({label}) must fail closed as Unavailable, not NotFound"
+        );
+        assert!(
+            dir.resolve_hostname_cached("bad-err.apps.rvisor.local")
+                .is_none(),
+            "lookup 404 ({label}) must not populate negative cache"
+        );
+        assert_eq!(dir.directory_version(), 0);
+    }
+
+    // 3. Wake 202 answers without / with malformed directory_epoch: wakeup_service returns
+    //    InvalidResponse and a held request fails immediately with WakeupFailed (matching
+    //    malformed directory_version).
+    for (label, bad_ep) in BAD_EPOCHS {
+        let ep_part = epoch_field(bad_ep);
+        let wake_body = format!(r#"{{{ep_part}"directory_version":20}}"#);
+        let api_server = MockApiServer::start(Arc::new(move |req| {
+            match (req.method.as_str(), req.path.as_str()) {
+                ("GET", "/v1/ingress/lookup") => MockHttpResponse::json(
+                    200,
+                    "OK",
+                    replica_pool_lookup_json(
+                        "bad-wake.apps.rvisor.local",
+                        "svc-bad-wake",
+                        10,
+                        None,
+                    ),
+                ),
+                ("POST", "/v1/internal/ingress/wakeup") => {
+                    MockHttpResponse::json(202, "Accepted", wake_body.clone())
+                }
+                _ => MockHttpResponse::json(404, "Not Found", r#"{"error":"not_found"}"#),
+            }
+        }));
+        let api_cfg = ApiClientConfig::new(api_server.addr()).with_bearer_token("bad-wake-tok");
+        let dir = Arc::new(ApiIngressDirectory::new(ApiIngressDirectoryConfig::new(
+            api_cfg.clone(),
+        )));
+        let wakeup = Arc::new(ApiReplicaWakeup::new(api_cfg, Arc::clone(&dir)));
+        let coord = Arc::new(ScaleFromZeroCoordinator::new(
+            ScaleFromZeroConfig {
+                cold_start_timeout: Duration::from_secs(4),
+                ..ScaleFromZeroConfig::default()
+            },
+            wakeup.clone(),
+        ));
+        wakeup.attach_coordinator(Arc::clone(&coord));
+
+        let initial = dir
+            .resolve_hostname("bad-wake.apps.rvisor.local")
+            .expect("seed cold service at v10");
+        let err = wakeup
+            .wakeup_service(
+                "svc-bad-wake",
+                WakeDemand {
+                    queued: 1,
+                    wait: Duration::from_secs(2),
+                },
+            )
+            .expect_err(&format!("wake 202 ({label}) must fail"));
+        assert!(
+            matches!(err, ApiClientError::InvalidResponse(_)),
+            "wake 202 ({label}): expected InvalidResponse, got {err:?}"
+        );
+        assert_eq!(dir.directory_version(), 10);
+
+        let hold_err = match coord.acquire_or_hold(
+            &initial.pool,
+            64,
+            &RequestContext::from_client_addr("127.0.0.1:40000".parse().unwrap()),
+        ) {
+            Err(e) => e,
+            Ok(_) => panic!("held request on bad wake 202 ({label}) must fail"),
+        };
+        assert!(
+            matches!(hold_err, ScaleFromZeroError::WakeupFailed(_)),
+            "held request on bad wake 202 ({label}): expected WakeupFailed, got {hold_err:?}"
+        );
+        assert_eq!(dir.directory_version(), 10);
+        wakeup.watcher().stop();
+    }
+
+    // 4. Version poll 200 answers without / with malformed directory_epoch: rejected by the
+    //    watcher (same path as malformed directory_version), directory_version does not advance,
+    //    the held request keeps waiting through backoff, and releases once a valid refresh runs.
+    let handles: Vec<_> = BAD_EPOCHS
+        .into_iter()
+        .enumerate()
+        .map(|(idx, (label, bad_ep))| {
+            let ep_part = epoch_field(bad_ep);
+            thread::spawn(move || {
+                let backend_addr: SocketAddr =
+                    format!("127.0.0.1:{}", 41240 + idx).parse().unwrap();
+                let bad_version_body = format!(r#"{{{ep_part}"directory_version":11}}"#);
+                let bad_poll_served = Arc::new(AtomicBool::new(false));
+                let poll0_gate = Arc::new(OneShotGate::new());
+                let post_backoff_lookup_gate = Arc::new(OneShotGate::new());
+                let version_when_lookup_arrived = Arc::new(AtomicU64::new(u64::MAX));
+                let restarts_when_lookup_arrived = Arc::new(AtomicU64::new(u64::MAX));
+
+                let dir_slot: Arc<Mutex<Option<Arc<ApiIngressDirectory>>>> =
+                    Arc::new(Mutex::new(None));
+
+                let bad_served_bg = Arc::clone(&bad_poll_served);
+                let poll0_gate_bg = Arc::clone(&poll0_gate);
+                let post_lookup_gate_bg = Arc::clone(&post_backoff_lookup_gate);
+                let ver_obs_bg = Arc::clone(&version_when_lookup_arrived);
+                let restarts_obs_bg = Arc::clone(&restarts_when_lookup_arrived);
+                let dir_slot_bg = Arc::clone(&dir_slot);
+
+                let api_server = MockApiServer::start(Arc::new(move |req| {
+                    match (req.method.as_str(), req.path.as_str()) {
+                        ("GET", "/v1/ingress/lookup") => {
+                            if bad_served_bg.load(Ordering::Acquire) {
+                                if let Some(d) = dir_slot_bg.lock().unwrap().as_ref() {
+                                    ver_obs_bg.store(d.directory_version(), Ordering::Release);
+                                    restarts_obs_bg
+                                        .store(d.directory_restarts_observed(), Ordering::Release);
+                                }
+                                post_lookup_gate_bg.signal_arrived();
+                                MockHttpResponse::json(
+                                    200,
+                                    "OK",
+                                    replica_pool_lookup_json(
+                                        "bad-ver.apps.rvisor.local",
+                                        "svc-bad-ver",
+                                        11,
+                                        Some(backend_addr),
+                                    ),
+                                )
+                            } else {
+                                MockHttpResponse::json(
+                                    200,
+                                    "OK",
+                                    replica_pool_lookup_json(
+                                        "bad-ver.apps.rvisor.local",
+                                        "svc-bad-ver",
+                                        10,
+                                        None,
+                                    ),
+                                )
+                            }
+                        }
+                        ("POST", "/v1/internal/ingress/wakeup") => {
+                            MockHttpResponse::wakeup_accepted(DEFAULT_DIRECTORY_EPOCH, 10)
+                        }
+                        ("GET", "/v1/internal/ingress/version") => {
+                            if !bad_served_bg.swap(true, Ordering::AcqRel) {
+                                poll0_gate_bg.arrive_and_wait();
+                                MockHttpResponse::json(200, "OK", bad_version_body.clone())
+                            } else {
+                                MockHttpResponse::version_ok(DEFAULT_DIRECTORY_EPOCH, 11)
+                            }
+                        }
+                        _ => MockHttpResponse::json(404, "Not Found", r#"{"error":"not_found"}"#),
+                    }
+                }));
+                let _g1 = ShutdownGateOnDrop(Arc::clone(&poll0_gate));
+                let _g2 = ShutdownGateOnDrop(Arc::clone(&post_backoff_lookup_gate));
+
+                let api_cfg =
+                    ApiClientConfig::new(api_server.addr()).with_bearer_token("bad-ver-tok");
+                let dir = Arc::new(ApiIngressDirectory::new(
+                    ApiIngressDirectoryConfig::new(api_cfg.clone())
+                        .with_ttls(Duration::from_secs(30), Duration::from_secs(1)),
+                ));
+                *dir_slot.lock().unwrap() = Some(Arc::clone(&dir));
+                let wakeup = Arc::new(ApiReplicaWakeup::new(api_cfg, Arc::clone(&dir)));
+                let coord = Arc::new(ScaleFromZeroCoordinator::new(
+                    ScaleFromZeroConfig {
+                        cold_start_timeout: Duration::from_secs(8),
+                        ..ScaleFromZeroConfig::default()
+                    },
+                    wakeup.clone(),
+                ));
+                wakeup.attach_coordinator(Arc::clone(&coord));
+
+                let initial = dir
+                    .resolve_hostname("bad-ver.apps.rvisor.local")
+                    .expect("seed cold service at v10");
+                let pool = Arc::clone(&initial.pool);
+                let coord_h = Arc::clone(&coord);
+                let hold_thread = thread::spawn(move || {
+                    coord_h.acquire_or_hold(
+                        &pool,
+                        64,
+                        &RequestContext::from_client_addr("127.0.0.1:40000".parse().unwrap()),
+                    )
+                });
+
+                poll0_gate.wait_arrived(
+                    Duration::from_secs(5),
+                    &format!("version poll #0 ({label}) parked"),
+                );
+                poll0_gate.release();
+
+                post_backoff_lookup_gate.wait_arrived(
+                    Duration::from_secs(5),
+                    &format!("post-backoff refresh lookup ({label})"),
+                );
+                assert_eq!(
+                    version_when_lookup_arrived.load(Ordering::Acquire),
+                    10,
+                    "version poll ({label}) must be rejected and NOT advance directory_version before refresh"
+                );
+                assert_eq!(
+                    restarts_when_lookup_arrived.load(Ordering::Acquire),
+                    0,
+                    "version poll ({label}) must not trigger a restart"
+                );
+
+                let lease = hold_thread
+                    .join()
+                    .expect("join hold thread")
+                    .unwrap_or_else(|err| {
+                        panic!("hold ({label}) must keep waiting and release on valid refresh: {err:?}")
+                    });
+                assert_eq!(lease.addr(), backend_addr);
+                drop(lease);
+                wakeup.watcher().stop();
+            })
+        })
+        .collect();
+
+    for h in handles {
+        h.join().expect("join bad version poll case");
+    }
+}
+
+#[test]
+fn alternating_epochs_bound_watcher_poll_rate() {
+    // Sub-case A: every single HTTP answer (version poll AND lookup) alternates E1 <-> E2.
+    // Sub-case B: every version poll alternates E1 <-> E2 and the follow-up lookup answers in the
+    // same epoch, so `watcher_loop` loops directly through `WatcherStep::Poll` on every flip and
+    // exercises the 50 ms floor on epoch-change polls that bring no ready replica.
+    let run_case = |flip_on_lookup: bool| {
+        let version_calls = Arc::new(AtomicUsize::new(0));
+        let lookup_calls = Arc::new(AtomicUsize::new(0));
+        let alternate = Arc::new(AtomicBool::new(false));
+        let current_epoch = Arc::new(MockDirectoryEpoch::new(DEFAULT_DIRECTORY_EPOCH_U64));
+        let first_poll = Arc::new(OneShotGate::new());
+
+        let version_calls_bg = Arc::clone(&version_calls);
+        let lookup_calls_bg = Arc::clone(&lookup_calls);
+        let alternate_bg = Arc::clone(&alternate);
+        let epoch_bg = Arc::clone(&current_epoch);
+        let first_poll_bg = Arc::clone(&first_poll);
+
+        let flip = |ep: &MockDirectoryEpoch| -> String {
+            let next = if ep.get() == DEFAULT_DIRECTORY_EPOCH_U64 {
+                SECOND_DIRECTORY_EPOCH_U64
+            } else {
+                DEFAULT_DIRECTORY_EPOCH_U64
+            };
+            ep.set(next);
+            ep.hex()
+        };
+
+        let api_server = MockApiServer::start(Arc::new(move |req| {
+            match (req.method.as_str(), req.path.as_str()) {
+                ("GET", "/v1/ingress/lookup") => {
+                    lookup_calls_bg.fetch_add(1, Ordering::AcqRel);
+                    let ep = if flip_on_lookup && alternate_bg.load(Ordering::Acquire) {
+                        flip(&epoch_bg)
+                    } else {
+                        epoch_bg.hex()
+                    };
+                    MockHttpResponse::json(
+                        200,
+                        "OK",
+                        replica_pool_lookup_json_with_epoch_and_job(
+                            "alt-epoch.apps.rvisor.local",
+                            "svc-alt-epoch",
+                            &ep,
+                            10,
+                            None,
+                        ),
+                    )
+                }
+                ("GET", "/v1/internal/ingress/version") => {
+                    if version_calls_bg.fetch_add(1, Ordering::AcqRel) == 0 {
+                        first_poll_bg.signal_arrived();
+                    }
+                    let ep = if alternate_bg.load(Ordering::Acquire) {
+                        flip(&epoch_bg)
+                    } else {
+                        epoch_bg.hex()
+                    };
+                    MockHttpResponse::version_ok(&ep, 10)
+                }
+                _ => MockHttpResponse::json(404, "Not Found", r#"{"error":"not_found"}"#),
+            }
+        }));
+        let _g = ShutdownGateOnDrop(Arc::clone(&first_poll));
+
+        let api_cfg = ApiClientConfig::new(api_server.addr()).with_bearer_token("alt-tok");
+        let dir = Arc::new(ApiIngressDirectory::new(
+            ApiIngressDirectoryConfig::new(api_cfg.clone())
+                .with_ttls(Duration::from_secs(30), Duration::from_secs(1)),
+        ));
+        let watcher = DirectoryVersionWatcher::new(api_cfg, Arc::clone(&dir));
+
+        let _ = dir
+            .resolve_hostname("alt-epoch.apps.rvisor.local")
+            .expect("seed cold service");
+        watcher.watch("svc-alt-epoch", Instant::now() + Duration::from_secs(20));
+        watcher.refresh_service("svc-alt-epoch");
+        first_poll.wait_arrived(Duration::from_secs(5), "alternating epoch watcher started");
+
+        alternate.store(true, Ordering::Release);
+        let polls_start = version_calls.load(Ordering::Acquire);
+        let lookups_start = lookup_calls.load(Ordering::Acquire);
+        let restarts_start = dir.directory_restarts_observed();
+        let window_start = Instant::now();
+        thread::sleep(Duration::from_secs(1));
+        let elapsed = window_start.elapsed();
+        let polls_in_window = version_calls.load(Ordering::Acquire) - polls_start;
+        let lookups_in_window = lookup_calls.load(Ordering::Acquire) - lookups_start;
+        let restarts_in_window = dir.directory_restarts_observed() - restarts_start;
+        watcher.stop();
+
+        assert!(
+            restarts_in_window >= 2,
+            "flip_on_lookup={flip_on_lookup}: expected alternating epochs to increment restart counter over {elapsed:?}, got {restarts_in_window}"
+        );
+        // 50 ms floor per epoch-change cycle without progress -> at most ~20 cycles/s.
+        let max_polls = (elapsed.as_millis() as usize / 50) + 10;
+        let max_lookups = ((elapsed.as_millis() as usize / 50) * 2) + 12;
+        if !flip_on_lookup {
+            assert!(
+                polls_in_window >= 2,
+                "expected multiple epoch-flip version polls in {elapsed:?}, got {polls_in_window}"
+            );
+        }
+        assert!(
+            polls_in_window <= max_polls,
+            "flip_on_lookup={flip_on_lookup}: alternating epochs spun version polls: {polls_in_window} polls in {elapsed:?} (limit {max_polls})"
+        );
+        assert!(
+            lookups_in_window <= max_lookups,
+            "flip_on_lookup={flip_on_lookup}: alternating epochs spun lookups: {lookups_in_window} lookups in {elapsed:?} (limit {max_lookups})"
+        );
+    };
+
+    let t_both = thread::spawn(move || run_case(true));
+    let t_poll = thread::spawn(move || run_case(false));
+    t_both.join().expect("join alternating-all case");
+    t_poll.join().expect("join alternating-poll case");
+}
+
+#[test]
+fn late_old_epoch_answer_flips_and_recovers_to_new_epoch() {
+    let backend_e1_v10: SocketAddr = "127.0.0.1:41250".parse().unwrap();
+    let backend_e1_v11: SocketAddr = "127.0.0.1:41251".parse().unwrap();
+    let backend_e2_v2: SocketAddr = "127.0.0.1:41252".parse().unwrap();
+    let backend_e2_v3: SocketAddr = "127.0.0.1:41253".parse().unwrap();
+    let lookup_seq = Arc::new(AtomicUsize::new(0));
+    let late_e1_gate = Arc::new(OneShotGate::new());
+
     let seq_bg = Arc::clone(&lookup_seq);
-    let pre_learn_gate_bg = Arc::clone(&pre_learn_gate);
+    let gate_bg = Arc::clone(&late_e1_gate);
 
     let api_server = MockApiServer::start(Arc::new(move |req| {
         match (req.method.as_str(), req.path.as_str()) {
             ("GET", "/v1/ingress/lookup") => {
                 let n = seq_bg.fetch_add(1, Ordering::AcqRel);
-                if n == 0 {
-                    // Started before the edge learns v40; wait until API has restarted.
-                    pre_learn_gate_bg.arrive_and_wait();
-                }
-                let (ver, rep) = if restarted_bg.load(Ordering::Acquire) {
-                    (2, Some(("1:20", backend_v2)))
-                } else {
-                    (40, Some(("1:10", backend_v40)))
-                };
-                MockHttpResponse::json(
-                    200,
-                    "OK",
-                    replica_pool_lookup_json_with_job(
-                        "pre-learn.apps.rvisor.local",
-                        "svc-pre-learn",
-                        ver,
-                        rep,
+                match n {
+                    0 => MockHttpResponse::json(
+                        200,
+                        "OK",
+                        replica_pool_lookup_json_with_epoch_and_job(
+                            "late-flip.apps.rvisor.local",
+                            "svc-late-flip",
+                            DEFAULT_DIRECTORY_EPOCH,
+                            10,
+                            Some(("1:10", backend_e1_v10)),
+                        ),
                     ),
-                )
+                    1 => {
+                        // In-flight E1 v11 answer parked until E2 v2 is adopted.
+                        gate_bg.arrive_and_wait();
+                        MockHttpResponse::json(
+                            200,
+                            "OK",
+                            replica_pool_lookup_json_with_epoch_and_job(
+                                "late-flip.apps.rvisor.local",
+                                "svc-late-flip",
+                                DEFAULT_DIRECTORY_EPOCH,
+                                11,
+                                Some(("1:11", backend_e1_v11)),
+                            ),
+                        )
+                    }
+                    2 => MockHttpResponse::json(
+                        200,
+                        "OK",
+                        replica_pool_lookup_json_with_epoch_and_job(
+                            "late-flip.apps.rvisor.local",
+                            "svc-late-flip",
+                            SECOND_DIRECTORY_EPOCH,
+                            2,
+                            Some(("1:20", backend_e2_v2)),
+                        ),
+                    ),
+                    _ => MockHttpResponse::json(
+                        200,
+                        "OK",
+                        replica_pool_lookup_json_with_epoch_and_job(
+                            "late-flip.apps.rvisor.local",
+                            "svc-late-flip",
+                            SECOND_DIRECTORY_EPOCH,
+                            3,
+                            Some(("1:30", backend_e2_v3)),
+                        ),
+                    ),
+                }
             }
             _ => MockHttpResponse::json(404, "Not Found", r#"{"error":"not_found"}"#),
         }
     }));
-    let _g = ShutdownGateOnDrop(Arc::clone(&pre_learn_gate));
+    let _g = ShutdownGateOnDrop(Arc::clone(&late_e1_gate));
 
-    let api_cfg = ApiClientConfig::new(api_server.addr()).with_bearer_token("restart-tok");
+    let api_cfg = ApiClientConfig::new(api_server.addr()).with_bearer_token("flip-tok");
     let dir = Arc::new(ApiIngressDirectory::new(
         ApiIngressDirectoryConfig::new(api_cfg)
             .with_ttls(Duration::from_secs(30), Duration::from_secs(1)),
     ));
 
-    // Request 0 starts BEFORE the edge has learned v40 and parks at the mock.
-    let dir_early = Arc::clone(&dir);
-    let t_early = thread::spawn(move || dir_early.refresh_hostname("pre-learn.apps.rvisor.local"));
-    pre_learn_gate.wait_arrived(
-        Duration::from_secs(5),
-        "pre-learn request parked before v40 is learned",
-    );
-
-    // Request 1 learns v40.
-    let res_v40 = dir
-        .refresh_hostname("pre-learn.apps.rvisor.local")
-        .expect("v40 lookup");
-    assert_eq!(dir.directory_version(), 40);
+    // Step 1: Seed E1 v10.
+    let res0 = dir
+        .resolve_hostname("late-flip.apps.rvisor.local")
+        .expect("seed E1 v10");
+    assert_eq!(dir.directory_version(), 10);
     assert_eq!(dir.directory_restarts_observed(), 0);
-    assert_eq!(
-        res_v40.pool.eligible_replicas(),
-        vec![(JobId::new(1, 10), backend_v40)]
-    );
+    let pool = Arc::clone(&res0.pool);
 
-    // API restarts and answers the pre-learn request with v2: ignored as old, no restart yet.
-    restarted.store(true, Ordering::Release);
-    pre_learn_gate.release();
-    let res_early = t_early
-        .join()
-        .expect("join pre-learn request")
-        .expect("pre-learn request still resolves");
-    assert_eq!(
-        dir.directory_restarts_observed(),
-        0,
-        "a request started before v40 was learned must not trigger a restart on its own"
-    );
-    assert_eq!(dir.directory_version(), 40);
-    assert_eq!(
-        res_early.pool.eligible_replicas(),
-        vec![(JobId::new(1, 10), backend_v40)]
-    );
-    assert_eq!(
-        dir.cached_lookup("pre-learn.apps.rvisor.local")
-            .expect("v40 cache entry preserved")
-            .directory_version,
-        40
-    );
+    // Step 2: Start an E1 v11 lookup and park its answer.
+    let dir_bg = Arc::clone(&dir);
+    let t_old = thread::spawn(move || dir_bg.refresh_hostname("late-flip.apps.rvisor.local"));
+    late_e1_gate.wait_arrived(Duration::from_secs(5), "in-flight E1 v11 answer parked");
 
-    // Next request starts AFTER v40 was learned and receives v2: this IS a restart.
-    let res_next = dir
-        .refresh_hostname("pre-learn.apps.rvisor.local")
-        .expect("post-learn v2 lookup");
-    assert!(Arc::ptr_eq(&res_v40.pool, &res_next.pool));
+    // Step 3: Adopt E2 v2 (counter 1).
+    let res_e2 = dir
+        .refresh_hostname("late-flip.apps.rvisor.local")
+        .expect("adopt E2 v2");
+    assert!(Arc::ptr_eq(&pool, &res_e2.pool));
     assert_eq!(dir.directory_restarts_observed(), 1);
     assert_eq!(dir.directory_version(), 2);
     assert_eq!(
-        res_next.pool.eligible_replicas(),
-        vec![(JobId::new(1, 20), backend_v2)]
+        pool.eligible_replicas(),
+        vec![(JobId::new(1, 20), backend_e2_v2)]
     );
+
+    // Step 4: Release the parked E1 v11 answer: documented flip back to E1 (counter 2).
+    late_e1_gate.release();
+    let res_old = t_old
+        .join()
+        .expect("join late E1 lookup")
+        .expect("late E1 lookup resolves");
+    assert!(Arc::ptr_eq(&pool, &res_old.pool));
+    assert_eq!(dir.directory_restarts_observed(), 2);
+    assert_eq!(dir.directory_version(), 11);
     assert_eq!(
-        dir.cached_lookup("pre-learn.apps.rvisor.local")
-            .expect("v2 cache entry stored after restart")
-            .directory_version,
-        2
+        pool.eligible_replicas(),
+        vec![(JobId::new(1, 11), backend_e1_v11)]
+    );
+
+    // Step 5: Next E2 answer flips forward again (counter 3) and pool ends on E2's replica set.
+    let res_e2_next = dir
+        .refresh_hostname("late-flip.apps.rvisor.local")
+        .expect("recover to E2 v3");
+    assert!(Arc::ptr_eq(&pool, &res_e2_next.pool));
+    assert_eq!(dir.directory_restarts_observed(), 3);
+    assert_eq!(dir.directory_version(), 3);
+    assert_eq!(
+        pool.eligible_replicas(),
+        vec![(JobId::new(1, 30), backend_e2_v3)]
     );
 }
