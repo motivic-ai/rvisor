@@ -1,0 +1,270 @@
+//! `GET /v1/internal/locations/<job_id>`, against an API over an embedded shard log.
+
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::time::Duration;
+
+use rvisor_infra_api::{
+    ApiBackend, ApiConfig, ApiServer, TenantQuotaMode, TenantRecord, TenantRegistry,
+};
+use rvisor_infra_log::rpc::WorkerSummary;
+use rvisor_infra_log::{ShardLog, SharedShardLog};
+use rvisor_protocol::{
+    AffinityHint, Attempt, BlobClass, BlobTag, CreateFlags, CreateMode, ExitReason, ExitRecord,
+    HashAlgorithm, HostArch, JobCreateRequest, JobId, JobKind, JobRuntime, JobTier, LeaderTerm,
+    LeaseTerm, MESH_ID_BIT, PlacementEpoch, PlacementRecord, PreemptionOutcome, RECORD_VERSION,
+    ShardId, WorkerId, format_worker_id, pack_shard_id,
+};
+
+const ADMIN: &str = "admin-locations";
+const REGION: u8 = 3;
+const TERM: LeaderTerm = LeaderTerm(1);
+
+struct Fixture {
+    log: SharedShardLog,
+    api: ApiServer,
+    tenant_key: String,
+    next_request: u8,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let shard: ShardId = pack_shard_id(REGION, 0).unwrap();
+        let log = SharedShardLog::new(ShardLog::in_memory(shard, TERM));
+        let tenants = TenantRegistry::new();
+        tenants
+            .create_tenant(TenantRecord::new(100, "tenant", TenantQuotaMode::HomeShard))
+            .unwrap();
+        let tenant_key = tenants.issue_api_key(100, "key").unwrap().plaintext_key;
+        let api = ApiServer::start(
+            ApiConfig::new(
+                "127.0.0.1:0".parse().unwrap(),
+                ApiBackend::EmbeddedLog(log.clone()),
+            )
+            .with_api_key(Some(ADMIN.into()))
+            .with_tenants(tenants),
+        )
+        .unwrap();
+        Self {
+            log,
+            api,
+            tenant_key,
+            next_request: 1,
+        }
+    }
+
+    fn job(&mut self, environment_id: u32, mesh_ids: [u64; 4]) -> JobId {
+        let request = self.next_request;
+        self.next_request += 1;
+        let create = JobCreateRequest {
+            record_version: RECORD_VERSION,
+            blob_tag: BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
+            kind: JobKind::Sandbox,
+            runtime: JobRuntime::Rvisor,
+            shape_class: 0,
+            tenant_id: 100,
+            request_id: [request; 16],
+            manifest_digest: [0; 32],
+            spec_digest: [request; 32],
+            cpu_millis: 1000,
+            memory_mib: 512,
+            deadline_unix_ms: u64::MAX,
+            flags: CreateFlags::new(
+                CreateMode::Create,
+                JobTier::OnDemand,
+                PreemptionOutcome::Move,
+                false,
+            ),
+            policy_id: 0,
+            affinity_hint: AffinityHint::default(),
+            job_id: JobId::ZERO,
+            batch_start_deadline_unix_ms: 0,
+            expected_incarnation: 0,
+            environment_id,
+            mesh_ids,
+            attribution_id: [0; 16],
+        };
+        self.log
+            .append_create(Some(TERM), create, 1_700_000_000_000)
+            .unwrap()
+            .job_id
+    }
+
+    fn worker(&self, worker_id: WorkerId, tunnel_addr: &str) {
+        self.log.register_worker(WorkerSummary {
+            worker_id,
+            identity: format!("worker-{worker_id}"),
+            listen_addr: "127.0.0.1:1".into(),
+            tunnel_addr: tunnel_addr.into(),
+            arch: HostArch::X86_64,
+            lease_term: LeaseTerm(1),
+            total_cpu_millis: 16_000,
+            free_cpu_millis: 16_000,
+            total_memory_mib: 32_768,
+            free_memory_mib: 32_768,
+            reclaimable: false,
+            draining: false,
+            active_jobs: 0,
+        });
+    }
+
+    fn place(&self, job: JobId, worker_id: WorkerId, epoch: u64, network_id: u64) {
+        self.log
+            .append_placement(
+                TERM,
+                PlacementRecord::assigned(
+                    job,
+                    worker_id,
+                    Attempt(1),
+                    PlacementEpoch(epoch),
+                    network_id,
+                    0,
+                    1_000,
+                ),
+            )
+            .unwrap();
+    }
+
+    fn request(&self, method: &str, path: &str, key: Option<&str>) -> (u16, String) {
+        http(self.api.local_addr(), method, path, key)
+    }
+
+    fn location(&self, job: JobId) -> (u16, String) {
+        self.request("GET", &format!("/v1/internal/locations/{job}"), Some(ADMIN))
+    }
+}
+
+fn http(addr: SocketAddr, method: &str, path: &str, key: Option<&str>) -> (u16, String) {
+    let mut stream = TcpStream::connect(addr).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let auth = key.map_or(String::new(), |k| format!("Authorization: Bearer {k}\r\n"));
+    write!(
+        stream,
+        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\n{auth}Connection: close\r\n\r\n"
+    )
+    .unwrap();
+    let mut raw = String::new();
+    stream.read_to_string(&mut raw).unwrap();
+    let status = raw.split(' ').nth(1).unwrap().parse().unwrap();
+    let body = raw.split_once("\r\n\r\n").map_or("", |(_, b)| b).to_owned();
+    (status, body)
+}
+
+fn home(job: JobId) -> u64 {
+    job.private_network_id().unwrap()
+}
+
+#[test]
+fn a_placed_job_answers_its_worker_tunnel_epoch_and_networks() {
+    let mut f = Fixture::new();
+    let (mesh_a, mesh_b) = (MESH_ID_BIT | 11, MESH_ID_BIT | 12);
+    let job = f.job(7, [mesh_a, mesh_b, 0, 0]);
+    f.worker(77, "10.0.0.7:7000");
+    f.place(job, 77, 42, home(job));
+
+    let (status, body) = f.location(job);
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        body,
+        format!(
+            "{{\"environment_id\":7,\"epoch\":42,\"job_id\":\"{job}\",\"mesh_ids\":[{mesh_a},{mesh_b}],\"network_id\":{},\"region_id\":{REGION},\"tenant_id\":100,\"tunnel_addr\":\"10.0.0.7:7000\",\"worker_id\":\"{}\"}}\n",
+            home(job),
+            format_worker_id(77),
+        )
+    );
+    assert_ne!(home(job), 100, "the home network is not the tenant's id");
+}
+
+#[test]
+fn a_worker_without_a_tunnel_address_is_answered_without_one() {
+    let mut f = Fixture::new();
+    let job = f.job(0, [0; 4]);
+    f.worker(78, "");
+    f.place(job, 78, 1, home(job));
+
+    let (status, body) = f.location(job);
+    assert_eq!(status, 200, "{body}");
+    assert!(!body.contains("tunnel_addr"), "{body}");
+    assert!(body.contains(r#""mesh_ids":[]"#), "{body}");
+}
+
+#[test]
+fn a_job_that_is_not_placed_is_not_found() {
+    let mut f = Fixture::new();
+    f.worker(77, "10.0.0.7:7000");
+
+    let pending = f.job(0, [0; 4]);
+    let exited = f.job(0, [0; 4]);
+    f.place(exited, 77, 1, home(exited));
+    f.log
+        .append_exit(
+            TERM,
+            ExitRecord {
+                record_version: RECORD_VERSION,
+                job_id: exited,
+                reason: ExitReason::Exited,
+                worker_id: 77,
+                epoch: PlacementEpoch(1),
+                attempt: Attempt(1),
+                exit_code: 0,
+                exited_at_unix_ms: 1_700_000_000_000,
+                cpu_usec_total: 0,
+                mem_byte_ms_total: 0,
+            },
+        )
+        .unwrap();
+    let unknown = JobId::new(pending.shard, 9_999);
+
+    for job in [pending, exited, unknown] {
+        let (status, body) = f.location(job);
+        assert_eq!(status, 404, "{job}: {body}");
+        assert!(body.contains(r#""error":"not_placed""#), "{job}: {body}");
+    }
+}
+
+#[test]
+fn a_placement_without_the_jobs_home_network_is_refused() {
+    let mut f = Fixture::new();
+    f.worker(77, "10.0.0.7:7000");
+    for network_id in [0, 100] {
+        let job = f.job(0, [0; 4]);
+        f.place(job, 77, 1, network_id);
+        let (status, body) = f.location(job);
+        assert_eq!(status, 409, "{network_id}: {body}");
+        assert!(
+            body.contains(r#""error":"incompatible_placement""#),
+            "{network_id}: {body}"
+        );
+    }
+}
+
+#[test]
+fn a_placement_on_a_worker_nobody_registered_is_unavailable() {
+    let mut f = Fixture::new();
+    let job = f.job(0, [0; 4]);
+    f.place(job, 79, 1, home(job));
+    let (status, body) = f.location(job);
+    assert_eq!(status, 503, "{body}");
+    assert!(body.contains(r#""error":"worker_not_found""#), "{body}");
+}
+
+#[test]
+fn only_the_admin_key_reads_a_location() {
+    let mut f = Fixture::new();
+    let job = f.job(0, [0; 4]);
+    f.worker(77, "10.0.0.7:7000");
+    f.place(job, 77, 1, home(job));
+    let path = format!("/v1/internal/locations/{job}");
+
+    assert_eq!(f.request("GET", &path, None).0, 401);
+    assert_eq!(f.request("GET", &path, Some(&f.tenant_key)).0, 403);
+    assert_eq!(f.request("GET", &path, Some(ADMIN)).0, 200);
+    assert_eq!(f.request("POST", &path, Some(ADMIN)).0, 405);
+    assert_eq!(
+        f.request("GET", "/v1/internal/locations/not-a-job", Some(ADMIN))
+            .0,
+        400
+    );
+}

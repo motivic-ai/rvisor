@@ -1,0 +1,100 @@
+//! `GET /v1/internal/locations/<job_id>`: where a placed job runs, for the switches and the
+//! edge that send traffic to it. Answered from the job's create and placement records and the
+//! worker's registration.
+
+use rvisor_protocol::format_worker_id;
+
+use crate::http::{HttpRequest, HttpResponse};
+use crate::json::{JsonObject, JsonValue};
+use crate::routes::{
+    ApiState, WorkerLookupError, backend_unavailable_response, parse_job_id, resolve_worker,
+};
+
+pub(crate) fn handle_internal_location(
+    req: &HttpRequest,
+    raw_job_id: &str,
+    state: &ApiState,
+) -> HttpResponse {
+    if req.method != "GET" && req.method != "HEAD" {
+        return HttpResponse::error(
+            true,
+            405,
+            "Method Not Allowed",
+            "method_not_allowed",
+            "use GET",
+        )
+        .with_header("Allow", "GET, HEAD");
+    }
+    let job_id = match parse_job_id(raw_job_id) {
+        Ok(id) => id,
+        Err(msg) => return HttpResponse::error(true, 400, "Bad Request", "invalid_request", &msg),
+    };
+    let status = match state.backend.query_job(job_id) {
+        Ok(status) => status,
+        Err(err) => return backend_unavailable_response(&err, true),
+    };
+    // The log holds a placement only while the job is on a worker: an exit and a resume clear it.
+    let (Some(create), Some(placement)) = (status.create_request, status.placement) else {
+        return HttpResponse::error(
+            true,
+            404,
+            "Not Found",
+            "not_placed",
+            &format!("job {job_id} is not placed on a worker"),
+        );
+    };
+    // A worker registers a sandbox under the job's own home network. A placement that names
+    // another one was written before that rule, and its traffic cannot be sent anywhere safely.
+    if job_id.private_network_id() != Some(placement.network_id) {
+        return HttpResponse::error(
+            true,
+            409,
+            "Conflict",
+            "incompatible_placement",
+            &format!(
+                "job {job_id}'s placement does not carry the job's own home network; it has to be placed again"
+            ),
+        );
+    }
+    let worker = match resolve_worker(job_id, &placement, state) {
+        Ok(worker) => worker,
+        Err(WorkerLookupError::Backend(err)) => return backend_unavailable_response(&err, true),
+        Err(WorkerLookupError::NotFound(msg)) => {
+            return HttpResponse::error(true, 503, "Service Unavailable", "worker_not_found", &msg);
+        }
+    };
+
+    let mut obj = JsonObject::new();
+    obj.insert("job_id".into(), JsonValue::from(job_id.to_string()));
+    obj.insert(
+        "worker_id".into(),
+        JsonValue::from(format_worker_id(worker.worker_id).to_string()),
+    );
+    // A worker that announced no tunnel address cannot be reached by another worker's switch.
+    if !worker.tunnel_addr.is_empty() {
+        obj.insert("tunnel_addr".into(), JsonValue::from(worker.tunnel_addr));
+    }
+    obj.insert(
+        "region_id".into(),
+        JsonValue::from(u32::from(job_id.region_id())),
+    );
+    obj.insert("epoch".into(), JsonValue::from(placement.epoch.0));
+    obj.insert("tenant_id".into(), JsonValue::from(create.tenant_id));
+    obj.insert(
+        "environment_id".into(),
+        JsonValue::from(create.environment_id),
+    );
+    obj.insert("network_id".into(), JsonValue::from(placement.network_id));
+    obj.insert(
+        "mesh_ids".into(),
+        JsonValue::Array(
+            create
+                .mesh_ids
+                .into_iter()
+                .filter(|&id| id != 0)
+                .map(JsonValue::from)
+                .collect(),
+        ),
+    );
+    HttpResponse::json(200, "OK", &JsonValue::Object(obj))
+}
