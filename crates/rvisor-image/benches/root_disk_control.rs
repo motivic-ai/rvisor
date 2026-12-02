@@ -8,7 +8,8 @@
 //! Phases, one line each: the corpus as a tar, ingest into a local store, the image as an ext4
 //! disk (`mke2fs` and `debugfs`), `e2fsck` and three files read back, the disk as an extent tree
 //! in the store, the base file on a worker with an empty cache, a private copy per job, and a
-//! capture after a few pages are written. Everything is under a new directory in `--work`,
+//! capture after a few pages are written, each with its wall and CPU time and this process's
+//! peak memory (the tools are separate processes). Everything is under a new directory in `--work`,
 //! removed at the end unless `--keep` is given. Nothing here boots a guest.
 
 #[cfg(not(target_os = "linux"))]
@@ -123,18 +124,31 @@ mod linux {
             / USER_HZ
     }
 
+    /// Peak resident memory of this process, without the tools it runs.
+    fn peak_rss_kib() -> u64 {
+        let status = fs::read_to_string("/proc/self/status").unwrap_or_default();
+        status
+            .lines()
+            .find_map(|l| l.strip_prefix("VmHWM:"))
+            .and_then(|v| v.split_whitespace().next()?.parse().ok())
+            .unwrap_or(0)
+    }
+
     /// Times one phase and prints its line; `detail` comes from the phase's result.
     fn phase<T>(
         name: &str,
         f: impl FnOnce() -> Result<T, String>,
         detail: impl FnOnce(&T) -> String,
     ) -> Result<T, String> {
+        // Writing 5 resets the peak, so each phase reports its own.
+        let _ = fs::write("/proc/self/clear_refs", "5");
         let (started, cpu) = (Instant::now(), cpu_seconds());
         let value = f().map_err(|e| format!("{name}: {e}"))?;
         println!(
-            "phase={name} seconds={:.3} cpu_seconds={:.2} {}",
+            "phase={name} seconds={:.3} cpu_seconds={:.2} peak_rss_kib={} {}",
             started.elapsed().as_secs_f64(),
             cpu_seconds() - cpu,
+            peak_rss_kib(),
             detail(&value)
         );
         Ok(value)
@@ -453,12 +467,6 @@ mod linux {
             )?;
         }
 
-        let status = fs::read_to_string("/proc/self/status").unwrap_or_default();
-        let peak = status
-            .lines()
-            .find_map(|l| l.strip_prefix("VmHWM:"))
-            .map_or("unknown", str::trim);
-        println!("peak_rss_of_this_process={peak} (the tools are separate processes)");
         Ok(())
     }
 }
