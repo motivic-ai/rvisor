@@ -9,13 +9,14 @@
 # qemu-system-aarch64 on PATH or docker (EL2_QEMU_IMAGE names an Alpine image to install it in).
 # Optional `EL2_PACKAGE` selects the workspace crate whose tests are built (default:
 # `rvisor-kernel-platform`; must match `^[a-z][a-z0-9-]*$`).
-# Optional `EL2_FILES` names a host directory whose regular files directly inside it are copied
-# into the guest at `/files` (a relative path is taken from the repository root).
+# Optional `EL2_FILES` names a host directory whose regular files directly inside it, other than
+# dotfiles, are copied into the guest at `/files` (a relative path is taken from the repository
+# root).
 # Optional `EL2_GUEST_ENV` holds space-separated `NAME=value` pairs exported by `/init` before
 # running the tests (each pair must match `^[A-Za-z_][A-Za-z0-9_]*=[A-Za-z0-9_.,:/-]*$`).
 # Optional `EL2_MEM_MIB` is the guest's memory in MiB (default 1024).
-# Optional `EL2_DENY` is a fixed string; the run fails if a line of the guest's output contains it
-# (`EL2_DENY='skipping '` makes a test that skipped a failure).
+# Optional `EL2_DENY` is a fixed string on one line; the run fails if a line of the guest's output
+# contains it (`EL2_DENY='skipping '` makes a test that skipped a failure).
 # Optional `EL2_REQUIRE` holds space-separated test names on one line; the run fails unless each
 # is a test of one of the binaries that the binary does not ignore (a binary runs every such test).
 #
@@ -56,6 +57,11 @@ if [ -n "${EL2_GUEST_ENV:-}" ]; then
         fi
         guest_env_exports+="export $pair"$'\n'
     done
+fi
+
+if [[ "${EL2_DENY:-}" == *$'\n'* ]]; then
+    echo "invalid EL2_DENY: newline" >&2
+    exit 1
 fi
 
 mem_mib=${EL2_MEM_MIB:-1024}
