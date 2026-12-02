@@ -80,6 +80,22 @@ thread_local! {
     static CONFIRMED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+/// Pins this thread's replicated writes to `term` until dropped, for work that does not come
+/// through dispatch.
+struct AdmittedTerm(u64);
+
+impl AdmittedTerm {
+    fn enter(term: u64) -> Self {
+        Self(ADMITTED_TERM.replace(term))
+    }
+}
+
+impl Drop for AdmittedTerm {
+    fn drop(&mut self) {
+        ADMITTED_TERM.set(self.0);
+    }
+}
+
 // Session commands are written in Raft mode; `WAL_CMD_SESSION_OPEN_FENCED` is always persisted
 // (both local WAL and Raft) so `highest_placement_epoch` survives single-node restarts and
 // Raft failovers alike.
@@ -294,15 +310,16 @@ impl DurableApplyQueue {
         self.pending_count.load(Ordering::Acquire)
     }
 
-    fn submission_generation(&self, log: &dyn DataLog) -> u64 {
+    /// The generation a new slot is made under, and whether it has a predecessor to depend on.
+    fn submission_generation(&self, log: &dyn DataLog) -> (u64, Option<u64>) {
         if self.pending_count() != 0 {
             let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             // A finished front is always drained before the queue lock is released.
             if let Some(front) = inner.slots.front() {
-                return front.generation;
+                return (front.generation, Some(front.generation));
             }
         }
-        log.refusal_generation()
+        (log.refusal_generation(), None)
     }
 
     fn enqueue(&self, sync_tok: u64, generation: u64, apply: Box<dyn FnOnce() + Send>) -> u64 {
@@ -668,6 +685,8 @@ struct DurableGate {
     retired: Option<Retirement>,
     // Captured before state-dependent preparation can observe a predecessor's pins.
     generation: u64,
+    /// The generation to depend on: set only when a slot was waiting at that moment.
+    dependency: Option<u64>,
 }
 
 struct ObjectEntry {
@@ -1221,12 +1240,11 @@ impl DataService {
         }
         if self.log.is_leader() {
             let term = self.log.leader_term().0;
-            let applied = *self.applied_index.lock().unwrap_or_else(|e| e.into_inner());
-            if term != 0
-                && self.synced_leader_term.load(Ordering::Acquire) == term
-                && self.log.last_index() <= applied
-            {
-                return Ok(applied);
+            if term != 0 && self.synced_leader_term.load(Ordering::Acquire) == term {
+                // A leader in sync has nothing to take from the log. The index it reports is
+                // one its objects have reached: wait for the applies behind it.
+                self.settle_catalog(false);
+                return Ok(*self.applied_index.lock().unwrap_or_else(|e| e.into_inner()));
             }
             return self.recover_leadership_locked(term);
         }
@@ -1252,7 +1270,7 @@ impl DataService {
         })
     }
 
-    fn settle_catalog(&self) {
+    fn settle_catalog(&self, retire: bool) {
         let entries: Vec<_> = self
             .catalog
             .read()
@@ -1261,7 +1279,7 @@ impl DataService {
             .values()
             .cloned()
             .collect();
-        let retire = self.log.has_state_snapshot();
+        let retire = retire && self.log.has_state_snapshot();
         for entry in entries {
             let mut gate = entry.durable_gate.lock().unwrap_or_else(|e| e.into_inner());
             if retire && gate.retired.is_none() {
@@ -1274,7 +1292,7 @@ impl DataService {
     fn sync_from_log_inner(&self, force_snapshot_replace: bool) -> Result<u64, DataError> {
         if force_snapshot_replace && self.log.is_replicated() {
             self.synced_leader_term.store(0, Ordering::Release);
-            self.settle_catalog();
+            self.settle_catalog(true);
         }
         let mut applied_guard = self.applied_index.lock().unwrap_or_else(|e| e.into_inner());
         let mut max_applied = *applied_guard;
@@ -1721,11 +1739,16 @@ impl DataService {
 
         // Only a Raft leader that has synced its term reaps replicated state: until then its
         // local session expiries and object set may predate committed heartbeats.
-        if self.log.is_replicated()
-            && (!self.log.is_leader() || self.ensure_leader_synced().is_err())
-        {
+        let term = if !self.log.is_replicated() {
+            0
+        } else if !self.log.is_leader() {
             return;
-        }
+        } else if let Ok(term) = self.ensure_leader_synced() {
+            term
+        } else {
+            return;
+        };
+        let _admitted = AdmittedTerm::enter(term);
         let now_ms = self.clock.now_ms();
 
         // 1. Reap expired sessions and their ephemeral objects.
@@ -2116,7 +2139,7 @@ impl DataService {
                 applies.wait_empty();
                 applies.refused.store(false, Ordering::Release);
             }
-            gate.generation = applies.submission_generation(self.log.as_ref());
+            (gate.generation, gate.dependency) = applies.submission_generation(self.log.as_ref());
         }
         Ok(gate)
     }
@@ -2293,25 +2316,31 @@ impl DataService {
                 PipelinedWalPayload::Single {
                     prefix: [],
                     payload,
-                } => {
-                    self.log
-                        .append_enqueue_for_term(payload, expected_term, Some(gate.generation))
-                }
+                } => self
+                    .log
+                    .append_enqueue_for_term(payload, expected_term, gate.dependency),
                 PipelinedWalPayload::Single { prefix, payload } => {
                     self.log.append_enqueue_prefixed_for_term(
                         prefix,
                         payload,
                         expected_term,
-                        Some(gate.generation),
+                        gate.dependency,
                     )
                 }
                 PipelinedWalPayload::Batch(payloads) => self
                     .log
-                    .append_batch_enqueue_for_term(payloads, expected_term, Some(gate.generation))
-                    .map(|(_, tok)| (0, tok)),
+                    .append_batch_enqueue_for_term(payloads, expected_term, gate.dependency)
+                    .map(|(indices, tok)| (indices.last().copied().unwrap_or(0), tok)),
             };
             let sync_tok = match submit_res {
-                Ok((_, tok)) => tok,
+                Ok((index, tok)) => {
+                    // A log that committed inside the enqueue reports the index here and
+                    // none from the wait.
+                    if tok == 0 && index > 0 {
+                        self.set_applied_index(index);
+                    }
+                    tok
+                }
                 Err(err) => {
                     entry
                         .pending_applies
@@ -4086,12 +4115,14 @@ impl DataService {
         &self,
         mut req: CreateOrOpenReq,
     ) -> Result<CreateOrOpenResp, DataError> {
-        let term = if self.log.is_replicated() {
-            self.log.check_leader()?;
-            self.ensure_leader_synced()?
-        } else {
-            0
+        let term = match ADMITTED_TERM.get() {
+            0 if self.log.is_replicated() => {
+                self.log.check_leader()?;
+                self.ensure_leader_synced()?
+            }
+            admitted => admitted,
         };
+        let _admitted = AdmittedTerm::enter(term);
         let now_ms = self.clock.now_ms();
         if let (Some(lo), Some(hi)) = (req.min_val, req.max_val)
             && lo > hi
@@ -4279,6 +4310,19 @@ impl DataService {
                 .durable_gate(&entry)
                 .and_then(|_gate| self.ensure_object_logged(&entry))
         {
+            {
+                // A writer that found the entry in the catalog may be at its gate. Refuse it,
+                // unless one already logged the object: then the object exists.
+                let mut gate = entry.durable_gate.lock().unwrap_or_else(|e| e.into_inner());
+                if *entry
+                    .wal_create_mu
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                {
+                    return Err(err);
+                }
+                gate.retired = Some(Retirement::Deleted);
+            }
             let mut cat = self.catalog.write().unwrap_or_else(|e| e.into_inner());
             if let Some(existing) = cat.by_id.get(&entry.meta.object_id)
                 && Arc::ptr_eq(existing, &entry)
@@ -6993,6 +7037,8 @@ impl DataService {
                 self.commit_wal_bytes(w.as_slice())?;
                 counter.merge_delta(&slots)
             } else {
+                // Nothing to log, but the value returned must not be behind a committed add.
+                self.wait_replicated_read_applies(&entry, false);
                 counter.merge_delta(&slots)
             };
         out.write_i64(merged_value);
@@ -7188,6 +7234,11 @@ impl DataService {
 
     /// Replace this service's catalog and primitive state from a snapshot produced by
     /// [`Self::encode_snapshot`], returning `(last_applied_index, last_applied_term)`.
+    ///
+    /// For a service nothing is writing to (the state machine a Raft member applies into).
+    /// It does not settle entries or fence requests: on a service that is taking writes, a
+    /// request that holds an entry from before the restore writes into an object the catalog
+    /// no longer has.
     pub fn restore_snapshot(&self, bytes: &[u8]) -> Result<(u64, LeaderTerm), DataError> {
         let mut applied_guard = self.applied_index.lock().unwrap_or_else(|e| e.into_inner());
         let (idx, term) = self.restore_snapshot_unlocked(bytes)?;

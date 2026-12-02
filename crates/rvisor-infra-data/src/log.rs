@@ -121,7 +121,8 @@ pub trait DataLog: Send + Sync {
     /// Enqueue a single serialized state-machine command into the WAL without blocking on disk
     /// sync yet, returning `(log_index, sync_token)` for [`Self::wait_synced`].
     /// A replicated enqueue returns zero for an index assigned later. Its opaque token
-    /// yields the committed index through [`Self::wait_synced_index`].
+    /// yields the committed index through [`Self::wait_synced_index`]. A replicated log that
+    /// commits inside the enqueue returns the index here with token 0.
     ///
     /// Allows callers to coalesce concurrent durable writers onto a single group-commit `fdatasync`
     /// while preserving strict WAL ordering.
