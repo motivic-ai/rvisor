@@ -141,10 +141,23 @@ impl BrokerChild {
         let pid = self.child.as_ref().expect("child still tracked").id();
         fs::read_dir(format!("/proc/{pid}/task"))
             .expect("list broker threads")
-            .filter_map(Result::ok)
             .filter(|task| {
-                fs::read_to_string(task.path().join("comm"))
-                    .is_ok_and(|comm| comm.starts_with("gpuio-conn-"))
+                let comm = task
+                    .as_ref()
+                    .expect("broker thread entry")
+                    .path()
+                    .join("comm");
+                match fs::read_to_string(comm) {
+                    Ok(comm) => comm.starts_with("gpuio-conn-"),
+                    // The thread ended between the listing and the read.
+                    Err(e)
+                        if e.kind() == std::io::ErrorKind::NotFound
+                            || e.raw_os_error() == Some(libc::ESRCH) =>
+                    {
+                        false
+                    }
+                    Err(e) => panic!("read broker thread name: {e}"),
+                }
             })
             .count()
     }
