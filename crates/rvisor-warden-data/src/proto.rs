@@ -46,6 +46,7 @@ pub const STATUS_UNAUTHORIZED: u16 = 7;
 pub const STATUS_UPSTREAM_UNAVAILABLE: u16 = 8;
 pub const STATUS_MESSAGE_TOO_LARGE: u16 = 9;
 pub const STATUS_INTERNAL: u16 = 10;
+pub const STATUS_OUTCOME_UNKNOWN: u16 = 11;
 
 /// Convert a [`Duration`] to milliseconds, rounding any non-zero sub-millisecond remainder UP so
 /// non-zero durations (`> 0`) never silently truncate to `0 ms`.

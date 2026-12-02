@@ -1101,6 +1101,68 @@ fn m3_client_wire_validation_version_pong_eof_and_atomic_batch_decode() {
 }
 
 #[test]
+fn a_failed_call_says_whether_its_answer_was_lost() {
+    let cfg = RingPairConfig::symmetric(RingConfig::new(64 * 1024, 16 * 1024).unwrap());
+    let (client_ep, mut server_ep) = RingPair::create(cfg).unwrap();
+
+    let server = thread::spawn(move || {
+        let mut rx = Vec::with_capacity(4096);
+        let mut tx = Vec::with_capacity(4096);
+        let mut pings = 0u32;
+        while server_ep
+            .recv_blocking(&mut rx, Some(Duration::from_secs(30)))
+            .is_ok()
+        {
+            let req_id = u64::from_le_bytes(rx[8..16].try_into().unwrap());
+            if rx[7] == 0x01 {
+                let mut b = Vec::new();
+                b.extend_from_slice(&WORKER_DATA_PROTO_VERSION.to_le_bytes());
+                b.extend_from_slice(&16_384u32.to_le_bytes());
+                write_rvdr_resp(&mut tx, 0x81, req_id, &b);
+            } else {
+                pings += 1;
+                match pings {
+                    // The daemon refuses: status 2 (not found) and a message.
+                    1 => {
+                        let mut b = 2u16.to_le_bytes().to_vec();
+                        b.extend_from_slice(&4u32.to_le_bytes());
+                        b.extend_from_slice(b"nope");
+                        write_rvdr_resp(&mut tx, 0xFF, req_id, &b);
+                    }
+                    // A pong with a byte too many.
+                    2 => write_rvdr_resp(&mut tx, 0x82, req_id, &[0xFF]),
+                    // The daemon takes the request and goes away.
+                    _ => return,
+                }
+            }
+            server_ep
+                .send_blocking(&tx, Some(Duration::from_secs(30)))
+                .unwrap();
+        }
+    });
+
+    let mut client = WardenDataClient::connect_endpoint(client_ep, JobId::new(0, 1)).unwrap();
+
+    assert!(matches!(client.ping(), Err(WardenDataError::NotFound(_))));
+    assert!(!client.answer_lost(), "the daemon's refusal is its answer");
+
+    assert!(matches!(client.ping(), Err(WardenDataError::Protocol(_))));
+    assert!(client.answer_lost(), "an answer that cannot be read");
+
+    assert!(client.ping().is_err());
+    assert!(
+        client.answer_lost(),
+        "the daemon went away with the request"
+    );
+    server.join().unwrap();
+
+    assert!(matches!(client.ping(), Err(WardenDataError::Closed)));
+    assert!(!client.answer_lost(), "nothing was put on a closed ring");
+
+    client.close();
+}
+
+#[test]
 fn m5_lease_guardian_snapshot_and_sub_ms_duration_safety() {
     use rvisor_warden_data::SnapshotHeldLease;
 

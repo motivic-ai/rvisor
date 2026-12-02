@@ -9,7 +9,8 @@
 //! `LeaseGuardian` tracking.
 
 use std::collections::HashMap;
-use std::net::SocketAddr;
+use std::io::Read;
+use std::net::{SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Once};
@@ -44,7 +45,7 @@ use rvisor_warden_data::{
 };
 use rvisor_worker_data::{
     DEFAULT_DATA_SVID_SHARD, DEFAULT_DATA_TLS_SERVER_NAME, SocketDataUpstreamRelay,
-    UpstreamDataRelay, UpstreamEndpoint, WorkerDataConfig, WorkerDataDaemon,
+    UpstreamDataRelay, UpstreamEndpoint, WorkerDataConfig, WorkerDataDaemon, WorkerDataError,
     build_data_upstream_client_tls, parse_server_name,
 };
 
@@ -1198,4 +1199,93 @@ fn worker_relay_without_upstream_preserves_local_shm_connection() {
 
     sbx.close(fd);
     handle.shutdown();
+}
+
+/// A data service for one connection that reads one request and closes without answering.
+/// Joins to whether a whole request arrived.
+fn spawn_upstream_that_drops_the_answer() -> (SocketAddr, thread::JoinHandle<bool>) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind upstream");
+    let addr = listener.local_addr().unwrap();
+    let upstream = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut hdr = [0u8; FRAME_HEADER_LEN];
+        if stream.read_exact(&mut hdr).is_err() {
+            return false;
+        }
+        let len = u32::from_le_bytes([hdr[20], hdr[21], hdr[22], hdr[23]]) as usize;
+        stream.read_exact(&mut vec![0u8; len]).is_ok()
+    });
+    (addr, upstream)
+}
+
+/// One guest `CounterAdd` through a relay daemon whose upstream is `endpoint`.
+fn guest_counter_add_through(dir: &TempDir, tag: &str, endpoint: UpstreamEndpoint) -> StatusCode {
+    let relay = SocketDataUpstreamRelay::new_cluster(vec![endpoint]).expect("relay");
+    let sock = dir.0.join(format!("{tag}.sock"));
+    let handle = WorkerDataDaemon::new(WorkerDataConfig::default())
+        .expect("daemon")
+        .with_upstream_relay(Arc::new(relay) as Arc<dyn UpstreamDataRelay>)
+        .start_unix(&sock)
+        .expect("start_unix");
+    let sbx = RelaySandbox::new(&sock, JobId::new(0, 301), None);
+    let fd = sbx.open();
+    let (status, _) = sbx.call(fd, Opcode::CounterAdd, 0, 1, &encode_counter_add(7, 1));
+    sbx.close(fd);
+    handle.shutdown();
+    status
+}
+
+#[test]
+fn a_guest_write_whose_answer_is_lost_upstream_is_timeout_and_one_never_sent_is_not() {
+    let dir = TempDir::new("answer-lost");
+
+    let (addr, upstream) = spawn_upstream_that_drops_the_answer();
+    let status = guest_counter_add_through(&dir, "lost", UpstreamEndpoint::Tcp(addr.to_string()));
+    assert!(
+        upstream.join().unwrap(),
+        "the request reached the data service"
+    );
+    assert_eq!(status, StatusCode::Timeout);
+
+    let absent = UpstreamEndpoint::Unix(dir.0.join("no-data-service.sock"));
+    let status = guest_counter_add_through(&dir, "unsent", absent);
+    assert_eq!(status, StatusCode::InternalError);
+}
+
+struct DiesHoldingTheRequest;
+
+impl UpstreamDataRelay for DiesHoldingTheRequest {
+    fn forward(&self, _: JobId, _: u64, _: &[u8]) -> Result<Vec<u8>, WorkerDataError> {
+        panic!("the relay's session dies holding the request (expected by the test)");
+    }
+}
+
+#[test]
+fn a_guest_write_is_timeout_when_the_relay_dies_holding_it() {
+    let dir = TempDir::new("relay-dies");
+    let sock = dir.0.join("worker-data.sock");
+    let handle = WorkerDataDaemon::new(WorkerDataConfig::default())
+        .expect("daemon")
+        .with_upstream_relay(Arc::new(DiesHoldingTheRequest))
+        .start_unix(&sock)
+        .expect("start_unix");
+    let sbx = RelaySandbox::new(&sock, JobId::new(0, 302), None);
+    let fd = sbx.open();
+    let add = encode_counter_add(7, 1);
+
+    let (status, _) = sbx.call(fd, Opcode::CounterAdd, 0, 1, &add);
+    assert_eq!(
+        status,
+        StatusCode::Timeout,
+        "the relay had the request when its session died"
+    );
+
+    // With the relay gone the next request is handed to nobody.
+    handle.shutdown();
+    let (status, _) = sbx.call(fd, Opcode::CounterAdd, 0, 2, &add);
+    assert_eq!(status, StatusCode::InternalError);
+    sbx.close(fd);
 }

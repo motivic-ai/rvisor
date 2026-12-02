@@ -24,6 +24,25 @@
 //! - **`from_seq > tail_seq` returns `InvalidArgument`**: `RingFetch` with an explicit `from_seq`
 //!   (`from_seq != u64::MAX`) performs `SeekTarget::Exact(from_seq)` before reading; seeking past
 //!   `tail_seq` returns `STATUS_INVALID_ARGUMENT` rather than returning an empty batch or waiting.
+//!
+//! ## What an error status means for a write
+//!
+//! The rule of `rvisor-infra-data`'s `WIRE_PROTOCOL.md` section 3 holds on this path: `Timeout`
+//! is the only status after which a request that changes state may have been applied, and no
+//! request is ever sent twice. The guest gets `Timeout` when
+//!
+//! - the data service answered `Timeout` itself (the reply is passed on unchanged);
+//! - the daemon wrote the request to the data service and no usable answer came back (`RVDR`
+//!   status 11, `OutcomeUnknown`);
+//! - the request was put on the ring to the daemon and the ring failed, timed out, or returned
+//!   something that is not the answer, before an answer was read. This covers worker-local
+//!   `Ring` and `Queue` calls too.
+//!
+//! A request that was never handed over is `InternalError`: no daemon to connect to, a ring the
+//! daemon had already closed, or a daemon that could not reach any data service (`RVDR`
+//! status 8, `UpstreamUnavailable`). One case of it is still reported as `Timeout`: a ring that
+//! stayed full until the wait ran out. After a transport failure the session is torn down and
+//! the next request on the same file description reconnects.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -1399,7 +1418,7 @@ fn handle_upstream_relay(
     let reply = match client.upstream_relay(target_object_id, &raw_frame) {
         Ok(bytes) => bytes,
         Err(err) => {
-            handle_client_error(st, shared, hdr, err);
+            handle_call_error(st, shared, hdr, err);
             return;
         }
     };
@@ -1408,7 +1427,7 @@ fn handle_upstream_relay(
         st.push_error_frame(
             hdr.opcode,
             hdr.stream_id,
-            STATUS_INTERNAL_ERROR,
+            STATUS_TIMEOUT,
             "malformed RVDT reply frame from upstream relay",
         );
         return;
@@ -1500,7 +1519,7 @@ fn handle_ping(st: &mut RelayConnState, shared: &RelayShared, hdr: ParsedHeader,
         return;
     };
     if let Err(err) = client.ping() {
-        handle_client_error(st, shared, hdr, err);
+        handle_call_error(st, shared, hdr, err);
         return;
     }
     let now_ms = unix_now_ms();
@@ -1657,7 +1676,7 @@ fn handle_create_or_open(
         LocalObjectKind::Ring => match client.ring_create_or_open(&canonical_key, cap_u32) {
             Ok(info) => info.ring_id,
             Err(err) => {
-                handle_client_error(st, shared, hdr, err);
+                handle_call_error(st, shared, hdr, err);
                 return;
             }
         },
@@ -1666,7 +1685,7 @@ fn handle_create_or_open(
             match client.queue_create_or_open(&canonical_key, cap_u32, vis) {
                 Ok(info) => info.queue_id,
                 Err(err) => {
-                    handle_client_error(st, shared, hdr, err);
+                    handle_call_error(st, shared, hdr, err);
                     return;
                 }
             }
@@ -1770,7 +1789,7 @@ fn handle_ring_append(
     let ack = match client.ring_append_batch(daemon_id, &items) {
         Ok(a) => a,
         Err(err) => {
-            handle_client_error(st, shared, hdr, err);
+            handle_call_error(st, shared, hdr, err);
             return;
         }
     };
@@ -1852,7 +1871,7 @@ fn handle_ring_fetch(
     if from_seq != u64::MAX
         && let Err(err) = client.ring_seek(daemon_id, reader_u64, SeekTarget::Exact(from_seq))
     {
-        handle_client_error(st, shared, hdr, err);
+        handle_call_error(st, shared, hdr, err);
         return;
     }
 
@@ -1899,7 +1918,7 @@ fn handle_ring_fetch(
         }
         Err(err) => {
             st.rx.truncate(frame_start);
-            handle_client_error(st, shared, hdr, err);
+            handle_call_error(st, shared, hdr, err);
         }
     }
 }
@@ -1965,7 +1984,7 @@ fn handle_ring_seek(
     let ack = match client.ring_seek(daemon_id, reader_u64, target) {
         Ok(a) => a,
         Err(err) => {
-            handle_client_error(st, shared, hdr, err);
+            handle_call_error(st, shared, hdr, err);
             return;
         }
     };
@@ -2053,7 +2072,7 @@ fn handle_queue_put(
     let ack = match client.queue_put_batch(daemon_id, &items) {
         Ok(a) => a,
         Err(err) => {
-            handle_client_error(st, shared, hdr, err);
+            handle_call_error(st, shared, hdr, err);
             return;
         }
     };
@@ -2157,7 +2176,7 @@ fn handle_queue_get(
     ) {
         Ok(d) => d,
         Err(err) => {
-            handle_client_error(st, shared, hdr, err);
+            handle_call_error(st, shared, hdr, err);
             return;
         }
     };
@@ -2165,7 +2184,7 @@ fn handle_queue_get(
     if auto_ack && !deliveries.is_empty() {
         let ids: Vec<u64> = deliveries.iter().map(|d| d.delivery_id).collect();
         if let Err(err) = client.queue_ack(daemon_id, &ids) {
-            handle_client_error(st, shared, hdr, err);
+            handle_call_error(st, shared, hdr, err);
             return;
         }
         for d in &mut deliveries {
@@ -2245,7 +2264,7 @@ fn handle_queue_ack(
     let acked = match client.queue_ack(daemon_id, &ids) {
         Ok(n) => n,
         Err(err) => {
-            handle_client_error(st, shared, hdr, err);
+            handle_call_error(st, shared, hdr, err);
             return;
         }
     };
@@ -2302,7 +2321,7 @@ fn handle_queue_nack(
     let requeued = match client.queue_nack(daemon_id, &ids) {
         Ok(n) => n,
         Err(err) => {
-            handle_client_error(st, shared, hdr, err);
+            handle_call_error(st, shared, hdr, err);
             return;
         }
     };
@@ -2329,12 +2348,12 @@ fn parse_delivery_id_req(payload: &[u8]) -> Result<(u64, Vec<u64>), (u16, String
     Ok((object_id, ids))
 }
 
-/// Handle an error returned by `WardenDataClient` during an RPC or reconnect attempt.
+/// Handle an error returned by `WardenDataClient` before the guest's request was handed to the
+/// daemon: connecting, reconnecting, or opening the object again. Nothing was applied.
 ///
 /// On any transport failure (`Closed`, `TimedOut`, `Io`, `Ring`), immediately tears down the dead
 /// `WardenDataClient` (releasing its `RingPair` FDs and shared memory) and marks the connection
-/// needing reconnect — WITHOUT retrying the in-flight RPC (preserving B3 non-idempotent write
-/// safety). Emits a clean `RVDT` error frame so the guest never wedges.
+/// needing reconnect. Emits a clean `RVDT` error frame so the guest never wedges.
 fn handle_client_error(
     st: &mut RelayConnState,
     shared: &RelayShared,
@@ -2345,6 +2364,26 @@ fn handle_client_error(
         st.teardown_dead_client(shared);
     }
     push_warden_error(st, hdr, err);
+}
+
+/// Handle an error returned by the call that carries the guest's request to the daemon.
+///
+/// Once the request is on the ring the daemon may have carried it out. Unless the daemon then
+/// answered with an error of its own, the guest is told `Timeout`, the status whose outcome is
+/// unknown, and the request is not sent again: the ring failed or timed out, or what came back
+/// could not be read as the answer. A request that never reached the ring is reported as before.
+fn handle_call_error(
+    st: &mut RelayConnState,
+    shared: &RelayShared,
+    hdr: ParsedHeader,
+    err: WardenDataError,
+) {
+    if !st.client.as_ref().is_some_and(|c| c.answer_lost()) {
+        return handle_client_error(st, shared, hdr, err);
+    }
+    st.teardown_dead_client(shared);
+    let msg = format!("worker data relay took the request and its answer was lost: {err}");
+    st.push_error_frame(hdr.opcode, hdr.stream_id, STATUS_TIMEOUT, &msg);
 }
 
 fn push_warden_error(st: &mut RelayConnState, hdr: ParsedHeader, err: WardenDataError) {
@@ -2394,6 +2433,9 @@ fn push_warden_error(st: &mut RelayConnState, hdr: ParsedHeader, err: WardenData
                 STATUS_INTERNAL_ERROR
             };
             st.push_error_frame(hdr.opcode, hdr.stream_id, status, &msg);
+        }
+        WardenDataError::UpstreamOutcomeUnknown(msg) => {
+            st.push_error_frame(hdr.opcode, hdr.stream_id, STATUS_TIMEOUT, &msg);
         }
         WardenDataError::TimedOut => {
             st.push_error_frame(

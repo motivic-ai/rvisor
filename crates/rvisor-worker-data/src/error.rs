@@ -6,6 +6,10 @@ use std::io;
 use rvisor_ring::RingError;
 
 /// Compact wire status codes carried in `RVDR` error responses.
+///
+/// For a request the relay forwards upstream, every status but [`Self::OutcomeUnknown`] means
+/// the data service did not apply it: it was refused here, or never completely written to an
+/// upstream. A status the data service itself answered travels inside the `RVDT` reply, not here.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 #[repr(u16)]
 pub enum StatusCode {
@@ -19,6 +23,9 @@ pub enum StatusCode {
     UpstreamUnavailable = 8,
     MessageTooLarge = 9,
     Internal = 10,
+    /// A forwarded request was written to the upstream and no usable answer came back. The data
+    /// service may have applied it.
+    OutcomeUnknown = 11,
 }
 
 impl StatusCode {
@@ -35,6 +42,7 @@ impl StatusCode {
             8 => Some(Self::UpstreamUnavailable),
             9 => Some(Self::MessageTooLarge),
             10 => Some(Self::Internal),
+            11 => Some(Self::OutcomeUnknown),
             _ => None,
         }
     }
@@ -73,6 +81,8 @@ pub enum WorkerDataError {
     MessageTooLarge { len: usize, max: usize },
     /// Remote upstream relay hook is not installed on this daemon.
     UpstreamUnavailable(String),
+    /// A request that changes state was written to the upstream and its answer was lost.
+    UpstreamOutcomeUnknown(String),
     /// Upstream relay returned an error.
     Upstream(String),
     /// Underlying queue/ring channel is closed.
@@ -101,6 +111,7 @@ impl WorkerDataError {
             Self::Protocol(m) => (StatusCode::Protocol, m.clone()),
             Self::Unauthorized(m) => (StatusCode::Unauthorized, m.clone()),
             Self::UpstreamUnavailable(m) => (StatusCode::UpstreamUnavailable, m.clone()),
+            Self::UpstreamOutcomeUnknown(m) => (StatusCode::OutcomeUnknown, m.clone()),
             Self::MessageTooLarge { len, max } => (
                 StatusCode::MessageTooLarge,
                 format!("message length {len} exceeds max {max}"),
@@ -144,6 +155,9 @@ impl fmt::Display for WorkerDataError {
                 write!(f, "message length {len} exceeds maximum {max} bytes")
             }
             Self::UpstreamUnavailable(msg) => write!(f, "upstream data relay unavailable: {msg}"),
+            Self::UpstreamOutcomeUnknown(msg) => {
+                write!(f, "upstream data relay outcome unknown: {msg}")
+            }
             Self::Upstream(msg) => write!(f, "upstream data relay error: {msg}"),
             Self::Closed => f.write_str("worker-data channel closed"),
             Self::TimedOut => f.write_str("worker-data operation timed out"),

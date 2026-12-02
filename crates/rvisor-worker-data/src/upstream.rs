@@ -268,6 +268,9 @@ struct PooledConn {
 /// - Strict non-idempotent write safety: if an I/O error occurs AFTER request bytes were written to
 ///   the socket, only opcodes in [`is_idempotent_read_opcode`] are retried; all mutating and unknown
 ///   opcodes fail closed immediately so a write can never be duplicated across a leader crash.
+///   Such a failure is [`WorkerDataError::UpstreamOutcomeUnknown`] once the whole request was
+///   written (the upstream may have applied it), and [`WorkerDataError::UpstreamUnavailable`]
+///   when the write itself failed or no connection was made (it cannot have).
 pub struct SocketDataUpstreamRelay {
     endpoints: Vec<UpstreamEndpoint>,
     preferred_idx: AtomicUsize,
@@ -563,10 +566,13 @@ impl UpstreamDataRelay for SocketDataUpstreamRelay {
                 },
             };
 
-            // Write the request frame and read the response frame.
+            // Write the request frame and read the response frame. Until the whole frame has
+            // been written the upstream cannot have run the request.
+            let mut sent = false;
             let io_res = (|| -> Result<Vec<u8>, FrameExchangeError> {
                 conn.write_all_and_flush(payload)
                     .map_err(FrameExchangeError::Io)?;
+                sent = true;
                 read_rvdt_response_frame(&mut conn)
             })();
 
@@ -634,6 +640,12 @@ impl UpstreamDataRelay for SocketDataUpstreamRelay {
                 }
                 Err(FrameExchangeError::Protocol(msg)) => {
                     drop(conn);
+                    if !is_idempotent {
+                        return Err(WorkerDataError::UpstreamOutcomeUnknown(format!(
+                            "upstream {} answered opcode 0x{opcode:04x} with a frame that cannot be read: {msg}",
+                            self.endpoints[current_idx]
+                        )));
+                    }
                     return Err(WorkerDataError::Protocol(msg));
                 }
                 Err(FrameExchangeError::Io(io_err)) => {
@@ -648,10 +660,16 @@ impl UpstreamDataRelay for SocketDataUpstreamRelay {
                         }
                         // STRICT NON-IDEMPOTENT SAFETY: never retry a mutating or unknown opcode
                         // after request bytes were written to the socket!
-                        return Err(WorkerDataError::UpstreamUnavailable(format!(
-                            "upstream {} failed after sending non-idempotent opcode 0x{opcode:04x}: {io_err}",
-                            self.endpoints[current_idx]
-                        )));
+                        let endpoint = &self.endpoints[current_idx];
+                        return Err(if sent {
+                            WorkerDataError::UpstreamOutcomeUnknown(format!(
+                                "upstream {endpoint} failed after non-idempotent opcode 0x{opcode:04x} was sent: {io_err}"
+                            ))
+                        } else {
+                            WorkerDataError::UpstreamUnavailable(format!(
+                                "upstream {endpoint} failed before non-idempotent opcode 0x{opcode:04x} was written: {io_err}"
+                            ))
+                        });
                     }
 
                     visited_in_round += 1;

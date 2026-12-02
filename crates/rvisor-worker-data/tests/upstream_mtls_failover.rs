@@ -45,7 +45,7 @@ use rvisor_protocol::JobId;
 use rvisor_worker_data::{
     CliParseOutcome, DEFAULT_DATA_SVID_SHARD, DEFAULT_DATA_TLS_SERVER_NAME,
     DEFAULT_SVID_RELOAD_INTERVAL_MS, RVDT_FLAG_RESPONSE, RVDT_HEADER_LEN, RVDT_MAGIC,
-    RVDT_STATUS_NOT_LEADER, RVDT_VERSION, SocketDataUpstreamRelay, UpstreamDataRelay,
+    RVDT_STATUS_NOT_LEADER, RVDT_VERSION, SocketDataUpstreamRelay, StatusCode, UpstreamDataRelay,
     UpstreamEndpoint, WorkerDataConfig, WorkerDataDaemon, WorkerDataError,
     build_data_upstream_client_tls, parse_cli_args, parse_endpoint_list, parse_server_name,
     run_data_relay_main,
@@ -1132,7 +1132,7 @@ fn upstream_relay_security_and_ssrf_and_idempotency() {
         let write_res =
             write_relay.forward(JobId::new(0, 1), 7, &build_counter_add_frame(10, 7, 1));
         assert!(
-            matches!(write_res, Err(WorkerDataError::UpstreamUnavailable(_))),
+            matches!(write_res, Err(WorkerDataError::UpstreamOutcomeUnknown(_))),
             "non-idempotent CounterAdd must fail immediately after post-write drop, got {write_res:?}"
         );
         assert_eq!(
@@ -1234,6 +1234,74 @@ impl ClientCertVerifier for RecordingClientCertVerifier {
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
         self.inner.supported_verify_schemes()
     }
+}
+
+/// An upstream for one connection: reads one request, counts it, writes `answer` and closes.
+fn spawn_upstream_answering(
+    answer: Vec<u8>,
+) -> (SocketAddr, Arc<AtomicUsize>, thread::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind upstream");
+    let addr = listener.local_addr().unwrap();
+    let requests = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::clone(&requests);
+    let upstream = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        if read_one_rvdt_request(&mut stream).is_ok() {
+            seen.fetch_add(1, Ordering::SeqCst);
+        }
+        let _ = stream.write_all(&answer);
+    });
+    (addr, requests, upstream)
+}
+
+#[test]
+fn a_write_whose_answer_is_lost_is_outcome_unknown_and_one_never_sent_is_not() {
+    let job = JobId::new(0, 1);
+    let add = build_counter_add_frame(1, 7, 1);
+    let relay_to = |endpoint| SocketDataUpstreamRelay::new_cluster(vec![endpoint]).unwrap();
+
+    // The upstream takes the request and closes, or answers with bytes that are no frame.
+    for (what, answer) in [
+        ("closed", Vec::new()),
+        ("no frame", vec![0xAB; RVDT_HEADER_LEN]),
+    ] {
+        let (addr, requests, upstream) = spawn_upstream_answering(answer);
+        let err = relay_to(UpstreamEndpoint::Tcp(addr.to_string()))
+            .forward(job, 7, &add)
+            .expect_err(what);
+        assert!(
+            matches!(err, WorkerDataError::UpstreamOutcomeUnknown(_)),
+            "{what}: {err:?}"
+        );
+        assert_eq!(err.to_wire().0, StatusCode::OutcomeUnknown, "{what}");
+        upstream.join().unwrap();
+        assert_eq!(requests.load(Ordering::SeqCst), 1, "{what}: sent once");
+    }
+
+    // Nothing listens, so the request was never written.
+    let dir = TempTestDir::new("upstream-absent");
+    let err = relay_to(UpstreamEndpoint::Unix(dir.path.join("absent.sock")))
+        .forward(job, 7, &add)
+        .expect_err("no upstream");
+    assert!(
+        matches!(err, WorkerDataError::UpstreamUnavailable(_)),
+        "{err:?}"
+    );
+    assert_eq!(err.to_wire().0, StatusCode::UpstreamUnavailable);
+
+    // A read whose answer is lost changed nothing and keeps its error.
+    let (addr, _requests, upstream) = spawn_upstream_answering(Vec::new());
+    let err = relay_to(UpstreamEndpoint::Tcp(addr.to_string()))
+        .forward(job, 7, &build_dict_get_frame(2, 7, b"k"))
+        .expect_err("read");
+    assert!(
+        matches!(err, WorkerDataError::UpstreamUnavailable(_)),
+        "{err:?}"
+    );
+    upstream.join().unwrap();
 }
 
 fn spawn_recording_mtls_data_server(
