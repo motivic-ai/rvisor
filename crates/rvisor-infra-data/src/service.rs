@@ -13,6 +13,10 @@ use rvisor_blob::{BlobId, BlobStore, MemoryStore};
 use rvisor_infra_log::raft::{NodeId, RaftNode, ReplicatedLog};
 use rvisor_protocol::{JobId, LeaderTerm};
 
+use crate::auth::{
+    Caller, authorize, authorize_blob_roots, authorize_reserved, authorize_reserved_write,
+    can_read_reserved, is_reserved_namespace,
+};
 use crate::catalog::{
     BlobSpiller, DEFAULT_BLOB_SPILL_THRESHOLD, DEFAULT_EPHEMERAL_TTL_MS, ObjectMeta, SessionTable,
     StoredValue, parse_session_holder_id,
@@ -1547,7 +1551,7 @@ impl DataService {
         Ok(())
     }
 
-    fn lookup_object(&self, object_id: u64) -> Result<Arc<ObjectEntry>, DataError> {
+    fn lookup_object_unchecked(&self, object_id: u64) -> Result<Arc<ObjectEntry>, DataError> {
         let cat = self.catalog.read().unwrap_or_else(|e| e.into_inner());
         cat.by_id
             .get(&object_id)
@@ -1555,12 +1559,33 @@ impl DataService {
             .ok_or_else(|| DataError::NotFound(format!("object {object_id} not found")))
     }
 
+    fn lookup_object(
+        &self,
+        caller: Caller,
+        object_id: u64,
+        opcode: Opcode,
+    ) -> Result<Arc<ObjectEntry>, DataError> {
+        let cat = self.catalog.read().unwrap_or_else(|e| e.into_inner());
+        let Some(entry) = cat.by_id.get(&object_id) else {
+            return Err(DataError::NotFound(format!("object {object_id} not found")));
+        };
+        if let Err(unauth) = authorize_reserved(caller, entry.meta.reserved_namespace, opcode) {
+            if can_read_reserved(caller) {
+                return Err(unauth);
+            }
+            return Err(DataError::NotFound(format!("object {object_id} not found")));
+        }
+        Ok(Arc::clone(entry))
+    }
+
     fn lookup_object_kind(
         &self,
+        caller: Caller,
         object_id: u64,
         expected: ObjectKind,
+        opcode: Opcode,
     ) -> Result<Arc<ObjectEntry>, DataError> {
-        let entry = self.lookup_object(object_id)?;
+        let entry = self.lookup_object(caller, object_id, opcode)?;
         if entry.meta.kind != expected {
             return Err(DataError::KindMismatch(format!(
                 "object {object_id} is {:?}, expected {expected:?}",
@@ -1570,8 +1595,13 @@ impl DataService {
         Ok(entry)
     }
 
-    fn lookup_lock_object(&self, object_id: u64) -> Result<Arc<ObjectEntry>, DataError> {
-        let entry = self.lookup_object(object_id)?;
+    fn lookup_lock_object(
+        &self,
+        caller: Caller,
+        object_id: u64,
+        opcode: Opcode,
+    ) -> Result<Arc<ObjectEntry>, DataError> {
+        let entry = self.lookup_object(caller, object_id, opcode)?;
         if !entry.meta.kind.is_lock() {
             return Err(DataError::KindMismatch(format!(
                 "object {object_id} is {:?}, expected Lock/RLock/RWLock",
@@ -1669,6 +1699,7 @@ impl DataService {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn try_ring_fetch_or_park<F, E>(
         &self,
+        caller: Caller,
         flags: u16,
         payload: &[u8],
         out: &mut BinWriter,
@@ -1705,10 +1736,17 @@ impl DataService {
             Err(e) => return Ok(Err(e)),
         };
 
-        let entry = match self.lookup_object_kind(object_id, ObjectKind::Ring) {
-            Ok(e) => e,
-            Err(e) => return Ok(Err(e)),
-        };
+        let entry =
+            match self.lookup_object_kind(caller, object_id, ObjectKind::Ring, Opcode::RingFetch) {
+                Ok(e) => e,
+                Err(e) => return Ok(Err(e)),
+            };
+        if !reader_id.is_empty()
+            && let Err(e) =
+                authorize_reserved_write(caller, entry.meta.reserved_namespace, Opcode::RingFetch)
+        {
+            return Ok(Err(e));
+        }
         if entry.is_remote_global(&self.cfg.region_name) {
             return Ok(Ok(TryRingFetch::FallbackToWorker));
         }
@@ -1783,14 +1821,45 @@ impl DataService {
         req_payload: Vec<u8>,
         out: &mut BinWriter,
     ) -> (Result<(), DataError>, Vec<u8>) {
+        self.dispatch_frame_for_caller(
+            conn_id,
+            Caller::None,
+            opcode,
+            flags,
+            stream_id,
+            req_payload,
+            out,
+        )
+    }
+
+    /// Connection-scoped wire request dispatcher carrying the connection's verified [`Caller`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn dispatch_frame_for_caller(
+        &self,
+        conn_id: u64,
+        caller: Caller,
+        opcode: Opcode,
+        flags: u16,
+        stream_id: u64,
+        req_payload: Vec<u8>,
+        out: &mut BinWriter,
+    ) -> (Result<(), DataError>, Vec<u8>) {
         if !(self.log.is_replicated() && is_replicated_mutating_opcode(opcode)) {
-            return self.dispatch_frame_inner(conn_id, opcode, flags, stream_id, req_payload, out);
+            return self.dispatch_frame_inner(
+                conn_id,
+                caller,
+                opcode,
+                flags,
+                stream_id,
+                req_payload,
+                out,
+            );
         }
         // A mutation answered without proposing (a CAS mismatch, a contended lock, an existing
         // object) was judged on local state, which a deposed leader may hold stale.
         CONFIRMED.set(false);
         let (res, payload) =
-            self.dispatch_frame_inner(conn_id, opcode, flags, stream_id, req_payload, out);
+            self.dispatch_frame_inner(conn_id, caller, opcode, flags, stream_id, req_payload, out);
         if !CONFIRMED.get()
             && !matches!(
                 res,
@@ -1804,9 +1873,11 @@ impl DataService {
         (res, payload)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn dispatch_frame_inner(
         &self,
         conn_id: u64,
+        caller: Caller,
         opcode: Opcode,
         flags: u16,
         stream_id: u64,
@@ -1861,10 +1932,16 @@ impl DataService {
         // only when no oversized spilled sibling would pin the request buffer).
         match opcode {
             Opcode::RingAppend => {
-                return self.handle_ring_append_owned(flags, durable_flag, req_payload, out);
+                return self.handle_ring_append_owned(
+                    caller,
+                    flags,
+                    durable_flag,
+                    req_payload,
+                    out,
+                );
             }
             Opcode::QueuePut => {
-                return self.handle_queue_put_owned(flags, durable_flag, req_payload, out);
+                return self.handle_queue_put_owned(caller, flags, durable_flag, req_payload, out);
             }
             _ => {}
         }
@@ -1876,59 +1953,80 @@ impl DataService {
             Opcode::SessionOpenFenced => self.handle_session_open_fenced(&req_payload, out),
             Opcode::HeartbeatSession => self.handle_heartbeat_session(&req_payload, out),
             Opcode::CloseSession => self.handle_close_session(&req_payload, out),
-            Opcode::CreateOrOpenObject => self.handle_create_or_open(&req_payload, out),
-            Opcode::DeleteObject => self.handle_delete_object(&req_payload, out),
-            Opcode::ListObjects => self.handle_list_objects(&req_payload, out),
+            Opcode::CreateOrOpenObject => self.handle_create_or_open(caller, &req_payload, out),
+            Opcode::DeleteObject => self.handle_delete_object(caller, &req_payload, out),
+            Opcode::ListObjects => self.handle_list_objects(caller, &req_payload, out),
             Opcode::CancelStream => self.handle_cancel_stream(conn_id, &req_payload, out),
-            Opcode::BlobRoots => self.handle_blob_roots(&req_payload, out),
+            Opcode::BlobRoots => authorize_blob_roots(caller)
+                .and_then(|()| self.handle_blob_roots(&req_payload, out)),
 
             Opcode::RingFetch => {
-                self.handle_ring_fetch(conn_id, flags, stream_id, &req_payload, out)
+                self.handle_ring_fetch(conn_id, caller, flags, stream_id, &req_payload, out)
             }
-            Opcode::RingSeek => self.handle_ring_seek(flags, &req_payload, out),
-            Opcode::RingStats => self.handle_ring_stats(flags, &req_payload, out),
+            Opcode::RingSeek => self.handle_ring_seek(caller, flags, &req_payload, out),
+            Opcode::RingStats => self.handle_ring_stats(caller, flags, &req_payload, out),
 
-            Opcode::QueueGet => {
-                self.handle_queue_get(conn_id, flags, durable_flag, stream_id, &req_payload, out)
+            Opcode::QueueGet => self.handle_queue_get(
+                conn_id,
+                caller,
+                flags,
+                durable_flag,
+                stream_id,
+                &req_payload,
+                out,
+            ),
+            Opcode::QueueAck => {
+                self.handle_queue_ack(caller, flags, durable_flag, &req_payload, out)
             }
-            Opcode::QueueAck => self.handle_queue_ack(flags, durable_flag, &req_payload, out),
-            Opcode::QueueNack => self.handle_queue_nack(flags, &req_payload, out),
-            Opcode::QueueStatsV2 => self.handle_queue_stats(flags, &req_payload, out),
+            Opcode::QueueNack => self.handle_queue_nack(caller, flags, &req_payload, out),
+            Opcode::QueueStatsV2 => self.handle_queue_stats(caller, flags, &req_payload, out),
 
-            Opcode::DictGet => self.handle_dict_get(flags, stale_ok, &req_payload, out),
-            Opcode::DictPut => self.handle_dict_put(flags, durable_flag, &req_payload, out),
-            Opcode::DictDelete => self.handle_dict_delete(flags, durable_flag, &req_payload, out),
-            Opcode::DictCas => self.handle_dict_cas(flags, durable_flag, &req_payload, out),
-            Opcode::DictKeys => self.handle_dict_keys(flags, stale_ok, &req_payload, out),
-            Opcode::DictTx => self.handle_dict_tx(flags, durable_flag, &req_payload, out),
-            Opcode::DictLen => self.handle_dict_len(flags, stale_ok, &req_payload, out),
-            Opcode::DictClear => self.handle_dict_clear(flags, durable_flag, &req_payload, out),
+            Opcode::DictGet => self.handle_dict_get(caller, flags, stale_ok, &req_payload, out),
+            Opcode::DictPut => self.handle_dict_put(caller, flags, durable_flag, &req_payload, out),
+            Opcode::DictDelete => {
+                self.handle_dict_delete(caller, flags, durable_flag, &req_payload, out)
+            }
+            Opcode::DictCas => self.handle_dict_cas(caller, flags, durable_flag, &req_payload, out),
+            Opcode::DictKeys => self.handle_dict_keys(caller, flags, stale_ok, &req_payload, out),
+            Opcode::DictTx => self.handle_dict_tx(caller, flags, durable_flag, &req_payload, out),
+            Opcode::DictLen => self.handle_dict_len(caller, flags, stale_ok, &req_payload, out),
+            Opcode::DictClear => {
+                self.handle_dict_clear(caller, flags, durable_flag, &req_payload, out)
+            }
 
-            Opcode::CounterAdd => self.handle_counter_add(flags, durable_flag, &req_payload, out),
-            Opcode::CounterGet => self.handle_counter_get(flags, stale_ok, &req_payload, out),
-            Opcode::CounterSet => self.handle_counter_set(flags, durable_flag, &req_payload, out),
-            Opcode::CounterCas => self.handle_counter_cas(flags, durable_flag, &req_payload, out),
+            Opcode::CounterAdd => {
+                self.handle_counter_add(caller, flags, durable_flag, &req_payload, out)
+            }
+            Opcode::CounterGet => {
+                self.handle_counter_get(caller, flags, stale_ok, &req_payload, out)
+            }
+            Opcode::CounterSet => {
+                self.handle_counter_set(caller, flags, durable_flag, &req_payload, out)
+            }
+            Opcode::CounterCas => {
+                self.handle_counter_cas(caller, flags, durable_flag, &req_payload, out)
+            }
 
             Opcode::LockAcquire => {
-                self.handle_lock_acquire(conn_id, flags, stream_id, &req_payload, out)
+                self.handle_lock_acquire(conn_id, caller, flags, stream_id, &req_payload, out)
             }
-            Opcode::LockRelease => self.handle_lock_release(flags, &req_payload, out),
-            Opcode::LockRenew => self.handle_lock_renew(flags, &req_payload, out),
-            Opcode::LockCheck => self.handle_lock_check(flags, &req_payload, out),
+            Opcode::LockRelease => self.handle_lock_release(caller, flags, &req_payload, out),
+            Opcode::LockRenew => self.handle_lock_renew(caller, flags, &req_payload, out),
+            Opcode::LockCheck => self.handle_lock_check(caller, flags, &req_payload, out),
 
-            Opcode::FutureResolve => self.handle_future_resolve(flags, &req_payload, out),
+            Opcode::FutureResolve => self.handle_future_resolve(caller, flags, &req_payload, out),
             Opcode::FutureAwait => {
-                self.handle_future_await(conn_id, flags, stream_id, &req_payload, out)
+                self.handle_future_await(conn_id, caller, flags, stream_id, &req_payload, out)
             }
             Opcode::FutureSubscribe => {
-                self.handle_future_subscribe(conn_id, flags, stream_id, &req_payload, out)
+                self.handle_future_subscribe(conn_id, caller, flags, stream_id, &req_payload, out)
             }
             Opcode::FutureAckNotification => {
-                self.handle_future_ack_notification(flags, &req_payload, out)
+                self.handle_future_ack_notification(caller, flags, &req_payload, out)
             }
 
-            Opcode::SyncDictDelta => self.handle_sync_dict_delta(&req_payload, out),
-            Opcode::SyncCounterDelta => self.handle_sync_counter_delta(&req_payload, out),
+            Opcode::SyncDictDelta => self.handle_sync_dict_delta(caller, &req_payload, out),
+            Opcode::SyncCounterDelta => self.handle_sync_counter_delta(caller, &req_payload, out),
 
             Opcode::RingAppend | Opcode::QueuePut => unreachable!(),
         };
@@ -1983,6 +2081,7 @@ impl DataService {
     pub(crate) fn dispatch_durable_burst(
         &self,
         conn_id: u64,
+        caller: Caller,
         frames: &mut Vec<BufferedBurstFrame>,
         out_results: &mut Vec<(FrameHeader, Result<Vec<u8>, DataError>)>,
     ) {
@@ -2009,7 +2108,7 @@ impl DataService {
         let mut sync_resp_writer = BinWriter::with_capacity(1024);
 
         for (slot_idx, frame) in frames.drain(..).enumerate() {
-            match self.prepare_burst_frame(slot_idx, frame) {
+            match self.prepare_burst_frame(caller, slot_idx, frame) {
                 BurstPrepareResult::Pipelineable(item) => {
                     if !pending_run.is_empty()
                         && pending_run[0].entry.meta.object_id != item.entry.meta.object_id
@@ -2043,8 +2142,9 @@ impl DataService {
                         &mut max_sync_tok,
                         &shared_outputs,
                     );
-                    let (res, _recycled) = self.dispatch_frame_for_conn(
+                    let (res, _recycled) = self.dispatch_frame_for_caller(
                         conn_id,
+                        caller,
                         sync_frame.hdr.opcode,
                         sync_frame.hdr.flags,
                         sync_frame.hdr.stream_id,
@@ -2082,6 +2182,7 @@ impl DataService {
 
     fn prepare_burst_frame(
         &self,
+        caller: Caller,
         slot_idx: usize,
         frame: BufferedBurstFrame,
     ) -> BurstPrepareResult {
@@ -2099,7 +2200,12 @@ impl DataService {
                     Ok(p) => p,
                     Err(err) => return BurstPrepareResult::ImmediateErr(frame.hdr, err),
                 };
-                let entry = match self.lookup_object_kind(object_id, ObjectKind::Counter) {
+                let entry = match self.lookup_object_kind(
+                    caller,
+                    object_id,
+                    ObjectKind::Counter,
+                    Opcode::CounterAdd,
+                ) {
                     Ok(e) => e,
                     Err(err) => return BurstPrepareResult::ImmediateErr(frame.hdr, err),
                 };
@@ -2147,7 +2253,12 @@ impl DataService {
                     Ok(p) => p,
                     Err(err) => return BurstPrepareResult::ImmediateErr(frame.hdr, err),
                 };
-                let entry = match self.lookup_object_kind(object_id, ObjectKind::Dict) {
+                let entry = match self.lookup_object_kind(
+                    caller,
+                    object_id,
+                    ObjectKind::Dict,
+                    Opcode::DictPut,
+                ) {
                     Ok(e) => e,
                     Err(err) => return BurstPrepareResult::ImmediateErr(frame.hdr, err),
                 };
@@ -2186,7 +2297,12 @@ impl DataService {
                     Ok(p) => p,
                     Err(err) => return BurstPrepareResult::ImmediateErr(frame.hdr, err),
                 };
-                let entry = match self.lookup_object_kind(object_id, ObjectKind::Dict) {
+                let entry = match self.lookup_object_kind(
+                    caller,
+                    object_id,
+                    ObjectKind::Dict,
+                    Opcode::DictDelete,
+                ) {
                     Ok(e) => e,
                     Err(err) => return BurstPrepareResult::ImmediateErr(frame.hdr, err),
                 };
@@ -2217,7 +2333,12 @@ impl DataService {
                     Ok(p) => p,
                     Err(err) => return BurstPrepareResult::ImmediateErr(frame.hdr, err),
                 };
-                let entry = match self.lookup_object_kind(object_id, ObjectKind::Ring) {
+                let entry = match self.lookup_object_kind(
+                    caller,
+                    object_id,
+                    ObjectKind::Ring,
+                    Opcode::RingAppend,
+                ) {
                     Ok(e) => e,
                     Err(err) => return BurstPrepareResult::ImmediateErr(frame.hdr, err),
                 };
@@ -2245,7 +2366,12 @@ impl DataService {
                     Ok(p) => p,
                     Err(err) => return BurstPrepareResult::ImmediateErr(frame.hdr, err),
                 };
-                let entry = match self.lookup_object_kind(object_id, ObjectKind::Queue) {
+                let entry = match self.lookup_object_kind(
+                    caller,
+                    object_id,
+                    ObjectKind::Queue,
+                    Opcode::QueuePut,
+                ) {
                     Ok(e) => e,
                     Err(err) => return BurstPrepareResult::ImmediateErr(frame.hdr, err),
                 };
@@ -2999,10 +3125,16 @@ impl DataService {
         removed
     }
 
-    fn handle_create_or_open(&self, payload: &[u8], out: &mut BinWriter) -> Result<(), DataError> {
+    fn handle_create_or_open(
+        &self,
+        caller: Caller,
+        payload: &[u8],
+        out: &mut BinWriter,
+    ) -> Result<(), DataError> {
         let mut r = BinReader::new(payload);
         let req = CreateOrOpenReq::decode(&mut r)?;
         r.finish()?;
+        authorize(caller, &req.namespace, Opcode::CreateOrOpenObject)?;
         let resp = self.create_or_open_internal(req)?;
         resp.encode(out);
         Ok(())
@@ -3034,6 +3166,11 @@ impl DataService {
         }
 
         let ephemeral = req.name.is_empty();
+        if ephemeral && is_reserved_namespace(&req.namespace) {
+            return Err(DataError::InvalidArgument(
+                "ephemeral objects are not permitted in reserved namespaces".into(),
+            ));
+        }
         if req.home_region.is_empty() {
             req.home_region = self.cfg.region_name.clone();
         }
@@ -3165,6 +3302,7 @@ impl DataService {
             let meta = ObjectMeta {
                 object_id,
                 kind: req.kind,
+                reserved_namespace: is_reserved_namespace(&req.namespace),
                 namespace: req.namespace.clone(),
                 name: req.name.clone(),
                 ephemeral,
@@ -3227,19 +3365,32 @@ impl DataService {
         })
     }
 
-    fn handle_delete_object(&self, payload: &[u8], out: &mut BinWriter) -> Result<(), DataError> {
+    fn handle_delete_object(
+        &self,
+        caller: Caller,
+        payload: &[u8],
+        out: &mut BinWriter,
+    ) -> Result<(), DataError> {
         let mut r = BinReader::new(payload);
         let object_id = r.read_u64()?;
         r.finish()?;
 
-        let maybe_entry = {
+        let entry = {
             let cat = self.catalog.read().unwrap_or_else(|e| e.into_inner());
-            cat.by_id.get(&object_id).cloned()
-        };
-
-        let Some(entry) = maybe_entry else {
-            out.write_u8(0);
-            return Ok(());
+            let Some(entry) = cat.by_id.get(&object_id) else {
+                out.write_u8(0);
+                return Ok(());
+            };
+            if let Err(unauth) =
+                authorize_reserved(caller, entry.meta.reserved_namespace, Opcode::DeleteObject)
+            {
+                if can_read_reserved(caller) {
+                    return Err(unauth);
+                }
+                out.write_u8(0);
+                return Ok(());
+            }
+            Arc::clone(entry)
         };
 
         // Forward Global deletes to home_region FIRST and propagate errors (except NotFound)
@@ -3300,11 +3451,20 @@ impl DataService {
         Ok(())
     }
 
-    fn handle_list_objects(&self, payload: &[u8], out: &mut BinWriter) -> Result<(), DataError> {
+    fn handle_list_objects(
+        &self,
+        caller: Caller,
+        payload: &[u8],
+        out: &mut BinWriter,
+    ) -> Result<(), DataError> {
         let mut r = BinReader::new(payload);
         let namespace = r.read_str_slice()?;
         let kind_filter = r.read_u8()?;
         r.finish()?;
+
+        if !namespace.is_empty() {
+            authorize(caller, namespace, Opcode::ListObjects)?;
+        }
 
         let filter_kind = if kind_filter == 0 {
             None
@@ -3314,12 +3474,14 @@ impl DataService {
             })?)
         };
 
+        let allow_reserved = can_read_reserved(caller);
         let mut items: Vec<ObjectMeta> = {
             let cat = self.catalog.read().unwrap_or_else(|e| e.into_inner());
             cat.by_id
                 .values()
                 .filter(|e| {
-                    (namespace.is_empty() || e.meta.namespace == namespace)
+                    (allow_reserved || !e.meta.reserved_namespace)
+                        && (namespace.is_empty() || e.meta.namespace == namespace)
                         && filter_kind.is_none_or(|k| e.meta.kind == k)
                 })
                 .map(|e| e.meta.clone())
@@ -3439,6 +3601,7 @@ impl DataService {
 
     fn handle_ring_append_owned(
         &self,
+        caller: Caller,
         flags: u16,
         durable_flag: bool,
         payload: Vec<u8>,
@@ -3460,7 +3623,12 @@ impl DataService {
             Err(err) => return (Err(err), payload),
         };
 
-        let entry = match self.lookup_object_kind(object_id, ObjectKind::Ring) {
+        let entry = match self.lookup_object_kind(
+            caller,
+            object_id,
+            ObjectKind::Ring,
+            Opcode::RingAppend,
+        ) {
             Ok(e) => e,
             Err(err) => return (Err(err), payload),
         };
@@ -3543,6 +3711,7 @@ impl DataService {
     fn handle_ring_fetch(
         &self,
         conn_id: u64,
+        caller: Caller,
         flags: u16,
         stream_id: u64,
         payload: &[u8],
@@ -3557,7 +3726,11 @@ impl DataService {
         let wait_ms = r.read_u32()?;
         r.finish()?;
 
-        let entry = self.lookup_object_kind(object_id, ObjectKind::Ring)?;
+        let entry =
+            self.lookup_object_kind(caller, object_id, ObjectKind::Ring, Opcode::RingFetch)?;
+        if !reader_id.is_empty() {
+            authorize_reserved_write(caller, entry.meta.reserved_namespace, Opcode::RingFetch)?;
+        }
         if entry.is_remote_global(&self.cfg.region_name) {
             let resp = self.forward_object_op(&entry, Opcode::RingFetch, flags, payload)?;
             out.write_raw(&resp);
@@ -3589,6 +3762,7 @@ impl DataService {
 
     fn handle_ring_seek(
         &self,
+        caller: Caller,
         flags: u16,
         payload: &[u8],
         out: &mut BinWriter,
@@ -3599,7 +3773,8 @@ impl DataService {
         let target_seq = r.read_u64()?;
         r.finish()?;
 
-        let entry = self.lookup_object_kind(object_id, ObjectKind::Ring)?;
+        let entry =
+            self.lookup_object_kind(caller, object_id, ObjectKind::Ring, Opcode::RingSeek)?;
         if entry.is_remote_global(&self.cfg.region_name) {
             let resp = self.forward_object_op(&entry, Opcode::RingSeek, flags, payload)?;
             out.write_raw(&resp);
@@ -3617,6 +3792,7 @@ impl DataService {
 
     fn handle_ring_stats(
         &self,
+        caller: Caller,
         flags: u16,
         payload: &[u8],
         out: &mut BinWriter,
@@ -3625,7 +3801,8 @@ impl DataService {
         let object_id = r.read_u64()?;
         r.finish()?;
 
-        let entry = self.lookup_object_kind(object_id, ObjectKind::Ring)?;
+        let entry =
+            self.lookup_object_kind(caller, object_id, ObjectKind::Ring, Opcode::RingStats)?;
         if entry.is_remote_global(&self.cfg.region_name) {
             let resp = self.forward_object_op(&entry, Opcode::RingStats, flags, payload)?;
             out.write_raw(&resp);
@@ -3649,6 +3826,7 @@ impl DataService {
 
     fn handle_queue_put_owned(
         &self,
+        caller: Caller,
         flags: u16,
         durable_flag: bool,
         payload: Vec<u8>,
@@ -3663,10 +3841,11 @@ impl DataService {
             Err(err) => return (Err(err), payload),
         };
 
-        let entry = match self.lookup_object_kind(object_id, ObjectKind::Queue) {
-            Ok(e) => e,
-            Err(err) => return (Err(err), payload),
-        };
+        let entry =
+            match self.lookup_object_kind(caller, object_id, ObjectKind::Queue, Opcode::QueuePut) {
+                Ok(e) => e,
+                Err(err) => return (Err(err), payload),
+            };
         if entry.is_remote_global(&self.cfg.region_name) {
             let res = self
                 .forward_object_op(&entry, Opcode::QueuePut, flags, &payload)
@@ -3740,9 +3919,11 @@ impl DataService {
         (Ok(()), recycled)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn handle_queue_get(
         &self,
         conn_id: u64,
+        caller: Caller,
         flags: u16,
         durable_flag: bool,
         stream_id: u64,
@@ -3758,7 +3939,8 @@ impl DataService {
         let auto_ack = r.read_bool_u8("auto_ack")?;
         r.finish()?;
 
-        let entry = self.lookup_object_kind(object_id, ObjectKind::Queue)?;
+        let entry =
+            self.lookup_object_kind(caller, object_id, ObjectKind::Queue, Opcode::QueueGet)?;
         if entry.is_remote_global(&self.cfg.region_name) {
             let resp = self.forward_object_op(&entry, Opcode::QueueGet, flags, payload)?;
             out.write_raw(&resp);
@@ -3869,6 +4051,7 @@ impl DataService {
 
     fn handle_queue_ack(
         &self,
+        caller: Caller,
         flags: u16,
         durable_flag: bool,
         payload: &[u8],
@@ -3883,7 +4066,8 @@ impl DataService {
         }
         r.finish()?;
 
-        let entry = self.lookup_object_kind(object_id, ObjectKind::Queue)?;
+        let entry =
+            self.lookup_object_kind(caller, object_id, ObjectKind::Queue, Opcode::QueueAck)?;
         if entry.is_remote_global(&self.cfg.region_name) {
             let resp = self.forward_object_op(&entry, Opcode::QueueAck, flags, payload)?;
             out.write_raw(&resp);
@@ -3932,6 +4116,7 @@ impl DataService {
 
     fn handle_queue_nack(
         &self,
+        caller: Caller,
         flags: u16,
         payload: &[u8],
         out: &mut BinWriter,
@@ -3945,7 +4130,8 @@ impl DataService {
         }
         r.finish()?;
 
-        let entry = self.lookup_object_kind(object_id, ObjectKind::Queue)?;
+        let entry =
+            self.lookup_object_kind(caller, object_id, ObjectKind::Queue, Opcode::QueueNack)?;
         if entry.is_remote_global(&self.cfg.region_name) {
             let resp = self.forward_object_op(&entry, Opcode::QueueNack, flags, payload)?;
             out.write_raw(&resp);
@@ -3961,6 +4147,7 @@ impl DataService {
 
     fn handle_queue_stats(
         &self,
+        caller: Caller,
         flags: u16,
         payload: &[u8],
         out: &mut BinWriter,
@@ -3969,7 +4156,8 @@ impl DataService {
         let object_id = r.read_u64()?;
         r.finish()?;
 
-        let entry = self.lookup_object_kind(object_id, ObjectKind::Queue)?;
+        let entry =
+            self.lookup_object_kind(caller, object_id, ObjectKind::Queue, Opcode::QueueStatsV2)?;
         if entry.is_remote_global(&self.cfg.region_name) {
             let resp = self.forward_object_op(&entry, Opcode::QueueStatsV2, flags, payload)?;
             out.write_raw(&resp);
@@ -3996,6 +4184,7 @@ impl DataService {
 
     fn handle_dict_get(
         &self,
+        caller: Caller,
         flags: u16,
         stale_ok: bool,
         payload: &[u8],
@@ -4010,7 +4199,8 @@ impl DataService {
         }
         r.finish()?;
 
-        let entry = self.lookup_object_kind(object_id, ObjectKind::Dict)?;
+        let entry =
+            self.lookup_object_kind(caller, object_id, ObjectKind::Dict, Opcode::DictGet)?;
         let PrimitiveBody::Dict(ref dict) = entry.body else {
             unreachable!();
         };
@@ -4044,6 +4234,7 @@ impl DataService {
 
     fn handle_dict_put(
         &self,
+        caller: Caller,
         flags: u16,
         durable_flag: bool,
         payload: &[u8],
@@ -4066,7 +4257,8 @@ impl DataService {
         // Validate trailing bytes AND object kind BEFORE spilling anything to BlobStore!
         r.finish()?;
 
-        let entry = self.lookup_object_kind(object_id, ObjectKind::Dict)?;
+        let entry =
+            self.lookup_object_kind(caller, object_id, ObjectKind::Dict, Opcode::DictPut)?;
         let PrimitiveBody::Dict(ref dict) = entry.body else {
             unreachable!();
         };
@@ -4131,6 +4323,7 @@ impl DataService {
 
     fn handle_dict_delete(
         &self,
+        caller: Caller,
         flags: u16,
         durable_flag: bool,
         payload: &[u8],
@@ -4145,7 +4338,8 @@ impl DataService {
         }
         r.finish()?;
 
-        let entry = self.lookup_object_kind(object_id, ObjectKind::Dict)?;
+        let entry =
+            self.lookup_object_kind(caller, object_id, ObjectKind::Dict, Opcode::DictDelete)?;
         let PrimitiveBody::Dict(ref dict) = entry.body else {
             unreachable!();
         };
@@ -4187,6 +4381,7 @@ impl DataService {
 
     fn handle_dict_cas(
         &self,
+        caller: Caller,
         flags: u16,
         durable_flag: bool,
         payload: &[u8],
@@ -4209,7 +4404,8 @@ impl DataService {
             )));
         }
 
-        let entry = self.lookup_object_kind(object_id, ObjectKind::Dict)?;
+        let entry =
+            self.lookup_object_kind(caller, object_id, ObjectKind::Dict, Opcode::DictCas)?;
         let PrimitiveBody::Dict(ref dict) = entry.body else {
             unreachable!();
         };
@@ -4299,6 +4495,7 @@ impl DataService {
 
     fn handle_dict_keys(
         &self,
+        caller: Caller,
         flags: u16,
         stale_ok: bool,
         payload: &[u8],
@@ -4311,7 +4508,8 @@ impl DataService {
         let limit = r.read_u32()?;
         r.finish()?;
 
-        let entry = self.lookup_object_kind(object_id, ObjectKind::Dict)?;
+        let entry =
+            self.lookup_object_kind(caller, object_id, ObjectKind::Dict, Opcode::DictKeys)?;
         if entry.is_remote_global(&self.cfg.region_name) && !stale_ok {
             let resp = self.forward_object_op(&entry, Opcode::DictKeys, flags, payload)?;
             out.write_raw(&resp);
@@ -4333,6 +4531,7 @@ impl DataService {
 
     fn handle_dict_tx(
         &self,
+        caller: Caller,
         flags: u16,
         durable_flag: bool,
         payload: &[u8],
@@ -4379,7 +4578,7 @@ impl DataService {
         }
         r.finish()?;
 
-        let entry = self.lookup_object_kind(object_id, ObjectKind::Dict)?;
+        let entry = self.lookup_object_kind(caller, object_id, ObjectKind::Dict, Opcode::DictTx)?;
         let PrimitiveBody::Dict(ref dict) = entry.body else {
             unreachable!();
         };
@@ -4458,6 +4657,7 @@ impl DataService {
 
     fn handle_dict_len(
         &self,
+        caller: Caller,
         flags: u16,
         stale_ok: bool,
         payload: &[u8],
@@ -4467,7 +4667,8 @@ impl DataService {
         let object_id = r.read_u64()?;
         r.finish()?;
 
-        let entry = self.lookup_object_kind(object_id, ObjectKind::Dict)?;
+        let entry =
+            self.lookup_object_kind(caller, object_id, ObjectKind::Dict, Opcode::DictLen)?;
         if entry.is_remote_global(&self.cfg.region_name) && !stale_ok {
             let resp = self.forward_object_op(&entry, Opcode::DictLen, flags, payload)?;
             out.write_raw(&resp);
@@ -4482,6 +4683,7 @@ impl DataService {
 
     fn handle_dict_clear(
         &self,
+        caller: Caller,
         flags: u16,
         durable_flag: bool,
         payload: &[u8],
@@ -4491,7 +4693,8 @@ impl DataService {
         let object_id = r.read_u64()?;
         r.finish()?;
 
-        let entry = self.lookup_object_kind(object_id, ObjectKind::Dict)?;
+        let entry =
+            self.lookup_object_kind(caller, object_id, ObjectKind::Dict, Opcode::DictClear)?;
         let PrimitiveBody::Dict(ref dict) = entry.body else {
             unreachable!();
         };
@@ -4532,6 +4735,7 @@ impl DataService {
 
     fn handle_counter_add(
         &self,
+        caller: Caller,
         flags: u16,
         durable_flag: bool,
         payload: &[u8],
@@ -4542,7 +4746,8 @@ impl DataService {
         let delta = r.read_i64()?;
         r.finish()?;
 
-        let entry = self.lookup_object_kind(object_id, ObjectKind::Counter)?;
+        let entry =
+            self.lookup_object_kind(caller, object_id, ObjectKind::Counter, Opcode::CounterAdd)?;
         let PrimitiveBody::Counter(ref counter) = entry.body else {
             unreachable!();
         };
@@ -4588,6 +4793,7 @@ impl DataService {
 
     fn handle_counter_get(
         &self,
+        caller: Caller,
         flags: u16,
         stale_ok: bool,
         payload: &[u8],
@@ -4597,7 +4803,8 @@ impl DataService {
         let object_id = r.read_u64()?;
         r.finish()?;
 
-        let entry = self.lookup_object_kind(object_id, ObjectKind::Counter)?;
+        let entry =
+            self.lookup_object_kind(caller, object_id, ObjectKind::Counter, Opcode::CounterGet)?;
         let PrimitiveBody::Counter(ref counter) = entry.body else {
             unreachable!();
         };
@@ -4617,6 +4824,7 @@ impl DataService {
 
     fn handle_counter_set(
         &self,
+        caller: Caller,
         flags: u16,
         durable_flag: bool,
         payload: &[u8],
@@ -4627,7 +4835,8 @@ impl DataService {
         let value = r.read_i64()?;
         r.finish()?;
 
-        let entry = self.lookup_object_kind(object_id, ObjectKind::Counter)?;
+        let entry =
+            self.lookup_object_kind(caller, object_id, ObjectKind::Counter, Opcode::CounterSet)?;
         let PrimitiveBody::Counter(ref counter) = entry.body else {
             unreachable!();
         };
@@ -4664,6 +4873,7 @@ impl DataService {
 
     fn handle_counter_cas(
         &self,
+        caller: Caller,
         flags: u16,
         durable_flag: bool,
         payload: &[u8],
@@ -4675,7 +4885,8 @@ impl DataService {
         let new_value = r.read_i64()?;
         r.finish()?;
 
-        let entry = self.lookup_object_kind(object_id, ObjectKind::Counter)?;
+        let entry =
+            self.lookup_object_kind(caller, object_id, ObjectKind::Counter, Opcode::CounterCas)?;
         let PrimitiveBody::Counter(ref counter) = entry.body else {
             unreachable!();
         };
@@ -4728,6 +4939,7 @@ impl DataService {
     fn handle_lock_acquire(
         &self,
         conn_id: u64,
+        caller: Caller,
         flags: u16,
         stream_id: u64,
         payload: &[u8],
@@ -4743,7 +4955,13 @@ impl DataService {
         let wait_ms = r.read_u32()?;
         r.finish()?;
 
-        let entry = self.lookup_lock_object(object_id)?;
+        let entry = self.lookup_lock_object(caller, object_id, Opcode::LockAcquire)?;
+        let holder_session_id = parse_session_holder_id(holder_id);
+        if entry.meta.reserved_namespace && holder_session_id.is_some() {
+            return Err(DataError::InvalidArgument(
+                "session-bound lock holders are not permitted in reserved namespaces".into(),
+            ));
+        }
         if entry.is_remote_global(&self.cfg.region_name) {
             let resp = self.forward_object_op(&entry, Opcode::LockAcquire, flags, payload)?;
             out.write_raw(&resp);
@@ -4772,7 +4990,6 @@ impl DataService {
         // holders) and `durable_gate` ONLY during session validation + preview + WAL commit +
         // commit_acquire + attach_lock, NEVER while parked waiting for contention to clear!
         // Lock order: `fenced_session_gate` -> `entry.durable_gate` -> `self.sessions` / `lock`.
-        let holder_session_id = parse_session_holder_id(holder_id);
         let resp = loop {
             let _fenced_gate = holder_session_id.map(|_| {
                 self.fenced_session_gate
@@ -4849,6 +5066,7 @@ impl DataService {
 
     fn handle_lock_release(
         &self,
+        caller: Caller,
         flags: u16,
         payload: &[u8],
         out: &mut BinWriter,
@@ -4859,7 +5077,7 @@ impl DataService {
         let fencing_token = r.read_u64()?;
         r.finish()?;
 
-        let entry = self.lookup_lock_object(object_id)?;
+        let entry = self.lookup_lock_object(caller, object_id, Opcode::LockRelease)?;
         if entry.is_remote_global(&self.cfg.region_name) {
             let resp = self.forward_object_op(&entry, Opcode::LockRelease, flags, payload)?;
             out.write_raw(&resp);
@@ -4910,6 +5128,7 @@ impl DataService {
 
     fn handle_lock_renew(
         &self,
+        caller: Caller,
         flags: u16,
         payload: &[u8],
         out: &mut BinWriter,
@@ -4921,7 +5140,7 @@ impl DataService {
         let ttl_ms = r.read_u64()?;
         r.finish()?;
 
-        let entry = self.lookup_lock_object(object_id)?;
+        let entry = self.lookup_lock_object(caller, object_id, Opcode::LockRenew)?;
         if entry.is_remote_global(&self.cfg.region_name) {
             let resp = self.forward_object_op(&entry, Opcode::LockRenew, flags, payload)?;
             out.write_raw(&resp);
@@ -4965,6 +5184,7 @@ impl DataService {
 
     fn handle_lock_check(
         &self,
+        caller: Caller,
         flags: u16,
         payload: &[u8],
         out: &mut BinWriter,
@@ -4975,7 +5195,7 @@ impl DataService {
         let fencing_token = r.read_u64()?;
         r.finish()?;
 
-        let entry = self.lookup_lock_object(object_id)?;
+        let entry = self.lookup_lock_object(caller, object_id, Opcode::LockCheck)?;
         if entry.is_remote_global(&self.cfg.region_name) {
             let resp = self.forward_object_op(&entry, Opcode::LockCheck, flags, payload)?;
             out.write_raw(&resp);
@@ -4999,6 +5219,7 @@ impl DataService {
 
     fn handle_future_resolve(
         &self,
+        caller: Caller,
         flags: u16,
         payload: &[u8],
         out: &mut BinWriter,
@@ -5018,7 +5239,8 @@ impl DataService {
             )));
         }
 
-        let entry = self.lookup_object_kind(object_id, ObjectKind::Future)?;
+        let entry =
+            self.lookup_object_kind(caller, object_id, ObjectKind::Future, Opcode::FutureResolve)?;
         if entry.is_remote_global(&self.cfg.region_name) {
             let resp = self.forward_object_op(&entry, Opcode::FutureResolve, flags, payload)?;
             out.write_raw(&resp);
@@ -5055,6 +5277,7 @@ impl DataService {
     fn handle_future_await(
         &self,
         conn_id: u64,
+        caller: Caller,
         flags: u16,
         stream_id: u64,
         payload: &[u8],
@@ -5066,7 +5289,8 @@ impl DataService {
         let wait_ms = r.read_u32()?;
         r.finish()?;
 
-        let entry = self.lookup_object_kind(object_id, ObjectKind::Future)?;
+        let entry =
+            self.lookup_object_kind(caller, object_id, ObjectKind::Future, Opcode::FutureAwait)?;
         if entry.is_remote_global(&self.cfg.region_name) {
             let resp = self.forward_object_op(&entry, Opcode::FutureAwait, flags, payload)?;
             out.write_raw(&resp);
@@ -5100,6 +5324,7 @@ impl DataService {
     fn handle_future_subscribe(
         &self,
         conn_id: u64,
+        caller: Caller,
         flags: u16,
         stream_id: u64,
         payload: &[u8],
@@ -5112,7 +5337,12 @@ impl DataService {
         let wait_ms = r.read_u32()?;
         r.finish()?;
 
-        let entry = self.lookup_object_kind(object_id, ObjectKind::Future)?;
+        let entry = self.lookup_object_kind(
+            caller,
+            object_id,
+            ObjectKind::Future,
+            Opcode::FutureSubscribe,
+        )?;
         if entry.is_remote_global(&self.cfg.region_name) {
             let resp = self.forward_object_op(&entry, Opcode::FutureSubscribe, flags, payload)?;
             out.write_raw(&resp);
@@ -5176,6 +5406,7 @@ impl DataService {
 
     fn handle_future_ack_notification(
         &self,
+        caller: Caller,
         flags: u16,
         payload: &[u8],
         out: &mut BinWriter,
@@ -5185,7 +5416,12 @@ impl DataService {
         let delivery_id = r.read_u64()?;
         r.finish()?;
 
-        let entry = self.lookup_object_kind(object_id, ObjectKind::Future)?;
+        let entry = self.lookup_object_kind(
+            caller,
+            object_id,
+            ObjectKind::Future,
+            Opcode::FutureAckNotification,
+        )?;
         if entry.is_remote_global(&self.cfg.region_name) {
             let resp =
                 self.forward_object_op(&entry, Opcode::FutureAckNotification, flags, payload)?;
@@ -5216,7 +5452,12 @@ impl DataService {
     // Replication & Cross-Region Sync (0x07xx)
     // -----------------------------------------------------------------------
 
-    fn handle_sync_dict_delta(&self, payload: &[u8], out: &mut BinWriter) -> Result<(), DataError> {
+    fn handle_sync_dict_delta(
+        &self,
+        caller: Caller,
+        payload: &[u8],
+        out: &mut BinWriter,
+    ) -> Result<(), DataError> {
         let mut r = BinReader::new(payload);
         let namespace = r.read_string()?;
         let name = r.read_string()?;
@@ -5247,6 +5488,8 @@ impl DataService {
         }
         r.finish()?;
 
+        authorize(caller, &namespace, Opcode::SyncDictDelta)?;
+
         if name.is_empty() {
             return Err(DataError::InvalidArgument(
                 "SyncDictDelta requires a named Dict".into(),
@@ -5258,7 +5501,12 @@ impl DataService {
             namespace,
             name,
         ))?;
-        let entry = self.lookup_object_kind(opened.object_id, ObjectKind::Dict)?;
+        let entry = self.lookup_object_kind(
+            caller,
+            opened.object_id,
+            ObjectKind::Dict,
+            Opcode::SyncDictDelta,
+        )?;
         if entry.meta.consistency == Consistency::Global {
             return Err(DataError::InvalidArgument(
                 "SyncDictDelta cannot target a Consistency::Global Dict".into(),
@@ -5299,6 +5547,7 @@ impl DataService {
 
     fn handle_sync_counter_delta(
         &self,
+        caller: Caller,
         payload: &[u8],
         out: &mut BinWriter,
     ) -> Result<(), DataError> {
@@ -5320,6 +5569,8 @@ impl DataService {
         }
         r.finish()?;
 
+        authorize(caller, &namespace, Opcode::SyncCounterDelta)?;
+
         if name.is_empty() {
             return Err(DataError::InvalidArgument(
                 "SyncCounterDelta requires a named Counter".into(),
@@ -5331,7 +5582,12 @@ impl DataService {
             namespace,
             name,
         ))?;
-        let entry = self.lookup_object_kind(opened.object_id, ObjectKind::Counter)?;
+        let entry = self.lookup_object_kind(
+            caller,
+            opened.object_id,
+            ObjectKind::Counter,
+            Opcode::SyncCounterDelta,
+        )?;
         if entry.meta.consistency == Consistency::Global {
             return Err(DataError::InvalidArgument(
                 "SyncCounterDelta cannot target a Consistency::Global Counter".into(),
@@ -5655,6 +5911,7 @@ impl DataService {
             let meta = ObjectMeta {
                 object_id,
                 kind: req.kind,
+                reserved_namespace: is_reserved_namespace(&req.namespace),
                 namespace: req.namespace.clone(),
                 name: req.name.clone(),
                 ephemeral,
@@ -5778,6 +6035,7 @@ impl DataService {
                 let meta = ObjectMeta {
                     object_id,
                     kind: req.kind,
+                    reserved_namespace: is_reserved_namespace(&req.namespace),
                     namespace: req.namespace.clone(),
                     name: req.name.clone(),
                     ephemeral,
@@ -5867,7 +6125,7 @@ impl DataService {
                     items.push(self.spiller.decode_wal_value(&mut r)?);
                 }
                 r.finish()?;
-                if let Ok(entry) = self.lookup_object_kind(object_id, ObjectKind::Ring)
+                if let Ok(entry) = self.lookup_object_unchecked(object_id)
                     && let PrimitiveBody::Ring(ref ring) = entry.body
                 {
                     ring.append_batch(items);
@@ -5919,7 +6177,7 @@ impl DataService {
                         }
                     }
                 }
-                if let Ok(entry) = self.lookup_object_kind(object_id, ObjectKind::Ring)
+                if let Ok(entry) = self.lookup_object_unchecked(object_id)
                     && let PrimitiveBody::Ring(ref ring) = entry.body
                 {
                     ring.append_batch(items);
@@ -5935,7 +6193,7 @@ impl DataService {
                     items.push(self.spiller.decode_wal_value(&mut r)?);
                 }
                 r.finish()?;
-                if let Ok(entry) = self.lookup_object_kind(object_id, ObjectKind::Queue)
+                if let Ok(entry) = self.lookup_object_unchecked(object_id)
                     && let PrimitiveBody::Queue(ref q) = entry.body
                 {
                     q.replay_put_batch(first_seq, expire_at_ms, items, self.clock.now_ms());
@@ -5949,7 +6207,7 @@ impl DataService {
                     seqs.push(r.read_u64()?);
                 }
                 r.finish()?;
-                if let Ok(entry) = self.lookup_object_kind(object_id, ObjectKind::Queue)
+                if let Ok(entry) = self.lookup_object_unchecked(object_id)
                     && let PrimitiveBody::Queue(ref q) = entry.body
                 {
                     q.replay_expire_seqs(&seqs);
@@ -5963,7 +6221,7 @@ impl DataService {
                     seqs.push(r.read_u64()?);
                 }
                 r.finish()?;
-                if let Ok(entry) = self.lookup_object_kind(object_id, ObjectKind::Queue)
+                if let Ok(entry) = self.lookup_object_unchecked(object_id)
                     && let PrimitiveBody::Queue(ref q) = entry.body
                 {
                     q.replay_ack_seqs(&seqs);
@@ -5980,7 +6238,7 @@ impl DataService {
                     pairs.push((k, v));
                 }
                 r.finish()?;
-                if let Ok(entry) = self.lookup_object_kind(object_id, ObjectKind::Dict)
+                if let Ok(entry) = self.lookup_object_unchecked(object_id)
                     && let PrimitiveBody::Dict(ref d) = entry.body
                 {
                     d.put_batch(pairs, now_ms);
@@ -5995,7 +6253,7 @@ impl DataService {
                     keys.push(r.read_bytes_vec()?);
                 }
                 r.finish()?;
-                if let Ok(entry) = self.lookup_object_kind(object_id, ObjectKind::Dict)
+                if let Ok(entry) = self.lookup_object_unchecked(object_id)
                     && let PrimitiveBody::Dict(ref d) = entry.body
                 {
                     d.delete_batch(&keys, now_ms);
@@ -6005,7 +6263,7 @@ impl DataService {
                 let object_id = r.read_u64()?;
                 let now_ms = r.read_u64()?;
                 r.finish()?;
-                if let Ok(entry) = self.lookup_object_kind(object_id, ObjectKind::Dict)
+                if let Ok(entry) = self.lookup_object_unchecked(object_id)
                     && let PrimitiveBody::Dict(ref d) = entry.body
                 {
                     d.clear(now_ms);
@@ -6032,7 +6290,7 @@ impl DataService {
                     });
                 }
                 r.finish()?;
-                if let Ok(entry) = self.lookup_object_kind(object_id, ObjectKind::Dict)
+                if let Ok(entry) = self.lookup_object_unchecked(object_id)
                     && let PrimitiveBody::Dict(ref d) = entry.body
                 {
                     let _ = d.merge_delta(deltas, &self.spiller);
@@ -6061,7 +6319,7 @@ impl DataService {
                 }
                 r.finish()?;
                 // Apply atomically with a SINGLE version bump!
-                if let Ok(entry) = self.lookup_object_kind(object_id, ObjectKind::Dict)
+                if let Ok(entry) = self.lookup_object_unchecked(object_id)
                     && let PrimitiveBody::Dict(ref d) = entry.body
                 {
                     d.apply_prepared_tx(ops, now_ms);
@@ -6071,7 +6329,7 @@ impl DataService {
                 let object_id = r.read_u64()?;
                 let value = r.read_i64()?;
                 r.finish()?;
-                if let Ok(entry) = self.lookup_object_kind(object_id, ObjectKind::Counter)
+                if let Ok(entry) = self.lookup_object_unchecked(object_id)
                     && let PrimitiveBody::Counter(ref c) = entry.body
                 {
                     let _ = c.set(value);
@@ -6081,7 +6339,7 @@ impl DataService {
                 let object_id = r.read_u64()?;
                 let delta = r.read_i64()?;
                 r.finish()?;
-                if let Ok(entry) = self.lookup_object_kind(object_id, ObjectKind::Counter)
+                if let Ok(entry) = self.lookup_object_unchecked(object_id)
                     && let PrimitiveBody::Counter(ref c) = entry.body
                 {
                     let _ = c.add(delta);
@@ -6102,7 +6360,7 @@ impl DataService {
                     });
                 }
                 r.finish()?;
-                if let Ok(entry) = self.lookup_object_kind(object_id, ObjectKind::Counter)
+                if let Ok(entry) = self.lookup_object_unchecked(object_id)
                     && let PrimitiveBody::Counter(ref c) = entry.body
                 {
                     c.merge_delta(&slots);
@@ -6118,7 +6376,7 @@ impl DataService {
                 let ttl_ms = r.read_u64()?;
                 let now_ms = r.read_u64()?;
                 r.finish()?;
-                if let Ok(entry) = self.lookup_lock_object(object_id)
+                if let Ok(entry) = self.lookup_object_unchecked(object_id)
                     && let PrimitiveBody::Lock(ref l) = entry.body
                     && let Ok(resp) = l.replay_grant(holder_id, mode, ttl_ms, now_ms)
                     && let Some(sid) = parse_session_holder_id(holder_id)
@@ -6136,7 +6394,7 @@ impl DataService {
                 let ttl_ms = r.read_u64()?;
                 let now_ms = r.read_u64()?;
                 r.finish()?;
-                if let Ok(entry) = self.lookup_lock_object(object_id)
+                if let Ok(entry) = self.lookup_object_unchecked(object_id)
                     && let PrimitiveBody::Lock(ref l) = entry.body
                 {
                     let _ = l.replay_renew(holder_id, fencing_token, ttl_ms, now_ms);
@@ -6148,7 +6406,7 @@ impl DataService {
                 let fencing_token = r.read_u64()?;
                 let now_ms = r.read_u64()?;
                 r.finish()?;
-                if let Ok(entry) = self.lookup_lock_object(object_id)
+                if let Ok(entry) = self.lookup_object_unchecked(object_id)
                     && let PrimitiveBody::Lock(ref l) = entry.body
                     && let Ok(0) = l.replay_release(holder_id, fencing_token, now_ms)
                     && let Some(sid) = parse_session_holder_id(holder_id)
@@ -6166,7 +6424,7 @@ impl DataService {
                 let error_code = r.read_u32()?;
                 let payload = self.spiller.decode_wal_value(&mut r)?;
                 r.finish()?;
-                if let Ok(entry) = self.lookup_object_kind(object_id, ObjectKind::Future)
+                if let Ok(entry) = self.lookup_object_unchecked(object_id)
                     && let PrimitiveBody::Future(ref f) = entry.body
                 {
                     f.replay_resolve(resolved_at_ms, is_error, error_code, payload);
@@ -6177,7 +6435,7 @@ impl DataService {
                 let subscriber_id = r.read_string()?;
                 let delivery_id = r.read_u64()?;
                 r.finish()?;
-                if let Ok(entry) = self.lookup_object_kind(object_id, ObjectKind::Future)
+                if let Ok(entry) = self.lookup_object_unchecked(object_id)
                     && let PrimitiveBody::Future(ref f) = entry.body
                 {
                     f.replay_subscriber(subscriber_id, delivery_id);
@@ -6187,7 +6445,7 @@ impl DataService {
                 let object_id = r.read_u64()?;
                 let delivery_id = r.read_u64()?;
                 r.finish()?;
-                if let Ok(entry) = self.lookup_object_kind(object_id, ObjectKind::Future)
+                if let Ok(entry) = self.lookup_object_unchecked(object_id)
                     && let PrimitiveBody::Future(ref f) = entry.body
                 {
                     f.ack_notification(delivery_id);
@@ -7241,5 +7499,172 @@ mod tests {
         drop(restored_srv);
         drop(cli);
         drop(server);
+    }
+
+    #[test]
+    fn try_ring_fetch_or_park_enforces_reserved_role_and_reader_id_rules() {
+        use crate::ring::RingWaiterHandle;
+        use rvisor_infra_svid::SvidRoleKind;
+
+        struct NoopWaiter;
+        impl RingWaiterHandle for NoopWaiter {
+            fn is_cancelled(&self) -> bool {
+                false
+            }
+            fn complete(self: Box<Self>, _res: Result<Vec<u8>, DataError>) {}
+        }
+
+        let encode_fetch = |object_id: u64,
+                            reader_id: &str,
+                            from_seq: u64,
+                            max_items: u32,
+                            max_bytes: u32,
+                            wait_ms: u32| {
+            let mut w = BinWriter::with_capacity(64);
+            w.write_u64(object_id);
+            w.write_str(reader_id);
+            w.write_u64(from_seq);
+            w.write_u32(max_items);
+            w.write_u32(max_bytes);
+            w.write_u32(wait_ms);
+            w.into_vec()
+        };
+
+        let svc = DataService::in_memory();
+        let ring = svc
+            .create_or_open_internal(CreateOrOpenReq::named(
+                ObjectKind::Ring,
+                "rvisor.control",
+                "ctrl-ring",
+            ))
+            .expect("create reserved ring");
+
+        let mut out = BinWriter::with_capacity(256);
+
+        let call_must_not_park = |caller: Caller, payload: &[u8], out: &mut BinWriter| {
+            let mut parked = false;
+            let res = svc
+                .try_ring_fetch_or_park::<_, ()>(
+                    caller,
+                    0,
+                    payload,
+                    out,
+                    |reader_id, from_seq, start_seq, item_limit, byte_budget, deadline, spiller| {
+                        parked = true;
+                        Ok(AsyncRingWaiter {
+                            conn_id: 1,
+                            stream_id: 1,
+                            reader_id,
+                            from_seq,
+                            start_seq,
+                            item_limit,
+                            byte_budget,
+                            deadline,
+                            spiller,
+                            handle: Box::new(NoopWaiter),
+                        })
+                    },
+                )
+                .unwrap();
+            assert!(!parked, "refused or ready call must not park a waiter");
+            res
+        };
+
+        let expect_refused = |res: Result<TryRingFetch, DataError>, ctx: &str| match res {
+            Err(e) => e,
+            Ok(_) => panic!("{ctx}: expected refusal, got Ok"),
+        };
+
+        // Empty ring with wait_ms = 5_000: refused callers must fail immediately without parking.
+        for reader_id in ["", "w-cur"] {
+            let payload = encode_fetch(ring.object_id, reader_id, 0, 10, 4096, 5_000);
+            let err = expect_refused(
+                call_must_not_park(Caller::Role(SvidRoleKind::Worker), &payload, &mut out),
+                "worker try_ring_fetch_or_park",
+            );
+            assert_eq!(err.status_code(), StatusCode::NotFound);
+        }
+        let named_wait = encode_fetch(ring.object_id, "api-cur", 0, 10, 4096, 5_000);
+        let err = expect_refused(
+            call_must_not_park(
+                Caller::Role(SvidRoleKind::Autoscaler),
+                &named_wait,
+                &mut out,
+            ),
+            "autoscaler named try_ring_fetch_or_park",
+        );
+        assert_eq!(err.status_code(), StatusCode::Unauthorized);
+        let msg = err.to_string();
+        assert!(msg.contains("autoscaler") && msg.contains("reserved"));
+
+        // Append two entries and let `api` advance `"api-cur"` to seq 1.
+        let mut append_req = BinWriter::with_capacity(32);
+        append_req.write_u64(ring.object_id);
+        append_req.write_u32(2);
+        append_req.write_bytes(b"e0");
+        append_req.write_bytes(b"e1");
+        let (res, _) = svc.dispatch_frame_for_caller(
+            1,
+            Caller::Role(SvidRoleKind::Api),
+            Opcode::RingAppend,
+            0,
+            1,
+            append_req.into_vec(),
+            &mut out,
+        );
+        res.expect("api append");
+
+        let api_fetch_one = encode_fetch(ring.object_id, "api-cur", u64::MAX, 1, 4096, 0);
+        assert!(matches!(
+            call_must_not_park(Caller::Role(SvidRoleKind::Api), &api_fetch_one, &mut out),
+            Ok(TryRingFetch::Ready)
+        ));
+
+        // Non-empty ring: worker still gets NotFound; autoscaler with reader_id gets Unauthorized;
+        // autoscaler with empty reader_id and explicit from_seq reads without moving api's cursor.
+        for reader_id in ["", "api-cur"] {
+            let payload = encode_fetch(ring.object_id, reader_id, 0, 10, 4096, 0);
+            let err = expect_refused(
+                call_must_not_park(Caller::Role(SvidRoleKind::Worker), &payload, &mut out),
+                "worker non-empty try_ring_fetch_or_park",
+            );
+            assert_eq!(err.status_code(), StatusCode::NotFound);
+        }
+
+        let as_named = encode_fetch(ring.object_id, "api-cur", 0, 10, 4096, 0);
+        let err = expect_refused(
+            call_must_not_park(Caller::Role(SvidRoleKind::Autoscaler), &as_named, &mut out),
+            "autoscaler named non-empty try_ring_fetch_or_park",
+        );
+        assert_eq!(err.status_code(), StatusCode::Unauthorized);
+
+        let as_anon = encode_fetch(ring.object_id, "", 0, 10, 4096, 0);
+        assert!(matches!(
+            call_must_not_park(Caller::Role(SvidRoleKind::Autoscaler), &as_anon, &mut out),
+            Ok(TryRingFetch::Ready)
+        ));
+        let mut r = BinReader::new(out.as_slice());
+        assert_eq!(r.read_u64().unwrap(), 2);
+        assert_eq!(r.read_u64().unwrap(), 2);
+        assert_eq!(r.read_u32().unwrap(), 2);
+        assert_eq!(r.read_u64().unwrap(), 0);
+        assert_eq!(r.read_bytes_slice().unwrap(), b"e0");
+        assert_eq!(r.read_u64().unwrap(), 1);
+        assert_eq!(r.read_bytes_slice().unwrap(), b"e1");
+        r.finish().unwrap();
+
+        // `api`'s cursor for `"api-cur"` must still be at seq 1.
+        let api_fetch_next = encode_fetch(ring.object_id, "api-cur", u64::MAX, 10, 4096, 0);
+        assert!(matches!(
+            call_must_not_park(Caller::Role(SvidRoleKind::Api), &api_fetch_next, &mut out),
+            Ok(TryRingFetch::Ready)
+        ));
+        let mut r = BinReader::new(out.as_slice());
+        assert_eq!(r.read_u64().unwrap(), 2);
+        assert_eq!(r.read_u64().unwrap(), 2);
+        assert_eq!(r.read_u32().unwrap(), 1);
+        assert_eq!(r.read_u64().unwrap(), 1);
+        assert_eq!(r.read_bytes_slice().unwrap(), b"e1");
+        r.finish().unwrap();
     }
 }
