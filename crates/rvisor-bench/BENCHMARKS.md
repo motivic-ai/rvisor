@@ -7886,43 +7886,55 @@ cleanup: ok (terminated=36043/36043, remaining=0, in_doubt=0, errors=0)
 
 </details>
 
-### Follow-up, 2026-12-02: the unanswered renewals wait in the scheduler's session backlog
+### Follow-up, 2026-12-02: in three calibrations the scheduler's reader waited on a full session backlog before it read a renewal
 
 Three more runs of the `res-100k` cell on the same day, each three grids back to back, to find where a renewal's
-answer spends the time the follow-up above could not place. In every step where a worker fenced, the worker had
-handled each frame the moment it was read. In the one run whose scheduler could say so, the scheduler's reader had
-waited 27 to 43 s for room in that worker's full session backlog before it reached the first late renewal.
+answer spends the time the follow-up above could not place. Two of the runs print, on each fence line, how long
+the last frame the worker handled had waited and what was queued behind it: zero and nothing on all 57. The third
+run's scheduler could report its reader's waits: in each of its three calibrations, before the first renewal the
+line reports for a worker, the reader had spent 26.8 to 42.6 s in all waiting for room in that worker's full
+session backlog. No run here ran `res-100k` with that scheduler line, and none isolates the dashboard's reads.
 
 - **Commits:** three trees. In each, stack and harness are the same checkout.
   - Run A: `main` at `256ab993`, which has the four lines of #2226 on the scheduler's standard error (a state wait,
     a hand-off into a full session backlog, a placement pass and a frame write, each printed when one of them took
     a second or more and returned).
-  - Run B: `main` at `451417ed` plus the null worker change that came with this section, as it then was: it adds
+  - Run B: `main` at `451417ed` plus the first null worker commit of #2413 (`cdea5f21` on its branch), which adds
     `inbound_wait_ms` and `inbound_backlog` to the null worker's `self_fence` and `renewal` lines.
   - Run C: the head of #2394, `11f358ec` (`main` at `216caaaf` plus a fifth scheduler line, below), merged with
-    the whole null worker change that came with this section, which also adds `sent_frames`. The two sides touch
-    different crates. #2394 was not on `main` when this was written.
+    that commit and the next of #2413 (`3ab7c5dd`), which adds `sent_frames`. The two sides touch different
+    crates. #2394 was not on `main` when this was written.
 - **Command:** at each tree, `cargo build --release -p rvisor -p rvisor-bench -p rvisor-infra-api -p
   rvisor-infra-scheduler -p rvisor-infra-data -p rvisor-worker`, then for each grid `bash
   crates/rvisor-bench/dashboard_load/grid.sh --calibrate target/release <out> 3 res-100k` with an `<out>` that
   does not exist yet. A grid whose calibration exits 1 stops there. The tables are computed from the driver's status
-  lines, `grep -h " self_fence " <out>/*.logs/rvisor-bench-null-worker-*.err` and
-  `<out>/*.logs/rvisor-infra-scheduler.err`, all raw below. The times in the second table are from a watcher that
-  stamped each line of those files with the wall clock as it was written; the watcher is not committed, so those
-  times are a claim.
+  lines, `grep -h " self_fence " <out>/*.logs/rvisor-bench-null-worker-*.err`,
+  `<out>/*.logs/rvisor-infra-scheduler.err` and, for the harness's write counts, the last record of
+  `<out>/calibrate.jsonl`, all raw below. One row of the second table, "printed at", is not in those: it is from a
+  watcher that stamped each line of the log files with the wall clock as it was written, with the stamp of the
+  first worker's `join` line as zero. The watcher is not committed, so that row is a claim, and so is anything
+  that compares it with a worker's own `t_ms`, which counts from that worker's start (the `join` lines of these
+  runs say `t_ms` 0 to 10).
 - **Toolchain and profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, release; Python 3.12.3.
 - **Machine:** the same as above (192 vCPUs, Intel Xeon 6975P-C, x86-64, Linux 7.0.0), shared: the 1-minute load
   average at the start of a step was between 10.4 and 58.3.
 - **Stack:** one API, one scheduler (one voter), eight null workers; lease 30,000 ms and fence margin 5,000 ms.
-- **The worker's fields,** by reading `null_worker.rs`: a reader thread does nothing but read frames from the
-  control-plane socket and queue them, stamping each as it is read. `inbound_wait_ms` is how long the frame being
-  handled waited between that stamp and the main loop taking it; `inbound_backlog` is how many read frames were
-  still queued behind it; `sent_frames` is every frame the worker has written to the scheduler since it joined,
-  renewals included. A `self_fence` line carries the values of the last frame handled before the fence.
+- **The worker's fields,** by reading `null_worker.rs`. A reader thread reads whole frames from the control-plane
+  socket, decodes them and queues them, stamping each after it is decoded. `inbound_wait_ms` is the time from that
+  stamp to the main loop taking the frame, in whole milliseconds, so 0 is anything under 1 ms; it does not include
+  time the bytes spent in the socket or the reader spent descheduled before the stamp. `inbound_backlog` is how
+  many frames the reader had counted that the main loop had not yet taken, which can include one it has not
+  queued yet. Both are a sample of one frame. A fence that a timer fires carries the sample of the last
+  control-plane frame handled, however long ago that was, or the initial zeros; a fence inside a reply's handler
+  carries that reply's. `sent_frames` is cumulative: the frames handed to a flush towards the scheduler since the
+  join, renewals included, counted before the batch is encoded and written, and a line carries the count before
+  the flush that follows it.
 - **The scheduler's fifth line** (#2394): one reader thread per worker takes frames off the socket in order,
   answers a renewal itself, and hands every other frame to that worker's session thread through a queue of 4,096
   frames, waiting when it is full. The reader sums the time it waited for room, and the frames it handed over that
   way, since the last renewal it read, and prints both when it reads a renewal and the sum is a second or more.
+  The sum is of completed waits between two renewals read; it is not the time one renewal request spent in
+  flight, and it can include waiting from before that request was sent.
 
 Every step, in order. "Scheduler lines" counts the fifth line, then every other line on the scheduler's standard
 error.
@@ -7947,39 +7959,59 @@ error.
 
 - **Run A:** workers fenced in four of six steps and the scheduler printed none of #2226's four lines. Its one line
   is a `slow wal batch` of 168 ms.
-- **Run B:** all 33 fences over five steps have `inbound_wait_ms=0` and `inbound_backlog=0`, so when a worker
-  fenced with 7 to 14 renewals unanswered, no answer had reached its socket. The scheduler's nine lines are seven
+- **Run B:** all 33 fence lines over five steps say `inbound_wait_ms=0` and `inbound_backlog=0`, with 7 to 14
+  renewals pending. That is what the lines say; they are one sample per fence and not a trace of each frame, so
+  they do not by themselves show when an answer reached the worker's socket. The scheduler's nine lines are seven
   `slow wal batch` lines (100 to 269 ms) and two `slow log write append_exit` lines (288 and 317 ms) from the log
   path, and none of #2226's four.
-- **Run C:** no calibration held, so no `res-100k` step ran. All 24 fences again have `inbound_wait_ms=0` and
-  `inbound_backlog=0`, and the fifth line printed for every worker in every grid:
+- **Run C:** every calibration exited 1, so no `res-100k` step ran. All 24 fence lines again say
+  `inbound_wait_ms=0` and `inbound_backlog=0`, and the fifth line printed for every worker in every grid:
 
 | | grid 1 | grid 2 | grid 3 |
 |---|---|---|---|
-| fences, seconds since the join | 225.0 | 187.5 | 112.5 |
-| first line of each worker printed at | 242.7 to 246.7 s | 199.4 to 207.3 s | 120.5 to 132.6 s |
+| fences, `t_ms` on each worker's own clock | 225,001 | 187,501 | 112,500 |
+| first line of each worker printed at (watcher's clock; a claim) | 242.7 to 246.7 s | 199.4 to 207.3 s | 120.5 to 132.6 s |
 | first line: frames ahead of the renewal | 6,596 to 7,621 | 4,235 to 6,107 | 3,700 to 5,461 |
 | first line: waited for room | 37.8 to 42.6 s | 29.9 to 40.2 s | 26.8 to 42.1 s |
-| first line: frames divided by wait | 174 to 179 per s | 140 to 152 per s | 127 to 144 per s |
-| later lines (15, 21, 31 of them): frames divided by wait | 266 to 405 per s | 193 to 312 per s | 90 to 451 per s |
-| harness writes in the step (seeded and churn attempted) | 254,976 | 185,154 | 73,241 |
+| first line: frames divided by that wait | 174 to 179 per s | 140 to 152 per s | 127 to 144 per s |
+| later lines (15, 21, 31 of them): frames divided by their wait | 266 to 405 per s | 193 to 312 per s | 90 to 451 per s |
+| harness writes in the whole step (`seeded_count` plus `churn_attempted_events`) | 254,976 | 185,154 | 73,241 |
 | `sent_frames`, sum over the eight workers | 659,126 | 500,857 | 288,903 |
 
   The three other scheduler lines of run C are in grid 3: `slow wal batch` 116 ms and 152 ms, and `slow log write
   append_exit` 264 ms.
 
-**What is decided.** The null worker is not where a renewal's answer waits: it handles each frame as it is read
-(runs B and C, 57 fences, every one with no wait and nothing queued). In run C the scheduler's reader reached each
-worker's first late renewal after 27 to 43 s of waiting for room in a full session backlog, which is longer than
-the 25 s between a grant and its fence, and printed the line 8 to 22 s after the workers had fenced. A step of this cell that fails
-with fenced workers is therefore measuring that backlog, not the dashboard's read path.
+**What is decided.** Only this, for run C's three calibrations: all eight workers fenced in each, and for every
+worker the scheduler's reader reported that, since the renewal it had read before, it had waited 26.8 to 42.6 s
+in all for room in that worker's full session backlog, with 3,700 to 7,621 frames handed over ahead of the next
+renewal. Each of those sums is longer than the 25 s a worker allows between a grant and its fence. That is enough
+to make the full backlog the first thing to remove, and not enough to say it is the only cause.
 
-**What is open.** Run C is three calibrations on a busy host (load 19.7 to 47.1 at their starts) and no `res-100k`
-step, at a scheduler head that is not on `main`. The fifth line sums only the reader's waits for room: it does not
-time a renewal that is late with the backlog not full, and runs A and B, which had no such line to print, cannot
-say what theirs were. The session thread's rate with its backlog full (127 to 179 frames a second over the long
-wait) is frames divided by the reader's wait, not a measurement of the thread. Whether the cell holds once the
-reader no longer waits at 4,096 frames is the next run, on the scheduler change that follows #2394.
+**What is open.**
+
+- Runs A and B ran `res-100k` and fenced, with no fifth line to print; nothing here says what their readers
+  waited. Run C had the line and ran no `res-100k` step, on a busy host (load 19.7, 38.1 and 47.1 at its
+  calibrations' starts), at a scheduler head that is not on `main`.
+- The 57 zero samples of runs B and C are consistent with the worker handling frames promptly and do not prove
+  it: each is the last frame handled before a timer fired.
+- The order of events across processes. By the watcher's stamps the first line of each worker appeared 8 to 22 s
+  after the fences; that compares two clocks and an uncommitted watcher, and the scheduler queues the line for a
+  separate writer after it has answered.
+- The fifth line sums only the reader's waits for room. It does not time a renewal that is late with the backlog
+  not full, the reply's way back, or one request.
+- "Frames divided by wait" (127 to 179 a second on the first lines) is a ratio on the reader's side: the frames it
+  handed over while the queue was full, over the time it waited to do so. It leaves out the time between waits
+  and is not the session thread's throughput.
+- Whether the cell holds once the reader no longer waits at 4,096 frames, and what this cell's failing steps
+  measure about the dashboard's reads, which no run here separates from the backlog.
+
+The last record of each `calibrate.jsonl` of run C, cut to the fields the second table uses:
+
+```
+out-1/calibrate: {"type": "complete", "window_s": 221.92405548109673, "seeded_count": 10000, "seed_failures": 0, "churn_intended_events": 247500, "churn_attempted_events": 244976, "churn_succeeded_events": 242647, "churn_failed_events": 2329}
+out-2/calibrate: {"type": "complete", "window_s": 186.41969462181441, "seeded_count": 10000, "seed_failures": 0, "churn_intended_events": 175750, "churn_attempted_events": 175154, "churn_succeeded_events": 172298, "churn_failed_events": 2856}
+out-3/calibrate: {"type": "complete", "window_s": 110.56780770304613, "seeded_count": 10000, "seed_failures": 0, "churn_intended_events": 63250, "churn_attempted_events": 63241, "churn_succeeded_events": 61023, "churn_failed_events": 2218}
+```
 
 Raw driver status lines, run A (`256ab993`):
 
