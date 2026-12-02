@@ -161,6 +161,33 @@ mod x86_64_linux {
         assert_eq!(reasons.next(), None, "{stderr}");
     }
 
+    /// Two descriptors beyond the standard three are enough to open `/dev/kvm` and a
+    /// `userfaultfd` by either route, and not enough for a VM with a vCPU.
+    #[test]
+    fn probe_says_kvm_0_when_it_cannot_create_a_machine() {
+        let userfaultfd = super::common::missing_watch_available();
+        let child = Command::new("sh")
+            .args(["-c", "ulimit -n 5 && exec \"$0\" --probe"])
+            .arg(monitor_bin())
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn sh");
+        let (status, stdout, stderr) = ChildGuard { child: Some(child) }
+            .wait_with_deadline(Instant::now() + EXIT_WAIT_DEADLINE);
+        assert_eq!(status.code(), Some(0), "{stderr}");
+        assert_eq!(
+            stdout,
+            format!("kvm=0 userfaultfd={} arch=x86_64\n", u8::from(userfaultfd)),
+            "{stderr}"
+        );
+        assert!(
+            stderr.starts_with("rvisor-vivid-monitor: kvm: "),
+            "{stderr}"
+        );
+    }
+
     fn kvm_and_fixture() -> Option<(PathBuf, PathBuf)> {
         if !kvm_available() {
             eprintln!("skipping Vivid monitor test: /dev/kvm is not available on this host");
