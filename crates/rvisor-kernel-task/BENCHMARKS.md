@@ -265,3 +265,37 @@ green_pool (P=4)               |    10000 |      367.8 |      590.4 |      651.3
 --------------------------------------------------------------------------------------------------------
 Note: os_thread STWCoordinator caps at N=255 (QuiescenceDomain::MAX_REGISTERED_THREADS=256, minus 1 caller slot).
 ```
+
+---
+
+## `set_blocked_mask` with the retarget check (issue 2218, commit `6d91ef16`)
+
+What a mask change pays for offering a group-pending signal it has just blocked to the group's other sleepers (`TaskTables::set_blocked_mask` calling `retarget_group_pending`): when at least one bit is newly blocked, a `SeqCst` fence, the lookup of the task's thread group and one load of the group's pending summary. With nothing pending for the group that is all; the walk of the group's threads under the signal lock runs only when a newly blocked bit is pending, and is not measured here.
+
+- **Command:** `cargo bench -p rvisor-kernel-task --bench signal_lock` (BENCH 6), three invocations back to back
+- **Commit:** `6d91ef1659aa4393bab311f158ef88ee406ac7b3`
+- **Toolchain & build profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `cargo 1.100.0 (3acc79c0c 2026-11-05)`, `bench` profile
+- **Machine:** shared virtual machine, Intel Xeon 6975P-C, 192 vCPUs, `x86_64`, Ubuntu 24.04, Linux `7.0.0-1017-aws`; other builds and tests were running on it (load average about 15)
+- **Exit status:** `0`, three times
+- **Aggregation:** 5 timed trials of 2,000,000 calls per case in one invocation, `median [min .. max]` ns per call; both cases in the same binary and the same invocation
+
+| Case | Run 1 | Run 2 | Run 3 |
+|---|---|---|---|
+| same mask twice (no bit newly blocked) | 2.02 [2.01 .. 2.02] | 2.02 [2.01 .. 2.02] | 2.02 [2.00 .. 2.02] |
+| block, unblock (every other call newly blocks) | 5.11 [5.11 .. 5.15] | 5.08 [5.07 .. 5.08] | 5.08 [5.07 .. 5.09] |
+
+**Decided:** the check stays unconditional on a newly blocked bit, with no gate for a group of one thread. The alternating case costs 3.06 to 3.09 ns per call more than the same-mask case across the three runs; no case moved by more than 0.08 ns within or between runs. Half of its calls newly block, so a call that newly blocks pays about 6 ns for the check if the unblocking half costs what the same-mask call does; that split is inferred, not measured separately.
+
+> **Not measured:** arm64, where the fence is a different instruction; a mask change with a newly blocked bit pending for the group (the lock and the walk); this code before the change, since the same-mask case is the baseline in the same binary.
+
+### Raw Output (run 1 of 3 at `6d91ef16`, BENCH 6; BENCH 1 to 5 ran in the same invocation and are not re-recorded)
+
+```text
+rvisor-kernel-task R4/R6 Benchmarks
+Host OS/arch: linux / x86_64, available_parallelism=192
+Trials per config: 5 (reporting median [min..max] ns/op wall-time per total ops)
+
+=== BENCH 6: set_blocked_mask (1T, 0 pending, two masks alternating) ===
+same mask twice (no bit newly blocked)           | median 2.02 ns/op [2.01 .. 2.02]
+block, unblock (every other call newly blocks)   | median 5.11 ns/op [5.11 .. 5.15]
+```

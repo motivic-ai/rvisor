@@ -4999,9 +4999,9 @@ mod tests {
     use super::*;
 
     /// Keeps `SIGCHLD` blocked on this thread. The spawner threads of the ptrace and systrap
-    /// backends hold every signal blocked, so the kernel queues the `SIGCHLD` of each of their
-    /// stub children for the process and wakes some thread that has it open; in `KVM_RUN` that
-    /// is an early return. A test whose run has to reach its exit undisturbed holds this.
+    /// backends hold every signal blocked, so the exit of one of their stub children can leave
+    /// a `SIGCHLD` pending for the process, and that interrupts a `KVM_RUN` on a thread that has
+    /// it open. A test whose run has to reach its exit undisturbed holds this.
     struct SigchldBlocked(u64);
 
     impl SigchldBlocked {

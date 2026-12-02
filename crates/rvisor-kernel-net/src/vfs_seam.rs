@@ -3838,6 +3838,19 @@ impl FileOps for UnixSocketFileOps {
         Ok((encode_unix_endpoint(ep), sock_type.to_raw() as u64))
     }
 
+    fn snapshot_restored(
+        &self,
+        _thread: &RegisteredThread,
+        file: Handle<FileDescription>,
+        backend_id: u64,
+        _backend_aux: u64,
+    ) {
+        let ep = decode_unix_endpoint(backend_id);
+        self.net
+            .unix
+            .set_file_desc(ep, (file.index, file.generation));
+    }
+
     fn abort_open(&self, thread: &RegisteredThread, backend_id: u64, _backend_aux: u64) {
         let ep = decode_unix_endpoint(backend_id);
         let mut deferred = DeferredActions::new();
