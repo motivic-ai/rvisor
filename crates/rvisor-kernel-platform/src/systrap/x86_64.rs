@@ -8349,8 +8349,9 @@ impl SeccompTrapPlatform {
             && other != vcpu
         {
             let saved = stub.rpc_get_fp(lease.thread)?;
-            stub.set_fp_owner(lease.thread, None);
+            // Store before releasing: `other` waits for this thread only while it owns it.
             self.store_pulled_fp(other, space, lease.thread.slot, Some(saved));
+            stub.set_fp_owner(lease.thread, None);
         }
 
         // 2. Push `vcpu`'s FP state into this thread.
