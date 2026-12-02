@@ -155,7 +155,6 @@ fn replica_pool_lookup_json(
     hostname: &str,
     service_id: &str,
     tenant_id: u64,
-    network_id: u64,
     directory_version: u64,
     replicas_json: &str,
 ) -> String {
@@ -175,7 +174,6 @@ fn replica_pool_lookup_json(
                 "kind": "replica_pool",
                 "service_id": "{service_id}",
                 "tenant_id": {tenant_id},
-                "network_id": {network_id},
                 "balancing_policy": "round_robin",
                 "scale_from_zero": false,
                 "drain_timeout_ms": 5000,
@@ -234,7 +232,6 @@ fn port_member_accepted_and_address_derived_from_default_and_custom_prefix() {
             &host,
             "svc-port-only",
             42,
-            700,
             10,
             r#"
                 {"job_id": "job-000g0000000000vr", "port": 8080, "state": "ready"},
@@ -341,7 +338,7 @@ fn endpoint_member_unchanged_and_mixed_pool_accepted() {
         MockHttpResponse::json(
             200,
             "OK",
-            replica_pool_lookup_json(&host, service_id, 42, 700, 11, replicas),
+            replica_pool_lookup_json(&host, service_id, 42, 11, replicas),
         )
     }));
 
@@ -451,7 +448,7 @@ fn invalid_replica_members_rejected_and_not_cached_as_routable() {
         MockHttpResponse::json(
             200,
             "OK",
-            replica_pool_lookup_json(&host, "svc-bad", 42, 700, 12, member_json),
+            replica_pool_lookup_json(&host, "svc-bad", 42, 12, member_json),
         )
     }));
 
@@ -517,7 +514,7 @@ fn explicit_null_absent_member_fields_accepted() {
         MockHttpResponse::json(
             200,
             "OK",
-            replica_pool_lookup_json(&host, service_id, 42, 700, 13, replicas),
+            replica_pool_lookup_json(&host, service_id, 42, 13, replicas),
         )
     }));
 
@@ -1220,14 +1217,7 @@ mod linux_e2e {
                     MockHttpResponse::json(
                         200,
                         "OK",
-                        replica_pool_lookup_json(
-                            &host,
-                            SERVICE_ID,
-                            tenant_id,
-                            network_id,
-                            ver,
-                            &replicas_json,
-                        ),
+                        replica_pool_lookup_json(&host, SERVICE_ID, tenant_id, ver, &replicas_json),
                     )
                 }));
 
