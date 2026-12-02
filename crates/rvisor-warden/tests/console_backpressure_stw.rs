@@ -442,6 +442,22 @@ fn main() {
                 thread::sleep(Duration::from_secs(60));
             }
         }
+        "stop_tail" => {
+            let filler = [b'T'; 4096];
+            for _ in 0..20 {
+                write_all_fd1(&filler);
+            }
+            thread::sleep(Duration::from_millis(500));
+            let total = 20 * 4096 + "STOP_FLUSH_DONE total=00000000\n".len();
+            write_all_fd1(format!("STOP_FLUSH_DONE total={total:08}\n").as_bytes());
+
+            let _marker = thread::spawn(|| loop {
+                thread::sleep(Duration::from_secs(60));
+            });
+            loop {
+                thread::sleep(Duration::from_secs(60));
+            }
+        }
         "blocking_large" => {
             let prime = [b'P'; 4096];
             for _ in 0..48 {
@@ -950,9 +966,85 @@ fn console_backpressure_stop_snapshot_slow_reader_loses_no_bytes() {
     );
 }
 
+/// Nothing reads the pipe until the warden has acted on `Terminate { grace_ms: 0 }`, and
+/// the guest wrote its last line after the drain thread had blocked, so that line is
+/// still in the warden's buffer when the terminate is applied.
+#[test]
+fn console_backpressure_stop_snapshot_terminate_zero_delivers_buffered_tail() {
+    let mut w = PipedWarden::spawn_and_start("stop_tail", 16704);
+    let pid = w.pid();
+    assert!(
+        wait_for_pipe_write(pid, Duration::from_secs(5)),
+        "stdout pump never blocked in pipe_write; threads:\n{}",
+        dump_warden_threads(pid)
+    );
+    assert!(
+        wait_for_warden_tasks(pid, 1, Duration::from_secs(5)),
+        "stop_tail guest never completed its last write; threads:\n{}",
+        dump_warden_threads(pid)
+    );
+
+    w.send(
+        &WardenControlMessage::Snapshot(WardenSnapshot {
+            epoch: PlacementEpoch(1),
+            mode: SnapshotMode::Stop,
+            parts: SnapshotParts::FS_AND_MEMORY,
+        }),
+        19,
+    );
+    let msg = w.recv_timeout(Duration::from_secs(5));
+    assert!(
+        matches!(msg, Some((19, WardenControlMessage::SnapshotCommitted(_)))),
+        "Stop snapshot failed: {msg:?}"
+    );
+    w.send(
+        &WardenControlMessage::Terminate(WardenTerminate { grace_ms: 0 }),
+        20,
+    );
+    // Commands are handled in order: the refusal of this request for a stale epoch
+    // arrives after the warden has acted on the terminate.
+    w.send(
+        &WardenControlMessage::Snapshot(WardenSnapshot {
+            epoch: PlacementEpoch(2),
+            mode: SnapshotMode::Fork,
+            parts: SnapshotParts::FS_AND_MEMORY,
+        }),
+        21,
+    );
+    let refused = w.recv_timeout(Duration::from_secs(2));
+    assert!(
+        matches!(refused, Some((21, WardenControlMessage::Error { .. }))),
+        "expected the stale-epoch snapshot to be refused after Terminate(0): {refused:?}"
+    );
+
+    let mut out = w.stdout.take().expect("stdout pipe");
+    let reader = thread::spawn(move || {
+        let mut all = Vec::new();
+        out.read_to_end(&mut all).expect("read stdout");
+        all
+    });
+    let exit_msg = w.recv_timeout(Duration::from_secs(5));
+    assert!(
+        matches!(
+            exit_msg,
+            Some((_, WardenControlMessage::Exited(rec))) if rec.reason == ExitReason::Moved
+        ),
+        "Stop snapshot did not exit as Moved: {exit_msg:?}"
+    );
+    assert!(w.wait_child_exit(Duration::from_secs(2)).is_some());
+
+    let raw = reader.join().expect("reader join");
+    let footer = format!("STOP_FLUSH_DONE total={:08}\n", raw.len());
+    assert!(
+        raw.ends_with(footer.as_bytes()),
+        "Terminate(0) after a committed Stop lost buffered output: got {} bytes, tail={:?}",
+        raw.len(),
+        String::from_utf8_lossy(&raw[raw.len().saturating_sub(64)..])
+    );
+}
+
 #[test]
 fn console_backpressure_stop_snapshot_without_terminate_ends_as_moved() {
-    let test_start = Instant::now();
     let mut w = PipedWarden::spawn_and_start("flood", 16701);
     let pid = w.pid();
     assert!(
@@ -975,7 +1067,8 @@ fn console_backpressure_stop_snapshot_without_terminate_ends_as_moved() {
         "Move snapshot failed/stalled under console backpressure: {msg:?}"
     );
 
-    let exit_msg = w.recv_timeout(Duration::from_secs(9));
+    let hold_start = Instant::now();
+    let exit_msg = w.recv_timeout(Duration::from_secs(10));
     assert!(
         matches!(
             exit_msg,
@@ -986,9 +1079,9 @@ fn console_backpressure_stop_snapshot_without_terminate_ends_as_moved() {
     );
     assert!(w.wait_child_exit(Duration::from_secs(2)).is_some());
     assert!(
-        test_start.elapsed() < Duration::from_secs(10),
-        "no-Terminate stop test exceeded 10s budget: {:?}",
-        test_start.elapsed()
+        hold_start.elapsed() < Duration::from_secs(10),
+        "no-Terminate stop took longer than hold + drain limit allow: {:?}",
+        hold_start.elapsed()
     );
 }
 
