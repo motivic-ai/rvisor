@@ -316,28 +316,35 @@ fn refused_as_not_stopped(
 }
 
 /// Only a stop is resumed. Any other exit is final for the job's id, whatever the request
-/// asks for or leaves out, with or without a manifest.
+/// asks for or leaves out, with or without a manifest, and at either state machine version:
+/// a shard of several voters starts at version 1 and stays there until its first stop.
 #[test]
 fn a_resume_of_a_terminal_job_is_refused_whatever_the_request_says() {
     let term = LeaderTerm(1);
     let m1 = [0xC3; 32];
 
-    for (n, reason) in [
-        ExitReason::Exited,
-        ExitReason::Signaled,
-        ExitReason::Killed,
-        ExitReason::Failed,
-    ]
-    .into_iter()
-    .enumerate()
+    for (n, (version, reason)) in [SHARD_SM_VERSION_V1, SHARD_SM_VERSION_V2]
+        .into_iter()
+        .flat_map(|version| {
+            [
+                ExitReason::Exited,
+                ExitReason::Signaled,
+                ExitReason::Killed,
+                ExitReason::Failed,
+            ]
+            .map(|reason| (version, reason))
+        })
+        .enumerate()
     {
-        let mut log = ShardLog::in_memory(0, term);
+        let mut log = ShardLog::in_memory_with_version(0, term, version);
         let job_id = log
             .append_create(term, create_req([0x01; 16], [0u8; 32]), 1_000)
             .unwrap()
             .job_id;
         place(&mut log, term, job_id, 1);
-        log.record_manifest_owner(term, job_id, m1).unwrap();
+        if version >= SHARD_SM_VERSION_V2 {
+            log.record_manifest_owner(term, job_id, m1).unwrap();
+        }
         log.append_exit(term, exit_record(job_id, 1, reason))
             .unwrap();
 
@@ -420,84 +427,6 @@ fn a_stopped_job_resumes_and_a_retry_of_the_accepted_resume_outlives_a_later_ter
         resume_req(job_id, [0x03; 16], m1, 0, false),
         ExitReason::Killed,
     );
-}
-
-/// A state machine that predates stops has no stopped jobs: there a resume without a
-/// precondition restarts an exited job, as it always did.
-#[test]
-fn a_v1_shard_keeps_resume_as_restart() {
-    let term = LeaderTerm(1);
-    let mut log = ShardLog::in_memory_with_version(0, term, SHARD_SM_VERSION_V1);
-    let job_id = log
-        .append_create(term, create_req([0x01; 16], [0u8; 32]), 1_000)
-        .unwrap()
-        .job_id;
-    place(&mut log, term, job_id, 1);
-    log.append_exit(term, exit_record(job_id, 1, ExitReason::Exited))
-        .unwrap();
-
-    let ok = log
-        .append_create(
-            term,
-            resume_req(job_id, [0x02; 16], [0u8; 32], 0, false),
-            4_000,
-        )
-        .unwrap();
-    assert!(!ok.deduplicated);
-    assert_eq!(log.job(job_id).unwrap().incarnation, 2);
-}
-
-#[test]
-fn v1_shard_rejects_resume_precondition_with_unsupported_capability() {
-    let shard: ShardId = 0;
-    let term = LeaderTerm(1);
-    let mut log = ShardLog::in_memory_with_version(shard, term, SHARD_SM_VERSION_V1);
-
-    let job_id = log
-        .append_create(term, create_req([0x01; 16], [0u8; 32]), 1_000)
-        .unwrap()
-        .job_id;
-    let placement = PlacementRecord {
-        record_version: RECORD_VERSION,
-        kind: PlacementKind::Assigned,
-        job_id,
-        worker_id: 7,
-        attempt: Attempt(1),
-        epoch: PlacementEpoch(1),
-        network_id: 0,
-        egress_block: 0,
-        placed_at_unix_ms: 0,
-    };
-    log.append_placement(term, placement).unwrap();
-    let exit = ExitRecord {
-        record_version: RECORD_VERSION,
-        job_id,
-        worker_id: 7,
-        attempt: Attempt(1),
-        epoch: PlacementEpoch(1),
-        exit_code: 0,
-        reason: ExitReason::Exited,
-        exited_at_unix_ms: 1_200,
-        cpu_usec_total: 0,
-        mem_byte_ms_total: 0,
-    };
-    log.append_exit(term, exit).unwrap();
-
-    let err = log
-        .append_create(
-            term,
-            resume_req(job_id, [0x02; 16], [0u8; 32], 1, false),
-            2_000,
-        )
-        .expect_err("v1 shard must gate resume preconditions");
-    assert!(matches!(
-        err,
-        LogError::UnsupportedCapability {
-            feature: "resume_precondition",
-            required: SHARD_SM_VERSION_V2,
-            effective: SHARD_SM_VERSION_V1,
-        }
-    ));
 }
 
 #[test]

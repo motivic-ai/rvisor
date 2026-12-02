@@ -1094,7 +1094,6 @@ impl ShardLog {
         let validated = validate_create_against(
             self.shard_id,
             self.leader_term,
-            self.state_machine_version,
             self.next_sequence,
             self.log_index,
             |req_id| self.dedup.get(req_id).copied(),
@@ -2375,7 +2374,6 @@ fn check_leader_term_against(current: LeaderTerm, got: LeaderTerm) -> Result<(),
 fn validate_create_against<'a, D, J>(
     shard_id: ShardId,
     current_term: LeaderTerm,
-    state_machine_version: ShardStateMachineVersion,
     next_sequence: u64,
     log_index: u64,
     dedup_get: D,
@@ -2440,15 +2438,6 @@ where
                 return Err(LogError::InvalidJobId(target));
             }
             let existing = job_get(target.sequence).ok_or(LogError::JobNotFound(target))?;
-            if (request.expected_incarnation != 0 || request.flags.resume_require_stopped())
-                && state_machine_version < SHARD_SM_VERSION_V2
-            {
-                return Err(LogError::UnsupportedCapability {
-                    feature: "resume_precondition",
-                    required: SHARD_SM_VERSION_V2,
-                    effective: state_machine_version,
-                });
-            }
             if existing.state.is_live() {
                 return Err(LogError::JobAlreadyLive(target));
             }
@@ -2477,11 +2466,11 @@ where
                 });
             }
             // Only a stop is resumed: any other exit is final for this id, and its snapshots
-            // start new jobs. A state machine that predates stops keeps resume as restart.
-            if state_machine_version >= SHARD_SM_VERSION_V2
-                && !existing
-                    .last_exit
-                    .is_some_and(|e| e.reason == ExitReason::Moved)
+            // start new jobs. A stop is recorded only at state machine version 2, so before
+            // that nothing is resumed.
+            if !existing
+                .last_exit
+                .is_some_and(|e| e.reason == ExitReason::Moved)
             {
                 return Err(LogError::ResumePreconditionFailed {
                     job_id: target,
@@ -2778,7 +2767,6 @@ impl<'a> StagedBatch<'a> {
         let validated = validate_create_against(
             self.log.shard_id,
             self.log.leader_term,
-            self.log.state_machine_version,
             self.next_sequence,
             self.log_index,
             |req_id| {
