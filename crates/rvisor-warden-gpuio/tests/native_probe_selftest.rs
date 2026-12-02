@@ -206,9 +206,15 @@ fn native_gpu_scrub_says_clean_only_for_the_answers_it_names() {
     let report = format!("{SCRUB_LINE}\n{SCRUBBED_LINE}\n");
     let other_busy = format!("{OTHER_CARD}, 77");
     let smaller = report
-        .replace("total_mib=45539", "total_mib=24000")
-        .replace("covered_mib=45104", "covered_mib=2048")
-        .replace("SCRUBBED mib=45104", "SCRUBBED mib=2048");
+        .replace(
+            "total_mib=45539 free_before_mib=45105 covered_mib=45104 pieces=46",
+            "total_mib=24000 free_before_mib=2100 covered_mib=2048 pieces=2",
+        )
+        .replace(
+            "SCRUBBED mib=45104 words=5911871488",
+            "SCRUBBED mib=2048 words=268435456",
+        );
+    assert!(smaller.contains("covered_mib=2048") && smaller.contains("words=268435456"));
     let unterminated = report.trim_end();
     let usual = clean_line("45104", "45539", "0", "[N/A]");
     let clean: [(&[(&str, &str)], String); 7] = [
@@ -254,7 +260,11 @@ fn native_gpu_scrub_says_clean_only_for_the_answers_it_names() {
     let no_cover = report.replace("covered_mib=45104", "covered_mib=");
     let two_covers = report.replace("covered_mib=45104", "covered_mib=1 covered_mib=45104");
     let partly_read = report.replace("SCRUBBED mib=45104", "SCRUBBED mib=45040");
-    let dirty: [(&str, &[(&str, &str)], &str); 33] = [
+    let other_words = report.replace("words=5911871488", "words=0");
+    let short_cover = report.replace("free_before_mib=45105", "free_before_mib=45200");
+    let over_total = report.replace("total_mib=45539", "total_mib=45000");
+    let no_pieces = report.replace("pieces=46", "pieces=0");
+    let dirty: [(&str, &[(&str, &str)], &str); 37] = [
         ("0", &[], "usage"),
         (&upper, &[], "usage"),
         (OTHER_CARD, &[], "before: nvidia-smi could not look"),
@@ -348,6 +358,26 @@ fn native_gpu_scrub_says_clean_only_for_the_answers_it_names() {
             CARD,
             &[("FAKE_REPORT", &partly_read)],
             "the probe read back 45040 MiB of the 45104 MiB it set",
+        ),
+        (
+            CARD,
+            &[("FAKE_REPORT", &other_words)],
+            "the probe read back 0 words, which is not 45104 MiB",
+        ),
+        (
+            CARD,
+            &[("FAKE_REPORT", &short_cover)],
+            "the probe's sizes do not add up",
+        ),
+        (
+            CARD,
+            &[("FAKE_REPORT", &over_total)],
+            "the probe's sizes do not add up",
+        ),
+        (
+            CARD,
+            &[("FAKE_REPORT", &no_pieces)],
+            "the probe's sizes do not add up",
         ),
         (
             CARD,

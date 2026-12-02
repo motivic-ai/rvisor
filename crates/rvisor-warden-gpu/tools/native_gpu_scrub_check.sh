@@ -2,28 +2,35 @@
 # native_gpu_scrub.sh on GPU 0, with nothing else on it, in the cases a worker meets: an idle
 # card; a card a second process holds; a UUID no card has; a card index instead of a UUID; the
 # command killed with SIGKILL 5 s after its start, with the card read 3 s later; an idle card
-# again. Each case is checked: its exit status, its whole last line, and after the holder and
-# the kill the card's own readings. Prints one raw report and ends with "check: ok" and exit 0,
-# or with "check: failed" and exit 1 when a case ended in a way it should not.
+# again. Each case is checked: its exit status, its whole last line (for the killed one, that
+# it printed nothing), and after the holder and the kill the card's own readings. Prints one
+# raw report and ends with "check: ok" and exit 0, or with "check: failed" and exit 1 when a
+# case ended in a way it should not or the check could not be set up.
 #
 #   crates/rvisor-warden-gpu/tools/native_gpu_scrub_check.sh > native_gpu_scrub_check.txt 2>&1
 #
 # Needs what native_gpu_scrub.sh needs, and `timeout` of coreutils.
-set -u
+set -u +e
+shopt -u nocasematch
+export LC_ALL=C
 
+give_up() {
+    echo "check: failed ($*)"
+    exit 1
+}
 dir=${BASH_SOURCE[0]%/*}
 [ "$dir" != "${BASH_SOURCE[0]}" ] || dir=.
-HERE=$(cd -- "$dir" && pwd) || exit 1
+HERE=$(cd -- "$dir" && pwd) || give_up "the script's directory cannot be read"
 SCRUB=$HERE/native_gpu_scrub.sh
 CUDA_HOME=${CUDA_HOME:-/usr/local/cuda}
-WORK=$(mktemp -d "${TMPDIR:-/tmp}/rvisor-native-gpu-scrub-check.XXXXXX") || exit 1
+WORK=$(mktemp -d "${TMPDIR:-/tmp}/rvisor-native-gpu-scrub-check.XXXXXX") || give_up "mktemp failed"
 holder=''
 cleanup() {
     if [ -n "$holder" ]; then
         kill -9 "$holder" 2>/dev/null
         wait "$holder" 2>/dev/null
     fi
-    rm -rf "$WORK"
+    rm -rf "$WORK" 2>/dev/null
 }
 trap cleanup EXIT
 # A scrub that is killed cannot remove its own directory; it is made inside this one.
@@ -46,8 +53,16 @@ card() {
         return
     }
     while IFS= read -r row; do
-        [[ $row != "$UUID,"* ]] || n=$((n + 1))
-    done <<<"$apps"
+        [ -n "$row" ] || continue
+        [[ $row =~ $app_re ]] || {
+            fail "the list of compute processes has the row '$row'"
+            return
+        }
+        [ "${BASH_REMATCH[1]}" != "$UUID" ] || n=$((n + 1))
+    done <<<"$apps" || {
+        fail "the list of compute processes could not be read"
+        return
+    }
     echo "card: $used MiB in use, $n compute processes"
     [ "$used" -le 64 ] && [ "$n" = 0 ] || fail "the card is not idle"
 }
@@ -68,19 +83,23 @@ expect() {
 
 date -u +%Y-%m-%dT%H:%M:%SZ
 nvidia-smi --query-gpu=name,driver_version,memory.used,memory.total --format=csv,noheader
-UUID=$(nvidia-smi -i 0 --query-gpu=uuid --format=csv,noheader) || exit 1
+UUID=$(nvidia-smi -i 0 --query-gpu=uuid --format=csv,noheader) || give_up "GPU 0 has no UUID to read"
+uuid_re='GPU-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}'
+[[ $UUID =~ ^$uuid_re$ ]] || give_up "GPU 0's UUID reads '$UUID'"
+app_re="^($uuid_re), ([0-9]+)\$"
 clean="^scrub: clean card=$UUID covered_mib=[0-9]+ total_mib=[0-9]+ ecc_uncorrected=(0|\[N/A\]) retirement_pending=(No|\[N/A\]) wall_ms=[0-9]+\$"
 
 echo "######## idle card"
 expect 0 "$clean" "$UUID"
 
 echo "######## a second process holds the card"
-cc -O2 -I"$CUDA_HOME/include" "$HERE/native_gpu_probe/residue.c" -o "$WORK/residue" -L"$CUDA_HOME/lib64/stubs" -lcuda || exit 1
+cc -O2 -I"$CUDA_HOME/include" "$HERE/native_gpu_probe/residue.c" -o "$WORK/residue" -L"$CUDA_HOME/lib64/stubs" -lcuda ||
+    give_up "the holder did not compile"
 CUDA_VISIBLE_DEVICES=$UUID "$WORK/residue" verify max >"$WORK/holder" 2>&1 &
 holder=$!
 filled=no
 for _ in $(seq 600); do
-    if grep '^FILLED mib=[0-9]' "$WORK/holder" >/dev/null; then
+    if grep -x 'FILLED mib=[1-9][0-9]*' "$WORK/holder" >/dev/null; then
         filled=yes
         break
     fi
@@ -95,7 +114,7 @@ holder=''
 mapfile -t lines <"$WORK/holder"
 printf '%s\n' "${lines[@]}"
 echo "holder exit=$hrc"
-verify_re='^VERIFY mib=[0-9]+ words=([0-9]+) nonzero_words=[0-9]+ marked_words=([0-9]+) '
+verify_re='^VERIFY mib=[1-9][0-9]* words=([1-9][0-9]*) nonzero_words=[0-9]+ marked_words=([0-9]+) marked_4k=[0-9]+ first_nonzero_offset=-?[0-9]+$'
 [ "$hrc" = 0 ] && [ "${#lines[@]}" = 2 ] && [[ ${lines[1]} =~ $verify_re ]] && [ "${BASH_REMATCH[1]}" = "${BASH_REMATCH[2]}" ] ||
     fail "the holder did not end with every word it wrote read back"
 card
@@ -112,7 +131,7 @@ krc=$?
 bytes=$(wc -c <"$WORK/killed") || bytes=unread
 echo "exit=$krc, bytes the killed command had printed: $bytes"
 [ "$krc" = 137 ] && [ "$bytes" = 0 ] || fail "wanted the command killed at 5 s (exit=137) with nothing printed"
-sleep 3
+sleep 3 || fail "the wait after the kill was cut short"
 echo "3 s after the kill:"
 card
 
