@@ -13,6 +13,12 @@
 # into the guest at `/files` (a relative path is taken from the repository root).
 # Optional `EL2_GUEST_ENV` holds space-separated `NAME=value` pairs exported by `/init` before
 # running the tests (each pair must match `^[A-Za-z_][A-Za-z0-9_]*=[A-Za-z0-9_.,:/-]*$`).
+# Optional `EL2_MEM_MIB` is the guest's memory in MiB (default 1024).
+# Optional `EL2_DENY` is a fixed string; the run fails if a line of the guest's output contains it
+# (`EL2_DENY='skipping '` makes a test that skipped a failure).
+# Optional `EL2_REQUIRE` holds space-separated test names; the run fails unless each was run.
+#
+# Exits 0 only if the guest had /dev/kvm and every test binary passed, and non-zero otherwise.
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 
@@ -50,6 +56,20 @@ if [ -n "${EL2_GUEST_ENV:-}" ]; then
         guest_env_exports+="export $pair"$'\n'
     done
 fi
+
+mem_mib=${EL2_MEM_MIB:-1024}
+if [[ ! "$mem_mib" =~ ^[1-9][0-9]*$ ]]; then
+    echo "invalid EL2_MEM_MIB: $mem_mib" >&2
+    exit 1
+fi
+
+read -r -a required <<< "${EL2_REQUIRE:-}"
+for name in ${required[@]+"${required[@]}"}; do
+    if [[ ! "$name" =~ ^[A-Za-z0-9_:]+$ ]]; then
+        echo "invalid EL2_REQUIRE entry: $name" >&2
+        exit 1
+    fi
+done
 
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
@@ -89,6 +109,7 @@ for line in sys.stdin:
 /bin/busybox mount -t sysfs sys /sys
 /bin/busybox mount -t tmpfs tmp /tmp
 /bin/busybox uname -srm
+/bin/busybox grep MemTotal /proc/meminfo
 EOF
     printf '%s' "$guest_env_exports"
     cat <<'EOF'
@@ -113,7 +134,20 @@ else
             exec qemu-system-aarch64 "$@"' qemu)
 fi
 timeout "${EL2_TIMEOUT:-900}" "${qemu[@]}" \
-    -machine virt,virtualization=on,gic-version=3 -cpu max -smp 2 -m 1024 \
-    -nographic -no-reboot -kernel "$kernel" -initrd "$work/initramfs.gz" \
+    -machine virt,virtualization=on,gic-version=3 -cpu max -smp 2 -m "$mem_mib" \
+    -nographic -no-reboot -nic none -kernel "$kernel" -initrd "$work/initramfs.gz" \
     -append "console=ttyAMA0 quiet panic=-1 hugepagesz=2M hugepages=8" < /dev/null | tee "$work/console.log"
-tr -d '\r' < "$work/console.log" | grep -x 'el2-exit=0' > /dev/null
+tr -d '\r' < "$work/console.log" > "$work/console.txt"
+rc=0
+if [ -n "${EL2_DENY:-}" ] && grep -n -F -- "$EL2_DENY" "$work/console.txt" >&2; then
+    echo "arm64_el2: the guest's output contains '$EL2_DENY'" >&2
+    rc=1
+fi
+for name in ${required[@]+"${required[@]}"}; do
+    if ! grep -q -F -- "test $name ... " "$work/console.txt"; then
+        echo "arm64_el2: required test did not run: $name" >&2
+        rc=1
+    fi
+done
+grep -q -x 'el2-exit=0' "$work/console.txt" || rc=1
+exit "$rc"
