@@ -2528,6 +2528,9 @@ where
                     last_exit_reason: existing.last_exit.map(|e| e.reason),
                 });
             }
+            if request.manifest_digest == [0; 32] {
+                return Err(LogError::ResumeMissingManifest(target));
+            }
             target
         }
     };
