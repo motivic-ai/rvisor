@@ -48,6 +48,8 @@ pub enum BrokerErrorCode {
     Closed = 17,
     /// Unexpected internal broker error.
     Internal = 18,
+    /// Running ioctls of the fenced epoch exceeded the commit deadline.
+    CommitDrainTimeout = 19,
 }
 
 impl BrokerErrorCode {
@@ -73,6 +75,7 @@ impl BrokerErrorCode {
             16 => Some(Self::ArenaAddressMismatch),
             17 => Some(Self::Closed),
             18 => Some(Self::Internal),
+            19 => Some(Self::CommitDrainTimeout),
             _ => None,
         }
     }
@@ -121,6 +124,8 @@ pub enum BrokerError {
     Closed,
     /// Internal broker error.
     Internal(String),
+    /// Running ioctls of the fenced epoch exceeded the commit deadline.
+    CommitDrainTimeout,
 }
 
 impl BrokerError {
@@ -145,6 +150,7 @@ impl BrokerError {
             Self::ArenaAddressMismatch { .. } => BrokerErrorCode::ArenaAddressMismatch,
             Self::Closed => BrokerErrorCode::Closed,
             Self::Internal(_) => BrokerErrorCode::Internal,
+            Self::CommitDrainTimeout => BrokerErrorCode::CommitDrainTimeout,
         }
     }
 
@@ -210,6 +216,7 @@ impl BrokerError {
             },
             BrokerErrorCode::Closed => Self::Closed,
             BrokerErrorCode::Internal => Self::Internal(detail),
+            BrokerErrorCode::CommitDrainTimeout => Self::CommitDrainTimeout,
         }
     }
 
@@ -273,6 +280,9 @@ impl fmt::Display for BrokerError {
             ),
             Self::Closed => write!(f, "broker connection closed"),
             Self::Internal(msg) => write!(f, "broker internal error: {msg}"),
+            Self::CommitDrainTimeout => {
+                write!(f, "timed out waiting for ioctls of the fenced epoch")
+            }
         }
     }
 }

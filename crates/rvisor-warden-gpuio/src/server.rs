@@ -4,6 +4,8 @@
 //! per-epoch decoupled-slot lock-free SHM ioctl rings serviced by a bounded worker thread pool,
 //! generation-tokened edge-triggered `epoll` poll latches, and two-phase
 //! `Standby`/`CommitActive`/`Detach` upgrade state with automatic last-detach teardown.
+//! `CommitActive` fences the old epoch and waits for running ioctls before granting the
+//! new ring. On timeout the standby can retry or detach while the broker has no active.
 //!
 //! Contains zero driver ABI knowledge.
 //!
@@ -22,6 +24,7 @@ use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
 use crate::arena::SharedArena;
 pub use crate::cli::BrokerConfig;
@@ -197,7 +200,7 @@ struct RoleState {
     active: Option<ConnId>,
     standby: Option<ConnId>,
     demoted: HashSet<ConnId>,
-    active_ring: Option<Arc<IoctlRing>>,
+    commit_pending: bool,
     /// Every live client socket (including pre-`Attach`) so teardown unblocks all readers.
     streams: HashMap<ConnId, UnixStream>,
 }
@@ -225,6 +228,8 @@ struct UdsIoctlJob {
 
 struct WorkerState {
     epoch: u64,
+    // A new epoch can only be published once this count reaches zero.
+    running: usize,
     active_ring: Option<Arc<IoctlRing>>,
     uds_queue: VecDeque<UdsIoctlJob>,
 }
@@ -236,11 +241,24 @@ struct WorkerHub {
     max_uds_queue: usize,
 }
 
+struct RunningIoctl<'a>(&'a WorkerHub);
+
+impl Drop for RunningIoctl<'_> {
+    fn drop(&mut self) {
+        let mut state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.running -= 1;
+        if state.running == 0 && state.active_ring.is_none() {
+            self.0.cv.notify_all();
+        }
+    }
+}
+
 impl WorkerHub {
     fn new(workers: usize) -> Self {
         Self {
             state: Mutex::new(WorkerState {
                 epoch: 0,
+                running: 0,
                 active_ring: None,
                 uds_queue: VecDeque::new(),
             }),
@@ -250,31 +268,29 @@ impl WorkerHub {
         }
     }
 
-    /// Atomically transitions the worker hub to `(new_epoch, new_ring)`, revokes any prior
-    /// ring, and drains stale-epoch queued UDS ioctls so the caller can reject them outside
-    /// locks with [`BrokerError::NotActive`].
-    fn switch_epoch(&self, new_epoch: u64, new_ring: Option<Arc<IoctlRing>>) -> Vec<UdsIoctlJob> {
-        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(old) = guard.active_ring.take() {
-            old.revoke();
+    fn activate(&self, epoch: u64) -> Result<Arc<IoctlRing>> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.running != 0 {
+            return Err(BrokerError::Busy);
         }
-        guard.epoch = new_epoch;
-        guard.active_ring = new_ring;
-
-        let mut stale = Vec::new();
-        let mut keep = VecDeque::new();
-        while let Some(job) = guard.uds_queue.pop_front() {
-            if job.epoch == new_epoch && guard.active_ring.is_some() {
-                keep.push_back(job);
-            } else {
-                stale.push(job);
-            }
-        }
-        guard.uds_queue = keep;
-        self.has_uds_jobs
-            .store(!guard.uds_queue.is_empty(), Ordering::SeqCst);
+        let ring = Arc::new(IoctlRing::create()?);
+        state.epoch = epoch;
+        state.active_ring = Some(Arc::clone(&ring));
         self.cv.notify_all();
-        stale
+        Ok(ring)
+    }
+
+    fn wait_for_idle(&self, timeout: Duration) -> Result<()> {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let (state, _) = self
+            .cv
+            .wait_timeout_while(state, timeout, |s| s.running != 0)
+            .unwrap_or_else(|e| e.into_inner());
+        if state.running == 0 {
+            Ok(())
+        } else {
+            Err(BrokerError::CommitDrainTimeout)
+        }
     }
 
     fn enqueue_uds_job(&self, job: UdsIoctlJob) -> Result<()> {
@@ -294,7 +310,7 @@ impl WorkerHub {
         Ok(())
     }
 
-    fn pop_uds_job(&self) -> Option<(UdsIoctlJob, bool)> {
+    fn pop_uds_job(&self) -> Option<(UdsIoctlJob, RunningIoctl<'_>)> {
         if !self.has_uds_jobs.load(Ordering::SeqCst) {
             return None;
         }
@@ -303,13 +319,22 @@ impl WorkerHub {
         if guard.uds_queue.is_empty() {
             self.has_uds_jobs.store(false, Ordering::SeqCst);
         }
-        let is_current = job.epoch == guard.epoch && guard.active_ring.is_some();
-        Some((job, is_current))
+        guard.running += 1;
+        Some((job, RunningIoctl(self)))
     }
 
-    fn wake_all(&self) -> Vec<UdsIoctlJob> {
+    fn start_ring_ioctl(&self, ring: &IoctlRing) -> Option<RunningIoctl<'_>> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if ring.is_revoked() {
+            return None;
+        }
+        state.running += 1;
+        Some(RunningIoctl(self))
+    }
+
+    fn fence(&self) -> Vec<UdsIoctlJob> {
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(ring) = &guard.active_ring {
+        if let Some(ring) = guard.active_ring.take() {
             ring.revoke();
         }
         let stale: Vec<UdsIoctlJob> = guard.uds_queue.drain(..).collect();
@@ -353,7 +378,7 @@ struct BrokerShared {
 impl BrokerShared {
     fn trigger_shutdown(&self) {
         self.shutdown.store(true, Ordering::SeqCst);
-        let stale = self.workers.wake_all();
+        let stale = self.workers.fence();
         sys::signal_eventfd(self.shutdown_fd.as_raw_fd());
         let streams: Vec<UnixStream> = {
             let guard = self.roles.lock().unwrap_or_else(|e| e.into_inner());
@@ -827,6 +852,53 @@ impl BrokerShared {
         }
     }
 
+    fn activate(&self, roles: &mut RoleState, conn_id: ConnId) -> Result<Arc<IoctlRing>> {
+        let epoch = roles.epoch + 1;
+        let ring = self.workers.activate(epoch)?;
+        roles.epoch = epoch;
+        roles.active = Some(conn_id);
+        roles.has_ever_attached = true;
+        Ok(ring)
+    }
+
+    fn commit_active(
+        &self,
+        conn_id: ConnId,
+        notifier: Option<Arc<OwnedFd>>,
+    ) -> Result<(CommitReply, Arc<IoctlRing>)> {
+        let stale = {
+            let _gate = self.control_gate.write().unwrap_or_else(|e| e.into_inner());
+            let mut roles = self.roles.lock().unwrap_or_else(|e| e.into_inner());
+            if roles.standby != Some(conn_id) {
+                return Err(BrokerError::NotStandby);
+            }
+            roles.commit_pending = true;
+            if let Some(old_active) = roles.active.take() {
+                roles.demoted.insert(old_active);
+            }
+            self.poll.set_notifier(None);
+            self.workers.fence()
+        };
+        reject_stale_uds_jobs(stale);
+        self.workers
+            .wait_for_idle(self.config.commit_drain_timeout)?;
+
+        // This connection's handler owns the standby until it returns. A direct
+        // active attach cannot take its place while commit_pending is set.
+        let mut roles = self.roles.lock().unwrap_or_else(|e| e.into_inner());
+        let ring = self.activate(&mut roles, conn_id)?;
+        roles.commit_pending = false;
+        roles.standby = None;
+        self.poll.set_notifier(notifier);
+        Ok((
+            CommitReply {
+                epoch: roles.epoch,
+                has_ring: true,
+            },
+            ring,
+        ))
+    }
+
     fn detach_connection(&self, conn_id: ConnId) {
         let (should_teardown, stale_jobs) = {
             let mut roles = self.roles.lock().unwrap_or_else(|e| e.into_inner());
@@ -834,13 +906,11 @@ impl BrokerShared {
             let mut stale = Vec::new();
             if roles.active == Some(conn_id) {
                 roles.active = None;
-                if let Some(old_ring) = roles.active_ring.take() {
-                    old_ring.revoke();
-                }
-                stale = self.workers.switch_epoch(roles.epoch, None);
+                stale = self.workers.fence();
             }
             if roles.standby == Some(conn_id) {
                 roles.standby = None;
+                roles.commit_pending = false;
             }
             roles.demoted.remove(&conn_id);
             let teardown =
@@ -933,7 +1003,7 @@ impl BrokerServer {
                 active: None,
                 standby: None,
                 demoted: HashSet::new(),
-                active_ring: None,
+                commit_pending: false,
                 streams: HashMap::new(),
             }),
             poll,
@@ -1082,15 +1152,13 @@ impl Drop for BrokerServer {
 fn ioctl_worker_loop(shared: &BrokerShared) {
     let mut scratch = None;
     while !shared.shutdown.load(Ordering::Acquire) {
-        // 1. Drain any UDS-fallback ioctl job first, rejecting stale epochs cleanly.
-        if let Some((uds_job, is_current)) = shared.workers.pop_uds_job() {
-            let resp = if is_current {
-                match shared.execute_ioctl(uds_job.req, &mut scratch) {
-                    Ok(res) => Response::Ioctl(res),
-                    Err(err) => Response::from_error(&err),
-                }
-            } else {
-                Response::from_error(&BrokerError::NotActive)
+        // 1. Drain any UDS-fallback ioctl job first.
+        if let Some((uds_job, running)) = shared.workers.pop_uds_job() {
+            let res = shared.execute_ioctl(uds_job.req, &mut scratch);
+            drop(running);
+            let resp = match res {
+                Ok(res) => Response::Ioctl(res),
+                Err(err) => Response::from_error(&err),
             };
             if let Ok((hdr, payload)) = resp.encode(uds_job.correlation_id, 0) {
                 let w = uds_job.writer.lock().unwrap_or_else(|e| e.into_inner());
@@ -1136,7 +1204,11 @@ fn ioctl_worker_loop(shared: &BrokerShared) {
                 break;
             }
             if let Some(job) = ring.try_claim() {
-                let res = shared.execute_ioctl(job.request(), &mut scratch);
+                let res = if let Some(_running) = shared.workers.start_ring_ioctl(&ring) {
+                    shared.execute_ioctl(job.request(), &mut scratch)
+                } else {
+                    Err(BrokerError::NotActive)
+                };
                 job.complete(res);
                 continue;
             }
@@ -1203,55 +1275,48 @@ fn handle_connection(shared: Arc<BrokerShared>, conn_id: ConnId, stream: UnixStr
 
     match req {
         Request::Attach { role } => {
-            let attach_res: Result<(AttachReply, Option<Arc<IoctlRing>>, Vec<UdsIoctlJob>)> =
-                (|| {
-                    let mut roles = shared.roles.lock().unwrap_or_else(|e| e.into_inner());
-                    match role {
-                        AttachRole::Active => {
-                            if roles.active.is_some() {
-                                return Err(BrokerError::AlreadyActive);
-                            }
-                            let ring = Arc::new(IoctlRing::create()?);
-                            roles.has_ever_attached = true;
-                            roles.epoch += 1;
-                            roles.active = Some(conn_id);
-                            roles.active_ring = Some(Arc::clone(&ring));
-                            // Publish active ring INSIDE `roles.lock()` to prevent ABA clobber.
-                            let stale = shared
-                                .workers
-                                .switch_epoch(roles.epoch, Some(Arc::clone(&ring)));
-                            let reply = AttachReply {
-                                epoch: roles.epoch,
-                                role: WardenRole::Active,
-                                arena_base: shared.arena.base(),
-                                arena_size: shared.arena.size() as u64,
-                                max_ioctl_param_len: shared.config.max_ioctl_param_len,
-                                has_ring: true,
-                            };
-                            Ok((reply, Some(ring), stale))
+            let attach_res: Result<(AttachReply, Option<Arc<IoctlRing>>)> = (|| {
+                let mut roles = shared.roles.lock().unwrap_or_else(|e| e.into_inner());
+                match role {
+                    AttachRole::Active => {
+                        if roles.active.is_some() {
+                            return Err(BrokerError::AlreadyActive);
                         }
-                        AttachRole::Standby => {
-                            if roles.standby.is_some() {
-                                return Err(BrokerError::StandbyAlreadyAttached);
-                            }
-                            roles.has_ever_attached = true;
-                            roles.standby = Some(conn_id);
-                            let reply = AttachReply {
-                                epoch: roles.epoch,
-                                role: WardenRole::Standby,
-                                arena_base: shared.arena.base(),
-                                arena_size: shared.arena.size() as u64,
-                                max_ioctl_param_len: shared.config.max_ioctl_param_len,
-                                has_ring: false,
-                            };
-                            Ok((reply, None, Vec::new()))
+                        if roles.commit_pending {
+                            return Err(BrokerError::Busy);
                         }
+                        let ring = shared.activate(&mut roles, conn_id)?;
+                        let reply = AttachReply {
+                            epoch: roles.epoch,
+                            role: WardenRole::Active,
+                            arena_base: shared.arena.base(),
+                            arena_size: shared.arena.size() as u64,
+                            max_ioctl_param_len: shared.config.max_ioctl_param_len,
+                            has_ring: true,
+                        };
+                        Ok((reply, Some(ring)))
                     }
-                })();
+                    AttachRole::Standby => {
+                        if roles.standby.is_some() {
+                            return Err(BrokerError::StandbyAlreadyAttached);
+                        }
+                        roles.has_ever_attached = true;
+                        roles.standby = Some(conn_id);
+                        let reply = AttachReply {
+                            epoch: roles.epoch,
+                            role: WardenRole::Standby,
+                            arena_base: shared.arena.base(),
+                            arena_size: shared.arena.size() as u64,
+                            max_ioctl_param_len: shared.config.max_ioctl_param_len,
+                            has_ring: false,
+                        };
+                        Ok((reply, None))
+                    }
+                }
+            })();
 
             match attach_res {
-                Ok((reply, maybe_ring, stale)) => {
-                    reject_stale_uds_jobs(stale);
+                Ok((reply, maybe_ring)) => {
                     let arena_raw = shared.arena.fd().as_raw_fd();
                     let send_res = if let Some(ring) = &maybe_ring {
                         send_reply(
@@ -1351,73 +1416,32 @@ fn handle_connection(shared: Arc<BrokerShared>, conn_id: ConnId, stream: UnixStr
                 let _ = send_reply(&writer, hdr.correlation_id, &Response::Ok, &[]);
                 break;
             }
-            Request::CommitActive => {
-                // Exclusive write lock on `control_gate` guarantees every in-flight control
-                // mutation from the old active warden finishes before commit flips roles.
-                let res: Result<(CommitReply, Arc<IoctlRing>, Vec<UdsIoctlJob>)> = (|| {
-                    let _write_gate = shared
-                        .control_gate
-                        .write()
-                        .unwrap_or_else(|e| e.into_inner());
-                    let mut roles = shared.roles.lock().unwrap_or_else(|e| e.into_inner());
-                    if roles.standby != Some(conn_id) {
-                        return Err(BrokerError::NotStandby);
-                    }
-                    let new_ring = Arc::new(IoctlRing::create()?);
-                    if let Some(old_active) = roles.active.take() {
-                        roles.demoted.insert(old_active);
-                    }
-                    if let Some(old_ring) = roles.active_ring.take() {
-                        old_ring.revoke();
-                    }
-                    roles.standby = None;
-                    roles.active = Some(conn_id);
-                    roles.epoch += 1;
-                    roles.active_ring = Some(Arc::clone(&new_ring));
-                    shared.poll.set_notifier(notifier.clone());
-                    // Swap worker ring & drain stale UDS jobs atomically INSIDE `roles.lock()`.
-                    let stale = shared
-                        .workers
-                        .switch_epoch(roles.epoch, Some(Arc::clone(&new_ring)));
-                    Ok((
-                        CommitReply {
-                            epoch: roles.epoch,
-                            has_ring: true,
-                        },
-                        new_ring,
-                        stale,
-                    ))
-                })(
-                );
-
-                match res {
-                    Ok((reply, new_ring, stale)) => {
-                        reject_stale_uds_jobs(stale);
-                        if send_reply(
-                            &writer,
-                            hdr.correlation_id,
-                            &Response::Commit(reply),
-                            &[new_ring.fd().as_raw_fd()],
-                        )
-                        .is_err()
-                        {
-                            break;
-                        }
-                    }
-                    Err(err) => {
-                        if send_reply(
-                            &writer,
-                            hdr.correlation_id,
-                            &Response::from_error(&err),
-                            &[],
-                        )
-                        .is_err()
-                        {
-                            break;
-                        }
+            Request::CommitActive => match shared.commit_active(conn_id, notifier.clone()) {
+                Ok((reply, new_ring)) => {
+                    if send_reply(
+                        &writer,
+                        hdr.correlation_id,
+                        &Response::Commit(reply),
+                        &[new_ring.fd().as_raw_fd()],
+                    )
+                    .is_err()
+                    {
+                        break;
                     }
                 }
-            }
+                Err(err) => {
+                    if send_reply(
+                        &writer,
+                        hdr.correlation_id,
+                        &Response::from_error(&err),
+                        &[],
+                    )
+                    .is_err()
+                    {
+                        break;
+                    }
+                }
+            },
             Request::OpenDevice { path, flags } => {
                 let resp = {
                     let _read_gate = shared

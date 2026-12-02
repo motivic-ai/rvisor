@@ -2098,6 +2098,25 @@ fn an_ioctl_of_an_earlier_epoch_does_not_write_into_the_new_actives_lease() {
 }
 
 #[test]
+fn an_idle_epoch_can_commit_with_a_zero_drain_timeout() {
+    let dir = TempDir::new("idle-commit");
+    let sock = dir.join("broker.sock");
+    let mut cfg = BrokerConfig::new(&sock);
+    cfg.arena_base = next_test_arena_base();
+    cfg.commit_drain_timeout = Duration::ZERO;
+    let server = BrokerServer::bind(cfg).unwrap();
+    let server_thread = thread::spawn(move || server.run().unwrap());
+
+    let old = BrokerClient::connect(&sock).unwrap();
+    let new = BrokerClient::attach_standby(&sock).unwrap();
+    assert_eq!(new.commit_active().unwrap(), 2);
+    assert_eq!(old.get_state().unwrap().your_role, WardenRole::Demoted);
+    old.detach().unwrap();
+    new.detach().unwrap();
+    server_thread.join().unwrap();
+}
+
+#[test]
 fn stale_queued_uds_ioctls_are_rejected_with_not_active_on_commit_active() {
     let dir = TempDir::new("stale-uds-ioctl");
     let sock = dir.join("broker.sock");
@@ -2113,6 +2132,7 @@ fn stale_queued_uds_ioctls_are_rejected_with_not_active_on_commit_active() {
     cfg.arena_base = arena_base;
     cfg.arena_size = 2 * 1024 * 1024;
     cfg.workers = 2;
+    cfg.commit_drain_timeout = Duration::from_millis(25);
 
     let server = BrokerServer::bind_with_executor(cfg, Arc::clone(&exec) as Arc<dyn IoctlExecutor>)
         .expect("bind broker");
@@ -2140,13 +2160,19 @@ fn stale_queued_uds_ioctls_are_rejected_with_not_active_on_commit_active() {
     let queued_handle = thread::spawn(move || c3.ioctl_via_uds(null_fd, 12, 0, 0));
     thread::sleep(Duration::from_millis(20));
 
-    // Standby B attaches and commits; the queued epoch-1 UDS ioctl MUST be immediately drained
-    // and rejected with NotActive even while the 2 running ioctls remain blocked!
     let warden_b = BrokerClient::attach_standby(&sock).unwrap();
-    assert_eq!(warden_b.commit_active().unwrap(), 2);
+    assert_eq!(
+        warden_b.commit_active(),
+        Err(BrokerError::CommitDrainTimeout)
+    );
+    let state = warden_b.get_state().unwrap();
+    assert!(!state.has_active);
+    assert_eq!(state.your_role, WardenRole::Standby);
+    assert_eq!(state.epoch, 1);
+    assert_eq!(BrokerClient::connect(&sock).err(), Some(BrokerError::Busy));
     assert_eq!(queued_handle.join().unwrap(), Err(BrokerError::NotActive));
 
-    // Release the 2 running ioctls and verify clean shutdown.
+    // Release the two running ioctls before retrying the commit.
     {
         let (lock, cv) = &*gate;
         *lock.lock().unwrap() = true;
@@ -2155,6 +2181,7 @@ fn stale_queued_uds_ioctls_are_rejected_with_not_active_on_commit_active() {
     let mut rets: Vec<i32> = running.into_iter().map(|h| h.join().unwrap()).collect();
     rets.sort_unstable();
     assert_eq!(rets, vec![10, 11]);
+    assert_eq!(warden_b.commit_active().unwrap(), 2);
 
     Arc::try_unwrap(warden_a).ok().unwrap().detach().unwrap();
     warden_b.detach().unwrap();

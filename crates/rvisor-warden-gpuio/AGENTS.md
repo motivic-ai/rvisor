@@ -105,7 +105,11 @@ blue-green handover) rely on these rules; a change to one of them is a change to
 - A demoted connection may send `Ping`, `GetState` and `Detach`. An open, close, import, export,
   ioctl, map, unmap, poll arm or latch read from it is refused with `NotActive`; a second
   `PollNotifier` is `InvalidArgument` and its `CommitActive` is `NotStandby`. `CommitActive` by a
-  registered standby does not need the old active to be attached.
+  registered standby does not need the old active to be attached. It revokes the old ring,
+  rejects queued ioctls with `NotActive` and waits for the running ioctls to finish before it
+  advances the epoch and grants the new ring. The wait is bounded (2 s by default). On
+  `CommitDrainTimeout` there is no active, the old epoch stays fenced and the standby may
+  retry or detach.
 
 `BrokerClient::abandon` itself is local to its process: it retires the client's arena allocator,
 marks the client's side of its ring closed and shuts down its own socket. It sends no request and
