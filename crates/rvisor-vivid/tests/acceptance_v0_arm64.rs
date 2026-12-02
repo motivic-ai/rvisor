@@ -4807,7 +4807,7 @@ fn linux_agent_channel_is_a_second_console_carrying_bytes_both_ways() {
     let deadline = Instant::now() + LINUX_CMD_DEADLINE;
     write_all_console_input(
         &machine,
-        b"ls -d /sys/bus/virtio/devices/virtio2 >/dev/null && \
+        b"[ \"$(cat /sys/bus/virtio/devices/virtio2/device)\" = 0x0003 ] && \
           exec 3<>/dev/hvc1 && stty raw -echo <&3 && echo \"HVC1\"\"_OPEN\"\n",
         deadline,
     );
