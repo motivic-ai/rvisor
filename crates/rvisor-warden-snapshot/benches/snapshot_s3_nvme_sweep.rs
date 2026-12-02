@@ -960,72 +960,69 @@ fn run_backend_suites(
     let mut suite2 = Vec::with_capacity(FETCH_UNITS_PAGES.len());
     let mut page_out = [0u8; PAGE_SIZE];
 
+    let seq_pass = |aligned: bool,
+                    fetch_unit_pages: u32,
+                    descending: bool|
+     -> Result<(f64, u64, u64), String> {
+        let mut page_out = [0u8; PAGE_SIZE];
+        let q = QuiescenceDomain::new();
+        let ts = TableSet::new(Arc::clone(&q));
+        let mm = MmManager::new(
+            &ts,
+            Arc::new(ExtentPool::new()),
+            BenchPlatform::new(),
+            MmConfig::default(),
+        )
+        .unwrap();
+        let reg = q.register();
+        let sr = SchemaRegistry::new();
+        let clk = ClockRebase::new();
+
+        let mut r_opts = RestoreOptions::resume(1);
+        r_opts.fetch_unit_pages = fetch_unit_pages;
+        r_opts.blob_aligned_fetch = aligned;
+        let rest = {
+            let mut empty_tables: [&mut dyn rvisor_warden_snapshot::SnapshotTableTarget; 0] = [];
+            let mut r_in = RestoreInput {
+                schema_registry: &sr,
+                clock_rebase: &clk,
+                tasks: None,
+                mm: Some(&mm),
+                thread: Some(&reg),
+                deferred: None,
+                tables: &mut empty_tables,
+                resource_rebuilders: &[],
+                identity_hook: None,
+                clone_hooks: &[],
+            };
+            SnapshotEngine::restore_snapshot(&store, &manifest_id, r_opts, &mut r_in)
+                .map_err(|e| scrub_snapshot_error(&e))?
+        };
+        let ras = rest.restored_spaces[0].1;
+
+        let t0 = Instant::now();
+        for i in 0..seq_pages {
+            let p = if descending { seq_pages - 1 - i } else { i };
+            mm.copy_in(ras, GUEST_VA + (p as u64) * PAGE_SIZE_U64, &mut page_out)
+                .map_err(|e| format!("seq copy_in failed: {e:?}"))?;
+        }
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1_000.0;
+
+        let reads: u64 = rest.backings.iter().map(|b| b.stats().blob_reads).sum();
+        let bytes: u64 = rest.backings.iter().map(|b| b.stats().bytes_read).sum();
+
+        let _ = mm.destroy_address_space(&reg, ras);
+        for fc in rest.lazy_backing_files {
+            let _ = mm.destroy_file_content(&reg, fc);
+        }
+        Ok((elapsed_ms, reads, bytes))
+    };
+
     let unit_cases = [false, true]
         .into_iter()
         .flat_map(|aligned| FETCH_UNITS_PAGES.iter().map(move |&unit| (aligned, unit)));
     for (aligned, fetch_unit_pages) in unit_cases {
-        // Sequential fault pass, ascending then descending
-        let mut seq_passes = [(0.0, 0, 0); 2];
-        for (descending, pass) in [false, true].into_iter().zip(&mut seq_passes) {
-            *pass = {
-                let q = QuiescenceDomain::new();
-                let ts = TableSet::new(Arc::clone(&q));
-                let mm = MmManager::new(
-                    &ts,
-                    Arc::new(ExtentPool::new()),
-                    BenchPlatform::new(),
-                    MmConfig::default(),
-                )
-                .unwrap();
-                let reg = q.register();
-                let sr = SchemaRegistry::new();
-                let clk = ClockRebase::new();
-
-                let mut r_opts = RestoreOptions::resume(1);
-                r_opts.fetch_unit_pages = fetch_unit_pages;
-                r_opts.blob_aligned_fetch = aligned;
-                let rest = {
-                    let mut empty_tables: [&mut dyn rvisor_warden_snapshot::SnapshotTableTarget;
-                        0] = [];
-                    let mut r_in = RestoreInput {
-                        schema_registry: &sr,
-                        clock_rebase: &clk,
-                        tasks: None,
-                        mm: Some(&mm),
-                        thread: Some(&reg),
-                        deferred: None,
-                        tables: &mut empty_tables,
-                        resource_rebuilders: &[],
-                        identity_hook: None,
-                        clone_hooks: &[],
-                    };
-                    SnapshotEngine::restore_snapshot(&store, &manifest_id, r_opts, &mut r_in)
-                        .map_err(|e| scrub_snapshot_error(&e))?
-                };
-                let ras = rest.restored_spaces[0].1;
-
-                let t0 = Instant::now();
-                for i in 0..seq_pages {
-                    let p = if descending { seq_pages - 1 - i } else { i };
-                    mm.copy_in(ras, GUEST_VA + (p as u64) * PAGE_SIZE_U64, &mut page_out)
-                        .map_err(|e| format!("seq copy_in failed: {e:?}"))?;
-                }
-                let elapsed_ms = t0.elapsed().as_secs_f64() * 1_000.0;
-
-                let reads: u64 = rest.backings.iter().map(|b| b.stats().blob_reads).sum();
-                let bytes: u64 = rest.backings.iter().map(|b| b.stats().bytes_read).sum();
-
-                let _ = mm.destroy_address_space(&reg, ras);
-                for fc in rest.lazy_backing_files {
-                    let _ = mm.destroy_file_content(&reg, fc);
-                }
-                (elapsed_ms, reads, bytes)
-            };
-        }
-        let [
-            (seq_ms, seq_blob_reads, seq_bytes_read),
-            (desc_ms, desc_blob_reads, desc_bytes_read),
-        ] = seq_passes;
+        let (seq_ms, seq_blob_reads, seq_bytes_read) = seq_pass(aligned, fetch_unit_pages, false)?;
 
         // Random 256-page fault pass
         let (rand_p50_us, rand_p95_us, rand_total_ms, rand_blob_reads, rand_bytes_read) = {
@@ -1092,15 +1089,23 @@ fn run_backend_suites(
             seq_ms,
             seq_blob_reads,
             seq_read_amp: (seq_bytes_read as f64) / seq_bytes,
-            desc_ms,
-            desc_blob_reads,
-            desc_read_amp: (desc_bytes_read as f64) / seq_bytes,
+            desc_ms: 0.0,
+            desc_blob_reads: 0,
+            desc_read_amp: 0.0,
             rand_p50_us,
             rand_p95_us,
             rand_total_ms,
             rand_blob_reads,
             rand_read_amp: rand_bytes_read as f64 / rand_touched_bytes as f64,
         });
+    }
+    // Last, so that the gigabytes a descending pass reads from the fault are not fetched
+    // between the timed passes of the other rows.
+    for row in &mut suite2 {
+        let (ms, reads, bytes) = seq_pass(row.aligned, row.fetch_unit_pages, true)?;
+        row.desc_ms = ms;
+        row.desc_blob_reads = reads;
+        row.desc_read_amp = bytes as f64 / seq_bytes;
     }
 
     // -----------------------------------------------------------------------
