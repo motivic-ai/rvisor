@@ -459,7 +459,7 @@ fn resume_checks_live_state_and_kind_before_tenant() {
     assert_eq!(shared.query_job(job_id).state, JobState::Running);
     let foreign = JobCreateRequest {
         tenant_id: 2,
-        ..resume_req(job_id, [2; 16], [0xA1; 32], 1, true)
+        ..resume_req(job_id, [2; 16], [0xA1; 32], 1)
     };
     let err = shared
         .append_create(Some(term), foreign, 2_000)
@@ -499,7 +499,7 @@ fn direct_resume_refuses_a_tenant_change_and_replays_the_accepted_request_id() {
     let stopped = log.job(job_id).unwrap().clone();
     let foreign = JobCreateRequest {
         tenant_id: 67890,
-        ..resume_req(job_id, [2; 16], manifest, 1, true)
+        ..resume_req(job_id, [2; 16], manifest, 1)
     };
     let err = log.append_create(term, foreign, 3_000).unwrap_err();
     assert!(
