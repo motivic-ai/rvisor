@@ -222,7 +222,7 @@ pub const METRICS: &[(&str, bool, &str)] = &[
     (
         "source_pss_bytes",
         false,
-        "sum of Pss over the source runtime's process tree, shared memory counted once: natively after the live checkpoint, under Warden at the stop acknowledgement",
+        "sum of Pss over the Warden source's process tree at the stop acknowledgement, shared memory counted once; natively the one process's peak RSS above is the figure to compare",
     ),
     (
         "restore_pss_bytes",
@@ -1061,9 +1061,6 @@ fn run_native(
     set_first_full_check(row, "source_full_check_ms", &lines);
     if let Some(b) = tree_peak_rss_bytes(child.inner_mut().id()) {
         row.set("source_peak_rss_bytes", b);
-    }
-    if let Some(b) = tree_pss_bytes(child.inner_mut().id()) {
-        row.set("source_pss_bytes", b);
     }
     child.kill_and_wait();
     Ok(())
