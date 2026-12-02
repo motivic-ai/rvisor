@@ -1,11 +1,12 @@
-//! Per-call cost of `GuestRam` accessors on a reserved region that never had a `MissingWatch`
-//! (`plain`), beside one whose active watch has supplied every page (`watched`), and the cost
-//! of the error an accessor returns for a page whose resolver failed (`refused`).
+//! Per-call cost of `GuestRam` accessors on three regions of the same size: one mapped from a
+//! backing, which can never have a `MissingWatch` (`mapped`); a reserved one that never had a
+//! watch (`reserved`); and a reserved one whose active watch has supplied every page
+//! (`watched`). Also the cost of the error an accessor returns for a page whose resolver
+//! failed (`refused`).
 //!
-//! `plain` and `watched` run in one invocation on regions of the same size, in alternating
-//! order across repetitions. The offsets walk a window of the region: a 32 KiB one, which
-//! stays in the first-level cache and shows the check by itself, and the whole region, where
-//! each call also misses the cache.
+//! The three run in one invocation, the order rotating across repetitions. The offsets walk a
+//! window of the region: a 32 KiB one, which stays in the first-level cache and shows the
+//! check by itself, and the whole region, where each call also misses the cache.
 //!
 //! Run in an optimized build with:
 //! `cargo bench -p rvisor-kernel-platform --bench guest_ram_gate`
@@ -37,8 +38,8 @@ mod bench {
     use std::sync::atomic::Ordering;
     use std::time::Instant;
 
-    use rvisor_kernel_core::PlatformError;
-    use rvisor_kernel_platform::GuestRam;
+    use rvisor_kernel_core::{Host, PlatformError};
+    use rvisor_kernel_platform::{BackingRegistry, GuestRam, LinuxHost};
 
     const WARMUP: usize = 2;
     const REPS: usize = 15;
@@ -116,7 +117,11 @@ mod bench {
     }
 
     pub fn run() {
-        let plain = GuestRam::reserve(REGION).expect("reserve");
+        let registry = Arc::new(BackingRegistry::new());
+        let host = LinuxHost::with_registry(Arc::clone(&registry));
+        let region = host.alloc_backing(REGION as usize).expect("alloc_backing");
+        let mapped = GuestRam::map(&registry, region.id).expect("GuestRam::map");
+        let reserved = GuestRam::reserve(REGION).expect("reserve");
         let watched = Arc::new(GuestRam::reserve(REGION).expect("reserve"));
         let refused = GuestRam::reserve(UNIT).expect("reserve");
 
@@ -137,45 +142,51 @@ mod bench {
             .watch_missing(&[(0, UNIT)], |_, _| Err(PlatformError::Backend(5)))
             .expect("watch_missing");
 
-        // Every page of both regions is in place before anything is timed.
+        let arms: [(&str, &GuestRam); 3] = [
+            ("mapped", &mapped),
+            ("reserved", &reserved),
+            ("watched", &watched),
+        ];
+        // Every page of the three regions is in place before anything is timed.
         for off in (0..REGION).step_by(UNIT as usize) {
-            plain.write(off, &unit).expect("write");
-            watched.write(off, &unit).expect("write");
+            for (_, ram) in arms {
+                ram.write(off, &unit).expect("write");
+            }
         }
 
-        println!("=== GuestRam accessors: a region never watched, beside a watched one ===");
+        println!("=== GuestRam accessors: mapped, reserved and watched regions ===");
         println!("reps={REPS}, warmup={WARMUP}, region={REGION} bytes, stride={STRIDE}");
         println!("load average at start: {}", load_average());
         println!(
-            "{:<10} | {:<6} | {:>8} | {:<7} | {:>9} | {:>9} | {:>9} | {:>9}",
-            "op", "window", "iters", "region", "median ns", "min ns", "max ns", "vs plain"
+            "{:<10} | {:<6} | {:>8} | {:<8} | {:>9} | {:>9} | {:>9} | {:>9}",
+            "op", "window", "iters", "region", "median ns", "min ns", "max ns", "vs mapped"
         );
 
         let mut buf = vec![0u8; SPAN as usize];
         for (window_label, window) in WINDOWS {
             for op in &OPS {
-                let (mut p, mut w) = (Vec::with_capacity(REPS), Vec::with_capacity(REPS));
+                let mut samples: [Vec<f64>; 3] = Default::default();
                 for rep in 0..WARMUP + REPS {
-                    let (a, b) = if rep.is_multiple_of(2) {
-                        let a = time_rep(&plain, op, window, &mut buf);
-                        (a, time_rep(&watched, op, window, &mut buf))
-                    } else {
-                        let b = time_rep(&watched, op, window, &mut buf);
-                        (time_rep(&plain, op, window, &mut buf), b)
-                    };
-                    if rep >= WARMUP {
-                        p.push(a);
-                        w.push(b);
+                    for k in 0..arms.len() {
+                        let arm = (rep + k) % arms.len();
+                        let ns = time_rep(arms[arm].1, op, window, &mut buf);
+                        if rep >= WARMUP {
+                            samples[arm].push(ns);
+                        }
                     }
                 }
-                let (p, w) = (summarize(&mut p), summarize(&mut w));
-                for (region, s, delta) in [
-                    ("plain", p, String::from("-")),
-                    ("watched", w, format!("{:+.2} ns", w.0 - p.0)),
-                ] {
+                let mut base = 0.0;
+                for (arm, samples) in samples.iter_mut().enumerate() {
+                    let s = summarize(samples);
+                    let delta = if arm == 0 {
+                        base = s.0;
+                        String::from("-")
+                    } else {
+                        format!("{:+.2} ns", s.0 - base)
+                    };
                     println!(
-                        "{:<10} | {:<6} | {:>8} | {:<7} | {:>9.2} | {:>9.2} | {:>9.2} | {:>9}",
-                        op.label, window_label, op.iters, region, s.0, s.1, s.2, delta
+                        "{:<10} | {:<6} | {:>8} | {:<8} | {:>9.2} | {:>9.2} | {:>9.2} | {:>9}",
+                        op.label, window_label, op.iters, arms[arm].0, s.0, s.1, s.2, delta
                     );
                 }
             }
@@ -194,12 +205,14 @@ mod bench {
         }
         let s = summarize(&mut samples);
         println!(
-            "{:<10} | {:<6} | {:>8} | {:<7} | {:>9.2} | {:>9.2} | {:>9.2} | {:>9}",
+            "{:<10} | {:<6} | {:>8} | {:<8} | {:>9.2} | {:>9.2} | {:>9.2} | {:>9}",
             "read 8 B", "-", REFUSALS, "refused", s.0, s.1, s.2, "-"
         );
         println!("load average at end: {}", load_average());
 
         assert_eq!(refusing.error(), Some(PlatformError::Backend(5)));
         watch.stop().expect("stop the watch");
+        drop(mapped);
+        host.release_region(region.id).expect("release_region");
     }
 }

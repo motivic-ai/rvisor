@@ -653,15 +653,15 @@ impl GuestRam {
     }
 
     /// What every accessor does before it touches `off..off + len`, which lies inside the
-    /// mapping. A region that never had a [`MissingWatch`] costs one load here.
+    /// mapping. Only a reserved region can be watched; one that never was costs one load here.
     #[inline]
     fn ready(&self, off: usize, len: usize) -> Result<(), PlatformError> {
+        if !self.mapping.reserved || len == 0 {
+            return Ok(());
+        }
         let Some(gate) = self.mapping.gate.get() else {
             return Ok(());
         };
-        if len == 0 {
-            return Ok(());
-        }
         let shift = gate.page_shift;
         let (first, last) = (off >> shift, (off + len - 1) >> shift);
         if !gate.closed(first, last) {
