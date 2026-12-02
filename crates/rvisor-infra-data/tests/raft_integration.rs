@@ -5130,6 +5130,42 @@ fn a_waiting_claim_wakes_when_a_timed_out_put_commits() {
     waiting_consumer_wakes_when_a_timed_out_put_commits("late-put-wake-claim", false);
 }
 
+/// A put with a maximum wait is answered `Timeout`, commits later, and is applied on the leader
+/// with nobody touching the queue. The leader's reaper still expires the message: the expiry
+/// reaches the replicated state.
+#[test]
+fn a_timed_out_put_with_a_maximum_wait_expires_after_it_commits() {
+    let (cluster, leader, followers) = cluster_with_short_write_wait("late-put-expires");
+    let mut cli = cluster.replicas[&leader].client();
+    let q = cli
+        .create_or_open(&CreateOrOpenReq::named(
+            ObjectKind::Queue,
+            "late",
+            "expiring",
+        ))
+        .expect("create queue")
+        .object_id;
+    let term = cluster.replicas[&leader].raft.leader_term();
+    let applied = cluster.replicas[&leader].raft.applied_index();
+
+    set_partitioned(&cluster, &followers, true);
+    assert!(matches!(
+        cli.queue_put_batch_with_max_wait(q, &[b"m".as_slice()], 500, true),
+        Err(DataError::Timeout(_))
+    ));
+    reconnect_and_wait(&cluster, &followers, applied, 1);
+
+    cluster.clock.advance_ms(600);
+    cluster.wait_all_applied(applied + 2, Duration::from_secs(10));
+    let st = cluster.replicas[&leader]
+        .raft
+        .query_state(move |sm| sm_queue_stats(sm, q))
+        .expect("query_state");
+    assert_eq!((st.queued, st.total_expired), (0, 1));
+    assert!(cluster.replicas[&leader].raft.is_leader());
+    assert_eq!(cluster.replicas[&leader].raft.leader_term(), term);
+}
+
 /// Several queues each have a put answered `Timeout` and a consumer asleep in a long poll when
 /// the puts commit: every consumer is woken with its own message.
 #[test]
