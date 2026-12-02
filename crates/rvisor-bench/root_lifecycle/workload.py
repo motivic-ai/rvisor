@@ -101,7 +101,8 @@ def symlink_leads_to(manifest: dict) -> dict | None:
     link = manifest.get("symlink")
     if not link:
         return None
-    path = posixpath.normpath(posixpath.join(posixpath.dirname(link["path"]), link["target"]))
+    # An absolute target is read from the guest's root, which is where the manifest's paths start.
+    path = posixpath.normpath(posixpath.join(posixpath.dirname(link["path"]), link["target"])).lstrip("/")
     return next((r for r in records(manifest) if path in (r["path"], r.get("link_name"))), None)
 
 
@@ -142,10 +143,11 @@ def mutation(manifest: dict, tag: str, skip: set[str]) -> Mutation:
     overwritten file. A field the change makes unpredictable (the time of a write) is left out.
     """
     led_to = symlink_leads_to(manifest)
+    kept = skip | ({led_to["path"]} if led_to else set())
     plain = [
         r for r in records(manifest)
         if r["nlink"] == 1 and r["size"] >= 64 and r["mode"] & 0o7200 == 0o200
-        and not r["path"].startswith(KEPT_AS_THEY_ARE) and r["path"] not in skip and r is not led_to
+        and not r["path"].startswith(KEPT_AS_THEY_ARE) and r["path"] not in kept
     ]
     if len(plain) < 5:
         raise RuntimeError("the manifest describes too few plain files to change")

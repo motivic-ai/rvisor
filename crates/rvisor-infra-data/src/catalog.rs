@@ -432,10 +432,7 @@ impl SessionTable {
     ) {
         self.next_session_id = self.next_session_id.max(session_id.saturating_add(1));
         self.set_highest_placement_epoch(job_id, placement_epoch);
-        let label = format!(
-            "job:{}:{}:epoch:{placement_epoch}",
-            job_id.shard, job_id.sequence
-        );
+        let label = format!("{job_id}:epoch:{placement_epoch}");
         self.sessions.insert(
             session_id,
             SessionEntry {
@@ -723,6 +720,14 @@ pub struct ObjectMeta {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_fenced_session_is_labelled_with_its_job_id_text_and_epoch() {
+        let mut table = SessionTable::new();
+        let (sid, ttl_ms, exp) = table.reserve(60_000, 1_000);
+        table.insert_fenced(sid, ttl_ms, exp, JobId::new(1, 7), 3);
+        assert_eq!(table.sessions[&sid].label, "job-000g000000000007:epoch:3");
+    }
 
     #[test]
     fn revoked_sessions_table_is_fifo_bounded_and_evicted_entries_fail_closed() {
