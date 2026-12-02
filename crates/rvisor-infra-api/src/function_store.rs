@@ -79,8 +79,6 @@
 //!   desired_replicas              u32 LE
 //!   next_replica_slot             u64 LE
 //!   admission_hold_until_unix_ms  u64 LE
-//!   accepted                      u64 LE
-//!   rejected                      u64 LE
 //!   replica_count                 u32 LE  (<= MAX_ENCODED_REPLICAS_PER_REVISION)
 //!   for each tracked replica:
 //!     job_id.shard                u16 LE
@@ -171,7 +169,7 @@ const ENCODED_REVISION_MAX_BYTES: usize = 8
     + 8
     + 4
     + 8
-    + 8 * 3
+    + 8
     + 4
     + MAX_ENCODED_REPLICAS_PER_REVISION * ENCODED_REPLICA_BYTES
     + 4
@@ -373,8 +371,6 @@ pub(crate) fn encode_entry(entry: &FunctionPoolEntry) -> Result<Vec<u8>, EntryCo
         out.extend_from_slice(&rev.desired_replicas.to_le_bytes());
         out.extend_from_slice(&rev.next_replica_slot.to_le_bytes());
         out.extend_from_slice(&rev.admission_hold_until_unix_ms.to_le_bytes());
-        out.extend_from_slice(&rev.accepted.to_le_bytes());
-        out.extend_from_slice(&rev.rejected.to_le_bytes());
         out.extend_from_slice(&(rev.replicas.len() as u32).to_le_bytes());
         for rep in &rev.replicas {
             if rep.terminate_delivered && !rep.stopping {
@@ -656,8 +652,6 @@ pub(crate) fn decode_entry(bytes: &[u8]) -> Result<FunctionPoolEntry, EntryCodec
         let desired_replicas = r.read_u32()?;
         let next_replica_slot = r.read_u64()?;
         let admission_hold_until_unix_ms = r.read_u64()?;
-        let accepted = r.read_u64()?;
-        let rejected = r.read_u64()?;
         let replica_count = r.read_u32()? as usize;
         if replica_count > MAX_ENCODED_REPLICAS_PER_REVISION {
             return Err(EntryCodecError(format!(
@@ -745,8 +739,6 @@ pub(crate) fn decode_entry(bytes: &[u8]) -> Result<FunctionPoolEntry, EntryCodec
                 desired_replicas,
                 next_replica_slot,
                 admission_hold_until_unix_ms,
-                accepted,
-                rejected,
             },
         );
     }
@@ -1358,8 +1350,6 @@ mod tests {
             desired_replicas: 0,
             next_replica_slot: 5,
             admission_hold_until_unix_ms: 1_700_000_030_000,
-            accepted: 12,
-            rejected: 3,
         };
         let rev2 = StoredRevision {
             meta: FunctionRevision {
@@ -1381,8 +1371,6 @@ mod tests {
             desired_replicas: 3,
             next_replica_slot: 2,
             admission_hold_until_unix_ms: 1_700_000_040_000,
-            accepted: 99,
-            rejected: 7,
         };
         FunctionPoolEntry {
             generation: 7,
@@ -1807,8 +1795,6 @@ mod tests {
                         desired_replicas: MAX_ENCODED_REPLICAS_PER_REVISION as u32,
                         next_replica_slot: MAX_ENCODED_REPLICAS_PER_REVISION as u64,
                         admission_hold_until_unix_ms: 1_700_000_030_000 + r,
-                        accepted: 100 + r,
-                        rejected: r,
                         replicas: max_replicas.clone(),
                         pending_slots: max_pending.clone(),
                     },

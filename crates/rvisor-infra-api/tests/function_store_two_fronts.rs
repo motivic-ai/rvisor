@@ -830,8 +830,6 @@ fn decode_revisions_from_raw(raw: &[u8]) -> BTreeMap<u64, DecodedRevState> {
         let desired_replicas = read_u32(&mut pos);
         let next_replica_slot = read_u64(&mut pos);
         let _hold_until = read_u64(&mut pos);
-        let _accepted = read_u64(&mut pos);
-        let _rejected = read_u64(&mut pos);
         let rep_count = read_u32(&mut pos) as usize;
         let mut replicas = Vec::with_capacity(rep_count);
         for _ in 0..rep_count {

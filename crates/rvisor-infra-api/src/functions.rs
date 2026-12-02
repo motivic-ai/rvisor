@@ -99,7 +99,14 @@ pub const DEFAULT_STALE_AFTER_MS: u64 = 10_000;
 
 /// Hold duration keeping a revision's desired count at least 1 after an admission so the
 /// autoscaler does not scale it back to zero before the caller pushes its input.
+///
+/// Warm admissions only refresh the stored hold when it would advance by more than a quarter
+/// of the configured hold (`hold / 4`), so the hold a scale call sees can be up to a quarter
+/// of the hold shorter than `ADMISSION_HOLD` after the last admission (and never longer).
 pub const ADMISSION_HOLD: Duration = Duration::from_secs(30);
+/// Fraction divisor of the configured admission hold below which a warm admission skips
+/// refreshing the stored hold deadline (`hold / 4`).
+const ADMISSION_HOLD_REFRESH_DIVISOR: u64 = 4;
 /// Warm admission validity window in milliseconds returned when at least one replica is ready.
 pub const ADMISSION_VALID: u64 = 2_000;
 /// Maximum age of the last autoscaler queue sample used to enforce `max_queued` backpressure.
@@ -371,9 +378,9 @@ const MAX_REPLICA_SLOT_SKIPS: u32 = 8;
 
 /// Stored per-revision state persisted in the function store entry.
 ///
-/// `admission_hold_until_unix_ms`, `accepted`, and `rejected` live inside the entry so multiple
-/// API fronts agree when backed by `rvisor-infra-data` (and survive API restarts); under the
-/// default in-memory backing they live for the API process lifetime.
+/// `admission_hold_until_unix_ms` lives inside the entry so multiple API fronts agree when
+/// backed by `rvisor-infra-data` (and survive API restarts); under the default in-memory
+/// backing it lives for the API process lifetime.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct StoredRevision {
     pub(crate) meta: FunctionRevision,
@@ -382,8 +389,6 @@ pub(crate) struct StoredRevision {
     pub(crate) desired_replicas: u32,
     pub(crate) next_replica_slot: u64,
     pub(crate) admission_hold_until_unix_ms: u64,
-    pub(crate) accepted: u64,
-    pub(crate) rejected: u64,
 }
 
 impl StoredRevision {
@@ -395,8 +400,6 @@ impl StoredRevision {
             desired_replicas: 0,
             next_replica_slot: 0,
             admission_hold_until_unix_ms: 0,
-            accepted: 0,
-            rejected: 0,
         }
     }
 
@@ -479,12 +482,24 @@ struct RevisionQueueState {
     admitted_since_sample: u64,
 }
 
+/// Per-revision admission counters reported by `GET /v1/functions/<name>/status`.
+///
+/// Counts of this API process since it started; with several API processes each reports its own.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+struct RevisionAdmissionCounters {
+    accepted: u64,
+    rejected: u64,
+}
+
 /// Thread-safe, strictly tenant-scoped store of function pool definitions keyed by
 /// `(TenantId, name)`.
 pub struct FunctionPoolStore {
     backing: Arc<dyn FunctionStoreBacking>,
     cache: Arc<RwLock<FunctionCache>>,
     last_samples: RwLock<BTreeMap<(TenantId, String, u64), RevisionQueueState>>,
+    /// Per-`(tenant, name, revision)` admission counters of this API process since it started;
+    /// with several API processes each reports its own.
+    admission_counters: RwLock<BTreeMap<(TenantId, String, u64), RevisionAdmissionCounters>>,
     op_locks: Mutex<FunctionOpLockMap>,
     #[cfg(test)]
     slot_seed: RequestId,
@@ -817,6 +832,7 @@ impl FunctionPoolStore {
             backing,
             cache,
             last_samples: RwLock::new(BTreeMap::new()),
+            admission_counters: RwLock::new(BTreeMap::new()),
             op_locks: Mutex::new(BTreeMap::new()),
             #[cfg(test)]
             slot_seed: generate_request_id(),
@@ -1115,14 +1131,102 @@ impl FunctionPoolStore {
         }
     }
 
+    /// Atomically verify `max_queued` against any fresh sample and record `count` as admitted
+    /// on the lock-free warm fast path. Returns `Ok(())` when admitted, or `Err(queued)` when
+    /// refused with `429 queue_full` (recording `count` in `rejected`).
+    #[allow(clippy::too_many_arguments)]
+    fn try_record_warm_admission(
+        &self,
+        tenant_id: TenantId,
+        name: &str,
+        revision: u64,
+        max_queued: Option<u64>,
+        count: u64,
+        now_ms: u64,
+        stale_ms: u64,
+    ) -> Result<(), u64> {
+        let key = (tenant_id, name.to_owned(), revision);
+        {
+            let mut guard = self.last_samples.write().unwrap_or_else(|e| e.into_inner());
+            if let Some(state) = guard.get_mut(&key) {
+                if let Some(limit) = max_queued {
+                    let age_ms = now_ms.saturating_sub(state.sample.sampled_at_unix_ms);
+                    if age_ms < stale_ms {
+                        let queued = state
+                            .sample
+                            .queued
+                            .saturating_add(state.admitted_since_sample);
+                        if queued.saturating_add(count) > limit {
+                            drop(guard);
+                            self.record_rejected(tenant_id, name, revision, count);
+                            return Err(queued);
+                        }
+                    }
+                }
+                state.admitted_since_sample = state.admitted_since_sample.saturating_add(count);
+            }
+        }
+        self.record_accepted(tenant_id, name, revision, count);
+        Ok(())
+    }
+
+    fn get_admission_counters(
+        &self,
+        tenant_id: TenantId,
+        name: &str,
+        revision: u64,
+    ) -> (u64, u64) {
+        let guard = self
+            .admission_counters
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        guard
+            .get(&(tenant_id, name.to_owned(), revision))
+            .map_or((0, 0), |c| (c.accepted, c.rejected))
+    }
+
+    fn record_accepted(&self, tenant_id: TenantId, name: &str, revision: u64, count: u64) {
+        let mut guard = self
+            .admission_counters
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        let entry = guard
+            .entry((tenant_id, name.to_owned(), revision))
+            .or_default();
+        entry.accepted = entry.accepted.saturating_add(count);
+    }
+
+    fn record_rejected(&self, tenant_id: TenantId, name: &str, revision: u64, count: u64) {
+        let mut guard = self
+            .admission_counters
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        let entry = guard
+            .entry((tenant_id, name.to_owned(), revision))
+            .or_default();
+        entry.rejected = entry.rejected.saturating_add(count);
+    }
+
     fn remove_last_sample(&self, tenant_id: TenantId, name: &str, revision: u64) {
         let mut guard = self.last_samples.write().unwrap_or_else(|e| e.into_inner());
         guard.remove(&(tenant_id, name.to_owned(), revision));
+        drop(guard);
+        let mut cguard = self
+            .admission_counters
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        cguard.remove(&(tenant_id, name.to_owned(), revision));
     }
 
     fn remove_all_last_samples(&self, tenant_id: TenantId, name: &str) {
         let mut guard = self.last_samples.write().unwrap_or_else(|e| e.into_inner());
         guard.retain(|(tid, n, _), _| !(*tid == tenant_id && n == name));
+        drop(guard);
+        let mut cguard = self
+            .admission_counters
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        cguard.retain(|(tid, n, _), _| !(*tid == tenant_id && n == name));
     }
 
     /// Validate and insert a new function pool record for `(record.tenant_id, record.name)`.
@@ -2681,6 +2785,80 @@ fn handle_admit_function(
         return bad_request(&format!("`count` must be in 1..={MAX_ADMISSION_COUNT}"));
     }
 
+    let hold_ms = u64::try_from(state.admission_hold.as_millis()).unwrap_or(u64::MAX);
+    let refresh_step_ms = hold_ms / ADMISSION_HOLD_REFRESH_DIVISOR;
+    let stale_ms = u64::try_from(state.admission_sample_stale.as_millis()).unwrap_or(u64::MAX);
+
+    // Lock-free fast path for `429 queue_full` and warm no-write admissions:
+    // load the entry, check `max_queued`, and if warm with no exited replicas and no hold
+    // refresh needed (> hold / 4), answer without taking `_op_guard` or writing the store.
+    {
+        let loaded = match state.functions.load_entry_fresh(tenant_id, name) {
+            Ok(Some(l)) => l,
+            Ok(None) => return not_found("function pool not found"),
+            Err(err) => return map_store_error(err),
+        };
+        let entry = &loaded.entry;
+        let revision = entry.current.revision;
+        let Some(stored_rev) = entry.revisions.get(&revision) else {
+            return not_found("function revision not found");
+        };
+        let pool = &entry.current;
+        let now_ms = state.now_unix_ms();
+
+        if let Some(max_queued) = pool.max_queued
+            && let Some(queued) = state
+                .functions
+                .fresh_estimated_queued(tenant_id, name, revision, now_ms, stale_ms)
+            && queued.saturating_add(count) > max_queued
+        {
+            state
+                .functions
+                .record_rejected(tenant_id, name, revision, count);
+            return queue_full_response(queued, max_queued, count);
+        }
+
+        let desired_hold = now_ms.saturating_add(hold_ms);
+        let hold_needs_refresh = hold_ms > 0
+            && desired_hold.saturating_sub(stored_rev.admission_hold_until_unix_ms)
+                > refresh_step_ms;
+
+        if !entry.has_unresolved_intents()
+            && !hold_needs_refresh
+            && !stored_rev.replicas.is_empty()
+        {
+            let (live, exited) = match query_live_replicas(state, &stored_rev.replicas) {
+                Ok(res) => res,
+                Err(resp) => return resp,
+            };
+            let (starting, ready, _stopping) = count_replica_states(&live);
+            if starting.saturating_add(ready) > 0 && exited.is_empty() {
+                if let Err(queued) = state.functions.try_record_warm_admission(
+                    tenant_id,
+                    name,
+                    revision,
+                    pool.max_queued,
+                    count,
+                    now_ms,
+                    stale_ms,
+                ) {
+                    return queue_full_response(
+                        queued,
+                        pool.max_queued.unwrap_or(0),
+                        count,
+                    );
+                }
+                return admit_ok_response(
+                    revision,
+                    stored_rev.meta.queue_object_id,
+                    ready,
+                    starting,
+                    state.admission_valid_ms,
+                );
+            }
+        }
+    }
+
     let lock = state.functions.lock_function(tenant_id, name);
     let _op_guard = lock.lock().unwrap_or_else(|e| e.into_inner());
 
@@ -2699,8 +2877,6 @@ fn handle_admit_function(
             };
             let pool = &entry.current;
             let now_ms = state.now_unix_ms();
-            let stale_ms =
-                u64::try_from(state.admission_sample_stale.as_millis()).unwrap_or(u64::MAX);
 
             if let Some(max_queued) = pool.max_queued
                 && let Some(queued) = state
@@ -2708,43 +2884,41 @@ fn handle_admit_function(
                     .fresh_estimated_queued(tenant_id, name, revision, now_ms, stale_ms)
                 && queued.saturating_add(count) > max_queued
             {
-                let mut candidate = entry.clone();
-                if let Some(rev_mut) = candidate.revisions.get_mut(&revision) {
-                    rev_mut.rejected = rev_mut.rejected.saturating_add(count);
-                }
-                if matches!(
-                    try_cas_step(state, tenant_id, name, &loaded.raw, Some(&candidate))?,
-                    StepCas::Mismatch(_)
-                ) {
-                    return Ok(HandlerStep::RetryCas);
-                }
+                state
+                    .functions
+                    .record_rejected(tenant_id, name, revision, count);
                 return Ok(HandlerStep::Done(queue_full_response(
                     queued, max_queued, count,
                 )));
             }
 
-            let hold_ms = u64::try_from(state.admission_hold.as_millis()).unwrap_or(u64::MAX);
-            let hold_until = stored_rev
-                .admission_hold_until_unix_ms
-                .max(now_ms.saturating_add(hold_ms));
+            let desired_hold = now_ms.saturating_add(hold_ms);
+            let hold_needs_refresh = hold_ms > 0
+                && desired_hold.saturating_sub(stored_rev.admission_hold_until_unix_ms)
+                    > refresh_step_ms;
+            let hold_until = stored_rev.admission_hold_until_unix_ms.max(desired_hold);
 
-            let (mut live, _exited) = query_live_replicas(state, &stored_rev.replicas)?;
+            let (mut live, exited) = query_live_replicas(state, &stored_rev.replicas)?;
             let (starting, ready, _stopping) = count_replica_states(&live);
             let active_count = starting.saturating_add(ready);
 
             if active_count > 0 {
-                let mut candidate = entry.clone();
-                if let Some(rev_mut) = candidate.revisions.get_mut(&revision) {
-                    rev_mut.replicas = live.iter().map(|(r, _)| *r).collect();
-                    rev_mut.admission_hold_until_unix_ms = hold_until;
-                    rev_mut.accepted = rev_mut.accepted.saturating_add(count);
+                if hold_needs_refresh || !exited.is_empty() {
+                    let mut candidate = entry.clone();
+                    if let Some(rev_mut) = candidate.revisions.get_mut(&revision) {
+                        rev_mut.replicas = live.iter().map(|(r, _)| *r).collect();
+                        rev_mut.admission_hold_until_unix_ms = hold_until;
+                    }
+                    if matches!(
+                        try_cas_step(state, tenant_id, name, &loaded.raw, Some(&candidate))?,
+                        StepCas::Mismatch(_)
+                    ) {
+                        return Ok(HandlerStep::RetryCas);
+                    }
                 }
-                if matches!(
-                    try_cas_step(state, tenant_id, name, &loaded.raw, Some(&candidate))?,
-                    StepCas::Mismatch(_)
-                ) {
-                    return Ok(HandlerStep::RetryCas);
-                }
+                state
+                    .functions
+                    .record_accepted(tenant_id, name, revision, count);
                 state
                     .functions
                     .record_admitted_since_sample(tenant_id, name, revision, count);
@@ -2787,7 +2961,6 @@ fn handle_admit_function(
                         if let Some(rev_mut) = final_entry.revisions.get_mut(&revision) {
                             rev_mut.admission_hold_until_unix_ms =
                                 rev_mut.admission_hold_until_unix_ms.max(hold_until);
-                            rev_mut.accepted = rev_mut.accepted.saturating_add(count);
                         }
                         Ok(Some(final_entry))
                     } else {
@@ -2802,6 +2975,9 @@ fn handle_admit_function(
             if !outcome.finished {
                 return Ok(HandlerStep::Continue);
             }
+            state
+                .functions
+                .record_accepted(tenant_id, name, revision, count);
             state
                 .functions
                 .record_admitted_since_sample(tenant_id, name, revision, count);
@@ -3259,8 +3435,11 @@ fn handle_get_function_status(
         item.insert("starting".into(), JsonValue::from(starting));
         item.insert("ready".into(), JsonValue::from(ready));
         item.insert("stopping".into(), JsonValue::from(stopping));
-        item.insert("accepted".into(), JsonValue::from(rev.accepted));
-        item.insert("rejected".into(), JsonValue::from(rev.rejected));
+        let (accepted, rejected) = state
+            .functions
+            .get_admission_counters(tenant_id, name, rev.meta.revision);
+        item.insert("accepted".into(), JsonValue::from(accepted));
+        item.insert("rejected".into(), JsonValue::from(rejected));
         match state
             .functions
             .get_last_sample(tenant_id, name, rev.meta.revision)
@@ -4548,8 +4727,6 @@ mod tests {
             desired_replicas: desired,
             next_replica_slot: 1,
             admission_hold_until_unix_ms: 0,
-            accepted: 0,
-            rejected: 0,
             replicas: Vec::new(),
             pending_slots: vec![0],
         };
@@ -6704,5 +6881,275 @@ mod tests {
                 "rollback must persist pending_slots via CAS before creating log job"
             );
         }
+    }
+
+    #[test]
+    fn admission_hot_path_avoids_store_writes_and_op_lock_on_warm_and_429() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct CountingBacking {
+            inner: MemoryFunctionBacking,
+            cas_writes: Arc<AtomicUsize>,
+        }
+
+        impl FunctionStoreBacking for CountingBacking {
+            fn load_all(&self) -> Result<Vec<(String, Vec<u8>)>, FunctionBackingError> {
+                self.inner.load_all()
+            }
+            fn get(&self, key: &str) -> Result<Option<Vec<u8>>, FunctionBackingError> {
+                self.inner.get(key)
+            }
+            fn cas(
+                &self,
+                key: &str,
+                expected: Option<&[u8]>,
+                new_value: Option<&[u8]>,
+            ) -> Result<(), FunctionBackingError> {
+                self.cas_writes.fetch_add(1, Ordering::AcqRel);
+                self.inner.cas(key, expected, new_value)
+            }
+        }
+
+        let log = rvisor_infra_log::SharedShardLog::new(rvisor_infra_log::ShardLog::in_memory(
+            0,
+            rvisor_protocol::LeaderTerm(1),
+        ));
+        let _worker = InProcessWorker::start(log.clone(), false);
+        let cas_writes = Arc::new(AtomicUsize::new(0));
+        let backing = Arc::new(CountingBacking {
+            inner: MemoryFunctionBacking::new(),
+            cas_writes: Arc::clone(&cas_writes),
+        });
+
+        let base_ms = 1_700_000_000_000u64;
+        let clock = Arc::new(AtomicU64::new(base_ms));
+        let clock_fn = Arc::clone(&clock);
+        let mut state = Arc::try_unwrap(make_test_api_state(log.clone(), backing))
+            .ok()
+            .expect("unique test ApiState");
+        state.admission_hold = Duration::from_secs(20); // hold / 4 = 5_000 ms
+        state.clock = Some(Arc::new(move || clock_fn.load(Ordering::Acquire)));
+        let state = Arc::new(state);
+
+        let create_body = format!(
+            r#"{{"name":"hot-fn","spec_digest":"{TEST_SPEC_HEX}","queue_object_id":951,"min_replicas":0,"max_replicas":4,"max_queued":20}}"#
+        );
+        assert_eq!(
+            dispatch_functions(
+                &test_http_req("POST", "/v1/functions", None, &create_body),
+                AuthIdentity::Tenant(1),
+                &state,
+            )
+            .status,
+            201
+        );
+
+        // Scale to 1 ready replica and seed a fresh sample (queued = 4).
+        let scale_body = format!(
+            r#"{{"tenant_id":1,"name":"hot-fn","revision":1,"desired_replicas":1,"sample":{{"queued":4,"in_flight":0,"oldest_queued_age_ms":0,"sampled_at_unix_ms":{base_ms}}}}}"#
+        );
+        assert_eq!(
+            handle_internal_scale_function(
+                &test_http_req("POST", "/v1/internal/functions/scale", None, &scale_body),
+                &state,
+            )
+            .status,
+            200
+        );
+        let rep = live_fn_jobs(&log)[0];
+        InProcessWorker::place_now(&log, rep);
+
+        // Reset write counter and run warm admissions inside hold / 4 (5_000 ms):
+        // first warm admission writes the hold; the rest inside hold / 4 make 0 writes.
+        cas_writes.store(0, Ordering::Release);
+        for step in 0..=10u64 {
+            clock.store(base_ms + step * 500, Ordering::Release);
+            let resp = dispatch_functions(
+                &test_http_req(
+                    "POST",
+                    "/v1/functions/hot-fn/admissions",
+                    None,
+                    r#"{"count":1}"#,
+                ),
+                AuthIdentity::Tenant(1),
+                &state,
+            );
+            assert_eq!(resp.status, 200);
+        }
+        assert_eq!(
+            cas_writes.load(Ordering::Acquire),
+            1,
+            "11 warm admissions inside hold/4 must perform exactly 1 store write"
+        );
+
+        // 429 queue_full leaves the store write count unchanged (0 writes).
+        // Estimated depth is 4 + 11 = 15, max_queued = 20 -> count 6 exceeds cap.
+        let writes_before_429 = cas_writes.load(Ordering::Acquire);
+        let refused = dispatch_functions(
+            &test_http_req(
+                "POST",
+                "/v1/functions/hot-fn/admissions",
+                None,
+                r#"{"count":6}"#,
+            ),
+            AuthIdentity::Tenant(1),
+            &state,
+        );
+        assert_eq!(refused.status, 429);
+        assert_eq!(
+            cas_writes.load(Ordering::Acquire),
+            writes_before_429,
+            "429 queue_full must perform 0 store writes"
+        );
+
+        // Once the hold would advance by more than hold / 4 (> 5_000 ms), one write refreshes it.
+        clock.store(base_ms + 5_001, Ordering::Release);
+        let refreshed = dispatch_functions(
+            &test_http_req(
+                "POST",
+                "/v1/functions/hot-fn/admissions",
+                None,
+                r#"{"count":1}"#,
+            ),
+            AuthIdentity::Tenant(1),
+            &state,
+        );
+        assert_eq!(refreshed.status, 200);
+        assert_eq!(
+            cas_writes.load(Ordering::Acquire),
+            writes_before_429 + 1,
+            "warm admission past hold/4 must refresh the hold with 1 write"
+        );
+
+        // Another warm admission inside hold/4 of the refreshed hold writes nothing, and neither
+        // warm no-write nor 429 acquires the per-function op lock.
+        clock.store(base_ms + 7_000, Ordering::Release);
+        let writes_before_lock_test = cas_writes.load(Ordering::Acquire);
+        let op_lock = state.functions.lock_function(1, "hot-fn");
+        let _held_guard = op_lock.lock().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let state_bg = Arc::clone(&state);
+        let bg = thread::spawn(move || {
+            let ok = dispatch_functions(
+                &test_http_req(
+                    "POST",
+                    "/v1/functions/hot-fn/admissions",
+                    None,
+                    r#"{"count":1}"#,
+                ),
+                AuthIdentity::Tenant(1),
+                &state_bg,
+            );
+            let full = dispatch_functions(
+                &test_http_req(
+                    "POST",
+                    "/v1/functions/hot-fn/admissions",
+                    None,
+                    r#"{"count":10}"#,
+                ),
+                AuthIdentity::Tenant(1),
+                &state_bg,
+            );
+            let _ = tx.send((ok.status, full.status));
+        });
+        let (ok_st, full_st) = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("warm no-write and 429 admissions must not block on per-function op lock");
+        drop(_held_guard);
+        bg.join().unwrap();
+        assert_eq!(ok_st, 200);
+        assert_eq!(full_st, 429);
+        assert_eq!(
+            cas_writes.load(Ordering::Acquire),
+            writes_before_lock_test,
+            "lock-free warm no-write and 429 must perform 0 store writes"
+        );
+
+        // Deploy rev 2, reject on rev 2, roll back to rev 1: per-process counters remain in status.
+        let patch_body = format!(
+            r#"{{"spec_digest":"{}","queue_object_id":952}}"#,
+            "cc".repeat(32)
+        );
+        assert_eq!(
+            dispatch_functions(
+                &test_http_req("PATCH", "/v1/functions/hot-fn", None, &patch_body),
+                AuthIdentity::Tenant(1),
+                &state,
+            )
+            .status,
+            200
+        );
+        let scale_v2 = format!(
+            r#"{{"tenant_id":1,"name":"hot-fn","revision":2,"desired_replicas":0,"sample":{{"queued":20,"in_flight":0,"oldest_queued_age_ms":0,"sampled_at_unix_ms":{}}}}}"#,
+            base_ms + 7_000
+        );
+        assert_eq!(
+            handle_internal_scale_function(
+                &test_http_req("POST", "/v1/internal/functions/scale", None, &scale_v2),
+                &state,
+            )
+            .status,
+            200
+        );
+        assert_eq!(
+            dispatch_functions(
+                &test_http_req(
+                    "POST",
+                    "/v1/functions/hot-fn/admissions",
+                    None,
+                    r#"{"count":3}"#,
+                ),
+                AuthIdentity::Tenant(1),
+                &state,
+            )
+            .status,
+            429
+        );
+        assert_eq!(
+            dispatch_functions(
+                &test_http_req(
+                    "POST",
+                    "/v1/functions/hot-fn/rollback",
+                    None,
+                    r#"{"revision":1}"#,
+                ),
+                AuthIdentity::Tenant(1),
+                &state,
+            )
+            .status,
+            200
+        );
+
+        let st_resp = dispatch_functions(
+            &test_http_req("GET", "/v1/functions/hot-fn/status", None, ""),
+            AuthIdentity::Tenant(1),
+            &state,
+        );
+        assert_eq!(st_resp.status, 200);
+        let st_json = crate::json::parse_json(std::str::from_utf8(&st_resp.body).unwrap()).unwrap();
+        let revs = st_json
+            .as_object()
+            .unwrap()
+            .get("revisions")
+            .unwrap()
+            .as_array()
+            .unwrap();
+        let rev1 = revs
+            .iter()
+            .find(|r| r.as_object().unwrap().get("revision").and_then(JsonValue::as_u64) == Some(1))
+            .unwrap()
+            .as_object()
+            .unwrap();
+        let rev2 = revs
+            .iter()
+            .find(|r| r.as_object().unwrap().get("revision").and_then(JsonValue::as_u64) == Some(2))
+            .unwrap()
+            .as_object()
+            .unwrap();
+        // rev1: 11 + 1 + 1 = 13 accepted; 6 + 10 = 16 rejected. rev2: 0 accepted; 3 rejected.
+        assert_eq!(rev1.get("accepted").and_then(JsonValue::as_u64), Some(13));
+        assert_eq!(rev1.get("rejected").and_then(JsonValue::as_u64), Some(16));
+        assert_eq!(rev2.get("accepted").and_then(JsonValue::as_u64), Some(0));
+        assert_eq!(rev2.get("rejected").and_then(JsonValue::as_u64), Some(3));
     }
 }
