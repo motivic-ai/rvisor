@@ -36,6 +36,13 @@ pub const MAX_BLOB_ROOTS_PAGE: usize = 65_536;
 /// Default cap on the ids one [`crate::DataClient::blob_roots`] walk accepts (about 550 MiB of ids).
 pub const DEFAULT_MAX_BLOB_ROOTS_TOTAL: usize = 1 << 24;
 
+/// Maximum number of objects returned by one `ObjectScan` page (`limit == 0` uses this value;
+/// larger limits are clamped to it).
+pub const MAX_OBJECT_SCAN_LIMIT: u32 = 200;
+
+/// Maximum number of names examined under the catalog lock by one `ObjectScan` page.
+pub const MAX_OBJECT_SCAN_EXAMINED: usize = 4096;
+
 /// Header flag: `0` = request, `1` = response.
 pub const FLAG_RESPONSE: u16 = 0x0001;
 /// Header flag: `1` = wait for WAL/quorum before ack.
@@ -169,6 +176,8 @@ pub enum Opcode {
     CancelStream = 0x0009,
     BlobRoots = 0x000A,
     SessionOpenFenced = 0x000B,
+    OpenObject = 0x000C,
+    ObjectScan = 0x000D,
 
     // Ring (0x01xx)
     RingAppend = 0x0101,
@@ -230,6 +239,8 @@ impl Opcode {
             0x0009 => Some(Self::CancelStream),
             0x000A => Some(Self::BlobRoots),
             0x000B => Some(Self::SessionOpenFenced),
+            0x000C => Some(Self::OpenObject),
+            0x000D => Some(Self::ObjectScan),
 
             0x0101 => Some(Self::RingAppend),
             0x0102 => Some(Self::RingFetch),
@@ -638,6 +649,17 @@ impl BinWriter {
     }
 
     #[inline]
+    pub fn write_opt_str(&mut self, s: Option<&str>) {
+        match s {
+            None => self.write_u8(0),
+            Some(v) => {
+                self.write_u8(1);
+                self.write_str(v);
+            }
+        }
+    }
+
+    #[inline]
     pub fn write_opt_i64(&mut self, v: Option<i64>) {
         match v {
             None => self.write_u8(0),
@@ -800,6 +822,22 @@ impl<'a> BinReader<'a> {
                 "invalid opt_bytes tag {other}"
             ))),
         }
+    }
+
+    #[inline]
+    pub fn read_opt_str_slice(&mut self) -> Result<Option<&'a str>, DataError> {
+        match self.read_u8()? {
+            0 => Ok(None),
+            1 => Ok(Some(self.read_str_slice()?)),
+            other => Err(DataError::InvalidFrame(format!(
+                "invalid opt_str tag {other}"
+            ))),
+        }
+    }
+
+    #[inline]
+    pub fn read_opt_string(&mut self) -> Result<Option<String>, DataError> {
+        Ok(self.read_opt_str_slice()?.map(str::to_owned))
     }
 
     #[inline]
@@ -1216,6 +1254,22 @@ pub struct ObjectSummary {
     pub consistency: Consistency,
     pub namespace: String,
     pub name: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ObjectScanEntry {
+    pub object_id: u64,
+    pub kind: ObjectKind,
+    pub consistency: Consistency,
+    pub name: String,
+    pub count: u64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ObjectScanResp {
+    pub done: bool,
+    pub cursor: String,
+    pub entries: Vec<ObjectScanEntry>,
 }
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]

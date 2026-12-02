@@ -21,8 +21,9 @@ use rvisor_infra_data::{
     BinWriter, Consistency, CreateOrOpenReq, DATA_FRAME_MAGIC, DATA_PROTO_VERSION, DataClient,
     DataError, DataLog, DataServer, DataServerHandle, DataService, DataServiceConfig,
     DictDeltaEntry, DictTxWrite, DurabilityMode, ListenEndpoint, LocalWalDataLog, LockMode,
-    MAX_DATA_FRAME_LEN, ManualClock, OBJ_FLAG_SINGLE_READER, ObjectKind, Opcode, RawFrameHeader,
-    StatusCode, SystemClock,
+    MAX_DATA_FRAME_LEN, MAX_OBJECT_SCAN_EXAMINED, MAX_OBJECT_SCAN_LIMIT, ManualClock,
+    OBJ_FLAG_SINGLE_READER, ObjectKind, ObjectScanEntry, Opcode, RawFrameHeader, StatusCode,
+    SystemClock,
 };
 
 struct TempDirGuard {
@@ -4718,4 +4719,982 @@ fn lock_wait_expiry_returns_lock_contended_for_all_lock_kinds() {
             "expected LockContended from LockObject::acquire({kind:?}, {wait_mode:?}), got {err:?}"
         );
     }
+}
+
+fn walk_object_scan(
+    client: &mut DataClient,
+    namespace: &str,
+    kind_filter: Option<ObjectKind>,
+    name_prefix: &str,
+    limit: u32,
+) -> (Vec<ObjectScanEntry>, usize, usize) {
+    let mut all = Vec::new();
+    let mut after: Option<String> = None;
+    let mut pages = 0usize;
+    let mut empty_non_done_pages = 0usize;
+    loop {
+        pages += 1;
+        assert!(pages <= 20_000, "ObjectScan walk did not terminate");
+        let page = client
+            .object_scan(namespace, kind_filter, name_prefix, after.as_deref(), limit)
+            .expect("object_scan");
+        let eff_limit = if limit == 0 {
+            MAX_OBJECT_SCAN_LIMIT as usize
+        } else {
+            (limit as usize).min(MAX_OBJECT_SCAN_LIMIT as usize)
+        };
+        assert!(
+            page.entries.len() <= eff_limit,
+            "page length {} exceeded limit {eff_limit}",
+            page.entries.len()
+        );
+        if let Some(ref prev) = after
+            && !page.done
+        {
+            assert!(
+                page.cursor.as_str() > prev.as_str(),
+                "cursor did not advance: prev={prev:?}, next={:?}",
+                page.cursor
+            );
+        }
+        if !page.done && page.entries.is_empty() {
+            empty_non_done_pages += 1;
+        }
+        for e in &page.entries {
+            assert!(
+                e.name.starts_with(name_prefix),
+                "entry {:?} does not match prefix {name_prefix:?}",
+                e.name
+            );
+            if let Some(k) = kind_filter {
+                assert_eq!(e.kind, k, "entry {:?} kind mismatch", e.name);
+            }
+            if let Some(ref prev) = after {
+                assert!(
+                    e.name.as_str() > prev.as_str(),
+                    "entry {:?} not > cursor {prev:?}",
+                    e.name
+                );
+            }
+        }
+        for w in page.entries.windows(2) {
+            assert!(
+                w[0].name < w[1].name,
+                "entries out of order: {:?} vs {:?}",
+                w[0].name,
+                w[1].name
+            );
+        }
+        all.extend(page.entries);
+        if page.done {
+            break;
+        }
+        assert!(!page.cursor.is_empty(), "non-done page must return cursor");
+        after = Some(page.cursor);
+    }
+    (all, pages, empty_non_done_pages)
+}
+
+#[test]
+fn open_object_resolves_all_kinds_and_never_creates() {
+    let (srv, mut client) = spawn_in_memory_server();
+    let all_kinds = [
+        ObjectKind::Ring,
+        ObjectKind::Queue,
+        ObjectKind::Dict,
+        ObjectKind::Counter,
+        ObjectKind::Lock,
+        ObjectKind::RLock,
+        ObjectKind::RWLock,
+        ObjectKind::Future,
+    ];
+
+    let mut created_resps = Vec::new();
+    for (i, &kind) in all_kinds.iter().enumerate() {
+        let name = format!("obj-{i}-{kind:?}");
+        let resp = client
+            .create_or_open(&CreateOrOpenReq::named(kind, "ns-main", &name))
+            .expect("create_or_open");
+        assert!(resp.created);
+        created_resps.push((name, resp));
+    }
+
+    // Open each existing object with kind = None (0), right kind, and wrong kind.
+    for (name, expected) in &created_resps {
+        let any = client
+            .open_object("ns-main", name, None)
+            .expect("open_object any kind");
+        assert!(!any.created);
+        assert_eq!(any.object_id, expected.object_id);
+        assert_eq!(any.kind, expected.kind);
+        assert_eq!(any.consistency, expected.consistency);
+        assert_eq!(any.read_token, expected.read_token);
+        assert_eq!(any.write_token, expected.write_token);
+
+        let exact = client
+            .open_object("ns-main", name, Some(expected.kind))
+            .expect("open_object exact kind");
+        assert_eq!(exact, any);
+
+        let wrong_kind = if expected.kind == ObjectKind::Dict {
+            ObjectKind::Queue
+        } else {
+            ObjectKind::Dict
+        };
+        let err = client
+            .open_object("ns-main", name, Some(wrong_kind))
+            .expect_err("wrong kind must fail");
+        assert_eq!(err.status_code(), StatusCode::KindMismatch);
+    }
+
+    // Missing name, empty name, and name only present in another namespace.
+    let before_list = client.list_objects("", None).expect("list_objects");
+    let before_count = before_list.len();
+    let max_id_before = before_list.iter().map(|o| o.object_id).max().unwrap();
+
+    let err = client
+        .open_object("ns-main", "does-not-exist", None)
+        .expect_err("missing name");
+    assert_eq!(err.status_code(), StatusCode::NotFound);
+
+    let err = client
+        .open_object("ns-main", "does-not-exist", Some(ObjectKind::Dict))
+        .expect_err("missing name with kind");
+    assert_eq!(err.status_code(), StatusCode::NotFound);
+
+    let err = client
+        .open_object("ns-main", "", None)
+        .expect_err("empty name");
+    assert_eq!(err.status_code(), StatusCode::InvalidArgument);
+
+    let err = client
+        .open_object("ns-other", &created_resps[0].0, None)
+        .expect_err("name in other namespace only");
+    assert_eq!(err.status_code(), StatusCode::NotFound);
+
+    // Invalid kind discriminant returns InvalidArgument.
+    let mut raw_w = BinWriter::with_capacity(32);
+    raw_w.write_str("ns-main");
+    raw_w.write_str(&created_resps[0].0);
+    raw_w.write_u8(99);
+    client
+        .send_pipelined(Opcode::OpenObject, 0, raw_w.as_slice())
+        .unwrap();
+    client.flush().unwrap();
+    let err = client.recv_raw().unwrap_err();
+    assert_eq!(err.status_code(), StatusCode::InvalidArgument);
+
+    // None of the OpenObject calls created anything or bumped next_object_id.
+    let after_list = client.list_objects("", None).expect("list_objects");
+    assert_eq!(after_list.len(), before_count);
+    let next_obj = client
+        .create_or_open(&CreateOrOpenReq::named(
+            ObjectKind::Counter,
+            "ns-main",
+            "after-opens",
+        ))
+        .expect("create next");
+    assert_eq!(
+        next_obj.object_id,
+        max_id_before + 1,
+        "OpenObject must not advance next_object_id"
+    );
+
+    // After DeleteObject, OpenObject returns NotFound and ObjectScan does not see a phantom
+    // trailing entry in `by_name`.
+    let target_name = &created_resps[2].0;
+    let target_id = created_resps[2].1.object_id;
+    assert!(client.delete_object(target_id).expect("delete_object"));
+    let err = client
+        .open_object("ns-main", target_name, None)
+        .expect_err("deleted object must return NotFound");
+    assert_eq!(err.status_code(), StatusCode::NotFound);
+
+    client
+        .create_or_open(&CreateOrOpenReq::named(
+            ObjectKind::Dict,
+            "ns-del",
+            "a-keep",
+        ))
+        .expect("create a-keep");
+    let z_del = client
+        .create_or_open(&CreateOrOpenReq::named(ObjectKind::Dict, "ns-del", "z-del"))
+        .expect("create z-del");
+    assert!(client.delete_object(z_del.object_id).expect("delete z-del"));
+    let page = client
+        .object_scan("ns-del", None, "", None, 1)
+        .expect("scan ns-del");
+    assert_eq!(page.entries.len(), 1);
+    assert_eq!(page.entries[0].name, "a-keep");
+    assert!(
+        page.done,
+        "deleted trailing object must be removed from by_name so done=true"
+    );
+
+    srv.shutdown();
+}
+
+#[test]
+fn open_object_does_not_forward_unopened_remote_global() {
+    // Two regions configured as peers: a Global object created only in region B has never been
+    // opened in region A, so region A's OpenObject must answer NotFound without forwarding.
+    let dir_b = TempDirGuard::new("open-global-b");
+    let log_b = Arc::new(
+        LocalWalDataLog::open(dir_b.path(), DurabilityMode::WalBuffered).expect("open wal b"),
+    );
+    let svc_b = Arc::new(
+        DataService::open(
+            DataServiceConfig {
+                region_id: 2,
+                region_name: "eu-west".into(),
+                ..DataServiceConfig::default()
+            },
+            log_b,
+            Arc::new(MemoryStore::new()),
+            Arc::new(SystemClock::new()),
+        )
+        .expect("open svc b"),
+    );
+    let (srv_b, mut cli_b) = serve_and_connect(svc_b);
+
+    let mut req = CreateOrOpenReq::named(ObjectKind::Dict, "global-ns", "remote-only");
+    req.consistency = Consistency::Global;
+    req.home_region = "eu-west".into();
+    let created_b = cli_b.create_or_open(&req).expect("create in B");
+    assert!(created_b.created);
+
+    let dir_a = TempDirGuard::new("open-global-a");
+    let log_a = Arc::new(
+        LocalWalDataLog::open(dir_a.path(), DurabilityMode::WalBuffered).expect("open wal a"),
+    );
+    let mut remotes = HashMap::new();
+    remotes.insert("eu-west".into(), srv_b.bound_addr().to_string());
+    let svc_a = Arc::new(
+        DataService::open(
+            DataServiceConfig {
+                region_id: 1,
+                region_name: "us-west".into(),
+                remote_regions: remotes,
+                ..DataServiceConfig::default()
+            },
+            log_a,
+            Arc::new(MemoryStore::new()),
+            Arc::new(SystemClock::new()),
+        )
+        .expect("open svc a"),
+    );
+    let (srv_a, mut cli_a) = serve_and_connect(svc_a);
+
+    let err = cli_a
+        .open_object("global-ns", "remote-only", None)
+        .expect_err("unopened remote Global object must return NotFound locally");
+    assert_eq!(err.status_code(), StatusCode::NotFound);
+
+    // Once opened via CreateOrOpenObject in region A, OpenObject resolves it locally.
+    let opened_a = cli_a.create_or_open(&req).expect("open global in A");
+    let resolved_a = cli_a
+        .open_object("global-ns", "remote-only", Some(ObjectKind::Dict))
+        .expect("open_object after local open");
+    assert!(!resolved_a.created);
+    assert_eq!(resolved_a.object_id, opened_a.object_id);
+    assert_eq!(resolved_a.consistency, Consistency::Global);
+
+    srv_a.shutdown();
+    srv_b.shutdown();
+}
+
+#[test]
+fn object_scan_paging_prefixes_kind_filter_and_bounds() {
+    let svc = Arc::new(DataService::in_memory());
+    let mut expected_main: Vec<(String, ObjectKind)> = Vec::new();
+
+    // Seed 4,600 named objects in "ns-b":
+    // - 20 objects at start prefix "aa/" (Dict)
+    // - 4,500 objects at middle prefix "mid/" where the first 4,300 are Counters and the last
+    //   200 are Dicts/Queues/Rings (exceeding MAX_OBJECT_SCAN_EXAMINED = 4096 rejected in a row!)
+    // - 50 objects at end prefix "zz/" (mixed kinds)
+    // - 30 objects starting with the maximum UTF-8 scalar U+10FFFF
+    for i in 0..20usize {
+        let name = format!("aa/{i:04}");
+        svc.create_or_open_internal(CreateOrOpenReq::named(ObjectKind::Dict, "ns-b", &name))
+            .unwrap();
+        expected_main.push((name, ObjectKind::Dict));
+    }
+    for i in 0..4_500usize {
+        let name = format!("mid/{i:05}");
+        let kind = if i < 4_300 {
+            ObjectKind::Counter
+        } else if i < 4_400 {
+            ObjectKind::Dict
+        } else if i < 4_450 {
+            ObjectKind::Queue
+        } else {
+            ObjectKind::Ring
+        };
+        let mut req = CreateOrOpenReq::named(kind, "ns-b", &name);
+        if kind == ObjectKind::Ring {
+            req.capacity = 4;
+        }
+        svc.create_or_open_internal(req).unwrap();
+        expected_main.push((name, kind));
+    }
+    for i in 0..50usize {
+        let name = format!("zz/{i:04}");
+        let kind = match i % 3 {
+            0 => ObjectKind::Dict,
+            1 => ObjectKind::Lock,
+            _ => ObjectKind::Future,
+        };
+        svc.create_or_open_internal(CreateOrOpenReq::named(kind, "ns-b", &name))
+            .unwrap();
+        expected_main.push((name, kind));
+    }
+    let max_utf8_prefix = "\u{10FFFF}\u{10FFFF}";
+    for i in 0..30usize {
+        let name = format!("{max_utf8_prefix}-{i:03}");
+        svc.create_or_open_internal(CreateOrOpenReq::named(ObjectKind::Dict, "ns-b", &name))
+            .unwrap();
+        expected_main.push((name, ObjectKind::Dict));
+    }
+    expected_main.sort_by(|a, b| a.0.cmp(&b.0));
+
+    // Add ephemeral objects in "ns-b" (standalone and session-owned): must NOT appear in scan.
+    let (srv, mut client) = serve_and_connect(Arc::clone(&svc));
+    let (sid, _) = client.open_session(60_000, "scan-sess").unwrap();
+    client
+        .create_or_open(&CreateOrOpenReq::ephemeral(ObjectKind::Dict, "ns-b", 0))
+        .unwrap();
+    client
+        .create_or_open(&CreateOrOpenReq::ephemeral(ObjectKind::Queue, "ns-b", sid))
+        .unwrap();
+
+    // Add objects with identical names in lexicographically adjacent namespaces "ns-a" and "ns-c".
+    for other_ns in ["ns-a", "ns-c"] {
+        for name in ["aa/0000", "mid/00000", "zz/0000", "zzz-only-in-other"] {
+            client
+                .create_or_open(&CreateOrOpenReq::named(ObjectKind::Dict, other_ns, name))
+                .unwrap();
+        }
+    }
+
+    // Empty namespace and invalid kind_filter rejected with InvalidArgument.
+    assert_eq!(
+        client
+            .object_scan("", None, "", None, 10)
+            .unwrap_err()
+            .status_code(),
+        StatusCode::InvalidArgument
+    );
+    let mut bad_kind = BinWriter::with_capacity(32);
+    bad_kind.write_str("ns-b");
+    bad_kind.write_u8(99);
+    bad_kind.write_str("");
+    bad_kind.write_opt_str(None);
+    bad_kind.write_u32(10);
+    client
+        .send_pipelined(Opcode::ObjectScan, 0, bad_kind.as_slice())
+        .unwrap();
+    client.flush().unwrap();
+    assert_eq!(
+        client.recv_raw().unwrap_err().status_code(),
+        StatusCode::InvalidArgument
+    );
+
+    // Invalid UTF-8 (all 0xff bytes) in name_prefix is rejected at framing with InvalidFrame.
+    let mut bad_utf8 = BinWriter::with_capacity(32);
+    bad_utf8.write_str("ns-b");
+    bad_utf8.write_u8(0);
+    bad_utf8.write_bytes(&[0xff, 0xff, 0xff]);
+    bad_utf8.write_opt_str(None);
+    bad_utf8.write_u32(10);
+    client
+        .send_pipelined(Opcode::ObjectScan, 0, bad_utf8.as_slice())
+        .unwrap();
+    client.flush().unwrap();
+    assert_eq!(
+        client.recv_raw().unwrap_err().status_code(),
+        StatusCode::InvalidFrame
+    );
+
+    // Nonexistent namespace returns done = true, empty entries, empty cursor.
+    let missing = client
+        .object_scan("ns-missing", None, "", None, 10)
+        .unwrap();
+    assert!(missing.done);
+    assert!(missing.entries.is_empty());
+    assert!(missing.cursor.is_empty());
+
+    // Full walks across several page sizes: 0 (server max 200), 200, 500 (clamped to 200), 73.
+    let expected_names: Vec<String> = expected_main.iter().map(|(n, _)| n.clone()).collect();
+    for limit in [0u32, 73, 200, 500] {
+        let (rows, pages, _) = walk_object_scan(&mut client, "ns-b", None, "", limit);
+        let got_names: Vec<String> = rows.into_iter().map(|e| e.name).collect();
+        assert_eq!(got_names, expected_names, "mismatch at limit={limit}");
+        if limit == 500 || limit == 0 {
+            // 4600 / 200 = exactly 23 pages (verifies clamp to 200 and exact-multiple done=true).
+            assert_eq!(pages, 23, "expected 23 pages at limit={limit}");
+        }
+    }
+
+    // Small page size (1 and 7) on a prefix subset ("aa/").
+    let aa_expected: Vec<String> = (0..20).map(|i| format!("aa/{i:04}")).collect();
+    for limit in [1u32, 7, 20] {
+        let (rows, pages, _) = walk_object_scan(&mut client, "ns-b", None, "aa/", limit);
+        let got: Vec<String> = rows.into_iter().map(|e| e.name).collect();
+        assert_eq!(got, aa_expected, "aa/ mismatch at limit={limit}");
+        if limit == 20 {
+            assert_eq!(pages, 1, "exact-multiple page must set done=true");
+        }
+    }
+
+    // Start, middle, end, and max-UTF-8 prefixes.
+    for (prefix, want_count) in [
+        ("aa/", 20usize),
+        ("mid/044", 100),
+        ("zz/", 50),
+        (max_utf8_prefix, 30),
+    ] {
+        let (rows, _, _) = walk_object_scan(&mut client, "ns-b", None, prefix, 17);
+        let want: Vec<String> = expected_main
+            .iter()
+            .filter(|(n, _)| n.starts_with(prefix))
+            .map(|(n, _)| n.clone())
+            .collect();
+        assert_eq!(want.len(), want_count);
+        let got: Vec<String> = rows.into_iter().map(|e| e.name).collect();
+        assert_eq!(got, want, "prefix {prefix:?} mismatch");
+    }
+
+    // Cursor edge cases: after_name < prefix still starts at prefix; after_name == existing
+    // excludes that exact name (strictly >); after_name past prefix returns done=true & empty.
+    let p_before = client
+        .object_scan("ns-b", None, "zz/", Some("aa/0000"), 5)
+        .unwrap();
+    assert_eq!(p_before.entries[0].name, "zz/0000");
+
+    let p_exact = client
+        .object_scan("ns-b", None, "aa/", Some("aa/0005"), 3)
+        .unwrap();
+    let got_exact: Vec<&str> = p_exact.entries.iter().map(|e| e.name.as_str()).collect();
+    assert_eq!(got_exact, vec!["aa/0006", "aa/0007", "aa/0008"]);
+
+    let p_past = client
+        .object_scan("ns-b", None, "aa/", Some("mid/00000"), 10)
+        .unwrap();
+    assert!(p_past.done);
+    assert!(p_past.entries.is_empty());
+
+    // Kind filter rejecting > MAX_OBJECT_SCAN_EXAMINED (4096) names in a row:
+    // "mid/" starts with 4300 Counters followed by 100 Dicts, 50 Queues, 50 Rings.
+    const { assert!(4_300 > MAX_OBJECT_SCAN_EXAMINED) };
+    let (mid_dicts, pages, empty_pages) =
+        walk_object_scan(&mut client, "ns-b", Some(ObjectKind::Dict), "mid/", 50);
+    assert!(
+        empty_pages >= 1,
+        "kind filter over 4300 non-matching names must produce at least one empty page with done=false (pages={pages})"
+    );
+    let want_mid_dicts: Vec<String> = (4_300..4_400).map(|i| format!("mid/{i:05}")).collect();
+    let got_mid_dicts: Vec<String> = mid_dicts.into_iter().map(|e| e.name).collect();
+    assert_eq!(got_mid_dicts, want_mid_dicts);
+
+    srv.shutdown();
+}
+
+#[test]
+fn object_scan_respects_frame_cap() {
+    let (srv, mut client) = spawn_in_memory_server();
+    // 20 objects with 1,000,000-byte names (~20 MiB total > 16 MiB MAX_DATA_FRAME_LEN).
+    // 15 rows + 1 MiB cursor = ~16,000,339 bytes <= 16 MiB; 16 rows would exceed 16 MiB.
+    let pad = "x".repeat(999_990);
+    let mut expected = Vec::new();
+    for i in 0..20usize {
+        let name = format!("big-{i:04}-{pad}");
+        client
+            .create_or_open(&CreateOrOpenReq::named(
+                ObjectKind::Counter,
+                "ns-big",
+                &name,
+            ))
+            .unwrap();
+        expected.push(name);
+    }
+
+    let first = client
+        .object_scan("ns-big", None, "", None, 200)
+        .expect("first frame-capped page");
+    assert!(
+        !first.done,
+        "20 x 1MB names must stop early before MAX_DATA_FRAME_LEN"
+    );
+    assert!(
+        !first.entries.is_empty() && first.entries.len() < 20,
+        "expected partial page, got {}",
+        first.entries.len()
+    );
+
+    let (all, pages, _) = walk_object_scan(&mut client, "ns-big", None, "", 200);
+    assert!(pages >= 2);
+    let got: Vec<String> = all.into_iter().map(|e| e.name).collect();
+    assert_eq!(got, expected);
+
+    srv.shutdown();
+}
+
+#[test]
+fn object_scan_counts_agree_and_do_not_mutate_queue() {
+    let clock = Arc::new(ManualClock::new(10_000));
+    let dir = TempDirGuard::new("scan-counts");
+    let log =
+        Arc::new(LocalWalDataLog::open(dir.path(), DurabilityMode::WalBuffered).expect("open wal"));
+    let svc = Arc::new(
+        DataService::open(
+            DataServiceConfig::default(),
+            log,
+            Arc::new(MemoryStore::new()),
+            Arc::clone(&clock) as Arc<dyn rvisor_infra_data::Clock>,
+        )
+        .expect("open svc"),
+    );
+    let (srv, mut client) = serve_and_connect(svc);
+
+    // Populate one object of every kind in "ns-counts".
+    let dict = client
+        .create_or_open(&CreateOrOpenReq::named(
+            ObjectKind::Dict,
+            "ns-counts",
+            "01-dict",
+        ))
+        .unwrap();
+    client
+        .dict_put(
+            dict.object_id,
+            &[
+                (&b"k1"[..], &b"v1"[..]),
+                (&b"k2"[..], &b"v2"[..]),
+                (&b"k3"[..], &b"v3"[..]),
+            ],
+            false,
+        )
+        .unwrap();
+    client
+        .dict_delete(dict.object_id, &[&b"k2"[..]], false)
+        .unwrap(); // 2 live keys + 1 tombstone
+
+    let mut ring_req = CreateOrOpenReq::named(ObjectKind::Ring, "ns-counts", "02-ring");
+    ring_req.capacity = 3;
+    let ring = client.create_or_open(&ring_req).unwrap();
+    client
+        .ring_append_batch(
+            ring.object_id,
+            &[&b"r1"[..], &b"r2"[..], &b"r3"[..], &b"r4"[..], &b"r5"[..]],
+            false,
+        )
+        .unwrap(); // 3 retained entries
+
+    // Two identical queues: q_scanned (inspected by ObjectScan) and q_control (in another
+    // namespace, never touched by ObjectScan).
+    let q_scanned = client
+        .create_or_open(&CreateOrOpenReq::named(
+            ObjectKind::Queue,
+            "ns-counts",
+            "03-queue",
+        ))
+        .unwrap();
+    let q_control = client
+        .create_or_open(&CreateOrOpenReq::named(
+            ObjectKind::Queue,
+            "ns-control",
+            "03-queue",
+        ))
+        .unwrap();
+
+    for qid in [q_scanned.object_id, q_control.object_id] {
+        // 1: in-flight with vis_timeout=500, max_wait=400 (visibility expires AND max_wait expires at 10_500 -> dropped)
+        client
+            .queue_put_batch_with_max_wait(qid, &[&b"if-exp-drop"[..]], 400, false)
+            .unwrap();
+        let d1 = client.queue_get(qid, "c1", 1, 0, 500, false).unwrap();
+        assert_eq!(d1.len(), 1);
+        // 2: in-flight with vis_timeout=500, max_wait=5000 (visibility expires at 10_500 -> requeued, still counted)
+        client
+            .queue_put_batch_with_max_wait(qid, &[&b"if-requeue"[..]], 5_000, false)
+            .unwrap();
+        let d2 = client.queue_get(qid, "c2", 1, 0, 500, false).unwrap();
+        assert_eq!(d2.len(), 1);
+        // 3: in-flight with vis_timeout=5000, max_wait=400 (still in-flight at 10_500 -> stays counted)
+        client
+            .queue_put_batch_with_max_wait(qid, &[&b"if-alive"[..]], 400, false)
+            .unwrap();
+        let d3 = client.queue_get(qid, "c3", 1, 0, 5_000, false).unwrap();
+        assert_eq!(d3.len(), 1);
+        // 4 & 5: waiting with max_wait=300 (expired-but-unswept at 10_500)
+        client
+            .queue_put_batch_with_max_wait(
+                qid,
+                &[&b"wait-exp-1"[..], &b"wait-exp-2"[..]],
+                300,
+                false,
+            )
+            .unwrap();
+        // 6 & 7: waiting with no max_wait (live at 10_500)
+        client
+            .queue_put_batch_with_max_wait(
+                qid,
+                &[&b"wait-live-1"[..], &b"wait-live-2"[..]],
+                0,
+                false,
+            )
+            .unwrap();
+    }
+
+    let counter = client
+        .create_or_open(&CreateOrOpenReq::named(
+            ObjectKind::Counter,
+            "ns-counts",
+            "04-counter",
+        ))
+        .unwrap();
+    client.counter_add(counter.object_id, 42, false).unwrap();
+    let lock = client
+        .create_or_open(&CreateOrOpenReq::named(
+            ObjectKind::Lock,
+            "ns-counts",
+            "05-lock",
+        ))
+        .unwrap();
+    let _ = client
+        .lock_acquire(lock.object_id, "h1", LockMode::Exclusive, 60_000, 0)
+        .unwrap();
+    let _rlock = client
+        .create_or_open(&CreateOrOpenReq::named(
+            ObjectKind::RLock,
+            "ns-counts",
+            "06-rlock",
+        ))
+        .unwrap();
+    let _rwlock = client
+        .create_or_open(&CreateOrOpenReq::named(
+            ObjectKind::RWLock,
+            "ns-counts",
+            "07-rwlock",
+        ))
+        .unwrap();
+    let fut = client
+        .create_or_open(&CreateOrOpenReq::named(
+            ObjectKind::Future,
+            "ns-counts",
+            "08-future",
+        ))
+        .unwrap();
+    client
+        .future_resolve(fut.object_id, fut.write_token, false, 0, b"done")
+        .unwrap();
+
+    // Advance clock to 10_500: waiting messages 4 & 5 are expired-but-unswept, in-flight 1's
+    // visibility+wait expired (dropped), in-flight 2's visibility expired (requeued), in-flight 3
+    // still in-flight, waiting 6 & 7 live => 4 live messages total.
+    clock.set_ms(10_500);
+
+    // Run ObjectScan multiple times at t=10_500 BEFORE any QueueStatsV2 or QueueGet.
+    let scan_1 = client
+        .object_scan("ns-counts", None, "", None, 200)
+        .unwrap();
+    let scan_2 = client
+        .object_scan("ns-counts", None, "", None, 200)
+        .unwrap();
+    assert_eq!(scan_1, scan_2);
+    assert!(scan_1.done);
+    assert_eq!(scan_1.entries.len(), 8);
+
+    // Proof that ObjectScan did NOT sweep or advance max_reaped_ms on q_scanned:
+    // Step clock back to 10_100 (before any expiry); if ObjectScan had mutated q_scanned at
+    // 10_500, tombstones and max_reaped_ms would persist and q_scanned would disagree with
+    // q_control when we check stats at 10_100.
+    clock.set_ms(10_100);
+    let pre_stats_scanned = client.queue_stats(q_scanned.object_id).unwrap();
+    let pre_stats_control = client.queue_stats(q_control.object_id).unwrap();
+    assert_eq!(
+        pre_stats_scanned, pre_stats_control,
+        "ObjectScan must not sweep or mutate queue state"
+    );
+    assert_eq!(pre_stats_scanned.total_expired, 0);
+    assert_eq!(pre_stats_scanned.queued + pre_stats_scanned.in_flight, 7);
+
+    // Now advance back to 10_500 and verify ObjectScan's counts agree with DictLen, QueueStatsV2,
+    // and RingStats at the exact same moment, and subsequent QueueGet delivery order matches
+    // q_control identically.
+    clock.set_ms(10_500);
+    let dict_len = client.dict_len(dict.object_id, false).unwrap();
+    let ring_stats = client.ring_stats(ring.object_id).unwrap();
+    let q_stats_scanned = client.queue_stats(q_scanned.object_id).unwrap();
+    let q_stats_control = client.queue_stats(q_control.object_id).unwrap();
+    assert_eq!(q_stats_scanned, q_stats_control);
+
+    let counts: HashMap<String, u64> = scan_1
+        .entries
+        .iter()
+        .map(|e| (e.name.clone(), e.count))
+        .collect();
+    assert_eq!(counts["01-dict"], dict_len);
+    assert_eq!(counts["01-dict"], 2);
+    assert_eq!(counts["02-ring"], ring_stats.len);
+    assert_eq!(counts["02-ring"], 3);
+    assert_eq!(
+        counts["03-queue"],
+        q_stats_scanned.queued + q_stats_scanned.in_flight
+    );
+    assert_eq!(counts["03-queue"], 4);
+    assert_eq!(counts["04-counter"], 0);
+    assert_eq!(counts["05-lock"], 0);
+    assert_eq!(counts["06-rlock"], 0);
+    assert_eq!(counts["07-rwlock"], 0);
+    assert_eq!(counts["08-future"], 0);
+
+    // Drain both queues via QueueGet and verify identical delivery order, seqs, attempts, payloads.
+    let got_scanned = client
+        .queue_get(q_scanned.object_id, "drain", 10, 0, 60_000, false)
+        .unwrap();
+    let got_control = client
+        .queue_get(q_control.object_id, "drain", 10, 0, 60_000, false)
+        .unwrap();
+    let norm = |v: &[rvisor_infra_data::QueueDelivery]| {
+        v.iter()
+            .map(|d| (d.seq, d.attempts, d.payload.clone()))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(norm(&got_scanned), norm(&got_control));
+    assert_eq!(got_scanned.len(), 3); // if-requeue + wait-live-1 + wait-live-2 (if-alive still in flight)
+
+    srv.shutdown();
+}
+
+#[test]
+fn object_scan_walk_guarantee_under_concurrent_churn() {
+    use std::collections::HashSet;
+    use std::sync::atomic::AtomicBool;
+
+    let (srv, mut setup) = spawn_in_memory_server();
+    let addr = srv.bound_addr().clone();
+
+    let mut stable: HashSet<String> = HashSet::new();
+    for i in 0..300usize {
+        let name = format!("item-{i:04}-stable");
+        setup
+            .create_or_open(&CreateOrOpenReq::named(
+                ObjectKind::Counter,
+                "ns-churn",
+                &name,
+            ))
+            .unwrap();
+        stable.insert(name);
+    }
+    let churn_pool: Vec<String> = (0..300usize)
+        .map(|i| format!("item-{i:04}-churn"))
+        .collect();
+    let churn_set: HashSet<String> = churn_pool.iter().cloned().collect();
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_w = Arc::clone(&stop);
+    let addr_w = addr.clone();
+    let churn_w = churn_pool.clone();
+
+    let writer = thread::spawn(move || {
+        let mut cli = DataClient::connect(&addr_w).expect("writer connect");
+        let mut live: Vec<Option<u64>> = vec![None; churn_w.len()];
+        let mut state: u64 = 0x5EED_CAFE_1234_5678;
+        for _iter in 0..2_000 {
+            if stop_w.load(Ordering::Relaxed) {
+                break;
+            }
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            let idx = (state as usize) % churn_w.len();
+            if let Some(oid) = live[idx].take() {
+                let _ = cli.delete_object(oid);
+            } else if let Ok(resp) = cli.create_or_open(&CreateOrOpenReq::named(
+                ObjectKind::Counter,
+                "ns-churn",
+                &churn_w[idx],
+            )) {
+                live[idx] = Some(resp.object_id);
+            }
+        }
+    });
+
+    let mut reader = DataClient::connect(&addr).expect("reader connect");
+    for limit in [13u32, 29, 50, 17, 200] {
+        let (rows, _, _) = walk_object_scan(&mut reader, "ns-churn", None, "", limit);
+        let mut seen = HashSet::with_capacity(rows.len());
+        for w in rows.windows(2) {
+            assert!(
+                w[0].name < w[1].name,
+                "walk must be strictly ascending: {:?} vs {:?}",
+                w[0].name,
+                w[1].name
+            );
+        }
+        for e in &rows {
+            assert!(
+                seen.insert(e.name.clone()),
+                "duplicate object {:?} in walk",
+                e.name
+            );
+            assert!(
+                stable.contains(&e.name) || churn_set.contains(&e.name),
+                "unexpected object {:?}",
+                e.name
+            );
+        }
+        for s in &stable {
+            assert!(
+                seen.contains(s),
+                "stable object {s:?} missing from concurrent walk (limit={limit})"
+            );
+        }
+    }
+
+    stop.store(true, Ordering::Relaxed);
+    writer.join().expect("writer thread");
+    srv.shutdown();
+}
+
+#[test]
+fn open_object_and_object_scan_survive_wal_replay_and_snapshot_restore() {
+    let dir = TempDirGuard::new("scan-wal-snap");
+    let log =
+        Arc::new(LocalWalDataLog::open(dir.path(), DurabilityMode::WalBuffered).expect("open wal"));
+    let svc = Arc::new(
+        DataService::open(
+            DataServiceConfig::default(),
+            log,
+            Arc::new(MemoryStore::new()),
+            Arc::new(SystemClock::new()),
+        )
+        .expect("open svc"),
+    );
+    let (srv, mut client) = serve_and_connect(Arc::clone(&svc));
+
+    let d1 = client
+        .create_or_open(&CreateOrOpenReq::named(
+            ObjectKind::Dict,
+            "ns-pers",
+            "alpha",
+        ))
+        .unwrap();
+    client
+        .dict_put(
+            d1.object_id,
+            &[(&b"a"[..], &b"1"[..]), (&b"b"[..], &b"2"[..])],
+            true,
+        )
+        .unwrap();
+    let q1 = client
+        .create_or_open(&CreateOrOpenReq::named(
+            ObjectKind::Queue,
+            "ns-pers",
+            "beta",
+        ))
+        .unwrap();
+    client
+        .queue_put_batch(q1.object_id, &[&b"m1"[..], &b"m2"[..], &b"m3"[..]], true)
+        .unwrap();
+    let r1 = client
+        .create_or_open(&CreateOrOpenReq::named(
+            ObjectKind::Ring,
+            "ns-pers",
+            "gamma",
+        ))
+        .unwrap();
+    client
+        .ring_append_batch(r1.object_id, &[&b"e1"[..]], true)
+        .unwrap();
+    let del = client
+        .create_or_open(&CreateOrOpenReq::named(
+            ObjectKind::Counter,
+            "ns-pers",
+            "deleted",
+        ))
+        .unwrap();
+    assert!(client.delete_object(del.object_id).unwrap());
+
+    let before_open_d1 = client.open_object("ns-pers", "alpha", None).unwrap();
+    let before_open_q1 = client
+        .open_object("ns-pers", "beta", Some(ObjectKind::Queue))
+        .unwrap();
+    let (before_scan, _, _) = walk_object_scan(&mut client, "ns-pers", None, "", 2);
+    assert_eq!(before_scan.len(), 3);
+    assert_eq!(before_scan[0].count, 2);
+    assert_eq!(before_scan[1].count, 3);
+    assert_eq!(before_scan[2].count, 1);
+
+    let snap_bytes = svc
+        .encode_snapshot(0, rvisor_protocol::LeaderTerm(0))
+        .expect("encode snapshot");
+
+    drop(client);
+    srv.shutdown();
+    drop(svc);
+
+    // 1. WAL replay into a fresh DataService.
+    let log2 = Arc::new(
+        LocalWalDataLog::open(dir.path(), DurabilityMode::WalBuffered).expect("reopen wal"),
+    );
+    let svc_wal = Arc::new(
+        DataService::open(
+            DataServiceConfig::default(),
+            log2,
+            Arc::new(MemoryStore::new()),
+            Arc::new(SystemClock::new()),
+        )
+        .expect("reopen svc"),
+    );
+    let (srv_wal, mut cli_wal) = serve_and_connect(svc_wal);
+    assert_eq!(
+        cli_wal.open_object("ns-pers", "alpha", None).unwrap(),
+        before_open_d1
+    );
+    assert_eq!(
+        cli_wal
+            .open_object("ns-pers", "beta", Some(ObjectKind::Queue))
+            .unwrap(),
+        before_open_q1
+    );
+    assert_eq!(
+        cli_wal
+            .open_object("ns-pers", "deleted", None)
+            .unwrap_err()
+            .status_code(),
+        StatusCode::NotFound
+    );
+    let (wal_scan, _, _) = walk_object_scan(&mut cli_wal, "ns-pers", None, "", 2);
+    assert_eq!(wal_scan, before_scan);
+    srv_wal.shutdown();
+
+    // 2. Snapshot restore into a fresh in-memory DataService.
+    let svc_snap = Arc::new(DataService::in_memory());
+    svc_snap
+        .restore_snapshot(&snap_bytes)
+        .expect("restore snapshot");
+    let (srv_snap, mut cli_snap) = serve_and_connect(svc_snap);
+    assert_eq!(
+        cli_snap.open_object("ns-pers", "alpha", None).unwrap(),
+        before_open_d1
+    );
+    assert_eq!(
+        cli_snap
+            .open_object("ns-pers", "beta", Some(ObjectKind::Queue))
+            .unwrap(),
+        before_open_q1
+    );
+    assert_eq!(
+        cli_snap
+            .open_object("ns-pers", "deleted", None)
+            .unwrap_err()
+            .status_code(),
+        StatusCode::NotFound
+    );
+    let (snap_scan, _, _) = walk_object_scan(&mut cli_snap, "ns-pers", None, "", 2);
+    assert_eq!(snap_scan, before_scan);
+    srv_snap.shutdown();
 }
