@@ -71,6 +71,33 @@ impl SandboxState {
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 #[repr(u8)]
+pub enum SandboxExitReason {
+    None = 0,
+    Exited = 1,
+    Signaled = 2,
+    Moved = 3,
+    Killed = 4,
+    Failed = 5,
+}
+
+impl SandboxExitReason {
+    pub fn from_u8(v: u8) -> Result<Self, RpcError> {
+        match v {
+            0 => Ok(Self::None),
+            1 => Ok(Self::Exited),
+            2 => Ok(Self::Signaled),
+            3 => Ok(Self::Moved),
+            4 => Ok(Self::Killed),
+            5 => Ok(Self::Failed),
+            other => Err(RpcError::protocol(format!(
+                "invalid SandboxExitReason discriminant {other}"
+            ))),
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+#[repr(u8)]
 pub enum RestoreMode {
     Resume = 0,
     Clone = 1,
@@ -296,6 +323,7 @@ pub struct SandboxRecord {
     pub exit_count: u64,
     pub name: String,
     pub last_snapshot: [u8; 32],
+    pub exit_reason: SandboxExitReason,
 }
 
 impl SandboxRecord {
@@ -319,6 +347,7 @@ impl SandboxRecord {
         out.extend_from_slice(&(b.len() as u32).to_le_bytes());
         out.extend_from_slice(b);
         out.extend_from_slice(&self.last_snapshot);
+        out.push(self.exit_reason as u8);
         let body_len = (out.len() - body_start) as u32;
         out[len_pos..len_pos + 4].copy_from_slice(&body_len.to_le_bytes());
     }
@@ -347,6 +376,7 @@ impl SandboxRecord {
         let exit_count = sub.read_u64()?;
         let name = sub.read_string()?;
         let last_snapshot = sub.read_array::<32>()?;
+        let exit_reason = SandboxExitReason::from_u8(sub.read_u8()?)?;
         // Forward-compatibility: unknown trailing bytes inside body_len are ignored.
         Ok(Self {
             job_shard,
@@ -363,6 +393,7 @@ impl SandboxRecord {
             exit_count,
             name,
             last_snapshot,
+            exit_reason,
         })
     }
 
@@ -550,6 +581,7 @@ impl TerminateSandboxResponse {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RestoreSandboxRequest {
     pub request_id: [u8; 16],
+    /// A zero digest resumes from the job's last snapshot. A clone requires a nonzero digest.
     pub manifest_digest: [u8; 32],
     pub mode: RestoreMode,
     pub job_shard: u16,
@@ -618,6 +650,49 @@ impl RestoreSandboxRequest {
             cpu_millis,
             memory_mib,
             name,
+        })
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, RpcError> {
+        let mut cur = WireCursor::new(bytes);
+        Self::decode_from(&mut cur)
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RestoreSandboxResponse {
+    pub deduplicated: bool,
+    /// If the API cannot read the job after accepting the restore, this record holds the accepted request and what a readiness wait observed, and last_snapshot is all zero whatever snapshot is recorded.
+    pub sandbox: SandboxRecord,
+}
+
+impl RestoreSandboxResponse {
+    pub fn encode_into(&self, out: &mut Vec<u8>) {
+        let len_pos = out.len();
+        out.extend_from_slice(&0u32.to_le_bytes());
+        let body_start = out.len();
+        out.push(u8::from(self.deduplicated));
+        self.sandbox.encode_into(out);
+        let body_len = (out.len() - body_start) as u32;
+        out[len_pos..len_pos + 4].copy_from_slice(&body_len.to_le_bytes());
+    }
+
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(128);
+        self.encode_into(&mut out);
+        out
+    }
+
+    pub fn decode_from(cur: &mut WireCursor<'_>) -> Result<Self, RpcError> {
+        let body_len = cur.read_u32()? as usize;
+        let body = cur.read_slice(body_len)?;
+        let mut sub = WireCursor::new(body);
+        let deduplicated = sub.read_bool()?;
+        let sandbox = SandboxRecord::decode_from(&mut sub)?;
+        // Forward-compatibility: unknown trailing bytes inside body_len are ignored.
+        Ok(Self {
+            deduplicated,
+            sandbox,
         })
     }
 
@@ -888,11 +963,11 @@ impl EdgeServiceClient {
         &self,
         req: &RestoreSandboxRequest,
         opts: &CallOptions,
-    ) -> Result<CreateSandboxResponse, RpcError> {
+    ) -> Result<RestoreSandboxResponse, RpcError> {
         let raw = self
             .conn
             .call_unary(METHOD_RESTORE_SANDBOX, &req.encode(), opts)?;
-        CreateSandboxResponse::decode(&raw)
+        RestoreSandboxResponse::decode(&raw)
     }
     pub fn snapshot_sandbox(
         &self,
