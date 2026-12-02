@@ -159,12 +159,20 @@ pub trait FileReleaseHook: Send + Sync {
     fn on_file_release(&self, thread: &RegisteredThread, file: Handle<FileDescription>);
 }
 
+/// Hook invoked by [`FileDescriptionTable::unpin_and_release`] strictly outside
+/// all locks when an open [`FileDescription`]'s `external_pins` reaches `0` while
+/// `inflight_count > 0` ([`FileDescDropAction::BecameGcCandidate`]).
+pub trait GcCandidateHook: Send + Sync {
+    fn on_gc_candidate(&self, thread: &RegisteredThread, file: Handle<FileDescription>);
+}
+
 /// Core table of open file descriptions (`Table<FileDescription>`).
 pub struct FileDescriptionTable {
     table: Table<FileDescription>,
     hot: AtomicColumn<FileDescription, CachePadded<FileDescHot>>,
     meta: FrozenColumn<FileDescription, FileDescMeta>,
     release_hooks: RwLock<Vec<Arc<dyn FileReleaseHook>>>,
+    gc_candidate_hooks: RwLock<Vec<Arc<dyn GcCandidateHook>>>,
 }
 
 impl FileDescriptionTable {
@@ -178,12 +186,19 @@ impl FileDescriptionTable {
             hot,
             meta,
             release_hooks: RwLock::new(Vec::new()),
+            gc_candidate_hooks: RwLock::new(Vec::new()),
         })
     }
 
     /// Register a release hook invoked when any [`FileDescription`] undergoes final teardown.
     pub fn register_release_hook(&self, hook: Arc<dyn FileReleaseHook>) {
         self.release_hooks.write().unwrap().push(hook);
+    }
+
+    /// Register a hook invoked outside all locks when any [`FileDescription`] transitions to
+    /// [`FileDescDropAction::BecameGcCandidate`] (`external_pins == 0 && inflight_count > 0`).
+    pub fn register_gc_candidate_hook(&self, hook: Arc<dyn GcCandidateHook>) {
+        self.gc_candidate_hooks.write().unwrap().push(hook);
     }
 
     /// Allocate and publish a new [`FileDescription`] with `external_pins = 1, inflight_count = 0`.
@@ -581,6 +596,8 @@ impl FileDescriptionTable {
     }
 
     /// Unpin one external reference on `file` and perform teardown if total pins reach zero.
+    /// Invokes registered [`GcCandidateHook`]s outside all locks if `file` transitions to
+    /// [`FileDescDropAction::BecameGcCandidate`].
     /// Returns the resulting [`FileDescDropAction`].
     pub fn unpin_and_release(
         &self,
@@ -593,8 +610,18 @@ impl FileDescriptionTable {
             let pin = thread.pin();
             self.unpin_external(&pin, file)
         };
-        if action == FileDescDropAction::ReleaseNow {
-            self.finish_release(thread, mounts, ops_registry, file);
+        match action {
+            FileDescDropAction::ReleaseNow => {
+                self.finish_release(thread, mounts, ops_registry, file);
+            }
+            FileDescDropAction::BecameGcCandidate => {
+                let hooks: Vec<Arc<dyn GcCandidateHook>> =
+                    self.gc_candidate_hooks.read().unwrap().clone();
+                for hook in hooks {
+                    hook.on_gc_candidate(thread, file);
+                }
+            }
+            FileDescDropAction::Alive => {}
         }
         action
     }

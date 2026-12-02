@@ -239,6 +239,7 @@ impl UnixTable {
                     recv_queue,
                     recv_bytes,
                     options: ep.options,
+                    file_desc: None,
                     recycled_buf: None,
                 }
             });
@@ -271,6 +272,8 @@ impl UnixTable {
             path_ns: Mutex::new(path_ns),
             path_hook: None,
             autobind_next: core::sync::atomic::AtomicU32::new(1),
+            gc_runs: core::sync::atomic::AtomicU64::new(0),
+            gc_collected: core::sync::atomic::AtomicU64::new(0),
         }
     }
 }

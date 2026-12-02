@@ -15,7 +15,7 @@ pub mod gc;
 pub mod snapshot;
 pub mod types;
 
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 
@@ -32,7 +32,7 @@ use crate::unix::types::{
     UnixSockType,
 };
 
-pub use gc::GcStats;
+pub use gc::{GcStats, UnixGcCounters};
 pub use snapshot::{
     UnixConnStateSnapshot, UnixEndpointSnapshot, UnixMessageSnapshot, UnixSlotSnapshot,
     UnixTableSnapshot,
@@ -185,6 +185,10 @@ pub struct UnixTable {
     pub(crate) path_hook: Option<Arc<dyn UnixPathHook>>,
     /// Next 20-bit candidate for Linux `unix_autobind` (`\0xxxxx`, 5 lowercase hex digits).
     pub(crate) autobind_next: AtomicU32,
+    /// Cumulative number of full GC collection scans executed.
+    pub(crate) gc_runs: AtomicU64,
+    /// Cumulative number of unreachable endpoints reclaimed by GC.
+    pub(crate) gc_collected: AtomicU64,
 }
 
 impl Default for UnixTable {
@@ -205,6 +209,8 @@ impl UnixTable {
             path_ns: Mutex::new(BTreeMap::new()),
             path_hook: None,
             autobind_next: AtomicU32::new(1),
+            gc_runs: AtomicU64::new(0),
+            gc_collected: AtomicU64::new(0),
         }
     }
 
@@ -249,6 +255,47 @@ impl UnixTable {
             }
         }
         count
+    }
+
+    /// Cumulative cycle-collector counters (collections run and endpoints collected).
+    pub fn gc_counters(&self) -> UnixGcCounters {
+        UnixGcCounters {
+            collections_run: self.gc_runs.load(Ordering::Relaxed),
+            endpoints_collected: self.gc_collected.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Record the backing `FileDescription` `(index, generation)` on a live endpoint
+    /// created through the VFS seam.
+    pub(crate) fn set_file_desc(&self, id: EndpointId, file_desc: (u32, u32)) {
+        let _gc = self.gc_lock.read().expect("gc_lock poisoned");
+        if let Ok(arc) = self.slot_arc(id.index) {
+            let mut guard = arc.lock().expect("slot lock poisoned");
+            if let Ok(ep) = guard.live_mut(id) {
+                ep.file_desc = Some(file_desc);
+            }
+        }
+    }
+
+    /// Cheap O(1)/single-slot check for whether `id` currently holds any outgoing
+    /// `SCM_RIGHTS` edges (in its receive queue, or via unaccepted connections in its
+    /// accept queue). A socket with zero outgoing edges cannot close an unreachable cycle.
+    pub(crate) fn has_outgoing_gc_edges(&self, id: EndpointId) -> bool {
+        let _gc = self.gc_lock.read().expect("gc_lock poisoned");
+        let Ok(arc) = self.slot_arc(id.index) else {
+            return false;
+        };
+        let guard = arc.lock().expect("slot lock poisoned");
+        let Ok(ep) = guard.live_ref(id) else {
+            return false;
+        };
+        if ep.recv_queue.iter().any(|m| !m.rights.is_empty()) {
+            return true;
+        }
+        matches!(
+            &ep.state,
+            UnixConnState::Listening { accept_queue, .. } if !accept_queue.is_empty()
+        )
     }
 
     fn slot_arc(&self, index: u32) -> Result<Arc<Mutex<Slot>>, Errno> {
@@ -462,7 +509,7 @@ impl UnixTable {
         }
     }
 
-    fn extract_dead_slot_locked(
+    pub(crate) fn extract_dead_slot_locked(
         &self,
         id: EndpointId,
         guard: &mut Slot,
