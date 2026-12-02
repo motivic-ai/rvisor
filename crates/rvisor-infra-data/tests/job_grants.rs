@@ -29,6 +29,14 @@ const REGION: &str = "us-west";
 const AUDIENCE: &str = "rvisor.test/data";
 const NS: &str = "tenant-a";
 const HOUR_MS: u64 = 3_600_000;
+/// The worker [`Node::worker`] connects as and [`Node::grant`] names as the holder.
+const WORKER: &str = "i-0abc";
+
+fn worker_uri(region: &str, id: &str) -> String {
+    SvidId::from_role(TRUST_DOMAIN, &SvidRole::worker(region, id))
+        .unwrap()
+        .to_spiffe_uri()
+}
 
 fn server_cfg(authority: &TwoLoopAuthority) -> Arc<ServerConfig> {
     let role = SvidRole::log(REGION, DEFAULT_DATA_SVID_SHARD, "node-grants");
@@ -118,7 +126,7 @@ impl Node {
     }
 
     fn worker(&self) -> DataClient {
-        self.connect(&SvidRole::worker(REGION, "i-0abc"))
+        self.connect(&SvidRole::worker(REGION, WORKER))
     }
 
     /// A grant for job `(0, 5)` at incarnation 1, epoch 1, in [`NS`], good for an hour.
@@ -139,6 +147,7 @@ impl Node {
             ephemeral_kinds: 0,
             audience: AUDIENCE.into(),
             namespace: NS.into(),
+            holder: worker_uri(REGION, WORKER),
             entries,
         }
     }

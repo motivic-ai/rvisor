@@ -148,6 +148,9 @@ fn grant(sequence: u64, dict: u64, ring: u64, entries: usize) -> DataGrant {
         ephemeral_kinds: 0,
         audience: AUDIENCE.into(),
         namespace: NS.into(),
+        holder: SvidId::from_role(TRUST_DOMAIN, &SvidRole::worker(REGION, "i-0abc"))
+            .unwrap()
+            .to_spiffe_uri(),
         entries: list,
     }
 }
