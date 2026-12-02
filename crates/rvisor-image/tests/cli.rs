@@ -116,6 +116,72 @@ fn directory_import_rejects_a_blob_dir_under_the_source() {
 }
 
 #[test]
+fn directory_import_rejects_a_symlinked_data_directory() {
+    reject_symlinked_store_directory("d");
+}
+
+#[test]
+fn directory_import_rejects_a_symlinked_index_directory() {
+    reject_symlinked_store_directory("i");
+}
+
+#[test]
+fn directory_import_rejects_a_symlinked_lock_directory() {
+    reject_symlinked_store_directory("locks");
+}
+
+fn reject_symlinked_store_directory(name: &str) {
+    let tmp = TempDir::new("store-symlink");
+    let src = tmp.path().join("src");
+    let target = src.join("z");
+    let store = tmp.path().join("store");
+    fs::create_dir_all(&target).unwrap();
+    fs::write(src.join("a"), vec![0u8; 65_537]).unwrap();
+    fs::create_dir(&store).unwrap();
+    symlink(&target, store.join(name)).unwrap();
+
+    let out = run(&[
+        "import",
+        src.to_str().unwrap(),
+        "--blob-dir",
+        store.to_str().unwrap(),
+        "--",
+        "/a",
+    ]);
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(!out.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("--blob-dir") && stderr.contains("source"),
+        "{stderr}"
+    );
+    assert_eq!(fs::read_dir(&store).unwrap().count(), 1);
+    assert_eq!(fs::read_dir(&target).unwrap().count(), 0);
+}
+
+#[test]
+fn directory_import_accepts_a_source_beside_the_stores_write_directories() {
+    let tmp = TempDir::new("store-parent");
+    let store = tmp.path().join("store");
+    let src = store.join("src");
+    fs::create_dir_all(&src).unwrap();
+    fs::write(src.join("a"), b"x").unwrap();
+
+    let out = run(&[
+        "import",
+        src.to_str().unwrap(),
+        "--blob-dir",
+        store.to_str().unwrap(),
+        "--",
+        "/a",
+    ]);
+    let kv = key_values(&out);
+    let store = LocalDirStore::open(store).unwrap();
+    let reader = ImageReader::load(&store, &blob_id(&kv["image_id"])).unwrap();
+    assert_eq!(reader.inode_count(), 2);
+    assert!(reader.resolve_path("/a").unwrap().is_some());
+}
+
+#[test]
 fn import_writes_an_image_and_a_spec_the_store_resolves() {
     let tmp = TempDir::new("import");
     tree(&tmp.path().join("root"));

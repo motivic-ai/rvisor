@@ -390,9 +390,18 @@ fn run(args: &Args) -> Result<(), String> {
 
 fn check_blob_dir(source: &Path, blob_dir: &Path) -> Result<(), String> {
     let source = source.canonicalize().map_err(err)?;
+    let root = std::path::absolute(blob_dir).map_err(err)?;
+    check_store_path(&source, &root)?;
+    for dir in LocalDirStore::write_dirs(&root) {
+        check_store_path(&source, &dir)?;
+    }
+    Ok(())
+}
+
+fn check_store_path(source: &Path, path: &Path) -> Result<(), String> {
     let message = "--blob-dir must be outside the source directory";
     let mut resolved = PathBuf::new();
-    for component in std::path::absolute(blob_dir).map_err(err)?.components() {
+    for component in path.components() {
         if component == Component::ParentDir {
             resolved.pop();
             continue;
@@ -402,14 +411,14 @@ fn check_blob_dir(source: &Path, blob_dir: &Path) -> Result<(), String> {
             Ok(path) => resolved = path,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 // Opening the store would create this directory, even before a later `..`.
-                if resolved.starts_with(&source) {
+                if resolved.starts_with(source) {
                     return Err(message.into());
                 }
             }
             Err(e) => return Err(err(e)),
         }
     }
-    if resolved.starts_with(&source) {
+    if resolved.starts_with(source) {
         return Err(message.into());
     }
     Ok(())

@@ -290,13 +290,22 @@ impl fmt::Debug for LocalDirStore {
 }
 
 impl LocalDirStore {
+    /// Return the directories that [`Self::open`] creates for blob and lock files.
+    pub fn write_dirs(root: &Path) -> [PathBuf; 3] {
+        [
+            root.join(BlobClass::Data.key_prefix()),
+            root.join(BlobClass::Index.key_prefix()),
+            root.join(LOCK_DIR),
+        ]
+    }
+
     /// Open (or initialize) a local directory blob store at `root`, creating `<root>/d`,
     /// `<root>/i`, and `<root>/locks`.
     pub fn open(root: impl AsRef<Path>) -> Result<Self, BlobError> {
         let root = root.as_ref().to_path_buf();
-        fs::create_dir_all(root.join(BlobClass::Data.key_prefix()))?;
-        fs::create_dir_all(root.join(BlobClass::Index.key_prefix()))?;
-        fs::create_dir_all(root.join(LOCK_DIR))?;
+        for dir in Self::write_dirs(&root) {
+            fs::create_dir_all(dir)?;
+        }
         Ok(Self {
             root,
             open_files: RwLock::default(),

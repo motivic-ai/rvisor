@@ -904,7 +904,7 @@ fn pack_limit_is_inclusive_and_only_survivors_enter_the_packed_blob() {
 
 #[cfg(unix)]
 #[test]
-fn directory_ingests_reject_a_spool_in_the_source_before_reading_it() {
+fn directory_ingests_reject_a_spool_in_the_source_only_when_spilling() {
     use rvisor_image::{
         GpuUserspaceLayerConfig, ingest_build_context, ingest_gpu_userspace_layer_from_dir,
     };
@@ -924,35 +924,120 @@ fn directory_ingests_reject_a_spool_in_the_source_before_reading_it() {
     let res = ingest_dir(&store, &root, ImageConfig::default(), &opts);
     assert_eq!(fs::metadata(&spool).unwrap().modified().unwrap(), mtime);
     assert!(matches!(res, Err(ImageError::InvalidPath(_))), "{res:?}");
-
-    // A missing spool is used only when a file actually spills.
-    let missing = opts.clone().with_spool_dir(root.join("missing"));
     ingest_dir(
         &store,
         &root,
         ImageConfig::default(),
-        &missing.clone().with_small_file_memory_budget(3),
+        &opts.clone().with_small_file_memory_budget(3),
     )
     .unwrap();
-    assert!(
-        matches!(ingest_dir(&store, &root, ImageConfig::default(), &missing), Err(ImageError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound)
-    );
-    assert!(!root.join("missing").exists());
 
-    // Resolve the spool alias before reading .dockerignore or the staged GPU tree.
     let alias = tmp.path().join("spool-alias");
     std::os::unix::fs::symlink(&root, &alias).unwrap();
     let opts = opts.with_spool_dir(alias);
-    fs::write(root.join(".dockerignore"), [0xff]).unwrap();
+    fs::write(root.join(".dockerignore"), b"z\n").unwrap();
     assert!(matches!(
         ingest_build_context(&store, &root, &opts),
         Err(ImageError::InvalidPath(_))
+    ));
+    fs::write(root.join(".dockerignore"), [0xff]).unwrap();
+    assert!(matches!(
+        ingest_build_context(&store, &root, &opts),
+        Err(ImageError::DockerIgnore(_))
     ));
     let gpu = GpuUserspaceLayerConfig::new("1.0").with_ingest_options(opts);
     assert!(matches!(
         ingest_gpu_userspace_layer_from_dir(&store, &root, &gpu),
         Err(ImageError::InvalidPath(_))
     ));
+}
+
+#[test]
+fn directory_ingest_resolves_the_spool_path_only_when_spilling() {
+    use std::io::ErrorKind;
+
+    let tmp = TempDir::new("unresolved-spool");
+    let store = LocalDirStore::open(tmp.path().join("store")).unwrap();
+    let root = tmp.path().join("src");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("a"), b"x").unwrap();
+    fs::write(tmp.path().join("plain"), b"").unwrap();
+    for (spool, kind) in [
+        (root.join("missing"), ErrorKind::NotFound),
+        (tmp.path().join("plain/sub"), ErrorKind::NotADirectory),
+    ] {
+        let opts = IngestOptions::default().with_spool_dir(&spool);
+        ingest_dir(&store, &root, ImageConfig::default(), &opts).unwrap();
+        let opts = opts.with_small_file_memory_budget(0);
+        let err = ingest_dir(&store, &root, ImageConfig::default(), &opts).unwrap_err();
+        assert!(
+            matches!(err, ImageError::Io(ref e) if e.kind() == kind),
+            "{err:?}"
+        );
+        assert!(!spool.exists());
+    }
+}
+
+#[test]
+fn directory_ingest_rejects_a_spool_that_appears_before_the_first_spill() {
+    use rvisor_blob::{BlobClass, BlobError, BlobId, BlobMeta};
+    use std::time::SystemTime;
+
+    struct CreateSpoolOnPut {
+        store: LocalDirStore,
+        spool: PathBuf,
+        mtime: SystemTime,
+    }
+
+    impl BlobStore for CreateSpoolOnPut {
+        fn put(&self, id: &BlobId, data: &[u8]) -> Result<BlobMeta, BlobError> {
+            if data.len() == 65_537 {
+                fs::create_dir(&self.spool)?;
+                fs::File::open(&self.spool)?.set_modified(self.mtime)?;
+            }
+            self.store.put(id, data)
+        }
+
+        fn get(&self, id: &BlobId) -> Result<Vec<u8>, BlobError> {
+            self.store.get(id)
+        }
+
+        fn get_range(&self, id: &BlobId, offset: u64, len: usize) -> Result<Vec<u8>, BlobError> {
+            self.store.get_range(id, offset, len)
+        }
+
+        fn head(&self, id: &BlobId) -> Result<Option<BlobMeta>, BlobError> {
+            self.store.head(id)
+        }
+
+        fn delete(&self, id: &BlobId, version: Option<&str>) -> Result<bool, BlobError> {
+            self.store.delete(id, version)
+        }
+
+        fn list(&self, class: Option<BlobClass>) -> Result<Vec<(BlobId, BlobMeta)>, BlobError> {
+            self.store.list(class)
+        }
+    }
+
+    let tmp = TempDir::new("late-spool");
+    let root = tmp.path().join("src");
+    fs::create_dir_all(root.join("z")).unwrap();
+    fs::write(root.join("a"), vec![0u8; 65_537]).unwrap();
+    fs::write(root.join("b"), b"x").unwrap();
+    let store = CreateSpoolOnPut {
+        store: LocalDirStore::open(tmp.path().join("store")).unwrap(),
+        spool: root.join("z/spool"),
+        mtime: SystemTime::UNIX_EPOCH + Duration::from_secs(100),
+    };
+    let opts = IngestOptions::default()
+        .with_spool_dir(&store.spool)
+        .with_small_file_memory_budget(0);
+    let res = ingest_dir(&store, &root, ImageConfig::default(), &opts);
+    assert_eq!(
+        fs::metadata(&store.spool).unwrap().modified().unwrap(),
+        store.mtime
+    );
+    assert!(matches!(res, Err(ImageError::InvalidPath(_))), "{res:?}");
 }
 
 #[test]

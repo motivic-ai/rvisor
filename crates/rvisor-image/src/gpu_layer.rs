@@ -267,7 +267,16 @@ pub fn ingest_gpu_userspace_layer<S: BlobStore + ?Sized>(
     cfg: &GpuUserspaceLayerConfig,
 ) -> Result<IngestResult, ImageError> {
     cfg.validate()?;
+    let tree = TreeState::new(cfg.ingest_options.max_total_inodes);
+    ingest_gpu_entries(store, entries, cfg, tree)
+}
 
+fn ingest_gpu_entries<S: BlobStore + ?Sized>(
+    store: &S,
+    entries: &[GpuLayerEntry],
+    cfg: &GpuUserspaceLayerConfig,
+    mut tree: TreeState,
+) -> Result<IngestResult, ImageError> {
     let opts = &cfg.ingest_options;
     let store_ref = StoreRef(store);
     let budget = IngestBudget::new(opts);
@@ -350,7 +359,6 @@ pub fn ingest_gpu_userspace_layer<S: BlobStore + ?Sized>(
         }
     }
 
-    let mut tree = TreeState::new(opts.max_total_inodes);
     let mut layer_bytes = 0u64;
 
     for (components, entry) in canonical {
@@ -455,7 +463,6 @@ pub fn ingest_gpu_userspace_layer_from_dir<S: BlobStore + ?Sized>(
     cfg: &GpuUserspaceLayerConfig,
 ) -> Result<IngestResult, ImageError> {
     cfg.validate()?;
-    cfg.ingest_options.check_spool_outside(staged_dir)?;
     let root_meta = fs::symlink_metadata(staged_dir)?;
     if !root_meta.is_dir() {
         return Err(ImageError::InvalidPath(format!(
@@ -464,6 +471,7 @@ pub fn ingest_gpu_userspace_layer_from_dir<S: BlobStore + ?Sized>(
         )));
     }
 
+    let tree = TreeState::for_directory(cfg.ingest_options.max_total_inodes, staged_dir)?;
     let mut entries = Vec::new();
     let mut walk_count = 0u64;
     let mut stack: Vec<(PathBuf, Vec<Vec<u8>>)> = vec![(staged_dir.to_path_buf(), Vec::new())];
@@ -516,7 +524,7 @@ pub fn ingest_gpu_userspace_layer_from_dir<S: BlobStore + ?Sized>(
         }
     }
 
-    ingest_gpu_userspace_layer(store, &entries, cfg)
+    ingest_gpu_entries(store, &entries, cfg, tree)
 }
 
 fn validate_driver_version(version: &str) -> Result<(), ImageError> {

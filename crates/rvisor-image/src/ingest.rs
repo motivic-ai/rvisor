@@ -166,21 +166,6 @@ impl IngestOptions {
         self
     }
 
-    pub(crate) fn check_spool_outside(&self, source: &Path) -> Result<(), ImageError> {
-        let spool = match self.spool_dir.canonicalize() {
-            Ok(path) => path,
-            // A missing directory matters only when a file needs to spill.
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
-            Err(e) => return Err(e.into()),
-        };
-        if spool.starts_with(source.canonicalize()?) {
-            return Err(ImageError::InvalidPath(
-                "spool directory must be outside the source directory".into(),
-            ));
-        }
-        Ok(())
-    }
-
     pub(crate) fn pack_limit(&self) -> usize {
         if self.pack_small_files {
             self.small_file_threshold
@@ -650,8 +635,8 @@ pub fn ingest_rootfs_tar<S: BlobStore + ?Sized>(
 }
 
 /// Ingest a local host directory tree as a single-layer image into `store`.
-/// The caller must place a filesystem-backed store outside `root`. The spool directory
-/// must also be outside `root`.
+/// The caller must place a filesystem-backed store and its write directories outside `root`.
+/// If content spills to disk, the spool directory must also resolve outside `root`.
 pub fn ingest_dir<S: BlobStore + ?Sized>(
     store: &S,
     root: &Path,
@@ -665,8 +650,8 @@ pub fn ingest_dir<S: BlobStore + ?Sized>(
 /// Ingest a local host directory tree applying optional `.dockerignore` rules, returning
 /// `(IngestResult, ignored_entries)`. When `normalize_owner` is `true`, host `uid`/`gid` are
 /// normalized to `0:0` so build contexts and step cache keys stay deterministic across hosts.
-/// The caller must place a filesystem-backed store outside `root`. The spool directory
-/// must also be outside `root`.
+/// The caller must place a filesystem-backed store and its write directories outside `root`.
+/// If content spills to disk, the spool directory must also resolve outside `root`.
 pub(crate) fn ingest_dir_filtered<S: BlobStore + ?Sized>(
     store: &S,
     root: &Path,
@@ -676,7 +661,6 @@ pub(crate) fn ingest_dir_filtered<S: BlobStore + ?Sized>(
     opts: &IngestOptions,
 ) -> Result<(IngestResult, u64), ImageError> {
     opts.validate()?;
-    opts.check_spool_outside(root)?;
     let root_meta = fs::symlink_metadata(root)?;
     if !root_meta.is_dir() {
         return Err(ImageError::InvalidPath(format!(
@@ -687,7 +671,7 @@ pub(crate) fn ingest_dir_filtered<S: BlobStore + ?Sized>(
 
     let store_ref = StoreRef(store);
     let budget = IngestBudget::new(opts);
-    let mut tree = TreeState::new(opts.max_total_inodes);
+    let mut tree = TreeState::for_directory(opts.max_total_inodes, root)?;
     apply_host_meta(&mut tree.nodes[ROOT_NODE_IDX], &root_meta);
     if normalize_owner {
         tree.nodes[ROOT_NODE_IDX].uid = 0;
@@ -1408,6 +1392,7 @@ pub(crate) struct TreeState {
     max_inodes: u32,
     dirent_allocs: u64,
     retained_bytes: usize,
+    source_root: Option<PathBuf>,
     spool: Option<BufWriter<File>>,
     spool_len: u64,
 }
@@ -1431,9 +1416,17 @@ impl TreeState {
             max_inodes,
             dirent_allocs: 0,
             retained_bytes: 0,
+            source_root: None,
             spool: None,
             spool_len: 0,
         }
+    }
+
+    pub(crate) fn for_directory(max_inodes: u32, root: &Path) -> Result<Self, ImageError> {
+        Ok(Self {
+            source_root: Some(root.canonicalize()?),
+            ..Self::new(max_inodes)
+        })
     }
 
     pub(crate) fn file_from_bytes<S: BlobStore + ?Sized>(
@@ -1469,10 +1462,19 @@ impl TreeState {
             return Ok(FileContent::InMemory(Arc::new(bytes)));
         }
         if self.spool.is_none() {
-            self.spool = Some(BufWriter::with_capacity(
-                256 * 1024,
-                anonymous_spool(&opts.spool_dir)?,
-            ));
+            let resolved;
+            let dir = if let Some(root) = &self.source_root {
+                resolved = opts.spool_dir.canonicalize()?;
+                if resolved.starts_with(root) {
+                    return Err(ImageError::InvalidPath(
+                        "spool directory must be outside the source directory".into(),
+                    ));
+                }
+                &resolved
+            } else {
+                &opts.spool_dir
+            };
+            self.spool = Some(BufWriter::with_capacity(256 * 1024, anonymous_spool(dir)?));
         }
         let offset = self.spool_len;
         self.spool.as_mut().unwrap().write_all(&bytes)?;
