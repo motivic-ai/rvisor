@@ -1246,9 +1246,49 @@ fn edge_ingress_reply_falls_back_to_authenticated_configured_edge() {
     cfg.authenticated_edges.insert(region_edge.addr);
     let sw = spawn_switch_with_config(cfg, Arc::clone(&clock));
 
+    assert_unlearned_reply_reaches(&sw, &region_edge);
+
+    // 2. default_edge_addr in authenticated_edges is used when edge_addrs has no entry for region_id.
+    let default_edge = EdgePeer::bind();
+    let mut cfg2 = SwitchConfig::new(2, REGION, INTER_KEY, POLICY_KEY);
+    cfg2.tunnel_crypto = tunnel_crypto();
+    cfg2.default_edge_addr = Some(default_edge.addr);
+    cfg2.authenticated_edges.insert(default_edge.addr);
+    let sw2 = spawn_switch_with_config(cfg2, clock);
+
+    assert_unlearned_reply_reaches(&sw2, &default_edge);
+}
+
+#[test]
+fn net_edge_listed_reply_address_receives_unlearned_replies() {
+    let edge = EdgePeer::bind();
+    let mut cfg = SwitchConfig::new(1, REGION, INTER_KEY, POLICY_KEY);
+    cfg.tunnel_crypto = tunnel_crypto();
+    cfg.edge_ingress_reply_addr = Some(edge.addr);
+    cfg.authenticated_edges.insert(edge.addr);
+    let sw = spawn_switch_with_config(cfg, Arc::new(ManualClock::new(1_000)));
+    assert_unlearned_reply_reaches(&sw, &edge);
+}
+
+#[test]
+fn net_edge_reply_address_takes_precedence_over_regional_egress_edge() {
+    let reply_edge = EdgePeer::bind();
+    let region_edge = EdgePeer::bind();
+    let mut cfg = SwitchConfig::new(1, REGION, INTER_KEY, POLICY_KEY);
+    cfg.tunnel_crypto = tunnel_crypto();
+    cfg.edge_ingress_reply_addr = Some(reply_edge.addr);
+    cfg.edge_addrs.insert(REGION, region_edge.addr);
+    cfg.authenticated_edges
+        .extend([region_edge.addr, reply_edge.addr]);
+    let sw = spawn_switch_with_config(cfg, Arc::new(ManualClock::new(1_000)));
+    assert_unlearned_reply_reaches(&sw, &reply_edge);
+    assert!(region_edge.try_recv().is_none());
+}
+
+fn assert_unlearned_reply_reaches(sw: &Switch, edge: &EdgePeer) {
     let job = JobId::new(1, 401);
     let (sb_ip, warden) = register_sandbox(
-        &sw,
+        sw,
         job,
         77,
         PlacementEpoch(2),
@@ -1271,8 +1311,8 @@ fn edge_ingress_reply_falls_back_to_authenticated_configured_edge() {
     warden.tx_send(NicFrame::new_ip(reply.clone())).unwrap();
 
     let mut got = None;
-    poll_until("fallback reply to region edge", &sw, || {
-        got = region_edge.try_recv();
+    poll_until("fallback reply to configured edge", sw, || {
+        got = edge.try_recv();
         got.is_some()
     });
     let (hdr, payload) = got.unwrap();
@@ -1284,58 +1324,28 @@ fn edge_ingress_reply_falls_back_to_authenticated_configured_edge() {
     assert_eq!(sw.stats().edge_ingress_reply_forwarded, 1);
     assert_eq!(sw.stats().edge_ingress_reply_fallback_sends, 1);
     assert_eq!(sw.stats().edge_ingress_reply_unknown_peer_drops, 0);
-
-    // 2. default_edge_addr in authenticated_edges is used when edge_addrs has no entry for region_id.
-    let default_edge = EdgePeer::bind();
-    let mut cfg2 = SwitchConfig::new(2, REGION, INTER_KEY, POLICY_KEY);
-    cfg2.tunnel_crypto = tunnel_crypto();
-    cfg2.default_edge_addr = Some(default_edge.addr);
-    cfg2.authenticated_edges.insert(default_edge.addr);
-    let sw2 = spawn_switch_with_config(cfg2, clock);
-
-    let (sb_ip2, warden2) = register_sandbox(
-        &sw2,
-        job,
-        77,
-        PlacementEpoch(3),
-        u64::MAX,
-        RateLimits::UNLIMITED,
-    );
-    let reply2 = build_ipv6_tcp_packet(
-        sb_ip2,
-        unlearned_edge,
-        8080,
-        50001,
-        20,
-        2,
-        tcp_flags::ACK,
-        65535,
-        b"via-default-edge",
-    );
-    warden2.tx_send(NicFrame::new_ip(reply2.clone())).unwrap();
-
-    let mut got2 = None;
-    poll_until("fallback reply to default_edge_addr", &sw2, || {
-        got2 = default_edge.try_recv();
-        got2.is_some()
-    });
-    let (hdr2, payload2) = got2.unwrap();
-    assert!(hdr2.flags.contains(TunnelFlags::EDGE_INGRESS));
-    assert_eq!(payload2, reply2);
-    assert_eq!(sw2.stats().edge_ingress_reply_forwarded, 1);
-    assert_eq!(sw2.stats().edge_ingress_reply_fallback_sends, 1);
-    assert_eq!(sw2.stats().edge_ingress_reply_unknown_peer_drops, 0);
 }
 
 #[test]
 fn edge_ingress_reply_does_not_fall_back_to_unauthenticated_edge() {
-    let unauth_edge = EdgePeer::bind();
-    let clock = Arc::new(ManualClock::new(1_000));
+    let edge = EdgePeer::bind();
     let mut cfg = SwitchConfig::new(1, REGION, INTER_KEY, POLICY_KEY);
+    cfg.edge_addrs.insert(REGION, edge.addr);
+    cfg.default_edge_addr = Some(edge.addr);
+    assert_unauthenticated_fallback_dropped(cfg, edge);
+}
+
+#[test]
+fn net_edge_unlisted_reply_address_is_dropped() {
+    let edge = EdgePeer::bind();
+    let mut cfg = SwitchConfig::new(1, REGION, INTER_KEY, POLICY_KEY);
+    cfg.edge_ingress_reply_addr = Some(edge.addr);
+    assert_unauthenticated_fallback_dropped(cfg, edge);
+}
+
+fn assert_unauthenticated_fallback_dropped(mut cfg: SwitchConfig, unauth_edge: EdgePeer) {
+    let clock = Arc::new(ManualClock::new(1_000));
     cfg.tunnel_crypto = tunnel_crypto();
-    // Configured in both edge_addrs and default_edge_addr, but NOT in authenticated_edges.
-    cfg.edge_addrs.insert(REGION, unauth_edge.addr);
-    cfg.default_edge_addr = Some(unauth_edge.addr);
     let sw = spawn_switch_with_config(cfg, clock);
 
     let job = JobId::new(1, 402);

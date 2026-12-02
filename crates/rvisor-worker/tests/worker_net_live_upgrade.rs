@@ -41,12 +41,14 @@ use rvisor_worker::live_upgrade::{
 };
 use rvisor_worker::net::{EgressUplinkMode, NetConfig, StandbyWorkerNet, WorkerNet};
 use rvisor_worker_switch::{
-    CidrProto, CidrRule, EgressPolicy, InMemoryAliasDirectory, InMemoryLocationDirectory, IpCidr,
-    ManualClock, MockUpstreamResolver, NetPolicySpec, NicFrame, NonceGenerator, PortRange,
-    RateLimits, RuleAction, SandboxRegistration, SharedMemNicPort, ShmNicError, Switch,
-    SwitchConfig, SwitchUpgradeError, TunnelCrypto, TunnelHeader, UdpTunnelTransport,
-    WardenNicDriver, WardenNicPumpConfig, WardenShmNicHandle, WardenShmNicPump,
-    build_ipv6_udp_packet, derive_subkey, encode_tunnel_datagram,
+    CidrProto, CidrRule, DedicatedIngressIp, EgressPolicy, InMemoryAliasDirectory,
+    InMemoryLocationDirectory, InMemoryNicPort, IpCidr, ManualClock, MockUpstreamResolver,
+    NetPolicySpec, NicFrame, NonceGenerator, PortRange, RateLimits, RuleAction,
+    SandboxRegistration, SharedMemNicPort, ShmNicError, Switch, SwitchConfig, SwitchUpgradeError,
+    TunnelCrypto, TunnelFlags, TunnelHeader, UdpTunnelTransport, WardenNicDriver, WardenNicHandle,
+    WardenNicPumpConfig, WardenShmNicHandle, WardenShmNicPump, build_ipv4_tcp_packet,
+    build_ipv6_tcp_packet, build_ipv6_udp_packet, decode_tunnel_datagram, derive_subkey,
+    encode_tunnel_datagram, tcp_flags,
 };
 
 struct TempDirGuard {
@@ -419,7 +421,11 @@ fn sample_envelope(worker_id: u64, job_a: JobId, job_b: JobId) -> HandoverEnvelo
 #[test]
 fn live_tcp_stream_survives_worker_and_switch_live_upgrade_zero_drop() {
     let tmp = TempDirGuard::new("commit");
-    let cfg = test_net_config();
+    let edge = edge_socket();
+    let cfg = NetConfig {
+        edge_addrs: vec![edge.local_addr().unwrap()],
+        ..test_net_config()
+    };
     let worker_id = 77;
     let region_id = 3;
     let tunnel_key = [0x55; 32];
@@ -587,6 +593,10 @@ fn live_tcp_stream_survives_worker_and_switch_live_upgrade_zero_drop() {
         new_net.switch().stats()
     );
     assert_eq!(new_net.switch().stats().tunnel_rx_datagrams, 3);
+    send_edge_syn(&edge, &new_net, job_a, region_id, tunnel_key);
+    assert!(wait_until(Duration::from_secs(5), || {
+        new_net.switch().stats().edge_ingress_delivered == 1
+    }));
     assert_eq!(new_net.attached_sandbox_count(), 2);
     assert_eq!(new_net.switch().registered_sandbox_count(), 2);
     assert_eq!(
@@ -1256,4 +1266,208 @@ fn per_job_net_policy_survives_worker_and_switch_live_upgrade() {
     drop(sb_default);
     new_net.stop();
     active_net.stop();
+}
+
+const EDGE_IP: Ipv6Addr = Ipv6Addr::new(0xfd00, 0x7276, 3, 0, 0, 0, 0, 1);
+const EDGE_JOB: JobId = JobId::new(1, 99);
+const REGION: u16 = 3;
+const TEST_KEY: [u8; 32] = [42; 32];
+const LOCAL_IP: Ipv4Addr = Ipv4Addr::new(100, 64, 0, 2);
+
+fn edge_socket() -> UdpSocket {
+    UdpSocket::bind("127.0.0.1:0").unwrap()
+}
+
+fn edge_worker(edges: &[&UdpSocket], policy: EgressPolicy) -> (WorkerNet, WardenNicHandle) {
+    let cfg = NetConfig {
+        edge_addrs: edges
+            .iter()
+            .map(|edge| edge.local_addr().unwrap())
+            .collect(),
+        ..NetConfig::default()
+    };
+    let net = WorkerNet::start(&cfg, 1, REGION, TEST_KEY).unwrap();
+    let (port, nic) = InMemoryNicPort::pair_default();
+    net.switch()
+        .register_sandbox(SandboxRegistration {
+            job_id: EDGE_JOB,
+            tenant_id: 42,
+            network_id: 42,
+            epoch: PlacementEpoch(1),
+            lease_deadline_ms: u64::MAX,
+            egress_blocks: vec![],
+            dedicated_ingress_ips: vec![DedicatedIngressIp {
+                region_id: REGION,
+                ip: LOCAL_IP.into(),
+            }],
+            egress_policy: policy,
+            rate_limits: RateLimits::UNLIMITED,
+            nic: Arc::new(port),
+            imported_state: None,
+        })
+        .unwrap();
+    (net, nic)
+}
+
+fn edge_crypto(key: [u8; 32]) -> TunnelCrypto {
+    TunnelCrypto {
+        intra_region_key: Some(key),
+        inter_region_key: key,
+        inter_region_key_id: 0,
+    }
+}
+
+fn send_edge_syn(
+    edge: &UdpSocket,
+    net: &WorkerNet,
+    job: JobId,
+    region: u16,
+    key: [u8; 32],
+) -> Vec<u8> {
+    let syn = build_ipv6_tcp_packet(
+        EDGE_IP,
+        net.sandbox_ipv6(job),
+        40000,
+        8080,
+        1,
+        0,
+        tcp_flags::SYN,
+        65535,
+        &[],
+    );
+    let header = TunnelHeader::data(
+        job,
+        42,
+        PlacementEpoch(1),
+        region,
+        region,
+        TunnelFlags::EDGE_INGRESS,
+        syn.len() as u32,
+    );
+    let wire =
+        encode_tunnel_datagram(header, &syn, &edge_crypto(key), &NonceGenerator::new()).unwrap();
+    edge.send_to(&wire, net.tunnel_addr()).unwrap();
+    syn
+}
+
+fn send_and_check_edge_reply(net: &WorkerNet, nic: &WardenNicHandle, edge: &UdpSocket) {
+    let reply = build_ipv6_tcp_packet(
+        net.sandbox_ipv6(EDGE_JOB),
+        EDGE_IP,
+        8080,
+        40000,
+        10,
+        2,
+        tcp_flags::PSH | tcp_flags::ACK,
+        65535,
+        b"reply",
+    );
+    nic.tx_send(NicFrame::new_ip(reply.clone())).unwrap();
+    edge.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let mut buf = [0; 256];
+    let (size, source) = edge.recv_from(&mut buf).expect("receive sandbox reply");
+    assert_eq!(source, net.tunnel_addr());
+    let (header, packet) =
+        decode_tunnel_datagram(&buf[..size], REGION, &edge_crypto(TEST_KEY)).unwrap();
+    assert!(header.flags.contains(TunnelFlags::AUTHENTICATED));
+    assert!(header.flags.contains(TunnelFlags::EDGE_INGRESS));
+    assert_eq!(header.job_id, EDGE_JOB);
+    assert_eq!(packet, reply);
+    assert!(wait_until(Duration::from_secs(5), || {
+        net.switch().stats().edge_ingress_reply_forwarded == 1
+    }));
+}
+
+fn assert_edge_is_quiet(edge: &UdpSocket) {
+    edge.set_read_timeout(Some(Duration::from_millis(50)))
+        .unwrap();
+    let err = edge
+        .recv(&mut [0; 1])
+        .expect_err("edge received a datagram");
+    assert!(
+        matches!(
+            err.kind(),
+            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+        ),
+        "{err}"
+    );
+}
+
+#[test]
+fn net_edge_delivers_signed_ingress_and_returns_signed_reply_to_sender() {
+    let first = edge_socket();
+    let sender = edge_socket();
+    let (net, nic) = edge_worker(&[&first, &sender], EgressPolicy::deny_all());
+    let syn = send_edge_syn(&sender, &net, EDGE_JOB, REGION, TEST_KEY);
+    let mut frames = Vec::new();
+    assert!(wait_until(Duration::from_secs(5), || {
+        nic.rx_recv_batch(&mut frames, 1) == 1
+    }));
+    assert_eq!(net.switch().stats().edge_ingress_delivered, 1);
+    assert_eq!(frames[0].payload, syn);
+    send_and_check_edge_reply(&net, &nic, &sender);
+    assert_eq!(net.switch().stats().edge_ingress_reply_fallback_sends, 0);
+}
+
+fn assert_edge_ingress_dropped(
+    edges: &[&UdpSocket],
+    sender: &UdpSocket,
+    key: [u8; 32],
+    drops: fn(&rvisor_worker_switch::SwitchStats) -> u64,
+) {
+    let (net, nic) = edge_worker(edges, EgressPolicy::deny_all());
+    send_edge_syn(sender, &net, EDGE_JOB, REGION, key);
+    assert!(wait_until(Duration::from_secs(5), || {
+        drops(&net.switch().stats()) == 1
+    }));
+    assert_eq!(net.switch().stats().edge_ingress_delivered, 0);
+    assert_eq!(nic.rx_recv_batch(&mut Vec::new(), 1), 0);
+}
+
+#[test]
+fn net_edge_drops_signed_ingress_from_unlisted_sender() {
+    assert_edge_ingress_dropped(&[&edge_socket()], &edge_socket(), TEST_KEY, |s| {
+        s.edge_ingress_unauthenticated_drops
+    });
+}
+
+#[test]
+fn net_edge_drops_bad_mac_from_listed_sender() {
+    let edge = edge_socket();
+    assert_edge_ingress_dropped(&[&edge], &edge, [13; 32], |s| s.crypto_auth_drops);
+}
+
+#[test]
+fn net_edge_drops_signed_ingress_when_no_edges_are_configured() {
+    assert_edge_ingress_dropped(&[], &edge_socket(), TEST_KEY, |s| {
+        s.edge_ingress_unauthenticated_drops
+    });
+}
+
+#[test]
+fn net_edge_unlearned_reply_goes_to_first_listed_edge() {
+    let first = edge_socket();
+    let second = edge_socket();
+    let (net, nic) = edge_worker(&[&first, &second], EgressPolicy::deny_all());
+    send_and_check_edge_reply(&net, &nic, &first);
+    assert_eq!(net.switch().stats().edge_ingress_reply_fallback_sends, 1);
+    assert_edge_is_quiet(&second);
+}
+
+#[test]
+fn net_edge_does_not_tunnel_allowed_outbound_traffic_without_an_uplink() {
+    let first = edge_socket();
+    let second = edge_socket();
+    let dst = Ipv4Addr::new(8, 8, 8, 8);
+    let (net, nic) = edge_worker(
+        &[&first, &second],
+        EgressPolicy::allow_cidrs(vec![IpCidr::v4(dst, 32)]),
+    );
+    let syn = build_ipv4_tcp_packet(LOCAL_IP, dst, 40000, 443, 1, 0, tcp_flags::SYN, 65535, &[]);
+    nic.tx_send(NicFrame::new_ip(syn)).unwrap();
+    assert!(wait_until(Duration::from_secs(5), || {
+        net.switch().stats().egress_forwarded_datagrams == 1
+    }));
+    assert_edge_is_quiet(&first);
+    assert_edge_is_quiet(&second);
 }

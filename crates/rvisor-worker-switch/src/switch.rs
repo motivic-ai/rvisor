@@ -245,6 +245,8 @@ pub struct SwitchConfig {
     pub edge_addrs: HashMap<u16, SocketAddr>,
     /// Fallback edge address when a region has no dedicated mapping.
     pub default_edge_addr: Option<SocketAddr>,
+    /// Edge to send a reply to when no peer was learned for its edge-ingress address.
+    pub edge_ingress_reply_addr: Option<SocketAddr>,
     /// Peer socket addresses authenticated as edge nodes permitted to send `CONTROL_ENDPOINT`
     /// and `EDGE_INGRESS` frames.
     pub authenticated_edges: HashSet<SocketAddr>,
@@ -341,6 +343,7 @@ impl SwitchConfig {
             idle_spin: Duration::ZERO,
             edge_addrs: HashMap::new(),
             default_edge_addr: None,
+            edge_ingress_reply_addr: None,
             authenticated_edges: HashSet::new(),
             tunnel_tx_gso: true,
             egress_denied: Vec::new(),
@@ -2252,9 +2255,8 @@ impl Switch {
                 None => {
                     let configured = self
                         .config
-                        .edge_addrs
-                        .get(&self.config.region_id)
-                        .copied()
+                        .edge_ingress_reply_addr
+                        .or_else(|| self.config.edge_addrs.get(&self.config.region_id).copied())
                         .or(self.config.default_edge_addr)
                         .filter(|addr| self.config.authenticated_edges.contains(addr));
                     let Some(addr) = configured else {
