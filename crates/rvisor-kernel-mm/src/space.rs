@@ -188,6 +188,22 @@ pub(crate) struct SpaceSlot {
     /// Active guest backing-extent pins (leaf `Mutex`; cloned into `PinHold` so drops
     /// never acquire any `MmManager` lock).
     pub(crate) pinned: Arc<Mutex<PinnedRanges>>,
+    /// Slices of spans the platform did not confirm unmapped (leaf `Mutex`); it may
+    /// still map them, so they are released only when the space is destroyed.
+    pub(crate) unconfirmed: Mutex<Vec<ExtentSlice>>,
+}
+
+impl SpaceSlot {
+    pub(crate) fn hold_unconfirmed(&self, slice: ExtentSlice) {
+        self.unconfirmed
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(slice);
+    }
+
+    fn take_unconfirmed(&self) -> Vec<ExtentSlice> {
+        std::mem::take(&mut *self.unconfirmed.lock().unwrap_or_else(|e| e.into_inner()))
+    }
 }
 
 /// Manager owning the columnar `AddressSpace`, `Mapping`, and `FileContent` tables,
@@ -654,6 +670,7 @@ impl<P: Platform> MmManager<P> {
             active: RwLock::new(active_state),
             devices: RwLock::new(DeviceRuns::default()),
             pinned: Arc::new(Mutex::new(PinnedRanges::default())),
+            unconfirmed: Mutex::new(Vec::new()),
         });
         self.install_slot(as_handle, Arc::clone(&slot));
 
@@ -837,6 +854,7 @@ impl<P: Platform> MmManager<P> {
         for run in removed_runs {
             let _ = self.pool.release_range(run.slice);
         }
+        self.release_slices(slot.take_unconfirmed());
 
         Ok(())
     }
@@ -1500,13 +1518,22 @@ impl<P: Platform> MmManager<P> {
             (range, ops)
         };
 
-        // Apply Platform::protect with AddressSpaceMapping already released.
+        // Apply Platform::protect with AddressSpaceMapping already released. A refusal
+        // stops here; what the platform confirmed before it is still committed below.
+        let mut refused = None;
+        let mut confirmed = 0;
         for &(_, guest_range, slice, safe_prot) in &updates {
             if safe_prot.write() {
                 let _ = self.pool.mark_slice_dirty(slice);
             }
-            self.platform
-                .protect(slot.platform_space, guest_range, safe_prot)?;
+            if let Err(err) = self
+                .platform
+                .protect(slot.platform_space, guest_range, safe_prot)
+            {
+                refused = Some(err);
+                break;
+            }
+            confirmed += 1;
         }
         let device_ranges = slot
             .devices
@@ -1514,11 +1541,14 @@ impl<P: Platform> MmManager<P> {
             .expect("active_lock guarantees exclusivity")
             .overlapping(start, end);
         let has_device_updates = !device_ranges.is_empty();
-        for range in device_ranges {
-            self.platform
-                .protect(slot.platform_space, range, new_prot)?;
+        if refused.is_none() {
+            refused = device_ranges.into_iter().find_map(|range| {
+                self.platform
+                    .protect(slot.platform_space, range, new_prot)
+                    .err()
+            });
         }
-        if has_device_updates {
+        if has_device_updates && refused.is_none() {
             slot.devices
                 .try_write()
                 .expect("active_lock guarantees exclusivity")
@@ -1531,7 +1561,7 @@ impl<P: Platform> MmManager<P> {
                 .active
                 .try_write()
                 .expect("active_lock guarantees exclusivity");
-            for (i, _, _, safe_prot) in updates {
+            for (i, _, _, safe_prot) in updates.into_iter().take(confirmed) {
                 active.runs_mut()[i].installed_prot = Some(safe_prot);
             }
             for i in idx_range.clone() {
@@ -1545,7 +1575,7 @@ impl<P: Platform> MmManager<P> {
         meta.backed_pages = backed;
         meta.installed_pages = installed;
         meta.active_seq = meta.active_seq.wrapping_add(1);
-        Ok(())
+        refused.map_or(Ok(()), |err| Err(MmError::from(err)))
     }
 
     /// Convenience wrapper over [`Self::mprotect`] accepting raw Linux `PROT_*` bits.
@@ -2047,6 +2077,7 @@ impl<P: Platform> MmManager<P> {
         parent: Handle<AddressSpace>,
     ) -> Result<Handle<AddressSpace>, MmError> {
         let parent_slot = self.get_slot(parent)?;
+        self.platform_agrees(&parent_slot)?;
 
         // Create the child AddressSpace (with its own trampoline) BEFORE touching parent
         // so an OOM leaves parent completely undisturbed.
@@ -2577,6 +2608,9 @@ impl<P: Platform> MmManager<P> {
         let slot = self
             .get_slot(as_handle)
             .map_err(|_| FaultError::InvalidAddressSpace)?;
+        if let Some(err) = self.platform.refusal(slot.platform_space) {
+            return Err(FaultError::Platform(err));
+        }
         let page_va = align_down(addr, self.layout.page_size);
         let page_range = GuestRange::new(page_va, self.layout.page_size);
 
@@ -3997,25 +4031,36 @@ impl<P: Platform> MmManager<P> {
         };
 
         // One `Platform::unmap` per contiguous installed span, not per run.
-        let mut slices = Vec::with_capacity(removed.len());
+        let mut runs = Vec::with_capacity(removed.len());
         let mut spans: Vec<(u64, u64)> = Vec::new();
         for run in removed {
-            if run.installed_prot.is_some() {
+            let span = run.installed_prot.map(|_| {
                 match spans.last_mut() {
                     Some((_, end)) if *end == run.start_va => *end = run.end_va(),
                     _ => spans.push((run.start_va, run.end_va())),
                 }
-            }
-            slices.push(run.slice);
+                spans.len() - 1
+            });
+            runs.push((run.slice, span));
         }
         let mut first_err = None;
-        for (s, e) in spans {
+        let mut still_mapped = vec![false; spans.len()];
+        for (i, (s, e)) in spans.into_iter().enumerate() {
             if let Err(err) = self
                 .platform
                 .unmap(slot.platform_space, GuestRange::new(s, e - s))
-                && first_err.is_none()
             {
-                first_err = Some(MmError::from(err));
+                still_mapped[i] = true;
+                first_err.get_or_insert(MmError::from(err));
+            }
+        }
+        // Never release what the platform may still map.
+        let mut slices = Vec::with_capacity(runs.len());
+        for (slice, span) in runs {
+            if span.is_some_and(|i| still_mapped[i]) {
+                slot.hold_unconfirmed(slice);
+            } else {
+                slices.push(slice);
             }
         }
         let mut unmapped_devices = Vec::with_capacity(devices.len());
@@ -4059,6 +4104,13 @@ impl<P: Platform> MmManager<P> {
             return Err(err);
         }
         Ok(slices)
+    }
+
+    /// Errors once the platform has refused an `unmap` or `protect` on this space.
+    pub(crate) fn platform_agrees(&self, slot: &SpaceSlot) -> Result<(), MmError> {
+        self.platform
+            .refusal(slot.platform_space)
+            .map_or(Ok(()), |err| Err(MmError::Platform(err)))
     }
 
     pub(crate) fn release_slices(&self, slices: Vec<ExtentSlice>) {
@@ -4734,6 +4786,9 @@ impl<P: Platform> Drop for MmManager<P> {
                 let _ = self.pool.release_range(run.slice);
             }
             let _ = self.platform.destroy_address_space(slot.platform_space);
+            for slice in slot.take_unconfirmed() {
+                let _ = self.pool.release_range(slice);
+            }
         }
         let fc_slots = match self.fc_slots.get_mut() {
             Ok(s) => core::mem::take(s),

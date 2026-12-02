@@ -37,7 +37,7 @@ use crate::attr::{AttrContext, AttrFileStore, AttrOps, AttrReadMode, ReadOnlyAtt
 use crate::fd_table::FdTable;
 use crate::fs::{
     BackingEntry, BackingMetaExtra, CreateInodeSpec, DENTRY_FLAG_DEAD, DENTRY_FLAG_UNLINKED,
-    Filesystem, FilesystemConfig, FsBacking, FsBudget, MagicLink, TableMemoryTracker,
+    Filesystem, FilesystemConfig, FsBacking, FsBudget, MagicLink, Revalidated, TableMemoryTracker,
 };
 use crate::mount::MountInfo;
 use crate::name::host_to_errno;
@@ -2173,8 +2173,8 @@ impl FsBacking for ProcFsBacking {
         true
     }
 
-    fn revalidate(&self, thread: &RegisteredThread, ino: u64) -> bool {
-        match decode_proc_ino(ino) {
+    fn revalidate(&self, thread: &RegisteredThread, ino: u64) -> Revalidated {
+        let live = match decode_proc_ino(ino) {
             DecodedProcIno::Static => true,
             DecodedProcIno::PidDir(pid) | DecodedProcIno::PidFile(pid, _) => {
                 self.ctx.is_pid_live(pid)
@@ -2188,7 +2188,8 @@ impl FsBacking for ProcFsBacking {
             DecodedProcIno::TaskDir(pid, tid) | DecodedProcIno::TaskFile(pid, tid, _) => {
                 self.ctx.find_task_in_group(thread, pid, tid).is_some()
             }
-        }
+        };
+        live.into()
     }
 
     fn has_dynamic_symlinks(&self) -> bool {
