@@ -447,7 +447,7 @@ jobs:
             RVISOR_REQUIRE_REAL_WORKER=1 timeout 300 cargo nextest run --workspace --no-tests=fail --no-capture --status-level pass -E 'package(rvisor-infra-api) & binary(create_inline_spec_real_worker)'
             RVISOR_REQUIRE_REAL_WORKER=1 timeout 300 cargo nextest run --workspace --no-tests=fail --no-capture --status-level pass -E 'package(rvisor-infra-data) & binary(bare_supervised_raft)'
           fi
-          PYTHONDONTWRITEBYTECODE=1 timeout 300 python3 e2e/run_e2e.py --local-stack --local-mode real --worker real --tier g1,remote --remote-iters 3
+          PYTHONDONTWRITEBYTECODE=1 timeout 300 python3 e2e/run_e2e.py --local-stack --local-mode real --worker real --tier g1,remote,m3 --remote-iters 3
 
       - name: Run Gate G1 Package I1 end-to-end suite (Linux live warden)
         if: steps.shards.outputs.covered != 'true' && (steps.plan.outputs.warden != 'false')
