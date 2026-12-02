@@ -6,7 +6,7 @@
 
 use std::fmt;
 
-use rvisor_protocol::{JobId, WorkerId};
+use rvisor_protocol::{JobId, WorkerId, format_worker_id};
 
 use crate::filter::AffinityTier;
 use crate::stages::FilterReject;
@@ -262,7 +262,7 @@ impl BatchDecisionTrace {
                 s.push(',');
             }
             let chosen = match r.chosen_worker_id {
-                Some(wid) => wid.to_string(),
+                Some(wid) => format!("\"{}\"", format_worker_id(wid)),
                 None => "null".to_owned(),
             };
             let sr = r.stage_rejections;
@@ -552,7 +552,7 @@ mod tests {
         assert!(json.contains("\"fuel_consumed\":4200"));
         assert!(json.contains("\"affinity_tier\":\"vpc\""));
         assert!(json.contains("\"job_tier\":1"));
-        assert!(json.contains("\"chosen_worker_id\":42"));
+        assert!(json.contains("\"chosen_worker_id\":\"worker-000000000001a\""));
 
         // Trailing bytes rejected.
         let mut with_trailing = bin.clone();
