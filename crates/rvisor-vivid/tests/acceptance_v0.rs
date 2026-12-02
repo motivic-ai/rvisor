@@ -5721,7 +5721,9 @@ mod x86_64_machine_tests {
                 echo \"XA-MODE=$(/bin/busybox su u -c 'cat /mode-file' 2>&1)\"; \
                 echo \"XA-ACL=$(/bin/busybox su u -c 'cat /acl-file' 2>&1)\"; \
                 echo \"XA-ROOT=$(cat /mode-file)\"; \
-                echo \"XA-STAT=$(stat -c '%a %u %g' /acl-file)\"; echo XA\"\"-DONE\n"
+                echo \"XA-STAT=$(stat -c '%a %u %g' /acl-file)\"; \
+                echo \"XA-ID=$(/bin/busybox su u -c 'id -u' 2>&1):$(/bin/busybox su u -c 'id -G' 2>&1):\"; \
+                echo XA\"\"-DONE\n"
         );
         let text = run_guest_script(&vmlinux_path, rootfs_file, "", &script, b"XA-DONE");
         for needle in [
@@ -5730,8 +5732,10 @@ mod x86_64_machine_tests {
             format!("XA-CAP={CAP_NET_RAW:016x}"),
             // The mode keeps the user out, and the ACL lets it in.
             String::from("XA-MODE=cat: can't open '/mode-file': Permission denied"),
-            // By its mode and owner `/acl-file` is root's alone, as `/mode-file` is.
+            // By its mode and owner `/acl-file` is root's alone, as `/mode-file` is, and the user
+            // is in no group but its own.
             String::from("XA-STAT=640 0 0"),
+            format!("XA-ID={ACL_USER_ID}:{ACL_USER_ID}:"),
             format!("XA-ACL={ROOT_FILE_LINE}"),
             format!("XA-ROOT={ROOT_FILE_LINE}"),
         ] {

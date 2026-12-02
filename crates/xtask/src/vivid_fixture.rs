@@ -1148,9 +1148,13 @@ fn acl_xattr() -> Vec<u8> {
 /// `values_dir` holds the attribute values that `ROOT_ATTRIBUTE_COMMANDS` names.
 fn format_debugfs_commands(values_dir: &Path, image_paths: &[String], epoch: u64) -> String {
     let mut script = String::with_capacity(image_paths.len() * 192);
-    script.push_str(
-        &ROOT_ATTRIBUTE_COMMANDS.replace("-f ", &format!("-f {}/", values_dir.display())),
-    );
+    let mut commands = ROOT_ATTRIBUTE_COMMANDS.to_owned();
+    for name in ["capability", "acl"] {
+        // Quoted, so that the path is one argument to debugfs whatever the directory is called.
+        let quoted = format!("-f \"{}\" ", values_dir.join(name).display());
+        commands = commands.replace(&format!("-f {name} "), &quoted);
+    }
+    script.push_str(&commands);
     for path in image_paths {
         script.push_str(&format!(
             "set_inode_field {path} uid 0\n\
@@ -1850,8 +1854,8 @@ not_a_config_line
                 "set_inode_field /cap/sh mode 0100755",
                 "set_inode_field /mode-file mode 0100600",
                 "set_inode_field /acl-file mode 0100640",
-                "ea_set -f /work/capability /cap/sh security.capability",
-                "ea_set -f /work/acl /acl-file system.posix_acl_access",
+                "ea_set -f \"/work/capability\" /cap/sh security.capability",
+                "ea_set -f \"/work/acl\" /acl-file system.posix_acl_access",
                 "set_inode_field / uid 0",
                 "set_inode_field / gid 0",
                 "set_inode_field / atime @1795392000",
@@ -1865,6 +1869,12 @@ not_a_config_line
                 "set_inode_field /bin/sh mtime @1795392000",
                 "set_inode_field /bin/sh crtime @1795392000",
             ]
+        );
+
+        let script = format_debugfs_commands(Path::new("build tree/work"), &[], 0);
+        assert!(
+            script.ends_with("ea_set -f \"build tree/work/acl\" /acl-file system.posix_acl_access\n"),
+            "{script}"
         );
     }
 
