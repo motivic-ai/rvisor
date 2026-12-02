@@ -937,7 +937,12 @@ mod tests {
 
     fn locate_fixture_vmlinux() -> Option<PathBuf> {
         if let Some(dir) = std::env::var_os("RVISOR_VIVID_FIXTURE") {
-            let p = PathBuf::from(dir).join("vmlinux");
+            let dir = PathBuf::from(dir);
+            let p = dir.join("vmlinux");
+            if !p.is_file() && dir.join("Image").is_file() {
+                // `RVISOR_VIVID_FIXTURE` holds an arm64 flat `Image`, not an x86-64 ELF `vmlinux`.
+                return None;
+            }
             assert!(
                 p.is_file(),
                 "RVISOR_VIVID_FIXTURE is set, but {} does not exist",
