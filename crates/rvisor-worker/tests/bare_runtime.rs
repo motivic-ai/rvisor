@@ -839,6 +839,23 @@ fn bare_specs_that_cannot_start_fail_with_a_reason_and_leave_nothing() {
                 .0,
             "cannot apply these spec settings: tty",
         ),
+        (
+            stack
+                .store
+                .put_cold_boot_spec(&ColdBootSpec {
+                    image: stack.image,
+                    argv: vec!["sh".into(), "-c".into(), LEADER.into()],
+                    env: vec![env.into()],
+                    tty: false,
+                    options: ColdBootOptions {
+                        net_policy: Some(b"not-a-policy".to_vec()),
+                        ..Default::default()
+                    },
+                })
+                .expect("put spec")
+                .0,
+            "cannot apply these spec settings: net_policy",
+        ),
     ];
     for (seq, (spec, reason)) in (20u64..).zip(cases) {
         let mut item = stack.item(seq);
