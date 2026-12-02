@@ -305,7 +305,7 @@ fn generated_tree_matches_across_tar_digest_and_listing() {
     // - empty file
     // - small packed files (<= 4 KiB)
     // - medium standalone file (> 4 KiB, <= 16 KiB)
-    // - large split file (> 16 KiB, 3 chunks)
+    // - large file (> 16 KiB, split into three chunks by tar ingest)
     let opts = ContextUploadOptions {
         ingest: IngestOptions::default()
             .with_small_file_threshold(4 * 1024)
@@ -504,42 +504,36 @@ fn generated_tree_matches_across_tar_digest_and_listing() {
     let store_tar = LocalDirStore::open(tmp_tar.path()).unwrap();
     let tar_res = ingest_tar(&store_tar, Cursor::new(&tar_bytes), &opts).unwrap();
 
-    assert_eq!(digest_id, tar_res.context_id);
+    assert_ne!(digest_id, tar_res.context_id);
     assert_eq!(listing(&store_digest, &digest_id, &opts).unwrap(), manifest);
     assert_eq!(
         listing(&store_tar, &tar_res.context_id, &opts).unwrap(),
         manifest
     );
 
-    // Per-file blobs stay in store after commit:
-    // - `put_files` writes all file bytes (512 + 3000 + 10000 + 40000 + 17 = 53529 bytes)
-    // - `commit` writes packed small files (512 + 3000 + 17 = 3529), split chunks of `large`
-    //   (40000), and the RVIM index envelope, while reusing `medium` (10000) directly.
-    // - `ingest_tar` writes packed small files (3529), `medium` (10000), split chunks of `large`
-    //   (40000), and the RVIM index envelope.
+    // Each nonempty small file is alone in its directory, so its pack equals its upload.
+    // The digest commit only adds the index. Tar ingest writes all payload bytes and its index.
     let expected_total_files =
         (small_a.len() + small_b.len() + medium.len() + large.len() + non_ascii_data.len()) as u64;
     assert_eq!(put_res.store_put_bytes, expected_total_files);
     assert_eq!(
-        commit_put_bytes + medium.len() as u64,
-        tar_res.store_put_bytes
-    );
-    // Print measured values (visible with --nocapture if inspected).
-    eprintln!(
-        "MEASURED_TREE_BYTES: put_files={} commit={} ingest_tar={} medium_reused={}",
-        put_res.store_put_bytes,
         commit_put_bytes,
+        store_digest.head(&digest_id).unwrap().unwrap().size
+    );
+    let tar_index_bytes = store_tar.head(&tar_res.context_id).unwrap().unwrap().size;
+    assert_eq!(
         tar_res.store_put_bytes,
-        medium.len(),
+        expected_total_files + tar_index_bytes
     );
 }
 
 #[test]
 fn ingest_build_context_equality_and_root_mtime_difference() {
+    // Keep both files within one extent in both layouts to isolate the root mtime.
     let opts = ContextUploadOptions {
         ingest: IngestOptions::default()
             .with_small_file_threshold(4 * 1024)
-            .with_blob_cap(16 * 1024),
+            .with_blob_cap(32 * 1024),
         ..ContextUploadOptions::default()
     };
 
@@ -745,10 +739,10 @@ fn tar_omitted_dirs_reordered_entries_pax_fractional_mtimes_and_hardlinks() {
     ]);
 
     let tar_res = ingest_tar(&store, Cursor::new(&tar_bytes), &opts).unwrap();
-    assert_eq!(tar_res.context_id, expected_id);
 
     // Listing includes the synthesized implicit parent directories `a` and `a/b` with 0o755, mtime 0.
     let listed = listing(&store, &tar_res.context_id, &opts).unwrap();
+    assert_eq!(listed, listing(&store, &expected_id, &opts).unwrap());
     assert_eq!(listed.len(), 6);
     assert_eq!(
         listed[0],
@@ -2193,9 +2187,8 @@ fn size_boundaries_duplicate_contents_sorting_and_u32_max_put_files() {
         .collect();
     let tar_bytes = build_tar(&tar_specs);
     let tar_res = ingest_tar(&store, Cursor::new(&tar_bytes), &opts).unwrap();
-    assert_eq!(tar_res.context_id, commit_id);
-
     let listed = listing(&store, &commit_id, &opts).unwrap();
+    assert_eq!(listed, listing(&store, &tar_res.context_id, &opts).unwrap());
     let listed_paths: Vec<&str> = listed.iter().map(|e| e.path.as_str()).collect();
     assert_eq!(
         listed_paths,

@@ -3417,7 +3417,7 @@ phase=job_capture seconds=0.081 cpu_seconds=0.08 peak_rss_kib=1072640 device_rea
 
 ## Build-context commit layouts and the cost of reading the resulting RVIM (#1804)
 
-The digest transport uploads missing files under their per-file content ids. This comparison varies the receiver’s commit layout. The HTTP and tar paths continue to use the existing layout. The two-machine transport baseline is in [the context upload record](../rvisor-bench/BENCHMARKS.md#build-context-upload-one-tar-stream-against-per-file-digests-client-and-receiver-on-two-machines-context_uploadrunpy).
+The digest transport uploads missing files under their per-file content ids. This comparison varies the receiver’s commit layout. The HTTP receiver uses H-dir for digest commits. Tar ingest retains its path-order packing. The two-machine transport baseline is in [the context upload record](../rvisor-bench/BENCHMARKS.md#build-context-upload-one-tar-stream-against-per-file-digests-client-and-receiver-on-two-machines-context_uploadrunpy).
 
 ### What can reference an upload
 
@@ -3545,7 +3545,7 @@ Every unchanged upload wrote zero bytes. P read 1,145,420,170 of the 1,158,564,6
 
 An mtime-only change updates inode records in the RVIM payload. Its new hash addresses a new complete index. All layouts issued exactly one PUT for that scenario and reused all data blobs. The “Mtimes B” column gives the exact index size for each layout. On full small it ranged from 2,312,579 B (P) to 2,972,249 B (A). On full mixed it ranged from 238,822 B (H-dir) to 303,535 B (A). The context needs the source times under the approved COPY/ADD semantics. A cache miss copies the incoming timestamps and a hit reuses the timestamps of the cached layer. The lookup key ignores source mtimes in both cases. [Build key implementation](src/build.rs) · [#1661](https://github.com/motivic-ai/rvisor/issues/1661) · [#1755](https://github.com/motivic-ai/rvisor/pull/1755)
 
-No layout is chosen from this record. The choice is open on [#1804](https://github.com/motivic-ai/rvisor/issues/1804). The pager measurements below cover reads of the committed extents. Which uploads a collection keeps when the image does not reference them remains open.
+**What was decided.** H-dir is the default for digest-transport commits. In the full mixed upload rows, referencing large uploads directly reduces cold storage and the bytes a middle edit writes. In the full small pager rows, directory packs keep the cold request count below A’s for a directory and for a whole-tree read. P still uses the fewest requests for a whole small tree. A changed manifest still rereads every small file, and which unreferenced uploads survive collection remains open. [Upload rows](#upload-and-unchanged-commit-at-zero-added-latency) · [Pager rows](#what-the-pager-rows-show) · [Decision on #1804](https://github.com/motivic-ai/rvisor/issues/1804)
 
 ### Worker pager reads of the committed context
 
@@ -3582,7 +3582,7 @@ The full trees below ran at zero added latency with the default 8 MiB fill unit.
 
 **Guest path, from code inspection.** A regular-file COPY forwards the source size and extents to the output overlay, so the referenced data blobs keep their offsets. The warden loads and verifies the output image's index when it starts the sandbox, and the guest opens paths in the file system mounted from it. With a pager-backed store, the warden’s extent filesystem reads through the kernel’s `FileContent` cache. On a miss it pages in the needed page and can read ahead across contiguous non-hole pages. It asks the store for the portions of those extents that overlap the window. A resident file page can satisfy a subsequent read above the pager. Here the reader loads the context's own index on each timed pass and asks for complete files directly through the adapter. [Warden image load](../rvisor-warden/src/image.rs) [COPY implementation](src/executor.rs) · [warden root filesystem](../rvisor-warden/src/rootfs.rs) · [extent filesystem and page-in](../rvisor-kernel-fs/src/extentfs.rs)
 
-This run covers one serial reader on x86-64 at both fill sizes. Guest execution, a complete build, a real object store, network transfer, disk I/O, arm64, pager eviction and concurrent readers are outside this measurement. The pager results leave the layout choice open.
+This run covers one serial reader on x86-64 at both fill sizes. Guest execution, a complete build, a real object store, network transfer, disk I/O, arm64, pager eviction and concurrent readers are outside this measurement.
 
 <details>
 <summary>All 720 pager summaries</summary>

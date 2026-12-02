@@ -1,10 +1,8 @@
 //! Build context upload library: per-file digest upload (`missing`, `put_files`, `commit`),
 //! tar stream upload (`ingest_tar`), and committed context listing (`listing`).
 //!
-//! Both [`commit`] and [`ingest_tar`] normalize their entries into the same canonical tree
-//! representation and feed [`crate::ingest::TreeState::finalize`] directly (no temporary
-//! directory), so an identical directory tree produces the exact same `RVIM` context [`BlobId`]
-//! through either transport.
+//! [`commit`] and [`ingest_tar`] produce the same canonical listing. Their data layouts can
+//! differ, giving the same tree different `RVIM` image IDs.
 //!
 //! # Canonical tree rules
 //!
@@ -436,8 +434,56 @@ pub fn put_files<S: BlobStore + ?Sized>(
     })
 }
 
+const DIGEST_LAYOUT: ContextLayout = ContextLayout::HybridDirectory;
+
+/// A digest-upload receiver for one store and set of options. It remembers up to 64 committed
+/// manifests. A memo hit checks upload lengths and pack existence and reads the verified index
+/// without reading file data. Missing indexes or packs are rebuilt. Concurrent callers can
+/// share the receiver.
+pub struct ContextReceiver<S> {
+    store: S,
+    opts: ContextUploadOptions,
+    memo: ManifestMemo,
+}
+
+impl<S: BlobStore> ContextReceiver<S> {
+    /// Start with an empty manifest memo.
+    pub fn new(store: S, opts: ContextUploadOptions) -> Self {
+        Self {
+            store,
+            opts,
+            memo: ManifestMemo::default(),
+        }
+    }
+
+    /// Store used for file uploads and committed images.
+    pub fn store(&self) -> &S {
+        &self.store
+    }
+
+    /// Options shared by uploads and commits to this receiver.
+    pub fn options(&self) -> &ContextUploadOptions {
+        &self.opts
+    }
+
+    /// Commit a digest manifest with the same layout and validation as [`commit`].
+    pub fn commit(&self, entries: &[ContextEntry]) -> Result<CommitResult, ContextUploadError> {
+        commit_impl(
+            &self.store,
+            entries,
+            &self.opts,
+            DIGEST_LAYOUT,
+            Some(&self.memo),
+        )
+    }
+}
+
 /// Build and store a context `RVIM` image from an explicit manifest whose file contents are
 /// already stored as [`BlobClass::Data`] blobs in `store`.
+///
+/// Each call rereads the small files to pack them by directory and rebuilds the index, even
+/// for an unchanged manifest. Files above the pack threshold reference their uploads directly.
+/// Keep a [`ContextReceiver`] across requests to reuse previous commits.
 ///
 /// If any referenced file digest is missing from `store`, returns [`CommitResult::Missing`]
 /// without writing anything to `store`. If any stored blob's length disagrees with the manifest
@@ -447,7 +493,7 @@ pub fn commit<S: BlobStore + ?Sized>(
     entries: &[ContextEntry],
     opts: &ContextUploadOptions,
 ) -> Result<CommitResult, ContextUploadError> {
-    commit_impl(store, entries, opts, ContextLayout::Packed, None)
+    commit_impl(store, entries, opts, DIGEST_LAYOUT, None)
 }
 
 fn commit_impl<S: BlobStore + ?Sized>(
@@ -455,7 +501,7 @@ fn commit_impl<S: BlobStore + ?Sized>(
     entries: &[ContextEntry],
     opts: &ContextUploadOptions,
     layout: ContextLayout,
-    mut memo: Option<&mut ManifestMemo>,
+    memo: Option<&ManifestMemo>,
 ) -> Result<CommitResult, ContextUploadError> {
     opts.ingest.validate()?;
     if entries.len() > opts.max_entries {
@@ -562,8 +608,8 @@ fn commit_impl<S: BlobStore + ?Sized>(
         return Ok(CommitResult::Missing(missing_digests));
     }
 
-    let key = memo.as_ref().map(|_| layout::manifest_digest(&prepared));
-    if let (Some(key), Some(memo)) = (key, memo.as_deref_mut())
+    let key = memo.map(|_| layout::manifest_digest(&prepared));
+    if let (Some(key), Some(memo)) = (key, memo)
         && let Some(hit) = memo.lookup(store, key, &head_cache)?
     {
         return Ok(CommitResult::Committed {

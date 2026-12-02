@@ -36,11 +36,12 @@ pub use build::{
     ingest_build_context_with_ignore,
 };
 pub use context_upload::{
-    CommitResult, ContextEntry, ContextEntryKind, ContextUploadError, ContextUploadOptions,
-    CountingStore, MAX_CONTEXT_ENTRIES, MAX_MISSING_DIGESTS, MAX_PUT_FILE_BYTES,
-    MAX_PUT_FILES_COUNT, MAX_PUT_FILES_TOTAL_BYTES, PutFilesResult, TarContextResult,
-    commit as commit_context, data_blob_id, index_blob_id, ingest_tar as ingest_context_tar,
-    listing as context_listing, missing as missing_context_digests, put_files as put_context_files,
+    CommitResult, ContextEntry, ContextEntryKind, ContextReceiver, ContextUploadError,
+    ContextUploadOptions, CountingStore, MAX_CONTEXT_ENTRIES, MAX_MISSING_DIGESTS,
+    MAX_PUT_FILE_BYTES, MAX_PUT_FILES_COUNT, MAX_PUT_FILES_TOTAL_BYTES, PutFilesResult,
+    TarContextResult, commit as commit_context, data_blob_id, index_blob_id,
+    ingest_tar as ingest_context_tar, listing as context_listing,
+    missing as missing_context_digests, put_files as put_context_files,
 };
 pub use corpus::{
     CORPUS_MANIFEST_FORMAT, CORPUS_MTIME_EPOCH, CORPUS_SAMPLE_FILES, CORPUS_XATTR_NAME,
