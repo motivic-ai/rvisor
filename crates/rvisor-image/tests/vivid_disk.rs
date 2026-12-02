@@ -1375,6 +1375,66 @@ fn hard_linked_symlink_is_one_inode_with_its_metadata_under_every_name() {
 }
 
 #[test]
+fn names_of_one_inode_in_several_directories_are_all_on_the_disk() {
+    let tmp = TempDir::new("links-across-dirs");
+    let store = LocalDirStore::open(tmp.path.join("store")).expect("open store");
+    let scratch = tmp.path.join("scratch");
+    fs::create_dir_all(&scratch).unwrap();
+    let one_inode = |out: &Path, names: &[&[u8]], uid: u32, gid: u32, kind: &str| {
+        let first = debugfs_stat(out, names[0], &scratch);
+        for name in names {
+            let st = debugfs_stat(out, name, &scratch);
+            assert_eq!(
+                (st.ino, st.links, st.uid, st.gid, st.kind.as_str()),
+                (first.ino, names.len() as u32, uid, gid, kind),
+                "{}",
+                String::from_utf8_lossy(name)
+            );
+        }
+    };
+
+    // The first name is in `/a`, and nothing else in `/a` or `/z` needs the script. Alone on
+    // its disk: with the second name left out the tools report nothing.
+    let mut b = ImageTreeBuilder::new();
+    b.root_spec(NodeSpec::dir(0o755));
+    b.add_dir(&[b"a"], NodeSpec::dir(0o755));
+    b.add_dir(&[b"z"], NodeSpec::dir(0o755));
+    let plain = b.add_symlink(&[b"a", b"t"], b"x", NodeSpec::symlink().owner(3, 4));
+    b.add_hardlink(&[b"z", b"t"], plain);
+    let (image_id, _) = b.finish(&store);
+    let out = small_disk(&tmp, &store, &image_id, &tmp.path.join("work"), "a.ext4");
+    one_inode(&out, &[b"/a/t", b"/z/t"], 3, 4, "symlink");
+
+    let mut b = ImageTreeBuilder::new();
+    b.root_spec(NodeSpec::dir(0o755));
+    for dir in [b"a".as_slice(), b"m", b"z"] {
+        b.add_dir(&[dir], NodeSpec::dir(0o755));
+    }
+    b.add_dir(&[b"m", b"n"], NodeSpec::dir(0o755));
+    let long_target = "t".repeat(100);
+    let labelled = b.add_symlink(
+        &[b"a", b"s"],
+        long_target.as_bytes(),
+        NodeSpec::symlink().xattr(b"security.selinux", b"label"),
+    );
+    b.add_hardlink(&[b"m", b"n", b"s"], labelled);
+    b.add_hardlink(&[b"z", b"s"], labelled);
+    let fifo = b.add_fifo(&[b"a", b"p"], NodeSpec::file(0o640).owner(5, 6));
+    b.add_hardlink(&[b"z", b"p"], fifo);
+    let (image_id, _) = b.finish(&store);
+    let out = small_disk(&tmp, &store, &image_id, &tmp.path.join("work"), "b.ext4");
+    let names: [&[u8]; 3] = [b"/a/s", b"/m/n/s", b"/z/s"];
+    one_inode(&out, &names, 0, 0, "symlink");
+    for name in names {
+        assert_eq!(
+            debugfs_ea_get(&out, name, b"security.selinux", &scratch),
+            b"label"
+        );
+    }
+    one_inode(&out, &[b"/a/p", b"/z/p"], 5, 6, "FIFO");
+}
+
+#[test]
 fn attributes_the_host_adds_to_staged_entries_do_not_reach_the_disk() {
     let tmp = TempDir::new("host-xattrs");
     let store = LocalDirStore::open(tmp.path.join("store")).expect("open store");

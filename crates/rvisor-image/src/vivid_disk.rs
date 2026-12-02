@@ -240,6 +240,11 @@ pub fn root_disk_tools_in(
 /// The key commits to `image_id`, `opts.size_bytes`, and every overlay entry (in order: path,
 /// kind, payload bytes, mode, uid, gid). It is independent of `opts.work_dir`,
 /// `opts.tool_timeout`, and staging limits.
+///
+/// Two builds under one key are the same bytes on one e2fsprogs version, with one exception: a
+/// host that forces an extended attribute onto staged entries and will not let it be removed
+/// (a security label). The script removes it from the disk, so the content is the same there
+/// and the bytes may not be.
 pub fn root_disk_key(image_id: &BlobId, opts: &RootDiskOptions) -> Digest {
     let mut h = Sha256::new();
     h.update(ROOT_DISK_KEY_DOMAIN);
@@ -1309,20 +1314,21 @@ impl MergedTree {
             }
         }
 
-        let mut has_special = vec![false; n];
-        let mut has_xattr = vec![false; n];
+        // A node's own flags first: one with names in several directories is reached through
+        // one of them only, and the others must see its flags whatever the order.
+        let mut has_special: Vec<bool> = (0..n)
+            .map(|idx| self.nodes[idx].is_special() || relink[idx])
+            .collect();
+        let mut has_xattr: Vec<bool> = (0..n)
+            .map(|idx| !self.nodes[idx].xattrs.is_empty() || host_xattrs.contains_key(&idx))
+            .collect();
         for &idx in order.iter().rev() {
-            let node = &self.nodes[idx];
-            let mut sp = node.is_special() || relink[idx];
-            let mut xa = !node.xattrs.is_empty() || host_xattrs.contains_key(&idx);
-            if let NodePayload::Directory(children) = &node.payload {
+            if let NodePayload::Directory(children) = &self.nodes[idx].payload {
                 for &child_idx in children.values() {
-                    sp |= has_special[child_idx];
-                    xa |= has_xattr[child_idx];
+                    has_special[idx] |= has_special[child_idx];
+                    has_xattr[idx] |= has_xattr[child_idx];
                 }
             }
-            has_special[idx] = sp;
-            has_xattr[idx] = xa;
         }
         (has_special, has_xattr, relink)
     }
