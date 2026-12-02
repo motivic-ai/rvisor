@@ -308,6 +308,24 @@ jobs:
         if: (github.ref == 'refs/heads/main' || inputs.main_steps == true) && steps.plan.outputs.stack != 'false'
         run: cargo xtask bench join
 
+      - name: Vivid tests that boot Linux must have booted it, not skipped
+        if: steps.shards.outputs.covered != 'true' && (matrix.arch == 'x86_64' && steps.plan.outputs.vivid != 'false')
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          if ! { [ -r /dev/kvm ] && [ -w /dev/kvm ]; }; then
+            echo "No usable /dev/kvm on this runner: the Vivid tests that need it skipped."
+            exit 0
+          fi
+          # The step above hides a passing test's output, and a Vivid test that finds no KVM or
+          # no fixture passes. Run the three that boot the fixture again and read what they say.
+          cargo nextest run --workspace --no-capture \
+            -E 'package(rvisor-vivid) & test(/^(linux_|every_configured_vcpu)/)' 2>&1 | tee "$RUNNER_TEMP/vivid-boot.log"
+          if grep -q "skipping Vivid" "$RUNNER_TEMP/vivid-boot.log"; then
+            echo "::error::A Vivid boot test skipped on a runner that has /dev/kvm and the fixture."
+            exit 1
+          fi
+
       - name: Build local stack binaries once (debug profile)
         if: steps.shards.outputs.covered != 'true' && (steps.plan.outputs.stack != 'false' || steps.plan.outputs.warden != 'false')
         run: |
