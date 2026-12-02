@@ -4080,6 +4080,8 @@ class DashboardLoadTests(unittest.TestCase):
             self.assertEqual((out1 / "base.1.logs" / "keep.txt").read_text(encoding="utf-8"), "do-not-delete")
             self.assertEqual((out1 / "other.logs" / "keep.txt").read_text(encoding="utf-8"), "sibling")
             self.assertFalse((out1 / "res-1k.1.logs" / "stale.txt").exists())
+            self.assertEqual((out1 / "res-1k.1.logs.prev1" / "stale.txt").read_text(encoding="utf-8"), "old-log")
+            self.assertEqual((out1 / "res-1k.1.logs").stat().st_mode & 0o777, 0o700)
             stack_log = (out1 / "res-1k.1.logs" / "stack.log").read_text(encoding="utf-8")
             self.assertIn("stub-stack-out", stack_log)
             self.assertIn("stub-stack-err", stack_log)
@@ -4088,7 +4090,7 @@ class DashboardLoadTests(unittest.TestCase):
             self.assertEqual(len(invoked), 1)
             self.assertIn(f"--log-dir {out1 / 'res-1k.1.logs'}", invoked[0])
 
-            # Calibrate: finished calibrate keeps calibrate.logs; unfinished calibrate clears and populates it.
+            # Calibrate: finished calibrate keeps calibrate.logs; unfinished calibrate sets the earlier one aside.
             args_log.write_text("", encoding="utf-8")
             out2 = tmp_path / "run_cal_skip"
             out2.mkdir()
@@ -4115,6 +4117,8 @@ class DashboardLoadTests(unittest.TestCase):
             out3.mkdir()
             (out3 / "calibrate.logs").mkdir()
             (out3 / "calibrate.logs" / "stale.txt").write_text("old-cal", encoding="utf-8")
+            (out3 / "calibrate.logs.prev1").mkdir()
+            (out3 / "calibrate.logs.prev1" / "older.txt").write_text("older-cal", encoding="utf-8")
             p_cal_fresh = subprocess.run(
                 ["bash", grid_sh, "--calibrate", str(fake_bin), str(out3), "1", "base"],
                 capture_output=True,
@@ -4125,6 +4129,8 @@ class DashboardLoadTests(unittest.TestCase):
             )
             self.assertNotEqual(p_cal_fresh.returncode, 0)
             self.assertFalse((out3 / "calibrate.logs" / "stale.txt").exists())
+            self.assertEqual((out3 / "calibrate.logs.prev2" / "stale.txt").read_text(encoding="utf-8"), "old-cal")
+            self.assertEqual((out3 / "calibrate.logs.prev1" / "older.txt").read_text(encoding="utf-8"), "older-cal")
             self.assertIn("stub-stack-out", (out3 / "calibrate.logs" / "stack.log").read_text(encoding="utf-8"))
             self.assertEqual(list(out3.glob("state.*")), [])
             invoked3 = args_log.read_text(encoding="utf-8").splitlines()

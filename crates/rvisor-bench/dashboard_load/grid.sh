@@ -125,6 +125,16 @@ stack_cmd() {
   )
 }
 
+# A run that is repeated keeps the earlier attempt's logs as <dir>.prevN.
+fresh_log_dir() {
+  local dir=$1 n=1
+  if [ -e "$dir" ]; then
+    while [ -e "$dir.prev$n" ]; do n=$((n + 1)); done
+    mv -- "$dir" "$dir.prev$n"
+  fi
+  (umask 077 && mkdir -p -- "$dir")
+}
+
 read_cal_rate() {
   python3 -c '
 import json, sys
@@ -157,8 +167,7 @@ if [ "$do_calibrate" -eq 1 ]; then
     echo "### calibrate dry_run rate=$cal_rate/s"
   else
     if ! is_finished "$cal_file" calibrate; then
-      rm -rf -- "$cal_logs"
-      mkdir -p "$cal_logs"
+      fresh_log_dir "$cal_logs"
       state=$(mktemp -d "$out/state.XXXXXX")
       stack_cmd "$state" "$cal_logs"
       setsid "${stack_argv[@]}" >"$cal_logs/stack.log" 2>&1 </dev/null &
@@ -227,8 +236,7 @@ for rep in $(seq "$reps"); do
       echo "DRY_RUN $name.$rep: python3 $here/load.py --resources $resources --viewers $viewers --event-rate $cell_rate --history $history --duration 60 --interval 2 --detail-per-poll 2 ${burst_args[*]} --check-viewers 2 --seed-concurrency 64 --churn-concurrency 64 --seed $rep --out $file"
       continue
     fi
-    rm -rf -- "$log_dir"
-    mkdir -p "$log_dir"
+    fresh_log_dir "$log_dir"
     state=$(mktemp -d "$out/state.XXXXXX")
     stack_cmd "$state" "$log_dir"
     setsid "${stack_argv[@]}" >"$log_dir/stack.log" 2>&1 </dev/null &
