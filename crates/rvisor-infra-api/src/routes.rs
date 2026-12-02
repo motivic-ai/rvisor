@@ -391,13 +391,7 @@ pub(crate) fn dispatch_request(req: &HttpRequest, state: &ApiState) -> HttpRespo
                     if action == "exec" {
                         return crate::exec::handle(id_str, req, auth, state, wants_json);
                     }
-                    HttpResponse::error(
-                        wants_json,
-                        501,
-                        "Not Implemented",
-                        "not_implemented",
-                        &format!("POST /v1/sandboxes/<id>/{action} is reserved for M2/M3"),
-                    )
+                    handle_fork(id_str, req, auth, state, wants_json)
                 }
                 _ => HttpResponse::error(
                     wants_json,
@@ -1232,6 +1226,99 @@ fn handle_create_sandbox(
     state: &ApiState,
     wants_json: bool,
 ) -> HttpResponse {
+    create_sandbox(req, auth, state, wants_json, None)
+}
+
+/// The fields of a fork's body; each means what it means in a create.
+const FORK_FIELDS: [&str; 7] = [
+    "request_id",
+    "tier",
+    "preemption_outcome",
+    "wait_ready",
+    "wait_timeout_ms",
+    "cpu_millis",
+    "memory_mib",
+];
+
+/// `POST /v1/sandboxes/<id>/fork`: a new sandbox from a fork snapshot of a running one, in one
+/// request. It is a clone create in the parent's tenant and runtime whose manifest
+/// `create_sandbox` takes from the parent right before the append.
+fn handle_fork(
+    id_str: &str,
+    req: &HttpRequest,
+    auth: AuthIdentity,
+    state: &ApiState,
+    wants_json: bool,
+) -> HttpResponse {
+    let parent = match parse_job_id(id_str) {
+        Ok(id) => id,
+        Err(msg) => {
+            return HttpResponse::error(wants_json, 400, "Bad Request", "invalid_job_id", &msg);
+        }
+    };
+    let q = match state.backend.query_job(parent) {
+        Ok(q) => q,
+        Err(err) => return backend_unavailable_response(&err, wants_json),
+    };
+    let record = q.create_request.filter(|r| {
+        q.found
+            && match auth {
+                AuthIdentity::Tenant(tid) => r.tenant_id == tid,
+                AuthIdentity::Admin | AuthIdentity::Unauthenticated => true,
+            }
+    });
+    let Some(record) = record else {
+        return HttpResponse::error(
+            wants_json,
+            404,
+            "Not Found",
+            "not_found",
+            &format!("sandbox {parent} not found"),
+        );
+    };
+    let invalid =
+        |msg: &str| HttpResponse::error(wants_json, 400, "Bad Request", "invalid_request", msg);
+    if record.runtime == JobRuntime::Bare {
+        return invalid("a `bare` job has no snapshot to fork from");
+    }
+    let Ok(body) = std::str::from_utf8(&req.body) else {
+        return invalid("request body must be valid UTF-8");
+    };
+    let mut obj = match body.trim() {
+        "" => JsonObject::new(),
+        text => match parse_json(text) {
+            Ok(JsonValue::Object(obj)) => obj,
+            Ok(_) => return invalid("fork body must be a JSON object"),
+            Err(e) => return invalid(&format!("invalid JSON: {e}")),
+        },
+    };
+    if let Some(key) = obj.keys().find(|k| !FORK_FIELDS.contains(&k.as_str())) {
+        return invalid(&format!(
+            "unknown fork field `{key}`: a fork takes {}",
+            FORK_FIELDS.join(", ")
+        ));
+    }
+    obj.insert("tenant_id".into(), JsonValue::from(record.tenant_id));
+    obj.insert(
+        "runtime".into(),
+        JsonValue::from(job_runtime_str(record.runtime)),
+    );
+    let mut create = req.clone();
+    create.body = JsonValue::Object(obj).to_json_string().into_bytes();
+    create_sandbox(&create, auth, state, wants_json, Some(parent))
+}
+
+/// A create, and with `fork_of` a fork of that job. A fork takes its snapshot after everything
+/// that can refuse the create, the child's create record is the commit point, and the request
+/// that commits it records the manifest's owner. A retry never records an owner: it returns
+/// the child, and a snapshot the tenant deleted in between stays deleted.
+fn create_sandbox(
+    req: &HttpRequest,
+    auth: AuthIdentity,
+    state: &ApiState,
+    wants_json: bool,
+    fork_of: Option<JobId>,
+) -> HttpResponse {
     let accept_ns = stage_trace::stamp();
     let stream_shell =
         req.query_param("stream_shell") == Some("1") && console::console_upgrade_requested(req);
@@ -1369,6 +1456,7 @@ fn handle_create_sandbox(
     };
 
     let raw_request_id = parsed.request_id.unwrap_or_else(generate_request_id);
+    let mut fork_manifest = [0u8; 32];
 
     let mut job_req = JobCreateRequest {
         record_version: RECORD_VERSION,
@@ -1469,6 +1557,29 @@ fn handle_create_sandbox(
         Some(accept_ns),
         parsed.spec_digest,
         |target_shard, log_request_id, reservation, job_req, requested_spec_digest| {
+            if let Some(parent) = fork_of {
+                // A front that remembers the child names its manifest again and pauses nothing.
+                fork_manifest = match state.tenants.known_request_job(
+                    target_shard,
+                    effective_tenant_id,
+                    log_request_id,
+                    now_ms,
+                ) {
+                    Some(child) => state
+                        .backend
+                        .query_job(child)
+                        .map_err(|err| backend_unavailable_response(&err, wants_json))?
+                        .create_request
+                        .map_or([0u8; 32], |r| r.manifest_digest),
+                    None => {
+                        snapshot_job(parent, SnapshotMode::Fork, auth, state, false)
+                            .map_err(|err| snapshot_error_response(parent, err, wants_json))?
+                            .manifest
+                            .digest
+                    }
+                };
+                job_req.manifest_digest = fork_manifest;
+            }
             if let Some(specs) = specs {
                 let raw_id_allowed = !matches!(auth, AuthIdentity::Tenant(_));
                 let spec = specs
@@ -1515,6 +1626,26 @@ fn handle_create_sandbox(
         Err(err) => return err.into_response(),
     };
     let (outcome, verified_dedup_status) = (submitted.outcome, submitted.verified_dedup_status);
+
+    if let Some(parent) = fork_of {
+        if outcome.deduplicated {
+            // A retry. The child exists, and whether its manifest is still owned is not this
+            // request's to change: the tenant may have deleted the snapshot since.
+            let forked = verified_dedup_status
+                .as_ref()
+                .and_then(|q| q.create_request)
+                .is_some_and(|r| r.manifest_digest != [0u8; 32]);
+            if !forked {
+                return request_id_conflict(wants_json);
+            }
+        } else if let Err(err) = state
+            .backend
+            .record_manifest_owner(parent, fork_manifest)
+            .and_then(|recorded| recorded.map_err(BackendError::new))
+        {
+            return backend_unavailable_response(&err, wants_json);
+        }
+    }
 
     let (status_code, reason) = if outcome.deduplicated {
         (200, "OK")
@@ -2183,6 +2314,18 @@ pub(crate) fn execute_snapshot(
     auth: AuthIdentity,
     state: &ApiState,
 ) -> Result<SnapshotOk, SnapshotOpError> {
+    snapshot_job(job_id, mode, auth, state, true)
+}
+
+/// `record_owner` is false only for a fork, which records the owner itself once the child that
+/// uses the manifest is committed (see `create_sandbox`).
+fn snapshot_job(
+    job_id: JobId,
+    mode: SnapshotMode,
+    auth: AuthIdentity,
+    state: &ApiState,
+    record_owner: bool,
+) -> Result<SnapshotOk, SnapshotOpError> {
     let q = state
         .backend
         .query_job(job_id)
@@ -2291,11 +2434,13 @@ pub(crate) fn execute_snapshot(
             ),
         ));
     }
-    state
-        .backend
-        .record_manifest_owner(job_id, resp.manifest.digest)
-        .and_then(|recorded| recorded.map_err(BackendError::new))
-        .map_err(SnapshotOpError::BackendUnavailable)?;
+    if record_owner {
+        state
+            .backend
+            .record_manifest_owner(job_id, resp.manifest.digest)
+            .and_then(|recorded| recorded.map_err(BackendError::new))
+            .map_err(SnapshotOpError::BackendUnavailable)?;
+    }
     if mode == SnapshotMode::Stop {
         // Confirm the stop in the log before answering; on an unconfirmed outcome read the
         // job back in case the append or the worker's exit report already landed.

@@ -2997,14 +2997,17 @@ pub fn run_local_smoke(opts: &LocalUpOptions) -> Result<SmokeReport, String> {
                 "expected 501 for snapshot in --strict-g1, got: {snap_err}"
             ));
         }
-        let fork_err = client
-            .fork_sandbox(created.job_id, &ForkRequest::new())
-            .err()
-            .ok_or_else(|| "expected 501 for fork in --strict-g1 mode".to_owned())?;
-        if !fork_err.is_not_implemented() {
-            return Err(format!(
-                "expected 501 for fork in --strict-g1, got: {fork_err}"
-            ));
+        // The API serves fork; only the simulator still refuses it in this mode.
+        if stack.backend().is_sim() {
+            let fork_err = client
+                .fork_sandbox(created.job_id, &ForkRequest::new())
+                .err()
+                .ok_or_else(|| "expected 501 for fork in --strict-g1 mode".to_owned())?;
+            if !fork_err.is_not_implemented() {
+                return Err(format!(
+                    "expected 501 for fork in --strict-g1, got: {fork_err}"
+                ));
+            }
         }
         "strict-g1-501".to_owned()
     } else if stack.backend().is_sim() {
