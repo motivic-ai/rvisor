@@ -197,11 +197,25 @@ class _FakeOutputServer:
                     header_served = served
                     header_next = int(action.get("next_override", served + len(data)))
 
-                headers = {
+                headers: dict[str, str | None] = {
                     "X-Rvisor-Output-Offset": str(header_served),
                     "X-Rvisor-Output-Next": str(header_next),
                 }
-                self._send_bytes(200, "OK", "application/octet-stream", data, headers)
+                headers.update(action.get("headers_override", {}))
+                sent = {k: v for k, v in headers.items() if v is not None}
+                if "cut_after" in action:
+                    # No Content-Length: the body ends when the connection does, here after a part of it.
+                    self.send_response(200, "OK")
+                    self.send_header("Content-Type", "application/octet-stream")
+                    for k, v in sent.items():
+                        self.send_header(k, v)
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    self.wfile.write(data[: int(action["cut_after"])])
+                    self.wfile.flush()
+                    self.close_connection = True
+                    return
+                self._send_bytes(200, "OK", "application/octet-stream", data, sent)
 
             def _send_text(self, status: int, reason: str, text: str) -> None:
                 self._send_bytes(
@@ -252,12 +266,7 @@ class _FakeOutputServer:
             self._thread.join(timeout=5.0)
 
 
-def _run_tail_cli(
-    args: list[str],
-    *,
-    env_overrides: dict[str, str | None],
-) -> subprocess.CompletedProcess[str]:
-    script = str(_THIS_DIR / "tail.py")
+def _tail_env(env_overrides: dict[str, str | None]) -> dict[str, str]:
     env = dict(os.environ)
     for k in ("RVISOR_API_URL", "RVISOR_GATEWAY_URL", "RVISOR_PLATFORM_GATEWAY_URL", "RVISOR_API_KEY", "RVISOR_API_KEY_FILE"):
         env.pop(k, None)
@@ -266,11 +275,19 @@ def _run_tail_cli(
             env.pop(k, None)
         else:
             env[k] = v
+    return env
+
+
+def _run_tail_cli(
+    args: list[str],
+    *,
+    env_overrides: dict[str, str | None],
+) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
-        [sys.executable, script, *args],
+        [sys.executable, str(_THIS_DIR / "tail.py"), *args],
         capture_output=True,
         text=True,
-        env=env,
+        env=_tail_env(env_overrides),
         check=False,
     )
 
@@ -486,6 +503,143 @@ class OutputTailerTests(unittest.TestCase):
             ).run()
         self.assertEqual(c2["route_violations"]["next_mismatch"]["count"], 7)
         self.assertEqual(len(c2["route_violations"]["next_mismatch"]["samples"]), 5)
+
+    def _tail(self, srv: _FakeOutputServer, clock: _FakeClock, polls: int, **kw: Any) -> dict[str, Any]:
+        return tail_mod.OutputTailer(
+            "0:1",
+            url=srv.url,
+            duration=0.1 * polls,
+            interval=0.1,
+            clock=clock.monotonic,
+            wall_clock_ms=clock.wall_ms,
+            sleep_fn=clock.sleep,
+            **kw,
+        ).run()
+
+    def test_reader_continues_from_what_it_fed_whatever_next_says(self) -> None:
+        for name, first in (
+            ("next far ahead", lambda end: {"next_override": end + 500}),
+            ("next behind", lambda end: {"next_override": 0}),
+            ("body cut after part of it", lambda end: {"cut_after": end // 3}),
+        ):
+            with self.subTest(name):
+                ring = _BoundedChatterRing(ring_bytes=65_536)
+                ring.write_lines(6)
+                first_end = ring.end
+                fed_by_first = first_end // 3 if name.startswith("body") else first_end
+
+                def on_req(call_idx: int, _asked: int) -> dict[str, Any] | None:
+                    if call_idx == 0:
+                        return first(first_end)
+                    if call_idx == 1:
+                        ring.write_lines(3)
+                    return None
+
+                with _FakeOutputServer(ring, on_request=on_req) as srv:
+                    complete = self._tail(srv, _FakeClock(), 3)
+                    asked = [c["asked"] for c in srv.calls]
+                self.assertEqual(asked[:3], [0, fed_by_first, ring.end])
+                self.assertTrue(complete["checker"]["ok"], complete["checker"])
+                self.assertEqual(complete["bytes"], ring.end)
+                self.assertEqual(complete["checker"]["bytes"], ring.end)
+                self.assertEqual(complete["route_violations"]["next_mismatch"]["count"], 1)
+
+    def test_offset_headers_missing_or_not_numbers(self) -> None:
+        key = "rv-tail-key-0123456789"
+        cases = (
+            ("offset not a number", {"X-Rvisor-Output-Offset": f"oops {key}"}, "invalid_offset_header"),
+            ("offset missing", {"X-Rvisor-Output-Offset": None}, "invalid_offset_header"),
+            ("next not a number", {"X-Rvisor-Output-Next": f"-1 {key}"}, "invalid_next_header"),
+            ("next missing", {"X-Rvisor-Output-Next": None}, "invalid_next_header"),
+        )
+        for name, override, kind in cases:
+            with self.subTest(name):
+                ring = _BoundedChatterRing(ring_bytes=65_536)
+                ring.write_lines(5)
+
+                def on_req(call_idx: int, _asked: int) -> dict[str, Any] | None:
+                    return {"headers_override": override} if call_idx == 0 else None
+
+                with _FakeOutputServer(ring, api_key=key, on_request=on_req) as srv:
+                    complete = self._tail(srv, _FakeClock(), 2, api_key=key)
+                    asked = [c["asked"] for c in srv.calls]
+                # Bytes that cannot be placed are asked for again; bytes that can are not.
+                self.assertEqual(asked[:2], [0, 0] if kind == "invalid_offset_header" else [0, ring.end])
+                self.assertEqual(complete["route_violations"][kind]["count"], 1)
+                self.assertFalse(complete["ok"])
+                self.assertTrue(complete["checker"]["ok"], complete["checker"])
+                self.assertEqual(complete["bytes"], ring.end)
+                self.assertEqual(complete["checker"]["bytes"], ring.end)
+                self.assertNotIn(key, json.dumps(complete))
+
+    def test_read_latency_percentiles_are_nearest_rank(self) -> None:
+        ring = _BoundedChatterRing(ring_bytes=65_536)
+        ring.write_lines(2)
+        clock = _FakeClock()
+
+        def on_req(call_idx: int, _asked: int) -> dict[str, Any] | None:
+            clock.advance(0.010 * (10 - call_idx))
+            return None
+
+        with _FakeOutputServer(ring, on_request=on_req) as srv:
+            complete = tail_mod.OutputTailer(
+                "0:1",
+                url=srv.url,
+                duration=10.0,
+                interval=1.0,
+                clock=clock.monotonic,
+                wall_clock_ms=clock.wall_ms,
+                sleep_fn=clock.sleep,
+            ).run()
+        lat = complete["read_latency_ms"]
+        self.assertEqual(lat["count"], 10)
+        self.assertAlmostEqual(lat["p50"], 50.0, places=3)
+        self.assertAlmostEqual(lat["p99"], 100.0, places=3)
+        self.assertAlmostEqual(lat["max"], 100.0, places=3)
+
+    def test_api_url_with_credentials_is_refused_and_never_echoed(self) -> None:
+        for url in ("http://user:hunter2pass@127.0.0.1:9", "ftp://user:hunter2pass@127.0.0.1"):
+            with self.subTest(url.split(":")[0]):
+                res = _run_tail_cli(
+                    ["0:1", "--duration", "0.05", "--interval", "0.05"],
+                    env_overrides={"RVISOR_API_URL": url},
+                )
+                self.assertEqual(res.returncode, 2, res.stderr)
+                self.assertNotIn("hunter2pass", res.stderr + res.stdout)
+
+    def test_a_signal_ends_the_run_with_its_record_and_the_shell_status(self) -> None:
+        import signal
+
+        for sig, status in ((signal.SIGINT, 130), (signal.SIGTERM, 143)):
+            with self.subTest(sig.name):
+                ring = _BoundedChatterRing(ring_bytes=65_536)
+                ring.write_lines(3)
+                seen = threading.Event()
+
+                def on_req(_call_idx: int, _asked: int) -> dict[str, Any] | None:
+                    seen.set()
+                    return None
+
+                with _FakeOutputServer(ring, on_request=on_req) as srv:
+                    proc = subprocess.Popen(
+                        [sys.executable, str(_THIS_DIR / "tail.py"), "0:1", "--duration", "600", "--interval", "0.05"],
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        text=True,
+                        env=_tail_env({"RVISOR_API_URL": srv.url}),
+                    )
+                    try:
+                        self.assertTrue(seen.wait(30), "the reader never asked")
+                        proc.send_signal(sig)
+                        out, err = proc.communicate(timeout=30)
+                    finally:
+                        if proc.poll() is None:
+                            proc.kill()
+                            proc.communicate()
+                self.assertEqual(proc.returncode, status, err)
+                last = json.loads(out.strip().splitlines()[-1])
+                self.assertEqual(last["type"], "complete")
+                self.assertTrue(last["interrupted"])
 
     def test_served_before_asked_is_route_violation_and_feeds_bytes(self) -> None:
         ring = _BoundedChatterRing(ring_bytes=65_536)

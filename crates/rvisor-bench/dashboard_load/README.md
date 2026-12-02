@@ -122,7 +122,7 @@ Polls are scheduled open-loop at `t_start + k * interval`. When a response runs 
 
 With `--from-offset N`, the tailer attaches mid-stream at byte `N` and constructs `ChatterChecker(start_offset=None)` instead of `start_offset=0`. That tells the checker not to assume the stream began at offset 0 (so the first served offset is accepted whether it equals `N` or advances past `N` via a gap, and any leading partial line at `offset > 0` is discarded to the first newline instead of flagging a false `unreported_jump` or `parse_error`; if `N` is ahead of the worker's current end and the worker clamps back, the tailer still records `served_before_asked` while the checker syncs to the clamped offset).
 
-Exit status is `0` when the checker is `ok` and there were no route violations, `1` otherwise, and `2` for usage or configuration errors.
+Exit status is `0` when the checker is `ok` and there were no route violations, `1` otherwise, and `2` for usage or configuration errors (an API URL that carries a user name or password is one; it is refused and never printed). A run ended by `SIGINT` or `SIGTERM` still writes its `complete` record, with `interrupted: true`, and exits `130` or `143`.
 
 ### Recorded JSONL Fields
 
@@ -149,11 +149,12 @@ At the end of the run, `tail.py` emits one `type: "complete"` record:
 
 - `type`: `"complete"`
 - `ok`: `true` iff `checker.ok` is `true` and `route_violations_total == 0`
+- `interrupted`: `true` when a signal ended the run before `--duration`
 - `polls_sent`: total HTTP reads attempted
 - `polls_skipped`: polls skipped due to `--stall-after` / `--stall-for`
 - `polls_late`: polls recorded with `late: true`
 - `failed_by_kind`: map of `error_kind` to count for non-200 and transport-failed polls
-- `bytes`: total output bytes received across HTTP 200 responses
+- `bytes`: total output bytes given to the checker (a body whose offset header could not be read is not counted; it is asked for again)
 - `gaps_told`: `{"count": N, "bytes": B}` for reads where `offset_served > offset_asked`
 - `route_violations_total`: total route violations seen
 - `route_violations`: map of violation kind to `{"count": N, "samples": [...]}` (up to 5 samples per kind)
@@ -166,11 +167,14 @@ At the end of the run, `tail.py` emits one `type: "complete"` record:
 - **Route violation:** A protocol invariant broken by an HTTP 200 answer, recorded by kind in `route_violations`:
   - `served_before_asked`: `offset_served < offset_asked` (bytes are still fed to the checker at `offset_served` so the checker reports any overlap or backwards step).
   - `next_mismatch`: `offset_next != offset_served + bytes` (bytes are still fed at `offset_served`).
-  - `invalid_offset_header` / `invalid_next_header`: missing or non-u64 `X-Rvisor-Output-Offset` / `X-Rvisor-Output-Next` header on HTTP 200.
+  - `invalid_offset_header` / `invalid_next_header`: missing or non-u64 `X-Rvisor-Output-Offset` / `X-Rvisor-Output-Next` header on HTTP 200. The value recorded with the violation passes the same filter as error text.
+
+  Whatever `X-Rvisor-Output-Next` says, the next read asks from the end of what was given to the checker (`offset_served + bytes`), so a wrong header, or a body that ended early on a connection without a length, can neither skip bytes nor feed any twice. A body that arrives without a usable offset header cannot be placed: it is dropped and the same offset is asked again.
 
 ### What `tail.py` Cannot Tell Today
 
 - **No gap reason:** `GET /v1/sandboxes/<id>/output` returns only `X-Rvisor-Output-Offset` and `X-Rvisor-Output-Next`; it does not state why a gap occurred (ring eviction vs. another cause).
 - **No end-of-stream signal:** `Console::read` (`crates/rvisor-worker/src/console.rs`) returns only `(offset, bytes)`, `ConsoleReadResponse` carries no EOF, exit, or total-length field, and `handle_output` (`crates/rvisor-infra-api/src/console.rs`) emits no completion header. An empty `200 OK` at the current offset after exit is indistinguishable from a live sandbox that is temporarily quiet. `tail.py` therefore ends on `--duration` only (or `SIGINT`/`SIGTERM`) and calls `checker.finish(complete=False)`.
-- **No "not yet" answer:** Asking past the worker's current end (`offset > inner.end`) is clamped back to `inner.end` by `Console::read`, returning `200 OK` with an empty body and `X-Rvisor-Output-Offset < offset_asked` (recorded as `served_before_asked`).
+- **No "not yet" answer:** Asking past the worker's current end (`offset > inner.end`) is clamped back to `inner.end` by `Console::read`, returning `200 OK` with an empty body and `X-Rvisor-Output-Offset < offset_asked` (recorded as `served_before_asked`). A reader gets there with `--from-offset` beyond the end, or when the attempt it follows was replaced by a new one whose console starts again at 0.
+- **A new attempt is not announced:** once the new attempt has written past the offset the reader is at, the route serves the new attempt's bytes at that offset (no gap), or from a later offset (a gap), and nothing says they belong to another attempt. Only the checker can notice, from the lines themselves.
 - **No measurements yet:** Nothing has been measured against a live stack with `tail.py` yet.

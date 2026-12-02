@@ -17,7 +17,7 @@ import ssl
 import sys
 import threading
 import time
-from typing import Any, Callable, Mapping, Sequence
+from typing import Any, Callable, Mapping
 import urllib.parse
 
 try:
@@ -27,6 +27,7 @@ except ModuleNotFoundError:
     if _THIS_DIR not in sys.path:
         sys.path.insert(0, _THIS_DIR)
     from chatter_check import ChatterChecker
+from report import nearest_rank
 
 MAX_SAMPLES_PER_KIND = 5
 _U64_MAX = 0xFFFF_FFFF_FFFF_FFFF
@@ -71,8 +72,10 @@ def resolve_api_url(url: str | None = None, env: Mapping[str, str] | None = None
     if any(ch in raw for ch in ("\r", "\n", "\x00")):
         raise ValueError("API URL contains illegal control characters")
     parsed = urllib.parse.urlsplit(raw)
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError("API URL must not carry credentials")
     if parsed.scheme.lower() not in ("http", "https") or not parsed.hostname:
-        raise ValueError(f"unsupported HTTP API URL: {raw!r}")
+        raise ValueError("unsupported HTTP API URL: expected http://host[:port] or https://host[:port]")
     return raw
 
 
@@ -203,14 +206,6 @@ def format_transport_error(
     msg = _filter_message(str(exc), secret=secret)
     text = f"{type(exc).__name__}: {msg}" if msg else type(exc).__name__
     return kind, text
-
-
-def nearest_rank(sorted_values: Sequence[float], pct: int) -> float | None:
-    n = len(sorted_values)
-    if n == 0:
-        return None
-    rank = (pct * n + 99) // 100
-    return sorted_values[min(max(rank, 1), n) - 1]
 
 
 def _parse_u64_header(raw: str | None) -> int | None:
@@ -480,7 +475,7 @@ class OutputTailer:
         late: bool,
         lateness_s: float,
         res: OutputReadResult,
-    ) -> tuple[dict[str, Any], bool]:
+    ) -> dict[str, Any]:
         actual_latency_s = max(0.0, res.done_s - res.actual_send_s)
         intended_latency_s = max(0.0, res.done_s - intended_s)
         self.polls_sent += 1
@@ -500,23 +495,29 @@ class OutputTailer:
             served = _parse_u64_header(raw_served)
             next_hdr = _parse_u64_header(raw_next)
             nbytes = len(res.body)
-            self.total_bytes += nbytes
+            shown = {
+                "offset": None if raw_served is None else _filter_message(raw_served, self._conn._secret, 64),
+                "next": None if raw_next is None else _filter_message(raw_next, self._conn._secret, 64),
+            }
 
             if served is None:
+                # Without the offset the bytes cannot be placed: they are dropped and asked for again.
+                nbytes = 0
                 self._record_route_violation(
                     "invalid_offset_header",
                     poll=poll_idx,
                     asked=asked,
-                    value=raw_served,
+                    value=shown["offset"],
                 )
                 if next_hdr is None:
                     self._record_route_violation(
                         "invalid_next_header",
                         poll=poll_idx,
                         asked=asked,
-                        value=raw_next,
+                        value=shown["next"],
                     )
             else:
+                self.total_bytes += nbytes
                 if served > asked:
                     self.gaps_told_count += 1
                     self.gaps_told_bytes += served - asked
@@ -542,21 +543,20 @@ class OutputTailer:
                         served=served,
                         bytes=nbytes,
                         expected_next=expected_next,
-                        value=raw_next,
+                        value=shown["next"],
                     )
-                    self.next_offset = expected_next
-                else:
-                    if next_hdr != expected_next:
-                        self._record_route_violation(
-                            "next_mismatch",
-                            poll=poll_idx,
-                            asked=asked,
-                            served=served,
-                            bytes=nbytes,
-                            expected_next=expected_next,
-                            next=next_hdr,
-                        )
-                    self.next_offset = next_hdr
+                elif next_hdr != expected_next:
+                    self._record_route_violation(
+                        "next_mismatch",
+                        poll=poll_idx,
+                        asked=asked,
+                        served=served,
+                        bytes=nbytes,
+                        expected_next=expected_next,
+                        next=next_hdr,
+                    )
+                # The reader continues from what it has fed, whatever the header says.
+                self.next_offset = expected_next
 
         record: dict[str, Any] = {
             "type": "read",
@@ -576,9 +576,7 @@ class OutputTailer:
             "error_kind": res.error_kind,
             "error": res.error_text,
         }
-        # The /output route currently carries no exit/EOF or total-length header.
-        stream_complete = False
-        return record, stream_complete
+        return record
 
     def complete_record(self) -> dict[str, Any]:
         sorted_ms = sorted(self._actual_latencies_ms)
@@ -594,6 +592,7 @@ class OutputTailer:
         return {
             "type": "complete",
             "ok": bool(checker_summary["ok"] and route_violations_total == 0),
+            "interrupted": self._stop_event.is_set(),
             "polls_sent": self.polls_sent,
             "polls_skipped": self.polls_skipped,
             "polls_late": self.polls_late,
@@ -620,7 +619,6 @@ class OutputTailer:
         t_start = self._clock()
         t_end = t_start + self.duration
         poll_idx = 0
-        stream_complete = False
         try:
             while not self._stop_event.is_set():
                 rel_intended = poll_idx * self.interval
@@ -650,7 +648,7 @@ class OutputTailer:
                 )
                 lateness_s = max(0.0, res.actual_send_s - intended_s)
                 late = (pre_wait_s > intended_s + _EPS) or (lateness_s >= self.interval - _EPS)
-                rec, stream_complete = self._handle_response(
+                rec = self._handle_response(
                     poll_idx,
                     intended_s,
                     asked,
@@ -660,12 +658,11 @@ class OutputTailer:
                 )
                 self._emit(rec)
                 poll_idx += 1
-                if stream_complete:
-                    break
         finally:
             self.close()
 
-        self.checker.finish(complete=stream_complete)
+        # The route gives no end marker or total length today, so the tail cannot be checked.
+        self.checker.finish(complete=False)
         complete = self.complete_record()
         self._emit(complete)
         return complete
@@ -761,9 +758,11 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--stall-after and --stall-for must be used together")
 
     stop_event = threading.Event()
+    stopped_by: list[int] = []
     prev_signals: dict[int, Any] = {}
     if threading.current_thread() is threading.main_thread():
-        def _handle_stop(_signum: int, _frame: Any) -> None:
+        def _handle_stop(signum: int, _frame: Any) -> None:
+            stopped_by.append(signum)
             stop_event.set()
 
         for sig in (signal.SIGINT, signal.SIGTERM):
@@ -805,6 +804,8 @@ def main(argv: list[str] | None = None) -> int:
         for sig, prev in prev_signals.items():
             signal.signal(sig, prev)
 
+    if stopped_by:
+        return 128 + stopped_by[0]
     return 0 if complete["ok"] else 1
 
 
