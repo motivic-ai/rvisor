@@ -324,8 +324,15 @@ mod linux {
             },
             |s| {
                 format!(
-                    "min_size_bytes={min_size} size_bytes={} allocated_bytes={} inodes={} staged_bytes={} xattrs={}",
-                    s.size_bytes, s.allocated_bytes, s.inode_count, s.staged_bytes, s.xattr_count
+                    "stage_seconds={:.3} mke2fs_seconds={:.3} debugfs_seconds={:.3} min_size_bytes={min_size} size_bytes={} allocated_bytes={} inodes={} staged_bytes={} xattrs={}",
+                    s.stage_duration.as_secs_f64(),
+                    s.mke2fs_duration.as_secs_f64(),
+                    s.debugfs_duration.as_secs_f64(),
+                    s.size_bytes,
+                    s.allocated_bytes,
+                    s.inode_count,
+                    s.staged_bytes,
+                    s.xattr_count
                 )
             },
         )?;
