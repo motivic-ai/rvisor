@@ -82,6 +82,8 @@ mod bench {
     ];
     const PHASES: [&str; 4] = ["exec", "meta", "files", "read"];
     const CORPUS_DIRS: u64 = 160;
+    /// `seq 1 40000` is 228,894 bytes: 55 files of 4,096 bytes and one of 3,614.
+    const CORPUS_FILES_A_DIR: u64 = 56;
     /// The small files read are those of every eighth directory.
     const FILES_EVERY: u64 = 8;
     const MAPPED_ROOT: &str = "root=/dev/pmem0 rootflags=dax rw rootwait init=/sbin/vivid-init";
@@ -486,21 +488,22 @@ exec /sbin/vivid-init
             &format!(
                 "mkdir /corpus; d=0; \
                  while [ $d -lt {CORPUS_DIRS} ]; do mkdir /corpus/d$d || break; \
-                 (set -o pipefail; /bin/busybox seq 1 40000 | \
+                 (set -o pipefail && /bin/busybox seq 1 40000 | \
                  /bin/busybox split -b 4096 -a 3 - /corpus/d$d/f) || break; d=$((d+1)); done; \
                  dd if=/dev/zero of=/corpus/big bs=65536 count=32 2>/dev/null && \
                  mkdir -p /lower /upper /newroot /mnt; rc=$?; \
                  n=$(ls /corpus/d$((d-1)) | wc -l); \
-                 t=$(set -- /corpus/d*/f*; echo $#); \
+                 t=0; odd=0; for x in /corpus/d*; do set -- $x/f*; t=$((t+$#)); \
+                 [ $# -eq {CORPUS_FILES_A_DIR} ] || odd=$((odd+1)); done; \
                  k=$(df -k / | tail -1 | while read fs blocks used rest; do echo $used; done); \
-                 echo \"COR\"\"PUS dirs=$d files_a_dir=$n files=$t image_used_kib=$k rc=$rc\""
+                 echo \"COR\"\"PUS dirs=$d files_a_dir=$n files=$t odd_dirs=$odd image_used_kib=$k rc=$rc\""
             ),
         );
         let line = wait_line(m, "CORPUS dirs=");
         assert!(
             field(&line, "dirs") == CORPUS_DIRS as f64
-                && field(&line, "files_a_dir") > 0.0
-                && field(&line, "files") == CORPUS_DIRS as f64 * field(&line, "files_a_dir")
+                && field(&line, "files") == (CORPUS_DIRS * CORPUS_FILES_A_DIR) as f64
+                && field(&line, "odd_dirs") == 0.0
                 && field(&line, "rc") == 0.0,
             "{line}"
         );
