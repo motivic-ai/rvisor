@@ -20,3 +20,51 @@ target/release/examples/serve-contexts --store <dir> --listen <addr>
 Once bound it prints `listening=<ip:port>` on stdout and serves against `<dir>` until killed.
 It is not a production control-plane service and is expected to be replaced by whatever transport
 and endpoint design issue #1366 settles on.
+
+## Root disks (`vivid_disk`, `ext4_writer`)
+
+`build_root_disk` has two writers behind `RootDiskOptions.writer`: the e2fsprogs tools over a
+staged tree (the default), and `ext4_writer`, which lays the file system out itself. They give the
+same tree and other bytes, and `root_disk_key` carries the choice. A change to what the native
+writer lays out changes the bytes under one key: change the `native-ext4-v1` tag with it.
+
+What holds the native writer:
+
+- `e2fsck -fn` on every disk a test builds. It is necessary and not enough: it reads an attribute
+  block entry by entry where the kernel searches it in sorted order, and it checks a hash tree's
+  ranges without looking a name up through it. The order of a block's attributes is held by a
+  unit test, and the directory hash by one against `debugfs`.
+- `debugfs -R "dx_hash -h 4 -s <uuid> <name>"` is the unsigned half-MD4. This `debugfs` (1.47.0)
+  does not know the name `half_md4_unsigned` and prints another hash for it without an error.
+- `debugfs ea_get` returns a POSIX ACL with id 0 where an entry has none; `getxattr` gives
+  0xffffffff there.
+- A relative path that climbs above the current directory by more components than the place it
+  is resolved from has leads to the same file from both, so a test of relative paths needs a
+  directory deeper than the current one.
+- `benches/root_disk_control.rs` runs both writers in one invocation; its record is in
+  `BENCHMARKS.md`.
+
+## A shared lower and a private upper (`build_root_lower`, `build_root_upper`, `erofs_writer`)
+
+The other shape of a Vivid root: one read-only EROFS image per image, the same file for every job,
+and per job an empty ext4 with `/upper` and `/work` for overlayfs. `erofs_writer` writes
+uncompressed EROFS with 4 KiB blocks and 64-byte inodes: all metadata first, then each regular
+file as one run of blocks (`FLAT_PLAIN`, which Linux 6.1 also maps under `dax=always`).
+
+What the format asks that a listing does not show:
+
+- The last name of a directory block ends at a zero byte or with the 4 KiB block. The kernel's
+  lookup (`find_target_dirent`) lets it run to the block's end, also in the short last block kept
+  after the inode, where the next inode follows. So a directory that does not end with a block
+  counts one zero byte into its size. `readdir` stops at the size and works without it.
+- `.` and `..` are entries among the others and sorted with them by byte: `!` and `-` come first.
+- Data kept after an inode ends in the block the inode's attributes end in, and an inode does not
+  cross a block.
+- The superblock has block 0 to itself, because its checksum covers the rest of that block.
+
+What checks it: the reader in `tests/root_lower.rs`, written from `fs/erofs` of Linux 6.1, finds
+names by the kernel's two binary searches and runs on every Linux host. `fsck.erofs` and
+`dump.erofs` run where erofs-utils is installed and the tests print `SKIPPED` where it is not,
+which includes CI's image today. A guest sees a lower's attributes only when its kernel has
+`CONFIG_EROFS_FS_XATTR`, with `_POSIX_ACL` and `_SECURITY` for those two kinds
+(`fixtures/vivid/*.config`); without it the lower mounts and shows none.

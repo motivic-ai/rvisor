@@ -6,11 +6,16 @@
 //! `cargo bench -p rvisor-image --bench root_disk_control -- <files-N|payload> --work <dir> [--seed <n>] [--jobs <n>] [--keep]`
 //!
 //! Phases, one line each: the corpus as a tar, ingest into a local store, the image as an ext4
-//! disk (`mke2fs` and `debugfs`), `e2fsck` and three files read back, the disk as an extent tree
-//! in the store, the base file on a worker with an empty cache, a private copy per job, and a
-//! capture after a few pages are written, each with its wall and CPU time and this process's
-//! peak memory (the tools are separate processes). Everything is under a new directory in `--work`,
-//! removed at the end unless `--keep` is given. Nothing here boots a guest.
+//! disk by this crate's own writer and then by `mke2fs` and `debugfs`, each with `e2fsck` and
+//! three files read back, the tool-built disk as an extent tree in the store, the base file on a
+//! worker with an empty cache, a private copy per job, and a capture after a few pages are
+//! written. Then the other shape of root: the image as one read-only EROFS lower (`fsck.erofs`
+//! over it where erofs-utils is installed), the lower as an extent tree in the store, its file
+//! on a worker with an empty cache, and an empty ext4 upper per job in place of a copy. Each
+//! line has the wall and CPU time, this process's peak memory and the bytes it had read from and
+//! written to a block device (the tools are separate processes, counted in the CPU time only).
+//! Everything is under a new directory in `--work`, removed at the end unless `--keep` is given.
+//! Nothing here boots a guest.
 
 #[cfg(not(target_os = "linux"))]
 fn main() {
@@ -40,7 +45,8 @@ mod linux {
     use rvisor_blob::{BlobId, ExtentTree, LocalDirStore};
     use rvisor_image::{
         CorpusDigest, CorpusSpec, DEFAULT_CORPUS_SEED, ImageConfig, ImageReader, IngestOptions,
-        RootDiskOptions, build_root_disk, ingest_rootfs_tar, min_root_disk_size, root_disk_tools,
+        RootDiskOptions, RootDiskWriter, build_root_disk, build_root_lower, build_root_upper,
+        ingest_rootfs_tar, min_root_disk_size, root_disk_tools,
     };
     use rvisor_worker_pager::{
         BaseDiskCache, BlobRangeSource, DiskTreeWriteOptions, JobDisk, PagerError, ResolvedRange,
@@ -134,6 +140,18 @@ mod linux {
             .unwrap_or(0)
     }
 
+    /// Bytes this process has had read from and written to a block device, without the tools':
+    /// what a phase read back from the disk instead of the page cache.
+    fn device_bytes() -> (u64, u64) {
+        let io = fs::read_to_string("/proc/self/io").unwrap_or_default();
+        let field = |name: &str| {
+            io.lines()
+                .find_map(|l| l.strip_prefix(name)?.trim().parse().ok())
+                .unwrap_or(0)
+        };
+        (field("read_bytes:"), field("write_bytes:"))
+    }
+
     /// Times one phase and prints its line; `detail` comes from the phase's result.
     fn phase<T>(
         name: &str,
@@ -142,13 +160,16 @@ mod linux {
     ) -> Result<T, String> {
         // Writing 5 resets the peak, so each phase reports its own.
         let _ = fs::write("/proc/self/clear_refs", "5");
-        let (started, cpu) = (Instant::now(), cpu_seconds());
+        let (started, cpu, device) = (Instant::now(), cpu_seconds(), device_bytes());
         let value = f().map_err(|e| format!("{name}: {e}"))?;
+        let now = device_bytes();
         println!(
-            "phase={name} seconds={:.3} cpu_seconds={:.2} peak_rss_kib={} {}",
+            "phase={name} seconds={:.3} cpu_seconds={:.2} peak_rss_kib={} device_read_bytes={} device_write_bytes={} {}",
             started.elapsed().as_secs_f64(),
             cpu_seconds() - cpu,
             peak_rss_kib(),
+            now.0 - device.0,
+            now.1 - device.1,
             detail(&value)
         );
         Ok(value)
@@ -314,15 +335,61 @@ mod linux {
         };
         let size_bytes = (min_size + min_size / 4).div_ceil(64 * MIB) * 64 * MIB;
         let disk_path = dir.path.join("root.ext4");
+        let build = |writer, out: &Path| {
+            let mut opts = RootDiskOptions::new(size_bytes, dir.path.clone());
+            opts.tool_timeout = Duration::from_secs(6 * 3600);
+            opts.max_inodes = inode_budget;
+            opts.max_staged_bytes = manifest.tar_bytes;
+            opts.writer = writer;
+            build_root_disk(&store, &image_id, &opts, out).map_err(|e| text(&e))
+        };
+        let check = |disk: &Path| {
+            let fsck = tools.mke2fs.with_file_name("e2fsck");
+            let fsck_status = Command::new(&fsck)
+                .args(["-f", "-n"])
+                .arg(disk)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .map_err(|e| format!("{}: {e}", fsck.display()))?;
+            if !fsck_status.success() {
+                return Err(format!("e2fsck -fn: {fsck_status}"));
+            }
+            let described: [&CorpusDigest; 3] = [&manifest.first, &manifest.middle, &manifest.last];
+            for digest in described {
+                let got = disk_file_sha256(&tools.debugfs, disk, &digest.file.path)?;
+                if got != digest.sha256 {
+                    return Err(format!("/{} differs from the manifest", digest.file.path));
+                }
+            }
+            Ok(())
+        };
+        fn checked(_: &()) -> String {
+            "e2fsck=clean first_middle_last=match".to_owned()
+        }
+
+        // The same image by this crate's own writer, checked the same way and then dropped: the
+        // rest of the row runs on the tool-built disk.
+        let native_path = dir.path.join("root-native.ext4");
+        phase(
+            "image_to_ext4_native",
+            || build(RootDiskWriter::Native, &native_path),
+            |s| {
+                format!(
+                    "size_bytes={} allocated_bytes={} inodes={} xattrs={}",
+                    s.size_bytes, s.allocated_bytes, s.inode_count, s.xattr_count
+                )
+            },
+        )?;
+        phase("check_native_disk", || check(&native_path), checked)?;
+        if !keep {
+            fs::remove_file(&native_path).map_err(|e| text(&e))?;
+        }
+
         phase(
             "image_to_ext4",
-            || {
-                let mut opts = RootDiskOptions::new(size_bytes, dir.path.clone());
-                opts.tool_timeout = Duration::from_secs(6 * 3600);
-                opts.max_inodes = inode_budget;
-                opts.max_staged_bytes = manifest.tar_bytes;
-                build_root_disk(&store, &image_id, &opts, &disk_path).map_err(|e| text(&e))
-            },
+            || build(RootDiskWriter::Tools, &disk_path),
             |s| {
                 format!(
                     "stage_seconds={:.3} mke2fs_seconds={:.3} debugfs_seconds={:.3} min_size_bytes={min_size} size_bytes={} allocated_bytes={} inodes={} staged_bytes={} xattrs={}",
@@ -338,33 +405,7 @@ mod linux {
             },
         )?;
 
-        phase(
-            "check_disk",
-            || {
-                let fsck = tools.mke2fs.with_file_name("e2fsck");
-                let fsck_status = Command::new(&fsck)
-                    .args(["-f", "-n"])
-                    .arg(&disk_path)
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status()
-                    .map_err(|e| format!("{}: {e}", fsck.display()))?;
-                if !fsck_status.success() {
-                    return Err(format!("e2fsck -fn: {fsck_status}"));
-                }
-                let described: [&CorpusDigest; 3] =
-                    [&manifest.first, &manifest.middle, &manifest.last];
-                for digest in described {
-                    let got = disk_file_sha256(&tools.debugfs, &disk_path, &digest.file.path)?;
-                    if got != digest.sha256 {
-                        return Err(format!("/{} differs from the manifest", digest.file.path));
-                    }
-                }
-                Ok(())
-            },
-            |()| "e2fsck=clean first_middle_last=match".to_owned(),
-        )?;
+        phase("check_disk", || check(&disk_path), checked)?;
 
         let disk_file = File::open(&disk_path).map_err(|e| text(&e))?;
         let (tree, store_after_publish) = phase(
@@ -469,6 +510,90 @@ mod linux {
                         s.index_bytes_written,
                         s.subtrees_reused,
                         store.0 - store_after_publish
+                    )
+                },
+            )?;
+        }
+        // The lower's phases use none of the copies, and a large corpus would not fit beside them.
+        for (disk, path) in job_disks {
+            drop(disk);
+            if !keep {
+                let _ = fs::remove_file(&path);
+            }
+        }
+        if !keep {
+            let _ = fs::remove_file(&disk_path);
+        }
+
+        // The other shape: one read-only EROFS lower for every job of the image, and an empty
+        // ext4 upper per job in place of a copy.
+        let lower_path = dir.path.join("root-lower.erofs");
+        phase(
+            "image_to_erofs",
+            || build_root_lower(&store, &image_id, &[], &lower_path).map_err(|e| text(&e)),
+            |s| {
+                format!(
+                    "size_bytes={} allocated_bytes={} meta_bytes={} inodes={} xattrs={}",
+                    s.size_bytes, s.allocated_bytes, s.meta_bytes, s.inode_count, s.xattr_count
+                )
+            },
+        )?;
+        phase(
+            "check_lower",
+            || {
+                let fsck = Command::new("fsck.erofs")
+                    .arg(&lower_path)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+                match fsck {
+                    Ok(status) if status.success() => Ok("clean"),
+                    Ok(status) => Err(format!("fsck.erofs: {status}")),
+                    Err(err) if err.kind() == ErrorKind::NotFound => Ok("not_installed"),
+                    Err(err) => Err(format!("fsck.erofs: {err}")),
+                }
+            },
+            |fsck| format!("fsck_erofs={fsck}"),
+        )?;
+        let store_before_lower = tree_bytes(&store_dir).map_err(|e| text(&e))?.0;
+        let lower_file = File::open(&lower_path).map_err(|e| text(&e))?;
+        let lower_tree = phase(
+            "lower_to_tree",
+            || {
+                let (tree, stats) =
+                    write_disk_tree(&store, &lower_file, DiskTreeWriteOptions::default())
+                        .map_err(|e| text(&e))?;
+                Ok((tree, stats, tree_bytes(&store_dir).map_err(|e| text(&e))?))
+            },
+            |(_, s, store)| {
+                format!(
+                    "data_bytes_read={} hole_bytes_skipped={} zero_bytes_skipped={} data_bytes_written={} index_bytes_written={} data_blobs={} index_nodes={} store_bytes_added={}",
+                    s.data_bytes_read, s.hole_bytes_skipped, s.zero_data_bytes_skipped,
+                    s.extent.data_bytes_written, s.extent.index_bytes_written,
+                    s.extent.data_blobs_written, s.extent.index_nodes_written,
+                    store.0 - store_before_lower
+                )
+            },
+        )
+        .map(|(tree, _, _)| tree)?;
+        let lower_base = cache
+            .path_for(lower_tree.root_blob())
+            .map_err(|e| text(&e))?;
+        phase(
+            "lower_on_empty_cache",
+            || ensure(&lower_tree),
+            |_| format!("allocated_bytes={}", allocated(&lower_base).unwrap_or(0)),
+        )?;
+        for job in 0..jobs {
+            let path = dir.path.join("jobs").join(format!("upper-{job}.ext4"));
+            phase(
+                "job_upper",
+                || build_root_upper(size_bytes, &path).map_err(|e| text(&e)),
+                |()| {
+                    format!(
+                        "job={job} size_bytes={size_bytes} allocated_bytes={}",
+                        allocated(&path).unwrap_or(0)
                     )
                 },
             )?;
