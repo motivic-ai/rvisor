@@ -17,7 +17,7 @@
 # Optional `EL2_DENY` is a fixed string; the run fails if a line of the guest's output contains it
 # (`EL2_DENY='skipping '` makes a test that skipped a failure).
 # Optional `EL2_REQUIRE` holds space-separated test names on one line; the run fails unless each
-# is a test of one of the binaries and is not ignored there (the binaries run every such test).
+# is a test of one of the binaries that the binary does not ignore (a binary runs every such test).
 #
 # Exits 0 only if the guest had /dev/kvm and every test binary passed, and non-zero otherwise.
 set -euo pipefail
@@ -88,7 +88,11 @@ fi
 [ -x "$busybox" ] || cargo xtask fixtures --arch arm64
 
 root=$work/root
-mkdir -p "$root"/{bin,dev,proc,sys,tmp,tests}
+mkdir -p "$root"/{bin,dev,proc,sys,tmp,tests,el2}
+for name in ${required[@]+"${required[@]}"}; do
+    echo "$name"
+done > "$root/el2/required"
+: > "$root/el2/runs"
 cp "$busybox" "$root/bin/busybox"
 ln -s busybox "$root/bin/sleep"
 if [ -n "${EL2_FILES:-}" ]; then
@@ -122,10 +126,18 @@ EOF
 rc=0
 [ -c /dev/kvm ] || { echo "no /dev/kvm in the guest"; rc=1; }
 for t in /tests/*; do
-    "$t" --list --format terse | while read -r line; do echo "el2-test $line"; done
-    "$t" --list --ignored --format terse | while read -r line; do echo "el2-ignored $line"; done
+    "$t" --list --format terse > /el2/all || rc=1
+    "$t" --list --ignored --format terse > /el2/ignored || rc=1
+    while read -r name; do
+        /bin/busybox grep -q -x -F -- "$name: test" /el2/all &&
+            ! /bin/busybox grep -q -x -F -- "$name: test" /el2/ignored && echo "$name" >> /el2/runs
+    done < /el2/required
     "$t" --test-threads=1 --nocapture || rc=1
 done
+while read -r name; do
+    /bin/busybox grep -q -x -F -- "$name" /el2/runs ||
+        { echo "arm64_el2: required test did not run: $name"; rc=1; }
+done < /el2/required
 echo "el2-exit=$rc"
 /bin/busybox poweroff -f
 EOF
@@ -151,14 +163,6 @@ if [ -n "${EL2_DENY:-}" ] && grep -n -F -- "$EL2_DENY" "$work/console.txt" >&2; 
     echo "arm64_el2: the guest's output contains '$EL2_DENY'" >&2
     rc=1
 fi
-for name in ${required[@]+"${required[@]}"}; do
-    if ! grep -q -x -F -- "el2-test $name: test" "$work/console.txt"; then
-        echo "arm64_el2: required test did not run: $name" >&2
-        rc=1
-    elif grep -q -x -F -- "el2-ignored $name: test" "$work/console.txt"; then
-        echo "arm64_el2: required test was ignored: $name" >&2
-        rc=1
-    fi
-done
-grep -q -x 'el2-exit=0' "$work/console.txt" || rc=1
+# The guest's own verdict is the last such line; a test's output cannot follow it.
+[ "$(grep -x 'el2-exit=[0-9]*' "$work/console.txt" | tail -n 1)" = el2-exit=0 ] || rc=1
 exit "$rc"
