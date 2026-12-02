@@ -307,32 +307,26 @@ impl SignalFdStore {
         }
     }
 
-    /// Atomically replace the signal mask of an existing `signalfd`, waking
-    /// waiters if any already-pending signal now matches the updated mask.
+    /// Replace the signal mask of an existing `signalfd` and wake its waiters: each one
+    /// checks its own pending signals against the new mask, as after Linux `signalfd4`.
     pub fn update_mask(
         &self,
         id: u64,
         mask: SigSet,
-        caller: Option<(Handle<Task>, Handle<ThreadGroup>)>,
         thread: &RegisteredThread,
     ) -> Result<(), Errno> {
         let sfd = self.get(id).ok_or(Errno::EBADF)?;
-        let clean = mask.without_uncatchable();
-        sfd.mask.store(clean.0, Ordering::Release);
-
-        let (task, tg) = caller.unwrap_or((sfd.creator_task, sfd.thread_group));
-        let pending = self.tasks.pending_signals_for_handles(task, tg);
-        if (pending.0 & clean.0) != 0 {
-            let mut deferred = DeferredList::new();
-            let _ = self.tasks.wait_table().notify(
-                sfd.wq,
-                (PollEvents::IN | PollEvents::RDNORM).bits(),
-                thread,
-                &mut deferred,
-            );
-            if !deferred.is_empty() && held_lock_count() == 0 {
-                self.epoll.drain_deferred(thread, &mut deferred);
-            }
+        sfd.mask
+            .store(mask.without_uncatchable().0, Ordering::Release);
+        let mut deferred = DeferredList::new();
+        let _ = self.tasks.wait_table().notify(
+            sfd.wq,
+            (PollEvents::IN | PollEvents::RDNORM).bits(),
+            thread,
+            &mut deferred,
+        );
+        if !deferred.is_empty() && held_lock_count() == 0 {
+            self.epoll.drain_deferred(thread, &mut deferred);
         }
         Ok(())
     }

@@ -4047,6 +4047,69 @@ fn vfs_drop_breaks_task_tables_signalfd_cycle() {
     );
 }
 
+/// A thread asleep in `read` on a signalfd has a signal of its own pending that the
+/// descriptor's mask does not include. Another thread, with nothing pending, widens the mask
+/// to include it: the reader returns with the signal.
+#[test]
+fn signalfd_mask_update_wakes_a_reader_with_its_own_pending_signal() {
+    use rvisor_kernel_abi::signal::{SIGUSR1, SIGUSR2, SigInfo, SigSet};
+    use rvisor_kernel_task::TaskHandleSet;
+
+    let (domain, vfs, _root_mem, thread, _ctx) = setup_vfs();
+    let tasks = Arc::clone(vfs.tasks());
+    let both = SigSet(SigSet::of(SIGUSR1).0 | SigSet::of(SIGUSR2).0);
+    let a = tasks
+        .spawn_init_process(&thread, TaskHandleSet::default())
+        .unwrap();
+    let b = tasks
+        .clone_thread(a.thread_group, both, &thread, TaskHandleSet::default())
+        .unwrap();
+    let fds = FdTable::with_default_limit();
+    let fd = vfs
+        .signalfd4(&thread, &fds, &a.owner, -1, SigSet::of(SIGUSR1), 0)
+        .unwrap();
+    tasks
+        .queue_task_signal(b.task, SIGUSR2, SigInfo::default(), &thread)
+        .unwrap();
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let reader = thread::spawn({
+        let (domain, vfs, fds, tasks) = (
+            Arc::clone(&domain),
+            Arc::clone(&vfs),
+            Arc::clone(&fds),
+            Arc::clone(&tasks),
+        );
+        let owner = b.owner;
+        move || {
+            let mut reg = domain.register();
+            let mut buf = [0u8; 128];
+            let n = vfs.read_blocking(&fds, fd, &mut buf, &owner, &mut reg);
+            let signo = u32::from_le_bytes(buf[..4].try_into().unwrap());
+            let _ = tx.send((n, signo));
+            let _ = tasks.exit_task(owner, 0, &reg);
+        }
+    });
+    let start = Instant::now();
+    while !tasks.waiters().is_in_interruptible_wait(b.task) {
+        assert!(start.elapsed() < Duration::from_secs(10));
+        thread::yield_now();
+    }
+    vfs.signalfd4(&thread, &fds, &a.owner, fd as i32, both, 0)
+        .unwrap();
+    let got = rx.recv_timeout(Duration::from_secs(5));
+    if got.is_err() {
+        // End the reader's wait so that the test fails instead of hanging.
+        tasks
+            .queue_task_signal(b.task, SIGUSR1, SigInfo::default(), &thread)
+            .unwrap();
+    }
+    reader.join().unwrap();
+    assert_eq!(got, Ok((Ok(128), SIGUSR2 as u32)));
+    vfs.close(&thread, &fds, fd).unwrap();
+    let _ = tasks.exit_task(a.owner, 0, &thread);
+}
+
 #[test]
 fn naming_the_root_fails_with_the_errno_linux_gives() {
     let (_domain, vfs, _root_mem, thread, ctx) = setup_vfs();
