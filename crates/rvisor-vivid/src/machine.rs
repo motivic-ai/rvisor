@@ -1616,7 +1616,7 @@ impl<A: private::VividArch> ValidatedRestore<'_, A> {
     fn build_machine(&self) -> Result<KvmMachine<A>, Error> {
         let kvm = Kvm::open().map_err(Error::Platform)?;
         let machine = A::build(&kvm, &self.vm_cfg, &self.vcpu_cfgs).map_err(Error::Platform)?;
-        A::check_machine_view(&machine, self.decoded.machine_view)?;
+        A::prepare_restore(&machine, self.decoded.machine_view, self.decoded.isa_state)?;
         Ok(machine)
     }
 }
@@ -1759,7 +1759,7 @@ fn restore_into_shared<A: private::VividArch>(
     if let Some(ram) = ram {
         shared.mem.fill_all_from(ram, true)?;
     }
-    A::restore_state(&shared.machine, decoded.isa_state)?;
+    A::restore_state(&shared.machine, decoded.isa_state).map_err(Error::Platform)?;
     lock_unpoison(&shared.serial).restore(decoded.devices.serial)?;
 
     for (dev, state) in shared.devices.iter().zip(&decoded.devices.transports) {

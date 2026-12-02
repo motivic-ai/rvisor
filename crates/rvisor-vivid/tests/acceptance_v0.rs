@@ -8628,35 +8628,48 @@ mod x86_64_machine_tests {
             saved: word(&changed, eax),
             host: word(&state, eax),
         });
-        let mut reader = Cursor::new(&ram);
-        assert_eq!(
-            X86_64Machine::restore(config(), &changed, &mut reader).err(),
-            Some(expected)
-        );
-        assert_eq!(reader.position(), 0);
-        let mut prepared = false;
-        let partial = X86_64Machine::restore_partial(config(), &changed, &[], |_| {
-            prepared = true;
-            Ok(|_, _| Ok(()))
-        });
-        assert_eq!(partial.err(), Some(expected));
-        assert!(!prepared);
+        // The piece passes planning, but mmap would refuse the write-only descriptor.
+        let dir = TempDir::new("restore-before-ram");
+        let file = File::create(dir.path().join("ram")).unwrap();
+        let page = rvisor_kernel_platform::dirty_page_bytes();
+        file.set_len(page).unwrap();
+        let pieces = [rvisor_vivid::ram_image::RamPiece {
+            image_offset: 0,
+            file: file.as_fd(),
+            file_offset: 0,
+            len: page,
+        }];
+        let assert_refused = |state: &[u8], expected| {
+            let mut reader = Cursor::new(&ram);
+            let streaming = X86_64Machine::restore(config(), state, &mut reader).err();
+            let mapped = X86_64Machine::restore_mapped(config(), state, &pieces).err();
+            let mut prepared = false;
+            let partial = X86_64Machine::restore_partial(config(), state, &[], |_| {
+                prepared = true;
+                Ok(|_, _| Ok(()))
+            })
+            .err();
+            assert_eq!([streaming, mapped, partial], [Some(expected); 3]);
+            assert_eq!(reader.position(), 0);
+            assert!(!prepared);
+        };
+        assert_refused(&changed, expected);
 
         let tsc_end = sections[2].1;
         let saved_khz = word(&state, tsc_end - 4);
-        let mut bad_rate = state.clone();
-        bad_rate[tsc_end - 4..tsc_end].copy_from_slice(&u32::MAX.to_le_bytes());
-        assert_eq!(
-            X86_64Machine::restore(config(), &bad_rate, &mut Cursor::new(&ram)).err(),
-            Some(Error::SnapshotMachineMismatch(
-                MachineMismatch::TscFrequency {
-                    saved: u32::MAX,
-                    host: Ok(saved_khz),
-                }
-            ))
-        );
+        for rate in [0, u32::MAX] {
+            let mut changed = state.clone();
+            changed[tsc_end - 4..tsc_end].copy_from_slice(&rate.to_le_bytes());
+            assert_refused(&changed, Error::Platform(PlatformError::InvalidArgument));
+        }
 
-        let mut restored = X86_64Machine::restore(config(), &state, &mut reader)
+        // The last vCPU's final (index, value) pair precedes the TSC frequency section.
+        let last_msr = tsc_end - 8 - 12;
+        let mut changed = state.clone();
+        changed[last_msr] ^= 1;
+        assert_refused(&changed, Error::Platform(PlatformError::InvalidArgument));
+
+        let mut restored = X86_64Machine::restore(config(), &state, &mut Cursor::new(&ram))
             .unwrap()
             .start()
             .unwrap();

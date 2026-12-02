@@ -164,6 +164,19 @@ mod tests {
                 Err(MachineRestoreError::Mismatch(mismatch))
             );
         }
+        entries[0].flags = 0;
+        let host = encode(&mut entries, &[0x10], 4096);
+        assert_eq!(
+            compare(&saved, &host),
+            Err(MachineRestoreError::Mismatch(MachineMismatch::Cpuid {
+                leaf: 7,
+                subleaf: 1,
+                register: "flags",
+                saved: 1,
+                host: 0,
+            }))
+        );
+        entries[0].flags = 1;
         entries[0].ecx = 42;
         let host = encode(&mut entries, &[0x10], 4096);
         assert_eq!(
@@ -176,5 +189,25 @@ mod tests {
                 host: 42,
             }))
         );
+    }
+
+    #[test]
+    fn compare_refuses_an_unmatched_cpuid_suffix() {
+        let mut entries = [KvmCpuidEntry2::default(); 2];
+        entries[1].function = 7;
+        let short = encode(&mut entries[..1], &[0x10], 4096);
+        let long = encode(&mut entries, &[0x10], 4096);
+        for (saved, host, present) in [(&short, &long, 0), (&long, &short, 1)] {
+            assert_eq!(
+                compare(saved, host),
+                Err(MachineRestoreError::Mismatch(MachineMismatch::Cpuid {
+                    leaf: 7,
+                    subleaf: 0,
+                    register: "presence",
+                    saved: present,
+                    host: 1 - present,
+                }))
+            );
+        }
     }
 }

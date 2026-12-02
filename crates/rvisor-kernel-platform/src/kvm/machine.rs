@@ -523,8 +523,13 @@ pub trait MachineArch {
         &[]
     }
 
-    fn check_machine_view(m: &Machine<Self>, saved: &[u8]) -> Result<(), MachineRestoreError> {
-        if saved != Self::machine_view(m) {
+    /// Checks the saved CPU model and prepares the machine before restoring RAM.
+    fn prepare_restore(
+        m: &Machine<Self>,
+        view: &[u8],
+        _state: &[u8],
+    ) -> Result<(), MachineRestoreError> {
+        if view != Self::machine_view(m) {
             return Err(PlatformError::InvalidArgument.into());
         }
         Ok(())
@@ -544,14 +549,15 @@ pub trait MachineArch {
     /// the guest. Refuses, before setting anything, a blob whose recorded
     /// configuration differs from `m.config`.
     fn restore(m: &Machine<Self>, state: &[u8]) -> Result<(), PlatformError> {
-        Self::restore_state(m, state).map_err(|err| match err {
+        Self::prepare_restore(m, Self::machine_view(m), state).map_err(|err| match err {
             MachineRestoreError::Platform(e) => e,
             MachineRestoreError::Mismatch(_) => PlatformError::InvalidArgument,
-        })
+        })?;
+        Self::restore_state(m, state)
     }
 
-    /// Restores the ISA state, retaining the reason for a machine mismatch.
-    fn restore_state(m: &Machine<Self>, state: &[u8]) -> Result<(), MachineRestoreError>;
+    /// Restores the ISA state after [`Self::prepare_restore`] succeeds for the same blob.
+    fn restore_state(m: &Machine<Self>, state: &[u8]) -> Result<(), PlatformError>;
 }
 
 mod exclusive {

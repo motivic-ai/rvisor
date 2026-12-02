@@ -6,7 +6,7 @@ use std::os::fd::RawFd;
 
 use rvisor_kernel_core::PlatformError;
 
-use super::super::machine::{Machine, MachineMismatch, MachineRestoreError, VcpuFd};
+use super::super::machine::{Machine, MachineMismatch, MachineRestoreError, VcpuFd, VcpuGuard};
 use super::super::sys::{
     E2BIG, EIO, KVM_GET_MP_STATE, KVM_SET_MP_STATE, KvmMpState, errno_to_platform_error, kvm_ioctl,
 };
@@ -40,6 +40,7 @@ const LISTED_MSRS: &[u32] = &[
     0x0000_003b, // IA32_TSC_ADJUST
     0x0000_0048, // IA32_SPEC_CTRL
     0x0000_00e1, // IA32_UMWAIT_CONTROL
+    0x0000_0122, // IA32_TSX_CTRL
     0x0000_0140, // MISC_FEATURES_ENABLES
     0x0000_0174, // IA32_SYSENTER_CS
     0x0000_0175, // IA32_SYSENTER_ESP
@@ -255,7 +256,7 @@ pub(super) fn save(m: &Machine<X86_64>, out: &mut Vec<u8>) -> Result<(), Platfor
 
 fn save_locked(
     m: &Machine<X86_64>,
-    guards: &[super::super::machine::VcpuGuard<'_>],
+    guards: &[VcpuGuard<'_>],
     out: &mut Vec<u8>,
 ) -> Result<(), PlatformError> {
     let vm_fd = m.vm.as_raw_fd();
@@ -385,7 +386,14 @@ fn save_locked(
 
 fn tsc_khz(fd: RawFd) -> Result<u32, PlatformError> {
     let khz = kvm_ioctl(fd, KVM_GET_TSC_KHZ, 0).map_err(errno_to_platform_error)?;
-    u32::try_from(khz).map_err(|_| PlatformError::InvalidArgument)
+    valid_tsc_khz(u32::try_from(khz).map_err(|_| PlatformError::InvalidArgument)?)
+}
+
+fn valid_tsc_khz(khz: u32) -> Result<u32, PlatformError> {
+    if khz == 0 || khz > i32::MAX as u32 {
+        return Err(PlatformError::InvalidArgument);
+    }
+    Ok(khz)
 }
 
 struct Reader<'a> {
@@ -465,6 +473,7 @@ fn decode_state(
     state: &[u8],
     expected_config: &(X86_64VmConfig, Vec<X86_64VcpuConfig>),
     expected_xsave_size: usize,
+    expected_msrs: &[u32],
 ) -> Result<DecodedState, PlatformError> {
     let mut r = Reader::new(state);
     if r.read_exact(8)? != STATE_MAGIC {
@@ -512,16 +521,14 @@ fn decode_state(
         let msr_sec = r.read_section()?;
         let mut mr = Reader::new(msr_sec);
         let count = usize::try_from(mr.read_u32()?).map_err(|_| PlatformError::InvalidArgument)?;
-        let expected_msr_bytes = count
-            .checked_mul(12)
-            .and_then(|n| n.checked_add(4))
-            .ok_or(PlatformError::InvalidArgument)?;
-        if msr_sec.len() != expected_msr_bytes {
+        if count != expected_msrs.len() {
             return Err(PlatformError::InvalidArgument);
         }
         let mut msrs = Vec::with_capacity(count);
-        for _ in 0..count {
-            let idx = mr.read_u32()?;
+        for &idx in expected_msrs {
+            if mr.read_u32()? != idx {
+                return Err(PlatformError::InvalidArgument);
+            }
             let val = mr.read_u64()?;
             msrs.push((idx, val));
         }
@@ -545,9 +552,7 @@ fn decode_state(
             .try_into()
             .map_err(|_| PlatformError::InvalidArgument)?,
     );
-    if tsc_khz == 0 {
-        return Err(PlatformError::InvalidArgument);
-    }
+    valid_tsc_khz(tsc_khz)?;
     r.finish()?;
     Ok(DecodedState {
         tsc_khz,
@@ -558,41 +563,40 @@ fn decode_state(
     })
 }
 
-pub(super) fn restore(m: &Machine<X86_64>, state: &[u8]) -> Result<(), MachineRestoreError> {
+fn lock_for_restore(m: &Machine<X86_64>) -> Result<Vec<VcpuGuard<'_>>, PlatformError> {
     let mut guards = Vec::with_capacity(m.vcpus.len());
     for vcpu in &m.vcpus {
         guards.push(vcpu.lock()?);
     }
-    if m.vcpus.iter().any(VcpuFd::has_run) {
-        return Err(PlatformError::InvalidArgument.into());
+    if m.vcpus.iter().any(VcpuFd::has_run) || m.vcpus.len() != m.config.1.len() {
+        return Err(PlatformError::InvalidArgument);
     }
-    if m.vcpus.len() != m.config.1.len() {
-        return Err(PlatformError::InvalidArgument.into());
-    }
+    Ok(guards)
+}
 
-    let (xsave_size, _) = vm_xsave_size(&m.vm)?;
-    let decoded = decode_state(state, &m.config, xsave_size)?;
-    if !decoded.vcpus.iter().all(|v| {
-        v.msrs
-            .iter()
-            .map(|&(index, _)| index)
-            .eq(m.irqchip.save_msrs.iter().copied())
-    }) {
-        return Err(PlatformError::InvalidArgument.into());
-    }
+fn set_tsc_khz(fd: RawFd, saved: u32) -> Result<(), MachineRestoreError> {
+    let host = tsc_khz(fd);
+    kvm_ioctl(fd, KVM_SET_TSC_KHZ, saved.into()).map_err(|_| {
+        MachineRestoreError::Mismatch(MachineMismatch::TscFrequency { saved, host })
+    })?;
+    Ok(())
+}
 
+pub(super) fn prepare_restore(
+    m: &Machine<X86_64>,
+    state: &[u8],
+) -> Result<(), MachineRestoreError> {
+    let guards = lock_for_restore(m)?;
+    let decoded = decode_state(state, &m.config, m.irqchip.xsave_size, &m.irqchip.save_msrs)?;
     for guard in &guards {
-        let fd = guard.as_raw_fd();
-        if kvm_ioctl(fd, KVM_SET_TSC_KHZ, decoded.tsc_khz.into()).is_err() {
-            return Err(MachineRestoreError::Mismatch(
-                MachineMismatch::TscFrequency {
-                    saved: decoded.tsc_khz,
-                    host: tsc_khz(fd),
-                },
-            ));
-        }
+        set_tsc_khz(guard.as_raw_fd(), decoded.tsc_khz)?;
     }
+    Ok(())
+}
 
+pub(super) fn restore(m: &Machine<X86_64>, state: &[u8]) -> Result<(), PlatformError> {
+    let guards = lock_for_restore(m)?;
+    let decoded = decode_state(state, &m.config, m.irqchip.xsave_size, &m.irqchip.save_msrs)?;
     let vm_fd = m.vm.as_raw_fd();
     for chip in &decoded.irqchips {
         kvm_ioctl(vm_fd, KVM_SET_IRQCHIP, (&raw const *chip) as c_long)
@@ -649,7 +653,7 @@ pub(super) fn restore(m: &Machine<X86_64>, state: &[u8]) -> Result<(), MachineRe
             let written = kvm_ioctl(vcpu_fd, KVM_SET_MSRS, buf.as_ptr() as c_long)
                 .map_err(errno_to_platform_error)?;
             if usize::try_from(written).ok() != Some(count) {
-                return Err(PlatformError::Backend(EIO).into());
+                return Err(PlatformError::Backend(EIO));
             }
         }
 
@@ -712,20 +716,92 @@ mod tests {
     }
 
     #[test]
-    fn restore_scales_every_vcpu_to_the_saved_frequency() {
+    fn decoder_refuses_unreadable_tsc_frequencies() {
+        let config = (X86_64VmConfig, vec![X86_64VcpuConfig]);
+        let mut bytes = STATE_MAGIC.to_vec();
+        let mut cfg = Vec::new();
+        encode_config(&config.0, &config.1, &mut cfg);
+        push_section(&mut bytes, &cfg).unwrap();
+        push_uapi_section(&mut bytes, &KvmClockData::default()).unwrap();
+        push_uapi_section(&mut bytes, &KvmPitState2::default()).unwrap();
+        for chip_id in IRQCHIP_IDS {
+            push_uapi_section(
+                &mut bytes,
+                &KvmIrqchip {
+                    chip_id,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        }
+        push_uapi_section(&mut bytes, &KvmMpState::default()).unwrap();
+        push_uapi_section(&mut bytes, &KvmRegs::default()).unwrap();
+        push_uapi_section(&mut bytes, &KvmSregs::default()).unwrap();
+        push_uapi_section(&mut bytes, &KvmXcrs::default()).unwrap();
+        push_section(&mut bytes, &[0; KVM_XSAVE_MAX_SIZE]).unwrap();
+        push_uapi_section(&mut bytes, &KvmLapicState::default()).unwrap();
+        push_uapi_section(&mut bytes, &KvmVcpuEvents::default()).unwrap();
+        push_uapi_section(&mut bytes, &KvmDebugregs::default()).unwrap();
+        push_section(&mut bytes, &0u32.to_le_bytes()).unwrap();
+        push_section(&mut bytes, &1u32.to_le_bytes()).unwrap();
+
+        let end = bytes.len();
+        for (rate, expected) in [
+            (1, Ok(1)),
+            (0, Err(PlatformError::InvalidArgument)),
+            (i32::MAX as u32, Ok(i32::MAX as u32)),
+            (i32::MAX as u32 + 1, Err(PlatformError::InvalidArgument)),
+        ] {
+            bytes[end - 4..].copy_from_slice(&rate.to_le_bytes());
+            assert_eq!(
+                decode_state(&bytes, &config, KVM_XSAVE_MAX_SIZE, &[]).map(|s| s.tsc_khz),
+                expected
+            );
+        }
+    }
+
+    fn kvm_with_tsc_control() -> Option<Kvm> {
         const KVM_CAP_TSC_CONTROL: c_long = 60;
         let kvm = match Kvm::open() {
             Ok(kvm) => kvm,
             Err(PlatformError::Unsupported) => {
                 eprintln!("skipping TSC scaling test: /dev/kvm unavailable");
-                return;
+                return None;
             }
             Err(e) => panic!("open KVM: {e}"),
         };
         if kvm.check_extension(KVM_CAP_TSC_CONTROL) <= 0 {
             eprintln!("skipping TSC scaling test: KVM_CAP_TSC_CONTROL unavailable");
-            return;
+            return None;
         }
+        Some(kvm)
+    }
+
+    #[test]
+    fn refused_tsc_frequency_reports_the_host_frequency() {
+        let Some(kvm) = kvm_with_tsc_control() else {
+            return;
+        };
+        let machine = X86_64::build(&kvm, &X86_64VmConfig, &[X86_64VcpuConfig]).unwrap();
+        let vcpu = machine.vcpus[0].lock().unwrap();
+        let fd = vcpu.as_raw_fd();
+        let host = tsc_khz(fd).unwrap();
+        assert_eq!(
+            set_tsc_khz(fd, u32::MAX),
+            Err(MachineRestoreError::Mismatch(
+                MachineMismatch::TscFrequency {
+                    saved: u32::MAX,
+                    host: Ok(host)
+                }
+            ))
+        );
+    }
+
+    #[test]
+    fn restore_scales_every_vcpu_to_the_saved_frequency() {
+        let Some(kvm) = kvm_with_tsc_control() else {
+            return;
+        };
         let build =
             || X86_64::build(&kvm, &X86_64VmConfig, &[X86_64VcpuConfig, X86_64VcpuConfig]).unwrap();
         let src = build();
@@ -741,7 +817,34 @@ mod tests {
         let mut state = Vec::new();
         save(&src, &mut state).unwrap();
         let dest = build();
-        restore(&dest, &state).unwrap();
+        X86_64::prepare_restore(&dest, X86_64::machine_view(&src), &state).unwrap();
+        X86_64::restore_state(&dest, &state).unwrap();
+        let mut restored = Vec::new();
+        save(&dest, &mut restored).unwrap();
+        let tsc_values = |bytes: &[u8]| {
+            decode_state(
+                bytes,
+                &src.config,
+                src.irqchip.xsave_size,
+                &src.irqchip.save_msrs,
+            )
+            .unwrap()
+            .vcpus
+            .into_iter()
+            .map(|v| v.msrs.into_iter().find(|&(idx, _)| idx == 0x10).unwrap().1)
+            .collect::<Vec<_>>()
+        };
+        for (i, (before, after)) in tsc_values(&state)
+            .into_iter()
+            .zip(tsc_values(&restored))
+            .enumerate()
+        {
+            let delta = before.abs_diff(after);
+            assert!(
+                delta < 5_000 * u64::from(scaled),
+                "vCPU {i}: TSC moved by {delta} ticks at {scaled} kHz"
+            );
+        }
         for vcpu in &dest.vcpus {
             assert_eq!(tsc_khz(vcpu.lock().unwrap().as_raw_fd()).unwrap(), scaled);
         }

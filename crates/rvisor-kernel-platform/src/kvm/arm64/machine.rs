@@ -8,7 +8,7 @@ use rvisor_kernel_abi::signal::{KernelSigAction, SIGSET_SIZE, SIGUSR1, SigSet};
 use rvisor_kernel_core::PlatformError;
 
 use super::super::dirty_ring::VcpuDirtyRing;
-use super::super::machine::{Machine, MachineArch, MachineRestoreError, VcpuFd, VcpuGuard};
+use super::super::machine::{Machine, MachineArch, VcpuFd, VcpuGuard};
 use super::super::sys::{
     EINVAL, ENODEV, KVM_CAP_IMMEDIATE_EXIT, KVM_SET_DEVICE_ATTR, KvmDeviceAttr,
     errno_to_platform_error, kvm_ioctl,
@@ -397,8 +397,8 @@ impl MachineArch for Arm64 {
         super::machine_state::save(m, out)
     }
 
-    fn restore_state(m: &Machine<Self>, state: &[u8]) -> Result<(), MachineRestoreError> {
-        Ok(super::machine_state::restore(m, state)?)
+    fn restore_state(m: &Machine<Self>, state: &[u8]) -> Result<(), PlatformError> {
+        super::machine_state::restore(m, state)
     }
 }
 

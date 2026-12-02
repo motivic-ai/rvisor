@@ -1190,7 +1190,7 @@ fn agent_channel_pause_resume_preserves_bytes_in_both_directions() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn agent_channel_save_and_restore_and_v1_compat() {
+fn save_and_restore_with_and_without_agent_channel() {
     if !kvm_available() {
         return;
     }

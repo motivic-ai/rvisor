@@ -54,6 +54,7 @@ pub struct X86_64VcpuConfig;
 /// Handle representing the in-kernel x86-64 interrupt controller (PIC + IOAPIC + LAPIC + PIT2).
 #[derive(Debug)]
 pub struct X86_64IrqChip {
+    pub(super) xsave_size: usize,
     pub(super) save_msrs: Vec<u32>,
     machine_view: Vec<u8>,
     boot_state_set: AtomicBool,
@@ -268,7 +269,7 @@ impl MachineArch for X86_64 {
             0
         };
 
-        let mut machine_view = Vec::new();
+        let mut bsp_cpuid = Vec::new();
         let mut vcpu_fds = Vec::with_capacity(vcpus.len());
         for idx in 0..vcpus.len() {
             let i = u32::try_from(idx).map_err(|_| PlatformError::InvalidArgument)?;
@@ -297,8 +298,7 @@ impl MachineArch for X86_64 {
 
             if i == 0 {
                 // vCPU 0 already has both per-vCPU APIC ID fields cleared.
-                let (size, _) = vm_xsave_size(&vm)?;
-                machine_view = super::machine_view::encode(&mut cpuid, &save_msrs, size as u32);
+                bsp_cpuid = cpuid;
             }
 
             vcpu_fds.push(VcpuFd::new(
@@ -310,9 +310,13 @@ impl MachineArch for X86_64 {
             ));
         }
 
+        let (xsave_size, _) = vm_xsave_size(&vm)?;
+        let machine_view =
+            super::machine_view::encode(&mut bsp_cpuid, &save_msrs, xsave_size as u32);
         Ok(Machine {
             vcpus: vcpu_fds,
             irqchip: X86_64IrqChip {
+                xsave_size,
                 save_msrs,
                 machine_view,
                 boot_state_set: AtomicBool::new(false),
@@ -371,11 +375,16 @@ impl MachineArch for X86_64 {
         &m.irqchip.machine_view
     }
 
-    fn check_machine_view(m: &Machine<Self>, saved: &[u8]) -> Result<(), MachineRestoreError> {
-        super::machine_view::compare(saved, Self::machine_view(m))
+    fn prepare_restore(
+        m: &Machine<Self>,
+        view: &[u8],
+        state: &[u8],
+    ) -> Result<(), MachineRestoreError> {
+        super::machine_view::compare(view, Self::machine_view(m))?;
+        super::machine_state::prepare_restore(m, state)
     }
 
-    fn restore_state(m: &Machine<Self>, state: &[u8]) -> Result<(), MachineRestoreError> {
+    fn restore_state(m: &Machine<Self>, state: &[u8]) -> Result<(), PlatformError> {
         restore(m, state)
     }
 }
