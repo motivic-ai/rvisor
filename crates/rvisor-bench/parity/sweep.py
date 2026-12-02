@@ -40,7 +40,7 @@ D3_RATE_WITHOUT_D2 = 10.0
 # scenario author's.
 CHOSEN_BY_SWEEP: tuple[str, ...] = (
     f'{LIGHT_RATE:g} steps/s per client as "light" (D1, Q1, Q5) and as the first rung of every ladder',
-    f"{RATE_KEEPUP_THRESHOLD:.0%} of offered as the lowest achieved rate that counts as keeping up",
+    f"{RATE_KEEPUP_THRESHOLD:.0%} of offered as the lowest rate of ok steps that counts as keeping up",
     f"{DEFAULT_MAX_RUNGS} rungs as the default cap of a ladder (`--max-rungs`)",
     f"{DEFAULT_DURATION_S:g} s of offered work per run as the default (`--duration`)",
     f"{D3_RATE_WITHOUT_D2:g} steps/s per client for D3 when D2 is not in the sweep",
@@ -95,6 +95,7 @@ _FLOAT_RESULT_KEYS: frozenset[str] = frozenset(
         "duration_s",
         "intended_rate",
         "achieved_rate",
+        "ok_rate",
         "lateness_p50_ms",
         "lateness_p99_ms",
         "lateness_max_ms",
@@ -106,6 +107,7 @@ _FLOAT_RESULT_KEYS: frozenset[str] = frozenset(
 # A run without every one of these, as a finite number, is a failed run.
 _REQUIRED_RESULT_KEYS: tuple[str, ...] = (
     "achieved_rate",
+    "ok_rate",
     "intended_latency_p99_ms",
     "ok",
     "rejected",
@@ -114,6 +116,9 @@ _REQUIRED_RESULT_KEYS: tuple[str, ...] = (
 )
 
 # Asked for by issue #1874 and absent from the table.
+# Objects one driver run creates; every workload not listed creates one.
+_OBJECTS_PER_RUN: dict[str, int] = {"queue_revisions": 2}
+
 NOT_REPORTED: tuple[str, ...] = (
     "Q2: the backlog at the end of a step and the time to drain it (`driver.py` does not record them)",
     "Q5: the latency of the first read after the revision switch (`driver.py` does not record it)",
@@ -336,7 +341,12 @@ class VariantRungOutcome:
     med_achieved: float | None
     min_achieved: float | None
     max_achieved: float | None
+    med_ok: float | None
+    min_ok: float | None
+    max_ok: float | None
     med_p99_ms: float | None
+    # False when the sweep stopped before every repeat of the rung had run: nothing is concluded.
+    judged: bool
     kept_up: bool
     not_kept_up_reason: str | None
 
@@ -536,8 +546,12 @@ def run_problem(
     timed_out: bool,
     result: Mapping[str, Any],
     result_problem: str | None,
+    queue_ack: str | None = None,
 ) -> str | None:
-    """Why a run is not clean, or None. The one rule for the table, the ladder and the exit status."""
+    """Why a run is not clean, or None. The one rule for the table, the ladder and the exit status.
+
+    `queue_ack` is the removal mode the row is labelled with; the driver reports the one it ran.
+    """
     violations = result.get("violations")
     if timed_out:
         return "timed out"
@@ -549,6 +563,8 @@ def run_problem(
         return f"exit=0 ({result_problem})"
     if violations != 0:
         return f"exit=0 (violations={violations})"
+    if queue_ack is not None and result.get("queue_ack") != queue_ack:
+        return f"exit=0 (ran queue_ack={result.get('queue_ack')}, the row is {queue_ack})"
     return None
 
 
@@ -670,28 +686,44 @@ def _evaluate_variant_rung(
     offered_steps_s: float,
     expected_repeats: int,
 ) -> VariantRungOutcome:
-    """Judge one provider variant on one rung. A rung with any failed or missing repeat is not sustained."""
+    """Judge one provider variant on one rung.
+
+    A rung with a failed repeat is not sustained. One with fewer repeats than the sweep was
+    asked for was cut short and is not judged; one with more is two sweeps' records in one file.
+    """
+    if len(runs) > expected_repeats:
+        raise ValueError(
+            f"{variant.display_name}: {len(runs)} records for one rung at {rate_per_client:g} "
+            f"steps/s per client, and the sweep ran {expected_repeats} repeats"
+        )
     arrival_interval_ms = 1000.0 / rate_per_client
     clean = [dict(r) for r in runs if r.get("problem") is None]
     failed = [dict(r) for r in runs if r.get("problem") is not None]
+    judged = len(runs) == expected_repeats
 
     reasons: list[str] = []
+    if not judged:
+        reasons.append(f"stopped after {len(runs)} of {expected_repeats} repeats")
     if failed:
         reasons.append(f"failed repeats: {len(failed)} of {len(runs)}")
-    if len(runs) < expected_repeats:
-        reasons.append(f"incomplete: {len(runs)} of {expected_repeats} repeats ran")
 
-    med_achieved = min_achieved = max_achieved = med_p99 = None
+    med_achieved = min_achieved = max_achieved = med_ok = min_ok = max_ok = med_p99 = None
     if clean:
         achieved_vals = [float(r["achieved_rate"]) for r in clean]
         med_achieved = float(statistics.median(achieved_vals))
         min_achieved = min(achieved_vals)
         max_achieved = max(achieved_vals)
+        # A step is achieved when it starts. What has to follow the offered rate is the steps
+        # the provider did not refuse or leave unanswered.
+        ok_vals = [float(r["ok_rate"]) for r in clean]
+        med_ok = float(statistics.median(ok_vals))
+        min_ok = min(ok_vals)
+        max_ok = max(ok_vals)
         med_p99 = float(statistics.median(float(r["intended_latency_p99_ms"]) for r in clean))
         min_required = RATE_KEEPUP_THRESHOLD * offered_steps_s
-        if med_achieved < min_required:
+        if med_ok < min_required:
             reasons.append(
-                f"median achieved {med_achieved:.2f} < {min_required:.2f} "
+                f"median ok {med_ok:.2f} < {min_required:.2f} "
                 f"({RATE_KEEPUP_THRESHOLD:.0%} of {offered_steps_s:.2f})"
             )
         if med_p99 > arrival_interval_ms:
@@ -707,7 +739,11 @@ def _evaluate_variant_rung(
         med_achieved=med_achieved,
         min_achieved=min_achieved,
         max_achieved=max_achieved,
+        med_ok=med_ok,
+        min_ok=min_ok,
+        max_ok=max_ok,
         med_p99_ms=med_p99,
+        judged=judged,
         kept_up=not reasons,
         not_kept_up_reason="; ".join(reasons) if reasons else None,
     )
@@ -736,6 +772,13 @@ def _format_op_latency_cell(runs: Sequence[Mapping[str, Any]]) -> str:
         max_str = f"{max(maxs):.2f}" if maxs else "-"
         parts.append(f"{op}: {p50_str}/{p99_str}/{max_str}")
     return "; ".join(parts)
+
+
+def _format_outcome_share(runs: Sequence[Mapping[str, Any]], outcome: str) -> str:
+    """The count of one outcome over `runs`, and its share of the operations that ended."""
+    count = sum(int(r[outcome]) for r in runs)
+    ended = sum(int(r["ok"]) + int(r["rejected"]) + int(r["ambiguous"]) for r in runs)
+    return f"{count} ({count / ended:.1%})" if ended else str(count)
 
 
 def _format_checker_cell(runs: Sequence[Mapping[str, Any]]) -> str:
@@ -822,13 +865,17 @@ def build_series_outcomes(
             )
             rungs.append(ro)
             for vo in variant_outcomes:
+                if not vo.judged:
+                    continue
                 if vo.kept_up:
                     last_sustained[vo.variant.key] = ro
                 elif first_not_sustained[vo.variant.key] is None:
                     first_not_sustained[vo.variant.key] = (ro, vo.not_kept_up_reason or "did not keep up")
 
         stopped_by = (
-            [vo.variant.display_name for vo in rungs[-1].variants if not vo.kept_up] if spec.ladder else []
+            [vo.variant.display_name for vo in rungs[-1].variants if vo.judged and not vo.kept_up]
+            if spec.ladder
+            else []
         )
         outcomes.append(
             SeriesOutcome(
@@ -868,14 +915,29 @@ def render_table_markdown(config: Mapping[str, Any], records: Sequence[Mapping[s
     )
     lines.append(
         f"- Ladder stop rule: stop after the first rung where, for either provider, any repeat failed, "
-        f"the median over repeats of achieved steps/s is below {RATE_KEEPUP_THRESHOLD:.0%} of offered, "
+        f"the median over repeats of ok steps/s is below {RATE_KEEPUP_THRESHOLD:.0%} of offered, "
         f"or the median over repeats of each run's scheduled-step p99 exceeds `1000 / rate_per_client` ms "
         f"(one client's arrival interval)."
+    )
+    lines.append(
+        "- A step is *achieved* when it starts on schedule, whatever became of it, and *ok* when the "
+        "provider answered it with success. A provider that refuses load keeps its achieved rate and "
+        "loses its ok rate; the p99 is over ok steps only. Rejected and ambiguous are counts of "
+        "operations over the clean repeats, with their share of all operations that ended."
     )
     lines.append(
         "- Latencies are per run: the driver gives each run's percentiles, not its samples, so a cell is "
         "the median over repeats of the runs' p50 or p99, and the largest of the runs' max."
     )
+    left = [r for r in records if r.get("adapter") == "rvisor"]
+    if left:
+        objects = sum(_OBJECTS_PER_RUN.get(str(r["workload"]), 1) for r in left)
+        lines.append(
+            f"- Left behind: the driver deletes the hosted side's objects after each run and deletes "
+            f"nothing on `rvisor`. The {len(left)} `rvisor` runs here left {objects} dicts and queues, "
+            "and whatever backlog a failed queue run had, in the data service, so each `rvisor` run "
+            "after the first ran on a service still holding the earlier ones' objects."
+        )
     lines.append(f"- Started {config['started']}; ended {config.get('ended') or 'not recorded'}.")
     if config.get("test_driver"):
         lines.append(
@@ -911,12 +973,13 @@ def render_table_markdown(config: Mapping[str, Any], records: Sequence[Mapping[s
         lines.append("")
         lines.append(
             "| Rung | Provider | Offered steps/s | Achieved steps/s (median of runs, min–max) | "
+            "Ok steps/s (median of runs, min–max) | "
             "Sched p99, median of runs / interval ms | "
             "Op latency ms (median of runs' p50 / median of runs' p99 / max of runs' max) | "
-            "Rejected (sum) | Ambiguous (sum) | Checker (labels) | Clean repeats | Status |"
+            "Rejected (sum, share) | Ambiguous (sum, share) | Checker (labels) | Clean repeats | Status |"
         )
         lines.append(
-            "|---|---|---:|---:|---:|---|---:|---:|---|---:|---|"
+            "|---|---|---:|---:|---:|---:|---|---:|---:|---|---:|---|"
         )
 
         for ro in so.rungs:
@@ -925,20 +988,23 @@ def render_table_markdown(config: Mapping[str, Any], records: Sequence[Mapping[s
                 total_reps = len(vo.clean_runs) + len(vo.failed_runs)
                 if vo.kept_up:
                     status_cell = "sustained"
+                elif not vo.judged:
+                    status_cell = f"not judged ({vo.not_kept_up_reason})"
                 else:
                     tag = "first not sustained" if spec.ladder else "not sustained"
                     status_cell = f"{tag} ({vo.not_kept_up_reason})"
                 if vo.clean_runs:
                     ach_cell = f"{vo.med_achieved:.2f} ({vo.min_achieved:.2f}–{vo.max_achieved:.2f})"
+                    ok_cell = f"{vo.med_ok:.2f} ({vo.min_ok:.2f}–{vo.max_ok:.2f})"
                     p99_cell = f"{vo.med_p99_ms:.2f} / {ro.arrival_interval_ms:.2f}"
                     op_cell = _format_op_latency_cell(vo.clean_runs)
-                    rej_cell = str(sum(int(r["rejected"]) for r in vo.clean_runs))
-                    amb_cell = str(sum(int(r["ambiguous"]) for r in vo.clean_runs))
+                    rej_cell = _format_outcome_share(vo.clean_runs, "rejected")
+                    amb_cell = _format_outcome_share(vo.clean_runs, "ambiguous")
                     chk_cell = _format_checker_cell(vo.clean_runs)
                 else:
-                    ach_cell = p99_cell = op_cell = rej_cell = amb_cell = chk_cell = "-"
+                    ach_cell = ok_cell = p99_cell = op_cell = rej_cell = amb_cell = chk_cell = "-"
                 lines.append(
-                    f"| {ro.rung} | {vo.variant.display_name} | {offered_cell} | {ach_cell} | "
+                    f"| {ro.rung} | {vo.variant.display_name} | {offered_cell} | {ach_cell} | {ok_cell} | "
                     f"{p99_cell} | {op_cell} | {rej_cell} | {amb_cell} | "
                     f"{chk_cell} | {len(vo.clean_runs)}/{total_reps} | {status_cell} |"
                 )
@@ -950,6 +1016,8 @@ def render_table_markdown(config: Mapping[str, Any], records: Sequence[Mapping[s
                         if isinstance(ach_val, (int, float))
                         else "-"
                     )
+                    ok_val = fr.get("ok_rate")
+                    ok_str = f"{float(ok_val):.2f}" if isinstance(ok_val, (int, float)) else "-"
                     p99_val = fr.get("intended_latency_p99_ms")
                     p99_str = (
                         f"{float(p99_val):.2f} / {ro.arrival_interval_ms:.2f}"
@@ -960,7 +1028,7 @@ def render_table_markdown(config: Mapping[str, Any], records: Sequence[Mapping[s
                     amb_str = str(fr["ambiguous"]) if isinstance(fr.get("ambiguous"), int) else "-"
                     lines.append(
                         f"| {ro.rung} (rep {fr['repeat']}, seed {fr['seed']}) | "
-                        f"{vo.variant.display_name} | {offered_cell} | {ach_str} | "
+                        f"{vo.variant.display_name} | {offered_cell} | {ach_str} | {ok_str} | "
                         f"{p99_str} | {_format_op_latency_cell([fr])} | {rej_str} | {amb_str} | "
                         f"{_format_checker_cell([fr])} | failed | {fr['problem']} |"
                     )
@@ -987,6 +1055,8 @@ def render_table_markdown(config: Mapping[str, Any], records: Sequence[Mapping[s
                 )
             elif not spec.ladder:
                 fns_str = "n/a (fixed load)"
+            elif any(not vo.judged for vo in so.rungs[-1].variants if vo.variant.key == v.key):
+                fns_str = f"not reached (rung {so.rungs[-1].rung} was cut short and is not judged)"
             elif so.hit_rung_cap:
                 fns_str = f"not reached (cap {max_rungs} rungs)"
             elif so.stopped_by:
@@ -1280,7 +1350,9 @@ def run_sweep(args: argparse.Namespace) -> int:
                                 wall_end = _utc_now_iso()
 
                                 result, result_problem = parse_result_line(stdout_text)
-                                problem = run_problem(exit_status, timed_out, result, result_problem)
+                                problem = run_problem(
+                                    exit_status, timed_out, result, result_problem, variant.queue_ack
+                                )
                                 if problem is not None:
                                     all_clean = False
                                 op_latency, excused_missing, ambig_budget = _extract_summary_details(

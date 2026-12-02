@@ -114,12 +114,22 @@ out_dir.mkdir(parents=True, exist_ok=True)
 
 offered = args.clients * args.rate
 achieved = offered
+ok_share = 1.0
 p99_ms = 5.0
 violations = 0
+queue_ack = args.queue_ack
 # --shared-fault selects the synthetic provider's behaviour.
 mode = args.shared_fault or "healthy"
 if mode == "drop_at_20" and args.rate >= 20.0:
     achieved = offered * 0.80
+elif mode == "refuse_most":
+    ok_share = 0.10  # every step starts on time; nine in ten are refused
+elif mode == "dip_seed_2" and args.seed == 2:
+    ok_share = 0.80
+elif mode == "full_seed_2" and args.seed != 2:
+    ok_share = 0.80
+elif mode == "other_queue_ack":
+    queue_ack = "explicit" if args.queue_ack == "auto" else "auto"
 elif mode == "lag_at_10" and args.rate >= 10.0:
     p99_ms = 120.0  # > 100 ms arrival interval at rate=10
 elif mode == "fail_seed_2" and args.seed == 2:
@@ -145,12 +155,15 @@ if mode == "partial_result":
 line = (
     f"RESULT workload={args.workload} consistency=linearizable durability=memory "
     f"runtime=memory-shared clients={args.clients} duration_s={args.duration:.4f} "
-    f"intended_rate={offered:.2f} achieved_rate={achieved:.2f} "
-    f"ok=100 rejected=0 ambiguous=0 violations={violations} "
+    f"intended_rate={offered:.2f} achieved_rate={achieved:.2f} ok_rate={achieved * ok_share:.2f} "
+    f"ok={round(100 * ok_share)} rejected={100 - round(100 * ok_share)} ambiguous=0 "
+    f"violations={violations} "
     f"lateness_p50_ms=0.1000 lateness_p99_ms=0.5000 lateness_max_ms=1.0000 "
     f"intended_latency_p50_ms=1.0000 intended_latency_p99_ms={p99_ms:.4f} "
     f"intended_latency_max_ms={p99_ms:.4f}"
 )
+if args.workload.startswith("queue"):
+    line += f" queue_ack={queue_ack}"
 if mode == "two_results":
     print(line.replace("violations=0", "violations=7"))
 print(line)
@@ -184,22 +197,29 @@ def _flag(argv: list[str], name: str) -> str | None:
 
 class ResultLineTests(unittest.TestCase):
     GOOD = (
-        "RESULT workload=dict_rw consistency=linearizable clients=4 achieved_rate=20.00 ok=9 rejected=0 "
-        "ambiguous=0 violations=0 intended_latency_p99_ms=3.5000"
+        "RESULT workload=dict_rw consistency=linearizable clients=4 achieved_rate=20.00 ok_rate=19.50 ok=9 "
+        "rejected=0 ambiguous=0 violations=0 intended_latency_p99_ms=3.5000"
     )
 
     def test_exactly_one_complete_result_line_is_required(self) -> None:
         result, problem = sweep.parse_result_line(f"noise\n{self.GOOD}\n")
         self.assertIsNone(problem)
-        self.assertEqual((result["achieved_rate"], result["violations"], result["clients"]), (20.0, 0, 4))
+        self.assertEqual(
+            (result["achieved_rate"], result["ok_rate"], result["violations"], result["clients"]),
+            (20.0, 19.5, 0, 4),
+        )
 
         self.assertEqual(sweep.parse_result_line("nothing here\n"), ({}, "no RESULT line"))
         two = self.GOOD.replace("violations=0", "violations=7") + "\n" + self.GOOD + "\n"
         self.assertEqual(sweep.parse_result_line(two), ({}, "2 RESULT lines"))
         _partial, why = sweep.parse_result_line("RESULT workload=dict_rw clients=4 violations=0\n")
-        self.assertEqual(why, "RESULT lacks achieved_rate, intended_latency_p99_ms, ok, rejected, ambiguous")
+        self.assertEqual(
+            why, "RESULT lacks achieved_rate, ok_rate, intended_latency_p99_ms, ok, rejected, ambiguous"
+        )
         _nan, why_nan = sweep.parse_result_line(self.GOOD.replace("achieved_rate=20.00", "achieved_rate=nan"))
         self.assertEqual(why_nan, "RESULT lacks achieved_rate")
+        _old, why_old = sweep.parse_result_line(self.GOOD.replace("ok_rate=19.50 ", ""))
+        self.assertEqual(why_old, "RESULT lacks ok_rate")
         _text, why_text = sweep.parse_result_line(self.GOOD.replace("violations=0", "violations=none"))
         self.assertEqual(why_text, "RESULT lacks violations")
 
@@ -212,12 +232,30 @@ class ResultLineTests(unittest.TestCase):
         bad = dict(good, violations=2)
         self.assertEqual(sweep.run_problem(1, False, bad, None), "exit=1 (violations=2)")
         self.assertEqual(sweep.run_problem(0, False, bad, None), "exit=0 (violations=2)")
+        # The row's removal mode is the sweep's; the driver says which one it ran.
+        ran_auto = dict(good, queue_ack="auto")
+        self.assertIsNone(sweep.run_problem(0, False, ran_auto, None, "auto"))
+        self.assertEqual(
+            sweep.run_problem(0, False, ran_auto, None, "explicit"),
+            "exit=0 (ran queue_ack=auto, the row is explicit)",
+        )
+        self.assertEqual(
+            sweep.run_problem(0, False, good, None, "auto"), "exit=0 (ran queue_ack=None, the row is auto)"
+        )
 
 
 class ScenarioTableAndProviderSpecTests(unittest.TestCase):
     def test_scenario_table_shape_and_unknown_scenario_exit_2(self) -> None:
         expected_names = ("D1", "D2", "D3", "D4", "Q1", "Q2", "Q3", "Q4", "Q5")
         self.assertEqual(tuple(sweep.SCENARIOS.keys()), expected_names)
+
+        # The rate a scenario inherits is kept per (scenario, clients): the scenario it comes
+        # from may have only one series at that client count.
+        for spec in sweep.SCENARIOS.values():
+            if spec.inherit_sustained_from is not None:
+                source = sweep.SCENARIOS[spec.inherit_sustained_from[0]]
+                self.assertIn(spec.inherit_sustained_from[1], source.client_counts, spec.name)
+                self.assertEqual((len(source.payload_bytes), len(source.hot_keys)), (1, 1), spec.name)
 
         required_fields = {f.name for f in fields(sweep.ScenarioSpec)}
         self.assertGreaterEqual(
@@ -467,10 +505,12 @@ class DriverResultAndQueueAckTests(unittest.TestCase):
             duration_s=1.0,
             intended_rate=20.0,
             achieved_rate=20.0,
+            ok_rate=12.5,
             lateness=dummy_lat,
             intended_latency=dummy_lat,
             queue_ack="explicit",
         )
+        self.assertIn(" achieved_rate=20.00 ok_rate=12.50 ok=10 ", line_exp)
         self.assertIn("queue_ack=explicit", line_exp)
         self.assertNotIn("hot_keys=", line_exp)
 
@@ -795,13 +835,217 @@ class SweepEndToEndTests(unittest.TestCase):
         finally:
             shutil.rmtree(tmp_dir, ignore_errors=True)
 
+    def test_a_provider_that_refuses_its_steps_does_not_sustain_the_rung(self) -> None:
+        tmp_dir = Path(tempfile.mkdtemp(prefix="rvp-sweep-refuse-"))
+        try:
+            # The synthetic provider starts every step on time and refuses nine in ten, exit 0.
+            out = tmp_dir / "out"
+            rc, _out, err = _run_cli_isolated(
+                _PARITY_DIR / "sweep.py",
+                [
+                    "--driver", str(_write_fake_driver(tmp_dir)),
+                    "--provider", "a=memory-shared:--shared-fault=refuse_most",
+                    "--provider", "b=memory-shared",
+                    "--scenarios", "D2,D3",
+                    "--repeats", "3",
+                    "--duration", "0.1",
+                    "--max-rungs", "4",
+                    "--out", str(out),
+                ],
+            )
+            self.assertEqual(rc, 0, f"stderr:\n{err}")
+            records = _read_records(out)
+            self.assertEqual({r["problem"] for r in records}, {None})
+            self.assertEqual({(r["scenario"], r["rung"]) for r in records}, {("D2", 1)})
+            table = (out / "table.md").read_text(encoding="utf-8")
+            self.assertIn(
+                "| 1 | a | 20.00 (4×5) | 20.00 (20.00–20.00) | 2.00 (2.00–2.00) | 5.00 / 200.00 |", table
+            )
+            self.assertIn(
+                "| 270 (90.0%) | 0 (0.0%) | violations=0 (consistency=linearizable, durability=memory) | 3/3 | "
+                "first not sustained (median ok 2.00 < 19.00 (95% of 20.00)) |",
+                table,
+            )
+            self.assertIn("| 1 | b | 20.00 (4×5) | 20.00 (20.00–20.00) | 20.00 (20.00–20.00) |", table)
+            self.assertIn("`a` — last sustained: none; first not sustained: rung 1", table)
+            self.assertIn("| D3 (clients=16, payload=4 KiB) | `dict_rw` | not run: D2 at 16 clients had no rung", table)
+            self.assertNotIn("Left behind", table)
+
+            # The same through the real driver: a provider that refuses every dict write.
+            out_real = tmp_dir / "out_real"
+            rc2, _out2, err2 = _run_cli_isolated(
+                _PARITY_DIR / "sweep.py",
+                [
+                    "--provider", "full=memory-shared:--shared-fault=reject_dict_put",
+                    "--provider", "open=memory-shared",
+                    "--scenarios", "D1",
+                    "--repeats", "2",
+                    "--duration", "0.5",
+                    "--out", str(out_real),
+                ],
+            )
+            self.assertEqual(rc2, 0, f"stderr:\n{err2}")
+            for rec in _read_records(out_real):
+                self.assertIsNone(rec["problem"])
+                self.assertEqual(rec["violations"], 0)
+                if rec["provider"] == "full":
+                    self.assertGreater(rec["rejected"], 0)
+                    self.assertGreater(rec["achieved_rate"], 0.95 * rec["offered_steps_s"])
+                    self.assertLess(rec["ok_rate"], 0.95 * rec["offered_steps_s"])
+                else:
+                    self.assertEqual(rec["rejected"], 0)
+                    self.assertEqual(rec["ok_rate"], rec["achieved_rate"])
+                summary = json.loads(
+                    (out_real / rec["driver_out_dir"] / "summary.json").read_text(encoding="utf-8")
+                )
+                self.assertAlmostEqual(summary["driver"]["ok_rate"], rec["ok_rate"], places=2)
+            table_real = (out_real / "table.md").read_text(encoding="utf-8")
+            self.assertRegex(table_real, r"\| 1 \| full \|[^\n]*\| 2/2 \| not sustained \(median ok ")
+            self.assertRegex(table_real, r"\| 1 \| open \|[^\n]*\| 2/2 \| sustained \|")
+        finally:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    def test_the_rate_rule_reads_the_median_of_a_rungs_repeats(self) -> None:
+        tmp_dir = Path(tempfile.mkdtemp(prefix="rvp-sweep-median-"))
+        try:
+            fake_driver = _write_fake_driver(tmp_dir)
+            tables: dict[str, str] = {}
+            for mode in ("dip_seed_2", "full_seed_2"):
+                out = tmp_dir / mode
+                rc, _out, err = _run_cli_isolated(
+                    _PARITY_DIR / "sweep.py",
+                    [
+                        "--driver", str(fake_driver),
+                        "--provider", f"uneven=memory-shared:--shared-fault={mode}",
+                        "--provider", "even=memory-shared",
+                        "--scenarios", "D1",
+                        "--repeats", "3",
+                        "--duration", "0.1",
+                        "--out", str(out),
+                    ],
+                )
+                self.assertEqual(rc, 0, f"{mode}: stderr:\n{err}")
+                tables[mode] = (out / "table.md").read_text(encoding="utf-8")
+            # One repeat of three below the line: the median is above it, the minimum is not.
+            self.assertIn("| 20.00 (20.00–20.00) | 20.00 (16.00–20.00) |", tables["dip_seed_2"])
+            self.assertRegex(tables["dip_seed_2"], r"\| 1 \| uneven \|[^\n]*\| 3/3 \| sustained \|")
+            # Two of three below it: the median is below, the maximum is not.
+            self.assertIn("| 20.00 (20.00–20.00) | 16.00 (16.00–20.00) |", tables["full_seed_2"])
+            self.assertRegex(
+                tables["full_seed_2"],
+                r"\| 1 \| uneven \|[^\n]*\| 3/3 \| not sustained \(median ok 16\.00 < 19\.00 \(95% of 20\.00\)\) \|",
+            )
+        finally:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    def test_a_rung_cut_short_is_not_judged_and_a_rung_recorded_twice_is_refused(self) -> None:
+        tmp_dir = Path(tempfile.mkdtemp(prefix="rvp-sweep-short-"))
+        try:
+            out = tmp_dir / "out"
+            rc, _out, err = _run_cli_isolated(
+                _PARITY_DIR / "sweep.py",
+                [
+                    "--driver", str(_write_fake_driver(tmp_dir)),
+                    "--provider", "a=memory-shared",
+                    "--provider", "b=memory-shared",
+                    "--scenarios", "D2",
+                    "--repeats", "3",
+                    "--duration", "0.1",
+                    "--max-rungs", "2",
+                    "--out", str(out),
+                ],
+            )
+            self.assertEqual(rc, 0, f"stderr:\n{err}")
+            jsonl_path = out / "runs.jsonl"
+            lines = jsonl_path.read_text(encoding="utf-8").splitlines()
+            whole_table = (out / "table.md").read_bytes()
+
+            # Rung 1 whole (three repeats of two providers), then rung 2 stopped inside its second
+            # repeat, which `b` starts.
+            jsonl_path.write_text("\n".join(lines[:9]) + "\n", encoding="utf-8")
+            rc2, _out2, err2 = _run_cli_isolated(_PARITY_DIR / "sweep.py", ["--render", str(out)])
+            self.assertEqual(rc2, 0, f"stderr:\n{err2}")
+            table = (out / "table.md").read_text(encoding="utf-8")
+            self.assertRegex(table, r"\| 1 \| a \|[^\n]*\| 3/3 \| sustained \|")
+            self.assertRegex(table, r"\| 2 \| a \|[^\n]*\| 1/1 \| not judged \(stopped after 1 of 3 repeats\) \|")
+            self.assertRegex(table, r"\| 2 \| b \|[^\n]*\| 2/2 \| not judged \(stopped after 2 of 3 repeats\) \|")
+            for name in ("a", "b"):
+                self.assertIn(
+                    f"`{name}` — last sustained: rung 1 (4×5 = 20.00 steps/s); first not sustained: "
+                    "not reached (rung 2 was cut short and is not judged)",
+                    table,
+                )
+            self.assertNotIn("first not sustained: rung", table)
+            self.assertNotIn("first not sustained (", table)
+
+            # A provider with no record at all on the rung reads the same way.
+            jsonl_path.write_text("\n".join(lines[:7]) + "\n", encoding="utf-8")
+            rc3, _out3, err3 = _run_cli_isolated(_PARITY_DIR / "sweep.py", ["--render", str(out)])
+            self.assertEqual(rc3, 0, f"stderr:\n{err3}")
+            self.assertRegex(
+                (out / "table.md").read_text(encoding="utf-8"),
+                r"\| 2 \| b \|[^\n]*\| 0/0 \| not judged \(stopped after 0 of 3 repeats\) \|",
+            )
+
+            # Two sweeps' records in one file are not one sweep with twice the repeats.
+            jsonl_path.write_text("\n".join(lines + lines) + "\n", encoding="utf-8")
+            (out / "table.md").write_bytes(whole_table)
+            rc4, _out4, err4 = _run_cli_isolated(_PARITY_DIR / "sweep.py", ["--render", str(out)])
+            self.assertEqual(rc4, 2)
+            self.assertIn("6 records for one rung", err4)
+            self.assertIn("the sweep ran 3 repeats", err4)
+            self.assertEqual((out / "table.md").read_bytes(), whole_table)
+        finally:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    def test_a_run_in_another_removal_mode_than_its_row_is_a_failed_run(self) -> None:
+        tmp_dir = Path(tempfile.mkdtemp(prefix="rvp-sweep-mode-"))
+        try:
+            out = tmp_dir / "out"
+            rc, _out, err = _run_cli_isolated(
+                _PARITY_DIR / "sweep.py",
+                [
+                    "--driver", str(_write_fake_driver(tmp_dir)),
+                    "--provider", "rv=rvisor:--urls=127.0.0.1:1",
+                    "--provider", "drifted=modal:--shared-fault=other_queue_ack",
+                    "--scenarios", "D1,Q1,Q5",
+                    "--repeats", "1",
+                    "--duration", "0.1",
+                    "--out", str(out),
+                ],
+            )
+            self.assertEqual(rc, 1, f"stderr:\n{err}")
+            problems = {(r["scenario"], r["provider"], r["queue_ack"]): r["problem"] for r in _read_records(out)}
+            drifted = "exit=0 (ran queue_ack=explicit, the row is auto)"
+            self.assertEqual(
+                problems,
+                {
+                    ("D1", "rv", None): None,
+                    ("D1", "drifted", None): None,
+                    ("Q1", "rv", "explicit"): None,
+                    ("Q1", "rv", "auto"): None,
+                    ("Q1", "drifted", "auto"): drifted,
+                    ("Q5", "rv", "explicit"): None,
+                    ("Q5", "rv", "auto"): None,
+                    ("Q5", "drifted", "auto"): drifted,
+                },
+            )
+            table = (out / "table.md").read_text(encoding="utf-8")
+            # One object per run, and two queues for each run of Q5.
+            self.assertIn("The 5 `rvisor` runs here left 7 dicts and queues", table)
+        finally:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+
     def test_exit_0_without_one_complete_clean_result_is_a_failed_run(self) -> None:
         tmp_dir = Path(tempfile.mkdtemp(prefix="rvp-sweep-result-"))
         try:
             fake_driver = _write_fake_driver(tmp_dir)
             for mode, problem in (
                 ("two_results", "exit=0 (2 RESULT lines)"),
-                ("partial_result", "exit=0 (RESULT lacks achieved_rate, intended_latency_p99_ms, ok, rejected, ambiguous)"),
+                (
+                    "partial_result",
+                    "exit=0 (RESULT lacks achieved_rate, ok_rate, intended_latency_p99_ms, ok, rejected, ambiguous)",
+                ),
                 ("violations_exit_0", "exit=0 (violations=3)"),
             ):
                 out = tmp_dir / mode

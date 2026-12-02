@@ -225,6 +225,7 @@ def _collect_schedule_stats(history_paths: Sequence[Path]) -> dict[str, Any]:
     pending_intended: dict[tuple[str, str, int], int] = {}
     pending_ops: dict[tuple[str, str, int], tuple[str, int]] = {}
     scheduled_ops = 0
+    scheduled_ok = 0
 
     for path in history_paths:
         if not path.exists():
@@ -245,6 +246,8 @@ def _collect_schedule_stats(history_paths: Sequence[Path]) -> dict[str, Any]:
                 op_id = (str(rec["workload"]), str(rec["client"]), int(rec["seq"]))
                 intended_val = pending_intended.pop(op_id, None)
                 op_start = pending_ops.pop(op_id, None)
+                if rec.get("outcome") == OUTCOME_OK and intended_val is not None:
+                    scheduled_ok += 1
                 if rec.get("outcome") == OUTCOME_OK and rec.get("end_ns") is not None:
                     end_val = int(rec["end_ns"])
                     if intended_val is not None:
@@ -255,6 +258,7 @@ def _collect_schedule_stats(history_paths: Sequence[Path]) -> dict[str, Any]:
 
     return {
         "scheduled_ops": scheduled_ops,
+        "scheduled_ok": scheduled_ok,
         "lateness_ms": _summarize_ns(lateness_ns),
         "intended_latency_ms": _summarize_ns(intended_latencies_ns),
         "op_latency_ms": {
@@ -737,6 +741,7 @@ def _format_result_line(
     duration_s: float,
     intended_rate: float,
     achieved_rate: float,
+    ok_rate: float,
     lateness: Mapping[str, Any],
     intended_latency: Mapping[str, Any],
     hot_keys: int | None = None,
@@ -759,6 +764,7 @@ def _format_result_line(
             f"duration_s={duration_s:.4f}",
             f"intended_rate={intended_rate:.2f}",
             f"achieved_rate={achieved_rate:.2f}",
+            f"ok_rate={ok_rate:.2f}",
             f"ok={outcomes.get('ok', 0)}",
             f"rejected={outcomes.get('rejected', 0)}",
             f"ambiguous={outcomes.get('ambiguous', 0)}",
@@ -1148,6 +1154,9 @@ def run_driver(args: argparse.Namespace) -> int:
         )
         intended_rate = float(args.clients) * float(args.rate)
         achieved_rate = float(sched_stats["scheduled_ops"]) / elapsed_phase1_s
+        # A step counts as achieved when it starts, whatever its outcome; this counts the ones
+        # that ended ok.
+        ok_rate = float(sched_stats["scheduled_ok"]) / elapsed_phase1_s
 
         summary["driver"] = {
             "clients": args.clients,
@@ -1156,6 +1165,7 @@ def run_driver(args: argparse.Namespace) -> int:
             "phase1_elapsed_s": round(elapsed_phase1_s, 4),
             "intended_rate": round(intended_rate, 4),
             "achieved_rate": round(achieved_rate, 4),
+            "ok_rate": round(ok_rate, 4),
             "killed_client": kill_client if kill_client in killed_set else None,
             **({"hot_keys": int(args.hot_keys)} if args.workload == "dict_hot" else {}),
             **(
@@ -1178,6 +1188,7 @@ def run_driver(args: argparse.Namespace) -> int:
                 duration_s=elapsed_phase1_s,
                 intended_rate=intended_rate,
                 achieved_rate=achieved_rate,
+                ok_rate=ok_rate,
                 lateness=sched_stats["lateness_ms"],
                 intended_latency=sched_stats["intended_latency_ms"],
                 hot_keys=int(args.hot_keys) if args.workload == "dict_hot" else None,
