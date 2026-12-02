@@ -807,7 +807,10 @@ fn thread_created_during_kill_all_never_runs() {
             let gate = self.0.lock().unwrap().take();
             if let Some((marked, resume)) = gate {
                 marked.send(tg).unwrap();
-                let _ = resume.recv_timeout(Duration::from_secs(10));
+                assert_ne!(
+                    resume.recv_timeout(Duration::from_secs(10)),
+                    Err(mpsc::RecvTimeoutError::Timeout)
+                );
             }
         }
     }
