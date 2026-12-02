@@ -1547,3 +1547,142 @@ ok
 
 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 6 filtered out; finished in 35.16s
 ```
+
+## Vivid Job Disk: Disk Tree, Materialise, Private Copy, Write Bookkeeping and Capture (`job_disk`)
+
+What a Vivid job's root disk costs with the first mechanism (#1918): the image's disk is an `ExtentTree` in the blob store, it is materialised once per worker as a sparse file, each job gets a private copy of that file, and a capture stores the pages the job wrote. Two disks: 128 MiB with 32 MiB of data, and 2 GiB with 300 MiB of data. `File` rows are the same operation on a plain file in the same run, as the baseline for `JobDisk`'s bookkeeping.
+
+### Command
+
+```sh
+cargo bench -p rvisor-worker-pager --bench job_disk
+```
+
+### Environment
+
+- **Commit:** `5ac572fb307c68ca442fce363b69c944cc4e233c` (`storage/vivid-job-disk`)
+- **Toolchain & profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `bench` profile (optimized)
+- **Machine:** `x86_64`, `Intel(R) Xeon(R) 6975P-C` (192 vCPUs), 371 GiB RAM, shared cloud VM
+- **OS / Kernel:** Ubuntu 24.04 (`Linux 7.0.0-1017-aws x86_64`)
+- **File system of the temporary directory:** ext4 (no reflinks)
+- **Host load:** printed at the start and end of each invocation in the raw output
+- Three invocations back to back. Store and source are a `LocalDirStore` on the same file system, so every figure is page cache to page cache: no network, no pager daemon, and no durable sync except where the code under test calls one.
+
+### Summary (3 Invocations, median `[min..max]`)
+
+| Disk | Operation | ms |
+|---|---|---|
+| 2 GiB / 300 MiB | `write_disk_tree` | 237.87 `[237.05..239.07]` |
+| 2 GiB / 300 MiB | `materialize` | 139.91 `[135.35..168.56]` |
+| 2 GiB / 300 MiB | `JobDisk::create` (copy of the data runs, `reflinked=false`) | 105.93 `[104.35..106.43]` |
+| 2 GiB / 300 MiB | `capture`, 1 MiB written | 1.14 `[1.11..1.15]` |
+| 2 GiB / 300 MiB | `capture`, 64 MiB written | 51.80 `[51.06..51.99]` |
+| 2 GiB / 300 MiB | `capture`, 1024 MiB written | 815.11 `[785.04..844.17]` |
+| 128 MiB / 32 MiB | `write_disk_tree` | 31.18 `[27.38..34.89]` |
+| 128 MiB / 32 MiB | `materialize` | 18.49 `[16.27..19.49]` |
+| 128 MiB / 32 MiB | `JobDisk::create` | 10.70 `[10.51..11.13]` |
+| 128 MiB / 32 MiB | `capture`, 1 MiB written | 1.46 `[1.42..1.51]` |
+| 128 MiB / 32 MiB | `capture`, 64 MiB written | 51.41 `[51.34..53.61]` |
+
+4 KiB random writes, `JobDisk` against `File`, as the harness prints it: 2 GiB disk `+8.63%`, `+9.33%`, `+11.44%`; 128 MiB disk `+6.48%`, `+12.03%`, `+4.37%`.
+
+### Reading
+
+- **The private copy is acceptable for the first slice and is the cost to beat.** On a file system without reflinks a job's disk costs about 105 ms per 300 MiB of image data, with a spread of 2 ms, and the copy allocates what the data needs (`copy_alloc=300.0MiB` of a 2 GiB disk). It is linear in the image's data by construction; larger images were not measured. This is the baseline the write layer over a lazily fetched base will be compared against, in the same run, before it replaces the copy. Nothing about the write layer is decided by this record.
+- **The reflink path was not measured.** The host's file system is ext4, so every `JobDisk::create` here is the copy (`reflinked=false`).
+- **A capture costs what the job wrote, not what the disk holds:** about 1.1 ms for 1 MiB written on a 2 GiB disk, 52 ms for 64 MiB on either disk, about 0.8 s for 1 GiB.
+- **The written-page bitmap costs between 4% and 12% on 4 KiB random writes in this harness,** where a write is a page-cache copy with no device behind it. On the small disk the spread between invocations (4% to 12%) is as wide as the figure. Accepted for the first slice; not a decision between alternatives.
+- **The sequential read rows are not a result.** `JobDisk::read_at` is one `pread` like the baseline; the harness shows `JobDisk` faster by 27% to 36% in every invocation, which can only be the state of the two files' cached pages. The rows stay in the raw output; nothing is read from them.
+- `materialize` on the larger disk varied from 135 to 169 ms across invocations on this shared host.
+
+### Raw Output (All 3 Invocations)
+
+```text
+     Running benches/job_disk.rs (target/release/build/rvisor-worker-pager/976da395777cc42d/out/job_disk-976da395777cc42d)
+load average at start: 5.29 9.91 10.89 3/8243 3201005
+temp dir: /tmp
+
+disk          | operation                    | elapsed_ms |      MiB/s | detail
+--------------+------------------------------+------------+------------+---------------------------------------------
+128MiB/32MiB  | write_disk_tree              |      34.89 |      917.2 | data=32.0MiB blobs=4 holes_skipped=96.0MiB src_alloc=32.0MiB
+128MiB/32MiB  | materialize (local)          |      19.49 |     1641.7 | data=32.0MiB alloc=32.0MiB runs=16 fetches=4
+128MiB/32MiB  | JobDisk::create              |      11.13 |     2874.1 | reflinked=false base_alloc=32.0MiB copy_alloc=32.0MiB
+128MiB/32MiB  | seq_read File (32MiB)        |       2.81 |    11380.9 | 64KiB pread baseline
+128MiB/32MiB  | seq_read JobDisk (32MiB)     |       1.82 |    17596.6 | vs File: -35.32%
+128MiB/32MiB  | rand_w4k File (8192)         |      17.48 |     1830.9 | 468709 ops/s
+128MiB/32MiB  | rand_w4k JobDisk (8192)      |      18.61 |     1719.5 | 440197 ops/s (vs File: +6.48%)
+128MiB/32MiB  | capture (1MiB dirty)         |       1.51 |      660.8 | blobs=1 idx_nodes=4 reused_leaves=62
+128MiB/32MiB  | capture (64MiB dirty)        |      53.61 |     1193.8 | blobs=8 idx_nodes=131 reused_leaves=32
+2GiB/300MiB   | write_disk_tree              |     237.87 |     1261.2 | data=300.0MiB blobs=38 holes_skipped=1748.0MiB src_alloc=300.0MiB
+2GiB/300MiB   | materialize (local)          |     168.56 |     1779.7 | data=300.0MiB alloc=300.0MiB runs=53 fetches=38
+2GiB/300MiB   | JobDisk::create              |     104.35 |     2875.0 | reflinked=false base_alloc=300.0MiB copy_alloc=300.0MiB
+2GiB/300MiB   | seq_read File (64MiB)        |       6.60 |     9704.1 | 64KiB pread baseline
+2GiB/300MiB   | seq_read JobDisk (64MiB)     |       4.82 |    13280.7 | vs File: -26.93%
+2GiB/300MiB   | rand_w4k File (16384)        |      42.96 |     1489.8 | 381395 ops/s
+2GiB/300MiB   | rand_w4k JobDisk (16384)     |      46.67 |     1371.5 | 351098 ops/s (vs File: +8.63%)
+2GiB/300MiB   | capture (1MiB dirty)         |       1.15 |      866.0 | blobs=1 idx_nodes=4 reused_leaves=606
+2GiB/300MiB   | capture (64MiB dirty)        |      51.06 |     1253.5 | blobs=8 idx_nodes=131 reused_leaves=570
+2GiB/300MiB   | capture (1024MiB dirty)      |     815.11 |     1256.3 | blobs=128 idx_nodes=2081 reused_leaves=304
+
+load average at end: 5.02 9.78 10.84 4/8248 3201779
+```
+
+```text
+     Running benches/job_disk.rs (target/release/build/rvisor-worker-pager/976da395777cc42d/out/job_disk-976da395777cc42d)
+load average at start: 5.02 9.78 10.84 5/8248 3201792
+temp dir: /tmp
+
+disk          | operation                    | elapsed_ms |      MiB/s | detail
+--------------+------------------------------+------------+------------+---------------------------------------------
+128MiB/32MiB  | write_disk_tree              |      31.18 |     1026.3 | data=32.0MiB blobs=4 holes_skipped=96.0MiB src_alloc=32.0MiB
+128MiB/32MiB  | materialize (local)          |      18.49 |     1731.0 | data=32.0MiB alloc=32.0MiB runs=16 fetches=4
+128MiB/32MiB  | JobDisk::create              |      10.70 |     2991.6 | reflinked=false base_alloc=32.0MiB copy_alloc=32.0MiB
+128MiB/32MiB  | seq_read File (32MiB)        |       2.82 |    11330.9 | 64KiB pread baseline
+128MiB/32MiB  | seq_read JobDisk (32MiB)     |       1.83 |    17516.9 | vs File: -35.31%
+128MiB/32MiB  | rand_w4k File (8192)         |      16.40 |     1951.0 | 499448 ops/s
+128MiB/32MiB  | rand_w4k JobDisk (8192)      |      18.38 |     1741.4 | 445797 ops/s (vs File: +12.03%)
+128MiB/32MiB  | capture (1MiB dirty)         |       1.42 |      703.0 | blobs=1 idx_nodes=4 reused_leaves=62
+128MiB/32MiB  | capture (64MiB dirty)        |      51.34 |     1246.6 | blobs=8 idx_nodes=131 reused_leaves=32
+2GiB/300MiB   | write_disk_tree              |     237.05 |     1265.6 | data=300.0MiB blobs=38 holes_skipped=1748.0MiB src_alloc=300.0MiB
+2GiB/300MiB   | materialize (local)          |     139.91 |     2144.2 | data=300.0MiB alloc=300.0MiB runs=53 fetches=38
+2GiB/300MiB   | JobDisk::create              |     105.93 |     2832.0 | reflinked=false base_alloc=300.0MiB copy_alloc=300.0MiB
+2GiB/300MiB   | seq_read File (64MiB)        |       6.67 |     9591.2 | 64KiB pread baseline
+2GiB/300MiB   | seq_read JobDisk (64MiB)     |       4.76 |    13436.1 | vs File: -28.62%
+2GiB/300MiB   | rand_w4k File (16384)        |      45.99 |     1391.6 | 356261 ops/s
+2GiB/300MiB   | rand_w4k JobDisk (16384)     |      50.28 |     1272.9 | 325869 ops/s (vs File: +9.33%)
+2GiB/300MiB   | capture (1MiB dirty)         |       1.11 |      902.6 | blobs=1 idx_nodes=4 reused_leaves=606
+2GiB/300MiB   | capture (64MiB dirty)        |      51.80 |     1235.6 | blobs=8 idx_nodes=131 reused_leaves=570
+2GiB/300MiB   | capture (1024MiB dirty)      |     785.04 |     1304.4 | blobs=128 idx_nodes=2081 reused_leaves=304
+
+load average at end: 5.02 9.78 10.84 4/8240 3202777
+```
+
+```text
+     Running benches/job_disk.rs (target/release/build/rvisor-worker-pager/976da395777cc42d/out/job_disk-976da395777cc42d)
+load average at start: 5.02 9.78 10.84 4/8240 3202790
+temp dir: /tmp
+
+disk          | operation                    | elapsed_ms |      MiB/s | detail
+--------------+------------------------------+------------+------------+---------------------------------------------
+128MiB/32MiB  | write_disk_tree              |      27.38 |     1168.6 | data=32.0MiB blobs=4 holes_skipped=96.0MiB src_alloc=32.0MiB
+128MiB/32MiB  | materialize (local)          |      16.27 |     1966.8 | data=32.0MiB alloc=32.0MiB runs=16 fetches=4
+128MiB/32MiB  | JobDisk::create              |      10.51 |     3044.1 | reflinked=false base_alloc=32.0MiB copy_alloc=32.0MiB
+128MiB/32MiB  | seq_read File (32MiB)        |       2.81 |    11373.3 | 64KiB pread baseline
+128MiB/32MiB  | seq_read JobDisk (32MiB)     |       1.81 |    17695.8 | vs File: -35.73%
+128MiB/32MiB  | rand_w4k File (8192)         |      16.75 |     1910.7 | 489127 ops/s
+128MiB/32MiB  | rand_w4k JobDisk (8192)      |      17.48 |     1830.6 | 468627 ops/s (vs File: +4.37%)
+128MiB/32MiB  | capture (1MiB dirty)         |       1.46 |      683.9 | blobs=1 idx_nodes=4 reused_leaves=62
+128MiB/32MiB  | capture (64MiB dirty)        |      51.41 |     1244.9 | blobs=8 idx_nodes=131 reused_leaves=32
+2GiB/300MiB   | write_disk_tree              |     239.07 |     1254.9 | data=300.0MiB blobs=38 holes_skipped=1748.0MiB src_alloc=300.0MiB
+2GiB/300MiB   | materialize (local)          |     135.35 |     2216.6 | data=300.0MiB alloc=300.0MiB runs=53 fetches=38
+2GiB/300MiB   | JobDisk::create              |     106.43 |     2818.7 | reflinked=false base_alloc=300.0MiB copy_alloc=300.0MiB
+2GiB/300MiB   | seq_read File (64MiB)        |       6.60 |     9699.0 | 64KiB pread baseline
+2GiB/300MiB   | seq_read JobDisk (64MiB)     |       4.71 |    13577.4 | vs File: -28.56%
+2GiB/300MiB   | rand_w4k File (16384)        |      45.87 |     1395.2 | 357160 ops/s
+2GiB/300MiB   | rand_w4k JobDisk (16384)     |      51.12 |     1251.9 | 320496 ops/s (vs File: +11.44%)
+2GiB/300MiB   | capture (1MiB dirty)         |       1.14 |      876.6 | blobs=1 idx_nodes=4 reused_leaves=606
+2GiB/300MiB   | capture (64MiB dirty)        |      51.99 |     1230.9 | blobs=8 idx_nodes=131 reused_leaves=570
+2GiB/300MiB   | capture (1024MiB dirty)      |     844.17 |     1213.0 | blobs=128 idx_nodes=2081 reused_leaves=304
+
+load average at end: 5.82 9.87 10.86 4/8252 3203746
+```
