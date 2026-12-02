@@ -34,10 +34,7 @@ fn generate_client_instance() -> u64 {
     static START: OnceLock<Instant> = OnceLock::new();
 
     let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
-    let elapsed_ns = START
-        .get_or_init(Instant::now)
-        .elapsed()
-        .as_nanos();
+    let elapsed_ns = START.get_or_init(Instant::now).elapsed().as_nanos();
     let rs = RandomState::new();
     let mut h = rs.build_hasher();
     h.write_u64(seq);

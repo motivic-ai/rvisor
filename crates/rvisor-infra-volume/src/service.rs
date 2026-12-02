@@ -297,6 +297,12 @@ struct RecallExpiryEntry {
     target: RecallExpiryTarget,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PauseState {
+    until_unix_ms: u64,
+    announced_epoch: PlacementEpoch,
+}
+
 #[derive(Clone, Default)]
 struct ServiceState {
     last_applied_index: u64,
@@ -305,7 +311,7 @@ struct ServiceState {
     active_sessions: BTreeMap<(VolumeId, JobId), SessionState>,
     session_to_key: BTreeMap<SessionId, (VolumeId, JobId)>,
     fenced_sessions: BTreeSet<SessionId>,
-    pauses: BTreeMap<JobId, u64>,
+    pauses: BTreeMap<JobId, PauseState>,
     leader_grace_until_ms: u64,
     recall_queues: BTreeMap<(VolumeId, JobId), Vec<RecallNotice>>,
     /// Recall-only min-heap keyed by conservative lower-bound deadline (`deadline_ms <= effective_deadline`).
@@ -445,6 +451,7 @@ enum LogCommand {
     AnnouncePause {
         job_id: JobId,
         until_unix_ms: u64,
+        announced_epoch: PlacementEpoch,
     },
     IssueFileRecall {
         volume_id: VolumeId,
@@ -503,6 +510,9 @@ enum LogCommand {
         rewritten_snapshots: Vec<(VolumeId, SnapshotId, BlobId)>,
         materialized_extents: Vec<MaterializedLiveExtent>,
     },
+    PruneExpiredPauses {
+        now_unix_ms: u64,
+    },
 }
 
 impl LogCommand {
@@ -556,10 +566,12 @@ impl LogCommand {
             Self::AnnouncePause {
                 job_id,
                 until_unix_ms,
+                announced_epoch,
             } => {
                 w.put_u8(4);
                 w.put_job_id(*job_id);
                 w.put_u64(*until_unix_ms);
+                w.put_u64(announced_epoch.0);
             }
             Self::IssueFileRecall {
                 volume_id,
@@ -701,6 +713,10 @@ impl LogCommand {
                     encode_extent_backing(&mut w, &m.new_backing)?;
                 }
             }
+            Self::PruneExpiredPauses { now_unix_ms } => {
+                w.put_u8(15);
+                w.put_u64(*now_unix_ms);
+            }
         }
         Ok(w.into_vec())
     }
@@ -747,6 +763,7 @@ impl LogCommand {
             4 => Self::AnnouncePause {
                 job_id: r.get_job_id()?,
                 until_unix_ms: r.get_u64()?,
+                announced_epoch: PlacementEpoch(r.get_u64()?),
             },
             5 => {
                 let volume_id = r.get_u64()?;
@@ -861,6 +878,9 @@ impl LogCommand {
                     materialized_extents,
                 }
             }
+            15 => Self::PruneExpiredPauses {
+                now_unix_ms: r.get_u64()?,
+            },
             other => {
                 return Err(VolumeError::Wire(WireError::InvalidDiscriminant {
                     field: "log_command",
@@ -1144,10 +1164,10 @@ fn truncate_extents(extents: &mut BTreeMap<u64, Extent>, new_size: u64) -> Resul
 fn effective_recall_deadline(
     recall: &RecallState,
     job_id: JobId,
-    pauses: &BTreeMap<JobId, u64>,
+    pauses: &BTreeMap<JobId, PauseState>,
     leader_grace_until_ms: u64,
 ) -> u64 {
-    let pause_until = pauses.get(&job_id).copied().unwrap_or(0);
+    let pause_until = pauses.get(&job_id).map_or(0, |p| p.until_unix_ms);
     recall
         .silence_deadline_ms
         .max(pause_until)
@@ -1494,11 +1514,35 @@ impl VolumeService {
         Ok(revoked)
     }
 
+    /// Return the currently recorded pause `(until_unix_ms, announced_epoch)` for `job_id`, if any.
+    pub fn pause_entry(&self, job_id: JobId) -> Option<(u64, PlacementEpoch)> {
+        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .pauses
+            .get(&job_id)
+            .map(|p| (p.until_unix_ms, p.announced_epoch))
+    }
+
+    /// Return the number of pause entries currently held in the state machine.
+    pub fn pause_count(&self) -> usize {
+        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.pauses.len()
+    }
+
     fn tick_timeouts_locked(&self, state: &mut ServiceState) -> Result<usize, VolumeError> {
-        if state.recall_heap.is_empty() {
+        if state.recall_heap.is_empty() && state.pauses.is_empty() {
             return Ok(0);
         }
         let now = self.clock.now_unix_ms();
+        if state.pauses.values().any(|p| now >= p.until_unix_ms) {
+            self.append_and_apply_locked(
+                state,
+                LogCommand::PruneExpiredPauses { now_unix_ms: now },
+            )?;
+        }
+        if state.recall_heap.is_empty() {
+            return Ok(0);
+        }
         if now < state.leader_grace_until_ms {
             return Ok(0);
         }
@@ -1990,20 +2034,34 @@ impl VolumeService {
                 job_id,
                 until_unix_ms,
             } => {
-                if env.session_id != 0 {
-                    let (_sess_vol, sess_job) = guard.resolve_session(env.session_id)?;
+                let announced_epoch = if env.session_id != 0 {
+                    let (sess_vol, sess_job) = guard.resolve_session(env.session_id)?;
                     if sess_job != job_id {
                         return Err(VolumeError::PermissionDenied(format!(
                             "session {} belongs to job {sess_job:?}, not {job_id:?}",
                             env.session_id
                         )));
                     }
-                }
+                    guard
+                        .active_sessions
+                        .get(&(sess_vol, sess_job))
+                        .map(|s| s.placement_epoch)
+                        .unwrap_or(PlacementEpoch(0))
+                } else {
+                    guard
+                        .active_sessions
+                        .iter()
+                        .filter(|&(&(_, j), _)| j == job_id)
+                        .map(|(_, s)| s.placement_epoch)
+                        .max()
+                        .unwrap_or(PlacementEpoch(0))
+                };
                 self.append_and_apply_locked(
                     &mut guard,
                     LogCommand::AnnouncePause {
                         job_id,
                         until_unix_ms,
+                        announced_epoch,
                     },
                 )?;
                 Ok(VolumeResponse::Unit)
@@ -2219,6 +2277,7 @@ impl VolumeService {
         Ok(resp)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn handle_open_session(
         &self,
         state: &mut ServiceState,
@@ -3388,6 +3447,63 @@ fn apply_log_command(
             );
             state.session_to_key.insert(session_id, (volume_id, job_id));
 
+            // A job resuming at a placement epoch strictly newer than the one its pause was
+            // announced under ends that pause; reopen at the same epoch keeps the pause.
+            if state
+                .pauses
+                .get(&job_id)
+                .is_some_and(|p| placement_epoch > p.announced_epoch)
+            {
+                state.pauses.remove(&job_id);
+                let mut rescheduled = Vec::new();
+                for (&vid, v) in &state.volumes {
+                    for (&inode, holders) in &v.file_leases {
+                        if let Some(lease) = holders.get(&job_id)
+                            && let Some(recall) = &lease.recall
+                        {
+                            let eff_deadline = effective_recall_deadline(
+                                recall,
+                                job_id,
+                                &state.pauses,
+                                state.leader_grace_until_ms,
+                            );
+                            rescheduled.push((
+                                eff_deadline,
+                                vid,
+                                RecallExpiryTarget::File {
+                                    inode,
+                                    job_id,
+                                    epoch: lease.epoch,
+                                },
+                            ));
+                        }
+                    }
+                    for (&dir_inode, dl) in &v.dir_leases {
+                        if dl.job_id == job_id
+                            && let Some(recall) = &dl.recall
+                        {
+                            let eff_deadline = effective_recall_deadline(
+                                recall,
+                                job_id,
+                                &state.pauses,
+                                state.leader_grace_until_ms,
+                            );
+                            rescheduled.push((
+                                eff_deadline,
+                                vid,
+                                RecallExpiryTarget::Dir {
+                                    dir_inode,
+                                    epoch: dl.epoch,
+                                },
+                            ));
+                        }
+                    }
+                }
+                for (deadline, vid, target) in rescheduled {
+                    state.schedule_recall_expiry(deadline, vid, target);
+                }
+            }
+
             Ok(VolumeResponse::SessionOpened {
                 session_id,
                 leader_term: LeaderTerm(1),
@@ -3441,9 +3557,31 @@ fn apply_log_command(
         LogCommand::AnnouncePause {
             job_id,
             until_unix_ms,
+            announced_epoch,
         } => {
-            let entry = state.pauses.entry(job_id).or_insert(0);
-            *entry = (*entry).max(until_unix_ms);
+            match state.pauses.get_mut(&job_id) {
+                Some(existing) if announced_epoch > existing.announced_epoch => {
+                    *existing = PauseState {
+                        until_unix_ms,
+                        announced_epoch,
+                    };
+                }
+                Some(existing) if announced_epoch == existing.announced_epoch => {
+                    existing.until_unix_ms = existing.until_unix_ms.max(until_unix_ms);
+                }
+                Some(_) => {
+                    // Ignore stale pause announcement from an older placement epoch.
+                }
+                None => {
+                    state.pauses.insert(
+                        job_id,
+                        PauseState {
+                            until_unix_ms,
+                            announced_epoch,
+                        },
+                    );
+                }
+            }
             Ok(VolumeResponse::Unit)
         }
         LogCommand::IssueFileRecall {
@@ -3917,6 +4055,10 @@ fn apply_log_command(
             if roots_changed {
                 state.bump_root_set_epoch();
             }
+            Ok(VolumeResponse::Unit)
+        }
+        LogCommand::PruneExpiredPauses { now_unix_ms } => {
+            state.pauses.retain(|_, p| p.until_unix_ms > now_unix_ms);
             Ok(VolumeResponse::Unit)
         }
     }
@@ -5388,9 +5530,10 @@ fn encode_service_snapshot(
     }
 
     w.put_len(state.pauses.len())?;
-    for (&job_id, &until_ms) in &state.pauses {
+    for (&job_id, &pause) in &state.pauses {
         w.put_job_id(job_id);
-        w.put_u64(until_ms);
+        w.put_u64(pause.until_unix_ms);
+        w.put_u64(pause.announced_epoch.0);
     }
 
     w.put_len(state.recall_queues.len())?;
@@ -5753,11 +5896,18 @@ fn decode_service_snapshot(bytes: &[u8]) -> Result<(u64, LeaderTerm, ServiceStat
         state.fenced_sessions.insert(r.get_u64()?);
     }
 
-    let pause_count = r.get_len(JobId::WIRE_LEN + 8)?;
+    let pause_count = r.get_len(JobId::WIRE_LEN + 16)?;
     for _ in 0..pause_count {
         let job_id = r.get_job_id()?;
-        let until_ms = r.get_u64()?;
-        state.pauses.insert(job_id, until_ms);
+        let until_unix_ms = r.get_u64()?;
+        let announced_epoch = PlacementEpoch(r.get_u64()?);
+        state.pauses.insert(
+            job_id,
+            PauseState {
+                until_unix_ms,
+                announced_epoch,
+            },
+        );
     }
 
     let recall_q_count = r.get_len(JobId::WIRE_LEN + 12)?;
@@ -5970,6 +6120,17 @@ impl VolumeStateMachineCore {
             .active_sessions
             .get(&(volume_id, job_id))
             .map(|s| s.applied_seqs.len())
+    }
+
+    pub(crate) fn pause_entry(&self, job_id: JobId) -> Option<(u64, PlacementEpoch)> {
+        self.state
+            .pauses
+            .get(&job_id)
+            .map(|p| (p.until_unix_ms, p.announced_epoch))
+    }
+
+    pub(crate) fn pause_count(&self) -> usize {
+        self.state.pauses.len()
     }
 
     pub(crate) fn apply_committed(

@@ -1218,7 +1218,13 @@ impl DropNextReplyTcpTransport {
 
     fn read_frame(
         stream: &mut std::net::TcpStream,
-    ) -> Result<(rvisor_warden_volume::VolumeFrameHeader, rvisor_warden_volume::VolumeMessage), VolumeClientError> {
+    ) -> Result<
+        (
+            rvisor_warden_volume::VolumeFrameHeader,
+            rvisor_warden_volume::VolumeMessage,
+        ),
+        VolumeClientError,
+    > {
         use std::io::Read;
         let mut hdr_buf = [0u8; rvisor_warden_volume::VolumeFrameHeader::WIRE_LEN];
         stream
@@ -1373,7 +1379,10 @@ fn real_volume_process_dropped_reply_create_rename_unlink_replayed_exactly_once(
     let vol_addr: SocketAddr = loop {
         line.clear();
         let n = reader.read_line(&mut line).expect("read stdout");
-        assert!(n > 0, "rvisor-infra-volume exited before printing listening=");
+        assert!(
+            n > 0,
+            "rvisor-infra-volume exited before printing listening="
+        );
         if let Some(rest) = line.trim().strip_prefix("listening=") {
             break rest.parse().expect("parse volume SocketAddr");
         }

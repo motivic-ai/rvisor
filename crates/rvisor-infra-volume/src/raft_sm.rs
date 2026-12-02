@@ -294,6 +294,19 @@ impl VolumeRaftStateMachine {
         self.core.session_applied_seq_count(volume_id, job_id)
     }
 
+    /// Return the recorded pause `(until_unix_ms, announced_epoch)` for `job_id`, if any.
+    pub fn pause_entry(
+        &self,
+        job_id: rvisor_protocol::JobId,
+    ) -> Option<(u64, rvisor_protocol::PlacementEpoch)> {
+        self.core.pause_entry(job_id)
+    }
+
+    /// Return the number of pause entries currently held in this Raft state machine.
+    pub fn pause_count(&self) -> usize {
+        self.core.pause_count()
+    }
+
     /// Monotonic counter of Raft log payload bytes applied to this state machine.
     pub fn applied_bytes_counter(&self) -> Arc<AtomicU64> {
         Arc::clone(&self.applied_bytes)

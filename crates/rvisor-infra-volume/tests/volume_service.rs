@@ -4067,8 +4067,10 @@ fn open_session_preserves_applied_seqs_only_for_same_instance_and_same_epoch() {
     let store = Arc::new(rvisor_blob::MemoryStore::new());
     let log = Arc::new(LocalWalVolumeLog::in_memory());
     let clock = Arc::new(ManualClock::new(10_000));
-    let mut cfg = VolumeServiceConfig::default();
-    cfg.max_session_dedup_entries = 4;
+    let cfg = VolumeServiceConfig {
+        max_session_dedup_entries: 4,
+        ..VolumeServiceConfig::default()
+    };
     let svc = VolumeService::open(store, log, clock, None, cfg).unwrap();
 
     let vol_id = 777u64;
@@ -4364,5 +4366,247 @@ fn open_session_preserves_applied_seqs_only_for_same_instance_and_same_epoch() {
     assert!(
         matches!(err_zero_inst, VolumeError::AlreadyExists(_)),
         "client_instance == 0 must not inherit applied_seqs, got {err_zero_inst:?}"
+    );
+}
+
+#[test]
+fn pause_ends_on_newer_epoch_open_session_keeps_same_epoch_and_prunes_on_tick() {
+    use rvisor_infra_volume::Clock;
+    let store = Arc::new(rvisor_blob::MemoryStore::new());
+    let log = Arc::new(LocalWalVolumeLog::in_memory());
+    let clock = Arc::new(ManualClock::new(10_000));
+    let cfg = VolumeServiceConfig::default();
+    let silence_ms = cfg.recall_silence_ms;
+    let svc =
+        VolumeService::open(store.clone(), log.clone(), clock.clone(), None, cfg.clone()).unwrap();
+
+    let vol_id = 778u64;
+    svc.create_volume(vol_id, VolumeConfig::default()).unwrap();
+    let job_a = job(101);
+    let job_b = job(102);
+    let job_c = job(103);
+    let job_d = job(104);
+
+    let (sess_a1, _, _) = svc
+        .open_session(vol_id, 0, job_a, PlacementEpoch(2), vec![])
+        .unwrap();
+    let (sess_b, _, _) = svc
+        .open_session(vol_id, 0, job_b, PlacementEpoch(1), vec![])
+        .unwrap();
+
+    let f1 = match call(
+        &svc,
+        sess_a1,
+        1,
+        VolumeRequest::Create {
+            parent: ROOT_INODE,
+            name: "pause_file1.bin".into(),
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            exclusive: true,
+        },
+    )
+    .unwrap()
+    {
+        VolumeResponse::Attr { attr } => attr,
+        other => panic!("expected Attr, got {other:?}"),
+    };
+    let f2 = match call(
+        &svc,
+        sess_a1,
+        2,
+        VolumeRequest::Create {
+            parent: ROOT_INODE,
+            name: "pause_file2.bin".into(),
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            exclusive: true,
+        },
+    )
+    .unwrap()
+    {
+        VolumeResponse::Attr { attr } => attr,
+        other => panic!("expected Attr, got {other:?}"),
+    };
+
+    // Job A holds Exclusive lease on f1 and announces a 60s pause under epoch 2.
+    assert!(matches!(
+        call(
+            &svc,
+            sess_a1,
+            3,
+            VolumeRequest::AcquireLease {
+                inode: f1.inode,
+                mode: LeaseMode::Exclusive,
+            },
+        )
+        .unwrap(),
+        VolumeResponse::LeaseGranted { .. }
+    ));
+    call(
+        &svc,
+        sess_a1,
+        4,
+        VolumeRequest::AnnouncePause {
+            job_id: job_a,
+            until_unix_ms: 10_000 + 60_000,
+        },
+    )
+    .unwrap();
+    assert_eq!(svc.pause_entry(job_a), Some((70_000, PlacementEpoch(2))));
+
+    // 1. OpenSession at the SAME epoch (2) MUST keep the pause.
+    let (_sess_a2, _, _) = svc
+        .open_session(vol_id, 0, job_a, PlacementEpoch(2), vec![])
+        .unwrap();
+    assert_eq!(svc.pause_entry(job_a), Some((70_000, PlacementEpoch(2))));
+
+    // Contender Job B triggers recall on f1 at t = 10_000. Because Job A is paused until 70_000,
+    // advancing past normal recall_silence_ms still does NOT revoke the lease.
+    assert!(matches!(
+        call(
+            &svc,
+            sess_b,
+            1,
+            VolumeRequest::AcquireLease {
+                inode: f1.inode,
+                mode: LeaseMode::Exclusive,
+            },
+        )
+        .unwrap(),
+        VolumeResponse::LeasePendingRecall { holder_job_id } if holder_job_id == job_a
+    ));
+    clock.advance_ms(silence_ms + 100);
+    assert_eq!(
+        svc.tick_timeouts().unwrap(),
+        0,
+        "active pause kept across same-epoch reopen must excuse recall past normal silence deadline"
+    );
+
+    // 2. OpenSession at a NEWER epoch (3 > 2) clears the pause AND reschedules the in-flight
+    //    recall onto the normal deadline (already elapsed), so tick_timeouts revokes immediately!
+    let (sess_a3, _, _) = svc
+        .open_session(vol_id, 0, job_a, PlacementEpoch(3), vec![])
+        .unwrap();
+    assert_eq!(
+        svc.pause_entry(job_a),
+        None,
+        "newer-epoch OpenSession must clear job_a's pause"
+    );
+    assert_eq!(
+        svc.tick_timeouts().unwrap(),
+        1,
+        "clearing pause on resume must restore normal recall deadline for pending recall"
+    );
+
+    // 3. After clearing the pause, a fresh contender recall on f2 uses the normal silence deadline
+    //    (not the cleared pause deadline).
+    let now_after = clock.now_unix_ms();
+    assert!(matches!(
+        call(
+            &svc,
+            sess_a3,
+            1,
+            VolumeRequest::AcquireLease {
+                inode: f2.inode,
+                mode: LeaseMode::Exclusive,
+            },
+        )
+        .unwrap(),
+        VolumeResponse::LeaseGranted { .. }
+    ));
+    // Announce another long pause under epoch 3, then immediately resume at epoch 4.
+    call(
+        &svc,
+        sess_a3,
+        2,
+        VolumeRequest::AnnouncePause {
+            job_id: job_a,
+            until_unix_ms: now_after + 120_000,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        svc.pause_entry(job_a),
+        Some((now_after + 120_000, PlacementEpoch(3)))
+    );
+    let (_sess_a4, _, _) = svc
+        .open_session(vol_id, 0, job_a, PlacementEpoch(4), vec![])
+        .unwrap();
+    assert_eq!(svc.pause_entry(job_a), None);
+
+    assert!(matches!(
+        call(
+            &svc,
+            sess_b,
+            2,
+            VolumeRequest::AcquireLease {
+                inode: f2.inode,
+                mode: LeaseMode::Exclusive,
+            },
+        )
+        .unwrap(),
+        VolumeResponse::LeasePendingRecall { holder_job_id } if holder_job_id == job_a
+    ));
+    clock.advance_ms(silence_ms - 1);
+    assert_eq!(svc.tick_timeouts().unwrap(), 0);
+    clock.advance_ms(1);
+    assert_eq!(
+        svc.tick_timeouts().unwrap(),
+        1,
+        "contender recall after pause cleared must expire at normal recall_silence_ms"
+    );
+
+    // 4. Expired pause entries are pruned via replicated tick command and persist across WAL replay.
+    let t_base = clock.now_unix_ms();
+    let (sess_c, _, _) = svc
+        .open_session(vol_id, 0, job_c, PlacementEpoch(1), vec![])
+        .unwrap();
+    let (sess_d, _, _) = svc
+        .open_session(vol_id, 0, job_d, PlacementEpoch(2), vec![])
+        .unwrap();
+    call(
+        &svc,
+        sess_c,
+        1,
+        VolumeRequest::AnnouncePause {
+            job_id: job_c,
+            until_unix_ms: t_base + 5_000,
+        },
+    )
+    .unwrap();
+    call(
+        &svc,
+        sess_d,
+        1,
+        VolumeRequest::AnnouncePause {
+            job_id: job_d,
+            until_unix_ms: t_base + 20_000,
+        },
+    )
+    .unwrap();
+    assert_eq!(svc.pause_count(), 2);
+
+    clock.advance_ms(4_999);
+    assert_eq!(svc.tick_timeouts().unwrap(), 0);
+    assert_eq!(svc.pause_count(), 2);
+
+    clock.advance_ms(1);
+    assert_eq!(svc.tick_timeouts().unwrap(), 0);
+    assert_eq!(svc.pause_entry(job_c), None);
+    assert_eq!(
+        svc.pause_entry(job_d),
+        Some((t_base + 20_000, PlacementEpoch(2)))
+    );
+
+    // Reopen from WAL: pruned job_c stays absent and job_d retains its announced_epoch.
+    drop(svc);
+    let reopened = VolumeService::open(store, log, clock, None, cfg).unwrap();
+    assert_eq!(reopened.pause_entry(job_c), None);
+    assert_eq!(
+        reopened.pause_entry(job_d),
+        Some((t_base + 20_000, PlacementEpoch(2)))
     );
 }

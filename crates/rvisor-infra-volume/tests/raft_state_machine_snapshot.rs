@@ -1325,7 +1325,11 @@ fn resign_rvvr_snapshot(mut bytes: Vec<u8>) -> Vec<u8> {
     bytes
 }
 
-fn build_empty_legacy_rvvr_snapshot(version: u16, applied_index: u64, applied_term: u64) -> Vec<u8> {
+fn build_empty_legacy_rvvr_snapshot(
+    version: u16,
+    applied_index: u64,
+    applied_term: u64,
+) -> Vec<u8> {
     let mut out = Vec::new();
     out.extend_from_slice(&VOLUME_RAFT_SNAPSHOT_MAGIC);
     out.extend_from_slice(&version.to_le_bytes());
@@ -1637,7 +1641,14 @@ fn snapshot_legacy_versions_refused_and_v3_validates_session_volume_and_tenant()
     )
     .unwrap();
     let (sid, _, _) = svc
-        .open_session_with_instance(700, 7, JobId::new(1, 77), PlacementEpoch(1), 0xCAFE_BABE, vec![])
+        .open_session_with_instance(
+            700,
+            7,
+            JobId::new(1, 77),
+            PlacementEpoch(1),
+            0xCAFE_BABE,
+            vec![],
+        )
         .unwrap();
     assert!(sid > 0);
 
@@ -1725,6 +1736,7 @@ fn encode_v2_announce_pause(job_id: JobId, until_unix_ms: u64) -> Vec<u8> {
     out.push(4u8); // LogCommand::AnnouncePause tag
     out.extend_from_slice(&job_id.to_le_bytes());
     out.extend_from_slice(&until_unix_ms.to_le_bytes());
+    out.extend_from_slice(&0u64.to_le_bytes()); // announced_epoch = PlacementEpoch(0)
     out
 }
 
@@ -2695,4 +2707,173 @@ fn three_node_raft_reopen_preserves_applied_seqs_across_dropped_reply_and_snapsh
         "replayed Unlink after snapshot + InstallSnapshot + reopen must succeed from preserved applied_seqs"
     );
     let _ = follower_b_id;
+}
+
+#[test]
+fn three_node_raft_pause_clears_on_newer_epoch_prunes_on_tick_and_survives_snapshot() {
+    let mut cluster = StatefulVolumeCluster::start("pause-3node", 3, WalDurability::WriteOnly);
+    let leader1 = cluster.wait_for_leader(ELECTION_TIMEOUT, None).unwrap();
+    let leader1_id = leader1.node_id();
+    let followers = cluster.followers_of(leader1_id);
+    assert_eq!(followers.len(), 2);
+    let follower_c_id = followers[1].node_id();
+
+    let clock = Arc::new(ManualClock::new(100_000));
+    let leader1_log = Arc::new(RaftVolumeLog::from_node(Arc::clone(&leader1)));
+    let svc1 = VolumeService::open(
+        cluster.blob_store.clone(),
+        leader1_log.clone(),
+        clock.clone(),
+        None,
+        VolumeServiceConfig::default(),
+    )
+    .unwrap();
+
+    let vol_id = 602u64;
+    svc1.create_volume(vol_id, VolumeConfig::default()).unwrap();
+    let job_a = job(701);
+    let job_b = job(702);
+
+    let (sess_a, _, _) = svc1
+        .open_session(vol_id, 0, job_a, PlacementEpoch(5), vec![])
+        .unwrap();
+    let (sess_b, _, _) = svc1
+        .open_session(vol_id, 0, job_b, PlacementEpoch(1), vec![])
+        .unwrap();
+
+    // Announce pause for job_a at epoch 5 (until 160_000) and job_b at epoch 1 (until 105_000).
+    svc1.execute(VolumeRequestEnvelope {
+        session_id: sess_a,
+        seq: 1,
+        request: VolumeRequest::AnnouncePause {
+            job_id: job_a,
+            until_unix_ms: 160_000,
+        },
+    })
+    .unwrap();
+    svc1.execute(VolumeRequestEnvelope {
+        session_id: sess_b,
+        seq: 1,
+        request: VolumeRequest::AnnouncePause {
+            job_id: job_b,
+            until_unix_ms: 105_000,
+        },
+    })
+    .unwrap();
+
+    // Same-epoch OpenSession for job_a MUST keep its pause.
+    let _ = svc1
+        .open_session(vol_id, 0, job_a, PlacementEpoch(5), vec![])
+        .unwrap();
+
+    let idx1 = leader1_log.last_index();
+    for f in &followers {
+        wait_applied(f, idx1, CATCHUP_TIMEOUT);
+    }
+
+    assert_eq!(svc1.pause_entry(job_a), Some((160_000, PlacementEpoch(5))));
+    assert_eq!(svc1.pause_entry(job_b), Some((105_000, PlacementEpoch(1))));
+    for f in &followers {
+        assert_eq!(
+            f.query_state(move |sm| sm.pause_entry(job_a)).unwrap(),
+            Some((160_000, PlacementEpoch(5))),
+            "follower {} must preserve job_a pause across same-epoch OpenSession",
+            f.node_id()
+        );
+        assert_eq!(
+            f.query_state(move |sm| sm.pause_entry(job_b)).unwrap(),
+            Some((105_000, PlacementEpoch(1))),
+            "follower {} must replicate job_b pause",
+            f.node_id()
+        );
+    }
+
+    // Verify pause map survives RVVR snapshot encode/restore AND InstallSnapshot to lagging follower C.
+    let snap_bytes = leader1
+        .query_state(|sm| sm.encode_snapshot().unwrap())
+        .unwrap();
+    let mut fresh_sm = VolumeRaftStateMachine::new();
+    fresh_sm.restore_from_bytes(&snap_bytes).unwrap();
+    assert_eq!(
+        fresh_sm.pause_entry(job_a),
+        Some((160_000, PlacementEpoch(5)))
+    );
+    assert_eq!(
+        fresh_sm.pause_entry(job_b),
+        Some((105_000, PlacementEpoch(1)))
+    );
+    assert_eq!(fresh_sm.pause_count(), 2);
+
+    drop(followers);
+    cluster.kill_node(follower_c_id);
+    // Advance one entry while C is down, then compact strictly past idx1 so C catches up via snapshot.
+    let _ = svc1
+        .open_session(vol_id, 0, job_b, PlacementEpoch(1), vec![])
+        .unwrap();
+    let compact_idx = leader1_log.last_index();
+    leader1_log.compact_up_to(compact_idx).unwrap();
+    wait_snapshot_index(&leader1, compact_idx, CATCHUP_TIMEOUT);
+
+    let follower_c = cluster.restart_node(follower_c_id);
+    wait_applied(&follower_c, compact_idx, CATCHUP_TIMEOUT);
+    wait_snapshot_index(&follower_c, compact_idx, CATCHUP_TIMEOUT);
+    assert_eq!(
+        follower_c
+            .query_state(move |sm| sm.pause_entry(job_a))
+            .unwrap(),
+        Some((160_000, PlacementEpoch(5)))
+    );
+    assert_eq!(
+        follower_c
+            .query_state(move |sm| sm.pause_entry(job_b))
+            .unwrap(),
+        Some((105_000, PlacementEpoch(1)))
+    );
+
+    // Advance clock to 105_000 (job_b's pause expired, job_a's still active) and tick on leader.
+    clock.advance_ms(5_000);
+    assert_eq!(svc1.tick_timeouts().unwrap(), 0);
+    let prune_idx = leader1_log.last_index();
+    assert!(
+        prune_idx > compact_idx,
+        "tick_timeouts must append a replicated PruneExpiredPauses entry"
+    );
+    let all_followers = cluster.followers_of(leader1_id);
+    for f in &all_followers {
+        wait_applied(f, prune_idx, CATCHUP_TIMEOUT);
+    }
+    assert_eq!(svc1.pause_entry(job_b), None);
+    assert_eq!(svc1.pause_entry(job_a), Some((160_000, PlacementEpoch(5))));
+    for f in &all_followers {
+        assert_eq!(
+            f.query_state(move |sm| sm.pause_entry(job_b)).unwrap(),
+            None,
+            "follower {} must prune expired job_b pause on replicated tick",
+            f.node_id()
+        );
+        assert_eq!(
+            f.query_state(move |sm| sm.pause_entry(job_a)).unwrap(),
+            Some((160_000, PlacementEpoch(5))),
+            "follower {} must retain unexpired job_a pause",
+            f.node_id()
+        );
+    }
+
+    // Newer-epoch OpenSession for job_a (epoch 6 > 5) clears job_a's pause on leader & followers.
+    let _ = svc1
+        .open_session(vol_id, 0, job_a, PlacementEpoch(6), vec![])
+        .unwrap();
+    let clear_idx = leader1_log.last_index();
+    for f in &all_followers {
+        wait_applied(f, clear_idx, CATCHUP_TIMEOUT);
+    }
+    assert_eq!(svc1.pause_entry(job_a), None);
+    assert_eq!(svc1.pause_count(), 0);
+    for f in &all_followers {
+        assert_eq!(
+            f.query_state(move |sm| sm.pause_entry(job_a)).unwrap(),
+            None
+        );
+        assert_eq!(f.query_state(|sm| sm.pause_count()).unwrap(), 0);
+    }
 }

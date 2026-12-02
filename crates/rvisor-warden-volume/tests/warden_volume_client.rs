@@ -33,8 +33,7 @@ use rvisor_warden_volume::{
     RecallOutcome, RecallReason, RingVolumePeer, RingVolumeTransport, SessionId,
     SharedMmapRecallPolicy, SharedVolumeMount, VolumeClientError, VolumeFsyncMode, VolumeId,
     VolumeMountSnapshot, VolumeRequest, VolumeRequestEnvelope, VolumeResponse, VolumeSession,
-    VolumeTransport,
-    wire_code,
+    VolumeTransport, wire_code,
 };
 
 // ---------------------------------------------------------------------------
@@ -10047,9 +10046,14 @@ fn concurrent_reopen_if_unchanged_sends_single_open_session_and_stores_current_i
     let transport = ReopenGateTransport::new(Arc::clone(&srv));
     let job = JobId::new(0, 40);
 
-    let (session, _) =
-        VolumeSession::open(340, job, PlacementEpoch(1), Vec::new(), Arc::clone(&transport))
-            .unwrap();
+    let (session, _) = VolumeSession::open(
+        340,
+        job,
+        PlacementEpoch(1),
+        Vec::new(),
+        Arc::clone(&transport),
+    )
+    .unwrap();
     let session = Arc::new(session);
     let initial_sid = session.info().session_id;
     assert_eq!(srv.active_session_id(job), Some(initial_sid));
@@ -10126,9 +10130,14 @@ fn reconnect_racing_reopen_serializes_open_session_and_stores_servers_current_id
     let transport = ReopenGateTransport::new(Arc::clone(&srv));
     let job = JobId::new(0, 41);
 
-    let (session, _) =
-        VolumeSession::open(341, job, PlacementEpoch(1), Vec::new(), Arc::clone(&transport))
-            .unwrap();
+    let (session, _) = VolumeSession::open(
+        341,
+        job,
+        PlacementEpoch(1),
+        Vec::new(),
+        Arc::clone(&transport),
+    )
+    .unwrap();
     let session = Arc::new(session);
     let sid1 = session.info().session_id;
 
@@ -10147,9 +10156,11 @@ fn reconnect_racing_reopen_serializes_open_session_and_stores_servers_current_id
 
     let s_rec = Arc::clone(&session);
     let t_rec = thread::spawn(move || s_rec.reconnect(PlacementEpoch(2)));
-    transport.wait_cond(Duration::from_secs(5), "reconnect OpenSession paused", |st| {
-        st.open_paused_count == 1
-    });
+    transport.wait_cond(
+        Duration::from_secs(5),
+        "reconnect OpenSession paused",
+        |st| st.open_paused_count == 1,
+    );
 
     // Launch a call that fails on `sid1` while `reconnect` is still inside `OpenSession`.
     let s_call = Arc::clone(&session);
