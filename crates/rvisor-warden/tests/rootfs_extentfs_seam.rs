@@ -660,10 +660,13 @@ mod live {
 
     /// Compile `fixtures/<name>.rs` musl-static into `out_dir/<name>`.
     fn build_fixture(out_dir: &Path, name: &str) -> PathBuf {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let out = out_dir.join(name);
+        build_guest(out_dir, &format!("../../fixtures/{name}.rs"))
+    }
+
+    fn build_guest(out_dir: &Path, source: &str) -> PathBuf {
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join(source);
+        let out = out_dir.join(source.file_stem().unwrap());
         let status = Command::new("rustc")
-            .current_dir(&root)
             .args([
                 "--edition=2024",
                 "--target",
@@ -678,10 +681,10 @@ mod live {
                 "-o",
             ])
             .arg(&out)
-            .arg(format!("fixtures/{name}.rs"))
+            .arg(&source)
             .status()
             .expect("invoke rustc for fixture");
-        assert!(status.success(), "rustc {name} fixture: {status}");
+        assert!(status.success(), "rustc {}: {status}", source.display());
         out
     }
 
@@ -748,6 +751,96 @@ mod live {
         );
         assert_eq!(out, GREETING.repeat(3));
         assert_eq!(done.live_frames_after_teardown, 0);
+    }
+
+    #[test]
+    fn snapshot_captures_init_fds_after_exec_unshares_files() {
+        use rvisor_kernel_fs::{OpenFileTarget, VfsSnapshot};
+        use rvisor_kernel_task::TaskTreeSnapshot;
+        use rvisor_warden_snapshot::TableImageIndex;
+
+        let tmp = TempDir::new("snapshot-unshared");
+        let elf = fs::read(build_guest(&tmp.0, "tests/guests/unshared_files.rs")).unwrap();
+        let (store, source) = ingest_tree(&tmp, &[("bin/probe", &elf)], "/");
+        let boot = resolve_image_boot(
+            &store,
+            &source.reader().image_id(),
+            vec!["/bin/probe".into()],
+            &[],
+        )
+        .unwrap();
+        let console = Console::capture();
+        let mut sandbox = RunningSandbox::launch_native(boot).unwrap();
+        let deadline = Instant::now() + GUEST_TIMEOUT;
+        let output = loop {
+            let in_time = Instant::now() < deadline;
+            let output = String::from_utf8(console.bytes()).unwrap();
+            if output.ends_with('\n') && output.lines().any(|line| line.starts_with("opened ")) {
+                break output;
+            }
+            let done = sandbox.recv_completion_timeout(Duration::from_millis(5));
+            assert!(
+                done.is_none() && in_time,
+                "guest did not report its descriptors: {}",
+                String::from_utf8_lossy(&console.bytes())
+            );
+        };
+        let fd = |prefix| -> u32 {
+            output
+                .lines()
+                .find_map(|line| line.strip_prefix(prefix))
+                .unwrap()
+                .parse()
+                .unwrap()
+        };
+        let opened = fd("opened ");
+        let closed = fd("closed ");
+        assert_ne!(opened, closed);
+        let arch = if cfg!(target_arch = "aarch64") {
+            HostArch::Arm64
+        } else {
+            HostArch::X86_64
+        };
+        let capture =
+            sandbox.snapshot_live(&store, CaptureOptions::durable_full(JobId::new(2, 1), arch));
+        sandbox.send_sigkill().unwrap();
+        assert_eq!(
+            sandbox
+                .recv_completion_timeout(GUEST_TIMEOUT)
+                .unwrap()
+                .live_frames_after_teardown,
+            0
+        );
+        let manifest = capture.unwrap().manifest;
+        let tree = manifest.table_entry("task_tables_rvpt0001").unwrap();
+        let bytes = TableImageIndex::load_from(store.as_ref(), &tree.image_blob)
+            .unwrap()
+            .load_base_bytes(store.as_ref())
+            .unwrap();
+        let tree = TaskTreeSnapshot::decode(&bytes).unwrap();
+        let init = tree.tasks.iter().find(|task| task.tid == 1).unwrap();
+        let root = manifest
+            .fs_roots
+            .iter()
+            .find(|r| r.fs_kind == "vfs_rvfs0001")
+            .unwrap();
+        let vfs = VfsSnapshot::decode(&store.get_verified(&root.root_blob).unwrap()).unwrap();
+        let table = vfs
+            .fd_tables
+            .iter()
+            .find(|t| t.table_id == init.resources.fd_table_id)
+            .unwrap();
+        assert!(
+            table.entries.iter().all(|e| e.fd != closed),
+            "captured close-on-exec fd {closed}"
+        );
+        let entry = table
+            .entries
+            .iter()
+            .find(|e| e.fd == opened)
+            .expect("post-exec fd");
+        assert!(matches!(&vfs.open_files[entry.ofd_id as usize].target,
+            OpenFileTarget::ImagePath { path, .. } if path == b"/etc/meta"));
     }
 
     #[test]
