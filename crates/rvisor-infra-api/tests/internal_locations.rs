@@ -3,7 +3,7 @@
 #![forbid(unsafe_code)]
 
 use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpStream};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::time::Duration;
 
 use rvisor_infra_api::{
@@ -424,7 +424,21 @@ fn a_scoped_router_token_reads_only_its_own_tenants_jobs_in_its_own_pool() {
     let by_admin = f.location(member);
     assert_eq!(by_admin.0, 200, "{}", by_admin.1);
     assert_eq!(get(member.to_string()), by_admin);
+    let member_path = format!("/v1/internal/locations/{member}");
+    assert_eq!(
+        f.request("HEAD", &member_path, Some(&issued.token)),
+        (200, String::new())
+    );
     assert_eq!(f.location(foreign).0, 200);
+    // A path beside the route is not the route, for either credential.
+    for path in [
+        format!("/v1/internal/locations-extra/{member}"),
+        format!("/v1/internal/locations{member}"),
+    ] {
+        for token in [SIGNER, issued.token.as_str()] {
+            assert_ne!(f.request("GET", &path, Some(token)).0, 200, "{path}");
+        }
+    }
 
     let refused = get(other_service.to_string());
     assert_eq!(refused.0, 403, "{}", refused.1);
@@ -531,6 +545,48 @@ fn a_scoped_router_token_is_refused_a_foreign_job_before_its_shards_workers_are_
     let refused = get(absent);
     assert_eq!(refused.0, 403, "{}", refused.1);
     assert_eq!(get(foreign), refused);
+}
+
+#[test]
+fn a_scoped_router_token_is_refused_while_the_job_cannot_be_read() {
+    let shard = pack_shard_id(REGION, 0).unwrap();
+    let log = SharedShardLog::new(ShardLog::in_memory(shard, TERM));
+    // A log address that closes every connection: no read of it succeeds.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let unreadable = listener.local_addr().unwrap();
+    std::thread::spawn(move || listener.incoming().for_each(drop));
+    let f = Fixture::over(log, ApiBackend::RemoteLog(unreadable));
+    let job = create(&f.log, 1, 0, [0; 4]);
+    let unlisted = create(&f.log, 2, 0, [0; 4]);
+    f.api
+        .ingress()
+        .upsert_route(
+            100,
+            true,
+            &format!("web-a.{DEFAULT_APPS_DOMAIN}"),
+            ExposureMode::SharedProxy,
+            pool("svc-a", &[job]),
+            None,
+        )
+        .unwrap();
+    let issued = f
+        .api
+        .router_tokens()
+        .issue(100, "svc-a", "router", 1)
+        .unwrap();
+    let get = |job: JobId| {
+        f.request(
+            "GET",
+            &format!("/v1/internal/locations/{job}"),
+            Some(&issued.token),
+        )
+    };
+
+    let by_admin = f.location(job);
+    assert_eq!(by_admin.0, 503, "{}", by_admin.1);
+    let refused = get(unlisted);
+    assert_eq!(refused.0, 403, "{}", refused.1);
+    assert_eq!(get(job), refused);
 }
 
 #[test]

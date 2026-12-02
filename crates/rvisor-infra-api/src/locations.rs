@@ -7,8 +7,13 @@ use crate::http::{HttpRequest, HttpResponse};
 use crate::json::{JsonObject, JsonValue};
 use crate::router_tokens::{RouterTokenScope, router_scope_forbidden};
 use crate::routes::{ApiState, backend_unavailable_response, parse_job_id};
+use rvisor_protocol::JobCreateRequest;
 
 pub(crate) const LOCATIONS_PREFIX: &str = "/v1/internal/locations/";
+
+fn in_tenant(scope: &RouterTokenScope, create: Option<&JobCreateRequest>) -> bool {
+    create.is_some_and(|create| create.tenant_id == scope.tenant_id)
+}
 
 pub(crate) fn handle_internal_location(
     req: &HttpRequest,
@@ -19,23 +24,20 @@ pub(crate) fn handle_internal_location(
     if let Some(scope) = scope {
         // One answer for every request outside the scope, whatever its method. A pool can list
         // a job that is not its tenant's, so the job's own record decides, before its shard's
-        // workers are read: such a job answers as a listed id that does not exist.
-        let listed = parse_job_id(raw_job_id).ok().filter(|&job_id| {
+        // workers are read. A read that fails is refused the same way: its error can depend on
+        // what the log holds for the job.
+        let in_scope = parse_job_id(raw_job_id).is_ok_and(|job_id| {
             (req.method == "GET" || req.method == "HEAD")
                 && state
                     .ingress
                     .pool_has_replica(scope.tenant_id, &scope.service_id, job_id)
+                && state
+                    .backend
+                    .query_job(job_id)
+                    .is_ok_and(|status| in_tenant(scope, status.create_request.as_ref()))
         });
-        let Some(job_id) = listed else {
+        if !in_scope {
             return router_scope_forbidden(None);
-        };
-        match state.backend.query_job(job_id) {
-            Ok(status)
-                if status
-                    .create_request
-                    .is_some_and(|create| create.tenant_id == scope.tenant_id) => {}
-            Ok(_) => return router_scope_forbidden(None),
-            Err(err) => return backend_unavailable_response(&err, true),
         }
     }
     if req.method != "GET" && req.method != "HEAD" {
@@ -56,6 +58,12 @@ pub(crate) fn handle_internal_location(
         Ok(read) => read,
         Err(err) => return backend_unavailable_response(&err, true),
     };
+    // The answer is built from this read, so its record decides again.
+    if let Some(scope) = scope
+        && !in_tenant(scope, status.create_request.as_ref())
+    {
+        return router_scope_forbidden(None);
+    }
     // The log holds a placement only while the job is on a worker: an exit and a resume clear it.
     let (Some(create), Some(placement)) = (status.create_request, status.placement) else {
         return HttpResponse::error(
