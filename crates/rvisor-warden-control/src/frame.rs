@@ -253,19 +253,22 @@ mod tests {
                 fast,
                 interrupts,
             };
-            read_frame_cancellable(&mut slow, 1024, Duration::from_millis(limit), || false)
+            let r = read_frame_cancellable(&mut slow, 1024, Duration::from_millis(limit), || false);
+            (r, slow.interrupts)
         };
         fn timed_out<T>(r: Result<T, FrameError>, cid: Option<u64>) -> bool {
             matches!(r, Err(FrameError::ReadTimeout { correlation_id }) if correlation_id == cid)
         }
 
         // No read of `Slow` ever times out.
-        assert!(timed_out(read(1, 0, 100), None));
-        assert!(timed_out(read(FrameHeader::WIRE_LEN, 0, 5), Some(7)));
-        assert!(timed_out(read(1, 30, 100), None));
-        assert!(timed_out(read(FrameHeader::WIRE_LEN, 30, 100), Some(7)));
+        assert!(timed_out(read(1, 0, 100).0, None));
+        assert!(timed_out(read(FrameHeader::WIRE_LEN, 0, 5).0, Some(7)));
+        for (fast, cid) in [(1, None), (FrameHeader::WIRE_LEN, Some(7))] {
+            let (r, interrupts_left) = read(fast, 30, 100);
+            assert!(timed_out(r, cid) && interrupts_left > 0);
+        }
         assert!(
-            matches!(read(1, 2, 60_000), Ok(Some((h, m))) if h.correlation_id == 7 && m == msg)
+            matches!(read(1, 2, 60_000).0, Ok(Some((h, m))) if h.correlation_id == 7 && m == msg)
         );
     }
 
