@@ -77,3 +77,7 @@ harness = false
 [[bench]]
 name = "port_block_failover"
 harness = false
+
+[[bench]]
+name = "relay_envelope"
+harness = false
