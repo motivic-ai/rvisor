@@ -9,6 +9,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import signal
 import socket
@@ -311,6 +312,10 @@ def _make_handler(state: _FakeApiState) -> type[http.server.BaseHTTPRequestHandl
             if fault == "503_empty":
                 self._send_raw(503, "Service Unavailable", b"", record_path=record_path)
                 return True
+            if fault in ("202", "202_bigint"):
+                body = b'{"x":' + b"9" * 5000 + b"}" if fault == "202_bigint" else b"{}"
+                self._send_raw(202, "Accepted", body, record_path=record_path)
+                return True
             if fault == "drop":
                 self.close_connection = True
                 return True
@@ -380,6 +385,8 @@ def _make_handler(state: _FakeApiState) -> type[http.server.BaseHTTPRequestHandl
                     "503_raw_secret",
                     "503_prose",
                     "503_empty",
+                    "202",
+                    "202_bigint",
                     "drop",
                 ):
                     if state.on_create is not None:
@@ -1714,16 +1721,22 @@ class DashboardLoadTests(unittest.TestCase):
             self.assertEqual(_dashboard_threads(), [])
 
     def test_in_doubt_cleanup_records_last_failure(self) -> None:
-        for route, resolve_failures, terminate_failures in (
-            ("terminate", [], ["503"] * 3),
-            ("resolve", ["401", "401", "503"], []),
+        for route, resolve_failures, terminate_failures, status, code in (
+            ("terminate", [], ["503"] * 3, 503, "log_unavailable"),
+            ("resolve", ["401", "401", "503"], [], 503, "log_unavailable"),
+            ("resolve", ["503", "503", "202"], [], 202, "(other)"),
+            ("resolve", ["202_bigint"] * 3, [], 202, "(none)"),
         ):
             state = _FakeApiState(
                 api_key="k",
                 create_failures=["drop_after_commit", "401", *resolve_failures],
                 terminate_failures=terminate_failures,
             )
-            with self.subTest(route=route), _FakeApiServer(state) as srv, tempfile.TemporaryDirectory() as tmp:
+            with (
+                self.subTest(route=route, failures=resolve_failures),
+                _FakeApiServer(state) as srv,
+                tempfile.TemporaryDirectory() as tmp,
+            ):
                 out = Path(tmp) / "cleanup.jsonl"
                 cfg = load_mod.LoadConfig(out=str(out), resources=1, viewers=0, seed_concurrency=1)
                 with self.assertRaises(Exception) as ctx:
@@ -1734,10 +1747,12 @@ class DashboardLoadTests(unittest.TestCase):
                 self.assertEqual(comp["cleanup_errors"], 1)
                 cleanup = comp["error_breakdown"]["cleanup"]
                 self.assertEqual(set(cleanup), {route})
-                self.assertEqual(cleanup[route]["by_status_code"], {"503:log_unavailable": 1})
+                self.assertEqual(cleanup[route]["by_status_code"], {f"{status}:{code}": 1})
                 self.assertEqual(cleanup[route]["by_transport"], {})
+                (sample,) = cleanup[route]["samples"][f"{status}:{code}"]
+                self.assertEqual(sample["message"], "" if status == 202 else "log temporarily unavailable")
                 rendered = report_mod.format_report(report_mod.summarize_file(out))
-                self.assertRegex(rendered, rf"cleanup\s+{route}\s+http_503\s+log_unavailable")
+                self.assertRegex(rendered, rf"cleanup\s+{route}\s+http_{status}\s+{re.escape(code)}")
 
     def test_churn_401_counts_in_auth_errors(self) -> None:
         for op_kind in ("create", "terminate"):
@@ -3216,6 +3231,7 @@ class DashboardLoadTests(unittest.TestCase):
                 self.assertTrue(comp3["cleanup_all_terminated"])
                 self.assertEqual(comp3["cleanup_in_doubt"], 0)
                 self.assertGreaterEqual(comp3["cleanup_resolved_in_doubt"], 1)
+                self.assertEqual(comp3["error_breakdown"]["cleanup"], {})
                 rendered3 = report_mod.format_report(report_mod.summarize_file(out3))
                 self.assertIn("resolved_at_cleanup=", rendered3)
 

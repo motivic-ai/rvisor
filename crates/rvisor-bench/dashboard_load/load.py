@@ -163,7 +163,7 @@ def _parse_http_error(
         return "(none)", ""
     try:
         payload = json.loads(stripped)
-    except json.JSONDecodeError:
+    except (ValueError, RecursionError):
         return "(none)", ""
     if not isinstance(payload, Mapping):
         return "(none)", ""
@@ -2466,19 +2466,19 @@ def run_load(
                 complete["interrupted"] = interrupted_signal is not None
                 complete["signal"] = signal_name
                 complete["error"] = run_error
+                writer.write(complete)
+            finally:
                 try:
-                    writer.write(complete)
+                    writer.close()
                 finally:
                     try:
-                        writer.close()
+                        client.close()
                     finally:
                         try:
-                            client.close()
-                        finally:
                             stop_event.close()
-            finally:
-                for sig, prev in prev_signals.items():
-                    signal.signal(sig, prev)
+                        finally:
+                            for sig, prev in prev_signals.items():
+                                signal.signal(sig, prev)
 
     return complete
 
