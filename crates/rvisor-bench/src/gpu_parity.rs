@@ -1016,7 +1016,8 @@ struct WardenCtx<'a> {
 }
 
 /// A checkpoint: the wall-clock times of its request, its acknowledgement and the end of this
-/// harness's `fsync` of the files it wrote.
+/// harness's `fsync` of the files it wrote, and the warden tree's peak RSS read at the
+/// acknowledgement.
 struct Taken {
     request: u64,
     ack: u64,
@@ -1024,6 +1025,7 @@ struct Taken {
     files: Vec<PathBuf>,
     bytes: u64,
     listing_ms: f64,
+    peak_rss: Option<f64>,
 }
 
 fn snapshot(
@@ -1055,7 +1057,13 @@ fn snapshot(
         other => return Err(format!("unexpected {mode:?} snapshot reply: {other:?}")),
     };
     let ack = realtime_ns();
-    let (files, bytes, listing_ms) = fsync_new_files(blob_dir, &before)?;
+    let pid = session.pid();
+    let (peak_rss, synced) = thread::scope(|s| {
+        let rss = s.spawn(move || tree_peak_rss_bytes(pid));
+        let synced = fsync_new_files(blob_dir, &before);
+        (rss.join().ok().flatten(), synced)
+    });
+    let (files, bytes, listing_ms) = synced?;
     let durable = realtime_ns();
     verify_committed_gpu_manifest(store, &committed, ctx.gpu_spec)?;
     let taken = Taken {
@@ -1065,6 +1073,7 @@ fn snapshot(
         files,
         bytes,
         listing_ms,
+        peak_rss,
     };
     Ok((committed, taken))
 }
@@ -1346,13 +1355,14 @@ fn run_warden(ctx: &WardenCtx<'_>, mib: u64, run: usize, row: &mut RunRow) -> Re
 
     let (stop_committed, stop) = snapshot(&mut s1, &store, ctx, SnapshotMode::Stop, 3)?;
     set_stop_scores(row, &stop);
-    if let Some(b) = tree_peak_rss_bytes(s1.pid()) {
+    if let Some(b) = stop.peak_rss {
         row.set("source_peak_rss_bytes", b);
     }
-    s1.send(
+    // The warden ends by itself 5 s after the reply, so a large fsync leaves nobody to terminate.
+    let _ = s1.send(
         &WardenControlMessage::Terminate(WardenTerminate { grace_ms: 0 }),
         4,
-    )?;
+    );
     let exit = s1.wait_exited()?;
     if exit.reason != ExitReason::Moved {
         return Err(format!(
@@ -1598,6 +1608,7 @@ impl RunscCtx {
             files,
             bytes,
             listing_ms,
+            peak_rss: None,
         })
     }
 }
