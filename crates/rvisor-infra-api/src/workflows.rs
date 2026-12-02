@@ -28,8 +28,7 @@ use rvisor_protocol::{JobId, JobRuntime, JobTier, TenantId};
 use crate::http::{HttpRequest, HttpResponse, trim_ascii_ows};
 use crate::json::{JsonObject, JsonValue, parse_json};
 use crate::routes::{
-    ApiState, DEFAULT_TENANT_ID, format_job_id, get_non_null, now_unix_ms, parse_job_id,
-    parse_json_u32,
+    ApiState, DEFAULT_TENANT_ID, get_non_null, now_unix_ms, parse_job_id, parse_json_u32,
 };
 use crate::routes_m5::{parse_json_body_object, require_authenticated};
 use crate::tenancy::AuthIdentity;
@@ -818,8 +817,10 @@ impl WorkflowStore {
         Ok((run.clone(), updated_step))
     }
 
-    /// Record `job_id` as the runner of a run. A first claim is attempt 1; a runner that takes
-    /// the run over claims with a higher attempt. Repeating the current claim changes nothing.
+    /// Record `job_id` as the runner of a run. The attempt must be higher than the recorded one
+    /// (0 for a run nobody claimed), so a first claim is 1 or more and a takeover may skip
+    /// numbers. Repeating the current claim changes nothing. The id is the caller's word: it is
+    /// not looked up, and need not name a job that exists or belongs to the tenant.
     pub fn claim_runner(
         &self,
         tenant_id: TenantId,
@@ -2057,7 +2058,7 @@ fn workflow_step_to_json(step: &WorkflowStepRecord) -> JsonValue {
         obj.insert("error".into(), JsonValue::from(e.as_str()));
     }
     if let Some(job_id) = step.job_id {
-        obj.insert("job_id".into(), JsonValue::from(format_job_id(job_id)));
+        obj.insert("job_id".into(), JsonValue::from(job_id.to_string()));
     }
     obj.insert(
         "updated_at_unix_ms".into(),
@@ -2094,10 +2095,7 @@ fn workflow_run_to_json(run: &WorkflowRun) -> JsonValue {
         obj.insert("completed_at_unix_ms".into(), JsonValue::from(ts));
     }
     if let Some(job_id) = run.runner_job_id {
-        obj.insert(
-            "runner_job_id".into(),
-            JsonValue::from(format_job_id(job_id)),
-        );
+        obj.insert("runner_job_id".into(), JsonValue::from(job_id.to_string()));
         obj.insert("runner_attempt".into(), JsonValue::from(run.runner_attempt));
     }
     let steps: Vec<JsonValue> = run.steps.values().map(workflow_step_to_json).collect();
