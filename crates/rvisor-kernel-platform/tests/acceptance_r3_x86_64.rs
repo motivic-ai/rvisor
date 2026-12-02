@@ -1603,3 +1603,57 @@ fn x86_64_ptrace_destroy_space_vs_exiting_tracer_threads_does_not_deadlock() {
 
     host.release_region(code_reg.id).expect("release code");
 }
+
+#[test]
+fn x86_64_ptrace_reset_vcpu_returns_unsupported_and_leaves_vcpu_unchanged() {
+    let registry = Arc::new(BackingRegistry::new());
+    let host = LinuxHost::with_registry(Arc::clone(&registry));
+    let plat = PtracePlatform::with_registry(registry).expect("PtracePlatform::with_registry");
+    let p: &dyn Platform = &plat;
+
+    let space = p.new_address_space().expect("new_address_space");
+    let code_reg = host.alloc_backing(PAGE).expect("alloc code");
+    // `mov eax, 39 (SYS_getpid); syscall`
+    write_host_bytes(
+        code_reg.base,
+        0,
+        &[0xb8, 0x27, 0x00, 0x00, 0x00, 0x0f, 0x05],
+    );
+    let code_va = 0x0000_0000_0040_0000u64;
+    map_page(p, space, code_reg.id, code_va, Prot::READ.union(Prot::EXEC)).expect("map code");
+
+    let vcpu = p.new_vcpu(&VcpuConfig::default()).expect("new_vcpu");
+
+    // Default trait impl returns Unsupported before first run without altering the vCPU.
+    assert_eq!(p.reset_vcpu(vcpu), Err(PlatformError::Unsupported));
+
+    let mut fp_in = FpState::default();
+    fp_in.xmm_space[0] = [0x1122_3344_5566_7788, 0x99aa_bbcc_ddee_ff00];
+    p.set_fp_state(vcpu, &fx_image(p, &fp_in))
+        .expect("set_fp_state");
+
+    let mut regs = X86_64::init_user_regs(code_va, 0x0000_0000_0060_0000);
+    assert_eq!(p.run(vcpu, space, &mut regs), Ok(Exit::Syscall));
+    assert_eq!(regs.orig_rax, syscall::SYS_GETPID);
+
+    // Latched kick and FP state must remain intact after Unsupported reset_vcpu.
+    p.kick(vcpu).expect("kick");
+    assert_eq!(p.reset_vcpu(vcpu), Err(PlatformError::Unsupported));
+
+    let mut fp_out = [0u8; FP_BUF];
+    p.get_fp_state(vcpu, &mut fp_out).expect("get_fp_state");
+    let fixed: &[u8; FpState::FXSAVE_SIZE] = fp_out[..FpState::FXSAVE_SIZE].try_into().unwrap();
+    assert_eq!(
+        FpState::from_le_bytes(fixed).xmm_space[0],
+        fp_in.xmm_space[0]
+    );
+
+    let mut regs2 = X86_64::init_user_regs(code_va, 0x0000_0000_0060_0000);
+    assert_eq!(p.run(vcpu, space, &mut regs2), Ok(Exit::Kicked));
+    assert_eq!(p.run(vcpu, space, &mut regs2), Ok(Exit::Syscall));
+
+    p.destroy_vcpu(vcpu).expect("destroy_vcpu");
+    p.destroy_address_space(space)
+        .expect("destroy_address_space");
+    host.release_region(code_reg.id).expect("release code");
+}

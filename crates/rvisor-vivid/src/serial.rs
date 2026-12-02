@@ -1,5 +1,20 @@
 //! Polled, transmit-only 8250/16550A UART register model.
 
+#[cfg(any(test, target_arch = "x86_64"))]
+use crate::error::Error;
+
+#[cfg(any(test, target_arch = "x86_64"))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct Serial8250State {
+    pub dll: u8,
+    pub dlm: u8,
+    pub ier: u8,
+    pub fifo_enabled: bool,
+    pub lcr: u8,
+    pub mcr: u8,
+    pub scr: u8,
+}
+
 // Polled, transmit-only 8250/16550A UART register model (port I/O 0x3f8..0x400 on x86-64;
 // MMIO at `arm64::layout::UART_ADDR` on arm64).
 // Checked against Linux 6.1.193 `drivers/tty/serial/8250/8250_port.c`: `autoconfig`,
@@ -141,6 +156,34 @@ impl Serial8250 {
             _ => None,
         }
     }
+
+    #[cfg(any(test, target_arch = "x86_64"))]
+    pub(crate) const fn snapshot(&self) -> Serial8250State {
+        Serial8250State {
+            dll: self.dll,
+            dlm: self.dlm,
+            ier: self.ier,
+            fifo_enabled: self.fifo_enabled,
+            lcr: self.lcr,
+            mcr: self.mcr,
+            scr: self.scr,
+        }
+    }
+
+    #[cfg(any(test, target_arch = "x86_64"))]
+    pub(crate) fn restore(&mut self, state: Serial8250State) -> Result<(), Error> {
+        if (state.ier & !0x0f) != 0 || (state.mcr & !0x1f) != 0 {
+            return Err(Error::SnapshotMalformed("invalid 8250 register bits"));
+        }
+        self.dll = state.dll;
+        self.dlm = state.dlm;
+        self.ier = state.ier;
+        self.fifo_enabled = state.fifo_enabled;
+        self.lcr = state.lcr;
+        self.mcr = state.mcr;
+        self.scr = state.scr;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -192,5 +235,42 @@ mod tests {
         assert_eq!(uart.write_reg(1, 0x00), None);
         assert_eq!(uart.read_reg(0), 0x01);
         assert_eq!(uart.read_reg(1), 0x00);
+    }
+
+    #[test]
+    fn serial8250_snapshot_and_restore_round_trips_and_rejects_reserved_bits() {
+        let mut uart = Serial8250::new();
+        uart.write_reg(3, Serial8250::UART_LCR_DLAB | 0x07);
+        uart.write_reg(0, 0x34);
+        uart.write_reg(1, 0x12);
+        uart.write_reg(3, 0x03);
+        uart.write_reg(1, 0x09);
+        uart.write_reg(2, Serial8250::UART_FCR_ENABLE_FIFO);
+        uart.write_reg(4, 0x1b);
+        uart.write_reg(7, 0xee);
+
+        let snap = uart.snapshot();
+        let mut restored = Serial8250::new();
+        restored.restore(snap).expect("restore valid 8250 state");
+        assert_eq!(restored.snapshot(), snap);
+        assert_eq!(restored.read_reg(1), 0x09);
+        assert_eq!(restored.read_reg(2) >> 6, 3);
+        assert_eq!(restored.read_reg(3), 0x03);
+        assert_eq!(restored.read_reg(4), 0x1b);
+        assert_eq!(restored.read_reg(7), 0xee);
+
+        let mut bad_ier = snap;
+        bad_ier.ier = 0x10;
+        assert!(matches!(
+            restored.restore(bad_ier),
+            Err(Error::SnapshotMalformed(_))
+        ));
+
+        let mut bad_mcr = snap;
+        bad_mcr.mcr = 0x20;
+        assert!(matches!(
+            restored.restore(bad_mcr),
+            Err(Error::SnapshotMalformed(_))
+        ));
     }
 }

@@ -17,12 +17,14 @@ use rvisor_blob::{
     MemoryStore, MockS3Server, S3Config, S3Credentials, S3Store, encode_framed, hash_data,
 };
 use rvisor_protocol::{JobId, PlacementEpoch, TenantId};
-use rvisor_ring::{MemfdRegion, RingPair};
+use rvisor_ring::{
+    DEFAULT_SPIN_ITERS, MemfdRegion, RingConfig, RingPair, RingPairConfig, SpinPolicy,
+};
 use rvisor_worker_pager::{
-    ExternalRangeStoreFetcher, PAGER_PROTO_VERSION, PagerBlobStore, PagerCacheBlobStore,
-    PagerClient, PagerConfig, PagerDaemon, PagerError, PrefetchRange, SandboxRegistration,
-    VerifyMode, VolumeRelayBackend, WorkingSetList, WorkingSetRecorder, apply_working_set_prefetch,
-    default_pager_ring_config, file_charge, run_pager_main,
+    ExternalRangeStoreFetcher, PAGER_CLIENT_SPIN_BUDGET, PAGER_PROTO_VERSION, PagerBlobStore,
+    PagerCacheBlobStore, PagerClient, PagerConfig, PagerDaemon, PagerError, PrefetchRange,
+    SandboxRegistration, VerifyMode, VolumeRelayBackend, WorkingSetList, WorkingSetRecorder,
+    apply_working_set_prefetch, default_pager_ring_config, file_charge, run_pager_main,
 };
 
 // ---------------------------------------------------------------------------
@@ -2495,4 +2497,148 @@ fn review_fixes_rvfb_magic_raw_blob_truncated_framed_and_peer_disconnect() {
     let res2 = client2.resolve_blob(raw_rvfb_id, 0, 1024).unwrap();
     assert_eq!(res2.total_len, raw_rvfb.len() as u64);
     assert_eq!(read_at_exact(&res2.file, 0, raw_rvfb.len()), raw_rvfb);
+}
+
+#[test]
+fn pager_client_applies_spin_budget_on_connect_and_reconnect() {
+    let expected = (
+        SpinPolicy::Duration(PAGER_CLIENT_SPIN_BUDGET),
+        SpinPolicy::Duration(PAGER_CLIENT_SPIN_BUDGET),
+    );
+    assert_eq!(PAGER_CLIENT_SPIN_BUDGET, Duration::from_micros(20));
+
+    // `default_pager_ring_config` stays at the ring crate's default iteration spin.
+    let default_cfg = default_pager_ring_config();
+    assert_eq!(default_cfg.req.spin_iters, DEFAULT_SPIN_ITERS);
+    assert_eq!(default_cfg.resp.spin_iters, DEFAULT_SPIN_ITERS);
+
+    let tmp = TempDir::new("client-spin-budget");
+    let sock_path = tmp.path().join("pager.sock");
+    let store = Arc::new(MemoryStore::new());
+    let relay_backend = Arc::new(RecordingRelayBackend::new());
+    let daemon1 = PagerDaemon::new(
+        PagerConfig::new(tmp.path().join("cache")),
+        Arc::clone(&store) as Arc<dyn PagerBlobStore>,
+    )
+    .unwrap()
+    .with_volume_relay(Arc::clone(&relay_backend) as Arc<dyn VolumeRelayBackend>);
+    daemon1.bind_unix(&sock_path).unwrap();
+
+    let job_unix = JobId::new(14, 1);
+    let job_unix_cfg = JobId::new(14, 2);
+    let job_ep = JobId::new(14, 3);
+    let job_accept = JobId::new(14, 4);
+    daemon1
+        .register_sandbox(
+            SandboxRegistration::new(job_unix, 1, PlacementEpoch(1))
+                .with_volume_allowlist(vec![1001]),
+        )
+        .unwrap();
+    for job in [job_unix_cfg, job_ep, job_accept] {
+        daemon1
+            .register_sandbox(SandboxRegistration::new(job, 1, PlacementEpoch(1)))
+            .unwrap();
+    }
+
+    // 1. `connect_unix`
+    let mut c_unix = PagerClient::connect_unix(job_unix, &sock_path).unwrap();
+    assert_eq!(c_unix.spin_policy(), expected);
+
+    // Always-slow calls (`put_memfd`, `volume_relay_call`) temporarily use the ring default
+    // and restore the client's spin budget on both Ok and Err returns.
+    let upload_memfd = MemfdRegion::create("spin-budget-upload", 4096).unwrap();
+    upload_memfd
+        .write_at(0, &deterministic_bytes(4096, 0x5A))
+        .unwrap();
+    let _ = c_unix
+        .put_memfd(BlobClass::Data, &upload_memfd, 0, 4096)
+        .unwrap();
+    assert_eq!(c_unix.spin_policy(), expected);
+
+    let reply = c_unix
+        .volume_relay_call(1001, 1, b"spin-budget-check")
+        .unwrap();
+    assert_eq!(reply, b"ack:1:1:1001:1:spin-budget-check");
+    assert_eq!(c_unix.spin_policy(), expected);
+
+    let denied = c_unix
+        .volume_relay_call(9999, 2, b"spin-budget-denied")
+        .unwrap_err();
+    assert!(matches!(denied, PagerError::Unauthorized(_)));
+    assert_eq!(c_unix.spin_policy(), expected);
+
+    // 2. `connect_unix_with_config` with a custom RingPairConfig
+    let custom_cfg = RingPairConfig::symmetric(RingConfig::new(64 * 1024, 32 * 1024).unwrap());
+    let c_unix_cfg =
+        PagerClient::connect_unix_with_config(job_unix_cfg, &sock_path, custom_cfg).unwrap();
+    assert_eq!(c_unix_cfg.spin_policy(), expected);
+    drop(c_unix_cfg);
+
+    // 3. `connect_endpoint` (client halves get the budget even if preset differently;
+    //    the daemon's half stays untouched at DEFAULT_SPIN_ITERS)
+    let (mut c_ep_raw, s_ep_raw) = RingPair::create(default_pager_ring_config()).unwrap();
+    c_ep_raw.tx_mut().set_spin_policy(SpinPolicy::Iters(0));
+    c_ep_raw.rx_mut().set_spin_policy(SpinPolicy::Iters(0));
+    assert_eq!(
+        (s_ep_raw.tx().spin_policy(), s_ep_raw.rx().spin_policy()),
+        (
+            SpinPolicy::Iters(DEFAULT_SPIN_ITERS),
+            SpinPolicy::Iters(DEFAULT_SPIN_ITERS),
+        )
+    );
+    daemon1.attach_session(job_ep, s_ep_raw).unwrap();
+    let mut c_ep = PagerClient::connect_endpoint(job_ep, c_ep_raw).unwrap();
+    assert_eq!(c_ep.spin_policy(), expected);
+
+    // Explicit post-connect override (used by spin benchmarks) applies cleanly.
+    let iter_default = SpinPolicy::Iters(DEFAULT_SPIN_ITERS);
+    c_ep.set_spin_policy(iter_default);
+    assert_eq!(c_ep.spin_policy(), (iter_default, iter_default));
+
+    // 4. `accept_from_unix_listener`
+    let warden_sock = tmp.path().join("warden-accept.sock");
+    let listener = UnixListener::bind(&warden_sock).unwrap();
+    let accept_handle = thread::spawn(move || {
+        PagerClient::accept_from_unix_listener(job_accept, &listener).unwrap()
+    });
+    daemon1
+        .connect_warden_unix(job_accept, &warden_sock)
+        .unwrap();
+    let c_accept = accept_handle.join().unwrap();
+    assert_eq!(c_accept.spin_policy(), expected);
+    drop(c_accept);
+
+    // 5. Restart daemon and verify `reconnect_and_redeclare` and `reconnect_endpoint_and_redeclare`
+    //    both restore `SpinPolicy::Duration(PAGER_CLIENT_SPIN_BUDGET)` on both halves.
+    c_unix.set_spin_policy(SpinPolicy::Iters(0));
+    assert_eq!(
+        c_unix.spin_policy(),
+        (SpinPolicy::Iters(0), SpinPolicy::Iters(0))
+    );
+    drop(daemon1);
+
+    let daemon2 = PagerDaemon::new(
+        PagerConfig::new(tmp.path().join("cache")),
+        Arc::clone(&store) as Arc<dyn PagerBlobStore>,
+    )
+    .unwrap();
+    daemon2.bind_unix(&sock_path).unwrap();
+    daemon2
+        .register_sandbox(SandboxRegistration::new(job_unix, 1, PlacementEpoch(1)))
+        .unwrap();
+    daemon2
+        .register_sandbox(SandboxRegistration::new(job_ep, 1, PlacementEpoch(1)))
+        .unwrap();
+
+    c_unix.reconnect_and_redeclare().unwrap();
+    assert_eq!(c_unix.spin_policy(), expected);
+
+    let (c_ep_new, s_ep_new) = RingPair::create(default_pager_ring_config()).unwrap();
+    daemon2.attach_session(job_ep, s_ep_new).unwrap();
+    c_ep.reconnect_endpoint_and_redeclare(c_ep_new).unwrap();
+    assert_eq!(c_ep.spin_policy(), expected);
+
+    c_unix.close();
+    c_ep.close();
+    daemon2.shutdown();
 }
