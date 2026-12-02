@@ -90,12 +90,7 @@ pub(super) fn read(
     Ok(encode(init, &mut ids, &mut regs, gic))
 }
 
-fn encode(
-    init: &KvmVcpuInit,
-    ids: &mut [u64],
-    regs: &mut [(u64, u64)],
-    gic: [u32; 3],
-) -> Vec<u8> {
+fn encode(init: &KvmVcpuInit, ids: &mut [u64], regs: &mut [(u64, u64)], gic: [u32; 3]) -> Vec<u8> {
     ids.sort_unstable();
     regs.sort_unstable_by_key(|&(id, _)| id);
     let mut out = Vec::with_capacity(52 + ids.len() * 8 + regs.len() * 16);
@@ -198,7 +193,12 @@ mod tests {
             features: [1, 2, 3, 4, 5, 6, 7],
         };
         let id = 1 << 40;
-        let view = encode(&init, &mut [id, 7], &mut [(id, 1 << 32), (7, 9)], [10, 11, 12]);
+        let view = encode(
+            &init,
+            &mut [id, 7],
+            &mut [(id, 1 << 32), (7, 9)],
+            [10, 11, 12],
+        );
         let words = [
             0x1234_5678u32,
             1,
