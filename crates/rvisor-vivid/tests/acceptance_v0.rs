@@ -6570,6 +6570,15 @@ mod x86_64_machine_tests {
         // Enable interrupts: pending vector 0x40 from before the pause delivers immediately.
         code.push(&[0xfb]); // sti
 
+        // Wait for the block ISR to have run once before any new request can raise the vector
+        // again, so that an interrupt lost across the save leaves the guest here.
+        let wait_saved_irq = code.pos();
+        code.mov_rax_imm64(BSP_COUNTER_ADDR);
+        code.inc_m64_rax();
+        code.mov_rax_imm64(BLK_IRQ_COUNT_ADDR);
+        code.cmp_m16_rax_imm8(0);
+        code.je_back(wait_saved_irq);
+
         // Phase 2: continuous loop (IF=1) reading sectors, verifying disk bytes, and writing
         // self-describing 16-byte console records `XXXXXXXX:SSCCCC\n`.
         code.push(&[0x4d, 0x31, 0xe4]); // xor r12, r12  (seq = 0)
@@ -7241,6 +7250,18 @@ mod x86_64_machine_tests {
         );
         // Release the guest's RX poll so it executes `sti`; pending vector 0x40 must deliver.
         assert_eq!(machine.write_console_input(b"G"), 1);
+        // The guest issues no new block request until its block ISR has run, so this count can
+        // only leave zero through the interrupt that was pending at the save.
+        while read_guest_u64(&machine, guest.blk_irq_count_addr) == 0 {
+            assert!(
+                Instant::now() < deadline,
+                "the block interrupt pending in the local APIC at the save was not delivered \
+                 after the restore (blk_reads={}, bsp={})",
+                read_guest_u64(&machine, guest.blk_reads_done_addr),
+                read_guest_u64(&machine, guest.bsp_counter_addr),
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
         while read_guest_u64(&machine, guest.blk_irq_count_addr) == 0
             || read_guest_u64(&machine, guest.con_irq_count_addr) == 0
             || read_guest_u64(&machine, guest.blk_reads_done_addr) < 2
