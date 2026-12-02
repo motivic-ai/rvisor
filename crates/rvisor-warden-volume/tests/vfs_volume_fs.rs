@@ -673,9 +673,23 @@ impl SharedMockVolumeServer {
             VolumeRequest::Truncate {
                 inode,
                 new_size,
+                lease_epoch,
                 mtime_unix_ms,
-                ..
             } => {
+                if let Some(ep) = lease_epoch {
+                    let held = st
+                        .file_leases
+                        .get(&inode)
+                        .and_then(|m| m.get(&job_id))
+                        .copied();
+                    if held.is_none_or(|l| l.epoch != ep) {
+                        return Err(VolumeClientError::StaleLeaseEpoch {
+                            inode,
+                            expected: held.map(|l| l.epoch),
+                            provided: ep,
+                        });
+                    }
+                }
                 let node = st
                     .inodes
                     .get_mut(&inode)
@@ -689,6 +703,7 @@ impl SharedMockVolumeServer {
                     if off + ext.len > new_size {
                         let keep = new_size - off;
                         ext.len = keep;
+                        ext.version = ext.version.saturating_add(1);
                         if let rvisor_warden_volume::ExtentBacking::Blob(ref mut slice) =
                             ext.backing
                         {
@@ -6494,4 +6509,133 @@ fn vfs_no_dir_lease_truncate_sequences_comparison() {
             }
         }
     }
+}
+
+#[test]
+fn vfs_finding5_stat_fstat_lseek_reflect_local_size_for_shared_write_dirty_inode() {
+    let server = SharedMockVolumeServer::new(504);
+    let blobs = MockBlobStore::new();
+    let sb_a = SandboxVfs::new();
+
+    let (mount_a, handle_a) =
+        vfs_mount_shared_with_handle(&sb_a, b"/vol", &server, &blobs, 504, JobId::new(1, 1));
+
+    let path = b"/vol/shared_dirty_vfs.bin";
+    let fd_a = sb_a
+        .vfs
+        .open(
+            &sb_a.thread,
+            sb_a.ctx,
+            &sb_a.fds,
+            path,
+            OpenFlags::RDWR | OpenFlags::CREAT | OpenFlags::EXCL,
+            0o644,
+        )
+        .unwrap();
+    let st = sb_a.vfs.stat(&sb_a.thread, sb_a.ctx, path).unwrap();
+    let vol_ino = handle_a.resolve_vol_ino(st.ino).unwrap();
+
+    // Downgrade mount_a's lease to SharedWrite so getattr takes the fetch_getattr path.
+    let h_shared = mount_a
+        .open(vol_ino, rvisor_warden_volume::OpenFlags::SHARED_WRITE)
+        .unwrap();
+    assert_eq!(
+        mount_a.file_lease(vol_ino).map(|(m, _)| m),
+        Some(LeaseMode::SharedWrite)
+    );
+
+    // sb_a writes 5000 bytes locally (unpublished).
+    assert_eq!(
+        sb_a.vfs
+            .write(&sb_a.thread, &sb_a.fds, fd_a, &[0xABu8; 5000])
+            .unwrap(),
+        5000
+    );
+
+    assert_eq!(
+        sb_a.vfs.fstat(&sb_a.thread, &sb_a.fds, fd_a).unwrap().size,
+        5000,
+        "finding5 VFS: fstat under SharedWrite must report local_size"
+    );
+    assert_eq!(
+        sb_a.vfs.stat(&sb_a.thread, sb_a.ctx, path).unwrap().size,
+        5000,
+        "finding5 VFS: stat under SharedWrite must report local_size"
+    );
+    assert_eq!(
+        sb_a.vfs
+            .lseek(&sb_a.thread, &sb_a.fds, fd_a, SeekFrom::End(0))
+            .unwrap(),
+        5000,
+        "finding5 VFS: lseek(SEEK_END) under SharedWrite must report local_size"
+    );
+
+    sb_a.vfs.close(&sb_a.thread, &sb_a.fds, fd_a).unwrap();
+    mount_a.close(h_shared).unwrap();
+}
+
+#[test]
+fn vfs_dir_lease_truncate_only_lseek_and_append_before_flush() {
+    let server = SharedMockVolumeServer::new(505);
+    let blobs = MockBlobStore::new();
+    let sb_a = SandboxVfs::new();
+    let sb_b = SandboxVfs::new();
+
+    let (mount_a, handle_a) =
+        vfs_mount_shared_with_handle(&sb_a, b"/vol", &server, &blobs, 505, JobId::new(1, 1));
+    let _handle_b = sb_b.mount_volume(b"/vol", &server, &blobs, 505, JobId::new(1, 2));
+
+    mount_a.acquire_dir_lease(ROOT_INODE).unwrap();
+    let path = b"/vol/trunc_seek_append.bin";
+    let fd = sb_a
+        .vfs
+        .open(
+            &sb_a.thread,
+            sb_a.ctx,
+            &sb_a.fds,
+            path,
+            OpenFlags::RDWR | OpenFlags::CREAT | OpenFlags::EXCL,
+            0o644,
+        )
+        .unwrap();
+    sb_a.vfs
+        .ftruncate(&sb_a.thread, &sb_a.fds, fd, 4096)
+        .unwrap();
+    assert_eq!(
+        sb_a.vfs
+            .lseek(&sb_a.thread, &sb_a.fds, fd, SeekFrom::End(0))
+            .unwrap(),
+        4096
+    );
+    sb_a.vfs.close(&sb_a.thread, &sb_a.fds, fd).unwrap();
+
+    // Open O_APPEND before flush and append 16 bytes -> must land at offset 4096..4112.
+    let fd_app = sb_a
+        .vfs
+        .open(
+            &sb_a.thread,
+            sb_a.ctx,
+            &sb_a.fds,
+            path,
+            OpenFlags::WRONLY | OpenFlags::APPEND,
+            0,
+        )
+        .unwrap();
+    assert_eq!(
+        sb_a.vfs
+            .write(&sb_a.thread, &sb_a.fds, fd_app, &[0x7Eu8; 16])
+            .unwrap(),
+        16
+    );
+    sb_a.vfs.close(&sb_a.thread, &sb_a.fds, fd_app).unwrap();
+
+    handle_a.volume_fs().sync_mount().unwrap();
+    let mut expected = vec![0u8; 4112];
+    expected[4096..4112].fill(0x7E);
+    vfs_verify_second_mount(
+        &sb_b,
+        path,
+        &expected,
+        "vfs dir_lease truncate-only lseek(SEEK_END) + O_APPEND before flush",
+    );
 }

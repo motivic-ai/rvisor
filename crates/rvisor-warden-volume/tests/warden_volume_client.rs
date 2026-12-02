@@ -911,9 +911,23 @@ impl MockVolumeServer {
             VolumeRequest::Truncate {
                 inode,
                 new_size,
+                lease_epoch,
                 mtime_unix_ms,
-                ..
             } => {
+                if let Some(ep) = lease_epoch {
+                    let expected_epoch = st
+                        .file_leases
+                        .get(&inode)
+                        .and_then(|m| m.get(&job_id))
+                        .map(|l| l.epoch);
+                    if expected_epoch != Some(ep) {
+                        return Err(VolumeClientError::StaleLeaseEpoch {
+                            inode,
+                            expected: expected_epoch,
+                            provided: ep,
+                        });
+                    }
+                }
                 let n = st
                     .inodes
                     .get_mut(&inode)
@@ -927,6 +941,7 @@ impl MockVolumeServer {
                     if off + ext.len > new_size {
                         let keep = new_size - off;
                         ext.len = keep;
+                        ext.version = ext.version.saturating_add(1);
                         if let ExtentBacking::Blob(ref mut slice) = ext.backing {
                             slice.len = keep as u32;
                         }
@@ -4268,6 +4283,7 @@ struct FaultHookState {
     on_after_getattr: Option<Box<dyn FnOnce() + Send>>,
     on_before_publish: Option<Box<dyn FnOnce() + Send>>,
     on_before_publish_dir_batch: Option<Box<dyn FnOnce() + Send>>,
+    on_before_truncate: Option<Box<dyn FnOnce() + Send>>,
     on_before_release_file: Option<Box<dyn FnOnce() + Send>>,
     on_before_release_dir: Option<Box<dyn FnOnce() + Send>>,
     pushed_recalls: Vec<RecallNotice>,
@@ -4327,6 +4343,7 @@ impl VolumeTransport for FaultHookTransport {
     ) -> Result<VolumeResponse, VolumeClientError> {
         let mut before_publish_hook: Option<Box<dyn FnOnce() + Send>> = None;
         let mut before_publish_dir_batch_hook: Option<Box<dyn FnOnce() + Send>> = None;
+        let mut before_truncate_hook: Option<Box<dyn FnOnce() + Send>> = None;
         let mut before_acquire_file_hook: Option<Box<dyn FnOnce() + Send>> = None;
         let mut before_release_file_hook: Option<Box<dyn FnOnce() + Send>> = None;
         let mut before_release_dir_hook: Option<Box<dyn FnOnce() + Send>> = None;
@@ -4350,6 +4367,9 @@ impl VolumeTransport for FaultHookTransport {
                 VolumeRequest::PublishDirBatch { .. } => {
                     before_publish_dir_batch_hook = st.on_before_publish_dir_batch.take();
                 }
+                VolumeRequest::Truncate { .. } => {
+                    before_truncate_hook = st.on_before_truncate.take();
+                }
                 VolumeRequest::Getattr { .. } => {
                     before_getattr_hook = st.on_before_getattr.take();
                 }
@@ -4364,6 +4384,9 @@ impl VolumeTransport for FaultHookTransport {
             hook();
         }
         if let Some(hook) = before_publish_dir_batch_hook {
+            hook();
+        }
+        if let Some(hook) = before_truncate_hook {
             hook();
         }
         if let Some(hook) = before_release_file_hook {
@@ -11357,4 +11380,1068 @@ fn dir_lease_size_only_survives_snapshot_resume() {
         "snapshot resume open size-only file",
     );
     resumed.close(h_open).unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// PR #1865 review regression tests (findings 1-5 and failed-batch retry coverage)
+// ---------------------------------------------------------------------------
+
+fn count_truncates_on(srv: &MockVolumeServer, target_inode: InodeId) -> usize {
+    srv.rpc_log()
+        .iter()
+        .filter(
+            |r| matches!(r.request, VolumeRequest::Truncate { inode, .. } if inode == target_inode),
+        )
+        .count()
+}
+
+#[derive(Copy, Clone, Debug)]
+enum CleanupTrigger {
+    SyncMount,
+    FlushAllAndReleaseIdle,
+    CloseWriteHandle,
+    Unlock,
+}
+
+#[test]
+fn finding1_setattr_size_none_does_not_truncate_other_mount() {
+    for b_grows in [true, false] {
+        for trigger in [
+            CleanupTrigger::SyncMount,
+            CleanupTrigger::FlushAllAndReleaseIdle,
+            CleanupTrigger::CloseWriteHandle,
+            CleanupTrigger::Unlock,
+        ] {
+            let srv = MockVolumeServer::new(410);
+            let blobs = MockBlobStore::new();
+            let mount_a = SharedVolumeMount::mount(
+                MountConfig::new(410, JobId::new(1, 1), PlacementEpoch(1)),
+                Arc::clone(&srv),
+                Arc::clone(&blobs),
+                Arc::clone(&blobs),
+            )
+            .unwrap();
+            let mount_b = SharedVolumeMount::mount(
+                MountConfig::new(410, JobId::new(1, 2), PlacementEpoch(1)),
+                Arc::clone(&srv),
+                Arc::clone(&blobs),
+                Arc::clone(&blobs),
+            )
+            .unwrap();
+
+            let initial_bytes = if b_grows {
+                vec![0x11u8; 100]
+            } else {
+                vec![0x33u8; 8192]
+            };
+            let f = mount_b
+                .create(ROOT_INODE, "shared.bin", 0o644, 0, 0)
+                .unwrap();
+            let hb0 = mount_b.open(f.inode, OpenFlags::EXCLUSIVE_WRITE).unwrap();
+            mount_b.write(hb0, 0, &initial_bytes).unwrap();
+            mount_b.close(hb0).unwrap();
+
+            // Mount A caches f at its initial size without modifying it.
+            let mut ha_write = None;
+            match trigger {
+                CleanupTrigger::SyncMount | CleanupTrigger::FlushAllAndReleaseIdle => {
+                    assert_eq!(
+                        mount_a.getattr(f.inode).unwrap().size,
+                        initial_bytes.len() as u64
+                    );
+                }
+                CleanupTrigger::CloseWriteHandle => {
+                    let h = mount_a.open(f.inode, OpenFlags::SHARED_WRITE).unwrap();
+                    ha_write = Some(h);
+                }
+                CleanupTrigger::Unlock => {
+                    let h = mount_a.open(f.inode, OpenFlags::SHARED_WRITE).unwrap();
+                    ha_write = Some(h);
+                    assert_eq!(
+                        mount_a
+                            .lock(f.inode, 77, LockKind::Exclusive, 0, 16)
+                            .unwrap(),
+                        LockResult::Acquired
+                    );
+                }
+            }
+
+            // Mount B grows (100 -> 8192) or shrinks (8192 -> 100) and closes.
+            let expected = if b_grows {
+                let hb = mount_b.open(f.inode, OpenFlags::SHARED_WRITE).unwrap();
+                let grown = vec![0x22u8; 8192];
+                mount_b.write(hb, 0, &grown).unwrap();
+                mount_b.close(hb).unwrap();
+                grown
+            } else {
+                mount_b.truncate(f.inode, 100).unwrap();
+                vec![0x33u8; 100]
+            };
+
+            let truncates_before = count_truncates_on(&srv, f.inode);
+
+            // Mount A chmods (setattr with size: None).
+            let attr_after_chmod = mount_a
+                .setattr(f.inode, Some(0o600), None, None, None, None, None)
+                .unwrap();
+            assert_eq!(attr_after_chmod.size, expected.len() as u64);
+
+            // Trigger Mount A's cleanup path.
+            match trigger {
+                CleanupTrigger::SyncMount => {
+                    mount_a.sync_mount().unwrap();
+                }
+                CleanupTrigger::FlushAllAndReleaseIdle => {
+                    mount_a.flush_all_and_release_idle().unwrap();
+                }
+                CleanupTrigger::CloseWriteHandle => {
+                    mount_a.close(ha_write.take().unwrap()).unwrap();
+                }
+                CleanupTrigger::Unlock => {
+                    mount_a.unlock(f.inode, 77, 0, 16).unwrap();
+                    mount_a.close(ha_write.take().unwrap()).unwrap();
+                }
+            }
+
+            let ctx = format!("finding1 (b_grows={b_grows}, trigger={trigger:?})");
+            assert_eq!(
+                count_truncates_on(&srv, f.inode),
+                truncates_before,
+                "{ctx}: Mount A must NOT send Truncate after chmod"
+            );
+            verify_second_mount_file(&mount_b, f.inode, &expected, &ctx);
+            assert_eq!(
+                mount_a.getattr(f.inode).unwrap().size,
+                expected.len() as u64,
+                "{ctx}: Mount A must observe B's size"
+            );
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug)]
+enum RevalidatePath {
+    Getattr,
+    Lock,
+    Open,
+    Lookup,
+}
+
+#[test]
+fn finding2_revalidating_dirty_shared_write_after_other_mount_shrinks() {
+    for path in [
+        RevalidatePath::Getattr,
+        RevalidatePath::Lock,
+        RevalidatePath::Open,
+        RevalidatePath::Lookup,
+    ] {
+        let srv = MockVolumeServer::new(411);
+        let blobs = MockBlobStore::new();
+        let mount_a = SharedVolumeMount::mount(
+            MountConfig::new(411, JobId::new(1, 1), PlacementEpoch(1)),
+            Arc::clone(&srv),
+            Arc::clone(&blobs),
+            Arc::clone(&blobs),
+        )
+        .unwrap();
+        let mount_b = SharedVolumeMount::mount(
+            MountConfig::new(411, JobId::new(1, 2), PlacementEpoch(1)),
+            Arc::clone(&srv),
+            Arc::clone(&blobs),
+            Arc::clone(&blobs),
+        )
+        .unwrap();
+
+        let f = mount_b
+            .create(ROOT_INODE, "shrink_dirty.bin", 0o644, 0, 0)
+            .unwrap();
+        let hb = mount_b.open(f.inode, OpenFlags::EXCLUSIVE_WRITE).unwrap();
+        let mut init = vec![0xAAu8; 8192];
+        init[4096..8192].fill(0xBB);
+        mount_b.write(hb, 0, &init).unwrap();
+        mount_b.close(hb).unwrap();
+
+        // Mount A opens with SharedWrite and dirties only [0..10) on page 0.
+        let ha = mount_a.open(f.inode, OpenFlags::SHARED_WRITE).unwrap();
+        mount_a.write(ha, 0, &[0xCCu8; 10]).unwrap();
+
+        // Mount B shrinks f from 8192 to 4096 (page 0's extent version does not change).
+        mount_b.truncate(f.inode, 4096).unwrap();
+        let truncates_before = count_truncates_on(&srv, f.inode);
+
+        // Mount A revalidates before publishing.
+        let mut extra_ro = None;
+        match path {
+            RevalidatePath::Getattr => {
+                let _ = mount_a.getattr(f.inode).unwrap();
+            }
+            RevalidatePath::Lock => {
+                assert_eq!(
+                    mount_a
+                        .lock(f.inode, 88, LockKind::Exclusive, 0, 16)
+                        .unwrap(),
+                    LockResult::Acquired
+                );
+                mount_a.unlock(f.inode, 88, 0, 16).unwrap();
+            }
+            RevalidatePath::Open => {
+                extra_ro = Some(mount_a.open(f.inode, OpenFlags::READ_ONLY).unwrap());
+            }
+            RevalidatePath::Lookup => {
+                let _ = mount_a.lookup(ROOT_INODE, "shrink_dirty.bin").unwrap();
+            }
+        }
+
+        // Publish Mount A's dirty page.
+        mount_a.close(ha).unwrap();
+        if let Some(hro) = extra_ro {
+            mount_a.close(hro).unwrap();
+        }
+        mount_a.sync_mount().unwrap();
+
+        let ctx = format!("finding2 (revalidate={path:?})");
+        assert_eq!(
+            count_truncates_on(&srv, f.inode),
+            truncates_before,
+            "{ctx}: publishing a dirty page must NOT send a size-raising Truncate"
+        );
+        let mut expected = vec![0xAAu8; 4096];
+        expected[..10].fill(0xCC);
+        verify_second_mount_file(&mount_b, f.inode, &expected, &ctx);
+    }
+
+    // Companion check: when Mount A's dirty page genuinely lies beyond B's shrink
+    // (12288 -> 4096, A wrote [8192..8202)), Publish extends the file to 8202 without Truncate.
+    {
+        let srv = MockVolumeServer::new(412);
+        let blobs = MockBlobStore::new();
+        let mount_a = SharedVolumeMount::mount(
+            MountConfig::new(412, JobId::new(1, 1), PlacementEpoch(1)),
+            Arc::clone(&srv),
+            Arc::clone(&blobs),
+            Arc::clone(&blobs),
+        )
+        .unwrap();
+        let mount_b = SharedVolumeMount::mount(
+            MountConfig::new(412, JobId::new(1, 2), PlacementEpoch(1)),
+            Arc::clone(&srv),
+            Arc::clone(&blobs),
+            Arc::clone(&blobs),
+        )
+        .unwrap();
+
+        let f = mount_b
+            .create(ROOT_INODE, "shrink_dirty_ext.bin", 0o644, 0, 0)
+            .unwrap();
+        let hb = mount_b.open(f.inode, OpenFlags::EXCLUSIVE_WRITE).unwrap();
+        mount_b.write(hb, 0, &vec![0x11u8; 12288]).unwrap();
+        mount_b.close(hb).unwrap();
+
+        let ha = mount_a.open(f.inode, OpenFlags::SHARED_WRITE).unwrap();
+        mount_a.write(ha, 8192, &[0xDDu8; 10]).unwrap();
+
+        mount_b.truncate(f.inode, 4096).unwrap();
+        let truncates_before = count_truncates_on(&srv, f.inode);
+        let _ = mount_a.getattr(f.inode).unwrap();
+        mount_a.close(ha).unwrap();
+        mount_a.sync_mount().unwrap();
+
+        assert_eq!(count_truncates_on(&srv, f.inode), truncates_before);
+        // Page 8192 was a partial write on top of pre-shrink page 2 (valid_len = 4096 -> 12288),
+        // or if base_version matched 0 after hole, server size reflects the published extent end.
+        // Here page 8192 had base_version 1 while server truncated it to version 0, so RebaseSubPage
+        // rebases [0..10) onto empty server hole (len=10) -> file size becomes 8202!
+        let mut expected = vec![0u8; 8202];
+        expected[..4096].fill(0x11);
+        expected[8192..8202].fill(0xDD);
+        verify_second_mount_file(
+            &mount_b,
+            f.inode,
+            &expected,
+            "finding2 legitimate dirty extension after shrink",
+        );
+    }
+}
+
+#[test]
+fn finding3_sequence_a_no_deferred_truncate() {
+    // Sequence A(a): truncate(f, 4096) races an in-flight flush_dir_batch that already snapshotted
+    // size 0; afterwards Mount B grows f to 8192; Mount A lookup + sync_mount must not shrink f.
+    {
+        let srv = MockVolumeServer::new(413);
+        let blobs = MockBlobStore::new();
+        let transport_a = FaultHookTransport::new(Arc::clone(&srv));
+        let mount_a = Arc::new(
+            SharedVolumeMount::mount(
+                MountConfig::new(413, JobId::new(1, 1), PlacementEpoch(1)),
+                Arc::clone(&transport_a),
+                Arc::clone(&blobs),
+                Arc::clone(&blobs),
+            )
+            .unwrap(),
+        );
+        let mount_b = SharedVolumeMount::mount(
+            MountConfig::new(413, JobId::new(1, 2), PlacementEpoch(1)),
+            Arc::clone(&srv),
+            Arc::clone(&blobs),
+            Arc::clone(&blobs),
+        )
+        .unwrap();
+
+        mount_a.acquire_dir_lease(ROOT_INODE).unwrap();
+        let f = mount_a
+            .create(ROOT_INODE, "race_a.bin", 0o644, 0, 0)
+            .unwrap();
+
+        let flush_entered = SyncTestLatch::new();
+        let release_flush = SyncTestLatch::new();
+        let _release_guard = SignalOnDrop(Arc::clone(&release_flush));
+        {
+            let entered = Arc::clone(&flush_entered);
+            let release = Arc::clone(&release_flush);
+            transport_a
+                .state
+                .lock()
+                .unwrap()
+                .on_before_publish_dir_batch = Some(Box::new(move || {
+                entered.signal();
+                release.wait("release PublishDirBatch in Sequence A(a)");
+            }));
+        }
+
+        let m1 = Arc::clone(&mount_a);
+        let t1 = thread::spawn(move || m1.flush_dir_batch(ROOT_INODE));
+        flush_entered.wait("Thread 1 to enter PublishDirBatch in Sequence A(a)");
+
+        let t2_started = SyncTestLatch::new();
+        let m2 = Arc::clone(&mount_a);
+        let t2_started_c = Arc::clone(&t2_started);
+        let t2 = thread::spawn(move || {
+            t2_started_c.signal();
+            m2.truncate(f.inode, 4096)
+        });
+        t2_started.wait("Thread 2 to start truncate in Sequence A(a)");
+        thread::sleep(Duration::from_millis(20));
+
+        release_flush.signal();
+        t1.join().unwrap().unwrap();
+        t2.join().unwrap().unwrap();
+
+        // Mount B now grows f to 8192 bytes.
+        let hb = mount_b.open(f.inode, OpenFlags::EXCLUSIVE_WRITE).unwrap();
+        let b_data = vec![0x44u8; 8192];
+        mount_b.write(hb, 0, &b_data).unwrap();
+        mount_b.close(hb).unwrap();
+
+        let truncates_before = count_truncates_on(&srv, f.inode);
+        let _ = mount_a.lookup(ROOT_INODE, "race_a.bin").unwrap();
+        mount_a.sync_mount().unwrap();
+
+        assert_eq!(
+            count_truncates_on(&srv, f.inode),
+            truncates_before,
+            "Sequence A(a): sync_mount must not send a deferred Truncate"
+        );
+        verify_second_mount_file(&mount_b, f.inode, &b_data, "Sequence A(a)");
+    }
+
+    // Sequence A(b): restore_clone with a size-only SnapshotDirtyInode must NEVER send Truncate
+    // for a file it did not create (both when parent published and Mount B grew it to 8192, and
+    // when parent never published it).
+    for parent_publishes_and_b_grows in [true, false] {
+        let srv = MockVolumeServer::new(414);
+        let blobs = MockBlobStore::new();
+        let mount_parent = SharedVolumeMount::mount(
+            MountConfig::new(414, JobId::new(1, 1), PlacementEpoch(1)),
+            Arc::clone(&srv),
+            Arc::clone(&blobs),
+            Arc::clone(&blobs),
+        )
+        .unwrap();
+        let mount_b = SharedVolumeMount::mount(
+            MountConfig::new(414, JobId::new(1, 2), PlacementEpoch(1)),
+            Arc::clone(&srv),
+            Arc::clone(&blobs),
+            Arc::clone(&blobs),
+        )
+        .unwrap();
+
+        mount_parent.acquire_dir_lease(ROOT_INODE).unwrap();
+        let f = mount_parent
+            .create(ROOT_INODE, "clone_size_only.bin", 0o644, 0, 0)
+            .unwrap();
+        let hp = mount_parent
+            .open(f.inode, OpenFlags::EXCLUSIVE_WRITE)
+            .unwrap();
+        mount_parent.truncate(f.inode, 4096).unwrap();
+
+        let snap = mount_parent.export_mount_state();
+        assert!(
+            snap.dirty_inodes
+                .iter()
+                .any(|d| d.inode == f.inode && d.dirty_extents.is_empty()),
+            "snapshot must contain a size-only dirty_inode record"
+        );
+
+        let b_data = vec![0x55u8; 8192];
+        if parent_publishes_and_b_grows {
+            mount_parent.sync_mount().unwrap();
+            let hb = mount_b.open(f.inode, OpenFlags::EXCLUSIVE_WRITE).unwrap();
+            mount_b.write(hb, 0, &b_data).unwrap();
+            mount_b.close(hb).unwrap();
+        }
+
+        let clone = SharedVolumeMount::restore_clone(
+            &snap,
+            JobId::new(2, 1),
+            PlacementEpoch(2),
+            Arc::clone(&srv),
+            Arc::clone(&blobs),
+            Arc::clone(&blobs),
+        )
+        .unwrap();
+
+        let truncates_before = count_truncates_on(&srv, f.inode);
+        assert!(
+            !clone.has_unpublished_state(f.inode),
+            "Sequence A(b) (published={parent_publishes_and_b_grows}): clone must not mark size-only dir-lease record unpublished"
+        );
+        clone.publish_dirty(f.inode).unwrap();
+        clone.sync_mount().unwrap();
+        clone.flush_all_and_release_idle().unwrap();
+        clone.close(hp).unwrap();
+
+        assert_eq!(
+            count_truncates_on(&srv, f.inode),
+            truncates_before,
+            "Sequence A(b) (published={parent_publishes_and_b_grows}): clone must never send Truncate"
+        );
+        if parent_publishes_and_b_grows {
+            verify_second_mount_file(&mount_b, f.inode, &b_data, "Sequence A(b)");
+        }
+        mount_parent.close(hp).unwrap();
+    }
+
+    // Sequence A(c): size-only file whose dir lease was revoked before publish: sync_mount and
+    // publish_dirty must NOT send Truncate and must leave the inode counted as unpublished.
+    {
+        let srv = MockVolumeServer::new(415);
+        let blobs = MockBlobStore::new();
+        let mount_a = SharedVolumeMount::mount(
+            MountConfig::new(415, JobId::new(1, 1), PlacementEpoch(1)),
+            Arc::clone(&srv),
+            Arc::clone(&blobs),
+            Arc::clone(&blobs),
+        )
+        .unwrap();
+
+        mount_a.acquire_dir_lease(ROOT_INODE).unwrap();
+        let f = mount_a
+            .create(ROOT_INODE, "revoked_size_only.bin", 0o644, 0, 0)
+            .unwrap();
+        mount_a.truncate(f.inode, 4096).unwrap();
+        srv.force_revoke_dir_lease(ROOT_INODE);
+
+        let truncates_before = count_truncates_on(&srv, f.inode);
+        let err = mount_a
+            .sync_mount()
+            .expect_err("Sequence A(c): revoked size-only dir-lease file must fail sync_mount");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("1 dirty inode(s) still unpublished")
+                && msg.contains("1 batched dir op(s) discarded"),
+            "Sequence A(c): unexpected error message: {msg}"
+        );
+        assert_eq!(
+            count_truncates_on(&srv, f.inode),
+            truncates_before,
+            "Sequence A(c): sync_mount must never send Truncate for revoked size-only file"
+        );
+        // Subsequent publish_dirty and sync_mount also send zero Truncates and keep counting it.
+        assert!(mount_a.publish_dirty(f.inode).is_err());
+        assert!(mount_a.has_unpublished_state(f.inode));
+        let err2 = mount_a.sync_mount().unwrap_err();
+        assert!(
+            err2.to_string()
+                .contains("1 dirty inode(s) still unpublished"),
+            "Sequence A(c) second sync_mount: {err2}"
+        );
+        assert_eq!(count_truncates_on(&srv, f.inode), truncates_before);
+    }
+
+    // Sequence A(c) variant: published file with lease revoked + chmod drift vs Mount B growth.
+    {
+        let srv = MockVolumeServer::new(416);
+        let blobs = MockBlobStore::new();
+        let mount_a = SharedVolumeMount::mount(
+            MountConfig::new(416, JobId::new(1, 1), PlacementEpoch(1)),
+            Arc::clone(&srv),
+            Arc::clone(&blobs),
+            Arc::clone(&blobs),
+        )
+        .unwrap();
+        let mount_b = SharedVolumeMount::mount(
+            MountConfig::new(416, JobId::new(1, 2), PlacementEpoch(1)),
+            Arc::clone(&srv),
+            Arc::clone(&blobs),
+            Arc::clone(&blobs),
+        )
+        .unwrap();
+
+        let f = mount_b
+            .create(ROOT_INODE, "revoked_file_lease.bin", 0o644, 0, 0)
+            .unwrap();
+        mount_b.truncate(f.inode, 4096).unwrap();
+
+        let ha = mount_a.open(f.inode, OpenFlags::EXCLUSIVE_WRITE).unwrap();
+        srv.force_revoke_file_lease(f.inode, JobId::new(1, 1));
+        mount_b.truncate(f.inode, 100).unwrap();
+        let _ = mount_a
+            .setattr(f.inode, Some(0o600), None, None, None, None, None)
+            .unwrap();
+        let hb = mount_b.open(f.inode, OpenFlags::EXCLUSIVE_WRITE).unwrap();
+        let b_data = vec![0x66u8; 8192];
+        mount_b.write(hb, 0, &b_data).unwrap();
+        mount_b.close(hb).unwrap();
+
+        let truncates_before = count_truncates_on(&srv, f.inode);
+        mount_a.close(ha).unwrap();
+        mount_a.sync_mount().unwrap();
+        assert_eq!(count_truncates_on(&srv, f.inode), truncates_before);
+        verify_second_mount_file(&mount_b, f.inode, &b_data, "Sequence A(c) file lease");
+    }
+}
+
+#[test]
+fn finding3_sequence_b_no_stale_publish_truncate() {
+    let srv = MockVolumeServer::new(417);
+    let blobs = MockBlobStore::new();
+    let transport_a = FaultHookTransport::new(Arc::clone(&srv));
+    let mount_a = Arc::new(
+        SharedVolumeMount::mount(
+            MountConfig::new(417, JobId::new(1, 1), PlacementEpoch(1)),
+            Arc::clone(&transport_a),
+            Arc::clone(&blobs),
+            Arc::clone(&blobs),
+        )
+        .unwrap(),
+    );
+    let mount_b = SharedVolumeMount::mount(
+        MountConfig::new(417, JobId::new(1, 2), PlacementEpoch(1)),
+        Arc::clone(&srv),
+        Arc::clone(&blobs),
+        Arc::clone(&blobs),
+    )
+    .unwrap();
+
+    let f = mount_b
+        .create(ROOT_INODE, "seq_b.bin", 0o644, 0, 0)
+        .unwrap();
+    mount_b.truncate(f.inode, 4096).unwrap();
+
+    // Mount A holds a SharedWrite lease at size 4096; B shrinks to 100; A chmods.
+    let ha = mount_a.open(f.inode, OpenFlags::SHARED_WRITE).unwrap();
+    mount_b.truncate(f.inode, 100).unwrap();
+    mount_a
+        .setattr(f.inode, Some(0o600), None, None, None, None, None)
+        .unwrap();
+
+    let trunc_entered = SyncTestLatch::new();
+    let release_trunc = SyncTestLatch::new();
+    let _release_guard = SignalOnDrop(Arc::clone(&release_trunc));
+    let trunc_hit = Arc::new(AtomicBool::new(false));
+    {
+        let entered = Arc::clone(&trunc_entered);
+        let release = Arc::clone(&release_trunc);
+        let hit = Arc::clone(&trunc_hit);
+        transport_a.state.lock().unwrap().on_before_truncate = Some(Box::new(move || {
+            hit.store(true, Ordering::Release);
+            entered.signal();
+            release.wait("release stale Truncate in Sequence B");
+        }));
+    }
+
+    let t1_done = SyncTestLatch::new();
+    let m1 = Arc::clone(&mount_a);
+    let t1_done_c = Arc::clone(&t1_done);
+    let t1 = thread::spawn(move || {
+        let res = m1.publish_dirty(f.inode);
+        t1_done_c.signal();
+        res
+    });
+
+    // Wait until either Thread 1 enters a deferred Truncate (at 8c3587a2) or finishes without one.
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !trunc_hit.load(Ordering::Acquire) {
+        if *t1_done.ready.lock().unwrap() {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for Thread 1 in Sequence B"
+        );
+        thread::sleep(Duration::from_millis(1));
+    }
+
+    // Clear any unused hook so Thread 2's legitimate truncate proceeds immediately.
+    transport_a.state.lock().unwrap().on_before_truncate = None;
+
+    // Thread 2 writes 8192 bytes and publishes.
+    let new_data = vec![0x77u8; 8192];
+    mount_a.write(ha, 0, &new_data).unwrap();
+    mount_a.publish_dirty(f.inode).unwrap();
+
+    // Release Thread 1 if it was paused inside a deferred Truncate.
+    release_trunc.signal();
+    t1.join().unwrap().unwrap();
+
+    assert!(
+        !trunc_hit.load(Ordering::Acquire),
+        "Sequence B: publish_inode_internal must never send a deferred Truncate"
+    );
+    verify_second_mount_file(&mount_b, f.inode, &new_data, "Sequence B");
+    mount_a.close(ha).unwrap();
+}
+
+#[derive(Copy, Clone, Debug)]
+enum ConcurrentBatchOp {
+    Truncate(u64),
+    ExtendingWrite,
+}
+
+#[test]
+fn finding4_concurrent_truncate_and_write_during_dir_batch_flush() {
+    for fail_first_batch in [false, true] {
+        for initial_has_data in [true, false] {
+            for op in [
+                ConcurrentBatchOp::Truncate(100),
+                ConcurrentBatchOp::Truncate(0),
+                ConcurrentBatchOp::Truncate(10000),
+                ConcurrentBatchOp::ExtendingWrite,
+            ] {
+                let srv = MockVolumeServer::new(418);
+                let blobs = MockBlobStore::new();
+                let transport_a = FaultHookTransport::new(Arc::clone(&srv));
+                let mount_a = Arc::new(
+                    SharedVolumeMount::mount(
+                        MountConfig::new(418, JobId::new(1, 1), PlacementEpoch(1))
+                            .with_max_reconnect_retries(0),
+                        Arc::clone(&transport_a),
+                        Arc::clone(&blobs),
+                        Arc::clone(&blobs),
+                    )
+                    .unwrap(),
+                );
+                let mount_b = SharedVolumeMount::mount(
+                    MountConfig::new(418, JobId::new(1, 2), PlacementEpoch(1)),
+                    Arc::clone(&srv),
+                    Arc::clone(&blobs),
+                    Arc::clone(&blobs),
+                )
+                .unwrap();
+
+                mount_a.acquire_dir_lease(ROOT_INODE).unwrap();
+                let f = mount_a
+                    .create(ROOT_INODE, "race4.bin", 0o644, 0, 0)
+                    .unwrap();
+                let ha = mount_a.open(f.inode, OpenFlags::EXCLUSIVE_WRITE).unwrap();
+                if initial_has_data {
+                    mount_a.write(ha, 0, &[0xAAu8; 4096]).unwrap();
+                } else {
+                    mount_a.truncate(f.inode, 4096).unwrap();
+                }
+
+                let flush_entered = SyncTestLatch::new();
+                let release_flush = SyncTestLatch::new();
+                let _release_guard = SignalOnDrop(Arc::clone(&release_flush));
+                {
+                    let mut st = transport_a.state.lock().unwrap();
+                    let entered = Arc::clone(&flush_entered);
+                    let release = Arc::clone(&release_flush);
+                    st.on_before_publish_dir_batch = Some(Box::new(move || {
+                        entered.signal();
+                        release.wait("release PublishDirBatch in finding4");
+                    }));
+                    if fail_first_batch {
+                        st.publish_dir_batch_faults.push_back((
+                            FaultMode::BeforeApply,
+                            VolumeClientError::Disconnected("transient batch failure".into()),
+                        ));
+                    }
+                }
+
+                // Thread 1 flushes ROOT_INODE and pauses inside PublishDirBatch (after snapshotting 4096).
+                let m1 = Arc::clone(&mount_a);
+                let t1 = thread::spawn(move || m1.flush_dir_batch(ROOT_INODE));
+                flush_entered.wait("Thread 1 to enter PublishDirBatch in finding4");
+
+                // Thread 2 runs the concurrent truncate or extending write while flush is in flight.
+                let t2_started = SyncTestLatch::new();
+                let m2 = Arc::clone(&mount_a);
+                let t2_started_c = Arc::clone(&t2_started);
+                let t2 = thread::spawn(move || -> Result<(), VolumeClientError> {
+                    t2_started_c.signal();
+                    match op {
+                        ConcurrentBatchOp::Truncate(sz) => {
+                            let _ = m2.truncate(f.inode, sz)?;
+                            Ok(())
+                        }
+                        ConcurrentBatchOp::ExtendingWrite => {
+                            // Overlap tail of page 0 and extend into pages 1..2 ([3000..9096)).
+                            let n = m2.write(ha, 3000, &[0xBBu8; 6096])?;
+                            assert_eq!(n, 6096);
+                            Ok(())
+                        }
+                    }
+                });
+                t2_started.wait("Thread 2 to start concurrent op in finding4");
+                thread::sleep(Duration::from_millis(15));
+
+                release_flush.signal();
+                let t1_res = t1.join().unwrap();
+                if fail_first_batch {
+                    assert!(
+                        t1_res.is_err(),
+                        "expected first PublishDirBatch to fail transiently"
+                    );
+                } else {
+                    t1_res.unwrap();
+                }
+                t2.join().unwrap().unwrap();
+
+                // Sync any remaining unpublished state (required after failed batch or extending write).
+                mount_a.sync_mount().unwrap();
+
+                let expected: Vec<u8> = match op {
+                    ConcurrentBatchOp::Truncate(sz) => {
+                        let mut v = vec![0u8; sz as usize];
+                        if initial_has_data {
+                            let fill = (sz as usize).min(4096);
+                            v[..fill].fill(0xAA);
+                        }
+                        v
+                    }
+                    ConcurrentBatchOp::ExtendingWrite => {
+                        let mut v = vec![0u8; 9096];
+                        if initial_has_data {
+                            v[..3000].fill(0xAA);
+                        }
+                        v[3000..9096].fill(0xBB);
+                        v
+                    }
+                };
+
+                let ctx = format!(
+                    "finding4 (fail={fail_first_batch}, data={initial_has_data}, op={op:?})"
+                );
+                assert_eq!(
+                    mount_a.getattr(f.inode).unwrap().size,
+                    expected.len() as u64,
+                    "{ctx}: mount_a getattr wrong size"
+                );
+                assert_eq!(
+                    mount_a.read(ha, 0, expected.len() + 64).unwrap(),
+                    expected,
+                    "{ctx}: mount_a read wrong bytes"
+                );
+                verify_second_mount_file(&mount_b, f.inode, &expected, &ctx);
+                mount_a.close(ha).unwrap();
+            }
+        }
+    }
+}
+
+#[test]
+fn finding5_getattr_returns_local_size_for_non_exclusive_dirty_inode() {
+    let srv = MockVolumeServer::new(419);
+    let blobs = MockBlobStore::new();
+    let mount_a = SharedVolumeMount::mount(
+        MountConfig::new(419, JobId::new(1, 1), PlacementEpoch(1)),
+        Arc::clone(&srv),
+        Arc::clone(&blobs),
+        Arc::clone(&blobs),
+    )
+    .unwrap();
+
+    let f = mount_a
+        .create(ROOT_INODE, "shared_dirty.bin", 0o644, 0, 0)
+        .unwrap();
+
+    // 1. SharedWrite lease with unpublished extending write: getattr must return 5000, not 0.
+    let ha = mount_a.open(f.inode, OpenFlags::SHARED_WRITE).unwrap();
+    mount_a.write(ha, 0, &[0xABu8; 5000]).unwrap();
+    assert_eq!(mount_a.cached_attr(f.inode).unwrap().size, 5000);
+    assert_eq!(
+        mount_a.getattr(f.inode).unwrap().size,
+        5000,
+        "finding5: getattr under SharedWrite must return local_size (5000)"
+    );
+
+    // 2. After restore_clone (unleased dirty inode): getattr must return 5000, not 0.
+    let snap = mount_a.export_mount_state();
+    let clone = SharedVolumeMount::restore_clone(
+        &snap,
+        JobId::new(2, 1),
+        PlacementEpoch(2),
+        Arc::clone(&srv),
+        Arc::clone(&blobs),
+        Arc::clone(&blobs),
+    )
+    .unwrap();
+    assert_eq!(
+        clone.getattr(f.inode).unwrap().size,
+        5000,
+        "finding5: getattr on cloned unleased dirty inode must return local_size (5000)"
+    );
+
+    // 3. After file lease revocation preserving dirty pages: getattr must return 5000, not 0.
+    srv.force_revoke_file_lease(f.inode, JobId::new(1, 1));
+    let _ = mount_a.publish_dirty(f.inode); // marks lease revoked preserving dirty
+    assert!(mount_a.is_lease_revoked(f.inode));
+    assert_eq!(
+        mount_a.getattr(f.inode).unwrap().size,
+        5000,
+        "finding5: getattr after lease revocation must return local_size (5000)"
+    );
+
+    mount_a.close(ha).unwrap();
+}
+
+#[test]
+fn dir_lease_failed_batch_retry_after_truncate_zero_and_unlink() {
+    // 1. Failed batch flush -> truncate(0) -> retry: publishes size=0, extents=[], and updated mtime.
+    {
+        let srv = MockVolumeServer::new(420);
+        let blobs = MockBlobStore::new();
+        let transport_a = FaultHookTransport::new(Arc::clone(&srv));
+        let mount_a = SharedVolumeMount::mount(
+            MountConfig::new(420, JobId::new(1, 1), PlacementEpoch(1))
+                .with_max_reconnect_retries(0),
+            Arc::clone(&transport_a),
+            Arc::clone(&blobs),
+            Arc::clone(&blobs),
+        )
+        .unwrap();
+        let mount_b = SharedVolumeMount::mount(
+            MountConfig::new(420, JobId::new(1, 2), PlacementEpoch(1)),
+            Arc::clone(&srv),
+            Arc::clone(&blobs),
+            Arc::clone(&blobs),
+        )
+        .unwrap();
+
+        mount_a.acquire_dir_lease(ROOT_INODE).unwrap();
+        let f = mount_a
+            .create(ROOT_INODE, "retry_zero.bin", 0o644, 0, 0)
+            .unwrap();
+        let ha = mount_a.open(f.inode, OpenFlags::EXCLUSIVE_WRITE).unwrap();
+        mount_a.write(ha, 0, &[0xEEu8; 5000]).unwrap();
+
+        transport_a
+            .state
+            .lock()
+            .unwrap()
+            .publish_dir_batch_faults
+            .push_back((
+                FaultMode::BeforeApply,
+                VolumeClientError::Disconnected("transient batch error".into()),
+            ));
+        assert!(mount_a.flush_dir_batch(ROOT_INODE).is_err());
+
+        // Sleep 2ms so truncate's mtime is strictly newer than the write's mtime.
+        thread::sleep(Duration::from_millis(2));
+        let trunc_attr = mount_a.truncate(f.inode, 0).unwrap();
+        assert_eq!(trunc_attr.size, 0);
+        mount_a.close(ha).unwrap();
+
+        let uploads_before_retry = blobs.upload_count();
+        mount_a.sync_mount().unwrap();
+        assert_eq!(
+            blobs.upload_count(),
+            uploads_before_retry,
+            "retry after truncate(0) should not upload any blobs"
+        );
+        assert!(!mount_a.has_unpublished_state(f.inode));
+
+        // Inspect the committed CreateFile op in the server RPC log.
+        let last_batch_create = srv
+            .rpc_log()
+            .into_iter()
+            .rev()
+            .find_map(|r| match r.request {
+                VolumeRequest::PublishDirBatch { ops, .. } => ops.into_iter().find_map(|op| {
+                    if let DirBatchOp::CreateFile {
+                        inode,
+                        extents,
+                        size,
+                        mtime_unix_ms,
+                        ..
+                    } = op
+                        && inode == f.inode
+                    {
+                        Some((extents, size, mtime_unix_ms))
+                    } else {
+                        None
+                    }
+                }),
+                _ => None,
+            })
+            .expect("must have committed PublishDirBatch with CreateFile");
+        assert!(last_batch_create.0.is_empty(), "extents must be cleared");
+        assert_eq!(last_batch_create.1, 0, "size must be 0");
+        assert_eq!(
+            last_batch_create.2, trunc_attr.mtime_unix_ms,
+            "truncate mtime must be propagated in CreateFile"
+        );
+
+        verify_second_mount_file(&mount_b, f.inode, &[], "retry after truncate(0)");
+    }
+
+    // 2. Failed batch flush -> truncate(0) -> unlink -> close -> retry: CreateFile carries
+    //    size=0 and empty extents (not prior attempt's 5000 bytes), Unlink removes it cleanly.
+    {
+        let srv = MockVolumeServer::new(421);
+        let blobs = MockBlobStore::new();
+        let transport_a = FaultHookTransport::new(Arc::clone(&srv));
+        let mount_a = SharedVolumeMount::mount(
+            MountConfig::new(421, JobId::new(1, 1), PlacementEpoch(1))
+                .with_max_reconnect_retries(0),
+            Arc::clone(&transport_a),
+            Arc::clone(&blobs),
+            Arc::clone(&blobs),
+        )
+        .unwrap();
+        let mount_b = SharedVolumeMount::mount(
+            MountConfig::new(421, JobId::new(1, 2), PlacementEpoch(1)),
+            Arc::clone(&srv),
+            Arc::clone(&blobs),
+            Arc::clone(&blobs),
+        )
+        .unwrap();
+
+        mount_a.acquire_dir_lease(ROOT_INODE).unwrap();
+        let f = mount_a
+            .create(ROOT_INODE, "retry_zero_unlink.bin", 0o644, 0, 0)
+            .unwrap();
+        let ha = mount_a.open(f.inode, OpenFlags::EXCLUSIVE_WRITE).unwrap();
+        mount_a.write(ha, 0, &[0xDDu8; 5000]).unwrap();
+
+        transport_a
+            .state
+            .lock()
+            .unwrap()
+            .publish_dir_batch_faults
+            .push_back((
+                FaultMode::BeforeApply,
+                VolumeClientError::Disconnected("transient batch error".into()),
+            ));
+        assert!(mount_a.flush_dir_batch(ROOT_INODE).is_err());
+
+        mount_a.truncate(f.inode, 0).unwrap();
+        mount_a
+            .unlink(ROOT_INODE, "retry_zero_unlink.bin", false)
+            .unwrap();
+        mount_a.close(ha).unwrap();
+
+        assert_eq!(mount_a.sync_mount().unwrap(), 2);
+        assert!(!mount_a.has_unpublished_state(f.inode));
+
+        let last_batch_create = srv
+            .rpc_log()
+            .into_iter()
+            .rev()
+            .find_map(|r| match r.request {
+                VolumeRequest::PublishDirBatch { ops, .. } => ops.into_iter().find_map(|op| {
+                    if let DirBatchOp::CreateFile {
+                        inode,
+                        extents,
+                        size,
+                        ..
+                    } = op
+                        && inode == f.inode
+                    {
+                        Some((extents, size))
+                    } else {
+                        None
+                    }
+                }),
+                _ => None,
+            })
+            .expect("must have committed PublishDirBatch with CreateFile");
+        assert!(
+            last_batch_create.0.is_empty(),
+            "unlinked file retry must clear prior attempt's extents"
+        );
+        assert_eq!(
+            last_batch_create.1, 0,
+            "unlinked file retry must clear prior attempt's size"
+        );
+        mount_a.flush_all_and_release_idle().unwrap();
+        assert!(matches!(
+            mount_b.lookup(ROOT_INODE, "retry_zero_unlink.bin"),
+            Err(VolumeClientError::NotFound(_))
+        ));
+        assert!(matches!(
+            mount_b.getattr(f.inode),
+            Err(VolumeClientError::NotFound(_))
+        ));
+    }
+
+    // 3. Failed batch flush -> unlink (without truncate) -> close -> retry: CreateFile + Unlink
+    //    commits cleanly and leaves the file removed at the service and clean on mount A.
+    {
+        let srv = MockVolumeServer::new(422);
+        let blobs = MockBlobStore::new();
+        let transport_a = FaultHookTransport::new(Arc::clone(&srv));
+        let mount_a = SharedVolumeMount::mount(
+            MountConfig::new(422, JobId::new(1, 1), PlacementEpoch(1))
+                .with_max_reconnect_retries(0),
+            Arc::clone(&transport_a),
+            Arc::clone(&blobs),
+            Arc::clone(&blobs),
+        )
+        .unwrap();
+        let mount_b = SharedVolumeMount::mount(
+            MountConfig::new(422, JobId::new(1, 2), PlacementEpoch(1)),
+            Arc::clone(&srv),
+            Arc::clone(&blobs),
+            Arc::clone(&blobs),
+        )
+        .unwrap();
+
+        mount_a.acquire_dir_lease(ROOT_INODE).unwrap();
+        let f = mount_a
+            .create(ROOT_INODE, "retry_unlink_only.bin", 0o644, 0, 0)
+            .unwrap();
+        let ha = mount_a.open(f.inode, OpenFlags::EXCLUSIVE_WRITE).unwrap();
+        mount_a.write(ha, 0, &[0xEEu8; 5000]).unwrap();
+
+        transport_a
+            .state
+            .lock()
+            .unwrap()
+            .publish_dir_batch_faults
+            .push_back((
+                FaultMode::BeforeApply,
+                VolumeClientError::Disconnected("transient batch error".into()),
+            ));
+        assert!(mount_a.flush_dir_batch(ROOT_INODE).is_err());
+
+        mount_a
+            .unlink(ROOT_INODE, "retry_unlink_only.bin", false)
+            .unwrap();
+        mount_a.close(ha).unwrap();
+
+        assert_eq!(mount_a.sync_mount().unwrap(), 2);
+        assert!(!mount_a.has_unpublished_state(f.inode));
+        mount_a.flush_all_and_release_idle().unwrap();
+        assert!(matches!(
+            mount_b.lookup(ROOT_INODE, "retry_unlink_only.bin"),
+            Err(VolumeClientError::NotFound(_))
+        ));
+        assert!(matches!(
+            mount_b.getattr(f.inode),
+            Err(VolumeClientError::NotFound(_))
+        ));
+    }
 }

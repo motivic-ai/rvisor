@@ -127,6 +127,9 @@ pub struct InodeCacheEntry {
     /// Root leased directory inode if this file was created under a directory lease and has
     /// not yet been published to the volume service.
     pub created_under_dir_lease: Option<InodeId>,
+    /// `true` when the guest set this file's size locally (via local-only `truncate` on a file
+    /// pending in a directory-lease batch) and no publish has carried that size yet.
+    pub unpublished_size: bool,
     pub writable_shared_mmaps: u32,
     pub shared_mmap_revoked: bool,
     pub open_read_handles: u32,
@@ -149,6 +152,7 @@ impl InodeCacheEntry {
             lease_revoked: false,
             unlinked: false,
             created_under_dir_lease: None,
+            unpublished_size: false,
             writable_shared_mmaps: 0,
             shared_mmap_revoked: false,
             open_read_handles: 0,
@@ -197,10 +201,9 @@ impl InodeCacheEntry {
     }
 
     /// Returns `true` if this inode has any unpublished local state: either buffered dirty pages
-    /// or a `local_size` that differs from the last published size (`attr.size`, which is `0`
-    /// for a file created under a directory lease that has never been published).
+    /// or an unpublished local size set by a local-only truncate on a directory-lease batch file.
     pub fn has_unpublished_state(&self) -> bool {
-        !self.dirty_pages.is_empty() || self.local_size != self.attr.size
+        !self.dirty_pages.is_empty() || self.unpublished_size
     }
 
     /// Total unpublished dirty bytes across all buffered dirty pages.
@@ -240,9 +243,8 @@ impl InodeCacheEntry {
     /// Revalidate attributes and clean extents from a service `Getattr` or `LeaseGranted` reply,
     /// preserving cached bytes for extents whose version and backing did not change.
     pub fn apply_revalidated(&mut self, attr: InodeAttr, extents: Vec<Extent>) {
-        let had_unpublished = self.has_unpublished_state();
         self.attr = attr;
-        if !had_unpublished {
+        if self.dirty_pages.is_empty() {
             self.local_size = self.attr.size;
         } else {
             self.local_size = self.local_size.max(self.attr.size);
@@ -281,10 +283,9 @@ impl InodeCacheEntry {
         revalidated_size: u64,
         extent_versions: &[(u64, u64)],
     ) -> bool {
-        let had_unpublished = self.has_unpublished_state();
         let mut needs_refresh = self.attr.size != revalidated_size;
         self.attr.size = revalidated_size;
-        if !had_unpublished {
+        if self.dirty_pages.is_empty() {
             self.local_size = revalidated_size;
         } else {
             self.local_size = self.local_size.max(revalidated_size);
@@ -491,6 +492,10 @@ impl InodeCacheEntry {
             }
         }
 
+        if new_size == self.local_size {
+            self.unpublished_size = false;
+        }
+
         if !self.has_unpublished_state() {
             self.dirty_mtime_unix_ms = None;
         }
@@ -648,13 +653,9 @@ impl InodeCacheEntry {
     }
 
     /// Apply a truncation to `new_size` across local dirty pages and cached clean extents.
-    ///
-    /// Leaves `attr.size` at the last published size so callers that truncate locally without an
-    /// immediate service RPC (such as files pending in a directory-lease batch) continue to
-    /// report `has_unpublished_state() == true` until published; callers that already committed a
-    /// service `Truncate`/`Setattr` overwrite `attr` from the service reply.
     pub fn truncate_local(&mut self, new_size: u64) {
         self.local_size = new_size;
+        self.attr.size = new_size;
 
         // Drop dirty pages entirely beyond new_size, and zero-trim any boundary page.
         self.dirty_pages.retain(|&off, page| {
@@ -1120,23 +1121,31 @@ mod tests {
         assert!(!entry.has_dirty_data());
         assert!(!entry.has_unpublished_state());
 
-        // Size-only local extension keeps `attr.size` as the last published size (0).
+        // `truncate_local` updates both `local_size` and `attr.size`; only the explicit
+        // `unpublished_size` marker marks a size-only entry as having unpublished state.
         entry.truncate_local(4096);
         assert!(!entry.has_dirty_data());
-        assert!(entry.has_unpublished_state());
-        assert_eq!(entry.attr.size, 0);
+        assert!(!entry.has_unpublished_state());
+        assert_eq!(entry.attr.size, 4096);
         assert_eq!(entry.local_size, 4096);
 
-        // Shrinking back to the last published size clears unpublished state.
-        entry.truncate_local(0);
-        assert!(!entry.has_unpublished_state());
+        entry.unpublished_size = true;
+        assert!(entry.has_unpublished_state());
 
-        // Extending again and publishing reconciles `attr.size` with `local_size`.
+        // Shrinking back to 0 while keeping the explicit marker remains unpublished (so a
+        // retry after a failed batch flush overwrites prior non-empty CreateFile state).
+        entry.truncate_local(0);
+        assert!(entry.has_unpublished_state());
+        assert_eq!(entry.attr.size, 0);
+        assert_eq!(entry.local_size, 0);
+
+        // Extending again and publishing clears `unpublished_size` when `new_size == local_size`.
         entry.truncate_local(5000);
         assert!(entry.has_unpublished_state());
         entry.mark_published(Vec::new(), 5000, 42);
         assert_eq!(entry.attr.size, 5000);
         assert_eq!(entry.local_size, 5000);
+        assert!(!entry.unpublished_size);
         assert!(!entry.has_unpublished_state());
     }
 }
