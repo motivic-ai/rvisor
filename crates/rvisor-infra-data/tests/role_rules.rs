@@ -2167,7 +2167,7 @@ fn worker_session_heartbeat_attach_close_and_fenced_supersede_leave_reserved_obj
     };
     let (api_sid, _) = api.open_session(60_000, "api-plain").expect("api session");
     let (api_fenced_sid, _) = api
-        .session_open_fenced(60_000, job_id, 1)
+        .session_open_fenced(60_000, job_id, 1, 1)
         .expect("api fenced session");
 
     let dict = api
@@ -2232,7 +2232,7 @@ fn worker_session_heartbeat_attach_close_and_fenced_supersede_leave_reserved_obj
     );
 
     let _ = worker
-        .session_open_fenced(60_000, job_id, 2)
+        .session_open_fenced(60_000, job_id, 1, 2)
         .expect("worker fenced-supersede api session");
     let _ = worker.close_session(api_fenced_sid);
 

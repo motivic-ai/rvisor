@@ -13,15 +13,15 @@ use rustls_pki_types::ServerName;
 use rvisor_blob::{BlobId, BlobStore, MemoryStore};
 use rvisor_infra_log::raft::{NodeId, RaftNode, ReplicatedLog};
 use rvisor_infra_svid::{DataGrantError, DataGrantVerifier};
-use rvisor_protocol::{JobId, LeaderTerm};
+use rvisor_protocol::{DataGrant, JobId, LeaderTerm};
 
 use crate::auth::{
-    Caller, GrantRule, JobGrant, authorize, authorize_blob_roots, authorize_reserved,
+    Caller, FenceCell, GrantRule, JobGrant, authorize, authorize_blob_roots, authorize_reserved,
     authorize_reserved_write, can_read_reserved, grant_rule, is_reserved_namespace,
 };
 use crate::catalog::{
-    BlobSpiller, DEFAULT_BLOB_SPILL_THRESHOLD, DEFAULT_EPHEMERAL_TTL_MS, ObjectMeta, SessionTable,
-    StoredValue, parse_session_holder_id,
+    BlobSpiller, DEFAULT_BLOB_SPILL_THRESHOLD, DEFAULT_EPHEMERAL_TTL_MS, JobFence, ObjectMeta,
+    SessionTable, StoredValue, parse_session_holder_id,
 };
 use crate::counter::{CounterCasPreview, CounterObject, FrozenCounter};
 use crate::dict::{
@@ -50,7 +50,7 @@ use crate::util::{
 const DATA_SNAPSHOT_MAGIC: [u8; 4] = *b"RVDS";
 /// v3 adds `total_expired` to the queue snapshot header and `expire_at_ms` to each queue entry.
 /// Older versions are refused.
-const DATA_SNAPSHOT_VERSION: u16 = 3;
+const DATA_SNAPSHOT_VERSION: u16 = 4;
 
 // WAL command record discriminants
 const WAL_CMD_CREATE_OBJECT: u8 = 1;
@@ -88,6 +88,8 @@ const WAL_CMD_SESSION_CLOSE: u8 = 23;
 const WAL_CMD_SESSION_OPEN_FENCED: u8 = 24;
 const WAL_CMD_QUEUE_PUT_V2: u8 = 25;
 const WAL_CMD_QUEUE_EXPIRE_SEQS: u8 = 26;
+/// A job's fence raised by a presented grant; persisted in both modes, as the fenced open is.
+const WAL_CMD_FENCE_RAISE: u8 = 27;
 
 /// Maximum expired sequence numbers written in a single `WAL_CMD_QUEUE_EXPIRE_SEQS` record.
 const MAX_QUEUE_EXPIRE_WAL_BATCH: usize = 4096;
@@ -860,6 +862,15 @@ struct GrantCheck {
     audience: String,
 }
 
+/// Presentations and requests refused under a grant since start.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub struct GrantRefusals {
+    /// The grant was past its `not_after_unix_ms`.
+    pub expired: u64,
+    /// The grant was below its job's fence.
+    pub fenced: u64,
+}
+
 /// Core multi-primitive data service.
 pub struct DataService {
     cfg: DataServiceConfig,
@@ -877,6 +888,10 @@ pub struct DataService {
     fenced_session_gate: Mutex<()>,
     /// Set once when the node is given grant keys; from then on a `worker` peer needs a grant.
     grant_check: OnceLock<GrantCheck>,
+    /// One cell per job with a presented grant, counted up whenever the job's fence rises.
+    grant_fences: Mutex<HashMap<JobId, Arc<FenceCell>>>,
+    grant_refused_expired: AtomicU64,
+    grant_refused_fenced: AtomicU64,
     remote_regions: RemoteRegionPool,
     /// Highest log index applied to this service (snapshot recovery and Raft takeover sync).
     applied_index: Mutex<u64>,
@@ -927,6 +942,9 @@ impl DataService {
             reaper: Arc::new(ReaperRegistry::new()),
             fenced_session_gate: Mutex::new(()),
             grant_check: OnceLock::new(),
+            grant_fences: Mutex::new(HashMap::new()),
+            grant_refused_expired: AtomicU64::new(0),
+            grant_refused_fenced: AtomicU64::new(0),
             remote_regions,
             applied_index: Mutex::new(0),
             synced_leader_term: AtomicU64::new(0),
@@ -1147,12 +1165,19 @@ impl DataService {
         self.remote_regions.probe_region(region)
     }
 
-    /// Return the highest `placement_epoch` recorded for `job_id`, if any.
-    pub fn highest_placement_epoch(&self, job_id: JobId) -> Option<u64> {
+    /// The highest fence recorded for `job_id`, if any.
+    pub fn highest_fence(&self, job_id: JobId) -> Option<JobFence> {
         self.sessions
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .highest_placement_epoch(job_id)
+            .highest_fence(job_id)
+    }
+
+    pub fn grant_refusals(&self) -> GrantRefusals {
+        GrantRefusals {
+            expired: self.grant_refused_expired.load(Ordering::Relaxed),
+            fenced: self.grant_refused_fenced.load(Ordering::Relaxed),
+        }
     }
 
     /// Return all currently live spilled [`BlobId`] roots referenced across all objects in this
@@ -2111,7 +2136,88 @@ impl DataService {
                 "a grant cannot name a reserved namespace".into(),
             ));
         }
-        Ok(JobGrant::new(grant))
+        self.admit_grant(grant)
+    }
+
+    /// Holds the grant to its job's fence: below it the grant is refused, above it the fence is
+    /// raised (and committed) before the grant is accepted.
+    fn admit_grant(&self, grant: DataGrant) -> Result<JobGrant, DataError> {
+        let job_id = grant.job_id;
+        let fence = JobFence {
+            incarnation: grant.incarnation,
+            epoch: grant.epoch.0,
+        };
+        let cell = self.fence_cell(job_id);
+        let _gate = self
+            .fenced_session_gate
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let highest = self
+            .sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .highest_fence(job_id);
+        match highest {
+            Some(highest) if fence < highest => {
+                self.grant_refused_fenced.fetch_add(1, Ordering::Relaxed);
+                return Err(DataError::FencingTokenStale(format!(
+                    "{job_id} {fence} < active {highest}"
+                )));
+            }
+            Some(highest) if fence == highest => {}
+            _ => {
+                let now_ms = self.clock.now_ms();
+                let mut w = BinWriter::with_capacity(40);
+                w.write_u8(WAL_CMD_FENCE_RAISE);
+                w.write_u16(job_id.shard);
+                w.write_u64(job_id.sequence);
+                w.write_u64(fence.incarnation);
+                w.write_u64(fence.epoch);
+                w.write_u64(now_ms);
+                self.commit_wal_bytes(w.as_slice())?;
+                self.apply_fence_raise(job_id, fence, now_ms);
+            }
+        }
+        let moves = cell.moves();
+        Ok(JobGrant::fenced(grant, cell, moves))
+    }
+
+    fn fence_cell(&self, job_id: JobId) -> Arc<FenceCell> {
+        let mut cells = self.grant_fences.lock().unwrap_or_else(|e| e.into_inner());
+        if !cells.contains_key(&job_id) && cells.len() >= 1024 && cells.len().is_power_of_two() {
+            cells.retain(|_, cell| Arc::strong_count(cell) > 1);
+        }
+        Arc::clone(cells.entry(job_id).or_default())
+    }
+
+    fn fence_moved(&self, job_id: JobId) {
+        let cells = self.grant_fences.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(cell) = cells.get(&job_id) {
+            cell.moved();
+        }
+    }
+
+    fn check_grant_fence(&self, grant: &JobGrant) -> Result<(), DataError> {
+        let Some(moves) = grant.fence_moves() else {
+            return Ok(());
+        };
+        let job_id = grant.grant().job_id;
+        let fence = grant.fence();
+        let highest = self
+            .sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .highest_fence(job_id);
+        if let Some(highest) = highest
+            && fence < highest
+        {
+            self.grant_refused_fenced.fetch_add(1, Ordering::Relaxed);
+            return Err(DataError::FencingTokenStale(format!(
+                "{job_id} {fence} < active {highest}"
+            )));
+        }
+        grant.fence_holds_at(moves);
+        Ok(())
     }
 
     fn lookup_object_kind(
@@ -2435,7 +2541,12 @@ impl DataService {
                 GrantRule::Never => Err(DataError::Unauthorized(format!(
                     "{opcode:?} is not available under a job's grant"
                 ))),
-                _ => grant.check_live(self.clock.now_ms()),
+                _ => grant
+                    .check_live(self.clock.now_ms())
+                    .inspect_err(|_| {
+                        self.grant_refused_expired.fetch_add(1, Ordering::Relaxed);
+                    })
+                    .and_then(|()| self.check_grant_fence(grant)),
             };
             if let Err(err) = refused {
                 return (Err(err), req_payload);
@@ -3494,7 +3605,10 @@ impl DataService {
         let ttl_ms = r.read_u64()?;
         let job_shard_u32 = r.read_u32()?;
         let job_seq = r.read_u64()?;
-        let placement_epoch = r.read_u64()?;
+        let fence = JobFence {
+            incarnation: r.read_u64()?,
+            epoch: r.read_u64()?,
+        };
         r.finish()?;
 
         let job_shard = u16::try_from(job_shard_u32).map_err(|_| {
@@ -3509,11 +3623,11 @@ impl DataService {
         let now_ms = self.clock.now_ms();
         let (sid, eff_ttl_ms, exp) = {
             let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(current_epoch) = sessions.highest_placement_epoch(job_id)
-                && placement_epoch < current_epoch
+            if let Some(highest) = sessions.highest_fence(job_id)
+                && fence < highest
             {
                 return Err(DataError::FencingTokenStale(format!(
-                    "{job_id} placement_epoch {placement_epoch} < active epoch {current_epoch}"
+                    "{job_id} {fence} < active {highest}"
                 )));
             }
             sessions.reserve(ttl_ms, now_ms)
@@ -3528,11 +3642,12 @@ impl DataService {
         w.write_u64(exp);
         w.write_u16(job_id.shard);
         w.write_u64(job_id.sequence);
-        w.write_u64(placement_epoch);
+        w.write_u64(fence.incarnation);
+        w.write_u64(fence.epoch);
         w.write_u64(now_ms);
         self.commit_wal_bytes(w.as_slice())?;
 
-        self.apply_session_open_fenced(sid, eff_ttl_ms, exp, job_id, placement_epoch, now_ms);
+        self.apply_session_open_fenced(sid, eff_ttl_ms, exp, job_id, fence, now_ms);
 
         out.write_u64(sid);
         out.write_u64(exp);
@@ -3545,15 +3660,40 @@ impl DataService {
         ttl_ms: u64,
         expires_at_ms: u64,
         job_id: JobId,
-        placement_epoch: u64,
+        fence: JobFence,
         now_ms: u64,
     ) {
-        let (ephemeral_oids, held_locks) = {
+        let (revoked, rose) = {
             let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-            let revoked = sessions.revoke_superseded_sessions(job_id, placement_epoch);
-            sessions.insert_fenced(session_id, ttl_ms, expires_at_ms, job_id, placement_epoch);
-            revoked
+            let revoked = sessions.revoke_superseded_sessions(job_id, fence);
+            let rose = sessions.raise_fence(job_id, fence);
+            sessions.insert_fenced(session_id, ttl_ms, expires_at_ms, job_id, fence);
+            (revoked, rose)
         };
+        if rose {
+            self.fence_moved(job_id);
+        }
+        self.drop_revoked(revoked, now_ms);
+    }
+
+    /// Raises `job_id`'s fence without opening a session, revoking what a fenced open would.
+    fn apply_fence_raise(&self, job_id: JobId, fence: JobFence, now_ms: u64) {
+        let (revoked, rose) = {
+            let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+            let revoked = sessions.revoke_superseded_sessions(job_id, fence);
+            (revoked, sessions.raise_fence(job_id, fence))
+        };
+        if rose {
+            self.fence_moved(job_id);
+        }
+        self.drop_revoked(revoked, now_ms);
+    }
+
+    fn drop_revoked(
+        &self,
+        (ephemeral_oids, held_locks): (Vec<u64>, Vec<(u64, String, u64)>),
+        now_ms: u64,
+    ) {
         if !ephemeral_oids.is_empty() {
             let mut removed = Vec::with_capacity(ephemeral_oids.len());
             {
@@ -6678,8 +6818,8 @@ impl DataService {
                     expires_at_ms: s.expires_at_ms,
                     label: s.label.clone(),
                 });
-                if let Some((job_id, epoch)) = s.fencing {
-                    fenced_sessions.push((s.session_id, job_id, epoch));
+                if let Some((job_id, fence)) = s.fencing {
+                    fenced_sessions.push((s.session_id, job_id, fence));
                 }
                 for ((oid, holder_id), &token) in &s.held_locks {
                     held_locks.push((s.session_id, *oid, token, holder_id.clone()));
@@ -6689,7 +6829,7 @@ impl DataService {
                 next_session_id: guard.next_session_id(),
                 entries: frozen_entries,
                 fenced_sessions,
-                highest_epochs: guard.highest_placement_epochs(),
+                highest_epochs: guard.highest_fences(),
                 held_locks,
             }
         };
@@ -6877,20 +7017,24 @@ impl DataService {
         }
         // Trailing fencing & epoch table (omitted when all three tables are empty).
         if r.remaining() > 0 {
-            let fenced_count = r.read_checked_count(26)?;
+            let fenced_count = r.read_checked_count(34)?;
             for _ in 0..fenced_count {
                 let sid = r.read_u64()?;
-                let shard = r.read_u16()?;
-                let seq = r.read_u64()?;
-                let epoch = r.read_u64()?;
-                sessions.set_session_fencing(sid, JobId::new(shard, seq), epoch);
+                let job_id = JobId::new(r.read_u16()?, r.read_u64()?);
+                let fence = JobFence {
+                    incarnation: r.read_u64()?,
+                    epoch: r.read_u64()?,
+                };
+                sessions.set_session_fencing(sid, job_id, fence);
             }
-            let epoch_count = r.read_checked_count(18)?;
-            for _ in 0..epoch_count {
-                let shard = r.read_u16()?;
-                let seq = r.read_u64()?;
-                let epoch = r.read_u64()?;
-                sessions.set_highest_placement_epoch(JobId::new(shard, seq), epoch);
+            let fence_count = r.read_checked_count(26)?;
+            for _ in 0..fence_count {
+                let job_id = JobId::new(r.read_u16()?, r.read_u64()?);
+                let fence = JobFence {
+                    incarnation: r.read_u64()?,
+                    epoch: r.read_u64()?,
+                };
+                sessions.raise_fence(job_id, fence);
             }
             let lock_count = r.read_checked_count(28)?;
             for _ in 0..lock_count {
@@ -6911,6 +7055,14 @@ impl DataService {
             cat.by_name = by_name;
             cat.next_object_id = next_object_id.max(1);
             *self.sessions.lock().unwrap_or_else(|e| e.into_inner()) = sessions;
+            for cell in self
+                .grant_fences
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .values()
+            {
+                cell.moved();
+            }
             self.reaper
                 .replace_all(&old, new_leader_reaper, new_standalone_reaper);
             old
@@ -7022,7 +7174,10 @@ impl DataService {
                 let expires_at_ms = r.read_u64()?;
                 let job_shard = r.read_u16()?;
                 let job_seq = r.read_u64()?;
-                let placement_epoch = r.read_u64()?;
+                let fence = JobFence {
+                    incarnation: r.read_u64()?,
+                    epoch: r.read_u64()?,
+                };
                 let now_ms = r.read_u64()?;
                 r.finish()?;
                 self.apply_session_open_fenced(
@@ -7030,9 +7185,19 @@ impl DataService {
                     ttl_ms,
                     expires_at_ms,
                     JobId::new(job_shard, job_seq),
-                    placement_epoch,
+                    fence,
                     now_ms,
                 );
+            }
+            WAL_CMD_FENCE_RAISE => {
+                let job_id = JobId::new(r.read_u16()?, r.read_u64()?);
+                let fence = JobFence {
+                    incarnation: r.read_u64()?,
+                    epoch: r.read_u64()?,
+                };
+                let now_ms = r.read_u64()?;
+                r.finish()?;
+                self.apply_fence_raise(job_id, fence, now_ms);
             }
             WAL_CMD_DELETE_OBJECT => {
                 let object_id = r.read_u64()?;
@@ -7572,8 +7737,8 @@ struct FrozenSessionEntry {
 struct FrozenSessions {
     next_session_id: u64,
     entries: Vec<FrozenSessionEntry>,
-    fenced_sessions: Vec<(u64, JobId, u64)>,
-    highest_epochs: Vec<(JobId, u64)>,
+    fenced_sessions: Vec<(u64, JobId, JobFence)>,
+    highest_epochs: Vec<(JobId, JobFence)>,
     held_locks: Vec<(u64, u64, u64, String)>,
 }
 
@@ -7646,17 +7811,19 @@ impl FrozenDataSnapshot {
         if !fenced_sessions.is_empty() || !highest_epochs.is_empty() || !held_locks.is_empty() {
             held_locks.sort_unstable_by(|a, b| (a.0, a.1, &a.3).cmp(&(b.0, b.1, &b.3)));
             w.write_u32(fenced_sessions.len() as u32);
-            for (sid, job_id, epoch) in fenced_sessions {
+            for (sid, job_id, fence) in fenced_sessions {
                 w.write_u64(sid);
                 w.write_u16(job_id.shard);
                 w.write_u64(job_id.sequence);
-                w.write_u64(epoch);
+                w.write_u64(fence.incarnation);
+                w.write_u64(fence.epoch);
             }
             w.write_u32(highest_epochs.len() as u32);
-            for (job_id, epoch) in highest_epochs {
+            for (job_id, fence) in highest_epochs {
                 w.write_u16(job_id.shard);
                 w.write_u64(job_id.sequence);
-                w.write_u64(epoch);
+                w.write_u64(fence.incarnation);
+                w.write_u64(fence.epoch);
             }
             w.write_u32(held_locks.len() as u32);
             for (sid, oid, token, holder_id) in held_locks {
@@ -7695,13 +7862,13 @@ fn estimated_sessions_snapshot_bytes(sessions: &SessionTable) -> usize {
                 .saturating_add(holder_id.len());
         }
     }
-    let highest_epochs_count = sessions.highest_placement_epochs().len();
+    let highest_epochs_count = sessions.highest_fences().len();
     if fenced_count > 0 || highest_epochs_count > 0 || held_locks_count > 0 {
-        // Three u32 section counts (12) + fenced(26 each) + highest_epochs(18 each) + held_locks.
+        // Three u32 section counts (12) + fenced(34 each) + highest_epochs(26 each) + held_locks.
         total = total
             .saturating_add(12)
-            .saturating_add(fenced_count.saturating_mul(26))
-            .saturating_add(highest_epochs_count.saturating_mul(18))
+            .saturating_add(fenced_count.saturating_mul(34))
+            .saturating_add(highest_epochs_count.saturating_mul(26))
             .saturating_add(held_locks_bytes);
     }
     total
@@ -7972,9 +8139,9 @@ mod tests {
         // Open fenced sessions across multiple jobs, plus one plain session and one closed fenced
         // session so highest_placement_epochs has more entries than active fenced_sessions.
         let (sid_plain, _) = cli.open_session(60_000, "plain-session").unwrap();
-        let (sid_a1, _) = cli.session_open_fenced(60_000, job_a, 1).unwrap();
-        let (sid_a2, _) = cli.session_open_fenced(60_000, job_a, 2).unwrap();
-        let (sid_b1, _) = cli.session_open_fenced(60_000, job_b, 5).unwrap();
+        let (sid_a1, _) = cli.session_open_fenced(60_000, job_a, 1, 1).unwrap();
+        let (sid_a2, _) = cli.session_open_fenced(60_000, job_a, 1, 2).unwrap();
+        let (sid_b1, _) = cli.session_open_fenced(60_000, job_b, 1, 5).unwrap();
         cli.close_session(sid_b1).unwrap();
         let _ = (sid_plain, sid_a1);
 
@@ -8083,7 +8250,7 @@ mod tests {
                 shard: 2,
                 sequence: 77,
             };
-            let (sid, _) = cli.session_open_fenced(60_000, job, 9).unwrap();
+            let (sid, _) = cli.session_open_fenced(60_000, job, 1, 9).unwrap();
             cli.close_session(sid).unwrap();
 
             let est = svc.estimated_snapshot_bytes();
@@ -8161,7 +8328,7 @@ mod tests {
             shard: 3,
             sequence: 42,
         };
-        let (sid_fenced, _) = cli.session_open_fenced(60_000, job, 1).unwrap();
+        let (sid_fenced, _) = cli.session_open_fenced(60_000, job, 1, 1).unwrap();
 
         // Populate all 7 primitive types + an ephemeral object + an extra object to delete later.
         let ring = cli
@@ -8358,7 +8525,7 @@ mod tests {
         cli.delete_object(to_delete.object_id).unwrap();
         cli.close_session(sid_plain).unwrap();
         let _ = cli.open_session(60_000, "post-sess").unwrap();
-        let _ = cli.session_open_fenced(60_000, job, 2).unwrap();
+        let _ = cli.session_open_fenced(60_000, job, 1, 2).unwrap();
 
         // Encode frozen snapshot AFTER all post-capture mutations and verify byte-for-byte identity.
         let frozen_bytes = frozen.encode().expect("encode frozen snapshot");
@@ -8789,5 +8956,82 @@ mod tests {
         let cat = svc.catalog.read().unwrap();
         assert!(cat.by_id.contains_key(&oid));
         assert_eq!(cat.get_by_name("ns", "q"), Some(oid));
+    }
+
+    fn grant_at(job_id: JobId, incarnation: u64, epoch: u64) -> DataGrant {
+        DataGrant {
+            kid: 1,
+            job_id,
+            incarnation,
+            attempt: rvisor_protocol::Attempt(1),
+            epoch: rvisor_protocol::PlacementEpoch(epoch),
+            worker_id: 1,
+            not_after_unix_ms: u64::MAX,
+            ephemeral_kinds: 0,
+            audience: "a".into(),
+            namespace: "ns".into(),
+            entries: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_fence_raised_without_a_session_is_in_the_snapshot_with_its_incarnation() {
+        let svc = DataService::open(
+            DataServiceConfig {
+                time_durable_writes: true,
+                ..DataServiceConfig::default()
+            },
+            Arc::new(LocalWalDataLog::in_memory()),
+            Arc::new(MemoryStore::new()),
+            Arc::new(SystemClock::new()),
+        )
+        .unwrap();
+        let job = JobId::new(1, 7);
+        svc.admit_grant(grant_at(job, 2, 1)).expect("admit");
+        let fence = JobFence {
+            incarnation: 2,
+            epoch: 1,
+        };
+        assert_eq!(svc.highest_fence(job), Some(fence));
+        assert_eq!(svc.durable_timing().commits, 1);
+        // The same pair again, as on a placement's second connection, commits nothing.
+        svc.admit_grant(grant_at(job, 2, 1)).expect("the same pair");
+        assert_eq!(svc.durable_timing().commits, 1);
+
+        let encoded = svc.encode_snapshot(5, LeaderTerm(1)).expect("encode");
+        assert_eq!(svc.estimated_snapshot_bytes(), encoded.len());
+        let restored = DataService::in_memory();
+        restored.restore_snapshot(&encoded).expect("restore");
+        assert_eq!(restored.highest_fence(job), Some(fence));
+        assert_eq!(restored.highest_fence(JobId::new(1, 8)), None);
+    }
+
+    /// A member that installs a snapshot learns of a raise it never applied as a log entry.
+    #[test]
+    fn a_restored_snapshot_with_a_higher_fence_stops_a_handle_admitted_before_it() {
+        let job = JobId::new(1, 7);
+        let ahead = DataService::in_memory();
+        ahead.admit_grant(grant_at(job, 1, 2)).expect("admit");
+        let encoded = ahead.encode_snapshot(5, LeaderTerm(1)).expect("encode");
+
+        let svc = DataService::in_memory();
+        let handle = svc.admit_grant(grant_at(job, 1, 1)).expect("admit");
+        let other = svc
+            .admit_grant(grant_at(JobId::new(1, 8), 1, 1))
+            .expect("admit");
+        svc.check_grant_fence(&handle).expect("at the fence");
+
+        svc.restore_snapshot(&encoded).expect("restore");
+        let err = svc.check_grant_fence(&handle).unwrap_err();
+        assert!(matches!(err, DataError::FencingTokenStale(_)), "{err:?}");
+        svc.check_grant_fence(&other)
+            .expect("the snapshot has no fence for this job");
+        assert_eq!(
+            svc.grant_refusals(),
+            GrantRefusals {
+                expired: 0,
+                fenced: 1
+            }
+        );
     }
 }

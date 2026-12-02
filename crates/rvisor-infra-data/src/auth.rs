@@ -10,26 +10,86 @@
 //! [`grant_rule`] says what each opcode needs, and [`JobGrant::check_object`] looks for it
 //! among the grant's entries.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use rvisor_infra_svid::{SvidId, SvidRole, SvidRoleKind};
 use rvisor_protocol::{
     DATA_GRANT_OP_BIT0, DATA_GRANT_OP_BIT1, DATA_GRANT_OP_DELETE, DataGrant, DataGrantEntry,
 };
 
+use crate::catalog::JobFence;
 use crate::error::DataError;
 use crate::proto::{ObjectKind, Opcode};
 
 /// Namespace prefix reserved for control-plane state (`"rvisor."`).
 pub const RESERVED_NAMESPACE_PREFIX: &str = "rvisor.";
 
+/// Counts the times a job's fence has risen, so a handle reads the fence again only then.
+#[derive(Debug, Default)]
+pub struct FenceCell {
+    moves: AtomicU64,
+}
+
+impl FenceCell {
+    pub fn moved(&self) {
+        self.moves.fetch_add(1, Ordering::Release);
+    }
+
+    pub fn moves(&self) -> u64 {
+        self.moves.load(Ordering::Acquire)
+    }
+}
+
 /// A grant that a connection presented with `GrantPresent` and the service verified.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug)]
 pub struct JobGrant {
     grant: DataGrant,
+    /// The job's cell and its count when this grant last stood at or above the job's fence.
+    fence: Option<(Arc<FenceCell>, AtomicU64)>,
 }
+
+impl PartialEq for JobGrant {
+    fn eq(&self, other: &Self) -> bool {
+        self.grant == other.grant
+    }
+}
+
+impl Eq for JobGrant {}
 
 impl JobGrant {
     pub fn new(grant: DataGrant) -> Self {
-        Self { grant }
+        Self { grant, fence: None }
+    }
+
+    /// A grant that stood at or above its job's fence when `cell` counted `moves`.
+    pub fn fenced(grant: DataGrant, cell: Arc<FenceCell>, moves: u64) -> Self {
+        Self {
+            grant,
+            fence: Some((cell, AtomicU64::new(moves))),
+        }
+    }
+
+    pub fn fence(&self) -> JobFence {
+        JobFence {
+            incarnation: self.grant.incarnation,
+            epoch: self.grant.epoch.0,
+        }
+    }
+
+    /// The cell's count when the job's fence has risen since this grant last compared with it.
+    #[inline]
+    pub fn fence_moves(&self) -> Option<u64> {
+        let (cell, seen) = self.fence.as_ref()?;
+        let moves = cell.moves();
+        (moves != seen.load(Ordering::Relaxed)).then_some(moves)
+    }
+
+    /// Records that the grant still stood at or above the fence when the cell counted `moves`.
+    pub fn fence_holds_at(&self, moves: u64) {
+        if let Some((_, seen)) = &self.fence {
+            seen.store(moves, Ordering::Relaxed);
+        }
     }
 
     pub fn grant(&self) -> &DataGrant {

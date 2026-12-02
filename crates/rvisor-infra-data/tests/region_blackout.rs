@@ -346,16 +346,16 @@ fn epoch_fenced_session_supersedes_origin_lock_and_ephemeral_objects() {
 
     // Open fenced session for (1, 42) at epoch=1, plus a second connection at the same epoch.
     let (sid1, _exp1) = cli
-        .session_open_fenced(60_000, job, 1)
+        .session_open_fenced(60_000, job, 1, 1)
         .expect("open epoch=1 fenced session");
     let (sid1b, _) = cli
-        .session_open_fenced(60_000, job, 1)
+        .session_open_fenced(60_000, job, 1, 1)
         .expect("same-epoch multi-connection session allowed");
     assert_ne!(sid1, sid1b);
 
     // Unrelated job at epoch=1 must remain unaffected.
     let (other_sid, _) = cli
-        .session_open_fenced(60_000, other_job, 1)
+        .session_open_fenced(60_000, other_job, 1, 1)
         .expect("open unrelated job session");
 
     // Create a shared durable lock and an ephemeral Dict owned by sid1.
@@ -378,9 +378,9 @@ fn epoch_fenced_session_supersedes_origin_lock_and_ephemeral_objects() {
     // Rescheduled sandbox opens fenced session at epoch=2 -> immediately revokes epoch=1 sessions,
     // releases sid1's lock, and deletes sid1's ephemeral Dict!
     let (sid2, _exp2) = cli
-        .session_open_fenced(60_000, job, 2)
+        .session_open_fenced(60_000, job, 1, 2)
         .expect("open epoch=2 fenced session");
-    assert_eq!(svc.highest_placement_epoch(job), Some(2));
+    assert_eq!(svc.highest_fence(job).map(|f| f.epoch), Some(2));
 
     // Ephemeral Dict owned by sid1 is gone.
     let eph_err = cli
@@ -430,10 +430,10 @@ fn epoch_fenced_session_supersedes_origin_lock_and_ephemeral_objects() {
     );
 
     // Late SessionOpenFenced(epoch=1) is rejected with FencingTokenStale.
-    let stale_open = cli.session_open_fenced(60_000, job, 1).unwrap_err();
+    let stale_open = cli.session_open_fenced(60_000, job, 1, 1).unwrap_err();
     assert!(
         matches!(&stale_open, DataError::FencingTokenStale(msg)
-            if msg == "job-000g00000000001a placement_epoch 1 < active epoch 2"),
+            if msg == "job-000g00000000001a incarnation 1 placement_epoch 1 < active incarnation 1 placement_epoch 2"),
         "stale epoch=1 open must fail with FencingTokenStale and name the job, got {stale_open:?}"
     );
 
@@ -473,9 +473,9 @@ fn epoch_fencing_persists_across_wal_restart_and_raft_failover() {
                 .spawn();
             let mut cli = connect_client(&srv.bound_addr().to_string());
 
-            let _ = cli.session_open_fenced(60_000, job, 1).unwrap();
-            let _ = cli.session_open_fenced(60_000, job, 3).unwrap();
-            assert_eq!(svc.highest_placement_epoch(job), Some(3));
+            let _ = cli.session_open_fenced(60_000, job, 1, 1).unwrap();
+            let _ = cli.session_open_fenced(60_000, job, 1, 3).unwrap();
+            assert_eq!(svc.highest_fence(job).map(|f| f.epoch), Some(3));
             srv.shutdown();
         }
 
@@ -493,25 +493,25 @@ fn epoch_fencing_persists_across_wal_restart_and_raft_failover() {
                 )
                 .unwrap(),
             );
-            assert_eq!(svc.highest_placement_epoch(job), Some(3));
+            assert_eq!(svc.highest_fence(job).map(|f| f.epoch), Some(3));
             let srv = DataServer::bind(ListenEndpoint::Tcp("127.0.0.1:0".into()), Arc::clone(&svc))
                 .unwrap()
                 .spawn();
             let mut cli = connect_client(&srv.bound_addr().to_string());
 
             assert!(matches!(
-                cli.session_open_fenced(60_000, job, 1),
+                cli.session_open_fenced(60_000, job, 1, 1),
                 Err(DataError::FencingTokenStale(_))
             ));
             assert!(matches!(
-                cli.session_open_fenced(60_000, job, 2),
+                cli.session_open_fenced(60_000, job, 1, 2),
                 Err(DataError::FencingTokenStale(_))
             ));
             let _ = cli
-                .session_open_fenced(60_000, job, 3)
+                .session_open_fenced(60_000, job, 1, 3)
                 .expect("equal epoch=3 allowed after restart");
             let _ = cli
-                .session_open_fenced(60_000, job, 4)
+                .session_open_fenced(60_000, job, 1, 4)
                 .expect("higher epoch=4 allowed after restart");
             srv.shutdown();
         }
@@ -525,8 +525,8 @@ fn epoch_fencing_persists_across_wal_restart_and_raft_failover() {
 
         let (sid5, lock_id, eph_id, token5) = {
             let mut cli = cluster.replicas[&leader1].client();
-            let _ = cli.session_open_fenced(60_000, job, 1).unwrap();
-            let (sid5, _) = cli.session_open_fenced(60_000, job, 5).unwrap();
+            let _ = cli.session_open_fenced(60_000, job, 1, 1).unwrap();
+            let (sid5, _) = cli.session_open_fenced(60_000, job, 1, 5).unwrap();
             let lock = cli
                 .create_or_open(&CreateOrOpenReq::named(ObjectKind::Lock, "ns", "raft-lock"))
                 .unwrap();
@@ -563,7 +563,9 @@ fn epoch_fencing_persists_across_wal_restart_and_raft_failover() {
             || {
                 cluster.replicas[&learner_id]
                     .raft
-                    .query_state(move |sm| sm.service().highest_placement_epoch(job) == Some(5))
+                    .query_state(move |sm| {
+                        sm.service().highest_fence(job).map(|f| f.epoch) == Some(5)
+                    })
                     .unwrap_or(false)
             },
         );
@@ -575,14 +577,14 @@ fn epoch_fencing_persists_across_wal_restart_and_raft_failover() {
 
         let mut cli2 = cluster.replicas[&leader2].client();
         // Stale epoch=4 is rejected on the new leader.
-        let stale = cli2.session_open_fenced(60_000, job, 4).unwrap_err();
+        let stale = cli2.session_open_fenced(60_000, job, 1, 4).unwrap_err();
         assert!(
             matches!(stale, DataError::FencingTokenStale(_)),
             "new Raft leader must reject stale epoch=4, got {stale:?}"
         );
 
         // Epoch=6 succeeds on the new leader, revoking epoch=5's session, lock, and ephemeral dict!
-        let (sid6, _) = cli2.session_open_fenced(60_000, job, 6).unwrap();
+        let (sid6, _) = cli2.session_open_fenced(60_000, job, 1, 6).unwrap();
         assert!(matches!(
             cli2.dict_get(eph_id, &[b"phase"], false),
             Err(DataError::NotFound(_))
@@ -948,7 +950,7 @@ fn raft_region_blackout_evacuation_with_epoch_fenced_failover() {
     // Epoch 1 opens fenced session, acquires a durable lock, and creates an ephemeral Dict.
     let (sid1, lock_id, eph_id, token1) = {
         let mut cli = cluster.replicas[&leader1].client();
-        let (sid1, _) = cli.session_open_fenced(60_000, job, 1).unwrap();
+        let (sid1, _) = cli.session_open_fenced(60_000, job, 1, 1).unwrap();
         let lock = cli
             .create_or_open(&CreateOrOpenReq::named(
                 ObjectKind::Lock,
@@ -987,7 +989,7 @@ fn raft_region_blackout_evacuation_with_epoch_fenced_failover() {
 
     // Rescheduled sandbox at epoch=2 opens fenced session on leader2 -> supersedes epoch=1!
     let (sid2, _) = cli2
-        .session_open_fenced(60_000, job, 2)
+        .session_open_fenced(60_000, job, 1, 2)
         .expect("epoch=2 fenced session open");
     assert!(matches!(
         cli2.dict_get(eph_id, &[b"state"], false),
@@ -1002,7 +1004,7 @@ fn raft_region_blackout_evacuation_with_epoch_fenced_failover() {
 
     // Resurrected epoch=1 client attempting any fenced operation is cleanly rejected.
     assert!(matches!(
-        cli2.session_open_fenced(60_000, job, 1),
+        cli2.session_open_fenced(60_000, job, 1, 1),
         Err(DataError::FencingTokenStale(_))
     ));
     assert!(matches!(
@@ -1182,7 +1184,7 @@ fn session_open_fenced_races_concurrent_lock_acquire_and_renew_without_toctou() 
     // races concurrently. Without `fenced_session_gate` around LockAcquire, epoch=2 would return
     // while LockAcquire is mid-flight, and LockAcquire would then commit and leave epoch=1 holding
     // the lock (blocking epoch=2 with LockContended).
-    let (sid1, _) = cli_main.session_open_fenced(60_000, job, 1).unwrap();
+    let (sid1, _) = cli_main.session_open_fenced(60_000, job, 1, 1).unwrap();
     let h1 = session_holder_id(sid1);
 
     pause_log.arm(WAL_CMD_LOCK_GRANT);
@@ -1200,7 +1202,7 @@ fn session_open_fenced_races_concurrent_lock_acquire_and_renew_without_toctou() 
     let addr_b = addr.clone();
     let t_open2 = thread::spawn(move || {
         let mut cli = connect_client(&addr_b);
-        let res = cli.session_open_fenced(60_000, job, 2);
+        let res = cli.session_open_fenced(60_000, job, 1, 2);
         epoch2_done_bg.store(true, Ordering::Release);
         res
     });
@@ -1263,7 +1265,7 @@ fn session_open_fenced_races_concurrent_lock_acquire_and_renew_without_toctou() 
     let addr_b = addr.clone();
     let t_open3 = thread::spawn(move || {
         let mut cli = connect_client(&addr_b);
-        let res = cli.session_open_fenced(60_000, job, 3);
+        let res = cli.session_open_fenced(60_000, job, 1, 3);
         epoch3_done_bg.store(true, Ordering::Release);
         res
     });
@@ -1321,7 +1323,7 @@ fn session_open_fenced_races_concurrent_lock_acquire_and_renew_without_toctou() 
     thread::sleep(Duration::from_millis(40));
 
     let (sid4, _) = cli_main
-        .session_open_fenced(60_000, job, 4)
+        .session_open_fenced(60_000, job, 1, 4)
         .expect("SessionOpenFenced(epoch=4) must not deadlock against parked LockAcquire waiter");
     cli_main
         .lock_release(lock.object_id, "external-holder", ext.fencing_token)
@@ -1365,7 +1367,7 @@ fn session_open_fenced_races_concurrent_lock_acquire_and_renew_without_toctou() 
         let t2 = thread::spawn(move || {
             let mut cli = connect_client(&addr2);
             b2.wait();
-            cli.session_open_fenced(60_000, job, next_epoch)
+            cli.session_open_fenced(60_000, job, 1, next_epoch)
                 .expect("next epoch SessionOpenFenced succeeds")
         });
 
